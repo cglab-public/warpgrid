@@ -317,7 +317,21 @@ class TpRdmaDirect {
     uint64_t peer_recv_addr_ = 0;
     uint32_t peer_recv_rkey_ = 0;
     uint32_t seq_ = 0;
+    uint32_t max_send_tag_ = 0;
+    uint32_t max_recv_tag_ = 0;
     bool ready_ = false;
+
+    static bool exchange_agree(int tp_rank, TpControlLink& ctrl, uint8_t local_ok) {
+        uint8_t peer_ok = 0;
+        if (tp_rank == 0) {
+            ctrl.broadcast_bytes(&local_ok, 1);
+            ctrl.recv_from_worker(0, &peer_ok, 1);
+        } else {
+            ctrl.recv_bytes(&peer_ok, 1);
+            ctrl.send_to_master(&local_ok, 1);
+        }
+        return (local_ok != 0) && (peer_ok != 0);
+    }
 
     FnCloseDev fn_close_dev_ = nullptr;
     FnDeallocPd fn_dealloc_pd_ = nullptr;
@@ -366,100 +380,125 @@ public:
 
     bool init(int tp_rank, TpControlLink& ctrl) {
         const char* env_en = std::getenv("WARPGRID_RDMA_DIRECT");
-        if (env_en && env_en[0] == '0') return false;
+        uint8_t local_ready = 1;
+        if (env_en && env_en[0] == '0') local_ready = 0;
 
-        dl_ = ::dlopen("libibverbs.so.1", RTLD_NOW);
-        if (!dl_) return false;
+        FnGetDevList fn_get_devs = nullptr;
+        FnFreeDevList fn_free_devs = nullptr;
+        FnGetDevName fn_dev_name = nullptr;
+        FnOpenDev fn_open = nullptr;
+        FnAllocPd fn_alloc_pd = nullptr;
+        FnCreateCq fn_create_cq = nullptr;
+        FnCreateQp fn_create_qp = nullptr;
+        FnModifyQp fn_modify_qp = nullptr;
+        FnRegMr fn_reg_mr = nullptr;
+        FnQueryGid fn_query_gid = nullptr;
+        FnQueryPort fn_query_port = nullptr;
 
-        auto fn_get_devs = reinterpret_cast<FnGetDevList>(::dlsym(dl_, "ibv_get_device_list"));
-        auto fn_free_devs = reinterpret_cast<FnFreeDevList>(::dlsym(dl_, "ibv_free_device_list"));
-        auto fn_dev_name = reinterpret_cast<FnGetDevName>(::dlsym(dl_, "ibv_get_device_name"));
-        auto fn_open = reinterpret_cast<FnOpenDev>(::dlsym(dl_, "ibv_open_device"));
-        fn_close_dev_ = reinterpret_cast<FnCloseDev>(::dlsym(dl_, "ibv_close_device"));
-        auto fn_alloc_pd = reinterpret_cast<FnAllocPd>(::dlsym(dl_, "ibv_alloc_pd"));
-        fn_dealloc_pd_ = reinterpret_cast<FnDeallocPd>(::dlsym(dl_, "ibv_dealloc_pd"));
-        auto fn_create_cq = reinterpret_cast<FnCreateCq>(::dlsym(dl_, "ibv_create_cq"));
-        fn_destroy_cq_ = reinterpret_cast<FnDestroyCq>(::dlsym(dl_, "ibv_destroy_cq"));
-        auto fn_create_qp = reinterpret_cast<FnCreateQp>(::dlsym(dl_, "ibv_create_qp"));
-        auto fn_modify_qp = reinterpret_cast<FnModifyQp>(::dlsym(dl_, "ibv_modify_qp"));
-        fn_destroy_qp_ = reinterpret_cast<FnDestroyQp>(::dlsym(dl_, "ibv_destroy_qp"));
-        auto fn_reg_mr = reinterpret_cast<FnRegMr>(::dlsym(dl_, "ibv_reg_mr"));
-        fn_dereg_mr_ = reinterpret_cast<FnDeregMr>(::dlsym(dl_, "ibv_dereg_mr"));
-        auto fn_query_gid = reinterpret_cast<FnQueryGid>(::dlsym(dl_, "ibv_query_gid"));
-        auto fn_query_port = reinterpret_cast<FnQueryPort>(::dlsym(dl_, "___ibv_query_port"));
-        if (!fn_query_port) fn_query_port = reinterpret_cast<FnQueryPort>(::dlsym(dl_, "ibv_query_port"));
-        if (!fn_get_devs || !fn_free_devs || !fn_dev_name || !fn_open || !fn_alloc_pd ||
-            !fn_create_cq || !fn_create_qp || !fn_modify_qp || !fn_reg_mr || !fn_query_gid) {
-            shutdown();
-            return false;
+        if (local_ready) {
+            dl_ = ::dlopen("libibverbs.so.1", RTLD_NOW);
+            if (!dl_) local_ready = 0;
         }
-
-        int n_devs = 0;
-        ibv_device** devs = fn_get_devs(&n_devs);
-        if (!devs || n_devs <= 0) {
-            if (devs) fn_free_devs(devs);
-            shutdown();
-            return false;
-        }
-        const char* want_hca = std::getenv("NCCL_IB_HCA");
-        ibv_device* picked = devs[0];
-        if (want_hca && want_hca[0]) {
-            for (int i = 0; i < n_devs; ++i) {
-                const char* nm = fn_dev_name(devs[i]);
-                if (nm && std::strcmp(nm, want_hca) == 0) { picked = devs[i]; break; }
+        if (local_ready) {
+            fn_get_devs = reinterpret_cast<FnGetDevList>(::dlsym(dl_, "ibv_get_device_list"));
+            fn_free_devs = reinterpret_cast<FnFreeDevList>(::dlsym(dl_, "ibv_free_device_list"));
+            fn_dev_name = reinterpret_cast<FnGetDevName>(::dlsym(dl_, "ibv_get_device_name"));
+            fn_open = reinterpret_cast<FnOpenDev>(::dlsym(dl_, "ibv_open_device"));
+            fn_close_dev_ = reinterpret_cast<FnCloseDev>(::dlsym(dl_, "ibv_close_device"));
+            fn_alloc_pd = reinterpret_cast<FnAllocPd>(::dlsym(dl_, "ibv_alloc_pd"));
+            fn_dealloc_pd_ = reinterpret_cast<FnDeallocPd>(::dlsym(dl_, "ibv_dealloc_pd"));
+            fn_create_cq = reinterpret_cast<FnCreateCq>(::dlsym(dl_, "ibv_create_cq"));
+            fn_destroy_cq_ = reinterpret_cast<FnDestroyCq>(::dlsym(dl_, "ibv_destroy_cq"));
+            fn_create_qp = reinterpret_cast<FnCreateQp>(::dlsym(dl_, "ibv_create_qp"));
+            fn_modify_qp = reinterpret_cast<FnModifyQp>(::dlsym(dl_, "ibv_modify_qp"));
+            fn_destroy_qp_ = reinterpret_cast<FnDestroyQp>(::dlsym(dl_, "ibv_destroy_qp"));
+            fn_reg_mr = reinterpret_cast<FnRegMr>(::dlsym(dl_, "ibv_reg_mr"));
+            fn_dereg_mr_ = reinterpret_cast<FnDeregMr>(::dlsym(dl_, "ibv_dereg_mr"));
+            fn_query_gid = reinterpret_cast<FnQueryGid>(::dlsym(dl_, "ibv_query_gid"));
+            fn_query_port = reinterpret_cast<FnQueryPort>(::dlsym(dl_, "___ibv_query_port"));
+            if (!fn_query_port) fn_query_port = reinterpret_cast<FnQueryPort>(::dlsym(dl_, "ibv_query_port"));
+            if (!fn_get_devs || !fn_free_devs || !fn_dev_name || !fn_open || !fn_alloc_pd ||
+                !fn_create_cq || !fn_create_qp || !fn_modify_qp || !fn_reg_mr || !fn_query_gid) {
+                local_ready = 0;
             }
         }
-        const char* picked_name = fn_dev_name(picked);
-        ctx_ = fn_open(picked);
-        fn_free_devs(devs);
-        if (!ctx_) { shutdown(); return false; }
 
+        const char* picked_name = nullptr;
         int gid_idx = 3;
         if (const char* env_gid = std::getenv("NCCL_IB_GID_INDEX")) gid_idx = std::atoi(env_gid);
-
         ibv_gid local_gid{};
-        if (fn_query_gid(ctx_, 1, gid_idx, &local_gid) != 0) { shutdown(); return false; }
         ibv_port_attr pattr{};
         ibv_mtu mtu = IBV_MTU_4096;
-        if (fn_query_port && fn_query_port(ctx_, 1, &pattr) == 0) {
-            mtu = pattr.active_mtu;
+
+        if (local_ready) {
+            int n_devs = 0;
+            ibv_device** devs = fn_get_devs(&n_devs);
+            if (!devs || n_devs <= 0) {
+                if (devs) fn_free_devs(devs);
+                local_ready = 0;
+            } else {
+                const char* want_hca = std::getenv("NCCL_IB_HCA");
+                ibv_device* picked = devs[0];
+                if (want_hca && want_hca[0]) {
+                    for (int i = 0; i < n_devs; ++i) {
+                        const char* nm = fn_dev_name(devs[i]);
+                        if (nm && std::strcmp(nm, want_hca) == 0) { picked = devs[i]; break; }
+                    }
+                }
+                picked_name = fn_dev_name(picked);
+                ctx_ = fn_open(picked);
+                fn_free_devs(devs);
+                if (!ctx_) local_ready = 0;
+            }
         }
 
-        pd_ = fn_alloc_pd(ctx_);
-        cq_ = pd_ ? fn_create_cq(ctx_, 32, nullptr, nullptr, 0) : nullptr;
-        if (!pd_ || !cq_) { shutdown(); return false; }
-
-        if (cudaHostAlloc(&send_buf_, 2 * kSlotBytes, cudaHostAllocMapped) != cudaSuccess ||
-            cudaHostAlloc(&recv_buf_, 2 * kSlotBytes, cudaHostAllocMapped) != cudaSuccess) {
-            shutdown();
-            return false;
+        if (local_ready) {
+            if (fn_query_gid(ctx_, 1, gid_idx, &local_gid) != 0) local_ready = 0;
+            if (local_ready && fn_query_port && fn_query_port(ctx_, 1, &pattr) == 0) mtu = pattr.active_mtu;
         }
-        std::memset(send_buf_, 0, 2 * kSlotBytes);
-        std::memset(recv_buf_, 0, 2 * kSlotBytes);
+        if (local_ready) {
+            pd_ = fn_alloc_pd(ctx_);
+            cq_ = pd_ ? fn_create_cq(ctx_, 32, nullptr, nullptr, 0) : nullptr;
+            if (!pd_ || !cq_) local_ready = 0;
+        }
+        if (local_ready) {
+            if (cudaHostAlloc(&send_buf_, 2 * kSlotBytes, cudaHostAllocMapped) != cudaSuccess ||
+                cudaHostAlloc(&recv_buf_, 2 * kSlotBytes, cudaHostAllocMapped) != cudaSuccess) {
+                local_ready = 0;
+            } else {
+                std::memset(send_buf_, 0, 2 * kSlotBytes);
+                std::memset(recv_buf_, 0, 2 * kSlotBytes);
+                int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+                send_mr_ = fn_reg_mr(pd_, send_buf_, 2 * kSlotBytes, access);
+                recv_mr_ = fn_reg_mr(pd_, recv_buf_, 2 * kSlotBytes, access);
+                if (!send_mr_ || !recv_mr_) local_ready = 0;
+            }
+        }
+        if (local_ready) {
+            ibv_qp_init_attr qinit{};
+            qinit.send_cq = cq_;
+            qinit.recv_cq = cq_;
+            qinit.qp_type = IBV_QPT_RC;
+            qinit.cap.max_send_wr = 16;
+            qinit.cap.max_recv_wr = 16;
+            qinit.cap.max_send_sge = 1;
+            qinit.cap.max_recv_sge = 1;
+            qinit.cap.max_inline_data = 256;
+            qp_ = fn_create_qp(pd_, &qinit);
+            if (!qp_) local_ready = 0;
+        }
+        if (local_ready) {
+            ibv_qp_attr attr{};
+            attr.qp_state = IBV_QPS_INIT;
+            attr.pkey_index = 0;
+            attr.port_num = 1;
+            attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+            if (fn_modify_qp(qp_, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0) {
+                local_ready = 0;
+            }
+        }
 
-        int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
-        send_mr_ = fn_reg_mr(pd_, send_buf_, 2 * kSlotBytes, access);
-        recv_mr_ = fn_reg_mr(pd_, recv_buf_, 2 * kSlotBytes, access);
-        if (!send_mr_ || !recv_mr_) { shutdown(); return false; }
-
-        ibv_qp_init_attr qinit{};
-        qinit.send_cq = cq_;
-        qinit.recv_cq = cq_;
-        qinit.qp_type = IBV_QPT_RC;
-        qinit.cap.max_send_wr = 16;
-        qinit.cap.max_recv_wr = 16;
-        qinit.cap.max_send_sge = 1;
-        qinit.cap.max_recv_sge = 1;
-        qinit.cap.max_inline_data = 256;
-        qp_ = fn_create_qp(pd_, &qinit);
-        if (!qp_) { shutdown(); return false; }
-
-        ibv_qp_attr attr{};
-        attr.qp_state = IBV_QPS_INIT;
-        attr.pkey_index = 0;
-        attr.port_num = 1;
-        attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
-        if (fn_modify_qp(qp_, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0) {
+        if (!exchange_agree(tp_rank, ctrl, local_ready)) {
             shutdown();
             return false;
         }
@@ -482,7 +521,8 @@ public:
             ctrl.send_to_master(&local_ep, sizeof(local_ep));
         }
 
-        std::memset(&attr, 0, sizeof(attr));
+        uint8_t rts_ok = 1;
+        ibv_qp_attr attr{};
         attr.qp_state = IBV_QPS_RTR;
         attr.path_mtu = mtu;
         attr.dest_qp_num = peer_ep.qpn;
@@ -497,21 +537,31 @@ public:
         std::memcpy(attr.ah_attr.grh.dgid.raw, peer_ep.gid, 16);
         int rtr_mask = IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
                        IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER;
-        if (fn_modify_qp(qp_, &attr, rtr_mask) != 0) { shutdown(); return false; }
+        if (fn_modify_qp(qp_, &attr, rtr_mask) != 0) rts_ok = 0;
 
-        std::memset(&attr, 0, sizeof(attr));
-        attr.qp_state = IBV_QPS_RTS;
-        attr.timeout = 14;
-        attr.retry_cnt = 7;
-        attr.rnr_retry = 7;
-        attr.sq_psn = 0;
-        attr.max_rd_atomic = 1;
-        int rts_mask = IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
-                       IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC;
-        if (fn_modify_qp(qp_, &attr, rts_mask) != 0) { shutdown(); return false; }
+        if (rts_ok) {
+            std::memset(&attr, 0, sizeof(attr));
+            attr.qp_state = IBV_QPS_RTS;
+            attr.timeout = 14;
+            attr.retry_cnt = 7;
+            attr.rnr_retry = 7;
+            attr.sq_psn = 0;
+            attr.max_rd_atomic = 1;
+            int rts_mask = IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
+                           IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC;
+            if (fn_modify_qp(qp_, &attr, rts_mask) != 0) rts_ok = 0;
+        }
+
+        if (!exchange_agree(tp_rank, ctrl, rts_ok)) {
+            shutdown();
+            return false;
+        }
 
         peer_recv_addr_ = peer_ep.recv_addr;
         peer_recv_rkey_ = peer_ep.recv_rkey;
+        max_send_tag_ = 0;
+        max_recv_tag_ = 0;
+        seq_ = 0;
         ready_ = true;
         fprintf(stderr, "[warpgrid-tp] Direct RoCE RDMA AllReduce active on %s (gid=%d, rank=%d)\n",
                 picked_name ? picked_name : "ib0", gid_idx, tp_rank);
@@ -534,7 +584,7 @@ public:
         sge.lkey = send_mr_->lkey;
 
         ibv_send_wr wr{};
-        wr.wr_id = 0x1000;
+        wr.wr_id = static_cast<uint64_t>(tag);
         wr.sg_list = &sge;
         wr.num_sge = 1;
         wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
@@ -547,9 +597,9 @@ public:
             throw std::runtime_error("Direct RDMA ibv_post_send failed");
         }
 
-        bool got_send = false, got_recv = false;
         ibv_wc wcs[4];
-        while (!got_send || !got_recv) {
+        while (static_cast<int32_t>(max_send_tag_ - tag) < 0 ||
+               static_cast<int32_t>(max_recv_tag_ - tag) < 0) {
             int n = ibv_poll_cq(cq_, 4, wcs);
             if (n < 0) throw std::runtime_error("Direct RDMA ibv_poll_cq failed");
             for (int i = 0; i < n; ++i) {
@@ -557,9 +607,11 @@ public:
                     throw std::runtime_error("Direct RDMA WC error: " + std::to_string(wcs[i].status));
                 }
                 if (wcs[i].opcode == IBV_WC_RDMA_WRITE) {
-                    got_send = true;
+                    uint32_t stag = static_cast<uint32_t>(wcs[i].wr_id);
+                    if (static_cast<int32_t>(stag - max_send_tag_) > 0) max_send_tag_ = stag;
                 } else if (wcs[i].opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
-                    got_recv = true;
+                    uint32_t rtag = ntohl(wcs[i].imm_data);
+                    if (static_cast<int32_t>(rtag - max_recv_tag_) > 0) max_recv_tag_ = rtag;
                     post_recv_one();
                 }
             }
