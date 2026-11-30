@@ -56,6 +56,7 @@ Inkling2Model::~Inkling2Model() {
     if (h_moe_wts) cudaFreeHost(h_moe_wts);
     if (h_moe_packed_tok) cudaFreeHost(h_moe_packed_tok);
     if (h_moe_packed_wt) cudaFreeHost(h_moe_packed_wt);
+    for (int s = 0; s < 8; ++s) free_slot_vision_local(s);
     for (void* p : extra_allocs) cudaFree(p);
     if (cublas_lt) cublasLtDestroy(cublas_lt);
     if (cublas) cublasDestroy(cublas);
@@ -620,6 +621,10 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     d_last_aux = (__nv_bfloat16*)alloc_gpu((size_t)n_ds_slots * 4 * D * sizeof(__nv_bfloat16));
 
     for (int s = 0; s < max_slots; ++s) reset_cache(s);
+    {
+        std::vector<uint8_t> vis_scratch;
+        vision.try_load(st, cfg, vis_scratch);
+    }
     CHECK_CUDA(cudaStreamSynchronize(stream));
     auto t1 = std::chrono::steady_clock::now();
     double sec = std::chrono::duration<double>(t1 - t0).count();
@@ -1099,6 +1104,11 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
 
     // stack[0] = embed_norm(embed(tokens))
     launch_embed_norm(d_tokens, embed_w, embed_norm_w, d_stack, T, D, cfg.rms_norm_eps, stream);
+    if (slot_id >= 0 && slot_id < 8 && slot_vis_count[slot_id] > 0 && dev_pos == nullptr) {
+        launch_vision_scatter_embeds(
+            d_stack, d_slot_vis_embeds[slot_id], d_slot_vis_pos[slot_id],
+            slot_vis_count[slot_id], start_pos, T, D, stream);
+    }
 
     int num_blocks = 0;
     int prelude_blocks = 0;
@@ -2079,6 +2089,94 @@ void Inkling2Model::forward_logits(const int32_t* h_tokens, int T, int start_pos
     CHECK_CUDA(cudaStreamSynchronize(stream));
 }
 
+void Inkling2Model::free_slot_vision_local(int slot_id) {
+    if (slot_id < 0 || slot_id >= 8) return;
+    if (d_slot_vis_embeds[slot_id]) {
+        cudaFree(d_slot_vis_embeds[slot_id]);
+        d_slot_vis_embeds[slot_id] = nullptr;
+    }
+    if (d_slot_vis_pos[slot_id]) {
+        cudaFree(d_slot_vis_pos[slot_id]);
+        d_slot_vis_pos[slot_id] = nullptr;
+    }
+    slot_vis_count[slot_id] = 0;
+}
+
+void Inkling2Model::clear_slot_vision(int slot_id) {
+    if (slot_id < 0 || slot_id >= 8) return;
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::ClearSlotVision;
+        c.slot_id = slot_id;
+        tp_comm.ctrl.broadcast_cmd(c, {}, {}, {});
+    }
+    if (d_slot_vis_embeds[slot_id] || d_slot_vis_pos[slot_id]) {
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+    }
+    free_slot_vision_local(slot_id);
+}
+
+void Inkling2Model::prepare_slot_vision(
+    int slot_id,
+    const std::vector<PreprocessedImage>& images,
+    const std::vector<int32_t>& prompt_ids,
+    int32_t image_token_id)
+{
+    if (slot_id < 0 || slot_id >= 8) throw std::runtime_error("prepare_slot_vision: invalid slot_id");
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::PrepareSlotVision;
+        c.slot_id = slot_id;
+        c.T = static_cast<int32_t>(images.size());
+        c.extra = image_token_id;
+        tp_comm.ctrl.broadcast_cmd(c, prompt_ids, {}, {});
+        for (const auto& img : images) {
+            int32_t hdr[3] = {
+                img.grid_h, img.grid_w,
+                static_cast<int32_t>(img.patches_f32.size())
+            };
+            tp_comm.ctrl.broadcast_bytes(hdr, sizeof(hdr));
+            if (hdr[2] > 0) {
+                tp_comm.ctrl.broadcast_bytes(
+                    img.patches_f32.data(), static_cast<size_t>(hdr[2]) * sizeof(float));
+            }
+        }
+    }
+    if (d_slot_vis_embeds[slot_id] || d_slot_vis_pos[slot_id]) {
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+    }
+    free_slot_vision_local(slot_id);
+    if (images.empty() || !vision.loaded) return;
+
+    std::vector<int32_t> pos_list;
+    for (int32_t p = 0; p < static_cast<int32_t>(prompt_ids.size()); ++p) {
+        if (prompt_ids[static_cast<size_t>(p)] == image_token_id) {
+            pos_list.push_back(p);
+        }
+    }
+    int total_vis = 0;
+    for (const auto& img : images) total_vis += img.num_tokens();
+    if (static_cast<int>(pos_list.size()) != total_vis) {
+        throw std::runtime_error("prepare_slot_vision: image token count mismatch");
+    }
+    if (total_vis <= 0) return;
+
+    int D = cfg.hidden_size;
+    CHECK_CUDA(cudaMalloc(&d_slot_vis_embeds[slot_id], (size_t)total_vis * D * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_slot_vis_pos[slot_id], (size_t)total_vis * sizeof(int32_t)));
+    CHECK_CUDA(cudaMemcpyAsync(
+        d_slot_vis_pos[slot_id], pos_list.data(),
+        (size_t)total_vis * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+
+    int offset = 0;
+    for (const auto& img : images) {
+        vision.encode_image(
+            img, d_slot_vis_embeds[slot_id] + (int64_t)offset * D, cublas, stream);
+        offset += img.num_tokens();
+    }
+    slot_vis_count[slot_id] = total_vis;
+}
+
 void Inkling2Model::shutdown_tp_workers() {
     if (tp_size > 1 && tp_rank == 0) {
         TpStepCmd c{};
@@ -2133,6 +2231,26 @@ void Inkling2Model::run_tp_worker_loop() {
                 break;
             case TpOp::CommitDspark:
                 commit_dspark_context(cmd.T, cmd.start_pos, cmd.slot_id, cmd.extra);
+                break;
+            case TpOp::PrepareSlotVision: {
+                std::vector<PreprocessedImage> imgs(static_cast<size_t>(std::max(0, cmd.T)));
+                for (int i = 0; i < cmd.T; ++i) {
+                    int32_t hdr[3] = {};
+                    tp_comm.ctrl.recv_bytes(hdr, sizeof(hdr));
+                    imgs[static_cast<size_t>(i)].grid_h = hdr[0];
+                    imgs[static_cast<size_t>(i)].grid_w = hdr[1];
+                    imgs[static_cast<size_t>(i)].patches_f32.resize(static_cast<size_t>(std::max(0, hdr[2])));
+                    if (hdr[2] > 0) {
+                        tp_comm.ctrl.recv_bytes(
+                            imgs[static_cast<size_t>(i)].patches_f32.data(),
+                            static_cast<size_t>(hdr[2]) * sizeof(float));
+                    }
+                }
+                prepare_slot_vision(cmd.slot_id, imgs, toks, cmd.extra);
+                break;
+            }
+            case TpOp::ClearSlotVision:
+                clear_slot_vision(cmd.slot_id);
                 break;
         }
     }

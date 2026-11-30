@@ -1,6 +1,7 @@
 #pragma once
 #include "../config.hpp"
 #include "../safetensors.hpp"
+#include "../vision_preprocess.hpp"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -74,6 +75,10 @@ public:
     void save_imatrix(const std::string& path) const;
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
+    bool has_vision() const;
+    void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
+                             const std::vector<int32_t>& prompt_ids, int32_t image_token_id);
+    void clear_slot_vision(int slot_id);
 
 private:
     std::unique_ptr<Impl> impl_;

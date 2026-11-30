@@ -7,7 +7,7 @@
 </h3>
 
 <p align="center">
-  <strong>Native CUDA &amp; Apple Metal · Multi-Node TP=2 RoCE RDMA · 1.18s Cold Boot · Batched DFlash 2 · 1.11M Live KV Tokens</strong>
+  <strong>Native CUDA &amp; Apple Metal · Multimodal Vision · Multi-Node TP=2 RoCE RDMA · 1.18s Cold Boot · Batched DFlash 2 · 2.10M Live KV Tokens</strong>
 </p>
 
 ---
@@ -94,6 +94,7 @@ Measured end-to-end over the live OpenAI-compatible HTTP/SSE server (`./warpgrid
 - **Compact `Q3_G64` / `Q2_G64` Native MoE Quantizer (`scripts/quantize_q2.py`):** Activation-`imatrix` Lloyd-Max bit-split 3-bit (`Q3_G64`, 3.5 bpw) and 2-bit (`Q2_G64`, 2.5 bpw) MoE weights (`18×Q3_G64 + 6×Q2_G64`) + automatic `low_mem` BF16-dense release (−1.2 GiB), delivering **90.0% HumanEval Pass@1 (93.8% retention vs 18 GiB NVFP4)** and **25.45 tok/s** coding with DFlash 2 on a **16 GB Apple M4 Mac mini** (**+58%** vs `llama.cpp` `IQ2_XXS`).
 - **Full-Step CUDA Graphs:** Captured per-`T` (`1..8`) single-slot verify, per-`B` (`1..8`) parallel decode, batched `B=2` speculative verify, and graphed DSpark / DFlash 2 drafting.
 - **Paged Radix Prefix Cache & Chunked Prefill Interleaving:** Block-size 64 paged FP8 global KV with cross-slot refcounted sharing, LRU eviction, leader/follower concurrent prefix deduplication, and chunked prefill interleaving — delivering **9.4×–656.9×** warm TTFT speedups and **`1.58s` vs `80.49s` (51×) TTFT separation** on `c=8 @ 30K` (4 shared / 4 unshared, `99.87%` cross-slot cache hit) while reporting `usage.prompt_tokens_details.cached_tokens`.
+- **Native Multimodal Vision (`Inkling2VisionModel`, CUDA `TP=1/TP=2` & Apple Metal):** End-to-end 23-layer ViT (`16×64`, 2D axial pairwise RoPE, bilinear `32×32` position interpolation, `2×2` spatial merger `4096 → 2304` BF16) with zero-dependency PNG/JPEG base64 `data:image/...` decoding (`third_party/stb_image.h`), replicated `TP=2` image broadcast, pre-decode decompression-bomb bounds, and **0.0% impact on text-only performance** (gracefully skipped on `--drop-vision` checkpoints).
 
 ---
 
@@ -101,17 +102,17 @@ Measured end-to-end over the live OpenAI-compatible HTTP/SSE server (`./warpgrid
 
 ### 1. Install (Prebuilt Binary or Build from Source)
 
-**Option A — Download a prebuilt binary** from [GitHub Releases (`v0.3.1`)](https://github.com/cglab-public/warpgrid/releases/tag/v0.3.1):
+**Option A — Download a prebuilt binary** from [GitHub Releases (`v0.3.2`)](https://github.com/cglab-public/warpgrid/releases/tag/v0.3.2):
 
 ```bash
 # macOS Apple Silicon (arm64, macOS 15+, Metal)
-curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.3.1/warpgrid-v0.3.1-macos-arm64.tar.gz | tar -xz
+curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.3.2/warpgrid-v0.3.2-macos-arm64.tar.gz | tar -xz
 
 # NVIDIA DGX Spark (Linux aarch64, GB10 sm_121a, CUDA 13.0)
-curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.3.1/warpgrid-v0.3.1-linux-aarch64-dgx-spark-cuda13.tar.gz | tar -xz
+curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.3.2/warpgrid-v0.3.2-linux-aarch64-dgx-spark-cuda13.tar.gz | tar -xz
 ```
 
-*(Checksums are included in `SHA256SUMS.txt` on the [release page](https://github.com/cglab-public/warpgrid/releases/tag/v0.3.1).)*
+*(Checksums are included in `SHA256SUMS.txt` on the [release page](https://github.com/cglab-public/warpgrid/releases/tag/v0.3.2).)*
 
 **Option B — Build from source** (auto-detects macOS/Metal or Linux/CUDA):
 - **macOS (Apple Silicon M3/M4/M5):** Requires Xcode Command Line Tools (`clang++`, Metal framework; optional `xcrun metal` toolchain for precompiled `.metallib` embedding).
