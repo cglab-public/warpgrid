@@ -335,16 +335,34 @@ kernel void attn_res_kernel(
     for (uint n = 0; n < N; ++n) {
         float sum_sq = 0.0f;
         float dot = 0.0f;
-        for (uint d = tid; d < p.D; d += tg_size) {
-            float x;
-            if (n < p.num_stack) {
-                x = float(stack[long(n) * long(p.stack_stride) + row_off + long(d)]);
-            } else {
-                x = float(last[row_off + long(d)]);
-                if (p.has_addend != 0u) x += float(addend[row_off + long(d)]);
+        uint d4 = p.D >> 2;
+        if ((p.D & 3u) == 0u) {
+            device const float4* q4 = reinterpret_cast<device const float4*>(q_ptr);
+            for (uint i = tid; i < d4; i += tg_size) {
+                float4 x4;
+                if (n < p.num_stack) {
+                    x4 = float4(reinterpret_cast<device const bfloat4*>(stack + long(n) * long(p.stack_stride) + row_off)[i]);
+                } else {
+                    x4 = float4(reinterpret_cast<device const bfloat4*>(last + row_off)[i]);
+                    if (p.has_addend != 0u) {
+                        x4 += float4(reinterpret_cast<device const bfloat4*>(addend + row_off)[i]);
+                    }
+                }
+                sum_sq += metal::dot(x4, x4);
+                dot += metal::dot(q4[i], x4);
             }
-            sum_sq += x * x;
-            dot += q_ptr[d] * x;
+        } else {
+            for (uint d = tid; d < p.D; d += tg_size) {
+                float x;
+                if (n < p.num_stack) {
+                    x = float(stack[long(n) * long(p.stack_stride) + row_off + long(d)]);
+                } else {
+                    x = float(last[row_off + long(d)]);
+                    if (p.has_addend != 0u) x += float(addend[row_off + long(d)]);
+                }
+                sum_sq += x * x;
+                dot += q_ptr[d] * x;
+            }
         }
         sum_sq = tg_reduce_sum(sum_sq, tid, tg_size, sm);
         dot = tg_reduce_sum(dot, tid, tg_size, sm);
@@ -2843,6 +2861,48 @@ kernel void moe_group_tokens_kernel(
     }
 }
 
+kernel void moe_group_tokens_active_kernel(
+    device const int* topk_ids [[buffer(0)]],
+    device uint* offsets       [[buffer(1)]],
+    device uint* sorted_tk     [[buffer(2)]],
+    device uint* active_exp    [[buffer(3)]],
+    device uint* active_cnt    [[buffer(4)]],
+    constant MoeGroupParams& p [[buffer(5)]],
+    uint tid                   [[thread_index_in_threadgroup]])
+{
+    threadgroup uint counts[128];
+    threadgroup uint starts[128];
+    uint cnt = 0u;
+    if (tid < p.E) {
+        for (uint i = 0u; i < p.total_tk; ++i) {
+            if (topk_ids[i] == int(tid)) cnt += 1u;
+        }
+        counts[tid] = cnt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint acc = 0u;
+        uint na = 0u;
+        for (uint e = 0u; e < p.E; ++e) {
+            starts[e] = acc;
+            offsets[e] = acc;
+            if (counts[e] > 0u) active_exp[na++] = e;
+            acc += counts[e];
+        }
+        offsets[p.E] = acc;
+        active_cnt[0] = na;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < p.E) {
+        uint pos = starts[tid];
+        for (uint i = 0u; i < p.total_tk; ++i) {
+            if (topk_ids[i] == int(tid)) {
+                sorted_tk[pos++] = i;
+            }
+        }
+    }
+}
+
 #if __METAL_VERSION__ >= 400
 kernel void moe_build_tiles64_kernel(
     device const uint* offsets [[buffer(0)]],
@@ -4719,6 +4779,61 @@ kernel void softcap_argmax_kernel(
     }
 }
 
+kernel void bf16_small_gemm_kernel(
+    device const bfloat* X   [[buffer(0)]],
+    device const bfloat* W   [[buffer(1)]],
+    device bfloat* Y_bf16    [[buffer(2)]],
+    device float* Y_fp32     [[buffer(3)]],
+    constant GemvParams& p   [[buffer(4)]],
+    uint tgid                [[threadgroup_position_in_grid]],
+    uint lane                [[thread_index_in_simdgroup]])
+{
+    uint n = tgid;
+    if (n >= p.N) return;
+    uint M = p.M;
+    uint k4 = p.K >> 2;
+    device const bfloat4* w4 = reinterpret_cast<device const bfloat4*>(W + long(n) * long(p.K));
+    device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(X);
+    device const bfloat4* x1 = (M > 1u) ? reinterpret_cast<device const bfloat4*>(X + long(1u) * long(p.K)) : x0;
+    device const bfloat4* x2 = (M > 2u) ? reinterpret_cast<device const bfloat4*>(X + long(2u) * long(p.K)) : x0;
+    device const bfloat4* x3 = (M > 3u) ? reinterpret_cast<device const bfloat4*>(X + long(3u) * long(p.K)) : x0;
+    device const bfloat4* x4 = (M > 4u) ? reinterpret_cast<device const bfloat4*>(X + long(4u) * long(p.K)) : x0;
+    device const bfloat4* x5 = (M > 5u) ? reinterpret_cast<device const bfloat4*>(X + long(5u) * long(p.K)) : x0;
+    device const bfloat4* x6 = (M > 6u) ? reinterpret_cast<device const bfloat4*>(X + long(6u) * long(p.K)) : x0;
+    device const bfloat4* x7 = (M > 7u) ? reinterpret_cast<device const bfloat4*>(X + long(7u) * long(p.K)) : x0;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (uint i = lane; i < k4; i += 32u) {
+        float4 wv = float4(w4[i]);
+        a0 += dot(wv, float4(x0[i]));
+        a1 += dot(wv, float4(x1[i]));
+        if (M > 2u) a2 += dot(wv, float4(x2[i]));
+        if (M > 3u) a3 += dot(wv, float4(x3[i]));
+        if (M > 4u) a4 += dot(wv, float4(x4[i]));
+        if (M > 5u) a5 += dot(wv, float4(x5[i]));
+        if (M > 6u) a6 += dot(wv, float4(x6[i]));
+        if (M > 7u) a7 += dot(wv, float4(x7[i]));
+    }
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
+    if (M > 2u) a2 = simd_sum(a2);
+    if (M > 3u) a3 = simd_sum(a3);
+    if (M > 4u) a4 = simd_sum(a4);
+    if (M > 5u) a5 = simd_sum(a5);
+    if (M > 6u) a6 = simd_sum(a6);
+    if (M > 7u) a7 = simd_sum(a7);
+
+    if (lane == 0u) {
+        float vals[8] = {a0, a1, a2, a3, a4, a5, a6, a7};
+        for (uint m = 0u; m < M; ++m) {
+            long idx = long(m) * long(p.N) + long(n);
+            if (p.out_fp32 != 0u) Y_fp32[idx] = vals[m];
+            else Y_bf16[idx] = bfloat(vals[m]);
+        }
+    }
+}
+
 kernel void fp8_small_gemm_kernel(
     device const bfloat* X   [[buffer(0)]],
     device const uchar* W8   [[buffer(1)]],
@@ -5575,11 +5690,11 @@ kernel void moe_nvfp4_w13_dedup_kernel(
     device const uchar* sg = w13_scale + (exp_base + row_g) * scale_D;
     device const uchar* su = w13_scale + (exp_base + row_u) * scale_D;
 
-    for (uint idx = s0; idx < s1; idx += 4u) {
-        uint n = min(4u, s1 - idx);
-        uint tk0 = sorted_tk[idx];
-        device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x + long(tk0 / p.K) * long(p.D));
-        if (n == 1u) {
+    for (uint idx = s0; idx < s1; ) {
+        uint rem = s1 - idx;
+        if (rem == 1u) {
+            uint tk0 = sorted_tk[idx];
+            device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x + long(tk0 / p.K) * long(p.D));
             float ag0 = 0.0f, au0 = 0.0f;
             for (uint blk = lane; blk < uint(scale_D); blk += 32u) {
                 float bsg = kE4M3Lut[sg[blk]];
@@ -5613,8 +5728,95 @@ kernel void moe_nvfp4_w13_dedup_kernel(
                 float uc = safe_tanh(au0 / p.up_cap) * p.up_cap;
                 act_out[long(tk0) * long(p.inter) + long(j)] = float(bfloat((gc * sig * uc) * topk_wts[tk0]));
             }
+            idx += 1u;
             continue;
         }
+        if (rem >= 5u) {
+            uint n = min(8u, rem);
+            uint tk0 = sorted_tk[idx + 0u];
+            uint tk1 = sorted_tk[idx + 1u];
+            uint tk2 = sorted_tk[idx + 2u];
+            uint tk3 = sorted_tk[idx + 3u];
+            uint tk4 = sorted_tk[idx + 4u];
+            uint tk5 = (n > 5u) ? sorted_tk[idx + 5u] : tk0;
+            uint tk6 = (n > 6u) ? sorted_tk[idx + 6u] : tk0;
+            uint tk7 = (n > 7u) ? sorted_tk[idx + 7u] : tk0;
+
+            device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x + long(tk0 / p.K) * long(p.D));
+            device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x + long(tk1 / p.K) * long(p.D));
+            device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(x + long(tk2 / p.K) * long(p.D));
+            device const bfloat4* x3 = reinterpret_cast<device const bfloat4*>(x + long(tk3 / p.K) * long(p.D));
+            device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x + long(tk4 / p.K) * long(p.D));
+            device const bfloat4* x5 = reinterpret_cast<device const bfloat4*>(x + long(tk5 / p.K) * long(p.D));
+            device const bfloat4* x6 = reinterpret_cast<device const bfloat4*>(x + long(tk6 / p.K) * long(p.D));
+            device const bfloat4* x7 = reinterpret_cast<device const bfloat4*>(x + long(tk7 / p.K) * long(p.D));
+
+            float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f, ag4 = 0.0f, ag5 = 0.0f, ag6 = 0.0f, ag7 = 0.0f;
+            float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f, au4 = 0.0f, au5 = 0.0f, au6 = 0.0f, au7 = 0.0f;
+
+            for (uint blk = lane; blk < uint(scale_D); blk += 32u) {
+                float bsg = kE4M3Lut[sg[blk]];
+                float bsu = kE4M3Lut[su[blk]];
+                uint2 bg = wg2[blk];
+                uint2 bu = wu2[blk];
+                float lg0 = 0.0f, lg1 = 0.0f, lg2 = 0.0f, lg3 = 0.0f, lg4 = 0.0f, lg5 = 0.0f, lg6 = 0.0f, lg7 = 0.0f;
+                float lu0 = 0.0f, lu1 = 0.0f, lu2 = 0.0f, lu3 = 0.0f, lu4 = 0.0f, lu5 = 0.0f, lu6 = 0.0f, lu7 = 0.0f;
+                for (uint h = 0u; h < 2u; ++h) {
+                    uint bw_g = (h == 0u) ? bg.x : bg.y;
+                    uint bw_u = (h == 0u) ? bu.x : bu.y;
+                    for (uint q = 0u; q < 2u; ++q) {
+                        uint bg0 = (bw_g >> (q * 16u)) & 0xFFu;
+                        uint bg1 = (bw_g >> (q * 16u + 8u)) & 0xFFu;
+                        uint bu0 = (bw_u >> (q * 16u)) & 0xFFu;
+                        uint bu1 = (bw_u >> (q * 16u + 8u)) & 0xFFu;
+                        float4 fg = float4(kE2M1Lut[bg0 & 0xFu], kE2M1Lut[bg0 >> 4], kE2M1Lut[bg1 & 0xFu], kE2M1Lut[bg1 >> 4]);
+                        float4 fu = float4(kE2M1Lut[bu0 & 0xFu], kE2M1Lut[bu0 >> 4], kE2M1Lut[bu1 & 0xFu], kE2M1Lut[bu1 >> 4]);
+                        uint off = blk * 4u + h * 2u + q;
+                        float4 v0 = float4(x0[off]); lg0 += dot(fg, v0); lu0 += dot(fu, v0);
+                        float4 v1 = float4(x1[off]); lg1 += dot(fg, v1); lu1 += dot(fu, v1);
+                        float4 v2 = float4(x2[off]); lg2 += dot(fg, v2); lu2 += dot(fu, v2);
+                        float4 v3 = float4(x3[off]); lg3 += dot(fg, v3); lu3 += dot(fu, v3);
+                        float4 v4 = float4(x4[off]); lg4 += dot(fg, v4); lu4 += dot(fu, v4);
+                        if (n > 5u) { float4 v5 = float4(x5[off]); lg5 += dot(fg, v5); lu5 += dot(fu, v5); }
+                        if (n > 6u) { float4 v6 = float4(x6[off]); lg6 += dot(fg, v6); lu6 += dot(fu, v6); }
+                        if (n > 7u) { float4 v7 = float4(x7[off]); lg7 += dot(fg, v7); lu7 += dot(fu, v7); }
+                    }
+                }
+                ag0 = fma(lg0, bsg, ag0); au0 = fma(lu0, bsu, au0);
+                ag1 = fma(lg1, bsg, ag1); au1 = fma(lu1, bsu, au1);
+                ag2 = fma(lg2, bsg, ag2); au2 = fma(lu2, bsu, au2);
+                ag3 = fma(lg3, bsg, ag3); au3 = fma(lu3, bsu, au3);
+                ag4 = fma(lg4, bsg, ag4); au4 = fma(lu4, bsu, au4);
+                if (n > 5u) { ag5 = fma(lg5, bsg, ag5); au5 = fma(lu5, bsu, au5); }
+                if (n > 6u) { ag6 = fma(lg6, bsg, ag6); au6 = fma(lu6, bsu, au6); }
+                if (n > 7u) { ag7 = fma(lg7, bsg, ag7); au7 = fma(lu7, bsu, au7); }
+            }
+            ag0 = simd_sum(ag0) * gscale; au0 = simd_sum(au0) * gscale;
+            ag1 = simd_sum(ag1) * gscale; au1 = simd_sum(au1) * gscale;
+            ag2 = simd_sum(ag2) * gscale; au2 = simd_sum(au2) * gscale;
+            ag3 = simd_sum(ag3) * gscale; au3 = simd_sum(au3) * gscale;
+            ag4 = simd_sum(ag4) * gscale; au4 = simd_sum(au4) * gscale;
+            if (n > 5u) { ag5 = simd_sum(ag5) * gscale; au5 = simd_sum(au5) * gscale; }
+            if (n > 6u) { ag6 = simd_sum(ag6) * gscale; au6 = simd_sum(au6) * gscale; }
+            if (n > 7u) { ag7 = simd_sum(ag7) * gscale; au7 = simd_sum(au7) * gscale; }
+            if (lane == 0u) {
+                uint tks[8] = {tk0, tk1, tk2, tk3, tk4, tk5, tk6, tk7};
+                float gs[8] = {ag0, ag1, ag2, ag3, ag4, ag5, ag6, ag7};
+                float us[8] = {au0, au1, au2, au3, au4, au5, au6, au7};
+                for (uint qi = 0u; qi < n; ++qi) {
+                    float sig = 1.0f / (1.0f + exp(-gs[qi]));
+                    float gc = safe_tanh(gs[qi] / p.gate_cap) * p.gate_cap;
+                    float uc = safe_tanh(us[qi] / p.up_cap) * p.up_cap;
+                    float y = (gc * sig * uc) * topk_wts[tks[qi]];
+                    act_out[long(tks[qi]) * long(p.inter) + long(j)] = float(bfloat(y));
+                }
+            }
+            idx += n;
+            continue;
+        }
+        uint n = min(4u, rem);
+        uint tk0 = sorted_tk[idx];
+        device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x + long(tk0 / p.K) * long(p.D));
         uint tk1 = sorted_tk[idx + 1u];
         uint tk2 = (n > 2u) ? sorted_tk[idx + 2u] : tk0;
         uint tk3 = (n > 3u) ? sorted_tk[idx + 3u] : tk0;
@@ -5646,19 +5848,20 @@ kernel void moe_nvfp4_w13_dedup_kernel(
                     uint off = blk * 4u + h * 2u + q;
                     float4 v0 = float4(x0[off]);
                     lg0 += dot(fg, v0); lu0 += dot(fu, v0);
-                    if (n > 1u) { float4 v1 = float4(x1[off]); lg1 += dot(fg, v1); lu1 += dot(fu, v1); }
+                    float4 v1 = float4(x1[off]);
+                    lg1 += dot(fg, v1); lu1 += dot(fu, v1);
                     if (n > 2u) { float4 v2 = float4(x2[off]); lg2 += dot(fg, v2); lu2 += dot(fu, v2); }
                     if (n > 3u) { float4 v3 = float4(x3[off]); lg3 += dot(fg, v3); lu3 += dot(fu, v3); }
                 }
             }
             ag0 = fma(lg0, bsg, ag0); au0 = fma(lu0, bsu, au0);
-            if (n > 1u) { ag1 = fma(lg1, bsg, ag1); au1 = fma(lu1, bsu, au1); }
+            ag1 = fma(lg1, bsg, ag1); au1 = fma(lu1, bsu, au1);
             if (n > 2u) { ag2 = fma(lg2, bsg, ag2); au2 = fma(lu2, bsu, au2); }
             if (n > 3u) { ag3 = fma(lg3, bsg, ag3); au3 = fma(lu3, bsu, au3); }
         }
 
         ag0 = simd_sum(ag0) * gscale; au0 = simd_sum(au0) * gscale;
-        if (n > 1u) { ag1 = simd_sum(ag1) * gscale; au1 = simd_sum(au1) * gscale; }
+        ag1 = simd_sum(ag1) * gscale; au1 = simd_sum(au1) * gscale;
         if (n > 2u) { ag2 = simd_sum(ag2) * gscale; au2 = simd_sum(au2) * gscale; }
         if (n > 3u) { ag3 = simd_sum(ag3) * gscale; au3 = simd_sum(au3) * gscale; }
 
@@ -5674,6 +5877,366 @@ kernel void moe_nvfp4_w13_dedup_kernel(
                 act_out[long(tks[qi]) * long(p.inter) + long(j)] = float(bfloat(y));
             }
         }
+        idx += n;
+    }
+}
+
+kernel void moe_nvfp4_w13_dedup_active_kernel(
+    device const bfloat* x         [[buffer(0)]],
+    device const float* topk_wts   [[buffer(1)]],
+    device const uint* offsets     [[buffer(2)]],
+    device const uint* sorted_tk   [[buffer(3)]],
+    device const uchar* w13_u8     [[buffer(4)]],
+    device const uchar* w13_scale  [[buffer(5)]],
+    device const float* w13_amax   [[buffer(6)]],
+    device const float* w13_denom  [[buffer(7)]],
+    device float* act_out          [[buffer(8)]],
+    constant MoeParams& p          [[buffer(9)]],
+    device const uint* active_exp  [[buffer(10)]],
+    device const uint* active_cnt  [[buffer(11)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint sg_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    if (tgid.y >= active_cnt[0]) return;
+    uint expert = active_exp[tgid.y];
+    uint j = tgid.x * 4u + sg_id;
+    if (j >= p.inter) return;
+    uint s0 = offsets[expert];
+    uint s1 = offsets[expert + 1u];
+    if (s0 >= s1) return;
+
+    float gscale = w13_amax[expert] / w13_denom[0];
+    long row_g = long(2u * j);
+    long row_u = long(2u * j + 1u);
+    long half_D = long(p.D / 2u);
+    long scale_D = long(p.D / 16u);
+    long exp_base = long(expert) * long(2u * p.inter);
+
+    device const uint2* wg2 = reinterpret_cast<device const uint2*>(w13_u8 + (exp_base + row_g) * half_D);
+    device const uint2* wu2 = reinterpret_cast<device const uint2*>(w13_u8 + (exp_base + row_u) * half_D);
+    device const uchar* sg = w13_scale + (exp_base + row_g) * scale_D;
+    device const uchar* su = w13_scale + (exp_base + row_u) * scale_D;
+
+    for (uint idx = s0; idx < s1; ) {
+        uint rem = s1 - idx;
+        if (rem == 1u) {
+            uint tk0 = sorted_tk[idx];
+            device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x + long(tk0 / p.K) * long(p.D));
+            float ag0 = 0.0f, au0 = 0.0f;
+            for (uint blk = lane; blk < uint(scale_D); blk += 32u) {
+                float bsg = kE4M3Lut[sg[blk]];
+                float bsu = kE4M3Lut[su[blk]];
+                uint2 bg = wg2[blk];
+                uint2 bu = wu2[blk];
+                float lg0 = 0.0f, lu0 = 0.0f;
+                for (uint h = 0u; h < 2u; ++h) {
+                    uint bw_g = (h == 0u) ? bg.x : bg.y;
+                    uint bw_u = (h == 0u) ? bu.x : bu.y;
+                    for (uint q = 0u; q < 2u; ++q) {
+                        uint bg0 = (bw_g >> (q * 16u)) & 0xFFu;
+                        uint bg1 = (bw_g >> (q * 16u + 8u)) & 0xFFu;
+                        uint bu0 = (bw_u >> (q * 16u)) & 0xFFu;
+                        uint bu1 = (bw_u >> (q * 16u + 8u)) & 0xFFu;
+                        float4 fg = float4(kE2M1Lut[bg0 & 0xFu], kE2M1Lut[bg0 >> 4], kE2M1Lut[bg1 & 0xFu], kE2M1Lut[bg1 >> 4]);
+                        float4 fu = float4(kE2M1Lut[bu0 & 0xFu], kE2M1Lut[bu0 >> 4], kE2M1Lut[bu1 & 0xFu], kE2M1Lut[bu1 >> 4]);
+                        float4 v0 = float4(x0[blk * 4u + h * 2u + q]);
+                        lg0 += dot(fg, v0);
+                        lu0 += dot(fu, v0);
+                    }
+                }
+                ag0 = fma(lg0, bsg, ag0);
+                au0 = fma(lu0, bsu, au0);
+            }
+            ag0 = simd_sum(ag0) * gscale;
+            au0 = simd_sum(au0) * gscale;
+            if (lane == 0u) {
+                float sig = 1.0f / (1.0f + exp(-ag0));
+                float gc = safe_tanh(ag0 / p.gate_cap) * p.gate_cap;
+                float uc = safe_tanh(au0 / p.up_cap) * p.up_cap;
+                act_out[long(tk0) * long(p.inter) + long(j)] = float(bfloat((gc * sig * uc) * topk_wts[tk0]));
+            }
+            idx += 1u;
+            continue;
+        }
+        if (rem >= 5u) {
+            uint n = min(8u, rem);
+            uint tk0 = sorted_tk[idx + 0u];
+            uint tk1 = sorted_tk[idx + 1u];
+            uint tk2 = sorted_tk[idx + 2u];
+            uint tk3 = sorted_tk[idx + 3u];
+            uint tk4 = sorted_tk[idx + 4u];
+            uint tk5 = (n > 5u) ? sorted_tk[idx + 5u] : tk0;
+            uint tk6 = (n > 6u) ? sorted_tk[idx + 6u] : tk0;
+            uint tk7 = (n > 7u) ? sorted_tk[idx + 7u] : tk0;
+
+            device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x + long(tk0 / p.K) * long(p.D));
+            device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x + long(tk1 / p.K) * long(p.D));
+            device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(x + long(tk2 / p.K) * long(p.D));
+            device const bfloat4* x3 = reinterpret_cast<device const bfloat4*>(x + long(tk3 / p.K) * long(p.D));
+            device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x + long(tk4 / p.K) * long(p.D));
+            device const bfloat4* x5 = reinterpret_cast<device const bfloat4*>(x + long(tk5 / p.K) * long(p.D));
+            device const bfloat4* x6 = reinterpret_cast<device const bfloat4*>(x + long(tk6 / p.K) * long(p.D));
+            device const bfloat4* x7 = reinterpret_cast<device const bfloat4*>(x + long(tk7 / p.K) * long(p.D));
+
+            float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f, ag4 = 0.0f, ag5 = 0.0f, ag6 = 0.0f, ag7 = 0.0f;
+            float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f, au4 = 0.0f, au5 = 0.0f, au6 = 0.0f, au7 = 0.0f;
+
+            for (uint blk = lane; blk < uint(scale_D); blk += 32u) {
+                float bsg = kE4M3Lut[sg[blk]];
+                float bsu = kE4M3Lut[su[blk]];
+                uint2 bg = wg2[blk];
+                uint2 bu = wu2[blk];
+                float lg0 = 0.0f, lg1 = 0.0f, lg2 = 0.0f, lg3 = 0.0f, lg4 = 0.0f, lg5 = 0.0f, lg6 = 0.0f, lg7 = 0.0f;
+                float lu0 = 0.0f, lu1 = 0.0f, lu2 = 0.0f, lu3 = 0.0f, lu4 = 0.0f, lu5 = 0.0f, lu6 = 0.0f, lu7 = 0.0f;
+                for (uint h = 0u; h < 2u; ++h) {
+                    uint bw_g = (h == 0u) ? bg.x : bg.y;
+                    uint bw_u = (h == 0u) ? bu.x : bu.y;
+                    for (uint q = 0u; q < 2u; ++q) {
+                        uint bg0 = (bw_g >> (q * 16u)) & 0xFFu;
+                        uint bg1 = (bw_g >> (q * 16u + 8u)) & 0xFFu;
+                        uint bu0 = (bw_u >> (q * 16u)) & 0xFFu;
+                        uint bu1 = (bw_u >> (q * 16u + 8u)) & 0xFFu;
+                        float4 fg = float4(kE2M1Lut[bg0 & 0xFu], kE2M1Lut[bg0 >> 4], kE2M1Lut[bg1 & 0xFu], kE2M1Lut[bg1 >> 4]);
+                        float4 fu = float4(kE2M1Lut[bu0 & 0xFu], kE2M1Lut[bu0 >> 4], kE2M1Lut[bu1 & 0xFu], kE2M1Lut[bu1 >> 4]);
+                        uint off = blk * 4u + h * 2u + q;
+                        float4 v0 = float4(x0[off]); lg0 += dot(fg, v0); lu0 += dot(fu, v0);
+                        float4 v1 = float4(x1[off]); lg1 += dot(fg, v1); lu1 += dot(fu, v1);
+                        float4 v2 = float4(x2[off]); lg2 += dot(fg, v2); lu2 += dot(fu, v2);
+                        float4 v3 = float4(x3[off]); lg3 += dot(fg, v3); lu3 += dot(fu, v3);
+                        float4 v4 = float4(x4[off]); lg4 += dot(fg, v4); lu4 += dot(fu, v4);
+                        if (n > 5u) { float4 v5 = float4(x5[off]); lg5 += dot(fg, v5); lu5 += dot(fu, v5); }
+                        if (n > 6u) { float4 v6 = float4(x6[off]); lg6 += dot(fg, v6); lu6 += dot(fu, v6); }
+                        if (n > 7u) { float4 v7 = float4(x7[off]); lg7 += dot(fg, v7); lu7 += dot(fu, v7); }
+                    }
+                }
+                ag0 = fma(lg0, bsg, ag0); au0 = fma(lu0, bsu, au0);
+                ag1 = fma(lg1, bsg, ag1); au1 = fma(lu1, bsu, au1);
+                ag2 = fma(lg2, bsg, ag2); au2 = fma(lu2, bsu, au2);
+                ag3 = fma(lg3, bsg, ag3); au3 = fma(lu3, bsu, au3);
+                ag4 = fma(lg4, bsg, ag4); au4 = fma(lu4, bsu, au4);
+                if (n > 5u) { ag5 = fma(lg5, bsg, ag5); au5 = fma(lu5, bsu, au5); }
+                if (n > 6u) { ag6 = fma(lg6, bsg, ag6); au6 = fma(lu6, bsu, au6); }
+                if (n > 7u) { ag7 = fma(lg7, bsg, ag7); au7 = fma(lu7, bsu, au7); }
+            }
+            ag0 = simd_sum(ag0) * gscale; au0 = simd_sum(au0) * gscale;
+            ag1 = simd_sum(ag1) * gscale; au1 = simd_sum(au1) * gscale;
+            ag2 = simd_sum(ag2) * gscale; au2 = simd_sum(au2) * gscale;
+            ag3 = simd_sum(ag3) * gscale; au3 = simd_sum(au3) * gscale;
+            ag4 = simd_sum(ag4) * gscale; au4 = simd_sum(au4) * gscale;
+            if (n > 5u) { ag5 = simd_sum(ag5) * gscale; au5 = simd_sum(au5) * gscale; }
+            if (n > 6u) { ag6 = simd_sum(ag6) * gscale; au6 = simd_sum(au6) * gscale; }
+            if (n > 7u) { ag7 = simd_sum(ag7) * gscale; au7 = simd_sum(au7) * gscale; }
+            if (lane == 0u) {
+                uint tks[8] = {tk0, tk1, tk2, tk3, tk4, tk5, tk6, tk7};
+                float gs[8] = {ag0, ag1, ag2, ag3, ag4, ag5, ag6, ag7};
+                float us[8] = {au0, au1, au2, au3, au4, au5, au6, au7};
+                for (uint qi = 0u; qi < n; ++qi) {
+                    float sig = 1.0f / (1.0f + exp(-gs[qi]));
+                    float gc = safe_tanh(gs[qi] / p.gate_cap) * p.gate_cap;
+                    float uc = safe_tanh(us[qi] / p.up_cap) * p.up_cap;
+                    float y = (gc * sig * uc) * topk_wts[tks[qi]];
+                    act_out[long(tks[qi]) * long(p.inter) + long(j)] = float(bfloat(y));
+                }
+            }
+            idx += n;
+            continue;
+        }
+        uint n = min(4u, rem);
+        uint tk0 = sorted_tk[idx];
+        uint tk1 = sorted_tk[idx + 1u];
+        uint tk2 = (n > 2u) ? sorted_tk[idx + 2u] : tk0;
+        uint tk3 = (n > 3u) ? sorted_tk[idx + 3u] : tk0;
+
+        device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x + long(tk0 / p.K) * long(p.D));
+        device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x + long(tk1 / p.K) * long(p.D));
+        device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(x + long(tk2 / p.K) * long(p.D));
+        device const bfloat4* x3 = reinterpret_cast<device const bfloat4*>(x + long(tk3 / p.K) * long(p.D));
+
+        float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+        float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+
+        for (uint blk = lane; blk < uint(scale_D); blk += 32u) {
+            float bsg = kE4M3Lut[sg[blk]];
+            float bsu = kE4M3Lut[su[blk]];
+            uint2 bg = wg2[blk];
+            uint2 bu = wu2[blk];
+            float lg0 = 0.0f, lg1 = 0.0f, lg2 = 0.0f, lg3 = 0.0f;
+            float lu0 = 0.0f, lu1 = 0.0f, lu2 = 0.0f, lu3 = 0.0f;
+            for (uint h = 0u; h < 2u; ++h) {
+                uint bw_g = (h == 0u) ? bg.x : bg.y;
+                uint bw_u = (h == 0u) ? bu.x : bu.y;
+                for (uint q = 0u; q < 2u; ++q) {
+                    uint bg0 = (bw_g >> (q * 16u)) & 0xFFu;
+                    uint bg1 = (bw_g >> (q * 16u + 8u)) & 0xFFu;
+                    uint bu0 = (bw_u >> (q * 16u)) & 0xFFu;
+                    uint bu1 = (bw_u >> (q * 16u + 8u)) & 0xFFu;
+                    float4 fg = float4(kE2M1Lut[bg0 & 0xFu], kE2M1Lut[bg0 >> 4], kE2M1Lut[bg1 & 0xFu], kE2M1Lut[bg1 >> 4]);
+                    float4 fu = float4(kE2M1Lut[bu0 & 0xFu], kE2M1Lut[bu0 >> 4], kE2M1Lut[bu1 & 0xFu], kE2M1Lut[bu1 >> 4]);
+                    uint off = blk * 4u + h * 2u + q;
+                    float4 v0 = float4(x0[off]); lg0 += dot(fg, v0); lu0 += dot(fu, v0);
+                    float4 v1 = float4(x1[off]); lg1 += dot(fg, v1); lu1 += dot(fu, v1);
+                    if (n > 2u) { float4 v2 = float4(x2[off]); lg2 += dot(fg, v2); lu2 += dot(fu, v2); }
+                    if (n > 3u) { float4 v3 = float4(x3[off]); lg3 += dot(fg, v3); lu3 += dot(fu, v3); }
+                }
+            }
+            ag0 = fma(lg0, bsg, ag0); au0 = fma(lu0, bsu, au0);
+            ag1 = fma(lg1, bsg, ag1); au1 = fma(lu1, bsu, au1);
+            if (n > 2u) { ag2 = fma(lg2, bsg, ag2); au2 = fma(lu2, bsu, au2); }
+            if (n > 3u) { ag3 = fma(lg3, bsg, ag3); au3 = fma(lu3, bsu, au3); }
+        }
+        ag0 = simd_sum(ag0) * gscale; au0 = simd_sum(au0) * gscale;
+        ag1 = simd_sum(ag1) * gscale; au1 = simd_sum(au1) * gscale;
+        if (n > 2u) { ag2 = simd_sum(ag2) * gscale; au2 = simd_sum(au2) * gscale; }
+        if (n > 3u) { ag3 = simd_sum(ag3) * gscale; au3 = simd_sum(au3) * gscale; }
+        if (lane == 0u) {
+            uint tks[4] = {tk0, tk1, tk2, tk3};
+            float gs[4] = {ag0, ag1, ag2, ag3};
+            float us[4] = {au0, au1, au2, au3};
+            for (uint qi = 0u; qi < n; ++qi) {
+                float sig = 1.0f / (1.0f + exp(-gs[qi]));
+                float gc = safe_tanh(gs[qi] / p.gate_cap) * p.gate_cap;
+                float uc = safe_tanh(us[qi] / p.up_cap) * p.up_cap;
+                float y = (gc * sig * uc) * topk_wts[tks[qi]];
+                act_out[long(tks[qi]) * long(p.inter) + long(j)] = float(bfloat(y));
+            }
+        }
+        idx += n;
+    }
+}
+
+kernel void moe_nvfp4_w2_dedup_active_kernel(
+    device const float* act_in     [[buffer(0)]],
+    device const uint* offsets     [[buffer(1)]],
+    device const uint* sorted_tk   [[buffer(2)]],
+    device const uchar* w2_u8      [[buffer(3)]],
+    device const uchar* w2_scale   [[buffer(4)]],
+    device const float* w2_amax    [[buffer(5)]],
+    device const float* w2_denom   [[buffer(6)]],
+    device bfloat* w2_out          [[buffer(7)]],
+    constant MoeParams& p          [[buffer(8)]],
+    device const uint* active_exp  [[buffer(9)]],
+    device const uint* active_cnt  [[buffer(10)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint sg_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    if (tgid.y >= active_cnt[0]) return;
+    uint expert = active_exp[tgid.y];
+    uint d0 = (tgid.x * 4u + sg_id) * 2u;
+    if (d0 >= p.D) return;
+    bool has_d1 = (d0 + 1u < p.D);
+    uint s0 = offsets[expert];
+    uint s1 = offsets[expert + 1u];
+    if (s0 >= s1) return;
+
+    float gscale = w2_amax[expert] / w2_denom[0];
+    long half_I = long(p.inter / 2u);
+    long scale_I = long(p.inter / 16u);
+    long row0 = long(expert) * long(p.D) + long(d0);
+    long row1 = has_d1 ? (row0 + 1L) : row0;
+    device const uint2* w2_a = reinterpret_cast<device const uint2*>(w2_u8 + row0 * half_I);
+    device const uchar* s2_a = w2_scale + row0 * scale_I;
+    device const uint2* w2_b = reinterpret_cast<device const uint2*>(w2_u8 + row1 * half_I);
+    device const uchar* s2_b = w2_scale + row1 * scale_I;
+
+    for (uint idx = s0; idx < s1; ) {
+        uint rem = s1 - idx;
+        if (rem == 1u) {
+            uint tk0 = sorted_tk[idx];
+            device const float4* a0 = reinterpret_cast<device const float4*>(act_in + long(tk0) * long(p.inter));
+            float ra0 = 0.0f, rb0 = 0.0f;
+            for (uint blk = lane; blk < uint(scale_I); blk += 32u) {
+                float bsa = kE4M3Lut[s2_a[blk]];
+                float bsb = kE4M3Lut[s2_b[blk]];
+                uint2 bwa = w2_a[blk];
+                uint2 bwb = w2_b[blk];
+                float la0 = 0.0f, lb0 = 0.0f;
+                for (uint h = 0u; h < 2u; ++h) {
+                    uint wa = (h == 0u) ? bwa.x : bwa.y;
+                    uint wb = (h == 0u) ? bwb.x : bwb.y;
+                    for (uint q = 0u; q < 2u; ++q) {
+                        uint a0b = (wa >> (q * 16u)) & 0xFFu;
+                        uint a1b = (wa >> (q * 16u + 8u)) & 0xFFu;
+                        uint b0b = (wb >> (q * 16u)) & 0xFFu;
+                        uint b1b = (wb >> (q * 16u + 8u)) & 0xFFu;
+                        float4 fa = float4(kE2M1Lut[a0b & 0xFu], kE2M1Lut[a0b >> 4], kE2M1Lut[a1b & 0xFu], kE2M1Lut[a1b >> 4]);
+                        float4 fb = float4(kE2M1Lut[b0b & 0xFu], kE2M1Lut[b0b >> 4], kE2M1Lut[b1b & 0xFu], kE2M1Lut[b1b >> 4]);
+                        float4 av = a0[blk * 4u + h * 2u + q];
+                        la0 += dot(fa, av);
+                        lb0 += dot(fb, av);
+                    }
+                }
+                ra0 = fma(la0, bsa, ra0);
+                rb0 = fma(lb0, bsb, rb0);
+            }
+            ra0 = simd_sum(ra0) * gscale;
+            rb0 = simd_sum(rb0) * gscale;
+            if (lane == 0u) {
+                w2_out[long(tk0) * long(p.D) + long(d0)] = bfloat(ra0);
+                if (has_d1) w2_out[long(tk0) * long(p.D) + long(d0 + 1u)] = bfloat(rb0);
+            }
+            idx += 1u;
+            continue;
+        }
+        uint n = min(4u, rem);
+        uint tk0 = sorted_tk[idx];
+        uint tk1 = sorted_tk[idx + 1u];
+        uint tk2 = (n > 2u) ? sorted_tk[idx + 2u] : tk0;
+        uint tk3 = (n > 3u) ? sorted_tk[idx + 3u] : tk0;
+        device const float4* a0 = reinterpret_cast<device const float4*>(act_in + long(tk0) * long(p.inter));
+        device const float4* a1 = reinterpret_cast<device const float4*>(act_in + long(tk1) * long(p.inter));
+        device const float4* a2 = reinterpret_cast<device const float4*>(act_in + long(tk2) * long(p.inter));
+        device const float4* a3 = reinterpret_cast<device const float4*>(act_in + long(tk3) * long(p.inter));
+
+        float ra0 = 0.0f, ra1 = 0.0f, ra2 = 0.0f, ra3 = 0.0f;
+        float rb0 = 0.0f, rb1 = 0.0f, rb2 = 0.0f, rb3 = 0.0f;
+        for (uint blk = lane; blk < uint(scale_I); blk += 32u) {
+            float bsa = kE4M3Lut[s2_a[blk]];
+            float bsb = kE4M3Lut[s2_b[blk]];
+            uint2 bwa = w2_a[blk];
+            uint2 bwb = w2_b[blk];
+            float la0 = 0.0f, la1 = 0.0f, la2 = 0.0f, la3 = 0.0f;
+            float lb0 = 0.0f, lb1 = 0.0f, lb2 = 0.0f, lb3 = 0.0f;
+            for (uint h = 0u; h < 2u; ++h) {
+                uint wa = (h == 0u) ? bwa.x : bwa.y;
+                uint wb = (h == 0u) ? bwb.x : bwb.y;
+                for (uint q = 0u; q < 2u; ++q) {
+                    uint a0b = (wa >> (q * 16u)) & 0xFFu;
+                    uint a1b = (wa >> (q * 16u + 8u)) & 0xFFu;
+                    uint b0b = (wb >> (q * 16u)) & 0xFFu;
+                    uint b1b = (wb >> (q * 16u + 8u)) & 0xFFu;
+                    float4 fa = float4(kE2M1Lut[a0b & 0xFu], kE2M1Lut[a0b >> 4], kE2M1Lut[a1b & 0xFu], kE2M1Lut[a1b >> 4]);
+                    float4 fb = float4(kE2M1Lut[b0b & 0xFu], kE2M1Lut[b0b >> 4], kE2M1Lut[b1b & 0xFu], kE2M1Lut[b1b >> 4]);
+                    uint off = blk * 4u + h * 2u + q;
+                    float4 v0 = a0[off]; la0 += dot(fa, v0); lb0 += dot(fb, v0);
+                    float4 v1 = a1[off]; la1 += dot(fa, v1); lb1 += dot(fb, v1);
+                    if (n > 2u) { float4 v2 = a2[off]; la2 += dot(fa, v2); lb2 += dot(fb, v2); }
+                    if (n > 3u) { float4 v3 = a3[off]; la3 += dot(fa, v3); lb3 += dot(fb, v3); }
+                }
+            }
+            ra0 = fma(la0, bsa, ra0); rb0 = fma(lb0, bsb, rb0);
+            ra1 = fma(la1, bsa, ra1); rb1 = fma(lb1, bsb, rb1);
+            if (n > 2u) { ra2 = fma(la2, bsa, ra2); rb2 = fma(lb2, bsb, rb2); }
+            if (n > 3u) { ra3 = fma(la3, bsa, ra3); rb3 = fma(lb3, bsb, rb3); }
+        }
+        ra0 = simd_sum(ra0) * gscale; rb0 = simd_sum(rb0) * gscale;
+        ra1 = simd_sum(ra1) * gscale; rb1 = simd_sum(rb1) * gscale;
+        if (n > 2u) { ra2 = simd_sum(ra2) * gscale; rb2 = simd_sum(rb2) * gscale; }
+        if (n > 3u) { ra3 = simd_sum(ra3) * gscale; rb3 = simd_sum(rb3) * gscale; }
+        if (lane == 0u) {
+            w2_out[long(tk0) * long(p.D) + long(d0)] = bfloat(ra0);
+            w2_out[long(tk1) * long(p.D) + long(d0)] = bfloat(ra1);
+            if (n > 2u) w2_out[long(tk2) * long(p.D) + long(d0)] = bfloat(ra2);
+            if (n > 3u) w2_out[long(tk3) * long(p.D) + long(d0)] = bfloat(ra3);
+            if (has_d1) {
+                w2_out[long(tk0) * long(p.D) + long(d0 + 1u)] = bfloat(rb0);
+                w2_out[long(tk1) * long(p.D) + long(d0 + 1u)] = bfloat(rb1);
+                if (n > 2u) w2_out[long(tk2) * long(p.D) + long(d0 + 1u)] = bfloat(rb2);
+                if (n > 3u) w2_out[long(tk3) * long(p.D) + long(d0 + 1u)] = bfloat(rb3);
+            }
+        }
+        idx += n;
     }
 }
 
@@ -5705,11 +6268,11 @@ kernel void moe_nvfp4_w2_dedup_kernel(
     device const uint2* w2_2 = reinterpret_cast<device const uint2*>(w2_u8 + row_idx * half_I);
     device const uchar* s2r = w2_scale + row_idx * scale_I;
 
-    for (uint idx = s0; idx < s1; idx += 4u) {
-        uint n = min(4u, s1 - idx);
-        uint tk0 = sorted_tk[idx];
-        device const float4* a0 = reinterpret_cast<device const float4*>(act_in + long(tk0) * long(p.inter));
-        if (n == 1u) {
+    for (uint idx = s0; idx < s1; ) {
+        uint rem = s1 - idx;
+        if (rem == 1u) {
+            uint tk0 = sorted_tk[idx];
+            device const float4* a0 = reinterpret_cast<device const float4*>(act_in + long(tk0) * long(p.inter));
             float r0 = 0.0f;
             for (uint blk = lane; blk < uint(scale_I); blk += 32u) {
                 float bs = kE4M3Lut[s2r[blk]];
@@ -5728,12 +6291,88 @@ kernel void moe_nvfp4_w2_dedup_kernel(
             }
             r0 = simd_sum(r0) * gscale;
             if (lane == 0u) w2_out[long(tk0) * long(p.D) + long(d)] = bfloat(r0);
+            idx += 1u;
             continue;
         }
+        if (rem >= 5u) {
+            uint n = min(8u, rem);
+            uint tk0 = sorted_tk[idx + 0u];
+            uint tk1 = sorted_tk[idx + 1u];
+            uint tk2 = sorted_tk[idx + 2u];
+            uint tk3 = sorted_tk[idx + 3u];
+            uint tk4 = sorted_tk[idx + 4u];
+            uint tk5 = (n > 5u) ? sorted_tk[idx + 5u] : tk0;
+            uint tk6 = (n > 6u) ? sorted_tk[idx + 6u] : tk0;
+            uint tk7 = (n > 7u) ? sorted_tk[idx + 7u] : tk0;
+
+            device const float4* a0 = reinterpret_cast<device const float4*>(act_in + long(tk0) * long(p.inter));
+            device const float4* a1 = reinterpret_cast<device const float4*>(act_in + long(tk1) * long(p.inter));
+            device const float4* a2 = reinterpret_cast<device const float4*>(act_in + long(tk2) * long(p.inter));
+            device const float4* a3 = reinterpret_cast<device const float4*>(act_in + long(tk3) * long(p.inter));
+            device const float4* a4 = reinterpret_cast<device const float4*>(act_in + long(tk4) * long(p.inter));
+            device const float4* a5 = reinterpret_cast<device const float4*>(act_in + long(tk5) * long(p.inter));
+            device const float4* a6 = reinterpret_cast<device const float4*>(act_in + long(tk6) * long(p.inter));
+            device const float4* a7 = reinterpret_cast<device const float4*>(act_in + long(tk7) * long(p.inter));
+
+            float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f, r4 = 0.0f, r5 = 0.0f, r6 = 0.0f, r7 = 0.0f;
+            for (uint blk = lane; blk < uint(scale_I); blk += 32u) {
+                float bs = kE4M3Lut[s2r[blk]];
+                uint2 bw = w2_2[blk];
+                float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f, l4 = 0.0f, l5 = 0.0f, l6 = 0.0f, l7 = 0.0f;
+                for (uint h = 0u; h < 2u; ++h) {
+                    uint w32 = (h == 0u) ? bw.x : bw.y;
+                    for (uint q = 0u; q < 2u; ++q) {
+                        uint b0 = (w32 >> (q * 16u)) & 0xFFu;
+                        uint b1 = (w32 >> (q * 16u + 8u)) & 0xFFu;
+                        float4 fw = float4(kE2M1Lut[b0 & 0xFu], kE2M1Lut[b0 >> 4], kE2M1Lut[b1 & 0xFu], kE2M1Lut[b1 >> 4]);
+                        uint off = blk * 4u + h * 2u + q;
+                        l0 += dot(fw, a0[off]);
+                        l1 += dot(fw, a1[off]);
+                        l2 += dot(fw, a2[off]);
+                        l3 += dot(fw, a3[off]);
+                        l4 += dot(fw, a4[off]);
+                        if (n > 5u) l5 += dot(fw, a5[off]);
+                        if (n > 6u) l6 += dot(fw, a6[off]);
+                        if (n > 7u) l7 += dot(fw, a7[off]);
+                    }
+                }
+                r0 = fma(l0, bs, r0);
+                r1 = fma(l1, bs, r1);
+                r2 = fma(l2, bs, r2);
+                r3 = fma(l3, bs, r3);
+                r4 = fma(l4, bs, r4);
+                if (n > 5u) r5 = fma(l5, bs, r5);
+                if (n > 6u) r6 = fma(l6, bs, r6);
+                if (n > 7u) r7 = fma(l7, bs, r7);
+            }
+            r0 = simd_sum(r0) * gscale;
+            r1 = simd_sum(r1) * gscale;
+            r2 = simd_sum(r2) * gscale;
+            r3 = simd_sum(r3) * gscale;
+            r4 = simd_sum(r4) * gscale;
+            if (n > 5u) r5 = simd_sum(r5) * gscale;
+            if (n > 6u) r6 = simd_sum(r6) * gscale;
+            if (n > 7u) r7 = simd_sum(r7) * gscale;
+            if (lane == 0u) {
+                w2_out[long(tk0) * long(p.D) + long(d)] = bfloat(r0);
+                w2_out[long(tk1) * long(p.D) + long(d)] = bfloat(r1);
+                w2_out[long(tk2) * long(p.D) + long(d)] = bfloat(r2);
+                w2_out[long(tk3) * long(p.D) + long(d)] = bfloat(r3);
+                w2_out[long(tk4) * long(p.D) + long(d)] = bfloat(r4);
+                if (n > 5u) w2_out[long(tk5) * long(p.D) + long(d)] = bfloat(r5);
+                if (n > 6u) w2_out[long(tk6) * long(p.D) + long(d)] = bfloat(r6);
+                if (n > 7u) w2_out[long(tk7) * long(p.D) + long(d)] = bfloat(r7);
+            }
+            idx += n;
+            continue;
+        }
+        uint n = min(4u, rem);
+        uint tk0 = sorted_tk[idx];
         uint tk1 = sorted_tk[idx + 1u];
         uint tk2 = (n > 2u) ? sorted_tk[idx + 2u] : tk0;
         uint tk3 = (n > 3u) ? sorted_tk[idx + 3u] : tk0;
 
+        device const float4* a0 = reinterpret_cast<device const float4*>(act_in + long(tk0) * long(p.inter));
         device const float4* a1 = reinterpret_cast<device const float4*>(act_in + long(tk1) * long(p.inter));
         device const float4* a2 = reinterpret_cast<device const float4*>(act_in + long(tk2) * long(p.inter));
         device const float4* a3 = reinterpret_cast<device const float4*>(act_in + long(tk3) * long(p.inter));
@@ -5751,26 +6390,27 @@ kernel void moe_nvfp4_w2_dedup_kernel(
                     float4 fw = float4(kE2M1Lut[b0 & 0xFu], kE2M1Lut[b0 >> 4], kE2M1Lut[b1 & 0xFu], kE2M1Lut[b1 >> 4]);
                     uint off = blk * 4u + h * 2u + q;
                     l0 += dot(fw, a0[off]);
-                    if (n > 1u) l1 += dot(fw, a1[off]);
+                    l1 += dot(fw, a1[off]);
                     if (n > 2u) l2 += dot(fw, a2[off]);
                     if (n > 3u) l3 += dot(fw, a3[off]);
                 }
             }
             r0 = fma(l0, bs, r0);
-            if (n > 1u) r1 = fma(l1, bs, r1);
+            r1 = fma(l1, bs, r1);
             if (n > 2u) r2 = fma(l2, bs, r2);
             if (n > 3u) r3 = fma(l3, bs, r3);
         }
         r0 = simd_sum(r0) * gscale;
-        if (n > 1u) r1 = simd_sum(r1) * gscale;
+        r1 = simd_sum(r1) * gscale;
         if (n > 2u) r2 = simd_sum(r2) * gscale;
         if (n > 3u) r3 = simd_sum(r3) * gscale;
         if (lane == 0u) {
             w2_out[long(tk0) * long(p.D) + long(d)] = bfloat(r0);
-            if (n > 1u) w2_out[long(tk1) * long(p.D) + long(d)] = bfloat(r1);
+            w2_out[long(tk1) * long(p.D) + long(d)] = bfloat(r1);
             if (n > 2u) w2_out[long(tk2) * long(p.D) + long(d)] = bfloat(r2);
             if (n > 3u) w2_out[long(tk3) * long(p.D) + long(d)] = bfloat(r3);
         }
+        idx += n;
     }
 }
 
@@ -5920,6 +6560,251 @@ kernel void moe_mxfp8_w2_dedup_kernel(
             if (n > 2u) w2_out[long(tk2) * long(p.D) + long(d)] = bfloat(r2);
             if (n > 3u) w2_out[long(tk3) * long(p.D) + long(d)] = bfloat(r3);
         }
+    }
+}
+
+kernel void moe_mxfp8_w13_dedup_active_kernel(
+    device const bfloat* x         [[buffer(0)]],
+    device const float* topk_wts   [[buffer(1)]],
+    device const uint* offsets     [[buffer(2)]],
+    device const uint* sorted_tk   [[buffer(3)]],
+    device const uchar* w13_e4m3   [[buffer(4)]],
+    device const uchar* w13_scale  [[buffer(5)]],
+    device float* act_out          [[buffer(6)]],
+    constant MoeParams& p          [[buffer(7)]],
+    device const uint* active_exp  [[buffer(8)]],
+    device const uint* active_cnt  [[buffer(9)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint sg_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    if (tgid.y >= active_cnt[0]) return;
+    uint expert = active_exp[tgid.y];
+    uint j = tgid.x * 4u + sg_id;
+    if (j >= p.inter) return;
+    uint s0 = offsets[expert];
+    uint s1 = offsets[expert + 1u];
+    if (s0 >= s1) return;
+
+    long row_g = long(2u * j);
+    long row_u = long(2u * j + 1u);
+    long scale_D = long(p.D / 32u);
+    long exp_base = long(expert) * long(2u * p.inter);
+
+    device const uchar4* wg4 = reinterpret_cast<device const uchar4*>(w13_e4m3 + (exp_base + row_g) * long(p.D));
+    device const uchar4* wu4 = reinterpret_cast<device const uchar4*>(w13_e4m3 + (exp_base + row_u) * long(p.D));
+    device const uchar* sg = w13_scale + (exp_base + row_g) * scale_D;
+    device const uchar* su = w13_scale + (exp_base + row_u) * scale_D;
+
+    for (uint idx = s0; idx < s1; ) {
+        uint rem = s1 - idx;
+        if (rem >= 5u) {
+            uint n = min(8u, rem);
+            uint tk0 = sorted_tk[idx + 0u];
+            uint tk1 = sorted_tk[idx + 1u];
+            uint tk2 = sorted_tk[idx + 2u];
+            uint tk3 = sorted_tk[idx + 3u];
+            uint tk4 = sorted_tk[idx + 4u];
+            uint tk5 = (n > 5u) ? sorted_tk[idx + 5u] : tk0;
+            uint tk6 = (n > 6u) ? sorted_tk[idx + 6u] : tk0;
+            uint tk7 = (n > 7u) ? sorted_tk[idx + 7u] : tk0;
+            device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x + long(tk0 / p.K) * long(p.D));
+            device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x + long(tk1 / p.K) * long(p.D));
+            device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(x + long(tk2 / p.K) * long(p.D));
+            device const bfloat4* x3 = reinterpret_cast<device const bfloat4*>(x + long(tk3 / p.K) * long(p.D));
+            device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x + long(tk4 / p.K) * long(p.D));
+            device const bfloat4* x5 = reinterpret_cast<device const bfloat4*>(x + long(tk5 / p.K) * long(p.D));
+            device const bfloat4* x6 = reinterpret_cast<device const bfloat4*>(x + long(tk6 / p.K) * long(p.D));
+            device const bfloat4* x7 = reinterpret_cast<device const bfloat4*>(x + long(tk7 / p.K) * long(p.D));
+
+            float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f, ag4 = 0.0f, ag5 = 0.0f, ag6 = 0.0f, ag7 = 0.0f;
+            float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f, au4 = 0.0f, au5 = 0.0f, au6 = 0.0f, au7 = 0.0f;
+            for (uint blk = lane; blk < uint(scale_D); blk += 32u) {
+                float bsg = ue8m0_to_f32(sg[blk]);
+                float bsu = ue8m0_to_f32(su[blk]);
+                float lg0 = 0.0f, lg1 = 0.0f, lg2 = 0.0f, lg3 = 0.0f, lg4 = 0.0f, lg5 = 0.0f, lg6 = 0.0f, lg7 = 0.0f;
+                float lu0 = 0.0f, lu1 = 0.0f, lu2 = 0.0f, lu3 = 0.0f, lu4 = 0.0f, lu5 = 0.0f, lu6 = 0.0f, lu7 = 0.0f;
+                for (uint q = 0u; q < 8u; ++q) {
+                    uint off = blk * 8u + q;
+                    uchar4 bg = wg4[off];
+                    uchar4 bu = wu4[off];
+                    float4 fg = float4(kE4M3Lut[bg.x], kE4M3Lut[bg.y], kE4M3Lut[bg.z], kE4M3Lut[bg.w]);
+                    float4 fu = float4(kE4M3Lut[bu.x], kE4M3Lut[bu.y], kE4M3Lut[bu.z], kE4M3Lut[bu.w]);
+                    float4 v0 = float4(x0[off]); lg0 += dot(fg, v0); lu0 += dot(fu, v0);
+                    float4 v1 = float4(x1[off]); lg1 += dot(fg, v1); lu1 += dot(fu, v1);
+                    float4 v2 = float4(x2[off]); lg2 += dot(fg, v2); lu2 += dot(fu, v2);
+                    float4 v3 = float4(x3[off]); lg3 += dot(fg, v3); lu3 += dot(fu, v3);
+                    float4 v4 = float4(x4[off]); lg4 += dot(fg, v4); lu4 += dot(fu, v4);
+                    if (n > 5u) { float4 v5 = float4(x5[off]); lg5 += dot(fg, v5); lu5 += dot(fu, v5); }
+                    if (n > 6u) { float4 v6 = float4(x6[off]); lg6 += dot(fg, v6); lu6 += dot(fu, v6); }
+                    if (n > 7u) { float4 v7 = float4(x7[off]); lg7 += dot(fg, v7); lu7 += dot(fu, v7); }
+                }
+                ag0 = fma(lg0, bsg, ag0); au0 = fma(lu0, bsu, au0);
+                ag1 = fma(lg1, bsg, ag1); au1 = fma(lu1, bsu, au1);
+                ag2 = fma(lg2, bsg, ag2); au2 = fma(lu2, bsu, au2);
+                ag3 = fma(lg3, bsg, ag3); au3 = fma(lu3, bsu, au3);
+                ag4 = fma(lg4, bsg, ag4); au4 = fma(lu4, bsu, au4);
+                if (n > 5u) { ag5 = fma(lg5, bsg, ag5); au5 = fma(lu5, bsu, au5); }
+                if (n > 6u) { ag6 = fma(lg6, bsg, ag6); au6 = fma(lu6, bsu, au6); }
+                if (n > 7u) { ag7 = fma(lg7, bsg, ag7); au7 = fma(lu7, bsu, au7); }
+            }
+            ag0 = simd_sum(ag0); au0 = simd_sum(au0);
+            ag1 = simd_sum(ag1); au1 = simd_sum(au1);
+            ag2 = simd_sum(ag2); au2 = simd_sum(au2);
+            ag3 = simd_sum(ag3); au3 = simd_sum(au3);
+            ag4 = simd_sum(ag4); au4 = simd_sum(au4);
+            if (n > 5u) { ag5 = simd_sum(ag5); au5 = simd_sum(au5); }
+            if (n > 6u) { ag6 = simd_sum(ag6); au6 = simd_sum(au6); }
+            if (n > 7u) { ag7 = simd_sum(ag7); au7 = simd_sum(au7); }
+            if (lane == 0u) {
+                uint tks[8] = {tk0, tk1, tk2, tk3, tk4, tk5, tk6, tk7};
+                float gs[8] = {ag0, ag1, ag2, ag3, ag4, ag5, ag6, ag7};
+                float us[8] = {au0, au1, au2, au3, au4, au5, au6, au7};
+                for (uint qi = 0u; qi < n; ++qi) {
+                    float sig = 1.0f / (1.0f + exp(-gs[qi]));
+                    float gc = safe_tanh(gs[qi] / p.gate_cap) * p.gate_cap;
+                    float uc = safe_tanh(us[qi] / p.up_cap) * p.up_cap;
+                    act_out[long(tks[qi]) * long(p.inter) + long(j)] = float(bfloat((gc * sig * uc) * topk_wts[tks[qi]]));
+                }
+            }
+            idx += n;
+            continue;
+        }
+        uint n = min(4u, rem);
+        uint tk0 = sorted_tk[idx];
+        uint tk1 = (n > 1u) ? sorted_tk[idx + 1u] : tk0;
+        uint tk2 = (n > 2u) ? sorted_tk[idx + 2u] : tk0;
+        uint tk3 = (n > 3u) ? sorted_tk[idx + 3u] : tk0;
+        device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x + long(tk0 / p.K) * long(p.D));
+        device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x + long(tk1 / p.K) * long(p.D));
+        device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(x + long(tk2 / p.K) * long(p.D));
+        device const bfloat4* x3 = reinterpret_cast<device const bfloat4*>(x + long(tk3 / p.K) * long(p.D));
+
+        float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+        float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+        for (uint blk = lane; blk < uint(scale_D); blk += 32u) {
+            float bsg = ue8m0_to_f32(sg[blk]);
+            float bsu = ue8m0_to_f32(su[blk]);
+            float lg0 = 0.0f, lg1 = 0.0f, lg2 = 0.0f, lg3 = 0.0f;
+            float lu0 = 0.0f, lu1 = 0.0f, lu2 = 0.0f, lu3 = 0.0f;
+            for (uint q = 0u; q < 8u; ++q) {
+                uint off = blk * 8u + q;
+                uchar4 bg = wg4[off];
+                uchar4 bu = wu4[off];
+                float4 fg = float4(kE4M3Lut[bg.x], kE4M3Lut[bg.y], kE4M3Lut[bg.z], kE4M3Lut[bg.w]);
+                float4 fu = float4(kE4M3Lut[bu.x], kE4M3Lut[bu.y], kE4M3Lut[bu.z], kE4M3Lut[bu.w]);
+                float4 v0 = float4(x0[off]); lg0 += dot(fg, v0); lu0 += dot(fu, v0);
+                if (n > 1u) { float4 v1 = float4(x1[off]); lg1 += dot(fg, v1); lu1 += dot(fu, v1); }
+                if (n > 2u) { float4 v2 = float4(x2[off]); lg2 += dot(fg, v2); lu2 += dot(fu, v2); }
+                if (n > 3u) { float4 v3 = float4(x3[off]); lg3 += dot(fg, v3); lu3 += dot(fu, v3); }
+            }
+            ag0 = fma(lg0, bsg, ag0); au0 = fma(lu0, bsu, au0);
+            if (n > 1u) { ag1 = fma(lg1, bsg, ag1); au1 = fma(lu1, bsu, au1); }
+            if (n > 2u) { ag2 = fma(lg2, bsg, ag2); au2 = fma(lu2, bsu, au2); }
+            if (n > 3u) { ag3 = fma(lg3, bsg, ag3); au3 = fma(lu3, bsu, au3); }
+        }
+        ag0 = simd_sum(ag0); au0 = simd_sum(au0);
+        if (n > 1u) { ag1 = simd_sum(ag1); au1 = simd_sum(au1); }
+        if (n > 2u) { ag2 = simd_sum(ag2); au2 = simd_sum(au2); }
+        if (n > 3u) { ag3 = simd_sum(ag3); au3 = simd_sum(au3); }
+        if (lane == 0u) {
+            uint tks[4] = {tk0, tk1, tk2, tk3};
+            float gs[4] = {ag0, ag1, ag2, ag3};
+            float us[4] = {au0, au1, au2, au3};
+            for (uint qi = 0u; qi < n; ++qi) {
+                float sig = 1.0f / (1.0f + exp(-gs[qi]));
+                float gc = safe_tanh(gs[qi] / p.gate_cap) * p.gate_cap;
+                float uc = safe_tanh(us[qi] / p.up_cap) * p.up_cap;
+                act_out[long(tks[qi]) * long(p.inter) + long(j)] = float(bfloat((gc * sig * uc) * topk_wts[tks[qi]]));
+            }
+        }
+        idx += n;
+    }
+}
+
+kernel void moe_mxfp8_w2_dedup_active_kernel(
+    device const float* act_in     [[buffer(0)]],
+    device const uint* offsets     [[buffer(1)]],
+    device const uint* sorted_tk   [[buffer(2)]],
+    device const uchar* w2_e4m3    [[buffer(3)]],
+    device const uchar* w2_scale   [[buffer(4)]],
+    device bfloat* w2_out          [[buffer(5)]],
+    constant MoeParams& p          [[buffer(6)]],
+    device const uint* active_exp  [[buffer(7)]],
+    device const uint* active_cnt  [[buffer(8)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint sg_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    if (tgid.y >= active_cnt[0]) return;
+    uint expert = active_exp[tgid.y];
+    uint d0 = (tgid.x * 4u + sg_id) * 2u;
+    if (d0 >= p.D) return;
+    bool has_d1 = (d0 + 1u < p.D);
+    uint s0 = offsets[expert];
+    uint s1 = offsets[expert + 1u];
+    if (s0 >= s1) return;
+
+    long scale_I = long(p.inter / 32u);
+    long row0 = long(expert) * long(p.D) + long(d0);
+    long row1 = has_d1 ? (row0 + 1L) : row0;
+    device const uchar4* w2_a = reinterpret_cast<device const uchar4*>(w2_e4m3 + row0 * long(p.inter));
+    device const uchar* s2_a = w2_scale + row0 * scale_I;
+    device const uchar4* w2_b = reinterpret_cast<device const uchar4*>(w2_e4m3 + row1 * long(p.inter));
+    device const uchar* s2_b = w2_scale + row1 * scale_I;
+
+    for (uint idx = s0; idx < s1; ) {
+        uint rem = s1 - idx;
+        uint n = min(4u, rem);
+        uint tk0 = sorted_tk[idx];
+        uint tk1 = (n > 1u) ? sorted_tk[idx + 1u] : tk0;
+        uint tk2 = (n > 2u) ? sorted_tk[idx + 2u] : tk0;
+        uint tk3 = (n > 3u) ? sorted_tk[idx + 3u] : tk0;
+        device const float4* a0 = reinterpret_cast<device const float4*>(act_in + long(tk0) * long(p.inter));
+        device const float4* a1 = reinterpret_cast<device const float4*>(act_in + long(tk1) * long(p.inter));
+        device const float4* a2 = reinterpret_cast<device const float4*>(act_in + long(tk2) * long(p.inter));
+        device const float4* a3 = reinterpret_cast<device const float4*>(act_in + long(tk3) * long(p.inter));
+
+        float ra0 = 0.0f, ra1 = 0.0f, ra2 = 0.0f, ra3 = 0.0f;
+        float rb0 = 0.0f, rb1 = 0.0f, rb2 = 0.0f, rb3 = 0.0f;
+        for (uint blk = lane; blk < uint(scale_I); blk += 32u) {
+            float bsa = ue8m0_to_f32(s2_a[blk]);
+            float bsb = ue8m0_to_f32(s2_b[blk]);
+            float la0 = 0.0f, la1 = 0.0f, la2 = 0.0f, la3 = 0.0f;
+            float lb0 = 0.0f, lb1 = 0.0f, lb2 = 0.0f, lb3 = 0.0f;
+            for (uint q = 0u; q < 8u; ++q) {
+                uint off = blk * 8u + q;
+                uchar4 bwa = w2_a[off];
+                uchar4 bwb = w2_b[off];
+                float4 fa = float4(kE4M3Lut[bwa.x], kE4M3Lut[bwa.y], kE4M3Lut[bwa.z], kE4M3Lut[bwa.w]);
+                float4 fb = float4(kE4M3Lut[bwb.x], kE4M3Lut[bwb.y], kE4M3Lut[bwb.z], kE4M3Lut[bwb.w]);
+                float4 v0 = a0[off]; la0 += dot(fa, v0); lb0 += dot(fb, v0);
+                if (n > 1u) { float4 v1 = a1[off]; la1 += dot(fa, v1); lb1 += dot(fb, v1); }
+                if (n > 2u) { float4 v2 = a2[off]; la2 += dot(fa, v2); lb2 += dot(fb, v2); }
+                if (n > 3u) { float4 v3 = a3[off]; la3 += dot(fa, v3); lb3 += dot(fb, v3); }
+            }
+            ra0 = fma(la0, bsa, ra0); rb0 = fma(lb0, bsb, rb0);
+            if (n > 1u) { ra1 = fma(la1, bsa, ra1); rb1 = fma(lb1, bsb, rb1); }
+            if (n > 2u) { ra2 = fma(la2, bsa, ra2); rb2 = fma(lb2, bsb, rb2); }
+            if (n > 3u) { ra3 = fma(la3, bsa, ra3); rb3 = fma(lb3, bsb, rb3); }
+        }
+        ra0 = simd_sum(ra0); rb0 = simd_sum(rb0);
+        if (n > 1u) { ra1 = simd_sum(ra1); rb1 = simd_sum(rb1); }
+        if (n > 2u) { ra2 = simd_sum(ra2); rb2 = simd_sum(rb2); }
+        if (n > 3u) { ra3 = simd_sum(ra3); rb3 = simd_sum(rb3); }
+        if (lane == 0u) {
+            w2_out[long(tk0) * long(p.D) + long(d0)] = bfloat(ra0);
+            if (n > 1u) w2_out[long(tk1) * long(p.D) + long(d0)] = bfloat(ra1);
+            if (n > 2u) w2_out[long(tk2) * long(p.D) + long(d0)] = bfloat(ra2);
+            if (n > 3u) w2_out[long(tk3) * long(p.D) + long(d0)] = bfloat(ra3);
+            if (has_d1) {
+                w2_out[long(tk0) * long(p.D) + long(d0 + 1u)] = bfloat(rb0);
+                if (n > 1u) w2_out[long(tk1) * long(p.D) + long(d0 + 1u)] = bfloat(rb1);
+                if (n > 2u) w2_out[long(tk2) * long(p.D) + long(d0 + 1u)] = bfloat(rb2);
+                if (n > 3u) w2_out[long(tk3) * long(p.D) + long(d0 + 1u)] = bfloat(rb3);
+            }
+        }
+        idx += n;
     }
 }
 
