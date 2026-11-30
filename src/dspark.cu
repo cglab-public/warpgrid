@@ -1,8 +1,12 @@
 #include "dspark.hpp"
 #include "kernels.cuh"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
+#include <tuple>
+#include <unordered_map>
 #include <chrono>
 
 #define CHECK_CUDA(x) do { cudaError_t e = (x); if (e != cudaSuccess) { \
@@ -902,11 +906,181 @@ void DSparkDrafter::load(
             draft_vocab_size, max_dspark_slots, std::chrono::duration<double>(t1 - t0).count());
 }
 
+static bool is_ascii_bpe_token(const std::string& s) {
+    if (s.empty()) return false;
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c >= 33 && c <= 126) {
+            ++i;
+        } else if (c == 0xC4 && i + 1 < s.size()) {
+            unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            if (c1 == 0xA0 || c1 == 0x8A || c1 == 0x89 || c1 == 0x8D) {
+                i += 2;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_pure_digits_token(const std::string& s) {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+static std::string parse_json_token_str(const std::string& content, size_t& p) {
+    size_t n = content.size();
+    std::string tok;
+    tok.reserve(32);
+    while (p < n && content[p] != '"') {
+        if (content[p] == '\\' && p + 1 < n) {
+            char esc = content[p + 1];
+            if (esc == 'u' && p + 6 <= n) {
+                unsigned int cp = 0;
+                for (int k = 0; k < 4; ++k) {
+                    char h = content[p + 2 + k];
+                    cp <<= 4;
+                    if (h >= '0' && h <= '9') cp |= (unsigned int)(h - '0');
+                    else if (h >= 'a' && h <= 'f') cp |= (unsigned int)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') cp |= (unsigned int)(h - 'A' + 10);
+                }
+                if (cp == 0x0120) { tok.push_back((char)0xC4); tok.push_back((char)0xA0); }
+                else if (cp == 0x010A) { tok.push_back((char)0xC4); tok.push_back((char)0x8A); }
+                else if (cp == 0x0109) { tok.push_back((char)0xC4); tok.push_back((char)0x89); }
+                else if (cp == 0x010D) { tok.push_back((char)0xC4); tok.push_back((char)0x8D); }
+                else if (cp >= 33 && cp <= 126) { tok.push_back((char)cp); }
+                else { tok.push_back((char)0xFF); }
+                p += 6;
+                continue;
+            }
+            tok.push_back(esc);
+            p += 2;
+            continue;
+        }
+        tok.push_back(content[p++]);
+    }
+    if (p < n && content[p] == '"') ++p;
+    return tok;
+}
+
+std::vector<int32_t> build_hot_draft_vocab_map(
+    int vocab_size, int hot_size,
+    const std::string& tokenizer_json_path,
+    int special_start)
+{
+    if (hot_size <= 0 || hot_size >= vocab_size) return {};
+    int n_special = (vocab_size > special_start) ? (vocab_size - special_start) : 0;
+    if (n_special >= hot_size) n_special = 0;
+
+    if (!tokenizer_json_path.empty()) {
+        std::ifstream tf(tokenizer_json_path, std::ios::binary);
+        if (tf) {
+            std::string content((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+            std::unordered_map<std::string, int> use_cnt;
+            size_t mpos = content.find("\"merges\"");
+            if (mpos != std::string::npos) {
+                size_t arr = content.find('[', mpos + 8);
+                if (arr != std::string::npos) {
+                    use_cnt.reserve(262144);
+                    size_t p = arr + 1;
+                    size_t n = content.size();
+                    int depth = 1;
+                    while (p < n && depth > 0) {
+                        char ch = content[p];
+                        if (ch == '[') { ++depth; ++p; }
+                        else if (ch == ']') { --depth; ++p; }
+                        else if (ch == '"') {
+                            ++p;
+                            std::string s = parse_json_token_str(content, p);
+                            size_t sp = s.find(' ');
+                            if (sp != std::string::npos && depth == 1) {
+                                use_cnt[s.substr(0, sp)]++;
+                                use_cnt[s.substr(sp + 1)]++;
+                            } else {
+                                use_cnt[std::move(s)]++;
+                            }
+                        } else {
+                            ++p;
+                        }
+                    }
+                }
+            }
+            size_t vpos = content.find("\"vocab\"");
+            if (vpos != std::string::npos) {
+                size_t brace = content.find('{', vpos + 7);
+                if (brace != std::string::npos) {
+                    std::vector<std::tuple<int, int, int, int32_t>> scored;
+                    scored.reserve((size_t)vocab_size);
+                    for (int tid = special_start; tid < special_start + n_special; ++tid) {
+                        scored.emplace_back(0, 0, 0, tid);
+                    }
+                    size_t p = brace + 1;
+                    size_t n = content.size();
+                    while (p < n) {
+                        while (p < n && (content[p] == ' ' || content[p] == '\n' || content[p] == '\r' || content[p] == '\t' || content[p] == ',')) ++p;
+                        if (p >= n || content[p] == '}') break;
+                        if (content[p] != '"') { ++p; continue; }
+                        ++p;
+                        std::string tok = parse_json_token_str(content, p);
+                        while (p < n && content[p] != ':') ++p;
+                        if (p < n && content[p] == ':') ++p;
+                        while (p < n && (content[p] == ' ' || content[p] == '\t')) ++p;
+                        int32_t tid = 0;
+                        bool has_num = false;
+                        while (p < n && content[p] >= '0' && content[p] <= '9') {
+                            tid = tid * 10 + (content[p++] - '0');
+                            has_num = true;
+                        }
+                        if (!has_num || tid < 0 || tid >= special_start) continue;
+                        auto it = use_cnt.find(tok);
+                        int uc = (it != use_cnt.end()) ? it->second : 0;
+                        if (tid < 10000) {
+                            scored.emplace_back(1, 0, 0, tid);
+                        } else if (is_pure_digits_token(tok)) {
+                            scored.emplace_back(2, (int)tok.size(), 0, tid);
+                        } else if (tid >= 149860 && is_ascii_bpe_token(tok)) {
+                            scored.emplace_back(3, 0, 0, tid);
+                        } else if (is_ascii_bpe_token(tok)) {
+                            scored.emplace_back(4, -uc, (int)tok.size(), tid);
+                        } else {
+                            scored.emplace_back(5, -uc, 0, tid);
+                        }
+                    }
+                    if ((int)scored.size() >= hot_size) {
+                        std::nth_element(scored.begin(), scored.begin() + hot_size, scored.end());
+                        scored.resize((size_t)hot_size);
+                        std::vector<int32_t> h_map;
+                        h_map.reserve((size_t)hot_size);
+                        for (const auto& e : scored) h_map.push_back(std::get<3>(e));
+                        std::sort(h_map.begin(), h_map.end());
+                        return h_map;
+                    }
+                }
+            }
+        }
+    }
+
+    int n_bpe = hot_size - n_special;
+    std::vector<int32_t> h_map;
+    h_map.reserve((size_t)hot_size);
+    for (int i = 0; i < n_bpe; ++i) h_map.push_back(i);
+    for (int i = special_start; i < special_start + n_special; ++i) h_map.push_back(i);
+    return h_map;
+}
+
 void DSparkDrafter::load_dflash2(
     const std::string& df2_dir,
     const __nv_bfloat16* embed_w, const __nv_bfloat16* embed_norm_w, const __nv_bfloat16* unembed_w,
     cublasHandle_t shared_cublas, cudaStream_t shared_stream,
-    int max_ctx_chunk, const std::string& draft_vocab_file, int n_dspark_slots)
+    int max_ctx_chunk, const std::string& draft_vocab_file, int n_dspark_slots,
+    const std::string& tokenizer_json_path)
 {
     auto t0 = std::chrono::steady_clock::now();
     target_embed_w = embed_w;
@@ -966,6 +1140,7 @@ void DSparkDrafter::load_dflash2(
     }
 
     const __nv_bfloat16* draft_unembed_src = target_unembed_w;
+    __nv_bfloat16* d_tmp_pruned = nullptr;
     if (!draft_vocab_file.empty()) {
         std::ifstream vf(draft_vocab_file, std::ios::binary | std::ios::ate);
         if (!vf) throw std::runtime_error("Cannot open draft vocab file: " + draft_vocab_file);
@@ -976,15 +1151,36 @@ void DSparkDrafter::load_dflash2(
         vf.read(reinterpret_cast<char*>(h_map.data()), (std::streamsize)nbytes);
         d_draft_to_target = (int32_t*)alloc_gpu(nbytes);
         CHECK_CUDA(cudaMemcpy(d_draft_to_target, h_map.data(), nbytes, cudaMemcpyHostToDevice));
-        d_pruned_unembed = (__nv_bfloat16*)alloc_gpu((size_t)draft_vocab_size * hidden_size * sizeof(__nv_bfloat16));
-        launch_gather_bf16(target_unembed_w, d_draft_to_target, d_pruned_unembed, draft_vocab_size, hidden_size, stream);
-        draft_unembed_src = d_pruned_unembed;
+        CHECK_CUDA(cudaMalloc(&d_tmp_pruned, (size_t)draft_vocab_size * hidden_size * sizeof(__nv_bfloat16)));
+        launch_gather_bf16(target_unembed_w, d_draft_to_target, d_tmp_pruned, draft_vocab_size, hidden_size, stream);
+        draft_unembed_src = d_tmp_pruned;
+        d_pruned_unembed = nullptr;
     } else {
-        draft_vocab_size = vocab_size;
-        d_pruned_unembed = const_cast<__nv_bfloat16*>(target_unembed_w);
-        d_draft_to_target = nullptr;
+        int hot_vocab = 65536;
+        if (const char* env_hot = std::getenv("WARPGRID_DFLASH2_HOT_VOCAB")) {
+            hot_vocab = std::atoi(env_hot);
+        }
+        std::vector<int32_t> h_map = build_hot_draft_vocab_map(vocab_size, hot_vocab, tokenizer_json_path);
+        if (!h_map.empty()) {
+            draft_vocab_size = (int)h_map.size();
+            size_t nbytes = h_map.size() * sizeof(int32_t);
+            d_draft_to_target = (int32_t*)alloc_gpu(nbytes);
+            CHECK_CUDA(cudaMemcpy(d_draft_to_target, h_map.data(), nbytes, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMalloc(&d_tmp_pruned, (size_t)draft_vocab_size * hidden_size * sizeof(__nv_bfloat16)));
+            launch_gather_bf16(target_unembed_w, d_draft_to_target, d_tmp_pruned, draft_vocab_size, hidden_size, stream);
+            draft_unembed_src = d_tmp_pruned;
+            d_pruned_unembed = nullptr;
+        } else {
+            draft_vocab_size = vocab_size;
+            d_pruned_unembed = const_cast<__nv_bfloat16*>(target_unembed_w);
+            d_draft_to_target = nullptr;
+        }
     }
     qfp8(draft_unembed_src, d_pruned_unembed_fp8, d_pruned_unembed_sc, draft_vocab_size, hidden_size);
+    if (d_tmp_pruned) {
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        CHECK_CUDA(cudaFree(d_tmp_pruned));
+    }
 
     df2_kv_cap = df2_window + df2_block + 16;
     for (int i = 0; i < df2_num_layers; ++i) {

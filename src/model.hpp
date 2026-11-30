@@ -135,8 +135,11 @@ public:
     __nv_bfloat16* embed_norm_w = nullptr; // [2304]
     __nv_bfloat16* final_norm_w = nullptr; // [2304]
     __nv_bfloat16* unembed_w = nullptr;    // [201024, 2304]
+    __nv_bfloat16* unembed_w_local = nullptr;
     uint8_t* unembed_fp8 = nullptr;        // [200058, 2304] FP8 E4M3
     float*   unembed_sc  = nullptr;        // [200058]
+    int vocab_start = 0;
+    int vocab_local = 0;
 
     // AttnRes queries (FP32, pre-scaled by 1/sqrt(D))
     std::vector<float*> attn_queries; // size 23: index i-1 for layer i (1..23)
@@ -252,6 +255,7 @@ public:
     float* h_moe_packed_wt = nullptr;
     float* d_logits = nullptr;         // [8 * vocab_size] (supports batched verify up to 8)
     int32_t* d_out_token = nullptr;    // [8]
+    float* d_out_val = nullptr;
 
     // DSpark speculative decoding
     DSparkDrafter dspark;
@@ -387,6 +391,8 @@ private:
     void forward_internal(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
     void forward_batch_decode_internal(int B);
     void forward_batch_verify_internal(int B, int L);
+    void tp_reduce_argmax(int M, int32_t* h_out_tokens);
+    void tp_gather_logits(int M, const float* d_local_logits, int rows_offset, std::vector<float>& h_logits);
 };
 
 }
