@@ -729,13 +729,13 @@ class OpenAIServer {
                 }
                 if (batch_idx.empty()) break;
                 int B = (int)batch_idx.size();
-                int32_t h_toks[8], h_slots[8], h_pos[8], h_out[8];
-                bool keep_ds[8];
+                std::vector<int32_t> h_toks(B), h_slots(B), h_pos(B), h_out(B);
+                std::vector<uint8_t> keep_ds(B, 0);
                 for (int b = 0; b < B; ++b) {
                     auto& r = active[batch_idx[b]];
-                    keep_ds[b] = r->dspark_ready && r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 &&
-                                 B <= model_.max_batch_tokens &&
-                                 slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == r->pos;
+                    keep_ds[b] = (r->dspark_ready && r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 &&
+                                  B <= model_.max_batch_tokens &&
+                                  slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == r->pos) ? 1 : 0;
                     if (!keep_ds[b]) {
                         r->dspark_ready = false;
                         slot_dspark_valid[r->slot_id] = false;
@@ -744,7 +744,7 @@ class OpenAIServer {
                     h_slots[b] = r->slot_id;
                     h_pos[b] = r->pos;
                 }
-                model_.forward_batch_decode_greedy(h_toks, h_slots, h_pos, B, h_out);
+                model_.forward_batch_decode_greedy(h_toks.data(), h_slots.data(), h_pos.data(), B, h_out.data());
                 for (int b = 0; b < B; ++b) {
                     if (keep_ds[b]) {
                         model_.commit_dspark_context(1, h_pos[b], h_slots[b], b);

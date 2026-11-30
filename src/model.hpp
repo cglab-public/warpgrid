@@ -4,6 +4,7 @@
 #else
 #include "config.hpp"
 #include "dspark.hpp"
+#include "prefix_cache.hpp"
 #include "safetensors.hpp"
 #include "tp_comm.hpp"
 #include "vision.hpp"
@@ -251,9 +252,9 @@ public:
     // DSpark speculative decoding
     DSparkDrafter dspark;
     Inkling2VisionCuda vision;
-    __nv_bfloat16* d_slot_vis_embeds[8] = {};
-    int32_t* d_slot_vis_pos[8] = {};
-    int slot_vis_count[8] = {};
+    __nv_bfloat16* d_slot_vis_embeds[kMaxSlotsCap] = {};
+    int32_t* d_slot_vis_pos[kMaxSlotsCap] = {};
+    int slot_vis_count[kMaxSlotsCap] = {};
     __nv_bfloat16* d_aux_states = nullptr; // [4, max_T, D]
     __nv_bfloat16* d_last_aux = nullptr;   // [4, 1, D] (last committed token's aux features)
     int draft_k = 0;                       // 0 = disabled, 1..7 = DSpark speculative tokens
