@@ -6,6 +6,7 @@
 #include "dspark.hpp"
 #include "prefix_cache.hpp"
 #include "safetensors.hpp"
+#include "sampling.hpp"
 #include "tp_comm.hpp"
 #include "vision.hpp"
 #include "vision_preprocess.hpp"
@@ -256,6 +257,8 @@ public:
     float* d_logits = nullptr;         // [8 * vocab_size] (supports batched verify up to 8)
     int32_t* d_out_token = nullptr;    // [8]
     float* d_out_val = nullptr;
+    SampledRowSummary* d_sampled_summaries = nullptr;
+    SampledCand* d_sampled_cands = nullptr;
 
     // DSpark speculative decoding
     DSparkDrafter dspark;
@@ -340,7 +343,11 @@ public:
 
     void forward_verify_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits);
 
-    // Parallel batched speculative verify: B slots (2..4) x L tokens (2..5), total T = B*L <= 16
+    SpecVerifyResult forward_verify_sampled(
+        const int32_t* h_tokens, int T, int start_pos,
+        float temp, float top_p, std::mt19937& rng,
+        const ThinkingBudgetTracker* think_tracker = nullptr);
+
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int L, int32_t* h_out_tokens);
@@ -348,6 +355,14 @@ public:
     void forward_batch_verify_logits(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int L, std::vector<float>& h_logits);
+
+    void forward_batch_verify_sampled(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int L,
+        const float* temps, const float* top_ps,
+        std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* think_trackers,
+        SpecVerifyResult* h_out_results);
 
     // Roll back conv states for `slot_id` to post-step `accepted_len - 1` (1 <= accepted_len <= L)
     void rollback_conv_states(int accepted_len, int slot_id = 0);
@@ -393,6 +408,20 @@ private:
     void forward_batch_verify_internal(int B, int L);
     void tp_reduce_argmax(int M, int32_t* h_out_tokens);
     void tp_gather_logits(int M, const float* d_local_logits, int rows_offset, std::vector<float>& h_logits);
+    void tp_collect_sampled_shards(int M, std::vector<SampledRowSummary>& all_sums, std::vector<SampledCand>& all_cands);
+    SpecVerifyResult forward_verify_sampled_impl(
+        const int32_t* h_tokens, int T, int start_pos,
+        const SampledVerifyExtractArgs& args,
+        float temp, float top_p, std::mt19937* rng,
+        const ThinkingBudgetTracker* think_tracker);
+    void forward_batch_verify_sampled_impl(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int L,
+        const SampledVerifyExtractArgs& args,
+        const float* temps, const float* top_ps,
+        std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* think_trackers,
+        SpecVerifyResult* h_out_results);
 };
 
 }

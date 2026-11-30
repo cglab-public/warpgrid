@@ -1,6 +1,7 @@
 #pragma once
 #include "../config.hpp"
 #include "../safetensors.hpp"
+#include "../sampling.hpp"
 #include "../vision_preprocess.hpp"
 #include <cstdint>
 #include <memory>
@@ -68,6 +69,11 @@ public:
 
     void forward_verify_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits);
 
+    SpecVerifyResult forward_verify_sampled(
+        const int32_t* h_tokens, int T, int start_pos,
+        float temp, float top_p, std::mt19937& rng,
+        const ThinkingBudgetTracker* think_tracker = nullptr);
+
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int L, int32_t* h_out_tokens);
@@ -75,6 +81,14 @@ public:
     void forward_batch_verify_logits(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int L, std::vector<float>& h_logits);
+
+    void forward_batch_verify_sampled(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int L,
+        const float* temps, const float* top_ps,
+        std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* think_trackers,
+        SpecVerifyResult* h_out_results);
 
     void rollback_conv_states(int accepted_len, int slot_id = 0);
 
