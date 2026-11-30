@@ -16,6 +16,39 @@ struct SamplingParams {
     float temperature = kDefaultTemperature;
     float top_p = kDefaultTopP;
     uint32_t seed = 42;
+    int thinking_budget = 0;
+};
+
+struct ThinkingBudgetTracker {
+    int budget = 0;
+    int32_t thinking_id = -1;
+    int32_t end_message_id = -1;
+    bool in_thinking = false;
+    int thinking_tokens = 0;
+
+    void on_token(int32_t tid) {
+        if (budget <= 0 || thinking_id < 0 || end_message_id < 0) return;
+        if (tid == thinking_id) {
+            in_thinking = true;
+            thinking_tokens = 0;
+        } else if (tid == end_message_id) {
+            in_thinking = false;
+        } else if (in_thinking) {
+            ++thinking_tokens;
+        }
+    }
+
+    float end_message_bias() const {
+        if (budget <= 0 || !in_thinking || thinking_tokens < budget) return 0.0f;
+        int past = thinking_tokens - budget;
+        return std::min(static_cast<float>(past + 1) * 0.5f, 30.0f);
+    }
+
+    bool may_trigger_within(int block_len) const {
+        if (budget <= 0 || end_message_id < 0 || block_len <= 0) return false;
+        if (in_thinking) return (thinking_tokens + block_len) > budget;
+        return block_len > budget;
+    }
 };
 
 struct SpecVerifyResult {
@@ -26,10 +59,12 @@ struct SpecVerifyResult {
 inline SamplingParams parse_sampling_params(
     const json::Value& req,
     float default_temp = kDefaultTemperature,
-    float default_top_p = kDefaultTopP) {
+    float default_top_p = kDefaultTopP,
+    int default_thinking_budget = 0) {
     SamplingParams p;
     p.temperature = default_temp;
     p.top_p = default_top_p;
+    p.thinking_budget = std::max(0, default_thinking_budget);
     if (req.contains("temperature") && req["temperature"].is_number()) {
         p.temperature = (float)req["temperature"].as_double(default_temp);
     }
@@ -38,6 +73,12 @@ inline SamplingParams parse_sampling_params(
     }
     if (req.contains("seed") && req["seed"].is_number()) {
         p.seed = (uint32_t)req["seed"].as_i64(42);
+    }
+    if (req.contains("thinking_budget") && req["thinking_budget"].is_number()) {
+        p.thinking_budget = std::max(0, req["thinking_budget"].as_int(p.thinking_budget));
+    } else if (req.contains("thinking") && req["thinking"].is_object() &&
+               req["thinking"].contains("budget_tokens") && req["thinking"]["budget_tokens"].is_number()) {
+        p.thinking_budget = std::max(0, req["thinking"]["budget_tokens"].as_int(p.thinking_budget));
     }
     return p;
 }
@@ -65,27 +106,47 @@ inline float apply_softcap_scalar(float v, float softcap, float inv_cap) {
 }
 
 inline std::vector<std::pair<double, int32_t>> build_filtered_distribution(
-    const float* logits, int vocab_size, float temp, float top_p, float softcap = 0.0f) {
+    const float* logits, int vocab_size, float temp, float top_p, float softcap = 0.0f,
+    int32_t bias_tok = -1, float bias_val = 0.0f) {
     std::vector<std::pair<double, int32_t>> probs;
     if (vocab_size <= 0 || !logits) return probs;
+    const bool has_bias = (bias_tok >= 0 && bias_tok < vocab_size && bias_val != 0.0f);
+    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
     if (temp <= 0.0f) {
-        probs.push_back({1.0, argmax_token(logits, vocab_size)});
+        if (!has_bias) {
+            probs.push_back({1.0, argmax_token(logits, vocab_size)});
+            return probs;
+        }
+        int32_t best = 0;
+        float bv = apply_softcap_scalar(logits[0], softcap, inv_cap) + (0 == bias_tok ? bias_val : 0.0f);
+        for (int i = 1; i < vocab_size; ++i) {
+            float v = apply_softcap_scalar(logits[i], softcap, inv_cap) + (i == bias_tok ? bias_val : 0.0f);
+            if (v > bv) {
+                bv = v;
+                best = i;
+            }
+        }
+        probs.push_back({1.0, best});
         return probs;
     }
 
     const float inv_t = 1.0f / temp;
-    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
     float max_raw = logits[0];
     for (int i = 1; i < vocab_size; ++i) {
         if (logits[i] > max_raw) max_raw = logits[i];
     }
-    const float max_l = apply_softcap_scalar(max_raw, softcap, inv_cap);
+    float max_l = apply_softcap_scalar(max_raw, softcap, inv_cap);
+    if (has_bias) {
+        float biased = apply_softcap_scalar(logits[bias_tok], softcap, inv_cap) + bias_val;
+        if (biased > max_l) max_l = biased;
+    }
 
     const double prune_eps = (vocab_size > 1024) ? 1e-9 : 0.0;
     probs.reserve(vocab_size > 1024 ? 1024 : (size_t)vocab_size);
     double sum = 0.0;
     for (int i = 0; i < vocab_size; ++i) {
         float v = apply_softcap_scalar(logits[i], softcap, inv_cap);
+        if (has_bias && i == bias_tok) v += bias_val;
         double w = std::exp((double)(v - max_l) * (double)inv_t);
         sum += w;
         if (w > prune_eps) {
@@ -139,15 +200,19 @@ inline int32_t sample_from_distribution(
 }
 
 inline int32_t sample_token(
-    const float* logits, int vocab_size, float temp, float top_p, std::mt19937& rng, float softcap = 0.0f) {
-    if (temp <= 0.0f) return argmax_token(logits, vocab_size);
-    auto dist = build_filtered_distribution(logits, vocab_size, temp, top_p, softcap);
+    const float* logits, int vocab_size, float temp, float top_p, std::mt19937& rng,
+    float softcap = 0.0f, int32_t bias_tok = -1, float bias_val = 0.0f) {
+    if (temp <= 0.0f && !(bias_tok >= 0 && bias_tok < vocab_size && bias_val != 0.0f)) {
+        return argmax_token(logits, vocab_size);
+    }
+    auto dist = build_filtered_distribution(logits, vocab_size, temp, top_p, softcap, bias_tok, bias_val);
     return sample_from_distribution(dist, rng);
 }
 
 inline int32_t sample_token(
-    const std::vector<float>& logits, float temp, float top_p, std::mt19937& rng, float softcap = 0.0f) {
-    return sample_token(logits.data(), (int)logits.size(), temp, top_p, rng, softcap);
+    const std::vector<float>& logits, float temp, float top_p, std::mt19937& rng,
+    float softcap = 0.0f, int32_t bias_tok = -1, float bias_val = 0.0f) {
+    return sample_token(logits.data(), (int)logits.size(), temp, top_p, rng, softcap, bias_tok, bias_val);
 }
 
 inline double lookup_prob(const std::vector<std::pair<double, int32_t>>& dist, int32_t tid) {
@@ -217,9 +282,13 @@ inline SpecVerifyResult speculative_verify_sequence(
     float top_p,
     std::mt19937& rng,
     float softcap = 0.0f,
-    const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr) {
+    const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
+    const ThinkingBudgetTracker* think_tracker = nullptr) {
     SpecVerifyResult res;
-    if (temp <= 0.0f) {
+    ThinkingBudgetTracker local_think = think_tracker ? *think_tracker : ThinkingBudgetTracker{};
+    const bool use_think_bias = (local_think.budget > 0 && local_think.end_message_id >= 0);
+
+    if (temp <= 0.0f && !use_think_bias) {
         for (int i = 0; i < num_draft; ++i) {
             int32_t t = argmax_token(target_logits + (size_t)i * (size_t)vocab_size, vocab_size);
             if (t == drafts[i]) {
@@ -234,20 +303,25 @@ inline SpecVerifyResult speculative_verify_sequence(
     }
 
     for (int i = 0; i < num_draft; ++i) {
+        float bval = use_think_bias ? local_think.end_message_bias() : 0.0f;
+        int32_t btok = (bval > 0.0f) ? local_think.end_message_id : -1;
         auto p_i = build_filtered_distribution(
-            target_logits + (size_t)i * (size_t)vocab_size, vocab_size, temp, top_p, softcap);
+            target_logits + (size_t)i * (size_t)vocab_size, vocab_size, temp, top_p, softcap, btok, bval);
         const std::vector<std::pair<double, int32_t>>* q_i =
             (draft_dists && i < (int)draft_dists->size()) ? &(*draft_dists)[i] : nullptr;
         int32_t tok = 0;
         if (speculative_accept_or_resample(p_i, drafts[i], q_i, rng, tok)) {
             ++res.accepted;
+            if (use_think_bias) local_think.on_token(drafts[i]);
         } else {
             res.next_token = tok;
             return res;
         }
     }
+    float bval_k = use_think_bias ? local_think.end_message_bias() : 0.0f;
+    int32_t btok_k = (bval_k > 0.0f) ? local_think.end_message_id : -1;
     auto p_k = build_filtered_distribution(
-        target_logits + (size_t)num_draft * (size_t)vocab_size, vocab_size, temp, top_p, softcap);
+        target_logits + (size_t)num_draft * (size_t)vocab_size, vocab_size, temp, top_p, softcap, btok_k, bval_k);
     res.next_token = sample_from_distribution(p_k, rng);
     return res;
 }

@@ -440,6 +440,10 @@ public:
             if (role == "assistant") emit_special("<|content_model_end_sampling|>");
         }
         if (!effort_emitted) emit_effort();
+        bool has_tools = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        if (effort_str == "0" && !has_tools) {
+            emit_special("<|message_model|><|content_text|>");
+        }
         return segs;
     }
 

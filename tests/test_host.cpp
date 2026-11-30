@@ -1380,6 +1380,70 @@ static void test_multimodal_image_hashed_prefix_cache() {
     EXPECT_TRUE(mismatch.empty());
 }
 
+static void test_inkling_loop_mitigations() {
+    auto sp1 = ink::parse_sampling_params(json::parse(R"({"thinking_budget": 4096})"));
+    EXPECT_EQ(sp1.thinking_budget, 4096);
+    auto sp2 = ink::parse_sampling_params(json::parse(R"({"thinking":{"budget_tokens": 2048}})"));
+    EXPECT_EQ(sp2.thinking_budget, 2048);
+    auto sp3 = ink::parse_sampling_params(json::parse(R"({})"), 0.6f, 0.95f, 4096);
+    EXPECT_EQ(sp3.thinking_budget, 4096);
+
+    ink::ThinkingBudgetTracker tb;
+    tb.budget = 2;
+    tb.thinking_id = 10;
+    tb.end_message_id = 11;
+    EXPECT_TRUE(tb.end_message_bias() == 0.0f);
+    tb.on_token(10);
+    EXPECT_TRUE(tb.end_message_bias() == 0.0f);
+    EXPECT_TRUE(!tb.may_trigger_within(2));
+    EXPECT_TRUE(tb.may_trigger_within(3));
+    tb.on_token(5);
+    EXPECT_TRUE(tb.may_trigger_within(2));
+    tb.on_token(6);
+    EXPECT_TRUE(std::abs(tb.end_message_bias() - 0.5f) < 1e-5f);
+    for (int i = 0; i < 100; ++i) tb.on_token(7);
+    EXPECT_TRUE(std::abs(tb.end_message_bias() - 30.0f) < 1e-5f);
+
+    std::vector<float> logits(16, 0.0f);
+    logits[2] = 5.0f;
+    logits[11] = 0.0f;
+    std::mt19937 rng(42);
+    int32_t tok = ink::sample_token(logits, 0.0f, 1.0f, rng, 30.0f, 11, tb.end_message_bias());
+    EXPECT_EQ(tok, 11);
+    tb.on_token(11);
+    EXPECT_TRUE(tb.end_message_bias() == 0.0f);
+
+    ink::RadixPrefixCache cache;
+    cache.init(32, 2);
+    std::vector<int32_t> long_p(5 * 64 + 10);
+    for (size_t i = 0; i < long_p.size(); ++i) long_p[i] = 100 + (int32_t)i;
+    std::vector<int32_t> sb_long;
+    for (int i = 0; i < 6; ++i) sb_long.push_back(cache.alloc_block());
+    int32_t snap_long = cache.alloc_snapshot();
+    cache.publish_prefix(long_p, 5, sb_long, snap_long);
+    cache.release_slot_blocks(sb_long);
+
+    std::vector<int32_t> short_p(64 + 10);
+    for (size_t i = 0; i < short_p.size(); ++i) short_p[i] = 9000 + (int32_t)i;
+    std::vector<int32_t> sb_short;
+    for (int i = 0; i < 2; ++i) sb_short.push_back(cache.alloc_block());
+    int32_t snap_short = cache.alloc_snapshot();
+    cache.publish_prefix(short_p, 1, sb_short, snap_short);
+    cache.release_slot_blocks(sb_short);
+
+    int32_t evicted = cache.alloc_snapshot();
+    EXPECT_EQ(evicted, snap_short);
+    EXPECT_EQ(cache.peek_prefix_hit(long_p), 5 * 64);
+
+    auto req_nothink_chat = json::parse(R"({"reasoning_effort":"none","messages":[{"role":"user","content":"Hi"}]})");
+    std::string r_chat = ink::Tokenizer::render_chat(req_nothink_chat);
+    EXPECT_TRUE(r_chat.size() >= 34 && r_chat.rfind("<|message_model|><|content_text|>") == r_chat.size() - 33);
+
+    auto req_nothink_tools = json::parse(R"({"reasoning_effort":"none","tools":[{"type":"function","function":{"name":"bash"}}],"messages":[{"role":"user","content":"Hi"}]})");
+    std::string r_tools = ink::Tokenizer::render_chat(req_nothink_tools);
+    EXPECT_TRUE(r_tools.rfind("<|message_model|><|content_text|>") == std::string::npos);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -1408,6 +1472,7 @@ int main() {
     run_test("test_ragged_prefill_batch_planner", test_ragged_prefill_batch_planner);
     run_test("test_repetition_loop_detector", test_repetition_loop_detector);
     run_test("test_multimodal_image_hashed_prefix_cache", test_multimodal_image_hashed_prefix_cache);
+    run_test("test_inkling_loop_mitigations", test_inkling_loop_mitigations);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
