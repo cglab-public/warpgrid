@@ -198,6 +198,10 @@ public:
     __nv_bfloat16* d_ctrl_h = nullptr;       // [max_T, 64]
     float* d_ctrl_gain = nullptr;            // [max_T, D]
     float* d_ctrl_forget = nullptr;          // [max_T, D]
+    int32_t* d_tok_slots = nullptr;
+    int32_t* d_tok_pos = nullptr;
+    int32_t* d_ragged_offsets = nullptr;
+    int32_t* d_ragged_last_idx = nullptr;
 
     __nv_bfloat16* d_qrgs = nullptr;       // [max_T, 6552]
     __nv_bfloat16* d_kv_out = nullptr;     // [max_T, 2048]
@@ -319,6 +323,13 @@ public:
     void forward_batch_decode_logits(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, std::vector<float>& h_logits);
+
+    bool supports_ragged_prefill() const { return tp_size == 1; }
+
+    void forward_ragged_prefill_greedy(
+        const int32_t* h_tokens, const int32_t* h_tok_slots, const int32_t* h_tok_pos,
+        const int32_t* h_slots, const int32_t* h_offsets,
+        int B, int total_T, int32_t* h_out_tokens);
 
     // Speculative verify (slot 0): forward T (<=8) tokens, return greedy next token for ALL T positions
     void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens);

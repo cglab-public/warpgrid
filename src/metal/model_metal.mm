@@ -3551,6 +3551,20 @@ void Inkling2Model::forward_batch_decode_logits(
     }
 }
 
+void Inkling2Model::forward_ragged_prefill_greedy(
+    const int32_t* h_tokens, const int32_t* h_tok_slots, const int32_t* h_tok_pos,
+    const int32_t* h_slots, const int32_t* h_offsets,
+    int B, int total_T, int32_t* h_out_tokens)
+{
+    (void)h_tok_slots;
+    (void)total_T;
+    for (int b = 0; b < B; ++b) {
+        int off = h_offsets[b];
+        int len = h_offsets[b + 1] - off;
+        h_out_tokens[b] = forward_and_greedy(h_tokens + off, len, h_tok_pos[off], h_slots[b]);
+    }
+}
+
 void Inkling2Model::forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) {
     @autoreleasepool {
         impl_->forward_internal(cfg, max_batch_tokens, h_tokens, T, start_pos, 0, true, profile_stages, true);

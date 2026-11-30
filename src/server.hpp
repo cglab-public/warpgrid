@@ -322,6 +322,214 @@ class OpenAIServer {
 
             for (size_t idx = 0; idx < active.size(); ) {
                 auto& r = active[idx];
+                if (r->prefill_done || r->prefill_initialized) { ++idx; continue; }
+                if (r->cancelled.load(std::memory_order_relaxed)) {
+                    if (r->hit_snap_id >= 0) {
+                        prefix_cache.release_snapshot_pin(r->hit_snap_id);
+                        r->hit_snap_id = -1;
+                    }
+                    r->mark_done();
+                    release_slot(r->slot_id);
+                    active.erase(active.begin() + (ptrdiff_t)idx);
+                    continue;
+                }
+                int plen = (int)r->prompt_ids.size();
+                int clamped_max_tokens = clamp_max_tokens(plen, r->max_tokens, model_.max_seq_len);
+                if (clamped_max_tokens <= 0) {
+                    if (r->hit_snap_id >= 0) {
+                        prefix_cache.release_snapshot_pin(r->hit_snap_id);
+                        r->hit_snap_id = -1;
+                    }
+                    r->mark_done("prompt exceeds max_seq_len");
+                    release_slot(r->slot_id);
+                    active.erase(active.begin() + (ptrdiff_t)idx);
+                    continue;
+                }
+                r->max_tokens = clamped_max_tokens;
+                if (!ensure_blocks(r->slot_id, plen)) {
+                    if (r->hit_snap_id >= 0) {
+                        prefix_cache.release_snapshot_pin(r->hit_snap_id);
+                        r->hit_snap_id = -1;
+                    }
+                    r->mark_done("KV cache block pool exhausted");
+                    release_slot(r->slot_id, false);
+                    active.erase(active.begin() + (ptrdiff_t)idx);
+                    continue;
+                }
+                bool restored_df2 = false;
+                if (r->in_place_hit) {
+                    r->pos = r->cached_tokens;
+                } else if (r->cached_tokens > 0) {
+                    int32_t hsid = r->hit_snap_id;
+                    model_.restore_boundary_snapshot(r->slot_id, hsid);
+                    restored_df2 = can_resume_dflash2_from_snapshot(
+                        !model_.dflash2_dir.empty(),
+                        r->slot_id,
+                        model_.max_dspark_slots(),
+                        model_.draft_k,
+                        hsid,
+                        r->cached_tokens,
+                        snap_dspark_valid,
+                        snap_dspark_pos);
+                    prefix_cache.release_snapshot_pin(hsid);
+                    r->hit_snap_id = -1;
+                    slot_dspark_valid[r->slot_id] = restored_df2;
+                    slot_dspark_written[r->slot_id] = restored_df2 ? r->cached_tokens : 0;
+                    r->pos = r->cached_tokens;
+                } else {
+                    model_.reset_cache(r->slot_id);
+                    r->pos = 0;
+                }
+                if (!r->images.empty()) {
+                    try {
+                        model_.prepare_slot_vision(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
+                    } catch (const std::exception& e) {
+                        r->mark_done(e.what());
+                        release_slot(r->slot_id, false);
+                        active.erase(active.begin() + (ptrdiff_t)idx);
+                        continue;
+                    }
+                } else {
+                    model_.clear_slot_vision(r->slot_id);
+                }
+                r->can_commit_ds = false;
+                if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0) {
+                    if (r->cached_tokens == 0) {
+                        slot_dspark_valid[r->slot_id] = true;
+                        slot_dspark_written[r->slot_id] = 0;
+                        r->can_commit_ds = true;
+                    } else if ((r->in_place_hit || restored_df2) && slot_dspark_valid[r->slot_id] &&
+                               slot_dspark_written[r->slot_id] == r->cached_tokens) {
+                        r->can_commit_ds = true;
+                    }
+                }
+                int cache_lim = cacheable_text_prefix_len(r->prompt_ids, tok_.image_token_id, !r->images.empty());
+                r->cp_shared = (!use_inplace_cache && r->shared_checkpoint_pos > r->pos &&
+                                r->shared_checkpoint_pos <= cache_lim && r->shared_checkpoint_pos < plen)
+                    ? r->shared_checkpoint_pos : 0;
+                r->cp_end = !use_inplace_cache
+                    ? compute_prefill_checkpoint_end(plen, cache_lim, r->pos, !r->images.empty()) : 0;
+                r->prefill_initialized = true;
+                ++idx;
+            }
+
+            if (model_.supports_ragged_prefill()) {
+                while (true) {
+                    std::vector<RaggedPrefillCandidate> cands;
+                    std::vector<int> cand_lens(active.size(), 0);
+                    bool leader_active = has_active_leader();
+                    for (size_t idx = 0; idx < active.size(); ++idx) {
+                        auto& r = active[idx];
+                        if (r->prefill_done || r->cancelled.load(std::memory_order_relaxed)) continue;
+                        int plen = (int)r->prompt_ids.size();
+                        int p = r->pos;
+                        int rem = plen - p;
+                        bool is_tiny = (rem <= chunk);
+                        bool is_leader = (r->cp_shared > 0 && p < r->cp_shared);
+                        int n = std::min(chunk, rem);
+                        if (r->cp_shared > 0 && p < r->cp_shared && p + n > r->cp_shared) {
+                            n = r->cp_shared - p;
+                        } else if (r->cp_end > 0 && p < r->cp_end && p + n > r->cp_end) {
+                            n = r->cp_end - p;
+                        }
+                        cand_lens[idx] = n;
+                        bool eligible = is_tiny && (!leader_active || is_leader);
+                        cands.push_back({idx, n, !r->images.empty(), r->temperature > 0.0f, eligible});
+                    }
+                    auto sel = plan_ragged_prefill_batch(cands, chunk, model_.cfg.sliding_window_size, max_slots);
+                    if (sel.empty()) break;
+
+                    int B = (int)sel.size();
+                    std::vector<int32_t> h_tokens;
+                    std::vector<int32_t> h_tok_slots;
+                    std::vector<int32_t> h_tok_pos;
+                    std::vector<int32_t> h_slots(B);
+                    std::vector<int32_t> h_offsets(B + 1, 0);
+                    std::vector<int32_t> h_out(B, 0);
+                    for (int b = 0; b < B; ++b) {
+                        auto& r = active[sel[b]];
+                        int p = r->pos;
+                        int n = cand_lens[sel[b]];
+                        h_slots[b] = r->slot_id;
+                        h_offsets[b] = (int32_t)h_tokens.size();
+                        for (int t = 0; t < n; ++t) {
+                            h_tokens.push_back(r->prompt_ids[p + t]);
+                            h_tok_slots.push_back(r->slot_id);
+                            h_tok_pos.push_back(p + t);
+                        }
+                    }
+                    h_offsets[B] = (int32_t)h_tokens.size();
+
+                    model_.forward_ragged_prefill_greedy(
+                        h_tokens.data(), h_tok_slots.data(), h_tok_pos.data(),
+                        h_slots.data(), h_offsets.data(), B, h_offsets[B], h_out.data());
+
+                    std::vector<size_t> finished_indices;
+                    for (int b = 0; b < B; ++b) {
+                        size_t aidx = sel[b];
+                        auto& r = active[aidx];
+                        int plen = (int)r->prompt_ids.size();
+                        int p = r->pos;
+                        int n = cand_lens[aidx];
+                        bool last = (p + n == plen);
+                        if (use_inplace_cache) {
+                            slot_inplace_toks[r->slot_id].insert(
+                                slot_inplace_toks[r->slot_id].end(),
+                                r->prompt_ids.begin() + p,
+                                r->prompt_ids.begin() + p + n);
+                        }
+                        if (r->can_commit_ds) {
+                            model_.commit_dspark_context(n, p, r->slot_id, h_offsets[b]);
+                            slot_dspark_written[r->slot_id] = p + n;
+                            r->dspark_ready = true;
+                        }
+                        p += n;
+                        r->pos = p;
+                        publish_slot(r);
+                        if ((r->cp_shared > 0 && p == r->cp_shared) || (r->cp_end > 0 && p == r->cp_end)) {
+                            int32_t sid = prefix_cache.alloc_snapshot();
+                            if (sid >= 0) {
+                                model_.save_boundary_snapshot(r->slot_id, sid);
+                                bool df2_ok = !model_.dflash2_dir.empty() && r->can_commit_ds &&
+                                              slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
+                                if (sid < (int)snap_dspark_valid.size()) {
+                                    snap_dspark_valid[sid] = df2_ok;
+                                    snap_dspark_pos[sid] = df2_ok ? p : 0;
+                                }
+                            }
+                            int32_t attached_sid = prefix_cache.publish_prefix(r->prompt_ids, p / kKvBlockSize,
+                                                                               slot_blocks[r->slot_id], sid);
+                            if (sid >= 0 && attached_sid != sid && sid < (int)snap_dspark_valid.size()) {
+                                snap_dspark_valid[sid] = false;
+                                snap_dspark_pos[sid] = 0;
+                            }
+                            model_.set_slot_block_table(r->slot_id, slot_blocks[r->slot_id].data(),
+                                                        (int)slot_blocks[r->slot_id].size());
+                        }
+                        if (last) {
+                            int32_t first_tok = h_out[b];
+                            r->prefill_done = true;
+                            r->last_tok = first_tok;
+                            r->generated = 1;
+                            r->push_token(first_tok);
+                            publish_slot(r);
+                            defer_heavy_for_ttft = true;
+                            if (first_tok == tok_.eos_id || r->generated >= r->max_tokens) {
+                                finished_indices.push_back(aidx);
+                            }
+                        }
+                    }
+                    for (auto it = finished_indices.rbegin(); it != finished_indices.rend(); ++it) {
+                        auto& r = active[*it];
+                        r->mark_done();
+                        release_slot(r->slot_id);
+                        active.erase(active.begin() + (ptrdiff_t)(*it));
+                    }
+                }
+            }
+
+            for (size_t idx = 0; idx < active.size(); ) {
+                auto& r = active[idx];
                 if (r->prefill_done) { ++idx; continue; }
                 if (r->cancelled.load(std::memory_order_relaxed)) {
                     if (r->hit_snap_id >= 0) {
@@ -334,85 +542,6 @@ class OpenAIServer {
                     continue;
                 }
                 int plen = (int)r->prompt_ids.size();
-
-                if (!r->prefill_initialized) {
-                    int clamped_max_tokens = clamp_max_tokens(plen, r->max_tokens, model_.max_seq_len);
-                    if (clamped_max_tokens <= 0) {
-                        if (r->hit_snap_id >= 0) {
-                            prefix_cache.release_snapshot_pin(r->hit_snap_id);
-                            r->hit_snap_id = -1;
-                        }
-                        r->mark_done("prompt exceeds max_seq_len");
-                        release_slot(r->slot_id);
-                        active.erase(active.begin() + (ptrdiff_t)idx);
-                        continue;
-                    }
-                    r->max_tokens = clamped_max_tokens;
-                    if (!ensure_blocks(r->slot_id, plen)) {
-                        if (r->hit_snap_id >= 0) {
-                            prefix_cache.release_snapshot_pin(r->hit_snap_id);
-                            r->hit_snap_id = -1;
-                        }
-                        r->mark_done("KV cache block pool exhausted");
-                        release_slot(r->slot_id, false);
-                        active.erase(active.begin() + (ptrdiff_t)idx);
-                        continue;
-                    }
-                    bool restored_df2 = false;
-                    if (r->in_place_hit) {
-                        r->pos = r->cached_tokens;
-                    } else if (r->cached_tokens > 0) {
-                        int32_t hsid = r->hit_snap_id;
-                        model_.restore_boundary_snapshot(r->slot_id, hsid);
-                        restored_df2 = can_resume_dflash2_from_snapshot(
-                            !model_.dflash2_dir.empty(),
-                            r->slot_id,
-                            model_.max_dspark_slots(),
-                            model_.draft_k,
-                            hsid,
-                            r->cached_tokens,
-                            snap_dspark_valid,
-                            snap_dspark_pos);
-                        prefix_cache.release_snapshot_pin(hsid);
-                        r->hit_snap_id = -1;
-                        slot_dspark_valid[r->slot_id] = restored_df2;
-                        slot_dspark_written[r->slot_id] = restored_df2 ? r->cached_tokens : 0;
-                        r->pos = r->cached_tokens;
-                    } else {
-                        model_.reset_cache(r->slot_id);
-                        r->pos = 0;
-                    }
-                    if (!r->images.empty()) {
-                        try {
-                            model_.prepare_slot_vision(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
-                        } catch (const std::exception& e) {
-                            r->mark_done(e.what());
-                            release_slot(r->slot_id, false);
-                            active.erase(active.begin() + (ptrdiff_t)idx);
-                            continue;
-                        }
-                    } else {
-                        model_.clear_slot_vision(r->slot_id);
-                    }
-                    r->can_commit_ds = false;
-                    if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0) {
-                        if (r->cached_tokens == 0) {
-                            slot_dspark_valid[r->slot_id] = true;
-                            slot_dspark_written[r->slot_id] = 0;
-                            r->can_commit_ds = true;
-                        } else if ((r->in_place_hit || restored_df2) && slot_dspark_valid[r->slot_id] &&
-                                   slot_dspark_written[r->slot_id] == r->cached_tokens) {
-                            r->can_commit_ds = true;
-                        }
-                    }
-                    int cache_lim = cacheable_text_prefix_len(r->prompt_ids, tok_.image_token_id, !r->images.empty());
-                    r->cp_shared = (!use_inplace_cache && r->shared_checkpoint_pos > r->pos &&
-                                    r->shared_checkpoint_pos <= cache_lim && r->shared_checkpoint_pos < plen)
-                        ? r->shared_checkpoint_pos : 0;
-                    r->cp_end = !use_inplace_cache
-                        ? compute_prefill_checkpoint_end(plen, cache_lim, r->pos, !r->images.empty()) : 0;
-                    r->prefill_initialized = true;
-                }
 
                 int rem = plen - r->pos;
                 bool is_tiny = (rem <= chunk);

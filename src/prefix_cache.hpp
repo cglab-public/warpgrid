@@ -475,4 +475,33 @@ inline bool use_worklist_batch_decode_moe(int batch_size, int n_experts, int hid
            (inter_size % 32) == 0;
 }
 
+struct RaggedPrefillCandidate {
+    size_t active_idx = 0;
+    int chunk_tokens = 0;
+    bool has_images = false;
+    bool sampling = false;
+    bool eligible = true;
+};
+
+inline std::vector<size_t> plan_ragged_prefill_batch(
+    const std::vector<RaggedPrefillCandidate>& cands,
+    int max_batch_tokens,
+    int sliding_window_size,
+    int max_slots)
+{
+    std::vector<size_t> selected;
+    int total_tokens = 0;
+    int token_cap = std::min(max_batch_tokens, sliding_window_size);
+    for (const auto& c : cands) {
+        if (!c.eligible || c.has_images || c.sampling) continue;
+        if (c.chunk_tokens <= 0 || c.chunk_tokens > token_cap) continue;
+        if (total_tokens + c.chunk_tokens > max_batch_tokens) continue;
+        if ((int)selected.size() >= max_slots) break;
+        selected.push_back(c.active_idx);
+        total_tokens += c.chunk_tokens;
+    }
+    if (selected.size() < 2) selected.clear();
+    return selected;
+}
+
 } // namespace ink
