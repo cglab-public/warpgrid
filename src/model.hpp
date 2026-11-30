@@ -5,6 +5,7 @@
 #include "config.hpp"
 #include "dspark.hpp"
 #include "safetensors.hpp"
+#include "tp_comm.hpp"
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -225,6 +226,11 @@ public:
     std::string dflash2_dir;
     int moe_group_thresh = 64;             // T >= thresh uses grouped cuBLAS prefill MoE (T < 64 stays pure GPU!)
     bool save_conv_snaps = false;
+    int tp_size = 1;
+    int tp_rank = 0;
+    std::string tp_master;
+    TpNcclComm tp_comm;
+    bool tp_broadcast_guard = false;
 
     bool use_bf16_gemv = true;
     bool use_cuda_graph = true;
@@ -288,6 +294,9 @@ public:
     // Save aux states of token index `aux_tok_offset + count - 1` into d_last_aux[slot_id]
     // and store context KV for `[aux_tok_offset .. aux_tok_offset + count - 1]` into dspark slot_id
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
+
+    void run_tp_worker_loop();
+    void shutdown_tp_workers();
 
     int max_dspark_slots() const { return dspark.max_dspark_slots; }
 
