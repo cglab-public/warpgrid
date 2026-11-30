@@ -66,6 +66,7 @@ class RadixPrefixCache {
         std::array<int64_t, kKvBlockSize> tokens{};
         int32_t phys_block = -1;
         int32_t snap_id = -1;
+        int depth = 0;
         int ref_count = 0;
         uint64_t last_touch = 0;
         Node* parent = nullptr;
@@ -159,11 +160,14 @@ class RadixPrefixCache {
 
     int32_t evict_one_snapshot() {
         Node* victim = nullptr;
-        uint64_t best_ts = std::numeric_limits<uint64_t>::max();
+        uint64_t best_prio = std::numeric_limits<uint64_t>::max();
         for (Node* n : all_nodes_) {
-            if (n->snap_id >= 0 && snap_pins_[n->snap_id] == 0 && n->last_touch < best_ts) {
-                best_ts = n->last_touch;
-                victim = n;
+            if (n->snap_id >= 0 && snap_pins_[n->snap_id] == 0) {
+                uint64_t prio = n->last_touch + static_cast<uint64_t>(n->depth) * 16ULL;
+                if (prio < best_prio) {
+                    best_prio = prio;
+                    victim = n;
+                }
             }
         }
         if (!victim) return -1;
@@ -339,6 +343,7 @@ public:
                 for (int i = 0; i < kKvBlockSize; ++i) node->tokens[i] = toks[i];
                 node->phys_block = sblk;
                 node->snap_id = -1;
+                node->depth = b + 1;
                 node->ref_count = 1;
                 node->last_touch = clock_;
                 node->parent = cur;
