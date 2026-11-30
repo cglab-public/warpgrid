@@ -832,7 +832,9 @@ class OpenAIServer {
                     send_all(fd, "data: " + chunk_json + "\n\n");
                 }
                 tool_calls.push_back(std::move(tc));
-            } catch (...) {}
+            } catch (...) {
+                fprintf(stderr, "[warpgrid] warn: dropped unparseable tool_call JSON (%zu bytes)\n", tool_buf.size());
+            }
             tool_buf.clear();
         };
 
