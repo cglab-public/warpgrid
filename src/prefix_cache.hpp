@@ -412,4 +412,39 @@ inline int select_batch_verify_k(bool is_dflash2, int batch_size, int max_draft_
     return std::min(std::min(cap, max_k_by_buf), std::min(max_draft_k, min_rem));
 }
 
+inline int cacheable_text_prefix_len(const std::vector<int32_t>& prompt_ids,
+                                     int32_t image_token_id,
+                                     bool has_images) {
+    if (!has_images) return static_cast<int>(prompt_ids.size());
+    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+        if (prompt_ids[i] == image_token_id) return static_cast<int>(i);
+    }
+    return static_cast<int>(prompt_ids.size());
+}
+
+inline std::vector<int32_t> cacheable_prefix_tokens(const std::vector<int32_t>& prompt_ids,
+                                                    int32_t image_token_id,
+                                                    bool has_images) {
+    int lim = cacheable_text_prefix_len(prompt_ids, image_token_id, has_images);
+    int take = std::min(static_cast<int>(prompt_ids.size()), lim + 1);
+    return std::vector<int32_t>(prompt_ids.begin(), prompt_ids.begin() + take);
+}
+
+inline int compute_prefill_checkpoint_end(int prompt_len,
+                                          int cacheable_len,
+                                          int start_pos,
+                                          bool has_images) {
+    int end = 0;
+    if (!has_images) {
+        if (prompt_len > kKvBlockSize) {
+            end = ((prompt_len - 1) / kKvBlockSize) * kKvBlockSize;
+        }
+    } else {
+        int lim = std::min(cacheable_len, prompt_len);
+        int aligned = (lim / kKvBlockSize) * kKvBlockSize;
+        if (aligned < prompt_len) end = aligned;
+    }
+    return (end > start_pos) ? end : 0;
+}
+
 } // namespace ink
