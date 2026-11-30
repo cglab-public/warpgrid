@@ -28,6 +28,8 @@ int main(int argc, char** argv) {
     std::string calib_file;
     std::string otlp_endpoint;
     std::string api_key;
+    float default_temp = ink::kDefaultTemperature;
+    float default_top_p = ink::kDefaultTopP;
     int moe_group_thresh = 64;
     int tp_size = 1;
     int tp_rank = 0;
@@ -59,6 +61,8 @@ int main(int argc, char** argv) {
             }
             api_key = argv[++i];
         }
+        else if (a == "--default-temp" && i + 1 < argc) default_temp = std::stof(argv[++i]);
+        else if (a == "--default-top-p" && i + 1 < argc) default_top_p = std::stof(argv[++i]);
         else if (a == "--moe-group-thresh" && i + 1 < argc) moe_group_thresh = std::stoi(argv[++i]);
         else if (a == "--tp-size" && i + 1 < argc) tp_size = std::stoi(argv[++i]);
         else if (a == "--tp-rank" && i + 1 < argc) tp_rank = std::stoi(argv[++i]);
@@ -264,7 +268,7 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        ink::OpenAIServer server(model, tok, served_name, port, otlp_endpoint, api_key);
+        ink::OpenAIServer server(model, tok, served_name, port, otlp_endpoint, api_key, default_temp, default_top_p);
         server.run();
         model.shutdown_tp_workers();
     } catch (const std::exception& e) {

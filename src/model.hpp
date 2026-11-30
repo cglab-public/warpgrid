@@ -316,13 +316,23 @@ public:
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int32_t* h_out_tokens);
 
+    void forward_batch_decode_logits(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, std::vector<float>& h_logits);
+
     // Speculative verify (slot 0): forward T (<=8) tokens, return greedy next token for ALL T positions
     void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens);
+
+    void forward_verify_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits);
 
     // Parallel batched speculative verify: B slots (2..4) x L tokens (2..5), total T = B*L <= 16
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int L, int32_t* h_out_tokens);
+
+    void forward_batch_verify_logits(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int L, std::vector<float>& h_logits);
 
     // Roll back conv states for `slot_id` to post-step `accepted_len - 1` (1 <= accepted_len <= L)
     void rollback_conv_states(int accepted_len, int slot_id = 0);

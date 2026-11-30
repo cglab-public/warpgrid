@@ -3,6 +3,7 @@
 #include "json.hpp"
 #include "model.hpp"
 #include "prefix_cache.hpp"
+#include "sampling.hpp"
 #include "telemetry.hpp"
 #include "tokenizer.hpp"
 #include "vision_preprocess.hpp"
@@ -32,6 +33,8 @@ class OpenAIServer {
     std::string served_name_;
     int port_;
     std::string api_key_;
+    float default_temp_ = kDefaultTemperature;
+    float default_top_p_ = kDefaultTopP;
     ServerMetrics metrics_;
     OtlpExporter otlp_;
 
@@ -39,9 +42,10 @@ class OpenAIServer {
         std::vector<int32_t> prompt_ids;
         std::vector<PreprocessedImage> images;
         int max_tokens = 512;
-        float temperature = 0.0f;
-        float top_p = 1.0f;
+        float temperature = kDefaultTemperature;
+        float top_p = kDefaultTopP;
         uint32_t seed = 42;
+        std::mt19937 rng{42};
         std::chrono::steady_clock::time_point t_start{};
         uint64_t start_unix_ns = 0;
 
@@ -138,48 +142,6 @@ class OpenAIServer {
                   "WWW-Authenticate: Bearer\r\n");
     }
 
-    static int32_t sample_token(const std::vector<float>& logits, float temp, float top_p, std::mt19937& rng) {
-        if (temp <= 0.0f) {
-            int32_t best = 0;
-            float bv = logits[0];
-            for (size_t i = 1; i < logits.size(); ++i) {
-                if (logits[i] > bv) { bv = logits[i]; best = (int32_t)i; }
-            }
-            return best;
-        }
-        float inv_t = 1.0f / temp;
-        float max_l = logits[0];
-        for (float v : logits) if (v > max_l) max_l = v;
-        std::vector<std::pair<float, int32_t>> probs;
-        probs.reserve(logits.size());
-        double sum = 0.0;
-        for (size_t i = 0; i < logits.size(); ++i) {
-            float p = std::exp((logits[i] - max_l) * inv_t);
-            sum += p;
-            if (p > 1e-7f) probs.push_back({p, (int32_t)i});
-        }
-        if (top_p < 1.0f) {
-            std::sort(probs.begin(), probs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            double cum = 0.0;
-            size_t cut = probs.size();
-            for (size_t i = 0; i < probs.size(); ++i) {
-                cum += probs[i].first / sum;
-                if (cum >= top_p) { cut = i + 1; break; }
-            }
-            probs.resize(cut);
-            sum = 0.0;
-            for (const auto& p : probs) sum += p.first;
-        }
-        std::uniform_real_distribution<double> dist(0.0, sum);
-        double r = dist(rng);
-        double acc = 0.0;
-        for (const auto& p : probs) {
-            acc += p.first;
-            if (acc >= r) return p.second;
-        }
-        return probs.empty() ? 0 : probs.back().second;
-    }
-
     void worker_loop() {
         int max_slots = model_.max_slots;
         const bool use_inplace_cache = (model_.num_snapshots == 0 && max_slots == 1);
@@ -194,6 +156,7 @@ class OpenAIServer {
         prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
         std::vector<std::shared_ptr<RequestState>> active;
         std::vector<float> logits;
+        std::vector<float> verify_logits;
 
         auto ensure_blocks = [&](int sid, int end_pos) -> bool {
             int needed = (end_pos + kKvBlockSize - 1) / kKvBlockSize;
@@ -462,9 +425,8 @@ class OpenAIServer {
                 bool last = (p + n == plen);
                 int32_t first_tok = 0;
                 if (last && r->temperature > 0.0f) {
-                    std::mt19937 rng(r->seed);
                     model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
-                    first_tok = sample_token(logits, r->temperature, r->top_p, rng);
+                    first_tok = sample_token(logits, r->temperature, r->top_p, r->rng);
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
@@ -550,7 +512,8 @@ class OpenAIServer {
 
             // 3. Single active request on slot 0 with DSpark enabled -> speculative decode!
             if (!any_prefilling && active.size() == 1 && !has_pending && active[0]->slot_id == 0 &&
-                active[0]->dspark_ready && model_.draft_k > 0 && active[0]->temperature <= 0.0f)
+                can_use_speculative_slot(active[0]->dspark_ready, model_.draft_k, active[0]->slot_id,
+                                         model_.max_dspark_slots(), false, active[0]->temperature))
             {
                 auto& r = active[0];
                 if (r->cancelled) {
@@ -577,12 +540,22 @@ class OpenAIServer {
                 model_.draft_tokens(r->last_tok, r->pos, cur_k, drafts, 0);
                 verify_in[0] = r->last_tok;
                 for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
-                model_.forward_verify_greedy(verify_in, cur_k + 1, r->pos, verify_out);
-
                 int acc = 0;
-                for (int j = 0; j < cur_k; ++j) {
-                    if (verify_out[j] == drafts[j]) ++acc;
-                    else break;
+                int32_t next_tok = 0;
+                if (r->temperature <= 0.0f) {
+                    model_.forward_verify_greedy(verify_in, cur_k + 1, r->pos, verify_out);
+                    for (int j = 0; j < cur_k; ++j) {
+                        if (verify_out[j] == drafts[j]) ++acc;
+                        else break;
+                    }
+                    next_tok = verify_out[acc];
+                } else {
+                    model_.forward_verify_logits(verify_in, cur_k + 1, r->pos, verify_logits);
+                    auto sr = speculative_verify_sequence(
+                        verify_logits.data(), cur_k, model_.cfg.unpadded_vocab_size,
+                        drafts, r->temperature, r->top_p, r->rng, model_.cfg.final_logit_softcapping);
+                    acc = sr.accepted;
+                    next_tok = sr.next_token;
                 }
                 r->spec_steps.fetch_add(1, std::memory_order_relaxed);
                 r->spec_drafted.fetch_add(cur_k, std::memory_order_relaxed);
@@ -610,7 +583,7 @@ class OpenAIServer {
                     if (drafts[j] == tok_.eos_id) done = true;
                 }
                 if (!done && r->generated < r->max_tokens) {
-                    r->last_tok = verify_out[acc];
+                    r->last_tok = next_tok;
                     r->push_token(r->last_tok);
                     r->generated++;
                     if (r->last_tok == tok_.eos_id) done = true;
@@ -630,14 +603,16 @@ class OpenAIServer {
                 can_run_batched_speculative((int)active.size(), model_.max_dspark_slots(), model_.draft_k)) {
                 int B = (int)active.size();
                 bool all_ds = true;
+                bool any_stochastic = false;
                 int min_rem = 1000000;
                 for (int b = 0; b < B; ++b) {
                     auto& r = active[b];
-                    if (r->cancelled || r->slot_id >= model_.max_dspark_slots() ||
-                        !r->dspark_ready || r->temperature > 0.0f) {
+                    if (!can_use_speculative_slot(r->dspark_ready, model_.draft_k, r->slot_id,
+                                                  model_.max_dspark_slots(), r->cancelled, r->temperature)) {
                         all_ds = false;
                         break;
                     }
+                    if (r->temperature > 0.0f) any_stochastic = true;
                     min_rem = std::min(min_rem, r->max_tokens - r->generated);
                 }
                 int batch_k = select_batch_verify_k(!model_.dflash2_dir.empty(), B, model_.draft_k, min_rem, model_.max_batch_tokens);
@@ -659,14 +634,30 @@ class OpenAIServer {
                         verify_in[b * L + 0] = r->last_tok;
                         for (int j = 0; j < batch_k; ++j) verify_in[b * L + j + 1] = drafts[b][j];
                     }
-                    model_.forward_batch_verify_greedy(verify_in, h_slots, h_pos, B, L, verify_out);
+                    if (!any_stochastic) {
+                        model_.forward_batch_verify_greedy(verify_in, h_slots, h_pos, B, L, verify_out);
+                    } else {
+                        model_.forward_batch_verify_logits(verify_in, h_slots, h_pos, B, L, verify_logits);
+                    }
 
                     for (int b = B - 1; b >= 0; --b) {
                         auto& r = active[b];
                         int acc = 0;
-                        for (int j = 0; j < batch_k; ++j) {
-                            if (verify_out[b * L + j] == drafts[b][j]) ++acc;
-                            else break;
+                        int32_t next_tok = 0;
+                        if (!any_stochastic) {
+                            for (int j = 0; j < batch_k; ++j) {
+                                if (verify_out[b * L + j] == drafts[b][j]) ++acc;
+                                else break;
+                            }
+                            next_tok = verify_out[b * L + acc];
+                        } else {
+                            const float* seq_logits = verify_logits.data() +
+                                (size_t)b * (size_t)L * (size_t)model_.cfg.unpadded_vocab_size;
+                            auto sr = speculative_verify_sequence(
+                                seq_logits, batch_k, model_.cfg.unpadded_vocab_size,
+                                drafts[b], r->temperature, r->top_p, r->rng, model_.cfg.final_logit_softcapping);
+                            acc = sr.accepted;
+                            next_tok = sr.next_token;
                         }
                         int emitted = acc + 1;
                         r->spec_steps.fetch_add(1, std::memory_order_relaxed);
@@ -689,7 +680,7 @@ class OpenAIServer {
                             if (drafts[b][j] == tok_.eos_id) done = true;
                         }
                         if (!done && r->generated < r->max_tokens) {
-                            r->last_tok = verify_out[b * L + acc];
+                            r->last_tok = next_tok;
                             r->push_token(r->last_tok);
                             r->generated++;
                             if (r->last_tok == tok_.eos_id) done = true;
@@ -731,6 +722,7 @@ class OpenAIServer {
                 int B = (int)batch_idx.size();
                 std::vector<int32_t> h_toks(B), h_slots(B), h_pos(B), h_out(B);
                 std::vector<uint8_t> keep_ds(B, 0);
+                bool any_stochastic = false;
                 for (int b = 0; b < B; ++b) {
                     auto& r = active[batch_idx[b]];
                     keep_ds[b] = (r->dspark_ready && r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 &&
@@ -740,11 +732,24 @@ class OpenAIServer {
                         r->dspark_ready = false;
                         slot_dspark_valid[r->slot_id] = false;
                     }
+                    if (r->temperature > 0.0f) any_stochastic = true;
                     h_toks[b] = r->last_tok;
                     h_slots[b] = r->slot_id;
                     h_pos[b] = r->pos;
                 }
-                model_.forward_batch_decode_greedy(h_toks.data(), h_slots.data(), h_pos.data(), B, h_out.data());
+                if (!any_stochastic) {
+                    model_.forward_batch_decode_greedy(h_toks.data(), h_slots.data(), h_pos.data(), B, h_out.data());
+                } else {
+                    model_.forward_batch_decode_logits(h_toks.data(), h_slots.data(), h_pos.data(), B, verify_logits);
+                    const size_t V = (size_t)model_.cfg.unpadded_vocab_size;
+                    for (int b = 0; b < B; ++b) {
+                        auto& r = active[batch_idx[b]];
+                        h_out[b] = sample_token(verify_logits.data() + (size_t)b * V,
+                                                model_.cfg.unpadded_vocab_size,
+                                                r->temperature, r->top_p, r->rng,
+                                                model_.cfg.final_logit_softcapping);
+                    }
+                }
                 for (int b = 0; b < B; ++b) {
                     if (keep_ds[b]) {
                         model_.commit_dspark_context(1, h_pos[b], h_slots[b], b);
@@ -786,9 +791,11 @@ class OpenAIServer {
         auto st = std::make_shared<RequestState>();
         st->max_tokens = req.contains("max_tokens") ? req["max_tokens"].as_int(512)
                        : (req.contains("max_completion_tokens") ? req["max_completion_tokens"].as_int(512) : 512);
-        st->temperature = req.contains("temperature") ? (float)req["temperature"].as_double(0.0) : 0.0f;
-        st->top_p = req.contains("top_p") ? (float)req["top_p"].as_double(1.0) : 1.0f;
-        st->seed = req.contains("seed") ? (uint32_t)req["seed"].as_i64(42) : 42;
+        auto sp = parse_sampling_params(req, default_temp_, default_top_p_);
+        st->temperature = sp.temperature;
+        st->top_p = sp.top_p;
+        st->seed = sp.seed;
+        st->rng.seed(st->seed);
         st->t_start = std::chrono::steady_clock::now();
         st->start_unix_ns = now_unix_ns();
 
@@ -1105,12 +1112,15 @@ class OpenAIServer {
 
 public:
     OpenAIServer(Inkling2Model& m, Tokenizer& t, std::string name, int port,
-                 std::string otlp_endpoint = "", std::string api_key = "")
+                 std::string otlp_endpoint = "", std::string api_key = "",
+                 float default_temp = kDefaultTemperature, float default_top_p = kDefaultTopP)
         : model_(m),
           tok_(t),
           served_name_(std::move(name)),
           port_(port),
           api_key_(std::move(api_key)),
+          default_temp_(default_temp),
+          default_top_p_(default_top_p),
           metrics_(served_name_,
 #ifdef WARPGRID_METAL
                    "metal",
@@ -1141,8 +1151,9 @@ public:
             throw std::runtime_error("bind failed on port " + std::to_string(port_));
         }
         ::listen(sfd, 128);
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s)\n",
-                port_, served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON");
+        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s, default_temp=%.2f, default_top_p=%.2f)\n",
+                port_, served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
+                default_temp_, default_top_p_);
         while (true) {
             int cfd = ::accept(sfd, nullptr, nullptr);
             if (cfd < 0) continue;
