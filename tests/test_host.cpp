@@ -186,6 +186,80 @@ static void test_tokenizer_render_chat_and_tools() {
     EXPECT_TRUE(rendered.find("<|message_user|><|content_text|>Weather in Tokyo?<|end_message|>") != std::string::npos);
 }
 
+static void test_tokenizer_render_chat_multiturn_tool_calls() {
+    auto req = json::parse(R"JSON({
+        "reasoning_effort": "low",
+        "messages": [
+            {"role": "user", "content": "Check files and open preview"},
+            {
+                "role": "assistant",
+                "reasoning_content": "Let me list files.",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {
+                            "name": "bash",
+                            "arguments": "{\"command\":\"ls -la\",\"i\":\"list\"}"
+                        }
+                    }
+                ]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_0",
+                "content": "index.html\n"
+            },
+            {
+                "role": "assistant",
+                "content": "Let me open it in a browser.",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "eval",
+                            "arguments": {"code": "browser.open()"}
+                        }
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {
+                            "name": "noop",
+                            "arguments": ""
+                        }
+                    }
+                ]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "opened"
+            }
+        ]
+    })JSON");
+    std::string rendered = ink::Tokenizer::render_chat(req);
+
+    EXPECT_TRUE(rendered.find("<|message_model|><|content_text|><|end_message|>") == std::string::npos);
+
+    std::string expect_tc0 = "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"ls -la\",\"i\":\"list\"}}<|end_message|><|content_model_end_sampling|>";
+    EXPECT_TRUE(rendered.find(expect_tc0) != std::string::npos);
+
+    std::string expect_tool0 = "<|message_tool|>bash<|content_text|>index.html\n<|end_message|>";
+    EXPECT_TRUE(rendered.find(expect_tool0) != std::string::npos);
+
+    std::string expect_narration = "<|message_model|><|content_text|>Let me open it in a browser.<|end_message|>"
+                                   "<|message_model|>eval<|content_invoke_tool_json|>{\"name\":\"eval\",\"args\":{\"code\":\"browser.open()\"}}<|end_message|>"
+                                   "<|message_model|>noop<|content_invoke_tool_json|>{\"name\":\"noop\",\"args\":{}}<|end_message|>"
+                                   "<|content_model_end_sampling|>";
+    EXPECT_TRUE(rendered.find(expect_narration) != std::string::npos);
+
+    std::string expect_tool1 = "<|message_tool|>eval<|content_text|>opened<|end_message|>";
+    EXPECT_TRUE(rendered.find(expect_tool1) != std::string::npos);
+}
+
 static void test_tokenizer_bpe_roundtrip_synthetic() {
     std::string tmp = "/tmp/warpgrid_test_tok_" + std::to_string((int)getpid()) + ".json";
     {
@@ -708,6 +782,7 @@ int main() {
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);
+    run_test("test_tokenizer_render_chat_multiturn_tool_calls", test_tokenizer_render_chat_multiturn_tool_calls);
     run_test("test_tokenizer_bpe_roundtrip_synthetic", test_tokenizer_bpe_roundtrip_synthetic);
     run_test("test_telemetry_metrics_and_formats", test_telemetry_metrics_and_formats);
     run_test("test_telemetry_otlp_payload_and_loopback", test_telemetry_otlp_payload_and_loopback);
