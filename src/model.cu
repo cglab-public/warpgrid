@@ -17,7 +17,7 @@
 namespace ink {
 
 Inkling2Model::~Inkling2Model() {
-    for (int b = 0; b <= 8; ++b) {
+    for (int b = 0; b <= kMaxSlotsCap; ++b) {
         if (batch_graph_execs[b]) cudaGraphExecDestroy(batch_graph_execs[b]);
         if (batch_graphs[b]) cudaGraphDestroy(batch_graphs[b]);
     }
@@ -1670,7 +1670,29 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
                     cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
             }
         } else if (use_tc) {
-            run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, B);
+            if (use_worklist_batch_decode_moe(B, cfg.n_routed_experts, D, cfg.intermediate_size)) {
+                if (lw.is_mxfp8) {
+                    launch_moe_worklist_mxfp8(
+                        d_mlp_in, d_topk_ids, d_topk_weights,
+                        lw.w13_weight, lw.w13_scale,
+                        lw.w2_weight, lw.w2_scale,
+                        d_moe_offsets, d_exp_tok_idx, d_exp_gammas, d_moe_tiles, d_moe_tile_cnt,
+                        d_moe_act_bf16, d_moe_out_fp32, d_mlp_raw,
+                        B, D, cfg.intermediate_size, cfg.n_routed_experts, cfg.num_experts_per_tok,
+                        cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
+                } else {
+                    launch_moe_worklist_nvfp4(
+                        d_mlp_in, d_topk_ids, d_topk_weights,
+                        lw.w13_weight, lw.w13_scale, lw.w13_amax, lw.w13_denom,
+                        lw.w2_weight, lw.w2_scale, lw.w2_amax, lw.w2_denom,
+                        d_moe_offsets, d_exp_tok_idx, d_exp_gammas, d_moe_tiles, d_moe_tile_cnt,
+                        d_moe_act_bf16, d_moe_out_fp32, d_mlp_raw,
+                        B, D, cfg.intermediate_size, cfg.n_routed_experts, cfg.num_experts_per_tok,
+                        cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
+                }
+            } else {
+                run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, B);
+            }
         } else if (lw.is_mxfp8) {
             launch_moe_small_batch_mxfp8(d_mlp_in, d_topk_ids, d_topk_weights,
                 lw.w13_weight, lw.w13_scale, lw.w2_weight, lw.w2_scale,
@@ -1727,7 +1749,10 @@ void Inkling2Model::forward_batch_decode_greedy(
     CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    if (use_cuda_graph && B >= 1 && B <= 8) {
+    bool can_graph = use_cuda_graph && can_capture_batch_decode_graph(B) &&
+        (!use_tensor_core_batch_decode(B) ||
+         use_worklist_batch_decode_moe(B, cfg.n_routed_experts, cfg.hidden_size, cfg.intermediate_size));
+    if (can_graph) {
         if (!batch_graph_execs[B]) {
             CHECK_CUDA(cudaStreamSynchronize(stream));
             CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
