@@ -235,6 +235,7 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_router_logits_mpp = nil;
     id<MTLComputePipelineState> pso_router_topk = nil;
     id<MTLComputePipelineState> pso_moe_group = nil;
+    id<MTLComputePipelineState> pso_moe_group_active = nil;
     id<MTLComputePipelineState> pso_moe_build_tiles64 = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_w13 = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_w2 = nil;
@@ -244,6 +245,8 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_moe_nvfp4_w2_t64 = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_w13_dedup = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_w2_dedup = nil;
+    id<MTLComputePipelineState> pso_moe_nvfp4_w13_dedup_act = nil;
+    id<MTLComputePipelineState> pso_moe_nvfp4_w2_dedup_act = nil;
     id<MTLComputePipelineState> pso_moe_reduce_k = nil;
     id<MTLComputePipelineState> pso_moe_mxfp8_w13 = nil;
     id<MTLComputePipelineState> pso_moe_mxfp8_w2 = nil;
@@ -253,6 +256,8 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_moe_mxfp8_w2_t64 = nil;
     id<MTLComputePipelineState> pso_moe_mxfp8_w13_dedup = nil;
     id<MTLComputePipelineState> pso_moe_mxfp8_w2_dedup = nil;
+    id<MTLComputePipelineState> pso_moe_mxfp8_w13_dedup_act = nil;
+    id<MTLComputePipelineState> pso_moe_mxfp8_w2_dedup_act = nil;
     id<MTLComputePipelineState> pso_moe_q2_w13 = nil;
     id<MTLComputePipelineState> pso_moe_q2_w2 = nil;
     id<MTLComputePipelineState> pso_moe_q2_w13_dedup = nil;
@@ -263,6 +268,7 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_moe_q3_w2_dedup = nil;
     id<MTLComputePipelineState> pso_bf16_gemv = nil;
     id<MTLComputePipelineState> pso_bf16_gemv_1sg = nil;
+    id<MTLComputePipelineState> pso_bf16_small_gemm = nil;
     id<MTLComputePipelineState> pso_quant_fp8 = nil;
     id<MTLComputePipelineState> pso_fp8_gemv = nil;
     id<MTLComputePipelineState> pso_fp8_small_gemm = nil;
@@ -549,6 +555,17 @@ struct Inkling2Model::Impl {
             return;
         }
         GemvParams gp{M, N, K, out_fp32 ? 1u : 0u};
+        if (M >= 2u && M <= 8u && N > 128u && (K & 3u) == 0u) {
+            [enc setComputePipelineState:pso_bf16_small_gemm];
+            [enc setBuffer:X offset:x_off atIndex:0];
+            [enc setBuffer:W offset:w_off atIndex:1];
+            [enc setBuffer:(Y_bf ? Y_bf : b_dummy) offset:y_bf_off atIndex:2];
+            [enc setBuffer:(Y_f32 ? Y_f32 : b_dummy) offset:y_f32_off atIndex:3];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            return;
+        }
         if (N <= 128u && (K & 3u) == 0u) {
             [enc setComputePipelineState:pso_bf16_gemv_1sg];
             [enc setBuffer:X offset:x_off atIndex:0];
@@ -1597,14 +1614,17 @@ struct Inkling2Model::Impl {
                     flush_stage(prof_moe_mxfp8_ms);
                 } else if (lw.is_mxfp8 && T >= 2) {
                     MoeGroupParams gp{(uint32_t)(T * cfg.num_experts_per_tok), (uint32_t)cfg.n_routed_experts};
-                    [enc setComputePipelineState:pso_moe_group];
+                    uint32_t max_act = std::min((uint32_t)cfg.n_routed_experts, gp.total_tk);
+                    [enc setComputePipelineState:pso_moe_group_active];
                     [enc setBuffer:b_topk_ids offset:0 atIndex:0];
                     [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
                     [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
-                    [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                    [enc setBuffer:b_moe_tiles offset:0 atIndex:3];
+                    [enc setBuffer:b_moe_tile_count offset:0 atIndex:4];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                    [enc setComputePipelineState:pso_moe_mxfp8_w13_dedup];
+                    [enc setComputePipelineState:pso_moe_mxfp8_w13_dedup_act];
                     [enc setBuffer:b_mlp_in offset:0 atIndex:0];
                     [enc setBuffer:b_topk_weights offset:0 atIndex:1];
                     [enc setBuffer:b_moe_offsets offset:0 atIndex:2];
@@ -1613,10 +1633,12 @@ struct Inkling2Model::Impl {
                     [enc setBuffer:lw.w13_scale offset:0 atIndex:5];
                     [enc setBuffer:b_moe_act offset:0 atIndex:6];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-                    [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, (uint32_t)cfg.n_routed_experts, 1)
+                    [enc setBuffer:b_moe_tiles offset:0 atIndex:8];
+                    [enc setBuffer:b_moe_tile_count offset:0 atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, max_act, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                    [enc setComputePipelineState:pso_moe_mxfp8_w2_dedup];
+                    [enc setComputePipelineState:pso_moe_mxfp8_w2_dedup_act];
                     [enc setBuffer:b_moe_act offset:0 atIndex:0];
                     [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
                     [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
@@ -1624,7 +1646,9 @@ struct Inkling2Model::Impl {
                     [enc setBuffer:lw.w2_scale offset:0 atIndex:4];
                     [enc setBuffer:b_moe_w2_out offset:0 atIndex:5];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, (uint32_t)cfg.n_routed_experts, 1)
+                    [enc setBuffer:b_moe_tiles offset:0 atIndex:7];
+                    [enc setBuffer:b_moe_tile_count offset:0 atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake((D + 7u) / 8u, max_act, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                     [enc setComputePipelineState:pso_moe_reduce_k];
@@ -1740,14 +1764,17 @@ struct Inkling2Model::Impl {
                     flush_stage(prof_moe_nvfp4_ms);
                 } else if (T >= 2) {
                     MoeGroupParams gp{(uint32_t)(T * cfg.num_experts_per_tok), (uint32_t)cfg.n_routed_experts};
-                    [enc setComputePipelineState:pso_moe_group];
+                    uint32_t max_act = std::min((uint32_t)cfg.n_routed_experts, gp.total_tk);
+                    [enc setComputePipelineState:pso_moe_group_active];
                     [enc setBuffer:b_topk_ids offset:0 atIndex:0];
                     [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
                     [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
-                    [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                    [enc setBuffer:b_moe_tiles offset:0 atIndex:3];
+                    [enc setBuffer:b_moe_tile_count offset:0 atIndex:4];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                    [enc setComputePipelineState:pso_moe_nvfp4_w13_dedup];
+                    [enc setComputePipelineState:pso_moe_nvfp4_w13_dedup_act];
                     [enc setBuffer:b_mlp_in offset:0 atIndex:0];
                     [enc setBuffer:b_topk_weights offset:0 atIndex:1];
                     [enc setBuffer:b_moe_offsets offset:0 atIndex:2];
@@ -1758,10 +1785,12 @@ struct Inkling2Model::Impl {
                     [enc setBuffer:lw.w13_denom offset:0 atIndex:7];
                     [enc setBuffer:b_moe_act offset:0 atIndex:8];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:9];
-                    [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, (uint32_t)cfg.n_routed_experts, 1)
+                    [enc setBuffer:b_moe_tiles offset:0 atIndex:10];
+                    [enc setBuffer:b_moe_tile_count offset:0 atIndex:11];
+                    [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, max_act, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                    [enc setComputePipelineState:pso_moe_nvfp4_w2_dedup];
+                    [enc setComputePipelineState:pso_moe_nvfp4_w2_dedup_act];
                     [enc setBuffer:b_moe_act offset:0 atIndex:0];
                     [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
                     [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
@@ -1771,7 +1800,9 @@ struct Inkling2Model::Impl {
                     [enc setBuffer:lw.w2_denom offset:0 atIndex:6];
                     [enc setBuffer:b_moe_w2_out offset:0 atIndex:7];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-                    [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, (uint32_t)cfg.n_routed_experts, 1)
+                    [enc setBuffer:b_moe_tiles offset:0 atIndex:9];
+                    [enc setBuffer:b_moe_tile_count offset:0 atIndex:10];
+                    [enc dispatchThreadgroups:MTLSizeMake((D + 7u) / 8u, max_act, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                     [enc setComputePipelineState:pso_moe_reduce_k];
@@ -2817,6 +2848,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_router_logits_mpp = impl_->make_pso_optional("moe_router_logits_mpp_kernel");
         impl_->pso_router_topk = impl_->make_pso("moe_router_topk_kernel");
         impl_->pso_moe_group = impl_->make_pso("moe_group_tokens_kernel");
+        impl_->pso_moe_group_active = impl_->make_pso("moe_group_tokens_active_kernel");
         impl_->pso_moe_build_tiles64 = impl_->make_pso_optional("moe_build_tiles64_kernel");
         impl_->pso_moe_nvfp4_w13 = impl_->make_pso("moe_nvfp4_w13_kernel");
         impl_->pso_moe_nvfp4_w2 = impl_->make_pso("moe_nvfp4_w2_kernel");
@@ -2826,6 +2858,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_moe_nvfp4_w2_t64 = impl_->make_pso_optional("moe_nvfp4_w2_tiled64_kernel");
         impl_->pso_moe_nvfp4_w13_dedup = impl_->make_pso("moe_nvfp4_w13_dedup_kernel");
         impl_->pso_moe_nvfp4_w2_dedup = impl_->make_pso("moe_nvfp4_w2_dedup_kernel");
+        impl_->pso_moe_nvfp4_w13_dedup_act = impl_->make_pso("moe_nvfp4_w13_dedup_active_kernel");
+        impl_->pso_moe_nvfp4_w2_dedup_act = impl_->make_pso("moe_nvfp4_w2_dedup_active_kernel");
         impl_->pso_moe_reduce_k = impl_->make_pso("moe_reduce_k_kernel");
         impl_->pso_moe_mxfp8_w13 = impl_->make_pso("moe_mxfp8_w13_kernel");
         impl_->pso_moe_mxfp8_w2 = impl_->make_pso("moe_mxfp8_w2_kernel");
@@ -2835,8 +2869,11 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_moe_mxfp8_w2_t64 = impl_->make_pso_optional("moe_mxfp8_w2_tiled64_kernel");
         impl_->pso_moe_mxfp8_w13_dedup = impl_->make_pso("moe_mxfp8_w13_dedup_kernel");
         impl_->pso_moe_mxfp8_w2_dedup = impl_->make_pso("moe_mxfp8_w2_dedup_kernel");
+        impl_->pso_moe_mxfp8_w13_dedup_act = impl_->make_pso("moe_mxfp8_w13_dedup_active_kernel");
+        impl_->pso_moe_mxfp8_w2_dedup_act = impl_->make_pso("moe_mxfp8_w2_dedup_active_kernel");
         impl_->pso_bf16_gemv = impl_->make_pso("bf16_gemv_kernel");
         impl_->pso_bf16_gemv_1sg = impl_->make_pso("bf16_gemv_1sg_kernel");
+        impl_->pso_bf16_small_gemm = impl_->make_pso("bf16_small_gemm_kernel");
         impl_->pso_quant_fp8 = impl_->make_pso("quantize_bf16_to_fp8_rowwise_kernel");
         impl_->pso_fp8_gemv = impl_->make_pso("fp8_gemv_kernel");
         impl_->pso_fp8_small_gemm = impl_->make_pso("fp8_small_gemm_kernel");
