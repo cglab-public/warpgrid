@@ -57,6 +57,13 @@ public:
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, std::vector<float>& h_logits);
 
+    bool supports_ragged_prefill() const { return false; }
+
+    void forward_ragged_prefill_greedy(
+        const int32_t* h_tokens, const int32_t* h_tok_slots, const int32_t* h_tok_pos,
+        const int32_t* h_slots, const int32_t* h_offsets,
+        int B, int total_T, int32_t* h_out_tokens);
+
     void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens);
 
     void forward_verify_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits);

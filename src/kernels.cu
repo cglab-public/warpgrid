@@ -1025,6 +1025,67 @@ void launch_sconv_static(
     sconv_static_kernel<<<(C + threads - 1) / threads, threads, 0, stream>>>(x, weight, state, out, snap, T, C);
 }
 
+__global__ void sconv_static_kv_kernel(
+    const __nv_bfloat16* __restrict__ xk, const __nv_bfloat16* __restrict__ wk,
+    __nv_bfloat16* __restrict__ sk, __nv_bfloat16* __restrict__ ok, __nv_bfloat16* __restrict__ snap_k,
+    const __nv_bfloat16* __restrict__ xv, const __nv_bfloat16* __restrict__ wv,
+    __nv_bfloat16* __restrict__ sv, __nv_bfloat16* __restrict__ ov, __nv_bfloat16* __restrict__ snap_v,
+    int T, int C)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    bool is_v = (blockIdx.y != 0);
+    const __nv_bfloat16* x = is_v ? xv : xk;
+    const __nv_bfloat16* weight = is_v ? wv : wk;
+    __nv_bfloat16* state = is_v ? sv : sk;
+    __nv_bfloat16* out = is_v ? ov : ok;
+    __nv_bfloat16* snap = is_v ? snap_v : snap_k;
+
+    float w0 = __bfloat162float(weight[c * 4 + 0]);
+    float w1 = __bfloat162float(weight[c * 4 + 1]);
+    float w2 = __bfloat162float(weight[c * 4 + 2]);
+    float w3 = __bfloat162float(weight[c * 4 + 3]);
+    const float inv_sqrt5 = 0.44721359549995793f;
+
+    float s0 = __bfloat162float(state[0 * C + c]);
+    float s1 = __bfloat162float(state[1 * C + c]);
+    float s2 = __bfloat162float(state[2 * C + c]);
+
+    for (int t = 0; t < T; ++t) {
+        float xt = __bfloat162float(x[(int64_t)t * C + c]);
+        float y = (w0 * s0 + w1 * s1 + w2 * s2 + w3 * xt + xt) * inv_sqrt5;
+        out[(int64_t)t * C + c] = __float2bfloat16(y);
+        s0 = s1;
+        s1 = s2;
+        s2 = xt;
+        if (snap) {
+            __nv_bfloat16* sp = snap + (int64_t)t * 3 * C;
+            sp[0 * C + c] = __float2bfloat16(s0);
+            sp[1 * C + c] = __float2bfloat16(s1);
+            sp[2 * C + c] = __float2bfloat16(s2);
+        }
+    }
+    state[0 * C + c] = __float2bfloat16(s0);
+    state[1 * C + c] = __float2bfloat16(s1);
+    state[2 * C + c] = __float2bfloat16(s2);
+}
+
+void launch_sconv_static_kv(
+    const __nv_bfloat16* xk, const __nv_bfloat16* wk, __nv_bfloat16* sk, __nv_bfloat16* ok,
+    const __nv_bfloat16* xv, const __nv_bfloat16* wv, __nv_bfloat16* sv, __nv_bfloat16* ov,
+    int T, int C, cudaStream_t stream,
+    __nv_bfloat16* snap_k, __nv_bfloat16* snap_v)
+{
+    if (T >= 16 && !snap_k && !snap_v) {
+        launch_sconv_static(xk, wk, sk, ok, T, C, stream, nullptr);
+        launch_sconv_static(xv, wv, sv, ov, T, C, stream, nullptr);
+        return;
+    }
+    int threads = 256;
+    sconv_static_kv_kernel<<<dim3((C + threads - 1) / threads, 2), threads, 0, stream>>>(
+        xk, wk, sk, ok, snap_k, xv, wv, sv, ov, snap_v, T, C);
+}
+
 __global__ void sconv_dynamic_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ static_w, // [4, C]: static_w[lag * C + c], lag 0 = current
@@ -5222,6 +5283,171 @@ void launch_sconv_static_batched(
 {
     sconv_static_batched_kernel<<<dim3((C + 255) / 256, B), 256, 0, stream>>>(
         x, weight, state_pool, d_slot_ids, out, B, C);
+}
+
+__global__ void sconv_static_kv_batched_kernel(
+    const __nv_bfloat16* __restrict__ xk, const __nv_bfloat16* __restrict__ wk,
+    __nv_bfloat16* __restrict__ sk_pool, __nv_bfloat16* __restrict__ ok,
+    const __nv_bfloat16* __restrict__ xv, const __nv_bfloat16* __restrict__ wv,
+    __nv_bfloat16* __restrict__ sv_pool, __nv_bfloat16* __restrict__ ov,
+    const int32_t* __restrict__ slot_ids, int B, int C)
+{
+    int b = blockIdx.y;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B || c >= C) return;
+    bool is_v = (blockIdx.z != 0);
+    const __nv_bfloat16* x = is_v ? xv : xk;
+    const __nv_bfloat16* weight = is_v ? wv : wk;
+    __nv_bfloat16* state_pool = is_v ? sv_pool : sk_pool;
+    __nv_bfloat16* out = is_v ? ov : ok;
+
+    int slot = slot_ids[b];
+    __nv_bfloat16* st = state_pool + (int64_t)slot * 3 * C;
+    float w0 = __bfloat162float(weight[c * 4 + 0]);
+    float w1 = __bfloat162float(weight[c * 4 + 1]);
+    float w2 = __bfloat162float(weight[c * 4 + 2]);
+    float w3 = __bfloat162float(weight[c * 4 + 3]);
+    float s0 = __bfloat162float(st[0 * C + c]);
+    float s1 = __bfloat162float(st[1 * C + c]);
+    float s2 = __bfloat162float(st[2 * C + c]);
+    float xt = __bfloat162float(x[(int64_t)b * C + c]);
+
+    float y = (w0 * s0 + w1 * s1 + w2 * s2 + w3 * xt + xt) * 0.44721359549995793f;
+    out[(int64_t)b * C + c] = __float2bfloat16(y);
+    st[0 * C + c] = __float2bfloat16(s1);
+    st[1 * C + c] = __float2bfloat16(s2);
+    st[2 * C + c] = __float2bfloat16(xt);
+}
+
+void launch_sconv_static_kv_batched(
+    const __nv_bfloat16* xk, const __nv_bfloat16* wk, __nv_bfloat16* sk_pool, __nv_bfloat16* ok,
+    const __nv_bfloat16* xv, const __nv_bfloat16* wv, __nv_bfloat16* sv_pool, __nv_bfloat16* ov,
+    const int32_t* d_slot_ids, int B, int C, cudaStream_t stream)
+{
+    sconv_static_kv_batched_kernel<<<dim3((C + 255) / 256, B, 2), 256, 0, stream>>>(
+        xk, wk, sk_pool, ok, xv, wv, sv_pool, ov, d_slot_ids, B, C);
+}
+
+__global__ void sconv_static_ragged_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ state_pool,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ offsets,
+    __nv_bfloat16* __restrict__ out,
+    int B, int C)
+{
+    int b = blockIdx.y;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B || c >= C) return;
+    int slot = slot_ids[b];
+    int t_start = offsets[b];
+    int t_end = offsets[b + 1];
+    __nv_bfloat16* st = state_pool + (int64_t)slot * 3 * C;
+
+    float w0 = __bfloat162float(weight[c * 4 + 0]);
+    float w1 = __bfloat162float(weight[c * 4 + 1]);
+    float w2 = __bfloat162float(weight[c * 4 + 2]);
+    float w3 = __bfloat162float(weight[c * 4 + 3]);
+    float s0 = __bfloat162float(st[0 * C + c]);
+    float s1 = __bfloat162float(st[1 * C + c]);
+    float s2 = __bfloat162float(st[2 * C + c]);
+
+    for (int t = t_start; t < t_end; ++t) {
+        float xt = __bfloat162float(x[(int64_t)t * C + c]);
+        float y = (w0 * s0 + w1 * s1 + w2 * s2 + w3 * xt + xt) * 0.44721359549995793f;
+        out[(int64_t)t * C + c] = __float2bfloat16(y);
+        s0 = s1;
+        s1 = s2;
+        s2 = xt;
+    }
+    st[0 * C + c] = __float2bfloat16(s0);
+    st[1 * C + c] = __float2bfloat16(s1);
+    st[2 * C + c] = __float2bfloat16(s2);
+}
+
+void launch_sconv_static_ragged(
+    const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* state_pool,
+    const int32_t* d_slot_ids, const int32_t* d_offsets, __nv_bfloat16* out,
+    int B, int C, cudaStream_t stream)
+{
+    sconv_static_ragged_kernel<<<dim3((C + 255) / 256, B), 256, 0, stream>>>(
+        x, weight, state_pool, d_slot_ids, d_offsets, out, B, C);
+}
+
+__global__ void sconv_dynamic_ragged_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ static_w,
+    const __nv_bfloat16* __restrict__ dyn_w,
+    __nv_bfloat16* __restrict__ state_pool,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ offsets,
+    __nv_bfloat16* __restrict__ out,
+    int B, int num_kv_heads, int head_dim)
+{
+    int C = num_kv_heads * head_dim;
+    int b = blockIdx.y;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B || c >= C) return;
+    int slot = slot_ids[b];
+    int t_start = offsets[b];
+    int t_end = offsets[b + 1];
+    int h = c / head_dim;
+    __nv_bfloat16* st = state_pool + (int64_t)slot * 3 * C;
+
+    float sw0 = __bfloat162float(static_w[0 * C + c]);
+    float sw1 = __bfloat162float(static_w[1 * C + c]);
+    float sw2 = __bfloat162float(static_w[2 * C + c]);
+    float sw3 = __bfloat162float(static_w[3 * C + c]);
+    float s0 = __bfloat162float(st[0 * C + c]);
+    float s1 = __bfloat162float(st[1 * C + c]);
+    float s2 = __bfloat162float(st[2 * C + c]);
+
+    for (int t = t_start; t < t_end; ++t) {
+        const __nv_bfloat16* dw = dyn_w + (int64_t)t * (num_kv_heads * 4) + h * 4;
+        float xt = __bfloat162float(x[(int64_t)t * C + c]);
+        float y = ((sw0 + __bfloat162float(dw[0])) * xt
+                 + (sw1 + __bfloat162float(dw[1])) * s2
+                 + (sw2 + __bfloat162float(dw[2])) * s1
+                 + (sw3 + __bfloat162float(dw[3])) * s0 + xt) * (1.0f / 3.0f);
+        out[(int64_t)t * C + c] = __float2bfloat16(y);
+        s0 = s1;
+        s1 = s2;
+        s2 = xt;
+    }
+    st[0 * C + c] = __float2bfloat16(s0);
+    st[1 * C + c] = __float2bfloat16(s1);
+    st[2 * C + c] = __float2bfloat16(s2);
+}
+
+void launch_sconv_dynamic_ragged(
+    const __nv_bfloat16* x, const __nv_bfloat16* static_w, const __nv_bfloat16* dyn_w,
+    __nv_bfloat16* state_pool, const int32_t* d_slot_ids, const int32_t* d_offsets,
+    __nv_bfloat16* out, int B, int num_kv_heads, int head_dim, cudaStream_t stream)
+{
+    int C = num_kv_heads * head_dim;
+    sconv_dynamic_ragged_kernel<<<dim3((C + 255) / 256, B), 256, 0, stream>>>(
+        x, static_w, dyn_w, state_pool, d_slot_ids, d_offsets, out, B, num_kv_heads, head_dim);
+}
+
+__global__ void gather_rows_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    const int32_t* __restrict__ indices,
+    __nv_bfloat16* __restrict__ dst,
+    int B, int D)
+{
+    int b = blockIdx.y;
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B || d >= D) return;
+    int src_row = indices[b];
+    dst[(int64_t)b * D + d] = src[(int64_t)src_row * D + d];
+}
+
+void launch_gather_rows_bf16(
+    const __nv_bfloat16* src, const int32_t* d_indices, __nv_bfloat16* dst,
+    int B, int D, cudaStream_t stream)
+{
+    gather_rows_bf16_kernel<<<dim3((D + 255) / 256, B), 256, 0, stream>>>(src, d_indices, dst, B, D);
 }
 
 __global__ void sconv_dynamic_batched_kernel(
