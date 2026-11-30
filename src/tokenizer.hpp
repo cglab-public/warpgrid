@@ -317,6 +317,7 @@ public:
 
         bool effort_emitted = false;
         const auto& msgs = req["messages"];
+        std::unordered_map<std::string, std::string> tc_id_to_name;
         for (const auto& m : msgs.arr) {
             std::string role = m["role"].as_str();
             if (!effort_emitted && role != "system") {
@@ -328,20 +329,60 @@ public:
             else if (role == "assistant") rtok = "<|message_model|>";
             else if (role == "system") rtok = "<|message_system|>";
             else if (role == "tool") rtok = "<|message_tool|>";
-            if (role == "tool" && m.contains("name") && m["name"].is_string()) {
+            if (role == "tool") {
+                if (m.contains("name") && m["name"].is_string() && !m["name"].as_str().empty()) {
+                    rtok += m["name"].as_str();
+                } else if (m.contains("tool_call_id") && m["tool_call_id"].is_string()) {
+                    auto it = tc_id_to_name.find(m["tool_call_id"].as_str());
+                    if (it != tc_id_to_name.end()) rtok += it->second;
+                }
+            } else if (role == "assistant" && m.contains("name") && m["name"].is_string() && !m["name"].as_str().empty()) {
                 rtok += m["name"].as_str();
             }
-            if (role == "assistant" && m.contains("reasoning_content") && m["reasoning_content"].is_string() && !m["reasoning_content"].as_str().empty()) {
+
+            bool has_reasoning = (role == "assistant" && m.contains("reasoning_content") &&
+                                  m["reasoning_content"].is_string() && !m["reasoning_content"].as_str().empty());
+            bool has_tool_calls = (role == "assistant" && m.contains("tool_calls") &&
+                                   m["tool_calls"].is_array() && !m["tool_calls"].arr.empty());
+
+            if (has_reasoning) {
                 out += rtok + "<|content_thinking|>" + m["reasoning_content"].as_str() + "<|end_message|>";
             }
             if (m.contains("content") && m["content"].is_string()) {
-                out += rtok + "<|content_text|>" + m["content"].as_str() + "<|end_message|>";
+                const std::string& cs = m["content"].as_str();
+                if (!cs.empty() || !(role == "assistant" && (has_tool_calls || has_reasoning))) {
+                    out += rtok + "<|content_text|>" + cs + "<|end_message|>";
+                }
             } else if (m.contains("content") && m["content"].is_array()) {
                 for (const auto& part : m["content"].arr) {
                     if (part.is_string()) out += rtok + "<|content_text|>" + part.as_str() + "<|end_message|>";
                     else if (part.contains("text") && part["text"].is_string()) {
                         out += rtok + "<|content_text|>" + part["text"].as_str() + "<|end_message|>";
                     }
+                }
+            }
+            if (has_tool_calls) {
+                for (const auto& tc : m["tool_calls"].arr) {
+                    const auto& fn = (tc.contains("function") && tc["function"].is_object()) ? tc["function"] : tc;
+                    if (!fn.contains("name") || !fn["name"].is_string()) continue;
+                    const std::string& fname = fn["name"].as_str();
+                    if (tc.contains("id") && tc["id"].is_string() && !tc["id"].as_str().empty()) {
+                        tc_id_to_name[tc["id"].as_str()] = fname;
+                    }
+                    std::string args_json = "{}";
+                    if (fn.contains("arguments")) {
+                        const auto& a = fn["arguments"];
+                        if (a.is_object()) {
+                            args_json = json::dump(a);
+                        } else if (a.is_string() && !a.as_str().empty()) {
+                            try {
+                                auto parsed = json::parse(a.as_str());
+                                if (parsed.is_object()) args_json = json::dump(parsed);
+                            } catch (...) {}
+                        }
+                    }
+                    out += "<|message_model|>" + fname + "<|content_invoke_tool_json|>{\"name\":"
+                        + json::escape_str(fname) + ",\"args\":" + args_json + "}<|end_message|>";
                 }
             }
             if (role == "assistant") out += "<|content_model_end_sampling|>";
