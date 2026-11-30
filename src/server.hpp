@@ -36,6 +36,7 @@ class OpenAIServer {
     float default_temp_ = kDefaultTemperature;
     float default_top_p_ = kDefaultTopP;
     bool verbose_ = false;
+    bool loop_stop_ = true;
     std::atomic<uint64_t> next_req_id_{1};
     ServerMetrics metrics_;
     OtlpExporter otlp_;
@@ -1075,6 +1076,8 @@ class OpenAIServer {
         };
 
         bool client_ok = true;
+        bool loop_stopped = false;
+        RepetitionLoopDetector loop_detector;
         double ttft_ms = 0.0;
         bool got_first = false;
         while (client_ok) {
@@ -1148,6 +1151,18 @@ class OpenAIServer {
                             format_log_snippet(recent_tail, 160).c_str());
                 }
             }
+            if (loop_stop_) {
+                LoopDetection ld = loop_detector.push(tid);
+                if (ld.triggered) {
+                    int sid = st->assigned_slot.load(std::memory_order_acquire);
+                    fprintf(stderr, "[warpgrid] warn: loop_stop req#%llu slot=%d gen=%d mode=%s period=%d repeats=%d tail=\"%s\"\n",
+                            (unsigned long long)st->req_id, sid, completion_tokens,
+                            parse_mode_name(mode), ld.period, ld.repeats,
+                            format_log_snippet(recent_tail, 160).c_str());
+                    loop_stopped = true;
+                    break;
+                }
+            }
             if (client_ok) {
                 client_ok = maybe_keepalive();
             }
@@ -1199,8 +1214,19 @@ class OpenAIServer {
             record_telemetry(true, "cancelled");
             return;
         }
-        finish_tool_buf();
-        record_telemetry(false, finish_reason);
+        if (loop_stopped) {
+            st->cancelled.store(true, std::memory_order_relaxed);
+            sched_cv_.notify_one();
+            {
+                std::unique_lock<std::mutex> lk(st->mu);
+                st->cv.wait(lk, [&]() { return st->finished || stop_worker_.load(std::memory_order_relaxed); });
+            }
+            tool_buf.clear();
+            finish_reason = "length";
+        } else {
+            finish_tool_buf();
+        }
+        record_telemetry(false, loop_stopped ? "loop_stop" : finish_reason);
 
         if (stream) {
             std::string end_chunk = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
@@ -1302,7 +1328,7 @@ public:
     OpenAIServer(Inkling2Model& m, Tokenizer& t, std::string name, int port,
                  std::string otlp_endpoint = "", std::string api_key = "",
                  float default_temp = kDefaultTemperature, float default_top_p = kDefaultTopP,
-                 bool verbose = false)
+                 bool verbose = false, bool loop_stop = true)
         : model_(m),
           tok_(t),
           served_name_(std::move(name)),
@@ -1311,6 +1337,7 @@ public:
           default_temp_(default_temp),
           default_top_p_(default_top_p),
           verbose_(verbose),
+          loop_stop_(loop_stop),
           metrics_(served_name_,
 #ifdef WARPGRID_METAL
                    "metal",
@@ -1341,9 +1368,9 @@ public:
             throw std::runtime_error("bind failed on port " + std::to_string(port_));
         }
         ::listen(sfd, 128);
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s, default_temp=%.2f, default_top_p=%.2f, verbose=%s)\n",
+        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s, default_temp=%.2f, default_top_p=%.2f, verbose=%s, loop_stop=%s)\n",
                 port_, served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
-                default_temp_, default_top_p_, verbose_ ? "ON" : "OFF");
+                default_temp_, default_top_p_, verbose_ ? "ON" : "OFF", loop_stop_ ? "ON" : "OFF");
         while (true) {
             int cfd = ::accept(sfd, nullptr, nullptr);
             if (cfd < 0) continue;
