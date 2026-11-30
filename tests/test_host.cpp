@@ -821,6 +821,62 @@ static void test_tp_sharding_and_tcp_bootstrap() {
     EXPECT_EQ(rx_toks[3], 44);
 }
 
+static void test_multimodal_partial_prefix_cache() {
+    const int32_t kImgTok = 200054;
+    std::vector<int32_t> text_prompt(200);
+    for (int i = 0; i < 200; ++i) text_prompt[i] = 100 + i;
+
+    EXPECT_EQ(ink::cacheable_text_prefix_len(text_prompt, kImgTok, false), 200);
+
+    std::vector<int32_t> mm_at_130 = text_prompt;
+    for (int i = 130; i < 160; ++i) mm_at_130[i] = kImgTok;
+    EXPECT_EQ(ink::cacheable_text_prefix_len(mm_at_130, kImgTok, true), 130);
+
+    std::vector<int32_t> mm_at_128 = text_prompt;
+    for (int i = 128; i < 160; ++i) mm_at_128[i] = kImgTok;
+    EXPECT_EQ(ink::cacheable_text_prefix_len(mm_at_128, kImgTok, true), 128);
+
+    std::vector<int32_t> mm_at_63 = text_prompt;
+    for (int i = 63; i < 100; ++i) mm_at_63[i] = kImgTok;
+    EXPECT_EQ(ink::cacheable_text_prefix_len(mm_at_63, kImgTok, true), 63);
+
+    ink::RadixPrefixCache cache;
+    cache.init(32, 8);
+    std::vector<int32_t> s0_blocks;
+    for (int b = 0; b < 3; ++b) s0_blocks.push_back(cache.alloc_block());
+    int32_t snap0 = cache.alloc_snapshot();
+    cache.publish_prefix(text_prompt, 2, s0_blocks, snap0);
+    int32_t snap1 = cache.alloc_snapshot();
+    cache.publish_prefix(text_prompt, 3, s0_blocks, snap1);
+    cache.release_slot_blocks(s0_blocks);
+
+    auto view_130 = ink::cacheable_prefix_tokens(mm_at_130, kImgTok, true);
+    auto m130 = cache.acquire_prefix(view_130);
+    EXPECT_EQ(m130.hit_tokens, 128);
+    EXPECT_EQ(m130.snap_id, snap0);
+    cache.release_snapshot_pin(m130.snap_id);
+    cache.release_slot_blocks(m130.phys_blocks);
+
+    auto view_128 = ink::cacheable_prefix_tokens(mm_at_128, kImgTok, true);
+    auto m128 = cache.acquire_prefix(view_128);
+    EXPECT_EQ(m128.hit_tokens, 128);
+    EXPECT_EQ(m128.snap_id, snap0);
+    cache.release_snapshot_pin(m128.snap_id);
+    cache.release_slot_blocks(m128.phys_blocks);
+
+    auto view_63 = ink::cacheable_prefix_tokens(mm_at_63, kImgTok, true);
+    auto m63 = cache.acquire_prefix(view_63);
+    EXPECT_EQ(m63.hit_tokens, 0);
+    EXPECT_EQ(m63.snap_id, -1);
+    cache.release_slot_blocks(m63.phys_blocks);
+
+    EXPECT_EQ(ink::compute_prefill_checkpoint_end(200, 200, 0, false), 192);
+    EXPECT_EQ(ink::compute_prefill_checkpoint_end(200, 130, 0, true), 128);
+    EXPECT_EQ(ink::compute_prefill_checkpoint_end(200, 128, 0, true), 128);
+    EXPECT_EQ(ink::compute_prefill_checkpoint_end(200, 130, 128, true), 0);
+    EXPECT_EQ(ink::compute_prefill_checkpoint_end(200, 63, 0, true), 0);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -839,6 +895,7 @@ int main() {
     run_test("test_dflash2_snapshot_resume_gate", test_dflash2_snapshot_resume_gate);
     run_test("test_batched_dflash2_policy", test_batched_dflash2_policy);
     run_test("test_tp_sharding_and_tcp_bootstrap", test_tp_sharding_and_tcp_bootstrap);
+    run_test("test_multimodal_partial_prefix_cache", test_multimodal_partial_prefix_cache);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
