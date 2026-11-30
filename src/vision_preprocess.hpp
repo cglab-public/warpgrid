@@ -91,6 +91,14 @@ inline bool decode_and_preprocess_image(
     if (!parse_data_url(data_url, encoded)) return false;
 
     int src_w = 0, src_h = 0, src_c = 0;
+    if (!stbi_info_from_memory(
+            encoded.data(), static_cast<int>(encoded.size()), &src_w, &src_h, &src_c)) {
+        return false;
+    }
+    if (src_w <= 0 || src_h <= 0 || src_w > 16384 || src_h > 16384 ||
+        static_cast<int64_t>(src_w) * static_cast<int64_t>(src_h) > 64LL * 1024LL * 1024LL) {
+        return false;
+    }
     unsigned char* rgb = stbi_load_from_memory(
         encoded.data(), static_cast<int>(encoded.size()), &src_w, &src_h, &src_c, 3);
     if (!rgb || src_w <= 0 || src_h <= 0 || src_w > 16384 || src_h > 16384) {
