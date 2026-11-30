@@ -1045,7 +1045,9 @@ class OpenAIServer {
                 std::string fname = obj["name"].as_str();
                 std::string fargs = json::dump(obj["args"]);
                 json::Value tc;
-                tc["id"] = json::Value{json::Value::String, false, 0, "call_" + std::to_string(tool_calls.size())};
+                tc["id"] = json::Value{json::Value::String, false, 0,
+                    "call_" + std::to_string(st->start_unix_ns / 1000000ULL) + "_" +
+                    std::to_string(st->req_id) + "_" + std::to_string(tool_calls.size())};
                 tc["type"] = json::Value{json::Value::String, false, 0, "function"};
                 tc["function"]["name"] = json::Value{json::Value::String, false, 0, fname};
                 tc["function"]["arguments"] = json::Value{json::Value::String, false, 0, fargs};
