@@ -1291,6 +1291,50 @@ static void test_ragged_prefill_batch_planner() {
     EXPECT_EQ(capped[1], (size_t)1);
 }
 
+static void test_repetition_loop_detector() {
+    ink::RepetitionLoopDetector det_normal;
+    for (int i = 0; i < 400; ++i) {
+        auto r = det_normal.push(i % 97);
+        EXPECT_TRUE(!r.triggered);
+    }
+
+    ink::RepetitionLoopDetector det_single;
+    for (int i = 0; i < 63; ++i) {
+        EXPECT_TRUE(!det_single.push(7).triggered);
+    }
+    auto r1 = det_single.push(7);
+    EXPECT_TRUE(r1.triggered);
+    EXPECT_EQ(r1.period, 1);
+    EXPECT_EQ(r1.repeats, 64);
+
+    ink::RepetitionLoopDetector det_bash;
+    for (int i = 0; i < 20; ++i) EXPECT_TRUE(!det_bash.push(1000 + i).triggered);
+    const int32_t pat4[4] = {220, 17, 29, 16};
+    ink::LoopDetection r4{};
+    int steps = 0;
+    for (int rep = 0; rep < 20 && !r4.triggered; ++rep) {
+        for (int j = 0; j < 4 && !r4.triggered; ++j) {
+            r4 = det_bash.push(pat4[j]);
+            ++steps;
+        }
+    }
+    EXPECT_TRUE(r4.triggered);
+    EXPECT_EQ(r4.period, 4);
+    EXPECT_EQ(r4.repeats, 16);
+    EXPECT_EQ(steps, 64);
+
+    ink::RepetitionLoopDetector det_long;
+    ink::LoopDetection r40{};
+    for (int rep = 0; rep < 7 && !r40.triggered; ++rep) {
+        for (int j = 0; j < 40 && !r40.triggered; ++j) {
+            r40 = det_long.push(500 + j);
+        }
+    }
+    EXPECT_TRUE(r40.triggered);
+    EXPECT_EQ(r40.period, 40);
+    EXPECT_EQ(r40.repeats, 6);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -1317,6 +1361,7 @@ int main() {
     run_test("test_speculative_rejection_sampling_exact_distribution", test_speculative_rejection_sampling_exact_distribution);
     run_test("test_slot_live_stream_telemetry_and_utf8_tail", test_slot_live_stream_telemetry_and_utf8_tail);
     run_test("test_ragged_prefill_batch_planner", test_ragged_prefill_batch_planner);
+    run_test("test_repetition_loop_detector", test_repetition_loop_detector);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

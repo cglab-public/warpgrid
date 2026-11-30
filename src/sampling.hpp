@@ -252,4 +252,58 @@ inline SpecVerifyResult speculative_verify_sequence(
     return res;
 }
 
+struct LoopDetection {
+    bool triggered = false;
+    int period = 0;
+    int repeats = 0;
+};
+
+class RepetitionLoopDetector {
+    static constexpr size_t kMaxWindow = 512;
+    std::vector<int32_t> hist_;
+    size_t head_ = 0;
+    size_t count_ = 0;
+
+    int32_t at_rev(size_t rev_idx) const {
+        size_t idx = (head_ + kMaxWindow - 1 - rev_idx) % kMaxWindow;
+        return hist_[idx];
+    }
+
+    static int min_repeats_for_period(int period) {
+        if (period == 1) return 64;
+        if (period == 2) return 32;
+        if (period == 3) return 22;
+        if (period <= 8) return 16;
+        if (period <= 32) return 10;
+        return 6;
+    }
+
+public:
+    RepetitionLoopDetector() : hist_(kMaxWindow, 0) {}
+
+    LoopDetection push(int32_t tok) {
+        hist_[head_] = tok;
+        head_ = (head_ + 1) % kMaxWindow;
+        if (count_ < kMaxWindow) ++count_;
+        if (count_ < 64) return {};
+
+        for (int p = 1; p <= 64; ++p) {
+            int need = min_repeats_for_period(p);
+            size_t total = static_cast<size_t>(p) * static_cast<size_t>(need);
+            if (count_ < total) continue;
+            bool match = true;
+            for (size_t i = static_cast<size_t>(p); i < total; ++i) {
+                if (at_rev(i) != at_rev(i % static_cast<size_t>(p))) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                return {true, p, need};
+            }
+        }
+        return {};
+    }
+};
+
 }
