@@ -1207,6 +1207,60 @@ static void test_speculative_rejection_sampling_exact_distribution() {
     EXPECT_TRUE(saw_different);
 }
 
+static void test_slot_live_stream_telemetry_and_utf8_tail() {
+    EXPECT_EQ(ink::trim_utf8_tail("abcdef", 10), std::string("abcdef"));
+    EXPECT_EQ(ink::trim_utf8_tail("abcdef", 4), std::string("cdef"));
+    std::string utf8_s = "ab\xE2\x80\x94z";
+    EXPECT_EQ(ink::trim_utf8_tail(utf8_s, 3), std::string("z"));
+    EXPECT_EQ(ink::trim_utf8_tail(utf8_s, 4), std::string("\xE2\x80\x94z"));
+    EXPECT_EQ(ink::format_log_snippet("hi\nthere\t!\x01", 64), std::string("hi\\nthere\\t!?"));
+
+    ink::ServerMetrics m("Inkling-2-Mini", "cuda", 2, 32768, true, false);
+    ink::SlotTelemetry st;
+    st.slot_id = 0;
+    st.req_id = 42;
+    st.active = true;
+    st.pos = 128;
+    st.cached_tokens = 64;
+    st.generated = 10;
+    st.dflash2_active = true;
+    st.temperature = 0.6f;
+    m.update_slot(st);
+    m.update_slot_stream(0, 42, "tool_json", 512, "{\"name\":\"bash\",\"args\":{\"command\":\"ls\"}}");
+
+    st.pos = 140;
+    st.generated = 22;
+    m.update_slot(st);
+
+    m.update_slot_stream(0, 99, "content", 0, "stale_req");
+
+    auto parsed = json::parse(m.format_status_json());
+    const auto& s0 = parsed["slots"].arr[0];
+    EXPECT_EQ(s0["generated"].as_int(), 22);
+    EXPECT_EQ(s0["parse_mode"].as_str(), std::string("tool_json"));
+    EXPECT_EQ(s0["tool_buf_bytes"].as_int(), 512);
+    EXPECT_TRUE(std::abs(s0["temperature"].as_double() - 0.6) < 1e-4);
+    EXPECT_EQ(s0["recent_text"].as_str(), std::string("{\"name\":\"bash\",\"args\":{\"command\":\"ls\"}}"));
+
+    ink::SlotTelemetry st2;
+    st2.slot_id = 0;
+    st2.req_id = 43;
+    st2.active = true;
+    st2.pos = 10;
+    st2.generated = 1;
+    m.update_slot(st2);
+
+    auto parsed2 = json::parse(m.format_status_json());
+    const auto& s0_2 = parsed2["slots"].arr[0];
+    EXPECT_EQ(s0_2["parse_mode"].as_str(), std::string(""));
+    EXPECT_EQ(s0_2["tool_buf_bytes"].as_int(), 0);
+    EXPECT_EQ(s0_2["recent_text"].as_str(), std::string(""));
+
+    m.clear_slot(0);
+    auto parsed3 = json::parse(m.format_status_json());
+    EXPECT_TRUE(!parsed3["slots"].arr[0]["active"].as_bool());
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -1231,6 +1285,7 @@ int main() {
     run_test("test_sampling_defaults_and_explicit_greedy", test_sampling_defaults_and_explicit_greedy);
     run_test("test_dflash2_speculative_temperature_gate", test_dflash2_speculative_temperature_gate);
     run_test("test_speculative_rejection_sampling_exact_distribution", test_speculative_rejection_sampling_exact_distribution);
+    run_test("test_slot_live_stream_telemetry_and_utf8_tail", test_slot_live_stream_telemetry_and_utf8_tail);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
