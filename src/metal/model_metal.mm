@@ -29,8 +29,14 @@ struct AttnResParams {
     uint32_t has_norm_w; uint32_t T; uint32_t D; float eps;
 };
 struct CtrlParams { uint32_t T; uint32_t D; uint32_t rank; float eps; };
+struct PairRmsCtrlDownParams { uint32_t T; uint32_t D; uint32_t rank; float eps; };
 struct SconvStaticParams { uint32_t T; uint32_t C; uint32_t has_snap; };
 struct SconvDynamicParams { uint32_t T; uint32_t num_kv_heads; uint32_t head_dim; uint32_t has_snap; };
+struct SconvKvAttnPrepParams {
+    uint32_t start_pos; uint32_t T; uint32_t cache_cap;
+    uint32_t n_kv_heads; uint32_t head_dim; uint32_t has_snap;
+    float qk_clip; float eps;
+};
 struct AttnPrepQRParams {
     uint32_t start_pos; uint32_t T; uint32_t is_local; uint32_t n_heads;
     uint32_t head_dim; uint32_t d_rel; float qk_clip; float rel_clip;
@@ -72,6 +78,7 @@ struct FoldParams { uint32_t V; uint32_t D; uint32_t rank; };
 struct Df2ConcatParams { uint32_t T; uint32_t D; uint32_t stack_stride; };
 struct Df2ConvParams { uint32_t T; uint32_t D; uint32_t group_size; uint32_t half_idx; };
 struct Df2TopKParams { uint32_t M; uint32_t V; };
+struct Df2TopKSplitParams { uint32_t M; uint32_t V; uint32_t num_splits; };
 struct VisionEmbedPosParams { uint32_t gh; uint32_t gw; uint32_t pg; uint32_t D; };
 struct VisionLnParams { uint32_t S; uint32_t D; float eps; };
 struct VisionRopeParams { uint32_t S; uint32_t n_heads; uint32_t head_dim; uint32_t gw; float theta; };
@@ -237,6 +244,7 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_split_kv = nil;
     id<MTLComputePipelineState> pso_attn_res = nil;
     id<MTLComputePipelineState> pso_pair_rms_norm = nil;
+    id<MTLComputePipelineState> pso_pair_rms_ctrl_down_t1 = nil;
     id<MTLComputePipelineState> pso_fused_ctrl = nil;
     id<MTLComputePipelineState> pso_ctrl_gf_small_t = nil;
     id<MTLComputePipelineState> pso_ctrl_gf_prefill = nil;
@@ -246,6 +254,7 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_sconv_dynamic = nil;
     id<MTLComputePipelineState> pso_sconv_dynamic_prefill = nil;
     id<MTLComputePipelineState> pso_sconv_update_state = nil;
+    id<MTLComputePipelineState> pso_sconv_static_kv_attn_prep = nil;
     id<MTLComputePipelineState> pso_attn_prep_qr = nil;
     id<MTLComputePipelineState> pso_attn_prep_kv = nil;
     id<MTLComputePipelineState> pso_attn_prep_kv_fp8 = nil;
@@ -254,11 +263,13 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_attention = nil;
     id<MTLComputePipelineState> pso_attention_local_prefill = nil;
     id<MTLComputePipelineState> pso_attention_local_prefill32 = nil;
+    id<MTLComputePipelineState> pso_attention_local_prefill64 = nil;
     id<MTLComputePipelineState> pso_attention_fp8 = nil;
     id<MTLComputePipelineState> pso_attention_fp8_splitk = nil;
     id<MTLComputePipelineState> pso_attention_fp8_reduce = nil;
     id<MTLComputePipelineState> pso_attention_fp8_prefill4 = nil;
     id<MTLComputePipelineState> pso_attention_fp8_prefill32 = nil;
+    id<MTLComputePipelineState> pso_attention_fp8_prefill64 = nil;
     id<MTLComputePipelineState> pso_router_logits = nil;
     id<MTLComputePipelineState> pso_router_logits_mpp = nil;
     id<MTLComputePipelineState> pso_router_topk = nil;
@@ -282,6 +293,11 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_moe_mxfp8_w2_grp = nil;
     id<MTLComputePipelineState> pso_moe_mxfp8_w13_t64 = nil;
     id<MTLComputePipelineState> pso_moe_mxfp8_w2_t64 = nil;
+    id<MTLComputePipelineState> pso_moe_gather_half = nil;
+    id<MTLComputePipelineState> pso_moe_nvfp4_w13_t64k128 = nil;
+    id<MTLComputePipelineState> pso_moe_nvfp4_w2_t64k128 = nil;
+    id<MTLComputePipelineState> pso_moe_mxfp8_w13_t64k128 = nil;
+    id<MTLComputePipelineState> pso_moe_mxfp8_w2_t64k128 = nil;
     id<MTLComputePipelineState> pso_moe_mxfp8_w13_dedup = nil;
     id<MTLComputePipelineState> pso_moe_mxfp8_w2_dedup = nil;
     id<MTLComputePipelineState> pso_moe_mxfp8_w13_dedup_act = nil;
@@ -322,6 +338,8 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_df2_conv = nil;
     id<MTLComputePipelineState> pso_df2_attn = nil;
     id<MTLComputePipelineState> pso_df2_topk16 = nil;
+    id<MTLComputePipelineState> pso_df2_topk16_split = nil;
+    id<MTLComputePipelineState> pso_df2_topk16_merge = nil;
     id<MTLComputePipelineState> pso_vision_embed_pos = nil;
     id<MTLComputePipelineState> pso_vision_layernorm = nil;
     id<MTLComputePipelineState> pso_vision_add_bias_rope = nil;
@@ -525,6 +543,8 @@ struct Inkling2Model::Impl {
     id<MTLBuffer> df2_h_sel = nil;
     id<MTLBuffer> df2_top_v = nil;
     id<MTLBuffer> df2_top_i = nil;
+    id<MTLBuffer> df2_part_v = nil;
+    id<MTLBuffer> df2_part_i = nil;
 
     double gpu_ws_gib = 0.0;
     uint32_t gpu_max_tg = 256;
@@ -740,16 +760,28 @@ struct Inkling2Model::Impl {
                            id<MTLBuffer> out, size_t out_off,
                            uint32_t T, uint32_t D, uint32_t rank, float eps)
     {
-        RmsParams rp{T, D, 1e-6f};
-        [enc setComputePipelineState:pso_pair_rms_norm];
-        [enc setBuffer:dest offset:dest_off atIndex:0];
-        [enc setBuffer:msg offset:msg_off atIndex:1];
-        [enc setBuffer:b_pair offset:0 atIndex:2];
-        [enc setBytes:&rp length:sizeof(rp) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (T == 1u && (D & 3u) == 0u) {
+            PairRmsCtrlDownParams prp{T, D, rank, 1e-6f};
+            [enc setComputePipelineState:pso_pair_rms_ctrl_down_t1];
+            [enc setBuffer:dest offset:dest_off atIndex:0];
+            [enc setBuffer:msg offset:msg_off atIndex:1];
+            [enc setBuffer:lw.ctrl_down[s] offset:0 atIndex:2];
+            [enc setBuffer:b_ctrl_h offset:0 atIndex:3];
+            [enc setBytes:&prp length:sizeof(prp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(rank, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            RmsParams rp{T, D, 1e-6f};
+            [enc setComputePipelineState:pso_pair_rms_norm];
+            [enc setBuffer:dest offset:dest_off atIndex:0];
+            [enc setBuffer:msg offset:msg_off atIndex:1];
+            [enc setBuffer:b_pair offset:0 atIndex:2];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        encode_linear_bf16(enc, b_pair, 0, lw.ctrl_down[s], 0, b_ctrl_h, 0, nil, 0, T, rank, 2u * D, false);
+            encode_linear_bf16(enc, b_pair, 0, lw.ctrl_down[s], 0, b_ctrl_h, 0, nil, 0, T, rank, 2u * D, false);
+        }
 
         CtrlParams cp{T, D, rank, eps};
         if (T <= 8u && rank == 64u) {
@@ -1035,16 +1067,39 @@ struct Inkling2Model::Impl {
             int t_seq = batched_seq ? batch_L : T;
             uint32_t dyn_dim = (uint32_t)cfg.num_key_value_heads * 4u;
 
+            bool fused_local_kv_prep = (lw.is_local && vc.is_local && t_seq <= 8 && cfg.head_dim == 128);
             if (!lw.is_local) {
                 encode_linear_bf16(enc, b_attn_in, k_in_off, lw.k_sconv_proj, 0, b_dyn_w, 0, nil, 0, (uint32_t)T, dyn_dim, D, false);
             }
             for (int b = 0; b < n_seq; ++b) {
                 int s_id = batched_seq ? batch_slots[b] : slot_id;
+                int pos_b = batched_seq ? batch_positions[b] : start_pos;
                 size_t k_cs_off = (size_t)s_id * 3 * kv_dim * 2;
                 size_t k_snap_off = (size_t)s_id * 8 * 3 * kv_dim * 2;
                 size_t tok_kv_off = (size_t)b * (size_t)t_seq * kv_dim * 2;
                 size_t tok_dyn_off = (size_t)b * (size_t)t_seq * dyn_dim * 2;
-                if (lw.is_local) {
+                if (fused_local_kv_prep) {
+                    size_t kv_slot_off = (size_t)s_id * (size_t)vc.cap * kv_dim * 2;
+                    SconvKvAttnPrepParams skp{
+                        (uint32_t)pos_b, (uint32_t)t_seq, (uint32_t)vc.cap,
+                        (uint32_t)cfg.num_key_value_heads, (uint32_t)cfg.head_dim, snap_flag,
+                        cfg.qk_l2_clip_threshold, cfg.rms_norm_eps
+                    };
+                    [enc setComputePipelineState:pso_sconv_static_kv_attn_prep];
+                    [enc setBuffer:b_K offset:tok_kv_off atIndex:0];
+                    [enc setBuffer:b_V offset:tok_kv_off atIndex:1];
+                    [enc setBuffer:lw.k_sconv_w offset:0 atIndex:2];
+                    [enc setBuffer:lw.v_sconv_w offset:0 atIndex:3];
+                    [enc setBuffer:vc.k_conv_state offset:k_cs_off atIndex:4];
+                    [enc setBuffer:vc.v_conv_state offset:k_cs_off atIndex:5];
+                    [enc setBuffer:vc.k_cache offset:kv_slot_off atIndex:6];
+                    [enc setBuffer:vc.v_cache offset:kv_slot_off atIndex:7];
+                    [enc setBuffer:(save_conv_snaps ? vc.k_conv_snap : b_dummy) offset:(save_conv_snaps ? k_snap_off : 0) atIndex:8];
+                    [enc setBuffer:(save_conv_snaps ? vc.v_conv_snap : b_dummy) offset:(save_conv_snaps ? k_snap_off : 0) atIndex:9];
+                    [enc setBytes:&skp length:sizeof(skp) atIndex:10];
+                    [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_key_value_heads, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake((uint32_t)cfg.head_dim, 1, 1)];
+                } else if (lw.is_local) {
                     SconvStaticParams sp{(uint32_t)t_seq, kv_dim, snap_flag};
                     if (t_seq >= 16 && !save_conv_snaps) {
                         [enc setComputePipelineState:pso_sconv_static_prefill];
@@ -1183,45 +1238,48 @@ struct Inkling2Model::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, (uint32_t)t_seq, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-                AttnPrepKVParams kvp{
-                    (uint32_t)pos_b, (uint32_t)t_seq, (uint32_t)vc.cap, lw.is_local ? 1u : 0u,
-                    (uint32_t)cfg.num_key_value_heads, (uint32_t)cfg.head_dim,
-                    cfg.qk_l2_clip_threshold, cfg.rms_norm_eps
-                };
-                if (vc.is_local) {
-                    [enc setComputePipelineState:pso_attn_prep_kv];
-                    [enc setBuffer:b_K_conv offset:tok_kv_off atIndex:0];
-                    [enc setBuffer:b_V_conv offset:tok_kv_off atIndex:1];
-                    [enc setBuffer:vc.k_cache offset:kv_slot_off atIndex:2];
-                    [enc setBuffer:vc.v_cache offset:kv_slot_off atIndex:3];
-                    [enc setBytes:&kvp length:sizeof(kvp) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_key_value_heads, (uint32_t)t_seq, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                } else {
-                    size_t bt_off = (size_t)s_id * (size_t)max_blocks_per_seq * sizeof(int32_t);
-                    [enc setComputePipelineState:pso_attn_prep_kv_fp8];
-                    [enc setBuffer:b_K_conv offset:tok_kv_off atIndex:0];
-                    [enc setBuffer:b_V_conv offset:tok_kv_off atIndex:1];
-                    [enc setBuffer:vc.k_cache_fp8 offset:0 atIndex:2];
-                    [enc setBuffer:vc.v_cache_fp8 offset:0 atIndex:3];
-                    [enc setBuffer:vc.k_scale_fp8 offset:0 atIndex:4];
-                    [enc setBuffer:vc.v_scale_fp8 offset:0 atIndex:5];
-                    [enc setBytes:&kvp length:sizeof(kvp) atIndex:6];
-                    [enc setBuffer:b_block_tables offset:bt_off atIndex:7];
-                    [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_key_value_heads, (uint32_t)t_seq, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (!fused_local_kv_prep) {
+                    AttnPrepKVParams kvp{
+                        (uint32_t)pos_b, (uint32_t)t_seq, (uint32_t)vc.cap, lw.is_local ? 1u : 0u,
+                        (uint32_t)cfg.num_key_value_heads, (uint32_t)cfg.head_dim,
+                        cfg.qk_l2_clip_threshold, cfg.rms_norm_eps
+                    };
+                    if (vc.is_local) {
+                        [enc setComputePipelineState:pso_attn_prep_kv];
+                        [enc setBuffer:b_K_conv offset:tok_kv_off atIndex:0];
+                        [enc setBuffer:b_V_conv offset:tok_kv_off atIndex:1];
+                        [enc setBuffer:vc.k_cache offset:kv_slot_off atIndex:2];
+                        [enc setBuffer:vc.v_cache offset:kv_slot_off atIndex:3];
+                        [enc setBytes:&kvp length:sizeof(kvp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_key_value_heads, (uint32_t)t_seq, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    } else {
+                        size_t bt_off = (size_t)s_id * (size_t)max_blocks_per_seq * sizeof(int32_t);
+                        [enc setComputePipelineState:pso_attn_prep_kv_fp8];
+                        [enc setBuffer:b_K_conv offset:tok_kv_off atIndex:0];
+                        [enc setBuffer:b_V_conv offset:tok_kv_off atIndex:1];
+                        [enc setBuffer:vc.k_cache_fp8 offset:0 atIndex:2];
+                        [enc setBuffer:vc.v_cache_fp8 offset:0 atIndex:3];
+                        [enc setBuffer:vc.k_scale_fp8 offset:0 atIndex:4];
+                        [enc setBuffer:vc.v_scale_fp8 offset:0 atIndex:5];
+                        [enc setBytes:&kvp length:sizeof(kvp) atIndex:6];
+                        [enc setBuffer:b_block_tables offset:bt_off atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_key_value_heads, (uint32_t)t_seq, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    }
                 }
             }
 
             {
                 RelMatmulParams rmp{(uint32_t)(T * cfg.num_attention_heads), (uint32_t)cfg.d_rel, (uint32_t)cfg.rel_extent};
-                if (rmp.M >= 32u && cfg.d_rel == 32) {
+                if (rmp.M >= 32u && (pso_attention_local_prefill32 || cfg.d_rel == 32)) {
                     [enc setComputePipelineState:pso_rel_matmul_tiled];
                     [enc setBuffer:b_R offset:0 atIndex:0];
                     [enc setBuffer:lw.rel_proj offset:0 atIndex:1];
                     [enc setBuffer:b_rel_logits offset:0 atIndex:2];
                     [enc setBytes:&rmp length:sizeof(rmp) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(((uint32_t)cfg.rel_extent + 31u) / 32u, (rmp.M + 31u) / 32u, 1)
+                    uint32_t tile_r = pso_attention_local_prefill32 ? 64u : 32u;
+                    [enc dispatchThreadgroups:MTLSizeMake(((uint32_t)cfg.rel_extent + tile_r - 1u) / tile_r, (rmp.M + tile_r - 1u) / tile_r, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
                     [enc setComputePipelineState:pso_rel_matmul];
@@ -1248,7 +1306,19 @@ struct Inkling2Model::Impl {
                         (uint32_t)cfg.sliding_window_size, (uint32_t)cfg.num_attention_heads,
                         (uint32_t)cfg.num_key_value_heads, (uint32_t)cfg.head_dim, (uint32_t)cfg.rel_extent
                     };
-                    if (t_seq >= 32 && pso_attention_local_prefill32) {
+                    if (t_seq >= 64 && pso_attention_local_prefill64) {
+                        [enc setComputePipelineState:pso_attention_local_prefill64];
+                        [enc setBuffer:b_Q offset:tok_q_off atIndex:0];
+                        [enc setBuffer:vc.k_cache offset:kv_slot_off atIndex:1];
+                        [enc setBuffer:vc.v_cache offset:kv_slot_off atIndex:2];
+                        [enc setBuffer:b_rel_logits offset:tok_rel_off atIndex:3];
+                        [enc setBuffer:b_gate offset:tok_q_off atIndex:4];
+                        [enc setBuffer:b_sinks offset:tok_sink_off atIndex:5];
+                        [enc setBuffer:b_attn_raw offset:tok_q_off atIndex:6];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, (uint32_t)((t_seq + 63) / 64), 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    } else if (t_seq >= 32 && pso_attention_local_prefill32) {
                         [enc setComputePipelineState:pso_attention_local_prefill32];
                         [enc setBuffer:b_Q offset:tok_q_off atIndex:0];
                         [enc setBuffer:vc.k_cache offset:kv_slot_off atIndex:1];
@@ -1325,7 +1395,22 @@ struct Inkling2Model::Impl {
                         (uint32_t)cfg.sliding_window_size, (uint32_t)cfg.num_attention_heads,
                         (uint32_t)cfg.num_key_value_heads, (uint32_t)cfg.head_dim, (uint32_t)cfg.rel_extent
                     };
-                    if (t_seq >= 32 && pso_attention_fp8_prefill32) {
+                    if (t_seq >= 64 && pso_attention_fp8_prefill64) {
+                        [enc setComputePipelineState:pso_attention_fp8_prefill64];
+                        [enc setBuffer:b_Q offset:tok_q_off atIndex:0];
+                        [enc setBuffer:vc.k_cache_fp8 offset:0 atIndex:1];
+                        [enc setBuffer:vc.v_cache_fp8 offset:0 atIndex:2];
+                        [enc setBuffer:vc.k_scale_fp8 offset:0 atIndex:3];
+                        [enc setBuffer:vc.v_scale_fp8 offset:0 atIndex:4];
+                        [enc setBuffer:b_rel_logits offset:tok_rel_off atIndex:5];
+                        [enc setBuffer:b_gate offset:tok_q_off atIndex:6];
+                        [enc setBuffer:b_sinks offset:tok_sink_off atIndex:7];
+                        [enc setBuffer:b_attn_raw offset:tok_q_off atIndex:8];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:9];
+                        [enc setBuffer:b_block_tables offset:bt_off atIndex:10];
+                        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, (uint32_t)((t_seq + 63) / 64), 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    } else if (t_seq >= 32 && pso_attention_fp8_prefill32) {
                         [enc setComputePipelineState:pso_attention_fp8_prefill32];
                         [enc setBuffer:b_Q offset:tok_q_off atIndex:0];
                         [enc setBuffer:vc.k_cache_fp8 offset:0 atIndex:1];
@@ -1639,7 +1724,49 @@ struct Inkling2Model::Impl {
                     [enc setBytes:&gp length:sizeof(gp) atIndex:3];
                     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                    if (T >= 32 && !capture_imatrix && pso_moe_mxfp8_w13_t64 && pso_moe_mxfp8_w2_t64 && pso_moe_build_tiles64) {
+                    if (T >= 32 && !capture_imatrix && pso_moe_mxfp8_w13_t64k128 && pso_moe_mxfp8_w2_t64k128 && pso_moe_gather_half && pso_moe_build_tiles64 && (D & 127u) == 0u && (mp.inter & 127u) == 0u) {
+                        uint32_t max_tiles = (gp.total_tk + 63u) / 64u + gp.E;
+                        [enc setComputePipelineState:pso_moe_build_tiles64];
+                        [enc setBuffer:b_moe_offsets offset:0 atIndex:0];
+                        [enc setBuffer:b_moe_tiles offset:0 atIndex:1];
+                        [enc setBuffer:b_moe_tile_count offset:0 atIndex:2];
+                        [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+
+                        [enc setComputePipelineState:pso_moe_gather_half];
+                        [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+                        [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:1];
+                        [enc setBuffer:b_moe_w2_out offset:0 atIndex:2];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:3];
+                        [enc dispatchThreads:MTLSizeMake(D / 4u, gp.total_tk, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+
+                        [enc setComputePipelineState:pso_moe_mxfp8_w13_t64k128];
+                        [enc setBuffer:b_moe_w2_out offset:0 atIndex:0];
+                        [enc setBuffer:b_topk_weights offset:0 atIndex:1];
+                        [enc setBuffer:b_moe_offsets offset:0 atIndex:2];
+                        [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:3];
+                        [enc setBuffer:lw.w13_weight offset:0 atIndex:4];
+                        [enc setBuffer:lw.w13_scale offset:0 atIndex:5];
+                        [enc setBuffer:b_moe_act offset:0 atIndex:6];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+                        [enc setBuffer:b_moe_tiles offset:0 atIndex:8];
+                        [enc setBuffer:b_moe_tile_count offset:0 atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 31u) / 32u, max_tiles, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc setComputePipelineState:pso_moe_mxfp8_w2_t64k128];
+                        [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                        [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
+                        [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
+                        [enc setBuffer:lw.w2_weight offset:0 atIndex:3];
+                        [enc setBuffer:lw.w2_scale offset:0 atIndex:4];
+                        [enc setBuffer:b_moe_w2_out offset:0 atIndex:5];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:6];
+                        [enc setBuffer:b_moe_tiles offset:0 atIndex:7];
+                        [enc setBuffer:b_moe_tile_count offset:0 atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake((D + 63u) / 64u, max_tiles, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else if (T >= 32 && !capture_imatrix && pso_moe_mxfp8_w13_t64 && pso_moe_mxfp8_w2_t64 && pso_moe_build_tiles64) {
                         uint32_t max_tiles = (gp.total_tk + 63u) / 64u + gp.E;
                         [enc setComputePipelineState:pso_moe_build_tiles64];
                         [enc setBuffer:b_moe_offsets offset:0 atIndex:0];
@@ -1781,7 +1908,53 @@ struct Inkling2Model::Impl {
                     [enc setBytes:&gp length:sizeof(gp) atIndex:3];
                     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                    if (T >= 32 && !capture_imatrix && pso_moe_nvfp4_w13_t64 && pso_moe_nvfp4_w2_t64 && pso_moe_build_tiles64) {
+                    if (T >= 32 && !capture_imatrix && pso_moe_nvfp4_w13_t64k128 && pso_moe_nvfp4_w2_t64k128 && pso_moe_gather_half && pso_moe_build_tiles64 && (D & 127u) == 0u && (mp.inter & 127u) == 0u) {
+                        uint32_t max_tiles = (gp.total_tk + 63u) / 64u + gp.E;
+                        [enc setComputePipelineState:pso_moe_build_tiles64];
+                        [enc setBuffer:b_moe_offsets offset:0 atIndex:0];
+                        [enc setBuffer:b_moe_tiles offset:0 atIndex:1];
+                        [enc setBuffer:b_moe_tile_count offset:0 atIndex:2];
+                        [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+
+                        [enc setComputePipelineState:pso_moe_gather_half];
+                        [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+                        [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:1];
+                        [enc setBuffer:b_moe_w2_out offset:0 atIndex:2];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:3];
+                        [enc dispatchThreads:MTLSizeMake(D / 4u, gp.total_tk, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+
+                        [enc setComputePipelineState:pso_moe_nvfp4_w13_t64k128];
+                        [enc setBuffer:b_moe_w2_out offset:0 atIndex:0];
+                        [enc setBuffer:b_topk_weights offset:0 atIndex:1];
+                        [enc setBuffer:b_moe_offsets offset:0 atIndex:2];
+                        [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:3];
+                        [enc setBuffer:lw.w13_weight offset:0 atIndex:4];
+                        [enc setBuffer:lw.w13_scale offset:0 atIndex:5];
+                        [enc setBuffer:lw.w13_amax offset:0 atIndex:6];
+                        [enc setBuffer:lw.w13_denom offset:0 atIndex:7];
+                        [enc setBuffer:b_moe_act offset:0 atIndex:8];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+                        [enc setBuffer:b_moe_tiles offset:0 atIndex:10];
+                        [enc setBuffer:b_moe_tile_count offset:0 atIndex:11];
+                        [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 31u) / 32u, max_tiles, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc setComputePipelineState:pso_moe_nvfp4_w2_t64k128];
+                        [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                        [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
+                        [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
+                        [enc setBuffer:lw.w2_weight offset:0 atIndex:3];
+                        [enc setBuffer:lw.w2_scale offset:0 atIndex:4];
+                        [enc setBuffer:lw.w2_amax offset:0 atIndex:5];
+                        [enc setBuffer:lw.w2_denom offset:0 atIndex:6];
+                        [enc setBuffer:b_moe_w2_out offset:0 atIndex:7];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                        [enc setBuffer:b_moe_tiles offset:0 atIndex:9];
+                        [enc setBuffer:b_moe_tile_count offset:0 atIndex:10];
+                        [enc dispatchThreadgroups:MTLSizeMake((D + 63u) / 64u, max_tiles, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else if (T >= 32 && !capture_imatrix && pso_moe_nvfp4_w13_t64 && pso_moe_nvfp4_w2_t64 && pso_moe_build_tiles64) {
                         uint32_t max_tiles = (gp.total_tk + 63u) / 64u + gp.E;
                         [enc setComputePipelineState:pso_moe_build_tiles64];
                         [enc setBuffer:b_moe_offsets offset:0 atIndex:0];
@@ -2535,6 +2708,8 @@ struct Inkling2Model::Impl {
         df2_h_sel = alloc_shared((size_t)df2_block * df2_sel_rank * 2);
         df2_top_v = alloc_shared((size_t)df2_block * 16 * sizeof(float));
         df2_top_i = alloc_shared((size_t)df2_block * 16 * sizeof(int32_t));
+        df2_part_v = alloc_shared((size_t)df2_block * 32 * 16 * sizeof(float));
+        df2_part_i = alloc_shared((size_t)df2_block * 32 * 16 * sizeof(int32_t));
 
         df2_loaded = true;
         double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -2750,12 +2925,20 @@ struct Inkling2Model::Impl {
         encode_linear_bf16(enc, df2_x, 0, df2_sel_hproj, 0, df2_h_sel, 0, nil, 0,
                            (uint32_t)nd, (uint32_t)df2_sel_rank, D, false);
 
-        Df2TopKParams tkp{(uint32_t)nd, (uint32_t)df2_vocab_unpadded};
-        [enc setComputePipelineState:pso_df2_topk16];
+        Df2TopKSplitParams tksp{(uint32_t)nd, (uint32_t)df2_vocab_unpadded, 32u};
+        [enc setComputePipelineState:pso_df2_topk16_split];
         [enc setBuffer:b_logits offset:0 atIndex:0];
-        [enc setBuffer:df2_top_v offset:0 atIndex:1];
-        [enc setBuffer:df2_top_i offset:0 atIndex:2];
-        [enc setBytes:&tkp length:sizeof(tkp) atIndex:3];
+        [enc setBuffer:df2_part_v offset:0 atIndex:1];
+        [enc setBuffer:df2_part_i offset:0 atIndex:2];
+        [enc setBytes:&tksp length:sizeof(tksp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(32u, (uint32_t)nd, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:pso_df2_topk16_merge];
+        [enc setBuffer:df2_part_v offset:0 atIndex:0];
+        [enc setBuffer:df2_part_i offset:0 atIndex:1];
+        [enc setBuffer:df2_top_v offset:0 atIndex:2];
+        [enc setBuffer:df2_top_i offset:0 atIndex:3];
+        [enc setBytes:&tksp length:sizeof(tksp) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake((uint32_t)nd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         [enc endEncoding];
@@ -2918,6 +3101,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_split_kv = impl_->make_pso("split_kv_kernel");
         impl_->pso_attn_res = impl_->make_pso("attn_res_kernel");
         impl_->pso_pair_rms_norm = impl_->make_pso("pair_rms_norm_kernel");
+        impl_->pso_pair_rms_ctrl_down_t1 = impl_->make_pso("pair_rms_ctrl_down_t1_kernel");
         impl_->pso_fused_ctrl = impl_->make_pso("fused_ctrl_blend_rmsnorm_kernel");
         impl_->pso_ctrl_gf_small_t = impl_->make_pso("ctrl_gf_blend_small_t_kernel");
         impl_->pso_ctrl_gf_prefill = impl_->make_pso("ctrl_gf_blend_prefill_kernel");
@@ -2927,6 +3111,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_sconv_dynamic = impl_->make_pso("sconv_dynamic_kernel");
         impl_->pso_sconv_dynamic_prefill = impl_->make_pso("sconv_dynamic_prefill_kernel");
         impl_->pso_sconv_update_state = impl_->make_pso("sconv_update_state_kernel");
+        impl_->pso_sconv_static_kv_attn_prep = impl_->make_pso("sconv_static_kv_attn_prep_kernel");
         impl_->pso_attn_prep_qr = impl_->make_pso("attn_prep_q_r_kernel");
         impl_->pso_attn_prep_kv = impl_->make_pso("attn_prep_kv_kernel");
         impl_->pso_attn_prep_kv_fp8 = impl_->make_pso("attn_prep_kv_fp8_kernel");
@@ -2935,11 +3120,13 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_attention = impl_->make_pso("attention_kernel");
         impl_->pso_attention_local_prefill = impl_->make_pso("attention_local_prefill_kernel");
         impl_->pso_attention_local_prefill32 = impl_->make_pso_optional("attention_local_prefill32_kernel");
+        impl_->pso_attention_local_prefill64 = impl_->make_pso_optional("attention_local_prefill64_kernel");
         impl_->pso_attention_fp8 = impl_->make_pso("attention_fp8_kernel");
         impl_->pso_attention_fp8_splitk = impl_->make_pso("attention_fp8_splitk_kernel");
         impl_->pso_attention_fp8_reduce = impl_->make_pso("attention_fp8_reduce_kernel");
         impl_->pso_attention_fp8_prefill4 = impl_->make_pso("attention_fp8_prefill4_kernel");
         impl_->pso_attention_fp8_prefill32 = impl_->make_pso_optional("attention_fp8_prefill32_kernel");
+        impl_->pso_attention_fp8_prefill64 = impl_->make_pso_optional("attention_fp8_prefill64_kernel");
         impl_->pso_router_logits = impl_->make_pso("moe_router_logits_kernel");
         impl_->pso_router_logits_mpp = impl_->make_pso_optional("moe_router_logits_mpp_kernel");
         impl_->pso_router_topk = impl_->make_pso("moe_router_topk_kernel");
@@ -2963,6 +3150,11 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_moe_mxfp8_w2_grp = impl_->make_pso("moe_mxfp8_w2_grouped_kernel");
         impl_->pso_moe_mxfp8_w13_t64 = impl_->make_pso_optional("moe_mxfp8_w13_tiled64_kernel");
         impl_->pso_moe_mxfp8_w2_t64 = impl_->make_pso_optional("moe_mxfp8_w2_tiled64_kernel");
+        impl_->pso_moe_gather_half = impl_->make_pso_optional("moe_gather_half_kernel");
+        impl_->pso_moe_nvfp4_w13_t64k128 = impl_->make_pso_optional("moe_nvfp4_w13_t64k128_kernel");
+        impl_->pso_moe_nvfp4_w2_t64k128 = impl_->make_pso_optional("moe_nvfp4_w2_t64k128_kernel");
+        impl_->pso_moe_mxfp8_w13_t64k128 = impl_->make_pso_optional("moe_mxfp8_w13_t64k128_kernel");
+        impl_->pso_moe_mxfp8_w2_t64k128 = impl_->make_pso_optional("moe_mxfp8_w2_t64k128_kernel");
         impl_->pso_moe_mxfp8_w13_dedup = impl_->make_pso("moe_mxfp8_w13_dedup_kernel");
         impl_->pso_moe_mxfp8_w2_dedup = impl_->make_pso("moe_mxfp8_w2_dedup_kernel");
         impl_->pso_moe_mxfp8_w13_dedup_act = impl_->make_pso("moe_mxfp8_w13_dedup_active_kernel");
@@ -2995,6 +3187,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_df2_conv = impl_->make_pso("dflash2_grouped_dyn_conv_kernel");
         impl_->pso_df2_attn = impl_->make_pso("dflash2_block_attn_kernel");
         impl_->pso_df2_topk16 = impl_->make_pso("dflash2_topk16_kernel");
+        impl_->pso_df2_topk16_split = impl_->make_pso("dflash2_topk16_split_kernel");
+        impl_->pso_df2_topk16_merge = impl_->make_pso("dflash2_topk16_merge_kernel");
         impl_->pso_moe_q2_w13 = impl_->make_pso("moe_q2_w13_kernel");
         impl_->pso_moe_q2_w2 = impl_->make_pso("moe_q2_w2_kernel");
         impl_->pso_moe_q2_w13_dedup = impl_->make_pso("moe_q2_w13_dedup_kernel");
