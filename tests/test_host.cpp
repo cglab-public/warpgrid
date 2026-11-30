@@ -654,6 +654,15 @@ static void test_tp_sharding_and_tcp_bootstrap() {
     try { (void)ink::TpShardPlan::make(cfg, 2, 2); } catch (const std::exception&) { threw_bad_rank = true; }
     EXPECT_TRUE(threw_bad_rank);
 
+    InklingConfig cfg_nvfp4 = cfg;
+    cfg_nvfp4.num_key_value_heads = 8;
+    cfg_nvfp4.intermediate_size = 1152;
+    auto p2 = ink::TpShardPlan::make(cfg_nvfp4, 2, 1);
+    EXPECT_EQ(p2.inter_local, 576);
+    bool threw_bad_align = false;
+    try { (void)ink::TpShardPlan::make(cfg_nvfp4, 4, 0); } catch (const std::exception&) { threw_bad_align = true; }
+    EXPECT_TRUE(threw_bad_align);
+
     ink::TpControlLink rank0_link;
     int port = rank0_link.listen_ephemeral("127.0.0.1");
     EXPECT_TRUE(port > 0);

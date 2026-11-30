@@ -47,8 +47,8 @@ struct TpShardPlan {
             throw std::runtime_error("intermediate_size not divisible by tp_size");
         }
         int inter_loc = cfg.intermediate_size / tp_size;
-        if (tp_size > 1 && (inter_loc % 32 != 0)) {
-            throw std::runtime_error("sharded intermediate_size must be divisible by 32");
+        if (tp_size > 1 && (inter_loc % 64 != 0)) {
+            throw std::runtime_error("sharded intermediate_size must be divisible by 64 for NVFP4/MXFP8 alignment");
         }
         TpShardPlan p;
         p.tp_size = tp_size;
