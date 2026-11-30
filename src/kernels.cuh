@@ -181,7 +181,8 @@ void launch_attention(
     cudaStream_t stream,
     const uint8_t* k_cache_fp8 = nullptr, const uint8_t* v_cache_fp8 = nullptr,
     const float* k_scale_fp8 = nullptr, const float* v_scale_fp8 = nullptr,
-    const int32_t* block_table = nullptr);
+    const int32_t* block_table = nullptr,
+    const __nv_bfloat16* R = nullptr, const __nv_bfloat16* rel_proj = nullptr);
 
 // MoE router: top-K from sigmoid(x @ W.T) + bias, normalized * route_scale
 void launch_moe_router(
@@ -501,5 +502,9 @@ void launch_softcap_argmax(
 void launch_batched_argmax(
     const float* logits, int32_t* out_tokens,
     int M, int vocab_size, cudaStream_t stream);
+
+void launch_batched_argmax_val(
+    float* logits, int32_t* out_tokens, float* out_vals,
+    int M, int vocab_local, int vocab_offset, float softcap, cudaStream_t stream);
 
 } // namespace ink

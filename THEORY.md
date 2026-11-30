@@ -57,3 +57,14 @@ Measured with `bench_hw/hw_probe.cu` (`nvcc -O3 -arch=sm_121`, idle GPU, 43°C, 
 - Global KV cache: **8 effective global passes** × 2 (K,V) × 8 kv_heads × 128 head_dim × 2 B (BF16) = **32,768 B/token (32 KiB/token)**.
 - Local SWA KV cache: 40 local passes × 1,024 window × 2 × 8 × 128 × 2 B = **160 MiB per active stream** (constant!).
 - At **262,144 tokens**: `32 KiB × 262,144 = 8.0 GiB` per full-length stream → up to **9–10 full 262K streams** fit in BF16 KV under a 100 GiB cap.
+
+## 4. `sm_121a` Optimization Pass (2026-11-30, `TP=1` & `TP=2` RoCE RDMA)
+
+Measured on `spark-e068` (`10.1.1.59`) + `spark-e020` (`10.1.1.53`), `Inkling-2-Mini` (`ed40e7da`) + `DFlash 2` (`k=7`):
+
+| Optimization | Scope | Before | After | Verdict |
+|---|---|---:|---:|---|
+| **Hot-64K DFlash 2 Draft Head** (`tokenizer.json` ASCII+digits+`Ġ`+merges+specials = 65,536, plus `gather_bf16` `blockIdx.x` fix for `M >= 65536`) | `TP=1` & `TP=2` (lossless) | `draft=5.58–5.74 ms`; Canary `91.64`, Code `61.68`, Prose `42.67 tok/s` | `draft=3.56–3.76 ms` (**-35%**); Canary **`94.92`** (`101.69` graph), Code **`64.49`** (+4.6%), Prose **`43.63 tok/s`** (+2.2%) | **KEPT** (zero accept drop, -302 MB RAM) |
+| **Vocab-Parallel LM Head on `TP=2`** (`unembed_fp8`/`unembed_w_local` sharded 100,029 rows/rank, `batched_argmax_val` + 64B argmax merge, `tp_gather_logits` for `temp > 0`) | `TP=2` | `LM Head=1.98 ms`, `step_ms=45.39 ms` (`48.17` profiled) | **`LM Head=1.00 ms`** (**2.0×**), `step_ms=42.84 ms` (`45.04` profiled), Canary **`133.95 tok/s`** | **KEPT** (-230 MB/rank, exact `323`, `temp=0.0` & `0.6` verified) |
+| **In-Kernel `rel_bias` FA2 + Worklist MXFP8 Prefill** (eliminates 19.33 GB `d_rel_logits` DRAM traffic/4K chunk + uses 256t `BK=64` worklist WMMA on MXFP8) | `TP=1` & `TP=2` prefill | 4K: `2,347.3 tok/s`, 8K: `2,446.5 tok/s` (`Attn=388.9`, `MXFP8=113.1 ms`) | 4K: **`2,384.6 tok/s`**, 8K: **`2,505.0 tok/s`** (`Attn=372.7`, `MXFP8=83.4 ms`, -26.3%) | **KEPT** |
+| **Single-Pass Multi-Query `attn_res_singlepass_kernel`** (`uint4 cached[8]` register cache) | Prefill | `AttnRes+Ctrl=245.6 ms` | `288.9 ms` (+43.3 ms register spill) | **REVERTED** |
