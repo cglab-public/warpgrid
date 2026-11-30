@@ -3539,10 +3539,11 @@ void Inkling2Model::forward_batch_decode_logits(
         while (off < B) {
             int chunk = std::min(max_b, B - off);
             if (chunk == 1) {
-                impl_->forward_internal(cfg, max_batch_tokens, &h_tokens[off], 1, h_positions[off], h_slots[off], false, profile_stages, false);
+                impl_->forward_internal(cfg, max_batch_tokens, &h_tokens[off], 1, h_positions[off], h_slots[off],
+                                        false, profile_stages, false, off);
             } else {
                 impl_->forward_internal(cfg, max_batch_tokens, h_tokens + off, chunk, 0, 0, true,
-                                        profile_stages, false, 0, h_slots + off, h_positions + off);
+                                        profile_stages, false, off, h_slots + off, h_positions + off);
             }
             memcpy(h_logits.data() + (size_t)off * V, impl_->b_logits.contents, (size_t)chunk * V * sizeof(float));
             off += chunk;
