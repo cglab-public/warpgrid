@@ -279,8 +279,8 @@ public:
     cudaGraph_t verify_graphs[9] = {};
     cudaGraphExec_t verify_graph_execs[9] = {};
 
-    cudaGraph_t batch_graphs[9] = {};
-    cudaGraphExec_t batch_graph_execs[9] = {};
+    cudaGraph_t batch_graphs[kMaxSlotsCap + 1] = {};
+    cudaGraphExec_t batch_graph_execs[kMaxSlotsCap + 1] = {};
 
     cudaGraph_t batch_verify_graphs[9][9] = {};
     cudaGraphExec_t batch_verify_graph_execs[9][9] = {};

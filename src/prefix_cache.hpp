@@ -464,4 +464,15 @@ inline bool use_tensor_core_batch_decode(int batch_size) {
     return batch_size > 8;
 }
 
+inline bool can_capture_batch_decode_graph(int batch_size) {
+    return batch_size >= 1 && batch_size <= kMaxSlotsCap;
+}
+
+inline bool use_worklist_batch_decode_moe(int batch_size, int n_experts, int hidden_size, int inter_size) {
+    return use_tensor_core_batch_decode(batch_size) &&
+           n_experts <= 128 &&
+           (hidden_size % 32) == 0 &&
+           (inter_size % 32) == 0;
+}
+
 } // namespace ink
