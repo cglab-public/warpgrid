@@ -3521,10 +3521,70 @@ void Inkling2Model::forward_batch_decode_greedy(
     }
 }
 
+void Inkling2Model::forward_batch_decode_logits(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+    int B, std::vector<float>& h_logits)
+{
+    @autoreleasepool {
+        const size_t V = (size_t)cfg.unpadded_vocab_size;
+        h_logits.resize((size_t)std::max(0, B) * V);
+        if (B <= 0) return;
+        if (B == 1) {
+            impl_->forward_internal(cfg, max_batch_tokens, &h_tokens[0], 1, h_positions[0], h_slots[0], false, profile_stages, false);
+            memcpy(h_logits.data(), impl_->b_logits.contents, V * sizeof(float));
+            return;
+        }
+        int off = 0;
+        int max_b = std::max(1, std::min(8, std::min(max_slots, max_batch_tokens)));
+        while (off < B) {
+            int chunk = std::min(max_b, B - off);
+            if (chunk == 1) {
+                impl_->forward_internal(cfg, max_batch_tokens, &h_tokens[off], 1, h_positions[off], h_slots[off],
+                                        false, profile_stages, false, off);
+            } else {
+                impl_->forward_internal(cfg, max_batch_tokens, h_tokens + off, chunk, 0, 0, true,
+                                        profile_stages, false, off, h_slots + off, h_positions + off);
+            }
+            memcpy(h_logits.data() + (size_t)off * V, impl_->b_logits.contents, (size_t)chunk * V * sizeof(float));
+            off += chunk;
+        }
+    }
+}
+
 void Inkling2Model::forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) {
     @autoreleasepool {
         impl_->forward_internal(cfg, max_batch_tokens, h_tokens, T, start_pos, 0, true, profile_stages, true);
         memcpy(h_out_tokens, impl_->b_out_token.contents, (size_t)T * sizeof(int32_t));
+    }
+}
+
+static void extract_metal_verify_logits(
+    Inkling2Model::Impl* impl, const InklingConfig& cfg, int T, std::vector<float>& h_logits)
+{
+    const size_t V = (size_t)cfg.unpadded_vocab_size;
+    h_logits.resize((size_t)T * V);
+    if (T <= 8) {
+        memcpy(h_logits.data(), impl->b_logits.contents, (size_t)T * V * sizeof(float));
+        return;
+    }
+    const uint32_t D = (uint32_t)cfg.hidden_size;
+    for (int off = 0; off < T; off += 8) {
+        uint32_t chunk = (uint32_t)std::min(8, T - off);
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        impl->encode_linear_fp8(enc, impl->b_mlp_in, (size_t)off * D * 2, impl->unembed_fp8, 0,
+                                impl->unembed_sc, 0, nil, 0, impl->b_logits, 0,
+                                chunk, (uint32_t)cfg.unpadded_vocab_size, D, true);
+        [enc endEncoding];
+        impl->commit_and_wait(cb);
+        memcpy(h_logits.data() + (size_t)off * V, impl->b_logits.contents, (size_t)chunk * V * sizeof(float));
+    }
+}
+
+void Inkling2Model::forward_verify_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits) {
+    @autoreleasepool {
+        impl_->forward_internal(cfg, max_batch_tokens, h_tokens, T, start_pos, 0, true, profile_stages, true);
+        extract_metal_verify_logits(impl_.get(), cfg, T, h_logits);
     }
 }
 
@@ -3536,6 +3596,17 @@ void Inkling2Model::forward_batch_verify_greedy(
         int T = B * L;
         impl_->forward_internal(cfg, max_batch_tokens, h_tokens, T, 0, 0, true, profile_stages, true, 0, h_slots, h_positions, L);
         memcpy(h_out_tokens, impl_->b_out_token.contents, (size_t)T * sizeof(int32_t));
+    }
+}
+
+void Inkling2Model::forward_batch_verify_logits(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+    int B, int L, std::vector<float>& h_logits)
+{
+    @autoreleasepool {
+        int T = B * L;
+        impl_->forward_internal(cfg, max_batch_tokens, h_tokens, T, 0, 0, true, profile_stages, true, 0, h_slots, h_positions, L);
+        extract_metal_verify_logits(impl_.get(), cfg, T, h_logits);
     }
 }
 

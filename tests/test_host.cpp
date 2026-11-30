@@ -3,6 +3,7 @@
 #include "../src/json.hpp"
 #include "../src/prefix_cache.hpp"
 #include "../src/safetensors.hpp"
+#include "../src/sampling.hpp"
 #include "../src/telemetry.hpp"
 #include "../src/tokenizer.hpp"
 #include "../src/tp_comm.hpp"
@@ -1056,6 +1057,156 @@ static void test_high_concurrency_slot_and_snapshot_policy() {
     EXPECT_TRUE(!ink::use_worklist_batch_decode_moe(16, 128, 2304, 1000));
 }
 
+static void test_sampling_defaults_and_explicit_greedy() {
+    auto empty = json::parse(R"({"messages":[{"role":"user","content":"hi"}]})");
+    auto def_p = ink::parse_sampling_params(empty);
+    EXPECT_TRUE(std::abs(def_p.temperature - 0.6f) < 1e-6f);
+    EXPECT_TRUE(std::abs(def_p.top_p - 0.95f) < 1e-6f);
+    EXPECT_EQ(def_p.seed, (uint32_t)42);
+
+    auto explicit_zero_int = json::parse(R"({"temperature":0})");
+    auto z_int = ink::parse_sampling_params(explicit_zero_int);
+    EXPECT_TRUE(z_int.temperature == 0.0f);
+    EXPECT_TRUE(std::abs(z_int.top_p - 0.95f) < 1e-6f);
+
+    auto explicit_zero_flt = json::parse(R"({"temperature":0.0,"top_p":1.0,"seed":7})");
+    auto z_flt = ink::parse_sampling_params(explicit_zero_flt);
+    EXPECT_TRUE(z_flt.temperature == 0.0f);
+    EXPECT_TRUE(std::abs(z_flt.top_p - 1.0f) < 1e-6f);
+    EXPECT_EQ(z_flt.seed, (uint32_t)7);
+
+    auto explicit_nulls = json::parse(R"({"temperature":null,"top_p":null,"seed":null})");
+    auto n_p = ink::parse_sampling_params(explicit_nulls);
+    EXPECT_TRUE(std::abs(n_p.temperature - 0.6f) < 1e-6f);
+    EXPECT_TRUE(std::abs(n_p.top_p - 0.95f) < 1e-6f);
+    EXPECT_EQ(n_p.seed, (uint32_t)42);
+
+    auto custom = json::parse(R"({"temperature":0.8,"top_p":0.9,"seed":12345})");
+    auto c_p = ink::parse_sampling_params(custom);
+    EXPECT_TRUE(std::abs(c_p.temperature - 0.8f) < 1e-6f);
+    EXPECT_TRUE(std::abs(c_p.top_p - 0.9f) < 1e-6f);
+    EXPECT_EQ(c_p.seed, (uint32_t)12345);
+
+    auto server_ov = ink::parse_sampling_params(empty, 0.3f, 0.85f);
+    EXPECT_TRUE(std::abs(server_ov.temperature - 0.3f) < 1e-6f);
+    EXPECT_TRUE(std::abs(server_ov.top_p - 0.85f) < 1e-6f);
+
+    auto greedy_over_server = ink::parse_sampling_params(explicit_zero_int, 0.6f, 0.95f);
+    EXPECT_TRUE(greedy_over_server.temperature == 0.0f);
+    EXPECT_TRUE(std::abs(greedy_over_server.top_p - 0.95f) < 1e-6f);
+}
+
+static void test_dflash2_speculative_temperature_gate() {
+    EXPECT_TRUE(ink::can_use_speculative_slot(true, 5, 0, 4, false, 0.0f));
+    EXPECT_TRUE(ink::can_use_speculative_slot(true, 5, 0, 4, false, 0.6f));
+    EXPECT_TRUE(ink::can_use_speculative_slot(true, 5, 3, 4, false, 1.2f));
+    EXPECT_TRUE(!ink::can_use_speculative_slot(false, 5, 0, 4, false, 0.6f));
+    EXPECT_TRUE(!ink::can_use_speculative_slot(true, 0, 0, 4, false, 0.6f));
+    EXPECT_TRUE(!ink::can_use_speculative_slot(true, 5, 4, 4, false, 0.6f));
+    EXPECT_TRUE(!ink::can_use_speculative_slot(true, 5, -1, 4, false, 0.6f));
+    EXPECT_TRUE(!ink::can_use_speculative_slot(true, 5, 0, 4, true, 0.6f));
+}
+
+static void test_speculative_rejection_sampling_exact_distribution() {
+    const std::vector<float> row_logits = {2.4f, 1.9f, 1.2f, -3.5f, -8.0f};
+    const int V = (int)row_logits.size();
+    const float temp = 0.6f;
+    const float top_p = 0.95f;
+    const float softcap = 30.0f;
+
+    auto target_dist = ink::build_filtered_distribution(row_logits.data(), V, temp, top_p, softcap);
+    EXPECT_TRUE(!target_dist.empty());
+    std::vector<double> expected_p(V, 0.0);
+    double sum_p = 0.0;
+    for (const auto& kv : target_dist) {
+        expected_p[kv.second] = kv.first;
+        sum_p += kv.first;
+    }
+    EXPECT_TRUE(std::abs(sum_p - 1.0) < 1e-9);
+    EXPECT_TRUE(expected_p[4] == 0.0);
+
+    const int N = 100000;
+    for (int32_t draft_tok : {0, 2, 4}) {
+        std::mt19937 rng(1000 + (uint32_t)draft_tok);
+        std::vector<int> counts(V, 0);
+        int accept_count = 0;
+        std::vector<float> seq_logits(2 * V, 0.0f);
+        std::memcpy(seq_logits.data(), row_logits.data(), (size_t)V * sizeof(float));
+        std::memcpy(seq_logits.data() + V, row_logits.data(), (size_t)V * sizeof(float));
+        int32_t drafts[1] = {draft_tok};
+        for (int i = 0; i < N; ++i) {
+            auto res = ink::speculative_verify_sequence(
+                seq_logits.data(), 1, V, drafts, temp, top_p, rng, softcap);
+            int32_t emitted_0 = (res.accepted == 1) ? draft_tok : res.next_token;
+            if (res.accepted == 1) ++accept_count;
+            EXPECT_TRUE(emitted_0 >= 0 && emitted_0 < V);
+            counts[emitted_0]++;
+        }
+        double emp_accept = (double)accept_count / (double)N;
+        EXPECT_TRUE(std::abs(emp_accept - expected_p[draft_tok]) < 0.008);
+        for (int t = 0; t < V; ++t) {
+            double emp = (double)counts[t] / (double)N;
+            EXPECT_TRUE(std::abs(emp - expected_p[t]) < 0.008);
+        }
+        EXPECT_EQ(counts[4], 0);
+    }
+
+    const std::vector<std::pair<double, int32_t>> p_dist = {{0.5, 1}, {0.3, 2}, {0.2, 0}};
+    const std::vector<std::pair<double, int32_t>> q_dist = {{0.5, 0}, {0.3, 1}, {0.2, 2}};
+    std::mt19937 rng_q(777);
+    int q_counts[3] = {0, 0, 0};
+    for (int i = 0; i < N; ++i) {
+        int32_t x = ink::sample_from_distribution(q_dist, rng_q);
+        int32_t out_tok = -1;
+        bool acc = ink::speculative_accept_or_resample(p_dist, x, &q_dist, rng_q, out_tok);
+        int32_t emitted = acc ? x : out_tok;
+        EXPECT_TRUE(emitted >= 0 && emitted < 3);
+        q_counts[emitted]++;
+    }
+    EXPECT_TRUE(std::abs((double)q_counts[0] / N - 0.2) < 0.008);
+    EXPECT_TRUE(std::abs((double)q_counts[1] / N - 0.5) < 0.008);
+    EXPECT_TRUE(std::abs((double)q_counts[2] / N - 0.3) < 0.008);
+
+    std::vector<float> degen_logits(3 * V, -20.0f);
+    degen_logits[0 * V + 1] = 20.0f;
+    degen_logits[1 * V + 2] = 20.0f;
+    std::memcpy(degen_logits.data() + 2 * V, row_logits.data(), (size_t)V * sizeof(float));
+    int32_t degen_drafts[2] = {1, 2};
+    std::mt19937 rng_bonus(2026);
+    std::vector<int> bonus_counts(V, 0);
+    const int NB = 40000;
+    for (int i = 0; i < NB; ++i) {
+        auto res = ink::speculative_verify_sequence(
+            degen_logits.data(), 2, V, degen_drafts, temp, top_p, rng_bonus, softcap);
+        EXPECT_EQ(res.accepted, 2);
+        EXPECT_TRUE(res.next_token >= 0 && res.next_token < V);
+        bonus_counts[res.next_token]++;
+    }
+    for (int t = 0; t < V; ++t) {
+        double emp = (double)bonus_counts[t] / (double)NB;
+        EXPECT_TRUE(std::abs(emp - expected_p[t]) < 0.01);
+    }
+
+    std::mt19937 rng_g(42);
+    int32_t greedy_drafts[2] = {1, 0};
+    auto g_res = ink::speculative_verify_sequence(
+        degen_logits.data(), 2, V, greedy_drafts, 0.0f, 0.95f, rng_g, softcap);
+    EXPECT_EQ(g_res.accepted, 1);
+    EXPECT_EQ(g_res.next_token, 2);
+
+    std::mt19937 rng_prog(42);
+    std::vector<float> flat_logits = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    int32_t first_draw = ink::sample_token(flat_logits, 1.0f, 1.0f, rng_prog);
+    bool saw_different = false;
+    for (int i = 0; i < 32; ++i) {
+        if (ink::sample_token(flat_logits, 1.0f, 1.0f, rng_prog) != first_draw) {
+            saw_different = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(saw_different);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -1077,6 +1228,9 @@ int main() {
     run_test("test_tp_sharding_and_tcp_bootstrap", test_tp_sharding_and_tcp_bootstrap);
     run_test("test_multimodal_partial_prefix_cache", test_multimodal_partial_prefix_cache);
     run_test("test_high_concurrency_slot_and_snapshot_policy", test_high_concurrency_slot_and_snapshot_policy);
+    run_test("test_sampling_defaults_and_explicit_greedy", test_sampling_defaults_and_explicit_greedy);
+    run_test("test_dflash2_speculative_temperature_gate", test_dflash2_speculative_temperature_gate);
+    run_test("test_speculative_rejection_sampling_exact_distribution", test_speculative_rejection_sampling_exact_distribution);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
