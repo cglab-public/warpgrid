@@ -29,6 +29,9 @@ int main(int argc, char** argv) {
     std::string otlp_endpoint;
     std::string api_key;
     int moe_group_thresh = 64;
+    int tp_size = 1;
+    int tp_rank = 0;
+    std::string tp_master = "127.0.0.1:29500";
     std::string bench_prompt = "What is 17 * 19? Reply with just the number.";
 
     for (int i = 1; i < argc; ++i) {
@@ -57,6 +60,9 @@ int main(int argc, char** argv) {
             api_key = argv[++i];
         }
         else if (a == "--moe-group-thresh" && i + 1 < argc) moe_group_thresh = std::stoi(argv[++i]);
+        else if (a == "--tp-size" && i + 1 < argc) tp_size = std::stoi(argv[++i]);
+        else if (a == "--tp-rank" && i + 1 < argc) tp_rank = std::stoi(argv[++i]);
+        else if (a == "--tp-master" && i + 1 < argc) tp_master = argv[++i];
         else if (a == "--prompt" && i + 1 < argc) bench_prompt = argv[++i];
         else if (a == "--no-gemv") no_gemv = true;
         else if (a == "--no-graph") no_graph = true;
@@ -84,7 +90,20 @@ int main(int argc, char** argv) {
         model.draft_vocab_file = draft_vocab_file;
         model.dflash2_dir = dflash2_dir;
         model.moe_group_thresh = moe_group_thresh;
+        model.tp_size = tp_size;
+        model.tp_rank = tp_rank;
+        model.tp_master = tp_master;
+#ifdef WARPGRID_METAL
+        if (tp_size > 1) {
+            throw std::runtime_error("--tp-size > 1 is only supported on the CUDA backend");
+        }
+#endif
         model.load(model_dir, max_seq, max_chunk, max_slots);
+
+        if (tp_size > 1 && tp_rank > 0) {
+            model.run_tp_worker_loop();
+            return 0;
+        }
 
         if (!dump_imatrix_path.empty()) {
 #ifdef WARPGRID_METAL
@@ -130,6 +149,7 @@ int main(int argc, char** argv) {
             double s = std::chrono::duration<double>(t1 - t0).count();
             printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
                    bench_prefill, model.max_batch_tokens, s, bench_prefill / s);
+            model.shutdown_tp_workers();
             return 0;
         }
 
@@ -241,11 +261,13 @@ int main(int argc, char** argv) {
                        (dec_s * 1000.0) / spec_steps,
                        total_draft_ms / spec_steps, total_verify_ms / spec_steps);
             }
+            model.shutdown_tp_workers();
             return 0;
         }
 
         ink::OpenAIServer server(model, tok, served_name, port, otlp_endpoint, api_key);
         server.run();
+        model.shutdown_tp_workers();
     } catch (const std::exception& e) {
         fprintf(stderr, "FATAL: %s\n", e.what());
         return 1;

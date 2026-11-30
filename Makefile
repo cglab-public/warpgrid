@@ -1,6 +1,6 @@
 UNAME_S := $(shell uname -s)
 TARGET := warpgrid
-COMMON_HDRS := src/auth.hpp src/config.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/telemetry.hpp src/model.hpp src/tokenizer.hpp src/server.hpp
+COMMON_HDRS := src/auth.hpp src/config.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/telemetry.hpp src/model.hpp src/tokenizer.hpp src/server.hpp src/tp_comm.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++
@@ -9,6 +9,8 @@ OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
 LDFLAGS := -framework Metal -framework MetalPerformanceShaders -framework Foundation -lpthread
 
 HAS_METAL_CLI := $(shell xcrun -sdk macosx metal --version >/dev/null 2>&1 && echo 1 || echo 0)
+HAS_METAL4 := $(shell echo '' | xcrun -sdk macosx metal -x metal -std=metal4.0 -fsyntax-only - >/dev/null 2>&1 && echo 1 || echo 0)
+METAL_STD := $(if $(filter 1,$(HAS_METAL4)),metal4.0,metal3.1)
 
 all: $(TARGET)
 
@@ -18,7 +20,7 @@ OBJCXXFLAGS += -DWARPGRID_METAL_PRECOMPILED
 METAL_EMBED_HDR := src/metal/kernels_metallib_embed.hpp
 
 src/metal/kernels.air: src/metal/kernels.metal
-	xcrun -sdk macosx metal -std=metal3.1 -O2 -fno-fast-math -c src/metal/kernels.metal -o src/metal/kernels.air
+	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/metal/kernels.metal -o src/metal/kernels.air
 
 src/metal/kernels.metallib: src/metal/kernels.air
 	xcrun -sdk macosx metallib src/metal/kernels.air -o src/metal/kernels.metallib
@@ -41,7 +43,7 @@ src/metal/model_metal.o: src/metal/model_metal.mm src/metal/model_metal.hpp $(ME
 $(TARGET): src/main.o src/metal/model_metal.o
 	$(CXX) src/main.o src/metal/model_metal.o -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/telemetry.hpp src/tokenizer.hpp
+tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
 tests/test_metal_kernels: tests/test_metal_kernels.mm $(METAL_EMBED_HDR)
@@ -60,7 +62,7 @@ ARCH ?= sm_121a
 ARCH_NUM := $(patsubst sm_%,%,$(ARCH))
 GENCODE := -gencode arch=compute_$(ARCH_NUM),code=sm_$(ARCH_NUM)
 CXXFLAGS := -O3 -std=c++20 -Xcompiler -pthread -Xcompiler -Wall -Xcompiler -Wno-unused-function -lineinfo
-LDFLAGS := -lcublas -lcublasLt -lpthread
+LDFLAGS := -lcublas -lcublasLt -lpthread -ldl
 
 SRCS := src/main.cpp src/model.cu src/kernels.cu src/dspark.cu
 
@@ -69,7 +71,7 @@ all: $(TARGET)
 $(TARGET): $(SRCS) $(COMMON_HDRS) src/kernels.cuh src/dspark.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/telemetry.hpp src/tokenizer.hpp
+tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp
 	g++ -O3 -std=c++20 -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 
 tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/dspark.cu src/kernels.cu src/dspark.hpp src/kernels.cuh $(COMMON_HDRS)
