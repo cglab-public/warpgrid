@@ -97,6 +97,7 @@ __global__ void vision_layernorm_kernel(
     }
     __syncthreads();
     float mean = sm[0];
+    __syncthreads();
 
     float var = 0.0f;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {

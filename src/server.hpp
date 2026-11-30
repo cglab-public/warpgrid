@@ -419,7 +419,14 @@ class OpenAIServer {
                         r->pos = 0;
                     }
                     if (!r->images.empty()) {
-                        model_.prepare_slot_vision(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
+                        try {
+                            model_.prepare_slot_vision(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
+                        } catch (const std::exception& e) {
+                            r->mark_done(e.what());
+                            release_slot(r->slot_id, false);
+                            active.erase(active.begin() + (ptrdiff_t)idx);
+                            continue;
+                        }
                     } else {
                         model_.clear_slot_vision(r->slot_id);
                     }
@@ -802,6 +809,19 @@ class OpenAIServer {
         for (const auto& img : st->images) img_counts.push_back(img.num_tokens());
         std::string prompt = Tokenizer::render_chat(req, img_counts.empty() ? nullptr : &img_counts);
         st->prompt_ids = tok_.encode(prompt);
+        if (!st->images.empty()) {
+            int expected_img_toks = 0;
+            for (int c : img_counts) expected_img_toks += c;
+            int actual_img_toks = 0;
+            for (int32_t id : st->prompt_ids) {
+                if (id == tok_.image_token_id) actual_img_toks++;
+            }
+            if (actual_img_toks != expected_img_toks) {
+                metrics_.on_request_error();
+                send_json(fd, 400, "{\"error\":\"image placeholder token count mismatch\"}");
+                return;
+            }
+        }
         int prompt_len = (int)st->prompt_ids.size();
 
         int clamped_max_tokens = clamp_max_tokens(prompt_len, st->max_tokens, model_.max_seq_len);
