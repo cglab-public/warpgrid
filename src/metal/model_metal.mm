@@ -747,10 +747,11 @@ struct Inkling2Model::Impl {
     void forward_internal(const InklingConfig& cfg, int max_batch_tokens,
                           const int32_t* h_tokens, int T, int start_pos, int slot_id, bool do_argmax,
                           bool profile_stages, bool save_conv_snaps, int aux_tok_offset = 0,
-                          const int32_t* batch_slots = nullptr, const int32_t* batch_positions = nullptr)
+                          const int32_t* batch_slots = nullptr, const int32_t* batch_positions = nullptr,
+                          int batch_L = 1)
     {
         bool batched_seq = (batch_slots != nullptr && batch_positions != nullptr);
-        if (T <= 0 || T > max_batch_tokens) {
+        if (T <= 0 || T > max_batch_tokens || (batched_seq && (batch_L <= 0 || (T % batch_L) != 0))) {
             throw std::runtime_error("Invalid T for Metal forward_internal");
         }
         memcpy(b_tokens.contents, h_tokens, (size_t)T * sizeof(int32_t));
@@ -894,9 +895,12 @@ struct Inkling2Model::Impl {
             }
             flush_stage(prof_attn_res_ctrl_ms);
 
-            if (T <= 8 || !lw.w_qrgs) {
-                encode_linear_fp8(enc, b_attn_in, q_in_off, lw.w_qrgs_fp8, 0, lw.w_qrgs_sc, 0,
-                                  b_qrgs, 0, nil, 0, (uint32_t)T, qrgs_dim, D, false);
+            if (T <= 8 || save_conv_snaps || !lw.w_qrgs) {
+                for (int off = 0; off < T; off += 8) {
+                    uint32_t ch = (uint32_t)std::min(8, T - off);
+                    encode_linear_fp8(enc, b_attn_in, q_in_off + (size_t)off * D * 2, lw.w_qrgs_fp8, 0, lw.w_qrgs_sc, 0,
+                                      b_qrgs, (size_t)off * qrgs_dim * 2, nil, 0, ch, qrgs_dim, D, false);
+                }
             } else {
                 encode_linear_bf16(enc, b_attn_in, q_in_off, lw.w_qrgs, 0, b_qrgs, 0, nil, 0, (uint32_t)T, qrgs_dim, D, false);
             }
@@ -914,9 +918,12 @@ struct Inkling2Model::Impl {
             }
 
             if (k_in_off == v_in_off) {
-                if (T <= 8 || !lw.w_kv) {
-                    encode_linear_fp8(enc, b_attn_in, k_in_off, lw.w_kv_fp8, 0, lw.w_kv_sc, 0,
-                                      b_kv_out, 0, nil, 0, (uint32_t)T, 2u * kv_dim, D, false);
+                if (T <= 8 || save_conv_snaps || !lw.w_kv) {
+                    for (int off = 0; off < T; off += 8) {
+                        uint32_t ch = (uint32_t)std::min(8, T - off);
+                        encode_linear_fp8(enc, b_attn_in, k_in_off + (size_t)off * D * 2, lw.w_kv_fp8, 0, lw.w_kv_sc, 0,
+                                          b_kv_out, (size_t)off * 2u * kv_dim * 2, nil, 0, ch, 2u * kv_dim, D, false);
+                    }
                 } else {
                     encode_linear_bf16(enc, b_attn_in, k_in_off, lw.w_kv, 0, b_kv_out, 0, nil, 0, (uint32_t)T, 2u * kv_dim, D, false);
                 }
@@ -929,11 +936,14 @@ struct Inkling2Model::Impl {
                 [enc dispatchThreads:MTLSizeMake(2u * kv_dim, (uint32_t)T, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
-                if (T <= 8 || !lw.w_kv) {
-                    encode_linear_fp8(enc, b_attn_in, k_in_off, lw.w_kv_fp8, 0, lw.w_kv_sc, 0,
-                                      b_K, 0, nil, 0, (uint32_t)T, kv_dim, D, false);
-                    encode_linear_fp8(enc, b_attn_in, v_in_off, lw.w_kv_fp8, (size_t)kv_dim * D, lw.w_kv_sc, (size_t)kv_dim * sizeof(float),
-                                      b_V, 0, nil, 0, (uint32_t)T, kv_dim, D, false);
+                if (T <= 8 || save_conv_snaps || !lw.w_kv) {
+                    for (int off = 0; off < T; off += 8) {
+                        uint32_t ch = (uint32_t)std::min(8, T - off);
+                        encode_linear_fp8(enc, b_attn_in, k_in_off + (size_t)off * D * 2, lw.w_kv_fp8, 0, lw.w_kv_sc, 0,
+                                          b_K, (size_t)off * kv_dim * 2, nil, 0, ch, kv_dim, D, false);
+                        encode_linear_fp8(enc, b_attn_in, v_in_off + (size_t)off * D * 2, lw.w_kv_fp8, (size_t)kv_dim * D, lw.w_kv_sc, (size_t)kv_dim * sizeof(float),
+                                          b_V, (size_t)off * kv_dim * 2, nil, 0, ch, kv_dim, D, false);
+                    }
                 } else {
                     encode_linear_bf16(enc, b_attn_in, k_in_off, lw.w_kv, 0, b_K, 0, nil, 0, (uint32_t)T, kv_dim, D, false);
                     encode_linear_bf16(enc, b_attn_in, v_in_off, lw.w_kv, (size_t)kv_dim * D * 2, b_V, 0, nil, 0, (uint32_t)T, kv_dim, D, false);
@@ -942,8 +952,8 @@ struct Inkling2Model::Impl {
             flush_stage(prof_dense_proj_ms);
 
             uint32_t snap_flag = save_conv_snaps ? 1u : 0u;
-            int n_seq = batched_seq ? T : 1;
-            int t_seq = batched_seq ? 1 : T;
+            int n_seq = batched_seq ? (T / batch_L) : 1;
+            int t_seq = batched_seq ? batch_L : T;
             uint32_t dyn_dim = (uint32_t)cfg.num_key_value_heads * 4u;
 
             if (!lw.is_local) {
@@ -953,8 +963,8 @@ struct Inkling2Model::Impl {
                 int s_id = batched_seq ? batch_slots[b] : slot_id;
                 size_t k_cs_off = (size_t)s_id * 3 * kv_dim * 2;
                 size_t k_snap_off = (size_t)s_id * 8 * 3 * kv_dim * 2;
-                size_t tok_kv_off = (size_t)b * kv_dim * 2;
-                size_t tok_dyn_off = (size_t)b * dyn_dim * 2;
+                size_t tok_kv_off = (size_t)b * (size_t)t_seq * kv_dim * 2;
+                size_t tok_dyn_off = (size_t)b * (size_t)t_seq * dyn_dim * 2;
                 if (lw.is_local) {
                     SconvStaticParams sp{(uint32_t)t_seq, kv_dim, snap_flag};
                     if (t_seq >= 16 && !save_conv_snaps) {
@@ -1038,8 +1048,8 @@ struct Inkling2Model::Impl {
                     int s_id = batched_seq ? batch_slots[b] : slot_id;
                     size_t k_cs_off = (size_t)s_id * 3 * kv_dim * 2;
                     size_t k_snap_off = (size_t)s_id * 8 * 3 * kv_dim * 2;
-                    size_t tok_kv_off = (size_t)b * kv_dim * 2;
-                    size_t tok_dyn_off = (size_t)b * dyn_dim * 2;
+                    size_t tok_kv_off = (size_t)b * (size_t)t_seq * kv_dim * 2;
+                    size_t tok_dyn_off = (size_t)b * (size_t)t_seq * dyn_dim * 2;
                     SconvDynamicParams dp{(uint32_t)t_seq, (uint32_t)cfg.num_key_value_heads, (uint32_t)cfg.head_dim, snap_flag};
                     if (t_seq >= 16 && !save_conv_snaps) {
                         [enc setComputePipelineState:pso_sconv_dynamic_prefill];
@@ -1075,9 +1085,9 @@ struct Inkling2Model::Impl {
                 int s_id = batched_seq ? batch_slots[b] : slot_id;
                 int pos_b = batched_seq ? batch_positions[b] : start_pos;
                 size_t kv_slot_off = (size_t)s_id * (size_t)vc.cap * kv_dim * (vc.is_local ? 2 : 1);
-                size_t tok_q_off = (size_t)b * q_dim * 2;
-                size_t tok_r_off = (size_t)b * r_dim * 2;
-                size_t tok_kv_off = (size_t)b * kv_dim * 2;
+                size_t tok_q_off = (size_t)b * (size_t)t_seq * q_dim * 2;
+                size_t tok_r_off = (size_t)b * (size_t)t_seq * r_dim * 2;
+                size_t tok_kv_off = (size_t)b * (size_t)t_seq * kv_dim * 2;
 
                 AttnPrepQRParams qrp{
                     (uint32_t)pos_b, (uint32_t)t_seq, lw.is_local ? 1u : 0u,
@@ -1149,9 +1159,9 @@ struct Inkling2Model::Impl {
                 int s_id = batched_seq ? batch_slots[b] : slot_id;
                 int pos_b = batched_seq ? batch_positions[b] : start_pos;
                 size_t kv_slot_off = (size_t)s_id * (size_t)vc.cap * kv_dim * (vc.is_local ? 2 : 1);
-                size_t tok_q_off = (size_t)b * q_dim * 2;
-                size_t tok_rel_off = (size_t)b * (size_t)cfg.num_attention_heads * (size_t)cfg.rel_extent * 2;
-                size_t tok_sink_off = (size_t)b * (size_t)cfg.num_attention_heads * 2;
+                size_t tok_q_off = (size_t)b * (size_t)t_seq * q_dim * 2;
+                size_t tok_rel_off = (size_t)b * (size_t)t_seq * (size_t)cfg.num_attention_heads * (size_t)cfg.rel_extent * 2;
+                size_t tok_sink_off = (size_t)b * (size_t)t_seq * (size_t)cfg.num_attention_heads * 2;
 
                 if (vc.is_local) {
                     AttnParams ap{
@@ -1292,8 +1302,12 @@ struct Inkling2Model::Impl {
             }
             flush_stage(prof_attn_sconv_ms);
 
-            if (T <= 8 || !lw.wo) {
-                encode_linear_fp8(enc, b_attn_raw, 0, lw.wo_fp8, 0, lw.wo_sc, 0, b_attn_proj, 0, nil, 0, (uint32_t)T, D, q_dim, false);
+            if (T <= 8 || save_conv_snaps || !lw.wo) {
+                for (int off = 0; off < T; off += 8) {
+                    uint32_t ch = (uint32_t)std::min(8, T - off);
+                    encode_linear_fp8(enc, b_attn_raw, (size_t)off * q_dim * 2, lw.wo_fp8, 0, lw.wo_sc, 0,
+                                      b_attn_proj, (size_t)off * D * 2, nil, 0, ch, D, q_dim, false);
+                }
             } else {
                 encode_linear_bf16(enc, b_attn_raw, 0, lw.wo, 0, b_attn_proj, 0, nil, 0, (uint32_t)T, D, q_dim, false);
             }
@@ -1303,7 +1317,7 @@ struct Inkling2Model::Impl {
                 int s_id = batched_seq ? batch_slots[b] : slot_id;
                 size_t d_cs_off = (size_t)s_id * 3 * D * 2;
                 size_t d_snap_off = (size_t)s_id * 8 * 3 * D * 2;
-                size_t tok_d_off = (size_t)b * D * 2;
+                size_t tok_d_off = (size_t)b * (size_t)t_seq * D * 2;
                 SconvStaticParams sp{(uint32_t)t_seq, D, snap_flag};
                 if (t_seq >= 16 && !save_conv_snaps) {
                     [enc setComputePipelineState:pso_sconv_static_prefill];
@@ -1537,7 +1551,7 @@ struct Inkling2Model::Impl {
                     [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, mp.T, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     flush_stage(prof_moe_nvfp4_ms);
-                } else if (lw.is_mxfp8 && T >= 16) {
+                } else if (lw.is_mxfp8 && T >= 32) {
                     MoeGroupParams gp{(uint32_t)(T * cfg.num_experts_per_tok), (uint32_t)cfg.n_routed_experts};
                     [enc setComputePipelineState:pso_moe_group];
                     [enc setBuffer:b_topk_ids offset:0 atIndex:0];
@@ -1679,7 +1693,7 @@ struct Inkling2Model::Impl {
                     [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, mp.T, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     flush_stage(prof_moe_mxfp8_ms);
-                } else if (T >= 16) {
+                } else if (T >= 32) {
                     MoeGroupParams gp{(uint32_t)(T * cfg.num_experts_per_tok), (uint32_t)cfg.n_routed_experts};
                     [enc setComputePipelineState:pso_moe_group];
                     [enc setBuffer:b_topk_ids offset:0 atIndex:0];
@@ -1866,7 +1880,7 @@ struct Inkling2Model::Impl {
                 int s_id = batched_seq ? batch_slots[b] : slot_id;
                 size_t d_cs_off = (size_t)s_id * 3 * D * 2;
                 size_t d_snap_off = (size_t)s_id * 8 * 3 * D * 2;
-                size_t tok_d_off = (size_t)b * D * 2;
+                size_t tok_d_off = (size_t)b * (size_t)t_seq * D * 2;
                 SconvStaticParams sp{(uint32_t)t_seq, D, snap_flag};
                 if (t_seq >= 16 && !save_conv_snaps) {
                     [enc setComputePipelineState:pso_sconv_static_prefill];
@@ -1933,14 +1947,17 @@ struct Inkling2Model::Impl {
         flush_stage(prof_attn_res_ctrl_ms);
 
         if (save_conv_snaps || batched_seq) {
-            encode_linear_fp8(enc, b_mlp_in, 0, unembed_fp8, 0, unembed_sc, 0, nil, 0, b_logits, 0,
-                              (uint32_t)T, (uint32_t)cfg.unpadded_vocab_size, D, true);
-            BatchArgParams bap{(uint32_t)T, (uint32_t)cfg.unpadded_vocab_size};
-            [enc setComputePipelineState:pso_batched_argmax];
-            [enc setBuffer:b_logits offset:0 atIndex:0];
-            [enc setBuffer:b_out_token offset:0 atIndex:1];
-            [enc setBytes:&bap length:sizeof(bap) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            for (int off = 0; off < T; off += 8) {
+                uint32_t chunk = (uint32_t)std::min(8, T - off);
+                encode_linear_fp8(enc, b_mlp_in, (size_t)off * D * 2, unembed_fp8, 0, unembed_sc, 0, nil, 0, b_logits, 0,
+                                  chunk, (uint32_t)cfg.unpadded_vocab_size, D, true);
+                BatchArgParams bap{chunk, (uint32_t)cfg.unpadded_vocab_size};
+                [enc setComputePipelineState:pso_batched_argmax];
+                [enc setBuffer:b_logits offset:0 atIndex:0];
+                [enc setBuffer:b_out_token offset:(size_t)off * sizeof(int32_t) atIndex:1];
+                [enc setBytes:&bap length:sizeof(bap) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
         } else {
             size_t last_tok_off = (size_t)(T - 1) * D * 2;
             encode_linear_fp8(enc, b_mlp_in, last_tok_off, unembed_fp8, 0, unembed_sc, 0, nil, 0, b_logits, 0,
@@ -3120,7 +3137,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             vc.attn_conv_state = impl_->alloc_shared((size_t)max_slots * 3 * D * 2);
             vc.mlp_conv_state = impl_->alloc_shared((size_t)max_slots * 3 * D * 2);
 
-            int n_ds = std::min(2, max_slots);
+            int n_ds = std::min(4, max_slots);
             vc.k_conv_snap = impl_->alloc_shared((size_t)n_ds * 8 * 3 * kv_dim * 2);
             vc.v_conv_snap = impl_->alloc_shared((size_t)n_ds * 8 * 3 * kv_dim * 2);
             vc.attn_conv_snap = impl_->alloc_shared((size_t)n_ds * 8 * 3 * D * 2);
@@ -3183,9 +3200,9 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->b_moe_tile_count = impl_->alloc_shared(sizeof(uint32_t));
         impl_->b_moe_w2_out = impl_->alloc_shared((size_t)T * cfg.num_experts_per_tok * D * 2);
         impl_->b_logits = impl_->alloc_shared((size_t)8 * cfg.vocab_size * sizeof(float));
-        impl_->b_out_token = impl_->alloc_shared(16 * sizeof(int32_t));
+        impl_->b_out_token = impl_->alloc_shared(64 * sizeof(int32_t));
         impl_->b_aux_states = impl_->alloc_shared((size_t)4 * T * D * 2);
-        int n_ds_slots = std::min(2, max_slots);
+        int n_ds_slots = std::min(4, max_slots);
         impl_->b_last_aux = impl_->alloc_shared((size_t)n_ds_slots * 4 * D * 2);
 
         {
@@ -3377,10 +3394,9 @@ void Inkling2Model::forward_batch_verify_greedy(
     int B, int L, int32_t* h_out_tokens)
 {
     @autoreleasepool {
-        for (int b = 0; b < B; ++b) {
-            impl_->forward_internal(cfg, max_batch_tokens, h_tokens + b * L, L, h_positions[b], h_slots[b], true, profile_stages, true, b * L);
-            memcpy(h_out_tokens + b * L, impl_->b_out_token.contents, (size_t)L * sizeof(int32_t));
-        }
+        int T = B * L;
+        impl_->forward_internal(cfg, max_batch_tokens, h_tokens, T, 0, 0, true, profile_stages, true, 0, h_slots, h_positions, L);
+        memcpy(h_out_tokens, impl_->b_out_token.contents, (size_t)T * sizeof(int32_t));
     }
 }
 

@@ -598,6 +598,27 @@ static void test_dflash2_snapshot_resume_gate() {
     EXPECT_TRUE(!ink::can_resume_dflash2_from_snapshot(true, 0, 1, 6, 2, 2176, valid, pos));
 }
 
+static void test_batched_dflash2_policy() {
+    EXPECT_TRUE(ink::can_run_batched_speculative(1, 4, 6));
+    EXPECT_TRUE(ink::can_run_batched_speculative(2, 4, 6));
+    EXPECT_TRUE(ink::can_run_batched_speculative(4, 4, 6));
+    EXPECT_TRUE(!ink::can_run_batched_speculative(5, 4, 6));
+    EXPECT_TRUE(!ink::can_run_batched_speculative(0, 4, 6));
+    EXPECT_TRUE(!ink::can_run_batched_speculative(2, 4, 0));
+
+    EXPECT_EQ(ink::select_batch_verify_k(true, 1, 7, 100), 7);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 2, 7, 100), 3);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 3, 7, 100), 3);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 4, 7, 100), 2);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 4, 7, 1), 1);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 3, 7, 100, 8), 1);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 4, 7, 100, 8), 1);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 4, 7, 100, 7), 0);
+    EXPECT_EQ(ink::select_batch_verify_k(false, 2, 6, 100), 3);
+    EXPECT_EQ(ink::select_batch_verify_k(false, 4, 6, 100), 3);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 2, 0, 100), 0);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -612,6 +633,7 @@ int main() {
     run_test("test_sse_keepalive_and_disconnect", test_sse_keepalive_and_disconnect);
     run_test("test_inplace_slot_prefix_match", test_inplace_slot_prefix_match);
     run_test("test_dflash2_snapshot_resume_gate", test_dflash2_snapshot_resume_gate);
+    run_test("test_batched_dflash2_policy", test_batched_dflash2_policy);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

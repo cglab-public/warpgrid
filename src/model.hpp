@@ -240,8 +240,8 @@ public:
     cudaGraph_t batch_graphs[9] = {};
     cudaGraphExec_t batch_graph_execs[9] = {};
 
-    cudaGraph_t batch_verify_graphs[9][6] = {};
-    cudaGraphExec_t batch_verify_graph_execs[9][6] = {};
+    cudaGraph_t batch_verify_graphs[9][9] = {};
+    cudaGraphExec_t batch_verify_graph_execs[9][9] = {};
 
     // Per-stage accumulated GPU ms (for profiling with graphs off)
     double prof_attn_res_ctrl_ms = 0.0;
