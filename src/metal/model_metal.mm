@@ -3257,7 +3257,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->b_mlp_in = impl_->alloc_shared((size_t)T * D * 2);
         impl_->b_pair = impl_->alloc_shared((size_t)T * 2 * D * 2);
         impl_->b_ctrl_h = impl_->alloc_shared((size_t)T * cfg.loop_gate_rank * 2);
-        impl_->b_ctrl_tmp = impl_->alloc_shared((size_t)std::max(8, max_chunk) * D * sizeof(float));
+        impl_->b_ctrl_tmp = impl_->alloc_shared((size_t)std::max(8, T) * D * sizeof(float));
         impl_->b_qrgs = impl_->alloc_shared((size_t)T * qrgs_dim * 2);
         impl_->b_kv_out = impl_->alloc_shared((size_t)T * 2 * kv_dim * 2);
         impl_->b_Q = impl_->alloc_shared((size_t)T * q_dim * 2);
