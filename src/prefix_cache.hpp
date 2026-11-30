@@ -447,4 +447,21 @@ inline int compute_prefill_checkpoint_end(int prompt_len,
     return (end > start_pos) ? end : 0;
 }
 
+static constexpr int kMaxSlotsCap = 64;
+
+inline int clamp_max_slots(int requested_slots) {
+    return std::max(1, std::min(kMaxSlotsCap, requested_slots));
+}
+
+inline int compute_num_snapshots(int max_slots) {
+    if (max_slots >= 4) {
+        return std::min(16, std::max(max_slots, 12));
+    }
+    return std::max(0, max_slots);
+}
+
+inline bool use_tensor_core_batch_decode(int batch_size) {
+    return batch_size > 8;
+}
+
 } // namespace ink

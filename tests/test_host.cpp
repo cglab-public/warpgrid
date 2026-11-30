@@ -877,6 +877,29 @@ static void test_multimodal_partial_prefix_cache() {
     EXPECT_EQ(ink::compute_prefill_checkpoint_end(200, 63, 0, true), 0);
 }
 
+static void test_high_concurrency_slot_and_snapshot_policy() {
+    EXPECT_EQ(ink::kMaxSlotsCap, 64);
+    EXPECT_EQ(ink::clamp_max_slots(0), 1);
+    EXPECT_EQ(ink::clamp_max_slots(8), 8);
+    EXPECT_EQ(ink::clamp_max_slots(32), 32);
+    EXPECT_EQ(ink::clamp_max_slots(64), 64);
+    EXPECT_EQ(ink::clamp_max_slots(128), 64);
+
+    EXPECT_EQ(ink::compute_num_snapshots(1), 1);
+    EXPECT_EQ(ink::compute_num_snapshots(2), 2);
+    EXPECT_EQ(ink::compute_num_snapshots(4), 12);
+    EXPECT_EQ(ink::compute_num_snapshots(8), 12);
+    EXPECT_EQ(ink::compute_num_snapshots(16), 16);
+    EXPECT_EQ(ink::compute_num_snapshots(32), 16);
+    EXPECT_EQ(ink::compute_num_snapshots(64), 16);
+
+    EXPECT_TRUE(!ink::use_tensor_core_batch_decode(1));
+    EXPECT_TRUE(!ink::use_tensor_core_batch_decode(8));
+    EXPECT_TRUE(ink::use_tensor_core_batch_decode(9));
+    EXPECT_TRUE(ink::use_tensor_core_batch_decode(32));
+    EXPECT_TRUE(ink::use_tensor_core_batch_decode(64));
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -896,6 +919,7 @@ int main() {
     run_test("test_batched_dflash2_policy", test_batched_dflash2_policy);
     run_test("test_tp_sharding_and_tcp_bootstrap", test_tp_sharding_and_tcp_bootstrap);
     run_test("test_multimodal_partial_prefix_cache", test_multimodal_partial_prefix_cache);
+    run_test("test_high_concurrency_slot_and_snapshot_policy", test_high_concurrency_slot_and_snapshot_policy);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
