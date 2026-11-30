@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "model_metal.hpp"
+#include "../prefix_cache.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
 #include "kernels_metallib_embed.hpp"
 #else
@@ -353,9 +354,9 @@ struct Inkling2Model::Impl {
     std::vector<MetalVisionLayerWeights> vis_layer_weights;
     id<MTLBuffer> vis_proj_in_w = nil;
     id<MTLBuffer> vis_proj_out_w = nil;
-    id<MTLBuffer> b_slot_vis_embeds[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
-    id<MTLBuffer> b_slot_vis_pos[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
-    int slot_vis_count[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    id<MTLBuffer> b_slot_vis_embeds[kMaxSlotsCap] = {};
+    id<MTLBuffer> b_slot_vis_pos[kMaxSlotsCap] = {};
+    int slot_vis_count[kMaxSlotsCap] = {};
 
     id<MTLBuffer> embed_w = nil;
     id<MTLBuffer> embed_norm_w = nil;
@@ -848,7 +849,7 @@ struct Inkling2Model::Impl {
         [enc dispatchThreadgroups:MTLSizeMake((uint32_t)T, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        if (!batched_seq && slot_id >= 0 && slot_id < 8 && slot_vis_count[slot_id] > 0) {
+        if (!batched_seq && slot_id >= 0 && slot_id < kMaxSlotsCap && slot_vis_count[slot_id] > 0) {
             VisionScatterParams vsp{
                 (uint32_t)slot_vis_count[slot_id],
                 (int32_t)start_pos,
@@ -2802,8 +2803,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     @autoreleasepool {
         auto t0 = std::chrono::steady_clock::now();
         max_seq_len = max_seq;
-        max_batch_tokens = max_chunk;
-        max_slots = std::max(1, std::min(8, n_slots));
+        max_slots = clamp_max_slots(n_slots);
+        max_batch_tokens = std::max(max_chunk, max_slots);
 
         cfg = InklingConfig::load(model_dir + "/config.json");
         st.open(model_dir + "/model-00001-of-00001.safetensors");
@@ -3182,7 +3183,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         num_kv_blocks = max_slots * max_blocks_per_seq;
         num_snapshots = (impl_->gpu_low_mem && max_slots == 1) ? (allow_low_mem_snap ? 1 : 0)
             : ((max_slots >= 4 && impl_->device.recommendedMaxWorkingSetSize >= (48ULL << 30))
-                ? std::max(max_slots, 12) : max_slots);
+                ? compute_num_snapshots(max_slots) : std::min(16, max_slots));
         impl_->max_blocks_per_seq = max_blocks_per_seq;
         impl_->num_kv_blocks = num_kv_blocks;
         impl_->num_snapshots = num_snapshots;
@@ -3505,7 +3506,7 @@ void Inkling2Model::forward_batch_decode_greedy(
             return;
         }
         int off = 0;
-        int max_b = std::max(1, std::min(8, max_batch_tokens));
+        int max_b = std::max(1, std::min(max_slots, max_batch_tokens));
         while (off < B) {
             int chunk = std::min(max_b, B - off);
             if (chunk == 1) {
@@ -3678,7 +3679,7 @@ bool Inkling2Model::has_vision() const {
 }
 
 void Inkling2Model::clear_slot_vision(int slot_id) {
-    if (slot_id < 0 || slot_id >= 8) return;
+    if (slot_id < 0 || slot_id >= kMaxSlotsCap) return;
     impl_->b_slot_vis_embeds[slot_id] = nil;
     impl_->b_slot_vis_pos[slot_id] = nil;
     impl_->slot_vis_count[slot_id] = 0;
@@ -3691,7 +3692,7 @@ void Inkling2Model::prepare_slot_vision(
     int32_t image_token_id)
 {
     @autoreleasepool {
-        if (slot_id < 0 || slot_id >= 8) {
+        if (slot_id < 0 || slot_id >= kMaxSlotsCap) {
             throw std::runtime_error("prepare_slot_vision: invalid slot_id");
         }
         clear_slot_vision(slot_id);

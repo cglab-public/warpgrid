@@ -56,7 +56,7 @@ Inkling2Model::~Inkling2Model() {
     if (h_moe_wts) cudaFreeHost(h_moe_wts);
     if (h_moe_packed_tok) cudaFreeHost(h_moe_packed_tok);
     if (h_moe_packed_wt) cudaFreeHost(h_moe_packed_wt);
-    for (int s = 0; s < 8; ++s) free_slot_vision_local(s);
+    for (int s = 0; s < kMaxSlotsCap; ++s) free_slot_vision_local(s);
     for (void* p : extra_allocs) cudaFree(p);
     if (cublas_lt) cublasLtDestroy(cublas_lt);
     if (cublas) cublasDestroy(cublas);
@@ -73,8 +73,8 @@ void* Inkling2Model::alloc_gpu(size_t bytes) {
 void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chunk, int n_slots) {
     auto t0 = std::chrono::steady_clock::now();
     max_seq_len = max_seq;
-    max_batch_tokens = max_chunk;
-    max_slots = std::max(1, std::min(8, n_slots));
+    max_slots = clamp_max_slots(n_slots);
+    max_batch_tokens = std::max(max_chunk, max_slots);
 
     cfg = InklingConfig::load(model_dir + "/config.json");
     TpShardPlan tp = TpShardPlan::make(cfg, tp_size, tp_rank);
@@ -468,7 +468,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     // Allocate KV caches & conv states for all 48 visits x max_slots
     max_blocks_per_seq = (max_seq_len + 63) / 64;
     num_kv_blocks = max_slots * max_blocks_per_seq;
-    num_snapshots = (max_slots >= 4) ? std::max(max_slots, 12) : max_slots;
+    num_snapshots = compute_num_snapshots(max_slots);
 
     caches.resize(visits.size());
     size_t kv_bytes_total = 0;
@@ -571,7 +571,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     d_attn_out = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
     d_mlp_raw = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
     d_mlp_out = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
-    d_split_scratch = (float*)alloc_gpu((size_t)16 * cfg.num_attention_heads * 16 * (cfg.head_dim + 2) * sizeof(float));
+    d_split_scratch = (float*)alloc_gpu((size_t)std::max(16, max_slots) * cfg.num_attention_heads * 16 * (cfg.head_dim + 2) * sizeof(float));
 
     d_topk_ids = (int32_t*)alloc_gpu((size_t)T * cfg.num_experts_per_tok * sizeof(int32_t));
     d_topk_weights = (float*)alloc_gpu((size_t)T * cfg.num_experts_per_tok * sizeof(float));
@@ -614,8 +614,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     CHECK_CUDA(cudaHostAlloc(&h_moe_wts, (size_t)T * cfg.num_experts_per_tok * sizeof(float), cudaHostAllocDefault));
     CHECK_CUDA(cudaHostAlloc(&h_moe_packed_tok, (size_t)T * cfg.num_experts_per_tok * sizeof(int32_t), cudaHostAllocDefault));
     CHECK_CUDA(cudaHostAlloc(&h_moe_packed_wt, (size_t)T * cfg.num_experts_per_tok * sizeof(float), cudaHostAllocDefault));
-    d_logits = (float*)alloc_gpu((size_t)16 * cfg.vocab_size * sizeof(float));
-    d_out_token = (int32_t*)alloc_gpu(64 * sizeof(int32_t));
+    d_logits = (float*)alloc_gpu((size_t)std::max(16, max_slots) * cfg.vocab_size * sizeof(float));
+    d_out_token = (int32_t*)alloc_gpu((size_t)std::max(64, max_slots) * sizeof(int32_t));
     d_aux_states = (__nv_bfloat16*)alloc_gpu((size_t)4 * T * D * sizeof(__nv_bfloat16));
     int n_ds_slots = std::min(4, max_slots);
     d_last_aux = (__nv_bfloat16*)alloc_gpu((size_t)n_ds_slots * 4 * D * sizeof(__nv_bfloat16));
@@ -1104,7 +1104,7 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
 
     // stack[0] = embed_norm(embed(tokens))
     launch_embed_norm(d_tokens, embed_w, embed_norm_w, d_stack, T, D, cfg.rms_norm_eps, stream);
-    if (slot_id >= 0 && slot_id < 8 && slot_vis_count[slot_id] > 0 && dev_pos == nullptr) {
+    if (slot_id >= 0 && slot_id < kMaxSlotsCap && slot_vis_count[slot_id] > 0 && dev_pos == nullptr) {
         launch_vision_scatter_embeds(
             d_stack, d_slot_vis_embeds[slot_id], d_slot_vis_pos[slot_id],
             slot_vis_count[slot_id], start_pos, T, D, stream);
@@ -1573,11 +1573,23 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
         }
 
         int qrgs_dim = 2 * q_dim + r_dim + cfg.num_attention_heads;
-        launch_fp8_small_gemm(q_in, lw.w_qrgs_fp8, lw.w_qrgs_sc, d_qrgs, nullptr, B, qrgs_dim, D, stream);
+        bool use_tc = use_tensor_core_batch_decode(B);
+        if (use_tc) {
+            linear_bf16(q_in, lw.w_qrgs, d_qrgs, B, qrgs_dim, D);
+        } else {
+            launch_fp8_small_gemm(q_in, lw.w_qrgs_fp8, lw.w_qrgs_sc, d_qrgs, nullptr, B, qrgs_dim, D, stream);
+        }
         launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, B, q_dim, r_dim, cfg.num_attention_heads, stream);
         if (k_in == v_in) {
-            launch_fp8_small_gemm(k_in, lw.w_kv_fp8, lw.w_kv_sc, d_kv_out, nullptr, B, 2 * kv_dim, D, stream);
+            if (use_tc) {
+                linear_bf16(k_in, lw.w_kv, d_kv_out, B, 2 * kv_dim, D);
+            } else {
+                launch_fp8_small_gemm(k_in, lw.w_kv_fp8, lw.w_kv_sc, d_kv_out, nullptr, B, 2 * kv_dim, D, stream);
+            }
             launch_split_kv(d_kv_out, d_K, d_V, B, kv_dim, stream);
+        } else if (use_tc) {
+            linear_bf16(k_in, lw.wk, d_K, B, kv_dim, D);
+            linear_bf16(v_in, lw.wv, d_V, B, kv_dim, D);
         } else {
             launch_fp8_small_gemm(k_in, lw.w_kv_fp8, lw.w_kv_sc, d_K, nullptr, B, kv_dim, D, stream);
             launch_fp8_small_gemm(v_in, lw.w_kv_fp8 + (int64_t)kv_dim * D, lw.w_kv_sc + kv_dim, d_V, nullptr, B, kv_dim, D, stream);
@@ -1621,7 +1633,11 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
             cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
             vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
             d_block_tables, max_blocks_per_seq);
-        launch_fp8_small_gemm(d_attn_raw, lw.wo_fp8, lw.wo_sc, d_attn_proj, nullptr, B, D, q_dim, stream);
+        if (use_tc) {
+            linear_bf16(d_attn_raw, lw.wo, d_attn_proj, B, D, q_dim);
+        } else {
+            launch_fp8_small_gemm(d_attn_raw, lw.wo_fp8, lw.wo_sc, d_attn_proj, nullptr, B, D, q_dim, stream);
+        }
         if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_attn_proj, (size_t)B * D, stream);
         launch_sconv_static_batched(d_attn_proj, lw.attn_sconv_w, vc.attn_conv_state, d_batch_slots, d_attn_out, B, D, stream);
 
@@ -1653,6 +1669,8 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
                     d_moe_act, d_mlp_raw, 1, D, cfg.intermediate_size, cfg.num_experts_per_tok,
                     cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
             }
+        } else if (use_tc) {
+            run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, B);
         } else if (lw.is_mxfp8) {
             launch_moe_small_batch_mxfp8(d_mlp_in, d_topk_ids, d_topk_weights,
                 lw.w13_weight, lw.w13_scale, lw.w2_weight, lw.w2_scale,
@@ -1684,7 +1702,11 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
             d_aux_states + (int64_t)3 * stack_stride, d_mlp_in,
             (size_t)B * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
     }
-    launch_fp8_small_gemm(d_mlp_in, unembed_fp8, unembed_sc, nullptr, d_logits, B, cfg.unpadded_vocab_size, D, stream);
+    if (use_tensor_core_batch_decode(B)) {
+        linear_bf16_to_fp32(d_mlp_in, unembed_w, d_logits, B, cfg.unpadded_vocab_size, D);
+    } else {
+        launch_fp8_small_gemm(d_mlp_in, unembed_fp8, unembed_sc, nullptr, d_logits, B, cfg.unpadded_vocab_size, D, stream);
+    }
     launch_batched_argmax(d_logits, d_out_token, B, cfg.unpadded_vocab_size, stream);
 }
 
@@ -2090,7 +2112,7 @@ void Inkling2Model::forward_logits(const int32_t* h_tokens, int T, int start_pos
 }
 
 void Inkling2Model::free_slot_vision_local(int slot_id) {
-    if (slot_id < 0 || slot_id >= 8) return;
+    if (slot_id < 0 || slot_id >= kMaxSlotsCap) return;
     if (d_slot_vis_embeds[slot_id]) {
         cudaFree(d_slot_vis_embeds[slot_id]);
         d_slot_vis_embeds[slot_id] = nullptr;
@@ -2103,7 +2125,7 @@ void Inkling2Model::free_slot_vision_local(int slot_id) {
 }
 
 void Inkling2Model::clear_slot_vision(int slot_id) {
-    if (slot_id < 0 || slot_id >= 8) return;
+    if (slot_id < 0 || slot_id >= kMaxSlotsCap) return;
     if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
         TpStepCmd c{};
         c.op = TpOp::ClearSlotVision;
@@ -2122,7 +2144,7 @@ void Inkling2Model::prepare_slot_vision(
     const std::vector<int32_t>& prompt_ids,
     int32_t image_token_id)
 {
-    if (slot_id < 0 || slot_id >= 8) throw std::runtime_error("prepare_slot_vision: invalid slot_id");
+    if (slot_id < 0 || slot_id >= kMaxSlotsCap) throw std::runtime_error("prepare_slot_vision: invalid slot_id");
     if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
         TpStepCmd c{};
         c.op = TpOp::PrepareSlotVision;
