@@ -6,6 +6,7 @@
 #include "dspark.hpp"
 #include "safetensors.hpp"
 #include "tp_comm.hpp"
+#include "vision.hpp"
 #include "vision_preprocess.hpp"
 #include <cublas_v2.h>
 #include <cublasLt.h>
@@ -249,6 +250,10 @@ public:
 
     // DSpark speculative decoding
     DSparkDrafter dspark;
+    Inkling2VisionCuda vision;
+    __nv_bfloat16* d_slot_vis_embeds[8] = {};
+    int32_t* d_slot_vis_pos[8] = {};
+    int slot_vis_count[8] = {};
     __nv_bfloat16* d_aux_states = nullptr; // [4, max_T, D]
     __nv_bfloat16* d_last_aux = nullptr;   // [4, 1, D] (last committed token's aux features)
     int draft_k = 0;                       // 0 = disabled, 1..7 = DSpark speculative tokens
@@ -327,9 +332,10 @@ public:
 
     void run_tp_worker_loop();
     void shutdown_tp_workers();
-    bool has_vision() const { return false; }
-    void prepare_slot_vision(int, const std::vector<PreprocessedImage>&, const std::vector<int32_t>&, int32_t) {}
-    void clear_slot_vision(int) {}
+    bool has_vision() const { return vision.loaded; }
+    void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
+                             const std::vector<int32_t>& prompt_ids, int32_t image_token_id);
+    void clear_slot_vision(int slot_id);
 
     int max_dspark_slots() const { return dspark.max_dspark_slots; }
 
@@ -342,6 +348,7 @@ public:
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0);
 
 private:
+    void free_slot_vision_local(int slot_id);
     void* alloc_gpu(size_t bytes);
     void linear_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y, int M, int N, int K);
     void linear_bf16_to_fp32(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K);

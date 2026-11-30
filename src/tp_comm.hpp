@@ -80,6 +80,8 @@ enum class TpOp : int32_t {
     ForwardBatchVerify = 9,
     RollbackConv = 10,
     CommitDspark = 11,
+    PrepareSlotVision = 12,
+    ClearSlotVision = 13,
 };
 
 struct TpStepCmd {

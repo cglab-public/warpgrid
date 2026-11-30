@@ -64,18 +64,18 @@ GENCODE := -gencode arch=compute_$(ARCH_NUM),code=sm_$(ARCH_NUM)
 CXXFLAGS := -O3 -std=c++20 -Xcompiler -pthread -Xcompiler -Wall -Xcompiler -Wno-unused-function -lineinfo
 LDFLAGS := -lcublas -lcublasLt -lpthread -ldl
 
-SRCS := src/main.cpp src/model.cu src/kernels.cu src/dspark.cu
+SRCS := src/main.cpp src/model.cu src/kernels.cu src/dspark.cu src/vision.cu
 
 all: $(TARGET)
 
-$(TARGET): $(SRCS) $(COMMON_HDRS) src/kernels.cuh src/dspark.hpp
+$(TARGET): $(SRCS) $(COMMON_HDRS) src/kernels.cuh src/dspark.hpp src/vision.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp
+tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp src/vision_preprocess.hpp
 	g++ -O3 -std=c++20 -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 
-tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/dspark.cu src/kernels.cu src/dspark.hpp src/kernels.cuh $(COMMON_HDRS)
-	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_dflash2_cuda.cu src/dspark.cu src/kernels.cu -o tests/test_dflash2_cuda $(LDFLAGS)
+tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/dspark.cu src/kernels.cu src/vision.cu src/dspark.hpp src/kernels.cuh src/vision.hpp $(COMMON_HDRS)
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_dflash2_cuda.cu src/dspark.cu src/kernels.cu src/vision.cu -o tests/test_dflash2_cuda $(LDFLAGS)
 
 test: tests/test_host tests/test_dflash2_cuda
 	./tests/test_host
