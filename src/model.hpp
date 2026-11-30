@@ -152,7 +152,7 @@ public:
     // Extra GPU allocations owned by model
     std::vector<void*> extra_allocs;
 
-    static constexpr int kMoeStreams = 4;
+    static constexpr int kMoeStreams = 8;
     cudaStream_t moe_streams[kMoeStreams] = {};
     cudaEvent_t moe_start_ev = nullptr;
     cudaEvent_t moe_done_ev[kMoeStreams] = {};
