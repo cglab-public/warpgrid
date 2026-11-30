@@ -840,6 +840,173 @@ static void test_sm120_wide_gemv_router_and_worklist() {
     }
 }
 
+static void test_sm120_fused_pair_ctrl_down() {
+    const int T = 4, D = 2304, rank = 64;
+    const float eps = 1e-6f;
+    std::vector<float> hdest((size_t)T * D), hmsg((size_t)T * D);
+    std::vector<__nv_bfloat16> hw((size_t)rank * 2 * D);
+    for (size_t i = 0; i < hdest.size(); ++i) {
+        hdest[i] = 0.5f * sinf(0.07f * (float)i);
+        hmsg[i] = 0.5f * cosf(0.11f * (float)i);
+    }
+    for (size_t i = 0; i < hw.size(); ++i) {
+        hw[i] = __float2bfloat16(0.04f * sinf(0.05f * (float)(i % 1021)));
+    }
+    float *ddest = nullptr, *dmsg = nullptr;
+    __nv_bfloat16 *dw = nullptr, *dpair = nullptr, *dref = nullptr, *dfused = nullptr;
+    CHECK_CUDA_TEST(cudaMalloc(&ddest, hdest.size() * 4));
+    CHECK_CUDA_TEST(cudaMalloc(&dmsg, hmsg.size() * 4));
+    CHECK_CUDA_TEST(cudaMalloc(&dw, hw.size() * 2));
+    CHECK_CUDA_TEST(cudaMalloc(&dpair, (size_t)T * 2 * D * 2));
+    CHECK_CUDA_TEST(cudaMalloc(&dref, (size_t)T * rank * 2));
+    CHECK_CUDA_TEST(cudaMalloc(&dfused, (size_t)T * rank * 2));
+    CHECK_CUDA_TEST(cudaMemcpy(ddest, hdest.data(), hdest.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(dmsg, hmsg.data(), hmsg.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice));
+
+    ink::launch_pair_rms_norm(ddest, dmsg, dpair, T, D, eps, nullptr);
+    ink::launch_bf16_small_gemm(dpair, dw, dref, nullptr, T, rank, 2 * D, nullptr);
+    ink::launch_pair_rms_ctrl_down(ddest, dmsg, dw, dfused, T, D, rank, eps, nullptr);
+    CHECK_CUDA_TEST(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> href((size_t)T * rank), hfused((size_t)T * rank);
+    CHECK_CUDA_TEST(cudaMemcpy(href.data(), dref, href.size() * 2, cudaMemcpyDeviceToHost));
+    CHECK_CUDA_TEST(cudaMemcpy(hfused.data(), dfused, hfused.size() * 2, cudaMemcpyDeviceToHost));
+    float max_err = 0.0f;
+    for (size_t i = 0; i < href.size(); ++i) {
+        max_err = std::max(max_err, fabsf(__bfloat162float(href[i]) - __bfloat162float(hfused[i])));
+    }
+    EXPECT_TRUE(max_err < 5e-2f);
+
+    cudaFree(ddest); cudaFree(dmsg); cudaFree(dw);
+    cudaFree(dpair); cudaFree(dref); cudaFree(dfused);
+
+    {
+        const int rows = 24, d_rel = 16, rel_ext = 1024;
+        std::vector<__nv_bfloat16> hR((size_t)rows * d_rel), hP((size_t)d_rel * rel_ext);
+        for (size_t i = 0; i < hR.size(); ++i) hR[i] = __float2bfloat16(0.2f * sinf(0.13f * (float)i));
+        for (size_t i = 0; i < hP.size(); ++i) hP[i] = __float2bfloat16(0.2f * cosf(0.07f * (float)(i % 509)));
+        __nv_bfloat16 *dR = nullptr, *dP = nullptr, *dO = nullptr;
+        CHECK_CUDA_TEST(cudaMalloc(&dR, hR.size() * 2));
+        CHECK_CUDA_TEST(cudaMalloc(&dP, hP.size() * 2));
+        CHECK_CUDA_TEST(cudaMalloc(&dO, (size_t)rows * rel_ext * 2));
+        CHECK_CUDA_TEST(cudaMemcpy(dR, hR.data(), hR.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(dP, hP.data(), hP.size() * 2, cudaMemcpyHostToDevice));
+        ink::launch_rel_proj_small_t(dR, dP, dO, rows, d_rel, rel_ext, nullptr);
+        CHECK_CUDA_TEST(cudaDeviceSynchronize());
+        std::vector<__nv_bfloat16> hO((size_t)rows * rel_ext);
+        CHECK_CUDA_TEST(cudaMemcpy(hO.data(), dO, hO.size() * 2, cudaMemcpyDeviceToHost));
+        float max_e = 0.0f;
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < rel_ext; ++c) {
+                float ref = 0.0f;
+                for (int k = 0; k < d_rel; ++k) {
+                    ref += __bfloat162float(hR[r * d_rel + k]) * __bfloat162float(hP[k * rel_ext + c]);
+                }
+                max_e = std::max(max_e, fabsf(__bfloat162float(hO[r * rel_ext + c]) - ref));
+            }
+        }
+        EXPECT_TRUE(max_e < 2e-2f);
+        cudaFree(dR); cudaFree(dP); cudaFree(dO);
+    }
+
+    {
+        const int N = 256, K = 256;
+        std::vector<__nv_bfloat16> hx(K), hw((size_t)N * K);
+        for (int i = 0; i < K; ++i) hx[i] = __float2bfloat16(0.25f * sinf(0.11f * (float)i));
+        for (size_t i = 0; i < hw.size(); ++i) hw[i] = __float2bfloat16(0.25f * cosf(0.05f * (float)(i % 613)));
+        __nv_bfloat16 *dx = nullptr, *dw = nullptr, *dy = nullptr;
+        uint8_t *dw8 = nullptr;
+        float *dsc = nullptr;
+        CHECK_CUDA_TEST(cudaMalloc(&dx, K * 2));
+        CHECK_CUDA_TEST(cudaMalloc(&dw, hw.size() * 2));
+        CHECK_CUDA_TEST(cudaMalloc(&dw8, hw.size()));
+        CHECK_CUDA_TEST(cudaMalloc(&dsc, N * 4));
+        CHECK_CUDA_TEST(cudaMalloc(&dy, N * 2));
+        CHECK_CUDA_TEST(cudaMemcpy(dx, hx.data(), K * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice));
+        ink::launch_quantize_bf16_to_fp8_rowwise(dw, dw8, dsc, N, K, nullptr);
+        ink::launch_fp8_small_gemm(dx, dw8, dsc, dy, nullptr, 1, N, K, nullptr);
+        CHECK_CUDA_TEST(cudaDeviceSynchronize());
+        std::vector<__nv_bfloat16> hy(N);
+        CHECK_CUDA_TEST(cudaMemcpy(hy.data(), dy, N * 2, cudaMemcpyDeviceToHost));
+        float max_e = 0.0f;
+        for (int r = 0; r < N; ++r) {
+            float ref = 0.0f;
+            for (int k = 0; k < K; ++k) ref += __bfloat162float(hx[k]) * __bfloat162float(hw[(size_t)r * K + k]);
+            max_e = std::max(max_e, fabsf(__bfloat162float(hy[r]) - ref));
+        }
+        EXPECT_TRUE(max_e < 0.25f);
+        cudaFree(dx); cudaFree(dw); cudaFree(dw8); cudaFree(dsc); cudaFree(dy);
+    }
+
+    {
+        const int T = 1, D = 256, inter = 128, E = 16, K = 8;
+        std::vector<__nv_bfloat16> hx(D);
+        for (int i = 0; i < D; ++i) hx[i] = __float2bfloat16(0.2f * sinf(0.13f * (float)i));
+        std::vector<int32_t> hids(K);
+        std::vector<float> hwts(K, 0.125f);
+        for (int k = 0; k < K; ++k) hids[k] = (k * 3) % E;
+        std::vector<uint8_t> hw13((size_t)E * 2 * inter * (D / 2));
+        std::vector<uint8_t> hs13((size_t)E * 2 * inter * (D / 16), 0x38);
+        std::vector<uint8_t> hw2((size_t)E * D * (inter / 2));
+        std::vector<uint8_t> hs2((size_t)E * D * (inter / 16), 0x38);
+        for (size_t i = 0; i < hw13.size(); ++i) hw13[i] = static_cast<uint8_t>((i * 31 + 5) & 0x77);
+        for (size_t i = 0; i < hw2.size(); ++i) hw2[i] = static_cast<uint8_t>((i * 23 + 3) & 0x77);
+        std::vector<float> hamax(E, 1.0f);
+        float hdenom = 1.0f;
+        __nv_bfloat16 *dx, *dout_t1, *dout_wl, *dact_bf;
+        int32_t *dids, *doffs, *dstok, *dtiles, *dtcnt;
+        float *dwts, *damax, *ddenom, *dact_f32, *dswt, *dout_f32;
+        uint8_t *dw13, *ds13, *dw2, *ds2;
+        CHECK_CUDA_TEST(cudaMalloc(&dx, D * 2));
+        CHECK_CUDA_TEST(cudaMalloc(&dout_t1, D * 2));
+        CHECK_CUDA_TEST(cudaMalloc(&dout_wl, D * 2));
+        CHECK_CUDA_TEST(cudaMalloc(&dact_bf, (size_t)K * inter * 2));
+        CHECK_CUDA_TEST(cudaMalloc(&dids, K * 4));
+        CHECK_CUDA_TEST(cudaMalloc(&dwts, K * 4));
+        CHECK_CUDA_TEST(cudaMalloc(&dw13, hw13.size()));
+        CHECK_CUDA_TEST(cudaMalloc(&ds13, hs13.size()));
+        CHECK_CUDA_TEST(cudaMalloc(&dw2, hw2.size()));
+        CHECK_CUDA_TEST(cudaMalloc(&ds2, hs2.size()));
+        CHECK_CUDA_TEST(cudaMalloc(&damax, E * 4));
+        CHECK_CUDA_TEST(cudaMalloc(&ddenom, 4));
+        CHECK_CUDA_TEST(cudaMalloc(&dact_f32, (size_t)K * inter * 4));
+        CHECK_CUDA_TEST(cudaMalloc(&doffs, (E + 1) * 4));
+        CHECK_CUDA_TEST(cudaMalloc(&dstok, K * 4));
+        CHECK_CUDA_TEST(cudaMalloc(&dswt, K * 4));
+        CHECK_CUDA_TEST(cudaMalloc(&dtiles, (K + E) * 8));
+        CHECK_CUDA_TEST(cudaMalloc(&dtcnt, 4));
+        CHECK_CUDA_TEST(cudaMalloc(&dout_f32, D * 4));
+        CHECK_CUDA_TEST(cudaMemcpy(dx, hx.data(), D * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(dids, hids.data(), K * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(dwts, hwts.data(), K * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(dw13, hw13.data(), hw13.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(ds13, hs13.data(), hs13.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(dw2, hw2.data(), hw2.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(ds2, hs2.data(), hs2.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(damax, hamax.data(), E * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(ddenom, &hdenom, 4, cudaMemcpyHostToDevice));
+        ink::launch_moe_nvfp4(dx, dids, dwts, dw13, ds13, damax, ddenom,
+            dw2, ds2, damax, ddenom, dact_f32, dout_t1, T, D, inter, K, 4.0f, 25.0f, nullptr);
+        ink::launch_moe_worklist_nvfp4(dx, dids, dwts, dw13, ds13, damax, ddenom,
+            dw2, ds2, damax, ddenom, doffs, dstok, dswt, dtiles, dtcnt,
+            dact_bf, dout_f32, dout_wl, T, D, inter, E, K, 4.0f, 25.0f, nullptr);
+        CHECK_CUDA_TEST(cudaDeviceSynchronize());
+        std::vector<__nv_bfloat16> ht1(D), hwl(D);
+        CHECK_CUDA_TEST(cudaMemcpy(ht1.data(), dout_t1, D * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA_TEST(cudaMemcpy(hwl.data(), dout_wl, D * 2, cudaMemcpyDeviceToHost));
+        float max_e = 0.0f;
+        for (int i = 0; i < D; ++i) max_e = std::max(max_e, fabsf(__bfloat162float(ht1[i]) - __bfloat162float(hwl[i])));
+        EXPECT_TRUE(max_e < 5e-2f);
+        cudaFree(dx); cudaFree(dout_t1); cudaFree(dout_wl); cudaFree(dact_bf);
+        cudaFree(dids); cudaFree(dwts); cudaFree(dw13); cudaFree(ds13);
+        cudaFree(dw2); cudaFree(ds2); cudaFree(damax); cudaFree(ddenom);
+        cudaFree(dact_f32); cudaFree(doffs); cudaFree(dstok); cudaFree(dswt);
+        cudaFree(dtiles); cudaFree(dtcnt); cudaFree(dout_f32);
+    }
+}
+
 int main() {
     run_test("test_dflash2_concat_taps", test_dflash2_concat_taps);
     run_test("test_dflash2_grouped_dyn_conv", test_dflash2_grouped_dyn_conv);
@@ -850,6 +1017,7 @@ int main() {
     run_test("test_attn_prefill_gqa3_parity", test_attn_prefill_gqa3_parity);
     run_test("test_vision_cuda_kernels", test_vision_cuda_kernels);
     run_test("test_sm120_wide_gemv_router_and_worklist", test_sm120_wide_gemv_router_and_worklist);
+    run_test("test_sm120_fused_pair_ctrl_down", test_sm120_fused_pair_ctrl_down);
     printf("CUDA DFlash2 tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

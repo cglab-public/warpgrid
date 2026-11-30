@@ -69,10 +69,10 @@ Profiling `B = 64` (`Inkling-2-Mini`, `E = 64` active experts, `K = 8`) on `i-08
 | Kernel / Path | Before (`a1a5d08`) | After (`sm_120` opt) | Speedup | Change |
 |---|---:|---:|---:|---|
 | **`44× MoE NVFP4 Worklist` (`B=64`)** | `48.96 ms` | **`20.39 ms`** | **2.40×** | 256-thread 8-warp single-pass coalesced `BK=64` (32B GDDR7 sectors), vectorized `uint4` smem stores, `+8` BF16 stride-72 padding (zero bank conflicts), `active_w` half-WMMA skip when `m_len <= 16` |
-| **`c = 1` Raw Decode (CLI, 128 tok)** | `131.03 tok/s` (`7.63 ms`) | **`138.34 tok/s`** (`7.23 ms`) | **+5.6%** | 1-row/block 256-thread `moe_router_logits_1row_kernel` + `bf16_gemv_1row_kernel` (fills 64–188 SMs for narrow `N <= 256`) |
+| **`c = 1` Raw Decode (CLI, 128 tok)** | `131.03 tok/s` (`7.63 ms`) | **`156.74 tok/s`** (`6.38 ms`) | **+19.6%** | 1-row/block wide router & BF16/FP8 GEMV (`moe_router_logits_1row`, `bf16_gemv_1row`, `fp8_gemv_1row`), fused single-pass `pair_rms_ctrl_down` + batched Q/K/V controller (`AttnRes+LoopCtrl` `3.50 → 2.03 ms`), custom `rel_proj_small_t`, 8-warp parallel `moe_nvfp4_w2_t1` (`MoE NVFP4` `2.07 → 1.80 ms`) |
 | **Short NVFP4 Prefill (`T <= 64`)** | Host-synced `cublasLt` loop | **Zero-sync GPU worklist** | **~2× lower TTFT** | Routed `!lw.is_mxfp8 && T <= 64` in `run_moe_grouped_prefill` to `launch_moe_worklist_nvfp4` |
 
-*(A/B rejected: scalar-FMA `launch_moe_coalesced_nvfp4` measured `36.95 ms` vs `20.39 ms` for Tensor Core `worklist_nvfp4` and was removed.)*
+*(A/B rejected: scalar-FMA `launch_moe_coalesced_nvfp4` measured `36.95 ms` vs `20.39 ms` for Tensor Core `worklist_nvfp4`; FP16-dequant WMMA measured `20.55 ms` vs `20.39 ms` BF16 WMMA and was reverted to preserve BF16 dynamic range.)*
 
 ## 6. Full Achieved Server Concurrency Ladder (`i-08c0700a996c96662`, `max_slots = 64`, `DFlash 2 k = 7`)
 
@@ -80,15 +80,15 @@ Cold unique prompts (`128` completion tokens/request, `temperature = 0`):
 
 | Concurrency | Baseline (`a1a5d08`) | Achieved (`sm_120` opt) | Med / User | Wall | Notes |
 |---:|---:|---:|---:|---:|---|
-| `c = 1` (raw CLI) | `131.0 tok/s` | **`138.3 tok/s`** | `138.3 tok/s` | `0.92 s` | **+5.6%**, canary `17 * 19 = 323` exact |
-| `c = 1` (server) | — | **`113.3–120.1 tok/s`** | `120.3 tok/s` | `1.07 s` | Raft prompt `mean_a = 2.54` (`213+` on code prompts) |
-| `c = 2` | — | **`163.8 tok/s`** | `83.1 tok/s` | `1.56 s` | Batched DFlash 2 |
-| `c = 4` | — | **`187.5 tok/s`** | `47.9 tok/s` | `2.73 s` | Batched DFlash 2 |
-| `c = 6` | — | **`334.9 tok/s`** | `55.8 tok/s` | `2.29 s` | Standard batched decode (higher per-user than `c=4`) |
+| `c = 1` (raw CLI) | `131.0 tok/s` | **`156.7 tok/s`** | `156.7 tok/s` | `0.81 s` | **+19.6%** (`6.38 ms/tok`, **39.9%** of `393.1` ceiling), canary `323` exact |
+| `c = 1` (server) | — | **`127.3 tok/s`** | `127.4 tok/s` | `1.01 s` | Raft prompt `mean_a = 2.54` (`213+` on code prompts) |
+| `c = 2` | — | **`173.9 tok/s`** | `87.5 tok/s` | `1.47 s` | Batched DFlash 2 |
+| `c = 4` | — | **`188.2 tok/s`** | `49.2 tok/s` | `2.72 s` | Batched DFlash 2 |
+| `c = 6` | — | **`363.8 tok/s`** | `60.7 tok/s` | `2.11 s` | Standard batched decode |
 | `c = 8` | `387.1 tok/s` | **`395.1 tok/s`** | `49.4 tok/s` | `2.59 s` | **+2.1%** |
-| `c = 16` | `567.5 tok/s` | **`584.1 tok/s`** | `36.5 tok/s` | `3.51 s` | **+2.9%** |
-| `c = 32` | `883.1 tok/s` | **`937.6 tok/s`** | `29.3 tok/s` | `4.37 s` | **+6.2%** |
-| `c = 64` | `1,249.9 tok/s` | **`1,427.2 tok/s`** | `22.3 tok/s` | `5.74 s` | **+14.2%** (`8,192` tok total) |
+| `c = 16` | `567.5 tok/s` | **`610.2 tok/s`** | `38.2 tok/s` | `3.36 s` | **+7.5%** |
+| `c = 32` | `883.1 tok/s` | **`982.9–1,047.5 tok/s`** | `30.8–32.8 tok/s` | `3.91–4.17 s` | **+11.3–18.6%** |
+| `c = 64` | `1,249.9 tok/s` | **`1,431.3–1,456.3 tok/s`** | `22.4–22.8 tok/s` | `5.63–5.72 s` | **+14.5–16.5%** (`8,192` tok total) |
 
 Warm prefix-cache verification (`1,116`-token prompt, `1,088` shared prefix tokens):
 
