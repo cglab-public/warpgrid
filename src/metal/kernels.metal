@@ -5998,6 +5998,188 @@ kernel void batched_argmax_kernel(
     }
 }
 
+struct SampledRowSummaryMetal {
+    float local_max;
+    float local_sum;
+    float u_bound;
+    int count;
+};
+
+struct SampledCandMetal {
+    float weight;
+    int id;
+};
+
+struct SampledVerifyMetalParams {
+    uint M;
+    uint vocab_local;
+    uint vocab_offset;
+    uint vocab_full;
+    float softcap;
+    uint row_base;
+    uint pad0;
+    uint pad1;
+    float inv_temps[16];
+    float top_ps[16];
+    int bias_toks[16];
+    float bias_vals[16];
+};
+
+kernel void sampled_verify_extract_kernel(
+    device const float* logits               [[buffer(0)]],
+    device SampledRowSummaryMetal* summaries [[buffer(1)]],
+    device SampledCandMetal* cands           [[buffer(2)]],
+    constant SampledVerifyMetalParams& p     [[buffer(3)]],
+    uint tgid                                [[threadgroup_position_in_grid]],
+    uint tid                                 [[thread_index_in_threadgroup]],
+    uint tg_size                             [[threads_per_threadgroup]])
+{
+    uint m = tgid;
+    uint gm = p.row_base + m;
+    if (m >= p.M || gm >= 16u) return;
+    device SampledCandMetal* out_row = cands + long(gm) * 512L;
+    if (p.vocab_local == 0u) {
+        if (tid == 0u) {
+            summaries[gm] = {-1e38f, 0.0f, 0.0f, 0};
+        }
+        return;
+    }
+
+    device const float* row = logits + long(m) * long(p.vocab_local);
+    const float inv_temp = p.inv_temps[gm];
+    const float top_p = p.top_ps[gm];
+    const int bias_tok = p.bias_toks[gm];
+    const float bias_val = p.bias_vals[gm];
+    const int local_bias_idx =
+        (bias_val != 0.0f && bias_tok >= int(p.vocab_offset) && bias_tok < int(p.vocab_offset + p.vocab_local))
+            ? (bias_tok - int(p.vocab_offset))
+            : -1;
+    const bool apply_softcap = (p.softcap > 0.0f) && (inv_temp > 0.0f || bias_val != 0.0f);
+    const float inv_cap = apply_softcap ? (1.0f / p.softcap) : 0.0f;
+
+    float best_v = -1e38f;
+    int best_i = 0;
+    for (uint i = tid; i < p.vocab_local; i += tg_size) {
+        float v = apply_softcap ? (tanh(row[i] * inv_cap) * p.softcap) : row[i];
+        if (int(i) == local_bias_idx) v += bias_val;
+        if (v > best_v || (v == best_v && int(i) < best_i)) {
+            best_v = v;
+            best_i = int(i);
+        }
+    }
+
+    threadgroup float sm_v[32];
+    threadgroup int sm_i[32];
+    threadgroup float sm_sum[32];
+    threadgroup atomic_int sm_count;
+    uint lane = tid & 31u;
+    uint wid = tid >> 5;
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        float ov = simd_shuffle_down(best_v, off);
+        int oi = simd_shuffle_down(best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0u) {
+        sm_v[wid] = best_v;
+        sm_i[wid] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wid == 0u) {
+        uint nw = (tg_size + 31u) >> 5;
+        best_v = (lane < nw) ? sm_v[lane] : -1e38f;
+        best_i = (lane < nw) ? sm_i[lane] : 0;
+        for (uint off = 16u; off > 0u; off >>= 1) {
+            float ov = simd_shuffle_down(best_v, off);
+            int oi = simd_shuffle_down(best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0u) {
+            sm_v[0] = best_v;
+            sm_i[0] = best_i;
+            atomic_store_explicit(&sm_count, 0, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float local_max = sm_v[0];
+    if (inv_temp <= 0.0f) {
+        if (tid == 0u) {
+            out_row[0] = {1.0f, sm_i[0] + int(p.vocab_offset)};
+            summaries[gm] = {local_max, 1.0f, 0.0f, 1};
+        }
+        return;
+    }
+
+    float tau = (top_p >= 1.0f) ? ((p.vocab_full > 1024u) ? 1e-9f : 0.0f) : 1e-5f;
+    float tsum = 0.0f;
+    float tcomp = 0.0f;
+    for (uint i = tid; i < p.vocab_local; i += tg_size) {
+        float v = (p.softcap > 0.0f) ? (tanh(row[i] * inv_cap) * p.softcap) : row[i];
+        if (int(i) == local_bias_idx) v += bias_val;
+        float w = exp((v - local_max) * inv_temp);
+        float y = w - tcomp;
+        float t = tsum + y;
+        tcomp = (t - tsum) - y;
+        tsum = t;
+        if (w > tau) {
+            int pos = atomic_fetch_add_explicit(&sm_count, 1, memory_order_relaxed);
+            if (pos < 512) {
+                out_row[pos] = {w, int(i) + int(p.vocab_offset)};
+            }
+        }
+    }
+    float wsum = simd_sum(tsum);
+    if (lane == 0u) sm_sum[wid] = wsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wid == 0u) {
+        uint nw = (tg_size + 31u) >> 5;
+        float s = (lane < nw) ? sm_sum[lane] : 0.0f;
+        s = simd_sum(s);
+        if (lane == 0u) sm_sum[0] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float local_sum = sm_sum[0];
+    int total_cands = atomic_load_explicit(&sm_count, memory_order_relaxed);
+
+    if (total_cands > 512 && top_p < 1.0f) {
+        const float retry_taus[3] = {1e-3f, 1e-2f, 5e-2f};
+        for (int r = 0; r < 3 && total_cands > 512; ++r) {
+            tau = retry_taus[r];
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            if (tid == 0u) atomic_store_explicit(&sm_count, 0, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < p.vocab_local; i += tg_size) {
+                float v = (p.softcap > 0.0f) ? (tanh(row[i] * inv_cap) * p.softcap) : row[i];
+                if (int(i) == local_bias_idx) v += bias_val;
+                float w = exp((v - local_max) * inv_temp);
+                if (w > tau) {
+                    int pos = atomic_fetch_add_explicit(&sm_count, 1, memory_order_relaxed);
+                    if (pos < 512) {
+                        out_row[pos] = {w, int(i) + int(p.vocab_offset)};
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            total_cands = atomic_load_explicit(&sm_count, memory_order_relaxed);
+        }
+    }
+
+    if (tid == 0u) {
+        if (total_cands <= 512) {
+            summaries[gm] = {local_max, local_sum, tau, total_cands};
+        } else {
+            summaries[gm] = {local_max, local_sum, 1.0f, 0};
+        }
+    }
+}
+
 struct DflareMixParams {
     uint aux_stride;
     uint T;

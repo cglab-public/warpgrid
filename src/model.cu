@@ -627,6 +627,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     d_logits = (float*)alloc_gpu((size_t)std::max(16, max_slots) * (size_t)std::max(vocab_local, 1) * sizeof(float));
     d_out_token = (int32_t*)alloc_gpu((size_t)std::max(64, max_slots) * sizeof(int32_t));
     d_out_val = (float*)alloc_gpu((size_t)std::max(64, max_slots) * sizeof(float));
+    d_sampled_summaries = (SampledRowSummary*)alloc_gpu((size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary));
+    d_sampled_cands = (SampledCand*)alloc_gpu((size_t)kSampledVerifyMaxRows * kSampledVerifyMaxCand * sizeof(SampledCand));
     d_aux_states = (__nv_bfloat16*)alloc_gpu((size_t)4 * T * D * sizeof(__nv_bfloat16));
     int n_ds_slots = std::min(4, max_slots);
     d_last_aux = (__nv_bfloat16*)alloc_gpu((size_t)n_ds_slots * 4 * D * sizeof(__nv_bfloat16));
@@ -1598,6 +1600,80 @@ void Inkling2Model::tp_gather_logits(int M, const float* d_local_logits, int row
     }
 }
 
+void Inkling2Model::tp_collect_sampled_shards(
+    int M, std::vector<SampledRowSummary>& all_sums, std::vector<SampledCand>& all_cands)
+{
+    std::vector<SampledRowSummary> local_sums((size_t)M);
+    std::vector<SampledCand> local_cands((size_t)M * kSampledVerifyMaxCand);
+    CHECK_CUDA(cudaMemcpyAsync(
+        local_sums.data(), d_sampled_summaries,
+        (size_t)M * sizeof(SampledRowSummary), cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaMemcpyAsync(
+        local_cands.data(), d_sampled_cands,
+        (size_t)M * kSampledVerifyMaxCand * sizeof(SampledCand), cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    if (tp_size <= 1) {
+        all_sums = std::move(local_sums);
+        all_cands = std::move(local_cands);
+        return;
+    }
+
+    if (tp_rank > 0) {
+        tp_comm.ctrl.send_to_master(local_sums.data(), local_sums.size() * sizeof(SampledRowSummary));
+        size_t total_cnt = 0;
+        for (int m = 0; m < M; ++m) {
+            if (local_sums[(size_t)m].count > 0 && local_sums[(size_t)m].count <= kSampledVerifyMaxCand) {
+                total_cnt += (size_t)local_sums[(size_t)m].count;
+            }
+        }
+        if (total_cnt > 0) {
+            std::vector<SampledCand> packed;
+            packed.reserve(total_cnt);
+            for (int m = 0; m < M; ++m) {
+                int cnt = local_sums[(size_t)m].count;
+                if (cnt > 0 && cnt <= kSampledVerifyMaxCand) {
+                    const SampledCand* src = local_cands.data() + (size_t)m * kSampledVerifyMaxCand;
+                    packed.insert(packed.end(), src, src + cnt);
+                }
+            }
+            tp_comm.ctrl.send_to_master(packed.data(), packed.size() * sizeof(SampledCand));
+        }
+        return;
+    }
+
+    all_sums.resize((size_t)tp_size * (size_t)M);
+    all_cands.resize((size_t)tp_size * (size_t)M * kSampledVerifyMaxCand);
+    std::memcpy(all_sums.data(), local_sums.data(), (size_t)M * sizeof(SampledRowSummary));
+    std::memcpy(all_cands.data(), local_cands.data(), (size_t)M * kSampledVerifyMaxCand * sizeof(SampledCand));
+
+    std::vector<SampledCand> packed;
+    for (int w = 0; w < tp_size - 1; ++w) {
+        int s = w + 1;
+        SampledRowSummary* dst_sums = all_sums.data() + (size_t)s * (size_t)M;
+        tp_comm.ctrl.recv_from_worker(w, dst_sums, (size_t)M * sizeof(SampledRowSummary));
+        size_t total_cnt = 0;
+        for (int m = 0; m < M; ++m) {
+            if (dst_sums[m].count > 0 && dst_sums[m].count <= kSampledVerifyMaxCand) {
+                total_cnt += (size_t)dst_sums[m].count;
+            }
+        }
+        if (total_cnt > 0) {
+            packed.resize(total_cnt);
+            tp_comm.ctrl.recv_from_worker(w, packed.data(), total_cnt * sizeof(SampledCand));
+            size_t off = 0;
+            for (int m = 0; m < M; ++m) {
+                int cnt = dst_sums[m].count;
+                if (cnt > 0 && cnt <= kSampledVerifyMaxCand) {
+                    SampledCand* dst = all_cands.data() + ((size_t)s * (size_t)M + (size_t)m) * kSampledVerifyMaxCand;
+                    std::memcpy(dst, packed.data() + off, (size_t)cnt * sizeof(SampledCand));
+                    off += (size_t)cnt;
+                }
+            }
+        }
+    }
+}
+
 int32_t Inkling2Model::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
     if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
         TpStepCmd c{};
@@ -2322,6 +2398,97 @@ void Inkling2Model::forward_verify_logits(
     tp_gather_logits(T, d_logits, 0, h_logits);
 }
 
+SpecVerifyResult Inkling2Model::forward_verify_sampled_impl(
+    const int32_t* h_tokens, int T, int start_pos,
+    const SampledVerifyExtractArgs& args,
+    float temp, float top_p, std::mt19937* rng,
+    const ThinkingBudgetTracker* think_tracker)
+{
+    if (use_cuda_graph && !profile_stages && T >= 2 && T <= 8) {
+        CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        if (!verify_graph_execs[T]) {
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            save_conv_snaps = true;
+            forward_internal(nullptr, T, 0);
+            save_conv_snaps = false;
+            launch_batched_argmax_val(d_logits, d_out_token, d_out_val, T, vocab_local, vocab_start, 0.0f, stream);
+            CHECK_CUDA(cudaStreamEndCapture(stream, &verify_graphs[T]));
+            CHECK_CUDA(cudaGraphInstantiate(&verify_graph_execs[T], verify_graphs[T], nullptr, nullptr, 0));
+            fprintf(stderr, "[warpgrid] Captured T=%d verify CUDA graph!\n", T);
+        }
+        CHECK_CUDA(cudaGraphLaunch(verify_graph_execs[T], stream));
+    } else {
+        save_conv_snaps = true;
+        forward_internal(h_tokens, T, start_pos);
+        save_conv_snaps = false;
+    }
+
+    launch_sampled_verify_extract(
+        d_logits, d_sampled_summaries, d_sampled_cands,
+        T, 0, vocab_local, vocab_start, cfg.unpadded_vocab_size,
+        cfg.final_logit_softcapping, args, stream);
+
+    std::vector<SampledRowSummary> all_sums;
+    std::vector<SampledCand> all_cands;
+    tp_collect_sampled_shards(T, all_sums, all_cands);
+
+    if (tp_rank > 0) {
+        uint8_t need_fallback = 0;
+        tp_comm.ctrl.recv_bytes(&need_fallback, 1);
+        if (need_fallback) {
+            std::vector<float> dummy;
+            tp_gather_logits(T, d_logits, 0, dummy);
+        }
+        return SpecVerifyResult{};
+    }
+
+    SpecVerifyResult res{};
+    bool ok = speculative_verify_from_shards(
+        all_sums.data(), all_cands.data(), tp_size, T, 0, T - 1,
+        cfg.unpadded_vocab_size, h_tokens + 1, temp, top_p, *rng, res);
+    uint8_t need_fallback = ok ? 0 : 1;
+    if (tp_size > 1) {
+        tp_comm.ctrl.broadcast_bytes(&need_fallback, 1);
+    }
+    if (!need_fallback) return res;
+
+    std::vector<float> h_logits((size_t)T * (size_t)cfg.unpadded_vocab_size);
+    tp_gather_logits(T, d_logits, 0, h_logits);
+    return speculative_verify_sequence(
+        h_logits.data(), T - 1, cfg.unpadded_vocab_size,
+        h_tokens + 1, temp, top_p, *rng, cfg.final_logit_softcapping,
+        nullptr, think_tracker);
+}
+
+SpecVerifyResult Inkling2Model::forward_verify_sampled(
+    const int32_t* h_tokens, int T, int start_pos,
+    float temp, float top_p, std::mt19937& rng,
+    const ThinkingBudgetTracker* think_tracker)
+{
+    if (T <= 0 || T > 8) {
+        std::vector<float> h_logits;
+        forward_verify_logits(h_tokens, T, start_pos, h_logits);
+        if (tp_rank > 0) return SpecVerifyResult{};
+        return speculative_verify_sequence(
+            h_logits.data(), T - 1, cfg.unpadded_vocab_size,
+            h_tokens + 1, temp, top_p, rng, cfg.final_logit_softcapping,
+            nullptr, think_tracker);
+    }
+    SampledVerifyExtractArgs args{};
+    fill_verify_row_args(args, 0, T - 1, h_tokens + 1, temp, top_p, think_tracker);
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::ForwardVerifySampled;
+        c.T = T;
+        c.start_pos = start_pos;
+        tp_comm.ctrl.broadcast_cmd(c, std::vector<int32_t>(h_tokens, h_tokens + T), {}, {});
+        tp_comm.ctrl.broadcast_bytes(&args, sizeof(args));
+    }
+    return forward_verify_sampled_impl(h_tokens, T, start_pos, args, temp, top_p, &rng, think_tracker);
+}
+
 void Inkling2Model::forward_batch_verify_internal(int B, int L) {
     int T = B * L;
     int D = cfg.hidden_size;
@@ -2647,6 +2814,162 @@ void Inkling2Model::forward_batch_verify_logits(
     }
 }
 
+void Inkling2Model::forward_batch_verify_sampled_impl(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+    int B, int L,
+    const SampledVerifyExtractArgs& args,
+    const float* temps, const float* top_ps,
+    std::mt19937* const* rngs,
+    const ThinkingBudgetTracker* const* think_trackers,
+    SpecVerifyResult* h_out_results)
+{
+    int T = B * L;
+    CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+
+    if (use_cuda_graph && B >= 1 && B <= 8 && L >= 2 && L <= 8) {
+        if (!batch_verify_graph_execs[B][L]) {
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            forward_batch_verify_internal(B, L);
+            CHECK_CUDA(cudaStreamEndCapture(stream, &batch_verify_graphs[B][L]));
+            CHECK_CUDA(cudaGraphInstantiate(&batch_verify_graph_execs[B][L], batch_verify_graphs[B][L], nullptr, nullptr, 0));
+            fprintf(stderr, "[warpgrid] Captured B=%d L=%d (T=%d) batched verify CUDA graph!\n", B, L, T);
+        }
+        CHECK_CUDA(cudaGraphLaunch(batch_verify_graph_execs[B][L], stream));
+    } else {
+        forward_batch_verify_internal(B, L);
+    }
+
+    if (T <= 8) {
+        launch_sampled_verify_extract(
+            d_logits, d_sampled_summaries, d_sampled_cands,
+            T, 0, vocab_local, vocab_start, cfg.unpadded_vocab_size,
+            cfg.final_logit_softcapping, args, stream);
+    } else {
+        const int D = cfg.hidden_size;
+        for (int off = 0; off < T; off += 8) {
+            int chunk = std::min(8, T - off);
+            launch_fp8_small_gemm(d_mlp_in + (int64_t)off * D, unembed_fp8, unembed_sc, nullptr, d_logits,
+                                  chunk, vocab_local, D, stream);
+            launch_sampled_verify_extract(
+                d_logits, d_sampled_summaries, d_sampled_cands,
+                chunk, off, vocab_local, vocab_start, cfg.unpadded_vocab_size,
+                cfg.final_logit_softcapping, args, stream);
+        }
+    }
+
+    std::vector<SampledRowSummary> all_sums;
+    std::vector<SampledCand> all_cands;
+    tp_collect_sampled_shards(T, all_sums, all_cands);
+
+    if (tp_rank > 0) {
+        uint8_t need_fallback = 0;
+        tp_comm.ctrl.recv_bytes(&need_fallback, 1);
+        if (need_fallback) {
+            std::vector<float> dummy;
+            if (T <= 8) {
+                tp_gather_logits(T, d_logits, 0, dummy);
+            } else {
+                const int D = cfg.hidden_size;
+                for (int off = 0; off < T; off += 8) {
+                    int chunk = std::min(8, T - off);
+                    launch_fp8_small_gemm(d_mlp_in + (int64_t)off * D, unembed_fp8, unembed_sc, nullptr, d_logits,
+                                          chunk, vocab_local, D, stream);
+                    tp_gather_logits(chunk, d_logits, off, dummy);
+                }
+            }
+        }
+        return;
+    }
+
+    std::vector<std::mt19937> saved_rngs((size_t)B);
+    for (int b = 0; b < B; ++b) saved_rngs[(size_t)b] = *rngs[b];
+    bool all_ok = true;
+    for (int b = B - 1; b >= 0; --b) {
+        if (!speculative_verify_from_shards(
+                all_sums.data(), all_cands.data(), tp_size, T, b * L, L - 1,
+                cfg.unpadded_vocab_size, h_tokens + b * L + 1,
+                temps[b], top_ps[b], *rngs[b], h_out_results[b])) {
+            all_ok = false;
+            break;
+        }
+    }
+    uint8_t need_fallback = all_ok ? 0 : 1;
+    if (tp_size > 1) {
+        tp_comm.ctrl.broadcast_bytes(&need_fallback, 1);
+    }
+    if (!need_fallback) return;
+
+    for (int b = 0; b < B; ++b) *rngs[b] = saved_rngs[(size_t)b];
+    const size_t V = (size_t)cfg.unpadded_vocab_size;
+    std::vector<float> h_logits((size_t)T * V);
+    if (T <= 8) {
+        tp_gather_logits(T, d_logits, 0, h_logits);
+    } else {
+        const int D = cfg.hidden_size;
+        for (int off = 0; off < T; off += 8) {
+            int chunk = std::min(8, T - off);
+            launch_fp8_small_gemm(d_mlp_in + (int64_t)off * D, unembed_fp8, unembed_sc, nullptr, d_logits,
+                                  chunk, vocab_local, D, stream);
+            tp_gather_logits(chunk, d_logits, off, h_logits);
+        }
+    }
+    for (int b = B - 1; b >= 0; --b) {
+        const float* seq_logits = h_logits.data() + (size_t)b * (size_t)L * V;
+        h_out_results[b] = speculative_verify_sequence(
+            seq_logits, L - 1, cfg.unpadded_vocab_size,
+            h_tokens + b * L + 1, temps[b], top_ps[b], *rngs[b],
+            cfg.final_logit_softcapping, nullptr, think_trackers ? think_trackers[b] : nullptr);
+    }
+}
+
+void Inkling2Model::forward_batch_verify_sampled(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+    int B, int L,
+    const float* temps, const float* top_ps,
+    std::mt19937* const* rngs,
+    const ThinkingBudgetTracker* const* think_trackers,
+    SpecVerifyResult* h_out_results)
+{
+    int T = B * L;
+    if (T <= 0 || T > kSampledVerifyMaxRows) {
+        std::vector<float> h_logits;
+        forward_batch_verify_logits(h_tokens, h_slots, h_positions, B, L, h_logits);
+        if (tp_rank > 0) return;
+        const size_t V = (size_t)cfg.unpadded_vocab_size;
+        for (int b = B - 1; b >= 0; --b) {
+            const float* seq_logits = h_logits.data() + (size_t)b * (size_t)L * V;
+            h_out_results[b] = speculative_verify_sequence(
+                seq_logits, L - 1, cfg.unpadded_vocab_size,
+                h_tokens + b * L + 1, temps[b], top_ps[b], *rngs[b],
+                cfg.final_logit_softcapping, nullptr, think_trackers ? think_trackers[b] : nullptr);
+        }
+        return;
+    }
+    SampledVerifyExtractArgs args{};
+    for (int b = 0; b < B; ++b) {
+        fill_verify_row_args(
+            args, b * L, L - 1, h_tokens + b * L + 1,
+            temps[b], top_ps[b], think_trackers ? think_trackers[b] : nullptr);
+    }
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::ForwardBatchVerifySampled;
+        c.B = B;
+        c.L = L;
+        tp_comm.ctrl.broadcast_cmd(c,
+            std::vector<int32_t>(h_tokens, h_tokens + T),
+            std::vector<int32_t>(h_slots, h_slots + B),
+            std::vector<int32_t>(h_positions, h_positions + B));
+        tp_comm.ctrl.broadcast_bytes(&args, sizeof(args));
+    }
+    forward_batch_verify_sampled_impl(
+        h_tokens, h_slots, h_positions, B, L, args,
+        temps, top_ps, rngs, think_trackers, h_out_results);
+}
+
 void Inkling2Model::rollback_conv_states(int accepted_len, int slot_id) {
     if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
         TpStepCmd c{};
@@ -2853,6 +3176,20 @@ void Inkling2Model::run_tp_worker_loop() {
                 if (cmd.extra) forward_batch_verify_logits(toks.data(), slots.data(), pos.data(), cmd.B, cmd.L, logits);
                 else forward_batch_verify_greedy(toks.data(), slots.data(), pos.data(), cmd.B, cmd.L, out_buf.data());
                 break;
+            case TpOp::ForwardVerifySampled: {
+                SampledVerifyExtractArgs sargs{};
+                tp_comm.ctrl.recv_bytes(&sargs, sizeof(sargs));
+                (void)forward_verify_sampled_impl(toks.data(), cmd.T, cmd.start_pos, sargs, 0.0f, 1.0f, nullptr, nullptr);
+                break;
+            }
+            case TpOp::ForwardBatchVerifySampled: {
+                SampledVerifyExtractArgs sargs{};
+                tp_comm.ctrl.recv_bytes(&sargs, sizeof(sargs));
+                forward_batch_verify_sampled_impl(
+                    toks.data(), slots.data(), pos.data(), cmd.B, cmd.L, sargs,
+                    nullptr, nullptr, nullptr, nullptr, nullptr);
+                break;
+            }
             case TpOp::RollbackConv:
                 rollback_conv_states(cmd.T, cmd.slot_id);
                 break;

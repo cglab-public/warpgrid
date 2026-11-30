@@ -82,6 +82,8 @@ enum class TpOp : int32_t {
     CommitDspark = 11,
     PrepareSlotVision = 12,
     ClearSlotVision = 13,
+    ForwardVerifySampled = 14,
+    ForwardBatchVerifySampled = 15,
 };
 
 struct TpStepCmd {

@@ -321,6 +321,7 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_bf16_gemm_tiled64 = nil;
     id<MTLComputePipelineState> pso_softcap_argmax = nil;
     id<MTLComputePipelineState> pso_batched_argmax = nil;
+    id<MTLComputePipelineState> pso_sampled_verify_extract = nil;
     id<MTLComputePipelineState> pso_dflare_mix = nil;
     id<MTLComputePipelineState> pso_qk_rope = nil;
     id<MTLComputePipelineState> pso_draft_write_kv = nil;
@@ -439,6 +440,8 @@ struct Inkling2Model::Impl {
     id<MTLBuffer> b_moe_w2_out = nil;
     id<MTLBuffer> b_logits = nil;
     id<MTLBuffer> b_out_token = nil;
+    id<MTLBuffer> b_sampled_summaries = nil;
+    id<MTLBuffer> b_sampled_cands = nil;
     id<MTLBuffer> b_aux_states = nil;
     id<MTLBuffer> b_last_aux = nil;
 
@@ -843,7 +846,7 @@ struct Inkling2Model::Impl {
                           const int32_t* h_tokens, int T, int start_pos, int slot_id, bool do_argmax,
                           bool profile_stages, bool save_conv_snaps, int aux_tok_offset = 0,
                           const int32_t* batch_slots = nullptr, const int32_t* batch_positions = nullptr,
-                          int batch_L = 1)
+                          int batch_L = 1, const SampledVerifyExtractArgs* sampled_args = nullptr)
     {
         bool batched_seq = (batch_slots != nullptr && batch_positions != nullptr);
         if (T <= 0 || T > max_batch_tokens || (batched_seq && (batch_L <= 0 || (T % batch_L) != 0))) {
@@ -2203,12 +2206,46 @@ struct Inkling2Model::Impl {
                 uint32_t chunk = (uint32_t)std::min(8, T - off);
                 encode_linear_fp8(enc, b_mlp_in, (size_t)off * D * 2, unembed_fp8, 0, unembed_sc, 0, nil, 0, b_logits, 0,
                                   chunk, (uint32_t)cfg.unpadded_vocab_size, D, true);
-                BatchArgParams bap{chunk, (uint32_t)cfg.unpadded_vocab_size};
-                [enc setComputePipelineState:pso_batched_argmax];
-                [enc setBuffer:b_logits offset:0 atIndex:0];
-                [enc setBuffer:b_out_token offset:(size_t)off * sizeof(int32_t) atIndex:1];
-                [enc setBytes:&bap length:sizeof(bap) atIndex:2];
-                [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (sampled_args != nullptr) {
+                    struct SampledVerifyMetalParams {
+                        uint32_t M;
+                        uint32_t vocab_local;
+                        uint32_t vocab_offset;
+                        uint32_t vocab_full;
+                        float softcap;
+                        uint32_t row_base;
+                        uint32_t pad0;
+                        uint32_t pad1;
+                        float inv_temps[16];
+                        float top_ps[16];
+                        int32_t bias_toks[16];
+                        float bias_vals[16];
+                    };
+                    SampledVerifyMetalParams svp{};
+                    svp.M = chunk;
+                    svp.vocab_local = (uint32_t)cfg.unpadded_vocab_size;
+                    svp.vocab_offset = 0u;
+                    svp.vocab_full = (uint32_t)cfg.unpadded_vocab_size;
+                    svp.softcap = cfg.final_logit_softcapping;
+                    svp.row_base = (uint32_t)off;
+                    memcpy(svp.inv_temps, sampled_args->inv_temps, sizeof(svp.inv_temps));
+                    memcpy(svp.top_ps, sampled_args->top_ps, sizeof(svp.top_ps));
+                    memcpy(svp.bias_toks, sampled_args->bias_toks, sizeof(svp.bias_toks));
+                    memcpy(svp.bias_vals, sampled_args->bias_vals, sizeof(svp.bias_vals));
+                    [enc setComputePipelineState:pso_sampled_verify_extract];
+                    [enc setBuffer:b_logits offset:0 atIndex:0];
+                    [enc setBuffer:b_sampled_summaries offset:0 atIndex:1];
+                    [enc setBuffer:b_sampled_cands offset:0 atIndex:2];
+                    [enc setBytes:&svp length:sizeof(svp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    BatchArgParams bap{chunk, (uint32_t)cfg.unpadded_vocab_size};
+                    [enc setComputePipelineState:pso_batched_argmax];
+                    [enc setBuffer:b_logits offset:0 atIndex:0];
+                    [enc setBuffer:b_out_token offset:(size_t)off * sizeof(int32_t) atIndex:1];
+                    [enc setBytes:&bap length:sizeof(bap) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
             }
         } else {
             size_t last_tok_off = (size_t)(T - 1) * D * 2;
@@ -3170,6 +3207,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_bf16_gemm_tiled64 = impl_->make_pso("bf16_gemm_tiled64_kernel");
         impl_->pso_softcap_argmax = impl_->make_pso("softcap_argmax_kernel");
         impl_->pso_batched_argmax = impl_->make_pso("batched_argmax_kernel");
+        impl_->pso_sampled_verify_extract = impl_->make_pso("sampled_verify_extract_kernel");
         impl_->pso_dflare_mix = impl_->make_pso("dflare_mix_rmsnorm_kernel");
         impl_->pso_qk_rope = impl_->make_pso("qk_norm_rope_kernel");
         impl_->pso_draft_write_kv = impl_->make_pso("draft_write_kv_kernel");
@@ -3483,6 +3521,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->b_moe_w2_out = impl_->alloc_shared((size_t)T * cfg.num_experts_per_tok * D * 2);
         impl_->b_logits = impl_->alloc_shared((size_t)8 * cfg.vocab_size * sizeof(float));
         impl_->b_out_token = impl_->alloc_shared(64 * sizeof(int32_t));
+        impl_->b_sampled_summaries = impl_->alloc_shared((size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary));
+        impl_->b_sampled_cands = impl_->alloc_shared((size_t)kSampledVerifyMaxRows * kSampledVerifyMaxCand * sizeof(SampledCand));
         impl_->b_aux_states = impl_->alloc_shared((size_t)4 * T * D * 2);
         int n_ds_slots = std::min(4, max_slots);
         impl_->b_last_aux = impl_->alloc_shared((size_t)n_ds_slots * 4 * D * 2);
@@ -3796,6 +3836,41 @@ void Inkling2Model::forward_verify_logits(const int32_t* h_tokens, int T, int st
     }
 }
 
+SpecVerifyResult Inkling2Model::forward_verify_sampled(
+    const int32_t* h_tokens, int T, int start_pos,
+    float temp, float top_p, std::mt19937& rng,
+    const ThinkingBudgetTracker* think_tracker)
+{
+    @autoreleasepool {
+        if (T <= 0 || T > 8) {
+            std::vector<float> h_logits;
+            forward_verify_logits(h_tokens, T, start_pos, h_logits);
+            return speculative_verify_sequence(
+                h_logits.data(), T - 1, cfg.unpadded_vocab_size,
+                h_tokens + 1, temp, top_p, rng, cfg.final_logit_softcapping,
+                nullptr, think_tracker);
+        }
+        SampledVerifyExtractArgs args{};
+        fill_verify_row_args(args, 0, T - 1, h_tokens + 1, temp, top_p, think_tracker);
+        impl_->forward_internal(cfg, max_batch_tokens, h_tokens, T, start_pos, 0, true, profile_stages, true,
+                                0, nullptr, nullptr, 1, &args);
+        const auto* sums = static_cast<const SampledRowSummary*>(impl_->b_sampled_summaries.contents);
+        const auto* cands = static_cast<const SampledCand*>(impl_->b_sampled_cands.contents);
+        SpecVerifyResult res{};
+        if (speculative_verify_from_shards(
+                sums, cands, 1, T, 0, T - 1,
+                cfg.unpadded_vocab_size, h_tokens + 1, temp, top_p, rng, res)) {
+            return res;
+        }
+        std::vector<float> h_logits;
+        extract_metal_verify_logits(impl_.get(), cfg, T, h_logits);
+        return speculative_verify_sequence(
+            h_logits.data(), T - 1, cfg.unpadded_vocab_size,
+            h_tokens + 1, temp, top_p, rng, cfg.final_logit_softcapping,
+            nullptr, think_tracker);
+    }
+}
+
 void Inkling2Model::forward_batch_verify_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int L, int32_t* h_out_tokens)
@@ -3815,6 +3890,66 @@ void Inkling2Model::forward_batch_verify_logits(
         int T = B * L;
         impl_->forward_internal(cfg, max_batch_tokens, h_tokens, T, 0, 0, true, profile_stages, true, 0, h_slots, h_positions, L);
         extract_metal_verify_logits(impl_.get(), cfg, T, h_logits);
+    }
+}
+
+void Inkling2Model::forward_batch_verify_sampled(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+    int B, int L,
+    const float* temps, const float* top_ps,
+    std::mt19937* const* rngs,
+    const ThinkingBudgetTracker* const* think_trackers,
+    SpecVerifyResult* h_out_results)
+{
+    @autoreleasepool {
+        int T = B * L;
+        if (T <= 0 || T > kSampledVerifyMaxRows) {
+            std::vector<float> h_logits;
+            forward_batch_verify_logits(h_tokens, h_slots, h_positions, B, L, h_logits);
+            const size_t V = (size_t)cfg.unpadded_vocab_size;
+            for (int b = B - 1; b >= 0; --b) {
+                const float* seq_logits = h_logits.data() + (size_t)b * (size_t)L * V;
+                h_out_results[b] = speculative_verify_sequence(
+                    seq_logits, L - 1, cfg.unpadded_vocab_size,
+                    h_tokens + b * L + 1, temps[b], top_ps[b], *rngs[b],
+                    cfg.final_logit_softcapping, nullptr, think_trackers ? think_trackers[b] : nullptr);
+            }
+            return;
+        }
+        SampledVerifyExtractArgs args{};
+        for (int b = 0; b < B; ++b) {
+            fill_verify_row_args(
+                args, b * L, L - 1, h_tokens + b * L + 1,
+                temps[b], top_ps[b], think_trackers ? think_trackers[b] : nullptr);
+        }
+        impl_->forward_internal(cfg, max_batch_tokens, h_tokens, T, 0, 0, true, profile_stages, true,
+                                0, h_slots, h_positions, L, &args);
+        const auto* sums = static_cast<const SampledRowSummary*>(impl_->b_sampled_summaries.contents);
+        const auto* cands = static_cast<const SampledCand*>(impl_->b_sampled_cands.contents);
+        std::vector<std::mt19937> saved_rngs((size_t)B);
+        for (int b = 0; b < B; ++b) saved_rngs[(size_t)b] = *rngs[b];
+        bool all_ok = true;
+        for (int b = B - 1; b >= 0; --b) {
+            if (!speculative_verify_from_shards(
+                    sums, cands, 1, T, b * L, L - 1,
+                    cfg.unpadded_vocab_size, h_tokens + b * L + 1,
+                    temps[b], top_ps[b], *rngs[b], h_out_results[b])) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (all_ok) return;
+        for (int b = 0; b < B; ++b) *rngs[b] = saved_rngs[(size_t)b];
+        std::vector<float> h_logits;
+        extract_metal_verify_logits(impl_.get(), cfg, T, h_logits);
+        const size_t V = (size_t)cfg.unpadded_vocab_size;
+        for (int b = B - 1; b >= 0; --b) {
+            const float* seq_logits = h_logits.data() + (size_t)b * (size_t)L * V;
+            h_out_results[b] = speculative_verify_sequence(
+                seq_logits, L - 1, cfg.unpadded_vocab_size,
+                h_tokens + b * L + 1, temps[b], top_ps[b], *rngs[b],
+                cfg.final_logit_softcapping, nullptr, think_trackers ? think_trackers[b] : nullptr);
+        }
     }
 }
 
