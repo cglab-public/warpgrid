@@ -71,6 +71,33 @@ struct FoldParams { uint32_t V; uint32_t D; uint32_t rank; };
 struct Df2ConcatParams { uint32_t T; uint32_t D; uint32_t stack_stride; };
 struct Df2ConvParams { uint32_t T; uint32_t D; uint32_t group_size; uint32_t half_idx; };
 struct Df2TopKParams { uint32_t M; uint32_t V; };
+struct VisionEmbedPosParams { uint32_t gh; uint32_t gw; uint32_t pg; uint32_t D; };
+struct VisionLnParams { uint32_t S; uint32_t D; float eps; };
+struct VisionRopeParams { uint32_t S; uint32_t n_heads; uint32_t head_dim; uint32_t gw; float theta; };
+struct VisionBiasParams { uint32_t S; uint32_t D; uint32_t has_bias; };
+struct VisionAttnParams { uint32_t S; uint32_t n_heads; uint32_t head_dim; };
+struct VisionMergeParams { uint32_t gh; uint32_t gw; uint32_t D; };
+struct VisionScatterParams { uint32_t n_img_toks; int32_t start_pos; uint32_t T; uint32_t D; };
+
+struct MetalVisionLayerWeights {
+    id<MTLBuffer> ln1_w = nil, ln1_b = nil;
+    id<MTLBuffer> ln2_w = nil, ln2_b = nil;
+    id<MTLBuffer> ls1_g = nil, ls2_g = nil;
+    id<MTLBuffer> q_w = nil, q_b = nil;
+    id<MTLBuffer> k_w = nil, k_b = nil;
+    id<MTLBuffer> v_w = nil, v_b = nil;
+    id<MTLBuffer> o_w = nil, o_b = nil;
+    id<MTLBuffer> fc1_w = nil, fc1_b = nil;
+    id<MTLBuffer> fc2_w = nil, fc2_b = nil;
+};
+
+static uint16_t f32_to_bf16_bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
 
 static float bf16_bits_to_f32(uint16_t b) {
     uint32_t u = (uint32_t)b << 16;
@@ -294,6 +321,41 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_df2_conv = nil;
     id<MTLComputePipelineState> pso_df2_attn = nil;
     id<MTLComputePipelineState> pso_df2_topk16 = nil;
+    id<MTLComputePipelineState> pso_vision_embed_pos = nil;
+    id<MTLComputePipelineState> pso_vision_layernorm = nil;
+    id<MTLComputePipelineState> pso_vision_add_bias_rope = nil;
+    id<MTLComputePipelineState> pso_vision_add_bias = nil;
+    id<MTLComputePipelineState> pso_vision_bidir_attn = nil;
+    id<MTLComputePipelineState> pso_vision_bias_ls_residual = nil;
+    id<MTLComputePipelineState> pso_vision_bias_gelu = nil;
+    id<MTLComputePipelineState> pso_vision_spatial_merge = nil;
+    id<MTLComputePipelineState> pso_vision_scatter_embeds = nil;
+
+    bool vision_loaded = false;
+    int vis_hidden = 1024;
+    int vis_layers = 23;
+    int vis_heads = 16;
+    int vis_head_dim = 64;
+    int vis_inter = 4096;
+    int vis_patch = 20;
+    int vis_merge = 2;
+    int vis_proj_hidden = 4096;
+    int vis_text_hidden = 2304;
+    int vis_posemb_grid = 32;
+    float vis_ln_eps = 1e-5f;
+    float vis_rope_theta = 10000.0f;
+    id<MTLBuffer> vis_patch_emb_w = nil;
+    id<MTLBuffer> vis_pos_emb = nil;
+    id<MTLBuffer> vis_cls_emb = nil;
+    id<MTLBuffer> vis_cls_pos_emb = nil;
+    id<MTLBuffer> vis_ln_pre_w = nil;
+    id<MTLBuffer> vis_ln_pre_b = nil;
+    std::vector<MetalVisionLayerWeights> vis_layer_weights;
+    id<MTLBuffer> vis_proj_in_w = nil;
+    id<MTLBuffer> vis_proj_out_w = nil;
+    id<MTLBuffer> b_slot_vis_embeds[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
+    id<MTLBuffer> b_slot_vis_pos[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
+    int slot_vis_count[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
     id<MTLBuffer> embed_w = nil;
     id<MTLBuffer> embed_norm_w = nil;
@@ -785,6 +847,22 @@ struct Inkling2Model::Impl {
         [enc setBytes:&erp length:sizeof(erp) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake((uint32_t)T, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        if (!batched_seq && slot_id >= 0 && slot_id < 8 && slot_vis_count[slot_id] > 0) {
+            VisionScatterParams vsp{
+                (uint32_t)slot_vis_count[slot_id],
+                (int32_t)start_pos,
+                (uint32_t)T,
+                D
+            };
+            [enc setComputePipelineState:pso_vision_scatter_embeds];
+            [enc setBuffer:b_stack offset:0 atIndex:0];
+            [enc setBuffer:b_slot_vis_embeds[slot_id] offset:0 atIndex:1];
+            [enc setBuffer:b_slot_vis_pos[slot_id] offset:0 atIndex:2];
+            [enc setBytes:&vsp length:sizeof(vsp) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(D, (uint32_t)slot_vis_count[slot_id], 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
 
         auto blit_copy = [&](id<MTLBuffer> src, size_t src_off, id<MTLBuffer> dst, size_t dst_off, size_t nbytes) {
             uint32_t n_elem = (uint32_t)(nbytes / 2);
@@ -2924,6 +3002,15 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_moe_q3_w2 = impl_->make_pso("moe_q3_w2_kernel");
         impl_->pso_moe_q3_w13_dedup = impl_->make_pso("moe_q3_w13_dedup_kernel");
         impl_->pso_moe_q3_w2_dedup = impl_->make_pso("moe_q3_w2_dedup_kernel");
+        impl_->pso_vision_embed_pos = impl_->make_pso("vision_embed_pos_kernel");
+        impl_->pso_vision_layernorm = impl_->make_pso("vision_layernorm_kernel");
+        impl_->pso_vision_add_bias_rope = impl_->make_pso("vision_add_bias_rope_kernel");
+        impl_->pso_vision_add_bias = impl_->make_pso("vision_add_bias_kernel");
+        impl_->pso_vision_bidir_attn = impl_->make_pso("vision_bidir_attn_kernel");
+        impl_->pso_vision_bias_ls_residual = impl_->make_pso("vision_bias_ls_residual_kernel");
+        impl_->pso_vision_bias_gelu = impl_->make_pso("vision_bias_gelu_kernel");
+        impl_->pso_vision_spatial_merge = impl_->make_pso("vision_spatial_merge_kernel");
+        impl_->pso_vision_scatter_embeds = impl_->make_pso("vision_scatter_embeds_kernel");
 
         impl_->b_dummy = impl_->alloc_shared(64);
         impl_->embed_w = impl_->load_tensor(st, "model.llm.embed.weight");
@@ -3229,6 +3316,57 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
 
         for (int s = 0; s < max_slots; ++s) reset_cache(s);
 
+        if (cfg.has_vision && st.has("model.visual.proj_out.weight")) {
+            impl_->vis_hidden = cfg.vision_hidden_size;
+            impl_->vis_layers = cfg.vision_num_hidden_layers;
+            impl_->vis_heads = cfg.vision_num_attention_heads;
+            impl_->vis_head_dim = cfg.vision_hidden_size / cfg.vision_num_attention_heads;
+            impl_->vis_inter = cfg.vision_intermediate_size;
+            impl_->vis_patch = cfg.vision_native_patch_size;
+            impl_->vis_merge = cfg.vision_adapter_merge_size;
+            impl_->vis_proj_hidden = cfg.vision_projection_hidden_dim;
+            impl_->vis_text_hidden = cfg.hidden_size;
+            impl_->vis_posemb_grid = cfg.vision_posemb_grid_size;
+            impl_->vis_ln_eps = cfg.vision_layer_norm_eps;
+            impl_->vis_rope_theta = cfg.vision_rope_theta;
+
+            impl_->vis_patch_emb_w = impl_->load_tensor(st, "model.visual.backbone.embeddings.patch_embedding.weight");
+            impl_->vis_pos_emb = impl_->load_tensor(st, "model.visual.backbone.embeddings.position_embedding");
+            impl_->vis_cls_emb = impl_->load_tensor(st, "model.visual.backbone.embeddings.class_embedding");
+            impl_->vis_cls_pos_emb = impl_->load_tensor(st, "model.visual.backbone.embeddings.cls_position_embedding");
+            impl_->vis_ln_pre_w = impl_->load_tensor(st, "model.visual.backbone.ln_pre.weight");
+            impl_->vis_ln_pre_b = impl_->load_tensor(st, "model.visual.backbone.ln_pre.bias");
+
+            impl_->vis_layer_weights.resize(static_cast<size_t>(impl_->vis_layers));
+            for (int i = 0; i < impl_->vis_layers; ++i) {
+                std::string p = "model.visual.backbone.layers." + std::to_string(i) + ".";
+                auto& lw = impl_->vis_layer_weights[static_cast<size_t>(i)];
+                lw.ln1_w = impl_->load_tensor(st, p + "ln_1.weight");
+                lw.ln1_b = impl_->load_tensor(st, p + "ln_1.bias");
+                lw.ln2_w = impl_->load_tensor(st, p + "ln_2.weight");
+                lw.ln2_b = impl_->load_tensor(st, p + "ln_2.bias");
+                lw.ls1_g = impl_->load_tensor(st, p + "ls_1.gamma");
+                lw.ls2_g = impl_->load_tensor(st, p + "ls_2.gamma");
+                lw.q_w = impl_->load_tensor(st, p + "self_attn.q_proj.weight");
+                lw.q_b = impl_->load_tensor(st, p + "self_attn.q_proj.bias");
+                lw.k_w = impl_->load_tensor(st, p + "self_attn.k_proj.weight");
+                lw.k_b = impl_->load_tensor(st, p + "self_attn.k_proj.bias");
+                lw.v_w = impl_->load_tensor(st, p + "self_attn.v_proj.weight");
+                lw.v_b = impl_->load_tensor(st, p + "self_attn.v_proj.bias");
+                lw.o_w = impl_->load_tensor(st, p + "self_attn.out_proj.weight");
+                lw.o_b = impl_->load_tensor(st, p + "self_attn.out_proj.bias");
+                lw.fc1_w = impl_->load_tensor(st, p + "mlp.c_fc.weight");
+                lw.fc1_b = impl_->load_tensor(st, p + "mlp.c_fc.bias");
+                lw.fc2_w = impl_->load_tensor(st, p + "mlp.c_proj.weight");
+                lw.fc2_b = impl_->load_tensor(st, p + "mlp.c_proj.bias");
+            }
+            impl_->vis_proj_in_w = impl_->load_tensor(st, "model.visual.proj_in.weight");
+            impl_->vis_proj_out_w = impl_->load_tensor(st, "model.visual.proj_out.weight");
+            impl_->vision_loaded = true;
+            fprintf(stderr, "[warpgrid-metal] Loaded Inkling2 Vision Tower (%d layers, D=%d -> %d, BF16)\n",
+                    impl_->vis_layers, impl_->vis_hidden, impl_->vis_text_hidden);
+        }
+
         auto t1 = std::chrono::steady_clock::now();
         double sec = std::chrono::duration<double>(t1 - t0).count();
         fprintf(stderr, "[warpgrid-metal] Loaded Inkling-2-Mini on %s in %.2f s (KV: %.2f GiB, %d slots x max_seq=%d)\n",
@@ -3533,6 +3671,219 @@ void Inkling2Model::print_profile() const {
     row("MoE NVFP4 (44x)",    impl_->prof_moe_nvfp4_ms);
     row("MoE MXFP8 (4x)",     impl_->prof_moe_mxfp8_ms);
     row("LM Head + Sample",   impl_->prof_lm_head_ms);
+}
+
+bool Inkling2Model::has_vision() const {
+    return impl_->vision_loaded;
+}
+
+void Inkling2Model::clear_slot_vision(int slot_id) {
+    if (slot_id < 0 || slot_id >= 8) return;
+    impl_->b_slot_vis_embeds[slot_id] = nil;
+    impl_->b_slot_vis_pos[slot_id] = nil;
+    impl_->slot_vis_count[slot_id] = 0;
+}
+
+void Inkling2Model::prepare_slot_vision(
+    int slot_id,
+    const std::vector<PreprocessedImage>& images,
+    const std::vector<int32_t>& prompt_ids,
+    int32_t image_token_id)
+{
+    @autoreleasepool {
+        if (slot_id < 0 || slot_id >= 8) {
+            throw std::runtime_error("prepare_slot_vision: invalid slot_id");
+        }
+        clear_slot_vision(slot_id);
+        if (images.empty() || !impl_->vision_loaded) return;
+
+        std::vector<int32_t> pos_list;
+        for (int32_t p = 0; p < static_cast<int32_t>(prompt_ids.size()); ++p) {
+            if (prompt_ids[static_cast<size_t>(p)] == image_token_id) {
+                pos_list.push_back(p);
+            }
+        }
+        int total_vis = 0;
+        for (const auto& img : images) total_vis += img.num_tokens();
+        if (static_cast<int>(pos_list.size()) != total_vis) {
+            throw std::runtime_error("prepare_slot_vision: image token count mismatch");
+        }
+        if (total_vis <= 0) return;
+
+        uint32_t text_D = (uint32_t)impl_->vis_text_hidden;
+        impl_->b_slot_vis_embeds[slot_id] = impl_->alloc_shared((size_t)total_vis * text_D * 2);
+        impl_->b_slot_vis_pos[slot_id] = impl_->alloc_shared((size_t)total_vis * sizeof(int32_t));
+        memcpy(impl_->b_slot_vis_pos[slot_id].contents, pos_list.data(), (size_t)total_vis * sizeof(int32_t));
+
+        uint32_t D = (uint32_t)impl_->vis_hidden;
+        uint32_t I = (uint32_t)impl_->vis_inter;
+        uint32_t P = (uint32_t)(impl_->vis_patch * impl_->vis_patch * 3);
+        uint32_t H = (uint32_t)impl_->vis_heads;
+        uint32_t HD = (uint32_t)impl_->vis_head_dim;
+        uint32_t PH = (uint32_t)impl_->vis_proj_hidden;
+        uint32_t offset = 0;
+
+        for (const auto& img : images) {
+            uint32_t m_gh = (uint32_t)img.grid_h;
+            uint32_t m_gw = (uint32_t)img.grid_w;
+            uint32_t gh = m_gh * 2u;
+            uint32_t gw = m_gw * 2u;
+            uint32_t N = gh * gw;
+            uint32_t S = 1u + N;
+            uint32_t M = m_gh * m_gw;
+
+            id<MTLBuffer> b_patches = impl_->alloc_shared((size_t)N * P * 2);
+            uint16_t* p_dst = static_cast<uint16_t*>(b_patches.contents);
+            for (size_t k = 0; k < (size_t)N * P; ++k) {
+                p_dst[k] = f32_to_bf16_bits(img.patches_f32[k]);
+            }
+
+            id<MTLBuffer> b_patch_proj = impl_->alloc_shared((size_t)N * D * 2);
+            id<MTLBuffer> b_x = impl_->alloc_shared((size_t)S * D * 2);
+            id<MTLBuffer> b_norm = impl_->alloc_shared((size_t)S * D * 2);
+            id<MTLBuffer> b_q = impl_->alloc_shared((size_t)S * D * 2);
+            id<MTLBuffer> b_k = impl_->alloc_shared((size_t)S * D * 2);
+            id<MTLBuffer> b_v = impl_->alloc_shared((size_t)S * D * 2);
+            id<MTLBuffer> b_attn = impl_->alloc_shared((size_t)S * D * 2);
+            id<MTLBuffer> b_proj = impl_->alloc_shared((size_t)S * D * 2);
+            id<MTLBuffer> b_mlp = impl_->alloc_shared((size_t)S * I * 2);
+            id<MTLBuffer> b_merged = impl_->alloc_shared((size_t)M * 4u * D * 2);
+            id<MTLBuffer> b_proj_h = impl_->alloc_shared((size_t)M * PH * 2);
+
+            id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            impl_->encode_linear_bf16(enc, b_patches, 0, impl_->vis_patch_emb_w, 0,
+                                      b_patch_proj, 0, nil, 0, N, D, P, false);
+
+            VisionEmbedPosParams ep{gh, gw, (uint32_t)impl_->vis_posemb_grid, D};
+            [enc setComputePipelineState:impl_->pso_vision_embed_pos];
+            [enc setBuffer:b_patch_proj offset:0 atIndex:0];
+            [enc setBuffer:impl_->vis_pos_emb offset:0 atIndex:1];
+            [enc setBuffer:impl_->vis_cls_emb offset:0 atIndex:2];
+            [enc setBuffer:impl_->vis_cls_pos_emb offset:0 atIndex:3];
+            [enc setBuffer:b_x offset:0 atIndex:4];
+            [enc setBytes:&ep length:sizeof(ep) atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(D, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            VisionLnParams lnp{S, D, impl_->vis_ln_eps};
+            [enc setComputePipelineState:impl_->pso_vision_layernorm];
+            [enc setBuffer:b_x offset:0 atIndex:0];
+            [enc setBuffer:impl_->vis_ln_pre_w offset:0 atIndex:1];
+            [enc setBuffer:impl_->vis_ln_pre_b offset:0 atIndex:2];
+            [enc setBuffer:b_x offset:0 atIndex:3];
+            [enc setBytes:&lnp length:sizeof(lnp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            VisionRopeParams rp{S, H, HD, gw, impl_->vis_rope_theta};
+            VisionBiasParams bp_d{S, D, 1u};
+            VisionBiasParams bp_i{S, I, 1u};
+            VisionAttnParams ap{S, H, HD};
+
+            for (int l = 0; l < impl_->vis_layers; ++l) {
+                const auto& lw = impl_->vis_layer_weights[static_cast<size_t>(l)];
+
+                [enc setComputePipelineState:impl_->pso_vision_layernorm];
+                [enc setBuffer:b_x offset:0 atIndex:0];
+                [enc setBuffer:lw.ln1_w offset:0 atIndex:1];
+                [enc setBuffer:lw.ln1_b offset:0 atIndex:2];
+                [enc setBuffer:b_norm offset:0 atIndex:3];
+                [enc setBytes:&lnp length:sizeof(lnp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                impl_->encode_linear_bf16(enc, b_norm, 0, lw.q_w, 0, b_q, 0, nil, 0, S, D, D, false);
+                impl_->encode_linear_bf16(enc, b_norm, 0, lw.k_w, 0, b_k, 0, nil, 0, S, D, D, false);
+                impl_->encode_linear_bf16(enc, b_norm, 0, lw.v_w, 0, b_v, 0, nil, 0, S, D, D, false);
+
+                [enc setComputePipelineState:impl_->pso_vision_add_bias_rope];
+                [enc setBuffer:b_q offset:0 atIndex:0];
+                [enc setBuffer:lw.q_b offset:0 atIndex:1];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(H * (HD / 2u), S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:impl_->pso_vision_add_bias_rope];
+                [enc setBuffer:b_k offset:0 atIndex:0];
+                [enc setBuffer:lw.k_b offset:0 atIndex:1];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(H * (HD / 2u), S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:impl_->pso_vision_add_bias];
+                [enc setBuffer:b_v offset:0 atIndex:0];
+                [enc setBuffer:lw.v_b offset:0 atIndex:1];
+                [enc setBytes:&bp_d length:sizeof(bp_d) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(D, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:impl_->pso_vision_bidir_attn];
+                [enc setBuffer:b_q offset:0 atIndex:0];
+                [enc setBuffer:b_k offset:0 atIndex:1];
+                [enc setBuffer:b_v offset:0 atIndex:2];
+                [enc setBuffer:b_attn offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(H, S, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                impl_->encode_linear_bf16(enc, b_attn, 0, lw.o_w, 0, b_proj, 0, nil, 0, S, D, D, false);
+
+                [enc setComputePipelineState:impl_->pso_vision_bias_ls_residual];
+                [enc setBuffer:b_x offset:0 atIndex:0];
+                [enc setBuffer:b_proj offset:0 atIndex:1];
+                [enc setBuffer:lw.o_b offset:0 atIndex:2];
+                [enc setBuffer:lw.ls1_g offset:0 atIndex:3];
+                [enc setBytes:&bp_d length:sizeof(bp_d) atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(D, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:impl_->pso_vision_layernorm];
+                [enc setBuffer:b_x offset:0 atIndex:0];
+                [enc setBuffer:lw.ln2_w offset:0 atIndex:1];
+                [enc setBuffer:lw.ln2_b offset:0 atIndex:2];
+                [enc setBuffer:b_norm offset:0 atIndex:3];
+                [enc setBytes:&lnp length:sizeof(lnp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                impl_->encode_linear_bf16(enc, b_norm, 0, lw.fc1_w, 0, b_mlp, 0, nil, 0, S, I, D, false);
+
+                [enc setComputePipelineState:impl_->pso_vision_bias_gelu];
+                [enc setBuffer:b_mlp offset:0 atIndex:0];
+                [enc setBuffer:lw.fc1_b offset:0 atIndex:1];
+                [enc setBytes:&bp_i length:sizeof(bp_i) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(I, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                impl_->encode_linear_bf16(enc, b_mlp, 0, lw.fc2_w, 0, b_proj, 0, nil, 0, S, D, I, false);
+
+                [enc setComputePipelineState:impl_->pso_vision_bias_ls_residual];
+                [enc setBuffer:b_x offset:0 atIndex:0];
+                [enc setBuffer:b_proj offset:0 atIndex:1];
+                [enc setBuffer:lw.fc2_b offset:0 atIndex:2];
+                [enc setBuffer:lw.ls2_g offset:0 atIndex:3];
+                [enc setBytes:&bp_d length:sizeof(bp_d) atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(D, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            VisionMergeParams mp{m_gh, m_gw, D};
+            [enc setComputePipelineState:impl_->pso_vision_spatial_merge];
+            [enc setBuffer:b_x offset:0 atIndex:0];
+            [enc setBuffer:b_merged offset:0 atIndex:1];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(4u * D, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            impl_->encode_linear_bf16(enc, b_merged, 0, impl_->vis_proj_in_w, 0, b_proj_h, 0, nil, 0, M, PH, 4u * D, false);
+
+            VisionBiasParams bp_ph{M, PH, 0u};
+            [enc setComputePipelineState:impl_->pso_vision_bias_gelu];
+            [enc setBuffer:b_proj_h offset:0 atIndex:0];
+            [enc setBuffer:impl_->b_dummy offset:0 atIndex:1];
+            [enc setBytes:&bp_ph length:sizeof(bp_ph) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(PH, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            impl_->encode_linear_bf16(enc, b_proj_h, 0, impl_->vis_proj_out_w, 0,
+                                      impl_->b_slot_vis_embeds[slot_id], (size_t)offset * text_D * 2,
+                                      nil, 0, M, text_D, PH, false);
+
+            [enc endEncoding];
+            impl_->commit_and_wait(cb);
+            offset += M;
+        }
+        impl_->slot_vis_count[slot_id] = total_vis;
+    }
 }
 
 }

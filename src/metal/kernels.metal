@@ -7454,3 +7454,315 @@ kernel void moe_q3_w2_dedup_kernel(
     }
 }
 
+
+struct VisionEmbedPosParams {
+    uint gh;
+    uint gw;
+    uint pg;
+    uint D;
+};
+
+struct VisionLnParams {
+    uint S;
+    uint D;
+    float eps;
+};
+
+struct VisionRopeParams {
+    uint S;
+    uint n_heads;
+    uint head_dim;
+    uint gw;
+    float theta;
+};
+
+struct VisionBiasParams {
+    uint S;
+    uint D;
+    uint has_bias;
+};
+
+struct VisionAttnParams {
+    uint S;
+    uint n_heads;
+    uint head_dim;
+};
+
+struct VisionMergeParams {
+    uint gh;
+    uint gw;
+    uint D;
+};
+
+struct VisionScatterParams {
+    uint n_img_toks;
+    int start_pos;
+    uint T;
+    uint D;
+};
+
+inline float metal_erf(float x) {
+    float s = (x < 0.0f) ? -1.0f : 1.0f;
+    float ax = fabs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float poly = ((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    float y = 1.0f - poly * exp(-ax * ax);
+    return s * y;
+}
+
+kernel void vision_embed_pos_kernel(
+    device const bfloat* patch_proj [[buffer(0)]],
+    device const bfloat* pos_emb    [[buffer(1)]],
+    device const bfloat* cls_emb    [[buffer(2)]],
+    device const bfloat* cls_pos    [[buffer(3)]],
+    device bfloat* out              [[buffer(4)]],
+    constant VisionEmbedPosParams& p [[buffer(5)]],
+    uint2 gid                       [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint s = gid.y;
+    uint S = 1u + p.gh * p.gw;
+    if (d >= p.D || s >= S) return;
+
+    if (s == 0u) {
+        out[d] = bfloat(float(cls_emb[d]) + float(cls_pos[d]));
+        return;
+    }
+
+    uint patch_idx = s - 1u;
+    uint py = patch_idx / p.gw;
+    uint px = patch_idx % p.gw;
+
+    float fy = (float(py) + 0.5f) * float(p.pg) / float(p.gh) - 0.5f;
+    float fx = (float(px) + 0.5f) * float(p.pg) / float(p.gw) - 0.5f;
+    fy = clamp(fy, 0.0f, float(p.pg - 1u));
+    fx = clamp(fx, 0.0f, float(p.pg - 1u));
+
+    uint y0 = uint(floor(fy));
+    uint x0 = uint(floor(fx));
+    uint y1 = min(y0 + 1u, p.pg - 1u);
+    uint x1 = min(x0 + 1u, p.pg - 1u);
+    float wy = fy - float(y0);
+    float wx = fx - float(x0);
+
+    float p00 = float(pos_emb[(long(y0) * long(p.pg) + long(x0)) * long(p.D) + long(d)]);
+    float p01 = float(pos_emb[(long(y0) * long(p.pg) + long(x1)) * long(p.D) + long(d)]);
+    float p10 = float(pos_emb[(long(y1) * long(p.pg) + long(x0)) * long(p.D) + long(d)]);
+    float p11 = float(pos_emb[(long(y1) * long(p.pg) + long(x1)) * long(p.D) + long(d)]);
+    float pe = (1.0f - wy) * ((1.0f - wx) * p00 + wx * p01) + wy * ((1.0f - wx) * p10 + wx * p11);
+
+    out[long(s) * long(p.D) + long(d)] = bfloat(float(patch_proj[long(patch_idx) * long(p.D) + long(d)]) + pe);
+}
+
+kernel void vision_layernorm_kernel(
+    device const bfloat* x       [[buffer(0)]],
+    device const bfloat* w       [[buffer(1)]],
+    device const bfloat* b       [[buffer(2)]],
+    device bfloat* out           [[buffer(3)]],
+    constant VisionLnParams& p   [[buffer(4)]],
+    uint tgid                    [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint tpg                     [[threads_per_threadgroup]])
+{
+    uint s = tgid;
+    if (s >= p.S) return;
+    threadgroup float sm[256];
+    device const bfloat* xr = x + long(s) * long(p.D);
+    device bfloat* orow = out + long(s) * long(p.D);
+
+    float sum = 0.0f;
+    for (uint d = tid; d < p.D; d += tpg) sum += float(xr[d]);
+    sm[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = tpg >> 1; stride > 0u; stride >>= 1) {
+        if (tid < stride) sm[tid] += sm[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mean = sm[0] / float(p.D);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float vsum = 0.0f;
+    for (uint d = tid; d < p.D; d += tpg) {
+        float diff = float(xr[d]) - mean;
+        vsum += diff * diff;
+    }
+    sm[tid] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = tpg >> 1; stride > 0u; stride >>= 1) {
+        if (tid < stride) sm[tid] += sm[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv_std = rsqrt(sm[0] / float(p.D) + p.eps);
+
+    for (uint d = tid; d < p.D; d += tpg) {
+        float y = (float(xr[d]) - mean) * inv_std * float(w[d]) + float(b[d]);
+        orow[d] = bfloat(y);
+    }
+}
+
+kernel void vision_add_bias_rope_kernel(
+    device bfloat* qk            [[buffer(0)]],
+    device const bfloat* bias    [[buffer(1)]],
+    constant VisionRopeParams& p [[buffer(2)]],
+    uint2 gid                    [[thread_position_in_grid]])
+{
+    uint half_hd = p.head_dim >> 1;
+    uint total_pairs = p.n_heads * half_hd;
+    uint p_idx = gid.x;
+    uint s = gid.y;
+    if (p_idx >= total_pairs || s >= p.S) return;
+
+    uint h = p_idx / half_hd;
+    uint pair = p_idx % half_hd;
+    uint D = p.n_heads * p.head_dim;
+    uint d0 = h * p.head_dim + 2u * pair;
+    uint d1 = d0 + 1u;
+
+    float x0 = float(qk[long(s) * long(D) + long(d0)]) + float(bias[d0]);
+    float x1 = float(qk[long(s) * long(D) + long(d1)]) + float(bias[d1]);
+
+    if (s > 0u) {
+        uint patch_idx = s - 1u;
+        uint py = patch_idx / p.gw;
+        uint px = patch_idx % p.gw;
+        uint quarter = p.head_dim >> 2;
+        uint fidx = (pair < quarter) ? pair : (pair - quarter);
+        float pos = (pair < quarter) ? float(px + 1u) : float(py + 1u);
+        float inv_freq = pow(p.theta, -2.0f * float(fidx) / float(half_hd));
+        float angle = pos * inv_freq;
+        float c = cos(angle);
+        float sn = sin(angle);
+        float r0 = x0 * c - x1 * sn;
+        float r1 = x0 * sn + x1 * c;
+        x0 = r0;
+        x1 = r1;
+    }
+
+    qk[long(s) * long(D) + long(d0)] = bfloat(x0);
+    qk[long(s) * long(D) + long(d1)] = bfloat(x1);
+}
+
+kernel void vision_add_bias_kernel(
+    device bfloat* x             [[buffer(0)]],
+    device const bfloat* bias    [[buffer(1)]],
+    constant VisionBiasParams& p [[buffer(2)]],
+    uint2 gid                    [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint s = gid.y;
+    if (d >= p.D || s >= p.S) return;
+    long idx = long(s) * long(p.D) + long(d);
+    x[idx] = bfloat(float(x[idx]) + float(bias[d]));
+}
+
+kernel void vision_bidir_attn_kernel(
+    device const bfloat* Q       [[buffer(0)]],
+    device const bfloat* K       [[buffer(1)]],
+    device const bfloat* V       [[buffer(2)]],
+    device bfloat* out           [[buffer(3)]],
+    constant VisionAttnParams& p [[buffer(4)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint lane                    [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x;
+    uint q_idx = tgid.y;
+    if (h >= p.n_heads || q_idx >= p.S) return;
+
+    uint D = p.n_heads * p.head_dim;
+    device const bfloat* q_ptr = Q + long(q_idx) * long(D) + long(h * p.head_dim);
+    float q0 = float(q_ptr[lane]);
+    float q1 = float(q_ptr[lane + 32u]);
+    float scale = rsqrt(float(p.head_dim));
+
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+
+    for (uint k_idx = 0u; k_idx < p.S; ++k_idx) {
+        device const bfloat* k_ptr = K + long(k_idx) * long(D) + long(h * p.head_dim);
+        device const bfloat* v_ptr = V + long(k_idx) * long(D) + long(h * p.head_dim);
+        float dot = fma(q0, float(k_ptr[lane]), q1 * float(k_ptr[lane + 32u]));
+        dot = simd_sum(dot) * scale;
+        float m_new = max(m_val, dot);
+        float alpha = (l_val > 0.0f) ? exp(m_val - m_new) : 0.0f;
+        float pr = exp(dot - m_new);
+        l_val = l_val * alpha + pr;
+        a0 = a0 * alpha + pr * float(v_ptr[lane]);
+        a1 = a1 * alpha + pr * float(v_ptr[lane + 32u]);
+        m_val = m_new;
+    }
+
+    float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+    device bfloat* o_ptr = out + long(q_idx) * long(D) + long(h * p.head_dim);
+    o_ptr[lane] = bfloat(a0 * inv_l);
+    o_ptr[lane + 32u] = bfloat(a1 * inv_l);
+}
+
+kernel void vision_bias_ls_residual_kernel(
+    device bfloat* resid         [[buffer(0)]],
+    device const bfloat* proj    [[buffer(1)]],
+    device const bfloat* bias    [[buffer(2)]],
+    device const bfloat* ls_g    [[buffer(3)]],
+    constant VisionBiasParams& p [[buffer(4)]],
+    uint2 gid                    [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint s = gid.y;
+    if (d >= p.D || s >= p.S) return;
+    long idx = long(s) * long(p.D) + long(d);
+    float val = (float(proj[idx]) + float(bias[d])) * float(ls_g[d]);
+    resid[idx] = bfloat(float(resid[idx]) + val);
+}
+
+kernel void vision_bias_gelu_kernel(
+    device bfloat* x             [[buffer(0)]],
+    device const bfloat* bias    [[buffer(1)]],
+    constant VisionBiasParams& p [[buffer(2)]],
+    uint2 gid                    [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint s = gid.y;
+    if (d >= p.D || s >= p.S) return;
+    long idx = long(s) * long(p.D) + long(d);
+    float v = float(x[idx]) + ((p.has_bias != 0u) ? float(bias[d]) : 0.0f);
+    float g = 0.5f * v * (1.0f + metal_erf(v * 0.7071067811865475244f));
+    x[idx] = bfloat(g);
+}
+
+kernel void vision_spatial_merge_kernel(
+    device const bfloat* hidden  [[buffer(0)]],
+    device bfloat* merged        [[buffer(1)]],
+    constant VisionMergeParams& p [[buffer(2)]],
+    uint2 gid                    [[thread_position_in_grid]])
+{
+    uint out_d = gid.x;
+    uint m_idx = gid.y;
+    uint M = p.gh * p.gw;
+    if (out_d >= 4u * p.D || m_idx >= M) return;
+
+    uint gy = m_idx / p.gw;
+    uint gx = m_idx % p.gw;
+    uint sub = out_d / p.D;
+    uint d = out_d % p.D;
+    uint dy = sub >> 1;
+    uint dx = sub & 1u;
+    uint src_tok = 1u + (gy * 2u + dy) * (p.gw * 2u) + (gx * 2u + dx);
+    merged[long(m_idx) * long(4u * p.D) + long(out_d)] = hidden[long(src_tok) * long(p.D) + long(d)];
+}
+
+kernel void vision_scatter_embeds_kernel(
+    device bfloat* stack             [[buffer(0)]],
+    device const bfloat* img_embeds  [[buffer(1)]],
+    device const int* img_positions  [[buffer(2)]],
+    constant VisionScatterParams& p  [[buffer(3)]],
+    uint2 gid                        [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint idx = gid.y;
+    if (d >= p.D || idx >= p.n_img_toks) return;
+    int pos = img_positions[idx];
+    int rel = pos - p.start_pos;
+    if (rel < 0 || rel >= int(p.T)) return;
+    stack[long(rel) * long(p.D) + long(d)] = img_embeds[long(idx) * long(p.D) + long(d)];
+}
