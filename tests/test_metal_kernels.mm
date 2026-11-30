@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include "../src/sampling.hpp"
 
 static int g_passed = 0;
 static int g_failed = 0;
@@ -2959,6 +2960,156 @@ static void test_m5_opt_kernels_parity() {
     }
 }
 
+static void test_sampled_verify_extract_and_parity() {
+    struct SampledVerifyMetalParams {
+        uint32_t M;
+        uint32_t vocab_local;
+        uint32_t vocab_offset;
+        uint32_t vocab_full;
+        float softcap;
+        uint32_t row_base;
+        uint32_t pad0;
+        uint32_t pad1;
+        float inv_temps[16];
+        float top_ps[16];
+        int32_t bias_toks[16];
+        float bias_vals[16];
+    };
+
+    auto p_sv = g_ctx.pso("sampled_verify_extract_kernel");
+    const int T = 8;
+    const int num_draft = T - 1;
+    const int V = 200058;
+    const float softcap = 30.0f;
+    const float temp = 0.6f;
+    const float top_p = 0.95f;
+
+    std::vector<float> h_logits((size_t)T * (size_t)V, -6.0f);
+    std::mt19937 gen(12345);
+    std::uniform_real_distribution<float> noise(-2.5f, 0.5f);
+    int32_t drafts[7] = {10, 200, 100050, 101, 50000, 150000, 77};
+    for (int m = 0; m < T; ++m) {
+        float* row = h_logits.data() + (size_t)m * (size_t)V;
+        for (int i = 0; i < V; ++i) {
+            row[i] = -8.0f + 0.5f * std::sin(0.013f * (float)(i + m * 17));
+        }
+        int base_tok = (m < num_draft) ? drafts[m] : 42;
+        for (int k = 0; k < 24; ++k) {
+            int idx = (base_tok + k * 7919) % V;
+            row[idx] = 10.0f - 0.35f * (float)k + noise(gen) * 0.2f;
+        }
+        row[101] = 8.2f;
+    }
+
+    ink::ThinkingBudgetTracker tracker;
+    tracker.budget = 10;
+    tracker.thinking_id = 100;
+    tracker.end_message_id = 101;
+    tracker.in_thinking = true;
+    tracker.thinking_tokens = 12;
+
+    ink::SampledVerifyExtractArgs args{};
+    ink::fill_verify_row_args(args, 0, num_draft, drafts, temp, top_p, &tracker);
+
+    auto b_logits = g_ctx.buf(h_logits.size() * sizeof(float), h_logits.data());
+    auto b_sums = g_ctx.buf(16 * sizeof(ink::SampledRowSummary));
+    auto b_cands = g_ctx.buf(16 * ink::kSampledVerifyMaxCand * sizeof(ink::SampledCand));
+
+    SampledVerifyMetalParams svp{};
+    svp.M = (uint32_t)T;
+    svp.vocab_local = (uint32_t)V;
+    svp.vocab_offset = 0u;
+    svp.vocab_full = (uint32_t)V;
+    svp.softcap = softcap;
+    svp.row_base = 0u;
+    memcpy(svp.inv_temps, args.inv_temps, sizeof(svp.inv_temps));
+    memcpy(svp.top_ps, args.top_ps, sizeof(svp.top_ps));
+    memcpy(svp.bias_toks, args.bias_toks, sizeof(svp.bias_toks));
+    memcpy(svp.bias_vals, args.bias_vals, sizeof(svp.bias_vals));
+
+    id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:p_sv];
+    [enc setBuffer:b_logits offset:0 atIndex:0];
+    [enc setBuffer:b_sums offset:0 atIndex:1];
+    [enc setBuffer:b_cands offset:0 atIndex:2];
+    [enc setBytes:&svp length:sizeof(svp) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc endEncoding];
+    EXPECT_TRUE(g_ctx.run_cb(cb));
+
+    const auto* sums = (const ink::SampledRowSummary*)b_sums.contents;
+    const auto* cands = (const ink::SampledCand*)b_cands.contents;
+
+    for (int m = 0; m < T; ++m) {
+        const ink::SampledCand* row_cands[1] = {cands + (size_t)m * ink::kSampledVerifyMaxCand};
+        std::vector<std::pair<double, int32_t>> gpu_dist;
+        EXPECT_TRUE(ink::build_filtered_distribution_from_shards(
+            &sums[m], row_cands, 1, V, temp, top_p, gpu_dist));
+        auto cpu_dist = ink::build_filtered_distribution(
+            h_logits.data() + (size_t)m * (size_t)V, V, temp, top_p, softcap,
+            args.bias_toks[m], args.bias_vals[m]);
+        EXPECT_TRUE(gpu_dist.size() == cpu_dist.size());
+        for (size_t k = 0; k < cpu_dist.size(); ++k) {
+            EXPECT_TRUE(gpu_dist[k].second == cpu_dist[k].second);
+            EXPECT_TRUE(std::fabs(gpu_dist[k].first - cpu_dist[k].first) < 1e-4);
+        }
+    }
+
+    for (uint32_t seed = 1; seed <= 20; ++seed) {
+        std::mt19937 rng_cpu(seed);
+        std::mt19937 rng_gpu(seed);
+        auto cpu_res = ink::speculative_verify_sequence(
+            h_logits.data(), num_draft, V, drafts, temp, top_p, rng_cpu, softcap, nullptr, &tracker);
+        ink::SpecVerifyResult gpu_res{};
+        EXPECT_TRUE(ink::speculative_verify_from_shards(
+            sums, cands, 1, T, 0, num_draft, V, drafts, temp, top_p, rng_gpu, gpu_res));
+        EXPECT_TRUE(gpu_res.accepted == cpu_res.accepted);
+        EXPECT_TRUE(gpu_res.next_token == cpu_res.next_token);
+    }
+
+    {
+        const int V0 = (V + 1) / 2;
+        const int V1 = V - V0;
+        std::vector<float> flat_logits((size_t)T * (size_t)V, 0.0f);
+        auto b_flat = g_ctx.buf(flat_logits.size() * sizeof(float), flat_logits.data());
+        ink::SampledVerifyExtractArgs fargs{};
+        ink::fill_verify_row_args(fargs, 0, num_draft, drafts, 5.0f, 0.95f, nullptr);
+        SampledVerifyMetalParams fsvp{};
+        fsvp.M = (uint32_t)T;
+        fsvp.vocab_local = (uint32_t)V;
+        fsvp.vocab_offset = 0u;
+        fsvp.vocab_full = (uint32_t)V;
+        fsvp.softcap = softcap;
+        fsvp.row_base = 0u;
+        memcpy(fsvp.inv_temps, fargs.inv_temps, sizeof(fsvp.inv_temps));
+        memcpy(fsvp.top_ps, fargs.top_ps, sizeof(fsvp.top_ps));
+        memcpy(fsvp.bias_toks, fargs.bias_toks, sizeof(fsvp.bias_toks));
+        memcpy(fsvp.bias_vals, fargs.bias_vals, sizeof(fsvp.bias_vals));
+        id<MTLCommandBuffer> cb2 = [g_ctx.q commandBuffer];
+        id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+        [enc2 setComputePipelineState:p_sv];
+        [enc2 setBuffer:b_flat offset:0 atIndex:0];
+        [enc2 setBuffer:b_sums offset:0 atIndex:1];
+        [enc2 setBuffer:b_cands offset:0 atIndex:2];
+        [enc2 setBytes:&fsvp length:sizeof(fsvp) atIndex:3];
+        [enc2 dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc2 endEncoding];
+        EXPECT_TRUE(g_ctx.run_cb(cb2));
+
+        std::mt19937 rng_fb(999);
+        std::mt19937 rng_before = rng_fb;
+        ink::SpecVerifyResult fb_res{};
+        EXPECT_TRUE(!ink::speculative_verify_from_shards(
+            (const ink::SampledRowSummary*)b_sums.contents,
+            (const ink::SampledCand*)b_cands.contents,
+            1, T, 0, num_draft, V, drafts, 5.0f, 0.95f, rng_fb, fb_res));
+        EXPECT_TRUE(rng_fb == rng_before);
+        (void)V0;
+        (void)V1;
+    }
+}
+
 int main() {
     @autoreleasepool {
         if (!g_ctx.init()) {
@@ -2983,6 +3134,7 @@ int main() {
         run_test("test_decode_ceiling_kernels", test_decode_ceiling_kernels);
         run_test("test_vision_metal_kernels", test_vision_metal_kernels);
         run_test("test_m5_opt_kernels_parity", test_m5_opt_kernels_parity);
+        run_test("test_sampled_verify_extract_and_parity", test_sampled_verify_extract_and_parity);
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }

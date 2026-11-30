@@ -1,4 +1,5 @@
 #pragma once
+#include "sampling.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -506,5 +507,12 @@ void launch_batched_argmax(
 void launch_batched_argmax_val(
     float* logits, int32_t* out_tokens, float* out_vals,
     int M, int vocab_local, int vocab_offset, float softcap, cudaStream_t stream);
+
+void launch_sampled_verify_extract(
+    const float* logits,
+    SampledRowSummary* out_summaries,
+    SampledCand* out_cands,
+    int M, int row_base, int vocab_local, int vocab_offset, int vocab_full,
+    float softcap, SampledVerifyExtractArgs args, cudaStream_t stream);
 
 } // namespace ink

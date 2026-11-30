@@ -1404,6 +1404,148 @@ static void test_spark_attn_prefill_inline_rel_parity() {
     EXPECT_TRUE(max_err < 1e-2f);
 }
 
+static void test_sampled_verify_extract_and_tp2_parity() {
+    const int T = 8;
+    const int num_draft = T - 1;
+    const int V = 200058;
+    const int V0 = (V + 1) / 2;
+    const int V1 = V - V0;
+    const float softcap = 30.0f;
+    const float temp = 0.6f;
+    const float top_p = 0.95f;
+
+    std::vector<float> h_logits((size_t)T * (size_t)V, -6.0f);
+    std::mt19937 gen(54321);
+    std::uniform_real_distribution<float> noise(-2.5f, 0.5f);
+    int32_t drafts[7] = {10, 200, 100050, 101, 50000, 150000, 77};
+    for (int m = 0; m < T; ++m) {
+        float* row = h_logits.data() + (size_t)m * (size_t)V;
+        for (int i = 0; i < V; ++i) {
+            row[i] = -8.0f + 0.5f * std::sin(0.013f * (float)(i + m * 17));
+        }
+        int base_tok = (m < num_draft) ? drafts[m] : 42;
+        for (int k = 0; k < 24; ++k) {
+            int idx = (base_tok + k * 7919) % V;
+            row[idx] = 10.0f - 0.35f * (float)k + noise(gen) * 0.2f;
+        }
+        row[101] = 8.2f;
+    }
+
+    ink::ThinkingBudgetTracker tracker;
+    tracker.budget = 10;
+    tracker.thinking_id = 100;
+    tracker.end_message_id = 101;
+    tracker.in_thinking = true;
+    tracker.thinking_tokens = 12;
+
+    ink::SampledVerifyExtractArgs args{};
+    ink::fill_verify_row_args(args, 0, num_draft, drafts, temp, top_p, &tracker);
+
+    float* d_logits = nullptr;
+    ink::SampledRowSummary* d_sums = nullptr;
+    ink::SampledCand* d_cands = nullptr;
+    CHECK_CUDA_TEST(cudaMalloc(&d_logits, h_logits.size() * sizeof(float)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_sums, 16 * sizeof(ink::SampledRowSummary)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_cands, 16 * ink::kSampledVerifyMaxCand * sizeof(ink::SampledCand)));
+    CHECK_CUDA_TEST(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    ink::launch_sampled_verify_extract(
+        d_logits, d_sums, d_cands, T, 0, V, 0, V, softcap, args, 0);
+    CHECK_CUDA_TEST(cudaDeviceSynchronize());
+
+    std::vector<ink::SampledRowSummary> h_sums(T);
+    std::vector<ink::SampledCand> h_cands((size_t)T * ink::kSampledVerifyMaxCand);
+    CHECK_CUDA_TEST(cudaMemcpy(h_sums.data(), d_sums, T * sizeof(ink::SampledRowSummary), cudaMemcpyDeviceToHost));
+    CHECK_CUDA_TEST(cudaMemcpy(h_cands.data(), d_cands, h_cands.size() * sizeof(ink::SampledCand), cudaMemcpyDeviceToHost));
+
+    for (int m = 0; m < T; ++m) {
+        const ink::SampledCand* rc[1] = {h_cands.data() + (size_t)m * ink::kSampledVerifyMaxCand};
+        std::vector<std::pair<double, int32_t>> gpu_dist;
+        EXPECT_TRUE(ink::build_filtered_distribution_from_shards(&h_sums[m], rc, 1, V, temp, top_p, gpu_dist));
+        auto cpu_dist = ink::build_filtered_distribution(
+            h_logits.data() + (size_t)m * (size_t)V, V, temp, top_p, softcap,
+            args.bias_toks[m], args.bias_vals[m]);
+        EXPECT_TRUE(gpu_dist.size() == cpu_dist.size());
+        for (size_t k = 0; k < cpu_dist.size(); ++k) {
+            EXPECT_TRUE(gpu_dist[k].second == cpu_dist[k].second);
+            EXPECT_TRUE(std::fabs(gpu_dist[k].first - cpu_dist[k].first) < 1e-4);
+        }
+    }
+
+    for (uint32_t seed = 1; seed <= 20; ++seed) {
+        std::mt19937 rng_cpu(seed);
+        std::mt19937 rng_gpu(seed);
+        auto cpu_res = ink::speculative_verify_sequence(
+            h_logits.data(), num_draft, V, drafts, temp, top_p, rng_cpu, softcap, nullptr, &tracker);
+        ink::SpecVerifyResult gpu_res{};
+        EXPECT_TRUE(ink::speculative_verify_from_shards(
+            h_sums.data(), h_cands.data(), 1, T, 0, num_draft, V, drafts, temp, top_p, rng_gpu, gpu_res));
+        EXPECT_TRUE(gpu_res.accepted == cpu_res.accepted);
+        EXPECT_TRUE(gpu_res.next_token == cpu_res.next_token);
+    }
+
+    std::vector<float> s0((size_t)T * (size_t)V0), s1((size_t)T * (size_t)V1);
+    for (int m = 0; m < T; ++m) {
+        std::memcpy(s0.data() + (size_t)m * (size_t)V0, h_logits.data() + (size_t)m * (size_t)V, (size_t)V0 * sizeof(float));
+        std::memcpy(s1.data() + (size_t)m * (size_t)V1, h_logits.data() + (size_t)m * (size_t)V + V0, (size_t)V1 * sizeof(float));
+    }
+    for (int i = 0; i < V1; ++i) s1[i] = -5.0f;
+    for (int i = 0; i < V1; ++i) h_logits[V0 + i] = -5.0f;
+
+    float *d_s0 = nullptr, *d_s1 = nullptr;
+    CHECK_CUDA_TEST(cudaMalloc(&d_s0, s0.size() * sizeof(float)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_s1, s1.size() * sizeof(float)));
+    CHECK_CUDA_TEST(cudaMemcpy(d_s0, s0.data(), s0.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_s1, s1.data(), s1.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    std::vector<ink::SampledRowSummary> tp_sums((size_t)2 * (size_t)T);
+    std::vector<ink::SampledCand> tp_cands((size_t)2 * (size_t)T * ink::kSampledVerifyMaxCand);
+
+    ink::launch_sampled_verify_extract(d_s0, d_sums, d_cands, T, 0, V0, 0, V, softcap, args, 0);
+    CHECK_CUDA_TEST(cudaDeviceSynchronize());
+    CHECK_CUDA_TEST(cudaMemcpy(tp_sums.data(), d_sums, T * sizeof(ink::SampledRowSummary), cudaMemcpyDeviceToHost));
+    CHECK_CUDA_TEST(cudaMemcpy(tp_cands.data(), d_cands, (size_t)T * ink::kSampledVerifyMaxCand * sizeof(ink::SampledCand), cudaMemcpyDeviceToHost));
+
+    ink::launch_sampled_verify_extract(d_s1, d_sums, d_cands, T, 0, V1, V0, V, softcap, args, 0);
+    CHECK_CUDA_TEST(cudaDeviceSynchronize());
+    CHECK_CUDA_TEST(cudaMemcpy(tp_sums.data() + T, d_sums, T * sizeof(ink::SampledRowSummary), cudaMemcpyDeviceToHost));
+    CHECK_CUDA_TEST(cudaMemcpy(tp_cands.data() + (size_t)T * ink::kSampledVerifyMaxCand, d_cands,
+                               (size_t)T * ink::kSampledVerifyMaxCand * sizeof(ink::SampledCand), cudaMemcpyDeviceToHost));
+
+    for (uint32_t seed = 1; seed <= 10; ++seed) {
+        std::mt19937 rng_cpu(seed);
+        std::mt19937 rng_tp(seed);
+        auto cpu_res = ink::speculative_verify_sequence(
+            h_logits.data(), num_draft, V, drafts, temp, top_p, rng_cpu, softcap, nullptr, &tracker);
+        ink::SpecVerifyResult tp_res{};
+        EXPECT_TRUE(ink::speculative_verify_from_shards(
+            tp_sums.data(), tp_cands.data(), 2, T, 0, num_draft, V, drafts, temp, top_p, rng_tp, tp_res));
+        EXPECT_TRUE(tp_res.accepted == cpu_res.accepted);
+        EXPECT_TRUE(tp_res.next_token == cpu_res.next_token);
+    }
+
+    std::vector<float> flat((size_t)T * (size_t)V, 0.0f);
+    CHECK_CUDA_TEST(cudaMemcpy(d_logits, flat.data(), flat.size() * sizeof(float), cudaMemcpyHostToDevice));
+    ink::SampledVerifyExtractArgs fargs{};
+    ink::fill_verify_row_args(fargs, 0, num_draft, drafts, 5.0f, 0.95f, nullptr);
+    ink::launch_sampled_verify_extract(d_logits, d_sums, d_cands, T, 0, V, 0, V, softcap, fargs, 0);
+    CHECK_CUDA_TEST(cudaDeviceSynchronize());
+    CHECK_CUDA_TEST(cudaMemcpy(h_sums.data(), d_sums, T * sizeof(ink::SampledRowSummary), cudaMemcpyDeviceToHost));
+    CHECK_CUDA_TEST(cudaMemcpy(h_cands.data(), d_cands, h_cands.size() * sizeof(ink::SampledCand), cudaMemcpyDeviceToHost));
+    std::mt19937 rng_fb(999);
+    std::mt19937 rng_before = rng_fb;
+    ink::SpecVerifyResult fb_res{};
+    EXPECT_TRUE(!ink::speculative_verify_from_shards(
+        h_sums.data(), h_cands.data(), 1, T, 0, num_draft, V, drafts, 5.0f, 0.95f, rng_fb, fb_res));
+    EXPECT_TRUE(rng_fb == rng_before);
+
+    cudaFree(d_s0);
+    cudaFree(d_s1);
+    cudaFree(d_logits);
+    cudaFree(d_sums);
+    cudaFree(d_cands);
+}
+
 int main() {
     run_test("test_dflash2_concat_taps", test_dflash2_concat_taps);
     run_test("test_dflash2_grouped_dyn_conv", test_dflash2_grouped_dyn_conv);
@@ -1420,6 +1562,7 @@ int main() {
     run_test("test_spark_vocab_parallel_argmax_val", test_spark_vocab_parallel_argmax_val);
     run_test("test_spark_attn_res_singlepass_parity", test_spark_attn_res_singlepass_parity);
     run_test("test_spark_attn_prefill_inline_rel_parity", test_spark_attn_prefill_inline_rel_parity);
+    run_test("test_sampled_verify_extract_and_tp2_parity", test_sampled_verify_extract_and_tp2_parity);
     printf("CUDA DFlash2 tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

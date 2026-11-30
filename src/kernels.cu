@@ -7755,4 +7755,175 @@ void launch_batched_argmax_val(
         logits, out_tokens, out_vals, M, vocab_local, vocab_offset, softcap);
 }
 
+__global__ void sampled_verify_extract_kernel(
+    const float* __restrict__ logits,
+    SampledRowSummary* __restrict__ out_summaries,
+    SampledCand* __restrict__ out_cands,
+    int M, int row_base, int vocab_local, int vocab_offset, int vocab_full,
+    float softcap, SampledVerifyExtractArgs args)
+{
+    int m = blockIdx.x;
+    int gm = row_base + m;
+    if (m >= M || gm >= kSampledVerifyMaxRows) return;
+    SampledCand* out_row = out_cands + (int64_t)gm * kSampledVerifyMaxCand;
+    if (vocab_local <= 0) {
+        if (threadIdx.x == 0) {
+            out_summaries[gm] = {-1e38f, 0.0f, 0.0f, 0};
+        }
+        return;
+    }
+
+    const float* row = logits + (int64_t)m * vocab_local;
+    const float inv_temp = args.inv_temps[gm];
+    const float top_p = args.top_ps[gm];
+    const int32_t bias_tok = args.bias_toks[gm];
+    const float bias_val = args.bias_vals[gm];
+    const int local_bias_idx =
+        (bias_val != 0.0f && bias_tok >= vocab_offset && bias_tok < vocab_offset + vocab_local)
+            ? (bias_tok - vocab_offset)
+            : -1;
+    const bool apply_softcap = (softcap > 0.0f) && (inv_temp > 0.0f || bias_val != 0.0f);
+    const float inv_cap = apply_softcap ? (1.0f / softcap) : 0.0f;
+
+    float best_v = -1e38f;
+    int best_i = 0;
+    for (int i = threadIdx.x; i < vocab_local; i += blockDim.x) {
+        float v = apply_softcap ? (tanhf(row[i] * inv_cap) * softcap) : row[i];
+        if (i == local_bias_idx) v += bias_val;
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffff, best_v, off);
+        int oi = __shfl_down_sync(0xffffffff, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float sm_v[32];
+    __shared__ int sm_i[32];
+    __shared__ double sm_sum[32];
+    __shared__ int sm_count;
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    if (lane == 0) {
+        sm_v[wid] = best_v;
+        sm_i[wid] = best_i;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        int nw = blockDim.x >> 5;
+        best_v = (lane < nw) ? sm_v[lane] : -1e38f;
+        best_i = (lane < nw) ? sm_i[lane] : 0;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffff, best_v, off);
+            int oi = __shfl_down_sync(0xffffffff, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) {
+            sm_v[0] = best_v;
+            sm_i[0] = best_i;
+            sm_count = 0;
+        }
+    }
+    __syncthreads();
+
+    const float local_max = sm_v[0];
+    if (inv_temp <= 0.0f) {
+        if (threadIdx.x == 0) {
+            out_row[0] = {1.0f, sm_i[0] + vocab_offset};
+            out_summaries[gm] = {local_max, 1.0f, 0.0f, 1};
+        }
+        return;
+    }
+
+    float tau = (top_p >= 1.0f) ? ((vocab_full > 1024) ? 1e-9f : 0.0f) : 1e-5f;
+    double thread_sum = 0.0;
+    for (int i = threadIdx.x; i < vocab_local; i += blockDim.x) {
+        float v = (softcap > 0.0f) ? (tanhf(row[i] * inv_cap) * softcap) : row[i];
+        if (i == local_bias_idx) v += bias_val;
+        float w = expf((v - local_max) * inv_temp);
+        thread_sum += (double)w;
+        if (w > tau) {
+            int pos = atomicAdd(&sm_count, 1);
+            if (pos < kSampledVerifyMaxCand) {
+                out_row[pos] = {w, i + vocab_offset};
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        thread_sum += __shfl_down_sync(0xffffffff, thread_sum, off);
+    }
+    if (lane == 0) sm_sum[wid] = thread_sum;
+    __syncthreads();
+    if (wid == 0) {
+        int nw = blockDim.x >> 5;
+        double s = (lane < nw) ? sm_sum[lane] : 0.0;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_down_sync(0xffffffff, s, off);
+        }
+        if (lane == 0) sm_sum[0] = s;
+    }
+    __syncthreads();
+
+    const double local_sum = sm_sum[0];
+    int total_cands = sm_count;
+
+    if (total_cands > kSampledVerifyMaxCand && top_p < 1.0f) {
+        const float retry_taus[3] = {1e-3f, 1e-2f, 5e-2f};
+        for (int r = 0; r < 3 && total_cands > kSampledVerifyMaxCand; ++r) {
+            tau = retry_taus[r];
+            __syncthreads();
+            if (threadIdx.x == 0) sm_count = 0;
+            __syncthreads();
+            for (int i = threadIdx.x; i < vocab_local; i += blockDim.x) {
+                float v = (softcap > 0.0f) ? (tanhf(row[i] * inv_cap) * softcap) : row[i];
+                if (i == local_bias_idx) v += bias_val;
+                float w = expf((v - local_max) * inv_temp);
+                if (w > tau) {
+                    int pos = atomicAdd(&sm_count, 1);
+                    if (pos < kSampledVerifyMaxCand) {
+                        out_row[pos] = {w, i + vocab_offset};
+                    }
+                }
+            }
+            __syncthreads();
+            total_cands = sm_count;
+        }
+    }
+
+    if (threadIdx.x == 0) {
+        if (total_cands <= kSampledVerifyMaxCand) {
+            out_summaries[gm] = {local_max, (float)local_sum, tau, total_cands};
+        } else {
+            out_summaries[gm] = {local_max, (float)local_sum, 1.0f, 0};
+        }
+    }
+}
+
+void launch_sampled_verify_extract(
+    const float* logits,
+    SampledRowSummary* out_summaries,
+    SampledCand* out_cands,
+    int M, int row_base, int vocab_local, int vocab_offset, int vocab_full,
+    float softcap, SampledVerifyExtractArgs args, cudaStream_t stream)
+{
+    if (M <= 0) return;
+    sampled_verify_extract_kernel<<<M, 1024, 0, stream>>>(
+        logits, out_summaries, out_cands,
+        M, row_base, vocab_local, vocab_offset, vocab_full, softcap, args);
+}
+
 } // namespace ink

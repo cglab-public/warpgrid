@@ -56,6 +56,53 @@ struct SpecVerifyResult {
     int32_t next_token = 0;
 };
 
+inline constexpr int kSampledVerifyMaxCand = 512;
+inline constexpr int kSampledVerifyMaxRows = 16;
+
+struct SampledRowSummary {
+    float local_max;
+    float local_sum;
+    float u_bound;
+    int32_t count;
+};
+
+struct SampledCand {
+    float weight;
+    int32_t id;
+};
+
+struct SampledVerifyExtractArgs {
+    float inv_temps[kSampledVerifyMaxRows];
+    float top_ps[kSampledVerifyMaxRows];
+    int32_t bias_toks[kSampledVerifyMaxRows];
+    float bias_vals[kSampledVerifyMaxRows];
+};
+
+inline void fill_verify_row_args(
+    SampledVerifyExtractArgs& args,
+    int row_offset,
+    int num_draft,
+    const int32_t* drafts,
+    float temp,
+    float top_p,
+    const ThinkingBudgetTracker* think_tracker) {
+    ThinkingBudgetTracker local_think = think_tracker ? *think_tracker : ThinkingBudgetTracker{};
+    const bool use_think_bias = (local_think.budget > 0 && local_think.end_message_id >= 0);
+    const float inv_t = (temp > 0.0f) ? (1.0f / temp) : 0.0f;
+    for (int i = 0; i <= num_draft; ++i) {
+        int r = row_offset + i;
+        if (r >= kSampledVerifyMaxRows) break;
+        args.inv_temps[r] = inv_t;
+        args.top_ps[r] = top_p;
+        float bval = use_think_bias ? local_think.end_message_bias() : 0.0f;
+        args.bias_toks[r] = (bval > 0.0f) ? local_think.end_message_id : -1;
+        args.bias_vals[r] = bval;
+        if (use_think_bias && i < num_draft) {
+            local_think.on_token(drafts[i]);
+        }
+    }
+}
+
 inline SamplingParams parse_sampling_params(
     const json::Value& req,
     float default_temp = kDefaultTemperature,
@@ -324,6 +371,169 @@ inline SpecVerifyResult speculative_verify_sequence(
         target_logits + (size_t)num_draft * (size_t)vocab_size, vocab_size, temp, top_p, softcap, btok_k, bval_k);
     res.next_token = sample_from_distribution(p_k, rng);
     return res;
+}
+
+inline bool build_filtered_distribution_from_shards(
+    const SampledRowSummary* summaries,
+    const SampledCand* const* shard_cands,
+    int num_shards,
+    int vocab_size,
+    float temp,
+    float top_p,
+    std::vector<std::pair<double, int32_t>>& out_dist) {
+    out_dist.clear();
+    if (num_shards <= 0 || !summaries || !shard_cands) return false;
+    if (temp <= 0.0f) {
+        float best_val = -1e38f;
+        int32_t best_id = -1;
+        bool found = false;
+        for (int s = 0; s < num_shards; ++s) {
+            if (summaries[s].count != 1 || !shard_cands[s]) return false;
+            float v = summaries[s].local_max;
+            int32_t id = shard_cands[s][0].id;
+            if (!std::isfinite(v)) return false;
+            if (!found || v > best_val || (v == best_val && id < best_id)) {
+                best_val = v;
+                best_id = id;
+                found = true;
+            }
+        }
+        if (!found) return false;
+        out_dist.push_back({1.0, best_id});
+        return true;
+    }
+
+    double global_max = (double)summaries[0].local_max;
+    if (!std::isfinite(global_max)) return false;
+    for (int s = 1; s < num_shards; ++s) {
+        double sm = (double)summaries[s].local_max;
+        if (!std::isfinite(sm)) return false;
+        if (sm > global_max) global_max = sm;
+    }
+
+    const double inv_t = 1.0 / (double)temp;
+    double global_sum = 0.0;
+    double u_global = 0.0;
+    for (int s = 0; s < num_shards; ++s) {
+        int cnt = summaries[s].count;
+        if (cnt < 0 || cnt > kSampledVerifyMaxCand) return false;
+        double scale = std::exp(((double)summaries[s].local_max - global_max) * inv_t);
+        double rs = (double)summaries[s].local_sum * scale;
+        if (!std::isfinite(rs) || rs < 0.0) return false;
+        global_sum += rs;
+        double ur = (double)summaries[s].u_bound * scale;
+        if (!std::isfinite(ur)) return false;
+        if (ur > u_global) u_global = ur;
+        if (cnt > 0) {
+            if (!shard_cands[s]) return false;
+            for (int j = 0; j < cnt; ++j) {
+                double w = (double)shard_cands[s][j].weight * scale;
+                if (w > 0.0) {
+                    out_dist.push_back({w, shard_cands[s][j].id});
+                }
+            }
+        }
+    }
+    if (out_dist.empty() || global_sum <= 0.0 || !std::isfinite(global_sum)) return false;
+
+    if (top_p < 1.0f) {
+        std::sort(out_dist.begin(), out_dist.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+        size_t cut = 1;
+        if (top_p > 0.0f) {
+            double cum = 0.0;
+            bool reached = false;
+            for (size_t i = 0; i < out_dist.size(); ++i) {
+                cum += out_dist[i].first / global_sum;
+                if (std::fabs(cum - (double)top_p) <= 1e-5) return false;
+                if (cum > (double)top_p) {
+                    cut = i + 1;
+                    reached = true;
+                    break;
+                }
+            }
+            if (!reached) return false;
+        }
+        if (out_dist[cut - 1].first <= u_global) return false;
+        out_dist.resize(cut);
+        double sum = 0.0;
+        for (const auto& kv : out_dist) sum += kv.first;
+        if (sum <= 0.0) return false;
+        const double inv_sum = 1.0 / sum;
+        for (auto& kv : out_dist) kv.first *= inv_sum;
+        return true;
+    }
+
+    const double prune_eps = (vocab_size > 1024) ? 1e-9 : 0.0;
+    if (u_global > prune_eps * 1.001 + 1e-12) return false;
+    if (prune_eps > 0.0) {
+        out_dist.erase(
+            std::remove_if(out_dist.begin(), out_dist.end(),
+                           [prune_eps](const auto& kv) { return kv.first <= prune_eps; }),
+            out_dist.end());
+    }
+    if (out_dist.empty()) return false;
+    std::sort(out_dist.begin(), out_dist.end(), [](const auto& a, const auto& b) {
+        return a.second < b.second;
+    });
+    const double inv_sum = 1.0 / global_sum;
+    for (auto& kv : out_dist) kv.first *= inv_sum;
+    return true;
+}
+
+inline bool speculative_verify_from_shards(
+    const SampledRowSummary* summaries_by_shard_row,
+    const SampledCand* cands_by_shard_row,
+    int num_shards,
+    int row_stride,
+    int row_offset,
+    int num_draft,
+    int vocab_size,
+    const int32_t* drafts,
+    float temp,
+    float top_p,
+    std::mt19937& rng,
+    SpecVerifyResult& out_res) {
+    out_res = SpecVerifyResult{};
+    std::mt19937 saved_rng = rng;
+    std::vector<SampledRowSummary> row_sums((size_t)num_shards);
+    std::vector<const SampledCand*> row_cands((size_t)num_shards);
+    std::vector<std::pair<double, int32_t>> dist;
+    dist.reserve(256);
+
+    auto load_row = [&](int r) {
+        for (int s = 0; s < num_shards; ++s) {
+            int idx = s * row_stride + row_offset + r;
+            row_sums[(size_t)s] = summaries_by_shard_row[idx];
+            row_cands[(size_t)s] = cands_by_shard_row + (size_t)idx * kSampledVerifyMaxCand;
+        }
+    };
+
+    for (int i = 0; i < num_draft; ++i) {
+        load_row(i);
+        if (!build_filtered_distribution_from_shards(
+                row_sums.data(), row_cands.data(), num_shards, vocab_size, temp, top_p, dist)) {
+            rng = saved_rng;
+            return false;
+        }
+        int32_t tok = 0;
+        if (speculative_accept_or_resample(dist, drafts[i], nullptr, rng, tok)) {
+            ++out_res.accepted;
+        } else {
+            out_res.next_token = tok;
+            return true;
+        }
+    }
+    load_row(num_draft);
+    if (!build_filtered_distribution_from_shards(
+            row_sums.data(), row_cands.data(), num_shards, vocab_size, temp, top_p, dist)) {
+        rng = saved_rng;
+        return false;
+    }
+    out_res.next_token = sample_from_distribution(dist, rng);
+    return true;
 }
 
 struct LoopDetection {

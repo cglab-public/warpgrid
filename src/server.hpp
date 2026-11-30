@@ -690,11 +690,8 @@ class OpenAIServer {
                     }
                     next_tok = verify_out[acc];
                 } else {
-                    model_.forward_verify_logits(verify_in, cur_k + 1, r->pos, verify_logits);
-                    auto sr = speculative_verify_sequence(
-                        verify_logits.data(), cur_k, model_.cfg.unpadded_vocab_size,
-                        drafts, r->temperature, r->top_p, r->rng, model_.cfg.final_logit_softcapping,
-                        nullptr, &r->think_tracker);
+                    auto sr = model_.forward_verify_sampled(
+                        verify_in, cur_k + 1, r->pos, r->temperature, r->top_p, r->rng, &r->think_tracker);
                     acc = sr.accepted;
                     next_tok = sr.next_token;
                 }
@@ -777,10 +774,22 @@ class OpenAIServer {
                         verify_in[b * L + 0] = r->last_tok;
                         for (int j = 0; j < batch_k; ++j) verify_in[b * L + j + 1] = drafts[b][j];
                     }
+                    SpecVerifyResult batch_sr[8];
                     if (!any_stochastic) {
                         model_.forward_batch_verify_greedy(verify_in, h_slots, h_pos, B, L, verify_out);
                     } else {
-                        model_.forward_batch_verify_logits(verify_in, h_slots, h_pos, B, L, verify_logits);
+                        float b_temps[8], b_top_ps[8];
+                        std::mt19937* b_rngs[8];
+                        const ThinkingBudgetTracker* b_thinks[8];
+                        for (int b = 0; b < B; ++b) {
+                            b_temps[b] = active[b]->temperature;
+                            b_top_ps[b] = active[b]->top_p;
+                            b_rngs[b] = &active[b]->rng;
+                            b_thinks[b] = &active[b]->think_tracker;
+                        }
+                        model_.forward_batch_verify_sampled(
+                            verify_in, h_slots, h_pos, B, L,
+                            b_temps, b_top_ps, b_rngs, b_thinks, batch_sr);
                     }
 
                     for (int b = B - 1; b >= 0; --b) {
@@ -794,14 +803,8 @@ class OpenAIServer {
                             }
                             next_tok = verify_out[b * L + acc];
                         } else {
-                            const float* seq_logits = verify_logits.data() +
-                                (size_t)b * (size_t)L * (size_t)model_.cfg.unpadded_vocab_size;
-                            auto sr = speculative_verify_sequence(
-                                seq_logits, batch_k, model_.cfg.unpadded_vocab_size,
-                                drafts[b], r->temperature, r->top_p, r->rng, model_.cfg.final_logit_softcapping,
-                                nullptr, &r->think_tracker);
-                            acc = sr.accepted;
-                            next_tok = sr.next_token;
+                            acc = batch_sr[b].accepted;
+                            next_tok = batch_sr[b].next_token;
                         }
                         int emitted = acc + 1;
                         r->spec_steps.fetch_add(1, std::memory_order_relaxed);
