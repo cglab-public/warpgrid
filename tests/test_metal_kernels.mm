@@ -2249,6 +2249,236 @@ static void test_decode_ceiling_kernels() {
     }
 }
 
+static void test_vision_metal_kernels() {
+    auto p_ln = g_ctx.pso("vision_layernorm_kernel");
+    auto p_rope = g_ctx.pso("vision_add_bias_rope_kernel");
+    auto p_attn = g_ctx.pso("vision_bidir_attn_kernel");
+    auto p_merge = g_ctx.pso("vision_spatial_merge_kernel");
+    auto p_scat = g_ctx.pso("vision_scatter_embeds_kernel");
+    EXPECT_TRUE(p_ln != nil && p_rope != nil && p_attn != nil && p_merge != nil && p_scat != nil);
+    if (!p_ln || !p_rope || !p_attn || !p_merge || !p_scat) return;
+
+    struct VisionLnParams { uint32_t S; uint32_t D; float eps; };
+    struct VisionRopeParams { uint32_t S; uint32_t n_heads; uint32_t head_dim; uint32_t gw; float theta; };
+    struct VisionAttnParams { uint32_t S; uint32_t n_heads; uint32_t head_dim; };
+    struct VisionMergeParams { uint32_t gh; uint32_t gw; uint32_t D; };
+    struct VisionScatterParams { uint32_t n_img_toks; int32_t start_pos; uint32_t T; uint32_t D; };
+
+    {
+        const uint32_t S = 5, D = 64;
+        const float eps = 1e-5f;
+        std::vector<uint16_t> hx(S * D), hw(D), hb(D);
+        for (uint32_t i = 0; i < S * D; ++i) hx[i] = f32_to_bf16(0.5f * sinf(0.13f * (float)i) + 0.25f);
+        for (uint32_t d = 0; d < D; ++d) {
+            hw[d] = f32_to_bf16(1.0f + 0.05f * cosf(0.2f * (float)d));
+            hb[d] = f32_to_bf16(-0.1f + 0.02f * sinf(0.3f * (float)d));
+        }
+        auto bx = g_ctx.buf(hx.size() * 2, hx.data());
+        auto bw = g_ctx.buf(hw.size() * 2, hw.data());
+        auto bb = g_ctx.buf(hb.size() * 2, hb.data());
+        auto bo = g_ctx.buf(S * D * 2);
+        VisionLnParams p{S, D, eps};
+        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_ln];
+        [enc setBuffer:bx offset:0 atIndex:0];
+        [enc setBuffer:bw offset:0 atIndex:1];
+        [enc setBuffer:bb offset:0 atIndex:2];
+        [enc setBuffer:bo offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        EXPECT_TRUE(g_ctx.run_cb(cb));
+        const uint16_t* go = (const uint16_t*)bo.contents;
+        float max_err = 0.0f;
+        for (uint32_t s = 0; s < S; ++s) {
+            float mean = 0.0f;
+            for (uint32_t d = 0; d < D; ++d) mean += bf16_to_f32(hx[s * D + d]);
+            mean /= (float)D;
+            float var = 0.0f;
+            for (uint32_t d = 0; d < D; ++d) {
+                float diff = bf16_to_f32(hx[s * D + d]) - mean;
+                var += diff * diff;
+            }
+            float inv = 1.0f / sqrtf(var / (float)D + eps);
+            for (uint32_t d = 0; d < D; ++d) {
+                float ref = (bf16_to_f32(hx[s * D + d]) - mean) * inv * bf16_to_f32(hw[d]) + bf16_to_f32(hb[d]);
+                max_err = std::max(max_err, std::fabs(bf16_to_f32(go[s * D + d]) - ref));
+            }
+        }
+        EXPECT_TRUE(max_err < 2e-2f);
+    }
+
+    {
+        const uint32_t gh = 2, gw = 2, S = 1 + gh * gw, n_heads = 2, hd = 64, D = n_heads * hd;
+        std::vector<uint16_t> hq(S * D), hb(D);
+        for (uint32_t i = 0; i < S * D; ++i) hq[i] = f32_to_bf16(0.4f * cosf(0.11f * (float)i));
+        for (uint32_t d = 0; d < D; ++d) hb[d] = f32_to_bf16(0.05f * sinf(0.07f * (float)d));
+        auto bq = g_ctx.buf(hq.size() * 2, hq.data());
+        auto bb = g_ctx.buf(hb.size() * 2, hb.data());
+        VisionRopeParams p{S, n_heads, hd, gw, 10000.0f};
+        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_rope];
+        [enc setBuffer:bq offset:0 atIndex:0];
+        [enc setBuffer:bb offset:0 atIndex:1];
+        [enc setBytes:&p length:sizeof(p) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(n_heads * (hd / 2), S, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc endEncoding];
+        EXPECT_TRUE(g_ctx.run_cb(cb));
+        const uint16_t* gq = (const uint16_t*)bq.contents;
+        for (uint32_t d = 0; d < D; ++d) {
+            float ref_cls = bf16_to_f32(hq[d]) + bf16_to_f32(hb[d]);
+            EXPECT_TRUE(std::fabs(bf16_to_f32(gq[d]) - ref_cls) < 2e-2f);
+        }
+        uint32_t half_hd = hd / 2;
+        uint32_t quarter = hd / 4;
+        float max_err = 0.0f;
+        for (uint32_t s = 1; s < S; ++s) {
+            uint32_t py = (s - 1) / gw;
+            uint32_t px = (s - 1) % gw;
+            for (uint32_t h = 0; h < n_heads; ++h) {
+                for (uint32_t pair = 0; pair < half_hd; ++pair) {
+                    uint32_t d0 = h * hd + 2 * pair;
+                    uint32_t d1 = d0 + 1;
+                    float x0 = bf16_to_f32(hq[s * D + d0]) + bf16_to_f32(hb[d0]);
+                    float x1 = bf16_to_f32(hq[s * D + d1]) + bf16_to_f32(hb[d1]);
+                    uint32_t fidx = (pair < quarter) ? pair : (pair - quarter);
+                    float pos = (pair < quarter) ? (float)(px + 1) : (float)(py + 1);
+                    float ang = pos * powf(10000.0f, -2.0f * (float)fidx / (float)half_hd);
+                    float c = cosf(ang), sn = sinf(ang);
+                    max_err = std::max(max_err, std::fabs(bf16_to_f32(gq[s * D + d0]) - (x0 * c - x1 * sn)));
+                    max_err = std::max(max_err, std::fabs(bf16_to_f32(gq[s * D + d1]) - (x0 * sn + x1 * c)));
+                }
+            }
+        }
+        EXPECT_TRUE(max_err < 2e-2f);
+    }
+
+    {
+        const uint32_t S = 6, n_heads = 2, hd = 64, D = n_heads * hd;
+        std::vector<uint16_t> hq(S * D), hk(S * D), hv(S * D);
+        for (uint32_t i = 0; i < S * D; ++i) {
+            hq[i] = f32_to_bf16(0.3f * sinf(0.17f * (float)i));
+            hk[i] = f32_to_bf16(0.3f * cosf(0.19f * (float)i));
+            hv[i] = f32_to_bf16(0.4f * sinf(0.23f * (float)i + 0.5f));
+        }
+        auto bq = g_ctx.buf(hq.size() * 2, hq.data());
+        auto bk = g_ctx.buf(hk.size() * 2, hk.data());
+        auto bv = g_ctx.buf(hv.size() * 2, hv.data());
+        auto bo = g_ctx.buf(S * D * 2);
+        VisionAttnParams p{S, n_heads, hd};
+        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_attn];
+        [enc setBuffer:bq offset:0 atIndex:0];
+        [enc setBuffer:bk offset:0 atIndex:1];
+        [enc setBuffer:bv offset:0 atIndex:2];
+        [enc setBuffer:bo offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(n_heads, S, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+        EXPECT_TRUE(g_ctx.run_cb(cb));
+        const uint16_t* go = (const uint16_t*)bo.contents;
+        float inv_sqrt = 1.0f / sqrtf((float)hd);
+        float max_err = 0.0f;
+        for (uint32_t q = 0; q < S; ++q) {
+            for (uint32_t h = 0; h < n_heads; ++h) {
+                std::vector<float> scores(S);
+                float mx = -1e30f;
+                for (uint32_t k = 0; k < S; ++k) {
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < hd; ++d) {
+                        dot += bf16_to_f32(hq[(q * n_heads + h) * hd + d]) *
+                               bf16_to_f32(hk[(k * n_heads + h) * hd + d]);
+                    }
+                    scores[k] = dot * inv_sqrt;
+                    mx = std::max(mx, scores[k]);
+                }
+                float denom = 0.0f;
+                for (uint32_t k = 0; k < S; ++k) {
+                    scores[k] = expf(scores[k] - mx);
+                    denom += scores[k];
+                }
+                for (uint32_t d = 0; d < hd; ++d) {
+                    float ref = 0.0f;
+                    for (uint32_t k = 0; k < S; ++k) {
+                        ref += (scores[k] / denom) * bf16_to_f32(hv[(k * n_heads + h) * hd + d]);
+                    }
+                    max_err = std::max(max_err, std::fabs(bf16_to_f32(go[(q * n_heads + h) * hd + d]) - ref));
+                }
+            }
+        }
+        EXPECT_TRUE(max_err < 2e-2f);
+    }
+
+    {
+        const uint32_t gh = 2, gw = 2, D = 8;
+        const uint32_t S = 1 + (2 * gh) * (2 * gw);
+        std::vector<uint16_t> hh(S * D);
+        for (uint32_t s = 0; s < S; ++s) {
+            for (uint32_t d = 0; d < D; ++d) hh[s * D + d] = f32_to_bf16((float)(s * 10 + d));
+        }
+        auto bh = g_ctx.buf(hh.size() * 2, hh.data());
+        auto bm = g_ctx.buf(gh * gw * 4 * D * 2);
+        VisionMergeParams mp{gh, gw, D};
+        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_merge];
+        [enc setBuffer:bh offset:0 atIndex:0];
+        [enc setBuffer:bm offset:0 atIndex:1];
+        [enc setBytes:&mp length:sizeof(mp) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(4 * D, gh * gw, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+        EXPECT_TRUE(g_ctx.run_cb(cb));
+        const uint16_t* gm = (const uint16_t*)bm.contents;
+        for (uint32_t gy = 0; gy < gh; ++gy) {
+            for (uint32_t gx = 0; gx < gw; ++gx) {
+                uint32_t m_idx = gy * gw + gx;
+                for (uint32_t dy = 0; dy < 2; ++dy) {
+                    for (uint32_t dx = 0; dx < 2; ++dx) {
+                        uint32_t src_tok = 1 + (gy * 2 + dy) * (gw * 2) + (gx * 2 + dx);
+                        uint32_t sub = dy * 2 + dx;
+                        for (uint32_t d = 0; d < D; ++d) {
+                            EXPECT_TRUE(gm[m_idx * 4 * D + sub * D + d] == hh[src_tok * D + d]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        const uint32_t T = 6, D = 16;
+        std::vector<uint16_t> hstack(T * D, f32_to_bf16(1.0f));
+        std::vector<uint16_t> himg(3 * D);
+        for (uint32_t i = 0; i < 3 * D; ++i) himg[i] = f32_to_bf16(2.0f + 0.1f * (float)i);
+        std::vector<int32_t> hpos = {2, 5, 9};
+        auto bs = g_ctx.buf(hstack.size() * 2, hstack.data());
+        auto bi = g_ctx.buf(himg.size() * 2, himg.data());
+        auto bp = g_ctx.buf(hpos.size() * 4, hpos.data());
+        VisionScatterParams sp{3u, 4, T, D};
+        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_scat];
+        [enc setBuffer:bs offset:0 atIndex:0];
+        [enc setBuffer:bi offset:0 atIndex:1];
+        [enc setBuffer:bp offset:0 atIndex:2];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(D, 3, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+        [enc endEncoding];
+        EXPECT_TRUE(g_ctx.run_cb(cb));
+        const uint16_t* gs = (const uint16_t*)bs.contents;
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t d = 0; d < D; ++d) {
+                if (t == 1) EXPECT_TRUE(gs[t * D + d] == himg[1 * D + d]);
+                else if (t == 5) EXPECT_TRUE(gs[t * D + d] == himg[2 * D + d]);
+                else EXPECT_TRUE(gs[t * D + d] == f32_to_bf16(1.0f));
+            }
+        }
+    }
+}
+
 int main() {
     @autoreleasepool {
         if (!g_ctx.init()) {
@@ -2271,6 +2501,7 @@ int main() {
         run_test("test_fp8_gemm_tiled", test_fp8_gemm_tiled);
         run_test("test_prefill_kernels_parity", test_prefill_kernels_parity);
         run_test("test_decode_ceiling_kernels", test_decode_ceiling_kernels);
+        run_test("test_vision_metal_kernels", test_vision_metal_kernels);
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
