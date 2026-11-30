@@ -66,6 +66,13 @@ void launch_pair_rms_ctrl_down(
     __nv_bfloat16* ctrl_h,
     int T, int D, int rank, float eps, cudaStream_t stream);
 
+void launch_controller_single_small_t(
+    const float* dest, const float* msg,
+    const __nv_bfloat16* W_down, const __nv_bfloat16* gain_w, const __nv_bfloat16* forget_w,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* ctrl_h_scratch, float* tmp_fp32, __nv_bfloat16* out,
+    int T, int D, int rank, float eps, cudaStream_t stream);
+
 void launch_controller_qkv_small_t(
     const float* dest_q, const float* dest_k, const float* dest_v,
     const float* messages,
@@ -129,6 +136,19 @@ void launch_sconv_dynamic(
     __nv_bfloat16* snap = nullptr);
 
 // Attention prep (if d_pos != nullptr, reads start_pos from *d_pos for CUDA graph capture)
+void launch_sconv_static_kv_attn_prep(
+    __nv_bfloat16* Q,
+    const __nv_bfloat16* xk, const __nv_bfloat16* wk, __nv_bfloat16* sk,
+    const __nv_bfloat16* xv, const __nv_bfloat16* wv, __nv_bfloat16* sv,
+    __nv_bfloat16* R, const __nv_bfloat16* q_scale, const __nv_bfloat16* r_scale,
+    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
+    int start_pos, const int32_t* d_pos, int T, int cache_cap,
+    int n_heads, int n_kv_heads, int head_dim, int d_rel,
+    float qk_clip, float rel_clip, float eps, cudaStream_t stream,
+    __nv_bfloat16* snap_k = nullptr, __nv_bfloat16* snap_v = nullptr,
+    uint8_t* k_cache_fp8 = nullptr, uint8_t* v_cache_fp8 = nullptr,
+    float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr);
+
 void launch_attn_prep(
     __nv_bfloat16* Q,             // [T, n_heads, head_dim] in-place
     const __nv_bfloat16* K_in,    // [T, n_kv_heads, head_dim]
@@ -199,7 +219,9 @@ void launch_moe_nvfp4(
     __nv_bfloat16* out,              // [T, D]
     int T, int D, int inter, int K,
     float gate_cap, float up_cap,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const __nv_bfloat16* sconv_w = nullptr,
+    __nv_bfloat16* sconv_state = nullptr);
 
 // MoE MXFP8 forward (L20-L23)
 void launch_moe_mxfp8(
@@ -344,7 +366,9 @@ void launch_fp8_small_gemm(
     const float* W_scale,   // [N]
     __nv_bfloat16* Y_bf16,  // [M, N] or nullptr
     float* Y_fp32,          // [M, N] or nullptr
-    int M, int N, int K, cudaStream_t stream);
+    int M, int N, int K, cudaStream_t stream,
+    const __nv_bfloat16* sconv_w = nullptr,
+    __nv_bfloat16* sconv_state = nullptr);
 
 // Multi-slot batched decode kernels (B active sequences, 1 token each, slot_ids[b] & positions[b])
 void launch_sconv_static_batched(
