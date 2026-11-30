@@ -38,6 +38,18 @@ struct InklingConfig {
     int loop_num_passes = 3;
     int loop_gate_rank = 64;
 
+    bool has_vision = false;
+    int vision_hidden_size = 1024;
+    int vision_num_hidden_layers = 23;
+    int vision_num_attention_heads = 16;
+    int vision_intermediate_size = 4096;
+    int vision_native_patch_size = 20;
+    int vision_adapter_merge_size = 2;
+    int vision_projection_hidden_dim = 4096;
+    int vision_posemb_grid_size = 32;
+    float vision_layer_norm_eps = 1e-5f;
+    float vision_rope_theta = 10000.0f;
+
     int eos_token_id = 200006; // <|content_model_end_sampling|>
     int end_message_token_id = 200008;
     std::set<int> local_layer_ids;
@@ -94,6 +106,20 @@ struct InklingConfig {
             c.loop_core_end = lc["core_end"].as_int(18);
             c.loop_num_passes = lc["num_passes"].as_int(3);
             c.loop_gate_rank = lc["gate_rank"].as_int(64);
+        }
+        if (root.contains("vision_config") && root["vision_config"].is_object()) {
+            const auto& vc = root["vision_config"];
+            c.has_vision = true;
+            c.vision_hidden_size = vc["hidden_size"].as_int(1024);
+            c.vision_num_hidden_layers = vc["num_hidden_layers"].as_int(23);
+            c.vision_num_attention_heads = vc["num_attention_heads"].as_int(16);
+            double mlp_ratio = vc.contains("mlp_ratio") ? vc["mlp_ratio"].as_double(4.0) : 4.0;
+            c.vision_intermediate_size = static_cast<int>(c.vision_hidden_size * mlp_ratio);
+            c.vision_native_patch_size = vc["native_patch_size"].as_int(20);
+            c.vision_adapter_merge_size = vc["adapter_merge_size"].as_int(2);
+            c.vision_projection_hidden_dim = vc["projection_hidden_dim"].as_int(4096);
+            c.vision_posemb_grid_size = vc["posemb_grid_size"].as_int(32);
+            c.vision_layer_norm_eps = (float)vc["layer_norm_eps"].as_double(1e-5);
         }
         return c;
     }

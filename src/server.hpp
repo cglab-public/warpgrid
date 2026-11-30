@@ -5,6 +5,7 @@
 #include "prefix_cache.hpp"
 #include "telemetry.hpp"
 #include "tokenizer.hpp"
+#include "vision_preprocess.hpp"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -36,6 +37,7 @@ class OpenAIServer {
 
     struct RequestState {
         std::vector<int32_t> prompt_ids;
+        std::vector<PreprocessedImage> images;
         int max_tokens = 512;
         float temperature = 0.0f;
         float top_p = 1.0f;
@@ -288,7 +290,19 @@ class OpenAIServer {
                     }
 
                     pending_.erase(pending_.begin() + (ptrdiff_t)best_idx);
-                    if (use_inplace_cache) {
+                    bool has_imgs = !req->images.empty();
+                    if (has_imgs) {
+                        slot_used[first_free] = true;
+                        prefix_cache.release_slot_blocks(slot_blocks[first_free]);
+                        slot_inplace_toks[first_free].clear();
+                        slot_dspark_valid[first_free] = false;
+                        slot_dspark_written[first_free] = 0;
+                        req->slot_id = first_free;
+                        req->cached_tokens = 0;
+                        req->hit_snap_id = -1;
+                        req->in_place_hit = false;
+                        req->shared_checkpoint_pos = 0;
+                    } else if (use_inplace_cache) {
                         int inplace_hit = match_inplace_slot_prefix(slot_inplace_toks[first_free], req->prompt_ids);
                         slot_used[first_free] = true;
                         req->slot_id = first_free;
@@ -404,6 +418,18 @@ class OpenAIServer {
                         model_.reset_cache(r->slot_id);
                         r->pos = 0;
                     }
+                    if (!r->images.empty()) {
+                        try {
+                            model_.prepare_slot_vision(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
+                        } catch (const std::exception& e) {
+                            r->mark_done(e.what());
+                            release_slot(r->slot_id, false);
+                            active.erase(active.begin() + (ptrdiff_t)idx);
+                            continue;
+                        }
+                    } else {
+                        model_.clear_slot_vision(r->slot_id);
+                    }
                     r->can_commit_ds = false;
                     if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0) {
                         if (r->cached_tokens == 0) {
@@ -415,9 +441,10 @@ class OpenAIServer {
                             r->can_commit_ds = true;
                         }
                     }
-                    r->cp_shared = (!use_inplace_cache && r->shared_checkpoint_pos > r->pos && r->shared_checkpoint_pos < plen)
+                    bool allow_cache = r->images.empty();
+                    r->cp_shared = (allow_cache && !use_inplace_cache && r->shared_checkpoint_pos > r->pos && r->shared_checkpoint_pos < plen)
                         ? r->shared_checkpoint_pos : 0;
-                    r->cp_end = (!use_inplace_cache && plen > kKvBlockSize)
+                    r->cp_end = (allow_cache && !use_inplace_cache && plen > kKvBlockSize)
                         ? (((plen - 1) / kKvBlockSize) * kKvBlockSize) : 0;
                     if (r->cp_end <= r->pos) r->cp_end = 0;
                     r->prefill_initialized = true;
@@ -767,8 +794,34 @@ class OpenAIServer {
         st->t_start = std::chrono::steady_clock::now();
         st->start_unix_ns = now_unix_ns();
 
-        std::string prompt = Tokenizer::render_chat(req);
+        if (!extract_and_preprocess_images(req, st->images)) {
+            metrics_.on_request_error();
+            send_json(fd, 400, "{\"error\":\"invalid or unsupported image_url (base64 data:image/... URLs only)\"}");
+            return;
+        }
+        if (!st->images.empty() && !model_.has_vision()) {
+            metrics_.on_request_error();
+            send_json(fd, 400, "{\"error\":\"loaded model checkpoint has no vision encoder\"}");
+            return;
+        }
+        std::vector<int> img_counts;
+        img_counts.reserve(st->images.size());
+        for (const auto& img : st->images) img_counts.push_back(img.num_tokens());
+        std::string prompt = Tokenizer::render_chat(req, img_counts.empty() ? nullptr : &img_counts);
         st->prompt_ids = tok_.encode(prompt);
+        if (!st->images.empty()) {
+            int expected_img_toks = 0;
+            for (int c : img_counts) expected_img_toks += c;
+            int actual_img_toks = 0;
+            for (int32_t id : st->prompt_ids) {
+                if (id == tok_.image_token_id) actual_img_toks++;
+            }
+            if (actual_img_toks != expected_img_toks) {
+                metrics_.on_request_error();
+                send_json(fd, 400, "{\"error\":\"image placeholder token count mismatch\"}");
+                return;
+            }
+        }
         int prompt_len = (int)st->prompt_ids.size();
 
         int clamped_max_tokens = clamp_max_tokens(prompt_len, st->max_tokens, model_.max_seq_len);

@@ -6,6 +6,7 @@
 #include "../src/telemetry.hpp"
 #include "../src/tokenizer.hpp"
 #include "../src/tp_comm.hpp"
+#include "../src/vision_preprocess.hpp"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -258,6 +259,49 @@ static void test_tokenizer_render_chat_multiturn_tool_calls() {
 
     std::string expect_tool1 = "<|message_tool|>eval<|content_text|>opened<|end_message|>";
     EXPECT_TRUE(rendered.find(expect_tool1) != std::string::npos);
+}
+
+static void test_vision_preprocess_and_multimodal_render() {
+    std::vector<uint8_t> raw;
+    EXPECT_TRUE(!ink::parse_data_url("https://example.com/a.png", raw));
+    EXPECT_TRUE(!ink::parse_data_url("http://127.0.0.1/secret", raw));
+
+    const char* png_1x1_b64 =
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    EXPECT_TRUE(ink::parse_data_url(png_1x1_b64, raw));
+    EXPECT_TRUE(raw.size() > 32);
+
+    ink::PreprocessedImage img;
+    EXPECT_TRUE(ink::decode_and_preprocess_image(png_1x1_b64, img, 576));
+    EXPECT_EQ(img.grid_h, 1);
+    EXPECT_EQ(img.grid_w, 1);
+    EXPECT_EQ(img.num_tokens(), 1);
+    EXPECT_EQ(img.patches_f32.size(), (size_t)(4 * 20 * 20 * 3));
+    EXPECT_TRUE(img.patches_f32[0] > 0.9f);
+    EXPECT_TRUE(img.patches_f32[1] < -0.9f);
+    EXPECT_TRUE(img.patches_f32[2] < -0.9f);
+
+    auto req = json::parse(std::string(R"JSON({
+        "reasoning_effort": "low",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": ")JSON") + png_1x1_b64 + R"JSON("}},
+                    {"type": "text", "text": "What color is this?"}
+                ]
+            }
+        ]
+    })JSON");
+    std::vector<ink::PreprocessedImage> imgs;
+    EXPECT_TRUE(ink::extract_and_preprocess_images(req, imgs, 576));
+    EXPECT_EQ(imgs.size(), (size_t)1);
+    std::vector<int> counts = {4};
+    std::string rendered = ink::Tokenizer::render_chat(req, &counts);
+    std::string expect_img = "<|message_user|><|content_image|><|unused_200054|><|unused_200054|><|unused_200054|><|unused_200054|><|end_message|>";
+    EXPECT_TRUE(rendered.find(expect_img) != std::string::npos);
+    EXPECT_TRUE(rendered.find("<|message_user|><|content_text|>What color is this?<|end_message|>") != std::string::npos);
 }
 
 static void test_tokenizer_bpe_roundtrip_synthetic() {
@@ -783,6 +827,7 @@ int main() {
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);
     run_test("test_tokenizer_render_chat_multiturn_tool_calls", test_tokenizer_render_chat_multiturn_tool_calls);
+    run_test("test_vision_preprocess_and_multimodal_render", test_vision_preprocess_and_multimodal_render);
     run_test("test_tokenizer_bpe_roundtrip_synthetic", test_tokenizer_bpe_roundtrip_synthetic);
     run_test("test_telemetry_metrics_and_formats", test_telemetry_metrics_and_formats);
     run_test("test_telemetry_otlp_payload_and_loopback", test_telemetry_otlp_payload_and_loopback);
