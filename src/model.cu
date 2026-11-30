@@ -913,7 +913,7 @@ void Inkling2Model::run_moe_grouped_prefill(
     int K = cfg.num_experts_per_tok;
 
     static const bool force_worklist = (getenv("WARPGRID_MOE_WORKLIST") != nullptr && atoi(getenv("WARPGRID_MOE_WORKLIST")) != 0);
-    bool use_worklist = force_worklist || (lw.is_mxfp8 && (!lw.w13_scale_swiz || !lw.w2_scale_swiz));
+    bool use_worklist = force_worklist || (!lw.is_mxfp8 && T <= 64) || (lw.is_mxfp8 && (!lw.w13_scale_swiz || !lw.w2_scale_swiz));
     if (use_worklist && E <= 128 && (D % 32) == 0 && (inter % 32) == 0) {
         if (lw.is_mxfp8) {
             launch_moe_worklist_mxfp8(
