@@ -898,6 +898,19 @@ static void test_high_concurrency_slot_and_snapshot_policy() {
     EXPECT_TRUE(ink::use_tensor_core_batch_decode(9));
     EXPECT_TRUE(ink::use_tensor_core_batch_decode(32));
     EXPECT_TRUE(ink::use_tensor_core_batch_decode(64));
+
+    EXPECT_TRUE(!ink::can_capture_batch_decode_graph(0));
+    EXPECT_TRUE(ink::can_capture_batch_decode_graph(1));
+    EXPECT_TRUE(ink::can_capture_batch_decode_graph(8));
+    EXPECT_TRUE(ink::can_capture_batch_decode_graph(16));
+    EXPECT_TRUE(ink::can_capture_batch_decode_graph(64));
+    EXPECT_TRUE(!ink::can_capture_batch_decode_graph(65));
+
+    EXPECT_TRUE(!ink::use_worklist_batch_decode_moe(8, 128, 2304, 1152));
+    EXPECT_TRUE(ink::use_worklist_batch_decode_moe(16, 128, 2304, 1152));
+    EXPECT_TRUE(ink::use_worklist_batch_decode_moe(64, 128, 2304, 576));
+    EXPECT_TRUE(!ink::use_worklist_batch_decode_moe(16, 256, 2304, 1152));
+    EXPECT_TRUE(!ink::use_worklist_batch_decode_moe(16, 128, 2304, 1000));
 }
 
 int main() {
