@@ -9,6 +9,8 @@ OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
 LDFLAGS := -framework Metal -framework MetalPerformanceShaders -framework Foundation -lpthread
 
 HAS_METAL_CLI := $(shell xcrun -sdk macosx metal --version >/dev/null 2>&1 && echo 1 || echo 0)
+HAS_METAL4 := $(shell echo '' | xcrun -sdk macosx metal -x metal -std=metal4.0 -fsyntax-only - >/dev/null 2>&1 && echo 1 || echo 0)
+METAL_STD := $(if $(filter 1,$(HAS_METAL4)),metal4.0,metal3.1)
 
 all: $(TARGET)
 
@@ -18,7 +20,7 @@ OBJCXXFLAGS += -DWARPGRID_METAL_PRECOMPILED
 METAL_EMBED_HDR := src/metal/kernels_metallib_embed.hpp
 
 src/metal/kernels.air: src/metal/kernels.metal
-	xcrun -sdk macosx metal -std=metal3.1 -O2 -fno-fast-math -c src/metal/kernels.metal -o src/metal/kernels.air
+	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/metal/kernels.metal -o src/metal/kernels.air
 
 src/metal/kernels.metallib: src/metal/kernels.air
 	xcrun -sdk macosx metallib src/metal/kernels.air -o src/metal/kernels.metallib
