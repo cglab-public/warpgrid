@@ -35,10 +35,13 @@ class OpenAIServer {
     std::string api_key_;
     float default_temp_ = kDefaultTemperature;
     float default_top_p_ = kDefaultTopP;
+    bool verbose_ = false;
+    std::atomic<uint64_t> next_req_id_{1};
     ServerMetrics metrics_;
     OtlpExporter otlp_;
 
     struct RequestState {
+        uint64_t req_id = 0;
         std::vector<int32_t> prompt_ids;
         std::vector<PreprocessedImage> images;
         int max_tokens = 512;
@@ -51,6 +54,7 @@ class OpenAIServer {
 
         // Runtime state owned by GPU worker
         int slot_id = -1;
+        std::atomic<int> assigned_slot{-1};
         int pos = 0;
         int cached_tokens = 0;
         int32_t hit_snap_id = -1;
@@ -171,13 +175,16 @@ class OpenAIServer {
         };
 
         auto publish_slot = [&](const std::shared_ptr<RequestState>& r) {
+            r->assigned_slot.store(r->slot_id, std::memory_order_release);
             SlotTelemetry st;
             st.slot_id = r->slot_id;
+            st.req_id = r->req_id;
             st.active = true;
             st.pos = r->pos;
             st.cached_tokens = r->cached_tokens;
             st.generated = r->generated;
             st.dflash2_active = r->dspark_ready && !model_.dflash2_dir.empty();
+            st.temperature = r->temperature;
             metrics_.update_slot(st);
         };
         auto release_slot = [&](int sid, bool keep_inplace = true) {
@@ -836,7 +843,12 @@ class OpenAIServer {
             send_json(fd, 400, "{\"error\":\"prompt exceeds max_seq_len\"}");
             return;
         }
+        st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
         st->max_tokens = clamped_max_tokens;
+        if (verbose_) {
+            fprintf(stderr, "[warpgrid-v] req#%llu start prompt=%d max_tokens=%d temp=%.2f top_p=%.2f stream=%d\n",
+                    (unsigned long long)st->req_id, prompt_len, st->max_tokens, st->temperature, st->top_p, (int)stream);
+        }
 
         if (stream) {
             std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
@@ -852,10 +864,38 @@ class OpenAIServer {
         sched_cv_.notify_one();
 
         ParseMode mode = ParseMode::None;
-        std::string full_reasoning, full_content, tool_buf;
+        std::string full_reasoning, full_content, tool_buf, recent_tail;
         std::vector<json::Value> tool_calls;
         int completion_tokens = 0;
         std::string finish_reason = "length";
+
+        auto parse_mode_name = [](ParseMode m) -> const char* {
+            switch (m) {
+                case ParseMode::Header: return "header";
+                case ParseMode::Thinking: return "thinking";
+                case ParseMode::Content: return "content";
+                case ParseMode::ToolJson: return "tool_json";
+                default: return "none";
+            }
+        };
+        auto publish_stream_state = [&]() {
+            int sid = st->assigned_slot.load(std::memory_order_acquire);
+            if (sid >= 0) {
+                metrics_.update_slot_stream(sid, st->req_id, parse_mode_name(mode), tool_buf.size(), recent_tail);
+            }
+        };
+        auto set_mode = [&](ParseMode next_mode) {
+            if (mode == next_mode) return;
+            ParseMode prev = mode;
+            mode = next_mode;
+            if (verbose_) {
+                int sid = st->assigned_slot.load(std::memory_order_acquire);
+                fprintf(stderr, "[warpgrid-v] req#%llu slot=%d gen=%d mode=%s->%s tool_buf=%zuB\n",
+                        (unsigned long long)st->req_id, sid, completion_tokens,
+                        parse_mode_name(prev), parse_mode_name(mode), tool_buf.size());
+            }
+            publish_stream_state();
+        };
 
         auto last_write = std::chrono::steady_clock::now();
 
@@ -937,19 +977,28 @@ class OpenAIServer {
             }
             if (tid == tok_.message_model_id) {
                 finish_tool_buf();
-                mode = ParseMode::Header;
+                set_mode(ParseMode::Header);
             } else if (tid == tok_.thinking_id) {
-                mode = ParseMode::Thinking;
+                set_mode(ParseMode::Thinking);
             } else if (tid == tok_.content_text_id) {
-                mode = ParseMode::Content;
+                set_mode(ParseMode::Content);
             } else if (tid == tok_.invoke_tool_id) {
-                mode = ParseMode::ToolJson;
+                bool had_buf = !tool_buf.empty();
                 tool_buf.clear();
+                set_mode(ParseMode::ToolJson);
+                if (had_buf) publish_stream_state();
             } else if (tid == tok_.end_message_id) {
                 if (mode == ParseMode::ToolJson) finish_tool_buf();
-                mode = ParseMode::None;
+                set_mode(ParseMode::None);
             } else {
                 std::string piece = tok_.decode_token(tid, true);
+                std::string tail_piece = piece.empty() ? tok_.decode_token(tid, false) : piece;
+                if (!tail_piece.empty()) {
+                    recent_tail += tail_piece;
+                    if (recent_tail.size() > 512) {
+                        recent_tail = trim_utf8_tail(recent_tail, 256);
+                    }
+                }
                 if (mode == ParseMode::Thinking) {
                     full_reasoning += piece;
                     client_ok = emit_sse_delta("reasoning", piece);
@@ -958,6 +1007,16 @@ class OpenAIServer {
                     client_ok = emit_sse_delta("content", piece);
                 } else if (mode == ParseMode::ToolJson) {
                     tool_buf += piece;
+                }
+                if (completion_tokens == 1 || (completion_tokens & 15) == 0) {
+                    publish_stream_state();
+                }
+                if (verbose_ && (completion_tokens & 255) == 0) {
+                    int sid = st->assigned_slot.load(std::memory_order_acquire);
+                    fprintf(stderr, "[warpgrid-v] req#%llu slot=%d gen=%d mode=%s tool_buf=%zuB tail=\"%s\"\n",
+                            (unsigned long long)st->req_id, sid, completion_tokens,
+                            parse_mode_name(mode), tool_buf.size(),
+                            format_log_snippet(recent_tail, 160).c_str());
                 }
             }
             if (client_ok) {
@@ -1113,7 +1172,8 @@ class OpenAIServer {
 public:
     OpenAIServer(Inkling2Model& m, Tokenizer& t, std::string name, int port,
                  std::string otlp_endpoint = "", std::string api_key = "",
-                 float default_temp = kDefaultTemperature, float default_top_p = kDefaultTopP)
+                 float default_temp = kDefaultTemperature, float default_top_p = kDefaultTopP,
+                 bool verbose = false)
         : model_(m),
           tok_(t),
           served_name_(std::move(name)),
@@ -1121,6 +1181,7 @@ public:
           api_key_(std::move(api_key)),
           default_temp_(default_temp),
           default_top_p_(default_top_p),
+          verbose_(verbose),
           metrics_(served_name_,
 #ifdef WARPGRID_METAL
                    "metal",
@@ -1151,9 +1212,9 @@ public:
             throw std::runtime_error("bind failed on port " + std::to_string(port_));
         }
         ::listen(sfd, 128);
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s, default_temp=%.2f, default_top_p=%.2f)\n",
+        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s, default_temp=%.2f, default_top_p=%.2f, verbose=%s)\n",
                 port_, served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
-                default_temp_, default_top_p_);
+                default_temp_, default_top_p_, verbose_ ? "ON" : "OFF");
         while (true) {
             int cfd = ::accept(sfd, nullptr, nullptr);
             if (cfd < 0) continue;

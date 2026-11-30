@@ -26,12 +26,40 @@ namespace ink {
 
 struct SlotTelemetry {
     int slot_id = 0;
+    uint64_t req_id = 0;
     bool active = false;
     int pos = 0;
     int cached_tokens = 0;
     int generated = 0;
     bool dflash2_active = false;
+    float temperature = 0.0f;
+    std::string parse_mode;
+    size_t tool_buf_bytes = 0;
+    std::string recent_text;
 };
+
+inline std::string trim_utf8_tail(const std::string& s, size_t max_bytes = 256) {
+    if (s.size() <= max_bytes) return s;
+    size_t start = s.size() - max_bytes;
+    while (start < s.size() && (static_cast<unsigned char>(s[start]) & 0xC0) == 0x80) {
+        ++start;
+    }
+    return s.substr(start);
+}
+
+inline std::string format_log_snippet(const std::string& s, size_t max_bytes = 160) {
+    std::string tail = trim_utf8_tail(s, max_bytes);
+    std::string out;
+    out.reserve(tail.size());
+    for (unsigned char c : tail) {
+        if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20 || c == 0x7F) out += '?';
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
 
 struct RequestSpan {
     std::string model;
@@ -203,7 +231,30 @@ public:
     void update_slot(const SlotTelemetry& st) {
         std::lock_guard<std::mutex> lk(mu_);
         if (st.slot_id >= 0 && st.slot_id < max_slots_) {
-            slots_[st.slot_id] = st;
+            auto& cur = slots_[st.slot_id];
+            bool same_req = cur.active && st.active && st.req_id != 0 && cur.req_id == st.req_id;
+            std::string prev_mode = same_req ? std::move(cur.parse_mode) : std::string{};
+            size_t prev_tool_bytes = same_req ? cur.tool_buf_bytes : 0;
+            std::string prev_recent = same_req ? std::move(cur.recent_text) : std::string{};
+            cur = st;
+            if (same_req) {
+                cur.parse_mode = std::move(prev_mode);
+                cur.tool_buf_bytes = prev_tool_bytes;
+                cur.recent_text = std::move(prev_recent);
+            }
+        }
+    }
+
+    void update_slot_stream(int slot_id, uint64_t req_id, const std::string& parse_mode,
+                            size_t tool_buf_bytes, const std::string& recent_text) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot_id >= 0 && slot_id < max_slots_) {
+            auto& cur = slots_[slot_id];
+            if (cur.active && (req_id == 0 || cur.req_id == req_id)) {
+                cur.parse_mode = parse_mode;
+                cur.tool_buf_bytes = tool_buf_bytes;
+                cur.recent_text = trim_utf8_tail(recent_text, 256);
+            }
         }
     }
 
@@ -265,6 +316,10 @@ public:
             sv["cached_tokens"] = json::Value{json::Value::Number, false, (double)sl.cached_tokens};
             sv["generated"] = json::Value{json::Value::Number, false, (double)sl.generated};
             sv["dflash2_active"] = json::Value{json::Value::Bool, sl.dflash2_active, 0};
+            sv["temperature"] = json::Value{json::Value::Number, false, (double)sl.temperature};
+            sv["parse_mode"] = json::Value{json::Value::String, false, 0, sl.parse_mode};
+            sv["tool_buf_bytes"] = json::Value{json::Value::Number, false, (double)sl.tool_buf_bytes};
+            sv["recent_text"] = json::Value{json::Value::String, false, 0, sl.recent_text};
             root["slots"].arr.push_back(std::move(sv));
         }
         return json::dump(root);
