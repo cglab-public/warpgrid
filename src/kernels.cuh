@@ -59,6 +59,27 @@ void launch_pair_rms_norm(
     __nv_bfloat16* pair_out,
     int T, int D, float eps, cudaStream_t stream);
 
+void launch_pair_rms_ctrl_down(
+    const float* dest,
+    const float* message,
+    const __nv_bfloat16* W_down,
+    __nv_bfloat16* ctrl_h,
+    int T, int D, int rank, float eps, cudaStream_t stream);
+
+void launch_controller_qkv_small_t(
+    const float* dest_q, const float* dest_k, const float* dest_v,
+    const float* messages,
+    const __nv_bfloat16* wd_q, const __nv_bfloat16* wd_k, const __nv_bfloat16* wd_v,
+    const __nv_bfloat16* wg_q, const __nv_bfloat16* wg_k, const __nv_bfloat16* wg_v,
+    const __nv_bfloat16* wf_q, const __nv_bfloat16* wf_k, const __nv_bfloat16* wf_v,
+    const __nv_bfloat16* nw_q, const __nv_bfloat16* nw_k, const __nv_bfloat16* nw_v,
+    __nv_bfloat16* ctrl_h_scratch, float* blend_scratch, __nv_bfloat16* out_qkv,
+    int T, int D, int rank, float eps, cudaStream_t stream);
+
+void launch_rel_proj_small_t(
+    const __nv_bfloat16* R, const __nv_bfloat16* rel_proj, __nv_bfloat16* out,
+    int rows, int d_rel, int rel_extent, cudaStream_t stream);
+
 // Loop controller step 2 (fused): gain = h @ W_gain^T, forget = h @ W_forget^T,
 // (1 - tanh(forget))*dest + tanh(gain)*message -> RMSNorm -> BF16
 void launch_fused_ctrl_blend_rmsnorm(
