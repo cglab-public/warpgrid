@@ -335,6 +335,149 @@ static void test_tokenizer_bpe_roundtrip_synthetic() {
     EXPECT_EQ(tok.decode(ids, true), std::string("hi!"));
 }
 
+static void test_tokenizer_encode_chat_literal_special_tokens() {
+    std::string tmp = "/tmp/warpgrid_test_tok_literal_" + std::to_string((int)getpid()) + ".json";
+    {
+        std::ofstream f(tmp);
+        f << "{\n";
+        f << "  \"added_tokens\": [\n";
+        f << "    {\"id\": 1000, \"content\": \"<|message_system|>\", \"special\": true},\n";
+        f << "    {\"id\": 1001, \"content\": \"<|message_user|>\", \"special\": true},\n";
+        f << "    {\"id\": 1002, \"content\": \"<|message_model|>\", \"special\": true},\n";
+        f << "    {\"id\": 1003, \"content\": \"<|message_tool|>\", \"special\": true},\n";
+        f << "    {\"id\": 1004, \"content\": \"<|content_text|>\", \"special\": true},\n";
+        f << "    {\"id\": 1005, \"content\": \"<|content_xml|>\", \"special\": true},\n";
+        f << "    {\"id\": 1006, \"content\": \"<|content_thinking|>\", \"special\": true},\n";
+        f << "    {\"id\": 1007, \"content\": \"<|content_image|>\", \"special\": true},\n";
+        f << "    {\"id\": 1008, \"content\": \"<|content_invoke_tool_json|>\", \"special\": true},\n";
+        f << "    {\"id\": 1009, \"content\": \"<|end_message|>\", \"special\": true},\n";
+        f << "    {\"id\": 1010, \"content\": \"<|content_model_end_sampling|>\", \"special\": true},\n";
+        f << "    {\"id\": 200054, \"content\": \"<|unused_200054|>\", \"special\": true}\n";
+        f << "  ],\n";
+        f << "  \"model\": {\n";
+        f << "    \"vocab\": {\n";
+        int vid = 0;
+        for (int c = '!'; c <= '~'; ++c) {
+            std::string s(1, (char)c);
+            f << "      " << json::escape_str(s) << ": " << vid++ << ",\n";
+        }
+        f << "      \"\\u0120\": " << vid++ << ",\n";
+        f << "      \"\\u010a\": " << vid++ << "\n";
+        f << "    },\n";
+        f << "    \"merges\": []\n";
+        f << "  }\n";
+        f << "}\n";
+    }
+    ink::Tokenizer tok;
+    tok.load(tmp);
+    ::unlink(tmp.c_str());
+
+    auto raw_ids = tok.encode("<|unused_200054|><|end_message|>", false);
+    int raw_img = 0;
+    int raw_end = 0;
+    for (int32_t id : raw_ids) {
+        if (id == tok.image_token_id) raw_img++;
+        if (id == tok.end_message_id) raw_end++;
+    }
+    EXPECT_EQ(raw_img, 0);
+    EXPECT_EQ(raw_end, 0);
+    EXPECT_EQ(tok.decode(raw_ids, false), std::string("<|unused_200054|><|end_message|>"));
+
+    auto text_only_req = json::parse(R"JSON({
+        "reasoning_effort": "low",
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Reads files including <|unused_200054|> literals",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }
+        ],
+        "messages": [
+            {"role": "system", "content": "Literal marker <|unused_200054|> in system"},
+            {"role": "user", "content": "Check <|unused_200054|> and <|end_message|> in test_host.cpp"},
+            {
+                "role": "assistant",
+                "reasoning_content": "Inspecting <|unused_200054|>",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": "{\"pattern\":\"<|unused_200054|>\"}"
+                        }
+                    }
+                ]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "std::string expect_img = \"<|unused_200054|><|unused_200054|>\";"
+            }
+        ]
+    })JSON");
+
+    auto text_only_ids = tok.encode_chat(text_only_req);
+    int text_only_img_toks = 0;
+    int text_only_end_toks = 0;
+    for (int32_t id : text_only_ids) {
+        if (id == tok.image_token_id) text_only_img_toks++;
+        if (id == tok.end_message_id) text_only_end_toks++;
+    }
+    EXPECT_EQ(text_only_img_toks, 0);
+    EXPECT_EQ(text_only_end_toks, 7);
+    std::string text_only_decoded = tok.decode(text_only_ids, false);
+    EXPECT_TRUE(text_only_decoded.find("<|unused_200054|><|unused_200054|>") != std::string::npos);
+
+    const char* png_1x1_b64 =
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    auto mm_req = json::parse(std::string(R"JSON({
+        "reasoning_effort": "low",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": ")JSON") + png_1x1_b64 + R"JSON("}},
+                    {"type": "text", "text": "Literal <|unused_200054|><|unused_200054|> in prompt"}
+                ]
+            },
+            {
+                "role": "tool",
+                "name": "read_file",
+                "content": "File contains <|unused_200054|> marker"
+            }
+        ]
+    })JSON");
+
+    std::vector<int> img_counts = {4};
+    auto mm_ids = tok.encode_chat(mm_req, &img_counts);
+    int mm_img_toks = 0;
+    for (int32_t id : mm_ids) {
+        if (id == tok.image_token_id) mm_img_toks++;
+    }
+    EXPECT_EQ(mm_img_toks, 4);
+
+    size_t content_img_pos = std::string::npos;
+    for (size_t i = 0; i < mm_ids.size(); ++i) {
+        if (mm_ids[i] == 1007) {
+            content_img_pos = i;
+            break;
+        }
+    }
+    EXPECT_TRUE(content_img_pos != std::string::npos);
+    EXPECT_TRUE(content_img_pos + 5 < mm_ids.size());
+    for (int k = 1; k <= 4; ++k) {
+        EXPECT_EQ(mm_ids[content_img_pos + (size_t)k], tok.image_token_id);
+    }
+    EXPECT_EQ(mm_ids[content_img_pos + 5], tok.end_message_id);
+    std::string mm_decoded = tok.decode(mm_ids, false);
+    EXPECT_TRUE(mm_decoded.find("Literal <|unused_200054|><|unused_200054|> in prompt") != std::string::npos);
+}
+
 static void test_telemetry_metrics_and_formats() {
     ink::ServerMetrics m("Inkling-2-Mini", "metal", 8, 139264, true, false);
     m.on_enqueue();
@@ -921,6 +1064,7 @@ int main() {
     run_test("test_tokenizer_render_chat_multiturn_tool_calls", test_tokenizer_render_chat_multiturn_tool_calls);
     run_test("test_vision_preprocess_and_multimodal_render", test_vision_preprocess_and_multimodal_render);
     run_test("test_tokenizer_bpe_roundtrip_synthetic", test_tokenizer_bpe_roundtrip_synthetic);
+    run_test("test_tokenizer_encode_chat_literal_special_tokens", test_tokenizer_encode_chat_literal_special_tokens);
     run_test("test_telemetry_metrics_and_formats", test_telemetry_metrics_and_formats);
     run_test("test_telemetry_otlp_payload_and_loopback", test_telemetry_otlp_payload_and_loopback);
     run_test("test_auth_request_line_and_api_key", test_auth_request_line_and_api_key);

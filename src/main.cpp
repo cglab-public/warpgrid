@@ -162,8 +162,7 @@ int main(int argc, char** argv) {
             m["content"] = json::Value{json::Value::String, false, 0, bench_prompt};
             req["messages"].arr.push_back(std::move(m));
 
-            std::string rendered = ink::Tokenizer::render_chat(req);
-            auto ids = tok.encode(rendered);
+            auto ids = tok.encode_chat(req);
             fprintf(stderr, "[bench] Prompt tokens: %zu\n", ids.size());
 
             model.reset_cache();

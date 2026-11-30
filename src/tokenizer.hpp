@@ -221,11 +221,16 @@ public:
                 vocab_.size(), merges_.size(), special_tokens_.size());
     }
 
-    std::vector<int32_t> encode(const std::string& text) const {
-        std::vector<int32_t> ids;
+    void encode_into(const std::string& text, std::vector<int32_t>& ids, bool allow_special = true) const {
+        if (text.empty()) return;
+        if (!allow_special) {
+            std::vector<std::string> pieces;
+            pretokenize_plain(text, pieces);
+            for (const auto& pc : pieces) bpe_encode_piece(pc, ids);
+            return;
+        }
         size_t pos = 0;
         while (pos < text.size()) {
-            // Find earliest special token match
             size_t next_pos = std::string::npos;
             int32_t next_id = -1;
             size_t next_len = 0;
@@ -247,6 +252,11 @@ public:
             ids.push_back(next_id);
             pos = next_pos + next_len;
         }
+    }
+
+    std::vector<int32_t> encode(const std::string& text, bool allow_special = true) const {
+        std::vector<int32_t> ids;
+        encode_into(text, ids, allow_special);
         return ids;
     }
 
@@ -263,10 +273,20 @@ public:
         return out;
     }
 
-    // Exact Inkling-2-Mini chat template renderer
-    static std::string render_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) {
-        std::string out;
-        // 1. Tools declaration
+    struct ChatSegment {
+        std::string text;
+        bool allow_special;
+    };
+
+    static std::vector<ChatSegment> render_chat_segments(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) {
+        std::vector<ChatSegment> segs;
+        auto emit_special = [&](const std::string& s) {
+            if (!s.empty()) segs.push_back({s, true});
+        };
+        auto emit_literal = [&](const std::string& s) {
+            if (!s.empty()) segs.push_back({s, false});
+        };
+
         if (req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
             json::Value specs;
             specs.type = json::Value::Array;
@@ -281,10 +301,11 @@ public:
                     ? t["type"] : json::Value{json::Value::String, false, 0, "function"};
                 specs.arr.push_back(std::move(spec));
             }
-            out += "<|message_system|>tool_declare<|content_xml|>" + json::dump(specs) + "<|end_message|>";
+            emit_special("<|message_system|>tool_declare<|content_xml|>");
+            emit_literal(json::dump(specs));
+            emit_special("<|end_message|>");
         }
 
-        // Thinking effort mapping
         std::string effort_str = "0.7";
         if (req.contains("reasoning_effort")) {
             const auto& re = req["reasoning_effort"];
@@ -314,7 +335,7 @@ public:
         }
 
         auto emit_effort = [&]() {
-            out += "<|message_system|><|content_text|>Thinking effort level: " + effort_str + "<|end_message|>";
+            emit_special("<|message_system|><|content_text|>Thinking effort level: " + effort_str + "<|end_message|>");
         };
 
         bool effort_emitted = false;
@@ -327,21 +348,33 @@ public:
                 emit_effort();
                 effort_emitted = true;
             }
-            std::string rtok;
-            if (role == "user") rtok = "<|message_user|>";
-            else if (role == "assistant") rtok = "<|message_model|>";
-            else if (role == "system") rtok = "<|message_system|>";
-            else if (role == "tool") rtok = "<|message_tool|>";
+            std::string role_tok;
+            std::string role_name;
+            if (role == "user") role_tok = "<|message_user|>";
+            else if (role == "assistant") role_tok = "<|message_model|>";
+            else if (role == "system") role_tok = "<|message_system|>";
+            else if (role == "tool") role_tok = "<|message_tool|>";
             if (role == "tool") {
                 if (m.contains("name") && m["name"].is_string() && !m["name"].as_str().empty()) {
-                    rtok += m["name"].as_str();
+                    role_name = m["name"].as_str();
                 } else if (m.contains("tool_call_id") && m["tool_call_id"].is_string()) {
                     auto it = tc_id_to_name.find(m["tool_call_id"].as_str());
-                    if (it != tc_id_to_name.end()) rtok += it->second;
+                    if (it != tc_id_to_name.end()) role_name = it->second;
                 }
             } else if (role == "assistant" && m.contains("name") && m["name"].is_string() && !m["name"].as_str().empty()) {
-                rtok += m["name"].as_str();
+                role_name = m["name"].as_str();
             }
+
+            auto emit_role = [&]() {
+                emit_special(role_tok);
+                emit_literal(role_name);
+            };
+            auto emit_role_block = [&](const std::string& tag, const std::string& body) {
+                emit_role();
+                emit_special(tag);
+                emit_literal(body);
+                emit_special("<|end_message|>");
+            };
 
             bool has_reasoning = (role == "assistant" && m.contains("reasoning_content") &&
                                   m["reasoning_content"].is_string() && !m["reasoning_content"].as_str().empty());
@@ -349,17 +382,17 @@ public:
                                    m["tool_calls"].is_array() && !m["tool_calls"].arr.empty());
 
             if (has_reasoning) {
-                out += rtok + "<|content_thinking|>" + m["reasoning_content"].as_str() + "<|end_message|>";
+                emit_role_block("<|content_thinking|>", m["reasoning_content"].as_str());
             }
             if (m.contains("content") && m["content"].is_string()) {
                 const std::string& cs = m["content"].as_str();
                 if (!cs.empty() || !(role == "assistant" && (has_tool_calls || has_reasoning))) {
-                    out += rtok + "<|content_text|>" + cs + "<|end_message|>";
+                    emit_role_block("<|content_text|>", cs);
                 }
             } else if (m.contains("content") && m["content"].is_array()) {
                 for (const auto& part : m["content"].arr) {
                     if (part.is_string()) {
-                        out += rtok + "<|content_text|>" + part.as_str() + "<|end_message|>";
+                        emit_role_block("<|content_text|>", part.as_str());
                     } else if (part.is_object() && part.contains("type") && part["type"].is_string() &&
                                (part["type"].as_str() == "image_url" || part["type"].as_str() == "input_image" || part["type"].as_str() == "image")) {
                         int n_tok = 1;
@@ -367,11 +400,13 @@ public:
                             n_tok = std::max(1, (*image_token_counts)[img_cursor]);
                         }
                         img_cursor++;
-                        out += rtok + "<|content_image|>";
-                        for (int k = 0; k < n_tok; ++k) out += "<|unused_200054|>";
-                        out += "<|end_message|>";
+                        emit_role();
+                        std::string img_seg = "<|content_image|>";
+                        for (int k = 0; k < n_tok; ++k) img_seg += "<|unused_200054|>";
+                        img_seg += "<|end_message|>";
+                        emit_special(img_seg);
                     } else if (part.contains("text") && part["text"].is_string()) {
-                        out += rtok + "<|content_text|>" + part["text"].as_str() + "<|end_message|>";
+                        emit_role_block("<|content_text|>", part["text"].as_str());
                     }
                 }
             }
@@ -395,14 +430,33 @@ public:
                             } catch (...) {}
                         }
                     }
-                    out += "<|message_model|>" + fname + "<|content_invoke_tool_json|>{\"name\":"
-                        + json::escape_str(fname) + ",\"args\":" + args_json + "}<|end_message|>";
+                    emit_special("<|message_model|>");
+                    emit_literal(fname);
+                    emit_special("<|content_invoke_tool_json|>");
+                    emit_literal("{\"name\":" + json::escape_str(fname) + ",\"args\":" + args_json + "}");
+                    emit_special("<|end_message|>");
                 }
             }
-            if (role == "assistant") out += "<|content_model_end_sampling|>";
+            if (role == "assistant") emit_special("<|content_model_end_sampling|>");
         }
         if (!effort_emitted) emit_effort();
+        return segs;
+    }
+
+    static std::string render_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) {
+        std::string out;
+        for (const auto& seg : render_chat_segments(req, image_token_counts)) {
+            out += seg.text;
+        }
         return out;
+    }
+
+    std::vector<int32_t> encode_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) const {
+        std::vector<int32_t> ids;
+        for (const auto& seg : render_chat_segments(req, image_token_counts)) {
+            encode_into(seg.text, ids, seg.allow_special);
+        }
+        return ids;
     }
 };
 
