@@ -1452,25 +1452,26 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
         }
 
         int qrgs_dim = 2 * q_dim + r_dim + cfg.num_attention_heads;
-        if (T <= 8) {
-            launch_fp8_small_gemm(q_in, lw.w_qrgs_fp8, lw.w_qrgs_sc, d_qrgs, nullptr, T, qrgs_dim, D, stream);
-            launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
-            if (k_in == v_in) {
-                launch_fp8_small_gemm(k_in, lw.w_kv_fp8, lw.w_kv_sc, d_kv_out, nullptr, T, 2 * kv_dim, D, stream);
-                launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
-            } else {
-                launch_fp8_small_gemm(k_in, lw.w_kv_fp8, lw.w_kv_sc, d_K, nullptr, T, kv_dim, D, stream);
-                launch_fp8_small_gemm(v_in, lw.w_kv_fp8 + (int64_t)kv_dim * D, lw.w_kv_sc + kv_dim, d_V, nullptr, T, kv_dim, D, stream);
+        for (int off = 0; off < T; off += 8) {
+            int ch = std::min(8, T - off);
+            launch_fp8_small_gemm(q_in + (int64_t)off * D, lw.w_qrgs_fp8, lw.w_qrgs_sc,
+                                  d_qrgs + (int64_t)off * qrgs_dim, nullptr, ch, qrgs_dim, D, stream);
+        }
+        launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
+        if (k_in == v_in) {
+            for (int off = 0; off < T; off += 8) {
+                int ch = std::min(8, T - off);
+                launch_fp8_small_gemm(k_in + (int64_t)off * D, lw.w_kv_fp8, lw.w_kv_sc,
+                                      d_kv_out + (int64_t)off * 2 * kv_dim, nullptr, ch, 2 * kv_dim, D, stream);
             }
+            launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
         } else {
-            linear_bf16(q_in, lw.w_qrgs, d_qrgs, T, qrgs_dim, D);
-            launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
-            if (k_in == v_in) {
-                linear_bf16(k_in, lw.w_kv, d_kv_out, T, 2 * kv_dim, D);
-                launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
-            } else {
-                linear_bf16(k_in, lw.wk, d_K, T, kv_dim, D);
-                linear_bf16(v_in, lw.wv, d_V, T, kv_dim, D);
+            for (int off = 0; off < T; off += 8) {
+                int ch = std::min(8, T - off);
+                launch_fp8_small_gemm(k_in + (int64_t)off * D, lw.w_kv_fp8, lw.w_kv_sc,
+                                      d_K + (int64_t)off * kv_dim, nullptr, ch, kv_dim, D, stream);
+                launch_fp8_small_gemm(v_in + (int64_t)off * D, lw.w_kv_fp8 + (int64_t)kv_dim * D, lw.w_kv_sc + kv_dim,
+                                      d_V + (int64_t)off * kv_dim, nullptr, ch, kv_dim, D, stream);
             }
         }
 
@@ -1512,8 +1513,11 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
             cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
             vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8, d_split_scratch,
             d_block_tables, max_blocks_per_seq);
-        if (T <= 8) launch_fp8_small_gemm(d_attn_raw, lw.wo_fp8, lw.wo_sc, d_attn_proj, nullptr, T, D, q_dim, stream);
-        else linear_bf16(d_attn_raw, lw.wo, d_attn_proj, T, D, q_dim);
+        for (int off = 0; off < T; off += 8) {
+            int ch = std::min(8, T - off);
+            launch_fp8_small_gemm(d_attn_raw + (int64_t)off * q_dim, lw.wo_fp8, lw.wo_sc,
+                                  d_attn_proj + (int64_t)off * D, nullptr, ch, D, q_dim, stream);
+        }
         launch_sconv_static_batch_verify(d_attn_proj, lw.attn_sconv_w, vc.attn_conv_state, vc.attn_conv_snap, d_batch_slots, d_attn_out, B, L, D, stream);
 
         bool first = (i % cfg.n_layers_per_attn_res_block == 0);
