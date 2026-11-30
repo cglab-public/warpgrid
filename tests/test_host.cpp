@@ -1335,6 +1335,51 @@ static void test_repetition_loop_detector() {
     EXPECT_EQ(r40.repeats, 6);
 }
 
+static void test_multimodal_image_hashed_prefix_cache() {
+    const int32_t img_tok = 200054;
+    std::vector<int32_t> prompt;
+    for (int i = 0; i < 80; ++i) prompt.push_back(100 + i);
+    for (int i = 0; i < 40; ++i) prompt.push_back(img_tok);
+    for (int i = 0; i < 100; ++i) prompt.push_back(500 + i);
+
+    auto keys_a = ink::build_multimodal_cache_keys(prompt, img_tok, {40}, {0x1111222233334444ULL});
+    auto keys_a2 = ink::build_multimodal_cache_keys(prompt, img_tok, {40}, {0x1111222233334444ULL});
+    auto keys_b = ink::build_multimodal_cache_keys(prompt, img_tok, {40}, {0x9999888877776666ULL});
+    EXPECT_EQ(keys_a.size(), prompt.size());
+    EXPECT_EQ(keys_a, keys_a2);
+    for (int i = 80; i < 120; ++i) {
+        EXPECT_TRUE(keys_a[i] < 0);
+        EXPECT_TRUE(keys_b[i] < 0);
+        EXPECT_TRUE(keys_a[i] != keys_b[i]);
+    }
+    EXPECT_EQ(keys_a[79], prompt[79]);
+    EXPECT_EQ(keys_a[120], prompt[120]);
+
+    ink::RadixPrefixCache cache;
+    cache.init(16, 4);
+    std::vector<int32_t> s0;
+    for (int i = 0; i < 4; ++i) s0.push_back(cache.alloc_block());
+    int32_t snap0 = cache.alloc_snapshot();
+    cache.publish_prefix(keys_a, 3, s0, snap0);
+
+    std::vector<int64_t> follow_same = keys_a;
+    for (int i = 0; i < 20; ++i) follow_same.push_back(900 + i);
+    EXPECT_EQ(cache.peek_prefix_hit(follow_same), 192);
+    EXPECT_TRUE(!ink::has_image_tokens_at_or_after(prompt, img_tok, 192));
+    EXPECT_TRUE(ink::has_image_tokens_at_or_after(prompt, img_tok, 64));
+
+    std::vector<int64_t> follow_diff = keys_b;
+    for (int i = 0; i < 20; ++i) follow_diff.push_back(900 + i);
+    EXPECT_EQ(cache.peek_prefix_hit(follow_diff), 0);
+
+    int64_t vt_c1 = ink::hash_image_virtual_token(0xb4fb093b6e5524adULL, 0);
+    int64_t vt_c2 = ink::hash_image_virtual_token(0xb78b318ea16ea267ULL, 0);
+    EXPECT_TRUE(vt_c1 < 0 && vt_c2 < 0 && vt_c1 != vt_c2);
+
+    auto mismatch = ink::build_multimodal_cache_keys(prompt, img_tok, {10}, {0x1111ULL});
+    EXPECT_TRUE(mismatch.empty());
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -1362,6 +1407,7 @@ int main() {
     run_test("test_slot_live_stream_telemetry_and_utf8_tail", test_slot_live_stream_telemetry_and_utf8_tail);
     run_test("test_ragged_prefill_batch_planner", test_ragged_prefill_batch_planner);
     run_test("test_repetition_loop_detector", test_repetition_loop_detector);
+    run_test("test_multimodal_image_hashed_prefix_cache", test_multimodal_image_hashed_prefix_cache);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

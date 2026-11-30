@@ -12,11 +12,10 @@ namespace ink {
 
 static constexpr int kKvBlockSize = 64;
 
-inline uint64_t hash_kv_block(uint64_t parent_hash, const int32_t* tokens, int count = kKvBlockSize) {
-    // FNV-1a / splitmix64 mix over parent_hash and block tokens
+inline uint64_t hash_kv_block(uint64_t parent_hash, const int64_t* tokens, int count = kKvBlockSize) {
     uint64_t h = parent_hash ^ 0x9e3779b97f4a7c15ULL;
     for (int i = 0; i < count; ++i) {
-        uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(tokens[i])) + 0x9e3779b97f4a7c15ULL;
+        uint64_t x = static_cast<uint64_t>(tokens[i]) + 0x9e3779b97f4a7c15ULL;
         x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
         x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
         x = x ^ (x >> 31);
@@ -25,12 +24,25 @@ inline uint64_t hash_kv_block(uint64_t parent_hash, const int32_t* tokens, int c
     return h;
 }
 
-// Longest common prefix length aligned down to kKvBlockSize, strictly less than min(a.size(), b.size()).
+inline uint64_t hash_kv_block(uint64_t parent_hash, const int32_t* tokens, int count = kKvBlockSize) {
+    std::array<int64_t, kKvBlockSize> tmp{};
+    int n = std::min(count, kKvBlockSize);
+    for (int i = 0; i < n; ++i) tmp[i] = static_cast<int64_t>(tokens[i]);
+    return hash_kv_block(parent_hash, tmp.data(), n);
+}
+
+inline int compute_lcp_aligned(const std::vector<int64_t>& a, const std::vector<int64_t>& b) {
+    size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    if (i == n && i > 0) --i;
+    return static_cast<int>((i / kKvBlockSize) * kKvBlockSize);
+}
+
 inline int compute_lcp_aligned(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
     size_t n = std::min(a.size(), b.size());
     size_t i = 0;
     while (i < n && a[i] == b[i]) ++i;
-    // Keep at least 1 token remaining in both prompts so we always run at least 1 forward token
     if (i == n && i > 0) --i;
     return static_cast<int>((i / kKvBlockSize) * kKvBlockSize);
 }
@@ -51,7 +63,7 @@ struct PrefixMatch {
 class RadixPrefixCache {
     struct Node {
         uint64_t hash = 0;
-        std::array<int32_t, kKvBlockSize> tokens{};
+        std::array<int64_t, kKvBlockSize> tokens{};
         int32_t phys_block = -1;
         int32_t snap_id = -1;
         int ref_count = 0;
@@ -74,19 +86,18 @@ class RadixPrefixCache {
     // Track all allocated radix nodes (excluding root) for fast LRU victim selection
     std::vector<Node*> all_nodes_;
 
-    static bool tokens_equal(const Node* n, const int32_t* toks) {
+    static bool tokens_equal(const Node* n, const int64_t* toks) {
         for (int i = 0; i < kKvBlockSize; ++i) {
             if (n->tokens[i] != toks[i]) return false;
         }
         return true;
     }
 
-    Node* find_child(Node* parent, uint64_t h, const int32_t* toks) const {
+    Node* find_child(Node* parent, uint64_t h, const int64_t* toks) const {
         auto it = parent->children.find(h);
         if (it != parent->children.end() && tokens_equal(it->second.get(), toks)) {
             return it->second.get();
         }
-        // Linear fallback in the rare event of a hash collision
         for (const auto& kv : parent->children) {
             if (tokens_equal(kv.second.get(), toks)) return kv.second.get();
         }
@@ -183,16 +194,14 @@ public:
     int free_block_count() const { return static_cast<int>(free_blocks_.size()); }
     int cached_block_count() const { return static_cast<int>(all_nodes_.size()); }
 
-    // Peek the longest cached prefix (aligned to kKvBlockSize, strictly < prompt.size())
-    // that has a live boundary snapshot. Does NOT modify ref_counts.
-    int peek_prefix_hit(const std::vector<int32_t>& prompt) const {
+    int peek_prefix_hit(const std::vector<int64_t>& prompt) const {
         if (prompt.size() <= static_cast<size_t>(kKvBlockSize)) return 0;
         int max_blocks = static_cast<int>((prompt.size() - 1) / kKvBlockSize);
         const Node* cur = root_.get();
         uint64_t h = 0;
         int best_blocks = 0;
         for (int b = 0; b < max_blocks; ++b) {
-            const int32_t* toks = prompt.data() + b * kKvBlockSize;
+            const int64_t* toks = prompt.data() + b * kKvBlockSize;
             h = hash_kv_block(h, toks);
             Node* nxt = find_child(const_cast<Node*>(cur), h, toks);
             if (!nxt) break;
@@ -202,8 +211,12 @@ public:
         return best_blocks * kKvBlockSize;
     }
 
-    // Match and pin (ref_count++) the longest cached prefix with a valid boundary snapshot.
-    PrefixMatch acquire_prefix(const std::vector<int32_t>& prompt) {
+    int peek_prefix_hit(const std::vector<int32_t>& prompt) const {
+        std::vector<int64_t> wide(prompt.begin(), prompt.end());
+        return peek_prefix_hit(wide);
+    }
+
+    PrefixMatch acquire_prefix(const std::vector<int64_t>& prompt) {
         PrefixMatch res;
         if (prompt.size() <= static_cast<size_t>(kKvBlockSize)) return res;
         int max_blocks = static_cast<int>((prompt.size() - 1) / kKvBlockSize);
@@ -216,7 +229,7 @@ public:
         int32_t best_snap = -1;
 
         for (int b = 0; b < max_blocks; ++b) {
-            const int32_t* toks = prompt.data() + b * kKvBlockSize;
+            const int64_t* toks = prompt.data() + b * kKvBlockSize;
             h = hash_kv_block(h, toks);
             Node* nxt = find_child(cur, h, toks);
             if (!nxt) break;
@@ -242,6 +255,11 @@ public:
             res.phys_blocks.push_back(path[b]->phys_block);
         }
         return res;
+    }
+
+    PrefixMatch acquire_prefix(const std::vector<int32_t>& prompt) {
+        std::vector<int64_t> wide(prompt.begin(), prompt.end());
+        return acquire_prefix(wide);
     }
 
     // Release a snapshot pin obtained via acquire_prefix() once restore_boundary_snapshot() completes.
@@ -280,7 +298,7 @@ public:
     // the slot's duplicate private block is freed and replaced by the canonical cached block.
     // Returns the snap_id actually attached to the final block (may reuse an existing one if
     // already present, freeing the passed-in snap_id back to free_snaps_).
-    int32_t publish_prefix(const std::vector<int32_t>& tokens,
+    int32_t publish_prefix(const std::vector<int64_t>& tokens,
                            int num_full_blocks,
                            std::vector<int32_t>& slot_blocks,
                            int32_t snap_id) {
@@ -296,7 +314,7 @@ public:
         uint64_t h = 0;
 
         for (int b = 0; b < num_full_blocks; ++b) {
-            const int32_t* toks = tokens.data() + b * kKvBlockSize;
+            const int64_t* toks = tokens.data() + b * kKvBlockSize;
             h = hash_kv_block(h, toks);
             int32_t sblk = slot_blocks[b];
 
@@ -304,7 +322,6 @@ public:
             if (existing) {
                 existing->last_touch = clock_;
                 if (existing->phys_block != sblk) {
-                    // Slot had a private duplicate of an already-cached block: deduplicate!
                     if (sblk >= 0 && sblk < total_blocks_) {
                         if (block_owner_[sblk] != nullptr) {
                             block_owner_[sblk]->ref_count--;
@@ -317,18 +334,16 @@ public:
                 }
                 cur = existing;
             } else {
-                // Insert new radix node owning `sblk`
                 auto node = std::make_unique<Node>();
                 node->hash = h;
                 for (int i = 0; i < kKvBlockSize; ++i) node->tokens[i] = toks[i];
                 node->phys_block = sblk;
                 node->snap_id = -1;
-                node->ref_count = 1; // Still held by this active slot!
+                node->ref_count = 1;
                 node->last_touch = clock_;
                 node->parent = cur;
 
                 Node* raw = node.get();
-                // Handle potential hash key collision in children map by choosing a unique key
                 uint64_t map_key = h;
                 while (cur->children.find(map_key) != cur->children.end()) ++map_key;
                 raw->hash = map_key;
@@ -341,13 +356,20 @@ public:
 
         if (snap_id >= 0) {
             if (cur->snap_id >= 0 && cur->snap_id != snap_id) {
-                // Node already has a valid snapshot; return the newly allocated one to free pool
                 free_snaps_.push_back(snap_id);
             } else {
                 cur->snap_id = snap_id;
             }
         }
         return cur->snap_id;
+    }
+
+    int32_t publish_prefix(const std::vector<int32_t>& tokens,
+                           int num_full_blocks,
+                           std::vector<int32_t>& slot_blocks,
+                           int32_t snap_id) {
+        std::vector<int64_t> wide(tokens.begin(), tokens.end());
+        return publish_prefix(wide, num_full_blocks, slot_blocks, snap_id);
     }
 
     // Release all blocks held by a finished or cancelled slot.
@@ -368,6 +390,15 @@ public:
         slot_blocks.clear();
     }
 };
+
+inline int match_inplace_slot_prefix(const std::vector<int64_t>& slot_toks,
+                                     const std::vector<int64_t>& prompt_ids) {
+    int slen = static_cast<int>(slot_toks.size());
+    int plen = static_cast<int>(prompt_ids.size());
+    if (slen <= 0 || plen <= slen) return 0;
+    if (!std::equal(slot_toks.begin(), slot_toks.end(), prompt_ids.begin())) return 0;
+    return slen;
+}
 
 inline int match_inplace_slot_prefix(const std::vector<int32_t>& slot_toks,
                                      const std::vector<int32_t>& prompt_ids) {
@@ -445,6 +476,57 @@ inline int compute_prefill_checkpoint_end(int prompt_len,
         if (aligned < prompt_len) end = aligned;
     }
     return (end > start_pos) ? end : 0;
+}
+
+inline int64_t hash_image_virtual_token(uint64_t content_hash, int token_idx_in_image) {
+    uint64_t x = content_hash ^ (static_cast<uint64_t>(token_idx_in_image + 1) * 0x9e3779b97f4a7c15ULL);
+    x ^= (x >> 33);
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= (x >> 33);
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= (x >> 33);
+    uint64_t low = x & 0x7fffffffffffffffULL;
+    if (low == 0) low = 1;
+    return -static_cast<int64_t>(low);
+}
+
+inline std::vector<int64_t> build_multimodal_cache_keys(
+    const std::vector<int32_t>& prompt_ids,
+    int32_t image_token_id,
+    const std::vector<int>& img_token_counts,
+    const std::vector<uint64_t>& img_hashes) {
+    if (img_token_counts.empty() || img_token_counts.size() != img_hashes.size()) {
+        return {};
+    }
+    std::vector<int64_t> keys;
+    keys.reserve(prompt_ids.size());
+    for (int32_t t : prompt_ids) keys.push_back(static_cast<int64_t>(t));
+    size_t img_idx = 0;
+    int tok_in_img = 0;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (prompt_ids[i] != image_token_id) continue;
+        while (img_idx < img_token_counts.size() && tok_in_img >= img_token_counts[img_idx]) {
+            ++img_idx;
+            tok_in_img = 0;
+        }
+        if (img_idx >= img_token_counts.size()) {
+            return {};
+        }
+        keys[i] = hash_image_virtual_token(img_hashes[img_idx], tok_in_img);
+        ++tok_in_img;
+    }
+    return keys;
+}
+
+inline bool has_image_tokens_at_or_after(
+    const std::vector<int32_t>& prompt_ids,
+    int32_t image_token_id,
+    int start_pos) {
+    size_t begin = (start_pos > 0) ? static_cast<size_t>(start_pos) : 0;
+    for (size_t i = begin; i < prompt_ids.size(); ++i) {
+        if (prompt_ids[i] == image_token_id) return true;
+    }
+    return false;
 }
 
 static constexpr int kMaxSlotsCap = 64;

@@ -27,6 +27,7 @@ namespace ink {
 struct PreprocessedImage {
     int grid_h = 0;
     int grid_w = 0;
+    uint64_t content_hash = 0;
     std::vector<float> patches_f32;
 
     int num_tokens() const { return grid_h * grid_w; }
@@ -162,6 +163,19 @@ inline bool decode_and_preprocess_image(
     int feat = patch * patch * 3;
     out.grid_h = gh;
     out.grid_w = gw;
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_u64 = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix_u64(static_cast<uint64_t>(gh));
+    mix_u64(static_cast<uint64_t>(gw));
+    mix_u64(static_cast<uint64_t>(encoded.size()));
+    for (uint8_t b : encoded) {
+        h ^= static_cast<uint64_t>(b);
+        h *= 1099511628211ULL;
+    }
+    out.content_hash = (h == 0) ? 1ULL : h;
     out.patches_f32.resize(static_cast<size_t>(hp) * wp * feat);
     for (int py = 0; py < hp; ++py) {
         for (int px = 0; px < wp; ++px) {
