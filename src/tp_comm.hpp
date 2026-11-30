@@ -285,6 +285,8 @@ class TpRdmaDirect {
         uint32_t recv_rkey;
         uint32_t qpn;
         uint16_t lid;
+        uint8_t active_mtu;
+        uint8_t pad;
         uint8_t gid[16];
     };
 
@@ -442,17 +444,30 @@ public:
                 local_ready = 0;
             } else {
                 const char* want_hca = std::getenv("NCCL_IB_HCA");
-                ibv_device* picked = devs[0];
+                ibv_device* picked = nullptr;
                 if (want_hca && want_hca[0]) {
+                    std::string spec(want_hca);
+                    if (spec[0] == '=') spec.erase(0, 1);
+                    auto comma = spec.find(',');
+                    if (comma != std::string::npos) spec.resize(comma);
+                    auto colon = spec.find(':');
+                    if (colon != std::string::npos) spec.resize(colon);
                     for (int i = 0; i < n_devs; ++i) {
                         const char* nm = fn_dev_name(devs[i]);
-                        if (nm && std::strcmp(nm, want_hca) == 0) { picked = devs[i]; break; }
+                        if (nm && spec == nm) { picked = devs[i]; break; }
                     }
+                } else {
+                    picked = devs[0];
                 }
-                picked_name = fn_dev_name(picked);
-                ctx_ = fn_open(picked);
-                fn_free_devs(devs);
-                if (!ctx_) local_ready = 0;
+                if (!picked) {
+                    fn_free_devs(devs);
+                    local_ready = 0;
+                } else {
+                    picked_name = fn_dev_name(picked);
+                    ctx_ = fn_open(picked);
+                    fn_free_devs(devs);
+                    if (!ctx_) local_ready = 0;
+                }
             }
         }
 
@@ -519,6 +534,7 @@ public:
         local_ep.recv_rkey = recv_mr_->rkey;
         local_ep.qpn = qp_->qp_num;
         local_ep.lid = pattr.lid;
+        local_ep.active_mtu = static_cast<uint8_t>(mtu);
         std::memcpy(local_ep.gid, local_gid.raw, 16);
 
         Endpoint peer_ep{};
@@ -531,9 +547,11 @@ public:
         }
 
         uint8_t rts_ok = 1;
+        ibv_mtu path_mtu = (peer_ep.active_mtu > 0 && peer_ep.active_mtu < static_cast<uint8_t>(mtu))
+            ? static_cast<ibv_mtu>(peer_ep.active_mtu) : mtu;
         ibv_qp_attr attr{};
         attr.qp_state = IBV_QPS_RTR;
-        attr.path_mtu = mtu;
+        attr.path_mtu = path_mtu;
         attr.dest_qp_num = peer_ep.qpn;
         attr.rq_psn = 0;
         attr.max_dest_rd_atomic = 1;
