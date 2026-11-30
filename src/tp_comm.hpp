@@ -99,13 +99,20 @@ class TpControlLink {
     static void set_nodelay(int fd) {
         int one = 1;
         ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     }
 
     static void send_all(int fd, const void* buf, size_t n) {
         const uint8_t* p = static_cast<const uint8_t*>(buf);
         size_t sent = 0;
+        int flags = 0;
+#ifdef MSG_NOSIGNAL
+        flags = MSG_NOSIGNAL;
+#endif
         while (sent < n) {
-            ssize_t r = ::send(fd, p + sent, n - sent, 0);
+            ssize_t r = ::send(fd, p + sent, n - sent, flags);
             if (r < 0) {
                 if (errno == EINTR) continue;
                 throw std::runtime_error("TpControlLink send failed");
