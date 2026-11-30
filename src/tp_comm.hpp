@@ -339,8 +339,8 @@ public:
         UniqueId uid{};
         if (tp_rank == 0) {
             check(fn_get_uid_(&uid), "ncclGetUniqueId");
-            ctrl.listen_on("0.0.0.0", port);
-            fprintf(stderr, "[warpgrid-tp] Rank 0 listening on :%d for %d worker(s)...\n", port, tp_size - 1);
+            ctrl.listen_on(host, port);
+            fprintf(stderr, "[warpgrid-tp] Rank 0 listening on %s:%d for %d worker(s)...\n", host.c_str(), port, tp_size - 1);
             ctrl.accept_workers(tp_size);
             ctrl.broadcast_bytes(uid.internal, sizeof(uid.internal));
         } else {

@@ -93,6 +93,11 @@ int main(int argc, char** argv) {
         model.tp_size = tp_size;
         model.tp_rank = tp_rank;
         model.tp_master = tp_master;
+#ifdef WARPGRID_METAL
+        if (tp_size > 1) {
+            throw std::runtime_error("--tp-size > 1 is only supported on the CUDA backend");
+        }
+#endif
         model.load(model_dir, max_seq, max_chunk, max_slots);
 
         if (tp_size > 1 && tp_rank > 0) {
