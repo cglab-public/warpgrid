@@ -59,6 +59,11 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     max_slots = std::max(1, std::min(8, n_slots));
 
     cfg = InklingConfig::load(model_dir + "/config.json");
+    TpShardPlan tp = TpShardPlan::make(cfg, tp_size, tp_rank);
+    if (tp_size > 1) {
+        use_cuda_graph = false;
+        tp_comm.init(tp_size, tp_rank, tp_master);
+    }
     st.open(model_dir + "/model-00001-of-00001.safetensors");
 
     CHECK_CUDA(cudaStreamCreate(&stream));
@@ -161,63 +166,139 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         }
         lw.mlp_norm = (__nv_bfloat16*)st.load_to_gpu(p + "mlp_norm.weight", scratch);
 
-        // Pack [wq(3072), wr(384), gate_attn(3072), sink_proj(24)] into one contiguous w_qrgs[6552, D]
         {
             int D = cfg.hidden_size;
-            int q_dim = cfg.num_attention_heads * cfg.head_dim;
-            int r_dim = cfg.num_attention_heads * cfg.d_rel;
-            int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-            int qrgs_dim = 2 * q_dim + r_dim + cfg.num_attention_heads;
+            int full_q_dim = cfg.num_attention_heads * cfg.head_dim;
+            int q_dim = tp.q_heads * cfg.head_dim;
+            int r_dim = tp.q_heads * cfg.d_rel;
+            int kv_dim = tp.kv_heads * cfg.head_dim;
+            int qrgs_dim = 2 * q_dim + r_dim + tp.q_heads;
             lw.w_qrgs = (__nv_bfloat16*)alloc_gpu((size_t)qrgs_dim * D * sizeof(__nv_bfloat16));
             lw.wq        = lw.w_qrgs;
             lw.wr        = lw.w_qrgs + (int64_t)q_dim * D;
             lw.gate_attn = lw.w_qrgs + (int64_t)(q_dim + r_dim) * D;
             lw.sink_proj = lw.w_qrgs + (int64_t)(2 * q_dim + r_dim) * D;
-            auto copy_part = [&](const std::string& name, __nv_bfloat16* dst) {
+            auto copy_rows = [&](const std::string& name, __nv_bfloat16* dst, int row_start, int row_count, int cols) {
                 std::vector<uint8_t> raw;
                 st.load_to_host(name, raw);
-                CHECK_CUDA(cudaMemcpy(dst, raw.data(), raw.size(), cudaMemcpyHostToDevice));
+                size_t row_bytes = (size_t)cols * sizeof(__nv_bfloat16);
+                CHECK_CUDA(cudaMemcpy(dst, raw.data() + (size_t)row_start * row_bytes,
+                                      (size_t)row_count * row_bytes, cudaMemcpyHostToDevice));
             };
-            copy_part(p + "attn.wq_du.weight", lw.wq);
-            copy_part(p + "attn.wr_du.weight", lw.wr);
-            copy_part(p + "attn.gate_attn.weight", lw.gate_attn);
-            copy_part(p + "attn.attn_sink_proj.weight", lw.sink_proj);
+            copy_rows(p + "attn.wq_du.weight", lw.wq, tp.q_head_start * cfg.head_dim, q_dim, D);
+            copy_rows(p + "attn.wr_du.weight", lw.wr, tp.q_head_start * cfg.d_rel, r_dim, D);
+            copy_rows(p + "attn.gate_attn.weight", lw.gate_attn, tp.q_head_start * cfg.head_dim, q_dim, D);
+            copy_rows(p + "attn.attn_sink_proj.weight", lw.sink_proj, tp.q_head_start, tp.q_heads, D);
 
             lw.w_kv = (__nv_bfloat16*)alloc_gpu((size_t)2 * kv_dim * D * sizeof(__nv_bfloat16));
             lw.wk = lw.w_kv;
             lw.wv = lw.w_kv + (int64_t)kv_dim * D;
-            copy_part(p + "attn.wk_dv.weight", lw.wk);
-            copy_part(p + "attn.wv_dv.weight", lw.wv);
+            copy_rows(p + "attn.wk_dv.weight", lw.wk, tp.kv_head_start * cfg.head_dim, kv_dim, D);
+            copy_rows(p + "attn.wv_dv.weight", lw.wv, tp.kv_head_start * cfg.head_dim, kv_dim, D);
 
-            // Quantize dense attention projections to per-row FP8 E4M3 for 2x M=1..8 bandwidth!
             lw.w_qrgs_fp8 = (uint8_t*)alloc_gpu((size_t)qrgs_dim * D);
             lw.w_qrgs_sc  = (float*)alloc_gpu((size_t)qrgs_dim * sizeof(float));
             launch_quantize_bf16_to_fp8_rowwise(lw.w_qrgs, lw.w_qrgs_fp8, lw.w_qrgs_sc, qrgs_dim, D, stream);
             lw.w_kv_fp8   = (uint8_t*)alloc_gpu((size_t)2 * kv_dim * D);
             lw.w_kv_sc    = (float*)alloc_gpu((size_t)2 * kv_dim * sizeof(float));
             launch_quantize_bf16_to_fp8_rowwise(lw.w_kv, lw.w_kv_fp8, lw.w_kv_sc, 2 * kv_dim, D, stream);
-        }
-        lw.wo = (__nv_bfloat16*)st.load_to_gpu(p + "attn.wo_ud.weight", scratch);
-        {
-            int D = cfg.hidden_size;
-            int q_dim = cfg.num_attention_heads * cfg.head_dim;
+
+            if (tp_size == 1) {
+                lw.wo = (__nv_bfloat16*)st.load_to_gpu(p + "attn.wo_ud.weight", scratch);
+            } else {
+                std::vector<uint8_t> raw;
+                st.load_to_host(p + "attn.wo_ud.weight", raw);
+                std::vector<uint8_t> sharded((size_t)D * q_dim * sizeof(__nv_bfloat16));
+                size_t src_stride = (size_t)full_q_dim * sizeof(__nv_bfloat16);
+                size_t dst_stride = (size_t)q_dim * sizeof(__nv_bfloat16);
+                size_t col_off = (size_t)tp.q_head_start * cfg.head_dim * sizeof(__nv_bfloat16);
+                for (int d = 0; d < D; ++d) {
+                    memcpy(sharded.data() + (size_t)d * dst_stride,
+                           raw.data() + (size_t)d * src_stride + col_off, dst_stride);
+                }
+                lw.wo = (__nv_bfloat16*)alloc_gpu(sharded.size());
+                CHECK_CUDA(cudaMemcpy(lw.wo, sharded.data(), sharded.size(), cudaMemcpyHostToDevice));
+            }
             lw.wo_fp8 = (uint8_t*)alloc_gpu((size_t)D * q_dim);
             lw.wo_sc  = (float*)alloc_gpu((size_t)D * sizeof(float));
             launch_quantize_bf16_to_fp8_rowwise(lw.wo, lw.wo_fp8, lw.wo_sc, D, q_dim, stream);
         }
 
-        lw.q_clip_scale = (__nv_bfloat16*)st.load_to_gpu(p + "attn.q_l2_clip.scale", scratch);
-        lw.rel_clip_scale = (__nv_bfloat16*)st.load_to_gpu(p + "attn.rel_l2_clip.scale", scratch);
+        if (tp_size == 1) {
+            lw.q_clip_scale = (__nv_bfloat16*)st.load_to_gpu(p + "attn.q_l2_clip.scale", scratch);
+            lw.rel_clip_scale = (__nv_bfloat16*)st.load_to_gpu(p + "attn.rel_l2_clip.scale", scratch);
+        } else {
+            auto load_head_slice = [&](const std::string& name, int per_head_elems) -> __nv_bfloat16* {
+                std::vector<uint8_t> raw;
+                st.load_to_host(name, raw);
+                size_t head_bytes = (size_t)per_head_elems * sizeof(__nv_bfloat16);
+                size_t dst_bytes = (size_t)tp.q_heads * head_bytes;
+                __nv_bfloat16* d_p = (__nv_bfloat16*)alloc_gpu(dst_bytes);
+                CHECK_CUDA(cudaMemcpy(d_p, raw.data() + (size_t)tp.q_head_start * head_bytes,
+                                      dst_bytes, cudaMemcpyHostToDevice));
+                return d_p;
+            };
+            lw.q_clip_scale = load_head_slice(p + "attn.q_l2_clip.scale", cfg.head_dim);
+            lw.rel_clip_scale = load_head_slice(p + "attn.rel_l2_clip.scale", cfg.d_rel);
+        }
         lw.rel_proj = (__nv_bfloat16*)st.load_to_gpu(p + "attn.rel_logits_proj.proj", scratch);
 
         if (lw.is_local) {
-            lw.k_sconv_w = (__nv_bfloat16*)st.load_to_gpu(p + "attn.k_sconv.weight", scratch);
-            lw.v_sconv_w = (__nv_bfloat16*)st.load_to_gpu(p + "attn.v_sconv.weight", scratch);
+            if (tp_size == 1) {
+                lw.k_sconv_w = (__nv_bfloat16*)st.load_to_gpu(p + "attn.k_sconv.weight", scratch);
+                lw.v_sconv_w = (__nv_bfloat16*)st.load_to_gpu(p + "attn.v_sconv.weight", scratch);
+            } else {
+                auto load_local_sconv = [&](const std::string& name) -> __nv_bfloat16* {
+                    std::vector<uint8_t> raw;
+                    st.load_to_host(name, raw);
+                    size_t row_bytes = 4 * sizeof(__nv_bfloat16);
+                    size_t off = (size_t)tp.kv_head_start * cfg.head_dim * row_bytes;
+                    size_t len = (size_t)tp.kv_heads * cfg.head_dim * row_bytes;
+                    __nv_bfloat16* d_p = (__nv_bfloat16*)alloc_gpu(len);
+                    CHECK_CUDA(cudaMemcpy(d_p, raw.data() + off, len, cudaMemcpyHostToDevice));
+                    return d_p;
+                };
+                lw.k_sconv_w = load_local_sconv(p + "attn.k_sconv.weight");
+                lw.v_sconv_w = load_local_sconv(p + "attn.v_sconv.weight");
+            }
         } else {
-            lw.k_sconv_w = (__nv_bfloat16*)st.load_to_gpu(p + "attn.k_sconv.static_w", scratch);
-            lw.k_sconv_proj = (__nv_bfloat16*)st.load_to_gpu(p + "attn.k_sconv.weight_proj", scratch);
-            lw.v_sconv_w = (__nv_bfloat16*)st.load_to_gpu(p + "attn.v_sconv.static_w", scratch);
-            lw.v_sconv_proj = (__nv_bfloat16*)st.load_to_gpu(p + "attn.v_sconv.weight_proj", scratch);
+            if (tp_size == 1) {
+                lw.k_sconv_w = (__nv_bfloat16*)st.load_to_gpu(p + "attn.k_sconv.static_w", scratch);
+                lw.k_sconv_proj = (__nv_bfloat16*)st.load_to_gpu(p + "attn.k_sconv.weight_proj", scratch);
+                lw.v_sconv_w = (__nv_bfloat16*)st.load_to_gpu(p + "attn.v_sconv.static_w", scratch);
+                lw.v_sconv_proj = (__nv_bfloat16*)st.load_to_gpu(p + "attn.v_sconv.weight_proj", scratch);
+            } else {
+                int full_kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+                int kv_dim_loc = tp.kv_heads * cfg.head_dim;
+                auto load_dyn_static = [&](const std::string& name) -> __nv_bfloat16* {
+                    std::vector<uint8_t> raw;
+                    st.load_to_host(name, raw);
+                    std::vector<uint8_t> sh((size_t)4 * kv_dim_loc * sizeof(__nv_bfloat16));
+                    size_t src_s = (size_t)full_kv_dim * sizeof(__nv_bfloat16);
+                    size_t dst_s = (size_t)kv_dim_loc * sizeof(__nv_bfloat16);
+                    size_t off = (size_t)tp.kv_head_start * cfg.head_dim * sizeof(__nv_bfloat16);
+                    for (int tap = 0; tap < 4; ++tap) {
+                        memcpy(sh.data() + (size_t)tap * dst_s, raw.data() + (size_t)tap * src_s + off, dst_s);
+                    }
+                    __nv_bfloat16* d_p = (__nv_bfloat16*)alloc_gpu(sh.size());
+                    CHECK_CUDA(cudaMemcpy(d_p, sh.data(), sh.size(), cudaMemcpyHostToDevice));
+                    return d_p;
+                };
+                auto load_dyn_proj = [&](const std::string& name) -> __nv_bfloat16* {
+                    std::vector<uint8_t> raw;
+                    st.load_to_host(name, raw);
+                    size_t row_bytes = (size_t)cfg.hidden_size * sizeof(__nv_bfloat16);
+                    size_t off = (size_t)tp.kv_head_start * 4 * row_bytes;
+                    size_t len = (size_t)tp.kv_heads * 4 * row_bytes;
+                    __nv_bfloat16* d_p = (__nv_bfloat16*)alloc_gpu(len);
+                    CHECK_CUDA(cudaMemcpy(d_p, raw.data() + off, len, cudaMemcpyHostToDevice));
+                    return d_p;
+                };
+                lw.k_sconv_w = load_dyn_static(p + "attn.k_sconv.static_w");
+                lw.k_sconv_proj = load_dyn_proj(p + "attn.k_sconv.weight_proj");
+                lw.v_sconv_w = load_dyn_static(p + "attn.v_sconv.static_w");
+                lw.v_sconv_proj = load_dyn_proj(p + "attn.v_sconv.weight_proj");
+            }
         }
         lw.attn_sconv_w = (__nv_bfloat16*)st.load_to_gpu(p + "attn_sconv.weight", scratch);
         lw.mlp_sconv_w = (__nv_bfloat16*)st.load_to_gpu(p + "mlp_sconv.weight", scratch);
@@ -236,20 +317,68 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         lw.gate_bias = (float*)st.load_to_gpu(p + "mlp.gate.bias", scratch);
 
         lw.is_mxfp8 = (st.info(p + "mlp.experts.w13_weight").dtype == "F8_E4M3");
-        lw.w13_weight = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w13_weight", scratch);
-        lw.w13_scale  = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w13_weight_scale", scratch);
-        lw.w2_weight  = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w2_weight", scratch);
-        lw.w2_scale   = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w2_weight_scale", scratch);
+        if (tp_size == 1) {
+            lw.w13_weight = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w13_weight", scratch);
+            lw.w13_scale  = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w13_weight_scale", scratch);
+            lw.w2_weight  = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w2_weight", scratch);
+            lw.w2_scale   = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w2_weight_scale", scratch);
+        } else {
+            int E = cfg.n_routed_experts;
+            int D = cfg.hidden_size;
+            int full_inter = cfg.intermediate_size;
+            int loc_inter = tp.inter_local;
+            auto load_w13_sharded = [&](const std::string& name, size_t row_bytes) -> uint8_t* {
+                st.load_to_host(name, scratch);
+                size_t src_exp = (size_t)(2 * full_inter) * row_bytes;
+                size_t dst_exp = (size_t)(2 * loc_inter) * row_bytes;
+                size_t row_off = (size_t)(2 * tp.inter_start) * row_bytes;
+                std::vector<uint8_t> sh((size_t)E * dst_exp);
+                for (int e = 0; e < E; ++e) {
+                    memcpy(sh.data() + (size_t)e * dst_exp,
+                           scratch.data() + (size_t)e * src_exp + row_off, dst_exp);
+                }
+                uint8_t* d_p = (uint8_t*)alloc_gpu(sh.size());
+                CHECK_CUDA(cudaMemcpy(d_p, sh.data(), sh.size(), cudaMemcpyHostToDevice));
+                return d_p;
+            };
+            auto load_w2_sharded = [&](const std::string& name, int div) -> uint8_t* {
+                st.load_to_host(name, scratch);
+                size_t src_row = (size_t)(full_inter / div);
+                size_t dst_row = (size_t)(loc_inter / div);
+                size_t col_off = (size_t)(tp.inter_start / div);
+                std::vector<uint8_t> sh((size_t)E * D * dst_row);
+                for (int e = 0; e < E; ++e) {
+                    const uint8_t* s_e = scratch.data() + (size_t)e * D * src_row;
+                    uint8_t* d_e = sh.data() + (size_t)e * D * dst_row;
+                    for (int d = 0; d < D; ++d) {
+                        memcpy(d_e + (size_t)d * dst_row, s_e + (size_t)d * src_row + col_off, dst_row);
+                    }
+                }
+                uint8_t* d_p = (uint8_t*)alloc_gpu(sh.size());
+                CHECK_CUDA(cudaMemcpy(d_p, sh.data(), sh.size(), cudaMemcpyHostToDevice));
+                return d_p;
+            };
+            if (lw.is_mxfp8) {
+                lw.w13_weight = load_w13_sharded(p + "mlp.experts.w13_weight", (size_t)D);
+                lw.w13_scale  = load_w13_sharded(p + "mlp.experts.w13_weight_scale", (size_t)(D / 32));
+                lw.w2_weight  = load_w2_sharded(p + "mlp.experts.w2_weight", 1);
+                lw.w2_scale   = load_w2_sharded(p + "mlp.experts.w2_weight_scale", 32);
+            } else {
+                lw.w13_weight = load_w13_sharded(p + "mlp.experts.w13_weight", (size_t)(D / 2));
+                lw.w13_scale  = load_w13_sharded(p + "mlp.experts.w13_weight_scale", (size_t)(D / 16));
+                lw.w2_weight  = load_w2_sharded(p + "mlp.experts.w2_weight", 2);
+                lw.w2_scale   = load_w2_sharded(p + "mlp.experts.w2_weight_scale", 16);
+            }
+        }
         if (!lw.is_mxfp8) {
             lw.w13_amax  = (float*)st.load_to_gpu(p + "mlp.experts.w13_weight_amax", scratch);
             lw.w13_denom = (float*)st.load_to_gpu(p + "mlp.experts.w13_weight_outer_scale_denominator", scratch);
             lw.w2_amax   = (float*)st.load_to_gpu(p + "mlp.experts.w2_weight_amax", scratch);
             lw.w2_denom  = (float*)st.load_to_gpu(p + "mlp.experts.w2_weight_outer_scale_denominator", scratch);
 
-            // Pre-swizzle NVFP4 scales into Blackwell 128x4 layout for native cuBLASLt FP4 Tensor Core GEMM!
             int E = cfg.n_routed_experts;
             int D = cfg.hidden_size;
-            int inter = cfg.intermediate_size;
+            int inter = tp.inter_local;
             size_t s13_bytes = (size_t)E * (2 * inter) * (D / 16);
             size_t s2_bytes  = (size_t)E * D * (inter / 16);
             lw.w13_scale_swiz = (uint8_t*)alloc_gpu(s13_bytes);
@@ -257,7 +386,6 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             launch_swizzle_nvfp4_scales(lw.w13_scale, lw.w13_scale_swiz, E, 2 * inter, D / 16, stream);
             launch_swizzle_nvfp4_scales(lw.w2_scale,  lw.w2_scale_swiz,  E, D, inter / 16, stream);
 
-            // Cache host amax/denom per expert for zero-sync cuBLASLt alpha
             std::vector<float> h_a13(E), h_a2(E);
             float h_d13 = 1.0f, h_d2 = 1.0f;
             CHECK_CUDA(cudaMemcpy(h_a13.data(), lw.w13_amax, E * sizeof(float), cudaMemcpyDeviceToHost));
@@ -271,6 +399,12 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                 lw.h_w2_gscale[e]  = h_a2[e]  / h_d2;
             }
         }
+    }
+
+    if (tp_size > 1) {
+        cfg.num_attention_heads = tp.q_heads;
+        cfg.num_key_value_heads = tp.kv_heads;
+        cfg.intermediate_size = tp.inter_local;
     }
 
     // Build visits schedule (48 visits)
@@ -433,6 +567,12 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
 }
 
 void Inkling2Model::reset_cache(int slot_id) {
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::ResetCache;
+        c.slot_id = slot_id;
+        tp_comm.ctrl.broadcast_cmd(c, {}, {}, {});
+    }
     int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
     for (auto& vc : caches) {
         CHECK_CUDA(cudaMemsetAsync(vc.k_conv_state + (int64_t)slot_id * 3 * kv_dim, 0, 3 * kv_dim * sizeof(__nv_bfloat16), stream));
@@ -444,6 +584,13 @@ void Inkling2Model::reset_cache(int slot_id) {
 
 void Inkling2Model::save_boundary_snapshot(int slot_id, int snap_id) {
     if (snap_id < 0 || snap_id >= num_snapshots) return;
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::SaveSnapshot;
+        c.slot_id = slot_id;
+        c.extra = snap_id;
+        tp_comm.ctrl.broadcast_cmd(c, {}, {}, {});
+    }
     int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
     int D = cfg.hidden_size;
     for (auto& vc : caches) {
@@ -468,6 +615,13 @@ void Inkling2Model::save_boundary_snapshot(int slot_id, int snap_id) {
 
 void Inkling2Model::restore_boundary_snapshot(int slot_id, int snap_id) {
     if (snap_id < 0 || snap_id >= num_snapshots) return;
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::RestoreSnapshot;
+        c.slot_id = slot_id;
+        c.extra = snap_id;
+        tp_comm.ctrl.broadcast_cmd(c, {}, {}, {});
+    }
     int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
     int D = cfg.hidden_size;
     for (auto& vc : caches) {
@@ -501,6 +655,13 @@ void Inkling2Model::restore_prefill_snapshot(int slot_id) {
 void Inkling2Model::set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) {
     if (slot_id < 0 || slot_id >= max_slots || num_blocks <= 0) return;
     int n = std::min(num_blocks, max_blocks_per_seq);
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::SetBlockTable;
+        c.slot_id = slot_id;
+        c.T = n;
+        tp_comm.ctrl.broadcast_cmd(c, std::vector<int32_t>(blocks, blocks + n), {}, {});
+    }
     CHECK_CUDA(cudaMemcpyAsync(d_block_tables + (int64_t)slot_id * max_blocks_per_seq,
                                blocks, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 }
@@ -951,6 +1112,7 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
         mark_start();
         if (T <= 8) launch_fp8_small_gemm(d_attn_raw, lw.wo_fp8, lw.wo_sc, d_attn_proj, nullptr, T, D, q_dim, stream);
         else linear_bf16(d_attn_raw, lw.wo, d_attn_proj, T, D, q_dim);
+        if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_attn_proj, (size_t)T * D, stream);
         mark_end(prof_dense_proj_ms);
 
         mark_start();
@@ -1030,6 +1192,7 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
                 cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
             mark_end(prof_moe_nvfp4_ms);
         }
+        if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_mlp_raw, (size_t)T * D, stream);
         mark_start();
         launch_sconv_static(d_mlp_raw, lw.mlp_sconv_w, slot_mlp_cs, d_mlp_out, T, D, stream,
                             save_conv_snaps ? vc.mlp_conv_snap : nullptr);
@@ -1083,6 +1246,14 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
 }
 
 int32_t Inkling2Model::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::ForwardGreedy;
+        c.T = T;
+        c.start_pos = start_pos;
+        c.slot_id = slot_id;
+        tp_comm.ctrl.broadcast_cmd(c, std::vector<int32_t>(h_tokens, h_tokens + T), {}, {});
+    }
     if (T == 1 && slot_id == 0 && use_cuda_graph && !profile_stages) {
         CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         CHECK_CUDA(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -1244,6 +1415,7 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
             vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
             d_block_tables, max_blocks_per_seq);
         launch_fp8_small_gemm(d_attn_raw, lw.wo_fp8, lw.wo_sc, d_attn_proj, nullptr, B, D, q_dim, stream);
+        if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_attn_proj, (size_t)B * D, stream);
         launch_sconv_static_batched(d_attn_proj, lw.attn_sconv_w, vc.attn_conv_state, d_batch_slots, d_attn_out, B, D, stream);
 
         bool first = (i % cfg.n_layers_per_attn_res_block == 0);
@@ -1286,6 +1458,7 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
                 d_moe_uniq, d_moe_act, d_mlp_raw, B, D, cfg.intermediate_size, cfg.num_experts_per_tok,
                 cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
         }
+        if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_mlp_raw, (size_t)B * D, stream);
         launch_sconv_static_batched(d_mlp_raw, lw.mlp_sconv_w, vc.mlp_conv_state, d_batch_slots, d_mlp_out, B, D, stream);
 
         if (first) {
@@ -1312,6 +1485,15 @@ void Inkling2Model::forward_batch_decode_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int32_t* h_out_tokens)
 {
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::ForwardBatchDecode;
+        c.B = B;
+        tp_comm.ctrl.broadcast_cmd(c,
+            std::vector<int32_t>(h_tokens, h_tokens + B),
+            std::vector<int32_t>(h_slots, h_slots + B),
+            std::vector<int32_t>(h_positions, h_positions + B));
+    }
     CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -1336,6 +1518,13 @@ void Inkling2Model::forward_batch_decode_greedy(
 void Inkling2Model::forward_verify_greedy(
     const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens)
 {
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::ForwardVerifyGreedy;
+        c.T = T;
+        c.start_pos = start_pos;
+        tp_comm.ctrl.broadcast_cmd(c, std::vector<int32_t>(h_tokens, h_tokens + T), {}, {});
+    }
     if (use_cuda_graph && !profile_stages && T >= 2 && T <= 8) {
         CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         CHECK_CUDA(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -1518,6 +1707,7 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
             launch_fp8_small_gemm(d_attn_raw + (int64_t)off * q_dim, lw.wo_fp8, lw.wo_sc,
                                   d_attn_proj + (int64_t)off * D, nullptr, ch, D, q_dim, stream);
         }
+        if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_attn_proj, (size_t)T * D, stream);
         launch_sconv_static_batch_verify(d_attn_proj, lw.attn_sconv_w, vc.attn_conv_state, vc.attn_conv_snap, d_batch_slots, d_attn_out, B, L, D, stream);
 
         bool first = (i % cfg.n_layers_per_attn_res_block == 0);
@@ -1562,6 +1752,7 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
                     cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
             }
         }
+        if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_mlp_raw, (size_t)T * D, stream);
         launch_sconv_static_batch_verify(d_mlp_raw, lw.mlp_sconv_w, vc.mlp_conv_state, vc.mlp_conv_snap, d_batch_slots, d_mlp_out, B, L, D, stream);
 
         if (first) {
@@ -1593,6 +1784,16 @@ void Inkling2Model::forward_batch_verify_greedy(
     int B, int L, int32_t* h_out_tokens)
 {
     int T = B * L;
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::ForwardBatchVerify;
+        c.B = B;
+        c.L = L;
+        tp_comm.ctrl.broadcast_cmd(c,
+            std::vector<int32_t>(h_tokens, h_tokens + T),
+            std::vector<int32_t>(h_slots, h_slots + B),
+            std::vector<int32_t>(h_positions, h_positions + B));
+    }
     CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -1615,6 +1816,13 @@ void Inkling2Model::forward_batch_verify_greedy(
 }
 
 void Inkling2Model::rollback_conv_states(int accepted_len, int slot_id) {
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::RollbackConv;
+        c.T = accepted_len;
+        c.slot_id = slot_id;
+        tp_comm.ctrl.broadcast_cmd(c, {}, {}, {});
+    }
     int idx = accepted_len - 1;
     int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
     int D = cfg.hidden_size;
@@ -1636,6 +1844,15 @@ void Inkling2Model::rollback_conv_states(int accepted_len, int slot_id) {
 
 void Inkling2Model::commit_dspark_context(int count, int start_pos, int slot_id, int aux_tok_offset) {
     if (!dspark.loaded || count <= 0 || slot_id >= dspark.max_dspark_slots) return;
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::CommitDspark;
+        c.T = count;
+        c.start_pos = start_pos;
+        c.slot_id = slot_id;
+        c.extra = aux_tok_offset;
+        tp_comm.ctrl.broadcast_cmd(c, {}, {}, {});
+    }
     int D = cfg.hidden_size;
     int stack_stride = max_batch_tokens * D;
     dspark.store_context_kv(d_aux_states + (int64_t)aux_tok_offset * D, stack_stride, count, start_pos, slot_id);
@@ -1650,11 +1867,78 @@ void Inkling2Model::commit_dspark_context(int count, int start_pos, int slot_id,
 }
 
 void Inkling2Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::ForwardLogits;
+        c.T = T;
+        c.start_pos = start_pos;
+        c.slot_id = slot_id;
+        tp_comm.ctrl.broadcast_cmd(c, std::vector<int32_t>(h_tokens, h_tokens + T), {}, {});
+    }
     forward_internal(h_tokens, T, start_pos, slot_id);
     launch_softcap_argmax(d_logits, d_out_token, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, stream);
     h_logits.resize(cfg.unpadded_vocab_size);
     CHECK_CUDA(cudaMemcpyAsync(h_logits.data(), d_logits, (size_t)cfg.unpadded_vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CHECK_CUDA(cudaStreamSynchronize(stream));
+}
+
+void Inkling2Model::shutdown_tp_workers() {
+    if (tp_size > 1 && tp_rank == 0) {
+        TpStepCmd c{};
+        c.op = TpOp::Shutdown;
+        try { tp_comm.ctrl.broadcast_cmd(c, {}, {}, {}); } catch (...) {}
+        tp_comm.shutdown();
+    }
+}
+
+void Inkling2Model::run_tp_worker_loop() {
+    if (tp_size <= 1 || tp_rank == 0) return;
+    tp_broadcast_guard = true;
+    std::vector<int32_t> toks, slots, pos, out_buf(64);
+    std::vector<float> logits;
+    fprintf(stderr, "[warpgrid-tp] Worker rank %d entering step loop...\n", tp_rank);
+    while (true) {
+        TpStepCmd cmd{};
+        tp_comm.ctrl.recv_cmd(cmd, toks, slots, pos);
+        switch (cmd.op) {
+            case TpOp::Shutdown:
+                tp_comm.shutdown();
+                return;
+            case TpOp::ResetCache:
+                reset_cache(cmd.slot_id);
+                break;
+            case TpOp::SetBlockTable:
+                set_slot_block_table(cmd.slot_id, toks.data(), cmd.T);
+                break;
+            case TpOp::SaveSnapshot:
+                save_boundary_snapshot(cmd.slot_id, cmd.extra);
+                break;
+            case TpOp::RestoreSnapshot:
+                restore_boundary_snapshot(cmd.slot_id, cmd.extra);
+                break;
+            case TpOp::ForwardGreedy:
+                (void)forward_and_greedy(toks.data(), cmd.T, cmd.start_pos, cmd.slot_id);
+                break;
+            case TpOp::ForwardLogits:
+                forward_logits(toks.data(), cmd.T, cmd.start_pos, logits, cmd.slot_id);
+                break;
+            case TpOp::ForwardVerifyGreedy:
+                forward_verify_greedy(toks.data(), cmd.T, cmd.start_pos, out_buf.data());
+                break;
+            case TpOp::ForwardBatchDecode:
+                forward_batch_decode_greedy(toks.data(), slots.data(), pos.data(), cmd.B, out_buf.data());
+                break;
+            case TpOp::ForwardBatchVerify:
+                forward_batch_verify_greedy(toks.data(), slots.data(), pos.data(), cmd.B, cmd.L, out_buf.data());
+                break;
+            case TpOp::RollbackConv:
+                rollback_conv_states(cmd.T, cmd.slot_id);
+                break;
+            case TpOp::CommitDspark:
+                commit_dspark_context(cmd.T, cmd.start_pos, cmd.slot_id, cmd.extra);
+                break;
+        }
+    }
 }
 
 } // namespace ink

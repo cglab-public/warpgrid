@@ -5,6 +5,7 @@
 #include "../src/safetensors.hpp"
 #include "../src/telemetry.hpp"
 #include "../src/tokenizer.hpp"
+#include "../src/tp_comm.hpp"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -619,6 +620,80 @@ static void test_batched_dflash2_policy() {
     EXPECT_EQ(ink::select_batch_verify_k(true, 2, 0, 100), 0);
 }
 
+static void test_tp_sharding_and_tcp_bootstrap() {
+    InklingConfig cfg;
+    cfg.num_attention_heads = 24;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 128;
+    cfg.d_rel = 32;
+    cfg.intermediate_size = 768;
+
+    auto p0 = ink::TpShardPlan::make(cfg, 2, 0);
+    auto p1 = ink::TpShardPlan::make(cfg, 2, 1);
+    EXPECT_EQ(p0.tp_size, 2);
+    EXPECT_EQ(p0.tp_rank, 0);
+    EXPECT_EQ(p0.q_head_start, 0);
+    EXPECT_EQ(p0.q_heads, 12);
+    EXPECT_EQ(p0.kv_head_start, 0);
+    EXPECT_EQ(p0.kv_heads, 1);
+    EXPECT_EQ(p0.inter_start, 0);
+    EXPECT_EQ(p0.inter_local, 384);
+
+    EXPECT_EQ(p1.q_head_start, 12);
+    EXPECT_EQ(p1.q_heads, 12);
+    EXPECT_EQ(p1.kv_head_start, 1);
+    EXPECT_EQ(p1.kv_heads, 1);
+    EXPECT_EQ(p1.inter_start, 384);
+    EXPECT_EQ(p1.inter_local, 384);
+
+    bool threw_bad_tp = false;
+    try { (void)ink::TpShardPlan::make(cfg, 3, 0); } catch (const std::exception&) { threw_bad_tp = true; }
+    EXPECT_TRUE(threw_bad_tp);
+
+    bool threw_bad_rank = false;
+    try { (void)ink::TpShardPlan::make(cfg, 2, 2); } catch (const std::exception&) { threw_bad_rank = true; }
+    EXPECT_TRUE(threw_bad_rank);
+
+    ink::TpControlLink rank0_link;
+    int port = rank0_link.listen_ephemeral("127.0.0.1");
+    EXPECT_TRUE(port > 0);
+
+    std::array<uint8_t, 128> tx_id{};
+    for (size_t i = 0; i < tx_id.size(); ++i) tx_id[i] = static_cast<uint8_t>((i * 7u + 3u) & 0xFFu);
+    std::array<uint8_t, 128> rx_id{};
+    ink::TpStepCmd rx_cmd{};
+    std::vector<int32_t> rx_toks;
+    std::vector<int32_t> rx_slots;
+    std::vector<int32_t> rx_pos;
+
+    std::thread worker([&]() {
+        ink::TpControlLink rank1_link;
+        rank1_link.connect_to("127.0.0.1", port, 1);
+        rank1_link.recv_bytes(rx_id.data(), rx_id.size());
+        rank1_link.recv_cmd(rx_cmd, rx_toks, rx_slots, rx_pos);
+        rank1_link.close_all();
+    });
+
+    rank0_link.accept_workers(2);
+    rank0_link.broadcast_bytes(tx_id.data(), tx_id.size());
+    ink::TpStepCmd tx_cmd{};
+    tx_cmd.op = ink::TpOp::ForwardGreedy;
+    tx_cmd.T = 4;
+    tx_cmd.start_pos = 17;
+    tx_cmd.slot_id = 0;
+    std::vector<int32_t> tx_toks = {11, 22, 33, 44};
+    rank0_link.broadcast_cmd(tx_cmd, tx_toks, {}, {});
+    worker.join();
+    rank0_link.close_all();
+
+    EXPECT_TRUE(rx_id == tx_id);
+    EXPECT_EQ(static_cast<int>(rx_cmd.op), static_cast<int>(ink::TpOp::ForwardGreedy));
+    EXPECT_EQ(rx_cmd.T, 4);
+    EXPECT_EQ(rx_cmd.start_pos, 17);
+    EXPECT_EQ(rx_toks.size(), (size_t)4);
+    EXPECT_EQ(rx_toks[3], 44);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -634,6 +709,7 @@ int main() {
     run_test("test_inplace_slot_prefix_match", test_inplace_slot_prefix_match);
     run_test("test_dflash2_snapshot_resume_gate", test_dflash2_snapshot_resume_gate);
     run_test("test_batched_dflash2_policy", test_batched_dflash2_policy);
+    run_test("test_tp_sharding_and_tcp_bootstrap", test_tp_sharding_and_tcp_bootstrap);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

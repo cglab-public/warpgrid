@@ -26,6 +26,9 @@ public:
     std::string draft_vocab_file;
     std::string dflash2_dir;
     int moe_group_thresh = 64;
+    int tp_size = 1;
+    int tp_rank = 0;
+    std::string tp_master;
     bool use_bf16_gemv = true;
     bool use_cuda_graph = true;
     bool profile_stages = false;
@@ -69,6 +72,8 @@ public:
     void print_profile() const;
     void enable_imatrix_capture(bool enable);
     void save_imatrix(const std::string& path) const;
+    void run_tp_worker_loop() {}
+    void shutdown_tp_workers() {}
 
 private:
     std::unique_ptr<Impl> impl_;
