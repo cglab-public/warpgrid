@@ -744,11 +744,20 @@ public:
             cudaFree(d_warm);
         }
         fprintf(stderr, "[warpgrid-tp] NCCL communicator initialized (rank %d / %d)\n", tp_rank, tp_size);
-#ifdef WARPGRID_HAS_IBVERBS
         if (tp_size == 2) {
+#ifdef WARPGRID_HAS_IBVERBS
             rdma_.init(tp_rank, ctrl);
-        }
+#else
+            uint8_t local_ok = 0, peer_ok = 0;
+            if (tp_rank == 0) {
+                ctrl.broadcast_bytes(&local_ok, 1);
+                ctrl.recv_from_worker(0, &peer_ok, 1);
+            } else {
+                ctrl.recv_bytes(&peer_ok, 1);
+                ctrl.send_to_master(&local_ok, 1);
+            }
 #endif
+        }
     }
 
     void allreduce_bf16_sum(void* buf, size_t count, cudaStream_t stream) const {
