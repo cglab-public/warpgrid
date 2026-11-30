@@ -1791,6 +1791,45 @@ void Inkling2Model::forward_batch_decode_greedy(
     CHECK_CUDA(cudaStreamSynchronize(stream));
 }
 
+void Inkling2Model::forward_batch_decode_logits(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+    int B, std::vector<float>& h_logits)
+{
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::ForwardBatchDecode;
+        c.B = B;
+        tp_comm.ctrl.broadcast_cmd(c,
+            std::vector<int32_t>(h_tokens, h_tokens + B),
+            std::vector<int32_t>(h_slots, h_slots + B),
+            std::vector<int32_t>(h_positions, h_positions + B));
+    }
+    CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+
+    bool can_graph = use_cuda_graph && can_capture_batch_decode_graph(B) &&
+        (!use_tensor_core_batch_decode(B) ||
+         use_worklist_batch_decode_moe(B, cfg.n_routed_experts, cfg.hidden_size, cfg.intermediate_size));
+    if (can_graph) {
+        if (!batch_graph_execs[B]) {
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            forward_batch_decode_internal(B);
+            CHECK_CUDA(cudaStreamEndCapture(stream, &batch_graphs[B]));
+            CHECK_CUDA(cudaGraphInstantiate(&batch_graph_execs[B], batch_graphs[B], nullptr, nullptr, 0));
+            fprintf(stderr, "[warpgrid] Captured B=%d parallel decode CUDA graph!\n", B);
+        }
+        CHECK_CUDA(cudaGraphLaunch(batch_graph_execs[B], stream));
+    } else {
+        forward_batch_decode_internal(B);
+    }
+    const size_t V = (size_t)cfg.unpadded_vocab_size;
+    h_logits.resize((size_t)B * V);
+    CHECK_CUDA(cudaMemcpyAsync(h_logits.data(), d_logits, (size_t)B * V * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+}
+
 void Inkling2Model::forward_verify_greedy(
     const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens)
 {
@@ -1825,6 +1864,44 @@ void Inkling2Model::forward_verify_greedy(
     save_conv_snaps = false;
     launch_batched_argmax(d_logits, d_out_token, T, cfg.unpadded_vocab_size, stream);
     CHECK_CUDA(cudaMemcpyAsync(h_out_tokens, d_out_token, T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+}
+
+void Inkling2Model::forward_verify_logits(
+    const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits)
+{
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::ForwardVerifyGreedy;
+        c.T = T;
+        c.start_pos = start_pos;
+        tp_comm.ctrl.broadcast_cmd(c, std::vector<int32_t>(h_tokens, h_tokens + T), {}, {});
+    }
+    const size_t V = (size_t)cfg.unpadded_vocab_size;
+    h_logits.resize((size_t)T * V);
+    if (use_cuda_graph && !profile_stages && T >= 2 && T <= 8) {
+        CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        if (!verify_graph_execs[T]) {
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            save_conv_snaps = true;
+            forward_internal(nullptr, T, 0);
+            save_conv_snaps = false;
+            launch_batched_argmax(d_logits, d_out_token, T, cfg.unpadded_vocab_size, stream);
+            CHECK_CUDA(cudaStreamEndCapture(stream, &verify_graphs[T]));
+            CHECK_CUDA(cudaGraphInstantiate(&verify_graph_execs[T], verify_graphs[T], nullptr, nullptr, 0));
+            fprintf(stderr, "[warpgrid] Captured T=%d verify CUDA graph!\n", T);
+        }
+        CHECK_CUDA(cudaGraphLaunch(verify_graph_execs[T], stream));
+        CHECK_CUDA(cudaMemcpyAsync(h_logits.data(), d_logits, (size_t)T * V * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        return;
+    }
+    save_conv_snaps = true;
+    forward_internal(h_tokens, T, start_pos);
+    save_conv_snaps = false;
+    CHECK_CUDA(cudaMemcpyAsync(h_logits.data(), d_logits, (size_t)T * V * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CHECK_CUDA(cudaStreamSynchronize(stream));
 }
 
@@ -2101,6 +2178,56 @@ void Inkling2Model::forward_batch_verify_greedy(
         forward_batch_verify_internal(B, L);
     }
     CHECK_CUDA(cudaMemcpyAsync(h_out_tokens, d_out_token, T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+}
+
+void Inkling2Model::forward_batch_verify_logits(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+    int B, int L, std::vector<float>& h_logits)
+{
+    int T = B * L;
+    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
+        TpStepCmd c{};
+        c.op = TpOp::ForwardBatchVerify;
+        c.B = B;
+        c.L = L;
+        tp_comm.ctrl.broadcast_cmd(c,
+            std::vector<int32_t>(h_tokens, h_tokens + T),
+            std::vector<int32_t>(h_slots, h_slots + B),
+            std::vector<int32_t>(h_positions, h_positions + B));
+    }
+    CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+
+    if (use_cuda_graph && B >= 1 && B <= 8 && L >= 2 && L <= 8) {
+        if (!batch_verify_graph_execs[B][L]) {
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            forward_batch_verify_internal(B, L);
+            CHECK_CUDA(cudaStreamEndCapture(stream, &batch_verify_graphs[B][L]));
+            CHECK_CUDA(cudaGraphInstantiate(&batch_verify_graph_execs[B][L], batch_verify_graphs[B][L], nullptr, nullptr, 0));
+            fprintf(stderr, "[warpgrid] Captured B=%d L=%d (T=%d) batched verify CUDA graph!\n", B, L, T);
+        }
+        CHECK_CUDA(cudaGraphLaunch(batch_verify_graph_execs[B][L], stream));
+    } else {
+        forward_batch_verify_internal(B, L);
+    }
+
+    const size_t V = (size_t)cfg.unpadded_vocab_size;
+    h_logits.resize((size_t)T * V);
+    if (T <= 8) {
+        CHECK_CUDA(cudaMemcpyAsync(h_logits.data(), d_logits, (size_t)T * V * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    } else {
+        const int D = cfg.hidden_size;
+        for (int off = 0; off < T; off += 8) {
+            int chunk = std::min(8, T - off);
+            launch_fp8_small_gemm(d_mlp_in + (int64_t)off * D, unembed_fp8, unembed_sc, nullptr, d_logits,
+                                  chunk, cfg.unpadded_vocab_size, D, stream);
+            CHECK_CUDA(cudaMemcpyAsync(h_logits.data() + (size_t)off * V, d_logits,
+                                       (size_t)chunk * V * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        }
+    }
     CHECK_CUDA(cudaStreamSynchronize(stream));
 }
 
