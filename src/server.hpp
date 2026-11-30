@@ -805,8 +805,7 @@ class OpenAIServer {
         std::vector<int> img_counts;
         img_counts.reserve(st->images.size());
         for (const auto& img : st->images) img_counts.push_back(img.num_tokens());
-        std::string prompt = Tokenizer::render_chat(req, img_counts.empty() ? nullptr : &img_counts);
-        st->prompt_ids = tok_.encode(prompt);
+        st->prompt_ids = tok_.encode_chat(req, img_counts.empty() ? nullptr : &img_counts);
         if (!st->images.empty()) {
             int expected_img_toks = 0;
             for (int c : img_counts) expected_img_toks += c;
