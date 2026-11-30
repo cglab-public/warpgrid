@@ -74,6 +74,11 @@ void launch_dflash2_select_path(
     const __nv_bfloat16* h_sel, const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb,
     int32_t* out_tok, int nd, int rank, cudaStream_t stream);
 
+std::vector<int32_t> build_hot_draft_vocab_map(
+    int vocab_size, int hot_size,
+    const std::string& tokenizer_json_path = "",
+    int special_start = 199998);
+
 class DSparkDrafter {
 public:
     SafetensorsFile st;
@@ -232,7 +237,8 @@ public:
                       cublasHandle_t shared_cublas,
                       cudaStream_t shared_stream,
                       int max_ctx_chunk, const std::string& draft_vocab_file = "",
-                      int n_dspark_slots = 4);
+                      int n_dspark_slots = 4,
+                      const std::string& tokenizer_json_path = "");
 
     void alloc_df2_snapshots(int num_snaps);
     void save_df2_snapshot(int slot_id, int snap_id, cudaStream_t s);

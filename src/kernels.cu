@@ -2899,7 +2899,9 @@ __global__ void attn_prefill_wmma_gqa3_bk64_kernel(
     __nv_bfloat16* __restrict__ out,
     int start_pos, const int32_t* __restrict__ d_pos, int T, int cache_cap, bool is_local, int window_size,
     int n_heads, int n_kv_heads, int rel_extent,
-    const int32_t* __restrict__ block_table)
+    const int32_t* __restrict__ block_table,
+    const __nv_bfloat16* __restrict__ R,
+    const __nv_bfloat16* __restrict__ rel_proj)
 {
     constexpr int KV_STRIDE = 136;
     constexpr int S_STRIDE = 68;
@@ -3077,22 +3079,52 @@ __global__ void attn_prefill_wmma_gqa3_bk64_kernel(
                 }
                 int q_pos = sp + t;
                 int my_k_start = is_local ? max(0, q_pos - window_size + 1) : 0;
-                const __nv_bfloat16* rel_row = rel_logits + ((int64_t)t * n_heads + h) * rel_extent;
 
                 int kp0 = kb + lane;
                 int kp1 = kb + lane + 32;
                 bool v0 = full_valid || (lane < k_len && kp0 >= my_k_start && kp0 <= q_pos);
                 bool v1 = full_valid || ((lane + 32) < k_len && kp1 >= my_k_start && kp1 <= q_pos);
                 float val0 = -1e30f, val1 = -1e30f;
-                if (v0) {
-                    val0 = my_s[r * S_STRIDE + lane] * inv_sqrt_d;
-                    int d0 = q_pos - kp0;
-                    if (d0 >= 0 && d0 < rel_extent) val0 += __bfloat162float(rel_row[d0]);
-                }
-                if (v1) {
-                    val1 = my_s[r * S_STRIDE + lane + 32] * inv_sqrt_d;
-                    int d1 = q_pos - kp1;
-                    if (d1 >= 0 && d1 < rel_extent) val1 += __bfloat162float(rel_row[d1]);
+                int d0 = q_pos - kp0;
+                int d1 = q_pos - kp1;
+                if (R && rel_proj) {
+                    const __nv_bfloat16* r_row = R + ((int64_t)t * n_heads + h) * 16;
+                    float my_r = (lane < 16) ? __bfloat162float(r_row[lane]) : 0.0f;
+                    float rv[16];
+                    #pragma unroll
+                    for (int rk = 0; rk < 16; ++rk) rv[rk] = __shfl_sync(0xffffffff, my_r, rk);
+                    if (v0) {
+                        val0 = my_s[r * S_STRIDE + lane] * inv_sqrt_d;
+                        if (d0 >= 0 && d0 < rel_extent) {
+                            float rb0 = 0.0f;
+                            #pragma unroll
+                            for (int rk = 0; rk < 16; ++rk) {
+                                rb0 = fmaf(rv[rk], __bfloat162float(rel_proj[rk * rel_extent + d0]), rb0);
+                            }
+                            val0 += rb0;
+                        }
+                    }
+                    if (v1) {
+                        val1 = my_s[r * S_STRIDE + lane + 32] * inv_sqrt_d;
+                        if (d1 >= 0 && d1 < rel_extent) {
+                            float rb1 = 0.0f;
+                            #pragma unroll
+                            for (int rk = 0; rk < 16; ++rk) {
+                                rb1 = fmaf(rv[rk], __bfloat162float(rel_proj[rk * rel_extent + d1]), rb1);
+                            }
+                            val1 += rb1;
+                        }
+                    }
+                } else {
+                    const __nv_bfloat16* rel_row = rel_logits + ((int64_t)t * n_heads + h) * rel_extent;
+                    if (v0) {
+                        val0 = my_s[r * S_STRIDE + lane] * inv_sqrt_d;
+                        if (d0 >= 0 && d0 < rel_extent) val0 += __bfloat162float(rel_row[d0]);
+                    }
+                    if (v1) {
+                        val1 = my_s[r * S_STRIDE + lane + 32] * inv_sqrt_d;
+                        if (d1 >= 0 && d1 < rel_extent) val1 += __bfloat162float(rel_row[d1]);
+                    }
                 }
                 float row_max = fmaxf(val0, val1);
                 #pragma unroll
@@ -3331,7 +3363,8 @@ void launch_attention(
     int n_heads, int n_kv_heads, int head_dim, int rel_extent, cudaStream_t stream,
     const uint8_t* k_cache_fp8, const uint8_t* v_cache_fp8,
     const float* k_scale_fp8, const float* v_scale_fp8,
-    const int32_t* block_table)
+    const int32_t* block_table,
+    const __nv_bfloat16* R, const __nv_bfloat16* rel_proj)
 {
     if (T == 1) {
         int num_splits = d_pos ? (is_local ? 4 : 8) : 1;
@@ -3380,7 +3413,7 @@ void launch_attention(
             Q, k_cache, v_cache, k_cache_fp8, v_cache_fp8, k_scale_fp8, v_scale_fp8,
             rel_logits, gate, sinks, out,
             start_pos, d_pos, T, cache_cap, is_local, window_size,
-            n_heads, n_kv_heads, rel_extent, block_table);
+            n_heads, n_kv_heads, rel_extent, block_table, R, rel_proj);
     } else if (T >= 16 && head_dim == 128) {
         static bool smem_set = false;
         const size_t smem_bytes = 61440;
@@ -4969,8 +5002,8 @@ __global__ void gather_bf16_kernel(
     __nv_bfloat16* __restrict__ dst,
     int M, int D)
 {
-    int m = blockIdx.y;
-    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    int m = blockIdx.x;
+    int d = blockIdx.y * blockDim.x + threadIdx.x;
     if (m < M && d < D) {
         int t = idx[m];
         dst[(int64_t)m * D + d] = src[(int64_t)t * D + d];
@@ -4982,7 +5015,7 @@ void launch_gather_bf16(
     int M, int D, cudaStream_t stream)
 {
     int threads = 256;
-    gather_bf16_kernel<<<dim3((D + threads - 1) / threads, M), threads, 0, stream>>>(src, idx, dst, M, D);
+    gather_bf16_kernel<<<dim3(M, (D + threads - 1) / threads), threads, 0, stream>>>(src, idx, dst, M, D);
 }
 
 __global__ void swiglu_softcap_bf16_kernel(
@@ -7660,6 +7693,66 @@ void launch_batched_argmax(
     const float* logits, int32_t* out_tokens, int M, int vocab_size, cudaStream_t stream)
 {
     batched_argmax_kernel<<<M, 1024, 0, stream>>>(logits, out_tokens, M, vocab_size);
+}
+
+__global__ void batched_argmax_val_kernel(
+    float* __restrict__ logits,
+    int32_t* __restrict__ out_tokens,
+    float* __restrict__ out_vals,
+    int M, int vocab_local, int vocab_offset, float softcap)
+{
+    int m = blockIdx.x;
+    if (m >= M) return;
+    float* row = logits + (int64_t)m * vocab_local;
+    float best_v = -1e30f;
+    int best_i = 0;
+    if (softcap > 0.0f) {
+        float inv_cap = 1.0f / softcap;
+        for (int i = threadIdx.x; i < vocab_local; i += blockDim.x) {
+            float v = tanhf(row[i] * inv_cap) * softcap;
+            row[i] = v;
+            if (v > best_v) { best_v = v; best_i = i; }
+        }
+    } else {
+        for (int i = threadIdx.x; i < vocab_local; i += blockDim.x) {
+            float v = row[i];
+            if (v > best_v) { best_v = v; best_i = i; }
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffff, best_v, off);
+        int oi = __shfl_down_sync(0xffffffff, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float sm_v[32];
+    __shared__ int sm_i[32];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) { sm_v[wid] = best_v; sm_i[wid] = best_i; }
+    __syncthreads();
+    if (wid == 0) {
+        int nw = blockDim.x >> 5;
+        best_v = (lane < nw) ? sm_v[lane] : -1e30f;
+        best_i = (lane < nw) ? sm_i[lane] : 0;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffff, best_v, off);
+            int oi = __shfl_down_sync(0xffffffff, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0) {
+            out_tokens[m] = best_i + vocab_offset;
+            if (out_vals) out_vals[m] = best_v;
+        }
+    }
+}
+
+void launch_batched_argmax_val(
+    float* logits, int32_t* out_tokens, float* out_vals,
+    int M, int vocab_local, int vocab_offset, float softcap, cudaStream_t stream)
+{
+    batched_argmax_val_kernel<<<M, 1024, 0, stream>>>(
+        logits, out_tokens, out_vals, M, vocab_local, vocab_offset, softcap);
 }
 
 } // namespace ink
