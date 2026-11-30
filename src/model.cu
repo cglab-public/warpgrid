@@ -550,8 +550,9 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     d_attn_in = (__nv_bfloat16*)alloc_gpu((size_t)3 * T * D * sizeof(__nv_bfloat16));
     d_mlp_in = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
     d_pair = (__nv_bfloat16*)alloc_gpu((size_t)T * 2 * D * sizeof(__nv_bfloat16));
-    d_ctrl_h = (__nv_bfloat16*)alloc_gpu((size_t)T * cfg.loop_gate_rank * sizeof(__nv_bfloat16));
-    d_ctrl_gain = (float*)alloc_gpu((size_t)T * D * sizeof(float));
+    size_t ctrl_qkv_t = std::max((size_t)T, (size_t)24);
+    d_ctrl_h = (__nv_bfloat16*)alloc_gpu(ctrl_qkv_t * cfg.loop_gate_rank * sizeof(__nv_bfloat16));
+    d_ctrl_gain = (float*)alloc_gpu(ctrl_qkv_t * D * sizeof(float));
     d_ctrl_forget = (float*)alloc_gpu((size_t)T * D * sizeof(float));
 
     d_qrgs = (__nv_bfloat16*)alloc_gpu((size_t)T * (2 * q_dim + r_dim + cfg.num_attention_heads) * sizeof(__nv_bfloat16));
