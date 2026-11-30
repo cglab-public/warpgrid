@@ -601,7 +601,8 @@ class OpenAIServer {
             }
 
             // 3b. Batched DSpark speculative decode for B = 1..2 active sequences on DSpark slots (0..1)!
-            if (!any_prefilling && active.size() >= 1 && active.size() <= 2 && !has_pending && model_.draft_k > 0) {
+            if (!any_prefilling &&
+                can_run_batched_speculative((int)active.size(), model_.max_dspark_slots(), model_.draft_k)) {
                 int B = (int)active.size();
                 bool all_ds = true;
                 int min_rem = 1000000;
@@ -614,11 +615,11 @@ class OpenAIServer {
                     }
                     min_rem = std::min(min_rem, r->max_tokens - r->generated);
                 }
-                int batch_k = std::min(3, std::min(model_.draft_k, min_rem));
+                int batch_k = select_batch_verify_k(!model_.dflash2_dir.empty(), B, model_.draft_k, min_rem, model_.max_batch_tokens);
                 if (all_ds && batch_k >= 1) {
                     int L = batch_k + 1;
                     int32_t drafts[8][8];
-                    int32_t verify_in[16], verify_out[16];
+                    int32_t verify_in[64], verify_out[64];
                     int32_t h_slots[8], h_pos[8];
                     bool blocks_ok = true;
                     for (int b = 0; b < B; ++b) {
@@ -704,15 +705,27 @@ class OpenAIServer {
                 if (batch_idx.empty()) break;
                 int B = (int)batch_idx.size();
                 int32_t h_toks[8], h_slots[8], h_pos[8], h_out[8];
+                bool keep_ds[8];
                 for (int b = 0; b < B; ++b) {
                     auto& r = active[batch_idx[b]];
-                    r->dspark_ready = false;
-                    slot_dspark_valid[r->slot_id] = false;
+                    keep_ds[b] = r->dspark_ready && r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 &&
+                                 B <= model_.max_batch_tokens &&
+                                 slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == r->pos;
+                    if (!keep_ds[b]) {
+                        r->dspark_ready = false;
+                        slot_dspark_valid[r->slot_id] = false;
+                    }
                     h_toks[b] = r->last_tok;
                     h_slots[b] = r->slot_id;
                     h_pos[b] = r->pos;
                 }
                 model_.forward_batch_decode_greedy(h_toks, h_slots, h_pos, B, h_out);
+                for (int b = 0; b < B; ++b) {
+                    if (keep_ds[b]) {
+                        model_.commit_dspark_context(1, h_pos[b], h_slots[b], b);
+                        slot_dspark_written[h_slots[b]] = h_pos[b] + 1;
+                    }
+                }
 
                 for (int b = B - 1; b >= 0; --b) {
                     size_t ai = batch_idx[b];

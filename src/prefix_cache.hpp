@@ -393,4 +393,23 @@ inline bool can_resume_dflash2_from_snapshot(bool dflash2_enabled,
     return snap_valid[snap_id] && snap_pos[snap_id] == cached_tokens;
 }
 
+inline bool can_run_batched_speculative(int batch_size, int max_dspark_slots, int draft_k) {
+    return batch_size >= 1 && batch_size <= max_dspark_slots && draft_k > 0;
+}
+
+inline int select_batch_verify_k(bool is_dflash2, int batch_size, int max_draft_k, int min_rem, int max_batch_tokens = 2048) {
+    if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;
+    int budget = std::min(max_batch_tokens, 64);
+    int max_k_by_buf = (budget / batch_size) - 1;
+    if (max_k_by_buf <= 0) return 0;
+    int cap = 3;
+    if (is_dflash2) {
+        if (batch_size <= 1) cap = max_draft_k;
+        else if (batch_size == 2) cap = 3;
+        else if (batch_size == 3) cap = 3;
+        else cap = 2;
+    }
+    return std::min(std::min(cap, max_k_by_buf), std::min(max_draft_k, min_rem));
+}
+
 } // namespace ink
