@@ -6,6 +6,7 @@
 #include "dspark.hpp"
 #include "safetensors.hpp"
 #include "tp_comm.hpp"
+#include "vision_preprocess.hpp"
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -326,6 +327,9 @@ public:
 
     void run_tp_worker_loop();
     void shutdown_tp_workers();
+    bool has_vision() const { return false; }
+    void prepare_slot_vision(int, const std::vector<PreprocessedImage>&, const std::vector<int32_t>&, int32_t) {}
+    void clear_slot_vision(int) {}
 
     int max_dspark_slots() const { return dspark.max_dspark_slots; }
 
