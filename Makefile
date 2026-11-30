@@ -1,6 +1,6 @@
 UNAME_S := $(shell uname -s)
 TARGET := warpgrid
-COMMON_HDRS := src/auth.hpp src/config.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/telemetry.hpp src/model.hpp src/tokenizer.hpp src/server.hpp src/tp_comm.hpp
+COMMON_HDRS := src/auth.hpp src/config.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/telemetry.hpp src/model.hpp src/tokenizer.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++

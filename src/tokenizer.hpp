@@ -168,6 +168,7 @@ public:
     int32_t content_text_id = 200004;// <|content_text|>
     int32_t invoke_tool_id = 200012; // <|content_invoke_tool_json|>
     int32_t message_model_id = 200001;// <|message_model|>
+    int32_t image_token_id = 200054;
 
     void load(const std::string& path) {
         init_byte_table();
@@ -197,6 +198,7 @@ public:
             else if (content == "<|content_text|>") content_text_id = id;
             else if (content == "<|content_invoke_tool_json|>") invoke_tool_id = id;
             else if (content == "<|message_model|>") message_model_id = id;
+            else if (content == "<|unused_200054|>") image_token_id = id;
         }
         // Sort special tokens longest-first for greedy matching
         std::sort(special_tokens_.begin(), special_tokens_.end(),
@@ -262,7 +264,7 @@ public:
     }
 
     // Exact Inkling-2-Mini chat template renderer
-    static std::string render_chat(const json::Value& req) {
+    static std::string render_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) {
         std::string out;
         // 1. Tools declaration
         if (req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
@@ -318,6 +320,7 @@ public:
         bool effort_emitted = false;
         const auto& msgs = req["messages"];
         std::unordered_map<std::string, std::string> tc_id_to_name;
+        size_t img_cursor = 0;
         for (const auto& m : msgs.arr) {
             std::string role = m["role"].as_str();
             if (!effort_emitted && role != "system") {
@@ -355,8 +358,19 @@ public:
                 }
             } else if (m.contains("content") && m["content"].is_array()) {
                 for (const auto& part : m["content"].arr) {
-                    if (part.is_string()) out += rtok + "<|content_text|>" + part.as_str() + "<|end_message|>";
-                    else if (part.contains("text") && part["text"].is_string()) {
+                    if (part.is_string()) {
+                        out += rtok + "<|content_text|>" + part.as_str() + "<|end_message|>";
+                    } else if (part.is_object() && part.contains("type") && part["type"].is_string() &&
+                               (part["type"].as_str() == "image_url" || part["type"].as_str() == "input_image" || part["type"].as_str() == "image")) {
+                        int n_tok = 1;
+                        if (image_token_counts && img_cursor < image_token_counts->size()) {
+                            n_tok = std::max(1, (*image_token_counts)[img_cursor]);
+                        }
+                        img_cursor++;
+                        out += rtok + "<|content_image|>";
+                        for (int k = 0; k < n_tok; ++k) out += "<|unused_200054|>";
+                        out += "<|end_message|>";
+                    } else if (part.contains("text") && part["text"].is_string()) {
                         out += rtok + "<|content_text|>" + part["text"].as_str() + "<|end_message|>";
                     }
                 }
