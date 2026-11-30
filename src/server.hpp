@@ -44,6 +44,7 @@ class OpenAIServer {
     struct RequestState {
         uint64_t req_id = 0;
         std::vector<int32_t> prompt_ids;
+        std::vector<int64_t> cache_keys;
         std::vector<PreprocessedImage> images;
         int max_tokens = 512;
         float temperature = kDefaultTemperature;
@@ -156,7 +157,7 @@ class OpenAIServer {
         std::vector<bool> snap_dspark_valid(std::max(0, model_.num_snapshots), false);
         std::vector<int> snap_dspark_pos(std::max(0, model_.num_snapshots), 0);
         std::vector<std::vector<int32_t>> slot_blocks(max_slots);
-        std::vector<std::vector<int32_t>> slot_inplace_toks(max_slots);
+        std::vector<std::vector<int64_t>> slot_inplace_toks(max_slots);
         RadixPrefixCache prefix_cache;
         prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
         std::vector<std::shared_ptr<RequestState>> active;
@@ -238,8 +239,7 @@ class OpenAIServer {
                     int best_rem = std::numeric_limits<int>::max();
                     int best_peek_hit = 0;
                     for (size_t i = 0; i < pending_.size(); ++i) {
-                        auto cview = cacheable_prefix_tokens(
-                            pending_[i]->prompt_ids, tok_.image_token_id, !pending_[i]->images.empty());
+                        const auto& cview = pending_[i]->cache_keys;
                         int hit = use_inplace_cache
                             ? match_inplace_slot_prefix(slot_inplace_toks[first_free], cview)
                             : prefix_cache.peek_prefix_hit(cview);
@@ -252,15 +252,13 @@ class OpenAIServer {
                     }
 
                     auto req = pending_[best_idx];
-                    auto req_cview = cacheable_prefix_tokens(
-                        req->prompt_ids, tok_.image_token_id, !req->images.empty());
+                    const auto& req_cview = req->cache_keys;
                     int peek_hit = best_peek_hit;
                     int shared_lcp = 0;
                     if (!use_inplace_cache) {
                         for (size_t j = 0; j < pending_.size(); ++j) {
                             if (j == best_idx) continue;
-                            auto other_cview = cacheable_prefix_tokens(
-                                pending_[j]->prompt_ids, tok_.image_token_id, !pending_[j]->images.empty());
+                            const auto& other_cview = pending_[j]->cache_keys;
                             int lcp = compute_lcp_aligned(req_cview, other_cview);
                             if (lcp > peek_hit && lcp > shared_lcp) shared_lcp = lcp;
                         }
@@ -381,7 +379,7 @@ class OpenAIServer {
                     model_.reset_cache(r->slot_id);
                     r->pos = 0;
                 }
-                if (!r->images.empty()) {
+                if (!r->images.empty() && has_image_tokens_at_or_after(r->prompt_ids, tok_.image_token_id, r->pos)) {
                     try {
                         model_.prepare_slot_vision(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
                     } catch (const std::exception& e) {
@@ -404,12 +402,15 @@ class OpenAIServer {
                         r->can_commit_ds = true;
                     }
                 }
-                int cache_lim = cacheable_text_prefix_len(r->prompt_ids, tok_.image_token_id, !r->images.empty());
+                bool unhashed_images = !r->images.empty() && r->cache_keys.empty();
+                int cache_lim = unhashed_images
+                    ? cacheable_text_prefix_len(r->prompt_ids, tok_.image_token_id, true)
+                    : plen;
                 r->cp_shared = (!use_inplace_cache && r->shared_checkpoint_pos > r->pos &&
                                 r->shared_checkpoint_pos <= cache_lim && r->shared_checkpoint_pos < plen)
                     ? r->shared_checkpoint_pos : 0;
                 r->cp_end = !use_inplace_cache
-                    ? compute_prefill_checkpoint_end(plen, cache_lim, r->pos, !r->images.empty()) : 0;
+                    ? compute_prefill_checkpoint_end(plen, cache_lim, r->pos, unhashed_images) : 0;
                 r->prefill_initialized = true;
                 ++idx;
             }
@@ -498,7 +499,7 @@ class OpenAIServer {
                                     snap_dspark_pos[sid] = df2_ok ? p : 0;
                                 }
                             }
-                            int32_t attached_sid = prefix_cache.publish_prefix(r->prompt_ids, p / kKvBlockSize,
+                            int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
                                                                                slot_blocks[r->slot_id], sid);
                             if (sid >= 0 && attached_sid != sid && sid < (int)snap_dspark_valid.size()) {
                                 snap_dspark_valid[sid] = false;
@@ -568,14 +569,11 @@ class OpenAIServer {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
                 if (use_inplace_cache) {
-                    if (!r->images.empty()) {
-                        slot_inplace_toks[r->slot_id].clear();
-                    } else {
-                        slot_inplace_toks[r->slot_id].insert(
-                            slot_inplace_toks[r->slot_id].end(),
-                            r->prompt_ids.begin() + p,
-                            r->prompt_ids.begin() + p + n);
-                    }
+                    const auto& cvec = r->cache_keys;
+                    slot_inplace_toks[r->slot_id].insert(
+                        slot_inplace_toks[r->slot_id].end(),
+                        cvec.begin() + p,
+                        cvec.begin() + p + n);
                 }
                 if (r->can_commit_ds) {
                     model_.commit_dspark_context(n, p, r->slot_id);
@@ -597,7 +595,7 @@ class OpenAIServer {
                             snap_dspark_pos[sid] = df2_ok ? p : 0;
                         }
                     }
-                    int32_t attached_sid = prefix_cache.publish_prefix(r->prompt_ids, p / kKvBlockSize,
+                    int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
                                                                        slot_blocks[r->slot_id], sid);
                     if (sid >= 0 && attached_sid != sid && sid < (int)snap_dspark_valid.size()) {
                         snap_dspark_valid[sid] = false;
@@ -704,7 +702,7 @@ class OpenAIServer {
                 }
                 int emitted = acc + 1;
                 if (emitted < cur_k + 1) model_.rollback_conv_states(emitted);
-                if (use_inplace_cache && r->images.empty()) {
+                if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
                     slot_inplace_toks[r->slot_id].insert(
                         slot_inplace_toks[r->slot_id].end(),
                         verify_in,
@@ -802,7 +800,7 @@ class OpenAIServer {
                         r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
                         if (!model_.dflash2_dir.empty()) r->used_dflash2.store(true, std::memory_order_relaxed);
                         if (emitted < L) model_.rollback_conv_states(emitted, r->slot_id);
-                        if (use_inplace_cache && r->images.empty()) {
+                        if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
                             slot_inplace_toks[r->slot_id].insert(
                                 slot_inplace_toks[r->slot_id].end(),
                                 verify_in + b * L,
@@ -897,7 +895,7 @@ class OpenAIServer {
                 for (int b = B - 1; b >= 0; --b) {
                     size_t ai = batch_idx[b];
                     auto& r = active[ai];
-                    if (use_inplace_cache && r->images.empty()) {
+                    if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
                         slot_inplace_toks[r->slot_id].push_back(h_toks[b]);
                     }
                     if (r->cancelled) {
@@ -962,6 +960,13 @@ class OpenAIServer {
                 send_json(fd, 400, "{\"error\":\"image placeholder token count mismatch\"}");
                 return;
             }
+            std::vector<uint64_t> img_hashes;
+            img_hashes.reserve(st->images.size());
+            for (const auto& img : st->images) img_hashes.push_back(img.content_hash);
+            st->cache_keys = build_multimodal_cache_keys(st->prompt_ids, tok_.image_token_id, img_counts, img_hashes);
+        } else {
+            st->cache_keys.reserve(st->prompt_ids.size());
+            for (int32_t t : st->prompt_ids) st->cache_keys.push_back(static_cast<int64_t>(t));
         }
         int prompt_len = (int)st->prompt_ids.size();
 
