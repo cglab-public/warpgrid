@@ -303,7 +303,8 @@ class TpRdmaDirect {
     using FnRegMr = ibv_mr* (*)(ibv_pd*, void*, size_t, int);
     using FnDeregMr = int (*)(ibv_mr*);
     using FnQueryGid = int (*)(ibv_context*, uint8_t, int, ibv_gid*);
-    using FnQueryPort = int (*)(ibv_context*, uint8_t, ibv_port_attr*);
+    using FnQueryPortCompat = int (*)(ibv_context*, uint8_t, void*, size_t);
+    using FnQueryPortLegacy = int (*)(ibv_context*, uint8_t, ibv_port_attr*);
 
     void* dl_ = nullptr;
     ibv_context* ctx_ = nullptr;
@@ -393,7 +394,8 @@ public:
         FnModifyQp fn_modify_qp = nullptr;
         FnRegMr fn_reg_mr = nullptr;
         FnQueryGid fn_query_gid = nullptr;
-        FnQueryPort fn_query_port = nullptr;
+        FnQueryPortCompat fn_query_port_compat = nullptr;
+        FnQueryPortLegacy fn_query_port_legacy = nullptr;
 
         if (local_ready) {
             dl_ = ::dlopen("libibverbs.so.1", RTLD_NOW);
@@ -415,8 +417,10 @@ public:
             fn_reg_mr = reinterpret_cast<FnRegMr>(::dlsym(dl_, "ibv_reg_mr"));
             fn_dereg_mr_ = reinterpret_cast<FnDeregMr>(::dlsym(dl_, "ibv_dereg_mr"));
             fn_query_gid = reinterpret_cast<FnQueryGid>(::dlsym(dl_, "ibv_query_gid"));
-            fn_query_port = reinterpret_cast<FnQueryPort>(::dlsym(dl_, "___ibv_query_port"));
-            if (!fn_query_port) fn_query_port = reinterpret_cast<FnQueryPort>(::dlsym(dl_, "ibv_query_port"));
+            fn_query_port_compat = reinterpret_cast<FnQueryPortCompat>(::dlsym(dl_, "___ibv_query_port"));
+            if (!fn_query_port_compat) {
+                fn_query_port_legacy = reinterpret_cast<FnQueryPortLegacy>(::dlsym(dl_, "ibv_query_port"));
+            }
             if (!fn_get_devs || !fn_free_devs || !fn_dev_name || !fn_open || !fn_alloc_pd ||
                 !fn_create_cq || !fn_create_qp || !fn_modify_qp || !fn_reg_mr || !fn_query_gid) {
                 local_ready = 0;
@@ -454,7 +458,12 @@ public:
 
         if (local_ready) {
             if (fn_query_gid(ctx_, 1, gid_idx, &local_gid) != 0) local_ready = 0;
-            if (local_ready && fn_query_port && fn_query_port(ctx_, 1, &pattr) == 0) mtu = pattr.active_mtu;
+            if (local_ready) {
+                int prc = -1;
+                if (fn_query_port_compat) prc = fn_query_port_compat(ctx_, 1, &pattr, sizeof(pattr));
+                else if (fn_query_port_legacy) prc = fn_query_port_legacy(ctx_, 1, &pattr);
+                if (prc == 0) mtu = pattr.active_mtu;
+            }
         }
         if (local_ready) {
             pd_ = fn_alloc_pd(ctx_);
