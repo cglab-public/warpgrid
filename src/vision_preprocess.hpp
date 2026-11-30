@@ -15,6 +15,11 @@
 #ifndef STBI_NO_STDIO
 #define STBI_NO_STDIO
 #endif
+#ifdef __CUDACC__
+#ifndef STBI_NO_SIMD
+#define STBI_NO_SIMD
+#endif
+#endif
 #include "../third_party/stb_image.h"
 
 namespace ink {
