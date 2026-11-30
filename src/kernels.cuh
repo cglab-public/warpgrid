@@ -72,6 +72,15 @@ void launch_fused_ctrl_blend_rmsnorm(
     int T, int D, int rank, float eps, cudaStream_t stream,
     float* tmp_fp32 = nullptr);
 
+void launch_ctrl_blend_rmsnorm(
+    const float* gain,
+    const float* forget,
+    const float* dest,
+    const float* message,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* out,
+    int T, int D, float eps, cudaStream_t stream);
+
 // Static causal depthwise short conv (k=4), updates state[3, C] in-place.
 // If snap != nullptr, also saves post-step state [T, 3, C] for speculative rollback.
 void launch_sconv_static(
@@ -136,6 +145,14 @@ void launch_moe_router(
     int32_t* topk_ids,           // [T, K]
     float* topk_weights,         // [T, K]
     int T, int D, int E, int K, float route_scale,
+    cudaStream_t stream);
+
+void launch_moe_router_topk(
+    const float* logits,
+    const float* bias,
+    int32_t* topk_ids,
+    float* topk_weights,
+    int T, int E, int K, float route_scale,
     cudaStream_t stream);
 
 // MoE NVFP4 forward (decode M=1 fast path + general T path)
@@ -245,6 +262,32 @@ void launch_swiglu_softcap_quant_nvfp4(
     const __nv_bfloat16* gate_up, const float* gammas,
     uint8_t* out_fp4, uint8_t* out_scale_swiz,
     int M, int M_pad, int inter, float gate_cap, float up_cap, cudaStream_t stream);
+
+void launch_gather_quant_mxfp8(
+    const __nv_bfloat16* x, const int32_t* idx,
+    uint8_t* out_fp8, uint8_t* out_scale_swiz,
+    int M, int M_pad, int K, cudaStream_t stream);
+
+void launch_swiglu_softcap_quant_mxfp8(
+    const __nv_bfloat16* gate_up, const float* gammas,
+    uint8_t* out_fp8, uint8_t* out_scale_swiz,
+    int M, int M_pad, int inter, float gate_cap, float up_cap, cudaStream_t stream);
+
+void launch_moe_worklist_nvfp4(
+    const __nv_bfloat16* x, const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w13_u8, const uint8_t* w13_scale, const float* w13_amax, const float* w13_denom,
+    const uint8_t* w2_u8, const uint8_t* w2_scale, const float* w2_amax, const float* w2_denom,
+    int32_t* offsets, int32_t* sorted_tok, float* sorted_wt, int32_t* tiles, int32_t* tile_cnt,
+    __nv_bfloat16* act_bf16, float* out_fp32, __nv_bfloat16* out_bf16,
+    int T, int D, int inter, int E, int K, float gate_cap, float up_cap, cudaStream_t stream);
+
+void launch_moe_worklist_mxfp8(
+    const __nv_bfloat16* x, const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w13_e4m3, const uint8_t* w13_scale,
+    const uint8_t* w2_e4m3, const uint8_t* w2_scale,
+    int32_t* offsets, int32_t* sorted_tok, float* sorted_wt, int32_t* tiles, int32_t* tile_cnt,
+    __nv_bfloat16* act_bf16, float* out_fp32, __nv_bfloat16* out_bf16,
+    int T, int D, int inter, int E, int K, float gate_cap, float up_cap, cudaStream_t stream);
 
 // High-bandwidth vectorized BF16 GEMV/Small-GEMM for M = 1..8: Y[M, N] = X[M, K] @ W[N, K]^T
 void launch_bf16_gemv(

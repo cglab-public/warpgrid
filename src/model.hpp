@@ -149,6 +149,27 @@ public:
     // Extra GPU allocations owned by model
     std::vector<void*> extra_allocs;
 
+    static constexpr int kMoeStreams = 4;
+    cudaStream_t moe_streams[kMoeStreams] = {};
+    cudaEvent_t moe_start_ev = nullptr;
+    cudaEvent_t moe_done_ev[kMoeStreams] = {};
+    cublasHandle_t moe_cublas[kMoeStreams] = {};
+    cublasLtMatmulDesc_t moe_fp4_desc[kMoeStreams] = {};
+    cublasLtMatmulDesc_t moe_mxfp8_desc[kMoeStreams] = {};
+    std::unordered_map<uint64_t, Fp4Plan> mxfp8_plan_cache;
+    void* d_moe_lt_ws[kMoeStreams] = {};
+    static constexpr size_t moe_lt_ws_bytes = 8 * 1024 * 1024;
+    __nv_bfloat16* d_exp_w13_bf16_s[kMoeStreams] = {};
+    __nv_bfloat16* d_exp_w2_bf16_s[kMoeStreams] = {};
+    __nv_bfloat16* d_exp_x_s[kMoeStreams] = {};
+    __nv_bfloat16* d_exp_gu_s[kMoeStreams] = {};
+    __nv_bfloat16* d_exp_act_s[kMoeStreams] = {};
+    __nv_bfloat16* d_exp_down_s[kMoeStreams] = {};
+    uint8_t* d_exp_x_fp4_s[kMoeStreams] = {};
+    uint8_t* d_exp_x_scale_s[kMoeStreams] = {};
+    uint8_t* d_exp_act_fp4_s[kMoeStreams] = {};
+    uint8_t* d_exp_act_scale_s[kMoeStreams] = {};
+
     // Runtime workspace
     int max_slots = 8;
     int max_seq_len = 32768;
@@ -214,6 +235,14 @@ public:
     float* d_moe_out_fp32 = nullptr;         // [max_T, D]
     int32_t* d_exp_tok_idx = nullptr;        // [max_T * 8]
     float* d_exp_gammas = nullptr;           // [max_T * 8]
+    int32_t* d_moe_offsets = nullptr;
+    int32_t* d_moe_tiles = nullptr;
+    int32_t* d_moe_tile_cnt = nullptr;
+    __nv_bfloat16* d_moe_act_bf16 = nullptr;
+    int32_t* h_moe_ids = nullptr;
+    float* h_moe_wts = nullptr;
+    int32_t* h_moe_packed_tok = nullptr;
+    float* h_moe_packed_wt = nullptr;
     float* d_logits = nullptr;         // [8 * vocab_size] (supports batched verify up to 8)
     int32_t* d_out_token = nullptr;    // [8]
 
@@ -314,7 +343,11 @@ private:
     void linear_bf16_to_fp32(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K);
     void linear_nvfp4_lt(const uint8_t* X_fp4, const uint8_t* X_scale,
                          const uint8_t* W_fp4, const uint8_t* W_scale,
-                         __nv_bfloat16* Y_bf16, int M_pad, int N, int K, float alpha);
+                         __nv_bfloat16* Y_bf16, int M_pad, int N, int K, float alpha,
+                         int stream_idx = -1);
+    void linear_mxfp8_lt(const uint8_t* X_fp8, const uint8_t* X_scale,
+                         const uint8_t* W_fp8, const uint8_t* W_scale,
+                         __nv_bfloat16* Y_bf16, int M_pad, int N, int K, int stream_idx);
     void run_controller(const LayerWeights& lw, int s, const float* dest, const float* msg,
                         const __nv_bfloat16* norm_w, __nv_bfloat16* out, int T);
     void run_moe_grouped_prefill(const LayerWeights& lw, const __nv_bfloat16* x, __nv_bfloat16* out, int T);
