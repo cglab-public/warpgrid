@@ -20,6 +20,10 @@
 #ifndef WARPGRID_METAL
 #include <cuda_runtime.h>
 #include <dlfcn.h>
+#if defined(__linux__) && __has_include(<infiniband/verbs.h>)
+#include <infiniband/verbs.h>
+#define WARPGRID_HAS_IBVERBS 1
+#endif
 #endif
 
 namespace ink {
@@ -222,6 +226,14 @@ public:
         recv_all(master_fd_, buf, n);
     }
 
+    void send_to_master(const void* buf, size_t n) {
+        send_all(master_fd_, buf, n);
+    }
+
+    void recv_from_worker(int worker_idx, void* buf, size_t n) {
+        recv_all(peer_fds_[static_cast<size_t>(worker_idx)], buf, n);
+    }
+
     void broadcast_cmd(const TpStepCmd& cmd,
                        const std::vector<int32_t>& toks,
                        const std::vector<int32_t>& slots,
@@ -264,6 +276,305 @@ inline bool parse_host_port(const std::string& spec, std::string& host, int& por
     return port > 0 && port <= 65535;
 }
 
+#ifdef WARPGRID_HAS_IBVERBS
+class TpRdmaDirect {
+    static constexpr size_t kSlotBytes = 65536;
+
+    struct Endpoint {
+        uint64_t recv_addr;
+        uint32_t recv_rkey;
+        uint32_t qpn;
+        uint16_t lid;
+        uint8_t gid[16];
+    };
+
+    using FnGetDevList = ibv_device** (*)(int*);
+    using FnFreeDevList = void (*)(ibv_device**);
+    using FnGetDevName = const char* (*)(ibv_device*);
+    using FnOpenDev = ibv_context* (*)(ibv_device*);
+    using FnCloseDev = int (*)(ibv_context*);
+    using FnAllocPd = ibv_pd* (*)(ibv_context*);
+    using FnDeallocPd = int (*)(ibv_pd*);
+    using FnCreateCq = ibv_cq* (*)(ibv_context*, int, void*, ibv_comp_channel*, int);
+    using FnDestroyCq = int (*)(ibv_cq*);
+    using FnCreateQp = ibv_qp* (*)(ibv_pd*, ibv_qp_init_attr*);
+    using FnModifyQp = int (*)(ibv_qp*, ibv_qp_attr*, int);
+    using FnDestroyQp = int (*)(ibv_qp*);
+    using FnRegMr = ibv_mr* (*)(ibv_pd*, void*, size_t, int);
+    using FnDeregMr = int (*)(ibv_mr*);
+    using FnQueryGid = int (*)(ibv_context*, uint8_t, int, ibv_gid*);
+    using FnQueryPort = int (*)(ibv_context*, uint8_t, ibv_port_attr*);
+
+    void* dl_ = nullptr;
+    ibv_context* ctx_ = nullptr;
+    ibv_pd* pd_ = nullptr;
+    ibv_cq* cq_ = nullptr;
+    ibv_qp* qp_ = nullptr;
+    ibv_mr* send_mr_ = nullptr;
+    ibv_mr* recv_mr_ = nullptr;
+    uint8_t* send_buf_ = nullptr;
+    uint8_t* recv_buf_ = nullptr;
+    uint64_t peer_recv_addr_ = 0;
+    uint32_t peer_recv_rkey_ = 0;
+    uint32_t seq_ = 0;
+    bool ready_ = false;
+
+    FnCloseDev fn_close_dev_ = nullptr;
+    FnDeallocPd fn_dealloc_pd_ = nullptr;
+    FnDestroyCq fn_destroy_cq_ = nullptr;
+    FnDestroyQp fn_destroy_qp_ = nullptr;
+    FnDeregMr fn_dereg_mr_ = nullptr;
+
+    static inline float bf16_to_f32(uint16_t b) {
+        uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    }
+
+    static inline uint16_t f32_to_bf16_rne(float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        uint32_t lsb = (u >> 16) & 1u;
+        u += 0x7FFFu + lsb;
+        return static_cast<uint16_t>(u >> 16);
+    }
+
+    void post_recv_one() {
+        ibv_recv_wr wr{};
+        ibv_recv_wr* bad = nullptr;
+        wr.wr_id = 0x2000;
+        ibv_post_recv(qp_, &wr, &bad);
+    }
+
+public:
+    bool active() const { return ready_; }
+    static constexpr size_t max_bytes() { return kSlotBytes; }
+
+    void shutdown() {
+        ready_ = false;
+        if (qp_ && fn_destroy_qp_) { fn_destroy_qp_(qp_); qp_ = nullptr; }
+        if (send_mr_ && fn_dereg_mr_) { fn_dereg_mr_(send_mr_); send_mr_ = nullptr; }
+        if (recv_mr_ && fn_dereg_mr_) { fn_dereg_mr_(recv_mr_); recv_mr_ = nullptr; }
+        if (cq_ && fn_destroy_cq_) { fn_destroy_cq_(cq_); cq_ = nullptr; }
+        if (pd_ && fn_dealloc_pd_) { fn_dealloc_pd_(pd_); pd_ = nullptr; }
+        if (ctx_ && fn_close_dev_) { fn_close_dev_(ctx_); ctx_ = nullptr; }
+        if (send_buf_) { cudaFreeHost(send_buf_); send_buf_ = nullptr; }
+        if (recv_buf_) { cudaFreeHost(recv_buf_); recv_buf_ = nullptr; }
+        if (dl_) { ::dlclose(dl_); dl_ = nullptr; }
+    }
+
+    bool init(int tp_rank, TpControlLink& ctrl) {
+        const char* env_en = std::getenv("WARPGRID_RDMA_DIRECT");
+        if (env_en && env_en[0] == '0') return false;
+
+        dl_ = ::dlopen("libibverbs.so.1", RTLD_NOW);
+        if (!dl_) return false;
+
+        auto fn_get_devs = reinterpret_cast<FnGetDevList>(::dlsym(dl_, "ibv_get_device_list"));
+        auto fn_free_devs = reinterpret_cast<FnFreeDevList>(::dlsym(dl_, "ibv_free_device_list"));
+        auto fn_dev_name = reinterpret_cast<FnGetDevName>(::dlsym(dl_, "ibv_get_device_name"));
+        auto fn_open = reinterpret_cast<FnOpenDev>(::dlsym(dl_, "ibv_open_device"));
+        fn_close_dev_ = reinterpret_cast<FnCloseDev>(::dlsym(dl_, "ibv_close_device"));
+        auto fn_alloc_pd = reinterpret_cast<FnAllocPd>(::dlsym(dl_, "ibv_alloc_pd"));
+        fn_dealloc_pd_ = reinterpret_cast<FnDeallocPd>(::dlsym(dl_, "ibv_dealloc_pd"));
+        auto fn_create_cq = reinterpret_cast<FnCreateCq>(::dlsym(dl_, "ibv_create_cq"));
+        fn_destroy_cq_ = reinterpret_cast<FnDestroyCq>(::dlsym(dl_, "ibv_destroy_cq"));
+        auto fn_create_qp = reinterpret_cast<FnCreateQp>(::dlsym(dl_, "ibv_create_qp"));
+        auto fn_modify_qp = reinterpret_cast<FnModifyQp>(::dlsym(dl_, "ibv_modify_qp"));
+        fn_destroy_qp_ = reinterpret_cast<FnDestroyQp>(::dlsym(dl_, "ibv_destroy_qp"));
+        auto fn_reg_mr = reinterpret_cast<FnRegMr>(::dlsym(dl_, "ibv_reg_mr"));
+        fn_dereg_mr_ = reinterpret_cast<FnDeregMr>(::dlsym(dl_, "ibv_dereg_mr"));
+        auto fn_query_gid = reinterpret_cast<FnQueryGid>(::dlsym(dl_, "ibv_query_gid"));
+        auto fn_query_port = reinterpret_cast<FnQueryPort>(::dlsym(dl_, "___ibv_query_port"));
+        if (!fn_query_port) fn_query_port = reinterpret_cast<FnQueryPort>(::dlsym(dl_, "ibv_query_port"));
+        if (!fn_get_devs || !fn_free_devs || !fn_dev_name || !fn_open || !fn_alloc_pd ||
+            !fn_create_cq || !fn_create_qp || !fn_modify_qp || !fn_reg_mr || !fn_query_gid) {
+            shutdown();
+            return false;
+        }
+
+        int n_devs = 0;
+        ibv_device** devs = fn_get_devs(&n_devs);
+        if (!devs || n_devs <= 0) {
+            if (devs) fn_free_devs(devs);
+            shutdown();
+            return false;
+        }
+        const char* want_hca = std::getenv("NCCL_IB_HCA");
+        ibv_device* picked = devs[0];
+        if (want_hca && want_hca[0]) {
+            for (int i = 0; i < n_devs; ++i) {
+                const char* nm = fn_dev_name(devs[i]);
+                if (nm && std::strcmp(nm, want_hca) == 0) { picked = devs[i]; break; }
+            }
+        }
+        const char* picked_name = fn_dev_name(picked);
+        ctx_ = fn_open(picked);
+        fn_free_devs(devs);
+        if (!ctx_) { shutdown(); return false; }
+
+        int gid_idx = 3;
+        if (const char* env_gid = std::getenv("NCCL_IB_GID_INDEX")) gid_idx = std::atoi(env_gid);
+
+        ibv_gid local_gid{};
+        if (fn_query_gid(ctx_, 1, gid_idx, &local_gid) != 0) { shutdown(); return false; }
+        ibv_port_attr pattr{};
+        ibv_mtu mtu = IBV_MTU_4096;
+        if (fn_query_port && fn_query_port(ctx_, 1, &pattr) == 0) {
+            mtu = pattr.active_mtu;
+        }
+
+        pd_ = fn_alloc_pd(ctx_);
+        cq_ = pd_ ? fn_create_cq(ctx_, 32, nullptr, nullptr, 0) : nullptr;
+        if (!pd_ || !cq_) { shutdown(); return false; }
+
+        if (cudaHostAlloc(&send_buf_, 2 * kSlotBytes, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostAlloc(&recv_buf_, 2 * kSlotBytes, cudaHostAllocMapped) != cudaSuccess) {
+            shutdown();
+            return false;
+        }
+        std::memset(send_buf_, 0, 2 * kSlotBytes);
+        std::memset(recv_buf_, 0, 2 * kSlotBytes);
+
+        int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+        send_mr_ = fn_reg_mr(pd_, send_buf_, 2 * kSlotBytes, access);
+        recv_mr_ = fn_reg_mr(pd_, recv_buf_, 2 * kSlotBytes, access);
+        if (!send_mr_ || !recv_mr_) { shutdown(); return false; }
+
+        ibv_qp_init_attr qinit{};
+        qinit.send_cq = cq_;
+        qinit.recv_cq = cq_;
+        qinit.qp_type = IBV_QPT_RC;
+        qinit.cap.max_send_wr = 16;
+        qinit.cap.max_recv_wr = 16;
+        qinit.cap.max_send_sge = 1;
+        qinit.cap.max_recv_sge = 1;
+        qinit.cap.max_inline_data = 256;
+        qp_ = fn_create_qp(pd_, &qinit);
+        if (!qp_) { shutdown(); return false; }
+
+        ibv_qp_attr attr{};
+        attr.qp_state = IBV_QPS_INIT;
+        attr.pkey_index = 0;
+        attr.port_num = 1;
+        attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+        if (fn_modify_qp(qp_, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0) {
+            shutdown();
+            return false;
+        }
+
+        for (int i = 0; i < 8; ++i) post_recv_one();
+
+        Endpoint local_ep{};
+        local_ep.recv_addr = reinterpret_cast<uint64_t>(recv_buf_);
+        local_ep.recv_rkey = recv_mr_->rkey;
+        local_ep.qpn = qp_->qp_num;
+        local_ep.lid = pattr.lid;
+        std::memcpy(local_ep.gid, local_gid.raw, 16);
+
+        Endpoint peer_ep{};
+        if (tp_rank == 0) {
+            ctrl.broadcast_bytes(&local_ep, sizeof(local_ep));
+            ctrl.recv_from_worker(0, &peer_ep, sizeof(peer_ep));
+        } else {
+            ctrl.recv_bytes(&peer_ep, sizeof(peer_ep));
+            ctrl.send_to_master(&local_ep, sizeof(local_ep));
+        }
+
+        std::memset(&attr, 0, sizeof(attr));
+        attr.qp_state = IBV_QPS_RTR;
+        attr.path_mtu = mtu;
+        attr.dest_qp_num = peer_ep.qpn;
+        attr.rq_psn = 0;
+        attr.max_dest_rd_atomic = 1;
+        attr.min_rnr_timer = 12;
+        attr.ah_attr.is_global = 1;
+        attr.ah_attr.port_num = 1;
+        attr.ah_attr.dlid = peer_ep.lid;
+        attr.ah_attr.grh.sgid_index = static_cast<uint8_t>(gid_idx);
+        attr.ah_attr.grh.hop_limit = 64;
+        std::memcpy(attr.ah_attr.grh.dgid.raw, peer_ep.gid, 16);
+        int rtr_mask = IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
+                       IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER;
+        if (fn_modify_qp(qp_, &attr, rtr_mask) != 0) { shutdown(); return false; }
+
+        std::memset(&attr, 0, sizeof(attr));
+        attr.qp_state = IBV_QPS_RTS;
+        attr.timeout = 14;
+        attr.retry_cnt = 7;
+        attr.rnr_retry = 7;
+        attr.sq_psn = 0;
+        attr.max_rd_atomic = 1;
+        int rts_mask = IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
+                       IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC;
+        if (fn_modify_qp(qp_, &attr, rts_mask) != 0) { shutdown(); return false; }
+
+        peer_recv_addr_ = peer_ep.recv_addr;
+        peer_recv_rkey_ = peer_ep.recv_rkey;
+        ready_ = true;
+        fprintf(stderr, "[warpgrid-tp] Direct RoCE RDMA AllReduce active on %s (gid=%d, rank=%d)\n",
+                picked_name ? picked_name : "ib0", gid_idx, tp_rank);
+        return true;
+    }
+
+    void allreduce_bf16_sum(void* buf, size_t count, cudaStream_t stream) {
+        size_t bytes = count * 2;
+        size_t slot = static_cast<size_t>(seq_ & 1u);
+        uint32_t tag = ++seq_;
+        uint8_t* sptr = send_buf_ + slot * kSlotBytes;
+        uint8_t* rptr = recv_buf_ + slot * kSlotBytes;
+
+        cudaMemcpyAsync(sptr, buf, bytes, cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+
+        ibv_sge sge{};
+        sge.addr = reinterpret_cast<uint64_t>(sptr);
+        sge.length = static_cast<uint32_t>(bytes);
+        sge.lkey = send_mr_->lkey;
+
+        ibv_send_wr wr{};
+        wr.wr_id = 0x1000;
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+        wr.send_flags = IBV_SEND_SIGNALED;
+        wr.imm_data = htonl(tag);
+        wr.wr.rdma.remote_addr = peer_recv_addr_ + slot * kSlotBytes;
+        wr.wr.rdma.rkey = peer_recv_rkey_;
+        ibv_send_wr* bad = nullptr;
+        if (ibv_post_send(qp_, &wr, &bad) != 0) {
+            throw std::runtime_error("Direct RDMA ibv_post_send failed");
+        }
+
+        bool got_send = false, got_recv = false;
+        ibv_wc wcs[4];
+        while (!got_send || !got_recv) {
+            int n = ibv_poll_cq(cq_, 4, wcs);
+            if (n < 0) throw std::runtime_error("Direct RDMA ibv_poll_cq failed");
+            for (int i = 0; i < n; ++i) {
+                if (wcs[i].status != IBV_WC_SUCCESS) {
+                    throw std::runtime_error("Direct RDMA WC error: " + std::to_string(wcs[i].status));
+                }
+                if (wcs[i].opcode == IBV_WC_RDMA_WRITE) {
+                    got_send = true;
+                } else if (wcs[i].opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
+                    got_recv = true;
+                    post_recv_one();
+                }
+            }
+        }
+
+        uint16_t* s16 = reinterpret_cast<uint16_t*>(sptr);
+        const uint16_t* r16 = reinterpret_cast<const uint16_t*>(rptr);
+        for (size_t i = 0; i < count; ++i) {
+            s16[i] = f32_to_bf16_rne(bf16_to_f32(s16[i]) + bf16_to_f32(r16[i]));
+        }
+        cudaMemcpyAsync(buf, sptr, bytes, cudaMemcpyHostToDevice, stream);
+    }
+};
+#endif
+
 #ifndef WARPGRID_METAL
 class TpNcclComm {
     struct UniqueId { char internal[128]; };
@@ -285,6 +596,9 @@ class TpNcclComm {
     FnCommDestroy fn_destroy_ = nullptr;
     FnAllReduce fn_allreduce_ = nullptr;
     FnGetErrorString fn_err_str_ = nullptr;
+#ifdef WARPGRID_HAS_IBVERBS
+    mutable TpRdmaDirect rdma_;
+#endif
 
     void check(Result r, const char* what) const {
         if (r != 0) {
@@ -301,6 +615,9 @@ public:
     ~TpNcclComm() { shutdown(); }
 
     void shutdown() {
+#ifdef WARPGRID_HAS_IBVERBS
+        rdma_.shutdown();
+#endif
         if (comm_ && fn_destroy_) {
             fn_destroy_(comm_);
             comm_ = nullptr;
@@ -356,12 +673,31 @@ public:
             ctrl.recv_bytes(uid.internal, sizeof(uid.internal));
         }
 
+        ::setenv("NCCL_MAX_NCHANNELS", "4", 0);
         check(fn_init_rank_(&comm_, tp_size, uid, tp_rank), "ncclCommInitRank");
+        void* d_warm = nullptr;
+        if (cudaMalloc(&d_warm, 64) == cudaSuccess && d_warm) {
+            cudaMemset(d_warm, 0, 64);
+            allreduce_bf16_sum(d_warm, 16, nullptr);
+            cudaDeviceSynchronize();
+            cudaFree(d_warm);
+        }
         fprintf(stderr, "[warpgrid-tp] NCCL communicator initialized (rank %d / %d)\n", tp_rank, tp_size);
+#ifdef WARPGRID_HAS_IBVERBS
+        if (tp_size == 2) {
+            rdma_.init(tp_rank, ctrl);
+        }
+#endif
     }
 
     void allreduce_bf16_sum(void* buf, size_t count, cudaStream_t stream) const {
         if (tp_size <= 1 || !comm_) return;
+#ifdef WARPGRID_HAS_IBVERBS
+        if (rdma_.active() && count * 2 <= TpRdmaDirect::max_bytes()) {
+            rdma_.allreduce_bf16_sum(buf, count, stream);
+            return;
+        }
+#endif
         check(fn_allreduce_(buf, buf, count, kNcclBfloat16, kNcclSum, comm_, stream), "ncclAllReduce");
     }
 };
