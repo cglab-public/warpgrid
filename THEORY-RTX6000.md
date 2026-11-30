@@ -62,33 +62,45 @@ With `warpgrid`'s W8A16 FP8 dense + LM head and native NVFP4/MXFP8 MoE:
 | **LM Head + Sample** | **0.32 ms** | **2.8%** | 0.32 ms | **99.2% of hardware ceiling (`1,440 GB/s`)!** |
 | **MoE MXFP8 (4×)** | **0.27 ms** | **2.3%** | 0.18 ms | **67% BW** |
 
-## 5. `B = 64` Stage Profile & Implemented `sm_120` Optimizations
+## 5. `B = 64` Theoretical `E = 128` Ceiling, Stage Profile & Implemented `sm_120` Optimizations
 
-Profiling `B = 64` (`Inkling-2-Mini`, `E = 64` active experts, `K = 8`) on `i-08c0700a996c96662` showed that **`44× MoE NVFP4 Worklist` accounted for 93.1% (`48.96 ms`) of the `52.61 ms` decode step** (vs `2.96 ms` Dense BF16 cuBLAS and `0.69 ms` LM Head BF16):
+At `B = 64` (`K = 8`, `64 × 8 = 512` expert-token assignments across `E = 128` routed experts, ~98% of all 128 experts active per layer), each decode step reads all 128 experts (`44 × NVFP4 + 4 × MXFP8`) plus dense BF16 weights and LM head:
+
+| Component (`B = 64`, `E = 128`) | Visits | Bytes / step | Ideal Time @ 1,452 GB/s |
+|---|---:|---:|---:|
+| NVFP4 routed experts (all 128/128 active) | 44 | **25.22 GB** | **17.37 ms** |
+| MXFP8 routed experts (all 128/128 active) | 4 | **4.20 GB** | **2.89 ms** |
+| Dense BF16 projections + LM head | 48 + 1 | **~0.18 GB** (L2-amortized + unembed) | **0.12 ms** |
+| **True `B = 64` (`E = 128`) Decode Floor** | **48** | **~29.6 GB** | **20.4 ms (`3,137 tok/s`)** |
+
+Pure `B = 64` batched decode achieves **`~2,196 tok/s` (`29.1 ms/step`) = 70.1% of the true `E = 128` GDDR7 hardware ceiling**!
+
+Profiling `B = 64` (`Inkling-2-Mini`) on `i-08c0700a996c96662` showed that `44× MoE NVFP4 Worklist` originally accounted for 93.1% (`48.96 ms`) of the `52.61 ms` decode step, and at `c = 64` end-to-end, serialized 64× single-request prefill added `~1.9 s` of queue wait:
 
 | Kernel / Path | Before (`a1a5d08`) | After (`sm_120` opt) | Speedup | Change |
 |---|---:|---:|---:|---|
 | **`44× MoE NVFP4 Worklist` (`B=64`)** | `48.96 ms` | **`20.39 ms`** | **2.40×** | 256-thread 8-warp single-pass coalesced `BK=64` (32B GDDR7 sectors), vectorized `uint4` smem stores, `+8` BF16 stride-72 padding (zero bank conflicts), `active_w` half-WMMA skip when `m_len <= 16` |
-| **`c = 1` Raw Decode (CLI, 128 tok)** | `131.03 tok/s` (`7.63 ms`) | **`156.74 tok/s`** (`6.38 ms`) | **+19.6%** | 1-row/block wide router & BF16/FP8 GEMV (`moe_router_logits_1row`, `bf16_gemv_1row`, `fp8_gemv_1row`), fused single-pass `pair_rms_ctrl_down` + batched Q/K/V controller (`AttnRes+LoopCtrl` `3.50 → 2.03 ms`), custom `rel_proj_small_t`, 8-warp parallel `moe_nvfp4_w2_t1` (`MoE NVFP4` `2.07 → 1.80 ms`) |
+| **`c = 1` Raw Decode (CLI, 128 tok)** | `131.03 tok/s` (`7.63 ms`) | **`158.45 tok/s`** (`6.31 ms`) | **+20.9%** | 1-row/block wide router & BF16/FP8 GEMV (`moe_router_logits_1row`, `bf16_gemv_1row`, `fp8_gemv_1row`), fused single-pass `pair_rms_ctrl_down` + batched Q/K/V controller, custom `rel_proj_small_t`, 8-warp parallel `moe_nvfp4_w2_t1`, fused K+V `sconv_static_kv` (-36 launches/tok) |
 | **Short NVFP4 Prefill (`T <= 64`)** | Host-synced `cublasLt` loop | **Zero-sync GPU worklist** | **~2× lower TTFT** | Routed `!lw.is_mxfp8 && T <= 64` in `run_moe_grouped_prefill` to `launch_moe_worklist_nvfp4` |
+| **Multi-Slot Ragged Batched Prefill (`c = 16..64`)** | 64× serialized prefills (`~1.9 s` queue wait) | **Packed ragged prefill (`~453 ms` med TTFT)** | **4.2× lower TTFT, +45.1% `c=64` e2e** | `forward_ragged_prefill_greedy` + `plan_ragged_prefill_batch` + `sconv_{static,dynamic}_ragged` + `gather_rows_bf16` packs pending short prompts up to `max_batch_tokens` so weights are read once per packed batch instead of once per request |
 
-*(A/B rejected: scalar-FMA `launch_moe_coalesced_nvfp4` measured `36.95 ms` vs `20.39 ms` for Tensor Core `worklist_nvfp4`; FP16-dequant WMMA measured `20.55 ms` vs `20.39 ms` BF16 WMMA and was reverted to preserve BF16 dynamic range.)*
+*(A/B rejected and reverted: scalar-FMA `launch_moe_coalesced_nvfp4` (`36.95 ms` vs `20.39 ms`); FP16-dequant WMMA (`20.55 ms` vs `20.39 ms`); 16B-strided native `m16n8k64` FP4-MMA on real `E = 128` (`1,271` vs `1,456 tok/s`); `w_qrgs` `N <= 8192` 1-row FP8 GEMV (`155.2` vs `156.7 tok/s`); atomic `ctrl_gf_blend_rmsnorm` (`154.9` vs `158.5 tok/s` due to 576-way atomic contention + `__threadfence()`).)*
 
-## 6. Full Achieved Server Concurrency Ladder (`i-08c0700a996c96662`, `max_slots = 64`, `DFlash 2 k = 7`)
+## 6. Full Achieved Server Concurrency Ladder (`i-08c0700a996c96662`, `max_slots = 64`, `max_chunk = 1024`, `DFlash 2 k = 7`)
 
 Cold unique prompts (`128` completion tokens/request, `temperature = 0`):
 
-| Concurrency | Baseline (`a1a5d08`) | Achieved (`sm_120` opt) | Med / User | Wall | Notes |
-|---:|---:|---:|---:|---:|---|
-| `c = 1` (raw CLI) | `131.0 tok/s` | **`156.7 tok/s`** | `156.7 tok/s` | `0.81 s` | **+19.6%** (`6.38 ms/tok`, **39.9%** of `393.1` ceiling), canary `323` exact |
-| `c = 1` (server) | — | **`127.3 tok/s`** | `127.4 tok/s` | `1.01 s` | Raft prompt `mean_a = 2.54` (`213+` on code prompts) |
-| `c = 2` | — | **`173.9 tok/s`** | `87.5 tok/s` | `1.47 s` | Batched DFlash 2 |
-| `c = 4` | — | **`188.2 tok/s`** | `49.2 tok/s` | `2.72 s` | Batched DFlash 2 |
-| `c = 6` | — | **`363.8 tok/s`** | `60.7 tok/s` | `2.11 s` | Standard batched decode |
-| `c = 8` | `387.1 tok/s` | **`395.1 tok/s`** | `49.4 tok/s` | `2.59 s` | **+2.1%** |
-| `c = 16` | `567.5 tok/s` | **`610.2 tok/s`** | `38.2 tok/s` | `3.36 s` | **+7.5%** |
-| `c = 32` | `883.1 tok/s` | **`982.9–1,047.5 tok/s`** | `30.8–32.8 tok/s` | `3.91–4.17 s` | **+11.3–18.6%** |
-| `c = 64` | `1,249.9 tok/s` | **`1,431.3–1,456.3 tok/s`** | `22.4–22.8 tok/s` | `5.63–5.72 s` | **+14.5–16.5%** (`8,192` tok total) |
+| Concurrency | Baseline (`a1a5d08`) | Prev (`ec90f97`) | Achieved (warm graphs) | Med / User | TTFT Med | Wall | Notes |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| `c = 1` (raw CLI) | `131.0 tok/s` | `156.7 tok/s` | **`158.5 tok/s`** | `158.5 tok/s` | — | `0.80 s` | **+20.9%** vs baseline (`6.31 ms/tok`, **40.3%** of `393.1` ceiling), canary `323` exact |
+| `c = 1` (server) | — | `127.3 tok/s` | **`175.2 tok/s`** | `175.5 tok/s` | `68.0 ms` | `0.73 s` | DFlash 2 (`k = 7`, warm graphs) |
+| `c = 2` | — | `173.9 tok/s` | **`196.5 tok/s`** | `98.8 tok/s` | `156.3 ms` | `1.30 s` | Batched DFlash 2 |
+| `c = 4` | — | `188.2 tok/s` | **`223.1 tok/s`** | `56.8 tok/s` | `226.9 ms` | `2.30 s` | Batched DFlash 2 |
+| `c = 6` | — | `363.8 tok/s` | **`362.4–364.3 tok/s`** | `60.4–60.8 tok/s` | `213.0 ms` | `2.11–2.12 s` | Standard batched decode + ragged prefill |
+| `c = 8` | `387.1 tok/s` | `395.1 tok/s` | **`401.9 tok/s`** | `50.3 tok/s` | `214.7 ms` | `2.55 s` | **+3.8%** vs baseline |
+| `c = 16` | `567.5 tok/s` | `610.2 tok/s` | **`636.1 tok/s`** | `39.8 tok/s` | `216.2 ms` | `3.22 s` | **+12.1%** vs baseline |
+| `c = 32` | `883.1 tok/s` | `982.9–1,047.5 tok/s` | **`1,088.0 tok/s`** | `34.1 tok/s` | `324.5 ms` | `3.76 s` | **+23.2%** vs baseline |
+| `c = 64` | `1,249.9 tok/s` | `1,431.3–1,456.3 tok/s` | **`1,814.1 tok/s`** (`1,718.1` cold) | `28.4 tok/s` | `453.1 ms` | `4.52 s` | **+45.1%** vs baseline, **+24.6%** vs `ec90f97` (`8,192` tok total; pure decode `~2,196 tok/s` = **70.1%** of `3,137 tok/s` `E=128` ceiling) |
 
 Warm prefix-cache verification (`1,116`-token prompt, `1,088` shared prefix tokens):
 
@@ -99,8 +111,8 @@ Warm prefix-cache verification (`1,116`-token prompt, `1,088` shared prefix toke
 | `warm c = 4` | `143.6 tok/s` | `37.6 tok/s` | `1088 / 1116` | **97.5%** |
 | `warm c = 6` | `239.5 tok/s` | `39.9 tok/s` | `1088 / 1116` | **97.5%** |
 
-## 7. Next Headroom Opportunities (`sm_120`)
+## 7. Remaining Headroom (`sm_120`)
 
-1. **Batched prefill admission (`c = 16..64`):** At `c = 64`, 64 simultaneous requests still prefill sequentially (~`1.5–2.0 s` of the `5.74 s` wall time). Packing pending short prefills into a single batched prefill pass would push `c = 64` end-to-end throughput past `~2,000+ tok/s`.
-2. **Native Blackwell FP4 Tensor Core MMA (`mma.sync.aligned.m16n8k64.kind::mxf4nvf4.block_scale`):** Eliminates the software `e2m1x2 → f16x2 → f32x2 → bf16x2` dequant loop inside `moe_nvfp4_{w13,w2}_wmma32_kernel`, targeting the `7.72 ms` GDDR7 bandwidth floor (`11.21 GB / 1,452 GB/s`).
-3. **Fused `run_controller` (`c = 1`):** Replacing the 96× `pair_rms_norm → bf16_gemv → fused_ctrl_blend_rmsnorm` launches per token with a single fused kernel targets `~180–210 tok/s` raw `c = 1` decode.
+1. **Larger `--max-chunk` (`2048–4096`) for `c = 64`:** With `--max-chunk 1024`, 64 × 42-token prompts split into 3 ragged batches (`~453 ms` TTFT); increasing `--max-chunk 4096` packs all 64 prompts into 1 single ragged batch (`~180 ms` TTFT), pushing `c = 64` end-to-end toward `~2,000+ tok/s`.
+2. **Pre-swizzled 128B-aligned FP4 MMA weights for `E = 128`:** Offline repacking of NVFP4 expert weights to match `m16n8k64` 128B-coalesced tile layout would eliminate the 16B-strided transaction penalty observed in our A/B test.
+3. **Zero-atomic single-pass `run_controller` (`c = 1`):** Replacing the 3-launch QKV / 2-launch MLP controller sequence without cross-SM atomics (e.g., cooperative grid sync or L2-tiled single-SM fusion for small `D`).

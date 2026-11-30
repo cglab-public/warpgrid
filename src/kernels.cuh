@@ -112,6 +112,12 @@ void launch_sconv_static(
     int T, int C, cudaStream_t stream,
     __nv_bfloat16* snap = nullptr);
 
+void launch_sconv_static_kv(
+    const __nv_bfloat16* xk, const __nv_bfloat16* wk, __nv_bfloat16* sk, __nv_bfloat16* ok,
+    const __nv_bfloat16* xv, const __nv_bfloat16* wv, __nv_bfloat16* sv, __nv_bfloat16* ov,
+    int T, int C, cudaStream_t stream,
+    __nv_bfloat16* snap_k = nullptr, __nv_bfloat16* snap_v = nullptr);
+
 // Dynamic causal depthwise short conv (k=4) for global K/V, updates state[3, C].
 void launch_sconv_dynamic(
     const __nv_bfloat16* x,
@@ -348,6 +354,36 @@ void launch_sconv_static_batched(
     const int32_t* d_slot_ids,       // [B]
     __nv_bfloat16* out,              // [B, C]
     int B, int C, cudaStream_t stream);
+
+void launch_sconv_static_kv_batched(
+    const __nv_bfloat16* xk, const __nv_bfloat16* wk, __nv_bfloat16* sk_pool, __nv_bfloat16* ok,
+    const __nv_bfloat16* xv, const __nv_bfloat16* wv, __nv_bfloat16* sv_pool, __nv_bfloat16* ov,
+    const int32_t* d_slot_ids, int B, int C, cudaStream_t stream);
+
+void launch_sconv_static_ragged(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* weight,
+    __nv_bfloat16* state_pool,
+    const int32_t* d_slot_ids,
+    const int32_t* d_offsets,
+    __nv_bfloat16* out,
+    int B, int C, cudaStream_t stream);
+
+void launch_sconv_dynamic_ragged(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* static_w,
+    const __nv_bfloat16* dyn_w,
+    __nv_bfloat16* state_pool,
+    const int32_t* d_slot_ids,
+    const int32_t* d_offsets,
+    __nv_bfloat16* out,
+    int B, int num_kv_heads, int head_dim, cudaStream_t stream);
+
+void launch_gather_rows_bf16(
+    const __nv_bfloat16* src,
+    const int32_t* d_indices,
+    __nv_bfloat16* dst,
+    int B, int D, cudaStream_t stream);
 
 void launch_sconv_dynamic_batched(
     const __nv_bfloat16* x,          // [B, C]

@@ -1261,6 +1261,36 @@ static void test_slot_live_stream_telemetry_and_utf8_tail() {
     EXPECT_TRUE(!parsed3["slots"].arr[0]["active"].as_bool());
 }
 
+static void test_ragged_prefill_batch_planner() {
+    std::vector<ink::RaggedPrefillCandidate> cands = {
+        {0, 32, false, false, true},
+        {1, 48, false, false, true},
+        {2, 64, true, false, true},
+        {3, 40, false, true, true},
+        {4, 100, false, false, false},
+        {5, 200, false, false, true},
+        {6, 50, false, false, true},
+    };
+    auto plan = ink::plan_ragged_prefill_batch(cands, 128, 128, 64);
+    EXPECT_EQ(plan.size(), (size_t)2);
+    EXPECT_EQ(plan[0], (size_t)0);
+    EXPECT_EQ(plan[1], (size_t)1);
+
+    auto plan2 = ink::plan_ragged_prefill_batch(cands, 256, 128, 64);
+    EXPECT_EQ(plan2.size(), (size_t)3);
+    EXPECT_EQ(plan2[0], (size_t)0);
+    EXPECT_EQ(plan2[1], (size_t)1);
+    EXPECT_EQ(plan2[2], (size_t)6);
+
+    auto single = ink::plan_ragged_prefill_batch(cands, 40, 128, 64);
+    EXPECT_EQ(single.size(), (size_t)0);
+
+    auto capped = ink::plan_ragged_prefill_batch(cands, 512, 512, 2);
+    EXPECT_EQ(capped.size(), (size_t)2);
+    EXPECT_EQ(capped[0], (size_t)0);
+    EXPECT_EQ(capped[1], (size_t)1);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -1286,6 +1316,7 @@ int main() {
     run_test("test_dflash2_speculative_temperature_gate", test_dflash2_speculative_temperature_gate);
     run_test("test_speculative_rejection_sampling_exact_distribution", test_speculative_rejection_sampling_exact_distribution);
     run_test("test_slot_live_stream_telemetry_and_utf8_tail", test_slot_live_stream_telemetry_and_utf8_tail);
+    run_test("test_ragged_prefill_batch_planner", test_ragged_prefill_batch_planner);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
