@@ -803,15 +803,21 @@ void Inkling2Model::run_controller(
 {
     int D = cfg.hidden_size;
     int r = cfg.loop_gate_rank;
-    launch_pair_rms_norm(dest, msg, d_pair, T, D, 1e-6f, stream);
-    linear_bf16(d_pair, lw.ctrl_down[s], d_ctrl_h, T, r, 2 * D);
-    if (T > 8) {
-        linear_bf16_to_fp32(d_ctrl_h, lw.ctrl_gain[s], d_ctrl_gain, T, D, r);
-        linear_bf16_to_fp32(d_ctrl_h, lw.ctrl_forget[s], d_ctrl_forget, T, D, r);
-        launch_ctrl_blend_rmsnorm(d_ctrl_gain, d_ctrl_forget, dest, msg, norm_w, out, T, D, cfg.rms_norm_eps, stream);
-    } else {
+    if (T <= 8 && (D & 3) == 0) {
+        launch_pair_rms_ctrl_down(dest, msg, lw.ctrl_down[s], d_ctrl_h, T, D, r, 1e-6f, stream);
         launch_fused_ctrl_blend_rmsnorm(d_ctrl_h, lw.ctrl_gain[s], lw.ctrl_forget[s],
                                         dest, msg, norm_w, out, T, D, r, cfg.rms_norm_eps, stream, d_ctrl_gain);
+    } else {
+        launch_pair_rms_norm(dest, msg, d_pair, T, D, 1e-6f, stream);
+        linear_bf16(d_pair, lw.ctrl_down[s], d_ctrl_h, T, r, 2 * D);
+        if (T > 8) {
+            linear_bf16_to_fp32(d_ctrl_h, lw.ctrl_gain[s], d_ctrl_gain, T, D, r);
+            linear_bf16_to_fp32(d_ctrl_h, lw.ctrl_forget[s], d_ctrl_forget, T, D, r);
+            launch_ctrl_blend_rmsnorm(d_ctrl_gain, d_ctrl_forget, dest, msg, norm_w, out, T, D, cfg.rms_norm_eps, stream);
+        } else {
+            launch_fused_ctrl_blend_rmsnorm(d_ctrl_h, lw.ctrl_gain[s], lw.ctrl_forget[s],
+                                            dest, msg, norm_w, out, T, D, r, cfg.rms_norm_eps, stream, d_ctrl_gain);
+        }
     }
 }
 
@@ -1198,9 +1204,20 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
             const __nv_bfloat16* nw_k = lw.is_local ? lw.attn_norm : (lw.attn_norm + D);
             const __nv_bfloat16* nw_v = lw.is_local ? lw.attn_norm : (lw.attn_norm + 2 * D);
 
-            run_controller(lw, 0, dest_q, d_messages + (int64_t)0 * T * D, nw_q, d_attn_in + (int64_t)0 * T * D, T);
-            run_controller(lw, 1, dest_k, d_messages + (int64_t)1 * T * D, nw_k, d_attn_in + (int64_t)1 * T * D, T);
-            run_controller(lw, 2, dest_v, d_messages + (int64_t)2 * T * D, nw_v, d_attn_in + (int64_t)2 * T * D, T);
+            if (T <= 8 && cfg.loop_gate_rank == 64 && (D & 3) == 0) {
+                launch_controller_qkv_small_t(
+                    dest_q, dest_k, dest_v, d_messages,
+                    lw.ctrl_down[0], lw.ctrl_down[1], lw.ctrl_down[2],
+                    lw.ctrl_gain[0], lw.ctrl_gain[1], lw.ctrl_gain[2],
+                    lw.ctrl_forget[0], lw.ctrl_forget[1], lw.ctrl_forget[2],
+                    nw_q, nw_k, nw_v,
+                    d_ctrl_h, d_ctrl_gain, d_attn_in,
+                    T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
+            } else {
+                run_controller(lw, 0, dest_q, d_messages + (int64_t)0 * T * D, nw_q, d_attn_in + (int64_t)0 * T * D, T);
+                run_controller(lw, 1, dest_k, d_messages + (int64_t)1 * T * D, nw_k, d_attn_in + (int64_t)1 * T * D, T);
+                run_controller(lw, 2, dest_v, d_messages + (int64_t)2 * T * D, nw_v, d_attn_in + (int64_t)2 * T * D, T);
+            }
             q_in = d_attn_in + (int64_t)0 * T * D;
             k_in = d_attn_in + (int64_t)1 * T * D;
             v_in = d_attn_in + (int64_t)2 * T * D;
@@ -1288,7 +1305,9 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
             slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt);
 
         // 5. Relative position bias: rel_logits[T*24, 1024] = R[T*24, 16] @ rel_proj[16, 1024]
-        {
+        if (T * cfg.num_attention_heads <= 256 && cfg.d_rel <= 32) {
+            launch_rel_proj_small_t(d_R, lw.rel_proj, d_rel_logits, T * cfg.num_attention_heads, cfg.d_rel, cfg.rel_extent, stream);
+        } else {
             float alpha = 1.0f, beta = 0.0f;
             CHECK_CUBLAS(cublasGemmEx(
                 cublas, CUBLAS_OP_N, CUBLAS_OP_N,
@@ -1617,7 +1636,9 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
             vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
             d_block_tables, max_blocks_per_seq);
 
-        {
+        if (B * cfg.num_attention_heads <= 256 && cfg.d_rel <= 32) {
+            launch_rel_proj_small_t(d_R, lw.rel_proj, d_rel_logits, B * cfg.num_attention_heads, cfg.d_rel, cfg.rel_extent, stream);
+        } else {
             float alpha = 1.0f, beta = 0.0f;
             CHECK_CUBLAS(cublasGemmEx(
                 cublas, CUBLAS_OP_N, CUBLAS_OP_N,
@@ -1878,9 +1899,20 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
             const __nv_bfloat16* nw_q = lw.attn_norm;
             const __nv_bfloat16* nw_k = lw.is_local ? lw.attn_norm : (lw.attn_norm + D);
             const __nv_bfloat16* nw_v = lw.is_local ? lw.attn_norm : (lw.attn_norm + 2 * D);
-            run_controller(lw, 0, dest_q, d_messages + (int64_t)0 * T * D, nw_q, d_attn_in + (int64_t)0 * T * D, T);
-            run_controller(lw, 1, dest_k, d_messages + (int64_t)1 * T * D, nw_k, d_attn_in + (int64_t)1 * T * D, T);
-            run_controller(lw, 2, dest_v, d_messages + (int64_t)2 * T * D, nw_v, d_attn_in + (int64_t)2 * T * D, T);
+            if (T <= 8 && cfg.loop_gate_rank == 64 && (D & 3) == 0) {
+                launch_controller_qkv_small_t(
+                    dest_q, dest_k, dest_v, d_messages,
+                    lw.ctrl_down[0], lw.ctrl_down[1], lw.ctrl_down[2],
+                    lw.ctrl_gain[0], lw.ctrl_gain[1], lw.ctrl_gain[2],
+                    lw.ctrl_forget[0], lw.ctrl_forget[1], lw.ctrl_forget[2],
+                    nw_q, nw_k, nw_v,
+                    d_ctrl_h, d_ctrl_gain, d_attn_in,
+                    T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
+            } else {
+                run_controller(lw, 0, dest_q, d_messages + (int64_t)0 * T * D, nw_q, d_attn_in + (int64_t)0 * T * D, T);
+                run_controller(lw, 1, dest_k, d_messages + (int64_t)1 * T * D, nw_k, d_attn_in + (int64_t)1 * T * D, T);
+                run_controller(lw, 2, dest_v, d_messages + (int64_t)2 * T * D, nw_v, d_attn_in + (int64_t)2 * T * D, T);
+            }
             q_in = d_attn_in; k_in = d_attn_in + (int64_t)T * D; v_in = d_attn_in + (int64_t)2 * T * D;
         } else if (i == 0) {
             launch_rmsnorm(partial, lw.attn_norm, d_attn_in, T, D, cfg.rms_norm_eps, stream);
@@ -1940,7 +1972,9 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
             vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
             d_block_tables, max_blocks_per_seq);
 
-        {
+        if (T * cfg.num_attention_heads <= 256 && cfg.d_rel <= 32) {
+            launch_rel_proj_small_t(d_R, lw.rel_proj, d_rel_logits, T * cfg.num_attention_heads, cfg.d_rel, cfg.rel_extent, stream);
+        } else {
             float alpha = 1.0f, beta = 0.0f;
             CHECK_CUBLAS(cublasGemmEx(
                 cublas, CUBLAS_OP_N, CUBLAS_OP_N,
