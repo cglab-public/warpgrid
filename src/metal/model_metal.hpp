@@ -63,7 +63,9 @@ public:
     void forward_ragged_prefill_greedy(
         const int32_t* h_tokens, const int32_t* h_tok_slots, const int32_t* h_tok_pos,
         const int32_t* h_slots, const int32_t* h_offsets,
-        int B, int total_T, int32_t* h_out_tokens);
+        int B, int total_T, int32_t* h_out_tokens,
+        const float* = nullptr, const float* = nullptr,
+        const int* = nullptr, std::mt19937* const* = nullptr);
 
     void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens);
 
@@ -72,7 +74,9 @@ public:
     SpecVerifyResult forward_verify_sampled(
         const int32_t* h_tokens, int T, int start_pos,
         float temp, float top_p, std::mt19937& rng,
-        const ThinkingBudgetTracker* think_tracker = nullptr);
+        const ThinkingBudgetTracker* think_tracker = nullptr,
+        int top_k = 0,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr);
 
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
@@ -88,15 +92,29 @@ public:
         const float* temps, const float* top_ps,
         std::mt19937* const* rngs,
         const ThinkingBudgetTracker* const* think_trackers,
-        SpecVerifyResult* h_out_results);
+        SpecVerifyResult* h_out_results,
+        const int* top_ks = nullptr,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists = nullptr);
 
     void rollback_conv_states(int accepted_len, int slot_id = 0);
 
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
+    void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
+                                     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) {
+        for (int b = 0; b < B; ++b) commit_dspark_context(counts[b], start_pos[b], slot_ids[b], aux_tok_offsets[b]);
+    }
 
     int max_dspark_slots() const;
 
-    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
+                      const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
+
+    void draft_tokens_batch(
+        const int32_t* h_anchor_toks, const int32_t* h_anchor_pos,
+        const int32_t* h_slot_ids, int B, int num_draft,
+        int32_t* h_out_drafts,
+        const DFlash2SelectParams* h_sel_params = nullptr,
+        DraftTokenDist* h_out_q = nullptr);
 
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0);
 

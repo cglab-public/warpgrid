@@ -11658,8 +11658,8 @@ void launch_attention_batch_verify(
     float* split_scratch,
     const int32_t* block_tables, int max_blocks_per_seq)
 {
-    if (head_dim == 128 && n_heads == n_kv_heads * 3 && B * L <= 16 && L <= 8 && split_scratch != nullptr) {
-        int num_splits = is_local ? 4 : max(2, min(12, 48 / (n_kv_heads * B)));
+    if (head_dim == 128 && n_heads == n_kv_heads * 3 && B * L <= 64 && L <= 8 && split_scratch != nullptr) {
+        int num_splits = is_local ? 4 : max(2, min(12, 48 / max(1, n_kv_heads * B)));
         attn_batch_verify_gqa3_split_kernel<<<dim3(n_kv_heads * B, num_splits), L * 32, 0, stream>>>(
             Q, k_cache_pool, v_cache_pool, k_cache_fp8_pool, v_cache_fp8_pool, k_scale_fp8_pool, v_scale_fp8_pool,
             rel_logits, split_scratch, d_slot_ids, d_positions,
@@ -11859,6 +11859,7 @@ __global__ void sampled_verify_extract_kernel(
     const float* row = logits + (int64_t)m * vocab_local;
     const float inv_temp = args.inv_temps[gm];
     const float top_p = args.top_ps[gm];
+    const int32_t top_k = args.top_ks[gm];
     const int32_t bias_tok = args.bias_toks[gm];
     const float bias_val = args.bias_vals[gm];
     const int local_bias_idx =
@@ -11929,7 +11930,8 @@ __global__ void sampled_verify_extract_kernel(
         return;
     }
 
-    float tau = (top_p >= 1.0f) ? ((vocab_full > 1024) ? 1e-9f : 0.0f) : 1e-5f;
+    const bool has_filter = (top_p < 1.0f) || (top_k > 0);
+    float tau = (top_k > 0) ? 1e-8f : ((top_p < 1.0f) ? 1e-5f : ((vocab_full > 1024) ? 1e-9f : 0.0f));
     double thread_sum = 0.0;
     for (int i = threadIdx.x; i < vocab_local; i += blockDim.x) {
         float v = (softcap > 0.0f) ? (tanhf(row[i] * inv_cap) * softcap) : row[i];
@@ -11964,9 +11966,10 @@ __global__ void sampled_verify_extract_kernel(
     const double local_sum = sm_sum[0];
     int total_cands = sm_count;
 
-    if (total_cands > kSampledVerifyMaxCand && top_p < 1.0f) {
-        const float retry_taus[3] = {1e-3f, 1e-2f, 5e-2f};
-        for (int r = 0; r < 3 && total_cands > kSampledVerifyMaxCand; ++r) {
+    if (total_cands > kSampledVerifyMaxCand && has_filter) {
+        const float retry_taus[6] = {1e-5f, 1e-3f, 1e-2f, 5e-2f, 0.2f, 0.5f};
+        for (int r = 0; r < 6 && total_cands > kSampledVerifyMaxCand; ++r) {
+            if (retry_taus[r] <= tau) continue;
             tau = retry_taus[r];
             __syncthreads();
             if (threadIdx.x == 0) sm_count = 0;

@@ -440,10 +440,7 @@ inline int select_batch_verify_k(bool is_dflash2, int batch_size, int max_draft_
     if (max_k_by_buf <= 0) return 0;
     int cap = 3;
     if (is_dflash2) {
-        if (batch_size <= 1) cap = max_draft_k;
-        else if (batch_size == 2) cap = 3;
-        else if (batch_size == 3) cap = 3;
-        else cap = 2;
+        cap = max_draft_k;
     }
     return std::min(std::min(cap, max_k_by_buf), std::min(max_draft_k, min_rem));
 }
