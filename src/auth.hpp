@@ -148,6 +148,18 @@ inline int clamp_max_tokens(int prompt_len, int requested_max_tokens, int max_se
     return std::clamp(requested_max_tokens, 1, avail);
 }
 
+inline std::string format_context_length_exceeded_message(int prompt_len, int max_seq_len) {
+    return "This model's maximum context length is " + std::to_string(max_seq_len)
+        + " tokens. However, your messages resulted in " + std::to_string(prompt_len)
+        + " tokens. Please reduce the length of the messages.";
+}
+
+inline std::string format_context_length_exceeded_error_json(int prompt_len, int max_seq_len) {
+    return "{\"error\":{\"message\":\""
+        + format_context_length_exceeded_message(prompt_len, max_seq_len)
+        + "\",\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"context_length_exceeded\"}}";
+}
+
 inline constexpr const char* kSseKeepaliveFrame = ": keepalive\n\n";
 inline constexpr int kSseKeepaliveIntervalMs = 5000;
 
