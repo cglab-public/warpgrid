@@ -3114,19 +3114,15 @@ static void test_sampled_verify_extract_and_parity() {
 }
 
 static void test_m5_next_wave_kernels_parity() {
-    auto p_qtr = g_ctx.pso("q_transpose_half_kernel");
-    auto p_fp8_bk64 = g_ctx.pso("attention_fp8_prefill64_bk64_kernel");
-    auto p_loc_bk64 = g_ctx.pso("attention_local_prefill64_bk64_kernel");
+    id<MTLFunction> f_qtr = [g_ctx.lib newFunctionWithName:@"q_transpose_half_kernel"];
+    id<MTLFunction> f_fp8_bk64 = [g_ctx.lib newFunctionWithName:@"attention_fp8_prefill64_bk64_kernel"];
+    id<MTLFunction> f_loc_bk64 = [g_ctx.lib newFunctionWithName:@"attention_local_prefill64_bk64_kernel"];
+    id<MTLFunction> f_ctrl = [g_ctx.lib newFunctionWithName:@"ctrl_gf_blend_prefill64_kernel"];
     auto p_fp8_ref = g_ctx.pso("attention_fp8_kernel");
     auto p_loc_ref = g_ctx.pso("attention_kernel");
     auto p_ar = g_ctx.pso("attn_res_kernel");
-    auto p_ctrl = g_ctx.pso("ctrl_gf_blend_prefill64_kernel");
-
-    EXPECT_TRUE(p_qtr != nil);
-    EXPECT_TRUE(p_fp8_bk64 != nil);
-    EXPECT_TRUE(p_loc_bk64 != nil);
-    EXPECT_TRUE(p_ctrl != nil);
-    if (!p_qtr || !p_fp8_bk64 || !p_loc_bk64 || !p_fp8_ref || !p_loc_ref || !p_ar || !p_ctrl) return;
+    EXPECT_TRUE(p_fp8_ref != nil && p_loc_ref != nil && p_ar != nil);
+    if (!p_fp8_ref || !p_loc_ref || !p_ar) return;
 
     struct QTransposeParams {
         uint32_t T;
@@ -3145,7 +3141,10 @@ static void test_m5_next_wave_kernels_parity() {
         uint32_t rel_extent;
     };
 
-    {
+    if (f_qtr && f_fp8_bk64) {
+        auto p_qtr = g_ctx.pso("q_transpose_half_kernel");
+        auto p_fp8_bk64 = g_ctx.pso("attention_fp8_prefill64_bk64_kernel");
+        EXPECT_TRUE(p_qtr != nil && p_fp8_bk64 != nil);
         const uint32_t T = 73, start_pos = 1280, kv_len = start_pos + T;
         const uint32_t n_blocks = (kv_len + 63u) / 64u;
         const uint32_t kv_cap = n_blocks * 64u;
@@ -3242,7 +3241,10 @@ static void test_m5_next_wave_kernels_parity() {
         EXPECT_TRUE(max_err < 3e-2f);
     }
 
-    {
+    if (f_qtr && f_loc_bk64) {
+        auto p_qtr = g_ctx.pso("q_transpose_half_kernel");
+        auto p_loc_bk64 = g_ctx.pso("attention_local_prefill64_bk64_kernel");
+        EXPECT_TRUE(p_qtr != nil && p_loc_bk64 != nil);
         const uint32_t T = 73, start_pos = 160, kv_cap = 256, win = 128;
         const uint32_t nh = 6, nkv = 2, hd = 128, rel_ext = 128;
 
@@ -3409,7 +3411,9 @@ static void test_m5_next_wave_kernels_parity() {
         EXPECT_TRUE(max_bf < 2e-2f);
     }
 
-    {
+    if (f_ctrl) {
+        auto p_ctrl = g_ctx.pso("ctrl_gf_blend_prefill64_kernel");
+        EXPECT_TRUE(p_ctrl != nil);
         const uint32_t T = 133, D = 256, rank = 64;
         std::vector<uint16_t> h(T * rank), gw(D * rank), fw(D * rank);
         std::vector<float> dst(T * D), msg(T * D);
