@@ -1713,6 +1713,10 @@ static void test_vcap_calibrated_verify_width() {
     }
     EXPECT_EQ(ink::select_vcap_verify_k(8, 7, 2, 2048, high_c8, 7), 2);
     EXPECT_EQ(ink::select_vcap_verify_k(8, 7, 100, 24, high_c8, 7), 2);
+    float mid_conf[7] = {0.72f, 0.65f, 0.58f, 0.52f, 0.48f, 0.44f, 0.40f};
+    int k_short = ink::select_vcap_verify_k(1, 7, 100, 2048, mid_conf, 7, 0);
+    int k_long = ink::select_vcap_verify_k(1, 7, 100, 2048, mid_conf, 7, 131072);
+    EXPECT_TRUE(k_long >= k_short);
 }
 
 static void test_bf16x_encode_decode_bit_exact() {

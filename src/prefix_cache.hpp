@@ -471,7 +471,8 @@ inline int select_vcap_verify_k(
     int min_rem,
     int max_batch_tokens,
     const float* batch_confs,
-    int conf_stride) {
+    int conf_stride,
+    int max_seq_pos = 0) {
     if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;
     int max_fit_l = max_batch_tokens / batch_size;
     if (max_fit_l < 2) return 0;
@@ -481,6 +482,9 @@ inline int select_vcap_verify_k(
     double best_rate = -1.0;
     int best_k = 1;
     double draft_ms = vcap_draft_cost_ms(batch_size);
+    double attn_ms = (max_seq_pos > 0)
+        ? (static_cast<double>(max_seq_pos) * 7.5e-5 * static_cast<double>(batch_size))
+        : 0.0;
     for (int k = 1; k <= limit; ++k) {
         double expected_toks = 0.0;
         for (int b = 0; b < batch_size; ++b) {
@@ -496,7 +500,7 @@ inline int select_vcap_verify_k(
             }
             expected_toks += e_b;
         }
-        double cost_ms = vcap_verify_cost_ms(batch_size, k + 1) + draft_ms;
+        double cost_ms = vcap_verify_cost_ms(batch_size, k + 1) + draft_ms + attn_ms;
         double rate = expected_toks / cost_ms;
         if (rate > best_rate) {
             best_rate = rate;

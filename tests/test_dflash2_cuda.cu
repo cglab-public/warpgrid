@@ -3006,6 +3006,218 @@ static void test_gpu_block_verify_kernel_cuda() {
     cudaFree(d_sums); cudaFree(d_cands); cudaFree(d_q); cudaFree(d_toks); cudaFree(d_res);
 }
 
+static void test_blackwell_longctx_fp8_decode_verify_parity() {
+    auto quant_e4m3 = [](float v) -> uint8_t {
+        __nv_fp8_e4m3 q(v);
+        return q.__x;
+    };
+    auto dequant_e4m3 = [](uint8_t b) -> float {
+        __nv_fp8_e4m3 q;
+        q.__x = b;
+        return float(q);
+    };
+
+    const int head_dim = 128;
+    const int rel_extent = 128;
+    const int max_seq = 131072;
+    const int max_pages = (max_seq + 63) / 64;
+    const int max_T = 8;
+    const int max_heads = 24;
+    const int max_kv_heads = 8;
+    const float inv_sqrt_d = 1.0f / std::sqrt((float)head_dim);
+
+    uint8_t* d_k_fp8 = nullptr;
+    uint8_t* d_v_fp8 = nullptr;
+    float* d_k_sc = nullptr;
+    float* d_v_sc = nullptr;
+    int32_t* d_bt = nullptr;
+    int32_t* d_pos = nullptr;
+    __nv_bfloat16* d_Q = nullptr;
+    __nv_bfloat16* d_rel = nullptr;
+    __nv_bfloat16* d_gate = nullptr;
+    __nv_bfloat16* d_sinks = nullptr;
+    __nv_bfloat16* d_out = nullptr;
+    float* d_split = nullptr;
+
+    CHECK_CUDA_TEST(cudaMalloc(&d_k_fp8, (size_t)max_seq * max_kv_heads * head_dim));
+    CHECK_CUDA_TEST(cudaMalloc(&d_v_fp8, (size_t)max_seq * max_kv_heads * head_dim));
+    CHECK_CUDA_TEST(cudaMalloc(&d_k_sc, (size_t)max_seq * max_kv_heads * sizeof(float)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_v_sc, (size_t)max_seq * max_kv_heads * sizeof(float)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_bt, (size_t)max_pages * sizeof(int32_t)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_pos, sizeof(int32_t)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_Q, (size_t)max_T * max_heads * head_dim * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_rel, (size_t)max_T * max_heads * rel_extent * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_gate, (size_t)max_T * max_heads * head_dim * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_sinks, (size_t)max_T * max_heads * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_out, (size_t)max_T * max_heads * head_dim * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_split, (size_t)64 * max_heads * 32 * (head_dim + 2) * sizeof(float)));
+
+    struct CaseCfg {
+        int seq_len;
+        int T;
+        int n_kv_heads;
+        bool use_d_pos;
+    };
+    const CaseCfg cases[] = {
+        {37, 1, 8, true},
+        {37, 8, 8, true},
+        {32768, 1, 8, true},
+        {32768, 8, 8, true},
+        {32768, 8, 4, true},
+        {131072, 1, 8, true},
+        {131072, 8, 8, true},
+        {131072, 8, 4, false},
+    };
+
+    for (const auto& cc : cases) {
+        const int n_kv = cc.n_kv_heads;
+        const int n_h = n_kv * 3;
+        const int T = cc.T;
+        const int start_pos = cc.seq_len - T;
+        const int num_pages = (cc.seq_len + 63) / 64;
+
+        std::vector<int32_t> h_bt(num_pages);
+        for (int p = 0; p < num_pages; ++p) h_bt[p] = (num_pages - 1 - p);
+
+        const int pool_toks = num_pages * 64;
+        std::vector<uint8_t> h_k((size_t)pool_toks * n_kv * head_dim);
+        std::vector<uint8_t> h_v((size_t)pool_toks * n_kv * head_dim);
+        std::vector<float> h_ks((size_t)pool_toks * n_kv);
+        std::vector<float> h_vs((size_t)pool_toks * n_kv);
+
+        const int k_templates = 16;
+        uint8_t k_tmpl[16][128];
+        uint8_t v_tmpl[16][128];
+        for (int tm = 0; tm < k_templates; ++tm) {
+            for (int d = 0; d < head_dim; ++d) {
+                float kv = 0.25f * std::sin((float)(tm * 13 + d * 7) * 0.19f);
+                float vv = 0.50f * std::cos((float)(tm * 11 + d * 5) * 0.23f);
+                k_tmpl[tm][d] = quant_e4m3(kv);
+                v_tmpl[tm][d] = quant_e4m3(vv);
+            }
+        }
+
+        const int needle_pos = (cc.seq_len > 1000) ? (cc.seq_len / 3 + 17) : (cc.seq_len / 2);
+        for (int kp = 0; kp < cc.seq_len; ++kp) {
+            int64_t slot = (int64_t)h_bt[kp >> 6] * 64 + (kp & 63);
+            int tm = (kp * 3 + (kp >> 6)) & 15;
+            bool is_needle = (kp == needle_pos);
+            for (int kv_h = 0; kv_h < n_kv; ++kv_h) {
+                int64_t sc_idx = slot * n_kv + kv_h;
+                h_ks[sc_idx] = is_needle ? 1.75f : (0.04f + 0.01f * (float)((kp + kv_h) & 3));
+                h_vs[sc_idx] = is_needle ? 1.25f : (0.15f + 0.03f * (float)((kp + kv_h) & 3));
+                uint8_t* kp_dst = h_k.data() + sc_idx * head_dim;
+                uint8_t* vp_dst = h_v.data() + sc_idx * head_dim;
+                if (is_needle) {
+                    for (int d = 0; d < head_dim; ++d) {
+                        kp_dst[d] = quant_e4m3(0.6f * std::cos((float)(kv_h * 5 + d) * 0.13f));
+                        vp_dst[d] = quant_e4m3(0.8f * std::sin((float)(kv_h * 3 + d) * 0.17f));
+                    }
+                } else {
+                    std::memcpy(kp_dst, k_tmpl[(tm + kv_h) & 15], head_dim);
+                    std::memcpy(vp_dst, v_tmpl[(tm + kv_h) & 15], head_dim);
+                }
+            }
+        }
+
+        std::vector<__nv_bfloat16> h_Q((size_t)T * n_h * head_dim);
+        std::vector<__nv_bfloat16> h_rel((size_t)T * n_h * rel_extent);
+        std::vector<__nv_bfloat16> h_gate((size_t)T * n_h * head_dim);
+        std::vector<__nv_bfloat16> h_sinks((size_t)T * n_h);
+        for (int t = 0; t < T; ++t) {
+            for (int h = 0; h < n_h; ++h) {
+                int kv_h = h / 3;
+                h_sinks[(size_t)t * n_h + h] = __float2bfloat16(-1.5f + 0.1f * (float)(h & 7));
+                for (int d = 0; d < head_dim; ++d) {
+                    float qv = 0.55f * std::cos((float)(kv_h * 5 + d) * 0.13f) + 0.1f * std::sin((float)(t * 7 + h * 3 + d) * 0.11f);
+                    h_Q[((size_t)t * n_h + h) * head_dim + d] = __float2bfloat16(qv);
+                    h_gate[((size_t)t * n_h + h) * head_dim + d] = __float2bfloat16(0.4f * std::sin((float)(t + h + d) * 0.07f));
+                }
+                for (int r = 0; r < rel_extent; ++r) {
+                    h_rel[((size_t)t * n_h + h) * rel_extent + r] = __float2bfloat16(0.25f * std::cos((float)(r + h + t) * 0.15f));
+                }
+            }
+        }
+
+        CHECK_CUDA_TEST(cudaMemcpy(d_bt, h_bt.data(), (size_t)num_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(d_k_fp8, h_k.data(), h_k.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(d_v_fp8, h_v.data(), h_v.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(d_k_sc, h_ks.data(), h_ks.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(d_v_sc, h_vs.data(), h_vs.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(d_Q, h_Q.data(), h_Q.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(d_rel, h_rel.data(), h_rel.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(d_sinks, h_sinks.data(), h_sinks.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemset(d_out, 0, (size_t)T * n_h * head_dim * sizeof(__nv_bfloat16)));
+
+        ink::launch_attention(
+            d_Q, nullptr, nullptr, d_rel, d_gate, d_sinks, d_out, d_split,
+            cc.use_d_pos ? 0 : start_pos, cc.use_d_pos ? d_pos : nullptr,
+            T, pool_toks, false, 128, n_h, n_kv, head_dim, rel_extent, 0,
+            d_k_fp8, d_v_fp8, d_k_sc, d_v_sc, d_bt, nullptr, nullptr, 0, nullptr, nullptr);
+        CHECK_CUDA_TEST(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> h_out((size_t)T * n_h * head_dim);
+        CHECK_CUDA_TEST(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+        int check_ts[2] = {0, T - 1};
+        int n_check_t = (T > 1) ? 2 : 1;
+        int check_hs[4] = {0, 1, 2, n_h - 1};
+        float max_err = 0.0f;
+
+        for (int ti = 0; ti < n_check_t; ++ti) {
+            int t = check_ts[ti];
+            int q_pos = start_pos + t;
+            for (int hi = 0; hi < 4; ++hi) {
+                int h = check_hs[hi];
+                int kv_h = h / 3;
+                float qf[128];
+                for (int d = 0; d < head_dim; ++d) qf[d] = __bfloat162float(h_Q[((size_t)t * n_h + h) * head_dim + d]);
+                double m_val = (double)__bfloat162float(h_sinks[(size_t)t * n_h + h]);
+                double l_val = 1.0;
+                double acc[128] = {};
+                for (int kp = 0; kp <= q_pos; ++kp) {
+                    int64_t slot = (int64_t)h_bt[kp >> 6] * 64 + (kp & 63);
+                    int64_t sc_idx = slot * n_kv + kv_h;
+                    const uint8_t* kptr = h_k.data() + sc_idx * head_dim;
+                    const uint8_t* vptr = h_v.data() + sc_idx * head_dim;
+                    float dot = 0.0f;
+                    for (int d = 0; d < head_dim; ++d) dot += qf[d] * dequant_e4m3(kptr[d]);
+                    dot *= inv_sqrt_d * h_ks[sc_idx];
+                    int dist = q_pos - kp;
+                    if (dist >= 0 && dist < rel_extent) {
+                        dot += __bfloat162float(h_rel[((size_t)t * n_h + h) * rel_extent + dist]);
+                    }
+                    double m_new = std::max(m_val, (double)dot);
+                    double alpha = std::exp(m_val - m_new);
+                    double p = std::exp((double)dot - m_new);
+                    l_val = l_val * alpha + p;
+                    double vs = (double)h_vs[sc_idx];
+                    for (int d = 0; d < head_dim; ++d) {
+                        acc[d] = acc[d] * alpha + p * ((double)dequant_e4m3(vptr[d]) * vs);
+                    }
+                    m_val = m_new;
+                }
+                for (int d = 0; d < head_dim; ++d) {
+                    float gv = __bfloat162float(h_gate[((size_t)t * n_h + h) * head_dim + d]);
+                    float sig = 1.0f / (1.0f + std::exp(-gv));
+                    float ref = (float)(acc[d] / l_val) * sig;
+                    float got = __bfloat162float(h_out[((size_t)t * n_h + h) * head_dim + d]);
+                    EXPECT_TRUE(std::isfinite(got));
+                    float err = std::fabs(got - ref);
+                    if (!(err <= max_err)) max_err = err;
+                }
+            }
+        }
+        EXPECT_TRUE(max_err < 0.025f);
+    }
+
+    cudaFree(d_k_fp8); cudaFree(d_v_fp8); cudaFree(d_k_sc); cudaFree(d_v_sc);
+    cudaFree(d_bt); cudaFree(d_pos);
+    cudaFree(d_Q); cudaFree(d_rel); cudaFree(d_gate); cudaFree(d_sinks); cudaFree(d_out); cudaFree(d_split);
+}
+
 int main() {
     run_test("test_dflash2_concat_taps", test_dflash2_concat_taps);
     run_test("test_dflash2_grouped_dyn_conv", test_dflash2_grouped_dyn_conv);
@@ -3036,6 +3248,7 @@ int main() {
     run_test("test_bf16x_lm_head_cuda_parity", test_bf16x_lm_head_cuda_parity);
     run_test("test_dflash2_keyed_select_and_preconf_cuda", test_dflash2_keyed_select_and_preconf_cuda);
     run_test("test_gpu_block_verify_kernel_cuda", test_gpu_block_verify_kernel_cuda);
+    run_test("test_blackwell_longctx_fp8_decode_verify_parity", test_blackwell_longctx_fp8_decode_verify_parity);
     printf("CUDA DFlash2 tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
