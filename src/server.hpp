@@ -69,7 +69,8 @@ class OpenAIServer {
         bool prefill_done = false;
         bool can_commit_ds = false;
         int cp_shared = 0;
-        int cp_end = 0;
+        std::vector<int> cp_positions;
+        size_t cp_idx = 0;
         int generated = 0;
         int32_t last_tok = 0;
         bool dspark_ready = false;
@@ -412,8 +413,10 @@ class OpenAIServer {
                 r->cp_shared = (!use_inplace_cache && r->shared_checkpoint_pos > r->pos &&
                                 r->shared_checkpoint_pos <= cache_lim && r->shared_checkpoint_pos < plen)
                     ? r->shared_checkpoint_pos : 0;
-                r->cp_end = !use_inplace_cache
-                    ? compute_prefill_checkpoint_end(plen, cache_lim, r->pos, unhashed_images) : 0;
+                r->cp_positions = !use_inplace_cache
+                    ? plan_prefill_checkpoints(plen, cache_lim, r->pos, r->cp_shared, unhashed_images, model_.num_snapshots)
+                    : std::vector<int>{};
+                r->cp_idx = 0;
                 r->prefill_initialized = true;
                 ++idx;
             }
@@ -432,10 +435,9 @@ class OpenAIServer {
                         bool is_tiny = (rem <= chunk);
                         bool is_leader = (r->cp_shared > 0 && p < r->cp_shared);
                         int n = std::min(chunk, rem);
-                        if (r->cp_shared > 0 && p < r->cp_shared && p + n > r->cp_shared) {
-                            n = r->cp_shared - p;
-                        } else if (r->cp_end > 0 && p < r->cp_end && p + n > r->cp_end) {
-                            n = r->cp_end - p;
+                        int next_cp = (r->cp_idx < r->cp_positions.size()) ? r->cp_positions[r->cp_idx] : 0;
+                        if (next_cp > 0 && p < next_cp && p + n > next_cp) {
+                            n = next_cp - p;
                         }
                         cand_lens[idx] = n;
                         bool eligible = is_tiny && (!leader_active || is_leader);
@@ -505,7 +507,9 @@ class OpenAIServer {
                         p += n;
                         r->pos = p;
                         publish_slot(r);
-                        if ((r->cp_shared > 0 && p == r->cp_shared) || (r->cp_end > 0 && p == r->cp_end)) {
+                        int next_cp = (r->cp_idx < r->cp_positions.size()) ? r->cp_positions[r->cp_idx] : 0;
+                        if (next_cp > 0 && p == next_cp) {
+                            r->cp_idx++;
                             int32_t sid = prefix_cache.alloc_snapshot();
                             if (sid >= 0) {
                                 model_.save_boundary_snapshot(r->slot_id, sid);
@@ -573,10 +577,9 @@ class OpenAIServer {
 
                 int p = r->pos;
                 int n = std::min(chunk, plen - p);
-                if (r->cp_shared > 0 && p < r->cp_shared && p + n > r->cp_shared) {
-                    n = r->cp_shared - p;
-                } else if (r->cp_end > 0 && p < r->cp_end && p + n > r->cp_end) {
-                    n = r->cp_end - p;
+                int next_cp = (r->cp_idx < r->cp_positions.size()) ? r->cp_positions[r->cp_idx] : 0;
+                if (next_cp > 0 && p < next_cp && p + n > next_cp) {
+                    n = next_cp - p;
                 }
                 bool last = (p + n == plen);
                 int32_t first_tok = 0;
@@ -603,7 +606,8 @@ class OpenAIServer {
                 r->pos = p;
                 publish_slot(r);
 
-                if ((r->cp_shared > 0 && p == r->cp_shared) || (r->cp_end > 0 && p == r->cp_end)) {
+                if (next_cp > 0 && p == next_cp) {
+                    r->cp_idx++;
                     int32_t sid = prefix_cache.alloc_snapshot();
                     if (sid >= 0) {
                         model_.save_boundary_snapshot(r->slot_id, sid);
