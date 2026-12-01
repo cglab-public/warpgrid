@@ -1,5 +1,6 @@
 #include "dspark.hpp"
 #include "kernels.cuh"
+#include "prefix_cache.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -519,6 +520,12 @@ __global__ void dflash2_block_attn_kernel(
     }
 }
 
+__device__ __forceinline__ uint32_t float_to_ordered_u32(float v) {
+    uint32_t u = __float_as_uint(v);
+    uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
 __global__ void dflash2_topk16_kernel(
     float* __restrict__ logits,
     float* __restrict__ top_vals,
@@ -528,18 +535,145 @@ __global__ void dflash2_topk16_kernel(
 {
     int m = blockIdx.x;
     if (m >= M) return;
-    float* row = logits + (int64_t)m * V;
+    const float* row = logits + (int64_t)m * V;
+    int tid = threadIdx.x;
+    constexpr int kBins = 2048;
+    constexpr int kMaxCand = 512;
+    __shared__ uint32_t s_hist[kBins];
+    __shared__ int s_thr_bin;
+    __shared__ int s_cand_cnt;
+    __shared__ float s_cand_v[kMaxCand];
+    __shared__ int32_t s_cand_i[kMaxCand];
+
+    for (int b = tid; b < kBins; b += blockDim.x) s_hist[b] = 0;
+    __syncthreads();
+
+    const bool aligned4 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
+    if (aligned4) {
+        int v4 = V >> 2;
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (int i = tid; i < v4; i += blockDim.x) {
+            float4 fv = row4[i];
+            atomicAdd(&s_hist[float_to_ordered_u32(fv.x) >> 21], 1u);
+            atomicAdd(&s_hist[float_to_ordered_u32(fv.y) >> 21], 1u);
+            atomicAdd(&s_hist[float_to_ordered_u32(fv.z) >> 21], 1u);
+            atomicAdd(&s_hist[float_to_ordered_u32(fv.w) >> 21], 1u);
+        }
+        for (int i = (v4 << 2) + tid; i < V; i += blockDim.x) {
+            atomicAdd(&s_hist[float_to_ordered_u32(row[i]) >> 21], 1u);
+        }
+    } else {
+        for (int i = tid; i < V; i += blockDim.x) {
+            atomicAdd(&s_hist[float_to_ordered_u32(row[i]) >> 21], 1u);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t acc = 0;
+        int tb = 0;
+        for (int b = kBins - 1; b >= 0; --b) {
+            acc += s_hist[b];
+            if (acc >= 16u) {
+                tb = b;
+                break;
+            }
+        }
+        s_thr_bin = tb;
+        s_cand_cnt = 0;
+    }
+    __syncthreads();
+
+    const uint32_t thr_bin = (uint32_t)s_thr_bin;
+    if (aligned4) {
+        int v4 = V >> 2;
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (int i = tid; i < v4; i += blockDim.x) {
+            float4 fv = row4[i];
+            int base = i << 2;
+            float vals[4] = {fv.x, fv.y, fv.z, fv.w};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t bin = float_to_ordered_u32(vals[j]) >> 21;
+                if (bin >= thr_bin) {
+                    int pos = atomicAdd(&s_cand_cnt, 1);
+                    if (pos < kMaxCand) {
+                        s_cand_v[pos] = vals[j];
+                        s_cand_i[pos] = base + j;
+                    }
+                }
+            }
+        }
+        for (int i = (v4 << 2) + tid; i < V; i += blockDim.x) {
+            float v = row[i];
+            if ((float_to_ordered_u32(v) >> 21) >= thr_bin) {
+                int pos = atomicAdd(&s_cand_cnt, 1);
+                if (pos < kMaxCand) {
+                    s_cand_v[pos] = v;
+                    s_cand_i[pos] = i;
+                }
+            }
+        }
+    } else {
+        for (int i = tid; i < V; i += blockDim.x) {
+            float v = row[i];
+            if ((float_to_ordered_u32(v) >> 21) >= thr_bin) {
+                int pos = atomicAdd(&s_cand_cnt, 1);
+                if (pos < kMaxCand) {
+                    s_cand_v[pos] = v;
+                    s_cand_i[pos] = i;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (s_cand_cnt <= kMaxCand) {
+        if (tid == 0) {
+            int n = s_cand_cnt;
+            int lim = (n < 16) ? n : 16;
+            for (int k = 0; k < lim; ++k) {
+                int best = k;
+                float bv = s_cand_v[k];
+                int32_t bi = s_cand_i[k];
+                for (int j = k + 1; j < n; ++j) {
+                    float vj = s_cand_v[j];
+                    int32_t ij = s_cand_i[j];
+                    if (vj > bv || (vj == bv && ij < bi)) {
+                        bv = vj;
+                        bi = ij;
+                        best = j;
+                    }
+                }
+                if (best != k) {
+                    s_cand_v[best] = s_cand_v[k];
+                    s_cand_i[best] = s_cand_i[k];
+                    s_cand_v[k] = bv;
+                    s_cand_i[k] = bi;
+                }
+                top_vals[(int64_t)m * 16 + k] = bv;
+                top_ids[(int64_t)m * 16 + k] = draft_to_target ? draft_to_target[bi] : bi;
+            }
+            for (int k = lim; k < 16; ++k) {
+                top_vals[(int64_t)m * 16 + k] = -1e30f;
+                top_ids[(int64_t)m * 16 + k] = draft_to_target ? draft_to_target[0] : 0;
+            }
+        }
+        return;
+    }
+
     __shared__ float sm_v[32];
     __shared__ int sm_i[32];
-    int lane = threadIdx.x & 31;
-    int wid = threadIdx.x >> 5;
+    int lane = tid & 31;
+    int wid = tid >> 5;
     int nw = (blockDim.x + 31) >> 5;
+    float* mrow = logits + (int64_t)m * V;
 
     for (int k = 0; k < 16; ++k) {
         float best_v = -1e30f;
         int best_i = 0;
-        for (int i = threadIdx.x; i < V; i += blockDim.x) {
-            float v = row[i];
+        for (int i = tid; i < V; i += blockDim.x) {
+            float v = mrow[i];
             if (v > best_v) {
                 best_v = v;
                 best_i = i;
@@ -574,7 +708,7 @@ __global__ void dflash2_topk16_kernel(
             if (lane == 0) {
                 top_vals[(int64_t)m * 16 + k] = best_v;
                 top_ids[(int64_t)m * 16 + k] = draft_to_target ? draft_to_target[best_i] : best_i;
-                row[best_i] = -1e30f;
+                mrow[best_i] = -1e30f;
             }
         }
         __threadfence_block();
@@ -1551,7 +1685,7 @@ void DSparkDrafter::load_dflash2(
         launch_gather_bf16(target_unembed_w, d_draft_to_target, d_pruned_unembed, draft_vocab_size, hidden_size, stream);
         draft_unembed_src = d_pruned_unembed;
     } else {
-        int hot_vocab = 65536;
+        int hot_vocab = default_dflash2_hot_vocab_size(vocab_size);
         if (const char* env_hot = std::getenv("WARPGRID_DFLASH2_HOT_VOCAB")) {
             hot_vocab = std::atoi(env_hot);
         }
