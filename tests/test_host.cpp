@@ -1748,6 +1748,136 @@ static void test_bf16x_encode_decode_bit_exact() {
     }
 }
 
+static void test_chat_template_kwargs_reasoning_effort() {
+    const char* levels[] = {"none", "minimal", "low", "medium", "high", "xhigh", "max"};
+    for (const char* lvl : levels) {
+        auto req_top = json::parse(std::string(R"({"reasoning_effort":")") + lvl + R"(","messages":[{"role":"user","content":"Hi"}]})");
+        auto req_ctk = json::parse(std::string(R"({"chat_template_kwargs":{"reasoning_effort":")") + lvl + R"("},"messages":[{"role":"user","content":"Hi"}]})");
+        EXPECT_EQ(ink::Tokenizer::render_chat(req_ctk), ink::Tokenizer::render_chat(req_top));
+    }
+
+    auto req_num_top = json::parse(R"({"reasoning_effort":0.35,"messages":[{"role":"user","content":"Hi"}]})");
+    auto req_num_ctk = json::parse(R"({"chat_template_kwargs":{"reasoning_effort":0.35},"messages":[{"role":"user","content":"Hi"}]})");
+    EXPECT_EQ(ink::Tokenizer::render_chat(req_num_ctk), ink::Tokenizer::render_chat(req_num_top));
+
+    auto req_zero_ctk = json::parse(R"({"chat_template_kwargs":{"reasoning_effort":0},"messages":[{"role":"user","content":"Hi"}]})");
+    std::string r_zero = ink::Tokenizer::render_chat(req_zero_ctk);
+    EXPECT_TRUE(r_zero.find("Thinking effort level: 0<|end_message|>") != std::string::npos);
+    EXPECT_TRUE(r_zero.size() >= 33 && r_zero.rfind("<|message_model|><|content_text|>") == r_zero.size() - 33);
+
+    auto req_both = json::parse(R"({"reasoning_effort":"high","chat_template_kwargs":{"reasoning_effort":"low"},"messages":[{"role":"user","content":"Hi"}]})");
+    EXPECT_TRUE(ink::Tokenizer::render_chat(req_both).find("Thinking effort level: 0.9<|end_message|>") != std::string::npos);
+
+    auto req_null_top = json::parse(R"({"reasoning_effort":null,"chat_template_kwargs":{"reasoning_effort":"low"},"messages":[{"role":"user","content":"Hi"}]})");
+    EXPECT_TRUE(ink::Tokenizer::render_chat(req_null_top).find("Thinking effort level: 0.2<|end_message|>") != std::string::npos);
+
+    auto req_disable = json::parse(R"({"chat_template_kwargs":{"reasoning_effort":"high","enable_thinking":false},"messages":[{"role":"user","content":"Hi"}]})");
+    EXPECT_TRUE(ink::Tokenizer::render_chat(req_disable).find("Thinking effort level: 0<|end_message|>") != std::string::npos);
+
+    auto req_enable = json::parse(R"({"chat_template_kwargs":{"reasoning_effort":"low","enable_thinking":true},"messages":[{"role":"user","content":"Hi"}]})");
+    EXPECT_TRUE(ink::Tokenizer::render_chat(req_enable).find("Thinking effort level: 0.2<|end_message|>") != std::string::npos);
+}
+
+static void test_radix_prefix_cache_longctx_tail_checkpoints() {
+    auto cps_1 = ink::plan_prefill_checkpoints(37900, 37900, 0, 0, false, 1);
+    EXPECT_EQ(cps_1.size(), 1u);
+    EXPECT_EQ(cps_1[0], 37888);
+
+    auto cps_2 = ink::plan_prefill_checkpoints(37900, 37900, 0, 0, false, 2);
+    EXPECT_EQ(cps_2.size(), 2u);
+    EXPECT_EQ(cps_2[0], 37824);
+    EXPECT_EQ(cps_2[1], 37888);
+
+    auto cps_12 = ink::plan_prefill_checkpoints(37900, 37900, 0, 0, false, 12);
+    EXPECT_EQ(cps_12.size(), 3u);
+    EXPECT_EQ(cps_12[0], 37376);
+    EXPECT_EQ(cps_12[1], 37824);
+    EXPECT_EQ(cps_12[2], 37888);
+
+    auto cps_hit = ink::plan_prefill_checkpoints(37900, 37900, 37824, 0, false, 12);
+    EXPECT_EQ(cps_hit.size(), 1u);
+    EXPECT_EQ(cps_hit[0], 37888);
+
+    auto cps_med = ink::plan_prefill_checkpoints(200, 200, 0, 0, false, 12);
+    EXPECT_EQ(cps_med.size(), 2u);
+    EXPECT_EQ(cps_med[0], 128);
+    EXPECT_EQ(cps_med[1], 192);
+
+    auto cps_shared = ink::plan_prefill_checkpoints(37900, 37900, 0, 1024, false, 12);
+    EXPECT_EQ(cps_shared.size(), 4u);
+    EXPECT_EQ(cps_shared[0], 1024);
+    EXPECT_EQ(cps_shared[1], 37376);
+    EXPECT_EQ(cps_shared[2], 37824);
+    EXPECT_EQ(cps_shared[3], 37888);
+
+    auto cps_tiny = ink::plan_prefill_checkpoints(64, 64, 0, 0, false, 12);
+    EXPECT_TRUE(cps_tiny.empty());
+
+    ink::RadixPrefixCache cache;
+    cache.init(2048, 12);
+    const int plen = 37900;
+    const int nblocks = (plen + ink::kKvBlockSize - 1) / ink::kKvBlockSize;
+    std::vector<int64_t> cold(plen);
+    for (int i = 0; i < plen; ++i) cold[i] = 1000 + i;
+    std::vector<int32_t> s0;
+    for (int i = 0; i < nblocks; ++i) s0.push_back(cache.alloc_block());
+    for (int cp : cps_12) {
+        int32_t sid = cache.alloc_snapshot();
+        EXPECT_TRUE(sid >= 0);
+        cache.publish_prefix(cold, cp / ink::kKvBlockSize, s0, sid);
+    }
+    cache.release_slot_blocks(s0);
+
+    std::vector<int64_t> hot_short_q = cold;
+    for (int i = plen - 25; i < plen; ++i) hot_short_q[i] = 900000 + i;
+    auto m_short = cache.acquire_prefix(hot_short_q);
+    EXPECT_EQ(m_short.hit_tokens, 37824);
+    EXPECT_TRUE(m_short.snap_id >= 0);
+    cache.release_snapshot_pin(m_short.snap_id);
+    cache.release_slot_blocks(m_short.phys_blocks);
+
+    std::vector<int64_t> hot_long_q = cold;
+    for (int i = plen - 300; i < plen; ++i) hot_long_q[i] = 800000 + i;
+    auto m_long = cache.acquire_prefix(hot_long_q);
+    EXPECT_EQ(m_long.hit_tokens, 37376);
+    EXPECT_TRUE(m_long.snap_id >= 0);
+    cache.release_snapshot_pin(m_long.snap_id);
+    cache.release_slot_blocks(m_long.phys_blocks);
+
+    ink::RadixPrefixCache ev_cache;
+    ev_cache.init(5000, 2);
+    std::vector<int64_t> deep_a(2048 * 64 + 10);
+    std::vector<int64_t> deep_b(2048 * 64 + 10);
+    for (size_t i = 0; i < deep_a.size(); ++i) {
+        deep_a[i] = 10 + (int64_t)i;
+        deep_b[i] = 500000 + (int64_t)i;
+    }
+    std::vector<int32_t> sb_a, sb_b;
+    for (int i = 0; i < 2049; ++i) sb_a.push_back(ev_cache.alloc_block());
+    ev_cache.publish_prefix(deep_a, 2048, sb_a, ev_cache.alloc_snapshot());
+    ev_cache.release_slot_blocks(sb_a);
+    for (int i = 0; i < 2049; ++i) sb_b.push_back(ev_cache.alloc_block());
+    ev_cache.publish_prefix(deep_b, 2048, sb_b, ev_cache.alloc_snapshot());
+    ev_cache.release_slot_blocks(sb_b);
+
+    std::vector<int64_t> active_short(156 * 64 + 12);
+    for (size_t i = 0; i < active_short.size(); ++i) active_short[i] = 9000000 + (int64_t)i;
+    std::vector<int32_t> sb_act;
+    for (int i = 0; i < 157; ++i) sb_act.push_back(ev_cache.alloc_block());
+    int32_t sid1 = ev_cache.alloc_snapshot();
+    EXPECT_TRUE(sid1 >= 0);
+    ev_cache.publish_prefix(active_short, 155, sb_act, sid1);
+    int32_t sid2 = ev_cache.alloc_snapshot();
+    EXPECT_TRUE(sid2 >= 0);
+    EXPECT_TRUE(sid2 != sid1);
+    ev_cache.publish_prefix(active_short, 156, sb_act, sid2);
+    ev_cache.release_slot_blocks(sb_act);
+
+    std::vector<int64_t> active_hot = active_short;
+    for (size_t i = active_hot.size() - 20; i < active_hot.size(); ++i) active_hot[i] = 7777777 + (int64_t)i;
+    EXPECT_EQ(ev_cache.peek_prefix_hit(active_hot), 155 * 64);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -1783,6 +1913,8 @@ int main() {
     run_test("test_full_vocab_block_verify_exact_enumeration", test_full_vocab_block_verify_exact_enumeration);
     run_test("test_vcap_calibrated_verify_width", test_vcap_calibrated_verify_width);
     run_test("test_bf16x_encode_decode_bit_exact", test_bf16x_encode_decode_bit_exact);
+    run_test("test_chat_template_kwargs_reasoning_effort", test_chat_template_kwargs_reasoning_effort);
+    run_test("test_radix_prefix_cache_longctx_tail_checkpoints", test_radix_prefix_cache_longctx_tail_checkpoints);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
