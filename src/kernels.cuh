@@ -588,4 +588,22 @@ void launch_sampled_verify_extract(
     int M, int row_base, int vocab_local, int vocab_offset, int vocab_full,
     float softcap, SampledVerifyExtractArgs args, cudaStream_t stream);
 
+void launch_bf16x_lm_head(
+    const __nv_bfloat16* x,
+    const uint8_t* w_bf16x,
+    float* out_fp32,
+    int M, int N, int K,
+    float softcap,
+    cudaStream_t stream);
+
+void launch_gpu_block_verify(
+    const SampledRowSummary* summaries,
+    const SampledCand* cands,
+    const DraftTokenDist* draft_dists,
+    const int32_t* verify_tokens,
+    SpecVerifyResult* out_results,
+    int B, int L,
+    GpuBlockVerifyParams params,
+    cudaStream_t stream);
+
 } // namespace ink

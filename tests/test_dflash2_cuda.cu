@@ -1,3 +1,4 @@
+#include "../src/bf16x.hpp"
 #include "../src/dspark.hpp"
 #include "../src/kernels.cuh"
 #include "../src/vision.hpp"
@@ -2806,6 +2807,205 @@ static void test_blackwell_moe_nvfp4_tc_bm16_parity() {
     }
 }
 
+static void test_bf16x_lm_head_cuda_parity() {
+    const int K = 128;
+    const int N = 139;
+    const int ms[4] = {8, 16, 32, 64};
+    std::vector<__nv_bfloat16> h_w((size_t)N * K);
+    std::vector<uint16_t> h_w_u16((size_t)N * K);
+    for (int n = 0; n < N; ++n) {
+        for (int k = 0; k < K; ++k) {
+            float v = (n >= 8 && n < 16 && k == 0)
+                ? 1e-6f
+                : (0.05f * std::sin((float)(n * 7 + k * 13) * 0.17f));
+            __nv_bfloat16 bv = __float2bfloat16(v);
+            h_w[(size_t)n * K + k] = bv;
+            std::memcpy(&h_w_u16[(size_t)n * K + k], &bv, sizeof(uint16_t));
+        }
+    }
+    ink::Bf16xBuffer enc = ink::bf16x_encode_host(h_w_u16.data(), N, K);
+    EXPECT_TRUE(enc.num_raw_tiles >= 1);
+
+    uint8_t* d_w = nullptr;
+    CHECK_CUDA_TEST(cudaMalloc(&d_w, enc.data.size()));
+    CHECK_CUDA_TEST(cudaMemcpy(d_w, enc.data.data(), enc.data.size(), cudaMemcpyHostToDevice));
+
+    for (int mi = 0; mi < 4; ++mi) {
+        int M = ms[mi];
+        std::vector<__nv_bfloat16> h_x((size_t)M * K);
+        for (int m = 0; m < M; ++m) {
+            for (int k = 0; k < K; ++k) {
+                h_x[(size_t)m * K + k] = __float2bfloat16(0.25f * std::cos((float)(m * 11 + k * 5) * 0.13f));
+            }
+        }
+        __nv_bfloat16* d_x = nullptr;
+        float* d_out = nullptr;
+        CHECK_CUDA_TEST(cudaMalloc(&d_x, h_x.size() * sizeof(__nv_bfloat16)));
+        CHECK_CUDA_TEST(cudaMalloc(&d_out, (size_t)M * N * sizeof(float)));
+        CHECK_CUDA_TEST(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+        float cap = (mi == 3) ? 30.0f : 0.0f;
+        ink::launch_bf16x_lm_head(d_x, d_w, d_out, M, N, K, cap, 0);
+        CHECK_CUDA_TEST(cudaDeviceSynchronize());
+
+        std::vector<float> h_out((size_t)M * N);
+        CHECK_CUDA_TEST(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        float max_diff = 0.0f;
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                float ref = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    ref += __bfloat162float(h_x[(size_t)m * K + k]) * __bfloat162float(h_w[(size_t)n * K + k]);
+                }
+                if (cap > 0.0f) ref = std::tanh(ref / cap) * cap;
+                float diff = std::fabs(h_out[(size_t)m * N + n] - ref);
+                if (diff > max_diff) max_diff = diff;
+            }
+        }
+        EXPECT_TRUE(max_diff < 1e-4f);
+        cudaFree(d_x);
+        cudaFree(d_out);
+    }
+    cudaFree(d_w);
+}
+
+static void test_dflash2_keyed_select_and_preconf_cuda() {
+    const int nd = 4;
+    const int rank = 16;
+    const int V = 32;
+    int32_t h_anchor = 2;
+    std::vector<float> h_top_v((size_t)nd * 16);
+    std::vector<int32_t> h_top_i((size_t)nd * 16);
+    for (int p = 0; p < nd; ++p) {
+        for (int k = 0; k < 16; ++k) {
+            h_top_v[(size_t)p * 16 + k] = (k == 0) ? 5.0f : (1.0f - 0.1f * (float)k);
+            h_top_i[(size_t)p * 16 + k] = k + 1;
+        }
+    }
+    std::vector<__nv_bfloat16> h_zero_h((size_t)nd * rank, __float2bfloat16(0.0f));
+    std::vector<__nv_bfloat16> h_zero_cb((size_t)V * rank, __float2bfloat16(0.0f));
+
+    int32_t *d_anchor = nullptr, *d_top_i = nullptr, *d_out_tok = nullptr;
+    float* d_top_v = nullptr;
+    __nv_bfloat16 *d_h = nullptr, *d_cb = nullptr;
+    ink::DFlash2SelectParams* d_sp = nullptr;
+    ink::DraftTokenDist* d_q = nullptr;
+    CHECK_CUDA_TEST(cudaMalloc(&d_anchor, sizeof(int32_t)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_top_v, h_top_v.size() * sizeof(float)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_top_i, h_top_i.size() * sizeof(int32_t)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_h, h_zero_h.size() * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_cb, h_zero_cb.size() * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_out_tok, nd * sizeof(int32_t)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_sp, sizeof(ink::DFlash2SelectParams)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_q, nd * sizeof(ink::DraftTokenDist)));
+    CHECK_CUDA_TEST(cudaMemcpy(d_anchor, &h_anchor, sizeof(int32_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_top_v, h_top_v.data(), h_top_v.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_top_i, h_top_i.data(), h_top_i.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_h, h_zero_h.data(), h_zero_h.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_cb, h_zero_cb.data(), h_zero_cb.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+    ink::DFlash2SelectParams sp{};
+    sp.inv_temp = 1.0f / 0.7f;
+    sp.top_p = 1.0f;
+    sp.top_k = 16;
+    sp.softcap = 0.0f;
+    sp.keyed_seed = 0x123456789abcdef0ULL;
+    sp.keyed_base_pos = 10u;
+    sp.use_keyed_coupling = 1;
+    CHECK_CUDA_TEST(cudaMemcpy(d_sp, &sp, sizeof(sp), cudaMemcpyHostToDevice));
+
+    ink::launch_dflash2_select_path(d_anchor, d_top_v, d_top_i, d_h, d_cb, d_cb, d_out_tok, nd, rank, 0, d_sp, d_q);
+    CHECK_CUDA_TEST(cudaDeviceSynchronize());
+
+    std::vector<int32_t> h_out_tok(nd);
+    std::vector<ink::DraftTokenDist> h_q(nd);
+    CHECK_CUDA_TEST(cudaMemcpy(h_out_tok.data(), d_out_tok, nd * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CHECK_CUDA_TEST(cudaMemcpy(h_q.data(), d_q, nd * sizeof(ink::DraftTokenDist), cudaMemcpyDeviceToHost));
+
+    for (int p = 0; p < nd; ++p) {
+        EXPECT_TRUE(h_q[(size_t)p].pre_conf > 0.85f && h_q[(size_t)p].pre_conf <= 1.0f);
+        auto dist_vec = ink::draft_token_dists_to_vec(&h_q[(size_t)p], 1);
+        int32_t expected_tok = ink::sample_keyed_gumbel_from_dist(dist_vec[0], sp.keyed_seed, sp.keyed_base_pos + (uint32_t)p);
+        EXPECT_TRUE(h_out_tok[(size_t)p] == expected_tok);
+    }
+
+    cudaFree(d_anchor); cudaFree(d_top_v); cudaFree(d_top_i); cudaFree(d_h);
+    cudaFree(d_cb); cudaFree(d_out_tok); cudaFree(d_sp); cudaFree(d_q);
+}
+
+static void test_gpu_block_verify_kernel_cuda() {
+    const int B = 2;
+    const int L = 4;
+    const int num_draft = L - 1;
+    const int V = 32;
+    std::vector<ink::SampledRowSummary> h_sums((size_t)(B * L));
+    std::vector<ink::SampledCand> h_cands((size_t)(B * L) * ink::kSampledVerifyMaxCand);
+    std::vector<ink::DraftTokenDist> h_q((size_t)(B * num_draft));
+    std::vector<int32_t> h_toks((size_t)(B * L), 0);
+
+    for (int b = 0; b < B; ++b) {
+        h_toks[(size_t)(b * L + 0)] = 1;
+        for (int r = 0; r < L; ++r) {
+            int gm = b * L + r;
+            h_sums[(size_t)gm] = {5.0f, 1.0f, 0.0f, 4};
+            ink::SampledCand* row = h_cands.data() + (size_t)gm * ink::kSampledVerifyMaxCand;
+            row[0] = {0.70f, 2};
+            row[1] = {0.15f, 3};
+            row[2] = {0.10f, 4};
+            row[3] = {0.05f, 5};
+        }
+        for (int j = 0; j < num_draft; ++j) {
+            h_toks[(size_t)(b * L + j + 1)] = (b == 0) ? 2 : 5;
+            auto& q = h_q[(size_t)(b * num_draft + j)];
+            q = {};
+            q.count = 4;
+            q.probs[0] = 0.70f; q.ids[0] = 2;
+            q.probs[1] = 0.15f; q.ids[1] = 3;
+            q.probs[2] = 0.10f; q.ids[2] = 4;
+            q.probs[3] = 0.05f; q.ids[3] = 5;
+            q.pre_conf = 0.70f;
+        }
+    }
+
+    ink::SampledRowSummary* d_sums = nullptr;
+    ink::SampledCand* d_cands = nullptr;
+    ink::DraftTokenDist* d_q = nullptr;
+    int32_t* d_toks = nullptr;
+    ink::SpecVerifyResult* d_res = nullptr;
+    CHECK_CUDA_TEST(cudaMalloc(&d_sums, h_sums.size() * sizeof(ink::SampledRowSummary)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_cands, h_cands.size() * sizeof(ink::SampledCand)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_q, h_q.size() * sizeof(ink::DraftTokenDist)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_toks, h_toks.size() * sizeof(int32_t)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_res, B * sizeof(ink::SpecVerifyResult)));
+    CHECK_CUDA_TEST(cudaMemcpy(d_sums, h_sums.data(), h_sums.size() * sizeof(ink::SampledRowSummary), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_cands, h_cands.data(), h_cands.size() * sizeof(ink::SampledCand), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(ink::DraftTokenDist), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_toks, h_toks.data(), h_toks.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    ink::GpuBlockVerifyParams params{};
+    params.draft_stride = num_draft;
+    params.vocab_size = V;
+    for (int b = 0; b < B; ++b) {
+        params.temps[b] = 0.7f;
+        params.top_ps[b] = 1.0f;
+        params.top_ks[b] = 4;
+        params.seeds[b] = 0x1122334455667788ULL + (uint64_t)b;
+    }
+
+    ink::launch_gpu_block_verify(d_sums, d_cands, d_q, d_toks, d_res, B, L, params, 0);
+    CHECK_CUDA_TEST(cudaDeviceSynchronize());
+
+    ink::SpecVerifyResult h_res[2];
+    CHECK_CUDA_TEST(cudaMemcpy(h_res, d_res, B * sizeof(ink::SpecVerifyResult), cudaMemcpyDeviceToHost));
+    for (int b = 0; b < B; ++b) {
+        EXPECT_TRUE(h_res[b].accepted == num_draft);
+        EXPECT_TRUE(h_res[b].next_token >= 2 && h_res[b].next_token <= 5);
+    }
+
+    cudaFree(d_sums); cudaFree(d_cands); cudaFree(d_q); cudaFree(d_toks); cudaFree(d_res);
+}
+
 int main() {
     run_test("test_dflash2_concat_taps", test_dflash2_concat_taps);
     run_test("test_dflash2_grouped_dyn_conv", test_dflash2_grouped_dyn_conv);
@@ -2833,6 +3033,9 @@ int main() {
     run_test("test_dflash2_topk16_full_vocab_200k", test_dflash2_topk16_full_vocab_200k);
     run_test("test_batched_conv_state_rollback_kernel", test_batched_conv_state_rollback_kernel);
     run_test("test_blackwell_moe_nvfp4_tc_bm16_parity", test_blackwell_moe_nvfp4_tc_bm16_parity);
+    run_test("test_bf16x_lm_head_cuda_parity", test_bf16x_lm_head_cuda_parity);
+    run_test("test_dflash2_keyed_select_and_preconf_cuda", test_dflash2_keyed_select_and_preconf_cuda);
+    run_test("test_gpu_block_verify_kernel_cuda", test_gpu_block_verify_kernel_cuda);
     printf("CUDA DFlash2 tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

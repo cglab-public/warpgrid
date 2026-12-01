@@ -4290,6 +4290,7 @@ void Inkling2Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_dra
                 h_out_q[i].count = 1;
                 h_out_q[i].probs[0] = 1.0f;
                 h_out_q[i].ids[0] = h_out_drafts[i];
+                h_out_q[i].pre_conf = 1.0f;
             }
         }
     }

@@ -1,4 +1,5 @@
 #include "../src/auth.hpp"
+#include "../src/bf16x.hpp"
 #include "../src/config.hpp"
 #include "../src/json.hpp"
 #include "../src/prefix_cache.hpp"
@@ -1581,12 +1582,170 @@ static void test_block_verification_exact_enumeration_and_monte_carlo() {
 }
 
 static void test_dflash2_prose_decode_policies() {
-    EXPECT_EQ(ink::default_dflash2_hot_vocab_size(200058), 0);
+    EXPECT_EQ(ink::default_dflash2_hot_vocab_size(200058), 65536);
+    EXPECT_EQ(ink::default_dflash2_hot_vocab_size(32000), 0);
     EXPECT_EQ(ink::select_batch_verify_k(true, 1, 7, 100, 2048), 7);
     EXPECT_EQ(ink::select_batch_verify_k(true, 8, 7, 100, 2048), 7);
     EXPECT_EQ(ink::select_batch_verify_k(true, 8, 5, 100, 2048), 5);
     EXPECT_EQ(ink::select_batch_verify_k(true, 8, 7, 3, 2048), 3);
     EXPECT_EQ(ink::select_batch_verify_k(false, 2, 7, 100, 2048), 3);
+}
+
+static void test_keyed_gumbel_coupling_exact_distribution() {
+    const std::vector<std::pair<double, int32_t>> p = {
+        {0.42, 10}, {0.28, 25}, {0.18, 41}, {0.08, 77}, {0.04, 103}
+    };
+    const std::vector<std::pair<double, int32_t>> q = {
+        {0.36, 10}, {0.34, 25}, {0.15, 41}, {0.10, 77}, {0.05, 103}
+    };
+    const int N = 100000;
+    double counts[5] = {};
+    int accepted = 0;
+    const int32_t ids[5] = {10, 25, 41, 77, 103};
+    for (int it = 0; it < N; ++it) {
+        uint64_t seed = 0x9e3779b97f4a7c15ULL ^ (uint64_t)it;
+        int32_t draft_tok = ink::sample_keyed_gumbel_from_dist(q, seed, 0);
+        int32_t ref_tok = ink::sample_keyed_gumbel_from_dist(p, seed, 0);
+        std::vector<std::vector<std::pair<double, int32_t>>> td = {p, p};
+        int32_t drafts[1] = {draft_tok};
+        auto res = ink::speculative_verify_keyed_coupling(td, drafts, 1, seed, 0);
+        int32_t emitted = (res.accepted > 0) ? drafts[0] : res.next_token;
+        EXPECT_EQ(emitted, ref_tok);
+        if (res.accepted > 0) ++accepted;
+        for (int k = 0; k < 5; ++k) {
+            if (emitted == ids[k]) counts[k] += 1.0 / (double)N;
+        }
+    }
+    for (int k = 0; k < 5; ++k) {
+        EXPECT_TRUE(std::abs(counts[k] - p[(size_t)k].first) < 0.006);
+    }
+    double accept_rate = (double)accepted / (double)N;
+    EXPECT_TRUE(accept_rate > 0.85);
+}
+
+static void test_full_vocab_block_verify_exact_enumeration() {
+    const int V = 6;
+    const int C = 3;
+    const double p1[V] = {0.30, 0.25, 0.15, 0.14, 0.10, 0.06};
+    const double q1[C] = {0.45, 0.35, 0.20};
+    const double p2[V][V] = {
+        {0.25, 0.20, 0.15, 0.18, 0.12, 0.10},
+        {0.15, 0.30, 0.20, 0.15, 0.10, 0.10},
+        {0.20, 0.15, 0.30, 0.15, 0.12, 0.08},
+        {0.35, 0.15, 0.10, 0.20, 0.10, 0.10},
+        {0.10, 0.25, 0.25, 0.15, 0.15, 0.10},
+        {0.20, 0.20, 0.20, 0.15, 0.15, 0.10}
+    };
+    const double q2[C][C] = {
+        {0.40, 0.35, 0.25},
+        {0.25, 0.45, 0.30},
+        {0.30, 0.25, 0.45}
+    };
+    const int N = 150000;
+    std::mt19937 rng(20261202);
+    double mc_joint[V][V] = {};
+    auto make_cand_dist = [&](const double* q) {
+        std::vector<std::pair<double, int32_t>> d;
+        for (int i = 0; i < C; ++i) d.push_back({q[i], i});
+        return d;
+    };
+    auto compress_row = [&](const double* p, std::mt19937& r) {
+        double out_mass = 0.0;
+        for (int i = C; i < V; ++i) out_mass += p[i];
+        std::vector<std::pair<double, int32_t>> out_dist;
+        for (int i = C; i < V; ++i) out_dist.push_back({p[i] / out_mass, i});
+        int32_t out_tok = ink::sample_from_distribution(out_dist, r);
+        std::vector<std::pair<double, int32_t>> cand_probs;
+        for (int i = 0; i < C; ++i) cand_probs.push_back({p[i], i});
+        return ink::build_compressed_full_vocab_dist(cand_probs, out_mass, out_tok);
+    };
+    for (int it = 0; it < N; ++it) {
+        auto q1_d = make_cand_dist(q1);
+        int32_t x1 = ink::sample_from_distribution(q1_d, rng);
+        auto q2_d = make_cand_dist(q2[x1]);
+        int32_t x2 = ink::sample_from_distribution(q2_d, rng);
+        int32_t drafts[2] = {x1, x2};
+        auto c1 = compress_row(p1, rng);
+        auto c2 = compress_row(p2[x1], rng);
+        auto c3 = compress_row(p1, rng);
+        std::vector<std::vector<std::pair<double, int32_t>>> td = {c1, c2, c3};
+        std::vector<std::vector<std::pair<double, int32_t>>> qd = {q1_d, q2_d};
+        auto res = ink::speculative_block_verify_distributions(td, qd, drafts, 2, rng);
+        int32_t y1 = 0, y2 = 0;
+        if (res.accepted == 2) {
+            y1 = x1;
+            y2 = x2;
+        } else if (res.accepted == 1) {
+            y1 = x1;
+            y2 = res.next_token;
+        } else {
+            y1 = res.next_token;
+            std::vector<std::pair<double, int32_t>> p2_full;
+            for (int v = 0; v < V; ++v) p2_full.push_back({p2[y1][v], v});
+            y2 = ink::sample_from_distribution(p2_full, rng);
+        }
+        mc_joint[y1][y2] += 1.0 / (double)N;
+    }
+    for (int y1 = 0; y1 < V; ++y1) {
+        for (int y2 = 0; y2 < V; ++y2) {
+            EXPECT_TRUE(std::abs(mc_joint[y1][y2] - p1[y1] * p2[y1][y2]) < 0.008);
+        }
+    }
+}
+
+static void test_vcap_calibrated_verify_width() {
+    float high_conf[7] = {0.95f, 0.94f, 0.93f, 0.92f, 0.90f, 0.88f, 0.85f};
+    float low_conf[7] = {0.40f, 0.25f, 0.15f, 0.10f, 0.08f, 0.05f, 0.04f};
+    EXPECT_EQ(ink::select_vcap_verify_k(1, 7, 100, 2048, high_conf, 7), 7);
+    int k_low = ink::select_vcap_verify_k(1, 7, 100, 2048, low_conf, 7);
+    EXPECT_TRUE(k_low >= 1 && k_low <= 3);
+
+    float prose_c8[8 * 7];
+    const float prose_row[7] = {0.62f, 0.52f, 0.45f, 0.40f, 0.36f, 0.32f, 0.28f};
+    for (int b = 0; b < 8; ++b) {
+        for (int j = 0; j < 7; ++j) prose_c8[b * 7 + j] = prose_row[j];
+    }
+    int k_c8 = ink::select_vcap_verify_k(8, 7, 100, 2048, prose_c8, 7);
+    EXPECT_TRUE(k_c8 >= 1 && k_c8 <= 4);
+    float high_c8[8 * 7];
+    for (int b = 0; b < 8; ++b) {
+        for (int j = 0; j < 7; ++j) high_c8[b * 7 + j] = high_conf[j];
+    }
+    EXPECT_EQ(ink::select_vcap_verify_k(8, 7, 2, 2048, high_c8, 7), 2);
+    EXPECT_EQ(ink::select_vcap_verify_k(8, 7, 100, 24, high_c8, 7), 2);
+}
+
+static void test_bf16x_encode_decode_bit_exact() {
+    const int N = 19;
+    const int K = 64;
+    std::vector<uint16_t> src((size_t)N * (size_t)K, 0);
+    for (int n = 0; n < N; ++n) {
+        for (int k = 0; k < K; ++k) {
+            if (n < 8 && k < 32) {
+                uint16_t exp = (uint16_t)(115 + ((n + k) & 7));
+                uint16_t sign = (uint16_t)(((n ^ k) & 1) << 15);
+                uint16_t mant = (uint16_t)((n * 13 + k * 7) & 0x7F);
+                src[(size_t)n * K + k] = (uint16_t)(sign | (exp << 7) | mant);
+            } else if (n >= 8 && n < 16 && k < 32) {
+                uint16_t exp = (uint16_t)((k == 0) ? 90 : (120 + (k & 3)));
+                uint16_t sign = (uint16_t)((k & 1) << 15);
+                uint16_t mant = (uint16_t)((n * 5 + k) & 0x7F);
+                src[(size_t)n * K + k] = (uint16_t)(sign | (exp << 7) | mant);
+            } else {
+                uint16_t exp = (uint16_t)(118 + ((n * 3 + k) % 12));
+                uint16_t mant = (uint16_t)((n + k * 11) & 0x7F);
+                src[(size_t)n * K + k] = (uint16_t)((exp << 7) | mant);
+            }
+        }
+    }
+    ink::Bf16xBuffer encoded = ink::bf16x_encode_host(src.data(), N, K);
+    EXPECT_TRUE(encoded.num_raw_tiles >= 1);
+    EXPECT_TRUE(encoded.num_tiles == (size_t)((N + 7) / 8) * (size_t)(K / 32));
+    std::vector<uint16_t> decoded((size_t)N * (size_t)K, 0xFFFF);
+    ink::bf16x_decode_host(encoded, decoded.data());
+    for (size_t i = 0; i < src.size(); ++i) {
+        EXPECT_EQ(decoded[i], src[i]);
+    }
 }
 
 int main() {
@@ -1620,6 +1779,10 @@ int main() {
     run_test("test_inkling_loop_mitigations", test_inkling_loop_mitigations);
     run_test("test_block_verification_exact_enumeration_and_monte_carlo", test_block_verification_exact_enumeration_and_monte_carlo);
     run_test("test_dflash2_prose_decode_policies", test_dflash2_prose_decode_policies);
+    run_test("test_keyed_gumbel_coupling_exact_distribution", test_keyed_gumbel_coupling_exact_distribution);
+    run_test("test_full_vocab_block_verify_exact_enumeration", test_full_vocab_block_verify_exact_enumeration);
+    run_test("test_vcap_calibrated_verify_width", test_vcap_calibrated_verify_width);
+    run_test("test_bf16x_encode_decode_bit_exact", test_bf16x_encode_decode_bit_exact);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
