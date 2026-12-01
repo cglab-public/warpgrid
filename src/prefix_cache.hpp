@@ -442,15 +442,15 @@ inline int default_dflash2_hot_vocab_size(int vocab_size) {
 
 inline double vcap_verify_cost_ms(int batch_size, int L) {
     static constexpr double kRowCost[65] = {
-        22.0, 24.0, 31.0, 34.0, 37.5, 41.0, 44.0, 46.5,
-        48.5, 60.0, 64.0, 66.0, 68.0, 70.0, 72.0, 74.0,
-        72.0, 74.0, 76.0, 78.0, 80.0, 82.0, 84.0, 86.0,
-        88.0, 90.0, 92.0, 94.0, 96.0, 97.5, 99.0, 100.5,
-        102.0, 103.5, 105.0, 106.5, 108.0, 109.0, 110.0, 111.0,
-        112.0, 113.5, 115.0, 116.5, 118.0, 119.5, 121.0, 122.5,
-        124.0, 125.0, 126.0, 127.0, 128.0, 129.0, 130.0, 131.0,
-        132.0, 133.0, 134.0, 135.0, 136.0, 137.0, 138.0, 139.0,
-        140.0
+        19.0, 20.5, 25.0, 27.8, 31.0, 34.0, 37.0, 39.8,
+        42.5, 54.0, 58.0, 60.0, 62.0, 64.0, 66.0, 68.0,
+        66.0, 68.0, 70.0, 72.0, 74.0, 76.0, 78.0, 80.0,
+        82.0, 84.0, 86.0, 88.0, 90.0, 91.5, 93.0, 94.5,
+        96.0, 97.5, 99.0, 100.5, 102.0, 103.0, 104.0, 105.0,
+        106.0, 107.5, 109.0, 110.5, 112.0, 113.5, 115.0, 116.5,
+        118.0, 119.0, 120.0, 121.0, 122.0, 123.0, 124.0, 125.0,
+        126.0, 127.0, 128.0, 129.0, 130.0, 131.0, 132.0, 133.0,
+        134.0
     };
     int rows = batch_size * L;
     if (rows < 1) rows = 1;
@@ -459,12 +459,12 @@ inline double vcap_verify_cost_ms(int batch_size, int L) {
 }
 
 inline double vcap_draft_cost_ms(int batch_size) {
-    if (batch_size <= 1) return 1.5;
-    if (batch_size == 2) return 1.7;
-    if (batch_size <= 4) return 2.0;
-    if (batch_size <= 8) return 2.4;
-    if (batch_size <= 16) return 3.2;
-    return 4.2;
+    if (batch_size <= 1) return 2.0;
+    if (batch_size == 2) return 2.2;
+    if (batch_size <= 4) return 2.5;
+    if (batch_size <= 8) return 2.9;
+    if (batch_size <= 16) return 3.6;
+    return 4.5;
 }
 
 inline int select_vcap_verify_k(

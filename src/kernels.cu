@@ -81,6 +81,11 @@ __device__ __forceinline__ float ue8m0_to_f32(uint8_t e) {
     return __uint_as_float(bits);
 }
 
+__device__ __forceinline__ __nv_bfloat162 e2m1x2_to_bf16x2(uint32_t byte_val) {
+    float2 f2 = e2m1x2_to_f32x2(byte_val);
+    return __floats2bfloat162_rn(f2.x, f2.y);
+}
+
 // ============================================================================
 // 1. Embed + RMSNorm & standalone RMSNorm & Add
 // ============================================================================
@@ -6267,7 +6272,7 @@ void launch_attention(
     if (T >= 1 && T <= 10 && !is_local && head_dim == 128 && n_heads == n_kv_heads * 3 &&
         k_cache_fp8 != nullptr && v_cache_fp8 != nullptr && block_table != nullptr &&
         split_scratch != nullptr && qrgs_stride == 0) {
-        int num_splits = (n_kv_heads <= 4) ? 24 : 18;
+        int num_splits = (n_kv_heads <= 4) ? 24 : 12;
         if (!d_pos) {
             int total_pages = (start_pos + T + 63) >> 6;
             num_splits = max(1, min(num_splits, total_pages));
@@ -7170,39 +7175,40 @@ __device__ __forceinline__ void moe_nvfp4_w13_fixed_m(
     for (int blk = sub_lane; blk < scale_D; blk += 16) {
         float bsg = e4m3_to_f32(sg[blk]);
         float bsu = e4m3_to_f32(su[blk]);
-        uint2 bg = *reinterpret_cast<const uint2*>(wg + blk * 8);
-        uint2 bu = *reinterpret_cast<const uint2*>(wu + blk * 8);
+        uint2 bg = __ldcs(reinterpret_cast<const uint2*>(wg + blk * 8));
+        uint2 bu = __ldcs(reinterpret_cast<const uint2*>(wu + blk * 8));
 
-        float2 gf[8], uf[8];
+        __nv_bfloat162 gb[8], ub[8];
         #pragma unroll
         for (int b = 0; b < 4; ++b) {
-            gf[b]     = e2m1x2_to_f32x2((bg.x >> (b * 8)) & 0xFF);
-            uf[b]     = e2m1x2_to_f32x2((bu.x >> (b * 8)) & 0xFF);
-            gf[4 + b] = e2m1x2_to_f32x2((bg.y >> (b * 8)) & 0xFF);
-            uf[4 + b] = e2m1x2_to_f32x2((bu.y >> (b * 8)) & 0xFF);
+            gb[b]     = e2m1x2_to_bf16x2((bg.x >> (b * 8)) & 0xFF);
+            ub[b]     = e2m1x2_to_bf16x2((bu.x >> (b * 8)) & 0xFF);
+            gb[4 + b] = e2m1x2_to_bf16x2((bg.y >> (b * 8)) & 0xFF);
+            ub[4 + b] = e2m1x2_to_bf16x2((bu.y >> (b * 8)) & 0xFF);
         }
 
         #pragma unroll
         for (int m = 0; m < M; ++m) {
-            uint4 x0 = xr4[m][blk * 2 + 0];
-            uint4 x1 = xr4[m][blk * 2 + 1];
+            uint4 x0 = __ldg(&xr4[m][blk * 2 + 0]);
+            uint4 x1 = __ldg(&xr4[m][blk * 2 + 1]);
             const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
             const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-            float lg = 0.0f, lu = 0.0f;
+            __nv_bfloat162 sg2 = __hmul2(gb[0], xp0[0]);
+            __nv_bfloat162 su2 = __hmul2(ub[0], xp0[0]);
             #pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                float2 xf = __bfloat1622float2(xp0[b]);
-                lg = fmaf(gf[b].x, xf.x, fmaf(gf[b].y, xf.y, lg));
-                lu = fmaf(uf[b].x, xf.x, fmaf(uf[b].y, xf.y, lu));
+            for (int b = 1; b < 4; ++b) {
+                sg2 = __hfma2(gb[b], xp0[b], sg2);
+                su2 = __hfma2(ub[b], xp0[b], su2);
             }
             #pragma unroll
             for (int b = 0; b < 4; ++b) {
-                float2 xf = __bfloat1622float2(xp1[b]);
-                lg = fmaf(gf[4 + b].x, xf.x, fmaf(gf[4 + b].y, xf.y, lg));
-                lu = fmaf(uf[4 + b].x, xf.x, fmaf(uf[4 + b].y, xf.y, lu));
+                sg2 = __hfma2(gb[4 + b], xp1[b], sg2);
+                su2 = __hfma2(ub[4 + b], xp1[b], su2);
             }
-            acc_g[m] = fmaf(lg, bsg, acc_g[m]);
-            acc_u[m] = fmaf(lu, bsu, acc_u[m]);
+            float2 fg = __bfloat1622float2(sg2);
+            float2 fu = __bfloat1622float2(su2);
+            acc_g[m] = fmaf(fg.x + fg.y, bsg, acc_g[m]);
+            acc_u[m] = fmaf(fu.x + fu.y, bsu, acc_u[m]);
         }
     }
 
@@ -7257,6 +7263,10 @@ __global__ void moe_small_batch_nvfp4_w13_kernel(
     if (cnt == 2) { moe_nvfp4_w13_fixed_m<2>(x, topk_weights, wg, wu, sg, su, entry, act_out, j, sub_lane, scale_D, D, inter, K, gscale, gate_cap, up_cap); return; }
     if (cnt == 3) { moe_nvfp4_w13_fixed_m<3>(x, topk_weights, wg, wu, sg, su, entry, act_out, j, sub_lane, scale_D, D, inter, K, gscale, gate_cap, up_cap); return; }
     if (cnt == 4) { moe_nvfp4_w13_fixed_m<4>(x, topk_weights, wg, wu, sg, su, entry, act_out, j, sub_lane, scale_D, D, inter, K, gscale, gate_cap, up_cap); return; }
+    if (cnt == 5) { moe_nvfp4_w13_fixed_m<5>(x, topk_weights, wg, wu, sg, su, entry, act_out, j, sub_lane, scale_D, D, inter, K, gscale, gate_cap, up_cap); return; }
+    if (cnt == 6) { moe_nvfp4_w13_fixed_m<6>(x, topk_weights, wg, wu, sg, su, entry, act_out, j, sub_lane, scale_D, D, inter, K, gscale, gate_cap, up_cap); return; }
+    if (cnt == 7) { moe_nvfp4_w13_fixed_m<7>(x, topk_weights, wg, wu, sg, su, entry, act_out, j, sub_lane, scale_D, D, inter, K, gscale, gate_cap, up_cap); return; }
+    if (cnt == 8) { moe_nvfp4_w13_fixed_m<8>(x, topk_weights, wg, wu, sg, su, entry, act_out, j, sub_lane, scale_D, D, inter, K, gscale, gate_cap, up_cap); return; }
 
     for (int base = 0; base < cnt; base += 8) {
         int m_cnt = min(8, cnt - base);
@@ -7342,31 +7352,30 @@ __device__ __forceinline__ void moe_nvfp4_w2_fixed_m(
     }
     for (int blk = sub_lane; blk < scale_I; blk += 8) {
         float bs = e4m3_to_f32(s2r[blk]);
-        uint2 bw = *reinterpret_cast<const uint2*>(w2r + blk * 8);
-        float2 f[8];
+        uint2 bw = __ldcs(reinterpret_cast<const uint2*>(w2r + blk * 8));
+        __nv_bfloat162 fb[8];
         #pragma unroll
         for (int b = 0; b < 4; ++b) {
-            f[b]     = e2m1x2_to_f32x2((bw.x >> (b * 8)) & 0xFF);
-            f[4 + b] = e2m1x2_to_f32x2((bw.y >> (b * 8)) & 0xFF);
+            fb[b]     = e2m1x2_to_bf16x2((bw.x >> (b * 8)) & 0xFF);
+            fb[4 + b] = e2m1x2_to_bf16x2((bw.y >> (b * 8)) & 0xFF);
         }
         #pragma unroll
         for (int m = 0; m < M; ++m) {
-            uint4 a0 = ar4[m][blk * 2 + 0];
-            uint4 a1 = ar4[m][blk * 2 + 1];
+            uint4 a0 = __ldg(&ar4[m][blk * 2 + 0]);
+            uint4 a1 = __ldg(&ar4[m][blk * 2 + 1]);
             const __nv_bfloat162* ap0 = reinterpret_cast<const __nv_bfloat162*>(&a0);
             const __nv_bfloat162* ap1 = reinterpret_cast<const __nv_bfloat162*>(&a1);
-            float loc = 0.0f;
+            __nv_bfloat162 s2 = __hmul2(fb[0], ap0[0]);
             #pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                float2 af = __bfloat1622float2(ap0[b]);
-                loc = fmaf(f[b].x, af.x, fmaf(f[b].y, af.y, loc));
+            for (int b = 1; b < 4; ++b) {
+                s2 = __hfma2(fb[b], ap0[b], s2);
             }
             #pragma unroll
             for (int b = 0; b < 4; ++b) {
-                float2 af = __bfloat1622float2(ap1[b]);
-                loc = fmaf(f[4 + b].x, af.x, fmaf(f[4 + b].y, af.y, loc));
+                s2 = __hfma2(fb[4 + b], ap1[b], s2);
             }
-            acc[m] = fmaf(loc, bs, acc[m]);
+            float2 sf = __bfloat1622float2(s2);
+            acc[m] = fmaf(sf.x + sf.y, bs, acc[m]);
         }
     }
     #pragma unroll
@@ -7407,6 +7416,10 @@ __global__ void moe_small_batch_nvfp4_w2_kernel(
     if (cnt == 2) { moe_nvfp4_w2_fixed_m<2>(act_in, w2r, s2r, entry, out_fp32, d, sub_lane, scale_I, D, inter, K, gscale); return; }
     if (cnt == 3) { moe_nvfp4_w2_fixed_m<3>(act_in, w2r, s2r, entry, out_fp32, d, sub_lane, scale_I, D, inter, K, gscale); return; }
     if (cnt == 4) { moe_nvfp4_w2_fixed_m<4>(act_in, w2r, s2r, entry, out_fp32, d, sub_lane, scale_I, D, inter, K, gscale); return; }
+    if (cnt == 5) { moe_nvfp4_w2_fixed_m<5>(act_in, w2r, s2r, entry, out_fp32, d, sub_lane, scale_I, D, inter, K, gscale); return; }
+    if (cnt == 6) { moe_nvfp4_w2_fixed_m<6>(act_in, w2r, s2r, entry, out_fp32, d, sub_lane, scale_I, D, inter, K, gscale); return; }
+    if (cnt == 7) { moe_nvfp4_w2_fixed_m<7>(act_in, w2r, s2r, entry, out_fp32, d, sub_lane, scale_I, D, inter, K, gscale); return; }
+    if (cnt == 8) { moe_nvfp4_w2_fixed_m<8>(act_in, w2r, s2r, entry, out_fp32, d, sub_lane, scale_I, D, inter, K, gscale); return; }
 
     for (int base = 0; base < cnt; base += 8) {
         int m_cnt = min(8, cnt - base);
@@ -11622,7 +11635,7 @@ __global__ void fp8_small_gemm_kernel(
     for (int m = 0; m < M_CONST; ++m) acc[m] = 0.0f;
 
     for (int i = sub_lane; i < k16; i += 16) {
-        uint4 wv = w16[i];
+        uint4 wv = __ldcs(&w16[i]);
         const __nv_fp8x2_storage_t* wp = reinterpret_cast<const __nv_fp8x2_storage_t*>(&wv);
         float2 wf[8];
         #pragma unroll
@@ -11633,8 +11646,8 @@ __global__ void fp8_small_gemm_kernel(
         #pragma unroll
         for (int m = 0; m < M_CONST; ++m) {
             const uint4* xm = reinterpret_cast<const uint4*>(X + (int64_t)m * K);
-            uint4 x0 = xm[i * 2 + 0];
-            uint4 x1 = xm[i * 2 + 1];
+            uint4 x0 = __ldg(&xm[i * 2 + 0]);
+            uint4 x1 = __ldg(&xm[i * 2 + 1]);
             const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
             const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
             #pragma unroll
@@ -14073,37 +14086,33 @@ __global__ void nvfp4_w4a16_small_gemm_kernel(
     for (int m = 0; m < M_CONST; ++m) acc[m] = 0.0f;
 
     for (int blk = lane; blk < K_s; blk += 32) {
-        uint2 w8 = *reinterpret_cast<const uint2*>(w_row + blk * 8);
+        uint2 w8 = __ldcs(reinterpret_cast<const uint2*>(w_row + blk * 8));
         float sc = e4m3_to_f32(sc_row[blk]);
-        float wv[16];
+        __nv_bfloat162 wb[8];
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
-            float2 d0 = nvfp4_byte_to_f32x2(static_cast<uint8_t>((w8.x >> (p * 8)) & 0xFFu));
-            float2 d1 = nvfp4_byte_to_f32x2(static_cast<uint8_t>((w8.y >> (p * 8)) & 0xFFu));
-            wv[2 * p + 0] = d0.x;
-            wv[2 * p + 1] = d0.y;
-            wv[8 + 2 * p + 0] = d1.x;
-            wv[8 + 2 * p + 1] = d1.y;
+            wb[p]     = e2m1x2_to_bf16x2((w8.x >> (p * 8)) & 0xFFu);
+            wb[4 + p] = e2m1x2_to_bf16x2((w8.y >> (p * 8)) & 0xFFu);
         }
         int k_off = blk * 16;
         #pragma unroll
         for (int m = 0; m < M_CONST; ++m) {
             const uint4* xp = reinterpret_cast<const uint4*>(X + static_cast<int64_t>(m) * K + k_off);
-            uint4 x0 = xp[0];
-            uint4 x1 = xp[1];
+            uint4 x0 = __ldg(&xp[0]);
+            uint4 x1 = __ldg(&xp[1]);
             const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
             const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-            float sum = 0.0f;
+            __nv_bfloat162 s2 = __hmul2(wb[0], p0[0]);
+            #pragma unroll
+            for (int i = 1; i < 4; ++i) {
+                s2 = __hfma2(wb[i], p0[i], s2);
+            }
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                float2 f0 = __bfloat1622float2(p0[i]);
-                float2 f1 = __bfloat1622float2(p1[i]);
-                sum = fmaf(f0.x, wv[2 * i + 0], sum);
-                sum = fmaf(f0.y, wv[2 * i + 1], sum);
-                sum = fmaf(f1.x, wv[8 + 2 * i + 0], sum);
-                sum = fmaf(f1.y, wv[8 + 2 * i + 1], sum);
+                s2 = __hfma2(wb[4 + i], p1[i], s2);
             }
-            acc[m] = fmaf(sum, sc, acc[m]);
+            float2 sf = __bfloat1622float2(s2);
+            acc[m] = fmaf(sf.x + sf.y, sc, acc[m]);
         }
     }
 
