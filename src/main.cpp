@@ -19,6 +19,9 @@ int main(int argc, char** argv) {
     bool profile_mode = false;
     bool no_gemv = false;
     bool no_graph = false;
+    bool head_nvfp4 = false;
+    bool draft_nvfp4 = false;
+    double kv_budget_gb = 0.0;
     int bench_tokens = 128;
     int bench_prefill = 0;
     int draft_k = 0;
@@ -76,6 +79,12 @@ int main(int argc, char** argv) {
         else if (a == "--prompt" && i + 1 < argc) bench_prompt = argv[++i];
         else if (a == "--no-gemv") no_gemv = true;
         else if (a == "--no-graph") no_graph = true;
+        else if (a == "--kv-budget-gb" && i + 1 < argc) kv_budget_gb = std::stod(argv[++i]);
+        else if (a == "--head-nvfp4") head_nvfp4 = true;
+        else if (a == "--draft-nvfp4") draft_nvfp4 = true;
+        else if (a == "--fast-fp8") {
+            head_nvfp4 = true;
+        }
     }
 
     if (api_key.empty()) {
@@ -96,6 +105,9 @@ int main(int argc, char** argv) {
         ink::Inkling2Model model;
         model.use_bf16_gemv = !no_gemv;
         model.use_cuda_graph = !no_graph;
+        model.head_nvfp4 = head_nvfp4;
+        model.draft_nvfp4 = draft_nvfp4;
+        model.kv_budget_gb = kv_budget_gb;
         model.draft_k = (draft_k == 0 && !dflash2_dir.empty()) ? 7 : draft_k;
         model.draft_vocab_file = draft_vocab_file;
         model.dflash2_dir = dflash2_dir;

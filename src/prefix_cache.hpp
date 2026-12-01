@@ -455,14 +455,16 @@ inline double vcap_verify_cost_ms(int batch_size, int L) {
     int rows = batch_size * L;
     if (rows < 1) rows = 1;
     if (rows <= 64) return kRowCost[rows];
-    return kRowCost[64] + static_cast<double>(rows - 64) * 1.0;
+    return kRowCost[64] + static_cast<double>(rows - 64) * 0.45;
 }
 
 inline double vcap_draft_cost_ms(int batch_size) {
     if (batch_size <= 1) return 1.5;
     if (batch_size == 2) return 1.7;
     if (batch_size <= 4) return 2.0;
-    return 2.4;
+    if (batch_size <= 8) return 2.4;
+    if (batch_size <= 16) return 3.2;
+    return 4.2;
 }
 
 inline int select_vcap_verify_k(
@@ -512,7 +514,8 @@ inline int select_vcap_verify_k(
 
 inline int select_batch_verify_k(bool is_dflash2, int batch_size, int max_draft_k, int min_rem, int max_batch_tokens = 2048) {
     if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;
-    int budget = std::min(max_batch_tokens, 64);
+    int row_cap = is_dflash2 ? 192 : 64;
+    int budget = std::min(max_batch_tokens, row_cap);
     int max_k_by_buf = (budget / batch_size) - 1;
     if (max_k_by_buf <= 0) return 0;
     int cap = 3;
@@ -520,6 +523,45 @@ inline int select_batch_verify_k(bool is_dflash2, int batch_size, int max_draft_
         cap = max_draft_k;
     }
     return std::min(std::min(cap, max_k_by_buf), std::min(max_draft_k, min_rem));
+}
+
+inline int compute_paged_kv_blocks(
+    int max_slots,
+    int max_seq_len,
+    int num_global_visits,
+    int n_kv_heads,
+    int head_dim,
+    double kv_budget_gb,
+    size_t fixed_kv_bytes,
+    size_t free_mem_bytes) {
+    int max_blocks_per_seq = (std::max(1, max_seq_len) + kKvBlockSize - 1) / kKvBlockSize;
+    int clamped_slots = std::max(1, max_slots);
+    int64_t full_blocks = static_cast<int64_t>(clamped_slots) * static_cast<int64_t>(max_blocks_per_seq);
+    if (num_global_visits <= 0 || n_kv_heads <= 0 || head_dim <= 0) {
+        return static_cast<int>(full_blocks);
+    }
+    size_t bytes_per_block = static_cast<size_t>(num_global_visits) * static_cast<size_t>(kKvBlockSize) *
+                             (2u * static_cast<size_t>(n_kv_heads) * static_cast<size_t>(head_dim) +
+                              2u * static_cast<size_t>(n_kv_heads) * sizeof(float));
+    if (bytes_per_block == 0) return static_cast<int>(full_blocks);
+
+    size_t global_budget_bytes = 0;
+    if (kv_budget_gb > 0.0) {
+        size_t total_budget = static_cast<size_t>(kv_budget_gb * 1024.0 * 1024.0 * 1024.0);
+        global_budget_bytes = (total_budget > fixed_kv_bytes) ? (total_budget - fixed_kv_bytes) : 0;
+    } else if (clamped_slots > 8 && free_mem_bytes > 0) {
+        size_t reserve = std::max<size_t>(16ULL << 30, free_mem_bytes / 4);
+        size_t avail = (free_mem_bytes > reserve) ? (free_mem_bytes - reserve) : 0;
+        global_budget_bytes = (avail > fixed_kv_bytes) ? (avail - fixed_kv_bytes) : 0;
+    } else {
+        return static_cast<int>(full_blocks);
+    }
+
+    int64_t budgeted = static_cast<int64_t>(global_budget_bytes / bytes_per_block);
+    int64_t min_blocks = static_cast<int64_t>(max_blocks_per_seq);
+    if (budgeted < min_blocks) budgeted = min_blocks;
+    if (budgeted > full_blocks) budgeted = full_blocks;
+    return static_cast<int>(budgeted);
 }
 
 inline int cacheable_text_prefix_len(const std::vector<int32_t>& prompt_ids,
