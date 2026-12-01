@@ -651,7 +651,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     d_attn_out = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
     d_mlp_raw = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
     d_mlp_out = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
-    d_split_scratch = (float*)alloc_gpu((size_t)std::max(64, max_slots) * cfg.num_attention_heads * 16 * (cfg.head_dim + 2) * sizeof(float));
+    size_t split_slots = std::max((size_t)std::max(64, max_slots) * 16, (size_t)16 * 32);
+    d_split_scratch = (float*)alloc_gpu(split_slots * cfg.num_attention_heads * (cfg.head_dim + 2) * sizeof(float));
 
     d_topk_ids = (int32_t*)alloc_gpu((size_t)T * cfg.num_experts_per_tok * sizeof(int32_t));
     d_topk_weights = (float*)alloc_gpu((size_t)T * cfg.num_experts_per_tok * sizeof(float));
