@@ -45,6 +45,12 @@ struct LayerWeights {
     uint8_t* w_kv_mxfp8_sc = nullptr;
     uint8_t* wo_mxfp8 = nullptr;
     uint8_t* wo_mxfp8_sc = nullptr;
+    uint8_t* w_qrgs_fp4 = nullptr;
+    uint8_t* w_qrgs_fp4_sc = nullptr;
+    uint8_t* w_kv_fp4 = nullptr;
+    uint8_t* w_kv_fp4_sc = nullptr;
+    uint8_t* wo_fp4 = nullptr;
+    uint8_t* wo_fp4_sc = nullptr;
     int qrgs_pad = 0;
     __nv_bfloat16* wq = nullptr;        // [3072, 2304] (aliases w_qrgs)
     __nv_bfloat16* wk = nullptr;        // [1024, 2304] (aliases w_kv)
@@ -303,6 +309,8 @@ public:
     bool use_cuda_graph = true;
     bool head_nvfp4 = false;
     bool draft_nvfp4 = false;
+    bool dense_nvfp4 = false;
+    bool moe_nvfp4 = false;
     double kv_budget_gb = 0.0;
     bool profile_stages = false;
 
