@@ -33,6 +33,9 @@ public:
     std::string tp_master;
     bool use_bf16_gemv = true;
     bool use_cuda_graph = true;
+    bool head_nvfp4 = false;
+    bool draft_nvfp4 = false;
+    double kv_budget_gb = 0.0;
     bool profile_stages = false;
 
     Inkling2Model();

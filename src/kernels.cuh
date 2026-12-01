@@ -606,4 +606,20 @@ void launch_gpu_block_verify(
     GpuBlockVerifyParams params,
     cudaStream_t stream);
 
+void launch_quantize_bf16_to_nvfp4(
+    const __nv_bfloat16* src,
+    uint8_t* dst_fp4,
+    uint8_t* dst_scale,
+    int N, int K,
+    cudaStream_t stream);
+
+void launch_nvfp4_w4a16_gemm(
+    const __nv_bfloat16* x,
+    const uint8_t* w_fp4,
+    const uint8_t* w_scale,
+    __nv_bfloat16* out_bf16,
+    float* out_fp32,
+    int M, int N, int K,
+    cudaStream_t stream);
+
 } // namespace ink
