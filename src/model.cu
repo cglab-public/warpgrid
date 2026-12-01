@@ -291,6 +291,18 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             lw.wo_sc  = (float*)alloc_gpu((size_t)D * sizeof(float));
             launch_quantize_bf16_to_fp8_rowwise(lw.wo, lw.wo_fp8, lw.wo_sc, D, q_dim, stream);
 
+            if (dense_nvfp4 && (D % 32) == 0 && (q_dim % 32) == 0) {
+                lw.w_qrgs_fp4 = (uint8_t*)alloc_gpu((size_t)qrgs_dim * (D / 2));
+                lw.w_qrgs_fp4_sc = (uint8_t*)alloc_gpu((size_t)qrgs_dim * (D / 16));
+                launch_quantize_bf16_to_nvfp4(lw.w_qrgs, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, qrgs_dim, D, stream);
+                lw.w_kv_fp4 = (uint8_t*)alloc_gpu((size_t)(2 * kv_dim) * (D / 2));
+                lw.w_kv_fp4_sc = (uint8_t*)alloc_gpu((size_t)(2 * kv_dim) * (D / 16));
+                launch_quantize_bf16_to_nvfp4(lw.w_kv, lw.w_kv_fp4, lw.w_kv_fp4_sc, 2 * kv_dim, D, stream);
+                lw.wo_fp4 = (uint8_t*)alloc_gpu((size_t)D * (q_dim / 2));
+                lw.wo_fp4_sc = (uint8_t*)alloc_gpu((size_t)D * (q_dim / 16));
+                launch_quantize_bf16_to_nvfp4(lw.wo, lw.wo_fp4, lw.wo_fp4_sc, D, q_dim, stream);
+            }
+
             lw.qrgs_pad = ((qrgs_dim + 127) / 128) * 128;
             if ((D % 128) == 0 && (kv_dim % 128) == 0 && (q_dim % 128) == 0) {
                 lw.w_qrgs_mxfp8 = (uint8_t*)alloc_gpu((size_t)lw.qrgs_pad * D);
@@ -398,17 +410,38 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         lw.gate_bias = (float*)st.load_to_gpu(p + "mlp.gate.bias", scratch);
 
         lw.is_mxfp8 = (st.info(p + "mlp.experts.w13_weight").dtype == "F8_E4M3");
+        bool convert_mxfp8 = lw.is_mxfp8 && moe_nvfp4 &&
+                             ((2 * tp.inter_local) % 128 == 0) && (cfg.hidden_size % 128 == 0) &&
+                             ((cfg.hidden_size / 16) % 4 == 0) && ((tp.inter_local / 16) % 4 == 0);
+        uint8_t* tmp_mxfp8_w13 = nullptr;
+        uint8_t* tmp_mxfp8_s13 = nullptr;
+        uint8_t* tmp_mxfp8_w2 = nullptr;
+        uint8_t* tmp_mxfp8_s2 = nullptr;
         if (tp_size == 1) {
-            lw.w13_weight = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w13_weight", scratch);
-            lw.w13_scale  = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w13_weight_scale", scratch);
-            lw.w2_weight  = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w2_weight", scratch);
-            lw.w2_scale   = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w2_weight_scale", scratch);
+            if (convert_mxfp8) {
+                auto load_tmp_gpu = [&](const std::string& name) -> uint8_t* {
+                    st.load_to_host(name, scratch);
+                    uint8_t* d_p = nullptr;
+                    CHECK_CUDA(cudaMalloc(&d_p, scratch.size()));
+                    CHECK_CUDA(cudaMemcpy(d_p, scratch.data(), scratch.size(), cudaMemcpyHostToDevice));
+                    return d_p;
+                };
+                tmp_mxfp8_w13 = load_tmp_gpu(p + "mlp.experts.w13_weight");
+                tmp_mxfp8_s13 = load_tmp_gpu(p + "mlp.experts.w13_weight_scale");
+                tmp_mxfp8_w2  = load_tmp_gpu(p + "mlp.experts.w2_weight");
+                tmp_mxfp8_s2  = load_tmp_gpu(p + "mlp.experts.w2_weight_scale");
+            } else {
+                lw.w13_weight = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w13_weight", scratch);
+                lw.w13_scale  = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w13_weight_scale", scratch);
+                lw.w2_weight  = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w2_weight", scratch);
+                lw.w2_scale   = (uint8_t*)st.load_to_gpu(p + "mlp.experts.w2_weight_scale", scratch);
+            }
         } else {
             int E = cfg.n_routed_experts;
             int D = cfg.hidden_size;
             int full_inter = cfg.intermediate_size;
             int loc_inter = tp.inter_local;
-            auto load_w13_sharded = [&](const std::string& name, size_t row_bytes) -> uint8_t* {
+            auto load_w13_sharded = [&](const std::string& name, size_t row_bytes, bool temp_alloc) -> uint8_t* {
                 st.load_to_host(name, scratch);
                 size_t src_exp = (size_t)(2 * full_inter) * row_bytes;
                 size_t dst_exp = (size_t)(2 * loc_inter) * row_bytes;
@@ -418,11 +451,13 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                     memcpy(sh.data() + (size_t)e * dst_exp,
                            scratch.data() + (size_t)e * src_exp + row_off, dst_exp);
                 }
-                uint8_t* d_p = (uint8_t*)alloc_gpu(sh.size());
+                uint8_t* d_p = nullptr;
+                if (temp_alloc) CHECK_CUDA(cudaMalloc(&d_p, sh.size()));
+                else d_p = (uint8_t*)alloc_gpu(sh.size());
                 CHECK_CUDA(cudaMemcpy(d_p, sh.data(), sh.size(), cudaMemcpyHostToDevice));
                 return d_p;
             };
-            auto load_w2_sharded = [&](const std::string& name, int div) -> uint8_t* {
+            auto load_w2_sharded = [&](const std::string& name, int div, bool temp_alloc) -> uint8_t* {
                 st.load_to_host(name, scratch);
                 size_t src_row = (size_t)(full_inter / div);
                 size_t dst_row = (size_t)(loc_inter / div);
@@ -435,20 +470,27 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                         memcpy(d_e + (size_t)d * dst_row, s_e + (size_t)d * src_row + col_off, dst_row);
                     }
                 }
-                uint8_t* d_p = (uint8_t*)alloc_gpu(sh.size());
+                uint8_t* d_p = nullptr;
+                if (temp_alloc) CHECK_CUDA(cudaMalloc(&d_p, sh.size()));
+                else d_p = (uint8_t*)alloc_gpu(sh.size());
                 CHECK_CUDA(cudaMemcpy(d_p, sh.data(), sh.size(), cudaMemcpyHostToDevice));
                 return d_p;
             };
-            if (lw.is_mxfp8) {
-                lw.w13_weight = load_w13_sharded(p + "mlp.experts.w13_weight", (size_t)D);
-                lw.w13_scale  = load_w13_sharded(p + "mlp.experts.w13_weight_scale", (size_t)(D / 32));
-                lw.w2_weight  = load_w2_sharded(p + "mlp.experts.w2_weight", 1);
-                lw.w2_scale   = load_w2_sharded(p + "mlp.experts.w2_weight_scale", 32);
+            if (convert_mxfp8) {
+                tmp_mxfp8_w13 = load_w13_sharded(p + "mlp.experts.w13_weight", (size_t)D, true);
+                tmp_mxfp8_s13 = load_w13_sharded(p + "mlp.experts.w13_weight_scale", (size_t)(D / 32), true);
+                tmp_mxfp8_w2  = load_w2_sharded(p + "mlp.experts.w2_weight", 1, true);
+                tmp_mxfp8_s2  = load_w2_sharded(p + "mlp.experts.w2_weight_scale", 32, true);
+            } else if (lw.is_mxfp8) {
+                lw.w13_weight = load_w13_sharded(p + "mlp.experts.w13_weight", (size_t)D, false);
+                lw.w13_scale  = load_w13_sharded(p + "mlp.experts.w13_weight_scale", (size_t)(D / 32), false);
+                lw.w2_weight  = load_w2_sharded(p + "mlp.experts.w2_weight", 1, false);
+                lw.w2_scale   = load_w2_sharded(p + "mlp.experts.w2_weight_scale", 32, false);
             } else {
-                lw.w13_weight = load_w13_sharded(p + "mlp.experts.w13_weight", (size_t)(D / 2));
-                lw.w13_scale  = load_w13_sharded(p + "mlp.experts.w13_weight_scale", (size_t)(D / 16));
-                lw.w2_weight  = load_w2_sharded(p + "mlp.experts.w2_weight", 2);
-                lw.w2_scale   = load_w2_sharded(p + "mlp.experts.w2_weight_scale", 16);
+                lw.w13_weight = load_w13_sharded(p + "mlp.experts.w13_weight", (size_t)(D / 2), false);
+                lw.w13_scale  = load_w13_sharded(p + "mlp.experts.w13_weight_scale", (size_t)(D / 16), false);
+                lw.w2_weight  = load_w2_sharded(p + "mlp.experts.w2_weight", 2, false);
+                lw.w2_scale   = load_w2_sharded(p + "mlp.experts.w2_weight_scale", 16, false);
             }
         }
         if (!lw.is_mxfp8) {
@@ -479,6 +521,59 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                 lw.h_w13_gscale[e] = h_a13[e] / h_d13;
                 lw.h_w2_gscale[e]  = h_a2[e]  / h_d2;
             }
+        } else if (convert_mxfp8) {
+            int E = cfg.n_routed_experts;
+            int D = cfg.hidden_size;
+            int inter = tp.inter_local;
+            uint8_t* w13_fp4 = (uint8_t*)alloc_gpu((size_t)E * (2 * inter) * (D / 2));
+            uint8_t* s13_fp4 = (uint8_t*)alloc_gpu((size_t)E * (2 * inter) * (D / 16));
+            uint8_t* w2_fp4  = (uint8_t*)alloc_gpu((size_t)E * D * (inter / 2));
+            uint8_t* s2_fp4  = (uint8_t*)alloc_gpu((size_t)E * D * (inter / 16));
+            __nv_bfloat16* tmp_bf16 = nullptr;
+            CHECK_CUDA(cudaMalloc(&tmp_bf16, (size_t)(2 * inter) * D * sizeof(__nv_bfloat16)));
+            for (int e = 0; e < E; ++e) {
+                launch_dequant_mxfp8_matrix(tmp_mxfp8_w13, tmp_mxfp8_s13, e, tmp_bf16, 2 * inter, D, stream);
+                launch_quantize_bf16_to_nvfp4(
+                    tmp_bf16,
+                    w13_fp4 + (size_t)e * (2 * inter) * (D / 2),
+                    s13_fp4 + (size_t)e * (2 * inter) * (D / 16),
+                    2 * inter, D, stream);
+                launch_dequant_mxfp8_matrix(tmp_mxfp8_w2, tmp_mxfp8_s2, e, tmp_bf16, D, inter, stream);
+                launch_quantize_bf16_to_nvfp4(
+                    tmp_bf16,
+                    w2_fp4 + (size_t)e * D * (inter / 2),
+                    s2_fp4 + (size_t)e * D * (inter / 16),
+                    D, inter, stream);
+            }
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            cudaFree(tmp_bf16);
+            cudaFree(tmp_mxfp8_w13);
+            cudaFree(tmp_mxfp8_s13);
+            cudaFree(tmp_mxfp8_w2);
+            cudaFree(tmp_mxfp8_s2);
+            lw.w13_weight = w13_fp4;
+            lw.w13_scale = s13_fp4;
+            lw.w2_weight = w2_fp4;
+            lw.w2_scale = s2_fp4;
+            std::vector<float> h_ones(E, 1.0f);
+            float h_denom = 128.0f;
+            lw.w13_amax = (float*)alloc_gpu((size_t)E * sizeof(float));
+            lw.w13_denom = (float*)alloc_gpu(sizeof(float));
+            lw.w2_amax = (float*)alloc_gpu((size_t)E * sizeof(float));
+            lw.w2_denom = (float*)alloc_gpu(sizeof(float));
+            CHECK_CUDA(cudaMemcpy(lw.w13_amax, h_ones.data(), (size_t)E * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(lw.w13_denom, &h_denom, sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(lw.w2_amax, h_ones.data(), (size_t)E * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(lw.w2_denom, &h_denom, sizeof(float), cudaMemcpyHostToDevice));
+            size_t s13_bytes = (size_t)E * (2 * inter) * (D / 16);
+            size_t s2_bytes  = (size_t)E * D * (inter / 16);
+            lw.w13_scale_swiz = (uint8_t*)alloc_gpu(s13_bytes);
+            lw.w2_scale_swiz  = (uint8_t*)alloc_gpu(s2_bytes);
+            launch_swizzle_nvfp4_scales(lw.w13_scale, lw.w13_scale_swiz, E, 2 * inter, D / 16, stream);
+            launch_swizzle_nvfp4_scales(lw.w2_scale,  lw.w2_scale_swiz,  E, D, inter / 16, stream);
+            lw.h_w13_gscale.assign(E, 1.0f / 128.0f);
+            lw.h_w2_gscale.assign(E, 1.0f / 128.0f);
+            lw.is_mxfp8 = false;
         } else {
             int E = cfg.n_routed_experts;
             int D = cfg.hidden_size;
@@ -1503,7 +1598,11 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
                            cfg.num_attention_heads == cfg.num_key_value_heads * 3 &&
                            cfg.d_rel == 16);
         if (T <= 8) {
-            launch_fp8_small_gemm(q_in, lw.w_qrgs_fp8, lw.w_qrgs_sc, d_qrgs, nullptr, T, qrgs_dim, D, stream);
+            if (lw.w_qrgs_fp4) {
+                launch_nvfp4_w4a16_gemm(q_in, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, d_qrgs, nullptr, T, qrgs_dim, D, stream);
+            } else {
+                launch_fp8_small_gemm(q_in, lw.w_qrgs_fp8, lw.w_qrgs_sc, d_qrgs, nullptr, T, qrgs_dim, D, stream);
+            }
             if (T == 1) {
                 q_buf = d_qrgs;
                 r_buf = d_qrgs + q_dim;
@@ -1513,13 +1612,20 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
                 launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
             }
             if (k_in == v_in) {
-                launch_fp8_small_gemm(k_in, lw.w_kv_fp8, lw.w_kv_sc, d_kv_out, nullptr, T, 2 * kv_dim, D, stream);
+                if (lw.w_kv_fp4) {
+                    launch_nvfp4_w4a16_gemm(k_in, lw.w_kv_fp4, lw.w_kv_fp4_sc, d_kv_out, nullptr, T, 2 * kv_dim, D, stream);
+                } else {
+                    launch_fp8_small_gemm(k_in, lw.w_kv_fp8, lw.w_kv_sc, d_kv_out, nullptr, T, 2 * kv_dim, D, stream);
+                }
                 if (T == 1) {
                     k_buf = d_kv_out;
                     v_buf = d_kv_out + kv_dim;
                 } else {
                     launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
                 }
+            } else if (lw.w_kv_fp4) {
+                launch_nvfp4_w4a16_gemm(k_in, lw.w_kv_fp4, lw.w_kv_fp4_sc, d_K, nullptr, T, kv_dim, D, stream);
+                launch_nvfp4_w4a16_gemm(v_in, lw.w_kv_fp4 + (int64_t)kv_dim * (D / 2), lw.w_kv_fp4_sc + (int64_t)kv_dim * (D / 16), d_V, nullptr, T, kv_dim, D, stream);
             } else {
                 launch_fp8_small_gemm(k_in, lw.w_kv_fp8, lw.w_kv_sc, d_K, nullptr, T, kv_dim, D, stream);
                 launch_fp8_small_gemm(v_in, lw.w_kv_fp8 + (int64_t)kv_dim * D, lw.w_kv_sc + kv_dim, d_V, nullptr, T, kv_dim, D, stream);
@@ -1648,10 +1754,12 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
         mark_end(prof_attn_sconv_ms);
 
         mark_start();
-        bool fused_wo_sconv = (T == 1 && tp_size == 1 && !save_conv_snaps && D <= 4096 && (q_dim & 15) == 0);
+        bool fused_wo_sconv = (T == 1 && tp_size == 1 && !save_conv_snaps && !lw.wo_fp4 && D <= 4096 && (q_dim & 15) == 0);
         if (fused_wo_sconv) {
             launch_fp8_small_gemm(d_attn_raw, lw.wo_fp8, lw.wo_sc, d_attn_out, nullptr, 1, D, q_dim, stream,
                                   lw.attn_sconv_w, slot_attn_cs);
+        } else if (T <= 8 && lw.wo_fp4) {
+            launch_nvfp4_w4a16_gemm(d_attn_raw, lw.wo_fp4, lw.wo_fp4_sc, d_attn_proj, nullptr, T, D, q_dim, stream);
         } else if (T <= 8) {
             launch_fp8_small_gemm(d_attn_raw, lw.wo_fp8, lw.wo_sc, d_attn_proj, nullptr, T, D, q_dim, stream);
         } else if (T >= 8 && lw.wo_mxfp8 != nullptr) {
@@ -2098,6 +2206,8 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
         bool use_tc = use_tensor_core_batch_decode(B);
         if (use_tc) {
             linear_bf16(q_in, lw.w_qrgs, d_qrgs, B, qrgs_dim, D);
+        } else if (lw.w_qrgs_fp4) {
+            launch_nvfp4_w4a16_gemm(q_in, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, d_qrgs, nullptr, B, qrgs_dim, D, stream);
         } else {
             launch_fp8_small_gemm(q_in, lw.w_qrgs_fp8, lw.w_qrgs_sc, d_qrgs, nullptr, B, qrgs_dim, D, stream);
         }
@@ -2105,6 +2215,8 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
         if (k_in == v_in) {
             if (use_tc) {
                 linear_bf16(k_in, lw.w_kv, d_kv_out, B, 2 * kv_dim, D);
+            } else if (lw.w_kv_fp4) {
+                launch_nvfp4_w4a16_gemm(k_in, lw.w_kv_fp4, lw.w_kv_fp4_sc, d_kv_out, nullptr, B, 2 * kv_dim, D, stream);
             } else {
                 launch_fp8_small_gemm(k_in, lw.w_kv_fp8, lw.w_kv_sc, d_kv_out, nullptr, B, 2 * kv_dim, D, stream);
             }
@@ -2112,6 +2224,9 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
         } else if (use_tc) {
             linear_bf16(k_in, lw.wk, d_K, B, kv_dim, D);
             linear_bf16(v_in, lw.wv, d_V, B, kv_dim, D);
+        } else if (lw.w_kv_fp4) {
+            launch_nvfp4_w4a16_gemm(k_in, lw.w_kv_fp4, lw.w_kv_fp4_sc, d_K, nullptr, B, kv_dim, D, stream);
+            launch_nvfp4_w4a16_gemm(v_in, lw.w_kv_fp4 + (int64_t)kv_dim * (D / 2), lw.w_kv_fp4_sc + (int64_t)kv_dim * (D / 16), d_V, nullptr, B, kv_dim, D, stream);
         } else {
             launch_fp8_small_gemm(k_in, lw.w_kv_fp8, lw.w_kv_sc, d_K, nullptr, B, kv_dim, D, stream);
             launch_fp8_small_gemm(v_in, lw.w_kv_fp8 + (int64_t)kv_dim * D, lw.w_kv_sc + kv_dim, d_V, nullptr, B, kv_dim, D, stream);
@@ -2160,6 +2275,8 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
             d_block_tables, max_blocks_per_seq);
         if (use_tc) {
             linear_bf16(d_attn_raw, lw.wo, d_attn_proj, B, D, q_dim);
+        } else if (lw.wo_fp4) {
+            launch_nvfp4_w4a16_gemm(d_attn_raw, lw.wo_fp4, lw.wo_fp4_sc, d_attn_proj, nullptr, B, D, q_dim, stream);
         } else {
             launch_fp8_small_gemm(d_attn_raw, lw.wo_fp8, lw.wo_sc, d_attn_proj, nullptr, B, D, q_dim, stream);
         }
@@ -3021,24 +3138,41 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
         } else {
             for (int off = 0; off < T; off += 8) {
                 int ch = std::min(8, T - off);
-                launch_fp8_small_gemm(q_in + (int64_t)off * D, lw.w_qrgs_fp8, lw.w_qrgs_sc,
-                                      d_qrgs + (int64_t)off * qrgs_dim, nullptr, ch, qrgs_dim, D, stream);
+                if (lw.w_qrgs_fp4) {
+                    launch_nvfp4_w4a16_gemm(q_in + (int64_t)off * D, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc,
+                                            d_qrgs + (int64_t)off * qrgs_dim, nullptr, ch, qrgs_dim, D, stream);
+                } else {
+                    launch_fp8_small_gemm(q_in + (int64_t)off * D, lw.w_qrgs_fp8, lw.w_qrgs_sc,
+                                          d_qrgs + (int64_t)off * qrgs_dim, nullptr, ch, qrgs_dim, D, stream);
+                }
             }
             launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
             if (k_in == v_in) {
                 for (int off = 0; off < T; off += 8) {
                     int ch = std::min(8, T - off);
-                    launch_fp8_small_gemm(k_in + (int64_t)off * D, lw.w_kv_fp8, lw.w_kv_sc,
-                                          d_kv_out + (int64_t)off * 2 * kv_dim, nullptr, ch, 2 * kv_dim, D, stream);
+                    if (lw.w_kv_fp4) {
+                        launch_nvfp4_w4a16_gemm(k_in + (int64_t)off * D, lw.w_kv_fp4, lw.w_kv_fp4_sc,
+                                                d_kv_out + (int64_t)off * 2 * kv_dim, nullptr, ch, 2 * kv_dim, D, stream);
+                    } else {
+                        launch_fp8_small_gemm(k_in + (int64_t)off * D, lw.w_kv_fp8, lw.w_kv_sc,
+                                              d_kv_out + (int64_t)off * 2 * kv_dim, nullptr, ch, 2 * kv_dim, D, stream);
+                    }
                 }
                 launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
             } else {
                 for (int off = 0; off < T; off += 8) {
                     int ch = std::min(8, T - off);
-                    launch_fp8_small_gemm(k_in + (int64_t)off * D, lw.w_kv_fp8, lw.w_kv_sc,
-                                          d_K + (int64_t)off * kv_dim, nullptr, ch, kv_dim, D, stream);
-                    launch_fp8_small_gemm(v_in + (int64_t)off * D, lw.w_kv_fp8 + (int64_t)kv_dim * D, lw.w_kv_sc + kv_dim,
-                                          d_V + (int64_t)off * kv_dim, nullptr, ch, kv_dim, D, stream);
+                    if (lw.w_kv_fp4) {
+                        launch_nvfp4_w4a16_gemm(k_in + (int64_t)off * D, lw.w_kv_fp4, lw.w_kv_fp4_sc,
+                                                d_K + (int64_t)off * kv_dim, nullptr, ch, kv_dim, D, stream);
+                        launch_nvfp4_w4a16_gemm(v_in + (int64_t)off * D, lw.w_kv_fp4 + (int64_t)kv_dim * (D / 2), lw.w_kv_fp4_sc + (int64_t)kv_dim * (D / 16),
+                                                d_V + (int64_t)off * kv_dim, nullptr, ch, kv_dim, D, stream);
+                    } else {
+                        launch_fp8_small_gemm(k_in + (int64_t)off * D, lw.w_kv_fp8, lw.w_kv_sc,
+                                              d_K + (int64_t)off * kv_dim, nullptr, ch, kv_dim, D, stream);
+                        launch_fp8_small_gemm(v_in + (int64_t)off * D, lw.w_kv_fp8 + (int64_t)kv_dim * D, lw.w_kv_sc + kv_dim,
+                                              d_V + (int64_t)off * kv_dim, nullptr, ch, kv_dim, D, stream);
+                    }
                 }
             }
         }
@@ -3088,8 +3222,13 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
         } else {
             for (int off = 0; off < T; off += 8) {
                 int ch = std::min(8, T - off);
-                launch_fp8_small_gemm(d_attn_raw + (int64_t)off * q_dim, lw.wo_fp8, lw.wo_sc,
-                                      d_attn_proj + (int64_t)off * D, nullptr, ch, D, q_dim, stream);
+                if (lw.wo_fp4) {
+                    launch_nvfp4_w4a16_gemm(d_attn_raw + (int64_t)off * q_dim, lw.wo_fp4, lw.wo_fp4_sc,
+                                            d_attn_proj + (int64_t)off * D, nullptr, ch, D, q_dim, stream);
+                } else {
+                    launch_fp8_small_gemm(d_attn_raw + (int64_t)off * q_dim, lw.wo_fp8, lw.wo_sc,
+                                          d_attn_proj + (int64_t)off * D, nullptr, ch, D, q_dim, stream);
+                }
             }
         }
         if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_attn_proj, (size_t)T * D, stream);

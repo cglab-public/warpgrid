@@ -21,6 +21,8 @@ int main(int argc, char** argv) {
     bool no_graph = false;
     bool head_nvfp4 = false;
     bool draft_nvfp4 = false;
+    bool dense_nvfp4 = false;
+    bool moe_nvfp4 = false;
     double kv_budget_gb = 0.0;
     int bench_tokens = 128;
     int bench_prefill = 0;
@@ -82,8 +84,13 @@ int main(int argc, char** argv) {
         else if (a == "--kv-budget-gb" && i + 1 < argc) kv_budget_gb = std::stod(argv[++i]);
         else if (a == "--head-nvfp4") head_nvfp4 = true;
         else if (a == "--draft-nvfp4") draft_nvfp4 = true;
+        else if (a == "--dense-nvfp4") dense_nvfp4 = true;
+        else if (a == "--moe-nvfp4") moe_nvfp4 = true;
         else if (a == "--fast-fp8") {
             head_nvfp4 = true;
+            draft_nvfp4 = true;
+            dense_nvfp4 = true;
+            moe_nvfp4 = true;
         }
     }
 
@@ -107,6 +114,8 @@ int main(int argc, char** argv) {
         model.use_cuda_graph = !no_graph;
         model.head_nvfp4 = head_nvfp4;
         model.draft_nvfp4 = draft_nvfp4;
+        model.dense_nvfp4 = dense_nvfp4;
+        model.moe_nvfp4 = moe_nvfp4;
         model.kv_budget_gb = kv_budget_gb;
         model.draft_k = (draft_k == 0 && !dflash2_dir.empty()) ? 7 : draft_k;
         model.draft_vocab_file = draft_vocab_file;

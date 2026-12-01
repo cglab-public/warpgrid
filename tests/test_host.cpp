@@ -1932,6 +1932,21 @@ static void test_high_concurrency_batch_verify_k() {
     EXPECT_TRUE(vk_low >= 1 && vk_low <= 2);
 }
 
+static void test_vcap_calibrated_cost_model_and_longctx() {
+    for (int L = 2; L <= 8; ++L) {
+        EXPECT_TRUE(ink::vcap_verify_cost_ms(1, L) > ink::vcap_verify_cost_ms(1, L - 1));
+    }
+    EXPECT_TRUE(ink::vcap_draft_cost_ms(1) >= 1.5 && ink::vcap_draft_cost_ms(1) <= 3.5);
+    float prose_confs[7] = {0.72f, 0.58f, 0.48f, 0.40f, 0.35f, 0.30f, 0.25f};
+    int k_short = ink::select_vcap_verify_k(1, 7, 256, 4096, prose_confs, 7, 128);
+    int k_32k = ink::select_vcap_verify_k(1, 7, 256, 4096, prose_confs, 7, 32768);
+    int k_128k = ink::select_vcap_verify_k(1, 7, 256, 4096, prose_confs, 7, 131072);
+    EXPECT_TRUE(k_short >= 2 && k_short <= 6);
+    EXPECT_TRUE(k_32k >= k_short);
+    EXPECT_TRUE(k_128k >= k_32k);
+    EXPECT_EQ(ink::default_dflash2_hot_vocab_size(199998), 65536);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -1971,6 +1986,7 @@ int main() {
     run_test("test_radix_prefix_cache_longctx_tail_checkpoints", test_radix_prefix_cache_longctx_tail_checkpoints);
     run_test("test_paged_kv_block_budgeting", test_paged_kv_block_budgeting);
     run_test("test_high_concurrency_batch_verify_k", test_high_concurrency_batch_verify_k);
+    run_test("test_vcap_calibrated_cost_model_and_longctx", test_vcap_calibrated_cost_model_and_longctx);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
