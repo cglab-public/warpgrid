@@ -547,6 +547,37 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         vc.mlp_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)num_snapshots * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
     }
 
+    {
+        int kv_dim_rb = cfg.num_key_value_heads * cfg.head_dim;
+        int D_rb = cfg.hidden_size;
+        conv_rollback_entries = (int)caches.size() * 4;
+        std::vector<__nv_bfloat16*> h_dst((size_t)conv_rollback_entries);
+        std::vector<const __nv_bfloat16*> h_src((size_t)conv_rollback_entries);
+        std::vector<int32_t> h_dims((size_t)conv_rollback_entries);
+        for (size_t v = 0; v < caches.size(); ++v) {
+            h_dst[v * 4 + 0] = caches[v].k_conv_state;
+            h_src[v * 4 + 0] = caches[v].k_conv_snap;
+            h_dims[v * 4 + 0] = kv_dim_rb;
+            h_dst[v * 4 + 1] = caches[v].v_conv_state;
+            h_src[v * 4 + 1] = caches[v].v_conv_snap;
+            h_dims[v * 4 + 1] = kv_dim_rb;
+            h_dst[v * 4 + 2] = caches[v].attn_conv_state;
+            h_src[v * 4 + 2] = caches[v].attn_conv_snap;
+            h_dims[v * 4 + 2] = D_rb;
+            h_dst[v * 4 + 3] = caches[v].mlp_conv_state;
+            h_src[v * 4 + 3] = caches[v].mlp_conv_snap;
+            h_dims[v * 4 + 3] = D_rb;
+        }
+        d_conv_dst_ptrs = (__nv_bfloat16**)alloc_gpu((size_t)conv_rollback_entries * sizeof(__nv_bfloat16*));
+        d_conv_src_ptrs = (const __nv_bfloat16**)alloc_gpu((size_t)conv_rollback_entries * sizeof(const __nv_bfloat16*));
+        d_conv_dims = (int32_t*)alloc_gpu((size_t)conv_rollback_entries * sizeof(int32_t));
+        d_rb_slots = (int32_t*)alloc_gpu((size_t)max_slots * sizeof(int32_t));
+        d_rb_emitted = (int32_t*)alloc_gpu((size_t)max_slots * sizeof(int32_t));
+        CHECK_CUDA(cudaMemcpy(d_conv_dst_ptrs, h_dst.data(), (size_t)conv_rollback_entries * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_conv_src_ptrs, h_src.data(), (size_t)conv_rollback_entries * sizeof(const __nv_bfloat16*), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_conv_dims, h_dims.data(), (size_t)conv_rollback_entries * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+
     // Allocate workspace buffers
     int T = max_batch_tokens;
     int D = cfg.hidden_size;
@@ -667,10 +698,14 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     if (T >= 16 && !layers.empty() && layers[0].w_qrgs_mxfp8 != nullptr) {
         CHECK_CUDA(cudaMemsetAsync(d_attn_in, 0, (size_t)T * D * sizeof(__nv_bfloat16), stream));
         CHECK_CUDA(cudaMemsetAsync(d_attn_raw, 0, (size_t)T * q_dim * sizeof(__nv_bfloat16), stream));
-        linear_dense_mxfp8(d_attn_in, layers[0].w_qrgs_mxfp8, layers[0].w_qrgs_mxfp8_sc, d_qrgs, T, layers[0].qrgs_pad, D, false);
-        linear_dense_mxfp8(d_attn_in, layers[0].w_kv_mxfp8, layers[0].w_kv_mxfp8_sc, d_kv_out, T, 2 * kv_dim, D, true);
-        linear_dense_mxfp8(d_attn_in, layers[0].w_kv_mxfp8, layers[0].w_kv_mxfp8_sc, d_K, T, kv_dim, D, true);
-        linear_dense_mxfp8(d_attn_raw, layers[0].wo_mxfp8, layers[0].wo_mxfp8_sc, d_attn_proj, T, D, q_dim, false);
+        int warm_ms[5] = {16, 32, 48, 64, T};
+        for (int wm : warm_ms) {
+            if (wm > T) continue;
+            linear_dense_mxfp8(d_attn_in, layers[0].w_qrgs_mxfp8, layers[0].w_qrgs_mxfp8_sc, d_qrgs, wm, layers[0].qrgs_pad, D, false);
+            linear_dense_mxfp8(d_attn_in, layers[0].w_kv_mxfp8, layers[0].w_kv_mxfp8_sc, d_kv_out, wm, 2 * kv_dim, D, true);
+            linear_dense_mxfp8(d_attn_in, layers[0].w_kv_mxfp8, layers[0].w_kv_mxfp8_sc, d_K, wm, kv_dim, D, true);
+            linear_dense_mxfp8(d_attn_raw, layers[0].wo_mxfp8, layers[0].wo_mxfp8_sc, d_attn_proj, wm, D, q_dim, false);
+        }
         linear_bf16_to_fp32(d_attn_in, layers[0].gate_weight, d_router_logits, T, cfg.n_routed_experts, D);
         for (const auto& lw : layers) {
             if (!lw.is_local && lw.k_sconv_proj != nullptr) {
@@ -1026,7 +1061,8 @@ void Inkling2Model::run_moe_grouped_prefill(
     int K = cfg.num_experts_per_tok;
 
     static const bool disable_fused_tc = (getenv("WARPGRID_MOE_NO_FUSED_TC") != nullptr && atoi(getenv("WARPGRID_MOE_NO_FUSED_TC")) != 0);
-    if (!disable_fused_tc && T >= 24 && E <= 128 && (D % 128) == 0 && (inter % 64) == 0) {
+    static const int bm16_min_t = (getenv("WARPGRID_MOE_BM16_MIN_T") != nullptr) ? atoi(getenv("WARPGRID_MOE_BM16_MIN_T")) : 16;
+    if (!disable_fused_tc && T >= bm16_min_t && E <= 128 && (D % 128) == 0 && (inter % 64) == 0) {
         uint8_t* act_q = reinterpret_cast<uint8_t*>(d_moe_act_bf16);
         uint8_t* act_sc = act_q + (size_t)T * K * inter;
         if (lw.is_mxfp8) {
@@ -1464,7 +1500,7 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
             } else {
                 launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream, lw.qrgs_pad);
             }
-        } else if (T >= 16 && lw.w_qrgs_mxfp8 != nullptr) {
+        } else if (T >= 8 && lw.w_qrgs_mxfp8 != nullptr) {
             linear_dense_mxfp8(q_in, lw.w_qrgs_mxfp8, lw.w_qrgs_mxfp8_sc, d_qrgs, T, lw.qrgs_pad, D, false);
             if (inline_rel) {
                 q_buf = d_qrgs;
@@ -1584,7 +1620,7 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
                                   lw.attn_sconv_w, slot_attn_cs);
         } else if (T <= 8) {
             launch_fp8_small_gemm(d_attn_raw, lw.wo_fp8, lw.wo_sc, d_attn_proj, nullptr, T, D, q_dim, stream);
-        } else if (T >= 16 && lw.wo_mxfp8 != nullptr) {
+        } else if (T >= 8 && lw.wo_mxfp8 != nullptr) {
             linear_dense_mxfp8(d_attn_raw, lw.wo_mxfp8, lw.wo_mxfp8_sc, d_attn_proj, T, D, q_dim, fused_attn_mxfp8);
         } else {
             linear_bf16(d_attn_raw, lw.wo, d_attn_proj, T, D, q_dim);
@@ -1649,7 +1685,8 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
 
         mark_start();
         bool fused_mlp_sconv = false;
-        if (T >= moe_group_thresh) {
+        static const bool use_tc_t8 = (getenv("WARPGRID_MOE_TC_T8") != nullptr && atoi(getenv("WARPGRID_MOE_TC_T8")) != 0);
+        if (T >= moe_group_thresh || (use_tc_t8 && T >= 8 && !lw.is_mxfp8)) {
             run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, T);
             mark_end(lw.is_mxfp8 ? prof_moe_mxfp8_ms : prof_moe_nvfp4_ms);
         } else if (T >= 2 && T <= 8) {
@@ -2905,7 +2942,7 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
         int qrgs_dim = 2 * q_dim + r_dim + cfg.num_attention_heads;
         if (qkv_already_projected) {
             launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream, lw.qrgs_pad);
-        } else if (T >= 16 && lw.w_qrgs_mxfp8 != nullptr) {
+        } else if (T >= 8 && lw.w_qrgs_mxfp8 != nullptr) {
             linear_dense_mxfp8(q_in, lw.w_qrgs_mxfp8, lw.w_qrgs_mxfp8_sc, d_qrgs, T, lw.qrgs_pad, D, false);
             launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream, lw.qrgs_pad);
             if (k_in == v_in) {
@@ -3327,23 +3364,28 @@ void Inkling2Model::rollback_conv_states(int accepted_len, int slot_id) {
         c.slot_id = slot_id;
         tp_comm.ctrl.broadcast_cmd(c, {}, {}, {});
     }
-    int idx = accepted_len - 1;
-    int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-    int D = cfg.hidden_size;
-    int64_t k_dst = (int64_t)slot_id * 3 * kv_dim;
-    int64_t d_dst = (int64_t)slot_id * 3 * D;
-    int64_t k_src = ((int64_t)slot_id * 8 + idx) * 3 * kv_dim;
-    int64_t d_src = ((int64_t)slot_id * 8 + idx) * 3 * D;
-    for (auto& vc : caches) {
-        CHECK_CUDA(cudaMemcpyAsync(vc.k_conv_state + k_dst, vc.k_conv_snap + k_src,
-                                   3 * kv_dim * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-        CHECK_CUDA(cudaMemcpyAsync(vc.v_conv_state + k_dst, vc.v_conv_snap + k_src,
-                                   3 * kv_dim * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-        CHECK_CUDA(cudaMemcpyAsync(vc.attn_conv_state + d_dst, vc.attn_conv_snap + d_src,
-                                   3 * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-        CHECK_CUDA(cudaMemcpyAsync(vc.mlp_conv_state + d_dst, vc.mlp_conv_snap + d_src,
-                                   3 * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
+    int32_t h_s = slot_id;
+    int32_t h_e = accepted_len;
+    CHECK_CUDA(cudaMemcpyAsync(d_rb_slots, &h_s, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(d_rb_emitted, &h_e, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    launch_rollback_conv_states_batch(
+        d_conv_dst_ptrs, d_conv_src_ptrs, d_conv_dims, conv_rollback_entries,
+        d_rb_slots, d_rb_emitted, 1, cfg.hidden_size, stream);
+}
+
+void Inkling2Model::rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B) {
+    if (B <= 0) return;
+    if (tp_size > 1) {
+        for (int b = 0; b < B; ++b) {
+            rollback_conv_states(h_accepted_lens[b], h_slot_ids[b]);
+        }
+        return;
     }
+    CHECK_CUDA(cudaMemcpyAsync(d_rb_slots, h_slot_ids, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaMemcpyAsync(d_rb_emitted, h_accepted_lens, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    launch_rollback_conv_states_batch(
+        d_conv_dst_ptrs, d_conv_src_ptrs, d_conv_dims, conv_rollback_entries,
+        d_rb_slots, d_rb_emitted, B, cfg.hidden_size, stream);
 }
 
 void Inkling2Model::commit_dspark_context(int count, int start_pos, int slot_id, int aux_tok_offset) {

@@ -97,6 +97,9 @@ public:
         const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists = nullptr);
 
     void rollback_conv_states(int accepted_len, int slot_id = 0);
+    void rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B) {
+        for (int b = 0; b < B; ++b) rollback_conv_states(h_accepted_lens[b], h_slot_ids[b]);
+    }
 
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,

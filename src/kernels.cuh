@@ -530,6 +530,15 @@ void launch_sconv_dynamic_batch_verify(
     __nv_bfloat16* out,              // [B * L, C]
     int B, int L, int num_kv_heads, int head_dim, cudaStream_t stream);
 
+void launch_rollback_conv_states_batch(
+    __nv_bfloat16* const* d_dst_ptrs,
+    const __nv_bfloat16* const* d_src_ptrs,
+    const int32_t* d_dims,
+    int num_entries,
+    const int32_t* d_slots,
+    const int32_t* d_emitted,
+    int B, int max_dim, cudaStream_t stream);
+
 void launch_attn_prep_batch_verify(
     __nv_bfloat16* Q, const __nv_bfloat16* K_in, const __nv_bfloat16* V_in, __nv_bfloat16* R,
     const __nv_bfloat16* q_scale, const __nv_bfloat16* r_scale,

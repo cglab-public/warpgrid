@@ -199,6 +199,12 @@ public:
     int32_t* d_pos = nullptr;                // [1] device pos for CUDA graph decode
     int32_t* d_batch_slots = nullptr;        // [max_slots] for batched decode
     int32_t* d_batch_pos = nullptr;          // [max_slots] for batched decode
+    __nv_bfloat16** d_conv_dst_ptrs = nullptr;
+    const __nv_bfloat16** d_conv_src_ptrs = nullptr;
+    int32_t* d_conv_dims = nullptr;
+    int conv_rollback_entries = 0;
+    int32_t* d_rb_slots = nullptr;
+    int32_t* d_rb_emitted = nullptr;
     int32_t* d_block_tables = nullptr;       // [max_slots, max_blocks_per_seq] paged global KV block table
     __nv_bfloat16* d_stack = nullptr;        // [6, max_T, D]
     __nv_bfloat16* d_prelude_part = nullptr; // [max_T, D]
@@ -382,6 +388,7 @@ public:
 
     // Roll back conv states for `slot_id` to post-step `accepted_len - 1` (1 <= accepted_len <= L)
     void rollback_conv_states(int accepted_len, int slot_id = 0);
+    void rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B);
 
     // Save aux states of token index `aux_tok_offset + count - 1` into d_last_aux[slot_id]
     // and store context KV for `[aux_tok_offset .. aux_tok_offset + count - 1]` into dspark slot_id
