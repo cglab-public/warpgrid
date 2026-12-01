@@ -1,6 +1,7 @@
 #pragma once
 #include "config.hpp"
 #include "safetensors.hpp"
+#include "sampling.hpp"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -43,8 +44,13 @@ struct DFlash2LayerWeights {
     __nv_bfloat16* attn_conv_proj = nullptr;
     __nv_bfloat16* mlp_conv_base = nullptr;
     __nv_bfloat16* mlp_conv_proj = nullptr;
+    __nv_bfloat16* q_proj = nullptr;
     __nv_bfloat16* k_proj = nullptr;
     __nv_bfloat16* v_proj = nullptr;
+    __nv_bfloat16* o_proj = nullptr;
+    __nv_bfloat16* gate_proj = nullptr;
+    __nv_bfloat16* up_proj = nullptr;
+    __nv_bfloat16* down_proj = nullptr;
     uint8_t *q_fp8 = nullptr, *k_fp8 = nullptr, *v_fp8 = nullptr, *o_fp8 = nullptr;
     uint8_t *gate_fp8 = nullptr, *up_fp8 = nullptr, *down_fp8 = nullptr;
     float *q_sc = nullptr, *k_sc = nullptr, *v_sc = nullptr, *o_sc = nullptr;
@@ -72,7 +78,8 @@ void launch_dflash2_topk16(
 void launch_dflash2_select_path(
     const int32_t* d_anchor_tok, const float* top_vals, const int32_t* top_ids,
     const __nv_bfloat16* h_sel, const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb,
-    int32_t* out_tok, int nd, int rank, cudaStream_t stream);
+    int32_t* out_tok, int nd, int rank, cudaStream_t stream,
+    const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* out_q = nullptr);
 
 std::vector<int32_t> build_hot_draft_vocab_map(
     int vocab_size, int hot_size,
@@ -162,6 +169,8 @@ public:
 
     cudaGraph_t draft_graphs[8][8] = {};
     cudaGraphExec_t draft_graph_execs[8][8] = {};
+    cudaGraph_t batch_draft_graphs[9][8] = {};
+    cudaGraphExec_t batch_draft_graph_execs[9][8] = {};
     bool use_cuda_graph = true;
 
     std::vector<void*> allocs;
@@ -217,6 +226,16 @@ public:
     float* df2_logits = nullptr;
     float* df2_top_v = nullptr;
     int32_t* df2_top_i = nullptr;
+    DFlash2SelectParams* d_df2_sel_params = nullptr;
+    DraftTokenDist* d_df2_q_out = nullptr;
+    int32_t* d_batch_anchor_tok = nullptr;
+    int32_t* d_batch_anchor_pos = nullptr;
+    int32_t* d_batch_slot_ids = nullptr;
+    int32_t* d_ctx_src_idx = nullptr;
+    int32_t* d_ctx_dst_slot = nullptr;
+    int32_t* d_ctx_dst_pos = nullptr;
+    __nv_bfloat16* df2_mask_res = nullptr;
+    int df2_max_batch = 1;
 
     DSparkDrafter() = default;
     ~DSparkDrafter();
@@ -247,18 +266,33 @@ public:
     // Store context K/V from target's 4 aux hidden states [4, T, 2304] at [start_pos .. start_pos+T-1]
     void store_context_kv(const __nv_bfloat16* aux_states, int aux_stride, int T, int start_pos, int slot_id = 0);
 
+    void store_dflash2_context_kv_batch(
+        const __nv_bfloat16* aux_states, int aux_stride,
+        const int32_t* h_counts, const int32_t* h_start_pos,
+        const int32_t* h_slot_ids, const int32_t* h_aux_offsets, int B);
+
     // Draft `num_draft` tokens (1..7) starting after `anchor_tok` at `anchor_pos`
     // using `last_aux` [4, 2304] (aux features of the anchor token's predecessor / last committed token)
     void draft_tokens(int32_t anchor_tok, int anchor_pos,
                       const __nv_bfloat16* last_aux, int aux_stride,
-                      int num_draft, int32_t* h_out_drafts, int slot_id = 0);
+                      int num_draft, int32_t* h_out_drafts, int slot_id = 0,
+                      const DFlash2SelectParams* sel_params = nullptr,
+                      DraftTokenDist* h_out_q = nullptr);
+
+    void draft_dflash2_tokens_batch(
+        const int32_t* h_anchor_toks, const int32_t* h_anchor_pos,
+        const int32_t* h_slot_ids, int B, int num_draft,
+        int32_t* h_out_drafts,
+        const DFlash2SelectParams* h_sel_params = nullptr,
+        DraftTokenDist* h_out_q = nullptr);
 
 private:
     void* alloc_gpu(size_t bytes);
     void linear_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y, int M, int N, int K);
     void linear_bf16_to_fp32(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K);
     void store_dflash2_context_kv(const __nv_bfloat16* aux_states, int aux_stride, int T, int start_pos, int slot_id);
-    void draft_dflash2_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id);
+    void draft_dflash2_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
+                              const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
 };
 
 } // namespace ink

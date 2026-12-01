@@ -870,9 +870,10 @@ static void test_batched_dflash2_policy() {
     EXPECT_TRUE(!ink::can_run_batched_speculative(2, 4, 0));
 
     EXPECT_EQ(ink::select_batch_verify_k(true, 1, 7, 100), 7);
-    EXPECT_EQ(ink::select_batch_verify_k(true, 2, 7, 100), 3);
-    EXPECT_EQ(ink::select_batch_verify_k(true, 3, 7, 100), 3);
-    EXPECT_EQ(ink::select_batch_verify_k(true, 4, 7, 100), 2);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 2, 7, 100), 7);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 3, 7, 100), 7);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 4, 7, 100), 7);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 8, 7, 100), 7);
     EXPECT_EQ(ink::select_batch_verify_k(true, 4, 7, 1), 1);
     EXPECT_EQ(ink::select_batch_verify_k(true, 3, 7, 100, 8), 1);
     EXPECT_EQ(ink::select_batch_verify_k(true, 4, 7, 100, 8), 1);
@@ -1444,6 +1445,141 @@ static void test_inkling_loop_mitigations() {
     EXPECT_TRUE(r_tools.rfind("<|message_model|><|content_text|>") == std::string::npos);
 }
 
+static void test_block_verification_exact_enumeration_and_monte_carlo() {
+    auto req = json::parse(R"({"temperature":0.7,"top_p":0.95,"top_k":20,"seed":123})");
+    auto sp = ink::parse_sampling_params(req);
+    EXPECT_TRUE(std::abs(sp.temperature - 0.7f) < 1e-6f);
+    EXPECT_TRUE(std::abs(sp.top_p - 0.95f) < 1e-6f);
+    EXPECT_EQ(sp.top_k, 20);
+    EXPECT_EQ(sp.seed, 123u);
+
+    const int V_tk = 6;
+    std::vector<float> tk_logits = {3.0f, 2.5f, 2.0f, 1.5f, 1.0f, 0.5f};
+    auto dist_tk3 = ink::build_filtered_distribution(tk_logits.data(), V_tk, 0.7f, 1.0f, 0.0f, -1, 0.0f, 3);
+    EXPECT_EQ((int)dist_tk3.size(), 3);
+    EXPECT_EQ(ink::lookup_prob(dist_tk3, 3), 0.0);
+    EXPECT_EQ(ink::lookup_prob(dist_tk3, 4), 0.0);
+    EXPECT_EQ(ink::lookup_prob(dist_tk3, 5), 0.0);
+    double sum_tk3 = 0.0;
+    for (const auto& kv : dist_tk3) sum_tk3 += kv.first;
+    EXPECT_TRUE(std::abs(sum_tk3 - 1.0) < 1e-9);
+
+    EXPECT_TRUE(ink::kSampledVerifyMaxRows >= 64);
+
+    const int V = 3;
+    const double p1[V] = {0.50, 0.30, 0.20};
+    const double q1[V] = {0.65, 0.20, 0.15};
+    const double p2[V][V] = {
+        {0.60, 0.25, 0.15},
+        {0.20, 0.55, 0.25},
+        {0.30, 0.30, 0.40}
+    };
+    const double q2[V][V] = {
+        {0.40, 0.40, 0.20},
+        {0.35, 0.40, 0.25},
+        {0.25, 0.45, 0.30}
+    };
+
+    double exact_joint[V][V] = {};
+    double e_tau_block = 0.0;
+    double e_tau_token = 0.0;
+    for (int x1 = 0; x1 < V; ++x1) {
+        double a1_tok = std::min(1.0, p1[x1] / q1[x1]);
+        double c1 = std::min(1.0, p1[x1] / q1[x1]);
+        for (int x2 = 0; x2 < V; ++x2) {
+            double w_draft = q1[x1] * q2[x1][x2];
+            double a2_tok = std::min(1.0, p2[x1][x2] / q2[x1][x2]);
+            e_tau_token += w_draft * (a1_tok * (1.0 + a2_tok));
+
+            double c2 = std::min(1.0, c1 * (p2[x1][x2] / q2[x1][x2]));
+            exact_joint[x1][x2] += w_draft * c2;
+            e_tau_block += w_draft * 2.0 * c2;
+
+            double rem2 = w_draft * (1.0 - c2);
+            double D1 = 0.0;
+            double T1 = 0.0;
+            double res2[V] = {};
+            for (int y = 0; y < V; ++y) {
+                D1 += std::max(0.0, q2[x1][y] - c1 * p2[x1][y]);
+                res2[y] = std::max(0.0, c1 * p2[x1][y] - q2[x1][y]);
+                T1 += res2[y];
+            }
+            double alpha1 = (D1 > 0.0 && T1 > 0.0) ? std::min(1.0, T1 / D1) : 0.0;
+            if (T1 > 0.0) {
+                for (int y = 0; y < V; ++y) {
+                    exact_joint[x1][y] += rem2 * alpha1 * (res2[y] / T1);
+                }
+            }
+            e_tau_block += rem2 * alpha1 * 1.0;
+
+            double rem1 = rem2 * (1.0 - alpha1);
+            double res1_sum = 0.0;
+            double res1[V] = {};
+            for (int y1 = 0; y1 < V; ++y1) {
+                res1[y1] = std::max(0.0, p1[y1] - q1[y1]);
+                res1_sum += res1[y1];
+            }
+            if (res1_sum > 0.0) {
+                for (int y1 = 0; y1 < V; ++y1) {
+                    for (int y2 = 0; y2 < V; ++y2) {
+                        exact_joint[y1][y2] += rem1 * (res1[y1] / res1_sum) * p2[y1][y2];
+                    }
+                }
+            }
+        }
+    }
+    for (int y1 = 0; y1 < V; ++y1) {
+        for (int y2 = 0; y2 < V; ++y2) {
+            EXPECT_TRUE(std::abs(exact_joint[y1][y2] - p1[y1] * p2[y1][y2]) < 1e-12);
+        }
+    }
+    EXPECT_TRUE(e_tau_block > e_tau_token + 0.02);
+
+    auto make_dist = [](const double* arr, int n) {
+        std::vector<std::pair<double, int32_t>> d;
+        for (int i = 0; i < n; ++i) {
+            if (arr[i] > 0.0) d.push_back({arr[i], i});
+        }
+        return d;
+    };
+    std::vector<std::pair<double, int32_t>> p1_d = make_dist(p1, V);
+    std::vector<std::pair<double, int32_t>> q1_d = make_dist(q1, V);
+    std::vector<std::pair<double, int32_t>> p3_d = {{0.5, 0}, {0.3, 1}, {0.2, 2}};
+
+    const int N = 120000;
+    std::mt19937 rng(20261201);
+    double mc_joint[V][V] = {};
+    double mc_tau = 0.0;
+    for (int it = 0; it < N; ++it) {
+        int32_t x1 = ink::sample_from_distribution(q1_d, rng);
+        auto q2_d = make_dist(q2[x1], V);
+        int32_t x2 = ink::sample_from_distribution(q2_d, rng);
+        int32_t drafts[2] = {x1, x2};
+        std::vector<std::vector<std::pair<double, int32_t>>> td = {p1_d, make_dist(p2[x1], V), p3_d};
+        std::vector<std::vector<std::pair<double, int32_t>>> qd = {q1_d, q2_d};
+        auto res = ink::speculative_block_verify_distributions(td, qd, drafts, 2, rng);
+        mc_tau += (double)res.accepted;
+        int32_t y1 = 0, y2 = 0;
+        if (res.accepted == 2) {
+            y1 = x1;
+            y2 = x2;
+        } else if (res.accepted == 1) {
+            y1 = x1;
+            y2 = res.next_token;
+        } else {
+            y1 = res.next_token;
+            y2 = ink::sample_from_distribution(make_dist(p2[y1], V), rng);
+        }
+        mc_joint[y1][y2] += 1.0 / (double)N;
+    }
+    for (int y1 = 0; y1 < V; ++y1) {
+        for (int y2 = 0; y2 < V; ++y2) {
+            EXPECT_TRUE(std::abs(mc_joint[y1][y2] - p1[y1] * p2[y1][y2]) < 0.008);
+        }
+    }
+    EXPECT_TRUE(std::abs(mc_tau / (double)N - e_tau_block) < 0.015);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -1473,6 +1609,7 @@ int main() {
     run_test("test_repetition_loop_detector", test_repetition_loop_detector);
     run_test("test_multimodal_image_hashed_prefix_cache", test_multimodal_image_hashed_prefix_cache);
     run_test("test_inkling_loop_mitigations", test_inkling_loop_mitigations);
+    run_test("test_block_verification_exact_enumeration_and_monte_carlo", test_block_verification_exact_enumeration_and_monte_carlo);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

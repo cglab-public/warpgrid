@@ -2216,10 +2216,11 @@ struct Inkling2Model::Impl {
                         uint32_t row_base;
                         uint32_t pad0;
                         uint32_t pad1;
-                        float inv_temps[16];
-                        float top_ps[16];
-                        int32_t bias_toks[16];
-                        float bias_vals[16];
+                        float inv_temps[64];
+                        float top_ps[64];
+                        int32_t top_ks[64];
+                        int32_t bias_toks[64];
+                        float bias_vals[64];
                     };
                     SampledVerifyMetalParams svp{};
                     svp.M = chunk;
@@ -2230,6 +2231,7 @@ struct Inkling2Model::Impl {
                     svp.row_base = (uint32_t)off;
                     memcpy(svp.inv_temps, sampled_args->inv_temps, sizeof(svp.inv_temps));
                     memcpy(svp.top_ps, sampled_args->top_ps, sizeof(svp.top_ps));
+                    memcpy(svp.top_ks, sampled_args->top_ks, sizeof(svp.top_ks));
                     memcpy(svp.bias_toks, sampled_args->bias_toks, sizeof(svp.bias_toks));
                     memcpy(svp.bias_vals, sampled_args->bias_vals, sizeof(svp.bias_vals));
                     [enc setComputePipelineState:pso_sampled_verify_extract];
@@ -3788,14 +3790,24 @@ void Inkling2Model::forward_batch_decode_logits(
 void Inkling2Model::forward_ragged_prefill_greedy(
     const int32_t* h_tokens, const int32_t* h_tok_slots, const int32_t* h_tok_pos,
     const int32_t* h_slots, const int32_t* h_offsets,
-    int B, int total_T, int32_t* h_out_tokens)
+    int B, int total_T, int32_t* h_out_tokens,
+    const float* temps, const float* top_ps,
+    const int* top_ks, std::mt19937* const* rngs)
 {
     (void)h_tok_slots;
     (void)total_T;
     for (int b = 0; b < B; ++b) {
         int off = h_offsets[b];
         int len = h_offsets[b + 1] - off;
-        h_out_tokens[b] = forward_and_greedy(h_tokens + off, len, h_tok_pos[off], h_slots[b]);
+        if (!temps || temps[b] <= 0.0f) {
+            h_out_tokens[b] = forward_and_greedy(h_tokens + off, len, h_tok_pos[off], h_slots[b]);
+        } else {
+            std::vector<float> logits;
+            forward_logits(h_tokens + off, len, h_tok_pos[off], logits, h_slots[b]);
+            h_out_tokens[b] = sample_token(
+                logits, temps[b], top_ps ? top_ps[b] : 1.0f, *rngs[b],
+                0.0f, -1, 0.0f, top_ks ? top_ks[b] : 0);
+        }
     }
 }
 
@@ -3839,7 +3851,9 @@ void Inkling2Model::forward_verify_logits(const int32_t* h_tokens, int T, int st
 SpecVerifyResult Inkling2Model::forward_verify_sampled(
     const int32_t* h_tokens, int T, int start_pos,
     float temp, float top_p, std::mt19937& rng,
-    const ThinkingBudgetTracker* think_tracker)
+    const ThinkingBudgetTracker* think_tracker,
+    int top_k,
+    const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists)
 {
     @autoreleasepool {
         if (T <= 0 || T > 8) {
@@ -3848,10 +3862,10 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled(
             return speculative_verify_sequence(
                 h_logits.data(), T - 1, cfg.unpadded_vocab_size,
                 h_tokens + 1, temp, top_p, rng, cfg.final_logit_softcapping,
-                nullptr, think_tracker);
+                draft_dists, think_tracker, top_k);
         }
         SampledVerifyExtractArgs args{};
-        fill_verify_row_args(args, 0, T - 1, h_tokens + 1, temp, top_p, think_tracker);
+        fill_verify_row_args(args, 0, T - 1, h_tokens + 1, temp, top_p, think_tracker, top_k);
         impl_->forward_internal(cfg, max_batch_tokens, h_tokens, T, start_pos, 0, true, profile_stages, true,
                                 0, nullptr, nullptr, 1, &args);
         const auto* sums = static_cast<const SampledRowSummary*>(impl_->b_sampled_summaries.contents);
@@ -3859,7 +3873,7 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled(
         SpecVerifyResult res{};
         if (speculative_verify_from_shards(
                 sums, cands, 1, T, 0, T - 1,
-                cfg.unpadded_vocab_size, h_tokens + 1, temp, top_p, rng, res)) {
+                cfg.unpadded_vocab_size, h_tokens + 1, temp, top_p, rng, res, top_k, draft_dists)) {
             return res;
         }
         std::vector<float> h_logits;
@@ -3867,7 +3881,7 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled(
         return speculative_verify_sequence(
             h_logits.data(), T - 1, cfg.unpadded_vocab_size,
             h_tokens + 1, temp, top_p, rng, cfg.final_logit_softcapping,
-            nullptr, think_tracker);
+            draft_dists, think_tracker, top_k);
     }
 }
 
@@ -3899,7 +3913,9 @@ void Inkling2Model::forward_batch_verify_sampled(
     const float* temps, const float* top_ps,
     std::mt19937* const* rngs,
     const ThinkingBudgetTracker* const* think_trackers,
-    SpecVerifyResult* h_out_results)
+    SpecVerifyResult* h_out_results,
+    const int* top_ks,
+    const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists)
 {
     @autoreleasepool {
         int T = B * L;
@@ -3908,11 +3924,13 @@ void Inkling2Model::forward_batch_verify_sampled(
             forward_batch_verify_logits(h_tokens, h_slots, h_positions, B, L, h_logits);
             const size_t V = (size_t)cfg.unpadded_vocab_size;
             for (int b = B - 1; b >= 0; --b) {
+                int tk = top_ks ? top_ks[b] : 0;
+                const std::vector<std::vector<std::pair<double, int32_t>>>* qd = draft_dists ? draft_dists[b] : nullptr;
                 const float* seq_logits = h_logits.data() + (size_t)b * (size_t)L * V;
                 h_out_results[b] = speculative_verify_sequence(
                     seq_logits, L - 1, cfg.unpadded_vocab_size,
                     h_tokens + b * L + 1, temps[b], top_ps[b], *rngs[b],
-                    cfg.final_logit_softcapping, nullptr, think_trackers ? think_trackers[b] : nullptr);
+                    cfg.final_logit_softcapping, qd, think_trackers ? think_trackers[b] : nullptr, tk);
             }
             return;
         }
@@ -3920,7 +3938,8 @@ void Inkling2Model::forward_batch_verify_sampled(
         for (int b = 0; b < B; ++b) {
             fill_verify_row_args(
                 args, b * L, L - 1, h_tokens + b * L + 1,
-                temps[b], top_ps[b], think_trackers ? think_trackers[b] : nullptr);
+                temps[b], top_ps[b], think_trackers ? think_trackers[b] : nullptr,
+                top_ks ? top_ks[b] : 0);
         }
         impl_->forward_internal(cfg, max_batch_tokens, h_tokens, T, 0, 0, true, profile_stages, true,
                                 0, h_slots, h_positions, L, &args);
@@ -3930,10 +3949,12 @@ void Inkling2Model::forward_batch_verify_sampled(
         for (int b = 0; b < B; ++b) saved_rngs[(size_t)b] = *rngs[b];
         bool all_ok = true;
         for (int b = B - 1; b >= 0; --b) {
+            int tk = top_ks ? top_ks[b] : 0;
+            const std::vector<std::vector<std::pair<double, int32_t>>>* qd = draft_dists ? draft_dists[b] : nullptr;
             if (!speculative_verify_from_shards(
                     sums, cands, 1, T, b * L, L - 1,
                     cfg.unpadded_vocab_size, h_tokens + b * L + 1,
-                    temps[b], top_ps[b], *rngs[b], h_out_results[b])) {
+                    temps[b], top_ps[b], *rngs[b], h_out_results[b], tk, qd)) {
                 all_ok = false;
                 break;
             }
@@ -3944,11 +3965,13 @@ void Inkling2Model::forward_batch_verify_sampled(
         extract_metal_verify_logits(impl_.get(), cfg, T, h_logits);
         const size_t V = (size_t)cfg.unpadded_vocab_size;
         for (int b = B - 1; b >= 0; --b) {
+            int tk = top_ks ? top_ks[b] : 0;
+            const std::vector<std::vector<std::pair<double, int32_t>>>* qd = draft_dists ? draft_dists[b] : nullptr;
             const float* seq_logits = h_logits.data() + (size_t)b * (size_t)L * V;
             h_out_results[b] = speculative_verify_sequence(
                 seq_logits, L - 1, cfg.unpadded_vocab_size,
                 h_tokens + b * L + 1, temps[b], top_ps[b], *rngs[b],
-                cfg.final_logit_softcapping, nullptr, think_trackers ? think_trackers[b] : nullptr);
+                cfg.final_logit_softcapping, qd, think_trackers ? think_trackers[b] : nullptr, tk);
         }
     }
 }
@@ -4000,13 +4023,37 @@ int Inkling2Model::max_dspark_slots() const {
     return impl_->dspark_slots;
 }
 
-void Inkling2Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
+void Inkling2Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
+                                 const DFlash2SelectParams*, DraftTokenDist* h_out_q) {
     @autoreleasepool {
         if (impl_->df2_loaded) {
             impl_->run_dflash2_draft(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
         } else {
             impl_->run_dspark_draft(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
         }
+        if (h_out_q) {
+            for (int i = 0; i < num_draft; ++i) {
+                h_out_q[i].count = 1;
+                h_out_q[i].probs[0] = 1.0f;
+                h_out_q[i].ids[0] = h_out_drafts[i];
+            }
+        }
+    }
+}
+
+void Inkling2Model::draft_tokens_batch(
+    const int32_t* h_anchor_toks, const int32_t* h_anchor_pos,
+    const int32_t* h_slot_ids, int B, int num_draft,
+    int32_t* h_out_drafts,
+    const DFlash2SelectParams* h_sel_params,
+    DraftTokenDist* h_out_q)
+{
+    for (int b = 0; b < B; ++b) {
+        draft_tokens(
+            h_anchor_toks[b], h_anchor_pos[b], num_draft,
+            h_out_drafts + (size_t)b * num_draft, h_slot_ids[b],
+            h_sel_params ? (h_sel_params + b) : nullptr,
+            h_out_q ? (h_out_q + (size_t)b * num_draft) : nullptr);
     }
 }
 

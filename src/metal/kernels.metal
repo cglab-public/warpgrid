@@ -6019,10 +6019,11 @@ struct SampledVerifyMetalParams {
     uint row_base;
     uint pad0;
     uint pad1;
-    float inv_temps[16];
-    float top_ps[16];
-    int bias_toks[16];
-    float bias_vals[16];
+    float inv_temps[64];
+    float top_ps[64];
+    int top_ks[64];
+    int bias_toks[64];
+    float bias_vals[64];
 };
 
 kernel void sampled_verify_extract_kernel(
@@ -6036,7 +6037,7 @@ kernel void sampled_verify_extract_kernel(
 {
     uint m = tgid;
     uint gm = p.row_base + m;
-    if (m >= p.M || gm >= 16u) return;
+    if (m >= p.M || gm >= 64u) return;
     device SampledCandMetal* out_row = cands + long(gm) * 512L;
     if (p.vocab_local == 0u) {
         if (tid == 0u) {
@@ -6048,6 +6049,7 @@ kernel void sampled_verify_extract_kernel(
     device const float* row = logits + long(m) * long(p.vocab_local);
     const float inv_temp = p.inv_temps[gm];
     const float top_p = p.top_ps[gm];
+    const int top_k = p.top_ks[gm];
     const int bias_tok = p.bias_toks[gm];
     const float bias_val = p.bias_vals[gm];
     const int local_bias_idx =
@@ -6116,7 +6118,8 @@ kernel void sampled_verify_extract_kernel(
         return;
     }
 
-    float tau = (top_p >= 1.0f) ? ((p.vocab_full > 1024u) ? 1e-9f : 0.0f) : 1e-5f;
+    const bool has_filter = (top_p < 1.0f) || (top_k > 0);
+    float tau = (top_k > 0) ? 1e-8f : ((top_p < 1.0f) ? 1e-5f : ((p.vocab_full > 1024u) ? 1e-9f : 0.0f));
     float tsum = 0.0f;
     float tcomp = 0.0f;
     for (uint i = tid; i < p.vocab_local; i += tg_size) {
@@ -6148,7 +6151,7 @@ kernel void sampled_verify_extract_kernel(
     const float local_sum = sm_sum[0];
     int total_cands = atomic_load_explicit(&sm_count, memory_order_relaxed);
 
-    if (total_cands > 512 && top_p < 1.0f) {
+    if (total_cands > 512 && has_filter) {
         const float retry_taus[3] = {1e-3f, 1e-2f, 5e-2f};
         for (int r = 0; r < 3 && total_cands > 512; ++r) {
             tau = retry_taus[r];
