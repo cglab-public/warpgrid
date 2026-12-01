@@ -2970,10 +2970,11 @@ static void test_sampled_verify_extract_and_parity() {
         uint32_t row_base;
         uint32_t pad0;
         uint32_t pad1;
-        float inv_temps[16];
-        float top_ps[16];
-        int32_t bias_toks[16];
-        float bias_vals[16];
+        float inv_temps[64];
+        float top_ps[64];
+        int32_t top_ks[64];
+        int32_t bias_toks[64];
+        float bias_vals[64];
     };
 
     auto p_sv = g_ctx.pso("sampled_verify_extract_kernel");
@@ -3024,6 +3025,7 @@ static void test_sampled_verify_extract_and_parity() {
     svp.row_base = 0u;
     memcpy(svp.inv_temps, args.inv_temps, sizeof(svp.inv_temps));
     memcpy(svp.top_ps, args.top_ps, sizeof(svp.top_ps));
+    memcpy(svp.top_ks, args.top_ks, sizeof(svp.top_ks));
     memcpy(svp.bias_toks, args.bias_toks, sizeof(svp.bias_toks));
     memcpy(svp.bias_vals, args.bias_vals, sizeof(svp.bias_vals));
 
@@ -3084,6 +3086,7 @@ static void test_sampled_verify_extract_and_parity() {
         fsvp.row_base = 0u;
         memcpy(fsvp.inv_temps, fargs.inv_temps, sizeof(fsvp.inv_temps));
         memcpy(fsvp.top_ps, fargs.top_ps, sizeof(fsvp.top_ps));
+        memcpy(fsvp.top_ks, fargs.top_ks, sizeof(fsvp.top_ks));
         memcpy(fsvp.bias_toks, fargs.bias_toks, sizeof(fsvp.bias_toks));
         memcpy(fsvp.bias_vals, fargs.bias_vals, sizeof(fsvp.bias_vals));
         id<MTLCommandBuffer> cb2 = [g_ctx.q commandBuffer];

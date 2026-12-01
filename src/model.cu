@@ -528,7 +528,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         vc.attn_conv_state = (__nv_bfloat16*)alloc_gpu((size_t)max_slots * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
         vc.mlp_conv_state = (__nv_bfloat16*)alloc_gpu((size_t)max_slots * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
 
-        int n_ds = std::min(4, max_slots);
+        int n_ds = !dflash2_dir.empty() ? std::min(8, max_slots) : std::min(4, max_slots);
         vc.k_conv_snap = (__nv_bfloat16*)alloc_gpu((size_t)n_ds * 8 * 3 * kv_dim * sizeof(__nv_bfloat16));
         vc.v_conv_snap = (__nv_bfloat16*)alloc_gpu((size_t)n_ds * 8 * 3 * kv_dim * sizeof(__nv_bfloat16));
         vc.attn_conv_snap = (__nv_bfloat16*)alloc_gpu((size_t)n_ds * 8 * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
@@ -611,7 +611,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     d_attn_out = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
     d_mlp_raw = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
     d_mlp_out = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
-    d_split_scratch = (float*)alloc_gpu((size_t)std::max(16, max_slots) * cfg.num_attention_heads * 16 * (cfg.head_dim + 2) * sizeof(float));
+    d_split_scratch = (float*)alloc_gpu((size_t)std::max(64, max_slots) * cfg.num_attention_heads * 16 * (cfg.head_dim + 2) * sizeof(float));
 
     d_topk_ids = (int32_t*)alloc_gpu((size_t)T * cfg.num_experts_per_tok * sizeof(int32_t));
     d_topk_weights = (float*)alloc_gpu((size_t)T * cfg.num_experts_per_tok * sizeof(float));
@@ -654,13 +654,13 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     CHECK_CUDA(cudaHostAlloc(&h_moe_wts, (size_t)T * cfg.num_experts_per_tok * sizeof(float), cudaHostAllocDefault));
     CHECK_CUDA(cudaHostAlloc(&h_moe_packed_tok, (size_t)T * cfg.num_experts_per_tok * sizeof(int32_t), cudaHostAllocDefault));
     CHECK_CUDA(cudaHostAlloc(&h_moe_packed_wt, (size_t)T * cfg.num_experts_per_tok * sizeof(float), cudaHostAllocDefault));
-    d_logits = (float*)alloc_gpu((size_t)std::max(16, max_slots) * (size_t)std::max(vocab_local, 1) * sizeof(float));
+    d_logits = (float*)alloc_gpu((size_t)std::max(64, max_slots) * (size_t)std::max(vocab_local, 1) * sizeof(float));
     d_out_token = (int32_t*)alloc_gpu((size_t)std::max(64, max_slots) * sizeof(int32_t));
     d_out_val = (float*)alloc_gpu((size_t)std::max(64, max_slots) * sizeof(float));
     d_sampled_summaries = (SampledRowSummary*)alloc_gpu((size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary));
     d_sampled_cands = (SampledCand*)alloc_gpu((size_t)kSampledVerifyMaxRows * kSampledVerifyMaxCand * sizeof(SampledCand));
     d_aux_states = (__nv_bfloat16*)alloc_gpu((size_t)4 * T * D * sizeof(__nv_bfloat16));
-    int n_ds_slots = std::min(4, max_slots);
+    int n_ds_slots = !dflash2_dir.empty() ? std::min(8, max_slots) : std::min(4, max_slots);
     d_last_aux = (__nv_bfloat16*)alloc_gpu((size_t)n_ds_slots * 4 * D * sizeof(__nv_bfloat16));
 
     for (int s = 0; s < max_slots; ++s) reset_cache(s);
@@ -1026,7 +1026,7 @@ void Inkling2Model::run_moe_grouped_prefill(
     int K = cfg.num_experts_per_tok;
 
     static const bool disable_fused_tc = (getenv("WARPGRID_MOE_NO_FUSED_TC") != nullptr && atoi(getenv("WARPGRID_MOE_NO_FUSED_TC")) != 0);
-    if (!disable_fused_tc && T > 64 && E <= 128 && (D % 128) == 0 && (inter % 64) == 0) {
+    if (!disable_fused_tc && T >= 24 && E <= 128 && (D % 128) == 0 && (inter % 64) == 0) {
         uint8_t* act_q = reinterpret_cast<uint8_t*>(d_moe_act_bf16);
         uint8_t* act_sc = act_q + (size_t)T * K * inter;
         if (lw.is_mxfp8) {
@@ -2260,10 +2260,12 @@ void Inkling2Model::forward_batch_decode_logits(
 void Inkling2Model::forward_ragged_prefill_greedy(
     const int32_t* h_tokens, const int32_t* h_tok_slots, const int32_t* h_tok_pos,
     const int32_t* h_slots, const int32_t* h_offsets,
-    int B, int total_T, int32_t* h_out_tokens)
+    int B, int total_T, int32_t* h_out_tokens,
+    const float* temps, const float* top_ps,
+    const int* top_ks, std::mt19937* const* rngs)
 {
     if (B <= 0 || total_T <= 0) return;
-    if (B == 1) {
+    if (B == 1 && !temps) {
         h_out_tokens[0] = forward_and_greedy(h_tokens, total_T, h_tok_pos[0], h_slots[0]);
         return;
     }
@@ -2547,8 +2549,46 @@ void Inkling2Model::forward_ragged_prefill_greedy(
     } else {
         launch_fp8_small_gemm(d_attn_proj, unembed_fp8, unembed_sc, nullptr, d_logits, B, vocab_local, D, stream);
     }
-    launch_batched_argmax_val(d_logits, d_out_token, d_out_val, B, vocab_local, vocab_start, 0.0f, stream);
-    tp_reduce_argmax(B, h_out_tokens);
+    if (!temps) {
+        launch_batched_argmax_val(d_logits, d_out_token, d_out_val, B, vocab_local, vocab_start, 0.0f, stream);
+        tp_reduce_argmax(B, h_out_tokens);
+        return;
+    }
+    SampledVerifyExtractArgs sargs{};
+    for (int b = 0; b < B && b < kSampledVerifyMaxRows; ++b) {
+        sargs.inv_temps[b] = (temps[b] > 0.0f) ? (1.0f / temps[b]) : 0.0f;
+        sargs.top_ps[b] = top_ps ? top_ps[b] : 1.0f;
+        sargs.top_ks[b] = top_ks ? top_ks[b] : 0;
+        sargs.bias_toks[b] = -1;
+        sargs.bias_vals[b] = 0.0f;
+    }
+    launch_sampled_verify_extract(
+        d_logits, d_sampled_summaries, d_sampled_cands,
+        B, 0, vocab_local, vocab_start, cfg.unpadded_vocab_size,
+        cfg.final_logit_softcapping, sargs, stream);
+    std::vector<SampledRowSummary> all_sums;
+    std::vector<SampledCand> all_cands;
+    tp_collect_sampled_shards(B, all_sums, all_cands);
+    std::vector<float> fallback_logits;
+    for (int b = 0; b < B; ++b) {
+        const SampledCand* rc[1] = {all_cands.data() + (size_t)b * kSampledVerifyMaxCand};
+        std::vector<std::pair<double, int32_t>> dist;
+        int tk = top_ks ? top_ks[b] : 0;
+        float tp = top_ps ? top_ps[b] : 1.0f;
+        if (build_filtered_distribution_from_shards(
+                &all_sums[(size_t)b], rc, 1, cfg.unpadded_vocab_size, temps[b], tp, dist, tk)) {
+            h_out_tokens[b] = sample_from_distribution(dist, *rngs[b]);
+        } else {
+            if (fallback_logits.empty()) {
+                fallback_logits.resize((size_t)B * (size_t)cfg.unpadded_vocab_size);
+                tp_gather_logits(B, d_logits, 0, fallback_logits);
+            }
+            h_out_tokens[b] = sample_token(
+                fallback_logits.data() + (size_t)b * (size_t)cfg.unpadded_vocab_size,
+                cfg.unpadded_vocab_size, temps[b], tp, *rngs[b],
+                cfg.final_logit_softcapping, -1, 0.0f, tk);
+        }
+    }
 }
 
 void Inkling2Model::forward_verify_greedy(
@@ -2628,7 +2668,9 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled_impl(
     const int32_t* h_tokens, int T, int start_pos,
     const SampledVerifyExtractArgs& args,
     float temp, float top_p, std::mt19937* rng,
-    const ThinkingBudgetTracker* think_tracker)
+    const ThinkingBudgetTracker* think_tracker,
+    int top_k,
+    const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists)
 {
     if (use_cuda_graph && !profile_stages && T >= 2 && T <= 8) {
         CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -2673,7 +2715,7 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled_impl(
     SpecVerifyResult res{};
     bool ok = speculative_verify_from_shards(
         all_sums.data(), all_cands.data(), tp_size, T, 0, T - 1,
-        cfg.unpadded_vocab_size, h_tokens + 1, temp, top_p, *rng, res);
+        cfg.unpadded_vocab_size, h_tokens + 1, temp, top_p, *rng, res, top_k, draft_dists);
     uint8_t need_fallback = ok ? 0 : 1;
     if (tp_size > 1) {
         tp_comm.ctrl.broadcast_bytes(&need_fallback, 1);
@@ -2685,13 +2727,15 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled_impl(
     return speculative_verify_sequence(
         h_logits.data(), T - 1, cfg.unpadded_vocab_size,
         h_tokens + 1, temp, top_p, *rng, cfg.final_logit_softcapping,
-        nullptr, think_tracker);
+        draft_dists, think_tracker, top_k);
 }
 
 SpecVerifyResult Inkling2Model::forward_verify_sampled(
     const int32_t* h_tokens, int T, int start_pos,
     float temp, float top_p, std::mt19937& rng,
-    const ThinkingBudgetTracker* think_tracker)
+    const ThinkingBudgetTracker* think_tracker,
+    int top_k,
+    const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists)
 {
     if (T <= 0 || T > 8) {
         std::vector<float> h_logits;
@@ -2700,10 +2744,10 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled(
         return speculative_verify_sequence(
             h_logits.data(), T - 1, cfg.unpadded_vocab_size,
             h_tokens + 1, temp, top_p, rng, cfg.final_logit_softcapping,
-            nullptr, think_tracker);
+            draft_dists, think_tracker, top_k);
     }
     SampledVerifyExtractArgs args{};
-    fill_verify_row_args(args, 0, T - 1, h_tokens + 1, temp, top_p, think_tracker);
+    fill_verify_row_args(args, 0, T - 1, h_tokens + 1, temp, top_p, think_tracker, top_k);
     if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
         TpStepCmd c{};
         c.op = TpOp::ForwardVerifySampled;
@@ -2712,7 +2756,7 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled(
         tp_comm.ctrl.broadcast_cmd(c, std::vector<int32_t>(h_tokens, h_tokens + T), {}, {});
         tp_comm.ctrl.broadcast_bytes(&args, sizeof(args));
     }
-    return forward_verify_sampled_impl(h_tokens, T, start_pos, args, temp, top_p, &rng, think_tracker);
+    return forward_verify_sampled_impl(h_tokens, T, start_pos, args, temp, top_p, &rng, think_tracker, top_k, draft_dists);
 }
 
 void Inkling2Model::forward_batch_verify_internal(int B, int L) {
@@ -2728,6 +2772,10 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
     int num_blocks = 0;
     int prelude_blocks = 0;
     bool have_prelude_dest = false;
+    bool use_bf16_ctrl = (T >= 16 && cfg.loop_gate_rank == 64 && (D & 15) == 0 && (size_t)16 * D * sizeof(__nv_bfloat16) <= 96 * 1024);
+    __nv_bfloat16* d_prelude_dest_bf16 = reinterpret_cast<__nv_bfloat16*>(d_prelude_dest);
+    __nv_bfloat16* d_messages_bf16 = reinterpret_cast<__nv_bfloat16*>(d_messages);
+    __nv_bfloat16* d_fp32_mix_bf16 = reinterpret_cast<__nv_bfloat16*>(d_fp32_mix);
 
     for (size_t v = 0; v < visits.size(); ++v) {
         int i = visits[v].first;
@@ -2751,14 +2799,15 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
                 (size_t)T * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
             if (!have_prelude_dest) {
                 launch_attn_res(d_stack, num_blocks, stack_stride, d_prelude_part, nullptr,
-                    attn_queries[i - 1], 1, nullptr, nullptr, d_prelude_dest, T, D, cfg.rms_norm_eps, stream);
+                    attn_queries[i - 1], 1, nullptr,
+                    use_bf16_ctrl ? d_prelude_dest_bf16 : nullptr,
+                    use_bf16_ctrl ? nullptr : d_prelude_dest, T, D, cfg.rms_norm_eps, stream);
                 have_prelude_dest = true;
             }
         }
 
         __nv_bfloat16* partial = d_stack + (int64_t)num_blocks * stack_stride;
 
-        // Capture DSpark target aux hidden states at visits {5, 23, 41}
         if (dspark.loaded) {
             int aux_tap = (v == 5) ? 0 : (v == 23 ? 1 : (v == 41 ? 2 : -1));
             if (aux_tap >= 0) {
@@ -2769,37 +2818,76 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
         }
 
         const __nv_bfloat16 *q_in, *k_in, *v_in;
+        bool qkv_already_projected = false;
         if (looped) {
             const float* mq = message_queries + (int64_t)(i - cfg.loop_core_start) * 4 * D;
-            launch_attn_res(d_bank, 1, stack_stride, d_bank + stack_stride, nullptr,
-                mq, 4, nullptr, nullptr, d_messages, T, D, cfg.rms_norm_eps, stream);
-            const float *dest_q, *dest_k, *dest_v;
-            if (i == cfg.loop_core_start) {
-                dest_q = dest_k = dest_v = d_prelude_dest;
-            } else {
-                int nq = lw.is_local ? 1 : 3;
-                launch_attn_res(d_stack, num_blocks, stack_stride, partial, nullptr,
-                    attn_queries[i - 1], nq, nullptr, nullptr, d_fp32_mix, T, D, cfg.rms_norm_eps, stream);
-                dest_q = d_fp32_mix;
-                dest_k = lw.is_local ? d_fp32_mix : (d_fp32_mix + (int64_t)T * D);
-                dest_v = lw.is_local ? d_fp32_mix : (d_fp32_mix + (int64_t)2 * T * D);
-            }
             const __nv_bfloat16* nw_q = lw.attn_norm;
             const __nv_bfloat16* nw_k = lw.is_local ? lw.attn_norm : (lw.attn_norm + D);
             const __nv_bfloat16* nw_v = lw.is_local ? lw.attn_norm : (lw.attn_norm + 2 * D);
-            if (T <= 8 && cfg.loop_gate_rank == 64 && (D & 3) == 0) {
-                launch_controller_qkv_small_t(
-                    dest_q, dest_k, dest_v, d_messages,
-                    lw.ctrl_down[0], lw.ctrl_down[1], lw.ctrl_down[2],
-                    lw.ctrl_gain[0], lw.ctrl_gain[1], lw.ctrl_gain[2],
-                    lw.ctrl_forget[0], lw.ctrl_forget[1], lw.ctrl_forget[2],
-                    nw_q, nw_k, nw_v,
-                    d_ctrl_h, d_ctrl_gain, d_attn_in,
-                    T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
+            if (use_bf16_ctrl) {
+                launch_attn_res(d_bank, 1, stack_stride, d_bank + stack_stride, nullptr,
+                    mq, 4, nullptr, d_messages_bf16, nullptr, T, D, cfg.rms_norm_eps, stream);
+                const __nv_bfloat16 *dest_q_b, *dest_k_b, *dest_v_b;
+                if (i == cfg.loop_core_start) {
+                    dest_q_b = dest_k_b = dest_v_b = d_prelude_dest_bf16;
+                } else {
+                    int nq = lw.is_local ? 1 : 3;
+                    launch_attn_res(d_stack, num_blocks, stack_stride, partial, nullptr,
+                        attn_queries[i - 1], nq, nullptr, d_fp32_mix_bf16, nullptr, T, D, cfg.rms_norm_eps, stream);
+                    dest_q_b = d_fp32_mix_bf16;
+                    dest_k_b = lw.is_local ? d_fp32_mix_bf16 : (d_fp32_mix_bf16 + (int64_t)T * D);
+                    dest_v_b = lw.is_local ? d_fp32_mix_bf16 : (d_fp32_mix_bf16 + (int64_t)2 * T * D);
+                }
+                const __nv_bfloat16* dests_b[3] = {dest_q_b, dest_k_b, dest_v_b};
+                const __nv_bfloat16* nws_b[3] = {nw_q, nw_k, nw_v};
+                if (lw.w_qrgs_mxfp8 != nullptr && (D & 31) == 0) {
+                    for (int s = 0; s < 3; ++s) {
+                        __nv_bfloat16* bf16_dst = (s > 0 && !lw.is_local) ? (d_attn_in + (int64_t)s * T * D) : nullptr;
+                        launch_ctrl_pair_rms_down_tc_bf16(dests_b[s], d_messages_bf16 + (int64_t)s * T * D, lw.ctrl_down[s], d_ctrl_h, T, D, cfg.loop_gate_rank, 1e-6f, stream);
+                        launch_ctrl_up_blend_rmsnorm_tc_bf16(d_ctrl_h, lw.ctrl_gain[s], lw.ctrl_forget[s], dests_b[s], d_messages_bf16 + (int64_t)s * T * D, nws_b[s], bf16_dst, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream, d_dense_x_fp8, d_dense_x_sc);
+                        if (s == 0) {
+                            linear_dense_mxfp8(nullptr, lw.w_qrgs_mxfp8, lw.w_qrgs_mxfp8_sc, d_qrgs, T, lw.qrgs_pad, D, true);
+                        } else if (s == 1) {
+                            linear_dense_mxfp8(nullptr, lw.w_kv_mxfp8, lw.w_kv_mxfp8_sc, d_K, T, kv_dim, D, true);
+                        } else {
+                            linear_dense_mxfp8(nullptr, lw.w_kv_mxfp8 + (size_t)kv_dim * D, lw.w_kv_mxfp8_sc + (size_t)kv_dim * (D / 32), d_V, T, kv_dim, D, true);
+                        }
+                    }
+                    qkv_already_projected = true;
+                } else {
+                    for (int s = 0; s < 3; ++s) {
+                        launch_ctrl_pair_rms_down_tc_bf16(dests_b[s], d_messages_bf16 + (int64_t)s * T * D, lw.ctrl_down[s], d_ctrl_h, T, D, cfg.loop_gate_rank, 1e-6f, stream);
+                        launch_ctrl_up_blend_rmsnorm_tc_bf16(d_ctrl_h, lw.ctrl_gain[s], lw.ctrl_forget[s], dests_b[s], d_messages_bf16 + (int64_t)s * T * D, nws_b[s], d_attn_in + (int64_t)s * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
+                    }
+                }
             } else {
-                run_controller(lw, 0, dest_q, d_messages + (int64_t)0 * T * D, nw_q, d_attn_in + (int64_t)0 * T * D, T);
-                run_controller(lw, 1, dest_k, d_messages + (int64_t)1 * T * D, nw_k, d_attn_in + (int64_t)1 * T * D, T);
-                run_controller(lw, 2, dest_v, d_messages + (int64_t)2 * T * D, nw_v, d_attn_in + (int64_t)2 * T * D, T);
+                launch_attn_res(d_bank, 1, stack_stride, d_bank + stack_stride, nullptr,
+                    mq, 4, nullptr, nullptr, d_messages, T, D, cfg.rms_norm_eps, stream);
+                const float *dest_q, *dest_k, *dest_v;
+                if (i == cfg.loop_core_start) {
+                    dest_q = dest_k = dest_v = d_prelude_dest;
+                } else {
+                    int nq = lw.is_local ? 1 : 3;
+                    launch_attn_res(d_stack, num_blocks, stack_stride, partial, nullptr,
+                        attn_queries[i - 1], nq, nullptr, nullptr, d_fp32_mix, T, D, cfg.rms_norm_eps, stream);
+                    dest_q = d_fp32_mix;
+                    dest_k = lw.is_local ? d_fp32_mix : (d_fp32_mix + (int64_t)T * D);
+                    dest_v = lw.is_local ? d_fp32_mix : (d_fp32_mix + (int64_t)2 * T * D);
+                }
+                if (T <= 8 && cfg.loop_gate_rank == 64 && (D & 3) == 0) {
+                    launch_controller_qkv_small_t(
+                        dest_q, dest_k, dest_v, d_messages,
+                        lw.ctrl_down[0], lw.ctrl_down[1], lw.ctrl_down[2],
+                        lw.ctrl_gain[0], lw.ctrl_gain[1], lw.ctrl_gain[2],
+                        lw.ctrl_forget[0], lw.ctrl_forget[1], lw.ctrl_forget[2],
+                        nw_q, nw_k, nw_v,
+                        d_ctrl_h, d_ctrl_gain, d_attn_in,
+                        T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
+                } else {
+                    run_controller(lw, 0, dest_q, d_messages + (int64_t)0 * T * D, nw_q, d_attn_in + (int64_t)0 * T * D, T);
+                    run_controller(lw, 1, dest_k, d_messages + (int64_t)1 * T * D, nw_k, d_attn_in + (int64_t)1 * T * D, T);
+                    run_controller(lw, 2, dest_v, d_messages + (int64_t)2 * T * D, nw_v, d_attn_in + (int64_t)2 * T * D, T);
+                }
             }
             q_in = d_attn_in; k_in = d_attn_in + (int64_t)T * D; v_in = d_attn_in + (int64_t)2 * T * D;
         } else if (i == 0) {
@@ -2815,26 +2903,40 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
         }
 
         int qrgs_dim = 2 * q_dim + r_dim + cfg.num_attention_heads;
-        for (int off = 0; off < T; off += 8) {
-            int ch = std::min(8, T - off);
-            launch_fp8_small_gemm(q_in + (int64_t)off * D, lw.w_qrgs_fp8, lw.w_qrgs_sc,
-                                  d_qrgs + (int64_t)off * qrgs_dim, nullptr, ch, qrgs_dim, D, stream);
-        }
-        launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
-        if (k_in == v_in) {
-            for (int off = 0; off < T; off += 8) {
-                int ch = std::min(8, T - off);
-                launch_fp8_small_gemm(k_in + (int64_t)off * D, lw.w_kv_fp8, lw.w_kv_sc,
-                                      d_kv_out + (int64_t)off * 2 * kv_dim, nullptr, ch, 2 * kv_dim, D, stream);
+        if (qkv_already_projected) {
+            launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream, lw.qrgs_pad);
+        } else if (T >= 16 && lw.w_qrgs_mxfp8 != nullptr) {
+            linear_dense_mxfp8(q_in, lw.w_qrgs_mxfp8, lw.w_qrgs_mxfp8_sc, d_qrgs, T, lw.qrgs_pad, D, false);
+            launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream, lw.qrgs_pad);
+            if (k_in == v_in) {
+                linear_dense_mxfp8(k_in, lw.w_kv_mxfp8, lw.w_kv_mxfp8_sc, d_kv_out, T, 2 * kv_dim, D, k_in == q_in);
+                launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
+            } else {
+                linear_dense_mxfp8(k_in, lw.w_kv_mxfp8, lw.w_kv_mxfp8_sc, d_K, T, kv_dim, D, k_in == q_in);
+                linear_dense_mxfp8(v_in, lw.w_kv_mxfp8 + (size_t)kv_dim * D, lw.w_kv_mxfp8_sc + (size_t)kv_dim * (D / 32), d_V, T, kv_dim, D, false);
             }
-            launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
         } else {
             for (int off = 0; off < T; off += 8) {
                 int ch = std::min(8, T - off);
-                launch_fp8_small_gemm(k_in + (int64_t)off * D, lw.w_kv_fp8, lw.w_kv_sc,
-                                      d_K + (int64_t)off * kv_dim, nullptr, ch, kv_dim, D, stream);
-                launch_fp8_small_gemm(v_in + (int64_t)off * D, lw.w_kv_fp8 + (int64_t)kv_dim * D, lw.w_kv_sc + kv_dim,
-                                      d_V + (int64_t)off * kv_dim, nullptr, ch, kv_dim, D, stream);
+                launch_fp8_small_gemm(q_in + (int64_t)off * D, lw.w_qrgs_fp8, lw.w_qrgs_sc,
+                                      d_qrgs + (int64_t)off * qrgs_dim, nullptr, ch, qrgs_dim, D, stream);
+            }
+            launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
+            if (k_in == v_in) {
+                for (int off = 0; off < T; off += 8) {
+                    int ch = std::min(8, T - off);
+                    launch_fp8_small_gemm(k_in + (int64_t)off * D, lw.w_kv_fp8, lw.w_kv_sc,
+                                          d_kv_out + (int64_t)off * 2 * kv_dim, nullptr, ch, 2 * kv_dim, D, stream);
+                }
+                launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
+            } else {
+                for (int off = 0; off < T; off += 8) {
+                    int ch = std::min(8, T - off);
+                    launch_fp8_small_gemm(k_in + (int64_t)off * D, lw.w_kv_fp8, lw.w_kv_sc,
+                                          d_K + (int64_t)off * kv_dim, nullptr, ch, kv_dim, D, stream);
+                    launch_fp8_small_gemm(v_in + (int64_t)off * D, lw.w_kv_fp8 + (int64_t)kv_dim * D, lw.w_kv_sc + kv_dim,
+                                          d_V + (int64_t)off * kv_dim, nullptr, ch, kv_dim, D, stream);
+                }
             }
         }
 
@@ -2878,10 +2980,14 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
             cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
             vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8, d_split_scratch,
             d_block_tables, max_blocks_per_seq);
-        for (int off = 0; off < T; off += 8) {
-            int ch = std::min(8, T - off);
-            launch_fp8_small_gemm(d_attn_raw + (int64_t)off * q_dim, lw.wo_fp8, lw.wo_sc,
-                                  d_attn_proj + (int64_t)off * D, nullptr, ch, D, q_dim, stream);
+        if (T >= 16 && lw.wo_mxfp8 != nullptr) {
+            linear_dense_mxfp8(d_attn_raw, lw.wo_mxfp8, lw.wo_mxfp8_sc, d_attn_proj, T, D, q_dim, false);
+        } else {
+            for (int off = 0; off < T; off += 8) {
+                int ch = std::min(8, T - off);
+                launch_fp8_small_gemm(d_attn_raw + (int64_t)off * q_dim, lw.wo_fp8, lw.wo_sc,
+                                      d_attn_proj + (int64_t)off * D, nullptr, ch, D, q_dim, stream);
+            }
         }
         if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_attn_proj, (size_t)T * D, stream);
         launch_sconv_static_batch_verify(d_attn_proj, lw.attn_sconv_w, vc.attn_conv_state, vc.attn_conv_snap, d_batch_slots, d_attn_out, B, L, D, stream);
@@ -2891,42 +2997,42 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
         const __nv_bfloat16* mlp_last = first ? d_attn_out : partial;
         const __nv_bfloat16* mlp_add = first ? nullptr : d_attn_out;
         if (looped) {
-            launch_attn_res(d_stack, mlp_n_stack, stack_stride, mlp_last, mlp_add,
-                mlp_queries[i], 1, nullptr, nullptr, d_fp32_mix, T, D, cfg.rms_norm_eps, stream);
-            run_controller(lw, 3, d_fp32_mix, d_messages + (int64_t)3 * T * D, lw.mlp_norm, d_mlp_in, T);
+            if (use_bf16_ctrl) {
+                launch_attn_res(d_stack, mlp_n_stack, stack_stride, mlp_last, mlp_add,
+                    mlp_queries[i], 1, nullptr, d_fp32_mix_bf16, nullptr, T, D, cfg.rms_norm_eps, stream);
+                launch_ctrl_pair_rms_down_tc_bf16(d_fp32_mix_bf16, d_messages_bf16 + (int64_t)3 * T * D, lw.ctrl_down[3], d_ctrl_h, T, D, cfg.loop_gate_rank, 1e-6f, stream);
+                launch_ctrl_up_blend_rmsnorm_tc_bf16(d_ctrl_h, lw.ctrl_gain[3], lw.ctrl_forget[3], d_fp32_mix_bf16, d_messages_bf16 + (int64_t)3 * T * D, lw.mlp_norm, d_mlp_in, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
+            } else {
+                launch_attn_res(d_stack, mlp_n_stack, stack_stride, mlp_last, mlp_add,
+                    mlp_queries[i], 1, nullptr, nullptr, d_fp32_mix, T, D, cfg.rms_norm_eps, stream);
+                run_controller(lw, 3, d_fp32_mix, d_messages + (int64_t)3 * T * D, lw.mlp_norm, d_mlp_in, T);
+            }
         } else {
             launch_attn_res(d_stack, mlp_n_stack, stack_stride, mlp_last, mlp_add,
                 mlp_queries[i], 1, lw.mlp_norm, d_mlp_in, nullptr, T, D, cfg.rms_norm_eps, stream);
         }
 
-        launch_moe_router(d_mlp_in, lw.gate_weight, lw.gate_bias, d_router_logits, d_topk_ids, d_topk_weights,
-                          T, D, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream);
-        if (lw.is_mxfp8) {
-            if (T <= 16) {
-                launch_moe_small_batch_mxfp8(d_mlp_in, d_topk_ids, d_topk_weights,
-                    lw.w13_weight, lw.w13_scale, lw.w2_weight, lw.w2_scale,
-                    d_moe_uniq, d_moe_act, d_mlp_raw, T, D, cfg.intermediate_size, cfg.num_experts_per_tok,
-                    cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
-            } else {
-                launch_moe_mxfp8(d_mlp_in, d_topk_ids, d_topk_weights,
-                    lw.w13_weight, lw.w13_scale, lw.w2_weight, lw.w2_scale,
-                    d_moe_act, d_mlp_raw, T, D, cfg.intermediate_size, cfg.num_experts_per_tok,
-                    cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
-            }
+        if (T >= 16) {
+            linear_bf16_to_fp32(d_mlp_in, lw.gate_weight, d_router_logits, T, cfg.n_routed_experts, D);
+            launch_moe_router_topk(d_router_logits, lw.gate_bias, d_topk_ids, d_topk_weights,
+                                   T, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream);
         } else {
-            if (T <= 16) {
-                launch_moe_small_batch_nvfp4(d_mlp_in, d_topk_ids, d_topk_weights,
-                    lw.w13_weight, lw.w13_scale, lw.w13_amax, lw.w13_denom,
-                    lw.w2_weight, lw.w2_scale, lw.w2_amax, lw.w2_denom,
-                    d_moe_uniq, d_moe_act, d_mlp_raw, T, D, cfg.intermediate_size, cfg.num_experts_per_tok,
-                    cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
-            } else {
-                launch_moe_nvfp4(d_mlp_in, d_topk_ids, d_topk_weights,
-                    lw.w13_weight, lw.w13_scale, lw.w13_amax, lw.w13_denom,
-                    lw.w2_weight, lw.w2_scale, lw.w2_amax, lw.w2_denom,
-                    d_moe_act, d_mlp_raw, T, D, cfg.intermediate_size, cfg.num_experts_per_tok,
-                    cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
-            }
+            launch_moe_router(d_mlp_in, lw.gate_weight, lw.gate_bias, d_router_logits, d_topk_ids, d_topk_weights,
+                              T, D, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream);
+        }
+        if (T > 16) {
+            run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, T);
+        } else if (lw.is_mxfp8) {
+            launch_moe_small_batch_mxfp8(d_mlp_in, d_topk_ids, d_topk_weights,
+                lw.w13_weight, lw.w13_scale, lw.w2_weight, lw.w2_scale,
+                d_moe_uniq, d_moe_act, d_mlp_raw, T, D, cfg.intermediate_size, cfg.num_experts_per_tok,
+                cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
+        } else {
+            launch_moe_small_batch_nvfp4(d_mlp_in, d_topk_ids, d_topk_weights,
+                lw.w13_weight, lw.w13_scale, lw.w13_amax, lw.w13_denom,
+                lw.w2_weight, lw.w2_scale, lw.w2_amax, lw.w2_denom,
+                d_moe_uniq, d_moe_act, d_mlp_raw, T, D, cfg.intermediate_size, cfg.num_experts_per_tok,
+                cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
         }
         if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_mlp_raw, (size_t)T * D, stream);
         launch_sconv_static_batch_verify(d_mlp_raw, lw.mlp_sconv_w, vc.mlp_conv_state, vc.mlp_conv_snap, d_batch_slots, d_mlp_out, B, L, D, stream);
@@ -2946,12 +3052,6 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
         CHECK_CUDA(cudaMemcpyAsync(
             d_aux_states + (int64_t)3 * stack_stride, d_mlp_in,
             (size_t)T * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-    }
-    for (int off = 0; off < T; off += 8) {
-        int chunk = std::min(8, T - off);
-        launch_fp8_small_gemm(d_mlp_in + (int64_t)off * D, unembed_fp8, unembed_sc, nullptr, d_logits,
-                              chunk, vocab_local, D, stream);
-        launch_batched_argmax_val(d_logits, d_out_token + off, d_out_val + off, chunk, vocab_local, vocab_start, 0.0f, stream);
     }
 }
 
@@ -2987,6 +3087,18 @@ void Inkling2Model::forward_batch_verify_greedy(
         CHECK_CUDA(cudaGraphLaunch(batch_verify_graph_execs[B][L], stream));
     } else {
         forward_batch_verify_internal(B, L);
+    }
+    const int D = cfg.hidden_size;
+    if (T >= 16 && T <= 64) {
+        linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
+        launch_batched_argmax_val(d_logits, d_out_token, d_out_val, T, vocab_local, vocab_start, 0.0f, stream);
+    } else {
+        for (int off = 0; off < T; off += 8) {
+            int chunk = std::min(8, T - off);
+            launch_fp8_small_gemm(d_mlp_in + (int64_t)off * D, unembed_fp8, unembed_sc, nullptr, d_logits,
+                                  chunk, vocab_local, D, stream);
+            launch_batched_argmax_val(d_logits, d_out_token + off, d_out_val + off, chunk, vocab_local, vocab_start, 0.0f, stream);
+        }
     }
     tp_reduce_argmax(T, h_out_tokens);
 }
@@ -3027,10 +3139,11 @@ void Inkling2Model::forward_batch_verify_logits(
 
     const size_t V = (size_t)cfg.unpadded_vocab_size;
     if (tp_rank == 0) h_logits.resize((size_t)T * V);
-    if (T <= 8) {
+    const int D = cfg.hidden_size;
+    if (T >= 16 && T <= 64) {
+        linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
         tp_gather_logits(T, d_logits, 0, h_logits);
     } else {
-        const int D = cfg.hidden_size;
         for (int off = 0; off < T; off += 8) {
             int chunk = std::min(8, T - off);
             launch_fp8_small_gemm(d_mlp_in + (int64_t)off * D, unembed_fp8, unembed_sc, nullptr, d_logits,
@@ -3047,7 +3160,9 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     const float* temps, const float* top_ps,
     std::mt19937* const* rngs,
     const ThinkingBudgetTracker* const* think_trackers,
-    SpecVerifyResult* h_out_results)
+    SpecVerifyResult* h_out_results,
+    const int* top_ks,
+    const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists)
 {
     int T = B * L;
     CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -3068,13 +3183,14 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
         forward_batch_verify_internal(B, L);
     }
 
-    if (T <= 8) {
+    const int D = cfg.hidden_size;
+    if (T >= 16 && T <= 64) {
+        linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
         launch_sampled_verify_extract(
             d_logits, d_sampled_summaries, d_sampled_cands,
             T, 0, vocab_local, vocab_start, cfg.unpadded_vocab_size,
             cfg.final_logit_softcapping, args, stream);
     } else {
-        const int D = cfg.hidden_size;
         for (int off = 0; off < T; off += 8) {
             int chunk = std::min(8, T - off);
             launch_fp8_small_gemm(d_mlp_in + (int64_t)off * D, unembed_fp8, unembed_sc, nullptr, d_logits,
@@ -3095,10 +3211,9 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
         tp_comm.ctrl.recv_bytes(&need_fallback, 1);
         if (need_fallback) {
             std::vector<float> dummy;
-            if (T <= 8) {
+            if (T >= 16 && T <= 64) {
                 tp_gather_logits(T, d_logits, 0, dummy);
             } else {
-                const int D = cfg.hidden_size;
                 for (int off = 0; off < T; off += 8) {
                     int chunk = std::min(8, T - off);
                     launch_fp8_small_gemm(d_mlp_in + (int64_t)off * D, unembed_fp8, unembed_sc, nullptr, d_logits,
@@ -3114,10 +3229,12 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     for (int b = 0; b < B; ++b) saved_rngs[(size_t)b] = *rngs[b];
     bool all_ok = true;
     for (int b = B - 1; b >= 0; --b) {
+        int tk = top_ks ? top_ks[b] : 0;
+        const std::vector<std::vector<std::pair<double, int32_t>>>* qd = draft_dists ? draft_dists[b] : nullptr;
         if (!speculative_verify_from_shards(
                 all_sums.data(), all_cands.data(), tp_size, T, b * L, L - 1,
                 cfg.unpadded_vocab_size, h_tokens + b * L + 1,
-                temps[b], top_ps[b], *rngs[b], h_out_results[b])) {
+                temps[b], top_ps[b], *rngs[b], h_out_results[b], tk, qd)) {
             all_ok = false;
             break;
         }
@@ -3131,10 +3248,9 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     for (int b = 0; b < B; ++b) *rngs[b] = saved_rngs[(size_t)b];
     const size_t V = (size_t)cfg.unpadded_vocab_size;
     std::vector<float> h_logits((size_t)T * V);
-    if (T <= 8) {
+    if (T >= 16 && T <= 64) {
         tp_gather_logits(T, d_logits, 0, h_logits);
     } else {
-        const int D = cfg.hidden_size;
         for (int off = 0; off < T; off += 8) {
             int chunk = std::min(8, T - off);
             launch_fp8_small_gemm(d_mlp_in + (int64_t)off * D, unembed_fp8, unembed_sc, nullptr, d_logits,
@@ -3143,11 +3259,13 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
         }
     }
     for (int b = B - 1; b >= 0; --b) {
+        int tk = top_ks ? top_ks[b] : 0;
+        const std::vector<std::vector<std::pair<double, int32_t>>>* qd = draft_dists ? draft_dists[b] : nullptr;
         const float* seq_logits = h_logits.data() + (size_t)b * (size_t)L * V;
         h_out_results[b] = speculative_verify_sequence(
             seq_logits, L - 1, cfg.unpadded_vocab_size,
             h_tokens + b * L + 1, temps[b], top_ps[b], *rngs[b],
-            cfg.final_logit_softcapping, nullptr, think_trackers ? think_trackers[b] : nullptr);
+            cfg.final_logit_softcapping, qd, think_trackers ? think_trackers[b] : nullptr, tk);
     }
 }
 
@@ -3157,7 +3275,9 @@ void Inkling2Model::forward_batch_verify_sampled(
     const float* temps, const float* top_ps,
     std::mt19937* const* rngs,
     const ThinkingBudgetTracker* const* think_trackers,
-    SpecVerifyResult* h_out_results)
+    SpecVerifyResult* h_out_results,
+    const int* top_ks,
+    const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists)
 {
     int T = B * L;
     if (T <= 0 || T > kSampledVerifyMaxRows) {
@@ -3166,11 +3286,13 @@ void Inkling2Model::forward_batch_verify_sampled(
         if (tp_rank > 0) return;
         const size_t V = (size_t)cfg.unpadded_vocab_size;
         for (int b = B - 1; b >= 0; --b) {
+            int tk = top_ks ? top_ks[b] : 0;
+            const std::vector<std::vector<std::pair<double, int32_t>>>* qd = draft_dists ? draft_dists[b] : nullptr;
             const float* seq_logits = h_logits.data() + (size_t)b * (size_t)L * V;
             h_out_results[b] = speculative_verify_sequence(
                 seq_logits, L - 1, cfg.unpadded_vocab_size,
                 h_tokens + b * L + 1, temps[b], top_ps[b], *rngs[b],
-                cfg.final_logit_softcapping, nullptr, think_trackers ? think_trackers[b] : nullptr);
+                cfg.final_logit_softcapping, qd, think_trackers ? think_trackers[b] : nullptr, tk);
         }
         return;
     }
@@ -3178,7 +3300,8 @@ void Inkling2Model::forward_batch_verify_sampled(
     for (int b = 0; b < B; ++b) {
         fill_verify_row_args(
             args, b * L, L - 1, h_tokens + b * L + 1,
-            temps[b], top_ps[b], think_trackers ? think_trackers[b] : nullptr);
+            temps[b], top_ps[b], think_trackers ? think_trackers[b] : nullptr,
+            top_ks ? top_ks[b] : 0);
     }
     if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
         TpStepCmd c{};
@@ -3193,7 +3316,7 @@ void Inkling2Model::forward_batch_verify_sampled(
     }
     forward_batch_verify_sampled_impl(
         h_tokens, h_slots, h_positions, B, L, args,
-        temps, top_ps, rngs, think_trackers, h_out_results);
+        temps, top_ps, rngs, think_trackers, h_out_results, top_ks, draft_dists);
 }
 
 void Inkling2Model::rollback_conv_states(int accepted_len, int slot_id) {
@@ -3245,6 +3368,22 @@ void Inkling2Model::commit_dspark_context(int count, int start_pos, int slot_id,
             d_aux_states + (int64_t)tap * stack_stride + (int64_t)(aux_tok_offset + count - 1) * D,
             D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
     }
+}
+
+void Inkling2Model::commit_dspark_context_batch(
+    const int32_t* counts, const int32_t* start_pos,
+    const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B)
+{
+    if (!dspark.loaded || B <= 0) return;
+    if (tp_size > 1 || !dspark.df2_mode || B == 1) {
+        for (int b = 0; b < B; ++b) {
+            commit_dspark_context(counts[b], start_pos[b], slot_ids[b], aux_tok_offsets[b]);
+        }
+        return;
+    }
+    int D = cfg.hidden_size;
+    int stack_stride = max_batch_tokens * D;
+    dspark.store_dflash2_context_kv_batch(d_aux_states, stack_stride, counts, start_pos, slot_ids, aux_tok_offsets, B);
 }
 
 void Inkling2Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
