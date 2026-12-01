@@ -725,7 +725,7 @@ class OpenAIServer {
                     } else if (vcap_enabled && cur_k > 1) {
                         float confs[8];
                         for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
-                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k);
+                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos);
                     }
                     q_vec = draft_token_dists_to_vec(h_q_dists, verify_k);
                     q_ptr = &q_vec;
@@ -736,7 +736,7 @@ class OpenAIServer {
                     } else if (vcap_enabled && cur_k > 1) {
                         float confs[8];
                         for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
-                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k);
+                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos);
                     }
                 } else {
                     model_.draft_tokens(r->last_tok, r->pos, cur_k, drafts, 0);
