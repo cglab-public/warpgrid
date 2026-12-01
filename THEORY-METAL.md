@@ -114,3 +114,27 @@ Measured natively on `Daniels-Mac-mini.local` (**Apple M4**, 10 CPU cores, 16 Gi
 - **`T=2..8` `pair_rms_ctrl_down_small_t` & `moe_router_logits_small_t`:** `ctrl_down` and `gate_weight` (`590 KB` each) are 100% resident in M5 Max's L2 cache, so `grid=(64, T)` / `grid=(128, T)` saturates all 40 cores better than `grid=(64, 1)` / `grid=(128, 1)` (`AttnRes+LoopCtrl` `4.90 -> 6.50 ms`, `Router` `0.57 -> 0.65 ms`).
 - **Naive Prefix-64K Hot Vocab (`[0..65471] + tail64`):** Inkling-2-Mini's 200K BPE vocab is prefix/alphabetically ordered (`Ġthe` = `149876`, `Ġuser` = `150409`), so naive prefix-64K collapsed acceptance `67.3% -> 11.2%`.
 - **Full-200K Q4_G64 DFlash 2 Draft Head:** Preserved exact acceptance (`67.3%` canary, `48.7%` code), but once `dflash2_topk16_split` removed the top-K bottleneck, Q4 only saved `0.06 ms` over FP8 (`2.88 vs 2.94 ms`) for `245 MB` extra RAM — reverted in favor of bit-exact FP8.
+
+---
+
+## Apple M5 Max Metal 4 Next-Wave Push (`feat/metal-m5-next-wave`, 2026-12-01)
+
+### Measured A/B Results on Apple M5 Max (40 GPU cores, 128 GiB, AC power)
+
+| Workload | Before (`v0.4.1` `204afb4`) | After (`feat/metal-m5-next-wave`) | Delta | Notes |
+|---|---:|---:|---:|---|
+| 4K Prefill (`chunk=2048`) | `2,427.6 tok/s` (`1.687 s`) | **`2,719.2 tok/s`** (`1.506 s`) | **+12.0%** | `Attention+SConv` `157.84 -> 98.48 ms` (-37.6%), `AttnRes+LoopCtrl` `63.54 -> 53.94 ms` (-15.1%), `MoE NVFP4` `422.85 -> 413.67 ms` |
+| 8K Prefill (`chunk=2048`) | `2,400.8 tok/s` (`3.412 s`) | **`2,707.0 tok/s`** (`3.026 s`) | **+12.8%** | `BK=64` FlashAttention-2 + `ctrl_gf_blend_prefill64` + pipelined MoE prefetch |
+| 32K Prefill (`chunk=2048`) | `1,696.4 tok/s` (`19.317 s`) | **`2,091.5 tok/s`** (`15.667 s`) | **+23.3%** | 32K Needle-in-a-Haystack (`32,048` tok) **EXACT PASS** (`AZURE-FALCON-7492`) |
+| 128K Prefill (`chunk=2048`) | `823.8 tok/s` (`159.109 s`) | **`1,368.8 tok/s`** (`95.753 s`) | **+66.2%** | **5.86×** vs `m04` `233.6 tok/s`; `BK=64` bulk interior fast-path + single `block_table` lookup/page |
+| Raw Decode (`T=1`, no spec) | `64.29 tok/s` (`15.55 ms/tok`) | **`66.20 tok/s`** (`15.11 ms/tok`) | **+3.0%** | Vectorized `attn_res_kernel` pass-2 (`bfloat4`/`float4`, zero local array spill) |
+| Canary DFlash 2 `k=7` (`323`) | `152.69 tok/s` (`step=36.49 ms`) | **`160.69 tok/s`** (`step=34.67 ms`) | **+5.2%** | `draft 2.59 -> 2.17 ms` (-16.2%, Hot-64K), `verify 33.21 -> 31.81 ms`, exact `33/49 (67.3%)` |
+| Sampled DFlash 2 (`temp=0.60, top_p=0.95`) | `68.1 tok/s` (`v0.4.1`) | **`109.9 tok/s`** (`256 tok / 2.33 s`) | **+61.4%** | Combined PR #26 Block Verification + Hot-64K + Wave-4 verify kernels |
+
+### Accepted Levers
+- **`q_transpose_half_kernel` + `BK=64` FlashAttention-2 (`attention_fp8_prefill64_bk64_kernel`, `attention_local_prefill64_bk64_kernel`):** Transposes `Q` into contiguous `[H, T, 128]` `half` reusing `b_moe_w2_out` (zero extra VRAM), feeding `device half` `tQ` directly to Metal 4 `matmul2d` so the full `32 KB` TG holds `sKV[64*128]` + `sS[64*64]`. Doubles `BK` (`32 -> 64`), halves loop iterations and barriers, uses one `block_table[kp0 >> 6]` lookup per 64-token page, adds a bulk interior fast-path skipping causal + `rel_logits` checks, uses native `exp2()`, and skips `cO` rescaling via per-simdgroup `sNeed` flags.
+- **Vectorized `attn_res_kernel` Pass 2:** Eliminates dynamic-indexed `float acc_reg[12]` stack spill in favor of 3 explicit `float4` registers and coalesced `bfloat4`/`float4` loads and stores (`AttnRes+LoopCtrl` `-15.1%` prefill, `+3.0%` raw decode).
+- **`ctrl_gf_blend_prefill64_kernel`:** `64×64×64` Metal 4 MPP tile (2× M reuse of `gain_w`/`forget_w`) with coalesced `float4` TG epilogue.
+- **Software-Pipelined MoE NVFP4 Prefill (`moe_nvfp4_w13_t64k128_kernel`, `moe_nvfp4_w2_t64k128_kernel`):** Prefetches next `k0 + 128` weight & scale registers before `op.run` to overlap DRAM/L2 loads with Neural Accelerator MMA (`MoE NVFP4` `422.85 -> 413.67 ms`).
+- **Single-Pass `n=5..8` `moe_nvfp4_w2_dedup_active_kernel` + `kE2M1PairHalf` LUT:** Eliminates double `w2` weight reads on experts hit by 5–8 tokens during `T=8` verify (`verify 32.64 -> 31.81 ms`).
+- **Frequency/Merge-Ranked ASCII Hot-64K DFlash 2 Draft Head (`WARPGRID_DFLASH2_HOT_VOCAB`, default `65536`):** Cuts draft LM head and `dflash2_topk16_split` scan by `3.05×` (`draft 2.59 -> 2.17 ms`) with bit-exact `33/49 (67.3%)` canary acceptance.

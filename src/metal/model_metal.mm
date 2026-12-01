@@ -52,6 +52,7 @@ struct AttnParams {
     uint32_t window_size; uint32_t n_heads; uint32_t n_kv_heads;
     uint32_t head_dim; uint32_t rel_extent;
 };
+struct QTransposeParams { uint32_t T; uint32_t n_heads; uint32_t head_dim; };
 struct AttnSplitKParams {
     uint32_t start_pos; uint32_t T; uint32_t cache_cap; uint32_t is_local;
     uint32_t window_size; uint32_t n_heads; uint32_t n_kv_heads;
@@ -248,6 +249,7 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_fused_ctrl = nil;
     id<MTLComputePipelineState> pso_ctrl_gf_small_t = nil;
     id<MTLComputePipelineState> pso_ctrl_gf_prefill = nil;
+    id<MTLComputePipelineState> pso_ctrl_gf_prefill64 = nil;
     id<MTLComputePipelineState> pso_fp32_rmsnorm = nil;
     id<MTLComputePipelineState> pso_sconv_static = nil;
     id<MTLComputePipelineState> pso_sconv_static_prefill = nil;
@@ -260,16 +262,19 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_attn_prep_kv_fp8 = nil;
     id<MTLComputePipelineState> pso_rel_matmul = nil;
     id<MTLComputePipelineState> pso_rel_matmul_tiled = nil;
+    id<MTLComputePipelineState> pso_q_transpose_half = nil;
     id<MTLComputePipelineState> pso_attention = nil;
     id<MTLComputePipelineState> pso_attention_local_prefill = nil;
     id<MTLComputePipelineState> pso_attention_local_prefill32 = nil;
     id<MTLComputePipelineState> pso_attention_local_prefill64 = nil;
+    id<MTLComputePipelineState> pso_attention_local_prefill64_bk64 = nil;
     id<MTLComputePipelineState> pso_attention_fp8 = nil;
     id<MTLComputePipelineState> pso_attention_fp8_splitk = nil;
     id<MTLComputePipelineState> pso_attention_fp8_reduce = nil;
     id<MTLComputePipelineState> pso_attention_fp8_prefill4 = nil;
     id<MTLComputePipelineState> pso_attention_fp8_prefill32 = nil;
     id<MTLComputePipelineState> pso_attention_fp8_prefill64 = nil;
+    id<MTLComputePipelineState> pso_attention_fp8_prefill64_bk64 = nil;
     id<MTLComputePipelineState> pso_router_logits = nil;
     id<MTLComputePipelineState> pso_router_logits_mpp = nil;
     id<MTLComputePipelineState> pso_router_topk = nil;
@@ -512,6 +517,10 @@ struct Inkling2Model::Impl {
     int df2_group_size = 16;
     int df2_sel_rank = 256;
     int df2_vocab_unpadded = 200058;
+    int df2_hot_vocab_size = 0;
+    std::vector<int32_t> df2_hot_map;
+    id<MTLBuffer> df2_hot_unembed_fp8 = nil;
+    id<MTLBuffer> df2_hot_unembed_sc = nil;
     float df2_rope_theta = 10000.0f;
     float df2_eps = 1e-6f;
     int df2_kv_cap = 2072;
@@ -808,16 +817,29 @@ struct Inkling2Model::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (T >= 16u && rank == 64u) {
-            [enc setComputePipelineState:pso_ctrl_gf_prefill];
-            [enc setBuffer:b_ctrl_h offset:0 atIndex:0];
-            [enc setBuffer:lw.ctrl_gain[s] offset:0 atIndex:1];
-            [enc setBuffer:lw.ctrl_forget[s] offset:0 atIndex:2];
-            [enc setBuffer:dest offset:dest_off atIndex:3];
-            [enc setBuffer:msg offset:msg_off atIndex:4];
-            [enc setBuffer:b_ctrl_tmp offset:0 atIndex:5];
-            [enc setBytes:&cp length:sizeof(cp) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((D + 63u) / 64u, (T + 31u) / 32u, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (T >= 64u && pso_ctrl_gf_prefill64) {
+                [enc setComputePipelineState:pso_ctrl_gf_prefill64];
+                [enc setBuffer:b_ctrl_h offset:0 atIndex:0];
+                [enc setBuffer:lw.ctrl_gain[s] offset:0 atIndex:1];
+                [enc setBuffer:lw.ctrl_forget[s] offset:0 atIndex:2];
+                [enc setBuffer:dest offset:dest_off atIndex:3];
+                [enc setBuffer:msg offset:msg_off atIndex:4];
+                [enc setBuffer:b_ctrl_tmp offset:0 atIndex:5];
+                [enc setBytes:&cp length:sizeof(cp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 63u) / 64u, (T + 63u) / 64u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:pso_ctrl_gf_prefill];
+                [enc setBuffer:b_ctrl_h offset:0 atIndex:0];
+                [enc setBuffer:lw.ctrl_gain[s] offset:0 atIndex:1];
+                [enc setBuffer:lw.ctrl_forget[s] offset:0 atIndex:2];
+                [enc setBuffer:dest offset:dest_off atIndex:3];
+                [enc setBuffer:msg offset:msg_off atIndex:4];
+                [enc setBuffer:b_ctrl_tmp offset:0 atIndex:5];
+                [enc setBytes:&cp length:sizeof(cp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 63u) / 64u, (T + 31u) / 32u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
 
             RmsParams nrp{T, D, eps};
             [enc setComputePipelineState:pso_fp32_rmsnorm];
@@ -1309,7 +1331,28 @@ struct Inkling2Model::Impl {
                         (uint32_t)cfg.sliding_window_size, (uint32_t)cfg.num_attention_heads,
                         (uint32_t)cfg.num_key_value_heads, (uint32_t)cfg.head_dim, (uint32_t)cfg.rel_extent
                     };
-                    if (t_seq >= 64 && pso_attention_local_prefill64) {
+                    if (t_seq >= 64 && pso_attention_local_prefill64_bk64 && pso_q_transpose_half &&
+                        (size_t)t_seq * q_dim * 2 <= b_moe_w2_out.length && (cfg.head_dim == 128)) {
+                        QTransposeParams qtp{(uint32_t)t_seq, (uint32_t)cfg.num_attention_heads, (uint32_t)cfg.head_dim};
+                        [enc setComputePipelineState:pso_q_transpose_half];
+                        [enc setBuffer:b_Q offset:tok_q_off atIndex:0];
+                        [enc setBuffer:b_moe_w2_out offset:0 atIndex:1];
+                        [enc setBytes:&qtp length:sizeof(qtp) atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake((uint32_t)(cfg.head_dim / 4), (uint32_t)cfg.num_attention_heads, (uint32_t)t_seq)
+                            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+
+                        [enc setComputePipelineState:pso_attention_local_prefill64_bk64];
+                        [enc setBuffer:b_moe_w2_out offset:0 atIndex:0];
+                        [enc setBuffer:vc.k_cache offset:kv_slot_off atIndex:1];
+                        [enc setBuffer:vc.v_cache offset:kv_slot_off atIndex:2];
+                        [enc setBuffer:b_rel_logits offset:tok_rel_off atIndex:3];
+                        [enc setBuffer:b_gate offset:tok_q_off atIndex:4];
+                        [enc setBuffer:b_sinks offset:tok_sink_off atIndex:5];
+                        [enc setBuffer:b_attn_raw offset:tok_q_off atIndex:6];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, (uint32_t)((t_seq + 63) / 64), 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    } else if (t_seq >= 64 && pso_attention_local_prefill64) {
                         [enc setComputePipelineState:pso_attention_local_prefill64];
                         [enc setBuffer:b_Q offset:tok_q_off atIndex:0];
                         [enc setBuffer:vc.k_cache offset:kv_slot_off atIndex:1];
@@ -1398,7 +1441,31 @@ struct Inkling2Model::Impl {
                         (uint32_t)cfg.sliding_window_size, (uint32_t)cfg.num_attention_heads,
                         (uint32_t)cfg.num_key_value_heads, (uint32_t)cfg.head_dim, (uint32_t)cfg.rel_extent
                     };
-                    if (t_seq >= 64 && pso_attention_fp8_prefill64) {
+                    if (t_seq >= 64 && pso_attention_fp8_prefill64_bk64 && pso_q_transpose_half &&
+                        (size_t)t_seq * q_dim * 2 <= b_moe_w2_out.length && (cfg.head_dim == 128)) {
+                        QTransposeParams qtp{(uint32_t)t_seq, (uint32_t)cfg.num_attention_heads, (uint32_t)cfg.head_dim};
+                        [enc setComputePipelineState:pso_q_transpose_half];
+                        [enc setBuffer:b_Q offset:tok_q_off atIndex:0];
+                        [enc setBuffer:b_moe_w2_out offset:0 atIndex:1];
+                        [enc setBytes:&qtp length:sizeof(qtp) atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake((uint32_t)(cfg.head_dim / 4), (uint32_t)cfg.num_attention_heads, (uint32_t)t_seq)
+                            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+
+                        [enc setComputePipelineState:pso_attention_fp8_prefill64_bk64];
+                        [enc setBuffer:b_moe_w2_out offset:0 atIndex:0];
+                        [enc setBuffer:vc.k_cache_fp8 offset:0 atIndex:1];
+                        [enc setBuffer:vc.v_cache_fp8 offset:0 atIndex:2];
+                        [enc setBuffer:vc.k_scale_fp8 offset:0 atIndex:3];
+                        [enc setBuffer:vc.v_scale_fp8 offset:0 atIndex:4];
+                        [enc setBuffer:b_rel_logits offset:tok_rel_off atIndex:5];
+                        [enc setBuffer:b_gate offset:tok_q_off atIndex:6];
+                        [enc setBuffer:b_sinks offset:tok_sink_off atIndex:7];
+                        [enc setBuffer:b_attn_raw offset:tok_q_off atIndex:8];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:9];
+                        [enc setBuffer:b_block_tables offset:bt_off atIndex:10];
+                        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, (uint32_t)((t_seq + 63) / 64), 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    } else if (t_seq >= 64 && pso_attention_fp8_prefill64) {
                         [enc setComputePipelineState:pso_attention_fp8_prefill64];
                         [enc setBuffer:b_Q offset:tok_q_off atIndex:0];
                         [enc setBuffer:vc.k_cache_fp8 offset:0 atIndex:1];
@@ -2649,8 +2716,163 @@ struct Inkling2Model::Impl {
         memcpy(h_out_drafts, ds_draft_tok.contents, (size_t)num_draft * sizeof(int32_t));
     }
 
+    static bool is_ascii_bpe_token_metal(const std::string& s) {
+        if (s.empty()) return false;
+        size_t i = 0;
+        while (i < s.size()) {
+            unsigned char c = static_cast<unsigned char>(s[i]);
+            if (c >= 33 && c <= 126) {
+                ++i;
+            } else if (c == 0xC4 && i + 1 < s.size()) {
+                unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+                if (c1 == 0xA0 || c1 == 0x8A || c1 == 0x89 || c1 == 0x8D) {
+                    i += 2;
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool is_pure_digits_token_metal(const std::string& s) {
+        if (s.empty()) return false;
+        for (unsigned char c : s) {
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    }
+
+    static std::string parse_json_token_str_metal(const std::string& content, size_t& p) {
+        size_t n = content.size();
+        std::string tok;
+        tok.reserve(32);
+        while (p < n && content[p] != '"') {
+            if (content[p] == '\\' && p + 1 < n) {
+                char esc = content[p + 1];
+                if (esc == 'u' && p + 6 <= n) {
+                    unsigned int cp = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        char h = content[p + 2 + k];
+                        cp <<= 4;
+                        if (h >= '0' && h <= '9') cp |= (unsigned int)(h - '0');
+                        else if (h >= 'a' && h <= 'f') cp |= (unsigned int)(h - 'a' + 10);
+                        else if (h >= 'A' && h <= 'F') cp |= (unsigned int)(h - 'A' + 10);
+                    }
+                    if (cp == 0x0120) { tok.push_back((char)0xC4); tok.push_back((char)0xA0); }
+                    else if (cp == 0x010A) { tok.push_back((char)0xC4); tok.push_back((char)0x8A); }
+                    else if (cp == 0x0109) { tok.push_back((char)0xC4); tok.push_back((char)0x89); }
+                    else if (cp == 0x010D) { tok.push_back((char)0xC4); tok.push_back((char)0x8D); }
+                    else if (cp >= 33 && cp <= 126) { tok.push_back((char)cp); }
+                    else { tok.push_back((char)0xFF); }
+                    p += 6;
+                    continue;
+                }
+                tok.push_back(esc);
+                p += 2;
+                continue;
+            }
+            tok.push_back(content[p++]);
+        }
+        if (p < n && content[p] == '"') ++p;
+        return tok;
+    }
+
+    static std::vector<int32_t> build_hot_draft_vocab_map_metal(
+        int vocab_size, int hot_size, const std::string& tokenizer_json_path, int special_start = 199998)
+    {
+        if (hot_size <= 0 || hot_size >= vocab_size || tokenizer_json_path.empty()) return {};
+        int n_special = (vocab_size > special_start) ? (vocab_size - special_start) : 0;
+        if (n_special >= hot_size) n_special = 0;
+
+        std::ifstream tf(tokenizer_json_path, std::ios::binary);
+        if (!tf) return {};
+        std::string content((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+        std::unordered_map<std::string, int> use_cnt;
+        size_t mpos = content.find("\"merges\"");
+        if (mpos != std::string::npos) {
+            size_t arr = content.find('[', mpos + 8);
+            if (arr != std::string::npos) {
+                use_cnt.reserve(262144);
+                size_t p = arr + 1;
+                size_t n = content.size();
+                int depth = 1;
+                while (p < n && depth > 0) {
+                    char ch = content[p];
+                    if (ch == '[') { ++depth; ++p; }
+                    else if (ch == ']') { --depth; ++p; }
+                    else if (ch == '"') {
+                        ++p;
+                        std::string s = parse_json_token_str_metal(content, p);
+                        size_t sp = s.find(' ');
+                        if (sp != std::string::npos && depth == 1) {
+                            use_cnt[s.substr(0, sp)]++;
+                            use_cnt[s.substr(sp + 1)]++;
+                        } else {
+                            use_cnt[std::move(s)]++;
+                        }
+                    } else {
+                        ++p;
+                    }
+                }
+            }
+        }
+        size_t vpos = content.find("\"vocab\"");
+        if (vpos == std::string::npos) return {};
+        size_t brace = content.find('{', vpos + 7);
+        if (brace == std::string::npos) return {};
+
+        std::vector<std::tuple<int, int, int, int32_t>> scored;
+        scored.reserve((size_t)vocab_size);
+        for (int tid = special_start; tid < special_start + n_special; ++tid) {
+            scored.emplace_back(0, 0, 0, tid);
+        }
+        size_t p = brace + 1;
+        size_t n = content.size();
+        while (p < n) {
+            while (p < n && (content[p] == ' ' || content[p] == '\n' || content[p] == '\r' || content[p] == '\t' || content[p] == ',')) ++p;
+            if (p >= n || content[p] == '}') break;
+            if (content[p] != '"') { ++p; continue; }
+            ++p;
+            std::string tok = parse_json_token_str_metal(content, p);
+            while (p < n && content[p] != ':') ++p;
+            if (p < n && content[p] == ':') ++p;
+            while (p < n && (content[p] == ' ' || content[p] == '\t')) ++p;
+            int32_t tid = 0;
+            bool has_num = false;
+            while (p < n && content[p] >= '0' && content[p] <= '9') {
+                tid = tid * 10 + (content[p++] - '0');
+                has_num = true;
+            }
+            if (!has_num || tid < 0 || tid >= special_start) continue;
+            auto it = use_cnt.find(tok);
+            int uc = (it != use_cnt.end()) ? it->second : 0;
+            if (tid < 10000) {
+                scored.emplace_back(1, 0, 0, tid);
+            } else if (is_pure_digits_token_metal(tok)) {
+                scored.emplace_back(2, (int)tok.size(), 0, tid);
+            } else if (tid >= 149860 && is_ascii_bpe_token_metal(tok)) {
+                scored.emplace_back(3, 0, 0, tid);
+            } else if (is_ascii_bpe_token_metal(tok)) {
+                scored.emplace_back(4, -uc, (int)tok.size(), tid);
+            } else {
+                scored.emplace_back(5, -uc, 0, tid);
+            }
+        }
+        if ((int)scored.size() < hot_size) return {};
+        std::nth_element(scored.begin(), scored.begin() + hot_size, scored.end());
+        scored.resize((size_t)hot_size);
+        std::vector<int32_t> h_map;
+        h_map.reserve((size_t)hot_size);
+        for (const auto& e : scored) h_map.push_back(std::get<3>(e));
+        std::sort(h_map.begin(), h_map.end());
+        return h_map;
+    }
+
     void load_dflash2(const std::string& df2_dir, const InklingConfig& cfg,
-                      int max_ctx_chunk, int n_ds_slots)
+                      int max_ctx_chunk, int n_ds_slots, const std::string& tokenizer_json_path)
     {
         auto t0 = std::chrono::steady_clock::now();
         dspark_slots = n_ds_slots;
@@ -2750,10 +2972,33 @@ struct Inkling2Model::Impl {
         df2_part_v = alloc_shared((size_t)df2_block * 32 * 16 * sizeof(float));
         df2_part_i = alloc_shared((size_t)df2_block * 32 * 16 * sizeof(int32_t));
 
+        int hot_vocab = 65536;
+        if (const char* env_hot = std::getenv("WARPGRID_DFLASH2_HOT_VOCAB"); env_hot && env_hot[0] != '\0') {
+            hot_vocab = std::atoi(env_hot);
+        }
+        df2_hot_map = build_hot_draft_vocab_map_metal(df2_vocab_unpadded, hot_vocab, tokenizer_json_path);
+        df2_hot_vocab_size = (int)df2_hot_map.size();
+        if (df2_hot_vocab_size > 0 && unembed_fp8 != nil && unembed_sc != nil) {
+            df2_hot_unembed_fp8 = alloc_shared((size_t)df2_hot_vocab_size * (size_t)df2_hidden);
+            df2_hot_unembed_sc = alloc_shared((size_t)df2_hot_vocab_size * sizeof(float));
+            const uint8_t* src_u8 = static_cast<const uint8_t*>(unembed_fp8.contents);
+            const float* src_sc = static_cast<const float*>(unembed_sc.contents);
+            uint8_t* dst_u8 = static_cast<uint8_t*>(df2_hot_unembed_fp8.contents);
+            float* dst_sc = static_cast<float*>(df2_hot_unembed_sc.contents);
+            for (int r = 0; r < df2_hot_vocab_size; ++r) {
+                int32_t tid = df2_hot_map[r];
+                memcpy(dst_u8 + (size_t)r * (size_t)df2_hidden, src_u8 + (size_t)tid * (size_t)df2_hidden, (size_t)df2_hidden);
+                dst_sc[r] = src_sc[tid];
+            }
+        } else {
+            df2_hot_map.clear();
+            df2_hot_vocab_size = 0;
+        }
+
         df2_loaded = true;
         double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        fprintf(stderr, "[warpgrid-metal] Loaded DFlash2 drafter (%d layers, W8A16 FP8, block=%d, SWA=%d, slots=%d) in %.2f s\n",
-                df2_num_layers, df2_block, df2_window, dspark_slots, sec);
+        fprintf(stderr, "[warpgrid-metal] Loaded DFlash2 drafter (%d layers, W8A16 FP8, block=%d, SWA=%d, draft_vocab=%d, slots=%d) in %.2f s\n",
+                df2_num_layers, df2_block, df2_window, df2_hot_vocab_size > 0 ? df2_hot_vocab_size : df2_vocab_unpadded, dspark_slots, sec);
     }
 
     void store_dflash2_context_kv(size_t aux_off_bytes, uint32_t aux_stride, int T, int start_pos, int slot_id) {
@@ -2959,12 +3204,15 @@ struct Inkling2Model::Impl {
         [enc setBytes:&nrp length:sizeof(nrp) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake((uint32_t)nd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        encode_linear_fp8(enc, df2_x, 0, unembed_fp8, 0, unembed_sc, 0, nil, 0, b_logits, 0,
-                          (uint32_t)nd, (uint32_t)df2_vocab_unpadded, D, true);
+        uint32_t draft_v = (df2_hot_vocab_size > 0) ? (uint32_t)df2_hot_vocab_size : (uint32_t)df2_vocab_unpadded;
+        id<MTLBuffer> head_fp8 = (df2_hot_vocab_size > 0) ? df2_hot_unembed_fp8 : unembed_fp8;
+        id<MTLBuffer> head_sc = (df2_hot_vocab_size > 0) ? df2_hot_unembed_sc : unembed_sc;
+        encode_linear_fp8(enc, df2_x, 0, head_fp8, 0, head_sc, 0, nil, 0, b_logits, 0,
+                          (uint32_t)nd, draft_v, D, true);
         encode_linear_bf16(enc, df2_x, 0, df2_sel_hproj, 0, df2_h_sel, 0, nil, 0,
                            (uint32_t)nd, (uint32_t)df2_sel_rank, D, false);
 
-        Df2TopKSplitParams tksp{(uint32_t)nd, (uint32_t)df2_vocab_unpadded, 32u};
+        Df2TopKSplitParams tksp{(uint32_t)nd, draft_v, 32u};
         [enc setComputePipelineState:pso_df2_topk16_split];
         [enc setBuffer:b_logits offset:0 atIndex:0];
         [enc setBuffer:df2_part_v offset:0 atIndex:1];
@@ -2998,9 +3246,11 @@ struct Inkling2Model::Impl {
                 pv[r] = bf16_bits_to_f32(pr[r]) * bf16_bits_to_f32(hr[r]);
             }
             float best_s = -1e30f;
-            int32_t best_tok = top_i[pos * 16];
+            int32_t first_idx = top_i[pos * 16];
+            int32_t best_tok = (df2_hot_vocab_size > 0) ? df2_hot_map[first_idx] : first_idx;
             for (int k = 0; k < 16; ++k) {
-                int32_t cid = top_i[pos * 16 + k];
+                int32_t raw_id = top_i[pos * 16 + k];
+                int32_t cid = (df2_hot_vocab_size > 0) ? df2_hot_map[raw_id] : raw_id;
                 const uint16_t* sr = succ_cb + (size_t)cid * df2_sel_rank;
                 float corr = 0.0f;
                 for (int r = 0; r < df2_sel_rank; ++r) {
@@ -3144,6 +3394,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_fused_ctrl = impl_->make_pso("fused_ctrl_blend_rmsnorm_kernel");
         impl_->pso_ctrl_gf_small_t = impl_->make_pso("ctrl_gf_blend_small_t_kernel");
         impl_->pso_ctrl_gf_prefill = impl_->make_pso("ctrl_gf_blend_prefill_kernel");
+        impl_->pso_ctrl_gf_prefill64 = impl_->make_pso_optional("ctrl_gf_blend_prefill64_kernel");
         impl_->pso_fp32_rmsnorm = impl_->make_pso("fp32_rmsnorm_to_bf16_kernel");
         impl_->pso_sconv_static = impl_->make_pso("sconv_static_kernel");
         impl_->pso_sconv_static_prefill = impl_->make_pso("sconv_static_prefill_kernel");
@@ -3156,16 +3407,19 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_attn_prep_kv_fp8 = impl_->make_pso("attn_prep_kv_fp8_kernel");
         impl_->pso_rel_matmul = impl_->make_pso("rel_logits_matmul_kernel");
         impl_->pso_rel_matmul_tiled = impl_->make_pso("rel_logits_matmul_tiled_kernel");
+        impl_->pso_q_transpose_half = impl_->make_pso_optional("q_transpose_half_kernel");
         impl_->pso_attention = impl_->make_pso("attention_kernel");
         impl_->pso_attention_local_prefill = impl_->make_pso("attention_local_prefill_kernel");
         impl_->pso_attention_local_prefill32 = impl_->make_pso_optional("attention_local_prefill32_kernel");
         impl_->pso_attention_local_prefill64 = impl_->make_pso_optional("attention_local_prefill64_kernel");
+        impl_->pso_attention_local_prefill64_bk64 = impl_->make_pso_optional("attention_local_prefill64_bk64_kernel");
         impl_->pso_attention_fp8 = impl_->make_pso("attention_fp8_kernel");
         impl_->pso_attention_fp8_splitk = impl_->make_pso("attention_fp8_splitk_kernel");
         impl_->pso_attention_fp8_reduce = impl_->make_pso("attention_fp8_reduce_kernel");
         impl_->pso_attention_fp8_prefill4 = impl_->make_pso("attention_fp8_prefill4_kernel");
         impl_->pso_attention_fp8_prefill32 = impl_->make_pso_optional("attention_fp8_prefill32_kernel");
         impl_->pso_attention_fp8_prefill64 = impl_->make_pso_optional("attention_fp8_prefill64_kernel");
+        impl_->pso_attention_fp8_prefill64_bk64 = impl_->make_pso_optional("attention_fp8_prefill64_bk64_kernel");
         impl_->pso_router_logits = impl_->make_pso("moe_router_logits_kernel");
         impl_->pso_router_logits_mpp = impl_->make_pso_optional("moe_router_logits_mpp_kernel");
         impl_->pso_router_topk = impl_->make_pso("moe_router_topk_kernel");
@@ -3612,7 +3866,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
 
         if (!dflash2_dir.empty()) {
             if (draft_k <= 0) draft_k = 7;
-            impl_->load_dflash2(dflash2_dir, cfg, max_batch_tokens, n_ds_slots);
+            impl_->load_dflash2(dflash2_dir, cfg, max_batch_tokens, n_ds_slots, model_dir + "/tokenizer.json");
         } else if (draft_k > 0) {
             impl_->load_dspark(model_dir, cfg, max_seq_len, max_batch_tokens, draft_vocab_file, n_ds_slots);
         }
