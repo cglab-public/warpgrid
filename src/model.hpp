@@ -39,6 +39,13 @@ struct LayerWeights {
     float*   w_kv_sc    = nullptr;      // [2048]
     uint8_t* wo_fp8     = nullptr;      // [2304, 3072] FP8 E4M3
     float*   wo_sc      = nullptr;      // [2304]
+    uint8_t* w_qrgs_mxfp8 = nullptr;
+    uint8_t* w_qrgs_mxfp8_sc = nullptr;
+    uint8_t* w_kv_mxfp8 = nullptr;
+    uint8_t* w_kv_mxfp8_sc = nullptr;
+    uint8_t* wo_mxfp8 = nullptr;
+    uint8_t* wo_mxfp8_sc = nullptr;
+    int qrgs_pad = 0;
     __nv_bfloat16* wq = nullptr;        // [3072, 2304] (aliases w_qrgs)
     __nv_bfloat16* wk = nullptr;        // [1024, 2304] (aliases w_kv)
     __nv_bfloat16* wv = nullptr;        // [1024, 2304] (aliases w_kv + 1024*D)
@@ -120,6 +127,9 @@ public:
     cublasHandle_t cublas = nullptr;
     cublasLtHandle_t cublas_lt = nullptr;
     cublasLtMatmulDesc_t fp4_op_desc = nullptr;
+    cublasLtMatmulDesc_t dense_mxfp8_desc = nullptr;
+    uint8_t* d_dense_x_fp8 = nullptr;
+    uint8_t* d_dense_x_sc = nullptr;
     void* d_lt_workspace = nullptr;
     size_t lt_workspace_bytes = 32 * 1024 * 1024;
     struct Fp4Plan {
@@ -400,6 +410,8 @@ private:
     void linear_mxfp8_lt(const uint8_t* X_fp8, const uint8_t* X_scale,
                          const uint8_t* W_fp8, const uint8_t* W_scale,
                          __nv_bfloat16* Y_bf16, int M_pad, int N, int K, int stream_idx);
+    void linear_dense_mxfp8(const __nv_bfloat16* X, const uint8_t* W_fp8, const uint8_t* W_scale,
+                            __nv_bfloat16* Y_bf16, int M, int N, int K, bool reuse_quant_x = false);
     void run_controller(const LayerWeights& lw, int s, const float* dest, const float* msg,
                         const __nv_bfloat16* norm_w, __nv_bfloat16* out, int T);
     void run_moe_grouped_prefill(const LayerWeights& lw, const __nv_bfloat16* x, __nv_bfloat16* out, int T);
