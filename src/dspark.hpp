@@ -96,6 +96,8 @@ public:
     const __nv_bfloat16* target_embed_w = nullptr;
     const __nv_bfloat16* target_embed_norm_w = nullptr;
     const __nv_bfloat16* target_unembed_w = nullptr;
+    const uint8_t* target_unembed_bf16x = nullptr;
+    int last_df2_q_stride = 0;
 
     // DSpark config (from Inkling-2-Mini mtp_config)
     int num_layers = 3;

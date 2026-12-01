@@ -1,3 +1,4 @@
+#include "bf16x.hpp"
 #include "model.hpp"
 #include "kernels.cuh"
 #include <cmath>
@@ -146,6 +147,14 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     unembed_fp8 = (uint8_t*)alloc_gpu((size_t)vocab_local * cfg.hidden_size);
     unembed_sc  = (float*)alloc_gpu((size_t)vocab_local * sizeof(float));
     launch_quantize_bf16_to_fp8_rowwise(unembed_w_local, unembed_fp8, unembed_sc, vocab_local, cfg.hidden_size, stream);
+    static const bool use_bf16x_head = !(getenv("WARPGRID_HEAD_BF16X") != nullptr && atoi(getenv("WARPGRID_HEAD_BF16X")) == 0);
+    if (use_bf16x_head && vocab_local > 0 && (cfg.hidden_size % 32) == 0) {
+        const uint16_t* h_unembed_local =
+            reinterpret_cast<const uint16_t*>(scratch.data()) + static_cast<size_t>(vocab_start) * static_cast<size_t>(cfg.hidden_size);
+        Bf16xBuffer encoded = bf16x_encode_host(h_unembed_local, vocab_local, cfg.hidden_size);
+        unembed_bf16x = (uint8_t*)alloc_gpu(encoded.data.size());
+        CHECK_CUDA(cudaMemcpy(unembed_bf16x, encoded.data.data(), encoded.data.size(), cudaMemcpyHostToDevice));
+    }
 
     // Pre-scale AttnRes queries by 1/sqrt(D)
     float inv_sqrt_d = 1.0f / std::sqrt((float)cfg.hidden_size);
@@ -690,6 +699,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     d_out_val = (float*)alloc_gpu((size_t)std::max(64, max_slots) * sizeof(float));
     d_sampled_summaries = (SampledRowSummary*)alloc_gpu((size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary));
     d_sampled_cands = (SampledCand*)alloc_gpu((size_t)kSampledVerifyMaxRows * kSampledVerifyMaxCand * sizeof(SampledCand));
+    d_gpu_bv_results = (SpecVerifyResult*)alloc_gpu(8u * sizeof(SpecVerifyResult));
     d_aux_states = (__nv_bfloat16*)alloc_gpu((size_t)4 * T * D * sizeof(__nv_bfloat16));
     int n_ds_slots = !dflash2_dir.empty() ? std::min(8, max_slots) : std::min(4, max_slots);
     d_last_aux = (__nv_bfloat16*)alloc_gpu((size_t)n_ds_slots * 4 * D * sizeof(__nv_bfloat16));
@@ -729,6 +739,9 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         dspark.load_dflash2(dflash2_dir, embed_w, embed_norm_w, unembed_w, cublas, stream,
                             max_batch_tokens, draft_vocab_file, n_ds_slots,
                             model_dir + "/tokenizer.json");
+        if (tp_size == 1 && unembed_bf16x != nullptr) {
+            dspark.target_unembed_bf16x = unembed_bf16x;
+        }
         dspark.alloc_df2_snapshots(num_snapshots);
     } else if (draft_k > 0) {
         dspark.load(model_dir, embed_w, embed_norm_w, unembed_w, cublas, stream,
@@ -2735,6 +2748,29 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled_impl(
         T, 0, vocab_local, vocab_start, cfg.unpadded_vocab_size,
         cfg.final_logit_softcapping, args, stream);
 
+    if (tp_size == 1 && draft_dists != nullptr && rng != nullptr &&
+        dspark.loaded && dspark.df2_mode && dspark.d_df2_q_out != nullptr &&
+        dspark.last_df2_q_stride >= T - 1 && temp > 0.0f && top_k > 0 && top_k <= 64 && T >= 2 && T <= 8) {
+        GpuBlockVerifyParams bv{};
+        bv.temps[0] = temp;
+        bv.top_ps[0] = top_p;
+        bv.top_ks[0] = top_k;
+        uint64_t hi = static_cast<uint64_t>((*rng)());
+        uint64_t lo = static_cast<uint64_t>((*rng)());
+        bv.seeds[0] = (hi << 32) | lo;
+        bv.draft_stride = dspark.last_df2_q_stride;
+        bv.vocab_size = cfg.unpadded_vocab_size;
+        launch_gpu_block_verify(
+            d_sampled_summaries, d_sampled_cands, dspark.d_df2_q_out, d_tokens,
+            d_gpu_bv_results, 1, T, bv, stream);
+        SpecVerifyResult gpu_res{};
+        CHECK_CUDA(cudaMemcpyAsync(&gpu_res, d_gpu_bv_results, sizeof(SpecVerifyResult), cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        if (gpu_res.accepted >= 0) {
+            return gpu_res;
+        }
+    }
+
     std::vector<SampledRowSummary> all_sums;
     std::vector<SampledCand> all_cands;
     tp_collect_sampled_shards(T, all_sums, all_cands);
@@ -3127,7 +3163,11 @@ void Inkling2Model::forward_batch_verify_greedy(
     }
     const int D = cfg.hidden_size;
     if (T >= 16 && T <= 64) {
-        linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
+        if (unembed_bf16x) {
+            launch_bf16x_lm_head(d_mlp_in, unembed_bf16x, d_logits, T, vocab_local, D, 0.0f, stream);
+        } else {
+            linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
+        }
         launch_batched_argmax_val(d_logits, d_out_token, d_out_val, T, vocab_local, vocab_start, 0.0f, stream);
     } else {
         for (int off = 0; off < T; off += 8) {
@@ -3178,7 +3218,11 @@ void Inkling2Model::forward_batch_verify_logits(
     if (tp_rank == 0) h_logits.resize((size_t)T * V);
     const int D = cfg.hidden_size;
     if (T >= 16 && T <= 64) {
-        linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
+        if (unembed_bf16x) {
+            launch_bf16x_lm_head(d_mlp_in, unembed_bf16x, d_logits, T, vocab_local, D, 0.0f, stream);
+        } else {
+            linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
+        }
         tp_gather_logits(T, d_logits, 0, h_logits);
     } else {
         for (int off = 0; off < T; off += 8) {
@@ -3221,8 +3265,13 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     }
 
     const int D = cfg.hidden_size;
-    if (T >= 16 && T <= 64) {
-        linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
+    const bool use_full_head = (unembed_bf16x != nullptr && T >= 9 && T <= 64) || (T >= 16 && T <= 64);
+    if (use_full_head) {
+        if (unembed_bf16x) {
+            launch_bf16x_lm_head(d_mlp_in, unembed_bf16x, d_logits, T, vocab_local, D, 0.0f, stream);
+        } else {
+            linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
+        }
         launch_sampled_verify_extract(
             d_logits, d_sampled_summaries, d_sampled_cands,
             T, 0, vocab_local, vocab_start, cfg.unpadded_vocab_size,
@@ -3239,6 +3288,49 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
         }
     }
 
+    if (tp_size == 1 && draft_dists != nullptr && top_ks != nullptr &&
+        dspark.loaded && dspark.df2_mode && dspark.d_df2_q_out != nullptr &&
+        dspark.last_df2_q_stride >= L - 1 && B >= 1 && B <= 8 && L >= 2 && L <= 8) {
+        bool gpu_bv_eligible = true;
+        GpuBlockVerifyParams bv{};
+        bv.draft_stride = dspark.last_df2_q_stride;
+        bv.vocab_size = cfg.unpadded_vocab_size;
+        for (int b = 0; b < B; ++b) {
+            if (draft_dists[b] == nullptr || rngs[b] == nullptr ||
+                temps[b] <= 0.0f || top_ks[b] <= 0 || top_ks[b] > 64) {
+                gpu_bv_eligible = false;
+                break;
+            }
+            bv.temps[b] = temps[b];
+            bv.top_ps[b] = top_ps[b];
+            bv.top_ks[b] = top_ks[b];
+        }
+        if (gpu_bv_eligible) {
+            for (int b = 0; b < B; ++b) {
+                uint64_t hi = static_cast<uint64_t>((*rngs[b])());
+                uint64_t lo = static_cast<uint64_t>((*rngs[b])());
+                bv.seeds[b] = (hi << 32) | lo;
+            }
+            launch_gpu_block_verify(
+                d_sampled_summaries, d_sampled_cands, dspark.d_df2_q_out, d_tokens,
+                d_gpu_bv_results, B, L, bv, stream);
+            SpecVerifyResult gpu_res[8];
+            CHECK_CUDA(cudaMemcpyAsync(gpu_res, d_gpu_bv_results, (size_t)B * sizeof(SpecVerifyResult), cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            bool all_gpu_ok = true;
+            for (int b = 0; b < B; ++b) {
+                if (gpu_res[b].accepted < 0) {
+                    all_gpu_ok = false;
+                    break;
+                }
+            }
+            if (all_gpu_ok) {
+                for (int b = 0; b < B; ++b) h_out_results[b] = gpu_res[b];
+                return;
+            }
+        }
+    }
+
     std::vector<SampledRowSummary> all_sums;
     std::vector<SampledCand> all_cands;
     tp_collect_sampled_shards(T, all_sums, all_cands);
@@ -3248,7 +3340,7 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
         tp_comm.ctrl.recv_bytes(&need_fallback, 1);
         if (need_fallback) {
             std::vector<float> dummy;
-            if (T >= 16 && T <= 64) {
+            if (use_full_head) {
                 tp_gather_logits(T, d_logits, 0, dummy);
             } else {
                 for (int off = 0; off < T; off += 8) {
@@ -3285,7 +3377,7 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     for (int b = 0; b < B; ++b) *rngs[b] = saved_rngs[(size_t)b];
     const size_t V = (size_t)cfg.unpadded_vocab_size;
     std::vector<float> h_logits((size_t)T * V);
-    if (T >= 16 && T <= 64) {
+    if (use_full_head) {
         tp_gather_logits(T, d_logits, 0, h_logits);
     } else {
         for (int off = 0; off < T; off += 8) {

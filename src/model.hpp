@@ -149,6 +149,7 @@ public:
     __nv_bfloat16* unembed_w_local = nullptr;
     uint8_t* unembed_fp8 = nullptr;        // [200058, 2304] FP8 E4M3
     float*   unembed_sc  = nullptr;        // [200058]
+    uint8_t* unembed_bf16x = nullptr;
     int vocab_start = 0;
     int vocab_local = 0;
 
@@ -275,6 +276,7 @@ public:
     float* d_out_val = nullptr;
     SampledRowSummary* d_sampled_summaries = nullptr;
     SampledCand* d_sampled_cands = nullptr;
+    SpecVerifyResult* d_gpu_bv_results = nullptr;
 
     // DSpark speculative decoding
     DSparkDrafter dspark;

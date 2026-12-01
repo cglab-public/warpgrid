@@ -62,6 +62,7 @@ struct DraftTokenDist {
     float probs[16];
     int32_t ids[16];
     int32_t count;
+    float pre_conf;
 };
 
 struct DFlash2SelectParams {
@@ -70,6 +71,9 @@ struct DFlash2SelectParams {
     int32_t top_k;
     float softcap;
     float u[8];
+    uint64_t keyed_seed;
+    uint32_t keyed_base_pos;
+    int32_t use_keyed_coupling;
 };
 
 inline std::vector<std::vector<std::pair<double, int32_t>>> draft_token_dists_to_vec(
@@ -117,6 +121,15 @@ struct SampledVerifyExtractArgs {
     int32_t top_ks[kSampledVerifyMaxRows];
     int32_t bias_toks[kSampledVerifyMaxRows];
     float bias_vals[kSampledVerifyMaxRows];
+};
+
+struct GpuBlockVerifyParams {
+    float temps[8];
+    float top_ps[8];
+    int32_t top_ks[8];
+    uint64_t seeds[8];
+    int32_t draft_stride;
+    int32_t vocab_size;
 };
 
 inline void fill_verify_row_args(
@@ -440,6 +453,10 @@ inline SpecVerifyResult speculative_block_verify_distributions(
                 for (auto& kv : residual) kv.first *= inv_t;
                 res.accepted = j;
                 res.next_token = sample_from_distribution(residual, rng);
+                while (res.accepted < num_draft && res.next_token == drafts[res.accepted]) {
+                    ++res.accepted;
+                    res.next_token = sample_from_distribution(target_dists[(size_t)res.accepted], rng);
+                }
                 return res;
             }
         }
@@ -465,7 +482,93 @@ inline SpecVerifyResult speculative_block_verify_distributions(
     } else {
         res.next_token = sample_from_distribution(p0, rng);
     }
+    while (res.accepted < num_draft && res.next_token == drafts[res.accepted]) {
+        ++res.accepted;
+        res.next_token = sample_from_distribution(target_dists[(size_t)res.accepted], rng);
+    }
     return res;
+}
+
+inline uint64_t keyed_noise_hash(uint64_t seed, uint32_t pos, uint32_t token_id) {
+    uint64_t x = seed ^ (static_cast<uint64_t>(pos) * 0x9e3779b97f4a7c15ULL) ^ (static_cast<uint64_t>(token_id) * 0xbf58476d1ce4e5b9ULL);
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+inline double keyed_uniform01(uint64_t seed, uint32_t pos, uint32_t token_id) {
+    uint64_t h = keyed_noise_hash(seed, pos, token_id);
+    return (static_cast<double>(h >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+}
+
+inline double keyed_gumbel_score(double log_prob, uint64_t seed, uint32_t pos, uint32_t token_id) {
+    double u = keyed_uniform01(seed, pos, token_id);
+    return log_prob - std::log(-std::log(u));
+}
+
+inline int32_t sample_keyed_gumbel_from_dist(
+    const std::vector<std::pair<double, int32_t>>& dist,
+    uint64_t seed,
+    uint32_t pos) {
+    if (dist.empty()) return 0;
+    double best_score = -1e300;
+    int32_t best_id = dist[0].second;
+    bool found = false;
+    for (const auto& kv : dist) {
+        if (kv.first <= 0.0) continue;
+        double sc = keyed_gumbel_score(std::log(kv.first), seed, pos, static_cast<uint32_t>(kv.second));
+        if (!found || sc > best_score || (sc == best_score && kv.second < best_id)) {
+            best_score = sc;
+            best_id = kv.second;
+            found = true;
+        }
+    }
+    return best_id;
+}
+
+inline SpecVerifyResult speculative_verify_keyed_coupling(
+    const std::vector<std::vector<std::pair<double, int32_t>>>& target_dists,
+    const int32_t* drafts,
+    int num_draft,
+    uint64_t seed,
+    uint32_t base_pos) {
+    SpecVerifyResult res{};
+    for (int i = 0; i < num_draft; ++i) {
+        int32_t tok = sample_keyed_gumbel_from_dist(target_dists[(size_t)i], seed, base_pos + (uint32_t)i);
+        if (tok == drafts[i]) {
+            ++res.accepted;
+        } else {
+            res.next_token = tok;
+            return res;
+        }
+    }
+    res.next_token = sample_keyed_gumbel_from_dist(
+        target_dists[(size_t)num_draft], seed, base_pos + (uint32_t)num_draft);
+    return res;
+}
+
+inline std::vector<std::pair<double, int32_t>> build_compressed_full_vocab_dist(
+    const std::vector<std::pair<double, int32_t>>& cand_probs,
+    double outside_mass,
+    int32_t outside_token) {
+    std::vector<std::pair<double, int32_t>> out;
+    out.reserve(cand_probs.size() + 1);
+    double sum = 0.0;
+    for (const auto& kv : cand_probs) {
+        if (kv.first > 0.0) {
+            out.push_back(kv);
+            sum += kv.first;
+        }
+    }
+    if (outside_mass > 0.0 && outside_token >= 0) {
+        out.push_back({outside_mass, outside_token});
+        sum += outside_mass;
+    }
+    if (sum > 0.0) {
+        double inv_s = 1.0 / sum;
+        for (auto& kv : out) kv.first *= inv_s;
+    }
+    return out;
 }
 
 inline SpecVerifyResult speculative_verify_sequence(

@@ -716,6 +716,14 @@ __global__ void dflash2_topk16_kernel(
     }
 }
 
+__device__ __forceinline__ double df2_keyed_uniform01(uint64_t seed, uint32_t pos, uint32_t token_id) {
+    uint64_t x = seed ^ (static_cast<uint64_t>(pos) * 0x9e3779b97f4a7c15ULL) ^ (static_cast<uint64_t>(token_id) * 0xbf58476d1ce4e5b9ULL);
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    uint64_t h = x ^ (x >> 31);
+    return (static_cast<double>(h >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+}
+
 __device__ __forceinline__ void dflash2_select_path_body(
     int32_t anchor_tok,
     const float* __restrict__ top_vals,
@@ -740,6 +748,9 @@ __device__ __forceinline__ void dflash2_select_path_body(
     const int32_t top_k = sel_params ? sel_params->top_k : 0;
     const float softcap = sel_params ? sel_params->softcap : 0.0f;
     const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+    const bool use_keyed = sel_params && (sel_params->use_keyed_coupling != 0);
+    const uint64_t keyed_seed = sel_params ? sel_params->keyed_seed : 0ULL;
+    const uint32_t keyed_base_pos = sel_params ? sel_params->keyed_base_pos : 0u;
 
     for (int pos = 0; pos < nd; ++pos) {
         int32_t pred = s_pred;
@@ -758,6 +769,23 @@ __device__ __forceinline__ void dflash2_select_path_body(
             __syncthreads();
         }
         if (r == 0) {
+            float pre_conf = 0.0f;
+            if (out_q) {
+                float pre_max = -1e38f;
+                float pre_s[16];
+                for (int k = 0; k < 16; ++k) {
+                    float raw = top_vals[pos * 16 + k];
+                    float v = (softcap > 0.0f) ? (tanhf(raw * inv_cap) * softcap) : raw;
+                    pre_s[k] = v;
+                    if (v > pre_max) pre_max = v;
+                }
+                float conf_scale = (inv_temp > 0.0f) ? inv_temp : 1.0f;
+                float pre_sum = 0.0f;
+                for (int k = 0; k < 16; ++k) {
+                    pre_sum += expf((pre_s[k] - pre_max) * conf_scale);
+                }
+                pre_conf = (pre_sum > 0.0f) ? (1.0f / pre_sum) : 0.0f;
+            }
             if (inv_temp <= 0.0f) {
                 float best_s = s_scores[0];
                 int32_t best_tok = s_cids[0];
@@ -773,6 +801,7 @@ __device__ __forceinline__ void dflash2_select_path_body(
                     out_q[pos].count = 1;
                     out_q[pos].probs[0] = 1.0f;
                     out_q[pos].ids[0] = best_tok;
+                    out_q[pos].pre_conf = pre_conf;
                 }
             } else {
                 float vals[16];
@@ -816,23 +845,47 @@ __device__ __forceinline__ void dflash2_select_path_body(
                     for (int k = 0; k < keep; ++k) sum_w += vals[k];
                 }
                 float inv_sum = (sum_w > 0.0f) ? (1.0f / sum_w) : 1.0f;
-                float u = sel_params->u[pos];
-                float acc = 0.0f;
                 int32_t chosen = ids[keep - 1];
-                bool picked = false;
-                for (int k = 0; k < keep; ++k) {
-                    float p = vals[k] * inv_sum;
-                    if (out_q) {
-                        out_q[pos].probs[k] = p;
-                        out_q[pos].ids[k] = ids[k];
+                if (use_keyed) {
+                    double best_g = -1e300;
+                    bool found = false;
+                    for (int k = 0; k < keep; ++k) {
+                        float p = vals[k] * inv_sum;
+                        if (out_q) {
+                            out_q[pos].probs[k] = p;
+                            out_q[pos].ids[k] = ids[k];
+                        }
+                        if (p > 0.0f) {
+                            double uk = df2_keyed_uniform01(keyed_seed, keyed_base_pos + static_cast<uint32_t>(pos), static_cast<uint32_t>(ids[k]));
+                            double g = log(static_cast<double>(p)) - log(-log(uk));
+                            if (!found || g > best_g || (g == best_g && ids[k] < chosen)) {
+                                best_g = g;
+                                chosen = ids[k];
+                                found = true;
+                            }
+                        }
                     }
-                    acc += p;
-                    if (!picked && u < acc) {
-                        chosen = ids[k];
-                        picked = true;
+                } else {
+                    float u = sel_params->u[pos];
+                    float acc = 0.0f;
+                    bool picked = false;
+                    for (int k = 0; k < keep; ++k) {
+                        float p = vals[k] * inv_sum;
+                        if (out_q) {
+                            out_q[pos].probs[k] = p;
+                            out_q[pos].ids[k] = ids[k];
+                        }
+                        acc += p;
+                        if (!picked && u < acc) {
+                            chosen = ids[k];
+                            picked = true;
+                        }
                     }
                 }
-                if (out_q) out_q[pos].count = keep;
+                if (out_q) {
+                    out_q[pos].count = keep;
+                    out_q[pos].pre_conf = pre_conf;
+                }
                 out_tok[pos] = chosen;
                 s_pred = chosen;
             }
@@ -1947,6 +2000,7 @@ void DSparkDrafter::draft_dflash2_tokens(
     if (h_out_q) {
         CHECK_CUDA(cudaMemcpyAsync(h_out_q, d_df2_q_out, (size_t)nd * sizeof(DraftTokenDist), cudaMemcpyDeviceToHost, stream));
     }
+    last_df2_q_stride = nd;
     CHECK_CUDA(cudaStreamSynchronize(stream));
 }
 
@@ -2041,7 +2095,11 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
         dflash2_extract_mask_hidden_batch_kernel<<<dim3((D + 255) / 256, total_nd), 256, 0, stream>>>(
             df2_res, df2_mask_res, B_seq, nd, D);
         launch_rmsnorm(df2_mask_res, df2_final_norm, df2_x, total_nd, D, df2_eps, stream);
-        linear_bf16_to_fp32(df2_x, d_pruned_unembed, df2_logits, total_nd, draft_vocab_size, D);
+        if (target_unembed_bf16x && d_draft_to_target == nullptr && draft_vocab_size == vocab_size && total_nd <= 64 && (D % 32) == 0) {
+            launch_bf16x_lm_head(df2_x, target_unembed_bf16x, df2_logits, total_nd, draft_vocab_size, D, 0.0f, stream);
+        } else {
+            linear_bf16_to_fp32(df2_x, d_pruned_unembed, df2_logits, total_nd, draft_vocab_size, D);
+        }
         linear_bf16(df2_x, df2_sel_hproj, df2_h_sel, total_nd, df2_sel_rank, D);
         launch_dflash2_topk16(df2_logits, df2_top_v, df2_top_i, d_draft_to_target, total_nd, draft_vocab_size, stream);
         dflash2_select_path_batch_kernel<<<B_seq, 256, 0, stream>>>(
@@ -2066,6 +2124,7 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
     if (h_out_q) {
         CHECK_CUDA(cudaMemcpyAsync(h_out_q, d_df2_q_out, (size_t)total_nd * sizeof(DraftTokenDist), cudaMemcpyDeviceToHost, stream));
     }
+    last_df2_q_stride = nd;
     CHECK_CUDA(cudaStreamSynchronize(stream));
 }
 

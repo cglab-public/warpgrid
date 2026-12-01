@@ -434,8 +434,73 @@ inline bool can_run_batched_speculative(int batch_size, int max_dspark_slots, in
 }
 
 inline int default_dflash2_hot_vocab_size(int vocab_size) {
-    (void)vocab_size;
-    return 0;
+    return (vocab_size > 65536) ? 65536 : 0;
+}
+
+inline double vcap_verify_cost_ms(int batch_size, int L) {
+    static constexpr double kRowCost[65] = {
+        22.0, 24.0, 31.0, 34.0, 37.5, 41.0, 44.0, 46.5,
+        48.5, 60.0, 64.0, 66.0, 68.0, 70.0, 72.0, 74.0,
+        72.0, 74.0, 76.0, 78.0, 80.0, 82.0, 84.0, 86.0,
+        88.0, 90.0, 92.0, 94.0, 96.0, 97.5, 99.0, 100.5,
+        102.0, 103.5, 105.0, 106.5, 108.0, 109.0, 110.0, 111.0,
+        112.0, 113.5, 115.0, 116.5, 118.0, 119.5, 121.0, 122.5,
+        124.0, 125.0, 126.0, 127.0, 128.0, 129.0, 130.0, 131.0,
+        132.0, 133.0, 134.0, 135.0, 136.0, 137.0, 138.0, 139.0,
+        140.0
+    };
+    int rows = batch_size * L;
+    if (rows < 1) rows = 1;
+    if (rows <= 64) return kRowCost[rows];
+    return kRowCost[64] + static_cast<double>(rows - 64) * 1.0;
+}
+
+inline double vcap_draft_cost_ms(int batch_size) {
+    if (batch_size <= 1) return 1.5;
+    if (batch_size == 2) return 1.7;
+    if (batch_size <= 4) return 2.0;
+    return 2.4;
+}
+
+inline int select_vcap_verify_k(
+    int batch_size,
+    int max_draft_k,
+    int min_rem,
+    int max_batch_tokens,
+    const float* batch_confs,
+    int conf_stride) {
+    if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;
+    int max_fit_l = max_batch_tokens / batch_size;
+    if (max_fit_l < 2) return 0;
+    int limit = std::min(max_draft_k, std::min(min_rem, max_fit_l - 1));
+    if (limit <= 1 || !batch_confs) return limit;
+
+    double best_rate = -1.0;
+    int best_k = 1;
+    double draft_ms = vcap_draft_cost_ms(batch_size);
+    for (int k = 1; k <= limit; ++k) {
+        double expected_toks = 0.0;
+        for (int b = 0; b < batch_size; ++b) {
+            double prod = 1.0;
+            double e_b = 1.0;
+            const float* row = batch_confs + static_cast<size_t>(b) * static_cast<size_t>(conf_stride);
+            for (int j = 0; j < k; ++j) {
+                double p = static_cast<double>(row[j]);
+                if (p < 0.0) p = 0.0;
+                if (p > 1.0) p = 1.0;
+                prod *= p;
+                e_b += prod;
+            }
+            expected_toks += e_b;
+        }
+        double cost_ms = vcap_verify_cost_ms(batch_size, k + 1) + draft_ms;
+        double rate = expected_toks / cost_ms;
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_k = k;
+        }
+    }
+    return best_k;
 }
 
 inline int select_batch_verify_k(bool is_dflash2, int batch_size, int max_draft_k, int min_rem, int max_batch_tokens = 2048) {
