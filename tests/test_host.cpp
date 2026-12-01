@@ -1882,6 +1882,56 @@ static void test_radix_prefix_cache_longctx_tail_checkpoints() {
     EXPECT_EQ(ev_cache.peek_prefix_hit(active_hot), 155 * 64);
 }
 
+static void test_paged_kv_block_budgeting() {
+    const int max_seq = 262144;
+    const int max_blocks_per_seq = (max_seq + ink::kKvBlockSize - 1) / ink::kKvBlockSize;
+    const int num_global_visits = 12;
+    const int n_kv_heads = 8;
+    const int head_dim = 128;
+
+    int b_small = ink::compute_paged_kv_blocks(
+        8, max_seq, num_global_visits, n_kv_heads, head_dim, 0.0, 0, 100ULL << 30);
+    EXPECT_EQ(b_small, 8 * max_blocks_per_seq);
+
+    int b_budget = ink::compute_paged_kv_blocks(
+        24, max_seq, num_global_visits, n_kv_heads, head_dim, 24.0, 4ULL << 30, 100ULL << 30);
+    EXPECT_TRUE(b_budget >= max_blocks_per_seq);
+    EXPECT_TRUE(b_budget < 24 * max_blocks_per_seq);
+    size_t bytes_per_block = static_cast<size_t>(num_global_visits) * ink::kKvBlockSize *
+                             (2u * n_kv_heads * head_dim + 2u * n_kv_heads * sizeof(float));
+    EXPECT_TRUE(static_cast<size_t>(b_budget) * bytes_per_block <= (20ULL << 30) + bytes_per_block);
+
+    int b_min_clamp = ink::compute_paged_kv_blocks(
+        24, max_seq, num_global_visits, n_kv_heads, head_dim, 2.0, 0, 100ULL << 30);
+    EXPECT_EQ(b_min_clamp, max_blocks_per_seq);
+
+    int b_auto24 = ink::compute_paged_kv_blocks(
+        24, max_seq, num_global_visits, n_kv_heads, head_dim, 0.0, 20ULL << 30, 80ULL << 30);
+    EXPECT_TRUE(b_auto24 >= max_blocks_per_seq);
+    EXPECT_TRUE(b_auto24 < 24 * max_blocks_per_seq);
+    EXPECT_TRUE(static_cast<size_t>(b_auto24) * bytes_per_block + (20ULL << 30) <= (60ULL << 30));
+}
+
+static void test_high_concurrency_batch_verify_k() {
+    EXPECT_TRUE(ink::kMaxDFlash2Slots >= 32);
+    EXPECT_TRUE(ink::kSampledVerifyMaxRows >= 128);
+    EXPECT_TRUE(ink::can_run_batched_speculative(24, ink::kMaxDFlash2Slots, 7));
+    EXPECT_TRUE(ink::can_run_batched_speculative(32, ink::kMaxDFlash2Slots, 7));
+
+    EXPECT_EQ(ink::select_batch_verify_k(true, 8, 7, 100, 4096), 7);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 16, 7, 100, 4096), 7);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 24, 7, 100, 4096), 7);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 32, 7, 100, 4096), 5);
+
+    std::vector<float> high_confs(24 * 4, 0.95f);
+    int vk_high = ink::select_vcap_verify_k(24, 4, 100, 4096, high_confs.data(), 4, 2048);
+    EXPECT_TRUE(vk_high >= 3 && vk_high <= 4);
+
+    std::vector<float> low_confs(24 * 4, 0.10f);
+    int vk_low = ink::select_vcap_verify_k(24, 4, 100, 4096, low_confs.data(), 4, 2048);
+    EXPECT_TRUE(vk_low >= 1 && vk_low <= 2);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -1919,6 +1969,8 @@ int main() {
     run_test("test_bf16x_encode_decode_bit_exact", test_bf16x_encode_decode_bit_exact);
     run_test("test_chat_template_kwargs_reasoning_effort", test_chat_template_kwargs_reasoning_effort);
     run_test("test_radix_prefix_cache_longctx_tail_checkpoints", test_radix_prefix_cache_longctx_tail_checkpoints);
+    run_test("test_paged_kv_block_budgeting", test_paged_kv_block_budgeting);
+    run_test("test_high_concurrency_batch_verify_k", test_high_concurrency_batch_verify_k);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

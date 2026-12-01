@@ -55,6 +55,10 @@ struct DFlash2LayerWeights {
     uint8_t *gate_fp8 = nullptr, *up_fp8 = nullptr, *down_fp8 = nullptr;
     float *q_sc = nullptr, *k_sc = nullptr, *v_sc = nullptr, *o_sc = nullptr;
     float *gate_sc = nullptr, *up_sc = nullptr, *down_sc = nullptr;
+    uint8_t *q_fp4 = nullptr, *k_fp4 = nullptr, *v_fp4 = nullptr, *o_fp4 = nullptr;
+    uint8_t *gate_fp4 = nullptr, *up_fp4 = nullptr, *down_fp4 = nullptr;
+    uint8_t *q_fp4_sc = nullptr, *k_fp4_sc = nullptr, *v_fp4_sc = nullptr, *o_fp4_sc = nullptr;
+    uint8_t *gate_fp4_sc = nullptr, *up_fp4_sc = nullptr, *down_fp4_sc = nullptr;
 };
 
 void launch_dflash2_concat_taps(
@@ -131,8 +135,10 @@ public:
     int draft_vocab_size = 200058;
     int draft_bpe_keep = 0; // 0 = full vocab; >0 = keep [0..draft_bpe_keep) + special [199998..200058)
     __nv_bfloat16* d_pruned_unembed = nullptr;     // [draft_vocab, 2304] (aliases target_unembed_w if unpruned)
-    uint8_t* d_pruned_unembed_fp8 = nullptr;       // [draft_vocab, 2304] FP8 E4M3
-    float*   d_pruned_unembed_sc = nullptr;        // [draft_vocab]
+    uint8_t* d_pruned_unembed_fp8 = nullptr;
+    float*   d_pruned_unembed_sc = nullptr;
+    uint8_t* d_pruned_unembed_fp4 = nullptr;
+    uint8_t* d_pruned_unembed_fp4_sc = nullptr;
     int32_t* d_draft_to_target = nullptr;          // [draft_vocab] maps pruned idx -> target token id
     __nv_bfloat16* d_fold_w = nullptr;             // [draft_vocab, 256]
     uint8_t* d_fold_w_fp8 = nullptr;               // [draft_vocab, 256] FP8 E4M3
@@ -169,11 +175,12 @@ public:
     int32_t* d_anchor_tok = nullptr;       // [1] for CUDA graph capture
     int32_t* d_anchor_pos = nullptr;       // [1] for CUDA graph capture
 
-    cudaGraph_t draft_graphs[8][8] = {};
-    cudaGraphExec_t draft_graph_execs[8][8] = {};
-    cudaGraph_t batch_draft_graphs[9][8] = {};
-    cudaGraphExec_t batch_draft_graph_execs[9][8] = {};
+    cudaGraph_t draft_graphs[kMaxDFlash2Slots][8] = {};
+    cudaGraphExec_t draft_graph_execs[kMaxDFlash2Slots][8] = {};
+    cudaGraph_t batch_draft_graphs[kMaxDFlash2Slots + 1][8] = {};
+    cudaGraphExec_t batch_draft_graph_execs[kMaxDFlash2Slots + 1][8] = {};
     bool use_cuda_graph = true;
+    bool use_nvfp4 = false;
 
     std::vector<void*> allocs;
     bool loaded = false;
@@ -196,6 +203,8 @@ public:
     __nv_bfloat16* df2_fc = nullptr;
     uint8_t* df2_fc_fp8 = nullptr;
     float* df2_fc_sc = nullptr;
+    uint8_t* df2_fc_fp4 = nullptr;
+    uint8_t* df2_fc_fp4_sc = nullptr;
     __nv_bfloat16* df2_hidden_norm = nullptr;
     __nv_bfloat16* df2_final_norm = nullptr;
     __nv_bfloat16* df2_sel_hproj = nullptr;

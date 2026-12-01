@@ -147,9 +147,11 @@ public:
     __nv_bfloat16* final_norm_w = nullptr; // [2304]
     __nv_bfloat16* unembed_w = nullptr;    // [201024, 2304]
     __nv_bfloat16* unembed_w_local = nullptr;
-    uint8_t* unembed_fp8 = nullptr;        // [200058, 2304] FP8 E4M3
-    float*   unembed_sc  = nullptr;        // [200058]
+    uint8_t* unembed_fp8 = nullptr;
+    float*   unembed_sc  = nullptr;
     uint8_t* unembed_bf16x = nullptr;
+    uint8_t* unembed_fp4 = nullptr;
+    uint8_t* unembed_fp4_sc = nullptr;
     int vocab_start = 0;
     int vocab_local = 0;
 
@@ -299,6 +301,9 @@ public:
 
     bool use_bf16_gemv = true;
     bool use_cuda_graph = true;
+    bool head_nvfp4 = false;
+    bool draft_nvfp4 = false;
+    double kv_budget_gb = 0.0;
     bool profile_stages = false;
 
     cudaGraph_t decode_graph = nullptr;
@@ -311,8 +316,8 @@ public:
     cudaGraph_t batch_graphs[kMaxSlotsCap + 1] = {};
     cudaGraphExec_t batch_graph_execs[kMaxSlotsCap + 1] = {};
 
-    cudaGraph_t batch_verify_graphs[9][9] = {};
-    cudaGraphExec_t batch_verify_graph_execs[9][9] = {};
+    cudaGraph_t batch_verify_graphs[kMaxDFlash2Slots + 1][9] = {};
+    cudaGraphExec_t batch_verify_graph_execs[kMaxDFlash2Slots + 1][9] = {};
 
     // Per-stage accumulated GPU ms (for profiling with graphs off)
     double prof_attn_res_ctrl_ms = 0.0;

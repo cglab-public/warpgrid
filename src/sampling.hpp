@@ -101,7 +101,8 @@ inline std::vector<std::vector<std::pair<double, int32_t>>> draft_token_dists_to
 }
 
 inline constexpr int kSampledVerifyMaxCand = 512;
-inline constexpr int kSampledVerifyMaxRows = 64;
+inline constexpr int kSampledVerifyMaxRows = 192;
+inline constexpr int kMaxDFlash2Slots = 32;
 
 struct SampledRowSummary {
     float local_max;
@@ -124,10 +125,10 @@ struct SampledVerifyExtractArgs {
 };
 
 struct GpuBlockVerifyParams {
-    float temps[8];
-    float top_ps[8];
-    int32_t top_ks[8];
-    uint64_t seeds[8];
+    float temps[kMaxDFlash2Slots];
+    float top_ps[kMaxDFlash2Slots];
+    int32_t top_ks[kMaxDFlash2Slots];
+    uint64_t seeds[kMaxDFlash2Slots];
     int32_t draft_stride;
     int32_t vocab_size;
 };

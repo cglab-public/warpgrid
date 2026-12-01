@@ -22,7 +22,7 @@ Inkling2Model::~Inkling2Model() {
         if (batch_graph_execs[b]) cudaGraphExecDestroy(batch_graph_execs[b]);
         if (batch_graphs[b]) cudaGraphDestroy(batch_graphs[b]);
     }
-    for (int b = 0; b <= 8; ++b) {
+    for (int b = 0; b <= kMaxDFlash2Slots; ++b) {
         for (int l = 0; l <= 8; ++l) {
             if (batch_verify_graph_execs[b][l]) cudaGraphExecDestroy(batch_verify_graph_execs[b][l]);
             if (batch_verify_graphs[b][l]) cudaGraphDestroy(batch_verify_graphs[b][l]);
@@ -154,6 +154,11 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         Bf16xBuffer encoded = bf16x_encode_host(h_unembed_local, vocab_local, cfg.hidden_size);
         unembed_bf16x = (uint8_t*)alloc_gpu(encoded.data.size());
         CHECK_CUDA(cudaMemcpy(unembed_bf16x, encoded.data.data(), encoded.data.size(), cudaMemcpyHostToDevice));
+    }
+    if (head_nvfp4 && vocab_local > 0 && (cfg.hidden_size % 32) == 0) {
+        unembed_fp4 = (uint8_t*)alloc_gpu((size_t)vocab_local * (size_t)(cfg.hidden_size >> 1));
+        unembed_fp4_sc = (uint8_t*)alloc_gpu((size_t)vocab_local * (size_t)(cfg.hidden_size >> 4));
+        launch_quantize_bf16_to_nvfp4(unembed_w_local, unembed_fp4, unembed_fp4_sc, vocab_local, cfg.hidden_size, stream);
     }
 
     // Pre-scale AttnRes queries by 1/sqrt(D)
@@ -502,13 +507,14 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         for (int i = cfg.loop_core_start; i < cfg.loop_core_end; ++i) visits.push_back({i, p});
     for (int i = cfg.loop_core_end; i < cfg.num_hidden_layers; ++i) visits.push_back({i, 0});
 
-    // Allocate KV caches & conv states for all 48 visits x max_slots
     max_blocks_per_seq = (max_seq_len + 63) / 64;
-    num_kv_blocks = max_slots * max_blocks_per_seq;
     num_snapshots = compute_num_snapshots(max_slots);
 
     caches.resize(visits.size());
     size_t kv_bytes_total = 0;
+    size_t fixed_kv_bytes = 0;
+    int num_global_visits = 0;
+    int n_ds = !dflash2_dir.empty() ? std::min(kMaxDFlash2Slots, max_slots) : std::min(4, max_slots);
     for (size_t v = 0; v < visits.size(); ++v) {
         int lid = visits[v].first;
         auto& vc = caches[v];
@@ -519,16 +525,9 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             vc.k_cache = (__nv_bfloat16*)alloc_gpu(kv_sz);
             vc.v_cache = (__nv_bfloat16*)alloc_gpu(kv_sz);
             kv_bytes_total += 2 * kv_sz;
+            fixed_kv_bytes += 2 * kv_sz;
         } else {
-            // Global layers use paged per-(pos, head) FP8 E4M3 KV cache (block_size=64)
-            size_t total_pos = (size_t)num_kv_blocks * 64;
-            size_t kv_fp8_sz = total_pos * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint8_t);
-            size_t sc_sz = total_pos * cfg.num_key_value_heads * sizeof(float);
-            vc.k_cache_fp8 = (uint8_t*)alloc_gpu(kv_fp8_sz);
-            vc.v_cache_fp8 = (uint8_t*)alloc_gpu(kv_fp8_sz);
-            vc.k_scale_fp8 = (float*)alloc_gpu(sc_sz);
-            vc.v_scale_fp8 = (float*)alloc_gpu(sc_sz);
-            kv_bytes_total += 2 * kv_fp8_sz + 2 * sc_sz;
+            ++num_global_visits;
         }
 
         int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
@@ -537,23 +536,40 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         vc.attn_conv_state = (__nv_bfloat16*)alloc_gpu((size_t)max_slots * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
         vc.mlp_conv_state = (__nv_bfloat16*)alloc_gpu((size_t)max_slots * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
 
-        int n_ds = !dflash2_dir.empty() ? std::min(8, max_slots) : std::min(4, max_slots);
         vc.k_conv_snap = (__nv_bfloat16*)alloc_gpu((size_t)n_ds * 8 * 3 * kv_dim * sizeof(__nv_bfloat16));
         vc.v_conv_snap = (__nv_bfloat16*)alloc_gpu((size_t)n_ds * 8 * 3 * kv_dim * sizeof(__nv_bfloat16));
         vc.attn_conv_snap = (__nv_bfloat16*)alloc_gpu((size_t)n_ds * 8 * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
         vc.mlp_conv_snap = (__nv_bfloat16*)alloc_gpu((size_t)n_ds * 8 * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
 
-        // Cross-slot prefix-cache boundary snapshots (local SWA ring + conv states)
         if (vc.is_local) {
             size_t kv_sz = (size_t)num_snapshots * vc.cap * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
             vc.local_k_prefill_snap = (__nv_bfloat16*)alloc_gpu(kv_sz);
             vc.local_v_prefill_snap = (__nv_bfloat16*)alloc_gpu(kv_sz);
             kv_bytes_total += 2 * kv_sz;
+            fixed_kv_bytes += 2 * kv_sz;
         }
         vc.k_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)num_snapshots * 3 * kv_dim * sizeof(__nv_bfloat16));
         vc.v_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)num_snapshots * 3 * kv_dim * sizeof(__nv_bfloat16));
         vc.attn_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)num_snapshots * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
         vc.mlp_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)num_snapshots * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
+    }
+
+    size_t free_mem = 0, total_mem = 0;
+    cudaMemGetInfo(&free_mem, &total_mem);
+    num_kv_blocks = compute_paged_kv_blocks(
+        max_slots, max_seq_len, num_global_visits, cfg.num_key_value_heads, cfg.head_dim,
+        kv_budget_gb, fixed_kv_bytes, free_mem + fixed_kv_bytes);
+    for (size_t v = 0; v < visits.size(); ++v) {
+        auto& vc = caches[v];
+        if (vc.is_local) continue;
+        size_t total_pos = (size_t)num_kv_blocks * 64;
+        size_t kv_fp8_sz = total_pos * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint8_t);
+        size_t sc_sz = total_pos * cfg.num_key_value_heads * sizeof(float);
+        vc.k_cache_fp8 = (uint8_t*)alloc_gpu(kv_fp8_sz);
+        vc.v_cache_fp8 = (uint8_t*)alloc_gpu(kv_fp8_sz);
+        vc.k_scale_fp8 = (float*)alloc_gpu(sc_sz);
+        vc.v_scale_fp8 = (float*)alloc_gpu(sc_sz);
+        kv_bytes_total += 2 * kv_fp8_sz + 2 * sc_sz;
     }
 
     {
@@ -603,7 +619,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         std::vector<int32_t> init_bt((size_t)max_slots * max_blocks_per_seq);
         for (int s = 0; s < max_slots; ++s) {
             for (int b = 0; b < max_blocks_per_seq; ++b) {
-                init_bt[(size_t)s * max_blocks_per_seq + b] = s * max_blocks_per_seq + b;
+                int64_t idx = (int64_t)s * max_blocks_per_seq + b;
+                init_bt[(size_t)s * max_blocks_per_seq + b] = (int32_t)(idx % std::max(1, num_kv_blocks));
             }
         }
         CHECK_CUDA(cudaMemcpyAsync(d_block_tables, init_bt.data(),
@@ -651,7 +668,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     d_attn_out = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
     d_mlp_raw = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
     d_mlp_out = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
-    size_t split_slots = std::max((size_t)std::max(64, max_slots) * 16, (size_t)16 * 32);
+    size_t split_slots = std::max((size_t)std::max(kSampledVerifyMaxRows, max_slots) * 16, (size_t)16 * 32);
     d_split_scratch = (float*)alloc_gpu(split_slots * cfg.num_attention_heads * (cfg.head_dim + 2) * sizeof(float));
 
     d_topk_ids = (int32_t*)alloc_gpu((size_t)T * cfg.num_experts_per_tok * sizeof(int32_t));
@@ -687,7 +704,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     d_exp_tok_idx = (int32_t*)alloc_gpu((size_t)T * cfg.num_experts_per_tok * sizeof(int32_t));
     d_exp_gammas = (float*)alloc_gpu((size_t)T * cfg.num_experts_per_tok * sizeof(float));
     d_moe_offsets = (int32_t*)alloc_gpu((size_t)(cfg.n_routed_experts + 1) * sizeof(int32_t));
-    int max_moe_tiles = (T * cfg.num_experts_per_tok + 31) / 32 + cfg.n_routed_experts;
+    int max_moe_tiles = (T * cfg.num_experts_per_tok + 15) / 16 + cfg.n_routed_experts;
     d_moe_tiles = (int32_t*)alloc_gpu((size_t)max_moe_tiles * 2 * sizeof(int32_t));
     d_moe_tile_cnt = (int32_t*)alloc_gpu(sizeof(int32_t));
     d_moe_act_bf16 = (__nv_bfloat16*)alloc_gpu((size_t)T * cfg.num_experts_per_tok * cfg.intermediate_size * sizeof(__nv_bfloat16));
@@ -695,14 +712,15 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     CHECK_CUDA(cudaHostAlloc(&h_moe_wts, (size_t)T * cfg.num_experts_per_tok * sizeof(float), cudaHostAllocDefault));
     CHECK_CUDA(cudaHostAlloc(&h_moe_packed_tok, (size_t)T * cfg.num_experts_per_tok * sizeof(int32_t), cudaHostAllocDefault));
     CHECK_CUDA(cudaHostAlloc(&h_moe_packed_wt, (size_t)T * cfg.num_experts_per_tok * sizeof(float), cudaHostAllocDefault));
-    d_logits = (float*)alloc_gpu((size_t)std::max(64, max_slots) * (size_t)std::max(vocab_local, 1) * sizeof(float));
-    d_out_token = (int32_t*)alloc_gpu((size_t)std::max(64, max_slots) * sizeof(int32_t));
-    d_out_val = (float*)alloc_gpu((size_t)std::max(64, max_slots) * sizeof(float));
+    int max_logit_rows = std::max(kSampledVerifyMaxRows, max_slots);
+    d_logits = (float*)alloc_gpu((size_t)max_logit_rows * (size_t)std::max(vocab_local, 1) * sizeof(float));
+    d_out_token = (int32_t*)alloc_gpu((size_t)max_logit_rows * sizeof(int32_t));
+    d_out_val = (float*)alloc_gpu((size_t)max_logit_rows * sizeof(float));
     d_sampled_summaries = (SampledRowSummary*)alloc_gpu((size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary));
     d_sampled_cands = (SampledCand*)alloc_gpu((size_t)kSampledVerifyMaxRows * kSampledVerifyMaxCand * sizeof(SampledCand));
-    d_gpu_bv_results = (SpecVerifyResult*)alloc_gpu(8u * sizeof(SpecVerifyResult));
+    d_gpu_bv_results = (SpecVerifyResult*)alloc_gpu((size_t)kMaxDFlash2Slots * sizeof(SpecVerifyResult));
     d_aux_states = (__nv_bfloat16*)alloc_gpu((size_t)4 * T * D * sizeof(__nv_bfloat16));
-    int n_ds_slots = !dflash2_dir.empty() ? std::min(8, max_slots) : std::min(4, max_slots);
+    int n_ds_slots = !dflash2_dir.empty() ? std::min(kMaxDFlash2Slots, max_slots) : std::min(4, max_slots);
     d_last_aux = (__nv_bfloat16*)alloc_gpu((size_t)n_ds_slots * 4 * D * sizeof(__nv_bfloat16));
 
     for (int s = 0; s < max_slots; ++s) reset_cache(s);
@@ -732,11 +750,13 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     CHECK_CUDA(cudaStreamSynchronize(stream));
     auto t1 = std::chrono::steady_clock::now();
     double sec = std::chrono::duration<double>(t1 - t0).count();
-    fprintf(stderr, "[warpgrid] Loaded Inkling-2-Mini in %.2f s (KV cache: %.2f GiB for %d slots x max_seq=%d)\n",
-            sec, kv_bytes_total / (1024.0 * 1024.0 * 1024.0), max_slots, max_seq_len);
+    fprintf(stderr, "[warpgrid] Loaded Inkling-2-Mini in %.2f s (KV cache: %.2f GiB, %d global blocks for %d slots x max_seq=%d, head=%s)\n",
+            sec, kv_bytes_total / (1024.0 * 1024.0 * 1024.0), num_kv_blocks, max_slots, max_seq_len,
+            unembed_fp4 ? "NVFP4" : (unembed_bf16x ? "BF16x+FP8" : "FP8+BF16"));
 
     if (!dflash2_dir.empty()) {
         if (draft_k <= 0) draft_k = 6;
+        dspark.use_nvfp4 = draft_nvfp4;
         dspark.load_dflash2(dflash2_dir, embed_w, embed_norm_w, unembed_w, cublas, stream,
                             max_batch_tokens, draft_vocab_file, n_ds_slots,
                             model_dir + "/tokenizer.json");
@@ -1792,10 +1812,15 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
             (size_t)T * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
     }
 
-    // LM head (per-row FP8 W8A16: cuts 926 MB -> 463 MB, 2x faster!)
     if (!save_conv_snaps) {
         const __nv_bfloat16* last_h = d_mlp_in + (int64_t)(T - 1) * D;
-        launch_fp8_small_gemm(last_h, unembed_fp8, unembed_sc, nullptr, d_logits, 1, vocab_local, D, stream);
+        if (unembed_fp4) {
+            launch_nvfp4_w4a16_gemm(last_h, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, 1, vocab_local, D, stream);
+        } else {
+            launch_fp8_small_gemm(last_h, unembed_fp8, unembed_sc, nullptr, d_logits, 1, vocab_local, D, stream);
+        }
+    } else if (unembed_fp4) {
+        launch_nvfp4_w4a16_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, T, vocab_local, D, stream);
     } else if (T <= 8) {
         launch_fp8_small_gemm(d_mlp_in, unembed_fp8, unembed_sc, nullptr, d_logits, T, vocab_local, D, stream);
     } else {
@@ -2224,7 +2249,9 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
             d_aux_states + (int64_t)3 * stack_stride, d_mlp_in,
             (size_t)B * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
     }
-    if (use_tensor_core_batch_decode(B)) {
+    if (unembed_fp4) {
+        launch_nvfp4_w4a16_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, B, vocab_local, D, stream);
+    } else if (use_tensor_core_batch_decode(B)) {
         linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, B, vocab_local, D);
     } else {
         launch_fp8_small_gemm(d_mlp_in, unembed_fp8, unembed_sc, nullptr, d_logits, B, vocab_local, D, stream);
@@ -2595,7 +2622,9 @@ void Inkling2Model::forward_ragged_prefill_greedy(
             (size_t)total_T * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
     }
     launch_gather_rows_bf16(d_mlp_in, d_ragged_last_idx, d_attn_proj, B, D, stream);
-    if (use_tensor_core_batch_decode(B)) {
+    if (unembed_fp4) {
+        launch_nvfp4_w4a16_gemm(d_attn_proj, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, B, vocab_local, D, stream);
+    } else if (use_tensor_core_batch_decode(B)) {
         linear_bf16_to_fp32(d_attn_proj, unembed_w_local, d_logits, B, vocab_local, D);
     } else {
         launch_fp8_small_gemm(d_attn_proj, unembed_fp8, unembed_sc, nullptr, d_logits, B, vocab_local, D, stream);
@@ -2751,7 +2780,7 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled_impl(
 
     if (tp_size == 1 && draft_dists != nullptr && rng != nullptr &&
         dspark.loaded && dspark.df2_mode && dspark.d_df2_q_out != nullptr &&
-        dspark.last_df2_q_stride >= T - 1 && temp > 0.0f && top_k > 0 && top_k <= 64 && T >= 2 && T <= 8) {
+        dspark.last_df2_q_stride >= T - 1 && temp > 0.0f && top_k >= 0 && top_k <= 64 && T >= 2 && T <= 8) {
         GpuBlockVerifyParams bv{};
         bv.temps[0] = temp;
         bv.top_ps[0] = top_p;
@@ -3149,7 +3178,7 @@ void Inkling2Model::forward_batch_verify_greedy(
     CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    if (use_cuda_graph && B >= 1 && B <= 8 && L >= 2 && L <= 8) {
+    if (use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 && T <= kSampledVerifyMaxRows) {
         if (!batch_verify_graph_execs[B][L]) {
             CHECK_CUDA(cudaStreamSynchronize(stream));
             CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
@@ -3163,7 +3192,10 @@ void Inkling2Model::forward_batch_verify_greedy(
         forward_batch_verify_internal(B, L);
     }
     const int D = cfg.hidden_size;
-    if (T >= 16 && T <= 64) {
+    if (unembed_fp4 && T <= kSampledVerifyMaxRows) {
+        launch_nvfp4_w4a16_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, T, vocab_local, D, stream);
+        launch_batched_argmax_val(d_logits, d_out_token, d_out_val, T, vocab_local, vocab_start, 0.0f, stream);
+    } else if (T >= 16 && T <= kSampledVerifyMaxRows) {
         if (unembed_bf16x) {
             launch_bf16x_lm_head(d_mlp_in, unembed_bf16x, d_logits, T, vocab_local, D, 0.0f, stream);
         } else {
@@ -3201,7 +3233,7 @@ void Inkling2Model::forward_batch_verify_logits(
     CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    if (use_cuda_graph && B >= 1 && B <= 8 && L >= 2 && L <= 8) {
+    if (use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 && T <= kSampledVerifyMaxRows) {
         if (!batch_verify_graph_execs[B][L]) {
             CHECK_CUDA(cudaStreamSynchronize(stream));
             CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
@@ -3218,7 +3250,10 @@ void Inkling2Model::forward_batch_verify_logits(
     const size_t V = (size_t)cfg.unpadded_vocab_size;
     if (tp_rank == 0) h_logits.resize((size_t)T * V);
     const int D = cfg.hidden_size;
-    if (T >= 16 && T <= 64) {
+    if (unembed_fp4 && T <= kSampledVerifyMaxRows) {
+        launch_nvfp4_w4a16_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, T, vocab_local, D, stream);
+        tp_gather_logits(T, d_logits, 0, h_logits);
+    } else if (T >= 16 && T <= kSampledVerifyMaxRows) {
         if (unembed_bf16x) {
             launch_bf16x_lm_head(d_mlp_in, unembed_bf16x, d_logits, T, vocab_local, D, 0.0f, stream);
         } else {
@@ -3251,7 +3286,7 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    if (use_cuda_graph && B >= 1 && B <= 8 && L >= 2 && L <= 8) {
+    if (use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 && T <= kSampledVerifyMaxRows) {
         if (!batch_verify_graph_execs[B][L]) {
             CHECK_CUDA(cudaStreamSynchronize(stream));
             CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
@@ -3266,9 +3301,14 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     }
 
     const int D = cfg.hidden_size;
-    const bool use_full_head = (unembed_bf16x != nullptr && T >= 9 && T <= 64) || (T >= 16 && T <= 64);
+    const bool use_full_head =
+        (unembed_fp4 != nullptr && T <= kSampledVerifyMaxRows) ||
+        (unembed_bf16x != nullptr && T >= 9 && T <= kSampledVerifyMaxRows) ||
+        (T >= 16 && T <= kSampledVerifyMaxRows);
     if (use_full_head) {
-        if (unembed_bf16x) {
+        if (unembed_fp4) {
+            launch_nvfp4_w4a16_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, T, vocab_local, D, stream);
+        } else if (unembed_bf16x) {
             launch_bf16x_lm_head(d_mlp_in, unembed_bf16x, d_logits, T, vocab_local, D, 0.0f, stream);
         } else {
             linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
@@ -3289,46 +3329,50 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
         }
     }
 
-    if (tp_size == 1 && draft_dists != nullptr && top_ks != nullptr &&
+    bool seq_ok[kMaxDFlash2Slots] = {};
+    if (tp_size == 1 && draft_dists != nullptr &&
         dspark.loaded && dspark.df2_mode && dspark.d_df2_q_out != nullptr &&
-        dspark.last_df2_q_stride >= L - 1 && B >= 1 && B <= 8 && L >= 2 && L <= 8) {
-        bool gpu_bv_eligible = true;
+        dspark.last_df2_q_stride >= L - 1 && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8) {
+        bool any_gpu_eligible = false;
         GpuBlockVerifyParams bv{};
         bv.draft_stride = dspark.last_df2_q_stride;
         bv.vocab_size = cfg.unpadded_vocab_size;
         for (int b = 0; b < B; ++b) {
-            if (draft_dists[b] == nullptr || rngs[b] == nullptr ||
-                temps[b] <= 0.0f || top_ks[b] <= 0 || top_ks[b] > 64) {
-                gpu_bv_eligible = false;
-                break;
-            }
-            bv.temps[b] = temps[b];
-            bv.top_ps[b] = top_ps[b];
-            bv.top_ks[b] = top_ks[b];
-        }
-        if (gpu_bv_eligible) {
-            for (int b = 0; b < B; ++b) {
+            int tk = top_ks ? top_ks[b] : 0;
+            if (draft_dists[b] != nullptr && rngs[b] != nullptr &&
+                temps[b] > 0.0f && tk >= 0 && tk <= 64 &&
+                !(think_trackers && think_trackers[b] && think_trackers[b]->may_trigger_within(L))) {
+                bv.temps[b] = temps[b];
+                bv.top_ps[b] = top_ps[b];
+                bv.top_ks[b] = tk;
                 uint64_t hi = static_cast<uint64_t>((*rngs[b])());
                 uint64_t lo = static_cast<uint64_t>((*rngs[b])());
                 bv.seeds[b] = (hi << 32) | lo;
+                any_gpu_eligible = true;
+            } else {
+                bv.temps[b] = 0.0f;
+                bv.top_ps[b] = 1.0f;
+                bv.top_ks[b] = -1;
+                bv.seeds[b] = 0;
             }
+        }
+        if (any_gpu_eligible) {
             launch_gpu_block_verify(
                 d_sampled_summaries, d_sampled_cands, dspark.d_df2_q_out, d_tokens,
                 d_gpu_bv_results, B, L, bv, stream);
-            SpecVerifyResult gpu_res[8];
+            SpecVerifyResult gpu_res[kMaxDFlash2Slots];
             CHECK_CUDA(cudaMemcpyAsync(gpu_res, d_gpu_bv_results, (size_t)B * sizeof(SpecVerifyResult), cudaMemcpyDeviceToHost, stream));
             CHECK_CUDA(cudaStreamSynchronize(stream));
             bool all_gpu_ok = true;
             for (int b = 0; b < B; ++b) {
-                if (gpu_res[b].accepted < 0) {
+                if (gpu_res[b].accepted >= 0) {
+                    h_out_results[b] = gpu_res[b];
+                    seq_ok[b] = true;
+                } else {
                     all_gpu_ok = false;
-                    break;
                 }
             }
-            if (all_gpu_ok) {
-                for (int b = 0; b < B; ++b) h_out_results[b] = gpu_res[b];
-                return;
-            }
+            if (all_gpu_ok) return;
         }
     }
 
@@ -3359,14 +3403,16 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     for (int b = 0; b < B; ++b) saved_rngs[(size_t)b] = *rngs[b];
     bool all_ok = true;
     for (int b = B - 1; b >= 0; --b) {
+        if (seq_ok[b]) continue;
         int tk = top_ks ? top_ks[b] : 0;
         const std::vector<std::vector<std::pair<double, int32_t>>>* qd = draft_dists ? draft_dists[b] : nullptr;
-        if (!speculative_verify_from_shards(
+        if (speculative_verify_from_shards(
                 all_sums.data(), all_cands.data(), tp_size, T, b * L, L - 1,
                 cfg.unpadded_vocab_size, h_tokens + b * L + 1,
                 temps[b], top_ps[b], *rngs[b], h_out_results[b], tk, qd)) {
+            seq_ok[b] = true;
+        } else {
             all_ok = false;
-            break;
         }
     }
     uint8_t need_fallback = all_ok ? 0 : 1;
@@ -3375,8 +3421,28 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     }
     if (!need_fallback) return;
 
-    for (int b = 0; b < B; ++b) *rngs[b] = saved_rngs[(size_t)b];
     const size_t V = (size_t)cfg.unpadded_vocab_size;
+    if (tp_size == 1 && use_full_head) {
+        std::vector<float> seq_logits((size_t)L * V);
+        for (int b = B - 1; b >= 0; --b) {
+            if (seq_ok[b]) continue;
+            *rngs[b] = saved_rngs[(size_t)b];
+            CHECK_CUDA(cudaMemcpyAsync(
+                seq_logits.data(),
+                d_logits + (size_t)b * (size_t)L * V,
+                (size_t)L * V * sizeof(float),
+                cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            int tk = top_ks ? top_ks[b] : 0;
+            const std::vector<std::vector<std::pair<double, int32_t>>>* qd = draft_dists ? draft_dists[b] : nullptr;
+            h_out_results[b] = speculative_verify_sequence(
+                seq_logits.data(), L - 1, cfg.unpadded_vocab_size,
+                h_tokens + b * L + 1, temps[b], top_ps[b], *rngs[b],
+                cfg.final_logit_softcapping, qd, think_trackers ? think_trackers[b] : nullptr, tk);
+        }
+        return;
+    }
+
     std::vector<float> h_logits((size_t)T * V);
     if (use_full_head) {
         tp_gather_logits(T, d_logits, 0, h_logits);
@@ -3389,6 +3455,8 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
         }
     }
     for (int b = B - 1; b >= 0; --b) {
+        if (seq_ok[b]) continue;
+        *rngs[b] = saved_rngs[(size_t)b];
         int tk = top_ks ? top_ks[b] : 0;
         const std::vector<std::vector<std::pair<double, int32_t>>>* qd = draft_dists ? draft_dists[b] : nullptr;
         const float* seq_logits = h_logits.data() + (size_t)b * (size_t)L * V;

@@ -824,22 +824,22 @@ class OpenAIServer {
                 }
                 int eff_rem = std::min((B > 1 && min_rem >= 1) ? model_.draft_k : min_rem, min_ctx_rem);
                 int batch_k = select_batch_verify_k(!model_.dflash2_dir.empty(), B, model_.draft_k, eff_rem, model_.max_batch_tokens);
-                if (all_ds && batch_k >= 1) {
+                if (all_ds && batch_k >= 1 && B <= kMaxDFlash2Slots && B * (batch_k + 1) <= kSampledVerifyMaxRows) {
                     int L = batch_k + 1;
-                    int32_t drafts[8][8];
-                    int32_t verify_in[64], verify_out[64];
-                    int32_t h_slots[8], h_pos[8];
+                    int32_t drafts[kMaxDFlash2Slots][8];
+                    int32_t verify_in[kSampledVerifyMaxRows], verify_out[kSampledVerifyMaxRows];
+                    int32_t h_slots[kMaxDFlash2Slots], h_pos[kMaxDFlash2Slots];
                     bool blocks_ok = true;
                     for (int b = 0; b < B; ++b) {
                         if (!ensure_blocks(active[b]->slot_id, active[b]->pos + L)) { blocks_ok = false; break; }
                     }
                     if (blocks_ok) {
                     bool is_df2 = !model_.dflash2_dir.empty();
-                    int32_t h_anchors[8];
-                    DFlash2SelectParams h_sel_params[8];
-                    DraftTokenDist h_batch_q[64] = {};
-                    std::vector<std::vector<std::pair<double, int32_t>>> b_q_vecs[8];
-                    const std::vector<std::vector<std::pair<double, int32_t>>>* b_q_ptrs[8] = {};
+                    int32_t h_anchors[kMaxDFlash2Slots];
+                    DFlash2SelectParams h_sel_params[kMaxDFlash2Slots];
+                    std::vector<DraftTokenDist> h_batch_q((size_t)B * (size_t)batch_k);
+                    std::vector<std::vector<std::pair<double, int32_t>>> b_q_vecs[kMaxDFlash2Slots];
+                    const std::vector<std::vector<std::pair<double, int32_t>>>* b_q_ptrs[kMaxDFlash2Slots] = {};
                     for (int b = 0; b < B; ++b) {
                         auto& r = active[b];
                         h_slots[b] = r->slot_id;
@@ -867,31 +867,31 @@ class OpenAIServer {
                     static const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
                     int draft_k_batch = batch_k;
                     if (is_df2 && B > 1) {
-                        int32_t flat_drafts[64];
+                        std::vector<int32_t> flat_drafts((size_t)B * (size_t)draft_k_batch);
                         model_.draft_tokens_batch(
                             h_anchors, h_pos, h_slots, B, draft_k_batch,
-                            flat_drafts, any_stochastic ? h_sel_params : nullptr,
-                            h_batch_q);
+                            flat_drafts.data(), any_stochastic ? h_sel_params : nullptr,
+                            h_batch_q.data());
                         if (force_verify_k > 0) {
                             batch_k = std::min(draft_k_batch, force_verify_k);
                         } else if (vcap_enabled && draft_k_batch > 1) {
-                            float confs[64];
+                            std::vector<float> confs((size_t)B * (size_t)draft_k_batch);
                             for (int b = 0; b < B; ++b) {
                                 for (int j = 0; j < draft_k_batch; ++j) {
-                                    confs[b * draft_k_batch + j] = h_batch_q[b * draft_k_batch + j].pre_conf;
+                                    confs[(size_t)b * draft_k_batch + j] = h_batch_q[(size_t)b * draft_k_batch + j].pre_conf;
                                 }
                             }
-                            batch_k = select_vcap_verify_k(B, draft_k_batch, eff_rem, model_.max_batch_tokens, confs, draft_k_batch);
+                            batch_k = select_vcap_verify_k(B, draft_k_batch, eff_rem, model_.max_batch_tokens, confs.data(), draft_k_batch);
                         }
                         L = batch_k + 1;
                         for (int b = 0; b < B; ++b) {
                             verify_in[b * L + 0] = h_anchors[b];
                             for (int j = 0; j < batch_k; ++j) {
-                                drafts[b][j] = flat_drafts[b * draft_k_batch + j];
+                                drafts[b][j] = flat_drafts[(size_t)b * draft_k_batch + j];
                                 verify_in[b * L + j + 1] = drafts[b][j];
                             }
                             if (active[b]->temperature > 0.0f) {
-                                b_q_vecs[b] = draft_token_dists_to_vec(h_batch_q + b * draft_k_batch, batch_k);
+                                b_q_vecs[b] = draft_token_dists_to_vec(h_batch_q.data() + (size_t)b * draft_k_batch, batch_k);
                                 b_q_ptrs[b] = &b_q_vecs[b];
                             }
                         }
@@ -900,10 +900,10 @@ class OpenAIServer {
                             auto& r = active[b];
                             if (is_df2 && r->temperature > 0.0f) {
                                 model_.draft_tokens(r->last_tok, r->pos, draft_k_batch, drafts[b], r->slot_id,
-                                                    &h_sel_params[b], h_batch_q + b * draft_k_batch);
+                                                    &h_sel_params[b], h_batch_q.data() + (size_t)b * draft_k_batch);
                             } else if (is_df2) {
                                 model_.draft_tokens(r->last_tok, r->pos, draft_k_batch, drafts[b], r->slot_id,
-                                                    nullptr, h_batch_q + b * draft_k_batch);
+                                                    nullptr, h_batch_q.data() + (size_t)b * draft_k_batch);
                             } else {
                                 model_.draft_tokens(r->last_tok, r->pos, draft_k_batch, drafts[b], r->slot_id);
                             }
@@ -912,13 +912,13 @@ class OpenAIServer {
                             if (force_verify_k > 0) {
                                 batch_k = std::min(draft_k_batch, force_verify_k);
                             } else if (vcap_enabled && draft_k_batch > 1) {
-                                float confs[64];
+                                std::vector<float> confs((size_t)B * (size_t)draft_k_batch);
                                 for (int b = 0; b < B; ++b) {
                                     for (int j = 0; j < draft_k_batch; ++j) {
-                                        confs[b * draft_k_batch + j] = h_batch_q[b * draft_k_batch + j].pre_conf;
+                                        confs[(size_t)b * draft_k_batch + j] = h_batch_q[(size_t)b * draft_k_batch + j].pre_conf;
                                     }
                                 }
-                                batch_k = select_vcap_verify_k(B, draft_k_batch, eff_rem, model_.max_batch_tokens, confs, draft_k_batch);
+                                batch_k = select_vcap_verify_k(B, draft_k_batch, eff_rem, model_.max_batch_tokens, confs.data(), draft_k_batch);
                             }
                             L = batch_k + 1;
                         }
@@ -927,19 +927,19 @@ class OpenAIServer {
                             verify_in[b * L + 0] = r->last_tok;
                             for (int j = 0; j < batch_k; ++j) verify_in[b * L + j + 1] = drafts[b][j];
                             if (is_df2 && r->temperature > 0.0f) {
-                                b_q_vecs[b] = draft_token_dists_to_vec(h_batch_q + b * draft_k_batch, batch_k);
+                                b_q_vecs[b] = draft_token_dists_to_vec(h_batch_q.data() + (size_t)b * draft_k_batch, batch_k);
                                 b_q_ptrs[b] = &b_q_vecs[b];
                             }
                         }
                     }
-                    SpecVerifyResult batch_sr[8];
+                    SpecVerifyResult batch_sr[kMaxDFlash2Slots];
                     if (!any_stochastic) {
                         model_.forward_batch_verify_greedy(verify_in, h_slots, h_pos, B, L, verify_out);
                     } else {
-                        float b_temps[8], b_top_ps[8];
-                        int b_top_ks[8];
-                        std::mt19937* b_rngs[8];
-                        const ThinkingBudgetTracker* b_thinks[8];
+                        float b_temps[kMaxDFlash2Slots], b_top_ps[kMaxDFlash2Slots];
+                        int b_top_ks[kMaxDFlash2Slots];
+                        std::mt19937* b_rngs[kMaxDFlash2Slots];
+                        const ThinkingBudgetTracker* b_thinks[kMaxDFlash2Slots];
                         for (int b = 0; b < B; ++b) {
                             b_temps[b] = active[b]->temperature;
                             b_top_ps[b] = active[b]->top_p;
@@ -953,8 +953,8 @@ class OpenAIServer {
                             b_top_ks, is_df2 ? b_q_ptrs : nullptr);
                     }
 
-                    int32_t c_counts[8], c_starts[8], c_slots[8], c_aux_offs[8];
-                    int32_t rb_lens[8], rb_slots[8];
+                    int32_t c_counts[kMaxDFlash2Slots], c_starts[kMaxDFlash2Slots], c_slots[kMaxDFlash2Slots], c_aux_offs[kMaxDFlash2Slots];
+                    int32_t rb_lens[kMaxDFlash2Slots], rb_slots[kMaxDFlash2Slots];
                     int c_n = 0;
                     int rb_n = 0;
                     for (int b = B - 1; b >= 0; --b) {
