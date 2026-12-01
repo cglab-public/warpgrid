@@ -142,7 +142,8 @@ void launch_ctrl_up_blend_rmsnorm_tc_bf16(
     const __nv_bfloat16* message,
     const __nv_bfloat16* norm_w,
     __nv_bfloat16* out,
-    int T, int D, int rank, float eps, cudaStream_t stream);
+    int T, int D, int rank, float eps, cudaStream_t stream,
+    uint8_t* out_fp8 = nullptr, uint8_t* out_scale_swiz = nullptr);
 
 // Static causal depthwise short conv (k=4), updates state[3, C] in-place.
 // If snap != nullptr, also saves post-step state [T, 3, C] for speculative rollback.
@@ -152,7 +153,9 @@ void launch_sconv_static(
     __nv_bfloat16* state,        // [3, C]
     __nv_bfloat16* out,
     int T, int C, cudaStream_t stream,
-    __nv_bfloat16* snap = nullptr);
+    __nv_bfloat16* snap = nullptr,
+    const __nv_bfloat16* add_a = nullptr,
+    const __nv_bfloat16* add_b = nullptr);
 
 void launch_sconv_static_kv(
     const __nv_bfloat16* xk, const __nv_bfloat16* wk, __nv_bfloat16* sk, __nv_bfloat16* ok,
@@ -199,7 +202,7 @@ void launch_attn_prep(
     cudaStream_t stream,
     uint8_t* k_cache_fp8 = nullptr, uint8_t* v_cache_fp8 = nullptr,
     float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr,
-    const int32_t* block_table = nullptr);
+    const int32_t* block_table = nullptr, int qrgs_stride = 0);
 
 // Attention forward (if d_pos != nullptr & T==1, reads q_pos from *d_pos with fixed splits for CUDA graph)
 void launch_attention(
@@ -217,7 +220,9 @@ void launch_attention(
     const uint8_t* k_cache_fp8 = nullptr, const uint8_t* v_cache_fp8 = nullptr,
     const float* k_scale_fp8 = nullptr, const float* v_scale_fp8 = nullptr,
     const int32_t* block_table = nullptr,
-    const __nv_bfloat16* R = nullptr, const __nv_bfloat16* rel_proj = nullptr);
+    const __nv_bfloat16* R = nullptr, const __nv_bfloat16* rel_proj = nullptr,
+    int qrgs_stride = 0,
+    uint8_t* out_fp8 = nullptr, uint8_t* out_scale_swiz = nullptr);
 
 // MoE router: top-K from sigmoid(x @ W.T) + bias, normalized * route_scale
 void launch_moe_router(
@@ -378,6 +383,26 @@ void launch_moe_worklist_mxfp8(
     int32_t* offsets, int32_t* sorted_tok, float* sorted_wt, int32_t* tiles, int32_t* tile_cnt,
     __nv_bfloat16* act_bf16, float* out_fp32, __nv_bfloat16* out_bf16,
     int T, int D, int inter, int E, int K, float gate_cap, float up_cap, cudaStream_t stream);
+
+void launch_moe_fused_tc_nvfp4(
+    const __nv_bfloat16* x, const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w13_u8, const uint8_t* w13_scale, const float* w13_amax, const float* w13_denom,
+    const uint8_t* w2_u8, const uint8_t* w2_scale, const float* w2_amax, const float* w2_denom,
+    int32_t* offsets, int32_t* sorted_tok, float* sorted_wt, int32_t* tiles, int32_t* tile_cnt,
+    uint8_t* x_fp4, uint8_t* x_scale, uint8_t* act_fp4, uint8_t* act_scale,
+    float* out_fp32, __nv_bfloat16* out_bf16,
+    int T, int D, int inter, int E, int K, float gate_cap, float up_cap, cudaStream_t stream,
+    bool accum_out = false);
+
+void launch_moe_fused_tc_mxfp8(
+    const __nv_bfloat16* x, const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w13_e4m3, const uint8_t* w13_scale,
+    const uint8_t* w2_e4m3, const uint8_t* w2_scale,
+    int32_t* offsets, int32_t* sorted_tok, float* sorted_wt, int32_t* tiles, int32_t* tile_cnt,
+    uint8_t* x_fp8, uint8_t* x_scale, uint8_t* act_fp8, uint8_t* act_scale,
+    float* out_fp32, __nv_bfloat16* out_bf16,
+    int T, int D, int inter, int E, int K, float gate_cap, float up_cap, cudaStream_t stream,
+    bool accum_out = false);
 
 // High-bandwidth vectorized BF16 GEMV/Small-GEMM for M = 1..8: Y[M, N] = X[M, K] @ W[N, K]^T
 void launch_bf16_gemv(
