@@ -1580,6 +1580,15 @@ static void test_block_verification_exact_enumeration_and_monte_carlo() {
     EXPECT_TRUE(std::abs(mc_tau / (double)N - e_tau_block) < 0.015);
 }
 
+static void test_dflash2_prose_decode_policies() {
+    EXPECT_EQ(ink::default_dflash2_hot_vocab_size(200058), 0);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 1, 7, 100, 2048), 7);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 8, 7, 100, 2048), 7);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 8, 5, 100, 2048), 5);
+    EXPECT_EQ(ink::select_batch_verify_k(true, 8, 7, 3, 2048), 3);
+    EXPECT_EQ(ink::select_batch_verify_k(false, 2, 7, 100, 2048), 3);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -1610,6 +1619,7 @@ int main() {
     run_test("test_multimodal_image_hashed_prefix_cache", test_multimodal_image_hashed_prefix_cache);
     run_test("test_inkling_loop_mitigations", test_inkling_loop_mitigations);
     run_test("test_block_verification_exact_enumeration_and_monte_carlo", test_block_verification_exact_enumeration_and_monte_carlo);
+    run_test("test_dflash2_prose_decode_policies", test_dflash2_prose_decode_policies);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

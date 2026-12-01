@@ -433,6 +433,11 @@ inline bool can_run_batched_speculative(int batch_size, int max_dspark_slots, in
     return batch_size >= 1 && batch_size <= max_dspark_slots && draft_k > 0;
 }
 
+inline int default_dflash2_hot_vocab_size(int vocab_size) {
+    (void)vocab_size;
+    return 0;
+}
+
 inline int select_batch_verify_k(bool is_dflash2, int batch_size, int max_draft_k, int min_rem, int max_batch_tokens = 2048) {
     if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;
     int budget = std::min(max_batch_tokens, 64);

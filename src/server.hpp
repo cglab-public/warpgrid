@@ -886,7 +886,9 @@ class OpenAIServer {
                     }
 
                     int32_t c_counts[8], c_starts[8], c_slots[8], c_aux_offs[8];
+                    int32_t rb_lens[8], rb_slots[8];
                     int c_n = 0;
+                    int rb_n = 0;
                     for (int b = B - 1; b >= 0; --b) {
                         auto& r = active[b];
                         int acc = 0;
@@ -907,7 +909,11 @@ class OpenAIServer {
                         r->spec_drafted.fetch_add(batch_k, std::memory_order_relaxed);
                         r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
                         if (!model_.dflash2_dir.empty()) r->used_dflash2.store(true, std::memory_order_relaxed);
-                        if (emitted < L) model_.rollback_conv_states(emitted, r->slot_id);
+                        if (emitted < L) {
+                            rb_lens[rb_n] = emitted;
+                            rb_slots[rb_n] = r->slot_id;
+                            ++rb_n;
+                        }
                         if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
                             slot_inplace_toks[r->slot_id].insert(
                                 slot_inplace_toks[r->slot_id].end(),
@@ -941,6 +947,9 @@ class OpenAIServer {
                             release_slot(r->slot_id);
                             active.erase(active.begin() + b);
                         }
+                    }
+                    if (rb_n > 0) {
+                        model_.rollback_conv_states_batch(rb_lens, rb_slots, rb_n);
                     }
                     if (c_n > 0) {
                         model_.commit_dspark_context_batch(c_counts, c_starts, c_slots, c_aux_offs, c_n);
