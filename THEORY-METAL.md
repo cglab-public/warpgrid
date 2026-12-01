@@ -138,3 +138,33 @@ Measured natively on `Daniels-Mac-mini.local` (**Apple M4**, 10 CPU cores, 16 Gi
 - **Software-Pipelined MoE NVFP4 Prefill (`moe_nvfp4_w13_t64k128_kernel`, `moe_nvfp4_w2_t64k128_kernel`):** Prefetches next `k0 + 128` weight & scale registers before `op.run` to overlap DRAM/L2 loads with Neural Accelerator MMA (`MoE NVFP4` `422.85 -> 413.67 ms`).
 - **Single-Pass `n=5..8` `moe_nvfp4_w2_dedup_active_kernel` + `kE2M1PairHalf` LUT:** Eliminates double `w2` weight reads on experts hit by 5–8 tokens during `T=8` verify (`verify 32.64 -> 31.81 ms`).
 - **Frequency/Merge-Ranked ASCII Hot-64K DFlash 2 Draft Head (`WARPGRID_DFLASH2_HOT_VOCAB`, default `65536`):** Cuts draft LM head and `dflash2_topk16_split` scan by `3.05×` (`draft 2.59 -> 2.17 ms`) with bit-exact `33/49 (67.3%)` canary acceptance.
+
+---
+
+## Apple M5 Max Metal 4 4K Prefill #1 Push (`feat/metal-m5-4k-prefill`, 2026-12-01)
+
+### Measured A/B Results on Apple M5 Max (40 GPU cores, 128 GiB, AC power)
+
+| Workload | Before (`v0.4.7` `a050693`) | After (`feat/metal-m5-4k-prefill`) | Delta | Notes |
+|---|---:|---:|---:|---|
+| 4K Prefill (`chunk=4096`, cold median of 3) | `2,813.1 tok/s` (`1.456 s`) | **`3,124.9 tok/s`** (`1.311 s`, peak **`3,132.7`**) | **+11.1%** | Beats `other engines` `3,011.0 tok/s` (+3.8%); **`+14.9%`** vs `v0.4.7` `2,719.2`; `gpu_total 1,349.2 -> 1,203.3 ms` (`3,404 tok/s` pure GPU) |
+| 4K Prefill (`chunk=2048`, cold median of 3) | `2,736.0 tok/s` (`1.497 s`) | **`2,991.1 tok/s`** (`1.369 s`, peak **`2,997.1`**) | **+9.3%** | `+10.0%` vs `v0.4.7` `2,719.2` |
+| 8K Prefill (`chunk=4096`) | `2,707.0 tok/s` (`3.026 s`) | **`3,154.3 tok/s`** (`2.597 s`) | **+16.5%** | `MoE NVFP4 776.8 -> 657.0 ms` (-15.4%), `MoE MXFP8 80.3 -> 68.0 ms` (-15.3%) |
+| 32K Prefill (`chunk=4096`) | `2,091.5 tok/s` (`15.667 s`) | **`2,571.0 tok/s`** (`12.745 s`) | **+22.9%** | Zero regression |
+| 128K Prefill (`chunk=4096`) | `1,368.8 tok/s` (`95.753 s`) | **`1,462.5 tok/s`** (`89.622 s`) | **+6.8%** | **6.26×** vs `m04` `233.6 tok/s` |
+| Raw Decode (`T=1`, Canary `323`) | `87.5 tok/s` | **`87.32 tok/s`** (`11.45 ms/tok`) | **parity** | Exact `323` PASS; decode path untouched |
+| Canary DFlash 2 `k=7` (`323`) | `160.7 tok/s` (`step=34.67 ms`) | **`164.34 tok/s`** (`step=33.90 ms`) | **+2.3%** | `draft 2.22 + verify 31.00 ms`, exact `33/49 (67.3%)` |
+
+### Accepted Levers
+- **3-Pass Parallel Multi-TG MoE Token Grouping (`moe_group_hist_kernel`, `moe_group_scan_kernel`, `moe_group_scatter_kernel`) + Vectorized `moe_reduce_k_vec4_kernel`:** Replaced the 1-TG 65,536-iteration serial `topk_ids` scan (`moe_group_tokens_kernel`) with 32-partition parallel histogram + exclusive prefix scan + TG-cached deterministic scatter (preserving bit-exact `sorted_tk` order) plus `bfloat4` `moe_reduce_k_vec4`. Cut `MoE NVFP4` `776.8 -> 657.0 ms` (-119.8 ms) and `MoE MXFP8` `80.3 -> 68.0 ms` (-12.3 ms).
+- **Fused `attn_prep_q_r_transpose_half_kernel` + `rel_logits_matmul_tiled128x64_kernel`:** Fuses Q L2-clip/log-scaling directly into transposed `[H, T, 128]` `half4` output (eliminating `b_Q` write + `q_transpose_half` dispatch, `-2.42 GB` DRAM traffic per 4K prefill) and halves `rel_logits` threadgroups via `128×64` Metal 4 MPP tiling (`Attention + SConv 194.0 -> 186.4 ms`).
+- **Metal 4 `bf16_gemm_tiled128x64_kernel` + Vectorized `split_qrgs_vec4_kernel` / `split_kv_vec4_kernel`:** `128×64` MPP tile for `M >= 128` dense BF16 projections plus `bfloat4` splits (`Dense Projs 183.7 -> 178.7 ms`).
+- **Sliding-Window `bfloat4` `sconv_static_prefill_vec4_kernel` / `sconv_dynamic_prefill_vec4_kernel` + Fused `attn_res_nq3_kernel`:** Cuts SConv input DRAM reads 4× via a 16-token register sliding window and streams `stack[0..num_stack]` once instead of 3× on global-layer `nq=3` AttnRes (`AttnRes + LoopCtrl 110.1 -> 108.7 ms`).
+- **Software-Pipelined `uint4` MXFP8 MoE Prefill + Clamped `fast::tanh` / `fast::exp`:** Overlaps MXFP8 `w13`/`w2` E4M3 weight loads with `op.run` and uses clamped hardware SFU `fast::tanh` / `fast::exp` in `safe_tanh` and MoE `w13` SwiGLU epilogues (`-13 ms`, exact canary parity).
+- **Startup GPU Scratch Buffer Pre-Wiring (`MTLBlitCommandEncoder` in `load()`):** Eliminates the ~140 ms first-request macOS page-fault stall on untouched `MTLResourceStorageModeShared` scratch buffers so even cold first-pass 4K prefill hits `3,125–3,133 tok/s`.
+
+### Rejected Experiments (Reverted & Recorded)
+- **`M=128, N=32, K=256` Hybrid-Worklist MoE Prefill:** Non-native `N=32` MMA tile on Apple M5 Max Neural Accelerators regressed `MoE NVFP4` `662.7 -> 1,086.7 ms` (`inter=1152` also required `% 128 == 0` tail handling).
+- **`M=128, N=64, K=128` 8-Simdgroup (`32 KB` TG) MoE Prefill:** Halving TG concurrency from 2 to 1 TG/core regressed `MoE NVFP4` `662.7 -> 674.0 ms`.
+- **`MTLResourceStorageModePrivate` Scratch Buffers:** Regressed 4K prefill `3,103.6 -> 3,014.6 tok/s` (`MoE NVFP4 662.7 -> 677.0 ms`) on Apple unified memory.
+- **On-the-Fly Scalar `rel_logits` in `attention_*_prefill64_bk64`:** Computing 16-dim `R @ rel_proj_t` dot products in scalar ALU inside the inner `kp0` loop added register/ALU pressure (`chunk=4096 3,103.6 -> 3,063.3 tok/s`) compared to keeping `rel_logits_matmul_tiled128x64` on the Neural Accelerator.
