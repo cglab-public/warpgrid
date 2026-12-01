@@ -15,6 +15,7 @@ constant half kE2M1Half[16] = {
     0.0h,  0.5h,  1.0h,  1.5h,  2.0h,  3.0h,  4.0h,  6.0h,
    -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h
 };
+#endif
 
 constant half2 kE2M1PairHalf[256] = {
     half2(0.0h,0.0h),half2(0.5h,0.0h),half2(1.0h,0.0h),half2(1.5h,0.0h),half2(2.0h,0.0h),half2(3.0h,0.0h),half2(4.0h,0.0h),half2(6.0h,0.0h),half2(-0.0h,0.0h),half2(-0.5h,0.0h),half2(-1.0h,0.0h),half2(-1.5h,0.0h),half2(-2.0h,0.0h),half2(-3.0h,0.0h),half2(-4.0h,0.0h),half2(-6.0h,0.0h),
@@ -35,6 +36,7 @@ constant half2 kE2M1PairHalf[256] = {
     half2(0.0h,-6.0h),half2(0.5h,-6.0h),half2(1.0h,-6.0h),half2(1.5h,-6.0h),half2(2.0h,-6.0h),half2(3.0h,-6.0h),half2(4.0h,-6.0h),half2(6.0h,-6.0h),half2(-0.0h,-6.0h),half2(-0.5h,-6.0h),half2(-1.0h,-6.0h),half2(-1.5h,-6.0h),half2(-2.0h,-6.0h),half2(-3.0h,-6.0h),half2(-4.0h,-6.0h),half2(-6.0h,-6.0h)
 };
 
+#if __METAL_VERSION__ >= 400
 constant half kE4M3Half[256] = {
     0.0h, 0.001953125h, 0.00390625h, 0.005859375h, 0.0078125h, 0.009765625h, 0.01171875h, 0.013671875h,
     0.015625h, 0.017578125h, 0.01953125h, 0.021484375h, 0.0234375h, 0.025390625h, 0.02734375h, 0.029296875h,
@@ -7598,8 +7600,8 @@ kernel void moe_nvfp4_w13_dedup_kernel(
                         uint bg1 = (bw_g >> (q * 16u + 8u)) & 0xFFu;
                         uint bu0 = (bw_u >> (q * 16u)) & 0xFFu;
                         uint bu1 = (bw_u >> (q * 16u + 8u)) & 0xFFu;
-                        float4 fg = float4(kE2M1Lut[bg0 & 0xFu], kE2M1Lut[bg0 >> 4], kE2M1Lut[bg1 & 0xFu], kE2M1Lut[bg1 >> 4]);
-                        float4 fu = float4(kE2M1Lut[bu0 & 0xFu], kE2M1Lut[bu0 >> 4], kE2M1Lut[bu1 & 0xFu], kE2M1Lut[bu1 >> 4]);
+                        float4 fg = float4(half4(kE2M1PairHalf[bg0], kE2M1PairHalf[bg1]));
+                        float4 fu = float4(half4(kE2M1PairHalf[bu0], kE2M1PairHalf[bu1]));
                         float4 v0 = float4(x0[blk * 4u + h * 2u + q]);
                         lg0 += dot(fg, v0);
                         lu0 += dot(fu, v0);
@@ -7657,8 +7659,8 @@ kernel void moe_nvfp4_w13_dedup_kernel(
                         uint bg1 = (bw_g >> (q * 16u + 8u)) & 0xFFu;
                         uint bu0 = (bw_u >> (q * 16u)) & 0xFFu;
                         uint bu1 = (bw_u >> (q * 16u + 8u)) & 0xFFu;
-                        float4 fg = float4(kE2M1Lut[bg0 & 0xFu], kE2M1Lut[bg0 >> 4], kE2M1Lut[bg1 & 0xFu], kE2M1Lut[bg1 >> 4]);
-                        float4 fu = float4(kE2M1Lut[bu0 & 0xFu], kE2M1Lut[bu0 >> 4], kE2M1Lut[bu1 & 0xFu], kE2M1Lut[bu1 >> 4]);
+                        float4 fg = float4(half4(kE2M1PairHalf[bg0], kE2M1PairHalf[bg1]));
+                        float4 fu = float4(half4(kE2M1PairHalf[bu0], kE2M1PairHalf[bu1]));
                         uint off = blk * 4u + h * 2u + q;
                         float4 v0 = float4(x0[off]); lg0 += dot(fg, v0); lu0 += dot(fu, v0);
                         float4 v1 = float4(x1[off]); lg1 += dot(fg, v1); lu1 += dot(fu, v1);
@@ -7826,8 +7828,8 @@ kernel void moe_nvfp4_w13_dedup_active_kernel(
                         uint bg1 = (bw_g >> (q * 16u + 8u)) & 0xFFu;
                         uint bu0 = (bw_u >> (q * 16u)) & 0xFFu;
                         uint bu1 = (bw_u >> (q * 16u + 8u)) & 0xFFu;
-                        float4 fg = float4(kE2M1Lut[bg0 & 0xFu], kE2M1Lut[bg0 >> 4], kE2M1Lut[bg1 & 0xFu], kE2M1Lut[bg1 >> 4]);
-                        float4 fu = float4(kE2M1Lut[bu0 & 0xFu], kE2M1Lut[bu0 >> 4], kE2M1Lut[bu1 & 0xFu], kE2M1Lut[bu1 >> 4]);
+                        float4 fg = float4(half4(kE2M1PairHalf[bg0], kE2M1PairHalf[bg1]));
+                        float4 fu = float4(half4(kE2M1PairHalf[bu0], kE2M1PairHalf[bu1]));
                         float4 v0 = float4(x0[blk * 4u + h * 2u + q]);
                         lg0 += dot(fg, v0);
                         lu0 += dot(fu, v0);
@@ -7885,8 +7887,8 @@ kernel void moe_nvfp4_w13_dedup_active_kernel(
                         uint bg1 = (bw_g >> (q * 16u + 8u)) & 0xFFu;
                         uint bu0 = (bw_u >> (q * 16u)) & 0xFFu;
                         uint bu1 = (bw_u >> (q * 16u + 8u)) & 0xFFu;
-                        float4 fg = float4(kE2M1Lut[bg0 & 0xFu], kE2M1Lut[bg0 >> 4], kE2M1Lut[bg1 & 0xFu], kE2M1Lut[bg1 >> 4]);
-                        float4 fu = float4(kE2M1Lut[bu0 & 0xFu], kE2M1Lut[bu0 >> 4], kE2M1Lut[bu1 & 0xFu], kE2M1Lut[bu1 >> 4]);
+                        float4 fg = float4(half4(kE2M1PairHalf[bg0], kE2M1PairHalf[bg1]));
+                        float4 fu = float4(half4(kE2M1PairHalf[bu0], kE2M1PairHalf[bu1]));
                         uint off = blk * 4u + h * 2u + q;
                         float4 v0 = float4(x0[off]); lg0 += dot(fg, v0); lu0 += dot(fu, v0);
                         float4 v1 = float4(x1[off]); lg1 += dot(fg, v1); lu1 += dot(fu, v1);
@@ -8048,8 +8050,8 @@ kernel void moe_nvfp4_w2_dedup_active_kernel(
                         uint a1b = (wa >> (q * 16u + 8u)) & 0xFFu;
                         uint b0b = (wb >> (q * 16u)) & 0xFFu;
                         uint b1b = (wb >> (q * 16u + 8u)) & 0xFFu;
-                        float4 fa = float4(kE2M1Lut[a0b & 0xFu], kE2M1Lut[a0b >> 4], kE2M1Lut[a1b & 0xFu], kE2M1Lut[a1b >> 4]);
-                        float4 fb = float4(kE2M1Lut[b0b & 0xFu], kE2M1Lut[b0b >> 4], kE2M1Lut[b1b & 0xFu], kE2M1Lut[b1b >> 4]);
+                        float4 fa = float4(half4(kE2M1PairHalf[a0b], kE2M1PairHalf[a1b]));
+                        float4 fb = float4(half4(kE2M1PairHalf[b0b], kE2M1PairHalf[b1b]));
                         float4 av = a0[blk * 4u + h * 2u + q];
                         la0 += dot(fa, av);
                         lb0 += dot(fb, av);
@@ -8065,6 +8067,95 @@ kernel void moe_nvfp4_w2_dedup_active_kernel(
                 if (has_d1) w2_out[long(tk0) * long(p.D) + long(d0 + 1u)] = bfloat(rb0);
             }
             idx += 1u;
+            continue;
+        }
+        if (rem >= 5u) {
+            uint n = min(8u, rem);
+            uint tk0 = sorted_tk[idx + 0u];
+            uint tk1 = sorted_tk[idx + 1u];
+            uint tk2 = sorted_tk[idx + 2u];
+            uint tk3 = sorted_tk[idx + 3u];
+            uint tk4 = sorted_tk[idx + 4u];
+            uint tk5 = (n > 5u) ? sorted_tk[idx + 5u] : tk0;
+            uint tk6 = (n > 6u) ? sorted_tk[idx + 6u] : tk0;
+            uint tk7 = (n > 7u) ? sorted_tk[idx + 7u] : tk0;
+            device const float4* a0 = reinterpret_cast<device const float4*>(act_in + long(tk0) * long(p.inter));
+            device const float4* a1 = reinterpret_cast<device const float4*>(act_in + long(tk1) * long(p.inter));
+            device const float4* a2 = reinterpret_cast<device const float4*>(act_in + long(tk2) * long(p.inter));
+            device const float4* a3 = reinterpret_cast<device const float4*>(act_in + long(tk3) * long(p.inter));
+            device const float4* a4 = reinterpret_cast<device const float4*>(act_in + long(tk4) * long(p.inter));
+            device const float4* a5 = reinterpret_cast<device const float4*>(act_in + long(tk5) * long(p.inter));
+            device const float4* a6 = reinterpret_cast<device const float4*>(act_in + long(tk6) * long(p.inter));
+            device const float4* a7 = reinterpret_cast<device const float4*>(act_in + long(tk7) * long(p.inter));
+
+            float ra0 = 0.0f, ra1 = 0.0f, ra2 = 0.0f, ra3 = 0.0f, ra4 = 0.0f, ra5 = 0.0f, ra6 = 0.0f, ra7 = 0.0f;
+            float rb0 = 0.0f, rb1 = 0.0f, rb2 = 0.0f, rb3 = 0.0f, rb4 = 0.0f, rb5 = 0.0f, rb6 = 0.0f, rb7 = 0.0f;
+            for (uint blk = lane; blk < uint(scale_I); blk += 32u) {
+                float bsa = kE4M3Lut[s2_a[blk]];
+                float bsb = kE4M3Lut[s2_b[blk]];
+                uint2 bwa = w2_a[blk];
+                uint2 bwb = w2_b[blk];
+                float la0 = 0.0f, la1 = 0.0f, la2 = 0.0f, la3 = 0.0f, la4 = 0.0f, la5 = 0.0f, la6 = 0.0f, la7 = 0.0f;
+                float lb0 = 0.0f, lb1 = 0.0f, lb2 = 0.0f, lb3 = 0.0f, lb4 = 0.0f, lb5 = 0.0f, lb6 = 0.0f, lb7 = 0.0f;
+                for (uint h = 0u; h < 2u; ++h) {
+                    uint wa = (h == 0u) ? bwa.x : bwa.y;
+                    uint wb = (h == 0u) ? bwb.x : bwb.y;
+                    for (uint q = 0u; q < 2u; ++q) {
+                        uint a0b = (wa >> (q * 16u)) & 0xFFu;
+                        uint a1b = (wa >> (q * 16u + 8u)) & 0xFFu;
+                        uint b0b = (wb >> (q * 16u)) & 0xFFu;
+                        uint b1b = (wb >> (q * 16u + 8u)) & 0xFFu;
+                        float4 fa = float4(half4(kE2M1PairHalf[a0b], kE2M1PairHalf[a1b]));
+                        float4 fb = float4(half4(kE2M1PairHalf[b0b], kE2M1PairHalf[b1b]));
+                        uint off = blk * 4u + h * 2u + q;
+                        float4 v0 = a0[off]; la0 += dot(fa, v0); lb0 += dot(fb, v0);
+                        float4 v1 = a1[off]; la1 += dot(fa, v1); lb1 += dot(fb, v1);
+                        float4 v2 = a2[off]; la2 += dot(fa, v2); lb2 += dot(fb, v2);
+                        float4 v3 = a3[off]; la3 += dot(fa, v3); lb3 += dot(fb, v3);
+                        float4 v4 = a4[off]; la4 += dot(fa, v4); lb4 += dot(fb, v4);
+                        if (n > 5u) { float4 v5 = a5[off]; la5 += dot(fa, v5); lb5 += dot(fb, v5); }
+                        if (n > 6u) { float4 v6 = a6[off]; la6 += dot(fa, v6); lb6 += dot(fb, v6); }
+                        if (n > 7u) { float4 v7 = a7[off]; la7 += dot(fa, v7); lb7 += dot(fb, v7); }
+                    }
+                }
+                ra0 = fma(la0, bsa, ra0); rb0 = fma(lb0, bsb, rb0);
+                ra1 = fma(la1, bsa, ra1); rb1 = fma(lb1, bsb, rb1);
+                ra2 = fma(la2, bsa, ra2); rb2 = fma(lb2, bsb, rb2);
+                ra3 = fma(la3, bsa, ra3); rb3 = fma(lb3, bsb, rb3);
+                ra4 = fma(la4, bsa, ra4); rb4 = fma(lb4, bsb, rb4);
+                if (n > 5u) { ra5 = fma(la5, bsa, ra5); rb5 = fma(lb5, bsb, rb5); }
+                if (n > 6u) { ra6 = fma(la6, bsa, ra6); rb6 = fma(lb6, bsb, rb6); }
+                if (n > 7u) { ra7 = fma(la7, bsa, ra7); rb7 = fma(lb7, bsb, rb7); }
+            }
+            ra0 = simd_sum(ra0) * gscale; rb0 = simd_sum(rb0) * gscale;
+            ra1 = simd_sum(ra1) * gscale; rb1 = simd_sum(rb1) * gscale;
+            ra2 = simd_sum(ra2) * gscale; rb2 = simd_sum(rb2) * gscale;
+            ra3 = simd_sum(ra3) * gscale; rb3 = simd_sum(rb3) * gscale;
+            ra4 = simd_sum(ra4) * gscale; rb4 = simd_sum(rb4) * gscale;
+            if (n > 5u) { ra5 = simd_sum(ra5) * gscale; rb5 = simd_sum(rb5) * gscale; }
+            if (n > 6u) { ra6 = simd_sum(ra6) * gscale; rb6 = simd_sum(rb6) * gscale; }
+            if (n > 7u) { ra7 = simd_sum(ra7) * gscale; rb7 = simd_sum(rb7) * gscale; }
+            if (lane == 0u) {
+                w2_out[long(tk0) * long(p.D) + long(d0)] = bfloat(ra0);
+                w2_out[long(tk1) * long(p.D) + long(d0)] = bfloat(ra1);
+                w2_out[long(tk2) * long(p.D) + long(d0)] = bfloat(ra2);
+                w2_out[long(tk3) * long(p.D) + long(d0)] = bfloat(ra3);
+                w2_out[long(tk4) * long(p.D) + long(d0)] = bfloat(ra4);
+                if (n > 5u) w2_out[long(tk5) * long(p.D) + long(d0)] = bfloat(ra5);
+                if (n > 6u) w2_out[long(tk6) * long(p.D) + long(d0)] = bfloat(ra6);
+                if (n > 7u) w2_out[long(tk7) * long(p.D) + long(d0)] = bfloat(ra7);
+                if (has_d1) {
+                    w2_out[long(tk0) * long(p.D) + long(d0 + 1u)] = bfloat(rb0);
+                    w2_out[long(tk1) * long(p.D) + long(d0 + 1u)] = bfloat(rb1);
+                    w2_out[long(tk2) * long(p.D) + long(d0 + 1u)] = bfloat(rb2);
+                    w2_out[long(tk3) * long(p.D) + long(d0 + 1u)] = bfloat(rb3);
+                    w2_out[long(tk4) * long(p.D) + long(d0 + 1u)] = bfloat(rb4);
+                    if (n > 5u) w2_out[long(tk5) * long(p.D) + long(d0 + 1u)] = bfloat(rb5);
+                    if (n > 6u) w2_out[long(tk6) * long(p.D) + long(d0 + 1u)] = bfloat(rb6);
+                    if (n > 7u) w2_out[long(tk7) * long(p.D) + long(d0 + 1u)] = bfloat(rb7);
+                }
+            }
+            idx += n;
             continue;
         }
         uint n = min(4u, rem);
