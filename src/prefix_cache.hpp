@@ -161,8 +161,11 @@ class RadixPrefixCache {
     int32_t evict_one_snapshot() {
         Node* victim = nullptr;
         uint64_t best_prio = std::numeric_limits<uint64_t>::max();
-        for (Node* n : all_nodes_) {
-            if (n->snap_id >= 0 && snap_pins_[n->snap_id] == 0) {
+        for (int pass = 0; pass < 2 && !victim; ++pass) {
+            bool require_unreferenced = (pass == 0);
+            for (Node* n : all_nodes_) {
+                if (n->snap_id < 0 || snap_pins_[n->snap_id] != 0) continue;
+                if (require_unreferenced && n->ref_count != 0) continue;
                 uint64_t prio = n->last_touch + static_cast<uint64_t>(n->depth) * 16ULL;
                 if (prio < best_prio) {
                     best_prio = prio;
@@ -548,6 +551,37 @@ inline int compute_prefill_checkpoint_end(int prompt_len,
         if (aligned < prompt_len) end = aligned;
     }
     return (end > start_pos) ? end : 0;
+}
+
+inline std::vector<int> plan_prefill_checkpoints(int prompt_len,
+                                                 int cacheable_len,
+                                                 int start_pos,
+                                                 int shared_checkpoint_pos,
+                                                 bool has_images,
+                                                 int num_snapshots) {
+    std::vector<int> cps;
+    if (num_snapshots <= 0) return cps;
+    int cp_end = compute_prefill_checkpoint_end(prompt_len, cacheable_len, start_pos, has_images);
+    if (shared_checkpoint_pos > start_pos &&
+        shared_checkpoint_pos <= cacheable_len &&
+        shared_checkpoint_pos < prompt_len &&
+        (shared_checkpoint_pos % kKvBlockSize) == 0) {
+        cps.push_back(shared_checkpoint_pos);
+    }
+    if (cp_end > start_pos) {
+        if (num_snapshots >= 4 && cp_end > 8 * kKvBlockSize) {
+            int cp_wide = cp_end - 8 * kKvBlockSize;
+            if (cp_wide > start_pos) cps.push_back(cp_wide);
+        }
+        if (num_snapshots >= 2 && cp_end > kKvBlockSize) {
+            int cp_prev = cp_end - kKvBlockSize;
+            if (cp_prev > start_pos) cps.push_back(cp_prev);
+        }
+        cps.push_back(cp_end);
+    }
+    std::sort(cps.begin(), cps.end());
+    cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
+    return cps;
 }
 
 inline int64_t hash_image_virtual_token(uint64_t content_hash, int token_idx_in_image) {

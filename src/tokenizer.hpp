@@ -306,29 +306,39 @@ public:
             emit_special("<|end_message|>");
         }
 
-        std::string effort_str = "0.7";
-        if (req.contains("reasoning_effort")) {
-            const auto& re = req["reasoning_effort"];
+        auto parse_reasoning_effort = [](const json::Value& re, std::string& out) -> bool {
             if (re.is_string()) {
                 const std::string& k = re.as_str();
-                if (k == "none") effort_str = "0";
-                else if (k == "minimal") effort_str = "0.1";
-                else if (k == "low") effort_str = "0.2";
-                else if (k == "medium") effort_str = "0.7";
-                else if (k == "high") effort_str = "0.9";
-                else if (k == "xhigh" || k == "max") effort_str = "0.99";
+                if (k == "none") { out = "0"; return true; }
+                if (k == "minimal") { out = "0.1"; return true; }
+                if (k == "low") { out = "0.2"; return true; }
+                if (k == "medium") { out = "0.7"; return true; }
+                if (k == "high") { out = "0.9"; return true; }
+                if (k == "xhigh" || k == "max") { out = "0.99"; return true; }
             } else if (re.is_number()) {
                 double v = re.as_double(0.7);
-                if (v == 0.0) effort_str = "0";
-                else {
+                if (v == 0.0) {
+                    out = "0";
+                } else {
                     char buf[32];
                     std::snprintf(buf, sizeof(buf), "%.2g", v);
-                    effort_str = buf;
+                    out = buf;
                 }
+                return true;
             }
+            return false;
+        };
+
+        std::string effort_str = "0.7";
+        bool effort_set = false;
+        if (req.contains("reasoning_effort")) {
+            effort_set = parse_reasoning_effort(req["reasoning_effort"], effort_str);
         }
         if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
             const auto& ctk = req["chat_template_kwargs"];
+            if (!effort_set && ctk.contains("reasoning_effort")) {
+                parse_reasoning_effort(ctk["reasoning_effort"], effort_str);
+            }
             if (ctk.contains("enable_thinking") && !ctk["enable_thinking"].as_bool(true)) {
                 effort_str = "0";
             }
