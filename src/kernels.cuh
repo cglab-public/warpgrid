@@ -27,9 +27,9 @@ void launch_add_bf16(
     int N, cudaStream_t stream);
 
 void launch_split_qrgs(
-    const __nv_bfloat16* qrgs, // [T, q_dim + r_dim + q_dim + n_heads]
+    const __nv_bfloat16* qrgs,
     __nv_bfloat16* Q, __nv_bfloat16* R, __nv_bfloat16* gate, __nv_bfloat16* sinks,
-    int T, int q_dim, int r_dim, int n_heads, cudaStream_t stream);
+    int T, int q_dim, int r_dim, int n_heads, cudaStream_t stream, int row_stride = 0);
 
 void launch_split_kv(
     const __nv_bfloat16* kv, // [T, 2 * kv_dim]
@@ -109,6 +109,40 @@ void launch_ctrl_blend_rmsnorm(
     const __nv_bfloat16* norm_w,
     __nv_bfloat16* out,
     int T, int D, float eps, cudaStream_t stream);
+
+void launch_ctrl_pair_rms_down_tc(
+    const float* dest,
+    const float* message,
+    const __nv_bfloat16* W_down,
+    __nv_bfloat16* ctrl_h,
+    int T, int D, int rank, float eps, cudaStream_t stream);
+
+void launch_ctrl_up_blend_rmsnorm_tc(
+    const __nv_bfloat16* ctrl_h,
+    const __nv_bfloat16* gain_w,
+    const __nv_bfloat16* forget_w,
+    const float* dest,
+    const float* message,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* out,
+    int T, int D, int rank, float eps, cudaStream_t stream);
+
+void launch_ctrl_pair_rms_down_tc_bf16(
+    const __nv_bfloat16* dest,
+    const __nv_bfloat16* message,
+    const __nv_bfloat16* W_down,
+    __nv_bfloat16* ctrl_h,
+    int T, int D, int rank, float eps, cudaStream_t stream);
+
+void launch_ctrl_up_blend_rmsnorm_tc_bf16(
+    const __nv_bfloat16* ctrl_h,
+    const __nv_bfloat16* gain_w,
+    const __nv_bfloat16* forget_w,
+    const __nv_bfloat16* dest,
+    const __nv_bfloat16* message,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* out,
+    int T, int D, int rank, float eps, cudaStream_t stream);
 
 // Static causal depthwise short conv (k=4), updates state[3, C] in-place.
 // If snap != nullptr, also saves post-step state [T, 3, C] for speculative rollback.
@@ -316,6 +350,11 @@ void launch_swiglu_softcap_quant_nvfp4(
 
 void launch_gather_quant_mxfp8(
     const __nv_bfloat16* x, const int32_t* idx,
+    uint8_t* out_fp8, uint8_t* out_scale_swiz,
+    int M, int M_pad, int K, cudaStream_t stream);
+
+void launch_quantize_bf16_to_mxfp8(
+    const __nv_bfloat16* x,
     uint8_t* out_fp8, uint8_t* out_scale_swiz,
     int M, int M_pad, int K, cudaStream_t stream);
 
