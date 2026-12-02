@@ -57,6 +57,53 @@ clean:
 	rm -f $(TARGET) src/main.o src/metal/model_metal.o src/metal/kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_metal_kernels
 
 else
+HAS_NVCC := $(shell command -v nvcc >/dev/null 2>&1 || test -x /usr/local/cuda/bin/nvcc && echo 1 || echo 0)
+HAS_HIPCC := $(shell command -v hipcc >/dev/null 2>&1 && echo 1 || echo 0)
+USE_ROCM := $(if $(filter 1,$(ROCM)),1,$(if $(and $(filter 0,$(HAS_NVCC)),$(filter 1,$(HAS_HIPCC))),1,0))
+
+ifeq ($(USE_ROCM),1)
+HIPCC ?= hipcc
+ROCM_ARCH ?= $(shell rocminfo 2>/dev/null | awk '/Name:[[:space:]]+gfx/{print $$2; exit}')
+ifeq ($(ROCM_ARCH),)
+ROCM_ARCH := gfx950
+endif
+CXXFLAGS := -O3 -std=c++20 -DWARPGRID_ROCM -Wall -Wno-unused-function -pthread
+HIPFLAGS := $(CXXFLAGS) --offload-arch=$(ROCM_ARCH)
+LDFLAGS := -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl
+
+ROCM_HDRS := src/rocm/model_rocm.hpp src/rocm/kernels_rocm.hpp src/rocm/dspark_rocm.hpp
+ROCM_OBJS := src/main_rocm.o src/rocm/model_rocm.o src/rocm/kernels_rocm.o src/rocm/dspark_rocm.o
+
+all: $(TARGET)
+
+src/main_rocm.o: src/main.cpp $(COMMON_HDRS) $(ROCM_HDRS)
+	$(HIPCC) $(CXXFLAGS) -c src/main.cpp -o src/main_rocm.o
+
+src/rocm/model_rocm.o: src/rocm/model_rocm.hip $(COMMON_HDRS) $(ROCM_HDRS)
+	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/model_rocm.hip -o src/rocm/model_rocm.o
+
+src/rocm/kernels_rocm.o: src/rocm/kernels_rocm.hip src/rocm/kernels_rocm.hpp src/sampling.hpp
+	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/kernels_rocm.hip -o src/rocm/kernels_rocm.o
+
+src/rocm/dspark_rocm.o: src/rocm/dspark_rocm.hip $(COMMON_HDRS) $(ROCM_HDRS)
+	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/dspark_rocm.hip -o src/rocm/dspark_rocm.o
+
+$(TARGET): $(ROCM_OBJS)
+	$(HIPCC) $(HIPFLAGS) $(ROCM_OBJS) -o $(TARGET) $(LDFLAGS)
+
+tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp src/vision_preprocess.hpp
+	g++ -O3 -std=c++20 -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
+
+tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/rocm/kernels_rocm.o src/rocm/kernels_rocm.hpp src/sampling.hpp
+	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_kernels.hip -x none src/rocm/kernels_rocm.o -o tests/test_rocm_kernels $(LDFLAGS)
+
+test: tests/test_host tests/test_rocm_kernels
+	./tests/test_host
+	./tests/test_rocm_kernels
+
+clean:
+	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_rocm_kernels
+else
 NVCC ?= /usr/local/cuda/bin/nvcc
 ARCH ?= sm_121a
 ARCH_NUM := $(patsubst sm_%,%,$(ARCH))
@@ -83,6 +130,7 @@ test: tests/test_host tests/test_dflash2_cuda
 
 clean:
 	rm -f $(TARGET) tests/test_host tests/test_dflash2_cuda
+endif
 endif
 
 .PHONY: all test clean

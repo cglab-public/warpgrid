@@ -1,0 +1,362 @@
+#include "dspark_rocm.hpp"
+#include "kernels_rocm.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <stdexcept>
+
+#define CHECK_HIP_DF(x) do { \
+    hipError_t _e = (x); \
+    if (_e != hipSuccess) { \
+        throw std::runtime_error(std::string("HIP error: ") + hipGetErrorString(_e)); \
+    } \
+} while (0)
+
+#define CHECK_HIPBLAS_DF(x) do { \
+    hipblasStatus_t _s = (x); \
+    if (_s != HIPBLAS_STATUS_SUCCESS) { \
+        throw std::runtime_error("hipBLAS error: " + std::to_string((int)_s)); \
+    } \
+} while (0)
+
+namespace ink {
+
+DSparkDrafterRocm::~DSparkDrafterRocm() {
+    for (void* p : allocs) {
+        if (p) (void)hipFree(p);
+    }
+}
+
+void* DSparkDrafterRocm::alloc_gpu(size_t bytes) {
+    void* p = nullptr;
+    CHECK_HIP_DF(hipMalloc(&p, bytes));
+    allocs.push_back(p);
+    return p;
+}
+
+void DSparkDrafterRocm::linear_bf16(
+    const __hip_bfloat16* X, const __hip_bfloat16* W, __hip_bfloat16* Y, int M, int N, int K)
+{
+    float alpha = 1.0f, beta = 0.0f;
+    CHECK_HIPBLAS_DF(hipblasGemmEx(
+        hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+        N, M, K, &alpha,
+        W, HIP_R_16BF, K,
+        X, HIP_R_16BF, K,
+        &beta,
+        Y, HIP_R_16BF, N,
+        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+}
+
+void DSparkDrafterRocm::linear_bf16_to_fp32(
+    const __hip_bfloat16* X, const __hip_bfloat16* W, float* Y, int M, int N, int K)
+{
+    float alpha = 1.0f, beta = 0.0f;
+    CHECK_HIPBLAS_DF(hipblasGemmEx(
+        hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+        N, M, K, &alpha,
+        W, HIP_R_16BF, K,
+        X, HIP_R_16BF, K,
+        &beta,
+        Y, HIP_R_32F, N,
+        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+}
+
+void DSparkDrafterRocm::load_dflash2(
+    const std::string& df2_dir,
+    const __hip_bfloat16* embed_w,
+    const __hip_bfloat16* embed_norm_w,
+    const __hip_bfloat16* unembed_w,
+    hipblasHandle_t shared_hipblas,
+    hipStream_t shared_stream,
+    int max_ctx_chunk,
+    const std::string& draft_vocab_file,
+    int n_dspark_slots)
+{
+    auto t0 = std::chrono::steady_clock::now();
+    target_embed_w = embed_w;
+    target_embed_norm_w = embed_norm_w;
+    target_unembed_w = unembed_w;
+    hipblas = shared_hipblas;
+    stream = shared_stream;
+    max_dspark_slots = std::max(1, n_dspark_slots);
+
+    st.open(df2_dir + "/model.safetensors");
+    std::vector<uint8_t> scratch;
+
+    df2_fc = (__hip_bfloat16*)st.load_to_gpu("fc.weight", scratch);
+    df2_hidden_norm = (__hip_bfloat16*)st.load_to_gpu("hidden_norm.weight", scratch);
+    df2_final_norm = (__hip_bfloat16*)st.load_to_gpu("norm.weight", scratch);
+    df2_sel_hproj = (__hip_bfloat16*)st.load_to_gpu("candidate_selector.hidden_projection.weight", scratch);
+    df2_sel_pred_cb = (__hip_bfloat16*)st.load_to_gpu("candidate_selector.predecessor_codebook", scratch);
+    df2_sel_succ_cb = (__hip_bfloat16*)st.load_to_gpu("candidate_selector.successor_codebook", scratch);
+
+    int q_dim = df2_heads * df2_head_dim;
+    int kv_dim = df2_kv_heads * df2_head_dim;
+    df2_layers.resize(df2_num_layers);
+    for (int i = 0; i < df2_num_layers; ++i) {
+        auto& lw = df2_layers[i];
+        std::string p = "layers." + std::to_string(i) + ".";
+        lw.input_ln = (__hip_bfloat16*)st.load_to_gpu(p + "input_layernorm.weight", scratch);
+        lw.post_ln = (__hip_bfloat16*)st.load_to_gpu(p + "post_attention_layernorm.weight", scratch);
+        lw.q_norm = (__hip_bfloat16*)st.load_to_gpu(p + "self_attn.q_norm.weight", scratch);
+        lw.k_norm = (__hip_bfloat16*)st.load_to_gpu(p + "self_attn.k_norm.weight", scratch);
+        lw.attn_conv_base = (__hip_bfloat16*)st.load_to_gpu(p + "attention_conv.base_kernel", scratch);
+        lw.attn_conv_proj = (__hip_bfloat16*)st.load_to_gpu(p + "attention_conv.kernel_projection.weight", scratch);
+        lw.mlp_conv_base = (__hip_bfloat16*)st.load_to_gpu(p + "mlp_conv.base_kernel", scratch);
+        lw.mlp_conv_proj = (__hip_bfloat16*)st.load_to_gpu(p + "mlp_conv.kernel_projection.weight", scratch);
+        lw.q_proj = (__hip_bfloat16*)st.load_to_gpu(p + "self_attn.q_proj.weight", scratch);
+        lw.k_proj = (__hip_bfloat16*)st.load_to_gpu(p + "self_attn.k_proj.weight", scratch);
+        lw.v_proj = (__hip_bfloat16*)st.load_to_gpu(p + "self_attn.v_proj.weight", scratch);
+        lw.o_proj = (__hip_bfloat16*)st.load_to_gpu(p + "self_attn.o_proj.weight", scratch);
+        lw.gate_proj = (__hip_bfloat16*)st.load_to_gpu(p + "mlp.gate_proj.weight", scratch);
+        lw.up_proj = (__hip_bfloat16*)st.load_to_gpu(p + "mlp.up_proj.weight", scratch);
+        lw.down_proj = (__hip_bfloat16*)st.load_to_gpu(p + "mlp.down_proj.weight", scratch);
+    }
+
+    if (!draft_vocab_file.empty()) {
+        std::ifstream vf(draft_vocab_file, std::ios::binary | std::ios::ate);
+        if (!vf) throw std::runtime_error("Cannot open draft vocab file: " + draft_vocab_file);
+        size_t nbytes = (size_t)vf.tellg();
+        vf.seekg(0);
+        draft_vocab_size = (int)(nbytes / sizeof(int32_t));
+        std::vector<int32_t> h_map(draft_vocab_size);
+        vf.read(reinterpret_cast<char*>(h_map.data()), (std::streamsize)nbytes);
+        d_draft_to_target = (int32_t*)alloc_gpu(nbytes);
+        CHECK_HIP_DF(hipMemcpy(d_draft_to_target, h_map.data(), nbytes, hipMemcpyHostToDevice));
+        d_pruned_unembed = (__hip_bfloat16*)alloc_gpu((size_t)draft_vocab_size * hidden_size * sizeof(__hip_bfloat16));
+        launch_gather_bf16(target_unembed_w, d_draft_to_target, d_pruned_unembed, draft_vocab_size, hidden_size, stream);
+    } else {
+        draft_vocab_size = vocab_size;
+        d_pruned_unembed = const_cast<__hip_bfloat16*>(target_unembed_w);
+        d_draft_to_target = nullptr;
+    }
+
+    df2_kv_cap = df2_window + df2_block + 16;
+    for (int i = 0; i < df2_num_layers; ++i) {
+        size_t sz = (size_t)max_dspark_slots * df2_kv_cap * kv_dim * sizeof(__hip_bfloat16);
+        df2_k_cache[i] = (__hip_bfloat16*)alloc_gpu(sz);
+        df2_v_cache[i] = (__hip_bfloat16*)alloc_gpu(sz);
+        CHECK_HIP_DF(hipMemsetAsync(df2_k_cache[i], 0, sz, stream));
+        CHECK_HIP_DF(hipMemsetAsync(df2_v_cache[i], 0, sz, stream));
+    }
+
+    df2_ctx_cap = std::max(max_ctx_chunk, df2_window);
+    df2_ctx_cat = (__hip_bfloat16*)alloc_gpu((size_t)df2_ctx_cap * 4 * hidden_size * sizeof(__hip_bfloat16));
+    df2_ctx_fc = (__hip_bfloat16*)alloc_gpu((size_t)df2_ctx_cap * hidden_size * sizeof(__hip_bfloat16));
+    df2_ctx_norm = (__hip_bfloat16*)alloc_gpu((size_t)df2_ctx_cap * hidden_size * sizeof(__hip_bfloat16));
+    df2_ctx_k = (__hip_bfloat16*)alloc_gpu((size_t)df2_ctx_cap * kv_dim * sizeof(__hip_bfloat16));
+    df2_ctx_v = (__hip_bfloat16*)alloc_gpu((size_t)df2_ctx_cap * kv_dim * sizeof(__hip_bfloat16));
+
+    int dyn_dim = 4 * (hidden_size / df2_group_size);
+    df2_res = (__hip_bfloat16*)alloc_gpu((size_t)df2_block * hidden_size * sizeof(__hip_bfloat16));
+    df2_x = (__hip_bfloat16*)alloc_gpu((size_t)df2_block * hidden_size * sizeof(__hip_bfloat16));
+    df2_xc = (__hip_bfloat16*)alloc_gpu((size_t)df2_block * hidden_size * sizeof(__hip_bfloat16));
+    df2_dyn = (__hip_bfloat16*)alloc_gpu((size_t)df2_block * dyn_dim * sizeof(__hip_bfloat16));
+    df2_q = (__hip_bfloat16*)alloc_gpu((size_t)df2_block * q_dim * sizeof(__hip_bfloat16));
+    df2_k = (__hip_bfloat16*)alloc_gpu((size_t)df2_block * kv_dim * sizeof(__hip_bfloat16));
+    df2_v = (__hip_bfloat16*)alloc_gpu((size_t)df2_block * kv_dim * sizeof(__hip_bfloat16));
+    df2_attn_out = (__hip_bfloat16*)alloc_gpu((size_t)df2_block * q_dim * sizeof(__hip_bfloat16));
+    df2_proj_out = (__hip_bfloat16*)alloc_gpu((size_t)df2_block * hidden_size * sizeof(__hip_bfloat16));
+    df2_mlp_g = (__hip_bfloat16*)alloc_gpu((size_t)df2_block * df2_inter * sizeof(__hip_bfloat16));
+    df2_mlp_u = (__hip_bfloat16*)alloc_gpu((size_t)df2_block * df2_inter * sizeof(__hip_bfloat16));
+    df2_h_sel = (__hip_bfloat16*)alloc_gpu((size_t)df2_block * df2_sel_rank * sizeof(__hip_bfloat16));
+    df2_logits = (float*)alloc_gpu((size_t)df2_block * draft_vocab_size * sizeof(float));
+    df2_top_v = (float*)alloc_gpu((size_t)df2_block * 16 * sizeof(float));
+    df2_top_i = (int32_t*)alloc_gpu((size_t)df2_block * 16 * sizeof(int32_t));
+    d_blk_toks = (int32_t*)alloc_gpu((size_t)df2_block * sizeof(int32_t));
+    d_draft_tok = (int32_t*)alloc_gpu((size_t)df2_block * sizeof(int32_t));
+    d_anchor_tok = (int32_t*)alloc_gpu(sizeof(int32_t));
+    d_df2_sel_params = (DFlash2SelectParams*)alloc_gpu(sizeof(DFlash2SelectParams));
+    d_df2_q_out = (DraftTokenDist*)alloc_gpu((size_t)df2_block * sizeof(DraftTokenDist));
+
+    CHECK_HIP_DF(hipStreamSynchronize(stream));
+    loaded = true;
+    df2_mode = true;
+    double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr, "[warpgrid-rocm] Loaded DFlash 2 drafter (%d layers, vocab=%d, slots=%d) in %.2f s\n",
+            df2_num_layers, draft_vocab_size, max_dspark_slots, s);
+}
+
+void DSparkDrafterRocm::alloc_df2_snapshots(int num_snaps) {
+    if (!loaded || num_snaps <= 0) return;
+    df2_num_snapshots = num_snaps;
+    int kv_dim = df2_kv_heads * df2_head_dim;
+    size_t sz = (size_t)num_snaps * df2_kv_cap * kv_dim * sizeof(__hip_bfloat16);
+    for (int i = 0; i < df2_num_layers; ++i) {
+        df2_k_snap[i] = (__hip_bfloat16*)alloc_gpu(sz);
+        df2_v_snap[i] = (__hip_bfloat16*)alloc_gpu(sz);
+    }
+}
+
+void DSparkDrafterRocm::save_df2_snapshot(int slot_id, int snap_id, hipStream_t s) {
+    if (!loaded || snap_id < 0 || snap_id >= df2_num_snapshots || slot_id < 0 || slot_id >= max_dspark_slots) return;
+    int kv_dim = df2_kv_heads * df2_head_dim;
+    size_t slot_bytes = (size_t)df2_kv_cap * kv_dim * sizeof(__hip_bfloat16);
+    for (int i = 0; i < df2_num_layers; ++i) {
+        CHECK_HIP_DF(hipMemcpyAsync(
+            df2_k_snap[i] + (size_t)snap_id * df2_kv_cap * kv_dim,
+            df2_k_cache[i] + (size_t)slot_id * df2_kv_cap * kv_dim,
+            slot_bytes, hipMemcpyDeviceToDevice, s));
+        CHECK_HIP_DF(hipMemcpyAsync(
+            df2_v_snap[i] + (size_t)snap_id * df2_kv_cap * kv_dim,
+            df2_v_cache[i] + (size_t)slot_id * df2_kv_cap * kv_dim,
+            slot_bytes, hipMemcpyDeviceToDevice, s));
+    }
+}
+
+void DSparkDrafterRocm::restore_df2_snapshot(int slot_id, int snap_id, hipStream_t s) {
+    if (!loaded || snap_id < 0 || snap_id >= df2_num_snapshots || slot_id < 0 || slot_id >= max_dspark_slots) return;
+    int kv_dim = df2_kv_heads * df2_head_dim;
+    size_t slot_bytes = (size_t)df2_kv_cap * kv_dim * sizeof(__hip_bfloat16);
+    for (int i = 0; i < df2_num_layers; ++i) {
+        CHECK_HIP_DF(hipMemcpyAsync(
+            df2_k_cache[i] + (size_t)slot_id * df2_kv_cap * kv_dim,
+            df2_k_snap[i] + (size_t)snap_id * df2_kv_cap * kv_dim,
+            slot_bytes, hipMemcpyDeviceToDevice, s));
+        CHECK_HIP_DF(hipMemcpyAsync(
+            df2_v_cache[i] + (size_t)slot_id * df2_kv_cap * kv_dim,
+            df2_v_snap[i] + (size_t)snap_id * df2_kv_cap * kv_dim,
+            slot_bytes, hipMemcpyDeviceToDevice, s));
+    }
+}
+
+void DSparkDrafterRocm::store_context_kv(
+    const __hip_bfloat16* aux_states, int aux_stride,
+    int T, int start_pos, int slot_id)
+{
+    if (!loaded || T <= 0 || slot_id < 0 || slot_id >= max_dspark_slots) return;
+    int D = hidden_size;
+    int kv_dim = df2_kv_heads * df2_head_dim;
+    int offset = 0;
+    while (offset < T) {
+        int chunk = std::min(T - offset, df2_ctx_cap);
+        launch_dflash2_concat_taps(aux_states + (int64_t)offset * D, aux_stride, df2_ctx_cat, chunk, D, stream);
+        linear_bf16(df2_ctx_cat, df2_fc, df2_ctx_fc, chunk, D, 4 * D);
+        launch_rmsnorm(df2_ctx_fc, df2_hidden_norm, df2_ctx_norm, chunk, D, df2_eps, stream);
+        int64_t slot_off = (int64_t)slot_id * df2_kv_cap * kv_dim;
+        for (int i = 0; i < df2_num_layers; ++i) {
+            const auto& lw = df2_layers[i];
+            linear_bf16(df2_ctx_norm, lw.k_proj, df2_ctx_k, chunk, kv_dim, D);
+            linear_bf16(df2_ctx_norm, lw.v_proj, df2_ctx_v, chunk, kv_dim, D);
+            launch_dflash2_qk_norm_rope(
+                nullptr, df2_ctx_k, nullptr, lw.k_norm,
+                start_pos + offset, chunk, df2_heads, df2_kv_heads, df2_head_dim,
+                df2_rope_theta, df2_eps, stream);
+            launch_dflash2_write_ctx_kv(
+                df2_ctx_k, df2_ctx_v,
+                df2_k_cache[i] + slot_off, df2_v_cache[i] + slot_off,
+                start_pos + offset, chunk, df2_kv_cap, df2_kv_heads, df2_head_dim, stream);
+        }
+        offset += chunk;
+    }
+}
+
+void DSparkDrafterRocm::draft_tokens(
+    int32_t anchor_tok, int anchor_pos, int num_draft,
+    int32_t* h_out_drafts, int slot_id,
+    const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q)
+{
+    int nd = std::max(1, std::min(df2_block - 1, num_draft));
+    int B = nd + 1;
+    int D = hidden_size;
+    int q_dim = df2_heads * df2_head_dim;
+    int kv_dim = df2_kv_heads * df2_head_dim;
+    int dyn_dim = 4 * (D / df2_group_size);
+
+    int32_t h_blk[8];
+    h_blk[0] = anchor_tok;
+    for (int j = 1; j < B; ++j) h_blk[j] = df2_mask_id;
+    CHECK_HIP_DF(hipMemcpyAsync(d_blk_toks, h_blk, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+    CHECK_HIP_DF(hipMemcpyAsync(d_anchor_tok, &anchor_tok, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+
+    DFlash2SelectParams sp{};
+    if (sel_params) {
+        sp = *sel_params;
+    } else {
+        sp.inv_temp = 0.0f;
+        sp.top_p = 1.0f;
+        sp.top_k = 0;
+        sp.softcap = softcap;
+    }
+    CHECK_HIP_DF(hipMemcpyAsync(d_df2_sel_params, &sp, sizeof(sp), hipMemcpyHostToDevice, stream));
+
+    launch_embed_norm(d_blk_toks, target_embed_w, target_embed_norm_w, df2_res, B, D, df2_eps, stream);
+
+    for (int i = 0; i < df2_num_layers; ++i) {
+        const auto& lw = df2_layers[i];
+        int64_t slot_off = (int64_t)slot_id * df2_kv_cap * kv_dim;
+
+        launch_rmsnorm(df2_res, lw.input_ln, df2_x, B, D, df2_eps, stream);
+        linear_bf16(df2_x, lw.attn_conv_proj, df2_dyn, B, dyn_dim, D);
+        launch_dflash2_grouped_dyn_conv(df2_x, lw.attn_conv_base, df2_dyn, df2_xc, B, D, df2_group_size, 0, stream);
+
+        linear_bf16(df2_xc, lw.q_proj, df2_q, B, q_dim, D);
+        linear_bf16(df2_xc, lw.k_proj, df2_k, B, kv_dim, D);
+        linear_bf16(df2_xc, lw.v_proj, df2_v, B, kv_dim, D);
+
+        launch_dflash2_qk_norm_rope(
+            df2_q, df2_k, lw.q_norm, lw.k_norm,
+            anchor_pos, B, df2_heads, df2_kv_heads, df2_head_dim,
+            df2_rope_theta, df2_eps, stream);
+
+        launch_dflash2_block_attn(
+            df2_q, df2_k, df2_v,
+            df2_k_cache[i] + slot_off, df2_v_cache[i] + slot_off,
+            df2_attn_out, anchor_pos, B, df2_kv_cap, df2_window,
+            df2_heads, df2_kv_heads, df2_head_dim, stream);
+
+        linear_bf16(df2_attn_out, lw.o_proj, df2_proj_out, B, D, q_dim);
+        launch_dflash2_grouped_dyn_conv(df2_proj_out, lw.attn_conv_base + 2 * D, df2_dyn, df2_xc, B, D, df2_group_size, 1, stream);
+        launch_add_bf16(df2_res, df2_xc, df2_res, B * D, stream);
+
+        launch_rmsnorm(df2_res, lw.post_ln, df2_x, B, D, df2_eps, stream);
+        linear_bf16(df2_x, lw.mlp_conv_proj, df2_dyn, B, dyn_dim, D);
+        launch_dflash2_grouped_dyn_conv(df2_x, lw.mlp_conv_base, df2_dyn, df2_xc, B, D, df2_group_size, 0, stream);
+
+        linear_bf16(df2_xc, lw.gate_proj, df2_mlp_g, B, df2_inter, D);
+        linear_bf16(df2_xc, lw.up_proj, df2_mlp_u, B, df2_inter, D);
+        launch_dflash2_silu_mul(df2_mlp_g, df2_mlp_u, df2_mlp_g, B * df2_inter, stream);
+        linear_bf16(df2_mlp_g, lw.down_proj, df2_proj_out, B, D, df2_inter);
+
+        launch_dflash2_grouped_dyn_conv(df2_proj_out, lw.mlp_conv_base + 2 * D, df2_dyn, df2_xc, B, D, df2_group_size, 1, stream);
+        launch_add_bf16(df2_res, df2_xc, df2_res, B * D, stream);
+    }
+
+    launch_rmsnorm(df2_res + D, df2_final_norm, df2_x, nd, D, df2_eps, stream);
+    linear_bf16_to_fp32(df2_x, d_pruned_unembed, df2_logits, nd, draft_vocab_size, D);
+    linear_bf16(df2_x, df2_sel_hproj, df2_h_sel, nd, df2_sel_rank, D);
+    launch_dflash2_topk16(df2_logits, df2_top_v, df2_top_i, d_draft_to_target, nd, draft_vocab_size, stream);
+    launch_dflash2_select_path(
+        d_anchor_tok, df2_top_v, df2_top_i, df2_h_sel,
+        df2_sel_pred_cb, df2_sel_succ_cb, d_draft_tok, nd, df2_sel_rank,
+        stream, d_df2_sel_params, d_df2_q_out);
+
+    CHECK_HIP_DF(hipMemcpyAsync(h_out_drafts, d_draft_tok, (size_t)nd * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+    if (h_out_q) {
+        CHECK_HIP_DF(hipMemcpyAsync(h_out_q, d_df2_q_out, (size_t)nd * sizeof(DraftTokenDist), hipMemcpyDeviceToHost, stream));
+    }
+    last_df2_q_stride = nd;
+    CHECK_HIP_DF(hipStreamSynchronize(stream));
+}
+
+void DSparkDrafterRocm::draft_tokens_batch(
+    const int32_t* h_anchor_toks, const int32_t* h_anchor_pos,
+    const int32_t* h_slot_ids, int B_seq, int num_draft,
+    int32_t* h_out_drafts,
+    const DFlash2SelectParams* h_sel_params,
+    DraftTokenDist* h_out_q)
+{
+    int nd = std::max(1, std::min(df2_block - 1, num_draft));
+    for (int b = 0; b < B_seq; ++b) {
+        draft_tokens(
+            h_anchor_toks[b], h_anchor_pos[b], nd,
+            h_out_drafts + (size_t)b * nd,
+            h_slot_ids[b],
+            h_sel_params ? &h_sel_params[b] : nullptr,
+            h_out_q ? (h_out_q + (size_t)b * nd) : nullptr);
+    }
+}
+
+}

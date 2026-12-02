@@ -1,6 +1,8 @@
 #pragma once
 #ifdef WARPGRID_METAL
 #include "metal/model_metal.hpp"
+#elif defined(WARPGRID_ROCM)
+#include "rocm/model_rocm.hpp"
 #else
 #include "config.hpp"
 #include "dspark.hpp"
