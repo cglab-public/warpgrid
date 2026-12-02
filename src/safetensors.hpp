@@ -1,6 +1,8 @@
 #pragma once
 #include "json.hpp"
-#ifndef WARPGRID_METAL
+#if defined(WARPGRID_ROCM)
+#include <hip/hip_runtime.h>
+#elif !defined(WARPGRID_METAL)
 #include <cuda_runtime.h>
 #endif
 #include <fcntl.h>
@@ -32,7 +34,9 @@ class SafetensorsFile {
 public:
     SafetensorsFile() = default;
     ~SafetensorsFile() {
-#ifndef WARPGRID_METAL
+#if defined(WARPGRID_ROCM)
+        for (void* p : gpu_allocs_) (void)hipFree(p);
+#elif !defined(WARPGRID_METAL)
         for (void* p : gpu_allocs_) cudaFree(p);
 #endif
         if (fd_ >= 0) close(fd_);
@@ -74,7 +78,33 @@ public:
         return it->second;
     }
 
-#ifndef WARPGRID_METAL
+#if defined(WARPGRID_ROCM)
+    void* load_to_gpu(const std::string& name, std::vector<uint8_t>& host_scratch) {
+        auto it = gpu_ptrs_.find(name);
+        if (it != gpu_ptrs_.end()) return it->second;
+        const auto& m = info(name);
+        void* d_ptr = nullptr;
+        hipError_t err = hipMalloc(&d_ptr, m.nbytes);
+        if (err != hipSuccess) {
+            throw std::runtime_error("hipMalloc failed for " + name + ": " + hipGetErrorString(err));
+        }
+        gpu_allocs_.push_back(d_ptr);
+        gpu_ptrs_[name] = d_ptr;
+
+        if (host_scratch.size() < m.nbytes) host_scratch.resize(m.nbytes);
+        size_t got = 0;
+        while (got < m.nbytes) {
+            ssize_t r = ::pread(fd_, host_scratch.data() + got, m.nbytes - got, (off_t)(data_base_ + m.offset + got));
+            if (r <= 0) throw std::runtime_error("pread failed for " + name);
+            got += (size_t)r;
+        }
+        err = hipMemcpy(d_ptr, host_scratch.data(), m.nbytes, hipMemcpyHostToDevice);
+        if (err != hipSuccess) {
+            throw std::runtime_error("hipMemcpy failed for " + name + ": " + hipGetErrorString(err));
+        }
+        return d_ptr;
+    }
+#elif !defined(WARPGRID_METAL)
     void* load_to_gpu(const std::string& name, std::vector<uint8_t>& host_scratch) {
         auto it = gpu_ptrs_.find(name);
         if (it != gpu_ptrs_.end()) return it->second;

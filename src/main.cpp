@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
         model.tp_size = tp_size;
         model.tp_rank = tp_rank;
         model.tp_master = tp_master;
-#ifdef WARPGRID_METAL
+#if defined(WARPGRID_METAL) || defined(WARPGRID_ROCM)
         if (tp_size > 1) {
             throw std::runtime_error("--tp-size > 1 is only supported on the CUDA backend");
         }
