@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
     bool draft_nvfp4 = false;
     bool dense_nvfp4 = false;
     bool moe_nvfp4 = false;
-    bool local_kv_fp8 = false;
+    bool local_kv_fp8 = true;
     double kv_budget_gb = 0.0;
     int bench_tokens = 128;
     int bench_prefill = 0;
@@ -98,6 +98,7 @@ int main(int argc, char** argv) {
         else if (a == "--dense-nvfp4") dense_nvfp4 = true;
         else if (a == "--moe-nvfp4") moe_nvfp4 = true;
         else if (a == "--local-kv-fp8") local_kv_fp8 = true;
+        else if (a == "--no-local-kv-fp8") local_kv_fp8 = false;
         else if (a == "--fast-fp8") {
             head_nvfp4 = true;
             draft_nvfp4 = true;

@@ -2085,8 +2085,8 @@ __global__ void __launch_bounds__(128, 4) ctrl_pair_rms_down_tc_bf16_small_t_ker
 
     __shared__ __nv_bfloat16 sm_d[16][72];
     __shared__ __nv_bfloat16 sm_m[16][72];
-    __shared__ __nv_bfloat16 sm_w0[16][72];
-    __shared__ __nv_bfloat16 sm_w1[16][72];
+    __shared__ __nv_bfloat16 sm_w0[2][16][72];
+    __shared__ __nv_bfloat16 sm_w1[2][16][72];
     __shared__ float sm_rd[16];
     __shared__ float sm_rm[16];
     __shared__ float sm_red_d[4][16][16];
@@ -2106,7 +2106,30 @@ __global__ void __launch_bounds__(128, 4) ctrl_pair_rms_down_tc_bf16_small_t_ker
     int w_row = w_local >> 2;
     int w_c4 = w_local & 3;
 
-    for (int k = 0; k < D; k += 64) {
+    auto issue_w = [&](int st, int k_col) {
+        #pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            int col_off = (w_c4 * 2 + q) * 8;
+            if (k_col + col_off < D) {
+                const __nv_bfloat16* wsrc = W_down + (int64_t)(n_base + w_row) * (2 * D) + (w_which ? D : 0) + k_col + col_off;
+                if (w_which == 0) cp_async_cg_16(&sm_w0[st][w_row][col_off], wsrc);
+                else              cp_async_cg_16(&sm_w1[st][w_row][col_off], wsrc);
+            } else {
+                if (w_which == 0) *reinterpret_cast<uint4*>(&sm_w0[st][w_row][col_off]) = make_uint4(0, 0, 0, 0);
+                else              *reinterpret_cast<uint4*>(&sm_w1[st][w_row][col_off]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        cp_async_commit();
+    };
+
+    int num_k = D >> 6;
+    if (num_k > 0) issue_w(0, 0);
+
+    for (int kt = 0; kt < num_k; ++kt) {
+        int cur_st = kt & 1;
+        int k = kt << 6;
+        if (kt + 1 < num_k) issue_w(cur_st ^ 1, k + 64);
+
         int t_l = t_base + r_load;
         const __nv_bfloat16* src = is_msg ? message : dest;
         #pragma unroll
@@ -2126,20 +2149,8 @@ __global__ void __launch_bounds__(128, 4) ctrl_pair_rms_down_tc_bf16_small_t_ker
             else        *reinterpret_cast<uint4*>(&sm_d[r_load][col_off]) = v;
         }
 
-        #pragma unroll
-        for (int q = 0; q < 2; ++q) {
-            int col_off = (w_c4 * 2 + q) * 8;
-            if (k + col_off < D) {
-                const __nv_bfloat16* wsrc = W_down + (int64_t)(n_base + w_row) * (2 * D) + (w_which ? D : 0) + k + col_off;
-                if (w_which == 0) cp_async_cg_16(&sm_w0[w_row][col_off], wsrc);
-                else              cp_async_cg_16(&sm_w1[w_row][col_off], wsrc);
-            } else {
-                if (w_which == 0) *reinterpret_cast<uint4*>(&sm_w0[w_row][col_off]) = make_uint4(0, 0, 0, 0);
-                else              *reinterpret_cast<uint4*>(&sm_w1[w_row][col_off]) = make_uint4(0, 0, 0, 0);
-            }
-        }
-        cp_async_commit();
-        cp_async_wait<0>();
+        if (kt + 1 < num_k) cp_async_wait<1>();
+        else                cp_async_wait<0>();
         __syncthreads();
 
         int ks = wid * 16;
@@ -2152,8 +2163,8 @@ __global__ void __launch_bounds__(128, 4) ctrl_pair_rms_down_tc_bf16_small_t_ker
         int br = ((mat >> 1) << 3) + sub_r;
         int bc = ks + ((mat & 1) << 3);
         uint32_t bw0[4], bw1[4];
-        ldmatrix_x4(bw0[0], bw0[1], bw0[2], bw0[3], &sm_w0[br][bc]);
-        ldmatrix_x4(bw1[0], bw1[1], bw1[2], bw1[3], &sm_w1[br][bc]);
+        ldmatrix_x4(bw0[0], bw0[1], bw0[2], bw0[3], &sm_w0[cur_st][br][bc]);
+        ldmatrix_x4(bw1[0], bw1[1], bw1[2], bw1[3], &sm_w1[cur_st][br][bc]);
 
         mma_m16n8k16_bf16(acc_d[0], ad, &bw0[0], acc_d[0]);
         mma_m16n8k16_bf16(acc_d[1], ad, &bw0[2], acc_d[1]);
@@ -2474,11 +2485,24 @@ __global__ void __launch_bounds__(128, 4) ctrl_up_blend_tiled_tc_bf16_kernel(
 __global__ void rmsnorm_vec_inplace_kernel(
     __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
-    int T, int D, float eps)
+    int T, int D, float eps,
+    uint8_t* __restrict__ out_fp8 = nullptr,
+    uint8_t* __restrict__ out_scale_swiz = nullptr)
 {
     int t = blockIdx.x;
-    if (t >= T) return;
     int d8 = D >> 3;
+    int K_s = D >> 5;
+    if (t >= T) {
+        if (out_fp8) {
+            for (int i = threadIdx.x; i < d8; i += blockDim.x) {
+                int grp = i >> 2;
+                int sub = i & 3;
+                reinterpret_cast<uint2*>(out_fp8 + (int64_t)t * D + grp * 32)[sub] = make_uint2(0, 0);
+                if (sub == 0) out_scale_swiz[nvfp4_swizzle_idx(t, grp, K_s)] = 127u;
+            }
+        }
+        return;
+    }
     uint4* xr = reinterpret_cast<uint4*>(x + (int64_t)t * D);
     const uint4* wr = reinterpret_cast<const uint4*>(w);
     float sum_sq = 0.0f;
@@ -2501,15 +2525,35 @@ __global__ void rmsnorm_vec_inplace_kernel(
         uint4 wv = wr[i];
         const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
         const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        float y[8];
         uint4 ov;
         __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             float2 xf = __bfloat1622float2(xp[j]);
             float2 wf = __bfloat1622float2(wp[j]);
-            op[j] = __floats2bfloat162_rn(xf.x * rstd * wf.x, xf.y * rstd * wf.y);
+            y[2 * j + 0] = xf.x * rstd * wf.x;
+            y[2 * j + 1] = xf.y * rstd * wf.y;
+            op[j] = __floats2bfloat162_rn(y[2 * j + 0], y[2 * j + 1]);
         }
         xr[i] = ov;
+        if (out_fp8) {
+            float bmax = fmaxf(fmaxf(fmaxf(fabsf(y[0]), fabsf(y[1])), fmaxf(fabsf(y[2]), fabsf(y[3]))),
+                               fmaxf(fmaxf(fabsf(y[4]), fabsf(y[5])), fmaxf(fabsf(y[6]), fabsf(y[7]))));
+            bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffff, bmax, 1));
+            bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffff, bmax, 2));
+            uint8_t s_u8 = 127u;
+            float inv_s = 0.0f;
+            mxfp8_ue8m0_scale(bmax, s_u8, inv_s);
+            int grp = i >> 2;
+            int sub = i & 3;
+            if (sub == 0) out_scale_swiz[nvfp4_swizzle_idx(t, grp, K_s)] = s_u8;
+            uint32_t w0 = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(y[0] * inv_s, y[1] * inv_s), __NV_SATFINITE, __NV_E4M3)
+                        | ((uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(y[2] * inv_s, y[3] * inv_s), __NV_SATFINITE, __NV_E4M3) << 16);
+            uint32_t w1 = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(y[4] * inv_s, y[5] * inv_s), __NV_SATFINITE, __NV_E4M3)
+                        | ((uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(y[6] * inv_s, y[7] * inv_s), __NV_SATFINITE, __NV_E4M3) << 16);
+            reinterpret_cast<uint2*>(out_fp8 + (int64_t)t * D + grp * 32)[sub] = make_uint2(w0, w1);
+        }
     }
 }
 
@@ -2519,10 +2563,11 @@ void launch_ctrl_up_blend_rmsnorm_tc_bf16(
     __nv_bfloat16* out, int T, int D, int rank, float eps, cudaStream_t stream,
     uint8_t* out_fp8, uint8_t* out_scale_swiz)
 {
-    if (T <= 256 && rank == 64 && (D & 63) == 0 && out != nullptr && out_fp8 == nullptr) {
+    if (T <= 256 && rank == 64 && (D & 63) == 0 && out != nullptr) {
         ctrl_up_blend_tiled_tc_bf16_kernel<<<dim3(D / 64, (T + 15) / 16), 128, 0, stream>>>(
             ctrl_h, gain_w, forget_w, dest, message, out, T, D);
-        rmsnorm_vec_inplace_kernel<<<T, 256, 0, stream>>>(out, norm_w, T, D, eps);
+        int rows_grid = out_fp8 ? ((T + 15) & ~15) : T;
+        rmsnorm_vec_inplace_kernel<<<rows_grid, 256, 0, stream>>>(out, norm_w, T, D, eps, out_fp8, out_scale_swiz);
         return;
     }
     size_t smem_bytes = (size_t)16 * D * sizeof(__nv_bfloat16);
@@ -7584,7 +7629,7 @@ void launch_attention(
             return;
         }
         static const int env_global_splits = (getenv("WARPGRID_GLOBAL_SPLITS") != nullptr) ? atoi(getenv("WARPGRID_GLOBAL_SPLITS")) : 0;
-        int num_splits = (env_global_splits > 0) ? env_global_splits : ((n_kv_heads <= 4) ? 24 : 18);
+        int num_splits = (env_global_splits > 0) ? env_global_splits : 24;
         if (!d_pos) {
             int total_pages = (start_pos + T + 63) >> 6;
             num_splits = max(1, min(num_splits, total_pages));
@@ -14351,7 +14396,10 @@ __global__ void attn_batch_verify_local_bf16_tc_gqa3_split_kernel(
     const int32_t* __restrict__ slot_ids,
     const int32_t* __restrict__ positions,
     int B, int L, int num_splits, int cache_cap, int window_size,
-    int n_heads, int n_kv_heads, int rel_extent)
+    int n_heads, int n_kv_heads, int rel_extent,
+    const __nv_bfloat16* __restrict__ gate = nullptr,
+    const __nv_bfloat16* __restrict__ sinks = nullptr,
+    __nv_bfloat16* __restrict__ direct_out = nullptr)
 {
     constexpr int NWARPS = M_TILES * 2;
     constexpr int NTHREADS = NWARPS * 32;
@@ -14610,15 +14658,34 @@ __global__ void attn_batch_verify_local_bf16_tc_gqa3_split_kernel(
         int jj = r / 3;
         int gg = r - jj * 3;
         int hh = kv_h * 3 + gg;
-        float* dst = out_scratch + (((int64_t)jj * n_heads + hh) * num_splits + s) * 130;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            int d = lane + i * 32;
-            dst[d] = sm.merge.o[w0][ri][d] * sa + sm.merge.o[w1][ri][d] * sb;
-        }
-        if (lane == 0) {
-            dst[128] = (gl > 0.0f) ? gm : -1e30f;
-            dst[129] = gl;
+        if (num_splits == 1 && direct_out != nullptr) {
+            int gtok = b * L + jj;
+            float gm_ln = (gl > 0.0f) ? gm : -1e30f;
+            float sink_logit = __bfloat162float(sinks[(int64_t)gtok * n_heads + hh]);
+            float fm = (gl > 0.0f) ? fmaxf(sink_logit, gm_ln) : sink_logit;
+            float sc_kv = (gl > 0.0f) ? expf(gm_ln - fm) : 0.0f;
+            float inv_l = 1.0f / (expf(sink_logit - fm) + gl * sc_kv);
+            float kv_scale = sc_kv * inv_l;
+            const __nv_bfloat16* g_ptr = gate + ((int64_t)gtok * n_heads + hh) * 128;
+            __nv_bfloat16* o_ptr = direct_out + ((int64_t)gtok * n_heads + hh) * 128;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int d = lane + i * 32;
+                float sig = 1.0f / (1.0f + expf(-__bfloat162float(g_ptr[d])));
+                float v_out = (sm.merge.o[w0][ri][d] * sa + sm.merge.o[w1][ri][d] * sb) * kv_scale * sig;
+                o_ptr[d] = __float2bfloat16(v_out);
+            }
+        } else {
+            float* dst = out_scratch + (((int64_t)jj * n_heads + hh) * num_splits + s) * 130;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int d = lane + i * 32;
+                dst[d] = sm.merge.o[w0][ri][d] * sa + sm.merge.o[w1][ri][d] * sb;
+            }
+            if (lane == 0) {
+                dst[128] = (gl > 0.0f) ? gm : -1e30f;
+                dst[129] = gl;
+            }
         }
     }
 }
@@ -14687,19 +14754,22 @@ void launch_attention_batch_verify(
         }
         if (!disable_local_tc && is_local && k_cache_pool != nullptr && v_cache_pool != nullptr) {
             int num_splits = max(1, min(4, 96 / max(1, n_kv_heads * B)));
+            __nv_bfloat16* direct_out = (num_splits == 1) ? out : nullptr;
             if (L <= 5) {
                 attn_batch_verify_local_bf16_tc_gqa3_split_kernel<1><<<dim3(n_kv_heads * B, num_splits), 64, 0, stream>>>(
                     Q, k_cache_pool, v_cache_pool, rel_logits, split_scratch,
                     d_slot_ids, d_positions, B, L, num_splits, cache_cap, window_size,
-                    n_heads, n_kv_heads, rel_extent);
+                    n_heads, n_kv_heads, rel_extent, gate, sinks, direct_out);
             } else {
                 attn_batch_verify_local_bf16_tc_gqa3_split_kernel<2><<<dim3(n_kv_heads * B, num_splits), 128, 0, stream>>>(
                     Q, k_cache_pool, v_cache_pool, rel_logits, split_scratch,
                     d_slot_ids, d_positions, B, L, num_splits, cache_cap, window_size,
-                    n_heads, n_kv_heads, rel_extent);
+                    n_heads, n_kv_heads, rel_extent, gate, sinks, direct_out);
             }
-            attn_small_t_gqa3_merge_kernel<<<dim3(n_heads, B * L), 32, 0, stream>>>(
-                split_scratch, gate, sinks, out, num_splits, n_heads);
+            if (num_splits > 1) {
+                attn_small_t_gqa3_merge_kernel<<<dim3(n_heads, B * L), 32, 0, stream>>>(
+                    split_scratch, gate, sinks, out, num_splits, n_heads);
+            }
             return;
         }
         int num_splits = is_local ? 4 : max(2, min(12, 48 / max(1, n_kv_heads * B)));
@@ -14900,7 +14970,9 @@ __global__ void sampled_verify_extract_kernel(
     SampledRowSummary* __restrict__ out_summaries,
     SampledCand* __restrict__ out_cands,
     int M, int row_base, int vocab_local, int vocab_offset, int vocab_full,
-    float softcap, SampledVerifyExtractArgs args)
+    float softcap, SampledVerifyExtractArgs args,
+    const SparseDryEntry* __restrict__ dry_entries,
+    const int32_t* __restrict__ dry_offsets)
 {
     int m = blockIdx.x;
     int gm = row_base + m;
@@ -14913,6 +14985,43 @@ __global__ void sampled_verify_extract_kernel(
         return;
     }
 
+    __shared__ int32_t sm_dry_tok[kMaxGpuDryPerRow];
+    __shared__ float sm_dry_pen[kMaxGpuDryPerRow];
+    __shared__ int sm_dry_n;
+    __shared__ int sm_dry_min;
+    __shared__ int sm_dry_max;
+    __shared__ int sm_row_has_dry;
+    if (threadIdx.x == 0) {
+        int n_local = 0;
+        int dmin = vocab_local;
+        int dmax = -1;
+        int row_has_dry = 0;
+        if (dry_entries != nullptr && dry_offsets != nullptr) {
+            int d_beg = dry_offsets[gm];
+            int d_end = dry_offsets[gm + 1];
+            if (d_end > d_beg) row_has_dry = 1;
+            for (int k = d_beg; k < d_end && n_local < kMaxGpuDryPerRow; ++k) {
+                int loc = dry_entries[k].token_id - vocab_offset;
+                if (loc >= 0 && loc < vocab_local) {
+                    sm_dry_tok[n_local] = loc;
+                    sm_dry_pen[n_local] = dry_entries[k].penalty;
+                    if (loc < dmin) dmin = loc;
+                    if (loc > dmax) dmax = loc;
+                    ++n_local;
+                }
+            }
+        }
+        sm_dry_n = n_local;
+        sm_dry_min = dmin;
+        sm_dry_max = dmax;
+        sm_row_has_dry = row_has_dry;
+    }
+    __syncthreads();
+
+    const int n_dry = sm_dry_n;
+    const int dry_min = sm_dry_min;
+    const int dry_max = sm_dry_max;
+    const bool row_has_dry = (sm_row_has_dry != 0);
     const LogitT* row = logits + (int64_t)m * vocab_local;
     const float inv_temp = args.inv_temps[gm];
     const float top_p = args.top_ps[gm];
@@ -14923,12 +15032,12 @@ __global__ void sampled_verify_extract_kernel(
         (bias_val != 0.0f && bias_tok >= vocab_offset && bias_tok < vocab_offset + vocab_local)
             ? (bias_tok - vocab_offset)
             : -1;
-    const bool apply_softcap = (softcap > 0.0f) && (inv_temp > 0.0f || bias_val != 0.0f);
+    const bool apply_softcap = (softcap > 0.0f) && (inv_temp > 0.0f || bias_val != 0.0f || row_has_dry);
     const float inv_cap = apply_softcap ? (1.0f / softcap) : 0.0f;
 
     float best_v = -1e38f;
     int best_i = 0;
-    if (local_bias_idx < 0) {
+    if (local_bias_idx < 0 && n_dry == 0) {
         for (int i = threadIdx.x; i < vocab_local; i += blockDim.x) {
             float v = sv_load_logit(row, i);
             if (v > best_v || (v == best_v && i < best_i)) {
@@ -14941,6 +15050,14 @@ __global__ void sampled_verify_extract_kernel(
             float raw = sv_load_logit(row, i);
             float v = apply_softcap ? (fast_tanhf(raw * inv_cap) * softcap) : raw;
             if (i == local_bias_idx) v += bias_val;
+            if (n_dry > 0 && i >= dry_min && i <= dry_max) {
+                for (int dk = 0; dk < n_dry; ++dk) {
+                    if (sm_dry_tok[dk] == i) {
+                        v -= sm_dry_pen[dk];
+                        break;
+                    }
+                }
+            }
             if (v > best_v || (v == best_v && i < best_i)) {
                 best_v = v;
                 best_i = i;
@@ -14982,7 +15099,7 @@ __global__ void sampled_verify_extract_kernel(
             }
         }
         if (lane == 0) {
-            sm_v[0] = (local_bias_idx < 0 && apply_softcap) ? (fast_tanhf(best_v * inv_cap) * softcap) : best_v;
+            sm_v[0] = (local_bias_idx < 0 && n_dry == 0 && apply_softcap) ? (fast_tanhf(best_v * inv_cap) * softcap) : best_v;
             sm_i[0] = best_i;
             sm_count = 0;
         }
@@ -15005,6 +15122,14 @@ __global__ void sampled_verify_extract_kernel(
         float raw = sv_load_logit(row, i);
         float v = (softcap > 0.0f) ? (fast_tanhf(raw * inv_cap) * softcap) : raw;
         if (i == local_bias_idx) v += bias_val;
+        if (n_dry > 0 && i >= dry_min && i <= dry_max) {
+            for (int dk = 0; dk < n_dry; ++dk) {
+                if (sm_dry_tok[dk] == i) {
+                    v -= sm_dry_pen[dk];
+                    break;
+                }
+            }
+        }
         float w = expf((v - local_max) * inv_temp);
         thread_sum += (double)w;
         if (w > tau) {
@@ -15047,6 +15172,14 @@ __global__ void sampled_verify_extract_kernel(
                 float raw = sv_load_logit(row, i);
                 float v = (softcap > 0.0f) ? (fast_tanhf(raw * inv_cap) * softcap) : raw;
                 if (i == local_bias_idx) v += bias_val;
+                if (n_dry > 0 && i >= dry_min && i <= dry_max) {
+                    for (int dk = 0; dk < n_dry; ++dk) {
+                        if (sm_dry_tok[dk] == i) {
+                            v -= sm_dry_pen[dk];
+                            break;
+                        }
+                    }
+                }
                 float w = expf((v - local_max) * inv_temp);
                 if (w > tau) {
                     int pos = atomicAdd(&sm_count, 1);
@@ -15074,12 +15207,15 @@ void launch_sampled_verify_extract(
     SampledRowSummary* out_summaries,
     SampledCand* out_cands,
     int M, int row_base, int vocab_local, int vocab_offset, int vocab_full,
-    float softcap, SampledVerifyExtractArgs args, cudaStream_t stream)
+    float softcap, SampledVerifyExtractArgs args, cudaStream_t stream,
+    const SparseDryEntry* dry_entries,
+    const int32_t* dry_offsets)
 {
     if (M <= 0) return;
     sampled_verify_extract_kernel<float><<<M, 1024, 0, stream>>>(
         logits, out_summaries, out_cands,
-        M, row_base, vocab_local, vocab_offset, vocab_full, softcap, args);
+        M, row_base, vocab_local, vocab_offset, vocab_full, softcap, args,
+        dry_entries, dry_offsets);
 }
 
 void launch_sampled_verify_extract_bf16(
@@ -15087,12 +15223,15 @@ void launch_sampled_verify_extract_bf16(
     SampledRowSummary* out_summaries,
     SampledCand* out_cands,
     int M, int row_base, int vocab_local, int vocab_offset, int vocab_full,
-    float softcap, SampledVerifyExtractArgs args, cudaStream_t stream)
+    float softcap, SampledVerifyExtractArgs args, cudaStream_t stream,
+    const SparseDryEntry* dry_entries,
+    const int32_t* dry_offsets)
 {
     if (M <= 0) return;
     sampled_verify_extract_kernel<__nv_bfloat16><<<M, 1024, 0, stream>>>(
         logits, out_summaries, out_cands,
-        M, row_base, vocab_local, vocab_offset, vocab_full, softcap, args);
+        M, row_base, vocab_local, vocab_offset, vocab_full, softcap, args,
+        dry_entries, dry_offsets);
 }
 
 __global__ void rollback_conv_states_batch_kernel(

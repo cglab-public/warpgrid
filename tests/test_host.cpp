@@ -2373,6 +2373,50 @@ static void test_adaptive_batch_verify_k_full_width_and_stochastic_policy() {
     EXPECT_TRUE(!ink::should_use_batch_vcap(false, 4, false));
 }
 
+static void test_pack_sparse_dry_block_and_overflow() {
+    ink::DryRepetitionTracker tr;
+    tr.multiplier = 0.8f;
+    tr.base = 1.75f;
+    tr.allowed_length = 3;
+    tr.penalty_last_n = 1024;
+
+    std::vector<int32_t> hist = {10, 20, 30, 40, 10, 20, 30, 40, 10, 20};
+    for (int32_t t : hist) tr.on_token(t);
+    EXPECT_TRUE(tr.is_armed());
+
+    int32_t drafts[3] = {30, 40, 10};
+    std::vector<int32_t> offsets(5, 0);
+    std::vector<ink::SparseDryEntry> entries;
+    bool ok = ink::pack_sparse_dry_block(&tr, drafts, 3, 0, offsets.data(), entries);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(offsets[0], 0);
+    EXPECT_TRUE(offsets[1] > offsets[0]);
+    EXPECT_TRUE(offsets[2] > offsets[1]);
+    EXPECT_TRUE(offsets[3] > offsets[2]);
+    EXPECT_EQ(offsets[4], (int32_t)entries.size());
+    EXPECT_EQ(entries[offsets[0]].token_id, 30);
+    EXPECT_EQ(entries[offsets[1]].token_id, 40);
+    EXPECT_TRUE(entries[offsets[1]].penalty > entries[offsets[0]].penalty);
+
+    std::vector<int32_t> off_small(5, 0);
+    std::vector<ink::SparseDryEntry> ent_small;
+    bool overflow = ink::pack_sparse_dry_block(&tr, drafts, 3, 0, off_small.data(), ent_small, 1, 1);
+    EXPECT_TRUE(!overflow);
+    EXPECT_EQ((int)ent_small.size(), 0);
+    EXPECT_EQ(off_small[4], 0);
+
+    ink::DryRepetitionTracker unarmed;
+    unarmed.multiplier = 0.8f;
+    unarmed.base = 1.75f;
+    unarmed.allowed_length = 3;
+    unarmed.penalty_last_n = 1024;
+    unarmed.on_token(100);
+    std::vector<int32_t> off_unarmed(5, 0);
+    std::vector<ink::SparseDryEntry> ent_unarmed;
+    EXPECT_TRUE(ink::pack_sparse_dry_block(&unarmed, drafts, 3, 0, off_unarmed.data(), ent_unarmed));
+    EXPECT_EQ((int)ent_unarmed.size(), 0);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -2422,6 +2466,7 @@ int main() {
     run_test("test_dry_speculative_verify_and_prefix_lookahead", test_dry_speculative_verify_and_prefix_lookahead);
     run_test("test_min_p_filtering_and_baseline_bit_exactness", test_min_p_filtering_and_baseline_bit_exactness);
     run_test("test_adaptive_batch_verify_k_full_width_and_stochastic_policy", test_adaptive_batch_verify_k_full_width_and_stochastic_policy);
+    run_test("test_pack_sparse_dry_block_and_overflow", test_pack_sparse_dry_block_and_overflow);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

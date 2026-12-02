@@ -3,10 +3,12 @@
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ink {
@@ -59,6 +61,17 @@ struct DFlash2LayerWeights {
     uint8_t *gate_fp4 = nullptr, *up_fp4 = nullptr, *down_fp4 = nullptr;
     uint8_t *q_fp4_sc = nullptr, *k_fp4_sc = nullptr, *v_fp4_sc = nullptr, *o_fp4_sc = nullptr;
     uint8_t *gate_fp4_sc = nullptr, *up_fp4_sc = nullptr, *down_fp4_sc = nullptr;
+    uint8_t *q_mxfp8 = nullptr, *k_mxfp8 = nullptr, *v_mxfp8 = nullptr, *o_mxfp8 = nullptr;
+    uint8_t *gate_mxfp8 = nullptr, *up_mxfp8 = nullptr, *down_mxfp8 = nullptr;
+    uint8_t *q_mxfp8_sc = nullptr, *k_mxfp8_sc = nullptr, *v_mxfp8_sc = nullptr, *o_mxfp8_sc = nullptr;
+    uint8_t *gate_mxfp8_sc = nullptr, *up_mxfp8_sc = nullptr, *down_mxfp8_sc = nullptr;
+};
+
+struct Df2LtPlan {
+    cublasLtMatrixLayout_t layoutA = nullptr;
+    cublasLtMatrixLayout_t layoutB = nullptr;
+    cublasLtMatrixLayout_t layoutD = nullptr;
+    cublasLtMatmulAlgo_t algo{};
 };
 
 void launch_dflash2_concat_taps(
@@ -159,6 +172,14 @@ public:
     float*   d_pruned_unembed_sc = nullptr;
     uint8_t* d_pruned_unembed_fp4 = nullptr;
     uint8_t* d_pruned_unembed_fp4_sc = nullptr;
+    cublasLtHandle_t cublas_lt = nullptr;
+    cublasLtMatmulDesc_t df2_mxfp8_desc = nullptr;
+    void* df2_lt_ws = nullptr;
+    size_t df2_lt_ws_bytes = 0;
+    uint8_t* df2_x_mxfp8 = nullptr;
+    uint8_t* df2_x_mxfp8_sc = nullptr;
+    bool df2_mxfp8_ready = false;
+    std::unordered_map<uint64_t, Df2LtPlan> df2_mxfp8_plans;
     int32_t* d_draft_to_target = nullptr;          // [draft_vocab] maps pruned idx -> target token id
     __nv_bfloat16* d_fold_w = nullptr;             // [draft_vocab, 256]
     uint8_t* d_fold_w_fp8 = nullptr;               // [draft_vocab, 256] FP8 E4M3
@@ -331,6 +352,8 @@ private:
     void* alloc_gpu(size_t bytes);
     void linear_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y, int M, int N, int K);
     void linear_bf16_to_fp32(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K);
+    bool linear_mxfp8_bf16(const __nv_bfloat16* X, const uint8_t* W_fp8, const uint8_t* W_sc,
+                           __nv_bfloat16* Y, int M, int N, int K, bool reuse_quant_x = false);
     void store_dflash2_context_kv(const __nv_bfloat16* aux_states, int aux_stride, int T, int start_pos, int slot_id);
     void draft_dflash2_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
                               const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);

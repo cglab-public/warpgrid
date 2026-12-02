@@ -712,7 +712,7 @@ class OpenAIServer {
                     active.clear();
                     continue;
                 }
-                bool need_logits_verify = (r->temperature > 0.0f) || r->think_tracker.may_trigger_within(cur_k + 1) || r->dry_tracker.is_armed();
+                bool need_logits_verify = (r->temperature > 0.0f) || r->think_tracker.may_trigger_within(cur_k + 1);
                 DraftTokenDist h_q_dists[8] = {};
                 std::vector<std::vector<std::pair<double, int32_t>>> q_vec;
                 const std::vector<std::vector<std::pair<double, int32_t>>>* q_ptr = nullptr;
@@ -835,7 +835,7 @@ class OpenAIServer {
                         all_ds = false;
                         break;
                     }
-                    if (r->temperature > 0.0f || r->think_tracker.may_trigger_within(model_.draft_k + 1) || r->dry_tracker.is_armed()) any_stochastic = true;
+                    if (r->temperature > 0.0f || r->think_tracker.may_trigger_within(model_.draft_k + 1)) any_stochastic = true;
                     min_rem = std::min(min_rem, r->max_tokens - r->generated);
                     min_ctx_rem = std::min(min_ctx_rem, std::max(0, model_.max_seq_len - r->pos - 1));
                 }
