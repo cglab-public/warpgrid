@@ -46,6 +46,8 @@ Measured end-to-end on **`warpgrid v0.4.8`** serving official `thinkingmachines/
 | **Needle-in-a-Haystack `128K / 240K`** | **PASS (29.6 s / 72.4 s)** | **3/3 exact PASS** | — | **#1 Fastest** |
 | **Cold Server Startup / Quality Guard** | **7.6 s / 30/30 PASS** *(91.93 geo)* | **~6.5 s / 30/30 PASS** | 66 s (Mia) / 128 s (SGLang) | **#1 (17× faster)** |
 
+> **Precision & Methodology Disclosure:** `--fast-fp8` is an opt-in **lossy** tier (FP8 E4M3 global & local SWA KV cache + NVFP4 dense projections, 200K LM head, DFlash 2 drafter, and MoE layers 20–23; official NVFP4 MoE layers 0–19 unchanged). Without `--fast-fp8`, `warpgrid` serves the official NVFP4/MXFP8 MoE weights and BF16x/FP8 dense & head (still `30/30` Quality Guard PASS). Decode rows above come from the third-party [`knapcio/inkling-2-mini-spark-bench`](https://github.com/knapcio/inkling-2-mini-spark-bench) HTTP/SSE harness with explicit workload shapes (`ALL-73`, `16×4096` / `48×4096` at `T=0.8`); CLI prefill (`7,203` 8K / `6,516` 32K) is measured via `--bench-prefill` while cold HTTP API prefill on `cmpbench.sh` measures `5,673` (8K) / `6,012` (32K) / `4,295` (128K) tok/s.
+
 ---
 
 ## Reference Benchmarks (Apple Silicon Metal 4 — M5 Max, 128 GiB Unified RAM)
