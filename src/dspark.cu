@@ -1315,6 +1315,109 @@ __global__ void draft_write_kv_scatter_kernel(
     v_cache_base[dst_off] = v_in[(int64_t)t * kv_dim + d];
 }
 
+__device__ __forceinline__ float ds_warp_max(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, off));
+    }
+    return v;
+}
+
+__global__ void draft_write_kv_fp8_kernel(
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    uint8_t* __restrict__ k_cache_fp8,
+    uint8_t* __restrict__ v_cache_fp8,
+    float* __restrict__ k_scale_fp8,
+    float* __restrict__ v_scale_fp8,
+    int start_pos, int T, int cap, int n_kv_heads)
+{
+    int kv_h = blockIdx.x;
+    int t = blockIdx.y;
+    if (kv_h >= n_kv_heads || t >= T) return;
+    int lane = threadIdx.x;
+    int64_t src_head = ((int64_t)t * n_kv_heads + kv_h) * 128;
+    const __nv_bfloat16* kp = k_in + src_head;
+    const __nv_bfloat16* vp = v_in + src_head;
+    float kf[4], vf[4];
+    float kamax = 0.0f, vamax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int d = lane * 4 + i;
+        kf[i] = __bfloat162float(kp[d]);
+        vf[i] = __bfloat162float(vp[d]);
+        kamax = fmaxf(kamax, fabsf(kf[i]));
+        vamax = fmaxf(vamax, fabsf(vf[i]));
+    }
+    kamax = ds_warp_max(kamax);
+    vamax = ds_warp_max(vamax);
+    float ksc = (kamax > 0.0f) ? (kamax * (1.0f / 448.0f)) : 1.0f;
+    float vsc = (vamax > 0.0f) ? (vamax * (1.0f / 448.0f)) : 1.0f;
+    float inv_k = (kamax > 0.0f) ? (1.0f / ksc) : 0.0f;
+    float inv_v = (vamax > 0.0f) ? (1.0f / vsc) : 0.0f;
+    int pos = (start_pos + t) % cap;
+    int64_t dst_sc = (int64_t)pos * n_kv_heads + kv_h;
+    if (lane == 0) {
+        k_scale_fp8[dst_sc] = ksc;
+        v_scale_fp8[dst_sc] = vsc;
+    }
+    uint32_t kpack = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(kf[0] * inv_k, kf[1] * inv_k), __NV_SATFINITE, __NV_E4M3)
+                   | ((uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(kf[2] * inv_k, kf[3] * inv_k), __NV_SATFINITE, __NV_E4M3) << 16);
+    uint32_t vpack = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(vf[0] * inv_v, vf[1] * inv_v), __NV_SATFINITE, __NV_E4M3)
+                   | ((uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(vf[2] * inv_v, vf[3] * inv_v), __NV_SATFINITE, __NV_E4M3) << 16);
+    reinterpret_cast<uint32_t*>(k_cache_fp8 + dst_sc * 128)[lane] = kpack;
+    reinterpret_cast<uint32_t*>(v_cache_fp8 + dst_sc * 128)[lane] = vpack;
+}
+
+__global__ void draft_write_kv_scatter_fp8_kernel(
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    uint8_t* __restrict__ k_cache_fp8,
+    uint8_t* __restrict__ v_cache_fp8,
+    float* __restrict__ k_scale_fp8,
+    float* __restrict__ v_scale_fp8,
+    const int32_t* __restrict__ dst_slot,
+    const int32_t* __restrict__ dst_pos,
+    int total_T, int cap, int n_kv_heads)
+{
+    int kv_h = blockIdx.x;
+    int t = blockIdx.y;
+    if (kv_h >= n_kv_heads || t >= total_T) return;
+    int lane = threadIdx.x;
+    int64_t src_head = ((int64_t)t * n_kv_heads + kv_h) * 128;
+    const __nv_bfloat16* kp = k_in + src_head;
+    const __nv_bfloat16* vp = v_in + src_head;
+    float kf[4], vf[4];
+    float kamax = 0.0f, vamax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int d = lane * 4 + i;
+        kf[i] = __bfloat162float(kp[d]);
+        vf[i] = __bfloat162float(vp[d]);
+        kamax = fmaxf(kamax, fabsf(kf[i]));
+        vamax = fmaxf(vamax, fabsf(vf[i]));
+    }
+    kamax = ds_warp_max(kamax);
+    vamax = ds_warp_max(vamax);
+    float ksc = (kamax > 0.0f) ? (kamax * (1.0f / 448.0f)) : 1.0f;
+    float vsc = (vamax > 0.0f) ? (vamax * (1.0f / 448.0f)) : 1.0f;
+    float inv_k = (kamax > 0.0f) ? (1.0f / ksc) : 0.0f;
+    float inv_v = (vamax > 0.0f) ? (1.0f / vsc) : 0.0f;
+    int slot = dst_slot[t];
+    int pos = dst_pos[t] % cap;
+    int64_t dst_sc = ((int64_t)slot * cap + pos) * n_kv_heads + kv_h;
+    if (lane == 0) {
+        k_scale_fp8[dst_sc] = ksc;
+        v_scale_fp8[dst_sc] = vsc;
+    }
+    uint32_t kpack = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(kf[0] * inv_k, kf[1] * inv_k), __NV_SATFINITE, __NV_E4M3)
+                   | ((uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(kf[2] * inv_k, kf[3] * inv_k), __NV_SATFINITE, __NV_E4M3) << 16);
+    uint32_t vpack = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(vf[0] * inv_v, vf[1] * inv_v), __NV_SATFINITE, __NV_E4M3)
+                   | ((uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(vf[2] * inv_v, vf[3] * inv_v), __NV_SATFINITE, __NV_E4M3) << 16);
+    reinterpret_cast<uint32_t*>(k_cache_fp8 + dst_sc * 128)[lane] = kpack;
+    reinterpret_cast<uint32_t*>(v_cache_fp8 + dst_sc * 128)[lane] = vpack;
+}
+
 __global__ void dflash2_select_path_batch_kernel(
     const int32_t* __restrict__ d_anchor_toks,
     const float* __restrict__ top_vals,
@@ -2113,10 +2216,21 @@ void DSparkDrafter::load_dflash2(
     }
 
     df2_kv_cap = df2_window + df2_block + 16;
+    bool enable_df2_fp8 = (getenv("WARPGRID_DF2_KV_FP8") != nullptr && atoi(getenv("WARPGRID_DF2_KV_FP8")) != 0);
+    df2_kv_fp8 = use_nvfp4 && enable_df2_fp8 && df2_head_dim == 128 && df2_heads == df2_kv_heads * 4;
     for (int i = 0; i < df2_num_layers; ++i) {
-        size_t sz = (size_t)max_dspark_slots * df2_kv_cap * kv_dim * sizeof(__nv_bfloat16);
-        df2_k_cache[i] = (__nv_bfloat16*)alloc_gpu(sz);
-        df2_v_cache[i] = (__nv_bfloat16*)alloc_gpu(sz);
+        if (df2_kv_fp8) {
+            size_t sz_fp8 = (size_t)max_dspark_slots * df2_kv_cap * kv_dim;
+            size_t sz_sc = (size_t)max_dspark_slots * df2_kv_cap * df2_kv_heads * sizeof(float);
+            df2_k_cache_fp8[i] = (uint8_t*)alloc_gpu(sz_fp8);
+            df2_v_cache_fp8[i] = (uint8_t*)alloc_gpu(sz_fp8);
+            df2_k_sc[i] = (float*)alloc_gpu(sz_sc);
+            df2_v_sc[i] = (float*)alloc_gpu(sz_sc);
+        } else {
+            size_t sz = (size_t)max_dspark_slots * df2_kv_cap * kv_dim * sizeof(__nv_bfloat16);
+            df2_k_cache[i] = (__nv_bfloat16*)alloc_gpu(sz);
+            df2_v_cache[i] = (__nv_bfloat16*)alloc_gpu(sz);
+        }
     }
 
     int ctx_cap = std::max(max_ctx_chunk, df2_window);
@@ -2180,7 +2294,9 @@ void DSparkDrafter::store_dflash2_context_kv(
     }
     int kv_dim = df2_kv_heads * df2_head_dim;
     launch_dflash2_concat_taps(aux_states, aux_stride, df2_ctx_cat, T, D, stream);
-    if (T <= 8) {
+    if (use_nvfp4 && df2_fc_fp4 && T <= 8) {
+        launch_nvfp4_w4a16_gemm(df2_ctx_cat, df2_fc_fp4, df2_fc_fp4_sc, df2_ctx_fc, nullptr, T, D, 4 * D, stream);
+    } else if (T <= 8) {
         launch_fp8_small_gemm(df2_ctx_cat, df2_fc_fp8, df2_fc_sc, df2_ctx_fc, nullptr, T, D, 4 * D, stream);
     } else {
         linear_bf16(df2_ctx_cat, df2_fc, df2_ctx_fc, T, D, 4 * D);
@@ -2190,7 +2306,10 @@ void DSparkDrafter::store_dflash2_context_kv(
     for (int i = 0; i < df2_num_layers; ++i) {
         const auto& lw = df2_layers[i];
         int64_t slot_off = (int64_t)slot_id * df2_kv_cap * kv_dim;
-        if (T <= 8) {
+        if (use_nvfp4 && lw.k_fp4 && T <= 8) {
+            launch_nvfp4_w4a16_gemm(df2_ctx_norm, lw.k_fp4, lw.k_fp4_sc, df2_ctx_k, nullptr, T, kv_dim, D, stream);
+            launch_nvfp4_w4a16_gemm(df2_ctx_norm, lw.v_fp4, lw.v_fp4_sc, df2_ctx_v, nullptr, T, kv_dim, D, stream);
+        } else if (T <= 8) {
             launch_fp8_small_gemm(df2_ctx_norm, lw.k_fp8, lw.k_sc, df2_ctx_k, nullptr, T, kv_dim, D, stream);
             launch_fp8_small_gemm(df2_ctx_norm, lw.v_fp8, lw.v_sc, df2_ctx_v, nullptr, T, kv_dim, D, stream);
         } else {
@@ -2199,9 +2318,18 @@ void DSparkDrafter::store_dflash2_context_kv(
         }
         qk_norm_rope_kernel<<<dim3(df2_kv_heads, T), df2_head_dim / 2, 0, stream>>>(
             df2_ctx_k, lw.k_norm, start_pos, nullptr, T, df2_kv_heads, df2_head_dim, df2_rope_theta, df2_eps);
-        draft_write_kv_kernel<<<dim3((kv_dim + 255) / 256, T), 256, 0, stream>>>(
-            df2_ctx_k, df2_ctx_v, df2_k_cache[i] + slot_off, df2_v_cache[i] + slot_off,
-            start_pos, nullptr, T, df2_kv_cap, true, kv_dim);
+        if (df2_kv_fp8) {
+            int64_t slot_sc_off = (int64_t)slot_id * df2_kv_cap * df2_kv_heads;
+            draft_write_kv_fp8_kernel<<<dim3(df2_kv_heads, T), 32, 0, stream>>>(
+                df2_ctx_k, df2_ctx_v,
+                df2_k_cache_fp8[i] + slot_off, df2_v_cache_fp8[i] + slot_off,
+                df2_k_sc[i] + slot_sc_off, df2_v_sc[i] + slot_sc_off,
+                start_pos, T, df2_kv_cap, df2_kv_heads);
+        } else {
+            draft_write_kv_kernel<<<dim3((kv_dim + 255) / 256, T), 256, 0, stream>>>(
+                df2_ctx_k, df2_ctx_v, df2_k_cache[i] + slot_off, df2_v_cache[i] + slot_off,
+                start_pos, nullptr, T, df2_kv_cap, true, kv_dim);
+        }
     }
 }
 
@@ -2247,7 +2375,11 @@ void DSparkDrafter::store_dflash2_context_kv_batch(
     dflash2_concat_taps_gather_kernel<<<dim3((4 * D + 255) / 256, total_T), 256, 0, stream>>>(
         aux_states, aux_stride, d_ctx_src_idx, df2_ctx_cat, total_T, D);
     if (use_nvfp4 && df2_fc_fp4) {
-        launch_nvfp4_w4a16_gemm(df2_ctx_cat, df2_fc_fp4, df2_fc_fp4_sc, df2_ctx_fc, nullptr, total_T, D, 4 * D, stream);
+        if (total_T >= 32) {
+            launch_nvfp4_w4a4_gemm(df2_ctx_cat, df2_fc_fp4, df2_fc_fp4_sc, df2_ctx_fc, nullptr, total_T, D, 4 * D, stream);
+        } else {
+            launch_nvfp4_w4a16_gemm(df2_ctx_cat, df2_fc_fp4, df2_fc_fp4_sc, df2_ctx_fc, nullptr, total_T, D, 4 * D, stream);
+        }
     } else if (total_T <= 8) {
         launch_fp8_small_gemm(df2_ctx_cat, df2_fc_fp8, df2_fc_sc, df2_ctx_fc, nullptr, total_T, D, 4 * D, stream);
     } else {
@@ -2258,8 +2390,13 @@ void DSparkDrafter::store_dflash2_context_kv_batch(
     for (int i = 0; i < df2_num_layers; ++i) {
         const auto& lw = df2_layers[i];
         if (use_nvfp4 && lw.k_fp4) {
-            launch_nvfp4_w4a16_gemm(df2_ctx_norm, lw.k_fp4, lw.k_fp4_sc, df2_ctx_k, nullptr, total_T, kv_dim, D, stream);
-            launch_nvfp4_w4a16_gemm(df2_ctx_norm, lw.v_fp4, lw.v_fp4_sc, df2_ctx_v, nullptr, total_T, kv_dim, D, stream);
+            if (total_T >= 32) {
+                launch_nvfp4_w4a4_gemm(df2_ctx_norm, lw.k_fp4, lw.k_fp4_sc, df2_ctx_k, nullptr, total_T, kv_dim, D, stream);
+                launch_nvfp4_w4a4_gemm(df2_ctx_norm, lw.v_fp4, lw.v_fp4_sc, df2_ctx_v, nullptr, total_T, kv_dim, D, stream);
+            } else {
+                launch_nvfp4_w4a16_gemm(df2_ctx_norm, lw.k_fp4, lw.k_fp4_sc, df2_ctx_k, nullptr, total_T, kv_dim, D, stream);
+                launch_nvfp4_w4a16_gemm(df2_ctx_norm, lw.v_fp4, lw.v_fp4_sc, df2_ctx_v, nullptr, total_T, kv_dim, D, stream);
+            }
         } else if (total_T <= 8) {
             launch_fp8_small_gemm(df2_ctx_norm, lw.k_fp8, lw.k_sc, df2_ctx_k, nullptr, total_T, kv_dim, D, stream);
             launch_fp8_small_gemm(df2_ctx_norm, lw.v_fp8, lw.v_sc, df2_ctx_v, nullptr, total_T, kv_dim, D, stream);
@@ -2269,9 +2406,17 @@ void DSparkDrafter::store_dflash2_context_kv_batch(
         }
         qk_norm_rope_scatter_kernel<<<dim3(df2_kv_heads, total_T), df2_head_dim / 2, 0, stream>>>(
             df2_ctx_k, lw.k_norm, d_ctx_dst_pos, total_T, df2_kv_heads, df2_head_dim, df2_rope_theta, df2_eps);
-        draft_write_kv_scatter_kernel<<<dim3((kv_dim + 255) / 256, total_T), 256, 0, stream>>>(
-            df2_ctx_k, df2_ctx_v, df2_k_cache[i], df2_v_cache[i],
-            d_ctx_dst_slot, d_ctx_dst_pos, total_T, df2_kv_cap, kv_dim);
+        if (df2_kv_fp8) {
+            draft_write_kv_scatter_fp8_kernel<<<dim3(df2_kv_heads, total_T), 32, 0, stream>>>(
+                df2_ctx_k, df2_ctx_v,
+                df2_k_cache_fp8[i], df2_v_cache_fp8[i],
+                df2_k_sc[i], df2_v_sc[i],
+                d_ctx_dst_slot, d_ctx_dst_pos, total_T, df2_kv_cap, df2_kv_heads);
+        } else {
+            draft_write_kv_scatter_kernel<<<dim3((kv_dim + 255) / 256, total_T), 256, 0, stream>>>(
+                df2_ctx_k, df2_ctx_v, df2_k_cache[i], df2_v_cache[i],
+                d_ctx_dst_slot, d_ctx_dst_pos, total_T, df2_kv_cap, kv_dim);
+        }
     }
 }
 
@@ -2326,10 +2471,28 @@ void DSparkDrafter::draft_dflash2_tokens(
             qk_norm_rope_kernel<<<dim3(df2_kv_heads, B), df2_head_dim / 2, 0, stream>>>(
                 df2_k, lw.k_norm, 0, d_anchor_pos, B, df2_kv_heads, df2_head_dim, df2_rope_theta, df2_eps);
 
-            launch_dflash2_block_attn(
-                df2_q, df2_k, df2_v, df2_k_cache[i] + slot_off, df2_v_cache[i] + slot_off, df2_attn_out,
-                0, d_anchor_pos, B, df2_kv_cap, df2_window, df2_heads, df2_kv_heads, df2_head_dim, stream,
-                df2_attn_split);
+            if (df2_kv_fp8) {
+                int64_t slot_sc_off = (int64_t)slot_id * df2_kv_cap * df2_kv_heads;
+                launch_dflash2_block_attn_fp8_tc(
+                    df2_q, df2_k, df2_v,
+                    df2_k_cache_fp8[i] + slot_off, df2_v_cache_fp8[i] + slot_off,
+                    df2_k_sc[i] + slot_sc_off, df2_v_sc[i] + slot_sc_off,
+                    df2_attn_out, 0, nullptr, d_anchor_pos,
+                    B, 1, df2_kv_cap, df2_window, df2_heads, df2_kv_heads, df2_head_dim,
+                    df2_attn_split, stream);
+            } else if (df2_head_dim == 128 && df2_heads == df2_kv_heads * 4 && B <= 8) {
+                launch_dflash2_block_attn_bf16_tc(
+                    df2_q, df2_k, df2_v,
+                    df2_k_cache[i] + slot_off, df2_v_cache[i] + slot_off,
+                    df2_attn_out, 0, nullptr, d_anchor_pos,
+                    B, 1, df2_kv_cap, df2_window, df2_heads, df2_kv_heads, df2_head_dim,
+                    df2_attn_split, stream);
+            } else {
+                launch_dflash2_block_attn(
+                    df2_q, df2_k, df2_v, df2_k_cache[i] + slot_off, df2_v_cache[i] + slot_off, df2_attn_out,
+                    0, d_anchor_pos, B, df2_kv_cap, df2_window, df2_heads, df2_kv_heads, df2_head_dim, stream,
+                    df2_attn_split);
+            }
 
             if (use_nvfp4 && lw.o_fp4) {
                 launch_nvfp4_w4a16_gemm(df2_attn_out, lw.o_fp4, lw.o_fp4_sc, df2_proj_out, nullptr, B, D, q_dim, stream);
@@ -2459,11 +2622,21 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
             qk_norm_rope_batch_kernel<<<dim3(df2_kv_heads, blk, B_seq), df2_head_dim / 2, 0, stream>>>(
                 df2_k, lw.k_norm, d_batch_anchor_pos, blk, B_seq, df2_kv_heads, df2_head_dim, df2_rope_theta, df2_eps);
 
-            if (df2_head_dim == 128 && df2_heads == df2_kv_heads * 4 && blk <= 8) {
-                dflash2_block_attn_batch_gqa4_kernel<<<dim3(df2_kv_heads, B_seq), blk * 32, 0, stream>>>(
-                    df2_q, df2_k, df2_v, df2_k_cache[i], df2_v_cache[i], df2_attn_out,
-                    d_batch_slot_ids, d_batch_anchor_pos, blk, B_seq, df2_kv_cap, df2_window,
-                    df2_heads, df2_kv_heads);
+            if (df2_kv_fp8 && df2_head_dim == 128 && df2_heads == df2_kv_heads * 4 && blk <= 8) {
+                launch_dflash2_block_attn_fp8_tc(
+                    df2_q, df2_k, df2_v,
+                    df2_k_cache_fp8[i], df2_v_cache_fp8[i],
+                    df2_k_sc[i], df2_v_sc[i],
+                    df2_attn_out, 0, d_batch_slot_ids, d_batch_anchor_pos,
+                    blk, B_seq, df2_kv_cap, df2_window, df2_heads, df2_kv_heads, df2_head_dim,
+                    df2_attn_split, stream);
+            } else if (df2_head_dim == 128 && df2_heads == df2_kv_heads * 4 && blk <= 8) {
+                launch_dflash2_block_attn_bf16_tc(
+                    df2_q, df2_k, df2_v,
+                    df2_k_cache[i], df2_v_cache[i],
+                    df2_attn_out, 0, d_batch_slot_ids, d_batch_anchor_pos,
+                    blk, B_seq, df2_kv_cap, df2_window, df2_heads, df2_kv_heads, df2_head_dim,
+                    df2_attn_split, stream);
             } else {
                 dflash2_block_attn_batch_kernel<<<dim3(df2_heads, blk, B_seq), 128, 0, stream>>>(
                     df2_q, df2_k, df2_v, df2_k_cache[i], df2_v_cache[i], df2_attn_out,
@@ -2671,9 +2844,18 @@ void DSparkDrafter::alloc_df2_snapshots(int num_snaps) {
     df2_num_snapshots = num_snaps;
     int kv_dim = df2_kv_heads * df2_head_dim;
     for (int i = 0; i < df2_num_layers; ++i) {
-        size_t sz = (size_t)num_snaps * df2_kv_cap * kv_dim * sizeof(__nv_bfloat16);
-        df2_k_snap[i] = (__nv_bfloat16*)alloc_gpu(sz);
-        df2_v_snap[i] = (__nv_bfloat16*)alloc_gpu(sz);
+        if (df2_kv_fp8) {
+            size_t sz_fp8 = (size_t)num_snaps * df2_kv_cap * kv_dim;
+            size_t sz_sc = (size_t)num_snaps * df2_kv_cap * df2_kv_heads * sizeof(float);
+            df2_k_snap_fp8[i] = (uint8_t*)alloc_gpu(sz_fp8);
+            df2_v_snap_fp8[i] = (uint8_t*)alloc_gpu(sz_fp8);
+            df2_k_sc_snap[i] = (float*)alloc_gpu(sz_sc);
+            df2_v_sc_snap[i] = (float*)alloc_gpu(sz_sc);
+        } else {
+            size_t sz = (size_t)num_snaps * df2_kv_cap * kv_dim * sizeof(__nv_bfloat16);
+            df2_k_snap[i] = (__nv_bfloat16*)alloc_gpu(sz);
+            df2_v_snap[i] = (__nv_bfloat16*)alloc_gpu(sz);
+        }
     }
 }
 
@@ -2681,6 +2863,22 @@ void DSparkDrafter::save_df2_snapshot(int slot_id, int snap_id, cudaStream_t s) 
     if (!df2_mode || df2_num_snapshots <= 0) return;
     if (slot_id < 0 || slot_id >= max_dspark_slots || snap_id < 0 || snap_id >= df2_num_snapshots) return;
     int kv_dim = df2_kv_heads * df2_head_dim;
+    if (df2_kv_fp8) {
+        size_t one_fp8 = (size_t)df2_kv_cap * kv_dim;
+        size_t one_sc = (size_t)df2_kv_cap * df2_kv_heads * sizeof(float);
+        int64_t src_off = (int64_t)slot_id * df2_kv_cap * kv_dim;
+        int64_t dst_off = (int64_t)snap_id * df2_kv_cap * kv_dim;
+        int64_t src_sc = (int64_t)slot_id * df2_kv_cap * df2_kv_heads;
+        int64_t dst_sc = (int64_t)snap_id * df2_kv_cap * df2_kv_heads;
+        for (int i = 0; i < df2_num_layers; ++i) {
+            if (!df2_k_snap_fp8[i] || !df2_v_snap_fp8[i]) continue;
+            CHECK_CUDA(cudaMemcpyAsync(df2_k_snap_fp8[i] + dst_off, df2_k_cache_fp8[i] + src_off, one_fp8, cudaMemcpyDeviceToDevice, s));
+            CHECK_CUDA(cudaMemcpyAsync(df2_v_snap_fp8[i] + dst_off, df2_v_cache_fp8[i] + src_off, one_fp8, cudaMemcpyDeviceToDevice, s));
+            CHECK_CUDA(cudaMemcpyAsync(df2_k_sc_snap[i] + dst_sc, df2_k_sc[i] + src_sc, one_sc, cudaMemcpyDeviceToDevice, s));
+            CHECK_CUDA(cudaMemcpyAsync(df2_v_sc_snap[i] + dst_sc, df2_v_sc[i] + src_sc, one_sc, cudaMemcpyDeviceToDevice, s));
+        }
+        return;
+    }
     size_t one_df2 = (size_t)df2_kv_cap * kv_dim * sizeof(__nv_bfloat16);
     int64_t src_off = (int64_t)slot_id * df2_kv_cap * kv_dim;
     int64_t dst_off = (int64_t)snap_id * df2_kv_cap * kv_dim;
@@ -2695,6 +2893,22 @@ void DSparkDrafter::restore_df2_snapshot(int slot_id, int snap_id, cudaStream_t 
     if (!df2_mode || df2_num_snapshots <= 0) return;
     if (slot_id < 0 || slot_id >= max_dspark_slots || snap_id < 0 || snap_id >= df2_num_snapshots) return;
     int kv_dim = df2_kv_heads * df2_head_dim;
+    if (df2_kv_fp8) {
+        size_t one_fp8 = (size_t)df2_kv_cap * kv_dim;
+        size_t one_sc = (size_t)df2_kv_cap * df2_kv_heads * sizeof(float);
+        int64_t src_off = (int64_t)snap_id * df2_kv_cap * kv_dim;
+        int64_t dst_off = (int64_t)slot_id * df2_kv_cap * kv_dim;
+        int64_t src_sc = (int64_t)snap_id * df2_kv_cap * df2_kv_heads;
+        int64_t dst_sc = (int64_t)slot_id * df2_kv_cap * df2_kv_heads;
+        for (int i = 0; i < df2_num_layers; ++i) {
+            if (!df2_k_snap_fp8[i] || !df2_v_snap_fp8[i]) continue;
+            CHECK_CUDA(cudaMemcpyAsync(df2_k_cache_fp8[i] + dst_off, df2_k_snap_fp8[i] + src_off, one_fp8, cudaMemcpyDeviceToDevice, s));
+            CHECK_CUDA(cudaMemcpyAsync(df2_v_cache_fp8[i] + dst_off, df2_v_snap_fp8[i] + src_off, one_fp8, cudaMemcpyDeviceToDevice, s));
+            CHECK_CUDA(cudaMemcpyAsync(df2_k_sc[i] + dst_sc, df2_k_sc_snap[i] + src_sc, one_sc, cudaMemcpyDeviceToDevice, s));
+            CHECK_CUDA(cudaMemcpyAsync(df2_v_sc[i] + dst_sc, df2_v_sc_snap[i] + src_sc, one_sc, cudaMemcpyDeviceToDevice, s));
+        }
+        return;
+    }
     size_t one_df2 = (size_t)df2_kv_cap * kv_dim * sizeof(__nv_bfloat16);
     int64_t src_off = (int64_t)snap_id * df2_kv_cap * kv_dim;
     int64_t dst_off = (int64_t)slot_id * df2_kv_cap * kv_dim;
