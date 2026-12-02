@@ -995,6 +995,145 @@ __global__ void qk_norm_rope_batch_kernel(
     ptr[i + half_d] = __float2bfloat16(v0 * sn + v1 * cs);
 }
 
+__global__ void dflash2_block_attn_batch_gqa4_kernel(
+    const __nv_bfloat16* __restrict__ q_blk,
+    const __nv_bfloat16* __restrict__ k_blk,
+    const __nv_bfloat16* __restrict__ v_blk,
+    const __nv_bfloat16* __restrict__ k_cache_base,
+    const __nv_bfloat16* __restrict__ v_cache_base,
+    __nv_bfloat16* __restrict__ out,
+    const int32_t* __restrict__ d_slot_ids,
+    const int32_t* __restrict__ d_anchor_pos,
+    int blk, int B_seq, int cap, int window_size,
+    int n_heads, int n_kv_heads)
+{
+    int kv_h = blockIdx.x;
+    int b = blockIdx.y;
+    if (kv_h >= n_kv_heads || b >= B_seq) return;
+    int t = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int tid = threadIdx.x;
+    int nthreads = blockDim.x;
+
+    int ap = d_anchor_pos[b];
+    int slot_id = d_slot_ids[b];
+    int kv_stride = n_kv_heads * 128;
+    int64_t slot_off = static_cast<int64_t>(slot_id) * cap * kv_stride;
+    const __nv_bfloat16* k_cache = k_cache_base + slot_off;
+    const __nv_bfloat16* v_cache = v_cache_base + slot_off;
+
+    int blk_c_start = (ap + 1 > window_size) ? (ap + 1 - window_size) : 0;
+    int my_c_start = (ap + t + 1 > window_size) ? (ap + t + 1 - window_size) : 0;
+    int c_end = ap;
+    int row_base = b * blk;
+
+    float qv[4][4];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        int h = kv_h * 4 + g;
+        const __nv_bfloat16* q_ptr = q_blk + ((int64_t)(row_base + t) * n_heads + h) * 128;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) qv[g][i] = __bfloat162float(q_ptr[lane + i * 32]);
+    }
+    const float inv_sqrt_d = rsqrtf(128.0f);
+
+    float m_val[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float l_val[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[4][4];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) acc[g][i] = 0.0f;
+    }
+
+    __shared__ __align__(16) __nv_bfloat16 sm_k[32][128];
+    __shared__ __align__(16) __nv_bfloat16 sm_v[32][128];
+
+    for (int k_base = blk_c_start; k_base < c_end; k_base += 32) {
+        int tile_len = min(32, c_end - k_base);
+        int total_u4 = tile_len * 16;
+        for (int idx = tid; idx < total_u4; idx += nthreads) {
+            int kk = idx >> 4;
+            int col = idx & 15;
+            int slot = (k_base + kk) % cap;
+            int64_t base = static_cast<int64_t>(slot) * kv_stride + kv_h * 128;
+            reinterpret_cast<uint4*>(sm_k[kk])[col] = reinterpret_cast<const uint4*>(k_cache + base)[col];
+            reinterpret_cast<uint4*>(sm_v[kk])[col] = reinterpret_cast<const uint4*>(v_cache + base)[col];
+        }
+        __syncthreads();
+        for (int kk = 0; kk < tile_len; ++kk) {
+            if (k_base + kk < my_c_start) continue;
+            float kv0 = __bfloat162float(sm_k[kk][lane + 0]);
+            float kv1 = __bfloat162float(sm_k[kk][lane + 32]);
+            float kv2 = __bfloat162float(sm_k[kk][lane + 64]);
+            float kv3 = __bfloat162float(sm_k[kk][lane + 96]);
+            float vv0 = __bfloat162float(sm_v[kk][lane + 0]);
+            float vv1 = __bfloat162float(sm_v[kk][lane + 32]);
+            float vv2 = __bfloat162float(sm_v[kk][lane + 64]);
+            float vv3 = __bfloat162float(sm_v[kk][lane + 96]);
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                float dot = fmaf(qv[g][0], kv0, fmaf(qv[g][1], kv1, fmaf(qv[g][2], kv2, qv[g][3] * kv3)));
+                dot = __shfl_sync(0xffffffff, ds_warp_sum(dot), 0) * inv_sqrt_d;
+                float nm = fmaxf(m_val[g], dot);
+                float alpha = (l_val[g] > 0.0f) ? expf(m_val[g] - nm) : 0.0f;
+                float beta = expf(dot - nm);
+                l_val[g] = l_val[g] * alpha + beta;
+                acc[g][0] = acc[g][0] * alpha + beta * vv0;
+                acc[g][1] = acc[g][1] * alpha + beta * vv1;
+                acc[g][2] = acc[g][2] * alpha + beta * vv2;
+                acc[g][3] = acc[g][3] * alpha + beta * vv3;
+                m_val[g] = nm;
+            }
+        }
+        __syncthreads();
+    }
+
+    int blk_u4 = blk * 16;
+    for (int idx = tid; idx < blk_u4; idx += nthreads) {
+        int kk = idx >> 4;
+        int col = idx & 15;
+        int64_t base = ((int64_t)(row_base + kk) * n_kv_heads + kv_h) * 128;
+        reinterpret_cast<uint4*>(sm_k[kk])[col] = reinterpret_cast<const uint4*>(k_blk + base)[col];
+        reinterpret_cast<uint4*>(sm_v[kk])[col] = reinterpret_cast<const uint4*>(v_blk + base)[col];
+    }
+    __syncthreads();
+
+    for (int kk = 0; kk < blk; ++kk) {
+        float kv0 = __bfloat162float(sm_k[kk][lane + 0]);
+        float kv1 = __bfloat162float(sm_k[kk][lane + 32]);
+        float kv2 = __bfloat162float(sm_k[kk][lane + 64]);
+        float kv3 = __bfloat162float(sm_k[kk][lane + 96]);
+        float vv0 = __bfloat162float(sm_v[kk][lane + 0]);
+        float vv1 = __bfloat162float(sm_v[kk][lane + 32]);
+        float vv2 = __bfloat162float(sm_v[kk][lane + 64]);
+        float vv3 = __bfloat162float(sm_v[kk][lane + 96]);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            float dot = fmaf(qv[g][0], kv0, fmaf(qv[g][1], kv1, fmaf(qv[g][2], kv2, qv[g][3] * kv3)));
+            dot = __shfl_sync(0xffffffff, ds_warp_sum(dot), 0) * inv_sqrt_d;
+            float nm = fmaxf(m_val[g], dot);
+            float alpha = (l_val[g] > 0.0f) ? expf(m_val[g] - nm) : 0.0f;
+            float beta = expf(dot - nm);
+            l_val[g] = l_val[g] * alpha + beta;
+            acc[g][0] = acc[g][0] * alpha + beta * vv0;
+            acc[g][1] = acc[g][1] * alpha + beta * vv1;
+            acc[g][2] = acc[g][2] * alpha + beta * vv2;
+            acc[g][3] = acc[g][3] * alpha + beta * vv3;
+            m_val[g] = nm;
+        }
+    }
+
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        int h = kv_h * 4 + g;
+        __nv_bfloat16* o_ptr = out + ((int64_t)(row_base + t) * n_heads + h) * 128;
+        float inv_l = (l_val[g] > 0.0f) ? (1.0f / l_val[g]) : 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) o_ptr[lane + i * 32] = __float2bfloat16(acc[g][i] * inv_l);
+    }
+}
+
 __global__ void dflash2_block_attn_batch_kernel(
     const __nv_bfloat16* __restrict__ q_blk,
     const __nv_bfloat16* __restrict__ k_blk,
@@ -2108,9 +2247,9 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
                 df2_x, lw.attn_conv_base, df2_dyn, df2_xc, blk, B_seq, D, df2_group_size, 0);
 
             if (use_nvfp4 && lw.q_fp4) {
-                launch_nvfp4_w4a16_gemm(df2_xc, lw.q_fp4, lw.q_fp4_sc, df2_q, nullptr, total_B, q_dim, D, stream);
-                launch_nvfp4_w4a16_gemm(df2_xc, lw.k_fp4, lw.k_fp4_sc, df2_k, nullptr, total_B, kv_dim, D, stream);
-                launch_nvfp4_w4a16_gemm(df2_xc, lw.v_fp4, lw.v_fp4_sc, df2_v, nullptr, total_B, kv_dim, D, stream);
+                launch_nvfp4_w4a4_gemm(df2_xc, lw.q_fp4, lw.q_fp4_sc, df2_q, nullptr, total_B, q_dim, D, stream);
+                launch_nvfp4_w4a4_gemm(df2_xc, lw.k_fp4, lw.k_fp4_sc, df2_k, nullptr, total_B, kv_dim, D, stream);
+                launch_nvfp4_w4a4_gemm(df2_xc, lw.v_fp4, lw.v_fp4_sc, df2_v, nullptr, total_B, kv_dim, D, stream);
             } else {
                 linear_bf16(df2_xc, lw.q_proj, df2_q, total_B, q_dim, D);
                 linear_bf16(df2_xc, lw.k_proj, df2_k, total_B, kv_dim, D);
@@ -2122,13 +2261,20 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
             qk_norm_rope_batch_kernel<<<dim3(df2_kv_heads, blk, B_seq), df2_head_dim / 2, 0, stream>>>(
                 df2_k, lw.k_norm, d_batch_anchor_pos, blk, B_seq, df2_kv_heads, df2_head_dim, df2_rope_theta, df2_eps);
 
-            dflash2_block_attn_batch_kernel<<<dim3(df2_heads, blk, B_seq), 128, 0, stream>>>(
-                df2_q, df2_k, df2_v, df2_k_cache[i], df2_v_cache[i], df2_attn_out,
-                d_batch_slot_ids, d_batch_anchor_pos, blk, B_seq, df2_kv_cap, df2_window,
-                df2_heads, df2_kv_heads, df2_head_dim);
+            if (df2_head_dim == 128 && df2_heads == df2_kv_heads * 4 && blk <= 8) {
+                dflash2_block_attn_batch_gqa4_kernel<<<dim3(df2_kv_heads, B_seq), blk * 32, 0, stream>>>(
+                    df2_q, df2_k, df2_v, df2_k_cache[i], df2_v_cache[i], df2_attn_out,
+                    d_batch_slot_ids, d_batch_anchor_pos, blk, B_seq, df2_kv_cap, df2_window,
+                    df2_heads, df2_kv_heads);
+            } else {
+                dflash2_block_attn_batch_kernel<<<dim3(df2_heads, blk, B_seq), 128, 0, stream>>>(
+                    df2_q, df2_k, df2_v, df2_k_cache[i], df2_v_cache[i], df2_attn_out,
+                    d_batch_slot_ids, d_batch_anchor_pos, blk, B_seq, df2_kv_cap, df2_window,
+                    df2_heads, df2_kv_heads, df2_head_dim);
+            }
 
             if (use_nvfp4 && lw.o_fp4) {
-                launch_nvfp4_w4a16_gemm(df2_attn_out, lw.o_fp4, lw.o_fp4_sc, df2_proj_out, nullptr, total_B, D, q_dim, stream);
+                launch_nvfp4_w4a4_gemm(df2_attn_out, lw.o_fp4, lw.o_fp4_sc, df2_proj_out, nullptr, total_B, D, q_dim, stream);
             } else {
                 linear_bf16(df2_attn_out, lw.o_proj, df2_proj_out, total_B, D, q_dim);
             }
@@ -2141,10 +2287,10 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
                 df2_x, lw.mlp_conv_base, df2_dyn, df2_xc, blk, B_seq, D, df2_group_size, 0);
 
             if (use_nvfp4 && lw.gate_fp4) {
-                launch_nvfp4_w4a16_gemm(df2_xc, lw.gate_fp4, lw.gate_fp4_sc, df2_mlp_g, nullptr, total_B, df2_inter, D, stream);
-                launch_nvfp4_w4a16_gemm(df2_xc, lw.up_fp4, lw.up_fp4_sc, df2_mlp_u, nullptr, total_B, df2_inter, D, stream);
+                launch_nvfp4_w4a4_gemm(df2_xc, lw.gate_fp4, lw.gate_fp4_sc, df2_mlp_g, nullptr, total_B, df2_inter, D, stream);
+                launch_nvfp4_w4a4_gemm(df2_xc, lw.up_fp4, lw.up_fp4_sc, df2_mlp_u, nullptr, total_B, df2_inter, D, stream);
                 silu_mul_kernel<<<(total_B * df2_inter + 255) / 256, 256, 0, stream>>>(df2_mlp_g, df2_mlp_u, total_B * df2_inter);
-                launch_nvfp4_w4a16_gemm(df2_mlp_g, lw.down_fp4, lw.down_fp4_sc, df2_proj_out, nullptr, total_B, D, df2_inter, stream);
+                launch_nvfp4_w4a4_gemm(df2_mlp_g, lw.down_fp4, lw.down_fp4_sc, df2_proj_out, nullptr, total_B, D, df2_inter, stream);
             } else {
                 linear_bf16(df2_xc, lw.gate_proj, df2_mlp_g, total_B, df2_inter, D);
                 linear_bf16(df2_xc, lw.up_proj, df2_mlp_u, total_B, df2_inter, D);
@@ -2161,7 +2307,7 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
             df2_res, df2_mask_res, B_seq, nd, D);
         launch_rmsnorm(df2_mask_res, df2_final_norm, df2_x, total_nd, D, df2_eps, stream);
         if (use_nvfp4 && d_pruned_unembed_fp4) {
-            launch_nvfp4_w4a16_gemm(df2_x, d_pruned_unembed_fp4, d_pruned_unembed_fp4_sc, nullptr, df2_logits, total_nd, draft_vocab_size, D, stream);
+            launch_nvfp4_w4a4_gemm(df2_x, d_pruned_unembed_fp4, d_pruned_unembed_fp4_sc, nullptr, df2_logits, total_nd, draft_vocab_size, D, stream);
         } else if (target_unembed_bf16x && d_draft_to_target == nullptr && draft_vocab_size == vocab_size && (D % 32) == 0) {
             launch_bf16x_lm_head(df2_x, target_unembed_bf16x, df2_logits, total_nd, draft_vocab_size, D, 0.0f, stream);
         } else {
