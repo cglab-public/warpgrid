@@ -164,6 +164,9 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         unembed_fp4_sc = (uint8_t*)alloc_gpu((size_t)vocab_local * (size_t)(cfg.hidden_size >> 4));
         launch_quantize_bf16_to_nvfp4(unembed_w_local, unembed_fp4, unembed_fp4_sc, vocab_local, cfg.hidden_size, stream);
     }
+    if (head_nvfp4 || dense_nvfp4 || draft_nvfp4) {
+        init_nvfp4_w4a4_scratch();
+    }
 
     // Pre-scale AttnRes queries by 1/sqrt(D)
     float inv_sqrt_d = 1.0f / std::sqrt((float)cfg.hidden_size);
@@ -3539,22 +3542,40 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     }
 
     const int D = cfg.hidden_size;
+    bool seq_force_cpu[kMaxDFlash2Slots] = {};
+    bool any_force_cpu = false;
+    for (int b = 0; b < B && b < kMaxDFlash2Slots; ++b) {
+        float mp = min_ps ? min_ps[b] : 0.0f;
+        const DryRepetitionTracker* dt = dry_trackers ? dry_trackers[b] : nullptr;
+        seq_force_cpu[b] = (mp > 0.0f) || (dt != nullptr && dt->may_penalize_block(h_tokens + b * L + 1, L - 1));
+        if (seq_force_cpu[b]) any_force_cpu = true;
+    }
     const bool use_full_head =
         (unembed_fp4 != nullptr && T <= kSampledVerifyMaxRows) ||
         (unembed_bf16x != nullptr && T >= 9 && T <= kSampledVerifyMaxRows) ||
         (T >= 16 && T <= kSampledVerifyMaxRows);
+    const bool use_bf16_logits = use_full_head && unembed_fp4 != nullptr && tp_size == 1 && !any_force_cpu && T >= 32;
     if (use_full_head) {
-        if (unembed_fp4) {
-            launch_nvfp4_w4a4_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, T, vocab_local, D, stream);
-        } else if (unembed_bf16x) {
-            launch_bf16x_lm_head(d_mlp_in, unembed_bf16x, d_logits, T, vocab_local, D, 0.0f, stream);
+        if (use_bf16_logits) {
+            __nv_bfloat16* d_logits_bf16 = reinterpret_cast<__nv_bfloat16*>(d_logits);
+            launch_nvfp4_w4a4_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, d_logits_bf16, nullptr, T, vocab_local, D, stream);
+            launch_sampled_verify_extract_bf16(
+                d_logits_bf16, d_sampled_summaries, d_sampled_cands,
+                T, 0, vocab_local, vocab_start, cfg.unpadded_vocab_size,
+                cfg.final_logit_softcapping, args, stream);
         } else {
-            linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
+            if (unembed_fp4) {
+                launch_nvfp4_w4a4_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, T, vocab_local, D, stream);
+            } else if (unembed_bf16x) {
+                launch_bf16x_lm_head(d_mlp_in, unembed_bf16x, d_logits, T, vocab_local, D, 0.0f, stream);
+            } else {
+                linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
+            }
+            launch_sampled_verify_extract(
+                d_logits, d_sampled_summaries, d_sampled_cands,
+                T, 0, vocab_local, vocab_start, cfg.unpadded_vocab_size,
+                cfg.final_logit_softcapping, args, stream);
         }
-        launch_sampled_verify_extract(
-            d_logits, d_sampled_summaries, d_sampled_cands,
-            T, 0, vocab_local, vocab_start, cfg.unpadded_vocab_size,
-            cfg.final_logit_softcapping, args, stream);
     } else {
         for (int off = 0; off < T; off += 8) {
             int chunk = std::min(8, T - off);
@@ -3565,13 +3586,6 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
                 chunk, off, vocab_local, vocab_start, cfg.unpadded_vocab_size,
                 cfg.final_logit_softcapping, args, stream);
         }
-    }
-
-    bool seq_force_cpu[kMaxDFlash2Slots] = {};
-    for (int b = 0; b < B && b < kMaxDFlash2Slots; ++b) {
-        float mp = min_ps ? min_ps[b] : 0.0f;
-        const DryRepetitionTracker* dt = dry_trackers ? dry_trackers[b] : nullptr;
-        seq_force_cpu[b] = (mp > 0.0f) || (dt != nullptr && dt->may_penalize_block(h_tokens + b * L + 1, L - 1));
     }
 
     bool seq_ok[kMaxDFlash2Slots] = {};
@@ -3673,15 +3687,30 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     const size_t V = (size_t)cfg.unpadded_vocab_size;
     if (tp_size == 1 && use_full_head) {
         std::vector<float> seq_logits((size_t)L * V);
+        std::vector<__nv_bfloat16> seq_logits_bf16;
+        if (use_bf16_logits) seq_logits_bf16.resize((size_t)L * V);
         for (int b = B - 1; b >= 0; --b) {
             if (seq_ok[b]) continue;
             *rngs[b] = saved_rngs[(size_t)b];
-            CHECK_CUDA(cudaMemcpyAsync(
-                seq_logits.data(),
-                d_logits + (size_t)b * (size_t)L * V,
-                (size_t)L * V * sizeof(float),
-                cudaMemcpyDeviceToHost, stream));
-            CHECK_CUDA(cudaStreamSynchronize(stream));
+            if (use_bf16_logits) {
+                const __nv_bfloat16* d_logits_bf16 = reinterpret_cast<const __nv_bfloat16*>(d_logits);
+                CHECK_CUDA(cudaMemcpyAsync(
+                    seq_logits_bf16.data(),
+                    d_logits_bf16 + (size_t)b * (size_t)L * V,
+                    (size_t)L * V * sizeof(__nv_bfloat16),
+                    cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                for (size_t idx = 0; idx < seq_logits.size(); ++idx) {
+                    seq_logits[idx] = __bfloat162float(seq_logits_bf16[idx]);
+                }
+            } else {
+                CHECK_CUDA(cudaMemcpyAsync(
+                    seq_logits.data(),
+                    d_logits + (size_t)b * (size_t)L * V,
+                    (size_t)L * V * sizeof(float),
+                    cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+            }
             int tk = top_ks ? top_ks[b] : 0;
             float mp = min_ps ? min_ps[b] : 0.0f;
             const DryRepetitionTracker* dt = dry_trackers ? dry_trackers[b] : nullptr;

@@ -76,6 +76,25 @@ void launch_dflash2_block_attn(
     int n_heads, int n_kv_heads, int head_dim, cudaStream_t stream,
     float* split_scratch = nullptr);
 
+void launch_dflash2_block_attn_fp8_tc(
+    const __nv_bfloat16* q_blk, const __nv_bfloat16* k_blk, const __nv_bfloat16* v_blk,
+    const uint8_t* k_cache_fp8, const uint8_t* v_cache_fp8,
+    const float* k_scale_fp8, const float* v_scale_fp8,
+    __nv_bfloat16* out,
+    int anchor_pos, const int32_t* d_slot_ids, const int32_t* d_anchor_pos,
+    int blk, int B_seq, int cap, int window_size,
+    int n_heads, int n_kv_heads, int head_dim,
+    float* split_scratch, cudaStream_t stream);
+
+void launch_dflash2_block_attn_bf16_tc(
+    const __nv_bfloat16* q_blk, const __nv_bfloat16* k_blk, const __nv_bfloat16* v_blk,
+    const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+    __nv_bfloat16* out,
+    int anchor_pos, const int32_t* d_slot_ids, const int32_t* d_anchor_pos,
+    int blk, int B_seq, int cap, int window_size,
+    int n_heads, int n_kv_heads, int head_dim,
+    float* split_scratch, cudaStream_t stream);
+
 void launch_dflash2_topk16(
     float* logits, float* top_vals, int32_t* top_ids,
     const int32_t* draft_to_target, int M, int V, cudaStream_t stream);
@@ -216,6 +235,15 @@ public:
     __nv_bfloat16* df2_v_cache[5] = {};
     __nv_bfloat16* df2_k_snap[5] = {};
     __nv_bfloat16* df2_v_snap[5] = {};
+    bool df2_kv_fp8 = false;
+    uint8_t* df2_k_cache_fp8[5] = {};
+    uint8_t* df2_v_cache_fp8[5] = {};
+    float* df2_k_sc[5] = {};
+    float* df2_v_sc[5] = {};
+    uint8_t* df2_k_snap_fp8[5] = {};
+    uint8_t* df2_v_snap_fp8[5] = {};
+    float* df2_k_sc_snap[5] = {};
+    float* df2_v_sc_snap[5] = {};
     int df2_num_snapshots = 0;
 
     __nv_bfloat16* df2_ctx_cat = nullptr;
