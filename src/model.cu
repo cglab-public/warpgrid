@@ -620,11 +620,23 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         vc.is_local = cfg.is_local(lid);
         vc.cap = vc.is_local ? (cfg.sliding_window_size + max_batch_tokens) : (max_blocks_per_seq * 64);
         if (vc.is_local) {
-            size_t kv_sz = (size_t)max_slots * vc.cap * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
-            vc.k_cache = (__nv_bfloat16*)alloc_gpu(kv_sz);
-            vc.v_cache = (__nv_bfloat16*)alloc_gpu(kv_sz);
-            kv_bytes_total += 2 * kv_sz;
-            fixed_kv_bytes += 2 * kv_sz;
+            if (local_kv_fp8) {
+                size_t total_pos = (size_t)max_slots * vc.cap;
+                size_t kv_fp8_sz = total_pos * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint8_t);
+                size_t sc_sz = total_pos * cfg.num_key_value_heads * sizeof(float);
+                vc.k_cache_fp8 = (uint8_t*)alloc_gpu(kv_fp8_sz);
+                vc.v_cache_fp8 = (uint8_t*)alloc_gpu(kv_fp8_sz);
+                vc.k_scale_fp8 = (float*)alloc_gpu(sc_sz);
+                vc.v_scale_fp8 = (float*)alloc_gpu(sc_sz);
+                kv_bytes_total += 2 * kv_fp8_sz + 2 * sc_sz;
+                fixed_kv_bytes += 2 * kv_fp8_sz + 2 * sc_sz;
+            } else {
+                size_t kv_sz = (size_t)max_slots * vc.cap * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+                vc.k_cache = (__nv_bfloat16*)alloc_gpu(kv_sz);
+                vc.v_cache = (__nv_bfloat16*)alloc_gpu(kv_sz);
+                kv_bytes_total += 2 * kv_sz;
+                fixed_kv_bytes += 2 * kv_sz;
+            }
         } else {
             ++num_global_visits;
         }
@@ -641,11 +653,23 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         vc.mlp_conv_snap = (__nv_bfloat16*)alloc_gpu((size_t)n_ds * 8 * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
 
         if (vc.is_local) {
-            size_t kv_sz = (size_t)num_snapshots * vc.cap * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
-            vc.local_k_prefill_snap = (__nv_bfloat16*)alloc_gpu(kv_sz);
-            vc.local_v_prefill_snap = (__nv_bfloat16*)alloc_gpu(kv_sz);
-            kv_bytes_total += 2 * kv_sz;
-            fixed_kv_bytes += 2 * kv_sz;
+            if (local_kv_fp8) {
+                size_t snap_pos = (size_t)num_snapshots * vc.cap;
+                size_t kv_fp8_sz = snap_pos * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint8_t);
+                size_t sc_sz = snap_pos * cfg.num_key_value_heads * sizeof(float);
+                vc.local_k_prefill_snap_fp8 = (uint8_t*)alloc_gpu(kv_fp8_sz);
+                vc.local_v_prefill_snap_fp8 = (uint8_t*)alloc_gpu(kv_fp8_sz);
+                vc.local_k_sc_prefill_snap = (float*)alloc_gpu(sc_sz);
+                vc.local_v_sc_prefill_snap = (float*)alloc_gpu(sc_sz);
+                kv_bytes_total += 2 * kv_fp8_sz + 2 * sc_sz;
+                fixed_kv_bytes += 2 * kv_fp8_sz + 2 * sc_sz;
+            } else {
+                size_t kv_sz = (size_t)num_snapshots * vc.cap * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+                vc.local_k_prefill_snap = (__nv_bfloat16*)alloc_gpu(kv_sz);
+                vc.local_v_prefill_snap = (__nv_bfloat16*)alloc_gpu(kv_sz);
+                kv_bytes_total += 2 * kv_sz;
+                fixed_kv_bytes += 2 * kv_sz;
+            }
         }
         vc.k_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)num_snapshots * 3 * kv_dim * sizeof(__nv_bfloat16));
         vc.v_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)num_snapshots * 3 * kv_dim * sizeof(__nv_bfloat16));
@@ -900,11 +924,24 @@ void Inkling2Model::save_boundary_snapshot(int slot_id, int snap_id) {
     int D = cfg.hidden_size;
     for (auto& vc : caches) {
         if (vc.is_local) {
-            size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(__nv_bfloat16);
-            int64_t src_off = (int64_t)slot_id * vc.cap * kv_dim;
-            int64_t dst_off = (int64_t)snap_id * vc.cap * kv_dim;
-            CHECK_CUDA(cudaMemcpyAsync(vc.local_k_prefill_snap + dst_off, vc.k_cache + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
-            CHECK_CUDA(cudaMemcpyAsync(vc.local_v_prefill_snap + dst_off, vc.v_cache + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
+            if (vc.k_cache_fp8) {
+                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(uint8_t);
+                size_t one_sc = (size_t)vc.cap * cfg.num_key_value_heads * sizeof(float);
+                int64_t src_off = (int64_t)slot_id * vc.cap * kv_dim;
+                int64_t dst_off = (int64_t)snap_id * vc.cap * kv_dim;
+                int64_t sc_src = (int64_t)slot_id * vc.cap * cfg.num_key_value_heads;
+                int64_t sc_dst = (int64_t)snap_id * vc.cap * cfg.num_key_value_heads;
+                CHECK_CUDA(cudaMemcpyAsync(vc.local_k_prefill_snap_fp8 + dst_off, vc.k_cache_fp8 + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(vc.local_v_prefill_snap_fp8 + dst_off, vc.v_cache_fp8 + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(vc.local_k_sc_prefill_snap + sc_dst, vc.k_scale_fp8 + sc_src, one_sc, cudaMemcpyDeviceToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(vc.local_v_sc_prefill_snap + sc_dst, vc.v_scale_fp8 + sc_src, one_sc, cudaMemcpyDeviceToDevice, stream));
+            } else {
+                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(__nv_bfloat16);
+                int64_t src_off = (int64_t)slot_id * vc.cap * kv_dim;
+                int64_t dst_off = (int64_t)snap_id * vc.cap * kv_dim;
+                CHECK_CUDA(cudaMemcpyAsync(vc.local_k_prefill_snap + dst_off, vc.k_cache + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(vc.local_v_prefill_snap + dst_off, vc.v_cache + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
+            }
         }
         int64_t k_src = (int64_t)slot_id * 3 * kv_dim;
         int64_t k_dst = (int64_t)snap_id * 3 * kv_dim;
@@ -931,11 +968,24 @@ void Inkling2Model::restore_boundary_snapshot(int slot_id, int snap_id) {
     int D = cfg.hidden_size;
     for (auto& vc : caches) {
         if (vc.is_local) {
-            size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(__nv_bfloat16);
-            int64_t src_off = (int64_t)snap_id * vc.cap * kv_dim;
-            int64_t dst_off = (int64_t)slot_id * vc.cap * kv_dim;
-            CHECK_CUDA(cudaMemcpyAsync(vc.k_cache + dst_off, vc.local_k_prefill_snap + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
-            CHECK_CUDA(cudaMemcpyAsync(vc.v_cache + dst_off, vc.local_v_prefill_snap + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
+            if (vc.k_cache_fp8) {
+                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(uint8_t);
+                size_t one_sc = (size_t)vc.cap * cfg.num_key_value_heads * sizeof(float);
+                int64_t src_off = (int64_t)snap_id * vc.cap * kv_dim;
+                int64_t dst_off = (int64_t)slot_id * vc.cap * kv_dim;
+                int64_t sc_src = (int64_t)snap_id * vc.cap * cfg.num_key_value_heads;
+                int64_t sc_dst = (int64_t)slot_id * vc.cap * cfg.num_key_value_heads;
+                CHECK_CUDA(cudaMemcpyAsync(vc.k_cache_fp8 + dst_off, vc.local_k_prefill_snap_fp8 + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(vc.v_cache_fp8 + dst_off, vc.local_v_prefill_snap_fp8 + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(vc.k_scale_fp8 + sc_dst, vc.local_k_sc_prefill_snap + sc_src, one_sc, cudaMemcpyDeviceToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(vc.v_scale_fp8 + sc_dst, vc.local_v_sc_prefill_snap + sc_src, one_sc, cudaMemcpyDeviceToDevice, stream));
+            } else {
+                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(__nv_bfloat16);
+                int64_t src_off = (int64_t)snap_id * vc.cap * kv_dim;
+                int64_t dst_off = (int64_t)slot_id * vc.cap * kv_dim;
+                CHECK_CUDA(cudaMemcpyAsync(vc.k_cache + dst_off, vc.local_k_prefill_snap + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(vc.v_cache + dst_off, vc.local_v_prefill_snap + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
+            }
         }
         int64_t k_src = (int64_t)snap_id * 3 * kv_dim;
         int64_t k_dst = (int64_t)slot_id * 3 * kv_dim;
@@ -1681,10 +1731,11 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
         int64_t kv_slot_off = (int64_t)slot_id * vc.cap * kv_dim;
         __nv_bfloat16* slot_k_cache = vc.k_cache ? (vc.k_cache + kv_slot_off) : nullptr;
         __nv_bfloat16* slot_v_cache = vc.v_cache ? (vc.v_cache + kv_slot_off) : nullptr;
-        uint8_t* slot_k_fp8 = vc.k_cache_fp8;
-        uint8_t* slot_v_fp8 = vc.v_cache_fp8;
-        float* slot_k_sc = vc.k_scale_fp8;
-        float* slot_v_sc = vc.v_scale_fp8;
+        int64_t sc_slot_off = (int64_t)slot_id * vc.cap * cfg.num_key_value_heads;
+        uint8_t* slot_k_fp8 = (vc.k_cache_fp8 && lw.is_local) ? (vc.k_cache_fp8 + kv_slot_off) : vc.k_cache_fp8;
+        uint8_t* slot_v_fp8 = (vc.v_cache_fp8 && lw.is_local) ? (vc.v_cache_fp8 + kv_slot_off) : vc.v_cache_fp8;
+        float* slot_k_sc = (vc.k_scale_fp8 && lw.is_local) ? (vc.k_scale_fp8 + sc_slot_off) : vc.k_scale_fp8;
+        float* slot_v_sc = (vc.v_scale_fp8 && lw.is_local) ? (vc.v_scale_fp8 + sc_slot_off) : vc.v_scale_fp8;
         const int32_t* slot_bt = (!lw.is_local) ? (d_block_tables + (int64_t)slot_id * max_blocks_per_seq) : nullptr;
         __nv_bfloat16* slot_k_cs = vc.k_conv_state + (int64_t)slot_id * 3 * kv_dim;
         __nv_bfloat16* slot_v_cs = vc.v_conv_state + (int64_t)slot_id * 3 * kv_dim;

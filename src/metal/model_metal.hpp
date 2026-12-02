@@ -37,6 +37,7 @@ public:
     bool draft_nvfp4 = false;
     bool dense_nvfp4 = false;
     bool moe_nvfp4 = false;
+    bool local_kv_fp8 = false;
     double kv_budget_gb = 0.0;
     bool profile_stages = false;
 

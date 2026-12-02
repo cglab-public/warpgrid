@@ -537,8 +537,13 @@ inline int select_batch_verify_k(bool is_dflash2, int batch_size, int max_draft_
 inline int select_adaptive_batch_verify_k(bool is_dflash2, int batch_size, int vcap_k) {
     if (!is_dflash2 || vcap_k <= 1) return vcap_k;
     if (batch_size > 24) return std::min(vcap_k, 4);
-    if (batch_size >= 8) return std::min(vcap_k, 5);
     return vcap_k;
+}
+
+inline bool should_use_batch_vcap(bool is_dflash2, int batch_size, bool any_stochastic) {
+    if (!is_dflash2 || batch_size <= 0) return false;
+    if (batch_size == 1) return true;
+    return !any_stochastic && batch_size < 8;
 }
 
 inline int compute_paged_kv_blocks(
