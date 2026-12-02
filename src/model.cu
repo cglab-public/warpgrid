@@ -1826,7 +1826,7 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
 
         static const bool disable_inline_verify_rel =
             (getenv("WARPGRID_NO_INLINE_VERIFY_REL") != nullptr && atoi(getenv("WARPGRID_NO_INLINE_VERIFY_REL")) != 0);
-        bool inline_rel_verify = (!disable_inline_verify_rel && T >= 1 && T <= 10 &&
+        bool inline_rel_verify = (has_fp8_tc && !disable_inline_verify_rel && T >= 1 && T <= 10 &&
                                   cfg.head_dim == 128 &&
                                   cfg.num_attention_heads == cfg.num_key_value_heads * 3 &&
                                   cfg.d_rel == 16 && cfg.rel_extent > 0 &&
@@ -3391,7 +3391,7 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
             (getenv("WARPGRID_BATCH_ATTN_NO_TC") != nullptr && atoi(getenv("WARPGRID_BATCH_ATTN_NO_TC")) != 0);
         static const bool disable_inline_batch_rel =
             (getenv("WARPGRID_NO_INLINE_VERIFY_REL") != nullptr && atoi(getenv("WARPGRID_NO_INLINE_VERIFY_REL")) != 0);
-        bool inline_rel_batch = (!disable_batch_fp8_tc && !disable_inline_batch_rel &&
+        bool inline_rel_batch = (has_fp8_tc && !disable_batch_fp8_tc && !disable_inline_batch_rel &&
                                  cfg.head_dim == 128 &&
                                  cfg.num_attention_heads == cfg.num_key_value_heads * 3 &&
                                  cfg.d_rel == 16 && cfg.rel_extent > 0 &&

@@ -5129,7 +5129,7 @@ static void test_spark_architectural_trio_inline_rel_k256_moe_and_df2_head() {
     cudaStream_t st = nullptr;
     CHECK_CUDA_TEST(cudaStreamCreate(&st));
 
-    {
+    if (test_device_has_fp8_tc()) {
         const int n_heads = 24;
         const int n_kv_heads = 8;
         const int head_dim = 128;

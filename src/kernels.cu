@@ -7943,7 +7943,7 @@ void launch_attention(
             n_heads, n_kv_heads, head_dim, rel_extent, block_table);
         attn_decode_merge_kernel<<<n_heads, 32, 0, stream>>>(
             split_scratch, gate, sinks, out, num_splits, n_heads, head_dim);
-    } else if (T >= 16 && head_dim == 128 && n_heads == n_kv_heads * 3 &&
+    } else if (device_has_fp8_tc() && T >= 16 && head_dim == 128 && n_heads == n_kv_heads * 3 &&
                !is_local && k_cache_fp8 != nullptr && v_cache_fp8 != nullptr && block_table != nullptr) {
         static bool smem_set_fa2_fp8 = false;
         const size_t smem_bytes = 76800;
@@ -15536,7 +15536,7 @@ void launch_attention_batch_verify(
             return;
         }
         static const bool disable_local_tc = (getenv("WARPGRID_BATCH_LOCAL_ATTN_NO_TC") != nullptr && atoi(getenv("WARPGRID_BATCH_LOCAL_ATTN_NO_TC")) != 0);
-        if (!disable_fp8_tc && is_local && k_cache_fp8_pool != nullptr && v_cache_fp8_pool != nullptr) {
+        if (device_has_fp8_tc() && !disable_fp8_tc && is_local && k_cache_fp8_pool != nullptr && v_cache_fp8_pool != nullptr) {
             set_attn_fp8_tc_carveout();
             int num_splits = max(1, min(6, 96 / max(1, n_kv_heads * B)));
             __nv_bfloat16* direct_out = (num_splits == 1) ? out : nullptr;
