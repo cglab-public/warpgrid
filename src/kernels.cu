@@ -5680,7 +5680,7 @@ __global__ void __launch_bounds__(384, 1) attn_prefill_fa2_fp8_gqa3_kernel(
     fa2_store_gated_mxfp8(o_acc, 2, inv_l1, g_row1, o_row1, out_fp8, out_scale_swiz, t1, T, M_pad, n_heads, h, lane, tid);
 }
 
-template <int M_TILES>
+template <int M_TILES, bool IS_LOCAL = false>
 __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
     const __nv_bfloat16* __restrict__ Q,
     const uint8_t* __restrict__ k_cache_fp8,
@@ -5694,7 +5694,9 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
     const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ d_slot_ids = nullptr,
     int max_blocks_per_seq = 0,
-    int B = 1)
+    int B = 1,
+    int cache_cap = 0,
+    int window_size = 0)
 {
     constexpr int NWARPS = M_TILES * 2;
     constexpr int NTHREADS = NWARPS * 32;
@@ -5706,7 +5708,15 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
         kv_h = blockIdx.x % n_kv_heads;
         if (b >= B || s >= num_splits) return;
         int slot = d_slot_ids[b];
-        block_table = block_table + static_cast<int64_t>(slot) * max_blocks_per_seq;
+        if constexpr (IS_LOCAL) {
+            int64_t slot_pos_off = static_cast<int64_t>(slot) * cache_cap;
+            k_cache_fp8 = k_cache_fp8 + slot_pos_off * n_kv_heads * 128;
+            v_cache_fp8 = v_cache_fp8 + slot_pos_off * n_kv_heads * 128;
+            k_scale_fp8 = k_scale_fp8 + slot_pos_off * n_kv_heads;
+            v_scale_fp8 = v_scale_fp8 + slot_pos_off * n_kv_heads;
+        } else {
+            block_table = block_table + static_cast<int64_t>(slot) * max_blocks_per_seq;
+        }
         Q = Q + static_cast<int64_t>(b) * T * n_heads * 128;
         rel_logits = rel_logits + static_cast<int64_t>(b) * T * n_heads * rel_extent;
         split_scratch = split_scratch + static_cast<int64_t>(b) * T * n_heads * num_splits * 130;
@@ -5720,8 +5730,9 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
     const int M_q = T * 3;
 
     const int sp = d_slot_ids ? d_pos[b] : (d_pos ? *d_pos : start_pos);
+    const int blk_k_start = IS_LOCAL ? max(0, sp - window_size + 1) : 0;
     const int blk_k_end = sp + T;
-    const int total_pages = (blk_k_end + 63) >> 6;
+    const int total_pages = ((blk_k_end - blk_k_start) + 63) >> 6;
     const int pages_per_split = (total_pages + num_splits - 1) / num_splits;
     const int p_start = s * pages_per_split;
     const int p_end = min(total_pages, p_start + pages_per_split);
@@ -5861,13 +5872,14 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
 
     const int num_tiles = p_end - p_start;
     {
-        int kb0 = p_start << 6;
+        int kb0 = blk_k_start + (p_start << 6);
         int k_len0 = min(64, blk_k_end - kb0);
-        int64_t page0 = (int64_t)block_table[p_start] * 64;
+        int64_t page0 = IS_LOCAL ? 0 : ((int64_t)block_table[p_start] * 64);
         if (tid_blk < 64) {
             int bk = tid_blk;
             if (bk < k_len0) {
-                int64_t sc_idx = (page0 + bk) * n_kv_heads + kv_h;
+                int64_t pos_idx = IS_LOCAL ? static_cast<int64_t>((kb0 + bk) % cache_cap) : (page0 + bk);
+                int64_t sc_idx = pos_idx * n_kv_heads + kv_h;
                 cp_async_ca_4(&sm_k_scale_buf[bk], k_scale_fp8 + sc_idx);
                 cp_async_ca_4(&sm_v_scale_buf[bk], v_scale_fp8 + sc_idx);
             } else {
@@ -5883,7 +5895,8 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
             uint8_t* kdst = sm_K_buf + bk * 128 + (swz_d16 << 4);
             uint8_t* vdst = sm_V_raw_buf + bk * 128 + (swz_d16 << 4);
             if (bk < k_len0) {
-                int64_t sc_idx = (page0 + bk) * n_kv_heads + kv_h;
+                int64_t pos_idx = IS_LOCAL ? static_cast<int64_t>((kb0 + bk) % cache_cap) : (page0 + bk);
+                int64_t sc_idx = pos_idx * n_kv_heads + kv_h;
                 cp_async_cg_16(kdst, k_cache_fp8 + sc_idx * 128 + (d16 << 4));
                 cp_async_cg_16(vdst, v_cache_fp8 + sc_idx * 128 + (d16 << 4));
             } else {
@@ -5896,7 +5909,7 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
 
     for (int tile_i = 0; tile_i < num_tiles; ++tile_i) {
         int page_idx = p_start + tile_i;
-        int kb = page_idx << 6;
+        int kb = blk_k_start + (page_idx << 6);
         int k_len = min(64, blk_k_end - kb);
         int cur = tile_i & 1;
         int nxt = cur ^ 1;
@@ -5908,7 +5921,7 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
         if (tile_i + 1 < num_tiles) {
             int kb_nxt = kb + 64;
             int k_len_nxt = min(64, blk_k_end - kb_nxt);
-            int64_t page_nxt = (int64_t)block_table[page_idx + 1] * 64;
+            int64_t page_nxt = IS_LOCAL ? 0 : ((int64_t)block_table[page_idx + 1] * 64);
             uint8_t* sm_K_nxt = sm_K_buf + nxt * 8192;
             uint8_t* sm_V_raw_nxt = sm_V_raw_buf + nxt * 8192;
             float* sm_ks_nxt = sm_k_scale_buf + nxt * 64;
@@ -5916,7 +5929,8 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
             if (tid_blk < 64) {
                 int bk = tid_blk;
                 if (bk < k_len_nxt) {
-                    int64_t sc_idx = (page_nxt + bk) * n_kv_heads + kv_h;
+                    int64_t pos_idx = IS_LOCAL ? static_cast<int64_t>((kb_nxt + bk) % cache_cap) : (page_nxt + bk);
+                    int64_t sc_idx = pos_idx * n_kv_heads + kv_h;
                     cp_async_ca_4(&sm_ks_nxt[bk], k_scale_fp8 + sc_idx);
                     cp_async_ca_4(&sm_vs_nxt[bk], v_scale_fp8 + sc_idx);
                 } else {
@@ -5932,7 +5946,8 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
                 uint8_t* kdst = sm_K_nxt + bk * 128 + (swz_d16 << 4);
                 uint8_t* vdst = sm_V_raw_nxt + bk * 128 + (swz_d16 << 4);
                 if (bk < k_len_nxt) {
-                    int64_t sc_idx = (page_nxt + bk) * n_kv_heads + kv_h;
+                    int64_t pos_idx = IS_LOCAL ? static_cast<int64_t>((kb_nxt + bk) % cache_cap) : (page_nxt + bk);
+                    int64_t sc_idx = pos_idx * n_kv_heads + kv_h;
                     cp_async_cg_16(kdst, k_cache_fp8 + sc_idx * 128 + (d16 << 4));
                     cp_async_cg_16(vdst, v_cache_fp8 + sc_idx * 128 + (d16 << 4));
                 } else {
@@ -6001,7 +6016,8 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
             }
         }
 
-        const bool full_valid = (k_len == 64) && (sp >= kb + 63);
+        const int max_win_start = IS_LOCAL ? max(0, sp + T - 1 - window_size + 1) : 0;
+        const bool full_valid = (k_len == 64) && (sp >= kb + 63) && (!IS_LOCAL || kb >= max_win_start);
         const bool blk_has_rel = (rel_logits != nullptr) && (sp + T - 1 >= kb) && (sp - (kb + 63) < rel_extent);
 
         float rm0 = -1e30f;
@@ -6027,6 +6043,8 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
         } else {
             int q_pos0 = sp + t0;
             int q_pos1 = sp + t1;
+            int ks0_win = IS_LOCAL ? max(0, q_pos0 - window_size + 1) : 0;
+            int ks1_win = IS_LOCAL ? max(0, q_pos1 - window_size + 1) : 0;
             const __nv_bfloat16* rel_row0 = (rel_logits && r0 < M_q) ? (rel_logits + ((int64_t)t0 * n_heads + h0) * rel_extent) : nullptr;
             const __nv_bfloat16* rel_row1 = (rel_logits && r1 < M_q) ? (rel_logits + ((int64_t)t1 * n_heads + h1) * rel_extent) : nullptr;
             vmask0 = 0u;
@@ -6044,10 +6062,10 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
 
                 int kp0 = kb + c0;
                 int kp1 = kb + c1;
-                bool v00 = (r0 < M_q) && (c0 < k_len) && (kp0 <= q_pos0);
-                bool v01 = (r0 < M_q) && (c1 < k_len) && (kp1 <= q_pos0);
-                bool v10 = (r1 < M_q) && (c0 < k_len) && (kp0 <= q_pos1);
-                bool v11 = (r1 < M_q) && (c1 < k_len) && (kp1 <= q_pos1);
+                bool v00 = (r0 < M_q) && (c0 < k_len) && (kp0 >= ks0_win) && (kp0 <= q_pos0);
+                bool v01 = (r0 < M_q) && (c1 < k_len) && (kp1 >= ks0_win) && (kp1 <= q_pos0);
+                bool v10 = (r1 < M_q) && (c0 < k_len) && (kp0 >= ks1_win) && (kp0 <= q_pos1);
+                bool v11 = (r1 < M_q) && (c1 < k_len) && (kp1 >= ks1_win) && (kp1 <= q_pos1);
 
                 if (rel_row0) {
                     int d00 = q_pos0 - kp0;
@@ -6294,22 +6312,49 @@ void launch_attention(
     int qrgs_stride,
     uint8_t* out_fp8, uint8_t* out_scale_swiz)
 {
-    if (T >= 1 && T <= 10 && !is_local && head_dim == 128 && n_heads == n_kv_heads * 3 &&
-        k_cache_fp8 != nullptr && v_cache_fp8 != nullptr && block_table != nullptr &&
-        split_scratch != nullptr && qrgs_stride == 0) {
-        int num_splits = (n_kv_heads <= 4) ? 24 : 12;
+    if (T >= 1 && T <= 10 && head_dim == 128 && n_heads == n_kv_heads * 3 &&
+        k_cache_fp8 != nullptr && v_cache_fp8 != nullptr &&
+        split_scratch != nullptr && qrgs_stride == 0 &&
+        (is_local || block_table != nullptr)) {
+        if (is_local) {
+            int num_splits = (n_kv_heads <= 4) ? 12 : 6;
+            if (!d_pos) {
+                int k_start = max(0, start_pos - window_size + 1);
+                int total_pages = ((start_pos + T - k_start) + 63) >> 6;
+                num_splits = max(1, min(num_splits, total_pages));
+            }
+            if (T <= 5) {
+                attn_decode_verify_fp8_tc_gqa3_split_kernel<1, true><<<dim3(n_kv_heads, num_splits), 64, 0, stream>>>(
+                    Q, k_cache_fp8, v_cache_fp8, k_scale_fp8, v_scale_fp8,
+                    rel_logits, split_scratch,
+                    start_pos, d_pos, T, num_splits,
+                    n_heads, n_kv_heads, rel_extent, nullptr,
+                    nullptr, 0, 1, cache_cap, window_size);
+            } else {
+                attn_decode_verify_fp8_tc_gqa3_split_kernel<2, true><<<dim3(n_kv_heads, num_splits), 128, 0, stream>>>(
+                    Q, k_cache_fp8, v_cache_fp8, k_scale_fp8, v_scale_fp8,
+                    rel_logits, split_scratch,
+                    start_pos, d_pos, T, num_splits,
+                    n_heads, n_kv_heads, rel_extent, nullptr,
+                    nullptr, 0, 1, cache_cap, window_size);
+            }
+            attn_small_t_gqa3_merge_kernel<<<dim3(n_heads, T), 32, 0, stream>>>(
+                split_scratch, gate, sinks, out, num_splits, n_heads);
+            return;
+        }
+        int num_splits = (n_kv_heads <= 4) ? 24 : 18;
         if (!d_pos) {
             int total_pages = (start_pos + T + 63) >> 6;
             num_splits = max(1, min(num_splits, total_pages));
         }
         if (T <= 5) {
-            attn_decode_verify_fp8_tc_gqa3_split_kernel<1><<<dim3(n_kv_heads, num_splits), 64, 0, stream>>>(
+            attn_decode_verify_fp8_tc_gqa3_split_kernel<1, false><<<dim3(n_kv_heads, num_splits), 64, 0, stream>>>(
                 Q, k_cache_fp8, v_cache_fp8, k_scale_fp8, v_scale_fp8,
                 rel_logits, split_scratch,
                 start_pos, d_pos, T, num_splits,
                 n_heads, n_kv_heads, rel_extent, block_table);
         } else {
-            attn_decode_verify_fp8_tc_gqa3_split_kernel<2><<<dim3(n_kv_heads, num_splits), 128, 0, stream>>>(
+            attn_decode_verify_fp8_tc_gqa3_split_kernel<2, false><<<dim3(n_kv_heads, num_splits), 128, 0, stream>>>(
                 Q, k_cache_fp8, v_cache_fp8, k_scale_fp8, v_scale_fp8,
                 rel_logits, split_scratch,
                 start_pos, d_pos, T, num_splits,
@@ -11375,7 +11420,7 @@ void launch_moe_fused_tc_nvfp4(
     int q_threads = (K_s <= 512) ? ((K_s + 31) & ~31) : 128;
     quantize_bf16_to_nvfp4_rowwise_kernel<<<dim3((K_s + q_threads - 1) / q_threads, T), q_threads, 0, stream>>>(
         x, x_fp4, x_scale, T, D);
-    static const int bm16_max_t = (getenv("WARPGRID_MOE_BM16_MAX_T") != nullptr) ? atoi(getenv("WARPGRID_MOE_BM16_MAX_T")) : 64;
+    static const int bm16_max_t = (getenv("WARPGRID_MOE_BM16_MAX_T") != nullptr) ? atoi(getenv("WARPGRID_MOE_BM16_MAX_T")) : 256;
     static const int bm32_max_t = (getenv("WARPGRID_MOE_BM32_MAX_T") != nullptr) ? atoi(getenv("WARPGRID_MOE_BM32_MAX_T")) : 0;
     if (T <= 16 || (T <= bm16_max_t && T * K <= E * 16)) {
         int max_tiles = (T * K + 15) / 16 + E;
@@ -13371,6 +13416,27 @@ void launch_attention_batch_verify(
             return;
         }
         static const bool disable_local_tc = (getenv("WARPGRID_BATCH_LOCAL_ATTN_NO_TC") != nullptr && atoi(getenv("WARPGRID_BATCH_LOCAL_ATTN_NO_TC")) != 0);
+        if (!disable_fp8_tc && is_local && k_cache_fp8_pool != nullptr && v_cache_fp8_pool != nullptr) {
+            int num_splits = max(1, min(6, 48 / max(1, n_kv_heads * B)));
+            if (L <= 5) {
+                attn_decode_verify_fp8_tc_gqa3_split_kernel<1, true><<<dim3(n_kv_heads * B, num_splits), 64, 0, stream>>>(
+                    Q, k_cache_fp8_pool, v_cache_fp8_pool, k_scale_fp8_pool, v_scale_fp8_pool,
+                    rel_logits, split_scratch,
+                    0, d_positions, L, num_splits,
+                    n_heads, n_kv_heads, rel_extent, nullptr,
+                    d_slot_ids, 0, B, cache_cap, window_size);
+            } else {
+                attn_decode_verify_fp8_tc_gqa3_split_kernel<2, true><<<dim3(n_kv_heads * B, num_splits), 128, 0, stream>>>(
+                    Q, k_cache_fp8_pool, v_cache_fp8_pool, k_scale_fp8_pool, v_scale_fp8_pool,
+                    rel_logits, split_scratch,
+                    0, d_positions, L, num_splits,
+                    n_heads, n_kv_heads, rel_extent, nullptr,
+                    d_slot_ids, 0, B, cache_cap, window_size);
+            }
+            attn_small_t_gqa3_merge_kernel<<<dim3(n_heads, B * L), 32, 0, stream>>>(
+                split_scratch, gate, sinks, out, num_splits, n_heads);
+            return;
+        }
         if (!disable_local_tc && is_local && k_cache_pool != nullptr && v_cache_pool != nullptr) {
             int num_splits = max(1, min(4, 96 / max(1, n_kv_heads * B)));
             if (L <= 5) {
@@ -14666,8 +14732,8 @@ __global__ void __launch_bounds__(256) nvfp4_w4a16_tc_gemm_kernel(
     }
 }
 
-template <int BM>
-__global__ void __launch_bounds__(256, 2) nvfp4_w4a4_tc_gemm_kernel(
+template <int BM, int BN = 128, int NTHREADS = 256>
+__global__ void __launch_bounds__(NTHREADS, 2) nvfp4_w4a4_tc_gemm_kernel(
     const __nv_bfloat16* __restrict__ X,
     const uint8_t* __restrict__ W_fp4,
     const uint8_t* __restrict__ W_scale,
@@ -14676,19 +14742,21 @@ __global__ void __launch_bounds__(256, 2) nvfp4_w4a4_tc_gemm_kernel(
     int M, int N, int K)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    constexpr int NWARPS = NTHREADS / 32;
     constexpr int WM = BM / 32;
-    constexpr int WN = 8 / WM;
-    constexpr int WARP_N = 128 / WN;
+    constexpr int WN = NWARPS / WM;
+    constexpr int WARP_N = BN / WN;
     constexpr int NI_TILES = WARP_N / 8;
+    static_assert(NI_TILES >= 4 && (NI_TILES % 4) == 0, "NI_TILES must be a positive multiple of 4");
 
     const int m_base = blockIdx.y * BM;
-    const int n_base = blockIdx.x * 128;
+    const int n_base = blockIdx.x * BN;
     if (m_base >= M || n_base >= N) return;
 
     __shared__ __align__(128) uint8_t sm_a[2][BM][80];
-    __shared__ __align__(128) uint8_t sm_b[2][128][80];
+    __shared__ __align__(128) uint8_t sm_b[2][BN][80];
     __shared__ uint32_t sm_sfa[2][BM][2];
-    __shared__ uint32_t sm_sfb[2][128][2];
+    __shared__ uint32_t sm_sfb[2][BN][2];
 
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
@@ -14706,7 +14774,7 @@ __global__ void __launch_bounds__(256, 2) nvfp4_w4a4_tc_gemm_kernel(
 
     auto issue_b = [&](int st, int k_byte, int k_s) {
         #pragma unroll
-        for (int idx = tid; idx < 128 * 4; idx += 256) {
+        for (int idx = tid; idx < BN * 4; idx += NTHREADS) {
             int r = idx >> 2;
             int c4 = idx & 3;
             int row = n_base + r;
@@ -14717,13 +14785,14 @@ __global__ void __launch_bounds__(256, 2) nvfp4_w4a4_tc_gemm_kernel(
                 *reinterpret_cast<uint4*>(&sm_b[st][r][c4 << 4]) = make_uint4(0, 0, 0, 0);
             }
         }
-        if (tid < 128) {
-            int row = n_base + tid;
+        #pragma unroll
+        for (int r = tid; r < BN; r += NTHREADS) {
+            int row = n_base + r;
             if (row < N) {
-                cp_async_ca_8(&sm_sfb[st][tid][0], W_scale + static_cast<int64_t>(row) * K_s + k_s);
+                cp_async_ca_8(&sm_sfb[st][r][0], W_scale + static_cast<int64_t>(row) * K_s + k_s);
             } else {
-                sm_sfb[st][tid][0] = 0u;
-                sm_sfb[st][tid][1] = 0u;
+                sm_sfb[st][r][0] = 0u;
+                sm_sfb[st][r][1] = 0u;
             }
         }
         cp_async_commit();
@@ -14731,7 +14800,7 @@ __global__ void __launch_bounds__(256, 2) nvfp4_w4a4_tc_gemm_kernel(
 
     auto quant_a = [&](int st, int k_base) {
         #pragma unroll
-        for (int gidx = tid; gidx < BM * 8; gidx += 256) {
+        for (int gidx = tid; gidx < BM * 8; gidx += NTHREADS) {
             int r = gidx >> 3;
             int g16 = gidx & 7;
             int gm = m_base + r;
@@ -14904,18 +14973,28 @@ void launch_nvfp4_w4a4_gemm(
         cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
         dev_sm = maj * 10 + min;
         if (dev_sm >= 120) {
-            cudaFuncSetAttribute(nvfp4_w4a4_tc_gemm_kernel<64>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(nvfp4_w4a4_tc_gemm_kernel<128>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(nvfp4_w4a4_tc_gemm_kernel<64, 32, 64>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(nvfp4_w4a4_tc_gemm_kernel<64, 64, 128>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(nvfp4_w4a4_tc_gemm_kernel<64, 128, 256>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(nvfp4_w4a4_tc_gemm_kernel<128, 128, 256>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         }
     }
     static const bool disable_w4a4 = (getenv("WARPGRID_NO_NVFP4_W4A4") != nullptr && atoi(getenv("WARPGRID_NO_NVFP4_W4A4")) != 0);
     if (!disable_w4a4 && dev_sm >= 120 && M >= 32 && (K % 128) == 0) {
-        int gx = (N + 127) / 128;
-        if (M <= 64) {
-            nvfp4_w4a4_tc_gemm_kernel<64><<<dim3(gx, 1), 256, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, M, N, K);
+        if (M <= 64 && N <= 8192) {
+            int gx = (N + 31) / 32;
+            nvfp4_w4a4_tc_gemm_kernel<64, 32, 64><<<dim3(gx, 1), 64, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, M, N, K);
+        } else if (M <= 256 && N <= 8192) {
+            int gx = (N + 63) / 64;
+            int gy = (M + 63) / 64;
+            nvfp4_w4a4_tc_gemm_kernel<64, 64, 128><<<dim3(gx, gy), 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, M, N, K);
+        } else if (M <= 64) {
+            int gx = (N + 127) / 128;
+            nvfp4_w4a4_tc_gemm_kernel<64, 128, 256><<<dim3(gx, 1), 256, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, M, N, K);
         } else {
+            int gx = (N + 127) / 128;
             int gy = (M + 127) / 128;
-            nvfp4_w4a4_tc_gemm_kernel<128><<<dim3(gx, gy), 256, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, M, N, K);
+            nvfp4_w4a4_tc_gemm_kernel<128, 128, 256><<<dim3(gx, gy), 256, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, M, N, K);
         }
         return;
     }

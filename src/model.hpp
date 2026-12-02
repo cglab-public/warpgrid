@@ -118,9 +118,13 @@ struct VisitCache {
     __nv_bfloat16* mlp_conv_snap = nullptr;
 
     // Prefix-cache end-of-prefill snapshots per slot (local SWA ring + conv states)
-    __nv_bfloat16* local_k_prefill_snap = nullptr; // [max_slots, cap, 8, 128] (local only)
+    __nv_bfloat16* local_k_prefill_snap = nullptr;
     __nv_bfloat16* local_v_prefill_snap = nullptr;
-    __nv_bfloat16* k_conv_prefill_snap = nullptr;    // [max_slots, 3, 1024]
+    uint8_t* local_k_prefill_snap_fp8 = nullptr;
+    uint8_t* local_v_prefill_snap_fp8 = nullptr;
+    float* local_k_sc_prefill_snap = nullptr;
+    float* local_v_sc_prefill_snap = nullptr;
+    __nv_bfloat16* k_conv_prefill_snap = nullptr;
     __nv_bfloat16* v_conv_prefill_snap = nullptr;    // [max_slots, 3, 1024]
     __nv_bfloat16* attn_conv_prefill_snap = nullptr; // [max_slots, 3, 2304]
     __nv_bfloat16* mlp_conv_prefill_snap = nullptr;  // [max_slots, 3, 2304]
@@ -313,6 +317,7 @@ public:
     bool draft_nvfp4 = false;
     bool dense_nvfp4 = false;
     bool moe_nvfp4 = false;
+    bool local_kv_fp8 = false;
     double kv_budget_gb = 0.0;
     bool profile_stages = false;
 

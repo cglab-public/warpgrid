@@ -894,7 +894,7 @@ class OpenAIServer {
                             h_batch_q);
                         if (force_verify_k > 0) {
                             batch_k = std::min(batch_k, force_verify_k);
-                        } else if (vcap_enabled && draft_k_batch > 1) {
+                        } else if (vcap_enabled && draft_k_batch > 1 && should_use_batch_vcap(is_df2, B, any_stochastic)) {
                             for (int b = 0; b < B; ++b) {
                                 for (int j = 0; j < draft_k_batch; ++j) {
                                     confs[(size_t)b * draft_k_batch + j] = h_batch_q[(size_t)b * draft_k_batch + j].pre_conf;
