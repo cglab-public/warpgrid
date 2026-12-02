@@ -103,9 +103,15 @@ public:
     int32_t* d_blk_toks = nullptr;
     int32_t* d_draft_tok = nullptr;
     int32_t* d_anchor_tok = nullptr;
+    int32_t* d_anchor_pos = nullptr;
+    int32_t* d_slot_ids = nullptr;
     DFlash2SelectParams* d_df2_sel_params = nullptr;
     DraftTokenDist* d_df2_q_out = nullptr;
     int df2_ctx_cap = 0;
+
+    bool use_hip_graph = true;
+    hipGraphExec_t draft_graphs[kMaxDFlash2Slots][8] = {};
+    bool draft_warmed[kMaxDFlash2Slots][8] = {};
 
     std::vector<void*> allocs;
 

@@ -708,6 +708,279 @@ static void test_gpu_sparse_dry_sampled_verify() {
     CHECK_HIP(hipFree(d_doff));
 }
 
+static void test_bf16_and_nvfp4_gemv() {
+    std::mt19937 rng(701);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    const int M = 4, N = 64, K = 256;
+    std::vector<__hip_bfloat16> hx(M * K), hw(N * K), hy_bf16(M * N);
+    std::vector<float> hy_fp32(M * N), ref(M * N, 0.0f);
+    for (auto& v : hx) v = h_f2bf(dist(rng));
+    for (auto& v : hw) v = h_f2bf(dist(rng));
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N; ++n) {
+            float acc = 0.0f;
+            for (int k = 0; k < K; ++k) acc += h_bf2f(hx[m * K + k]) * h_bf2f(hw[n * K + k]);
+            ref[m * N + n] = acc;
+        }
+    }
+
+    __hip_bfloat16 *dx, *dw, *dy_bf16;
+    float* dy_fp32;
+    uint8_t *dw_fp4, *dw_sc;
+    CHECK_HIP(hipMalloc(&dx, hx.size() * 2));
+    CHECK_HIP(hipMalloc(&dw, hw.size() * 2));
+    CHECK_HIP(hipMalloc(&dy_bf16, hy_bf16.size() * 2));
+    CHECK_HIP(hipMalloc(&dy_fp32, hy_fp32.size() * 4));
+    CHECK_HIP(hipMalloc(&dw_fp4, (size_t)N * (K >> 1)));
+    CHECK_HIP(hipMalloc(&dw_sc, (size_t)N * (K >> 4)));
+    CHECK_HIP(hipMemcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dw, hw.data(), hw.size() * 2, hipMemcpyHostToDevice));
+
+    ink::launch_bf16_gemv(dx, dw, dy_bf16, M, N, K, nullptr);
+    ink::launch_bf16_gemv_fp32(dx, dw, dy_fp32, M, N, K, nullptr);
+    CHECK_HIP(hipDeviceSynchronize());
+    CHECK_HIP(hipMemcpy(hy_bf16.data(), dy_bf16, hy_bf16.size() * 2, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(hy_fp32.data(), dy_fp32, hy_fp32.size() * 4, hipMemcpyDeviceToHost));
+    std::vector<float> got_bf16(M * N);
+    for (int i = 0; i < M * N; ++i) got_bf16[i] = h_bf2f(hy_bf16[i]);
+    check_close("bf16_gemv", got_bf16, ref, 2e-2f);
+    check_close("bf16_gemv_fp32", hy_fp32, ref, 1e-2f);
+
+    ink::launch_quantize_bf16_to_nvfp4(dw, dw_fp4, dw_sc, N, K, nullptr);
+    ink::launch_nvfp4_gemv(dx, dw_fp4, dw_sc, dy_bf16, M, N, K, nullptr);
+    ink::launch_nvfp4_gemv_fp32(dx, dw_fp4, dw_sc, dy_fp32, M, N, K, nullptr);
+    CHECK_HIP(hipDeviceSynchronize());
+    CHECK_HIP(hipMemcpy(hy_bf16.data(), dy_bf16, hy_bf16.size() * 2, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(hy_fp32.data(), dy_fp32, hy_fp32.size() * 4, hipMemcpyDeviceToHost));
+    for (int i = 0; i < M * N; ++i) got_bf16[i] = h_bf2f(hy_bf16[i]);
+    check_close("nvfp4_gemv", got_bf16, ref, 2.0f);
+    check_close("nvfp4_gemv_fp32", hy_fp32, ref, 2.0f);
+
+    CHECK_HIP(hipFree(dx));
+    CHECK_HIP(hipFree(dw));
+    CHECK_HIP(hipFree(dy_bf16));
+    CHECK_HIP(hipFree(dy_fp32));
+    CHECK_HIP(hipFree(dw_fp4));
+    CHECK_HIP(hipFree(dw_sc));
+}
+
+static void test_moe_router_fused() {
+    std::mt19937 rng(702);
+    std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+    const int T = 4, D = 256, E = 64, K = 8;
+    const float route_scale = 2.5f;
+    std::vector<__hip_bfloat16> hx(T * D), hw(E * D);
+    std::vector<float> hbias(E);
+    for (auto& v : hx) v = h_f2bf(dist(rng));
+    for (auto& v : hw) v = h_f2bf(dist(rng));
+    for (auto& v : hbias) v = dist(rng) * 0.2f;
+
+    std::vector<int32_t> ref_ids(T * K);
+    std::vector<float> ref_w(T * K);
+    for (int t = 0; t < T; ++t) {
+        std::vector<std::pair<float, int>> sc(E);
+        std::vector<float> probs(E);
+        for (int e = 0; e < E; ++e) {
+            float acc = 0.0f;
+            for (int d = 0; d < D; ++d) acc += h_bf2f(hx[t * D + d]) * h_bf2f(hw[e * D + d]);
+            float p = 1.0f / (1.0f + std::exp(-acc));
+            probs[e] = p;
+            sc[e] = {p + hbias[e], -e};
+        }
+        std::sort(sc.begin(), sc.end(), std::greater<std::pair<float, int>>());
+        float sum_w = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            int e = -sc[k].second;
+            ref_ids[t * K + k] = e;
+            ref_w[t * K + k] = probs[e];
+            sum_w += probs[e];
+        }
+        for (int k = 0; k < K; ++k) ref_w[t * K + k] *= route_scale / sum_w;
+    }
+
+    __hip_bfloat16 *dx, *dw;
+    float *dbias, *dlogits, *dtopk_w;
+    int32_t* dtopk_i;
+    CHECK_HIP(hipMalloc(&dx, hx.size() * 2));
+    CHECK_HIP(hipMalloc(&dw, hw.size() * 2));
+    CHECK_HIP(hipMalloc(&dbias, hbias.size() * 4));
+    CHECK_HIP(hipMalloc(&dlogits, T * E * 4));
+    CHECK_HIP(hipMalloc(&dtopk_i, T * K * 4));
+    CHECK_HIP(hipMalloc(&dtopk_w, T * K * 4));
+    CHECK_HIP(hipMemcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dw, hw.data(), hw.size() * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dbias, hbias.data(), hbias.size() * 4, hipMemcpyHostToDevice));
+
+    ink::launch_moe_router(dx, dw, dbias, dlogits, dtopk_i, dtopk_w, T, D, E, K, route_scale, nullptr);
+    CHECK_HIP(hipDeviceSynchronize());
+    std::vector<int32_t> got_ids(T * K);
+    std::vector<float> got_w(T * K);
+    CHECK_HIP(hipMemcpy(got_ids.data(), dtopk_i, got_ids.size() * 4, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(got_w.data(), dtopk_w, got_w.size() * 4, hipMemcpyDeviceToHost));
+    check_true("moe_router_fused_ids", got_ids == ref_ids);
+    check_close("moe_router_fused_weights", got_w, ref_w, 1e-3f);
+
+    CHECK_HIP(hipFree(dx));
+    CHECK_HIP(hipFree(dw));
+    CHECK_HIP(hipFree(dbias));
+    CHECK_HIP(hipFree(dlogits));
+    CHECK_HIP(hipFree(dtopk_i));
+    CHECK_HIP(hipFree(dtopk_w));
+}
+
+static void test_attention_fa2_mfma_prefill() {
+    std::mt19937 rng(703);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+    const int T = 48, H = 4, HKV = 2, D = 128, rel_ext = 32, cap = 64, win = 32;
+    std::vector<__hip_bfloat16> hq(T * H * D), hk(cap * HKV * D), hv(cap * HKV * D);
+    std::vector<__hip_bfloat16> hrel(T * H * rel_ext), hgate(T * H * D), hsinks(T * H);
+    for (auto& v : hq) v = h_f2bf(dist(rng));
+    for (auto& v : hk) v = h_f2bf(dist(rng));
+    for (auto& v : hv) v = h_f2bf(dist(rng));
+    for (auto& v : hrel) v = h_f2bf(dist(rng) * 0.2f);
+    for (auto& v : hgate) v = h_f2bf(dist(rng));
+    for (auto& v : hsinks) v = h_f2bf(dist(rng) * 0.1f);
+
+    std::vector<float> ref(T * H * D, 0.0f);
+    float inv_sqrt_d = 1.0f / std::sqrt((float)D);
+    for (int t = 0; t < T; ++t) {
+        int k_lo = std::max(0, t - win + 1);
+        for (int h = 0; h < H; ++h) {
+            int kvh = h / (H / HKV);
+            float m = h_bf2f(hsinks[t * H + h]);
+            std::vector<float> scores(t - k_lo + 1);
+            for (int kp = k_lo; kp <= t; ++kp) {
+                float dot = 0.0f;
+                for (int d = 0; d < D; ++d) {
+                    dot += h_bf2f(hq[(t * H + h) * D + d]) * h_bf2f(hk[(kp * HKV + kvh) * D + d]);
+                }
+                dot *= inv_sqrt_d;
+                int dist_k = t - kp;
+                if (dist_k < rel_ext) dot += h_bf2f(hrel[(t * H + h) * rel_ext + dist_k]);
+                scores[kp - k_lo] = dot;
+                m = std::max(m, dot);
+            }
+            float l = std::exp(h_bf2f(hsinks[t * H + h]) - m);
+            std::vector<float> acc(D, 0.0f);
+            for (int kp = k_lo; kp <= t; ++kp) {
+                float p = std::exp(scores[kp - k_lo] - m);
+                l += p;
+                for (int d = 0; d < D; ++d) acc[d] += p * h_bf2f(hv[(kp * HKV + kvh) * D + d]);
+            }
+            for (int d = 0; d < D; ++d) {
+                float gv = h_bf2f(hgate[(t * H + h) * D + d]);
+                float sig = 1.0f / (1.0f + std::exp(-gv));
+                ref[(t * H + h) * D + d] = (acc[d] / l) * sig;
+            }
+        }
+    }
+
+    __hip_bfloat16 *dq, *dk, *dv, *drel, *dgate, *dsinks, *dout;
+    CHECK_HIP(hipMalloc(&dq, hq.size() * 2));
+    CHECK_HIP(hipMalloc(&dk, hk.size() * 2));
+    CHECK_HIP(hipMalloc(&dv, hv.size() * 2));
+    CHECK_HIP(hipMalloc(&drel, hrel.size() * 2));
+    CHECK_HIP(hipMalloc(&dgate, hgate.size() * 2));
+    CHECK_HIP(hipMalloc(&dsinks, hsinks.size() * 2));
+    CHECK_HIP(hipMalloc(&dout, hq.size() * 2));
+    CHECK_HIP(hipMemcpy(dq, hq.data(), hq.size() * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dk, hk.data(), hk.size() * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dv, hv.data(), hv.size() * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(drel, hrel.data(), hrel.size() * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dgate, hgate.data(), hgate.size() * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dsinks, hsinks.data(), hsinks.size() * 2, hipMemcpyHostToDevice));
+
+    ink::launch_attention(dq, dk, dv, drel, dgate, dsinks, dout, nullptr,
+                          0, nullptr, T, cap, true, win, H, HKV, D, rel_ext, nullptr);
+    CHECK_HIP(hipDeviceSynchronize());
+    std::vector<__hip_bfloat16> ho(hq.size());
+    CHECK_HIP(hipMemcpy(ho.data(), dout, ho.size() * 2, hipMemcpyDeviceToHost));
+    std::vector<float> got(hq.size());
+    for (size_t i = 0; i < ho.size(); ++i) got[i] = h_bf2f(ho[i]);
+    check_close("attention_fa2_mfma_prefill", got, ref, 3e-2f);
+
+    CHECK_HIP(hipFree(dq));
+    CHECK_HIP(hipFree(dk));
+    CHECK_HIP(hipFree(dv));
+    CHECK_HIP(hipFree(drel));
+    CHECK_HIP(hipFree(dgate));
+    CHECK_HIP(hipFree(dsinks));
+    CHECK_HIP(hipFree(dout));
+}
+
+static void test_dflash2_batched_conv_and_topk16() {
+    std::mt19937 rng(704);
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+    const int B_seq = 4, blk = 8, D = 128, group_size = 16;
+    const int T = B_seq * blk;
+    const int n_groups = D / group_size;
+    std::vector<__hip_bfloat16> hx(T * D), hbase(2 * D), hdyn(T * 4 * n_groups), ho(T * D);
+    for (auto& v : hx) v = h_f2bf(dist(rng));
+    for (auto& v : hbase) v = h_f2bf(dist(rng));
+    for (auto& v : hdyn) v = h_f2bf(dist(rng));
+
+    std::vector<float> ref(T * D, 0.0f);
+    for (int b = 0; b < B_seq; ++b) {
+        for (int l = 0; l < blk; ++l) {
+            int row = b * blk + l;
+            for (int c = 0; c < D; ++c) {
+                int g = c / group_size;
+                int d_base = row * 4 * n_groups + g;
+                float w0 = h_bf2f(hbase[c]) + h_bf2f(hdyn[d_base]);
+                float w1 = h_bf2f(hbase[D + c]) + h_bf2f(hdyn[d_base + n_groups]);
+                float x0 = h_bf2f(hx[row * D + c]);
+                float x1 = (l > 0) ? h_bf2f(hx[(row - 1) * D + c]) : 0.0f;
+                ref[row * D + c] = w0 * x0 + w1 * x1;
+            }
+        }
+    }
+
+    __hip_bfloat16 *dx, *dbase, *ddyn, *dout;
+    CHECK_HIP(hipMalloc(&dx, hx.size() * 2));
+    CHECK_HIP(hipMalloc(&dbase, hbase.size() * 2));
+    CHECK_HIP(hipMalloc(&ddyn, hdyn.size() * 2));
+    CHECK_HIP(hipMalloc(&dout, ho.size() * 2));
+    CHECK_HIP(hipMemcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dbase, hbase.data(), hbase.size() * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(ddyn, hdyn.data(), hdyn.size() * 2, hipMemcpyHostToDevice));
+
+    ink::launch_dflash2_grouped_dyn_conv_batched(dx, dbase, ddyn, dout, B_seq, blk, D, group_size, 0, nullptr);
+    CHECK_HIP(hipDeviceSynchronize());
+    CHECK_HIP(hipMemcpy(ho.data(), dout, ho.size() * 2, hipMemcpyDeviceToHost));
+    std::vector<float> got(T * D);
+    for (int i = 0; i < T * D; ++i) got[i] = h_bf2f(ho[i]);
+    check_close("dflash2_grouped_dyn_conv_batched", got, ref, 2e-2f);
+
+    CHECK_HIP(hipFree(dx));
+    CHECK_HIP(hipFree(dbase));
+    CHECK_HIP(hipFree(ddyn));
+    CHECK_HIP(hipFree(dout));
+
+    const int M = 4, V = 4096;
+    std::vector<float> hlogits(M * V);
+    for (auto& v : hlogits) v = dist(rng) * 5.0f;
+    for (int m = 0; m < M; ++m) hlogits[m * V + 100 + m * 17] = 20.0f;
+
+    float *dlogits, *dtopv;
+    int32_t* dtopi;
+    CHECK_HIP(hipMalloc(&dlogits, hlogits.size() * 4));
+    CHECK_HIP(hipMalloc(&dtopv, M * 16 * 4));
+    CHECK_HIP(hipMalloc(&dtopi, M * 16 * 4));
+    CHECK_HIP(hipMemcpy(dlogits, hlogits.data(), hlogits.size() * 4, hipMemcpyHostToDevice));
+    ink::launch_dflash2_topk16(dlogits, dtopv, dtopi, nullptr, M, V, nullptr);
+    CHECK_HIP(hipDeviceSynchronize());
+    std::vector<int32_t> htopi(M * 16);
+    CHECK_HIP(hipMemcpy(htopi.data(), dtopi, htopi.size() * 4, hipMemcpyDeviceToHost));
+    bool ok = true;
+    for (int m = 0; m < M; ++m) {
+        if (htopi[m * 16] != 100 + m * 17) ok = false;
+    }
+    check_true("dflash2_topk16_splitv", ok);
+    CHECK_HIP(hipFree(dlogits));
+    CHECK_HIP(hipFree(dtopv));
+    CHECK_HIP(hipFree(dtopi));
+}
+
 int main() {
     hipDeviceProp_t prop{};
     CHECK_HIP(hipGetDeviceProperties(&prop, 0));
@@ -720,6 +993,10 @@ int main() {
     test_attention_local_and_global_paged();
     test_dflash2_kernels();
     test_gpu_sparse_dry_sampled_verify();
+    test_bf16_and_nvfp4_gemv();
+    test_moe_router_fused();
+    test_attention_fa2_mfma_prefill();
+    test_dflash2_batched_conv_and_topk16();
 
     printf("=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
