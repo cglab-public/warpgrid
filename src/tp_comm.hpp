@@ -469,6 +469,11 @@ class TpRdmaDirect {
             uint32_t req_send_tag = tag - 1u;
             while (static_cast<int32_t>(max_send_tag_ - req_send_tag) < 0 ||
                    static_cast<int32_t>(max_recv_tag_ - tag) < 0) {
+                if (stop_.load(std::memory_order_acquire)) {
+                    __atomic_store_n(&ctrl_host_->error_flag, 4u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&ctrl_host_->done_tag, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+                    return;
+                }
                 int n = ibv_poll_cq(cq_, 4, wcs);
                 if (n < 0) {
                     __atomic_store_n(&ctrl_host_->error_flag, 2u, __ATOMIC_RELEASE);
