@@ -1970,6 +1970,19 @@ static void test_high_concurrency_slots_48_and_kv_budget() {
     EXPECT_TRUE((free_spark - total_kv) >= (16ULL << 30));
 }
 
+static void test_context_length_exceeded_error_json() {
+    std::string body = ink::format_context_length_exceeded_error_json(142500, 131072);
+    json::Value parsed = json::parse(body);
+    EXPECT_TRUE(parsed.type == json::Value::Object);
+    EXPECT_TRUE(parsed.obj.count("error") == 1 && parsed.obj.at("error").type == json::Value::Object);
+    const json::Value& err = parsed.obj.at("error");
+    EXPECT_EQ(err.obj.at("code").str, std::string("context_length_exceeded"));
+    EXPECT_EQ(err.obj.at("type").str, std::string("invalid_request_error"));
+    EXPECT_EQ(err.obj.at("param").str, std::string("messages"));
+    EXPECT_TRUE(err.obj.at("message").str.find("maximum context length is 131072 tokens") != std::string::npos);
+    EXPECT_TRUE(err.obj.at("message").str.find("142500 tokens") != std::string::npos);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -2011,6 +2024,7 @@ int main() {
     run_test("test_high_concurrency_batch_verify_k", test_high_concurrency_batch_verify_k);
     run_test("test_vcap_calibrated_cost_model_and_longctx", test_vcap_calibrated_cost_model_and_longctx);
     run_test("test_high_concurrency_slots_48_and_kv_budget", test_high_concurrency_slots_48_and_kv_budget);
+    run_test("test_context_length_exceeded_error_json", test_context_length_exceeded_error_json);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

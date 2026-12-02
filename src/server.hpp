@@ -343,7 +343,7 @@ class OpenAIServer {
                         prefix_cache.release_snapshot_pin(r->hit_snap_id);
                         r->hit_snap_id = -1;
                     }
-                    r->mark_done("prompt exceeds max_seq_len");
+                    r->mark_done(format_context_length_exceeded_message(plen, model_.max_seq_len));
                     release_slot(r->slot_id);
                     active.erase(active.begin() + (ptrdiff_t)idx);
                     continue;
@@ -1181,7 +1181,7 @@ class OpenAIServer {
             metrics_.on_request_error();
             fprintf(stderr, "[warpgrid] req_error 400 prompt=%d exceeds max_seq_len=%d\n",
                     prompt_len, model_.max_seq_len);
-            send_json(fd, 400, "{\"error\":\"prompt exceeds max_seq_len\"}");
+            send_json(fd, 400, format_context_length_exceeded_error_json(prompt_len, model_.max_seq_len));
             return;
         }
         st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
