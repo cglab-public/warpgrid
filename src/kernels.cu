@@ -2066,13 +2066,29 @@ __global__ void __launch_bounds__(256, 3) ctrl_pair_rms_down_tc_bf16_kernel(
     }
 }
 
+struct CtrlDownQkvPtrs {
+    const __nv_bfloat16* dest[3];
+    const __nv_bfloat16* msg[3];
+    const __nv_bfloat16* w[3];
+    __nv_bfloat16* out[3];
+};
+
+template <bool MULTI3 = false>
 __global__ void __launch_bounds__(128, 4) ctrl_pair_rms_down_tc_bf16_small_t_kernel(
     const __nv_bfloat16* __restrict__ dest,
     const __nv_bfloat16* __restrict__ message,
     const __nv_bfloat16* __restrict__ W_down,
     __nv_bfloat16* __restrict__ ctrl_h,
-    int T, int D, float eps)
+    int T, int D, float eps,
+    CtrlDownQkvPtrs ptrs = {})
 {
+    if constexpr (MULTI3) {
+        int s = blockIdx.z;
+        dest = ptrs.dest[s];
+        message = ptrs.msg[s];
+        W_down = ptrs.w[s];
+        ctrl_h = ptrs.out[s];
+    }
     int t_base = blockIdx.x * 16;
     int n_base = blockIdx.y * 16;
     int tid_blk = threadIdx.x;
@@ -2222,12 +2238,30 @@ void launch_ctrl_pair_rms_down_tc_bf16(
     int T, int D, int rank, float eps, cudaStream_t stream)
 {
     if (T <= 256 && rank == 64 && (D & 63) == 0) {
-        ctrl_pair_rms_down_tc_bf16_small_t_kernel<<<dim3((T + 15) / 16, 4), 128, 0, stream>>>(
+        ctrl_pair_rms_down_tc_bf16_small_t_kernel<false><<<dim3((T + 15) / 16, 4), 128, 0, stream>>>(
             dest, message, W_down, ctrl_h, T, D, eps);
         return;
     }
     ctrl_pair_rms_down_tc_bf16_kernel<<<(T + 31) / 32, 256, 0, stream>>>(
         dest, message, W_down, ctrl_h, T, D, eps);
+}
+
+void launch_ctrl_pair_rms_down_qkv_tc_bf16(
+    const __nv_bfloat16* dest0, const __nv_bfloat16* dest1, const __nv_bfloat16* dest2,
+    const __nv_bfloat16* msg0, const __nv_bfloat16* msg1, const __nv_bfloat16* msg2,
+    const __nv_bfloat16* w0, const __nv_bfloat16* w1, const __nv_bfloat16* w2,
+    __nv_bfloat16* out0, __nv_bfloat16* out1, __nv_bfloat16* out2,
+    int T, int D, int rank, float eps, cudaStream_t stream)
+{
+    if (T <= 256 && rank == 64 && (D & 63) == 0) {
+        CtrlDownQkvPtrs ptrs{{dest0, dest1, dest2}, {msg0, msg1, msg2}, {w0, w1, w2}, {out0, out1, out2}};
+        ctrl_pair_rms_down_tc_bf16_small_t_kernel<true><<<dim3((T + 15) / 16, 4, 3), 128, 0, stream>>>(
+            nullptr, nullptr, nullptr, nullptr, T, D, eps, ptrs);
+        return;
+    }
+    launch_ctrl_pair_rms_down_tc_bf16(dest0, msg0, w0, out0, T, D, rank, eps, stream);
+    launch_ctrl_pair_rms_down_tc_bf16(dest1, msg1, w1, out1, T, D, rank, eps, stream);
+    launch_ctrl_pair_rms_down_tc_bf16(dest2, msg2, w2, out2, T, D, rank, eps, stream);
 }
 
 __global__ void ctrl_up_blend_rmsnorm_tc_bf16_kernel(
@@ -5942,7 +5976,6 @@ __global__ void __launch_bounds__(M_TILES * 64, 2) attn_decode_verify_fp8_tc_gqa
     }
 
     __shared__ __align__(128) uint8_t sm_kv_raw[32768];
-    __shared__ __align__(128) uint8_t sm_V_T[8192];
     __shared__ __align__(128) uint8_t sm_Q[M_TILES * 2048];
     __shared__ float sm_k_scale_buf[128];
     __shared__ float sm_v_scale_buf[128];
@@ -6325,6 +6358,7 @@ __global__ void __launch_bounds__(M_TILES * 64, 2) attn_decode_verify_fp8_tc_gqa
         bool skip_tile = __all_sync(0xffffffff, skip0 && skip1);
 
         if (!__syncthreads_and(skip_tile)) {
+        uint8_t* sm_V_T = sm_K;
         #pragma unroll 2
         for (int idx = tid_blk; idx < 512; idx += NTHREADS) {
             int bk4 = idx >> 5;
@@ -6492,6 +6526,7 @@ __global__ void __launch_bounds__(M_TILES * 64, 2) attn_decode_verify_fp8_tc_gqa
                 o_acc[c0 + 1][3] = fmaf(ot1[3], p_sc1, o_acc[c0 + 1][3]);
             }
         }
+        if (tile_i + 1 < num_tiles) __syncthreads();
         }
     }
 
@@ -7276,7 +7311,12 @@ void launch_dflash2_block_attn_fp8_tc(
     float* split_scratch, cudaStream_t stream)
 {
     if (blk <= 0 || B_seq <= 0 || head_dim != 128 || n_heads != n_kv_heads * 4) return;
-    int num_splits = (B_seq == 1) ? 6 : max(1, min(6, 48 / max(1, n_kv_heads * B_seq)));
+    static bool carveout_set = false;
+    if (!carveout_set) {
+        cudaFuncSetAttribute(dflash2_block_attn_fp8_tc_gqa4_split_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        carveout_set = true;
+    }
+    int num_splits = (B_seq == 1) ? 6 : max(1, min(6, 96 / max(1, n_kv_heads * B_seq)));
     if (split_scratch == nullptr) num_splits = 1;
     if (B_seq == 1 && d_anchor_pos == nullptr) {
         int c_start = (anchor_pos + 1 > window_size) ? (anchor_pos + 1 - window_size) : 0;
@@ -7641,7 +7681,12 @@ void launch_dflash2_block_attn_bf16_tc(
     float* split_scratch, cudaStream_t stream)
 {
     if (blk <= 0 || B_seq <= 0 || head_dim != 128 || n_heads != n_kv_heads * 4) return;
-    int num_splits = (B_seq == 1) ? 6 : max(1, min(6, 48 / max(1, n_kv_heads * B_seq)));
+    static bool carveout_set = false;
+    if (!carveout_set) {
+        cudaFuncSetAttribute(dflash2_block_attn_bf16_tc_gqa4_split_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        carveout_set = true;
+    }
+    int num_splits = (B_seq == 1) ? 6 : max(1, min(6, 96 / max(1, n_kv_heads * B_seq)));
     if (split_scratch == nullptr) num_splits = 1;
     if (B_seq == 1 && d_anchor_pos == nullptr) {
         int c_start = (anchor_pos + 1 > window_size) ? (anchor_pos + 1 - window_size) : 0;
@@ -7655,6 +7700,17 @@ void launch_dflash2_block_attn_bf16_tc(
     if (num_splits > 1) {
         dflash2_block_attn_fp8_tc_merge_kernel<<<dim3(n_heads, blk * B_seq), 32, 0, stream>>>(
             split_scratch, out, num_splits, n_heads, blk);
+    }
+}
+
+static inline void set_attn_fp8_tc_carveout() {
+    static bool done = false;
+    if (!done) {
+        cudaFuncSetAttribute(attn_decode_verify_fp8_tc_gqa3_split_kernel<1, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(attn_decode_verify_fp8_tc_gqa3_split_kernel<2, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(attn_decode_verify_fp8_tc_gqa3_split_kernel<1, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(attn_decode_verify_fp8_tc_gqa3_split_kernel<2, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        done = true;
     }
 }
 
@@ -7675,6 +7731,7 @@ void launch_attention(
         k_cache_fp8 != nullptr && v_cache_fp8 != nullptr &&
         split_scratch != nullptr && qrgs_stride == 0 &&
         (is_local || block_table != nullptr)) {
+        set_attn_fp8_tc_carveout();
         if (is_local) {
             int num_splits = (n_kv_heads <= 4) ? 12 : 6;
             if (!d_pos) {
@@ -14777,10 +14834,12 @@ void launch_attention_batch_verify(
     if (head_dim == 128 && n_heads == n_kv_heads * 3 && B * L <= kSampledVerifyMaxRows && L <= 8 && split_scratch != nullptr) {
         static const bool disable_fp8_tc = (getenv("WARPGRID_BATCH_ATTN_NO_TC") != nullptr && atoi(getenv("WARPGRID_BATCH_ATTN_NO_TC")) != 0);
         if (!disable_fp8_tc && !is_local && k_cache_fp8_pool != nullptr && v_cache_fp8_pool != nullptr && block_tables != nullptr) {
+            set_attn_fp8_tc_carveout();
             int nblocks = max(1, n_kv_heads * B);
             int num_splits = max(1, min(12, (144 + nblocks - 1) / nblocks));
             if (nblocks >= 96) num_splits = 1;
             else if (nblocks == 64) num_splits = 3;
+            else if (nblocks == 32) num_splits = 6;
             __nv_bfloat16* direct_out = (num_splits == 1) ? out : nullptr;
             if (L <= 5) {
                 attn_decode_verify_fp8_tc_gqa3_split_kernel<1><<<dim3(n_kv_heads * B, num_splits), 64, 0, stream>>>(
@@ -14805,7 +14864,8 @@ void launch_attention_batch_verify(
         }
         static const bool disable_local_tc = (getenv("WARPGRID_BATCH_LOCAL_ATTN_NO_TC") != nullptr && atoi(getenv("WARPGRID_BATCH_LOCAL_ATTN_NO_TC")) != 0);
         if (!disable_fp8_tc && is_local && k_cache_fp8_pool != nullptr && v_cache_fp8_pool != nullptr) {
-            int num_splits = max(1, min(6, 48 / max(1, n_kv_heads * B)));
+            set_attn_fp8_tc_carveout();
+            int num_splits = max(1, min(6, 96 / max(1, n_kv_heads * B)));
             __nv_bfloat16* direct_out = (num_splits == 1) ? out : nullptr;
             if (L <= 5) {
                 attn_decode_verify_fp8_tc_gqa3_split_kernel<1, true><<<dim3(n_kv_heads * B, num_splits), 64, 0, stream>>>(
@@ -16628,6 +16688,7 @@ __global__ void __launch_bounds__(NTHREADS, 2) nvfp4_w4a4_tc_gemm_prequant_kerne
         __syncthreads();
     }
 
+    const bool vec2 = ((N & 1) == 0);
     #pragma unroll
     for (int mi = 0; mi < MI_TILES; ++mi) {
         int row0 = m_base + m_off + mi * 16 + g;
@@ -16637,27 +16698,43 @@ __global__ void __launch_bounds__(NTHREADS, 2) nvfp4_w4a4_tc_gemm_prequant_kerne
             int col0 = n_base + n_off + ni * 8 + 2 * t;
             int col1 = col0 + 1;
             if (row0 < M) {
-                if (col0 < N) {
-                    float v = acc[mi][ni][0] * kNvfp4InvScaleBoost;
-                    if (Y_fp32) Y_fp32[static_cast<size_t>(row0) * N + col0] = v;
-                    if (Y_bf16) Y_bf16[static_cast<size_t>(row0) * N + col0] = __float2bfloat16(v);
-                }
-                if (col1 < N) {
-                    float v = acc[mi][ni][1] * kNvfp4InvScaleBoost;
-                    if (Y_fp32) Y_fp32[static_cast<size_t>(row0) * N + col1] = v;
-                    if (Y_bf16) Y_bf16[static_cast<size_t>(row0) * N + col1] = __float2bfloat16(v);
+                if (vec2 && col1 < N) {
+                    float v0 = acc[mi][ni][0] * kNvfp4InvScaleBoost;
+                    float v1 = acc[mi][ni][1] * kNvfp4InvScaleBoost;
+                    size_t idx = static_cast<size_t>(row0) * N + col0;
+                    if (Y_bf16) *reinterpret_cast<__nv_bfloat162*>(Y_bf16 + idx) = __floats2bfloat162_rn(v0, v1);
+                    if (Y_fp32) *reinterpret_cast<float2*>(Y_fp32 + idx) = make_float2(v0, v1);
+                } else {
+                    if (col0 < N) {
+                        float v = acc[mi][ni][0] * kNvfp4InvScaleBoost;
+                        if (Y_fp32) Y_fp32[static_cast<size_t>(row0) * N + col0] = v;
+                        if (Y_bf16) Y_bf16[static_cast<size_t>(row0) * N + col0] = __float2bfloat16(v);
+                    }
+                    if (col1 < N) {
+                        float v = acc[mi][ni][1] * kNvfp4InvScaleBoost;
+                        if (Y_fp32) Y_fp32[static_cast<size_t>(row0) * N + col1] = v;
+                        if (Y_bf16) Y_bf16[static_cast<size_t>(row0) * N + col1] = __float2bfloat16(v);
+                    }
                 }
             }
             if (row1 < M) {
-                if (col0 < N) {
-                    float v = acc[mi][ni][2] * kNvfp4InvScaleBoost;
-                    if (Y_fp32) Y_fp32[static_cast<size_t>(row1) * N + col0] = v;
-                    if (Y_bf16) Y_bf16[static_cast<size_t>(row1) * N + col0] = __float2bfloat16(v);
-                }
-                if (col1 < N) {
-                    float v = acc[mi][ni][3] * kNvfp4InvScaleBoost;
-                    if (Y_fp32) Y_fp32[static_cast<size_t>(row1) * N + col1] = v;
-                    if (Y_bf16) Y_bf16[static_cast<size_t>(row1) * N + col1] = __float2bfloat16(v);
+                if (vec2 && col1 < N) {
+                    float v0 = acc[mi][ni][2] * kNvfp4InvScaleBoost;
+                    float v1 = acc[mi][ni][3] * kNvfp4InvScaleBoost;
+                    size_t idx = static_cast<size_t>(row1) * N + col0;
+                    if (Y_bf16) *reinterpret_cast<__nv_bfloat162*>(Y_bf16 + idx) = __floats2bfloat162_rn(v0, v1);
+                    if (Y_fp32) *reinterpret_cast<float2*>(Y_fp32 + idx) = make_float2(v0, v1);
+                } else {
+                    if (col0 < N) {
+                        float v = acc[mi][ni][2] * kNvfp4InvScaleBoost;
+                        if (Y_fp32) Y_fp32[static_cast<size_t>(row1) * N + col0] = v;
+                        if (Y_bf16) Y_bf16[static_cast<size_t>(row1) * N + col0] = __float2bfloat16(v);
+                    }
+                    if (col1 < N) {
+                        float v = acc[mi][ni][3] * kNvfp4InvScaleBoost;
+                        if (Y_fp32) Y_fp32[static_cast<size_t>(row1) * N + col1] = v;
+                        if (Y_bf16) Y_bf16[static_cast<size_t>(row1) * N + col1] = __float2bfloat16(v);
+                    }
                 }
             }
         }
@@ -16708,6 +16785,7 @@ void launch_nvfp4_w4a4_gemm(
             cudaFuncSetAttribute(nvfp4_w4a4_tc_gemm_kernel<128, 128, 256>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(nvfp4_w4a4_tc_gemm_prequant_kernel<64, 32, 64, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(nvfp4_w4a4_tc_gemm_prequant_kernel<64, 64, 128, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(nvfp4_w4a4_tc_gemm_prequant_kernel<64, 128, 256, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(nvfp4_w4a4_tc_gemm_prequant_kernel<128, 64, 256, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(nvfp4_w4a4_tc_gemm_prequant_kernel<192, 64, 256, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         }
@@ -16730,8 +16808,13 @@ void launch_nvfp4_w4a4_gemm(
                 nvfp4_w4a4_tc_gemm_prequant_kernel<64, 32, 64, 2><<<dim3(gx, 1), 64, 0, stream>>>(
                     g_w4a4_x_fp4, g_w4a4_x_sc, w_fp4, w_scale, out_bf16, out_fp32, M, N, K);
             } else if (M <= 64) {
-                int gx = (N + 63) / 64;
-                nvfp4_w4a4_tc_gemm_prequant_kernel<64, 64, 128, 2><<<dim3(gx, 1), 128, 0, stream>>>(
+                int gx = (N + 127) / 128;
+                nvfp4_w4a4_tc_gemm_prequant_kernel<64, 128, 256, 2><<<dim3(gx, 1), 256, 0, stream>>>(
+                    g_w4a4_x_fp4, g_w4a4_x_sc, w_fp4, w_scale, out_bf16, out_fp32, M, N, K);
+            } else if (N <= 2304) {
+                int gx = (N + 31) / 32;
+                int gy = (M + 63) / 64;
+                nvfp4_w4a4_tc_gemm_prequant_kernel<64, 32, 64, 2><<<dim3(gx, gy), 64, 0, stream>>>(
                     g_w4a4_x_fp4, g_w4a4_x_sc, w_fp4, w_scale, out_bf16, out_fp32, M, N, K);
             } else if (M <= 128) {
                 int gx = (N + 63) / 64;
