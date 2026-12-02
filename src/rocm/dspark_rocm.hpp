@@ -107,6 +107,9 @@ public:
     int32_t* d_slot_ids = nullptr;
     DFlash2SelectParams* d_df2_sel_params = nullptr;
     DraftTokenDist* d_df2_q_out = nullptr;
+    int32_t* d_ctx_aux_idx = nullptr;
+    int32_t* d_ctx_slots = nullptr;
+    int32_t* d_ctx_pos = nullptr;
     int df2_ctx_cap = 0;
 
     bool use_hip_graph = true;
@@ -132,6 +135,11 @@ public:
     void alloc_df2_snapshots(int num_snaps);
     void save_df2_snapshot(int slot_id, int snap_id, hipStream_t s);
     void restore_df2_snapshot(int slot_id, int snap_id, hipStream_t s);
+
+    void store_context_kv_batch(
+        const __hip_bfloat16* aux_states, int aux_stride,
+        const int32_t* counts, const int32_t* start_pos,
+        const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
 
     void store_context_kv(
         const __hip_bfloat16* aux_states, int aux_stride,

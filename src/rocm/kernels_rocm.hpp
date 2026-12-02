@@ -214,8 +214,21 @@ void launch_qrgs_prep_rel_fused(
     __hip_bfloat16* sinks_out,
     __hip_bfloat16* rel_logits_out,
     int start_pos, const int32_t* d_pos, int T, bool is_local,
-    int n_heads, float qk_clip, float rel_clip, float log_n_floor, float log_alpha,
+    int n_heads, int d_rel, int rel_extent,
+    float qk_clip, float rel_clip, float log_n_floor, float log_alpha,
     hipStream_t stream);
+
+void launch_kv_sconv_prep_fused(
+    const __hip_bfloat16* kv_in,
+    const __hip_bfloat16* wk, __hip_bfloat16* sk,
+    const __hip_bfloat16* wv, __hip_bfloat16* sv,
+    __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
+    int start_pos, const int32_t* d_pos, int T, int cache_cap,
+    int n_kv_heads, int head_dim, float qk_clip, float eps,
+    hipStream_t stream,
+    __hip_bfloat16* snap_k = nullptr, __hip_bfloat16* snap_v = nullptr,
+    uint8_t* k_cache_fp8 = nullptr, uint8_t* v_cache_fp8 = nullptr,
+    float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr);
 
 void launch_attn_prep_kv_only(
     const __hip_bfloat16* K_in,
@@ -482,6 +495,30 @@ void launch_gpu_block_verify(
     int B, int L,
     GpuBlockVerifyParams params,
     hipStream_t stream);
+
+void launch_rollback_conv_states_batch(
+    __hip_bfloat16* k_state, const __hip_bfloat16* k_snap,
+    __hip_bfloat16* v_state, const __hip_bfloat16* v_snap,
+    __hip_bfloat16* attn_state, const __hip_bfloat16* attn_snap,
+    __hip_bfloat16* mlp_state, const __hip_bfloat16* mlp_snap,
+    const int32_t* d_accepted_lens, const int32_t* d_slot_ids,
+    int B, int kv_dim, int D, hipStream_t stream);
+
+void launch_dflash2_concat_taps_indexed(
+    const __hip_bfloat16* aux_states, int aux_stride,
+    const int32_t* d_aux_idx,
+    __hip_bfloat16* out_cat, int T, int D, hipStream_t stream);
+
+void launch_dflash2_k_norm_rope_indexed(
+    __hip_bfloat16* K, const __hip_bfloat16* k_norm,
+    const int32_t* d_pos, int T, int kv_heads, int head_dim,
+    float rope_theta, float eps, hipStream_t stream);
+
+void launch_dflash2_write_ctx_kv_indexed(
+    const __hip_bfloat16* K, const __hip_bfloat16* V,
+    __hip_bfloat16* k_cache_pool, __hip_bfloat16* v_cache_pool,
+    const int32_t* d_slots, const int32_t* d_pos,
+    int T, int kv_cap, int kv_heads, int head_dim, hipStream_t stream);
 
 void launch_dflash2_concat_taps(
     const __hip_bfloat16* aux_states, int aux_stride,
