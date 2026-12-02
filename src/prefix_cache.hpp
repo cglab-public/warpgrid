@@ -514,15 +514,22 @@ inline int select_vcap_verify_k(
 
 inline int select_batch_verify_k(bool is_dflash2, int batch_size, int max_draft_k, int min_rem, int max_batch_tokens = 2048) {
     if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;
-    int row_cap = is_dflash2 ? 192 : 64;
+    int row_cap = is_dflash2 ? 256 : 64;
     int budget = std::min(max_batch_tokens, row_cap);
     int max_k_by_buf = (budget / batch_size) - 1;
     if (max_k_by_buf <= 0) return 0;
     int cap = 3;
     if (is_dflash2) {
-        cap = max_draft_k;
+        cap = (batch_size > 24) ? std::min(max_draft_k, 5) : max_draft_k;
     }
     return std::min(std::min(cap, max_k_by_buf), std::min(max_draft_k, min_rem));
+}
+
+inline int select_adaptive_batch_verify_k(bool is_dflash2, int batch_size, int vcap_k) {
+    if (!is_dflash2 || vcap_k <= 1) return vcap_k;
+    if (batch_size > 24) return std::min(vcap_k, 4);
+    if (batch_size >= 8) return std::min(vcap_k, 5);
+    return vcap_k;
 }
 
 inline int compute_paged_kv_blocks(

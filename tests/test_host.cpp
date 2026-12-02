@@ -1947,6 +1947,29 @@ static void test_vcap_calibrated_cost_model_and_longctx() {
     EXPECT_EQ(ink::default_dflash2_hot_vocab_size(199998), 65536);
 }
 
+static void test_high_concurrency_slots_48_and_kv_budget() {
+    EXPECT_TRUE(ink::kMaxDFlash2Slots >= 48);
+    EXPECT_TRUE(ink::kSampledVerifyMaxRows >= 256);
+    EXPECT_TRUE(ink::can_run_batched_speculative(48, ink::kMaxDFlash2Slots, 7));
+
+    int k48 = ink::select_batch_verify_k(true, 48, 7, 100, 4096);
+    EXPECT_TRUE(k48 >= 2 && k48 <= 5);
+    EXPECT_TRUE(48 * (k48 + 1) <= ink::kSampledVerifyMaxRows);
+
+    int k24 = ink::select_batch_verify_k(true, 24, 7, 100, 4096);
+    EXPECT_TRUE(k24 >= 4 && k24 <= 7);
+    EXPECT_TRUE(24 * (k24 + 1) <= ink::kSampledVerifyMaxRows);
+
+    size_t fixed_48 = static_cast<size_t>(48) * 32ULL * 1024ULL * 8ULL * 128ULL * 4ULL;
+    size_t free_spark = 78ULL << 30;
+    int blocks_48 = ink::compute_paged_kv_blocks(48, 262144, 16, 8, 128, 0.0, fixed_48, free_spark);
+    EXPECT_TRUE(blocks_48 >= 48 * 64);
+    size_t bytes_per_block = 16ULL * 64ULL * (2ULL * 8ULL * 128ULL + 2ULL * 8ULL * sizeof(float));
+    size_t total_kv = fixed_48 + static_cast<size_t>(blocks_48) * bytes_per_block;
+    EXPECT_TRUE(free_spark > total_kv);
+    EXPECT_TRUE((free_spark - total_kv) >= (16ULL << 30));
+}
+
 static void test_context_length_exceeded_error_json() {
     std::string body = ink::format_context_length_exceeded_error_json(142500, 131072);
     json::Value parsed = json::parse(body);
@@ -2000,6 +2023,7 @@ int main() {
     run_test("test_paged_kv_block_budgeting", test_paged_kv_block_budgeting);
     run_test("test_high_concurrency_batch_verify_k", test_high_concurrency_batch_verify_k);
     run_test("test_vcap_calibrated_cost_model_and_longctx", test_vcap_calibrated_cost_model_and_longctx);
+    run_test("test_high_concurrency_slots_48_and_kv_budget", test_high_concurrency_slots_48_and_kv_budget);
     run_test("test_context_length_exceeded_error_json", test_context_length_exceeded_error_json);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

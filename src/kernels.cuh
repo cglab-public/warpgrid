@@ -622,4 +622,13 @@ void launch_nvfp4_w4a16_gemm(
     int M, int N, int K,
     cudaStream_t stream);
 
+void launch_nvfp4_w4a4_gemm(
+    const __nv_bfloat16* x,
+    const uint8_t* w_fp4,
+    const uint8_t* w_scale,
+    __nv_bfloat16* out_bf16,
+    float* out_fp32,
+    int M, int N, int K,
+    cudaStream_t stream);
+
 } // namespace ink
