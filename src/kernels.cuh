@@ -588,6 +588,13 @@ void launch_sampled_verify_extract(
     int M, int row_base, int vocab_local, int vocab_offset, int vocab_full,
     float softcap, SampledVerifyExtractArgs args, cudaStream_t stream);
 
+void launch_sampled_verify_extract_bf16(
+    const __nv_bfloat16* logits,
+    SampledRowSummary* out_summaries,
+    SampledCand* out_cands,
+    int M, int row_base, int vocab_local, int vocab_offset, int vocab_full,
+    float softcap, SampledVerifyExtractArgs args, cudaStream_t stream);
+
 void launch_bf16x_lm_head(
     const __nv_bfloat16* x,
     const uint8_t* w_bf16x,
@@ -621,6 +628,8 @@ void launch_nvfp4_w4a16_gemm(
     float* out_fp32,
     int M, int N, int K,
     cudaStream_t stream);
+
+void init_nvfp4_w4a4_scratch();
 
 void launch_nvfp4_w4a4_gemm(
     const __nv_bfloat16* x,
