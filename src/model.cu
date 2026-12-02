@@ -1794,7 +1794,17 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
                 slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt, qrgs_stride);
         }
 
-        if (!inline_rel) {
+        static const bool disable_inline_verify_rel =
+            (getenv("WARPGRID_NO_INLINE_VERIFY_REL") != nullptr && atoi(getenv("WARPGRID_NO_INLINE_VERIFY_REL")) != 0);
+        bool inline_rel_verify = (!disable_inline_verify_rel && T >= 1 && T <= 10 &&
+                                  cfg.head_dim == 128 &&
+                                  cfg.num_attention_heads == cfg.num_key_value_heads * 3 &&
+                                  cfg.d_rel == 16 && cfg.rel_extent > 0 &&
+                                  slot_k_fp8 != nullptr && slot_v_fp8 != nullptr &&
+                                  d_split_scratch != nullptr && qrgs_stride == 0 &&
+                                  (lw.is_local || slot_bt != nullptr));
+        bool inline_rel_attn = inline_rel || inline_rel_verify;
+        if (!inline_rel_attn) {
             if (T * cfg.num_attention_heads <= 256 && cfg.d_rel <= 32) {
                 launch_rel_proj_small_t(r_buf, lw.rel_proj, d_rel_logits, T * cfg.num_attention_heads, cfg.d_rel, cfg.rel_extent, stream);
             } else {
@@ -1814,12 +1824,12 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
         bool fused_attn_mxfp8 = (T >= 16 && lw.wo_mxfp8 != nullptr &&
                                  cfg.head_dim == 128 && cfg.num_attention_heads == cfg.num_key_value_heads * 3);
         launch_attention(
-            q_buf, slot_k_cache, slot_v_cache, inline_rel ? nullptr : d_rel_logits, gate_buf, sinks_buf,
+            q_buf, slot_k_cache, slot_v_cache, inline_rel_attn ? nullptr : d_rel_logits, gate_buf, sinks_buf,
             fused_attn_mxfp8 ? nullptr : d_attn_raw,
             d_split_scratch, start_pos, dev_pos, T, vc.cap, lw.is_local, cfg.sliding_window_size,
             cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
             slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt,
-            inline_rel ? r_buf : nullptr, inline_rel ? lw.rel_proj : nullptr, qrgs_stride,
+            inline_rel_attn ? r_buf : nullptr, inline_rel_attn ? lw.rel_proj : nullptr, qrgs_stride,
             fused_attn_mxfp8 ? d_dense_x_fp8 : nullptr, fused_attn_mxfp8 ? d_dense_x_sc : nullptr);
         mark_end(prof_attn_sconv_ms);
 
@@ -3347,24 +3357,39 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
             vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
             d_block_tables, max_blocks_per_seq);
 
-        if (T * cfg.num_attention_heads <= 256 && cfg.d_rel <= 32) {
-            launch_rel_proj_small_t(d_R, lw.rel_proj, d_rel_logits, T * cfg.num_attention_heads, cfg.d_rel, cfg.rel_extent, stream);
-        } else {
-            float alpha = 1.0f, beta = 0.0f;
-            CHECK_CUBLAS(cublasGemmEx(
-                cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                cfg.rel_extent, T * cfg.num_attention_heads, cfg.d_rel,
-                &alpha, lw.rel_proj, CUDA_R_16BF, cfg.rel_extent,
-                d_R, CUDA_R_16BF, cfg.d_rel, &beta,
-                d_rel_logits, CUDA_R_16BF, cfg.rel_extent, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        static const bool disable_batch_fp8_tc =
+            (getenv("WARPGRID_BATCH_ATTN_NO_TC") != nullptr && atoi(getenv("WARPGRID_BATCH_ATTN_NO_TC")) != 0);
+        static const bool disable_inline_batch_rel =
+            (getenv("WARPGRID_NO_INLINE_VERIFY_REL") != nullptr && atoi(getenv("WARPGRID_NO_INLINE_VERIFY_REL")) != 0);
+        bool inline_rel_batch = (!disable_batch_fp8_tc && !disable_inline_batch_rel &&
+                                 cfg.head_dim == 128 &&
+                                 cfg.num_attention_heads == cfg.num_key_value_heads * 3 &&
+                                 cfg.d_rel == 16 && cfg.rel_extent > 0 &&
+                                 T <= kSampledVerifyMaxRows && L <= 8 &&
+                                 d_split_scratch != nullptr &&
+                                 vc.k_cache_fp8 != nullptr && vc.v_cache_fp8 != nullptr &&
+                                 (lw.is_local || d_block_tables != nullptr));
+        if (!inline_rel_batch) {
+            if (T * cfg.num_attention_heads <= 256 && cfg.d_rel <= 32) {
+                launch_rel_proj_small_t(d_R, lw.rel_proj, d_rel_logits, T * cfg.num_attention_heads, cfg.d_rel, cfg.rel_extent, stream);
+            } else {
+                float alpha = 1.0f, beta = 0.0f;
+                CHECK_CUBLAS(cublasGemmEx(
+                    cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                    cfg.rel_extent, T * cfg.num_attention_heads, cfg.d_rel,
+                    &alpha, lw.rel_proj, CUDA_R_16BF, cfg.rel_extent,
+                    d_R, CUDA_R_16BF, cfg.d_rel, &beta,
+                    d_rel_logits, CUDA_R_16BF, cfg.rel_extent, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+            }
         }
 
         launch_attention_batch_verify(
-            d_Q, vc.k_cache, vc.v_cache, d_rel_logits, d_gate, d_sinks, d_attn_raw,
+            d_Q, vc.k_cache, vc.v_cache, inline_rel_batch ? nullptr : d_rel_logits, d_gate, d_sinks, d_attn_raw,
             d_batch_slots, d_batch_pos, B, L, vc.cap, lw.is_local, cfg.sliding_window_size,
             cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
             vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8, d_split_scratch,
-            d_block_tables, max_blocks_per_seq);
+            d_block_tables, max_blocks_per_seq,
+            inline_rel_batch ? d_R : nullptr, inline_rel_batch ? lw.rel_proj : nullptr);
         if (!disable_batch_dense_fp4 && T >= 32 && lw.wo_fp4 != nullptr) {
             launch_nvfp4_w4a4_gemm(d_attn_raw, lw.wo_fp4, lw.wo_fp4_sc, d_attn_proj, nullptr, T, D, q_dim, stream);
         } else if (T >= 16 && lw.wo_mxfp8 != nullptr) {

@@ -571,7 +571,8 @@ void launch_attention_batch_verify(
     const uint8_t* k_cache_fp8_pool = nullptr, const uint8_t* v_cache_fp8_pool = nullptr,
     const float* k_scale_fp8_pool = nullptr, const float* v_scale_fp8_pool = nullptr,
     float* split_scratch = nullptr,
-    const int32_t* block_tables = nullptr, int max_blocks_per_seq = 0);
+    const int32_t* block_tables = nullptr, int max_blocks_per_seq = 0,
+    const __nv_bfloat16* R = nullptr, const __nv_bfloat16* rel_proj = nullptr);
 
 // Final logit softcap + greedy argmax on GPU
 void launch_softcap_argmax(
