@@ -70,7 +70,8 @@ public:
         const int32_t* h_slots, const int32_t* h_offsets,
         int B, int total_T, int32_t* h_out_tokens,
         const float* = nullptr, const float* = nullptr,
-        const int* = nullptr, std::mt19937* const* = nullptr);
+        const int* = nullptr, std::mt19937* const* = nullptr,
+        const float* = nullptr);
 
     void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens);
 
@@ -81,7 +82,9 @@ public:
         float temp, float top_p, std::mt19937& rng,
         const ThinkingBudgetTracker* think_tracker = nullptr,
         int top_k = 0,
-        const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr);
+        const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
+        float min_p = 0.0f,
+        const DryRepetitionTracker* dry_tracker = nullptr);
 
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
@@ -99,7 +102,9 @@ public:
         const ThinkingBudgetTracker* const* think_trackers,
         SpecVerifyResult* h_out_results,
         const int* top_ks = nullptr,
-        const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists = nullptr);
+        const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists = nullptr,
+        const float* min_ps = nullptr,
+        const DryRepetitionTracker* const* dry_trackers = nullptr);
 
     void rollback_conv_states(int accepted_len, int slot_id = 0);
     void rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B) {
