@@ -70,7 +70,7 @@ public:
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, std::vector<float>& h_logits);
 
-    bool supports_ragged_prefill() const { return false; }
+    bool supports_ragged_prefill() const { return true; }
 
     void forward_ragged_prefill_greedy(
         const int32_t* h_tokens, const int32_t* h_tok_slots, const int32_t* h_tok_pos,

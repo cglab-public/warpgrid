@@ -161,6 +161,9 @@ void DSparkDrafterRocm::load_dflash2(
     df2_ctx_norm = (__hip_bfloat16*)alloc_gpu((size_t)df2_ctx_cap * hidden_size * sizeof(__hip_bfloat16));
     df2_ctx_k = (__hip_bfloat16*)alloc_gpu((size_t)df2_ctx_cap * kv_dim * sizeof(__hip_bfloat16));
     df2_ctx_v = (__hip_bfloat16*)alloc_gpu((size_t)df2_ctx_cap * kv_dim * sizeof(__hip_bfloat16));
+    d_ctx_aux_idx = (int32_t*)alloc_gpu((size_t)df2_ctx_cap * sizeof(int32_t));
+    d_ctx_slots = (int32_t*)alloc_gpu((size_t)df2_ctx_cap * sizeof(int32_t));
+    d_ctx_pos = (int32_t*)alloc_gpu((size_t)df2_ctx_cap * sizeof(int32_t));
 
     int dyn_dim = 4 * (hidden_size / df2_group_size);
     int max_b = max_dspark_slots * df2_block;
@@ -235,6 +238,58 @@ void DSparkDrafterRocm::restore_df2_snapshot(int slot_id, int snap_id, hipStream
             df2_v_cache[i] + (size_t)slot_id * df2_kv_cap * kv_dim,
             df2_v_snap[i] + (size_t)snap_id * df2_kv_cap * kv_dim,
             slot_bytes, hipMemcpyDeviceToDevice, s));
+    }
+}
+
+void DSparkDrafterRocm::store_context_kv_batch(
+    const __hip_bfloat16* aux_states, int aux_stride,
+    const int32_t* counts, const int32_t* start_pos,
+    const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B)
+{
+    if (!loaded || B <= 0) return;
+    if (B == 1) {
+        store_context_kv(aux_states + (int64_t)aux_tok_offsets[0] * hidden_size, aux_stride, counts[0], start_pos[0], slot_ids[0]);
+        return;
+    }
+    int total_T = 0;
+    for (int b = 0; b < B; ++b) {
+        if (counts[b] > 0 && slot_ids[b] >= 0 && slot_ids[b] < max_dspark_slots) total_T += counts[b];
+    }
+    if (total_T <= 0) return;
+    if (total_T > df2_ctx_cap) {
+        for (int b = 0; b < B; ++b) {
+            store_context_kv(aux_states + (int64_t)aux_tok_offsets[b] * hidden_size, aux_stride, counts[b], start_pos[b], slot_ids[b]);
+        }
+        return;
+    }
+    std::vector<int32_t> h_aux(total_T), h_sl(total_T), h_po(total_T);
+    int idx = 0;
+    for (int b = 0; b < B; ++b) {
+        int c = counts[b];
+        int sl = slot_ids[b];
+        if (c <= 0 || sl < 0 || sl >= max_dspark_slots) continue;
+        for (int j = 0; j < c; ++j) {
+            h_aux[idx] = aux_tok_offsets[b] + j;
+            h_sl[idx] = sl;
+            h_po[idx] = start_pos[b] + j;
+            ++idx;
+        }
+    }
+    CHECK_HIP_DF(hipMemcpyAsync(d_ctx_aux_idx, h_aux.data(), (size_t)total_T * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+    CHECK_HIP_DF(hipMemcpyAsync(d_ctx_slots, h_sl.data(), (size_t)total_T * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+    CHECK_HIP_DF(hipMemcpyAsync(d_ctx_pos, h_po.data(), (size_t)total_T * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+
+    int D = hidden_size;
+    int kv_dim = df2_kv_heads * df2_head_dim;
+    launch_dflash2_concat_taps_indexed(aux_states, aux_stride, d_ctx_aux_idx, df2_ctx_cat, total_T, D, stream);
+    linear_bf16(df2_ctx_cat, df2_fc, df2_ctx_fc, total_T, D, 4 * D);
+    launch_rmsnorm(df2_ctx_fc, df2_hidden_norm, df2_ctx_norm, total_T, D, df2_eps, stream);
+    for (int i = 0; i < df2_num_layers; ++i) {
+        const auto& lw = df2_layers[i];
+        linear_bf16(df2_ctx_norm, lw.k_proj, df2_ctx_k, total_T, kv_dim, D);
+        linear_bf16(df2_ctx_norm, lw.v_proj, df2_ctx_v, total_T, kv_dim, D);
+        launch_dflash2_k_norm_rope_indexed(df2_ctx_k, lw.k_norm, d_ctx_pos, total_T, df2_kv_heads, df2_head_dim, df2_rope_theta, df2_eps, stream);
+        launch_dflash2_write_ctx_kv_indexed(df2_ctx_k, df2_ctx_v, df2_k_cache[i], df2_v_cache[i], d_ctx_slots, d_ctx_pos, total_T, df2_kv_cap, df2_kv_heads, df2_head_dim, stream);
     }
 }
 

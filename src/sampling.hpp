@@ -334,8 +334,8 @@ inline std::vector<std::vector<std::pair<double, int32_t>>> draft_token_dists_to
 }
 
 inline constexpr int kSampledVerifyMaxCand = 512;
-inline constexpr int kSampledVerifyMaxRows = 256;
-inline constexpr int kMaxDFlash2Slots = 48;
+inline constexpr int kSampledVerifyMaxRows = 512;
+inline constexpr int kMaxDFlash2Slots = 64;
 
 struct SampledRowSummary {
     float local_max;
