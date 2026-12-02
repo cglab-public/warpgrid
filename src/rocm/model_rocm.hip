@@ -69,6 +69,17 @@ struct LayerWeightsRocm {
     uint8_t* w2_scale = nullptr;
     float* w2_amax = nullptr;
     float* w2_denom = nullptr;
+
+    uint8_t* w_qrgs_fp4 = nullptr;
+    uint8_t* w_qrgs_fp4_sc = nullptr;
+    uint8_t* w_kv_fp4 = nullptr;
+    uint8_t* w_kv_fp4_sc = nullptr;
+    uint8_t* wk_fp4 = nullptr;
+    uint8_t* wk_fp4_sc = nullptr;
+    uint8_t* wv_fp4 = nullptr;
+    uint8_t* wv_fp4_sc = nullptr;
+    uint8_t* wo_fp4 = nullptr;
+    uint8_t* wo_fp4_sc = nullptr;
 };
 
 struct VisitCacheRocm {
@@ -111,6 +122,8 @@ struct Inkling2Model::Impl {
     __hip_bfloat16* embed_norm_w = nullptr;
     __hip_bfloat16* final_norm_w = nullptr;
     __hip_bfloat16* unembed_w = nullptr;
+    uint8_t* unembed_fp4 = nullptr;
+    uint8_t* unembed_fp4_sc = nullptr;
 
     std::vector<float*> attn_queries;
     std::vector<float*> mlp_queries;
@@ -123,10 +136,18 @@ struct Inkling2Model::Impl {
     DSparkDrafterRocm dspark;
 
     int32_t* d_tokens = nullptr;
+    int32_t* d_single_pos = nullptr;
     int32_t* d_slot_ids = nullptr;
     int32_t* d_positions = nullptr;
     int32_t* d_block_tables = nullptr;
     int32_t* d_out_tokens = nullptr;
+
+    std::vector<hipGraphExec_t> decode1_graphs;
+    std::vector<bool> decode1_warmed;
+    hipGraphExec_t verify_graphs[9] = {};
+    bool verify_warmed[9] = {};
+    std::vector<hipGraphExec_t> batch_decode_graphs;
+    std::vector<int> batch_decode_hits;
 
     __hip_bfloat16* d_stack = nullptr;
     __hip_bfloat16* d_prelude_part = nullptr;
@@ -154,6 +175,7 @@ struct Inkling2Model::Impl {
     __hip_bfloat16* d_attn_raw = nullptr;
     __hip_bfloat16* d_attn_proj = nullptr;
     __hip_bfloat16* d_attn_out = nullptr;
+    float* d_attn_split_scratch = nullptr;
 
     __hip_bfloat16* d_mlp_in = nullptr;
     float* d_router_logits = nullptr;
@@ -163,8 +185,13 @@ struct Inkling2Model::Impl {
     __hip_bfloat16* d_mlp_raw = nullptr;
     __hip_bfloat16* d_mlp_out = nullptr;
 
-    __hip_bfloat16* d_moe_w13_bf16 = nullptr;
-    __hip_bfloat16* d_moe_w2_bf16 = nullptr;
+    static constexpr int kMoeStreams = 8;
+    hipStream_t moe_streams[kMoeStreams] = {};
+    hipblasHandle_t moe_blas[kMoeStreams] = {};
+    hipEvent_t moe_fork_ev = nullptr;
+    hipEvent_t moe_join_ev[kMoeStreams] = {};
+    __hip_bfloat16* d_moe_w13_pool[kMoeStreams] = {};
+    __hip_bfloat16* d_moe_w2_pool[kMoeStreams] = {};
     __hip_bfloat16* d_moe_x_gather = nullptr;
     __hip_bfloat16* d_moe_gu = nullptr;
     __hip_bfloat16* d_moe_act_bf16 = nullptr;
@@ -172,6 +199,17 @@ struct Inkling2Model::Impl {
     float* d_moe_out_fp32 = nullptr;
     int32_t* d_moe_idx = nullptr;
     float* d_moe_gammas = nullptr;
+    int32_t* d_moe_tile_exp = nullptr;
+    int32_t* d_moe_tile_off = nullptr;
+    int32_t* d_moe_tile_len = nullptr;
+    int32_t* d_moe_num_tiles = nullptr;
+    int32_t* h_moe_ids_pin = nullptr;
+    float* h_moe_w_pin = nullptr;
+    int32_t* h_moe_toks_pin = nullptr;
+    float* h_moe_gammas_pin = nullptr;
+    int32_t* h_moe_tile_exp_pin = nullptr;
+    int32_t* h_moe_tile_off_pin = nullptr;
+    int32_t* h_moe_tile_len_pin = nullptr;
 
     __hip_bfloat16* d_aux_states = nullptr;
     float* d_logits = nullptr;
@@ -192,8 +230,30 @@ struct Inkling2Model::Impl {
     int prof_steps = 0;
 
     ~Impl() {
+        for (auto g : decode1_graphs) {
+            if (g) (void)hipGraphExecDestroy(g);
+        }
+        for (int i = 0; i < 9; ++i) {
+            if (verify_graphs[i]) (void)hipGraphExecDestroy(verify_graphs[i]);
+        }
+        for (auto g : batch_decode_graphs) {
+            if (g) (void)hipGraphExecDestroy(g);
+        }
+        if (h_moe_ids_pin) (void)hipHostFree(h_moe_ids_pin);
+        if (h_moe_w_pin) (void)hipHostFree(h_moe_w_pin);
+        if (h_moe_toks_pin) (void)hipHostFree(h_moe_toks_pin);
+        if (h_moe_gammas_pin) (void)hipHostFree(h_moe_gammas_pin);
+        if (h_moe_tile_exp_pin) (void)hipHostFree(h_moe_tile_exp_pin);
+        if (h_moe_tile_off_pin) (void)hipHostFree(h_moe_tile_off_pin);
+        if (h_moe_tile_len_pin) (void)hipHostFree(h_moe_tile_len_pin);
         for (void* p : gpu_allocs) {
             if (p) (void)hipFree(p);
+        }
+        if (moe_fork_ev) (void)hipEventDestroy(moe_fork_ev);
+        for (int s = 0; s < kMoeStreams; ++s) {
+            if (moe_join_ev[s]) (void)hipEventDestroy(moe_join_ev[s]);
+            if (moe_blas[s]) (void)hipblasDestroy(moe_blas[s]);
+            if (moe_streams[s]) (void)hipStreamDestroy(moe_streams[s]);
         }
         if (hipblas) (void)hipblasDestroy(hipblas);
         if (stream) (void)hipStreamDestroy(stream);
@@ -206,7 +266,13 @@ struct Inkling2Model::Impl {
         return p;
     }
 
+    bool use_gemv = true;
+
     void linear_bf16(const __hip_bfloat16* X, const __hip_bfloat16* W, __hip_bfloat16* Y, int M, int N, int K) {
+        if (use_gemv && rocm_is_wave64() && M == 1 && (K & 7) == 0) {
+            launch_bf16_gemv(X, W, Y, M, N, K, stream);
+            return;
+        }
         float alpha = 1.0f, beta = 0.0f;
         CHECK_HIPBLAS(hipblasGemmEx(
             hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
@@ -219,6 +285,10 @@ struct Inkling2Model::Impl {
     }
 
     void linear_bf16_to_fp32(const __hip_bfloat16* X, const __hip_bfloat16* W, float* Y, int M, int N, int K) {
+        if (use_gemv && rocm_is_wave64() && M == 1 && (K & 7) == 0) {
+            launch_bf16_gemv_fp32(X, W, Y, M, N, K, stream);
+            return;
+        }
         float alpha = 1.0f, beta = 0.0f;
         CHECK_HIPBLAS(hipblasGemmEx(
             hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
@@ -230,6 +300,24 @@ struct Inkling2Model::Impl {
             HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
     }
 
+    void linear_dense(const __hip_bfloat16* X, const __hip_bfloat16* W,
+                      const uint8_t* W_fp4, const uint8_t* W_sc,
+                      __hip_bfloat16* Y, int M, int N, int K) {
+        if (W_fp4 && rocm_is_wave64() && M <= 8 && (K & 15) == 0) {
+            launch_nvfp4_gemv(X, W_fp4, W_sc, Y, M, N, K, stream);
+            return;
+        }
+        linear_bf16(X, W, Y, M, N, K);
+    }
+
+    void linear_head(const __hip_bfloat16* X, float* Y, int M, int V, int D) {
+        if (unembed_fp4 && rocm_is_wave64() && M <= 8 && (D & 15) == 0) {
+            launch_nvfp4_gemv_fp32(X, unembed_fp4, unembed_fp4_sc, Y, M, V, D, stream);
+            return;
+        }
+        linear_bf16_to_fp32(X, unembed_w, Y, M, V, D);
+    }
+
     void run_controller(
         const LayerWeightsRocm& lw, int s,
         const float* dest, const float* msg,
@@ -238,9 +326,139 @@ struct Inkling2Model::Impl {
     {
         launch_pair_rms_norm(dest, msg, d_pair_buf, T, D, 1e-6f, stream);
         linear_bf16(d_pair_buf, lw.ctrl_down[s], d_ctrl_h, T, rank, 2 * D);
-        launch_fused_ctrl_blend_rmsnorm(
-            d_ctrl_h, lw.ctrl_gain[s], lw.ctrl_forget[s],
-            dest, msg, norm_w, out, T, D, rank, eps, stream, d_ctrl_tmp);
+        if (T >= 32) {
+            float* g_fp32 = reinterpret_cast<float*>(d_moe_gu);
+            float* f_fp32 = g_fp32 + (int64_t)T * D;
+            linear_bf16_to_fp32(d_ctrl_h, lw.ctrl_gain[s], g_fp32, T, D, rank);
+            linear_bf16_to_fp32(d_ctrl_h, lw.ctrl_forget[s], f_fp32, T, D, rank);
+            launch_ctrl_blend_rmsnorm_fp32_gf(g_fp32, f_fp32, dest, msg, norm_w, out, T, D, eps, stream);
+        } else {
+            launch_fused_ctrl_blend_rmsnorm(
+                d_ctrl_h, lw.ctrl_gain[s], lw.ctrl_forget[s],
+                dest, msg, norm_w, out, T, D, rank, eps, stream, d_ctrl_tmp, false);
+        }
+    }
+
+    void run_moe_grouped_smallm(
+        const LayerWeightsRocm& lw, const __hip_bfloat16* x, __hip_bfloat16* out,
+        int T, const InklingConfig& cfg)
+    {
+        int E = cfg.n_routed_experts;
+        int K = cfg.num_experts_per_tok;
+        int D = cfg.hidden_size;
+        int inter = cfg.intermediate_size;
+        int TK = T * K;
+        int max_tiles = TK / 16 + E;
+
+        CHECK_HIP(hipMemsetAsync(d_moe_out_fp32, 0, (size_t)T * D * sizeof(float), stream));
+        launch_moe_build_tiles_gpu(
+            d_topk_ids, d_topk_weights, d_moe_idx, d_moe_gammas,
+            d_moe_tile_exp, d_moe_tile_off, d_moe_tile_len, d_moe_num_tiles,
+            T, K, E, 16, stream);
+        launch_gather_bf16(x, d_moe_idx, d_moe_x_gather, TK, D, stream);
+        if (lw.is_mxfp8) {
+            launch_moe_mxfp8_grouped_smallm(
+                d_moe_x_gather, d_moe_idx, d_moe_gammas,
+                d_moe_tile_exp, d_moe_tile_off, d_moe_tile_len, d_moe_num_tiles, max_tiles,
+                lw.w13_weight, lw.w13_scale, lw.w2_weight, lw.w2_scale,
+                d_moe_act_bf16, d_moe_out_fp32, D, inter,
+                cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
+        } else {
+            launch_moe_nvfp4_grouped_smallm(
+                d_moe_x_gather, d_moe_idx, d_moe_gammas,
+                d_moe_tile_exp, d_moe_tile_off, d_moe_tile_len, d_moe_num_tiles, max_tiles,
+                lw.w13_weight, lw.w13_scale, lw.w13_amax, lw.w13_denom,
+                lw.w2_weight, lw.w2_scale, lw.w2_amax, lw.w2_denom,
+                d_moe_act_bf16, d_moe_out_fp32, D, inter,
+                cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
+        }
+        launch_fp32_to_bf16(d_moe_out_fp32, out, T * D, stream);
+    }
+
+    void run_moe_prefill_hipblas(
+        const LayerWeightsRocm& lw, const __hip_bfloat16* x, __hip_bfloat16* out,
+        int T, const InklingConfig& cfg)
+    {
+        int E = cfg.n_routed_experts;
+        int K = cfg.num_experts_per_tok;
+        int D = cfg.hidden_size;
+        int inter = cfg.intermediate_size;
+        int TK = T * K;
+
+        launch_moe_build_tiles_gpu(
+            d_topk_ids, d_topk_weights, d_moe_idx, d_moe_gammas,
+            d_moe_tile_exp, d_moe_tile_off, d_moe_tile_len, d_moe_num_tiles,
+            T, K, E, TK, stream);
+        launch_gather_bf16(x, d_moe_idx, d_moe_x_gather, TK, D, stream);
+
+        int32_t h_nt = 0;
+        CHECK_HIP(hipMemcpyAsync(&h_nt, d_moe_num_tiles, sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+        CHECK_HIP(hipMemcpyAsync(h_moe_tile_exp_pin, d_moe_tile_exp, (size_t)E * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+        CHECK_HIP(hipMemcpyAsync(h_moe_tile_off_pin, d_moe_tile_off, (size_t)E * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+        CHECK_HIP(hipMemcpyAsync(h_moe_tile_len_pin, d_moe_tile_len, (size_t)E * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+        CHECK_HIP(hipStreamSynchronize(stream));
+
+        CHECK_HIP(hipEventRecord(moe_fork_ev, stream));
+        int used_streams = std::min(h_nt, kMoeStreams);
+        for (int s = 0; s < used_streams; ++s) {
+            CHECK_HIP(hipStreamWaitEvent(moe_streams[s], moe_fork_ev, 0));
+        }
+
+        float alpha = 1.0f, beta = 0.0f;
+        for (int ti = 0; ti < h_nt; ++ti) {
+            int e = h_moe_tile_exp_pin[ti];
+            int off = h_moe_tile_off_pin[ti];
+            int len = h_moe_tile_len_pin[ti];
+            if (len <= 0) continue;
+            int s = ti % kMoeStreams;
+            hipStream_t ms = moe_streams[s];
+            hipblasHandle_t mb = moe_blas[s];
+            __hip_bfloat16* w13_buf = d_moe_w13_pool[s];
+            __hip_bfloat16* w2_buf = d_moe_w2_pool[s];
+
+            if (lw.is_mxfp8) {
+                launch_dequant_mxfp8_matrix(lw.w13_weight, lw.w13_scale, e, w13_buf, 2 * inter, D, ms);
+            } else {
+                launch_dequant_nvfp4_matrix(lw.w13_weight, lw.w13_scale, lw.w13_amax, lw.w13_denom, e, w13_buf, 2 * inter, D, ms);
+            }
+            CHECK_HIPBLAS(hipblasGemmEx(
+                mb, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                2 * inter, len, D, &alpha,
+                w13_buf, HIP_R_16BF, D,
+                d_moe_x_gather + (int64_t)off * D, HIP_R_16BF, D,
+                &beta,
+                d_moe_gu + (int64_t)off * (2 * inter), HIP_R_16BF, 2 * inter,
+                HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+
+            launch_swiglu_softcap_bf16(
+                d_moe_gu + (int64_t)off * (2 * inter),
+                d_moe_gammas + off,
+                d_moe_act_bf16 + (int64_t)off * inter,
+                len, inter, cfg.mlp_gate_softcap, cfg.mlp_up_softcap, ms);
+
+            if (lw.is_mxfp8) {
+                launch_dequant_mxfp8_matrix(lw.w2_weight, lw.w2_scale, e, w2_buf, D, inter, ms);
+            } else {
+                launch_dequant_nvfp4_matrix(lw.w2_weight, lw.w2_scale, lw.w2_amax, lw.w2_denom, e, w2_buf, D, inter, ms);
+            }
+            CHECK_HIPBLAS(hipblasGemmEx(
+                mb, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                D, len, inter, &alpha,
+                w2_buf, HIP_R_16BF, inter,
+                d_moe_act_bf16 + (int64_t)off * inter, HIP_R_16BF, inter,
+                &beta,
+                d_moe_y_exp + (int64_t)off * D, HIP_R_16BF, D,
+                HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+        }
+
+        for (int s = 0; s < used_streams; ++s) {
+            CHECK_HIP(hipEventRecord(moe_join_ev[s], moe_streams[s]));
+            CHECK_HIP(hipStreamWaitEvent(stream, moe_join_ev[s], 0));
+        }
+
+        CHECK_HIP(hipMemsetAsync(d_moe_out_fp32, 0, (size_t)T * D * sizeof(float), stream));
+        launch_scatter_add_bf16_to_fp32(d_moe_y_exp, d_moe_idx, d_moe_out_fp32, TK, D, stream);
+        launch_fp32_to_bf16(d_moe_out_fp32, out, T * D, stream);
     }
 
     void run_moe_grouped_prefill(
@@ -252,49 +470,29 @@ struct Inkling2Model::Impl {
         int D = cfg.hidden_size;
         int inter = cfg.intermediate_size;
         int TK = T * K;
-
-        std::vector<int32_t> h_ids(TK);
-        std::vector<float> h_weights(TK);
-        CHECK_HIP(hipMemcpyAsync(h_ids.data(), d_topk_ids, (size_t)TK * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
-        CHECK_HIP(hipMemcpyAsync(h_weights.data(), d_topk_weights, (size_t)TK * sizeof(float), hipMemcpyDeviceToHost, stream));
-        CHECK_HIP(hipStreamSynchronize(stream));
-
-        std::vector<std::vector<int32_t>> exp_toks(E);
-        std::vector<std::vector<float>> exp_w(E);
-        for (int t = 0; t < T; ++t) {
-            for (int k = 0; k < K; ++k) {
-                int e = h_ids[t * K + k];
-                if (e >= 0 && e < E) {
-                    exp_toks[e].push_back(t);
-                    exp_w[e].push_back(h_weights[t * K + k]);
-                }
-            }
-        }
+        int max_tiles = TK / 64 + E;
 
         CHECK_HIP(hipMemsetAsync(d_moe_out_fp32, 0, (size_t)T * D * sizeof(float), stream));
-
-        for (int e = 0; e < E; ++e) {
-            int M = (int)exp_toks[e].size();
-            if (M == 0) continue;
-            CHECK_HIP(hipMemcpyAsync(d_moe_idx, exp_toks[e].data(), (size_t)M * sizeof(int32_t), hipMemcpyHostToDevice, stream));
-            CHECK_HIP(hipMemcpyAsync(d_moe_gammas, exp_w[e].data(), (size_t)M * sizeof(float), hipMemcpyHostToDevice, stream));
-            launch_gather_bf16(x, d_moe_idx, d_moe_x_gather, M, D, stream);
-
-            if (lw.is_mxfp8) {
-                launch_dequant_mxfp8_matrix(lw.w13_weight, lw.w13_scale, e, d_moe_w13_bf16, 2 * inter, D, stream);
-            } else {
-                launch_dequant_nvfp4_matrix(lw.w13_weight, lw.w13_scale, lw.w13_amax, lw.w13_denom, e, d_moe_w13_bf16, 2 * inter, D, stream);
-            }
-            linear_bf16(d_moe_x_gather, d_moe_w13_bf16, d_moe_gu, M, 2 * inter, D);
-            launch_swiglu_softcap_bf16(d_moe_gu, d_moe_gammas, d_moe_act_bf16, M, inter, cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
-
-            if (lw.is_mxfp8) {
-                launch_dequant_mxfp8_matrix(lw.w2_weight, lw.w2_scale, e, d_moe_w2_bf16, D, inter, stream);
-            } else {
-                launch_dequant_nvfp4_matrix(lw.w2_weight, lw.w2_scale, lw.w2_amax, lw.w2_denom, e, d_moe_w2_bf16, D, inter, stream);
-            }
-            linear_bf16(d_moe_act_bf16, d_moe_w2_bf16, d_moe_y_exp, M, D, inter);
-            launch_scatter_add_bf16_to_fp32(d_moe_y_exp, d_moe_idx, d_moe_out_fp32, M, D, stream);
+        launch_moe_build_tiles_gpu(
+            d_topk_ids, d_topk_weights, d_moe_idx, d_moe_gammas,
+            d_moe_tile_exp, d_moe_tile_off, d_moe_tile_len, d_moe_num_tiles,
+            T, K, E, 64, stream);
+        launch_gather_bf16(x, d_moe_idx, d_moe_x_gather, TK, D, stream);
+        if (lw.is_mxfp8) {
+            launch_moe_mxfp8_grouped_mfma(
+                d_moe_x_gather, d_moe_idx, d_moe_gammas,
+                d_moe_tile_exp, d_moe_tile_off, d_moe_tile_len, d_moe_num_tiles, max_tiles,
+                lw.w13_weight, lw.w13_scale, lw.w2_weight, lw.w2_scale,
+                d_moe_act_bf16, d_moe_out_fp32, D, inter,
+                cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
+        } else {
+            launch_moe_nvfp4_grouped_mfma(
+                d_moe_x_gather, d_moe_idx, d_moe_gammas,
+                d_moe_tile_exp, d_moe_tile_off, d_moe_tile_len, d_moe_num_tiles, max_tiles,
+                lw.w13_weight, lw.w13_scale, lw.w13_amax, lw.w13_denom,
+                lw.w2_weight, lw.w2_scale, lw.w2_amax, lw.w2_denom,
+                d_moe_act_bf16, d_moe_out_fp32, D, inter,
+                cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
         }
         launch_fp32_to_bf16(d_moe_out_fp32, out, T * D, stream);
     }
@@ -302,10 +500,13 @@ struct Inkling2Model::Impl {
     void forward_single(
         const InklingConfig& cfg, int max_batch_tokens, int max_blocks_per_seq,
         int moe_group_thresh, bool profile_stages,
-        const int32_t* h_tokens, int T, int start_pos, int slot_id, bool compute_all_logits)
+        const int32_t* h_tokens, int T, int start_pos, int slot_id, bool compute_all_logits,
+        const int32_t* d_pos_override = nullptr, bool skip_h2d_tokens = false)
     {
         if (T > max_batch_tokens) throw std::runtime_error("T exceeds max_batch_tokens");
-        CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        if (!skip_h2d_tokens) {
+            CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        }
 
         int D = cfg.hidden_size;
         int stack_stride = max_batch_tokens * D;
@@ -411,9 +612,20 @@ struct Inkling2Model::Impl {
                     dest_k = lw.is_local ? d_fp32_mix : (d_fp32_mix + (int64_t)T * D);
                     dest_v = lw.is_local ? d_fp32_mix : (d_fp32_mix + (int64_t)2 * T * D);
                 }
-                run_controller(lw, 0, dest_q, d_messages + (int64_t)0 * T * D, nw_q, d_attn_in + (int64_t)0 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
-                run_controller(lw, 1, dest_k, d_messages + (int64_t)1 * T * D, nw_k, d_attn_in + (int64_t)1 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
-                run_controller(lw, 2, dest_v, d_messages + (int64_t)2 * T * D, nw_v, d_attn_in + (int64_t)2 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
+                if (rocm_is_wave64() && T <= 64 && T * 3 <= max_batch_tokens && cfg.loop_gate_rank == 64 && (D & 3) == 0) {
+                    launch_ctrl_qkv_3x(
+                        dest_q, dest_k, dest_v, d_messages,
+                        lw.ctrl_down[0], lw.ctrl_down[1], lw.ctrl_down[2],
+                        lw.ctrl_gain[0], lw.ctrl_gain[1], lw.ctrl_gain[2],
+                        lw.ctrl_forget[0], lw.ctrl_forget[1], lw.ctrl_forget[2],
+                        nw_q, nw_k, nw_v,
+                        d_pair_buf, d_ctrl_h, d_ctrl_tmp, d_attn_in,
+                        T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
+                } else {
+                    run_controller(lw, 0, dest_q, d_messages + (int64_t)0 * T * D, nw_q, d_attn_in + (int64_t)0 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
+                    run_controller(lw, 1, dest_k, d_messages + (int64_t)1 * T * D, nw_k, d_attn_in + (int64_t)1 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
+                    run_controller(lw, 2, dest_v, d_messages + (int64_t)2 * T * D, nw_v, d_attn_in + (int64_t)2 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
+                }
                 q_in = d_attn_in + (int64_t)0 * T * D;
                 k_in = d_attn_in + (int64_t)1 * T * D;
                 v_in = d_attn_in + (int64_t)2 * T * D;
@@ -432,15 +644,18 @@ struct Inkling2Model::Impl {
             }
             mark_end(prof_attn_res_ctrl_ms);
 
+            bool fuse_qrgs_prep_rel = (rocm_is_wave64() && T <= 8 && cfg.head_dim == 128 && cfg.d_rel == 32 && cfg.rel_extent == 32);
             mark_start();
-            linear_bf16(q_in, lw.w_qrgs, d_qrgs, T, qrgs_dim, D);
-            launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
+            linear_dense(q_in, lw.w_qrgs, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, d_qrgs, T, qrgs_dim, D);
+            if (!fuse_qrgs_prep_rel) {
+                launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
+            }
             if (k_in == v_in) {
-                linear_bf16(k_in, lw.w_kv, d_kv_out, T, 2 * kv_dim, D);
+                linear_dense(k_in, lw.w_kv, lw.w_kv_fp4, lw.w_kv_fp4_sc, d_kv_out, T, 2 * kv_dim, D);
                 launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
             } else {
-                linear_bf16(k_in, lw.wk, d_K, T, kv_dim, D);
-                linear_bf16(v_in, lw.wv, d_V, T, kv_dim, D);
+                linear_dense(k_in, lw.wk, lw.wk_fp4, lw.wk_fp4_sc, d_K, T, kv_dim, D);
+                linear_dense(v_in, lw.wv, lw.wv_fp4, lw.wv_fp4_sc, d_V, T, kv_dim, D);
             }
             mark_end(prof_dense_proj_ms);
 
@@ -479,38 +694,53 @@ struct Inkling2Model::Impl {
                                      T, cfg.num_key_value_heads, cfg.head_dim, stream, v_snap);
             }
 
-            launch_attn_prep(
-                d_Q, d_K_conv, d_V_conv, d_R,
-                lw.q_clip_scale, lw.rel_clip_scale,
-                slot_k_cache, slot_v_cache,
-                start_pos, nullptr, T, vc.cap, lw.is_local,
-                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
-                cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
-                cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
-                slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt);
+            if (fuse_qrgs_prep_rel) {
+                launch_qrgs_prep_rel_fused(
+                    d_qrgs, lw.q_clip_scale, lw.rel_clip_scale, lw.rel_proj,
+                    d_Q, d_gate, d_sinks, d_rel_logits,
+                    start_pos, d_pos_override, T, lw.is_local,
+                    cfg.num_attention_heads, cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                    cfg.log_scaling_n_floor, cfg.log_scaling_alpha, stream);
+                launch_attn_prep_kv_only(
+                    d_K_conv, d_V_conv, slot_k_cache, slot_v_cache,
+                    start_pos, d_pos_override, T, vc.cap, lw.is_local,
+                    cfg.num_key_value_heads, cfg.head_dim,
+                    cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream,
+                    slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt);
+            } else {
+                launch_attn_prep(
+                    d_Q, d_K_conv, d_V_conv, d_R,
+                    lw.q_clip_scale, lw.rel_clip_scale,
+                    slot_k_cache, slot_v_cache,
+                    start_pos, d_pos_override, T, vc.cap, lw.is_local,
+                    cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
+                    cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                    cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
+                    slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt);
 
-            {
-                float alpha = 1.0f, beta = 0.0f;
-                CHECK_HIPBLAS(hipblasGemmEx(
-                    hipblas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                    cfg.rel_extent, T * cfg.num_attention_heads, cfg.d_rel,
-                    &alpha,
-                    lw.rel_proj, HIP_R_16BF, cfg.rel_extent,
-                    d_R, HIP_R_16BF, cfg.d_rel,
-                    &beta,
-                    d_rel_logits, HIP_R_16BF, cfg.rel_extent,
-                    HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+                {
+                    float alpha = 1.0f, beta = 0.0f;
+                    CHECK_HIPBLAS(hipblasGemmEx(
+                        hipblas, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                        cfg.rel_extent, T * cfg.num_attention_heads, cfg.d_rel,
+                        &alpha,
+                        lw.rel_proj, HIP_R_16BF, cfg.rel_extent,
+                        d_R, HIP_R_16BF, cfg.d_rel,
+                        &beta,
+                        d_rel_logits, HIP_R_16BF, cfg.rel_extent,
+                        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+                }
             }
 
             launch_attention(
                 d_Q, slot_k_cache, slot_v_cache, d_rel_logits, d_gate, d_sinks, d_attn_raw,
-                nullptr, start_pos, nullptr, T, vc.cap, lw.is_local, cfg.sliding_window_size,
+                d_attn_split_scratch, start_pos, d_pos_override, T, vc.cap, lw.is_local, cfg.sliding_window_size,
                 cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
                 slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt);
             mark_end(prof_attn_sconv_ms);
 
             mark_start();
-            linear_bf16(d_attn_raw, lw.wo, d_attn_proj, T, D, q_dim);
+            linear_dense(d_attn_raw, lw.wo, lw.wo_fp4, lw.wo_fp4_sc, d_attn_proj, T, D, q_dim);
             mark_end(prof_dense_proj_ms);
 
             mark_start();
@@ -538,15 +768,28 @@ struct Inkling2Model::Impl {
             mark_end(prof_attn_res_ctrl_ms);
 
             mark_start();
-            launch_moe_router(
-                d_mlp_in, lw.gate_weight, lw.gate_bias,
-                d_router_logits, d_topk_ids, d_topk_weights,
-                T, D, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream);
+            if (T >= 16) {
+                linear_bf16_to_fp32(d_mlp_in, lw.gate_weight, d_router_logits, T, cfg.n_routed_experts, D);
+                launch_moe_router_topk_only(
+                    d_router_logits, lw.gate_bias, d_topk_ids, d_topk_weights,
+                    T, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream);
+            } else {
+                launch_moe_router(
+                    d_mlp_in, lw.gate_weight, lw.gate_bias,
+                    d_router_logits, d_topk_ids, d_topk_weights,
+                    T, D, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream);
+            }
             mark_end(prof_router_ms);
 
             mark_start();
-            if (T >= moe_group_thresh) {
-                run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, T, cfg);
+            if (T >= 128) {
+                if (rocm_is_gfx950()) {
+                    run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, T, cfg);
+                } else {
+                    run_moe_prefill_hipblas(lw, d_mlp_in, d_mlp_raw, T, cfg);
+                }
+            } else if (T >= 2) {
+                run_moe_grouped_smallm(lw, d_mlp_in, d_mlp_raw, T, cfg);
             } else if (lw.is_mxfp8) {
                 launch_moe_mxfp8(
                     d_mlp_in, d_topk_ids, d_topk_weights,
@@ -588,10 +831,10 @@ struct Inkling2Model::Impl {
         }
 
         if (compute_all_logits) {
-            linear_bf16_to_fp32(d_mlp_in, unembed_w, d_logits, T, cfg.unpadded_vocab_size, D);
+            linear_head(d_mlp_in, d_logits, T, cfg.unpadded_vocab_size, D);
         } else {
             const __hip_bfloat16* last_h = d_mlp_in + (int64_t)(T - 1) * D;
-            linear_bf16_to_fp32(last_h, unembed_w, d_logits, 1, cfg.unpadded_vocab_size, D);
+            linear_head(last_h, d_logits, 1, cfg.unpadded_vocab_size, D);
         }
         mark_end(prof_lm_head_ms);
 
@@ -606,13 +849,15 @@ struct Inkling2Model::Impl {
         const InklingConfig& cfg, int max_batch_tokens, int max_blocks_per_seq,
         int moe_group_thresh,
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
-        int B, int L, bool save_snaps)
+        int B, int L, bool save_snaps, bool skip_h2d_inputs = false)
     {
         int T = B * L;
         if (T > max_batch_tokens) throw std::runtime_error("Batched T exceeds max_batch_tokens");
-        CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, stream));
-        CHECK_HIP(hipMemcpyAsync(d_slot_ids, h_slots, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, stream));
-        CHECK_HIP(hipMemcpyAsync(d_positions, h_positions, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        if (!skip_h2d_inputs) {
+            CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+            CHECK_HIP(hipMemcpyAsync(d_slot_ids, h_slots, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+            CHECK_HIP(hipMemcpyAsync(d_positions, h_positions, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        }
 
         int D = cfg.hidden_size;
         int stack_stride = max_batch_tokens * D;
@@ -697,9 +942,20 @@ struct Inkling2Model::Impl {
                     dest_k = lw.is_local ? d_fp32_mix : (d_fp32_mix + (int64_t)T * D);
                     dest_v = lw.is_local ? d_fp32_mix : (d_fp32_mix + (int64_t)2 * T * D);
                 }
-                run_controller(lw, 0, dest_q, d_messages + (int64_t)0 * T * D, nw_q, d_attn_in + (int64_t)0 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
-                run_controller(lw, 1, dest_k, d_messages + (int64_t)1 * T * D, nw_k, d_attn_in + (int64_t)1 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
-                run_controller(lw, 2, dest_v, d_messages + (int64_t)2 * T * D, nw_v, d_attn_in + (int64_t)2 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
+                if (rocm_is_wave64() && T <= 64 && T * 3 <= max_batch_tokens && cfg.loop_gate_rank == 64 && (D & 3) == 0) {
+                    launch_ctrl_qkv_3x(
+                        dest_q, dest_k, dest_v, d_messages,
+                        lw.ctrl_down[0], lw.ctrl_down[1], lw.ctrl_down[2],
+                        lw.ctrl_gain[0], lw.ctrl_gain[1], lw.ctrl_gain[2],
+                        lw.ctrl_forget[0], lw.ctrl_forget[1], lw.ctrl_forget[2],
+                        nw_q, nw_k, nw_v,
+                        d_pair_buf, d_ctrl_h, d_ctrl_tmp, d_attn_in,
+                        T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
+                } else {
+                    run_controller(lw, 0, dest_q, d_messages + (int64_t)0 * T * D, nw_q, d_attn_in + (int64_t)0 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
+                    run_controller(lw, 1, dest_k, d_messages + (int64_t)1 * T * D, nw_k, d_attn_in + (int64_t)1 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
+                    run_controller(lw, 2, dest_v, d_messages + (int64_t)2 * T * D, nw_v, d_attn_in + (int64_t)2 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
+                }
                 q_in = d_attn_in + (int64_t)0 * T * D;
                 k_in = d_attn_in + (int64_t)1 * T * D;
                 v_in = d_attn_in + (int64_t)2 * T * D;
@@ -797,13 +1053,26 @@ struct Inkling2Model::Impl {
                     mlp_queries[i], 1, lw.mlp_norm, d_mlp_in, nullptr, T, D, cfg.rms_norm_eps, stream);
             }
 
-            launch_moe_router(
-                d_mlp_in, lw.gate_weight, lw.gate_bias,
-                d_router_logits, d_topk_ids, d_topk_weights,
-                T, D, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream);
+            if (T >= 16) {
+                linear_bf16_to_fp32(d_mlp_in, lw.gate_weight, d_router_logits, T, cfg.n_routed_experts, D);
+                launch_moe_router_topk_only(
+                    d_router_logits, lw.gate_bias, d_topk_ids, d_topk_weights,
+                    T, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream);
+            } else {
+                launch_moe_router(
+                    d_mlp_in, lw.gate_weight, lw.gate_bias,
+                    d_router_logits, d_topk_ids, d_topk_weights,
+                    T, D, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream);
+            }
 
-            if (T >= moe_group_thresh) {
-                run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, T, cfg);
+            if (T >= 128) {
+                if (rocm_is_gfx950()) {
+                    run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, T, cfg);
+                } else {
+                    run_moe_prefill_hipblas(lw, d_mlp_in, d_mlp_raw, T, cfg);
+                }
+            } else if (T >= 2) {
+                run_moe_grouped_smallm(lw, d_mlp_in, d_mlp_raw, T, cfg);
             } else if (lw.is_mxfp8) {
                 launch_moe_mxfp8(
                     d_mlp_in, d_topk_ids, d_topk_weights,
@@ -865,9 +1134,17 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             prop.name, prop.gcnArchName, prop.warpSize,
             (double)prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0));
 
+    impl_->use_gemv = use_bf16_gemv;
     CHECK_HIP(hipStreamCreate(&impl_->stream));
     CHECK_HIPBLAS(hipblasCreate(&impl_->hipblas));
     CHECK_HIPBLAS(hipblasSetStream(impl_->hipblas, impl_->stream));
+    CHECK_HIP(hipEventCreateWithFlags(&impl_->moe_fork_ev, hipEventDisableTiming));
+    for (int s = 0; s < Impl::kMoeStreams; ++s) {
+        CHECK_HIP(hipStreamCreateWithFlags(&impl_->moe_streams[s], hipStreamNonBlocking));
+        CHECK_HIPBLAS(hipblasCreate(&impl_->moe_blas[s]));
+        CHECK_HIPBLAS(hipblasSetStream(impl_->moe_blas[s], impl_->moe_streams[s]));
+        CHECK_HIP(hipEventCreateWithFlags(&impl_->moe_join_ev[s], hipEventDisableTiming));
+    }
 
     std::vector<uint8_t> scratch;
     scratch.reserve(256 * 1024 * 1024);
@@ -882,6 +1159,12 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     impl_->embed_norm_w = (__hip_bfloat16*)st.load_to_gpu("model.llm.embed_norm.weight", scratch);
     impl_->final_norm_w = (__hip_bfloat16*)st.load_to_gpu("model.llm.norm.weight", scratch);
     impl_->unembed_w = (__hip_bfloat16*)st.load_to_gpu("model.llm.unembed.weight", scratch);
+    if (head_nvfp4 && (D & 15) == 0) {
+        impl_->unembed_fp4 = (uint8_t*)impl_->alloc_gpu((size_t)cfg.unpadded_vocab_size * (D >> 1));
+        impl_->unembed_fp4_sc = (uint8_t*)impl_->alloc_gpu((size_t)cfg.unpadded_vocab_size * (D >> 4));
+        launch_quantize_bf16_to_nvfp4(impl_->unembed_w, impl_->unembed_fp4, impl_->unembed_fp4_sc,
+                                      cfg.unpadded_vocab_size, D, impl_->stream);
+    }
 
     float inv_sqrt_d = 1.0f / std::sqrt((float)D);
     auto load_scaled_query = [&](const std::string& name) -> float* {
@@ -972,6 +1255,21 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         copy_tensor(p + "attn.wv_dv.weight", lw.wv);
 
         lw.wo = (__hip_bfloat16*)st.load_to_gpu(p + "attn.wo_ud.weight", scratch);
+        if (dense_nvfp4 && (D & 15) == 0 && (q_dim & 15) == 0) {
+            lw.w_qrgs_fp4 = (uint8_t*)impl_->alloc_gpu((size_t)qrgs_dim * (D >> 1));
+            lw.w_qrgs_fp4_sc = (uint8_t*)impl_->alloc_gpu((size_t)qrgs_dim * (D >> 4));
+            launch_quantize_bf16_to_nvfp4(lw.w_qrgs, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, qrgs_dim, D, impl_->stream);
+            lw.w_kv_fp4 = (uint8_t*)impl_->alloc_gpu((size_t)(2 * kv_dim) * (D >> 1));
+            lw.w_kv_fp4_sc = (uint8_t*)impl_->alloc_gpu((size_t)(2 * kv_dim) * (D >> 4));
+            launch_quantize_bf16_to_nvfp4(lw.w_kv, lw.w_kv_fp4, lw.w_kv_fp4_sc, 2 * kv_dim, D, impl_->stream);
+            lw.wk_fp4 = lw.w_kv_fp4;
+            lw.wk_fp4_sc = lw.w_kv_fp4_sc;
+            lw.wv_fp4 = lw.w_kv_fp4 + (size_t)kv_dim * (D >> 1);
+            lw.wv_fp4_sc = lw.w_kv_fp4_sc + (size_t)kv_dim * (D >> 4);
+            lw.wo_fp4 = (uint8_t*)impl_->alloc_gpu((size_t)D * (q_dim >> 1));
+            lw.wo_fp4_sc = (uint8_t*)impl_->alloc_gpu((size_t)D * (q_dim >> 4));
+            launch_quantize_bf16_to_nvfp4(lw.wo, lw.wo_fp4, lw.wo_fp4_sc, D, q_dim, impl_->stream);
+        }
         lw.q_clip_scale = (__hip_bfloat16*)st.load_to_gpu(p + "attn.q_l2_clip.scale", scratch);
         lw.rel_clip_scale = (__hip_bfloat16*)st.load_to_gpu(p + "attn.rel_l2_clip.scale", scratch);
         lw.rel_proj = (__hip_bfloat16*)st.load_to_gpu(p + "attn.rel_logits_proj.proj", scratch);
@@ -1108,9 +1406,14 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     int max_T = max_batch_tokens;
     int max_stack = 8;
     impl_->d_tokens = (int32_t*)impl_->alloc_gpu((size_t)max_T * sizeof(int32_t));
+    impl_->d_single_pos = (int32_t*)impl_->alloc_gpu(sizeof(int32_t));
     impl_->d_slot_ids = (int32_t*)impl_->alloc_gpu((size_t)max_slots * sizeof(int32_t));
     impl_->d_positions = (int32_t*)impl_->alloc_gpu((size_t)max_slots * sizeof(int32_t));
     impl_->d_out_tokens = (int32_t*)impl_->alloc_gpu((size_t)max_T * sizeof(int32_t));
+    impl_->decode1_graphs.assign(max_slots, nullptr);
+    impl_->decode1_warmed.assign(max_slots, false);
+    impl_->batch_decode_graphs.assign(max_slots + 1, nullptr);
+    impl_->batch_decode_hits.assign(max_slots + 1, 0);
 
     impl_->d_stack = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_stack * max_T * D * sizeof(__hip_bfloat16));
     impl_->d_prelude_part = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_T * D * sizeof(__hip_bfloat16));
@@ -1138,6 +1441,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     impl_->d_attn_raw = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_T * q_dim * sizeof(__hip_bfloat16));
     impl_->d_attn_proj = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_T * D * sizeof(__hip_bfloat16));
     impl_->d_attn_out = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_T * D * sizeof(__hip_bfloat16));
+    impl_->d_attn_split_scratch = (float*)impl_->alloc_gpu((size_t)8 * cfg.num_attention_heads * 8 * (cfg.head_dim + 2) * sizeof(float));
 
     impl_->d_mlp_in = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_T * D * sizeof(__hip_bfloat16));
     impl_->d_router_logits = (float*)impl_->alloc_gpu((size_t)max_T * cfg.n_routed_experts * sizeof(float));
@@ -1147,15 +1451,30 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     impl_->d_mlp_raw = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_T * D * sizeof(__hip_bfloat16));
     impl_->d_mlp_out = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_T * D * sizeof(__hip_bfloat16));
 
-    impl_->d_moe_w13_bf16 = (__hip_bfloat16*)impl_->alloc_gpu((size_t)2 * cfg.intermediate_size * D * sizeof(__hip_bfloat16));
-    impl_->d_moe_w2_bf16 = (__hip_bfloat16*)impl_->alloc_gpu((size_t)D * cfg.intermediate_size * sizeof(__hip_bfloat16));
-    impl_->d_moe_x_gather = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_T * D * sizeof(__hip_bfloat16));
-    impl_->d_moe_gu = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_T * 2 * cfg.intermediate_size * sizeof(__hip_bfloat16));
-    impl_->d_moe_act_bf16 = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_T * cfg.intermediate_size * sizeof(__hip_bfloat16));
-    impl_->d_moe_y_exp = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_T * D * sizeof(__hip_bfloat16));
+    int max_TK = max_T * cfg.num_experts_per_tok;
+    for (int s = 0; s < Impl::kMoeStreams; ++s) {
+        impl_->d_moe_w13_pool[s] = (__hip_bfloat16*)impl_->alloc_gpu((size_t)2 * cfg.intermediate_size * D * sizeof(__hip_bfloat16));
+        impl_->d_moe_w2_pool[s] = (__hip_bfloat16*)impl_->alloc_gpu((size_t)D * cfg.intermediate_size * sizeof(__hip_bfloat16));
+    }
+    impl_->d_moe_x_gather = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_TK * D * sizeof(__hip_bfloat16));
+    impl_->d_moe_gu = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_TK * 2 * cfg.intermediate_size * sizeof(__hip_bfloat16));
+    impl_->d_moe_act_bf16 = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_TK * cfg.intermediate_size * sizeof(__hip_bfloat16));
+    impl_->d_moe_y_exp = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_TK * D * sizeof(__hip_bfloat16));
     impl_->d_moe_out_fp32 = (float*)impl_->alloc_gpu((size_t)max_T * D * sizeof(float));
-    impl_->d_moe_idx = (int32_t*)impl_->alloc_gpu((size_t)max_T * sizeof(int32_t));
-    impl_->d_moe_gammas = (float*)impl_->alloc_gpu((size_t)max_T * sizeof(float));
+    int max_moe_tiles = max_TK / 16 + cfg.n_routed_experts + 16;
+    impl_->d_moe_idx = (int32_t*)impl_->alloc_gpu((size_t)max_TK * sizeof(int32_t));
+    impl_->d_moe_gammas = (float*)impl_->alloc_gpu((size_t)max_TK * sizeof(float));
+    impl_->d_moe_tile_exp = (int32_t*)impl_->alloc_gpu((size_t)max_moe_tiles * sizeof(int32_t));
+    impl_->d_moe_tile_off = (int32_t*)impl_->alloc_gpu((size_t)max_moe_tiles * sizeof(int32_t));
+    impl_->d_moe_tile_len = (int32_t*)impl_->alloc_gpu((size_t)max_moe_tiles * sizeof(int32_t));
+    impl_->d_moe_num_tiles = (int32_t*)impl_->alloc_gpu(sizeof(int32_t));
+    CHECK_HIP(hipHostMalloc(&impl_->h_moe_ids_pin, (size_t)max_TK * sizeof(int32_t)));
+    CHECK_HIP(hipHostMalloc(&impl_->h_moe_w_pin, (size_t)max_TK * sizeof(float)));
+    CHECK_HIP(hipHostMalloc(&impl_->h_moe_toks_pin, (size_t)max_TK * sizeof(int32_t)));
+    CHECK_HIP(hipHostMalloc(&impl_->h_moe_gammas_pin, (size_t)max_TK * sizeof(float)));
+    CHECK_HIP(hipHostMalloc(&impl_->h_moe_tile_exp_pin, (size_t)max_moe_tiles * sizeof(int32_t)));
+    CHECK_HIP(hipHostMalloc(&impl_->h_moe_tile_off_pin, (size_t)max_moe_tiles * sizeof(int32_t)));
+    CHECK_HIP(hipHostMalloc(&impl_->h_moe_tile_len_pin, (size_t)max_moe_tiles * sizeof(int32_t)));
 
     impl_->d_aux_states = (__hip_bfloat16*)impl_->alloc_gpu((size_t)4 * max_T * D * sizeof(__hip_bfloat16));
     int max_logits_rows = std::max(max_slots * 8, 64);
@@ -1170,12 +1489,57 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->dspark.load_dflash2(
             dflash2_dir, impl_->embed_w, impl_->embed_norm_w, impl_->unembed_w,
             impl_->hipblas, impl_->stream, max_T, draft_vocab_file, df2_slots);
+        impl_->dspark.use_hip_graph = use_cuda_graph;
         impl_->dspark.alloc_df2_snapshots(num_snapshots);
     } else if (draft_k > 0) {
         throw std::runtime_error("--draft-k without --dflash2 is not supported on the ROCm backend; pass --dflash2 <dir>");
     }
 
     for (int s = 0; s < max_slots; ++s) reset_cache(s);
+    {
+        float alpha = 1.0f, beta = 0.0f;
+        int warm_ms[3] = {8, 64, std::min(512, max_batch_tokens)};
+        for (int wm : warm_ms) {
+            if (wm > max_batch_tokens) continue;
+            (void)hipblasGemmEx(
+                impl_->hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                qrgs_dim, wm, D, &alpha,
+                impl_->layers[0].w_qrgs, HIP_R_16BF, D,
+                impl_->d_attn_in, HIP_R_16BF, D,
+                &beta, impl_->d_qrgs, HIP_R_16BF, qrgs_dim,
+                HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+            (void)hipblasGemmEx(
+                impl_->hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                2 * kv_dim, wm, D, &alpha,
+                impl_->layers[0].w_kv, HIP_R_16BF, D,
+                impl_->d_attn_in, HIP_R_16BF, D,
+                &beta, impl_->d_kv_out, HIP_R_16BF, 2 * kv_dim,
+                HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+            (void)hipblasGemmEx(
+                impl_->hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                D, wm, q_dim, &alpha,
+                impl_->layers[0].wo, HIP_R_16BF, q_dim,
+                impl_->d_attn_raw, HIP_R_16BF, q_dim,
+                &beta, impl_->d_attn_proj, HIP_R_16BF, D,
+                HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+            (void)hipblasGemmEx(
+                impl_->hipblas, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                cfg.rel_extent, wm * cfg.num_attention_heads, cfg.d_rel, &alpha,
+                impl_->layers[0].rel_proj, HIP_R_16BF, cfg.rel_extent,
+                impl_->d_R, HIP_R_16BF, cfg.d_rel,
+                &beta, impl_->d_rel_logits, HIP_R_16BF, cfg.rel_extent,
+                HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+            if (wm <= 64) {
+                (void)hipblasGemmEx(
+                    impl_->hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                    cfg.unpadded_vocab_size, wm, D, &alpha,
+                    impl_->unembed_w, HIP_R_16BF, D,
+                    impl_->d_mlp_in, HIP_R_16BF, D,
+                    &beta, impl_->d_logits, HIP_R_32F, cfg.unpadded_vocab_size,
+                    HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+            }
+        }
+    }
     CHECK_HIP(hipStreamSynchronize(impl_->stream));
 
     double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -1262,6 +1626,34 @@ void Inkling2Model::set_slot_block_table(int slot_id, const int32_t* blocks, int
 
 int32_t Inkling2Model::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
     impl_->save_conv_snaps = false;
+    if (use_cuda_graph && !profile_stages && T == 1 && T < moe_group_thresh && slot_id >= 0 && slot_id < max_slots) {
+        CHECK_HIP(hipMemcpyAsync(impl_->d_tokens, h_tokens, sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(impl_->d_single_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+        if (!impl_->decode1_graphs[slot_id]) {
+            if (!impl_->decode1_warmed[slot_id]) {
+                impl_->forward_single(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh, false,
+                                      h_tokens, 1, start_pos, slot_id, false, impl_->d_single_pos, true);
+                launch_softcap_argmax(impl_->d_logits, impl_->d_out_tokens, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, impl_->stream);
+                impl_->decode1_warmed[slot_id] = true;
+            } else {
+                hipGraph_t graph = nullptr;
+                CHECK_HIP(hipStreamBeginCapture(impl_->stream, hipStreamCaptureModeThreadLocal));
+                impl_->forward_single(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh, false,
+                                      h_tokens, 1, start_pos, slot_id, false, impl_->d_single_pos, true);
+                launch_softcap_argmax(impl_->d_logits, impl_->d_out_tokens, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, impl_->stream);
+                CHECK_HIP(hipStreamEndCapture(impl_->stream, &graph));
+                CHECK_HIP(hipGraphInstantiate(&impl_->decode1_graphs[slot_id], graph, nullptr, nullptr, 0));
+                CHECK_HIP(hipGraphDestroy(graph));
+                CHECK_HIP(hipGraphLaunch(impl_->decode1_graphs[slot_id], impl_->stream));
+            }
+        } else {
+            CHECK_HIP(hipGraphLaunch(impl_->decode1_graphs[slot_id], impl_->stream));
+        }
+        int32_t out_tok = 0;
+        CHECK_HIP(hipMemcpyAsync(&out_tok, impl_->d_out_tokens, sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream));
+        CHECK_HIP(hipStreamSynchronize(impl_->stream));
+        return out_tok;
+    }
     impl_->forward_single(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh, profile_stages, h_tokens, T, start_pos, slot_id, false);
     launch_softcap_argmax(impl_->d_logits, impl_->d_out_tokens, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, impl_->stream);
     int32_t out_tok = 0;
@@ -1282,8 +1674,34 @@ void Inkling2Model::forward_batch_decode_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int32_t* h_out_tokens)
 {
+    if (use_cuda_graph && B >= 1 && B <= max_slots) {
+        CHECK_HIP(hipMemcpyAsync(impl_->d_tokens, h_tokens, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(impl_->d_slot_ids, h_slots, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(impl_->d_positions, h_positions, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+        if (!impl_->batch_decode_graphs[B]) {
+            if (++impl_->batch_decode_hits[B] < 3) {
+                impl_->forward_batched(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh,
+                                       h_tokens, h_slots, h_positions, B, 1, false, true);
+                launch_batched_argmax(impl_->d_logits, impl_->d_out_tokens, B, cfg.unpadded_vocab_size, impl_->stream);
+            } else {
+                hipGraph_t graph = nullptr;
+                CHECK_HIP(hipStreamBeginCapture(impl_->stream, hipStreamCaptureModeThreadLocal));
+                impl_->forward_batched(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh,
+                                       h_tokens, h_slots, h_positions, B, 1, false, true);
+                launch_batched_argmax(impl_->d_logits, impl_->d_out_tokens, B, cfg.unpadded_vocab_size, impl_->stream);
+                CHECK_HIP(hipStreamEndCapture(impl_->stream, &graph));
+                CHECK_HIP(hipGraphInstantiate(&impl_->batch_decode_graphs[B], graph, nullptr, nullptr, 0));
+                CHECK_HIP(hipGraphDestroy(graph));
+                CHECK_HIP(hipGraphLaunch(impl_->batch_decode_graphs[B], impl_->stream));
+            }
+        } else {
+            CHECK_HIP(hipGraphLaunch(impl_->batch_decode_graphs[B], impl_->stream));
+        }
+        CHECK_HIP(hipMemcpyAsync(h_out_tokens, impl_->d_out_tokens, (size_t)B * sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream));
+        CHECK_HIP(hipStreamSynchronize(impl_->stream));
+        return;
+    }
     impl_->forward_batched(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh, h_tokens, h_slots, h_positions, B, 1, false);
-    launch_softcap_inplace(impl_->d_logits, B, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, impl_->stream);
     launch_batched_argmax(impl_->d_logits, impl_->d_out_tokens, B, cfg.unpadded_vocab_size, impl_->stream);
     CHECK_HIP(hipMemcpyAsync(h_out_tokens, impl_->d_out_tokens, (size_t)B * sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream));
     CHECK_HIP(hipStreamSynchronize(impl_->stream));
@@ -1314,10 +1732,40 @@ void Inkling2Model::forward_ragged_prefill_greedy(
 }
 
 void Inkling2Model::forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) {
+    if (use_cuda_graph && !profile_stages && T >= 1 && T <= 8 && T < moe_group_thresh) {
+        CHECK_HIP(hipMemcpyAsync(impl_->d_tokens, h_tokens, (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(impl_->d_single_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+        if (!impl_->verify_graphs[T]) {
+            if (!impl_->verify_warmed[T]) {
+                impl_->save_conv_snaps = true;
+                impl_->forward_single(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh, false,
+                                      h_tokens, T, start_pos, 0, true, impl_->d_single_pos, true);
+                impl_->save_conv_snaps = false;
+                launch_batched_argmax(impl_->d_logits, impl_->d_out_tokens, T, cfg.unpadded_vocab_size, impl_->stream);
+                impl_->verify_warmed[T] = true;
+            } else {
+                hipGraph_t graph = nullptr;
+                CHECK_HIP(hipStreamBeginCapture(impl_->stream, hipStreamCaptureModeThreadLocal));
+                impl_->save_conv_snaps = true;
+                impl_->forward_single(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh, false,
+                                      h_tokens, T, start_pos, 0, true, impl_->d_single_pos, true);
+                impl_->save_conv_snaps = false;
+                launch_batched_argmax(impl_->d_logits, impl_->d_out_tokens, T, cfg.unpadded_vocab_size, impl_->stream);
+                CHECK_HIP(hipStreamEndCapture(impl_->stream, &graph));
+                CHECK_HIP(hipGraphInstantiate(&impl_->verify_graphs[T], graph, nullptr, nullptr, 0));
+                CHECK_HIP(hipGraphDestroy(graph));
+                CHECK_HIP(hipGraphLaunch(impl_->verify_graphs[T], impl_->stream));
+            }
+        } else {
+            CHECK_HIP(hipGraphLaunch(impl_->verify_graphs[T], impl_->stream));
+        }
+        CHECK_HIP(hipMemcpyAsync(h_out_tokens, impl_->d_out_tokens, (size_t)T * sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream));
+        CHECK_HIP(hipStreamSynchronize(impl_->stream));
+        return;
+    }
     impl_->save_conv_snaps = true;
     impl_->forward_single(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh, profile_stages, h_tokens, T, start_pos, 0, true);
     impl_->save_conv_snaps = false;
-    launch_softcap_inplace(impl_->d_logits, T, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, impl_->stream);
     launch_batched_argmax(impl_->d_logits, impl_->d_out_tokens, T, cfg.unpadded_vocab_size, impl_->stream);
     CHECK_HIP(hipMemcpyAsync(h_out_tokens, impl_->d_out_tokens, (size_t)T * sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream));
     CHECK_HIP(hipStreamSynchronize(impl_->stream));
@@ -1355,7 +1803,6 @@ void Inkling2Model::forward_batch_verify_greedy(
 {
     int T = B * L;
     impl_->forward_batched(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh, h_tokens, h_slots, h_positions, B, L, true);
-    launch_softcap_inplace(impl_->d_logits, T, cfg.unpadded_vocab_size, cfg.final_logit_softcapping, impl_->stream);
     launch_batched_argmax(impl_->d_logits, impl_->d_out_tokens, T, cfg.unpadded_vocab_size, impl_->stream);
     CHECK_HIP(hipMemcpyAsync(h_out_tokens, impl_->d_out_tokens, (size_t)T * sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream));
     CHECK_HIP(hipStreamSynchronize(impl_->stream));
