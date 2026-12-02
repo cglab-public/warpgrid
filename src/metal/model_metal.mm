@@ -484,6 +484,8 @@ struct Inkling2Model::Impl {
     id<MTLBuffer> b_argmax_part_ids = nil;
     id<MTLBuffer> b_sampled_summaries = nil;
     id<MTLBuffer> b_sampled_cands = nil;
+    id<MTLBuffer> b_dry_entries = nil;
+    id<MTLBuffer> b_dry_offsets = nil;
     id<MTLBuffer> b_aux_states = nil;
     id<MTLBuffer> b_last_aux = nil;
 
@@ -937,7 +939,8 @@ struct Inkling2Model::Impl {
                           const int32_t* h_tokens, int T, int start_pos, int slot_id, bool do_argmax,
                           bool profile_stages, bool save_conv_snaps, int aux_tok_offset = 0,
                           const int32_t* batch_slots = nullptr, const int32_t* batch_positions = nullptr,
-                          int batch_L = 1, const SampledVerifyExtractArgs* sampled_args = nullptr)
+                          int batch_L = 1, const SampledVerifyExtractArgs* sampled_args = nullptr,
+                          bool has_sparse_dry = false)
     {
         bool batched_seq = (batch_slots != nullptr && batch_positions != nullptr);
         if (T <= 0 || T > max_batch_tokens || (batched_seq && (batch_L <= 0 || (T % batch_L) != 0))) {
@@ -2868,6 +2871,7 @@ struct Inkling2Model::Impl {
                     svp.vocab_full = (uint32_t)cfg.unpadded_vocab_size;
                     svp.softcap = cfg.final_logit_softcapping;
                     svp.row_base = (uint32_t)off;
+                    svp.pad0 = has_sparse_dry ? 1u : 0u;
                     memcpy(svp.inv_temps, sampled_args->inv_temps, sizeof(svp.inv_temps));
                     memcpy(svp.top_ps, sampled_args->top_ps, sizeof(svp.top_ps));
                     memcpy(svp.top_ks, sampled_args->top_ks, sizeof(svp.top_ks));
@@ -2878,6 +2882,8 @@ struct Inkling2Model::Impl {
                     [enc setBuffer:b_sampled_summaries offset:0 atIndex:1];
                     [enc setBuffer:b_sampled_cands offset:0 atIndex:2];
                     [enc setBytes:&svp length:sizeof(svp) atIndex:3];
+                    [enc setBuffer:b_dry_entries offset:0 atIndex:4];
+                    [enc setBuffer:b_dry_offsets offset:0 atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 } else {
                     BatchArgParams bap{chunk, (uint32_t)cfg.unpadded_vocab_size};
@@ -4414,6 +4420,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->b_argmax_part_ids = impl_->alloc_shared(argmax_groups * sizeof(int32_t));
         impl_->b_sampled_summaries = impl_->alloc_shared((size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary));
         impl_->b_sampled_cands = impl_->alloc_shared((size_t)kSampledVerifyMaxRows * kSampledVerifyMaxCand * sizeof(SampledCand));
+        impl_->b_dry_entries = impl_->alloc_shared((size_t)kMaxGpuDryTotal * sizeof(SparseDryEntry));
+        impl_->b_dry_offsets = impl_->alloc_shared((size_t)(kSampledVerifyMaxRows + 1) * sizeof(int32_t));
         impl_->b_aux_states = impl_->alloc_shared((size_t)4 * T * D * 2);
         int n_ds_slots = std::min(4, max_slots);
         impl_->b_last_aux = impl_->alloc_shared((size_t)n_ds_slots * 4 * D * 2);
@@ -4773,12 +4781,20 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled(
                 h_tokens + 1, temp, top_p, rng, cfg.final_logit_softcapping,
                 draft_dists, think_tracker, top_k, min_p, dry_tracker);
         }
-        const bool force_cpu = (min_p > 0.0f) ||
-            (dry_tracker != nullptr && dry_tracker->may_penalize_block(h_tokens + 1, T - 1));
+        int32_t h_dry_offsets[kSampledVerifyMaxRows + 1] = {};
+        std::vector<SparseDryEntry> h_dry_entries;
+        const bool dry_packed = pack_sparse_dry_block(
+            dry_tracker, h_tokens + 1, T - 1, 0, h_dry_offsets, h_dry_entries);
+        const bool force_cpu = (min_p > 0.0f) || !dry_packed;
+        const bool has_dry = !h_dry_entries.empty();
+        if (has_dry) {
+            memcpy(impl_->b_dry_entries.contents, h_dry_entries.data(), h_dry_entries.size() * sizeof(SparseDryEntry));
+            memcpy(impl_->b_dry_offsets.contents, h_dry_offsets, (size_t)(T + 1) * sizeof(int32_t));
+        }
         SampledVerifyExtractArgs args{};
         fill_verify_row_args(args, 0, T - 1, h_tokens + 1, temp, top_p, think_tracker, top_k);
         impl_->forward_internal(cfg, max_batch_tokens, h_tokens, T, start_pos, 0, true, profile_stages, true,
-                                0, nullptr, nullptr, 1, &args);
+                                0, nullptr, nullptr, 1, &args, has_dry);
         const auto* sums = static_cast<const SampledRowSummary*>(impl_->b_sampled_summaries.contents);
         const auto* cands = static_cast<const SampledCand*>(impl_->b_sampled_cands.contents);
         SpecVerifyResult res{};
@@ -4850,14 +4866,26 @@ void Inkling2Model::forward_batch_verify_sampled(
             return;
         }
         SampledVerifyExtractArgs args{};
+        int32_t h_dry_offsets[kSampledVerifyMaxRows + 1] = {};
+        std::vector<SparseDryEntry> h_dry_entries;
+        std::vector<uint8_t> seq_dry_ok((size_t)B, 1);
         for (int b = 0; b < B; ++b) {
             fill_verify_row_args(
                 args, b * L, L - 1, h_tokens + b * L + 1,
                 temps[b], top_ps[b], think_trackers ? think_trackers[b] : nullptr,
                 top_ks ? top_ks[b] : 0);
+            const DryRepetitionTracker* dt = dry_trackers ? dry_trackers[b] : nullptr;
+            if (!pack_sparse_dry_block(dt, h_tokens + b * L + 1, L - 1, b * L, h_dry_offsets, h_dry_entries)) {
+                seq_dry_ok[(size_t)b] = 0;
+            }
+        }
+        const bool has_dry = !h_dry_entries.empty();
+        if (has_dry) {
+            memcpy(impl_->b_dry_entries.contents, h_dry_entries.data(), h_dry_entries.size() * sizeof(SparseDryEntry));
+            memcpy(impl_->b_dry_offsets.contents, h_dry_offsets, (size_t)(T + 1) * sizeof(int32_t));
         }
         impl_->forward_internal(cfg, max_batch_tokens, h_tokens, T, 0, 0, true, profile_stages, true,
-                                0, h_slots, h_positions, L, &args);
+                                0, h_slots, h_positions, L, &args, has_dry);
         const auto* sums = static_cast<const SampledRowSummary*>(impl_->b_sampled_summaries.contents);
         const auto* cands = static_cast<const SampledCand*>(impl_->b_sampled_cands.contents);
         std::vector<std::mt19937> saved_rngs((size_t)B);
@@ -4866,8 +4894,7 @@ void Inkling2Model::forward_batch_verify_sampled(
         bool all_ok = true;
         for (int b = B - 1; b >= 0; --b) {
             float mp = min_ps ? min_ps[b] : 0.0f;
-            const DryRepetitionTracker* dt = dry_trackers ? dry_trackers[b] : nullptr;
-            bool force_cpu = (mp > 0.0f) || (dt != nullptr && dt->may_penalize_block(h_tokens + b * L + 1, L - 1));
+            bool force_cpu = (mp > 0.0f) || !seq_dry_ok[(size_t)b];
             if (force_cpu) {
                 all_ok = false;
                 continue;

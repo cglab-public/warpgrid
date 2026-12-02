@@ -288,6 +288,8 @@ public:
     float* d_out_val = nullptr;
     SampledRowSummary* d_sampled_summaries = nullptr;
     SampledCand* d_sampled_cands = nullptr;
+    SparseDryEntry* d_dry_entries = nullptr;
+    int32_t* d_dry_offsets = nullptr;
     SampledRowSummary* h_sampled_sums_pin = nullptr;
     SampledCand* h_sampled_cands_pin = nullptr;
     SpecVerifyResult* d_gpu_bv_results = nullptr;
@@ -317,7 +319,7 @@ public:
     bool draft_nvfp4 = false;
     bool dense_nvfp4 = false;
     bool moe_nvfp4 = false;
-    bool local_kv_fp8 = false;
+    bool local_kv_fp8 = true;
     double kv_budget_gb = 0.0;
     bool profile_stages = false;
 
@@ -333,6 +335,7 @@ public:
 
     cudaGraph_t batch_verify_graphs[kMaxDFlash2Slots + 1][9] = {};
     cudaGraphExec_t batch_verify_graph_execs[kMaxDFlash2Slots + 1][9] = {};
+    uint32_t batch_verify_hits[kMaxDFlash2Slots + 1][9] = {};
 
     // Per-stage accumulated GPU ms (for profiling with graphs off)
     double prof_attn_res_ctrl_ms = 0.0;

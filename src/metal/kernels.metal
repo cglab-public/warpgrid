@@ -7185,6 +7185,11 @@ struct SampledCandMetal {
     int id;
 };
 
+struct SparseDryEntryMetal {
+    int token_id;
+    float penalty;
+};
+
 struct SampledVerifyMetalParams {
     uint M;
     uint vocab_local;
@@ -7192,7 +7197,7 @@ struct SampledVerifyMetalParams {
     uint vocab_full;
     float softcap;
     uint row_base;
-    uint pad0;
+    uint has_dry;
     uint pad1;
     float inv_temps[64];
     float top_ps[64];
@@ -7206,6 +7211,8 @@ kernel void sampled_verify_extract_kernel(
     device SampledRowSummaryMetal* summaries [[buffer(1)]],
     device SampledCandMetal* cands           [[buffer(2)]],
     constant SampledVerifyMetalParams& p     [[buffer(3)]],
+    device const SparseDryEntryMetal* dry_entries [[buffer(4)]],
+    device const int* dry_offsets            [[buffer(5)]],
     uint tgid                                [[threadgroup_position_in_grid]],
     uint tid                                 [[thread_index_in_threadgroup]],
     uint tg_size                             [[threads_per_threadgroup]])
@@ -7221,6 +7228,40 @@ kernel void sampled_verify_extract_kernel(
         return;
     }
 
+    threadgroup int sm_dry_tok[64];
+    threadgroup float sm_dry_pen[64];
+    threadgroup int sm_dry_meta[4];
+    if (tid == 0u) {
+        int n_local = 0;
+        int dmin = int(p.vocab_local);
+        int dmax = -1;
+        int row_has_dry = 0;
+        if (p.has_dry != 0u) {
+            int d_beg = dry_offsets[gm];
+            int d_end = dry_offsets[gm + 1u];
+            if (d_end > d_beg) row_has_dry = 1;
+            for (int k = d_beg; k < d_end && n_local < 64; ++k) {
+                int loc = dry_entries[k].token_id - int(p.vocab_offset);
+                if (loc >= 0 && loc < int(p.vocab_local)) {
+                    sm_dry_tok[n_local] = loc;
+                    sm_dry_pen[n_local] = dry_entries[k].penalty;
+                    if (loc < dmin) dmin = loc;
+                    if (loc > dmax) dmax = loc;
+                    ++n_local;
+                }
+            }
+        }
+        sm_dry_meta[0] = n_local;
+        sm_dry_meta[1] = dmin;
+        sm_dry_meta[2] = dmax;
+        sm_dry_meta[3] = row_has_dry;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int n_dry = sm_dry_meta[0];
+    const int dry_min = sm_dry_meta[1];
+    const int dry_max = sm_dry_meta[2];
+    const bool row_has_dry = (sm_dry_meta[3] != 0);
     device const float* row = logits + long(m) * long(p.vocab_local);
     const float inv_temp = p.inv_temps[gm];
     const float top_p = p.top_ps[gm];
@@ -7231,7 +7272,7 @@ kernel void sampled_verify_extract_kernel(
         (bias_val != 0.0f && bias_tok >= int(p.vocab_offset) && bias_tok < int(p.vocab_offset + p.vocab_local))
             ? (bias_tok - int(p.vocab_offset))
             : -1;
-    const bool apply_softcap = (p.softcap > 0.0f) && (inv_temp > 0.0f || bias_val != 0.0f);
+    const bool apply_softcap = (p.softcap > 0.0f) && (inv_temp > 0.0f || bias_val != 0.0f || row_has_dry);
     const float inv_cap = apply_softcap ? (1.0f / p.softcap) : 0.0f;
 
     float best_v = -1e38f;
@@ -7239,6 +7280,14 @@ kernel void sampled_verify_extract_kernel(
     for (uint i = tid; i < p.vocab_local; i += tg_size) {
         float v = apply_softcap ? (tanh(row[i] * inv_cap) * p.softcap) : row[i];
         if (int(i) == local_bias_idx) v += bias_val;
+        if (n_dry > 0 && int(i) >= dry_min && int(i) <= dry_max) {
+            for (int dk = 0; dk < n_dry; ++dk) {
+                if (sm_dry_tok[dk] == int(i)) {
+                    v -= sm_dry_pen[dk];
+                    break;
+                }
+            }
+        }
         if (v > best_v || (v == best_v && int(i) < best_i)) {
             best_v = v;
             best_i = int(i);
@@ -7300,6 +7349,14 @@ kernel void sampled_verify_extract_kernel(
     for (uint i = tid; i < p.vocab_local; i += tg_size) {
         float v = (p.softcap > 0.0f) ? (tanh(row[i] * inv_cap) * p.softcap) : row[i];
         if (int(i) == local_bias_idx) v += bias_val;
+        if (n_dry > 0 && int(i) >= dry_min && int(i) <= dry_max) {
+            for (int dk = 0; dk < n_dry; ++dk) {
+                if (sm_dry_tok[dk] == int(i)) {
+                    v -= sm_dry_pen[dk];
+                    break;
+                }
+            }
+        }
         float w = exp((v - local_max) * inv_temp);
         float y = w - tcomp;
         float t = tsum + y;
@@ -7336,6 +7393,14 @@ kernel void sampled_verify_extract_kernel(
             for (uint i = tid; i < p.vocab_local; i += tg_size) {
                 float v = (p.softcap > 0.0f) ? (tanh(row[i] * inv_cap) * p.softcap) : row[i];
                 if (int(i) == local_bias_idx) v += bias_val;
+                if (n_dry > 0 && int(i) >= dry_min && int(i) <= dry_max) {
+                    for (int dk = 0; dk < n_dry; ++dk) {
+                        if (sm_dry_tok[dk] == int(i)) {
+                            v -= sm_dry_pen[dk];
+                            break;
+                        }
+                    }
+                }
                 float w = exp((v - local_max) * inv_temp);
                 if (w > tau) {
                     int pos = atomic_fetch_add_explicit(&sm_count, 1, memory_order_relaxed);
