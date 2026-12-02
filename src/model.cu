@@ -34,6 +34,8 @@ Inkling2Model::~Inkling2Model() {
     }
     if (decode_graph_exec) cudaGraphExecDestroy(decode_graph_exec);
     if (decode_graph) cudaGraphDestroy(decode_graph);
+    if (h_sampled_sums_pin) cudaFreeHost(h_sampled_sums_pin);
+    if (h_sampled_cands_pin) cudaFreeHost(h_sampled_cands_pin);
     for (auto& kv : fp4_plan_cache) {
         if (kv.second.layoutA) cublasLtMatrixLayoutDestroy(kv.second.layoutA);
         if (kv.second.layoutB) cublasLtMatrixLayoutDestroy(kv.second.layoutB);
@@ -81,8 +83,10 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     cfg = InklingConfig::load(model_dir + "/config.json");
     TpShardPlan tp = TpShardPlan::make(cfg, tp_size, tp_rank);
     if (tp_size > 1) {
-        use_cuda_graph = false;
         tp_comm.init(tp_size, tp_rank, tp_master);
+        if (!tp_comm.has_gpu_rdma()) {
+            use_cuda_graph = false;
+        }
     }
     st.open(model_dir + "/model-00001-of-00001.safetensors");
 
@@ -813,6 +817,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     d_out_val = (float*)alloc_gpu((size_t)max_logit_rows * sizeof(float));
     d_sampled_summaries = (SampledRowSummary*)alloc_gpu((size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary));
     d_sampled_cands = (SampledCand*)alloc_gpu((size_t)kSampledVerifyMaxRows * kSampledVerifyMaxCand * sizeof(SampledCand));
+    CHECK_CUDA(cudaHostAlloc(&h_sampled_sums_pin, (size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary), cudaHostAllocDefault));
+    CHECK_CUDA(cudaHostAlloc(&h_sampled_cands_pin, (size_t)kSampledVerifyMaxRows * kSampledVerifyMaxCand * sizeof(SampledCand), cudaHostAllocDefault));
     d_gpu_bv_results = (SpecVerifyResult*)alloc_gpu((size_t)kMaxDFlash2Slots * sizeof(SpecVerifyResult));
     d_aux_states = (__nv_bfloat16*)alloc_gpu((size_t)4 * T * D * sizeof(__nv_bfloat16));
     int n_ds_slots = !dflash2_dir.empty() ? std::min(kMaxDFlash2Slots, max_slots) : std::min(4, max_slots);
@@ -849,7 +855,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             sec, kv_bytes_total / (1024.0 * 1024.0 * 1024.0), num_kv_blocks, max_slots, max_seq_len,
             unembed_fp4 ? "NVFP4" : (unembed_bf16x ? "BF16x+FP8" : "FP8+BF16"));
 
-    if (!dflash2_dir.empty()) {
+    if (!dflash2_dir.empty() && tp_rank == 0) {
         if (draft_k <= 0) draft_k = 6;
         dspark.use_nvfp4 = draft_nvfp4;
         dspark.load_dflash2(dflash2_dir, embed_w, embed_norm_w, unembed_w, cublas, stream,
@@ -859,7 +865,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             dspark.target_unembed_bf16x = unembed_bf16x;
         }
         dspark.alloc_df2_snapshots(num_snapshots);
-    } else if (draft_k > 0) {
+    } else if (draft_k > 0 && tp_rank == 0) {
         dspark.load(model_dir, embed_w, embed_norm_w, unembed_w, cublas, stream,
                     max_seq_len, max_batch_tokens, draft_vocab_file, n_ds_slots);
     }
@@ -1872,17 +1878,17 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
             mark_end(prof_moe_nvfp4_ms);
         }
         if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_mlp_raw, (size_t)T * D, stream);
-        bool fused_mlp_residual = (!fused_mlp_sconv && T >= 16 && !save_conv_snaps);
+        bool fused_mlp_residual = !fused_mlp_sconv;
         if (fused_mlp_residual) {
             mark_start();
             if (first) {
                 num_blocks += 1;
                 __nv_bfloat16* new_part = d_stack + (int64_t)num_blocks * stack_stride;
                 launch_sconv_static(d_mlp_raw, lw.mlp_sconv_w, slot_mlp_cs, new_part, T, D, stream,
-                                    nullptr, d_attn_out, nullptr);
+                                    save_conv_snaps ? vc.mlp_conv_snap : nullptr, d_attn_out, nullptr);
             } else {
                 launch_sconv_static(d_mlp_raw, lw.mlp_sconv_w, slot_mlp_cs, partial, T, D, stream,
-                                    nullptr, partial, d_attn_out);
+                                    save_conv_snaps ? vc.mlp_conv_snap : nullptr, partial, d_attn_out);
             }
             mark_end(prof_attn_sconv_ms);
         } else {
@@ -2013,49 +2019,52 @@ void Inkling2Model::tp_gather_logits(int M, const float* d_local_logits, int row
 void Inkling2Model::tp_collect_sampled_shards(
     int M, std::vector<SampledRowSummary>& all_sums, std::vector<SampledCand>& all_cands)
 {
-    std::vector<SampledRowSummary> local_sums((size_t)M);
-    std::vector<SampledCand> local_cands((size_t)M * kSampledVerifyMaxCand);
+    SampledRowSummary* local_sums_ptr = h_sampled_sums_pin;
+    SampledCand* local_cands_ptr = h_sampled_cands_pin;
     CHECK_CUDA(cudaMemcpyAsync(
-        local_sums.data(), d_sampled_summaries,
+        local_sums_ptr, d_sampled_summaries,
         (size_t)M * sizeof(SampledRowSummary), cudaMemcpyDeviceToHost, stream));
     CHECK_CUDA(cudaMemcpyAsync(
-        local_cands.data(), d_sampled_cands,
+        local_cands_ptr, d_sampled_cands,
         (size_t)M * kSampledVerifyMaxCand * sizeof(SampledCand), cudaMemcpyDeviceToHost, stream));
     CHECK_CUDA(cudaStreamSynchronize(stream));
 
     if (tp_size <= 1) {
-        all_sums = std::move(local_sums);
-        all_cands = std::move(local_cands);
+        all_sums.assign(local_sums_ptr, local_sums_ptr + (size_t)M);
+        all_cands.assign(local_cands_ptr, local_cands_ptr + (size_t)M * kSampledVerifyMaxCand);
         return;
     }
 
     if (tp_rank > 0) {
-        tp_comm.ctrl.send_to_master(local_sums.data(), local_sums.size() * sizeof(SampledRowSummary));
         size_t total_cnt = 0;
         for (int m = 0; m < M; ++m) {
-            if (local_sums[(size_t)m].count > 0 && local_sums[(size_t)m].count <= kSampledVerifyMaxCand) {
-                total_cnt += (size_t)local_sums[(size_t)m].count;
+            if (local_sums_ptr[m].count > 0 && local_sums_ptr[m].count <= kSampledVerifyMaxCand) {
+                total_cnt += (size_t)local_sums_ptr[m].count;
             }
         }
+        size_t sums_bytes = (size_t)M * sizeof(SampledRowSummary);
+        size_t cands_bytes = total_cnt * sizeof(SampledCand);
+        std::vector<uint8_t> wire(sums_bytes + cands_bytes);
+        std::memcpy(wire.data(), local_sums_ptr, sums_bytes);
         if (total_cnt > 0) {
-            std::vector<SampledCand> packed;
-            packed.reserve(total_cnt);
+            uint8_t* dst = wire.data() + sums_bytes;
             for (int m = 0; m < M; ++m) {
-                int cnt = local_sums[(size_t)m].count;
+                int cnt = local_sums_ptr[m].count;
                 if (cnt > 0 && cnt <= kSampledVerifyMaxCand) {
-                    const SampledCand* src = local_cands.data() + (size_t)m * kSampledVerifyMaxCand;
-                    packed.insert(packed.end(), src, src + cnt);
+                    const SampledCand* src = local_cands_ptr + (size_t)m * kSampledVerifyMaxCand;
+                    std::memcpy(dst, src, (size_t)cnt * sizeof(SampledCand));
+                    dst += (size_t)cnt * sizeof(SampledCand);
                 }
             }
-            tp_comm.ctrl.send_to_master(packed.data(), packed.size() * sizeof(SampledCand));
         }
+        tp_comm.ctrl.send_to_master(wire.data(), wire.size());
         return;
     }
 
     all_sums.resize((size_t)tp_size * (size_t)M);
     all_cands.resize((size_t)tp_size * (size_t)M * kSampledVerifyMaxCand);
-    std::memcpy(all_sums.data(), local_sums.data(), (size_t)M * sizeof(SampledRowSummary));
-    std::memcpy(all_cands.data(), local_cands.data(), (size_t)M * kSampledVerifyMaxCand * sizeof(SampledCand));
+    std::memcpy(all_sums.data(), local_sums_ptr, (size_t)M * sizeof(SampledRowSummary));
+    std::memcpy(all_cands.data(), local_cands_ptr, (size_t)M * kSampledVerifyMaxCand * sizeof(SampledCand));
 
     std::vector<SampledCand> packed;
     for (int w = 0; w < tp_size - 1; ++w) {
@@ -2093,7 +2102,7 @@ int32_t Inkling2Model::forward_and_greedy(const int32_t* h_tokens, int T, int st
         c.slot_id = slot_id;
         tp_comm.ctrl.broadcast_cmd(c, std::vector<int32_t>(h_tokens, h_tokens + T), {}, {});
     }
-    if (T == 1 && slot_id == 0 && use_cuda_graph && !profile_stages) {
+    if (T == 1 && slot_id == 0 && use_cuda_graph && !profile_stages && tp_comm.can_capture_graph(1, cfg.hidden_size)) {
         CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         CHECK_CUDA(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         if (!graph_captured) {
@@ -2395,6 +2404,7 @@ void Inkling2Model::forward_batch_decode_greedy(
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
     bool can_graph = use_cuda_graph && can_capture_batch_decode_graph(B) &&
+                     tp_comm.can_capture_graph(B, cfg.hidden_size) &&
         (!use_tensor_core_batch_decode(B) ||
          use_worklist_batch_decode_moe(B, cfg.n_routed_experts, cfg.hidden_size, cfg.intermediate_size));
     if (can_graph) {
@@ -2432,6 +2442,7 @@ void Inkling2Model::forward_batch_decode_logits(
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
     bool can_graph = use_cuda_graph && can_capture_batch_decode_graph(B) &&
+                     tp_comm.can_capture_graph(B, cfg.hidden_size) &&
         (!use_tensor_core_batch_decode(B) ||
          use_worklist_batch_decode_moe(B, cfg.n_routed_experts, cfg.hidden_size, cfg.intermediate_size));
     if (can_graph) {
@@ -2799,7 +2810,7 @@ void Inkling2Model::forward_verify_greedy(
         c.extra = 0;
         tp_comm.ctrl.broadcast_cmd(c, std::vector<int32_t>(h_tokens, h_tokens + T), {}, {});
     }
-    if (use_cuda_graph && !profile_stages && T >= 2 && T <= 8) {
+    if (use_cuda_graph && !profile_stages && T >= 2 && T <= 8 && tp_comm.can_capture_graph(T, cfg.hidden_size)) {
         CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         CHECK_CUDA(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         if (!verify_graph_execs[T]) {
@@ -2837,7 +2848,7 @@ void Inkling2Model::forward_verify_logits(
     }
     const size_t V = (size_t)cfg.unpadded_vocab_size;
     if (tp_rank == 0) h_logits.resize((size_t)T * V);
-    if (use_cuda_graph && !profile_stages && T >= 2 && T <= 8) {
+    if (use_cuda_graph && !profile_stages && T >= 2 && T <= 8 && tp_comm.can_capture_graph(T, cfg.hidden_size)) {
         CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         CHECK_CUDA(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         if (!verify_graph_execs[T]) {
@@ -2869,7 +2880,7 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled_impl(
     int top_k,
     const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists)
 {
-    if (use_cuda_graph && !profile_stages && T >= 2 && T <= 8) {
+    if (use_cuda_graph && !profile_stages && T >= 2 && T <= 8 && tp_comm.can_capture_graph(T, cfg.hidden_size)) {
         CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         CHECK_CUDA(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         if (!verify_graph_execs[T]) {
@@ -2973,8 +2984,7 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled(
         c.op = TpOp::ForwardVerifySampled;
         c.T = T;
         c.start_pos = start_pos;
-        tp_comm.ctrl.broadcast_cmd(c, std::vector<int32_t>(h_tokens, h_tokens + T), {}, {});
-        tp_comm.ctrl.broadcast_bytes(&args, sizeof(args));
+        tp_comm.ctrl.broadcast_cmd(c, std::vector<int32_t>(h_tokens, h_tokens + T), {}, {}, &args, sizeof(args));
     }
     return forward_verify_sampled_impl(h_tokens, T, start_pos, args, temp, top_p, &rng, think_tracker, top_k, draft_dists);
 }
@@ -3331,7 +3341,7 @@ void Inkling2Model::forward_batch_verify_greedy(
     CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    if (use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 && T <= kSampledVerifyMaxRows) {
+    if (use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 && T <= kSampledVerifyMaxRows && tp_comm.can_capture_graph(T, cfg.hidden_size)) {
         if (!batch_verify_graph_execs[B][L]) {
             CHECK_CUDA(cudaStreamSynchronize(stream));
             CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
@@ -3386,7 +3396,7 @@ void Inkling2Model::forward_batch_verify_logits(
     CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    if (use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 && T <= kSampledVerifyMaxRows) {
+    if (use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 && T <= kSampledVerifyMaxRows && tp_comm.can_capture_graph(T, cfg.hidden_size)) {
         if (!batch_verify_graph_execs[B][L]) {
             CHECK_CUDA(cudaStreamSynchronize(stream));
             CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
@@ -3439,7 +3449,7 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    if (use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 && T <= kSampledVerifyMaxRows) {
+    if (use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 && T <= kSampledVerifyMaxRows && tp_comm.can_capture_graph(T, cfg.hidden_size)) {
         if (!batch_verify_graph_execs[B][L]) {
             CHECK_CUDA(cudaStreamSynchronize(stream));
             CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
@@ -3662,8 +3672,8 @@ void Inkling2Model::forward_batch_verify_sampled(
         tp_comm.ctrl.broadcast_cmd(c,
             std::vector<int32_t>(h_tokens, h_tokens + T),
             std::vector<int32_t>(h_slots, h_slots + B),
-            std::vector<int32_t>(h_positions, h_positions + B));
-        tp_comm.ctrl.broadcast_bytes(&args, sizeof(args));
+            std::vector<int32_t>(h_positions, h_positions + B),
+            &args, sizeof(args));
     }
     forward_batch_verify_sampled_impl(
         h_tokens, h_slots, h_positions, B, L, args,
@@ -3704,19 +3714,9 @@ void Inkling2Model::rollback_conv_states_batch(const int32_t* h_accepted_lens, c
 
 void Inkling2Model::commit_dspark_context(int count, int start_pos, int slot_id, int aux_tok_offset) {
     if (!dspark.loaded || count <= 0 || slot_id >= dspark.max_dspark_slots) return;
-    if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
-        TpStepCmd c{};
-        c.op = TpOp::CommitDspark;
-        c.T = count;
-        c.start_pos = start_pos;
-        c.slot_id = slot_id;
-        c.extra = aux_tok_offset;
-        tp_comm.ctrl.broadcast_cmd(c, {}, {}, {});
-    }
     int D = cfg.hidden_size;
     int stack_stride = max_batch_tokens * D;
     dspark.store_context_kv(d_aux_states + (int64_t)aux_tok_offset * D, stack_stride, count, start_pos, slot_id);
-    // Copy last committed token's aux features (index aux_tok_offset + count - 1) into d_last_aux[slot_id][4, D]
     __nv_bfloat16* dst_aux = d_last_aux + (int64_t)slot_id * 4 * D;
     for (int tap = 0; tap < 4; ++tap) {
         CHECK_CUDA(cudaMemcpyAsync(
@@ -3731,7 +3731,7 @@ void Inkling2Model::commit_dspark_context_batch(
     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B)
 {
     if (!dspark.loaded || B <= 0) return;
-    if (tp_size > 1 || !dspark.df2_mode || B == 1) {
+    if (!dspark.df2_mode || B == 1) {
         for (int b = 0; b < B; ++b) {
             commit_dspark_context(counts[b], start_pos[b], slot_ids[b], aux_tok_offsets[b]);
         }

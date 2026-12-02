@@ -631,4 +631,15 @@ void launch_nvfp4_w4a4_gemm(
     int M, int N, int K,
     cudaStream_t stream);
 
+struct RdmaCtrlBlock;
+
+void launch_rdma_allreduce_bf16(
+    void* buf,
+    void* d_send_buf,
+    const void* d_recv_buf,
+    RdmaCtrlBlock* d_ctrl,
+    size_t count,
+    size_t slot_bytes,
+    cudaStream_t stream);
+
 } // namespace ink

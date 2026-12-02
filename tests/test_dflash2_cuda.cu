@@ -1,16 +1,20 @@
 #include "../src/bf16x.hpp"
 #include "../src/dspark.hpp"
 #include "../src/kernels.cuh"
+#include "../src/tp_comm.hpp"
 #include "../src/vision.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cublasLt.h>
 #include <numeric>
+#include <thread>
 #include <vector>
 
 static int g_passed = 0;
@@ -3936,6 +3940,115 @@ static void test_high_concurrency_batch_verify_fp8_tc_and_nvfp4_tc() {
     }
 }
 
+void test_tp_gpu_rdma_allreduce_and_graph_replay() {
+    constexpr size_t kSlotBytes = 65536;
+    uint8_t* h_send = nullptr;
+    uint8_t* h_recv = nullptr;
+    ink::RdmaCtrlBlock* h_ctrl = nullptr;
+    CHECK_CUDA_TEST(cudaHostAlloc(&h_send, 2 * kSlotBytes, cudaHostAllocMapped));
+    CHECK_CUDA_TEST(cudaHostAlloc(&h_recv, 2 * kSlotBytes, cudaHostAllocMapped));
+    CHECK_CUDA_TEST(cudaHostAlloc(&h_ctrl, sizeof(ink::RdmaCtrlBlock), cudaHostAllocMapped));
+    std::memset(h_send, 0, 2 * kSlotBytes);
+    std::memset(h_recv, 0, 2 * kSlotBytes);
+    std::memset(h_ctrl, 0, sizeof(ink::RdmaCtrlBlock));
+
+    void* d_send = nullptr;
+    void* d_recv = nullptr;
+    ink::RdmaCtrlBlock* d_ctrl = nullptr;
+    CHECK_CUDA_TEST(cudaHostGetDevicePointer(&d_send, h_send, 0));
+    CHECK_CUDA_TEST(cudaHostGetDevicePointer(&d_recv, h_recv, 0));
+    CHECK_CUDA_TEST(cudaHostGetDevicePointer(&d_ctrl, h_ctrl, 0));
+
+    std::atomic<bool> stop{false};
+    std::thread poller([&]() {
+        uint32_t expected = 1;
+        while (!stop.load(std::memory_order_relaxed)) {
+            uint32_t req = __atomic_load_n(&h_ctrl->req_tag, __ATOMIC_ACQUIRE);
+            if (req >= expected) {
+                uint32_t bytes = h_ctrl->bytes;
+                uint32_t slot = h_ctrl->slot & 1u;
+                const __nv_bfloat16* sp = reinterpret_cast<const __nv_bfloat16*>(h_send + slot * kSlotBytes);
+                __nv_bfloat16* rp = reinterpret_cast<__nv_bfloat16*>(h_recv + slot * kSlotBytes);
+                size_t cnt = bytes / 2;
+                for (size_t i = 0; i < cnt; ++i) {
+                    float v = __bfloat162float(sp[i]);
+                    rp[i] = __float2bfloat16(v * 0.5f + 1.0f);
+                }
+                __atomic_store_n(&h_ctrl->done_tag, expected, __ATOMIC_RELEASE);
+                expected++;
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    });
+
+    cudaStream_t st = nullptr;
+    CHECK_CUDA_TEST(cudaStreamCreate(&st));
+    for (size_t cnt : {size_t(37), size_t(2048), size_t(16384)}) {
+        std::vector<__nv_bfloat16> h_in(cnt), h_out(cnt);
+        for (size_t i = 0; i < cnt; ++i) {
+            h_in[i] = __float2bfloat16(static_cast<float>((i % 17) - 8) * 0.25f);
+        }
+        __nv_bfloat16* d_buf = nullptr;
+        CHECK_CUDA_TEST(cudaMalloc(&d_buf, cnt * sizeof(__nv_bfloat16)));
+        CHECK_CUDA_TEST(cudaMemcpy(d_buf, h_in.data(), cnt * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        ink::launch_rdma_allreduce_bf16(d_buf, d_send, d_recv, d_ctrl, cnt, kSlotBytes, st);
+        CHECK_CUDA_TEST(cudaMemcpyAsync(h_out.data(), d_buf, cnt * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, st));
+        CHECK_CUDA_TEST(cudaStreamSynchronize(st));
+        for (size_t i = 0; i < cnt; ++i) {
+            float v = __bfloat162float(h_in[i]);
+            float peer = __bfloat162float(__float2bfloat16(v * 0.5f + 1.0f));
+            float ref = __bfloat162float(__float2bfloat16(v + peer));
+            float got = __bfloat162float(h_out[i]);
+            EXPECT_TRUE(std::fabs(got - ref) < 1e-2f);
+        }
+        CHECK_CUDA_TEST(cudaFree(d_buf));
+    }
+
+    constexpr size_t kGraphCnt = 16384;
+    __nv_bfloat16* d_gbuf = nullptr;
+    CHECK_CUDA_TEST(cudaMalloc(&d_gbuf, kGraphCnt * sizeof(__nv_bfloat16)));
+    std::vector<__nv_bfloat16> h_gin(kGraphCnt), h_gout(kGraphCnt);
+    for (size_t i = 0; i < kGraphCnt; ++i) {
+        h_gin[i] = __float2bfloat16(static_cast<float>((i % 9) - 4) * 0.125f);
+    }
+
+    cudaGraph_t g = nullptr;
+    cudaGraphExec_t ge = nullptr;
+    CHECK_CUDA_TEST(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+    for (int step = 0; step < 4; ++step) {
+        ink::launch_rdma_allreduce_bf16(d_gbuf, d_send, d_recv, d_ctrl, kGraphCnt, kSlotBytes, st);
+    }
+    CHECK_CUDA_TEST(cudaStreamEndCapture(st, &g));
+    CHECK_CUDA_TEST(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+
+    for (int rep = 0; rep < 5; ++rep) {
+        CHECK_CUDA_TEST(cudaMemcpyAsync(d_gbuf, h_gin.data(), kGraphCnt * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, st));
+        CHECK_CUDA_TEST(cudaGraphLaunch(ge, st));
+        CHECK_CUDA_TEST(cudaMemcpyAsync(h_gout.data(), d_gbuf, kGraphCnt * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, st));
+        CHECK_CUDA_TEST(cudaStreamSynchronize(st));
+        for (size_t i = 0; i < kGraphCnt; ++i) {
+            float v = __bfloat162float(h_gin[i]);
+            for (int step = 0; step < 4; ++step) {
+                float peer = __bfloat162float(__float2bfloat16(v * 0.5f + 1.0f));
+                v = __bfloat162float(__float2bfloat16(v + peer));
+            }
+            float got = __bfloat162float(h_gout[i]);
+            EXPECT_TRUE(std::fabs(got - v) < 0.05f);
+        }
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    poller.join();
+    CHECK_CUDA_TEST(cudaGraphExecDestroy(ge));
+    CHECK_CUDA_TEST(cudaGraphDestroy(g));
+    CHECK_CUDA_TEST(cudaFree(d_gbuf));
+    CHECK_CUDA_TEST(cudaStreamDestroy(st));
+    CHECK_CUDA_TEST(cudaFreeHost(h_ctrl));
+    CHECK_CUDA_TEST(cudaFreeHost(h_recv));
+    CHECK_CUDA_TEST(cudaFreeHost(h_send));
+}
+
 int main() {
     run_test("test_dflash2_concat_taps", test_dflash2_concat_taps);
     run_test("test_dflash2_grouped_dyn_conv", test_dflash2_grouped_dyn_conv);
@@ -3972,6 +4085,7 @@ int main() {
     run_test("test_swap_ab_fp8_and_nvfp4_tc_small_m_parity", test_swap_ab_fp8_and_nvfp4_tc_small_m_parity);
     run_test("test_moe_small_batch_nvfp4_swap_ab_parity", test_moe_small_batch_nvfp4_swap_ab_parity);
     run_test("test_high_concurrency_batch_verify_fp8_tc_and_nvfp4_tc", test_high_concurrency_batch_verify_fp8_tc_and_nvfp4_tc);
+    run_test("test_tp_gpu_rdma_allreduce_and_graph_replay", test_tp_gpu_rdma_allreduce_and_graph_replay);
     printf("CUDA DFlash2 tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

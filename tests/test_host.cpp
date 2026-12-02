@@ -1983,6 +1983,23 @@ static void test_context_length_exceeded_error_json() {
     EXPECT_TRUE(err.obj.at("message").str.find("142500 tokens") != std::string::npos);
 }
 
+void test_tp_rdma_ctrl_block_layout_and_graph_gate() {
+    EXPECT_TRUE(sizeof(ink::RdmaCtrlBlock) >= 192);
+    EXPECT_TRUE(alignof(ink::RdmaCtrlBlock) >= 64);
+    EXPECT_TRUE(offsetof(ink::RdmaCtrlBlock, done_tag) >= 64);
+    EXPECT_TRUE(offsetof(ink::RdmaCtrlBlock, gpu_seq) >= 128);
+    EXPECT_TRUE(ink::tp_can_capture_graph(1, false, 8, 2048, 65536));
+    EXPECT_TRUE(!ink::tp_can_capture_graph(2, false, 8, 2048, 65536));
+    EXPECT_TRUE(ink::tp_can_capture_graph(2, true, 8, 2048, 65536));
+    EXPECT_TRUE(ink::tp_can_capture_graph(2, true, 16, 2048, 65536));
+    EXPECT_TRUE(!ink::tp_can_capture_graph(2, true, 17, 2048, 65536));
+    EXPECT_TRUE(!ink::tp_can_capture_graph(4, true, 8, 2048, 65536));
+    float high_confs[7] = {0.85f, 0.85f, 0.85f, 0.85f, 0.85f, 0.85f, 0.85f};
+    EXPECT_TRUE(ink::select_vcap_verify_k(1, 7, 128, 4096, high_confs, 7, 0, 2) >= 6);
+    float low_confs[7] = {0.50f, 0.50f, 0.50f, 0.50f, 0.50f, 0.50f, 0.50f};
+    EXPECT_TRUE(ink::select_vcap_verify_k(1, 7, 128, 4096, low_confs, 7, 0, 2) <= 4);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -2025,6 +2042,7 @@ int main() {
     run_test("test_vcap_calibrated_cost_model_and_longctx", test_vcap_calibrated_cost_model_and_longctx);
     run_test("test_high_concurrency_slots_48_and_kv_budget", test_high_concurrency_slots_48_and_kv_budget);
     run_test("test_context_length_exceeded_error_json", test_context_length_exceeded_error_json);
+    run_test("test_tp_rdma_ctrl_block_layout_and_graph_gate", test_tp_rdma_ctrl_block_layout_and_graph_gate);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

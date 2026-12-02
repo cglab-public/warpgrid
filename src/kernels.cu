@@ -1,5 +1,6 @@
 #include "bf16x.hpp"
 #include "kernels.cuh"
+#include "tp_comm.hpp"
 #include <cmath>
 #include <cooperative_groups.h>
 #include <cstdio>
@@ -2404,18 +2405,20 @@ void launch_ctrl_up_blend_rmsnorm_tc_bf16(
 
 __global__ void sconv_static_kernel(
     const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ weight, // [C, 4]: w[3]=lag0, w[2]=lag1, w[1]=lag2, w[0]=lag3
-    __nv_bfloat16* __restrict__ state,        // [3, C]: state[0]=t-3, state[1]=t-2, state[2]=t-1
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ state,
     __nv_bfloat16* __restrict__ out,
-    __nv_bfloat16* __restrict__ snap,         // optional [T, 3, C]
+    __nv_bfloat16* __restrict__ snap,
+    const __nv_bfloat16* __restrict__ add_a,
+    const __nv_bfloat16* __restrict__ add_b,
     int T, int C)
 {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
-    float w0 = __bfloat162float(weight[c * 4 + 0]); // lag 3
-    float w1 = __bfloat162float(weight[c * 4 + 1]); // lag 2
-    float w2 = __bfloat162float(weight[c * 4 + 2]); // lag 1
-    float w3 = __bfloat162float(weight[c * 4 + 3]); // lag 0
+    float w0 = __bfloat162float(weight[c * 4 + 0]);
+    float w1 = __bfloat162float(weight[c * 4 + 1]);
+    float w2 = __bfloat162float(weight[c * 4 + 2]);
+    float w3 = __bfloat162float(weight[c * 4 + 3]);
     const float inv_sqrt5 = 0.44721359549995793f;
 
     float s0 = __bfloat162float(state[0 * C + c]);
@@ -2423,9 +2426,16 @@ __global__ void sconv_static_kernel(
     float s2 = __bfloat162float(state[2 * C + c]);
 
     for (int t = 0; t < T; ++t) {
-        float xt = __bfloat162float(x[(int64_t)t * C + c]);
+        int64_t idx = (int64_t)t * C + c;
+        float xt = __bfloat162float(x[idx]);
         float y = (w0 * s0 + w1 * s1 + w2 * s2 + w3 * xt + xt) * inv_sqrt5;
-        out[(int64_t)t * C + c] = __float2bfloat16(y);
+        __nv_bfloat16 out_v = __float2bfloat16(y);
+        if (add_a) {
+            float acc = __bfloat162float(add_a[idx]);
+            if (add_b) acc = __bfloat162float(__float2bfloat16(acc + __bfloat162float(add_b[idx])));
+            out_v = __float2bfloat16(acc + __bfloat162float(out_v));
+        }
+        out[idx] = out_v;
         s0 = s1;
         s1 = s2;
         s2 = xt;
@@ -2518,7 +2528,7 @@ void launch_sconv_static(
         return;
     }
     int threads = 256;
-    sconv_static_kernel<<<(C + threads - 1) / threads, threads, 0, stream>>>(x, weight, state, out, snap, T, C);
+    sconv_static_kernel<<<(C + threads - 1) / threads, threads, 0, stream>>>(x, weight, state, out, snap, add_a, add_b, T, C);
 }
 
 __global__ void sconv_static_kv_kernel(
@@ -14950,6 +14960,91 @@ void launch_nvfp4_w4a16_gemm(
         int gy = (M + 63) / 64;
         nvfp4_w4a16_tc_gemm_kernel<4, NT><<<dim3(gx, gy), 256, 0, stream>>>(x_u16, w_fp4, w_scale, out_bf16, out_fp32, M, N, K);
     }
+}
+
+__global__ void __launch_bounds__(256) rdma_allreduce_bf16_kernel(
+    __nv_bfloat16* __restrict__ buf,
+    uint8_t* __restrict__ d_send_buf,
+    const uint8_t* __restrict__ d_recv_buf,
+    RdmaCtrlBlock* __restrict__ ctrl,
+    size_t count,
+    size_t slot_bytes)
+{
+    const uint32_t seq = ctrl->gpu_seq;
+    const uint32_t tag = seq + 1u;
+    const uint32_t slot = seq & 1u;
+    __nv_bfloat16* sp = reinterpret_cast<__nv_bfloat16*>(d_send_buf + static_cast<size_t>(slot) * slot_bytes);
+    const __nv_bfloat16* rp = reinterpret_cast<const __nv_bfloat16*>(d_recv_buf + static_cast<size_t>(slot) * slot_bytes);
+
+    const bool vec_ok = ((reinterpret_cast<uintptr_t>(buf) & 15u) == 0u) && ((count & 7u) == 0u);
+    if (vec_ok) {
+        const size_t n_vec = count >> 3;
+        const uint4* src4 = reinterpret_cast<const uint4*>(buf);
+        uint4* dst4 = reinterpret_cast<uint4*>(sp);
+        for (size_t i = threadIdx.x; i < n_vec; i += blockDim.x) {
+            dst4[i] = src4[i];
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < count; i += blockDim.x) {
+            sp[i] = buf[i];
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        ctrl->gpu_seq = tag;
+        ctrl->bytes = static_cast<uint32_t>(count * 2u);
+        ctrl->slot = slot;
+        __threadfence_system();
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&ctrl->req_tag), "r"(tag) : "memory");
+        uint32_t done = 0u;
+        do {
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(done) : "l"(&ctrl->done_tag) : "memory");
+            if (static_cast<int32_t>(done - tag) < 0 && done != 0xFFFFFFFFu) {
+                __nanosleep(32);
+            }
+        } while (static_cast<int32_t>(done - tag) < 0 && done != 0xFFFFFFFFu);
+        __threadfence_system();
+    }
+    __syncthreads();
+
+    if (vec_ok) {
+        const size_t n_vec = count >> 3;
+        uint4* dst4 = reinterpret_cast<uint4*>(buf);
+        const uint4* r4 = reinterpret_cast<const uint4*>(rp);
+        for (size_t i = threadIdx.x; i < n_vec; i += blockDim.x) {
+            uint4 a = dst4[i];
+            uint4 b = r4[i];
+            __nv_bfloat162* ap = reinterpret_cast<__nv_bfloat162*>(&a);
+            const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&b);
+            ap[0] = __hadd2(ap[0], bp[0]);
+            ap[1] = __hadd2(ap[1], bp[1]);
+            ap[2] = __hadd2(ap[2], bp[2]);
+            ap[3] = __hadd2(ap[3], bp[3]);
+            dst4[i] = a;
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < count; i += blockDim.x) {
+            buf[i] = __hadd(buf[i], rp[i]);
+        }
+    }
+}
+
+void launch_rdma_allreduce_bf16(
+    void* buf,
+    void* d_send_buf,
+    const void* d_recv_buf,
+    RdmaCtrlBlock* d_ctrl,
+    size_t count,
+    size_t slot_bytes,
+    cudaStream_t stream)
+{
+    if (count == 0) return;
+    rdma_allreduce_bf16_kernel<<<1, 256, 0, stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(buf),
+        reinterpret_cast<uint8_t*>(d_send_buf),
+        reinterpret_cast<const uint8_t*>(d_recv_buf),
+        d_ctrl, count, slot_bytes);
 }
 
 } // namespace ink

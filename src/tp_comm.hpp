@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include <arpa/inet.h>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -241,16 +242,24 @@ public:
     void broadcast_cmd(const TpStepCmd& cmd,
                        const std::vector<int32_t>& toks,
                        const std::vector<int32_t>& slots,
-                       const std::vector<int32_t>& pos) {
+                       const std::vector<int32_t>& pos,
+                       const void* extra = nullptr,
+                       size_t extra_bytes = 0) {
         TpStepCmd wire = cmd;
         wire.n_toks = static_cast<int32_t>(toks.size());
         wire.n_slots = static_cast<int32_t>(slots.size());
         wire.n_pos = static_cast<int32_t>(pos.size());
+        size_t total = sizeof(wire) + toks.size() * sizeof(int32_t) +
+                       slots.size() * sizeof(int32_t) + pos.size() * sizeof(int32_t) + extra_bytes;
+        std::vector<uint8_t> pkt(total);
+        size_t off = 0;
+        std::memcpy(pkt.data() + off, &wire, sizeof(wire)); off += sizeof(wire);
+        if (!toks.empty()) { std::memcpy(pkt.data() + off, toks.data(), toks.size() * sizeof(int32_t)); off += toks.size() * sizeof(int32_t); }
+        if (!slots.empty()) { std::memcpy(pkt.data() + off, slots.data(), slots.size() * sizeof(int32_t)); off += slots.size() * sizeof(int32_t); }
+        if (!pos.empty()) { std::memcpy(pkt.data() + off, pos.data(), pos.size() * sizeof(int32_t)); off += pos.size() * sizeof(int32_t); }
+        if (extra && extra_bytes > 0) { std::memcpy(pkt.data() + off, extra, extra_bytes); }
         for (int fd : peer_fds_) {
-            send_all(fd, &wire, sizeof(wire));
-            if (!toks.empty()) send_all(fd, toks.data(), toks.size() * sizeof(int32_t));
-            if (!slots.empty()) send_all(fd, slots.data(), slots.size() * sizeof(int32_t));
-            if (!pos.empty()) send_all(fd, pos.data(), pos.size() * sizeof(int32_t));
+            send_all(fd, pkt.data(), pkt.size());
         }
     }
 
@@ -279,6 +288,36 @@ inline bool parse_host_port(const std::string& spec, std::string& host, int& por
     }
     return port > 0 && port <= 65535;
 }
+
+struct alignas(64) RdmaCtrlBlock {
+    uint32_t req_tag;
+    uint32_t bytes;
+    uint32_t slot;
+    uint32_t pad0[13];
+    uint32_t done_tag;
+    uint32_t error_flag;
+    uint32_t pad1[14];
+    uint32_t gpu_seq;
+    uint32_t pad2[15];
+};
+
+inline bool tp_can_capture_graph(int tp_size, bool has_gpu_rdma, int tokens, int hidden_size, size_t max_bytes) {
+    if (tp_size <= 1) return true;
+    if (tp_size != 2 || !has_gpu_rdma) return false;
+    if (tokens <= 0 || hidden_size <= 0) return false;
+    return static_cast<size_t>(tokens) * static_cast<size_t>(hidden_size) * 2 <= max_bytes;
+}
+
+#ifndef WARPGRID_METAL
+void launch_rdma_allreduce_bf16(
+    void* buf,
+    void* d_send_buf,
+    const void* d_recv_buf,
+    RdmaCtrlBlock* d_ctrl,
+    size_t count,
+    size_t slot_bytes,
+    cudaStream_t stream);
+#endif
 
 #ifdef WARPGRID_HAS_IBVERBS
 class TpRdmaDirect {
@@ -321,12 +360,19 @@ class TpRdmaDirect {
     ibv_mr* recv_mr_ = nullptr;
     uint8_t* send_buf_ = nullptr;
     uint8_t* recv_buf_ = nullptr;
+    void* d_send_buf_ = nullptr;
+    void* d_recv_buf_ = nullptr;
+    RdmaCtrlBlock* ctrl_host_ = nullptr;
+    RdmaCtrlBlock* ctrl_dev_ = nullptr;
     uint64_t peer_recv_addr_ = 0;
     uint32_t peer_recv_rkey_ = 0;
     uint32_t seq_ = 0;
     uint32_t max_send_tag_ = 0;
     uint32_t max_recv_tag_ = 0;
     bool ready_ = false;
+    bool gpu_driven_ = false;
+    std::atomic<bool> stop_{false};
+    std::thread poller_;
 
     static bool exchange_agree(int tp_rank, TpControlLink& ctrl, uint8_t local_ok) {
         uint8_t peer_ok = 0;
@@ -368,20 +414,108 @@ class TpRdmaDirect {
         ibv_post_recv(qp_, &wr, &bad);
     }
 
+    static inline void cpu_relax() {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+        asm volatile("pause" ::: "memory");
+#else
+        std::this_thread::yield();
+#endif
+    }
+
+    void poller_loop() {
+        uint32_t expected = 1;
+        uint32_t idle_spins = 0;
+        while (!stop_.load(std::memory_order_acquire)) {
+            uint32_t req = __atomic_load_n(&ctrl_host_->req_tag, __ATOMIC_ACQUIRE);
+            if (static_cast<int32_t>(req - expected) < 0) {
+                if (idle_spins < 2000000u) {
+                    ++idle_spins;
+                    cpu_relax();
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                }
+                continue;
+            }
+            idle_spins = 0;
+            uint32_t bytes = ctrl_host_->bytes;
+            uint32_t slot = ctrl_host_->slot & 1u;
+            uint32_t tag = expected;
+            uint8_t* sptr = send_buf_ + static_cast<size_t>(slot) * kSlotBytes;
+
+            ibv_sge sge{};
+            sge.addr = reinterpret_cast<uint64_t>(sptr);
+            sge.length = bytes;
+            sge.lkey = send_mr_->lkey;
+
+            ibv_send_wr wr{};
+            wr.wr_id = static_cast<uint64_t>(tag);
+            wr.sg_list = &sge;
+            wr.num_sge = 1;
+            wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+            wr.send_flags = IBV_SEND_SIGNALED;
+            wr.imm_data = htonl(tag);
+            wr.wr.rdma.remote_addr = peer_recv_addr_ + static_cast<size_t>(slot) * kSlotBytes;
+            wr.wr.rdma.rkey = peer_recv_rkey_;
+            ibv_send_wr* bad = nullptr;
+            if (ibv_post_send(qp_, &wr, &bad) != 0) {
+                __atomic_store_n(&ctrl_host_->error_flag, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&ctrl_host_->done_tag, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+                return;
+            }
+
+            ibv_wc wcs[4];
+            uint32_t req_send_tag = tag - 1u;
+            while (static_cast<int32_t>(max_send_tag_ - req_send_tag) < 0 ||
+                   static_cast<int32_t>(max_recv_tag_ - tag) < 0) {
+                int n = ibv_poll_cq(cq_, 4, wcs);
+                if (n < 0) {
+                    __atomic_store_n(&ctrl_host_->error_flag, 2u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&ctrl_host_->done_tag, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+                    return;
+                }
+                for (int i = 0; i < n; ++i) {
+                    if (wcs[i].status != IBV_WC_SUCCESS) {
+                        __atomic_store_n(&ctrl_host_->error_flag, 3u, __ATOMIC_RELEASE);
+                        __atomic_store_n(&ctrl_host_->done_tag, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+                        return;
+                    }
+                    if (wcs[i].opcode == IBV_WC_RDMA_WRITE) {
+                        uint32_t stag = static_cast<uint32_t>(wcs[i].wr_id);
+                        if (static_cast<int32_t>(stag - max_send_tag_) > 0) max_send_tag_ = stag;
+                    } else if (wcs[i].opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
+                        uint32_t rtag = ntohl(wcs[i].imm_data);
+                        if (static_cast<int32_t>(rtag - max_recv_tag_) > 0) max_recv_tag_ = rtag;
+                        post_recv_one();
+                    }
+                }
+            }
+
+            __atomic_store_n(&ctrl_host_->done_tag, tag, __ATOMIC_RELEASE);
+            expected++;
+        }
+    }
+
 public:
     bool active() const { return ready_; }
+    bool gpu_driven() const { return ready_ && gpu_driven_; }
     static constexpr size_t max_bytes() { return kSlotBytes; }
 
     void shutdown() {
         ready_ = false;
+        gpu_driven_ = false;
+        stop_.store(true, std::memory_order_release);
+        if (poller_.joinable()) poller_.join();
         if (qp_ && fn_destroy_qp_) { fn_destroy_qp_(qp_); qp_ = nullptr; }
         if (send_mr_ && fn_dereg_mr_) { fn_dereg_mr_(send_mr_); send_mr_ = nullptr; }
         if (recv_mr_ && fn_dereg_mr_) { fn_dereg_mr_(recv_mr_); recv_mr_ = nullptr; }
         if (cq_ && fn_destroy_cq_) { fn_destroy_cq_(cq_); cq_ = nullptr; }
         if (pd_ && fn_dealloc_pd_) { fn_dealloc_pd_(pd_); pd_ = nullptr; }
         if (ctx_ && fn_close_dev_) { fn_close_dev_(ctx_); ctx_ = nullptr; }
-        if (send_buf_) { cudaFreeHost(send_buf_); send_buf_ = nullptr; }
-        if (recv_buf_) { cudaFreeHost(recv_buf_); recv_buf_ = nullptr; }
+        if (ctrl_host_) { cudaFreeHost(ctrl_host_); ctrl_host_ = nullptr; ctrl_dev_ = nullptr; }
+        if (send_buf_) { cudaFreeHost(send_buf_); send_buf_ = nullptr; d_send_buf_ = nullptr; }
+        if (recv_buf_) { cudaFreeHost(recv_buf_); recv_buf_ = nullptr; d_recv_buf_ = nullptr; }
         if (dl_) { ::dlclose(dl_); dl_ = nullptr; }
     }
 
@@ -491,11 +625,13 @@ public:
         }
         if (local_ready) {
             if (cudaHostAlloc(&send_buf_, 2 * kSlotBytes, cudaHostAllocMapped) != cudaSuccess ||
-                cudaHostAlloc(&recv_buf_, 2 * kSlotBytes, cudaHostAllocMapped) != cudaSuccess) {
+                cudaHostAlloc(&recv_buf_, 2 * kSlotBytes, cudaHostAllocMapped) != cudaSuccess ||
+                cudaHostAlloc(&ctrl_host_, sizeof(RdmaCtrlBlock), cudaHostAllocMapped) != cudaSuccess) {
                 local_ready = 0;
             } else {
                 std::memset(send_buf_, 0, 2 * kSlotBytes);
                 std::memset(recv_buf_, 0, 2 * kSlotBytes);
+                std::memset(ctrl_host_, 0, sizeof(RdmaCtrlBlock));
                 int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
                 send_mr_ = fn_reg_mr(pd_, send_buf_, 2 * kSlotBytes, access);
                 recv_mr_ = fn_reg_mr(pd_, recv_buf_, 2 * kSlotBytes, access);
@@ -593,13 +729,31 @@ public:
         max_send_tag_ = 0;
         max_recv_tag_ = 0;
         seq_ = 0;
+        gpu_driven_ = false;
+        const char* env_gd = std::getenv("WARPGRID_RDMA_GPU_DRIVEN");
+        bool want_gd = !(env_gd && env_gd[0] == '0');
+        if (want_gd &&
+            cudaHostGetDevicePointer(&d_send_buf_, send_buf_, 0) == cudaSuccess &&
+            cudaHostGetDevicePointer(&d_recv_buf_, recv_buf_, 0) == cudaSuccess &&
+            cudaHostGetDevicePointer(&ctrl_dev_, ctrl_host_, 0) == cudaSuccess) {
+            stop_.store(false, std::memory_order_release);
+            poller_ = std::thread(&TpRdmaDirect::poller_loop, this);
+            gpu_driven_ = true;
+        }
         ready_ = true;
-        fprintf(stderr, "[warpgrid-tp] Direct RoCE RDMA AllReduce active on %s (gid=%d, rank=%d)\n",
-                picked_name ? picked_name : "ib0", gid_idx, tp_rank);
+        fprintf(stderr, "[warpgrid-tp] Direct RoCE RDMA AllReduce active on %s (gid=%d, rank=%d, gpu_driven=%d)\n",
+                picked_name ? picked_name : "ib0", gid_idx, tp_rank, gpu_driven_ ? 1 : 0);
         return true;
     }
 
     void allreduce_bf16_sum(void* buf, size_t count, cudaStream_t stream) {
+        if (gpu_driven_) {
+            if (__atomic_load_n(&ctrl_host_->error_flag, __ATOMIC_ACQUIRE) != 0) {
+                throw std::runtime_error("Direct RDMA poller error");
+            }
+            launch_rdma_allreduce_bf16(buf, d_send_buf_, d_recv_buf_, ctrl_dev_, count, kSlotBytes, stream);
+            return;
+        }
         size_t bytes = count * 2;
         size_t slot = static_cast<size_t>(seq_ & 1u);
         uint32_t tag = ++seq_;
@@ -780,6 +934,22 @@ public:
             }
 #endif
         }
+    }
+
+    bool has_gpu_rdma() const {
+#ifdef WARPGRID_HAS_IBVERBS
+        return rdma_.gpu_driven();
+#else
+        return false;
+#endif
+    }
+
+    bool can_capture_graph(int tokens, int hidden_size) const {
+#ifdef WARPGRID_HAS_IBVERBS
+        return tp_can_capture_graph(tp_size, rdma_.gpu_driven(), tokens, hidden_size, TpRdmaDirect::max_bytes());
+#else
+        return tp_can_capture_graph(tp_size, false, tokens, hidden_size, 0);
+#endif
     }
 
     void allreduce_bf16_sum(void* buf, size_t count, cudaStream_t stream) const {
