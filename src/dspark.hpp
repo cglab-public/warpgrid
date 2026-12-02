@@ -112,6 +112,10 @@ void launch_dflash2_topk16(
     float* logits, float* top_vals, int32_t* top_ids,
     const int32_t* draft_to_target, int M, int V, cudaStream_t stream);
 
+void launch_dflash2_topk16_bf16(
+    __nv_bfloat16* logits, float* top_vals, int32_t* top_ids,
+    const int32_t* draft_to_target, int M, int V, cudaStream_t stream);
+
 void launch_dflash2_select_path(
     const int32_t* d_anchor_tok, const float* top_vals, const int32_t* top_ids,
     const __nv_bfloat16* h_sel, const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb,

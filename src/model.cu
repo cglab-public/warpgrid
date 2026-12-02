@@ -762,7 +762,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     d_mlp_in = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
     d_pair = (__nv_bfloat16*)alloc_gpu((size_t)T * 2 * D * sizeof(__nv_bfloat16));
     size_t ctrl_qkv_t = std::max((size_t)T, (size_t)24);
-    d_ctrl_h = (__nv_bfloat16*)alloc_gpu(ctrl_qkv_t * cfg.loop_gate_rank * sizeof(__nv_bfloat16));
+    d_ctrl_h = (__nv_bfloat16*)alloc_gpu(3 * ctrl_qkv_t * cfg.loop_gate_rank * sizeof(__nv_bfloat16));
     d_ctrl_gain = (float*)alloc_gpu(ctrl_qkv_t * D * sizeof(float));
     d_ctrl_forget = (float*)alloc_gpu((size_t)T * D * sizeof(float));
     d_tok_slots = (int32_t*)alloc_gpu((size_t)T * sizeof(int32_t));
@@ -1582,9 +1582,17 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
                     }
                     qkv_already_projected = true;
                 } else {
+                    int64_t ch_stride = (int64_t)T * cfg.loop_gate_rank;
+                    launch_ctrl_pair_rms_down_qkv_tc_bf16(
+                        dests_b[0], dests_b[1], dests_b[2],
+                        d_messages_bf16 + (int64_t)0 * T * D,
+                        d_messages_bf16 + (int64_t)1 * T * D,
+                        d_messages_bf16 + (int64_t)2 * T * D,
+                        lw.ctrl_down[0], lw.ctrl_down[1], lw.ctrl_down[2],
+                        d_ctrl_h + 0 * ch_stride, d_ctrl_h + 1 * ch_stride, d_ctrl_h + 2 * ch_stride,
+                        T, D, cfg.loop_gate_rank, 1e-6f, stream);
                     for (int s = 0; s < 3; ++s) {
-                        launch_ctrl_pair_rms_down_tc_bf16(dests_b[s], d_messages_bf16 + (int64_t)s * T * D, lw.ctrl_down[s], d_ctrl_h, T, D, cfg.loop_gate_rank, 1e-6f, stream);
-                        launch_ctrl_up_blend_rmsnorm_tc_bf16(d_ctrl_h, lw.ctrl_gain[s], lw.ctrl_forget[s], dests_b[s], d_messages_bf16 + (int64_t)s * T * D, nws_b[s], d_attn_in + (int64_t)s * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
+                        launch_ctrl_up_blend_rmsnorm_tc_bf16(d_ctrl_h + (int64_t)s * ch_stride, lw.ctrl_gain[s], lw.ctrl_forget[s], dests_b[s], d_messages_bf16 + (int64_t)s * T * D, nws_b[s], d_attn_in + (int64_t)s * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
                     }
                 }
             } else {
@@ -3196,9 +3204,17 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
                     }
                     qkv_already_projected = true;
                 } else {
+                    int64_t ch_stride = (int64_t)T * cfg.loop_gate_rank;
+                    launch_ctrl_pair_rms_down_qkv_tc_bf16(
+                        dests_b[0], dests_b[1], dests_b[2],
+                        d_messages_bf16 + (int64_t)0 * T * D,
+                        d_messages_bf16 + (int64_t)1 * T * D,
+                        d_messages_bf16 + (int64_t)2 * T * D,
+                        lw.ctrl_down[0], lw.ctrl_down[1], lw.ctrl_down[2],
+                        d_ctrl_h + 0 * ch_stride, d_ctrl_h + 1 * ch_stride, d_ctrl_h + 2 * ch_stride,
+                        T, D, cfg.loop_gate_rank, 1e-6f, stream);
                     for (int s = 0; s < 3; ++s) {
-                        launch_ctrl_pair_rms_down_tc_bf16(dests_b[s], d_messages_bf16 + (int64_t)s * T * D, lw.ctrl_down[s], d_ctrl_h, T, D, cfg.loop_gate_rank, 1e-6f, stream);
-                        launch_ctrl_up_blend_rmsnorm_tc_bf16(d_ctrl_h, lw.ctrl_gain[s], lw.ctrl_forget[s], dests_b[s], d_messages_bf16 + (int64_t)s * T * D, nws_b[s], d_attn_in + (int64_t)s * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
+                        launch_ctrl_up_blend_rmsnorm_tc_bf16(d_ctrl_h + (int64_t)s * ch_stride, lw.ctrl_gain[s], lw.ctrl_forget[s], dests_b[s], d_messages_bf16 + (int64_t)s * T * D, nws_b[s], d_attn_in + (int64_t)s * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
                     }
                 }
             } else {

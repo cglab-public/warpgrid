@@ -1779,6 +1779,13 @@ void launch_dflash2_topk16(
     dflash2_topk16_kernel<float><<<M, 512, 0, stream>>>(logits, top_vals, top_ids, draft_to_target, M, V);
 }
 
+void launch_dflash2_topk16_bf16(
+    __nv_bfloat16* logits, float* top_vals, int32_t* top_ids,
+    const int32_t* draft_to_target, int M, int V, cudaStream_t stream)
+{
+    dflash2_topk16_kernel<__nv_bfloat16><<<M, 512, 0, stream>>>(logits, top_vals, top_ids, draft_to_target, M, V);
+}
+
 void launch_dflash2_select_path(
     const int32_t* d_anchor_tok, const float* top_vals, const int32_t* top_ids,
     const __nv_bfloat16* h_sel, const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb,
@@ -2407,7 +2414,8 @@ void DSparkDrafter::load_dflash2(
     }
 
     df2_kv_cap = df2_window + df2_block + 16;
-    bool enable_df2_fp8 = (getenv("WARPGRID_DF2_KV_FP8") != nullptr && atoi(getenv("WARPGRID_DF2_KV_FP8")) != 0);
+    const char* env_df2_fp8 = getenv("WARPGRID_DF2_KV_FP8");
+    bool enable_df2_fp8 = (env_df2_fp8 == nullptr) ? true : (atoi(env_df2_fp8) != 0);
     df2_kv_fp8 = use_nvfp4 && enable_df2_fp8 && df2_head_dim == 128 && df2_heads == df2_kv_heads * 4;
     for (int i = 0; i < df2_num_layers; ++i) {
         if (df2_kv_fp8) {
@@ -2444,7 +2452,7 @@ void DSparkDrafter::load_dflash2(
     df2_k = (__nv_bfloat16*)alloc_gpu((size_t)max_blk_toks * kv_dim * sizeof(__nv_bfloat16));
     df2_v = (__nv_bfloat16*)alloc_gpu((size_t)max_blk_toks * kv_dim * sizeof(__nv_bfloat16));
     df2_attn_out = (__nv_bfloat16*)alloc_gpu((size_t)max_blk_toks * q_dim * sizeof(__nv_bfloat16));
-    df2_attn_split = (float*)alloc_gpu((size_t)df2_block * df2_heads * 6 * 130 * sizeof(float));
+    df2_attn_split = (float*)alloc_gpu((size_t)std::max(1, max_dspark_slots) * df2_block * df2_heads * 6 * 130 * sizeof(float));
     df2_proj_out = (__nv_bfloat16*)alloc_gpu((size_t)max_blk_toks * hidden_size * sizeof(__nv_bfloat16));
     df2_mlp_g = (__nv_bfloat16*)alloc_gpu((size_t)max_blk_toks * df2_inter * sizeof(__nv_bfloat16));
     df2_mlp_u = (__nv_bfloat16*)alloc_gpu((size_t)max_blk_toks * df2_inter * sizeof(__nv_bfloat16));
@@ -2886,15 +2894,26 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
         dflash2_extract_mask_hidden_batch_kernel<<<dim3((D + 255) / 256, total_nd), 256, 0, stream>>>(
             df2_res, df2_mask_res, B_seq, nd, D);
         launch_rmsnorm(df2_mask_res, df2_final_norm, df2_x, total_nd, D, df2_eps, stream);
+        bool df2_logits_bf16 = false;
         if (use_nvfp4 && d_pruned_unembed_fp4) {
-            launch_nvfp4_w4a4_gemm(df2_x, d_pruned_unembed_fp4, d_pruned_unembed_fp4_sc, nullptr, df2_logits, total_nd, draft_vocab_size, D, stream);
+            if (total_nd >= 32) {
+                __nv_bfloat16* df2_logits_b = reinterpret_cast<__nv_bfloat16*>(df2_logits);
+                launch_nvfp4_w4a4_gemm(df2_x, d_pruned_unembed_fp4, d_pruned_unembed_fp4_sc, df2_logits_b, nullptr, total_nd, draft_vocab_size, D, stream);
+                df2_logits_bf16 = true;
+            } else {
+                launch_nvfp4_w4a4_gemm(df2_x, d_pruned_unembed_fp4, d_pruned_unembed_fp4_sc, nullptr, df2_logits, total_nd, draft_vocab_size, D, stream);
+            }
         } else if (target_unembed_bf16x && d_draft_to_target == nullptr && draft_vocab_size == vocab_size && (D % 32) == 0) {
             launch_bf16x_lm_head(df2_x, target_unembed_bf16x, df2_logits, total_nd, draft_vocab_size, D, 0.0f, stream);
         } else {
             linear_bf16_to_fp32(df2_x, d_pruned_unembed, df2_logits, total_nd, draft_vocab_size, D);
         }
         linear_bf16(df2_x, df2_sel_hproj, df2_h_sel, total_nd, df2_sel_rank, D);
-        launch_dflash2_topk16(df2_logits, df2_top_v, df2_top_i, d_draft_to_target, total_nd, draft_vocab_size, stream);
+        if (df2_logits_bf16) {
+            launch_dflash2_topk16_bf16(reinterpret_cast<__nv_bfloat16*>(df2_logits), df2_top_v, df2_top_i, d_draft_to_target, total_nd, draft_vocab_size, stream);
+        } else {
+            launch_dflash2_topk16(df2_logits, df2_top_v, df2_top_i, d_draft_to_target, total_nd, draft_vocab_size, stream);
+        }
         dflash2_select_path_batch_kernel<<<B_seq, 256, 0, stream>>>(
             d_batch_anchor_tok, df2_top_v, df2_top_i, df2_h_sel, df2_sel_pred_cb, df2_sel_succ_cb,
             d_draft_tok, B_seq, nd, df2_sel_rank, d_df2_sel_params, d_df2_q_out);
