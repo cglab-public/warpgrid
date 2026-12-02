@@ -146,6 +146,8 @@ struct Inkling2Model::Impl {
     std::vector<bool> decode1_warmed;
     hipGraphExec_t verify_graphs[9] = {};
     bool verify_warmed[9] = {};
+    hipGraphExec_t batch_verify_graphs[17][9] = {};
+    bool batch_verify_warmed[17][9] = {};
     std::vector<hipGraphExec_t> batch_decode_graphs;
     std::vector<int> batch_decode_hits;
 
@@ -216,6 +218,8 @@ struct Inkling2Model::Impl {
     float* d_logits = nullptr;
     SampledRowSummary* d_sampled_summaries = nullptr;
     SampledCand* d_sampled_cands = nullptr;
+    SampledRowSummary* h_sampled_summaries_pin = nullptr;
+    SampledCand* h_sampled_cands_pin = nullptr;
     SparseDryEntry* d_dry_entries = nullptr;
     int32_t* d_dry_offsets = nullptr;
 
@@ -237,9 +241,16 @@ struct Inkling2Model::Impl {
         for (int i = 0; i < 9; ++i) {
             if (verify_graphs[i]) (void)hipGraphExecDestroy(verify_graphs[i]);
         }
+        for (int b = 0; b < 17; ++b) {
+            for (int l = 0; l < 9; ++l) {
+                if (batch_verify_graphs[b][l]) (void)hipGraphExecDestroy(batch_verify_graphs[b][l]);
+            }
+        }
         for (auto g : batch_decode_graphs) {
             if (g) (void)hipGraphExecDestroy(g);
         }
+        if (h_sampled_summaries_pin) (void)hipHostFree(h_sampled_summaries_pin);
+        if (h_sampled_cands_pin) (void)hipHostFree(h_sampled_cands_pin);
         if (h_moe_ids_pin) (void)hipHostFree(h_moe_ids_pin);
         if (h_moe_w_pin) (void)hipHostFree(h_moe_w_pin);
         if (h_moe_toks_pin) (void)hipHostFree(h_moe_toks_pin);
@@ -995,14 +1006,14 @@ struct Inkling2Model::Impl {
                 v_in = lw.is_local ? d_attn_in : (d_attn_in + (int64_t)2 * T * D);
             }
 
-            linear_bf16(q_in, lw.w_qrgs, d_qrgs, T, qrgs_dim, D);
+            linear_dense(q_in, lw.w_qrgs, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, d_qrgs, T, qrgs_dim, D);
             launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
             if (k_in == v_in) {
-                linear_bf16(k_in, lw.w_kv, d_kv_out, T, 2 * kv_dim, D);
+                linear_dense(k_in, lw.w_kv, lw.w_kv_fp4, lw.w_kv_fp4_sc, d_kv_out, T, 2 * kv_dim, D);
                 launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
             } else {
-                linear_bf16(k_in, lw.wk, d_K, T, kv_dim, D);
-                linear_bf16(v_in, lw.wv, d_V, T, kv_dim, D);
+                linear_dense(k_in, lw.wk, lw.wk_fp4, lw.wk_fp4_sc, d_K, T, kv_dim, D);
+                linear_dense(v_in, lw.wv, lw.wv_fp4, lw.wv_fp4_sc, d_V, T, kv_dim, D);
             }
 
             if (lw.is_local) {
@@ -1053,9 +1064,9 @@ struct Inkling2Model::Impl {
                 d_slot_ids, d_positions, B, L, vc.cap, lw.is_local, cfg.sliding_window_size,
                 cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
                 vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
-                d_block_tables, max_blocks_per_seq);
+                d_block_tables, max_blocks_per_seq, d_attn_split_scratch);
 
-            linear_bf16(d_attn_raw, lw.wo, d_attn_proj, T, D, q_dim);
+            linear_dense(d_attn_raw, lw.wo, lw.wo_fp4, lw.wo_fp4_sc, d_attn_proj, T, D, q_dim);
             launch_sconv_static_batch_verify(
                 d_attn_proj, lw.attn_sconv_w, vc.attn_conv_state, save_snaps ? vc.attn_conv_snap : nullptr,
                 d_slot_ids, d_attn_out, B, L, D, stream);
@@ -1134,7 +1145,7 @@ struct Inkling2Model::Impl {
                 (size_t)T * D * sizeof(__hip_bfloat16), hipMemcpyDeviceToDevice, stream));
         }
 
-        linear_bf16_to_fp32(d_mlp_in, unembed_w, d_logits, T, cfg.unpadded_vocab_size, D);
+        linear_head(d_mlp_in, d_logits, T, cfg.unpadded_vocab_size, D);
     }
 };
 
@@ -1463,7 +1474,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     impl_->d_attn_raw = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_T * q_dim * sizeof(__hip_bfloat16));
     impl_->d_attn_proj = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_T * D * sizeof(__hip_bfloat16));
     impl_->d_attn_out = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_T * D * sizeof(__hip_bfloat16));
-    impl_->d_attn_split_scratch = (float*)impl_->alloc_gpu((size_t)8 * cfg.num_attention_heads * 8 * (cfg.head_dim + 2) * sizeof(float));
+    impl_->d_attn_split_scratch = (float*)impl_->alloc_gpu((size_t)64 * cfg.num_attention_heads * 32 * (cfg.head_dim + 2) * sizeof(float));
 
     impl_->d_mlp_in = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_T * D * sizeof(__hip_bfloat16));
     impl_->d_router_logits = (float*)impl_->alloc_gpu((size_t)max_T * cfg.n_routed_experts * sizeof(float));
@@ -1503,6 +1514,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     impl_->d_logits = (float*)impl_->alloc_gpu((size_t)max_logits_rows * cfg.unpadded_vocab_size * sizeof(float));
     impl_->d_sampled_summaries = (SampledRowSummary*)impl_->alloc_gpu((size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary));
     impl_->d_sampled_cands = (SampledCand*)impl_->alloc_gpu((size_t)kSampledVerifyMaxRows * kSampledVerifyMaxCand * sizeof(SampledCand));
+    CHECK_HIP(hipHostMalloc(&impl_->h_sampled_summaries_pin, (size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary)));
+    CHECK_HIP(hipHostMalloc(&impl_->h_sampled_cands_pin, (size_t)kSampledVerifyMaxRows * kSampledVerifyMaxCand * sizeof(SampledCand)));
     impl_->d_dry_entries = (SparseDryEntry*)impl_->alloc_gpu((size_t)kMaxGpuDryTotal * sizeof(SparseDryEntry));
     impl_->d_dry_offsets = (int32_t*)impl_->alloc_gpu((size_t)(kSampledVerifyMaxRows + 1) * sizeof(int32_t));
 
@@ -1907,8 +1920,94 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled(
     float min_p,
     const DryRepetitionTracker* dry_tracker)
 {
-    std::vector<float> h_logits;
-    forward_verify_logits(h_tokens, T, start_pos, h_logits);
+    if (T <= 0 || T > 8) {
+        std::vector<float> h_logits;
+        forward_verify_logits(h_tokens, T, start_pos, h_logits);
+        return speculative_verify_sequence(
+            h_logits.data(), T - 1, cfg.unpadded_vocab_size,
+            h_tokens + 1, temp, top_p, rng, cfg.final_logit_softcapping,
+            draft_dists, think_tracker, top_k, min_p, dry_tracker);
+    }
+
+    int32_t h_dry_offsets[kSampledVerifyMaxRows + 1] = {};
+    std::vector<SparseDryEntry> h_dry_entries;
+    const bool dry_packed = pack_sparse_dry_block(dry_tracker, h_tokens + 1, T - 1, 0, h_dry_offsets, h_dry_entries);
+    const bool force_cpu = (min_p > 0.0f) || !dry_packed;
+
+    const SparseDryEntry* dry_ent_ptr = nullptr;
+    const int32_t* dry_off_ptr = nullptr;
+    if (!h_dry_entries.empty()) {
+        CHECK_HIP(hipMemcpyAsync(
+            impl_->d_dry_entries, h_dry_entries.data(),
+            h_dry_entries.size() * sizeof(SparseDryEntry),
+            hipMemcpyHostToDevice, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(
+            impl_->d_dry_offsets, h_dry_offsets,
+            (size_t)(T + 1) * sizeof(int32_t),
+            hipMemcpyHostToDevice, impl_->stream));
+        dry_ent_ptr = impl_->d_dry_entries;
+        dry_off_ptr = impl_->d_dry_offsets;
+    }
+
+    if (use_cuda_graph && !profile_stages && T >= 1 && T <= 8 && T < moe_group_thresh) {
+        CHECK_HIP(hipMemcpyAsync(impl_->d_tokens, h_tokens, (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(impl_->d_single_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+        if (!impl_->verify_graphs[T]) {
+            if (!impl_->verify_warmed[T]) {
+                impl_->save_conv_snaps = true;
+                impl_->forward_single(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh, false,
+                                      h_tokens, T, start_pos, 0, true, impl_->d_single_pos, true);
+                impl_->save_conv_snaps = false;
+                launch_batched_argmax(impl_->d_logits, impl_->d_out_tokens, T, cfg.unpadded_vocab_size, impl_->stream);
+                impl_->verify_warmed[T] = true;
+            } else {
+                hipGraph_t graph = nullptr;
+                CHECK_HIP(hipStreamBeginCapture(impl_->stream, hipStreamCaptureModeThreadLocal));
+                impl_->save_conv_snaps = true;
+                impl_->forward_single(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh, false,
+                                      h_tokens, T, start_pos, 0, true, impl_->d_single_pos, true);
+                impl_->save_conv_snaps = false;
+                launch_batched_argmax(impl_->d_logits, impl_->d_out_tokens, T, cfg.unpadded_vocab_size, impl_->stream);
+                CHECK_HIP(hipStreamEndCapture(impl_->stream, &graph));
+                CHECK_HIP(hipGraphInstantiate(&impl_->verify_graphs[T], graph, nullptr, nullptr, 0));
+                CHECK_HIP(hipGraphDestroy(graph));
+                CHECK_HIP(hipGraphLaunch(impl_->verify_graphs[T], impl_->stream));
+            }
+        } else {
+            CHECK_HIP(hipGraphLaunch(impl_->verify_graphs[T], impl_->stream));
+        }
+    } else {
+        impl_->save_conv_snaps = true;
+        impl_->forward_single(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh, profile_stages, h_tokens, T, start_pos, 0, true);
+        impl_->save_conv_snaps = false;
+    }
+
+    if (!force_cpu) {
+        SampledVerifyExtractArgs args{};
+        fill_verify_row_args(args, 0, T - 1, h_tokens + 1, temp, top_p, think_tracker, top_k);
+        launch_sampled_verify_extract(
+            impl_->d_logits, impl_->d_sampled_summaries, impl_->d_sampled_cands,
+            T, 0, cfg.unpadded_vocab_size, 0, cfg.unpadded_vocab_size,
+            cfg.final_logit_softcapping, args, impl_->stream, dry_ent_ptr, dry_off_ptr);
+        CHECK_HIP(hipMemcpyAsync(
+            impl_->h_sampled_summaries_pin, impl_->d_sampled_summaries,
+            (size_t)T * sizeof(SampledRowSummary), hipMemcpyDeviceToHost, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(
+            impl_->h_sampled_cands_pin, impl_->d_sampled_cands,
+            (size_t)T * kSampledVerifyMaxCand * sizeof(SampledCand), hipMemcpyDeviceToHost, impl_->stream));
+        CHECK_HIP(hipStreamSynchronize(impl_->stream));
+        SpecVerifyResult res{};
+        if (speculative_verify_from_shards(
+                impl_->h_sampled_summaries_pin, impl_->h_sampled_cands_pin,
+                1, T, 0, T - 1, cfg.unpadded_vocab_size, h_tokens + 1,
+                temp, top_p, rng, res, top_k, draft_dists)) {
+            return res;
+        }
+    }
+
+    std::vector<float> h_logits((size_t)T * cfg.unpadded_vocab_size);
+    CHECK_HIP(hipMemcpyAsync(h_logits.data(), impl_->d_logits, h_logits.size() * sizeof(float), hipMemcpyDeviceToHost, impl_->stream));
+    CHECK_HIP(hipStreamSynchronize(impl_->stream));
     return speculative_verify_sequence(
         h_logits.data(), T - 1, cfg.unpadded_vocab_size,
         h_tokens + 1, temp, top_p, rng, cfg.final_logit_softcapping,
@@ -1920,7 +2019,33 @@ void Inkling2Model::forward_batch_verify_greedy(
     int B, int L, int32_t* h_out_tokens)
 {
     int T = B * L;
-    impl_->forward_batched(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh, h_tokens, h_slots, h_positions, B, L, true);
+    int max_logits_rows = std::max(max_slots * 8, 64);
+    if (use_cuda_graph && !profile_stages && B >= 1 && B <= 16 && L >= 1 && L <= 8 &&
+        T <= max_logits_rows && (T < 128 || rocm_is_gfx950())) {
+        CHECK_HIP(hipMemcpyAsync(impl_->d_tokens, h_tokens, (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(impl_->d_slot_ids, h_slots, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(impl_->d_positions, h_positions, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+        if (!impl_->batch_verify_graphs[B][L]) {
+            if (!impl_->batch_verify_warmed[B][L]) {
+                impl_->forward_batched(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh,
+                                       h_tokens, h_slots, h_positions, B, L, true, true);
+                impl_->batch_verify_warmed[B][L] = true;
+            } else {
+                hipGraph_t graph = nullptr;
+                CHECK_HIP(hipStreamBeginCapture(impl_->stream, hipStreamCaptureModeThreadLocal));
+                impl_->forward_batched(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh,
+                                       h_tokens, h_slots, h_positions, B, L, true, true);
+                CHECK_HIP(hipStreamEndCapture(impl_->stream, &graph));
+                CHECK_HIP(hipGraphInstantiate(&impl_->batch_verify_graphs[B][L], graph, nullptr, nullptr, 0));
+                CHECK_HIP(hipGraphDestroy(graph));
+                CHECK_HIP(hipGraphLaunch(impl_->batch_verify_graphs[B][L], impl_->stream));
+            }
+        } else {
+            CHECK_HIP(hipGraphLaunch(impl_->batch_verify_graphs[B][L], impl_->stream));
+        }
+    } else {
+        impl_->forward_batched(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh, h_tokens, h_slots, h_positions, B, L, true);
+    }
     launch_batched_argmax(impl_->d_logits, impl_->d_out_tokens, T, cfg.unpadded_vocab_size, impl_->stream);
     CHECK_HIP(hipMemcpyAsync(h_out_tokens, impl_->d_out_tokens, (size_t)T * sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream));
     CHECK_HIP(hipStreamSynchronize(impl_->stream));
@@ -1949,21 +2074,123 @@ void Inkling2Model::forward_batch_verify_sampled(
     const float* min_ps,
     const DryRepetitionTracker* const* dry_trackers)
 {
-    std::vector<float> h_logits;
-    forward_batch_verify_logits(h_tokens, h_slots, h_positions, B, L, h_logits);
+    int T = B * L;
     size_t V = (size_t)cfg.unpadded_vocab_size;
+    int max_logits_rows = std::max(max_slots * 8, 64);
+
+    if (T <= 0 || T > kSampledVerifyMaxRows || B > kMaxDFlash2Slots) {
+        std::vector<float> h_logits;
+        forward_batch_verify_logits(h_tokens, h_slots, h_positions, B, L, h_logits);
+        for (int b = 0; b < B; ++b) {
+            const float* seq_logits = h_logits.data() + (size_t)b * L * V;
+            const int32_t* seq_toks = h_tokens + (size_t)b * L;
+            int tk = top_ks ? top_ks[b] : 0;
+            float mp = min_ps ? min_ps[b] : 0.0f;
+            const auto* dd = draft_dists ? draft_dists[b] : nullptr;
+            const auto* tt = think_trackers ? think_trackers[b] : nullptr;
+            const auto* dt = dry_trackers ? dry_trackers[b] : nullptr;
+            h_out_results[b] = speculative_verify_sequence(
+                seq_logits, L - 1, cfg.unpadded_vocab_size,
+                seq_toks + 1, temps[b], top_ps[b], *rngs[b], cfg.final_logit_softcapping,
+                dd, tt, tk, mp, dt);
+        }
+        return;
+    }
+
+    bool seq_force_cpu[kMaxDFlash2Slots] = {};
+    int32_t h_dry_offsets[kSampledVerifyMaxRows + 1] = {};
+    std::vector<SparseDryEntry> h_dry_entries;
+    SampledVerifyExtractArgs args{};
     for (int b = 0; b < B; ++b) {
-        const float* seq_logits = h_logits.data() + (size_t)b * L * V;
+        float mp = min_ps ? min_ps[b] : 0.0f;
+        int tk = top_ks ? top_ks[b] : 0;
+        const auto* tt = think_trackers ? think_trackers[b] : nullptr;
+        const auto* dt = dry_trackers ? dry_trackers[b] : nullptr;
+        bool dry_ok = pack_sparse_dry_block(dt, h_tokens + (size_t)b * L + 1, L - 1, b * L, h_dry_offsets, h_dry_entries);
+        seq_force_cpu[b] = (mp > 0.0f) || !dry_ok;
+        fill_verify_row_args(args, b * L, L - 1, h_tokens + (size_t)b * L + 1, temps[b], top_ps[b], tt, tk);
+    }
+
+    const SparseDryEntry* dry_ent_ptr = nullptr;
+    const int32_t* dry_off_ptr = nullptr;
+    if (!h_dry_entries.empty()) {
+        CHECK_HIP(hipMemcpyAsync(
+            impl_->d_dry_entries, h_dry_entries.data(),
+            h_dry_entries.size() * sizeof(SparseDryEntry),
+            hipMemcpyHostToDevice, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(
+            impl_->d_dry_offsets, h_dry_offsets,
+            (size_t)(T + 1) * sizeof(int32_t),
+            hipMemcpyHostToDevice, impl_->stream));
+        dry_ent_ptr = impl_->d_dry_entries;
+        dry_off_ptr = impl_->d_dry_offsets;
+    }
+
+    if (use_cuda_graph && !profile_stages && B >= 1 && B <= 16 && L >= 1 && L <= 8 &&
+        T <= max_logits_rows && (T < 128 || rocm_is_gfx950())) {
+        CHECK_HIP(hipMemcpyAsync(impl_->d_tokens, h_tokens, (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(impl_->d_slot_ids, h_slots, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(impl_->d_positions, h_positions, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+        if (!impl_->batch_verify_graphs[B][L]) {
+            if (!impl_->batch_verify_warmed[B][L]) {
+                impl_->forward_batched(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh,
+                                       h_tokens, h_slots, h_positions, B, L, true, true);
+                impl_->batch_verify_warmed[B][L] = true;
+            } else {
+                hipGraph_t graph = nullptr;
+                CHECK_HIP(hipStreamBeginCapture(impl_->stream, hipStreamCaptureModeThreadLocal));
+                impl_->forward_batched(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh,
+                                       h_tokens, h_slots, h_positions, B, L, true, true);
+                CHECK_HIP(hipStreamEndCapture(impl_->stream, &graph));
+                CHECK_HIP(hipGraphInstantiate(&impl_->batch_verify_graphs[B][L], graph, nullptr, nullptr, 0));
+                CHECK_HIP(hipGraphDestroy(graph));
+                CHECK_HIP(hipGraphLaunch(impl_->batch_verify_graphs[B][L], impl_->stream));
+            }
+        } else {
+            CHECK_HIP(hipGraphLaunch(impl_->batch_verify_graphs[B][L], impl_->stream));
+        }
+    } else {
+        impl_->forward_batched(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh, h_tokens, h_slots, h_positions, B, L, true);
+    }
+
+    launch_sampled_verify_extract(
+        impl_->d_logits, impl_->d_sampled_summaries, impl_->d_sampled_cands,
+        T, 0, cfg.unpadded_vocab_size, 0, cfg.unpadded_vocab_size,
+        cfg.final_logit_softcapping, args, impl_->stream, dry_ent_ptr, dry_off_ptr);
+    CHECK_HIP(hipMemcpyAsync(
+        impl_->h_sampled_summaries_pin, impl_->d_sampled_summaries,
+        (size_t)T * sizeof(SampledRowSummary), hipMemcpyDeviceToHost, impl_->stream));
+    CHECK_HIP(hipMemcpyAsync(
+        impl_->h_sampled_cands_pin, impl_->d_sampled_cands,
+        (size_t)T * kSampledVerifyMaxCand * sizeof(SampledCand), hipMemcpyDeviceToHost, impl_->stream));
+    CHECK_HIP(hipStreamSynchronize(impl_->stream));
+
+    std::vector<float> seq_logits;
+    for (int b = 0; b < B; ++b) {
         const int32_t* seq_toks = h_tokens + (size_t)b * L;
         int tk = top_ks ? top_ks[b] : 0;
         float mp = min_ps ? min_ps[b] : 0.0f;
         const auto* dd = draft_dists ? draft_dists[b] : nullptr;
         const auto* tt = think_trackers ? think_trackers[b] : nullptr;
         const auto* dt = dry_trackers ? dry_trackers[b] : nullptr;
-        h_out_results[b] = speculative_verify_sequence(
-            seq_logits, L - 1, cfg.unpadded_vocab_size,
-            seq_toks + 1, temps[b], top_ps[b], *rngs[b], cfg.final_logit_softcapping,
-            dd, tt, tk, mp, dt);
+        SpecVerifyResult res{};
+        bool ok = !seq_force_cpu[b] && speculative_verify_from_shards(
+            impl_->h_sampled_summaries_pin, impl_->h_sampled_cands_pin,
+            1, T, b * L, L - 1, cfg.unpadded_vocab_size,
+            seq_toks + 1, temps[b], top_ps[b], *rngs[b], res, tk, dd);
+        if (ok) {
+            h_out_results[b] = res;
+        } else {
+            seq_logits.resize((size_t)L * V);
+            CHECK_HIP(hipMemcpyAsync(
+                seq_logits.data(), impl_->d_logits + (size_t)b * L * V,
+                (size_t)L * V * sizeof(float), hipMemcpyDeviceToHost, impl_->stream));
+            CHECK_HIP(hipStreamSynchronize(impl_->stream));
+            h_out_results[b] = speculative_verify_sequence(
+                seq_logits.data(), L - 1, cfg.unpadded_vocab_size,
+                seq_toks + 1, temps[b], top_ps[b], *rngs[b], cfg.final_logit_softcapping,
+                dd, tt, tk, mp, dt);
+        }
     }
 }
 
