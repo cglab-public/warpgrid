@@ -1620,6 +1620,8 @@ public:
           metrics_(served_name_,
 #ifdef WARPGRID_METAL
                    "metal",
+#elif defined(WARPGRID_ROCM)
+                   "rocm",
 #else
                    "cuda",
 #endif
