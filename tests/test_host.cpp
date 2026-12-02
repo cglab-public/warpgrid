@@ -2353,6 +2353,26 @@ static void test_min_p_filtering_and_baseline_bit_exactness() {
     EXPECT_EQ(s1.next_token, s2.next_token);
 }
 
+static void test_adaptive_batch_verify_k_full_width_and_stochastic_policy() {
+    EXPECT_EQ(ink::select_adaptive_batch_verify_k(true, 1, 7), 7);
+    EXPECT_EQ(ink::select_adaptive_batch_verify_k(true, 4, 7), 7);
+    EXPECT_EQ(ink::select_adaptive_batch_verify_k(true, 8, 7), 7);
+    EXPECT_EQ(ink::select_adaptive_batch_verify_k(true, 16, 7), 7);
+    EXPECT_EQ(ink::select_adaptive_batch_verify_k(true, 24, 7), 7);
+    EXPECT_EQ(ink::select_adaptive_batch_verify_k(true, 32, 7), 4);
+    EXPECT_EQ(ink::select_adaptive_batch_verify_k(true, 48, 7), 4);
+    EXPECT_EQ(ink::select_adaptive_batch_verify_k(false, 24, 3), 3);
+
+    EXPECT_TRUE(ink::should_use_batch_vcap(true, 1, false));
+    EXPECT_TRUE(ink::should_use_batch_vcap(true, 1, true));
+    EXPECT_TRUE(ink::should_use_batch_vcap(true, 4, false));
+    EXPECT_TRUE(!ink::should_use_batch_vcap(true, 4, true));
+    EXPECT_TRUE(!ink::should_use_batch_vcap(true, 8, false));
+    EXPECT_TRUE(!ink::should_use_batch_vcap(true, 8, true));
+    EXPECT_TRUE(!ink::should_use_batch_vcap(true, 24, true));
+    EXPECT_TRUE(!ink::should_use_batch_vcap(false, 4, false));
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -2401,6 +2421,7 @@ int main() {
     run_test("test_dry_live_loop_patterns", test_dry_live_loop_patterns);
     run_test("test_dry_speculative_verify_and_prefix_lookahead", test_dry_speculative_verify_and_prefix_lookahead);
     run_test("test_min_p_filtering_and_baseline_bit_exactness", test_min_p_filtering_and_baseline_bit_exactness);
+    run_test("test_adaptive_batch_verify_k_full_width_and_stochastic_policy", test_adaptive_batch_verify_k_full_width_and_stochastic_policy);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

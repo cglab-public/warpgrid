@@ -73,7 +73,8 @@ void launch_dflash2_block_attn(
     const __nv_bfloat16* q_blk, const __nv_bfloat16* k_blk, const __nv_bfloat16* v_blk,
     const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, __nv_bfloat16* out,
     int anchor_pos, const int32_t* d_anchor_pos, int B, int cap, int window_size,
-    int n_heads, int n_kv_heads, int head_dim, cudaStream_t stream);
+    int n_heads, int n_kv_heads, int head_dim, cudaStream_t stream,
+    float* split_scratch = nullptr);
 
 void launch_dflash2_topk16(
     float* logits, float* top_vals, int32_t* top_ids,
@@ -230,6 +231,7 @@ public:
     __nv_bfloat16* df2_k = nullptr;
     __nv_bfloat16* df2_v = nullptr;
     __nv_bfloat16* df2_attn_out = nullptr;
+    float* df2_attn_split = nullptr;
     __nv_bfloat16* df2_proj_out = nullptr;
     __nv_bfloat16* df2_mlp_g = nullptr;
     __nv_bfloat16* df2_mlp_u = nullptr;
