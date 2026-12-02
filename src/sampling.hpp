@@ -12,13 +12,204 @@ namespace ink {
 inline constexpr float kDefaultTemperature = 0.6f;
 inline constexpr float kDefaultTopP = 0.95f;
 inline constexpr int kDefaultTopK = 0;
+inline constexpr float kDefaultMinP = 0.0f;
+inline constexpr float kDefaultDryMultiplier = 0.8f;
+inline constexpr float kDefaultDryBase = 1.75f;
+inline constexpr int kDefaultDryAllowedLength = 3;
+inline constexpr int kDefaultDryPenaltyLastN = 1024;
 
 struct SamplingParams {
     float temperature = kDefaultTemperature;
     float top_p = kDefaultTopP;
     int top_k = kDefaultTopK;
+    float min_p = kDefaultMinP;
     uint32_t seed = 42;
     int thinking_budget = 0;
+    float dry_multiplier = kDefaultDryMultiplier;
+    float dry_base = kDefaultDryBase;
+    int dry_allowed_length = kDefaultDryAllowedLength;
+    int dry_penalty_last_n = kDefaultDryPenaltyLastN;
+};
+
+inline bool is_dry_sequence_breaker_piece(const std::string& piece) {
+    for (char c : piece) {
+        if (c == '\n' || c == ':' || c == '"' || c == '*' || c == '{' || c == '}' || c == ';') {
+            return true;
+        }
+    }
+    return false;
+}
+
+class DryRepetitionTracker {
+    std::vector<int32_t> hist_;
+    size_t head_ = 0;
+    size_t count_ = 0;
+    int non_breaker_run_ = 0;
+    bool armed_ = false;
+
+    int32_t hist_at(size_t idx) const {
+        size_t cap = hist_.size();
+        size_t start = (count_ == cap) ? head_ : 0;
+        return hist_[(start + idx) % cap];
+    }
+
+    int32_t seq_at(size_t idx, size_t base_drop, const int32_t* extra, int extra_len) const {
+        size_t abs_idx = idx + base_drop;
+        if (abs_idx < count_) return hist_at(abs_idx);
+        (void)extra_len;
+        return extra[abs_idx - count_];
+    }
+
+public:
+    float multiplier = 0.0f;
+    float base = kDefaultDryBase;
+    int allowed_length = kDefaultDryAllowedLength;
+    int penalty_last_n = kDefaultDryPenaltyLastN;
+    const uint8_t* breakers = nullptr;
+    size_t breaker_size = 0;
+
+    bool enabled() const {
+        return multiplier > 0.0f && penalty_last_n > 0 && allowed_length > 0;
+    }
+
+    bool is_armed() const {
+        return enabled() && armed_;
+    }
+
+    bool is_breaker(int32_t tok) const {
+        return breakers != nullptr && tok >= 0 && static_cast<size_t>(tok) < breaker_size && breakers[tok] != 0;
+    }
+
+    void reset() {
+        head_ = 0;
+        count_ = 0;
+        non_breaker_run_ = 0;
+        armed_ = false;
+    }
+
+    void on_token(int32_t tok) {
+        if (!enabled()) return;
+        size_t cap = static_cast<size_t>(penalty_last_n);
+        if (hist_.size() != cap) {
+            hist_.assign(cap, 0);
+            head_ = 0;
+            count_ = 0;
+            non_breaker_run_ = 0;
+            armed_ = false;
+        }
+        hist_[head_] = tok;
+        head_ = (head_ + 1) % cap;
+        if (count_ < cap) ++count_;
+
+        if (is_breaker(tok)) {
+            non_breaker_run_ = 0;
+            return;
+        }
+        ++non_breaker_run_;
+
+        if (armed_) return;
+        const size_t min_len = static_cast<size_t>(allowed_length);
+        if (non_breaker_run_ < allowed_length || count_ <= min_len) return;
+
+        for (size_t end_idx = count_ - 2; end_idx + 1 >= min_len; --end_idx) {
+            if (hist_at(end_idx) == tok) {
+                bool match = true;
+                for (size_t k = 1; k < min_len; ++k) {
+                    if (hist_at(end_idx - k) != hist_at(count_ - 1 - k)) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    armed_ = true;
+                    return;
+                }
+            }
+            if (end_idx == 0) break;
+        }
+    }
+
+    void compute_penalties(
+        const int32_t* extra_prefix,
+        int extra_len,
+        std::vector<std::pair<int32_t, float>>& out) const {
+        out.clear();
+        if (!is_armed()) return;
+        if (!extra_prefix || extra_len < 0) extra_len = 0;
+        const size_t total = count_ + static_cast<size_t>(extra_len);
+        const size_t cap = static_cast<size_t>(penalty_last_n);
+        const size_t n = std::min(total, cap);
+        const size_t base_drop = total - n;
+        const size_t min_len = static_cast<size_t>(allowed_length);
+        if (n <= min_len) return;
+
+        size_t rep_limit = 0;
+        while (rep_limit < n && !is_breaker(seq_at(n - 1 - rep_limit, base_drop, extra_prefix, extra_len))) {
+            ++rep_limit;
+        }
+        if (rep_limit < min_len) return;
+
+        auto rev_at = [&](size_t k) -> int32_t {
+            return seq_at(n - 1 - k, base_drop, extra_prefix, extra_len);
+        };
+
+        std::vector<size_t> z(n, 0);
+        z[0] = n;
+        size_t l = 0;
+        size_t r = 0;
+        const int max_exponent = (base > 1.000001f) ? static_cast<int>(88.7228391f / std::log(base)) : 0;
+
+        for (size_t k = 1; k < n; ++k) {
+            if (k < r) {
+                z[k] = std::min(r - k, z[k - l]);
+            }
+            while (k + z[k] < n && rev_at(z[k]) == rev_at(k + z[k])) {
+                ++z[k];
+            }
+            if (k + z[k] > r) {
+                l = k;
+                r = k + z[k];
+            }
+            size_t match_len = std::min(z[k], rep_limit);
+            if (match_len >= min_len) {
+                int32_t cand = rev_at(k - 1);
+                if (!is_breaker(cand)) {
+                    int repeat_exp = static_cast<int>(match_len - min_len);
+                    float pen = multiplier;
+                    if (base > 1.000001f) {
+                        if (repeat_exp > max_exponent) repeat_exp = max_exponent;
+                        pen = multiplier * std::pow(base, static_cast<float>(repeat_exp));
+                    }
+                    if (!std::isfinite(pen)) pen = 1e30f;
+                    bool updated = false;
+                    for (auto& kv : out) {
+                        if (kv.first == cand) {
+                            if (pen > kv.second) kv.second = pen;
+                            updated = true;
+                            break;
+                        }
+                    }
+                    if (!updated) out.push_back({cand, pen});
+                }
+            }
+        }
+        if (out.size() > 1) {
+            std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+                return a.first < b.first;
+            });
+        }
+    }
+
+    bool may_penalize_block(const int32_t* drafts, int num_draft) const {
+        if (!is_armed()) return false;
+        if (num_draft < 0) num_draft = 0;
+        std::vector<std::pair<int32_t, float>> tmp;
+        for (int i = 0; i <= num_draft; ++i) {
+            compute_penalties(drafts, i, tmp);
+            if (!tmp.empty()) return true;
+        }
+        return false;
+    }
 };
 
 struct ThinkingBudgetTracker {
@@ -160,25 +351,46 @@ inline void fill_verify_row_args(
     }
 }
 
+inline float clamp_finite_float(double v, float lo, float hi, float fallback) {
+    if (!std::isfinite(v)) return fallback;
+    float fv = static_cast<float>(v);
+    if (fv < lo) return lo;
+    if (fv > hi) return hi;
+    return fv;
+}
+
 inline SamplingParams parse_sampling_params(
     const json::Value& req,
     float default_temp = kDefaultTemperature,
     float default_top_p = kDefaultTopP,
     int default_thinking_budget = 0,
-    int default_top_k = kDefaultTopK) {
+    int default_top_k = kDefaultTopK,
+    float default_min_p = kDefaultMinP,
+    float default_dry_multiplier = kDefaultDryMultiplier,
+    float default_dry_base = kDefaultDryBase,
+    int default_dry_allowed_length = kDefaultDryAllowedLength,
+    int default_dry_penalty_last_n = kDefaultDryPenaltyLastN) {
     SamplingParams p;
-    p.temperature = default_temp;
-    p.top_p = default_top_p;
+    p.temperature = clamp_finite_float(default_temp, 0.0f, 100.0f, kDefaultTemperature);
+    p.top_p = clamp_finite_float(default_top_p, 0.0f, 1.0f, kDefaultTopP);
     p.top_k = std::max(0, default_top_k);
+    p.min_p = clamp_finite_float(default_min_p, 0.0f, 1.0f, kDefaultMinP);
     p.thinking_budget = std::max(0, default_thinking_budget);
+    p.dry_multiplier = clamp_finite_float(default_dry_multiplier, 0.0f, 100.0f, kDefaultDryMultiplier);
+    p.dry_base = clamp_finite_float(default_dry_base, 1.0f, 10.0f, kDefaultDryBase);
+    p.dry_allowed_length = std::min(64, std::max(1, default_dry_allowed_length));
+    p.dry_penalty_last_n = std::min(8192, std::max(0, default_dry_penalty_last_n));
     if (req.contains("temperature") && req["temperature"].is_number()) {
-        p.temperature = (float)req["temperature"].as_double(default_temp);
+        p.temperature = clamp_finite_float(req["temperature"].as_double(p.temperature), 0.0f, 100.0f, p.temperature);
     }
     if (req.contains("top_p") && req["top_p"].is_number()) {
-        p.top_p = (float)req["top_p"].as_double(default_top_p);
+        p.top_p = clamp_finite_float(req["top_p"].as_double(p.top_p), 0.0f, 1.0f, p.top_p);
     }
     if (req.contains("top_k") && req["top_k"].is_number()) {
         p.top_k = std::max(0, req["top_k"].as_int(p.top_k));
+    }
+    if (req.contains("min_p") && req["min_p"].is_number()) {
+        p.min_p = clamp_finite_float(req["min_p"].as_double(p.min_p), 0.0f, 1.0f, p.min_p);
     }
     if (req.contains("seed") && req["seed"].is_number()) {
         p.seed = (uint32_t)req["seed"].as_i64(42);
@@ -188,6 +400,18 @@ inline SamplingParams parse_sampling_params(
     } else if (req.contains("thinking") && req["thinking"].is_object() &&
                req["thinking"].contains("budget_tokens") && req["thinking"]["budget_tokens"].is_number()) {
         p.thinking_budget = std::max(0, req["thinking"]["budget_tokens"].as_int(p.thinking_budget));
+    }
+    if (req.contains("dry_multiplier") && req["dry_multiplier"].is_number()) {
+        p.dry_multiplier = clamp_finite_float(req["dry_multiplier"].as_double(p.dry_multiplier), 0.0f, 100.0f, p.dry_multiplier);
+    }
+    if (req.contains("dry_base") && req["dry_base"].is_number()) {
+        p.dry_base = clamp_finite_float(req["dry_base"].as_double(p.dry_base), 1.0f, 10.0f, p.dry_base);
+    }
+    if (req.contains("dry_allowed_length") && req["dry_allowed_length"].is_number()) {
+        p.dry_allowed_length = std::min(64, std::max(1, req["dry_allowed_length"].as_int(p.dry_allowed_length)));
+    }
+    if (req.contains("dry_penalty_last_n") && req["dry_penalty_last_n"].is_number()) {
+        p.dry_penalty_last_n = std::min(8192, std::max(0, req["dry_penalty_last_n"].as_int(p.dry_penalty_last_n)));
     }
     return p;
 }
@@ -216,21 +440,62 @@ inline float apply_softcap_scalar(float v, float softcap, float inv_cap) {
 
 inline std::vector<std::pair<double, int32_t>> build_filtered_distribution(
     const float* logits, int vocab_size, float temp, float top_p, float softcap = 0.0f,
-    int32_t bias_tok = -1, float bias_val = 0.0f, int top_k = 0) {
+    int32_t bias_tok = -1, float bias_val = 0.0f, int top_k = 0,
+    float min_p = 0.0f,
+    const std::vector<std::pair<int32_t, float>>* dry_penalties = nullptr) {
     std::vector<std::pair<double, int32_t>> probs;
     if (vocab_size <= 0 || !logits) return probs;
     const bool has_bias = (bias_tok >= 0 && bias_tok < vocab_size && bias_val != 0.0f);
+    const bool has_dry = (dry_penalties != nullptr && !dry_penalties->empty());
+    std::vector<std::pair<int32_t, float>> sorted_dry;
+    const std::pair<int32_t, float>* dp = nullptr;
+    size_t dp_n = 0;
+    if (has_dry) {
+        bool strict_sorted = true;
+        for (size_t k = 1; k < dry_penalties->size(); ++k) {
+            if ((*dry_penalties)[k].first <= (*dry_penalties)[k - 1].first) {
+                strict_sorted = false;
+                break;
+            }
+        }
+        if (strict_sorted) {
+            dp = dry_penalties->data();
+            dp_n = dry_penalties->size();
+        } else {
+            sorted_dry = *dry_penalties;
+            std::sort(sorted_dry.begin(), sorted_dry.end(), [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first < b.first;
+                return a.second > b.second;
+            });
+            size_t w = 0;
+            for (size_t k = 0; k < sorted_dry.size(); ++k) {
+                if (w == 0 || sorted_dry[k].first != sorted_dry[w - 1].first) {
+                    sorted_dry[w++] = sorted_dry[k];
+                }
+            }
+            sorted_dry.resize(w);
+            dp = sorted_dry.data();
+            dp_n = sorted_dry.size();
+        }
+    }
     const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
     if (temp <= 0.0f) {
-        if (!has_bias) {
+        if (!has_bias && !has_dry) {
             probs.push_back({1.0, argmax_token(logits, vocab_size)});
             return probs;
         }
+        size_t dp_idx = 0;
+        while (dp_idx < dp_n && dp[dp_idx].first < 0) ++dp_idx;
         int32_t best = 0;
-        float bv = apply_softcap_scalar(logits[0], softcap, inv_cap) + (0 == bias_tok ? bias_val : 0.0f);
-        for (int i = 1; i < vocab_size; ++i) {
-            float v = apply_softcap_scalar(logits[i], softcap, inv_cap) + (i == bias_tok ? bias_val : 0.0f);
-            if (v > bv) {
+        float bv = -1e38f;
+        for (int i = 0; i < vocab_size; ++i) {
+            float v = apply_softcap_scalar(logits[i], softcap, inv_cap);
+            if (has_bias && i == bias_tok) v += bias_val;
+            if (dp_idx < dp_n && dp[dp_idx].first == i) {
+                v -= dp[dp_idx].second;
+                ++dp_idx;
+            }
+            if (i == 0 || v > bv) {
                 bv = v;
                 best = i;
             }
@@ -240,22 +505,43 @@ inline std::vector<std::pair<double, int32_t>> build_filtered_distribution(
     }
 
     const float inv_t = 1.0f / temp;
-    float max_raw = logits[0];
-    for (int i = 1; i < vocab_size; ++i) {
-        if (logits[i] > max_raw) max_raw = logits[i];
-    }
-    float max_l = apply_softcap_scalar(max_raw, softcap, inv_cap);
-    if (has_bias) {
-        float biased = apply_softcap_scalar(logits[bias_tok], softcap, inv_cap) + bias_val;
-        if (biased > max_l) max_l = biased;
+    float max_l = 0.0f;
+    if (!has_dry) {
+        float max_raw = logits[0];
+        for (int i = 1; i < vocab_size; ++i) {
+            if (logits[i] > max_raw) max_raw = logits[i];
+        }
+        max_l = apply_softcap_scalar(max_raw, softcap, inv_cap);
+        if (has_bias) {
+            float biased = apply_softcap_scalar(logits[bias_tok], softcap, inv_cap) + bias_val;
+            if (biased > max_l) max_l = biased;
+        }
+    } else {
+        size_t dp_idx = 0;
+        while (dp_idx < dp_n && dp[dp_idx].first < 0) ++dp_idx;
+        for (int i = 0; i < vocab_size; ++i) {
+            float v = apply_softcap_scalar(logits[i], softcap, inv_cap);
+            if (has_bias && i == bias_tok) v += bias_val;
+            if (dp_idx < dp_n && dp[dp_idx].first == i) {
+                v -= dp[dp_idx].second;
+                ++dp_idx;
+            }
+            if (i == 0 || v > max_l) max_l = v;
+        }
     }
 
-    const double prune_eps = (vocab_size > 1024 && top_k <= 0) ? 1e-9 : 0.0;
+    const double prune_eps = (vocab_size > 1024 && top_k <= 0 && min_p <= 0.0f) ? 1e-9 : 0.0;
     probs.reserve(vocab_size > 1024 ? 1024 : (size_t)vocab_size);
     double sum = 0.0;
+    size_t dp_idx = 0;
+    while (dp_idx < dp_n && dp[dp_idx].first < 0) ++dp_idx;
     for (int i = 0; i < vocab_size; ++i) {
         float v = apply_softcap_scalar(logits[i], softcap, inv_cap);
         if (has_bias && i == bias_tok) v += bias_val;
+        if (dp_idx < dp_n && dp[dp_idx].first == i) {
+            v -= dp[dp_idx].second;
+            ++dp_idx;
+        }
         double w = std::exp((double)(v - max_l) * (double)inv_t);
         sum += w;
         if (w > prune_eps) {
@@ -277,6 +563,34 @@ inline std::vector<std::pair<double, int32_t>> build_filtered_distribution(
         std::partial_sort(probs.begin(), probs.begin() + top_k, probs.end(), cmp_desc);
         probs.resize((size_t)top_k);
         sorted = true;
+        sum = 0.0;
+        for (const auto& kv : probs) sum += kv.first;
+    }
+
+    if (min_p > 0.0f) {
+        const double clamped_min_p = std::min(1.0, static_cast<double>(min_p));
+        double max_w = 0.0;
+        size_t best_idx = 0;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            if (i == 0 || probs[i].first > max_w ||
+                (probs[i].first == max_w && probs[i].second < probs[best_idx].second)) {
+                max_w = probs[i].first;
+                best_idx = i;
+            }
+        }
+        auto best_pair = probs[best_idx];
+        const double thresh = clamped_min_p * max_w;
+        size_t write = 0;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            if (probs[i].first >= thresh) {
+                probs[write++] = probs[i];
+            }
+        }
+        if (write == 0) {
+            probs[0] = best_pair;
+            write = 1;
+        }
+        probs.resize(write);
         sum = 0.0;
         for (const auto& kv : probs) sum += kv.first;
     }
@@ -322,18 +636,25 @@ inline int32_t sample_from_distribution(
 
 inline int32_t sample_token(
     const float* logits, int vocab_size, float temp, float top_p, std::mt19937& rng,
-    float softcap = 0.0f, int32_t bias_tok = -1, float bias_val = 0.0f, int top_k = 0) {
-    if (temp <= 0.0f && !(bias_tok >= 0 && bias_tok < vocab_size && bias_val != 0.0f)) {
+    float softcap = 0.0f, int32_t bias_tok = -1, float bias_val = 0.0f, int top_k = 0,
+    float min_p = 0.0f,
+    const std::vector<std::pair<int32_t, float>>* dry_penalties = nullptr) {
+    const bool has_dry = (dry_penalties != nullptr && !dry_penalties->empty());
+    if (temp <= 0.0f && !has_dry && !(bias_tok >= 0 && bias_tok < vocab_size && bias_val != 0.0f)) {
         return argmax_token(logits, vocab_size);
     }
-    auto dist = build_filtered_distribution(logits, vocab_size, temp, top_p, softcap, bias_tok, bias_val, top_k);
+    auto dist = build_filtered_distribution(
+        logits, vocab_size, temp, top_p, softcap, bias_tok, bias_val, top_k, min_p, dry_penalties);
     return sample_from_distribution(dist, rng);
 }
 
 inline int32_t sample_token(
     const std::vector<float>& logits, float temp, float top_p, std::mt19937& rng,
-    float softcap = 0.0f, int32_t bias_tok = -1, float bias_val = 0.0f, int top_k = 0) {
-    return sample_token(logits.data(), (int)logits.size(), temp, top_p, rng, softcap, bias_tok, bias_val, top_k);
+    float softcap = 0.0f, int32_t bias_tok = -1, float bias_val = 0.0f, int top_k = 0,
+    float min_p = 0.0f,
+    const std::vector<std::pair<int32_t, float>>* dry_penalties = nullptr) {
+    return sample_token(logits.data(), (int)logits.size(), temp, top_p, rng,
+                        softcap, bias_tok, bias_val, top_k, min_p, dry_penalties);
 }
 
 inline double lookup_prob(const std::vector<std::pair<double, int32_t>>& dist, int32_t tid) {
@@ -583,12 +904,15 @@ inline SpecVerifyResult speculative_verify_sequence(
     float softcap = 0.0f,
     const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
     const ThinkingBudgetTracker* think_tracker = nullptr,
-    int top_k = 0) {
+    int top_k = 0,
+    float min_p = 0.0f,
+    const DryRepetitionTracker* dry_tracker = nullptr) {
     SpecVerifyResult res;
     ThinkingBudgetTracker local_think = think_tracker ? *think_tracker : ThinkingBudgetTracker{};
     const bool use_think_bias = (local_think.budget > 0 && local_think.end_message_id >= 0);
+    const bool use_dry = (dry_tracker != nullptr && dry_tracker->is_armed());
 
-    if (temp <= 0.0f && !use_think_bias) {
+    if (temp <= 0.0f && !use_think_bias && !use_dry) {
         for (int i = 0; i < num_draft; ++i) {
             int32_t t = argmax_token(target_logits + (size_t)i * (size_t)vocab_size, vocab_size);
             if (t == drafts[i]) {
@@ -602,13 +926,20 @@ inline SpecVerifyResult speculative_verify_sequence(
         return res;
     }
 
+    std::vector<std::pair<int32_t, float>> dry_pens;
     if (draft_dists && (int)draft_dists->size() >= num_draft) {
         std::vector<std::vector<std::pair<double, int32_t>>> target_dists((size_t)num_draft + 1);
         for (int i = 0; i <= num_draft; ++i) {
             float bval = use_think_bias ? local_think.end_message_bias() : 0.0f;
             int32_t btok = (bval > 0.0f) ? local_think.end_message_id : -1;
+            const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+            if (use_dry) {
+                dry_tracker->compute_penalties(drafts, i, dry_pens);
+                if (!dry_pens.empty()) dp = &dry_pens;
+            }
             target_dists[(size_t)i] = build_filtered_distribution(
-                target_logits + (size_t)i * (size_t)vocab_size, vocab_size, temp, top_p, softcap, btok, bval, top_k);
+                target_logits + (size_t)i * (size_t)vocab_size, vocab_size, temp, top_p, softcap,
+                btok, bval, top_k, min_p, dp);
             if (use_think_bias && i < num_draft) local_think.on_token(drafts[i]);
         }
         return speculative_block_verify_distributions(target_dists, *draft_dists, drafts, num_draft, rng);
@@ -617,8 +948,14 @@ inline SpecVerifyResult speculative_verify_sequence(
     for (int i = 0; i < num_draft; ++i) {
         float bval = use_think_bias ? local_think.end_message_bias() : 0.0f;
         int32_t btok = (bval > 0.0f) ? local_think.end_message_id : -1;
+        const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+        if (use_dry) {
+            dry_tracker->compute_penalties(drafts, i, dry_pens);
+            if (!dry_pens.empty()) dp = &dry_pens;
+        }
         auto p_i = build_filtered_distribution(
-            target_logits + (size_t)i * (size_t)vocab_size, vocab_size, temp, top_p, softcap, btok, bval, top_k);
+            target_logits + (size_t)i * (size_t)vocab_size, vocab_size, temp, top_p, softcap,
+            btok, bval, top_k, min_p, dp);
         int32_t tok = 0;
         if (speculative_accept_or_resample(p_i, drafts[i], nullptr, rng, tok)) {
             ++res.accepted;
@@ -630,8 +967,14 @@ inline SpecVerifyResult speculative_verify_sequence(
     }
     float bval_k = use_think_bias ? local_think.end_message_bias() : 0.0f;
     int32_t btok_k = (bval_k > 0.0f) ? local_think.end_message_id : -1;
+    const std::vector<std::pair<int32_t, float>>* dp_k = nullptr;
+    if (use_dry) {
+        dry_tracker->compute_penalties(drafts, num_draft, dry_pens);
+        if (!dry_pens.empty()) dp_k = &dry_pens;
+    }
     auto p_k = build_filtered_distribution(
-        target_logits + (size_t)num_draft * (size_t)vocab_size, vocab_size, temp, top_p, softcap, btok_k, bval_k, top_k);
+        target_logits + (size_t)num_draft * (size_t)vocab_size, vocab_size, temp, top_p, softcap,
+        btok_k, bval_k, top_k, min_p, dp_k);
     res.next_token = sample_from_distribution(p_k, rng);
     return res;
 }

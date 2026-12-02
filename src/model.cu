@@ -2474,7 +2474,8 @@ void Inkling2Model::forward_ragged_prefill_greedy(
     const int32_t* h_slots, const int32_t* h_offsets,
     int B, int total_T, int32_t* h_out_tokens,
     const float* temps, const float* top_ps,
-    const int* top_ks, std::mt19937* const* rngs)
+    const int* top_ks, std::mt19937* const* rngs,
+    const float* min_ps)
 {
     if (B <= 0 || total_T <= 0) return;
     if (B == 1 && !temps) {
@@ -2789,7 +2790,8 @@ void Inkling2Model::forward_ragged_prefill_greedy(
         std::vector<std::pair<double, int32_t>> dist;
         int tk = top_ks ? top_ks[b] : 0;
         float tp = top_ps ? top_ps[b] : 1.0f;
-        if (build_filtered_distribution_from_shards(
+        float mp = min_ps ? min_ps[b] : 0.0f;
+        if (mp <= 0.0f && build_filtered_distribution_from_shards(
                 &all_sums[(size_t)b], rc, 1, cfg.unpadded_vocab_size, temps[b], tp, dist, tk)) {
             h_out_tokens[b] = sample_from_distribution(dist, *rngs[b]);
         } else {
@@ -2800,7 +2802,7 @@ void Inkling2Model::forward_ragged_prefill_greedy(
             h_out_tokens[b] = sample_token(
                 fallback_logits.data() + (size_t)b * (size_t)cfg.unpadded_vocab_size,
                 cfg.unpadded_vocab_size, temps[b], tp, *rngs[b],
-                cfg.final_logit_softcapping, -1, 0.0f, tk);
+                cfg.final_logit_softcapping, -1, 0.0f, tk, mp);
         }
     }
 }
@@ -2886,8 +2888,12 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled_impl(
     float temp, float top_p, std::mt19937* rng,
     const ThinkingBudgetTracker* think_tracker,
     int top_k,
-    const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists)
+    const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists,
+    float min_p,
+    const DryRepetitionTracker* dry_tracker)
 {
+    const bool force_cpu = (min_p > 0.0f) ||
+        (dry_tracker != nullptr && dry_tracker->may_penalize_block(h_tokens + 1, T - 1));
     if (use_cuda_graph && !profile_stages && T >= 2 && T <= 8 && tp_comm.can_capture_graph(T, cfg.hidden_size)) {
         CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         CHECK_CUDA(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -2915,7 +2921,7 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled_impl(
         T, 0, vocab_local, vocab_start, cfg.unpadded_vocab_size,
         cfg.final_logit_softcapping, args, stream);
 
-    if (tp_size == 1 && draft_dists != nullptr && rng != nullptr &&
+    if (!force_cpu && tp_size == 1 && draft_dists != nullptr && rng != nullptr &&
         dspark.loaded && dspark.df2_mode && dspark.d_df2_q_out != nullptr &&
         dspark.last_df2_q_stride >= T - 1 && temp > 0.0f && top_k >= 0 && top_k <= 64 && T >= 2 && T <= 8) {
         GpuBlockVerifyParams bv{};
@@ -2953,7 +2959,7 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled_impl(
     }
 
     SpecVerifyResult res{};
-    bool ok = speculative_verify_from_shards(
+    bool ok = !force_cpu && speculative_verify_from_shards(
         all_sums.data(), all_cands.data(), tp_size, T, 0, T - 1,
         cfg.unpadded_vocab_size, h_tokens + 1, temp, top_p, *rng, res, top_k, draft_dists);
     uint8_t need_fallback = ok ? 0 : 1;
@@ -2967,7 +2973,7 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled_impl(
     return speculative_verify_sequence(
         h_logits.data(), T - 1, cfg.unpadded_vocab_size,
         h_tokens + 1, temp, top_p, *rng, cfg.final_logit_softcapping,
-        draft_dists, think_tracker, top_k);
+        draft_dists, think_tracker, top_k, min_p, dry_tracker);
 }
 
 SpecVerifyResult Inkling2Model::forward_verify_sampled(
@@ -2975,7 +2981,9 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled(
     float temp, float top_p, std::mt19937& rng,
     const ThinkingBudgetTracker* think_tracker,
     int top_k,
-    const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists)
+    const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists,
+    float min_p,
+    const DryRepetitionTracker* dry_tracker)
 {
     if (T <= 0 || T > 8) {
         std::vector<float> h_logits;
@@ -2984,7 +2992,7 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled(
         return speculative_verify_sequence(
             h_logits.data(), T - 1, cfg.unpadded_vocab_size,
             h_tokens + 1, temp, top_p, rng, cfg.final_logit_softcapping,
-            draft_dists, think_tracker, top_k);
+            draft_dists, think_tracker, top_k, min_p, dry_tracker);
     }
     SampledVerifyExtractArgs args{};
     fill_verify_row_args(args, 0, T - 1, h_tokens + 1, temp, top_p, think_tracker, top_k);
@@ -2995,7 +3003,9 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled(
         c.start_pos = start_pos;
         tp_comm.ctrl.broadcast_cmd(c, std::vector<int32_t>(h_tokens, h_tokens + T), {}, {}, &args, sizeof(args));
     }
-    return forward_verify_sampled_impl(h_tokens, T, start_pos, args, temp, top_p, &rng, think_tracker, top_k, draft_dists);
+    return forward_verify_sampled_impl(
+        h_tokens, T, start_pos, args, temp, top_p, &rng, think_tracker, top_k, draft_dists,
+        min_p, dry_tracker);
 }
 
 void Inkling2Model::forward_batch_verify_internal(int B, int L) {
@@ -3453,7 +3463,9 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     const ThinkingBudgetTracker* const* think_trackers,
     SpecVerifyResult* h_out_results,
     const int* top_ks,
-    const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists)
+    const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists,
+    const float* min_ps,
+    const DryRepetitionTracker* const* dry_trackers)
 {
     int T = B * L;
     CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -3504,6 +3516,13 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
         }
     }
 
+    bool seq_force_cpu[kMaxDFlash2Slots] = {};
+    for (int b = 0; b < B && b < kMaxDFlash2Slots; ++b) {
+        float mp = min_ps ? min_ps[b] : 0.0f;
+        const DryRepetitionTracker* dt = dry_trackers ? dry_trackers[b] : nullptr;
+        seq_force_cpu[b] = (mp > 0.0f) || (dt != nullptr && dt->may_penalize_block(h_tokens + b * L + 1, L - 1));
+    }
+
     bool seq_ok[kMaxDFlash2Slots] = {};
     if (tp_size == 1 && draft_dists != nullptr &&
         dspark.loaded && dspark.df2_mode && dspark.d_df2_q_out != nullptr &&
@@ -3514,7 +3533,7 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
         bv.vocab_size = cfg.unpadded_vocab_size;
         for (int b = 0; b < B; ++b) {
             int tk = top_ks ? top_ks[b] : 0;
-            if (draft_dists[b] != nullptr && rngs[b] != nullptr &&
+            if (!seq_force_cpu[b] && draft_dists[b] != nullptr && rngs[b] != nullptr &&
                 temps[b] > 0.0f && tk >= 0 && tk <= 64 &&
                 !(think_trackers && think_trackers[b] && think_trackers[b]->may_trigger_within(L))) {
                 bv.temps[b] = temps[b];
@@ -3579,6 +3598,10 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     bool all_ok = true;
     for (int b = B - 1; b >= 0; --b) {
         if (seq_ok[b]) continue;
+        if (b < kMaxDFlash2Slots && seq_force_cpu[b]) {
+            all_ok = false;
+            continue;
+        }
         int tk = top_ks ? top_ks[b] : 0;
         const std::vector<std::vector<std::pair<double, int32_t>>>* qd = draft_dists ? draft_dists[b] : nullptr;
         if (speculative_verify_from_shards(
@@ -3609,11 +3632,13 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
                 cudaMemcpyDeviceToHost, stream));
             CHECK_CUDA(cudaStreamSynchronize(stream));
             int tk = top_ks ? top_ks[b] : 0;
+            float mp = min_ps ? min_ps[b] : 0.0f;
+            const DryRepetitionTracker* dt = dry_trackers ? dry_trackers[b] : nullptr;
             const std::vector<std::vector<std::pair<double, int32_t>>>* qd = draft_dists ? draft_dists[b] : nullptr;
             h_out_results[b] = speculative_verify_sequence(
                 seq_logits.data(), L - 1, cfg.unpadded_vocab_size,
                 h_tokens + b * L + 1, temps[b], top_ps[b], *rngs[b],
-                cfg.final_logit_softcapping, qd, think_trackers ? think_trackers[b] : nullptr, tk);
+                cfg.final_logit_softcapping, qd, think_trackers ? think_trackers[b] : nullptr, tk, mp, dt);
         }
         return;
     }
@@ -3633,12 +3658,14 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
         if (seq_ok[b]) continue;
         *rngs[b] = saved_rngs[(size_t)b];
         int tk = top_ks ? top_ks[b] : 0;
+        float mp = min_ps ? min_ps[b] : 0.0f;
+        const DryRepetitionTracker* dt = dry_trackers ? dry_trackers[b] : nullptr;
         const std::vector<std::vector<std::pair<double, int32_t>>>* qd = draft_dists ? draft_dists[b] : nullptr;
         const float* seq_logits = h_logits.data() + (size_t)b * (size_t)L * V;
         h_out_results[b] = speculative_verify_sequence(
             seq_logits, L - 1, cfg.unpadded_vocab_size,
             h_tokens + b * L + 1, temps[b], top_ps[b], *rngs[b],
-            cfg.final_logit_softcapping, qd, think_trackers ? think_trackers[b] : nullptr, tk);
+            cfg.final_logit_softcapping, qd, think_trackers ? think_trackers[b] : nullptr, tk, mp, dt);
     }
 }
 
@@ -3650,7 +3677,9 @@ void Inkling2Model::forward_batch_verify_sampled(
     const ThinkingBudgetTracker* const* think_trackers,
     SpecVerifyResult* h_out_results,
     const int* top_ks,
-    const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists)
+    const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists,
+    const float* min_ps,
+    const DryRepetitionTracker* const* dry_trackers)
 {
     int T = B * L;
     if (T <= 0 || T > kSampledVerifyMaxRows) {
@@ -3660,12 +3689,14 @@ void Inkling2Model::forward_batch_verify_sampled(
         const size_t V = (size_t)cfg.unpadded_vocab_size;
         for (int b = B - 1; b >= 0; --b) {
             int tk = top_ks ? top_ks[b] : 0;
+            float mp = min_ps ? min_ps[b] : 0.0f;
+            const DryRepetitionTracker* dt = dry_trackers ? dry_trackers[b] : nullptr;
             const std::vector<std::vector<std::pair<double, int32_t>>>* qd = draft_dists ? draft_dists[b] : nullptr;
             const float* seq_logits = h_logits.data() + (size_t)b * (size_t)L * V;
             h_out_results[b] = speculative_verify_sequence(
                 seq_logits, L - 1, cfg.unpadded_vocab_size,
                 h_tokens + b * L + 1, temps[b], top_ps[b], *rngs[b],
-                cfg.final_logit_softcapping, qd, think_trackers ? think_trackers[b] : nullptr, tk);
+                cfg.final_logit_softcapping, qd, think_trackers ? think_trackers[b] : nullptr, tk, mp, dt);
         }
         return;
     }
@@ -3689,7 +3720,8 @@ void Inkling2Model::forward_batch_verify_sampled(
     }
     forward_batch_verify_sampled_impl(
         h_tokens, h_slots, h_positions, B, L, args,
-        temps, top_ps, rngs, think_trackers, h_out_results, top_ks, draft_dists);
+        temps, top_ps, rngs, think_trackers, h_out_results, top_ks, draft_dists,
+        min_ps, dry_trackers);
 }
 
 void Inkling2Model::rollback_conv_states(int accepted_len, int slot_id) {

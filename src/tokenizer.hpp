@@ -267,6 +267,22 @@ public:
         return bpe_str_to_bytes(id_to_token_[id]);
     }
 
+    size_t vocab_size() const { return id_to_token_.size(); }
+
+    std::vector<uint8_t> build_dry_breaker_table() const {
+        std::vector<uint8_t> table(id_to_token_.size(), 0);
+        for (size_t id = 0; id < id_to_token_.size(); ++id) {
+            std::string piece = decode_token(static_cast<int32_t>(id), false);
+            for (char c : piece) {
+                if (c == '\n' || c == ':' || c == '"' || c == '*' || c == '{' || c == '}' || c == ';') {
+                    table[id] = 1;
+                    break;
+                }
+            }
+        }
+        return table;
+    }
+
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = false) const {
         std::string out;
         for (int32_t id : ids) out += decode_token(id, skip_special);
