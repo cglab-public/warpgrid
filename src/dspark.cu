@@ -526,8 +526,35 @@ __device__ __forceinline__ uint32_t float_to_ordered_u32(float v) {
     return u ^ mask;
 }
 
+template <typename LogitT>
+__device__ __forceinline__ float df2_load_logit(const LogitT* row, int i);
+
+template <>
+__device__ __forceinline__ float df2_load_logit<float>(const float* row, int i) {
+    return row[i];
+}
+
+template <>
+__device__ __forceinline__ float df2_load_logit<__nv_bfloat16>(const __nv_bfloat16* row, int i) {
+    return __bfloat162float(row[i]);
+}
+
+template <typename LogitT>
+__device__ __forceinline__ LogitT df2_neg_inf();
+
+template <>
+__device__ __forceinline__ float df2_neg_inf<float>() {
+    return -1e30f;
+}
+
+template <>
+__device__ __forceinline__ __nv_bfloat16 df2_neg_inf<__nv_bfloat16>() {
+    return __float2bfloat16(-65504.0f);
+}
+
+template <typename LogitT>
 __global__ void dflash2_topk16_kernel(
-    float* __restrict__ logits,
+    LogitT* __restrict__ logits,
     float* __restrict__ top_vals,
     int32_t* __restrict__ top_ids,
     const int32_t* __restrict__ draft_to_target,
@@ -535,7 +562,7 @@ __global__ void dflash2_topk16_kernel(
 {
     int m = blockIdx.x;
     if (m >= M) return;
-    const float* row = logits + (int64_t)m * V;
+    const LogitT* row = logits + (int64_t)m * V;
     int tid = threadIdx.x;
     constexpr int kBins = 2048;
     constexpr int kMaxCand = 512;
@@ -548,23 +575,48 @@ __global__ void dflash2_topk16_kernel(
     for (int b = tid; b < kBins; b += blockDim.x) s_hist[b] = 0;
     __syncthreads();
 
-    const bool aligned4 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
-    if (aligned4) {
-        int v4 = V >> 2;
-        const float4* row4 = reinterpret_cast<const float4*>(row);
-        for (int i = tid; i < v4; i += blockDim.x) {
-            float4 fv = row4[i];
-            atomicAdd(&s_hist[float_to_ordered_u32(fv.x) >> 21], 1u);
-            atomicAdd(&s_hist[float_to_ordered_u32(fv.y) >> 21], 1u);
-            atomicAdd(&s_hist[float_to_ordered_u32(fv.z) >> 21], 1u);
-            atomicAdd(&s_hist[float_to_ordered_u32(fv.w) >> 21], 1u);
-        }
-        for (int i = (v4 << 2) + tid; i < V; i += blockDim.x) {
-            atomicAdd(&s_hist[float_to_ordered_u32(row[i]) >> 21], 1u);
+    if constexpr (sizeof(LogitT) == 4) {
+        const bool aligned4 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
+        if (aligned4) {
+            int v4 = V >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row);
+            for (int i = tid; i < v4; i += blockDim.x) {
+                float4 fv = row4[i];
+                atomicAdd(&s_hist[float_to_ordered_u32(fv.x) >> 21], 1u);
+                atomicAdd(&s_hist[float_to_ordered_u32(fv.y) >> 21], 1u);
+                atomicAdd(&s_hist[float_to_ordered_u32(fv.z) >> 21], 1u);
+                atomicAdd(&s_hist[float_to_ordered_u32(fv.w) >> 21], 1u);
+            }
+            for (int i = (v4 << 2) + tid; i < V; i += blockDim.x) {
+                atomicAdd(&s_hist[float_to_ordered_u32(df2_load_logit(row, i)) >> 21], 1u);
+            }
+        } else {
+            for (int i = tid; i < V; i += blockDim.x) {
+                atomicAdd(&s_hist[float_to_ordered_u32(df2_load_logit(row, i)) >> 21], 1u);
+            }
         }
     } else {
-        for (int i = tid; i < V; i += blockDim.x) {
-            atomicAdd(&s_hist[float_to_ordered_u32(row[i]) >> 21], 1u);
+        const bool aligned8 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
+        if (aligned8) {
+            int v8 = V >> 3;
+            const uint4* row8 = reinterpret_cast<const uint4*>(row);
+            for (int i = tid; i < v8; i += blockDim.x) {
+                uint4 qv = row8[i];
+                const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&qv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 f = __bfloat1622float2(p[j]);
+                    atomicAdd(&s_hist[float_to_ordered_u32(f.x) >> 21], 1u);
+                    atomicAdd(&s_hist[float_to_ordered_u32(f.y) >> 21], 1u);
+                }
+            }
+            for (int i = (v8 << 3) + tid; i < V; i += blockDim.x) {
+                atomicAdd(&s_hist[float_to_ordered_u32(df2_load_logit(row, i)) >> 21], 1u);
+            }
+        } else {
+            for (int i = tid; i < V; i += blockDim.x) {
+                atomicAdd(&s_hist[float_to_ordered_u32(df2_load_logit(row, i)) >> 21], 1u);
+            }
         }
     }
     __syncthreads();
@@ -585,43 +637,96 @@ __global__ void dflash2_topk16_kernel(
     __syncthreads();
 
     const uint32_t thr_bin = (uint32_t)s_thr_bin;
-    if (aligned4) {
-        int v4 = V >> 2;
-        const float4* row4 = reinterpret_cast<const float4*>(row);
-        for (int i = tid; i < v4; i += blockDim.x) {
-            float4 fv = row4[i];
-            int base = i << 2;
-            float vals[4] = {fv.x, fv.y, fv.z, fv.w};
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                uint32_t bin = float_to_ordered_u32(vals[j]) >> 21;
-                if (bin >= thr_bin) {
+    if constexpr (sizeof(LogitT) == 4) {
+        const bool aligned4 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
+        if (aligned4) {
+            int v4 = V >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row);
+            for (int i = tid; i < v4; i += blockDim.x) {
+                float4 fv = row4[i];
+                int base = i << 2;
+                float vals[4] = {fv.x, fv.y, fv.z, fv.w};
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint32_t bin = float_to_ordered_u32(vals[j]) >> 21;
+                    if (bin >= thr_bin) {
+                        int pos = atomicAdd(&s_cand_cnt, 1);
+                        if (pos < kMaxCand) {
+                            s_cand_v[pos] = vals[j];
+                            s_cand_i[pos] = base + j;
+                        }
+                    }
+                }
+            }
+            for (int i = (v4 << 2) + tid; i < V; i += blockDim.x) {
+                float v = df2_load_logit(row, i);
+                if ((float_to_ordered_u32(v) >> 21) >= thr_bin) {
                     int pos = atomicAdd(&s_cand_cnt, 1);
                     if (pos < kMaxCand) {
-                        s_cand_v[pos] = vals[j];
-                        s_cand_i[pos] = base + j;
+                        s_cand_v[pos] = v;
+                        s_cand_i[pos] = i;
+                    }
+                }
+            }
+        } else {
+            for (int i = tid; i < V; i += blockDim.x) {
+                float v = df2_load_logit(row, i);
+                if ((float_to_ordered_u32(v) >> 21) >= thr_bin) {
+                    int pos = atomicAdd(&s_cand_cnt, 1);
+                    if (pos < kMaxCand) {
+                        s_cand_v[pos] = v;
+                        s_cand_i[pos] = i;
                     }
                 }
             }
         }
-        for (int i = (v4 << 2) + tid; i < V; i += blockDim.x) {
-            float v = row[i];
-            if ((float_to_ordered_u32(v) >> 21) >= thr_bin) {
-                int pos = atomicAdd(&s_cand_cnt, 1);
-                if (pos < kMaxCand) {
-                    s_cand_v[pos] = v;
-                    s_cand_i[pos] = i;
+    } else {
+        const bool aligned8 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
+        if (aligned8) {
+            int v8 = V >> 3;
+            const uint4* row8 = reinterpret_cast<const uint4*>(row);
+            for (int i = tid; i < v8; i += blockDim.x) {
+                uint4 qv = row8[i];
+                const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&qv);
+                int base = i << 3;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 f = __bfloat1622float2(p[j]);
+                    if ((float_to_ordered_u32(f.x) >> 21) >= thr_bin) {
+                        int pos = atomicAdd(&s_cand_cnt, 1);
+                        if (pos < kMaxCand) {
+                            s_cand_v[pos] = f.x;
+                            s_cand_i[pos] = base + 2 * j;
+                        }
+                    }
+                    if ((float_to_ordered_u32(f.y) >> 21) >= thr_bin) {
+                        int pos = atomicAdd(&s_cand_cnt, 1);
+                        if (pos < kMaxCand) {
+                            s_cand_v[pos] = f.y;
+                            s_cand_i[pos] = base + 2 * j + 1;
+                        }
+                    }
                 }
             }
-        }
-    } else {
-        for (int i = tid; i < V; i += blockDim.x) {
-            float v = row[i];
-            if ((float_to_ordered_u32(v) >> 21) >= thr_bin) {
-                int pos = atomicAdd(&s_cand_cnt, 1);
-                if (pos < kMaxCand) {
-                    s_cand_v[pos] = v;
-                    s_cand_i[pos] = i;
+            for (int i = (v8 << 3) + tid; i < V; i += blockDim.x) {
+                float v = df2_load_logit(row, i);
+                if ((float_to_ordered_u32(v) >> 21) >= thr_bin) {
+                    int pos = atomicAdd(&s_cand_cnt, 1);
+                    if (pos < kMaxCand) {
+                        s_cand_v[pos] = v;
+                        s_cand_i[pos] = i;
+                    }
+                }
+            }
+        } else {
+            for (int i = tid; i < V; i += blockDim.x) {
+                float v = df2_load_logit(row, i);
+                if ((float_to_ordered_u32(v) >> 21) >= thr_bin) {
+                    int pos = atomicAdd(&s_cand_cnt, 1);
+                    if (pos < kMaxCand) {
+                        s_cand_v[pos] = v;
+                        s_cand_i[pos] = i;
+                    }
                 }
             }
         }
@@ -667,13 +772,13 @@ __global__ void dflash2_topk16_kernel(
     int lane = tid & 31;
     int wid = tid >> 5;
     int nw = (blockDim.x + 31) >> 5;
-    float* mrow = logits + (int64_t)m * V;
+    LogitT* mrow = logits + (int64_t)m * V;
 
     for (int k = 0; k < 16; ++k) {
         float best_v = -1e30f;
         int best_i = 0;
         for (int i = tid; i < V; i += blockDim.x) {
-            float v = mrow[i];
+            float v = df2_load_logit(mrow, i);
             if (v > best_v) {
                 best_v = v;
                 best_i = i;
@@ -708,7 +813,7 @@ __global__ void dflash2_topk16_kernel(
             if (lane == 0) {
                 top_vals[(int64_t)m * 16 + k] = best_v;
                 top_ids[(int64_t)m * 16 + k] = draft_to_target ? draft_to_target[best_i] : best_i;
-                mrow[best_i] = -1e30f;
+                mrow[best_i] = df2_neg_inf<LogitT>();
             }
         }
         __threadfence_block();
@@ -1671,7 +1776,7 @@ void launch_dflash2_topk16(
     float* logits, float* top_vals, int32_t* top_ids,
     const int32_t* draft_to_target, int M, int V, cudaStream_t stream)
 {
-    dflash2_topk16_kernel<<<M, 512, 0, stream>>>(logits, top_vals, top_ids, draft_to_target, M, V);
+    dflash2_topk16_kernel<float><<<M, 512, 0, stream>>>(logits, top_vals, top_ids, draft_to_target, M, V);
 }
 
 void launch_dflash2_select_path(
@@ -1701,6 +1806,13 @@ DSparkDrafter::~DSparkDrafter() {
             if (batch_draft_graphs[b][k]) cudaGraphDestroy(batch_draft_graphs[b][k]);
         }
     }
+    for (auto& kv : df2_mxfp8_plans) {
+        if (kv.second.layoutA) cublasLtMatrixLayoutDestroy(kv.second.layoutA);
+        if (kv.second.layoutB) cublasLtMatrixLayoutDestroy(kv.second.layoutB);
+        if (kv.second.layoutD) cublasLtMatrixLayoutDestroy(kv.second.layoutD);
+    }
+    if (df2_mxfp8_desc) cublasLtMatmulDescDestroy(df2_mxfp8_desc);
+    if (cublas_lt) cublasLtDestroy(cublas_lt);
     for (void* p : allocs) cudaFree(p);
 }
 
@@ -1743,6 +1855,54 @@ void DSparkDrafter::linear_bf16_to_fp32(
         cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K,
         &alpha, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K,
         &beta, Y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+}
+
+bool DSparkDrafter::linear_mxfp8_bf16(
+    const __nv_bfloat16* X, const uint8_t* W_fp8, const uint8_t* W_sc,
+    __nv_bfloat16* Y, int M, int N, int K, bool reuse_quant_x)
+{
+    if (!df2_mxfp8_ready || !W_fp8 || !W_sc) return false;
+    int M_pad = ((M + 15) / 16) * 16;
+    if (!reuse_quant_x) {
+        launch_quantize_bf16_to_mxfp8(X, df2_x_mxfp8, df2_x_mxfp8_sc, M, M_pad, K, stream);
+    }
+    CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(df2_mxfp8_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &W_sc, sizeof(W_sc)));
+    CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(df2_mxfp8_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &df2_x_mxfp8_sc, sizeof(df2_x_mxfp8_sc)));
+
+    uint64_t key = ((uint64_t)M_pad << 36) | ((uint64_t)N << 16) | (uint64_t)K;
+    auto it = df2_mxfp8_plans.find(key);
+    if (it == df2_mxfp8_plans.end()) {
+        Df2LtPlan plan{};
+        CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&plan.layoutA, CUDA_R_8F_E4M3, K, N, K));
+        CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&plan.layoutB, CUDA_R_8F_E4M3, K, M_pad, K));
+        CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&plan.layoutD, CUDA_R_16BF, N, M_pad, N));
+        cublasLtMatmulPreference_t pref;
+        CHECK_CUBLAS(cublasLtMatmulPreferenceCreate(&pref));
+        CHECK_CUBLAS(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &df2_lt_ws_bytes, sizeof(df2_lt_ws_bytes)));
+        cublasLtMatmulHeuristicResult_t heur;
+        int returned = 0;
+        cublasStatus_t st_h = cublasLtMatmulAlgoGetHeuristic(
+            cublas_lt, df2_mxfp8_desc, plan.layoutA, plan.layoutB, plan.layoutD, plan.layoutD,
+            pref, 1, &heur, &returned);
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (st_h != CUBLAS_STATUS_SUCCESS || returned == 0) {
+            cublasLtMatrixLayoutDestroy(plan.layoutA);
+            cublasLtMatrixLayoutDestroy(plan.layoutB);
+            cublasLtMatrixLayoutDestroy(plan.layoutD);
+            return false;
+        }
+        plan.algo = heur.algo;
+        it = df2_mxfp8_plans.emplace(key, plan).first;
+    }
+
+    const Df2LtPlan& plan = it->second;
+    float alpha = 1.0f, beta = 0.0f;
+    CHECK_CUBLAS(cublasLtMatmul(
+        cublas_lt, df2_mxfp8_desc, &alpha,
+        W_fp8, plan.layoutA, df2_x_mxfp8, plan.layoutB,
+        &beta, Y, plan.layoutD, Y, plan.layoutD,
+        &plan.algo, df2_lt_ws, df2_lt_ws_bytes, stream));
+    return true;
 }
 
 void DSparkDrafter::load(
@@ -2125,6 +2285,11 @@ void DSparkDrafter::load_dflash2(
         dst_s = (uint8_t*)alloc_gpu((size_t)N * (size_t)(K >> 4));
         launch_quantize_bf16_to_nvfp4(src, dst_w, dst_s, N, K, stream);
     };
+    auto qmxfp8 = [&](const __nv_bfloat16* src, uint8_t*& dst_w, uint8_t*& dst_s, int N, int K) {
+        dst_w = (uint8_t*)alloc_gpu((size_t)N * (size_t)K);
+        dst_s = (uint8_t*)alloc_gpu((size_t)N * (size_t)(K >> 5));
+        launch_quantize_bf16_to_mxfp8(src, dst_w, dst_s, N, N, K, stream);
+    };
 
     df2_fc = (__nv_bfloat16*)st.load_to_gpu("fc.weight", scratch);
     qfp8(df2_fc, df2_fc_fp8, df2_fc_sc, hidden_size, 4 * hidden_size);
@@ -2174,6 +2339,15 @@ void DSparkDrafter::load_dflash2(
             qfp4(lw.up_proj, lw.up_fp4, lw.up_fp4_sc, df2_inter, hidden_size);
             qfp4(lw.down_proj, lw.down_fp4, lw.down_fp4_sc, hidden_size, df2_inter);
         }
+        if (!use_nvfp4 && (hidden_size % 128) == 0 && (q_dim % 128) == 0 && (kv_dim % 128) == 0 && (df2_inter % 128) == 0) {
+            qmxfp8(lw.q_proj, lw.q_mxfp8, lw.q_mxfp8_sc, q_dim, hidden_size);
+            qmxfp8(lw.k_proj, lw.k_mxfp8, lw.k_mxfp8_sc, kv_dim, hidden_size);
+            qmxfp8(lw.v_proj, lw.v_mxfp8, lw.v_mxfp8_sc, kv_dim, hidden_size);
+            qmxfp8(lw.o_proj, lw.o_mxfp8, lw.o_mxfp8_sc, hidden_size, q_dim);
+            qmxfp8(lw.gate_proj, lw.gate_mxfp8, lw.gate_mxfp8_sc, df2_inter, hidden_size);
+            qmxfp8(lw.up_proj, lw.up_mxfp8, lw.up_mxfp8_sc, df2_inter, hidden_size);
+            qmxfp8(lw.down_proj, lw.down_mxfp8, lw.down_mxfp8_sc, hidden_size, df2_inter);
+        }
     }
 
     const __nv_bfloat16* draft_unembed_src = target_unembed_w;
@@ -2213,6 +2387,23 @@ void DSparkDrafter::load_dflash2(
     qfp8(draft_unembed_src, d_pruned_unembed_fp8, d_pruned_unembed_sc, draft_vocab_size, hidden_size);
     if (use_nvfp4) {
         qfp4(draft_unembed_src, d_pruned_unembed_fp4, d_pruned_unembed_fp4_sc, draft_vocab_size, hidden_size);
+    } else if ((hidden_size % 128) == 0 && (q_dim % 128) == 0 && (kv_dim % 128) == 0 && (df2_inter % 128) == 0) {
+        CHECK_CUBLAS(cublasLtCreate(&cublas_lt));
+        CHECK_CUBLAS(cublasLtMatmulDescCreate(&df2_mxfp8_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        cublasOperation_t transA = CUBLAS_OP_T, transB = CUBLAS_OP_N;
+        cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(df2_mxfp8_desc, CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA)));
+        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(df2_mxfp8_desc, CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB)));
+        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(df2_mxfp8_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)));
+        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(df2_mxfp8_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)));
+        df2_lt_ws_bytes = 16ULL * 1024 * 1024;
+        df2_lt_ws = alloc_gpu(df2_lt_ws_bytes);
+        int max_m_pad = ((std::max(1, max_dspark_slots) * df2_block + 127) / 128) * 128;
+        int max_k = std::max({hidden_size, q_dim, df2_inter});
+        df2_x_mxfp8 = (uint8_t*)alloc_gpu((size_t)max_m_pad * (size_t)max_k);
+        df2_x_mxfp8_sc = (uint8_t*)alloc_gpu((size_t)max_m_pad * (size_t)(max_k >> 5));
+        CHECK_CUDA(cudaMemsetAsync(df2_x_mxfp8_sc, 127, (size_t)max_m_pad * (size_t)(max_k >> 5), stream));
+        df2_mxfp8_ready = true;
     }
 
     df2_kv_cap = df2_window + df2_block + 16;
@@ -2241,8 +2432,8 @@ void DSparkDrafter::load_dflash2(
     df2_ctx_v = (__nv_bfloat16*)alloc_gpu((size_t)ctx_cap * kv_dim * sizeof(__nv_bfloat16));
 
     df2_max_batch = std::max(1, max_dspark_slots);
-    int max_blk_toks = df2_max_batch * df2_block;
-    int max_nd_toks = df2_max_batch * (df2_block - 1);
+    int max_blk_toks = ((df2_max_batch * df2_block + 15) / 16) * 16;
+    int max_nd_toks = ((df2_max_batch * (df2_block - 1) + 15) / 16) * 16;
     int dyn_dim = 4 * (hidden_size / df2_group_size);
     df2_res = (__nv_bfloat16*)alloc_gpu((size_t)max_blk_toks * hidden_size * sizeof(__nv_bfloat16));
     df2_mask_res = (__nv_bfloat16*)alloc_gpu((size_t)max_nd_toks * hidden_size * sizeof(__nv_bfloat16));
@@ -2611,6 +2802,14 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
                 launch_nvfp4_w4a4_gemm(df2_xc, lw.q_fp4, lw.q_fp4_sc, df2_q, nullptr, total_B, q_dim, D, stream);
                 launch_nvfp4_w4a4_gemm(df2_xc, lw.k_fp4, lw.k_fp4_sc, df2_k, nullptr, total_B, kv_dim, D, stream);
                 launch_nvfp4_w4a4_gemm(df2_xc, lw.v_fp4, lw.v_fp4_sc, df2_v, nullptr, total_B, kv_dim, D, stream);
+            } else if (df2_mxfp8_ready && total_B >= 16 && lw.q_mxfp8 &&
+                       linear_mxfp8_bf16(df2_xc, lw.q_mxfp8, lw.q_mxfp8_sc, df2_q, total_B, q_dim, D, false)) {
+                if (!linear_mxfp8_bf16(df2_xc, lw.k_mxfp8, lw.k_mxfp8_sc, df2_k, total_B, kv_dim, D, true)) {
+                    linear_bf16(df2_xc, lw.k_proj, df2_k, total_B, kv_dim, D);
+                }
+                if (!linear_mxfp8_bf16(df2_xc, lw.v_mxfp8, lw.v_mxfp8_sc, df2_v, total_B, kv_dim, D, true)) {
+                    linear_bf16(df2_xc, lw.v_proj, df2_v, total_B, kv_dim, D);
+                }
             } else {
                 linear_bf16(df2_xc, lw.q_proj, df2_q, total_B, q_dim, D);
                 linear_bf16(df2_xc, lw.k_proj, df2_k, total_B, kv_dim, D);
@@ -2646,7 +2845,8 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
 
             if (use_nvfp4 && lw.o_fp4) {
                 launch_nvfp4_w4a4_gemm(df2_attn_out, lw.o_fp4, lw.o_fp4_sc, df2_proj_out, nullptr, total_B, D, q_dim, stream);
-            } else {
+            } else if (!(df2_mxfp8_ready && total_B >= 16 && lw.o_mxfp8 &&
+                         linear_mxfp8_bf16(df2_attn_out, lw.o_mxfp8, lw.o_mxfp8_sc, df2_proj_out, total_B, D, q_dim, false))) {
                 linear_bf16(df2_attn_out, lw.o_proj, df2_proj_out, total_B, D, q_dim);
             }
             dflash2_grouped_dyn_conv_batch_kernel<<<dim3((D + 255) / 256, blk, B_seq), 256, 0, stream>>>(
@@ -2662,6 +2862,15 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
                 launch_nvfp4_w4a4_gemm(df2_xc, lw.up_fp4, lw.up_fp4_sc, df2_mlp_u, nullptr, total_B, df2_inter, D, stream);
                 silu_mul_kernel<<<(total_B * df2_inter + 255) / 256, 256, 0, stream>>>(df2_mlp_g, df2_mlp_u, total_B * df2_inter);
                 launch_nvfp4_w4a4_gemm(df2_mlp_g, lw.down_fp4, lw.down_fp4_sc, df2_proj_out, nullptr, total_B, D, df2_inter, stream);
+            } else if (df2_mxfp8_ready && total_B >= 16 && lw.gate_mxfp8 &&
+                       linear_mxfp8_bf16(df2_xc, lw.gate_mxfp8, lw.gate_mxfp8_sc, df2_mlp_g, total_B, df2_inter, D, false)) {
+                if (!linear_mxfp8_bf16(df2_xc, lw.up_mxfp8, lw.up_mxfp8_sc, df2_mlp_u, total_B, df2_inter, D, true)) {
+                    linear_bf16(df2_xc, lw.up_proj, df2_mlp_u, total_B, df2_inter, D);
+                }
+                silu_mul_kernel<<<(total_B * df2_inter + 255) / 256, 256, 0, stream>>>(df2_mlp_g, df2_mlp_u, total_B * df2_inter);
+                if (!linear_mxfp8_bf16(df2_mlp_g, lw.down_mxfp8, lw.down_mxfp8_sc, df2_proj_out, total_B, D, df2_inter, false)) {
+                    linear_bf16(df2_mlp_g, lw.down_proj, df2_proj_out, total_B, D, df2_inter);
+                }
             } else {
                 linear_bf16(df2_xc, lw.gate_proj, df2_mlp_g, total_B, df2_inter, D);
                 linear_bf16(df2_xc, lw.up_proj, df2_mlp_u, total_B, df2_inter, D);

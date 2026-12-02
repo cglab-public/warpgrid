@@ -586,14 +586,18 @@ void launch_sampled_verify_extract(
     SampledRowSummary* out_summaries,
     SampledCand* out_cands,
     int M, int row_base, int vocab_local, int vocab_offset, int vocab_full,
-    float softcap, SampledVerifyExtractArgs args, cudaStream_t stream);
+    float softcap, SampledVerifyExtractArgs args, cudaStream_t stream,
+    const SparseDryEntry* dry_entries = nullptr,
+    const int32_t* dry_offsets = nullptr);
 
 void launch_sampled_verify_extract_bf16(
     const __nv_bfloat16* logits,
     SampledRowSummary* out_summaries,
     SampledCand* out_cands,
     int M, int row_base, int vocab_local, int vocab_offset, int vocab_full,
-    float softcap, SampledVerifyExtractArgs args, cudaStream_t stream);
+    float softcap, SampledVerifyExtractArgs args, cudaStream_t stream,
+    const SparseDryEntry* dry_entries = nullptr,
+    const int32_t* dry_offsets = nullptr);
 
 void launch_bf16x_lm_head(
     const __nv_bfloat16* x,

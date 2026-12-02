@@ -844,6 +844,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     d_out_val = (float*)alloc_gpu((size_t)max_logit_rows * sizeof(float));
     d_sampled_summaries = (SampledRowSummary*)alloc_gpu((size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary));
     d_sampled_cands = (SampledCand*)alloc_gpu((size_t)kSampledVerifyMaxRows * kSampledVerifyMaxCand * sizeof(SampledCand));
+    d_dry_entries = (SparseDryEntry*)alloc_gpu((size_t)kMaxGpuDryTotal * sizeof(SparseDryEntry));
+    d_dry_offsets = (int32_t*)alloc_gpu((size_t)(kSampledVerifyMaxRows + 1) * sizeof(int32_t));
     CHECK_CUDA(cudaHostAlloc(&h_sampled_sums_pin, (size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary), cudaHostAllocDefault));
     CHECK_CUDA(cudaHostAlloc(&h_sampled_cands_pin, (size_t)kSampledVerifyMaxRows * kSampledVerifyMaxCand * sizeof(SampledCand), cudaHostAllocDefault));
     d_gpu_bv_results = (SpecVerifyResult*)alloc_gpu((size_t)kMaxDFlash2Slots * sizeof(SpecVerifyResult));
@@ -1567,7 +1569,7 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
                 const __nv_bfloat16* nws_b[3] = {nw_q, nw_k, nw_v};
                 if (lw.w_qrgs_mxfp8 != nullptr && (D & 31) == 0) {
                     for (int s = 0; s < 3; ++s) {
-                        __nv_bfloat16* bf16_dst = (s > 0 && !lw.is_local) ? (d_attn_in + (int64_t)s * T * D) : nullptr;
+                        __nv_bfloat16* bf16_dst = d_attn_in + (int64_t)s * T * D;
                         launch_ctrl_pair_rms_down_tc_bf16(dests_b[s], d_messages_bf16 + (int64_t)s * T * D, lw.ctrl_down[s], d_ctrl_h, T, D, cfg.loop_gate_rank, 1e-6f, stream);
                         launch_ctrl_up_blend_rmsnorm_tc_bf16(d_ctrl_h, lw.ctrl_gain[s], lw.ctrl_forget[s], dests_b[s], d_messages_bf16 + (int64_t)s * T * D, nws_b[s], bf16_dst, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream, d_dense_x_fp8, d_dense_x_sc);
                         if (s == 0) {
@@ -2946,8 +2948,43 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled_impl(
     float min_p,
     const DryRepetitionTracker* dry_tracker)
 {
-    const bool force_cpu = (min_p > 0.0f) ||
-        (dry_tracker != nullptr && dry_tracker->may_penalize_block(h_tokens + 1, T - 1));
+    int32_t h_dry_offsets[kSampledVerifyMaxRows + 1] = {};
+    std::vector<SparseDryEntry> h_dry_entries;
+    const bool dry_packed = (tp_rank == 0)
+        ? pack_sparse_dry_block(dry_tracker, h_tokens + 1, T - 1, 0, h_dry_offsets, h_dry_entries)
+        : true;
+    if (tp_size > 1) {
+        int32_t dry_cnt = (tp_rank == 0) ? (int32_t)h_dry_entries.size() : 0;
+        if (tp_rank == 0) {
+            tp_comm.ctrl.broadcast_bytes(&dry_cnt, sizeof(dry_cnt));
+            if (dry_cnt > 0) {
+                tp_comm.ctrl.broadcast_bytes(h_dry_offsets, (size_t)(T + 1) * sizeof(int32_t));
+                tp_comm.ctrl.broadcast_bytes(h_dry_entries.data(), (size_t)dry_cnt * sizeof(SparseDryEntry));
+            }
+        } else {
+            tp_comm.ctrl.recv_bytes(&dry_cnt, sizeof(dry_cnt));
+            if (dry_cnt > 0) {
+                h_dry_entries.resize((size_t)dry_cnt);
+                tp_comm.ctrl.recv_bytes(h_dry_offsets, (size_t)(T + 1) * sizeof(int32_t));
+                tp_comm.ctrl.recv_bytes(h_dry_entries.data(), (size_t)dry_cnt * sizeof(SparseDryEntry));
+            }
+        }
+    }
+    const bool force_cpu = (min_p > 0.0f) || !dry_packed;
+    const SparseDryEntry* dry_ent_ptr = nullptr;
+    const int32_t* dry_off_ptr = nullptr;
+    if (!h_dry_entries.empty()) {
+        CHECK_CUDA(cudaMemcpyAsync(
+            d_dry_entries, h_dry_entries.data(),
+            h_dry_entries.size() * sizeof(SparseDryEntry),
+            cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(
+            d_dry_offsets, h_dry_offsets,
+            (size_t)(T + 1) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, stream));
+        dry_ent_ptr = d_dry_entries;
+        dry_off_ptr = d_dry_offsets;
+    }
     if (use_cuda_graph && !profile_stages && T >= 2 && T <= 8 && tp_comm.can_capture_graph(T, cfg.hidden_size)) {
         CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         CHECK_CUDA(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -2973,7 +3010,7 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled_impl(
     launch_sampled_verify_extract(
         d_logits, d_sampled_summaries, d_sampled_cands,
         T, 0, vocab_local, vocab_start, cfg.unpadded_vocab_size,
-        cfg.final_logit_softcapping, args, stream);
+        cfg.final_logit_softcapping, args, stream, dry_ent_ptr, dry_off_ptr);
 
     if (!force_cpu && tp_size == 1 && draft_dists != nullptr && rng != nullptr &&
         dspark.loaded && dspark.df2_mode && dspark.d_df2_q_out != nullptr &&
@@ -3146,7 +3183,7 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
                 static const bool disable_batch_dense_fp4 = (getenv("WARPGRID_BATCH_DENSE_NO_FP4") != nullptr && atoi(getenv("WARPGRID_BATCH_DENSE_NO_FP4")) != 0);
                 if (!(!disable_batch_dense_fp4 && T >= 32 && lw.w_qrgs_fp4 != nullptr) && lw.w_qrgs_mxfp8 != nullptr && (D & 31) == 0) {
                     for (int s = 0; s < 3; ++s) {
-                        __nv_bfloat16* bf16_dst = (s > 0 && !lw.is_local) ? (d_attn_in + (int64_t)s * T * D) : nullptr;
+                        __nv_bfloat16* bf16_dst = d_attn_in + (int64_t)s * T * D;
                         launch_ctrl_pair_rms_down_tc_bf16(dests_b[s], d_messages_bf16 + (int64_t)s * T * D, lw.ctrl_down[s], d_ctrl_h, T, D, cfg.loop_gate_rank, 1e-6f, stream);
                         launch_ctrl_up_blend_rmsnorm_tc_bf16(d_ctrl_h, lw.ctrl_gain[s], lw.ctrl_forget[s], dests_b[s], d_messages_bf16 + (int64_t)s * T * D, nws_b[s], bf16_dst, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream, d_dense_x_fp8, d_dense_x_sc);
                         if (s == 0) {
@@ -3414,7 +3451,11 @@ void Inkling2Model::forward_batch_verify_greedy(
     CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    if (use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 && T <= kSampledVerifyMaxRows && tp_comm.can_capture_graph(T, cfg.hidden_size)) {
+    const bool hot_batch = (B == 1 || B == 2 || B == 4 || B == 8 || B == 16 || B == 24 || B == max_slots);
+    const bool allow_graph = use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 &&
+        T <= kSampledVerifyMaxRows && tp_comm.can_capture_graph(T, cfg.hidden_size) &&
+        (batch_verify_graph_execs[B][L] != nullptr || hot_batch || ++batch_verify_hits[B][L] >= 2);
+    if (allow_graph) {
         if (!batch_verify_graph_execs[B][L]) {
             CHECK_CUDA(cudaStreamSynchronize(stream));
             CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
@@ -3470,7 +3511,11 @@ void Inkling2Model::forward_batch_verify_logits(
     CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    if (use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 && T <= kSampledVerifyMaxRows && tp_comm.can_capture_graph(T, cfg.hidden_size)) {
+    const bool hot_batch = (B == 1 || B == 2 || B == 4 || B == 8 || B == 16 || B == 24 || B == max_slots);
+    const bool allow_graph = use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 &&
+        T <= kSampledVerifyMaxRows && tp_comm.can_capture_graph(T, cfg.hidden_size) &&
+        (batch_verify_graph_execs[B][L] != nullptr || hot_batch || ++batch_verify_hits[B][L] >= 2);
+    if (allow_graph) {
         if (!batch_verify_graph_execs[B][L]) {
             CHECK_CUDA(cudaStreamSynchronize(stream));
             CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
@@ -3526,7 +3571,11 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    if (use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 && T <= kSampledVerifyMaxRows && tp_comm.can_capture_graph(T, cfg.hidden_size)) {
+    const bool hot_batch = (B == 1 || B == 2 || B == 4 || B == 8 || B == 16 || B == 24 || B == max_slots);
+    const bool allow_graph = use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 &&
+        T <= kSampledVerifyMaxRows && tp_comm.can_capture_graph(T, cfg.hidden_size) &&
+        (batch_verify_graph_execs[B][L] != nullptr || hot_batch || ++batch_verify_hits[B][L] >= 2);
+    if (allow_graph) {
         if (!batch_verify_graph_execs[B][L]) {
             CHECK_CUDA(cudaStreamSynchronize(stream));
             CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
@@ -3544,29 +3593,71 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     const int D = cfg.hidden_size;
     bool seq_force_cpu[kMaxDFlash2Slots] = {};
     bool any_force_cpu = false;
-    for (int b = 0; b < B && b < kMaxDFlash2Slots; ++b) {
-        float mp = min_ps ? min_ps[b] : 0.0f;
-        const DryRepetitionTracker* dt = dry_trackers ? dry_trackers[b] : nullptr;
-        seq_force_cpu[b] = (mp > 0.0f) || (dt != nullptr && dt->may_penalize_block(h_tokens + b * L + 1, L - 1));
-        if (seq_force_cpu[b]) any_force_cpu = true;
+    int32_t h_dry_offsets[kSampledVerifyMaxRows + 1] = {};
+    std::vector<SparseDryEntry> h_dry_entries;
+    if (tp_rank == 0) {
+        for (int b = 0; b < B && b < kMaxDFlash2Slots; ++b) {
+            float mp = min_ps ? min_ps[b] : 0.0f;
+            const DryRepetitionTracker* dt = dry_trackers ? dry_trackers[b] : nullptr;
+            bool dry_ok = pack_sparse_dry_block(
+                dt, h_tokens + b * L + 1, L - 1, b * L, h_dry_offsets, h_dry_entries);
+            seq_force_cpu[b] = (mp > 0.0f) || !dry_ok;
+            if (seq_force_cpu[b]) any_force_cpu = true;
+        }
+    }
+    if (tp_size > 1) {
+        int32_t dry_cnt = (tp_rank == 0) ? (int32_t)h_dry_entries.size() : 0;
+        if (tp_rank == 0) {
+            tp_comm.ctrl.broadcast_bytes(&dry_cnt, sizeof(dry_cnt));
+            if (dry_cnt > 0) {
+                tp_comm.ctrl.broadcast_bytes(h_dry_offsets, (size_t)(T + 1) * sizeof(int32_t));
+                tp_comm.ctrl.broadcast_bytes(h_dry_entries.data(), (size_t)dry_cnt * sizeof(SparseDryEntry));
+            }
+        } else {
+            tp_comm.ctrl.recv_bytes(&dry_cnt, sizeof(dry_cnt));
+            if (dry_cnt > 0) {
+                h_dry_entries.resize((size_t)dry_cnt);
+                tp_comm.ctrl.recv_bytes(h_dry_offsets, (size_t)(T + 1) * sizeof(int32_t));
+                tp_comm.ctrl.recv_bytes(h_dry_entries.data(), (size_t)dry_cnt * sizeof(SparseDryEntry));
+            }
+        }
+    }
+    const SparseDryEntry* dry_ent_ptr = nullptr;
+    const int32_t* dry_off_ptr = nullptr;
+    if (!h_dry_entries.empty()) {
+        CHECK_CUDA(cudaMemcpyAsync(
+            d_dry_entries, h_dry_entries.data(),
+            h_dry_entries.size() * sizeof(SparseDryEntry),
+            cudaMemcpyHostToDevice, stream));
+        CHECK_CUDA(cudaMemcpyAsync(
+            d_dry_offsets, h_dry_offsets,
+            (size_t)(T + 1) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, stream));
+        dry_ent_ptr = d_dry_entries;
+        dry_off_ptr = d_dry_offsets;
     }
     const bool use_full_head =
         (unembed_fp4 != nullptr && T <= kSampledVerifyMaxRows) ||
         (unembed_bf16x != nullptr && T >= 9 && T <= kSampledVerifyMaxRows) ||
         (T >= 16 && T <= kSampledVerifyMaxRows);
-    const bool use_bf16_logits = use_full_head && unembed_fp4 != nullptr && tp_size == 1 && !any_force_cpu && T >= 32;
+    const bool use_bf16_logits = use_full_head && tp_size == 1 && !any_force_cpu &&
+        ((unembed_fp4 != nullptr && T >= 32) || (unembed_fp4 == nullptr && T > 64));
     if (use_full_head) {
         if (use_bf16_logits) {
             __nv_bfloat16* d_logits_bf16 = reinterpret_cast<__nv_bfloat16*>(d_logits);
-            launch_nvfp4_w4a4_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, d_logits_bf16, nullptr, T, vocab_local, D, stream);
+            if (unembed_fp4 != nullptr) {
+                launch_nvfp4_w4a4_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, d_logits_bf16, nullptr, T, vocab_local, D, stream);
+            } else {
+                linear_bf16(d_mlp_in, unembed_w_local, d_logits_bf16, T, vocab_local, D);
+            }
             launch_sampled_verify_extract_bf16(
                 d_logits_bf16, d_sampled_summaries, d_sampled_cands,
                 T, 0, vocab_local, vocab_start, cfg.unpadded_vocab_size,
-                cfg.final_logit_softcapping, args, stream);
+                cfg.final_logit_softcapping, args, stream, dry_ent_ptr, dry_off_ptr);
         } else {
             if (unembed_fp4) {
                 launch_nvfp4_w4a4_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, T, vocab_local, D, stream);
-            } else if (unembed_bf16x) {
+            } else if (unembed_bf16x && T <= 64) {
                 launch_bf16x_lm_head(d_mlp_in, unembed_bf16x, d_logits, T, vocab_local, D, 0.0f, stream);
             } else {
                 linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
@@ -3574,7 +3665,7 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
             launch_sampled_verify_extract(
                 d_logits, d_sampled_summaries, d_sampled_cands,
                 T, 0, vocab_local, vocab_start, cfg.unpadded_vocab_size,
-                cfg.final_logit_softcapping, args, stream);
+                cfg.final_logit_softcapping, args, stream, dry_ent_ptr, dry_off_ptr);
         }
     } else {
         for (int off = 0; off < T; off += 8) {
@@ -3584,7 +3675,7 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
             launch_sampled_verify_extract(
                 d_logits, d_sampled_summaries, d_sampled_cands,
                 chunk, off, vocab_local, vocab_start, cfg.unpadded_vocab_size,
-                cfg.final_logit_softcapping, args, stream);
+                cfg.final_logit_softcapping, args, stream, dry_ent_ptr, dry_off_ptr);
         }
     }
 

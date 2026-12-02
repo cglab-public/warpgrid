@@ -349,6 +349,62 @@ struct SampledCand {
     int32_t id;
 };
 
+constexpr int kMaxGpuDryPerRow = 64;
+constexpr int kMaxGpuDryTotal = kSampledVerifyMaxRows * 16;
+
+struct SparseDryEntry {
+    int32_t token_id;
+    float penalty;
+};
+
+inline bool pack_sparse_dry_block(
+    const DryRepetitionTracker* dry_tracker,
+    const int32_t* drafts,
+    int num_draft,
+    int row_offset,
+    int32_t* row_offsets,
+    std::vector<SparseDryEntry>& entries,
+    int max_per_row = kMaxGpuDryPerRow,
+    int max_total = kMaxGpuDryTotal) {
+    const size_t start_sz = entries.size();
+    const int rows = std::max(0, num_draft) + 1;
+    if (!row_offsets || row_offset < 0 || row_offset + rows > kSampledVerifyMaxRows) return false;
+    if (dry_tracker == nullptr || !dry_tracker->enabled()) {
+        for (int i = 0; i < rows; ++i) {
+            row_offsets[row_offset + i] = static_cast<int32_t>(start_sz);
+        }
+        row_offsets[row_offset + rows] = static_cast<int32_t>(start_sz);
+        return true;
+    }
+    const int arm_at = dry_tracker->first_armed_prefix(drafts, std::max(0, num_draft));
+    if (arm_at < 0) {
+        for (int i = 0; i < rows; ++i) {
+            row_offsets[row_offset + i] = static_cast<int32_t>(start_sz);
+        }
+        row_offsets[row_offset + rows] = static_cast<int32_t>(start_sz);
+        return true;
+    }
+    std::vector<std::pair<int32_t, float>> tmp;
+    for (int i = 0; i < rows; ++i) {
+        row_offsets[row_offset + i] = static_cast<int32_t>(entries.size());
+        if (i < arm_at) continue;
+        dry_tracker->compute_penalties(drafts, i, tmp, true);
+        if (static_cast<int>(tmp.size()) > max_per_row ||
+            static_cast<int>(entries.size() + tmp.size()) > max_total) {
+            entries.resize(start_sz);
+            for (int j = 0; j <= rows; ++j) {
+                row_offsets[row_offset + j] = static_cast<int32_t>(start_sz);
+            }
+            return false;
+        }
+        for (const auto& kv : tmp) {
+            entries.push_back({kv.first, kv.second});
+        }
+    }
+    row_offsets[row_offset + rows] = static_cast<int32_t>(entries.size());
+    return true;
+}
+
 struct SampledVerifyExtractArgs {
     float inv_temps[kSampledVerifyMaxRows];
     float top_ps[kSampledVerifyMaxRows];
