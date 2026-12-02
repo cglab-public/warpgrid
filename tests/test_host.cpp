@@ -2272,6 +2272,28 @@ static void test_dry_speculative_verify_and_prefix_lookahead() {
         logits.data(), 2, V, drafts, 0.0f, 1.0f, rng_bv, 0.0f, &qd, nullptr, 0, 0.0f, &tr);
     EXPECT_EQ(sr_bv.accepted, 1);
     EXPECT_EQ(sr_bv.next_token, 7);
+
+    ink::DryRepetitionTracker unarmed_tr;
+    unarmed_tr.multiplier = 5.0f;
+    unarmed_tr.base = 2.0f;
+    unarmed_tr.allowed_length = 3;
+    unarmed_tr.penalty_last_n = 1024;
+    for (int32_t t : {1, 2, 3, 4, 1, 2}) unarmed_tr.on_token(t);
+    EXPECT_TRUE(!unarmed_tr.is_armed());
+    EXPECT_EQ(unarmed_tr.first_armed_prefix(drafts, 2), 1);
+    EXPECT_TRUE(unarmed_tr.may_penalize_block(drafts, 2));
+
+    std::vector<float> mid_logits(3 * V, 0.0f);
+    mid_logits[0 * V + 3] = 4.0f;
+    mid_logits[0 * V + 6] = 3.0f;
+    mid_logits[1 * V + 4] = 4.0f;
+    mid_logits[1 * V + 7] = 3.0f;
+    mid_logits[2 * V + 5] = 4.0f;
+    std::mt19937 rng_mid(101);
+    auto sr_mid = ink::speculative_verify_sequence(
+        mid_logits.data(), 2, V, drafts, 0.0f, 1.0f, rng_mid, 0.0f, nullptr, nullptr, 0, 0.0f, &unarmed_tr);
+    EXPECT_EQ(sr_mid.accepted, 1);
+    EXPECT_EQ(sr_mid.next_token, 7);
 }
 
 static void test_min_p_filtering_and_baseline_bit_exactness() {

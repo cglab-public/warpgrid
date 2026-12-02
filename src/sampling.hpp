@@ -129,13 +129,53 @@ public:
         }
     }
 
+    int first_armed_prefix(const int32_t* extra_prefix, int extra_len) const {
+        if (!enabled()) return -1;
+        if (armed_) return 0;
+        if (!extra_prefix || extra_len <= 0) return -1;
+        const size_t cap = static_cast<size_t>(penalty_last_n);
+        const size_t min_len = static_cast<size_t>(allowed_length);
+        int run = non_breaker_run_;
+        for (int i = 0; i < extra_len; ++i) {
+            int32_t tok = extra_prefix[i];
+            if (is_breaker(tok)) {
+                run = 0;
+                continue;
+            }
+            ++run;
+            const size_t total = count_ + static_cast<size_t>(i + 1);
+            const size_t n = std::min(total, cap);
+            const size_t base_drop = total - n;
+            if (run < allowed_length || n <= min_len) continue;
+            for (size_t end_idx = n - 2; end_idx + 1 >= min_len; --end_idx) {
+                if (seq_at(end_idx, base_drop, extra_prefix, i + 1) == tok) {
+                    bool match = true;
+                    for (size_t k = 1; k < min_len; ++k) {
+                        if (seq_at(end_idx - k, base_drop, extra_prefix, i + 1) !=
+                            seq_at(n - 1 - k, base_drop, extra_prefix, i + 1)) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (match) return i + 1;
+                }
+                if (end_idx == 0) break;
+            }
+        }
+        return -1;
+    }
+
     void compute_penalties(
         const int32_t* extra_prefix,
         int extra_len,
-        std::vector<std::pair<int32_t, float>>& out) const {
+        std::vector<std::pair<int32_t, float>>& out,
+        bool force_armed = false) const {
         out.clear();
-        if (!is_armed()) return;
+        if (!enabled()) return;
         if (!extra_prefix || extra_len < 0) extra_len = 0;
+        if (!armed_ && !force_armed) {
+            if (first_armed_prefix(extra_prefix, extra_len) < 0) return;
+        }
         const size_t total = count_ + static_cast<size_t>(extra_len);
         const size_t cap = static_cast<size_t>(penalty_last_n);
         const size_t n = std::min(total, cap);
@@ -201,11 +241,13 @@ public:
     }
 
     bool may_penalize_block(const int32_t* drafts, int num_draft) const {
-        if (!is_armed()) return false;
+        if (!enabled()) return false;
         if (num_draft < 0) num_draft = 0;
+        int arm_at = first_armed_prefix(drafts, num_draft);
+        if (arm_at < 0) return false;
         std::vector<std::pair<int32_t, float>> tmp;
-        for (int i = 0; i <= num_draft; ++i) {
-            compute_penalties(drafts, i, tmp);
+        for (int i = arm_at; i <= num_draft; ++i) {
+            compute_penalties(drafts, i, tmp, true);
             if (!tmp.empty()) return true;
         }
         return false;
@@ -910,7 +952,8 @@ inline SpecVerifyResult speculative_verify_sequence(
     SpecVerifyResult res;
     ThinkingBudgetTracker local_think = think_tracker ? *think_tracker : ThinkingBudgetTracker{};
     const bool use_think_bias = (local_think.budget > 0 && local_think.end_message_id >= 0);
-    const bool use_dry = (dry_tracker != nullptr && dry_tracker->is_armed());
+    const int dry_arm_at = (dry_tracker != nullptr) ? dry_tracker->first_armed_prefix(drafts, num_draft) : -1;
+    const bool use_dry = (dry_arm_at >= 0);
 
     if (temp <= 0.0f && !use_think_bias && !use_dry) {
         for (int i = 0; i < num_draft; ++i) {
@@ -933,8 +976,8 @@ inline SpecVerifyResult speculative_verify_sequence(
             float bval = use_think_bias ? local_think.end_message_bias() : 0.0f;
             int32_t btok = (bval > 0.0f) ? local_think.end_message_id : -1;
             const std::vector<std::pair<int32_t, float>>* dp = nullptr;
-            if (use_dry) {
-                dry_tracker->compute_penalties(drafts, i, dry_pens);
+            if (use_dry && i >= dry_arm_at) {
+                dry_tracker->compute_penalties(drafts, i, dry_pens, true);
                 if (!dry_pens.empty()) dp = &dry_pens;
             }
             target_dists[(size_t)i] = build_filtered_distribution(
@@ -949,8 +992,8 @@ inline SpecVerifyResult speculative_verify_sequence(
         float bval = use_think_bias ? local_think.end_message_bias() : 0.0f;
         int32_t btok = (bval > 0.0f) ? local_think.end_message_id : -1;
         const std::vector<std::pair<int32_t, float>>* dp = nullptr;
-        if (use_dry) {
-            dry_tracker->compute_penalties(drafts, i, dry_pens);
+        if (use_dry && i >= dry_arm_at) {
+            dry_tracker->compute_penalties(drafts, i, dry_pens, true);
             if (!dry_pens.empty()) dp = &dry_pens;
         }
         auto p_i = build_filtered_distribution(
@@ -968,8 +1011,8 @@ inline SpecVerifyResult speculative_verify_sequence(
     float bval_k = use_think_bias ? local_think.end_message_bias() : 0.0f;
     int32_t btok_k = (bval_k > 0.0f) ? local_think.end_message_id : -1;
     const std::vector<std::pair<int32_t, float>>* dp_k = nullptr;
-    if (use_dry) {
-        dry_tracker->compute_penalties(drafts, num_draft, dry_pens);
+    if (use_dry && num_draft >= dry_arm_at) {
+        dry_tracker->compute_penalties(drafts, num_draft, dry_pens, true);
         if (!dry_pens.empty()) dp_k = &dry_pens;
     }
     auto p_k = build_filtered_distribution(

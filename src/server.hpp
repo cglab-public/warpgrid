@@ -755,6 +755,9 @@ class OpenAIServer {
                 }
                 verify_in[0] = r->last_tok;
                 for (int j = 0; j < verify_k; ++j) verify_in[j + 1] = drafts[j];
+                if (!need_logits_verify && r->dry_tracker.may_penalize_block(drafts, verify_k)) {
+                    need_logits_verify = true;
+                }
                 int acc = 0;
                 int32_t next_tok = 0;
                 if (!need_logits_verify) {
@@ -951,6 +954,14 @@ class OpenAIServer {
                         }
                     }
                     SpecVerifyResult batch_sr[kMaxDFlash2Slots];
+                    if (!any_stochastic) {
+                        for (int b = 0; b < B; ++b) {
+                            if (active[b]->dry_tracker.may_penalize_block(drafts[b], batch_k)) {
+                                any_stochastic = true;
+                                break;
+                            }
+                        }
+                    }
                     if (!any_stochastic) {
                         model_.forward_batch_verify_greedy(verify_in, h_slots, h_pos, B, L, verify_out);
                     } else {
