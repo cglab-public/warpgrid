@@ -644,7 +644,8 @@ struct Inkling2Model::Impl {
             }
             mark_end(prof_attn_res_ctrl_ms);
 
-            bool fuse_qrgs_prep_rel = (rocm_is_wave64() && T <= 8 && cfg.head_dim == 128 && cfg.d_rel == 32 && cfg.rel_extent == 32);
+            bool fuse_qrgs_prep_rel = (rocm_is_wave64() && T <= 8 && cfg.head_dim == 128 && cfg.d_rel <= 64);
+            bool fuse_local_kv = (fuse_qrgs_prep_rel && lw.is_local && k_in == v_in);
             mark_start();
             linear_dense(q_in, lw.w_qrgs, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, d_qrgs, T, qrgs_dim, D);
             if (!fuse_qrgs_prep_rel) {
@@ -652,7 +653,9 @@ struct Inkling2Model::Impl {
             }
             if (k_in == v_in) {
                 linear_dense(k_in, lw.w_kv, lw.w_kv_fp4, lw.w_kv_fp4_sc, d_kv_out, T, 2 * kv_dim, D);
-                launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
+                if (!fuse_local_kv) {
+                    launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
+                }
             } else {
                 linear_dense(k_in, lw.wk, lw.wk_fp4, lw.wk_fp4_sc, d_K, T, kv_dim, D);
                 linear_dense(v_in, lw.wv, lw.wv_fp4, lw.wv_fp4_sc, d_V, T, kv_dim, D);
@@ -680,55 +683,73 @@ struct Inkling2Model::Impl {
             __hip_bfloat16* attn_snap = save_conv_snaps ? (vc.attn_conv_snap + (int64_t)slot_id * 8 * 3 * D) : nullptr;
             __hip_bfloat16* mlp_snap = save_conv_snaps ? (vc.mlp_conv_snap + (int64_t)slot_id * 8 * 3 * D) : nullptr;
 
-            if (lw.is_local) {
-                launch_sconv_static_kv(d_K, lw.k_sconv_w, slot_k_cs, d_K_conv,
-                                       d_V, lw.v_sconv_w, slot_v_cs, d_V_conv,
-                                       T, kv_dim, stream, k_snap, v_snap);
-            } else {
-                int dyn_dim = cfg.num_key_value_heads * 4;
-                linear_bf16(k_in, lw.k_sconv_proj, d_dyn_w, T, dyn_dim, D);
-                launch_sconv_dynamic(d_K, lw.k_sconv_w, d_dyn_w, slot_k_cs, d_K_conv,
-                                     T, cfg.num_key_value_heads, cfg.head_dim, stream, k_snap);
-                linear_bf16(v_in, lw.v_sconv_proj, d_dyn_w, T, dyn_dim, D);
-                launch_sconv_dynamic(d_V, lw.v_sconv_w, d_dyn_w, slot_v_cs, d_V_conv,
-                                     T, cfg.num_key_value_heads, cfg.head_dim, stream, v_snap);
-            }
-
-            if (fuse_qrgs_prep_rel) {
+            if (fuse_local_kv) {
                 launch_qrgs_prep_rel_fused(
                     d_qrgs, lw.q_clip_scale, lw.rel_clip_scale, lw.rel_proj,
                     d_Q, d_gate, d_sinks, d_rel_logits,
                     start_pos, d_pos_override, T, lw.is_local,
-                    cfg.num_attention_heads, cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                    cfg.num_attention_heads, cfg.d_rel, cfg.rel_extent,
+                    cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
                     cfg.log_scaling_n_floor, cfg.log_scaling_alpha, stream);
-                launch_attn_prep_kv_only(
-                    d_K_conv, d_V_conv, slot_k_cache, slot_v_cache,
-                    start_pos, d_pos_override, T, vc.cap, lw.is_local,
+                launch_kv_sconv_prep_fused(
+                    d_kv_out, lw.k_sconv_w, slot_k_cs, lw.v_sconv_w, slot_v_cs,
+                    slot_k_cache, slot_v_cache,
+                    start_pos, d_pos_override, T, vc.cap,
                     cfg.num_key_value_heads, cfg.head_dim,
                     cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream,
-                    slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt);
+                    k_snap, v_snap, slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc);
             } else {
-                launch_attn_prep(
-                    d_Q, d_K_conv, d_V_conv, d_R,
-                    lw.q_clip_scale, lw.rel_clip_scale,
-                    slot_k_cache, slot_v_cache,
-                    start_pos, d_pos_override, T, vc.cap, lw.is_local,
-                    cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
-                    cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
-                    cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
-                    slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt);
+                if (lw.is_local) {
+                    launch_sconv_static_kv(d_K, lw.k_sconv_w, slot_k_cs, d_K_conv,
+                                           d_V, lw.v_sconv_w, slot_v_cs, d_V_conv,
+                                           T, kv_dim, stream, k_snap, v_snap);
+                } else {
+                    int dyn_dim = cfg.num_key_value_heads * 4;
+                    linear_bf16(k_in, lw.k_sconv_proj, d_dyn_w, T, dyn_dim, D);
+                    launch_sconv_dynamic(d_K, lw.k_sconv_w, d_dyn_w, slot_k_cs, d_K_conv,
+                                         T, cfg.num_key_value_heads, cfg.head_dim, stream, k_snap);
+                    linear_bf16(v_in, lw.v_sconv_proj, d_dyn_w, T, dyn_dim, D);
+                    launch_sconv_dynamic(d_V, lw.v_sconv_w, d_dyn_w, slot_v_cs, d_V_conv,
+                                         T, cfg.num_key_value_heads, cfg.head_dim, stream, v_snap);
+                }
 
-                {
-                    float alpha = 1.0f, beta = 0.0f;
-                    CHECK_HIPBLAS(hipblasGemmEx(
-                        hipblas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                        cfg.rel_extent, T * cfg.num_attention_heads, cfg.d_rel,
-                        &alpha,
-                        lw.rel_proj, HIP_R_16BF, cfg.rel_extent,
-                        d_R, HIP_R_16BF, cfg.d_rel,
-                        &beta,
-                        d_rel_logits, HIP_R_16BF, cfg.rel_extent,
-                        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+                if (fuse_qrgs_prep_rel) {
+                    launch_qrgs_prep_rel_fused(
+                        d_qrgs, lw.q_clip_scale, lw.rel_clip_scale, lw.rel_proj,
+                        d_Q, d_gate, d_sinks, d_rel_logits,
+                        start_pos, d_pos_override, T, lw.is_local,
+                        cfg.num_attention_heads, cfg.d_rel, cfg.rel_extent,
+                        cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                        cfg.log_scaling_n_floor, cfg.log_scaling_alpha, stream);
+                    launch_attn_prep_kv_only(
+                        d_K_conv, d_V_conv, slot_k_cache, slot_v_cache,
+                        start_pos, d_pos_override, T, vc.cap, lw.is_local,
+                        cfg.num_key_value_heads, cfg.head_dim,
+                        cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream,
+                        slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt);
+                } else {
+                    launch_attn_prep(
+                        d_Q, d_K_conv, d_V_conv, d_R,
+                        lw.q_clip_scale, lw.rel_clip_scale,
+                        slot_k_cache, slot_v_cache,
+                        start_pos, d_pos_override, T, vc.cap, lw.is_local,
+                        cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
+                        cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                        cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
+                        slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt);
+
+                    {
+                        float alpha = 1.0f, beta = 0.0f;
+                        CHECK_HIPBLAS(hipblasGemmEx(
+                            hipblas, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                            cfg.rel_extent, T * cfg.num_attention_heads, cfg.d_rel,
+                            &alpha,
+                            lw.rel_proj, HIP_R_16BF, cfg.rel_extent,
+                            d_R, HIP_R_16BF, cfg.d_rel,
+                            &beta,
+                            d_rel_logits, HIP_R_16BF, cfg.rel_extent,
+                            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+                    }
                 }
             }
 
@@ -1723,11 +1744,83 @@ void Inkling2Model::forward_ragged_prefill_greedy(
     int B, int, int32_t* h_out_tokens,
     const float*, const float*, const int*, std::mt19937* const*, const float*)
 {
+    int max_logits_rows = std::max(max_slots * 8, 64);
+    int max_grp_toks = std::min(max_batch_tokens, max_logits_rows);
+    int D = cfg.hidden_size;
+    int stack_stride = max_batch_tokens * D;
+    __hip_bfloat16* aux_save = impl_->dspark.loaded ? (impl_->d_stack + (int64_t)4 * stack_stride) : nullptr;
+    int total_T = h_offsets[B];
+    bool multi_group = false;
+
+    std::vector<bool> done(B, false);
     for (int b = 0; b < B; ++b) {
-        int off = h_offsets[b];
-        int len = h_offsets[b + 1] - off;
-        if (len <= 0) continue;
-        h_out_tokens[b] = forward_and_greedy(h_tokens + off, len, h_tok_pos[off], h_slots[b]);
+        if (done[b]) continue;
+        int off0 = h_offsets[b];
+        int len0 = h_offsets[b + 1] - off0;
+        if (len0 <= 0) { done[b] = true; continue; }
+        std::vector<int> grp;
+        grp.push_back(b);
+        done[b] = true;
+        for (int j = b + 1; j < B; ++j) {
+            if (done[j]) continue;
+            int offj = h_offsets[j];
+            int lenj = h_offsets[j + 1] - offj;
+            if (lenj == len0 && ((int)grp.size() + 1) * len0 <= max_grp_toks && ((int)grp.size() + 1) <= max_slots) {
+                grp.push_back(j);
+                done[j] = true;
+            }
+        }
+        int gB = (int)grp.size();
+        if (gB < B) multi_group = true;
+        if (gB == 1) {
+            h_out_tokens[b] = forward_and_greedy(h_tokens + off0, len0, h_tok_pos[off0], h_slots[b]);
+            if (aux_save && multi_group) {
+                for (int tap = 0; tap < 4; ++tap) {
+                    CHECK_HIP(hipMemcpyAsync(
+                        aux_save + (int64_t)tap * stack_stride + (int64_t)off0 * D,
+                        impl_->d_aux_states + (int64_t)tap * stack_stride,
+                        (size_t)len0 * D * sizeof(__hip_bfloat16), hipMemcpyDeviceToDevice, impl_->stream));
+                }
+            }
+        } else {
+            std::vector<int32_t> g_toks((size_t)gB * len0);
+            std::vector<int32_t> g_slots(gB), g_pos(gB), g_out((size_t)gB * len0);
+            for (int k = 0; k < gB; ++k) {
+                int idx = grp[k];
+                int offk = h_offsets[idx];
+                std::memcpy(g_toks.data() + (size_t)k * len0, h_tokens + offk, (size_t)len0 * sizeof(int32_t));
+                g_slots[k] = h_slots[idx];
+                g_pos[k] = h_tok_pos[offk];
+            }
+            impl_->forward_batched(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh,
+                                   g_toks.data(), g_slots.data(), g_pos.data(), gB, len0, false);
+            int T_tot = gB * len0;
+            launch_batched_argmax(impl_->d_logits, impl_->d_out_tokens, T_tot, cfg.unpadded_vocab_size, impl_->stream);
+            if (aux_save && multi_group) {
+                for (int k = 0; k < gB; ++k) {
+                    int offk = h_offsets[grp[k]];
+                    for (int tap = 0; tap < 4; ++tap) {
+                        CHECK_HIP(hipMemcpyAsync(
+                            aux_save + (int64_t)tap * stack_stride + (int64_t)offk * D,
+                            impl_->d_aux_states + (int64_t)tap * stack_stride + (int64_t)k * len0 * D,
+                            (size_t)len0 * D * sizeof(__hip_bfloat16), hipMemcpyDeviceToDevice, impl_->stream));
+                    }
+                }
+            }
+            CHECK_HIP(hipMemcpyAsync(g_out.data(), impl_->d_out_tokens, (size_t)T_tot * sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream));
+            CHECK_HIP(hipStreamSynchronize(impl_->stream));
+            for (int k = 0; k < gB; ++k) {
+                h_out_tokens[grp[k]] = g_out[(size_t)k * len0 + (len0 - 1)];
+            }
+        }
+    }
+    if (aux_save && multi_group && total_T > 0) {
+        for (int tap = 0; tap < 4; ++tap) {
+            CHECK_HIP(hipMemcpyAsync(
+                impl_->d_aux_states + (int64_t)tap * stack_stride,
+                aux_save + (int64_t)tap * stack_stride,
+                (size_t)total_T * D * sizeof(__hip_bfloat16), hipMemcpyDeviceToDevice, impl_->stream));
+        }
     }
 }
 
@@ -1875,7 +1968,24 @@ void Inkling2Model::rollback_conv_states(int accepted_len, int slot_id) {
 }
 
 void Inkling2Model::rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B) {
-    for (int b = 0; b < B; ++b) rollback_conv_states(h_accepted_lens[b], h_slot_ids[b]);
+    if (B <= 0) return;
+    if (B == 1) {
+        rollback_conv_states(h_accepted_lens[0], h_slot_ids[0]);
+        return;
+    }
+    int n = std::min(B, max_slots);
+    CHECK_HIP(hipMemcpyAsync(impl_->d_positions, h_accepted_lens, (size_t)n * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+    CHECK_HIP(hipMemcpyAsync(impl_->d_slot_ids, h_slot_ids, (size_t)n * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
+    int D = cfg.hidden_size;
+    int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    for (auto& vc : impl_->caches) {
+        launch_rollback_conv_states_batch(
+            vc.k_conv_state, vc.k_conv_snap,
+            vc.v_conv_state, vc.v_conv_snap,
+            vc.attn_conv_state, vc.attn_conv_snap,
+            vc.mlp_conv_state, vc.mlp_conv_snap,
+            impl_->d_positions, impl_->d_slot_ids, n, kv_dim, D, impl_->stream);
+    }
 }
 
 void Inkling2Model::commit_dspark_context(int count, int start_pos, int slot_id, int aux_tok_offset) {
@@ -1889,7 +1999,10 @@ void Inkling2Model::commit_dspark_context_batch(
     const int32_t* counts, const int32_t* start_pos,
     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B)
 {
-    for (int b = 0; b < B; ++b) commit_dspark_context(counts[b], start_pos[b], slot_ids[b], aux_tok_offsets[b]);
+    if (!impl_->dspark.loaded || B <= 0) return;
+    int D = cfg.hidden_size;
+    int stack_stride = max_batch_tokens * D;
+    impl_->dspark.store_context_kv_batch(impl_->d_aux_states, stack_stride, counts, start_pos, slot_ids, aux_tok_offsets, B);
 }
 
 int Inkling2Model::max_dspark_slots() const {

@@ -523,7 +523,7 @@ inline int select_vcap_verify_k(
 
 inline int select_batch_verify_k(bool is_dflash2, int batch_size, int max_draft_k, int min_rem, int max_batch_tokens = 2048) {
     if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;
-    int row_cap = is_dflash2 ? 256 : 64;
+    int row_cap = is_dflash2 ? 512 : 64;
     int budget = std::min(max_batch_tokens, row_cap);
     int max_k_by_buf = (budget / batch_size) - 1;
     if (max_k_by_buf <= 0) return 0;
