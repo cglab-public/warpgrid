@@ -4040,6 +4040,17 @@ void test_tp_gpu_rdma_allreduce_and_graph_replay() {
 
     stop.store(true, std::memory_order_relaxed);
     poller.join();
+
+    __atomic_store_n(&h_ctrl->error_flag, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&h_ctrl->done_tag, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+    CHECK_CUDA_TEST(cudaMemcpyAsync(d_gbuf, h_gin.data(), kGraphCnt * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, st));
+    CHECK_CUDA_TEST(cudaGraphLaunch(ge, st));
+    CHECK_CUDA_TEST(cudaMemcpyAsync(h_gout.data(), d_gbuf, kGraphCnt * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, st));
+    CHECK_CUDA_TEST(cudaStreamSynchronize(st));
+    for (size_t i = 0; i < kGraphCnt; ++i) {
+        EXPECT_TRUE(__bfloat162float(h_gout[i]) == __bfloat162float(h_gin[i]));
+    }
+
     CHECK_CUDA_TEST(cudaGraphExecDestroy(ge));
     CHECK_CUDA_TEST(cudaGraphDestroy(g));
     CHECK_CUDA_TEST(cudaFree(d_gbuf));

@@ -14970,6 +14970,15 @@ __global__ void __launch_bounds__(256) rdma_allreduce_bf16_kernel(
     size_t count,
     size_t slot_bytes)
 {
+    __shared__ int rdma_err;
+    if (threadIdx.x == 0) {
+        uint32_t err = 0u;
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(err) : "l"(&ctrl->error_flag) : "memory");
+        rdma_err = (err != 0u) ? 1 : 0;
+    }
+    __syncthreads();
+    if (rdma_err) return;
+
     const uint32_t seq = ctrl->gpu_seq;
     const uint32_t tag = seq + 1u;
     const uint32_t slot = seq & 1u;
@@ -15004,9 +15013,13 @@ __global__ void __launch_bounds__(256) rdma_allreduce_bf16_kernel(
                 __nanosleep(32);
             }
         } while (static_cast<int32_t>(done - tag) < 0 && done != 0xFFFFFFFFu);
+        uint32_t err = 0u;
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(err) : "l"(&ctrl->error_flag) : "memory");
+        rdma_err = (done == 0xFFFFFFFFu || err != 0u) ? 1 : 0;
         __threadfence_system();
     }
     __syncthreads();
+    if (rdma_err) return;
 
     if (vec_ok) {
         const size_t n_vec = count >> 3;

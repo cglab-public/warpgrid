@@ -1959,6 +1959,7 @@ void Inkling2Model::tp_reduce_argmax(int M, int32_t* h_out_tokens) {
     CHECK_CUDA(cudaMemcpyAsync(h_out_tokens, d_out_token, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     CHECK_CUDA(cudaMemcpyAsync(h_vals.data(), d_out_val, (size_t)M * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CHECK_CUDA(cudaStreamSynchronize(stream));
+    tp_comm.check_health();
     struct ArgmaxPair { float val; int32_t id; };
     std::vector<ArgmaxPair> pairs((size_t)M);
     for (int m = 0; m < M; ++m) pairs[(size_t)m] = {h_vals[(size_t)m], h_out_tokens[m]};
@@ -1991,6 +1992,7 @@ void Inkling2Model::tp_gather_logits(int M, const float* d_local_logits, int row
     CHECK_CUDA(cudaMemcpyAsync(local_buf.data(), d_local_logits,
                                local_buf.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CHECK_CUDA(cudaStreamSynchronize(stream));
+    tp_comm.check_health();
     if (tp_rank > 0) {
         tp_comm.ctrl.send_to_master(local_buf.data(), local_buf.size() * sizeof(float));
         return;
@@ -2028,6 +2030,7 @@ void Inkling2Model::tp_collect_sampled_shards(
         local_cands_ptr, d_sampled_cands,
         (size_t)M * kSampledVerifyMaxCand * sizeof(SampledCand), cudaMemcpyDeviceToHost, stream));
     CHECK_CUDA(cudaStreamSynchronize(stream));
+    tp_comm.check_health();
 
     if (tp_size <= 1) {
         all_sums.assign(local_sums_ptr, local_sums_ptr + (size_t)M);
@@ -2116,6 +2119,7 @@ int32_t Inkling2Model::forward_and_greedy(const int32_t* h_tokens, int T, int st
             fprintf(stderr, "[warpgrid] Captured T=1 decode CUDA graph!\n");
         }
         CHECK_CUDA(cudaGraphLaunch(decode_graph_exec, stream));
+        tp_comm.check_health();
         int32_t next_tok = 0;
         tp_reduce_argmax(1, &next_tok);
         return next_tok;
@@ -2417,6 +2421,7 @@ void Inkling2Model::forward_batch_decode_greedy(
             fprintf(stderr, "[warpgrid] Captured B=%d parallel decode CUDA graph!\n", B);
         }
         CHECK_CUDA(cudaGraphLaunch(batch_graph_execs[B], stream));
+        tp_comm.check_health();
     } else {
         forward_batch_decode_internal(B);
     }
@@ -2455,6 +2460,7 @@ void Inkling2Model::forward_batch_decode_logits(
             fprintf(stderr, "[warpgrid] Captured B=%d parallel decode CUDA graph!\n", B);
         }
         CHECK_CUDA(cudaGraphLaunch(batch_graph_execs[B], stream));
+        tp_comm.check_health();
     } else {
         forward_batch_decode_internal(B);
     }
@@ -2825,6 +2831,7 @@ void Inkling2Model::forward_verify_greedy(
             fprintf(stderr, "[warpgrid] Captured T=%d verify CUDA graph!\n", T);
         }
         CHECK_CUDA(cudaGraphLaunch(verify_graph_execs[T], stream));
+        tp_comm.check_health();
         tp_reduce_argmax(T, h_out_tokens);
         return;
     }
@@ -2863,6 +2870,7 @@ void Inkling2Model::forward_verify_logits(
             fprintf(stderr, "[warpgrid] Captured T=%d verify CUDA graph!\n", T);
         }
         CHECK_CUDA(cudaGraphLaunch(verify_graph_execs[T], stream));
+        tp_comm.check_health();
         tp_gather_logits(T, d_logits, 0, h_logits);
         return;
     }
@@ -2895,6 +2903,7 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled_impl(
             fprintf(stderr, "[warpgrid] Captured T=%d verify CUDA graph!\n", T);
         }
         CHECK_CUDA(cudaGraphLaunch(verify_graph_execs[T], stream));
+        tp_comm.check_health();
     } else {
         save_conv_snaps = true;
         forward_internal(h_tokens, T, start_pos);
@@ -3351,6 +3360,7 @@ void Inkling2Model::forward_batch_verify_greedy(
             fprintf(stderr, "[warpgrid] Captured B=%d L=%d (T=%d) batched verify CUDA graph!\n", B, L, T);
         }
         CHECK_CUDA(cudaGraphLaunch(batch_verify_graph_execs[B][L], stream));
+        tp_comm.check_health();
     } else {
         forward_batch_verify_internal(B, L);
     }
@@ -3406,6 +3416,7 @@ void Inkling2Model::forward_batch_verify_logits(
             fprintf(stderr, "[warpgrid] Captured B=%d L=%d (T=%d) batched verify CUDA graph!\n", B, L, T);
         }
         CHECK_CUDA(cudaGraphLaunch(batch_verify_graph_execs[B][L], stream));
+        tp_comm.check_health();
     } else {
         forward_batch_verify_internal(B, L);
     }
@@ -3459,6 +3470,7 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
             fprintf(stderr, "[warpgrid] Captured B=%d L=%d (T=%d) batched verify CUDA graph!\n", B, L, T);
         }
         CHECK_CUDA(cudaGraphLaunch(batch_verify_graph_execs[B][L], stream));
+        tp_comm.check_health();
     } else {
         forward_batch_verify_internal(B, L);
     }

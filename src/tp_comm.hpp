@@ -502,6 +502,13 @@ public:
     bool gpu_driven() const { return ready_ && gpu_driven_; }
     static constexpr size_t max_bytes() { return kSlotBytes; }
 
+    void check_health() const {
+        if (gpu_driven_ && ctrl_host_ &&
+            __atomic_load_n(&ctrl_host_->error_flag, __ATOMIC_ACQUIRE) != 0u) {
+            throw std::runtime_error("Direct RDMA poller error");
+        }
+    }
+
     void shutdown() {
         ready_ = false;
         gpu_driven_ = false;
@@ -949,6 +956,12 @@ public:
         return tp_can_capture_graph(tp_size, rdma_.gpu_driven(), tokens, hidden_size, TpRdmaDirect::max_bytes());
 #else
         return tp_can_capture_graph(tp_size, false, tokens, hidden_size, 0);
+#endif
+    }
+
+    void check_health() const {
+#ifdef WARPGRID_HAS_IBVERBS
+        rdma_.check_health();
 #endif
     }
 
