@@ -212,6 +212,7 @@ struct Inkling2Model::Impl {
     int32_t* h_moe_tile_len_pin = nullptr;
 
     __hip_bfloat16* d_aux_states = nullptr;
+    __hip_bfloat16* d_ragged_aux_save = nullptr;
     float* d_logits = nullptr;
     SampledRowSummary* d_sampled_summaries = nullptr;
     SampledCand* d_sampled_cands = nullptr;
@@ -1507,6 +1508,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
 
     if (!dflash2_dir.empty()) {
         int df2_slots = std::min(max_slots, kMaxDFlash2Slots);
+        impl_->d_ragged_aux_save = (__hip_bfloat16*)impl_->alloc_gpu((size_t)4 * max_T * D * sizeof(__hip_bfloat16));
         impl_->dspark.load_dflash2(
             dflash2_dir, impl_->embed_w, impl_->embed_norm_w, impl_->unembed_w,
             impl_->hipblas, impl_->stream, max_T, draft_vocab_file, df2_slots);
@@ -1742,15 +1744,17 @@ void Inkling2Model::forward_ragged_prefill_greedy(
     const int32_t* h_tokens, const int32_t*, const int32_t* h_tok_pos,
     const int32_t* h_slots, const int32_t* h_offsets,
     int B, int, int32_t* h_out_tokens,
-    const float*, const float*, const int*, std::mt19937* const*, const float*)
+    const float* temps, const float* top_ps, const int* top_ks, std::mt19937* const* rngs, const float* min_ps)
 {
     int max_logits_rows = std::max(max_slots * 8, 64);
     int max_grp_toks = std::min(max_batch_tokens, max_logits_rows);
     int D = cfg.hidden_size;
+    int V = cfg.unpadded_vocab_size;
     int stack_stride = max_batch_tokens * D;
-    __hip_bfloat16* aux_save = impl_->dspark.loaded ? (impl_->d_stack + (int64_t)4 * stack_stride) : nullptr;
+    __hip_bfloat16* aux_save = (impl_->dspark.loaded && impl_->d_ragged_aux_save) ? impl_->d_ragged_aux_save : nullptr;
     int total_T = h_offsets[B];
     bool multi_group = false;
+    std::vector<float> logits_row;
 
     std::vector<bool> done(B, false);
     for (int b = 0; b < B; ++b) {
@@ -1773,7 +1777,14 @@ void Inkling2Model::forward_ragged_prefill_greedy(
         int gB = (int)grp.size();
         if (gB < B) multi_group = true;
         if (gB == 1) {
-            h_out_tokens[b] = forward_and_greedy(h_tokens + off0, len0, h_tok_pos[off0], h_slots[b]);
+            if (temps && temps[b] > 0.0f && rngs && rngs[b]) {
+                forward_logits(h_tokens + off0, len0, h_tok_pos[off0], logits_row, h_slots[b]);
+                h_out_tokens[b] = sample_token(
+                    logits_row, temps[b], top_ps ? top_ps[b] : 1.0f, *rngs[b],
+                    0.0f, -1, 0.0f, top_ks ? top_ks[b] : 0, min_ps ? min_ps[b] : 0.0f);
+            } else {
+                h_out_tokens[b] = forward_and_greedy(h_tokens + off0, len0, h_tok_pos[off0], h_slots[b]);
+            }
             if (aux_save && multi_group) {
                 for (int tap = 0; tap < 4; ++tap) {
                     CHECK_HIP(hipMemcpyAsync(
@@ -1785,17 +1796,19 @@ void Inkling2Model::forward_ragged_prefill_greedy(
         } else {
             std::vector<int32_t> g_toks((size_t)gB * len0);
             std::vector<int32_t> g_slots(gB), g_pos(gB), g_out((size_t)gB * len0);
+            bool grp_stoch = false;
             for (int k = 0; k < gB; ++k) {
                 int idx = grp[k];
                 int offk = h_offsets[idx];
                 std::memcpy(g_toks.data() + (size_t)k * len0, h_tokens + offk, (size_t)len0 * sizeof(int32_t));
                 g_slots[k] = h_slots[idx];
                 g_pos[k] = h_tok_pos[offk];
+                if (temps && temps[idx] > 0.0f && rngs && rngs[idx]) grp_stoch = true;
             }
             impl_->forward_batched(cfg, max_batch_tokens, max_blocks_per_seq, moe_group_thresh,
                                    g_toks.data(), g_slots.data(), g_pos.data(), gB, len0, false);
             int T_tot = gB * len0;
-            launch_batched_argmax(impl_->d_logits, impl_->d_out_tokens, T_tot, cfg.unpadded_vocab_size, impl_->stream);
+            launch_batched_argmax(impl_->d_logits, impl_->d_out_tokens, T_tot, V, impl_->stream);
             if (aux_save && multi_group) {
                 for (int k = 0; k < gB; ++k) {
                     int offk = h_offsets[grp[k]];
@@ -1809,8 +1822,20 @@ void Inkling2Model::forward_ragged_prefill_greedy(
             }
             CHECK_HIP(hipMemcpyAsync(g_out.data(), impl_->d_out_tokens, (size_t)T_tot * sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream));
             CHECK_HIP(hipStreamSynchronize(impl_->stream));
+            if (grp_stoch) logits_row.resize((size_t)V);
             for (int k = 0; k < gB; ++k) {
-                h_out_tokens[grp[k]] = g_out[(size_t)k * len0 + (len0 - 1)];
+                int idx = grp[k];
+                size_t last_row = (size_t)k * len0 + (len0 - 1);
+                if (temps && temps[idx] > 0.0f && rngs && rngs[idx]) {
+                    CHECK_HIP(hipMemcpyAsync(logits_row.data(), impl_->d_logits + last_row * V,
+                                             (size_t)V * sizeof(float), hipMemcpyDeviceToHost, impl_->stream));
+                    CHECK_HIP(hipStreamSynchronize(impl_->stream));
+                    h_out_tokens[idx] = sample_token(
+                        logits_row.data(), V, temps[idx], top_ps ? top_ps[idx] : 1.0f, *rngs[idx],
+                        cfg.final_logit_softcapping, -1, 0.0f, top_ks ? top_ks[idx] : 0, min_ps ? min_ps[idx] : 0.0f);
+                } else {
+                    h_out_tokens[idx] = g_out[last_row];
+                }
             }
         }
     }

@@ -1382,6 +1382,30 @@ static void test_dflash2_singlepass_topk16_and_indexed() {
         }
     }
     check_true("dflash2_topk16_singlepass_cluster", ok_topk);
+
+    const int V_ovf = 65536;
+    std::vector<float> hovf(V_ovf, -10.0f);
+    for (int blk = 0; blk < V_ovf; blk += 1024) {
+        for (int j = 0; j < 16; ++j) hovf[blk + j] = 5.0f + (float)(blk + j) * 1e-4f;
+    }
+    for (int k = 0; k < 16; ++k) hovf[V_ovf - 1024 + k] = 50.0f - (float)k;
+    float* dlogits_ovf;
+    CHECK_HIP(hipMalloc(&dlogits_ovf, V_ovf * 4));
+    CHECK_HIP(hipMemcpy(dlogits_ovf, hovf.data(), V_ovf * 4, hipMemcpyHostToDevice));
+    ink::launch_dflash2_topk16(dlogits_ovf, dtopv, dtopi, nullptr, 1, V_ovf, nullptr);
+    CHECK_HIP(hipDeviceSynchronize());
+    std::vector<int32_t> hovf_i(16);
+    std::vector<float> hovf_v(16);
+    CHECK_HIP(hipMemcpy(hovf_i.data(), dtopi, 16 * 4, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(hovf_v.data(), dtopv, 16 * 4, hipMemcpyDeviceToHost));
+    bool ok_ovf = true;
+    for (int k = 0; k < 16; ++k) {
+        if (hovf_i[k] != V_ovf - 1024 + k) ok_ovf = false;
+        if (std::fabs(hovf_v[k] - (50.0f - (float)k)) > 1e-4f) ok_ovf = false;
+    }
+    check_true("dflash2_topk16_singlepass_overflow", ok_ovf);
+    CHECK_HIP(hipFree(dlogits_ovf));
+
     CHECK_HIP(hipFree(dlogits));
     CHECK_HIP(hipFree(dtopv));
     CHECK_HIP(hipFree(dtopi));

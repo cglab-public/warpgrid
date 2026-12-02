@@ -6945,8 +6945,54 @@ __global__ void dflash2_topk16_singlepass_kernel(
             }
         }
         __syncthreads();
-        int cnt = min(s_cand_cnt, 512);
-        if (cnt > 0) {
+        if (s_cand_cnt > 512) {
+            for (int k = 0; k < 16; ++k) {
+                float bv = -3.402823466e38f;
+                int32_t bi = 0x7FFFFFFF;
+                for (int i = tid; i < V4; i += blockDim.x) {
+                    float4 fv = row4[i];
+                    int32_t base = i << 2;
+                    float vals[4] = {fv.x, fv.y, fv.z, fv.w};
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        int32_t id = base + j;
+                        bool taken = false;
+                        for (int p = 0; p < k; ++p) {
+                            if (s_top_i[p] == id) { taken = true; break; }
+                        }
+                        if (!taken && (vals[j] > bv || (vals[j] == bv && id < bi))) {
+                            bv = vals[j]; bi = id;
+                        }
+                    }
+                }
+                for (int i = (V4 << 2) + tid; i < V; i += blockDim.x) {
+                    bool taken = false;
+                    for (int p = 0; p < k; ++p) {
+                        if (s_top_i[p] == i) { taken = true; break; }
+                    }
+                    float v = row[i];
+                    if (!taken && (v > bv || (v == bv && i < bi))) { bv = v; bi = i; }
+                }
+                for (int off = warpSize >> 1; off > 0; off >>= 1) {
+                    float ov = __shfl_down(bv, off);
+                    int32_t oi = __shfl_down(bi, off);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0) { s_wv[wid] = bv; s_wi[wid] = bi; }
+                __syncthreads();
+                if (tid == 0) {
+                    float fv = s_wv[0];
+                    int32_t fi = s_wi[0];
+                    for (int w = 1; w < nwarps; ++w) {
+                        if (s_wv[w] > fv || (s_wv[w] == fv && s_wi[w] < fi)) { fv = s_wv[w]; fi = s_wi[w]; }
+                    }
+                    s_top_v[k] = fv;
+                    s_top_i[k] = fi;
+                }
+                __syncthreads();
+            }
+        } else if (s_cand_cnt > 0) {
+            int cnt = s_cand_cnt;
             for (int k = 0; k < 16; ++k) {
                 float bv = -3.402823466e38f;
                 int32_t bi = 0x7FFFFFFF;
