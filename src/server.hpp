@@ -725,7 +725,7 @@ class OpenAIServer {
                     } else if (vcap_enabled && cur_k > 1) {
                         float confs[8];
                         for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
-                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos);
+                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size);
                     }
                     q_vec = draft_token_dists_to_vec(h_q_dists, verify_k);
                     q_ptr = &q_vec;
@@ -736,7 +736,7 @@ class OpenAIServer {
                     } else if (vcap_enabled && cur_k > 1) {
                         float confs[8];
                         for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
-                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos);
+                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size);
                     }
                 } else {
                     model_.draft_tokens(r->last_tok, r->pos, cur_k, drafts, 0);
@@ -883,7 +883,7 @@ class OpenAIServer {
                                     confs[(size_t)b * draft_k_batch + j] = h_batch_q[(size_t)b * draft_k_batch + j].pre_conf;
                                 }
                             }
-                            int vk = select_vcap_verify_k(B, batch_k, eff_rem, model_.max_batch_tokens, confs, draft_k_batch, max_seq_pos);
+                            int vk = select_vcap_verify_k(B, batch_k, eff_rem, model_.max_batch_tokens, confs, draft_k_batch, max_seq_pos, model_.tp_size);
                             batch_k = select_adaptive_batch_verify_k(is_df2, B, vk);
                         } else {
                             batch_k = select_adaptive_batch_verify_k(is_df2, B, batch_k);

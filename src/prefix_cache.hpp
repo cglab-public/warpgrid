@@ -440,7 +440,7 @@ inline int default_dflash2_hot_vocab_size(int vocab_size) {
     return (vocab_size > 65536) ? 65536 : 0;
 }
 
-inline double vcap_verify_cost_ms(int batch_size, int L) {
+inline double vcap_verify_cost_ms(int batch_size, int L, int tp_size = 1) {
     static constexpr double kRowCost[65] = {
         19.0, 20.5, 25.0, 27.8, 31.0, 34.0, 37.0, 39.8,
         42.5, 54.0, 58.0, 60.0, 62.0, 64.0, 66.0, 68.0,
@@ -452,8 +452,16 @@ inline double vcap_verify_cost_ms(int batch_size, int L) {
         126.0, 127.0, 128.0, 129.0, 130.0, 131.0, 132.0, 133.0,
         134.0
     };
+    static constexpr double kRowCostTp2[9] = {
+        12.0, 13.5, 15.8, 17.5, 19.0, 20.4, 21.8, 23.1, 24.4
+    };
     int rows = batch_size * L;
     if (rows < 1) rows = 1;
+    if (tp_size >= 2) {
+        if (rows <= 8) return kRowCostTp2[rows];
+        if (rows <= 64) return kRowCost[rows] * 0.62;
+        return (kRowCost[64] + static_cast<double>(rows - 64) * 0.45) * 0.62;
+    }
     if (rows <= 64) return kRowCost[rows];
     return kRowCost[64] + static_cast<double>(rows - 64) * 0.45;
 }
@@ -474,7 +482,8 @@ inline int select_vcap_verify_k(
     int max_batch_tokens,
     const float* batch_confs,
     int conf_stride,
-    int max_seq_pos = 0) {
+    int max_seq_pos = 0,
+    int tp_size = 1) {
     if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;
     int max_fit_l = max_batch_tokens / batch_size;
     if (max_fit_l < 2) return 0;
@@ -485,7 +494,7 @@ inline int select_vcap_verify_k(
     int best_k = 1;
     double draft_ms = vcap_draft_cost_ms(batch_size);
     double attn_ms = (max_seq_pos > 0)
-        ? (static_cast<double>(max_seq_pos) * 7.5e-5 * static_cast<double>(batch_size))
+        ? (static_cast<double>(max_seq_pos) * 7.5e-5 * static_cast<double>(batch_size) / static_cast<double>(std::max(1, tp_size)))
         : 0.0;
     for (int k = 1; k <= limit; ++k) {
         double expected_toks = 0.0;
@@ -502,7 +511,7 @@ inline int select_vcap_verify_k(
             }
             expected_toks += e_b;
         }
-        double cost_ms = vcap_verify_cost_ms(batch_size, k + 1) + draft_ms + attn_ms;
+        double cost_ms = vcap_verify_cost_ms(batch_size, k + 1, tp_size) + draft_ms + attn_ms;
         double rate = expected_toks / cost_ms;
         if (rate > best_rate) {
             best_rate = rate;

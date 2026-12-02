@@ -284,6 +284,8 @@ public:
     float* d_out_val = nullptr;
     SampledRowSummary* d_sampled_summaries = nullptr;
     SampledCand* d_sampled_cands = nullptr;
+    SampledRowSummary* h_sampled_sums_pin = nullptr;
+    SampledCand* h_sampled_cands_pin = nullptr;
     SpecVerifyResult* d_gpu_bv_results = nullptr;
 
     // DSpark speculative decoding
