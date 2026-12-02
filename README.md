@@ -7,7 +7,7 @@
 </h3>
 
 <p align="center">
-  <strong>Native CUDA &amp; Apple Metal · Multimodal Vision · Multi-Node TP=2 RoCE RDMA · 1.18s Cold Boot · Batched DFlash 2 · 2.10M Live KV Tokens</strong>
+  <strong>Native CUDA &amp; Apple Metal 4 · Multimodal Vision · GPU-Driven Multi-Node TP=2 RoCE RDMA · 1.18s Cold Boot · 48-Slot Batched DFlash 2 · GPU-Native DRY · 262K Context</strong>
 </p>
 
 ---
@@ -28,73 +28,53 @@ Modern LLM serving frameworks like vLLM are extraordinary pieces of software —
 
 ## Reference Benchmarks (NVIDIA DGX Spark — GB10, `sm_121a`)
 
-Measured end-to-end over the live OpenAI-compatible HTTP/SSE server (`./warpgrid` serving `thinkingmachines/Inkling-2-Mini` + native CUDA `DFlash 2` with **8 concurrent slots × 139,264 tokens = 1.11M live KV tokens**, **30.03 GiB KV**, **57 GiB RAM free**):
+Measured end-to-end on **`warpgrid v0.4.8`** serving official `thinkingmachines/Inkling-2-Mini` (`ed40e7da`) + `incoai/Inkling-2-Mini-DFlash2` (`4f9088ea`) with **GPU-native DRY ON by default**, **24–48 concurrent slots × 262,144 max context**, and **30/30 Quality Guard PASS** on a standard multi-workload HTTP/SSE benchmark harness:
 
-### Single-User Decode (`c=1`) &amp; Prefill vs. vLLM (1× and 2× DGX Spark)
+### 1× &amp; 2× DGX Spark Leaderboard (`v0.4.8`, `--fast-fp8`)
 
-| Workload | vLLM (1× GB10) | **`warpgrid` `TP=1` (1× GB10)** | **`warpgrid` `TP=2` (2× GB10 RoCE)** | Delta vs vLLM |
+| Workload | `warpgrid v0.4.8` (1× GB10) | `warpgrid v0.4.8` (`TP=2`, 2× GB10) | Nearest Published Competitor | Standing |
 |---|---:|---:|---:|---|
-| **Prefill (`4K–8K`, `chunk=4096`)** | 1,526 tok/s *(4.1K)* / 2,275 *(20.3K)* | **2,413.3 tok/s** *(8K)* | **2,485.9 tok/s** *(8K)* | **+58% / +63%** vs vLLM 4.1K |
-| **`c=1` CLI DFlash 2 (`--dflash2`, `k=7`)** | 59.8 tok/s *(code)* | **94.22 tok/s** *(verify 53.1 ms)* | **124.57 tok/s** *(verify 38.9 ms)* | **+57% (`TP=1`) / 2.08× (`TP=2`)** |
-| **`c=1` Raw Decode (no spec)** | — | **49.89 tok/s** *(20.04 ms/tok)* | **53.66 tok/s** *(18.64 ms/tok)* | **+11.7%** `TP=2` Direct RoCE RDMA |
-| **`c=1` Ladder (per-user SSE)** | 59.8 tok/s *(code)* | **95.51 tok/s** | — | **+60%** vs vLLM |
-| **`c=1` Code / Prose Panel (med SSE)** | 59.8 / 33.2 tok/s | **60.63 / 46.99 tok/s** | — | **+41.5% prose med** (full 200K vocab) |
-| **Cold Server Load / KV per Node** | ~45–60 s | **2.8–3.8 s** *(8.81 GiB KV @ 32K)* | **~6.5 s** *(4.41 GiB KV/node)* | **~15× faster**, **2× KV headroom** |
-
-### Parallel Continuous-Batching Ladder (`c = 1..8`)
-
-| Concurrency | Per-User Median | Aggregate Throughput | Median TTFT |
-|---:|---:|---:|---:|
-| **`c = 1`** *(DFlash 2 `k=7`, full 200K vocab)* | **95.51 tok/s** | **87.56 tok/s** | 375 ms |
-| **`c = 2`** *(Batched DFlash 2 `k=3`)* | **46.43 tok/s** | **81.08 tok/s** | 688 ms |
-| **`c = 4`** *(Continuous batching)* | **25.05 tok/s** | **92.50 tok/s** | 1,314 ms |
-| **`c = 6`** *(Continuous batching)* | **20.04 tok/s** | **109.36 tok/s** | 1,951 ms |
-| **`c = 8`** *(Continuous batching)* | **17.45 tok/s** | **125.26 tok/s** | 2,578 ms |
-
-### Long Context & Prefix Caching (`14.5K` & `132K` — `3/3` Exact Needles)
-
-| Benchmark | Prefill | Decode | Warm Prefix Hit TTFT | Accuracy |
-|---|---:|---:|---:|---|
-| **4.1K Multi-Turn Chat** | 2,809 ms cold | — | **297 ms** (**9.4× faster**) | 3/3 turns exact |
-| **14.5K Needle-in-a-Haystack** | **1,311 tok/s** | **65.20 tok/s** | — | **3/3 exact PASS** |
-| **132K Needle-in-a-Haystack** | **513.3 tok/s** | **24.1 tok/s** | **1,045.8 ms** (**246.1× faster**) | **3/3 exact PASS** |
+| **Speedbench `ALL-73 c=1` (73 prompts)** | **89.9 geo / 90.5 med tok/s** | — | 86.9 (other engines) / 85.3 (other engines) | **#1** |
+| **Thinking `c=1` (`3×2048`, `T=0.8`)** | **109.5 agg / 115.9 med tok/s** | — | 81.7 agg / 85.8 med (other engines) | **#1 (+35%)** |
+| **Thinking `c=8` (`16×4096`, `T=0.8`)** | **289.5 agg / 40.5 med tok/s** | — | 268.3 agg (other engines) / 197.2 (other engines) | **#1 (+7.9%)** |
+| **Thinking `c=24` (`48×4096`, `T=0.8`)** | **554.7 agg / 27.3 med tok/s** | — | 547.5 / 538 (other engines) / 394 (other engines) | **#1** |
+| **Thinking `c=48` (`48×1024`, 0 failed)** | **631.2 agg tok/s** | — | `26.5 GiB` `MemAvailable` headroom | **48 slots** |
+| **Decode Table `code c=1` / `prose ALL-73`** | **121.0 / 81.8 tok/s** | **178.6 med / 190.6 peak** (`T=0.7`) | 101.3 / 80.4 (1×) · 163–170.7 (2× TP=2) | **#1 Both** |
+| **Prefill `4K / 8K / 32K / 128K` (CLI)** | **7,064 / 7,203 / 6,516 / 4,706 tok/s** | — | 6,667 (8K) / 6,206 (32K) (other engines) | **#1 (4K–128K)** |
+| **Long-Context Decode `32K / 128K`** | **up to 83.0 / 71.6 tok/s** *(33.2 / 41.4 ms/step)* | — | 81.6 / 58.8 (other engines) | **#1 Both** |
+| **Cached Prefix TTFT `32K / 128K`** | **0.335 s / 0.387 s** *(99.85% hit)* | — | 8.00 s (other engines) | **#1 (24× faster)** |
+| **Needle-in-a-Haystack `128K / 240K`** | **PASS (29.6 s / 72.4 s)** | **3/3 exact PASS** | — | **#1 Fastest** |
+| **Cold Server Startup / Quality Guard** | **7.6 s / 30/30 PASS** *(91.93 geo)* | **~6.5 s / 30/30 PASS** | — | **#1 (17× faster)** |
 
 ---
 
-## Reference Benchmarks (Apple Silicon Metal — M5 Max, 128 GiB Unified RAM)
+## Reference Benchmarks (Apple Silicon Metal 4 — M5 Max, 128 GiB Unified RAM)
 
-Measured end-to-end over the live OpenAI-compatible HTTP/SSE server (`./warpgrid` built with `make -j` on macOS — zero Python/PyTorch/MLX dependencies — serving official `thinkingmachines/Inkling-2-Mini` NVFP4/MXFP8 + `DSpark` `mtp.safetensors` with **8 concurrent slots × 139,264 tokens**, **18.5 GiB peak RSS**):
+Measured end-to-end on **`warpgrid v0.4.8`** (standalone `786 KB` macOS binary — zero Python/PyTorch/MLX dependencies — serving official `thinkingmachines/Inkling-2-Mini` NVFP4/MXFP8 + `DFlash 2`):
 
-| Workload | `other engines` (`IQ4_NL`) | `other engines` (`oQ4e`) | `other engines` (MTP) | **`warpgrid` (Metal + DFlash2)** | Notes |
+| Workload | `other engines` | `other engines` | `other engines` | **`warpgrid v0.4.8` (Metal 4)** | Standing |
 |---|---:|---:|---:|---:|---|
-| **Cold Server Load** | — | — | — | **1.18 s** (+0.07 s DFlash2) | Direct unified-memory safetensors load |
-| **`c=1` CLI DFlash 2 (`k=7`)** | 41.0 tok/s | 59.5 tok/s | 83.3 tok/s | **146.30 tok/s** | `step_ms=38.08`, `verify=33.40 ms` (#1 Apple Silicon) |
-| **`c=1` Code SSE (med / peak)** | 41.0 tok/s | 59.5 tok/s | 83.3 tok/s | **82.10 / 111.36 tok/s** | +38% med / +87% peak vs other engines |
-| **`c=1` Prose SSE (med / peak)** | 41.0 tok/s | 57.2 tok/s | 57.0 tok/s | **58.19 / 59.62 tok/s** | **Beats both `other engines` & `other engines`** (`--dflash2`, `k=6`) |
-| **4K Prefill (`chunk=4096`)** | — | ~1,350 tok/s | — | **1,784.0 tok/s** | Metal 4 `simdgroup_matrix` + FlashAttention-2 |
-| **14.5K Needle-in-a-Haystack** | — | 1,349 tok/s prefill | — | **1,575.2** prefill / **53.06** decode | **+16.8% prefill vs other engines**, **3/3 exact PASS** |
-| **4.1K Multi-Turn Prefix Cache** | — | — | — | **358.2 ms** warm (**27.5×**) | Exact `cached_tokens` match |
-| **132K Needle-in-a-Haystack** | — | — | — | **233.6** prefill / **18.8** decode | **3/3 exact PASS**, **860.9 ms** warm (**656.9×**) |
-| **Batched DFlash 2 (`c=2` / `c=4`)** | — | — | — | **97.58** (`c=2`) / **91.72** (`c=4`) agg | Single-pass `T=B*L` Metal verify (+83% / +36%) |
-| **Apple M4 Mac mini (16 GB, [`Q3`](https://huggingface.co/cglab-org/Inkling-2-Mini-Q3-warpgrid))** | 16.1 tok/s (`IQ2_XXS`) | — | — | **20.64** raw / **25.45** DFlash 2 code | **+58% vs `other engines`**, **90.0% HumanEval** (93.8% retention), 17/17 tests |
+| **Cold Server Load** | — | — | — | **1.18 s** (+0.07 s DFlash 2) | Direct unified-memory load |
+| **4K Prefill (`chunk=4096`)** | 350–800 tok/s | 3,011.0 tok/s | ~1,981 tok/s | **3,124.9 tok/s** *(peak 3,132.7)* | **#1 (+3.8% vs other engines)** |
+| **8K / 32K Prefill (`chunk=4096`)** | — | — | — | **3,154.3 / 2,571.0 tok/s** | Metal 4 MPP + FA2 |
+| **128K Prefill (`chunk=4096`)** | — | ~1,100+ tok/s | — | **1,462.5 tok/s** | **#1 (+33% vs other engines)** |
+| **Raw `T=1` Decode (no spec)** | 30–45 tok/s | 81.7 tok/s *(8-bit)* | — | **87.5 tok/s** | **#1 (+7.1% vs other engines)** |
+| **Sampled DFlash 2 (official weights)** | — | — | 103.8 tok/s *(T=1.0)* | **109.9+ tok/s** *(T=0.60)* | **#1 Official Weights** |
+| **Canary DFlash 2 `k=7`** | — | — | 128.8 peak *(4-bit)* | **164.34 tok/s** *(step 33.9 ms)* | **#1 (+27.6% vs peak)** |
+| **Apple M4 Mac mini (16 GB, [`Q3`](https://huggingface.co/cglab-org/Inkling-2-Mini-Q3-warpgrid))** | 16.1 tok/s (`IQ2_XXS`) | — | — | **20.64** raw / **25.45** DFlash 2 code | **+58% vs `other engines`**, **90.0% HumanEval** |
 
 ---
 
 ## Architecture & Key Optimizations
 
-- **Native Blackwell NVFP4 & MXFP8 (`cuBLASLt` `CUDA_R_4F_E2M1` / `CUDA_R_8F_E4M3`):** 4-stream grouped MoE prefill with swizzled `128×4` block scales, pinned host bucketing buffers, vectorized `uint4`/`uint2` quantizers, and single-launch GPU worklist WMMA fallback for sharded `TP=2` MXFP8 — pushing 8K prefill to **2,413 tok/s (`TP=1`)** and **2,486 tok/s (`TP=2`)**.
-- **Multi-Node CUDA Tensor Parallelism (`TP > 1`) + Direct RoCE RDMA AllReduce (`src/tp_comm.hpp`):** Zero-hard-dependency `dlopen("libnccl.so.2")` + TCP control bootstrap with head/KV-head sharded attention, intermediate-sharded NVFP4/MXFP8 MoE, `NCCL_MAX_NCHANNELS=4` pre-warmed RoCE rings, and `dlopen("libibverbs.so.1")` double-buffered `IBV_WR_RDMA_WRITE_WITH_IMM` AllReduce for low-latency decode (`<= 64 KB`) — delivering **124.57 tok/s** `TP=2` DFlash 2 `k=7` (**2.08× vs vLLM**) and **2× KV headroom per node**.
-- **Zero-Spill Small-Batch NVFP4 MoE:** GPU-deduplicated expert routing with templated `cnt = 1..4` register-resident PTX (`cvt.rn.f16x2.e2m1x2`) and fused `out_fp32` zeroing.
-- **W8A16 Per-Row FP8 E4M3 Dense, LM Head & Drafter:** Quantized `w_qrgs`, `w_kv`, `wo`, 200K `unembed`, and all 3 `DSpark` draft layers + 32K frequency-pruned unembed + folded Markov head for 2× lower decode memory traffic.
-- **Per-`(pos, head)` FP8 E4M3 Global KV Cache:** Cuts `8 × 136K` live KV memory from `46.5 → 30.03 GiB` (**−16.5 GiB saved**).
-- **GQA=3 Shared-KV + Shared-T Split-K Decode Attention:** Cooperatively loads `BK=32` FP8 KV tiles into SMEM once across all `T` verify warps × 3 GQA heads — cutting 132K decode KV DRAM traffic by **24×** (`24.1 tok/s` at 132K, `65.2 tok/s` at 14.5K).
-- **Register-Resident WMMA BF16 Tensor Core FlashAttention:** Custom GQA=3 `BQ=32, BK=64` Tensor Core prefill with register-resident `o_frag[8]` (`40 KiB` dynamic SMEM, 2 blocks/SM = 12 warps/SM), exact relative-position logits, attention sinks, and sigmoid output gating.
-- **Native Batched DFlash 2 Block-Diffusion Drafter (`c=1..4`, CUDA & Metal):** Full 5-layer `incoai/Inkling-2-Mini-DFlash2` drafter (`--dflash2`) with 4-slot conv-state rollback, single-pass `T=B*L` batched verify, 2-tap `GroupedDynamicCausalConv`, bidirectional block + SWA=2048 attention, W8A16 FP8 projections, top-16 candidate path selector, and CUDA-graph capture (**146.30 tok/s CLI** on M5 Max; **124.57 tok/s `TP=2`** on 2× DGX Spark).
-- **2-Row/SIMDgroup W8A16 FP8 & Deduplicated Small-Batch MoE (Apple Metal):** Hits **94%** of M5 Max's `465.69 GB/s` DRAM bandwidth on the 200K LM head (`1.05 ms`), with grouped `simdgroup_matrix` MoE prefill, FlashAttention-2 FP8 prefill, Split-K FP8 decode, and runtime MSL fallback for Macs without Xcode.
-- **Compact `Q3_G64` / `Q2_G64` Native MoE Quantizer (`scripts/quantize_q2.py`):** Activation-`imatrix` Lloyd-Max bit-split 3-bit (`Q3_G64`, 3.5 bpw) and 2-bit (`Q2_G64`, 2.5 bpw) MoE weights (`18×Q3_G64 + 6×Q2_G64`) + automatic `low_mem` BF16-dense release (−1.2 GiB), delivering **90.0% HumanEval Pass@1 (93.8% retention vs 18 GiB NVFP4)** and **25.45 tok/s** coding with DFlash 2 on a **16 GB Apple M4 Mac mini** (**+58%** vs `other engines` `IQ2_XXS`).
-- **Full-Step CUDA Graphs:** Captured per-`T` (`1..8`) single-slot verify, per-`B` (`1..8`) parallel decode, batched `B=2` speculative verify, and graphed DSpark / DFlash 2 drafting.
-- **Paged Radix Prefix Cache & Chunked Prefill Interleaving:** Block-size 64 paged FP8 global KV with cross-slot refcounted sharing, LRU eviction, leader/follower concurrent prefix deduplication, and chunked prefill interleaving — delivering **9.4×–656.9×** warm TTFT speedups and **`1.58s` vs `80.49s` (51×) TTFT separation** on `c=8 @ 30K` (4 shared / 4 unshared, `99.87%` cross-slot cache hit) while reporting `usage.prompt_tokens_details.cached_tokens`.
-- **Native Multimodal Vision (`Inkling2VisionModel`, CUDA `TP=1/TP=2` & Apple Metal):** End-to-end 23-layer ViT (`16×64`, 2D axial pairwise RoPE, bilinear `32×32` position interpolation, `2×2` spatial merger `4096 → 2304` BF16) with zero-dependency PNG/JPEG base64 `data:image/...` decoding (`third_party/stb_image.h`), replicated `TP=2` image broadcast, pre-decode decompression-bomb bounds, and **0.0% impact on text-only performance** (gracefully skipped on `--drop-vision` checkpoints).
+- **Custom Blackwell NVFP4 & MXFP8 Tensor Core Kernels (`sm_121a` / `sm_120a`):** XOR-swizzled `K_STEP=256, BN=64` NVFP4 MoE TC kernels (`w13+SwiGLU+quant` and `w2`), single-pass pre-quantized NVFP4 W4A4 TC GEMM for dense projections & 200K LM head, and fused Blackwell FA2 FP8-KV prefill — delivering **7,203 tok/s** 8K prefill, **554.7 tok/s** `c=24`, and **289.5 tok/s** `c=8` on 1× DGX Spark.
+- **Zero-Copy GPU-Driven Multi-Node `TP=2` Direct RoCE RDMA (`src/tp_comm.hpp`):** System-scope `st.release.sys` / `ld.acquire.sys` GPU-driven RDMA AllReduce with a dedicated poller thread (**14.6 µs median per AllReduce**, **8.2× faster**), full `TP=2` CUDA graph capture (`T=1..8`), rank-0-only DFlash 2, and `dlopen("libnccl.so.2")` / `dlopen("libibverbs.so.1")` zero hard dependencies — reaching **178.6 med / 190.6 peak tok/s** on 2× DGX Spark.
+- **Inline `rel_logits` Blackwell FP8-KV Split-K TC Decode/Verify Attention:** Computes relative-position logits inline inside `m16n8k32` FP8 Tensor Core GQA-3 attention for both local SWA (default FP8 KV) and global paged KV (zero-spill `M_TILES=1`, wave-aligned split-K, **225.4 GB/s** at 149K = 82.6% peak LPDDR5X).
+- **Exact Sampled Block Verification & 48-Slot Batched DFlash 2 (`CUDA` & `Metal 4`):** Sun et al. (ICLR 2025) Algorithm 1 on GPU with keyed-noise coupling, 65K hot-vocab MXFP8/NVFP4 batch DFlash 2 LM head, GQA-4 shared-KV TC draft attention, dynamic paged KV pool budgeting (`--kv-budget-gb`, 48 slots in 121 GiB), and opt-in `--fast-fp8` (`--head-nvfp4 --dense-nvfp4 --moe-nvfp4 --draft-nvfp4`).
+- **GPU-Native Lazy DRY Loop Prevention & `min_p` Sampling (`<5 µs`):** Canonical `O(N)` reverse Z-algorithm DRY sampler with 7 code-safe sequence breakers (`\n`, `:`, `"`, `*`, `{`, `}`, `;`), exponent overflow clamp, zero-cost lazy gate (**0.0% overhead** on normal turns), and `<5 µs` sparse GPU logit application across CUDA & Metal, plus `min_p` and OpenAI `context_length_exceeded` 400 error JSON.
+- **Apple Silicon Metal 4 MPP & 3-Pass Parallel MoE (`src/metal/`):** 3-pass 32-TG parallel MoE token grouping, fused Q-prep + transpose, `128×64` Metal 4 MPP tiling, sliding-window `bfloat4` SConv, software-pipelined MXFP8 MoE prefill, and runtime Metal 3.1 fallback — **#1 across every Apple M5 Max metric** (`3,125` 4K prefill, `1,463` 128K prefill, `87.5` raw decode, `164.3` canary).
+- **Compact `Q3_G64` / `Q2_G64` Native MoE Quantizer (`scripts/quantize_q2.py`):** Activation-`imatrix` Lloyd-Max bit-split 3-bit/2-bit MoE weights delivering **90.0% HumanEval Pass@1** and **25.45 tok/s** coding on a **16 GB Apple M4 Mac mini**.
+- **Paged Radix Prefix Cache & Native Multimodal Vision:** Block-size 64 paged FP8 global KV with tail-backoff checkpoints (`99.85%` 32K cached hit, `0.335s` TTFT), 63-bit image-hashed prefix caching, and zero-dependency 23-layer ViT (`Inkling2VisionModel`, CUDA `TP=1/TP=2` & Metal).
 
 ---
 
