@@ -1781,7 +1781,7 @@ void Inkling2Model::forward_ragged_prefill_greedy(
                 forward_logits(h_tokens + off0, len0, h_tok_pos[off0], logits_row, h_slots[b]);
                 h_out_tokens[b] = sample_token(
                     logits_row, temps[b], top_ps ? top_ps[b] : 1.0f, *rngs[b],
-                    0.0f, -1, 0.0f, top_ks ? top_ks[b] : 0, min_ps ? min_ps[b] : 0.0f);
+                    cfg.final_logit_softcapping, -1, 0.0f, top_ks ? top_ks[b] : 0, min_ps ? min_ps[b] : 0.0f);
             } else {
                 h_out_tokens[b] = forward_and_greedy(h_tokens + off0, len0, h_tok_pos[off0], h_slots[b]);
             }

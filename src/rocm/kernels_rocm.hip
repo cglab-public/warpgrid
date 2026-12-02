@@ -6854,15 +6854,15 @@ __global__ void dflash2_topk16_singlepass_kernel(
     int nwarps = blockDim.x / warpSize;
 
     float v0 = -3.402823466e38f, v1 = -3.402823466e38f, v2 = -3.402823466e38f;
-    int32_t i0 = 0x7FFFFFFF, i1 = 0x7FFFFFFF;
+    int32_t i0 = 0x7FFFFFFF, i1 = 0x7FFFFFFF, i2 = 0x7FFFFFFF;
 
     auto push = [&](float v, int32_t idx) {
         if (v > v0 || (v == v0 && idx < i0)) {
-            v2 = v1; v1 = v0; i1 = i0; v0 = v; i0 = idx;
+            v2 = v1; i2 = i1; v1 = v0; i1 = i0; v0 = v; i0 = idx;
         } else if (v > v1 || (v == v1 && idx < i1)) {
-            v2 = v1; v1 = v; i1 = idx;
-        } else if (v > v2) {
-            v2 = v;
+            v2 = v1; i2 = i1; v1 = v; i1 = idx;
+        } else if (v > v2 || (v == v2 && idx < i2)) {
+            v2 = v; i2 = idx;
         }
     };
 
@@ -6919,9 +6919,10 @@ __global__ void dflash2_topk16_singlepass_kernel(
     }
 
     float thresh = s_top_v[15];
+    int32_t thresh_i = s_top_i[15];
     if (tid == 0) { s_need_rescan = 0; s_cand_cnt = 0; }
     __syncthreads();
-    if (v2 > thresh) atomicExch(&s_need_rescan, 1);
+    if (v2 > thresh || (v2 == thresh && i2 < thresh_i)) atomicExch(&s_need_rescan, 1);
     __syncthreads();
 
     if (s_need_rescan) {
@@ -6931,15 +6932,16 @@ __global__ void dflash2_topk16_singlepass_kernel(
             float vals[4] = {fv.x, fv.y, fv.z, fv.w};
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                if (vals[j] > thresh) {
+                int32_t id = base + j;
+                if (vals[j] > thresh || (vals[j] == thresh && id <= thresh_i)) {
                     int pos = atomicAdd(&s_cand_cnt, 1);
-                    if (pos < 512) { s_cand_v[pos] = vals[j]; s_cand_i[pos] = base + j; }
+                    if (pos < 512) { s_cand_v[pos] = vals[j]; s_cand_i[pos] = id; }
                 }
             }
         }
         for (int i = (V4 << 2) + tid; i < V; i += blockDim.x) {
             float v = row[i];
-            if (v > thresh) {
+            if (v > thresh || (v == thresh && i <= thresh_i)) {
                 int pos = atomicAdd(&s_cand_cnt, 1);
                 if (pos < 512) { s_cand_v[pos] = v; s_cand_i[pos] = i; }
             }

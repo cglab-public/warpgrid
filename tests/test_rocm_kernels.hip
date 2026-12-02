@@ -1406,6 +1406,22 @@ static void test_dflash2_singlepass_topk16_and_indexed() {
     check_true("dflash2_topk16_singlepass_overflow", ok_ovf);
     CHECK_HIP(hipFree(dlogits_ovf));
 
+    const int V_tie = 1024;
+    std::vector<float> htie(V_tie, 1.0f);
+    float* dlogits_tie;
+    CHECK_HIP(hipMalloc(&dlogits_tie, V_tie * 4));
+    CHECK_HIP(hipMemcpy(dlogits_tie, htie.data(), V_tie * 4, hipMemcpyHostToDevice));
+    ink::launch_dflash2_topk16(dlogits_tie, dtopv, dtopi, nullptr, 1, V_tie, nullptr);
+    CHECK_HIP(hipDeviceSynchronize());
+    std::vector<int32_t> htie_i(16);
+    CHECK_HIP(hipMemcpy(htie_i.data(), dtopi, 16 * 4, hipMemcpyDeviceToHost));
+    bool ok_tie = true;
+    for (int k = 0; k < 16; ++k) {
+        if (htie_i[k] != k) ok_tie = false;
+    }
+    check_true("dflash2_topk16_singlepass_all_ties", ok_tie);
+    CHECK_HIP(hipFree(dlogits_tie));
+
     CHECK_HIP(hipFree(dlogits));
     CHECK_HIP(hipFree(dtopv));
     CHECK_HIP(hipFree(dtopi));
