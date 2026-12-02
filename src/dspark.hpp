@@ -182,6 +182,8 @@ public:
     size_t df2_lt_ws_bytes = 0;
     uint8_t* df2_x_mxfp8 = nullptr;
     uint8_t* df2_x_mxfp8_sc = nullptr;
+    uint8_t* d_pruned_unembed_mxfp8 = nullptr;
+    uint8_t* d_pruned_unembed_mxfp8_sc = nullptr;
     bool df2_mxfp8_ready = false;
     std::unordered_map<uint64_t, Df2LtPlan> df2_mxfp8_plans;
     int32_t* d_draft_to_target = nullptr;          // [draft_vocab] maps pruned idx -> target token id

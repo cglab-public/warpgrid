@@ -2410,6 +2410,9 @@ void DSparkDrafter::load_dflash2(
         df2_x_mxfp8 = (uint8_t*)alloc_gpu((size_t)max_m_pad * (size_t)max_k);
         df2_x_mxfp8_sc = (uint8_t*)alloc_gpu((size_t)max_m_pad * (size_t)(max_k >> 5));
         CHECK_CUDA(cudaMemsetAsync(df2_x_mxfp8_sc, 127, (size_t)max_m_pad * (size_t)(max_k >> 5), stream));
+        if ((draft_vocab_size % 128) == 0) {
+            qmxfp8(draft_unembed_src, d_pruned_unembed_mxfp8, d_pruned_unembed_mxfp8_sc, draft_vocab_size, hidden_size);
+        }
         df2_mxfp8_ready = true;
     }
 
@@ -2895,14 +2898,20 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
             df2_res, df2_mask_res, B_seq, nd, D);
         launch_rmsnorm(df2_mask_res, df2_final_norm, df2_x, total_nd, D, df2_eps, stream);
         bool df2_logits_bf16 = false;
+        __nv_bfloat16* df2_logits_b = reinterpret_cast<__nv_bfloat16*>(df2_logits);
         if (use_nvfp4 && d_pruned_unembed_fp4) {
-            if (total_nd >= 32) {
-                __nv_bfloat16* df2_logits_b = reinterpret_cast<__nv_bfloat16*>(df2_logits);
-                launch_nvfp4_w4a4_gemm(df2_x, d_pruned_unembed_fp4, d_pruned_unembed_fp4_sc, df2_logits_b, nullptr, total_nd, draft_vocab_size, D, stream);
-                df2_logits_bf16 = true;
-            } else {
-                launch_nvfp4_w4a4_gemm(df2_x, d_pruned_unembed_fp4, d_pruned_unembed_fp4_sc, nullptr, df2_logits, total_nd, draft_vocab_size, D, stream);
+            launch_nvfp4_w4a4_gemm(df2_x, d_pruned_unembed_fp4, d_pruned_unembed_fp4_sc, df2_logits_b, nullptr, total_nd, draft_vocab_size, D, stream);
+            df2_logits_bf16 = true;
+        } else if (df2_mxfp8_ready && d_pruned_unembed_mxfp8 && total_nd >= 16 &&
+                   linear_mxfp8_bf16(df2_x, d_pruned_unembed_mxfp8, d_pruned_unembed_mxfp8_sc, df2_logits_b, total_nd, draft_vocab_size, D, false)) {
+            df2_logits_bf16 = true;
+        } else if (d_pruned_unembed_fp8 && total_nd <= 16) {
+            for (int off = 0; off < total_nd; off += 8) {
+                int ch = std::min(8, total_nd - off);
+                launch_fp8_small_gemm(df2_x + (int64_t)off * D, d_pruned_unembed_fp8, d_pruned_unembed_sc,
+                                      df2_logits_b + (int64_t)off * draft_vocab_size, nullptr, ch, draft_vocab_size, D, stream);
             }
+            df2_logits_bf16 = true;
         } else if (target_unembed_bf16x && d_draft_to_target == nullptr && draft_vocab_size == vocab_size && (D % 32) == 0) {
             launch_bf16x_lm_head(df2_x, target_unembed_bf16x, df2_logits, total_nd, draft_vocab_size, D, 0.0f, stream);
         } else {
