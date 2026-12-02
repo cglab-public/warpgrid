@@ -1231,6 +1231,7 @@ uint64_t Inkling2Model::compute_model_fingerprint(const std::string& model_dir) 
 
     // 2. Runtime KV/layout settings that affect serialized cache compatibility.
     mix((uint64_t)(local_kv_fp8 ? 1 : 0));
+    mix((uint64_t)(dense_nvfp4 ? 1 : 0));
     mix((uint64_t)tp_size);
     mix((uint64_t)cfg.num_key_value_heads);
     mix((uint64_t)cfg.head_dim);

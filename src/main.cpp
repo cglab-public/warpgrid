@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
             double s = std::chrono::duration<double>(t1 - t0).count();
             printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
                    bench_prefill, model.max_batch_tokens, s, bench_prefill / s);
-#ifndef WARPGRID_METAL
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             if (model.tier_mgr.active()) {
                 const auto& ts = model.tier_mgr.stats();
                 double hp = ts.total_expert_calls ? (100.0 * (double)ts.vram_hits / (double)ts.total_expert_calls) : 0.0;
@@ -358,7 +358,7 @@ int main(int argc, char** argv) {
                        (dec_s * 1000.0) / spec_steps,
                        total_draft_ms / spec_steps, total_verify_ms / spec_steps);
             }
-#ifndef WARPGRID_METAL
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             if (model.tier_mgr.active()) {
                 const auto& ts = model.tier_mgr.stats();
                 double hp = ts.total_expert_calls ? (100.0 * (double)ts.vram_hits / (double)ts.total_expert_calls) : 0.0;

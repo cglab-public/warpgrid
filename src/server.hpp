@@ -297,7 +297,11 @@ class OpenAIServer {
                     } else {
                         PrefixMatch match = prefix_cache.acquire_prefix(req_cview);
                         if (match.hit_tokens == 0 && model_.ssd_cache_enabled()) {
-                            model_.import_prefix_from_ssd(req_cview, prefix_cache, match);
+                            if (model_.import_prefix_from_ssd(req_cview, prefix_cache, match) &&
+                                match.snap_id >= 0 && match.snap_id < (int)snap_dspark_valid.size()) {
+                                snap_dspark_valid[match.snap_id] = false;
+                                snap_dspark_pos[match.snap_id] = 0;
+                            }
                         }
                         slot_used[first_free] = true;
                         slot_blocks[first_free] = std::move(match.phys_blocks);
