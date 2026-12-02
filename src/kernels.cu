@@ -15007,15 +15007,15 @@ __global__ void __launch_bounds__(256) rdma_allreduce_bf16_kernel(
         __threadfence_system();
         asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&ctrl->req_tag), "r"(tag) : "memory");
         uint32_t done = 0u;
+        uint32_t err = 0u;
         do {
             asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(done) : "l"(&ctrl->done_tag) : "memory");
-            if (static_cast<int32_t>(done - tag) < 0 && done != 0xFFFFFFFFu) {
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(err) : "l"(&ctrl->error_flag) : "memory");
+            if (static_cast<int32_t>(done - tag) < 0 && err == 0u) {
                 __nanosleep(32);
             }
-        } while (static_cast<int32_t>(done - tag) < 0 && done != 0xFFFFFFFFu);
-        uint32_t err = 0u;
-        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(err) : "l"(&ctrl->error_flag) : "memory");
-        rdma_err = (done == 0xFFFFFFFFu || err != 0u) ? 1 : 0;
+        } while (static_cast<int32_t>(done - tag) < 0 && err == 0u);
+        rdma_err = (err != 0u) ? 1 : 0;
         __threadfence_system();
     }
     __syncthreads();

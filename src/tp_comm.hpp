@@ -461,7 +461,6 @@ class TpRdmaDirect {
             ibv_send_wr* bad = nullptr;
             if (ibv_post_send(qp_, &wr, &bad) != 0) {
                 __atomic_store_n(&ctrl_host_->error_flag, 1u, __ATOMIC_RELEASE);
-                __atomic_store_n(&ctrl_host_->done_tag, 0xFFFFFFFFu, __ATOMIC_RELEASE);
                 return;
             }
 
@@ -471,19 +470,16 @@ class TpRdmaDirect {
                    static_cast<int32_t>(max_recv_tag_ - tag) < 0) {
                 if (stop_.load(std::memory_order_acquire)) {
                     __atomic_store_n(&ctrl_host_->error_flag, 4u, __ATOMIC_RELEASE);
-                    __atomic_store_n(&ctrl_host_->done_tag, 0xFFFFFFFFu, __ATOMIC_RELEASE);
                     return;
                 }
                 int n = ibv_poll_cq(cq_, 4, wcs);
                 if (n < 0) {
                     __atomic_store_n(&ctrl_host_->error_flag, 2u, __ATOMIC_RELEASE);
-                    __atomic_store_n(&ctrl_host_->done_tag, 0xFFFFFFFFu, __ATOMIC_RELEASE);
                     return;
                 }
                 for (int i = 0; i < n; ++i) {
                     if (wcs[i].status != IBV_WC_SUCCESS) {
                         __atomic_store_n(&ctrl_host_->error_flag, 3u, __ATOMIC_RELEASE);
-                        __atomic_store_n(&ctrl_host_->done_tag, 0xFFFFFFFFu, __ATOMIC_RELEASE);
                         return;
                     }
                     if (wcs[i].opcode == IBV_WC_RDMA_WRITE) {
