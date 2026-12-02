@@ -2000,6 +2000,359 @@ void test_tp_rdma_ctrl_block_layout_and_graph_gate() {
     EXPECT_TRUE(ink::select_vcap_verify_k(1, 7, 128, 4096, low_confs, 7, 0, 2) <= 4);
 }
 
+static void test_dry_and_min_p_param_parsing_and_clamping() {
+    auto empty_req = json::parse(R"({})");
+    auto sp_def = ink::parse_sampling_params(empty_req);
+    EXPECT_TRUE(std::abs(sp_def.min_p - 0.0f) < 1e-6f);
+    EXPECT_TRUE(std::abs(sp_def.dry_multiplier - 0.8f) < 1e-6f);
+    EXPECT_TRUE(std::abs(sp_def.dry_base - 1.75f) < 1e-6f);
+    EXPECT_EQ(sp_def.dry_allowed_length, 3);
+    EXPECT_EQ(sp_def.dry_penalty_last_n, 1024);
+
+    auto custom_req = json::parse(R"({
+        "min_p": 0.08,
+        "dry_multiplier": 1.2,
+        "dry_base": 2.0,
+        "dry_allowed_length": 4,
+        "dry_penalty_last_n": 512
+    })");
+    auto sp_cust = ink::parse_sampling_params(custom_req);
+    EXPECT_TRUE(std::abs(sp_cust.min_p - 0.08f) < 1e-6f);
+    EXPECT_TRUE(std::abs(sp_cust.dry_multiplier - 1.2f) < 1e-6f);
+    EXPECT_TRUE(std::abs(sp_cust.dry_base - 2.0f) < 1e-6f);
+    EXPECT_EQ(sp_cust.dry_allowed_length, 4);
+    EXPECT_EQ(sp_cust.dry_penalty_last_n, 512);
+
+    auto bad_req = json::parse(R"({
+        "min_p": -0.5,
+        "dry_multiplier": -2.0,
+        "dry_base": 0.25,
+        "dry_allowed_length": 0,
+        "dry_penalty_last_n": -10
+    })");
+    auto sp_bad = ink::parse_sampling_params(bad_req);
+    EXPECT_TRUE(std::abs(sp_bad.min_p - 0.0f) < 1e-6f);
+    EXPECT_TRUE(std::abs(sp_bad.dry_multiplier - 0.0f) < 1e-6f);
+    EXPECT_TRUE(std::abs(sp_bad.dry_base - 1.0f) < 1e-6f);
+    EXPECT_EQ(sp_bad.dry_allowed_length, 1);
+    EXPECT_EQ(sp_bad.dry_penalty_last_n, 0);
+
+    auto high_req = json::parse(R"({"min_p": 2.5, "dry_base": 99.0, "dry_allowed_length": 999})");
+    auto sp_high = ink::parse_sampling_params(high_req);
+    EXPECT_TRUE(std::abs(sp_high.min_p - 1.0f) < 1e-6f);
+    EXPECT_TRUE(std::abs(sp_high.dry_base - 10.0f) < 1e-6f);
+    EXPECT_EQ(sp_high.dry_allowed_length, 64);
+
+    EXPECT_TRUE(std::abs(ink::clamp_finite_float(std::nan(""), 0.0f, 1.0f, 0.25f) - 0.25f) < 1e-6f);
+    EXPECT_TRUE(std::abs(ink::clamp_finite_float(INFINITY, 0.0f, 1.0f, 0.25f) - 0.25f) < 1e-6f);
+    EXPECT_TRUE(std::abs(ink::clamp_finite_float(-INFINITY, 0.0f, 1.0f, 0.25f) - 0.25f) < 1e-6f);
+}
+
+static void test_dry_lazy_trigger_formula_and_breakers() {
+    EXPECT_TRUE(ink::is_dry_sequence_breaker_piece("\n"));
+    EXPECT_TRUE(ink::is_dry_sequence_breaker_piece(":"));
+    EXPECT_TRUE(ink::is_dry_sequence_breaker_piece("\""));
+    EXPECT_TRUE(ink::is_dry_sequence_breaker_piece("*"));
+    EXPECT_TRUE(ink::is_dry_sequence_breaker_piece("{"));
+    EXPECT_TRUE(ink::is_dry_sequence_breaker_piece("}"));
+    EXPECT_TRUE(ink::is_dry_sequence_breaker_piece(";"));
+    EXPECT_TRUE(!ink::is_dry_sequence_breaker_piece("2>&1"));
+    EXPECT_TRUE(!ink::is_dry_sequence_breaker_piece(" | head"));
+    EXPECT_TRUE(!ink::is_dry_sequence_breaker_piece("<<'EOF'"));
+
+    std::vector<uint8_t> breakers(128, 0);
+    const int32_t kNl = 100;
+    const int32_t kColon = 101;
+    const int32_t kQuote = 102;
+    const int32_t kStar = 103;
+    const int32_t kLBrace = 104;
+    const int32_t kRBrace = 105;
+    const int32_t kSemi = 106;
+    breakers[kNl] = 1;
+    breakers[kColon] = 1;
+    breakers[kQuote] = 1;
+    breakers[kStar] = 1;
+    breakers[kLBrace] = 1;
+    breakers[kRBrace] = 1;
+    breakers[kSemi] = 1;
+
+    ink::DryRepetitionTracker tracker;
+    tracker.multiplier = 0.8f;
+    tracker.base = 1.75f;
+    tracker.allowed_length = 3;
+    tracker.penalty_last_n = 1024;
+    tracker.breakers = breakers.data();
+    tracker.breaker_size = breakers.size();
+
+    for (int32_t t = 1; t <= 40; ++t) tracker.on_token(t);
+    EXPECT_TRUE(!tracker.is_armed());
+    std::vector<std::pair<int32_t, float>> pens;
+    tracker.compute_penalties(nullptr, 0, pens);
+    EXPECT_TRUE(pens.empty());
+    int32_t dummy_drafts[3] = {41, 42, 43};
+    EXPECT_TRUE(!tracker.may_penalize_block(dummy_drafts, 3));
+
+    ink::DryRepetitionTracker json_tracker = tracker;
+    json_tracker.reset();
+    std::vector<int32_t> json_seq = {
+        kLBrace, kNl, kQuote, 10, 11, kQuote, kColon, 20, kNl,
+        kQuote, 10, 11, kQuote, kColon, 21, kNl, kRBrace, kSemi, kStar
+    };
+    for (int32_t t : json_seq) json_tracker.on_token(t);
+    EXPECT_TRUE(!json_tracker.is_armed());
+
+    ink::DryRepetitionTracker ftracker = tracker;
+    ftracker.reset();
+    ftracker.allowed_length = 2;
+    ftracker.multiplier = 0.8f;
+    ftracker.base = 2.0f;
+    std::vector<int32_t> multi = {1, 2, 3, 50, 9, 2, 3, 50, 1, 2, 3};
+    for (int32_t t : multi) ftracker.on_token(t);
+    EXPECT_TRUE(ftracker.is_armed());
+    ftracker.compute_penalties(nullptr, 0, pens);
+    EXPECT_EQ((int)pens.size(), 1);
+    EXPECT_EQ(pens[0].first, 50);
+    EXPECT_TRUE(std::abs(pens[0].second - (0.8f * 2.0f)) < 1e-5f);
+
+    ink::DryRepetitionTracker brk_cand = tracker;
+    brk_cand.reset();
+    std::vector<int32_t> seq_brk_next = {10, 11, 12, kNl, 10, 11, 12};
+    for (int32_t t : seq_brk_next) brk_cand.on_token(t);
+    EXPECT_TRUE(brk_cand.is_armed());
+    brk_cand.compute_penalties(nullptr, 0, pens);
+    EXPECT_TRUE(pens.empty());
+
+    ink::DryRepetitionTracker long_loop = tracker;
+    long_loop.reset();
+    long_loop.base = 2.0f;
+    for (int i = 0; i < 250; ++i) long_loop.on_token(7);
+    EXPECT_TRUE(long_loop.is_armed());
+    long_loop.compute_penalties(nullptr, 0, pens);
+    EXPECT_EQ((int)pens.size(), 1);
+    EXPECT_EQ(pens[0].first, 7);
+    EXPECT_TRUE(std::isfinite(pens[0].second));
+    EXPECT_TRUE(pens[0].second > 1e10f);
+}
+
+static void test_dry_live_loop_patterns() {
+    std::vector<uint8_t> breakers(128, 0);
+    const int32_t kNl = 100;
+    breakers[kNl] = 1;
+
+    auto make_tracker = [&]() {
+        ink::DryRepetitionTracker t;
+        t.multiplier = 0.8f;
+        t.base = 1.75f;
+        t.allowed_length = 3;
+        t.penalty_last_n = 1024;
+        t.breakers = breakers.data();
+        t.breaker_size = breakers.size();
+        return t;
+    };
+
+    const int32_t kSp = 1, kTwo = 2, kGt = 3, kAmp = 4, kOne = 5;
+    const int32_t kPipe = 6, kHead = 7, kMake = 8, kLtLt = 9, kQ1 = 10, kEof = 11, kDashC = 12;
+
+    {
+        auto tr = make_tracker();
+        std::vector<int32_t> prefix = {20, 21, 22, kSp, kTwo, kGt, kAmp, kOne};
+        for (int32_t tok : prefix) tr.on_token(tok);
+        EXPECT_TRUE(!tr.is_armed());
+
+        std::vector<int32_t> rep2 = {kSp, kTwo, kGt};
+        for (int32_t tok : rep2) tr.on_token(tok);
+        EXPECT_TRUE(tr.is_armed());
+
+        std::vector<std::pair<int32_t, float>> pens;
+        tr.compute_penalties(nullptr, 0, pens);
+        EXPECT_EQ((int)pens.size(), 1);
+        EXPECT_EQ(pens[0].first, kAmp);
+        EXPECT_TRUE(std::abs(pens[0].second - 0.8f) < 1e-5f);
+
+        tr.on_token(kAmp);
+        tr.on_token(kOne);
+        tr.compute_penalties(nullptr, 0, pens);
+        EXPECT_EQ((int)pens.size(), 1);
+        EXPECT_EQ(pens[0].first, kSp);
+        float expected_p5 = 0.8f * std::pow(1.75f, 2.0f);
+        EXPECT_TRUE(std::abs(pens[0].second - expected_p5) < 1e-4f);
+    }
+
+    {
+        auto tr = make_tracker();
+        std::vector<int32_t> unit = {kSp, kPipe, kHead, kSp, kTwo, kGt, kAmp, kOne, kSp, kTwo, kGt, kAmp};
+        for (int32_t tok : unit) tr.on_token(tok);
+        EXPECT_TRUE(tr.is_armed());
+        tr.on_token(kOne);
+        for (int32_t tok : {kSp, kPipe, kHead, kSp, kTwo}) tr.on_token(tok);
+        std::vector<std::pair<int32_t, float>> pens;
+        tr.compute_penalties(nullptr, 0, pens);
+        float gt_pen = 0.0f;
+        for (const auto& kv : pens) {
+            if (kv.first == kGt) gt_pen = kv.second;
+        }
+        EXPECT_TRUE(gt_pen > 2.0f);
+    }
+
+    {
+        auto tr = make_tracker();
+        std::vector<int32_t> line1 = {kMake, kSp, kTwo, kGt, kAmp, kOne, kSp, kLtLt, kQ1, kEof, kNl};
+        for (int32_t tok : line1) tr.on_token(tok);
+        EXPECT_TRUE(!tr.is_armed());
+
+        std::vector<int32_t> line2 = {kDashC, kSp, kTwo, kGt, kAmp, kOne, kSp, kLtLt, kQ1};
+        for (int32_t tok : line2) tr.on_token(tok);
+        EXPECT_TRUE(tr.is_armed());
+
+        std::vector<std::pair<int32_t, float>> pens;
+        tr.compute_penalties(nullptr, 0, pens);
+        float eof_pen = 0.0f;
+        bool nl_penalized = false;
+        for (const auto& kv : pens) {
+            if (kv.first == kEof) eof_pen = kv.second;
+            if (kv.first == kNl) nl_penalized = true;
+        }
+        EXPECT_TRUE(!nl_penalized);
+        float expected_eof = 0.8f * std::pow(1.75f, 5.0f);
+        EXPECT_TRUE(std::abs(eof_pen - expected_eof) < 1e-3f);
+    }
+}
+
+static void test_dry_speculative_verify_and_prefix_lookahead() {
+    ink::DryRepetitionTracker tr;
+    tr.multiplier = 5.0f;
+    tr.base = 2.0f;
+    tr.allowed_length = 3;
+    tr.penalty_last_n = 1024;
+
+    std::vector<int32_t> hist = {1, 2, 3, 4, 1, 2, 3, 4, 1, 2};
+    for (int32_t t : hist) tr.on_token(t);
+    EXPECT_TRUE(tr.is_armed());
+
+    int32_t drafts[2] = {3, 4};
+    std::vector<std::pair<int32_t, float>> p0, p1;
+    tr.compute_penalties(drafts, 0, p0);
+    tr.compute_penalties(drafts, 1, p1);
+    EXPECT_TRUE(!p0.empty());
+    EXPECT_EQ(p0[0].first, 3);
+    EXPECT_TRUE(!p1.empty());
+    EXPECT_EQ(p1[0].first, 4);
+    EXPECT_TRUE(p1[0].second > p0[0].second);
+    EXPECT_TRUE(tr.may_penalize_block(drafts, 2));
+
+    const int V = 8;
+    std::vector<float> logits(3 * V, 0.0f);
+    logits[0 * V + 3] = 4.0f;
+    logits[0 * V + 6] = 3.0f;
+    logits[1 * V + 4] = 4.0f;
+    logits[1 * V + 7] = 3.0f;
+    logits[2 * V + 5] = 4.0f;
+
+    std::mt19937 rng_no_dry(77);
+    auto sr_no_dry = ink::speculative_verify_sequence(
+        logits.data(), 2, V, drafts, 0.0f, 1.0f, rng_no_dry, 0.0f, nullptr, nullptr, 0, 0.0f, nullptr);
+    EXPECT_EQ(sr_no_dry.accepted, 2);
+    EXPECT_EQ(sr_no_dry.next_token, 5);
+
+    std::mt19937 rng_dry(77);
+    auto sr_dry = ink::speculative_verify_sequence(
+        logits.data(), 2, V, drafts, 0.0f, 1.0f, rng_dry, 0.0f, nullptr, nullptr, 0, 0.0f, &tr);
+    EXPECT_EQ(sr_dry.accepted, 0);
+    EXPECT_EQ(sr_dry.next_token, 6);
+
+    logits[0 * V + 3] = 200.0f;
+    logits[1 * V + 4] = 8.0f;
+    logits[1 * V + 7] = 7.0f;
+    std::vector<std::vector<std::pair<double, int32_t>>> qd = {
+        {{1.0, 3}},
+        {{1.0, 4}}
+    };
+    std::mt19937 rng_bv(99);
+    auto sr_bv = ink::speculative_verify_sequence(
+        logits.data(), 2, V, drafts, 0.0f, 1.0f, rng_bv, 0.0f, &qd, nullptr, 0, 0.0f, &tr);
+    EXPECT_EQ(sr_bv.accepted, 1);
+    EXPECT_EQ(sr_bv.next_token, 7);
+
+    ink::DryRepetitionTracker unarmed_tr;
+    unarmed_tr.multiplier = 5.0f;
+    unarmed_tr.base = 2.0f;
+    unarmed_tr.allowed_length = 3;
+    unarmed_tr.penalty_last_n = 1024;
+    for (int32_t t : {1, 2, 3, 4, 1, 2}) unarmed_tr.on_token(t);
+    EXPECT_TRUE(!unarmed_tr.is_armed());
+    EXPECT_EQ(unarmed_tr.first_armed_prefix(drafts, 2), 1);
+    EXPECT_TRUE(unarmed_tr.may_penalize_block(drafts, 2));
+
+    std::vector<float> mid_logits(3 * V, 0.0f);
+    mid_logits[0 * V + 3] = 4.0f;
+    mid_logits[0 * V + 6] = 3.0f;
+    mid_logits[1 * V + 4] = 4.0f;
+    mid_logits[1 * V + 7] = 3.0f;
+    mid_logits[2 * V + 5] = 4.0f;
+    std::mt19937 rng_mid(101);
+    auto sr_mid = ink::speculative_verify_sequence(
+        mid_logits.data(), 2, V, drafts, 0.0f, 1.0f, rng_mid, 0.0f, nullptr, nullptr, 0, 0.0f, &unarmed_tr);
+    EXPECT_EQ(sr_mid.accepted, 1);
+    EXPECT_EQ(sr_mid.next_token, 7);
+}
+
+static void test_min_p_filtering_and_baseline_bit_exactness() {
+    const int V = 5;
+    std::vector<float> logits = {5.0f, 4.0f, 3.0f, 2.0f, 0.0f};
+    const float temp = 1.0f;
+    const float min_p = 0.20f;
+    auto dist = ink::build_filtered_distribution(logits.data(), V, temp, 1.0f, 0.0f, -1, 0.0f, 0, min_p);
+    EXPECT_EQ((int)dist.size(), 2);
+    EXPECT_TRUE(ink::lookup_prob(dist, 0) > 0.0);
+    EXPECT_TRUE(ink::lookup_prob(dist, 1) > 0.0);
+    EXPECT_EQ(ink::lookup_prob(dist, 2), 0.0);
+    EXPECT_EQ(ink::lookup_prob(dist, 3), 0.0);
+    EXPECT_EQ(ink::lookup_prob(dist, 4), 0.0);
+    double sum = 0.0;
+    for (const auto& kv : dist) sum += kv.first;
+    EXPECT_TRUE(std::abs(sum - 1.0) < 1e-12);
+
+    auto dist_hi = ink::build_filtered_distribution(logits.data(), V, 0.7f, 1.0f, 0.0f, -1, 0.0f, 0, 0.9999f);
+    EXPECT_EQ((int)dist_hi.size(), 1);
+    EXPECT_EQ(dist_hi[0].second, 0);
+    EXPECT_TRUE(std::abs(dist_hi[0].first - 1.0) < 1e-12);
+
+    auto dist_one = ink::build_filtered_distribution(logits.data(), V, 0.7f, 1.0f, 0.0f, -1, 0.0f, 0, 1.0f);
+    EXPECT_EQ((int)dist_one.size(), 1);
+    EXPECT_EQ(dist_one[0].second, 0);
+
+    std::vector<float> l2 = {3.0f, 2.5f, 1.0f, 0.5f, -5.0f};
+    auto d_minp_topp = ink::build_filtered_distribution(l2.data(), V, 1.0f, 0.60f, 0.0f, -1, 0.0f, 0, 0.30f);
+    EXPECT_EQ((int)d_minp_topp.size(), 1);
+    EXPECT_EQ(d_minp_topp[0].second, 0);
+
+    auto d_base = ink::build_filtered_distribution(l2.data(), V, 0.6f, 0.95f, 0.0f, -1, 0.0f, 0);
+    auto d_zero = ink::build_filtered_distribution(l2.data(), V, 0.6f, 0.95f, 0.0f, -1, 0.0f, 0, 0.0f, nullptr);
+    EXPECT_EQ(d_base.size(), d_zero.size());
+    for (size_t i = 0; i < d_base.size(); ++i) {
+        EXPECT_EQ(d_base[i].second, d_zero[i].second);
+        EXPECT_EQ(d_base[i].first, d_zero[i].first);
+    }
+
+    ink::DryRepetitionTracker unarmed;
+    unarmed.multiplier = 0.8f;
+    unarmed.on_token(1);
+    unarmed.on_token(2);
+    unarmed.on_token(3);
+    EXPECT_TRUE(!unarmed.is_armed());
+    std::vector<float> vlogits(2 * V, 0.0f);
+    for (int i = 0; i < V; ++i) {
+        vlogits[i] = l2[i];
+        vlogits[V + i] = logits[i];
+    }
+    int32_t d1[1] = {0};
+    std::mt19937 r1(12345), r2(12345);
+    auto s1 = ink::speculative_verify_sequence(vlogits.data(), 1, V, d1, 0.6f, 0.95f, r1);
+    auto s2 = ink::speculative_verify_sequence(vlogits.data(), 1, V, d1, 0.6f, 0.95f, r2, 0.0f, nullptr, nullptr, 0, 0.0f, &unarmed);
+    EXPECT_EQ(s1.accepted, s2.accepted);
+    EXPECT_EQ(s1.next_token, s2.next_token);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -2043,6 +2396,11 @@ int main() {
     run_test("test_high_concurrency_slots_48_and_kv_budget", test_high_concurrency_slots_48_and_kv_budget);
     run_test("test_context_length_exceeded_error_json", test_context_length_exceeded_error_json);
     run_test("test_tp_rdma_ctrl_block_layout_and_graph_gate", test_tp_rdma_ctrl_block_layout_and_graph_gate);
+    run_test("test_dry_and_min_p_param_parsing_and_clamping", test_dry_and_min_p_param_parsing_and_clamping);
+    run_test("test_dry_lazy_trigger_formula_and_breakers", test_dry_lazy_trigger_formula_and_breakers);
+    run_test("test_dry_live_loop_patterns", test_dry_live_loop_patterns);
+    run_test("test_dry_speculative_verify_and_prefix_lookahead", test_dry_speculative_verify_and_prefix_lookahead);
+    run_test("test_min_p_filtering_and_baseline_bit_exactness", test_min_p_filtering_and_baseline_bit_exactness);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

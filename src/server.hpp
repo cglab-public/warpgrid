@@ -35,9 +35,15 @@ class OpenAIServer {
     std::string api_key_;
     float default_temp_ = kDefaultTemperature;
     float default_top_p_ = kDefaultTopP;
+    float default_min_p_ = kDefaultMinP;
+    float default_dry_multiplier_ = kDefaultDryMultiplier;
+    float default_dry_base_ = kDefaultDryBase;
+    int default_dry_allowed_length_ = kDefaultDryAllowedLength;
+    int default_dry_penalty_last_n_ = kDefaultDryPenaltyLastN;
     int default_thinking_budget_ = 0;
     bool verbose_ = false;
     bool loop_stop_ = true;
+    std::vector<uint8_t> dry_breaker_table_;
     std::atomic<uint64_t> next_req_id_{1};
     ServerMetrics metrics_;
     OtlpExporter otlp_;
@@ -51,9 +57,11 @@ class OpenAIServer {
         float temperature = kDefaultTemperature;
         float top_p = kDefaultTopP;
         int top_k = kDefaultTopK;
+        float min_p = kDefaultMinP;
         uint32_t seed = 42;
         std::mt19937 rng{42};
         ThinkingBudgetTracker think_tracker;
+        DryRepetitionTracker dry_tracker;
         std::chrono::steady_clock::time_point t_start{};
         uint64_t start_unix_ns = 0;
 
@@ -453,7 +461,7 @@ class OpenAIServer {
                     std::vector<int32_t> h_slots(B);
                     std::vector<int32_t> h_offsets(B + 1, 0);
                     std::vector<int32_t> h_out(B, 0);
-                    std::vector<float> b_temps(B), b_top_ps(B);
+                    std::vector<float> b_temps(B), b_top_ps(B), b_min_ps(B);
                     std::vector<int> b_top_ks(B);
                     std::vector<std::mt19937*> b_rngs(B);
                     bool any_stoch = false;
@@ -467,6 +475,7 @@ class OpenAIServer {
                         b_temps[b] = is_final_chunk ? r->temperature : 0.0f;
                         b_top_ps[b] = r->top_p;
                         b_top_ks[b] = r->top_k;
+                        b_min_ps[b] = is_final_chunk ? r->min_p : 0.0f;
                         b_rngs[b] = &r->rng;
                         if (b_temps[b] > 0.0f) any_stoch = true;
                         for (int t = 0; t < n; ++t) {
@@ -483,7 +492,8 @@ class OpenAIServer {
                         any_stoch ? b_temps.data() : nullptr,
                         any_stoch ? b_top_ps.data() : nullptr,
                         any_stoch ? b_top_ks.data() : nullptr,
-                        any_stoch ? b_rngs.data() : nullptr);
+                        any_stoch ? b_rngs.data() : nullptr,
+                        any_stoch ? b_min_ps.data() : nullptr);
 
                     std::vector<size_t> finished_indices;
                     for (int b = 0; b < B; ++b) {
@@ -534,6 +544,7 @@ class OpenAIServer {
                             r->prefill_done = true;
                             r->last_tok = first_tok;
                             r->think_tracker.on_token(first_tok);
+                            r->dry_tracker.on_token(first_tok);
                             r->generated = 1;
                             r->push_token(first_tok);
                             publish_slot(r);
@@ -586,7 +597,7 @@ class OpenAIServer {
                 if (last && r->temperature > 0.0f) {
                     model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
                     first_tok = sample_token(logits, r->temperature, r->top_p, r->rng,
-                                             0.0f, -1, 0.0f, r->top_k);
+                                             0.0f, -1, 0.0f, r->top_k, r->min_p);
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
@@ -633,6 +644,7 @@ class OpenAIServer {
                     r->prefill_done = true;
                     r->last_tok = first_tok;
                     r->think_tracker.on_token(first_tok);
+                    r->dry_tracker.on_token(first_tok);
                     r->generated = 1;
                     r->push_token(first_tok);
                     publish_slot(r);
@@ -700,7 +712,7 @@ class OpenAIServer {
                     active.clear();
                     continue;
                 }
-                bool need_logits_verify = (r->temperature > 0.0f) || r->think_tracker.may_trigger_within(cur_k + 1);
+                bool need_logits_verify = (r->temperature > 0.0f) || r->think_tracker.may_trigger_within(cur_k + 1) || r->dry_tracker.is_armed();
                 DraftTokenDist h_q_dists[8] = {};
                 std::vector<std::vector<std::pair<double, int32_t>>> q_vec;
                 const std::vector<std::vector<std::pair<double, int32_t>>>* q_ptr = nullptr;
@@ -743,6 +755,9 @@ class OpenAIServer {
                 }
                 verify_in[0] = r->last_tok;
                 for (int j = 0; j < verify_k; ++j) verify_in[j + 1] = drafts[j];
+                if (!need_logits_verify && r->dry_tracker.may_penalize_block(drafts, verify_k)) {
+                    need_logits_verify = true;
+                }
                 int acc = 0;
                 int32_t next_tok = 0;
                 if (!need_logits_verify) {
@@ -755,7 +770,7 @@ class OpenAIServer {
                 } else {
                     auto sr = model_.forward_verify_sampled(
                         verify_in, verify_k + 1, r->pos, r->temperature, r->top_p, r->rng,
-                        &r->think_tracker, r->top_k, q_ptr);
+                        &r->think_tracker, r->top_k, q_ptr, r->min_p, &r->dry_tracker);
                     acc = sr.accepted;
                     next_tok = sr.next_token;
                 }
@@ -781,6 +796,7 @@ class OpenAIServer {
                 bool done = false;
                 for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                     r->think_tracker.on_token(drafts[j]);
+                    r->dry_tracker.on_token(drafts[j]);
                     r->push_token(drafts[j]);
                     r->generated++;
                     if (drafts[j] == tok_.eos_id) done = true;
@@ -788,6 +804,7 @@ class OpenAIServer {
                 if (!done && r->generated < r->max_tokens) {
                     r->last_tok = next_tok;
                     r->think_tracker.on_token(r->last_tok);
+                    r->dry_tracker.on_token(r->last_tok);
                     r->push_token(r->last_tok);
                     r->generated++;
                     if (r->last_tok == tok_.eos_id) done = true;
@@ -818,7 +835,7 @@ class OpenAIServer {
                         all_ds = false;
                         break;
                     }
-                    if (r->temperature > 0.0f || r->think_tracker.may_trigger_within(model_.draft_k + 1)) any_stochastic = true;
+                    if (r->temperature > 0.0f || r->think_tracker.may_trigger_within(model_.draft_k + 1) || r->dry_tracker.is_armed()) any_stochastic = true;
                     min_rem = std::min(min_rem, r->max_tokens - r->generated);
                     min_ctx_rem = std::min(min_ctx_rem, std::max(0, model_.max_seq_len - r->pos - 1));
                 }
@@ -938,23 +955,34 @@ class OpenAIServer {
                     }
                     SpecVerifyResult batch_sr[kMaxDFlash2Slots];
                     if (!any_stochastic) {
+                        for (int b = 0; b < B; ++b) {
+                            if (active[b]->dry_tracker.may_penalize_block(drafts[b], batch_k)) {
+                                any_stochastic = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!any_stochastic) {
                         model_.forward_batch_verify_greedy(verify_in, h_slots, h_pos, B, L, verify_out);
                     } else {
-                        float b_temps[kMaxDFlash2Slots], b_top_ps[kMaxDFlash2Slots];
+                        float b_temps[kMaxDFlash2Slots], b_top_ps[kMaxDFlash2Slots], b_min_ps[kMaxDFlash2Slots];
                         int b_top_ks[kMaxDFlash2Slots];
                         std::mt19937* b_rngs[kMaxDFlash2Slots];
                         const ThinkingBudgetTracker* b_thinks[kMaxDFlash2Slots];
+                        const DryRepetitionTracker* b_drys[kMaxDFlash2Slots];
                         for (int b = 0; b < B; ++b) {
                             b_temps[b] = active[b]->temperature;
                             b_top_ps[b] = active[b]->top_p;
+                            b_min_ps[b] = active[b]->min_p;
                             b_top_ks[b] = active[b]->top_k;
                             b_rngs[b] = &active[b]->rng;
                             b_thinks[b] = &active[b]->think_tracker;
+                            b_drys[b] = &active[b]->dry_tracker;
                         }
                         model_.forward_batch_verify_sampled(
                             verify_in, h_slots, h_pos, B, L,
                             b_temps, b_top_ps, b_rngs, b_thinks, batch_sr,
-                            b_top_ks, is_df2 ? b_q_ptrs : nullptr);
+                            b_top_ks, is_df2 ? b_q_ptrs : nullptr, b_min_ps, b_drys);
                     }
 
                     int32_t c_counts[kMaxDFlash2Slots], c_starts[kMaxDFlash2Slots], c_slots[kMaxDFlash2Slots], c_aux_offs[kMaxDFlash2Slots];
@@ -1001,6 +1029,7 @@ class OpenAIServer {
                         bool done = false;
                         for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                             r->think_tracker.on_token(drafts[b][j]);
+                            r->dry_tracker.on_token(drafts[b][j]);
                             r->push_token(drafts[b][j]);
                             r->generated++;
                             if (drafts[b][j] == tok_.eos_id) done = true;
@@ -1008,6 +1037,7 @@ class OpenAIServer {
                         if (!done && r->generated < r->max_tokens) {
                             r->last_tok = next_tok;
                             r->think_tracker.on_token(r->last_tok);
+                            r->dry_tracker.on_token(r->last_tok);
                             r->push_token(r->last_tok);
                             r->generated++;
                             if (r->last_tok == tok_.eos_id) done = true;
@@ -1065,7 +1095,7 @@ class OpenAIServer {
                         r->dspark_ready = false;
                         slot_dspark_valid[r->slot_id] = false;
                     }
-                    if (r->temperature > 0.0f || r->think_tracker.end_message_bias() > 0.0f) any_stochastic = true;
+                    if (r->temperature > 0.0f || r->think_tracker.end_message_bias() > 0.0f || r->dry_tracker.is_armed()) any_stochastic = true;
                     h_toks[b] = r->last_tok;
                     h_slots[b] = r->slot_id;
                     h_pos[b] = r->pos;
@@ -1075,15 +1105,21 @@ class OpenAIServer {
                 } else {
                     model_.forward_batch_decode_logits(h_toks.data(), h_slots.data(), h_pos.data(), B, verify_logits);
                     const size_t V = (size_t)model_.cfg.unpadded_vocab_size;
+                    std::vector<std::pair<int32_t, float>> dry_pens;
                     for (int b = 0; b < B; ++b) {
                         auto& r = active[batch_idx[b]];
                         float tb = r->think_tracker.end_message_bias();
                         int32_t btok = (tb > 0.0f) ? r->think_tracker.end_message_id : -1;
+                        const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+                        if (r->dry_tracker.is_armed()) {
+                            r->dry_tracker.compute_penalties(nullptr, 0, dry_pens);
+                            if (!dry_pens.empty()) dp = &dry_pens;
+                        }
                         h_out[b] = sample_token(verify_logits.data() + (size_t)b * V,
                                                 model_.cfg.unpadded_vocab_size,
                                                 r->temperature, r->top_p, r->rng,
                                                 model_.cfg.final_logit_softcapping,
-                                                btok, tb, r->top_k);
+                                                btok, tb, r->top_k, r->min_p, dp);
                     }
                 }
                 for (int b = 0; b < B; ++b) {
@@ -1107,6 +1143,7 @@ class OpenAIServer {
                     }
                     r->last_tok = h_out[b];
                     r->think_tracker.on_token(r->last_tok);
+                    r->dry_tracker.on_token(r->last_tok);
                     r->pos += 1;
                     r->generated += 1;
                     r->push_token(r->last_tok);
@@ -1128,15 +1165,27 @@ class OpenAIServer {
         auto st = std::make_shared<RequestState>();
         st->max_tokens = req.contains("max_tokens") ? req["max_tokens"].as_int(512)
                        : (req.contains("max_completion_tokens") ? req["max_completion_tokens"].as_int(512) : 512);
-        auto sp = parse_sampling_params(req, default_temp_, default_top_p_, default_thinking_budget_);
+        auto sp = parse_sampling_params(
+            req, default_temp_, default_top_p_, default_thinking_budget_, kDefaultTopK,
+            default_min_p_, default_dry_multiplier_, default_dry_base_,
+            default_dry_allowed_length_, default_dry_penalty_last_n_);
         st->temperature = sp.temperature;
         st->top_p = sp.top_p;
         st->top_k = sp.top_k;
+        st->min_p = sp.min_p;
         st->seed = sp.seed;
         st->rng.seed(st->seed);
         st->think_tracker.budget = sp.thinking_budget;
         st->think_tracker.thinking_id = tok_.thinking_id;
         st->think_tracker.end_message_id = tok_.end_message_id;
+        st->dry_tracker.multiplier = sp.dry_multiplier;
+        st->dry_tracker.base = sp.dry_base;
+        st->dry_tracker.allowed_length = sp.dry_allowed_length;
+        st->dry_tracker.penalty_last_n = sp.dry_penalty_last_n;
+        if (!dry_breaker_table_.empty()) {
+            st->dry_tracker.breakers = dry_breaker_table_.data();
+            st->dry_tracker.breaker_size = dry_breaker_table_.size();
+        }
         st->t_start = std::chrono::steady_clock::now();
         st->start_unix_ns = now_unix_ns();
 
@@ -1546,7 +1595,12 @@ public:
     OpenAIServer(Inkling2Model& m, Tokenizer& t, std::string name, int port,
                  std::string otlp_endpoint = "", std::string api_key = "",
                  float default_temp = kDefaultTemperature, float default_top_p = kDefaultTopP,
-                 bool verbose = false, bool loop_stop = true, int default_thinking_budget = 0)
+                 bool verbose = false, bool loop_stop = true, int default_thinking_budget = 0,
+                 float default_min_p = kDefaultMinP,
+                 float default_dry_multiplier = kDefaultDryMultiplier,
+                 float default_dry_base = kDefaultDryBase,
+                 int default_dry_allowed_length = kDefaultDryAllowedLength,
+                 int default_dry_penalty_last_n = kDefaultDryPenaltyLastN)
         : model_(m),
           tok_(t),
           served_name_(std::move(name)),
@@ -1554,9 +1608,15 @@ public:
           api_key_(std::move(api_key)),
           default_temp_(default_temp),
           default_top_p_(default_top_p),
+          default_min_p_(clamp_finite_float(default_min_p, 0.0f, 1.0f, kDefaultMinP)),
+          default_dry_multiplier_(clamp_finite_float(default_dry_multiplier, 0.0f, 100.0f, kDefaultDryMultiplier)),
+          default_dry_base_(clamp_finite_float(default_dry_base, 1.0f, 10.0f, kDefaultDryBase)),
+          default_dry_allowed_length_(std::min(64, std::max(1, default_dry_allowed_length))),
+          default_dry_penalty_last_n_(std::min(8192, std::max(0, default_dry_penalty_last_n))),
           default_thinking_budget_(std::max(0, default_thinking_budget)),
           verbose_(verbose),
           loop_stop_(loop_stop),
+          dry_breaker_table_(t.build_dry_breaker_table()),
           metrics_(served_name_,
 #ifdef WARPGRID_METAL
                    "metal",
@@ -1587,9 +1647,11 @@ public:
             throw std::runtime_error("bind failed on port " + std::to_string(port_));
         }
         ::listen(sfd, 128);
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s, default_temp=%.2f, default_top_p=%.2f, verbose=%s, loop_stop=%s, thinking_budget=%d)\n",
+        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s, default_temp=%.2f, default_top_p=%.2f, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s, thinking_budget=%d)\n",
                 port_, served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
-                default_temp_, default_top_p_, verbose_ ? "ON" : "OFF", loop_stop_ ? "ON" : "OFF",
+                default_temp_, default_top_p_, default_min_p_,
+                default_dry_multiplier_, default_dry_base_, default_dry_allowed_length_, default_dry_penalty_last_n_,
+                verbose_ ? "ON" : "OFF", loop_stop_ ? "ON" : "OFF",
                 default_thinking_budget_);
         while (true) {
             int cfd = ::accept(sfd, nullptr, nullptr);

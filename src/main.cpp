@@ -35,6 +35,11 @@ int main(int argc, char** argv) {
     std::string api_key;
     float default_temp = ink::kDefaultTemperature;
     float default_top_p = ink::kDefaultTopP;
+    float default_min_p = ink::kDefaultMinP;
+    float default_dry_multiplier = ink::kDefaultDryMultiplier;
+    float default_dry_base = ink::kDefaultDryBase;
+    int default_dry_allowed_length = ink::kDefaultDryAllowedLength;
+    int default_dry_penalty_last_n = ink::kDefaultDryPenaltyLastN;
     int default_thinking_budget = 0;
     bool verbose = false;
     bool loop_stop = true;
@@ -71,6 +76,11 @@ int main(int argc, char** argv) {
         }
         else if (a == "--default-temp" && i + 1 < argc) default_temp = std::stof(argv[++i]);
         else if (a == "--default-top-p" && i + 1 < argc) default_top_p = std::stof(argv[++i]);
+        else if (a == "--default-min-p" && i + 1 < argc) default_min_p = std::stof(argv[++i]);
+        else if (a == "--dry-multiplier" && i + 1 < argc) default_dry_multiplier = std::stof(argv[++i]);
+        else if (a == "--dry-base" && i + 1 < argc) default_dry_base = std::stof(argv[++i]);
+        else if (a == "--dry-allowed-length" && i + 1 < argc) default_dry_allowed_length = std::stoi(argv[++i]);
+        else if (a == "--dry-penalty-last-n" && i + 1 < argc) default_dry_penalty_last_n = std::stoi(argv[++i]);
         else if (a == "--default-thinking-budget" && i + 1 < argc) default_thinking_budget = std::stoi(argv[++i]);
         else if (a == "--verbose" || a == "-v") verbose = true;
         else if (a == "--no-loop-stop") loop_stop = false;
@@ -296,7 +306,9 @@ int main(int argc, char** argv) {
         }
 
         ink::OpenAIServer server(model, tok, served_name, port, otlp_endpoint, api_key,
-                                 default_temp, default_top_p, verbose, loop_stop, default_thinking_budget);
+                                 default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                                 default_min_p, default_dry_multiplier, default_dry_base,
+                                 default_dry_allowed_length, default_dry_penalty_last_n);
         server.run();
         model.shutdown_tp_workers();
     } catch (const std::exception& e) {
