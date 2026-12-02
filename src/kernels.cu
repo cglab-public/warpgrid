@@ -5862,7 +5862,7 @@ __global__ void __launch_bounds__(384, 1) attn_prefill_fa2_fp8_gqa3_kernel(
 }
 
 template <int M_TILES, bool IS_LOCAL = false>
-__global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
+__global__ void __launch_bounds__(M_TILES * 64, 2) attn_decode_verify_fp8_tc_gqa3_split_kernel(
     const __nv_bfloat16* __restrict__ Q,
     const uint8_t* __restrict__ k_cache_fp8,
     const uint8_t* __restrict__ v_cache_fp8,
@@ -5902,7 +5902,9 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
             block_table = block_table + static_cast<int64_t>(slot) * max_blocks_per_seq;
         }
         Q = Q + static_cast<int64_t>(b) * T * n_heads * 128;
-        rel_logits = rel_logits + static_cast<int64_t>(b) * T * n_heads * rel_extent;
+        if (rel_logits != nullptr) {
+            rel_logits = rel_logits + static_cast<int64_t>(b) * T * n_heads * rel_extent;
+        }
         if (num_splits > 1 || out == nullptr) {
             split_scratch = split_scratch + static_cast<int64_t>(b) * T * n_heads * num_splits * 130;
         } else {
@@ -6064,11 +6066,14 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
     {
         int kb0 = blk_k_start + (p_start << 6);
         int k_len0 = min(64, blk_k_end - kb0);
+        int base_pos0 = IS_LOCAL ? (kb0 % cache_cap) : 0;
         int64_t page0 = IS_LOCAL ? 0 : ((int64_t)block_table[p_start] * 64);
         if (tid_blk < 64) {
             int bk = tid_blk;
             if (bk < k_len0) {
-                int64_t pos_idx = IS_LOCAL ? static_cast<int64_t>((kb0 + bk) % cache_cap) : (page0 + bk);
+                int pos_loc = base_pos0 + bk;
+                if (pos_loc >= cache_cap) pos_loc -= cache_cap;
+                int64_t pos_idx = IS_LOCAL ? static_cast<int64_t>(pos_loc) : (page0 + bk);
                 int64_t sc_idx = pos_idx * n_kv_heads + kv_h;
                 cp_async_ca_4(&sm_k_scale_buf[bk], k_scale_fp8 + sc_idx);
                 cp_async_ca_4(&sm_v_scale_buf[bk], v_scale_fp8 + sc_idx);
@@ -6077,7 +6082,7 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
                 sm_v_scale_buf[bk] = 0.0f;
             }
         }
-        #pragma unroll
+        #pragma unroll 2
         for (int idx = tid_blk; idx < 512; idx += NTHREADS) {
             int bk = idx >> 3;
             int d16 = idx & 7;
@@ -6085,7 +6090,9 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
             uint8_t* kdst = sm_K_buf + bk * 128 + (swz_d16 << 4);
             uint8_t* vdst = sm_V_raw_buf + bk * 128 + (swz_d16 << 4);
             if (bk < k_len0) {
-                int64_t pos_idx = IS_LOCAL ? static_cast<int64_t>((kb0 + bk) % cache_cap) : (page0 + bk);
+                int pos_loc = base_pos0 + bk;
+                if (pos_loc >= cache_cap) pos_loc -= cache_cap;
+                int64_t pos_idx = IS_LOCAL ? static_cast<int64_t>(pos_loc) : (page0 + bk);
                 int64_t sc_idx = pos_idx * n_kv_heads + kv_h;
                 cp_async_cg_16(kdst, k_cache_fp8 + sc_idx * 128 + (d16 << 4));
                 cp_async_cg_16(vdst, v_cache_fp8 + sc_idx * 128 + (d16 << 4));
@@ -6097,6 +6104,7 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
         cp_async_commit();
     }
 
+    int base_pos_nxt = IS_LOCAL ? ((blk_k_start + ((p_start + 1) << 6)) % cache_cap) : 0;
     for (int tile_i = 0; tile_i < num_tiles; ++tile_i) {
         int page_idx = p_start + tile_i;
         int kb = blk_k_start + (page_idx << 6);
@@ -6119,7 +6127,9 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
             if (tid_blk < 64) {
                 int bk = tid_blk;
                 if (bk < k_len_nxt) {
-                    int64_t pos_idx = IS_LOCAL ? static_cast<int64_t>((kb_nxt + bk) % cache_cap) : (page_nxt + bk);
+                    int pos_loc = base_pos_nxt + bk;
+                    if (pos_loc >= cache_cap) pos_loc -= cache_cap;
+                    int64_t pos_idx = IS_LOCAL ? static_cast<int64_t>(pos_loc) : (page_nxt + bk);
                     int64_t sc_idx = pos_idx * n_kv_heads + kv_h;
                     cp_async_ca_4(&sm_ks_nxt[bk], k_scale_fp8 + sc_idx);
                     cp_async_ca_4(&sm_vs_nxt[bk], v_scale_fp8 + sc_idx);
@@ -6128,7 +6138,7 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
                     sm_vs_nxt[bk] = 0.0f;
                 }
             }
-            #pragma unroll
+            #pragma unroll 2
             for (int idx = tid_blk; idx < 512; idx += NTHREADS) {
                 int bk = idx >> 3;
                 int d16 = idx & 7;
@@ -6136,7 +6146,9 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
                 uint8_t* kdst = sm_K_nxt + bk * 128 + (swz_d16 << 4);
                 uint8_t* vdst = sm_V_raw_nxt + bk * 128 + (swz_d16 << 4);
                 if (bk < k_len_nxt) {
-                    int64_t pos_idx = IS_LOCAL ? static_cast<int64_t>((kb_nxt + bk) % cache_cap) : (page_nxt + bk);
+                    int pos_loc = base_pos_nxt + bk;
+                    if (pos_loc >= cache_cap) pos_loc -= cache_cap;
+                    int64_t pos_idx = IS_LOCAL ? static_cast<int64_t>(pos_loc) : (page_nxt + bk);
                     int64_t sc_idx = pos_idx * n_kv_heads + kv_h;
                     cp_async_cg_16(kdst, k_cache_fp8 + sc_idx * 128 + (d16 << 4));
                     cp_async_cg_16(vdst, v_cache_fp8 + sc_idx * 128 + (d16 << 4));
@@ -6145,6 +6157,10 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
                     *reinterpret_cast<uint4*>(vdst) = make_uint4(0, 0, 0, 0);
                 }
             }
+            if constexpr (IS_LOCAL) {
+                base_pos_nxt += 64;
+                if (base_pos_nxt >= cache_cap) base_pos_nxt -= cache_cap;
+            }
             cp_async_commit();
             cp_async_wait<1>();
         } else {
@@ -6152,32 +6168,32 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
         }
         __syncthreads();
 
-        #pragma unroll
-        for (int idx = tid_blk; idx < 512; idx += NTHREADS) {
-            int bk4 = idx >> 5;
-            int d4 = idx & 31;
-            int bk_base = bk4 << 2;
-            int d_base = d4 << 2;
-            int d16 = d4 >> 2;
-            int d_sub4 = d4 & 3;
-            uint32_t v0 = *reinterpret_cast<const uint32_t*>(sm_V_raw + (bk_base + 0) * 128 + ((d16 ^ ((bk_base + 0) & 7)) << 4) + (d_sub4 << 2));
-            uint32_t v1 = *reinterpret_cast<const uint32_t*>(sm_V_raw + (bk_base + 1) * 128 + ((d16 ^ ((bk_base + 1) & 7)) << 4) + (d_sub4 << 2));
-            uint32_t v2 = *reinterpret_cast<const uint32_t*>(sm_V_raw + (bk_base + 2) * 128 + ((d16 ^ ((bk_base + 2) & 7)) << 4) + (d_sub4 << 2));
-            uint32_t v3 = *reinterpret_cast<const uint32_t*>(sm_V_raw + (bk_base + 3) * 128 + ((d16 ^ ((bk_base + 3) & 7)) << 4) + (d_sub4 << 2));
-            uint32_t t0p = __byte_perm(v0, v1, 0x5140);
-            uint32_t t1p = __byte_perm(v2, v3, 0x5140);
-            uint32_t t2p = __byte_perm(v0, v1, 0x7362);
-            uint32_t t3p = __byte_perm(v2, v3, 0x7362);
-            uint32_t r0p = __byte_perm(t0p, t1p, 0x5410);
-            uint32_t r1p = __byte_perm(t0p, t1p, 0x7632);
-            uint32_t r2p = __byte_perm(t2p, t3p, 0x5410);
-            uint32_t r3p = __byte_perm(t2p, t3p, 0x7632);
-            int k16 = bk4 >> 2;
-            int k_sub4 = bk4 & 3;
-            *reinterpret_cast<uint32_t*>(sm_V_T + (d_base + 0) * 64 + ((k16 ^ ((d_base + 0) & 3)) << 4) + (k_sub4 << 2)) = r0p;
-            *reinterpret_cast<uint32_t*>(sm_V_T + (d_base + 1) * 64 + ((k16 ^ ((d_base + 1) & 3)) << 4) + (k_sub4 << 2)) = r1p;
-            *reinterpret_cast<uint32_t*>(sm_V_T + (d_base + 2) * 64 + ((k16 ^ ((d_base + 2) & 3)) << 4) + (k_sub4 << 2)) = r2p;
-            *reinterpret_cast<uint32_t*>(sm_V_T + (d_base + 3) * 64 + ((k16 ^ ((d_base + 3) & 3)) << 4) + (k_sub4 << 2)) = r3p;
+        const int max_win_start = IS_LOCAL ? max(0, sp + T - 1 - window_size + 1) : 0;
+        const bool full_valid = (k_len == 64) && (sp >= kb + 63) && (!IS_LOCAL || kb >= max_win_start);
+        const bool blk_has_rel = (rel_logits != nullptr) && (rel_extent > 0) && (sp + T - 1 >= kb) && (sp - (kb + 63) < rel_extent);
+        const bool full_rel = full_valid && blk_has_rel && (sp + T - 1 - kb < rel_extent);
+
+        __nv_bfloat16 rel_pf0[4][2];
+        __nv_bfloat16 rel_pf1[4][2];
+        if (full_rel) {
+            int q_pos0 = sp + t0;
+            int q_pos1 = sp + t1;
+            const __nv_bfloat16* rel_row0 = (r0 < M_q) ? (rel_logits + ((int64_t)t0 * n_heads + h0) * rel_extent) : nullptr;
+            const __nv_bfloat16* rel_row1 = (r1 < M_q) ? (rel_logits + ((int64_t)t1 * n_heads + h1) * rel_extent) : nullptr;
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                int c0 = k_off + n * 8 + tid * 2;
+                if (rel_row0) {
+                    int d00 = q_pos0 - (kb + c0);
+                    rel_pf0[n][0] = __ldg(&rel_row0[d00]);
+                    rel_pf0[n][1] = __ldg(&rel_row0[d00 - 1]);
+                }
+                if (rel_row1) {
+                    int d10 = q_pos1 - (kb + c0);
+                    rel_pf1[n][0] = __ldg(&rel_row1[d10]);
+                    rel_pf1[n][1] = __ldg(&rel_row1[d10 - 1]);
+                }
+            }
         }
 
         float s_reg[4][4];
@@ -6206,10 +6222,6 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
             }
         }
 
-        const int max_win_start = IS_LOCAL ? max(0, sp + T - 1 - window_size + 1) : 0;
-        const bool full_valid = (k_len == 64) && (sp >= kb + 63) && (!IS_LOCAL || kb >= max_win_start);
-        const bool blk_has_rel = (rel_logits != nullptr) && (sp + T - 1 >= kb) && (sp - (kb + 63) < rel_extent);
-
         float rm0 = -1e30f;
         float rm1 = -1e30f;
         uint32_t vmask0 = 0xffu;
@@ -6230,13 +6242,36 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
             }
             if (r0 >= M_q) { rm0 = -1e30f; vmask0 = 0u; }
             if (r1 >= M_q) { rm1 = -1e30f; vmask1 = 0u; }
+        } else if (full_rel) {
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                int c0 = k_off + n * 8 + tid * 2;
+                float ks0 = sm_k_scale[c0];
+                float ks1 = sm_k_scale[c0 + 1];
+                s_reg[n][0] *= (ks0 * q_scale0);
+                s_reg[n][1] *= (ks1 * q_scale0);
+                s_reg[n][2] *= (ks0 * q_scale1);
+                s_reg[n][3] *= (ks1 * q_scale1);
+                if (r0 < M_q) {
+                    s_reg[n][0] = fmaf(__bfloat162float(rel_pf0[n][0]), log2e, s_reg[n][0]);
+                    s_reg[n][1] = fmaf(__bfloat162float(rel_pf0[n][1]), log2e, s_reg[n][1]);
+                }
+                if (r1 < M_q) {
+                    s_reg[n][2] = fmaf(__bfloat162float(rel_pf1[n][0]), log2e, s_reg[n][2]);
+                    s_reg[n][3] = fmaf(__bfloat162float(rel_pf1[n][1]), log2e, s_reg[n][3]);
+                }
+                rm0 = fmaxf(rm0, fmaxf(s_reg[n][0], s_reg[n][1]));
+                rm1 = fmaxf(rm1, fmaxf(s_reg[n][2], s_reg[n][3]));
+            }
+            if (r0 >= M_q) { rm0 = -1e30f; vmask0 = 0u; }
+            if (r1 >= M_q) { rm1 = -1e30f; vmask1 = 0u; }
         } else {
             int q_pos0 = sp + t0;
             int q_pos1 = sp + t1;
             int ks0_win = IS_LOCAL ? max(0, q_pos0 - window_size + 1) : 0;
             int ks1_win = IS_LOCAL ? max(0, q_pos1 - window_size + 1) : 0;
-            const __nv_bfloat16* rel_row0 = (rel_logits && r0 < M_q) ? (rel_logits + ((int64_t)t0 * n_heads + h0) * rel_extent) : nullptr;
-            const __nv_bfloat16* rel_row1 = (rel_logits && r1 < M_q) ? (rel_logits + ((int64_t)t1 * n_heads + h1) * rel_extent) : nullptr;
+            const __nv_bfloat16* rel_row0 = (rel_logits && rel_extent > 0 && r0 < M_q) ? (rel_logits + ((int64_t)t0 * n_heads + h0) * rel_extent) : nullptr;
+            const __nv_bfloat16* rel_row1 = (rel_logits && rel_extent > 0 && r1 < M_q) ? (rel_logits + ((int64_t)t1 * n_heads + h1) * rel_extent) : nullptr;
             vmask0 = 0u;
             vmask1 = 0u;
             #pragma unroll
@@ -6260,14 +6295,14 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
                 if (rel_row0) {
                     int d00 = q_pos0 - kp0;
                     int d01 = q_pos0 - kp1;
-                    if (v00 && d00 >= 0 && d00 < rel_extent) s_reg[n][0] += __bfloat162float(rel_row0[d00]) * log2e;
-                    if (v01 && d01 >= 0 && d01 < rel_extent) s_reg[n][1] += __bfloat162float(rel_row0[d01]) * log2e;
+                    if (v00 && d00 >= 0 && d00 < rel_extent) s_reg[n][0] += __bfloat162float(__ldg(&rel_row0[d00])) * log2e;
+                    if (v01 && d01 >= 0 && d01 < rel_extent) s_reg[n][1] += __bfloat162float(__ldg(&rel_row0[d01])) * log2e;
                 }
                 if (rel_row1) {
                     int d10 = q_pos1 - kp0;
                     int d11 = q_pos1 - kp1;
-                    if (v10 && d10 >= 0 && d10 < rel_extent) s_reg[n][2] += __bfloat162float(rel_row1[d10]) * log2e;
-                    if (v11 && d11 >= 0 && d11 < rel_extent) s_reg[n][3] += __bfloat162float(rel_row1[d11]) * log2e;
+                    if (v10 && d10 >= 0 && d10 < rel_extent) s_reg[n][2] += __bfloat162float(__ldg(&rel_row1[d10])) * log2e;
+                    if (v11 && d11 >= 0 && d11 < rel_extent) s_reg[n][3] += __bfloat162float(__ldg(&rel_row1[d11])) * log2e;
                 }
 
                 if (!v00) s_reg[n][0] = -1e30f; else vmask0 |= (1u << (2 * n));
@@ -6288,6 +6323,35 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
         bool skip0 = (r0 >= M_q) || (rm0 <= -1e29f) || (l0 > 0.0f && rm0 < m0 - 20.0f);
         bool skip1 = (r1 >= M_q) || (rm1 <= -1e29f) || (l1 > 0.0f && rm1 < m1 - 20.0f);
         bool skip_tile = __all_sync(0xffffffff, skip0 && skip1);
+
+        if (!__syncthreads_and(skip_tile)) {
+        #pragma unroll 2
+        for (int idx = tid_blk; idx < 512; idx += NTHREADS) {
+            int bk4 = idx >> 5;
+            int d4 = idx & 31;
+            int bk_base = bk4 << 2;
+            int d_base = d4 << 2;
+            int d16 = d4 >> 2;
+            int d_sub4 = d4 & 3;
+            uint32_t v0 = *reinterpret_cast<const uint32_t*>(sm_V_raw + (bk_base + 0) * 128 + ((d16 ^ ((bk_base + 0) & 7)) << 4) + (d_sub4 << 2));
+            uint32_t v1 = *reinterpret_cast<const uint32_t*>(sm_V_raw + (bk_base + 1) * 128 + ((d16 ^ ((bk_base + 1) & 7)) << 4) + (d_sub4 << 2));
+            uint32_t v2 = *reinterpret_cast<const uint32_t*>(sm_V_raw + (bk_base + 2) * 128 + ((d16 ^ ((bk_base + 2) & 7)) << 4) + (d_sub4 << 2));
+            uint32_t v3 = *reinterpret_cast<const uint32_t*>(sm_V_raw + (bk_base + 3) * 128 + ((d16 ^ ((bk_base + 3) & 7)) << 4) + (d_sub4 << 2));
+            uint32_t t0p = __byte_perm(v0, v1, 0x5140);
+            uint32_t t1p = __byte_perm(v2, v3, 0x5140);
+            uint32_t t2p = __byte_perm(v0, v1, 0x7362);
+            uint32_t t3p = __byte_perm(v2, v3, 0x7362);
+            uint32_t r0p = __byte_perm(t0p, t1p, 0x5410);
+            uint32_t r1p = __byte_perm(t0p, t1p, 0x7632);
+            uint32_t r2p = __byte_perm(t2p, t3p, 0x5410);
+            uint32_t r3p = __byte_perm(t2p, t3p, 0x7632);
+            int k16 = bk4 >> 2;
+            int k_sub4 = bk4 & 3;
+            *reinterpret_cast<uint32_t*>(sm_V_T + (d_base + 0) * 64 + ((k16 ^ ((d_base + 0) & 3)) << 4) + (k_sub4 << 2)) = r0p;
+            *reinterpret_cast<uint32_t*>(sm_V_T + (d_base + 1) * 64 + ((k16 ^ ((d_base + 1) & 3)) << 4) + (k_sub4 << 2)) = r1p;
+            *reinterpret_cast<uint32_t*>(sm_V_T + (d_base + 2) * 64 + ((k16 ^ ((d_base + 2) & 3)) << 4) + (k_sub4 << 2)) = r2p;
+            *reinterpret_cast<uint32_t*>(sm_V_T + (d_base + 3) * 64 + ((k16 ^ ((d_base + 3) & 3)) << 4) + (k_sub4 << 2)) = r3p;
+        }
 
         float p_sc0 = 0.0f;
         float p_sc1 = 0.0f;
@@ -6328,7 +6392,7 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
 
             float ps0 = 0.0f;
             float ps1 = 0.0f;
-            if (full_valid && !blk_has_rel) {
+            if (full_valid) {
                 #pragma unroll
                 for (int n = 0; n < 4; ++n) {
                     int c0 = k_off + n * 8 + tid * 2;
@@ -6428,13 +6492,14 @@ __global__ void attn_decode_verify_fp8_tc_gqa3_split_kernel(
                 o_acc[c0 + 1][3] = fmaf(ot1[3], p_sc1, o_acc[c0 + 1][3]);
             }
         }
+        }
     }
 
     __syncthreads();
 
     float* sm_merge_o = reinterpret_cast<float*>(sm_kv_raw);
-    float* sm_merge_m = reinterpret_cast<float*>(sm_V_T);
-    float* sm_merge_l = sm_merge_m + NWARPS * 16;
+    float* sm_merge_m = sm_k_scale_buf;
+    float* sm_merge_l = sm_k_scale_buf + NWARPS * 16;
 
     float* my_o_base = sm_merge_o + wid * 2048;
     #pragma unroll
@@ -6698,11 +6763,13 @@ __global__ void __launch_bounds__(128, 2) dflash2_block_attn_fp8_tc_gqa4_split_k
         {
             int kb0 = blk_c_start + (p_start << 6);
             int k_len0 = min(64, c_end - kb0);
+            int base_pos0 = kb0 % cap;
             if (tid_blk < 64) {
                 int bk = tid_blk;
                 if (bk < k_len0) {
-                    int64_t pos_idx = static_cast<int64_t>((kb0 + bk) % cap);
-                    int64_t sc_idx = pos_idx * n_kv_heads + kv_h;
+                    int pos_loc = base_pos0 + bk;
+                    if (pos_loc >= cap) pos_loc -= cap;
+                    int64_t sc_idx = static_cast<int64_t>(pos_loc) * n_kv_heads + kv_h;
                     cp_async_ca_4(&sm_k_scale_buf[bk], k_scale_fp8 + sc_idx);
                     cp_async_ca_4(&sm_v_scale_buf[bk], v_scale_fp8 + sc_idx);
                 } else {
@@ -6718,8 +6785,9 @@ __global__ void __launch_bounds__(128, 2) dflash2_block_attn_fp8_tc_gqa4_split_k
                 uint8_t* kdst = sm_K_buf + bk * 128 + (swz_d16 << 4);
                 uint8_t* vdst = sm_V_raw_buf + bk * 128 + (swz_d16 << 4);
                 if (bk < k_len0) {
-                    int64_t pos_idx = static_cast<int64_t>((kb0 + bk) % cap);
-                    int64_t sc_idx = pos_idx * n_kv_heads + kv_h;
+                    int pos_loc = base_pos0 + bk;
+                    if (pos_loc >= cap) pos_loc -= cap;
+                    int64_t sc_idx = static_cast<int64_t>(pos_loc) * n_kv_heads + kv_h;
                     cp_async_cg_16(kdst, k_cache_fp8 + sc_idx * 128 + (d16 << 4));
                     cp_async_cg_16(vdst, v_cache_fp8 + sc_idx * 128 + (d16 << 4));
                 } else {
@@ -6734,6 +6802,7 @@ __global__ void __launch_bounds__(128, 2) dflash2_block_attn_fp8_tc_gqa4_split_k
         const int my_c_start0 = (ap + t0 + 1 > window_size) ? (ap + t0 + 1 - window_size) : 0;
         const int my_c_start1 = (ap + t1 + 1 > window_size) ? (ap + t1 + 1 - window_size) : 0;
 
+        int base_pos_nxt = (blk_c_start + ((p_start + 1) << 6)) % cap;
         for (int tile_i = 0; tile_i < num_tiles; ++tile_i) {
             int page_idx = p_start + tile_i;
             int kb = blk_c_start + (page_idx << 6);
@@ -6755,8 +6824,9 @@ __global__ void __launch_bounds__(128, 2) dflash2_block_attn_fp8_tc_gqa4_split_k
                 if (tid_blk < 64) {
                     int bk = tid_blk;
                     if (bk < k_len_nxt) {
-                        int64_t pos_idx = static_cast<int64_t>((kb_nxt + bk) % cap);
-                        int64_t sc_idx = pos_idx * n_kv_heads + kv_h;
+                        int pos_loc = base_pos_nxt + bk;
+                        if (pos_loc >= cap) pos_loc -= cap;
+                        int64_t sc_idx = static_cast<int64_t>(pos_loc) * n_kv_heads + kv_h;
                         cp_async_ca_4(&sm_ks_nxt[bk], k_scale_fp8 + sc_idx);
                         cp_async_ca_4(&sm_vs_nxt[bk], v_scale_fp8 + sc_idx);
                     } else {
@@ -6772,8 +6842,9 @@ __global__ void __launch_bounds__(128, 2) dflash2_block_attn_fp8_tc_gqa4_split_k
                     uint8_t* kdst = sm_K_nxt + bk * 128 + (swz_d16 << 4);
                     uint8_t* vdst = sm_V_raw_nxt + bk * 128 + (swz_d16 << 4);
                     if (bk < k_len_nxt) {
-                        int64_t pos_idx = static_cast<int64_t>((kb_nxt + bk) % cap);
-                        int64_t sc_idx = pos_idx * n_kv_heads + kv_h;
+                        int pos_loc = base_pos_nxt + bk;
+                        if (pos_loc >= cap) pos_loc -= cap;
+                        int64_t sc_idx = static_cast<int64_t>(pos_loc) * n_kv_heads + kv_h;
                         cp_async_cg_16(kdst, k_cache_fp8 + sc_idx * 128 + (d16 << 4));
                         cp_async_cg_16(vdst, v_cache_fp8 + sc_idx * 128 + (d16 << 4));
                     } else {
@@ -6781,6 +6852,8 @@ __global__ void __launch_bounds__(128, 2) dflash2_block_attn_fp8_tc_gqa4_split_k
                         *reinterpret_cast<uint4*>(vdst) = make_uint4(0, 0, 0, 0);
                     }
                 }
+                base_pos_nxt += 64;
+                if (base_pos_nxt >= cap) base_pos_nxt -= cap;
                 cp_async_commit();
                 cp_async_wait<1>();
             } else {
@@ -7629,7 +7702,7 @@ void launch_attention(
             return;
         }
         static const int env_global_splits = (getenv("WARPGRID_GLOBAL_SPLITS") != nullptr) ? atoi(getenv("WARPGRID_GLOBAL_SPLITS")) : 0;
-        int num_splits = (env_global_splits > 0) ? env_global_splits : 24;
+        int num_splits = (env_global_splits > 0) ? env_global_splits : 18;
         if (!d_pos) {
             int total_pages = (start_pos + T + 63) >> 6;
             num_splits = max(1, min(num_splits, total_pages));
@@ -14704,7 +14777,10 @@ void launch_attention_batch_verify(
     if (head_dim == 128 && n_heads == n_kv_heads * 3 && B * L <= kSampledVerifyMaxRows && L <= 8 && split_scratch != nullptr) {
         static const bool disable_fp8_tc = (getenv("WARPGRID_BATCH_ATTN_NO_TC") != nullptr && atoi(getenv("WARPGRID_BATCH_ATTN_NO_TC")) != 0);
         if (!disable_fp8_tc && !is_local && k_cache_fp8_pool != nullptr && v_cache_fp8_pool != nullptr && block_tables != nullptr) {
-            int num_splits = max(1, min(12, 96 / max(1, n_kv_heads * B)));
+            int nblocks = max(1, n_kv_heads * B);
+            int num_splits = max(1, min(12, (144 + nblocks - 1) / nblocks));
+            if (nblocks >= 96) num_splits = 1;
+            else if (nblocks == 64) num_splits = 3;
             __nv_bfloat16* direct_out = (num_splits == 1) ? out : nullptr;
             if (L <= 5) {
                 attn_decode_verify_fp8_tc_gqa3_split_kernel<1><<<dim3(n_kv_heads * B, num_splits), 64, 0, stream>>>(
