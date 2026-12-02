@@ -837,13 +837,17 @@ class OpenAIServer {
                     bool is_df2 = !model_.dflash2_dir.empty();
                     int32_t h_anchors[kMaxDFlash2Slots];
                     DFlash2SelectParams h_sel_params[kMaxDFlash2Slots];
-                    std::vector<DraftTokenDist> h_batch_q((size_t)B * (size_t)batch_k);
+                    DraftTokenDist h_batch_q[kMaxDFlash2Slots * 8];
+                    int32_t flat_drafts[kMaxDFlash2Slots * 8];
+                    float confs[kMaxDFlash2Slots * 8];
                     std::vector<std::vector<std::pair<double, int32_t>>> b_q_vecs[kMaxDFlash2Slots];
                     const std::vector<std::vector<std::pair<double, int32_t>>>* b_q_ptrs[kMaxDFlash2Slots] = {};
+                    int max_seq_pos = 0;
                     for (int b = 0; b < B; ++b) {
                         auto& r = active[b];
                         h_slots[b] = r->slot_id;
                         h_pos[b] = r->pos;
+                        if (r->pos > max_seq_pos) max_seq_pos = r->pos;
                         h_anchors[b] = r->last_tok;
                         h_sel_params[b] = {};
                         h_sel_params[b].softcap = model_.cfg.final_logit_softcapping;
@@ -865,23 +869,24 @@ class OpenAIServer {
                     static const bool vcap_enabled = !(getenv("WARPGRID_DFLASH2_VCAP") != nullptr && atoi(getenv("WARPGRID_DFLASH2_VCAP")) == 0);
 #endif
                     static const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
-                    int draft_k_batch = batch_k;
+                    int draft_k_batch = is_df2 ? std::min(model_.draft_k, std::max(batch_k, 1)) : batch_k;
                     if (is_df2 && B > 1) {
-                        std::vector<int32_t> flat_drafts((size_t)B * (size_t)draft_k_batch);
                         model_.draft_tokens_batch(
                             h_anchors, h_pos, h_slots, B, draft_k_batch,
-                            flat_drafts.data(), any_stochastic ? h_sel_params : nullptr,
-                            h_batch_q.data());
+                            flat_drafts, any_stochastic ? h_sel_params : nullptr,
+                            h_batch_q);
                         if (force_verify_k > 0) {
-                            batch_k = std::min(draft_k_batch, force_verify_k);
+                            batch_k = std::min(batch_k, force_verify_k);
                         } else if (vcap_enabled && draft_k_batch > 1) {
-                            std::vector<float> confs((size_t)B * (size_t)draft_k_batch);
                             for (int b = 0; b < B; ++b) {
                                 for (int j = 0; j < draft_k_batch; ++j) {
                                     confs[(size_t)b * draft_k_batch + j] = h_batch_q[(size_t)b * draft_k_batch + j].pre_conf;
                                 }
                             }
-                            batch_k = select_vcap_verify_k(B, draft_k_batch, eff_rem, model_.max_batch_tokens, confs.data(), draft_k_batch);
+                            int vk = select_vcap_verify_k(B, batch_k, eff_rem, model_.max_batch_tokens, confs, draft_k_batch, max_seq_pos);
+                            batch_k = select_adaptive_batch_verify_k(is_df2, B, vk);
+                        } else {
+                            batch_k = select_adaptive_batch_verify_k(is_df2, B, batch_k);
                         }
                         L = batch_k + 1;
                         for (int b = 0; b < B; ++b) {
@@ -891,7 +896,7 @@ class OpenAIServer {
                                 verify_in[b * L + j + 1] = drafts[b][j];
                             }
                             if (active[b]->temperature > 0.0f) {
-                                b_q_vecs[b] = draft_token_dists_to_vec(h_batch_q.data() + (size_t)b * draft_k_batch, batch_k);
+                                b_q_vecs[b] = draft_token_dists_to_vec(h_batch_q + (size_t)b * draft_k_batch, batch_k);
                                 b_q_ptrs[b] = &b_q_vecs[b];
                             }
                         }
@@ -900,10 +905,10 @@ class OpenAIServer {
                             auto& r = active[b];
                             if (is_df2 && r->temperature > 0.0f) {
                                 model_.draft_tokens(r->last_tok, r->pos, draft_k_batch, drafts[b], r->slot_id,
-                                                    &h_sel_params[b], h_batch_q.data() + (size_t)b * draft_k_batch);
+                                                    &h_sel_params[b], h_batch_q + (size_t)b * draft_k_batch);
                             } else if (is_df2) {
                                 model_.draft_tokens(r->last_tok, r->pos, draft_k_batch, drafts[b], r->slot_id,
-                                                    nullptr, h_batch_q.data() + (size_t)b * draft_k_batch);
+                                                    nullptr, h_batch_q + (size_t)b * draft_k_batch);
                             } else {
                                 model_.draft_tokens(r->last_tok, r->pos, draft_k_batch, drafts[b], r->slot_id);
                             }
@@ -912,13 +917,12 @@ class OpenAIServer {
                             if (force_verify_k > 0) {
                                 batch_k = std::min(draft_k_batch, force_verify_k);
                             } else if (vcap_enabled && draft_k_batch > 1) {
-                                std::vector<float> confs((size_t)B * (size_t)draft_k_batch);
                                 for (int b = 0; b < B; ++b) {
                                     for (int j = 0; j < draft_k_batch; ++j) {
                                         confs[(size_t)b * draft_k_batch + j] = h_batch_q[(size_t)b * draft_k_batch + j].pre_conf;
                                     }
                                 }
-                                batch_k = select_vcap_verify_k(B, draft_k_batch, eff_rem, model_.max_batch_tokens, confs.data(), draft_k_batch);
+                                batch_k = select_vcap_verify_k(B, draft_k_batch, eff_rem, model_.max_batch_tokens, confs, draft_k_batch, max_seq_pos);
                             }
                             L = batch_k + 1;
                         }
@@ -927,7 +931,7 @@ class OpenAIServer {
                             verify_in[b * L + 0] = r->last_tok;
                             for (int j = 0; j < batch_k; ++j) verify_in[b * L + j + 1] = drafts[b][j];
                             if (is_df2 && r->temperature > 0.0f) {
-                                b_q_vecs[b] = draft_token_dists_to_vec(h_batch_q.data() + (size_t)b * draft_k_batch, batch_k);
+                                b_q_vecs[b] = draft_token_dists_to_vec(h_batch_q + (size_t)b * draft_k_batch, batch_k);
                                 b_q_ptrs[b] = &b_q_vecs[b];
                             }
                         }

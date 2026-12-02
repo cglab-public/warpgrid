@@ -3060,7 +3060,8 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
                 }
                 const __nv_bfloat16* dests_b[3] = {dest_q_b, dest_k_b, dest_v_b};
                 const __nv_bfloat16* nws_b[3] = {nw_q, nw_k, nw_v};
-                if (lw.w_qrgs_mxfp8 != nullptr && (D & 31) == 0) {
+                static const bool disable_batch_dense_fp4 = (getenv("WARPGRID_BATCH_DENSE_NO_FP4") != nullptr && atoi(getenv("WARPGRID_BATCH_DENSE_NO_FP4")) != 0);
+                if (!(!disable_batch_dense_fp4 && T >= 32 && lw.w_qrgs_fp4 != nullptr) && lw.w_qrgs_mxfp8 != nullptr && (D & 31) == 0) {
                     for (int s = 0; s < 3; ++s) {
                         __nv_bfloat16* bf16_dst = (s > 0 && !lw.is_local) ? (d_attn_in + (int64_t)s * T * D) : nullptr;
                         launch_ctrl_pair_rms_down_tc_bf16(dests_b[s], d_messages_bf16 + (int64_t)s * T * D, lw.ctrl_down[s], d_ctrl_h, T, D, cfg.loop_gate_rank, 1e-6f, stream);
@@ -3123,8 +3124,19 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
         }
 
         int qrgs_dim = 2 * q_dim + r_dim + cfg.num_attention_heads;
+        static const bool disable_batch_dense_fp4 = (getenv("WARPGRID_BATCH_DENSE_NO_FP4") != nullptr && atoi(getenv("WARPGRID_BATCH_DENSE_NO_FP4")) != 0);
         if (qkv_already_projected) {
             launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream, lw.qrgs_pad);
+        } else if (!disable_batch_dense_fp4 && T >= 32 && lw.w_qrgs_fp4 != nullptr) {
+            launch_nvfp4_w4a4_gemm(q_in, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, d_qrgs, nullptr, T, qrgs_dim, D, stream);
+            launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
+            if (k_in == v_in) {
+                launch_nvfp4_w4a4_gemm(k_in, lw.w_kv_fp4, lw.w_kv_fp4_sc, d_kv_out, nullptr, T, 2 * kv_dim, D, stream);
+                launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
+            } else {
+                launch_nvfp4_w4a4_gemm(k_in, lw.w_kv_fp4, lw.w_kv_fp4_sc, d_K, nullptr, T, kv_dim, D, stream);
+                launch_nvfp4_w4a4_gemm(v_in, lw.w_kv_fp4 + (int64_t)kv_dim * (D / 2), lw.w_kv_fp4_sc + (int64_t)kv_dim * (D / 16), d_V, nullptr, T, kv_dim, D, stream);
+            }
         } else if (T >= 8 && lw.w_qrgs_mxfp8 != nullptr) {
             linear_dense_mxfp8(q_in, lw.w_qrgs_mxfp8, lw.w_qrgs_mxfp8_sc, d_qrgs, T, lw.qrgs_pad, D, false);
             launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream, lw.qrgs_pad);
@@ -3217,7 +3229,9 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
             cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
             vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8, d_split_scratch,
             d_block_tables, max_blocks_per_seq);
-        if (T >= 16 && lw.wo_mxfp8 != nullptr) {
+        if (!disable_batch_dense_fp4 && T >= 32 && lw.wo_fp4 != nullptr) {
+            launch_nvfp4_w4a4_gemm(d_attn_raw, lw.wo_fp4, lw.wo_fp4_sc, d_attn_proj, nullptr, T, D, q_dim, stream);
+        } else if (T >= 16 && lw.wo_mxfp8 != nullptr) {
             linear_dense_mxfp8(d_attn_raw, lw.wo_mxfp8, lw.wo_mxfp8_sc, d_attn_proj, T, D, q_dim, false);
         } else {
             for (int off = 0; off < T; off += 8) {
@@ -3332,7 +3346,7 @@ void Inkling2Model::forward_batch_verify_greedy(
     }
     const int D = cfg.hidden_size;
     if (unembed_fp4 && T <= kSampledVerifyMaxRows) {
-        launch_nvfp4_w4a16_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, T, vocab_local, D, stream);
+        launch_nvfp4_w4a4_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, T, vocab_local, D, stream);
         launch_batched_argmax_val(d_logits, d_out_token, d_out_val, T, vocab_local, vocab_start, 0.0f, stream);
     } else if (T >= 16 && T <= kSampledVerifyMaxRows) {
         if (unembed_bf16x) {
@@ -3446,7 +3460,7 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
         (T >= 16 && T <= kSampledVerifyMaxRows);
     if (use_full_head) {
         if (unembed_fp4) {
-            launch_nvfp4_w4a16_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, T, vocab_local, D, stream);
+            launch_nvfp4_w4a4_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, T, vocab_local, D, stream);
         } else if (unembed_bf16x) {
             launch_bf16x_lm_head(d_mlp_in, unembed_bf16x, d_logits, T, vocab_local, D, 0.0f, stream);
         } else {
