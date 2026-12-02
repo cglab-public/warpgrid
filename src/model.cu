@@ -998,9 +998,11 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     d_attn_out = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
     d_mlp_raw = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
     d_mlp_out = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
+    int env_global_splits = (getenv("WARPGRID_GLOBAL_SPLITS") != nullptr) ? atoi(getenv("WARPGRID_GLOBAL_SPLITS")) : 0;
+    size_t min_global_splits = (size_t)std::max(32, env_global_splits);
     size_t split_slots = low_mem
-        ? std::max((size_t)std::max(8, max_slots * 8) * 16, (size_t)16 * 16)
-        : std::max((size_t)std::max(kSampledVerifyMaxRows, max_slots) * 16, (size_t)16 * 32);
+        ? std::max((size_t)std::max(16, max_slots * 8) * 16, (size_t)16 * min_global_splits)
+        : std::max((size_t)std::max(kSampledVerifyMaxRows, max_slots) * 16, (size_t)16 * min_global_splits);
     d_split_scratch = (float*)alloc_gpu(split_slots * cfg.num_attention_heads * (cfg.head_dim + 2) * sizeof(float));
 
     d_topk_ids = (int32_t*)alloc_gpu((size_t)T * cfg.num_experts_per_tok * sizeof(int32_t));
@@ -1048,12 +1050,13 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     CHECK_CUDA(cudaHostAlloc(&h_moe_wts, (size_t)T * cfg.num_experts_per_tok * sizeof(float), cudaHostAllocDefault));
     CHECK_CUDA(cudaHostAlloc(&h_moe_packed_tok, (size_t)T * cfg.num_experts_per_tok * sizeof(int32_t), cudaHostAllocDefault));
     CHECK_CUDA(cudaHostAlloc(&h_moe_packed_wt, (size_t)T * cfg.num_experts_per_tok * sizeof(float), cudaHostAllocDefault));
-    int max_logit_rows = low_mem
-        ? std::min(kSampledVerifyMaxRows, std::max(8, max_slots * 8))
+    max_logit_rows = low_mem
+        ? std::min(kSampledVerifyMaxRows, std::max(16, max_slots * 8))
         : std::max(kSampledVerifyMaxRows, max_slots);
+    const int max_out_rows = std::max(kSampledVerifyMaxRows, max_slots);
     d_logits = (float*)alloc_gpu((size_t)max_logit_rows * (size_t)std::max(vocab_local, 1) * sizeof(float));
-    d_out_token = (int32_t*)alloc_gpu((size_t)max_logit_rows * sizeof(int32_t));
-    d_out_val = (float*)alloc_gpu((size_t)max_logit_rows * sizeof(float));
+    d_out_token = (int32_t*)alloc_gpu((size_t)max_out_rows * sizeof(int32_t));
+    d_out_val = (float*)alloc_gpu((size_t)max_out_rows * sizeof(float));
     d_sampled_summaries = (SampledRowSummary*)alloc_gpu((size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary));
     d_sampled_cands = (SampledCand*)alloc_gpu((size_t)kSampledVerifyMaxRows * kSampledVerifyMaxCand * sizeof(SampledCand));
     d_dry_entries = (SparseDryEntry*)alloc_gpu((size_t)kMaxGpuDryTotal * sizeof(SparseDryEntry));
@@ -3185,6 +3188,10 @@ void Inkling2Model::forward_ragged_prefill_greedy(
 void Inkling2Model::forward_verify_greedy(
     const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens)
 {
+    if (T > max_logit_rows) {
+        throw std::runtime_error("forward_verify_greedy: T=" + std::to_string(T) +
+                                 " exceeds max_logit_rows=" + std::to_string(max_logit_rows));
+    }
     if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
         TpStepCmd c{};
         c.op = TpOp::ForwardVerifyGreedy;
@@ -3222,6 +3229,10 @@ void Inkling2Model::forward_verify_greedy(
 void Inkling2Model::forward_verify_logits(
     const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits)
 {
+    if (T > max_logit_rows) {
+        throw std::runtime_error("forward_verify_logits: T=" + std::to_string(T) +
+                                 " exceeds max_logit_rows=" + std::to_string(max_logit_rows));
+    }
     if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
         TpStepCmd c{};
         c.op = TpOp::ForwardVerifyGreedy;
@@ -3267,6 +3278,10 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled_impl(
     float min_p,
     const DryRepetitionTracker* dry_tracker)
 {
+    if (T > max_logit_rows) {
+        throw std::runtime_error("forward_verify_sampled: T=" + std::to_string(T) +
+                                 " exceeds max_logit_rows=" + std::to_string(max_logit_rows));
+    }
     int32_t h_dry_offsets[kSampledVerifyMaxRows + 1] = {};
     std::vector<SparseDryEntry> h_dry_entries;
     const bool dry_packed = (tp_rank == 0)
@@ -3824,10 +3839,10 @@ void Inkling2Model::forward_batch_verify_greedy(
         forward_batch_verify_internal(B, L);
     }
     const int D = cfg.hidden_size;
-    if (unembed_fp4 && T <= kSampledVerifyMaxRows) {
+    if (unembed_fp4 && T <= max_logit_rows) {
         launch_nvfp4_w4a4_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, T, vocab_local, D, stream);
         launch_batched_argmax_val(d_logits, d_out_token, d_out_val, T, vocab_local, vocab_start, 0.0f, stream);
-    } else if (T >= 16 && T <= kSampledVerifyMaxRows) {
+    } else if (T >= 16 && T <= max_logit_rows) {
         if (unembed_bf16x) {
             launch_bf16x_lm_head(d_mlp_in, unembed_bf16x, d_logits, T, vocab_local, D, 0.0f, stream);
         } else {
@@ -3887,10 +3902,10 @@ void Inkling2Model::forward_batch_verify_logits(
     const size_t V = (size_t)cfg.unpadded_vocab_size;
     if (tp_rank == 0) h_logits.resize((size_t)T * V);
     const int D = cfg.hidden_size;
-    if (unembed_fp4 && T <= kSampledVerifyMaxRows) {
+    if (unembed_fp4 && T <= max_logit_rows) {
         launch_nvfp4_w4a16_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, T, vocab_local, D, stream);
         tp_gather_logits(T, d_logits, 0, h_logits);
-    } else if (T >= 16 && T <= kSampledVerifyMaxRows) {
+    } else if (T >= 16 && T <= max_logit_rows) {
         if (unembed_bf16x) {
             launch_bf16x_lm_head(d_mlp_in, unembed_bf16x, d_logits, T, vocab_local, D, 0.0f, stream);
         } else {
@@ -3991,9 +4006,9 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
         dry_off_ptr = d_dry_offsets;
     }
     const bool use_full_head =
-        (unembed_fp4 != nullptr && T <= kSampledVerifyMaxRows) ||
-        (unembed_bf16x != nullptr && T >= 9 && T <= kSampledVerifyMaxRows) ||
-        (T >= 16 && T <= kSampledVerifyMaxRows);
+        (unembed_fp4 != nullptr && T <= max_logit_rows) ||
+        (unembed_bf16x != nullptr && T >= 9 && T <= max_logit_rows) ||
+        (T >= 16 && T <= max_logit_rows);
     const bool use_bf16_logits = use_full_head && tp_size == 1 && !any_force_cpu &&
         ((unembed_fp4 != nullptr && T >= 32) || (unembed_fp4 == nullptr && unembed_w_local != nullptr && T > 64));
     if (use_full_head) {

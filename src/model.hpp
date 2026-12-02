@@ -295,6 +295,7 @@ public:
     int32_t* h_moe_packed_tok = nullptr;
     float* h_moe_packed_wt = nullptr;
     float* d_logits = nullptr;         // [8 * vocab_size] (supports batched verify up to 8)
+    int max_logit_rows = 0;
     int32_t* d_out_token = nullptr;    // [8]
     float* d_out_val = nullptr;
     SampledRowSummary* d_sampled_summaries = nullptr;
