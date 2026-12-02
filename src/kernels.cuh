@@ -134,6 +134,13 @@ void launch_ctrl_pair_rms_down_tc_bf16(
     __nv_bfloat16* ctrl_h,
     int T, int D, int rank, float eps, cudaStream_t stream);
 
+void launch_ctrl_pair_rms_down_qkv_tc_bf16(
+    const __nv_bfloat16* dest0, const __nv_bfloat16* dest1, const __nv_bfloat16* dest2,
+    const __nv_bfloat16* msg0, const __nv_bfloat16* msg1, const __nv_bfloat16* msg2,
+    const __nv_bfloat16* w0, const __nv_bfloat16* w1, const __nv_bfloat16* w2,
+    __nv_bfloat16* out0, __nv_bfloat16* out1, __nv_bfloat16* out2,
+    int T, int D, int rank, float eps, cudaStream_t stream);
+
 void launch_ctrl_up_blend_rmsnorm_tc_bf16(
     const __nv_bfloat16* ctrl_h,
     const __nv_bfloat16* gain_w,
