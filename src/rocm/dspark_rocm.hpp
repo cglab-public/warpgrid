@@ -115,6 +115,8 @@ public:
     bool use_hip_graph = true;
     hipGraphExec_t draft_graphs[kMaxDFlash2Slots][8] = {};
     bool draft_warmed[kMaxDFlash2Slots][8] = {};
+    hipGraphExec_t batch_draft_graphs[kMaxDFlash2Slots + 1][8] = {};
+    bool batch_draft_warmed[kMaxDFlash2Slots + 1][8] = {};
 
     std::vector<void*> allocs;
 

@@ -28,6 +28,11 @@ DSparkDrafterRocm::~DSparkDrafterRocm() {
             if (draft_graphs[s][k]) (void)hipGraphExecDestroy(draft_graphs[s][k]);
         }
     }
+    for (int b = 0; b <= kMaxDFlash2Slots; ++b) {
+        for (int k = 0; k < 8; ++k) {
+            if (batch_draft_graphs[b][k]) (void)hipGraphExecDestroy(batch_draft_graphs[b][k]);
+        }
+    }
     for (void* p : allocs) {
         if (p) (void)hipFree(p);
     }
@@ -43,7 +48,7 @@ void* DSparkDrafterRocm::alloc_gpu(size_t bytes) {
 void DSparkDrafterRocm::linear_bf16(
     const __hip_bfloat16* X, const __hip_bfloat16* W, __hip_bfloat16* Y, int M, int N, int K)
 {
-    if (rocm_is_wave64() && M <= 8 && (K & 7) == 0) {
+    if (rocm_is_wave64() && M <= 2 && (K & 7) == 0) {
         launch_bf16_gemv(X, W, Y, M, N, K, stream);
         return;
     }
@@ -61,7 +66,7 @@ void DSparkDrafterRocm::linear_bf16(
 void DSparkDrafterRocm::linear_bf16_to_fp32(
     const __hip_bfloat16* X, const __hip_bfloat16* W, float* Y, int M, int N, int K)
 {
-    if (rocm_is_wave64() && M <= 8 && (K & 7) == 0) {
+    if (rocm_is_wave64() && M <= 2 && (K & 7) == 0) {
         launch_bf16_gemv_fp32(X, W, Y, M, N, K, stream);
         return;
     }
@@ -477,54 +482,77 @@ void DSparkDrafterRocm::draft_tokens_batch(
     }
     CHECK_HIP_DF(hipMemcpyAsync(d_df2_sel_params, sp_vec.data(), (size_t)B_seq * sizeof(DFlash2SelectParams), hipMemcpyHostToDevice, stream));
 
-    launch_embed_norm(d_blk_toks, target_embed_w, target_embed_norm_w, df2_res, B_tot, D, df2_eps, stream);
+    auto run_body = [&]() {
+        launch_embed_norm(d_blk_toks, target_embed_w, target_embed_norm_w, df2_res, B_tot, D, df2_eps, stream);
 
-    for (int i = 0; i < df2_num_layers; ++i) {
-        const auto& lw = df2_layers[i];
-        launch_rmsnorm(df2_res, lw.input_ln, df2_x, B_tot, D, df2_eps, stream);
-        linear_bf16(df2_x, lw.attn_conv_proj, df2_dyn, B_tot, dyn_dim, D);
-        launch_dflash2_grouped_dyn_conv_batched(df2_x, lw.attn_conv_base, df2_dyn, df2_xc, B_seq, blk, D, df2_group_size, 0, stream);
+        for (int i = 0; i < df2_num_layers; ++i) {
+            const auto& lw = df2_layers[i];
+            launch_rmsnorm(df2_res, lw.input_ln, df2_x, B_tot, D, df2_eps, stream);
+            linear_bf16(df2_x, lw.attn_conv_proj, df2_dyn, B_tot, dyn_dim, D);
+            launch_dflash2_grouped_dyn_conv_batched(df2_x, lw.attn_conv_base, df2_dyn, df2_xc, B_seq, blk, D, df2_group_size, 0, stream);
 
-        linear_bf16(df2_xc, lw.q_proj, df2_q, B_tot, q_dim, D);
-        linear_bf16(df2_xc, lw.k_proj, df2_k, B_tot, kv_dim, D);
-        linear_bf16(df2_xc, lw.v_proj, df2_v, B_tot, kv_dim, D);
+            linear_bf16(df2_xc, lw.q_proj, df2_q, B_tot, q_dim, D);
+            linear_bf16(df2_xc, lw.k_proj, df2_k, B_tot, kv_dim, D);
+            linear_bf16(df2_xc, lw.v_proj, df2_v, B_tot, kv_dim, D);
 
-        launch_dflash2_qk_norm_rope_batched(
-            df2_q, df2_k, lw.q_norm, lw.k_norm,
-            d_anchor_pos, B_seq, blk, df2_heads, df2_kv_heads, df2_head_dim,
-            df2_rope_theta, df2_eps, stream);
+            launch_dflash2_qk_norm_rope_batched(
+                df2_q, df2_k, lw.q_norm, lw.k_norm,
+                d_anchor_pos, B_seq, blk, df2_heads, df2_kv_heads, df2_head_dim,
+                df2_rope_theta, df2_eps, stream);
 
-        launch_dflash2_block_attn_batched(
-            df2_q, df2_k, df2_v, df2_k_cache[i], df2_v_cache[i], df2_attn_out,
-            d_slot_ids, d_anchor_pos, B_seq, blk, df2_kv_cap, df2_window,
-            df2_heads, df2_kv_heads, df2_head_dim, stream);
+            launch_dflash2_block_attn_batched(
+                df2_q, df2_k, df2_v, df2_k_cache[i], df2_v_cache[i], df2_attn_out,
+                d_slot_ids, d_anchor_pos, B_seq, blk, df2_kv_cap, df2_window,
+                df2_heads, df2_kv_heads, df2_head_dim, stream);
 
-        linear_bf16(df2_attn_out, lw.o_proj, df2_proj_out, B_tot, D, q_dim);
-        launch_dflash2_grouped_dyn_conv_batched(df2_proj_out, lw.attn_conv_base + 2 * D, df2_dyn, df2_xc, B_seq, blk, D, df2_group_size, 1, stream);
-        launch_add_bf16(df2_res, df2_xc, df2_res, B_tot * D, stream);
+            linear_bf16(df2_attn_out, lw.o_proj, df2_proj_out, B_tot, D, q_dim);
+            launch_dflash2_grouped_dyn_conv_batched(df2_proj_out, lw.attn_conv_base + 2 * D, df2_dyn, df2_xc, B_seq, blk, D, df2_group_size, 1, stream);
+            launch_add_bf16(df2_res, df2_xc, df2_res, B_tot * D, stream);
 
-        launch_rmsnorm(df2_res, lw.post_ln, df2_x, B_tot, D, df2_eps, stream);
-        linear_bf16(df2_x, lw.mlp_conv_proj, df2_dyn, B_tot, dyn_dim, D);
-        launch_dflash2_grouped_dyn_conv_batched(df2_x, lw.mlp_conv_base, df2_dyn, df2_xc, B_seq, blk, D, df2_group_size, 0, stream);
+            launch_rmsnorm(df2_res, lw.post_ln, df2_x, B_tot, D, df2_eps, stream);
+            linear_bf16(df2_x, lw.mlp_conv_proj, df2_dyn, B_tot, dyn_dim, D);
+            launch_dflash2_grouped_dyn_conv_batched(df2_x, lw.mlp_conv_base, df2_dyn, df2_xc, B_seq, blk, D, df2_group_size, 0, stream);
 
-        linear_bf16(df2_xc, lw.gate_proj, df2_mlp_g, B_tot, df2_inter, D);
-        linear_bf16(df2_xc, lw.up_proj, df2_mlp_u, B_tot, df2_inter, D);
-        launch_dflash2_silu_mul(df2_mlp_g, df2_mlp_u, df2_mlp_g, B_tot * df2_inter, stream);
-        linear_bf16(df2_mlp_g, lw.down_proj, df2_proj_out, B_tot, D, df2_inter);
+            linear_bf16(df2_xc, lw.gate_proj, df2_mlp_g, B_tot, df2_inter, D);
+            linear_bf16(df2_xc, lw.up_proj, df2_mlp_u, B_tot, df2_inter, D);
+            launch_dflash2_silu_mul(df2_mlp_g, df2_mlp_u, df2_mlp_g, B_tot * df2_inter, stream);
+            linear_bf16(df2_mlp_g, lw.down_proj, df2_proj_out, B_tot, D, df2_inter);
 
-        launch_dflash2_grouped_dyn_conv_batched(df2_proj_out, lw.mlp_conv_base + 2 * D, df2_dyn, df2_xc, B_seq, blk, D, df2_group_size, 1, stream);
-        launch_add_bf16(df2_res, df2_xc, df2_res, B_tot * D, stream);
+            launch_dflash2_grouped_dyn_conv_batched(df2_proj_out, lw.mlp_conv_base + 2 * D, df2_dyn, df2_xc, B_seq, blk, D, df2_group_size, 1, stream);
+            launch_add_bf16(df2_res, df2_xc, df2_res, B_tot * D, stream);
+        }
+
+        launch_dflash2_extract_draft_rows(df2_res, df2_xc, B_seq, blk, nd, D, stream);
+        launch_rmsnorm(df2_xc, df2_final_norm, df2_x, nd_tot, D, df2_eps, stream);
+        linear_bf16_to_fp32(df2_x, d_pruned_unembed, df2_logits, nd_tot, draft_vocab_size, D);
+        linear_bf16(df2_x, df2_sel_hproj, df2_h_sel, nd_tot, df2_sel_rank, D);
+        launch_dflash2_topk16(df2_logits, df2_top_v, df2_top_i, d_draft_to_target, nd_tot, draft_vocab_size, stream);
+        launch_dflash2_select_path_batched(
+            d_anchor_tok, df2_top_v, df2_top_i, df2_h_sel,
+            df2_sel_pred_cb, df2_sel_succ_cb, d_draft_tok, B_seq, nd, df2_sel_rank,
+            stream, d_df2_sel_params, d_df2_q_out);
+    };
+
+    if (use_hip_graph && B_seq >= 2 && B_seq <= kMaxDFlash2Slots && nd >= 1 && nd < 8) {
+        if (!batch_draft_graphs[B_seq][nd]) {
+            if (!batch_draft_warmed[B_seq][nd]) {
+                run_body();
+                batch_draft_warmed[B_seq][nd] = true;
+            } else {
+                hipGraph_t graph = nullptr;
+                CHECK_HIP_DF(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+                run_body();
+                CHECK_HIP_DF(hipStreamEndCapture(stream, &graph));
+                CHECK_HIP_DF(hipGraphInstantiate(&batch_draft_graphs[B_seq][nd], graph, nullptr, nullptr, 0));
+                CHECK_HIP_DF(hipGraphDestroy(graph));
+                CHECK_HIP_DF(hipGraphLaunch(batch_draft_graphs[B_seq][nd], stream));
+            }
+        } else {
+            CHECK_HIP_DF(hipGraphLaunch(batch_draft_graphs[B_seq][nd], stream));
+        }
+    } else {
+        run_body();
     }
-
-    launch_dflash2_extract_draft_rows(df2_res, df2_xc, B_seq, blk, nd, D, stream);
-    launch_rmsnorm(df2_xc, df2_final_norm, df2_x, nd_tot, D, df2_eps, stream);
-    linear_bf16_to_fp32(df2_x, d_pruned_unembed, df2_logits, nd_tot, draft_vocab_size, D);
-    linear_bf16(df2_x, df2_sel_hproj, df2_h_sel, nd_tot, df2_sel_rank, D);
-    launch_dflash2_topk16(df2_logits, df2_top_v, df2_top_i, d_draft_to_target, nd_tot, draft_vocab_size, stream);
-    launch_dflash2_select_path_batched(
-        d_anchor_tok, df2_top_v, df2_top_i, df2_h_sel,
-        df2_sel_pred_cb, df2_sel_succ_cb, d_draft_tok, B_seq, nd, df2_sel_rank,
-        stream, d_df2_sel_params, d_df2_q_out);
 
     CHECK_HIP_DF(hipMemcpyAsync(h_out_drafts, d_draft_tok, (size_t)nd_tot * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
     if (h_out_q) {

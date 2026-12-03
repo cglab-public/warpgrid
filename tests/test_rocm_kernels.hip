@@ -1712,6 +1712,345 @@ static void test_dflash2_singlepass_topk16_and_indexed() {
     CHECK_HIP(hipFree(dpos));
 }
 
+static void test_moe_fp8_mfma_and_reduce(bool is_gfx950) {
+    std::mt19937 rng(901);
+    std::uniform_real_distribution<float> fdist(-0.4f, 0.4f);
+    std::uniform_int_distribution<int> u8dist(0, 255);
+    std::uniform_int_distribution<int> scdist(52, 64);
+    std::uniform_int_distribution<int> e8dist(125, 128);
+
+    const int T = 16, D = 256, inter = 128, E = 4, K = 2;
+    const int TK = T * K;
+    const int m_tile = 64;
+    const int max_tiles = (TK + m_tile - 1) / m_tile + E;
+    const float gate_cap = 4.0f, up_cap = 25.0f;
+
+    std::vector<__hip_bfloat16> hx(T * D);
+    for (auto& v : hx) v = h_f2bf(fdist(rng));
+    std::vector<int32_t> topk_ids(TK);
+    std::vector<float> topk_w(TK);
+    for (int t = 0; t < T; ++t) {
+        topk_ids[t * K + 0] = t % E;
+        topk_ids[t * K + 1] = (t + 1) % E;
+        topk_w[t * K + 0] = 0.6f;
+        topk_w[t * K + 1] = 0.4f;
+    }
+
+    std::vector<uint8_t> w13_u8(E * 2 * inter * (D / 2));
+    std::vector<uint8_t> w13_sc(E * 2 * inter * (D / 16));
+    std::vector<float> w13_amax = {1.1f, 0.9f, 1.3f, 1.0f};
+    float w13_denom = 6.0f;
+    std::vector<uint8_t> w2_u8(E * D * (inter / 2));
+    std::vector<uint8_t> w2_sc(E * D * (inter / 16));
+    std::vector<float> w2_amax = {0.9f, 1.2f, 0.8f, 1.0f};
+    float w2_denom = 6.0f;
+    for (auto& b : w13_u8) b = (uint8_t)u8dist(rng);
+    for (auto& b : w13_sc) b = (uint8_t)scdist(rng);
+    for (auto& b : w2_u8) b = (uint8_t)u8dist(rng);
+    for (auto& b : w2_sc) b = (uint8_t)scdist(rng);
+
+    std::vector<uint8_t> mx_w13(E * 2 * inter * D);
+    std::vector<uint8_t> mx_s13(E * 2 * inter * (D / 32));
+    std::vector<uint8_t> mx_w2(E * D * inter);
+    std::vector<uint8_t> mx_s2(E * D * (inter / 32));
+    for (auto& b : mx_w13) b = (uint8_t)((u8dist(rng) & 0x3F) | ((u8dist(rng) & 1) << 7));
+    for (auto& b : mx_s13) b = (uint8_t)e8dist(rng);
+    for (auto& b : mx_w2) b = (uint8_t)((u8dist(rng) & 0x3F) | ((u8dist(rng) & 1) << 7));
+    for (auto& b : mx_s2) b = (uint8_t)e8dist(rng);
+
+    __hip_bfloat16 *dx, *dout_ref, *dout_got, *d_act_bf16, *d_y_exp_bf16, *d_x_perm;
+    int32_t *d_ids, *d_tok_idx, *d_inv_idx, *d_tile_e, *d_tile_off, *d_tile_len, *d_num_tiles;
+    float *d_w, *d_g_perm, *d_act_f32, *d_y_f32, *d_a13, *d_d13, *d_a2, *d_d2;
+    uint8_t *d_w13, *d_s13, *d_w2, *d_s2, *dm13, *dms13, *dm2, *dms2;
+    uint8_t *d_x_fp8, *d_x_sc, *d_act_fp8, *d_act_sc;
+
+    CHECK_HIP(hipMalloc(&dx, hx.size() * 2));
+    CHECK_HIP(hipMalloc(&dout_ref, hx.size() * 2));
+    CHECK_HIP(hipMalloc(&dout_got, hx.size() * 2));
+    CHECK_HIP(hipMalloc(&d_act_bf16, TK * inter * 2));
+    CHECK_HIP(hipMalloc(&d_y_exp_bf16, TK * D * 2));
+    CHECK_HIP(hipMalloc(&d_x_perm, TK * D * 2));
+    CHECK_HIP(hipMalloc(&d_ids, TK * 4));
+    CHECK_HIP(hipMalloc(&d_tok_idx, TK * 4));
+    CHECK_HIP(hipMalloc(&d_inv_idx, TK * 4));
+    CHECK_HIP(hipMalloc(&d_tile_e, max_tiles * 4));
+    CHECK_HIP(hipMalloc(&d_tile_off, max_tiles * 4));
+    CHECK_HIP(hipMalloc(&d_tile_len, max_tiles * 4));
+    CHECK_HIP(hipMalloc(&d_num_tiles, 4));
+    CHECK_HIP(hipMalloc(&d_w, TK * 4));
+    CHECK_HIP(hipMalloc(&d_g_perm, TK * 4));
+    CHECK_HIP(hipMalloc(&d_act_f32, TK * inter * 4));
+    CHECK_HIP(hipMalloc(&d_y_f32, T * D * 4));
+    CHECK_HIP(hipMalloc(&d_a13, E * 4));
+    CHECK_HIP(hipMalloc(&d_d13, 4));
+    CHECK_HIP(hipMalloc(&d_a2, E * 4));
+    CHECK_HIP(hipMalloc(&d_d2, 4));
+    CHECK_HIP(hipMalloc(&d_w13, w13_u8.size()));
+    CHECK_HIP(hipMalloc(&d_s13, w13_sc.size()));
+    CHECK_HIP(hipMalloc(&d_w2, w2_u8.size()));
+    CHECK_HIP(hipMalloc(&d_s2, w2_sc.size()));
+    CHECK_HIP(hipMalloc(&dm13, mx_w13.size()));
+    CHECK_HIP(hipMalloc(&dms13, mx_s13.size()));
+    CHECK_HIP(hipMalloc(&dm2, mx_w2.size()));
+    CHECK_HIP(hipMalloc(&dms2, mx_s2.size()));
+    CHECK_HIP(hipMalloc(&d_x_fp8, TK * D));
+    CHECK_HIP(hipMalloc(&d_x_sc, TK * (D / 128)));
+    CHECK_HIP(hipMalloc(&d_act_fp8, TK * inter));
+    CHECK_HIP(hipMalloc(&d_act_sc, TK * (inter / 128)));
+
+    CHECK_HIP(hipMemcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_ids, topk_ids.data(), TK * 4, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_w, topk_w.data(), TK * 4, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_w13, w13_u8.data(), w13_u8.size(), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_s13, w13_sc.data(), w13_sc.size(), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_a13, w13_amax.data(), E * 4, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_d13, &w13_denom, 4, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_w2, w2_u8.data(), w2_u8.size(), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_s2, w2_sc.data(), w2_sc.size(), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_a2, w2_amax.data(), E * 4, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_d2, &w2_denom, 4, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dm13, mx_w13.data(), mx_w13.size(), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dms13, mx_s13.data(), mx_s13.size(), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dm2, mx_w2.data(), mx_w2.size(), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dms2, mx_s2.data(), mx_s2.size(), hipMemcpyHostToDevice));
+
+    std::vector<__hip_bfloat16> href_bf(T * D), hgot_bf(T * D);
+    if (is_gfx950) {
+        ink::launch_moe_nvfp4(dx, d_ids, d_w, d_w13, d_s13, d_a13, d_d13,
+                              d_w2, d_s2, d_a2, d_d2, d_act_f32, dout_ref,
+                              T, D, inter, K, gate_cap, up_cap, nullptr);
+        ink::launch_moe_build_tiles_gpu(d_ids, d_w, d_tok_idx, d_g_perm,
+                                        d_tile_e, d_tile_off, d_tile_len, d_num_tiles,
+                                        T, K, E, m_tile, nullptr, d_inv_idx);
+        ink::launch_gather_bf16_to_fp8_128(dx, d_tok_idx, d_x_fp8, d_x_sc, TK, D, nullptr);
+        ink::launch_moe_nvfp4_grouped_fp8_mfma(
+            d_x_fp8, d_x_sc, d_g_perm,
+            d_tile_e, d_tile_off, d_tile_len, d_num_tiles, max_tiles,
+            d_w13, d_s13, d_a13, d_d13,
+            d_w2, d_s2, d_a2, d_d2,
+            d_act_bf16, d_act_fp8, d_act_sc, d_y_exp_bf16,
+            TK, D, inter, gate_cap, up_cap, nullptr);
+        ink::launch_moe_reduce_topk_bf16(d_y_exp_bf16, d_inv_idx, dout_got, T, D, K, nullptr);
+        CHECK_HIP(hipDeviceSynchronize());
+
+        CHECK_HIP(hipMemcpy(href_bf.data(), dout_ref, href_bf.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hgot_bf.data(), dout_got, hgot_bf.size() * 2, hipMemcpyDeviceToHost));
+        double num_nv = 0.0, den_nv = 0.0;
+        for (int i = 0; i < T * D; ++i) {
+            double r = h_bf2f(href_bf[i]);
+            double g = h_bf2f(hgot_bf[i]);
+            num_nv += (r - g) * (r - g);
+            den_nv += r * r;
+        }
+        double rel_nv = std::sqrt(num_nv / std::max(den_nv, 1e-12));
+        check_true("moe_nvfp4_grouped_fp8_mfma_rel_err", rel_nv < 0.08);
+    }
+
+    ink::launch_moe_mxfp8(dx, d_ids, d_w, dm13, dms13, dm2, dms2, d_act_f32, dout_ref,
+                          T, D, inter, K, gate_cap, up_cap, nullptr);
+    CHECK_HIP(hipDeviceSynchronize());
+    CHECK_HIP(hipMemcpy(href_bf.data(), dout_ref, href_bf.size() * 2, hipMemcpyDeviceToHost));
+    if (is_gfx950) {
+        ink::launch_moe_mxfp8_grouped_fp8_mfma(
+            d_x_fp8, d_x_sc, d_g_perm,
+            d_tile_e, d_tile_off, d_tile_len, d_num_tiles, max_tiles,
+            dm13, dms13, dm2, dms2,
+            d_act_bf16, d_act_fp8, d_act_sc, d_y_exp_bf16,
+            TK, D, inter, gate_cap, up_cap, nullptr);
+        ink::launch_moe_reduce_topk_bf16(d_y_exp_bf16, d_inv_idx, dout_got, T, D, K, nullptr);
+        CHECK_HIP(hipDeviceSynchronize());
+
+        CHECK_HIP(hipMemcpy(hgot_bf.data(), dout_got, hgot_bf.size() * 2, hipMemcpyDeviceToHost));
+        double num_mx = 0.0, den_mx = 0.0;
+        for (int i = 0; i < T * D; ++i) {
+            double r = h_bf2f(href_bf[i]);
+            double g = h_bf2f(hgot_bf[i]);
+            num_mx += (r - g) * (r - g);
+            den_mx += r * r;
+        }
+        double rel_mx = std::sqrt(num_mx / std::max(den_mx, 1e-12));
+        check_true("moe_mxfp8_grouped_fp8_mfma_rel_err", rel_mx < 0.08);
+    }
+
+    const int m_tile16 = 16;
+    const int max_tiles16 = (TK + m_tile16 - 1) / m_tile16 + E;
+    int32_t *d_te16, *d_to16, *d_tl16;
+    CHECK_HIP(hipMalloc(&d_te16, max_tiles16 * 4));
+    CHECK_HIP(hipMalloc(&d_to16, max_tiles16 * 4));
+    CHECK_HIP(hipMalloc(&d_tl16, max_tiles16 * 4));
+    ink::launch_moe_build_tiles_gpu(d_ids, d_w, d_tok_idx, d_g_perm,
+                                    d_te16, d_to16, d_tl16, d_num_tiles,
+                                    T, K, E, m_tile16, nullptr);
+    ink::launch_gather_bf16(dx, d_tok_idx, d_x_perm, TK, D, nullptr);
+    CHECK_HIP(hipMemset(d_y_f32, 0, T * D * 4));
+    ink::launch_moe_mxfp8_grouped_smallm(
+        d_x_perm, d_tok_idx, d_g_perm,
+        d_te16, d_to16, d_tl16, d_num_tiles, max_tiles16,
+        dm13, dms13, dm2, dms2,
+        d_act_bf16, d_y_f32,
+        D, inter, gate_cap, up_cap, nullptr);
+    ink::launch_fp32_to_bf16(d_y_f32, dout_got, T * D, nullptr);
+    CHECK_HIP(hipDeviceSynchronize());
+
+    CHECK_HIP(hipMemcpy(hgot_bf.data(), dout_got, hgot_bf.size() * 2, hipMemcpyDeviceToHost));
+    std::vector<float> ref_sm(T * D), got_sm(T * D);
+    for (int i = 0; i < T * D; ++i) {
+        ref_sm[i] = h_bf2f(href_bf[i]);
+        got_sm[i] = h_bf2f(hgot_bf[i]);
+    }
+    check_close("moe_mxfp8_grouped_smallm_mfma16", got_sm, ref_sm, 2e-1f);
+
+    CHECK_HIP(hipFree(d_te16));
+    CHECK_HIP(hipFree(d_to16));
+    CHECK_HIP(hipFree(d_tl16));
+    CHECK_HIP(hipFree(dx));
+    CHECK_HIP(hipFree(dout_ref));
+    CHECK_HIP(hipFree(dout_got));
+    CHECK_HIP(hipFree(d_act_bf16));
+    CHECK_HIP(hipFree(d_y_exp_bf16));
+    CHECK_HIP(hipFree(d_x_perm));
+    CHECK_HIP(hipFree(d_ids));
+    CHECK_HIP(hipFree(d_tok_idx));
+    CHECK_HIP(hipFree(d_inv_idx));
+    CHECK_HIP(hipFree(d_tile_e));
+    CHECK_HIP(hipFree(d_tile_off));
+    CHECK_HIP(hipFree(d_tile_len));
+    CHECK_HIP(hipFree(d_num_tiles));
+    CHECK_HIP(hipFree(d_w));
+    CHECK_HIP(hipFree(d_g_perm));
+    CHECK_HIP(hipFree(d_act_f32));
+    CHECK_HIP(hipFree(d_y_f32));
+    CHECK_HIP(hipFree(d_a13));
+    CHECK_HIP(hipFree(d_d13));
+    CHECK_HIP(hipFree(d_a2));
+    CHECK_HIP(hipFree(d_d2));
+    CHECK_HIP(hipFree(d_w13));
+    CHECK_HIP(hipFree(d_s13));
+    CHECK_HIP(hipFree(d_w2));
+    CHECK_HIP(hipFree(d_s2));
+    CHECK_HIP(hipFree(dm13));
+    CHECK_HIP(hipFree(dms13));
+    CHECK_HIP(hipFree(dm2));
+    CHECK_HIP(hipFree(dms2));
+    CHECK_HIP(hipFree(d_x_fp8));
+    CHECK_HIP(hipFree(d_x_sc));
+    CHECK_HIP(hipFree(d_act_fp8));
+    CHECK_HIP(hipFree(d_act_sc));
+}
+
+static void test_nvfp4_gemv_dual() {
+    std::mt19937 rng(902);
+    std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+    std::uniform_int_distribution<int> u8dist(0, 255);
+    std::uniform_int_distribution<int> scdist(48, 68);
+
+    const int M = 4, K = 512, N1 = 192, N2 = 128;
+    std::vector<__hip_bfloat16> hx(M * K);
+    for (auto& v : hx) v = h_f2bf(fdist(rng));
+    std::vector<uint8_t> w1(N1 * (K / 2)), s1(N1 * (K / 16));
+    std::vector<uint8_t> w2(N2 * (K / 2)), s2(N2 * (K / 16));
+    for (auto& b : w1) b = (uint8_t)u8dist(rng);
+    for (auto& b : s1) b = (uint8_t)scdist(rng);
+    for (auto& b : w2) b = (uint8_t)u8dist(rng);
+    for (auto& b : s2) b = (uint8_t)scdist(rng);
+
+    __hip_bfloat16 *dx, *dy1_ref, *dy2_ref, *dy1_got, *dy2_got;
+    uint8_t *dw1, *ds1, *dw2, *ds2;
+    CHECK_HIP(hipMalloc(&dx, hx.size() * 2));
+    CHECK_HIP(hipMalloc(&dy1_ref, M * N1 * 2));
+    CHECK_HIP(hipMalloc(&dy2_ref, M * N2 * 2));
+    CHECK_HIP(hipMalloc(&dy1_got, M * N1 * 2));
+    CHECK_HIP(hipMalloc(&dy2_got, M * N2 * 2));
+    CHECK_HIP(hipMalloc(&dw1, w1.size()));
+    CHECK_HIP(hipMalloc(&ds1, s1.size()));
+    CHECK_HIP(hipMalloc(&dw2, w2.size()));
+    CHECK_HIP(hipMalloc(&ds2, s2.size()));
+
+    CHECK_HIP(hipMemcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dw1, w1.data(), w1.size(), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(ds1, s1.data(), s1.size(), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dw2, w2.data(), w2.size(), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(ds2, s2.data(), s2.size(), hipMemcpyHostToDevice));
+
+    ink::launch_nvfp4_gemv(dx, dw1, ds1, dy1_ref, M, N1, K, nullptr);
+    ink::launch_nvfp4_gemv(dx, dw2, ds2, dy2_ref, M, N2, K, nullptr);
+    ink::launch_nvfp4_gemv_dual(dx, dw1, ds1, dy1_got, N1, dw2, ds2, dy2_got, N2, M, K, nullptr);
+    CHECK_HIP(hipDeviceSynchronize());
+
+    std::vector<__hip_bfloat16> hy1r(M * N1), hy1g(M * N1), hy2r(M * N2), hy2g(M * N2);
+    CHECK_HIP(hipMemcpy(hy1r.data(), dy1_ref, hy1r.size() * 2, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(hy1g.data(), dy1_got, hy1g.size() * 2, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(hy2r.data(), dy2_ref, hy2r.size() * 2, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(hy2g.data(), dy2_got, hy2g.size() * 2, hipMemcpyDeviceToHost));
+
+    std::vector<float> f1r(M * N1), f1g(M * N1), f2r(M * N2), f2g(M * N2);
+    for (int i = 0; i < M * N1; ++i) { f1r[i] = h_bf2f(hy1r[i]); f1g[i] = h_bf2f(hy1g[i]); }
+    for (int i = 0; i < M * N2; ++i) { f2r[i] = h_bf2f(hy2r[i]); f2g[i] = h_bf2f(hy2g[i]); }
+    check_close("nvfp4_gemv_dual_y1", f1g, f1r, 1e-2f);
+    check_close("nvfp4_gemv_dual_y2", f2g, f2r, 1e-2f);
+
+    CHECK_HIP(hipFree(dx));
+    CHECK_HIP(hipFree(dy1_ref));
+    CHECK_HIP(hipFree(dy2_ref));
+    CHECK_HIP(hipFree(dy1_got));
+    CHECK_HIP(hipFree(dy2_got));
+    CHECK_HIP(hipFree(dw1));
+    CHECK_HIP(hipFree(ds1));
+    CHECK_HIP(hipFree(dw2));
+    CHECK_HIP(hipFree(ds2));
+}
+
+static void test_dflash2_topk16_part_merge_large_v() {
+    std::mt19937 rng(903);
+    std::uniform_real_distribution<float> fdist(-5.0f, 5.0f);
+    const int M = 4, V = 65536;
+    std::vector<float> hlogits(M * V);
+    for (int m = 0; m < M; ++m) {
+        for (int v = 0; v < V; ++v) hlogits[m * V + v] = fdist(rng);
+        for (int k = 0; k < 16; ++k) {
+            int pos = (m * 9973 + k * 3571 + 17) % V;
+            hlogits[m * V + pos] = 20.0f - (float)k * 0.5f;
+        }
+    }
+
+    float* dlogits;
+    int32_t* d_ids;
+    float* d_vals;
+    CHECK_HIP(hipMalloc(&dlogits, hlogits.size() * 4));
+    CHECK_HIP(hipMalloc(&d_ids, M * 16 * 4));
+    CHECK_HIP(hipMalloc(&d_vals, M * 16 * 4));
+    CHECK_HIP(hipMemcpy(dlogits, hlogits.data(), hlogits.size() * 4, hipMemcpyHostToDevice));
+
+    ink::launch_dflash2_topk16(dlogits, d_vals, d_ids, nullptr, M, V, nullptr);
+    CHECK_HIP(hipDeviceSynchronize());
+
+    std::vector<int32_t> got_ids(M * 16);
+    std::vector<float> got_vals(M * 16);
+    CHECK_HIP(hipMemcpy(got_ids.data(), d_ids, got_ids.size() * 4, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(got_vals.data(), d_vals, got_vals.size() * 4, hipMemcpyDeviceToHost));
+
+    bool ok = true;
+    for (int m = 0; m < M; ++m) {
+        std::vector<std::pair<float, int>> pairs(V);
+        for (int v = 0; v < V; ++v) pairs[v] = {hlogits[m * V + v], v};
+        std::partial_sort(pairs.begin(), pairs.begin() + 16, pairs.end(),
+                          [](const auto& a, const auto& b) {
+                              return a.first != b.first ? a.first > b.first : a.second < b.second;
+                          });
+        for (int k = 0; k < 16; ++k) {
+            if (got_ids[m * 16 + k] != pairs[k].second ||
+                std::fabs(got_vals[m * 16 + k] - pairs[k].first) > 1e-4f) {
+                ok = false;
+            }
+        }
+    }
+    check_true("dflash2_topk16_part_merge_large_v", ok);
+
+    CHECK_HIP(hipFree(dlogits));
+    CHECK_HIP(hipFree(d_ids));
+    CHECK_HIP(hipFree(d_vals));
+}
+
 int main() {
     hipDeviceProp_t prop{};
     CHECK_HIP(hipGetDeviceProperties(&prop, 0));
@@ -1734,6 +2073,10 @@ int main() {
     test_qrgs_and_kv_sconv_prep_fused();
     test_rollback_conv_states_batch();
     test_dflash2_singlepass_topk16_and_indexed();
+    bool is_gfx950 = std::strstr(prop.gcnArchName, "gfx950") != nullptr;
+    test_moe_fp8_mfma_and_reduce(is_gfx950);
+    test_nvfp4_gemv_dual();
+    test_dflash2_topk16_part_merge_large_v();
 
     printf("=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
