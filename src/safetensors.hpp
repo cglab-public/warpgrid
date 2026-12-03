@@ -32,6 +32,7 @@ struct TensorMeta {
 class SafetensorsFile {
     struct Shard {
         int fd = -1;
+        int fd_nocache = -1;
         void* mapped = nullptr;
         size_t file_size = 0;
         size_t data_base = 0;
@@ -203,6 +204,16 @@ class SafetensorsFile {
 
             Shard sh;
             sh.fd = fd;
+#ifdef __APPLE__
+            int fd_nc = ::open(path.c_str(), O_RDONLY);
+            if (fd_nc >= 0) {
+                if (::fcntl(fd_nc, F_NOCACHE, 1) == 0) {
+                    sh.fd_nocache = fd_nc;
+                } else {
+                    ::close(fd_nc);
+                }
+            }
+#endif
             sh.mapped = mapped;
             sh.file_size = file_size;
             sh.data_base = data_base;
@@ -272,6 +283,9 @@ public:
             }
             if (sh.fd >= 0) {
                 ::close(sh.fd);
+            }
+            if (sh.fd_nocache >= 0) {
+                ::close(sh.fd_nocache);
             }
         }
         shards_.clear();
@@ -478,6 +492,17 @@ public:
         if (nbytes == 0) return;
         const auto& sh = shards_.at(m.shard_idx);
         pread_exact(sh.fd, dst, nbytes, static_cast<off_t>(sh.data_base + m.offset + byte_offset), name);
+    }
+
+    void pread_nocache_slice(const std::string& name, size_t byte_offset, void* dst, size_t nbytes) const {
+        const auto& m = info(name);
+        if (byte_offset > m.nbytes || nbytes > m.nbytes - byte_offset) {
+            throw std::runtime_error("Slice out of bounds for " + name);
+        }
+        if (nbytes == 0) return;
+        const auto& sh = shards_.at(m.shard_idx);
+        int use_fd = (sh.fd_nocache >= 0) ? sh.fd_nocache : sh.fd;
+        pread_exact(use_fd, dst, nbytes, static_cast<off_t>(sh.data_base + m.offset + byte_offset), name);
     }
 
     void advise_dontneed() const noexcept {
