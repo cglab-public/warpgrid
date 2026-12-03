@@ -4395,6 +4395,13 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             int orig_slots = max_slots;
             int orig_seq = max_seq_len;
             mem_plan = plan_metal_memory(pin);
+            if (mem_plan.budget_impossible) {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg),
+                    "Requested --vram-budget %.2f GiB is smaller than minimum resident Metal requirement %.2f GiB",
+                    vram_budget_gb, mem_plan.min_required_gib);
+                throw std::runtime_error(msg);
+            }
             impl_->gpu_low_mem = mem_plan.gpu_low_mem;
             max_slots = mem_plan.final_slots;
             max_seq_len = mem_plan.final_seq;
@@ -5094,6 +5101,8 @@ uint64_t Inkling2Model::compute_model_fingerprint(const std::string& model_dir) 
     mix_file(model_dir + "/tokenizer.json");
 
     mix(0u);
+    uint64_t dense_fp8_only = (impl_->gpu_low_mem || (!impl_->layers.empty() && impl_->layers[0].w_qrgs == nil)) ? 1u : 0u;
+    mix(dense_fp8_only);
     mix(static_cast<uint64_t>(dense_nvfp4 ? 1 : 0));
     mix(static_cast<uint64_t>(tp_size));
     mix(static_cast<uint64_t>(cfg.num_key_value_heads));

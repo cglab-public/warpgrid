@@ -41,6 +41,7 @@ struct MetalMemoryPlanInput {
 struct MetalMemoryPlan {
     bool gpu_low_mem = false;
     bool enable_cold_moe = false;
+    bool budget_impossible = false;
     int num_cold_outer_layers = 0;
     int cold_pool_slots = 0;
     int final_slots = 1;
@@ -49,6 +50,7 @@ struct MetalMemoryPlan {
     double wired_budget_gib = 0.0;
     double avail_kv_gib = 0.0;
     double est_kv_gib = 0.0;
+    double min_required_gib = 0.0;
 };
 
 inline double estimate_metal_kv_gib(const MetalMemoryPlanInput& in, int slots, int seq, int snaps) {
@@ -142,9 +144,19 @@ inline MetalMemoryPlan plan_metal_memory(const MetalMemoryPlanInput& in) {
         min_pool_gib = (double)min_pool_slots * per_expert_gib;
     }
 
+    int min_snaps = in.ssd_cache_enabled ? 1 : 0;
+    double min_kv_gib = estimate_metal_kv_gib(in, 1, 2048, min_snaps);
+    plan.min_required_gib = resident_base_gib + min_pool_gib + min_kv_gib;
+    if (in.vram_budget_gb > 0.0 && plan.min_required_gib > in.vram_budget_gb) {
+        plan.budget_impossible = true;
+        plan.enable_cold_moe = false;
+        plan.wired_budget_gib = hybrid_budget_gib;
+        return plan;
+    }
+
     plan.enable_cold_moe = true;
     plan.wired_budget_gib = hybrid_budget_gib;
-    plan.avail_kv_gib = std::max(0.5, hybrid_budget_gib - resident_base_gib - min_pool_gib);
+    plan.avail_kv_gib = std::max(min_kv_gib, hybrid_budget_gib - resident_base_gib - min_pool_gib);
 
     auto hybrid_snaps = [&](int slots) -> int {
         if (plan.gpu_low_mem && slots == 1) return 1;

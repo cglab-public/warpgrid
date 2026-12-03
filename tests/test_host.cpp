@@ -2811,10 +2811,18 @@ static void test_metal_smallbox_memory_planner_and_lru() {
     auto pm5 = ink::plan_metal_memory(m5max);
     EXPECT_TRUE(!pm5.gpu_low_mem);
     EXPECT_TRUE(!pm5.enable_cold_moe);
+    EXPECT_TRUE(!pm5.budget_impossible);
     EXPECT_EQ(pm5.num_cold_outer_layers, 0);
     EXPECT_EQ(pm5.cold_pool_slots, 0);
     EXPECT_EQ(pm5.final_slots, 4);
     EXPECT_EQ(pm5.final_seq, 65536);
+
+    auto m4_impossible = m4_64k;
+    m4_impossible.vram_budget_gb = 4.0;
+    auto pimp = ink::plan_metal_memory(m4_impossible);
+    EXPECT_TRUE(pimp.budget_impossible);
+    EXPECT_TRUE(!pimp.enable_cold_moe);
+    EXPECT_TRUE(pimp.min_required_gib > 4.0);
 
     ink::MetalColdExpertLru lru;
     lru.init(4);
