@@ -36,6 +36,7 @@ struct MetalMemoryPlanInput {
     bool no_hybrid_flag = false;
     double vram_budget_gb = 0.0;
     bool ssd_cache_enabled = false;
+    bool kv_int4 = false;
 };
 
 struct MetalMemoryPlan {
@@ -55,8 +56,10 @@ struct MetalMemoryPlan {
 
 inline double estimate_metal_kv_gib(const MetalMemoryPlanInput& in, int slots, int seq, int snaps) {
     constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-    double g_bytes = (double)in.n_global_visits * slots * seq *
-                     (2.0 * in.kv_dim + 2.0 * in.num_kv_heads * 4.0);
+    double g_per_tok = in.kv_int4
+        ? (1.0625 * (double)in.kv_dim + 4.25 * (double)in.num_kv_heads)
+        : (2.0 * (double)in.kv_dim + 2.0 * (double)in.num_kv_heads * 4.0);
+    double g_bytes = (double)in.n_global_visits * slots * seq * g_per_tok;
     double l_bytes = (double)in.n_local_visits * (slots + snaps) *
                      (in.sliding_window_size + in.max_batch_tokens) * 2.0 * in.kv_dim * 2.0;
     double d_bytes = 0.0;

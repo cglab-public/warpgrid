@@ -2838,6 +2838,19 @@ static void test_metal_smallbox_memory_planner_and_lru() {
     EXPECT_TRUE(pshrink.enable_cold_moe);
     EXPECT_TRUE(pshrink.cold_pool_slots >= 64 && pshrink.cold_pool_slots < 128);
 
+    auto m4_128k_fp8 = m4_64k;
+    m4_128k_fp8.kv_int4 = false;
+    auto m4_128k_i4 = m4_64k;
+    m4_128k_i4.requested_seq = 131072;
+    m4_128k_i4.kv_int4 = true;
+    double kv_fp8_128k = ink::estimate_metal_kv_gib(m4_128k_fp8, 1, 131072, 0);
+    double kv_i4_128k = ink::estimate_metal_kv_gib(m4_128k_i4, 1, 131072, 0);
+    double kv_ratio = kv_fp8_128k / kv_i4_128k;
+    EXPECT_TRUE(kv_ratio > 1.70 && kv_ratio < 1.95);
+    auto p128_i4 = ink::plan_metal_memory(m4_128k_i4);
+    EXPECT_TRUE(!p128_i4.budget_impossible);
+    EXPECT_EQ(p128_i4.final_seq, 131072);
+
     ink::MetalColdExpertLru lru;
     lru.init(4);
     std::vector<int> slots;

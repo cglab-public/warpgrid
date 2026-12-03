@@ -26,6 +26,7 @@ int main(int argc, char** argv) {
     bool dense_nvfp4 = false;
     bool moe_nvfp4 = false;
     bool local_kv_fp8 = true;
+    bool kv_int4 = false;
     bool low_mem = false;
     bool disable_vision = false;
     bool hybrid_moe = false;
@@ -111,6 +112,7 @@ int main(int argc, char** argv) {
         else if (a == "--moe-nvfp4") moe_nvfp4 = true;
         else if (a == "--local-kv-fp8") local_kv_fp8 = true;
         else if (a == "--no-local-kv-fp8") local_kv_fp8 = false;
+        else if (a == "--kv-int4") kv_int4 = true;
         else if (a == "--low-mem") low_mem = true;
         else if (a == "--no-vision") disable_vision = true;
         else if (a == "--hybrid") hybrid_moe = true;
@@ -153,6 +155,13 @@ int main(int argc, char** argv) {
         model.dense_nvfp4 = dense_nvfp4;
         model.moe_nvfp4 = moe_nvfp4;
         model.local_kv_fp8 = local_kv_fp8;
+        model.kv_int4 = kv_int4;
+#if !defined(WARPGRID_METAL)
+        if (kv_int4) {
+            fprintf(stderr, "[warpgrid] Note: --kv-int4 is currently supported on the Metal backend; falling back to FP8 KV\n");
+            model.kv_int4 = false;
+        }
+#endif
 #if !defined(WARPGRID_ROCM)
         model.low_mem = low_mem;
         model.disable_vision = disable_vision;

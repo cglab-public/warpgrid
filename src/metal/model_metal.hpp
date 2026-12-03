@@ -40,6 +40,7 @@ public:
     bool dense_nvfp4 = false;
     bool moe_nvfp4 = false;
     bool local_kv_fp8 = false;
+    bool kv_int4 = false;
     bool low_mem = false;
     bool disable_vision = false;
     bool hybrid_moe = false;

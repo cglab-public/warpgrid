@@ -334,6 +334,7 @@ public:
     bool dense_nvfp4 = false;
     bool moe_nvfp4 = false;
     bool local_kv_fp8 = true;
+    bool kv_int4 = false;
     bool has_blackwell_tc = false;
     bool has_fp8_tc = false;
     int gpu_cc_major = 0;
