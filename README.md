@@ -30,7 +30,7 @@ Modern LLM serving frameworks like vLLM are extraordinary pieces of software —
 
 Measured end-to-end on **`warpgrid v0.4.8`** serving official `thinkingmachines/Inkling-2-Mini` (`ed40e7da`) + `incoai/Inkling-2-Mini-DFlash2` (`4f9088ea`) with **GPU-native DRY ON by default**, **24–48 concurrent slots × 262,144 max context**, and **30/30 Quality Guard PASS** on a standard multi-workload HTTP/SSE benchmark harness:
 
-### 1× &amp; 2× DGX Spark Benchmarks (`v0.5.0`, `--fast-fp8`)
+### 1× &amp; 2× DGX Spark Benchmarks (`v0.4.8`, `--fast-fp8`)
 
 | Workload | `warpgrid` (1× GB10) | `warpgrid` (`TP=2`, 2× GB10) | Notes |
 |---|---:|---:|---|
@@ -63,7 +63,7 @@ Measured end-to-end on **`warpgrid v0.5.0`** (standalone `866 KB` macOS binary �
 | **Raw `T=1` Decode (no spec)** | **87.5 tok/s** | Fused Metal 4 decode kernels |
 | **Sampled DFlash 2 (official weights)** | **109.9+ tok/s** *(T=0.60)* | GPU-side sampled verify + DRY |
 | **Canary DFlash 2 `k=7`** | **164.34 tok/s** *(step 33.9 ms)* | Official NVFP4/MXFP8 weights |
-| **Apple M4 Mac mini (16 GB, [`Q3`](https://huggingface.co/cglab-org/Inkling-2-Mini-Q3-warpgrid))** | **20.64** raw / **25.45** DFlash 2 (32K) · **29.2** warm / **65,536** ctx (`Q3Core/Q2Outer` + SSD cache) | **90.0% HumanEval**, **<0.5s SSD reload** |
+| **Apple M4 Mac mini (16 GB, [`Q3`](https://huggingface.co/cglab-org/Inkling-2-Mini-Q3-warpgrid))** | **20.64** raw / **25.45** DFlash 2 (32K) · **29.2** warm / **65,536** ctx (`Q3Core/Q2Outer` + SSD cache) | **90.0% HumanEval (50/164 subset)**, **<0.5s SSD reload** |
 
 ---
 
@@ -73,7 +73,7 @@ Measured end-to-end on **`warpgrid v0.5.0`** (`make ROCM=1` / auto-detected via 
 
 | Workload | `warpgrid v0.5.0` (1× MI350X `gfx950`) | `vLLM` (1× NVIDIA B300 SXM ref) | Notes |
 |---|---:|---:|---|
-| **4K Prefill (`chunk=4096`)** | **29,196 tok/s** *(peak 30,998, `0.140 s`)* | ~25,000 tok/s | Double-buffered FP8 MFMA MoE + bank-conflict-free FA2 (**+17% vs vLLM B300**) |
+| **4K Prefill (`chunk=4096`)** | **29,196 tok/s** *(peak 30,998, `0.140 s`)* | — | Double-buffered FP8 MFMA MoE + bank-conflict-free FA2 |
 | **8K / 32K Prefill (`chunk=4096`)** | **25,982 / 22,210 tok/s** | — | `0.315 s` / `1.475 s` |
 | **Raw `c=1` Decode (no spec)** | **120.9 tok/s** (`8.27 ms/tok`) | 167 tok/s | Fused triple-GEMV + `wo+sconv` + `moe_w2+sconv` + HIP Graphs |
 | **DFlash 2 `k=7` `c=1` (`T=0` / `T=0.6+DRY`)** | **291.7 / 278.3 tok/s** (`draft=2.01 ms`) | 348 tok/s | GPU-side sampled verify + GPU sparse DRY (near-zero DRY tax) |
@@ -114,7 +114,7 @@ Measured end-to-end on **`warpgrid v0.5.0`** (`make ROCM=1` / auto-detected via 
 - **Exact Sampled Block Verification & 48-Slot Batched DFlash 2 (`CUDA` & `Metal 4`):** Sun et al. (ICLR 2025) Algorithm 1 on GPU with keyed-noise coupling, 65K hot-vocab MXFP8/NVFP4 batch DFlash 2 LM head, GQA-4 shared-KV TC draft attention, dynamic paged KV pool budgeting (`--kv-budget-gb`, 48 slots in 121 GiB), and opt-in `--fast-fp8` (`--head-nvfp4 --dense-nvfp4 --moe-nvfp4 --draft-nvfp4`).
 - **GPU-Native Lazy DRY Loop Prevention & `min_p` Sampling (`<5 µs`):** Canonical `O(N)` reverse Z-algorithm DRY sampler with 7 code-safe sequence breakers (`\n`, `:`, `"`, `*`, `{`, `}`, `;`), exponent overflow clamp, zero-cost lazy gate (**0.0% overhead** on normal turns), and `<5 µs` sparse GPU logit application across CUDA & Metal, plus `min_p` and OpenAI `context_length_exceeded` 400 error JSON.
 - **Apple Silicon Metal 4 MPP & 3-Pass Parallel MoE (`src/metal/`):** 3-pass 32-TG parallel MoE token grouping, fused Q-prep + transpose, `128×64` Metal 4 MPP tiling, sliding-window `bfloat4` SConv, software-pipelined MXFP8 MoE prefill, and runtime Metal 3.1 fallback — **#1 across every Apple M5 Max metric** (`3,125` 4K prefill, `1,463` 128K prefill, `87.5` raw decode, `164.3` canary).
-- **Compact `Q3_G64` / `Q2_G64` Native MoE Quantizer (`scripts/quantize_q2.py`):** Activation-`imatrix` Lloyd-Max bit-split 3-bit/2-bit MoE weights delivering **90.0% HumanEval Pass@1** and **25.45 tok/s** coding on a **16 GB Apple M4 Mac mini**.
+- **Compact `Q3_G64` / `Q2_G64` Native MoE Quantizer (`scripts/quantize_q2.py`):** Activation-`imatrix` Lloyd-Max bit-split 3-bit/2-bit MoE weights delivering **90.0% HumanEval Pass@1 (50/164 subset)** and **25.45 tok/s** coding on a **16 GB Apple M4 Mac mini**.
 - **Paged Radix Prefix Cache & Native Multimodal Vision:** Block-size 64 paged FP8 global KV with tail-backoff checkpoints (`99.85%` 32K cached hit, `0.335s` TTFT), 63-bit image-hashed prefix caching, and zero-dependency 23-layer ViT (`Inkling2VisionModel`, CUDA `TP=1/TP=2` & Metal).
 
 ---
@@ -172,7 +172,7 @@ NCCL_SOCKET_IFNAME=enp1s0f0np0 NCCL_IB_HCA=rocep1s0f0 NCCL_IB_GID_INDEX=3 \
   ./warpgrid --model ./Inkling-2-Mini --dflash2 ./Inkling-2-Mini-DFlash2 --draft-k 7 \
   --tp-size 2 --tp-rank 0 --tp-master 192.168.100.59:29500 --port 8888 --max-chunk 4096
 
-# 16 GB Apple Silicon Macs (e.g., M4 Mac mini): pull the pre-quantized Q3 hybrid checkpoint (90% HumanEval)
+# 16 GB Apple Silicon Macs (e.g., M4 Mac mini): pull the pre-quantized Q3 hybrid checkpoint (90% HumanEval, 50/164 subset)
 hf download cglab-org/Inkling-2-Mini-Q3-warpgrid --local-dir ./Inkling-2-Mini-Q3
 hf download incoai/Inkling-2-Mini-DFlash2 --local-dir ./Inkling-2-Mini-DFlash2
 ./warpgrid \
