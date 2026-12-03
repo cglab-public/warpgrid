@@ -11920,3 +11920,293 @@ kernel void moe_mxfp8_w2_sconv_stack_t1_kernel(
         }
     }
 }
+
+kernel void attention_fp8_verify_shared_splitk_kernel(
+    device const bfloat* Q          [[buffer(0)]],
+    device const uchar* k_cache_fp8 [[buffer(1)]],
+    device const uchar* v_cache_fp8 [[buffer(2)]],
+    device const float* k_scale_fp8 [[buffer(3)]],
+    device const float* v_scale_fp8 [[buffer(4)]],
+    device const bfloat* rel_logits [[buffer(5)]],
+    device float2* part_ml          [[buffer(6)]],
+    device float* part_acc          [[buffer(7)]],
+    constant AttnSplitKParams& p    [[buffer(8)]],
+    device const int* block_table   [[buffer(9)]],
+    uint2 tgid                      [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]])
+{
+    uint kv_h = tgid.x;
+    uint sp = tgid.y;
+    if (kv_h >= p.n_kv_heads || sp >= p.num_splits) return;
+
+    uint gqa = p.n_heads / p.n_kv_heads;
+    if (gqa == 0u || gqa > 4u || p.T == 0u || p.T > 8u) return;
+
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+
+    uint k_end_max = p.start_pos + p.T;
+    uint chunk = (k_end_max + p.num_splits - 1u) / p.num_splits;
+    uint ks_pos = sp * chunk;
+    uint ke_pos = min(k_end_max, ks_pos + chunk);
+
+    if (ks_pos >= ke_pos) {
+        if (sg < p.T && lane == 0u) {
+            for (uint g = 0u; g < gqa; ++g) {
+                uint h = kv_h * gqa + g;
+                long base_sp = (long(sg) * long(p.n_heads) + long(h)) * long(p.num_splits) + long(sp);
+                part_ml[base_sp] = float2(-INFINITY, 0.0f);
+            }
+        }
+        return;
+    }
+
+    float qv[4][4];
+    float acc[4][4];
+    float m_val[4];
+    float l_val[4];
+    device const bfloat* r_ptr[4];
+    float inv_sqrt_d = rsqrt(float(p.head_dim));
+
+    if (sg < p.T) {
+        for (uint g = 0u; g < gqa; ++g) {
+            uint h = kv_h * gqa + g;
+            device const bfloat* q_ptr = Q + (long(sg) * long(p.n_heads) + long(h)) * 128L;
+            qv[g][0] = float(q_ptr[lane]);
+            qv[g][1] = float(q_ptr[lane + 32u]);
+            qv[g][2] = float(q_ptr[lane + 64u]);
+            qv[g][3] = float(q_ptr[lane + 96u]);
+            acc[g][0] = 0.0f;
+            acc[g][1] = 0.0f;
+            acc[g][2] = 0.0f;
+            acc[g][3] = 0.0f;
+            m_val[g] = -INFINITY;
+            l_val[g] = 0.0f;
+            r_ptr[g] = rel_logits + (long(sg) * long(p.n_heads) + long(h)) * long(p.rel_extent);
+        }
+    }
+
+    threadgroup half k_tg[16][128];
+    threadgroup half v_tg[16][128];
+    threadgroup float ks_tg[16];
+    threadgroup float vs_tg[16];
+
+    uint r = tid >> 4;
+    uint c0 = (tid & 15u) << 3;
+    uint q_pos = p.start_pos + sg;
+
+    for (uint kp0 = ks_pos; kp0 < ke_pos; kp0 += 16u) {
+        uint tile_len = min(16u, ke_pos - kp0);
+        if (r < tile_len) {
+            uint kp = kp0 + r;
+            long phys = long(block_table[kp >> 6]) * 64L + long(kp & 63u);
+            long sc_idx = phys * long(p.n_kv_heads) + long(kv_h);
+            if (c0 == 0u) {
+                ks_tg[r] = k_scale_fp8[sc_idx];
+                vs_tg[r] = v_scale_fp8[sc_idx];
+            }
+            device const uchar* kp_ptr = k_cache_fp8 + sc_idx * 128L + long(c0);
+            device const uchar* vp_ptr = v_cache_fp8 + sc_idx * 128L + long(c0);
+            for (uint c = 0u; c < 8u; ++c) {
+                k_tg[r][c0 + c] = half(e4m3_to_f32(kp_ptr[c]));
+                v_tg[r][c0 + c] = half(e4m3_to_f32(vp_ptr[c]));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg < p.T) {
+            for (uint j = 0u; j < tile_len; ++j) {
+                uint kp = kp0 + j;
+                if (kp > q_pos) break;
+                float k0 = float(k_tg[j][lane]);
+                float k1 = float(k_tg[j][lane + 32u]);
+                float k2 = float(k_tg[j][lane + 64u]);
+                float k3 = float(k_tg[j][lane + 96u]);
+                float v0 = float(v_tg[j][lane]);
+                float v1 = float(v_tg[j][lane + 32u]);
+                float v2 = float(v_tg[j][lane + 64u]);
+                float v3 = float(v_tg[j][lane + 96u]);
+                float ks_j = ks_tg[j] * inv_sqrt_d;
+                float vs_j = vs_tg[j];
+                uint dist = q_pos - kp;
+                for (uint g = 0u; g < gqa; ++g) {
+                    float dot = fma(qv[g][0], k0, 0.0f);
+                    dot = fma(qv[g][1], k1, dot);
+                    dot = fma(qv[g][2], k2, dot);
+                    dot = fma(qv[g][3], k3, dot);
+                    dot = simd_sum(dot) * ks_j;
+                    if (dist < p.rel_extent) {
+                        dot += float(r_ptr[g][dist]);
+                    }
+                    float m_new = max(m_val[g], dot);
+                    float alpha = (l_val[g] > 0.0f) ? exp(m_val[g] - m_new) : 0.0f;
+                    float pr = exp(dot - m_new);
+                    float pvs = pr * vs_j;
+                    l_val[g] = l_val[g] * alpha + pr;
+                    acc[g][0] = acc[g][0] * alpha + pvs * v0;
+                    acc[g][1] = acc[g][1] * alpha + pvs * v1;
+                    acc[g][2] = acc[g][2] * alpha + pvs * v2;
+                    acc[g][3] = acc[g][3] * alpha + pvs * v3;
+                    m_val[g] = m_new;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (sg < p.T) {
+        for (uint g = 0u; g < gqa; ++g) {
+            uint h = kv_h * gqa + g;
+            long base_sp = (long(sg) * long(p.n_heads) + long(h)) * long(p.num_splits) + long(sp);
+            if (lane == 0u) {
+                part_ml[base_sp] = float2(m_val[g], l_val[g]);
+            }
+            device float* pa = part_acc + base_sp * 128L;
+            pa[lane] = acc[g][0];
+            pa[lane + 32u] = acc[g][1];
+            pa[lane + 64u] = acc[g][2];
+            pa[lane + 96u] = acc[g][3];
+        }
+    }
+}
+
+kernel void attention_local_verify_shared_splitk_kernel(
+    device const bfloat* Q          [[buffer(0)]],
+    device const bfloat* k_cache    [[buffer(1)]],
+    device const bfloat* v_cache    [[buffer(2)]],
+    device const bfloat* rel_logits [[buffer(3)]],
+    device float2* part_ml          [[buffer(4)]],
+    device float* part_acc          [[buffer(5)]],
+    constant AttnSplitKParams& p    [[buffer(6)]],
+    uint2 tgid                      [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]])
+{
+    uint kv_h = tgid.x;
+    uint sp = tgid.y;
+    if (kv_h >= p.n_kv_heads || sp >= p.num_splits) return;
+
+    uint gqa = p.n_heads / p.n_kv_heads;
+    if (gqa == 0u || gqa > 4u || p.T == 0u || p.T > 8u) return;
+
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+
+    uint k_start_min = (p.start_pos + 1u > p.window_size) ? (p.start_pos + 1u - p.window_size) : 0u;
+    uint k_end_max = p.start_pos + p.T;
+    uint total_k = (k_end_max > k_start_min) ? (k_end_max - k_start_min) : 0u;
+    uint chunk = (total_k + p.num_splits - 1u) / p.num_splits;
+    uint ks_pos = k_start_min + sp * chunk;
+    uint ke_pos = min(k_end_max, ks_pos + chunk);
+
+    if (ks_pos >= ke_pos) {
+        if (sg < p.T && lane == 0u) {
+            for (uint g = 0u; g < gqa; ++g) {
+                uint h = kv_h * gqa + g;
+                long base_sp = (long(sg) * long(p.n_heads) + long(h)) * long(p.num_splits) + long(sp);
+                part_ml[base_sp] = float2(-INFINITY, 0.0f);
+            }
+        }
+        return;
+    }
+
+    float qv[4][4];
+    float acc[4][4];
+    float m_val[4];
+    float l_val[4];
+    device const bfloat* r_ptr[4];
+    float inv_sqrt_d = rsqrt(float(p.head_dim));
+
+    if (sg < p.T) {
+        for (uint g = 0u; g < gqa; ++g) {
+            uint h = kv_h * gqa + g;
+            device const bfloat* q_ptr = Q + (long(sg) * long(p.n_heads) + long(h)) * 128L;
+            qv[g][0] = float(q_ptr[lane]);
+            qv[g][1] = float(q_ptr[lane + 32u]);
+            qv[g][2] = float(q_ptr[lane + 64u]);
+            qv[g][3] = float(q_ptr[lane + 96u]);
+            acc[g][0] = 0.0f;
+            acc[g][1] = 0.0f;
+            acc[g][2] = 0.0f;
+            acc[g][3] = 0.0f;
+            m_val[g] = -INFINITY;
+            l_val[g] = 0.0f;
+            r_ptr[g] = rel_logits + (long(sg) * long(p.n_heads) + long(h)) * long(p.rel_extent);
+        }
+    }
+
+    threadgroup bfloat k_tg[16][128];
+    threadgroup bfloat v_tg[16][128];
+
+    uint r = tid >> 4;
+    uint c0 = (tid & 15u) << 3;
+    uint q_pos = p.start_pos + sg;
+    uint q_start = (q_pos + 1u > p.window_size) ? (q_pos + 1u - p.window_size) : 0u;
+    long kv_stride = long(p.n_kv_heads) * 128L;
+
+    for (uint kp0 = ks_pos; kp0 < ke_pos; kp0 += 16u) {
+        uint tile_len = min(16u, ke_pos - kp0);
+        if (r < tile_len) {
+            uint kp = kp0 + r;
+            uint slot = kp % p.cache_cap;
+            device const bfloat* kp_ptr = k_cache + long(slot) * kv_stride + long(kv_h) * 128L + long(c0);
+            device const bfloat* vp_ptr = v_cache + long(slot) * kv_stride + long(kv_h) * 128L + long(c0);
+            for (uint c = 0u; c < 8u; ++c) {
+                k_tg[r][c0 + c] = kp_ptr[c];
+                v_tg[r][c0 + c] = vp_ptr[c];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg < p.T) {
+            for (uint j = 0u; j < tile_len; ++j) {
+                uint kp = kp0 + j;
+                if (kp < q_start) continue;
+                if (kp > q_pos) break;
+                float k0 = float(k_tg[j][lane]);
+                float k1 = float(k_tg[j][lane + 32u]);
+                float k2 = float(k_tg[j][lane + 64u]);
+                float k3 = float(k_tg[j][lane + 96u]);
+                float v0 = float(v_tg[j][lane]);
+                float v1 = float(v_tg[j][lane + 32u]);
+                float v2 = float(v_tg[j][lane + 64u]);
+                float v3 = float(v_tg[j][lane + 96u]);
+                uint dist = q_pos - kp;
+                for (uint g = 0u; g < gqa; ++g) {
+                    float dot = fma(qv[g][0], k0, 0.0f);
+                    dot = fma(qv[g][1], k1, dot);
+                    dot = fma(qv[g][2], k2, dot);
+                    dot = fma(qv[g][3], k3, dot);
+                    dot = simd_sum(dot) * inv_sqrt_d;
+                    if (dist < p.rel_extent) {
+                        dot += float(r_ptr[g][dist]);
+                    }
+                    float m_new = max(m_val[g], dot);
+                    float alpha = (l_val[g] > 0.0f) ? exp(m_val[g] - m_new) : 0.0f;
+                    float pr = exp(dot - m_new);
+                    l_val[g] = l_val[g] * alpha + pr;
+                    acc[g][0] = acc[g][0] * alpha + pr * v0;
+                    acc[g][1] = acc[g][1] * alpha + pr * v1;
+                    acc[g][2] = acc[g][2] * alpha + pr * v2;
+                    acc[g][3] = acc[g][3] * alpha + pr * v3;
+                    m_val[g] = m_new;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (sg < p.T) {
+        for (uint g = 0u; g < gqa; ++g) {
+            uint h = kv_h * gqa + g;
+            long base_sp = (long(sg) * long(p.n_heads) + long(h)) * long(p.num_splits) + long(sp);
+            if (lane == 0u) {
+                part_ml[base_sp] = float2(m_val[g], l_val[g]);
+            }
+            device float* pa = part_acc + base_sp * 128L;
+            pa[lane] = acc[g][0];
+            pa[lane + 32u] = acc[g][1];
+            pa[lane + 64u] = acc[g][2];
+            pa[lane + 96u] = acc[g][3];
+        }
+    }
+}

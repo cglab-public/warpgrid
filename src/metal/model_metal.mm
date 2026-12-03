@@ -295,6 +295,8 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_attention_local_prefill64_bk64 = nil;
     id<MTLComputePipelineState> pso_attention_fp8 = nil;
     id<MTLComputePipelineState> pso_attention_fp8_splitk = nil;
+    id<MTLComputePipelineState> pso_attention_fp8_verify_shared_splitk = nil;
+    id<MTLComputePipelineState> pso_attention_local_verify_shared_splitk = nil;
     id<MTLComputePipelineState> pso_attention_fp8_reduce = nil;
     id<MTLComputePipelineState> pso_attention_fp8_prefill4 = nil;
     id<MTLComputePipelineState> pso_attention_fp8_prefill32 = nil;
@@ -2358,6 +2360,40 @@ struct Inkling2Model::Impl {
                         [enc setBytes:&ap length:sizeof(ap) atIndex:7];
                         [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else if (t_seq >= 2 && t_seq <= 8 && cfg.head_dim == 128 &&
+                               (cfg.num_attention_heads % cfg.num_key_value_heads) == 0 &&
+                               (cfg.num_attention_heads / cfg.num_key_value_heads) <= 4 &&
+                               pso_attention_local_verify_shared_splitk != nil) {
+                        uint32_t k_start_min = (pos_b + 1 > cfg.sliding_window_size) ? (uint32_t)(pos_b + 1 - cfg.sliding_window_size) : 0u;
+                        uint32_t total_k = (uint32_t)(pos_b + t_seq) - k_start_min;
+                        uint32_t num_splits = std::min(16u, std::max(1u, (total_k + 127u) / 128u));
+                        AttnSplitKParams skp{
+                            (uint32_t)pos_b, (uint32_t)t_seq, (uint32_t)vc.cap, 1u,
+                            (uint32_t)cfg.sliding_window_size, (uint32_t)cfg.num_attention_heads,
+                            (uint32_t)cfg.num_key_value_heads, (uint32_t)cfg.head_dim,
+                            (uint32_t)cfg.rel_extent, num_splits
+                        };
+                        [enc setComputePipelineState:pso_attention_local_verify_shared_splitk];
+                        [enc setBuffer:q_buf offset:q_base_off + tok_q_off atIndex:0];
+                        [enc setBuffer:vc.k_cache offset:kv_slot_off atIndex:1];
+                        [enc setBuffer:vc.v_cache offset:kv_slot_off atIndex:2];
+                        [enc setBuffer:b_rel_logits offset:tok_rel_off atIndex:3];
+                        [enc setBuffer:b_attn_split_ml offset:0 atIndex:4];
+                        [enc setBuffer:b_attn_split_acc offset:0 atIndex:5];
+                        [enc setBytes:&skp length:sizeof(skp) atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_key_value_heads, num_splits, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        sync_b();
+
+                        [enc setComputePipelineState:pso_attention_fp8_reduce];
+                        [enc setBuffer:b_attn_split_ml offset:0 atIndex:0];
+                        [enc setBuffer:b_attn_split_acc offset:0 atIndex:1];
+                        [enc setBuffer:gate_buf offset:gate_base_off + tok_q_off atIndex:2];
+                        [enc setBuffer:sink_buf offset:sink_base_off + tok_sink_off atIndex:3];
+                        [enc setBuffer:b_attn_raw offset:tok_q_off atIndex:4];
+                        [enc setBytes:&skp length:sizeof(skp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, (uint32_t)t_seq, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     } else {
                         [enc setComputePipelineState:pso_attention];
                         [enc setBuffer:q_buf offset:q_base_off + tok_q_off atIndex:0];
@@ -2374,26 +2410,48 @@ struct Inkling2Model::Impl {
                 } else if (t_seq <= 8 && (pos_b + t_seq) >= 512) {
                     size_t bt_off = (size_t)s_id * (size_t)max_blocks_per_seq * sizeof(int32_t);
                     uint32_t k_end = (uint32_t)(pos_b + t_seq);
-                    uint32_t num_splits = std::min(64u, std::max(4u, k_end / 512u));
+                    bool use_shared_fp8 = (cfg.head_dim == 128 &&
+                                           (cfg.num_attention_heads % cfg.num_key_value_heads) == 0 &&
+                                           (cfg.num_attention_heads / cfg.num_key_value_heads) <= 4 &&
+                                           pso_attention_fp8_verify_shared_splitk != nil);
+                    uint32_t num_splits = use_shared_fp8
+                        ? std::min(64u, std::max(8u, k_end / 256u))
+                        : std::min(64u, std::max(4u, k_end / 512u));
                     AttnSplitKParams skp{
                         (uint32_t)pos_b, (uint32_t)t_seq, (uint32_t)vc.cap, 0u,
                         (uint32_t)cfg.sliding_window_size, (uint32_t)cfg.num_attention_heads,
                         (uint32_t)cfg.num_key_value_heads, (uint32_t)cfg.head_dim,
                         (uint32_t)cfg.rel_extent, num_splits
                     };
-                    [enc setComputePipelineState:pso_attention_fp8_splitk];
-                    [enc setBuffer:q_buf offset:q_base_off + tok_q_off atIndex:0];
-                    [enc setBuffer:vc.k_cache_fp8 offset:0 atIndex:1];
-                    [enc setBuffer:vc.v_cache_fp8 offset:0 atIndex:2];
-                    [enc setBuffer:vc.k_scale_fp8 offset:0 atIndex:3];
-                    [enc setBuffer:vc.v_scale_fp8 offset:0 atIndex:4];
-                    [enc setBuffer:b_rel_logits offset:tok_rel_off atIndex:5];
-                    [enc setBuffer:b_attn_split_ml offset:0 atIndex:6];
-                    [enc setBuffer:b_attn_split_acc offset:0 atIndex:7];
-                    [enc setBytes:&skp length:sizeof(skp) atIndex:8];
-                    [enc setBuffer:b_block_tables offset:bt_off atIndex:9];
-                    [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, (uint32_t)t_seq, num_splits)
-                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    if (use_shared_fp8) {
+                        [enc setComputePipelineState:pso_attention_fp8_verify_shared_splitk];
+                        [enc setBuffer:q_buf offset:q_base_off + tok_q_off atIndex:0];
+                        [enc setBuffer:vc.k_cache_fp8 offset:0 atIndex:1];
+                        [enc setBuffer:vc.v_cache_fp8 offset:0 atIndex:2];
+                        [enc setBuffer:vc.k_scale_fp8 offset:0 atIndex:3];
+                        [enc setBuffer:vc.v_scale_fp8 offset:0 atIndex:4];
+                        [enc setBuffer:b_rel_logits offset:tok_rel_off atIndex:5];
+                        [enc setBuffer:b_attn_split_ml offset:0 atIndex:6];
+                        [enc setBuffer:b_attn_split_acc offset:0 atIndex:7];
+                        [enc setBytes:&skp length:sizeof(skp) atIndex:8];
+                        [enc setBuffer:b_block_tables offset:bt_off atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_key_value_heads, num_splits, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:pso_attention_fp8_splitk];
+                        [enc setBuffer:q_buf offset:q_base_off + tok_q_off atIndex:0];
+                        [enc setBuffer:vc.k_cache_fp8 offset:0 atIndex:1];
+                        [enc setBuffer:vc.v_cache_fp8 offset:0 atIndex:2];
+                        [enc setBuffer:vc.k_scale_fp8 offset:0 atIndex:3];
+                        [enc setBuffer:vc.v_scale_fp8 offset:0 atIndex:4];
+                        [enc setBuffer:b_rel_logits offset:tok_rel_off atIndex:5];
+                        [enc setBuffer:b_attn_split_ml offset:0 atIndex:6];
+                        [enc setBuffer:b_attn_split_acc offset:0 atIndex:7];
+                        [enc setBytes:&skp length:sizeof(skp) atIndex:8];
+                        [enc setBuffer:b_block_tables offset:bt_off atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, (uint32_t)t_seq, num_splits)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    }
                     sync_b();
 
                     [enc setComputePipelineState:pso_attention_fp8_reduce];
@@ -2912,7 +2970,7 @@ struct Inkling2Model::Impl {
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     sync_b();
                     flush_stage(prof_moe_nvfp4_ms);
-                } else if (lw.is_mxfp8 && T >= 32) {
+                } else if (lw.is_mxfp8 && T >= 96) {
                     MoeGroupParams gp{(uint32_t)(T * cfg.num_experts_per_tok), (uint32_t)cfg.n_routed_experts};
                     if (gp.total_tk >= 1024u && gp.E <= 128u) {
                         MoeGroupPartParams pp{gp.total_tk, gp.E, 32u};
@@ -3161,7 +3219,7 @@ struct Inkling2Model::Impl {
                     }
                     sync_b();
                     flush_stage(prof_moe_mxfp8_ms);
-                } else if (T >= 32) {
+                } else if (T >= 96) {
                     MoeGroupParams gp{(uint32_t)(T * cfg.num_experts_per_tok), (uint32_t)cfg.n_routed_experts};
                     if (gp.total_tk >= 1024u && gp.E <= 128u) {
                         MoeGroupPartParams pp{gp.total_tk, gp.E, 32u};
@@ -4862,6 +4920,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_attention_local_prefill64_bk64 = impl_->make_pso_optional("attention_local_prefill64_bk64_kernel");
         impl_->pso_attention_fp8 = impl_->make_pso("attention_fp8_kernel");
         impl_->pso_attention_fp8_splitk = impl_->make_pso("attention_fp8_splitk_kernel");
+        impl_->pso_attention_fp8_verify_shared_splitk = impl_->make_pso("attention_fp8_verify_shared_splitk_kernel");
+        impl_->pso_attention_local_verify_shared_splitk = impl_->make_pso("attention_local_verify_shared_splitk_kernel");
         impl_->pso_attention_fp8_reduce = impl_->make_pso("attention_fp8_reduce_kernel");
         impl_->pso_attention_fp8_prefill4 = impl_->make_pso("attention_fp8_prefill4_kernel");
         impl_->pso_attention_fp8_prefill32 = impl_->make_pso_optional("attention_fp8_prefill32_kernel");
