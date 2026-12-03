@@ -79,19 +79,17 @@ Measured end-to-end on **`warpgrid`** (standalone macOS `arm64` binary — zero 
 
 ## Reference Benchmarks (AMD ROCm/HIP — Instinct MI350X, `gfx950` CDNA 4, 288 GiB HBM3E)
 
-Measured end-to-end on **`warpgrid`** (`make ROCM=1` / auto-detected via `hipcc` + `rocminfo`, ROCm 7.2.0) serving official `thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2` with `--fast-fp8`, GPU-native DRY, HIP Graphs, CDNA 4 FP8 MFMA (`16x16x128_f8f6f4`) grouped MoE, and CDNA 4 BF16 MFMA (`16x16x32_bf16`) batched FlashAttention, compared against **vLLM** on same-class 8 TB/s HBM3E hardware (NVIDIA B300 SXM):
+Measured end-to-end on **`warpgrid`** (`make ROCM=1` / auto-detected via `hipcc` + `rocminfo`, ROCm 7.2.0) serving official `thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2` with `--fast-fp8`, GPU-native DRY, HIP Graphs, CDNA 4 FP8 MFMA (`16x16x128_f8f6f4`) grouped MoE, and CDNA 4 BF16 MFMA (`16x16x32_bf16`) batched FlashAttention:
 
-| Workload | `warpgrid` (1× MI350X `gfx950`) | `vLLM` (1× NVIDIA B300 SXM ref) | Notes |
+| Workload | `warpgrid v0.5.0` (1× MI350X) | **`warpgrid` Now (1× MI350X)** | Notes |
 |---|---:|---:|---|
-| **4K Prefill (`chunk=4096`)** | **29,196 tok/s** *(peak 30,998, `0.140 s`)* | — | Double-buffered FP8 MFMA MoE + bank-conflict-free FA2 |
-| **8K / 32K Prefill (`chunk=4096`)** | **25,982 / 22,210 tok/s** | — | `0.315 s` / `1.475 s` |
-| **Raw `c=1` Decode (no spec)** | **167.33 tok/s** (`5.98 ms/tok`) | 167 tok/s | **Beats B300** (`+38.4%` vs `v0.5.0`); 16-wave FP8-KV decode, LDS `attn_res`, fused global prep & MoE W13/W2 |
-| **DFlash 2 `k=7` `c=1`** | **450.61 tok/s** *(423.9 HTTP, `draft=1.73 ms`)* | 348 tok/s | **Beats B300 by +29.5%** (`+54.5%` vs `v0.5.0`); `BM=16` FP8 MFMA MoE + GPU-side sampled verify & sparse DRY |
-| **Concurrent `c=64` HTTP/SSE DFlash 2** | **5,291–5,376 tok/s** greedy / **4,622 tok/s** `T=0.6+DRY` | 7,300 tok/s | **`+31.7%` greedy / `+37.4%` DRY vs `v0.5.0`** (`64/64 ok`, `batch_verify_graphs[65][9]`, MFMA batched FA2, parallel MoE tiling) |
-| **Live Agentic Coding (`omp`, 15K–49.5K ctx)** | **182–203 tok/s** (18K) · **102 tok/s** (49.5K) | — | `12/12` tool calls PASS, exact Metal token-for-token parity |
-| **RDNA 3.5 Portability (`gfx1151` / AI Max+ 395)** | Compiles cleanly (`hipcc --offload-arch=gfx1151`) | — | Runtime `has_gfx950()` + `has_wave64()` guards with `wave32` fallbacks |
-
-> **Provenance & hardware note on the `vLLM` (1× B300) comparison:** The `vLLM` column shows **published reference figures** (not our own B300 run) from the official `thinkingmachines/Inkling-2-Mini` and `intuit/Inkling-2-Mini-dspark` day-0 **vLLM V1** deployment recipe on 1× NVIDIA B300 SXM (no exact patch tag pinned) running the checkpoint's native precision (**NVFP4** routed MoE, **MXFP8** outer MoE, **BF16** dense/attention), where the `348 tok/s` speculative figure uses **`DSpark`** (`intuit/Inkling-2-Mini-dspark`), whereas `warpgrid` uses **`DFlash 2`** (`incoai/Inkling-2-Mini-DFlash2`, `k=7`). `warpgrid` on 1× MI350X beats `vLLM` on 1× B300 on both `c=1` decode workloads (raw and speculative). At `c=64` (`T=512` verify), every non-GEMM kernel on MI350X is below 6% of step time; the remaining gap to B300's `7,300 tok/s` is hardware-architectural — MI350X spends ~40% of step time in MoE software NVFP4→FP8 unpack + BF16 dense GEMMs, whereas B300 executes native hardware NVFP4 Tensor Cores.
+| **4K Prefill (`chunk=4096`)** | 29,196 tok/s | **29,196 tok/s** *(peak 30,998, `0.140 s`)* | Double-buffered FP8 MFMA MoE + bank-conflict-free FA2 |
+| **8K / 32K Prefill (`chunk=4096`)** | 25,982 / 22,210 tok/s | **25,982 / 22,210 tok/s** | `0.315 s` / `1.475 s` |
+| **Raw `c=1` Decode (no spec)** | 120.9 tok/s (`8.27 ms/tok`) | **167.33 tok/s** (`5.98 ms/tok`) | `+38.4%` vs `v0.5.0`; 16-wave FP8-KV decode, LDS `attn_res`, fused global prep & MoE W13/W2 |
+| **DFlash 2 `k=7` `c=1`** | 291.7 tok/s (`draft=2.01 ms`) | **450.61 tok/s** *(423.9 HTTP, `draft=1.73 ms`)* | `+54.5%` vs `v0.5.0`; `BM=16` FP8 MFMA MoE + GPU-side sampled verify & sparse DRY |
+| **Concurrent `c=64` HTTP/SSE DFlash 2** | 4,081 greedy / 3,363 `T=0.6+DRY` | **5,291–5,376 tok/s** greedy / **4,622 tok/s** `T=0.6+DRY` | `+31.7%` greedy / `+37.4%` DRY vs `v0.5.0` (`64/64 ok`, `batch_verify_graphs[65][9]`, MFMA batched FA2, parallel MoE tiling) |
+| **Live Agentic Coding (`omp`, 15K–49.5K ctx)** | 182–203 (18K) · 102 (49.5K) | **182–203 tok/s** (18K) · **102 tok/s** (49.5K) | `12/12` tool calls PASS, exact Metal token-for-token parity |
+| **RDNA 3.5 Portability (`gfx1151` / AI Max+ 395)** | Compiles cleanly | Compiles cleanly (`hipcc --offload-arch=gfx1151`) | Runtime `has_gfx950()` + `has_wave64()` guards with `wave32` fallbacks |
 
 ---
 
