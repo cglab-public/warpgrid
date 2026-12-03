@@ -213,6 +213,7 @@ class MetalColdExpertLru {
     struct SlotEntry {
         uint64_t key = UINT64_MAX;
         uint64_t last_used = 0;
+        uint32_t freq = 0;
         bool pinned = false;
     };
 
@@ -222,6 +223,15 @@ class MetalColdExpertLru {
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
     uint64_t evictions_ = 0;
+
+    void maybe_decay_freq() {
+        const uint64_t period = std::max<uint64_t>(256u, static_cast<uint64_t>(slots_.size()) * 4u);
+        if ((tick_ % period) == 0u) {
+            for (auto& entry : slots_) {
+                entry.freq >>= 1;
+            }
+        }
+    }
 
     static uint64_t make_key(int layer_id, int expert_id) {
         return (static_cast<uint64_t>(static_cast<uint32_t>(layer_id)) << 32) |
@@ -244,6 +254,48 @@ public:
     uint64_t misses() const { return misses_; }
     uint64_t evictions() const { return evictions_; }
 
+    void invalidate_slot_range(int start_slot, int count) {
+        int s0 = std::max(0, start_slot);
+        int s1 = std::min(static_cast<int>(slots_.size()), start_slot + std::max(0, count));
+        for (int s = s0; s < s1; ++s) {
+            auto& entry = slots_[static_cast<size_t>(s)];
+            if (entry.key != UINT64_MAX) {
+                key_to_slot_.erase(entry.key);
+                entry.key = UINT64_MAX;
+            }
+            entry.last_used = 0;
+            entry.freq = 0;
+            entry.pinned = false;
+        }
+    }
+
+    void populate_contiguous(int layer_id, int start_slot, int num_experts) {
+        if (start_slot < 0 || num_experts <= 0 ||
+            start_slot + num_experts > static_cast<int>(slots_.size())) {
+            return;
+        }
+        invalidate_slot_range(start_slot, num_experts);
+        for (int e = 0; e < num_experts; ++e) {
+            uint64_t key = make_key(layer_id, e);
+            auto it = key_to_slot_.find(key);
+            if (it != key_to_slot_.end()) {
+                auto& old_entry = slots_[static_cast<size_t>(it->second)];
+                old_entry.key = UINT64_MAX;
+                old_entry.last_used = 0;
+                old_entry.freq = 0;
+                old_entry.pinned = false;
+                key_to_slot_.erase(it);
+            }
+            int s = start_slot + e;
+            auto& entry = slots_[static_cast<size_t>(s)];
+            entry.key = key;
+            entry.last_used = ++tick_;
+            entry.freq = 1;
+            entry.pinned = false;
+            key_to_slot_[key] = s;
+        }
+    }
+
     void prepare_batch(int layer_id, const int32_t* unique_experts, int count,
                        std::vector<int>& out_slots,
                        std::vector<std::pair<int, int>>& out_misses) {
@@ -257,24 +309,33 @@ public:
             auto it = key_to_slot_.find(key);
             if (it != key_to_slot_.end()) {
                 int s = it->second;
-                slots_[static_cast<size_t>(s)].last_used = ++tick_;
-                slots_[static_cast<size_t>(s)].pinned = true;
+                auto& entry = slots_[static_cast<size_t>(s)];
+                entry.last_used = ++tick_;
+                if (entry.freq < 32u) ++entry.freq;
+                entry.pinned = true;
                 pinned_slots.push_back(s);
                 out_slots[static_cast<size_t>(i)] = s;
                 ++hits_;
+                maybe_decay_freq();
             }
         }
 
+        const uint64_t freq_weight = static_cast<uint64_t>(slots_.size());
         for (int i = 0; i < count; ++i) {
             if (out_slots[static_cast<size_t>(i)] >= 0) continue;
             int victim = -1;
-            uint64_t oldest = UINT64_MAX;
+            uint64_t best_score = UINT64_MAX;
             for (int s = 0; s < static_cast<int>(slots_.size()); ++s) {
-                if (slots_[static_cast<size_t>(s)].pinned) continue;
-                if (slots_[static_cast<size_t>(s)].last_used < oldest) {
-                    oldest = slots_[static_cast<size_t>(s)].last_used;
+                const auto& cand = slots_[static_cast<size_t>(s)];
+                if (cand.pinned) continue;
+                if (cand.key == UINT64_MAX) {
                     victim = s;
-                    if (oldest == 0) break;
+                    break;
+                }
+                uint64_t score = cand.last_used + static_cast<uint64_t>(cand.freq) * freq_weight;
+                if (score < best_score) {
+                    best_score = score;
+                    victim = s;
                 }
             }
             if (victim < 0) continue;
@@ -286,12 +347,14 @@ public:
             uint64_t key = make_key(layer_id, unique_experts[i]);
             entry.key = key;
             entry.last_used = ++tick_;
+            entry.freq = 1u;
             entry.pinned = true;
             pinned_slots.push_back(victim);
             key_to_slot_[key] = victim;
             out_slots[static_cast<size_t>(i)] = victim;
             out_misses.emplace_back(unique_experts[i], victim);
             ++misses_;
+            maybe_decay_freq();
         }
 
         for (int s : pinned_slots) {

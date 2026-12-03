@@ -2861,6 +2861,32 @@ static void test_metal_smallbox_memory_planner_and_lru() {
     EXPECT_EQ(misses[0].first, 50);
     EXPECT_EQ(lru.evictions(), 1u);
     EXPECT_EQ(slots[1], 0);
+
+    ink::MetalColdExpertLru lfu;
+    lfu.init(4);
+    int32_t init_e[4] = {1, 2, 3, 4};
+    lfu.prepare_batch(0, init_e, 4, slots, misses);
+    EXPECT_EQ(misses.size(), 4u);
+    for (int r = 0; r < 4; ++r) {
+        int32_t hot[2] = {1, 2};
+        lfu.prepare_batch(0, hot, 2, slots, misses);
+        EXPECT_EQ(misses.size(), 0u);
+    }
+    int32_t new_e[1] = {99};
+    lfu.prepare_batch(0, new_e, 1, slots, misses);
+    EXPECT_EQ(misses.size(), 1u);
+    EXPECT_TRUE(slots[0] == 2 || slots[0] == 3);
+
+    lfu.populate_contiguous(5, 0, 2);
+    int32_t chk_l5[2] = {0, 1};
+    lfu.prepare_batch(5, chk_l5, 2, slots, misses);
+    EXPECT_EQ(misses.size(), 0u);
+    EXPECT_EQ(slots[0], 0);
+    EXPECT_EQ(slots[1], 1);
+
+    lfu.invalidate_slot_range(0, 2);
+    lfu.prepare_batch(5, chk_l5, 2, slots, misses);
+    EXPECT_EQ(misses.size(), 2u);
 }
 
 static void test_metal_ssd_prefix_cache_bf16_roundtrip() {

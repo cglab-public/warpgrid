@@ -14,7 +14,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -342,6 +344,8 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_moe_q3_w2 = nil;
     id<MTLComputePipelineState> pso_moe_q3_w13_dedup = nil;
     id<MTLComputePipelineState> pso_moe_q3_w2_dedup = nil;
+    id<MTLComputePipelineState> pso_moe_q3_w13_grouped = nil;
+    id<MTLComputePipelineState> pso_moe_q3_w2_grouped = nil;
     id<MTLComputePipelineState> pso_bf16_gemv = nil;
     id<MTLComputePipelineState> pso_bf16_gemv_1sg = nil;
     id<MTLComputePipelineState> pso_bf16_small_gemm = nil;
@@ -633,6 +637,7 @@ struct Inkling2Model::Impl {
     id<MTLBuffer> b_cold_topk_ids = nil;
     id<MTLBuffer> b_cold_offsets = nil;
     id<MTLBuffer> b_cold_sorted_tk = nil;
+    dispatch_queue_t cold_io_queue = nil;
     double prof_attn_res_ctrl_ms = 0.0;
     double prof_dense_proj_ms = 0.0;
     double prof_attn_sconv_ms = 0.0;
@@ -725,6 +730,206 @@ struct Inkling2Model::Impl {
             read_exp("w2_weight", cold_w2_weight, pe_w2_weight);
             read_exp("w2_weight_scale", cold_w2_scale, pe_w2_scale);
             read_exp("w2_weight_amax", cold_w2_amax, pe_w2_amax);
+        }
+    }
+
+    void load_cold_layer_into_slots(const MetalLayerWeights& lw, int slot_base, int num_experts) const {
+        const size_t E_sz = static_cast<size_t>(num_experts);
+        auto read_layer = [&](const std::string& suffix, id<MTLBuffer> dst_buf, size_t pe_bytes) {
+            if (!dst_buf || pe_bytes == 0) return;
+            uint8_t* dst = static_cast<uint8_t*>(dst_buf.contents) + static_cast<size_t>(slot_base) * pe_bytes;
+            st_ptr->pread_nocache_slice(lw.moe_prefix + suffix, 0, dst, E_sz * pe_bytes);
+        };
+        if (lw.is_q3) {
+            read_layer("w13_q3_lo", cold_w13_weight, pe_w13_weight);
+            read_layer("w13_q3_hi", cold_w13_hi, pe_w13_hi);
+            read_layer("w13_q3_scale", cold_w13_scale, pe_w13_scale);
+            read_layer("w13_q3_min", cold_w13_min, pe_w13_min);
+            read_layer("w2_q3_lo", cold_w2_weight, pe_w2_weight);
+            read_layer("w2_q3_hi", cold_w2_hi, pe_w2_hi);
+            read_layer("w2_q3_scale", cold_w2_scale, pe_w2_scale);
+            read_layer("w2_q3_min", cold_w2_min, pe_w2_min);
+        } else if (lw.is_q2) {
+            read_layer("w13_q2_weight", cold_w13_weight, pe_w13_weight);
+            read_layer("w13_q2_scale", cold_w13_scale, pe_w13_scale);
+            read_layer("w13_q2_min", cold_w13_min, pe_w13_min);
+            read_layer("w2_q2_weight", cold_w2_weight, pe_w2_weight);
+            read_layer("w2_q2_scale", cold_w2_scale, pe_w2_scale);
+            read_layer("w2_q2_min", cold_w2_min, pe_w2_min);
+        } else if (lw.is_mxfp8) {
+            read_layer("w13_weight", cold_w13_weight, pe_w13_weight);
+            read_layer("w13_weight_scale", cold_w13_scale, pe_w13_scale);
+            read_layer("w2_weight", cold_w2_weight, pe_w2_weight);
+            read_layer("w2_weight_scale", cold_w2_scale, pe_w2_scale);
+        } else {
+            read_layer("w13_weight", cold_w13_weight, pe_w13_weight);
+            read_layer("w13_weight_scale", cold_w13_scale, pe_w13_scale);
+            read_layer("w13_weight_amax", cold_w13_amax, pe_w13_amax);
+            read_layer("w2_weight", cold_w2_weight, pe_w2_weight);
+            read_layer("w2_weight_scale", cold_w2_scale, pe_w2_scale);
+            read_layer("w2_weight_amax", cold_w2_amax, pe_w2_amax);
+        }
+    }
+
+    void encode_cold_moe_streamed(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights& lw,
+                                  const InklingConfig& cfg, int slot_base, uint32_t D, const MoeParams& mp) const
+    {
+        const size_t sb = static_cast<size_t>(slot_base);
+        const uint32_t E = static_cast<uint32_t>(cfg.n_routed_experts);
+        MoeGroupParams gp{mp.T * mp.K, E};
+        [enc setComputePipelineState:pso_moe_group];
+        [enc setBuffer:b_topk_ids offset:0 atIndex:0];
+        [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
+        [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        if (lw.is_q3) {
+            if (mp.T >= 32u && (D & 63u) == 0u && (mp.inter & 63u) == 0u &&
+                pso_moe_q3_w13_grouped && pso_moe_q3_w2_grouped) {
+                [enc setComputePipelineState:pso_moe_q3_w13_grouped];
+                [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+                [enc setBuffer:b_topk_weights offset:0 atIndex:1];
+                [enc setBuffer:b_moe_offsets offset:0 atIndex:2];
+                [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:3];
+                [enc setBuffer:cold_w13_weight offset:sb * pe_w13_weight atIndex:4];
+                [enc setBuffer:cold_w13_hi offset:sb * pe_w13_hi atIndex:5];
+                [enc setBuffer:cold_w13_scale offset:sb * pe_w13_scale atIndex:6];
+                [enc setBuffer:cold_w13_min offset:sb * pe_w13_min atIndex:7];
+                [enc setBuffer:b_moe_act offset:0 atIndex:8];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 31u) / 32u, E, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:pso_moe_q3_w2_grouped];
+                [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
+                [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
+                [enc setBuffer:cold_w2_weight offset:sb * pe_w2_weight atIndex:3];
+                [enc setBuffer:cold_w2_hi offset:sb * pe_w2_hi atIndex:4];
+                [enc setBuffer:cold_w2_scale offset:sb * pe_w2_scale atIndex:5];
+                [enc setBuffer:cold_w2_min offset:sb * pe_w2_min atIndex:6];
+                [enc setBuffer:b_moe_w2_out offset:0 atIndex:7];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 63u) / 64u, E, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:pso_moe_q3_w13_dedup];
+                [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+                [enc setBuffer:b_topk_weights offset:0 atIndex:1];
+                [enc setBuffer:b_moe_offsets offset:0 atIndex:2];
+                [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:3];
+                [enc setBuffer:cold_w13_weight offset:sb * pe_w13_weight atIndex:4];
+                [enc setBuffer:cold_w13_hi offset:sb * pe_w13_hi atIndex:5];
+                [enc setBuffer:cold_w13_scale offset:sb * pe_w13_scale atIndex:6];
+                [enc setBuffer:cold_w13_min offset:sb * pe_w13_min atIndex:7];
+                [enc setBuffer:b_moe_act offset:0 atIndex:8];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, E, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:pso_moe_q3_w2_dedup];
+                [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
+                [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
+                [enc setBuffer:cold_w2_weight offset:sb * pe_w2_weight atIndex:3];
+                [enc setBuffer:cold_w2_hi offset:sb * pe_w2_hi atIndex:4];
+                [enc setBuffer:cold_w2_scale offset:sb * pe_w2_scale atIndex:5];
+                [enc setBuffer:cold_w2_min offset:sb * pe_w2_min atIndex:6];
+                [enc setBuffer:b_moe_w2_out offset:0 atIndex:7];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, E, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        } else if (lw.is_q2) {
+            [enc setComputePipelineState:pso_moe_q2_w13_dedup];
+            [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+            [enc setBuffer:b_topk_weights offset:0 atIndex:1];
+            [enc setBuffer:b_moe_offsets offset:0 atIndex:2];
+            [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:3];
+            [enc setBuffer:cold_w13_weight offset:sb * pe_w13_weight atIndex:4];
+            [enc setBuffer:cold_w13_scale offset:sb * pe_w13_scale atIndex:5];
+            [enc setBuffer:cold_w13_min offset:sb * pe_w13_min atIndex:6];
+            [enc setBuffer:b_moe_act offset:0 atIndex:7];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, E, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:pso_moe_q2_w2_dedup];
+            [enc setBuffer:b_moe_act offset:0 atIndex:0];
+            [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
+            [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
+            [enc setBuffer:cold_w2_weight offset:sb * pe_w2_weight atIndex:3];
+            [enc setBuffer:cold_w2_scale offset:sb * pe_w2_scale atIndex:4];
+            [enc setBuffer:cold_w2_min offset:sb * pe_w2_min atIndex:5];
+            [enc setBuffer:b_moe_w2_out offset:0 atIndex:6];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, E, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (lw.is_mxfp8) {
+            [enc setComputePipelineState:pso_moe_mxfp8_w13_dedup];
+            [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+            [enc setBuffer:b_topk_weights offset:0 atIndex:1];
+            [enc setBuffer:b_moe_offsets offset:0 atIndex:2];
+            [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:3];
+            [enc setBuffer:cold_w13_weight offset:sb * pe_w13_weight atIndex:4];
+            [enc setBuffer:cold_w13_scale offset:sb * pe_w13_scale atIndex:5];
+            [enc setBuffer:b_moe_act offset:0 atIndex:6];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, E, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:pso_moe_mxfp8_w2_dedup];
+            [enc setBuffer:b_moe_act offset:0 atIndex:0];
+            [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
+            [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
+            [enc setBuffer:cold_w2_weight offset:sb * pe_w2_weight atIndex:3];
+            [enc setBuffer:cold_w2_scale offset:sb * pe_w2_scale atIndex:4];
+            [enc setBuffer:b_moe_w2_out offset:0 atIndex:5];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, E, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc setComputePipelineState:pso_moe_nvfp4_w13_dedup];
+            [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+            [enc setBuffer:b_topk_weights offset:0 atIndex:1];
+            [enc setBuffer:b_moe_offsets offset:0 atIndex:2];
+            [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:3];
+            [enc setBuffer:cold_w13_weight offset:sb * pe_w13_weight atIndex:4];
+            [enc setBuffer:cold_w13_scale offset:sb * pe_w13_scale atIndex:5];
+            [enc setBuffer:cold_w13_amax offset:sb * pe_w13_amax atIndex:6];
+            [enc setBuffer:lw.w13_denom offset:0 atIndex:7];
+            [enc setBuffer:b_moe_act offset:0 atIndex:8];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, E, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:pso_moe_nvfp4_w2_dedup];
+            [enc setBuffer:b_moe_act offset:0 atIndex:0];
+            [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
+            [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
+            [enc setBuffer:cold_w2_weight offset:sb * pe_w2_weight atIndex:3];
+            [enc setBuffer:cold_w2_scale offset:sb * pe_w2_scale atIndex:4];
+            [enc setBuffer:cold_w2_amax offset:sb * pe_w2_amax atIndex:5];
+            [enc setBuffer:lw.w2_denom offset:0 atIndex:6];
+            [enc setBuffer:b_moe_w2_out offset:0 atIndex:7];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, E, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+
+        if ((D & 3u) == 0u) {
+            [enc setComputePipelineState:pso_moe_reduce_k_vec4];
+            [enc setBuffer:b_moe_w2_out offset:0 atIndex:0];
+            [enc setBuffer:b_mlp_raw offset:0 atIndex:1];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(D / 4u, mp.T, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+        } else {
+            [enc setComputePipelineState:pso_moe_reduce_k];
+            [enc setBuffer:b_moe_w2_out offset:0 atIndex:0];
+            [enc setBuffer:b_mlp_raw offset:0 atIndex:1];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(D, mp.T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
     }
 
@@ -1404,6 +1609,77 @@ struct Inkling2Model::Impl {
         int num_blocks = 0;
         int prelude_blocks = 0;
         bool have_prelude_dest = false;
+
+        struct ColdStreamState {
+            bool active = false;
+            int n_bufs = 0;
+            int E = 0;
+            size_t cursor = 0;
+            std::vector<int> layer_seq;
+            dispatch_group_t grp[2] = {nil, nil};
+            id<MTLCommandBuffer> gpu_cb[2] = {nil, nil};
+            int loaded_layer[2] = {-1, -1};
+            std::mutex err_mu;
+            std::exception_ptr io_err;
+            ~ColdStreamState() {
+                if (!active) return;
+                for (int b = 0; b < n_bufs; ++b) {
+                    if (grp[b]) dispatch_group_wait(grp[b], DISPATCH_TIME_FOREVER);
+                }
+            }
+        } cold_stream;
+
+        if (T >= 64 && cold_pool_slots >= cfg.n_routed_experts &&
+            !profile_stages && !capture_imatrix && cold_io_queue != nil) {
+            for (const auto& vis : visits) {
+                if (layers[static_cast<size_t>(vis.first)].is_cold_moe) {
+                    cold_stream.layer_seq.push_back(vis.first);
+                }
+            }
+            if (!cold_stream.layer_seq.empty() &&
+                cold_stream.layer_seq.size() * static_cast<size_t>(cfg.n_routed_experts) > static_cast<size_t>(cold_pool_slots)) {
+                cold_stream.active = true;
+                cold_stream.E = cfg.n_routed_experts;
+                cold_stream.n_bufs = (cold_pool_slots >= 2 * cfg.n_routed_experts) ? 2 : 1;
+                for (int b = 0; b < cold_stream.n_bufs; ++b) {
+                    cold_stream.grp[b] = dispatch_group_create();
+                }
+                cold_lru.invalidate_slot_range(0, cold_stream.n_bufs * cold_stream.E);
+            }
+        }
+
+        auto schedule_cold_read = [&](size_t k) {
+            if (!cold_stream.active || k >= cold_stream.layer_seq.size()) return;
+            const int b = static_cast<int>(k % static_cast<size_t>(cold_stream.n_bufs));
+            const int layer_id = cold_stream.layer_seq[k];
+            const int slot_base = b * cold_stream.E;
+            const int E_cnt = cold_stream.E;
+            id<MTLCommandBuffer> prev_cb = cold_stream.gpu_cb[b];
+            cold_stream.gpu_cb[b] = nil;
+            cold_stream.loaded_layer[b] = layer_id;
+            ColdStreamState* cs_ptr = &cold_stream;
+            dispatch_group_enter(cs_ptr->grp[b]);
+            dispatch_async(cold_io_queue, ^{
+                try {
+                    if (prev_cb) {
+                        [prev_cb waitUntilCompleted];
+                        if (prev_cb.status != MTLCommandBufferStatusCompleted || prev_cb.error != nil) {
+                            throw std::runtime_error(std::string("Metal command buffer failed: ") +
+                                                     (prev_cb.error ? prev_cb.error.localizedDescription.UTF8String : "unknown"));
+                        }
+                    }
+                    load_cold_layer_into_slots(layers[static_cast<size_t>(layer_id)], slot_base, E_cnt);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(cs_ptr->err_mu);
+                    if (!cs_ptr->io_err) cs_ptr->io_err = std::current_exception();
+                }
+                dispatch_group_leave(cs_ptr->grp[b]);
+            });
+        };
+
+        if (cold_stream.active) {
+            schedule_cold_read(0);
+        }
 
         for (size_t v = 0; v < visits.size(); ++v) {
             int i = visits[v].first;
@@ -2431,7 +2707,28 @@ struct Inkling2Model::Impl {
                 MoeParams mp{(uint32_t)T, D, (uint32_t)cfg.intermediate_size, (uint32_t)cfg.num_experts_per_tok,
                              cfg.mlp_gate_softcap, cfg.mlp_up_softcap};
                 if (lw.is_cold_moe) {
-                    dispatch_cold_moe(cb, enc, concurrent_t1, i, lw, cfg, T, D, mp, sync_b);
+                    if (cold_stream.active) {
+                        size_t k = cold_stream.cursor++;
+                        int b = static_cast<int>(k % static_cast<size_t>(cold_stream.n_bufs));
+                        [enc endEncoding];
+                        [cb commit];
+                        dispatch_group_wait(cold_stream.grp[b], DISPATCH_TIME_FOREVER);
+                        {
+                            std::lock_guard<std::mutex> lk(cold_stream.err_mu);
+                            if (cold_stream.io_err) std::rethrow_exception(cold_stream.io_err);
+                        }
+                        cb = [queue commandBuffer];
+                        enc = [cb computeCommandEncoder];
+                        encode_cold_moe_streamed(enc, lw, cfg, b * cold_stream.E, D, mp);
+                        [enc endEncoding];
+                        [cb commit];
+                        cold_stream.gpu_cb[b] = cb;
+                        schedule_cold_read(k + 1);
+                        cb = [queue commandBuffer];
+                        enc = [cb computeCommandEncoder];
+                    } else {
+                        dispatch_cold_moe(cb, enc, concurrent_t1, i, lw, cfg, T, D, mp, sync_b);
+                    }
                     flush_stage(prof_moe_nvfp4_ms);
                 } else if (lw.is_q3 && T >= 2) {
                     MoeGroupParams gp{(uint32_t)(T * cfg.num_experts_per_tok), (uint32_t)cfg.n_routed_experts};
@@ -2442,32 +2739,62 @@ struct Inkling2Model::Impl {
                     [enc setBytes:&gp length:sizeof(gp) atIndex:3];
                     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                    [enc setComputePipelineState:pso_moe_q3_w13_dedup];
-                    [enc setBuffer:b_mlp_in offset:0 atIndex:0];
-                    [enc setBuffer:b_topk_weights offset:0 atIndex:1];
-                    [enc setBuffer:b_moe_offsets offset:0 atIndex:2];
-                    [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:3];
-                    [enc setBuffer:lw.w13_weight offset:0 atIndex:4];
-                    [enc setBuffer:lw.w13_hi offset:0 atIndex:5];
-                    [enc setBuffer:lw.w13_scale offset:0 atIndex:6];
-                    [enc setBuffer:lw.w13_min offset:0 atIndex:7];
-                    [enc setBuffer:b_moe_act offset:0 atIndex:8];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:9];
-                    [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, (uint32_t)cfg.n_routed_experts, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (T >= 32 && (D & 63u) == 0u && (mp.inter & 63u) == 0u &&
+                        pso_moe_q3_w13_grouped && pso_moe_q3_w2_grouped) {
+                        [enc setComputePipelineState:pso_moe_q3_w13_grouped];
+                        [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+                        [enc setBuffer:b_topk_weights offset:0 atIndex:1];
+                        [enc setBuffer:b_moe_offsets offset:0 atIndex:2];
+                        [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:3];
+                        [enc setBuffer:lw.w13_weight offset:0 atIndex:4];
+                        [enc setBuffer:lw.w13_hi offset:0 atIndex:5];
+                        [enc setBuffer:lw.w13_scale offset:0 atIndex:6];
+                        [enc setBuffer:lw.w13_min offset:0 atIndex:7];
+                        [enc setBuffer:b_moe_act offset:0 atIndex:8];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 31u) / 32u, (uint32_t)cfg.n_routed_experts, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                    [enc setComputePipelineState:pso_moe_q3_w2_dedup];
-                    [enc setBuffer:b_moe_act offset:0 atIndex:0];
-                    [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
-                    [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
-                    [enc setBuffer:lw.w2_weight offset:0 atIndex:3];
-                    [enc setBuffer:lw.w2_hi offset:0 atIndex:4];
-                    [enc setBuffer:lw.w2_scale offset:0 atIndex:5];
-                    [enc setBuffer:lw.w2_min offset:0 atIndex:6];
-                    [enc setBuffer:b_moe_w2_out offset:0 atIndex:7];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-                    [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, (uint32_t)cfg.n_routed_experts, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc setComputePipelineState:pso_moe_q3_w2_grouped];
+                        [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                        [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
+                        [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
+                        [enc setBuffer:lw.w2_weight offset:0 atIndex:3];
+                        [enc setBuffer:lw.w2_hi offset:0 atIndex:4];
+                        [enc setBuffer:lw.w2_scale offset:0 atIndex:5];
+                        [enc setBuffer:lw.w2_min offset:0 atIndex:6];
+                        [enc setBuffer:b_moe_w2_out offset:0 atIndex:7];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake((D + 63u) / 64u, (uint32_t)cfg.n_routed_experts, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:pso_moe_q3_w13_dedup];
+                        [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+                        [enc setBuffer:b_topk_weights offset:0 atIndex:1];
+                        [enc setBuffer:b_moe_offsets offset:0 atIndex:2];
+                        [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:3];
+                        [enc setBuffer:lw.w13_weight offset:0 atIndex:4];
+                        [enc setBuffer:lw.w13_hi offset:0 atIndex:5];
+                        [enc setBuffer:lw.w13_scale offset:0 atIndex:6];
+                        [enc setBuffer:lw.w13_min offset:0 atIndex:7];
+                        [enc setBuffer:b_moe_act offset:0 atIndex:8];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, (uint32_t)cfg.n_routed_experts, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc setComputePipelineState:pso_moe_q3_w2_dedup];
+                        [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                        [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
+                        [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
+                        [enc setBuffer:lw.w2_weight offset:0 atIndex:3];
+                        [enc setBuffer:lw.w2_hi offset:0 atIndex:4];
+                        [enc setBuffer:lw.w2_scale offset:0 atIndex:5];
+                        [enc setBuffer:lw.w2_min offset:0 atIndex:6];
+                        [enc setBuffer:b_moe_w2_out offset:0 atIndex:7];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, (uint32_t)cfg.n_routed_experts, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
 
                     if ((D & 3u) == 0u) {
                         [enc setComputePipelineState:pso_moe_reduce_k_vec4];
@@ -3328,6 +3655,27 @@ struct Inkling2Model::Impl {
 
         [enc endEncoding];
         commit_and_wait(cb);
+        if (cold_stream.active) {
+            for (int b = 0; b < cold_stream.n_bufs; ++b) {
+                if (cold_stream.grp[b]) {
+                    dispatch_group_wait(cold_stream.grp[b], DISPATCH_TIME_FOREVER);
+                }
+                if (cold_stream.gpu_cb[b]) {
+                    [cold_stream.gpu_cb[b] waitUntilCompleted];
+                    if (cold_stream.gpu_cb[b].status != MTLCommandBufferStatusCompleted || cold_stream.gpu_cb[b].error != nil) {
+                        throw std::runtime_error(std::string("Metal command buffer failed: ") +
+                                                 (cold_stream.gpu_cb[b].error ? cold_stream.gpu_cb[b].error.localizedDescription.UTF8String : "unknown"));
+                    }
+                }
+                if (cold_stream.loaded_layer[b] >= 0) {
+                    cold_lru.populate_contiguous(cold_stream.loaded_layer[b], b * cold_stream.E, cold_stream.E);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(cold_stream.err_mu);
+                if (cold_stream.io_err) std::rethrow_exception(cold_stream.io_err);
+            }
+        }
         if (profile_stages) {
             prof_lm_head_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
             prof_steps += 1;
@@ -4439,7 +4787,17 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->library = [impl_->device newLibraryWithData:data error:&err];
 #else
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        bool tried_m4 = false;
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0, *)) {
+            opts.languageVersion = MTLLanguageVersion4_0;
+            tried_m4 = true;
+        } else {
+            opts.languageVersion = MTLLanguageVersion3_1;
+        }
+#else
         opts.languageVersion = MTLLanguageVersion3_1;
+#endif
         if (@available(macOS 15.0, *)) {
             opts.mathMode = MTLMathModeSafe;
             opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
@@ -4453,6 +4811,11 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                                                  length:kMetalSourceLen
                                                encoding:NSUTF8StringEncoding];
         impl_->library = [impl_->device newLibraryWithSource:src options:opts error:&err];
+        if (!impl_->library && tried_m4) {
+            err = nil;
+            opts.languageVersion = MTLLanguageVersion3_1;
+            impl_->library = [impl_->device newLibraryWithSource:src options:opts error:&err];
+        }
 #endif
         if (!impl_->library) {
             throw std::runtime_error(std::string("Failed to load Metal shader library: ") +
@@ -4580,6 +4943,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_moe_q3_w2 = impl_->make_pso("moe_q3_w2_kernel");
         impl_->pso_moe_q3_w13_dedup = impl_->make_pso("moe_q3_w13_dedup_kernel");
         impl_->pso_moe_q3_w2_dedup = impl_->make_pso("moe_q3_w2_dedup_kernel");
+        impl_->pso_moe_q3_w13_grouped = impl_->make_pso_optional("moe_q3_w13_grouped_kernel");
+        impl_->pso_moe_q3_w2_grouped = impl_->make_pso_optional("moe_q3_w2_grouped_kernel");
         impl_->pso_vision_embed_pos = impl_->make_pso("vision_embed_pos_kernel");
         impl_->pso_vision_layernorm = impl_->make_pso("vision_layernorm_kernel");
         impl_->pso_vision_add_bias_rope = impl_->make_pso("vision_add_bias_rope_kernel");
@@ -4832,6 +5197,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                 impl_->b_cold_topk_ids = impl_->alloc_shared(static_cast<size_t>(max_batch_tokens) * cfg.num_experts_per_tok * sizeof(int32_t));
                 impl_->b_cold_offsets = impl_->alloc_shared((S_sz + 1u) * sizeof(uint32_t));
                 impl_->b_cold_sorted_tk = impl_->alloc_shared(static_cast<size_t>(max_batch_tokens) * cfg.num_experts_per_tok * sizeof(uint32_t));
+                impl_->cold_io_queue = dispatch_queue_create("com.warpgrid.cold_io", DISPATCH_QUEUE_SERIAL);
             }
         }
 
