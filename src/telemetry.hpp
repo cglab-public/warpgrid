@@ -20,6 +20,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace ink {
@@ -62,6 +63,8 @@ inline std::string format_log_snippet(const std::string& s, size_t max_bytes = 1
 }
 
 struct RequestSpan {
+    uint64_t req_id = 0;
+    std::string request_id;
     std::string model;
     int slot_id = -1;
     int prompt_tokens = 0;
@@ -146,6 +149,28 @@ inline ParsedHttpUrl parse_http_url(const std::string& url) {
     return out;
 }
 
+struct RequestLogEntry {
+    int64_t ts_ms = 0;
+    std::string req_id;
+    int prompt_tokens = 0;
+    int cached_tokens = 0;
+    int completion_tokens = 0;
+    double ttft_ms = 0.0;
+    double total_ms = 0.0;
+    double decode_tps = 0.0;
+    double mean_a = 0.0;
+    std::string finish_reason;
+    bool cancelled = false;
+    std::string error;
+};
+
+struct ThroughputSample {
+    int64_t ts_ms = 0;
+    double tok_per_sec = 0.0;
+    double tokens = 0.0;
+    double elapsed_s = 0.0;
+};
+
 class ServerMetrics {
     std::string model_name_;
     std::string backend_;
@@ -164,6 +189,7 @@ class ServerMetrics {
     uint64_t prompt_tokens_total_ = 0;
     uint64_t cached_tokens_total_ = 0;
     uint64_t generated_tokens_total_ = 0;
+    uint64_t monotonic_generated_tokens_ = 0;
     uint64_t spec_steps_total_ = 0;
     uint64_t spec_drafted_total_ = 0;
     uint64_t spec_accepted_total_ = 0;
@@ -171,7 +197,116 @@ class ServerMetrics {
     uint64_t ttft_count_ = 0;
     uint64_t decode_tokens_total_ = 0;
     double decode_ms_sum_ = 0.0;
+    int kv_blocks_used_ = 0;
+    int kv_blocks_total_ = 0;
     std::vector<SlotTelemetry> slots_;
+    mutable std::deque<RequestLogEntry> recent_requests_;
+    mutable std::deque<ThroughputSample> history_;
+    mutable uint64_t last_sample_tokens_ = 0;
+    mutable std::chrono::steady_clock::time_point last_sample_time_ = std::chrono::steady_clock::now();
+    mutable int64_t last_sample_wall_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    mutable uint64_t live_rate_tokens_ = 0;
+    mutable std::chrono::steady_clock::time_point live_rate_time_ = std::chrono::steady_clock::now();
+    mutable double live_tok_per_sec_ = 0.0;
+    std::unordered_map<uint64_t, int> req_observed_tokens_;
+    std::deque<uint64_t> req_observed_order_;
+
+    static constexpr size_t kMaxRecentRequests = 64;
+    static constexpr size_t kMaxHistorySamples = 720;
+    static constexpr size_t kMaxObservedReqs = 256;
+
+    void account_req_tokens_locked(uint64_t req_id, int observed, bool completed = false) {
+        if (observed > 0) {
+            if (req_id == 0) {
+                monotonic_generated_tokens_ += static_cast<uint64_t>(observed);
+            } else {
+                auto it = req_observed_tokens_.find(req_id);
+                if (it == req_observed_tokens_.end()) {
+                    req_observed_tokens_.emplace(req_id, observed);
+                    monotonic_generated_tokens_ += static_cast<uint64_t>(observed);
+                } else if (observed > it->second) {
+                    monotonic_generated_tokens_ += static_cast<uint64_t>(observed - it->second);
+                    it->second = observed;
+                }
+            }
+        }
+        if (completed && req_id != 0) {
+            req_observed_order_.push_back(req_id);
+            while (req_observed_order_.size() > kMaxObservedReqs) {
+                uint64_t old_id = req_observed_order_.front();
+                req_observed_order_.pop_front();
+                req_observed_tokens_.erase(old_id);
+            }
+        }
+    }
+
+    uint64_t total_observed_tokens_locked() const {
+        return monotonic_generated_tokens_;
+    }
+
+    void record_throughput_sample_locked(bool force = false) const {
+        auto now_steady = std::chrono::steady_clock::now();
+        double dt_s = std::chrono::duration<double>(now_steady - last_sample_time_).count();
+        if (!force && dt_s < 0.8 && !history_.empty()) return;
+        uint64_t cur_toks = total_observed_tokens_locked();
+        uint64_t delta = (cur_toks >= last_sample_tokens_) ? (cur_toks - last_sample_tokens_) : 0;
+        double live_dt = std::chrono::duration<double>(now_steady - live_rate_time_).count();
+        if (live_dt >= 0.5) {
+            uint64_t live_delta = (cur_toks >= live_rate_tokens_) ? (cur_toks - live_rate_tokens_) : 0;
+            live_tok_per_sec_ = static_cast<double>(live_delta) / live_dt;
+            live_rate_tokens_ = cur_toks;
+            live_rate_time_ = now_steady;
+        }
+        last_sample_tokens_ = cur_toks;
+        last_sample_time_ = now_steady;
+        int64_t ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        int64_t start_ms = last_sample_wall_ms_;
+        if (start_ms <= 0 || start_ms > ts_ms) start_ms = ts_ms;
+        last_sample_wall_ms_ = ts_ms;
+        int64_t cur_bucket = (ts_ms / 5000) * 5000;
+        int64_t cutoff_ts = cur_bucket - 60LL * 60LL * 1000LL;
+        while (!history_.empty() && history_.front().ts_ms < cutoff_ts) history_.pop_front();
+        int64_t total_ms = ts_ms - start_ms;
+        if (total_ms <= 0) {
+            if (!history_.empty() && history_.back().ts_ms == cur_bucket) {
+                auto& cur = history_.back();
+                cur.tokens += static_cast<double>(delta);
+                if (cur.elapsed_s > 0.05) cur.tok_per_sec = cur.tokens / cur.elapsed_s;
+            } else {
+                history_.push_back(ThroughputSample{cur_bucket, 0.0, static_cast<double>(delta), 0.0});
+                while (history_.size() > kMaxHistorySamples) history_.pop_front();
+            }
+            return;
+        }
+        int64_t first_ms = std::max(start_ms, cutoff_ts);
+        if (delta == 0 && (ts_ms - first_ms) > 5000) {
+            if (!history_.empty() && history_.back().ts_ms < cur_bucket) {
+                history_.back().elapsed_s = 5.0;
+                history_.back().tok_per_sec = history_.back().tokens / 5.0;
+            }
+            first_ms = cur_bucket;
+        }
+        for (int64_t b = (first_ms / 5000) * 5000; b <= cur_bucket; b += 5000) {
+            int64_t seg_start = std::max(first_ms, b);
+            int64_t seg_end = std::min(ts_ms, b + 5000);
+            if (seg_end <= seg_start) continue;
+            double seg_s = static_cast<double>(seg_end - seg_start) / 1000.0;
+            double seg_toks = static_cast<double>(delta) *
+                (static_cast<double>(seg_end - seg_start) / static_cast<double>(total_ms));
+            if (!history_.empty() && history_.back().ts_ms == b) {
+                auto& cur = history_.back();
+                cur.tokens += seg_toks;
+                cur.elapsed_s += seg_s;
+                cur.tok_per_sec = (cur.elapsed_s > 0.05) ? (cur.tokens / cur.elapsed_s) : 0.0;
+            } else {
+                double rate = (seg_s > 0.05) ? (seg_toks / seg_s) : 0.0;
+                history_.push_back(ThroughputSample{b, rate, seg_toks, seg_s});
+                while (history_.size() > kMaxHistorySamples) history_.pop_front();
+            }
+        }
+    }
 
 public:
     ServerMetrics(std::string model_name, std::string backend, int max_slots,
@@ -208,6 +343,7 @@ public:
         prompt_tokens_total_ += (uint64_t)std::max(0, sp.prompt_tokens);
         cached_tokens_total_ += (uint64_t)std::max(0, sp.cached_tokens);
         generated_tokens_total_ += (uint64_t)std::max(0, sp.completion_tokens);
+        account_req_tokens_locked(sp.req_id, sp.completion_tokens, true);
         spec_steps_total_ += (uint64_t)std::max(0, spec_steps);
         spec_drafted_total_ += (uint64_t)std::max(0, spec_drafted);
         spec_accepted_total_ += (uint64_t)std::max(0, spec_accepted);
@@ -216,10 +352,35 @@ public:
             ++ttft_count_;
         }
         double dec_ms = std::max(0.0, sp.total_ms - sp.ttft_ms);
+        double req_tps = 0.0;
         if (sp.completion_tokens > 1 && dec_ms > 0.0) {
             decode_tokens_total_ += (uint64_t)(sp.completion_tokens - 1);
             decode_ms_sum_ += dec_ms;
+            req_tps = (double)(sp.completion_tokens - 1) / (dec_ms / 1000.0);
         }
+        RequestLogEntry entry;
+        entry.ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        entry.req_id = sp.request_id.empty() ? ("req-" + std::to_string(requests_total_)) : sp.request_id;
+        entry.prompt_tokens = sp.prompt_tokens;
+        entry.cached_tokens = sp.cached_tokens;
+        entry.completion_tokens = sp.completion_tokens;
+        entry.ttft_ms = sp.ttft_ms;
+        entry.total_ms = sp.total_ms;
+        entry.decode_tps = req_tps;
+        entry.mean_a = spec_steps > 0 ? (double)(spec_accepted + spec_steps) / (double)spec_steps : 0.0;
+        entry.finish_reason = sp.finish_reason;
+        entry.cancelled = sp.cancelled;
+        entry.error = sp.error;
+        recent_requests_.push_front(std::move(entry));
+        while (recent_requests_.size() > kMaxRecentRequests) recent_requests_.pop_back();
+        record_throughput_sample_locked(true);
+    }
+
+    void update_kv_usage(int blocks_used, int blocks_total) {
+        std::lock_guard<std::mutex> lk(mu_);
+        kv_blocks_used_ = std::max(0, blocks_used);
+        kv_blocks_total_ = std::max(0, blocks_total);
     }
 
     void on_request_error() {
@@ -233,6 +394,9 @@ public:
         if (st.slot_id >= 0 && st.slot_id < max_slots_) {
             auto& cur = slots_[st.slot_id];
             bool same_req = cur.active && st.active && st.req_id != 0 && cur.req_id == st.req_id;
+            if (st.active && st.generated > 0) {
+                account_req_tokens_locked(st.req_id, st.generated);
+            }
             std::string prev_mode = same_req ? std::move(cur.parse_mode) : std::string{};
             size_t prev_tool_bytes = same_req ? cur.tool_buf_bytes : 0;
             std::string prev_recent = same_req ? std::move(cur.recent_text) : std::string{};
@@ -242,6 +406,7 @@ public:
                 cur.tool_buf_bytes = prev_tool_bytes;
                 cur.recent_text = std::move(prev_recent);
             }
+            record_throughput_sample_locked();
         }
     }
 
@@ -268,6 +433,7 @@ public:
 
     std::string format_status_json() const {
         std::lock_guard<std::mutex> lk(mu_);
+        record_throughput_sample_locked();
         double uptime_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time_).count();
         double cache_ratio = prompt_tokens_total_ > 0
             ? (double)cached_tokens_total_ / (double)prompt_tokens_total_ : 0.0;
@@ -277,6 +443,8 @@ public:
             ? (double)(spec_accepted_total_ + spec_steps_total_) / (double)spec_steps_total_ : 0.0;
         double ttft_avg = ttft_count_ > 0 ? ttft_ms_sum_ / (double)ttft_count_ : 0.0;
         double dec_tps = decode_ms_sum_ > 0.0 ? (double)decode_tokens_total_ / (decode_ms_sum_ / 1000.0) : 0.0;
+        double kv_util_pct = kv_blocks_total_ > 0
+            ? (100.0 * (double)kv_blocks_used_ / (double)kv_blocks_total_) : 0.0;
 
         json::Value root;
         root["model"] = json::Value{json::Value::String, false, 0, model_name_};
@@ -299,13 +467,45 @@ public:
         root["tokens"]["cache_hit_ratio"] = json::Value{json::Value::Number, false, cache_ratio};
 
         root["latency"]["ttft_ms_avg"] = json::Value{json::Value::Number, false, ttft_avg};
+        root["latency"]["ttft_count"] = json::Value{json::Value::Number, false, (double)ttft_count_};
         root["latency"]["decode_tok_per_sec"] = json::Value{json::Value::Number, false, dec_tps};
+        root["latency"]["live_tok_per_sec"] = json::Value{json::Value::Number, false, live_tok_per_sec_};
+
+        root["kv_cache"]["blocks_used"] = json::Value{json::Value::Number, false, (double)kv_blocks_used_};
+        root["kv_cache"]["blocks_total"] = json::Value{json::Value::Number, false, (double)kv_blocks_total_};
+        root["kv_cache"]["utilization_pct"] = json::Value{json::Value::Number, false, kv_util_pct};
 
         root["speculative"]["steps"] = json::Value{json::Value::Number, false, (double)spec_steps_total_};
         root["speculative"]["drafted"] = json::Value{json::Value::Number, false, (double)spec_drafted_total_};
         root["speculative"]["accepted"] = json::Value{json::Value::Number, false, (double)spec_accepted_total_};
         root["speculative"]["accept_ratio"] = json::Value{json::Value::Number, false, accept_ratio};
         root["speculative"]["mean_tokens_per_step"] = json::Value{json::Value::Number, false, mean_a};
+
+        root["history"].type = json::Value::Array;
+        for (const auto& hs : history_) {
+            json::Value hv;
+            hv["ts_ms"] = json::Value{json::Value::Number, false, (double)hs.ts_ms};
+            hv["tok_per_sec"] = json::Value{json::Value::Number, false, hs.tok_per_sec};
+            root["history"].arr.push_back(std::move(hv));
+        }
+
+        root["recent_requests"].type = json::Value::Array;
+        for (const auto& rq : recent_requests_) {
+            json::Value rv;
+            rv["ts_ms"] = json::Value{json::Value::Number, false, (double)rq.ts_ms};
+            rv["req_id"] = json::Value{json::Value::String, false, 0, rq.req_id};
+            rv["prompt_tokens"] = json::Value{json::Value::Number, false, (double)rq.prompt_tokens};
+            rv["cached_tokens"] = json::Value{json::Value::Number, false, (double)rq.cached_tokens};
+            rv["completion_tokens"] = json::Value{json::Value::Number, false, (double)rq.completion_tokens};
+            rv["ttft_ms"] = json::Value{json::Value::Number, false, rq.ttft_ms};
+            rv["total_ms"] = json::Value{json::Value::Number, false, rq.total_ms};
+            rv["decode_tps"] = json::Value{json::Value::Number, false, rq.decode_tps};
+            rv["mean_a"] = json::Value{json::Value::Number, false, rq.mean_a};
+            rv["finish_reason"] = json::Value{json::Value::String, false, 0, rq.finish_reason};
+            rv["cancelled"] = json::Value{json::Value::Bool, rq.cancelled, 0};
+            rv["error"] = json::Value{json::Value::String, false, 0, rq.error};
+            root["recent_requests"].arr.push_back(std::move(rv));
+        }
 
         root["slots"].type = json::Value::Array;
         for (const auto& sl : slots_) {
@@ -406,7 +606,10 @@ public:
           << "warpgrid_ttft_ms_avg " << ttft_avg << "\n"
           << "# HELP warpgrid_decode_tok_per_sec Cumulative decode throughput in tokens per second.\n"
           << "# TYPE warpgrid_decode_tok_per_sec gauge\n"
-          << "warpgrid_decode_tok_per_sec " << dec_tps << "\n";
+          << "warpgrid_decode_tok_per_sec " << dec_tps << "\n"
+          << "# HELP warpgrid_kv_cache_utilization_ratio Fraction of KV cache blocks currently allocated.\n"
+          << "# TYPE warpgrid_kv_cache_utilization_ratio gauge\n"
+          << "warpgrid_kv_cache_utilization_ratio " << (kv_blocks_total_ > 0 ? (double)kv_blocks_used_ / (double)kv_blocks_total_ : 0.0) << "\n";
         return o.str();
     }
 };

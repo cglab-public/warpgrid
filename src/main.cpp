@@ -57,6 +57,8 @@ int main(int argc, char** argv) {
     int default_thinking_budget = 0;
     bool verbose = false;
     bool loop_stop = true;
+    bool dashboard = false;
+    std::string dashboard_cors_origin;
     int moe_group_thresh = 64;
     int tp_size = 1;
     int tp_rank = 0;
@@ -98,6 +100,8 @@ int main(int argc, char** argv) {
         else if (a == "--default-thinking-budget" && i + 1 < argc) default_thinking_budget = std::stoi(argv[++i]);
         else if (a == "--verbose" || a == "-v") verbose = true;
         else if (a == "--no-loop-stop") loop_stop = false;
+        else if (a == "--dashboard") dashboard = true;
+        else if (a == "--dashboard-cors-origin" && i + 1 < argc) dashboard_cors_origin = argv[++i];
         else if (a == "--moe-group-thresh" && i + 1 < argc) moe_group_thresh = std::stoi(argv[++i]);
         else if (a == "--tp-size" && i + 1 < argc) tp_size = std::stoi(argv[++i]);
         else if (a == "--tp-rank" && i + 1 < argc) tp_rank = std::stoi(argv[++i]);
@@ -389,7 +393,8 @@ int main(int argc, char** argv) {
         ink::OpenAIServer server(model, tok, served_name, port, otlp_endpoint, api_key,
                                  default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
                                  default_min_p, default_dry_multiplier, default_dry_base,
-                                 default_dry_allowed_length, default_dry_penalty_last_n);
+                                 default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                                 dashboard_cors_origin);
         server.run();
         model.shutdown_tp_workers();
     } catch (const std::exception& e) {

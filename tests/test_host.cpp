@@ -1,6 +1,7 @@
 #include "../src/auth.hpp"
 #include "../src/bf16x.hpp"
 #include "../src/config.hpp"
+#include "../src/dashboard_html.hpp"
 #include "../src/json.hpp"
 #include "../src/prefix_cache.hpp"
 #include "../src/safetensors.hpp"
@@ -2955,6 +2956,88 @@ static void test_metal_ssd_prefix_cache_bf16_roundtrip() {
     fs::remove_all(dir, ec);
 }
 
+static void test_dashboard_telemetry_kv_history_and_recent_requests() {
+    ink::ServerMetrics m("Inkling-2-Mini", "metal", 8, 32768, true, false);
+    m.update_kv_usage(65, 100);
+
+    for (int i = 0; i < 70; ++i) {
+        m.on_enqueue();
+        m.on_dequeue();
+        ink::RequestSpan sp;
+        sp.request_id = "req-" + std::to_string(i);
+        sp.prompt_tokens = 128;
+        sp.cached_tokens = 64;
+        sp.completion_tokens = 41;
+        sp.ttft_ms = 25.0;
+        sp.total_ms = 225.0;
+        sp.finish_reason = "stop";
+        m.on_request_complete(sp, 10, 70, 31);
+    }
+
+    auto j = json::parse(m.format_status_json());
+    EXPECT_EQ((int)j["kv_cache"]["blocks_used"].num, 65);
+    EXPECT_EQ((int)j["kv_cache"]["blocks_total"].num, 100);
+    EXPECT_TRUE(std::abs(j["kv_cache"]["utilization_pct"].num - 65.0) < 1e-6);
+    EXPECT_TRUE(j["latency"]["live_tok_per_sec"].num >= 0.0);
+    EXPECT_TRUE(j["history"].type == json::Value::Array);
+    EXPECT_TRUE(!j["history"].arr.empty());
+    EXPECT_TRUE(j["history"].arr[0]["ts_ms"].num > 0.0);
+    EXPECT_EQ(static_cast<int64_t>(j["history"].arr[0]["ts_ms"].num) % 5000, 0);
+
+    ink::SlotTelemetry st;
+    st.slot_id = 0;
+    st.req_id = 999;
+    st.active = true;
+    st.generated = 10;
+    m.update_slot(st);
+    st.generated = 25;
+    m.update_slot(st);
+    m.clear_slot(0);
+    auto j_after_clear = json::parse(m.format_status_json());
+    EXPECT_TRUE(j_after_clear["latency"]["live_tok_per_sec"].num >= 0.0);
+
+    EXPECT_TRUE(j["recent_requests"].type == json::Value::Array);
+    EXPECT_EQ((int)j["recent_requests"].arr.size(), 64);
+    EXPECT_EQ(j["recent_requests"].arr[0]["req_id"].str, std::string("req-69"));
+    EXPECT_EQ(j["recent_requests"].arr[63]["req_id"].str, std::string("req-6"));
+    EXPECT_TRUE(std::abs(j["recent_requests"].arr[0]["decode_tps"].num - 200.0) < 1e-3);
+    EXPECT_TRUE(std::abs(j["recent_requests"].arr[0]["mean_a"].num - 4.1) < 1e-6);
+
+    std::string prom = m.format_prometheus();
+    EXPECT_TRUE(prom.find("warpgrid_kv_cache_utilization_ratio 0.6500") != std::string::npos);
+}
+
+static void test_dashboard_html_shell_and_zero_cdn() {
+    std::string html(ink::kDashboardHtml);
+    EXPECT_TRUE(html.rfind("<!DOCTYPE html>", 0) == 0);
+    EXPECT_TRUE(html.find("Inference Observability") != std::string::npos);
+    EXPECT_TRUE(html.find("/status") != std::string::npos);
+    EXPECT_TRUE(html.find("/metrics") != std::string::npos);
+    EXPECT_TRUE(html.find("Overview") != std::string::npos);
+    EXPECT_TRUE(html.find("Workers") != std::string::npos);
+    EXPECT_TRUE(html.find("Routers") != std::string::npos);
+    EXPECT_TRUE(html.find("Logs") != std::string::npos);
+    EXPECT_TRUE(html.find("Metrics") != std::string::npos);
+    EXPECT_TRUE(html.find("Settings") != std::string::npos);
+    EXPECT_TRUE(html.find("role=\"region\"") != std::string::npos);
+    EXPECT_TRUE(html.find("@container") != std::string::npos);
+    EXPECT_TRUE(html.find("https://cdn.") == std::string::npos);
+    EXPECT_TRUE(html.find("https://unpkg.") == std::string::npos);
+    EXPECT_TRUE(html.find("https://fonts.googleapis.") == std::string::npos);
+}
+
+static void test_dashboard_public_endpoint_policy() {
+    EXPECT_TRUE(ink::is_dashboard_public_path("GET", "/dashboard", true));
+    EXPECT_TRUE(ink::is_dashboard_public_path("GET", "/", true));
+    EXPECT_TRUE(!ink::is_dashboard_public_path("GET", "/dashboard", false));
+    EXPECT_TRUE(!ink::is_dashboard_public_path("GET", "/", false));
+    EXPECT_TRUE(!ink::is_dashboard_public_path("GET", "/status", true));
+    EXPECT_TRUE(!ink::is_dashboard_public_path("GET", "/metrics", true));
+    EXPECT_TRUE(!ink::is_dashboard_public_path("POST", "/v1/chat/completions", true));
+    EXPECT_TRUE(ink::is_dashboard_public_path("OPTIONS", "/status", true));
+    EXPECT_TRUE(!ink::is_dashboard_public_path("OPTIONS", "/status", false));
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -3009,6 +3092,9 @@ int main() {
     run_test("test_ssd_prefix_cache_store_roundtrip_and_integrity", test_ssd_prefix_cache_store_roundtrip_and_integrity);
     run_test("test_metal_smallbox_memory_planner_and_lru", test_metal_smallbox_memory_planner_and_lru);
     run_test("test_metal_ssd_prefix_cache_bf16_roundtrip", test_metal_ssd_prefix_cache_bf16_roundtrip);
+    run_test("test_dashboard_telemetry_kv_history_and_recent_requests", test_dashboard_telemetry_kv_history_and_recent_requests);
+    run_test("test_dashboard_html_shell_and_zero_cdn", test_dashboard_html_shell_and_zero_cdn);
+    run_test("test_dashboard_public_endpoint_policy", test_dashboard_public_endpoint_policy);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
