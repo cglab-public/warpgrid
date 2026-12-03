@@ -89,7 +89,8 @@ void launch_ctrl_qkv_3x(
     const __hip_bfloat16* nw0, const __hip_bfloat16* nw1, const __hip_bfloat16* nw2,
     __hip_bfloat16* pair_buf, __hip_bfloat16* ctrl_h, float* ctrl_tmp,
     __hip_bfloat16* out_base,
-    int T, int D, int rank, float eps, hipStream_t stream);
+    int T, int D, int rank, float eps, hipStream_t stream,
+    bool skip_pair_rms = false);
 
 void launch_bf16_gemv(
     const __hip_bfloat16* X,
@@ -251,6 +252,52 @@ void launch_kv_sconv_prep_fused(
     uint8_t* k_cache_fp8 = nullptr, uint8_t* v_cache_fp8 = nullptr,
     float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr,
     const __hip_bfloat16* v_in = nullptr);
+
+void launch_qrgs_kv_local_prep_fused(
+    const __hip_bfloat16* qrgs,
+    const __hip_bfloat16* q_scale,
+    const __hip_bfloat16* r_scale,
+    const __hip_bfloat16* rel_proj,
+    __hip_bfloat16* Q_out,
+    __hip_bfloat16* gate_out,
+    __hip_bfloat16* sinks_out,
+    __hip_bfloat16* rel_logits_out,
+    const __hip_bfloat16* kv_in,
+    const __hip_bfloat16* v_in,
+    const __hip_bfloat16* wk, __hip_bfloat16* sk,
+    const __hip_bfloat16* wv, __hip_bfloat16* sv,
+    __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
+    int start_pos, const int32_t* d_pos, int T, int cache_cap,
+    int n_heads, int n_kv_heads, int d_rel, int rel_extent,
+    float qk_clip, float rel_clip, float log_n_floor, float log_alpha, float eps,
+    hipStream_t stream,
+    __hip_bfloat16* snap_k = nullptr, __hip_bfloat16* snap_v = nullptr,
+    uint8_t* k_cache_fp8 = nullptr, uint8_t* v_cache_fp8 = nullptr,
+    float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr);
+
+void launch_qrgs_kv_global_prep_fused(
+    const __hip_bfloat16* k_in, const __hip_bfloat16* k_sconv_proj,
+    const __hip_bfloat16* v_in_act, const __hip_bfloat16* v_sconv_proj,
+    __hip_bfloat16* dyn_w_buf,
+    const __hip_bfloat16* qrgs,
+    const __hip_bfloat16* q_scale,
+    const __hip_bfloat16* r_scale,
+    const __hip_bfloat16* rel_proj,
+    __hip_bfloat16* Q_out,
+    __hip_bfloat16* gate_out,
+    __hip_bfloat16* sinks_out,
+    __hip_bfloat16* rel_logits_out,
+    const __hip_bfloat16* d_K, const __hip_bfloat16* d_V,
+    const __hip_bfloat16* wk, __hip_bfloat16* sk,
+    const __hip_bfloat16* wv, __hip_bfloat16* sv,
+    __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
+    int start_pos, const int32_t* d_pos, int cache_cap,
+    int D, int n_heads, int n_kv_heads, int d_rel, int rel_extent,
+    float qk_clip, float rel_clip, float log_n_floor, float log_alpha, float eps,
+    hipStream_t stream,
+    uint8_t* k_cache_fp8, uint8_t* v_cache_fp8,
+    float* k_scale_fp8, float* v_scale_fp8,
+    const int32_t* block_table);
 
 void launch_attn_prep_kv_only(
     const __hip_bfloat16* K_in,

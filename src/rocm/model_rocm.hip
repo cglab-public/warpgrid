@@ -663,19 +663,24 @@ struct Inkling2Model::Impl {
                 const float* dest_q = nullptr;
                 const float* dest_k = nullptr;
                 const float* dest_v = nullptr;
+                bool use_ctrl_3x = (rocm_is_wave64() && T < 32 && T * 3 <= max_batch_tokens && cfg.loop_gate_rank == 64 && (D & 3) == 0);
+                bool fused_qkv_pair = false;
                 if (i == cfg.loop_core_start) {
                     dest_q = dest_k = dest_v = d_prelude_dest;
                 } else {
                     int nq = lw.is_local ? 1 : 3;
+                    fused_qkv_pair = (use_ctrl_3x && !lw.is_local);
                     launch_attn_res(
                         d_stack, num_blocks, stack_stride,
                         partial, nullptr, attn_queries[i - 1], nq, nullptr,
-                        nullptr, d_fp32_mix, T, D, cfg.rms_norm_eps, stream);
+                        nullptr, d_fp32_mix, T, D, cfg.rms_norm_eps, stream,
+                        fused_qkv_pair ? layer_msg : nullptr,
+                        fused_qkv_pair ? d_pair_buf : nullptr);
                     dest_q = d_fp32_mix;
                     dest_k = lw.is_local ? d_fp32_mix : (d_fp32_mix + (int64_t)T * D);
                     dest_v = lw.is_local ? d_fp32_mix : (d_fp32_mix + (int64_t)2 * T * D);
                 }
-                if (rocm_is_wave64() && T < 32 && T * 3 <= max_batch_tokens && cfg.loop_gate_rank == 64 && (D & 3) == 0) {
+                if (use_ctrl_3x) {
                     launch_ctrl_qkv_3x(
                         dest_q, dest_k, dest_v, layer_msg,
                         lw.ctrl_down[0], lw.ctrl_down[1], lw.ctrl_down[2],
@@ -683,7 +688,7 @@ struct Inkling2Model::Impl {
                         lw.ctrl_forget[0], lw.ctrl_forget[1], lw.ctrl_forget[2],
                         nw_q, nw_k, nw_v,
                         d_pair_buf, d_ctrl_h, d_ctrl_tmp, d_attn_in,
-                        T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
+                        T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream, fused_qkv_pair);
                 } else {
                     run_controller(lw, 0, dest_q, layer_msg + (int64_t)0 * T * D, nw_q, d_attn_in + (int64_t)0 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
                     run_controller(lw, 1, dest_k, layer_msg + (int64_t)1 * T * D, nw_k, d_attn_in + (int64_t)1 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
@@ -770,21 +775,29 @@ struct Inkling2Model::Impl {
             __hip_bfloat16* mlp_snap = save_conv_snaps ? (vc.mlp_conv_snap + (int64_t)slot_id * 8 * 3 * D) : nullptr;
 
             if (fuse_local_kv) {
-                launch_qrgs_prep_rel_fused(
+                launch_qrgs_kv_local_prep_fused(
                     d_qrgs, lw.q_clip_scale, lw.rel_clip_scale, lw.rel_proj,
                     d_Q, d_gate, d_sinks, d_rel_logits,
-                    start_pos, d_pos_override, T, lw.is_local,
-                    cfg.num_attention_heads, cfg.d_rel, cfg.rel_extent,
-                    cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
-                    cfg.log_scaling_n_floor, cfg.log_scaling_alpha, stream);
-                launch_kv_sconv_prep_fused(
-                    (k_in == v_in) ? d_kv_out : d_K, lw.k_sconv_w, slot_k_cs, lw.v_sconv_w, slot_v_cs,
+                    (k_in == v_in) ? d_kv_out : d_K, (k_in == v_in) ? nullptr : d_V,
+                    lw.k_sconv_w, slot_k_cs, lw.v_sconv_w, slot_v_cs,
                     slot_k_cache, slot_v_cache,
                     start_pos, d_pos_override, T, vc.cap,
-                    cfg.num_key_value_heads, cfg.head_dim,
-                    cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream,
-                    k_snap, v_snap, slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc,
-                    (k_in == v_in) ? nullptr : d_V);
+                    cfg.num_attention_heads, cfg.num_key_value_heads, cfg.d_rel, cfg.rel_extent,
+                    cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                    cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
+                    k_snap, v_snap, slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc);
+            } else if (!lw.is_local && fuse_qrgs_prep_rel && T == 1 && !k_snap && !v_snap && (D & 7) == 0 && max_batch_tokens >= 2) {
+                launch_qrgs_kv_global_prep_fused(
+                    k_in, lw.k_sconv_proj, v_in, lw.v_sconv_proj, d_dyn_w,
+                    d_qrgs, lw.q_clip_scale, lw.rel_clip_scale, lw.rel_proj,
+                    d_Q, d_gate, d_sinks, d_rel_logits,
+                    d_K, d_V, lw.k_sconv_w, slot_k_cs, lw.v_sconv_w, slot_v_cs,
+                    slot_k_cache, slot_v_cache,
+                    start_pos, d_pos_override, vc.cap,
+                    D, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.d_rel, cfg.rel_extent,
+                    cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                    cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
+                    slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt);
             } else {
                 if (lw.is_local) {
                     launch_sconv_static_kv(d_K, lw.k_sconv_w, slot_k_cs, d_K_conv,
@@ -1087,19 +1100,24 @@ struct Inkling2Model::Impl {
                 const float* dest_q = nullptr;
                 const float* dest_k = nullptr;
                 const float* dest_v = nullptr;
+                bool use_ctrl_3x = (rocm_is_wave64() && T < 32 && T * 3 <= max_batch_tokens && cfg.loop_gate_rank == 64 && (D & 3) == 0);
+                bool fused_qkv_pair = false;
                 if (i == cfg.loop_core_start) {
                     dest_q = dest_k = dest_v = d_prelude_dest;
                 } else {
                     int nq = lw.is_local ? 1 : 3;
+                    fused_qkv_pair = (use_ctrl_3x && !lw.is_local);
                     launch_attn_res(
                         d_stack, num_blocks, stack_stride, partial, nullptr,
                         attn_queries[i - 1], nq, nullptr, nullptr, d_fp32_mix,
-                        T, D, cfg.rms_norm_eps, stream);
+                        T, D, cfg.rms_norm_eps, stream,
+                        fused_qkv_pair ? layer_msg : nullptr,
+                        fused_qkv_pair ? d_pair_buf : nullptr);
                     dest_q = d_fp32_mix;
                     dest_k = lw.is_local ? d_fp32_mix : (d_fp32_mix + (int64_t)T * D);
                     dest_v = lw.is_local ? d_fp32_mix : (d_fp32_mix + (int64_t)2 * T * D);
                 }
-                if (rocm_is_wave64() && T < 32 && T * 3 <= max_batch_tokens && cfg.loop_gate_rank == 64 && (D & 3) == 0) {
+                if (use_ctrl_3x) {
                     launch_ctrl_qkv_3x(
                         dest_q, dest_k, dest_v, layer_msg,
                         lw.ctrl_down[0], lw.ctrl_down[1], lw.ctrl_down[2],
@@ -1107,7 +1125,7 @@ struct Inkling2Model::Impl {
                         lw.ctrl_forget[0], lw.ctrl_forget[1], lw.ctrl_forget[2],
                         nw_q, nw_k, nw_v,
                         d_pair_buf, d_ctrl_h, d_ctrl_tmp, d_attn_in,
-                        T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
+                        T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream, fused_qkv_pair);
                 } else {
                     run_controller(lw, 0, dest_q, layer_msg + (int64_t)0 * T * D, nw_q, d_attn_in + (int64_t)0 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
                     run_controller(lw, 1, dest_k, layer_msg + (int64_t)1 * T * D, nw_k, d_attn_in + (int64_t)1 * T * D, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps);
