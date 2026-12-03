@@ -28,9 +28,9 @@ Modern LLM serving frameworks like vLLM are extraordinary pieces of software —
 
 ## Reference Benchmarks (NVIDIA DGX Spark — GB10, `sm_121a`)
 
-Measured end-to-end on **`warpgrid v0.5.0+`** (`main` with `pread`-staged GPU loader) serving official `thinkingmachines/Inkling-2-Mini` (`ed40e7da`) + `incoai/Inkling-2-Mini-DFlash2` (`4f9088ea`) with **GPU-native DRY ON by default**, **24–48 concurrent slots × 262,144 max context**, and **30/30 Quality Guard PASS** on a standard multi-workload HTTP/SSE benchmark harness (`cmpbench.sh`):
+Measured end-to-end on **`warpgrid v0.5.1`** (`pread`-staged GPU loader) serving official `thinkingmachines/Inkling-2-Mini` (`ed40e7da`) + `incoai/Inkling-2-Mini-DFlash2` (`4f9088ea`) with **GPU-native DRY ON by default**, **24–48 concurrent slots × 262,144 max context**, and **30/30 Quality Guard PASS** on a standard multi-workload HTTP/SSE benchmark harness (`cmpbench.sh`):
 
-### 1× &amp; 2× DGX Spark Benchmarks (`v0.5.0+`, `--fast-fp8`)
+### 1× &amp; 2× DGX Spark Benchmarks (`v0.5.1`, `--fast-fp8`)
 
 | Workload | `warpgrid` (1× GB10) | `warpgrid` (`TP=2`, 2× GB10) | Notes |
 |---|---:|---:|---|
@@ -123,17 +123,17 @@ Measured end-to-end on **`warpgrid v0.5.0`** (`make ROCM=1` / auto-detected via 
 
 ### 1. Install (Prebuilt Binary or Build from Source)
 
-**Option A — Download a prebuilt binary** from [GitHub Releases (`v0.5.0`)](https://github.com/cglab-public/warpgrid/releases/tag/v0.5.0):
+**Option A — Download a prebuilt binary** from [GitHub Releases (`v0.5.1`)](https://github.com/cglab-public/warpgrid/releases/tag/v0.5.1):
 
 ```bash
 # macOS Apple Silicon (arm64, macOS 15+, Metal)
-curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.5.0/warpgrid-v0.5.0-macos-arm64.tar.gz | tar -xz
+curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.5.1/warpgrid-v0.5.1-macos-arm64.tar.gz | tar -xz
 
 # NVIDIA DGX Spark (Linux aarch64, GB10 sm_121a, CUDA 13.0)
-curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.5.0/warpgrid-v0.5.0-linux-aarch64-dgx-spark-cuda13.tar.gz | tar -xz
+curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.5.1/warpgrid-v0.5.1-linux-aarch64-dgx-spark-cuda13.tar.gz | tar -xz
 ```
 
-*(Checksums are included in `SHA256SUMS.txt` on the [release page](https://github.com/cglab-public/warpgrid/releases/tag/v0.5.0).)*
+*(Checksums are included in `SHA256SUMS.txt` on the [release page](https://github.com/cglab-public/warpgrid/releases/tag/v0.5.1).)*
 
 **Option B — Build from source** (auto-detects macOS/Metal, Linux/CUDA, or Linux/ROCm):
 - **macOS (Apple Silicon M3/M4/M5):** Requires Xcode Command Line Tools (`clang++`, Metal framework; optional `xcrun metal` toolchain for precompiled `.metallib` embedding).
