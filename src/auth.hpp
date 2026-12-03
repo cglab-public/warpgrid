@@ -68,6 +68,13 @@ inline bool is_public_endpoint(std::string_view method, std::string_view path) {
     return method == "GET" && path == "/health";
 }
 
+inline bool is_dashboard_public_path(std::string_view method, std::string_view path, bool dashboard_enabled) {
+    if (!dashboard_enabled) return false;
+    if (method == "GET" && (path == "/dashboard" || path == "/")) return true;
+    if (method == "OPTIONS" && (path == "/status" || path == "/metrics" || path == "/health" || path == "/v1/models")) return true;
+    return false;
+}
+
 // Extract Content-Length from an HTTP header block (case-insensitive header name).
 inline size_t parse_content_length(std::string_view header_block) {
     size_t pos = header_block.find('\n');

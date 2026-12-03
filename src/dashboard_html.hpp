@@ -1,0 +1,909 @@
+#pragma once
+
+namespace ink {
+
+inline constexpr const char* kDashboardHtml = R"WG_DASH(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Warpgrid — Inference Observability</title>
+<style>
+:root{
+  --bg:#f4f7f9;
+  --surface:#ffffff;
+  --surface-alt:#f8fafb;
+  --border:#e4e9ee;
+  --text:#0f172a;
+  --muted:#64748b;
+  --accent:#10b981;
+  --accent-deep:#0d9488;
+  --accent-soft:#e6f7f1;
+  --warn:#f59e0b;
+  --warn-soft:#fef3c7;
+  --danger:#ef4444;
+  --danger-soft:#fee2e2;
+  --radius:12px;
+  --shadow:0 1px 2px rgba(15,23,42,.04),0 4px 12px rgba(15,23,42,.03);
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.45;-webkit-font-smoothing:antialiased}
+.app{display:grid;grid-template-columns:220px 1fr;min-height:100vh}
+.sidebar{background:var(--surface);border-right:1px solid var(--border);padding:20px 14px;display:flex;flex-direction:column;gap:18px;position:sticky;top:0;height:100vh}
+.brand{display:flex;align-items:center;gap:10px;padding:4px 8px;font-weight:700;font-size:17px;letter-spacing:-.02em;color:var(--text)}
+.brand svg{width:28px;height:28px;flex-shrink:0}
+.nav{display:flex;flex-direction:column;gap:4px}
+.nav button{display:flex;align-items:center;gap:10px;width:100%;border:0;background:transparent;color:var(--muted);font:inherit;font-weight:500;padding:10px 12px;border-radius:10px;cursor:pointer;text-align:left;transition:background .12s,color .12s}
+.nav button:hover{background:var(--surface-alt);color:var(--text)}
+.nav button.active{background:var(--accent-soft);color:var(--accent-deep);font-weight:600}
+.nav svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+.sidebar-foot{margin-top:auto;padding:10px 10px 0;border-top:1px solid var(--border);font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px}
+.main{padding:24px 28px;max-width:1360px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:20px;min-width:0}
+.topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+.title-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.title-row h1{margin:0;font-size:21px;font-weight:700;letter-spacing:-.02em}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 11px;border-radius:999px;font-size:12px;font-weight:600;background:var(--accent-soft);color:var(--accent-deep)}
+.pill.warn{background:var(--warn-soft);color:#b45309}
+.pill.err{background:var(--danger-soft);color:#b91c1c}
+.dot{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}
+.controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+select,input[type=text],input[type=password],input[type=search]{background:var(--surface);border:1px solid var(--border);border-radius:9px;padding:7px 11px;font:inherit;font-size:13px;color:var(--text);outline:none}
+select{appearance:none;-webkit-appearance:none;padding:7px 32px 7px 12px;cursor:pointer;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 11px center;background-size:12px 12px}
+select:focus,input:focus{border-color:var(--accent)}
+.btn{background:var(--surface);border:1px solid var(--border);border-radius:9px;padding:7px 12px;font:inherit;font-size:13px;font-weight:500;color:var(--text);cursor:pointer}
+.btn:hover{background:var(--surface-alt)}
+.btn.primary{background:var(--accent-deep);border-color:var(--accent-deep);color:#fff}
+.btn.primary:hover{background:#0f766e}
+.btn.danger{color:#b91c1c;border-color:#fecaca}
+.kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow);min-width:0}
+.kpi-label{font-size:12.5px;font-weight:500;color:var(--muted);margin-bottom:8px}
+.kpi-row{display:flex;align-items:flex-end;justify-content:space-between;gap:10px}
+.kpi-val{font-size:26px;font-weight:700;letter-spacing:-.03em;font-variant-numeric:tabular-nums;line-height:1.1}
+.kpi-unit{font-size:14px;font-weight:500;color:var(--muted);margin-left:4px}
+.kpi-sub{margin-top:8px;font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px}
+.kpi-sub.up{color:var(--accent-deep);font-weight:600}
+.spark{width:76px;height:28px;flex-shrink:0}
+.bar-track{height:7px;border-radius:999px;background:#e8eef3;overflow:hidden;margin-top:12px}
+.bar-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--accent-deep),var(--accent));transition:width .35s ease}
+.section-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;flex-wrap:wrap}
+.section-head h2{margin:0;font-size:15px;font-weight:600}
+.chart-wrap{position:relative;width:100%;height:230px}
+.chart-wrap svg{width:100%;height:100%;display:block}
+.tooltip{position:absolute;pointer-events:none;background:#0f172a;color:#fff;padding:6px 10px;border-radius:8px;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap;opacity:0;transform:translate(-50%,-115%);transition:opacity .1s}
+.table-wrapper{overflow:auto;max-inline-size:100%;max-block-size:min(460px,65vh);container-type:inline-size}
+table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+thead th{position:sticky;top:0;z-index:2;background:var(--surface-alt);color:var(--muted);font-weight:600;text-align:left;padding:10px 12px;border-bottom:1px solid var(--border);white-space:nowrap}
+tbody td,tbody th{padding:11px 12px;border-bottom:1px solid #f1f5f9;text-align:left;white-space:nowrap;font-weight:400}
+tbody th{font-weight:600;color:var(--text)}
+tbody tr:last-child td,tbody tr:last-child th{border-bottom:0}
+tbody tr:hover{background:#f8fbfa}
+.status-tag{display:inline-flex;align-items:center;gap:6px;font-weight:600;font-size:12.5px}
+.status-tag.ok{color:var(--accent-deep)}
+.status-tag.idle{color:var(--muted)}
+.status-tag.err{color:#b91c1c}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px}
+.truncate{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.view{display:none;flex-direction:column;gap:18px}
+.view.active{display:flex}
+.grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.stat-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.stat-item{background:var(--surface-alt);border:1px solid var(--border);border-radius:10px;padding:12px}
+.stat-item .k{font-size:12px;color:var(--muted)}
+.stat-item .v{font-size:18px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums}
+.metrics-pre{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:10px;max-height:540px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;white-space:pre}
+.form-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.banner{padding:10px 14px;border-radius:10px;background:var(--warn-soft);color:#92400e;font-size:13px;display:none}
+.banner.show{display:block}
+@container (max-width: 560px){
+  table{font-size:12px}
+  thead th,tbody td,tbody th{padding:8px 8px}
+}
+@media (max-width: 980px){
+  .app{grid-template-columns:1fr}
+  .sidebar{position:static;height:auto;flex-direction:row;align-items:center;overflow-x:auto;padding:12px 14px}
+  .nav{flex-direction:row}
+  .sidebar-foot{display:none}
+  .kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .grid-2{grid-template-columns:1fr}
+}
+@media (max-width: 560px){
+  .main{padding:16px}
+  .kpi-grid{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar" aria-label="Primary navigation">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <rect x="2" y="2" width="28" height="28" rx="8" fill="#e6f7f1"/>
+        <path d="M9 10h14M9 16h14M9 22h14M10 9v14M16 9v14M22 9v14" stroke="#0d9488" stroke-width="1.6" stroke-linecap="round" opacity=".55"/>
+        <circle cx="10" cy="10" r="2.2" fill="#10b981"/>
+        <circle cx="16" cy="16" r="2.5" fill="#0d9488"/>
+        <circle cx="22" cy="10" r="2.2" fill="#10b981"/>
+        <circle cx="10" cy="22" r="2.2" fill="#10b981"/>
+        <circle cx="22" cy="22" r="2.2" fill="#10b981"/>
+      </svg>
+      <span>Warpgrid</span>
+    </div>
+    <nav class="nav" id="nav">
+      <button type="button" data-view="overview" class="active"><svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Overview</button>
+      <button type="button" data-view="workers"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01"/></svg>Workers</button>
+      <button type="button" data-view="routers"><svg viewBox="0 0 24 24"><path d="M4 7h12m0 0-3-3m3 3-3 3M20 17H8m0 0 3-3m-3 3 3 3"/></svg>Routers</button>
+      <button type="button" data-view="logs"><svg viewBox="0 0 24 24"><path d="M7 4h10l3 3v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/><path d="M9 11h6M9 15h6"/></svg>Logs</button>
+      <button type="button" data-view="metrics"><svg viewBox="0 0 24 24"><path d="M4 19h16M6 16l4-5 4 3 4-7"/></svg>Metrics</button>
+      <button type="button" data-view="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>Settings</button>
+    </nav>
+    <div class="sidebar-foot">
+      <div id="foot-uptime">Uptime: —</div>
+      <div id="foot-poll">Polling: 1.0s</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="title-row">
+        <h1>Inference Observability</h1>
+        <span class="pill" id="cluster-pill"><span class="dot"></span><span id="cluster-pill-text">Connecting…</span></span>
+      </div>
+      <div class="controls">
+        <select id="node-select" aria-label="Select cluster or node"></select>
+        <button type="button" class="btn" id="pause-btn">Pause</button>
+      </div>
+    </header>
+
+    <div class="banner" id="auth-banner"></div>
+
+    <section class="view active" id="view-overview">
+      <div class="kpi-grid">
+        <div class="card">
+          <div class="kpi-label">Throughput</div>
+          <div class="kpi-row">
+            <div><span class="kpi-val" id="kpi-tps">0</span><span class="kpi-unit">tok/s</span></div>
+            <svg class="spark" id="kpi-spark" viewBox="0 0 76 28" aria-hidden="true"></svg>
+          </div>
+          <div class="kpi-sub up" id="kpi-tps-sub">Avg decode: —</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">TTFT (Time to First Token)</div>
+          <div class="kpi-row">
+            <div><span class="kpi-val" id="kpi-ttft">0</span><span class="kpi-unit">ms</span></div>
+          </div>
+          <div class="kpi-sub" id="kpi-ttft-sub">Avg across completed requests</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">KV Cache Utilization</div>
+          <div class="kpi-row">
+            <div><span class="kpi-val" id="kpi-kv">0.0%</span></div>
+          </div>
+          <div class="bar-track"><div class="bar-fill" id="kpi-kv-bar" style="width:0%"></div></div>
+          <div class="kpi-sub" id="kpi-kv-sub">Prefix cache hit: —</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Active Batch Queue</div>
+          <div class="kpi-row">
+            <div><span class="kpi-val" id="kpi-queue">0</span><span class="kpi-unit" id="kpi-queue-cap">/ 0</span></div>
+          </div>
+          <div class="kpi-sub" id="kpi-queue-sub"><span class="dot"></span><span>Idle</span></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <h2 id="chart-title">Throughput (Last 30m)</h2>
+          <div class="controls">
+            <span class="mono" id="chart-peak" style="color:var(--muted)">Peak: 0.0 tok/s</span>
+            <select id="window-select" aria-label="Throughput time window">
+              <option value="1">1m</option>
+              <option value="5">5m</option>
+              <option value="15">15m</option>
+              <option value="30" selected>30m</option>
+              <option value="60">1h</option>
+            </select>
+          </div>
+        </div>
+        <div class="chart-wrap" id="chart-wrap">
+          <svg id="area-chart" viewBox="0 0 900 220" preserveAspectRatio="none" role="img" aria-label="Throughput over the last 30 minutes"></svg>
+          <div class="tooltip" id="chart-tip"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <h2>GPU Worker Nodes</h2>
+          <span style="font-size:12px;color:var(--muted)" id="nodes-count">1 node</span>
+        </div>
+        <div tabindex="0" role="region" aria-label="GPU Worker Nodes" class="table-wrapper">
+          <table>
+            <thead>
+              <tr>
+                <th>Node</th>
+                <th>Model</th>
+                <th>Backend</th>
+                <th>Status</th>
+                <th>KV Cache</th>
+                <th>Slots</th>
+                <th>Spec mean_a</th>
+                <th>Throughput</th>
+              </tr>
+            </thead>
+            <tbody id="nodes-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-workers">
+      <div class="card">
+        <div class="section-head">
+          <h2>Active &amp; Idle KV Slots</h2>
+          <span style="font-size:12px;color:var(--muted)" id="slots-summary">0 active</span>
+        </div>
+        <div tabindex="0" role="region" aria-label="KV Slots" class="table-wrapper">
+          <table>
+            <thead>
+              <tr>
+                <th>Node</th>
+                <th>Slot</th>
+                <th>Status</th>
+                <th>Context Pos</th>
+                <th>Cached</th>
+                <th>Generated</th>
+                <th>DFlash 2</th>
+                <th>Temp</th>
+                <th>Mode</th>
+                <th>Recent Output</th>
+              </tr>
+            </thead>
+            <tbody id="slots-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-routers">
+      <div class="grid-2">
+        <div class="card">
+          <div class="section-head"><h2>Speculative Decoding (DFlash 2)</h2></div>
+          <div class="stat-list" id="spec-stats"></div>
+        </div>
+        <div class="card">
+          <div class="section-head"><h2>Requests &amp; Prefix Cache</h2></div>
+          <div class="stat-list" id="req-stats"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-logs">
+      <div class="card">
+        <div class="section-head">
+          <h2>Recent Completed Requests</h2>
+          <input type="search" id="log-filter" placeholder="Filter by req_id, status, error…">
+        </div>
+        <div tabindex="0" role="region" aria-label="Recent Completed Requests" class="table-wrapper">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Node</th>
+                <th>Request ID</th>
+                <th>Prompt (Cached)</th>
+                <th>Generated</th>
+                <th>TTFT</th>
+                <th>Decode</th>
+                <th>mean_a</th>
+                <th>Finish</th>
+              </tr>
+            </thead>
+            <tbody id="logs-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-metrics">
+      <div class="card">
+        <div class="section-head">
+          <h2>Prometheus /metrics</h2>
+          <div class="controls">
+            <input type="search" id="metrics-filter" placeholder="Filter metric name…">
+            <button type="button" class="btn" id="copy-metrics-btn">Copy</button>
+          </div>
+        </div>
+        <pre class="metrics-pre" id="metrics-pre">Loading /metrics…</pre>
+      </div>
+    </section>
+
+    <section class="view" id="view-settings">
+      <div class="card">
+        <div class="section-head"><h2>Cluster Nodes &amp; Polling</h2></div>
+        <div class="form-row" style="margin-bottom:14px">
+          <label for="poll-select" style="color:var(--muted);font-size:13px">Refresh interval:</label>
+          <select id="poll-select">
+            <option value="500">500 ms</option>
+            <option value="1000" selected>1 s</option>
+            <option value="2000">2 s</option>
+            <option value="5000">5 s</option>
+          </select>
+          <button type="button" class="btn" id="export-btn">Export JSON Snapshot</button>
+        </div>
+        <form id="add-node-form" class="form-row" style="margin-bottom:16px">
+          <input type="text" id="new-node-name" placeholder="Node name (e.g. MI350X-0)" required>
+          <input type="text" id="new-node-url" placeholder="Base URL (e.g. http://192.168.1.10:8080)" required style="min-width:260px">
+          <input type="password" id="new-node-key" placeholder="Bearer API key (optional)">
+          <button type="submit" class="btn primary">Add Node</button>
+        </form>
+        <div tabindex="0" role="region" aria-label="Configured Nodes" class="table-wrapper">
+          <table>
+            <thead>
+              <tr><th>Name</th><th>URL</th><th>Auth</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="cfg-nodes-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+(function(){
+  const STORAGE_KEY = "warpgrid_obs_nodes_v1";
+  const POLL_KEY = "warpgrid_obs_poll_ms_v1";
+  const WIN_KEY = "warpgrid_obs_win_min_v1";
+  let paused = false;
+  let pollMs = 1000;
+  let windowMin = 30;
+  try { pollMs = parseInt(localStorage.getItem(POLL_KEY) || "1000", 10) || 1000; } catch(_){}
+  try {
+    const savedWin = parseInt(localStorage.getItem(WIN_KEY) || "30", 10);
+    if ([1, 5, 15, 30, 60].includes(savedWin)) windowMin = savedWin;
+  } catch(_){}
+  let timer = null;
+  let pollGen = 0;
+  let selectedNodeId = "all";
+  let lastSnapshots = {};
+  let lastMetricsRaw = "";
+  let lastMetricsError = "";
+  let metricsReqSeq = 0;
+
+  function loadNodes(){
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch(_){}
+    return [{ id: "local", name: "Local Node", url: "", apiKey: "" }];
+  }
+  let nodes = loadNodes();
+  function saveNodes(){
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(nodes)); } catch(_){}
+  }
+
+  function esc(s){
+    return String(s == null ? "" : s)
+      .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+      .replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+  }
+  function num(v){
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+  }
+  function fmtNum(n, dec){
+    const v = num(n);
+    return v.toLocaleString(undefined, { maximumFractionDigits: dec, minimumFractionDigits: dec });
+  }
+  function fmtUptime(s){
+    s = Math.max(0, Math.floor(s || 0));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    return h > 0 ? (h + "h " + m + "m") : (m > 0 ? (m + "m " + sec + "s") : (sec + "s"));
+  }
+  function fmtTime(tsMs){
+    const d = new Date(tsMs);
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+
+  function rebuildNodeSelect(){
+    const sel = document.getElementById("node-select");
+    const prev = selectedNodeId;
+    let opts = '<option value="all">Cluster (' + nodes.length + ' node' + (nodes.length === 1 ? '' : 's') + ')</option>';
+    for (const n of nodes) {
+      opts += '<option value="' + esc(n.id) + '">' + esc(n.name) + '</option>';
+    }
+    sel.innerHTML = opts;
+    sel.value = nodes.some(n => n.id === prev) ? prev : "all";
+    selectedNodeId = sel.value;
+    renderCfgNodes();
+  }
+
+  function renderCfgNodes(){
+    const tb = document.getElementById("cfg-nodes-tbody");
+    tb.innerHTML = nodes.map(n =>
+      '<tr><th>' + esc(n.name) + '</th>' +
+      '<td class="mono">' + esc(n.url || window.location.origin) + '</td>' +
+      '<td>' + (n.apiKey ? 'Bearer token set' : 'None') + '</td>' +
+      '<td><button type="button" class="btn" data-edit-key="' + esc(n.id) + '">Set Key</button> ' +
+      (n.id !== "local" ? '<button type="button" class="btn danger" data-del-node="' + esc(n.id) + '">Remove</button>' : '') +
+      '</td></tr>'
+    ).join("");
+  }
+
+  async function fetchNode(node){
+    const base = (node.url || "").replace(/\/+$/,"");
+    const headers = {};
+    if (node.apiKey) headers["Authorization"] = "Bearer " + node.apiKey;
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), 3500);
+    try {
+      const resp = await fetch(base + "/status", { headers, signal: ctrl.signal });
+      if (resp.status === 401) return { ok: false, authError: true, error: "401 Unauthorized" };
+      if (!resp.ok) return { ok: false, error: "HTTP " + resp.status };
+      const data = await resp.json();
+      return { ok: true, data };
+    } catch(e){
+      return { ok: false, error: e && e.name === "AbortError" ? "Timeout" : "Offline" };
+    } finally {
+      clearTimeout(tid);
+    }
+  }
+
+  async function fetchMetricsText(){
+    const target = selectedNodeId === "all" ? nodes[0] : (nodes.find(n => n.id === selectedNodeId) || nodes[0]);
+    const seq = ++metricsReqSeq;
+    if (!target) {
+      lastMetricsRaw = "";
+      lastMetricsError = "No node configured.";
+      renderMetricsText();
+      return;
+    }
+    const base = (target.url || "").replace(/\/+$/,"");
+    const headers = {};
+    if (target.apiKey) headers["Authorization"] = "Bearer " + target.apiKey;
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), 3500);
+    try {
+      const resp = await fetch(base + "/metrics", { headers, signal: ctrl.signal });
+      if (seq !== metricsReqSeq) return;
+      if (resp.ok) {
+        const txt = await resp.text();
+        if (seq !== metricsReqSeq) return;
+        lastMetricsRaw = txt;
+        lastMetricsError = "";
+      } else {
+        lastMetricsRaw = "";
+        lastMetricsError = "Failed to fetch /metrics from " + target.name + " (HTTP " + resp.status + ")";
+      }
+    } catch(e){
+      if (seq !== metricsReqSeq) return;
+      lastMetricsRaw = "";
+      lastMetricsError = "Failed to fetch /metrics from " + target.name + " (" + (e && e.name === "AbortError" ? "Timeout" : "Offline") + ")";
+    } finally {
+      clearTimeout(tid);
+    }
+    renderMetricsText();
+  }
+
+  function renderMetricsText(){
+    const q = (document.getElementById("metrics-filter").value || "").trim().toLowerCase();
+    const pre = document.getElementById("metrics-pre");
+    if (lastMetricsError) { pre.textContent = lastMetricsError; return; }
+    if (!lastMetricsRaw) { pre.textContent = "No /metrics payload yet."; return; }
+    if (!q) { pre.textContent = lastMetricsRaw; return; }
+    const lines = lastMetricsRaw.split("\n").filter(l => l.toLowerCase().includes(q));
+    pre.textContent = lines.length ? lines.join("\n") : "(no matching metrics)";
+  }
+
+  function renderSparkline(points){
+    const svg = document.getElementById("kpi-spark");
+    if (!points || points.length < 2) { svg.innerHTML = ""; return; }
+    const vals = points.slice(-20).map(p => p.tok_per_sec || 0);
+    const mx = Math.max(1, ...vals);
+    const pts = vals.map((v, i) => {
+      const x = (i / (vals.length - 1)) * 74 + 1;
+      const y = 26 - (v / mx) * 22;
+      return x.toFixed(1) + "," + y.toFixed(1);
+    });
+    svg.innerHTML =
+      '<defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1">' +
+      '<stop offset="0%" stop-color="#10b981" stop-opacity=".35"/>' +
+      '<stop offset="100%" stop-color="#10b981" stop-opacity="0"/></linearGradient></defs>' +
+      '<polygon points="1,27 ' + pts.join(" ") + ' 75,27" fill="url(#sg)"/>' +
+      '<polyline points="' + pts.join(" ") + '" fill="none" stroke="#0d9488" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
+  }
+
+  function renderAreaChart(bucketMap){
+    const svg = document.getElementById("area-chart");
+    const tip = document.getElementById("chart-tip");
+    const W = 900, H = 220, padL = 62, padR = 16, padT = 16, padB = 28;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const stepMs = 5000;
+    const windowMs = windowMin * 60 * 1000;
+    const winLabel = windowMin === 60 ? "1h" : (windowMin + "m");
+    document.getElementById("chart-title").textContent = "Throughput (Last " + winLabel + ")";
+    const endBucket = Math.floor(Date.now() / stepMs) * stepMs;
+    const startBucket = endBucket - windowMs;
+    const series = [];
+    let actualPeak = 0;
+    for (let t = startBucket; t <= endBucket; t += stepMs) {
+      const v = bucketMap.get(t) || 0;
+      if (v > actualPeak) actualPeak = v;
+      series.push({ ts_ms: t, tok_per_sec: v });
+    }
+    const yMax = Math.max(10, Math.ceil(actualPeak / 10) * 10);
+    document.getElementById("chart-peak").textContent = "Peak: " + fmtNum(actualPeak, 1) + " tok/s";
+
+    let grid = "";
+    for (let i = 0; i <= 3; ++i) {
+      const y = padT + (plotH * i) / 3;
+      const val = yMax * (1 - i / 3);
+      grid += '<line x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y.toFixed(1) + '" stroke="#eef2f6" stroke-width="1"/>';
+      grid += '<text x="' + (padL - 8) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end" fill="#64748b" font-size="11">' + fmtNum(val, 0) + ' tok/s</text>';
+    }
+
+    const coords = series.map((p, i) => {
+      const x = padL + (i / (series.length - 1)) * plotW;
+      const y = padT + plotH - (p.tok_per_sec / yMax) * plotH;
+      return { x, y, p };
+    });
+
+    let linePath = "M" + coords[0].x.toFixed(1) + "," + coords[0].y.toFixed(1);
+    for (let i = 1; i < coords.length; ++i) {
+      linePath += " L" + coords[i].x.toFixed(1) + "," + coords[i].y.toFixed(1);
+    }
+    const areaPath = linePath + " L" + (W - padR).toFixed(1) + "," + (padT + plotH) + " L" + padL.toFixed(1) + "," + (padT + plotH) + " Z";
+
+    const tickCount = windowMin === 1 ? 4 : (windowMin === 5 ? 5 : (windowMin === 15 ? 5 : 6));
+    let xLabels = "";
+    for (let i = 0; i <= tickCount; ++i) {
+      const frac = i / tickCount;
+      const t = startBucket + Math.round(frac * windowMs);
+      const x = padL + frac * plotW;
+      const d = new Date(t);
+      const lbl = windowMin === 1
+        ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+        : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      xLabels += '<text x="' + x.toFixed(1) + '" y="' + (H - 6) + '" text-anchor="middle" fill="#64748b" font-size="11">' + esc(lbl) + '</text>';
+    }
+
+    svg.innerHTML =
+      '<defs><linearGradient id="ag" x1="0" y1="0" x2="0" y2="1">' +
+      '<stop offset="0%" stop-color="#10b981" stop-opacity=".30"/>' +
+      '<stop offset="100%" stop-color="#10b981" stop-opacity=".01"/></linearGradient></defs>' +
+      grid +
+      '<path d="' + areaPath + '" fill="url(#ag)"/>' +
+      '<path d="' + linePath + '" fill="none" stroke="#0d9488" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>' +
+      '<line id="hover-line" x1="0" y1="' + padT + '" x2="0" y2="' + (padT + plotH) + '" stroke="#94a3b8" stroke-dasharray="3 3" opacity="0"/>' +
+      '<circle id="hover-dot" cx="0" cy="0" r="4.5" fill="#0d9488" stroke="#fff" stroke-width="2" opacity="0"/>' +
+      xLabels;
+
+    svg.onmousemove = function(ev){
+      const rect = svg.getBoundingClientRect();
+      const rx = ((ev.clientX - rect.left) / rect.width) * W;
+      const idx = Math.max(0, Math.min(coords.length - 1, Math.round(((rx - padL) / plotW) * (coords.length - 1))));
+      const best = coords[idx];
+      const hl = document.getElementById("hover-line");
+      const hd = document.getElementById("hover-dot");
+      if (hl && hd) {
+        hl.setAttribute("x1", best.x.toFixed(1));
+        hl.setAttribute("x2", best.x.toFixed(1));
+        hl.setAttribute("opacity", "1");
+        hd.setAttribute("cx", best.x.toFixed(1));
+        hd.setAttribute("cy", best.y.toFixed(1));
+        hd.setAttribute("opacity", "1");
+      }
+      tip.textContent = fmtNum(best.p.tok_per_sec || 0, 1) + " tok/s · " + fmtTime(best.p.ts_ms);
+      tip.style.left = ((best.x / W) * 100) + "%";
+      tip.style.top = ((best.y / H) * 100) + "%";
+      tip.style.opacity = "1";
+    };
+    svg.onmouseleave = function(){
+      const hl = document.getElementById("hover-line");
+      const hd = document.getElementById("hover-dot");
+      if (hl) hl.setAttribute("opacity", "0");
+      if (hd) hd.setAttribute("opacity", "0");
+      tip.style.opacity = "0";
+    };
+  }
+
+  function renderAll(){
+    const activeList = selectedNodeId === "all" ? nodes : nodes.filter(n => n.id === selectedNodeId);
+    const okSnaps = activeList.map(n => ({ node: n, snap: lastSnapshots[n.id] })).filter(x => x.snap && x.snap.ok);
+    const authErrs = activeList.filter(n => lastSnapshots[n.id] && lastSnapshots[n.id].authError);
+
+    const banner = document.getElementById("auth-banner");
+    if (authErrs.length > 0) {
+      banner.textContent = "Authentication required for: " + authErrs.map(n => n.name).join(", ") + ". Open Settings to set your Bearer API key.";
+      banner.classList.add("show");
+    } else {
+      banner.classList.remove("show");
+    }
+
+    const pill = document.getElementById("cluster-pill");
+    const pillText = document.getElementById("cluster-pill-text");
+    pill.className = "pill";
+    if (okSnaps.length === 0) {
+      pill.classList.add("err");
+      pillText.textContent = "Offline";
+    } else if (okSnaps.length < activeList.length) {
+      pill.classList.add("warn");
+      pillText.textContent = okSnaps.length + "/" + activeList.length + " Nodes Operational";
+    } else {
+      pillText.textContent = activeList.length === 1 ? "Node Operational" : "All Nodes Operational";
+    }
+
+    let sumLiveTps = 0, sumDecTps = 0, ttftSum = 0, ttftN = 0;
+    let kvUsed = 0, kvTot = 0, reqActive = 0, reqPending = 0, maxSlots = 0;
+    let promptTot = 0, cachedTot = 0, genTot = 0, reqTot = 0, reqCancel = 0, reqErr = 0;
+    let specSteps = 0, specDrafted = 0, specAccepted = 0, maxUptime = 0;
+    let mergedHistory = [];
+    let allLogs = [];
+    let allSlots = [];
+
+    for (const { node, snap } of okSnaps) {
+      const d = snap.data;
+      const lat = d.latency || {};
+      const kv = d.kv_cache || {};
+      const rq = d.requests || {};
+      const tk = d.tokens || {};
+      const sp = d.speculative || {};
+      sumLiveTps += lat.live_tok_per_sec || 0;
+      sumDecTps += lat.decode_tok_per_sec || 0;
+      if ((lat.ttft_count || 0) > 0) {
+        ttftSum += (lat.ttft_ms_avg || 0) * lat.ttft_count;
+        ttftN += lat.ttft_count;
+      } else if ((lat.ttft_ms_avg || 0) > 0) {
+        ttftSum += lat.ttft_ms_avg;
+        ttftN++;
+      }
+      kvUsed += kv.blocks_used || 0;
+      kvTot += kv.blocks_total || 0;
+      reqActive += rq.active || 0;
+      reqPending += rq.pending || 0;
+      maxSlots += d.max_slots || 0;
+      promptTot += tk.prompt_total || 0;
+      cachedTot += tk.cached_total || 0;
+      genTot += tk.generated_total || 0;
+      reqTot += rq.total || 0;
+      reqCancel += rq.cancelled || 0;
+      reqErr += rq.error || 0;
+      specSteps += sp.steps || 0;
+      specDrafted += sp.drafted || 0;
+      specAccepted += sp.accepted || 0;
+      maxUptime = Math.max(maxUptime, d.uptime_s || 0);
+      if (Array.isArray(d.history)) {
+        for (const h of d.history) mergedHistory.push({ ts_ms: h.ts_ms, tok_per_sec: h.tok_per_sec });
+      }
+      if (Array.isArray(d.recent_requests)) {
+        for (const r of d.recent_requests) allLogs.push(Object.assign({ nodeName: node.name }, r));
+      }
+      if (Array.isArray(d.slots)) {
+        for (const s of d.slots) allSlots.push(Object.assign({ nodeName: node.name, maxSeq: d.max_seq_len || 0 }, s));
+      }
+    }
+
+    document.getElementById("kpi-tps").textContent = fmtNum(sumLiveTps, sumLiveTps >= 100 ? 0 : 1);
+    document.getElementById("kpi-tps-sub").textContent = "Avg decode: " + fmtNum(sumDecTps, 1) + " tok/s";
+    document.getElementById("kpi-ttft").textContent = fmtNum(ttftN ? ttftSum / ttftN : 0, 1);
+    const kvPct = kvTot > 0 ? (100 * kvUsed / kvTot) : 0;
+    document.getElementById("kpi-kv").textContent = fmtNum(kvPct, 1) + "%";
+    document.getElementById("kpi-kv-bar").style.width = Math.min(100, kvPct).toFixed(1) + "%";
+    const cacheHitPct = promptTot > 0 ? (100 * cachedTot / promptTot) : 0;
+    document.getElementById("kpi-kv-sub").textContent = "Prefix hit: " + fmtNum(cacheHitPct, 1) + "% (" + kvUsed + "/" + kvTot + " blks)";
+    document.getElementById("kpi-queue").textContent = String(reqActive + reqPending);
+    document.getElementById("kpi-queue-cap").textContent = "/ " + maxSlots + " slots";
+    const qState = reqPending > 0 ? ("Queued (" + reqPending + " waiting)") : (reqActive > 0 ? "Active" : "Stable");
+    document.getElementById("kpi-queue-sub").innerHTML = '<span class="dot" style="color:' + (reqPending > 0 ? '#f59e0b' : '#10b981') + '"></span><span>' + esc(qState) + '</span>';
+    document.getElementById("foot-uptime").textContent = "Uptime: " + fmtUptime(maxUptime);
+
+    const bucketMap = new Map();
+    for (const h of mergedHistory) {
+      const b = Math.floor(h.ts_ms / 5000) * 5000;
+      bucketMap.set(b, (bucketMap.get(b) || 0) + (h.tok_per_sec || 0));
+    }
+    const sortedHist = Array.from(bucketMap.entries()).sort((a,b) => a[0] - b[0]).slice(-720).map(([ts_ms, tok_per_sec]) => ({ ts_ms, tok_per_sec }));
+    renderSparkline(sortedHist);
+    renderAreaChart(bucketMap);
+
+    document.getElementById("nodes-count").textContent = nodes.length + " node" + (nodes.length === 1 ? "" : "s");
+    document.getElementById("nodes-tbody").innerHTML = nodes.map(n => {
+      const s = lastSnapshots[n.id];
+      if (!s || !s.ok) {
+        return '<tr><th>' + esc(n.name) + '</th><td>—</td><td>—</td>' +
+          '<td><span class="status-tag err"><span class="dot"></span>' + esc(s ? s.error : "Connecting") + '</span></td>' +
+          '<td>—</td><td>—</td><td>—</td><td>—</td></tr>';
+      }
+      const d = s.data;
+      const kv = d.kv_cache || {};
+      const rq = d.requests || {};
+      const lat = d.latency || {};
+      const sp = d.speculative || {};
+      const tps = num(lat.live_tok_per_sec);
+      return '<tr><th>' + esc(n.name) + '</th>' +
+        '<td>' + esc(d.model || "—") + '</td>' +
+        '<td class="mono">' + esc(d.backend || "—") + '</td>' +
+        '<td><span class="status-tag ok"><span class="dot"></span>Active</span></td>' +
+        '<td>' + fmtNum(kv.utilization_pct, 1) + '%</td>' +
+        '<td>' + fmtNum(rq.active, 0) + ' / ' + fmtNum(d.max_slots, 0) + '</td>' +
+        '<td>' + (num(sp.mean_tokens_per_step) > 0 ? fmtNum(sp.mean_tokens_per_step, 2) : "—") + '</td>' +
+        '<td><strong>' + fmtNum(tps, 1) + ' tok/s</strong></td></tr>';
+    }).join("");
+
+    const activeSlotCount = allSlots.filter(s => s.active).length;
+    document.getElementById("slots-summary").textContent = activeSlotCount + " active / " + allSlots.length + " total";
+    document.getElementById("slots-tbody").innerHTML = allSlots.map(s =>
+      '<tr><th>' + esc(s.nodeName) + '</th>' +
+      '<td class="mono">#' + fmtNum(s.slot_id, 0) + '</td>' +
+      '<td><span class="status-tag ' + (s.active ? 'ok' : 'idle') + '"><span class="dot"></span>' + (s.active ? 'Active' : 'Idle') + '</span></td>' +
+      '<td>' + fmtNum(s.pos, 0) + ' / ' + fmtNum(s.maxSeq, 0) + '</td>' +
+      '<td>' + fmtNum(s.cached_tokens, 0) + '</td>' +
+      '<td>' + fmtNum(s.generated, 0) + '</td>' +
+      '<td>' + (s.dflash2_active ? 'ON' : 'OFF') + '</td>' +
+      '<td>' + fmtNum(s.temperature, 2) + '</td>' +
+      '<td class="mono">' + esc(s.parse_mode || "—") + '</td>' +
+      '<td class="truncate mono">' + esc(s.recent_text || "") + '</td></tr>'
+    ).join("");
+
+    const acceptPct = specDrafted > 0 ? (100 * specAccepted / specDrafted) : 0;
+    const meanA = specSteps > 0 ? ((specAccepted + specSteps) / specSteps) : 0;
+    document.getElementById("spec-stats").innerHTML =
+      '<div class="stat-item"><div class="k">Speculative Steps</div><div class="v">' + fmtNum(specSteps, 0) + '</div></div>' +
+      '<div class="stat-item"><div class="k">Mean tok/step (mean_a)</div><div class="v">' + fmtNum(meanA, 2) + '</div></div>' +
+      '<div class="stat-item"><div class="k">Acceptance Ratio</div><div class="v">' + fmtNum(acceptPct, 1) + '%</div></div>' +
+      '<div class="stat-item"><div class="k">Accepted / Drafted</div><div class="v">' + fmtNum(specAccepted, 0) + ' / ' + fmtNum(specDrafted, 0) + '</div></div>';
+
+    document.getElementById("req-stats").innerHTML =
+      '<div class="stat-item"><div class="k">Completed Requests</div><div class="v">' + fmtNum(reqTot, 0) + '</div></div>' +
+      '<div class="stat-item"><div class="k">Generated Tokens</div><div class="v">' + fmtNum(genTot, 0) + '</div></div>' +
+      '<div class="stat-item"><div class="k">Prefix Cache Hit</div><div class="v">' + fmtNum(cacheHitPct, 1) + '%</div></div>' +
+      '<div class="stat-item"><div class="k">Cancelled / Errors</div><div class="v">' + fmtNum(reqCancel, 0) + ' / ' + fmtNum(reqErr, 0) + '</div></div>';
+
+    allLogs.sort((a,b) => (b.ts_ms || 0) - (a.ts_ms || 0));
+    const logQ = (document.getElementById("log-filter").value || "").trim().toLowerCase();
+    const filteredLogs = logQ ? allLogs.filter(r =>
+      (r.req_id || "").toLowerCase().includes(logQ) ||
+      (r.finish_reason || "").toLowerCase().includes(logQ) ||
+      (r.error || "").toLowerCase().includes(logQ) ||
+      (r.nodeName || "").toLowerCase().includes(logQ)
+    ) : allLogs;
+    document.getElementById("logs-tbody").innerHTML = filteredLogs.slice(0, 100).map(r =>
+      '<tr><td class="mono">' + esc(fmtTime(num(r.ts_ms))) + '</td>' +
+      '<th>' + esc(r.nodeName) + '</th>' +
+      '<td class="mono">' + esc(r.req_id || "—") + '</td>' +
+      '<td>' + fmtNum(r.prompt_tokens, 0) + ' (' + fmtNum(r.cached_tokens, 0) + ')</td>' +
+      '<td>' + fmtNum(r.completion_tokens, 0) + '</td>' +
+      '<td>' + fmtNum(r.ttft_ms, 1) + ' ms</td>' +
+      '<td>' + fmtNum(r.decode_tps, 1) + ' tok/s</td>' +
+      '<td>' + (num(r.mean_a) > 0 ? fmtNum(r.mean_a, 2) : "—") + '</td>' +
+      '<td>' + esc(r.error ? ("err: " + r.error) : (r.cancelled ? "cancelled" : (r.finish_reason || "ok"))) + '</td></tr>'
+    ).join("");
+  }
+
+  async function tick(gen){
+    if (paused || gen !== pollGen) return;
+    const results = await Promise.all(nodes.map(async n => [n.id, await fetchNode(n)]));
+    if (gen !== pollGen) return;
+    for (const [id, res] of results) lastSnapshots[id] = res;
+    renderAll();
+    if (document.getElementById("view-metrics").classList.contains("active")) {
+      await fetchMetricsText();
+      if (gen !== pollGen) return;
+    }
+    if (!paused && gen === pollGen) {
+      timer = setTimeout(() => tick(gen), pollMs);
+    }
+  }
+
+  function restartTimer(){
+    if (timer) clearTimeout(timer);
+    timer = null;
+    const gen = ++pollGen;
+    document.getElementById("foot-poll").textContent = "Polling: " + (pollMs / 1000).toFixed(1) + "s";
+    if (!paused) tick(gen);
+  }
+
+  document.getElementById("nav").addEventListener("click", function(ev){
+    const btn = ev.target.closest("button[data-view]");
+    if (!btn) return;
+    const view = btn.getAttribute("data-view");
+    document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b === btn));
+    document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + view));
+    if (view === "metrics") fetchMetricsText();
+  });
+
+  document.getElementById("node-select").addEventListener("change", function(ev){
+    selectedNodeId = ev.target.value;
+    lastMetricsRaw = "";
+    lastMetricsError = "";
+    renderMetricsText();
+    renderAll();
+    if (document.getElementById("view-metrics").classList.contains("active")) fetchMetricsText();
+  });
+
+  document.getElementById("pause-btn").addEventListener("click", function(ev){
+    paused = !paused;
+    ev.target.textContent = paused ? "Resume" : "Pause";
+    restartTimer();
+  });
+
+  document.getElementById("log-filter").addEventListener("input", renderAll);
+  document.getElementById("metrics-filter").addEventListener("input", renderMetricsText);
+  document.getElementById("copy-metrics-btn").addEventListener("click", function(){
+    if (navigator.clipboard && lastMetricsRaw) navigator.clipboard.writeText(lastMetricsRaw);
+  });
+
+  document.getElementById("window-select").value = String(windowMin);
+  document.getElementById("window-select").addEventListener("change", function(ev){
+    const val = parseInt(ev.target.value, 10);
+    if ([1, 5, 15, 30, 60].includes(val)) {
+      windowMin = val;
+      try { localStorage.setItem(WIN_KEY, String(windowMin)); } catch(_){}
+      renderAll();
+    }
+  });
+
+  document.getElementById("poll-select").value = String(pollMs);
+  document.getElementById("poll-select").addEventListener("change", function(ev){
+    pollMs = parseInt(ev.target.value, 10) || 1000;
+    try { localStorage.setItem(POLL_KEY, String(pollMs)); } catch(_){}
+    restartTimer();
+  });
+
+  document.getElementById("export-btn").addEventListener("click", function(){
+    const blob = new Blob([JSON.stringify({ exported_at: new Date().toISOString(), snapshots: lastSnapshots }, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "warpgrid-observability-snapshot.json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+
+  document.getElementById("add-node-form").addEventListener("submit", function(ev){
+    ev.preventDefault();
+    const name = document.getElementById("new-node-name").value.trim();
+    const url = document.getElementById("new-node-url").value.trim().replace(/\/+$/,"");
+    const apiKey = document.getElementById("new-node-key").value.trim();
+    if (!name || !url) return;
+    nodes.push({ id: "node-" + Date.now(), name, url, apiKey });
+    saveNodes();
+    rebuildNodeSelect();
+    ev.target.reset();
+    restartTimer();
+  });
+
+  document.getElementById("cfg-nodes-tbody").addEventListener("click", function(ev){
+    const delId = ev.target.getAttribute("data-del-node");
+    if (delId) {
+      nodes = nodes.filter(n => n.id !== delId);
+      delete lastSnapshots[delId];
+      saveNodes();
+      rebuildNodeSelect();
+      renderAll();
+      return;
+    }
+    const editId = ev.target.getAttribute("data-edit-key");
+    if (editId) {
+      const node = nodes.find(n => n.id === editId);
+      if (!node) return;
+      const next = window.prompt("Enter Bearer API key for " + node.name + " (leave blank to clear):", node.apiKey || "");
+      if (next !== null) {
+        node.apiKey = next.trim();
+        saveNodes();
+        renderCfgNodes();
+        restartTimer();
+      }
+    }
+  });
+
+  rebuildNodeSelect();
+  restartTimer();
+})();
+</script>
+</body>
+</html>
+)WG_DASH";
+
+}
