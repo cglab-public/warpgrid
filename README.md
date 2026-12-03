@@ -28,25 +28,25 @@ Modern LLM serving frameworks like vLLM are extraordinary pieces of software —
 
 ## Reference Benchmarks (NVIDIA DGX Spark — GB10, `sm_121a`)
 
-Measured end-to-end on **`warpgrid v0.4.8`** serving official `thinkingmachines/Inkling-2-Mini` (`ed40e7da`) + `incoai/Inkling-2-Mini-DFlash2` (`4f9088ea`) with **GPU-native DRY ON by default**, **24–48 concurrent slots × 262,144 max context**, and **30/30 Quality Guard PASS** on a standard multi-workload HTTP/SSE benchmark harness:
+Measured end-to-end on **`warpgrid v0.5.0+`** (`main` with `pread`-staged GPU loader) serving official `thinkingmachines/Inkling-2-Mini` (`ed40e7da`) + `incoai/Inkling-2-Mini-DFlash2` (`4f9088ea`) with **GPU-native DRY ON by default**, **24–48 concurrent slots × 262,144 max context**, and **30/30 Quality Guard PASS** on a standard multi-workload HTTP/SSE benchmark harness (`cmpbench.sh`):
 
-### 1× &amp; 2× DGX Spark Benchmarks (`v0.4.8`, `--fast-fp8`)
+### 1× &amp; 2× DGX Spark Benchmarks (`v0.5.0+`, `--fast-fp8`)
 
 | Workload | `warpgrid` (1× GB10) | `warpgrid` (`TP=2`, 2× GB10) | Notes |
 |---|---:|---:|---|
-| **Speedbench `ALL-73 c=1` (73 prompts)** | **89.9 geo / 90.5 med tok/s** | — | GPU-native DRY ON |
-| **Thinking `c=1` (`3×2048`, `T=0.8`)** | **109.5 agg / 115.9 med tok/s** | — | Sampled block verify |
-| **Thinking `c=8` (`16×4096`, `T=0.8`)** | **289.5 agg / 40.5 med tok/s** | — | Batched DFlash 2 |
-| **Thinking `c=24` (`48×4096`, `T=0.8`)** | **554.7 agg / 27.3 med tok/s** | — | Continuous batching |
-| **Thinking `c=48` (`48×1024`, 0 failed)** | **631.2 agg tok/s** | — | `26.5 GiB` `MemAvailable` headroom |
-| **Decode `code c=1` / `prose ALL-73`** | **121.0 / 81.8 tok/s** | **178.6 med / 190.6 peak** (`T=0.7`) | Direct RoCE RDMA AllReduce (`14.6 µs`) |
-| **Prefill `4K / 8K / 32K / 128K` (CLI)** | **7,064 / 7,203 / 6,516 / 4,706 tok/s** | — | Blackwell FA2 + NVFP4 MoE TC |
-| **Long-Context Decode `32K / 128K`** | **up to 83.0 / 71.6 tok/s** *(33.2 / 41.4 ms/step)* | — | FP8 KV split-K TC attention |
-| **Cached Prefix TTFT `32K / 128K`** | **0.335 s / 0.387 s** *(99.85% hit)* | — | Paged RadixPrefixCache |
-| **Needle-in-a-Haystack `128K / 240K`** | **PASS (29.6 s / 72.4 s)** | **3/3 exact PASS** | Full 262K window |
-| **Cold Server Startup / Quality Guard** | **7.6 s / 30/30 PASS** *(91.93 geo)* | **~6.5 s / 30/30 PASS** | Single standalone binary |
+| **Speedbench `ALL-73 c=1` (73 prompts)** | **89.63 geo / 88.85 med tok/s** | — | 73/73 ok, GPU-native DRY ON |
+| **Thinking `c=1` (`3×2048`, `T=0.8`)** | **96.6 agg / 99.0 med tok/s** | — | `0.42 s` TTFT, sampled block verify |
+| **Thinking `c=8` (`16×4096`, `T=0.8`)** | **279.0 agg / 40.1 med tok/s** | — | `0.77 s` TTFT, batched DFlash 2 |
+| **Thinking `c=24` (`48×4096`, `T=0.8`)** | **550.8 agg / 26.0 med tok/s** | — | `54.5 GiB` min `MemAvailable` |
+| **Thinking `c=48` (`48×1024`, 0 failed)** | **631.2 agg tok/s** *(v0.4.8)* | — | `26.5 GiB` `MemAvailable` headroom |
+| **Decode `code c=1` / `prose c=1`** | **119.1 / 79.8 tok/s** | **171.1 tok/s** *(code `c=1`, `0.13 s` TTFT)* | Direct RoCE RDMA AllReduce (`14.6 µs`) |
+| **Prefill `4K / 8K / 32K / 128K` (CLI)** | **7,112 / 7,043 / 6,293 / 4,538 tok/s** | — | Blackwell FA2 + NVFP4 MoE TC |
+| **Long-Context Decode `32K / 128K`** | **79.1** *(up to 103.4)* / **63.3** *(up to 87.2)* **tok/s** | — | FP8 KV split-K TC attention |
+| **Cached Prefix TTFT `32K / 128K`** | **0.339 s / 0.374 s** *(99.85% / 99.97% hit)* | — | Paged RadixPrefixCache |
+| **Needle-in-a-Haystack `128K / 240K`** | **PASS (29.6 s / 72.4 s)** *(v0.4.8)* | **3/3 exact PASS** *(v0.4.8)* | Full 262K window |
+| **Cold Server Startup / Quality Guard** | **6.60 s / 30/30 PASS** *(92.18 geo)* | **8.84 s** *(7.77 s model + 0.36 s DF2)* | Single standalone binary |
 
-> **Precision & Methodology Disclosure:** `--fast-fp8` is an opt-in **lossy** tier (FP8 E4M3 global & local SWA KV cache + NVFP4 dense projections, 200K LM head, DFlash 2 drafter, and MoE layers 20–23; official NVFP4 MoE layers 0–19 unchanged). Without `--fast-fp8`, `warpgrid` serves the official NVFP4/MXFP8 MoE weights and BF16x/FP8 dense & head (still `30/30` Quality Guard PASS). Decode rows above come from a multi-workload HTTP/SSE benchmark harness with explicit workload shapes (`ALL-73`, `16×4096` / `48×4096` at `T=0.8`); CLI prefill (`7,203` 8K / `6,516` 32K) is measured via `--bench-prefill` while cold HTTP API prefill on `cmpbench.sh` measures `5,673` (8K) / `6,012` (32K) / `4,295` (128K) tok/s.
+> **Precision & Methodology Disclosure:** `--fast-fp8` is an opt-in **lossy** tier (FP8 E4M3 global & local SWA KV cache + NVFP4 dense projections, 200K LM head, DFlash 2 drafter, and MoE layers 20–23; official NVFP4 MoE layers 0–19 unchanged). Without `--fast-fp8`, `warpgrid` serves the official NVFP4/MXFP8 MoE weights and BF16x/FP8 dense & head (still `30/30` Quality Guard PASS). Decode rows above come from a multi-workload HTTP/SSE benchmark harness (`cmpbench.sh`) with explicit workload shapes (`ALL-73`, `16×4096` / `48×4096` at `T=0.8`); CLI prefill (`7,112` 4K / `7,043` 8K / `6,293` 32K / `4,538` 128K) is measured via `--bench-prefill` while cold HTTP API prefill on `cmpbench.sh` measures `5,476` (32K) / `4,072` (128K) tok/s.
 
 ---
 

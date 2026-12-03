@@ -429,16 +429,13 @@ public:
         gpu_allocs_.push_back(d_ptr);
         gpu_ptrs_[name] = d_ptr;
 
-        const uint8_t* mapped_ptr = tensor_ptr(name);
-        if (mapped_ptr != nullptr) {
-            err = hipMemcpy(d_ptr, mapped_ptr, m.nbytes, hipMemcpyHostToDevice);
-        } else {
+        if (m.nbytes > 0) {
             if (host_scratch.size() < m.nbytes) host_scratch.resize(m.nbytes);
-            read_into(name, host_scratch.data(), m.nbytes);
+            pread_slice(name, 0, host_scratch.data(), m.nbytes);
             err = hipMemcpy(d_ptr, host_scratch.data(), m.nbytes, hipMemcpyHostToDevice);
-        }
-        if (err != hipSuccess) {
-            throw std::runtime_error("hipMemcpy failed for " + name + ": " + hipGetErrorString(err));
+            if (err != hipSuccess) {
+                throw std::runtime_error("hipMemcpy failed for " + name + ": " + hipGetErrorString(err));
+            }
         }
         return d_ptr;
     }
@@ -455,16 +452,13 @@ public:
         gpu_allocs_.push_back(d_ptr);
         gpu_ptrs_[name] = d_ptr;
 
-        const uint8_t* mapped_ptr = tensor_ptr(name);
-        if (mapped_ptr != nullptr) {
-            err = cudaMemcpy(d_ptr, mapped_ptr, m.nbytes, cudaMemcpyHostToDevice);
-        } else {
+        if (m.nbytes > 0) {
             if (host_scratch.size() < m.nbytes) host_scratch.resize(m.nbytes);
-            read_into(name, host_scratch.data(), m.nbytes);
+            pread_slice(name, 0, host_scratch.data(), m.nbytes);
             err = cudaMemcpy(d_ptr, host_scratch.data(), m.nbytes, cudaMemcpyHostToDevice);
-        }
-        if (err != cudaSuccess) {
-            throw std::runtime_error("cudaMemcpy failed for " + name + ": " + cudaGetErrorString(err));
+            if (err != cudaSuccess) {
+                throw std::runtime_error("cudaMemcpy failed for " + name + ": " + cudaGetErrorString(err));
+            }
         }
         return d_ptr;
     }
