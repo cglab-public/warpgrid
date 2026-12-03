@@ -88,7 +88,19 @@ Measured end-to-end on **`warpgrid v0.5.0`** (`make ROCM=1` / auto-detected via 
 `warpgrid v0.5.0` unlocks **64K+ context** on small-memory consumer GPUs and 16 GB Apple Silicon Macs while keeping high-RAM workstations 100% untouched:
 
 - **6 GiB NVIDIA RTX 4050 Laptop (`sm_89`, `--hybrid --ssd-cache`):** Runs 12.9 GiB Q3 and 20.2 GB 5-shard NVFP4+MXFP8 checkpoints (`3.6×` larger than VRAM) at **16K–64K context** with 3-tier **VRAM + Host RAM + NVMe `mmap`** MoE + concurrent AVX2 CPU overlap (`18.1 tok/s` at 16K, `12.0–14.3 tok/s` at 50K, **3.22 s** 50K NVMe prefix reload across restarts).
-- **16 GB Apple M4 Mac mini (`--hybrid --low-mem --ssd-cache` or 100%-resident `Q3Core/Q2Outer`):** Unlocks **65,536 context** with double-buffered `F_NOCACHE` cold-layer streaming, Metal 4.0 grouped `Q3` MoE, LFU-aged cold-expert LRU, and **`483 ms`** cross-restart NVMe prefix rehydration (`29.2 tok/s` warm canary, `854 ms` cached follow-up TTFT, `102 tok/s` 16K prefill).
+- **16 GB Apple M4 Mac mini (`65,536` context, `iogpu.wired_limit_mb=14336`, `--low-mem --no-vision --ssd-cache`):**
+  - **Memory profile (100%-resident `Q3Core/Q2Outer`, `hybrid=0`):** `11.54 GiB` weights (`L6..L17` looped core in `Q3_G64`, `L0..L5` & `L18..L23` outer layers in `Q2_G64`, vision dropped) + `1.50 GiB` 64K FP8 KV (`1 slot × 65,536`) + DFlash 2 (`W8A16 FP8`, `65K` draft vocab) = **`~12–14 GiB` total process footprint** (`~1.9 GiB` unused RAM immediately after load on a clean 16 GB host, `~13 GiB` wired under active generation, **zero active swap-in/swap-out churn**).
+  - **Real multi-turn agentic coding session (live HTTP/SSE, `0` errors, `81.0%` prefix cache hit ratio):**
+
+| Workload (16 GB Apple M4 Mac mini, `65,536` ctx) | `100% Resident` (`Q3Core/Q2Outer`, `hybrid=0`) | `Hybrid NVMe` (`All-Q3`, `10/12` outer tiered) |
+|---|---:|---:|
+| **Cross-Restart SSD Prefix Rehydration** | **405 ms** (`1,664 tok` / 26 blocks) | **483 ms** (`5,056 tok` / 79 blocks) |
+| **Warm Short Canary (`30 tok`, DFlash 2)** | **29.18 tok/s** (`577 ms` TTFT) | **10.09 tok/s** (`1,545 ms` TTFT) |
+| **Cached Follow-Up (`1.75K` ctx, `1.66K` cached)** | **19.86 tok/s** (`2.04 s` TTFT, `tool_calls`) | **6.69 tok/s** (`8.61 s` TTFT, `tool_calls`) |
+| **Mid-Context Agentic Turns (`4.8K–8.9K` ctx)** | **19.40–19.60 tok/s** *(raw, `tool_calls`)* | **6.84–6.90 tok/s** *(DFlash 2)* |
+| **10.2K Context Turn (`8.8K` cached, `572` gen)** | **18.52 tok/s** (`14.3 s` TTFT) | **6.84 tok/s** |
+| **16K Prefill / Steady Chunk (`chunk=1024`)** | **102.1 tok/s** | **66.9 / 82.4 tok/s** *(double-buffered `F_NOCACHE`)* |
+| **Memory & Swap Stability** | **~13–14 GiB** active (`~1.9 GiB` free at boot, `0` swap churn) | **10.99 GiB** peak wired (`11.8 GiB` budget, `0` OOM) |
 
 ---
 
