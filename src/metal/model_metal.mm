@@ -62,6 +62,13 @@ struct AttnSplitKParams {
     uint32_t window_size; uint32_t n_heads; uint32_t n_kv_heads;
     uint32_t head_dim; uint32_t rel_extent; uint32_t num_splits;
 };
+struct AttnBatchSplitKParams {
+    uint32_t T; uint32_t cache_cap; uint32_t is_local; uint32_t window_size;
+    uint32_t n_heads; uint32_t n_kv_heads; uint32_t head_dim; uint32_t rel_extent;
+    uint32_t num_splits; uint32_t n_seq; uint32_t max_blocks_per_seq; uint32_t _pad;
+    uint32_t slots[8];
+    uint32_t positions[8];
+};
 struct RouterParams { uint32_t T; uint32_t D; uint32_t E; uint32_t K; float route_scale; };
 struct MoeParams { uint32_t T; uint32_t D; uint32_t inter; uint32_t K; float gate_cap; float up_cap; };
 struct MoeGroupParams { uint32_t total_tk; uint32_t E; };
@@ -297,6 +304,10 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_attention_fp8_splitk = nil;
     id<MTLComputePipelineState> pso_attention_fp8_verify_shared_splitk = nil;
     id<MTLComputePipelineState> pso_attention_local_verify_shared_splitk = nil;
+    id<MTLComputePipelineState> pso_attention_fp8_reduce_batched = nil;
+    id<MTLComputePipelineState> pso_attention_fp8_verify_mpp_splitk = nil;
+    id<MTLComputePipelineState> pso_attention_local_verify_mpp_splitk = nil;
+    id<MTLComputePipelineState> pso_fp8_gemm_mpp64 = nil;
     id<MTLComputePipelineState> pso_attention_fp8_reduce = nil;
     id<MTLComputePipelineState> pso_attention_fp8_prefill4 = nil;
     id<MTLComputePipelineState> pso_attention_fp8_prefill32 = nil;
@@ -1336,6 +1347,18 @@ struct Inkling2Model::Impl {
                            uint32_t M, uint32_t N, uint32_t K, bool out_fp32)
     {
         GemvParams gp{M, N, K, out_fp32 ? 1u : 0u};
+        if (M >= 9u && (K & 63u) == 0u && pso_fp8_gemm_mpp64 != nil) {
+            [enc setComputePipelineState:pso_fp8_gemm_mpp64];
+            [enc setBuffer:X offset:x_off atIndex:0];
+            [enc setBuffer:W8 offset:w8_off atIndex:1];
+            [enc setBuffer:Wsc offset:wsc_off atIndex:2];
+            [enc setBuffer:(Y_bf ? Y_bf : b_dummy) offset:y_bf_off atIndex:3];
+            [enc setBuffer:(Y_f32 ? Y_f32 : b_dummy) offset:y_f32_off atIndex:4];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 31u) / 32u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         if (M >= 9u && (K & 31u) == 0u) {
             [enc setComputePipelineState:pso_fp8_gemm_tiled];
             [enc setBuffer:X offset:x_off atIndex:0];
@@ -1832,10 +1855,15 @@ struct Inkling2Model::Impl {
             flush_stage(prof_attn_res_ctrl_ms);
 
             if (T <= 8 || save_conv_snaps || !lw.w_qrgs) {
-                for (int off = 0; off < T; off += 8) {
-                    uint32_t ch = (uint32_t)std::min(8, T - off);
-                    encode_linear_fp8(enc, b_attn_in, q_in_off + (size_t)off * D * 2, lw.w_qrgs_fp8, 0, lw.w_qrgs_sc, 0,
-                                      b_qrgs, (size_t)off * qrgs_dim * 2, nil, 0, ch, qrgs_dim, D, false);
+                if (T >= 9 && (D & 63u) == 0u && pso_fp8_gemm_mpp64 != nil) {
+                    encode_linear_fp8(enc, b_attn_in, q_in_off, lw.w_qrgs_fp8, 0, lw.w_qrgs_sc, 0,
+                                      b_qrgs, 0, nil, 0, (uint32_t)T, qrgs_dim, D, false);
+                } else {
+                    for (int off = 0; off < T; off += 8) {
+                        uint32_t ch = (uint32_t)std::min(8, T - off);
+                        encode_linear_fp8(enc, b_attn_in, q_in_off + (size_t)off * D * 2, lw.w_qrgs_fp8, 0, lw.w_qrgs_sc, 0,
+                                          b_qrgs, (size_t)off * qrgs_dim * 2, nil, 0, ch, qrgs_dim, D, false);
+                    }
                 }
             } else {
                 encode_linear_bf16(enc, b_attn_in, q_in_off, lw.w_qrgs, 0, b_qrgs, 0, nil, 0, (uint32_t)T, qrgs_dim, D, false);
@@ -1880,10 +1908,15 @@ struct Inkling2Model::Impl {
             size_t v_base_off = 0;
             if (k_in_off == v_in_off) {
                 if (T <= 8 || save_conv_snaps || !lw.w_kv) {
-                    for (int off = 0; off < T; off += 8) {
-                        uint32_t ch = (uint32_t)std::min(8, T - off);
-                        encode_linear_fp8(enc, b_attn_in, k_in_off + (size_t)off * D * 2, lw.w_kv_fp8, 0, lw.w_kv_sc, 0,
-                                          b_kv_out, (size_t)off * 2u * kv_dim * 2, nil, 0, ch, 2u * kv_dim, D, false);
+                    if (T >= 9 && (D & 63u) == 0u && pso_fp8_gemm_mpp64 != nil) {
+                        encode_linear_fp8(enc, b_attn_in, k_in_off, lw.w_kv_fp8, 0, lw.w_kv_sc, 0,
+                                          b_kv_out, 0, nil, 0, (uint32_t)T, 2u * kv_dim, D, false);
+                    } else {
+                        for (int off = 0; off < T; off += 8) {
+                            uint32_t ch = (uint32_t)std::min(8, T - off);
+                            encode_linear_fp8(enc, b_attn_in, k_in_off + (size_t)off * D * 2, lw.w_kv_fp8, 0, lw.w_kv_sc, 0,
+                                              b_kv_out, (size_t)off * 2u * kv_dim * 2, nil, 0, ch, 2u * kv_dim, D, false);
+                        }
                     }
                 } else {
                     encode_linear_bf16(enc, b_attn_in, k_in_off, lw.w_kv, 0, b_kv_out, 0, nil, 0, (uint32_t)T, 2u * kv_dim, D, false);
@@ -1915,12 +1948,19 @@ struct Inkling2Model::Impl {
                 }
             } else {
                 if (T <= 8 || save_conv_snaps || !lw.w_kv) {
-                    for (int off = 0; off < T; off += 8) {
-                        uint32_t ch = (uint32_t)std::min(8, T - off);
-                        encode_linear_fp8(enc, b_attn_in, k_in_off + (size_t)off * D * 2, lw.w_kv_fp8, 0, lw.w_kv_sc, 0,
-                                          b_K, (size_t)off * kv_dim * 2, nil, 0, ch, kv_dim, D, false);
-                        encode_linear_fp8(enc, b_attn_in, v_in_off + (size_t)off * D * 2, lw.w_kv_fp8, (size_t)kv_dim * D, lw.w_kv_sc, (size_t)kv_dim * sizeof(float),
-                                          b_V, (size_t)off * kv_dim * 2, nil, 0, ch, kv_dim, D, false);
+                    if (T >= 9 && (D & 63u) == 0u && pso_fp8_gemm_mpp64 != nil) {
+                        encode_linear_fp8(enc, b_attn_in, k_in_off, lw.w_kv_fp8, 0, lw.w_kv_sc, 0,
+                                          b_K, 0, nil, 0, (uint32_t)T, kv_dim, D, false);
+                        encode_linear_fp8(enc, b_attn_in, v_in_off, lw.w_kv_fp8, (size_t)kv_dim * D, lw.w_kv_sc, (size_t)kv_dim * sizeof(float),
+                                          b_V, 0, nil, 0, (uint32_t)T, kv_dim, D, false);
+                    } else {
+                        for (int off = 0; off < T; off += 8) {
+                            uint32_t ch = (uint32_t)std::min(8, T - off);
+                            encode_linear_fp8(enc, b_attn_in, k_in_off + (size_t)off * D * 2, lw.w_kv_fp8, 0, lw.w_kv_sc, 0,
+                                              b_K, (size_t)off * kv_dim * 2, nil, 0, ch, kv_dim, D, false);
+                            encode_linear_fp8(enc, b_attn_in, v_in_off + (size_t)off * D * 2, lw.w_kv_fp8, (size_t)kv_dim * D, lw.w_kv_sc, (size_t)kv_dim * sizeof(float),
+                                              b_V, (size_t)off * kv_dim * 2, nil, 0, ch, kv_dim, D, false);
+                        }
                     }
                 } else {
                     encode_linear_bf16(enc, b_attn_in, k_in_off, lw.w_kv, 0, b_K, 0, nil, 0, (uint32_t)T, kv_dim, D, false);
@@ -2133,7 +2173,7 @@ struct Inkling2Model::Impl {
 
             bool use_fused_attn_t1 = (direct_t1_split && !save_conv_snaps && cfg.head_dim == 128 && cfg.d_rel == 16 &&
                                       lw.rel_proj_t != nil && pso_attention_t1_fused != nil && pso_attention_fp8_t1_fused != nil &&
-                                      (vc.is_local || (start_pos + 1) < 512));
+                                      (start_pos + 1) < 512);
             bool use_fused_qr_transpose = (!use_fused_attn_t1 && !batched_seq && n_seq == 1 && t_seq >= 64 &&
                                            cfg.head_dim == 128 && pso_attn_prep_qr_transpose_half != nil &&
                                            (size_t)t_seq * q_dim * 2 <= b_moe_w2_out.length &&
@@ -2253,7 +2293,82 @@ struct Inkling2Model::Impl {
                 sync_b();
             }
 
-            for (int b = 0; b < n_seq; ++b) {
+            bool did_batched_mpp_attn = false;
+            if (!use_fused_attn_t1 && n_seq >= 1 && n_seq <= 8 && t_seq >= 2 && t_seq <= 8 &&
+                cfg.head_dim == 128 && (cfg.num_attention_heads % cfg.num_key_value_heads) == 0 &&
+                (t_seq * (cfg.num_attention_heads / cfg.num_key_value_heads)) <= 32 &&
+                pso_attention_fp8_reduce_batched != nil &&
+                (vc.is_local ? (pso_attention_local_verify_mpp_splitk != nil)
+                             : (pso_attention_fp8_verify_mpp_splitk != nil && (n_seq > 1 || (start_pos + t_seq) >= 512)))) {
+                uint32_t max_k_span = 0u;
+                AttnBatchSplitKParams bskp{};
+                bskp.T = (uint32_t)t_seq;
+                bskp.cache_cap = (uint32_t)vc.cap;
+                bskp.is_local = vc.is_local ? 1u : 0u;
+                bskp.window_size = (uint32_t)cfg.sliding_window_size;
+                bskp.n_heads = (uint32_t)cfg.num_attention_heads;
+                bskp.n_kv_heads = (uint32_t)cfg.num_key_value_heads;
+                bskp.head_dim = (uint32_t)cfg.head_dim;
+                bskp.rel_extent = (uint32_t)cfg.rel_extent;
+                bskp.n_seq = (uint32_t)n_seq;
+                bskp.max_blocks_per_seq = (uint32_t)max_blocks_per_seq;
+                for (int b = 0; b < n_seq; ++b) {
+                    int s_id = batched_seq ? batch_slots[b] : slot_id;
+                    int pos_b = batched_seq ? batch_positions[b] : start_pos;
+                    bskp.slots[b] = (uint32_t)s_id;
+                    bskp.positions[b] = (uint32_t)pos_b;
+                    uint32_t span = vc.is_local
+                        ? ((uint32_t)(pos_b + t_seq) - ((pos_b + 1 > cfg.sliding_window_size) ? (uint32_t)(pos_b + 1 - cfg.sliding_window_size) : 0u))
+                        : (uint32_t)(pos_b + t_seq);
+                    if (span > max_k_span) max_k_span = span;
+                }
+                uint32_t max_sp = (n_seq == 1) ? 64u : 32u;
+                uint32_t num_splits = vc.is_local
+                    ? std::min(std::min(16u, max_sp), std::max(1u, (max_k_span + 127u) / 128u))
+                    : std::min(max_sp, std::max((n_seq == 1 ? 8u : 4u), max_k_span / 256u));
+                bskp.num_splits = num_splits;
+
+                if (vc.is_local) {
+                    [enc setComputePipelineState:pso_attention_local_verify_mpp_splitk];
+                    [enc setBuffer:q_buf offset:q_base_off atIndex:0];
+                    [enc setBuffer:vc.k_cache offset:0 atIndex:1];
+                    [enc setBuffer:vc.v_cache offset:0 atIndex:2];
+                    [enc setBuffer:b_rel_logits offset:0 atIndex:3];
+                    [enc setBuffer:b_attn_split_ml offset:0 atIndex:4];
+                    [enc setBuffer:b_attn_split_acc offset:0 atIndex:5];
+                    [enc setBytes:&bskp length:sizeof(bskp) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_key_value_heads, num_splits, (uint32_t)n_seq)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:pso_attention_fp8_verify_mpp_splitk];
+                    [enc setBuffer:q_buf offset:q_base_off atIndex:0];
+                    [enc setBuffer:vc.k_cache_fp8 offset:0 atIndex:1];
+                    [enc setBuffer:vc.v_cache_fp8 offset:0 atIndex:2];
+                    [enc setBuffer:vc.k_scale_fp8 offset:0 atIndex:3];
+                    [enc setBuffer:vc.v_scale_fp8 offset:0 atIndex:4];
+                    [enc setBuffer:b_rel_logits offset:0 atIndex:5];
+                    [enc setBuffer:b_attn_split_ml offset:0 atIndex:6];
+                    [enc setBuffer:b_attn_split_acc offset:0 atIndex:7];
+                    [enc setBytes:&bskp length:sizeof(bskp) atIndex:8];
+                    [enc setBuffer:b_block_tables offset:0 atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_key_value_heads, num_splits, (uint32_t)n_seq)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                sync_b();
+
+                [enc setComputePipelineState:pso_attention_fp8_reduce_batched];
+                [enc setBuffer:b_attn_split_ml offset:0 atIndex:0];
+                [enc setBuffer:b_attn_split_acc offset:0 atIndex:1];
+                [enc setBuffer:gate_buf offset:gate_base_off atIndex:2];
+                [enc setBuffer:sink_buf offset:sink_base_off atIndex:3];
+                [enc setBuffer:b_attn_raw offset:0 atIndex:4];
+                [enc setBytes:&bskp length:sizeof(bskp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, (uint32_t)t_seq, (uint32_t)n_seq)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                did_batched_mpp_attn = true;
+            }
+
+            for (int b = 0; !did_batched_mpp_attn && b < n_seq; ++b) {
                 int s_id = batched_seq ? batch_slots[b] : slot_id;
                 int pos_b = batched_seq ? batch_positions[b] : start_pos;
                 size_t kv_slot_off = (size_t)s_id * (size_t)vc.cap * kv_dim * (vc.is_local ? 2 : 1);
@@ -2360,7 +2475,7 @@ struct Inkling2Model::Impl {
                         [enc setBytes:&ap length:sizeof(ap) atIndex:7];
                         [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    } else if (t_seq >= 2 && t_seq <= 8 && cfg.head_dim == 128 &&
+                    } else if ((t_seq >= 2 || pos_b >= 512) && t_seq <= 8 && cfg.head_dim == 128 &&
                                (cfg.num_attention_heads % cfg.num_key_value_heads) == 0 &&
                                (cfg.num_attention_heads / cfg.num_key_value_heads) <= 4 &&
                                pso_attention_local_verify_shared_splitk != nil) {
@@ -2628,10 +2743,15 @@ struct Inkling2Model::Impl {
                 flush_stage(prof_dense_proj_ms);
             } else {
                 if (T <= 8 || save_conv_snaps || !lw.wo) {
-                    for (int off = 0; off < T; off += 8) {
-                        uint32_t ch = (uint32_t)std::min(8, T - off);
-                        encode_linear_fp8(enc, b_attn_raw, (size_t)off * q_dim * 2, lw.wo_fp8, 0, lw.wo_sc, 0,
-                                          b_attn_proj, (size_t)off * D * 2, nil, 0, ch, D, q_dim, false);
+                    if (T >= 9 && (q_dim & 63u) == 0u && pso_fp8_gemm_mpp64 != nil) {
+                        encode_linear_fp8(enc, b_attn_raw, 0, lw.wo_fp8, 0, lw.wo_sc, 0,
+                                          b_attn_proj, 0, nil, 0, (uint32_t)T, D, q_dim, false);
+                    } else {
+                        for (int off = 0; off < T; off += 8) {
+                            uint32_t ch = (uint32_t)std::min(8, T - off);
+                            encode_linear_fp8(enc, b_attn_raw, (size_t)off * q_dim * 2, lw.wo_fp8, 0, lw.wo_sc, 0,
+                                              b_attn_proj, (size_t)off * D * 2, nil, 0, ch, D, q_dim, false);
+                        }
                     }
                 } else {
                     encode_linear_bf16(enc, b_attn_raw, 0, lw.wo, 0, b_attn_proj, 0, nil, 0, (uint32_t)T, D, q_dim, false);
@@ -4922,6 +5042,10 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_attention_fp8_splitk = impl_->make_pso("attention_fp8_splitk_kernel");
         impl_->pso_attention_fp8_verify_shared_splitk = impl_->make_pso("attention_fp8_verify_shared_splitk_kernel");
         impl_->pso_attention_local_verify_shared_splitk = impl_->make_pso("attention_local_verify_shared_splitk_kernel");
+        impl_->pso_attention_fp8_reduce_batched = impl_->make_pso("attention_fp8_reduce_batched_kernel");
+        impl_->pso_attention_fp8_verify_mpp_splitk = impl_->make_pso_optional("attention_fp8_verify_mpp_splitk_kernel");
+        impl_->pso_attention_local_verify_mpp_splitk = impl_->make_pso_optional("attention_local_verify_mpp_splitk_kernel");
+        impl_->pso_fp8_gemm_mpp64 = impl_->make_pso_optional("fp8_gemm_mpp64_kernel");
         impl_->pso_attention_fp8_reduce = impl_->make_pso("attention_fp8_reduce_kernel");
         impl_->pso_attention_fp8_prefill4 = impl_->make_pso("attention_fp8_prefill4_kernel");
         impl_->pso_attention_fp8_prefill32 = impl_->make_pso_optional("attention_fp8_prefill32_kernel");
@@ -5357,8 +5481,9 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->b_gate = impl_->alloc_shared((size_t)T * q_dim * 2);
         impl_->b_sinks = impl_->alloc_shared((size_t)T * cfg.num_attention_heads * 2);
         impl_->b_attn_raw = impl_->alloc_shared((size_t)T * q_dim * 2);
-        impl_->b_attn_split_ml = impl_->alloc_shared((size_t)8 * cfg.num_attention_heads * 64 * 2 * sizeof(float));
-        impl_->b_attn_split_acc = impl_->alloc_shared((size_t)8 * cfg.num_attention_heads * 64 * cfg.head_dim * sizeof(float));
+        size_t attn_split_slots = std::max((size_t)8 * 64, (size_t)std::min(8, max_slots) * 8 * 32);
+        impl_->b_attn_split_ml = impl_->alloc_shared(attn_split_slots * cfg.num_attention_heads * 2 * sizeof(float));
+        impl_->b_attn_split_acc = impl_->alloc_shared(attn_split_slots * cfg.num_attention_heads * cfg.head_dim * sizeof(float));
         impl_->b_attn_proj = impl_->alloc_shared((size_t)T * D * 2);
         impl_->b_attn_out = impl_->alloc_shared((size_t)T * D * 2);
         impl_->b_mlp_raw = impl_->alloc_shared((size_t)T * D * 2);
