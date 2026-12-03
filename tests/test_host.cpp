@@ -2941,6 +2941,17 @@ static void test_metal_ssd_prefix_cache_bf16_roundtrip() {
     ink::SsdKvPayload miss;
     EXPECT_TRUE(!wrong_fp.load_longest_match(query, miss));
 
+    ink::SsdPrefixCacheStore i4_store;
+    i4_store.init(dir.string(), 0xB2C3D4E5F6071829ULL, 1.0);
+    ink::SsdKvPayload p_i4 = p;
+    p_i4.hdr.flags = ink::kSsdKvFlagGlobalInt4Bms;
+    p_i4.global_kv_raw.assign(1088, 0x7E);
+    EXPECT_TRUE(i4_store.save(p_i4));
+    ink::SsdKvPayload loaded_i4;
+    EXPECT_TRUE(i4_store.load_longest_match(query, loaded_i4));
+    EXPECT_EQ(loaded_i4.hdr.flags, ink::kSsdKvFlagGlobalInt4Bms);
+    EXPECT_TRUE(loaded_i4.global_kv_raw == p_i4.global_kv_raw);
+
     fs::remove_all(dir, ec);
 }
 

@@ -29,6 +29,7 @@ namespace ink {
 // - Atomic write-to-tmp + fsync + rename guarantees crash safety.
 // - 64-bit payload checksum detects truncated or corrupted cache files.
 static constexpr uint32_t kSsdKvFlagLocalFp8 = 1u;
+static constexpr uint32_t kSsdKvFlagGlobalInt4Bms = 2u;
 
 struct SsdKvEntryHeader {
     char magic[8] = {'W', 'G', 'K', 'V', '0', '0', '0', '1'};

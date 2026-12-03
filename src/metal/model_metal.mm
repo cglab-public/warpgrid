@@ -5881,15 +5881,11 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         st.advise_dontneed();
 
         if (!ssd_cache_dir.empty()) {
-            if (kv_int4) {
-                fprintf(stderr, "[warpgrid-ssd] Note: --ssd-cache is disabled when --kv-int4 is active\n");
-            } else {
-                ssd_cache.init(ssd_cache_dir, compute_model_fingerprint(model_dir), ssd_cache_gb);
-                if (ssd_cache.enabled()) {
-                    fprintf(stderr, "[warpgrid-ssd] Persistent NVMe prefix cache enabled: %s (quota=%.1f GiB, fp=%016llx)\n",
-                            ssd_cache_dir.c_str(), ssd_cache_gb,
-                            static_cast<unsigned long long>(ssd_cache.model_fingerprint()));
-                }
+            ssd_cache.init(ssd_cache_dir, compute_model_fingerprint(model_dir), ssd_cache_gb);
+            if (ssd_cache.enabled()) {
+                fprintf(stderr, "[warpgrid-ssd] Persistent NVMe prefix cache enabled: %s (quota=%.1f GiB, kv=%s, fp=%016llx)\n",
+                        ssd_cache_dir.c_str(), ssd_cache_gb, kv_int4 ? "INT4+BMS" : "FP8",
+                        static_cast<unsigned long long>(ssd_cache.model_fingerprint()));
             }
         }
     }
@@ -5916,7 +5912,7 @@ uint64_t Inkling2Model::compute_model_fingerprint(const std::string& model_dir) 
     mix_file(model_dir + "/model.safetensors.index.json");
     mix_file(model_dir + "/tokenizer.json");
 
-    mix(0u);
+    mix(static_cast<uint64_t>(kv_int4 ? 2u : 0u));
     uint64_t dense_fp8_only = (impl_->gpu_low_mem || (!impl_->layers.empty() && impl_->layers[0].w_qrgs == nil)) ? 1u : 0u;
     mix(dense_fp8_only);
     mix(static_cast<uint64_t>(dense_nvfp4 ? 1 : 0));
@@ -6008,31 +6004,72 @@ bool Inkling2Model::export_prefix_to_ssd(
     payload.hdr.num_kv_heads = static_cast<uint32_t>(cfg.num_key_value_heads);
     payload.hdr.hidden_size = static_cast<uint32_t>(D);
     payload.hdr.local_cap = local_cap;
-    payload.hdr.flags = 0u;
+    payload.hdr.flags = kv_int4 ? kSsdKvFlagGlobalInt4Bms : 0u;
     payload.tokens.assign(tokens.begin(), tokens.begin() + static_cast<size_t>(num_blocks) * kKvBlockSize);
 
-    const size_t blk_kv_bytes = static_cast<size_t>(kKvBlockSize) * kv_dim * sizeof(uint8_t);
-    const size_t blk_sc_bytes = static_cast<size_t>(kKvBlockSize) * cfg.num_key_value_heads * sizeof(float);
-    const size_t per_blk_total = 2 * blk_kv_bytes + 2 * blk_sc_bytes;
-    payload.global_kv_raw.resize(static_cast<size_t>(n_global) * num_blocks * per_blk_total);
+    if (kv_int4) {
+        const size_t blk_i4_bytes = static_cast<size_t>(kKvBlockSize) * static_cast<size_t>(kv_dim / 2);
+        const size_t blk_sc4_bytes = static_cast<size_t>(kKvBlockSize) * static_cast<size_t>(cfg.num_key_value_heads) * 2u;
+        const size_t blk_mu_bytes = static_cast<size_t>(kKvBlockSize / 16) * static_cast<size_t>(kv_dim / 2);
+        const size_t blk_musc_bytes = static_cast<size_t>(kKvBlockSize / 16) * static_cast<size_t>(cfg.num_key_value_heads) * 2u;
+        const size_t per_blk_total = 2u * (blk_i4_bytes + blk_sc4_bytes + blk_mu_bytes + blk_musc_bytes);
+        payload.global_kv_raw.resize(static_cast<size_t>(n_global) * static_cast<size_t>(num_blocks) * per_blk_total);
 
-    size_t g_off = 0;
-    for (const auto& vc : impl_->caches) {
-        if (vc.is_local) continue;
-        const uint8_t* k_base = static_cast<const uint8_t*>(vc.k_cache_fp8.contents);
-        const uint8_t* v_base = static_cast<const uint8_t*>(vc.v_cache_fp8.contents);
-        const uint8_t* ks_base = static_cast<const uint8_t*>(vc.k_scale_fp8.contents);
-        const uint8_t* vs_base = static_cast<const uint8_t*>(vc.v_scale_fp8.contents);
-        for (int b = 0; b < num_blocks; ++b) {
-            size_t pos_off = static_cast<size_t>(phys_blocks[b]) * kKvBlockSize;
-            std::memcpy(payload.global_kv_raw.data() + g_off, k_base + pos_off * kv_dim, blk_kv_bytes);
-            g_off += blk_kv_bytes;
-            std::memcpy(payload.global_kv_raw.data() + g_off, v_base + pos_off * kv_dim, blk_kv_bytes);
-            g_off += blk_kv_bytes;
-            std::memcpy(payload.global_kv_raw.data() + g_off, ks_base + pos_off * cfg.num_key_value_heads * sizeof(float), blk_sc_bytes);
-            g_off += blk_sc_bytes;
-            std::memcpy(payload.global_kv_raw.data() + g_off, vs_base + pos_off * cfg.num_key_value_heads * sizeof(float), blk_sc_bytes);
-            g_off += blk_sc_bytes;
+        size_t g_off = 0;
+        for (const auto& vc : impl_->caches) {
+            if (vc.is_local) continue;
+            const uint8_t* k_base = static_cast<const uint8_t*>(vc.k_cache_int4.contents);
+            const uint8_t* v_base = static_cast<const uint8_t*>(vc.v_cache_int4.contents);
+            const uint8_t* ks_base = static_cast<const uint8_t*>(vc.k_scale_int4.contents);
+            const uint8_t* vs_base = static_cast<const uint8_t*>(vc.v_scale_int4.contents);
+            const uint8_t* km_base = static_cast<const uint8_t*>(vc.k_mu_int4.contents);
+            const uint8_t* vm_base = static_cast<const uint8_t*>(vc.v_mu_int4.contents);
+            const uint8_t* kms_base = static_cast<const uint8_t*>(vc.k_mu_scale.contents);
+            const uint8_t* vms_base = static_cast<const uint8_t*>(vc.v_mu_scale.contents);
+            for (int b = 0; b < num_blocks; ++b) {
+                size_t blk_idx = static_cast<size_t>(phys_blocks[b]);
+                std::memcpy(payload.global_kv_raw.data() + g_off, k_base + blk_idx * blk_i4_bytes, blk_i4_bytes);
+                g_off += blk_i4_bytes;
+                std::memcpy(payload.global_kv_raw.data() + g_off, v_base + blk_idx * blk_i4_bytes, blk_i4_bytes);
+                g_off += blk_i4_bytes;
+                std::memcpy(payload.global_kv_raw.data() + g_off, ks_base + blk_idx * blk_sc4_bytes, blk_sc4_bytes);
+                g_off += blk_sc4_bytes;
+                std::memcpy(payload.global_kv_raw.data() + g_off, vs_base + blk_idx * blk_sc4_bytes, blk_sc4_bytes);
+                g_off += blk_sc4_bytes;
+                std::memcpy(payload.global_kv_raw.data() + g_off, km_base + blk_idx * blk_mu_bytes, blk_mu_bytes);
+                g_off += blk_mu_bytes;
+                std::memcpy(payload.global_kv_raw.data() + g_off, vm_base + blk_idx * blk_mu_bytes, blk_mu_bytes);
+                g_off += blk_mu_bytes;
+                std::memcpy(payload.global_kv_raw.data() + g_off, kms_base + blk_idx * blk_musc_bytes, blk_musc_bytes);
+                g_off += blk_musc_bytes;
+                std::memcpy(payload.global_kv_raw.data() + g_off, vms_base + blk_idx * blk_musc_bytes, blk_musc_bytes);
+                g_off += blk_musc_bytes;
+            }
+        }
+    } else {
+        const size_t blk_kv_bytes = static_cast<size_t>(kKvBlockSize) * kv_dim * sizeof(uint8_t);
+        const size_t blk_sc_bytes = static_cast<size_t>(kKvBlockSize) * cfg.num_key_value_heads * sizeof(float);
+        const size_t per_blk_total = 2 * blk_kv_bytes + 2 * blk_sc_bytes;
+        payload.global_kv_raw.resize(static_cast<size_t>(n_global) * num_blocks * per_blk_total);
+
+        size_t g_off = 0;
+        for (const auto& vc : impl_->caches) {
+            if (vc.is_local) continue;
+            const uint8_t* k_base = static_cast<const uint8_t*>(vc.k_cache_fp8.contents);
+            const uint8_t* v_base = static_cast<const uint8_t*>(vc.v_cache_fp8.contents);
+            const uint8_t* ks_base = static_cast<const uint8_t*>(vc.k_scale_fp8.contents);
+            const uint8_t* vs_base = static_cast<const uint8_t*>(vc.v_scale_fp8.contents);
+            for (int b = 0; b < num_blocks; ++b) {
+                size_t pos_off = static_cast<size_t>(phys_blocks[b]) * kKvBlockSize;
+                std::memcpy(payload.global_kv_raw.data() + g_off, k_base + pos_off * kv_dim, blk_kv_bytes);
+                g_off += blk_kv_bytes;
+                std::memcpy(payload.global_kv_raw.data() + g_off, v_base + pos_off * kv_dim, blk_kv_bytes);
+                g_off += blk_kv_bytes;
+                std::memcpy(payload.global_kv_raw.data() + g_off, ks_base + pos_off * cfg.num_key_value_heads * sizeof(float), blk_sc_bytes);
+                g_off += blk_sc_bytes;
+                std::memcpy(payload.global_kv_raw.data() + g_off, vs_base + pos_off * cfg.num_key_value_heads * sizeof(float), blk_sc_bytes);
+                g_off += blk_sc_bytes;
+            }
         }
     }
 
@@ -6088,6 +6125,8 @@ bool Inkling2Model::import_prefix_from_ssd(
     if (!ssd_cache.load_longest_match(prompt_tokens, payload)) return false;
 
     if ((payload.hdr.flags & kSsdKvFlagLocalFp8) != 0u) return false;
+    bool payload_i4 = (payload.hdr.flags & kSsdKvFlagGlobalInt4Bms) != 0u;
+    if (payload_i4 != kv_int4) return false;
 
     int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
     int D = cfg.hidden_size;
@@ -6100,6 +6139,13 @@ bool Inkling2Model::import_prefix_from_ssd(
     uint32_t expected_global = 0, expected_local = 0, local_cap = 0;
     const size_t blk_kv_bytes = static_cast<size_t>(kKvBlockSize) * kv_dim * sizeof(uint8_t);
     const size_t blk_sc_bytes = static_cast<size_t>(kKvBlockSize) * cfg.num_key_value_heads * sizeof(float);
+    const size_t blk_i4_bytes = static_cast<size_t>(kKvBlockSize) * static_cast<size_t>(kv_dim / 2);
+    const size_t blk_sc4_bytes = static_cast<size_t>(kKvBlockSize) * static_cast<size_t>(cfg.num_key_value_heads) * 2u;
+    const size_t blk_mu_bytes = static_cast<size_t>(kKvBlockSize / 16) * static_cast<size_t>(kv_dim / 2);
+    const size_t blk_musc_bytes = static_cast<size_t>(kKvBlockSize / 16) * static_cast<size_t>(cfg.num_key_value_heads) * 2u;
+    const size_t per_blk_global = kv_int4
+        ? (2u * (blk_i4_bytes + blk_sc4_bytes + blk_mu_bytes + blk_musc_bytes))
+        : (2u * blk_kv_bytes + 2u * blk_sc_bytes);
     const size_t conv_kv_bytes = static_cast<size_t>(3) * kv_dim * 2;
     const size_t conv_d_bytes = static_cast<size_t>(3) * D * 2;
     size_t expected_local_bytes = 0;
@@ -6114,7 +6160,7 @@ bool Inkling2Model::import_prefix_from_ssd(
         expected_local_bytes += 2 * conv_kv_bytes + 2 * conv_d_bytes;
     }
     const size_t expected_global_bytes =
-        static_cast<size_t>(expected_global) * static_cast<size_t>(num_blocks) * (2 * blk_kv_bytes + 2 * blk_sc_bytes);
+        static_cast<size_t>(expected_global) * static_cast<size_t>(num_blocks) * per_blk_global;
     if (payload.hdr.local_cap != local_cap ||
         payload.hdr.num_global_visits != expected_global ||
         payload.hdr.num_local_visits != expected_local ||
@@ -6140,22 +6186,55 @@ bool Inkling2Model::import_prefix_from_ssd(
     }
 
     size_t g_off = 0;
-    for (auto& vc : impl_->caches) {
-        if (vc.is_local) continue;
-        uint8_t* k_base = static_cast<uint8_t*>(vc.k_cache_fp8.contents);
-        uint8_t* v_base = static_cast<uint8_t*>(vc.v_cache_fp8.contents);
-        uint8_t* ks_base = static_cast<uint8_t*>(vc.k_scale_fp8.contents);
-        uint8_t* vs_base = static_cast<uint8_t*>(vc.v_scale_fp8.contents);
-        for (int b = 0; b < num_blocks; ++b) {
-            size_t pos_off = static_cast<size_t>(blocks[b]) * kKvBlockSize;
-            std::memcpy(k_base + pos_off * kv_dim, payload.global_kv_raw.data() + g_off, blk_kv_bytes);
-            g_off += blk_kv_bytes;
-            std::memcpy(v_base + pos_off * kv_dim, payload.global_kv_raw.data() + g_off, blk_kv_bytes);
-            g_off += blk_kv_bytes;
-            std::memcpy(ks_base + pos_off * cfg.num_key_value_heads * sizeof(float), payload.global_kv_raw.data() + g_off, blk_sc_bytes);
-            g_off += blk_sc_bytes;
-            std::memcpy(vs_base + pos_off * cfg.num_key_value_heads * sizeof(float), payload.global_kv_raw.data() + g_off, blk_sc_bytes);
-            g_off += blk_sc_bytes;
+    if (kv_int4) {
+        for (auto& vc : impl_->caches) {
+            if (vc.is_local) continue;
+            uint8_t* k_base = static_cast<uint8_t*>(vc.k_cache_int4.contents);
+            uint8_t* v_base = static_cast<uint8_t*>(vc.v_cache_int4.contents);
+            uint8_t* ks_base = static_cast<uint8_t*>(vc.k_scale_int4.contents);
+            uint8_t* vs_base = static_cast<uint8_t*>(vc.v_scale_int4.contents);
+            uint8_t* km_base = static_cast<uint8_t*>(vc.k_mu_int4.contents);
+            uint8_t* vm_base = static_cast<uint8_t*>(vc.v_mu_int4.contents);
+            uint8_t* kms_base = static_cast<uint8_t*>(vc.k_mu_scale.contents);
+            uint8_t* vms_base = static_cast<uint8_t*>(vc.v_mu_scale.contents);
+            for (int b = 0; b < num_blocks; ++b) {
+                size_t blk_idx = static_cast<size_t>(blocks[b]);
+                std::memcpy(k_base + blk_idx * blk_i4_bytes, payload.global_kv_raw.data() + g_off, blk_i4_bytes);
+                g_off += blk_i4_bytes;
+                std::memcpy(v_base + blk_idx * blk_i4_bytes, payload.global_kv_raw.data() + g_off, blk_i4_bytes);
+                g_off += blk_i4_bytes;
+                std::memcpy(ks_base + blk_idx * blk_sc4_bytes, payload.global_kv_raw.data() + g_off, blk_sc4_bytes);
+                g_off += blk_sc4_bytes;
+                std::memcpy(vs_base + blk_idx * blk_sc4_bytes, payload.global_kv_raw.data() + g_off, blk_sc4_bytes);
+                g_off += blk_sc4_bytes;
+                std::memcpy(km_base + blk_idx * blk_mu_bytes, payload.global_kv_raw.data() + g_off, blk_mu_bytes);
+                g_off += blk_mu_bytes;
+                std::memcpy(vm_base + blk_idx * blk_mu_bytes, payload.global_kv_raw.data() + g_off, blk_mu_bytes);
+                g_off += blk_mu_bytes;
+                std::memcpy(kms_base + blk_idx * blk_musc_bytes, payload.global_kv_raw.data() + g_off, blk_musc_bytes);
+                g_off += blk_musc_bytes;
+                std::memcpy(vms_base + blk_idx * blk_musc_bytes, payload.global_kv_raw.data() + g_off, blk_musc_bytes);
+                g_off += blk_musc_bytes;
+            }
+        }
+    } else {
+        for (auto& vc : impl_->caches) {
+            if (vc.is_local) continue;
+            uint8_t* k_base = static_cast<uint8_t*>(vc.k_cache_fp8.contents);
+            uint8_t* v_base = static_cast<uint8_t*>(vc.v_cache_fp8.contents);
+            uint8_t* ks_base = static_cast<uint8_t*>(vc.k_scale_fp8.contents);
+            uint8_t* vs_base = static_cast<uint8_t*>(vc.v_scale_fp8.contents);
+            for (int b = 0; b < num_blocks; ++b) {
+                size_t pos_off = static_cast<size_t>(blocks[b]) * kKvBlockSize;
+                std::memcpy(k_base + pos_off * kv_dim, payload.global_kv_raw.data() + g_off, blk_kv_bytes);
+                g_off += blk_kv_bytes;
+                std::memcpy(v_base + pos_off * kv_dim, payload.global_kv_raw.data() + g_off, blk_kv_bytes);
+                g_off += blk_kv_bytes;
+                std::memcpy(ks_base + pos_off * cfg.num_key_value_heads * sizeof(float), payload.global_kv_raw.data() + g_off, blk_sc_bytes);
+                g_off += blk_sc_bytes;
+                std::memcpy(vs_base + pos_off * cfg.num_key_value_heads * sizeof(float), payload.global_kv_raw.data() + g_off, blk_sc_bytes);
+                g_off += blk_sc_bytes;
+            }
         }
     }
 
