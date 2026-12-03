@@ -118,6 +118,13 @@ void launch_nvfp4_gemv(
     int M, int N, int K,
     hipStream_t stream);
 
+void launch_nvfp4_gemv_dual(
+    const __hip_bfloat16* X,
+    const uint8_t* W1_fp4, const uint8_t* W1_sc, __hip_bfloat16* Y1, int N1,
+    const uint8_t* W2_fp4, const uint8_t* W2_sc, __hip_bfloat16* Y2, int N2,
+    int M, int K,
+    hipStream_t stream);
+
 void launch_nvfp4_gemv_fp32(
     const __hip_bfloat16* X,
     const uint8_t* W_fp4,
@@ -355,6 +362,75 @@ void launch_moe_build_tiles_gpu(
     int32_t* tile_m_len,
     int32_t* d_num_tiles,
     int T, int K, int E, int m_tile,
+    hipStream_t stream,
+    int32_t* inv_idx = nullptr);
+
+void launch_gather_bf16_to_fp8_128(
+    const __hip_bfloat16* src,
+    const int32_t* idx,
+    uint8_t* dst_fp8,
+    uint8_t* dst_sc,
+    int M, int D,
+    hipStream_t stream);
+
+void launch_quantize_bf16_to_fp8_128(
+    const __hip_bfloat16* src,
+    uint8_t* dst_fp8,
+    uint8_t* dst_sc,
+    int M, int K,
+    hipStream_t stream);
+
+void launch_moe_nvfp4_grouped_fp8_mfma(
+    const uint8_t* x_fp8,
+    const uint8_t* x_sc,
+    const float* gammas,
+    const int32_t* tile_expert,
+    const int32_t* tile_m_off,
+    const int32_t* tile_m_len,
+    const int32_t* d_num_tiles,
+    int max_tiles,
+    const uint8_t* w13_u8,
+    const uint8_t* w13_scale_e4m3,
+    const float* w13_amax,
+    const float* w13_denom,
+    const uint8_t* w2_u8,
+    const uint8_t* w2_scale_e4m3,
+    const float* w2_amax,
+    const float* w2_denom,
+    __hip_bfloat16* act_bf16,
+    uint8_t* act_fp8,
+    uint8_t* act_sc,
+    __hip_bfloat16* y_exp_bf16,
+    int TK, int D, int inter,
+    float gate_cap, float up_cap,
+    hipStream_t stream);
+
+void launch_moe_mxfp8_grouped_fp8_mfma(
+    const uint8_t* x_fp8,
+    const uint8_t* x_sc,
+    const float* gammas,
+    const int32_t* tile_expert,
+    const int32_t* tile_m_off,
+    const int32_t* tile_m_len,
+    const int32_t* d_num_tiles,
+    int max_tiles,
+    const uint8_t* w13_e4m3,
+    const uint8_t* w13_scale_ue8m0,
+    const uint8_t* w2_e4m3,
+    const uint8_t* w2_scale_ue8m0,
+    __hip_bfloat16* act_bf16,
+    uint8_t* act_fp8,
+    uint8_t* act_sc,
+    __hip_bfloat16* y_exp_bf16,
+    int TK, int D, int inter,
+    float gate_cap, float up_cap,
+    hipStream_t stream);
+
+void launch_moe_reduce_topk_bf16(
+    const __hip_bfloat16* y_exp_bf16,
+    const int32_t* inv_idx,
+    __hip_bfloat16* out,
+    int T, int D, int K,
     hipStream_t stream);
 
 void launch_moe_nvfp4_grouped_mfma(
