@@ -323,6 +323,7 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_attn_prep_kv_int4_seal16 = nil;
     id<MTLComputePipelineState> pso_attn_prep_kv_int4_tok = nil;
     id<MTLComputePipelineState> pso_attention_int4_bms_prefill = nil;
+    id<MTLComputePipelineState> pso_attention_int4_bms_prefill4 = nil;
     id<MTLComputePipelineState> pso_attention_int4_bms_prefill64_bk64 = nil;
     id<MTLComputePipelineState> pso_attention_int4_bms_verify_shared_splitk = nil;
     id<MTLComputePipelineState> pso_attention_int4_bms_verify_mpp_splitk = nil;
@@ -2707,6 +2708,30 @@ struct Inkling2Model::Impl {
                         [enc setBuffer:b_block_tables offset:bt_off atIndex:14];
                         [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, (uint32_t)((t_seq + 63) / 64), 1)
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    } else if (t_seq >= 16 && pso_attention_int4_bms_prefill4 && cfg.head_dim == 128) {
+                        AttnParams ap{
+                            (uint32_t)pos_b, (uint32_t)t_seq, (uint32_t)vc.cap, 0u,
+                            (uint32_t)cfg.sliding_window_size, (uint32_t)cfg.num_attention_heads,
+                            (uint32_t)cfg.num_key_value_heads, (uint32_t)cfg.head_dim, (uint32_t)cfg.rel_extent
+                        };
+                        [enc setComputePipelineState:pso_attention_int4_bms_prefill4];
+                        [enc setBuffer:q_buf offset:q_base_off + tok_q_off atIndex:0];
+                        [enc setBuffer:vc.k_cache_int4 offset:0 atIndex:1];
+                        [enc setBuffer:vc.v_cache_int4 offset:0 atIndex:2];
+                        [enc setBuffer:vc.k_scale_int4 offset:0 atIndex:3];
+                        [enc setBuffer:vc.v_scale_int4 offset:0 atIndex:4];
+                        [enc setBuffer:vc.k_mu_int4 offset:0 atIndex:5];
+                        [enc setBuffer:vc.v_mu_int4 offset:0 atIndex:6];
+                        [enc setBuffer:vc.k_mu_scale offset:0 atIndex:7];
+                        [enc setBuffer:vc.v_mu_scale offset:0 atIndex:8];
+                        [enc setBuffer:b_rel_logits offset:tok_rel_off atIndex:9];
+                        [enc setBuffer:gate_buf offset:gate_base_off + tok_q_off atIndex:10];
+                        [enc setBuffer:sink_buf offset:sink_base_off + tok_sink_off atIndex:11];
+                        [enc setBuffer:b_attn_raw offset:tok_q_off atIndex:12];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:13];
+                        [enc setBuffer:b_block_tables offset:bt_off atIndex:14];
+                        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, (uint32_t)((t_seq + 15) / 16), 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     } else {
                         AttnParams ap{
                             (uint32_t)pos_b, (uint32_t)t_seq, (uint32_t)vc.cap, 0u,
@@ -5260,6 +5285,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_attn_prep_kv_int4_seal16 = impl_->make_pso("attn_prep_kv_int4_seal16_kernel");
         impl_->pso_attn_prep_kv_int4_tok = impl_->make_pso("attn_prep_kv_int4_tok_kernel");
         impl_->pso_attention_int4_bms_prefill = impl_->make_pso("attention_int4_bms_prefill_kernel");
+        impl_->pso_attention_int4_bms_prefill4 = impl_->make_pso("attention_int4_bms_prefill4_kernel");
         impl_->pso_attention_int4_bms_prefill64_bk64 = impl_->make_pso_optional("attention_int4_bms_prefill64_bk64_kernel");
         impl_->pso_attention_int4_bms_verify_shared_splitk = impl_->make_pso("attention_int4_bms_verify_shared_splitk_kernel");
         impl_->pso_attention_int4_bms_verify_mpp_splitk = impl_->make_pso_optional("attention_int4_bms_verify_mpp_splitk_kernel");

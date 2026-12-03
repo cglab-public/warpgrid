@@ -5863,14 +5863,15 @@ static void test_kv_int4_bms_parity() {
     auto p_seal = g_ctx.pso("attn_prep_kv_int4_seal16_kernel");
     auto p_tok = g_ctx.pso("attn_prep_kv_int4_tok_kernel");
     auto p_pref = g_ctx.pso("attention_int4_bms_prefill_kernel");
+    auto p_pref4 = g_ctx.pso("attention_int4_bms_prefill4_kernel");
     auto p_sh = g_ctx.pso("attention_int4_bms_verify_shared_splitk_kernel");
     auto p_mpp = g_ctx.pso("attention_int4_bms_verify_mpp_splitk_kernel");
     auto p_red = g_ctx.pso("attention_fp8_reduce_kernel");
     auto p_red_b = g_ctx.pso("attention_fp8_reduce_batched_kernel");
     auto p_fp8_prep = g_ctx.pso("attn_prep_kv_fp8_kernel");
     auto p_fp8_sk = g_ctx.pso("attention_fp8_splitk_kernel");
-    EXPECT_TRUE(p_seal && p_tok && p_pref && p_sh && p_red && p_red_b && p_fp8_prep && p_fp8_sk);
-    if (!p_seal || !p_tok || !p_pref || !p_sh || !p_red || !p_red_b || !p_fp8_prep || !p_fp8_sk) return;
+    EXPECT_TRUE(p_seal && p_tok && p_pref && p_pref4 && p_sh && p_red && p_red_b && p_fp8_prep && p_fp8_sk);
+    if (!p_seal || !p_tok || !p_pref || !p_pref4 || !p_sh || !p_red || !p_red_b || !p_fp8_prep || !p_fp8_sk) return;
 
     struct AttnPrepKVParams {
         uint32_t start_pos, T, cache_cap, is_local, n_kv_heads, head_dim;
@@ -5957,6 +5958,7 @@ static void test_kv_int4_bms_parity() {
     auto b_acc = g_ctx.buf((size_t)T_ver * n_heads * num_splits * head_dim * sizeof(float));
     auto b_out_fp8 = g_ctx.buf((size_t)T_ver * n_heads * head_dim * 2);
     auto b_out_pref = g_ctx.buf((size_t)T_ver * n_heads * head_dim * 2);
+    auto b_out_pref4 = g_ctx.buf((size_t)T_ver * n_heads * head_dim * 2);
     auto b_out_sh = g_ctx.buf((size_t)T_ver * n_heads * head_dim * 2);
     auto b_out_mpp = g_ctx.buf((size_t)T_ver * n_heads * head_dim * 2);
 
@@ -6052,6 +6054,24 @@ static void test_kv_int4_bms_parity() {
     [e setBuffer:b_bt offset:0 atIndex:14];
     [e dispatchThreadgroups:MTLSizeMake(n_kv_heads, (T_ver + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+    [e setComputePipelineState:p_pref4];
+    [e setBuffer:b_Q offset:0 atIndex:0];
+    [e setBuffer:b_ki4 offset:0 atIndex:1];
+    [e setBuffer:b_vi4 offset:0 atIndex:2];
+    [e setBuffer:b_ks4 offset:0 atIndex:3];
+    [e setBuffer:b_vs4 offset:0 atIndex:4];
+    [e setBuffer:b_kmu offset:0 atIndex:5];
+    [e setBuffer:b_vmu offset:0 atIndex:6];
+    [e setBuffer:b_kms offset:0 atIndex:7];
+    [e setBuffer:b_vms offset:0 atIndex:8];
+    [e setBuffer:b_rel offset:0 atIndex:9];
+    [e setBuffer:b_gate offset:0 atIndex:10];
+    [e setBuffer:b_sinks offset:0 atIndex:11];
+    [e setBuffer:b_out_pref4 offset:0 atIndex:12];
+    [e setBytes:&ap length:sizeof(ap) atIndex:13];
+    [e setBuffer:b_bt offset:0 atIndex:14];
+    [e dispatchThreadgroups:MTLSizeMake(n_heads, (T_ver + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
     [e setComputePipelineState:p_sh];
     [e setBuffer:b_Q offset:0 atIndex:0];
     [e setBuffer:b_ki4 offset:0 atIndex:1];
@@ -6126,18 +6146,21 @@ static void test_kv_int4_bms_parity() {
 
     const uint16_t* o_fp8 = (const uint16_t*)b_out_fp8.contents;
     const uint16_t* o_pref = (const uint16_t*)b_out_pref.contents;
+    const uint16_t* o_pref4 = (const uint16_t*)b_out_pref4.contents;
     const uint16_t* o_sh = (const uint16_t*)b_out_sh.contents;
     const uint16_t* o_mpp = (const uint16_t*)b_out_mpp.contents;
     size_t n_elems = (size_t)T_ver * n_heads * head_dim;
 
-    float max_sh_pref = 0.0f, max_mpp_pref = 0.0f;
+    float max_sh_pref = 0.0f, max_p4_pref = 0.0f, max_mpp_pref = 0.0f;
     double mae_vs_fp8 = 0.0;
     for (size_t i = 0; i < n_elems; ++i) {
         float vf = bf16_to_f32(o_fp8[i]);
         float vp = bf16_to_f32(o_pref[i]);
+        float vp4 = bf16_to_f32(o_pref4[i]);
         float vs = bf16_to_f32(o_sh[i]);
-        EXPECT_TRUE(std::isfinite(vp) && std::isfinite(vs));
+        EXPECT_TRUE(std::isfinite(vp) && std::isfinite(vp4) && std::isfinite(vs));
         max_sh_pref = std::max(max_sh_pref, std::fabs(vp - vs));
+        max_p4_pref = std::max(max_p4_pref, std::fabs(vp - vp4));
         mae_vs_fp8 += std::fabs(vp - vf);
         if (p_mpp) {
             float vm = bf16_to_f32(o_mpp[i]);
@@ -6147,6 +6170,7 @@ static void test_kv_int4_bms_parity() {
     }
     mae_vs_fp8 /= (double)n_elems;
     EXPECT_TRUE(max_sh_pref < 2.0e-2f);
+    EXPECT_TRUE(max_p4_pref < 2.5e-2f);
     if (p_mpp) EXPECT_TRUE(max_mpp_pref < 2.5e-2f);
     EXPECT_TRUE(mae_vs_fp8 < 3.0e-2);
 }
