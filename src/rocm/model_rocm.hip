@@ -146,8 +146,8 @@ struct Inkling2Model::Impl {
     std::vector<bool> decode1_warmed;
     hipGraphExec_t verify_graphs[9] = {};
     bool verify_warmed[9] = {};
-    hipGraphExec_t batch_verify_graphs[17][9] = {};
-    bool batch_verify_warmed[17][9] = {};
+    hipGraphExec_t batch_verify_graphs[kMaxDFlash2Slots + 1][9] = {};
+    bool batch_verify_warmed[kMaxDFlash2Slots + 1][9] = {};
     std::vector<hipGraphExec_t> batch_decode_graphs;
     std::vector<int> batch_decode_hits;
 
@@ -195,11 +195,16 @@ struct Inkling2Model::Impl {
     __hip_bfloat16* d_moe_w13_pool[kMoeStreams] = {};
     __hip_bfloat16* d_moe_w2_pool[kMoeStreams] = {};
     __hip_bfloat16* d_moe_x_gather = nullptr;
+    uint8_t* d_moe_x_fp8 = nullptr;
+    uint8_t* d_moe_x_sc = nullptr;
     __hip_bfloat16* d_moe_gu = nullptr;
     __hip_bfloat16* d_moe_act_bf16 = nullptr;
+    uint8_t* d_moe_act_fp8 = nullptr;
+    uint8_t* d_moe_act_sc = nullptr;
     __hip_bfloat16* d_moe_y_exp = nullptr;
     float* d_moe_out_fp32 = nullptr;
     int32_t* d_moe_idx = nullptr;
+    int32_t* d_moe_inv_idx = nullptr;
     float* d_moe_gammas = nullptr;
     int32_t* d_moe_tile_exp = nullptr;
     int32_t* d_moe_tile_off = nullptr;
@@ -241,7 +246,7 @@ struct Inkling2Model::Impl {
         for (int i = 0; i < 9; ++i) {
             if (verify_graphs[i]) (void)hipGraphExecDestroy(verify_graphs[i]);
         }
-        for (int b = 0; b < 17; ++b) {
+        for (int b = 0; b <= kMaxDFlash2Slots; ++b) {
             for (int l = 0; l < 9; ++l) {
                 if (batch_verify_graphs[b][l]) (void)hipGraphExecDestroy(batch_verify_graphs[b][l]);
             }
@@ -315,7 +320,7 @@ struct Inkling2Model::Impl {
     void linear_dense(const __hip_bfloat16* X, const __hip_bfloat16* W,
                       const uint8_t* W_fp4, const uint8_t* W_sc,
                       __hip_bfloat16* Y, int M, int N, int K) {
-        if (W_fp4 && rocm_is_wave64() && M <= 8 && (K & 15) == 0) {
+        if (W_fp4 && rocm_is_wave64() && M <= 4 && (K & 15) == 0) {
             launch_nvfp4_gemv(X, W_fp4, W_sc, Y, M, N, K, stream);
             return;
         }
@@ -323,7 +328,7 @@ struct Inkling2Model::Impl {
     }
 
     void linear_head(const __hip_bfloat16* X, float* Y, int M, int V, int D) {
-        if (unembed_fp4 && rocm_is_wave64() && M <= 8 && (D & 15) == 0) {
+        if (unembed_fp4 && rocm_is_wave64() && M <= 2 && (D & 15) == 0) {
             launch_nvfp4_gemv_fp32(X, unembed_fp4, unembed_fp4_sc, Y, M, V, D, stream);
             return;
         }
@@ -483,6 +488,32 @@ struct Inkling2Model::Impl {
         int inter = cfg.intermediate_size;
         int TK = T * K;
         int max_tiles = TK / 64 + E;
+
+        if (rocm_is_gfx950() && (D & 127) == 0 && (inter & 127) == 0 && d_moe_x_fp8 && d_moe_inv_idx) {
+            launch_moe_build_tiles_gpu(
+                d_topk_ids, d_topk_weights, d_moe_idx, d_moe_gammas,
+                d_moe_tile_exp, d_moe_tile_off, d_moe_tile_len, d_moe_num_tiles,
+                T, K, E, 64, stream, d_moe_inv_idx);
+            launch_gather_bf16_to_fp8_128(x, d_moe_idx, d_moe_x_fp8, d_moe_x_sc, TK, D, stream);
+            if (lw.is_mxfp8) {
+                launch_moe_mxfp8_grouped_fp8_mfma(
+                    d_moe_x_fp8, d_moe_x_sc, d_moe_gammas,
+                    d_moe_tile_exp, d_moe_tile_off, d_moe_tile_len, d_moe_num_tiles, max_tiles,
+                    lw.w13_weight, lw.w13_scale, lw.w2_weight, lw.w2_scale,
+                    d_moe_act_bf16, d_moe_act_fp8, d_moe_act_sc, d_moe_y_exp,
+                    TK, D, inter, cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
+            } else {
+                launch_moe_nvfp4_grouped_fp8_mfma(
+                    d_moe_x_fp8, d_moe_x_sc, d_moe_gammas,
+                    d_moe_tile_exp, d_moe_tile_off, d_moe_tile_len, d_moe_num_tiles, max_tiles,
+                    lw.w13_weight, lw.w13_scale, lw.w13_amax, lw.w13_denom,
+                    lw.w2_weight, lw.w2_scale, lw.w2_amax, lw.w2_denom,
+                    d_moe_act_bf16, d_moe_act_fp8, d_moe_act_sc, d_moe_y_exp,
+                    TK, D, inter, cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
+            }
+            launch_moe_reduce_topk_bf16(d_moe_y_exp, d_moe_inv_idx, out, T, D, K, stream);
+            return;
+        }
 
         CHECK_HIP(hipMemsetAsync(d_moe_out_fp32, 0, (size_t)T * D * sizeof(float), stream));
         launch_moe_build_tiles_gpu(
@@ -659,18 +690,32 @@ struct Inkling2Model::Impl {
             bool fuse_qrgs_prep_rel = (rocm_is_wave64() && T <= 8 && cfg.head_dim == 128 && cfg.d_rel <= 64);
             bool fuse_local_kv = (fuse_qrgs_prep_rel && lw.is_local && k_in == v_in);
             mark_start();
-            linear_dense(q_in, lw.w_qrgs, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, d_qrgs, T, qrgs_dim, D);
-            if (!fuse_qrgs_prep_rel) {
-                launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
-            }
-            if (k_in == v_in) {
-                linear_dense(k_in, lw.w_kv, lw.w_kv_fp4, lw.w_kv_fp4_sc, d_kv_out, T, 2 * kv_dim, D);
+            if (q_in == k_in && k_in == v_in && lw.w_qrgs_fp4 && lw.w_kv_fp4 && rocm_is_wave64() && T <= 4 && (D & 15) == 0) {
+                launch_nvfp4_gemv_dual(
+                    q_in,
+                    lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, d_qrgs, qrgs_dim,
+                    lw.w_kv_fp4, lw.w_kv_fp4_sc, d_kv_out, 2 * kv_dim,
+                    T, D, stream);
+                if (!fuse_qrgs_prep_rel) {
+                    launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
+                }
                 if (!fuse_local_kv) {
                     launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
                 }
             } else {
-                linear_dense(k_in, lw.wk, lw.wk_fp4, lw.wk_fp4_sc, d_K, T, kv_dim, D);
-                linear_dense(v_in, lw.wv, lw.wv_fp4, lw.wv_fp4_sc, d_V, T, kv_dim, D);
+                linear_dense(q_in, lw.w_qrgs, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, d_qrgs, T, qrgs_dim, D);
+                if (!fuse_qrgs_prep_rel) {
+                    launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
+                }
+                if (k_in == v_in) {
+                    linear_dense(k_in, lw.w_kv, lw.w_kv_fp4, lw.w_kv_fp4_sc, d_kv_out, T, 2 * kv_dim, D);
+                    if (!fuse_local_kv) {
+                        launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
+                    }
+                } else {
+                    linear_dense(k_in, lw.wk, lw.wk_fp4, lw.wk_fp4_sc, d_K, T, kv_dim, D);
+                    linear_dense(v_in, lw.wv, lw.wv_fp4, lw.wv_fp4_sc, d_V, T, kv_dim, D);
+                }
             }
             mark_end(prof_dense_proj_ms);
 
@@ -1490,12 +1535,17 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->d_moe_w2_pool[s] = (__hip_bfloat16*)impl_->alloc_gpu((size_t)D * cfg.intermediate_size * sizeof(__hip_bfloat16));
     }
     impl_->d_moe_x_gather = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_TK * D * sizeof(__hip_bfloat16));
+    impl_->d_moe_x_fp8 = (uint8_t*)impl_->alloc_gpu((size_t)max_TK * D);
+    impl_->d_moe_x_sc = (uint8_t*)impl_->alloc_gpu((size_t)max_TK * ((D + 127) / 128));
     impl_->d_moe_gu = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_TK * 2 * cfg.intermediate_size * sizeof(__hip_bfloat16));
     impl_->d_moe_act_bf16 = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_TK * cfg.intermediate_size * sizeof(__hip_bfloat16));
+    impl_->d_moe_act_fp8 = (uint8_t*)impl_->alloc_gpu((size_t)max_TK * cfg.intermediate_size);
+    impl_->d_moe_act_sc = (uint8_t*)impl_->alloc_gpu((size_t)max_TK * ((cfg.intermediate_size + 127) / 128));
     impl_->d_moe_y_exp = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_TK * D * sizeof(__hip_bfloat16));
     impl_->d_moe_out_fp32 = (float*)impl_->alloc_gpu((size_t)max_T * D * sizeof(float));
     int max_moe_tiles = max_TK / 16 + cfg.n_routed_experts + 16;
     impl_->d_moe_idx = (int32_t*)impl_->alloc_gpu((size_t)max_TK * sizeof(int32_t));
+    impl_->d_moe_inv_idx = (int32_t*)impl_->alloc_gpu((size_t)max_TK * sizeof(int32_t));
     impl_->d_moe_gammas = (float*)impl_->alloc_gpu((size_t)max_TK * sizeof(float));
     impl_->d_moe_tile_exp = (int32_t*)impl_->alloc_gpu((size_t)max_moe_tiles * sizeof(int32_t));
     impl_->d_moe_tile_off = (int32_t*)impl_->alloc_gpu((size_t)max_moe_tiles * sizeof(int32_t));
@@ -2020,7 +2070,7 @@ void Inkling2Model::forward_batch_verify_greedy(
 {
     int T = B * L;
     int max_logits_rows = std::max(max_slots * 8, 64);
-    if (use_cuda_graph && !profile_stages && B >= 1 && B <= 16 && L >= 1 && L <= 8 &&
+    if (use_cuda_graph && !profile_stages && B >= 1 && B <= kMaxDFlash2Slots && L >= 1 && L <= 8 &&
         T <= max_logits_rows && (T < 128 || rocm_is_gfx950())) {
         CHECK_HIP(hipMemcpyAsync(impl_->d_tokens, h_tokens, (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
         CHECK_HIP(hipMemcpyAsync(impl_->d_slot_ids, h_slots, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
@@ -2126,7 +2176,7 @@ void Inkling2Model::forward_batch_verify_sampled(
         dry_off_ptr = impl_->d_dry_offsets;
     }
 
-    if (use_cuda_graph && !profile_stages && B >= 1 && B <= 16 && L >= 1 && L <= 8 &&
+    if (use_cuda_graph && !profile_stages && B >= 1 && B <= kMaxDFlash2Slots && L >= 1 && L <= 8 &&
         T <= max_logits_rows && (T < 128 || rocm_is_gfx950())) {
         CHECK_HIP(hipMemcpyAsync(impl_->d_tokens, h_tokens, (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
         CHECK_HIP(hipMemcpyAsync(impl_->d_slot_ids, h_slots, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
@@ -2165,14 +2215,11 @@ void Inkling2Model::forward_batch_verify_sampled(
         (size_t)T * kSampledVerifyMaxCand * sizeof(SampledCand), hipMemcpyDeviceToHost, impl_->stream));
     CHECK_HIP(hipStreamSynchronize(impl_->stream));
 
-    std::vector<float> seq_logits;
+    std::vector<int> fallback_bs;
     for (int b = 0; b < B; ++b) {
         const int32_t* seq_toks = h_tokens + (size_t)b * L;
         int tk = top_ks ? top_ks[b] : 0;
-        float mp = min_ps ? min_ps[b] : 0.0f;
         const auto* dd = draft_dists ? draft_dists[b] : nullptr;
-        const auto* tt = think_trackers ? think_trackers[b] : nullptr;
-        const auto* dt = dry_trackers ? dry_trackers[b] : nullptr;
         SpecVerifyResult res{};
         bool ok = !seq_force_cpu[b] && speculative_verify_from_shards(
             impl_->h_sampled_summaries_pin, impl_->h_sampled_cands_pin,
@@ -2181,13 +2228,29 @@ void Inkling2Model::forward_batch_verify_sampled(
         if (ok) {
             h_out_results[b] = res;
         } else {
-            seq_logits.resize((size_t)L * V);
+            fallback_bs.push_back(b);
+        }
+    }
+    if (!fallback_bs.empty()) {
+        size_t row_elems = (size_t)L * V;
+        std::vector<float> fb_logits(fallback_bs.size() * row_elems);
+        for (size_t fi = 0; fi < fallback_bs.size(); ++fi) {
+            int b = fallback_bs[fi];
             CHECK_HIP(hipMemcpyAsync(
-                seq_logits.data(), impl_->d_logits + (size_t)b * L * V,
-                (size_t)L * V * sizeof(float), hipMemcpyDeviceToHost, impl_->stream));
-            CHECK_HIP(hipStreamSynchronize(impl_->stream));
+                fb_logits.data() + fi * row_elems, impl_->d_logits + (size_t)b * row_elems,
+                row_elems * sizeof(float), hipMemcpyDeviceToHost, impl_->stream));
+        }
+        CHECK_HIP(hipStreamSynchronize(impl_->stream));
+        for (size_t fi = 0; fi < fallback_bs.size(); ++fi) {
+            int b = fallback_bs[fi];
+            const int32_t* seq_toks = h_tokens + (size_t)b * L;
+            int tk = top_ks ? top_ks[b] : 0;
+            float mp = min_ps ? min_ps[b] : 0.0f;
+            const auto* dd = draft_dists ? draft_dists[b] : nullptr;
+            const auto* tt = think_trackers ? think_trackers[b] : nullptr;
+            const auto* dt = dry_trackers ? dry_trackers[b] : nullptr;
             h_out_results[b] = speculative_verify_sequence(
-                seq_logits.data(), L - 1, cfg.unpadded_vocab_size,
+                fb_logits.data() + fi * row_elems, L - 1, cfg.unpadded_vocab_size,
                 seq_toks + 1, temps[b], top_ps[b], *rngs[b], cfg.final_logit_softcapping,
                 dd, tt, tk, mp, dt);
         }
