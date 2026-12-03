@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
         model.dense_nvfp4 = dense_nvfp4;
         model.moe_nvfp4 = moe_nvfp4;
         model.local_kv_fp8 = local_kv_fp8;
-#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+#if !defined(WARPGRID_ROCM)
         model.low_mem = low_mem;
         model.disable_vision = disable_vision;
         model.hybrid_moe = hybrid_moe;
@@ -161,11 +161,15 @@ int main(int argc, char** argv) {
         model.max_slots_explicit = max_slots_explicit;
         model.max_chunk_explicit = max_chunk_explicit;
         model.vram_budget_gb = vram_budget_gb;
+        model.ssd_cache_dir = ssd_cache_dir;
+        model.ssd_cache_gb = ssd_cache_gb;
+#if !defined(WARPGRID_METAL)
         model.ram_budget_gb = ram_budget_gb;
         model.cpu_threads = cpu_threads;
         model.cpu_moe_max_m = cpu_moe_max_m;
-        model.ssd_cache_dir = ssd_cache_dir;
-        model.ssd_cache_gb = ssd_cache_gb;
+#else
+        (void)ram_budget_gb; (void)cpu_threads; (void)cpu_moe_max_m;
+#endif
 #else
         (void)low_mem; (void)disable_vision; (void)hybrid_moe; (void)no_hybrid_moe;
         (void)max_slots_explicit; (void)max_chunk_explicit;

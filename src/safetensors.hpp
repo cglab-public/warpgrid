@@ -470,6 +470,24 @@ public:
         }
     }
 
+    void pread_slice(const std::string& name, size_t byte_offset, void* dst, size_t nbytes) const {
+        const auto& m = info(name);
+        if (byte_offset > m.nbytes || nbytes > m.nbytes - byte_offset) {
+            throw std::runtime_error("Slice out of bounds for " + name);
+        }
+        if (nbytes == 0) return;
+        const auto& sh = shards_.at(m.shard_idx);
+        pread_exact(sh.fd, dst, nbytes, static_cast<off_t>(sh.data_base + m.offset + byte_offset), name);
+    }
+
+    void advise_dontneed() const noexcept {
+        for (const auto& sh : shards_) {
+            if (sh.mapped != nullptr && sh.file_size > 0) {
+                ::madvise(sh.mapped, sh.file_size, MADV_DONTNEED);
+            }
+        }
+    }
+
     void read_into(const std::string& name, void* dst, size_t dst_bytes) const {
         const auto& m = info(name);
         if (dst_bytes < m.nbytes) {
