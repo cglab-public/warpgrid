@@ -52,20 +52,20 @@ Measured end-to-end on **`warpgrid v0.5.1`** (`pread`-staged GPU loader) serving
 
 ## Reference Benchmarks (Apple Silicon Metal 4 — M5 Max, 128 GiB Unified RAM)
 
-Measured end-to-end on **`warpgrid v0.5.2`** (standalone macOS `arm64` binary — zero Python/PyTorch/MLX dependencies — serving official `thinkingmachines/Inkling-2-Mini` NVFP4/MXFP8 + `DFlash 2`):
+Measured end-to-end on **`warpgrid`** (standalone macOS `arm64` binary — zero Python/PyTorch/MLX dependencies — serving official `thinkingmachines/Inkling-2-Mini` NVFP4/MXFP8 + `DFlash 2`; release tags shown per row):
 
-| Workload | **`warpgrid v0.5.2` (Metal 4)** | Notes |
+| Workload | **`warpgrid` (Metal 4)** | Notes |
 |---|---:|---|
-| **Cold Server Load** | **1.18 s** (+0.07 s DFlash 2) | Direct unified-memory load |
-| **4K Prefill (`chunk=4096`)** | **3,124.9 tok/s** *(peak 3,132.7)* | Metal 4 MPP + 3-pass parallel MoE |
-| **8K / 32K Prefill (`chunk=4096`)** | **3,154.3 / 2,571.0 tok/s** | Metal 4 MPP + FA2 |
-| **128K Prefill (`chunk=4096`)** | **1,462.5 tok/s** | FP8 KV FlashAttention-2 |
-| **Raw `T=1` Decode (no spec)** | **87.5 tok/s** | Fused Metal 4 decode kernels |
-| **Short Code (`51p`, DFlash 2 `k=7`)** | **96.0 tok/s** *(+8.3% vs v0.5.1)* | Metal 4 `matmul2d` FP8 GEMM (`32×64×64`) |
-| **Long-Context Verify (`10.3K / 41.2K`, `k=7`)** | **94.5** *(1.93×)* / **74.7** *(2.13×)* **tok/s** | Metal 4 `matmul2d` (`32×32×128`) verify attention |
-| **Batched `c=4` (`4×1.3K`, DFlash 2 `k=7`)** | **61.0 agg** *(FP8, 1.71×)* / **63.5 agg** *(`--kv-int4`)* **tok/s** | Batched `grid.z=n_seq` Metal 4 verify attention |
-| **Canary DFlash 2 `k=7`** | **164.34 tok/s** *(step 33.9 ms)* | Official NVFP4/MXFP8 weights |
-| **Apple M4 Mac mini (16 GB, [`Q3`](https://huggingface.co/cglab-org/Inkling-2-Mini-Q3-warpgrid))** | **131,072 ctx** in **`1.56 GiB` KV** (`--kv-int4` + `--ssd-cache`) · **15.5 tok/s** @ 16K · **585 ms** 15K SSD restore | **90.0% HumanEval (50/164 subset)**, `Q3Core/Q2Outer` |
+| **Short Code (`51p`, DFlash 2 `k=7`)** | **96.0 tok/s** *(v0.5.2, +8.3% vs v0.5.1)* | Metal 4 `matmul2d` FP8 GEMM (`32×64×64`) |
+| **Long-Context Verify (`10.3K / 41.2K`, `k=7`)** | **94.5** *(1.93×)* / **74.7** *(2.13×)* **tok/s** *(v0.5.2)* | Metal 4 `matmul2d` (`32×32×128`) verify attention |
+| **Batched `c=4` (`4×1.3K`, DFlash 2 `k=7`)** | **61.0 agg** *(FP8, 1.71×)* / **63.5 agg** *(`--kv-int4`)* **tok/s** *(v0.5.2)* | Batched `grid.z=n_seq` Metal 4 verify attention |
+| **Apple M4 Mac mini (16 GB, [`Q3`](https://huggingface.co/cglab-org/Inkling-2-Mini-Q3-warpgrid))** | **131,072 ctx** in **`1.56 GiB` KV** (`--kv-int4` + `--ssd-cache`) · **15.5 tok/s** @ 16K · **585 ms** 15K SSD restore *(v0.5.2)* | **90.0% HumanEval (50/164 subset)**, `Q3Core/Q2Outer` |
+| **Cold Server Load** | **1.18 s** (+0.07 s DFlash 2) *(v0.5.0)* | Direct unified-memory load |
+| **4K Prefill (`chunk=4096`)** | **3,124.9 tok/s** *(peak 3,132.7, v0.5.0)* | Metal 4 MPP + 3-pass parallel MoE |
+| **8K / 32K Prefill (`chunk=4096`)** | **3,154.3 / 2,571.0 tok/s** *(v0.5.0)* | Metal 4 MPP + FA2 |
+| **128K Prefill (`chunk=4096`)** | **1,462.5 tok/s** *(v0.5.0)* | FP8 KV FlashAttention-2 |
+| **Raw `T=1` Decode (no spec)** | **87.5 tok/s** *(v0.5.0)* | Fused Metal 4 decode kernels |
+| **Canary DFlash 2 `k=7`** | **164.34 tok/s** *(step 33.9 ms, v0.5.0)* | Official NVFP4/MXFP8 weights |
 
 > **Apple Silicon KV Precision & Dogfooding Guide (`v0.5.2`):**
 > - **Default FP8 KV (recommended on 64–128 GB+ Macs):** Best fidelity for deep 50K–128K+ multi-turn coding/tool-calling sessions while getting all `v0.5.2` Metal 4 verify attention & FP8 GEMM speedups.
