@@ -307,7 +307,7 @@ def main():
     for k, v in hdr.items():
         if k == "__metadata__" or k in skip_names:
             continue
-        if args.drop_vision and k.startswith("model.vision."):
+        if args.drop_vision and (k.startswith("model.vision.") or k.startswith("model.visual.")):
             continue
         b0, b1 = v["data_offsets"]
         nbytes = b1 - b0

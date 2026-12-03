@@ -7,7 +7,7 @@
 </h3>
 
 <p align="center">
-  <strong>Native CUDA &amp; Apple Metal 4 · Multimodal Vision · GPU-Driven Multi-Node TP=2 RoCE RDMA · 1.18s Cold Boot · 48-Slot Batched DFlash 2 · GPU-Native DRY · 262K Context</strong>
+  <strong>Native NVIDIA CUDA · AMD ROCm/HIP · Apple Metal 4 · Multimodal Vision · GPU-Driven Multi-Node TP=2 RoCE RDMA · 3-Tier VRAM+RAM+NVMe Hybrid MoE · Persistent SSD Prefix Cache · 64-Slot Batched DFlash 2 · GPU-Native DRY · 262K Context</strong>
 </p>
 
 ---
@@ -22,7 +22,7 @@ Modern LLM serving frameworks like vLLM are extraordinary pieces of software —
 2. **Novel architectures outrun generic frameworks.** Next-generation models like Thinking Machines' `Inkling-2-Mini` — with 4× looped transformer layers, Attention Residuals (`AttnRes`), dynamic short-convolutions (`sconv`), 128-expert NVFP4 MoE, and `DSpark` Markov speculative drafting — pay a steep tax in Python dispatch and generic fallback kernels.
 3. **Single-binary simplicity.** Sometimes you don't want a 15 GB container, a 60-second Python boot, or a dependency tree of 200 packages just to serve a team of 8 developers from a single workstation.
 
-**`warpgrid`** is a 100% from-scratch standalone **C++20/GPU** inference engine with native **NVIDIA Blackwell CUDA** and **Apple Silicon Metal** backends sharing a single portable C++20 host/HTTP/tokenizer/scheduler stack — engineered from first principles around GPU memory hierarchies, where every **warp** / **SIMDgroup** and every GPU **grid** launch is hand-tuned to push close to the hardware bandwidth ceiling.
+**`warpgrid`** is a 100% from-scratch standalone **C++20/GPU** inference engine with native **NVIDIA CUDA (`sm_86`/`sm_89`/`sm_120a`/`sm_121a`)**, **AMD ROCm/HIP (`gfx950` CDNA 4 + portable `gfx1151` RDNA 3.5)**, and **Apple Silicon Metal 4** backends sharing a single portable C++20 host/HTTP/tokenizer/scheduler stack — engineered from first principles around GPU memory hierarchies, where every **warp** / **wavefront** / **SIMDgroup** and every GPU **grid** launch is hand-tuned to push close to the hardware bandwidth ceiling.
 
 ---
 
@@ -63,12 +63,39 @@ Measured end-to-end on **`warpgrid v0.4.8`** (standalone `786 KB` macOS binary �
 | **Raw `T=1` Decode (no spec)** | 30–45 tok/s | 81.7 tok/s *(8-bit)* | — | **87.5 tok/s** | **#1 (+7.1% vs other engines)** |
 | **Sampled DFlash 2 (official weights)** | — | — | 103.8 tok/s *(T=1.0)* | **109.9+ tok/s** *(T=0.60)* | **#1 Official Weights** |
 | **Canary DFlash 2 `k=7`** | — | — | 128.8 peak *(4-bit)* | **164.34 tok/s** *(step 33.9 ms)* | **#1 (+27.6% vs peak)** |
-| **Apple M4 Mac mini (16 GB, [`Q3`](https://huggingface.co/cglab-org/Inkling-2-Mini-Q3-warpgrid))** | 16.1 tok/s (`IQ2_XXS`) | — | — | **20.64** raw / **25.45** DFlash 2 code | **+58% vs `other engines`**, **90.0% HumanEval** |
+| **Apple M4 Mac mini (16 GB, [`Q3`](https://huggingface.co/cglab-org/Inkling-2-Mini-Q3-warpgrid))** | 16.1 tok/s (`IQ2_XXS`) | — | — | **20.64** raw / **25.45** DFlash 2 (32K) · **29.2** warm / **65,536** ctx (`Q3Core/Q2Outer` + SSD cache) | **+58% vs `other engines`**, **90.0% HumanEval**, **<0.5s SSD reload** |
+
+---
+
+## Reference Benchmarks (AMD ROCm/HIP — Instinct MI350X, `gfx950` CDNA 4, 288 GiB HBM3E)
+
+Measured end-to-end on **`warpgrid v0.5.0`** (`make ROCM=1` / auto-detected via `hipcc` + `rocminfo`, ROCm 7.2.0) serving official `thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2` with `--fast-fp8`, GPU-native DRY, HIP Graphs, and CDNA 4 FP8 MFMA (`16x16x128_f8f6f4`):
+
+| Workload | `warpgrid v0.5.0` (1× MI350X `gfx950`) | Notes |
+|---|---:|---|
+| **4K Prefill (`chunk=4096`)** | **29,196 tok/s** *(peak 30,998, `0.140 s`)* | Double-buffered FP8 MFMA MoE + bank-conflict-free FA2 |
+| **8K / 32K Prefill (`chunk=4096`)** | **25,982 / 22,210 tok/s** | `0.315 s` / `1.475 s` |
+| **Raw `c=1` Decode (no spec)** | **120.9 tok/s** (`8.27 ms/tok`) | Fused triple-GEMV + `wo+sconv` + `moe_w2+sconv` + HIP Graphs |
+| **DFlash 2 `k=7` `c=1` (`T=0` / `T=0.6+DRY`)** | **291.7 / 278.3 tok/s** (`draft=2.01 ms`) | GPU-side sampled verify + GPU sparse DRY (near-zero DRY tax) |
+| **Concurrent `c=64` HTTP/SSE DFlash 2** | **4,081 tok/s** greedy / **3,363 tok/s** `T=0.6+DRY` | `63.8` / `52.5 tok/s/req`, `64/64 ok`, `batch_verify_graphs[65][9]` |
+| **Live Agentic Coding (`omp`, 15K–49.5K ctx)** | **182–203 tok/s** (18K) · **102 tok/s** (49.5K) | `12/12` tool calls PASS, exact Metal token-for-token parity |
+| **RDNA 3.5 Portability (`gfx1151` / AI Max+ 395)** | Compiles cleanly (`hipcc --offload-arch=gfx1151`) | Runtime `has_gfx950()` + `has_wave64()` guards with `wave32` fallbacks |
+
+---
+
+## Small-Box 3-Tier Hybrid MoE & Persistent NVMe Prefix Cache (`v0.5.0`)
+
+`warpgrid v0.5.0` unlocks **64K+ context** on small-memory consumer GPUs and 16 GB Apple Silicon Macs while keeping high-RAM workstations 100% untouched:
+
+- **6 GiB NVIDIA RTX 4050 Laptop (`sm_89`, `--hybrid --ssd-cache`):** Runs 12.9 GiB Q3 and 20.2 GB 5-shard NVFP4+MXFP8 checkpoints (`3.6×` larger than VRAM) at **16K–64K context** with 3-tier **VRAM + Host RAM + NVMe `mmap`** MoE + concurrent AVX2 CPU overlap (`18.1 tok/s` at 16K, `12.0–14.3 tok/s` at 50K, **3.22 s** 50K NVMe prefix reload across restarts).
+- **16 GB Apple M4 Mac mini (`--hybrid --low-mem --ssd-cache` or 100%-resident `Q3Core/Q2Outer`):** Unlocks **65,536 context** with double-buffered `F_NOCACHE` cold-layer streaming, Metal 4.0 grouped `Q3` MoE, LFU-aged cold-expert LRU, and **`483 ms`** cross-restart NVMe prefix rehydration (`29.2 tok/s` warm canary, `854 ms` cached follow-up TTFT, `102 tok/s` 16K prefill).
 
 ---
 
 ## Architecture & Key Optimizations
 
+- **Native AMD ROCm/HIP Backend (`src/rocm/`, `v0.5.0`):** CDNA 4 `gfx950` double-buffered FP8 MFMA (`16x16x128_f8f6f4`) grouped MoE, bank-conflict-free FA2 prefill, HIP Graph capture up to `B=64` slots, GPU-side sampled verify + GPU sparse DRY, fused triple-GEMV & `sconv` epilogues, and portable `wave32` (`gfx1151`) guards — reaching **29,196 tok/s** 4K prefill, **291.7 tok/s** `c=1` DFlash 2, and **4,081 tok/s** `c=64` live HTTP/SSE on 1× MI350X.
+- **Pre-Blackwell CUDA (`sm_86`/`sm_89`), 3-Tier Hybrid MoE & Persistent NVMe Prefix Cache (`v0.5.0`):** Runtime compute-capability dispatch for Ampere/Ada GPUs, CUDA `Q3_G64`/`Q2_G64` + AVX2 CPU MoE executor, 3-tier VRAM+RAM+NVMe MoE engine (`--hybrid`), crash-safe SHA-256-fingerprinted NVMe `RadixPrefixCache` (`--ssd-cache`) across CUDA & Apple Metal, and multi-shard `model.safetensors.index.json` `mmap` loader.
 - **Custom Blackwell NVFP4 & MXFP8 Tensor Core Kernels (`sm_121a` / `sm_120a`):** XOR-swizzled `K_STEP=256, BN=64` NVFP4 MoE TC kernels (`w13+SwiGLU+quant` and `w2`), single-pass pre-quantized NVFP4 W4A4 TC GEMM for dense projections & 200K LM head, and fused Blackwell FA2 FP8-KV prefill — delivering **7,203 tok/s** 8K prefill, **554.7 tok/s** `c=24`, and **289.5 tok/s** `c=8` on 1× DGX Spark.
 - **Zero-Copy GPU-Driven Multi-Node `TP=2` Direct RoCE RDMA (`src/tp_comm.hpp`):** System-scope `st.release.sys` / `ld.acquire.sys` GPU-driven RDMA AllReduce with a dedicated poller thread (**14.6 µs median per AllReduce**, **8.2× faster**), full `TP=2` CUDA graph capture (`T=1..8`), rank-0-only DFlash 2, and `dlopen("libnccl.so.2")` / `dlopen("libibverbs.so.1")` zero hard dependencies — reaching **178.6 med / 190.6 peak tok/s** on 2× DGX Spark.
 - **Inline `rel_logits` Blackwell FP8-KV Split-K TC Decode/Verify Attention:** Computes relative-position logits inline inside `m16n8k32` FP8 Tensor Core GQA-3 attention for both local SWA (default FP8 KV) and global paged KV (zero-spill `M_TILES=1`, wave-aligned split-K, **225.4 GB/s** at 149K = 82.6% peak LPDDR5X).
@@ -84,21 +111,22 @@ Measured end-to-end on **`warpgrid v0.4.8`** (standalone `786 KB` macOS binary �
 
 ### 1. Install (Prebuilt Binary or Build from Source)
 
-**Option A — Download a prebuilt binary** from [GitHub Releases (`v0.4.8`)](https://github.com/cglab-public/warpgrid/releases/tag/v0.4.8):
+**Option A — Download a prebuilt binary** from [GitHub Releases (`v0.5.0`)](https://github.com/cglab-public/warpgrid/releases/tag/v0.5.0):
 
 ```bash
 # macOS Apple Silicon (arm64, macOS 15+, Metal)
-curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.4.8/warpgrid-v0.4.8-macos-arm64.tar.gz | tar -xz
+curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.5.0/warpgrid-v0.5.0-macos-arm64.tar.gz | tar -xz
 
 # NVIDIA DGX Spark (Linux aarch64, GB10 sm_121a, CUDA 13.0)
-curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.4.8/warpgrid-v0.4.8-linux-aarch64-dgx-spark-cuda13.tar.gz | tar -xz
+curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.5.0/warpgrid-v0.5.0-linux-aarch64-dgx-spark-cuda13.tar.gz | tar -xz
 ```
 
-*(Checksums are included in `SHA256SUMS.txt` on the [release page](https://github.com/cglab-public/warpgrid/releases/tag/v0.4.8).)*
+*(Checksums are included in `SHA256SUMS.txt` on the [release page](https://github.com/cglab-public/warpgrid/releases/tag/v0.5.0).)*
 
-**Option B — Build from source** (auto-detects macOS/Metal or Linux/CUDA):
+**Option B — Build from source** (auto-detects macOS/Metal, Linux/CUDA, or Linux/ROCm):
 - **macOS (Apple Silicon M3/M4/M5):** Requires Xcode Command Line Tools (`clang++`, Metal framework; optional `xcrun metal` toolchain for precompiled `.metallib` embedding).
-- **Linux (NVIDIA Blackwell):** Requires CUDA Toolkit (12.8+ for `sm_121a`) and `g++` (C++20).
+- **Linux (NVIDIA CUDA):** Requires CUDA Toolkit (12.8+ for `sm_121a`; pass `ARCH=sm_89` or `ARCH=sm_86` for Ada/Ampere) and `g++` (C++20).
+- **Linux (AMD ROCm/HIP):** Requires ROCm 6.4+ / 7.x (`hipcc`, `rocminfo`, `hipBLAS`); `Makefile` auto-detects the GPU arch (`gfx950`, `gfx1151`, etc.) or pass `ROCM=1 ROCM_ARCH=gfx950`.
 
 ```bash
 make -j
@@ -196,6 +224,8 @@ Optional authentication: pass `--api-key <key>` or set `WARPGRID_API_KEY=<key>` 
 - ~~**DFlash 2 Block-Diffusion Speculative Drafting:**~~ Shipped on both Apple Metal and NVIDIA Blackwell CUDA.
 - ~~**Paged Radix Prefix Cache & Chunked Prefill Interleaving:**~~ Shipped (`src/prefix_cache.hpp`, block-size 64 paged FP8 global KV on CUDA & Metal, leader/follower concurrent prefix sharing, chunked prefill interleaving).
 - ~~**Multi-Node CUDA Tensor Parallelism (`TP > 1`) & Direct RoCE RDMA:**~~ Shipped (`src/tp_comm.hpp`, dynamic NCCL + TCP bootstrap + Direct `libibverbs` RoCE RDMA AllReduce).
+- ~~**Native AMD ROCm/HIP Backend:**~~ Shipped (`src/rocm/`, CDNA 4 `gfx950` FP8 MFMA + portable RDNA 3.5 `gfx1151`).
+- ~~**Small-Box 3-Tier Hybrid MoE & Persistent NVMe Prefix Cache:**~~ Shipped across CUDA & Apple Metal (`--hybrid`, `--low-mem`, `--ssd-cache`).
 - **Multi-Model Support:** Generalize beyond `Inkling-2-Mini` to additional NVFP4 / MoE / dense Transformer families.
 
 ---
