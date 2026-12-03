@@ -89,7 +89,7 @@ inline MetalMemoryPlan plan_metal_memory(const MetalMemoryPlanInput& in) {
 
     auto default_snaps = [&](int slots) -> int {
         if (plan.gpu_low_mem && slots == 1) return in.ssd_cache_enabled ? 1 : 0;
-        if (slots >= 4 && in.gpu_ws_gib >= 48.0) return std::max(slots, 12);
+        if (slots >= 4 && in.gpu_ws_gib >= 48.0) return std::min(16, std::max(slots, 12));
         return std::min(16, slots);
     };
 
@@ -124,6 +124,10 @@ inline MetalMemoryPlan plan_metal_memory(const MetalMemoryPlanInput& in) {
             plan.final_seq = std::max(2048, plan.final_seq / 2);
         }
         int snaps = default_snaps(plan.final_slots);
+        if (snaps > 0 && !in.ssd_cache_enabled &&
+            estimate_metal_kv_gib(in, plan.final_slots, plan.final_seq, snaps) > plan.avail_kv_gib) {
+            snaps = 0;
+        }
         if (plan.gpu_low_mem && plan.final_slots == 1 && snaps == 0 &&
             estimate_metal_kv_gib(in, plan.final_slots, plan.final_seq, 1) <= plan.avail_kv_gib) {
             snaps = 1;
