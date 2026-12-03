@@ -106,7 +106,14 @@ inline MetalMemoryPlan plan_metal_memory(const MetalMemoryPlanInput& in) {
         plan.num_cold_outer_layers = 0;
         plan.cold_pool_slots = 0;
         plan.wired_budget_gib = full_budget_gib;
-        plan.avail_kv_gib = std::max(0.5, full_budget_gib - full_weight_gib);
+        int min_snaps = in.ssd_cache_enabled ? 1 : 0;
+        double min_kv_gib = estimate_metal_kv_gib(in, 1, 2048, min_snaps);
+        plan.min_required_gib = full_weight_gib + min_kv_gib;
+        if (in.vram_budget_gb > 0.0 && plan.min_required_gib > in.vram_budget_gb) {
+            plan.budget_impossible = true;
+            return plan;
+        }
+        plan.avail_kv_gib = std::max(min_kv_gib, full_budget_gib - full_weight_gib);
 
         while (plan.final_slots > 1 &&
                estimate_metal_kv_gib(in, plan.final_slots, plan.final_seq, default_snaps(plan.final_slots)) > plan.avail_kv_gib) {
@@ -137,15 +144,15 @@ inline MetalMemoryPlan plan_metal_memory(const MetalMemoryPlanInput& in) {
     double per_expert_gib = (double)in.expert_bytes / kGiB;
     double per_outer_layer_gib = in.outer_moe_gib / (double)in.n_outer_layers;
 
+    int min_snaps = in.ssd_cache_enabled ? 1 : 0;
+    double min_kv_gib = estimate_metal_kv_gib(in, 1, 2048, min_snaps);
     int min_pool_slots = in.n_experts_per_layer;
     double min_pool_gib = (double)min_pool_slots * per_expert_gib;
-    if (resident_base_gib + min_pool_gib + 0.5 > hybrid_budget_gib) {
+    if (resident_base_gib + min_pool_gib + min_kv_gib > hybrid_budget_gib) {
         min_pool_slots = std::min(in.n_experts_per_layer, 64);
         min_pool_gib = (double)min_pool_slots * per_expert_gib;
     }
 
-    int min_snaps = in.ssd_cache_enabled ? 1 : 0;
-    double min_kv_gib = estimate_metal_kv_gib(in, 1, 2048, min_snaps);
     plan.min_required_gib = resident_base_gib + min_pool_gib + min_kv_gib;
     if (in.vram_budget_gb > 0.0 && plan.min_required_gib > in.vram_budget_gb) {
         plan.budget_impossible = true;

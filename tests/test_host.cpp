@@ -2824,6 +2824,20 @@ static void test_metal_smallbox_memory_planner_and_lru() {
     EXPECT_TRUE(!pimp.enable_cold_moe);
     EXPECT_TRUE(pimp.min_required_gib > 4.0);
 
+    auto m4_nohyb_imp = m4_nohyb;
+    m4_nohyb_imp.vram_budget_gb = 8.0;
+    auto pnohyb_imp = ink::plan_metal_memory(m4_nohyb_imp);
+    EXPECT_TRUE(pnohyb_imp.budget_impossible);
+    EXPECT_TRUE(pnohyb_imp.min_required_gib > 8.0);
+
+    auto m4_shrink_pool = m4_64k;
+    m4_shrink_pool.max_batch_tokens = 2048;
+    m4_shrink_pool.vram_budget_gb = 10.3;
+    auto pshrink = ink::plan_metal_memory(m4_shrink_pool);
+    EXPECT_TRUE(!pshrink.budget_impossible);
+    EXPECT_TRUE(pshrink.enable_cold_moe);
+    EXPECT_TRUE(pshrink.cold_pool_slots >= 64 && pshrink.cold_pool_slots < 128);
+
     ink::MetalColdExpertLru lru;
     lru.init(4);
     std::vector<int> slots;
