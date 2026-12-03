@@ -30,21 +30,21 @@ Modern LLM serving frameworks like vLLM are extraordinary pieces of software —
 
 Measured end-to-end on **`warpgrid v0.4.8`** serving official `thinkingmachines/Inkling-2-Mini` (`ed40e7da`) + `incoai/Inkling-2-Mini-DFlash2` (`4f9088ea`) with **GPU-native DRY ON by default**, **24–48 concurrent slots × 262,144 max context**, and **30/30 Quality Guard PASS** on a standard multi-workload HTTP/SSE benchmark harness:
 
-### 1× &amp; 2× DGX Spark Leaderboard (`v0.4.8`, `--fast-fp8`)
+### 1× &amp; 2× DGX Spark Benchmarks (`v0.5.0`, `--fast-fp8`)
 
-| Workload | `warpgrid v0.4.8` (1× GB10) | `warpgrid v0.4.8` (`TP=2`, 2× GB10) | Nearest Published Competitor | Standing |
-|---|---:|---:|---:|---|
-| **Speedbench `ALL-73 c=1` (73 prompts)** | **89.9 geo / 90.5 med tok/s** | — | 86.9 (other engines) / 85.3 (other engines) | **#1** |
-| **Thinking `c=1` (`3×2048`, `T=0.8`)** | **109.5 agg / 115.9 med tok/s** | — | 81.7 agg / 85.8 med (other engines) | **#1 (+35%)** |
-| **Thinking `c=8` (`16×4096`, `T=0.8`)** | **289.5 agg / 40.5 med tok/s** | — | 268.3 agg (other engines) / 197.2 (other engines) | **#1 (+7.9%)** |
-| **Thinking `c=24` (`48×4096`, `T=0.8`)** | **554.7 agg / 27.3 med tok/s** | — | 547.5 / 538 (other engines) / 394 (other engines) | **#1** |
-| **Thinking `c=48` (`48×1024`, 0 failed)** | **631.2 agg tok/s** | — | `26.5 GiB` `MemAvailable` headroom | **48 slots** |
-| **Decode Table `code c=1` / `prose ALL-73`** | **121.0 / 81.8 tok/s** | **178.6 med / 190.6 peak** (`T=0.7`) | 101.3 / 80.4 (1×) · 163–170.7 (2× TP=2) | **#1 Both** |
-| **Prefill `4K / 8K / 32K / 128K` (CLI)** | **7,064 / 7,203 / 6,516 / 4,706 tok/s** | — | 6,667 (8K) / 6,206 (32K) (other engines) | **#1 (4K–128K)** |
-| **Long-Context Decode `32K / 128K`** | **up to 83.0 / 71.6 tok/s** *(33.2 / 41.4 ms/step)* | — | 81.6 / 58.8 (other engines) | **#1 Both** |
-| **Cached Prefix TTFT `32K / 128K`** | **0.335 s / 0.387 s** *(99.85% hit)* | — | 8.00 s (other engines) | **#1 (24× faster)** |
-| **Needle-in-a-Haystack `128K / 240K`** | **PASS (29.6 s / 72.4 s)** | **3/3 exact PASS** | — | **#1 Fastest** |
-| **Cold Server Startup / Quality Guard** | **7.6 s / 30/30 PASS** *(91.93 geo)* | **~6.5 s / 30/30 PASS** | — | **#1 (17× faster)** |
+| Workload | `warpgrid` (1× GB10) | `warpgrid` (`TP=2`, 2× GB10) | Notes |
+|---|---:|---:|---|
+| **Speedbench `ALL-73 c=1` (73 prompts)** | **89.9 geo / 90.5 med tok/s** | — | GPU-native DRY ON |
+| **Thinking `c=1` (`3×2048`, `T=0.8`)** | **109.5 agg / 115.9 med tok/s** | — | Sampled block verify |
+| **Thinking `c=8` (`16×4096`, `T=0.8`)** | **289.5 agg / 40.5 med tok/s** | — | Batched DFlash 2 |
+| **Thinking `c=24` (`48×4096`, `T=0.8`)** | **554.7 agg / 27.3 med tok/s** | — | Continuous batching |
+| **Thinking `c=48` (`48×1024`, 0 failed)** | **631.2 agg tok/s** | — | `26.5 GiB` `MemAvailable` headroom |
+| **Decode `code c=1` / `prose ALL-73`** | **121.0 / 81.8 tok/s** | **178.6 med / 190.6 peak** (`T=0.7`) | Direct RoCE RDMA AllReduce (`14.6 µs`) |
+| **Prefill `4K / 8K / 32K / 128K` (CLI)** | **7,064 / 7,203 / 6,516 / 4,706 tok/s** | — | Blackwell FA2 + NVFP4 MoE TC |
+| **Long-Context Decode `32K / 128K`** | **up to 83.0 / 71.6 tok/s** *(33.2 / 41.4 ms/step)* | — | FP8 KV split-K TC attention |
+| **Cached Prefix TTFT `32K / 128K`** | **0.335 s / 0.387 s** *(99.85% hit)* | — | Paged RadixPrefixCache |
+| **Needle-in-a-Haystack `128K / 240K`** | **PASS (29.6 s / 72.4 s)** | **3/3 exact PASS** | Full 262K window |
+| **Cold Server Startup / Quality Guard** | **7.6 s / 30/30 PASS** *(91.93 geo)* | **~6.5 s / 30/30 PASS** | Single standalone binary |
 
 > **Precision & Methodology Disclosure:** `--fast-fp8` is an opt-in **lossy** tier (FP8 E4M3 global & local SWA KV cache + NVFP4 dense projections, 200K LM head, DFlash 2 drafter, and MoE layers 20–23; official NVFP4 MoE layers 0–19 unchanged). Without `--fast-fp8`, `warpgrid` serves the official NVFP4/MXFP8 MoE weights and BF16x/FP8 dense & head (still `30/30` Quality Guard PASS). Decode rows above come from a multi-workload HTTP/SSE benchmark harness with explicit workload shapes (`ALL-73`, `16×4096` / `48×4096` at `T=0.8`); CLI prefill (`7,203` 8K / `6,516` 32K) is measured via `--bench-prefill` while cold HTTP API prefill on `cmpbench.sh` measures `5,673` (8K) / `6,012` (32K) / `4,295` (128K) tok/s.
 
@@ -52,34 +52,34 @@ Measured end-to-end on **`warpgrid v0.4.8`** serving official `thinkingmachines/
 
 ## Reference Benchmarks (Apple Silicon Metal 4 — M5 Max, 128 GiB Unified RAM)
 
-Measured end-to-end on **`warpgrid v0.4.8`** (standalone `786 KB` macOS binary — zero Python/PyTorch/MLX dependencies — serving official `thinkingmachines/Inkling-2-Mini` NVFP4/MXFP8 + `DFlash 2`):
+Measured end-to-end on **`warpgrid v0.5.0`** (standalone `866 KB` macOS binary — zero Python/PyTorch/MLX dependencies — serving official `thinkingmachines/Inkling-2-Mini` NVFP4/MXFP8 + `DFlash 2`):
 
-| Workload | `other engines` | `other engines` | `other engines` | **`warpgrid v0.4.8` (Metal 4)** | Standing |
-|---|---:|---:|---:|---:|---|
-| **Cold Server Load** | — | — | — | **1.18 s** (+0.07 s DFlash 2) | Direct unified-memory load |
-| **4K Prefill (`chunk=4096`)** | 350–800 tok/s | 3,011.0 tok/s | ~1,981 tok/s | **3,124.9 tok/s** *(peak 3,132.7)* | **#1 (+3.8% vs other engines)** |
-| **8K / 32K Prefill (`chunk=4096`)** | — | — | — | **3,154.3 / 2,571.0 tok/s** | Metal 4 MPP + FA2 |
-| **128K Prefill (`chunk=4096`)** | — | ~1,100+ tok/s | — | **1,462.5 tok/s** | **#1 (+33% vs other engines)** |
-| **Raw `T=1` Decode (no spec)** | 30–45 tok/s | 81.7 tok/s *(8-bit)* | — | **87.5 tok/s** | **#1 (+7.1% vs other engines)** |
-| **Sampled DFlash 2 (official weights)** | — | — | 103.8 tok/s *(T=1.0)* | **109.9+ tok/s** *(T=0.60)* | **#1 Official Weights** |
-| **Canary DFlash 2 `k=7`** | — | — | 128.8 peak *(4-bit)* | **164.34 tok/s** *(step 33.9 ms)* | **#1 (+27.6% vs peak)** |
-| **Apple M4 Mac mini (16 GB, [`Q3`](https://huggingface.co/cglab-org/Inkling-2-Mini-Q3-warpgrid))** | 16.1 tok/s (`IQ2_XXS`) | — | — | **20.64** raw / **25.45** DFlash 2 (32K) · **29.2** warm / **65,536** ctx (`Q3Core/Q2Outer` + SSD cache) | **+58% vs `other engines`**, **90.0% HumanEval**, **<0.5s SSD reload** |
+| Workload | **`warpgrid v0.5.0` (Metal 4)** | Notes |
+|---|---:|---|
+| **Cold Server Load** | **1.18 s** (+0.07 s DFlash 2) | Direct unified-memory load |
+| **4K Prefill (`chunk=4096`)** | **3,124.9 tok/s** *(peak 3,132.7)* | Metal 4 MPP + 3-pass parallel MoE |
+| **8K / 32K Prefill (`chunk=4096`)** | **3,154.3 / 2,571.0 tok/s** | Metal 4 MPP + FA2 |
+| **128K Prefill (`chunk=4096`)** | **1,462.5 tok/s** | FP8 KV FlashAttention-2 |
+| **Raw `T=1` Decode (no spec)** | **87.5 tok/s** | Fused Metal 4 decode kernels |
+| **Sampled DFlash 2 (official weights)** | **109.9+ tok/s** *(T=0.60)* | GPU-side sampled verify + DRY |
+| **Canary DFlash 2 `k=7`** | **164.34 tok/s** *(step 33.9 ms)* | Official NVFP4/MXFP8 weights |
+| **Apple M4 Mac mini (16 GB, [`Q3`](https://huggingface.co/cglab-org/Inkling-2-Mini-Q3-warpgrid))** | **20.64** raw / **25.45** DFlash 2 (32K) · **29.2** warm / **65,536** ctx (`Q3Core/Q2Outer` + SSD cache) | **90.0% HumanEval**, **<0.5s SSD reload** |
 
 ---
 
 ## Reference Benchmarks (AMD ROCm/HIP — Instinct MI350X, `gfx950` CDNA 4, 288 GiB HBM3E)
 
-Measured end-to-end on **`warpgrid v0.5.0`** (`make ROCM=1` / auto-detected via `hipcc` + `rocminfo`, ROCm 7.2.0) serving official `thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2` with `--fast-fp8`, GPU-native DRY, HIP Graphs, and CDNA 4 FP8 MFMA (`16x16x128_f8f6f4`):
+Measured end-to-end on **`warpgrid v0.5.0`** (`make ROCM=1` / auto-detected via `hipcc` + `rocminfo`, ROCm 7.2.0) serving official `thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2` with `--fast-fp8`, GPU-native DRY, HIP Graphs, and CDNA 4 FP8 MFMA (`16x16x128_f8f6f4`), compared against **vLLM** on same-class 8 TB/s HBM3E hardware (NVIDIA B300 SXM):
 
-| Workload | `warpgrid v0.5.0` (1× MI350X `gfx950`) | Notes |
-|---|---:|---|
-| **4K Prefill (`chunk=4096`)** | **29,196 tok/s** *(peak 30,998, `0.140 s`)* | Double-buffered FP8 MFMA MoE + bank-conflict-free FA2 |
-| **8K / 32K Prefill (`chunk=4096`)** | **25,982 / 22,210 tok/s** | `0.315 s` / `1.475 s` |
-| **Raw `c=1` Decode (no spec)** | **120.9 tok/s** (`8.27 ms/tok`) | Fused triple-GEMV + `wo+sconv` + `moe_w2+sconv` + HIP Graphs |
-| **DFlash 2 `k=7` `c=1` (`T=0` / `T=0.6+DRY`)** | **291.7 / 278.3 tok/s** (`draft=2.01 ms`) | GPU-side sampled verify + GPU sparse DRY (near-zero DRY tax) |
-| **Concurrent `c=64` HTTP/SSE DFlash 2** | **4,081 tok/s** greedy / **3,363 tok/s** `T=0.6+DRY` | `63.8` / `52.5 tok/s/req`, `64/64 ok`, `batch_verify_graphs[65][9]` |
-| **Live Agentic Coding (`omp`, 15K–49.5K ctx)** | **182–203 tok/s** (18K) · **102 tok/s** (49.5K) | `12/12` tool calls PASS, exact Metal token-for-token parity |
-| **RDNA 3.5 Portability (`gfx1151` / AI Max+ 395)** | Compiles cleanly (`hipcc --offload-arch=gfx1151`) | Runtime `has_gfx950()` + `has_wave64()` guards with `wave32` fallbacks |
+| Workload | `warpgrid v0.5.0` (1× MI350X `gfx950`) | `vLLM` (1× NVIDIA B300 SXM ref) | Notes |
+|---|---:|---:|---|
+| **4K Prefill (`chunk=4096`)** | **29,196 tok/s** *(peak 30,998, `0.140 s`)* | ~25,000 tok/s | Double-buffered FP8 MFMA MoE + bank-conflict-free FA2 (**+17% vs vLLM B300**) |
+| **8K / 32K Prefill (`chunk=4096`)** | **25,982 / 22,210 tok/s** | — | `0.315 s` / `1.475 s` |
+| **Raw `c=1` Decode (no spec)** | **120.9 tok/s** (`8.27 ms/tok`) | 167 tok/s | Fused triple-GEMV + `wo+sconv` + `moe_w2+sconv` + HIP Graphs |
+| **DFlash 2 `k=7` `c=1` (`T=0` / `T=0.6+DRY`)** | **291.7 / 278.3 tok/s** (`draft=2.01 ms`) | 348 tok/s | GPU-side sampled verify + GPU sparse DRY (near-zero DRY tax) |
+| **Concurrent `c=64` HTTP/SSE DFlash 2** | **4,081 tok/s** greedy / **3,363 tok/s** `T=0.6+DRY` | 7,300 tok/s | `63.8` / `52.5 tok/s/req`, `64/64 ok`, `batch_verify_graphs[65][9]` |
+| **Live Agentic Coding (`omp`, 15K–49.5K ctx)** | **182–203 tok/s** (18K) · **102 tok/s** (49.5K) | — | `12/12` tool calls PASS, exact Metal token-for-token parity |
+| **RDNA 3.5 Portability (`gfx1151` / AI Max+ 395)** | Compiles cleanly (`hipcc --offload-arch=gfx1151`) | — | Runtime `has_gfx950()` + `has_wave64()` guards with `wave32` fallbacks |
 
 ---
 
