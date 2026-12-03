@@ -86,7 +86,7 @@ Measured end-to-end on **`warpgrid`** (`make ROCM=1` / auto-detected via `hipcc`
 | **4K Prefill (`chunk=4096`)** | 29,196 tok/s | **29,196 tok/s** *(peak 30,998, `0.140 s`)* | Double-buffered FP8 MFMA MoE + bank-conflict-free FA2 |
 | **8K / 32K Prefill (`chunk=4096`)** | 25,982 / 22,210 tok/s | **25,982 / 22,210 tok/s** | `0.315 s` / `1.475 s` |
 | **Raw `c=1` Decode (no spec)** | 120.9 tok/s (`8.27 ms/tok`) | **167.33 tok/s** (`5.98 ms/tok`) | `+38.4%` vs `v0.5.0`; 16-wave FP8-KV decode, LDS `attn_res`, fused global prep & MoE W13/W2 |
-| **DFlash 2 `k=7` `c=1`** | 291.7 tok/s (`draft=2.01 ms`) | **450.61 tok/s** *(423.9 HTTP, `draft=1.73 ms`)* | `+54.5%` vs `v0.5.0`; `BM=16` FP8 MFMA MoE + GPU-side sampled verify & sparse DRY |
+| **DFlash 2 `k=7` `c=1` (`T=0`)** | 291.7 tok/s (`draft=2.01 ms`) | **450.61 tok/s** *(423.9 HTTP, `draft=1.73 ms`)* | `+54.5%` vs `v0.5.0`; `BM=16` FP8 MFMA MoE + GPU-side sampled verify & sparse DRY |
 | **Concurrent `c=64` HTTP/SSE DFlash 2** | 4,081 greedy / 3,363 `T=0.6+DRY` | **5,291–5,376 tok/s** greedy / **4,622 tok/s** `T=0.6+DRY` | `+31.7%` greedy / `+37.4%` DRY vs `v0.5.0` (`64/64 ok`, `batch_verify_graphs[65][9]`, MFMA batched FA2, parallel MoE tiling) |
 | **Live Agentic Coding (`omp`, 15K–49.5K ctx)** | 182–203 (18K) · 102 (49.5K) | **182–203 tok/s** (18K) · **102 tok/s** (49.5K) | `12/12` tool calls PASS, exact Metal token-for-token parity |
 | **RDNA 3.5 Portability (`gfx1151` / AI Max+ 395)** | Compiles cleanly | Compiles cleanly (`hipcc --offload-arch=gfx1151`) | Runtime `has_gfx950()` + `has_wave64()` guards with `wave32` fallbacks |
