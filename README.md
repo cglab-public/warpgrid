@@ -52,18 +52,28 @@ Measured end-to-end on **`warpgrid v0.5.1`** (`pread`-staged GPU loader) serving
 
 ## Reference Benchmarks (Apple Silicon Metal 4 — M5 Max, 128 GiB Unified RAM)
 
-Measured end-to-end on **`warpgrid v0.5.0`** (standalone `866 KB` macOS binary — zero Python/PyTorch/MLX dependencies — serving official `thinkingmachines/Inkling-2-Mini` NVFP4/MXFP8 + `DFlash 2`):
+Measured end-to-end on **`warpgrid v0.5.2`** (standalone macOS `arm64` binary — zero Python/PyTorch/MLX dependencies — serving official `thinkingmachines/Inkling-2-Mini` NVFP4/MXFP8 + `DFlash 2`):
 
-| Workload | **`warpgrid v0.5.0` (Metal 4)** | Notes |
+| Workload | **`warpgrid v0.5.2` (Metal 4)** | Notes |
 |---|---:|---|
 | **Cold Server Load** | **1.18 s** (+0.07 s DFlash 2) | Direct unified-memory load |
 | **4K Prefill (`chunk=4096`)** | **3,124.9 tok/s** *(peak 3,132.7)* | Metal 4 MPP + 3-pass parallel MoE |
 | **8K / 32K Prefill (`chunk=4096`)** | **3,154.3 / 2,571.0 tok/s** | Metal 4 MPP + FA2 |
 | **128K Prefill (`chunk=4096`)** | **1,462.5 tok/s** | FP8 KV FlashAttention-2 |
 | **Raw `T=1` Decode (no spec)** | **87.5 tok/s** | Fused Metal 4 decode kernels |
-| **Sampled DFlash 2 (official weights)** | **109.9+ tok/s** *(T=0.60)* | GPU-side sampled verify + DRY |
+| **Short Code (`51p`, DFlash 2 `k=7`)** | **96.0 tok/s** *(+8.3% vs v0.5.1)* | Metal 4 `matmul2d` FP8 GEMM (`32×64×64`) |
+| **Long-Context Verify (`10.3K / 41.2K`, `k=7`)** | **94.5** *(1.93×)* / **74.7** *(2.13×)* **tok/s** | Metal 4 `matmul2d` (`32×32×128`) verify attention |
+| **Batched `c=4` (`4×1.3K`, DFlash 2 `k=7`)** | **61.0 agg** *(FP8, 1.71×)* / **63.5 agg** *(`--kv-int4`)* **tok/s** | Batched `grid.z=n_seq` Metal 4 verify attention |
 | **Canary DFlash 2 `k=7`** | **164.34 tok/s** *(step 33.9 ms)* | Official NVFP4/MXFP8 weights |
-| **Apple M4 Mac mini (16 GB, [`Q3`](https://huggingface.co/cglab-org/Inkling-2-Mini-Q3-warpgrid))** | **20.64** raw / **25.45** DFlash 2 (32K) · **29.2** warm / **65,536** ctx (`Q3Core/Q2Outer` + SSD cache) | **90.0% HumanEval (50/164 subset)**, **<0.5s SSD reload** |
+| **Apple M4 Mac mini (16 GB, [`Q3`](https://huggingface.co/cglab-org/Inkling-2-Mini-Q3-warpgrid))** | **131,072 ctx** in **`1.56 GiB` KV** (`--kv-int4` + `--ssd-cache`) · **15.5 tok/s** @ 16K · **585 ms** 15K SSD restore | **90.0% HumanEval (50/164 subset)**, `Q3Core/Q2Outer` |
+
+> **Apple Silicon KV Precision & Dogfooding Guide (`v0.5.2`):**
+> - **Default FP8 KV (recommended on 64–128 GB+ Macs):** Best fidelity for deep 50K–128K+ multi-turn coding/tool-calling sessions while getting all `v0.5.2` Metal 4 verify attention & FP8 GEMM speedups.
+> - **Opt-in `--kv-int4` (SealKV-style 16-token Block-Mean Subtraction paged global KV, `1.88×` smaller):**
+>   - **Recommended on 16–32 GB Macs:** Unlocks **131,072 (128K) context in `1.56 GiB` KV** on a 16 GB M4 Mac mini (`2×` context for `+60 MiB` vs 64K FP8) with `simdgroup_matrix` (Metal 3.1) and `matmul2d` (Metal 4.0) FlashAttention prefill.
+>   - **Also useful on 64–128 GB Macs for ultra-long / high-concurrency serving:** Fits `4 × 131K` in `16.88 GiB` KV (or `4 × 262K` in `~26 GiB`) on M5 Max, with verbatim 33K Needle-in-a-Haystack recall. Note that `--kv-int4` is a **lossy 4-bit KV tier** — coherent through 59K+ tokens, though occasional minor tool-call syntax stutters can surface at 55K+ compared to FP8.
+> - **Always pair `--kv-int4` with `--ssd-cache` on 16 GB Macs (`--max-slots 1`):** `v0.5.2` persists `INT4+BMS` blocks directly to NVMe (distinct format flag & model fingerprint so FP8 and INT4+BMS entries coexist safely, `1.88×` smaller on disk). Rehydrating a 15K-token coding-agent prompt from NVMe takes **`585–850 ms`** on M4 Mac mini vs **`144 s`** cold prefill (**~246× faster**), and enables a boundary snapshot slot (`num_snapshots=1`) so tiny background title/summary calls from coding agents don't evict your active 15K–20K session prefix.
+> - **Coding-agent tip for `--max-slots 1`:** If your client issues parallel background requests (titles, summaries), route its lightweight/smol model role to a separate endpoint (or enable `--ssd-cache`) so they don't queue behind a long cold prefill.
 
 ---
 
@@ -113,7 +123,7 @@ Measured end-to-end on **`warpgrid v0.5.0`** (`make ROCM=1` / auto-detected via 
 - **Inline `rel_logits` Blackwell FP8-KV Split-K TC Decode/Verify Attention:** Computes relative-position logits inline inside `m16n8k32` FP8 Tensor Core GQA-3 attention for both local SWA (default FP8 KV) and global paged KV (zero-spill `M_TILES=1`, wave-aligned split-K, **225.4 GB/s** at 149K = 82.6% peak LPDDR5X).
 - **Exact Sampled Block Verification & 48-Slot Batched DFlash 2 (`CUDA` & `Metal 4`):** Sun et al. (ICLR 2025) Algorithm 1 on GPU with keyed-noise coupling, 65K hot-vocab MXFP8/NVFP4 batch DFlash 2 LM head, GQA-4 shared-KV TC draft attention, dynamic paged KV pool budgeting (`--kv-budget-gb`, 48 slots in 121 GiB), and opt-in `--fast-fp8` (`--head-nvfp4 --dense-nvfp4 --moe-nvfp4 --draft-nvfp4`).
 - **GPU-Native Lazy DRY Loop Prevention & `min_p` Sampling (`<5 µs`):** Canonical `O(N)` reverse Z-algorithm DRY sampler with 7 code-safe sequence breakers (`\n`, `:`, `"`, `*`, `{`, `}`, `;`), exponent overflow clamp, zero-cost lazy gate (**0.0% overhead** on normal turns), and `<5 µs` sparse GPU logit application across CUDA & Metal, plus `min_p` and OpenAI `context_length_exceeded` 400 error JSON.
-- **Apple Silicon Metal 4 MPP & 3-Pass Parallel MoE (`src/metal/`):** 3-pass 32-TG parallel MoE token grouping, fused Q-prep + transpose, `128×64` Metal 4 MPP tiling, sliding-window `bfloat4` SConv, software-pipelined MXFP8 MoE prefill, and runtime Metal 3.1 fallback — **#1 across every Apple M5 Max metric** (`3,125` 4K prefill, `1,463` 128K prefill, `87.5` raw decode, `164.3` canary).
+- **Apple Silicon Metal 4 MPP, Batched Verify Attention & Opt-In `--kv-int4` (`src/metal/`, `v0.5.2`):** 3-pass 32-TG parallel MoE token grouping, fused Q-prep + transpose, `128×64` Metal 4 MPP prefill tiling, batched `grid.z=n_seq` Metal 4 `matmul2d` (`32×32×128`) verify attention (`1.93×` @ 10.3K, `2.13×` @ 41.2K, `1.71×` `c=4`), Metal 4 `matmul2d` (`32×64×64`) FP8 dense GEMM, opt-in SealKV-style `--kv-int4` (16-token BMS paged global KV, `1.88×` smaller, with Metal 4 `matmul2d` + Metal 3.1 `simdgroup_matrix` FlashAttention prefill & native `--ssd-cache` persistence), and runtime Metal 3.1 fallback.
 - **Compact `Q3_G64` / `Q2_G64` Native MoE Quantizer (`scripts/quantize_q2.py`):** Activation-`imatrix` Lloyd-Max bit-split 3-bit/2-bit MoE weights delivering **90.0% HumanEval Pass@1 (50/164 subset)** and **25.45 tok/s** coding on a **16 GB Apple M4 Mac mini**.
 - **Paged Radix Prefix Cache & Native Multimodal Vision:** Block-size 64 paged FP8 global KV with tail-backoff checkpoints (`99.85%` 32K cached hit, `0.335s` TTFT), 63-bit image-hashed prefix caching, and zero-dependency 23-layer ViT (`Inkling2VisionModel`, CUDA `TP=1/TP=2` & Metal).
 
@@ -123,17 +133,17 @@ Measured end-to-end on **`warpgrid v0.5.0`** (`make ROCM=1` / auto-detected via 
 
 ### 1. Install (Prebuilt Binary or Build from Source)
 
-**Option A — Download a prebuilt binary** from [GitHub Releases (`v0.5.1`)](https://github.com/cglab-public/warpgrid/releases/tag/v0.5.1):
+**Option A — Download a prebuilt binary** from [GitHub Releases (`v0.5.2`)](https://github.com/cglab-public/warpgrid/releases/tag/v0.5.2):
 
 ```bash
 # macOS Apple Silicon (arm64, macOS 15+, Metal)
-curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.5.1/warpgrid-v0.5.1-macos-arm64.tar.gz | tar -xz
+curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.5.2/warpgrid-v0.5.2-macos-arm64.tar.gz | tar -xz
 
 # NVIDIA DGX Spark (Linux aarch64, GB10 sm_121a, CUDA 13.0)
-curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.5.1/warpgrid-v0.5.1-linux-aarch64-dgx-spark-cuda13.tar.gz | tar -xz
+curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.5.2/warpgrid-v0.5.2-linux-aarch64-dgx-spark-cuda13.tar.gz | tar -xz
 ```
 
-*(Checksums are included in `SHA256SUMS.txt` on the [release page](https://github.com/cglab-public/warpgrid/releases/tag/v0.5.1).)*
+*(Checksums are included in `SHA256SUMS.txt` on the [release page](https://github.com/cglab-public/warpgrid/releases/tag/v0.5.2).)*
 
 **Option B — Build from source** (auto-detects macOS/Metal, Linux/CUDA, or Linux/ROCm):
 - **macOS (Apple Silicon M3/M4/M5):** Requires Xcode Command Line Tools (`clang++`, Metal framework; optional `xcrun metal` toolchain for precompiled `.metallib` embedding).
@@ -172,18 +182,24 @@ NCCL_SOCKET_IFNAME=enp1s0f0np0 NCCL_IB_HCA=rocep1s0f0 NCCL_IB_GID_INDEX=3 \
   ./warpgrid --model ./Inkling-2-Mini --dflash2 ./Inkling-2-Mini-DFlash2 --draft-k 7 \
   --tp-size 2 --tp-rank 0 --tp-master 192.168.100.59:29500 --port 8888 --max-chunk 4096
 
-# 16 GB Apple Silicon Macs (e.g., M4 Mac mini): pull the pre-quantized Q3 hybrid checkpoint (90% HumanEval, 50/164 subset)
+# 16 GB Apple Silicon Macs (e.g., M4 Mac mini): 128K context in 1.56 GiB RAM with Q3 + --kv-int4 + --ssd-cache
 hf download cglab-org/Inkling-2-Mini-Q3-warpgrid --local-dir ./Inkling-2-Mini-Q3
 hf download incoai/Inkling-2-Mini-DFlash2 --local-dir ./Inkling-2-Mini-DFlash2
 ./warpgrid \
   --model ./Inkling-2-Mini-Q3 \
   --dflash2 ./Inkling-2-Mini-DFlash2 \
-  --draft-k 6 \
+  --draft-k 7 \
   --max-slots 1 \
-  --max-chunk 256 \
-  --max-seq-len 16384 \
+  --max-chunk 512 \
+  --max-seq-len 131072 \
+  --kv-int4 \
+  --low-mem \
+  --no-hybrid \
+  --no-vision \
+  --ssd-cache ~/.cache/warpgrid-ssd \
+  --ssd-cache-gb 12 \
   --port 8888
-# (Tip: on 16 GB Macs, `sudo sysctl -w iogpu.wired_limit_mb=14336` unlocks `--max-seq-len 32768` at 0.71 GiB KV / 23.1 tok/s!)
+# (Tip: on 16 GB Macs, `sudo sysctl -w iogpu.wired_limit_mb=14336` gives 14 GiB GPU working set — 128K ctx fits in 1.56 GiB KV with ~585 ms 15K NVMe prefix rehydration!)
 
 # Or quantize your own Q3/Q2 checkpoint from official weights:
 uv run --with numpy python3 scripts/quantize_q2.py \
@@ -214,7 +230,10 @@ Optional authentication: pass `--api-key <key>` or set `WARPGRID_API_KEY=<key>` 
 | `--api-key <key>` | *(off)* | Optional auth key (also read from `WARPGRID_API_KEY`); requires `Authorization: Bearer <key>` or `X-API-Key: <key>` |
 | `--max-slots <int>` | `8` | Max concurrent continuous-batching slots (`1..8`) |
 | `--max-seq-len <int>` | `32768` | Max context length per slot (`139264` for ~136K/slot) |
-| `--max-chunk <int>` | `512` | Max prefill chunk size (`4096` recommended) |
+| `--max-chunk <int>` | `512` | Max prefill chunk size (`4096` recommended on M5 Max / CUDA; `512` on 16 GB Macs) |
+| `--kv-int4` | `false` | Opt-in SealKV-style `INT4 + BMS` (16-token Block-Mean Subtraction) paged global KV cache on Apple Metal (`1.88×` smaller KV, native `--ssd-cache` support) |
+| `--ssd-cache <dir>` | *(off)* | Persistent NVMe `RadixPrefixCache` directory (supports FP8 and `--kv-int4` on Metal, plus CUDA) |
+| `--ssd-cache-gb <float>` | `16` | Max disk quota in GiB for `--ssd-cache` |
 | `--dflash2 <dir>` | *(empty)* | Enable native DFlash 2 drafter (`incoai/Inkling-2-Mini-DFlash2`) |
 | `--draft-k <int>` | `0` | Max speculative draft tokens (`1..7`; `6` on Metal, `7` on CUDA) |
 | `--draft-vocab-file <path>` | *(empty)* | Optional pruned frequency-ranked draft vocab binary (DSpark & CUDA DFlash 2) |
