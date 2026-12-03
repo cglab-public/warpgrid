@@ -71,9 +71,9 @@ void launch_fused_ctrl_blend_rmsnorm(
     float* tmp_fp32 = nullptr,
     bool transposed_weights = false);
 
-void launch_ctrl_blend_rmsnorm_fp32_gf(
-    const float* gain_fp32,
-    const float* forget_fp32,
+void launch_ctrl_blend_rmsnorm_bf16_gf(
+    const __hip_bfloat16* gain_bf16,
+    const __hip_bfloat16* forget_bf16,
     const float* dest,
     const float* message,
     const __hip_bfloat16* norm_w,

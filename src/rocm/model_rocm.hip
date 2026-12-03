@@ -348,11 +348,11 @@ struct Inkling2Model::Impl {
         }
         linear_bf16(d_pair_buf, lw.ctrl_down[s], d_ctrl_h, T, rank, 2 * D);
         if (T >= 32) {
-            float* g_fp32 = reinterpret_cast<float*>(d_moe_gu);
-            float* f_fp32 = g_fp32 + (int64_t)T * D;
-            linear_bf16_to_fp32(d_ctrl_h, lw.ctrl_gain[s], g_fp32, T, D, rank);
-            linear_bf16_to_fp32(d_ctrl_h, lw.ctrl_forget[s], f_fp32, T, D, rank);
-            launch_ctrl_blend_rmsnorm_fp32_gf(g_fp32, f_fp32, dest, msg, norm_w, out, T, D, eps, stream);
+            __hip_bfloat16* g_bf16 = reinterpret_cast<__hip_bfloat16*>(d_moe_gu);
+            __hip_bfloat16* f_bf16 = g_bf16 + (int64_t)T * D;
+            linear_bf16(d_ctrl_h, lw.ctrl_gain[s], g_bf16, T, D, rank);
+            linear_bf16(d_ctrl_h, lw.ctrl_forget[s], f_bf16, T, D, rank);
+            launch_ctrl_blend_rmsnorm_bf16_gf(g_bf16, f_bf16, dest, msg, norm_w, out, T, D, eps, stream);
         } else {
             launch_fused_ctrl_blend_rmsnorm(
                 d_ctrl_h, lw.ctrl_gain[s], lw.ctrl_forget[s],
@@ -494,7 +494,7 @@ struct Inkling2Model::Impl {
         int max_tiles = TK / 64 + E;
 
         if (rocm_is_gfx950() && (D & 127) == 0 && (inter & 127) == 0 && d_moe_x_fp8 && d_moe_inv_idx) {
-            int mt = (!lw.is_mxfp8 && T >= 1024) ? 128 : ((!lw.is_mxfp8 && T <= 16) ? 16 : ((!lw.is_mxfp8 && T <= 768) ? 32 : 64));
+            int mt = (!lw.is_mxfp8 && T >= 1024) ? 128 : ((!lw.is_mxfp8 && T <= 16) ? 16 : ((!lw.is_mxfp8 && T <= 256) ? 32 : 64));
             int mt_max = std::min(TK, TK / mt + E);
             launch_moe_build_tiles_gpu(
                 d_topk_ids, d_topk_weights, d_moe_idx, d_moe_gammas,

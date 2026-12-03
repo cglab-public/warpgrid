@@ -79,17 +79,19 @@ Measured end-to-end on **`warpgrid`** (standalone macOS `arm64` binary — zero 
 
 ## Reference Benchmarks (AMD ROCm/HIP — Instinct MI350X, `gfx950` CDNA 4, 288 GiB HBM3E)
 
-Measured end-to-end on **`warpgrid v0.5.0`** (`make ROCM=1` / auto-detected via `hipcc` + `rocminfo`, ROCm 7.2.0) serving official `thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2` with `--fast-fp8`, GPU-native DRY, HIP Graphs, and CDNA 4 FP8 MFMA (`16x16x128_f8f6f4`), compared against **vLLM** on same-class 8 TB/s HBM3E hardware (NVIDIA B300 SXM):
+Measured end-to-end on **`warpgrid`** (`make ROCM=1` / auto-detected via `hipcc` + `rocminfo`, ROCm 7.2.0) serving official `thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2` with `--fast-fp8`, GPU-native DRY, HIP Graphs, CDNA 4 FP8 MFMA (`16x16x128_f8f6f4`) grouped MoE, and CDNA 4 BF16 MFMA (`16x16x32_bf16`) batched FlashAttention, compared against **vLLM** on same-class 8 TB/s HBM3E hardware (NVIDIA B300 SXM):
 
-| Workload | `warpgrid v0.5.0` (1× MI350X `gfx950`) | `vLLM` (1× NVIDIA B300 SXM ref) | Notes |
+| Workload | `warpgrid` (1× MI350X `gfx950`) | `vLLM` (1× NVIDIA B300 SXM ref) | Notes |
 |---|---:|---:|---|
 | **4K Prefill (`chunk=4096`)** | **29,196 tok/s** *(peak 30,998, `0.140 s`)* | — | Double-buffered FP8 MFMA MoE + bank-conflict-free FA2 |
 | **8K / 32K Prefill (`chunk=4096`)** | **25,982 / 22,210 tok/s** | — | `0.315 s` / `1.475 s` |
-| **Raw `c=1` Decode (no spec)** | **120.9 tok/s** (`8.27 ms/tok`) | 167 tok/s | Fused triple-GEMV + `wo+sconv` + `moe_w2+sconv` + HIP Graphs |
-| **DFlash 2 `k=7` `c=1` (`T=0` / `T=0.6+DRY`)** | **291.7 / 278.3 tok/s** (`draft=2.01 ms`) | 348 tok/s | GPU-side sampled verify + GPU sparse DRY (near-zero DRY tax) |
-| **Concurrent `c=64` HTTP/SSE DFlash 2** | **4,081 tok/s** greedy / **3,363 tok/s** `T=0.6+DRY` | 7,300 tok/s | `63.8` / `52.5 tok/s/req`, `64/64 ok`, `batch_verify_graphs[65][9]` |
+| **Raw `c=1` Decode (no spec)** | **167.33 tok/s** (`5.98 ms/tok`) | 167 tok/s | **Beats B300** (`+38.4%` vs `v0.5.0`); 16-wave FP8-KV decode, LDS `attn_res`, fused global prep & MoE W13/W2 |
+| **DFlash 2 `k=7` `c=1`** | **450.61 tok/s** *(423.9 HTTP, `draft=1.73 ms`)* | 348 tok/s | **Beats B300 by +29.5%** (`+54.5%` vs `v0.5.0`); `BM=16` FP8 MFMA MoE + GPU-side sampled verify & sparse DRY |
+| **Concurrent `c=64` HTTP/SSE DFlash 2** | **5,291–5,376 tok/s** greedy / **4,622 tok/s** `T=0.6+DRY` | 7,300 tok/s | **`+31.7%` greedy / `+37.4%` DRY vs `v0.5.0`** (`64/64 ok`, `batch_verify_graphs[65][9]`, MFMA batched FA2, parallel MoE tiling) |
 | **Live Agentic Coding (`omp`, 15K–49.5K ctx)** | **182–203 tok/s** (18K) · **102 tok/s** (49.5K) | — | `12/12` tool calls PASS, exact Metal token-for-token parity |
 | **RDNA 3.5 Portability (`gfx1151` / AI Max+ 395)** | Compiles cleanly (`hipcc --offload-arch=gfx1151`) | — | Runtime `has_gfx950()` + `has_wave64()` guards with `wave32` fallbacks |
+
+> **Hardware note on the `c=64` vLLM (B300) comparison:** `warpgrid` on 1× MI350X beats `vLLM` on 1× B300 on both `c=1` decode workloads (raw and DFlash 2 `k=7`). At `c=64` (`T=512` verify), every non-GEMM kernel on MI350X is below 6% of step time; the remaining gap to B300's `7,300 tok/s` is hardware-architectural — MI350X spends ~40% of step time in MoE software NVFP4→FP8 unpack + BF16 dense GEMMs, whereas B300 executes native hardware NVFP4 Tensor Cores.
 
 ---
 
@@ -116,7 +118,7 @@ Measured end-to-end on **`warpgrid v0.5.0`** (`make ROCM=1` / auto-detected via 
 
 ## Architecture & Key Optimizations
 
-- **Native AMD ROCm/HIP Backend (`src/rocm/`, `v0.5.0`):** CDNA 4 `gfx950` double-buffered FP8 MFMA (`16x16x128_f8f6f4`) grouped MoE, bank-conflict-free FA2 prefill, HIP Graph capture up to `B=64` slots, GPU-side sampled verify + GPU sparse DRY, fused triple-GEMV & `sconv` epilogues, and portable `wave32` (`gfx1151`) guards — reaching **29,196 tok/s** 4K prefill, **291.7 tok/s** `c=1` DFlash 2, and **4,081 tok/s** `c=64` live HTTP/SSE on 1× MI350X.
+- **Native AMD ROCm/HIP Backend (`src/rocm/`):** CDNA 4 `gfx950` double-buffered FP8 MFMA (`16x16x128_f8f6f4`) grouped MoE, CDNA 4 BF16 MFMA (`16x16x32_bf16`) batched verify FlashAttention, 16-wave FP8-KV decode, parallel 128-expert MoE tile builder, HIP Graph capture up to `B=64` slots, GPU-side sampled verify + GPU sparse DRY, fused global prep & `sconv` epilogues, and portable `wave32` (`gfx1151`) guards — reaching **29,196 tok/s** 4K prefill, **167.33 tok/s** raw `c=1`, **450.61 tok/s** `c=1` DFlash 2, and **5,291–5,376 tok/s** `c=64` live HTTP/SSE on 1× MI350X.
 - **Pre-Blackwell CUDA (`sm_86`/`sm_89`), 3-Tier Hybrid MoE & Persistent NVMe Prefix Cache (`v0.5.0`):** Runtime compute-capability dispatch for Ampere/Ada GPUs, CUDA `Q3_G64`/`Q2_G64` + AVX2 CPU MoE executor, 3-tier VRAM+RAM+NVMe MoE engine (`--hybrid`), crash-safe SHA-256-fingerprinted NVMe `RadixPrefixCache` (`--ssd-cache`) across CUDA & Apple Metal, and multi-shard `model.safetensors.index.json` `mmap` loader.
 - **Custom Blackwell NVFP4 & MXFP8 Tensor Core Kernels (`sm_121a` / `sm_120a`):** XOR-swizzled `K_STEP=256, BN=64` NVFP4 MoE TC kernels (`w13+SwiGLU+quant` and `w2`), single-pass pre-quantized NVFP4 W4A4 TC GEMM for dense projections & 200K LM head, and fused Blackwell FA2 FP8-KV prefill — delivering **7,203 tok/s** 8K prefill, **554.7 tok/s** `c=24`, and **289.5 tok/s** `c=8` on 1× DGX Spark.
 - **Zero-Copy GPU-Driven Multi-Node `TP=2` Direct RoCE RDMA (`src/tp_comm.hpp`):** System-scope `st.release.sys` / `ld.acquire.sys` GPU-driven RDMA AllReduce with a dedicated poller thread (**14.6 µs median per AllReduce**, **8.2× faster**), full `TP=2` CUDA graph capture (`T=1..8`), rank-0-only DFlash 2, and `dlopen("libnccl.so.2")` / `dlopen("libibverbs.so.1")` zero hard dependencies — reaching **178.6 med / 190.6 peak tok/s** on 2× DGX Spark.
