@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
 #include "model_metal.hpp"
+#include "metal_smallbox.hpp"
 #include "../prefix_cache.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
 #include "kernels_metallib_embed.hpp"
@@ -201,6 +203,9 @@ struct MetalLayerWeights {
 
     id<MTLBuffer> gate_weight = nil;
     id<MTLBuffer> gate_bias = nil;
+
+    bool is_cold_moe = false;
+    std::string moe_prefix;
 
     id<MTLBuffer> w13_weight = nil;
     id<MTLBuffer> w13_hi = nil;
@@ -601,6 +606,33 @@ struct Inkling2Model::Impl {
     uint32_t gpu_max_tg = 256;
     bool gpu_is_apple9 = false;
     bool gpu_low_mem = false;
+    const SafetensorsFile* st_ptr = nullptr;
+    MetalColdExpertLru cold_lru;
+    int cold_pool_slots = 0;
+    int cold_quant_kind = 0;
+    size_t pe_w13_weight = 0;
+    size_t pe_w13_hi = 0;
+    size_t pe_w13_scale = 0;
+    size_t pe_w13_min = 0;
+    size_t pe_w13_amax = 0;
+    size_t pe_w2_weight = 0;
+    size_t pe_w2_hi = 0;
+    size_t pe_w2_scale = 0;
+    size_t pe_w2_min = 0;
+    size_t pe_w2_amax = 0;
+    id<MTLBuffer> cold_w13_weight = nil;
+    id<MTLBuffer> cold_w13_hi = nil;
+    id<MTLBuffer> cold_w13_scale = nil;
+    id<MTLBuffer> cold_w13_min = nil;
+    id<MTLBuffer> cold_w13_amax = nil;
+    id<MTLBuffer> cold_w2_weight = nil;
+    id<MTLBuffer> cold_w2_hi = nil;
+    id<MTLBuffer> cold_w2_scale = nil;
+    id<MTLBuffer> cold_w2_min = nil;
+    id<MTLBuffer> cold_w2_amax = nil;
+    id<MTLBuffer> b_cold_topk_ids = nil;
+    id<MTLBuffer> b_cold_offsets = nil;
+    id<MTLBuffer> b_cold_sorted_tk = nil;
     double prof_attn_res_ctrl_ms = 0.0;
     double prof_dense_proj_ms = 0.0;
     double prof_attn_sconv_ms = 0.0;
@@ -656,6 +688,362 @@ struct Inkling2Model::Impl {
         if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
             throw std::runtime_error(std::string("Metal command buffer failed: ") +
                                      (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
+        }
+    }
+
+    void load_cold_expert_into_slot(const MetalLayerWeights& lw, int expert_id, int slot_id) const {
+        auto read_exp = [&](const std::string& suffix, id<MTLBuffer> dst_buf, size_t pe_bytes) {
+            if (!dst_buf || pe_bytes == 0) return;
+            uint8_t* dst = static_cast<uint8_t*>(dst_buf.contents) + static_cast<size_t>(slot_id) * pe_bytes;
+            st_ptr->pread_slice(lw.moe_prefix + suffix, static_cast<size_t>(expert_id) * pe_bytes, dst, pe_bytes);
+        };
+        if (lw.is_q3) {
+            read_exp("w13_q3_lo", cold_w13_weight, pe_w13_weight);
+            read_exp("w13_q3_hi", cold_w13_hi, pe_w13_hi);
+            read_exp("w13_q3_scale", cold_w13_scale, pe_w13_scale);
+            read_exp("w13_q3_min", cold_w13_min, pe_w13_min);
+            read_exp("w2_q3_lo", cold_w2_weight, pe_w2_weight);
+            read_exp("w2_q3_hi", cold_w2_hi, pe_w2_hi);
+            read_exp("w2_q3_scale", cold_w2_scale, pe_w2_scale);
+            read_exp("w2_q3_min", cold_w2_min, pe_w2_min);
+        } else if (lw.is_q2) {
+            read_exp("w13_q2_weight", cold_w13_weight, pe_w13_weight);
+            read_exp("w13_q2_scale", cold_w13_scale, pe_w13_scale);
+            read_exp("w13_q2_min", cold_w13_min, pe_w13_min);
+            read_exp("w2_q2_weight", cold_w2_weight, pe_w2_weight);
+            read_exp("w2_q2_scale", cold_w2_scale, pe_w2_scale);
+            read_exp("w2_q2_min", cold_w2_min, pe_w2_min);
+        } else if (lw.is_mxfp8) {
+            read_exp("w13_weight", cold_w13_weight, pe_w13_weight);
+            read_exp("w13_weight_scale", cold_w13_scale, pe_w13_scale);
+            read_exp("w2_weight", cold_w2_weight, pe_w2_weight);
+            read_exp("w2_weight_scale", cold_w2_scale, pe_w2_scale);
+        } else {
+            read_exp("w13_weight", cold_w13_weight, pe_w13_weight);
+            read_exp("w13_weight_scale", cold_w13_scale, pe_w13_scale);
+            read_exp("w13_weight_amax", cold_w13_amax, pe_w13_amax);
+            read_exp("w2_weight", cold_w2_weight, pe_w2_weight);
+            read_exp("w2_weight_scale", cold_w2_scale, pe_w2_scale);
+            read_exp("w2_weight_amax", cold_w2_amax, pe_w2_amax);
+        }
+    }
+
+    template <typename SyncFn>
+    void dispatch_cold_moe(id<MTLCommandBuffer> __strong & cb, id<MTLComputeCommandEncoder> __strong & enc,
+                           bool concurrent_t1, int layer_idx, const MetalLayerWeights& lw,
+                           const InklingConfig& cfg, int T, uint32_t D, const MoeParams& mp,
+                           SyncFn& sync_b)
+    {
+        [enc endEncoding];
+        commit_and_wait(cb);
+
+        const int K = cfg.num_experts_per_tok;
+        const int E = cfg.n_routed_experts;
+        const int total_tk = T * K;
+        const int32_t* h_topk = static_cast<const int32_t*>(b_topk_ids.contents);
+
+        std::vector<int32_t> unique_experts;
+        unique_experts.reserve(static_cast<size_t>(std::min(total_tk, E)));
+        std::vector<uint8_t> seen(static_cast<size_t>(E), 0);
+        for (int tk = 0; tk < total_tk; ++tk) {
+            int32_t e = h_topk[tk];
+            if (e >= 0 && e < E && !seen[static_cast<size_t>(e)]) {
+                seen[static_cast<size_t>(e)] = 1;
+                unique_experts.push_back(e);
+            }
+        }
+
+        const int wave_cap = std::max(1, cold_pool_slots);
+        std::vector<int> wave_slots;
+        std::vector<std::pair<int, int>> misses;
+        std::vector<int> exp_to_slot(static_cast<size_t>(E), -1);
+
+        auto reopen_encoder = [&]() {
+            cb = [queue commandBuffer];
+            enc = concurrent_t1
+                ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                : [cb computeCommandEncoder];
+        };
+
+        for (size_t w_off = 0; w_off < unique_experts.size(); w_off += static_cast<size_t>(wave_cap)) {
+            int w_cnt = static_cast<int>(std::min<size_t>(static_cast<size_t>(wave_cap), unique_experts.size() - w_off));
+            cold_lru.prepare_batch(layer_idx, unique_experts.data() + w_off, w_cnt, wave_slots, misses);
+
+            if (misses.size() == 1) {
+                load_cold_expert_into_slot(lw, misses[0].first, misses[0].second);
+            } else if (misses.size() > 1) {
+                const auto* miss_ptr = misses.data();
+                dispatch_apply(misses.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
+                    load_cold_expert_into_slot(lw, miss_ptr[idx].first, miss_ptr[idx].second);
+                });
+            }
+
+            std::fill(exp_to_slot.begin(), exp_to_slot.end(), -1);
+            int max_slot = 0;
+            for (int i = 0; i < w_cnt; ++i) {
+                int s = wave_slots[static_cast<size_t>(i)];
+                exp_to_slot[static_cast<size_t>(unique_experts[w_off + static_cast<size_t>(i)])] = s;
+                if (s > max_slot) max_slot = s;
+            }
+
+            reopen_encoder();
+            if (T == 1) {
+                int32_t* dst_topk = static_cast<int32_t*>(b_cold_topk_ids.contents);
+                for (int tk = 0; tk < total_tk; ++tk) {
+                    dst_topk[tk] = exp_to_slot[static_cast<size_t>(h_topk[tk])];
+                }
+                if (lw.is_q3) {
+                    [enc setComputePipelineState:pso_moe_q3_w13];
+                    [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+                    [enc setBuffer:b_cold_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:b_topk_weights offset:0 atIndex:2];
+                    [enc setBuffer:cold_w13_weight offset:0 atIndex:3];
+                    [enc setBuffer:cold_w13_hi offset:0 atIndex:4];
+                    [enc setBuffer:cold_w13_scale offset:0 atIndex:5];
+                    [enc setBuffer:cold_w13_min offset:0 atIndex:6];
+                    [enc setBuffer:b_moe_act offset:0 atIndex:7];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, mp.T * mp.K, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    sync_b();
+
+                    [enc setComputePipelineState:pso_moe_q3_w2];
+                    [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                    [enc setBuffer:b_cold_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:cold_w2_weight offset:0 atIndex:2];
+                    [enc setBuffer:cold_w2_hi offset:0 atIndex:3];
+                    [enc setBuffer:cold_w2_scale offset:0 atIndex:4];
+                    [enc setBuffer:cold_w2_min offset:0 atIndex:5];
+                    [enc setBuffer:b_mlp_raw offset:0 atIndex:6];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, mp.T, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    sync_b();
+                } else if (lw.is_q2) {
+                    [enc setComputePipelineState:pso_moe_q2_w13];
+                    [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+                    [enc setBuffer:b_cold_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:b_topk_weights offset:0 atIndex:2];
+                    [enc setBuffer:cold_w13_weight offset:0 atIndex:3];
+                    [enc setBuffer:cold_w13_scale offset:0 atIndex:4];
+                    [enc setBuffer:cold_w13_min offset:0 atIndex:5];
+                    [enc setBuffer:b_moe_act offset:0 atIndex:6];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, mp.T * mp.K, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    sync_b();
+
+                    [enc setComputePipelineState:pso_moe_q2_w2];
+                    [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                    [enc setBuffer:b_cold_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:cold_w2_weight offset:0 atIndex:2];
+                    [enc setBuffer:cold_w2_scale offset:0 atIndex:3];
+                    [enc setBuffer:cold_w2_min offset:0 atIndex:4];
+                    [enc setBuffer:b_mlp_raw offset:0 atIndex:5];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, mp.T, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    sync_b();
+                } else if (lw.is_mxfp8) {
+                    [enc setComputePipelineState:pso_moe_mxfp8_w13];
+                    [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+                    [enc setBuffer:b_cold_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:b_topk_weights offset:0 atIndex:2];
+                    [enc setBuffer:cold_w13_weight offset:0 atIndex:3];
+                    [enc setBuffer:cold_w13_scale offset:0 atIndex:4];
+                    [enc setBuffer:b_moe_act offset:0 atIndex:5];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, mp.T * mp.K, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    sync_b();
+
+                    [enc setComputePipelineState:pso_moe_mxfp8_w2];
+                    [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                    [enc setBuffer:b_cold_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:cold_w2_weight offset:0 atIndex:2];
+                    [enc setBuffer:cold_w2_scale offset:0 atIndex:3];
+                    [enc setBuffer:b_mlp_raw offset:0 atIndex:4];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, mp.T, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    sync_b();
+                } else {
+                    [enc setComputePipelineState:pso_moe_nvfp4_w13];
+                    [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+                    [enc setBuffer:b_cold_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:b_topk_weights offset:0 atIndex:2];
+                    [enc setBuffer:cold_w13_weight offset:0 atIndex:3];
+                    [enc setBuffer:cold_w13_scale offset:0 atIndex:4];
+                    [enc setBuffer:cold_w13_amax offset:0 atIndex:5];
+                    [enc setBuffer:lw.w13_denom offset:0 atIndex:6];
+                    [enc setBuffer:b_moe_act offset:0 atIndex:7];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, mp.T * mp.K, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    sync_b();
+
+                    [enc setComputePipelineState:pso_moe_nvfp4_w2];
+                    [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                    [enc setBuffer:b_cold_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:cold_w2_weight offset:0 atIndex:2];
+                    [enc setBuffer:cold_w2_scale offset:0 atIndex:3];
+                    [enc setBuffer:cold_w2_amax offset:0 atIndex:4];
+                    [enc setBuffer:lw.w2_denom offset:0 atIndex:5];
+                    [enc setBuffer:b_mlp_raw offset:0 atIndex:6];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, mp.T, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    sync_b();
+                }
+                break;
+            }
+
+            const uint32_t n_slots_grid = static_cast<uint32_t>(max_slot + 1);
+            uint32_t* h_offs = static_cast<uint32_t*>(b_cold_offsets.contents);
+            uint32_t* h_sorted = static_cast<uint32_t*>(b_cold_sorted_tk.contents);
+            std::vector<uint32_t> counts(n_slots_grid, 0u);
+            for (int tk = 0; tk < total_tk; ++tk) {
+                int s = exp_to_slot[static_cast<size_t>(h_topk[tk])];
+                if (s >= 0) counts[static_cast<size_t>(s)] += 1u;
+            }
+            uint32_t acc = 0u;
+            for (uint32_t s = 0u; s < n_slots_grid; ++s) {
+                h_offs[s] = acc;
+                acc += counts[s];
+                counts[s] = h_offs[s];
+            }
+            h_offs[n_slots_grid] = acc;
+            for (int tk = 0; tk < total_tk; ++tk) {
+                int s = exp_to_slot[static_cast<size_t>(h_topk[tk])];
+                if (s >= 0) {
+                    h_sorted[counts[static_cast<size_t>(s)]++] = static_cast<uint32_t>(tk);
+                }
+            }
+
+            if (lw.is_q3) {
+                [enc setComputePipelineState:pso_moe_q3_w13_dedup];
+                [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+                [enc setBuffer:b_topk_weights offset:0 atIndex:1];
+                [enc setBuffer:b_cold_offsets offset:0 atIndex:2];
+                [enc setBuffer:b_cold_sorted_tk offset:0 atIndex:3];
+                [enc setBuffer:cold_w13_weight offset:0 atIndex:4];
+                [enc setBuffer:cold_w13_hi offset:0 atIndex:5];
+                [enc setBuffer:cold_w13_scale offset:0 atIndex:6];
+                [enc setBuffer:cold_w13_min offset:0 atIndex:7];
+                [enc setBuffer:b_moe_act offset:0 atIndex:8];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, n_slots_grid, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:pso_moe_q3_w2_dedup];
+                [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                [enc setBuffer:b_cold_offsets offset:0 atIndex:1];
+                [enc setBuffer:b_cold_sorted_tk offset:0 atIndex:2];
+                [enc setBuffer:cold_w2_weight offset:0 atIndex:3];
+                [enc setBuffer:cold_w2_hi offset:0 atIndex:4];
+                [enc setBuffer:cold_w2_scale offset:0 atIndex:5];
+                [enc setBuffer:cold_w2_min offset:0 atIndex:6];
+                [enc setBuffer:b_moe_w2_out offset:0 atIndex:7];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, n_slots_grid, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (lw.is_q2) {
+                [enc setComputePipelineState:pso_moe_q2_w13_dedup];
+                [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+                [enc setBuffer:b_topk_weights offset:0 atIndex:1];
+                [enc setBuffer:b_cold_offsets offset:0 atIndex:2];
+                [enc setBuffer:b_cold_sorted_tk offset:0 atIndex:3];
+                [enc setBuffer:cold_w13_weight offset:0 atIndex:4];
+                [enc setBuffer:cold_w13_scale offset:0 atIndex:5];
+                [enc setBuffer:cold_w13_min offset:0 atIndex:6];
+                [enc setBuffer:b_moe_act offset:0 atIndex:7];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, n_slots_grid, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:pso_moe_q2_w2_dedup];
+                [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                [enc setBuffer:b_cold_offsets offset:0 atIndex:1];
+                [enc setBuffer:b_cold_sorted_tk offset:0 atIndex:2];
+                [enc setBuffer:cold_w2_weight offset:0 atIndex:3];
+                [enc setBuffer:cold_w2_scale offset:0 atIndex:4];
+                [enc setBuffer:cold_w2_min offset:0 atIndex:5];
+                [enc setBuffer:b_moe_w2_out offset:0 atIndex:6];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, n_slots_grid, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (lw.is_mxfp8) {
+                [enc setComputePipelineState:pso_moe_mxfp8_w13_dedup];
+                [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+                [enc setBuffer:b_topk_weights offset:0 atIndex:1];
+                [enc setBuffer:b_cold_offsets offset:0 atIndex:2];
+                [enc setBuffer:b_cold_sorted_tk offset:0 atIndex:3];
+                [enc setBuffer:cold_w13_weight offset:0 atIndex:4];
+                [enc setBuffer:cold_w13_scale offset:0 atIndex:5];
+                [enc setBuffer:b_moe_act offset:0 atIndex:6];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, n_slots_grid, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:pso_moe_mxfp8_w2_dedup];
+                [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                [enc setBuffer:b_cold_offsets offset:0 atIndex:1];
+                [enc setBuffer:b_cold_sorted_tk offset:0 atIndex:2];
+                [enc setBuffer:cold_w2_weight offset:0 atIndex:3];
+                [enc setBuffer:cold_w2_scale offset:0 atIndex:4];
+                [enc setBuffer:b_moe_w2_out offset:0 atIndex:5];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, n_slots_grid, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:pso_moe_nvfp4_w13_dedup];
+                [enc setBuffer:b_mlp_in offset:0 atIndex:0];
+                [enc setBuffer:b_topk_weights offset:0 atIndex:1];
+                [enc setBuffer:b_cold_offsets offset:0 atIndex:2];
+                [enc setBuffer:b_cold_sorted_tk offset:0 atIndex:3];
+                [enc setBuffer:cold_w13_weight offset:0 atIndex:4];
+                [enc setBuffer:cold_w13_scale offset:0 atIndex:5];
+                [enc setBuffer:cold_w13_amax offset:0 atIndex:6];
+                [enc setBuffer:lw.w13_denom offset:0 atIndex:7];
+                [enc setBuffer:b_moe_act offset:0 atIndex:8];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, n_slots_grid, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:pso_moe_nvfp4_w2_dedup];
+                [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                [enc setBuffer:b_cold_offsets offset:0 atIndex:1];
+                [enc setBuffer:b_cold_sorted_tk offset:0 atIndex:2];
+                [enc setBuffer:cold_w2_weight offset:0 atIndex:3];
+                [enc setBuffer:cold_w2_scale offset:0 atIndex:4];
+                [enc setBuffer:cold_w2_amax offset:0 atIndex:5];
+                [enc setBuffer:lw.w2_denom offset:0 atIndex:6];
+                [enc setBuffer:b_moe_w2_out offset:0 atIndex:7];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, n_slots_grid, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+
+            if (w_off + static_cast<size_t>(w_cnt) < unique_experts.size()) {
+                [enc endEncoding];
+                commit_and_wait(cb);
+            }
+        }
+
+        if (T >= 2) {
+            if ((D & 3u) == 0u) {
+                [enc setComputePipelineState:pso_moe_reduce_k_vec4];
+                [enc setBuffer:b_moe_w2_out offset:0 atIndex:0];
+                [enc setBuffer:b_mlp_raw offset:0 atIndex:1];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(D / 4u, mp.T, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+            } else {
+                [enc setComputePipelineState:pso_moe_reduce_k];
+                [enc setBuffer:b_moe_w2_out offset:0 atIndex:0];
+                [enc setBuffer:b_mlp_raw offset:0 atIndex:1];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(D, mp.T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
         }
     }
 
@@ -2042,7 +2430,10 @@ struct Inkling2Model::Impl {
             {
                 MoeParams mp{(uint32_t)T, D, (uint32_t)cfg.intermediate_size, (uint32_t)cfg.num_experts_per_tok,
                              cfg.mlp_gate_softcap, cfg.mlp_up_softcap};
-                if (lw.is_q3 && T >= 2) {
+                if (lw.is_cold_moe) {
+                    dispatch_cold_moe(cb, enc, concurrent_t1, i, lw, cfg, T, D, mp, sync_b);
+                    flush_stage(prof_moe_nvfp4_ms);
+                } else if (lw.is_q3 && T >= 2) {
                     MoeGroupParams gp{(uint32_t)(T * cfg.num_experts_per_tok), (uint32_t)cfg.n_routed_experts};
                     [enc setComputePipelineState:pso_moe_group];
                     [enc setBuffer:b_topk_ids offset:0 atIndex:0];
@@ -3880,21 +4271,89 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         auto t0 = std::chrono::steady_clock::now();
         max_seq_len = max_seq;
         max_slots = clamp_max_slots(n_slots);
+        if (low_mem && !max_slots_explicit && max_slots > 1) {
+            max_slots = 1;
+        }
+        if (low_mem && !max_chunk_explicit && max_chunk > 256) {
+            max_chunk = 256;
+        }
         max_batch_tokens = std::max(max_chunk, max_slots);
 
         cfg = InklingConfig::load(model_dir + "/config.json");
         st.open_dir(model_dir);
+        impl_->st_ptr = &st;
 
         impl_->device = MTLCreateSystemDefaultDevice();
         if (!impl_->device) throw std::runtime_error("No Apple Metal device available");
         impl_->gpu_ws_gib = (double)impl_->device.recommendedMaxWorkingSetSize / (1024.0 * 1024.0 * 1024.0);
         impl_->gpu_max_tg = (uint32_t)impl_->device.maxThreadsPerThreadgroup.width;
         impl_->gpu_is_apple9 = [impl_->device supportsFamily:MTLGPUFamilyApple9];
-        impl_->gpu_low_mem = (impl_->gpu_ws_gib <= 24.0);
+        impl_->gpu_low_mem = low_mem || (impl_->gpu_ws_gib <= 24.0);
         impl_->queue = [impl_->device newCommandQueue];
 
-        bool allow_low_mem_snap = false;
+        std::vector<int> layer_qkind(static_cast<size_t>(cfg.num_hidden_layers), 4);
+        std::vector<size_t> layer_moe_bytes(static_cast<size_t>(cfg.num_hidden_layers), 0);
+        std::vector<int> outer_layer_ids;
+        size_t outer_bytes_by_qk[9] = {};
+        size_t outer_moe_bytes = 0;
+        size_t core_moe_bytes = 0;
+        size_t vision_bytes = 0;
+        for (const auto& kv : st.tensors()) {
+            if (kv.first.rfind("model.visual.", 0) == 0) {
+                vision_bytes += kv.second.nbytes;
+            }
+        }
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            std::string ep = "model.llm.layers." + std::to_string(i) + ".mlp.experts.";
+            size_t b = 0;
+            int qk = 4;
+            if (st.has(ep + "w13_q3_lo")) {
+                qk = 3;
+                b = st.info(ep + "w13_q3_lo").nbytes + st.info(ep + "w13_q3_hi").nbytes +
+                    st.info(ep + "w13_q3_scale").nbytes + st.info(ep + "w13_q3_min").nbytes +
+                    st.info(ep + "w2_q3_lo").nbytes + st.info(ep + "w2_q3_hi").nbytes +
+                    st.info(ep + "w2_q3_scale").nbytes + st.info(ep + "w2_q3_min").nbytes;
+            } else if (st.has(ep + "w13_q2_weight")) {
+                qk = 2;
+                b = st.info(ep + "w13_q2_weight").nbytes + st.info(ep + "w13_q2_scale").nbytes +
+                    st.info(ep + "w13_q2_min").nbytes + st.info(ep + "w2_q2_weight").nbytes +
+                    st.info(ep + "w2_q2_scale").nbytes + st.info(ep + "w2_q2_min").nbytes;
+            } else {
+                bool is_mx = (st.info(ep + "w13_weight").dtype == "F8_E4M3");
+                qk = is_mx ? 8 : 4;
+                b = st.info(ep + "w13_weight").nbytes + st.info(ep + "w13_weight_scale").nbytes +
+                    st.info(ep + "w2_weight").nbytes + st.info(ep + "w2_weight_scale").nbytes;
+                if (!is_mx) {
+                    b += st.info(ep + "w13_weight_amax").nbytes + st.info(ep + "w2_weight_amax").nbytes;
+                }
+            }
+            layer_qkind[static_cast<size_t>(i)] = qk;
+            layer_moe_bytes[static_cast<size_t>(i)] = b;
+            if (cfg.is_loop_core(i)) {
+                core_moe_bytes += b;
+            } else {
+                outer_bytes_by_qk[qk] += b;
+            }
+        }
+        int dominant_outer_qkind = 0;
+        size_t best_qk_bytes = 0;
+        for (int qk : {3, 2, 4, 8}) {
+            if (outer_bytes_by_qk[qk] > best_qk_bytes) {
+                best_qk_bytes = outer_bytes_by_qk[qk];
+                dominant_outer_qkind = qk;
+            }
+        }
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            if (!cfg.is_loop_core(i) && layer_qkind[static_cast<size_t>(i)] == dominant_outer_qkind) {
+                outer_layer_ids.push_back(i);
+                outer_moe_bytes += layer_moe_bytes[static_cast<size_t>(i)];
+            }
+        }
+
+        MetalMemoryPlan mem_plan;
+        std::vector<bool> cold_layer_mask(static_cast<size_t>(cfg.num_hidden_layers), false);
         {
+            constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
             int n_global_visits = 0;
             int n_local_visits = 0;
             for (int i = 0; i < cfg.loop_core_start; ++i) (cfg.is_local(i) ? n_local_visits : n_global_visits)++;
@@ -3902,60 +4361,67 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                 for (int i = cfg.loop_core_start; i < cfg.loop_core_end; ++i) (cfg.is_local(i) ? n_local_visits : n_global_visits)++;
             for (int i = cfg.loop_core_end; i < cfg.num_hidden_layers; ++i) (cfg.is_local(i) ? n_local_visits : n_global_visits)++;
 
-            int kv_dim_est = cfg.num_key_value_heads * cfg.head_dim;
-            double phys_ram_gib = (double)[[NSProcessInfo processInfo] physicalMemory] / (1024.0 * 1024.0 * 1024.0);
-            double file_gib = 18.0;
+            MetalMemoryPlanInput pin;
+            pin.phys_ram_gib = (double)[[NSProcessInfo processInfo] physicalMemory] / kGiB;
+            pin.gpu_ws_gib = impl_->gpu_ws_gib;
             size_t total_st_bytes = st.total_file_bytes();
-            if (total_st_bytes > 0) {
-                file_gib = (double)total_st_bytes / (1024.0 * 1024.0 * 1024.0);
+            pin.file_gib = (total_st_bytes > 0) ? ((double)total_st_bytes / kGiB) : 18.0;
+            pin.outer_moe_gib = (double)outer_moe_bytes / kGiB;
+            pin.core_moe_gib = (double)core_moe_bytes / kGiB;
+            pin.vision_gib = (double)vision_bytes / kGiB;
+            pin.n_outer_layers = static_cast<int>(outer_layer_ids.size());
+            pin.n_experts_per_layer = cfg.n_routed_experts;
+            if (!outer_layer_ids.empty() && cfg.n_routed_experts > 0) {
+                pin.expert_bytes = layer_moe_bytes[static_cast<size_t>(outer_layer_ids[0])] / static_cast<size_t>(cfg.n_routed_experts);
             }
-            // On low_mem (< 24 GiB ws) GPUs, BF16 dense copies and unembed_w are released after FP8 quantization,
-            // and for single-slot 16 GB setups we skip the duplicate local-SWA prefix snapshot pool (~240 MiB saved).
-            double weight_mult = impl_->gpu_low_mem ? 0.98 : 1.15;
-            double draft_gib = !dflash2_dir.empty() ? 0.85 : (draft_k > 0 ? 0.60 : 0.0);
-            double weight_gib = file_gib * weight_mult + draft_gib;
-            double mem_budget_gib = impl_->gpu_low_mem
-                ? std::min(phys_ram_gib - 1.2, std::max(impl_->gpu_ws_gib * 1.04, phys_ram_gib - 1.9))
-                : (impl_->gpu_ws_gib * 0.90);
-            double avail_kv_gib = std::max(0.5, mem_budget_gib - weight_gib);
-            auto est_kv_gib_with_snaps = [&](int slots, int seq, int snaps) -> double {
-                double g_bytes = (double)n_global_visits * slots * seq * (2.0 * kv_dim_est + 2.0 * cfg.num_key_value_heads * 4.0);
-                double l_bytes = (double)n_local_visits * (slots + snaps) * (cfg.sliding_window_size + max_batch_tokens) * 2.0 * kv_dim_est * 2.0;
-                double d_bytes = 0.0;
-                if (!dflash2_dir.empty()) {
-                    d_bytes = 5.0 * (double)(std::min(2, slots) + snaps) * 2072.0 * 2.0 * kv_dim_est * 2.0;
-                } else if (draft_k > 0) {
-                    d_bytes = (double)std::min(2, slots) * (seq + 24) * 2.0 * kv_dim_est * 2.0;
-                }
-                return (g_bytes + l_bytes + d_bytes) / (1024.0 * 1024.0 * 1024.0);
-            };
-            auto est_kv_gib = [&](int slots, int seq) -> double {
-                int snaps = (impl_->gpu_low_mem && slots == 1) ? 0
-                    : ((slots >= 4 && impl_->gpu_ws_gib >= 48.0) ? std::max(slots, 12) : slots);
-                return est_kv_gib_with_snaps(slots, seq, snaps);
-            };
+            pin.n_global_visits = n_global_visits;
+            pin.n_local_visits = n_local_visits;
+            pin.kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+            pin.num_kv_heads = cfg.num_key_value_heads;
+            pin.sliding_window_size = cfg.sliding_window_size;
+            pin.max_batch_tokens = max_batch_tokens;
+            pin.has_dflash2 = !dflash2_dir.empty();
+            pin.has_dspark = (draft_k > 0);
+            pin.has_vision = cfg.has_vision && st.has("model.visual.proj_out.weight");
+            pin.disable_vision = disable_vision;
+            pin.requested_slots = max_slots;
+            pin.requested_seq = max_seq_len;
+            pin.low_mem_flag = low_mem;
+            pin.hybrid_flag = hybrid_moe;
+            pin.no_hybrid_flag = no_hybrid_moe;
+            pin.vram_budget_gb = vram_budget_gb;
+            pin.ssd_cache_enabled = !ssd_cache_dir.empty();
+
             int orig_slots = max_slots;
             int orig_seq = max_seq_len;
-            while (max_slots > 1 && est_kv_gib(max_slots, max_seq_len) > avail_kv_gib) {
-                max_slots -= 1;
+            mem_plan = plan_metal_memory(pin);
+            impl_->gpu_low_mem = mem_plan.gpu_low_mem;
+            max_slots = mem_plan.final_slots;
+            max_seq_len = mem_plan.final_seq;
+
+            if (mem_plan.enable_cold_moe && mem_plan.num_cold_outer_layers > 0 && !outer_layer_ids.empty()) {
+                int to_offload = std::min(mem_plan.num_cold_outer_layers, static_cast<int>(outer_layer_ids.size()));
+                int start_idx = static_cast<int>(outer_layer_ids.size()) - to_offload;
+                for (int k = start_idx; k < static_cast<int>(outer_layer_ids.size()); ++k) {
+                    cold_layer_mask[static_cast<size_t>(outer_layer_ids[static_cast<size_t>(k)])] = true;
+                }
             }
-            while (max_seq_len > 2048 && est_kv_gib(max_slots, max_seq_len) > avail_kv_gib) {
-                max_seq_len = std::max(2048, max_seq_len / 2);
-            }
-            if (impl_->gpu_low_mem && max_slots == 1 &&
-                est_kv_gib_with_snaps(max_slots, max_seq_len, 1) <= avail_kv_gib) {
-                allow_low_mem_snap = true;
-            }
-            fprintf(stderr, "[warpgrid-metal] GPU shape: %s (ws=%.2f GiB, max_tg=%u, apple9=%d, low_mem=%d)\n",
+
+            fprintf(stderr, "[warpgrid-metal] GPU shape: %s (ws=%.2f GiB, max_tg=%u, apple9=%d, low_mem=%d, hybrid=%d)\n",
                     impl_->device.name.UTF8String, impl_->gpu_ws_gib, impl_->gpu_max_tg,
-                    impl_->gpu_is_apple9 ? 1 : 0, impl_->gpu_low_mem ? 1 : 0);
+                    impl_->gpu_is_apple9 ? 1 : 0, impl_->gpu_low_mem ? 1 : 0,
+                    mem_plan.enable_cold_moe ? 1 : 0);
+            if (mem_plan.enable_cold_moe) {
+                fprintf(stderr, "[warpgrid-metal] Hybrid Cold-MoE enabled: %d/%zu outer layers tiered to NVMe/RAM, LRU pool=%d experts (%.2f GiB), wired budget=%.2f GiB\n",
+                        mem_plan.num_cold_outer_layers, outer_layer_ids.size(),
+                        mem_plan.cold_pool_slots,
+                        ((double)mem_plan.cold_pool_slots * (double)pin.expert_bytes) / kGiB,
+                        mem_plan.wired_budget_gib);
+            }
             if (max_slots != orig_slots || max_seq_len != orig_seq) {
-                double final_est = allow_low_mem_snap
-                    ? est_kv_gib_with_snaps(max_slots, max_seq_len, 1)
-                    : est_kv_gib(max_slots, max_seq_len);
                 fprintf(stderr, "[warpgrid-metal] Memory budget clamped slots %d->%d, max_seq %d->%d (est KV %.2f GiB <= %.2f GiB)\n",
                         orig_slots, max_slots, orig_seq, max_seq_len,
-                        final_est, avail_kv_gib);
+                        mem_plan.est_kv_gib, mem_plan.avail_kv_gib);
             }
         }
 
@@ -4267,7 +4733,17 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
 
             lw.is_q3 = st.has(p + "mlp.experts.w13_q3_lo");
             lw.is_q2 = !lw.is_q3 && st.has(p + "mlp.experts.w13_q2_weight");
-            if (lw.is_q3) {
+            if (!lw.is_q3 && !lw.is_q2) {
+                lw.is_mxfp8 = (st.info(p + "mlp.experts.w13_weight").dtype == "F8_E4M3");
+            }
+            lw.is_cold_moe = cold_layer_mask[static_cast<size_t>(i)];
+            if (lw.is_cold_moe) {
+                lw.moe_prefix = p + "mlp.experts.";
+                if (!lw.is_q3 && !lw.is_q2 && !lw.is_mxfp8) {
+                    lw.w13_denom = impl_->load_tensor(st, p + "mlp.experts.w13_weight_outer_scale_denominator");
+                    lw.w2_denom = impl_->load_tensor(st, p + "mlp.experts.w2_weight_outer_scale_denominator");
+                }
+            } else if (lw.is_q3) {
                 lw.w13_weight = impl_->load_tensor(st, p + "mlp.experts.w13_q3_lo");
                 lw.w13_hi = impl_->load_tensor(st, p + "mlp.experts.w13_q3_hi");
                 lw.w13_scale = impl_->load_tensor(st, p + "mlp.experts.w13_q3_scale");
@@ -4284,7 +4760,6 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                 lw.w2_scale = impl_->load_tensor(st, p + "mlp.experts.w2_q2_scale");
                 lw.w2_min = impl_->load_tensor(st, p + "mlp.experts.w2_q2_min");
             } else {
-                lw.is_mxfp8 = (st.info(p + "mlp.experts.w13_weight").dtype == "F8_E4M3");
                 lw.w13_weight = impl_->load_tensor(st, p + "mlp.experts.w13_weight");
                 lw.w13_scale = impl_->load_tensor(st, p + "mlp.experts.w13_weight_scale");
                 lw.w2_weight = impl_->load_tensor(st, p + "mlp.experts.w2_weight");
@@ -4298,6 +4773,61 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             }
         }
 
+        if (mem_plan.enable_cold_moe && mem_plan.cold_pool_slots > 0) {
+            int first_cold = -1;
+            for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+                if (impl_->layers[static_cast<size_t>(i)].is_cold_moe) {
+                    first_cold = i;
+                    break;
+                }
+            }
+            if (first_cold >= 0) {
+                const auto& clw = impl_->layers[static_cast<size_t>(first_cold)];
+                const size_t E_sz = static_cast<size_t>(cfg.n_routed_experts);
+                const size_t S_sz = static_cast<size_t>(mem_plan.cold_pool_slots);
+                impl_->cold_pool_slots = mem_plan.cold_pool_slots;
+                impl_->cold_lru.init(mem_plan.cold_pool_slots);
+                impl_->cold_quant_kind = clw.is_q3 ? 3 : (clw.is_q2 ? 2 : (clw.is_mxfp8 ? 8 : 4));
+
+                auto alloc_pool = [&](const std::string& suffix, size_t& pe_out) -> id<MTLBuffer> {
+                    pe_out = st.info(clw.moe_prefix + suffix).nbytes / E_sz;
+                    return impl_->alloc_shared(S_sz * pe_out);
+                };
+                if (clw.is_q3) {
+                    impl_->cold_w13_weight = alloc_pool("w13_q3_lo", impl_->pe_w13_weight);
+                    impl_->cold_w13_hi = alloc_pool("w13_q3_hi", impl_->pe_w13_hi);
+                    impl_->cold_w13_scale = alloc_pool("w13_q3_scale", impl_->pe_w13_scale);
+                    impl_->cold_w13_min = alloc_pool("w13_q3_min", impl_->pe_w13_min);
+                    impl_->cold_w2_weight = alloc_pool("w2_q3_lo", impl_->pe_w2_weight);
+                    impl_->cold_w2_hi = alloc_pool("w2_q3_hi", impl_->pe_w2_hi);
+                    impl_->cold_w2_scale = alloc_pool("w2_q3_scale", impl_->pe_w2_scale);
+                    impl_->cold_w2_min = alloc_pool("w2_q3_min", impl_->pe_w2_min);
+                } else if (clw.is_q2) {
+                    impl_->cold_w13_weight = alloc_pool("w13_q2_weight", impl_->pe_w13_weight);
+                    impl_->cold_w13_scale = alloc_pool("w13_q2_scale", impl_->pe_w13_scale);
+                    impl_->cold_w13_min = alloc_pool("w13_q2_min", impl_->pe_w13_min);
+                    impl_->cold_w2_weight = alloc_pool("w2_q2_weight", impl_->pe_w2_weight);
+                    impl_->cold_w2_scale = alloc_pool("w2_q2_scale", impl_->pe_w2_scale);
+                    impl_->cold_w2_min = alloc_pool("w2_q2_min", impl_->pe_w2_min);
+                } else if (clw.is_mxfp8) {
+                    impl_->cold_w13_weight = alloc_pool("w13_weight", impl_->pe_w13_weight);
+                    impl_->cold_w13_scale = alloc_pool("w13_weight_scale", impl_->pe_w13_scale);
+                    impl_->cold_w2_weight = alloc_pool("w2_weight", impl_->pe_w2_weight);
+                    impl_->cold_w2_scale = alloc_pool("w2_weight_scale", impl_->pe_w2_scale);
+                } else {
+                    impl_->cold_w13_weight = alloc_pool("w13_weight", impl_->pe_w13_weight);
+                    impl_->cold_w13_scale = alloc_pool("w13_weight_scale", impl_->pe_w13_scale);
+                    impl_->cold_w13_amax = alloc_pool("w13_weight_amax", impl_->pe_w13_amax);
+                    impl_->cold_w2_weight = alloc_pool("w2_weight", impl_->pe_w2_weight);
+                    impl_->cold_w2_scale = alloc_pool("w2_weight_scale", impl_->pe_w2_scale);
+                    impl_->cold_w2_amax = alloc_pool("w2_weight_amax", impl_->pe_w2_amax);
+                }
+                impl_->b_cold_topk_ids = impl_->alloc_shared(static_cast<size_t>(max_batch_tokens) * cfg.num_experts_per_tok * sizeof(int32_t));
+                impl_->b_cold_offsets = impl_->alloc_shared((S_sz + 1u) * sizeof(uint32_t));
+                impl_->b_cold_sorted_tk = impl_->alloc_shared(static_cast<size_t>(max_batch_tokens) * cfg.num_experts_per_tok * sizeof(uint32_t));
+            }
+        }
+
         impl_->visits.clear();
         for (int i = 0; i < cfg.loop_core_start; ++i) impl_->visits.push_back({i, 0});
         for (int p = 0; p < cfg.loop_num_passes; ++p)
@@ -4306,9 +4836,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
 
         max_blocks_per_seq = (max_seq_len + 63) / 64;
         num_kv_blocks = max_slots * max_blocks_per_seq;
-        num_snapshots = (impl_->gpu_low_mem && max_slots == 1) ? (allow_low_mem_snap ? 1 : 0)
-            : ((max_slots >= 4 && impl_->device.recommendedMaxWorkingSetSize >= (48ULL << 30))
-                ? compute_num_snapshots(max_slots) : std::min(16, max_slots));
+        num_snapshots = mem_plan.final_snapshots;
         impl_->max_blocks_per_seq = max_blocks_per_seq;
         impl_->num_kv_blocks = num_kv_blocks;
         impl_->num_snapshots = num_snapshots;
@@ -4456,7 +4984,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             }
             [blit endEncoding];
             impl_->commit_and_wait(qcb);
-            if (impl_->device.recommendedMaxWorkingSetSize < (24ULL << 30)) {
+            if (impl_->gpu_low_mem || impl_->device.recommendedMaxWorkingSetSize < (24ULL << 30)) {
                 for (int i = 0; i < cfg.num_hidden_layers; ++i) {
                     impl_->layers[i].w_qrgs = nil;
                     impl_->layers[i].w_kv = nil;
@@ -4467,7 +4995,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
 
         for (int s = 0; s < max_slots; ++s) reset_cache(s);
 
-        if (cfg.has_vision && st.has("model.visual.proj_out.weight")) {
+        if (!disable_vision && cfg.has_vision && st.has("model.visual.proj_out.weight")) {
             impl_->vis_hidden = cfg.vision_hidden_size;
             impl_->vis_layers = cfg.vision_num_hidden_layers;
             impl_->vis_heads = cfg.vision_num_attention_heads;
@@ -4531,7 +5059,316 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             impl_->load_dspark(model_dir, cfg, max_seq_len, max_batch_tokens, draft_vocab_file, n_ds_slots);
         }
         impl_->unembed_w = nil;
+        st.advise_dontneed();
+
+        if (!ssd_cache_dir.empty()) {
+            ssd_cache.init(ssd_cache_dir, compute_model_fingerprint(model_dir), ssd_cache_gb);
+            if (ssd_cache.enabled()) {
+                fprintf(stderr, "[warpgrid-ssd] Persistent NVMe prefix cache enabled: %s (quota=%.1f GiB, fp=%016llx)\n",
+                        ssd_cache_dir.c_str(), ssd_cache_gb,
+                        static_cast<unsigned long long>(ssd_cache.model_fingerprint()));
+            }
+        }
     }
+}
+
+uint64_t Inkling2Model::compute_model_fingerprint(const std::string& model_dir) const {
+    Sha256Hasher sha;
+    auto mix = [&](uint64_t v) { sha.update(&v, sizeof(v)); };
+    auto mix_f = [&](float v) { sha.update(&v, sizeof(v)); };
+    auto mix_file = [&](const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            mix(0u);
+            return;
+        }
+        mix(1u);
+        char buf[65536];
+        while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
+            sha.update(buf, static_cast<size_t>(f.gcount()));
+        }
+    };
+
+    mix_file(model_dir + "/config.json");
+    mix_file(model_dir + "/model.safetensors.index.json");
+    mix_file(model_dir + "/tokenizer.json");
+
+    mix(0u);
+    mix(static_cast<uint64_t>(dense_nvfp4 ? 1 : 0));
+    mix(static_cast<uint64_t>(tp_size));
+    mix(static_cast<uint64_t>(cfg.num_key_value_heads));
+    mix(static_cast<uint64_t>(cfg.head_dim));
+    mix(static_cast<uint64_t>(cfg.hidden_size));
+    mix(static_cast<uint64_t>(cfg.num_experts_per_tok));
+    mix(static_cast<uint64_t>(cfg.loop_gate_rank));
+    mix_f(cfg.qk_l2_clip_threshold);
+    mix_f(cfg.rel_l2_clip_threshold);
+    mix_f(cfg.route_scale);
+    mix_f(cfg.mlp_gate_softcap);
+    mix_f(cfg.mlp_up_softcap);
+    mix_f(cfg.final_logit_softcapping);
+    mix(static_cast<uint64_t>(st.total_file_bytes()));
+    for (const auto& lw : impl_->layers) {
+        uint64_t qk = lw.is_q3 ? 3 : (lw.is_q2 ? 2 : (lw.is_mxfp8 ? 8 : 4));
+        mix(qk);
+    }
+
+    const auto& all_tensors = st.tensors();
+    std::vector<std::string> sorted_names;
+    sorted_names.reserve(all_tensors.size());
+    for (const auto& kv : all_tensors) sorted_names.push_back(kv.first);
+    std::sort(sorted_names.begin(), sorted_names.end());
+    mix(static_cast<uint64_t>(sorted_names.size()));
+
+    std::vector<uint8_t> sample_buf;
+    constexpr size_t kFullTensorThresh = 65536u;
+    constexpr size_t kWindowBytes = 4096u;
+    constexpr int kNumWindows = 16;
+    for (const std::string& tname : sorted_names) {
+        const auto& ti = all_tensors.at(tname);
+        sha.update(tname.data(), tname.size());
+        mix(0xFFu);
+        sha.update(ti.dtype.data(), ti.dtype.size());
+        mix(static_cast<uint64_t>(ti.shape.size()));
+        for (int64_t dim : ti.shape) mix(static_cast<uint64_t>(dim));
+        mix(static_cast<uint64_t>(ti.nbytes));
+        if (ti.nbytes == 0) continue;
+
+        if (ti.nbytes <= kFullTensorThresh) {
+            sample_buf.resize(ti.nbytes);
+            st.pread_slice(tname, 0, sample_buf.data(), ti.nbytes);
+            sha.update(sample_buf.data(), ti.nbytes);
+        } else {
+            const size_t max_off = ti.nbytes - kWindowBytes;
+            sample_buf.resize(kWindowBytes);
+            for (int w = 0; w < kNumWindows; ++w) {
+                const size_t off = (max_off * static_cast<size_t>(w)) / static_cast<size_t>(kNumWindows - 1);
+                st.pread_slice(tname, off, sample_buf.data(), kWindowBytes);
+                sha.update(sample_buf.data(), kWindowBytes);
+            }
+        }
+    }
+    return sha.finalize_u64();
+}
+
+bool Inkling2Model::export_prefix_to_ssd(
+    int slot_id, const std::vector<int64_t>& tokens,
+    int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id)
+{
+    if (!ssd_cache.enabled() || num_blocks <= 0 || num_blocks > max_blocks_per_seq ||
+        snap_id < 0 || snap_id >= num_snapshots) return false;
+    if ((int)phys_blocks.size() < num_blocks || (int)tokens.size() < num_blocks * kKvBlockSize) return false;
+    for (int b = 0; b < num_blocks; ++b) {
+        if (phys_blocks[b] < 0 || phys_blocks[b] >= num_kv_blocks) return false;
+    }
+    (void)slot_id;
+
+    int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    int D = cfg.hidden_size;
+    uint32_t n_global = 0, n_local = 0, local_cap = 0;
+    for (const auto& vc : impl_->caches) {
+        if (vc.is_local) {
+            ++n_local;
+            local_cap = static_cast<uint32_t>(vc.cap);
+        } else {
+            ++n_global;
+        }
+    }
+
+    SsdKvPayload payload;
+    payload.hdr.num_blocks = static_cast<uint32_t>(num_blocks);
+    payload.hdr.num_global_visits = n_global;
+    payload.hdr.num_local_visits = n_local;
+    payload.hdr.kv_dim = static_cast<uint32_t>(kv_dim);
+    payload.hdr.num_kv_heads = static_cast<uint32_t>(cfg.num_key_value_heads);
+    payload.hdr.hidden_size = static_cast<uint32_t>(D);
+    payload.hdr.local_cap = local_cap;
+    payload.hdr.flags = 0u;
+    payload.tokens.assign(tokens.begin(), tokens.begin() + static_cast<size_t>(num_blocks) * kKvBlockSize);
+
+    const size_t blk_kv_bytes = static_cast<size_t>(kKvBlockSize) * kv_dim * sizeof(uint8_t);
+    const size_t blk_sc_bytes = static_cast<size_t>(kKvBlockSize) * cfg.num_key_value_heads * sizeof(float);
+    const size_t per_blk_total = 2 * blk_kv_bytes + 2 * blk_sc_bytes;
+    payload.global_kv_raw.resize(static_cast<size_t>(n_global) * num_blocks * per_blk_total);
+
+    size_t g_off = 0;
+    for (const auto& vc : impl_->caches) {
+        if (vc.is_local) continue;
+        const uint8_t* k_base = static_cast<const uint8_t*>(vc.k_cache_fp8.contents);
+        const uint8_t* v_base = static_cast<const uint8_t*>(vc.v_cache_fp8.contents);
+        const uint8_t* ks_base = static_cast<const uint8_t*>(vc.k_scale_fp8.contents);
+        const uint8_t* vs_base = static_cast<const uint8_t*>(vc.v_scale_fp8.contents);
+        for (int b = 0; b < num_blocks; ++b) {
+            size_t pos_off = static_cast<size_t>(phys_blocks[b]) * kKvBlockSize;
+            std::memcpy(payload.global_kv_raw.data() + g_off, k_base + pos_off * kv_dim, blk_kv_bytes);
+            g_off += blk_kv_bytes;
+            std::memcpy(payload.global_kv_raw.data() + g_off, v_base + pos_off * kv_dim, blk_kv_bytes);
+            g_off += blk_kv_bytes;
+            std::memcpy(payload.global_kv_raw.data() + g_off, ks_base + pos_off * cfg.num_key_value_heads * sizeof(float), blk_sc_bytes);
+            g_off += blk_sc_bytes;
+            std::memcpy(payload.global_kv_raw.data() + g_off, vs_base + pos_off * cfg.num_key_value_heads * sizeof(float), blk_sc_bytes);
+            g_off += blk_sc_bytes;
+        }
+    }
+
+    const size_t conv_kv_bytes = static_cast<size_t>(3) * kv_dim * 2;
+    const size_t conv_d_bytes = static_cast<size_t>(3) * D * 2;
+    size_t snap_bytes = 0;
+    for (const auto& vc : impl_->caches) {
+        if (vc.is_local) {
+            snap_bytes += 2 * static_cast<size_t>(vc.cap) * kv_dim * 2;
+        }
+        snap_bytes += 2 * conv_kv_bytes + 2 * conv_d_bytes;
+    }
+    payload.local_snap_raw.resize(snap_bytes);
+
+    size_t l_off = 0;
+    for (const auto& vc : impl_->caches) {
+        if (vc.is_local) {
+            size_t one_kv = static_cast<size_t>(vc.cap) * kv_dim * 2;
+            size_t so = static_cast<size_t>(snap_id) * one_kv;
+            std::memcpy(payload.local_snap_raw.data() + l_off,
+                        static_cast<const uint8_t*>(vc.local_k_prefill_snap.contents) + so, one_kv);
+            l_off += one_kv;
+            std::memcpy(payload.local_snap_raw.data() + l_off,
+                        static_cast<const uint8_t*>(vc.local_v_prefill_snap.contents) + so, one_kv);
+            l_off += one_kv;
+        }
+        size_t ko = static_cast<size_t>(snap_id) * conv_kv_bytes;
+        size_t doff = static_cast<size_t>(snap_id) * conv_d_bytes;
+        std::memcpy(payload.local_snap_raw.data() + l_off,
+                    static_cast<const uint8_t*>(vc.k_conv_prefill_snap.contents) + ko, conv_kv_bytes);
+        l_off += conv_kv_bytes;
+        std::memcpy(payload.local_snap_raw.data() + l_off,
+                    static_cast<const uint8_t*>(vc.v_conv_prefill_snap.contents) + ko, conv_kv_bytes);
+        l_off += conv_kv_bytes;
+        std::memcpy(payload.local_snap_raw.data() + l_off,
+                    static_cast<const uint8_t*>(vc.attn_conv_prefill_snap.contents) + doff, conv_d_bytes);
+        l_off += conv_d_bytes;
+        std::memcpy(payload.local_snap_raw.data() + l_off,
+                    static_cast<const uint8_t*>(vc.mlp_conv_prefill_snap.contents) + doff, conv_d_bytes);
+        l_off += conv_d_bytes;
+    }
+
+    return ssd_cache.save(std::move(payload));
+}
+
+bool Inkling2Model::import_prefix_from_ssd(
+    const std::vector<int64_t>& prompt_tokens,
+    RadixPrefixCache& pcache, PrefixMatch& out_match)
+{
+    if (!ssd_cache.enabled() || num_snapshots <= 0) return false;
+    auto t0 = std::chrono::steady_clock::now();
+    SsdKvPayload payload;
+    if (!ssd_cache.load_longest_match(prompt_tokens, payload)) return false;
+
+    if ((payload.hdr.flags & kSsdKvFlagLocalFp8) != 0u) return false;
+
+    int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    int D = cfg.hidden_size;
+    int num_blocks = static_cast<int>(payload.hdr.num_blocks);
+    if (num_blocks <= 0 || num_blocks > max_blocks_per_seq ||
+        static_cast<int>(payload.hdr.kv_dim) != kv_dim ||
+        static_cast<int>(payload.hdr.num_kv_heads) != cfg.num_key_value_heads ||
+        static_cast<int>(payload.hdr.hidden_size) != D) return false;
+
+    uint32_t expected_global = 0, expected_local = 0, local_cap = 0;
+    const size_t blk_kv_bytes = static_cast<size_t>(kKvBlockSize) * kv_dim * sizeof(uint8_t);
+    const size_t blk_sc_bytes = static_cast<size_t>(kKvBlockSize) * cfg.num_key_value_heads * sizeof(float);
+    const size_t conv_kv_bytes = static_cast<size_t>(3) * kv_dim * 2;
+    const size_t conv_d_bytes = static_cast<size_t>(3) * D * 2;
+    size_t expected_local_bytes = 0;
+    for (const auto& vc : impl_->caches) {
+        if (vc.is_local) {
+            ++expected_local;
+            local_cap = static_cast<uint32_t>(vc.cap);
+            expected_local_bytes += 2 * static_cast<size_t>(vc.cap) * kv_dim * 2;
+        } else {
+            ++expected_global;
+        }
+        expected_local_bytes += 2 * conv_kv_bytes + 2 * conv_d_bytes;
+    }
+    const size_t expected_global_bytes =
+        static_cast<size_t>(expected_global) * static_cast<size_t>(num_blocks) * (2 * blk_kv_bytes + 2 * blk_sc_bytes);
+    if (payload.hdr.local_cap != local_cap ||
+        payload.hdr.num_global_visits != expected_global ||
+        payload.hdr.num_local_visits != expected_local ||
+        payload.global_kv_raw.size() != expected_global_bytes ||
+        payload.local_snap_raw.size() != expected_local_bytes) {
+        return false;
+    }
+
+    std::vector<int32_t> blocks;
+    blocks.reserve(static_cast<size_t>(num_blocks));
+    for (int b = 0; b < num_blocks; ++b) {
+        int32_t blk = pcache.alloc_block();
+        if (blk < 0) {
+            pcache.release_slot_blocks(blocks);
+            return false;
+        }
+        blocks.push_back(blk);
+    }
+    int32_t sid = pcache.alloc_snapshot();
+    if (sid < 0) {
+        pcache.release_slot_blocks(blocks);
+        return false;
+    }
+
+    size_t g_off = 0;
+    for (auto& vc : impl_->caches) {
+        if (vc.is_local) continue;
+        uint8_t* k_base = static_cast<uint8_t*>(vc.k_cache_fp8.contents);
+        uint8_t* v_base = static_cast<uint8_t*>(vc.v_cache_fp8.contents);
+        uint8_t* ks_base = static_cast<uint8_t*>(vc.k_scale_fp8.contents);
+        uint8_t* vs_base = static_cast<uint8_t*>(vc.v_scale_fp8.contents);
+        for (int b = 0; b < num_blocks; ++b) {
+            size_t pos_off = static_cast<size_t>(blocks[b]) * kKvBlockSize;
+            std::memcpy(k_base + pos_off * kv_dim, payload.global_kv_raw.data() + g_off, blk_kv_bytes);
+            g_off += blk_kv_bytes;
+            std::memcpy(v_base + pos_off * kv_dim, payload.global_kv_raw.data() + g_off, blk_kv_bytes);
+            g_off += blk_kv_bytes;
+            std::memcpy(ks_base + pos_off * cfg.num_key_value_heads * sizeof(float), payload.global_kv_raw.data() + g_off, blk_sc_bytes);
+            g_off += blk_sc_bytes;
+            std::memcpy(vs_base + pos_off * cfg.num_key_value_heads * sizeof(float), payload.global_kv_raw.data() + g_off, blk_sc_bytes);
+            g_off += blk_sc_bytes;
+        }
+    }
+
+    size_t l_off = 0;
+    for (auto& vc : impl_->caches) {
+        if (vc.is_local) {
+            size_t one_kv = static_cast<size_t>(vc.cap) * kv_dim * 2;
+            size_t so = static_cast<size_t>(sid) * one_kv;
+            std::memcpy(static_cast<uint8_t*>(vc.local_k_prefill_snap.contents) + so,
+                        payload.local_snap_raw.data() + l_off, one_kv);
+            l_off += one_kv;
+            std::memcpy(static_cast<uint8_t*>(vc.local_v_prefill_snap.contents) + so,
+                        payload.local_snap_raw.data() + l_off, one_kv);
+            l_off += one_kv;
+        }
+        size_t ko = static_cast<size_t>(sid) * conv_kv_bytes;
+        size_t doff = static_cast<size_t>(sid) * conv_d_bytes;
+        std::memcpy(static_cast<uint8_t*>(vc.k_conv_prefill_snap.contents) + ko,
+                    payload.local_snap_raw.data() + l_off, conv_kv_bytes);
+        l_off += conv_kv_bytes;
+        std::memcpy(static_cast<uint8_t*>(vc.v_conv_prefill_snap.contents) + ko,
+                    payload.local_snap_raw.data() + l_off, conv_kv_bytes);
+        l_off += conv_kv_bytes;
+        std::memcpy(static_cast<uint8_t*>(vc.attn_conv_prefill_snap.contents) + doff,
+                    payload.local_snap_raw.data() + l_off, conv_d_bytes);
+        l_off += conv_d_bytes;
+        std::memcpy(static_cast<uint8_t*>(vc.mlp_conv_prefill_snap.contents) + doff,
+                    payload.local_snap_raw.data() + l_off, conv_d_bytes);
+        l_off += conv_d_bytes;
+    }
+
+    pcache.publish_prefix(payload.tokens, num_blocks, blocks, sid);
+    pcache.release_slot_blocks(blocks);
+    out_match = pcache.acquire_prefix(prompt_tokens);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr, "[warpgrid-ssd] Rehydrated %d cached prefix tokens (%d blocks) from NVMe SSD in %.1f ms!\n",
+            out_match.hit_tokens, num_blocks, ms);
+    return out_match.hit_tokens > 0;
 }
 
 void Inkling2Model::reset_cache(int slot_id) {

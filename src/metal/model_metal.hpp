@@ -3,6 +3,7 @@
 #include "../prefix_cache.hpp"
 #include "../safetensors.hpp"
 #include "../sampling.hpp"
+#include "../ssd_prefix_cache.hpp"
 #include "../vision_preprocess.hpp"
 #include <cstdint>
 #include <memory>
@@ -39,6 +40,16 @@ public:
     bool dense_nvfp4 = false;
     bool moe_nvfp4 = false;
     bool local_kv_fp8 = false;
+    bool low_mem = false;
+    bool disable_vision = false;
+    bool hybrid_moe = false;
+    bool no_hybrid_moe = false;
+    bool max_slots_explicit = false;
+    bool max_chunk_explicit = false;
+    double vram_budget_gb = 0.0;
+    std::string ssd_cache_dir;
+    double ssd_cache_gb = 8.0;
+    SsdPrefixCacheStore ssd_cache;
     double kv_budget_gb = 0.0;
     bool profile_stages = false;
 
@@ -66,9 +77,12 @@ public:
         int B, std::vector<float>& h_logits);
 
     bool supports_ragged_prefill() const { return false; }
-    bool ssd_cache_enabled() const { return false; }
-    bool export_prefix_to_ssd(int, const std::vector<int64_t>&, int, const std::vector<int32_t>&, int) { return false; }
-    bool import_prefix_from_ssd(const std::vector<int64_t>&, RadixPrefixCache&, PrefixMatch&) { return false; }
+    bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
+    uint64_t compute_model_fingerprint(const std::string& model_dir) const;
+    bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens,
+                              int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id);
+    bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
+                                RadixPrefixCache& pcache, PrefixMatch& out_match);
 
     void forward_ragged_prefill_greedy(
         const int32_t* h_tokens, const int32_t* h_tok_slots, const int32_t* h_tok_pos,

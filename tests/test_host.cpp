@@ -6,6 +6,7 @@
 #include "../src/safetensors.hpp"
 #include "../src/sampling.hpp"
 #include "../src/ssd_prefix_cache.hpp"
+#include "../src/metal/metal_smallbox.hpp"
 #include "../src/telemetry.hpp"
 #include "../src/tokenizer.hpp"
 #include "../src/tp_comm.hpp"
@@ -2747,6 +2748,141 @@ static void test_ssd_prefix_cache_store_roundtrip_and_integrity() {
     fs::remove_all(dir, ec);
 }
 
+static void test_metal_smallbox_memory_planner_and_lru() {
+    ink::MetalMemoryPlanInput m4_64k;
+    m4_64k.phys_ram_gib = 16.0;
+    m4_64k.gpu_ws_gib = 14.0;
+    m4_64k.file_gib = 12.9;
+    m4_64k.outer_moe_gib = 4.98;
+    m4_64k.core_moe_gib = 4.98;
+    m4_64k.vision_gib = 0.60;
+    m4_64k.expert_bytes = 3483648u;
+    m4_64k.n_outer_layers = 12;
+    m4_64k.n_experts_per_layer = 128;
+    m4_64k.n_global_visits = 8;
+    m4_64k.n_local_visits = 40;
+    m4_64k.kv_dim = 1024;
+    m4_64k.num_kv_heads = 8;
+    m4_64k.sliding_window_size = 1024;
+    m4_64k.max_batch_tokens = 256;
+    m4_64k.has_dflash2 = true;
+    m4_64k.has_vision = true;
+    m4_64k.requested_slots = 1;
+    m4_64k.requested_seq = 65536;
+    m4_64k.low_mem_flag = true;
+    m4_64k.hybrid_flag = true;
+    m4_64k.ssd_cache_enabled = true;
+
+    auto p64 = ink::plan_metal_memory(m4_64k);
+    EXPECT_TRUE(p64.gpu_low_mem);
+    EXPECT_TRUE(p64.enable_cold_moe);
+    EXPECT_EQ(p64.final_slots, 1);
+    EXPECT_EQ(p64.final_seq, 65536);
+    EXPECT_EQ(p64.final_snapshots, 1);
+    EXPECT_TRUE(p64.num_cold_outer_layers > 0);
+    EXPECT_TRUE(p64.cold_pool_slots >= 128);
+
+    auto m4_128k = m4_64k;
+    m4_128k.requested_seq = 131072;
+    auto p128 = ink::plan_metal_memory(m4_128k);
+    EXPECT_TRUE(p128.enable_cold_moe);
+    EXPECT_EQ(p128.final_slots, 1);
+    EXPECT_EQ(p128.final_seq, 131072);
+    EXPECT_EQ(p128.final_snapshots, 1);
+    EXPECT_TRUE(p128.cold_pool_slots >= 128);
+
+    auto m4_nohyb = m4_64k;
+    m4_nohyb.hybrid_flag = false;
+    m4_nohyb.no_hybrid_flag = true;
+    m4_nohyb.ssd_cache_enabled = false;
+    auto pnohyb = ink::plan_metal_memory(m4_nohyb);
+    EXPECT_TRUE(!pnohyb.enable_cold_moe);
+    EXPECT_EQ(pnohyb.num_cold_outer_layers, 0);
+    EXPECT_EQ(pnohyb.cold_pool_slots, 0);
+    EXPECT_EQ(pnohyb.final_seq, 32768);
+
+    auto m5max = m4_64k;
+    m5max.phys_ram_gib = 128.0;
+    m5max.gpu_ws_gib = 107.52;
+    m5max.requested_slots = 4;
+    m5max.requested_seq = 65536;
+    m5max.low_mem_flag = false;
+    m5max.hybrid_flag = false;
+    auto pm5 = ink::plan_metal_memory(m5max);
+    EXPECT_TRUE(!pm5.gpu_low_mem);
+    EXPECT_TRUE(!pm5.enable_cold_moe);
+    EXPECT_EQ(pm5.num_cold_outer_layers, 0);
+    EXPECT_EQ(pm5.cold_pool_slots, 0);
+    EXPECT_EQ(pm5.final_slots, 4);
+    EXPECT_EQ(pm5.final_seq, 65536);
+
+    ink::MetalColdExpertLru lru;
+    lru.init(4);
+    std::vector<int> slots;
+    std::vector<std::pair<int, int>> misses;
+    int32_t b1[3] = {10, 20, 30};
+    lru.prepare_batch(0, b1, 3, slots, misses);
+    EXPECT_EQ(misses.size(), 3u);
+    EXPECT_EQ(lru.hits(), 0u);
+    EXPECT_EQ(lru.misses(), 3u);
+
+    int32_t b2[3] = {20, 30, 40};
+    lru.prepare_batch(0, b2, 3, slots, misses);
+    EXPECT_EQ(misses.size(), 1u);
+    EXPECT_EQ(misses[0].first, 40);
+    EXPECT_EQ(lru.hits(), 2u);
+    EXPECT_EQ(lru.evictions(), 0u);
+
+    int32_t b3[2] = {30, 50};
+    lru.prepare_batch(0, b3, 2, slots, misses);
+    EXPECT_EQ(misses.size(), 1u);
+    EXPECT_EQ(misses[0].first, 50);
+    EXPECT_EQ(lru.evictions(), 1u);
+    EXPECT_EQ(slots[1], 0);
+}
+
+static void test_metal_ssd_prefix_cache_bf16_roundtrip() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / ("wg_metal_ssd_" + std::to_string((int)getpid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    ink::SsdPrefixCacheStore store;
+    store.init(dir.string(), 0xA1B2C3D4E5F60718ULL, 1.0);
+    EXPECT_TRUE(store.enabled());
+
+    ink::SsdKvPayload p;
+    p.hdr.num_blocks = 3;
+    p.hdr.num_global_visits = 2;
+    p.hdr.num_local_visits = 4;
+    p.hdr.kv_dim = 1024;
+    p.hdr.num_kv_heads = 8;
+    p.hdr.hidden_size = 2304;
+    p.hdr.local_cap = 1280;
+    p.hdr.flags = 0u;
+    p.tokens.resize(3 * ink::kKvBlockSize);
+    for (size_t i = 0; i < p.tokens.size(); ++i) p.tokens[i] = 500 + static_cast<int64_t>(i);
+    p.global_kv_raw.assign(2048, 0x3C);
+    p.local_snap_raw.assign(4096, 0x5A);
+    EXPECT_TRUE(store.save(p));
+
+    std::vector<int64_t> query = p.tokens;
+    query.push_back(9999);
+    ink::SsdKvPayload loaded;
+    EXPECT_TRUE(store.load_longest_match(query, loaded));
+    EXPECT_EQ(loaded.hdr.flags, 0u);
+    EXPECT_EQ(loaded.hdr.num_blocks, 3u);
+    EXPECT_TRUE(loaded.global_kv_raw == p.global_kv_raw);
+    EXPECT_TRUE(loaded.local_snap_raw == p.local_snap_raw);
+
+    ink::SsdPrefixCacheStore wrong_fp;
+    wrong_fp.init(dir.string(), 0x1111222233334444ULL, 1.0);
+    ink::SsdKvPayload miss;
+    EXPECT_TRUE(!wrong_fp.load_longest_match(query, miss));
+
+    fs::remove_all(dir, ec);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -2799,6 +2935,8 @@ int main() {
     run_test("test_pack_sparse_dry_block_and_overflow", test_pack_sparse_dry_block_and_overflow);
     run_test("test_safetensors_multishard_and_hardening", test_safetensors_multishard_and_hardening);
     run_test("test_ssd_prefix_cache_store_roundtrip_and_integrity", test_ssd_prefix_cache_store_roundtrip_and_integrity);
+    run_test("test_metal_smallbox_memory_planner_and_lru", test_metal_smallbox_memory_planner_and_lru);
+    run_test("test_metal_ssd_prefix_cache_bf16_roundtrip", test_metal_ssd_prefix_cache_bf16_roundtrip);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

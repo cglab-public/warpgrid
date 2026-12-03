@@ -37,16 +37,16 @@ endif
 src/main.o: src/main.cpp $(COMMON_HDRS) src/metal/model_metal.hpp
 	$(CXX) $(CXXFLAGS) -c src/main.cpp -o src/main.o
 
-src/metal/model_metal.o: src/metal/model_metal.mm src/metal/model_metal.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
+src/metal/model_metal.o: src/metal/model_metal.mm src/metal/model_metal.hpp src/metal/metal_smallbox.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
 	$(CXX) $(OBJCXXFLAGS) -c src/metal/model_metal.mm -o src/metal/model_metal.o
 
 $(TARGET): src/main.o src/metal/model_metal.o
 	$(CXX) src/main.o src/metal/model_metal.o -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp
+tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
-tests/test_metal_kernels: tests/test_metal_kernels.mm $(METAL_EMBED_HDR)
+tests/test_metal_kernels: tests/test_metal_kernels.mm src/metal/metal_smallbox.hpp $(METAL_EMBED_HDR)
 	$(CXX) $(OBJCXXFLAGS) tests/test_metal_kernels.mm -o tests/test_metal_kernels $(LDFLAGS)
 
 test: tests/test_host tests/test_metal_kernels
@@ -123,7 +123,7 @@ all: $(TARGET)
 $(TARGET): $(SRCS) $(COMMON_HDRS) src/kernels.cuh src/quant_q3_q2.cuh src/cpu_moe.hpp src/tier_manager.hpp src/dspark.hpp src/vision.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/cpu_moe.hpp
+tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/cpu_moe.hpp
 	g++ -O3 -std=c++20 -pthread -Wall $(HOST_SIMD_FLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 
 tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/dspark.cu src/kernels.cu src/quant_q3_q2.cu src/vision.cu src/dspark.hpp src/kernels.cuh src/quant_q3_q2.cuh src/cpu_moe.hpp src/tier_manager.hpp src/vision.hpp $(COMMON_HDRS)
