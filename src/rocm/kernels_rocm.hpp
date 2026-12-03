@@ -249,7 +249,8 @@ void launch_kv_sconv_prep_fused(
     hipStream_t stream,
     __hip_bfloat16* snap_k = nullptr, __hip_bfloat16* snap_v = nullptr,
     uint8_t* k_cache_fp8 = nullptr, uint8_t* v_cache_fp8 = nullptr,
-    float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr);
+    float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr,
+    const __hip_bfloat16* v_in = nullptr);
 
 void launch_attn_prep_kv_only(
     const __hip_bfloat16* K_in,
@@ -704,5 +705,8 @@ void launch_vision_scatter_embeds(
     __hip_bfloat16* stack, const __hip_bfloat16* img_embeds,
     const int32_t* img_positions, int n_img_toks,
     int start_pos, int T, int D, hipStream_t stream);
+
+void launch_reset_conv_states_slot(
+    __hip_bfloat16* const* d_ptrs, int slot_id, int kv_dim, int D, int n_visits, hipStream_t stream);
 
 }
