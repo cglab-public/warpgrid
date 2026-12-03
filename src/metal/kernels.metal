@@ -10078,6 +10078,475 @@ kernel void moe_q3_w2_dedup_kernel(
     }
 }
 
+kernel void moe_q3_w13_grouped_kernel(
+    device const bfloat* x         [[buffer(0)]],
+    device const float* topk_wts   [[buffer(1)]],
+    device const uint* offsets     [[buffer(2)]],
+    device const uint* sorted_tk   [[buffer(3)]],
+    device const uchar* w13_lo     [[buffer(4)]],
+    device const uchar* w13_hi     [[buffer(5)]],
+    device const half* w13_scale   [[buffer(6)]],
+    device const half* w13_min     [[buffer(7)]],
+    device float* act_out          [[buffer(8)]],
+    constant MoeParams& p          [[buffer(9)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint sg_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    uint expert = tgid.y;
+    uint j0 = tgid.x * 32u;
+    if (j0 >= p.inter) return;
+    uint s0 = offsets[expert];
+    uint s1 = offsets[expert + 1u];
+    if (s0 >= s1) return;
+
+    long lo_D = long(p.D / 4u);
+    long hi_D = long(p.D / 8u);
+    long g_D = long(p.D / 64u);
+    long exp_base = long(expert) * long(2u * p.inter) + long(2u * j0);
+    uint n_rows = min(64u, 2u * (p.inter - j0));
+
+#if __METAL_VERSION__ >= 400
+    threadgroup half smA[32 * 64];
+    threadgroup half smW[64 * 64];
+    threadgroup uint smTk[32];
+    threadgroup uint smTok[32];
+
+    auto tA = tensor<threadgroup half, extents<int32_t, 64, 32>, tensor_inline>(smA, extents<int32_t, 64, 32>());
+    auto tB = tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline>(smW, extents<int32_t, 64, 64>());
+    constexpr auto desc = matmul2d_descriptor(32, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    uint wr = tid >> 1;
+    uint wb = tid & 1u;
+
+    for (uint idx = s0; idx < s1; idx += 32u) {
+        uint n = min(32u, s1 - idx);
+        if (tid < 32u) {
+            uint tk = (tid < n) ? sorted_tk[idx + tid] : 0u;
+            smTk[tid] = tk;
+            smTok[tid] = tk / p.K;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+        for (uint i = 0u; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+
+        for (uint k0 = 0u; k0 < p.D; k0 += 64u) {
+            for (uint pass = 0u; pass < 4u; ++pass) {
+                uint a_idx = pass * 128u + tid;
+                uint am = a_idx >> 4;
+                uint ak = (a_idx & 15u) * 4u;
+                if (am < n && (k0 + ak) < p.D) {
+                    bfloat4 v = reinterpret_cast<device const bfloat4*>(x + long(smTok[am]) * long(p.D) + long(k0 + ak))[0];
+                    reinterpret_cast<threadgroup half4*>(smA + am * 64u + ak)[0] = half4(v);
+                } else {
+                    reinterpret_cast<threadgroup half4*>(smA + am * 64u + ak)[0] = half4(0.0h);
+                }
+            }
+            uint grp = k0 >> 6;
+            long row = exp_base + long(wr);
+            uint dst_w = wr * 64u + wb * 32u;
+            uint k_pos = k0 + wb * 32u;
+            if (wr < n_rows && k_pos < p.D) {
+                half sc = w13_scale[row * g_D + long(grp)];
+                half mn = w13_min[row * g_D + long(grp)];
+                half4 vsc = half4(sc), vmn = half4(mn);
+                uint hg = k_pos >> 5;
+                uint2 lo2 = reinterpret_cast<device const uint2*>(w13_lo + row * lo_D)[hg];
+                uint hi32 = reinterpret_cast<device const uint*>(w13_hi + row * hi_D)[hg];
+                uint lo = lo2.x;
+                uint hi = hi32 & 0xFFFFu;
+                half4 q0 = half4(half((lo & 3u) | ((hi & 1u) << 2)), half(((lo >> 2) & 3u) | ((hi & 2u) << 1)), half(((lo >> 4) & 3u) | (hi & 4u)), half(((lo >> 6) & 3u) | ((hi & 8u) >> 1)));
+                half4 q1 = half4(half(((lo >> 8) & 3u) | ((hi & 16u) >> 2)), half(((lo >> 10) & 3u) | ((hi & 32u) >> 3)), half(((lo >> 12) & 3u) | ((hi & 64u) >> 4)), half(((lo >> 14) & 3u) | ((hi & 128u) >> 5)));
+                uint lob = lo >> 16;
+                uint hib = hi >> 8;
+                half4 q2 = half4(half((lob & 3u) | ((hib & 1u) << 2)), half(((lob >> 2) & 3u) | ((hib & 2u) << 1)), half(((lob >> 4) & 3u) | (hib & 4u)), half(((lob >> 6) & 3u) | ((hib & 8u) >> 1)));
+                half4 q3 = half4(half(((lob >> 8) & 3u) | ((hib & 16u) >> 2)), half(((lob >> 10) & 3u) | ((hib & 32u) >> 3)), half(((lob >> 12) & 3u) | ((hib & 64u) >> 4)), half(((lob >> 14) & 3u) | ((hib & 128u) >> 5)));
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[0] = fma(q0, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[1] = fma(q1, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[2] = fma(q2, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[3] = fma(q3, vsc, vmn);
+                lo = lo2.y;
+                hi = hi32 >> 16;
+                half4 q4 = half4(half((lo & 3u) | ((hi & 1u) << 2)), half(((lo >> 2) & 3u) | ((hi & 2u) << 1)), half(((lo >> 4) & 3u) | (hi & 4u)), half(((lo >> 6) & 3u) | ((hi & 8u) >> 1)));
+                half4 q5 = half4(half(((lo >> 8) & 3u) | ((hi & 16u) >> 2)), half(((lo >> 10) & 3u) | ((hi & 32u) >> 3)), half(((lo >> 12) & 3u) | ((hi & 64u) >> 4)), half(((lo >> 14) & 3u) | ((hi & 128u) >> 5)));
+                lob = lo >> 16;
+                hib = hi >> 8;
+                half4 q6 = half4(half((lob & 3u) | ((hib & 1u) << 2)), half(((lob >> 2) & 3u) | ((hib & 2u) << 1)), half(((lob >> 4) & 3u) | (hib & 4u)), half(((lob >> 6) & 3u) | ((hib & 8u) >> 1)));
+                half4 q7 = half4(half(((lob >> 8) & 3u) | ((hib & 16u) >> 2)), half(((lob >> 10) & 3u) | ((hib & 32u) >> 3)), half(((lob >> 12) & 3u) | ((hib & 64u) >> 4)), half(((lob >> 14) & 3u) | ((hib & 128u) >> 5)));
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[4] = fma(q4, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[5] = fma(q5, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[6] = fma(q6, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[7] = fma(q7, vsc, vmn);
+            } else {
+                for (uint q = 0u; q < 8u; ++q) reinterpret_cast<threadgroup half4*>(smW + dst_w)[q] = half4(0.0h);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            op.run(tA, tB, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        threadgroup float* smOut = reinterpret_cast<threadgroup float*>(smW);
+        auto tOut = tensor<threadgroup float, extents<int32_t, 64, 32>, tensor_inline>(smOut, extents<int32_t, 64, 32>());
+        cT.store(tOut);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint o = tid; o < 1024u; o += 128u) {
+            uint m = o >> 5;
+            uint jl = o & 31u;
+            if (m < n && (j0 + jl) < p.inter) {
+                uint tk = smTk[m];
+                float g = smOut[m * 64u + 2u * jl];
+                float u = smOut[m * 64u + 2u * jl + 1u];
+                float sig = 1.0f / (1.0f + fast::exp(clamp(-g, -80.0f, 80.0f)));
+                float gc = safe_tanh(g / p.gate_cap) * p.gate_cap;
+                float uc = safe_tanh(u / p.up_cap) * p.up_cap;
+                float y = (gc * sig * uc) * topk_wts[tk];
+                act_out[long(tk) * long(p.inter) + long(j0 + jl)] = float(bfloat(y));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#else
+    threadgroup half smA[32 * 40];
+    threadgroup half smW[64 * 40];
+    threadgroup float smOut[4 * 64];
+    threadgroup uint smTk[32];
+    threadgroup uint smTok[32];
+
+    uint sg_r = (sg_id >> 1) * 16u;
+    uint sg_c = (sg_id & 1u) * 32u;
+    uint wr = tid >> 1;
+    uint wb = tid & 1u;
+
+    for (uint idx = s0; idx < s1; idx += 32u) {
+        uint n = min(32u, s1 - idx);
+        if (tid < 32u) {
+            uint tk = (tid < n) ? sorted_tk[idx + tid] : 0u;
+            smTk[tid] = tk;
+            smTok[tid] = tk / p.K;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_matrix<float, 8, 8> acc[2][4];
+        for (uint i = 0u; i < 2u; ++i)
+            for (uint j = 0u; j < 4u; ++j)
+                acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        for (uint k0 = 0u; k0 < p.D; k0 += 32u) {
+            for (uint pass = 0u; pass < 2u; ++pass) {
+                uint a_idx = pass * 128u + tid;
+                uint am = a_idx >> 3;
+                uint ak = (a_idx & 7u) * 4u;
+                if (am < n && (k0 + ak) < p.D) {
+                    bfloat4 v = reinterpret_cast<device const bfloat4*>(x + long(smTok[am]) * long(p.D) + long(k0 + ak))[0];
+                    reinterpret_cast<threadgroup half4*>(smA + am * 40u + ak)[0] = half4(v);
+                } else {
+                    reinterpret_cast<threadgroup half4*>(smA + am * 40u + ak)[0] = half4(0.0h);
+                }
+            }
+
+            uint dst_w = wr * 40u + wb * 16u;
+            uint k_pos = k0 + wb * 16u;
+            if (wr < n_rows && k_pos < p.D) {
+                long row = exp_base + long(wr);
+                uint grp = k0 >> 6;
+                uint blk = k_pos >> 4;
+                half sc = w13_scale[row * g_D + long(grp)];
+                half mn = w13_min[row * g_D + long(grp)];
+                half4 vsc = half4(sc), vmn = half4(mn);
+                uint lo = reinterpret_cast<device const uint*>(w13_lo + row * lo_D)[blk];
+                uint hi = uint(reinterpret_cast<device const ushort*>(w13_hi + row * hi_D)[blk]);
+                half4 q0 = half4(half((lo & 3u) | ((hi & 1u) << 2)), half(((lo >> 2) & 3u) | ((hi & 2u) << 1)), half(((lo >> 4) & 3u) | (hi & 4u)), half(((lo >> 6) & 3u) | ((hi & 8u) >> 1)));
+                half4 q1 = half4(half(((lo >> 8) & 3u) | ((hi & 16u) >> 2)), half(((lo >> 10) & 3u) | ((hi & 32u) >> 3)), half(((lo >> 12) & 3u) | ((hi & 64u) >> 4)), half(((lo >> 14) & 3u) | ((hi & 128u) >> 5)));
+                uint lob = lo >> 16;
+                uint hib = hi >> 8;
+                half4 q2 = half4(half((lob & 3u) | ((hib & 1u) << 2)), half(((lob >> 2) & 3u) | ((hib & 2u) << 1)), half(((lob >> 4) & 3u) | (hib & 4u)), half(((lob >> 6) & 3u) | ((hib & 8u) >> 1)));
+                half4 q3 = half4(half(((lob >> 8) & 3u) | ((hib & 16u) >> 2)), half(((lob >> 10) & 3u) | ((hib & 32u) >> 3)), half(((lob >> 12) & 3u) | ((hib & 64u) >> 4)), half(((lob >> 14) & 3u) | ((hib & 128u) >> 5)));
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[0] = fma(q0, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[1] = fma(q1, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[2] = fma(q2, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[3] = fma(q3, vsc, vmn);
+            } else {
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[0] = half4(0.0h);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[1] = half4(0.0h);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[2] = half4(0.0h);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[3] = half4(0.0h);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_matrix<half, 8, 8> ma0, ma1;
+                simdgroup_load(ma0, smA + (sg_r + 0u) * 40u + kk, 40u);
+                simdgroup_load(ma1, smA + (sg_r + 8u) * 40u + kk, 40u);
+                for (uint j = 0u; j < 4u; ++j) {
+                    simdgroup_matrix<half, 8, 8> mb;
+                    simdgroup_load(mb, smW + (sg_c + j * 8u) * 40u + kk, 40u, ulong2(0), true);
+                    simdgroup_multiply_accumulate(acc[0][j], ma0, mb, acc[0][j]);
+                    simdgroup_multiply_accumulate(acc[1][j], ma1, mb, acc[1][j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        threadgroup float* sgOut = smOut + sg_id * 64u;
+        uint m_loc = lane >> 2;
+        uint pair = lane & 3u;
+        for (uint i = 0u; i < 2u; ++i) {
+            uint m = sg_r + i * 8u + m_loc;
+            for (uint j = 0u; j < 4u; ++j) {
+                simdgroup_store(acc[i][j], sgOut, 8u);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                uint jl = (sg_c + j * 8u) / 2u + pair;
+                if (m < n && (j0 + jl) < p.inter) {
+                    uint tk = smTk[m];
+                    float g = sgOut[m_loc * 8u + pair * 2u];
+                    float u = sgOut[m_loc * 8u + pair * 2u + 1u];
+                    float sig = 1.0f / (1.0f + fast::exp(clamp(-g, -80.0f, 80.0f)));
+                    float gc = safe_tanh(g / p.gate_cap) * p.gate_cap;
+                    float uc = safe_tanh(u / p.up_cap) * p.up_cap;
+                    float y = (gc * sig * uc) * topk_wts[tk];
+                    act_out[long(tk) * long(p.inter) + long(j0 + jl)] = float(bfloat(y));
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#endif
+}
+
+kernel void moe_q3_w2_grouped_kernel(
+    device const float* act_in     [[buffer(0)]],
+    device const uint* offsets     [[buffer(1)]],
+    device const uint* sorted_tk   [[buffer(2)]],
+    device const uchar* w2_lo      [[buffer(3)]],
+    device const uchar* w2_hi      [[buffer(4)]],
+    device const half* w2_scale    [[buffer(5)]],
+    device const half* w2_min      [[buffer(6)]],
+    device bfloat* w2_out          [[buffer(7)]],
+    constant MoeParams& p          [[buffer(8)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint sg_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    uint expert = tgid.y;
+    uint d0 = tgid.x * 64u;
+    if (d0 >= p.D) return;
+    uint s0 = offsets[expert];
+    uint s1 = offsets[expert + 1u];
+    if (s0 >= s1) return;
+
+    long lo_I = long(p.inter / 4u);
+    long hi_I = long(p.inter / 8u);
+    long g_I = long(p.inter / 64u);
+    long exp_base = long(expert) * long(p.D) + long(d0);
+    uint n_rows = min(64u, p.D - d0);
+
+#if __METAL_VERSION__ >= 400
+    threadgroup half smA[32 * 64];
+    threadgroup half smW[64 * 64];
+    threadgroup uint smTk[32];
+
+    auto tA = tensor<threadgroup half, extents<int32_t, 64, 32>, tensor_inline>(smA, extents<int32_t, 64, 32>());
+    auto tB = tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline>(smW, extents<int32_t, 64, 64>());
+    constexpr auto desc = matmul2d_descriptor(32, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    uint wr = tid >> 1;
+    uint wb = tid & 1u;
+
+    for (uint idx = s0; idx < s1; idx += 32u) {
+        uint n = min(32u, s1 - idx);
+        if (tid < 32u) {
+            smTk[tid] = (tid < n) ? sorted_tk[idx + tid] : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+        for (uint i = 0u; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+
+        for (uint k0 = 0u; k0 < p.inter; k0 += 64u) {
+            for (uint pass = 0u; pass < 4u; ++pass) {
+                uint a_idx = pass * 128u + tid;
+                uint am = a_idx >> 4;
+                uint ak = (a_idx & 15u) * 4u;
+                if (am < n && (k0 + ak) < p.inter) {
+                    float4 v = reinterpret_cast<device const float4*>(act_in + long(smTk[am]) * long(p.inter) + long(k0 + ak))[0];
+                    reinterpret_cast<threadgroup half4*>(smA + am * 64u + ak)[0] = half4(v);
+                } else {
+                    reinterpret_cast<threadgroup half4*>(smA + am * 64u + ak)[0] = half4(0.0h);
+                }
+            }
+            uint grp = k0 >> 6;
+            long row = exp_base + long(wr);
+            uint dst_w = wr * 64u + wb * 32u;
+            uint k_pos = k0 + wb * 32u;
+            if (wr < n_rows && k_pos < p.inter) {
+                half sc = w2_scale[row * g_I + long(grp)];
+                half mn = w2_min[row * g_I + long(grp)];
+                half4 vsc = half4(sc), vmn = half4(mn);
+                uint hg = k_pos >> 5;
+                uint2 lo2 = reinterpret_cast<device const uint2*>(w2_lo + row * lo_I)[hg];
+                uint hi32 = reinterpret_cast<device const uint*>(w2_hi + row * hi_I)[hg];
+                uint lo = lo2.x;
+                uint hi = hi32 & 0xFFFFu;
+                half4 q0 = half4(half((lo & 3u) | ((hi & 1u) << 2)), half(((lo >> 2) & 3u) | ((hi & 2u) << 1)), half(((lo >> 4) & 3u) | (hi & 4u)), half(((lo >> 6) & 3u) | ((hi & 8u) >> 1)));
+                half4 q1 = half4(half(((lo >> 8) & 3u) | ((hi & 16u) >> 2)), half(((lo >> 10) & 3u) | ((hi & 32u) >> 3)), half(((lo >> 12) & 3u) | ((hi & 64u) >> 4)), half(((lo >> 14) & 3u) | ((hi & 128u) >> 5)));
+                uint lob = lo >> 16;
+                uint hib = hi >> 8;
+                half4 q2 = half4(half((lob & 3u) | ((hib & 1u) << 2)), half(((lob >> 2) & 3u) | ((hib & 2u) << 1)), half(((lob >> 4) & 3u) | (hib & 4u)), half(((lob >> 6) & 3u) | ((hib & 8u) >> 1)));
+                half4 q3 = half4(half(((lob >> 8) & 3u) | ((hib & 16u) >> 2)), half(((lob >> 10) & 3u) | ((hib & 32u) >> 3)), half(((lob >> 12) & 3u) | ((hib & 64u) >> 4)), half(((lob >> 14) & 3u) | ((hib & 128u) >> 5)));
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[0] = fma(q0, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[1] = fma(q1, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[2] = fma(q2, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[3] = fma(q3, vsc, vmn);
+                lo = lo2.y;
+                hi = hi32 >> 16;
+                half4 q4 = half4(half((lo & 3u) | ((hi & 1u) << 2)), half(((lo >> 2) & 3u) | ((hi & 2u) << 1)), half(((lo >> 4) & 3u) | (hi & 4u)), half(((lo >> 6) & 3u) | ((hi & 8u) >> 1)));
+                half4 q5 = half4(half(((lo >> 8) & 3u) | ((hi & 16u) >> 2)), half(((lo >> 10) & 3u) | ((hi & 32u) >> 3)), half(((lo >> 12) & 3u) | ((hi & 64u) >> 4)), half(((lo >> 14) & 3u) | ((hi & 128u) >> 5)));
+                lob = lo >> 16;
+                hib = hi >> 8;
+                half4 q6 = half4(half((lob & 3u) | ((hib & 1u) << 2)), half(((lob >> 2) & 3u) | ((hib & 2u) << 1)), half(((lob >> 4) & 3u) | (hib & 4u)), half(((lob >> 6) & 3u) | ((hib & 8u) >> 1)));
+                half4 q7 = half4(half(((lob >> 8) & 3u) | ((hib & 16u) >> 2)), half(((lob >> 10) & 3u) | ((hib & 32u) >> 3)), half(((lob >> 12) & 3u) | ((hib & 64u) >> 4)), half(((lob >> 14) & 3u) | ((hib & 128u) >> 5)));
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[4] = fma(q4, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[5] = fma(q5, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[6] = fma(q6, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[7] = fma(q7, vsc, vmn);
+            } else {
+                for (uint q = 0u; q < 8u; ++q) reinterpret_cast<threadgroup half4*>(smW + dst_w)[q] = half4(0.0h);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            op.run(tA, tB, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        threadgroup float* smOut = reinterpret_cast<threadgroup float*>(smW);
+        auto tOut = tensor<threadgroup float, extents<int32_t, 64, 32>, tensor_inline>(smOut, extents<int32_t, 64, 32>());
+        cT.store(tOut);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint pass = 0u; pass < 4u; ++pass) {
+            uint o_idx = pass * 128u + tid;
+            uint m = o_idx >> 4;
+            uint dl = (o_idx & 15u) * 4u;
+            if (m < n && (d0 + dl + 3u) < p.D) {
+                float4 v = reinterpret_cast<threadgroup float4*>(smOut + m * 64u + dl)[0];
+                reinterpret_cast<device bfloat4*>(w2_out + long(smTk[m]) * long(p.D) + long(d0 + dl))[0] = bfloat4(v);
+            } else if (m < n) {
+                for (uint c = 0u; c < 4u; ++c) {
+                    if (d0 + dl + c < p.D) {
+                        w2_out[long(smTk[m]) * long(p.D) + long(d0 + dl + c)] = bfloat(smOut[m * 64u + dl + c]);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#else
+    threadgroup half smA[32 * 40];
+    threadgroup half smW[64 * 40];
+    threadgroup float smOut[4 * 64];
+    threadgroup uint smTk[32];
+
+    uint sg_r = (sg_id >> 1) * 16u;
+    uint sg_c = (sg_id & 1u) * 32u;
+    uint wr = tid >> 1;
+    uint wb = tid & 1u;
+
+    for (uint idx = s0; idx < s1; idx += 32u) {
+        uint n = min(32u, s1 - idx);
+        if (tid < 32u) {
+            smTk[tid] = (tid < n) ? sorted_tk[idx + tid] : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_matrix<float, 8, 8> acc[2][4];
+        for (uint i = 0u; i < 2u; ++i)
+            for (uint j = 0u; j < 4u; ++j)
+                acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        for (uint k0 = 0u; k0 < p.inter; k0 += 32u) {
+            for (uint pass = 0u; pass < 2u; ++pass) {
+                uint a_idx = pass * 128u + tid;
+                uint am = a_idx >> 3;
+                uint ak = (a_idx & 7u) * 4u;
+                if (am < n && (k0 + ak) < p.inter) {
+                    float4 v = reinterpret_cast<device const float4*>(act_in + long(smTk[am]) * long(p.inter) + long(k0 + ak))[0];
+                    reinterpret_cast<threadgroup half4*>(smA + am * 40u + ak)[0] = half4(v);
+                } else {
+                    reinterpret_cast<threadgroup half4*>(smA + am * 40u + ak)[0] = half4(0.0h);
+                }
+            }
+
+            uint dst_w = wr * 40u + wb * 16u;
+            uint k_pos = k0 + wb * 16u;
+            if (wr < n_rows && k_pos < p.inter) {
+                long row = exp_base + long(wr);
+                uint grp = k0 >> 6;
+                uint blk = k_pos >> 4;
+                half sc = w2_scale[row * g_I + long(grp)];
+                half mn = w2_min[row * g_I + long(grp)];
+                half4 vsc = half4(sc), vmn = half4(mn);
+                uint lo = reinterpret_cast<device const uint*>(w2_lo + row * lo_I)[blk];
+                uint hi = uint(reinterpret_cast<device const ushort*>(w2_hi + row * hi_I)[blk]);
+                half4 q0 = half4(half((lo & 3u) | ((hi & 1u) << 2)), half(((lo >> 2) & 3u) | ((hi & 2u) << 1)), half(((lo >> 4) & 3u) | (hi & 4u)), half(((lo >> 6) & 3u) | ((hi & 8u) >> 1)));
+                half4 q1 = half4(half(((lo >> 8) & 3u) | ((hi & 16u) >> 2)), half(((lo >> 10) & 3u) | ((hi & 32u) >> 3)), half(((lo >> 12) & 3u) | ((hi & 64u) >> 4)), half(((lo >> 14) & 3u) | ((hi & 128u) >> 5)));
+                uint lob = lo >> 16;
+                uint hib = hi >> 8;
+                half4 q2 = half4(half((lob & 3u) | ((hib & 1u) << 2)), half(((lob >> 2) & 3u) | ((hib & 2u) << 1)), half(((lob >> 4) & 3u) | (hib & 4u)), half(((lob >> 6) & 3u) | ((hib & 8u) >> 1)));
+                half4 q3 = half4(half(((lob >> 8) & 3u) | ((hib & 16u) >> 2)), half(((lob >> 10) & 3u) | ((hib & 32u) >> 3)), half(((lob >> 12) & 3u) | ((hib & 64u) >> 4)), half(((lob >> 14) & 3u) | ((hib & 128u) >> 5)));
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[0] = fma(q0, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[1] = fma(q1, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[2] = fma(q2, vsc, vmn);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[3] = fma(q3, vsc, vmn);
+            } else {
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[0] = half4(0.0h);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[1] = half4(0.0h);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[2] = half4(0.0h);
+                reinterpret_cast<threadgroup half4*>(smW + dst_w)[3] = half4(0.0h);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_matrix<half, 8, 8> ma0, ma1;
+                simdgroup_load(ma0, smA + (sg_r + 0u) * 40u + kk, 40u);
+                simdgroup_load(ma1, smA + (sg_r + 8u) * 40u + kk, 40u);
+                for (uint j = 0u; j < 4u; ++j) {
+                    simdgroup_matrix<half, 8, 8> mb;
+                    simdgroup_load(mb, smW + (sg_c + j * 8u) * 40u + kk, 40u, ulong2(0), true);
+                    simdgroup_multiply_accumulate(acc[0][j], ma0, mb, acc[0][j]);
+                    simdgroup_multiply_accumulate(acc[1][j], ma1, mb, acc[1][j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        threadgroup float* sgOut = smOut + sg_id * 64u;
+        uint r0 = lane >> 3;
+        uint c0 = lane & 7u;
+        for (uint i = 0u; i < 2u; ++i) {
+            uint m0_l = sg_r + i * 8u + r0;
+            uint m1_l = m0_l + 4u;
+            for (uint j = 0u; j < 4u; ++j) {
+                simdgroup_store(acc[i][j], sgOut, 8u);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                uint gd = d0 + sg_c + j * 8u + c0;
+                if (gd < p.D) {
+                    if (m0_l < n) w2_out[long(smTk[m0_l]) * long(p.D) + long(gd)] = bfloat(sgOut[r0 * 8u + c0]);
+                    if (m1_l < n) w2_out[long(smTk[m1_l]) * long(p.D) + long(gd)] = bfloat(sgOut[(r0 + 4u) * 8u + c0]);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#endif
+}
+
 
 struct VisionEmbedPosParams {
     uint gh;
