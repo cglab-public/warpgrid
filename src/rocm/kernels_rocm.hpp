@@ -49,7 +49,9 @@ void launch_attn_res(
     const __hip_bfloat16* norm_w,
     __hip_bfloat16* out_bf16,
     float* out_fp32,
-    int T, int D, float eps, hipStream_t stream);
+    int T, int D, float eps, hipStream_t stream,
+    const float* pair_msg = nullptr,
+    __hip_bfloat16* pair_out = nullptr);
 
 void launch_pair_rms_norm(
     const float* dest,
@@ -116,12 +118,21 @@ void launch_nvfp4_gemv(
     const uint8_t* W_sc,
     __hip_bfloat16* Y,
     int M, int N, int K,
-    hipStream_t stream);
+    hipStream_t stream,
+    const __hip_bfloat16* sconv_w = nullptr,
+    __hip_bfloat16* sconv_state = nullptr);
 
 void launch_nvfp4_gemv_dual(
     const __hip_bfloat16* X,
     const uint8_t* W1_fp4, const uint8_t* W1_sc, __hip_bfloat16* Y1, int N1,
     const uint8_t* W2_fp4, const uint8_t* W2_sc, __hip_bfloat16* Y2, int N2,
+    int M, int K,
+    hipStream_t stream);
+
+void launch_nvfp4_gemv_triple(
+    const __hip_bfloat16* X1, const uint8_t* W1_fp4, const uint8_t* W1_sc, __hip_bfloat16* Y1, int N1,
+    const __hip_bfloat16* X2, const uint8_t* W2_fp4, const uint8_t* W2_sc, __hip_bfloat16* Y2, int N2,
+    const __hip_bfloat16* X3, const uint8_t* W3_fp4, const uint8_t* W3_sc, __hip_bfloat16* Y3, int N3,
     int M, int K,
     hipStream_t stream);
 
@@ -182,7 +193,9 @@ void launch_sconv_static_batch_verify(
     __hip_bfloat16* snap_pool,
     const int32_t* d_slot_ids,
     __hip_bfloat16* out,
-    int B, int L, int C, hipStream_t stream);
+    int B, int L, int C, hipStream_t stream,
+    const __hip_bfloat16* add_a = nullptr,
+    const __hip_bfloat16* add_b = nullptr);
 
 void launch_sconv_dynamic_batch_verify(
     const __hip_bfloat16* x,
@@ -209,7 +222,8 @@ void launch_attn_prep(
     hipStream_t stream,
     uint8_t* k_cache_fp8 = nullptr, uint8_t* v_cache_fp8 = nullptr,
     float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr,
-    const int32_t* block_table = nullptr);
+    const int32_t* block_table = nullptr,
+    __hip_bfloat16* k_bf16_out = nullptr, __hip_bfloat16* v_bf16_out = nullptr);
 
 void launch_qrgs_prep_rel_fused(
     const __hip_bfloat16* qrgs,
@@ -247,7 +261,8 @@ void launch_attn_prep_kv_only(
     hipStream_t stream,
     uint8_t* k_cache_fp8 = nullptr, uint8_t* v_cache_fp8 = nullptr,
     float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr,
-    const int32_t* block_table = nullptr);
+    const int32_t* block_table = nullptr,
+    __hip_bfloat16* k_bf16_out = nullptr, __hip_bfloat16* v_bf16_out = nullptr);
 
 void launch_attn_prep_batched(
     __hip_bfloat16* Q,
@@ -336,7 +351,11 @@ void launch_moe_nvfp4(
     __hip_bfloat16* out,
     int T, int D, int inter, int K,
     float gate_cap, float up_cap,
-    hipStream_t stream);
+    hipStream_t stream,
+    const __hip_bfloat16* sconv_w = nullptr,
+    __hip_bfloat16* sconv_state = nullptr,
+    const __hip_bfloat16* add_a = nullptr,
+    const __hip_bfloat16* add_b = nullptr);
 
 void launch_moe_mxfp8(
     const __hip_bfloat16* x,
@@ -403,7 +422,8 @@ void launch_moe_nvfp4_grouped_fp8_mfma(
     __hip_bfloat16* y_exp_bf16,
     int TK, int D, int inter,
     float gate_cap, float up_cap,
-    hipStream_t stream);
+    hipStream_t stream,
+    int m_tile = 64);
 
 void launch_moe_mxfp8_grouped_fp8_mfma(
     const uint8_t* x_fp8,
@@ -424,7 +444,8 @@ void launch_moe_mxfp8_grouped_fp8_mfma(
     __hip_bfloat16* y_exp_bf16,
     int TK, int D, int inter,
     float gate_cap, float up_cap,
-    hipStream_t stream);
+    hipStream_t stream,
+    int m_tile = 64);
 
 void launch_moe_reduce_topk_bf16(
     const __hip_bfloat16* y_exp_bf16,
@@ -603,7 +624,8 @@ void launch_dflash2_concat_taps(
 
 void launch_dflash2_grouped_dyn_conv(
     const __hip_bfloat16* x, const __hip_bfloat16* base_k, const __hip_bfloat16* dyn_k,
-    __hip_bfloat16* out, int T, int D, int group_size, int half_idx, hipStream_t stream);
+    __hip_bfloat16* out, int T, int D, int group_size, int half_idx, hipStream_t stream,
+    const __hip_bfloat16* add_res = nullptr);
 
 void launch_dflash2_qk_norm_rope(
     __hip_bfloat16* Q, __hip_bfloat16* K,
@@ -640,7 +662,8 @@ void launch_dflash2_select_path(
 
 void launch_dflash2_grouped_dyn_conv_batched(
     const __hip_bfloat16* x, const __hip_bfloat16* base_k, const __hip_bfloat16* dyn_k,
-    __hip_bfloat16* out, int B_seq, int blk, int D, int group_size, int half_idx, hipStream_t stream);
+    __hip_bfloat16* out, int B_seq, int blk, int D, int group_size, int half_idx, hipStream_t stream,
+    const __hip_bfloat16* add_res = nullptr);
 
 void launch_dflash2_qk_norm_rope_batched(
     __hip_bfloat16* Q, __hip_bfloat16* K,

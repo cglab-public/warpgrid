@@ -386,8 +386,7 @@ void DSparkDrafterRocm::draft_tokens(
                 df2_heads, df2_kv_heads, df2_head_dim, stream, d_anchor_pos);
 
             linear_bf16(df2_attn_out, lw.o_proj, df2_proj_out, B, D, q_dim);
-            launch_dflash2_grouped_dyn_conv(df2_proj_out, lw.attn_conv_base + 2 * D, df2_dyn, df2_xc, B, D, df2_group_size, 1, stream);
-            launch_add_bf16(df2_res, df2_xc, df2_res, B * D, stream);
+            launch_dflash2_grouped_dyn_conv(df2_proj_out, lw.attn_conv_base + 2 * D, df2_dyn, df2_res, B, D, df2_group_size, 1, stream, df2_res);
 
             launch_rmsnorm(df2_res, lw.post_ln, df2_x, B, D, df2_eps, stream);
             linear_bf16(df2_x, lw.mlp_conv_proj, df2_dyn, B, dyn_dim, D);
@@ -398,8 +397,7 @@ void DSparkDrafterRocm::draft_tokens(
             launch_dflash2_silu_mul(df2_mlp_g, df2_mlp_u, df2_mlp_g, B * df2_inter, stream);
             linear_bf16(df2_mlp_g, lw.down_proj, df2_proj_out, B, D, df2_inter);
 
-            launch_dflash2_grouped_dyn_conv(df2_proj_out, lw.mlp_conv_base + 2 * D, df2_dyn, df2_xc, B, D, df2_group_size, 1, stream);
-            launch_add_bf16(df2_res, df2_xc, df2_res, B * D, stream);
+            launch_dflash2_grouped_dyn_conv(df2_proj_out, lw.mlp_conv_base + 2 * D, df2_dyn, df2_res, B, D, df2_group_size, 1, stream, df2_res);
         }
 
         launch_rmsnorm(df2_res + D, df2_final_norm, df2_x, nd, D, df2_eps, stream);
@@ -506,8 +504,7 @@ void DSparkDrafterRocm::draft_tokens_batch(
                 df2_heads, df2_kv_heads, df2_head_dim, stream);
 
             linear_bf16(df2_attn_out, lw.o_proj, df2_proj_out, B_tot, D, q_dim);
-            launch_dflash2_grouped_dyn_conv_batched(df2_proj_out, lw.attn_conv_base + 2 * D, df2_dyn, df2_xc, B_seq, blk, D, df2_group_size, 1, stream);
-            launch_add_bf16(df2_res, df2_xc, df2_res, B_tot * D, stream);
+            launch_dflash2_grouped_dyn_conv_batched(df2_proj_out, lw.attn_conv_base + 2 * D, df2_dyn, df2_res, B_seq, blk, D, df2_group_size, 1, stream, df2_res);
 
             launch_rmsnorm(df2_res, lw.post_ln, df2_x, B_tot, D, df2_eps, stream);
             linear_bf16(df2_x, lw.mlp_conv_proj, df2_dyn, B_tot, dyn_dim, D);
@@ -518,8 +515,7 @@ void DSparkDrafterRocm::draft_tokens_batch(
             launch_dflash2_silu_mul(df2_mlp_g, df2_mlp_u, df2_mlp_g, B_tot * df2_inter, stream);
             linear_bf16(df2_mlp_g, lw.down_proj, df2_proj_out, B_tot, D, df2_inter);
 
-            launch_dflash2_grouped_dyn_conv_batched(df2_proj_out, lw.mlp_conv_base + 2 * D, df2_dyn, df2_xc, B_seq, blk, D, df2_group_size, 1, stream);
-            launch_add_bf16(df2_res, df2_xc, df2_res, B_tot * D, stream);
+            launch_dflash2_grouped_dyn_conv_batched(df2_proj_out, lw.mlp_conv_base + 2 * D, df2_dyn, df2_res, B_seq, blk, D, df2_group_size, 1, stream, df2_res);
         }
 
         launch_dflash2_extract_draft_rows(df2_res, df2_xc, B_seq, blk, nd, D, stream);
