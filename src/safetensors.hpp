@@ -488,6 +488,33 @@ public:
         pread_exact(sh.fd, dst, nbytes, static_cast<off_t>(sh.data_base + m.offset + byte_offset), name);
     }
 
+    struct ResolvedSlice {
+        int fd = -1;
+        int fd_nocache = -1;
+        off_t file_offset = 0;
+        size_t nbytes = 0;
+    };
+
+    ResolvedSlice resolve(const std::string& name) const {
+        const auto& m = info(name);
+        const auto& sh = shards_.at(m.shard_idx);
+        ResolvedSlice rs;
+        rs.fd = sh.fd;
+        rs.fd_nocache = (sh.fd_nocache >= 0) ? sh.fd_nocache : sh.fd;
+        rs.file_offset = static_cast<off_t>(sh.data_base + m.offset);
+        rs.nbytes = m.nbytes;
+        return rs;
+    }
+
+    static void pread_resolved(const ResolvedSlice& rs, size_t byte_offset, void* dst, size_t nbytes, bool nocache = false) {
+        if (byte_offset > rs.nbytes || nbytes > rs.nbytes - byte_offset) {
+            throw std::runtime_error("Resolved slice out of bounds");
+        }
+        if (nbytes == 0) return;
+        int use_fd = nocache ? rs.fd_nocache : rs.fd;
+        pread_exact(use_fd, dst, nbytes, rs.file_offset + static_cast<off_t>(byte_offset), "resolved_slice");
+    }
+
     void pread_nocache_slice(const std::string& name, size_t byte_offset, void* dst, size_t nbytes) const {
         const auto& m = info(name);
         if (byte_offset > m.nbytes || nbytes > m.nbytes - byte_offset) {

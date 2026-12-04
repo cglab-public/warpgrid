@@ -3451,6 +3451,32 @@ static void test_qwen4_metal_memory_planner_and_ple_locate() {
         EXPECT_TRUE(plan.est_total_gib <= plan.wired_budget_gib + 0.05);
     }
 
+    // 1c. 16 GB Apple M4 Mac mini with FP8 dense (~2.05 GiB saved) + NVMe embed (~0.95 GiB saved)
+    {
+        ink::Qwen4MetalMemoryPlanInput in;
+        in.phys_ram_gib = 16.0;
+        in.gpu_ws_gib = 14.0;
+        in.dense_gib = 5.30;
+        in.fp8_dense_saved_gib = 2.05;
+        in.embed_gib = 0.95;
+        in.ple_table_gib = 19.07;
+        in.moe_gib = 16.88;
+        in.requested_slots = 4;
+        in.requested_seq = 32768;
+        in.requested_chunk = 512;
+
+        auto plan = ink::plan_qwen4_metal_memory(in);
+        EXPECT_TRUE(!plan.budget_impossible);
+        EXPECT_TRUE(plan.gpu_low_mem);
+        EXPECT_TRUE(plan.fp8_dense);
+        EXPECT_TRUE(plan.nvme_embed);
+        EXPECT_TRUE(plan.nvme_ple);
+        EXPECT_TRUE(plan.enable_cold_moe);
+        EXPECT_TRUE(plan.wired_budget_gib <= 11.0);
+        EXPECT_TRUE(plan.cold_pool_slots >= 4300 && plan.cold_pool_slots <= 5000);
+        EXPECT_TRUE(plan.est_total_gib <= plan.wired_budget_gib + 0.05);
+    }
+
     // 2. 128 GB M5 Max (96 GiB GPU working set) — 100% resident, zero regression
     {
         ink::Qwen4MetalMemoryPlanInput in;

@@ -374,6 +374,8 @@ struct Qwen4MetalMemoryPlanInput {
     double phys_ram_gib = 16.0;
     double gpu_ws_gib = 10.67;
     double dense_gib = 5.30;
+    double fp8_dense_saved_gib = 0.0;
+    double embed_gib = 0.0;
     double ple_table_gib = 19.07;
     double moe_gib = 16.88;
     size_t expert_bytes = 1769484; // NVFP4 routed expert (D=2048, inter=512)
@@ -392,8 +394,13 @@ struct Qwen4MetalMemoryPlanInput {
     int requested_seq = 32768;
     int requested_chunk = 512;
     bool low_mem_flag = false;
+    bool fast_fp8_flag = false;
+    bool fp8_dense_env_set = false;
+    bool fp8_dense_env_val = false;
     bool nvme_ple_env_set = false;
     bool nvme_ple_env_val = false;
+    bool nvme_embed_env_set = false;
+    bool nvme_embed_env_val = false;
     bool hybrid_flag = false;
     bool no_hybrid_flag = false;
     double vram_budget_gb = 0.0;
@@ -401,6 +408,8 @@ struct Qwen4MetalMemoryPlanInput {
 
 struct Qwen4MetalMemoryPlan {
     bool gpu_low_mem = false;
+    bool fp8_dense = false;
+    bool nvme_embed = false;
     bool nvme_ple = false;
     bool enable_cold_moe = false;
     bool budget_impossible = false;
@@ -450,16 +459,31 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
     const double scratch_gib = (plan.final_chunk <= 256) ? 0.25 : 0.45;
     const double min_kv_gib = estimate_qwen4_metal_kv_gib(in, 1, 2048);
 
-    // 1. Decide NVMe PLE mode: auto-enabled on <= 32 GiB RAM, --low-mem, or when full weights exceed budget.
+    // 1. Decide FP8 dense weights, NVMe PLE, and NVMe embed modes
+    if (in.fp8_dense_env_set) {
+        plan.fp8_dense = in.fp8_dense_env_val && (in.fp8_dense_saved_gib > 0.0);
+    } else {
+        plan.fp8_dense = (in.fast_fp8_flag || plan.gpu_low_mem) && (in.fp8_dense_saved_gib > 0.0);
+    }
+
+    const double eff_dense_after_fp8 = std::max(0.1, in.dense_gib - (plan.fp8_dense ? in.fp8_dense_saved_gib : 0.0));
+
     if (in.nvme_ple_env_set) {
         plan.nvme_ple = in.nvme_ple_env_val;
     } else {
-        double all_resident_min = in.dense_gib + in.ple_table_gib + in.moe_gib + scratch_gib + min_kv_gib;
+        double all_resident_min = eff_dense_after_fp8 + in.ple_table_gib + in.moe_gib + scratch_gib + min_kv_gib;
         plan.nvme_ple = plan.gpu_low_mem || (all_resident_min > budget_gib);
     }
 
+    if (in.nvme_embed_env_set) {
+        plan.nvme_embed = in.nvme_embed_env_val && (in.embed_gib > 0.0);
+    } else {
+        plan.nvme_embed = plan.nvme_ple && plan.gpu_low_mem && (in.embed_gib > 0.0);
+    }
+
+    const double eff_dense_gib = std::max(0.1, eff_dense_after_fp8 - (plan.nvme_embed ? in.embed_gib : 0.0));
     const double active_ple_gib = plan.nvme_ple ? 0.0 : in.ple_table_gib;
-    const double resident_no_moe_gib = in.dense_gib + active_ple_gib + scratch_gib;
+    const double resident_no_moe_gib = eff_dense_gib + active_ple_gib + scratch_gib;
     const double full_weight_gib = resident_no_moe_gib + in.moe_gib;
     const double req_kv_gib = estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq);
     const bool full_moe_fits = (full_weight_gib + req_kv_gib <= budget_gib);

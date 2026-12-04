@@ -6202,6 +6202,8 @@ static void test_qwen4_metal_kernels_parity() {
     auto p_router = g_ctx.pso("qwen4_moe_router_kernel");
     auto p_moe_gu = g_ctx.pso("qwen4_moe_nvfp4_gate_up_kernel");
     auto p_moe_down = g_ctx.pso("qwen4_moe_nvfp4_down_kernel");
+    auto p_moe_gu2 = g_ctx.pso("qwen4_moe_nvfp4_gate_up_2row_kernel");
+    auto p_moe_down2 = g_ctx.pso("qwen4_moe_nvfp4_down_2row_kernel");
     auto p_swiglu = g_ctx.pso("qwen4_swiglu_kernel");
     auto p_add_sh = g_ctx.pso("qwen4_add_gated_shared_kernel");
     auto p_am1 = g_ctx.pso("qwen4_argmax_stage1_kernel");
@@ -6803,6 +6805,38 @@ static void test_qwen4_metal_kernels_parity() {
         [e dispatchThreadgroups:MTLSizeMake((T * D + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [e endEncoding];
         EXPECT_TRUE(g_ctx.run_cb(cb));
+
+        // Also verify 2-row NVFP4 MoE kernels match 1-row kernels tightly
+        auto b_act2 = g_ctx.buf(T * K * inter * 2);
+        auto b_mo2 = g_ctx.buf(T * D * 2);
+        cb = [g_ctx.q commandBuffer];
+        e = [cb computeCommandEncoder];
+        [e setComputePipelineState:p_moe_gu2];
+        [e setBuffer:b_x offset:0 atIndex:0]; [e setBuffer:b_tids offset:0 atIndex:1];
+        [e setBuffer:b_wg offset:0 atIndex:2]; [e setBuffer:b_wgsc offset:0 atIndex:3]; [e setBuffer:b_wggs offset:0 atIndex:4];
+        [e setBuffer:b_wu offset:0 atIndex:5]; [e setBuffer:b_wusc offset:0 atIndex:6]; [e setBuffer:b_wugs offset:0 atIndex:7];
+        [e setBuffer:b_act2 offset:0 atIndex:8]; [e setBytes:&mp length:sizeof(mp) atIndex:9];
+        [e dispatchThreadgroups:MTLSizeMake(T * K, (inter + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [e setComputePipelineState:p_moe_down2];
+        [e setBuffer:b_act2 offset:0 atIndex:0]; [e setBuffer:b_tids offset:0 atIndex:1]; [e setBuffer:b_twts offset:0 atIndex:2];
+        [e setBuffer:b_wd offset:0 atIndex:3]; [e setBuffer:b_wdsc offset:0 atIndex:4]; [e setBuffer:b_wdgs offset:0 atIndex:5];
+        [e setBuffer:b_mo2 offset:0 atIndex:6]; [e setBytes:&mp length:sizeof(mp) atIndex:7];
+        [e dispatchThreadgroups:MTLSizeMake(T, (D + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [e setComputePipelineState:p_add_sh];
+        [e setBuffer:b_mo2 offset:0 atIndex:0]; [e setBuffer:b_sho offset:0 atIndex:1]; [e setBuffer:b_shg offset:0 atIndex:2];
+        [e setBytes:&asp length:sizeof(asp) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((T * D + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e endEncoding];
+        EXPECT_TRUE(g_ctx.run_cb(cb));
+        {
+            const uint16_t* g_mo1 = (const uint16_t*)b_mo.contents;
+            const uint16_t* g_mo2 = (const uint16_t*)b_mo2.contents;
+            for (uint32_t i = 0; i < T * D; ++i) {
+                EXPECT_TRUE(std::fabs(bf16_to_f32(g_mo1[i]) - bf16_to_f32(g_mo2[i])) < 1e-2f);
+            }
+        }
 
         const uint16_t* g_mo = (const uint16_t*)b_mo.contents;
         for (uint32_t t = 0; t < T; ++t) {
