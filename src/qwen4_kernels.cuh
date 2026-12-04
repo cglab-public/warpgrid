@@ -75,7 +75,7 @@ void launch_qwen4_gated_delta_rule(
     const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias,
     float* state, __nv_bfloat16* out,
     int T, int num_k_heads, int num_v_heads, int head_dim, cudaStream_t stream,
-    __nv_bfloat16* snap_states = nullptr);
+    float* snap_states = nullptr);
 
 // Restore BF16 DeltaNet snapshot -> FP32 state
 void launch_qwen4_bf16_to_f32(
@@ -252,7 +252,7 @@ void launch_qwen4_gated_delta_rule_batch(
     float* const* d_states,         // [B] each [num_v_heads, 128, 128] FP32
     __nv_bfloat16* out,             // [B * L, val_dim]
     int B, int L, int num_k_heads, int num_v_heads, int head_dim, cudaStream_t stream,
-    __nv_bfloat16* const* d_snap_states = nullptr);
+    float* const* d_snap_states = nullptr);
 
 void launch_qwen4_attn_qk_prep_batch(
     const __nv_bfloat16* q_proj_out,

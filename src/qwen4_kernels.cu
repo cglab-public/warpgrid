@@ -396,7 +396,7 @@ __global__ void qwen4_gated_delta_rule_kernel(
     float* __restrict__ state, // [num_v_heads, 128, 128]
     __nv_bfloat16* __restrict__ out, // [T, num_v_heads, 128]
     int T, int num_k_heads, int num_v_heads, int head_dim,
-    __nv_bfloat16* __restrict__ snap_states) {
+    float* __restrict__ snap_states) {
     // 4 blocks per v-head -> 128 blocks total, 32 columns/block, 4 threads/column (32 floats/thread, zero register spill!)
     int hv = blockIdx.x;
     int col_blk = blockIdx.y; // 0..3
@@ -468,10 +468,10 @@ __global__ void qwen4_gated_delta_rule_kernel(
             out[(size_t)t * val_dim + hv * 128 + j] = __float2bfloat16(o_j);
         }
         if (snap_states && t < T - 1) {
-            __nv_bfloat16* S_snap = snap_states + ((size_t)t * num_v_heads + hv) * head_dim * head_dim;
+            float* S_snap = snap_states + ((size_t)t * num_v_heads + hv) * head_dim * head_dim;
             #pragma unroll 4
             for (int r = 0; r < 32; ++r) {
-                S_snap[(i_base + r) * 128 + j] = __float2bfloat16(s_reg[r]);
+                S_snap[(i_base + r) * 128 + j] = s_reg[r];
             }
         }
         __syncthreads();
@@ -488,7 +488,7 @@ void launch_qwen4_gated_delta_rule(
     const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias,
     float* state, __nv_bfloat16* out,
     int T, int num_k_heads, int num_v_heads, int head_dim, cudaStream_t stream,
-    __nv_bfloat16* snap_states) {
+    float* snap_states) {
     dim3 grid(num_v_heads, 4);
     qwen4_gated_delta_rule_kernel<<<grid, 128, 0, stream>>>(
         qkv_conv, a, b, A_log, dt_bias, state, out, T, num_k_heads, num_v_heads, head_dim, snap_states);
@@ -808,9 +808,14 @@ __global__ void qwen4_qsa_topk_groups_kernel(
     __shared__ float s_val[256];
     __shared__ int32_t s_idx[256];
     // Iterative top-k in chunks: find max, mark selected in shared or use threshold binary search!
-    // Binary search on score threshold in 24 iterations -> O(complete_groups / 256 * 24) = super fast!
+    const int sink_groups = min(4, complete_groups);
+    const int local_start = max(sink_groups, complete_groups - 16);
+    const int reserved = sink_groups + (complete_groups - local_start);
+    const int rem_budget = max(0, group_budget - reserved);
+
+    // Binary search on score threshold over non-reserved middle groups [sink_groups, local_start)
     float local_min = FLT_MAX, local_max = -FLT_MAX;
-    for (int g = threadIdx.x; g < complete_groups; g += blockDim.x) {
+    for (int g = sink_groups + threadIdx.x; g < local_start; g += blockDim.x) {
         float v = row[g];
         if (v < local_min) local_min = v;
         if (v > local_max) local_max = v;
@@ -833,7 +838,7 @@ __global__ void qwen4_qsa_topk_groups_kernel(
     for (int it = 0; it < 24; ++it) {
         float mid = 0.5f * (lo + hi);
         int cnt = 0;
-        for (int g = threadIdx.x; g < complete_groups; g += blockDim.x) {
+        for (int g = sink_groups + threadIdx.x; g < local_start; g += blockDim.x) {
             if (row[g] >= mid) ++cnt;
         }
         s_idx[threadIdx.x] = cnt;
@@ -842,32 +847,28 @@ __global__ void qwen4_qsa_topk_groups_kernel(
             if (threadIdx.x < s) s_idx[threadIdx.x] += s_idx[threadIdx.x + s];
             __syncthreads();
         }
-        if (s_idx[0] >= group_budget) lo = mid;
+        if (s_idx[0] >= rem_budget) lo = mid;
         else hi = mid;
     }
     float thresh = lo;
 
-    __shared__ int write_pos;
-    if (threadIdx.x == 0) write_pos = 0;
-    __syncthreads();
-    // Pass 1: strictly > thresh
-    for (int g = threadIdx.x; g < complete_groups; g += blockDim.x) {
-        if (row[g] > thresh) {
-            int p = atomicAdd(&write_pos, 1);
-            if (p < group_budget) out[p] = g;
+    // Deterministic top-K group selection with recency-first tie-breaking.
+    // Always preserve attention sinks (first 4 groups) and recent local window (last 16 groups)
+    // so QSA never blinds the model to the system header or immediately preceding context.
+    if (threadIdx.x == 0) {
+        int wp = 0;
+        for (int g = 0; g < sink_groups && wp < group_budget; ++g) out[wp++] = g;
+        for (int g = local_start; g < complete_groups && wp < group_budget; ++g) out[wp++] = g;
+
+        // Pass 1: strictly > thresh (scan newest -> oldest for deterministic order)
+        for (int g = local_start - 1; g >= sink_groups && wp < group_budget; --g) {
+            if (row[g] > thresh) out[wp++] = g;
         }
-    }
-    __syncthreads();
-    // Pass 2: == thresh to fill remaining
-    for (int g = threadIdx.x; g < complete_groups; g += blockDim.x) {
-        if (row[g] == thresh) {
-            int p = atomicAdd(&write_pos, 1);
-            if (p < group_budget) out[p] = g;
+        // Pass 2: == thresh (newest -> oldest so ties prefer recent context deterministically)
+        for (int g = local_start - 1; g >= sink_groups && wp < group_budget; --g) {
+            if (row[g] == thresh) out[wp++] = g;
         }
-    }
-    __syncthreads();
-    for (int i = write_pos + threadIdx.x; i < group_budget; i += blockDim.x) {
-        out[i] = -1;
+        while (wp < group_budget) out[wp++] = -1;
     }
 }
 
@@ -2254,7 +2255,7 @@ __global__ void qwen4_gated_delta_rule_batch_kernel(
     float* const* __restrict__ d_states,
     __nv_bfloat16* __restrict__ out,
     int L, int num_k_heads, int num_v_heads, int head_dim,
-    __nv_bfloat16* const* __restrict__ d_snap_states) {
+    float* const* __restrict__ d_snap_states) {
     int hv = blockIdx.x;
     int col_blk = blockIdx.y; // 0..3
     int b = blockIdx.z;
@@ -2270,7 +2271,7 @@ __global__ void qwen4_gated_delta_rule_batch_kernel(
     int qkv_stride = key_dim * 2 + val_dim;
 
     float* S_head = d_states[b] + (size_t)hv * head_dim * head_dim;
-    __nv_bfloat16* snap_states = d_snap_states ? d_snap_states[b] : nullptr;
+    float* snap_states = d_snap_states ? d_snap_states[b] : nullptr;
 
     float s_reg[32];
     #pragma unroll 4
@@ -2326,9 +2327,9 @@ __global__ void qwen4_gated_delta_rule_batch_kernel(
 
         if (sub == 0) out[(size_t)gt * val_dim + hv * 128 + j] = __float2bfloat16(o_j);
         if (snap_states && t < L - 1) {
-            __nv_bfloat16* S_snap = snap_states + ((size_t)t * num_v_heads + hv) * head_dim * head_dim;
+            float* S_snap = snap_states + ((size_t)t * num_v_heads + hv) * head_dim * head_dim;
             #pragma unroll 4
-            for (int r = 0; r < 32; ++r) S_snap[(i_base + r) * 128 + j] = __float2bfloat16(s_reg[r]);
+            for (int r = 0; r < 32; ++r) S_snap[(i_base + r) * 128 + j] = s_reg[r];
         }
         __syncthreads();
     }
@@ -2342,7 +2343,7 @@ void launch_qwen4_gated_delta_rule_batch(
     const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias,
     float* const* d_states, __nv_bfloat16* out,
     int B, int L, int num_k_heads, int num_v_heads, int head_dim, cudaStream_t stream,
-    __nv_bfloat16* const* d_snap_states) {
+    float* const* d_snap_states) {
     dim3 grid(num_v_heads, 4, B);
     qwen4_gated_delta_rule_batch_kernel<<<grid, 128, 0, stream>>>(
         qkv_conv, a, b, A_log, dt_bias, d_states, out, L, num_k_heads, num_v_heads, head_dim, d_snap_states);

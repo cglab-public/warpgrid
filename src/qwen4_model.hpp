@@ -131,7 +131,7 @@ struct Qwen4SlotState {
     __nv_bfloat16* ple_conv_state = nullptr;    // [9, 8192]
 
     // Per-slot speculative verify rollback snapshots (L <= 8, allocated when DFlash2 is loaded)
-    std::vector<__nv_bfloat16*> verify_ssm_snaps;      // [30] each [7, 32, 128, 128] BF16
+    std::vector<float*> verify_ssm_snaps;              // [30] each [7, 32, 128, 128] FP32
     std::vector<__nv_bfloat16*> verify_conv_snaps;     // [30] each [8, 3, 8192] BF16
     std::vector<__nv_bfloat16*> verify_qsa_tail_snaps; // [10] each [7, 4, 128] BF16
     __nv_bfloat16* verify_ple_conv_snaps = nullptr;    // [8, 9, 8192]
@@ -280,7 +280,7 @@ public:
     __nv_bfloat16** d_batch_conv_ptrs = nullptr;
     __nv_bfloat16** d_batch_conv_snap_ptrs = nullptr;
     float**         d_batch_ssm_ptrs = nullptr;
-    __nv_bfloat16** d_batch_ssm_snap_ptrs = nullptr;
+    float**         d_batch_ssm_snap_ptrs = nullptr;
     __nv_bfloat16** d_batch_k_ptrs = nullptr;
     __nv_bfloat16** d_batch_v_ptrs = nullptr;
     __nv_bfloat16** d_batch_qsa_tail_ptrs = nullptr;
@@ -290,7 +290,7 @@ public:
     std::vector<__nv_bfloat16*> h_batch_conv_ptrs;
     std::vector<__nv_bfloat16*> h_batch_conv_snap_ptrs;
     std::vector<float*>         h_batch_ssm_ptrs;
-    std::vector<__nv_bfloat16*> h_batch_ssm_snap_ptrs;
+    std::vector<float*>         h_batch_ssm_snap_ptrs;
     std::vector<__nv_bfloat16*> h_batch_k_ptrs;
     std::vector<__nv_bfloat16*> h_batch_v_ptrs;
     std::vector<__nv_bfloat16*> h_batch_qsa_tail_ptrs;
