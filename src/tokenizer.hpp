@@ -1,5 +1,6 @@
 #pragma once
 #include "json.hpp"
+#include "unicode_tables.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <fstream>
@@ -17,6 +18,7 @@ class Tokenizer {
     std::unordered_map<std::string, int32_t> merges_;
     std::vector<std::pair<std::string, int32_t>> special_tokens_;
     std::unordered_map<int32_t, std::string> special_id_to_str_;
+    bool ignore_merges_ = false;
 
     // GPT-2 ByteLevel mapping: byte [0..255] <-> UTF-8 string
     std::string byte_to_u8_[256];
@@ -79,6 +81,13 @@ class Tokenizer {
     void bpe_encode_piece(const std::string& piece, std::vector<int32_t>& out) const {
         if (piece.empty()) return;
         std::string bpe = bytes_to_bpe_str(piece);
+        if (ignore_merges_) {
+            auto whole = vocab_.find(bpe);
+            if (whole != vocab_.end()) {
+                out.push_back(whole->second);
+                return;
+            }
+        }
         // Split into UTF-8 symbols
         std::vector<std::string> syms;
         for (size_t i = 0; i < bpe.size(); ) {
@@ -118,6 +127,356 @@ class Tokenizer {
         }
     }
 
+    // Qwen4 / Qwen3.5 exact tiktoken pre-tokenizer:
+    // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+    static uint32_t decode_utf8_cp(const std::string& s, size_t i, size_t& clen) {
+        size_t n = s.size();
+        unsigned char c0 = (unsigned char)s[i];
+        if (c0 < 0x80) { clen = 1; return c0; }
+        if ((c0 & 0xE0) == 0xC0 && i + 1 < n && ((unsigned char)s[i + 1] & 0xC0) == 0x80) {
+            clen = 2;
+            return ((uint32_t)(c0 & 0x1F) << 6) | (uint32_t)((unsigned char)s[i + 1] & 0x3F);
+        }
+        if ((c0 & 0xF0) == 0xE0 && i + 2 < n &&
+            ((unsigned char)s[i + 1] & 0xC0) == 0x80 && ((unsigned char)s[i + 2] & 0xC0) == 0x80) {
+            clen = 3;
+            return ((uint32_t)(c0 & 0x0F) << 12) | ((uint32_t)((unsigned char)s[i + 1] & 0x3F) << 6) |
+                   (uint32_t)((unsigned char)s[i + 2] & 0x3F);
+        }
+        if ((c0 & 0xF8) == 0xF0 && i + 3 < n &&
+            ((unsigned char)s[i + 1] & 0xC0) == 0x80 && ((unsigned char)s[i + 2] & 0xC0) == 0x80 &&
+            ((unsigned char)s[i + 3] & 0xC0) == 0x80) {
+            clen = 4;
+            return ((uint32_t)(c0 & 0x07) << 18) | ((uint32_t)((unsigned char)s[i + 1] & 0x3F) << 12) |
+                   ((uint32_t)((unsigned char)s[i + 2] & 0x3F) << 6) | (uint32_t)((unsigned char)s[i + 3] & 0x3F);
+        }
+        clen = 1;
+        return c0;
+    }
+
+    static bool u_is_ws(uint32_t cp) {
+        return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f' ||
+               cp == 0x0085 || cp == 0x00A0 || cp == 0x1680 ||
+               (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 ||
+               cp == 0x202F || cp == 0x205F || cp == 0x3000;
+    }
+
+    static bool u_is_number(uint32_t cp) { return unicode_is_number(cp); }
+    static bool u_is_mark(uint32_t cp)   { return unicode_is_mark(cp); }
+    static bool u_is_letter(uint32_t cp) { return unicode_is_letter(cp); }
+
+public:
+    static void pretokenize_qwen4(const std::string& text, std::vector<std::string>& pieces) {
+        size_t i = 0, n = text.size();
+        auto ascii_lower = [](char ch) -> char {
+            return (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : ch;
+        };
+        auto is_lm = [](uint32_t cp) { return u_is_letter(cp) || u_is_mark(cp); };
+        auto is_punct = [](uint32_t cp) { return !u_is_ws(cp) && !u_is_letter(cp) && !u_is_mark(cp) && !u_is_number(cp); };
+
+        while (i < n) {
+            // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+            if (text[i] == '\'' && i + 1 < n) {
+                char c1 = ascii_lower(text[i + 1]);
+                if (i + 2 < n) {
+                    char c2 = ascii_lower(text[i + 2]);
+                    if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                        pieces.push_back(text.substr(i, 3));
+                        i += 3;
+                        continue;
+                    }
+                }
+                if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+                    pieces.push_back(text.substr(i, 2));
+                    i += 2;
+                    continue;
+                }
+            }
+
+            size_t clen = 0;
+            uint32_t cp = decode_utf8_cp(text, i, clen);
+
+            // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+            if (is_lm(cp)) {
+                size_t j = i + clen;
+                while (j < n) {
+                    size_t nlen = 0;
+                    uint32_t ncp = decode_utf8_cp(text, j, nlen);
+                    if (!is_lm(ncp)) break;
+                    j += nlen;
+                }
+                pieces.push_back(text.substr(i, j - i));
+                i = j;
+                continue;
+            }
+            if (cp != '\r' && cp != '\n' && !u_is_number(cp) && i + clen < n) {
+                size_t nlen = 0;
+                uint32_t ncp = decode_utf8_cp(text, i + clen, nlen);
+                if (is_lm(ncp)) {
+                    size_t j = i + clen + nlen;
+                    while (j < n) {
+                        size_t mlen = 0;
+                        uint32_t mcp = decode_utf8_cp(text, j, mlen);
+                        if (!is_lm(mcp)) break;
+                        j += mlen;
+                    }
+                    pieces.push_back(text.substr(i, j - i));
+                    i = j;
+                    continue;
+                }
+            }
+
+            // 3. \p{N} (single digit)
+            if (u_is_number(cp)) {
+                pieces.push_back(text.substr(i, clen));
+                i += clen;
+                continue;
+            }
+
+            // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+            if (cp == ' ' && i + 1 < n) {
+                size_t nlen = 0;
+                uint32_t ncp = decode_utf8_cp(text, i + 1, nlen);
+                if (is_punct(ncp)) {
+                    size_t j = i + 1 + nlen;
+                    while (j < n) {
+                        size_t mlen = 0;
+                        uint32_t mcp = decode_utf8_cp(text, j, mlen);
+                        if (!is_punct(mcp)) break;
+                        j += mlen;
+                    }
+                    while (j < n && (text[j] == '\r' || text[j] == '\n')) ++j;
+                    pieces.push_back(text.substr(i, j - i));
+                    i = j;
+                    continue;
+                }
+            }
+            if (is_punct(cp)) {
+                size_t j = i + clen;
+                while (j < n) {
+                    size_t mlen = 0;
+                    uint32_t mcp = decode_utf8_cp(text, j, mlen);
+                    if (!is_punct(mcp)) break;
+                    j += mlen;
+                }
+                while (j < n && (text[j] == '\r' || text[j] == '\n')) ++j;
+                pieces.push_back(text.substr(i, j - i));
+                i = j;
+                continue;
+            }
+
+            // 5. \s*[\r\n]+   6. \s+(?!\S)   7. \s+
+            if (u_is_ws(cp)) {
+                size_t j = i;
+                size_t last_nl_end = i;
+                size_t last_ws_start = i;
+                while (j < n) {
+                    size_t mlen = 0;
+                    uint32_t mcp = decode_utf8_cp(text, j, mlen);
+                    if (!u_is_ws(mcp)) break;
+                    last_ws_start = j;
+                    j += mlen;
+                    if (mcp == '\r' || mcp == '\n') last_nl_end = j;
+                }
+                if (last_nl_end > i) {
+                    pieces.push_back(text.substr(i, last_nl_end - i));
+                    i = last_nl_end;
+                } else if (j == n) {
+                    pieces.push_back(text.substr(i, j - i));
+                    i = j;
+                } else if (last_ws_start > i) {
+                    pieces.push_back(text.substr(i, last_ws_start - i));
+                    i = last_ws_start;
+                } else {
+                    pieces.push_back(text.substr(i, j - i));
+                    i = j;
+                }
+                continue;
+            }
+
+            // Fallback (unreachable)
+            pieces.push_back(text.substr(i, clen));
+            i += clen;
+        }
+    }
+
+    // Inkling-2-Mini / OpenAI o200k_base exact pre-tokenizer:
+    // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    // |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    // |\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+    static void pretokenize_o200k(const std::string& text, std::vector<std::string>& pieces) {
+        size_t i = 0, n = text.size();
+        auto ascii_lower = [](char ch) -> char {
+            return (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : ch;
+        };
+        auto is_lm = [](uint32_t cp) { return unicode_is_letter(cp) || unicode_is_mark(cp); };
+        auto is_upper_cls = [&](uint32_t cp) { return is_lm(cp) && !unicode_is_lower(cp); };
+        auto is_lower_cls = [&](uint32_t cp) { return is_lm(cp) && !unicode_is_upper_title(cp); };
+        auto is_punct_o200k = [](uint32_t cp) { return !u_is_ws(cp) && !unicode_is_letter(cp) && !unicode_is_number(cp); };
+
+        auto match_contraction = [&](size_t pos) -> size_t {
+            if (pos < n && text[pos] == '\'' && pos + 1 < n) {
+                char c1 = ascii_lower(text[pos + 1]);
+                if (pos + 2 < n) {
+                    char c2 = ascii_lower(text[pos + 2]);
+                    if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                        return pos + 3;
+                    }
+                }
+                if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+                    return pos + 2;
+                }
+            }
+            return pos;
+        };
+
+        auto try_branch1 = [&](size_t p) -> size_t {
+            size_t j = p;
+            size_t last_l_end = 0;
+            while (j < n) {
+                size_t mlen = 0;
+                uint32_t mcp = decode_utf8_cp(text, j, mlen);
+                if (!is_upper_cls(mcp)) break;
+                j += mlen;
+                if (is_lower_cls(mcp)) last_l_end = j;
+            }
+            size_t u_end = j;
+            while (j < n) {
+                size_t mlen = 0;
+                uint32_t mcp = decode_utf8_cp(text, j, mlen);
+                if (!is_lower_cls(mcp)) break;
+                j += mlen;
+            }
+            if (j > u_end) return match_contraction(j);
+            if (last_l_end > p) return match_contraction(last_l_end);
+            return 0;
+        };
+
+        auto try_branch2 = [&](size_t p) -> size_t {
+            size_t j = p;
+            while (j < n) {
+                size_t mlen = 0;
+                uint32_t mcp = decode_utf8_cp(text, j, mlen);
+                if (!is_upper_cls(mcp)) break;
+                j += mlen;
+            }
+            if (j == p) return 0;
+            while (j < n) {
+                size_t mlen = 0;
+                uint32_t mcp = decode_utf8_cp(text, j, mlen);
+                if (!is_lower_cls(mcp)) break;
+                j += mlen;
+            }
+            return match_contraction(j);
+        };
+
+        while (i < n) {
+            size_t clen = 0;
+            uint32_t cp = decode_utf8_cp(text, i, clen);
+            bool can_prefix = (cp != '\r' && cp != '\n' && !unicode_is_letter(cp) && !unicode_is_number(cp));
+
+            // 1. [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|...)?
+            size_t end = 0;
+            if (can_prefix && i + clen < n) end = try_branch1(i + clen);
+            if (!end) end = try_branch1(i);
+            if (end) {
+                pieces.push_back(text.substr(i, end - i));
+                i = end;
+                continue;
+            }
+
+            // 2. [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|...)?
+            if (can_prefix && i + clen < n) end = try_branch2(i + clen);
+            if (!end) end = try_branch2(i);
+            if (end) {
+                pieces.push_back(text.substr(i, end - i));
+                i = end;
+                continue;
+            }
+
+            // 3. \p{N}{1,3}
+            if (unicode_is_number(cp)) {
+                size_t j = i + clen;
+                int cnt = 1;
+                while (j < n && cnt < 3) {
+                    size_t mlen = 0;
+                    uint32_t mcp = decode_utf8_cp(text, j, mlen);
+                    if (!unicode_is_number(mcp)) break;
+                    j += mlen;
+                    ++cnt;
+                }
+                pieces.push_back(text.substr(i, j - i));
+                i = j;
+                continue;
+            }
+
+            // 4.  ?[^\s\p{L}\p{N}]+[\r\n/]*
+            if (cp == ' ' && i + 1 < n) {
+                size_t nlen = 0;
+                uint32_t ncp = decode_utf8_cp(text, i + 1, nlen);
+                if (is_punct_o200k(ncp)) {
+                    size_t j = i + 1 + nlen;
+                    while (j < n) {
+                        size_t mlen = 0;
+                        uint32_t mcp = decode_utf8_cp(text, j, mlen);
+                        if (!is_punct_o200k(mcp)) break;
+                        j += mlen;
+                    }
+                    while (j < n && (text[j] == '\r' || text[j] == '\n' || text[j] == '/')) ++j;
+                    pieces.push_back(text.substr(i, j - i));
+                    i = j;
+                    continue;
+                }
+            }
+            if (is_punct_o200k(cp)) {
+                size_t j = i + clen;
+                while (j < n) {
+                    size_t mlen = 0;
+                    uint32_t mcp = decode_utf8_cp(text, j, mlen);
+                    if (!is_punct_o200k(mcp)) break;
+                    j += mlen;
+                }
+                while (j < n && (text[j] == '\r' || text[j] == '\n' || text[j] == '/')) ++j;
+                pieces.push_back(text.substr(i, j - i));
+                i = j;
+                continue;
+            }
+
+            // 5. \s*[\r\n]+   6. \s+(?!\S)   7. \s+
+            if (u_is_ws(cp)) {
+                size_t j = i;
+                size_t last_nl_end = i;
+                size_t last_ws_start = i;
+                while (j < n) {
+                    size_t mlen = 0;
+                    uint32_t mcp = decode_utf8_cp(text, j, mlen);
+                    if (!u_is_ws(mcp)) break;
+                    last_ws_start = j;
+                    j += mlen;
+                    if (mcp == '\r' || mcp == '\n') last_nl_end = j;
+                }
+                if (last_nl_end > i) {
+                    pieces.push_back(text.substr(i, last_nl_end - i));
+                    i = last_nl_end;
+                } else if (j == n) {
+                    pieces.push_back(text.substr(i, j - i));
+                    i = j;
+                } else if (last_ws_start > i) {
+                    pieces.push_back(text.substr(i, last_ws_start - i));
+                    i = last_ws_start;
+                } else {
+                    pieces.push_back(text.substr(i, j - i));
+                    i = j;
+                }
+                continue;
+            }
+
+            pieces.push_back(text.substr(i, clen));
+            i += clen;
+        }
+    }
+
+private:
     // Simple GPT-4o / cl100k-style pre-tokenizer splitting ASCII words, numbers, punctuation, whitespace
     static void pretokenize_plain(const std::string& text, std::vector<std::string>& pieces) {
         size_t i = 0, n = text.size();
@@ -211,7 +570,10 @@ public:
         ss << f.rdbuf();
         auto root = json::parse(ss.str());
 
-        const auto& vocab = root["model"]["vocab"];
+        const auto& model_obj = root["model"];
+        ignore_merges_ = model_obj.contains("ignore_merges") && model_obj["ignore_merges"].is_bool() &&
+                         model_obj["ignore_merges"].as_bool();
+        const auto& vocab = model_obj["vocab"];
         int32_t max_id = 0;
         for (const auto& kv : vocab.obj) {
             int32_t id = kv.second.as_int();
@@ -258,7 +620,8 @@ public:
         if (text.empty()) return;
         if (!allow_special) {
             std::vector<std::string> pieces;
-            pretokenize_plain(text, pieces);
+            if (chat_template == ChatTemplate::Qwen4) pretokenize_qwen4(text, pieces);
+            else pretokenize_o200k(text, pieces);
             for (const auto& pc : pieces) bpe_encode_piece(pc, ids);
             return;
         }
@@ -278,7 +641,8 @@ public:
             std::string chunk = (next_pos == std::string::npos) ? text.substr(pos) : text.substr(pos, next_pos - pos);
             if (!chunk.empty()) {
                 std::vector<std::string> pieces;
-                pretokenize_plain(chunk, pieces);
+                if (chat_template == ChatTemplate::Qwen4) pretokenize_qwen4(chunk, pieces);
+                else pretokenize_o200k(chunk, pieces);
                 for (const auto& pc : pieces) bpe_encode_piece(pc, ids);
             }
             if (next_pos == std::string::npos) break;
@@ -578,14 +942,16 @@ public:
         }
         if (has_tools) {
             if (!lead_sys.empty()) emit_literal("\n\n");
-            emit_literal("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+            emit_special("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
                          "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
             for (const auto& t : req["tools"].arr) {
-                emit_literal(json::dump(t) + "\n");
+                emit_literal(json::dump(t));
+                emit_special("\n");
             }
-            emit_literal("</tools>\n\nIf you choose to call a function, use exactly this format:\n"
-                         "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
-                         "{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+            emit_special("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n");
+            emit_literal("<function={function-name}>\n<parameter={parameter-name}>\n"
+                         "{parameter-value}\n</parameter>\n</function>\n");
+            emit_special("</tool_call>");
         }
         if (!lead_sys.empty() || has_tools) {
             emit_literal("\n\n");
@@ -603,16 +969,24 @@ public:
                 emit_literal(content);
                 emit_special("<|im_end|>\n");
             } else if (role == "assistant") {
+                auto trim_outer = [](std::string s) -> std::string {
+                    size_t a = 0;
+                    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+                    size_t b = s.size();
+                    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+                    return s.substr(a, b - a);
+                };
                 std::string reasoning;
                 if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) {
-                    reasoning = m["reasoning_content"].as_str();
+                    reasoning = trim_outer(m["reasoning_content"].as_str());
                 } else if (m.contains("reasoning") && m["reasoning"].is_string()) {
-                    reasoning = m["reasoning"].as_str();
+                    reasoning = trim_outer(m["reasoning"].as_str());
                 }
+                std::string trimmed_content = trim_outer(content);
                 emit_special("<|im_start|>assistant\n<think>");
                 if (!reasoning.empty()) emit_literal(reasoning);
                 emit_special("</think>");
-                if (!content.empty()) emit_literal(content);
+                if (!trimmed_content.empty()) emit_literal(trimmed_content);
                 if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
                     for (const auto& tc : m["tool_calls"].arr) {
                         std::string fname;
@@ -627,36 +1001,31 @@ public:
                             }
                         }
                         if (fname.empty()) continue;
-                        emit_literal("\n");
-                        emit_special("<tool_call>");
-                        emit_literal("\n<function=" + fname + ">\n");
+                        emit_special("<tool_call>\n");
+                        std::string body = "<function=" + fname + ">\n";
                         try {
                             auto aobj = fargs_str.empty() ? json::Value{} : json::parse(fargs_str);
                             if (aobj.is_object()) {
                                 for (const auto& kv : aobj.obj) {
                                     std::string vstr = kv.second.is_string() ? kv.second.as_str() : json::dump(kv.second);
-                                    emit_literal("<parameter=" + kv.first + ">\n" + vstr + "\n</parameter>\n");
+                                    body += "<parameter=" + kv.first + ">\n" + vstr + "\n</parameter>\n";
                                 }
                             }
                         } catch (...) {
                             if (!fargs_str.empty()) {
-                                emit_literal("<parameter=input>\n" + fargs_str + "\n</parameter>\n");
+                                body += "<parameter=input>\n" + fargs_str + "\n</parameter>\n";
                             }
                         }
-                        emit_literal("</function>\n");
+                        body += "</function>\n";
+                        emit_literal(body);
                         emit_special("</tool_call>");
                     }
                 }
                 emit_special("<|im_end|>\n");
             } else if (role == "tool") {
-                bool prev_is_tool = (mi > 0 && msgs.arr[mi - 1]["role"].as_str() == "tool");
-                bool next_is_tool = (mi + 1 < msgs.arr.size() && msgs.arr[mi + 1]["role"].as_str() == "tool");
-                if (!prev_is_tool) emit_special("<|im_start|>user\n");
-                emit_special("<tool_response>");
-                emit_literal("\n" + content + "\n");
-                emit_special("</tool_response>");
-                emit_literal("\n");
-                if (!next_is_tool) emit_special("<|im_end|>\n");
+                emit_special("<|im_start|>tool\n");
+                emit_literal(content);
+                emit_special("\n<|im_end|>\n");
             }
         }
         emit_special("<|im_start|>assistant\n<think>");

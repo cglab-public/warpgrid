@@ -3241,7 +3241,108 @@ static void test_qwen4_xml_tool_call_and_multiturn() {
     std::string rendered;
     for (const auto& s : segs) rendered += s.text;
     EXPECT_TRUE(rendered.find("<tool_call>\n<function=bash>\n<parameter=command>\nls /tmp\n</parameter>\n</function>\n</tool_call>") != std::string::npos);
-    EXPECT_TRUE(rendered.find("<|im_start|>user\n<tool_response>\na.txt\nb.txt\n</tool_response>\n<tool_response>\nok\n</tool_response>\n<|im_end|>\n") != std::string::npos);
+    EXPECT_TRUE(rendered.find("<|im_start|>tool\na.txt\nb.txt\n<|im_end|>\n<|im_start|>tool\nok\n<|im_end|>\n") != std::string::npos);
+}
+
+static void test_qwen4_pretokenizer_parity() {
+    auto split = [](const std::string& s) {
+        std::vector<std::string> pcs;
+        ink::Tokenizer::pretokenize_qwen4(s, pcs);
+        return pcs;
+    };
+    // Exact README-tokenizer.md example: space attaches to '<'
+    {
+        auto pcs = split("lists. <think>");
+        EXPECT_EQ(pcs.size(), (size_t)5);
+        EXPECT_EQ(pcs[0], std::string("lists"));
+        EXPECT_EQ(pcs[1], std::string("."));
+        EXPECT_EQ(pcs[2], std::string(" <"));
+        EXPECT_EQ(pcs[3], std::string("think"));
+        EXPECT_EQ(pcs[4], std::string(">"));
+    }
+    // Unix path: '/' attaches to following word
+    {
+        auto pcs = split("/Users/daniel/warpgrid");
+        EXPECT_EQ(pcs.size(), (size_t)3);
+        EXPECT_EQ(pcs[0], std::string("/Users"));
+        EXPECT_EQ(pcs[1], std::string("/daniel"));
+        EXPECT_EQ(pcs[2], std::string("/warpgrid"));
+    }
+    // CLI flags + single digits: " -" and " |" stay attached, digits split individually
+    {
+        auto pcs = split("grep -ril | head -20");
+        EXPECT_EQ(pcs.size(), (size_t)8);
+        EXPECT_EQ(pcs[0], std::string("grep"));
+        EXPECT_EQ(pcs[1], std::string(" -"));
+        EXPECT_EQ(pcs[2], std::string("ril"));
+        EXPECT_EQ(pcs[3], std::string(" |"));
+        EXPECT_EQ(pcs[4], std::string(" head"));
+        EXPECT_EQ(pcs[5], std::string(" -"));
+        EXPECT_EQ(pcs[6], std::string("2"));
+        EXPECT_EQ(pcs[7], std::string("0"));
+    }
+    // Contractions, emoji (non-letter), and em-dash (non-letter)
+    {
+        auto pcs = split("Repo's \xF0\x9F\x91\x8D \xE2\x80\x94 ok");
+        EXPECT_EQ(pcs.size(), (size_t)5);
+        EXPECT_EQ(pcs[0], std::string("Repo"));
+        EXPECT_EQ(pcs[1], std::string("'s"));
+        EXPECT_EQ(pcs[2], std::string(" \xF0\x9F\x91\x8D"));
+        EXPECT_EQ(pcs[3], std::string(" \xE2\x80\x94"));
+        EXPECT_EQ(pcs[4], std::string(" ok"));
+    }
+    // Exact Unicode letter categories: U+3005 (々 Lm), U+212A (K Lu), U+10400 (𐐀 Lu)
+    {
+        auto pcs = split("\xE4\xBA\xBA\xE3\x80\x85 a\xE2\x84\xAA" "b a\xF0\x90\x90\x80" "b");
+        EXPECT_EQ(pcs.size(), (size_t)3);
+        EXPECT_EQ(pcs[0], std::string("\xE4\xBA\xBA\xE3\x80\x85"));
+        EXPECT_EQ(pcs[1], std::string(" a\xE2\x84\xAA" "b"));
+        EXPECT_EQ(pcs[2], std::string(" a\xF0\x90\x90\x80" "b"));
+    }
+}
+
+static void test_o200k_pretokenizer_parity() {
+    auto split = [](const std::string& s) {
+        std::vector<std::string> pcs;
+        ink::Tokenizer::pretokenize_o200k(s, pcs);
+        return pcs;
+    };
+    // camelCase splits, TitleCase + contractions attach, paths attach '/'
+    {
+        auto pcs = split("camelCase HTTPServer Repo's /Users/daniel/warpgrid");
+        EXPECT_EQ(pcs.size(), (size_t)8);
+        EXPECT_EQ(pcs[0], std::string("camel"));
+        EXPECT_EQ(pcs[1], std::string("Case"));
+        EXPECT_EQ(pcs[2], std::string(" HTTPServer"));
+        EXPECT_EQ(pcs[3], std::string(" Repo's"));
+        EXPECT_EQ(pcs[4], std::string(" /"));
+        EXPECT_EQ(pcs[5], std::string("Users"));
+        EXPECT_EQ(pcs[6], std::string("/daniel"));
+        EXPECT_EQ(pcs[7], std::string("/warpgrid"));
+    }
+    // CLI flags + 3-digit grouping
+    {
+        auto pcs = split("grep -ril | head -2026");
+        EXPECT_EQ(pcs.size(), (size_t)8);
+        EXPECT_EQ(pcs[0], std::string("grep"));
+        EXPECT_EQ(pcs[1], std::string(" -"));
+        EXPECT_EQ(pcs[2], std::string("ril"));
+        EXPECT_EQ(pcs[3], std::string(" |"));
+        EXPECT_EQ(pcs[4], std::string(" head"));
+        EXPECT_EQ(pcs[5], std::string(" -"));
+        EXPECT_EQ(pcs[6], std::string("202"));
+        EXPECT_EQ(pcs[7], std::string("6"));
+    }
+    // Emoji + em-dash are non-letters
+    {
+        auto pcs = split("All good \xF0\x9F\x91\x8D \xE2\x80\x94 ok");
+        EXPECT_EQ(pcs.size(), (size_t)5);
+        EXPECT_EQ(pcs[0], std::string("All"));
+        EXPECT_EQ(pcs[1], std::string(" good"));
+        EXPECT_EQ(pcs[2], std::string(" \xF0\x9F\x91\x8D"));
+        EXPECT_EQ(pcs[3], std::string(" \xE2\x80\x94"));
+        EXPECT_EQ(pcs[4], std::string(" ok"));
+    }
 }
 
 static void test_utf8_stream_prefix_buffering() {
@@ -3339,6 +3440,8 @@ int main() {
     run_test("test_compute_common_prefix_pages", test_compute_common_prefix_pages);
     run_test("test_qwen4_config_and_chatml", test_qwen4_config_and_chatml);
     run_test("test_qwen4_xml_tool_call_and_multiturn", test_qwen4_xml_tool_call_and_multiturn);
+    run_test("test_qwen4_pretokenizer_parity", test_qwen4_pretokenizer_parity);
+    run_test("test_o200k_pretokenizer_parity", test_o200k_pretokenizer_parity);
     run_test("test_utf8_stream_prefix_buffering", test_utf8_stream_prefix_buffering);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
