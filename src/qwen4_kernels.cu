@@ -1134,6 +1134,125 @@ __global__ void qwen4_dense_attn_prefill_wmma_kernel(
     }
 }
 
+// GQA-8 Warp-Vectorized Sparse Attention for Prefill (T >= 1, head_dim=256, compress_ratio=4, Hq == Hkv * 8)
+// Grid: (T, Hkv), Block: 256 threads (8 warps = 8 Q heads sharing 1 KV head, 32 lanes * 8 elems = 256)
+__global__ void qwen4_sparse_attn_prefill_gqa8_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    const int32_t* __restrict__ selected_groups,
+    __nv_bfloat16* __restrict__ out,
+    int start_pos, int Hq, int Hkv, int compress_ratio, int group_budget) {
+    const int t = blockIdx.x;
+    const int hkv = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int hq = hkv * 8 + wid;
+    const int pos = start_pos + t;
+    const float scale = 0.0625f;
+
+    size_t q_base = ((size_t)t * Hq + hq) * 256 + lane * 8;
+    uint4 qv = *reinterpret_cast<const uint4*>(q + q_base);
+    const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qv);
+    float q_reg[8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 qf = __bfloat1622float2(qb[j]);
+        q_reg[2 * j]     = qf.x * scale;
+        q_reg[2 * j + 1] = qf.y * scale;
+    }
+
+    __shared__ uint4 s_K[4][32];
+    __shared__ uint4 s_V[4][32];
+
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    auto process_group = [&](int base_p, int valid_cnt) {
+        if (wid < 4) {
+            if (wid < valid_cnt) {
+                size_t kv_base = ((size_t)(base_p + wid) * Hkv + hkv) * 256 + lane * 8;
+                s_K[wid][lane] = *reinterpret_cast<const uint4*>(k_cache + kv_base);
+            }
+        } else {
+            int r = wid - 4;
+            if (r < valid_cnt) {
+                size_t kv_base = ((size_t)(base_p + r) * Hkv + hkv) * 256 + lane * 8;
+                s_V[r][lane] = *reinterpret_cast<const uint4*>(v_cache + kv_base);
+            }
+        }
+        __syncthreads();
+
+        for (int r = 0; r < valid_cnt; ++r) {
+            uint4 kv = s_K[r][lane];
+            const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kv);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 kf = __bfloat1622float2(kb[j]);
+                dot += q_reg[2 * j] * kf.x + q_reg[2 * j + 1] * kf.y;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+            }
+            float m_new = fmaxf(m_i, dot);
+            float alpha = (m_i > -1e30f) ? expf(m_i - m_new) : 0.0f;
+            float p = expf(dot - m_new);
+            l_i = l_i * alpha + p;
+            m_i = m_new;
+
+            uint4 vv = s_V[r][lane];
+            const __nv_bfloat162* vb = reinterpret_cast<const __nv_bfloat162*>(&vv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 vf = __bfloat1622float2(vb[j]);
+                acc[2 * j]     = acc[2 * j]     * alpha + p * vf.x;
+                acc[2 * j + 1] = acc[2 * j + 1] * alpha + p * vf.y;
+            }
+        }
+        __syncthreads();
+    };
+
+    if (selected_groups == nullptr || (pos + 1) <= group_budget * compress_ratio) {
+        int n_blks = (pos + 4) / 4;
+        for (int b = 0; b < n_blks; ++b) {
+            int base_p = b * 4;
+            process_group(base_p, min(4, pos + 1 - base_p));
+        }
+    } else {
+        const int32_t* grps = selected_groups + (size_t)t * group_budget;
+        for (int gi = 0; gi < group_budget; ++gi) {
+            int32_t g = grps[gi];
+            if (g < 0) continue;
+            int base_p = g * compress_ratio;
+            int valid_cnt = min(4, pos + 1 - base_p);
+            if (valid_cnt > 0) process_group(base_p, valid_cnt);
+        }
+        int complete_groups = (pos + 1) / compress_ratio;
+        int tail_start = complete_groups * compress_ratio;
+        int tail_cnt = pos + 1 - tail_start;
+        if (tail_cnt > 0) process_group(tail_start, tail_cnt);
+    }
+
+    float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    uint4 gv = *reinterpret_cast<const uint4*>(gate + q_base);
+    const __nv_bfloat162* gb = reinterpret_cast<const __nv_bfloat162*>(&gv);
+    uint4 ov;
+    __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 gf = __bfloat1622float2(gb[j]);
+        float o0 = acc[2 * j]     * inv_l * q4_sigmoid(gf.x);
+        float o1 = acc[2 * j + 1] * inv_l * q4_sigmoid(gf.y);
+        ob[j] = __floats2bfloat162_rn(o0, o1);
+    }
+    *reinterpret_cast<uint4*>(out + q_base) = ov;
+}
+
 void launch_qwen4_sparse_attn(
     const __nv_bfloat16* q, const __nv_bfloat16* gate,
     const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
@@ -1161,9 +1280,14 @@ void launch_qwen4_sparse_attn(
             q, gate, k_cache, v_cache, out, T, start_pos, Hq, Hkv, head_dim);
         return;
     }
-    dim3 agrid(T, Hq);
-    qwen4_sparse_attn_kernel<<<agrid, head_dim, 0, stream>>>(
-        q, gate, k_cache, v_cache, sel_ptr, out, T, start_pos, Hq, Hkv, head_dim, compress_ratio, group_budget);
+    if (head_dim == 256 && compress_ratio == 4 && Hq == Hkv * 8) {
+        qwen4_sparse_attn_prefill_gqa8_kernel<<<dim3(T, Hkv), 256, 0, stream>>>(
+            q, gate, k_cache, v_cache, sel_ptr, out, start_pos, Hq, Hkv, compress_ratio, group_budget);
+    } else {
+        dim3 agrid(T, Hq);
+        qwen4_sparse_attn_kernel<<<agrid, head_dim, 0, stream>>>(
+            q, gate, k_cache, v_cache, sel_ptr, out, T, start_pos, Hq, Hkv, head_dim, compress_ratio, group_budget);
+    }
 }
 
 // CUDA-Graph-safe T=1 decode kernels reading pos from device pointer d_pos
