@@ -243,6 +243,7 @@ class MoeTierManager {
     bool auto_cpu_pcie_split_ = false;
     double cal_h2d_ms_ = 0.30;
     double cal_cpu_m1_ms_ = 0.80;
+    double cal_cpu_m4_ms_ = 0.0;
     bool dynamic_promote_ = true;
     TierManagerStats stats_{};
 
@@ -623,6 +624,14 @@ public:
     bool ram_pool_is_pinned() const { return ram_pool_pinned_ != nullptr; }
     bool uva_zerocopy_available() const { return ram_pool_dev_ != nullptr; }
     void set_uva_zerocopy(bool enabled) { enable_uva_zerocopy_ = enabled; }
+    // Read-only startup calibration / pool shape (for the dashboard runtime profile).
+    double cal_h2d_ms() const { return cal_h2d_ms_; }
+    double cal_cpu_m1_ms() const { return cal_cpu_m1_ms_; }
+    double cal_cpu_m4_ms() const { return cal_cpu_m4_ms_; }
+    bool auto_cpu_pcie_split() const { return auto_cpu_pcie_split_; }
+    int vram_pool_slots() const { return num_vram_slots_; }
+    int total_experts() const { return num_layers_ * E_; }
+    int cpu_threads() const { return cpu_exec_ ? cpu_exec_->num_threads() : 0; }
 
     // Register all layers' safetensors metadata without loading expert weights to VRAM yet.
     void register_layers(const SafetensorsFile* st, int num_layers, int E, int D, int inter, int K,
@@ -924,6 +933,7 @@ public:
 
         cal_h2d_ms_ = h2d_ms;
         cal_cpu_m1_ms_ = cpu_m1_ms;
+        cal_cpu_m4_ms_ = cpu_m4_ms;
 
         // Pick crossover: CPU wins whenever cpu_time < h2d_time + pack + gpu_kernel_time (~0.14ms)
         double pcie_m1 = h2d_ms + 0.14;
