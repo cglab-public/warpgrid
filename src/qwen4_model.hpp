@@ -3,6 +3,7 @@
 #include "qwen4_dflash2.hpp"
 #include "qwen4_kernels.cuh"
 #include "kernels.cuh"
+#include "prefix_cache.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include "tp_comm.hpp"
@@ -139,6 +140,18 @@ struct Qwen4SlotState {
     int last_verify_L = 0;
 };
 
+struct Qwen4BoundarySnapshot {
+    int pos = 0;
+    bool df2_valid = false;
+    std::vector<__nv_bfloat16*> lin_conv_state;
+    std::vector<float*>         lin_ssm_state;
+    std::vector<__nv_bfloat16*> idx_k_tail;
+    int64_t*                    ple_tok_hist = nullptr;
+    __nv_bfloat16*              ple_conv_state = nullptr;
+    std::vector<__nv_bfloat16*> df2_k_cache;
+    std::vector<__nv_bfloat16*> df2_v_cache;
+};
+
 class Qwen4Model {
 public:
     Qwen4Config cfg;
@@ -184,6 +197,13 @@ public:
 
     // Per-slot state & CUDA decode/verify graphs
     std::vector<Qwen4SlotState> slots;
+    std::vector<Qwen4BoundarySnapshot> snapshots;
+    std::vector<__nv_bfloat16*> kv_pool_k;          // [10] each [num_kv_blocks, kKvBlockSize, kv_heads_loc, head_dim]
+    std::vector<__nv_bfloat16*> kv_pool_v;          // [10] each [num_kv_blocks, kKvBlockSize, kv_heads_loc, head_dim]
+    std::vector<__nv_bfloat16*> kv_pool_idx_comp_k; // [10] each [num_kv_blocks, kKvBlockSize / 4, indexer_head_dim]
+    std::vector<std::vector<int32_t>> slot_block_table;
+    std::vector<int> slot_prefilled_pos;
+    std::vector<int> slot_saved_blocks;
     std::vector<cudaGraphExec_t> decode_graphs;
     std::vector<bool> decode_graph_ready;
     std::vector<std::vector<cudaGraphExec_t>> verify_graphs; // [slot][L=0..8]
@@ -302,10 +322,10 @@ public:
     int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : 0; }
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
-    template <typename... Args> void set_slot_block_table(Args&&...) {}
+    void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);
     void set_common_prefix_pages(int) {}
-    template <typename... Args> void save_boundary_snapshot(Args&&...) {}
-    template <typename... Args> void restore_boundary_snapshot(Args&&...) {}
+    void save_boundary_snapshot(int slot_id, int snap_id);
+    void restore_boundary_snapshot(int slot_id, int snap_id);
     template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
     template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);

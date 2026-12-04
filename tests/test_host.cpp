@@ -3097,6 +3097,26 @@ static void test_qwen4_config_and_chatml() {
     EXPECT_TRUE(rendered.find("<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n") != std::string::npos);
     EXPECT_TRUE(rendered.find("<|im_start|>user\nWhat is 17 * 19?<|im_end|>\n") != std::string::npos);
     EXPECT_TRUE(rendered.find("<|im_start|>assistant\n<think>") != std::string::npos);
+
+    // Verify prefix stability: static system prompt + tools precede reasoning_effort so changing
+    // reasoning_effort (e.g. omp auto-thinking high -> low) keeps the entire static prefix cacheable.
+    json::Value r_hi = json::parse(R"({
+        "reasoning_effort": "high",
+        "tools": [{"type":"function","function":{"name":"bash","parameters":{"type":"object"}}}],
+        "messages": [
+            {"role": "system", "content": "You are a helpful coding assistant."},
+            {"role": "user", "content": "Hi"}
+        ]
+    })");
+    json::Value r_lo = r_hi;
+    r_lo["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
+    std::string s_hi, s_lo;
+    for (const auto& s : ink::Tokenizer::render_qwen4_chat_segments(r_hi)) s_hi += s.text;
+    for (const auto& s : ink::Tokenizer::render_qwen4_chat_segments(r_lo)) s_lo += s.text;
+    size_t eff_pos = s_hi.find("Reasoning effort is set to ");
+    EXPECT_TRUE(eff_pos != std::string::npos);
+    EXPECT_TRUE(eff_pos > s_hi.find("</tools>"));
+    EXPECT_EQ(s_hi.substr(0, eff_pos), s_lo.substr(0, eff_pos));
 }
 
 static void test_qwen4_xml_tool_call_and_multiturn() {

@@ -545,10 +545,40 @@ public:
             }
         }
 
+        const auto& msgs = req["messages"];
+        auto extract_text = [](const json::Value& v) -> std::string {
+            if (v.is_string()) return v.as_str();
+            if (v.is_array()) {
+                std::string out;
+                for (const auto& p : v.arr) {
+                    if (p.is_string()) out += p.as_str();
+                    else if (p.is_object() && p.contains("text") && p["text"].is_string()) out += p["text"].as_str();
+                }
+                return out;
+            }
+            return "";
+        };
+
+        // Place static system prompt + tool schemas BEFORE the per-turn reasoning_effort line
+        // so RadixPrefixCache retains the entire static prefix even when reasoning_effort changes.
+        size_t start_mi = 0;
+        std::string lead_sys;
+        if (msgs.is_array() && !msgs.arr.empty()) {
+            std::string r0 = msgs.arr[0]["role"].as_str();
+            if (r0 == "system" || r0 == "developer") {
+                lead_sys = msgs.arr[0].contains("content") ? extract_text(msgs.arr[0]["content"]) : "";
+                start_mi = 1;
+            }
+        }
+        bool has_tools = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+
         emit_special("<|im_start|>system\n");
-        emit_literal("Reasoning effort is set to " + effort + ".");
-        if (req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
-            emit_literal("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+        if (!lead_sys.empty()) {
+            emit_literal(lead_sys);
+        }
+        if (has_tools) {
+            if (!lead_sys.empty()) emit_literal("\n\n");
+            emit_literal("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
                          "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
             for (const auto& t : req["tools"].arr) {
                 emit_literal(json::dump(t) + "\n");
@@ -557,25 +587,16 @@ public:
                          "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
                          "{parameter-value}\n</parameter>\n</function>\n</tool_call>");
         }
+        if (!lead_sys.empty() || has_tools) {
+            emit_literal("\n\n");
+        }
+        emit_literal("Reasoning effort is set to " + effort + ".");
         emit_special("<|im_end|>\n");
 
-        const auto& msgs = req["messages"];
-        for (size_t mi = 0; mi < msgs.arr.size(); ++mi) {
+        for (size_t mi = start_mi; mi < msgs.arr.size(); ++mi) {
             const auto& m = msgs.arr[mi];
             std::string role = m["role"].as_str();
             if (role == "developer") role = "system";
-            auto extract_text = [](const json::Value& v) -> std::string {
-                if (v.is_string()) return v.as_str();
-                if (v.is_array()) {
-                    std::string out;
-                    for (const auto& p : v.arr) {
-                        if (p.is_string()) out += p.as_str();
-                        else if (p.is_object() && p.contains("text") && p["text"].is_string()) out += p["text"].as_str();
-                    }
-                    return out;
-                }
-                return "";
-            };
             std::string content = m.contains("content") ? extract_text(m["content"]) : "";
             if (role == "system" || role == "user") {
                 emit_special("<|im_start|>" + role + "\n");
