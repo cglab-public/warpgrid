@@ -124,7 +124,7 @@ void launch_qwen4_sparse_attn(
     int idx_heads, int idx_dim, int compress_ratio, int budget,
     cudaStream_t stream);
 
-// CUDA-Graph-safe T>=1 verify variants reading start_pos from device pointer d_pos (dense pos+T <= budget)
+// CUDA-Graph-safe T>=1 variants reading start_pos from device pointer d_pos (works for both dense and sparse QSA up to max_seq_len)
 void launch_qwen4_attn_qk_prep_dpos(
     const __nv_bfloat16* q_proj_out, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
     const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
@@ -139,6 +139,25 @@ void launch_qwen4_qsa_k_compress_dpos(
     int T, const int32_t* d_pos, int n_heads, int head_dim, int rotary_dim,
     int compress_ratio, float rope_theta, float eps, cudaStream_t stream,
     __nv_bfloat16* snap_tail = nullptr);
+
+void launch_qwen4_qsa_prep_and_compress_dpos(
+    const __nv_bfloat16* idx_qk,
+    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
+    __nv_bfloat16* idx_q_out, __nv_bfloat16* k_tail, __nv_bfloat16* comp_k_cache,
+    int T, const int32_t* d_pos, int n_heads, int head_dim, int rotary_dim,
+    int compress_ratio, int budget, float rope_theta, float eps, cudaStream_t stream,
+    __nv_bfloat16* snap_tail = nullptr);
+
+void launch_qwen4_sparse_attn_dpos(
+    const __nv_bfloat16* q, const __nv_bfloat16* gate,
+    const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+    const __nv_bfloat16* idx_q, const __nv_bfloat16* comp_k_cache,
+    float* d_group_scores, int32_t* d_selected_groups,
+    float* d_part_o, float* d_part_ml,
+    __nv_bfloat16* out,
+    int T, const int32_t* d_pos, int max_groups_stride, int Hq, int Hkv, int head_dim,
+    int idx_heads, int idx_dim, int compress_ratio, int budget,
+    cudaStream_t stream);
 
 void launch_qwen4_dense_attn_dpos(
     const __nv_bfloat16* q, const __nv_bfloat16* gate,

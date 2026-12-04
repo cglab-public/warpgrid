@@ -248,6 +248,8 @@ public:
     __nv_bfloat16* d_idx_q = nullptr;      // [max_T, 512]
     float*         d_qsa_scores = nullptr; // [max_T, max_groups]
     int32_t*       d_qsa_sel = nullptr;    // [max_T, group_budget]
+    float*         d_attn_part_o = nullptr;  // [8, Hq, 8, 256] Split-K FlashDecoding partial O
+    float*         d_attn_part_ml = nullptr; // [8, Hq, 8, 2] Split-K FlashDecoding partial (m, l)
 
     // MoE scratch
     __nv_bfloat16* d_router_logits = nullptr; // [max_T, 256]

@@ -485,6 +485,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     d_idx_q        = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * idx_q_dim));
     d_qsa_scores   = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * T * max_groups));
     d_qsa_sel      = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * T * grp_budget));
+    d_attn_part_o  = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * 8 * cfg.num_attention_heads * 8 * cfg.head_dim));
+    d_attn_part_ml = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * 8 * cfg.num_attention_heads * 8 * 2));
 
     d_router_logits = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * E));
     d_topk_ids      = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * T * cfg.num_experts_per_tok));
@@ -1179,15 +1181,20 @@ void Qwen4Model::forward_decode_step_gpu(int slot_id) {
                 d_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
                 cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, stream);
 
-            launch_qwen4_qsa_prep_decode_dpos(
+            launch_qwen4_qsa_prep_and_compress_dpos(
                 d_idx_qk, lw.idx_q_norm, lw.idx_k_norm,
                 d_idx_q, sl.idx_k_tail[lw.full_idx], sl.idx_comp_k[lw.full_idx],
-                d_pos, cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.rotary_dim,
-                cfg.indexer_compress_ratio, cfg.rope_theta, cfg.rms_norm_eps, stream);
+                1, d_pos, cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.rotary_dim,
+                cfg.indexer_compress_ratio, cfg.indexer_budget, cfg.rope_theta, cfg.rms_norm_eps, stream);
 
-            launch_qwen4_dense_attn_decode_dpos(
+            int max_groups_stride = max_seq_len / cfg.indexer_compress_ratio + 2;
+            launch_qwen4_sparse_attn_dpos(
                 d_attn_q, d_attn_gate, sl.k_cache[lw.full_idx], sl.v_cache[lw.full_idx],
-                d_attn_out, d_pos, q_heads_loc, kv_heads_loc, cfg.head_dim, stream);
+                d_idx_q, sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel,
+                d_attn_part_o, d_attn_part_ml, d_attn_out,
+                1, d_pos, max_groups_stride, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
+                stream);
 
             linear_proj(T, D, q_dim, d_attn_out, lw.attn_o_proj, lw.attn_o_fp4, d_sub_out);
             if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_sub_out, (size_t)T * D, stream);
@@ -1232,7 +1239,7 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
         cmd.n_toks = T;
         q4_bcast_cmd(tp_comm, cmd, h_tokens, cmd.n_toks);
     }
-    bool graph_ok = (T == 1 && use_cuda_graph && !profile_stages && start_pos < cfg.indexer_budget &&
+    bool graph_ok = (T == 1 && use_cuda_graph && !profile_stages &&
                      tp_comm.can_capture_graph(1, cfg.hidden_size));
     if (graph_ok) {
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -1416,15 +1423,21 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
                 T, d_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
                 cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, stream);
 
-            launch_qwen4_qsa_k_compress_dpos(
-                d_idx_qk, lw.idx_k_norm, sl.idx_k_tail[lw.full_idx], sl.idx_comp_k[lw.full_idx],
+            launch_qwen4_qsa_prep_and_compress_dpos(
+                d_idx_qk, lw.idx_q_norm, lw.idx_k_norm,
+                d_idx_q, sl.idx_k_tail[lw.full_idx], sl.idx_comp_k[lw.full_idx],
                 T, d_pos, cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.rotary_dim,
-                cfg.indexer_compress_ratio, cfg.rope_theta, cfg.rms_norm_eps, stream,
+                cfg.indexer_compress_ratio, cfg.indexer_budget, cfg.rope_theta, cfg.rms_norm_eps, stream,
                 sl.verify_qsa_tail_snaps[lw.full_idx]);
 
-            launch_qwen4_dense_attn_dpos(
+            int max_groups_stride = max_seq_len / cfg.indexer_compress_ratio + 2;
+            launch_qwen4_sparse_attn_dpos(
                 d_attn_q, d_attn_gate, sl.k_cache[lw.full_idx], sl.v_cache[lw.full_idx],
-                d_attn_out, T, d_pos, q_heads_loc, kv_heads_loc, cfg.head_dim, stream);
+                d_idx_q, sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel,
+                d_attn_part_o, d_attn_part_ml, d_attn_out,
+                T, d_pos, max_groups_stride, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
+                stream);
 
             linear_proj(T, D, q_dim, d_attn_out, lw.attn_o_proj, lw.attn_o_fp4, d_sub_out);
             if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_sub_out, (size_t)T * D, stream);
@@ -1477,7 +1490,6 @@ void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start
     for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[i];
 
     bool graph_ok = (use_cuda_graph && !profile_stages && L >= 2 && L <= 8 &&
-                     (start_pos + L) <= cfg.indexer_budget &&
                      tp_comm.can_capture_graph(L, cfg.hidden_size));
     if (graph_ok) {
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t) * L, cudaMemcpyHostToDevice, stream));
@@ -1533,7 +1545,6 @@ SpecVerifyResult Qwen4Model::forward_verify_sampled(
     for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[i];
 
     bool graph_ok = (use_cuda_graph && !profile_stages && L >= 2 && L <= 8 &&
-                     (start_pos + L) <= cfg.indexer_budget &&
                      tp_comm.can_capture_graph(L, cfg.hidden_size));
     if (graph_ok) {
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t) * L, cudaMemcpyHostToDevice, stream));

@@ -852,23 +852,60 @@ __global__ void qwen4_qsa_topk_groups_kernel(
     }
     float thresh = lo;
 
-    // Deterministic top-K group selection with recency-first tie-breaking.
+    // Parallel deterministic top-K group selection with recency-first tie-breaking.
     // Always preserve attention sinks (first 4 groups) and recent local window (last 16 groups)
     // so QSA never blinds the model to the system header or immediately preceding context.
-    if (threadIdx.x == 0) {
-        int wp = 0;
-        for (int g = 0; g < sink_groups && wp < group_budget; ++g) out[wp++] = g;
-        for (int g = local_start; g < complete_groups && wp < group_budget; ++g) out[wp++] = g;
+    __shared__ int32_t s_wp;
+    __shared__ int32_t s_warp_cnt[8];
+    __shared__ int32_t s_warp_off[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
 
-        // Pass 1: strictly > thresh (scan newest -> oldest for deterministic order)
-        for (int g = local_start - 1; g >= sink_groups && wp < group_budget; --g) {
-            if (row[g] > thresh) out[wp++] = g;
+    for (int g = tid; g < sink_groups; g += blockDim.x) {
+        if (g < group_budget) out[g] = g;
+    }
+    const int local_cnt = complete_groups - local_start;
+    for (int i = tid; i < local_cnt; i += blockDim.x) {
+        int dst = sink_groups + i;
+        if (dst < group_budget) out[dst] = local_start + i;
+    }
+    if (tid == 0) s_wp = min(group_budget, reserved);
+    __syncthreads();
+
+    auto select_pass = [&](bool gt_mode) {
+        if (s_wp >= group_budget) return;
+        for (int chunk_hi = local_start - 1; chunk_hi >= sink_groups; chunk_hi -= 256) {
+            int g = chunk_hi - tid;
+            bool hit = (g >= sink_groups) && (gt_mode ? (row[g] > thresh) : (row[g] == thresh));
+            uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
+            int in_warp_off = __popc(mask & ((1u << lane) - 1u));
+            if (lane == 0) s_warp_cnt[wid] = __popc(mask);
+            __syncthreads();
+            if (tid == 0) {
+                int sum = 0;
+                for (int w = 0; w < 8; ++w) {
+                    s_warp_off[w] = sum;
+                    sum += s_warp_cnt[w];
+                }
+                s_warp_cnt[0] = sum;
+            }
+            __syncthreads();
+            int base_wp = s_wp;
+            if (hit) {
+                int dst = base_wp + s_warp_off[wid] + in_warp_off;
+                if (dst < group_budget) out[dst] = g;
+            }
+            __syncthreads();
+            if (tid == 0) s_wp = min(group_budget, base_wp + s_warp_cnt[0]);
+            __syncthreads();
+            if (s_wp >= group_budget) break;
         }
-        // Pass 2: == thresh (newest -> oldest so ties prefer recent context deterministically)
-        for (int g = local_start - 1; g >= sink_groups && wp < group_budget; --g) {
-            if (row[g] == thresh) out[wp++] = g;
-        }
-        while (wp < group_budget) out[wp++] = -1;
+    };
+    select_pass(true);
+    select_pass(false);
+    for (int i = s_wp + tid; i < group_budget; i += blockDim.x) {
+        out[i] = -1;
     }
 }
 
@@ -1459,6 +1496,472 @@ void launch_qwen4_dense_attn_dpos(
     cudaStream_t stream) {
     qwen4_dense_attn_dpos_kernel<<<dim3(T, Hq), head_dim, 0, stream>>>(
         q, gate, k_cache, v_cache, out, d_pos, Hq, Hkv, head_dim);
+}
+
+// CUDA-Graph-safe QSA Q prep (no-op when start_pos + T <= budget)
+__global__ void qwen4_qsa_q_prep_dpos_kernel(
+    const __nv_bfloat16* __restrict__ idx_qk,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    __nv_bfloat16* __restrict__ idx_q_out,
+    int T, const int32_t* __restrict__ d_pos, int n_heads, int head_dim, int rotary_dim,
+    int budget, float rope_theta, float eps) {
+    int start_pos = *d_pos;
+    if (start_pos + T <= budget) return;
+    int t = blockIdx.x;
+    int h = blockIdx.y;
+    int d = threadIdx.x;
+    int pos = start_pos + t;
+    __shared__ float smem[32];
+    __shared__ float s_buf[128];
+
+    size_t in_base = (size_t)t * (n_heads + 1) * head_dim + h * head_dim;
+    size_t out_base = ((size_t)t * n_heads + h) * head_dim;
+    float qv = __bfloat162float(idx_qk[in_base + d]);
+    float ss = q4_block_sum(qv * qv, smem);
+    float inv = rsqrtf(ss / (float)head_dim + eps);
+    s_buf[d] = qv * inv * (1.0f + __bfloat162float(q_norm_w[d]));
+    __syncthreads();
+    int half_r = rotary_dim / 2;
+    if (d < half_r) {
+        float x0 = s_buf[d];
+        float x1 = s_buf[d + half_r];
+        q4_apply_rope_pair(x0, x1, d, pos, rotary_dim, rope_theta);
+        idx_q_out[out_base + d] = __float2bfloat16(x0);
+        idx_q_out[out_base + d + half_r] = __float2bfloat16(x1);
+    } else if (d >= rotary_dim) {
+        idx_q_out[out_base + d] = __float2bfloat16(s_buf[d]);
+    }
+}
+
+void launch_qwen4_qsa_prep_and_compress_dpos(
+    const __nv_bfloat16* idx_qk,
+    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
+    __nv_bfloat16* idx_q_out, __nv_bfloat16* k_tail, __nv_bfloat16* comp_k_cache,
+    int T, const int32_t* d_pos, int n_heads, int head_dim, int rotary_dim,
+    int compress_ratio, int budget, float rope_theta, float eps, cudaStream_t stream,
+    __nv_bfloat16* snap_tail) {
+    qwen4_qsa_q_prep_dpos_kernel<<<dim3(T, n_heads), head_dim, 0, stream>>>(
+        idx_qk, q_norm_w, idx_q_out, T, d_pos, n_heads, head_dim, rotary_dim, budget, rope_theta, eps);
+    qwen4_qsa_k_compress_dpos_kernel<<<1, head_dim, 0, stream>>>(
+        idx_qk, k_norm_w, k_tail, comp_k_cache, T, d_pos, n_heads, head_dim, rotary_dim,
+        compress_ratio, rope_theta, eps, snap_tail);
+}
+
+// CUDA-Graph-safe grid-stride QSA group scoring (fixed grid (64, T), no-op when pos+1 <= budget)
+__global__ void qwen4_qsa_score_groups_dpos_kernel(
+    const __nv_bfloat16* __restrict__ idx_q,
+    const __nv_bfloat16* __restrict__ comp_k_cache,
+    float* __restrict__ scores,
+    int T, const int32_t* __restrict__ d_pos, int max_groups_stride,
+    int idx_heads, int idx_dim, int compress_ratio, int budget) {
+    int start_pos = *d_pos;
+    if (start_pos + T <= budget) return;
+    int t = blockIdx.y;
+    int pos = start_pos + t;
+    if (pos + 1 <= budget) return;
+    int complete_groups = (pos + 1) / compress_ratio;
+    int d8 = idx_dim / 8;
+    float inv_sqrt = rsqrtf((float)idx_dim);
+    int g_stride = gridDim.x * blockDim.x;
+    for (int g = blockIdx.x * blockDim.x + threadIdx.x; g < complete_groups; g += g_stride) {
+        const uint4* ck4 = reinterpret_cast<const uint4*>(comp_k_cache + (size_t)g * idx_dim);
+        float total = 0.0f;
+        for (int h = 0; h < idx_heads; ++h) {
+            const uint4* iq4 = reinterpret_cast<const uint4*>(idx_q + ((size_t)t * idx_heads + h) * idx_dim);
+            float dot = 0.0f;
+            for (int i = 0; i < d8; ++i) {
+                uint4 qv = iq4[i];
+                uint4 kv = ck4[i];
+                const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qv);
+                const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 qf = __bfloat1622float2(qb[j]);
+                    float2 kf = __bfloat1622float2(kb[j]);
+                    dot += qf.x * kf.x + qf.y * kf.y;
+                }
+            }
+            if (dot > 0.0f) total += dot;
+        }
+        scores[(size_t)t * max_groups_stride + g] = total * inv_sqrt;
+    }
+}
+
+// CUDA-Graph-safe parallel deterministic top-K group selection (no-op when pos+1 <= budget)
+__global__ void qwen4_qsa_topk_groups_dpos_kernel(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ selected_groups,
+    int T, const int32_t* __restrict__ d_pos, int max_groups_stride,
+    int compress_ratio, int group_budget, int budget) {
+    int start_pos = *d_pos;
+    if (start_pos + T <= budget) return;
+    int t = blockIdx.x;
+    int pos = start_pos + t;
+    if (pos + 1 <= budget) return;
+    int complete_groups = (pos + 1) / compress_ratio;
+    int32_t* out = selected_groups + (size_t)t * group_budget;
+
+    if (complete_groups <= group_budget) {
+        for (int i = threadIdx.x; i < group_budget; i += blockDim.x) {
+            out[i] = (i < complete_groups) ? i : -1;
+        }
+        return;
+    }
+
+    const float* row = scores + (size_t)t * max_groups_stride;
+    __shared__ float s_val[256];
+    __shared__ int32_t s_idx[256];
+    const int sink_groups = min(4, complete_groups);
+    const int local_start = max(sink_groups, complete_groups - 16);
+    const int reserved = sink_groups + (complete_groups - local_start);
+    const int rem_budget = max(0, group_budget - reserved);
+
+    float local_min = FLT_MAX, local_max = -FLT_MAX;
+    for (int g = sink_groups + threadIdx.x; g < local_start; g += blockDim.x) {
+        float v = row[g];
+        if (v < local_min) local_min = v;
+        if (v > local_max) local_max = v;
+    }
+    s_val[threadIdx.x] = local_min;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s && s_val[threadIdx.x + s] < s_val[threadIdx.x]) s_val[threadIdx.x] = s_val[threadIdx.x + s];
+        __syncthreads();
+    }
+    float lo = s_val[0];
+    s_val[threadIdx.x] = local_max;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s && s_val[threadIdx.x + s] > s_val[threadIdx.x]) s_val[threadIdx.x] = s_val[threadIdx.x + s];
+        __syncthreads();
+    }
+    float hi = s_val[0];
+
+    for (int it = 0; it < 24; ++it) {
+        float mid = 0.5f * (lo + hi);
+        int cnt = 0;
+        for (int g = sink_groups + threadIdx.x; g < local_start; g += blockDim.x) {
+            if (row[g] >= mid) ++cnt;
+        }
+        s_idx[threadIdx.x] = cnt;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (threadIdx.x < s) s_idx[threadIdx.x] += s_idx[threadIdx.x + s];
+            __syncthreads();
+        }
+        if (s_idx[0] >= rem_budget) lo = mid;
+        else hi = mid;
+    }
+    float thresh = lo;
+
+    __shared__ int32_t s_wp;
+    __shared__ int32_t s_warp_cnt[8];
+    __shared__ int32_t s_warp_off[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+
+    for (int g = tid; g < sink_groups; g += blockDim.x) {
+        if (g < group_budget) out[g] = g;
+    }
+    const int local_cnt = complete_groups - local_start;
+    for (int i = tid; i < local_cnt; i += blockDim.x) {
+        int dst = sink_groups + i;
+        if (dst < group_budget) out[dst] = local_start + i;
+    }
+    if (tid == 0) s_wp = min(group_budget, reserved);
+    __syncthreads();
+
+    auto select_pass = [&](bool gt_mode) {
+        if (s_wp >= group_budget) return;
+        for (int chunk_hi = local_start - 1; chunk_hi >= sink_groups; chunk_hi -= 256) {
+            int g = chunk_hi - tid;
+            bool hit = (g >= sink_groups) && (gt_mode ? (row[g] > thresh) : (row[g] == thresh));
+            uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
+            int in_warp_off = __popc(mask & ((1u << lane) - 1u));
+            if (lane == 0) s_warp_cnt[wid] = __popc(mask);
+            __syncthreads();
+            if (tid == 0) {
+                int sum = 0;
+                for (int w = 0; w < 8; ++w) {
+                    s_warp_off[w] = sum;
+                    sum += s_warp_cnt[w];
+                }
+                s_warp_cnt[0] = sum;
+            }
+            __syncthreads();
+            int base_wp = s_wp;
+            if (hit) {
+                int dst = base_wp + s_warp_off[wid] + in_warp_off;
+                if (dst < group_budget) out[dst] = g;
+            }
+            __syncthreads();
+            if (tid == 0) s_wp = min(group_budget, base_wp + s_warp_cnt[0]);
+            __syncthreads();
+            if (s_wp >= group_budget) break;
+        }
+    };
+    select_pass(true);
+    select_pass(false);
+    for (int i = s_wp + tid; i < group_budget; i += blockDim.x) {
+        out[i] = -1;
+    }
+}
+
+// CUDA-Graph-safe unified dense-or-sparse attention reading *d_pos
+__global__ void qwen4_sparse_attn_dpos_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    const int32_t* __restrict__ selected_groups,
+    __nv_bfloat16* __restrict__ out,
+    const int32_t* __restrict__ d_pos,
+    int Hq, int Hkv, int head_dim, int compress_ratio, int group_budget, int budget) {
+    int t = blockIdx.x;
+    int hq = blockIdx.y;
+    int hkv = hq / (Hq / Hkv);
+    int d = threadIdx.x;
+    int pos = (*d_pos) + t;
+    float scale = rsqrtf((float)head_dim);
+
+    size_t q_base = ((size_t)t * Hq + hq) * head_dim;
+    float q_val = __bfloat162float(q[q_base + d]) * scale;
+
+    __shared__ float smem[32];
+    float m_i = -FLT_MAX, l_i = 0.0f, acc = 0.0f;
+
+    auto attend_token = [&](int kv_pos) {
+        size_t kv_base = ((size_t)kv_pos * Hkv + hkv) * head_dim;
+        float k_val = __bfloat162float(k_cache[kv_base + d]);
+        float score = q4_block_sum(q_val * k_val, smem);
+        float m_new = fmaxf(m_i, score);
+        float alpha = expf(m_i - m_new);
+        float p = expf(score - m_new);
+        l_i = l_i * alpha + p;
+        acc = acc * alpha + p * __bfloat162float(v_cache[kv_base + d]);
+        m_i = m_new;
+    };
+
+    if ((pos + 1) <= budget) {
+        for (int kv_pos = 0; kv_pos <= pos; ++kv_pos) {
+            attend_token(kv_pos);
+        }
+    } else {
+        const int32_t* grps = selected_groups + (size_t)t * group_budget;
+        for (int gi = 0; gi < group_budget; ++gi) {
+            int32_t g = grps[gi];
+            if (g < 0) continue;
+            int base_p = g * compress_ratio;
+            for (int r = 0; r < compress_ratio; ++r) {
+                int kv_pos = base_p + r;
+                if (kv_pos <= pos) attend_token(kv_pos);
+            }
+        }
+        int complete_groups = (pos + 1) / compress_ratio;
+        int tail_start = complete_groups * compress_ratio;
+        for (int kv_pos = tail_start; kv_pos <= pos; ++kv_pos) {
+            attend_token(kv_pos);
+        }
+    }
+
+    float o_val = (l_i > 0.0f) ? (acc / l_i) : 0.0f;
+    float g_val = q4_sigmoid(__bfloat162float(gate[q_base + d]));
+    out[q_base + d] = __float2bfloat16(o_val * g_val);
+}
+
+// GQA-8 Warp-Vectorized Split-K FlashDecoding for both Dense (pos+1 <= budget) and Sparse QSA (pos+1 > budget)
+// Grid: (T, Hkv, S=8), Block: 256 threads (8 warps = 8 Q heads per KV head, 32 lanes * 8 elems = 256 head_dim)
+static constexpr int kQ4SplitK = 8;
+
+__global__ void qwen4_sparse_attn_splitk_dpos_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    const int32_t* __restrict__ selected_groups,
+    float* __restrict__ part_o,   // [T, Hq, S, 256]
+    float* __restrict__ part_ml,  // [T, Hq, S, 2]
+    const int32_t* __restrict__ d_pos,
+    int Hq, int Hkv, int compress_ratio, int group_budget, int budget) {
+    const int t = blockIdx.x;
+    const int hkv = blockIdx.y;
+    const int s = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;   // 0..7 (Q head within GQA-8 group)
+    const int lane = tid & 31;  // 0..31 (owns 8 consecutive BF16 dims)
+    const int hq = hkv * 8 + wid;
+    const int pos = (*d_pos) + t;
+    const float scale = 0.0625f; // rsqrtf(256.0f)
+
+    // Load Q[t, hq, lane*8 .. lane*8+7] into registers
+    size_t q_base = ((size_t)t * Hq + hq) * 256 + lane * 8;
+    uint4 qv = *reinterpret_cast<const uint4*>(q + q_base);
+    const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qv);
+    float q_reg[8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 qf = __bfloat1622float2(qb[j]);
+        q_reg[2 * j]     = qf.x * scale;
+        q_reg[2 * j + 1] = qf.y * scale;
+    }
+
+    __shared__ uint4 s_K[4][32];
+    __shared__ uint4 s_V[4][32];
+
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    auto process_group = [&](int base_p, int valid_cnt) {
+        if (wid < 4) {
+            if (wid < valid_cnt) {
+                size_t kv_base = ((size_t)(base_p + wid) * Hkv + hkv) * 256 + lane * 8;
+                s_K[wid][lane] = *reinterpret_cast<const uint4*>(k_cache + kv_base);
+            }
+        } else {
+            int r = wid - 4;
+            if (r < valid_cnt) {
+                size_t kv_base = ((size_t)(base_p + r) * Hkv + hkv) * 256 + lane * 8;
+                s_V[r][lane] = *reinterpret_cast<const uint4*>(v_cache + kv_base);
+            }
+        }
+        __syncthreads();
+
+        for (int r = 0; r < valid_cnt; ++r) {
+            uint4 kv = s_K[r][lane];
+            const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kv);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 kf = __bfloat1622float2(kb[j]);
+                dot += q_reg[2 * j] * kf.x + q_reg[2 * j + 1] * kf.y;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+            }
+            float m_new = fmaxf(m_i, dot);
+            float alpha = (m_i > -1e30f) ? expf(m_i - m_new) : 0.0f;
+            float p = expf(dot - m_new);
+            l_i = l_i * alpha + p;
+            m_i = m_new;
+
+            uint4 vv = s_V[r][lane];
+            const __nv_bfloat162* vb = reinterpret_cast<const __nv_bfloat162*>(&vv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 vf = __bfloat1622float2(vb[j]);
+                acc[2 * j]     = acc[2 * j]     * alpha + p * vf.x;
+                acc[2 * j + 1] = acc[2 * j + 1] * alpha + p * vf.y;
+            }
+        }
+        __syncthreads();
+    };
+
+    if ((pos + 1) <= budget) {
+        int n_blks = (pos + 4) / 4;
+        int b_start = (n_blks * s) / kQ4SplitK;
+        int b_end   = (n_blks * (s + 1)) / kQ4SplitK;
+        for (int b = b_start; b < b_end; ++b) {
+            int base_p = b * 4;
+            int valid_cnt = min(4, pos + 1 - base_p);
+            process_group(base_p, valid_cnt);
+        }
+    } else {
+        const int32_t* grps = selected_groups + (size_t)t * group_budget;
+        int gi_start = (group_budget * s) / kQ4SplitK;
+        int gi_end   = (group_budget * (s + 1)) / kQ4SplitK;
+        for (int gi = gi_start; gi < gi_end; ++gi) {
+            int32_t g = grps[gi];
+            if (g < 0) continue;
+            int base_p = g * compress_ratio;
+            int valid_cnt = min(4, pos + 1 - base_p);
+            if (valid_cnt > 0) process_group(base_p, valid_cnt);
+        }
+        if (s == kQ4SplitK - 1) {
+            int complete_groups = (pos + 1) / compress_ratio;
+            int tail_start = complete_groups * compress_ratio;
+            int tail_cnt = pos + 1 - tail_start;
+            if (tail_cnt > 0) process_group(tail_start, tail_cnt);
+        }
+    }
+
+    size_t ml_idx = (((size_t)t * Hq + hq) * kQ4SplitK + s) * 2;
+    if (lane == 0) {
+        part_ml[ml_idx]     = m_i;
+        part_ml[ml_idx + 1] = l_i;
+    }
+    size_t o_base = (((size_t)t * Hq + hq) * kQ4SplitK + s) * 256 + lane * 8;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        part_o[o_base + j] = acc[j];
+    }
+}
+
+__global__ void qwen4_sparse_attn_splitk_reduce_kernel(
+    const float* __restrict__ part_o,
+    const float* __restrict__ part_ml,
+    const __nv_bfloat16* __restrict__ gate,
+    __nv_bfloat16* __restrict__ out,
+    int Hq) {
+    const int t = blockIdx.x;
+    const int hq = blockIdx.y;
+    const int d = threadIdx.x; // 0..255
+
+    float m_max = -FLT_MAX;
+    float m_arr[kQ4SplitK], l_arr[kQ4SplitK];
+    size_t ml_base = ((size_t)t * Hq + hq) * kQ4SplitK * 2;
+    #pragma unroll
+    for (int s = 0; s < kQ4SplitK; ++s) {
+        m_arr[s] = part_ml[ml_base + s * 2];
+        l_arr[s] = part_ml[ml_base + s * 2 + 1];
+        if (l_arr[s] > 0.0f && m_arr[s] > m_max) m_max = m_arr[s];
+    }
+    float l_tot = 0.0f;
+    float o_acc = 0.0f;
+    size_t o_base = ((size_t)t * Hq + hq) * kQ4SplitK * 256 + d;
+    #pragma unroll
+    for (int s = 0; s < kQ4SplitK; ++s) {
+        if (l_arr[s] > 0.0f) {
+            float w = expf(m_arr[s] - m_max);
+            l_tot += w * l_arr[s];
+            o_acc += w * part_o[o_base + (size_t)s * 256];
+        }
+    }
+    float o_val = (l_tot > 0.0f) ? (o_acc / l_tot) : 0.0f;
+    size_t q_base = ((size_t)t * Hq + hq) * 256 + d;
+    float g_val = q4_sigmoid(__bfloat162float(gate[q_base]));
+    out[q_base] = __float2bfloat16(o_val * g_val);
+}
+
+void launch_qwen4_sparse_attn_dpos(
+    const __nv_bfloat16* q, const __nv_bfloat16* gate,
+    const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+    const __nv_bfloat16* idx_q, const __nv_bfloat16* comp_k_cache,
+    float* d_group_scores, int32_t* d_selected_groups,
+    float* d_part_o, float* d_part_ml,
+    __nv_bfloat16* out,
+    int T, const int32_t* d_pos, int max_groups_stride, int Hq, int Hkv, int head_dim,
+    int idx_heads, int idx_dim, int compress_ratio, int budget,
+    cudaStream_t stream) {
+    int group_budget = budget / compress_ratio;
+    qwen4_qsa_score_groups_dpos_kernel<<<dim3(64, T), 128, 0, stream>>>(
+        idx_q, comp_k_cache, d_group_scores, T, d_pos, max_groups_stride,
+        idx_heads, idx_dim, compress_ratio, budget);
+    qwen4_qsa_topk_groups_dpos_kernel<<<T, 256, 0, stream>>>(
+        d_group_scores, d_selected_groups, T, d_pos, max_groups_stride,
+        compress_ratio, group_budget, budget);
+    if (d_part_o && d_part_ml && head_dim == 256 && compress_ratio == 4 && Hq == Hkv * 8) {
+        qwen4_sparse_attn_splitk_dpos_kernel<<<dim3(T, Hkv, kQ4SplitK), 256, 0, stream>>>(
+            q, k_cache, v_cache, d_selected_groups, d_part_o, d_part_ml, d_pos,
+            Hq, Hkv, compress_ratio, group_budget, budget);
+        qwen4_sparse_attn_splitk_reduce_kernel<<<dim3(T, Hq), 256, 0, stream>>>(
+            d_part_o, d_part_ml, gate, out, Hq);
+    } else {
+        qwen4_sparse_attn_dpos_kernel<<<dim3(T, Hq), head_dim, 0, stream>>>(
+            q, gate, k_cache, v_cache, d_selected_groups, out, d_pos,
+            Hq, Hkv, head_dim, compress_ratio, group_budget, budget);
+    }
 }
 
 // ---------------------------------------------------------------------------
