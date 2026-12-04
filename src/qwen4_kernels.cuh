@@ -1,0 +1,152 @@
+#pragma once
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace ink {
+
+// Gemma-style (1 + w) RMSNorm, supports grouped normalization (e.g. hc_count=4 groups of group_size=2048)
+void launch_qwen4_rmsnorm(
+    const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
+    int rows, int total_dim, int group_size, float eps, cudaStream_t stream);
+
+// Hyper-Connection helpers:
+// 1. Scale by 1/hc_count and apply SiLU in-place on [T, hc_lowrank]
+void launch_qwen4_hc_silu_scale(
+    __nv_bfloat16* x, int n, float inv_hc, cudaStream_t stream);
+
+// 2. Mix: mixed[t, d] = mean_{s=0..hc-1}( sigmoid(up[t, s*D + d]) * x_norm[t, s*D + d] )
+void launch_qwen4_hc_mix(
+    const __nv_bfloat16* x_norm, const __nv_bfloat16* up_logits, __nv_bfloat16* mixed_out,
+    int T, int hc_count, int D, cudaStream_t stream);
+
+// 3. Inject: out[t, s*D + d] = hyper_in[t, s*D + d] + (2 * sigmoid(inj_logits[t, s] / hc)) * sub_out[t, d]
+void launch_qwen4_hc_inject(
+    const __nv_bfloat16* hyper_in, const __nv_bfloat16* sub_out,
+    const __nv_bfloat16* inj_logits, __nv_bfloat16* hyper_out,
+    int T, int hc_count, int D, cudaStream_t stream);
+
+// Repeat [T, D] -> [T, hc_count * D]
+void launch_qwen4_repeat_hc(
+    const __nv_bfloat16* embed, __nv_bfloat16* hyper_out,
+    int T, int hc_count, int D, cudaStream_t stream);
+
+// PLE N-gram FP8 lookup (supports 128 shards of 1,250,028 rows x 128 cols)
+// Updates token_hist [context_len=2] in-place for the slot.
+void launch_qwen4_ple_ngram_lookup(
+    const int32_t* d_tokens, int T, int32_t eos_token_id,
+    int64_t* d_slot_tok_hist, // [context_len=2]
+    const int64_t* d_layer_multipliers, // [3]
+    const int64_t* d_head_vocab_sizes,  // [16]
+    const int64_t* d_head_offsets,      // [16]
+    const uint8_t* const* d_shard_ptrs, // [128]
+    int64_t rows_per_shard, float weight_scale,
+    __nv_bfloat16* d_out, // [T, 2048]
+    cudaStream_t stream);
+
+// PLE gate: gated_value[t, s, d] = sigmoid(sign(g)*sqrt(max(|g|,1e-6))) * value[t, d]
+// where g[t, s] = sum_d(key_norm[t, s, d] * query_norm[t, s, d]) / sqrt(D)
+void launch_qwen4_ple_gate(
+    const __nv_bfloat16* key_norm, const __nv_bfloat16* query_norm,
+    const __nv_bfloat16* value, __nv_bfloat16* gated_out,
+    int T, int hc_count, int D, cudaStream_t stream);
+
+// Dilated causal depthwise conv1d + SiLU + residual add:
+// out[t, c] = residual[t, c] + silu(sum_{k=0..K-1} w[c, k] * x[t - (K-1-k)*dilation, c])
+// Updates conv_state [(K-1)*dilation, C] in-place.
+void launch_qwen4_dilated_conv1d_silu_add(
+    const __nv_bfloat16* x, const __nv_bfloat16* residual,
+    const __nv_bfloat16* conv_w, __nv_bfloat16* conv_state,
+    __nv_bfloat16* out, int T, int C, int K, int dilation, cudaStream_t stream);
+
+// Linear Attention: depthwise causal conv1d (k=4, d=1) + SiLU, updates conv_state [3, C]
+void launch_qwen4_causal_conv1d_silu(
+    const __nv_bfloat16* x, const __nv_bfloat16* conv_w, __nv_bfloat16* conv_state,
+    __nv_bfloat16* out, int T, int C, int K, cudaStream_t stream);
+
+// Linear Attention: Gated DeltaNet recurrent step (handles both T=1 decode and T>1 prefill)
+// qkv_conv: [T, 2*key_dim + value_dim] where key_dim=16*128=2048, value_dim=32*128=4096
+// a, b: [T, 32], A_log, dt_bias: [32]
+// state: [32, 128, 128] FP32 (updated in-place)
+// out: [T, 32, 128] BF16
+void launch_qwen4_gated_delta_rule(
+    const __nv_bfloat16* qkv_conv, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias,
+    float* state, __nv_bfloat16* out,
+    int T, int num_k_heads, int num_v_heads, int head_dim, cudaStream_t stream);
+
+// 1-centered RMSNorm * sigmoid(z) (or silu(z)) per head_dim=128
+void launch_qwen4_rmsnorm_gated(
+    const __nv_bfloat16* x, const __nv_bfloat16* z, const __nv_bfloat16* w,
+    __nv_bfloat16* out, int rows, int head_dim, float eps, bool use_sigmoid, cudaStream_t stream);
+
+// Full Attention: split q_proj [T, Hq, 2*HD] -> Q [T, Hq, HD] & gate [T, Hq, HD],
+// apply (1+w) q_norm / k_norm, partial RoPE (rotary_dim=64, theta=1e7), write K/V into cache at start_pos
+void launch_qwen4_attn_qk_prep_and_cache(
+    const __nv_bfloat16* q_proj_out, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
+    __nv_bfloat16* q_out, __nv_bfloat16* gate_out,
+    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
+    int T, int start_pos, int Hq, int Hkv, int head_dim, int rotary_dim,
+    float rope_theta, float eps, cudaStream_t stream);
+
+// QSA Indexer: prep Q [T, 4, 128] (norm+RoPE) and update compressed K cache [max_groups, 128]
+// (mean-pool every 4 raw K tokens -> k_norm -> RoPE at group_start_pos)
+void launch_qwen4_qsa_prep_and_compress(
+    const __nv_bfloat16* idx_qk, // [T, 5 * 128]
+    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
+    __nv_bfloat16* idx_q_out,    // [T, 4, 128]
+    __nv_bfloat16* k_tail,       // [4, 128] per-slot tail buffer
+    __nv_bfloat16* comp_k_cache, // [max_groups, 128]
+    int T, int start_pos, int n_heads, int head_dim, int rotary_dim,
+    int compress_ratio, float rope_theta, float eps, cudaStream_t stream);
+
+// Full Attention + QSA sparse attention + sigmoid(gate)
+// Attends causally to all tokens when total_len <= budget, or to top-(budget/4) QSA groups + tail when > budget
+void launch_qwen4_sparse_attn(
+    const __nv_bfloat16* q, const __nv_bfloat16* gate,
+    const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+    const __nv_bfloat16* idx_q, const __nv_bfloat16* comp_k_cache,
+    float* d_group_scores, int32_t* d_selected_groups,
+    __nv_bfloat16* out,
+    int T, int start_pos, int Hq, int Hkv, int head_dim,
+    int idx_heads, int idx_dim, int compress_ratio, int budget,
+    cudaStream_t stream);
+
+// MoE Router: softmax(logits) -> top-K (K=8, E=256), norm_topk_prob=true
+void launch_qwen4_moe_router(
+    const __nv_bfloat16* logits, int32_t* topk_ids, float* topk_weights,
+    int T, int E, int K, bool norm_topk_prob, cudaStream_t stream);
+
+// MoE NVFP4 (ModelOpt format: separate packed w_gate, w_up, w_down with per-expert weight_scale_2)
+// Adds weighted routed expert output + sigmoid(shared_gate) * shared_out into out[T, D]
+void launch_qwen4_moe_nvfp4(
+    const __nv_bfloat16* x,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w_gate, const uint8_t* w_gate_sc, const float* w_gate_gs,
+    const uint8_t* w_up,   const uint8_t* w_up_sc,   const float* w_up_gs,
+    const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
+    __nv_bfloat16* act_buf, // [T * K, inter]
+    __nv_bfloat16* out,     // [T, D]
+    int T, int D, int inter, int K, cudaStream_t stream);
+
+// Shared expert SiLU(gate) * up and final sigmoid(shared_gate) * down + routed_out
+void launch_qwen4_swiglu(
+    const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,
+    int n, cudaStream_t stream);
+
+void launch_qwen4_add_gated_shared(
+    __nv_bfloat16* moe_out, const __nv_bfloat16* shared_out,
+    const __nv_bfloat16* shared_gate_logit, int T, int D, cudaStream_t stream);
+
+// Embedding lookup [T] -> [T, D]
+void launch_qwen4_embed(
+    const __nv_bfloat16* embed_w, const int32_t* d_tokens, __nv_bfloat16* out,
+    int T, int D, cudaStream_t stream);
+
+// Argmax over [V] BF16 logits
+void launch_qwen4_argmax(
+    const __nv_bfloat16* logits, int V, int32_t* d_out_id, cudaStream_t stream);
+
+} // namespace ink

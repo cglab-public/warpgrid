@@ -1,10 +1,14 @@
 #include "model.hpp"
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+#include "qwen4_model.hpp"
+#endif
 #include "server.hpp"
 #include "tokenizer.hpp"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -148,6 +152,94 @@ int main(int argc, char** argv) {
     }
 
     try {
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+        if (ink::Qwen4Config::is_qwen4_model_dir(model_dir)) {
+            if (served_name == "Inkling-2-Mini") served_name = "Qwen4-35B-A3B";
+            ink::Tokenizer tok;
+            std::string tok_path = model_dir + "/tokenizer.json";
+            if (!std::filesystem::exists(tok_path) && std::filesystem::exists(model_dir + "/tokenizer-compat/tokenizer.json")) {
+                tok_path = model_dir + "/tokenizer-compat/tokenizer.json";
+            }
+            tok.load(tok_path);
+            tok.set_chat_template(ink::Tokenizer::ChatTemplate::Qwen4);
+
+            ink::Qwen4Model qmodel;
+            qmodel.use_cuda_graph = !no_graph;
+            qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
+            qmodel.dflash2_dir = dflash2_dir;
+            qmodel.draft_k = draft_k;
+            qmodel.load(model_dir, max_seq, max_chunk, max_slots);
+
+            if (bench_prefill > 0) {
+                std::vector<int32_t> ptoks(bench_prefill);
+                for (int i = 0; i < bench_prefill; ++i) ptoks[i] = 1000 + (i % 5000);
+                qmodel.reset_cache();
+                auto t0 = std::chrono::steady_clock::now();
+                int pos = 0;
+                while (pos < bench_prefill) {
+                    int n = std::min(qmodel.max_batch_tokens, bench_prefill - pos);
+                    qmodel.forward_and_greedy(ptoks.data() + pos, n, pos);
+                    pos += n;
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                double s = std::chrono::duration<double>(t1 - t0).count();
+                printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
+                       bench_prefill, qmodel.max_batch_tokens, s, bench_prefill / s);
+                return 0;
+            }
+
+            if (bench_mode) {
+                json::Value req;
+                req["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
+                req["messages"].type = json::Value::Array;
+                json::Value m;
+                m["role"] = json::Value{json::Value::String, false, 0, "user"};
+                m["content"] = json::Value{json::Value::String, false, 0, bench_prompt};
+                req["messages"].arr.push_back(std::move(m));
+
+                auto ids = tok.encode_chat(req);
+                fprintf(stderr, "[bench-qwen4] Prompt tokens: %zu\n", ids.size());
+
+                qmodel.reset_cache();
+                auto t0 = std::chrono::steady_clock::now();
+                int32_t next_tok = qmodel.forward_and_greedy(ids.data(), (int)ids.size(), 0);
+                auto t1 = std::chrono::steady_clock::now();
+                double prefill_s = std::chrono::duration<double>(t1 - t0).count();
+
+                std::vector<int32_t> gen;
+                gen.push_back(next_tok);
+                int pos = (int)ids.size();
+
+                auto td0 = std::chrono::steady_clock::now();
+                for (int step = 1; step < bench_tokens; ++step) {
+                    if (tok.is_stop_token(next_tok)) break;
+                    next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++);
+                    gen.push_back(next_tok);
+                }
+                auto td1 = std::chrono::steady_clock::now();
+                double dec_s = std::chrono::duration<double>(td1 - td0).count();
+                int dec_n = (int)gen.size() - 1;
+
+                printf("=== OUTPUT (%zu tokens) ===\n%s\n", gen.size(), tok.decode(gen, false).c_str());
+                printf("=== METRICS ===\n");
+                printf("Prefill: %zu tokens in %.3f s (%.1f tok/s)\n", ids.size(), prefill_s, ids.size() / prefill_s);
+                if (dec_n > 0) {
+                    printf("Decode : %d tokens in %.3f s (%.2f tok/s, %.2f ms/tok)\n",
+                           dec_n, dec_s, dec_n / dec_s, (dec_s * 1000.0) / dec_n);
+                }
+                return 0;
+            }
+
+            ink::OpenAIServer<ink::Qwen4Model> server(
+                qmodel, tok, served_name, port, otlp_endpoint, api_key,
+                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                default_min_p, default_dry_multiplier, default_dry_base,
+                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                dashboard_cors_origin);
+            server.run();
+            return 0;
+        }
+#endif
         ink::Tokenizer tok;
         tok.load(model_dir + "/tokenizer.json");
 

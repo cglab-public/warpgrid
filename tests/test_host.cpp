@@ -1,6 +1,7 @@
 #include "../src/auth.hpp"
 #include "../src/bf16x.hpp"
 #include "../src/config.hpp"
+#include "../src/qwen4_config.hpp"
 #include "../src/dashboard_html.hpp"
 #include "../src/json.hpp"
 #include "../src/prefix_cache.hpp"
@@ -3076,6 +3077,28 @@ static void test_compute_common_prefix_pages() {
     EXPECT_EQ(ink::compute_common_prefix_pages(slot_blocks, s_01, 2, 768, 128), 5);
 }
 
+static void test_qwen4_config_and_chatml() {
+    // Verify prime finder used by PLE n-gram heads
+    EXPECT_EQ(ink::Qwen4Config::find_nth_prime_after(10000000 - 1, 1), 10000019);
+    EXPECT_EQ(ink::Qwen4Config::find_nth_prime_after(10000000 - 1, 2), 10000079);
+
+    // Verify Qwen4 ChatML rendering
+    json::Value req;
+    req["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
+    req["messages"].type = json::Value::Array;
+    json::Value m;
+    m["role"] = json::Value{json::Value::String, false, 0, "user"};
+    m["content"] = json::Value{json::Value::String, false, 0, "What is 17 * 19?"};
+    req["messages"].arr.push_back(std::move(m));
+
+    auto segs = ink::Tokenizer::render_qwen4_chat_segments(req);
+    std::string rendered;
+    for (const auto& s : segs) rendered += s.text;
+    EXPECT_TRUE(rendered.find("<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n") != std::string::npos);
+    EXPECT_TRUE(rendered.find("<|im_start|>user\nWhat is 17 * 19?<|im_end|>\n") != std::string::npos);
+    EXPECT_TRUE(rendered.find("<|im_start|>assistant\n<think>") != std::string::npos);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -3135,6 +3158,7 @@ int main() {
     run_test("test_dashboard_public_endpoint_policy", test_dashboard_public_endpoint_policy);
     run_test("test_max_heavy_prefill_chunks_per_iter", test_max_heavy_prefill_chunks_per_iter);
     run_test("test_compute_common_prefix_pages", test_compute_common_prefix_pages);
+    run_test("test_qwen4_config_and_chatml", test_qwen4_config_and_chatml);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

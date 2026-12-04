@@ -162,13 +162,44 @@ class Tokenizer {
     }
 
 public:
-    int32_t eos_id = 200006;         // <|content_model_end_sampling|>
-    int32_t end_message_id = 200008; // <|end_message|>
-    int32_t thinking_id = 200007;    // <|content_thinking|>
+    enum class ChatTemplate { Inkling, Qwen4 };
+    ChatTemplate chat_template = ChatTemplate::Inkling;
+
+    int32_t eos_id = 200006;         // <|content_model_end_sampling|> (or <|im_end|> for Qwen4)
+    int32_t eos_alt_id = -1;         // <|endoftext|> for Qwen4
+    int32_t end_message_id = 200008; // <|end_message|> (or <|im_end|> for Qwen4)
+    int32_t thinking_id = 200007;    // <|content_thinking|> (or <think> for Qwen4)
+    int32_t thinking_end_id = -1;    // </think> for Qwen4
     int32_t content_text_id = 200004;// <|content_text|>
     int32_t invoke_tool_id = 200012; // <|content_invoke_tool_json|>
     int32_t message_model_id = 200001;// <|message_model|>
     int32_t image_token_id = 200054;
+
+    bool is_stop_token(int32_t id) const {
+        return id == eos_id || (eos_alt_id >= 0 && id == eos_alt_id);
+    }
+
+    void set_chat_template(ChatTemplate tpl) {
+        chat_template = tpl;
+        if (tpl == ChatTemplate::Qwen4) {
+            auto find_sp = [&](const std::string& s, int32_t fallback) -> int32_t {
+                for (const auto& sp : special_tokens_) {
+                    if (sp.first == s) return sp.second;
+                }
+                auto it = vocab_.find(s);
+                if (it != vocab_.end()) return it->second;
+                return fallback;
+            };
+            eos_id = find_sp("<|im_end|>", 248046);
+            eos_alt_id = find_sp("<|endoftext|>", 248044);
+            end_message_id = eos_id;
+            thinking_id = find_sp("<think>", -1);
+            thinking_end_id = find_sp("</think>", -1);
+            content_text_id = -1;
+            invoke_tool_id = -1;
+            message_model_id = -1;
+        }
+    }
 
     void load(const std::string& path) {
         init_byte_table();
@@ -481,9 +512,103 @@ public:
         return out;
     }
 
+    static std::vector<ChatSegment> render_qwen4_chat_segments(const json::Value& req) {
+        std::vector<ChatSegment> segs;
+        auto emit_special = [&](const std::string& s) {
+            if (!s.empty()) segs.push_back({s, true});
+        };
+        auto emit_literal = [&](const std::string& s) {
+            if (!s.empty()) segs.push_back({s, false});
+        };
+
+        std::string effort = "high";
+        if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
+            const std::string& re = req["reasoning_effort"].as_str();
+            if (re == "none" || re == "off") effort = "off";
+            else if (re == "minimal" || re == "low") effort = "low";
+            else if (re == "xhigh" || re == "max") effort = "xhigh";
+            else effort = "high";
+        }
+        if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
+            const auto& ctk = req["chat_template_kwargs"];
+            if (ctk.contains("reasoning_effort") && ctk["reasoning_effort"].is_string()) {
+                const std::string& re = ctk["reasoning_effort"].as_str();
+                if (re == "none" || re == "off") effort = "off";
+                else if (re == "minimal" || re == "low") effort = "low";
+                else if (re == "xhigh" || re == "max") effort = "xhigh";
+                else effort = "high";
+            }
+            if (ctk.contains("enable_thinking") && !ctk["enable_thinking"].as_bool(true)) {
+                effort = "off";
+            }
+        }
+
+        emit_special("<|im_start|>system\n");
+        emit_literal("Reasoning effort is set to " + effort + ".");
+        if (req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
+            emit_literal("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                         "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+            for (const auto& t : req["tools"].arr) {
+                emit_literal(json::dump(t) + "\n");
+            }
+            emit_literal("</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+                         "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+                         "{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+        }
+        emit_special("<|im_end|>\n");
+
+        const auto& msgs = req["messages"];
+        for (const auto& m : msgs.arr) {
+            std::string role = m["role"].as_str();
+            if (role == "developer") role = "system";
+            auto extract_text = [](const json::Value& v) -> std::string {
+                if (v.is_string()) return v.as_str();
+                if (v.is_array()) {
+                    std::string out;
+                    for (const auto& p : v.arr) {
+                        if (p.is_string()) out += p.as_str();
+                        else if (p.is_object() && p.contains("text") && p["text"].is_string()) out += p["text"].as_str();
+                    }
+                    return out;
+                }
+                return "";
+            };
+            std::string content = m.contains("content") ? extract_text(m["content"]) : "";
+            if (role == "system" || role == "user") {
+                emit_special("<|im_start|>" + role + "\n");
+                emit_literal(content);
+                emit_special("<|im_end|>\n");
+            } else if (role == "assistant") {
+                std::string reasoning;
+                if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) {
+                    reasoning = m["reasoning_content"].as_str();
+                } else if (m.contains("reasoning") && m["reasoning"].is_string()) {
+                    reasoning = m["reasoning"].as_str();
+                }
+                emit_special("<|im_start|>assistant\n<think>");
+                if (!reasoning.empty()) emit_literal(reasoning);
+                emit_special("</think>");
+                emit_literal(content);
+                emit_special("<|im_end|>\n");
+            } else if (role == "tool") {
+                emit_special("<|im_start|>tool\n");
+                emit_literal(content);
+                emit_special("\n<|im_end|>\n");
+            }
+        }
+        emit_special("<|im_start|>assistant\n<think>");
+        if (effort == "off") {
+            emit_special("</think>");
+        }
+        return segs;
+    }
+
     std::vector<int32_t> encode_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) const {
         std::vector<int32_t> ids;
-        for (const auto& seg : render_chat_segments(req, image_token_counts)) {
+        const auto segs = (chat_template == ChatTemplate::Qwen4)
+            ? render_qwen4_chat_segments(req)
+            : render_chat_segments(req, image_token_counts);
+        for (const auto& seg : segs) {
             encode_into(seg.text, ids, seg.allow_special);
         }
         return ids;

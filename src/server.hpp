@@ -28,8 +28,9 @@
 
 namespace ink {
 
+template <typename ModelT = Inkling2Model>
 class OpenAIServer {
-    Inkling2Model& model_;
+    ModelT& model_;
     Tokenizer& tok_;
     std::string served_name_;
     int port_;
@@ -597,7 +598,7 @@ class OpenAIServer {
                             r->push_token(first_tok);
                             publish_slot(r);
                             defer_heavy_for_ttft = true;
-                            if (first_tok == tok_.eos_id || r->generated >= r->max_tokens) {
+                            if (tok_.is_stop_token(first_tok) || r->generated >= r->max_tokens) {
                                 finished_indices.push_back(aidx);
                             }
                         }
@@ -703,7 +704,7 @@ class OpenAIServer {
                     r->push_token(first_tok);
                     publish_slot(r);
                     defer_heavy_for_ttft = true;
-                    if (first_tok == tok_.eos_id || r->generated >= r->max_tokens) {
+                    if (tok_.is_stop_token(first_tok) || r->generated >= r->max_tokens) {
                         r->mark_done();
                         release_slot(r->slot_id);
                         active.erase(active.begin() + (ptrdiff_t)idx);
@@ -856,7 +857,7 @@ class OpenAIServer {
                     r->dry_tracker.on_token(drafts[j]);
                     r->push_token(drafts[j]);
                     r->generated++;
-                    if (drafts[j] == tok_.eos_id) done = true;
+                    if (tok_.is_stop_token(drafts[j])) done = true;
                 }
                 if (!done && r->generated < r->max_tokens) {
                     r->last_tok = next_tok;
@@ -864,7 +865,7 @@ class OpenAIServer {
                     r->dry_tracker.on_token(r->last_tok);
                     r->push_token(r->last_tok);
                     r->generated++;
-                    if (r->last_tok == tok_.eos_id) done = true;
+                    if (tok_.is_stop_token(r->last_tok)) done = true;
                 }
                 r->pos += emitted;
                 publish_slot(r);
@@ -1094,7 +1095,7 @@ class OpenAIServer {
                             r->dry_tracker.on_token(drafts[b][j]);
                             r->push_token(drafts[b][j]);
                             r->generated++;
-                            if (drafts[b][j] == tok_.eos_id) done = true;
+                            if (tok_.is_stop_token(drafts[b][j])) done = true;
                         }
                         if (!done && r->generated < r->max_tokens) {
                             r->last_tok = next_tok;
@@ -1102,7 +1103,7 @@ class OpenAIServer {
                             r->dry_tracker.on_token(r->last_tok);
                             r->push_token(r->last_tok);
                             r->generated++;
-                            if (r->last_tok == tok_.eos_id) done = true;
+                            if (tok_.is_stop_token(r->last_tok)) done = true;
                         }
                         r->pos += emitted;
                         publish_slot(r);
@@ -1215,7 +1216,7 @@ class OpenAIServer {
                     r->generated += 1;
                     r->push_token(r->last_tok);
                     publish_slot(r);
-                    if (r->last_tok == tok_.eos_id || r->generated >= r->max_tokens) {
+                    if (tok_.is_stop_token(r->last_tok) || r->generated >= r->max_tokens) {
                         r->mark_done();
                         release_slot(r->slot_id);
                         active.erase(active.begin() + (ptrdiff_t)ai);
@@ -1448,24 +1449,36 @@ class OpenAIServer {
                 ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st->t_start).count();
             }
             ++completion_tokens;
-            if (tid == tok_.eos_id) {
+            if (tok_.is_stop_token(tid)) {
                 finish_tool_buf();
                 finish_reason = tool_calls.empty() ? "stop" : "tool_calls";
                 break;
             }
-            if (tid == tok_.message_model_id) {
+            if (tok_.chat_template == Tokenizer::ChatTemplate::Qwen4) {
+                if (completion_tokens == 1 && !st->prompt_ids.empty() && st->prompt_ids.back() == tok_.thinking_id) {
+                    set_mode(ParseMode::Thinking);
+                }
+                if (tid == tok_.thinking_id && tok_.thinking_id >= 0) {
+                    set_mode(ParseMode::Thinking);
+                    continue;
+                } else if (tid == tok_.thinking_end_id && tok_.thinking_end_id >= 0) {
+                    set_mode(ParseMode::Content);
+                    continue;
+                }
+            }
+            if (tok_.message_model_id >= 0 && tid == tok_.message_model_id) {
                 finish_tool_buf();
                 set_mode(ParseMode::Header);
-            } else if (tid == tok_.thinking_id) {
+            } else if (tok_.thinking_id >= 0 && tid == tok_.thinking_id) {
                 set_mode(ParseMode::Thinking);
-            } else if (tid == tok_.content_text_id) {
+            } else if (tok_.content_text_id >= 0 && tid == tok_.content_text_id) {
                 set_mode(ParseMode::Content);
-            } else if (tid == tok_.invoke_tool_id) {
+            } else if (tok_.invoke_tool_id >= 0 && tid == tok_.invoke_tool_id) {
                 bool had_buf = !tool_buf.empty();
                 tool_buf.clear();
                 set_mode(ParseMode::ToolJson);
                 if (had_buf) publish_stream_state();
-            } else if (tid == tok_.end_message_id) {
+            } else if (tok_.end_message_id >= 0 && tid == tok_.end_message_id) {
                 if (mode == ParseMode::ToolJson) finish_tool_buf();
                 set_mode(ParseMode::None);
             } else {
@@ -1686,7 +1699,7 @@ class OpenAIServer {
     }
 
 public:
-    OpenAIServer(Inkling2Model& m, Tokenizer& t, std::string name, int port,
+    OpenAIServer(ModelT& m, Tokenizer& t, std::string name, int port,
                  std::string otlp_endpoint = "", std::string api_key = "",
                  float default_temp = kDefaultTemperature, float default_top_p = kDefaultTopP,
                  bool verbose = false, bool loop_stop = true, int default_thinking_budget = 0,
