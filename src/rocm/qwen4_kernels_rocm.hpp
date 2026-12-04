@@ -1,0 +1,323 @@
+#pragma once
+#include <hip/hip_bf16.h>
+#include <hip/hip_runtime.h>
+#include <cstdint>
+
+namespace ink {
+
+// Gemma-style (1 + w) RMSNorm, supports grouped normalization (e.g. hc_count=4 groups of group_size=2048)
+void launch_qwen4_rmsnorm(
+    const __hip_bfloat16* x, const __hip_bfloat16* w, __hip_bfloat16* out,
+    int rows, int total_dim, int group_size, float eps, hipStream_t stream);
+
+// Hyper-Connection helpers:
+// 1. Scale by 1/hc_count and apply SiLU in-place on [T, hc_lowrank]
+void launch_qwen4_hc_silu_scale(
+    __hip_bfloat16* x, int n, float inv_hc, hipStream_t stream);
+
+// 2. Mix: mixed[t, d] = mean_{s=0..hc-1}( sigmoid(up[t, s*D + d]) * x_norm[t, s*D + d] )
+void launch_qwen4_hc_mix(
+    const __hip_bfloat16* x_norm, const __hip_bfloat16* up_logits, __hip_bfloat16* mixed_out,
+    int T, int hc_count, int D, hipStream_t stream);
+
+// 3. Inject: out[t, s*D + d] = hyper_in[t, s*D + d] + (2 * sigmoid(inj_logits[t, s] / hc)) * sub_out[t, d]
+void launch_qwen4_hc_inject(
+    const __hip_bfloat16* hyper_in, const __hip_bfloat16* sub_out,
+    const __hip_bfloat16* inj_logits, __hip_bfloat16* hyper_out,
+    int T, int hc_count, int D, hipStream_t stream);
+
+// Repeat [T, D] -> [T, hc_count * D]
+void launch_qwen4_repeat_hc(
+    const __hip_bfloat16* embed, __hip_bfloat16* hyper_out,
+    int T, int hc_count, int D, hipStream_t stream);
+
+// PLE N-gram FP8 lookup (supports 128 shards of 1,250,028 rows x 128 cols)
+// Updates token_hist [context_len=2] in-place for the slot.
+void launch_qwen4_ple_ngram_lookup(
+    const int32_t* d_tokens, int T, int32_t eos_token_id,
+    int64_t* d_slot_tok_hist,
+    const int64_t* d_layer_multipliers,
+    const int64_t* d_head_vocab_sizes,
+    const int64_t* d_head_offsets,
+    const uint8_t* const* d_shard_ptrs,
+    int64_t rows_per_shard, float weight_scale,
+    __hip_bfloat16* d_out,
+    hipStream_t stream);
+
+// PLE gate: gated_value[t, s, d] = sigmoid(sign(g)*sqrt(max(|g|,1e-6))) * value[t, d]
+// where g[t, s] = sum_d(key_norm[t, s, d] * query_norm[t, s, d]) / sqrt(D)
+void launch_qwen4_ple_gate(
+    const __hip_bfloat16* key_norm, const __hip_bfloat16* query_norm,
+    const __hip_bfloat16* value, __hip_bfloat16* gated_out,
+    int T, int hc_count, int D, hipStream_t stream);
+
+// Dilated causal depthwise conv1d + SiLU + residual add:
+// out[t, c] = residual[t, c] + silu(sum_{k=0..K-1} w[c, k] * x[t - (K-1-k)*dilation, c])
+// Updates conv_state [(K-1)*dilation, C] in-place.
+void launch_qwen4_dilated_conv1d_silu_add(
+    const __hip_bfloat16* x, const __hip_bfloat16* residual,
+    const __hip_bfloat16* conv_w, __hip_bfloat16* conv_state,
+    __hip_bfloat16* out, int T, int C, int K, int dilation, hipStream_t stream,
+    __hip_bfloat16* snap_states = nullptr);
+
+// Linear Attention: depthwise causal conv1d (k=4, d=1) + SiLU, updates conv_state [3, C]
+// Optional snap_states [T, 3, C] saves per-token post-step conv_state for zero-recompute speculative rollback
+void launch_qwen4_causal_conv1d_silu(
+    const __hip_bfloat16* x, const __hip_bfloat16* conv_w, __hip_bfloat16* conv_state,
+    __hip_bfloat16* out, int T, int C, int K, hipStream_t stream,
+    __hip_bfloat16* snap_states = nullptr);
+
+// Linear Attention: Gated DeltaNet recurrent step (handles both T=1 decode and T>1 prefill)
+// Optional snap_states [T-1, 32, 128, 128] FP32 saves per-token post-step state for t < T-1
+void launch_qwen4_gated_delta_rule(
+    const __hip_bfloat16* qkv_conv, const __hip_bfloat16* a, const __hip_bfloat16* b,
+    const __hip_bfloat16* A_log, const __hip_bfloat16* dt_bias,
+    float* state, __hip_bfloat16* out,
+    int T, int num_k_heads, int num_v_heads, int head_dim, hipStream_t stream,
+    float* snap_states = nullptr);
+
+// Bulk BF16 -> FP32 conversion
+void launch_qwen4_bf16_to_f32(
+    const __hip_bfloat16* src, float* dst, int n, hipStream_t stream);
+
+// In-place BF16 elementwise add: dst[i] += src[i]
+void launch_qwen4_bf16_add_inplace(
+    __hip_bfloat16* dst, const __hip_bfloat16* src, int n, hipStream_t stream);
+
+// Mean across hc_count streams: out[t, d] = mean_s(hyper[t, s, d])
+void launch_qwen4_hc_mean(
+    const __hip_bfloat16* hyper, __hip_bfloat16* out, int T, int hc_count, int D, hipStream_t stream);
+
+// 1-centered RMSNorm * sigmoid(z) (or silu(z)) per head_dim=128
+void launch_qwen4_rmsnorm_gated(
+    const __hip_bfloat16* x, const __hip_bfloat16* z, const __hip_bfloat16* w,
+    __hip_bfloat16* out, int rows, int head_dim, float eps, bool use_sigmoid, hipStream_t stream);
+
+// Full Attention: split q_proj [T, Hq, 2*HD] -> Q [T, Hq, HD] & gate [T, Hq, HD],
+// apply (1+w) q_norm / k_norm, partial RoPE (rotary_dim=64, theta=1e7), write K/V into cache at start_pos
+void launch_qwen4_attn_qk_prep_and_cache(
+    const __hip_bfloat16* q_proj_out, const __hip_bfloat16* k_in, const __hip_bfloat16* v_in,
+    const __hip_bfloat16* q_norm_w, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* q_out, __hip_bfloat16* gate_out,
+    __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
+    int T, int start_pos, int Hq, int Hkv, int head_dim, int rotary_dim,
+    float rope_theta, float eps, hipStream_t stream);
+
+// QSA Indexer: prep Q [T, 4, 128] (norm+RoPE) and update compressed K cache [max_groups, 128]
+// (mean-pool every 4 raw K tokens -> k_norm -> RoPE at group_start_pos)
+void launch_qwen4_qsa_prep_and_compress(
+    const __hip_bfloat16* idx_qk,
+    const __hip_bfloat16* q_norm_w, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* idx_q_out,
+    __hip_bfloat16* k_tail,
+    __hip_bfloat16* comp_k_cache,
+    int T, int start_pos, int n_heads, int head_dim, int rotary_dim,
+    int compress_ratio, float rope_theta, float eps, hipStream_t stream,
+    __hip_bfloat16* snap_tail = nullptr);
+
+// Full Attention + QSA sparse attention + sigmoid(gate)
+// Attends causally to all tokens when total_len <= budget, or to top-(budget/4) QSA groups + tail when > budget
+void launch_qwen4_sparse_attn(
+    const __hip_bfloat16* q, const __hip_bfloat16* gate,
+    const __hip_bfloat16* k_cache, const __hip_bfloat16* v_cache,
+    const __hip_bfloat16* idx_q, const __hip_bfloat16* comp_k_cache,
+    float* d_group_scores, int32_t* d_selected_groups,
+    __hip_bfloat16* out,
+    int T, int start_pos, int Hq, int Hkv, int head_dim,
+    int idx_heads, int idx_dim, int compress_ratio, int budget,
+    hipStream_t stream);
+
+// HIP-Graph-safe T>=1 variants reading start_pos from device pointer d_pos
+void launch_qwen4_attn_qk_prep_dpos(
+    const __hip_bfloat16* q_proj_out, const __hip_bfloat16* k_in, const __hip_bfloat16* v_in,
+    const __hip_bfloat16* q_norm_w, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* q_out, __hip_bfloat16* gate_out,
+    __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
+    int T, const int32_t* d_pos, int Hq, int Hkv, int head_dim, int rotary_dim,
+    float rope_theta, float eps, hipStream_t stream);
+
+void launch_qwen4_qsa_k_compress_dpos(
+    const __hip_bfloat16* idx_qk, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* k_tail, __hip_bfloat16* comp_k_cache,
+    int T, const int32_t* d_pos, int n_heads, int head_dim, int rotary_dim,
+    int compress_ratio, float rope_theta, float eps, hipStream_t stream,
+    __hip_bfloat16* snap_tail = nullptr);
+
+void launch_qwen4_qsa_prep_and_compress_dpos(
+    const __hip_bfloat16* idx_qk,
+    const __hip_bfloat16* q_norm_w, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* idx_q_out, __hip_bfloat16* k_tail, __hip_bfloat16* comp_k_cache,
+    int T, const int32_t* d_pos, int n_heads, int head_dim, int rotary_dim,
+    int compress_ratio, int budget, float rope_theta, float eps, hipStream_t stream,
+    __hip_bfloat16* snap_tail = nullptr);
+
+void launch_qwen4_sparse_attn_dpos(
+    const __hip_bfloat16* q, const __hip_bfloat16* gate,
+    const __hip_bfloat16* k_cache, const __hip_bfloat16* v_cache,
+    const __hip_bfloat16* idx_q, const __hip_bfloat16* comp_k_cache,
+    float* d_group_scores, int32_t* d_selected_groups,
+    __hip_bfloat16* out,
+    int T, const int32_t* d_pos, int max_groups_stride, int Hq, int Hkv, int head_dim,
+    int idx_heads, int idx_dim, int compress_ratio, int budget,
+    hipStream_t stream);
+
+void launch_qwen4_dense_attn_dpos(
+    const __hip_bfloat16* q, const __hip_bfloat16* gate,
+    const __hip_bfloat16* k_cache, const __hip_bfloat16* v_cache,
+    __hip_bfloat16* out, int T, const int32_t* d_pos, int Hq, int Hkv, int head_dim,
+    hipStream_t stream);
+
+// HIP-Graph-safe T=1 decode variants reading position from device pointer d_pos
+void launch_qwen4_attn_qk_prep_decode_dpos(
+    const __hip_bfloat16* q_proj_out, const __hip_bfloat16* k_in, const __hip_bfloat16* v_in,
+    const __hip_bfloat16* q_norm_w, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* q_out, __hip_bfloat16* gate_out,
+    __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
+    const int32_t* d_pos, int Hq, int Hkv, int head_dim, int rotary_dim,
+    float rope_theta, float eps, hipStream_t stream);
+
+void launch_qwen4_qsa_prep_decode_dpos(
+    const __hip_bfloat16* idx_qk,
+    const __hip_bfloat16* q_norm_w, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* idx_q_out, __hip_bfloat16* k_tail, __hip_bfloat16* comp_k_cache,
+    const int32_t* d_pos, int n_heads, int head_dim, int rotary_dim,
+    int compress_ratio, float rope_theta, float eps, hipStream_t stream);
+
+void launch_qwen4_dense_attn_decode_dpos(
+    const __hip_bfloat16* q, const __hip_bfloat16* gate,
+    const __hip_bfloat16* k_cache, const __hip_bfloat16* v_cache,
+    __hip_bfloat16* out, const int32_t* d_pos, int Hq, int Hkv, int head_dim,
+    hipStream_t stream);
+
+// MoE Router: softmax(logits) -> top-K (K=8, E=256), norm_topk_prob=true
+void launch_qwen4_moe_router(
+    const __hip_bfloat16* logits, int32_t* topk_ids, float* topk_weights,
+    int T, int E, int K, bool norm_topk_prob, hipStream_t stream);
+
+// MoE NVFP4 (ModelOpt format: separate packed w_gate, w_up, w_down with per-expert weight_scale_2)
+void launch_qwen4_moe_nvfp4(
+    const __hip_bfloat16* x,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w_gate, const uint8_t* w_gate_sc, const float* w_gate_gs,
+    const uint8_t* w_up,   const uint8_t* w_up_sc,   const float* w_up_gs,
+    const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
+    __hip_bfloat16* act_buf,
+    __hip_bfloat16* out,
+    int T, int D, int inter, int K, hipStream_t stream,
+    int e_start = 0, int e_count = 256);
+
+// Grouped NVFP4 MoE for prefill (T >= 16): sorts tokens by expert and reuses expert weights across tiles
+void launch_qwen4_moe_nvfp4_prefill(
+    const __hip_bfloat16* x,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w_gate, const uint8_t* w_gate_sc, const float* w_gate_gs,
+    const uint8_t* w_up,   const uint8_t* w_up_sc,   const float* w_up_gs,
+    const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
+    int32_t* d_exp_counts,
+    int32_t* d_exp_offsets,
+    int32_t* d_exp_cursors,
+    int32_t* d_sorted_tk,
+    int32_t* d_tk_to_sorted,
+    __hip_bfloat16* d_x_sorted,
+    __hip_bfloat16* act_buf,
+    __hip_bfloat16* d_down_sorted,
+    __hip_bfloat16* out,
+    int T, int E, int D, int inter, int K, hipStream_t stream,
+    int e_start = 0, int e_count = -1);
+
+// Shared expert SiLU(gate) * up and final sigmoid(shared_gate) * down + routed_out
+void launch_qwen4_swiglu(
+    const __hip_bfloat16* gate, const __hip_bfloat16* up, __hip_bfloat16* out,
+    int n, hipStream_t stream);
+
+void launch_qwen4_add_gated_shared(
+    __hip_bfloat16* moe_out, const __hip_bfloat16* shared_out,
+    const __hip_bfloat16* shared_gate_logit, int T, int D, hipStream_t stream);
+
+// Embedding lookup [T] -> [T, D]
+void launch_qwen4_embed(
+    const __hip_bfloat16* embed_w, const int32_t* d_tokens, __hip_bfloat16* out,
+    int T, int D, hipStream_t stream);
+
+// Fast vectorized BF16 GEMV for tiny-N projections (M=1, N<=256: block_inject, in_proj_a/b, router, shared_gate)
+void launch_qwen4_bf16_gemv(
+    const __hip_bfloat16* x, const __hip_bfloat16* w, __hip_bfloat16* out,
+    int N, int K, hipStream_t stream);
+
+// Batched argmax over [B, V] BF16 logits -> d_out_ids[B]
+void launch_qwen4_argmax_batch(
+    const __hip_bfloat16* logits, int B, int V, int32_t* d_out_ids, hipStream_t stream);
+
+// Argmax over [V] BF16 logits
+void launch_qwen4_argmax(
+    const __hip_bfloat16* logits, int V, int32_t* d_out_id, hipStream_t stream);
+
+// ---------------------------------------------------------------------------
+// Batched multi-slot kernels (B concurrent slots, L tokens per slot, T = B * L)
+// ---------------------------------------------------------------------------
+void launch_qwen4_causal_conv1d_silu_batch(
+    const __hip_bfloat16* x,
+    const __hip_bfloat16* w,
+    __hip_bfloat16* const* d_states,
+    __hip_bfloat16* out,
+    int B, int L, int C, int ksize, hipStream_t stream,
+    __hip_bfloat16* const* d_snap_states = nullptr);
+
+void launch_qwen4_gated_delta_rule_batch(
+    const __hip_bfloat16* qkv_conv,
+    const __hip_bfloat16* a,
+    const __hip_bfloat16* b,
+    const __hip_bfloat16* A_log,
+    const __hip_bfloat16* dt_bias,
+    float* const* d_states,
+    __hip_bfloat16* out,
+    int B, int L, int num_k_heads, int num_v_heads, int head_dim, hipStream_t stream,
+    float* const* d_snap_states = nullptr);
+
+void launch_qwen4_attn_qk_prep_batch(
+    const __hip_bfloat16* q_proj_out,
+    const __hip_bfloat16* k_in,
+    const __hip_bfloat16* v_in,
+    const __hip_bfloat16* q_norm_w, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* q_out, __hip_bfloat16* gate_out,
+    __hip_bfloat16* const* d_k_caches, __hip_bfloat16* const* d_v_caches,
+    int B, int L, const int32_t* d_positions,
+    int Hq, int Hkv, int head_dim, int rotary_dim, float rope_theta, float eps,
+    hipStream_t stream);
+
+void launch_qwen4_qsa_k_compress_batch(
+    const __hip_bfloat16* idx_qk, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* const* d_k_tails, __hip_bfloat16* const* d_comp_ks,
+    int B, int L, const int32_t* d_positions,
+    int n_heads, int head_dim, int rotary_dim, int compress_ratio,
+    float rope_theta, float eps, hipStream_t stream,
+    __hip_bfloat16* const* d_snap_tails = nullptr);
+
+void launch_qwen4_dense_attn_batch(
+    const __hip_bfloat16* q, const __hip_bfloat16* gate,
+    __hip_bfloat16* const* d_k_caches, __hip_bfloat16* const* d_v_caches,
+    __hip_bfloat16* out, int B, int L, const int32_t* d_positions,
+    int Hq, int Hkv, int head_dim, hipStream_t stream);
+
+// ---------------------------------------------------------------------------
+// Qwen4 DFlash2 helper kernels
+// ---------------------------------------------------------------------------
+void launch_qwen4_df2_concat_taps(
+    const __hip_bfloat16* taps, int stride, __hip_bfloat16* out,
+    int T, int D, int n_taps, hipStream_t stream);
+
+void launch_qwen4_df2_embed_block(
+    const int32_t* d_anchor_tok, int32_t mask_id,
+    const __hip_bfloat16* embed_w, __hip_bfloat16* out,
+    int B, int D, hipStream_t stream);
+
+void launch_qwen4_df2_head_norm_rope(
+    __hip_bfloat16* x, const __hip_bfloat16* w,
+    int T, int H, int HD, int start_pos, float theta, float eps, hipStream_t stream);
+
+void launch_qwen4_df2_store_ring_kv(
+    const __hip_bfloat16* k_in, const __hip_bfloat16* v_in,
+    __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
+    int T, int start_pos, int cap, int kv_dim, hipStream_t stream);
+
+} // namespace ink

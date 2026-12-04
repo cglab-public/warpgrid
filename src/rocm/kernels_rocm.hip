@@ -4511,10 +4511,10 @@ __global__ void attention_fa2_mfma_gfx950_kernel(
     int k_min = is_local ? max(0, base_pos + t_block - window_size + 1) : 0;
     int k_max = base_pos + t_last + 1;
 
-    __shared__ alignas(16) short s_K[32][136];
-    __shared__ alignas(16) short s_VT[128][40];
+    alignas(16) __shared__ short s_K[32][136];
+    alignas(16) __shared__ short s_VT[128][40];
 #if defined(__gfx950__)
-    __shared__ alignas(16) short s_P[4][16][40];
+    alignas(16) __shared__ short s_P[4][16][40];
 #endif
     int kv_stride = n_kv_heads * 128;
 
@@ -5289,9 +5289,9 @@ __global__ void attention_batched_mfma_gfx950_kernel(
     int k_min = is_local ? max(0, base_pos - window_size + 1) : 0;
     int k_max = base_pos + L;
 
-    __shared__ alignas(16) short s_K[32][136];
-    __shared__ alignas(16) short s_VT[128][40];
-    __shared__ alignas(16) short s_P[4][16][40];
+    alignas(16) __shared__ short s_K[32][136];
+    alignas(16) __shared__ short s_VT[128][40];
+    alignas(16) __shared__ short s_P[4][16][40];
     int kv_stride = n_kv_heads * 128;
 
     for (int kp0 = k_min; kp0 < k_max; kp0 += 32) {
@@ -5708,7 +5708,7 @@ __global__ void moe_router_fused_small_kernel(
     int wid = tid >> 6;
     int lane = tid & 63;
 
-    __shared__ alignas(16) uint4 s_x[512];
+    alignas(16) __shared__ uint4 s_x[512];
     __shared__ float s_logits[128];
 
     int D8 = D >> 3;
@@ -6670,8 +6670,8 @@ __global__ void moe_nvfp4_w13_mfma_gfx950_kernel(
     const uint8_t* w_exp = w13_u8 + (int64_t)expert * (2 * inter) * half_D;
     const uint8_t* s_exp = w13_scale + (int64_t)expert * (2 * inter) * scale_D;
 
-    __shared__ alignas(16) short s_X[64][72];
-    __shared__ alignas(16) short s_W[128][72];
+    alignas(16) __shared__ short s_X[64][72];
+    alignas(16) __shared__ short s_W[128][72];
 
     f32x4_t acc0[2], acc1[2];
     #pragma unroll
@@ -6794,8 +6794,8 @@ __global__ void moe_nvfp4_w2_mfma_gfx950_kernel(
     const uint8_t* w_exp = w2_u8 + (int64_t)expert * D * half_I;
     const uint8_t* s_exp = w2_scale + (int64_t)expert * D * scale_I;
 
-    __shared__ alignas(16) short s_A[64][72];
-    __shared__ alignas(16) short s_W[128][72];
+    alignas(16) __shared__ short s_A[64][72];
+    alignas(16) __shared__ short s_W[128][72];
 
     f32x4_t acc0[2], acc1[2];
     #pragma unroll
@@ -6906,8 +6906,8 @@ __global__ void moe_mxfp8_w13_mfma_gfx950_kernel(
     const uint8_t* w_exp = w13_e4m3 + (int64_t)expert * (2 * inter) * D;
     const uint8_t* s_exp = w13_scale_ue8m0 + (int64_t)expert * (2 * inter) * scale_D;
 
-    __shared__ alignas(16) short s_X[64][40];
-    __shared__ alignas(16) short s_W[64][40];
+    alignas(16) __shared__ short s_X[64][40];
+    alignas(16) __shared__ short s_W[64][40];
 
     f32x4_t acc[4];
     #pragma unroll
@@ -7016,8 +7016,8 @@ __global__ void moe_mxfp8_w2_mfma_gfx950_kernel(
     const uint8_t* w_exp = w2_e4m3 + (int64_t)expert * D * inter;
     const uint8_t* s_exp = w2_scale_ue8m0 + (int64_t)expert * D * scale_I;
 
-    __shared__ alignas(16) short s_A[64][40];
-    __shared__ alignas(16) short s_W[64][40];
+    alignas(16) __shared__ short s_A[64][40];
+    alignas(16) __shared__ short s_W[64][40];
 
     f32x4_t acc[4];
     #pragma unroll
@@ -7231,8 +7231,8 @@ __global__ void moe_nvfp4_w13_fp8_mfma16_gfx950_kernel(
     const uint8_t* w_exp = w13_u8 + (int64_t)expert * (2 * inter) * half_D;
     const uint8_t* s_exp = w13_scale + (int64_t)expert * (2 * inter) * scale_D;
 
-    __shared__ alignas(32) uint8_t s_X[2][16][128];
-    __shared__ alignas(32) uint8_t s_W[2][64][128];
+    alignas(32) __shared__ uint8_t s_X[2][16][128];
+    alignas(32) __shared__ uint8_t s_W[2][64][128];
     __shared__ uint8_t s_sx[2][16];
     __shared__ uint8_t s_sw[2][64];
 
@@ -7399,8 +7399,8 @@ __global__ void moe_nvfp4_w2_fp8_mfma16_gfx950_kernel(
     const uint8_t* w_exp = w2_u8 + (int64_t)expert * D * half_I;
     const uint8_t* s_exp = w2_scale + (int64_t)expert * D * scale_I;
 
-    __shared__ alignas(32) uint8_t s_A[2][16][128];
-    __shared__ alignas(32) uint8_t s_W[2][64][128];
+    alignas(32) __shared__ uint8_t s_A[2][16][128];
+    alignas(32) __shared__ uint8_t s_W[2][64][128];
     __shared__ uint8_t s_sa[2][16];
     __shared__ uint8_t s_sw[2][64];
 
@@ -7565,8 +7565,8 @@ __global__ void moe_nvfp4_w13_fp8_mfma_gfx950_kernel(
     const uint8_t* w_exp = w13_u8 + (int64_t)expert * (2 * inter) * half_D;
     const uint8_t* s_exp = w13_scale + (int64_t)expert * (2 * inter) * scale_D;
 
-    __shared__ alignas(32) uint8_t s_X[2][BM][128];
-    __shared__ alignas(32) uint8_t s_W[2][128][128];
+    alignas(32) __shared__ uint8_t s_X[2][BM][128];
+    alignas(32) __shared__ uint8_t s_W[2][128][128];
     __shared__ uint8_t s_sx[2][BM];
     __shared__ uint8_t s_sw[2][128];
 
@@ -7768,8 +7768,8 @@ __global__ void moe_nvfp4_w2_fp8_mfma_gfx950_kernel(
     const uint8_t* w_exp = w2_u8 + (int64_t)expert * D * half_I;
     const uint8_t* s_exp = w2_scale + (int64_t)expert * D * scale_I;
 
-    __shared__ alignas(32) uint8_t s_A[2][BM][128];
-    __shared__ alignas(32) uint8_t s_W[2][128][128];
+    alignas(32) __shared__ uint8_t s_A[2][BM][128];
+    alignas(32) __shared__ uint8_t s_W[2][128][128];
     __shared__ uint8_t s_sa[2][BM];
     __shared__ uint8_t s_sw[2][128];
 
@@ -7974,8 +7974,8 @@ __global__ void moe_mxfp8_w13_fp8_mfma_gfx950_kernel(
     const uint8_t* w_exp = w13_e4m3 + (int64_t)expert * (2 * inter) * D;
     const uint8_t* s_exp = w13_scale_ue8m0 + (int64_t)expert * (2 * inter) * scale_D;
 
-    __shared__ alignas(32) uint8_t s_X[64][160];
-    __shared__ alignas(32) uint8_t s_W[128][160];
+    alignas(32) __shared__ uint8_t s_X[64][160];
+    alignas(32) __shared__ uint8_t s_W[128][160];
     __shared__ uint8_t s_sx[64];
     __shared__ uint8_t s_sw[128];
 
@@ -8120,8 +8120,8 @@ __global__ void moe_mxfp8_w2_fp8_mfma_gfx950_kernel(
     const uint8_t* w_exp = w2_e4m3 + (int64_t)expert * D * inter;
     const uint8_t* s_exp = w2_scale_ue8m0 + (int64_t)expert * D * scale_I;
 
-    __shared__ alignas(32) uint8_t s_A[64][160];
-    __shared__ alignas(32) uint8_t s_W[128][160];
+    alignas(32) __shared__ uint8_t s_A[64][160];
+    alignas(32) __shared__ uint8_t s_W[128][160];
     __shared__ uint8_t s_sa[64];
     __shared__ uint8_t s_sw[128];
 
@@ -8736,8 +8736,8 @@ __global__ void moe_nvfp4_w13_mfma16_gfx950_kernel(
     const uint8_t* w_exp = w13_u8 + (int64_t)expert * (2 * inter) * half_D;
     const uint8_t* s_exp = w13_scale + (int64_t)expert * (2 * inter) * scale_D;
 
-    __shared__ alignas(16) short s_X[16][72];
-    __shared__ alignas(16) short s_W[64][72];
+    alignas(16) __shared__ short s_X[16][72];
+    alignas(16) __shared__ short s_W[64][72];
 
     f32x4_t acc = {0.0f, 0.0f, 0.0f, 0.0f};
     int ld_r = tid >> 2;
@@ -8840,8 +8840,8 @@ __global__ void moe_nvfp4_w2_mfma16_gfx950_kernel(
     const uint8_t* w_exp = w2_u8 + (int64_t)expert * D * half_I;
     const uint8_t* s_exp = w2_scale + (int64_t)expert * D * scale_I;
 
-    __shared__ alignas(16) short s_A[16][72];
-    __shared__ alignas(16) short s_W[64][72];
+    alignas(16) __shared__ short s_A[16][72];
+    alignas(16) __shared__ short s_W[64][72];
 
     f32x4_t acc = {0.0f, 0.0f, 0.0f, 0.0f};
     int ld_r = tid >> 2;
@@ -8973,8 +8973,8 @@ __global__ void moe_mxfp8_w13_mfma16_gfx950_kernel(
     const uint8_t* w_exp = w13_e4m3 + (int64_t)expert * (2 * inter) * D;
     const uint8_t* s_exp = w13_scale_ue8m0 + (int64_t)expert * (2 * inter) * scale_D;
 
-    __shared__ alignas(16) short s_X[16][40];
-    __shared__ alignas(16) short s_W[64][40];
+    alignas(16) __shared__ short s_X[16][40];
+    alignas(16) __shared__ short s_W[64][40];
 
     f32x4_t acc = {0.0f, 0.0f, 0.0f, 0.0f};
     int ld_r = tid >> 2;
@@ -9066,8 +9066,8 @@ __global__ void moe_mxfp8_w2_mfma16_gfx950_kernel(
     const uint8_t* w_exp = w2_e4m3 + (int64_t)expert * D * inter;
     const uint8_t* s_exp = w2_scale_ue8m0 + (int64_t)expert * D * scale_I;
 
-    __shared__ alignas(16) short s_A[16][40];
-    __shared__ alignas(16) short s_W[64][40];
+    alignas(16) __shared__ short s_A[16][40];
+    alignas(16) __shared__ short s_W[64][40];
 
     f32x4_t acc = {0.0f, 0.0f, 0.0f, 0.0f};
     int ld_r = tid >> 2;

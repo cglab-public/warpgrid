@@ -73,12 +73,12 @@ ROCM_ARCH ?= $(shell rocminfo 2>/dev/null | awk '/Name:[[:space:]]+gfx/{print $$
 ifeq ($(ROCM_ARCH),)
 ROCM_ARCH := gfx950
 endif
-CXXFLAGS := -O3 -std=c++20 -DWARPGRID_ROCM -Wall -Wno-unused-function -pthread
+CXXFLAGS := -O3 -std=c++20 -DWARPGRID_ROCM -DHIPBLAS_V2 -Wall -Wno-unused-function -pthread
 HIPFLAGS := $(CXXFLAGS) --offload-arch=$(ROCM_ARCH)
 LDFLAGS := -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl
 
-ROCM_HDRS := src/rocm/model_rocm.hpp src/rocm/kernels_rocm.hpp src/rocm/dspark_rocm.hpp
-ROCM_OBJS := src/main_rocm.o src/rocm/model_rocm.o src/rocm/kernels_rocm.o src/rocm/dspark_rocm.o
+ROCM_HDRS := src/qwen4_config.hpp src/rocm/model_rocm.hpp src/rocm/kernels_rocm.hpp src/rocm/dspark_rocm.hpp src/rocm/qwen4_model_rocm.hpp src/rocm/qwen4_kernels_rocm.hpp
+ROCM_OBJS := src/main_rocm.o src/rocm/model_rocm.o src/rocm/kernels_rocm.o src/rocm/dspark_rocm.o src/rocm/qwen4_model_rocm.o src/rocm/qwen4_kernels_rocm.o
 
 all: $(TARGET)
 
@@ -94,14 +94,20 @@ src/rocm/kernels_rocm.o: src/rocm/kernels_rocm.hip src/rocm/kernels_rocm.hpp src
 src/rocm/dspark_rocm.o: src/rocm/dspark_rocm.hip $(COMMON_HDRS) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/dspark_rocm.hip -o src/rocm/dspark_rocm.o
 
+src/rocm/qwen4_model_rocm.o: src/rocm/qwen4_model_rocm.hip $(COMMON_HDRS) $(ROCM_HDRS)
+	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/qwen4_model_rocm.hip -o src/rocm/qwen4_model_rocm.o
+
+src/rocm/qwen4_kernels_rocm.o: src/rocm/qwen4_kernels_rocm.hip src/rocm/qwen4_kernels_rocm.hpp
+	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/qwen4_kernels_rocm.hip -o src/rocm/qwen4_kernels_rocm.o
+
 $(TARGET): $(ROCM_OBJS)
 	$(HIPCC) $(HIPFLAGS) $(ROCM_OBJS) -o $(TARGET) $(LDFLAGS)
 
 tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/unicode_tables.hpp src/tp_comm.hpp src/vision_preprocess.hpp
 	g++ -O3 -std=c++20 -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 
-tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/rocm/kernels_rocm.o src/rocm/kernels_rocm.hpp src/sampling.hpp
-	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_kernels.hip -x none src/rocm/kernels_rocm.o -o tests/test_rocm_kernels $(LDFLAGS)
+tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/rocm/kernels_rocm.o src/rocm/qwen4_kernels_rocm.o src/rocm/kernels_rocm.hpp src/rocm/qwen4_kernels_rocm.hpp src/sampling.hpp
+	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_kernels.hip -x none src/rocm/kernels_rocm.o src/rocm/qwen4_kernels_rocm.o -o tests/test_rocm_kernels $(LDFLAGS)
 
 test: tests/test_host tests/test_rocm_kernels
 	./tests/test_host

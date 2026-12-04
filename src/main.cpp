@@ -1,7 +1,9 @@
 #include "model.hpp"
 #if defined(WARPGRID_METAL)
 #include "metal/qwen4_model_metal.hpp"
-#elif !defined(WARPGRID_ROCM)
+#elif defined(WARPGRID_ROCM)
+#include "rocm/qwen4_model_rocm.hpp"
+#else
 #include "qwen4_model.hpp"
 #endif
 #include "server.hpp"
@@ -155,7 +157,6 @@ int main(int argc, char** argv) {
     }
 
     try {
-#if !defined(WARPGRID_ROCM)
         if (ink::Qwen4Config::is_qwen4_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "Qwen4-35B-A3B";
             if (!dry_multiplier_explicit) default_dry_multiplier = 0.0f;
@@ -308,7 +309,6 @@ int main(int argc, char** argv) {
             server.run();
             return 0;
         }
-#endif
         ink::Tokenizer tok;
         tok.load(model_dir + "/tokenizer.json");
 
