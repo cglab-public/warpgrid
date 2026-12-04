@@ -22,26 +22,32 @@ METAL_EMBED_HDR := src/metal/kernels_metallib_embed.hpp
 src/metal/kernels.air: src/metal/kernels.metal
 	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/metal/kernels.metal -o src/metal/kernels.air
 
-src/metal/kernels.metallib: src/metal/kernels.air
-	xcrun -sdk macosx metallib src/metal/kernels.air -o src/metal/kernels.metallib
+src/metal/qwen4_kernels.air: src/metal/qwen4_kernels.metal
+	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/metal/qwen4_kernels.metal -o src/metal/qwen4_kernels.air
+
+src/metal/kernels.metallib: src/metal/kernels.air src/metal/qwen4_kernels.air
+	xcrun -sdk macosx metallib src/metal/kernels.air src/metal/qwen4_kernels.air -o src/metal/kernels.metallib
 
 src/metal/kernels_metallib_embed.hpp: src/metal/kernels.metallib
 	xxd -i src/metal/kernels.metallib | sed -e 's/unsigned char .*=/static const unsigned char kMetalLibBytes[] =/' -e 's/unsigned int .*=/static const unsigned int kMetalLibLen =/' > src/metal/kernels_metallib_embed.hpp
 else
 METAL_EMBED_HDR := src/metal/kernels_source_embed.hpp
 
-src/metal/kernels_source_embed.hpp: src/metal/kernels.metal
-	xxd -i src/metal/kernels.metal | sed -e 's/unsigned char .*=/static const unsigned char kMetalSourceBytes[] =/' -e 's/unsigned int .*=/static const unsigned int kMetalSourceLen =/' > src/metal/kernels_source_embed.hpp
+src/metal/kernels_source_embed.hpp: src/metal/kernels.metal src/metal/qwen4_kernels.metal
+	cat src/metal/kernels.metal src/metal/qwen4_kernels.metal | xxd -i | sed -e '1s/^/static const unsigned char kMetalSourceBytes[] = {\n/' -e '$$s/$$/\n};\nstatic const unsigned int kMetalSourceLen = sizeof(kMetalSourceBytes);/' > src/metal/kernels_source_embed.hpp
 endif
 
-src/main.o: src/main.cpp $(COMMON_HDRS) src/metal/model_metal.hpp
+src/main.o: src/main.cpp $(COMMON_HDRS) src/metal/model_metal.hpp src/metal/qwen4_model_metal.hpp src/qwen4_config.hpp
 	$(CXX) $(CXXFLAGS) -c src/main.cpp -o src/main.o
 
 src/metal/model_metal.o: src/metal/model_metal.mm src/metal/model_metal.hpp src/metal/metal_smallbox.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
 	$(CXX) $(OBJCXXFLAGS) -c src/metal/model_metal.mm -o src/metal/model_metal.o
 
-$(TARGET): src/main.o src/metal/model_metal.o
-	$(CXX) src/main.o src/metal/model_metal.o -o $(TARGET) $(LDFLAGS)
+src/metal/qwen4_model_metal.o: src/metal/qwen4_model_metal.mm src/metal/qwen4_model_metal.hpp src/qwen4_config.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
+	$(CXX) $(OBJCXXFLAGS) -c src/metal/qwen4_model_metal.mm -o src/metal/qwen4_model_metal.o
+
+$(TARGET): src/main.o src/metal/model_metal.o src/metal/qwen4_model_metal.o
+	$(CXX) src/main.o src/metal/model_metal.o src/metal/qwen4_model_metal.o -o $(TARGET) $(LDFLAGS)
 
 tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/unicode_tables.hpp src/tp_comm.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
@@ -54,7 +60,7 @@ test: tests/test_host tests/test_metal_kernels
 	./tests/test_metal_kernels
 
 clean:
-	rm -f $(TARGET) src/main.o src/metal/model_metal.o src/metal/kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_metal_kernels
+	rm -f $(TARGET) src/main.o src/metal/model_metal.o src/metal/qwen4_model_metal.o src/metal/kernels.air src/metal/qwen4_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_metal_kernels
 
 else
 HAS_NVCC := $(shell command -v nvcc >/dev/null 2>&1 || test -x /usr/local/cuda/bin/nvcc && echo 1 || echo 0)
