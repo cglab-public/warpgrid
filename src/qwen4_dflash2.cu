@@ -317,9 +317,11 @@ void Qwen4DFlash2::load(
     d_logits_bf16 = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * block_size * draft_vocab_size));
     d_top_v    = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * block_size * 16));
     d_top_i    = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * block_size * 16));
-    d_anchor_tok = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
-    d_anchor_pos = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
-    d_draft_tok  = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * block_size));
+    d_anchor_tok = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * max_slots));
+    d_anchor_pos = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * max_slots));
+    d_draft_tok  = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * max_slots * block_size));
+    d_sel_params = reinterpret_cast<DFlash2SelectParams*>(gpu_alloc(sizeof(DFlash2SelectParams) * max_slots));
+    d_q_out      = reinterpret_cast<DraftTokenDist*>(gpu_alloc(sizeof(DraftTokenDist) * max_slots * block_size));
     draft_graphs.assign(max_slots, {});
 
     Q4DF_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -351,97 +353,131 @@ void Qwen4DFlash2::store_context_kv(const __nv_bfloat16* aux_taps, int aux_strid
     }
 }
 
-void Qwen4DFlash2::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
+void Qwen4DFlash2::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
+                                const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
+    draft_tokens_batch(&anchor_tok, &anchor_pos, &slot_id, 1, num_draft, h_out_drafts, sel_params, h_out_q);
+}
+
+void Qwen4DFlash2::draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
+                                      int B_seq, int num_draft, int32_t* h_out_drafts_flat,
+                                      const DFlash2SelectParams* h_sel_params, DraftTokenDist* h_out_q_flat) {
+    if (B_seq <= 0) return;
     int B = std::min(num_draft + 1, block_size);
     int nd = B - 1;
     int q_dim = num_heads * head_dim;
     int kv_dim = num_kv_heads * head_dim;
 
-    Q4DF_CUDA_CHECK(cudaMemcpyAsync(d_anchor_tok, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    Q4DF_CUDA_CHECK(cudaMemcpyAsync(d_anchor_pos, &anchor_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-
-    auto run_draft_gpu = [&]() {
-        {
-            int n = B * hidden_size;
-            q4df_embed_block_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
-                d_anchor_tok, mask_id, target_embed_w, d_res, B, hidden_size);
+    for (int bi = 0; bi < B_seq; ++bi) {
+        int slot_id = h_slots[bi];
+        int32_t anchor_tok = h_anchors[bi];
+        int32_t anchor_pos = h_pos[bi];
+        DFlash2SelectParams sp{};
+        if (h_sel_params) {
+            sp = h_sel_params[bi];
+        } else {
+            sp.inv_temp = 0.0f;
+            sp.top_p = 1.0f;
+            sp.top_k = 0;
+            sp.softcap = 0.0f;
         }
+        int32_t* d_at = d_anchor_tok + slot_id;
+        int32_t* d_ap = d_anchor_pos + slot_id;
+        int32_t* d_dt = d_draft_tok + (size_t)slot_id * block_size;
+        DFlash2SelectParams* d_sp = d_sel_params + slot_id;
+        DraftTokenDist* d_qo = d_q_out + (size_t)slot_id * block_size;
 
-        for (int l = 0; l < num_layers; ++l) {
-            const auto& lw = layers[l];
-            q4df_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, lw.input_ln, d_x, hidden_size, rms_norm_eps);
-            {
-                int dyn_out = 2 * 2 * (hidden_size / group_size);
-                linear_proj(d_x, lw.attn_conv_proj, lw.attn_conv_proj_fp4, d_dyn, B, dyn_out, hidden_size);
-                launch_dflash2_grouped_dyn_conv(d_x, lw.attn_conv_base, d_dyn, d_xc, B, hidden_size, group_size, 0, stream);
-            }
-            linear_proj(d_xc, lw.q_proj, lw.q_fp4, d_q, B, q_dim, hidden_size);
-            linear_proj(d_xc, lw.k_proj, lw.k_fp4, d_k, B, kv_dim, hidden_size);
-            linear_proj(d_xc, lw.v_proj, lw.v_fp4, d_v, B, kv_dim, hidden_size);
+        Q4DF_CUDA_CHECK(cudaMemcpyAsync(d_at, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4DF_CUDA_CHECK(cudaMemcpyAsync(d_ap, &anchor_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        Q4DF_CUDA_CHECK(cudaMemcpyAsync(d_sp, &sp, sizeof(DFlash2SelectParams), cudaMemcpyHostToDevice, stream));
 
-            q4df_head_norm_rope_kernel<<<dim3(B, num_heads), head_dim, 0, stream>>>(
-                d_q, lw.q_norm, B, num_heads, head_dim, 0, d_anchor_pos, rope_theta, rms_norm_eps);
-            q4df_head_norm_rope_kernel<<<dim3(B, num_kv_heads), head_dim, 0, stream>>>(
-                d_k, lw.k_norm, B, num_kv_heads, head_dim, 0, d_anchor_pos, rope_theta, rms_norm_eps);
-
-            const __nv_bfloat16* kc = k_cache[l] + (size_t)slot_id * kv_cap * kv_dim;
-            const __nv_bfloat16* vc = v_cache[l] + (size_t)slot_id * kv_cap * kv_dim;
-            launch_dflash2_block_attn(
-                d_q, d_k, d_v, kc, vc, d_attn_out,
-                0, d_anchor_pos, B, kv_cap, window_size,
-                num_heads, num_kv_heads, head_dim, stream);
-
-            linear_proj(d_attn_out, lw.o_proj, lw.o_fp4, d_proj_out, B, hidden_size, q_dim);
-            launch_dflash2_grouped_dyn_conv(d_proj_out, lw.attn_conv_base + 2 * hidden_size, d_dyn, d_xc, B, hidden_size, group_size, 1, stream);
+        auto run_draft_gpu = [&]() {
             {
                 int n = B * hidden_size;
-                q4df_add_inplace_kernel<<<(n + 255) / 256, 256, 0, stream>>>(d_res, d_xc, n);
+                q4df_embed_block_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+                    d_at, mask_id, target_embed_w, d_res, B, hidden_size);
             }
 
-            q4df_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, lw.post_ln, d_x, hidden_size, rms_norm_eps);
-            {
-                int dyn_out = 2 * 2 * (hidden_size / group_size);
-                linear_proj(d_x, lw.mlp_conv_proj, lw.mlp_conv_proj_fp4, d_dyn, B, dyn_out, hidden_size);
-                launch_dflash2_grouped_dyn_conv(d_x, lw.mlp_conv_base, d_dyn, d_xc, B, hidden_size, group_size, 0, stream);
+            for (int l = 0; l < num_layers; ++l) {
+                const auto& lw = layers[l];
+                q4df_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, lw.input_ln, d_x, hidden_size, rms_norm_eps);
+                {
+                    int dyn_out = 2 * 2 * (hidden_size / group_size);
+                    linear_proj(d_x, lw.attn_conv_proj, lw.attn_conv_proj_fp4, d_dyn, B, dyn_out, hidden_size);
+                    launch_dflash2_grouped_dyn_conv(d_x, lw.attn_conv_base, d_dyn, d_xc, B, hidden_size, group_size, 0, stream);
+                }
+                linear_proj(d_xc, lw.q_proj, lw.q_fp4, d_q, B, q_dim, hidden_size);
+                linear_proj(d_xc, lw.k_proj, lw.k_fp4, d_k, B, kv_dim, hidden_size);
+                linear_proj(d_xc, lw.v_proj, lw.v_fp4, d_v, B, kv_dim, hidden_size);
+
+                q4df_head_norm_rope_kernel<<<dim3(B, num_heads), head_dim, 0, stream>>>(
+                    d_q, lw.q_norm, B, num_heads, head_dim, 0, d_ap, rope_theta, rms_norm_eps);
+                q4df_head_norm_rope_kernel<<<dim3(B, num_kv_heads), head_dim, 0, stream>>>(
+                    d_k, lw.k_norm, B, num_kv_heads, head_dim, 0, d_ap, rope_theta, rms_norm_eps);
+
+                const __nv_bfloat16* kc = k_cache[l] + (size_t)slot_id * kv_cap * kv_dim;
+                const __nv_bfloat16* vc = v_cache[l] + (size_t)slot_id * kv_cap * kv_dim;
+                launch_dflash2_block_attn(
+                    d_q, d_k, d_v, kc, vc, d_attn_out,
+                    0, d_ap, B, kv_cap, window_size,
+                    num_heads, num_kv_heads, head_dim, stream);
+
+                linear_proj(d_attn_out, lw.o_proj, lw.o_fp4, d_proj_out, B, hidden_size, q_dim);
+                launch_dflash2_grouped_dyn_conv(d_proj_out, lw.attn_conv_base + 2 * hidden_size, d_dyn, d_xc, B, hidden_size, group_size, 1, stream);
+                {
+                    int n = B * hidden_size;
+                    q4df_add_inplace_kernel<<<(n + 255) / 256, 256, 0, stream>>>(d_res, d_xc, n);
+                }
+
+                q4df_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, lw.post_ln, d_x, hidden_size, rms_norm_eps);
+                {
+                    int dyn_out = 2 * 2 * (hidden_size / group_size);
+                    linear_proj(d_x, lw.mlp_conv_proj, lw.mlp_conv_proj_fp4, d_dyn, B, dyn_out, hidden_size);
+                    launch_dflash2_grouped_dyn_conv(d_x, lw.mlp_conv_base, d_dyn, d_xc, B, hidden_size, group_size, 0, stream);
+                }
+                linear_proj(d_xc, lw.gate_proj, lw.gate_fp4, d_mlp_g, B, inter_size, hidden_size);
+                linear_proj(d_xc, lw.up_proj, lw.up_fp4, d_mlp_u, B, inter_size, hidden_size);
+                launch_qwen4_swiglu(d_mlp_g, d_mlp_u, d_mlp_g, B * inter_size, stream);
+                linear_proj(d_mlp_g, lw.down_proj, lw.down_fp4, d_proj_out, B, hidden_size, inter_size);
+                launch_dflash2_grouped_dyn_conv(d_proj_out, lw.mlp_conv_base + 2 * hidden_size, d_dyn, d_xc, B, hidden_size, group_size, 1, stream);
+                {
+                    int n = B * hidden_size;
+                    q4df_add_inplace_kernel<<<(n + 255) / 256, 256, 0, stream>>>(d_res, d_xc, n);
+                }
             }
-            linear_proj(d_xc, lw.gate_proj, lw.gate_fp4, d_mlp_g, B, inter_size, hidden_size);
-            linear_proj(d_xc, lw.up_proj, lw.up_fp4, d_mlp_u, B, inter_size, hidden_size);
-            launch_qwen4_swiglu(d_mlp_g, d_mlp_u, d_mlp_g, B * inter_size, stream);
-            linear_proj(d_mlp_g, lw.down_proj, lw.down_fp4, d_proj_out, B, hidden_size, inter_size);
-            launch_dflash2_grouped_dyn_conv(d_proj_out, lw.mlp_conv_base + 2 * hidden_size, d_dyn, d_xc, B, hidden_size, group_size, 1, stream);
-            {
-                int n = B * hidden_size;
-                q4df_add_inplace_kernel<<<(n + 255) / 256, 256, 0, stream>>>(d_res, d_xc, n);
+
+            q4df_rmsnorm_1centered_kernel<<<nd, 256, 0, stream>>>(
+                d_res + hidden_size, df2_final_norm, d_x, hidden_size, rms_norm_eps);
+
+            linear_proj(d_x, d_pruned_unembed, pruned_unembed_fp4, d_logits_bf16, nd, draft_vocab_size, hidden_size);
+            launch_dflash2_topk16_bf16(d_logits_bf16, d_top_v, d_top_i, d_draft_to_target, nd, draft_vocab_size, stream);
+
+            linear_proj(d_x, df2_sel_hproj, df2_sel_hproj_fp4, d_h_sel, nd, sel_rank, hidden_size);
+            launch_dflash2_select_path(
+                d_at, d_top_v, d_top_i, d_h_sel, df2_sel_pred_cb, df2_sel_succ_cb,
+                d_dt, nd, sel_rank, stream, d_sp, d_qo);
+        };
+
+        if (use_cuda_graph && slot_id >= 0 && slot_id < (int)draft_graphs.size() && B >= 2 && B <= 8) {
+            if (!draft_graphs[slot_id][B]) {
+                cudaGraph_t graph = nullptr;
+                Q4DF_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+                run_draft_gpu();
+                Q4DF_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+                Q4DF_CUDA_CHECK(cudaGraphInstantiate(&draft_graphs[slot_id][B], graph, nullptr, nullptr, 0));
+                cudaGraphDestroy(graph);
             }
-        }
-
-        q4df_rmsnorm_1centered_kernel<<<nd, 256, 0, stream>>>(
-            d_res + hidden_size, df2_final_norm, d_x, hidden_size, rms_norm_eps);
-
-        linear_proj(d_x, d_pruned_unembed, pruned_unembed_fp4, d_logits_bf16, nd, draft_vocab_size, hidden_size);
-        launch_dflash2_topk16_bf16(d_logits_bf16, d_top_v, d_top_i, d_draft_to_target, nd, draft_vocab_size, stream);
-
-        linear_proj(d_x, df2_sel_hproj, df2_sel_hproj_fp4, d_h_sel, nd, sel_rank, hidden_size);
-        launch_dflash2_select_path(
-            d_anchor_tok, d_top_v, d_top_i, d_h_sel, df2_sel_pred_cb, df2_sel_succ_cb,
-            d_draft_tok, nd, sel_rank, stream, nullptr, nullptr);
-    };
-
-    if (use_cuda_graph && slot_id >= 0 && slot_id < (int)draft_graphs.size() && B >= 2 && B <= 8) {
-        if (!draft_graphs[slot_id][B]) {
-            cudaGraph_t graph = nullptr;
-            Q4DF_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            Q4DF_CUDA_CHECK(cudaGraphLaunch(draft_graphs[slot_id][B], stream));
+        } else {
             run_draft_gpu();
-            Q4DF_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
-            Q4DF_CUDA_CHECK(cudaGraphInstantiate(&draft_graphs[slot_id][B], graph, nullptr, nullptr, 0));
-            cudaGraphDestroy(graph);
         }
-        Q4DF_CUDA_CHECK(cudaGraphLaunch(draft_graphs[slot_id][B], stream));
-    } else {
-        run_draft_gpu();
-    }
 
-    Q4DF_CUDA_CHECK(cudaMemcpyAsync(h_out_drafts, d_draft_tok, sizeof(int32_t) * nd, cudaMemcpyDeviceToHost, stream));
+        Q4DF_CUDA_CHECK(cudaMemcpyAsync(
+            h_out_drafts_flat + (size_t)bi * num_draft, d_dt, sizeof(int32_t) * nd, cudaMemcpyDeviceToHost, stream));
+        if (h_out_q_flat) {
+            Q4DF_CUDA_CHECK(cudaMemcpyAsync(
+                h_out_q_flat + (size_t)bi * num_draft, d_qo, sizeof(DraftTokenDist) * nd, cudaMemcpyDeviceToHost, stream));
+        }
+    }
     Q4DF_CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 

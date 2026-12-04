@@ -133,6 +133,7 @@ struct Qwen4SlotState {
 
     // PLE state (for layer 1)
     int64_t* ple_tok_hist = nullptr;            // [2]
+    int64_t* ple_tok_hist_pre = nullptr;        // [2] async D2D snapshot before verify
     __nv_bfloat16* ple_conv_state = nullptr;    // [9, 8192]
 
     // Per-slot speculative verify rollback snapshots (L <= 8, allocated when DFlash2 is loaded)
@@ -212,7 +213,8 @@ public:
     std::vector<int> slot_saved_blocks;
     std::vector<cudaGraphExec_t> decode_graphs;
     std::vector<bool> decode_graph_ready;
-    std::vector<std::vector<cudaGraphExec_t>> verify_graphs; // [slot][L=0..8]
+    std::vector<std::vector<cudaGraphExec_t>> verify_graphs;       // [slot][L=0..8]
+    std::vector<std::vector<cudaGraphExec_t>> batch_verify_graphs; // [B=0..max_slots][L=0..8]
 
     // Scratch buffers (sized for max_batch_tokens)
     int32_t* d_tokens = nullptr;
@@ -293,10 +295,16 @@ public:
     __nv_bfloat16* d_shared_out = nullptr;    // [max_T, D]
     __nv_bfloat16* d_shared_glogit = nullptr; // [max_T, 1]
 
-    // LM head logits [8 * vocab_size] (supports L<=8 verify) + FP32 staging for sampled verify
+    // LM head logits [max_batch_logits * vocab_size] + GPU sampled verify extraction buffers
     __nv_bfloat16* d_logits = nullptr;
     float*         d_logits_f32 = nullptr;
     std::vector<float> h_verify_logits_f32;
+    SampledRowSummary* d_sampled_summaries = nullptr;
+    SampledCand*       d_sampled_cands = nullptr;
+    SparseDryEntry*    d_dry_entries = nullptr;
+    int32_t*           d_dry_offsets = nullptr;
+    SampledRowSummary* h_sampled_sums_pin = nullptr;
+    SampledCand*       h_sampled_cands_pin = nullptr;
 
     // DFlash2 drafter + 5 aux tap buffers [5, max_T, D] + batched pointer tables
     Qwen4DFlash2 df2;
@@ -312,6 +320,9 @@ public:
     __nv_bfloat16** d_batch_qsa_tail_ptrs = nullptr;
     __nv_bfloat16** d_batch_qsa_comp_ptrs = nullptr;
     __nv_bfloat16** d_batch_qsa_snap_ptrs = nullptr;
+    int64_t**       d_batch_ple_hist_ptrs = nullptr;
+    __nv_bfloat16** d_batch_ple_conv_ptrs = nullptr;
+    __nv_bfloat16** d_batch_ple_snap_ptrs = nullptr;
     // Pre-allocated host staging tables for forward_batch_hidden (zero per-step heap allocs)
     std::vector<__nv_bfloat16*> h_batch_conv_ptrs;
     std::vector<__nv_bfloat16*> h_batch_conv_snap_ptrs;
@@ -322,6 +333,9 @@ public:
     std::vector<__nv_bfloat16*> h_batch_qsa_tail_ptrs;
     std::vector<__nv_bfloat16*> h_batch_qsa_comp_ptrs;
     std::vector<__nv_bfloat16*> h_batch_qsa_snap_ptrs;
+    std::vector<int64_t*>       h_batch_ple_hist_ptrs;
+    std::vector<__nv_bfloat16*> h_batch_ple_conv_ptrs;
+    std::vector<__nv_bfloat16*> h_batch_ple_snap_ptrs;
     int tap_mode = 1; // 1=d_mixed entering layer l+1 (exact RadixArk DFlash2 tap!)
 
     // Owned GPU allocations freed in destructor
@@ -347,9 +361,9 @@ public:
     bool supports_ragged_prefill() const { return false; }
     int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : 0; }
     int  effective_batch_draft_k(int batch_size, int requested_k) const {
-        if (batch_size <= 2 || requested_k <= 1) return requested_k;
-        if (batch_size <= 4) return std::min(requested_k, 5);
-        return std::min(requested_k, 3);
+        if (batch_size <= 1 || requested_k <= 1) return requested_k;
+        if (batch_size <= 4) return std::min(requested_k, 3);
+        return std::min(requested_k, 2);
     }
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
@@ -414,8 +428,11 @@ private:
     void forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool save_verify_snaps = false);
     void forward_batch_hidden(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                               int B, int L, bool save_verify_snaps = false);
+    void forward_batch_hidden_gpu(int B, int L, bool save_verify_snaps, bool all_dense_attn,
+                                  const int32_t* h_slots = nullptr, const int32_t* h_positions = nullptr);
     void forward_decode_step_gpu(int slot_id);
     void forward_verify_step_gpu(int slot_id, int L);
+    void forward_batch_verify_step_gpu(int B, int L);
 };
 
 } // namespace ink

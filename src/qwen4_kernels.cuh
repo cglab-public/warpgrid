@@ -34,6 +34,21 @@ void launch_qwen4_hc_inject_rmsnorm(
     __nv_bfloat16* hyper_norm_out,
     int T, int hc_count, int D, float eps, cudaStream_t stream);
 
+// 3c. Fused NVFP4 HC down + SiLU(x / hc) + optional BF16 block_inject (188-SM split-K)
+void launch_qwen4_hc_down_silu_inj_nvfp4(
+    const __nv_bfloat16* x_norm,
+    const uint8_t* w_down_fp4, const uint8_t* w_down_sc,
+    const __nv_bfloat16* w_inj_bf16,
+    __nv_bfloat16* hc_down_out, __nv_bfloat16* hc_inj_out,
+    int T, int hc_count, int hc_lowrank, int hc_D, cudaStream_t stream);
+
+// 3d. Fused NVFP4 HC up (K=256) + sigmoid-weighted stream mix (zero d_hc_up DRAM traffic)
+void launch_qwen4_hc_up_mix_nvfp4(
+    const __nv_bfloat16* x_norm, const __nv_bfloat16* hc_down,
+    const uint8_t* w_up_fp4, const uint8_t* w_up_sc,
+    __nv_bfloat16* mixed_out,
+    int T, int hc_count, int hc_lowrank, int D, cudaStream_t stream);
+
 // Split stacked [T, dimA + dimB] -> A [T, dimA] and B [T, dimB] (for T > 1 stacked projections)
 void launch_qwen4_split_2d_bf16(
     const __nv_bfloat16* src, __nv_bfloat16* dst_a, __nv_bfloat16* dst_b,
@@ -77,6 +92,24 @@ void launch_qwen4_dilated_conv1d_silu_add(
     const __nv_bfloat16* conv_w, __nv_bfloat16* conv_state,
     __nv_bfloat16* out, int T, int C, int K, int dilation, cudaStream_t stream,
     __nv_bfloat16* snap_states = nullptr);
+
+// Batched PLE N-gram lookup + history update across B slots (CUDA-graph capturable)
+void launch_qwen4_ple_ngram_lookup_batch(
+    const int32_t* d_tokens, int B, int L, int32_t eos_token_id,
+    int64_t* const* d_slot_hist_ptrs,
+    const int64_t* d_layer_multipliers,
+    const int64_t* d_head_vocab_sizes,
+    const int64_t* d_head_offsets,
+    const uint8_t* const* d_shard_ptrs,
+    int64_t rows_per_shard, float weight_scale,
+    __nv_bfloat16* d_out, cudaStream_t stream);
+
+// Batched PLE dilated conv1d + SiLU + residual add across B slots (CUDA-graph capturable)
+void launch_qwen4_dilated_conv1d_silu_add_batch(
+    const __nv_bfloat16* x, const __nv_bfloat16* residual,
+    const __nv_bfloat16* conv_w, __nv_bfloat16* const* d_conv_state_ptrs,
+    __nv_bfloat16* out, int B, int L, int C, int K, int dilation, cudaStream_t stream,
+    __nv_bfloat16* const* d_snap_state_ptrs = nullptr);
 
 // Linear Attention: depthwise causal conv1d (k=4, d=1) + SiLU, updates conv_state [3, C]
 // Optional snap_states [T, 3, C] saves per-token post-step conv_state for zero-recompute speculative rollback
@@ -335,6 +368,7 @@ void launch_qwen4_qsa_k_compress_batch(
 void launch_qwen4_dense_attn_batch(
     const __nv_bfloat16* q, const __nv_bfloat16* gate,
     __nv_bfloat16* const* d_k_caches, __nv_bfloat16* const* d_v_caches,
+    float* d_part_o, float* d_part_ml,
     __nv_bfloat16* out, int B, int L, const int32_t* d_positions,
     int Hq, int Hkv, int head_dim, cudaStream_t stream);
 

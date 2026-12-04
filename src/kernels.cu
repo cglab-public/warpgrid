@@ -17309,7 +17309,7 @@ void launch_quantize_bf16_to_nvfp4(
         src, dst_fp4, dst_scale, N, K);
 }
 
-template <int M_CONST>
+template <int M_CONST, int WARPS_PER_BLK>
 __global__ void nvfp4_w4a16_small_gemm_kernel(
     const __nv_bfloat16* __restrict__ X,
     const uint8_t* __restrict__ W_fp4,
@@ -17320,7 +17320,7 @@ __global__ void nvfp4_w4a16_small_gemm_kernel(
 {
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int n = blockIdx.x * 4 + wid;
+    int n = blockIdx.x * WARPS_PER_BLK + wid;
     if (n >= N) return;
 
     int K_s = K >> 4;
@@ -17376,6 +17376,82 @@ __global__ void nvfp4_w4a16_small_gemm_kernel(
             float v = acc[m] * kNvfp4InvScaleBoost;
             if (Y_fp32) Y_fp32[static_cast<int64_t>(m) * N + n] = v;
             if (Y_bf16) Y_bf16[static_cast<int64_t>(m) * N + n] = __float2bfloat16(v);
+        }
+    }
+}
+
+// Single-pass M=9..16 W4A16 GEMM (reads W_fp4 ONCE for all M<=16 rows, full SM saturation, zero local-mem spills)
+template <int M_CAP, int WARPS_PER_BLK>
+__global__ void nvfp4_w4a16_med_gemm_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const uint8_t* __restrict__ W_fp4,
+    const uint8_t* __restrict__ W_scale,
+    __nv_bfloat16* __restrict__ Y_bf16,
+    float* __restrict__ Y_fp32,
+    int M, int N, int K)
+{
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int n = blockIdx.x * WARPS_PER_BLK + wid;
+    int m0 = blockIdx.y * M_CAP;
+    if (n >= N || m0 >= M) return;
+    int m_cnt = (M - m0 < M_CAP) ? (M - m0) : M_CAP;
+
+    int K_s = K >> 4;
+    const uint8_t* w_row = W_fp4 + static_cast<int64_t>(n) * (K >> 1);
+    const uint8_t* sc_row = W_scale + static_cast<int64_t>(n) * K_s;
+
+    float acc[M_CAP];
+    #pragma unroll
+    for (int m = 0; m < M_CAP; ++m) acc[m] = 0.0f;
+
+    for (int blk = lane; blk < K_s; blk += 32) {
+        uint2 w8 = __ldcs(reinterpret_cast<const uint2*>(w_row + blk * 8));
+        float sc = e4m3_to_f32(sc_row[blk]);
+        __nv_bfloat162 wb[8];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            wb[p]     = e2m1x2_to_bf16x2((w8.x >> (p * 8)) & 0xFFu);
+            wb[4 + p] = e2m1x2_to_bf16x2((w8.y >> (p * 8)) & 0xFFu);
+        }
+        int k_off = blk * 16;
+        #pragma unroll
+        for (int m = 0; m < M_CAP; ++m) {
+            if (m < m_cnt) {
+                const uint4* xp = reinterpret_cast<const uint4*>(X + static_cast<int64_t>(m0 + m) * K + k_off);
+                uint4 x0 = __ldg(&xp[0]);
+                uint4 x1 = __ldg(&xp[1]);
+                const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+                const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+                __nv_bfloat162 s2 = __hmul2(wb[0], p0[0]);
+                #pragma unroll
+                for (int i = 1; i < 4; ++i) s2 = __hfma2(wb[i], p0[i], s2);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) s2 = __hfma2(wb[4 + i], p1[i], s2);
+                float2 sf = __bfloat1622float2(s2);
+                acc[m] = fmaf(sf.x + sf.y, sc, acc[m]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M_CAP; ++m) {
+        if (m < m_cnt) {
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], off);
+            }
+        }
+    }
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < M_CAP; ++m) {
+            if (m < m_cnt) {
+                float v = acc[m] * kNvfp4InvScaleBoost;
+                if (Y_fp32) Y_fp32[static_cast<int64_t>(m0 + m) * N + n] = v;
+                if (Y_bf16) Y_bf16[static_cast<int64_t>(m0 + m) * N + n] = __float2bfloat16(v);
+            }
         }
     }
 }
@@ -18086,16 +18162,46 @@ void launch_nvfp4_w4a16_gemm(
 {
     if (M <= 0 || N <= 0 || K <= 0) return;
     if (M <= 8) {
-        int grid = (N + 3) / 4;
-        switch (M) {
-            case 1: nvfp4_w4a16_small_gemm_kernel<1><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
-            case 2: nvfp4_w4a16_small_gemm_kernel<2><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
-            case 3: nvfp4_w4a16_small_gemm_kernel<3><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
-            case 4: nvfp4_w4a16_small_gemm_kernel<4><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
-            case 5: nvfp4_w4a16_small_gemm_kernel<5><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
-            case 6: nvfp4_w4a16_small_gemm_kernel<6><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
-            case 7: nvfp4_w4a16_small_gemm_kernel<7><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
-            case 8: nvfp4_w4a16_small_gemm_kernel<8><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+        if (N <= 512) {
+            switch (M) {
+                case 1: nvfp4_w4a16_small_gemm_kernel<1, 1><<<N, 32, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+                case 2: nvfp4_w4a16_small_gemm_kernel<2, 1><<<N, 32, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+                case 3: nvfp4_w4a16_small_gemm_kernel<3, 1><<<N, 32, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+                case 4: nvfp4_w4a16_small_gemm_kernel<4, 1><<<N, 32, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+                case 5: nvfp4_w4a16_small_gemm_kernel<5, 1><<<N, 32, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+                case 6: nvfp4_w4a16_small_gemm_kernel<6, 1><<<N, 32, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+                case 7: nvfp4_w4a16_small_gemm_kernel<7, 1><<<N, 32, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+                case 8: nvfp4_w4a16_small_gemm_kernel<8, 1><<<N, 32, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+            }
+        } else {
+            int grid = (N + 3) / 4;
+            switch (M) {
+                case 1: nvfp4_w4a16_small_gemm_kernel<1, 4><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+                case 2: nvfp4_w4a16_small_gemm_kernel<2, 4><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+                case 3: nvfp4_w4a16_small_gemm_kernel<3, 4><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+                case 4: nvfp4_w4a16_small_gemm_kernel<4, 4><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+                case 5: nvfp4_w4a16_small_gemm_kernel<5, 4><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+                case 6: nvfp4_w4a16_small_gemm_kernel<6, 4><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+                case 7: nvfp4_w4a16_small_gemm_kernel<7, 4><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+                case 8: nvfp4_w4a16_small_gemm_kernel<8, 4><<<grid, 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, N, K); break;
+            }
+        }
+        return;
+    }
+    if (M <= 32 && N <= 16384) {
+        if (M <= 12) {
+            if (N <= 512) {
+                nvfp4_w4a16_med_gemm_kernel<12, 1><<<dim3(N, 1), 32, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, M, N, K);
+            } else {
+                nvfp4_w4a16_med_gemm_kernel<12, 4><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, M, N, K);
+            }
+        } else {
+            int gy = (M + 15) / 16;
+            if (N <= 512) {
+                nvfp4_w4a16_med_gemm_kernel<16, 1><<<dim3(N, gy), 32, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, M, N, K);
+            } else {
+                nvfp4_w4a16_med_gemm_kernel<16, 4><<<dim3((N + 3) / 4, gy), 128, 0, stream>>>(x, w_fp4, w_scale, out_bf16, out_fp32, M, N, K);
+            }
         }
         return;
     }

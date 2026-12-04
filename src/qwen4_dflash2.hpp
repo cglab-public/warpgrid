@@ -109,9 +109,11 @@ public:
     __nv_bfloat16* d_logits_bf16 = nullptr;// [7, draft_vocab_size]
     float*         d_top_v = nullptr;     // [7, 16]
     int32_t*       d_top_i = nullptr;     // [7, 16]
-    int32_t*       d_anchor_tok = nullptr;// [1]
-    int32_t*       d_anchor_pos = nullptr;// [1]
-    int32_t*       d_draft_tok = nullptr; // [8]
+    int32_t*       d_anchor_tok = nullptr;    // [max_slots]
+    int32_t*       d_anchor_pos = nullptr;    // [max_slots]
+    int32_t*       d_draft_tok = nullptr;     // [max_slots * block_size]
+    DFlash2SelectParams* d_sel_params = nullptr; // [max_slots]
+    DraftTokenDist*      d_q_out = nullptr;      // [max_slots * block_size]
 
     bool use_cuda_graph = true;
     std::vector<std::array<cudaGraphExec_t, 9>> draft_graphs;
@@ -132,7 +134,11 @@ public:
               bool fast_nvfp4);
 
     void store_context_kv(const __nv_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
-    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
+                      const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
+    void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
+                            int B_seq, int num_draft, int32_t* h_out_drafts_flat,
+                            const DFlash2SelectParams* h_sel_params = nullptr, DraftTokenDist* h_out_q_flat = nullptr);
 
 private:
     void* gpu_alloc(size_t bytes);
