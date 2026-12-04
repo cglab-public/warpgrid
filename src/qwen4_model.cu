@@ -1319,6 +1319,7 @@ void Qwen4Model::commit_dspark_context(int count, int start_pos, int slot_id, in
 void Qwen4Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
                               const DFlash2SelectParams*, DraftTokenDist* h_out_q) {
     if (!df2.loaded) return;
+    df2.use_cuda_graph = use_cuda_graph;
     df2.draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
     if (h_out_q) {
         for (int j = 0; j < num_draft; ++j) {

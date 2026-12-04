@@ -6,6 +6,7 @@
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -107,7 +108,11 @@ public:
     float*         d_top_v = nullptr;     // [7, 16]
     int32_t*       d_top_i = nullptr;     // [7, 16]
     int32_t*       d_anchor_tok = nullptr;// [1]
+    int32_t*       d_anchor_pos = nullptr;// [1]
     int32_t*       d_draft_tok = nullptr; // [8]
+
+    bool use_cuda_graph = true;
+    std::vector<std::array<cudaGraphExec_t, 9>> draft_graphs;
 
     std::vector<void*> allocs;
 

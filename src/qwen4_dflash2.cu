@@ -72,10 +72,11 @@ __global__ static void q4df_embed_block_kernel(
 
 __global__ static void q4df_head_norm_rope_kernel(
     __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
-    int T, int H, int HD, int start_pos, float theta, float eps) {
+    int T, int H, int HD, int start_pos, const int32_t* __restrict__ d_start_pos, float theta, float eps) {
     int t = blockIdx.x;
     int h = blockIdx.y;
     int d = threadIdx.x; // 128 threads = HD
+    int sp = d_start_pos ? *d_start_pos : start_pos;
     __nv_bfloat16* row = x + ((size_t)t * H + h) * HD;
     __shared__ float smem[32];
     __shared__ float buf[128];
@@ -96,7 +97,7 @@ __global__ static void q4df_head_norm_rope_kernel(
     int half = HD / 2;
     if (d < half) {
         float freq = powf(theta, -2.0f * (float)d / (float)HD);
-        float ang = (float)(start_pos + t) * freq;
+        float ang = (float)(sp + t) * freq;
         float c = cosf(ang), s = sinf(ang);
         float x0 = buf[d], x1 = buf[d + half];
         row[d] = __float2bfloat16(x0 * c - x1 * s);
@@ -133,6 +134,12 @@ __global__ static void q4df_gather_rows_bf16_kernel(
 }
 
 Qwen4DFlash2::~Qwen4DFlash2() {
+    for (auto& arr : draft_graphs) {
+        for (auto& g : arr) {
+            if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        }
+    }
+    draft_graphs.clear();
     for (void* p : allocs) {
         if (p) cudaFree(p);
     }
@@ -307,7 +314,9 @@ void Qwen4DFlash2::load(
     d_top_v    = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * block_size * 16));
     d_top_i    = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * block_size * 16));
     d_anchor_tok = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
+    d_anchor_pos = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
     d_draft_tok  = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * block_size));
+    draft_graphs.assign(max_slots, {});
 
     Q4DF_CUDA_CHECK(cudaStreamSynchronize(stream));
     loaded = true;
@@ -329,7 +338,7 @@ void Qwen4DFlash2::store_context_kv(const __nv_bfloat16* aux_taps, int aux_strid
         linear_proj(d_ctx_norm, lw.k_proj, lw.k_fp4, d_ctx_k, T, kv_dim, hidden_size);
         linear_proj(d_ctx_norm, lw.v_proj, lw.v_fp4, d_ctx_v, T, kv_dim, hidden_size);
         q4df_head_norm_rope_kernel<<<dim3(T, num_kv_heads), head_dim, 0, stream>>>(
-            d_ctx_k, lw.k_norm, T, num_kv_heads, head_dim, start_pos, rope_theta, rms_norm_eps);
+            d_ctx_k, lw.k_norm, T, num_kv_heads, head_dim, start_pos, nullptr, rope_theta, rms_norm_eps);
         __nv_bfloat16* kc = k_cache[l] + (size_t)slot_id * kv_cap * kv_dim;
         __nv_bfloat16* vc = v_cache[l] + (size_t)slot_id * kv_cap * kv_dim;
         int n = T * kv_dim;
@@ -345,85 +354,99 @@ void Qwen4DFlash2::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draf
     int kv_dim = num_kv_heads * head_dim;
 
     Q4DF_CUDA_CHECK(cudaMemcpyAsync(d_anchor_tok, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    {
-        int n = B * hidden_size;
-        q4df_embed_block_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
-            d_anchor_tok, mask_id, target_embed_w, d_res, B, hidden_size);
-    }
+    Q4DF_CUDA_CHECK(cudaMemcpyAsync(d_anchor_pos, &anchor_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    for (int l = 0; l < num_layers; ++l) {
-        const auto& lw = layers[l];
-        q4df_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, lw.input_ln, d_x, hidden_size, rms_norm_eps);
-        // Attention grouped dynamic conv (kernel_size=2, group_size=16 -> 512 = 2 * 2 * (2048/16))
-        {
-            float alpha = 1.0f, beta = 0.0f;
-            int dyn_out = 2 * 2 * (hidden_size / group_size);
-            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, dyn_out, B, hidden_size,
-                         &alpha, lw.attn_conv_proj, CUDA_R_16BF, hidden_size, d_x, CUDA_R_16BF, hidden_size,
-                         &beta, d_dyn, CUDA_R_16BF, dyn_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-            launch_dflash2_grouped_dyn_conv(d_x, lw.attn_conv_base, d_dyn, d_xc, B, hidden_size, group_size, 0, stream);
-        }
-        linear_proj(d_xc, lw.q_proj, lw.q_fp4, d_q, B, q_dim, hidden_size);
-        linear_proj(d_xc, lw.k_proj, lw.k_fp4, d_k, B, kv_dim, hidden_size);
-        linear_proj(d_xc, lw.v_proj, lw.v_fp4, d_v, B, kv_dim, hidden_size);
-
-        q4df_head_norm_rope_kernel<<<dim3(B, num_heads), head_dim, 0, stream>>>(
-            d_q, lw.q_norm, B, num_heads, head_dim, anchor_pos, rope_theta, rms_norm_eps);
-        q4df_head_norm_rope_kernel<<<dim3(B, num_kv_heads), head_dim, 0, stream>>>(
-            d_k, lw.k_norm, B, num_kv_heads, head_dim, anchor_pos, rope_theta, rms_norm_eps);
-
-        const __nv_bfloat16* kc = k_cache[l] + (size_t)slot_id * kv_cap * kv_dim;
-        const __nv_bfloat16* vc = v_cache[l] + (size_t)slot_id * kv_cap * kv_dim;
-        launch_dflash2_block_attn(
-            d_q, d_k, d_v, kc, vc, d_attn_out,
-            anchor_pos, nullptr, B, kv_cap, window_size,
-            num_heads, num_kv_heads, head_dim, stream);
-
-        linear_proj(d_attn_out, lw.o_proj, lw.o_fp4, d_proj_out, B, hidden_size, q_dim);
-        launch_dflash2_grouped_dyn_conv(d_proj_out, lw.attn_conv_base + 2 * hidden_size, d_dyn, d_xc, B, hidden_size, group_size, 1, stream);
+    auto run_draft_gpu = [&]() {
         {
             int n = B * hidden_size;
-            q4df_add_inplace_kernel<<<(n + 255) / 256, 256, 0, stream>>>(d_res, d_xc, n);
+            q4df_embed_block_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+                d_anchor_tok, mask_id, target_embed_w, d_res, B, hidden_size);
         }
 
-        // MLP
-        q4df_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, lw.post_ln, d_x, hidden_size, rms_norm_eps);
+        for (int l = 0; l < num_layers; ++l) {
+            const auto& lw = layers[l];
+            q4df_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, lw.input_ln, d_x, hidden_size, rms_norm_eps);
+            {
+                float alpha = 1.0f, beta = 0.0f;
+                int dyn_out = 2 * 2 * (hidden_size / group_size);
+                cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, dyn_out, B, hidden_size,
+                             &alpha, lw.attn_conv_proj, CUDA_R_16BF, hidden_size, d_x, CUDA_R_16BF, hidden_size,
+                             &beta, d_dyn, CUDA_R_16BF, dyn_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                launch_dflash2_grouped_dyn_conv(d_x, lw.attn_conv_base, d_dyn, d_xc, B, hidden_size, group_size, 0, stream);
+            }
+            linear_proj(d_xc, lw.q_proj, lw.q_fp4, d_q, B, q_dim, hidden_size);
+            linear_proj(d_xc, lw.k_proj, lw.k_fp4, d_k, B, kv_dim, hidden_size);
+            linear_proj(d_xc, lw.v_proj, lw.v_fp4, d_v, B, kv_dim, hidden_size);
+
+            q4df_head_norm_rope_kernel<<<dim3(B, num_heads), head_dim, 0, stream>>>(
+                d_q, lw.q_norm, B, num_heads, head_dim, 0, d_anchor_pos, rope_theta, rms_norm_eps);
+            q4df_head_norm_rope_kernel<<<dim3(B, num_kv_heads), head_dim, 0, stream>>>(
+                d_k, lw.k_norm, B, num_kv_heads, head_dim, 0, d_anchor_pos, rope_theta, rms_norm_eps);
+
+            const __nv_bfloat16* kc = k_cache[l] + (size_t)slot_id * kv_cap * kv_dim;
+            const __nv_bfloat16* vc = v_cache[l] + (size_t)slot_id * kv_cap * kv_dim;
+            launch_dflash2_block_attn(
+                d_q, d_k, d_v, kc, vc, d_attn_out,
+                0, d_anchor_pos, B, kv_cap, window_size,
+                num_heads, num_kv_heads, head_dim, stream);
+
+            linear_proj(d_attn_out, lw.o_proj, lw.o_fp4, d_proj_out, B, hidden_size, q_dim);
+            launch_dflash2_grouped_dyn_conv(d_proj_out, lw.attn_conv_base + 2 * hidden_size, d_dyn, d_xc, B, hidden_size, group_size, 1, stream);
+            {
+                int n = B * hidden_size;
+                q4df_add_inplace_kernel<<<(n + 255) / 256, 256, 0, stream>>>(d_res, d_xc, n);
+            }
+
+            q4df_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, lw.post_ln, d_x, hidden_size, rms_norm_eps);
+            {
+                float alpha = 1.0f, beta = 0.0f;
+                int dyn_out = 2 * 2 * (hidden_size / group_size);
+                cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, dyn_out, B, hidden_size,
+                             &alpha, lw.mlp_conv_proj, CUDA_R_16BF, hidden_size, d_x, CUDA_R_16BF, hidden_size,
+                             &beta, d_dyn, CUDA_R_16BF, dyn_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                launch_dflash2_grouped_dyn_conv(d_x, lw.mlp_conv_base, d_dyn, d_xc, B, hidden_size, group_size, 0, stream);
+            }
+            linear_proj(d_xc, lw.gate_proj, lw.gate_fp4, d_mlp_g, B, inter_size, hidden_size);
+            linear_proj(d_xc, lw.up_proj, lw.up_fp4, d_mlp_u, B, inter_size, hidden_size);
+            launch_qwen4_swiglu(d_mlp_g, d_mlp_u, d_mlp_g, B * inter_size, stream);
+            linear_proj(d_mlp_g, lw.down_proj, lw.down_fp4, d_proj_out, B, hidden_size, inter_size);
+            launch_dflash2_grouped_dyn_conv(d_proj_out, lw.mlp_conv_base + 2 * hidden_size, d_dyn, d_xc, B, hidden_size, group_size, 1, stream);
+            {
+                int n = B * hidden_size;
+                q4df_add_inplace_kernel<<<(n + 255) / 256, 256, 0, stream>>>(d_res, d_xc, n);
+            }
+        }
+
+        q4df_rmsnorm_1centered_kernel<<<nd, 256, 0, stream>>>(
+            d_res + hidden_size, df2_final_norm, d_x, hidden_size, rms_norm_eps);
+
+        linear_proj(d_x, d_pruned_unembed, pruned_unembed_fp4, d_logits_bf16, nd, draft_vocab_size, hidden_size);
+        launch_dflash2_topk16_bf16(d_logits_bf16, d_top_v, d_top_i, d_draft_to_target, nd, draft_vocab_size, stream);
+
         {
             float alpha = 1.0f, beta = 0.0f;
-            int dyn_out = 2 * 2 * (hidden_size / group_size);
-            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, dyn_out, B, hidden_size,
-                         &alpha, lw.mlp_conv_proj, CUDA_R_16BF, hidden_size, d_x, CUDA_R_16BF, hidden_size,
-                         &beta, d_dyn, CUDA_R_16BF, dyn_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-            launch_dflash2_grouped_dyn_conv(d_x, lw.mlp_conv_base, d_dyn, d_xc, B, hidden_size, group_size, 0, stream);
+            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, sel_rank, nd, hidden_size,
+                         &alpha, df2_sel_hproj, CUDA_R_16BF, hidden_size, d_x, CUDA_R_16BF, hidden_size,
+                         &beta, d_h_sel, CUDA_R_16BF, sel_rank, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
         }
-        linear_proj(d_xc, lw.gate_proj, lw.gate_fp4, d_mlp_g, B, inter_size, hidden_size);
-        linear_proj(d_xc, lw.up_proj, lw.up_fp4, d_mlp_u, B, inter_size, hidden_size);
-        launch_qwen4_swiglu(d_mlp_g, d_mlp_u, d_mlp_g, B * inter_size, stream);
-        linear_proj(d_mlp_g, lw.down_proj, lw.down_fp4, d_proj_out, B, hidden_size, inter_size);
-        launch_dflash2_grouped_dyn_conv(d_proj_out, lw.mlp_conv_base + 2 * hidden_size, d_dyn, d_xc, B, hidden_size, group_size, 1, stream);
-        {
-            int n = B * hidden_size;
-            q4df_add_inplace_kernel<<<(n + 255) / 256, 256, 0, stream>>>(d_res, d_xc, n);
+        launch_dflash2_select_path(
+            d_anchor_tok, d_top_v, d_top_i, d_h_sel, df2_sel_pred_cb, df2_sel_succ_cb,
+            d_draft_tok, nd, sel_rank, stream, nullptr, nullptr);
+    };
+
+    if (use_cuda_graph && slot_id >= 0 && slot_id < (int)draft_graphs.size() && B >= 2 && B <= 8) {
+        if (!draft_graphs[slot_id][B]) {
+            cudaGraph_t graph = nullptr;
+            Q4DF_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            run_draft_gpu();
+            Q4DF_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            Q4DF_CUDA_CHECK(cudaGraphInstantiate(&draft_graphs[slot_id][B], graph, nullptr, nullptr, 0));
+            cudaGraphDestroy(graph);
         }
+        Q4DF_CUDA_CHECK(cudaGraphLaunch(draft_graphs[slot_id][B], stream));
+    } else {
+        run_draft_gpu();
     }
-
-    // Final norm on positions 1..nd
-    q4df_rmsnorm_1centered_kernel<<<nd, 256, 0, stream>>>(
-        d_res + hidden_size, df2_final_norm, d_x, hidden_size, rms_norm_eps);
-
-    // Hot-64K draft LM head -> topk16 -> Markov path selector
-    linear_proj(d_x, d_pruned_unembed, pruned_unembed_fp4, d_logits_bf16, nd, draft_vocab_size, hidden_size);
-    launch_dflash2_topk16_bf16(d_logits_bf16, d_top_v, d_top_i, d_draft_to_target, nd, draft_vocab_size, stream);
-
-    {
-        float alpha = 1.0f, beta = 0.0f;
-        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, sel_rank, nd, hidden_size,
-                     &alpha, df2_sel_hproj, CUDA_R_16BF, hidden_size, d_x, CUDA_R_16BF, hidden_size,
-                     &beta, d_h_sel, CUDA_R_16BF, sel_rank, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    }
-    launch_dflash2_select_path(
-        d_anchor_tok, d_top_v, d_top_i, d_h_sel, df2_sel_pred_cb, df2_sel_succ_cb,
-        d_draft_tok, nd, sel_rank, stream, nullptr, nullptr);
 
     Q4DF_CUDA_CHECK(cudaMemcpyAsync(h_out_drafts, d_draft_tok, sizeof(int32_t) * nd, cudaMemcpyDeviceToHost, stream));
     Q4DF_CUDA_CHECK(cudaStreamSynchronize(stream));
