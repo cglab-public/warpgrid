@@ -244,6 +244,44 @@ void launch_qwen4_bf16_gemv(
     const __hip_bfloat16* x, const __hip_bfloat16* w, __hip_bfloat16* out,
     int N, int K, hipStream_t stream);
 
+// Lever 2: Fused HC + Shared + 4-way Dense BF16 GEMV kernels (M <= 8, wave64/wave32 portable)
+void launch_qwen4_hc_rmsnorm_and_inj(
+    __hip_bfloat16* hyper, const __hip_bfloat16* hc_norm_w,
+    const __hip_bfloat16* block_inject_w, // nullptr when compute_inject == false
+    __hip_bfloat16* hyper_norm_out, __hip_bfloat16* hc_inj_out,
+    int T, int hc_count, int D, float eps, hipStream_t stream,
+    const __hip_bfloat16* prev_sub_out = nullptr,
+    const __hip_bfloat16* prev_inj_logits = nullptr);
+
+void launch_qwen4_hc_down_silu(
+    const __hip_bfloat16* x, const __hip_bfloat16* w, __hip_bfloat16* out,
+    int M, int N, int K, float inv_hc, hipStream_t stream);
+
+void launch_qwen4_hc_up_mix(
+    const __hip_bfloat16* hc_down, const __hip_bfloat16* w_up,
+    const __hip_bfloat16* hyper_norm, __hip_bfloat16* mixed_out,
+    int M, int hc_count, int D, int lowrank, hipStream_t stream);
+
+void launch_qwen4_shared_gate_up_swiglu(
+    const __hip_bfloat16* x,
+    const __hip_bfloat16* w_gate, const __hip_bfloat16* w_up,
+    const __hip_bfloat16* w_glogit, // [1, D] shared_expert_gate
+    __hip_bfloat16* act_out, __hip_bfloat16* glogit_out,
+    int M, int sh_inter, int D, hipStream_t stream);
+
+void launch_qwen4_shared_down_add(
+    const __hip_bfloat16* act, const __hip_bfloat16* w_down,
+    const __hip_bfloat16* glogit, __hip_bfloat16* moe_inout,
+    int M, int D, int sh_inter, hipStream_t stream);
+
+void launch_qwen4_bf16_gemv_4way(
+    const __hip_bfloat16* x,
+    const __hip_bfloat16* w0, int N0, __hip_bfloat16* y0,
+    const __hip_bfloat16* w1, int N1, __hip_bfloat16* y1,
+    const __hip_bfloat16* w2, int N2, __hip_bfloat16* y2,
+    const __hip_bfloat16* w3, int N3, __hip_bfloat16* y3,
+    int M, int K, hipStream_t stream);
+
 // Batched argmax over [B, V] BF16 logits -> d_out_ids[B]
 void launch_qwen4_argmax_batch(
     const __hip_bfloat16* logits, int B, int V, int32_t* d_out_ids, hipStream_t stream);
@@ -313,7 +351,8 @@ void launch_qwen4_df2_embed_block(
 
 void launch_qwen4_df2_head_norm_rope(
     __hip_bfloat16* x, const __hip_bfloat16* w,
-    int T, int H, int HD, int start_pos, float theta, float eps, hipStream_t stream);
+    int T, int H, int HD, int start_pos, float theta, float eps, hipStream_t stream,
+    const int32_t* d_start_pos = nullptr);
 
 void launch_qwen4_df2_store_ring_kv(
     const __hip_bfloat16* k_in, const __hip_bfloat16* v_in,

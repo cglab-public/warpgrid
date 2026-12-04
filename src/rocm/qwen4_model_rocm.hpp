@@ -201,7 +201,10 @@ public:
     float*          d_top_v = nullptr;
     int32_t*        d_top_i = nullptr;
     int32_t*        d_anchor_tok = nullptr;
+    int32_t*        d_anchor_pos = nullptr;
     int32_t*        d_draft_tok = nullptr;
+    bool            use_hip_graph = true;
+    std::vector<std::vector<hipGraphExec_t>> draft_graphs; // [max_slots][9]
 
     std::vector<void*> allocs;
 
