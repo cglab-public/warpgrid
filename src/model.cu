@@ -27,6 +27,8 @@ Inkling2Model::~Inkling2Model() {
         for (int l = 0; l <= 8; ++l) {
             if (batch_verify_graph_execs[b][l]) cudaGraphExecDestroy(batch_verify_graph_execs[b][l]);
             if (batch_verify_graphs[b][l]) cudaGraphDestroy(batch_verify_graphs[b][l]);
+            if (batch_verify_cascade_graph_execs[b][l]) cudaGraphExecDestroy(batch_verify_cascade_graph_execs[b][l]);
+            if (batch_verify_cascade_graphs[b][l]) cudaGraphDestroy(batch_verify_cascade_graphs[b][l]);
         }
     }
     for (int t = 0; t <= 8; ++t) {
@@ -1067,7 +1069,10 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     size_t split_slots = low_mem
         ? std::max((size_t)std::max(16, max_slots * 8) * 16, (size_t)16 * min_global_splits)
         : std::max((size_t)std::max(kSampledVerifyMaxRows, max_slots) * 16, (size_t)16 * min_global_splits);
+    split_scratch_slots = split_slots;
     d_split_scratch = (float*)alloc_gpu(split_slots * cfg.num_attention_heads * (cfg.head_dim + 2) * sizeof(float));
+    d_common_prefix_pages = (int32_t*)alloc_gpu(sizeof(int32_t));
+    CHECK_CUDA(cudaMemset(d_common_prefix_pages, 0, sizeof(int32_t)));
 
     d_topk_ids = (int32_t*)alloc_gpu((size_t)T * cfg.num_experts_per_tok * sizeof(int32_t));
     d_topk_weights = (float*)alloc_gpu((size_t)T * cfg.num_experts_per_tok * sizeof(float));
@@ -3477,7 +3482,9 @@ void Inkling2Model::forward_ragged_prefill_greedy(
             d_tok_slots, d_tok_pos, total_T, vc.cap, lw.is_local, cfg.sliding_window_size,
             cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
             vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
-            d_block_tables, max_blocks_per_seq);
+            d_block_tables, max_blocks_per_seq,
+            d_split_scratch, split_scratch_slots,
+            (tp_size == 1 && B >= 2) ? common_prefix_pages : 0);
 
         if (total_T <= 8) launch_fp8_small_gemm(d_attn_raw, lw.wo_fp8, lw.wo_sc, d_attn_proj, nullptr, total_T, D, q_dim, stream);
         else linear_dense_bf16_or_fp8(d_attn_raw, lw.wo, lw.wo_fp8, lw.wo_sc, d_attn_proj, total_T, D, q_dim);
@@ -3884,7 +3891,7 @@ SpecVerifyResult Inkling2Model::forward_verify_sampled(
         min_p, dry_tracker);
 }
 
-void Inkling2Model::forward_batch_verify_internal(int B, int L) {
+void Inkling2Model::forward_batch_verify_internal(int B, int L, bool use_cascade) {
     int T = B * L;
     int D = cfg.hidden_size;
     int stack_stride = max_batch_tokens * D;
@@ -4156,7 +4163,8 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
             cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
             vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8, d_split_scratch,
             d_block_tables, max_blocks_per_seq,
-            inline_rel_batch ? d_R : nullptr, inline_rel_batch ? lw.rel_proj : nullptr);
+            inline_rel_batch ? d_R : nullptr, inline_rel_batch ? lw.rel_proj : nullptr,
+            use_cascade ? d_common_prefix_pages : nullptr, use_cascade, split_scratch_slots);
         if (!disable_batch_dense_fp4 && T >= 32 && lw.wo_fp4 != nullptr) {
             launch_nvfp4_w4a4_gemm(d_attn_raw, lw.wo_fp4, lw.wo_fp4_sc, d_attn_proj, nullptr, T, D, q_dim, stream);
         } else if (T >= 16 && lw.wo_mxfp8 != nullptr) {
@@ -4257,6 +4265,35 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
     }
 }
 
+void Inkling2Model::run_batch_verify_body(int B, int L) {
+    int T = B * L;
+    bool use_cascade = (tp_size == 1 && B >= 2 && common_prefix_pages >= 4 && d_common_prefix_pages != nullptr);
+    if (use_cascade) {
+        CHECK_CUDA(cudaMemcpyAsync(d_common_prefix_pages, &common_prefix_pages, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    }
+    const bool hot_batch = (B == 1 || B == 2 || B == 4 || B == 8 || B == 16 || B == 24 || B == max_slots);
+    cudaGraph_t& g = use_cascade ? batch_verify_cascade_graphs[B][L] : batch_verify_graphs[B][L];
+    cudaGraphExec_t& gx = use_cascade ? batch_verify_cascade_graph_execs[B][L] : batch_verify_graph_execs[B][L];
+    const bool allow_graph = use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 &&
+        T <= kSampledVerifyMaxRows && tp_comm.can_capture_graph(T, cfg.hidden_size) &&
+        (gx != nullptr || hot_batch || ++batch_verify_hits[B][L] >= 2);
+    if (allow_graph) {
+        if (!gx) {
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            forward_batch_verify_internal(B, L, use_cascade);
+            CHECK_CUDA(cudaStreamEndCapture(stream, &g));
+            CHECK_CUDA(cudaGraphInstantiate(&gx, g, nullptr, nullptr, 0));
+            fprintf(stderr, "[warpgrid] Captured B=%d L=%d (T=%d)%s batched verify CUDA graph!\n",
+                    B, L, T, use_cascade ? " cascade" : "");
+        }
+        CHECK_CUDA(cudaGraphLaunch(gx, stream));
+        tp_comm.check_health();
+    } else {
+        forward_batch_verify_internal(B, L, use_cascade);
+    }
+}
+
 void Inkling2Model::forward_batch_verify_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int L, int32_t* h_out_tokens)
@@ -4277,24 +4314,7 @@ void Inkling2Model::forward_batch_verify_greedy(
     CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    const bool hot_batch = (B == 1 || B == 2 || B == 4 || B == 8 || B == 16 || B == 24 || B == max_slots);
-    const bool allow_graph = use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 &&
-        T <= kSampledVerifyMaxRows && tp_comm.can_capture_graph(T, cfg.hidden_size) &&
-        (batch_verify_graph_execs[B][L] != nullptr || hot_batch || ++batch_verify_hits[B][L] >= 2);
-    if (allow_graph) {
-        if (!batch_verify_graph_execs[B][L]) {
-            CHECK_CUDA(cudaStreamSynchronize(stream));
-            CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
-            forward_batch_verify_internal(B, L);
-            CHECK_CUDA(cudaStreamEndCapture(stream, &batch_verify_graphs[B][L]));
-            CHECK_CUDA(cudaGraphInstantiate(&batch_verify_graph_execs[B][L], batch_verify_graphs[B][L], nullptr, nullptr, 0));
-            fprintf(stderr, "[warpgrid] Captured B=%d L=%d (T=%d) batched verify CUDA graph!\n", B, L, T);
-        }
-        CHECK_CUDA(cudaGraphLaunch(batch_verify_graph_execs[B][L], stream));
-        tp_comm.check_health();
-    } else {
-        forward_batch_verify_internal(B, L);
-    }
+    run_batch_verify_body(B, L);
     const int D = cfg.hidden_size;
     if (unembed_fp4 && T <= max_logit_rows) {
         launch_nvfp4_w4a4_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, T, vocab_local, D, stream);
@@ -4337,24 +4357,7 @@ void Inkling2Model::forward_batch_verify_logits(
     CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    const bool hot_batch = (B == 1 || B == 2 || B == 4 || B == 8 || B == 16 || B == 24 || B == max_slots);
-    const bool allow_graph = use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 &&
-        T <= kSampledVerifyMaxRows && tp_comm.can_capture_graph(T, cfg.hidden_size) &&
-        (batch_verify_graph_execs[B][L] != nullptr || hot_batch || ++batch_verify_hits[B][L] >= 2);
-    if (allow_graph) {
-        if (!batch_verify_graph_execs[B][L]) {
-            CHECK_CUDA(cudaStreamSynchronize(stream));
-            CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
-            forward_batch_verify_internal(B, L);
-            CHECK_CUDA(cudaStreamEndCapture(stream, &batch_verify_graphs[B][L]));
-            CHECK_CUDA(cudaGraphInstantiate(&batch_verify_graph_execs[B][L], batch_verify_graphs[B][L], nullptr, nullptr, 0));
-            fprintf(stderr, "[warpgrid] Captured B=%d L=%d (T=%d) batched verify CUDA graph!\n", B, L, T);
-        }
-        CHECK_CUDA(cudaGraphLaunch(batch_verify_graph_execs[B][L], stream));
-        tp_comm.check_health();
-    } else {
-        forward_batch_verify_internal(B, L);
-    }
+    run_batch_verify_body(B, L);
 
     const size_t V = (size_t)cfg.unpadded_vocab_size;
     if (tp_rank == 0) h_logits.resize((size_t)T * V);
@@ -4397,24 +4400,7 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
     CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_batch_pos, h_positions, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    const bool hot_batch = (B == 1 || B == 2 || B == 4 || B == 8 || B == 16 || B == 24 || B == max_slots);
-    const bool allow_graph = use_cuda_graph && B >= 1 && B <= kMaxDFlash2Slots && L >= 2 && L <= 8 &&
-        T <= kSampledVerifyMaxRows && tp_comm.can_capture_graph(T, cfg.hidden_size) &&
-        (batch_verify_graph_execs[B][L] != nullptr || hot_batch || ++batch_verify_hits[B][L] >= 2);
-    if (allow_graph) {
-        if (!batch_verify_graph_execs[B][L]) {
-            CHECK_CUDA(cudaStreamSynchronize(stream));
-            CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
-            forward_batch_verify_internal(B, L);
-            CHECK_CUDA(cudaStreamEndCapture(stream, &batch_verify_graphs[B][L]));
-            CHECK_CUDA(cudaGraphInstantiate(&batch_verify_graph_execs[B][L], batch_verify_graphs[B][L], nullptr, nullptr, 0));
-            fprintf(stderr, "[warpgrid] Captured B=%d L=%d (T=%d) batched verify CUDA graph!\n", B, L, T);
-        }
-        CHECK_CUDA(cudaGraphLaunch(batch_verify_graph_execs[B][L], stream));
-        tp_comm.check_health();
-    } else {
-        forward_batch_verify_internal(B, L);
-    }
+    run_batch_verify_body(B, L);
 
     const int D = cfg.hidden_size;
     bool seq_force_cpu[kMaxDFlash2Slots] = {};

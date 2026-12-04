@@ -763,4 +763,47 @@ inline std::vector<size_t> plan_ragged_prefill_batch(
     return selected;
 }
 
+inline int max_heavy_prefill_chunks_per_iter(size_t prefilling_count, size_t decoding_count) {
+    if (decoding_count == 0) return 1;
+    if (prefilling_count >= 2 && prefilling_count > decoding_count) return 4;
+    if (prefilling_count >= 2) return 2;
+    return 1;
+}
+
+inline int compute_common_prefix_pages(
+    const std::vector<std::vector<int32_t>>& slot_blocks,
+    const int32_t* slots,
+    int B,
+    int min_q_pos,
+    int rel_extent)
+{
+    if (B < 2 || !slots || min_q_pos <= rel_extent) return 0;
+    int max_safe_pages = (min_q_pos - rel_extent) / kKvBlockSize;
+    if (max_safe_pages < 4) return 0;
+    int s0 = slots[0];
+    if (s0 < 0 || s0 >= (int)slot_blocks.size()) return 0;
+    const auto& b0 = slot_blocks[s0];
+    int limit = std::min(max_safe_pages, (int)b0.size());
+    for (int b = 1; b < B; ++b) {
+        int sb = slots[b];
+        if (sb < 0 || sb >= (int)slot_blocks.size()) return 0;
+        limit = std::min(limit, (int)slot_blocks[sb].size());
+    }
+    int common = 0;
+    for (int p = 0; p < limit; ++p) {
+        int32_t blk0 = b0[p];
+        if (blk0 < 0) break;
+        bool all_match = true;
+        for (int b = 1; b < B; ++b) {
+            if (slot_blocks[slots[b]][p] != blk0) {
+                all_match = false;
+                break;
+            }
+        }
+        if (!all_match) break;
+        common = p + 1;
+    }
+    return (common >= 4) ? common : 0;
+}
+
 } // namespace ink

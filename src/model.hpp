@@ -266,7 +266,10 @@ public:
     __nv_bfloat16* d_attn_out = nullptr;   // [max_T, 2304]
     __nv_bfloat16* d_mlp_raw = nullptr;    // [max_T, 2304]
     __nv_bfloat16* d_mlp_out = nullptr;    // [max_T, 2304]
-    float* d_split_scratch = nullptr;      // [24 * 16 * 130]
+    float* d_split_scratch = nullptr;
+    size_t split_scratch_slots = 0;
+    int common_prefix_pages = 0;
+    int32_t* d_common_prefix_pages = nullptr;
 
     int32_t* d_topk_ids = nullptr;     // [max_T, 8]
     float* d_topk_weights = nullptr;   // [max_T, 8]
@@ -371,6 +374,8 @@ public:
 
     cudaGraph_t batch_verify_graphs[kMaxDFlash2Slots + 1][9] = {};
     cudaGraphExec_t batch_verify_graph_execs[kMaxDFlash2Slots + 1][9] = {};
+    cudaGraph_t batch_verify_cascade_graphs[kMaxDFlash2Slots + 1][9] = {};
+    cudaGraphExec_t batch_verify_cascade_graph_execs[kMaxDFlash2Slots + 1][9] = {};
     uint32_t batch_verify_hits[kMaxDFlash2Slots + 1][9] = {};
 
     // Per-stage accumulated GPU ms (for profiling with graphs off)
@@ -415,6 +420,7 @@ public:
         int B, std::vector<float>& h_logits);
 
     bool supports_ragged_prefill() const { return tp_size == 1; }
+    void set_common_prefix_pages(int pages) { common_prefix_pages = (pages >= 4) ? pages : 0; }
 
     void forward_ragged_prefill_greedy(
         const int32_t* h_tokens, const int32_t* h_tok_slots, const int32_t* h_tok_pos,
@@ -520,7 +526,8 @@ private:
     void run_moe_grouped_prefill(const LayerWeights& lw, const __nv_bfloat16* x, __nv_bfloat16* out, int T);
     void forward_internal(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
     void forward_batch_decode_internal(int B);
-    void forward_batch_verify_internal(int B, int L);
+    void forward_batch_verify_internal(int B, int L, bool use_cascade = false);
+    void run_batch_verify_body(int B, int L);
     void tp_reduce_argmax(int M, int32_t* h_out_tokens);
     void tp_gather_logits(int M, const float* d_local_logits, int rows_offset, std::vector<float>& h_logits);
     void tp_collect_sampled_shards(int M, std::vector<SampledRowSummary>& all_sums, std::vector<SampledCand>& all_cands);

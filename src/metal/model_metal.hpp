@@ -78,6 +78,7 @@ public:
         int B, std::vector<float>& h_logits);
 
     bool supports_ragged_prefill() const { return false; }
+    void set_common_prefix_pages(int) {}
     bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
     uint64_t compute_model_fingerprint(const std::string& model_dir) const;
     bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens,

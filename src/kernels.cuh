@@ -515,7 +515,9 @@ void launch_attention_batched(
     cudaStream_t stream,
     const uint8_t* k_cache_fp8_pool = nullptr, const uint8_t* v_cache_fp8_pool = nullptr,
     const float* k_scale_fp8_pool = nullptr, const float* v_scale_fp8_pool = nullptr,
-    const int32_t* block_tables = nullptr, int max_blocks_per_seq = 0);
+    const int32_t* block_tables = nullptr, int max_blocks_per_seq = 0,
+    float* split_scratch = nullptr, size_t split_scratch_slots = 0,
+    int shared_pages = 0);
 
 // Multi-slot batched speculative verify kernels (B active sequences, L tokens each, total T = B * L)
 void launch_sconv_static_batch_verify(
@@ -572,7 +574,9 @@ void launch_attention_batch_verify(
     const float* k_scale_fp8_pool = nullptr, const float* v_scale_fp8_pool = nullptr,
     float* split_scratch = nullptr,
     const int32_t* block_tables = nullptr, int max_blocks_per_seq = 0,
-    const __nv_bfloat16* R = nullptr, const __nv_bfloat16* rel_proj = nullptr);
+    const __nv_bfloat16* R = nullptr, const __nv_bfloat16* rel_proj = nullptr,
+    const int32_t* d_shared_pages = nullptr, bool use_cascade = false,
+    size_t split_scratch_slots = 0);
 
 // Final logit softcap + greedy argmax on GPU
 void launch_softcap_argmax(

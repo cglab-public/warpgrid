@@ -72,6 +72,7 @@ public:
         int B, std::vector<float>& h_logits);
 
     bool supports_ragged_prefill() const { return true; }
+    void set_common_prefix_pages(int) {}
     bool ssd_cache_enabled() const { return false; }
     bool export_prefix_to_ssd(int, const std::vector<int64_t>&, int, const std::vector<int32_t>&, int) { return false; }
     bool import_prefix_from_ssd(const std::vector<int64_t>&, RadixPrefixCache&, PrefixMatch&) { return false; }

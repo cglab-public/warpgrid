@@ -353,11 +353,19 @@ class OpenAIServer {
             //    - Otherwise run ONE prefill chunk (max_chunk) on ONE prefilling request (leader first),
             //      then interleave batched decode steps for all ready-to-decode slots!
             int chunk = model_.max_batch_tokens;
-            bool did_heavy_chunk = false;
             bool defer_heavy_for_ttft = false;
+            size_t prefilling_cnt = 0;
+            size_t decoding_cnt = 0;
             for (const auto& r : active) {
-                if (r->prefill_done && r->generated < 4) { defer_heavy_for_ttft = true; break; }
+                if (r->prefill_done) {
+                    ++decoding_cnt;
+                    if (r->generated < 4) defer_heavy_for_ttft = true;
+                } else {
+                    ++prefilling_cnt;
+                }
             }
+            int max_heavy_chunks = max_heavy_prefill_chunks_per_iter(prefilling_cnt, decoding_cnt);
+            int heavy_chunks_done = 0;
 
             for (size_t idx = 0; idx < active.size(); ) {
                 auto& r = active[idx];
@@ -514,6 +522,12 @@ class OpenAIServer {
                     }
                     h_offsets[B] = (int32_t)h_tokens.size();
 
+                    int min_pos = h_tok_pos[0];
+                    for (int t = 1; t < h_offsets[B]; ++t) min_pos = std::min(min_pos, h_tok_pos[t]);
+                    int common_pages = use_inplace_cache ? 0
+                        : compute_common_prefix_pages(slot_blocks, h_slots.data(), B, min_pos, model_.cfg.rel_extent);
+                    model_.set_common_prefix_pages(common_pages);
+
                     model_.forward_ragged_prefill_greedy(
                         h_tokens.data(), h_tok_slots.data(), h_tok_pos.data(),
                         h_slots.data(), h_offsets.data(), B, h_offsets[B], h_out.data(),
@@ -616,7 +630,7 @@ class OpenAIServer {
                 bool is_tiny = (rem <= chunk);
                 bool is_leader = (r->cp_shared > 0 && r->pos < r->cp_shared);
                 if (!is_tiny) {
-                    if (did_heavy_chunk || defer_heavy_for_ttft) { ++idx; continue; }
+                    if (heavy_chunks_done >= max_heavy_chunks || defer_heavy_for_ttft) { ++idx; continue; }
                     if (has_active_leader() && !is_leader) { ++idx; continue; }
                 }
 
@@ -678,7 +692,7 @@ class OpenAIServer {
                     model_.set_slot_block_table(r->slot_id, slot_blocks[r->slot_id].data(),
                                                 (int)slot_blocks[r->slot_id].size());
                 }
-                if (!is_tiny) did_heavy_chunk = true;
+                if (!is_tiny) ++heavy_chunks_done;
 
                 if (last) {
                     r->prefill_done = true;
@@ -695,6 +709,9 @@ class OpenAIServer {
                         active.erase(active.begin() + (ptrdiff_t)idx);
                         continue;
                     }
+                } else if (!is_tiny && heavy_chunks_done < max_heavy_chunks && !defer_heavy_for_ttft &&
+                           (!has_active_leader() || is_leader)) {
+                    continue;
                 }
                 ++idx;
             }
@@ -861,15 +878,14 @@ class OpenAIServer {
             }
 
             // 3b. Batched DSpark speculative decode for B = 1..2 active sequences on DSpark slots (0..1)!
-            if (!any_prefilling &&
-                can_run_batched_speculative((int)active.size(), model_.max_dspark_slots(), model_.draft_k)) {
-                int B = (int)active.size();
+            if (can_run_batched_speculative((int)dec_indices.size(), model_.max_dspark_slots(), model_.draft_k)) {
+                int B = (int)dec_indices.size();
                 bool all_ds = true;
                 bool any_stochastic = false;
                 int min_rem = 1000000;
                 int min_ctx_rem = 1000000;
                 for (int b = 0; b < B; ++b) {
-                    auto& r = active[b];
+                    auto& r = active[dec_indices[b]];
                     if (!can_use_speculative_slot(r->dspark_ready, model_.draft_k, r->slot_id,
                                                   model_.max_dspark_slots(), r->cancelled, r->temperature)) {
                         all_ds = false;
@@ -888,7 +904,7 @@ class OpenAIServer {
                     int32_t h_slots[kMaxDFlash2Slots], h_pos[kMaxDFlash2Slots];
                     bool blocks_ok = true;
                     for (int b = 0; b < B; ++b) {
-                        if (!ensure_blocks(active[b]->slot_id, active[b]->pos + L)) { blocks_ok = false; break; }
+                        if (!ensure_blocks(active[dec_indices[b]]->slot_id, active[dec_indices[b]]->pos + L)) { blocks_ok = false; break; }
                     }
                     if (blocks_ok) {
                     bool is_df2 = !model_.dflash2_dir.empty();
@@ -901,7 +917,7 @@ class OpenAIServer {
                     const std::vector<std::vector<std::pair<double, int32_t>>>* b_q_ptrs[kMaxDFlash2Slots] = {};
                     int max_seq_pos = 0;
                     for (int b = 0; b < B; ++b) {
-                        auto& r = active[b];
+                        auto& r = active[dec_indices[b]];
                         h_slots[b] = r->slot_id;
                         h_pos[b] = r->pos;
                         if (r->pos > max_seq_pos) max_seq_pos = r->pos;
@@ -952,14 +968,14 @@ class OpenAIServer {
                                 drafts[b][j] = flat_drafts[(size_t)b * draft_k_batch + j];
                                 verify_in[b * L + j + 1] = drafts[b][j];
                             }
-                            if (active[b]->temperature > 0.0f) {
+                            if (active[dec_indices[b]]->temperature > 0.0f) {
                                 b_q_vecs[b] = draft_token_dists_to_vec(h_batch_q + (size_t)b * draft_k_batch, batch_k);
                                 b_q_ptrs[b] = &b_q_vecs[b];
                             }
                         }
                     } else {
                         for (int b = 0; b < B; ++b) {
-                            auto& r = active[b];
+                            auto& r = active[dec_indices[b]];
                             if (is_df2 && r->temperature > 0.0f) {
                                 model_.draft_tokens(r->last_tok, r->pos, draft_k_batch, drafts[b], r->slot_id,
                                                     &h_sel_params[b], h_batch_q + (size_t)b * draft_k_batch);
@@ -984,7 +1000,7 @@ class OpenAIServer {
                             L = batch_k + 1;
                         }
                         for (int b = 0; b < B; ++b) {
-                            auto& r = active[b];
+                            auto& r = active[dec_indices[b]];
                             verify_in[b * L + 0] = r->last_tok;
                             for (int j = 0; j < batch_k; ++j) verify_in[b * L + j + 1] = drafts[b][j];
                             if (is_df2 && r->temperature > 0.0f) {
@@ -996,12 +1012,17 @@ class OpenAIServer {
                     SpecVerifyResult batch_sr[kMaxDFlash2Slots];
                     if (!any_stochastic) {
                         for (int b = 0; b < B; ++b) {
-                            if (active[b]->dry_tracker.may_penalize_block(drafts[b], batch_k)) {
+                            if (active[dec_indices[b]]->dry_tracker.may_penalize_block(drafts[b], batch_k)) {
                                 any_stochastic = true;
                                 break;
                             }
                         }
                     }
+                    int min_pos = h_pos[0];
+                    for (int b = 1; b < B; ++b) min_pos = std::min(min_pos, h_pos[b]);
+                    int common_pages = use_inplace_cache ? 0
+                        : compute_common_prefix_pages(slot_blocks, h_slots, B, min_pos, model_.cfg.rel_extent);
+                    model_.set_common_prefix_pages(common_pages);
                     if (!any_stochastic) {
                         model_.forward_batch_verify_greedy(verify_in, h_slots, h_pos, B, L, verify_out);
                     } else {
@@ -1011,13 +1032,14 @@ class OpenAIServer {
                         const ThinkingBudgetTracker* b_thinks[kMaxDFlash2Slots];
                         const DryRepetitionTracker* b_drys[kMaxDFlash2Slots];
                         for (int b = 0; b < B; ++b) {
-                            b_temps[b] = active[b]->temperature;
-                            b_top_ps[b] = active[b]->top_p;
-                            b_min_ps[b] = active[b]->min_p;
-                            b_top_ks[b] = active[b]->top_k;
-                            b_rngs[b] = &active[b]->rng;
-                            b_thinks[b] = &active[b]->think_tracker;
-                            b_drys[b] = &active[b]->dry_tracker;
+                            auto& rb = active[dec_indices[b]];
+                            b_temps[b] = rb->temperature;
+                            b_top_ps[b] = rb->top_p;
+                            b_min_ps[b] = rb->min_p;
+                            b_top_ks[b] = rb->top_k;
+                            b_rngs[b] = &rb->rng;
+                            b_thinks[b] = &rb->think_tracker;
+                            b_drys[b] = &rb->dry_tracker;
                         }
                         model_.forward_batch_verify_sampled(
                             verify_in, h_slots, h_pos, B, L,
@@ -1030,7 +1052,7 @@ class OpenAIServer {
                     int c_n = 0;
                     int rb_n = 0;
                     for (int b = B - 1; b >= 0; --b) {
-                        auto& r = active[b];
+                        auto& r = active[dec_indices[b]];
                         int acc = 0;
                         int32_t next_tok = 0;
                         if (!any_stochastic) {
@@ -1087,7 +1109,7 @@ class OpenAIServer {
                         if (done || r->generated >= r->max_tokens) {
                             r->mark_done();
                             release_slot(r->slot_id);
-                            active.erase(active.begin() + b);
+                            active.erase(active.begin() + (ptrdiff_t)dec_indices[b]);
                         }
                     }
                     if (rb_n > 0) {
@@ -1104,7 +1126,7 @@ class OpenAIServer {
             // 4. Parallel continuous-batching decode step across ALL ready-to-decode sequences!
             // When prefilling slots are interleaved, run up to 4 decode steps per chunk so newly
             // finished cache-hit requests emit their first visible token immediately and stream smoothly.
-            int decode_burst = any_prefilling ? 4 : 1;
+            int decode_burst = (any_prefilling && (active.size() - dec_indices.size()) <= 1) ? 4 : 1;
             for (int step = 0; step < decode_burst; ++step) {
                 std::vector<size_t> batch_idx;
                 batch_idx.reserve(active.size());
@@ -1140,6 +1162,11 @@ class OpenAIServer {
                     h_slots[b] = r->slot_id;
                     h_pos[b] = r->pos;
                 }
+                int min_pos = h_pos[0];
+                for (int b = 1; b < B; ++b) min_pos = std::min(min_pos, h_pos[b]);
+                int common_pages = use_inplace_cache ? 0
+                    : compute_common_prefix_pages(slot_blocks, h_slots.data(), B, min_pos, model_.cfg.rel_extent);
+                model_.set_common_prefix_pages(common_pages);
                 if (!any_stochastic) {
                     model_.forward_batch_decode_greedy(h_toks.data(), h_slots.data(), h_pos.data(), B, h_out.data());
                 } else {

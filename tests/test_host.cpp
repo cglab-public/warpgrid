@@ -3038,6 +3038,44 @@ static void test_dashboard_public_endpoint_policy() {
     EXPECT_TRUE(!ink::is_dashboard_public_path("OPTIONS", "/status", false));
 }
 
+static void test_max_heavy_prefill_chunks_per_iter() {
+    EXPECT_EQ(ink::max_heavy_prefill_chunks_per_iter(0, 0), 1);
+    EXPECT_EQ(ink::max_heavy_prefill_chunks_per_iter(4, 0), 1);
+    EXPECT_EQ(ink::max_heavy_prefill_chunks_per_iter(1, 1), 1);
+    EXPECT_EQ(ink::max_heavy_prefill_chunks_per_iter(1, 7), 1);
+    EXPECT_EQ(ink::max_heavy_prefill_chunks_per_iter(7, 1), 4);
+    EXPECT_EQ(ink::max_heavy_prefill_chunks_per_iter(5, 3), 4);
+    EXPECT_EQ(ink::max_heavy_prefill_chunks_per_iter(4, 4), 2);
+    EXPECT_EQ(ink::max_heavy_prefill_chunks_per_iter(2, 6), 2);
+}
+
+static void test_compute_common_prefix_pages() {
+    std::vector<std::vector<int32_t>> slot_blocks(4);
+    for (int p = 0; p < 12; ++p) {
+        slot_blocks[0].push_back(100 + p);
+        slot_blocks[1].push_back(p < 10 ? 100 + p : 200 + p);
+        slot_blocks[2].push_back(p < 8 ? 100 + p : 300 + p);
+        slot_blocks[3].push_back(p < 3 ? 100 + p : 400 + p);
+    }
+    int32_t s_one[1] = {0};
+    EXPECT_EQ(ink::compute_common_prefix_pages(slot_blocks, s_one, 1, 768, 128), 0);
+
+    int32_t s_01[2] = {0, 1};
+    EXPECT_EQ(ink::compute_common_prefix_pages(slot_blocks, s_01, 2, 768, 128), 10);
+    EXPECT_EQ(ink::compute_common_prefix_pages(slot_blocks, s_01, 2, 576, 128), 7);
+    EXPECT_EQ(ink::compute_common_prefix_pages(slot_blocks, s_01, 2, 128, 128), 0);
+    EXPECT_EQ(ink::compute_common_prefix_pages(slot_blocks, s_01, 2, 320, 128), 0);
+
+    int32_t s_012[3] = {0, 1, 2};
+    EXPECT_EQ(ink::compute_common_prefix_pages(slot_blocks, s_012, 3, 768, 128), 8);
+
+    int32_t s_03[2] = {0, 3};
+    EXPECT_EQ(ink::compute_common_prefix_pages(slot_blocks, s_03, 2, 768, 128), 0);
+
+    slot_blocks[1][5] = -1;
+    EXPECT_EQ(ink::compute_common_prefix_pages(slot_blocks, s_01, 2, 768, 128), 5);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -3095,6 +3133,8 @@ int main() {
     run_test("test_dashboard_telemetry_kv_history_and_recent_requests", test_dashboard_telemetry_kv_history_and_recent_requests);
     run_test("test_dashboard_html_shell_and_zero_cdn", test_dashboard_html_shell_and_zero_cdn);
     run_test("test_dashboard_public_endpoint_policy", test_dashboard_public_endpoint_policy);
+    run_test("test_max_heavy_prefill_chunks_per_iter", test_max_heavy_prefill_chunks_per_iter);
+    run_test("test_compute_common_prefix_pages", test_compute_common_prefix_pages);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
