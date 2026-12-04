@@ -2,7 +2,11 @@
 #include "auth.hpp"
 #include "dashboard_html.hpp"
 #include "json.hpp"
+#if defined(WARPGRID_NO_CUDA)
+namespace ink { class Inkling2Model; }
+#else
 #include "models/inkling/cuda/model.hpp"
+#endif
 #include "prefix_cache.hpp"
 #include "sampling.hpp"
 #include "telemetry.hpp"
@@ -1505,8 +1509,11 @@ class OpenAIServer {
                 finish_reason = tool_calls.empty() ? "stop" : "tool_calls";
                 break;
             }
-            if (tok_.chat_template == Tokenizer::ChatTemplate::Qwen4) {
-                if (completion_tokens == 1 && !st->prompt_ids.empty() && st->prompt_ids.back() == tok_.thinking_id) {
+            if (tok_.uses_think_tags()) {
+                const bool opens_think = (tok_.chat_template == Tokenizer::ChatTemplate::Qwen4)
+                    ? (!st->prompt_ids.empty() && st->prompt_ids.back() == tok_.thinking_id)
+                    : tok_.prompt_opens_thinking(st->prompt_ids);
+                if (completion_tokens == 1 && opens_think) {
                     set_mode(ParseMode::Thinking);
                 }
                 if (tid == tok_.thinking_id && tok_.thinking_id >= 0) {
@@ -1811,13 +1818,21 @@ public:
           dashboard_cors_origin_(std::move(dashboard_cors_origin)),
           dry_breaker_table_(t.build_dry_breaker_table()),
           metrics_(served_name_,
+                   [&]() -> std::string {
+                       if constexpr (requires(const ModelT& x) { x.backend_name(); }) {
+                           return m.backend_name();
+                       } else {
 #ifdef WARPGRID_METAL
-                   "metal",
+                           return "metal";
 #elif defined(WARPGRID_ROCM)
-                   "rocm",
+                           return "rocm";
+#elif defined(WARPGRID_NO_CUDA)
+                           return "cpu";
 #else
-                   "cuda",
+                           return "cuda";
 #endif
+                       }
+                   }(),
                    m.max_slots, m.max_seq_len, !m.dflash2_dir.empty(),
                    parse_http_url(otlp_endpoint).valid),
           otlp_(otlp_endpoint) {}

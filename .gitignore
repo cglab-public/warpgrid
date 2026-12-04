@@ -1,4 +1,5 @@
 warpgrid
+warpgrid-nocuda
 *.o
 *.air
 *.metallib

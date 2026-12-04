@@ -1,6 +1,6 @@
 UNAME_S := $(shell uname -s)
 TARGET := warpgrid
-COMMON_HDRS := src/auth.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp
+COMMON_HDRS := src/auth.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++
@@ -172,6 +172,37 @@ clean-vulkan:
 	rm -f tests/test_vulkan_kernels
 
 .PHONY: test-vulkan clean-vulkan
+endif
+
+# Zero-NVIDIA portable CPU build: plain C++20 compiler, no nvcc / CUDA / cuBLAS / ROCm / Metal.
+# Builds only src/main.cpp (header-only GGUF GenericTransformerModel + OpenAIServer + dashboard).
+#   make NO_CUDA=1            (or: make NO_CUDA=1 warpgrid-nocuda)
+#   make NO_CUDA=1 test-nocuda
+# x86_64: AVX2/FMA/F16C baseline; AVX-VNNI and AVX-512 VNNI kernels are picked at runtime.
+# aarch64/arm64: NEON sdot kernels when the build host has asimddp (Apple M*, Snapdragon X, RPi 5,
+# RK3588, ...); override with NOCUDA_SIMD_FLAGS= (e.g. empty for an ARMv8.0 Raspberry Pi 4 build).
+ifeq ($(NO_CUDA),1)
+NOCUDA_TARGET := warpgrid-nocuda
+NOCUDA_CXX ?= g++
+NOCUDA_UNAME_M := $(shell uname -m)
+NOCUDA_ARM_DOT := $(shell (grep -qw asimddp /proc/cpuinfo 2>/dev/null || test "$$(uname -s)" = Darwin) && echo -march=armv8.2-a+dotprod)
+NOCUDA_SIMD_FLAGS ?= $(if $(filter x86_64 amd64,$(NOCUDA_UNAME_M)),-mavx2 -mfma -mf16c,$(if $(filter aarch64 arm64,$(NOCUDA_UNAME_M)),$(NOCUDA_ARM_DOT),))
+NOCUDA_STRIP := $(if $(filter Darwin,$(UNAME_S)),,-s)
+NOCUDA_CXXFLAGS := -O3 -std=c++20 -Isrc -pthread -Wall -Wno-unused-function -DWARPGRID_NO_CUDA $(NOCUDA_SIMD_FLAGS)
+NOCUDA_HDRS := src/auth.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/sampling.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp
+.DEFAULT_GOAL := $(NOCUDA_TARGET)
+
+$(NOCUDA_TARGET): src/main.cpp $(NOCUDA_HDRS)
+	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) src/main.cpp -o $(NOCUDA_TARGET) $(NOCUDA_STRIP)
+
+test-nocuda: tests/test_host.cpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
+	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
+	./tests/test_host
+
+clean-nocuda:
+	rm -f $(NOCUDA_TARGET)
+
+.PHONY: test-nocuda clean-nocuda
 endif
 
 .PHONY: all test clean
