@@ -1,0 +1,11 @@
+{
+  "name": "qwen4_01_cuda_graph",
+  "description": "Lossless w.r.t. RadixArk/Qwen4-35B-A3B-NVFP4 + CUDA Graph c=1 decode capture",
+  "model": "/home/danp/models/Qwen4-35B-A3B-NVFP4",
+  "max_seq_len": 32768,
+  "max_chunk": 512,
+  "max_slots": 4,
+  "fast_fp8": false,
+  "cuda_graph": true,
+  "spec": "none"
+}

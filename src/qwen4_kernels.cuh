@@ -58,23 +58,32 @@ void launch_qwen4_ple_gate(
 void launch_qwen4_dilated_conv1d_silu_add(
     const __nv_bfloat16* x, const __nv_bfloat16* residual,
     const __nv_bfloat16* conv_w, __nv_bfloat16* conv_state,
-    __nv_bfloat16* out, int T, int C, int K, int dilation, cudaStream_t stream);
+    __nv_bfloat16* out, int T, int C, int K, int dilation, cudaStream_t stream,
+    __nv_bfloat16* snap_states = nullptr);
 
 // Linear Attention: depthwise causal conv1d (k=4, d=1) + SiLU, updates conv_state [3, C]
+// Optional snap_states [T, 3, C] saves per-token post-step conv_state for zero-recompute speculative rollback
 void launch_qwen4_causal_conv1d_silu(
     const __nv_bfloat16* x, const __nv_bfloat16* conv_w, __nv_bfloat16* conv_state,
-    __nv_bfloat16* out, int T, int C, int K, cudaStream_t stream);
+    __nv_bfloat16* out, int T, int C, int K, cudaStream_t stream,
+    __nv_bfloat16* snap_states = nullptr);
 
 // Linear Attention: Gated DeltaNet recurrent step (handles both T=1 decode and T>1 prefill)
-// qkv_conv: [T, 2*key_dim + value_dim] where key_dim=16*128=2048, value_dim=32*128=4096
-// a, b: [T, 32], A_log, dt_bias: [32]
-// state: [32, 128, 128] FP32 (updated in-place)
-// out: [T, 32, 128] BF16
+// Optional snap_states [T-1, 32, 128, 128] BF16 saves per-token post-step state for t < T-1 (zero-recompute rollback)
 void launch_qwen4_gated_delta_rule(
     const __nv_bfloat16* qkv_conv, const __nv_bfloat16* a, const __nv_bfloat16* b,
     const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias,
     float* state, __nv_bfloat16* out,
-    int T, int num_k_heads, int num_v_heads, int head_dim, cudaStream_t stream);
+    int T, int num_k_heads, int num_v_heads, int head_dim, cudaStream_t stream,
+    __nv_bfloat16* snap_states = nullptr);
+
+// Restore BF16 DeltaNet snapshot -> FP32 state
+void launch_qwen4_bf16_to_f32(
+    const __nv_bfloat16* src, float* dst, int n, cudaStream_t stream);
+
+// Mean across hc_count streams: out[t, d] = mean_s(hyper[t, s, d])
+void launch_qwen4_hc_mean(
+    const __nv_bfloat16* hyper, __nv_bfloat16* out, int T, int hc_count, int D, cudaStream_t stream);
 
 // 1-centered RMSNorm * sigmoid(z) (or silu(z)) per head_dim=128
 void launch_qwen4_rmsnorm_gated(
@@ -100,7 +109,8 @@ void launch_qwen4_qsa_prep_and_compress(
     __nv_bfloat16* k_tail,       // [4, 128] per-slot tail buffer
     __nv_bfloat16* comp_k_cache, // [max_groups, 128]
     int T, int start_pos, int n_heads, int head_dim, int rotary_dim,
-    int compress_ratio, float rope_theta, float eps, cudaStream_t stream);
+    int compress_ratio, float rope_theta, float eps, cudaStream_t stream,
+    __nv_bfloat16* snap_tail = nullptr);
 
 // Full Attention + QSA sparse attention + sigmoid(gate)
 // Attends causally to all tokens when total_len <= budget, or to top-(budget/4) QSA groups + tail when > budget
@@ -112,6 +122,50 @@ void launch_qwen4_sparse_attn(
     __nv_bfloat16* out,
     int T, int start_pos, int Hq, int Hkv, int head_dim,
     int idx_heads, int idx_dim, int compress_ratio, int budget,
+    cudaStream_t stream);
+
+// CUDA-Graph-safe T>=1 verify variants reading start_pos from device pointer d_pos (dense pos+T <= budget)
+void launch_qwen4_attn_qk_prep_dpos(
+    const __nv_bfloat16* q_proj_out, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
+    __nv_bfloat16* q_out, __nv_bfloat16* gate_out,
+    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
+    int T, const int32_t* d_pos, int Hq, int Hkv, int head_dim, int rotary_dim,
+    float rope_theta, float eps, cudaStream_t stream);
+
+void launch_qwen4_qsa_k_compress_dpos(
+    const __nv_bfloat16* idx_qk, const __nv_bfloat16* k_norm_w,
+    __nv_bfloat16* k_tail, __nv_bfloat16* comp_k_cache,
+    int T, const int32_t* d_pos, int n_heads, int head_dim, int rotary_dim,
+    int compress_ratio, float rope_theta, float eps, cudaStream_t stream,
+    __nv_bfloat16* snap_tail = nullptr);
+
+void launch_qwen4_dense_attn_dpos(
+    const __nv_bfloat16* q, const __nv_bfloat16* gate,
+    const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+    __nv_bfloat16* out, int T, const int32_t* d_pos, int Hq, int Hkv, int head_dim,
+    cudaStream_t stream);
+
+// CUDA-Graph-safe T=1 decode variants reading position from device pointer d_pos
+void launch_qwen4_attn_qk_prep_decode_dpos(
+    const __nv_bfloat16* q_proj_out, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
+    __nv_bfloat16* q_out, __nv_bfloat16* gate_out,
+    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
+    const int32_t* d_pos, int Hq, int Hkv, int head_dim, int rotary_dim,
+    float rope_theta, float eps, cudaStream_t stream);
+
+void launch_qwen4_qsa_prep_decode_dpos(
+    const __nv_bfloat16* idx_qk,
+    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
+    __nv_bfloat16* idx_q_out, __nv_bfloat16* k_tail, __nv_bfloat16* comp_k_cache,
+    const int32_t* d_pos, int n_heads, int head_dim, int rotary_dim,
+    int compress_ratio, float rope_theta, float eps, cudaStream_t stream);
+
+void launch_qwen4_dense_attn_decode_dpos(
+    const __nv_bfloat16* q, const __nv_bfloat16* gate,
+    const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+    __nv_bfloat16* out, const int32_t* d_pos, int Hq, int Hkv, int head_dim,
     cudaStream_t stream);
 
 // MoE Router: softmax(logits) -> top-K (K=8, E=256), norm_topk_prob=true
@@ -144,6 +198,33 @@ void launch_qwen4_add_gated_shared(
 void launch_qwen4_embed(
     const __nv_bfloat16* embed_w, const int32_t* d_tokens, __nv_bfloat16* out,
     int T, int D, cudaStream_t stream);
+
+// Fast vectorized BF16 GEMV for tiny-N projections (M=1, N<=256: block_inject, in_proj_a/b, router, shared_gate)
+void launch_qwen4_bf16_gemv(
+    const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
+    int N, int K, cudaStream_t stream);
+
+// Grouped WMMA BF16 Tensor Core NVFP4 MoE for prefill (T >= 16): reads each expert ONCE per layer
+void launch_qwen4_moe_nvfp4_prefill(
+    const __nv_bfloat16* x,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w_gate, const uint8_t* w_gate_sc, const float* w_gate_gs,
+    const uint8_t* w_up,   const uint8_t* w_up_sc,   const float* w_up_gs,
+    const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
+    int32_t* d_exp_counts,      // [E]
+    int32_t* d_exp_offsets,     // [E + 1]
+    int32_t* d_exp_cursors,     // [E]
+    int32_t* d_sorted_tk,       // [T * K]
+    int32_t* d_tk_to_sorted,    // [T * K]
+    __nv_bfloat16* d_x_sorted,  // [T * K, D]
+    __nv_bfloat16* act_buf,     // [T * K, inter]
+    __nv_bfloat16* d_down_sorted,// [T * K, D]
+    __nv_bfloat16* out,         // [T, D]
+    int T, int E, int D, int inter, int K, cudaStream_t stream);
+
+// Batched argmax over [B, V] BF16 logits -> d_out_ids[B]
+void launch_qwen4_argmax_batch(
+    const __nv_bfloat16* logits, int B, int V, int32_t* d_out_ids, cudaStream_t stream);
 
 // Argmax over [V] BF16 logits
 void launch_qwen4_argmax(

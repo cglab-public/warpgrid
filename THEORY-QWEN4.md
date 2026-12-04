@@ -55,6 +55,7 @@ From `bench_hw/hw_probe.cu` (idle GPU, 43°C, 113 GiB MemAvailable):
 | **Lossless + Native MTP (`k=1`, `a≈0.75`)** | ~3.45 GB | **~64.4 tok/s** | 1 full-attn MTP layer + 2-tok verify |
 | **`--fast-fp8`, no speculation** | 1.995 GB | **111.4 tok/s** | NVFP4 dense/HC/head; 2.67× lossless ceiling |
 | **`--fast-fp8` + DFlash2 (`k=7`, `a≈4.0`)** | ~1.0–1.2 GB | **~185–220 tok/s** | Dense + head amortized across 8 verify tokens |
+| **SGLang reference (`RadixArk` NVFP4 + DFlash2, `cc=1`)** | — | **104.1 tok/s** *(measured)* | Target to beat on 1× DGX Spark |
 
 ### Long-Context Decode (`256K` Context)
 

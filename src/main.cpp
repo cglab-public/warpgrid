@@ -174,6 +174,7 @@ int main(int argc, char** argv) {
                 std::vector<int32_t> ptoks(bench_prefill);
                 for (int i = 0; i < bench_prefill; ++i) ptoks[i] = 1000 + (i % 5000);
                 qmodel.reset_cache();
+                if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
                 auto t0 = std::chrono::steady_clock::now();
                 int pos = 0;
                 while (pos < bench_prefill) {
@@ -182,6 +183,7 @@ int main(int argc, char** argv) {
                     pos += n;
                 }
                 auto t1 = std::chrono::steady_clock::now();
+                if (profile_mode) { qmodel.print_profile(); qmodel.profile_stages = false; }
                 double s = std::chrono::duration<double>(t1 - t0).count();
                 printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
                        bench_prefill, qmodel.max_batch_tokens, s, bench_prefill / s);
@@ -203,6 +205,7 @@ int main(int argc, char** argv) {
                 qmodel.reset_cache();
                 auto t0 = std::chrono::steady_clock::now();
                 int32_t next_tok = qmodel.forward_and_greedy(ids.data(), (int)ids.size(), 0);
+                if (qmodel.draft_k > 0) qmodel.commit_dspark_context((int)ids.size(), 0);
                 auto t1 = std::chrono::steady_clock::now();
                 double prefill_s = std::chrono::duration<double>(t1 - t0).count();
 
@@ -210,13 +213,57 @@ int main(int argc, char** argv) {
                 gen.push_back(next_tok);
                 int pos = (int)ids.size();
 
+                int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
+                double total_draft_ms = 0.0, total_verify_ms = 0.0;
                 auto td0 = std::chrono::steady_clock::now();
-                for (int step = 1; step < bench_tokens; ++step) {
-                    if (tok.is_stop_token(next_tok)) break;
-                    next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++);
-                    gen.push_back(next_tok);
+                if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
+                if (qmodel.df2.loaded && qmodel.draft_k > 0) {
+                    int k = std::min(qmodel.draft_k, 7);
+                    int32_t drafts[8], verify_in[8], verify_out[8];
+                    while ((int)gen.size() < bench_tokens) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        int cur_k = std::min(k, bench_tokens - (int)gen.size());
+                        if (cur_k <= 0) break;
+                        auto s0 = std::chrono::steady_clock::now();
+                        qmodel.draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                        auto s1 = std::chrono::steady_clock::now();
+                        verify_in[0] = next_tok;
+                        for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
+                        qmodel.forward_verify_greedy(verify_in, cur_k + 1, pos, verify_out, 0);
+                        auto s2 = std::chrono::steady_clock::now();
+                        total_draft_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
+                        total_verify_ms += std::chrono::duration<double, std::milli>(s2 - s1).count();
+                        int acc = 0;
+                        for (int j = 0; j < cur_k; ++j) {
+                            if (verify_out[j] == drafts[j]) ++acc;
+                            else break;
+                        }
+                        int emitted = acc + 1;
+                        if (emitted < cur_k + 1) qmodel.rollback_conv_states(emitted, 0);
+                        qmodel.commit_dspark_context(emitted, pos, 0);
+                        spec_steps += 1; spec_drafted += cur_k; spec_accepted += acc;
+                        bool hit_eos = false;
+                        for (int j = 0; j < acc; ++j) {
+                            gen.push_back(drafts[j]);
+                            if (tok.is_stop_token(drafts[j])) { hit_eos = true; break; }
+                        }
+                        if (!hit_eos && (int)gen.size() < bench_tokens) {
+                            next_tok = verify_out[acc];
+                            gen.push_back(next_tok);
+                            if (tok.is_stop_token(next_tok)) hit_eos = true;
+                        }
+                        pos += emitted;
+                        if (hit_eos) break;
+                    }
+                } else {
+                    for (int step = 1; step < bench_tokens; ++step) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++);
+                        gen.push_back(next_tok);
+                    }
                 }
                 auto td1 = std::chrono::steady_clock::now();
+                if (profile_mode) { qmodel.print_profile(); qmodel.profile_stages = false; }
                 double dec_s = std::chrono::duration<double>(td1 - td0).count();
                 int dec_n = (int)gen.size() - 1;
 
@@ -226,6 +273,14 @@ int main(int argc, char** argv) {
                 if (dec_n > 0) {
                     printf("Decode : %d tokens in %.3f s (%.2f tok/s, %.2f ms/tok)\n",
                            dec_n, dec_s, dec_n / dec_s, (dec_s * 1000.0) / dec_n);
+                }
+                if (spec_steps > 0) {
+                    printf("DFlash2: k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
+                           qmodel.draft_k, spec_steps, spec_accepted, spec_drafted,
+                           100.0 * spec_accepted / std::max(1, spec_drafted),
+                           (double)(spec_accepted + spec_steps) / spec_steps,
+                           (dec_s * 1000.0) / spec_steps,
+                           total_draft_ms / spec_steps, total_verify_ms / spec_steps);
                 }
                 return 0;
             }

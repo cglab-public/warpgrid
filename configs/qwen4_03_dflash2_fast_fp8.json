@@ -1,0 +1,12 @@
+{
+  "name": "qwen4_03_dflash2_fast_fp8",
+  "description": "Best config: RadixArk/Qwen4-35B-A3B-NVFP4 + RadixArk/Qwen4-35B-A3B-Dflash2 (k=5, TAP_MODE=1) + --fast-fp8 + CUDA Graph decode/verify + BF16 DeltaNet snapshots",
+  "model": "/home/danp/models/Qwen4-35B-A3B-NVFP4",
+  "dflash2": "/home/danp/models/dflash2/Qwen4-35B-A3B-Dflash2",
+  "draft_k": 5,
+  "max_seq_len": 131072,
+  "max_chunk": 512,
+  "max_slots": 4,
+  "fast_fp8": true,
+  "cuda_graph": true
+}

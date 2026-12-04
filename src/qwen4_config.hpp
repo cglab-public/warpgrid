@@ -78,6 +78,7 @@ struct Qwen4Config {
     // Compatibility fields for OpenAIServer<ModelT>
     int unpadded_vocab_size = 248320;
     int sliding_window_size = 2048;
+    int rel_extent = 0;
     float final_logit_softcapping = 0.0f;
 
     bool is_linear(int layer_idx) const {

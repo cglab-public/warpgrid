@@ -1,0 +1,11 @@
+{
+  "name": "qwen4_02_fast_fp8",
+  "description": "Opt-in lossy tier: NVFP4 dense/HC/shared/LM-head (2.67x lower decode BW) + CUDA Graph c=1 decode",
+  "model": "/home/danp/models/Qwen4-35B-A3B-NVFP4",
+  "max_seq_len": 32768,
+  "max_chunk": 512,
+  "max_slots": 4,
+  "fast_fp8": true,
+  "cuda_graph": true,
+  "spec": "none"
+}

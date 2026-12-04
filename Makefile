@@ -116,11 +116,11 @@ CUDA_LIB_DIR ?=
 CUDA_LIB_FLAGS := $(if $(CUDA_LIB_DIR),-L$(CUDA_LIB_DIR) -Xlinker -rpath -Xlinker $(CUDA_LIB_DIR),)
 LDFLAGS := $(CUDA_LIB_FLAGS) -lcublas -lcublasLt -lpthread -ldl
 
-SRCS := src/main.cpp src/model.cu src/kernels.cu src/quant_q3_q2.cu src/dspark.cu src/vision.cu src/qwen4_model.cu src/qwen4_kernels.cu
+SRCS := src/main.cpp src/model.cu src/kernels.cu src/quant_q3_q2.cu src/dspark.cu src/vision.cu src/qwen4_model.cu src/qwen4_kernels.cu src/qwen4_dflash2.cu
 
 all: $(TARGET)
 
-$(TARGET): $(SRCS) $(COMMON_HDRS) src/kernels.cuh src/quant_q3_q2.cuh src/cpu_moe.hpp src/tier_manager.hpp src/dspark.hpp src/vision.hpp src/qwen4_config.hpp src/qwen4_model.hpp src/qwen4_kernels.cuh
+$(TARGET): $(SRCS) $(COMMON_HDRS) src/kernels.cuh src/quant_q3_q2.cuh src/cpu_moe.hpp src/tier_manager.hpp src/dspark.hpp src/vision.hpp src/qwen4_config.hpp src/qwen4_model.hpp src/qwen4_kernels.cuh src/qwen4_dflash2.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
 tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/cpu_moe.hpp

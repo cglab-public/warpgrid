@@ -1,6 +1,8 @@
 #pragma once
 #include "qwen4_config.hpp"
+#include "qwen4_dflash2.hpp"
 #include "qwen4_kernels.cuh"
+#include "kernels.cuh"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include "vision_preprocess.hpp"
@@ -13,11 +15,20 @@
 
 namespace ink {
 
+struct Qwen4Nvfp4Weight {
+    uint8_t* fp4 = nullptr;
+    uint8_t* sc = nullptr;
+    int N = 0;
+    int K = 0;
+};
+
 struct Qwen4HCWeights {
     __nv_bfloat16* hc_norm = nullptr;               // [hc_count * D]
     __nv_bfloat16* input_mix_weight_down = nullptr; // [hc_lowrank, hc_count * D]
     __nv_bfloat16* input_mix_weight_up = nullptr;   // [hc_count * D, hc_lowrank]
     __nv_bfloat16* block_inject_weight = nullptr;   // [hc_count, hc_count * D] (null for final mixer)
+    Qwen4Nvfp4Weight down_fp4;
+    Qwen4Nvfp4Weight up_fp4;
 };
 
 struct Qwen4PLEWeights {
@@ -29,6 +40,8 @@ struct Qwen4PLEWeights {
     __nv_bfloat16* norm_conv = nullptr;  // [8192]
     __nv_bfloat16* norm_key = nullptr;   // [8192]
     __nv_bfloat16* norm_query = nullptr; // [8192]
+    Qwen4Nvfp4Weight key_proj_fp4;
+    Qwen4Nvfp4Weight value_proj_fp4;
 
     int64_t* d_layer_multipliers = nullptr; // [3]
     int64_t* d_head_vocab_sizes = nullptr;  // [16]
@@ -58,6 +71,9 @@ struct Qwen4LayerWeights {
     __nv_bfloat16* lin_in_proj_b = nullptr;  // [32, 2048]
     __nv_bfloat16* lin_norm_w = nullptr;     // [128]
     __nv_bfloat16* lin_out_proj = nullptr;   // [2048, 4096]
+    Qwen4Nvfp4Weight lin_qkv_fp4;
+    Qwen4Nvfp4Weight lin_z_fp4;
+    Qwen4Nvfp4Weight lin_out_fp4;
 
     // Full attention + QSA indexer
     __nv_bfloat16* attn_q_proj = nullptr;    // [8192, 2048]
@@ -69,6 +85,11 @@ struct Qwen4LayerWeights {
     __nv_bfloat16* idx_qk_proj = nullptr;    // [640, 2048]
     __nv_bfloat16* idx_q_norm = nullptr;     // [128]
     __nv_bfloat16* idx_k_norm = nullptr;     // [128]
+    Qwen4Nvfp4Weight attn_q_fp4;
+    Qwen4Nvfp4Weight attn_k_fp4;
+    Qwen4Nvfp4Weight attn_v_fp4;
+    Qwen4Nvfp4Weight attn_o_fp4;
+    Qwen4Nvfp4Weight idx_qk_fp4;
 
     // MoE router + shared expert
     __nv_bfloat16* moe_gate = nullptr;        // [256, 2048]
@@ -76,6 +97,9 @@ struct Qwen4LayerWeights {
     __nv_bfloat16* shared_up_proj = nullptr;  // [512, 2048]
     __nv_bfloat16* shared_down_proj = nullptr;// [2048, 512]
     __nv_bfloat16* shared_expert_gate = nullptr;// [1, 2048]
+    Qwen4Nvfp4Weight shared_gate_fp4;
+    Qwen4Nvfp4Weight shared_up_fp4;
+    Qwen4Nvfp4Weight shared_down_fp4;
 
     // MoE NVFP4 routed experts (packed [E, ...])
     uint8_t* w_gate = nullptr;    // [256, 512, 1024]
@@ -128,14 +152,19 @@ public:
     // Weights
     __nv_bfloat16* embed_w = nullptr;   // [vocab, D]
     __nv_bfloat16* lm_head_w = nullptr; // [vocab, D]
+    Qwen4Nvfp4Weight lm_head_fp4;
     Qwen4HCWeights final_hc;
     std::vector<Qwen4LayerWeights> layers;
 
-    // Per-slot state
+    // Per-slot state & CUDA decode/verify graphs
     std::vector<Qwen4SlotState> slots;
+    std::vector<cudaGraphExec_t> decode_graphs;
+    std::vector<bool> decode_graph_ready;
+    std::vector<std::vector<cudaGraphExec_t>> verify_graphs; // [slot][L=0..8]
 
     // Scratch buffers (sized for max_batch_tokens)
     int32_t* d_tokens = nullptr;
+    int32_t* d_pos = nullptr;
     int32_t* d_argmax = nullptr;
     __nv_bfloat16* d_embed = nullptr;      // [max_T, D]
     __nv_bfloat16* d_hyper = nullptr;      // [max_T, 4*D]
@@ -178,14 +207,36 @@ public:
     __nv_bfloat16* d_router_logits = nullptr; // [max_T, 256]
     int32_t*       d_topk_ids = nullptr;      // [max_T, 8]
     float*         d_topk_weights = nullptr;  // [max_T, 8]
+    int32_t*       d_moe_exp_counts = nullptr;// [256]
+    int32_t*       d_moe_exp_offsets = nullptr;// [257]
+    int32_t*       d_moe_exp_cursors = nullptr;// [256]
+    int32_t*       d_moe_sorted_tk = nullptr; // [max_T * 8]
+    int32_t*       d_moe_tk_to_sorted = nullptr;// [max_T * 8]
+    __nv_bfloat16* d_moe_x_sorted = nullptr;  // [max_T * 8, D]
+    __nv_bfloat16* d_moe_down_sorted = nullptr;// [max_T * 8, D]
+    int32_t*       d_verify_argmax = nullptr; // [8]
     __nv_bfloat16* d_moe_act = nullptr;       // [max_T * 8, 512]
     __nv_bfloat16* d_shared_gate = nullptr;   // [max_T, 512]
     __nv_bfloat16* d_shared_up = nullptr;     // [max_T, 512]
     __nv_bfloat16* d_shared_out = nullptr;    // [max_T, D]
     __nv_bfloat16* d_shared_glogit = nullptr; // [max_T, 1]
 
-    // LM head logits [vocab_size]
+    // LM head logits [8 * vocab_size] (supports L<=8 verify) + FP32 staging for sampled verify
     __nv_bfloat16* d_logits = nullptr;
+    float*         d_logits_f32 = nullptr;
+    std::vector<float> h_verify_logits_f32;
+
+    // DFlash2 drafter + 5 aux tap buffers [5, max_T, D] + speculative rollback snapshots (L<=8)
+    Qwen4DFlash2 df2;
+    __nv_bfloat16* d_aux_taps = nullptr;
+    std::vector<__nv_bfloat16*> verify_ssm_snaps;      // [30] each [7, 32, 128, 128] BF16
+    std::vector<__nv_bfloat16*> verify_conv_snaps;     // [30] each [8, 3, 8192] BF16
+    std::vector<__nv_bfloat16*> verify_qsa_tail_snaps; // [10] each [7, 4, 128] BF16
+    __nv_bfloat16* verify_ple_conv_snaps = nullptr;    // [8, 9, 8192]
+    int64_t h_ple_hist_pre[2] = {0, 0};
+    int32_t h_verify_tokens[8] = {};
+    int last_verify_L = 0;
+    int tap_mode = 1; // 1=d_mixed entering layer l+1 (exact RadixArk DFlash2 tap!)
 
     // Owned GPU allocations freed in destructor
     std::vector<void*> owned_allocs;
@@ -208,7 +259,7 @@ public:
     bool has_vision() const { return false; }
     bool ssd_cache_enabled() const { return false; }
     bool supports_ragged_prefill() const { return false; }
-    int  max_dspark_slots() const { return 0; }
+    int  max_dspark_slots() const { return df2.loaded ? 1 : 0; }
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
     template <typename... Args> void set_slot_block_table(Args&&...) {}
@@ -217,25 +268,45 @@ public:
     template <typename... Args> void restore_boundary_snapshot(Args&&...) {}
     template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
     template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
-    template <typename... Args> void commit_dspark_context(Args&&...) {}
+    void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
     template <typename... Args> void commit_dspark_context_batch(Args&&...) {}
-    template <typename... Args> void draft_tokens(Args&&...) {}
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
+                      const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
     template <typename... Args> void draft_tokens_batch(Args&&...) {}
-    template <typename... Args> void forward_verify_greedy(Args&&...) {}
+    void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id = 0);
     template <typename... Args> void forward_batch_verify_greedy(Args&&...) {}
-    template <typename... Args> SpecVerifyResult forward_verify_sampled(Args&&...) { return {}; }
+    SpecVerifyResult forward_verify_sampled(
+        const int32_t* h_tokens, int L, int start_pos,
+        float temp, float top_p, std::mt19937& rng,
+        const ThinkingBudgetTracker* think_tracker = nullptr,
+        int top_k = 0,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
+        float min_p = 0.0f,
+        const DryRepetitionTracker* dry_tracker = nullptr,
+        int slot_id = 0);
     template <typename... Args> void forward_batch_verify_sampled(Args&&...) {}
-    template <typename... Args> void rollback_conv_states(Args&&...) {}
+    void rollback_conv_states(int accepted_len, int slot_id = 0);
     template <typename... Args> void rollback_conv_states_batch(Args&&...) {}
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
-    void reset_profile() {}
-    void print_profile() {}
+    void reset_profile();
+    void print_profile();
     void shutdown_tp_workers() {}
+
+    struct StageProfile {
+        double hc_ms = 0, ple_ms = 0, lin_proj_ms = 0, deltanet_ms = 0;
+        double full_proj_ms = 0, full_attn_ms = 0, moe_ms = 0, shared_ms = 0, head_ms = 0;
+        int steps = 0;
+    } prof;
 
 private:
     void* gpu_alloc(size_t bytes);
+    Qwen4Nvfp4Weight quantize_nvfp4(const __nv_bfloat16* w_bf16, int N, int K);
     void gemm_bf16(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C);
-    void forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id);
+    void linear_proj(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
+                     const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C);
+    void forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool save_verify_snaps = false);
+    void forward_decode_step_gpu(int slot_id);
+    void forward_verify_step_gpu(int slot_id, int L);
 };
 
 } // namespace ink
