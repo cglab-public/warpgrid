@@ -1,11 +1,11 @@
 #include "../src/bf16x.hpp"
 #include "../src/cpu_moe.hpp"
-#include "../src/dspark.hpp"
-#include "../src/kernels.cuh"
-#include "../src/quant_q3_q2.cuh"
+#include "models/inkling/cuda/dspark.hpp"
+#include "models/inkling/cuda/kernels.cuh"
+#include "models/inkling/cuda/quant_q3_q2.cuh"
 #include "../src/tier_manager.hpp"
 #include "../src/tp_comm.hpp"
-#include "../src/vision.hpp"
+#include "models/inkling/cuda/vision.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>

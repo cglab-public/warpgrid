@@ -2,7 +2,7 @@
 #include "auth.hpp"
 #include "dashboard_html.hpp"
 #include "json.hpp"
-#include "model.hpp"
+#include "models/inkling/cuda/model.hpp"
 #include "prefix_cache.hpp"
 #include "sampling.hpp"
 #include "telemetry.hpp"

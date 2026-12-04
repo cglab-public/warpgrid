@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Qwen4-35B-A3B (Q3_G32_SYM_FP8, 3.25 bpw) on 16 GB Apple Silicon Macs (M4 Mac mini / M3-M5 MacBooks).
+#
+# Recommended 16 GB recipe: cos=0.986 vs NVFP4, 5/5 XML tool-call gate PASS (zero dropped tool calls),
+# 7,113/10,240 experts (69.5%) held in wired Metal LRU pool (8.47 GiB), 2.90 s cold load, zero swap thrashing.
+#
+# Build:
+#   make -j
+#
+# Prepare weights (download pre-quantized checkpoint OR quantize locally):
+#   hf download cglab-org/Qwen4-35B-A3B-Q3-warpgrid --local-dir ./Qwen4-35B-A3B-Q3
+#   # OR locally from NVFP4:
+#   uv run --with numpy python3 scripts/qwen4/quantize_q3.py --src ./Qwen4-35B-A3B-NVFP4 --dst ./Qwen4-35B-A3B-Q3
+#
+# Usage:
+#   MODEL_DIR=./Qwen4-35B-A3B-Q3 ./recipes/qwen4/macmini-16gb-q3.sh
+set -euo pipefail
+
+WARPGRID_BIN="${WARPGRID_BIN:-./warpgrid}"
+MODEL_DIR="${MODEL_DIR:-./Qwen4-35B-A3B-Q3}"
+PORT="${PORT:-8888}"
+MAX_SLOTS="${MAX_SLOTS:-1}"
+MAX_SEQ_LEN="${MAX_SEQ_LEN:-16384}"
+
+exec "${WARPGRID_BIN}" \
+    --model "${MODEL_DIR}" \
+    --served-model-name "${SERVED_MODEL_NAME:-Qwen4-35B-A3B}" \
+    --max-slots "${MAX_SLOTS}" \
+    --max-seq-len "${MAX_SEQ_LEN}" \
+    --port "${PORT}" \
+    "$@"

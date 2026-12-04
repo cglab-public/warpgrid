@@ -26,6 +26,20 @@ Modern LLM serving frameworks like vLLM are extraordinary pieces of software —
 
 ---
 
+## Reference Benchmarks — `Qwen4-35B-A3B` Across 5 Platforms (`v0.7.0`)
+
+Measured end-to-end on **`warpgrid v0.7.0`** serving `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2` (and `Q3_G32_SYM_FP8` on 16 GB Apple Silicon) across all 5 supported platforms from a single C++20 codebase — **lossless by default**, DRY OFF (`0.0`) by default, with opt-in `--fast-fp8` / `--draft-nvfp4`:
+
+| Platform | Backend / Build | Decode | Prefill / TTFT | Highlights & Recipe |
+|---|---|---:|---:|---|
+| **NVIDIA RTX PRO 6000 Blackwell (96 GB)** | CUDA `sm_120a` | **214.5 tok/s** `c=1` (`176.9` prose @ `T=0.7`)<br>**318–325 tok/s** `c=4` | **~7,700 tok/s** prefill | GPU-side sampled verify (zero PCIe logit stall), CUDA-Graph batched verify (`B=2..8`), stochastic DFlash 2 · [`recipes/qwen4/rtx-pro-6000.sh`](recipes/qwen4/rtx-pro-6000.sh) |
+| **AMD Instinct MI350X (288 GB)** | ROCm / HIP `gfx950` | **152.7 tok/s** lossless BF16 (`149.7` DFlash 2 `k=5`) | **1,404.3 tok/s** (4K) | CDNA 4 MFMA16 grouped MoE, GQA-8 sparse attn, HIP-Graph DFlash 2 (`1.70×` decode, `1.63×` prefill) · [`recipes/qwen4/mi350x-rocm.sh`](recipes/qwen4/mi350x-rocm.sh) |
+| **2× NVIDIA DGX Spark (`TP=2`, 256 GB)** | CUDA `sm_121a` | **100.2 tok/s** @ 19K warm (`262K` ctx) | **3,383 tok/s** (19K cold, `5.86 s`) | Multi-node Direct RoCE RDMA `TP=2`, batch-adaptive DFlash 2, opt-in `--draft-nvfp4` · [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) |
+| **Apple M5 Max (128 GB)** | Apple Metal 4 | **104.8 tok/s** (`DFlash 2 k=5`, `--fast-fp8`)<br>**86.3 tok/s** @ 16K · **74.7 tok/s** lossless | **1,832.5 tok/s** (16K cold)<br>**102.6 ms** 16K warm TTFT | Metal 4 MPP64 grouped MoE, Split-K FlashDecoding (`3.29×` @ 16K), budgeted RadixPrefixCache (`~350×` warm TTFT) · [`recipes/qwen4/m5max-128gb.sh`](recipes/qwen4/m5max-128gb.sh) |
+| **Apple M4 Mac mini (16 GB)** | Apple Metal (`Q3_G32`) | **13.6–14 tok/s** (`Q3_G32`, **5/5 tool-call PASS**)<br>**30.3 tok/s** (`Q2_G32` 100% RAM) | **2.90 s** cold load (`16K` ctx) | `Q3_G32_SYM_FP8` (`3.25 bpw`, `cos=0.986`, `69.5%` experts in `8.47 GiB` wired LRU, zero swap) · [`recipes/qwen4/macmini-16gb-q3.sh`](recipes/qwen4/macmini-16gb-q3.sh) |
+
+---
+
 ## Reference Benchmarks (NVIDIA DGX Spark — GB10, `sm_121a`)
 
 Measured end-to-end on **`warpgrid v0.5.1`** (`pread`-staged GPU loader) serving official `thinkingmachines/Inkling-2-Mini` (`ed40e7da`) + `incoai/Inkling-2-Mini-DFlash2` (`4f9088ea`) with **GPU-native DRY ON by default**, **24–48 concurrent slots × 262,144 max context**, and **30/30 Quality Guard PASS** on a standard multi-workload HTTP/SSE benchmark harness (`cmpbench.sh`):
@@ -124,7 +138,7 @@ Measured end-to-end on **`warpgrid`** (`make ROCM=1` / auto-detected via `hipcc`
 - **Exact Sampled Block Verification & 48-Slot Batched DFlash 2 (`CUDA` & `Metal 4`):** Sun et al. (ICLR 2025) Algorithm 1 on GPU with keyed-noise coupling, 65K hot-vocab MXFP8/NVFP4 batch DFlash 2 LM head, GQA-4 shared-KV TC draft attention, dynamic paged KV pool budgeting (`--kv-budget-gb`, 48 slots in 121 GiB), and opt-in `--fast-fp8` (`--head-nvfp4 --dense-nvfp4 --moe-nvfp4 --draft-nvfp4`).
 - **GPU-Native Lazy DRY Loop Prevention & `min_p` Sampling (`<5 µs`):** Canonical `O(N)` reverse Z-algorithm DRY sampler with 7 code-safe sequence breakers (`\n`, `:`, `"`, `*`, `{`, `}`, `;`), exponent overflow clamp, zero-cost lazy gate (**0.0% overhead** on normal turns), and `<5 µs` sparse GPU logit application across CUDA & Metal, plus `min_p` and OpenAI `context_length_exceeded` 400 error JSON.
 - **Apple Silicon Metal 4 MPP, Batched Verify Attention & Opt-In `--kv-int4` (`src/metal/`, `v0.5.2`):** 3-pass 32-TG parallel MoE token grouping, fused Q-prep + transpose, `128×64` Metal 4 MPP prefill tiling, batched `grid.z=n_seq` Metal 4 `matmul2d` (`32×32×128`) verify attention (`1.93×` @ 10.3K, `2.13×` @ 41.2K, `1.71×` `c=4`), Metal 4 `matmul2d` (`32×64×64`) FP8 dense GEMM, opt-in `--kv-int4` (inspired by [*SealKV: Accurate Low-Bit KV Compression for Faster LLM Inference*](https://arxiv.org/abs/2612.02036), Yang et al., 2026 — 16-token BMS paged global KV, `1.88×` smaller, with Metal 4 `matmul2d` + Metal 3.1 `simdgroup_matrix` FlashAttention prefill & native `--ssd-cache` persistence), and runtime Metal 3.1 fallback.
-- **Compact `Q3_G64` / `Q2_G64` Native MoE Quantizer (`scripts/quantize_q2.py`):** Activation-`imatrix` Lloyd-Max bit-split 3-bit/2-bit MoE weights delivering **90.0% HumanEval Pass@1 (50/164 subset)** and **25.45 tok/s** coding on a **16 GB Apple M4 Mac mini**.
+- **Compact `Q3_G64` / `Q2_G64` Native MoE Quantizer (`scripts/inkling/quantize_q2.py`):** Activation-`imatrix` Lloyd-Max bit-split 3-bit/2-bit MoE weights delivering **90.0% HumanEval Pass@1 (50/164 subset)** and **25.45 tok/s** coding on a **16 GB Apple M4 Mac mini**.
 - **Paged Radix Prefix Cache & Native Multimodal Vision:** Block-size 64 paged FP8 global KV with tail-backoff checkpoints (`99.85%` 32K cached hit, `0.335s` TTFT), 63-bit image-hashed prefix caching, and zero-dependency 23-layer ViT (`Inkling2VisionModel`, CUDA `TP=1/TP=2` & Metal).
 
 ---
@@ -204,7 +218,7 @@ hf download incoai/Inkling-2-Mini-DFlash2 --local-dir ./Inkling-2-Mini-DFlash2
 # (Tip: on 16 GB Macs, `sudo sysctl -w iogpu.wired_limit_mb=14336` gives 14 GiB GPU working set — 128K ctx fits in 1.56 GiB KV with ~585 ms 15K NVMe prefix rehydration!)
 
 # Or quantize your own Q3/Q2 checkpoint from official weights:
-uv run --with numpy python3 scripts/quantize_q2.py \
+uv run --with numpy python3 scripts/inkling/quantize_q2.py \
   --src ./Inkling-2-Mini \
   --dst ./Inkling-2-Mini-Q3 \
   --keep-nvfp4-layers "" \

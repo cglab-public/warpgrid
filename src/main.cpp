@@ -1,10 +1,10 @@
-#include "model.hpp"
+#include "models/inkling/cuda/model.hpp"
 #if defined(WARPGRID_METAL)
-#include "metal/qwen4_model_metal.hpp"
+#include "models/qwen4/metal/model.hpp"
 #elif defined(WARPGRID_ROCM)
-#include "rocm/qwen4_model_rocm.hpp"
+#include "models/qwen4/rocm/model.hpp"
 #else
-#include "qwen4_model.hpp"
+#include "models/qwen4/cuda/model.hpp"
 #endif
 #include "server.hpp"
 #include "tokenizer.hpp"

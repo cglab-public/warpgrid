@@ -10,11 +10,11 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
 
 | Platform | Backend / Build | `Qwen4-35B-A3B` | `Inkling-2-Mini` |
 |---|---|---|---|
-| **2× NVIDIA DGX Spark (`TP=2`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4-dgx-spark-tp2.sh`](recipes/qwen4-dgx-spark-tp2.sh) | [`recipes/inkling-dgx-spark-tp2.sh`](recipes/inkling-dgx-spark-tp2.sh) |
-| **NVIDIA RTX PRO 6000 Blackwell** | CUDA `sm_120a` (`make -j ARCH=sm_120a`) | [`recipes/qwen4-rtx-pro-6000.sh`](recipes/qwen4-rtx-pro-6000.sh) | [`recipes/inkling-rtx-pro-6000.sh`](recipes/inkling-rtx-pro-6000.sh) |
-| **AMD Instinct MI350X** | ROCm/HIP (`make -j ROCM=1 ROCM_ARCH=gfx950`) | [`recipes/qwen4-mi350x-rocm.sh`](recipes/qwen4-mi350x-rocm.sh) | [`recipes/inkling-mi350x-rocm.sh`](recipes/inkling-mi350x-rocm.sh) |
-| **Apple M5 Max 128 GB** | Metal 4 (`make -j`) | [`recipes/qwen4-m5max-128gb.sh`](recipes/qwen4-m5max-128gb.sh) | [`recipes/inkling-m5max-128gb.sh`](recipes/inkling-m5max-128gb.sh) |
-| **Apple M4 Mac mini 16 GB** | Metal (`make -j`) | [`recipes/qwen4-macmini-16gb-native.sh`](recipes/qwen4-macmini-16gb-native.sh) (native NVFP4)<br>[`recipes/qwen4-macmini-16gb-q2.sh`](recipes/qwen4-macmini-16gb-q2.sh) (100% RAM Q2) | [`recipes/inkling-macmini-16gb-q3.sh`](recipes/inkling-macmini-16gb-q3.sh) (`Q3` + `--kv-int4`) |
+| **2× NVIDIA DGX Spark (`TP=2`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) | [`recipes/inkling/dgx-spark-tp2.sh`](recipes/inkling/dgx-spark-tp2.sh) |
+| **NVIDIA RTX PRO 6000 Blackwell** | CUDA `sm_120a` (`make -j ARCH=sm_120a`) | [`recipes/qwen4/rtx-pro-6000.sh`](recipes/qwen4/rtx-pro-6000.sh) | [`recipes/inkling/rtx-pro-6000.sh`](recipes/inkling/rtx-pro-6000.sh) |
+| **AMD Instinct MI350X** | ROCm/HIP (`make -j ROCM=1 ROCM_ARCH=gfx950`) | [`recipes/qwen4/mi350x-rocm.sh`](recipes/qwen4/mi350x-rocm.sh) | [`recipes/inkling/mi350x-rocm.sh`](recipes/inkling/mi350x-rocm.sh) |
+| **Apple M5 Max 128 GB** | Metal 4 (`make -j`) | [`recipes/qwen4/m5max-128gb.sh`](recipes/qwen4/m5max-128gb.sh) | [`recipes/inkling/m5max-128gb.sh`](recipes/inkling/m5max-128gb.sh) |
+| **Apple M4 Mac mini 16 GB** | Metal (`make -j`) | [`recipes/qwen4/macmini-16gb-q3.sh`](recipes/qwen4/macmini-16gb-q3.sh) (**recommended `Q3_G32`**)<br>[`recipes/qwen4/macmini-16gb-native.sh`](recipes/qwen4/macmini-16gb-native.sh) (native NVFP4)<br>[`recipes/qwen4/macmini-16gb-q2.sh`](recipes/qwen4/macmini-16gb-q2.sh) (100% RAM Q2) | [`recipes/inkling/macmini-16gb-q3.sh`](recipes/inkling/macmini-16gb-q3.sh) (`Q3` + `--kv-int4`) |
 
 ---
 
@@ -40,6 +40,9 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
 hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./Qwen4-35B-A3B-NVFP4
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./Qwen4-35B-A3B-Dflash2
 
+# Qwen4-35B-A3B Q3 (recommended for 16 GB Apple Silicon Macs)
+hf download cglab-org/Qwen4-35B-A3B-Q3-warpgrid --local-dir ./Qwen4-35B-A3B-Q3
+
 # Inkling-2-Mini + DFlash2 drafter
 hf download thinkingmachines/Inkling-2-Mini --local-dir ./Inkling-2-Mini
 hf download incoai/Inkling-2-Mini-DFlash2 --local-dir ./Inkling-2-Mini-DFlash2
@@ -63,21 +66,21 @@ Set your RoCE interface and HCA names (`ip -br a`, `ibv_devinfo`). If `libnccl.s
 # Qwen4-35B-A3B (lossless default, DFlash2 k=7)
 # Worker (Rank 1):
 TP_RANK=1 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
-  ./recipes/qwen4-dgx-spark-tp2.sh
+  ./recipes/qwen4/dgx-spark-tp2.sh
 # Master (Rank 0, serves HTTP/SSE on :8888):
 TP_RANK=0 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
-  ./recipes/qwen4-dgx-spark-tp2.sh
+  ./recipes/qwen4/dgx-spark-tp2.sh
 
 # Opt-in speed tiers (pass the same MODE on both ranks):
 #   MODE=draft-nvfp4  -> NVFP4 DFlash2 drafter, lossless target
 #   MODE=fast-fp8     -> NVFP4 dense/head/drafter + FP8 KV
-MODE=draft-nvfp4 TP_RANK=0 TP_MASTER=192.168.100.59:29500 ./recipes/qwen4-dgx-spark-tp2.sh
+MODE=draft-nvfp4 TP_RANK=0 TP_MASTER=192.168.100.59:29500 ./recipes/qwen4/dgx-spark-tp2.sh
 ```
 
 ```bash
 # Inkling-2-Mini (lossless default, DFlash2 k=7; or MODE=fast-fp8)
-TP_RANK=1 TP_MASTER=192.168.100.59:29500 ./recipes/inkling-dgx-spark-tp2.sh
-TP_RANK=0 TP_MASTER=192.168.100.59:29500 ./recipes/inkling-dgx-spark-tp2.sh
+TP_RANK=1 TP_MASTER=192.168.100.59:29500 ./recipes/inkling/dgx-spark-tp2.sh
+TP_RANK=0 TP_MASTER=192.168.100.59:29500 ./recipes/inkling/dgx-spark-tp2.sh
 ```
 
 ---
@@ -90,12 +93,12 @@ Single-GPU 96 GiB GDDR7 workstation/cloud node for high-concurrency serving.
 make -j ARCH=sm_120a
 
 # Qwen4-35B-A3B (8 slots x 131K ctx; MODE=lossless | draft-nvfp4 | fast-fp8)
-./recipes/qwen4-rtx-pro-6000.sh
-MODE=fast-fp8 MAX_SLOTS=16 ./recipes/qwen4-rtx-pro-6000.sh
+./recipes/qwen4/rtx-pro-6000.sh
+MODE=fast-fp8 MAX_SLOTS=16 ./recipes/qwen4/rtx-pro-6000.sh
 
 # Inkling-2-Mini (16 slots x 139K ctx; MODE=lossless | fast-fp8)
-./recipes/inkling-rtx-pro-6000.sh
-MODE=fast-fp8 MAX_SLOTS=24 ./recipes/inkling-rtx-pro-6000.sh
+./recipes/inkling/rtx-pro-6000.sh
+MODE=fast-fp8 MAX_SLOTS=24 ./recipes/inkling/rtx-pro-6000.sh
 ```
 
 ---
@@ -109,13 +112,13 @@ make -j ROCM=1 ROCM_ARCH=gfx950
 # ROCm 6.4.4 compatibility note:
 # ROCm 6.4.4 lacks native gfx950 ISA codegen; compile for gfx942 and override at runtime:
 #   make -j ROCM=1 ROCM_ARCH=gfx942
-#   HSA_OVERRIDE_GFX_VERSION=9.4.2 ./recipes/qwen4-mi350x-rocm.sh
+#   HSA_OVERRIDE_GFX_VERSION=9.4.2 ./recipes/qwen4/mi350x-rocm.sh
 
 # Qwen4-35B-A3B (lossless default + HIP-Graph DFlash2 k=7; or MODE=fast-fp8)
-./recipes/qwen4-mi350x-rocm.sh
+./recipes/qwen4/mi350x-rocm.sh
 
 # Inkling-2-Mini (16 slots default, scales up to MAX_SLOTS=64; or MODE=fast-fp8)
-./recipes/inkling-mi350x-rocm.sh
+./recipes/inkling/mi350x-rocm.sh
 ```
 
 ---
@@ -126,12 +129,12 @@ make -j ROCM=1 ROCM_ARCH=gfx950
 make -j
 
 # Qwen4-35B-A3B (100% resident lossless default; or MODE=fast-fp8)
-./recipes/qwen4-m5max-128gb.sh
-MODE=fast-fp8 ./recipes/qwen4-m5max-128gb.sh
+./recipes/qwen4/m5max-128gb.sh
+MODE=fast-fp8 ./recipes/qwen4/m5max-128gb.sh
 
 # Inkling-2-Mini (100% resident lossless default, DFlash2 k=6; or MODE=kv-int4 for 4-bit global KV)
-./recipes/inkling-m5max-128gb.sh
-MODE=kv-int4 ./recipes/inkling-m5max-128gb.sh
+./recipes/inkling/m5max-128gb.sh
+MODE=kv-int4 ./recipes/inkling/m5max-128gb.sh
 ```
 
 ---
@@ -143,44 +146,52 @@ On 16 GB Macs, raising the Metal wired-memory limit before launching avoids unne
 sudo sysctl -w iogpu.wired_limit_mb=14336
 ```
 
-### Option A: `Qwen4-35B-A3B` — 100%-RAM-Resident `Q2_G32_SYM_FP8` (Recommended for 16 GB)
+### Option A (Recommended): `Qwen4-35B-A3B-Q3` (`Q3_G32_SYM_FP8`, 3.25 bpw)
 
-Quantize the native `RadixArk/Qwen4-35B-A3B-NVFP4` checkpoint offline using [`scripts/quantize_qwen4_q2.py`](scripts/quantize_qwen4_q2.py). All 40 MoE layers (10,240 routed experts) + NVFP4 dense weights fit in RAM (**`cold_moe=0`**, **`nvme_ple=1`**):
+Best balance of quality and footprint for 16 GB Apple Silicon Macs: `cos = 0.9850–0.9865` vs NVFP4, **5/5 PASS** on math, coding, and strict XML `<tool_call>` gates (zero dropped tool calls), **7,113 / 10,240 experts (`69.5%`)** held inside the `8.47 GiB` wired LRU pool, **`2.90 s`** cold load, and **`~13.6–14 tok/s`** decode with zero swap thrashing:
 
-- **`1.52 GiB`** NVFP4 dense weights (embeddings, LM head, attention, DeltaNet, shared experts)
-- **`8.44 GiB`** `Q2_G32_SYM_FP8` routed MoE experts
-- **`19.07 GiB`** FP8 PLE n-gram shards kept on NVMe (symlinked, streamed via `pread()`)
-- **`10.43 GiB`** total wired RAM footprint (`cold_moe=0`, `nvme_ple=1`, zero MoE disk reads)
+```bash
+# Download pre-quantized checkpoint OR quantize locally from NVFP4:
+hf download cglab-org/Qwen4-35B-A3B-Q3-warpgrid --local-dir ./Qwen4-35B-A3B-Q3
+# OR: uv run --with numpy python3 scripts/qwen4/quantize_q3.py --src ./Qwen4-35B-A3B-NVFP4 --dst ./Qwen4-35B-A3B-Q3
+
+# Serve at 16K context (zero swap thrashing)
+./recipes/qwen4/macmini-16gb-q3.sh
+```
+
+### Option B: `Qwen4-35B-A3B-Q2` (100% RAM-Resident, `30.3 tok/s`, chat/prose)
+
+Quantizes all 40 routed MoE layers to `Q2_G32_SYM_FP8` (`2.25 bpw`) + dense layers to NVFP4 (`10.43 GiB` total wired). Fastest option on 16 GB Macs (`30.3 tok/s`), though `Q3` above is strongly recommended for strict XML tool calling:
 
 ```bash
 # Step 1: One-time offline quantization (~2-4 min on Apple Silicon)
-uv run --with numpy python3 scripts/quantize_qwen4_q2.py \
+uv run --with numpy python3 scripts/qwen4/quantize_q2.py \
   --src ./Qwen4-35B-A3B-NVFP4 \
   --dst ./Qwen4-35B-A3B-Q2
 
 # Step 2: Serve 100% RAM-resident at 16K context
-./recipes/qwen4-macmini-16gb-q2.sh
+./recipes/qwen4/macmini-16gb-q2.sh
 
 # Or run quantize + serve in one command:
-QUANTIZE=1 SRC_MODEL_DIR=./Qwen4-35B-A3B-NVFP4 ./recipes/qwen4-macmini-16gb-q2.sh
+QUANTIZE=1 SRC_MODEL_DIR=./Qwen4-35B-A3B-NVFP4 ./recipes/qwen4/macmini-16gb-q2.sh
 ```
 
-> **256 GB Mac mini Disk-Saving Tip:** By default, `quantize_qwen4_q2.py` symlinks the 5 FP8 PLE shards from `--src`. If your SSD is tight, pass `--copy-ple` (or `COPY_PLE=1 QUANTIZE=1 ./recipes/qwen4-macmini-16gb-q2.sh`) and then delete the original `./Qwen4-35B-A3B-NVFP4` directory — keeping only the 5 FP8 PLE shards (`19.07 GiB`) + the `~10 GiB` Q2/dense shards cuts disk usage from `~44 GiB` down to `~29.5 GiB` (**saving ~13.5 GiB**).
+> **256 GB Mac mini Disk-Saving Tip:** By default, `scripts/qwen4/quantize_q2.py` symlinks the 5 FP8 PLE shards from `--src`. If your SSD is tight, pass `--copy-ple` (or `COPY_PLE=1 QUANTIZE=1 ./recipes/qwen4/macmini-16gb-q2.sh`) and then delete the original `./Qwen4-35B-A3B-NVFP4` directory — keeping only the 5 FP8 PLE shards (`19.07 GiB`) + the `~10 GiB` Q2/dense shards cuts disk usage from `~44 GiB` down to `~29.5 GiB` (**saving ~13.5 GiB**).
 
-### Option B: `Qwen4-35B-A3B` — Native NVFP4 (Auto `nvme_ple=1` + `cold_moe=1`)
+### Option C: `Qwen4-35B-A3B` — Native NVFP4 (Auto `nvme_ple=1` + `cold_moe=1`)
 
 Runs the unmodified `RadixArk/Qwen4-35B-A3B-NVFP4` checkpoint at 16K context with automatic NVMe PLE + Cold-MoE tiering inside the 66% RAM wired budget:
 
 ```bash
-./recipes/qwen4-macmini-16gb-native.sh
+./recipes/qwen4/macmini-16gb-native.sh
 ```
 
-### Option C: `Inkling-2-Mini-Q3` — 131K Context (`--kv-int4` + `--ssd-cache`)
+### Option D: `Inkling-2-Mini-Q3` — 131K Context (`--kv-int4` + `--ssd-cache`)
 
 Fits 131,072 context in `1.56 GiB` KV with persistent NVMe prefix rehydration (`~585–850 ms` for 15K prompt):
 
 ```bash
-./recipes/inkling-macmini-16gb-q3.sh
+./recipes/inkling/macmini-16gb-q3.sh
 ```
 
 ---

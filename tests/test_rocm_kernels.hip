@@ -1,5 +1,5 @@
-#include "../src/rocm/kernels_rocm.hpp"
-#include "../src/rocm/qwen4_kernels_rocm.hpp"
+#include "models/inkling/rocm/kernels.hpp"
+#include "models/qwen4/rocm/kernels.hpp"
 #include "../src/sampling.hpp"
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>

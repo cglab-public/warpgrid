@@ -1,7 +1,7 @@
 #pragma once
 #include "cpu_moe.hpp"
-#include "kernels.cuh"
-#include "quant_q3_q2.cuh"
+#include "models/inkling/cuda/kernels.cuh"
+#include "models/inkling/cuda/quant_q3_q2.cuh"
 #include "safetensors.hpp"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>

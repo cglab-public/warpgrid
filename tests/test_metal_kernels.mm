@@ -1,9 +1,9 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #ifdef WARPGRID_METAL_PRECOMPILED
-#include "../src/metal/kernels_metallib_embed.hpp"
+#include "metal/kernels_metallib_embed.hpp"
 #else
-#include "../src/metal/kernels_source_embed.hpp"
+#include "metal/kernels_source_embed.hpp"
 #endif
 #include <algorithm>
 #include <cmath>
@@ -16,7 +16,7 @@
 #include <vector>
 #include "../src/safetensors.hpp"
 #include "../src/sampling.hpp"
-#include "../src/metal/metal_smallbox.hpp"
+#include "metal/metal_smallbox.hpp"
 
 static int g_passed = 0;
 static int g_failed = 0;

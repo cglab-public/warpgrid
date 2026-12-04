@@ -1,10 +1,10 @@
 UNAME_S := $(shell uname -s)
 TARGET := warpgrid
-COMMON_HDRS := src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp
+COMMON_HDRS := src/auth.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++
-CXXFLAGS := -O3 -std=c++20 -Wall -Wno-unused-function -DWARPGRID_METAL
+CXXFLAGS := -O3 -std=c++20 -Isrc -Wall -Wno-unused-function -DWARPGRID_METAL
 OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
 LDFLAGS := -framework Metal -framework MetalPerformanceShaders -framework Foundation -lpthread
 
@@ -19,37 +19,37 @@ CXXFLAGS += -DWARPGRID_METAL_PRECOMPILED
 OBJCXXFLAGS += -DWARPGRID_METAL_PRECOMPILED
 METAL_EMBED_HDR := src/metal/kernels_metallib_embed.hpp
 
-src/metal/kernels.air: src/metal/kernels.metal
-	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/metal/kernels.metal -o src/metal/kernels.air
+src/metal/inkling_kernels.air: src/models/inkling/metal/kernels.metal
+	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/models/inkling/metal/kernels.metal -o src/metal/inkling_kernels.air
 
-src/metal/qwen4_kernels.air: src/metal/qwen4_kernels.metal
-	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/metal/qwen4_kernels.metal -o src/metal/qwen4_kernels.air
+src/metal/qwen4_kernels.air: src/models/qwen4/metal/kernels.metal
+	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/models/qwen4/metal/kernels.metal -o src/metal/qwen4_kernels.air
 
-src/metal/kernels.metallib: src/metal/kernels.air src/metal/qwen4_kernels.air
-	xcrun -sdk macosx metallib src/metal/kernels.air src/metal/qwen4_kernels.air -o src/metal/kernels.metallib
+src/metal/kernels.metallib: src/metal/inkling_kernels.air src/metal/qwen4_kernels.air
+	xcrun -sdk macosx metallib src/metal/inkling_kernels.air src/metal/qwen4_kernels.air -o src/metal/kernels.metallib
 
 src/metal/kernels_metallib_embed.hpp: src/metal/kernels.metallib
 	xxd -i src/metal/kernels.metallib | sed -e 's/unsigned char .*=/static const unsigned char kMetalLibBytes[] =/' -e 's/unsigned int .*=/static const unsigned int kMetalLibLen =/' > src/metal/kernels_metallib_embed.hpp
 else
 METAL_EMBED_HDR := src/metal/kernels_source_embed.hpp
 
-src/metal/kernels_source_embed.hpp: src/metal/kernels.metal src/metal/qwen4_kernels.metal
-	cat src/metal/kernels.metal src/metal/qwen4_kernels.metal | xxd -i | sed -e '1s/^/static const unsigned char kMetalSourceBytes[] = {\n/' -e '$$s/$$/\n};\nstatic const unsigned int kMetalSourceLen = sizeof(kMetalSourceBytes);/' > src/metal/kernels_source_embed.hpp
+src/metal/kernels_source_embed.hpp: src/models/inkling/metal/kernels.metal src/models/qwen4/metal/kernels.metal
+	cat src/models/inkling/metal/kernels.metal src/models/qwen4/metal/kernels.metal | xxd -i | sed -e '1s/^/static const unsigned char kMetalSourceBytes[] = {\n/' -e '$$s/$$/\n};\nstatic const unsigned int kMetalSourceLen = sizeof(kMetalSourceBytes);/' > src/metal/kernels_source_embed.hpp
 endif
 
-src/main.o: src/main.cpp $(COMMON_HDRS) src/metal/model_metal.hpp src/metal/qwen4_model_metal.hpp src/qwen4_config.hpp
+src/main.o: src/main.cpp $(COMMON_HDRS) src/models/inkling/metal/model.hpp src/models/qwen4/metal/model.hpp
 	$(CXX) $(CXXFLAGS) -c src/main.cpp -o src/main.o
 
-src/metal/model_metal.o: src/metal/model_metal.mm src/metal/model_metal.hpp src/metal/metal_smallbox.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
-	$(CXX) $(OBJCXXFLAGS) -c src/metal/model_metal.mm -o src/metal/model_metal.o
+src/models/inkling/metal/model.o: src/models/inkling/metal/model.mm src/models/inkling/metal/model.hpp src/metal/metal_smallbox.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
+	$(CXX) $(OBJCXXFLAGS) -c src/models/inkling/metal/model.mm -o src/models/inkling/metal/model.o
 
-src/metal/qwen4_model_metal.o: src/metal/qwen4_model_metal.mm src/metal/qwen4_model_metal.hpp src/metal/metal_smallbox.hpp src/qwen4_config.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
-	$(CXX) $(OBJCXXFLAGS) -c src/metal/qwen4_model_metal.mm -o src/metal/qwen4_model_metal.o
+src/models/qwen4/metal/model.o: src/models/qwen4/metal/model.mm src/models/qwen4/metal/model.hpp src/metal/metal_smallbox.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
+	$(CXX) $(OBJCXXFLAGS) -c src/models/qwen4/metal/model.mm -o src/models/qwen4/metal/model.o
 
-$(TARGET): src/main.o src/metal/model_metal.o src/metal/qwen4_model_metal.o
-	$(CXX) src/main.o src/metal/model_metal.o src/metal/qwen4_model_metal.o -o $(TARGET) $(LDFLAGS)
+$(TARGET): src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o
+	$(CXX) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/unicode_tables.hpp src/tp_comm.hpp
+tests/test_host: tests/test_host.cpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
 tests/test_metal_kernels: tests/test_metal_kernels.mm src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
@@ -60,7 +60,7 @@ test: tests/test_host tests/test_metal_kernels
 	./tests/test_metal_kernels
 
 clean:
-	rm -f $(TARGET) src/main.o src/metal/model_metal.o src/metal/qwen4_model_metal.o src/metal/kernels.air src/metal/qwen4_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_metal_kernels
+	rm -f $(TARGET) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_metal_kernels
 
 else
 HAS_NVCC := $(shell command -v nvcc >/dev/null 2>&1 || test -x /usr/local/cuda/bin/nvcc && echo 1 || echo 0)
@@ -73,41 +73,41 @@ ROCM_ARCH ?= $(shell rocminfo 2>/dev/null | awk '/Name:[[:space:]]+gfx/{print $$
 ifeq ($(ROCM_ARCH),)
 ROCM_ARCH := gfx950
 endif
-CXXFLAGS := -O3 -std=c++20 -DWARPGRID_ROCM -DHIPBLAS_V2 -Wall -Wno-unused-function -pthread
+CXXFLAGS := -O3 -std=c++20 -Isrc -DWARPGRID_ROCM -DHIPBLAS_V2 -Wall -Wno-unused-function -pthread
 HIPFLAGS := $(CXXFLAGS) --offload-arch=$(ROCM_ARCH)
 LDFLAGS := -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl
 
-ROCM_HDRS := src/qwen4_config.hpp src/rocm/model_rocm.hpp src/rocm/kernels_rocm.hpp src/rocm/dspark_rocm.hpp src/rocm/qwen4_model_rocm.hpp src/rocm/qwen4_kernels_rocm.hpp
-ROCM_OBJS := src/main_rocm.o src/rocm/model_rocm.o src/rocm/kernels_rocm.o src/rocm/dspark_rocm.o src/rocm/qwen4_model_rocm.o src/rocm/qwen4_kernels_rocm.o
+ROCM_HDRS := src/models/inkling/rocm/model.hpp src/models/inkling/rocm/kernels.hpp src/models/inkling/rocm/dspark.hpp src/models/qwen4/rocm/model.hpp src/models/qwen4/rocm/kernels.hpp
+ROCM_OBJS := src/main_rocm.o src/models/inkling/rocm/model.o src/models/inkling/rocm/kernels.o src/models/inkling/rocm/dspark.o src/models/qwen4/rocm/model.o src/models/qwen4/rocm/kernels.o
 
 all: $(TARGET)
 
 src/main_rocm.o: src/main.cpp $(COMMON_HDRS) $(ROCM_HDRS)
 	$(HIPCC) $(CXXFLAGS) -c src/main.cpp -o src/main_rocm.o
 
-src/rocm/model_rocm.o: src/rocm/model_rocm.hip $(COMMON_HDRS) $(ROCM_HDRS)
-	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/model_rocm.hip -o src/rocm/model_rocm.o
+src/models/inkling/rocm/model.o: src/models/inkling/rocm/model.hip $(COMMON_HDRS) $(ROCM_HDRS)
+	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/inkling/rocm/model.hip -o src/models/inkling/rocm/model.o
 
-src/rocm/kernels_rocm.o: src/rocm/kernels_rocm.hip src/rocm/kernels_rocm.hpp src/sampling.hpp
-	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/kernels_rocm.hip -o src/rocm/kernels_rocm.o
+src/models/inkling/rocm/kernels.o: src/models/inkling/rocm/kernels.hip src/models/inkling/rocm/kernels.hpp src/sampling.hpp
+	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/inkling/rocm/kernels.hip -o src/models/inkling/rocm/kernels.o
 
-src/rocm/dspark_rocm.o: src/rocm/dspark_rocm.hip $(COMMON_HDRS) $(ROCM_HDRS)
-	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/dspark_rocm.hip -o src/rocm/dspark_rocm.o
+src/models/inkling/rocm/dspark.o: src/models/inkling/rocm/dspark.hip $(COMMON_HDRS) $(ROCM_HDRS)
+	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/inkling/rocm/dspark.hip -o src/models/inkling/rocm/dspark.o
 
-src/rocm/qwen4_model_rocm.o: src/rocm/qwen4_model_rocm.hip $(COMMON_HDRS) $(ROCM_HDRS)
-	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/qwen4_model_rocm.hip -o src/rocm/qwen4_model_rocm.o
+src/models/qwen4/rocm/model.o: src/models/qwen4/rocm/model.hip $(COMMON_HDRS) $(ROCM_HDRS)
+	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/qwen4/rocm/model.hip -o src/models/qwen4/rocm/model.o
 
-src/rocm/qwen4_kernels_rocm.o: src/rocm/qwen4_kernels_rocm.hip src/rocm/qwen4_kernels_rocm.hpp
-	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/qwen4_kernels_rocm.hip -o src/rocm/qwen4_kernels_rocm.o
+src/models/qwen4/rocm/kernels.o: src/models/qwen4/rocm/kernels.hip src/models/qwen4/rocm/kernels.hpp
+	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/qwen4/rocm/kernels.hip -o src/models/qwen4/rocm/kernels.o
 
 $(TARGET): $(ROCM_OBJS)
 	$(HIPCC) $(HIPFLAGS) $(ROCM_OBJS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/unicode_tables.hpp src/tp_comm.hpp src/vision_preprocess.hpp
-	g++ -O3 -std=c++20 -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
+tests/test_host: tests/test_host.cpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp
+	g++ -O3 -std=c++20 -Isrc -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 
-tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/rocm/kernels_rocm.o src/rocm/qwen4_kernels_rocm.o src/rocm/kernels_rocm.hpp src/rocm/qwen4_kernels_rocm.hpp src/sampling.hpp
-	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_kernels.hip -x none src/rocm/kernels_rocm.o src/rocm/qwen4_kernels_rocm.o -o tests/test_rocm_kernels $(LDFLAGS)
+tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o src/models/inkling/rocm/kernels.hpp src/models/qwen4/rocm/kernels.hpp src/sampling.hpp
+	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_kernels.hip -x none src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o -o tests/test_rocm_kernels $(LDFLAGS)
 
 test: tests/test_host tests/test_rocm_kernels
 	./tests/test_host
@@ -123,23 +123,27 @@ ARCH_NUM := $(patsubst sm_%,%,$(ARCH))
 GENCODE := -gencode arch=compute_$(ARCH_NUM),code=sm_$(ARCH_NUM)
 HOST_SIMD_FLAGS ?= $(if $(filter x86_64,$(UNAME_M)),-mavx2 -mfma -mf16c,)
 NVCC_SIMD_FLAGS ?= $(if $(filter x86_64,$(UNAME_M)),-Xcompiler -mavx2 -Xcompiler -mfma -Xcompiler -mf16c,)
-CXXFLAGS := -O3 -std=c++20 -Xcompiler -pthread -Xcompiler -Wall -Xcompiler -Wno-unused-function $(NVCC_SIMD_FLAGS) -lineinfo
+CXXFLAGS := -O3 -std=c++20 -Isrc -Xcompiler -pthread -Xcompiler -Wall -Xcompiler -Wno-unused-function $(NVCC_SIMD_FLAGS) -lineinfo
 CUDA_LIB_DIR ?=
 CUDA_LIB_FLAGS := $(if $(CUDA_LIB_DIR),-L$(CUDA_LIB_DIR) -Xlinker -rpath -Xlinker $(CUDA_LIB_DIR),)
 LDFLAGS := $(CUDA_LIB_FLAGS) -lcublas -lcublasLt -lpthread -ldl
 
-SRCS := src/main.cpp src/model.cu src/kernels.cu src/quant_q3_q2.cu src/dspark.cu src/vision.cu src/qwen4_model.cu src/qwen4_kernels.cu src/qwen4_dflash2.cu
+INKLING_CUDA_SRCS := src/models/inkling/cuda/model.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/vision.cu
+QWEN4_CUDA_SRCS := src/models/qwen4/cuda/model.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/dflash2.cu
+SRCS := src/main.cpp $(INKLING_CUDA_SRCS) $(QWEN4_CUDA_SRCS)
+
+CUDA_HDRS := src/models/inkling/cuda/kernels.cuh src/models/inkling/cuda/quant_q3_q2.cuh src/cpu_moe.hpp src/tier_manager.hpp src/models/inkling/cuda/dspark.hpp src/models/inkling/cuda/vision.hpp src/models/qwen4/cuda/model.hpp src/models/qwen4/cuda/kernels.cuh src/models/qwen4/cuda/dflash2.hpp
 
 all: $(TARGET)
 
-$(TARGET): $(SRCS) $(COMMON_HDRS) src/kernels.cuh src/quant_q3_q2.cuh src/cpu_moe.hpp src/tier_manager.hpp src/dspark.hpp src/vision.hpp src/qwen4_config.hpp src/qwen4_model.hpp src/qwen4_kernels.cuh src/qwen4_dflash2.hpp
+$(TARGET): $(SRCS) $(COMMON_HDRS) $(CUDA_HDRS)
 	$(NVCC) $(CXXFLAGS) $(GENCODE) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/unicode_tables.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/cpu_moe.hpp
-	g++ -O3 -std=c++20 -pthread -Wall $(HOST_SIMD_FLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
+tests/test_host: tests/test_host.cpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
+	g++ -O3 -std=c++20 -Isrc -pthread -Wall $(HOST_SIMD_FLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 
-tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/dspark.cu src/kernels.cu src/quant_q3_q2.cu src/vision.cu src/dspark.hpp src/kernels.cuh src/quant_q3_q2.cuh src/cpu_moe.hpp src/tier_manager.hpp src/vision.hpp $(COMMON_HDRS)
-	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_dflash2_cuda.cu src/dspark.cu src/kernels.cu src/quant_q3_q2.cu src/vision.cu -o tests/test_dflash2_cuda $(LDFLAGS)
+tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu $(CUDA_HDRS) $(COMMON_HDRS)
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu -o tests/test_dflash2_cuda $(LDFLAGS)
 
 test: tests/test_host tests/test_dflash2_cuda
 	./tests/test_host

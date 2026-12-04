@@ -1,5 +1,5 @@
 #pragma once
-#include "config.hpp"
+#include "models/inkling/config.hpp"
 #include <arpa/inet.h>
 #include <array>
 #include <atomic>
