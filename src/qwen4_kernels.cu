@@ -2181,4 +2181,335 @@ void launch_qwen4_argmax(
     qwen4_argmax_kernel<<<1, 256, 0, stream>>>(logits, V, d_out_id);
 }
 
+// ---------------------------------------------------------------------------
+// 9. Batched multi-slot kernels (B concurrent slots, L tokens/slot, T = B * L)
+// ---------------------------------------------------------------------------
+__global__ void qwen4_causal_conv1d_silu_batch_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* const* __restrict__ d_states,
+    __nv_bfloat16* __restrict__ out,
+    int L, int C, int ksize,
+    __nv_bfloat16* const* __restrict__ d_snap_states) {
+    int b = blockIdx.y;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    int S = ksize - 1;
+    __nv_bfloat16* conv_state = d_states[b];
+    __nv_bfloat16* snap_state = d_snap_states ? d_snap_states[b] : nullptr;
+
+    float h[4] = {};
+    for (int i = 0; i < S; ++i) h[i] = __bfloat162float(conv_state[(size_t)i * C + c]);
+    float wk[4] = {};
+    for (int k = 0; k < ksize; ++k) wk[k] = __bfloat162float(w[(size_t)c * ksize + k]);
+
+    int tok_base = b * L;
+    for (int t = 0; t < L; ++t) {
+        float xt = __bfloat162float(x[(size_t)(tok_base + t) * C + c]);
+        float acc = xt * wk[ksize - 1];
+        for (int i = 0; i < S; ++i) acc += h[i] * wk[i];
+        out[(size_t)(tok_base + t) * C + c] = __float2bfloat16(q4_silu(acc));
+        for (int i = 0; i < S - 1; ++i) h[i] = h[i + 1];
+        if (S > 0) h[S - 1] = xt;
+        if (snap_state) {
+            for (int i = 0; i < S; ++i) {
+                snap_state[(size_t)(t * S + i) * C + c] = __float2bfloat16(h[i]);
+            }
+        }
+    }
+    for (int i = 0; i < S; ++i) conv_state[(size_t)i * C + c] = __float2bfloat16(h[i]);
+}
+
+void launch_qwen4_causal_conv1d_silu_batch(
+    const __nv_bfloat16* x, const __nv_bfloat16* w,
+    __nv_bfloat16* const* d_states, __nv_bfloat16* out,
+    int B, int L, int C, int ksize, cudaStream_t stream,
+    __nv_bfloat16* const* d_snap_states) {
+    dim3 grid((C + 255) / 256, B);
+    qwen4_causal_conv1d_silu_batch_kernel<<<grid, 256, 0, stream>>>(
+        x, w, d_states, out, L, C, ksize, d_snap_states);
+}
+
+__global__ void qwen4_gated_delta_rule_batch_kernel(
+    const __nv_bfloat16* __restrict__ qkv_conv,
+    const __nv_bfloat16* __restrict__ a_in,
+    const __nv_bfloat16* __restrict__ b_in,
+    const __nv_bfloat16* __restrict__ A_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    float* const* __restrict__ d_states,
+    __nv_bfloat16* __restrict__ out,
+    int L, int num_k_heads, int num_v_heads, int head_dim,
+    __nv_bfloat16* const* __restrict__ d_snap_states) {
+    int hv = blockIdx.x;
+    int col_blk = blockIdx.y; // 0..3
+    int b = blockIdx.z;
+    int hk = hv / (num_v_heads / num_k_heads);
+    int tid = threadIdx.x; // 0..127
+    int col_local = tid >> 2; // 0..31
+    int sub = tid & 3;        // 0..3
+    int j = col_blk * 32 + col_local;
+    int i_base = sub * 32;
+
+    int key_dim = num_k_heads * head_dim;
+    int val_dim = num_v_heads * head_dim;
+    int qkv_stride = key_dim * 2 + val_dim;
+
+    float* S_head = d_states[b] + (size_t)hv * head_dim * head_dim;
+    __nv_bfloat16* snap_states = d_snap_states ? d_snap_states[b] : nullptr;
+
+    float s_reg[32];
+    #pragma unroll 4
+    for (int r = 0; r < 32; ++r) s_reg[r] = S_head[(i_base + r) * 128 + j];
+
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float smem[32];
+
+    float neg_exp_A = -expf(__bfloat162float(A_log[hv]));
+    float dt_b = __bfloat162float(dt_bias[hv]);
+    float q_scale = rsqrtf((float)head_dim);
+
+    int tok_base = b * L;
+    for (int t = 0; t < L; ++t) {
+        int gt = tok_base + t;
+        const __nv_bfloat16* row = qkv_conv + (size_t)gt * qkv_stride;
+        float q_val = __bfloat162float(row[hk * 128 + tid]);
+        float k_val = __bfloat162float(row[key_dim + hk * 128 + tid]);
+        float v_val = __bfloat162float(row[2 * key_dim + hv * 128 + j]);
+
+        float q_ss = q4_block_sum(q_val * q_val, smem);
+        s_q[tid] = q_val * rsqrtf(q_ss + 1e-6f) * q_scale;
+        float k_ss = q4_block_sum(k_val * k_val, smem);
+        s_k[tid] = k_val * rsqrtf(k_ss + 1e-6f);
+        __syncthreads();
+
+        float a_val = __bfloat162float(a_in[(size_t)gt * num_v_heads + hv]);
+        float b_val = __bfloat162float(b_in[(size_t)gt * num_v_heads + hv]);
+        float beta = q4_sigmoid(b_val);
+        float decay = expf(neg_exp_A * q4_softplus(a_val + dt_b));
+
+        float kv_mem = 0.0f;
+        #pragma unroll 4
+        for (int r = 0; r < 32; ++r) {
+            float s_ij = s_reg[r] * decay;
+            s_reg[r] = s_ij;
+            kv_mem += s_ij * s_k[i_base + r];
+        }
+        kv_mem += __shfl_xor_sync(0xffffffff, kv_mem, 1);
+        kv_mem += __shfl_xor_sync(0xffffffff, kv_mem, 2);
+
+        float delta = (v_val - kv_mem) * beta;
+        float o_j = 0.0f;
+        #pragma unroll 4
+        for (int r = 0; r < 32; ++r) {
+            float s_ij = s_reg[r] + s_k[i_base + r] * delta;
+            s_reg[r] = s_ij;
+            o_j += s_ij * s_q[i_base + r];
+        }
+        o_j += __shfl_xor_sync(0xffffffff, o_j, 1);
+        o_j += __shfl_xor_sync(0xffffffff, o_j, 2);
+
+        if (sub == 0) out[(size_t)gt * val_dim + hv * 128 + j] = __float2bfloat16(o_j);
+        if (snap_states && t < L - 1) {
+            __nv_bfloat16* S_snap = snap_states + ((size_t)t * num_v_heads + hv) * head_dim * head_dim;
+            #pragma unroll 4
+            for (int r = 0; r < 32; ++r) S_snap[(i_base + r) * 128 + j] = __float2bfloat16(s_reg[r]);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll 4
+    for (int r = 0; r < 32; ++r) S_head[(i_base + r) * 128 + j] = s_reg[r];
+}
+
+void launch_qwen4_gated_delta_rule_batch(
+    const __nv_bfloat16* qkv_conv, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias,
+    float* const* d_states, __nv_bfloat16* out,
+    int B, int L, int num_k_heads, int num_v_heads, int head_dim, cudaStream_t stream,
+    __nv_bfloat16* const* d_snap_states) {
+    dim3 grid(num_v_heads, 4, B);
+    qwen4_gated_delta_rule_batch_kernel<<<grid, 128, 0, stream>>>(
+        qkv_conv, a, b, A_log, dt_bias, d_states, out, L, num_k_heads, num_v_heads, head_dim, d_snap_states);
+}
+
+__global__ void qwen4_attn_qk_prep_batch_kernel(
+    const __nv_bfloat16* __restrict__ q_proj_out, const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in, const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ k_norm_w, __nv_bfloat16* __restrict__ q_out,
+    __nv_bfloat16* __restrict__ gate_out,
+    __nv_bfloat16* const* __restrict__ d_k_caches, __nv_bfloat16* const* __restrict__ d_v_caches,
+    int L, const int32_t* __restrict__ d_positions,
+    int Hq, int Hkv, int head_dim, int rotary_dim, float rope_theta, float eps) {
+    int gt = blockIdx.x;
+    int b = gt / L;
+    int t = gt % L;
+    int h = blockIdx.y;
+    int d = threadIdx.x;
+    int pos = d_positions[b] + t;
+    __shared__ float smem[32];
+    __shared__ float s_buf[256];
+    if (h < Hq) {
+        size_t in_base = ((size_t)gt * Hq + h) * (2 * head_dim);
+        size_t out_base = ((size_t)gt * Hq + h) * head_dim;
+        float qv = __bfloat162float(q_proj_out[in_base + d]);
+        gate_out[out_base + d] = q_proj_out[in_base + head_dim + d];
+        float ss = q4_block_sum(qv * qv, smem);
+        float inv = rsqrtf(ss / (float)head_dim + eps);
+        s_buf[d] = qv * inv * (1.0f + __bfloat162float(q_norm_w[d]));
+        __syncthreads();
+        int half_r = rotary_dim / 2;
+        if (d < half_r) {
+            float x0 = s_buf[d], x1 = s_buf[d + half_r];
+            q4_apply_rope_pair(x0, x1, d, pos, rotary_dim, rope_theta);
+            q_out[out_base + d] = __float2bfloat16(x0);
+            q_out[out_base + d + half_r] = __float2bfloat16(x1);
+        } else if (d >= rotary_dim) {
+            q_out[out_base + d] = __float2bfloat16(s_buf[d]);
+        }
+    } else {
+        int kh = h - Hq;
+        __nv_bfloat16* k_cache = d_k_caches[b];
+        __nv_bfloat16* v_cache = d_v_caches[b];
+        size_t in_base = ((size_t)gt * Hkv + kh) * head_dim;
+        size_t cache_base = ((size_t)pos * Hkv + kh) * head_dim;
+        v_cache[cache_base + d] = v_in[in_base + d];
+        float kv = __bfloat162float(k_in[in_base + d]);
+        float ss = q4_block_sum(kv * kv, smem);
+        float inv = rsqrtf(ss / (float)head_dim + eps);
+        s_buf[d] = kv * inv * (1.0f + __bfloat162float(k_norm_w[d]));
+        __syncthreads();
+        int half_r = rotary_dim / 2;
+        if (d < half_r) {
+            float x0 = s_buf[d], x1 = s_buf[d + half_r];
+            q4_apply_rope_pair(x0, x1, d, pos, rotary_dim, rope_theta);
+            k_cache[cache_base + d] = __float2bfloat16(x0);
+            k_cache[cache_base + d + half_r] = __float2bfloat16(x1);
+        } else if (d >= rotary_dim) {
+            k_cache[cache_base + d] = __float2bfloat16(s_buf[d]);
+        }
+    }
+}
+
+void launch_qwen4_attn_qk_prep_batch(
+    const __nv_bfloat16* q_proj_out, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
+    __nv_bfloat16* q_out, __nv_bfloat16* gate_out,
+    __nv_bfloat16* const* d_k_caches, __nv_bfloat16* const* d_v_caches,
+    int B, int L, const int32_t* d_positions,
+    int Hq, int Hkv, int head_dim, int rotary_dim, float rope_theta, float eps,
+    cudaStream_t stream) {
+    qwen4_attn_qk_prep_batch_kernel<<<dim3(B * L, Hq + Hkv), head_dim, 0, stream>>>(
+        q_proj_out, k_in, v_in, q_norm_w, k_norm_w, q_out, gate_out, d_k_caches, d_v_caches,
+        L, d_positions, Hq, Hkv, head_dim, rotary_dim, rope_theta, eps);
+}
+
+__global__ void qwen4_qsa_k_compress_batch_kernel(
+    const __nv_bfloat16* __restrict__ idx_qk, const __nv_bfloat16* __restrict__ k_norm_w,
+    __nv_bfloat16* const* __restrict__ d_k_tails, __nv_bfloat16* const* __restrict__ d_comp_ks,
+    int L, const int32_t* __restrict__ d_positions,
+    int n_heads, int head_dim, int rotary_dim, int compress_ratio, float rope_theta, float eps,
+    __nv_bfloat16* const* __restrict__ d_snap_tails) {
+    int b = blockIdx.x;
+    int d = threadIdx.x;
+    int start_pos = d_positions[b];
+    __nv_bfloat16* k_tail = d_k_tails[b];
+    __nv_bfloat16* comp_k_cache = d_comp_ks[b];
+    __nv_bfloat16* snap_tail = d_snap_tails ? d_snap_tails[b] : nullptr;
+
+    __shared__ float smem[32];
+    __shared__ float s_buf[128];
+    int k_offset = n_heads * head_dim;
+    int stride = (n_heads + 1) * head_dim;
+    int tok_base = b * L;
+    for (int t = 0; t < L; ++t) {
+        int pos = start_pos + t;
+        int slot_in_grp = pos % compress_ratio;
+        k_tail[slot_in_grp * head_dim + d] = idx_qk[(size_t)(tok_base + t) * stride + k_offset + d];
+        __syncthreads();
+        if (slot_in_grp == compress_ratio - 1) {
+            float sum = 0.0f;
+            for (int r = 0; r < compress_ratio; ++r) sum += __bfloat162float(k_tail[r * head_dim + d]);
+            float mean_v = __bfloat162float(__float2bfloat16(sum / (float)compress_ratio));
+            float ss = q4_block_sum(mean_v * mean_v, smem);
+            float inv = rsqrtf(ss / (float)head_dim + eps);
+            s_buf[d] = mean_v * inv * (1.0f + __bfloat162float(k_norm_w[d]));
+            __syncthreads();
+            int grp_idx = pos / compress_ratio;
+            int grp_start_pos = grp_idx * compress_ratio;
+            int half_r = rotary_dim / 2;
+            if (d < half_r) {
+                float x0 = s_buf[d], x1 = s_buf[d + half_r];
+                q4_apply_rope_pair(x0, x1, d, grp_start_pos, rotary_dim, rope_theta);
+                comp_k_cache[(size_t)grp_idx * head_dim + d] = __float2bfloat16(x0);
+                comp_k_cache[(size_t)grp_idx * head_dim + d + half_r] = __float2bfloat16(x1);
+            } else if (d >= rotary_dim) {
+                comp_k_cache[(size_t)grp_idx * head_dim + d] = __float2bfloat16(s_buf[d]);
+            }
+            __syncthreads();
+        }
+        if (snap_tail && t < L - 1) {
+            __nv_bfloat16* dst = snap_tail + (size_t)t * compress_ratio * head_dim;
+            for (int r = 0; r < compress_ratio; ++r) dst[r * head_dim + d] = k_tail[r * head_dim + d];
+        }
+    }
+}
+
+void launch_qwen4_qsa_k_compress_batch(
+    const __nv_bfloat16* idx_qk, const __nv_bfloat16* k_norm_w,
+    __nv_bfloat16* const* d_k_tails, __nv_bfloat16* const* d_comp_ks,
+    int B, int L, const int32_t* d_positions,
+    int n_heads, int head_dim, int rotary_dim, int compress_ratio,
+    float rope_theta, float eps, cudaStream_t stream,
+    __nv_bfloat16* const* d_snap_tails) {
+    qwen4_qsa_k_compress_batch_kernel<<<B, head_dim, 0, stream>>>(
+        idx_qk, k_norm_w, d_k_tails, d_comp_ks, L, d_positions,
+        n_heads, head_dim, rotary_dim, compress_ratio, rope_theta, eps, d_snap_tails);
+}
+
+__global__ void qwen4_dense_attn_batch_kernel(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ gate,
+    __nv_bfloat16* const* __restrict__ d_k_caches, __nv_bfloat16* const* __restrict__ d_v_caches,
+    __nv_bfloat16* __restrict__ out, int L, const int32_t* __restrict__ d_positions,
+    int Hq, int Hkv, int head_dim) {
+    int gt = blockIdx.x;
+    int b = gt / L;
+    int t = gt % L;
+    int hq = blockIdx.y;
+    int hkv = hq / (Hq / Hkv);
+    int d = threadIdx.x;
+    int pos = d_positions[b] + t;
+    const __nv_bfloat16* k_cache = d_k_caches[b];
+    const __nv_bfloat16* v_cache = d_v_caches[b];
+    float scale = rsqrtf((float)head_dim);
+
+    size_t q_base = ((size_t)gt * Hq + hq) * head_dim;
+    float q_val = __bfloat162float(q[q_base + d]) * scale;
+
+    __shared__ float smem[32];
+    float m_i = -FLT_MAX, l_i = 0.0f, acc = 0.0f;
+    for (int kv_pos = 0; kv_pos <= pos; ++kv_pos) {
+        size_t kv_base = ((size_t)kv_pos * Hkv + hkv) * head_dim;
+        float score = q4_block_sum(q_val * __bfloat162float(k_cache[kv_base + d]), smem);
+        float m_new = fmaxf(m_i, score);
+        float alpha = expf(m_i - m_new);
+        float p = expf(score - m_new);
+        l_i = l_i * alpha + p;
+        acc = acc * alpha + p * __bfloat162float(v_cache[kv_base + d]);
+        m_i = m_new;
+    }
+    float o_val = (l_i > 0.0f) ? (acc / l_i) : 0.0f;
+    float g_val = q4_sigmoid(__bfloat162float(gate[q_base + d]));
+    out[q_base + d] = __float2bfloat16(o_val * g_val);
+}
+
+void launch_qwen4_dense_attn_batch(
+    const __nv_bfloat16* q, const __nv_bfloat16* gate,
+    __nv_bfloat16* const* d_k_caches, __nv_bfloat16* const* d_v_caches,
+    __nv_bfloat16* out, int B, int L, const int32_t* d_positions,
+    int Hq, int Hkv, int head_dim, cudaStream_t stream) {
+    qwen4_dense_attn_batch_kernel<<<dim3(B * L, Hq), head_dim, 0, stream>>>(
+        q, gate, d_k_caches, d_v_caches, out, L, d_positions, Hq, Hkv, head_dim);
+}
+
 } // namespace ink

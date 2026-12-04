@@ -230,4 +230,51 @@ void launch_qwen4_argmax_batch(
 void launch_qwen4_argmax(
     const __nv_bfloat16* logits, int V, int32_t* d_out_id, cudaStream_t stream);
 
+// ---------------------------------------------------------------------------
+// Batched multi-slot kernels (B concurrent slots, L tokens per slot, T = B * L)
+// ---------------------------------------------------------------------------
+void launch_qwen4_causal_conv1d_silu_batch(
+    const __nv_bfloat16* x,         // [B * L, C]
+    const __nv_bfloat16* w,         // [C, ksize]
+    __nv_bfloat16* const* d_states, // [B] each [(ksize-1), C]
+    __nv_bfloat16* out,             // [B * L, C]
+    int B, int L, int C, int ksize, cudaStream_t stream,
+    __nv_bfloat16* const* d_snap_states = nullptr);
+
+void launch_qwen4_gated_delta_rule_batch(
+    const __nv_bfloat16* qkv_conv,  // [B * L, qkv_dim]
+    const __nv_bfloat16* a,         // [B * L, num_v_heads]
+    const __nv_bfloat16* b,         // [B * L, num_v_heads]
+    const __nv_bfloat16* A_log,     // [num_v_heads]
+    const __nv_bfloat16* dt_bias,   // [num_v_heads]
+    float* const* d_states,         // [B] each [num_v_heads, 128, 128] FP32
+    __nv_bfloat16* out,             // [B * L, val_dim]
+    int B, int L, int num_k_heads, int num_v_heads, int head_dim, cudaStream_t stream,
+    __nv_bfloat16* const* d_snap_states = nullptr);
+
+void launch_qwen4_attn_qk_prep_batch(
+    const __nv_bfloat16* q_proj_out,
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
+    __nv_bfloat16* q_out, __nv_bfloat16* gate_out,
+    __nv_bfloat16* const* d_k_caches, __nv_bfloat16* const* d_v_caches,
+    int B, int L, const int32_t* d_positions,
+    int Hq, int Hkv, int head_dim, int rotary_dim, float rope_theta, float eps,
+    cudaStream_t stream);
+
+void launch_qwen4_qsa_k_compress_batch(
+    const __nv_bfloat16* idx_qk, const __nv_bfloat16* k_norm_w,
+    __nv_bfloat16* const* d_k_tails, __nv_bfloat16* const* d_comp_ks,
+    int B, int L, const int32_t* d_positions,
+    int n_heads, int head_dim, int rotary_dim, int compress_ratio,
+    float rope_theta, float eps, cudaStream_t stream,
+    __nv_bfloat16* const* d_snap_tails = nullptr);
+
+void launch_qwen4_dense_attn_batch(
+    const __nv_bfloat16* q, const __nv_bfloat16* gate,
+    __nv_bfloat16* const* d_k_caches, __nv_bfloat16* const* d_v_caches,
+    __nv_bfloat16* out, int B, int L, const int32_t* d_positions,
+    int Hq, int Hkv, int head_dim, cudaStream_t stream);
+
 } // namespace ink

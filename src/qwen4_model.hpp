@@ -127,6 +127,15 @@ struct Qwen4SlotState {
     // PLE state (for layer 1)
     int64_t* ple_tok_hist = nullptr;            // [2]
     __nv_bfloat16* ple_conv_state = nullptr;    // [9, 8192]
+
+    // Per-slot speculative verify rollback snapshots (L <= 8, allocated when DFlash2 is loaded)
+    std::vector<__nv_bfloat16*> verify_ssm_snaps;      // [30] each [7, 32, 128, 128] BF16
+    std::vector<__nv_bfloat16*> verify_conv_snaps;     // [30] each [8, 3, 8192] BF16
+    std::vector<__nv_bfloat16*> verify_qsa_tail_snaps; // [10] each [7, 4, 128] BF16
+    __nv_bfloat16* verify_ple_conv_snaps = nullptr;    // [8, 9, 8192]
+    int64_t h_ple_hist_pre[2] = {0, 0};
+    int32_t h_verify_tokens[8] = {};
+    int last_verify_L = 0;
 };
 
 class Qwen4Model {
@@ -148,6 +157,7 @@ public:
     bool use_cuda_graph = true;
     bool profile_stages = false;
     bool fast_fp8 = false;
+    bool batch_spec_enabled = false;
 
     // Weights
     __nv_bfloat16* embed_w = nullptr;   // [vocab, D]
@@ -226,16 +236,30 @@ public:
     float*         d_logits_f32 = nullptr;
     std::vector<float> h_verify_logits_f32;
 
-    // DFlash2 drafter + 5 aux tap buffers [5, max_T, D] + speculative rollback snapshots (L<=8)
+    // DFlash2 drafter + 5 aux tap buffers [5, max_T, D] + batched pointer tables
     Qwen4DFlash2 df2;
     __nv_bfloat16* d_aux_taps = nullptr;
-    std::vector<__nv_bfloat16*> verify_ssm_snaps;      // [30] each [7, 32, 128, 128] BF16
-    std::vector<__nv_bfloat16*> verify_conv_snaps;     // [30] each [8, 3, 8192] BF16
-    std::vector<__nv_bfloat16*> verify_qsa_tail_snaps; // [10] each [7, 4, 128] BF16
-    __nv_bfloat16* verify_ple_conv_snaps = nullptr;    // [8, 9, 8192]
-    int64_t h_ple_hist_pre[2] = {0, 0};
-    int32_t h_verify_tokens[8] = {};
-    int last_verify_L = 0;
+    int max_batch_logits = 8;
+    int32_t* d_batch_pos = nullptr;
+    __nv_bfloat16** d_batch_conv_ptrs = nullptr;
+    __nv_bfloat16** d_batch_conv_snap_ptrs = nullptr;
+    float**         d_batch_ssm_ptrs = nullptr;
+    __nv_bfloat16** d_batch_ssm_snap_ptrs = nullptr;
+    __nv_bfloat16** d_batch_k_ptrs = nullptr;
+    __nv_bfloat16** d_batch_v_ptrs = nullptr;
+    __nv_bfloat16** d_batch_qsa_tail_ptrs = nullptr;
+    __nv_bfloat16** d_batch_qsa_comp_ptrs = nullptr;
+    __nv_bfloat16** d_batch_qsa_snap_ptrs = nullptr;
+    // Pre-allocated host staging tables for forward_batch_hidden (zero per-step heap allocs)
+    std::vector<__nv_bfloat16*> h_batch_conv_ptrs;
+    std::vector<__nv_bfloat16*> h_batch_conv_snap_ptrs;
+    std::vector<float*>         h_batch_ssm_ptrs;
+    std::vector<__nv_bfloat16*> h_batch_ssm_snap_ptrs;
+    std::vector<__nv_bfloat16*> h_batch_k_ptrs;
+    std::vector<__nv_bfloat16*> h_batch_v_ptrs;
+    std::vector<__nv_bfloat16*> h_batch_qsa_tail_ptrs;
+    std::vector<__nv_bfloat16*> h_batch_qsa_comp_ptrs;
+    std::vector<__nv_bfloat16*> h_batch_qsa_snap_ptrs;
     int tap_mode = 1; // 1=d_mixed entering layer l+1 (exact RadixArk DFlash2 tap!)
 
     // Owned GPU allocations freed in destructor
@@ -259,7 +283,7 @@ public:
     bool has_vision() const { return false; }
     bool ssd_cache_enabled() const { return false; }
     bool supports_ragged_prefill() const { return false; }
-    int  max_dspark_slots() const { return df2.loaded ? 1 : 0; }
+    int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : 0; }
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
     template <typename... Args> void set_slot_block_table(Args&&...) {}
@@ -269,12 +293,17 @@ public:
     template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
     template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
-    template <typename... Args> void commit_dspark_context_batch(Args&&...) {}
+    void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
+                                     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
                       const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
-    template <typename... Args> void draft_tokens_batch(Args&&...) {}
+    void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
+                            int B, int num_draft, int32_t* h_out_drafts_flat,
+                            const DFlash2SelectParams* h_sel_params = nullptr,
+                            DraftTokenDist* h_out_q_flat = nullptr);
     void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id = 0);
-    template <typename... Args> void forward_batch_verify_greedy(Args&&...) {}
+    void forward_batch_verify_greedy(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+                                     int B, int L, int32_t* h_out_tokens);
     SpecVerifyResult forward_verify_sampled(
         const int32_t* h_tokens, int L, int start_pos,
         float temp, float top_p, std::mt19937& rng,
@@ -284,9 +313,19 @@ public:
         float min_p = 0.0f,
         const DryRepetitionTracker* dry_tracker = nullptr,
         int slot_id = 0);
-    template <typename... Args> void forward_batch_verify_sampled(Args&&...) {}
+    void forward_batch_verify_sampled(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int L,
+        const float* temps, const float* top_ps,
+        std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* think_trackers,
+        SpecVerifyResult* h_out_results,
+        const int* top_ks = nullptr,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists = nullptr,
+        const float* min_ps = nullptr,
+        const DryRepetitionTracker* const* dry_trackers = nullptr);
     void rollback_conv_states(int accepted_len, int slot_id = 0);
-    template <typename... Args> void rollback_conv_states_batch(Args&&...) {}
+    void rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B);
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
     void reset_profile();
     void print_profile();
@@ -305,6 +344,8 @@ private:
     void linear_proj(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                      const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C);
     void forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool save_verify_snaps = false);
+    void forward_batch_hidden(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+                              int B, int L, bool save_verify_snaps = false);
     void forward_decode_step_gpu(int slot_id);
     void forward_verify_step_gpu(int slot_id, int L);
 };
