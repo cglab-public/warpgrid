@@ -1526,10 +1526,11 @@ __global__ void qwen4_moe_nvfp4_gate_up_kernel(
     const uint8_t* __restrict__ w_gate, const uint8_t* __restrict__ w_gate_sc, const float* __restrict__ w_gate_gs,
     const uint8_t* __restrict__ w_up,   const uint8_t* __restrict__ w_up_sc,   const float* __restrict__ w_up_gs,
     __nv_bfloat16* __restrict__ act_buf,
-    int D, int inter, int K) {
+    int D, int inter, int K, int e_start, int e_count) {
     int tk = blockIdx.x;
     int t = tk / K;
-    int e = topk_ids[tk];
+    int e = topk_ids[tk] - e_start;
+    if (e < 0 || e >= e_count) return;
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int row = blockIdx.y * 4 + wid;
@@ -1597,7 +1598,7 @@ __global__ void qwen4_moe_nvfp4_down_kernel(
     const float* __restrict__ topk_weights,
     const uint8_t* __restrict__ w_down, const uint8_t* __restrict__ w_down_sc, const float* __restrict__ w_down_gs,
     __nv_bfloat16* __restrict__ out,
-    int D, int inter, int K) {
+    int D, int inter, int K, int e_start, int e_count) {
     int t = blockIdx.x;
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -1611,7 +1612,8 @@ __global__ void qwen4_moe_nvfp4_down_kernel(
     float total = 0.0f;
     for (int k = 0; k < K; ++k) {
         int tk = t * K + k;
-        int e = topk_ids[tk];
+        int e = topk_ids[tk] - e_start;
+        if (e < 0 || e >= e_count) continue;
         float rw = topk_weights[tk];
         const uint4* a4 = reinterpret_cast<const uint4*>(act_buf + (size_t)tk * inter);
         size_t e_w_off = ((size_t)e * D + d) * w_stride_row;
@@ -1659,13 +1661,14 @@ void launch_qwen4_moe_nvfp4(
     const uint8_t* w_up,   const uint8_t* w_up_sc,   const float* w_up_gs,
     const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
     __nv_bfloat16* act_buf, __nv_bfloat16* out,
-    int T, int D, int inter, int K, cudaStream_t stream) {
+    int T, int D, int inter, int K, cudaStream_t stream,
+    int e_start, int e_count) {
     dim3 g1(T * K, (inter + 3) / 4);
     qwen4_moe_nvfp4_gate_up_kernel<<<g1, 128, 0, stream>>>(
-        x, topk_ids, w_gate, w_gate_sc, w_gate_gs, w_up, w_up_sc, w_up_gs, act_buf, D, inter, K);
+        x, topk_ids, w_gate, w_gate_sc, w_gate_gs, w_up, w_up_sc, w_up_gs, act_buf, D, inter, K, e_start, e_count);
     dim3 g2(T, (D + 3) / 4);
     qwen4_moe_nvfp4_down_kernel<<<g2, 128, 0, stream>>>(
-        act_buf, topk_ids, topk_weights, w_down, w_down_sc, w_down_gs, out, D, inter, K);
+        act_buf, topk_ids, topk_weights, w_down, w_down_sc, w_down_gs, out, D, inter, K, e_start, e_count);
 }
 
 // ---------------------------------------------------------------------------
@@ -1673,9 +1676,12 @@ void launch_qwen4_moe_nvfp4(
 // Reads each expert's NVFP4 weights ONCE per layer with zero DRAM dequant writes
 // ---------------------------------------------------------------------------
 __global__ void qwen4_moe_count_experts_kernel(
-    const int32_t* __restrict__ topk_ids, int TK, int32_t* __restrict__ counts) {
+    const int32_t* __restrict__ topk_ids, int TK, int e_start, int e_count, int32_t* __restrict__ counts) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < TK) atomicAdd(&counts[topk_ids[i]], 1);
+    if (i < TK) {
+        int el = topk_ids[i] - e_start;
+        if (el >= 0 && el < e_count) atomicAdd(&counts[el], 1);
+    }
 }
 
 __global__ void qwen4_moe_prefix_sum_kernel(
@@ -1691,21 +1697,27 @@ __global__ void qwen4_moe_prefix_sum_kernel(
 }
 
 __global__ void qwen4_moe_scatter_route_kernel(
-    const int32_t* __restrict__ topk_ids, int TK,
+    const int32_t* __restrict__ topk_ids, int TK, int e_start, int e_count,
     int32_t* __restrict__ cursors, int32_t* __restrict__ sorted_tk, int32_t* __restrict__ tk_to_sorted) {
     int tk = blockIdx.x * blockDim.x + threadIdx.x;
     if (tk < TK) {
-        int e = topk_ids[tk];
-        int pos = atomicAdd(&cursors[e], 1);
-        sorted_tk[pos] = tk;
-        tk_to_sorted[tk] = pos;
+        int el = topk_ids[tk] - e_start;
+        if (el >= 0 && el < e_count) {
+            int pos = atomicAdd(&cursors[el], 1);
+            sorted_tk[pos] = tk;
+            tk_to_sorted[tk] = pos;
+        } else {
+            tk_to_sorted[tk] = -1;
+        }
     }
 }
 
 __global__ void qwen4_moe_gather_x_kernel(
     const __nv_bfloat16* __restrict__ x, const int32_t* __restrict__ sorted_tk,
+    const int32_t* __restrict__ offsets, int e_count,
     __nv_bfloat16* __restrict__ x_sorted, int D, int K) {
     int s = blockIdx.x;
+    if (s >= offsets[e_count]) return;
     int t = sorted_tk[s] / K;
     int D8 = D / 8;
     const uint4* src = reinterpret_cast<const uint4*>(x + (size_t)t * D);
@@ -1985,6 +1997,7 @@ __global__ void qwen4_moe_scatter_add_kernel(
     for (int k = 0; k < K; ++k) {
         int tk = t * K + k;
         int pos = tk_to_sorted[tk];
+        if (pos < 0) continue;
         sum += __bfloat162float(down_sorted[(size_t)pos * D + d]) * topk_weights[tk];
     }
     out[(size_t)t * D + d] = __float2bfloat16(sum);
@@ -1999,23 +2012,25 @@ void launch_qwen4_moe_nvfp4_prefill(
     int32_t* d_exp_counts, int32_t* d_exp_offsets, int32_t* d_exp_cursors,
     int32_t* d_sorted_tk, int32_t* d_tk_to_sorted,
     __nv_bfloat16* d_x_sorted, __nv_bfloat16* act_buf, __nv_bfloat16* d_down_sorted,
-    __nv_bfloat16* out, int T, int E, int D, int inter, int K, cudaStream_t stream) {
+    __nv_bfloat16* out, int T, int E, int D, int inter, int K, cudaStream_t stream,
+    int e_start, int e_count) {
     if (T <= 0) return;
+    if (e_count < 0) e_count = E;
     int TK = T * K;
-    cudaMemsetAsync(d_exp_counts, 0, sizeof(int32_t) * E, stream);
-    qwen4_moe_count_experts_kernel<<<(TK + 255) / 256, 256, 0, stream>>>(topk_ids, TK, d_exp_counts);
-    qwen4_moe_prefix_sum_kernel<<<1, 1, 0, stream>>>(d_exp_counts, d_exp_offsets, d_exp_cursors, E);
+    cudaMemsetAsync(d_exp_counts, 0, sizeof(int32_t) * e_count, stream);
+    qwen4_moe_count_experts_kernel<<<(TK + 255) / 256, 256, 0, stream>>>(topk_ids, TK, e_start, e_count, d_exp_counts);
+    qwen4_moe_prefix_sum_kernel<<<1, 1, 0, stream>>>(d_exp_counts, d_exp_offsets, d_exp_cursors, e_count);
     qwen4_moe_scatter_route_kernel<<<(TK + 255) / 256, 256, 0, stream>>>(
-        topk_ids, TK, d_exp_cursors, d_sorted_tk, d_tk_to_sorted);
-    qwen4_moe_gather_x_kernel<<<TK, 256, 0, stream>>>(x, d_sorted_tk, d_x_sorted, D, K);
+        topk_ids, TK, e_start, e_count, d_exp_cursors, d_sorted_tk, d_tk_to_sorted);
+    qwen4_moe_gather_x_kernel<<<TK, 256, 0, stream>>>(x, d_sorted_tk, d_exp_offsets, e_count, d_x_sorted, D, K);
 
-    dim3 g1(E, inter / 32);
+    dim3 g1(e_count, inter / 32);
     qwen4_moe_nvfp4_gate_up_wmma_kernel<<<g1, 128, 0, stream>>>(
         d_x_sorted, d_exp_offsets,
         w_gate, w_gate_sc, w_gate_gs, w_up, w_up_sc, w_up_gs,
         act_buf, D, inter);
 
-    dim3 g2(E, D / 64);
+    dim3 g2(e_count, D / 64);
     qwen4_moe_nvfp4_down_wmma_kernel<<<g2, 128, 0, stream>>>(
         act_buf, d_exp_offsets, w_down, w_down_sc, w_down_gs, d_down_sorted, D, inter);
 

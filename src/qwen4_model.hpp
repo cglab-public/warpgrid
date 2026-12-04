@@ -5,6 +5,7 @@
 #include "kernels.cuh"
 #include "safetensors.hpp"
 #include "sampling.hpp"
+#include "tp_comm.hpp"
 #include "vision_preprocess.hpp"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -153,6 +154,21 @@ public:
     int num_snapshots = 0;
     int draft_k = 0;
     int tp_size = 1;
+    int tp_rank = 0;
+    std::string tp_master = "127.0.0.1:29500";
+    TpNcclComm tp_comm;
+    // Per-rank sharded dimensions (equal to full cfg dims when tp_size == 1)
+    int lin_kh_loc = 16;
+    int lin_vh_loc = 32;
+    int lin_conv_dim_loc = 8192;
+    int val_dim_loc = 4096;
+    int q_heads_loc = 16;
+    int kv_heads_loc = 2;
+    int q_dim_loc = 4096;
+    int kv_dim_loc = 512;
+    int sh_inter_loc = 512;
+    int e_start_loc = 0;
+    int e_count_loc = 256;
     std::string dflash2_dir;
     bool use_cuda_graph = true;
     bool profile_stages = false;
@@ -329,7 +345,8 @@ public:
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
     void reset_profile();
     void print_profile();
-    void shutdown_tp_workers() {}
+    void run_tp_worker_loop();
+    void shutdown_tp_workers();
 
     struct StageProfile {
         double hc_ms = 0, ple_ms = 0, lin_proj_ms = 0, deltanet_ms = 0;

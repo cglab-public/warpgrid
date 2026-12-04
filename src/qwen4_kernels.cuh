@@ -183,7 +183,8 @@ void launch_qwen4_moe_nvfp4(
     const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
     __nv_bfloat16* act_buf, // [T * K, inter]
     __nv_bfloat16* out,     // [T, D]
-    int T, int D, int inter, int K, cudaStream_t stream);
+    int T, int D, int inter, int K, cudaStream_t stream,
+    int e_start = 0, int e_count = 256);
 
 // Shared expert SiLU(gate) * up and final sigmoid(shared_gate) * down + routed_out
 void launch_qwen4_swiglu(
@@ -211,16 +212,17 @@ void launch_qwen4_moe_nvfp4_prefill(
     const uint8_t* w_gate, const uint8_t* w_gate_sc, const float* w_gate_gs,
     const uint8_t* w_up,   const uint8_t* w_up_sc,   const float* w_up_gs,
     const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
-    int32_t* d_exp_counts,      // [E]
-    int32_t* d_exp_offsets,     // [E + 1]
-    int32_t* d_exp_cursors,     // [E]
+    int32_t* d_exp_counts,      // [e_count]
+    int32_t* d_exp_offsets,     // [e_count + 1]
+    int32_t* d_exp_cursors,     // [e_count]
     int32_t* d_sorted_tk,       // [T * K]
     int32_t* d_tk_to_sorted,    // [T * K]
     __nv_bfloat16* d_x_sorted,  // [T * K, D]
     __nv_bfloat16* act_buf,     // [T * K, inter]
     __nv_bfloat16* d_down_sorted,// [T * K, D]
     __nv_bfloat16* out,         // [T, D]
-    int T, int E, int D, int inter, int K, cudaStream_t stream);
+    int T, int E, int D, int inter, int K, cudaStream_t stream,
+    int e_start = 0, int e_count = -1);
 
 // Batched argmax over [B, V] BF16 logits -> d_out_ids[B]
 void launch_qwen4_argmax_batch(

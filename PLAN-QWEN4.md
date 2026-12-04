@@ -41,6 +41,7 @@
 | 2026-12-04 | Lever 7: Grouped WMMA BF16 TC NVFP4 MoE prefill (`T >= 16`) | — | `17*19 = 323` exact | 664.8 (4K, 6.16s, 2.00×) | Kept |
 | 2026-12-04 | Lever 8: 128-block zero-spill DeltaNet (`s_reg[32]`) + WMMA FA2 prefill + `BM=32` MoE + Sampled DFlash2 verify | **156.06** (6-sample median) | `6.41 ms/tok`, `accept=77.1%`, `mean_a=4.74`, `draft=2.24 + verify=27.80 ms`; HTTP greedy `144.2 tok/s`, sampled `T=0.7` `90.1 tok/s` | **1,281.9** (2K, 1.60s) / **948.7** (4K, 4.32s, 2.85×) | **Qualified Winner** |
 | 2026-12-04 | Lever 9: True Batched `B`-slot decode + hybrid policy (`c=1` DFlash2, `c>=2` batched raw; `WARPGRID_Q4_BATCH_SPEC=1` opt-in) | **156.06** (`c=1`) / **118.8** (`c=4`) / **160.6** (`c=8` agg) / **151.9** (`c=16` agg) | 2.29× faster at `c=8` vs sequential (`70 → 160.6 tok/s`, +19.9% vs vLLM `134 tok/s`); `M<=64` NVFP4 W4A16 tested & reverted (`108` vs `120` at `c=8`) | — | **Kept** |
+| 2026-12-04 | Lever 10: Dual-Spark `TP=2` over 200GbE GPU-driven RoCE RDMA (`rocep1s0f0`, 128 local experts/rank, CUDA Graphs, `k=7`) | **172.70** (`c=1` CLI) / **130.0** (`c=1` HTTP) / **163.4** (`c=4`) / **232.3** (`c=8` agg) | `5.79 ms/tok`, `verify=24.78 ms` (`-33%` vs 1× Spark `L=8`), `c=8` `+44.6%` vs 1× Spark (`232.3` vs `160.6 tok/s`) | — | **Qualified Winner** |
 
 ### Reference Comparison (`1× DGX Spark GB10`, `c=1`)
 - **vLLM** (`Qwen4-35B-A3B-FP8` + MTP): `32.2 tok/s`

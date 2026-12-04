@@ -168,7 +168,15 @@ int main(int argc, char** argv) {
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             qmodel.dflash2_dir = dflash2_dir;
             qmodel.draft_k = draft_k;
+            qmodel.tp_size = tp_size;
+            qmodel.tp_rank = tp_rank;
+            qmodel.tp_master = tp_master;
             qmodel.load(model_dir, max_seq, max_chunk, max_slots);
+
+            if (tp_size > 1 && tp_rank > 0) {
+                qmodel.run_tp_worker_loop();
+                return 0;
+            }
 
             if (bench_prefill > 0) {
                 std::vector<int32_t> ptoks(bench_prefill);
@@ -187,6 +195,7 @@ int main(int argc, char** argv) {
                 double s = std::chrono::duration<double>(t1 - t0).count();
                 printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
                        bench_prefill, qmodel.max_batch_tokens, s, bench_prefill / s);
+                qmodel.shutdown_tp_workers();
                 return 0;
             }
 
@@ -282,6 +291,7 @@ int main(int argc, char** argv) {
                            (dec_s * 1000.0) / spec_steps,
                            total_draft_ms / spec_steps, total_verify_ms / spec_steps);
                 }
+                qmodel.shutdown_tp_workers();
                 return 0;
             }
 
