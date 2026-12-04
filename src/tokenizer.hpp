@@ -1264,10 +1264,10 @@ inline bool parse_qwen4_xml_tool(const std::string& raw, std::string& fname, std
                     parsed_json = true;
                 }
             } else {
-                if (trimmed == "true") {
+                if (trimmed == "true" || trimmed == "True" || trimmed == "TRUE") {
                     jv = json::Value{json::Value::Bool, true, 0, ""};
                     parsed_json = true;
-                } else if (trimmed == "false") {
+                } else if (trimmed == "false" || trimmed == "False" || trimmed == "FALSE") {
                     jv = json::Value{json::Value::Bool, false, 0, ""};
                     parsed_json = true;
                 } else if (trimmed == "null") {

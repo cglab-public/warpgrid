@@ -186,7 +186,7 @@ public:
     bool use_cuda_graph = true;
     bool profile_stages = false;
     bool fast_fp8 = false;
-    bool batch_spec_enabled = false;
+    bool batch_spec_enabled = true;
 
     // Weights
     __nv_bfloat16* embed_w = nullptr;   // [vocab, D]

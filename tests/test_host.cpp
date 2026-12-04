@@ -3221,6 +3221,28 @@ static void test_qwen4_xml_tool_call_and_multiturn() {
     EXPECT_EQ(pparsed["limit"].as_int(), 50);
     EXPECT_TRUE(pparsed["case_sensitive"].is_bool() && pparsed["case_sensitive"].as_bool());
 
+    // Python-style capitalized True/False coerced for boolean schema fields, kept as string for string schema fields
+    const std::string cap_bool_xml =
+        "<function=grep>\n<parameter=pattern>\nTrue\n</parameter>\n<parameter=case_sensitive>\nFalse\n</parameter>\n</function>";
+    const std::string grep_schema_json = R"([{
+        "type": "function",
+        "function": {
+            "name": "grep",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "case_sensitive": {"type": "boolean"}
+                }
+            }
+        }
+    }])";
+    json::Value grep_tools = json::parse(grep_schema_json);
+    EXPECT_TRUE(ink::parse_qwen4_xml_tool(cap_bool_xml, fname, fargs, &grep_tools));
+    json::Value cbparsed = json::parse(fargs);
+    EXPECT_TRUE(cbparsed["pattern"].is_string() && cbparsed["pattern"].as_str() == "True");
+    EXPECT_TRUE(cbparsed["case_sensitive"].is_bool() && !cbparsed["case_sensitive"].as_bool());
+
     const std::string heredoc_xml =
         "<function=bash>\n<parameter=command>\ncat <<'EOF'\n</parameter>\n</function>\nEOF\n</parameter>\n</function>";
     EXPECT_TRUE(ink::parse_qwen4_xml_tool(heredoc_xml, fname, fargs));
