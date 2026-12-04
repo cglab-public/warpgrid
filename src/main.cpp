@@ -190,6 +190,8 @@ int main(int argc, char** argv) {
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             qmodel.draft_nvfp4 = draft_nvfp4;
             int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
+#elif defined(WARPGRID_METAL)
+            int q4_chunk = max_chunk_explicit ? max_chunk : 1024;
 #else
             int q4_chunk = max_chunk;
 #endif

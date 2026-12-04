@@ -71,42 +71,50 @@ public:
     bool has_vision() const { return false; }
     bool ssd_cache_enabled() const { return false; }
     bool supports_ragged_prefill() const { return false; }
-    int  max_dspark_slots() const { return 0; }
+    int  max_dspark_slots() const;
     bool nvme_ple_enabled() const;
     bool cold_moe_enabled() const;
     int  cold_moe_pool_slots() const;
 
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
-    void set_slot_block_table(int, const int32_t*, int) {}
+    void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);
     void set_common_prefix_pages(int) {}
-    void save_boundary_snapshot(int, int) {}
-    void restore_boundary_snapshot(int, int) {}
+    void save_boundary_snapshot(int slot_id, int snap_id);
+    void restore_boundary_snapshot(int slot_id, int snap_id);
     template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
     template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
-    template <typename... Args> void commit_dspark_context(Args&&...) {}
-    template <typename... Args> void commit_dspark_context_batch(Args&&...) {}
-    template <typename... Args> void draft_tokens(Args&&...) {}
-    template <typename... Args> void draft_tokens_batch(Args&&...) {}
-    template <typename... Args> void forward_verify_greedy(Args&&...) {}
-    template <typename... Args> void forward_batch_verify_greedy(Args&&...) {}
+    void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
+    void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
+                                     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
+                      const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
+    void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
+                            int B, int num_draft, int32_t* h_out_drafts,
+                            const DFlash2SelectParams* h_sel_params = nullptr,
+                            DraftTokenDist* h_out_q = nullptr);
+    void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id = 0);
+    void forward_batch_verify_greedy(const int32_t* h_tokens, const int32_t* h_slots,
+                                     const int32_t* h_positions, int B, int L, int32_t* h_out_tokens);
     SpecVerifyResult forward_verify_sampled(
-        const int32_t*, int, int, float, float, std::mt19937&,
-        const ThinkingBudgetTracker* = nullptr, int = 0,
-        const std::vector<std::vector<std::pair<double, int32_t>>>* = nullptr,
-        float = 0.0f, const DryRepetitionTracker* = nullptr, int = 0) {
-        return {};
-    }
+        const int32_t* h_tokens, int L, int start_pos,
+        float temp, float top_p, std::mt19937& rng,
+        const ThinkingBudgetTracker* think_tracker = nullptr,
+        int top_k = 0,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
+        float min_p = 0.0f,
+        const DryRepetitionTracker* dry_tracker = nullptr,
+        int slot_id = 0);
     void forward_batch_verify_sampled(
-        const int32_t*, const int32_t*, const int32_t*, int, int,
-        const float*, const float*, std::mt19937* const*,
-        const ThinkingBudgetTracker* const*, SpecVerifyResult*,
-        const int* = nullptr,
-        const std::vector<std::vector<std::pair<double, int32_t>>>* const* = nullptr,
-        const float* = nullptr,
-        const DryRepetitionTracker* const* = nullptr) {}
-    template <typename... Args> void rollback_conv_states(Args&&...) {}
-    template <typename... Args> void rollback_conv_states_batch(Args&&...) {}
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, int L,
+        const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* think_trackers, SpecVerifyResult* results,
+        const int* top_ks = nullptr,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists = nullptr,
+        const float* min_ps = nullptr,
+        const DryRepetitionTracker* const* dry_trackers = nullptr);
+    void rollback_conv_states(int accepted_len, int slot_id = 0);
+    void rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B);
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
 
     void reset_profile();
