@@ -3734,6 +3734,35 @@ static void test_qwen4_q2_16gb_resident_plan() {
     }
 }
 
+static void test_qwen4_q3_16gb_cold_moe_plan() {
+    // 16 GB Apple M4 Mac mini (gpu_ws=14.0 GiB -> wired budget = 10.56 GiB):
+    // Qwen4-35B-A3B Q3_G32_SYM_FP8 (moe=12.19 GiB, expert_bytes=1277964) +
+    // NVFP4 dense with BF16 lm_head (FP8-quantizable ~0.50 GiB saved) + BF16 embed (~0.97 GiB NVMe-offloaded) + NVMe PLE
+    // MUST size the Cold-MoE LRU pool to ~7,000+ experts (~68-71% of 10,240 experts resident in RAM)!
+    ink::Qwen4MetalMemoryPlanInput in;
+    in.phys_ram_gib = 16.0;
+    in.gpu_ws_gib = 14.0;
+    in.dense_gib = 2.94;          // ~0.97 GiB NVFP4 dense + 0.99 GiB BF16 lm_head + 0.98 GiB BF16 embed
+    in.fp8_dense_saved_gib = 0.49; // BF16 lm_head -> FP8 E4M3
+    in.embed_gib = 0.98;          // BF16 embed_tokens -> NVMe pread()
+    in.ple_table_gib = 19.07;
+    in.moe_gib = 12.19;
+    in.expert_bytes = 1277964;    // Q3_G32_SYM_FP8 expert (D=2048, inter=512)
+    in.requested_slots = 4;
+    in.requested_seq = 32768;
+    in.requested_chunk = 512;
+
+    auto plan = ink::plan_qwen4_metal_memory(in);
+    EXPECT_TRUE(!plan.budget_impossible);
+    EXPECT_TRUE(plan.gpu_low_mem);
+    EXPECT_TRUE(plan.nvme_ple);
+    EXPECT_TRUE(plan.nvme_embed);
+    EXPECT_TRUE(plan.fp8_dense);
+    EXPECT_TRUE(plan.enable_cold_moe);
+    EXPECT_TRUE(plan.cold_pool_slots >= 6800);
+    EXPECT_TRUE(plan.est_total_gib <= plan.wired_budget_gib + 1e-6);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -3801,6 +3830,7 @@ int main() {
     run_test("test_utf8_stream_prefix_buffering", test_utf8_stream_prefix_buffering);
     run_test("test_qwen4_metal_memory_planner_and_ple_locate", test_qwen4_metal_memory_planner_and_ple_locate);
     run_test("test_qwen4_q2_16gb_resident_plan", test_qwen4_q2_16gb_resident_plan);
+    run_test("test_qwen4_q3_16gb_cold_moe_plan", test_qwen4_q3_16gb_cold_moe_plan);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

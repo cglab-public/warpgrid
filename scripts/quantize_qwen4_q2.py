@@ -284,6 +284,12 @@ def main():
     ap.add_argument("--dst", required=True, help="Output Q2 model directory")
     ap.add_argument("--keep-dense-bf16", action="store_true",
                     help="Keep dense projections + embed + lm_head in BF16 (~5.3 GiB dense instead of ~1.54 GiB)")
+    ap.add_argument("--keep-bf16-lm-head", action="store_true",
+                    help="Keep lm_head.weight in BF16 (auto-quantized to FP8 E4M3 on low-mem Metal for sharper logits)")
+    ap.add_argument("--keep-bf16-embed", action="store_true",
+                    help="Keep embed_tokens.weight in BF16 (auto-offloaded via NVMe pread() on low-mem Metal, saving ~0.25 GiB RAM)")
+    ap.add_argument("--nvfp4-layers", default="",
+                    help="Comma-separated layer indices or ranges to keep in native NVFP4 (e.g. '0,39' or '0-1,38-39')")
     ap.add_argument("--keep-vision", action="store_true",
                     help="Copy model.visual.* and mtp.* tensors instead of dropping them")
     ap.add_argument("--copy-ple", action="store_true",
@@ -352,11 +358,23 @@ def main():
             continue
         dense_names.append(k)
 
+    nvfp4_layers = set()
+    if args.nvfp4_layers.strip():
+        for tok in args.nvfp4_layers.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if "-" in tok:
+                a, b = tok.split("-", 1)
+                nvfp4_layers.update(range(int(a), int(b) + 1))
+            else:
+                nvfp4_layers.add(int(tok))
+
     print(f"[quantize_qwen4_q2] Source: {args.src}")
     print(f"[quantize_qwen4_q2] Output: {args.dst}")
     print(f"[quantize_qwen4_q2] PLE shards ({'copied' if args.copy_ple else 'symlinked'}): {len(ple_shards)}")
-    print(f"[quantize_qwen4_q2] Dense tensors: {len(dense_names)} (quantize_nvfp4={not args.keep_dense_bf16})")
-    print(f"[quantize_qwen4_q2] MoE layers: {len(expert_triplets)}, workers={args.workers}")
+    print(f"[quantize_qwen4_q2] Dense tensors: {len(dense_names)} (quantize_nvfp4={not args.keep_dense_bf16}, keep_bf16_lm_head={args.keep_bf16_lm_head}, keep_bf16_embed={args.keep_bf16_embed})")
+    print(f"[quantize_qwen4_q2] MoE layers: {len(expert_triplets)} (nvfp4_layers={sorted(nvfp4_layers)}), workers={args.workers}")
 
     # 1. Process dense tensors -> model-dense.safetensors
     dense_entries = []
@@ -366,7 +384,12 @@ def main():
 
     def process_dense(name: str):
         meta = reader.info(name)
-        if not args.keep_dense_bf16 and should_quantize_dense_nvfp4(name, meta):
+        skip_nvfp4 = (
+            args.keep_dense_bf16
+            or (args.keep_bf16_lm_head and name == "lm_head.weight")
+            or (args.keep_bf16_embed and name == "model.language_model.embed_tokens.weight")
+        )
+        if not skip_nvfp4 and should_quantize_dense_nvfp4(name, meta):
             w_f32 = reader.read_array(name)
             packed, sc_u8, gscale = quantize_nvfp4(w_f32)
             sample = None
@@ -418,6 +441,12 @@ def main():
 
     def process_expert_matrix(item):
         layer_idx, exp_id, proj, prefix = item
+        if layer_idx in nvfp4_layers:
+            return [
+                (prefix + ".weight", "U8", reader.info(prefix + ".weight")["shape"], reader.read_raw(prefix + ".weight")),
+                (prefix + ".weight_scale", "F8_E4M3", reader.info(prefix + ".weight_scale")["shape"], reader.read_raw(prefix + ".weight_scale")),
+                (prefix + ".weight_scale_2", "F32", reader.info(prefix + ".weight_scale_2")["shape"], reader.read_raw(prefix + ".weight_scale_2")),
+            ], None
         w_u8 = reader.read_array(prefix + ".weight")
         sc_u8 = reader.read_array(prefix + ".weight_scale")
         gs = float(reader.read_array(prefix + ".weight_scale_2"))

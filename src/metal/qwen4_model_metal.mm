@@ -209,9 +209,10 @@ struct MetalQ4LayerWeights {
     MetalQ4Linear shared_down_proj;
     MetalQ4Linear shared_expert_gate;
 
-    // MoE routed experts (NVFP4 or Q2_G32_SYM_FP8, packed [E, ...], or cold-streamed via global LRU pool)
+    // MoE routed experts (NVFP4, Q3_G32_SYM_FP8, or Q2_G32_SYM_FP8, packed [E, ...], or cold-streamed via global LRU pool)
     bool moe_cold = false;
     bool moe_is_q2 = false;
+    bool moe_is_q3 = false;
     std::vector<ColdExpertSlices> cold_experts;
     id<MTLBuffer> w_gate = nil;
     id<MTLBuffer> w_gate_sc = nil;
@@ -314,15 +315,21 @@ struct Qwen4Model::Impl {
     id<MTLComputePipelineState> pso_moe_nvfp4_down_2row = nil;
     id<MTLComputePipelineState> pso_moe_q2_gate_up = nil;
     id<MTLComputePipelineState> pso_moe_q2_down = nil;
+    id<MTLComputePipelineState> pso_moe_q3_gate_up = nil;
+    id<MTLComputePipelineState> pso_moe_q3_down = nil;
     id<MTLComputePipelineState> pso_moe_group_sort = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_gate_up_grouped = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_down_grouped = nil;
     id<MTLComputePipelineState> pso_moe_q2_gate_up_grouped = nil;
     id<MTLComputePipelineState> pso_moe_q2_down_grouped = nil;
+    id<MTLComputePipelineState> pso_moe_q3_gate_up_grouped = nil;
+    id<MTLComputePipelineState> pso_moe_q3_down_grouped = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_gate_up_mpp64 = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_down_mpp64 = nil;
     id<MTLComputePipelineState> pso_moe_q2_gate_up_mpp64 = nil;
     id<MTLComputePipelineState> pso_moe_q2_down_mpp64 = nil;
+    id<MTLComputePipelineState> pso_moe_q3_gate_up_mpp64 = nil;
+    id<MTLComputePipelineState> pso_moe_q3_down_mpp64 = nil;
     id<MTLComputePipelineState> pso_moe_down_reduce = nil;
     id<MTLComputePipelineState> pso_swiglu = nil;
     id<MTLComputePipelineState> pso_add_gated_shared = nil;
@@ -510,6 +517,7 @@ struct Qwen4Model::Impl {
     bool nvme_ple_active = false;
     bool cold_moe_active = false;
     bool moe_is_q2 = false;
+    bool moe_is_q3 = false;
     int cold_pool_slots = 0;
     size_t gate_w_one = 0;
     size_t gate_sc_one = 0;
@@ -678,15 +686,21 @@ struct Qwen4Model::Impl {
         pso_moe_nvfp4_down_2row = make_pso("qwen4_moe_nvfp4_down_2row_kernel");
         pso_moe_q2_gate_up = make_pso("qwen4_moe_q2_gate_up_kernel");
         pso_moe_q2_down = make_pso("qwen4_moe_q2_down_kernel");
+        pso_moe_q3_gate_up = make_pso("qwen4_moe_q3_gate_up_kernel");
+        pso_moe_q3_down = make_pso("qwen4_moe_q3_down_kernel");
         pso_moe_group_sort = make_pso("qwen4_moe_group_sort_kernel");
         pso_moe_nvfp4_gate_up_grouped = make_pso("qwen4_moe_nvfp4_gate_up_grouped_kernel");
         pso_moe_nvfp4_down_grouped = make_pso("qwen4_moe_nvfp4_down_grouped_kernel");
         pso_moe_q2_gate_up_grouped = make_pso("qwen4_moe_q2_gate_up_grouped_kernel");
         pso_moe_q2_down_grouped = make_pso("qwen4_moe_q2_down_grouped_kernel");
+        pso_moe_q3_gate_up_grouped = make_pso("qwen4_moe_q3_gate_up_grouped_kernel");
+        pso_moe_q3_down_grouped = make_pso("qwen4_moe_q3_down_grouped_kernel");
         pso_moe_nvfp4_gate_up_mpp64 = make_pso("qwen4_moe_nvfp4_gate_up_mpp64_kernel", true);
         pso_moe_nvfp4_down_mpp64 = make_pso("qwen4_moe_nvfp4_down_mpp64_kernel", true);
         pso_moe_q2_gate_up_mpp64 = make_pso("qwen4_moe_q2_gate_up_mpp64_kernel", true);
         pso_moe_q2_down_mpp64 = make_pso("qwen4_moe_q2_down_mpp64_kernel", true);
+        pso_moe_q3_gate_up_mpp64 = make_pso("qwen4_moe_q3_gate_up_mpp64_kernel", true);
+        pso_moe_q3_down_mpp64 = make_pso("qwen4_moe_q3_down_mpp64_kernel", true);
         pso_moe_down_reduce = make_pso("qwen4_moe_down_reduce_kernel");
         pso_swiglu = make_pso("qwen4_swiglu_kernel");
         pso_add_gated_shared = make_pso("qwen4_add_gated_shared_kernel");
@@ -1677,10 +1691,11 @@ struct Qwen4Model::Impl {
                 encode_linear(e_sh, b_mixed, 0, lw.shared_expert_gate, b_shared_glogit, 0, nil, 0, T, 1u, D, false);
             };
 
-            id<MTLComputePipelineState> pso_moe_gu = lw.moe_is_q2 ? pso_moe_q2_gate_up : pso_moe_nvfp4_gate_up_2row;
-            id<MTLComputePipelineState> pso_moe_dn = lw.moe_is_q2 ? pso_moe_q2_down : pso_moe_nvfp4_down_2row;
-            const uint32_t moe_gu_tiles = lw.moe_is_q2 ? ((inter + 3u) / 4u) : ((inter + 7u) / 8u);
-            const uint32_t moe_dn_tiles = lw.moe_is_q2 ? ((D + 3u) / 4u) : ((D + 7u) / 8u);
+            const bool moe_is_q = lw.moe_is_q2 || lw.moe_is_q3;
+            id<MTLComputePipelineState> pso_moe_gu = lw.moe_is_q3 ? pso_moe_q3_gate_up : (lw.moe_is_q2 ? pso_moe_q2_gate_up : pso_moe_nvfp4_gate_up_2row);
+            id<MTLComputePipelineState> pso_moe_dn = lw.moe_is_q3 ? pso_moe_q3_down : (lw.moe_is_q2 ? pso_moe_q2_down : pso_moe_nvfp4_down_2row);
+            const uint32_t moe_gu_tiles = moe_is_q ? ((inter + 3u) / 4u) : ((inter + 7u) / 8u);
+            const uint32_t moe_dn_tiles = moe_is_q ? ((D + 3u) / 4u) : ((D + 7u) / 8u);
             bool shared_dispatched = false;
             if (lw.moe_cold) {
                 // Flush router outputs to host, stage missing experts via LRU pool + pread(), then run MoE.
@@ -1866,7 +1881,7 @@ struct Qwen4Model::Impl {
                     }
                 }
             } else if (T >= 16u && E <= 256u && (D % 512u) == 0u && (inter % 512u) == 0u &&
-                       (!lw.moe_is_q2 || (D % 1024u) == 0u) && b_moe_down_tmp != nil) {
+                       (!moe_is_q || (D % 1024u) == 0u) && b_moe_down_tmp != nil) {
                 Q4MoeGroupSortParams sp{T, K, E};
                 [enc setComputePipelineState:pso_moe_group_sort];
                 [enc setBuffer:b_topk_ids offset:0 atIndex:0];
@@ -1878,17 +1893,19 @@ struct Qwen4Model::Impl {
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 Q4MoeNvfp4Params p{D, inter, K, E};
-                const bool use_mpp64 = lw.moe_is_q2
-                    ? (pso_moe_q2_gate_up_mpp64 != nil && pso_moe_q2_down_mpp64 != nil && (D % 64u) == 0u && (inter % 64u) == 0u)
-                    : (pso_moe_nvfp4_gate_up_mpp64 != nil && pso_moe_nvfp4_down_mpp64 != nil && (D % 64u) == 0u && (inter % 64u) == 0u);
+                const bool use_mpp64 = lw.moe_is_q3
+                    ? (pso_moe_q3_gate_up_mpp64 != nil && pso_moe_q3_down_mpp64 != nil && (D % 64u) == 0u && (inter % 64u) == 0u)
+                    : (lw.moe_is_q2
+                        ? (pso_moe_q2_gate_up_mpp64 != nil && pso_moe_q2_down_mpp64 != nil && (D % 64u) == 0u && (inter % 64u) == 0u)
+                        : (pso_moe_nvfp4_gate_up_mpp64 != nil && pso_moe_nvfp4_down_mpp64 != nil && (D % 64u) == 0u && (inter % 64u) == 0u));
                 id<MTLComputePipelineState> pso_gu_grp = use_mpp64
-                    ? (lw.moe_is_q2 ? pso_moe_q2_gate_up_mpp64 : pso_moe_nvfp4_gate_up_mpp64)
-                    : (lw.moe_is_q2 ? pso_moe_q2_gate_up_grouped : pso_moe_nvfp4_gate_up_grouped);
+                    ? (lw.moe_is_q3 ? pso_moe_q3_gate_up_mpp64 : (lw.moe_is_q2 ? pso_moe_q2_gate_up_mpp64 : pso_moe_nvfp4_gate_up_mpp64))
+                    : (lw.moe_is_q3 ? pso_moe_q3_gate_up_grouped : (lw.moe_is_q2 ? pso_moe_q2_gate_up_grouped : pso_moe_nvfp4_gate_up_grouped));
                 id<MTLComputePipelineState> pso_dn_grp = use_mpp64
-                    ? (lw.moe_is_q2 ? pso_moe_q2_down_mpp64 : pso_moe_nvfp4_down_mpp64)
-                    : (lw.moe_is_q2 ? pso_moe_q2_down_grouped : pso_moe_nvfp4_down_grouped);
-                uint32_t gu_y = use_mpp64 ? ((inter + 63u) / 64u) : (lw.moe_is_q2 ? ((inter + 3u) / 4u) : ((inter + 7u) / 8u));
-                uint32_t dn_y = use_mpp64 ? ((D + 63u) / 64u) : (lw.moe_is_q2 ? ((D + 3u) / 4u) : ((D + 7u) / 8u));
+                    ? (lw.moe_is_q3 ? pso_moe_q3_down_mpp64 : (lw.moe_is_q2 ? pso_moe_q2_down_mpp64 : pso_moe_nvfp4_down_mpp64))
+                    : (lw.moe_is_q3 ? pso_moe_q3_down_grouped : (lw.moe_is_q2 ? pso_moe_q2_down_grouped : pso_moe_nvfp4_down_grouped));
+                uint32_t gu_y = use_mpp64 ? ((inter + 63u) / 64u) : (moe_is_q ? ((inter + 3u) / 4u) : ((inter + 7u) / 8u));
+                uint32_t dn_y = use_mpp64 ? ((D + 63u) / 64u) : (moe_is_q ? ((D + 3u) / 4u) : ((D + 7u) / 8u));
 
                 [enc setComputePipelineState:pso_gu_grp];
                 [enc setBuffer:b_mixed offset:0 atIndex:0];
@@ -1928,7 +1945,7 @@ struct Qwen4Model::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((T * D + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 prof_mark(kProfMoE);
-            } else if (T == 1u && !lw.moe_is_q2 && D <= 2048u && inter <= 512u && K <= 8u) {
+            } else if (T == 1u && !moe_is_q && D <= 2048u && inter <= 512u && K <= 8u) {
                 Q4MoeNvfp4Params p{D, inter, K, E};
                 [enc setComputePipelineState:pso_moe_nvfp4_gate_up_t1];
                 [enc setBuffer:b_mixed offset:0 atIndex:0];
@@ -2140,13 +2157,28 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         const int E = cfg.num_experts;
         const int D = cfg.hidden_size;
         const int inter = cfg.moe_intermediate_size;
-        const bool checkpoint_moe_q2 =
-            st.has("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_q2");
+        int n_q3_layers = 0, n_q2_layers = 0;
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            std::string ep0 = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.0.gate_proj";
+            if (st.has(ep0 + ".weight_q3")) ++n_q3_layers;
+            else if (st.has(ep0 + ".weight_q2")) ++n_q2_layers;
+        }
+        const bool checkpoint_moe_q3 = (n_q3_layers > 0);
+        const bool checkpoint_moe_q2 = (!checkpoint_moe_q3 && n_q2_layers > 0);
+        impl_->moe_is_q3 = checkpoint_moe_q3;
         impl_->moe_is_q2 = checkpoint_moe_q2;
-        const size_t gate_w_one = checkpoint_moe_q2 ? ((size_t)inter * (D / 4)) : ((size_t)inter * (D / 2));
-        const size_t gate_sc_one = checkpoint_moe_q2 ? ((size_t)inter * (D / 32)) : ((size_t)inter * (D / 16));
-        const size_t down_w_one = checkpoint_moe_q2 ? ((size_t)D * (inter / 4)) : ((size_t)D * (inter / 2));
-        const size_t down_sc_one = checkpoint_moe_q2 ? ((size_t)D * (inter / 32)) : ((size_t)D * (inter / 16));
+        const size_t gate_w_one = checkpoint_moe_q3 ? ((size_t)inter * (3u * (size_t)D / 8u))
+                                : (checkpoint_moe_q2 ? ((size_t)inter * ((size_t)D / 4u))
+                                                     : ((size_t)inter * ((size_t)D / 2u)));
+        const size_t gate_sc_one = (checkpoint_moe_q3 || checkpoint_moe_q2)
+                                 ? ((size_t)inter * ((size_t)D / 32u))
+                                 : ((size_t)inter * ((size_t)D / 16u));
+        const size_t down_w_one = checkpoint_moe_q3 ? ((size_t)D * (3u * (size_t)inter / 8u))
+                                : (checkpoint_moe_q2 ? ((size_t)D * ((size_t)inter / 4u))
+                                                     : ((size_t)D * ((size_t)inter / 2u)));
+        const size_t down_sc_one = (checkpoint_moe_q3 || checkpoint_moe_q2)
+                                 ? ((size_t)D * ((size_t)inter / 32u))
+                                 : ((size_t)D * ((size_t)inter / 16u));
         impl_->gate_w_one = gate_w_one;
         impl_->gate_sc_one = gate_sc_one;
         impl_->down_w_one = down_w_one;
@@ -2283,7 +2315,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         fprintf(stderr, "[warpgrid-qwen4-metal] Loading %s on %s (RAM=%.1f GiB, ws=%.2f GiB, dense=%.2f GiB, moe=%.2f GiB [%s], layers=%d: %d linear + %d full, E=%d top-%d, hc=%d, max_seq=%d, slots=%d, low_mem=%d, fp8_dense=%d, nvme_embed=%d, nvme_ple=%d, cold_moe=%d)\n",
                 model_dir.c_str(), impl_->dev.name.UTF8String,
                 pin.phys_ram_gib, pin.gpu_ws_gib, pin.dense_gib, pin.moe_gib,
-                checkpoint_moe_q2 ? "Q2_G32" : "NVFP4",
+                checkpoint_moe_q3 ? "Q3_G32" : (checkpoint_moe_q2 ? "Q2_G32" : "NVFP4"),
                 cfg.num_hidden_layers, cfg.num_linear_layers(), cfg.num_full_layers(),
                 cfg.num_experts, cfg.num_experts_per_tok, cfg.hc_count, max_seq_len, max_slots,
                 impl_->gpu_low_mem ? 1 : 0, impl_->fp8_dense_active ? 1 : 0,
@@ -2557,14 +2589,33 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             lw.shared_down_proj = load_linear(mp + ".shared_expert.down_proj.weight");
             lw.shared_expert_gate = load_linear(mp + ".shared_expert_gate.weight", false);
 
-            lw.moe_is_q2 = st.has(mp + ".experts.0.gate_proj.weight_q2");
+            lw.moe_is_q3 = st.has(mp + ".experts.0.gate_proj.weight_q3");
+            lw.moe_is_q2 = !lw.moe_is_q3 && st.has(mp + ".experts.0.gate_proj.weight_q2");
+            const size_t l_gate_w = lw.moe_is_q3 ? ((size_t)inter * (3u * (size_t)D / 8u))
+                                  : (lw.moe_is_q2 ? ((size_t)inter * ((size_t)D / 4u))
+                                                  : ((size_t)inter * ((size_t)D / 2u)));
+            const size_t l_gate_sc = (lw.moe_is_q3 || lw.moe_is_q2)
+                                   ? ((size_t)inter * ((size_t)D / 32u))
+                                   : ((size_t)inter * ((size_t)D / 16u));
+            const size_t l_down_w = lw.moe_is_q3 ? ((size_t)D * (3u * (size_t)inter / 8u))
+                                  : (lw.moe_is_q2 ? ((size_t)D * ((size_t)inter / 4u))
+                                                  : ((size_t)D * ((size_t)inter / 2u)));
+            const size_t l_down_sc = (lw.moe_is_q3 || lw.moe_is_q2)
+                                   ? ((size_t)D * ((size_t)inter / 32u))
+                                   : ((size_t)D * ((size_t)inter / 16u));
+            const char* w_suf  = lw.moe_is_q3 ? ".weight_q3"         : (lw.moe_is_q2 ? ".weight_q2"         : ".weight");
+            const char* sc_suf = lw.moe_is_q3 ? ".weight_q3_scale"   : (lw.moe_is_q2 ? ".weight_q2_scale"   : ".weight_scale");
+            const char* gs_suf = lw.moe_is_q3 ? ".weight_q3_scale_2" : (lw.moe_is_q2 ? ".weight_q2_scale_2" : ".weight_scale_2");
             if (impl_->cold_moe_active && l >= mem_plan.num_resident_moe_layers) {
+                if (l_gate_w != gate_w_one || l_gate_sc != gate_sc_one ||
+                    l_down_w != down_w_one || l_down_sc != down_sc_one) {
+                    throw std::runtime_error(
+                        "Mixed MoE quantization in Cold-MoE layer " + std::to_string(l) +
+                        " does not match global Cold-MoE pool format");
+                }
                 lw.moe_cold = true;
                 lw.cold_experts.resize(E);
                 const std::string exp_base = mp + ".experts.";
-                const char* w_suf  = lw.moe_is_q2 ? ".weight_q2"         : ".weight";
-                const char* sc_suf = lw.moe_is_q2 ? ".weight_q2_scale"   : ".weight_scale";
-                const char* gs_suf = lw.moe_is_q2 ? ".weight_q2_scale_2" : ".weight_scale_2";
                 for (int e = 0; e < E; ++e) {
                     const std::string ep = exp_base + std::to_string(e);
                     auto& es = lw.cold_experts[static_cast<size_t>(e)];
@@ -2580,13 +2631,6 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 }
             } else {
                 lw.moe_cold = false;
-                const size_t l_gate_w = lw.moe_is_q2 ? ((size_t)inter * (D / 4)) : ((size_t)inter * (D / 2));
-                const size_t l_gate_sc = lw.moe_is_q2 ? ((size_t)inter * (D / 32)) : ((size_t)inter * (D / 16));
-                const size_t l_down_w = lw.moe_is_q2 ? ((size_t)D * (inter / 4)) : ((size_t)D * (inter / 2));
-                const size_t l_down_sc = lw.moe_is_q2 ? ((size_t)D * (inter / 32)) : ((size_t)D * (inter / 16));
-                const char* w_suf  = lw.moe_is_q2 ? ".weight_q2"         : ".weight";
-                const char* sc_suf = lw.moe_is_q2 ? ".weight_q2_scale"   : ".weight_scale";
-                const char* gs_suf = lw.moe_is_q2 ? ".weight_q2_scale_2" : ".weight_scale_2";
 
                 // Pack all E routed experts contiguously into shared MTLBuffers
                 lw.w_gate    = impl_->alloc_buf((size_t)E * l_gate_w);
