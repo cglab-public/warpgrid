@@ -1,0 +1,251 @@
+# `warpgrid` Platform & Model Recipes
+
+Ready-to-run launch recipes for **`Qwen4-35B-A3B`** (`RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`) and **`Inkling-2-Mini`** (`thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2`) across all 5 supported platforms.
+
+Every script in [`recipes/`](recipes/) is executable, defaults to **lossless checkpoint weights** and **safe sampling defaults**, and accepts environment overrides (`MODEL_DIR`, `DFLASH2_DIR`, `PORT`, `MAX_SLOTS`, `MAX_SEQ_LEN`, `MAX_CHUNK`, `MODE`, plus extra CLI args via `"$@"`).
+
+---
+
+## Quick Matrix
+
+| Platform | Backend / Build | `Qwen4-35B-A3B` | `Inkling-2-Mini` |
+|---|---|---|---|
+| **2× NVIDIA DGX Spark (`TP=2`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4-dgx-spark-tp2.sh`](recipes/qwen4-dgx-spark-tp2.sh) | [`recipes/inkling-dgx-spark-tp2.sh`](recipes/inkling-dgx-spark-tp2.sh) |
+| **NVIDIA RTX PRO 6000 Blackwell** | CUDA `sm_120a` (`make -j ARCH=sm_120a`) | [`recipes/qwen4-rtx-pro-6000.sh`](recipes/qwen4-rtx-pro-6000.sh) | [`recipes/inkling-rtx-pro-6000.sh`](recipes/inkling-rtx-pro-6000.sh) |
+| **AMD Instinct MI350X** | ROCm/HIP (`make -j ROCM=1 ROCM_ARCH=gfx950`) | [`recipes/qwen4-mi350x-rocm.sh`](recipes/qwen4-mi350x-rocm.sh) | [`recipes/inkling-mi350x-rocm.sh`](recipes/inkling-mi350x-rocm.sh) |
+| **Apple M5 Max 128 GB** | Metal 4 (`make -j`) | [`recipes/qwen4-m5max-128gb.sh`](recipes/qwen4-m5max-128gb.sh) | [`recipes/inkling-m5max-128gb.sh`](recipes/inkling-m5max-128gb.sh) |
+| **Apple M4 Mac mini 16 GB** | Metal (`make -j`) | [`recipes/qwen4-macmini-16gb-native.sh`](recipes/qwen4-macmini-16gb-native.sh) (native NVFP4)<br>[`recipes/qwen4-macmini-16gb-q2.sh`](recipes/qwen4-macmini-16gb-q2.sh) (100% RAM Q2) | [`recipes/inkling-macmini-16gb-q3.sh`](recipes/inkling-macmini-16gb-q3.sh) (`Q3` + `--kv-int4`) |
+
+---
+
+## Lossless Defaults vs Opt-In Speed & Sampling Flags
+
+`warpgrid` separates **lossless defaults** from **opt-in speed/prose flags** so coding agents, tool calls, and deterministic benchmarks are never silently degraded:
+
+| Tier | Flags | What It Does | When to Use |
+|---|---|---|---|
+| **Lossless Default** | *(none)* | Exact checkpoint weights (NVFP4/MXFP8 MoE + BF16 dense/head/KV), **DRY OFF (`--dry-multiplier 0.0`)** | Default for coding agents, tool calling, evaluations, and deterministic `temp=0` runs |
+| **Opt-in Draft NVFP4** *(CUDA Qwen4)* | `--draft-nvfp4` (`MODE=draft-nvfp4`) | Quantizes only the DFlash2 drafter + draft LM head to NVFP4; **target model stays 100% lossless** | Faster speculative decode on CUDA with exact target distribution parity |
+| **Opt-in Fast FP8** *(Lossy)* | `--fast-fp8` (`MODE=fast-fp8`) | Quantizes dense/HC/shared/LM-head + drafter to NVFP4 and enables FP8 KV cache | Maximum throughput when minor quantization drift is acceptable |
+| **Opt-in Prose DRY** | `--dry-multiplier 0.8 --dry-allowed-length 8` | Suppresses long repetitive prose loops (`dry_allowed_length=8` avoids short identifier collisions) | Long-form creative writing only — **do not enable for coding/CLI workloads** |
+
+> **Safe DRY Guarantee:** DRY is disabled by default (`0.0`) for **all models** (`Qwen4-35B-A3B` and `Inkling-2-Mini`). Even if a server is started with `--dry-multiplier <val>`, greedy requests (`temperature: 0.0`) automatically bypass server-default DRY unless the caller explicitly passes `dry_multiplier` in the request JSON.
+
+---
+
+## Model Downloads
+
+```bash
+# Qwen4-35B-A3B + DFlash2 drafter
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./Qwen4-35B-A3B-NVFP4
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./Qwen4-35B-A3B-Dflash2
+
+# Inkling-2-Mini + DFlash2 drafter
+hf download thinkingmachines/Inkling-2-Mini --local-dir ./Inkling-2-Mini
+hf download incoai/Inkling-2-Mini-DFlash2 --local-dir ./Inkling-2-Mini-DFlash2
+
+# Inkling-2-Mini Q3 (for 16 GB Apple Silicon Macs)
+hf download cglab-org/Inkling-2-Mini-Q3-warpgrid --local-dir ./Inkling-2-Mini-Q3
+```
+
+---
+
+## 1. CUDA — 2× NVIDIA DGX Spark (`TP=2`, `sm_121a`)
+
+Build on both nodes:
+```bash
+make -j ARCH=sm_121a
+```
+
+Set your RoCE interface and HCA names (`ip -br a`, `ibv_devinfo`). If `libnccl.so.2` is not in the default dynamic linker path, set `WARPGRID_NCCL_LIB=/path/to/libnccl.so.2`.
+
+```bash
+# Qwen4-35B-A3B (lossless default, DFlash2 k=7)
+# Worker (Rank 1):
+TP_RANK=1 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+  ./recipes/qwen4-dgx-spark-tp2.sh
+# Master (Rank 0, serves HTTP/SSE on :8888):
+TP_RANK=0 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+  ./recipes/qwen4-dgx-spark-tp2.sh
+
+# Opt-in speed tiers (pass the same MODE on both ranks):
+#   MODE=draft-nvfp4  -> NVFP4 DFlash2 drafter, lossless target
+#   MODE=fast-fp8     -> NVFP4 dense/head/drafter + FP8 KV
+MODE=draft-nvfp4 TP_RANK=0 TP_MASTER=192.168.100.59:29500 ./recipes/qwen4-dgx-spark-tp2.sh
+```
+
+```bash
+# Inkling-2-Mini (lossless default, DFlash2 k=7; or MODE=fast-fp8)
+TP_RANK=1 TP_MASTER=192.168.100.59:29500 ./recipes/inkling-dgx-spark-tp2.sh
+TP_RANK=0 TP_MASTER=192.168.100.59:29500 ./recipes/inkling-dgx-spark-tp2.sh
+```
+
+---
+
+## 2. CUDA — NVIDIA RTX PRO 6000 Blackwell (`sm_120a`, AWS `g7e.4xlarge`)
+
+Single-GPU 96 GiB GDDR7 workstation/cloud node for high-concurrency serving.
+
+```bash
+make -j ARCH=sm_120a
+
+# Qwen4-35B-A3B (8 slots x 131K ctx; MODE=lossless | draft-nvfp4 | fast-fp8)
+./recipes/qwen4-rtx-pro-6000.sh
+MODE=fast-fp8 MAX_SLOTS=16 ./recipes/qwen4-rtx-pro-6000.sh
+
+# Inkling-2-Mini (16 slots x 139K ctx; MODE=lossless | fast-fp8)
+./recipes/inkling-rtx-pro-6000.sh
+MODE=fast-fp8 MAX_SLOTS=24 ./recipes/inkling-rtx-pro-6000.sh
+```
+
+---
+
+## 3. ROCm — AMD Instinct MI350X (`ROCM=1`, 288 GiB HBM3E)
+
+```bash
+# ROCm 7.x (native CDNA 4 gfx950):
+make -j ROCM=1 ROCM_ARCH=gfx950
+
+# ROCm 6.4.4 compatibility note:
+# ROCm 6.4.4 lacks native gfx950 ISA codegen; compile for gfx942 and override at runtime:
+#   make -j ROCM=1 ROCM_ARCH=gfx942
+#   HSA_OVERRIDE_GFX_VERSION=9.4.2 ./recipes/qwen4-mi350x-rocm.sh
+
+# Qwen4-35B-A3B (lossless default + HIP-Graph DFlash2 k=7; or MODE=fast-fp8)
+./recipes/qwen4-mi350x-rocm.sh
+
+# Inkling-2-Mini (16 slots default, scales up to MAX_SLOTS=64; or MODE=fast-fp8)
+./recipes/inkling-mi350x-rocm.sh
+```
+
+---
+
+## 4. Metal — Apple M5 Max 128 GB (100% Resident)
+
+```bash
+make -j
+
+# Qwen4-35B-A3B (100% resident lossless default; or MODE=fast-fp8)
+./recipes/qwen4-m5max-128gb.sh
+MODE=fast-fp8 ./recipes/qwen4-m5max-128gb.sh
+
+# Inkling-2-Mini (100% resident lossless default, DFlash2 k=6; or MODE=kv-int4 for 4-bit global KV)
+./recipes/inkling-m5max-128gb.sh
+MODE=kv-int4 ./recipes/inkling-m5max-128gb.sh
+```
+
+---
+
+## 5. Metal — Apple M4 Mac mini 16 GB
+
+On 16 GB Macs, raising the Metal wired-memory limit before launching avoids unnecessary eviction:
+```bash
+sudo sysctl -w iogpu.wired_limit_mb=14336
+```
+
+### Option A: `Qwen4-35B-A3B` — 100%-RAM-Resident `Q2_G32_SYM_FP8` (Recommended for 16 GB)
+
+Quantize the native `RadixArk/Qwen4-35B-A3B-NVFP4` checkpoint offline using [`scripts/quantize_qwen4_q2.py`](scripts/quantize_qwen4_q2.py). All 40 MoE layers (10,240 routed experts) + NVFP4 dense weights fit in RAM (**`cold_moe=0`**, **`nvme_ple=1`**):
+
+- **`1.52 GiB`** NVFP4 dense weights (embeddings, LM head, attention, DeltaNet, shared experts)
+- **`8.44 GiB`** `Q2_G32_SYM_FP8` routed MoE experts
+- **`19.07 GiB`** FP8 PLE n-gram shards kept on NVMe (symlinked, streamed via `pread()`)
+- **`10.43 GiB`** total wired RAM footprint (`cold_moe=0`, `nvme_ple=1`, zero MoE disk reads)
+
+```bash
+# Step 1: One-time offline quantization (~2-4 min on Apple Silicon)
+uv run --with numpy python3 scripts/quantize_qwen4_q2.py \
+  --src ./Qwen4-35B-A3B-NVFP4 \
+  --dst ./Qwen4-35B-A3B-Q2
+
+# Step 2: Serve 100% RAM-resident at 16K context
+./recipes/qwen4-macmini-16gb-q2.sh
+
+# Or run quantize + serve in one command:
+QUANTIZE=1 SRC_MODEL_DIR=./Qwen4-35B-A3B-NVFP4 ./recipes/qwen4-macmini-16gb-q2.sh
+```
+
+> **256 GB Mac mini Disk-Saving Tip:** By default, `quantize_qwen4_q2.py` symlinks the 5 FP8 PLE shards from `--src`. If your SSD is tight, pass `--copy-ple` (or `COPY_PLE=1 QUANTIZE=1 ./recipes/qwen4-macmini-16gb-q2.sh`) and then delete the original `./Qwen4-35B-A3B-NVFP4` directory — keeping only the 5 FP8 PLE shards (`19.07 GiB`) + the `~10 GiB` Q2/dense shards cuts disk usage from `~44 GiB` down to `~29.5 GiB` (**saving ~13.5 GiB**).
+
+### Option B: `Qwen4-35B-A3B` — Native NVFP4 (Auto `nvme_ple=1` + `cold_moe=1`)
+
+Runs the unmodified `RadixArk/Qwen4-35B-A3B-NVFP4` checkpoint at 16K context with automatic NVMe PLE + Cold-MoE tiering inside the 66% RAM wired budget:
+
+```bash
+./recipes/qwen4-macmini-16gb-native.sh
+```
+
+### Option C: `Inkling-2-Mini-Q3` — 131K Context (`--kv-int4` + `--ssd-cache`)
+
+Fits 131,072 context in `1.56 GiB` KV with persistent NVMe prefix rehydration (`~585–850 ms` for 15K prompt):
+
+```bash
+./recipes/inkling-macmini-16gb-q3.sh
+```
+
+---
+
+## Coding Agent Client Configuration (`omp` & `pi.dev`)
+
+> **Important `contextWindow` / `maxTokens` Rule:** Always set `contextWindow` to match your server's `--max-seq-len` (e.g., `131072` on DGX Spark / M5 Max / RTX PRO 6000 / MI350X, or `16384` on 16 GB Mac mini Qwen4) and set `maxTokens` to a sane per-turn generation cap (e.g., `8192` or `16384`, strictly smaller than `contextWindow`). If a client has a mismatched tiny `contextWindow` (such as `4096` or `8192`) while sending a 10K prompt, it may clamp `max_tokens` down to `1` and silently truncate every reply!
+
+### `omp` (`~/.omp/agent/models.yml`)
+
+```yaml
+providers:
+  warpgrid:
+    baseUrl: http://127.0.0.1:8888/v1
+    api: openai-completions
+    apiKey: local-dummy-key
+    models:
+      - id: Qwen4-35B-A3B
+        name: Qwen4-35B-A3B (warpgrid)
+        reasoning: true
+        input: [text]
+        contextWindow: 131072   # set to 16384 when serving on 16 GB Mac mini
+        maxTokens: 16384        # set to 4096 when contextWindow is 16384
+        compat:
+          supportsDeveloperRole: false
+          supportsReasoningEffort: false
+      - id: Inkling-2-Mini
+        name: Inkling-2-Mini (warpgrid)
+        reasoning: true
+        input: [text, image]
+        contextWindow: 131072
+        maxTokens: 16384
+        compat:
+          supportsDeveloperRole: false
+          supportsReasoningEffort: false
+```
+
+### `pi.dev` (`~/.pi/agent/models.json`)
+
+```json
+{
+  "providers": {
+    "warpgrid": {
+      "baseUrl": "http://127.0.0.1:8888/v1",
+      "api": "openai-completions",
+      "apiKey": "local-dummy-key",
+      "models": [
+        {
+          "id": "Qwen4-35B-A3B",
+          "name": "Qwen4-35B-A3B (warpgrid)",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 131072,
+          "maxTokens": 16384
+        },
+        {
+          "id": "Inkling-2-Mini",
+          "name": "Inkling-2-Mini (warpgrid)",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 131072,
+          "maxTokens": 16384
+        }
+      ]
+    }
+  }
+}
+```

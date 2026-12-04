@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Inkling-2-Mini on AMD Instinct MI350X (288 GiB HBM3E, ROCm/HIP).
+#
+# Build:
+#   ROCm 7.x (native CDNA 4):     make -j ROCM=1 ROCM_ARCH=gfx950
+#   ROCm 6.4.4 (compat fallback): make -j ROCM=1 ROCM_ARCH=gfx942
+#
+# Note for ROCm 6.4.4 on MI350X:
+#   Build with ROCM_ARCH=gfx942 and set HSA_OVERRIDE_GFX_VERSION=9.4.2 at runtime:
+#     HSA_OVERRIDE_GFX_VERSION=9.4.2 ./recipes/inkling-mi350x-rocm.sh
+#
+# Speed tiers (set MODE=...):
+#   MODE=lossless  (default) Official NVFP4/MXFP8 MoE + BF16/FP8 dense & head
+#   MODE=fast-fp8  Opt-in lossy speed tier (up to 64 concurrent slots with HIP Graphs)
+set -euo pipefail
+
+WARPGRID_BIN="${WARPGRID_BIN:-./warpgrid}"
+MODEL_DIR="${MODEL_DIR:-./Inkling-2-Mini}"
+DFLASH2_DIR="${DFLASH2_DIR:-./Inkling-2-Mini-DFlash2}"
+DRAFT_K="${DRAFT_K:-7}"
+PORT="${PORT:-8888}"
+MAX_SLOTS="${MAX_SLOTS:-16}"
+MAX_SEQ_LEN="${MAX_SEQ_LEN:-139264}"
+MAX_CHUNK="${MAX_CHUNK:-4096}"
+MODE="${MODE:-lossless}"
+
+if [[ -n "${HSA_OVERRIDE_GFX_VERSION:-}" ]]; then
+    export HSA_OVERRIDE_GFX_VERSION
+fi
+
+ARGS=(
+    --model "${MODEL_DIR}"
+    --served-model-name "${SERVED_MODEL_NAME:-Inkling-2-Mini}"
+    --port "${PORT}"
+    --max-slots "${MAX_SLOTS}"
+    --max-seq-len "${MAX_SEQ_LEN}"
+    --max-chunk "${MAX_CHUNK}"
+)
+
+if [[ -n "${DFLASH2_DIR}" && -d "${DFLASH2_DIR}" ]]; then
+    ARGS+=(--dflash2 "${DFLASH2_DIR}" --draft-k "${DRAFT_K}")
+fi
+
+case "${MODE}" in
+    lossless) ;;
+    fast-fp8) ARGS+=(--fast-fp8) ;;
+    *)
+        echo "Error: unknown MODE='${MODE}' (expected: lossless | fast-fp8)" >&2
+        exit 1
+        ;;
+esac
+
+exec "${WARPGRID_BIN}" "${ARGS[@]}" "$@"

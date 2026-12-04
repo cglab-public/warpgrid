@@ -2008,7 +2008,7 @@ static void test_dry_and_min_p_param_parsing_and_clamping() {
     auto empty_req = json::parse(R"({})");
     auto sp_def = ink::parse_sampling_params(empty_req);
     EXPECT_TRUE(std::abs(sp_def.min_p - 0.0f) < 1e-6f);
-    EXPECT_TRUE(std::abs(sp_def.dry_multiplier - 0.8f) < 1e-6f);
+    EXPECT_TRUE(std::abs(sp_def.dry_multiplier - 0.0f) < 1e-6f);
     EXPECT_TRUE(std::abs(sp_def.dry_base - 1.75f) < 1e-6f);
     EXPECT_EQ(sp_def.dry_allowed_length, 3);
     EXPECT_EQ(sp_def.dry_penalty_last_n, 1024);
@@ -2050,6 +2050,83 @@ static void test_dry_and_min_p_param_parsing_and_clamping() {
     EXPECT_TRUE(std::abs(ink::clamp_finite_float(std::nan(""), 0.0f, 1.0f, 0.25f) - 0.25f) < 1e-6f);
     EXPECT_TRUE(std::abs(ink::clamp_finite_float(INFINITY, 0.0f, 1.0f, 0.25f) - 0.25f) < 1e-6f);
     EXPECT_TRUE(std::abs(ink::clamp_finite_float(-INFINITY, 0.0f, 1.0f, 0.25f) - 0.25f) < 1e-6f);
+}
+
+static void test_dry_disabled_by_default_and_greedy_safe() {
+    // 1. DRY is strictly opt-in (0.0) by default for all models.
+    EXPECT_TRUE(std::abs(ink::kDefaultDryMultiplier - 0.0f) < 1e-6f);
+    ink::SamplingParams default_sp;
+    EXPECT_TRUE(std::abs(default_sp.dry_multiplier - 0.0f) < 1e-6f);
+
+    auto empty_req = json::parse(R"({})");
+    auto sp_empty = ink::parse_sampling_params(empty_req);
+    EXPECT_TRUE(std::abs(sp_empty.dry_multiplier - 0.0f) < 1e-6f);
+
+    // 2. Even if the server was launched with --dry-multiplier 0.8, greedy
+    //    requests (temperature == 0.0) must NOT inherit server-default DRY.
+    auto greedy_req = json::parse(R"({"temperature": 0.0})");
+    auto sp_greedy = ink::parse_sampling_params(
+        greedy_req,
+        /*default_temp=*/0.6f,
+        /*default_top_p=*/0.95f,
+        /*default_thinking_budget=*/0,
+        /*default_top_k=*/0,
+        /*default_min_p=*/0.0f,
+        /*default_dry_multiplier=*/0.8f);
+    EXPECT_TRUE(std::abs(sp_greedy.temperature - 0.0f) < 1e-6f);
+    EXPECT_TRUE(std::abs(sp_greedy.dry_multiplier - 0.0f) < 1e-6f);
+
+    // 3. Server started with --default-temp 0.0 and --dry-multiplier 0.8 also
+    //    keeps greedy requests free of DRY unless explicitly opted in.
+    auto sp_def_greedy = ink::parse_sampling_params(
+        empty_req,
+        /*default_temp=*/0.0f,
+        /*default_top_p=*/0.95f,
+        /*default_thinking_budget=*/0,
+        /*default_top_k=*/0,
+        /*default_min_p=*/0.0f,
+        /*default_dry_multiplier=*/0.8f);
+    EXPECT_TRUE(std::abs(sp_def_greedy.temperature - 0.0f) < 1e-6f);
+    EXPECT_TRUE(std::abs(sp_def_greedy.dry_multiplier - 0.0f) < 1e-6f);
+
+    // 4. Non-zero temperature inherits opt-in server-level DRY.
+    auto stoch_req = json::parse(R"({"temperature": 0.6})");
+    auto sp_stoch = ink::parse_sampling_params(
+        stoch_req,
+        /*default_temp=*/0.6f,
+        /*default_top_p=*/0.95f,
+        /*default_thinking_budget=*/0,
+        /*default_top_k=*/0,
+        /*default_min_p=*/0.0f,
+        /*default_dry_multiplier=*/0.8f);
+    EXPECT_TRUE(std::abs(sp_stoch.dry_multiplier - 0.8f) < 1e-6f);
+
+    // 5. Explicit per-request dry_multiplier is honored even at temperature == 0.0.
+    auto explicit_greedy_req = json::parse(R"({"temperature": 0.0, "dry_multiplier": 0.8})");
+    auto sp_explicit = ink::parse_sampling_params(explicit_greedy_req);
+    EXPECT_TRUE(std::abs(sp_explicit.temperature - 0.0f) < 1e-6f);
+    EXPECT_TRUE(std::abs(sp_explicit.dry_multiplier - 0.8f) < 1e-6f);
+
+    // 6. Non-numeric dry_multiplier does not count as explicit opt-in at greedy.
+    auto bad_type_greedy = json::parse(R"({"temperature": 0.0, "dry_multiplier": "yes"})");
+    auto sp_bad_type = ink::parse_sampling_params(
+        bad_type_greedy, 0.6f, 0.95f, 0, 0, 0.0f, 0.8f);
+    EXPECT_TRUE(std::abs(sp_bad_type.dry_multiplier - 0.0f) < 1e-6f);
+
+    // 7. Default tracker never arms or penalizes repeated code identifiers.
+    ink::DryRepetitionTracker tracker;
+    tracker.multiplier = sp_empty.dry_multiplier;
+    tracker.base = sp_empty.dry_base;
+    tracker.allowed_length = sp_empty.dry_allowed_length;
+    tracker.penalty_last_n = sp_empty.dry_penalty_last_n;
+    EXPECT_TRUE(!tracker.enabled());
+    for (int rep = 0; rep < 5; ++rep) {
+        for (int32_t tok : {101, 102, 103, 104, 105}) tracker.on_token(tok);
+    }
+    EXPECT_TRUE(!tracker.is_armed());
+    std::vector<std::pair<int32_t, float>> pens;
+    tracker.compute_penalties(nullptr, 0, pens);
+    EXPECT_TRUE(pens.empty());
 }
 
 static void test_dry_lazy_trigger_formula_and_breakers() {
@@ -3701,6 +3778,7 @@ int main() {
     run_test("test_context_length_exceeded_error_json", test_context_length_exceeded_error_json);
     run_test("test_tp_rdma_ctrl_block_layout_and_graph_gate", test_tp_rdma_ctrl_block_layout_and_graph_gate);
     run_test("test_dry_and_min_p_param_parsing_and_clamping", test_dry_and_min_p_param_parsing_and_clamping);
+    run_test("test_dry_disabled_by_default_and_greedy_safe", test_dry_disabled_by_default_and_greedy_safe);
     run_test("test_dry_lazy_trigger_formula_and_breakers", test_dry_lazy_trigger_formula_and_breakers);
     run_test("test_dry_live_loop_patterns", test_dry_live_loop_patterns);
     run_test("test_dry_speculative_verify_and_prefix_lookahead", test_dry_speculative_verify_and_prefix_lookahead);

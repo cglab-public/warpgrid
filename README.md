@@ -159,6 +159,8 @@ This builds a single standalone binary: `./warpgrid` (and runs the portable C++2
 
 ### 2. Serve (OpenAI-Compatible API)
 
+> **Looking for per-platform & per-model launch scripts?** See **[RECIPES.md](RECIPES.md)** and [`recipes/`](recipes/) for ready-to-run `Qwen4-35B-A3B` and `Inkling-2-Mini` launchers across **2× DGX Spark (`TP=2`)**, **RTX PRO 6000 Blackwell**, **AMD MI350X (ROCm)**, **Apple M5 Max 128 GB**, and **Apple M4 Mac mini 16 GB** (including the 100%-RAM-resident `Qwen4-35B-A3B-Q2` recipe and `omp` / `pi.dev` client configs).
+
 ```bash
 # Download official weights + DFlash 2 drafter and serve (CUDA & Apple Metal)
 hf download thinkingmachines/Inkling-2-Mini --local-dir ./Inkling-2-Mini
@@ -234,8 +236,11 @@ Optional authentication: pass `--api-key <key>` or set `WARPGRID_API_KEY=<key>` 
 | `--kv-int4` | `false` | Opt-in [SealKV](https://arxiv.org/abs/2612.02036)-style `INT4 + BMS` (16-token Block-Mean Subtraction) paged global KV cache on Apple Metal (`1.88×` smaller KV, native `--ssd-cache` support) |
 | `--ssd-cache <dir>` | *(off)* | Persistent NVMe `RadixPrefixCache` directory (supports FP8 and `--kv-int4` on Metal, plus CUDA) |
 | `--ssd-cache-gb <float>` | `16` | Max disk quota in GiB for `--ssd-cache` |
-| `--dflash2 <dir>` | *(empty)* | Enable native DFlash 2 drafter (`incoai/Inkling-2-Mini-DFlash2`) |
+| `--dflash2 <dir>` | *(empty)* | Enable native DFlash 2 drafter (`incoai/Inkling-2-Mini-DFlash2` or `RadixArk/Qwen4-35B-A3B-Dflash2`) |
 | `--draft-k <int>` | `0` | Max speculative draft tokens (`1..7`; `6` on Metal, `7` on CUDA) |
+| `--draft-nvfp4` | `false` | Opt-in (CUDA Qwen4): quantize DFlash2 drafter + draft LM head to NVFP4 while keeping the target model lossless |
+| `--fast-fp8` | `false` | Opt-in lossy speed tier: quantize dense/HC/shared/LM-head + drafter to NVFP4 + FP8 KV |
+| `--dry-multiplier <float>` | `0.0` | Opt-in DRY repetition penalty (`0.0` = off by default for all models; auto-disabled at `temperature=0.0` unless set per-request; for creative prose only, pair with `--dry-allowed-length 8`) |
 | `--draft-vocab-file <path>` | *(empty)* | Optional pruned frequency-ranked draft vocab binary (DSpark & CUDA DFlash 2) |
 | `--otlp-endpoint <url>` | *(off)* | Optional OTLP/HTTP JSON trace exporter (e.g. `http://127.0.0.1:4318` for Datadog / OTel Collector) |
 | `--moe-group-thresh <int>` | `64` | Token threshold `T` for grouped `cuBLASLt` NVFP4 MoE |

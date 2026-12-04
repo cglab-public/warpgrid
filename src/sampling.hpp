@@ -13,7 +13,7 @@ inline constexpr float kDefaultTemperature = 0.6f;
 inline constexpr float kDefaultTopP = 0.95f;
 inline constexpr int kDefaultTopK = 0;
 inline constexpr float kDefaultMinP = 0.0f;
-inline constexpr float kDefaultDryMultiplier = 0.8f;
+inline constexpr float kDefaultDryMultiplier = 0.0f;
 inline constexpr float kDefaultDryBase = 1.75f;
 inline constexpr int kDefaultDryAllowedLength = 3;
 inline constexpr int kDefaultDryPenaltyLastN = 1024;
@@ -499,8 +499,10 @@ inline SamplingParams parse_sampling_params(
                req["thinking"].contains("budget_tokens") && req["thinking"]["budget_tokens"].is_number()) {
         p.thinking_budget = std::max(0, req["thinking"]["budget_tokens"].as_int(p.thinking_budget));
     }
+    bool dry_multiplier_explicit = false;
     if (req.contains("dry_multiplier") && req["dry_multiplier"].is_number()) {
         p.dry_multiplier = clamp_finite_float(req["dry_multiplier"].as_double(p.dry_multiplier), 0.0f, 100.0f, p.dry_multiplier);
+        dry_multiplier_explicit = true;
     }
     if (req.contains("dry_base") && req["dry_base"].is_number()) {
         p.dry_base = clamp_finite_float(req["dry_base"].as_double(p.dry_base), 1.0f, 10.0f, p.dry_base);
@@ -510,6 +512,11 @@ inline SamplingParams parse_sampling_params(
     }
     if (req.contains("dry_penalty_last_n") && req["dry_penalty_last_n"].is_number()) {
         p.dry_penalty_last_n = std::min(8192, std::max(0, req["dry_penalty_last_n"].as_int(p.dry_penalty_last_n)));
+    }
+    // Greedy decoding (temperature == 0.0) must remain exact argmax unless the
+    // caller explicitly opted into DRY on this request.
+    if (p.temperature <= 0.0f && !dry_multiplier_explicit) {
+        p.dry_multiplier = 0.0f;
     }
     return p;
 }
