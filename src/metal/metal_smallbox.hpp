@@ -443,7 +443,7 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
     const double budget_gib = (in.vram_budget_gb > 0.0)
         ? in.vram_budget_gb
         : (plan.gpu_low_mem
-            ? std::min(in.phys_ram_gib - 2.4, std::max(in.gpu_ws_gib * 1.12, in.phys_ram_gib * 0.75))
+            ? std::min(in.phys_ram_gib * 0.66, in.gpu_ws_gib * 0.98)
             : (in.gpu_ws_gib * 0.90));
     plan.wired_budget_gib = budget_gib;
 
