@@ -10,7 +10,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <string>
+#include <unistd.h>
 #include <vector>
+#include "../src/safetensors.hpp"
 #include "../src/sampling.hpp"
 #include "../src/metal/metal_smallbox.hpp"
 
@@ -6872,6 +6876,180 @@ static void test_qwen4_metal_kernels_parity() {
     }
 }
 
+static void test_qwen4_nvme_ple_bit_exact_parity() {
+    auto p_ple_lookup = g_ctx.pso("qwen4_ple_ngram_lookup_kernel");
+    auto p_ple_dequant = g_ctx.pso("qwen4_ple_dequant_staged_kernel");
+    auto p_ple_hist = g_ctx.pso("qwen4_ple_update_hist_kernel");
+    EXPECT_TRUE(p_ple_lookup != nil && p_ple_dequant != nil && p_ple_hist != nil);
+
+    // Build 4 synthetic FP8 n-gram shards (64 rows x 128 dims each = 256 total rows)
+    // and write them into a real temporary safetensors file so SafetensorsFile::pread_slice is exercised end-to-end.
+    const int num_shards = 4;
+    const int64_t rows_per_shard = 64;
+    const size_t shard_bytes = static_cast<size_t>(rows_per_shard) * 128u;
+    const int32_t eos_token_id = 248044;
+    const float weight_scale = 0.03125f * 1.37f;
+
+    std::vector<std::vector<uint8_t>> shards(num_shards, std::vector<uint8_t>(shard_bytes));
+    for (int s = 0; s < num_shards; ++s) {
+        for (size_t i = 0; i < shard_bytes; ++i) {
+            // Cover all 256 FP8 E4M3 bit patterns (including 0x7F/0xFF NaN, +/-0.0, subnormals, max 448)
+            shards[s][i] = static_cast<uint8_t>((s * 67u + i * 29u + (i / 128u) * 13u) & 0xFFu);
+        }
+    }
+
+    std::string tmp_path = "/tmp/warpgrid_test_q4_nvme_ple_" + std::to_string((int)getpid()) + ".safetensors";
+    {
+        std::string hdr = "{";
+        size_t cur_off = 0;
+        for (int s = 0; s < num_shards; ++s) {
+            if (s > 0) hdr += ",";
+            hdr += "\"shard_" + std::to_string(s) + "\":{\"dtype\":\"F8_E4M3\",\"shape\":[64,128],\"data_offsets\":[" +
+                   std::to_string(cur_off) + "," + std::to_string(cur_off + shard_bytes) + "]}";
+            cur_off += shard_bytes;
+        }
+        hdr += "}";
+        std::ofstream f(tmp_path, std::ios::binary);
+        EXPECT_TRUE(f.good());
+        uint64_t hlen = static_cast<uint64_t>(hdr.size());
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        for (int s = 0; s < num_shards; ++s) {
+            f.write(reinterpret_cast<const char*>(shards[s].data()), static_cast<std::streamsize>(shard_bytes));
+        }
+    }
+
+    SafetensorsFile st;
+    st.open(tmp_path);
+
+    // Large 64-bit multipliers that trigger negative signed 64-bit hashes
+    int64_t mult[3] = {
+        static_cast<int64_t>(0x9E3779B97F4A7C15ULL),
+        static_cast<int64_t>(0xBF58476D1CE4E5B9ULL),
+        static_cast<int64_t>(0x94D049BB133111EBULL)
+    };
+    int64_t head_vs[16];
+    int64_t head_off[16];
+    int64_t off_acc = 0;
+    for (int h = 0; h < 16; ++h) {
+        head_vs[h] = 16; // 16 * 16 = 256 total rows across 4 shards
+        head_off[h] = off_acc;
+        off_acc += head_vs[h];
+    }
+
+    // Upload resident GPU buffers
+    std::vector<id<MTLBuffer>> shard_bufs(num_shards);
+    std::vector<__unsafe_unretained id<MTLResource>> shard_res(num_shards);
+    auto b_shard_ptrs = g_ctx.buf(sizeof(uint64_t) * num_shards);
+    uint64_t* ptr_tbl = static_cast<uint64_t*>(b_shard_ptrs.contents);
+    for (int s = 0; s < num_shards; ++s) {
+        shard_bufs[s] = g_ctx.buf(shard_bytes, shards[s].data());
+        shard_res[s] = shard_bufs[s];
+        ptr_tbl[s] = shard_bufs[s].gpuAddress;
+    }
+    auto b_mult = g_ctx.buf(sizeof(mult), mult);
+    auto b_hvs = g_ctx.buf(sizeof(head_vs), head_vs);
+    auto b_hoff = g_ctx.buf(sizeof(head_off), head_off);
+
+    int64_t init_hist[2] = {eos_token_id, eos_token_id};
+    auto b_hist_res = g_ctx.buf(sizeof(init_hist), init_hist);
+    auto b_hist_nvme = g_ctx.buf(sizeof(init_hist), init_hist);
+
+    // Run 2 consecutive chunks: Chunk 0 = prefill (T=5 with mid-chunk EOS), Chunk 1 = decode (T=1)
+    std::vector<std::vector<int32_t>> chunks = {
+        {12345, 67890, eos_token_id, 42, 99999},
+        {54321}
+    };
+
+    for (const auto& chunk : chunks) {
+        const uint32_t T = static_cast<uint32_t>(chunk.size());
+        auto b_toks = g_ctx.buf(sizeof(int32_t) * T, chunk.data());
+        auto b_out_res = g_ctx.buf(sizeof(uint16_t) * T * 2048u);
+        auto b_out_nvme = g_ctx.buf(sizeof(uint16_t) * T * 2048u);
+        auto b_staged = g_ctx.buf(static_cast<size_t>(T) * 2048u);
+
+        // Path A: Resident Metal GPU qwen4_ple_ngram_lookup_kernel + history update
+        struct { uint32_t T; int32_t eos; int64_t rps; float ws; } lp{T, eos_token_id, rows_per_shard, weight_scale};
+        struct { uint32_t T; } hp{T};
+        {
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e useResources:shard_res.data() count:shard_res.size() usage:MTLResourceUsageRead];
+            [e setComputePipelineState:p_ple_lookup];
+            [e setBuffer:b_toks offset:0 atIndex:0];
+            [e setBuffer:b_hist_res offset:0 atIndex:1];
+            [e setBuffer:b_mult offset:0 atIndex:2];
+            [e setBuffer:b_hvs offset:0 atIndex:3];
+            [e setBuffer:b_hoff offset:0 atIndex:4];
+            [e setBuffer:b_shard_ptrs offset:0 atIndex:5];
+            [e setBuffer:b_out_res offset:0 atIndex:6];
+            [e setBytes:&lp length:sizeof(lp) atIndex:7];
+            [e dispatchThreadgroups:MTLSizeMake(T, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [e setComputePipelineState:p_ple_hist];
+            [e setBuffer:b_toks offset:0 atIndex:0];
+            [e setBuffer:b_hist_res offset:0 atIndex:1];
+            [e setBytes:&hp length:sizeof(hp) atIndex:2];
+            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [e endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+        }
+
+        // Path B: NVMe pread() -> staging MTLBuffer -> qwen4_ple_dequant_staged_kernel + history update
+        const int64_t* hist_nvme = static_cast<const int64_t*>(b_hist_nvme.contents);
+        uint8_t* staged_ptr = static_cast<uint8_t*>(b_staged.contents);
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t h = 0; h < 16u; ++h) {
+                auto loc = ink::qwen4_ple_ngram_locate(
+                    chunk.data(), hist_nvme, mult, head_vs, head_off,
+                    eos_token_id, rows_per_shard, t, h);
+                EXPECT_TRUE(loc.shard >= 0 && loc.shard < num_shards);
+                st.pread_slice("shard_" + std::to_string(loc.shard),
+                               static_cast<size_t>(loc.local_row) * 128u,
+                               staged_ptr + (static_cast<size_t>(t) * 16u + static_cast<size_t>(h)) * 128u,
+                               128u);
+            }
+        }
+        {
+            struct { uint32_t n; float ws; } dp{T * 2048u, weight_scale};
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e setComputePipelineState:p_ple_dequant];
+            [e setBuffer:b_staged offset:0 atIndex:0];
+            [e setBuffer:b_out_nvme offset:0 atIndex:1];
+            [e setBytes:&dp length:sizeof(dp) atIndex:2];
+            [e dispatchThreadgroups:MTLSizeMake((T * 2048u + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [e setComputePipelineState:p_ple_hist];
+            [e setBuffer:b_toks offset:0 atIndex:0];
+            [e setBuffer:b_hist_nvme offset:0 atIndex:1];
+            [e setBytes:&hp length:sizeof(hp) atIndex:2];
+            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [e endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+        }
+
+        // Path C: Pure CPU FP8->BF16 dequantization from the same staged bytes
+        std::vector<uint16_t> cpu_out(static_cast<size_t>(T) * 2048u);
+        ink::qwen4_ple_dequant_fp8_to_bf16(staged_ptr, cpu_out.data(), cpu_out.size(), weight_scale);
+
+        // Verify 100% bit-exact BF16 equality across Path A (resident GPU), Path B (NVMe+Metal), and Path C (CPU)
+        const uint16_t* g_res = static_cast<const uint16_t*>(b_out_res.contents);
+        const uint16_t* g_nvme = static_cast<const uint16_t*>(b_out_nvme.contents);
+        for (size_t i = 0; i < cpu_out.size(); ++i) {
+            EXPECT_TRUE(g_res[i] == g_nvme[i]);
+            EXPECT_TRUE(g_res[i] == cpu_out[i]);
+        }
+        // Verify token history matches identically
+        const int64_t* hr = static_cast<const int64_t*>(b_hist_res.contents);
+        const int64_t* hn = static_cast<const int64_t*>(b_hist_nvme.contents);
+        EXPECT_TRUE(hr[0] == hn[0] && hr[1] == hn[1]);
+    }
+
+    st.close_all();
+    ::unlink(tmp_path.c_str());
+}
+
 int main() {
     @autoreleasepool {
         if (!g_ctx.init()) {
@@ -6908,6 +7086,7 @@ int main() {
         run_test("test_metal4_batched_verify_and_fp8_mpp_parity", test_metal4_batched_verify_and_fp8_mpp_parity);
         run_test("test_kv_int4_bms_parity", test_kv_int4_bms_parity);
         run_test("test_qwen4_metal_kernels_parity", test_qwen4_metal_kernels_parity);
+        run_test("test_qwen4_nvme_ple_bit_exact_parity", test_qwen4_nvme_ple_bit_exact_parity);
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }

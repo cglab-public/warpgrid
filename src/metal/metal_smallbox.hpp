@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -365,5 +366,281 @@ public:
         }
     }
 };
+
+// ---------------------------------------------------------------------------
+// Qwen4-35B-A3B Metal Low-Memory Planner & PLE N-gram CPU Helpers
+// ---------------------------------------------------------------------------
+struct Qwen4MetalMemoryPlanInput {
+    double phys_ram_gib = 16.0;
+    double gpu_ws_gib = 10.67;
+    double dense_gib = 5.30;
+    double ple_table_gib = 19.07;
+    double moe_gib = 16.88;
+    size_t expert_bytes = 1769484; // NVFP4 routed expert (D=2048, inter=512)
+    int num_layers = 40;
+    int num_linear_layers = 30;
+    int num_full_layers = 10;
+    int num_experts_per_layer = 256;
+    int num_kv_heads = 2;
+    int head_dim = 256;
+    int indexer_head_dim = 128;
+    int indexer_compress_ratio = 4;
+    int linear_num_value_heads = 32;
+    int linear_key_head_dim = 128;
+    int linear_value_head_dim = 128;
+    int requested_slots = 4;
+    int requested_seq = 32768;
+    int requested_chunk = 512;
+    bool low_mem_flag = false;
+    bool nvme_ple_env_set = false;
+    bool nvme_ple_env_val = false;
+    bool hybrid_flag = false;
+    bool no_hybrid_flag = false;
+    double vram_budget_gb = 0.0;
+};
+
+struct Qwen4MetalMemoryPlan {
+    bool gpu_low_mem = false;
+    bool nvme_ple = false;
+    bool enable_cold_moe = false;
+    bool budget_impossible = false;
+    int num_resident_moe_layers = 40;
+    int num_cold_moe_layers = 0;
+    int cold_pool_slots = 0;
+    int final_slots = 4;
+    int final_seq = 32768;
+    int final_chunk = 512;
+    double wired_budget_gib = 0.0;
+    double avail_kv_gib = 0.0;
+    double est_kv_gib = 0.0;
+    double min_required_gib = 0.0;
+    double est_total_gib = 0.0;
+};
+
+inline double estimate_qwen4_metal_kv_gib(const Qwen4MetalMemoryPlanInput& in, int slots, int seq) {
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    const int cr = std::max(1, in.indexer_compress_ratio);
+    const double lin_per_slot = (double)in.num_linear_layers * (
+        (double)in.linear_num_value_heads * (double)in.linear_key_head_dim * (double)in.linear_value_head_dim * 4.0 +
+        3.0 * 8192.0 * 2.0);
+    const double full_per_slot = (double)in.num_full_layers * (
+        2.0 * (double)seq * (double)in.num_kv_heads * (double)in.head_dim * 2.0 +
+        (double)(seq / cr + 2) * (double)in.indexer_head_dim * 2.0);
+    return ((double)slots * (lin_per_slot + full_per_slot)) / kGiB;
+}
+
+inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanInput& in) {
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    Qwen4MetalMemoryPlan plan;
+    plan.gpu_low_mem = in.low_mem_flag || (in.phys_ram_gib <= 32.0) || (in.gpu_ws_gib <= 24.0);
+    plan.final_slots = std::max(1, in.requested_slots);
+    plan.final_seq = std::max(2048, in.requested_seq);
+    plan.final_chunk = std::max(1, in.requested_chunk);
+    if (plan.gpu_low_mem && plan.final_chunk > 256) {
+        plan.final_chunk = 256;
+    }
+
+    const double budget_gib = (in.vram_budget_gb > 0.0)
+        ? in.vram_budget_gb
+        : (plan.gpu_low_mem
+            ? std::min(in.phys_ram_gib - 2.4, std::max(in.gpu_ws_gib * 1.12, in.phys_ram_gib * 0.75))
+            : (in.gpu_ws_gib * 0.90));
+    plan.wired_budget_gib = budget_gib;
+
+    const double scratch_gib = (plan.final_chunk <= 256) ? 0.25 : 0.45;
+    const double min_kv_gib = estimate_qwen4_metal_kv_gib(in, 1, 2048);
+
+    // 1. Decide NVMe PLE mode: auto-enabled on <= 32 GiB RAM, --low-mem, or when full weights exceed budget.
+    if (in.nvme_ple_env_set) {
+        plan.nvme_ple = in.nvme_ple_env_val;
+    } else {
+        double all_resident_min = in.dense_gib + in.ple_table_gib + in.moe_gib + scratch_gib + min_kv_gib;
+        plan.nvme_ple = plan.gpu_low_mem || (all_resident_min > budget_gib);
+    }
+
+    const double active_ple_gib = plan.nvme_ple ? 0.0 : in.ple_table_gib;
+    const double resident_no_moe_gib = in.dense_gib + active_ple_gib + scratch_gib;
+    const double full_weight_gib = resident_no_moe_gib + in.moe_gib;
+    const double req_kv_gib = estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq);
+    const bool full_moe_fits = (full_weight_gib + req_kv_gib <= budget_gib);
+
+    const bool can_offload_moe = !in.no_hybrid_flag && in.num_layers > 0 &&
+                                 in.moe_gib > 0.05 && in.expert_bytes > 0 && in.num_experts_per_layer > 0;
+    const bool want_cold_moe = can_offload_moe && (in.hybrid_flag || in.low_mem_flag || !full_moe_fits);
+
+    if (!want_cold_moe) {
+        plan.enable_cold_moe = false;
+        plan.num_resident_moe_layers = in.num_layers;
+        plan.num_cold_moe_layers = 0;
+        plan.cold_pool_slots = 0;
+        plan.min_required_gib = full_weight_gib + min_kv_gib;
+        if (in.vram_budget_gb > 0.0 && plan.min_required_gib > in.vram_budget_gb) {
+            plan.budget_impossible = true;
+            return plan;
+        }
+        plan.avail_kv_gib = std::max(min_kv_gib, budget_gib - full_weight_gib);
+        while (plan.final_slots > 1 &&
+               estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
+            plan.final_slots -= 1;
+        }
+        while (plan.final_seq > 2048 &&
+               estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
+            plan.final_seq = std::max(2048, plan.final_seq / 2);
+        }
+        plan.est_kv_gib = estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq);
+        plan.est_total_gib = full_weight_gib + plan.est_kv_gib;
+        return plan;
+    }
+
+    // 2. Cold-MoE LRU pool planning
+    const double per_expert_gib = (double)in.expert_bytes / kGiB;
+    int min_pool_slots = in.num_experts_per_layer;
+    double min_pool_gib = (double)min_pool_slots * per_expert_gib;
+    if (resident_no_moe_gib + min_pool_gib + min_kv_gib > budget_gib) {
+        min_pool_slots = std::min(in.num_experts_per_layer, 64);
+        min_pool_gib = (double)min_pool_slots * per_expert_gib;
+    }
+
+    plan.min_required_gib = resident_no_moe_gib + min_pool_gib + min_kv_gib;
+    if (in.vram_budget_gb > 0.0 && plan.min_required_gib > in.vram_budget_gb) {
+        plan.budget_impossible = true;
+        plan.enable_cold_moe = false;
+        return plan;
+    }
+
+    plan.enable_cold_moe = true;
+    const double leftover_total_gib = std::max(min_pool_gib + min_kv_gib, budget_gib - resident_no_moe_gib);
+
+    // Reserve KV cap so the Cold-MoE LRU pool stays generous (~6 GiB / ~3,500-4,000 experts on 16 GB Mac mini).
+    const double kv_cap_gib = (plan.gpu_low_mem && in.phys_ram_gib <= 24.0)
+        ? std::max(min_kv_gib, std::min(leftover_total_gib * 0.10, 0.50))
+        : std::max(min_kv_gib, std::min(leftover_total_gib * 0.25, 2.0));
+    plan.avail_kv_gib = std::min(std::max(min_kv_gib, leftover_total_gib - min_pool_gib), kv_cap_gib);
+
+    while (plan.final_slots > 1 &&
+           estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
+        plan.final_slots -= 1;
+    }
+    while (plan.final_seq > 2048 &&
+           estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
+        plan.final_seq = std::max(2048, plan.final_seq / 2);
+    }
+    plan.est_kv_gib = estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq);
+
+    double pool_budget_gib = std::max(min_pool_gib, budget_gib - resident_no_moe_gib - plan.est_kv_gib);
+    // When --low-mem is explicitly used on a large-RAM machine without --vram-budget, cap pool to ~6.5 GiB
+    // so LRU streaming behavior matches a 16 GB box instead of allocating all 10,240 experts.
+    if (in.low_mem_flag && in.phys_ram_gib > 32.0 && in.vram_budget_gb <= 0.0) {
+        pool_budget_gib = std::min(pool_budget_gib, 6.5);
+    }
+
+    plan.num_resident_moe_layers = 0;
+    plan.num_cold_moe_layers = in.num_layers;
+    const int max_cold_experts = plan.num_cold_moe_layers * in.num_experts_per_layer;
+    int computed_slots = (per_expert_gib > 1e-9) ? (int)std::floor(pool_budget_gib / per_expert_gib) : min_pool_slots;
+    computed_slots = std::max(std::min(min_pool_slots, max_cold_experts), computed_slots);
+    computed_slots = std::max(16, std::min(max_cold_experts, computed_slots));
+    plan.cold_pool_slots = computed_slots;
+    plan.est_total_gib = resident_no_moe_gib + plan.est_kv_gib + (double)plan.cold_pool_slots * per_expert_gib;
+    return plan;
+}
+
+struct Qwen4PleLocation {
+    int64_t shard = 0;
+    int64_t local_row = 0;
+    int64_t global_row = 0;
+};
+
+// Bit-exact CPU mirror of qwen4_ple_ngram_lookup_kernel index math.
+inline Qwen4PleLocation qwen4_ple_ngram_locate(
+    const int32_t* tokens,
+    const int64_t slot_tok_hist[2],
+    const int64_t mult[3],
+    const int64_t head_vs[16],
+    const int64_t head_off[16],
+    int32_t eos_token_id,
+    int64_t rows_per_shard,
+    uint32_t t,
+    uint32_t h)
+{
+    const int cur_idx = static_cast<int>(t) + 2;
+    const int64_t s0    = (cur_idx < 2)     ? slot_tok_hist[cur_idx]     : static_cast<int64_t>(tokens[cur_idx - 2]);
+    const int64_t prev1 = (cur_idx - 1 < 2) ? slot_tok_hist[cur_idx - 1] : static_cast<int64_t>(tokens[cur_idx - 3]);
+    const int64_t prev2 = (cur_idx - 2 < 2) ? slot_tok_hist[cur_idx - 2] : static_cast<int64_t>(tokens[cur_idx - 4]);
+
+    const int64_t eos = static_cast<int64_t>(eos_token_id);
+    const int64_t s1 = (prev1 == eos) ? eos : prev1;
+    const int64_t s2 = (prev1 == eos || prev2 == eos) ? eos : prev2;
+
+    int64_t mixed = static_cast<int64_t>(static_cast<uint64_t>(s0) * static_cast<uint64_t>(mult[0])) ^
+                    static_cast<int64_t>(static_cast<uint64_t>(s1) * static_cast<uint64_t>(mult[1]));
+    if (h >= 8u) {
+        mixed ^= static_cast<int64_t>(static_cast<uint64_t>(s2) * static_cast<uint64_t>(mult[2]));
+    }
+    const int64_t vs = head_vs[h];
+    int64_t r = mixed % vs;
+    if (r < 0) r += vs;
+    const int64_t global_row = r + head_off[h];
+    Qwen4PleLocation loc;
+    loc.global_row = global_row;
+    loc.shard = global_row / rows_per_shard;
+    loc.local_row = global_row % rows_per_shard;
+    return loc;
+}
+
+inline float qwen4_fp8_e4m3_to_f32(uint8_t b) {
+    static constexpr float kE4M3Lut[256] = {
+        0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
+        0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
+        0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,
+        0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,
+        0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f,
+        0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f,
+        0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f,
+        1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,
+        2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f,
+        4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,
+        8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,
+        16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,
+        32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f,
+        64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f,
+        128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 240.0f,
+        256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, 0.0f,
+        -0.0f, -0.001953125f, -0.00390625f, -0.005859375f, -0.0078125f, -0.009765625f, -0.01171875f, -0.013671875f,
+        -0.015625f, -0.017578125f, -0.01953125f, -0.021484375f, -0.0234375f, -0.025390625f, -0.02734375f, -0.029296875f,
+        -0.03125f, -0.03515625f, -0.0390625f, -0.04296875f, -0.046875f, -0.05078125f, -0.0546875f, -0.05859375f,
+        -0.0625f, -0.0703125f, -0.078125f, -0.0859375f, -0.09375f, -0.1015625f, -0.109375f, -0.1171875f,
+        -0.125f, -0.140625f, -0.15625f, -0.171875f, -0.1875f, -0.203125f, -0.21875f, -0.234375f,
+        -0.25f, -0.28125f, -0.3125f, -0.34375f, -0.375f, -0.40625f, -0.4375f, -0.46875f,
+        -0.5f, -0.5625f, -0.625f, -0.6875f, -0.75f, -0.8125f, -0.875f, -0.9375f,
+        -1.0f, -1.125f, -1.25f, -1.375f, -1.5f, -1.625f, -1.75f, -1.875f,
+        -2.0f, -2.25f, -2.5f, -2.75f, -3.0f, -3.25f, -3.5f, -3.75f,
+        -4.0f, -4.5f, -5.0f, -5.5f, -6.0f, -6.5f, -7.0f, -7.5f,
+        -8.0f, -9.0f, -10.0f, -11.0f, -12.0f, -13.0f, -14.0f, -15.0f,
+        -16.0f, -18.0f, -20.0f, -22.0f, -24.0f, -26.0f, -28.0f, -30.0f,
+        -32.0f, -36.0f, -40.0f, -44.0f, -48.0f, -52.0f, -56.0f, -60.0f,
+        -64.0f, -72.0f, -80.0f, -88.0f, -96.0f, -104.0f, -112.0f, -120.0f,
+        -128.0f, -144.0f, -160.0f, -176.0f, -192.0f, -208.0f, -224.0f, -240.0f,
+        -256.0f, -288.0f, -320.0f, -352.0f, -384.0f, -416.0f, -448.0f, 0.0f
+    };
+    return kE4M3Lut[b];
+}
+
+inline uint16_t qwen4_f32_to_bf16_rne(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+inline void qwen4_ple_dequant_fp8_to_bf16(const uint8_t* src, uint16_t* dst, size_t n, float weight_scale) {
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = qwen4_f32_to_bf16_rne(qwen4_fp8_e4m3_to_f32(src[i]) * weight_scale);
+    }
+}
 
 }

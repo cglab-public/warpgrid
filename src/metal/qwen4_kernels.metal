@@ -358,6 +358,23 @@ kernel void qwen4_ple_ngram_lookup_kernel(
     out[long(t) * 2048L + long(h) * 128L + long(d)] = bfloat(val);
 }
 
+struct Q4PleDequantParams {
+    uint n;
+    float weight_scale;
+};
+
+kernel void qwen4_ple_dequant_staged_kernel(
+    device const uchar* staged_fp8 [[buffer(0)]],
+    device bfloat* out             [[buffer(1)]],
+    constant Q4PleDequantParams& p [[buffer(2)]],
+    uint gid                       [[thread_position_in_grid]])
+{
+    if (gid < p.n) {
+        float val = q4_fp8_e4m3_to_f32(staged_fp8[gid]) * p.weight_scale;
+        out[gid] = bfloat(val);
+    }
+}
+
 struct Q4PleUpdateHistParams {
     uint T;
 };

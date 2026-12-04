@@ -3401,6 +3401,131 @@ static void test_utf8_stream_prefix_buffering() {
     EXPECT_TRUE(pending.empty());
 }
 
+static void test_qwen4_metal_memory_planner_and_ple_locate() {
+    // 1. 16 GB Mac mini (~10.67 GiB GPU working set)
+    {
+        ink::Qwen4MetalMemoryPlanInput in;
+        in.phys_ram_gib = 16.0;
+        in.gpu_ws_gib = 10.67;
+        in.dense_gib = 5.30;
+        in.ple_table_gib = 19.07;
+        in.moe_gib = 16.88;
+        in.requested_slots = 4;
+        in.requested_seq = 32768;
+        in.requested_chunk = 512;
+
+        auto plan = ink::plan_qwen4_metal_memory(in);
+        EXPECT_TRUE(!plan.budget_impossible);
+        EXPECT_TRUE(plan.gpu_low_mem);
+        EXPECT_TRUE(plan.nvme_ple);
+        EXPECT_TRUE(plan.enable_cold_moe);
+        EXPECT_EQ(plan.num_resident_moe_layers, 0);
+        EXPECT_EQ(plan.num_cold_moe_layers, 40);
+        EXPECT_EQ(plan.final_slots, 1);
+        EXPECT_TRUE(plan.final_seq >= 8192);
+        EXPECT_TRUE(plan.final_chunk <= 256);
+        EXPECT_TRUE(plan.cold_pool_slots >= 3000 && plan.cold_pool_slots <= 4500);
+        EXPECT_TRUE(plan.est_total_gib <= plan.wired_budget_gib + 0.05);
+    }
+
+    // 2. 128 GB M5 Max (96 GiB GPU working set) — 100% resident, zero regression
+    {
+        ink::Qwen4MetalMemoryPlanInput in;
+        in.phys_ram_gib = 128.0;
+        in.gpu_ws_gib = 96.0;
+        in.dense_gib = 5.30;
+        in.ple_table_gib = 19.07;
+        in.moe_gib = 16.88;
+        in.requested_slots = 4;
+        in.requested_seq = 32768;
+        in.requested_chunk = 512;
+
+        auto plan = ink::plan_qwen4_metal_memory(in);
+        EXPECT_TRUE(!plan.budget_impossible);
+        EXPECT_TRUE(!plan.gpu_low_mem);
+        EXPECT_TRUE(!plan.nvme_ple);
+        EXPECT_TRUE(!plan.enable_cold_moe);
+        EXPECT_EQ(plan.num_resident_moe_layers, 40);
+        EXPECT_EQ(plan.num_cold_moe_layers, 0);
+        EXPECT_EQ(plan.cold_pool_slots, 0);
+        EXPECT_EQ(plan.final_slots, 4);
+        EXPECT_EQ(plan.final_seq, 32768);
+        EXPECT_EQ(plan.final_chunk, 512);
+    }
+
+    // 3. Explicit --low-mem on 128 GB M5 Max enables both NVMe PLE and Cold-MoE LRU
+    {
+        ink::Qwen4MetalMemoryPlanInput in;
+        in.phys_ram_gib = 128.0;
+        in.gpu_ws_gib = 96.0;
+        in.low_mem_flag = true;
+        auto plan = ink::plan_qwen4_metal_memory(in);
+        EXPECT_TRUE(!plan.budget_impossible);
+        EXPECT_TRUE(plan.gpu_low_mem);
+        EXPECT_TRUE(plan.nvme_ple);
+        EXPECT_TRUE(plan.enable_cold_moe);
+        EXPECT_TRUE(plan.cold_pool_slots >= 3000 && plan.cold_pool_slots <= 4200);
+    }
+
+    // 4. WARPGRID_Q4_NVME_PLE=1 on 128 GB M5 Max enables NVMe PLE without forcing Cold-MoE
+    {
+        ink::Qwen4MetalMemoryPlanInput in;
+        in.phys_ram_gib = 128.0;
+        in.gpu_ws_gib = 96.0;
+        in.nvme_ple_env_set = true;
+        in.nvme_ple_env_val = true;
+        auto plan = ink::plan_qwen4_metal_memory(in);
+        EXPECT_TRUE(!plan.budget_impossible);
+        EXPECT_TRUE(plan.nvme_ple);
+        EXPECT_TRUE(!plan.enable_cold_moe);
+    }
+
+    // 5. Impossible --vram-budget is rejected cleanly
+    {
+        ink::Qwen4MetalMemoryPlanInput in;
+        in.phys_ram_gib = 16.0;
+        in.gpu_ws_gib = 10.67;
+        in.vram_budget_gb = 2.0;
+        auto plan = ink::plan_qwen4_metal_memory(in);
+        EXPECT_TRUE(plan.budget_impossible);
+    }
+
+    // 6. qwen4_ple_ngram_locate EOS masking & negative signed modulo invariants
+    {
+        const int32_t eos = 248044;
+        int32_t toks[4] = {100, eos, 200, 300};
+        int64_t hist[2] = {11, 22};
+        // Large odd multipliers that produce negative signed 64-bit XOR results
+        int64_t mult[3] = {static_cast<int64_t>(0x9E3779B97F4A7C15ULL),
+                           static_cast<int64_t>(0xBF58476D1CE4E5B9ULL),
+                           static_cast<int64_t>(0x94D049BB133111EBULL)};
+        int64_t head_vs[16];
+        int64_t head_off[16];
+        int64_t off = 0;
+        for (int h = 0; h < 16; ++h) {
+            head_vs[h] = 1009 + h * 17;
+            head_off[h] = off;
+            off += head_vs[h];
+        }
+        const int64_t rows_per_shard = 1024;
+        for (uint32_t t = 0; t < 4; ++t) {
+            for (uint32_t h = 0; h < 16; ++h) {
+                auto loc = ink::qwen4_ple_ngram_locate(toks, hist, mult, head_vs, head_off, eos, rows_per_shard, t, h);
+                EXPECT_TRUE(loc.global_row >= head_off[h] && loc.global_row < head_off[h] + head_vs[h]);
+                EXPECT_EQ(loc.shard, loc.global_row / rows_per_shard);
+                EXPECT_EQ(loc.local_row, loc.global_row % rows_per_shard);
+            }
+        }
+        // At t=2 (tok=200, prev1=eos, prev2=100): EOS masking must give identical result to prev2=eos
+        int32_t toks_alt[4] = {999, eos, 200, 300};
+        for (uint32_t h = 0; h < 16; ++h) {
+            auto a = ink::qwen4_ple_ngram_locate(toks, hist, mult, head_vs, head_off, eos, rows_per_shard, 2, h);
+            auto b = ink::qwen4_ple_ngram_locate(toks_alt, hist, mult, head_vs, head_off, eos, rows_per_shard, 2, h);
+            EXPECT_EQ(a.global_row, b.global_row);
+        }
+    }
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -3465,6 +3590,7 @@ int main() {
     run_test("test_qwen4_pretokenizer_parity", test_qwen4_pretokenizer_parity);
     run_test("test_o200k_pretokenizer_parity", test_o200k_pretokenizer_parity);
     run_test("test_utf8_stream_prefix_buffering", test_utf8_stream_prefix_buffering);
+    run_test("test_qwen4_metal_memory_planner_and_ple_locate", test_qwen4_metal_memory_planner_and_ple_locate);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

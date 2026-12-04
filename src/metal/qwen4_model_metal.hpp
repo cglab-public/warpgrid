@@ -33,6 +33,10 @@ public:
     bool profile_stages = false;
     bool fast_fp8 = false;
     bool batch_spec_enabled = false;
+    bool low_mem = false;
+    bool hybrid_moe = false;
+    bool no_hybrid_moe = false;
+    double vram_budget_gb = 0.0;
 
     struct DFlash2Stub {
         bool loaded = false;
@@ -68,6 +72,9 @@ public:
     bool ssd_cache_enabled() const { return false; }
     bool supports_ragged_prefill() const { return false; }
     int  max_dspark_slots() const { return 0; }
+    bool nvme_ple_enabled() const;
+    bool cold_moe_enabled() const;
+    int  cold_moe_pool_slots() const;
 
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}

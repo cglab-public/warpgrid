@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include <dispatch/dispatch.h>
 #include "qwen4_model_metal.hpp"
+#include "metal_smallbox.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
 #include "kernels_metallib_embed.hpp"
 #else
@@ -11,7 +12,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -28,6 +32,7 @@ struct Q4RmsNormGatedParams { uint32_t head_dim; float eps; uint32_t use_sigmoid
 struct Q4HcSiluScaleParams { uint32_t n; float inv_hc; };
 struct Q4HcParams { uint32_t T; uint32_t hc_count; uint32_t D; };
 struct Q4PleLookupParams { uint32_t T; int32_t eos_token_id; int64_t rows_per_shard; float weight_scale; };
+struct Q4PleDequantParams { uint32_t n; float weight_scale; };
 struct Q4PleUpdateHistParams { uint32_t T; };
 struct Q4DilatedConvParams { uint32_t T; uint32_t C; uint32_t K; uint32_t dilation; };
 struct Q4CausalConvParams { uint32_t T; uint32_t C; uint32_t K; };
@@ -82,6 +87,14 @@ struct MetalQ4PLEWeights {
     std::vector<__unsafe_unretained id<MTLResource>> shard_resources;
     int64_t rows_per_shard = 1250028;
     float ngram_weight_scale = 1.0f;
+
+    // NVMe pread() PLE mode (saves ~19.1 GiB wired GPU RAM)
+    bool nvme_mode = false;
+    std::vector<int64_t> h_multipliers;
+    std::vector<int64_t> h_head_vocab_sizes;
+    std::vector<int64_t> h_head_offsets;
+    std::vector<std::string> shard_names;
+    id<MTLBuffer> staged_fp8 = nil;
 };
 
 struct MetalQ4LayerWeights {
@@ -122,7 +135,9 @@ struct MetalQ4LayerWeights {
     id<MTLBuffer> shared_down_proj = nil;
     id<MTLBuffer> shared_expert_gate = nil;
 
-    // MoE NVFP4 routed experts (packed [E, ...])
+    // MoE NVFP4 routed experts (packed [E, ...], or cold-streamed via global LRU pool)
+    bool moe_cold = false;
+    std::string moe_prefix;
     id<MTLBuffer> w_gate = nil;
     id<MTLBuffer> w_gate_sc = nil;
     id<MTLBuffer> w_gate_gs = nil;
@@ -172,6 +187,7 @@ struct Qwen4Model::Impl {
     id<MTLComputePipelineState> pso_repeat_hc = nil;
     id<MTLComputePipelineState> pso_hc_mean = nil;
     id<MTLComputePipelineState> pso_ple_ngram_lookup = nil;
+    id<MTLComputePipelineState> pso_ple_dequant_staged = nil;
     id<MTLComputePipelineState> pso_ple_update_hist = nil;
     id<MTLComputePipelineState> pso_ple_gate = nil;
     id<MTLComputePipelineState> pso_dilated_conv1d_silu_add = nil;
@@ -257,6 +273,30 @@ struct Qwen4Model::Impl {
     id<MTLBuffer> b_logits = nil;
     id<MTLBuffer> b_logits_f32 = nil;
 
+    // Low-memory / NVMe PLE / Cold-MoE LRU pool state
+    const SafetensorsFile* st_ptr = nullptr;
+    bool gpu_low_mem = false;
+    bool nvme_ple_active = false;
+    bool cold_moe_active = false;
+    int cold_pool_slots = 0;
+    size_t gate_w_one = 0;
+    size_t gate_sc_one = 0;
+    size_t down_w_one = 0;
+    size_t down_sc_one = 0;
+    MetalColdExpertLru cold_lru;
+    id<MTLBuffer> pool_w_gate = nil;
+    id<MTLBuffer> pool_w_gate_sc = nil;
+    id<MTLBuffer> pool_w_gate_gs = nil;
+    id<MTLBuffer> pool_w_up = nil;
+    id<MTLBuffer> pool_w_up_sc = nil;
+    id<MTLBuffer> pool_w_up_gs = nil;
+    id<MTLBuffer> pool_w_down = nil;
+    id<MTLBuffer> pool_w_down_sc = nil;
+    id<MTLBuffer> pool_w_down_gs = nil;
+    id<MTLBuffer> b_topk_pool_ids = nil;
+    id<MTLBuffer> b_sub_out_wave = nil;
+    uint64_t ple_nvme_reads = 0;
+
     int max_groups = 0;
 
     id<MTLBuffer> alloc_buf(size_t bytes) {
@@ -335,6 +375,7 @@ struct Qwen4Model::Impl {
         pso_repeat_hc = make_pso("qwen4_repeat_hc_kernel");
         pso_hc_mean = make_pso("qwen4_hc_mean_kernel");
         pso_ple_ngram_lookup = make_pso("qwen4_ple_ngram_lookup_kernel");
+        pso_ple_dequant_staged = make_pso("qwen4_ple_dequant_staged_kernel");
         pso_ple_update_hist = make_pso("qwen4_ple_update_hist_kernel");
         pso_ple_gate = make_pso("qwen4_ple_gate_kernel");
         pso_dilated_conv1d_silu_add = make_pso("qwen4_dilated_conv1d_silu_add_kernel");
@@ -500,7 +541,82 @@ struct Qwen4Model::Impl {
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    void encode_forward_hidden(id<MTLComputeCommandEncoder> enc, const Qwen4Config& cfg,
+    void stage_ple_nvme(const Qwen4Config& cfg, const int32_t* h_tokens, uint32_t T, int slot_id) {
+        if (!nvme_ple_active || T == 0u) return;
+        const int64_t* tok_hist = static_cast<const int64_t*>(slots[slot_id].ple_tok_hist.contents);
+        for (auto& lw : layers) {
+            if (!lw.ple.present || !lw.ple.nvme_mode) continue;
+            uint8_t* dst = static_cast<uint8_t*>(lw.ple.staged_fp8.contents);
+            const size_t n_shards = lw.ple.shard_names.size();
+            auto do_token = [&](uint32_t t) {
+                for (uint32_t h = 0u; h < 16u; ++h) {
+                    Qwen4PleLocation loc = qwen4_ple_ngram_locate(
+                        h_tokens, tok_hist,
+                        lw.ple.h_multipliers.data(),
+                        lw.ple.h_head_vocab_sizes.data(),
+                        lw.ple.h_head_offsets.data(),
+                        cfg.eos_token_id, lw.ple.rows_per_shard, t, h);
+                    if (loc.shard < 0 || static_cast<size_t>(loc.shard) >= n_shards || loc.local_row < 0) {
+                        throw std::runtime_error("NVMe PLE n-gram lookup out of bounds");
+                    }
+                    st_ptr->pread_slice(
+                        lw.ple.shard_names[static_cast<size_t>(loc.shard)],
+                        static_cast<size_t>(loc.local_row) * 128u,
+                        dst + (static_cast<size_t>(t) * 16u + static_cast<size_t>(h)) * 128u,
+                        128u);
+                }
+            };
+            if (T >= 8u) {
+                std::mutex err_mu;
+                std::exception_ptr io_err = nullptr;
+                std::mutex* err_mu_ptr = &err_mu;
+                std::exception_ptr* io_err_ptr = &io_err;
+                dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+                dispatch_apply(static_cast<size_t>(T), q, ^(size_t ti) {
+                    try {
+                        do_token(static_cast<uint32_t>(ti));
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(*err_mu_ptr);
+                        if (!*io_err_ptr) *io_err_ptr = std::current_exception();
+                    }
+                });
+                if (io_err) std::rethrow_exception(io_err);
+            } else {
+                for (uint32_t t = 0u; t < T; ++t) do_token(t);
+            }
+            ple_nvme_reads += static_cast<uint64_t>(T) * 16u;
+        }
+    }
+
+    void load_cold_expert_into_slot(const MetalQ4LayerWeights& lw, int expert_id, int pool_slot) {
+        const std::string ep = lw.moe_prefix + std::to_string(expert_id);
+        const size_t s = static_cast<size_t>(pool_slot);
+        uint8_t* p_wg    = static_cast<uint8_t*>(pool_w_gate.contents);
+        uint8_t* p_wg_sc = static_cast<uint8_t*>(pool_w_gate_sc.contents);
+        float*   p_wg_gs = static_cast<float*>(pool_w_gate_gs.contents);
+        uint8_t* p_wu    = static_cast<uint8_t*>(pool_w_up.contents);
+        uint8_t* p_wu_sc = static_cast<uint8_t*>(pool_w_up_sc.contents);
+        float*   p_wu_gs = static_cast<float*>(pool_w_up_gs.contents);
+        uint8_t* p_wd    = static_cast<uint8_t*>(pool_w_down.contents);
+        uint8_t* p_wd_sc = static_cast<uint8_t*>(pool_w_down_sc.contents);
+        float*   p_wd_gs = static_cast<float*>(pool_w_down_gs.contents);
+
+        st_ptr->pread_slice(ep + ".gate_proj.weight",         0, p_wg    + s * gate_w_one,  gate_w_one);
+        st_ptr->pread_slice(ep + ".gate_proj.weight_scale",   0, p_wg_sc + s * gate_sc_one, gate_sc_one);
+        st_ptr->pread_slice(ep + ".gate_proj.weight_scale_2", 0, &p_wg_gs[s],               sizeof(float));
+
+        st_ptr->pread_slice(ep + ".up_proj.weight",           0, p_wu    + s * gate_w_one,  gate_w_one);
+        st_ptr->pread_slice(ep + ".up_proj.weight_scale",     0, p_wu_sc + s * gate_sc_one, gate_sc_one);
+        st_ptr->pread_slice(ep + ".up_proj.weight_scale_2",   0, &p_wu_gs[s],               sizeof(float));
+
+        st_ptr->pread_slice(ep + ".down_proj.weight",         0, p_wd    + s * down_w_one,  down_w_one);
+        st_ptr->pread_slice(ep + ".down_proj.weight_scale",   0, p_wd_sc + s * down_sc_one, down_sc_one);
+        st_ptr->pread_slice(ep + ".down_proj.weight_scale_2", 0, &p_wd_gs[s],               sizeof(float));
+    }
+
+    void encode_forward_hidden(__strong id<MTLCommandBuffer>& cb,
+                               __strong id<MTLComputeCommandEncoder>& enc,
+                               const Qwen4Config& cfg,
                                uint32_t T, uint32_t start_pos, int slot_id)
     {
         const uint32_t D = (uint32_t)cfg.hidden_size;
@@ -557,24 +673,35 @@ struct Qwen4Model::Impl {
 
             // 1. Optional PLE N-gram injection (layer 1)
             if (lw.ple.present) {
-                if (!lw.ple.shard_resources.empty()) {
-                    [enc useResources:lw.ple.shard_resources.data()
-                                count:lw.ple.shard_resources.size()
-                                usage:MTLResourceUsageRead];
-                }
-                {
-                    Q4PleLookupParams p{T, cfg.eos_token_id, lw.ple.rows_per_shard, lw.ple.ngram_weight_scale};
-                    [enc setComputePipelineState:pso_ple_ngram_lookup];
-                    [enc setBuffer:b_tokens offset:0 atIndex:0];
-                    [enc setBuffer:sl.ple_tok_hist offset:0 atIndex:1];
-                    [enc setBuffer:lw.ple.layer_multipliers offset:0 atIndex:2];
-                    [enc setBuffer:lw.ple.head_vocab_sizes offset:0 atIndex:3];
-                    [enc setBuffer:lw.ple.head_offsets offset:0 atIndex:4];
-                    [enc setBuffer:lw.ple.shard_ptrs_buf offset:0 atIndex:5];
-                    [enc setBuffer:b_ple_emb offset:0 atIndex:6];
-                    [enc setBytes:&p length:sizeof(p) atIndex:7];
-                    [enc dispatchThreadgroups:MTLSizeMake(T, 16, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (lw.ple.nvme_mode) {
+                    uint32_t n_ple = T * 2048u;
+                    Q4PleDequantParams dp{n_ple, lw.ple.ngram_weight_scale};
+                    [enc setComputePipelineState:pso_ple_dequant_staged];
+                    [enc setBuffer:lw.ple.staged_fp8 offset:0 atIndex:0];
+                    [enc setBuffer:b_ple_emb offset:0 atIndex:1];
+                    [enc setBytes:&dp length:sizeof(dp) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake((n_ple + 255u) / 256u, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    if (!lw.ple.shard_resources.empty()) {
+                        [enc useResources:lw.ple.shard_resources.data()
+                                    count:lw.ple.shard_resources.size()
+                                    usage:MTLResourceUsageRead];
+                    }
+                    {
+                        Q4PleLookupParams p{T, cfg.eos_token_id, lw.ple.rows_per_shard, lw.ple.ngram_weight_scale};
+                        [enc setComputePipelineState:pso_ple_ngram_lookup];
+                        [enc setBuffer:b_tokens offset:0 atIndex:0];
+                        [enc setBuffer:sl.ple_tok_hist offset:0 atIndex:1];
+                        [enc setBuffer:lw.ple.layer_multipliers offset:0 atIndex:2];
+                        [enc setBuffer:lw.ple.head_vocab_sizes offset:0 atIndex:3];
+                        [enc setBuffer:lw.ple.head_offsets offset:0 atIndex:4];
+                        [enc setBuffer:lw.ple.shard_ptrs_buf offset:0 atIndex:5];
+                        [enc setBuffer:b_ple_emb offset:0 atIndex:6];
+                        [enc setBytes:&p length:sizeof(p) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(T, 16, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
                 }
                 {
                     Q4PleUpdateHistParams p{T};
@@ -783,7 +910,156 @@ struct Qwen4Model::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            {
+            if (lw.moe_cold) {
+                // Flush router outputs to host, stage missing experts via LRU pool + pread(), then run MoE.
+                [enc endEncoding];
+                commit_and_wait(cb);
+
+                const int32_t* h_topk = static_cast<const int32_t*>(b_topk_ids.contents);
+                const uint32_t tk_total = T * K;
+                std::vector<uint8_t> seen(E, 0u);
+                std::vector<int32_t> unique_experts;
+                unique_experts.reserve(std::min<uint32_t>(tk_total, E));
+                for (uint32_t i = 0u; i < tk_total; ++i) {
+                    int32_t eid = h_topk[i];
+                    if (eid >= 0 && static_cast<uint32_t>(eid) < E && !seen[static_cast<size_t>(eid)]) {
+                        seen[static_cast<size_t>(eid)] = 1u;
+                        unique_experts.push_back(eid);
+                    }
+                }
+
+                auto load_misses = [&](const std::vector<std::pair<int, int>>& misses) {
+                    if (misses.size() == 1u) {
+                        load_cold_expert_into_slot(lw, misses[0].first, misses[0].second);
+                    } else if (misses.size() > 1u) {
+                        const auto* miss_ptr = misses.data();
+                        std::mutex err_mu;
+                        std::exception_ptr io_err = nullptr;
+                        std::mutex* err_mu_ptr = &err_mu;
+                        std::exception_ptr* io_err_ptr = &io_err;
+                        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+                        dispatch_apply(misses.size(), q, ^(size_t mi) {
+                            try {
+                                load_cold_expert_into_slot(lw, miss_ptr[mi].first, miss_ptr[mi].second);
+                            } catch (...) {
+                                std::lock_guard<std::mutex> lk(*err_mu_ptr);
+                                if (!*io_err_ptr) *io_err_ptr = std::current_exception();
+                            }
+                        });
+                        if (io_err) std::rethrow_exception(io_err);
+                    }
+                };
+
+                std::vector<int> wave_slots;
+                std::vector<std::pair<int, int>> misses;
+                std::vector<int32_t> e_to_slot(E, -1);
+                int32_t* h_pool_ids = static_cast<int32_t*>(b_topk_pool_ids.contents);
+                const size_t wave_cap = static_cast<size_t>(std::max(1, cold_pool_slots));
+
+                if (unique_experts.size() <= wave_cap) {
+                    cold_lru.prepare_batch(l, unique_experts.data(), static_cast<int>(unique_experts.size()), wave_slots, misses);
+                    load_misses(misses);
+                    for (size_t i = 0; i < unique_experts.size(); ++i) {
+                        e_to_slot[static_cast<size_t>(unique_experts[i])] = wave_slots[i];
+                    }
+                    for (uint32_t i = 0u; i < tk_total; ++i) {
+                        int32_t eid = h_topk[i];
+                        h_pool_ids[i] = (eid >= 0 && static_cast<uint32_t>(eid) < E) ? e_to_slot[static_cast<size_t>(eid)] : -1;
+                    }
+
+                    cb = [queue commandBuffer];
+                    enc = [cb computeCommandEncoder];
+                    Q4MoeNvfp4Params p{D, inter, K, static_cast<uint32_t>(cold_pool_slots)};
+                    [enc setComputePipelineState:pso_moe_nvfp4_gate_up];
+                    [enc setBuffer:b_mixed offset:0 atIndex:0];
+                    [enc setBuffer:b_topk_pool_ids offset:0 atIndex:1];
+                    [enc setBuffer:pool_w_gate offset:0 atIndex:2];
+                    [enc setBuffer:pool_w_gate_sc offset:0 atIndex:3];
+                    [enc setBuffer:pool_w_gate_gs offset:0 atIndex:4];
+                    [enc setBuffer:pool_w_up offset:0 atIndex:5];
+                    [enc setBuffer:pool_w_up_sc offset:0 atIndex:6];
+                    [enc setBuffer:pool_w_up_gs offset:0 atIndex:7];
+                    [enc setBuffer:b_moe_act offset:0 atIndex:8];
+                    [enc setBytes:&p length:sizeof(p) atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake(T * K, (inter + 3u) / 4u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:pso_moe_nvfp4_down];
+                    [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                    [enc setBuffer:b_topk_pool_ids offset:0 atIndex:1];
+                    [enc setBuffer:b_topk_weights offset:0 atIndex:2];
+                    [enc setBuffer:pool_w_down offset:0 atIndex:3];
+                    [enc setBuffer:pool_w_down_sc offset:0 atIndex:4];
+                    [enc setBuffer:pool_w_down_gs offset:0 atIndex:5];
+                    [enc setBuffer:b_sub_out offset:0 atIndex:6];
+                    [enc setBytes:&p length:sizeof(p) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, (D + 3u) / 4u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    // Multi-wave fallback when pool capacity < unique experts in a prefill chunk
+                    bool first_wave = true;
+                    for (size_t w_off = 0; w_off < unique_experts.size(); w_off += wave_cap) {
+                        size_t w_cnt = std::min(wave_cap, unique_experts.size() - w_off);
+                        bool last_wave = (w_off + w_cnt >= unique_experts.size());
+                        cold_lru.prepare_batch(l, unique_experts.data() + w_off, static_cast<int>(w_cnt), wave_slots, misses);
+                        load_misses(misses);
+                        std::fill(e_to_slot.begin(), e_to_slot.end(), -1);
+                        for (size_t i = 0; i < w_cnt; ++i) {
+                            e_to_slot[static_cast<size_t>(unique_experts[w_off + i])] = wave_slots[i];
+                        }
+                        for (uint32_t i = 0u; i < tk_total; ++i) {
+                            int32_t eid = h_topk[i];
+                            h_pool_ids[i] = (eid >= 0 && static_cast<uint32_t>(eid) < E) ? e_to_slot[static_cast<size_t>(eid)] : -1;
+                        }
+
+                        cb = [queue commandBuffer];
+                        enc = [cb computeCommandEncoder];
+                        Q4MoeNvfp4Params p{D, inter, K, static_cast<uint32_t>(cold_pool_slots)};
+                        [enc setComputePipelineState:pso_moe_nvfp4_gate_up];
+                        [enc setBuffer:b_mixed offset:0 atIndex:0];
+                        [enc setBuffer:b_topk_pool_ids offset:0 atIndex:1];
+                        [enc setBuffer:pool_w_gate offset:0 atIndex:2];
+                        [enc setBuffer:pool_w_gate_sc offset:0 atIndex:3];
+                        [enc setBuffer:pool_w_gate_gs offset:0 atIndex:4];
+                        [enc setBuffer:pool_w_up offset:0 atIndex:5];
+                        [enc setBuffer:pool_w_up_sc offset:0 atIndex:6];
+                        [enc setBuffer:pool_w_up_gs offset:0 atIndex:7];
+                        [enc setBuffer:b_moe_act offset:0 atIndex:8];
+                        [enc setBytes:&p length:sizeof(p) atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake(T * K, (inter + 3u) / 4u, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        id<MTLBuffer> wave_out = first_wave ? b_sub_out : b_sub_out_wave;
+                        [enc setComputePipelineState:pso_moe_nvfp4_down];
+                        [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                        [enc setBuffer:b_topk_pool_ids offset:0 atIndex:1];
+                        [enc setBuffer:b_topk_weights offset:0 atIndex:2];
+                        [enc setBuffer:pool_w_down offset:0 atIndex:3];
+                        [enc setBuffer:pool_w_down_sc offset:0 atIndex:4];
+                        [enc setBuffer:pool_w_down_gs offset:0 atIndex:5];
+                        [enc setBuffer:wave_out offset:0 atIndex:6];
+                        [enc setBytes:&p length:sizeof(p) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(T, (D + 3u) / 4u, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        if (!first_wave) {
+                            uint32_t n_out = T * D;
+                            Q4ElemParams ep{n_out};
+                            [enc setComputePipelineState:pso_bf16_add_inplace];
+                            [enc setBuffer:b_sub_out offset:0 atIndex:0];
+                            [enc setBuffer:b_sub_out_wave offset:0 atIndex:1];
+                            [enc setBytes:&ep length:sizeof(ep) atIndex:2];
+                            [enc dispatchThreadgroups:MTLSizeMake((n_out + 255u) / 256u, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                        first_wave = false;
+                        if (!last_wave) {
+                            [enc endEncoding];
+                            commit_and_wait(cb);
+                        }
+                    }
+                }
+            } else {
                 Q4MoeNvfp4Params p{D, inter, K, E};
                 [enc setComputePipelineState:pso_moe_nvfp4_gate_up];
                 [enc setBuffer:b_mixed offset:0 atIndex:0];
@@ -880,12 +1156,144 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         }
 
         impl_->init_metal();
-        fprintf(stderr, "[warpgrid-qwen4-metal] Loading %s on %s (layers=%d: %d linear + %d full, E=%d top-%d, hc=%d, max_seq=%d, slots=%d)\n",
-                model_dir.c_str(), impl_->dev.name.UTF8String,
-                cfg.num_hidden_layers, cfg.num_linear_layers(), cfg.num_full_layers(),
-                cfg.num_experts, cfg.num_experts_per_tok, cfg.hc_count, max_seq_len, max_slots);
-
         st.open(model_dir);
+        impl_->st_ptr = &st;
+
+        // Inspect CLI args and environment overrides for low-memory / NVMe PLE / Cold-MoE
+        bool cli_low_mem = low_mem;
+        bool cli_hybrid = hybrid_moe;
+        bool cli_no_hybrid = no_hybrid_moe;
+        double cli_vram_budget = vram_budget_gb;
+        {
+            NSArray<NSString*>* args = [[NSProcessInfo processInfo] arguments];
+            for (NSUInteger i = 1; i < args.count; ++i) {
+                NSString* a = args[i];
+                if ([a isEqualToString:@"--low-mem"]) cli_low_mem = true;
+                else if ([a isEqualToString:@"--hybrid-moe"]) cli_hybrid = true;
+                else if ([a isEqualToString:@"--no-hybrid-moe"]) cli_no_hybrid = true;
+                else if ([a isEqualToString:@"--vram-budget"] && i + 1 < args.count) {
+                    cli_vram_budget = std::atof(args[++i].UTF8String);
+                }
+            }
+        }
+        if (const char* lm = std::getenv("WARPGRID_Q4_LOW_MEM")) {
+            if (lm[0] == '1') cli_low_mem = true;
+        }
+        bool nvme_ple_env_set = false;
+        bool nvme_ple_env_val = false;
+        if (const char* np = std::getenv("WARPGRID_Q4_NVME_PLE")) {
+            if (np[0] != '\0') {
+                nvme_ple_env_set = true;
+                nvme_ple_env_val = (std::atoi(np) != 0);
+            }
+        }
+
+        const int E = cfg.num_experts;
+        const int D = cfg.hidden_size;
+        const int inter = cfg.moe_intermediate_size;
+        const size_t gate_w_one = (size_t)inter * (D / 2);
+        const size_t gate_sc_one = (size_t)inter * (D / 16);
+        const size_t down_w_one = (size_t)D * (inter / 2);
+        const size_t down_sc_one = (size_t)D * (inter / 16);
+        impl_->gate_w_one = gate_w_one;
+        impl_->gate_sc_one = gate_sc_one;
+        impl_->down_w_one = down_w_one;
+        impl_->down_sc_one = down_sc_one;
+
+        // Measure checkpoint breakdown for Metal memory planning
+        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+        size_t dense_bytes = 0;
+        size_t ple_table_bytes = 0;
+        size_t moe_bytes = 0;
+        for (const auto& kv : st.tensors()) {
+            const std::string& name = kv.first;
+            if (name.rfind("model.visual.", 0) == 0 || name.rfind("mtp.", 0) == 0) continue;
+            if (name.find(".ple_embedding.ngram_embedding.shard_") != std::string::npos) {
+                ple_table_bytes += kv.second.nbytes;
+            } else if (name.find(".mlp.experts.") != std::string::npos) {
+                moe_bytes += kv.second.nbytes;
+            } else {
+                dense_bytes += kv.second.nbytes;
+            }
+        }
+
+        Qwen4MetalMemoryPlanInput pin;
+        pin.phys_ram_gib = (double)[[NSProcessInfo processInfo] physicalMemory] / kGiB;
+        pin.gpu_ws_gib = (double)impl_->dev.recommendedMaxWorkingSetSize / kGiB;
+        pin.dense_gib = (dense_bytes > 0) ? ((double)dense_bytes / kGiB) : 5.30;
+        pin.ple_table_gib = (double)ple_table_bytes / kGiB;
+        pin.moe_gib = (double)moe_bytes / kGiB;
+        pin.expert_bytes = gate_w_one * 2u + gate_sc_one * 2u + down_w_one + down_sc_one + 3u * sizeof(float);
+        pin.num_layers = cfg.num_hidden_layers;
+        pin.num_linear_layers = cfg.num_linear_layers();
+        pin.num_full_layers = cfg.num_full_layers();
+        pin.num_experts_per_layer = E;
+        pin.num_kv_heads = cfg.num_key_value_heads;
+        pin.head_dim = cfg.head_dim;
+        pin.indexer_head_dim = cfg.indexer_head_dim;
+        pin.indexer_compress_ratio = cfg.indexer_compress_ratio;
+        pin.linear_num_value_heads = cfg.linear_num_value_heads;
+        pin.linear_key_head_dim = cfg.linear_key_head_dim;
+        pin.linear_value_head_dim = cfg.linear_value_head_dim;
+        pin.requested_slots = max_slots;
+        pin.requested_seq = max_seq_len;
+        pin.requested_chunk = max_batch_tokens;
+        pin.low_mem_flag = cli_low_mem;
+        pin.nvme_ple_env_set = nvme_ple_env_set;
+        pin.nvme_ple_env_val = nvme_ple_env_val;
+        pin.hybrid_flag = cli_hybrid;
+        pin.no_hybrid_flag = cli_no_hybrid;
+        pin.vram_budget_gb = cli_vram_budget;
+
+        int orig_slots = max_slots;
+        int orig_seq = max_seq_len;
+        int orig_chunk = max_batch_tokens;
+        Qwen4MetalMemoryPlan mem_plan = plan_qwen4_metal_memory(pin);
+        if (mem_plan.budget_impossible) {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg),
+                "Requested --vram-budget %.2f GiB is smaller than minimum Qwen4 Metal requirement %.2f GiB",
+                cli_vram_budget, mem_plan.min_required_gib);
+            throw std::runtime_error(msg);
+        }
+
+        impl_->gpu_low_mem = mem_plan.gpu_low_mem;
+        impl_->nvme_ple_active = mem_plan.nvme_ple;
+        impl_->cold_moe_active = mem_plan.enable_cold_moe;
+        impl_->cold_pool_slots = mem_plan.cold_pool_slots;
+        if (impl_->cold_moe_active) {
+            if (const char* env_slots = std::getenv("WARPGRID_Q4_COLD_MOE_SLOTS")) {
+                int s_ovr = std::atoi(env_slots);
+                if (s_ovr >= 16) {
+                    int max_e = std::max(16, mem_plan.num_cold_moe_layers * E);
+                    impl_->cold_pool_slots = std::min(s_ovr, max_e);
+                }
+            }
+        }
+
+        max_slots = mem_plan.final_slots;
+        max_seq_len = mem_plan.final_seq;
+        max_batch_tokens = mem_plan.final_chunk;
+        num_kv_blocks = max_slots * ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
+
+        fprintf(stderr, "[warpgrid-qwen4-metal] Loading %s on %s (RAM=%.1f GiB, ws=%.2f GiB, layers=%d: %d linear + %d full, E=%d top-%d, hc=%d, max_seq=%d, slots=%d, low_mem=%d, nvme_ple=%d, cold_moe=%d)\n",
+                model_dir.c_str(), impl_->dev.name.UTF8String,
+                pin.phys_ram_gib, pin.gpu_ws_gib,
+                cfg.num_hidden_layers, cfg.num_linear_layers(), cfg.num_full_layers(),
+                cfg.num_experts, cfg.num_experts_per_tok, cfg.hc_count, max_seq_len, max_slots,
+                impl_->gpu_low_mem ? 1 : 0, impl_->nvme_ple_active ? 1 : 0, impl_->cold_moe_active ? 1 : 0);
+        if (impl_->cold_moe_active) {
+            fprintf(stderr, "[warpgrid-qwen4-metal] Cold-MoE LRU pool: %d/%d layers streamed, pool=%d experts (%.2f GiB), wired budget=%.2f GiB\n",
+                    mem_plan.num_cold_moe_layers, cfg.num_hidden_layers,
+                    impl_->cold_pool_slots,
+                    ((double)impl_->cold_pool_slots * (double)pin.expert_bytes) / kGiB,
+                    mem_plan.wired_budget_gib);
+        }
+        if (max_slots != orig_slots || max_seq_len != orig_seq || max_batch_tokens != orig_chunk) {
+            fprintf(stderr, "[warpgrid-qwen4-metal] Memory planner adjusted slots %d->%d, max_seq %d->%d, chunk %d->%d (est KV %.2f GiB <= %.2f GiB)\n",
+                    orig_slots, max_slots, orig_seq, max_seq_len, orig_chunk, max_batch_tokens,
+                    mem_plan.est_kv_gib, mem_plan.avail_kv_gib);
+        }
 
         auto load_buf = [&](const std::string& name) -> id<MTLBuffer> {
             const auto& info = st.info(name);
@@ -909,13 +1317,19 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         impl_->lm_head_w = cfg.tie_word_embeddings ? impl_->embed_w : load_buf("lm_head.weight");
         impl_->final_hc = load_hc("model.language_model.hyper_connection_mixer", false);
 
-        const int E = cfg.num_experts;
-        const int D = cfg.hidden_size;
-        const int inter = cfg.moe_intermediate_size;
-        const size_t gate_w_one = (size_t)inter * (D / 2);
-        const size_t gate_sc_one = (size_t)inter * (D / 16);
-        const size_t down_w_one = (size_t)D * (inter / 2);
-        const size_t down_sc_one = (size_t)D * (inter / 16);
+        if (impl_->cold_moe_active && impl_->cold_pool_slots > 0) {
+            const size_t S = static_cast<size_t>(impl_->cold_pool_slots);
+            impl_->cold_lru.init(impl_->cold_pool_slots);
+            impl_->pool_w_gate    = impl_->alloc_buf(S * gate_w_one);
+            impl_->pool_w_gate_sc = impl_->alloc_buf(S * gate_sc_one);
+            impl_->pool_w_gate_gs = impl_->alloc_buf(S * sizeof(float));
+            impl_->pool_w_up      = impl_->alloc_buf(S * gate_w_one);
+            impl_->pool_w_up_sc   = impl_->alloc_buf(S * gate_sc_one);
+            impl_->pool_w_up_gs   = impl_->alloc_buf(S * sizeof(float));
+            impl_->pool_w_down    = impl_->alloc_buf(S * down_w_one);
+            impl_->pool_w_down_sc = impl_->alloc_buf(S * down_sc_one);
+            impl_->pool_w_down_gs = impl_->alloc_buf(S * sizeof(float));
+        }
 
         int lin_counter = 0;
         int full_counter = 0;
@@ -945,29 +1359,60 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 lw.ple.norm_query = load_buf(pp + ".norm_query.weight");
 
                 std::string ep = pp + ".ple_embedding";
-                lw.ple.layer_multipliers = load_buf(ep + ".layer_multipliers");
-                lw.ple.head_vocab_sizes = load_buf(ep + ".ngram_heads_vocab_sizes");
-                lw.ple.head_offsets = load_buf(ep + ".ngram_heads_offsets");
-
                 if (st.has(ep + ".ngram_embedding.weight_scale")) {
                     st.read_into(ep + ".ngram_embedding.weight_scale", &lw.ple.ngram_weight_scale, sizeof(float));
                 }
-                fprintf(stderr, "[warpgrid-qwen4-metal] Loading %d FP8 PLE n-gram shards (scale=%.6f)...\n",
-                        cfg.split_ngram_parts, lw.ple.ngram_weight_scale);
-                lw.ple.shard_bufs.resize(cfg.split_ngram_parts);
-                lw.ple.shard_resources.resize(cfg.split_ngram_parts);
-                lw.ple.shard_ptrs_buf = impl_->alloc_buf(sizeof(uint64_t) * cfg.split_ngram_parts);
-                uint64_t* ptr_tbl = (uint64_t*)lw.ple.shard_ptrs_buf.contents;
-                for (int s = 0; s < cfg.split_ngram_parts; ++s) {
-                    std::string sname = ep + ".ngram_embedding.shard_" + std::to_string(s) + ".weight";
-                    if (s == 0) {
+
+                if (impl_->nvme_ple_active) {
+                    lw.ple.nvme_mode = true;
+                    auto load_i64_vec = [&](const std::string& name, size_t min_count) {
+                        const auto& info = st.info(name);
+                        size_t cnt = info.nbytes / sizeof(int64_t);
+                        if (cnt < min_count || (info.nbytes % sizeof(int64_t)) != 0u) {
+                            throw std::runtime_error("Invalid PLE metadata tensor: " + name);
+                        }
+                        std::vector<int64_t> v(cnt);
+                        st.read_into(name, v.data(), info.nbytes);
+                        return v;
+                    };
+                    lw.ple.h_multipliers = load_i64_vec(ep + ".layer_multipliers", 3u);
+                    lw.ple.h_head_vocab_sizes = load_i64_vec(ep + ".ngram_heads_vocab_sizes", 16u);
+                    lw.ple.h_head_offsets = load_i64_vec(ep + ".ngram_heads_offsets", 16u);
+                    lw.ple.shard_names.resize(cfg.split_ngram_parts);
+                    for (int s = 0; s < cfg.split_ngram_parts; ++s) {
+                        std::string sname = ep + ".ngram_embedding.shard_" + std::to_string(s) + ".weight";
                         const auto& m = st.info(sname);
-                        lw.ple.rows_per_shard = m.shape[0];
+                        if (s == 0) {
+                            lw.ple.rows_per_shard = m.shape[0];
+                        }
+                        lw.ple.shard_names[s] = std::move(sname);
                     }
-                    id<MTLBuffer> sb = load_buf(sname);
-                    lw.ple.shard_bufs[s] = sb;
-                    lw.ple.shard_resources[s] = sb;
-                    ptr_tbl[s] = sb.gpuAddress;
+                    lw.ple.staged_fp8 = impl_->alloc_buf(static_cast<size_t>(max_batch_tokens) * 16u * 128u);
+                    fprintf(stderr, "[warpgrid-qwen4-metal] NVMe pread() PLE enabled: %d FP8 shards kept on disk (saved %.2f GiB, scale=%.6f, staging=%.1f KiB)\n",
+                            cfg.split_ngram_parts, pin.ple_table_gib, lw.ple.ngram_weight_scale,
+                            (double)(static_cast<size_t>(max_batch_tokens) * 2048u) / 1024.0);
+                } else {
+                    lw.ple.nvme_mode = false;
+                    lw.ple.layer_multipliers = load_buf(ep + ".layer_multipliers");
+                    lw.ple.head_vocab_sizes = load_buf(ep + ".ngram_heads_vocab_sizes");
+                    lw.ple.head_offsets = load_buf(ep + ".ngram_heads_offsets");
+                    fprintf(stderr, "[warpgrid-qwen4-metal] Loading %d FP8 PLE n-gram shards (scale=%.6f)...\n",
+                            cfg.split_ngram_parts, lw.ple.ngram_weight_scale);
+                    lw.ple.shard_bufs.resize(cfg.split_ngram_parts);
+                    lw.ple.shard_resources.resize(cfg.split_ngram_parts);
+                    lw.ple.shard_ptrs_buf = impl_->alloc_buf(sizeof(uint64_t) * cfg.split_ngram_parts);
+                    uint64_t* ptr_tbl = (uint64_t*)lw.ple.shard_ptrs_buf.contents;
+                    for (int s = 0; s < cfg.split_ngram_parts; ++s) {
+                        std::string sname = ep + ".ngram_embedding.shard_" + std::to_string(s) + ".weight";
+                        if (s == 0) {
+                            const auto& m = st.info(sname);
+                            lw.ple.rows_per_shard = m.shape[0];
+                        }
+                        id<MTLBuffer> sb = load_buf(sname);
+                        lw.ple.shard_bufs[s] = sb;
+                        lw.ple.shard_resources[s] = sb;
+                        ptr_tbl[s] = sb.gpuAddress;
+                    }
                 }
             }
 
@@ -1003,41 +1448,51 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             lw.shared_down_proj = load_buf(mp + ".shared_expert.down_proj.weight");
             lw.shared_expert_gate = load_buf(mp + ".shared_expert_gate.weight");
 
-            // Pack all E NVFP4 routed experts contiguously into shared MTLBuffers
-            lw.w_gate    = impl_->alloc_buf((size_t)E * gate_w_one);
-            lw.w_gate_sc = impl_->alloc_buf((size_t)E * gate_sc_one);
-            lw.w_gate_gs = impl_->alloc_buf((size_t)E * sizeof(float));
-            lw.w_up      = impl_->alloc_buf((size_t)E * gate_w_one);
-            lw.w_up_sc   = impl_->alloc_buf((size_t)E * gate_sc_one);
-            lw.w_up_gs   = impl_->alloc_buf((size_t)E * sizeof(float));
-            lw.w_down    = impl_->alloc_buf((size_t)E * down_w_one);
-            lw.w_down_sc = impl_->alloc_buf((size_t)E * down_sc_one);
-            lw.w_down_gs = impl_->alloc_buf((size_t)E * sizeof(float));
+            if (impl_->cold_moe_active && l >= mem_plan.num_resident_moe_layers) {
+                lw.moe_cold = true;
+                lw.moe_prefix = mp + ".experts.";
+            } else {
+                lw.moe_cold = false;
+                // Pack all E NVFP4 routed experts contiguously into shared MTLBuffers
+                lw.w_gate    = impl_->alloc_buf((size_t)E * gate_w_one);
+                lw.w_gate_sc = impl_->alloc_buf((size_t)E * gate_sc_one);
+                lw.w_gate_gs = impl_->alloc_buf((size_t)E * sizeof(float));
+                lw.w_up      = impl_->alloc_buf((size_t)E * gate_w_one);
+                lw.w_up_sc   = impl_->alloc_buf((size_t)E * gate_sc_one);
+                lw.w_up_gs   = impl_->alloc_buf((size_t)E * sizeof(float));
+                lw.w_down    = impl_->alloc_buf((size_t)E * down_w_one);
+                lw.w_down_sc = impl_->alloc_buf((size_t)E * down_sc_one);
+                lw.w_down_gs = impl_->alloc_buf((size_t)E * sizeof(float));
 
-            uint8_t* p_wg = (uint8_t*)lw.w_gate.contents;
-            uint8_t* p_wg_sc = (uint8_t*)lw.w_gate_sc.contents;
-            float*   p_wg_gs = (float*)lw.w_gate_gs.contents;
-            uint8_t* p_wu = (uint8_t*)lw.w_up.contents;
-            uint8_t* p_wu_sc = (uint8_t*)lw.w_up_sc.contents;
-            float*   p_wu_gs = (float*)lw.w_up_gs.contents;
-            uint8_t* p_wd = (uint8_t*)lw.w_down.contents;
-            uint8_t* p_wd_sc = (uint8_t*)lw.w_down_sc.contents;
-            float*   p_wd_gs = (float*)lw.w_down_gs.contents;
+                uint8_t* p_wg = (uint8_t*)lw.w_gate.contents;
+                uint8_t* p_wg_sc = (uint8_t*)lw.w_gate_sc.contents;
+                float*   p_wg_gs = (float*)lw.w_gate_gs.contents;
+                uint8_t* p_wu = (uint8_t*)lw.w_up.contents;
+                uint8_t* p_wu_sc = (uint8_t*)lw.w_up_sc.contents;
+                float*   p_wu_gs = (float*)lw.w_up_gs.contents;
+                uint8_t* p_wd = (uint8_t*)lw.w_down.contents;
+                uint8_t* p_wd_sc = (uint8_t*)lw.w_down_sc.contents;
+                float*   p_wd_gs = (float*)lw.w_down_gs.contents;
 
-            for (int e = 0; e < E; ++e) {
-                std::string ep = mp + ".experts." + std::to_string(e);
-                st.read_into(ep + ".gate_proj.weight", p_wg + (size_t)e * gate_w_one, gate_w_one);
-                st.read_into(ep + ".gate_proj.weight_scale", p_wg_sc + (size_t)e * gate_sc_one, gate_sc_one);
-                st.read_into(ep + ".gate_proj.weight_scale_2", &p_wg_gs[e], sizeof(float));
+                for (int e = 0; e < E; ++e) {
+                    std::string ep = mp + ".experts." + std::to_string(e);
+                    st.read_into(ep + ".gate_proj.weight", p_wg + (size_t)e * gate_w_one, gate_w_one);
+                    st.read_into(ep + ".gate_proj.weight_scale", p_wg_sc + (size_t)e * gate_sc_one, gate_sc_one);
+                    st.read_into(ep + ".gate_proj.weight_scale_2", &p_wg_gs[e], sizeof(float));
 
-                st.read_into(ep + ".up_proj.weight", p_wu + (size_t)e * gate_w_one, gate_w_one);
-                st.read_into(ep + ".up_proj.weight_scale", p_wu_sc + (size_t)e * gate_sc_one, gate_sc_one);
-                st.read_into(ep + ".up_proj.weight_scale_2", &p_wu_gs[e], sizeof(float));
+                    st.read_into(ep + ".up_proj.weight", p_wu + (size_t)e * gate_w_one, gate_w_one);
+                    st.read_into(ep + ".up_proj.weight_scale", p_wu_sc + (size_t)e * gate_sc_one, gate_sc_one);
+                    st.read_into(ep + ".up_proj.weight_scale_2", &p_wu_gs[e], sizeof(float));
 
-                st.read_into(ep + ".down_proj.weight", p_wd + (size_t)e * down_w_one, down_w_one);
-                st.read_into(ep + ".down_proj.weight_scale", p_wd_sc + (size_t)e * down_sc_one, down_sc_one);
-                st.read_into(ep + ".down_proj.weight_scale_2", &p_wd_gs[e], sizeof(float));
+                    st.read_into(ep + ".down_proj.weight", p_wd + (size_t)e * down_w_one, down_w_one);
+                    st.read_into(ep + ".down_proj.weight_scale", p_wd_sc + (size_t)e * down_sc_one, down_sc_one);
+                    st.read_into(ep + ".down_proj.weight_scale_2", &p_wd_gs[e], sizeof(float));
+                }
             }
+        }
+
+        if (impl_->gpu_low_mem) {
+            st.advise_dontneed();
         }
 
         // Allocate per-slot state
@@ -1126,6 +1581,12 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         impl_->b_router_logits = impl_->alloc_buf(sizeof(uint16_t) * T * E);
         impl_->b_topk_ids      = impl_->alloc_buf(sizeof(int32_t) * T * cfg.num_experts_per_tok);
         impl_->b_topk_weights  = impl_->alloc_buf(sizeof(float) * T * cfg.num_experts_per_tok);
+        if (impl_->cold_moe_active) {
+            impl_->b_topk_pool_ids = impl_->alloc_buf(sizeof(int32_t) * T * cfg.num_experts_per_tok);
+            if (impl_->cold_pool_slots < E) {
+                impl_->b_sub_out_wave = impl_->alloc_buf(sizeof(uint16_t) * T * D);
+            }
+        }
         impl_->b_moe_act       = impl_->alloc_buf(sizeof(uint16_t) * T * cfg.num_experts_per_tok * inter);
         impl_->b_shared_gate   = impl_->alloc_buf(sizeof(uint16_t) * T * cfg.shared_expert_intermediate_size);
         impl_->b_shared_up     = impl_->alloc_buf(sizeof(uint16_t) * T * cfg.shared_expert_intermediate_size);
@@ -1163,10 +1624,11 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
             int n = std::min(max_batch_tokens, T - off);
             bool is_last = (off + n == T);
             memcpy(impl_->b_tokens.contents, h_tokens + off, sizeof(int32_t) * (size_t)n);
+            impl_->stage_ple_nvme(cfg, h_tokens + off, (uint32_t)n, slot_id);
 
             id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            impl_->encode_forward_hidden(enc, cfg, (uint32_t)n, (uint32_t)(start_pos + off), slot_id);
+            impl_->encode_forward_hidden(cb, enc, cfg, (uint32_t)n, (uint32_t)(start_pos + off), slot_id);
 
             if (is_last) {
                 size_t last_off = (size_t)(n - 1) * (size_t)cfg.hidden_size * sizeof(uint16_t);
@@ -1207,10 +1669,11 @@ void Qwen4Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, s
             int n = std::min(max_batch_tokens, T - off);
             bool is_last = (off + n == T);
             memcpy(impl_->b_tokens.contents, h_tokens + off, sizeof(int32_t) * (size_t)n);
+            impl_->stage_ple_nvme(cfg, h_tokens + off, (uint32_t)n, slot_id);
 
             id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            impl_->encode_forward_hidden(enc, cfg, (uint32_t)n, (uint32_t)(start_pos + off), slot_id);
+            impl_->encode_forward_hidden(cb, enc, cfg, (uint32_t)n, (uint32_t)(start_pos + off), slot_id);
 
             if (is_last) {
                 size_t last_off = (size_t)(n - 1) * (size_t)cfg.hidden_size * sizeof(uint16_t);
@@ -1245,7 +1708,29 @@ void Qwen4Model::forward_batch_decode_logits(const int32_t* h_tokens, const int3
     }
 }
 
-void Qwen4Model::reset_profile() {}
-void Qwen4Model::print_profile() {}
+bool Qwen4Model::nvme_ple_enabled() const { return impl_->nvme_ple_active; }
+bool Qwen4Model::cold_moe_enabled() const { return impl_->cold_moe_active; }
+int  Qwen4Model::cold_moe_pool_slots() const { return impl_->cold_pool_slots; }
+
+void Qwen4Model::reset_profile() {
+    impl_->ple_nvme_reads = 0;
+}
+
+void Qwen4Model::print_profile() {
+    if (impl_->nvme_ple_active) {
+        fprintf(stderr, "[warpgrid-qwen4-metal] NVMe PLE reads: %llu rows (%.2f MiB)\n",
+                (unsigned long long)impl_->ple_nvme_reads,
+                (double)(impl_->ple_nvme_reads * 128ull) / (1024.0 * 1024.0));
+    }
+    if (impl_->cold_moe_active) {
+        uint64_t h = impl_->cold_lru.hits();
+        uint64_t m = impl_->cold_lru.misses();
+        uint64_t tot = h + m;
+        double rate = (tot > 0) ? (100.0 * (double)h / (double)tot) : 0.0;
+        fprintf(stderr, "[warpgrid-qwen4-metal] Cold-MoE LRU: cap=%d, hits=%llu, misses=%llu (hit_rate=%.1f%%), evictions=%llu\n",
+                impl_->cold_pool_slots, (unsigned long long)h, (unsigned long long)m,
+                rate, (unsigned long long)impl_->cold_lru.evictions());
+    }
+}
 
 } // namespace ink
