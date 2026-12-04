@@ -27,6 +27,23 @@ void launch_qwen4_hc_inject(
     const __nv_bfloat16* inj_logits, __nv_bfloat16* hyper_out,
     int T, int hc_count, int D, cudaStream_t stream);
 
+// 3b. Fused Inject + next grouped (1+w) RMSNorm: updates hyper in-place AND writes normalized hyper_norm
+void launch_qwen4_hc_inject_rmsnorm(
+    __nv_bfloat16* hyper, const __nv_bfloat16* sub_out,
+    const __nv_bfloat16* inj_logits, const __nv_bfloat16* next_norm_w,
+    __nv_bfloat16* hyper_norm_out,
+    int T, int hc_count, int D, float eps, cudaStream_t stream);
+
+// Split stacked [T, dimA + dimB] -> A [T, dimA] and B [T, dimB] (for T > 1 stacked projections)
+void launch_qwen4_split_2d_bf16(
+    const __nv_bfloat16* src, __nv_bfloat16* dst_a, __nv_bfloat16* dst_b,
+    int T, int dim_a, int dim_b, cudaStream_t stream);
+
+// SwiGLU on stacked [T, 2 * inter] -> [T, inter]
+void launch_qwen4_swiglu_stacked(
+    const __nv_bfloat16* gate_up, __nv_bfloat16* out,
+    int T, int inter, cudaStream_t stream);
+
 // Repeat [T, D] -> [T, hc_count * D]
 void launch_qwen4_repeat_hc(
     const __nv_bfloat16* embed, __nv_bfloat16* hyper_out,
@@ -76,6 +93,29 @@ void launch_qwen4_gated_delta_rule(
     float* state, __nv_bfloat16* out,
     int T, int num_k_heads, int num_v_heads, int head_dim, cudaStream_t stream,
     float* snap_states = nullptr);
+
+// Chunked WY-representation Gated DeltaNet helpers (prefill T >= 64, chunk_size=64, head_dim=128, BF16 TC + FP32 state)
+void launch_qwen4_deltanet_chunk_prep(
+    const __nv_bfloat16* qkv_conv, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias,
+    __nv_bfloat16* Q_buf, __nv_bfloat16* K_buf, __nv_bfloat16* Q_scaled, __nv_bfloat16* K_scaled,
+    __nv_bfloat16* K_beta_g, __nv_bfloat16* V_beta, float* G_buf, float* G_last, float* beta_buf,
+    int T_chunks, int num_k_heads, int num_v_heads, int head_dim, int chunk_size,
+    cudaStream_t stream);
+
+void launch_qwen4_deltanet_chunk_wy_solve(
+    const float* A_raw, const float* M_raw,
+    __nv_bfloat16* T_wy_out, __nv_bfloat16* M_out,
+    const float* G_buf, const float* beta_buf,
+    int num_v_heads, int num_chunks, int chunk_size, cudaStream_t stream);
+
+void launch_qwen4_deltanet_s_to_bf16_and_scale(
+    float* state, __nv_bfloat16* state_bf16, const float* G_last,
+    int num_v_heads, int num_chunks, int c, int head_dim, cudaStream_t stream);
+
+void launch_qwen4_deltanet_chunk_out(
+    const __nv_bfloat16* O_buf, __nv_bfloat16* out,
+    int T_chunks, int num_v_heads, int head_dim, int chunk_size, cudaStream_t stream);
 
 // Restore BF16 DeltaNet snapshot -> FP32 state
 void launch_qwen4_bf16_to_f32(

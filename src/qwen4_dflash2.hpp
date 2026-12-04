@@ -35,6 +35,7 @@ struct Qwen4Df2Layer {
     __nv_bfloat16* up_proj = nullptr;
     __nv_bfloat16* down_proj = nullptr;
     Qwen4Df2Nvfp4 q_fp4, k_fp4, v_fp4, o_fp4, gate_fp4, up_fp4, down_fp4;
+    Qwen4Df2Nvfp4 attn_conv_proj_fp4, mlp_conv_proj_fp4;
 };
 
 class Qwen4DFlash2 {
@@ -72,6 +73,7 @@ public:
     __nv_bfloat16* df2_hidden_norm = nullptr; // [2048]
     __nv_bfloat16* df2_final_norm = nullptr;  // [2048]
     __nv_bfloat16* df2_sel_hproj = nullptr;   // [256, 2048]
+    Qwen4Df2Nvfp4  df2_sel_hproj_fp4;
     __nv_bfloat16* df2_sel_pred_cb = nullptr; // [248320, 256]
     __nv_bfloat16* df2_sel_succ_cb = nullptr; // [248320, 256]
     std::vector<Qwen4Df2Layer> layers;

@@ -898,6 +898,9 @@ class OpenAIServer {
                 }
                 int eff_rem = std::min((B > 1 && min_rem >= 1) ? model_.draft_k : min_rem, min_ctx_rem);
                 int batch_k = select_batch_verify_k(!model_.dflash2_dir.empty(), B, model_.draft_k, eff_rem, model_.max_batch_tokens);
+                if constexpr (requires(const ModelT& m) { m.effective_batch_draft_k(B, batch_k); }) {
+                    batch_k = model_.effective_batch_draft_k(B, batch_k);
+                }
                 if (all_ds && batch_k >= 1 && B <= kMaxDFlash2Slots && B * (batch_k + 1) <= kSampledVerifyMaxRows) {
                     int L = batch_k + 1;
                     int32_t drafts[kMaxDFlash2Slots][8];

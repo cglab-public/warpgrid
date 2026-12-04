@@ -234,6 +234,7 @@ void Qwen4DFlash2::load(
     df2_hidden_norm = load_bf16("hidden_norm.weight");
     df2_final_norm = load_bf16("norm.weight");
     df2_sel_hproj = load_bf16("candidate_selector.hidden_projection.weight");
+    df2_sel_hproj_fp4 = quant_nvfp4(df2_sel_hproj, sel_rank, hidden_size);
     df2_sel_pred_cb = load_bf16("candidate_selector.predecessor_codebook");
     df2_sel_succ_cb = load_bf16("candidate_selector.successor_codebook");
 
@@ -266,6 +267,9 @@ void Qwen4DFlash2::load(
         lw.gate_fp4 = quant_nvfp4(lw.gate_proj, inter_size, hidden_size);
         lw.up_fp4 = quant_nvfp4(lw.up_proj, inter_size, hidden_size);
         lw.down_fp4 = quant_nvfp4(lw.down_proj, hidden_size, inter_size);
+        int dyn_out = 2 * 2 * (hidden_size / group_size);
+        lw.attn_conv_proj_fp4 = quant_nvfp4(lw.attn_conv_proj, dyn_out, hidden_size);
+        lw.mlp_conv_proj_fp4 = quant_nvfp4(lw.mlp_conv_proj, dyn_out, hidden_size);
     }
 
     // Build Hot-64K draft LM head (special tokens start at 248044 in Qwen4)
@@ -367,11 +371,8 @@ void Qwen4DFlash2::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draf
             const auto& lw = layers[l];
             q4df_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, lw.input_ln, d_x, hidden_size, rms_norm_eps);
             {
-                float alpha = 1.0f, beta = 0.0f;
                 int dyn_out = 2 * 2 * (hidden_size / group_size);
-                cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, dyn_out, B, hidden_size,
-                             &alpha, lw.attn_conv_proj, CUDA_R_16BF, hidden_size, d_x, CUDA_R_16BF, hidden_size,
-                             &beta, d_dyn, CUDA_R_16BF, dyn_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                linear_proj(d_x, lw.attn_conv_proj, lw.attn_conv_proj_fp4, d_dyn, B, dyn_out, hidden_size);
                 launch_dflash2_grouped_dyn_conv(d_x, lw.attn_conv_base, d_dyn, d_xc, B, hidden_size, group_size, 0, stream);
             }
             linear_proj(d_xc, lw.q_proj, lw.q_fp4, d_q, B, q_dim, hidden_size);
@@ -399,11 +400,8 @@ void Qwen4DFlash2::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draf
 
             q4df_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, lw.post_ln, d_x, hidden_size, rms_norm_eps);
             {
-                float alpha = 1.0f, beta = 0.0f;
                 int dyn_out = 2 * 2 * (hidden_size / group_size);
-                cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, dyn_out, B, hidden_size,
-                             &alpha, lw.mlp_conv_proj, CUDA_R_16BF, hidden_size, d_x, CUDA_R_16BF, hidden_size,
-                             &beta, d_dyn, CUDA_R_16BF, dyn_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                linear_proj(d_x, lw.mlp_conv_proj, lw.mlp_conv_proj_fp4, d_dyn, B, dyn_out, hidden_size);
                 launch_dflash2_grouped_dyn_conv(d_x, lw.mlp_conv_base, d_dyn, d_xc, B, hidden_size, group_size, 0, stream);
             }
             linear_proj(d_xc, lw.gate_proj, lw.gate_fp4, d_mlp_g, B, inter_size, hidden_size);
@@ -423,12 +421,7 @@ void Qwen4DFlash2::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draf
         linear_proj(d_x, d_pruned_unembed, pruned_unembed_fp4, d_logits_bf16, nd, draft_vocab_size, hidden_size);
         launch_dflash2_topk16_bf16(d_logits_bf16, d_top_v, d_top_i, d_draft_to_target, nd, draft_vocab_size, stream);
 
-        {
-            float alpha = 1.0f, beta = 0.0f;
-            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, sel_rank, nd, hidden_size,
-                         &alpha, df2_sel_hproj, CUDA_R_16BF, hidden_size, d_x, CUDA_R_16BF, hidden_size,
-                         &beta, d_h_sel, CUDA_R_16BF, sel_rank, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        }
+        linear_proj(d_x, df2_sel_hproj, df2_sel_hproj_fp4, d_h_sel, nd, sel_rank, hidden_size);
         launch_dflash2_select_path(
             d_anchor_tok, d_top_v, d_top_i, d_h_sel, df2_sel_pred_cb, df2_sel_succ_cb,
             d_draft_tok, nd, sel_rank, stream, nullptr, nullptr);

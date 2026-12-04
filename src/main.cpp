@@ -136,6 +136,22 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-moe-max-m" && i + 1 < argc) cpu_moe_max_m = std::stoi(argv[++i]);
         else if (a == "--ssd-cache" && i + 1 < argc) ssd_cache_dir = argv[++i];
         else if (a == "--ssd-cache-gb" && i + 1 < argc) ssd_cache_gb = std::stod(argv[++i]);
+        else if (a == "--help" || a == "-h") {
+            fprintf(stderr,
+                    "Usage: %s --model <snapshot_dir> [options]\n"
+                    "  --port <N>             HTTP server port (default: 8888)\n"
+                    "  --max-seq-len <N>      Max context length (default: 32768)\n"
+                    "  --max-chunk <N>        Prefill chunk size (default: 2048 for Qwen4, 512 otherwise)\n"
+                    "  --max-slots <N>        Concurrent sequence slots (default: 4)\n"
+                    "  --dflash2 <dir>        DFlash2 speculative drafter directory\n"
+                    "  --draft-k <N>          Speculative draft width (default: 5..7)\n"
+                    "  --draft-nvfp4          Opt-in: quantize DFlash2 drafter + draft LM head to NVFP4 (keeps target lossless)\n"
+                    "  --fast-fp8             Opt-in: quantize dense/HC/shared/LM-head + drafter to NVFP4 + FP8 KV\n"
+                    "  --tp-size <N> --tp-rank <R> --tp-master <host:port>  Tensor parallelism\n"
+                    "  --bench [--bench-tokens N] [--bench-prefill N] [--profile]\n",
+                    argv[0]);
+            return 0;
+        }
         else if (a == "--fast-fp8") {
             head_nvfp4 = true;
             draft_nvfp4 = true;
@@ -171,12 +187,18 @@ int main(int argc, char** argv) {
             ink::Qwen4Model qmodel;
             qmodel.use_cuda_graph = !no_graph;
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+            qmodel.draft_nvfp4 = draft_nvfp4;
+            int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
+#else
+            int q4_chunk = max_chunk;
+#endif
             qmodel.dflash2_dir = dflash2_dir;
             qmodel.draft_k = draft_k;
             qmodel.tp_size = tp_size;
             qmodel.tp_rank = tp_rank;
             qmodel.tp_master = tp_master;
-            qmodel.load(model_dir, max_seq, max_chunk, max_slots);
+            qmodel.load(model_dir, max_seq, q4_chunk, max_slots);
 
             if (tp_size > 1 && tp_rank > 0) {
                 qmodel.run_tp_worker_loop();

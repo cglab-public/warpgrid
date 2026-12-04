@@ -69,12 +69,15 @@ struct Qwen4LayerWeights {
     __nv_bfloat16* lin_conv1d_w = nullptr;   // [8192, 4]
     __nv_bfloat16* lin_in_proj_qkv = nullptr;// [8192, 2048]
     __nv_bfloat16* lin_in_proj_z = nullptr;  // [4096, 2048]
+    __nv_bfloat16* lin_in_proj_qkvz = nullptr;// [lin_conv_dim_loc + val_dim_loc, 2048] stacked
     __nv_bfloat16* lin_in_proj_a = nullptr;  // [32, 2048]
     __nv_bfloat16* lin_in_proj_b = nullptr;  // [32, 2048]
+    __nv_bfloat16* lin_in_proj_ab = nullptr; // [2 * lin_vh_loc, 2048] stacked
     __nv_bfloat16* lin_norm_w = nullptr;     // [128]
     __nv_bfloat16* lin_out_proj = nullptr;   // [2048, 4096]
     Qwen4Nvfp4Weight lin_qkv_fp4;
     Qwen4Nvfp4Weight lin_z_fp4;
+    Qwen4Nvfp4Weight lin_qkvz_fp4;
     Qwen4Nvfp4Weight lin_out_fp4;
 
     // Full attention + QSA indexer
@@ -97,10 +100,12 @@ struct Qwen4LayerWeights {
     __nv_bfloat16* moe_gate = nullptr;        // [256, 2048]
     __nv_bfloat16* shared_gate_proj = nullptr;// [512, 2048]
     __nv_bfloat16* shared_up_proj = nullptr;  // [512, 2048]
+    __nv_bfloat16* shared_gate_up_proj = nullptr; // [2 * sh_inter_loc, 2048] stacked
     __nv_bfloat16* shared_down_proj = nullptr;// [2048, 512]
     __nv_bfloat16* shared_expert_gate = nullptr;// [1, 2048]
     Qwen4Nvfp4Weight shared_gate_fp4;
     Qwen4Nvfp4Weight shared_up_fp4;
+    Qwen4Nvfp4Weight shared_gate_up_fp4;
     Qwen4Nvfp4Weight shared_down_fp4;
 
     // MoE NVFP4 routed experts (packed [E, ...])
@@ -186,6 +191,7 @@ public:
     bool use_cuda_graph = true;
     bool profile_stages = false;
     bool fast_fp8 = false;
+    bool draft_nvfp4 = false;
     bool batch_spec_enabled = true;
 
     // Weights
@@ -230,12 +236,29 @@ public:
     __nv_bfloat16* d_ple_gv_norm = nullptr;// [max_T, 8192]
 
     // Linear attn scratch
+    __nv_bfloat16* d_lin_qkvz = nullptr;     // [max_T, lin_conv_dim + val_dim]
     __nv_bfloat16* d_lin_qkv = nullptr;      // [max_T, 8192]
     __nv_bfloat16* d_lin_qkv_conv = nullptr; // [max_T, 8192]
     __nv_bfloat16* d_lin_z = nullptr;        // [max_T, 4096]
+    __nv_bfloat16* d_lin_ab = nullptr;       // [max_T, 64]
     __nv_bfloat16* d_lin_a = nullptr;        // [max_T, 32]
     __nv_bfloat16* d_lin_b = nullptr;        // [max_T, 32]
     __nv_bfloat16* d_lin_out = nullptr;      // [max_T, 4096]
+    // Chunked WY DeltaNet prefill scratch (C=64, D=128, BF16 TC + FP32 state)
+    __nv_bfloat16* d_dn_Q = nullptr;         // [lin_vh_loc, max_T, 128] (reused as W)
+    __nv_bfloat16* d_dn_K = nullptr;         // [lin_vh_loc, max_T, 128] (reused as U)
+    __nv_bfloat16* d_dn_Qs = nullptr;        // [lin_vh_loc, max_T, 128]
+    __nv_bfloat16* d_dn_Ks = nullptr;        // [lin_vh_loc, max_T, 128]
+    __nv_bfloat16* d_dn_Kbg = nullptr;       // [lin_vh_loc, max_T, 128]
+    __nv_bfloat16* d_dn_Vb = nullptr;        // [lin_vh_loc, max_T, 128] (reused as O)
+    __nv_bfloat16* d_dn_S_bf16 = nullptr;    // [lin_vh_loc, 128, 128]
+    float*         d_dn_A = nullptr;         // [lin_vh_loc, max_chunks, 64, 64]
+    float*         d_dn_M = nullptr;         // [lin_vh_loc, max_chunks, 64, 64]
+    __nv_bfloat16* d_dn_Twy = nullptr;       // [lin_vh_loc, max_chunks, 64, 64]
+    __nv_bfloat16* d_dn_M_bf16 = nullptr;    // [lin_vh_loc, max_chunks, 64, 64]
+    float*         d_dn_G = nullptr;         // [lin_vh_loc, max_T]
+    float*         d_dn_Glast = nullptr;     // [lin_vh_loc, max_chunks]
+    float*         d_dn_beta = nullptr;      // [lin_vh_loc, max_T]
 
     // Full attn + QSA scratch
     __nv_bfloat16* d_attn_qproj = nullptr; // [max_T, 8192]
@@ -264,6 +287,7 @@ public:
     __nv_bfloat16* d_moe_down_sorted = nullptr;// [max_T * 8, D]
     int32_t*       d_verify_argmax = nullptr; // [8]
     __nv_bfloat16* d_moe_act = nullptr;       // [max_T * 8, 512]
+    __nv_bfloat16* d_shared_gate_up = nullptr;// [max_T, 1024]
     __nv_bfloat16* d_shared_gate = nullptr;   // [max_T, 512]
     __nv_bfloat16* d_shared_up = nullptr;     // [max_T, 512]
     __nv_bfloat16* d_shared_out = nullptr;    // [max_T, D]
@@ -322,6 +346,11 @@ public:
     bool ssd_cache_enabled() const { return false; }
     bool supports_ragged_prefill() const { return false; }
     int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : 0; }
+    int  effective_batch_draft_k(int batch_size, int requested_k) const {
+        if (batch_size <= 2 || requested_k <= 1) return requested_k;
+        if (batch_size <= 4) return std::min(requested_k, 5);
+        return std::min(requested_k, 3);
+    }
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);
