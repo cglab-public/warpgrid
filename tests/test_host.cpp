@@ -3575,6 +3575,88 @@ static void test_qwen4_metal_memory_planner_and_ple_locate() {
     }
 }
 
+static void test_qwen4_q2_16gb_resident_plan() {
+    // 1. 16 GB Apple M4 Mac mini (gpu_ws=14.0 GiB -> wired budget = 10.56 GiB):
+    //    Qwen4-35B-A3B Q2_G32_SYM_FP8 (moe=8.44 GiB) + NVFP4 dense (1.54 GiB) + NVMe PLE
+    //    MUST keep all 40/40 MoE layers 100% resident in RAM (cold_moe=0, nvme_ple=1)!
+    {
+        ink::Qwen4MetalMemoryPlanInput in;
+        in.phys_ram_gib = 16.0;
+        in.gpu_ws_gib = 14.0;
+        in.dense_gib = 1.54;
+        in.ple_table_gib = 19.07;
+        in.moe_gib = 8.44;
+        in.expert_bytes = 884748; // Q2_G32_SYM_FP8 expert (D=2048, inter=512)
+        in.requested_slots = 4;
+        in.requested_seq = 32768;
+        in.requested_chunk = 512;
+
+        auto plan = ink::plan_qwen4_metal_memory(in);
+        EXPECT_TRUE(!plan.budget_impossible);
+        EXPECT_TRUE(plan.gpu_low_mem);
+        EXPECT_TRUE(plan.nvme_ple);
+        EXPECT_TRUE(!plan.enable_cold_moe);
+        EXPECT_EQ(plan.num_resident_moe_layers, 40);
+        EXPECT_EQ(plan.num_cold_moe_layers, 0);
+        EXPECT_EQ(plan.cold_pool_slots, 0);
+        EXPECT_EQ(plan.final_slots, 1);
+        EXPECT_TRUE(plan.final_seq >= 8192);
+        EXPECT_TRUE(plan.final_chunk <= 256);
+        EXPECT_TRUE(plan.est_total_gib <= plan.wired_budget_gib + 1e-6);
+    }
+
+    // 2. 16 GB Mac mini reporting 10.67 GiB working set (wired budget = 10.46 GiB) — still 100% resident!
+    {
+        ink::Qwen4MetalMemoryPlanInput in;
+        in.phys_ram_gib = 16.0;
+        in.gpu_ws_gib = 10.67;
+        in.dense_gib = 1.54;
+        in.ple_table_gib = 19.07;
+        in.moe_gib = 8.44;
+        in.expert_bytes = 884748;
+        in.requested_slots = 4;
+        in.requested_seq = 32768;
+        in.requested_chunk = 512;
+
+        auto plan = ink::plan_qwen4_metal_memory(in);
+        EXPECT_TRUE(!plan.budget_impossible);
+        EXPECT_TRUE(plan.nvme_ple);
+        EXPECT_TRUE(!plan.enable_cold_moe);
+        EXPECT_EQ(plan.num_resident_moe_layers, 40);
+        EXPECT_EQ(plan.num_cold_moe_layers, 0);
+        EXPECT_EQ(plan.final_slots, 1);
+        EXPECT_TRUE(plan.final_seq >= 4096);
+        EXPECT_TRUE(plan.est_total_gib <= plan.wired_budget_gib + 1e-6);
+    }
+
+    // 3. M5 Max simulating 16 GB Mac mini via --low-mem --vram-budget 10.5 -> 100% resident!
+    {
+        ink::Qwen4MetalMemoryPlanInput in;
+        in.phys_ram_gib = 128.0;
+        in.gpu_ws_gib = 96.0;
+        in.dense_gib = 1.54;
+        in.ple_table_gib = 19.07;
+        in.moe_gib = 8.44;
+        in.expert_bytes = 884748;
+        in.low_mem_flag = true;
+        in.vram_budget_gb = 10.5;
+        in.requested_slots = 4;
+        in.requested_seq = 32768;
+        in.requested_chunk = 512;
+
+        auto plan = ink::plan_qwen4_metal_memory(in);
+        EXPECT_TRUE(!plan.budget_impossible);
+        EXPECT_TRUE(plan.gpu_low_mem);
+        EXPECT_TRUE(plan.nvme_ple);
+        EXPECT_TRUE(!plan.enable_cold_moe);
+        EXPECT_EQ(plan.num_resident_moe_layers, 40);
+        EXPECT_EQ(plan.num_cold_moe_layers, 0);
+        EXPECT_EQ(plan.final_slots, 1);
+        EXPECT_TRUE(plan.final_seq >= 8192);
+        EXPECT_TRUE(plan.est_total_gib <= 10.5 + 1e-6);
+    }
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -3640,6 +3722,7 @@ int main() {
     run_test("test_o200k_pretokenizer_parity", test_o200k_pretokenizer_parity);
     run_test("test_utf8_stream_prefix_buffering", test_utf8_stream_prefix_buffering);
     run_test("test_qwen4_metal_memory_planner_and_ple_locate", test_qwen4_metal_memory_planner_and_ple_locate);
+    run_test("test_qwen4_q2_16gb_resident_plan", test_qwen4_q2_16gb_resident_plan);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

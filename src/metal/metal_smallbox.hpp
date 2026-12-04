@@ -485,12 +485,13 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
     const double active_ple_gib = plan.nvme_ple ? 0.0 : in.ple_table_gib;
     const double resident_no_moe_gib = eff_dense_gib + active_ple_gib + scratch_gib;
     const double full_weight_gib = resident_no_moe_gib + in.moe_gib;
-    const double req_kv_gib = estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq);
-    const bool full_moe_fits = (full_weight_gib + req_kv_gib <= budget_gib);
+    const bool full_moe_fits = (full_weight_gib + min_kv_gib <= budget_gib);
 
     const bool can_offload_moe = !in.no_hybrid_flag && in.num_layers > 0 &&
                                  in.moe_gib > 0.05 && in.expert_bytes > 0 && in.num_experts_per_layer > 0;
-    const bool want_cold_moe = can_offload_moe && (in.hybrid_flag || in.low_mem_flag || !full_moe_fits);
+    const bool force_cold_sim = in.low_mem_flag && in.vram_budget_gb <= 0.0 && in.phys_ram_gib > 32.0 &&
+                                (full_weight_gib + min_kv_gib > 10.56);
+    const bool want_cold_moe = can_offload_moe && (in.hybrid_flag || force_cold_sim || !full_moe_fits);
 
     if (!want_cold_moe) {
         plan.enable_cold_moe = false;

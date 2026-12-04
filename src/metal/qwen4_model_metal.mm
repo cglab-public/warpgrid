@@ -26,6 +26,8 @@ namespace {
 
 struct GemvParams { uint32_t M; uint32_t N; uint32_t K; uint32_t out_fp32; };
 struct Q4EmbedParams { uint32_t T; uint32_t D; };
+struct Q4EmbedNvfp4Params { uint32_t T; uint32_t D; float gscale; };
+struct Q4LinearNvfp4Params { uint32_t M; uint32_t N; uint32_t K; uint32_t out_fp32; float gscale; };
 struct Q4ElemParams { uint32_t n; };
 struct Q4RmsNormParams { uint32_t total_dim; uint32_t group_size; float eps; };
 struct Q4RmsNormGatedParams { uint32_t head_dim; float eps; uint32_t use_sigmoid; };
@@ -63,25 +65,27 @@ struct Q4AddGatedSharedParams { uint32_t T; uint32_t D; };
 struct QuantParams { uint32_t N; uint32_t K; };
 struct Q4ArgmaxParams { uint32_t V; uint32_t num_blocks; };
 
-struct MetalQ4LinearWeight {
-    id<MTLBuffer> w = nil;
-    id<MTLBuffer> sc = nil;
+struct MetalQ4Linear {
     bool is_fp8 = false;
+    bool is_nvfp4 = false;
+    id<MTLBuffer> w = nil;
+    id<MTLBuffer> w_sc = nil;
+    float w_gs = 1.0f;
 };
 
 struct MetalQ4HCWeights {
     id<MTLBuffer> hc_norm = nil;
-    MetalQ4LinearWeight input_mix_weight_down;
-    MetalQ4LinearWeight input_mix_weight_up;
-    id<MTLBuffer> block_inject_weight = nil;
+    MetalQ4Linear input_mix_weight_down;
+    MetalQ4Linear input_mix_weight_up;
+    MetalQ4Linear block_inject_weight;
 };
 
 struct MetalQ4PLEWeights {
     bool present = false;
     int ple_index = 0;
     id<MTLBuffer> conv1d_w = nil;
-    MetalQ4LinearWeight key_proj;
-    MetalQ4LinearWeight value_proj;
+    MetalQ4Linear key_proj;
+    MetalQ4Linear value_proj;
     id<MTLBuffer> norm_conv = nil;
     id<MTLBuffer> norm_key = nil;
     id<MTLBuffer> norm_query = nil;
@@ -129,33 +133,34 @@ struct MetalQ4LayerWeights {
     id<MTLBuffer> lin_A_log = nil;
     id<MTLBuffer> lin_dt_bias = nil;
     id<MTLBuffer> lin_conv1d_w = nil;
-    MetalQ4LinearWeight lin_in_proj_qkv;
-    MetalQ4LinearWeight lin_in_proj_z;
-    id<MTLBuffer> lin_in_proj_a = nil;
-    id<MTLBuffer> lin_in_proj_b = nil;
+    MetalQ4Linear lin_in_proj_qkv;
+    MetalQ4Linear lin_in_proj_z;
+    MetalQ4Linear lin_in_proj_a;
+    MetalQ4Linear lin_in_proj_b;
     id<MTLBuffer> lin_norm_w = nil;
-    MetalQ4LinearWeight lin_out_proj;
+    MetalQ4Linear lin_out_proj;
 
     // Full attention + QSA indexer
-    MetalQ4LinearWeight attn_q_proj;
-    MetalQ4LinearWeight attn_k_proj;
-    MetalQ4LinearWeight attn_v_proj;
-    MetalQ4LinearWeight attn_o_proj;
+    MetalQ4Linear attn_q_proj;
+    MetalQ4Linear attn_k_proj;
+    MetalQ4Linear attn_v_proj;
+    MetalQ4Linear attn_o_proj;
     id<MTLBuffer> attn_q_norm = nil;
     id<MTLBuffer> attn_k_norm = nil;
-    MetalQ4LinearWeight idx_qk_proj;
+    MetalQ4Linear idx_qk_proj;
     id<MTLBuffer> idx_q_norm = nil;
     id<MTLBuffer> idx_k_norm = nil;
 
     // MoE router + shared expert
-    id<MTLBuffer> moe_gate = nil;
-    MetalQ4LinearWeight shared_gate_proj;
-    MetalQ4LinearWeight shared_up_proj;
-    MetalQ4LinearWeight shared_down_proj;
-    id<MTLBuffer> shared_expert_gate = nil;
+    MetalQ4Linear moe_gate;
+    MetalQ4Linear shared_gate_proj;
+    MetalQ4Linear shared_up_proj;
+    MetalQ4Linear shared_down_proj;
+    MetalQ4Linear shared_expert_gate;
 
-    // MoE NVFP4 routed experts (packed [E, ...], or cold-streamed via global LRU pool)
+    // MoE routed experts (NVFP4 or Q2_G32_SYM_FP8, packed [E, ...], or cold-streamed via global LRU pool)
     bool moe_cold = false;
+    bool moe_is_q2 = false;
     std::vector<ColdExpertSlices> cold_experts;
     id<MTLBuffer> w_gate = nil;
     id<MTLBuffer> w_gate_sc = nil;
@@ -202,6 +207,8 @@ struct Qwen4Model::Impl {
 
     // Qwen4-specific pipelines from qwen4_kernels.metal
     id<MTLComputePipelineState> pso_embed = nil;
+    id<MTLComputePipelineState> pso_embed_nvfp4 = nil;
+    id<MTLComputePipelineState> pso_linear_nvfp4 = nil;
     id<MTLComputePipelineState> pso_bf16_add_inplace = nil;
     id<MTLComputePipelineState> pso_bf16_to_f32 = nil;
     id<MTLComputePipelineState> pso_rmsnorm = nil;
@@ -229,15 +236,17 @@ struct Qwen4Model::Impl {
     id<MTLComputePipelineState> pso_moe_nvfp4_down = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_gate_up_2row = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_down_2row = nil;
+    id<MTLComputePipelineState> pso_moe_q2_gate_up = nil;
+    id<MTLComputePipelineState> pso_moe_q2_down = nil;
     id<MTLComputePipelineState> pso_swiglu = nil;
     id<MTLComputePipelineState> pso_add_gated_shared = nil;
     id<MTLComputePipelineState> pso_argmax_stage1 = nil;
     id<MTLComputePipelineState> pso_argmax_stage2 = nil;
 
     // Weights
-    id<MTLBuffer> embed_w = nil;
+    MetalQ4Linear embed_w;
     SafetensorsFile::ResolvedSlice embed_slice;
-    MetalQ4LinearWeight lm_head_w;
+    MetalQ4Linear lm_head_w;
     MetalQ4HCWeights final_hc;
     std::vector<MetalQ4LayerWeights> layers;
 
@@ -308,6 +317,7 @@ struct Qwen4Model::Impl {
     bool nvme_embed_active = false;
     bool nvme_ple_active = false;
     bool cold_moe_active = false;
+    bool moe_is_q2 = false;
     int cold_pool_slots = 0;
     size_t gate_w_one = 0;
     size_t gate_sc_one = 0;
@@ -414,6 +424,8 @@ struct Qwen4Model::Impl {
         pso_fp8_gemm_mpp64 = make_pso("fp8_gemm_mpp64_kernel", true);
 
         pso_embed = make_pso("qwen4_embed_kernel");
+        pso_embed_nvfp4 = make_pso("qwen4_embed_nvfp4_kernel");
+        pso_linear_nvfp4 = make_pso("qwen4_linear_nvfp4_kernel");
         pso_bf16_add_inplace = make_pso("qwen4_bf16_add_inplace_kernel");
         pso_bf16_to_f32 = make_pso("qwen4_bf16_to_f32_kernel");
         pso_rmsnorm = make_pso("qwen4_rmsnorm_kernel");
@@ -441,6 +453,8 @@ struct Qwen4Model::Impl {
         pso_moe_nvfp4_down = make_pso("qwen4_moe_nvfp4_down_kernel");
         pso_moe_nvfp4_gate_up_2row = make_pso("qwen4_moe_nvfp4_gate_up_2row_kernel");
         pso_moe_nvfp4_down_2row = make_pso("qwen4_moe_nvfp4_down_2row_kernel");
+        pso_moe_q2_gate_up = make_pso("qwen4_moe_q2_gate_up_kernel");
+        pso_moe_q2_down = make_pso("qwen4_moe_q2_down_kernel");
         pso_swiglu = make_pso("qwen4_swiglu_kernel");
         pso_add_gated_shared = make_pso("qwen4_add_gated_shared_kernel");
         pso_argmax_stage1 = make_pso("qwen4_argmax_stage1_kernel");
@@ -590,16 +604,29 @@ struct Qwen4Model::Impl {
 
     void encode_linear(id<MTLComputeCommandEncoder> enc,
                        id<MTLBuffer> X, size_t x_off,
-                       const MetalQ4LinearWeight& W,
+                       const MetalQ4Linear& W,
                        id<MTLBuffer> Y_bf, size_t y_bf_off,
                        id<MTLBuffer> Y_f32, size_t y_f32_off,
                        uint32_t M, uint32_t N, uint32_t K, bool out_fp32)
     {
-        if (W.is_fp8) {
-            encode_linear_fp8(enc, X, x_off, W.w, 0, W.sc, 0, Y_bf, y_bf_off, Y_f32, y_f32_off, M, N, K, out_fp32);
-        } else {
-            encode_linear_bf16(enc, X, x_off, W.w, 0, Y_bf, y_bf_off, Y_f32, y_f32_off, M, N, K, out_fp32);
+        if (W.is_nvfp4) {
+            Q4LinearNvfp4Params p{M, N, K, out_fp32 ? 1u : 0u, W.w_gs};
+            [enc setComputePipelineState:pso_linear_nvfp4];
+            [enc setBuffer:X offset:x_off atIndex:0];
+            [enc setBuffer:W.w offset:0 atIndex:1];
+            [enc setBuffer:W.w_sc offset:0 atIndex:2];
+            [enc setBuffer:(Y_bf ? Y_bf : b_dummy) offset:y_bf_off atIndex:3];
+            [enc setBuffer:(Y_f32 ? Y_f32 : b_dummy) offset:y_f32_off atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, M, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
         }
+        if (W.is_fp8) {
+            encode_linear_fp8(enc, X, x_off, W.w, 0, W.w_sc, 0, Y_bf, y_bf_off, Y_f32, y_f32_off, M, N, K, out_fp32);
+            return;
+        }
+        encode_linear_bf16(enc, X, x_off, W.w, 0, Y_bf, y_bf_off, Y_f32, y_f32_off, M, N, K, out_fp32);
     }
 
     void encode_rmsnorm(id<MTLComputeCommandEncoder> enc,
@@ -655,7 +682,7 @@ struct Qwen4Model::Impl {
         }
 
         if (compute_inject) {
-            encode_linear_bf16(enc, b_hyper_norm, 0, w.block_inject_weight, 0, b_hc_inj, 0, nil, 0, T, hc, hc_D, false);
+            encode_linear(enc, b_hyper_norm, 0, w.block_inject_weight, b_hc_inj, 0, nil, 0, T, hc, hc_D, false);
         }
     }
 
@@ -824,12 +851,22 @@ struct Qwen4Model::Impl {
         // Embed + repeat across hc_count streams
         if (!nvme_embed_active) {
             uint32_t n = T * D;
-            Q4EmbedParams p{T, D};
-            [enc setComputePipelineState:pso_embed];
-            [enc setBuffer:embed_w offset:0 atIndex:0];
-            [enc setBuffer:b_tokens offset:0 atIndex:1];
-            [enc setBuffer:b_embed offset:0 atIndex:2];
-            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            if (embed_w.is_nvfp4) {
+                Q4EmbedNvfp4Params p{T, D, embed_w.w_gs};
+                [enc setComputePipelineState:pso_embed_nvfp4];
+                [enc setBuffer:embed_w.w offset:0 atIndex:0];
+                [enc setBuffer:embed_w.w_sc offset:0 atIndex:1];
+                [enc setBuffer:b_tokens offset:0 atIndex:2];
+                [enc setBuffer:b_embed offset:0 atIndex:3];
+                [enc setBytes:&p length:sizeof(p) atIndex:4];
+            } else {
+                Q4EmbedParams p{T, D};
+                [enc setComputePipelineState:pso_embed];
+                [enc setBuffer:embed_w.w offset:0 atIndex:0];
+                [enc setBuffer:b_tokens offset:0 atIndex:1];
+                [enc setBuffer:b_embed offset:0 atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+            }
             [enc dispatchThreadgroups:MTLSizeMake((n + 255u) / 256u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
@@ -946,8 +983,8 @@ struct Qwen4Model::Impl {
             if (lw.is_linear) {
                 encode_linear(enc, b_mixed, 0, lw.lin_in_proj_qkv, b_lin_qkv, 0, nil, 0, T, lin_conv_dim, D, false);
                 encode_linear(enc, b_mixed, 0, lw.lin_in_proj_z, b_lin_z, 0, nil, 0, T, val_dim, D, false);
-                encode_linear_bf16(enc, b_mixed, 0, lw.lin_in_proj_a, 0, b_lin_a, 0, nil, 0, T, lin_vh, D, false);
-                encode_linear_bf16(enc, b_mixed, 0, lw.lin_in_proj_b, 0, b_lin_b, 0, nil, 0, T, lin_vh, D, false);
+                encode_linear(enc, b_mixed, 0, lw.lin_in_proj_a, b_lin_a, 0, nil, 0, T, lin_vh, D, false);
+                encode_linear(enc, b_mixed, 0, lw.lin_in_proj_b, b_lin_b, 0, nil, 0, T, lin_vh, D, false);
 
                 {
                     Q4CausalConvParams p{T, lin_conv_dim, (uint32_t)cfg.linear_conv_kernel_dim};
@@ -1081,8 +1118,8 @@ struct Qwen4Model::Impl {
             // 5. MLP HC pre-mix
             encode_hc_pre(enc, cfg, lw.mlp_hc, T, true);
 
-            // 6. Sparse MoE (256 NVFP4 experts, top-8) + Gated Shared Expert
-            encode_linear_bf16(enc, b_mixed, 0, lw.moe_gate, 0, b_router_logits, 0, nil, 0, T, E, D, false);
+            // 6. Sparse MoE (256 NVFP4 or Q2_G32_SYM_FP8 experts, top-8) + Gated Shared Expert
+            encode_linear(enc, b_mixed, 0, lw.moe_gate, b_router_logits, 0, nil, 0, T, E, D, false);
             {
                 Q4MoeRouterParams p{E, K, cfg.norm_topk_prob ? 1u : 0u};
                 [enc setComputePipelineState:pso_moe_router];
@@ -1108,9 +1145,13 @@ struct Qwen4Model::Impl {
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
                 encode_linear(e_sh, b_shared_gate, 0, lw.shared_down_proj, b_shared_out, 0, nil, 0, T, D, sh_inter, false);
-                encode_linear_bf16(e_sh, b_mixed, 0, lw.shared_expert_gate, 0, b_shared_glogit, 0, nil, 0, T, 1u, D, false);
+                encode_linear(e_sh, b_mixed, 0, lw.shared_expert_gate, b_shared_glogit, 0, nil, 0, T, 1u, D, false);
             };
 
+            id<MTLComputePipelineState> pso_moe_gu = lw.moe_is_q2 ? pso_moe_q2_gate_up : pso_moe_nvfp4_gate_up_2row;
+            id<MTLComputePipelineState> pso_moe_dn = lw.moe_is_q2 ? pso_moe_q2_down : pso_moe_nvfp4_down_2row;
+            const uint32_t moe_gu_tiles = lw.moe_is_q2 ? ((inter + 3u) / 4u) : ((inter + 7u) / 8u);
+            const uint32_t moe_dn_tiles = lw.moe_is_q2 ? ((D + 3u) / 4u) : ((D + 7u) / 8u);
             bool shared_dispatched = false;
             if (lw.moe_cold) {
                 // Flush router outputs to host, stage missing experts via LRU pool + pread(), then run MoE.
@@ -1196,7 +1237,7 @@ struct Qwen4Model::Impl {
                     cb = [queue commandBuffer];
                     enc = [cb computeCommandEncoder];
                     Q4MoeNvfp4Params p{D, inter, K, static_cast<uint32_t>(cold_pool_slots)};
-                    [enc setComputePipelineState:pso_moe_nvfp4_gate_up_2row];
+                    [enc setComputePipelineState:pso_moe_gu];
                     [enc setBuffer:b_mixed offset:0 atIndex:0];
                     [enc setBuffer:b_topk_pool_ids offset:0 atIndex:1];
                     [enc setBuffer:pool_w_gate offset:0 atIndex:2];
@@ -1207,10 +1248,10 @@ struct Qwen4Model::Impl {
                     [enc setBuffer:pool_w_up_gs offset:0 atIndex:7];
                     [enc setBuffer:b_moe_act offset:0 atIndex:8];
                     [enc setBytes:&p length:sizeof(p) atIndex:9];
-                    [enc dispatchThreadgroups:MTLSizeMake(T * K, (inter + 7u) / 8u, 1)
+                    [enc dispatchThreadgroups:MTLSizeMake(T * K, moe_gu_tiles, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                    [enc setComputePipelineState:pso_moe_nvfp4_down_2row];
+                    [enc setComputePipelineState:pso_moe_dn];
                     [enc setBuffer:b_moe_act offset:0 atIndex:0];
                     [enc setBuffer:b_topk_pool_ids offset:0 atIndex:1];
                     [enc setBuffer:b_topk_weights offset:0 atIndex:2];
@@ -1219,7 +1260,7 @@ struct Qwen4Model::Impl {
                     [enc setBuffer:pool_w_down_gs offset:0 atIndex:5];
                     [enc setBuffer:b_sub_out offset:0 atIndex:6];
                     [enc setBytes:&p length:sizeof(p) atIndex:7];
-                    [enc dispatchThreadgroups:MTLSizeMake(T, (D + 7u) / 8u, 1)
+                    [enc dispatchThreadgroups:MTLSizeMake(T, moe_dn_tiles, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
                     // Multi-wave fallback when pool capacity < unique experts in a prefill chunk
@@ -1246,7 +1287,7 @@ struct Qwen4Model::Impl {
                         cb = [queue commandBuffer];
                         enc = [cb computeCommandEncoder];
                         Q4MoeNvfp4Params p{D, inter, K, static_cast<uint32_t>(cold_pool_slots)};
-                        [enc setComputePipelineState:pso_moe_nvfp4_gate_up_2row];
+                        [enc setComputePipelineState:pso_moe_gu];
                         [enc setBuffer:b_mixed offset:0 atIndex:0];
                         [enc setBuffer:b_topk_pool_ids offset:0 atIndex:1];
                         [enc setBuffer:pool_w_gate offset:0 atIndex:2];
@@ -1257,11 +1298,11 @@ struct Qwen4Model::Impl {
                         [enc setBuffer:pool_w_up_gs offset:0 atIndex:7];
                         [enc setBuffer:b_moe_act offset:0 atIndex:8];
                         [enc setBytes:&p length:sizeof(p) atIndex:9];
-                        [enc dispatchThreadgroups:MTLSizeMake(T * K, (inter + 7u) / 8u, 1)
+                        [enc dispatchThreadgroups:MTLSizeMake(T * K, moe_gu_tiles, 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                         id<MTLBuffer> wave_out = first_wave ? b_sub_out : b_sub_out_wave;
-                        [enc setComputePipelineState:pso_moe_nvfp4_down_2row];
+                        [enc setComputePipelineState:pso_moe_dn];
                         [enc setBuffer:b_moe_act offset:0 atIndex:0];
                         [enc setBuffer:b_topk_pool_ids offset:0 atIndex:1];
                         [enc setBuffer:b_topk_weights offset:0 atIndex:2];
@@ -1270,7 +1311,7 @@ struct Qwen4Model::Impl {
                         [enc setBuffer:pool_w_down_gs offset:0 atIndex:5];
                         [enc setBuffer:wave_out offset:0 atIndex:6];
                         [enc setBytes:&p length:sizeof(p) atIndex:7];
-                        [enc dispatchThreadgroups:MTLSizeMake(T, (D + 7u) / 8u, 1)
+                        [enc dispatchThreadgroups:MTLSizeMake(T, moe_dn_tiles, 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                         if (!first_wave) {
@@ -1297,7 +1338,7 @@ struct Qwen4Model::Impl {
                 }
             } else {
                 Q4MoeNvfp4Params p{D, inter, K, E};
-                [enc setComputePipelineState:pso_moe_nvfp4_gate_up_2row];
+                [enc setComputePipelineState:pso_moe_gu];
                 [enc setBuffer:b_mixed offset:0 atIndex:0];
                 [enc setBuffer:b_topk_ids offset:0 atIndex:1];
                 [enc setBuffer:lw.w_gate offset:0 atIndex:2];
@@ -1308,10 +1349,10 @@ struct Qwen4Model::Impl {
                 [enc setBuffer:lw.w_up_gs offset:0 atIndex:7];
                 [enc setBuffer:b_moe_act offset:0 atIndex:8];
                 [enc setBytes:&p length:sizeof(p) atIndex:9];
-                [enc dispatchThreadgroups:MTLSizeMake(T * K, (inter + 7u) / 8u, 1)
+                [enc dispatchThreadgroups:MTLSizeMake(T * K, moe_gu_tiles, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:pso_moe_nvfp4_down_2row];
+                [enc setComputePipelineState:pso_moe_dn];
                 [enc setBuffer:b_moe_act offset:0 atIndex:0];
                 [enc setBuffer:b_topk_ids offset:0 atIndex:1];
                 [enc setBuffer:b_topk_weights offset:0 atIndex:2];
@@ -1320,7 +1361,7 @@ struct Qwen4Model::Impl {
                 [enc setBuffer:lw.w_down_gs offset:0 atIndex:5];
                 [enc setBuffer:b_sub_out offset:0 atIndex:6];
                 [enc setBytes:&p length:sizeof(p) atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(T, (D + 7u) / 8u, 1)
+                [enc dispatchThreadgroups:MTLSizeMake(T, moe_dn_tiles, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
 
@@ -1454,10 +1495,13 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         const int E = cfg.num_experts;
         const int D = cfg.hidden_size;
         const int inter = cfg.moe_intermediate_size;
-        const size_t gate_w_one = (size_t)inter * (D / 2);
-        const size_t gate_sc_one = (size_t)inter * (D / 16);
-        const size_t down_w_one = (size_t)D * (inter / 2);
-        const size_t down_sc_one = (size_t)D * (inter / 16);
+        const bool checkpoint_moe_q2 =
+            st.has("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_q2");
+        impl_->moe_is_q2 = checkpoint_moe_q2;
+        const size_t gate_w_one = checkpoint_moe_q2 ? ((size_t)inter * (D / 4)) : ((size_t)inter * (D / 2));
+        const size_t gate_sc_one = checkpoint_moe_q2 ? ((size_t)inter * (D / 32)) : ((size_t)inter * (D / 16));
+        const size_t down_w_one = checkpoint_moe_q2 ? ((size_t)D * (inter / 4)) : ((size_t)D * (inter / 2));
+        const size_t down_sc_one = checkpoint_moe_q2 ? ((size_t)D * (inter / 32)) : ((size_t)D * (inter / 16));
         impl_->gate_w_one = gate_w_one;
         impl_->gate_sc_one = gate_sc_one;
         impl_->down_w_one = down_w_one;
@@ -1514,12 +1558,15 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             }
         }
 
+        const bool embed_is_bf16 = st.has("model.language_model.embed_tokens.weight") &&
+                                   st.info("model.language_model.embed_tokens.weight").dtype == "BF16";
+        const bool can_offload_embed = embed_is_bf16 && !cfg.tie_word_embeddings;
         Qwen4MetalMemoryPlanInput pin;
         pin.phys_ram_gib = (double)[[NSProcessInfo processInfo] physicalMemory] / kGiB;
         pin.gpu_ws_gib = (double)impl_->dev.recommendedMaxWorkingSetSize / kGiB;
         pin.dense_gib = (dense_bytes > 0) ? ((double)dense_bytes / kGiB) : 5.30;
         pin.fp8_dense_saved_gib = (double)fp8_quant_saved_bytes / kGiB;
-        pin.embed_gib = (double)embed_bytes / kGiB;
+        pin.embed_gib = can_offload_embed ? ((double)embed_bytes / kGiB) : 0.0;
         pin.ple_table_gib = (double)ple_table_bytes / kGiB;
         pin.moe_gib = (double)moe_bytes / kGiB;
         pin.expert_bytes = gate_w_one * 2u + gate_sc_one * 2u + down_w_one + down_sc_one + 3u * sizeof(float);
@@ -1563,7 +1610,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
         impl_->gpu_low_mem = mem_plan.gpu_low_mem;
         impl_->fp8_dense_active = mem_plan.fp8_dense;
-        impl_->nvme_embed_active = mem_plan.nvme_embed && !cfg.tie_word_embeddings;
+        impl_->nvme_embed_active = mem_plan.nvme_embed && can_offload_embed;
         impl_->nvme_ple_active = mem_plan.nvme_ple;
         impl_->cold_moe_active = mem_plan.enable_cold_moe;
         impl_->cold_pool_slots = mem_plan.cold_pool_slots;
@@ -1585,9 +1632,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         max_batch_tokens = mem_plan.final_chunk;
         num_kv_blocks = max_slots * ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
 
-        fprintf(stderr, "[warpgrid-qwen4-metal] Loading %s on %s (RAM=%.1f GiB, ws=%.2f GiB, layers=%d: %d linear + %d full, E=%d top-%d, hc=%d, max_seq=%d, slots=%d, low_mem=%d, fp8_dense=%d, nvme_embed=%d, nvme_ple=%d, cold_moe=%d)\n",
+        fprintf(stderr, "[warpgrid-qwen4-metal] Loading %s on %s (RAM=%.1f GiB, ws=%.2f GiB, dense=%.2f GiB, moe=%.2f GiB [%s], layers=%d: %d linear + %d full, E=%d top-%d, hc=%d, max_seq=%d, slots=%d, low_mem=%d, fp8_dense=%d, nvme_embed=%d, nvme_ple=%d, cold_moe=%d)\n",
                 model_dir.c_str(), impl_->dev.name.UTF8String,
-                pin.phys_ram_gib, pin.gpu_ws_gib,
+                pin.phys_ram_gib, pin.gpu_ws_gib, pin.dense_gib, pin.moe_gib,
+                checkpoint_moe_q2 ? "Q2_G32" : "NVFP4",
                 cfg.num_hidden_layers, cfg.num_linear_layers(), cfg.num_full_layers(),
                 cfg.num_experts, cfg.num_experts_per_tok, cfg.hc_count, max_seq_len, max_slots,
                 impl_->gpu_low_mem ? 1 : 0, impl_->fp8_dense_active ? 1 : 0,
@@ -1621,19 +1669,25 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         const size_t kStageBytes = 64u * 1024u * 1024u;
         id<MTLBuffer> fp8_stage_bf16 = impl_->fp8_dense_active ? impl_->alloc_buf(kStageBytes) : nil;
 
-        auto load_linear = [&](const std::string& name) -> MetalQ4LinearWeight {
-            MetalQ4LinearWeight lw;
+        auto load_linear = [&](const std::string& name, bool allow_fp8 = true) -> MetalQ4Linear {
+            MetalQ4Linear lin;
             const auto& info = st.info(name);
-            if (!impl_->fp8_dense_active || info.dtype != "BF16" || info.shape.size() != 2 || (info.shape[1] & 3) != 0) {
-                lw.w = load_buf(name);
-                lw.is_fp8 = false;
-                return lw;
+            if (info.dtype == "U8" && st.has(name + "_scale") && st.has(name + "_scale_2")) {
+                lin.is_nvfp4 = true;
+                lin.w = load_buf(name);
+                lin.w_sc = load_buf(name + "_scale");
+                st.read_into(name + "_scale_2", &lin.w_gs, sizeof(float));
+                return lin;
+            }
+            if (!allow_fp8 || !impl_->fp8_dense_active || info.dtype != "BF16" || info.shape.size() != 2 || (info.shape[1] & 3) != 0) {
+                lin.w = load_buf(name);
+                return lin;
             }
             uint32_t N = static_cast<uint32_t>(info.shape[0]);
             uint32_t K = static_cast<uint32_t>(info.shape[1]);
-            lw.w = impl_->alloc_buf(static_cast<size_t>(N) * static_cast<size_t>(K));
-            lw.sc = impl_->alloc_buf(static_cast<size_t>(N) * sizeof(float));
-            lw.is_fp8 = true;
+            lin.w = impl_->alloc_buf(static_cast<size_t>(N) * static_cast<size_t>(K));
+            lin.w_sc = impl_->alloc_buf(static_cast<size_t>(N) * sizeof(float));
+            lin.is_fp8 = true;
 
             const size_t row_bf16_bytes = static_cast<size_t>(K) * sizeof(uint16_t);
             const uint32_t max_chunk_rows = std::max<uint32_t>(1u, static_cast<uint32_t>(kStageBytes / row_bf16_bytes));
@@ -1652,8 +1706,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 QuantParams qp{rows, K};
                 [enc setComputePipelineState:impl_->pso_quant_fp8];
                 [enc setBuffer:fp8_stage_bf16 offset:0 atIndex:0];
-                [enc setBuffer:lw.w offset:static_cast<size_t>(row0) * static_cast<size_t>(K) atIndex:1];
-                [enc setBuffer:lw.sc offset:static_cast<size_t>(row0) * sizeof(float) atIndex:2];
+                [enc setBuffer:lin.w offset:static_cast<size_t>(row0) * static_cast<size_t>(K) atIndex:1];
+                [enc setBuffer:lin.w_sc offset:static_cast<size_t>(row0) * sizeof(float) atIndex:2];
                 [enc setBytes:&qp length:sizeof(qp) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1661,7 +1715,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 impl_->commit_and_wait(cb);
                 row0 += rows;
             }
-            return lw;
+            return lin;
         };
 
         auto load_hc = [&](const std::string& prefix, bool with_inject) -> MetalQ4HCWeights {
@@ -1670,7 +1724,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             hc.input_mix_weight_down = load_linear(prefix + ".input_mix_weight_down.weight");
             hc.input_mix_weight_up = load_linear(prefix + ".input_mix_weight_up.weight");
             if (with_inject) {
-                hc.block_inject_weight = load_buf(prefix + ".block_inject_weight.weight");
+                hc.block_inject_weight = load_linear(prefix + ".block_inject_weight.weight", false);
             }
             return hc;
         };
@@ -1679,11 +1733,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             impl_->embed_slice = st.resolve("model.language_model.embed_tokens.weight");
             fprintf(stderr, "[warpgrid-qwen4-metal] NVMe pread() embed_tokens enabled (saved %.2f GiB)\n", pin.embed_gib);
         } else {
-            impl_->embed_w = load_buf("model.language_model.embed_tokens.weight");
+            impl_->embed_w = load_linear("model.language_model.embed_tokens.weight", false);
         }
         if (cfg.tie_word_embeddings) {
-            impl_->lm_head_w.w = impl_->embed_w;
-            impl_->lm_head_w.is_fp8 = false;
+            impl_->lm_head_w = impl_->embed_w;
         } else {
             impl_->lm_head_w = load_linear("lm_head.weight");
         }
@@ -1795,8 +1848,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 lw.lin_conv1d_w = load_buf(ap + ".conv1d.weight");
                 lw.lin_in_proj_qkv = load_linear(ap + ".in_proj_qkv.weight");
                 lw.lin_in_proj_z = load_linear(ap + ".in_proj_z.weight");
-                lw.lin_in_proj_a = load_buf(ap + ".in_proj_a.weight");
-                lw.lin_in_proj_b = load_buf(ap + ".in_proj_b.weight");
+                lw.lin_in_proj_a = load_linear(ap + ".in_proj_a.weight", false);
+                lw.lin_in_proj_b = load_linear(ap + ".in_proj_b.weight", false);
                 lw.lin_norm_w = load_buf(ap + ".norm.weight");
                 lw.lin_out_proj = load_linear(ap + ".out_proj.weight");
             } else {
@@ -1814,40 +1867,52 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
             // MoE router + shared expert
             std::string mp = lp + ".mlp";
-            lw.moe_gate = load_buf(mp + ".gate.weight");
+            lw.moe_gate = load_linear(mp + ".gate.weight", false);
             lw.shared_gate_proj = load_linear(mp + ".shared_expert.gate_proj.weight");
             lw.shared_up_proj = load_linear(mp + ".shared_expert.up_proj.weight");
             lw.shared_down_proj = load_linear(mp + ".shared_expert.down_proj.weight");
-            lw.shared_expert_gate = load_buf(mp + ".shared_expert_gate.weight");
+            lw.shared_expert_gate = load_linear(mp + ".shared_expert_gate.weight", false);
 
+            lw.moe_is_q2 = st.has(mp + ".experts.0.gate_proj.weight_q2");
             if (impl_->cold_moe_active && l >= mem_plan.num_resident_moe_layers) {
                 lw.moe_cold = true;
                 lw.cold_experts.resize(E);
                 const std::string exp_base = mp + ".experts.";
+                const char* w_suf  = lw.moe_is_q2 ? ".weight_q2"         : ".weight";
+                const char* sc_suf = lw.moe_is_q2 ? ".weight_q2_scale"   : ".weight_scale";
+                const char* gs_suf = lw.moe_is_q2 ? ".weight_q2_scale_2" : ".weight_scale_2";
                 for (int e = 0; e < E; ++e) {
                     const std::string ep = exp_base + std::to_string(e);
                     auto& es = lw.cold_experts[static_cast<size_t>(e)];
-                    es.w_gate    = st.resolve(ep + ".gate_proj.weight");
-                    es.w_gate_sc = st.resolve(ep + ".gate_proj.weight_scale");
-                    es.w_gate_gs = st.resolve(ep + ".gate_proj.weight_scale_2");
-                    es.w_up      = st.resolve(ep + ".up_proj.weight");
-                    es.w_up_sc   = st.resolve(ep + ".up_proj.weight_scale");
-                    es.w_up_gs   = st.resolve(ep + ".up_proj.weight_scale_2");
-                    es.w_down    = st.resolve(ep + ".down_proj.weight");
-                    es.w_down_sc = st.resolve(ep + ".down_proj.weight_scale");
-                    es.w_down_gs = st.resolve(ep + ".down_proj.weight_scale_2");
+                    es.w_gate    = st.resolve(ep + ".gate_proj" + w_suf);
+                    es.w_gate_sc = st.resolve(ep + ".gate_proj" + sc_suf);
+                    es.w_gate_gs = st.resolve(ep + ".gate_proj" + gs_suf);
+                    es.w_up      = st.resolve(ep + ".up_proj" + w_suf);
+                    es.w_up_sc   = st.resolve(ep + ".up_proj" + sc_suf);
+                    es.w_up_gs   = st.resolve(ep + ".up_proj" + gs_suf);
+                    es.w_down    = st.resolve(ep + ".down_proj" + w_suf);
+                    es.w_down_sc = st.resolve(ep + ".down_proj" + sc_suf);
+                    es.w_down_gs = st.resolve(ep + ".down_proj" + gs_suf);
                 }
             } else {
                 lw.moe_cold = false;
-                // Pack all E NVFP4 routed experts contiguously into shared MTLBuffers
-                lw.w_gate    = impl_->alloc_buf((size_t)E * gate_w_one);
-                lw.w_gate_sc = impl_->alloc_buf((size_t)E * gate_sc_one);
+                const size_t l_gate_w = lw.moe_is_q2 ? ((size_t)inter * (D / 4)) : ((size_t)inter * (D / 2));
+                const size_t l_gate_sc = lw.moe_is_q2 ? ((size_t)inter * (D / 32)) : ((size_t)inter * (D / 16));
+                const size_t l_down_w = lw.moe_is_q2 ? ((size_t)D * (inter / 4)) : ((size_t)D * (inter / 2));
+                const size_t l_down_sc = lw.moe_is_q2 ? ((size_t)D * (inter / 32)) : ((size_t)D * (inter / 16));
+                const char* w_suf  = lw.moe_is_q2 ? ".weight_q2"         : ".weight";
+                const char* sc_suf = lw.moe_is_q2 ? ".weight_q2_scale"   : ".weight_scale";
+                const char* gs_suf = lw.moe_is_q2 ? ".weight_q2_scale_2" : ".weight_scale_2";
+
+                // Pack all E routed experts contiguously into shared MTLBuffers
+                lw.w_gate    = impl_->alloc_buf((size_t)E * l_gate_w);
+                lw.w_gate_sc = impl_->alloc_buf((size_t)E * l_gate_sc);
                 lw.w_gate_gs = impl_->alloc_buf((size_t)E * sizeof(float));
-                lw.w_up      = impl_->alloc_buf((size_t)E * gate_w_one);
-                lw.w_up_sc   = impl_->alloc_buf((size_t)E * gate_sc_one);
+                lw.w_up      = impl_->alloc_buf((size_t)E * l_gate_w);
+                lw.w_up_sc   = impl_->alloc_buf((size_t)E * l_gate_sc);
                 lw.w_up_gs   = impl_->alloc_buf((size_t)E * sizeof(float));
-                lw.w_down    = impl_->alloc_buf((size_t)E * down_w_one);
-                lw.w_down_sc = impl_->alloc_buf((size_t)E * down_sc_one);
+                lw.w_down    = impl_->alloc_buf((size_t)E * l_down_w);
+                lw.w_down_sc = impl_->alloc_buf((size_t)E * l_down_sc);
                 lw.w_down_gs = impl_->alloc_buf((size_t)E * sizeof(float));
 
                 uint8_t* p_wg = (uint8_t*)lw.w_gate.contents;
@@ -1862,17 +1927,17 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
                 for (int e = 0; e < E; ++e) {
                     std::string ep = mp + ".experts." + std::to_string(e);
-                    st.read_into(ep + ".gate_proj.weight", p_wg + (size_t)e * gate_w_one, gate_w_one);
-                    st.read_into(ep + ".gate_proj.weight_scale", p_wg_sc + (size_t)e * gate_sc_one, gate_sc_one);
-                    st.read_into(ep + ".gate_proj.weight_scale_2", &p_wg_gs[e], sizeof(float));
+                    st.read_into(ep + ".gate_proj" + w_suf,  p_wg    + (size_t)e * l_gate_w,  l_gate_w);
+                    st.read_into(ep + ".gate_proj" + sc_suf, p_wg_sc + (size_t)e * l_gate_sc, l_gate_sc);
+                    st.read_into(ep + ".gate_proj" + gs_suf, &p_wg_gs[e], sizeof(float));
 
-                    st.read_into(ep + ".up_proj.weight", p_wu + (size_t)e * gate_w_one, gate_w_one);
-                    st.read_into(ep + ".up_proj.weight_scale", p_wu_sc + (size_t)e * gate_sc_one, gate_sc_one);
-                    st.read_into(ep + ".up_proj.weight_scale_2", &p_wu_gs[e], sizeof(float));
+                    st.read_into(ep + ".up_proj" + w_suf,    p_wu    + (size_t)e * l_gate_w,  l_gate_w);
+                    st.read_into(ep + ".up_proj" + sc_suf,   p_wu_sc + (size_t)e * l_gate_sc, l_gate_sc);
+                    st.read_into(ep + ".up_proj" + gs_suf,   &p_wu_gs[e], sizeof(float));
 
-                    st.read_into(ep + ".down_proj.weight", p_wd + (size_t)e * down_w_one, down_w_one);
-                    st.read_into(ep + ".down_proj.weight_scale", p_wd_sc + (size_t)e * down_sc_one, down_sc_one);
-                    st.read_into(ep + ".down_proj.weight_scale_2", &p_wd_gs[e], sizeof(float));
+                    st.read_into(ep + ".down_proj" + w_suf,  p_wd    + (size_t)e * l_down_w,  l_down_w);
+                    st.read_into(ep + ".down_proj" + sc_suf, p_wd_sc + (size_t)e * l_down_sc, l_down_sc);
+                    st.read_into(ep + ".down_proj" + gs_suf, &p_wd_gs[e], sizeof(float));
                 }
             }
         }

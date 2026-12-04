@@ -7084,6 +7084,251 @@ static void test_qwen4_nvme_ple_bit_exact_parity() {
     ::unlink(tmp_path.c_str());
 }
 
+static void test_qwen4_moe_q2_parity() {
+    auto p_q2_gu = g_ctx.pso("qwen4_moe_q2_gate_up_kernel");
+    auto p_q2_dn = g_ctx.pso("qwen4_moe_q2_down_kernel");
+    auto p_lin_nv = g_ctx.pso("qwen4_linear_nvfp4_kernel");
+    auto p_emb_nv = g_ctx.pso("qwen4_embed_nvfp4_kernel");
+
+    static constexpr float kQ2Lm[4] = {-1.5104f, -0.4528f, 0.4528f, 1.5104f};
+    static constexpr float kE2M1[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+
+    std::mt19937 rng(424242);
+    std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> ubyte(0, 255);
+    std::uniform_int_distribution<int> ufp8(8, 110); // positive E4M3 codes
+
+    // 1. Q2_G32_SYM_FP8 MoE gate_up + down parity against CPU FP32 reference
+    {
+        const uint32_t T = 3, D = 128, inter = 64, E = 12, K = 4;
+        std::vector<uint16_t> x_bf(T * D);
+        std::vector<float> x_f(T * D);
+        for (size_t i = 0; i < x_bf.size(); ++i) {
+            x_bf[i] = f32_to_bf16(uf(rng));
+            x_f[i] = bf16_to_f32(x_bf[i]);
+        }
+        std::vector<int32_t> topk_ids = {
+            0, 3, 7, 11,
+            2, 5, 8, 10,
+            1, 4, 6, 9
+        };
+        std::vector<float> topk_w(T * K);
+        for (uint32_t t = 0; t < T; ++t) {
+            float s = 0.0f;
+            for (uint32_t k = 0; k < K; ++k) {
+                topk_w[t * K + k] = 0.2f + 0.1f * float(k + 1) + 0.05f * float(t);
+                s += topk_w[t * K + k];
+            }
+            for (uint32_t k = 0; k < K; ++k) topk_w[t * K + k] /= s;
+        }
+
+        std::vector<uint8_t> wg(E * inter * (D / 4)), wu(E * inter * (D / 4)), wd(E * D * (inter / 4));
+        std::vector<uint8_t> wg_sc(E * inter * (D / 32)), wu_sc(E * inter * (D / 32)), wd_sc(E * D * (inter / 32));
+        std::vector<float> wg_gs(E), wu_gs(E), wd_gs(E);
+        for (auto& b : wg) b = (uint8_t)ubyte(rng);
+        for (auto& b : wu) b = (uint8_t)ubyte(rng);
+        for (auto& b : wd) b = (uint8_t)ubyte(rng);
+        for (auto& b : wg_sc) b = (uint8_t)ufp8(rng);
+        for (auto& b : wu_sc) b = (uint8_t)ufp8(rng);
+        for (auto& b : wd_sc) b = (uint8_t)ufp8(rng);
+        for (uint32_t e = 0; e < E; ++e) {
+            wg_gs[e] = 0.01f + 0.002f * float(e);
+            wu_gs[e] = 0.012f + 0.0015f * float(e);
+            wd_gs[e] = 0.009f + 0.001f * float(e);
+        }
+
+        auto b_x = g_ctx.buf(x_bf.size() * sizeof(uint16_t), x_bf.data());
+        auto b_ids = g_ctx.buf(topk_ids.size() * sizeof(int32_t), topk_ids.data());
+        auto b_wts = g_ctx.buf(topk_w.size() * sizeof(float), topk_w.data());
+        auto b_wg = g_ctx.buf(wg.size(), wg.data());
+        auto b_wg_sc = g_ctx.buf(wg_sc.size(), wg_sc.data());
+        auto b_wg_gs = g_ctx.buf(wg_gs.size() * sizeof(float), wg_gs.data());
+        auto b_wu = g_ctx.buf(wu.size(), wu.data());
+        auto b_wu_sc = g_ctx.buf(wu_sc.size(), wu_sc.data());
+        auto b_wu_gs = g_ctx.buf(wu_gs.size() * sizeof(float), wu_gs.data());
+        auto b_wd = g_ctx.buf(wd.size(), wd.data());
+        auto b_wd_sc = g_ctx.buf(wd_sc.size(), wd_sc.data());
+        auto b_wd_gs = g_ctx.buf(wd_gs.size() * sizeof(float), wd_gs.data());
+        auto b_act = g_ctx.buf(sizeof(uint16_t) * T * K * inter);
+        auto b_out = g_ctx.buf(sizeof(uint16_t) * T * D);
+
+        struct Q4MoeParams { uint32_t D, inter, K, e_count; } mp{D, inter, K, E};
+        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_q2_gu];
+        [enc setBuffer:b_x offset:0 atIndex:0];
+        [enc setBuffer:b_ids offset:0 atIndex:1];
+        [enc setBuffer:b_wg offset:0 atIndex:2];
+        [enc setBuffer:b_wg_sc offset:0 atIndex:3];
+        [enc setBuffer:b_wg_gs offset:0 atIndex:4];
+        [enc setBuffer:b_wu offset:0 atIndex:5];
+        [enc setBuffer:b_wu_sc offset:0 atIndex:6];
+        [enc setBuffer:b_wu_gs offset:0 atIndex:7];
+        [enc setBuffer:b_act offset:0 atIndex:8];
+        [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(T * K, (inter + 3u) / 4u, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc setComputePipelineState:p_q2_dn];
+        [enc setBuffer:b_act offset:0 atIndex:0];
+        [enc setBuffer:b_ids offset:0 atIndex:1];
+        [enc setBuffer:b_wts offset:0 atIndex:2];
+        [enc setBuffer:b_wd offset:0 atIndex:3];
+        [enc setBuffer:b_wd_sc offset:0 atIndex:4];
+        [enc setBuffer:b_wd_gs offset:0 atIndex:5];
+        [enc setBuffer:b_out offset:0 atIndex:6];
+        [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(T, (D + 3u) / 4u, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        EXPECT_TRUE(g_ctx.run_cb(cb));
+
+        // CPU FP32 reference
+        std::vector<float> act_ref(T * K * inter, 0.0f);
+        for (uint32_t tk = 0; tk < T * K; ++tk) {
+            uint32_t t = tk / K;
+            int e = topk_ids[tk];
+            for (uint32_t r = 0; r < inter; ++r) {
+                float ag = 0.0f, au = 0.0f;
+                for (uint32_t c = 0; c < D; ++c) {
+                    size_t w_idx = ((size_t)e * inter + r) * (D / 4) + (c / 4);
+                    size_t sc_idx = ((size_t)e * inter + r) * (D / 32) + (c / 32);
+                    uint32_t sh = (c & 3u) * 2u;
+                    float gv = kQ2Lm[(wg[w_idx] >> sh) & 3u] * ink::qwen4_fp8_e4m3_to_f32(wg_sc[sc_idx]) * wg_gs[e];
+                    float uv = kQ2Lm[(wu[w_idx] >> sh) & 3u] * ink::qwen4_fp8_e4m3_to_f32(wu_sc[sc_idx]) * wu_gs[e];
+                    ag += x_f[t * D + c] * gv;
+                    au += x_f[t * D + c] * uv;
+                }
+                float silu_g = ag / (1.0f + std::exp(-ag));
+                act_ref[tk * inter + r] = bf16_to_f32(f32_to_bf16(silu_g * au));
+            }
+        }
+        std::vector<float> out_ref(T * D, 0.0f);
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t d = 0; d < D; ++d) {
+                float tot = 0.0f;
+                for (uint32_t k = 0; k < K; ++k) {
+                    uint32_t tk = t * K + k;
+                    int e = topk_ids[tk];
+                    float acc = 0.0f;
+                    for (uint32_t r = 0; r < inter; ++r) {
+                        size_t w_idx = ((size_t)e * D + d) * (inter / 4) + (r / 4);
+                        size_t sc_idx = ((size_t)e * D + d) * (inter / 32) + (r / 32);
+                        uint32_t sh = (r & 3u) * 2u;
+                        float dv = kQ2Lm[(wd[w_idx] >> sh) & 3u] * ink::qwen4_fp8_e4m3_to_f32(wd_sc[sc_idx]) * wd_gs[e];
+                        acc += act_ref[tk * inter + r] * dv;
+                    }
+                    tot += acc * topk_w[tk];
+                }
+                out_ref[t * D + d] = tot;
+            }
+        }
+
+        const uint16_t* gpu_out = static_cast<const uint16_t*>(b_out.contents);
+        float max_rel = 0.0f;
+        for (size_t i = 0; i < out_ref.size(); ++i) {
+            float gv = bf16_to_f32(gpu_out[i]);
+            float rel = std::fabs(gv - out_ref[i]) / std::max(1.0f, std::fabs(out_ref[i]));
+            max_rel = std::max(max_rel, rel);
+        }
+        EXPECT_TRUE(max_rel < 2e-2f);
+    }
+
+    // 2. NVFP4 dense linear (BF16 + FP32 output) and NVFP4 embed lookup parity
+    {
+        const uint32_t M = 3, N = 48, K = 128;
+        std::vector<uint16_t> x_bf(M * K);
+        std::vector<float> x_f(M * K);
+        for (size_t i = 0; i < x_bf.size(); ++i) {
+            x_bf[i] = f32_to_bf16(uf(rng));
+            x_f[i] = bf16_to_f32(x_bf[i]);
+        }
+        std::vector<uint8_t> w(N * (K / 2)), w_sc(N * (K / 16));
+        for (auto& b : w) b = (uint8_t)ubyte(rng);
+        for (auto& b : w_sc) b = (uint8_t)ufp8(rng);
+        const float gs = 0.005f;
+
+        auto b_x = g_ctx.buf(x_bf.size() * sizeof(uint16_t), x_bf.data());
+        auto b_w = g_ctx.buf(w.size(), w.data());
+        auto b_wsc = g_ctx.buf(w_sc.size(), w_sc.data());
+        auto b_ybf = g_ctx.buf(sizeof(uint16_t) * M * N);
+        auto b_yf32 = g_ctx.buf(sizeof(float) * M * N);
+
+        struct LinParams { uint32_t M, N, K, out_fp32; float gscale; };
+        LinParams p_bf{M, N, K, 0u, gs};
+        LinParams p_f32{M, N, K, 1u, gs};
+        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_lin_nv];
+        [enc setBuffer:b_x offset:0 atIndex:0];
+        [enc setBuffer:b_w offset:0 atIndex:1];
+        [enc setBuffer:b_wsc offset:0 atIndex:2];
+        [enc setBuffer:b_ybf offset:0 atIndex:3];
+        [enc setBuffer:b_yf32 offset:0 atIndex:4];
+        [enc setBytes:&p_bf length:sizeof(p_bf) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, M, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc setBytes:&p_f32 length:sizeof(p_f32) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, M, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        EXPECT_TRUE(g_ctx.run_cb(cb));
+
+        const uint16_t* g_bf = static_cast<const uint16_t*>(b_ybf.contents);
+        const float* g_f32 = static_cast<const float*>(b_yf32.contents);
+        float max_diff_f32 = 0.0f, max_diff_bf = 0.0f;
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t n = 0; n < N; ++n) {
+                float ref = 0.0f;
+                for (uint32_t k = 0; k < K; ++k) {
+                    uint8_t byte = w[(size_t)n * (K / 2) + (k / 2)];
+                    uint32_t nib = (k & 1u) ? ((byte >> 4) & 0xFu) : (byte & 0xFu);
+                    float sc = ink::qwen4_fp8_e4m3_to_f32(w_sc[(size_t)n * (K / 16) + (k / 16)]) * gs;
+                    ref += x_f[m * K + k] * (kE2M1[nib] * sc);
+                }
+                max_diff_f32 = std::max(max_diff_f32, std::fabs(g_f32[m * N + n] - ref));
+                max_diff_bf = std::max(max_diff_bf, std::fabs(bf16_to_f32(g_bf[m * N + n]) - ref));
+            }
+        }
+        EXPECT_TRUE(max_diff_f32 < 1e-3f);
+        EXPECT_TRUE(max_diff_bf < 2e-2f);
+
+        // NVFP4 embed lookup test reusing w as [V=N, D=K]
+        std::vector<int32_t> toks = {0, 17, 47};
+        auto b_toks = g_ctx.buf(toks.size() * sizeof(int32_t), toks.data());
+        auto b_eout = g_ctx.buf(sizeof(uint16_t) * toks.size() * K);
+        struct EmbParams { uint32_t T, D; float gscale; } ep{(uint32_t)toks.size(), K, gs};
+        id<MTLCommandBuffer> cb2 = [g_ctx.q commandBuffer];
+        id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+        [enc2 setComputePipelineState:p_emb_nv];
+        [enc2 setBuffer:b_w offset:0 atIndex:0];
+        [enc2 setBuffer:b_wsc offset:0 atIndex:1];
+        [enc2 setBuffer:b_toks offset:0 atIndex:2];
+        [enc2 setBuffer:b_eout offset:0 atIndex:3];
+        [enc2 setBytes:&ep length:sizeof(ep) atIndex:4];
+        [enc2 dispatchThreadgroups:MTLSizeMake((uint32_t(toks.size()) * K + 255u) / 256u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc2 endEncoding];
+        EXPECT_TRUE(g_ctx.run_cb(cb2));
+
+        const uint16_t* ge = static_cast<const uint16_t*>(b_eout.contents);
+        for (size_t t = 0; t < toks.size(); ++t) {
+            uint32_t row = (uint32_t)toks[t];
+            for (uint32_t d = 0; d < K; ++d) {
+                uint8_t byte = w[(size_t)row * (K / 2) + (d / 2)];
+                uint32_t nib = (d & 1u) ? ((byte >> 4) & 0xFu) : (byte & 0xFu);
+                float sc = ink::qwen4_fp8_e4m3_to_f32(w_sc[(size_t)row * (K / 16) + (d / 16)]) * gs;
+                uint16_t ref_bf = f32_to_bf16(kE2M1[nib] * sc);
+                EXPECT_TRUE(ge[t * K + d] == ref_bf);
+            }
+        }
+    }
+}
+
 int main() {
     @autoreleasepool {
         if (!g_ctx.init()) {
@@ -7121,6 +7366,7 @@ int main() {
         run_test("test_kv_int4_bms_parity", test_kv_int4_bms_parity);
         run_test("test_qwen4_metal_kernels_parity", test_qwen4_metal_kernels_parity);
         run_test("test_qwen4_nvme_ple_bit_exact_parity", test_qwen4_nvme_ple_bit_exact_parity);
+        run_test("test_qwen4_moe_q2_parity", test_qwen4_moe_q2_parity);
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }

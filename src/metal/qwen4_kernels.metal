@@ -6,6 +6,11 @@ constant float kQ4E2M1Lut[16] = {
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
 
+// Symmetric 2-bit Lloyd-Max Gaussian optimal reconstruction levels (group_size=32, FP8 E4M3 scale)
+constant float kQ4Q2LmLut[4] = {
+    -1.5104f, -0.4528f, 0.4528f, 1.5104f
+};
+
 constant float kQ4E4M3Lut[256] = {
     0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
     0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
@@ -47,6 +52,22 @@ inline float q4_fp8_e4m3_to_f32(uchar b) {
 
 inline float q4_e2m1_to_f32(uint nib) {
     return kQ4E2M1Lut[nib & 0xFu];
+}
+
+inline float q4_q2_to_f32(uint code) {
+    return kQ4Q2LmLut[code & 3u];
+}
+
+inline float q4_q2_dot16(uint w32, float4 v0, float4 v1, float4 v2, float4 v3) {
+    float4 f0 = float4(kQ4Q2LmLut[w32 & 3u],         kQ4Q2LmLut[(w32 >> 2) & 3u],
+                       kQ4Q2LmLut[(w32 >> 4) & 3u],  kQ4Q2LmLut[(w32 >> 6) & 3u]);
+    float4 f1 = float4(kQ4Q2LmLut[(w32 >> 8) & 3u],  kQ4Q2LmLut[(w32 >> 10) & 3u],
+                       kQ4Q2LmLut[(w32 >> 12) & 3u], kQ4Q2LmLut[(w32 >> 14) & 3u]);
+    float4 f2 = float4(kQ4Q2LmLut[(w32 >> 16) & 3u], kQ4Q2LmLut[(w32 >> 18) & 3u],
+                       kQ4Q2LmLut[(w32 >> 20) & 3u], kQ4Q2LmLut[(w32 >> 22) & 3u]);
+    float4 f3 = float4(kQ4Q2LmLut[(w32 >> 24) & 3u], kQ4Q2LmLut[(w32 >> 26) & 3u],
+                       kQ4Q2LmLut[(w32 >> 28) & 3u], kQ4Q2LmLut[(w32 >> 30) & 3u]);
+    return dot(f0, v0) + dot(f1, v1) + dot(f2, v2) + dot(f3, v3);
 }
 
 inline float q4_silu(float x) {
@@ -109,6 +130,96 @@ kernel void qwen4_embed_kernel(
     uint d = gid % p.D;
     int tok = tokens[t];
     out[gid] = embed_w[long(tok) * long(p.D) + long(d)];
+}
+
+struct Q4EmbedNvfp4Params {
+    uint T;
+    uint D;
+    float gscale;
+};
+
+kernel void qwen4_embed_nvfp4_kernel(
+    device const uchar* embed_w  [[buffer(0)]],
+    device const uchar* embed_sc [[buffer(1)]],
+    device const int* tokens     [[buffer(2)]],
+    device bfloat* out           [[buffer(3)]],
+    constant Q4EmbedNvfp4Params& p [[buffer(4)]],
+    uint gid                     [[thread_position_in_grid]])
+{
+    uint total = p.T * p.D;
+    if (gid >= total) return;
+    uint t = gid / p.D;
+    uint d = gid % p.D;
+    int tok = tokens[t];
+    long row_w = long(tok) * long(p.D >> 1);
+    long row_sc = long(tok) * long(p.D >> 4);
+    uchar packed = embed_w[row_w + long(d >> 1)];
+    uint nib = ((d & 1u) == 0u) ? (uint(packed) & 0xFu) : ((uint(packed) >> 4) & 0xFu);
+    float sc = q4_fp8_e4m3_to_f32(embed_sc[row_sc + long(d >> 4)]) * p.gscale;
+    out[gid] = bfloat(q4_e2m1_to_f32(nib) * sc);
+}
+
+struct Q4LinearNvfp4Params {
+    uint M;
+    uint N;
+    uint K;
+    uint out_fp32;
+    float gscale;
+};
+
+// Grid: ((N + 3) / 4, M), TG: 128 (4 simdgroups, 1 simdgroup per output row)
+kernel void qwen4_linear_nvfp4_kernel(
+    device const bfloat* X       [[buffer(0)]],
+    device const uchar* W        [[buffer(1)]],
+    device const uchar* W_sc     [[buffer(2)]],
+    device bfloat* Y_bf          [[buffer(3)]],
+    device float* Y_f32          [[buffer(4)]],
+    constant Q4LinearNvfp4Params& p [[buffer(5)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint sg_id                   [[simdgroup_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]])
+{
+    uint n = tgid.x * 4u + sg_id;
+    uint m = tgid.y;
+    if (n >= p.N || m >= p.M) return;
+
+    long w_stride_row = long(p.K >> 1);
+    long sc_stride_row = long(p.K >> 4);
+    device const uint2* w2 = reinterpret_cast<device const uint2*>(W + long(n) * w_stride_row);
+    device const uchar* wsc = W_sc + long(n) * sc_stride_row;
+    device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(X + long(m) * long(p.K));
+
+    uint num_groups = p.K >> 4;
+    float acc = 0.0f;
+    for (uint g = lane; g < num_groups; g += 32u) {
+        float sc = q4_fp8_e4m3_to_f32(wsc[g]);
+        uint2 bw = w2[g];
+        float4 xv0 = float4(x4[g * 4u + 0u]);
+        float4 xv1 = float4(x4[g * 4u + 1u]);
+        float4 xv2 = float4(x4[g * 4u + 2u]);
+        float4 xv3 = float4(x4[g * 4u + 3u]);
+
+        uint w0 = bw.x;
+        float ld = xv0.x * q4_e2m1_to_f32(w0 & 0xFu)        + xv0.y * q4_e2m1_to_f32((w0 >> 4) & 0xFu)
+                 + xv0.z * q4_e2m1_to_f32((w0 >> 8) & 0xFu)  + xv0.w * q4_e2m1_to_f32((w0 >> 12) & 0xFu)
+                 + xv1.x * q4_e2m1_to_f32((w0 >> 16) & 0xFu) + xv1.y * q4_e2m1_to_f32((w0 >> 20) & 0xFu)
+                 + xv1.z * q4_e2m1_to_f32((w0 >> 24) & 0xFu) + xv1.w * q4_e2m1_to_f32((w0 >> 28) & 0xFu);
+        uint w1 = bw.y;
+        ld += xv2.x * q4_e2m1_to_f32(w1 & 0xFu)        + xv2.y * q4_e2m1_to_f32((w1 >> 4) & 0xFu)
+            + xv2.z * q4_e2m1_to_f32((w1 >> 8) & 0xFu)  + xv2.w * q4_e2m1_to_f32((w1 >> 12) & 0xFu)
+            + xv3.x * q4_e2m1_to_f32((w1 >> 16) & 0xFu) + xv3.y * q4_e2m1_to_f32((w1 >> 20) & 0xFu)
+            + xv3.z * q4_e2m1_to_f32((w1 >> 24) & 0xFu) + xv3.w * q4_e2m1_to_f32((w1 >> 28) & 0xFu);
+        acc = fma(ld, sc, acc);
+    }
+    acc = simd_sum(acc) * p.gscale;
+    if (lane == 0u) {
+        long idx = long(m) * long(p.N) + long(n);
+        if (p.out_fp32 != 0u) {
+            Y_f32[idx] = acc;
+        } else {
+            Y_bf[idx] = bfloat(acc);
+        }
+    }
 }
 
 struct Q4ElemParams {
@@ -1363,6 +1474,137 @@ kernel void qwen4_moe_nvfp4_down_kernel(
                 + av2.z * q4_e2m1_to_f32((dw >> 8) & 0xFu)  + av2.w * q4_e2m1_to_f32((dw >> 12) & 0xFu)
                 + av3.x * q4_e2m1_to_f32((dw >> 16) & 0xFu) + av3.y * q4_e2m1_to_f32((dw >> 20) & 0xFu)
                 + av3.z * q4_e2m1_to_f32((dw >> 24) & 0xFu) + av3.w * q4_e2m1_to_f32((dw >> 28) & 0xFu);
+            acc = fma(ld, sd, acc);
+        }
+        acc = simd_sum(acc) * w_down_gs[e];
+        total = fma(acc, rw, total);
+    }
+    if (lane == 0u) {
+        out[long(t) * long(p.D) + long(d)] = bfloat(total);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7b. Q2_G32_SYM_FP8 MoE (group_size=32, 2.25 bpw, Lloyd-Max 4-level LUT)
+// ---------------------------------------------------------------------------
+// Pass 1: gate & up + SiLU -> act_buf[t * K + k, inter]
+// Grid: (T * K, (inter + 3) / 4), TG: 128 (4 simdgroups, 1 simdgroup per output row)
+kernel void qwen4_moe_q2_gate_up_kernel(
+    device const bfloat* x          [[buffer(0)]],
+    device const int* topk_ids      [[buffer(1)]],
+    device const uchar* w_gate      [[buffer(2)]],
+    device const uchar* w_gate_sc   [[buffer(3)]],
+    device const float* w_gate_gs   [[buffer(4)]],
+    device const uchar* w_up        [[buffer(5)]],
+    device const uchar* w_up_sc     [[buffer(6)]],
+    device const float* w_up_gs     [[buffer(7)]],
+    device bfloat* act_buf          [[buffer(8)]],
+    constant Q4MoeNvfp4Params& p    [[buffer(9)]],
+    uint2 tgid                      [[threadgroup_position_in_grid]],
+    uint sg_id                      [[simdgroup_index_in_threadgroup]],
+    uint lane                       [[thread_index_in_simdgroup]])
+{
+    uint tk = tgid.x;
+    uint t = tk / p.K;
+    int e = topk_ids[tk];
+    if (e < 0 || uint(e) >= p.e_count) return;
+    uint row = tgid.y * 4u + sg_id;
+    if (row >= p.inter) return;
+
+    long w_stride_row = long(p.D >> 2);
+    long sc_stride_row = long(p.D >> 5);
+    long e_w_off = (long(e) * long(p.inter) + long(row)) * w_stride_row;
+    long e_sc_off = (long(e) * long(p.inter) + long(row)) * sc_stride_row;
+
+    device const uint2* wg2 = reinterpret_cast<device const uint2*>(w_gate + e_w_off);
+    device const uchar* wg_sc = w_gate_sc + e_sc_off;
+    device const uint2* wu2 = reinterpret_cast<device const uint2*>(w_up + e_w_off);
+    device const uchar* wu_sc = w_up_sc + e_sc_off;
+    device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x + long(t) * long(p.D));
+
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    uint num_groups = p.D >> 5;
+    for (uint g = lane; g < num_groups; g += 32u) {
+        float sg = q4_fp8_e4m3_to_f32(wg_sc[g]);
+        float su = q4_fp8_e4m3_to_f32(wu_sc[g]);
+        uint2 bg2 = wg2[g];
+        uint2 bu2 = wu2[g];
+
+        float4 xv0 = float4(x4[g * 8u + 0u]);
+        float4 xv1 = float4(x4[g * 8u + 1u]);
+        float4 xv2 = float4(x4[g * 8u + 2u]);
+        float4 xv3 = float4(x4[g * 8u + 3u]);
+        float4 xv4 = float4(x4[g * 8u + 4u]);
+        float4 xv5 = float4(x4[g * 8u + 5u]);
+        float4 xv6 = float4(x4[g * 8u + 6u]);
+        float4 xv7 = float4(x4[g * 8u + 7u]);
+
+        float lg = q4_q2_dot16(bg2.x, xv0, xv1, xv2, xv3)
+                 + q4_q2_dot16(bg2.y, xv4, xv5, xv6, xv7);
+        float lu = q4_q2_dot16(bu2.x, xv0, xv1, xv2, xv3)
+                 + q4_q2_dot16(bu2.y, xv4, xv5, xv6, xv7);
+
+        acc_g = fma(lg, sg, acc_g);
+        acc_u = fma(lu, su, acc_u);
+    }
+    acc_g = simd_sum(acc_g) * w_gate_gs[e];
+    acc_u = simd_sum(acc_u) * w_up_gs[e];
+    if (lane == 0u) {
+        act_buf[long(tk) * long(p.inter) + long(row)] = bfloat(q4_silu(acc_g) * acc_u);
+    }
+}
+
+// Pass 2: down_proj weighted sum across K experts -> out[t, D]
+// Grid: (T, (D + 3) / 4), TG: 128 (4 simdgroups, 1 simdgroup per output dim d)
+kernel void qwen4_moe_q2_down_kernel(
+    device const bfloat* act_buf      [[buffer(0)]],
+    device const int* topk_ids        [[buffer(1)]],
+    device const float* topk_weights  [[buffer(2)]],
+    device const uchar* w_down        [[buffer(3)]],
+    device const uchar* w_down_sc     [[buffer(4)]],
+    device const float* w_down_gs     [[buffer(5)]],
+    device bfloat* out                [[buffer(6)]],
+    constant Q4MoeNvfp4Params& p      [[buffer(7)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint sg_id                        [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    uint t = tgid.x;
+    uint d = tgid.y * 4u + sg_id;
+    if (d >= p.D) return;
+
+    long w_stride_row = long(p.inter >> 2);
+    long sc_stride_row = long(p.inter >> 5);
+    uint num_groups = p.inter >> 5;
+
+    float total = 0.0f;
+    for (uint k = 0u; k < p.K; ++k) {
+        uint tk = t * p.K + k;
+        int e = topk_ids[tk];
+        if (e < 0 || uint(e) >= p.e_count) continue;
+        float rw = topk_weights[tk];
+        device const bfloat4* a4 = reinterpret_cast<device const bfloat4*>(act_buf + long(tk) * long(p.inter));
+        long e_w_off = (long(e) * long(p.D) + long(d)) * w_stride_row;
+        long e_sc_off = (long(e) * long(p.D) + long(d)) * sc_stride_row;
+        device const uint2* wd2 = reinterpret_cast<device const uint2*>(w_down + e_w_off);
+        device const uchar* wd_sc = w_down_sc + e_sc_off;
+
+        float acc = 0.0f;
+        for (uint g = lane; g < num_groups; g += 32u) {
+            float sd = q4_fp8_e4m3_to_f32(wd_sc[g]);
+            uint2 bd2 = wd2[g];
+            float4 av0 = float4(a4[g * 8u + 0u]);
+            float4 av1 = float4(a4[g * 8u + 1u]);
+            float4 av2 = float4(a4[g * 8u + 2u]);
+            float4 av3 = float4(a4[g * 8u + 3u]);
+            float4 av4 = float4(a4[g * 8u + 4u]);
+            float4 av5 = float4(a4[g * 8u + 5u]);
+            float4 av6 = float4(a4[g * 8u + 6u]);
+            float4 av7 = float4(a4[g * 8u + 7u]);
+
+            float ld = q4_q2_dot16(bd2.x, av0, av1, av2, av3)
+                     + q4_q2_dot16(bd2.y, av4, av5, av6, av7);
             acc = fma(ld, sd, acc);
         }
         acc = simd_sum(acc) * w_down_gs[e];
