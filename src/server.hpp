@@ -1340,9 +1340,11 @@ class OpenAIServer {
 
         ParseMode mode = ParseMode::None;
         std::string full_reasoning, full_content, tool_buf, recent_tail;
+        std::string pending_reasoning_utf8, pending_content_utf8;
         std::vector<json::Value> tool_calls;
         int completion_tokens = 0;
         std::string finish_reason = "length";
+        const json::Value* req_tools = (req.contains("tools") && req["tools"].is_array()) ? &req["tools"] : nullptr;
 
         auto parse_mode_name = [](ParseMode m) -> const char* {
             switch (m) {
@@ -1383,12 +1385,39 @@ class OpenAIServer {
             return send_all(fd, "data: " + chunk_json + "\n\n");
         };
 
+        auto flush_pending_utf8 = [&]() -> bool {
+            bool ok = true;
+            if (!pending_reasoning_utf8.empty()) {
+                full_reasoning += pending_reasoning_utf8;
+                ok = emit_sse_delta("reasoning", pending_reasoning_utf8) && ok;
+                pending_reasoning_utf8.clear();
+            }
+            if (!pending_content_utf8.empty()) {
+                full_content += pending_content_utf8;
+                ok = emit_sse_delta("content", pending_content_utf8) && ok;
+                pending_content_utf8.clear();
+            }
+            return ok;
+        };
+
         auto finish_tool_buf = [&]() {
             if (tool_buf.empty()) return;
             try {
-                auto obj = json::parse(tool_buf);
-                std::string fname = obj["name"].as_str();
-                std::string fargs = json::dump(obj["args"]);
+                std::string fname, fargs;
+                size_t first_non_ws = tool_buf.find_first_not_of(" \t\r\n");
+                bool is_qwen4_xml = (tok_.chat_template == Tokenizer::ChatTemplate::Qwen4) &&
+                                    (first_non_ws != std::string::npos && tool_buf[first_non_ws] == '<');
+                if (is_qwen4_xml) {
+                    if (!parse_qwen4_xml_tool(tool_buf, fname, fargs, req_tools)) {
+                        throw std::runtime_error("invalid qwen4 xml tool_call");
+                    }
+                } else {
+                    auto obj = json::parse(tool_buf);
+                    fname = obj["name"].as_str();
+                    if (obj.contains("args")) fargs = json::dump(obj["args"]);
+                    else if (obj.contains("arguments")) fargs = obj["arguments"].is_string() ? obj["arguments"].as_str() : json::dump(obj["arguments"]);
+                    else fargs = "{}";
+                }
                 json::Value tc;
                 tc["id"] = json::Value{json::Value::String, false, 0,
                     "call_" + std::to_string(st->start_unix_ns / 1000000ULL) + "_" +
@@ -1407,7 +1436,7 @@ class OpenAIServer {
                 }
                 tool_calls.push_back(std::move(tc));
             } catch (...) {
-                fprintf(stderr, "[warpgrid] warn: dropped unparseable tool_call JSON (%zu bytes)\n", tool_buf.size());
+                fprintf(stderr, "[warpgrid] warn: dropped unparseable tool_call (%zu bytes)\n", tool_buf.size());
             }
             tool_buf.clear();
         };
@@ -1450,6 +1479,7 @@ class OpenAIServer {
             }
             ++completion_tokens;
             if (tok_.is_stop_token(tid)) {
+                client_ok = flush_pending_utf8();
                 finish_tool_buf();
                 finish_reason = tool_calls.empty() ? "stop" : "tool_calls";
                 break;
@@ -1459,26 +1489,45 @@ class OpenAIServer {
                     set_mode(ParseMode::Thinking);
                 }
                 if (tid == tok_.thinking_id && tok_.thinking_id >= 0) {
+                    client_ok = flush_pending_utf8();
                     set_mode(ParseMode::Thinking);
                     continue;
                 } else if (tid == tok_.thinking_end_id && tok_.thinking_end_id >= 0) {
+                    client_ok = flush_pending_utf8();
+                    set_mode(ParseMode::Content);
+                    continue;
+                } else if (mode != ParseMode::Thinking && tid == tok_.invoke_tool_id && tok_.invoke_tool_id >= 0) {
+                    client_ok = flush_pending_utf8();
+                    bool had_buf = !tool_buf.empty();
+                    tool_buf.clear();
+                    set_mode(ParseMode::ToolJson);
+                    if (had_buf) publish_stream_state();
+                    continue;
+                } else if (mode == ParseMode::ToolJson && tid == tok_.tool_call_end_id && tok_.tool_call_end_id >= 0) {
+                    client_ok = flush_pending_utf8();
+                    finish_tool_buf();
                     set_mode(ParseMode::Content);
                     continue;
                 }
             }
             if (tok_.message_model_id >= 0 && tid == tok_.message_model_id) {
+                client_ok = flush_pending_utf8();
                 finish_tool_buf();
                 set_mode(ParseMode::Header);
             } else if (tok_.thinking_id >= 0 && tid == tok_.thinking_id) {
+                client_ok = flush_pending_utf8();
                 set_mode(ParseMode::Thinking);
             } else if (tok_.content_text_id >= 0 && tid == tok_.content_text_id) {
+                client_ok = flush_pending_utf8();
                 set_mode(ParseMode::Content);
             } else if (tok_.invoke_tool_id >= 0 && tid == tok_.invoke_tool_id) {
+                client_ok = flush_pending_utf8();
                 bool had_buf = !tool_buf.empty();
                 tool_buf.clear();
                 set_mode(ParseMode::ToolJson);
                 if (had_buf) publish_stream_state();
             } else if (tok_.end_message_id >= 0 && tid == tok_.end_message_id) {
+                client_ok = flush_pending_utf8();
                 if (mode == ParseMode::ToolJson) finish_tool_buf();
                 set_mode(ParseMode::None);
             } else {
@@ -1491,11 +1540,19 @@ class OpenAIServer {
                     }
                 }
                 if (mode == ParseMode::Thinking) {
-                    full_reasoning += piece;
-                    client_ok = emit_sse_delta("reasoning", piece);
+                    pending_reasoning_utf8 += piece;
+                    std::string ready = extract_complete_utf8_prefix(pending_reasoning_utf8);
+                    if (!ready.empty()) {
+                        full_reasoning += ready;
+                        client_ok = emit_sse_delta("reasoning", ready);
+                    }
                 } else if (mode == ParseMode::Content || mode == ParseMode::None) {
-                    full_content += piece;
-                    client_ok = emit_sse_delta("content", piece);
+                    pending_content_utf8 += piece;
+                    std::string ready = extract_complete_utf8_prefix(pending_content_utf8);
+                    if (!ready.empty()) {
+                        full_content += ready;
+                        client_ok = emit_sse_delta("content", ready);
+                    }
                 } else if (mode == ParseMode::ToolJson) {
                     tool_buf += piece;
                 }
@@ -1590,7 +1647,11 @@ class OpenAIServer {
             }
             finish_reason = "stop";
         } else {
+            flush_pending_utf8();
             finish_tool_buf();
+            if (finish_reason == "length" && !tool_calls.empty()) {
+                // Keep "length" if truncated by max_tokens, otherwise finish_reason was already set.
+            }
         }
         record_telemetry(false, loop_stopped ? "loop_stop" : finish_reason);
 

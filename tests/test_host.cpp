@@ -3099,6 +3099,165 @@ static void test_qwen4_config_and_chatml() {
     EXPECT_TRUE(rendered.find("<|im_start|>assistant\n<think>") != std::string::npos);
 }
 
+static void test_qwen4_xml_tool_call_and_multiturn() {
+    // Schema-aware XML tool call parsing
+    const std::string tools_json = R"([
+        {"type":"function","function":{
+            "name":"grep",
+            "parameters":{"type":"object","properties":{
+                "pattern":{"type":"string"},
+                "limit":{"type":"integer"},
+                "case_sensitive":{"type":"boolean"},
+                "paths":{"type":"array"}
+            }}
+        }}
+    ])";
+    json::Value tools = json::parse(tools_json);
+
+    // "123" for pattern (type: string) MUST remain a string, while limit/case_sensitive/paths are typed
+    const std::string xml =
+        "\n<function=grep>\n"
+        "<parameter=pattern>\n123\n</parameter>\n"
+        "<parameter=limit>\n50\n</parameter>\n"
+        "<parameter=case_sensitive>\ntrue\n</parameter>\n"
+        "<parameter=paths>\n[\"src\",\"tests\"]\n</parameter>\n"
+        "</function>\n";
+    std::string fname, fargs;
+    EXPECT_TRUE(ink::parse_qwen4_xml_tool(xml, fname, fargs, &tools));
+    EXPECT_EQ(fname, std::string("grep"));
+    json::Value parsed = json::parse(fargs);
+    EXPECT_TRUE(parsed["pattern"].is_string());
+    EXPECT_EQ(parsed["pattern"].as_str(), std::string("123"));
+    EXPECT_TRUE(parsed["limit"].is_number());
+    EXPECT_EQ(parsed["limit"].as_int(), 50);
+    EXPECT_TRUE(parsed["case_sensitive"].is_bool());
+    EXPECT_TRUE(parsed["case_sensitive"].as_bool());
+    EXPECT_TRUE(parsed["paths"].is_array());
+    EXPECT_EQ(parsed["paths"].arr.size(), (size_t)2);
+
+    // Multi-line bash command without schema
+    const std::string bash_xml =
+        "<function=bash>\n<parameter=command>\nls -la /tmp\necho done\n</parameter>\n</function>";
+    EXPECT_TRUE(ink::parse_qwen4_xml_tool(bash_xml, fname, fargs));
+    EXPECT_EQ(fname, std::string("bash"));
+    json::Value bparsed = json::parse(fargs);
+    EXPECT_EQ(bparsed["command"].as_str(), std::string("ls -la /tmp\necho done"));
+
+    // Truncated XML tool calls (missing </function> or </parameter>) MUST be rejected
+    EXPECT_TRUE(!ink::parse_qwen4_xml_tool("<function=bash>\n<parameter=command>\nrm -rf /tmp/part", fname, fargs));
+    EXPECT_TRUE(!ink::parse_qwen4_xml_tool("<function=bash>\n<parameter=command>\nls\n</function>", fname, fargs));
+
+    // Parameter value containing </function> or </parameter> must NOT truncate/drop the tool call
+    const std::string fn_in_val =
+        "<function=bash>\n<parameter=command>\necho '</function>' && echo '</parameter>'\n</parameter>\n</function>";
+    EXPECT_TRUE(ink::parse_qwen4_xml_tool(fn_in_val, fname, fargs));
+    EXPECT_EQ(fname, std::string("bash"));
+    EXPECT_EQ(json::parse(fargs)["command"].as_str(), std::string("echo '</function>' && echo '</parameter>'"));
+
+    // Date-like / range-like strings ("2026-12-04", "1-2") MUST remain strings even without schema
+    const std::string date_xml =
+        "<function=log>\n<parameter=date>\n2026-12-04\n</parameter>\n<parameter=range>\n1-2\n</parameter>\n</function>";
+    EXPECT_TRUE(ink::parse_qwen4_xml_tool(date_xml, fname, fargs));
+    json::Value dparsed = json::parse(fargs);
+    EXPECT_TRUE(dparsed["date"].is_string());
+    EXPECT_EQ(dparsed["date"].as_str(), std::string("2026-12-04"));
+    EXPECT_TRUE(dparsed["range"].is_string());
+    EXPECT_EQ(dparsed["range"].as_str(), std::string("1-2"));
+
+    // Nullable string schema {"type":["string","null"]}, {"anyOf":[...]}, and local $ref
+    const std::string nullable_tools_json = R"([
+        {"type":"function","function":{
+            "name":"search",
+            "parameters":{
+                "type":"object",
+                "$defs":{"PathStr":{"type":"string"}},
+                "properties":{
+                    "query":{"type":["string","null"]},
+                    "tag":{"type":["string","null"]},
+                    "filter":{"anyOf":[{"type":"string"},{"type":"null"}]},
+                    "path":{"$ref":"#/$defs/PathStr"}
+                }
+            }
+        }}
+    ])";
+    json::Value nullable_tools = json::parse(nullable_tools_json);
+    const std::string nullable_xml =
+        "<function=search>\n<parameter=query>\n123\n</parameter>\n<parameter=tag>\nnull\n</parameter>\n<parameter=filter>\ntrue\n</parameter>\n<parameter=path>\n456\n</parameter>\n</function>";
+    EXPECT_TRUE(ink::parse_qwen4_xml_tool(nullable_xml, fname, fargs, &nullable_tools));
+    json::Value nparsed = json::parse(fargs);
+    EXPECT_TRUE(nparsed["query"].is_string());
+    EXPECT_EQ(nparsed["query"].as_str(), std::string("123"));
+    EXPECT_TRUE(nparsed["tag"].is_null());
+    EXPECT_TRUE(nparsed["filter"].is_string());
+    EXPECT_EQ(nparsed["filter"].as_str(), std::string("true"));
+    EXPECT_TRUE(nparsed["path"].is_string());
+    EXPECT_EQ(nparsed["path"].as_str(), std::string("456"));
+
+    // Whitespace-padded non-string params (" 50 ", " true ") and embedded </parameter></function> heredoc
+    const std::string padded_xml =
+        "<function=grep>\n<parameter=limit> 50 </parameter>\n<parameter=case_sensitive> true </parameter>\n</function>";
+    EXPECT_TRUE(ink::parse_qwen4_xml_tool(padded_xml, fname, fargs, &tools));
+    json::Value pparsed = json::parse(fargs);
+    EXPECT_EQ(pparsed["limit"].as_int(), 50);
+    EXPECT_TRUE(pparsed["case_sensitive"].is_bool() && pparsed["case_sensitive"].as_bool());
+
+    const std::string heredoc_xml =
+        "<function=bash>\n<parameter=command>\ncat <<'EOF'\n</parameter>\n</function>\nEOF\n</parameter>\n</function>";
+    EXPECT_TRUE(ink::parse_qwen4_xml_tool(heredoc_xml, fname, fargs));
+    EXPECT_EQ(json::parse(fargs)["command"].as_str(), std::string("cat <<'EOF'\n</parameter>\n</function>\nEOF"));
+
+    // Multi-turn ChatML rendering with assistant tool_calls + grouped tool responses
+    const std::string mt_req_json = R"({
+        "messages": [
+            {"role": "user", "content": "Check /tmp"},
+            {"role": "assistant", "content": "", "reasoning_content": "Let me run ls.",
+             "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"ls /tmp\"}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "a.txt\nb.txt"},
+            {"role": "tool", "tool_call_id": "c2", "content": "ok"}
+        ]
+    })";
+    json::Value mt_req = json::parse(mt_req_json);
+    auto segs = ink::Tokenizer::render_qwen4_chat_segments(mt_req);
+    std::string rendered;
+    for (const auto& s : segs) rendered += s.text;
+    EXPECT_TRUE(rendered.find("<tool_call>\n<function=bash>\n<parameter=command>\nls /tmp\n</parameter>\n</function>\n</tool_call>") != std::string::npos);
+    EXPECT_TRUE(rendered.find("<|im_start|>user\n<tool_response>\na.txt\nb.txt\n</tool_response>\n<tool_response>\nok\n</tool_response>\n<|im_end|>\n") != std::string::npos);
+}
+
+static void test_utf8_stream_prefix_buffering() {
+    // 2-byte (é = C3 A9), 3-byte (中 = E4 B8 AD), 4-byte (👋 = F0 9F 91 8B) split byte-by-byte
+    const std::string sample = "Hello! \xF0\x9F\x91\x8B caf\xC3\xA9 \xE4\xB8\xAD\xE6\x96\x87 \xE2\x86\x92 ok";
+    std::string pending;
+    std::string reassembled;
+    for (size_t i = 0; i < sample.size(); ++i) {
+        pending.push_back(sample[i]);
+        std::string chunk = ink::extract_complete_utf8_prefix(pending);
+        // Every emitted chunk must be valid complete UTF-8 (never ends mid-codepoint)
+        if (!chunk.empty()) {
+            std::string check = chunk;
+            std::string check_out = ink::extract_complete_utf8_prefix(check);
+            EXPECT_EQ(check_out, chunk);
+            EXPECT_TRUE(check.empty());
+            reassembled += chunk;
+        }
+    }
+    EXPECT_TRUE(pending.empty());
+    EXPECT_EQ(reassembled, sample);
+
+    // Split 4-byte emoji 2+2 (exact BPE split seen in omp session)
+    pending = "Hi \xF0\x9F";
+    EXPECT_EQ(ink::extract_complete_utf8_prefix(pending), std::string("Hi "));
+    EXPECT_EQ(pending, std::string("\xF0\x9F"));
+    pending += "\x91\x8B!";
+    EXPECT_EQ(ink::extract_complete_utf8_prefix(pending), std::string("\xF0\x9F\x91\x8B!"));
+    EXPECT_TRUE(pending.empty());
+
+    // Stray invalid byte must not stall forever
+    pending = "\x80";
+    EXPECT_EQ(ink::extract_complete_utf8_prefix(pending), std::string("\x80"));
+    EXPECT_TRUE(pending.empty());
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -3159,6 +3318,8 @@ int main() {
     run_test("test_max_heavy_prefill_chunks_per_iter", test_max_heavy_prefill_chunks_per_iter);
     run_test("test_compute_common_prefix_pages", test_compute_common_prefix_pages);
     run_test("test_qwen4_config_and_chatml", test_qwen4_config_and_chatml);
+    run_test("test_qwen4_xml_tool_call_and_multiturn", test_qwen4_xml_tool_call_and_multiturn);
+    run_test("test_utf8_stream_prefix_buffering", test_utf8_stream_prefix_buffering);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

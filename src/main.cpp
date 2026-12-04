@@ -55,6 +55,7 @@ int main(int argc, char** argv) {
     float default_top_p = ink::kDefaultTopP;
     float default_min_p = ink::kDefaultMinP;
     float default_dry_multiplier = ink::kDefaultDryMultiplier;
+    bool dry_multiplier_explicit = false;
     float default_dry_base = ink::kDefaultDryBase;
     int default_dry_allowed_length = ink::kDefaultDryAllowedLength;
     int default_dry_penalty_last_n = ink::kDefaultDryPenaltyLastN;
@@ -97,7 +98,7 @@ int main(int argc, char** argv) {
         else if (a == "--default-temp" && i + 1 < argc) default_temp = std::stof(argv[++i]);
         else if (a == "--default-top-p" && i + 1 < argc) default_top_p = std::stof(argv[++i]);
         else if (a == "--default-min-p" && i + 1 < argc) default_min_p = std::stof(argv[++i]);
-        else if (a == "--dry-multiplier" && i + 1 < argc) default_dry_multiplier = std::stof(argv[++i]);
+        else if (a == "--dry-multiplier" && i + 1 < argc) { default_dry_multiplier = std::stof(argv[++i]); dry_multiplier_explicit = true; }
         else if (a == "--dry-base" && i + 1 < argc) default_dry_base = std::stof(argv[++i]);
         else if (a == "--dry-allowed-length" && i + 1 < argc) default_dry_allowed_length = std::stoi(argv[++i]);
         else if (a == "--dry-penalty-last-n" && i + 1 < argc) default_dry_penalty_last_n = std::stoi(argv[++i]);
@@ -155,6 +156,7 @@ int main(int argc, char** argv) {
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
         if (ink::Qwen4Config::is_qwen4_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "Qwen4-35B-A3B";
+            if (!dry_multiplier_explicit) default_dry_multiplier = 0.0f;
             ink::Tokenizer tok;
             std::string tok_path = model_dir + "/tokenizer.json";
             if (!std::filesystem::exists(tok_path) && std::filesystem::exists(model_dir + "/tokenizer-compat/tokenizer.json")) {
