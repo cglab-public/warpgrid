@@ -447,6 +447,8 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
     plan.final_chunk = std::max(1, in.requested_chunk);
     if (plan.gpu_low_mem && plan.final_chunk > 256) {
         plan.final_chunk = 256;
+    } else if (in.phys_ram_gib < 64.0 && plan.final_chunk > 1024) {
+        plan.final_chunk = 1024;
     }
 
     const double budget_gib = (in.vram_budget_gb > 0.0)

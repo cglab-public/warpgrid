@@ -36,6 +36,7 @@ inline int32_t vaddvq_s32(int32x4_t a) { return a.v[0] + a.v[1] + a.v[2] + a.v[3
 #include "../src/dashboard_html.hpp"
 #include "../src/cpu_moe.hpp"
 #include "../src/json.hpp"
+#include "../src/prefill_scout.hpp"
 #include "../src/prefix_cache.hpp"
 #include "../src/safetensors.hpp"
 #include "../src/sampling.hpp"
@@ -7467,6 +7468,155 @@ static void test_q8_blockwise_neon_sdot_matches_scalar() {
 
 // ---- Codex review of e594903: set_slot_block_table validation (empty, duplicate, oversize) ----
 
+static void test_prefill_scout_disabled_and_short_prompt_gate() {
+    std::vector<int32_t> toks(4096);
+    for (int i = 0; i < 4096; ++i) toks[i] = 100 + (i % 500);
+
+    // Default config is disabled (bit-for-bit untouched)
+    ink::PrefillScout scout_default;
+    EXPECT_TRUE(!scout_default.enabled());
+    auto r0 = scout_default.prune(toks);
+    EXPECT_TRUE(!r0.applied);
+    EXPECT_EQ(r0.original_tokens, 4096);
+    EXPECT_EQ(r0.kept_tokens, 4096);
+
+    // Enabled in "fast" mode, but prompt <= min_tokens (2048) -> untouched
+    ink::PrefillScoutConfig cfg;
+    cfg.mode = "fast";
+    cfg.keep_ratio = 0.40f;
+    cfg.min_tokens = 2048;
+    cfg.log_stats = false;
+    ink::PrefillScout scout_fast(cfg);
+    EXPECT_TRUE(scout_fast.enabled());
+
+    std::vector<int32_t> short_toks(2048, 42);
+    auto r1 = scout_fast.prune(short_toks);
+    EXPECT_TRUE(!r1.applied);
+    EXPECT_EQ(r1.kept_tokens, 2048);
+}
+
+static void test_prefill_scout_chunking_sinks_tail_order_and_needle() {
+    const int T = 4096;
+    std::vector<int32_t> toks(T);
+    // Distinct attention sinks [0..64)
+    for (int i = 0; i < 64; ++i) toks[i] = 90000 + i;
+    // Repetitive boilerplate middle [64 .. T-256)
+    for (int i = 64; i < T - 256; ++i) toks[i] = 10 + (i % 16);
+    // Inject a high-saliency needle chunk at [2048 .. 2080)
+    const int needle_start = 2048;
+    for (int i = 0; i < 32; ++i) toks[needle_start + i] = 77000 + i;
+    // Recent query window [T-256 .. T) referencing the needle tokens in the hot suffix
+    for (int i = T - 256; i < T; ++i) toks[i] = 80000 + (i - (T - 256));
+    for (int i = 0; i < 16; ++i) toks[T - 32 + i] = 77000 + i;
+
+    ink::PrefillScoutConfig cfg;
+    cfg.mode = "fast";
+    cfg.keep_ratio = 0.40f;
+    cfg.min_tokens = 2048;
+    cfg.chunk_size = 32;
+    cfg.sink_tokens = 64;
+    cfg.tail_tokens = 256;
+    cfg.log_stats = false;
+
+    ink::PrefillScout scout(cfg);
+    auto res = scout.prune(toks);
+    EXPECT_TRUE(res.applied);
+    EXPECT_EQ(res.original_tokens, T);
+    EXPECT_TRUE(res.kept_tokens >= 1600 && res.kept_tokens <= 1700);
+    EXPECT_TRUE(res.compression_ratio > 2.3);
+    EXPECT_EQ((int)res.pruned_tokens.size(), res.kept_tokens);
+    EXPECT_EQ((int)res.kept_positions.size(), res.kept_tokens);
+
+    // Verify attention sinks [0..64) preserved verbatim
+    for (int i = 0; i < 64; ++i) {
+        EXPECT_EQ(res.kept_positions[i], i);
+        EXPECT_EQ(res.pruned_tokens[i], toks[i]);
+    }
+    // Verify recent tail [T-256..T) preserved verbatim
+    for (int i = 0; i < 256; ++i) {
+        int out_idx = res.kept_tokens - 256 + i;
+        int orig_idx = T - 256 + i;
+        EXPECT_EQ(res.kept_positions[out_idx], orig_idx);
+        EXPECT_EQ(res.pruned_tokens[out_idx], toks[orig_idx]);
+    }
+    // Verify strictly ascending document order and exact token correspondence
+    bool found_needle = false;
+    for (int i = 0; i < res.kept_tokens; ++i) {
+        if (i > 0) EXPECT_TRUE(res.kept_positions[i] > res.kept_positions[i - 1]);
+        EXPECT_EQ(res.pruned_tokens[i], toks[res.kept_positions[i]]);
+        if (res.kept_positions[i] == needle_start) found_needle = true;
+    }
+    EXPECT_TRUE(found_needle);
+}
+
+static void test_prefill_scout_external_scorer_hook_and_probe() {
+    // Test missing path probe gracefully falls back
+    std::string desc;
+    EXPECT_TRUE(!ink::PrefillScout::probe_external_model("/nonexistent/scout/model_dir", desc));
+    EXPECT_TRUE(desc.find("fallback") != std::string::npos);
+
+    // Test custom pluggable external scorer hook
+    const int T = 3072;
+    std::vector<int32_t> toks(T);
+    for (int i = 0; i < T; ++i) toks[i] = i;
+
+    ink::PrefillScoutConfig cfg;
+    cfg.mode = "/tmp/custom-scout-hook";
+    cfg.keep_ratio = 0.25f;
+    cfg.min_tokens = 1024;
+    cfg.chunk_size = 32;
+    cfg.sink_tokens = 64;
+    cfg.tail_tokens = 256;
+    cfg.log_stats = false;
+
+    ink::PrefillScout scout(cfg);
+    // Custom scorer gives highest scores to chunks 5, 10, 20 (out of order)
+    scout.set_external_scorer([](const std::vector<int32_t>& t, int cs, int sink, int tail) {
+        int mid_len = (int)t.size() - sink - tail;
+        int nc = (mid_len + cs - 1) / cs;
+        std::vector<float> s(nc, 0.0f);
+        if (nc > 20) {
+            s[20] = 100.0f;
+            s[5]  = 90.0f;
+            s[10] = 80.0f;
+        }
+        return s;
+    });
+
+    auto res = scout.prune(toks);
+    EXPECT_TRUE(res.applied);
+    bool has5 = false, has10 = false, has20 = false;
+    for (int i = 0; i < res.kept_tokens; ++i) {
+        if (i > 0) EXPECT_TRUE(res.kept_positions[i] > res.kept_positions[i - 1]);
+        if (res.kept_positions[i] == 64 + 5 * 32) has5 = true;
+        if (res.kept_positions[i] == 64 + 10 * 32) has10 = true;
+        if (res.kept_positions[i] == 64 + 20 * 32) has20 = true;
+    }
+    EXPECT_TRUE(has5 && has10 && has20);
+}
+
+static void test_prefill_mode_cli_resolution() {
+    ink::PrefillModeSettings pm;
+    EXPECT_TRUE(ink::resolve_prefill_mode("exact", pm));
+    EXPECT_EQ(pm.prefill_topk, 0);
+    EXPECT_EQ(pm.prefill_exact_tail, 64);
+    EXPECT_TRUE(pm.scout.mode.empty());
+
+    EXPECT_TRUE(ink::resolve_prefill_mode("fast", pm));
+    EXPECT_EQ(pm.prefill_topk, 4);
+    EXPECT_EQ(pm.prefill_exact_tail, 64);
+    EXPECT_TRUE(pm.scout.mode.empty());
+
+    EXPECT_TRUE(ink::resolve_prefill_mode("turbo", pm));
+    EXPECT_EQ(pm.prefill_topk, 4);
+    EXPECT_EQ(pm.prefill_exact_tail, 64);
+    EXPECT_TRUE(pm.scout.mode == "fast");
+    EXPECT_TRUE(std::fabs(pm.scout.keep_ratio - 0.40f) < 1e-6f);
+    EXPECT_EQ(pm.scout.min_tokens, 2048);
+
+    EXPECT_TRUE(!ink::resolve_prefill_mode("invalid_mode", pm));
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -7574,6 +7724,10 @@ int main() {
     run_test("test_gguf_real_qwen35_header_if_present", test_gguf_real_qwen35_header_if_present);
     run_test("test_q8_isa_avx512_dispatch_fallback_safety", test_q8_isa_avx512_dispatch_fallback_safety);
     run_test("test_q8_blockwise_neon_sdot_matches_scalar", test_q8_blockwise_neon_sdot_matches_scalar);
+    run_test("test_prefill_scout_disabled_and_short_prompt_gate", test_prefill_scout_disabled_and_short_prompt_gate);
+    run_test("test_prefill_scout_chunking_sinks_tail_order_and_needle", test_prefill_scout_chunking_sinks_tail_order_and_needle);
+    run_test("test_prefill_scout_external_scorer_hook_and_probe", test_prefill_scout_external_scorer_hook_and_probe);
+    run_test("test_prefill_mode_cli_resolution", test_prefill_mode_cli_resolution);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

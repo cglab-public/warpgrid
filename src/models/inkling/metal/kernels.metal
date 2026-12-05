@@ -4135,6 +4135,87 @@ kernel void moe_router_topk_kernel(
     }
 }
 
+struct RouterPruneParams {
+    uint T;
+    uint D;
+    uint E;
+    uint K;
+    float route_scale;
+    uint prune_k;
+    uint prune_limit;
+};
+
+// Dynamic top-K prefill router for Inkling: for t < prune_limit, selects top-prune_k experts with
+// norm-preserving renormalization and marks pruned slots k >= prune_k as id=-1, weight=0.
+kernel void moe_router_topk_prune_kernel(
+    device const float* logits        [[buffer(0)]],
+    device const float* bias          [[buffer(1)]],
+    device int* topk_ids              [[buffer(2)]],
+    device float* topk_weights        [[buffer(3)]],
+    constant RouterPruneParams& p     [[buffer(4)]],
+    uint tgid                         [[threadgroup_position_in_grid]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    uint t = tgid;
+    if (t >= p.T) return;
+
+    float scores[4];
+    float sel[4];
+    for (uint j = 0; j < 4u; ++j) {
+        uint e = lane + j * 32u;
+        if (e < p.E) {
+            float sig = 1.0f / (1.0f + exp(-logits[long(t) * long(p.E) + long(e)]));
+            scores[j] = sig;
+            sel[j] = sig + bias[e];
+        } else {
+            scores[j] = 0.0f;
+            sel[j] = -1e30f;
+        }
+    }
+
+    const bool do_prune = (t < p.prune_limit && p.prune_k > 0u && p.prune_k < p.K);
+    const uint k_active = do_prune ? p.prune_k : p.K;
+
+    int ids[8];
+    float wts[8];
+    float wsum = 0.0f;
+    for (uint k = 0; k < k_active; ++k) {
+        float lv = sel[0];
+        uint le = lane;
+        for (uint j = 1u; j < 4u; ++j) {
+            if (sel[j] > lv) {
+                lv = sel[j];
+                le = lane + j * 32u;
+            }
+        }
+        float gv = simd_max(lv);
+        uint cand = (lv == gv) ? le : 0xFFFFFFFFu;
+        uint best_e = simd_min(cand);
+        float best_sig = 0.0f;
+        for (uint j = 0; j < 4u; ++j) {
+            if (lane + j * 32u == best_e) {
+                best_sig = scores[j];
+                sel[j] = -1e30f;
+            }
+        }
+        best_sig = simd_sum(best_sig);
+        ids[k] = int(best_e);
+        wts[k] = best_sig;
+        wsum += best_sig;
+    }
+    if (lane == 0u) {
+        float inv_sum = p.route_scale / (wsum + 1e-20f);
+        for (uint k = 0; k < k_active; ++k) {
+            topk_ids[long(t) * long(p.K) + long(k)] = ids[k];
+            topk_weights[long(t) * long(p.K) + long(k)] = wts[k] * inv_sum;
+        }
+        for (uint k = k_active; k < p.K; ++k) {
+            topk_ids[long(t) * long(p.K) + long(k)] = -1;
+            topk_weights[long(t) * long(p.K) + long(k)] = 0.0f;
+        }
+    }
+}
+
 struct MoeParams {
     uint T;
     uint D;
@@ -4161,6 +4242,7 @@ kernel void moe_nvfp4_w13_kernel(
     uint tk = tgid.y;
     uint t = tk / p.K;
     int expert = topk_ids[tk];
+    if (expert < 0) return;
     float gamma = topk_wts[tk];
 
     uint j = tgid.x * 4u + sg_id;
@@ -4243,6 +4325,7 @@ kernel void moe_nvfp4_w2_kernel(
     for (uint k = 0; k < p.K; ++k) {
         uint tk = t * p.K + k;
         int expert = topk_ids[tk];
+        if (expert < 0) continue;
         float gscale = w2_amax[expert] * inv_denom;
         long row_idx = long(expert) * long(p.D) + long(d);
         device const uint2* w2_2 = reinterpret_cast<device const uint2*>(w2_u8 + row_idx * half_I);
@@ -5877,6 +5960,26 @@ kernel void moe_reduce_k_vec4_kernel(
     reinterpret_cast<device bfloat4*>(out)[long(t) * long(d4_stride) + long(d4)] = bfloat4(sum);
 }
 
+kernel void moe_reduce_k_masked_kernel(
+    device const bfloat* w2_out [[buffer(0)]],
+    device const int* topk_ids  [[buffer(1)]],
+    device bfloat* out          [[buffer(2)]],
+    constant MoeParams& p       [[buffer(3)]],
+    uint2 gid                   [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint t = gid.y;
+    if (d >= p.D || t >= p.T) return;
+    float sum = 0.0f;
+    long base = long(t) * long(p.K);
+    for (uint k = 0u; k < p.K; ++k) {
+        if (topk_ids[base + long(k)] >= 0) {
+            sum += float(w2_out[(base + long(k)) * long(p.D) + long(d)]);
+        }
+    }
+    out[long(t) * long(p.D) + long(d)] = bfloat(sum);
+}
+
 kernel void moe_mxfp8_w13_grouped_kernel(
     device const bfloat* x         [[buffer(0)]],
     device const float* topk_wts   [[buffer(1)]],
@@ -6309,6 +6412,7 @@ kernel void moe_mxfp8_w13_kernel(
     uint tk = tgid.y;
     uint t = tk / p.K;
     int expert = topk_ids[tk];
+    if (expert < 0) return;
     float gamma = topk_wts[tk];
 
     uint j = tgid.x * 4u + sg_id;
@@ -6377,6 +6481,7 @@ kernel void moe_mxfp8_w2_kernel(
     for (uint k = 0; k < p.K; ++k) {
         uint tk = t * p.K + k;
         int expert = topk_ids[tk];
+        if (expert < 0) continue;
         long row_idx = long(expert) * long(p.D) + long(d);
         device const uchar* w2r = w2_e4m3 + row_idx * long(p.inter);
         device const uchar* s2r = w2_scale + row_idx * scale_I;
@@ -9448,6 +9553,7 @@ kernel void moe_q2_w13_kernel(
     uint tk = tgid.y;
     uint t = tk / p.K;
     int expert = topk_ids[tk];
+    if (expert < 0) return;
     float gamma = topk_wts[tk];
 
     uint j = tgid.x * 4u + sg_id;
@@ -9528,6 +9634,7 @@ kernel void moe_q2_w2_kernel(
     for (uint k = 0u; k < p.K; ++k) {
         uint tk = t * p.K + k;
         int expert = topk_ids[tk];
+        if (expert < 0) continue;
         long row_idx = long(expert) * long(p.D) + long(d);
         device const uint2* w2_2 = reinterpret_cast<device const uint2*>(w2_u8 + row_idx * q_I);
         device const half* s2r = w2_scale + row_idx * g_I;
@@ -9747,6 +9854,7 @@ kernel void moe_q3_w13_kernel(
     uint tk = tgid.y;
     uint t = tk / p.K;
     int expert = topk_ids[tk];
+    if (expert < 0) return;
     float gamma = topk_wts[tk];
 
     uint j = tgid.x * 4u + sg_id;
@@ -9844,6 +9952,7 @@ kernel void moe_q3_w2_kernel(
     for (uint k = 0u; k < p.K; ++k) {
         uint tk = t * p.K + k;
         int expert = topk_ids[tk];
+        if (expert < 0) continue;
         long row_idx = long(expert) * long(p.D) + long(d);
         device const uint2* w2_l = reinterpret_cast<device const uint2*>(w2_lo + row_idx * lo_I);
         device const uint* w2_h = reinterpret_cast<device const uint*>(w2_hi + row_idx * hi_I);

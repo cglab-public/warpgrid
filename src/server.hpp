@@ -7,6 +7,7 @@ namespace ink { class Inkling2Model; }
 #else
 #include "models/inkling/cuda/model.hpp"
 #endif
+#include "prefill_scout.hpp"
 #include "prefix_cache.hpp"
 #include "sampling.hpp"
 #include "telemetry.hpp"
@@ -36,6 +37,7 @@ template <typename ModelT = Inkling2Model>
 class OpenAIServer {
     ModelT& model_;
     Tokenizer& tok_;
+    PrefillScout prefill_scout_;
     std::string served_name_;
     int port_;
     std::string api_key_;
@@ -648,13 +650,20 @@ class OpenAIServer {
                     if (has_active_leader() && !is_leader) { ++idx; continue; }
                 }
 
+                int prefill_chunk = chunk;
+                if constexpr (requires(const ModelT& m) { m.prefill_mega_chunk_size(); }) {
+                    prefill_chunk = std::max(chunk, model_.prefill_mega_chunk_size());
+                }
                 int p = r->pos;
-                int n = std::min(chunk, plen - p);
+                int n = std::min(prefill_chunk, plen - p);
                 int next_cp = (r->cp_idx < r->cp_positions.size()) ? r->cp_positions[r->cp_idx] : 0;
                 if (next_cp > 0 && p < next_cp && p + n > next_cp) {
                     n = next_cp - p;
                 }
                 bool last = (p + n == plen);
+                if constexpr (requires(ModelT& m, int rem) { m.set_prefill_tail_remaining(rem); }) {
+                    model_.set_prefill_tail_remaining(plen - (p + n));
+                }
                 int32_t first_tok = 0;
                 if (last && r->temperature > 0.0f) {
                     model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
@@ -1296,6 +1305,12 @@ class OpenAIServer {
         img_counts.reserve(st->images.size());
         for (const auto& img : st->images) img_counts.push_back(img.num_tokens());
         st->prompt_ids = tok_.encode_chat(req, img_counts.empty() ? nullptr : &img_counts);
+        if (prefill_scout_.enabled() && st->images.empty()) {
+            auto scout_res = prefill_scout_.prune(st->prompt_ids);
+            if (scout_res.applied) {
+                st->prompt_ids = std::move(scout_res.pruned_tokens);
+            }
+        }
         if (!st->images.empty()) {
             int expected_img_toks = 0;
             for (int c : img_counts) expected_img_toks += c;
@@ -1841,6 +1856,10 @@ public:
         stop_worker_ = true;
         sched_cv_.notify_all();
         if (worker_.joinable()) worker_.join();
+    }
+
+    void set_prefill_scout(const PrefillScoutConfig& cfg) {
+        prefill_scout_.configure(cfg);
     }
 
     void run() {

@@ -37,6 +37,9 @@ public:
     bool hybrid_moe = false;
     bool no_hybrid_moe = false;
     double vram_budget_gb = 0.0;
+    int prefill_topk = 0;         // 0 = disabled (exact full top-K)
+    int prefill_exact_tail = 64;  // last N tokens of prompt keep full top-K
+    int prefill_tail_remaining = 0; // tokens remaining in prompt after current forward call
 
     struct DFlash2Stub {
         bool loaded = false;
@@ -75,6 +78,9 @@ public:
     bool nvme_ple_enabled() const;
     bool cold_moe_enabled() const;
     int  cold_moe_pool_slots() const;
+    bool cold_depth_first_enabled() const;
+    int  prefill_mega_chunk_size() const;
+    void set_prefill_tail_remaining(int rem) { prefill_tail_remaining = rem > 0 ? rem : 0; }
 
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}

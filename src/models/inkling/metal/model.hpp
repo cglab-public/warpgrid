@@ -53,6 +53,11 @@ public:
     SsdPrefixCacheStore ssd_cache;
     double kv_budget_gb = 0.0;
     bool profile_stages = false;
+    int prefill_topk = 0;         // 0 = disabled (exact full top-K)
+    int prefill_exact_tail = 64;  // last N tokens of prompt keep full top-K
+    int prefill_tail_remaining = 0;
+
+    void set_prefill_tail_remaining(int rem) { prefill_tail_remaining = rem > 0 ? rem : 0; }
 
     Inkling2Model();
     ~Inkling2Model();

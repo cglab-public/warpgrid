@@ -10,6 +10,7 @@
 #endif
 #include "generic_model.hpp"
 #include "model_family.hpp"
+#include "prefill_scout.hpp"
 #include "server.hpp"
 #include "tokenizer.hpp"
 #include <chrono>
@@ -199,6 +200,7 @@ int main(int argc, char** argv) {
     int tp_size = 1;
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
+    std::string prefill_mode = "exact";
     std::string bench_prompt = "What is 17 * 19? Reply with just the number.";
 
     for (int i = 1; i < argc; ++i) {
@@ -264,6 +266,7 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-moe-max-m" && i + 1 < argc) cpu_moe_max_m = std::stoi(argv[++i]);
         else if (a == "--ssd-cache" && i + 1 < argc) ssd_cache_dir = argv[++i];
         else if (a == "--ssd-cache-gb" && i + 1 < argc) ssd_cache_gb = std::stod(argv[++i]);
+        else if (a == "--prefill-mode" && i + 1 < argc) prefill_mode = argv[++i];
         else if (a == "--help" || a == "-h") {
             fprintf(stderr,
                     "Usage: %s --model <snapshot_dir> [options]\n"
@@ -278,6 +281,8 @@ int main(int argc, char** argv) {
                     "  --dry-multiplier <F>   Opt-in DRY repetition penalty (default: 0.0 = off; disabled at temp=0)\n"
                     "  --dry-allowed-length N Minimum repeated n-gram length before DRY triggers (default: 3; use 8 for prose)\n"
                     "  --tp-size <N> --tp-rank <R> --tp-master <host:port>  Tensor parallelism\n"
+                    "  --prefill-mode <M>     Prefill quality/speed preset: exact (default, 100%% lossless), fast (top-4 MoE prefill, exact tail+decode),\n"
+                    "                         or turbo (fast + Prefill Scout: lossy chunk pruning; best for long prose/RAG, not dense code)\n"
                     "  --bench [--bench-tokens N] [--bench-prefill N] [--profile]\n",
                     argv[0]);
             return 0;
@@ -296,6 +301,33 @@ int main(int argc, char** argv) {
             api_key = env_key;
         }
     }
+    ink::PrefillModeSettings pm;
+    if (!ink::resolve_prefill_mode(prefill_mode, pm)) {
+        fprintf(stderr, "Error: invalid --prefill-mode '%s' (expected: exact, fast, or turbo)\n", prefill_mode.c_str());
+        return 1;
+    }
+    // Fine-grained env-var-only overrides
+    if (const char* ev = std::getenv("WARPGRID_PREFILL_TOPK"); ev && ev[0] != '\0') {
+        pm.prefill_topk = std::atoi(ev);
+    }
+    if (const char* ev = std::getenv("WARPGRID_PREFILL_EXACT_TAIL"); ev && ev[0] != '\0') {
+        pm.prefill_exact_tail = std::atoi(ev);
+    }
+    if (const char* ev = std::getenv("WARPGRID_PREFILL_SCOUT"); ev && ev[0] != '\0') {
+        pm.scout.mode = ev;
+    }
+    if (const char* ev = std::getenv("WARPGRID_PREFILL_SCOUT_KEEP"); ev && ev[0] != '\0') {
+        pm.scout.keep_ratio = static_cast<float>(std::atof(ev));
+    }
+    if (const char* ev = std::getenv("WARPGRID_PREFILL_SCOUT_MIN_TOKENS"); ev && ev[0] != '\0') {
+        pm.scout.min_tokens = std::atoi(ev);
+    }
+    const int prefill_topk = pm.prefill_topk;
+    const int prefill_exact_tail = pm.prefill_exact_tail;
+    (void)prefill_topk;
+    (void)prefill_exact_tail;
+    const ink::PrefillScoutConfig scout_cfg = pm.scout;
+    ink::PrefillScout prefill_scout(scout_cfg);
 
     if (model_dir.empty()) {
         fprintf(stderr, "Usage: %s --model <snapshot_dir|model.gguf> [--port 8888] [--api-key <key>] [--max-seq-len 32768] [--bench]\n"
@@ -326,7 +358,13 @@ int main(int argc, char** argv) {
             qmodel.draft_nvfp4 = draft_nvfp4;
             int q4_chunk = max_chunk_explicit ? max_chunk : 4096;
 #elif defined(WARPGRID_METAL)
-            int q4_chunk = max_chunk_explicit ? max_chunk : 1024;
+            int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
+            qmodel.prefill_topk = std::max(0, prefill_topk);
+            qmodel.prefill_exact_tail = std::max(0, prefill_exact_tail);
+            qmodel.low_mem = low_mem;
+            qmodel.hybrid_moe = hybrid_moe;
+            qmodel.no_hybrid_moe = no_hybrid_moe;
+            qmodel.vram_budget_gb = vram_budget_gb;
 #else
             int q4_chunk = max_chunk;
 #endif
@@ -345,20 +383,41 @@ int main(int argc, char** argv) {
             if (bench_prefill > 0) {
                 std::vector<int32_t> ptoks(bench_prefill);
                 for (int i = 0; i < bench_prefill; ++i) ptoks[i] = 1000 + (i % 5000);
+                int orig_bench_prefill = bench_prefill;
+                if (prefill_scout.enabled()) {
+                    auto sr = prefill_scout.prune(ptoks);
+                    if (sr.applied) {
+                        ptoks = std::move(sr.pruned_tokens);
+                    }
+                }
+                int eff_prefill = (int)ptoks.size();
                 qmodel.reset_cache();
                 if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
                 auto t0 = std::chrono::steady_clock::now();
+                int step_chunk = qmodel.max_batch_tokens;
+#if defined(WARPGRID_METAL)
+                step_chunk = std::max(step_chunk, qmodel.prefill_mega_chunk_size());
+#endif
                 int pos = 0;
-                while (pos < bench_prefill) {
-                    int n = std::min(qmodel.max_batch_tokens, bench_prefill - pos);
+                while (pos < eff_prefill) {
+                    int n = std::min(step_chunk, eff_prefill - pos);
+#if defined(WARPGRID_METAL)
+                    qmodel.set_prefill_tail_remaining(eff_prefill - (pos + n));
+#endif
                     qmodel.forward_and_greedy(ptoks.data() + pos, n, pos);
                     pos += n;
                 }
                 auto t1 = std::chrono::steady_clock::now();
                 if (profile_mode) { qmodel.print_profile(); qmodel.profile_stages = false; }
                 double s = std::chrono::duration<double>(t1 - t0).count();
-                printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
-                       bench_prefill, qmodel.max_batch_tokens, s, bench_prefill / s);
+                if (eff_prefill != orig_bench_prefill) {
+                    printf("Prefill %d -> %d tokens (scout=%.2fx, chunk=%d): %.3f s -> %.1f eff tok/s (%.1f raw tok/s)\n",
+                           orig_bench_prefill, eff_prefill, (double)orig_bench_prefill / (double)eff_prefill,
+                           step_chunk, s, orig_bench_prefill / s, eff_prefill / s);
+                } else {
+                    printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
+                           bench_prefill, step_chunk, s, bench_prefill / s);
+                }
                 qmodel.shutdown_tp_workers();
                 return 0;
             }
@@ -465,6 +524,7 @@ int main(int argc, char** argv) {
                 default_min_p, default_dry_multiplier, default_dry_base,
                 default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
                 dashboard_cors_origin);
+            server.set_prefill_scout(scout_cfg);
             server.run();
             return 0;
         }
@@ -574,6 +634,10 @@ int main(int argc, char** argv) {
             throw std::runtime_error("--tp-size > 1 is only supported on the CUDA backend");
         }
 #endif
+#if defined(WARPGRID_METAL)
+        model.prefill_topk = std::max(0, prefill_topk);
+        model.prefill_exact_tail = std::max(0, prefill_exact_tail);
+#endif
         model.load(model_dir, max_seq, max_chunk, max_slots);
 
         if (tp_size > 1 && tp_rank > 0) {
@@ -611,20 +675,37 @@ int main(int argc, char** argv) {
         if (bench_prefill > 0) {
             std::vector<int32_t> ptoks(bench_prefill);
             for (int i = 0; i < bench_prefill; ++i) ptoks[i] = 1000 + (i % 5000);
+            int orig_bench_prefill = bench_prefill;
+            if (prefill_scout.enabled()) {
+                auto sr = prefill_scout.prune(ptoks);
+                if (sr.applied) {
+                    ptoks = std::move(sr.pruned_tokens);
+                }
+            }
+            int eff_prefill = (int)ptoks.size();
             model.reset_cache();
             if (profile_mode) { model.reset_profile(); model.profile_stages = true; }
             auto t0 = std::chrono::steady_clock::now();
             int pos = 0;
-            while (pos < bench_prefill) {
-                int n = std::min(model.max_batch_tokens, bench_prefill - pos);
+            while (pos < eff_prefill) {
+                int n = std::min(model.max_batch_tokens, eff_prefill - pos);
+#if defined(WARPGRID_METAL)
+                model.set_prefill_tail_remaining(eff_prefill - (pos + n));
+#endif
                 model.forward_and_greedy(ptoks.data() + pos, n, pos);
                 pos += n;
             }
             auto t1 = std::chrono::steady_clock::now();
             if (profile_mode) { model.print_profile(); model.profile_stages = false; }
             double s = std::chrono::duration<double>(t1 - t0).count();
-            printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
-                   bench_prefill, model.max_batch_tokens, s, bench_prefill / s);
+            if (eff_prefill != orig_bench_prefill) {
+                printf("Prefill %d -> %d tokens (scout=%.2fx, chunk=%d): %.3f s -> %.1f eff tok/s (%.1f raw tok/s)\n",
+                       orig_bench_prefill, eff_prefill, (double)orig_bench_prefill / (double)eff_prefill,
+                       model.max_batch_tokens, s, orig_bench_prefill / s, eff_prefill / s);
+            } else {
+                printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
+                       bench_prefill, model.max_batch_tokens, s, bench_prefill / s);
+            }
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             if (model.tier_mgr.active()) {
                 const auto& ts = model.tier_mgr.stats();
@@ -767,6 +848,7 @@ int main(int argc, char** argv) {
                                  default_min_p, default_dry_multiplier, default_dry_base,
                                  default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
                                  dashboard_cors_origin);
+        server.set_prefill_scout(scout_cfg);
         server.run();
         model.shutdown_tp_workers();
 #endif // !WARPGRID_NO_CUDA
