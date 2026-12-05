@@ -840,12 +840,17 @@ public:
     bool prompt_opens_thinking(const std::vector<int32_t>& ids) const {
         if (ids.empty() || thinking_id < 0) return false;
         if (ids.back() == thinking_id) return true;
+        if (chat_template == ChatTemplate::Qwen4) return false;
         if (ids.size() >= 2 && ids[ids.size() - 2] == thinking_id) {
             std::string tail = decode_token(ids.back(), false);
             return !tail.empty() && tail.find_first_not_of(" \t\r\n") == std::string::npos;
         }
         return false;
     }
+
+    // Parse a raw tool-call payload according to the active chat template (XML or JSON).
+    bool parse_tool_call(const std::string& raw, std::string& fname, std::string& fargs,
+                         const json::Value* req_tools = nullptr) const;
 
     int32_t find_special_or_vocab(const std::string& s, int32_t fallback) const {
         for (const auto& sp : special_tokens_) {
@@ -1841,6 +1846,22 @@ inline bool parse_qwen4_xml_tool(const std::string& raw, std::string& fname, std
     }
     if (!found_fn_close) return false;
     fargs = json::dump(args_obj);
+    return true;
+}
+
+inline bool Tokenizer::parse_tool_call(const std::string& raw, std::string& fname, std::string& fargs,
+                                       const json::Value* req_tools) const {
+    size_t first_non_ws = raw.find_first_not_of(" \t\r\n");
+    if (first_non_ws == std::string::npos) return false;
+    const bool is_qwen4_xml = (chat_template == ChatTemplate::Qwen4) && (raw[first_non_ws] == '<');
+    if (is_qwen4_xml) {
+        return parse_qwen4_xml_tool(raw, fname, fargs, req_tools);
+    }
+    auto obj = json::parse(raw);
+    fname = obj["name"].as_str();
+    if (obj.contains("args")) fargs = json::dump(obj["args"]);
+    else if (obj.contains("arguments")) fargs = obj["arguments"].is_string() ? obj["arguments"].as_str() : json::dump(obj["arguments"]);
+    else fargs = "{}";
     return true;
 }
 

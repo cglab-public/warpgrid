@@ -859,7 +859,7 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        ink::OpenAIServer server(model, tok, served_name, port, otlp_endpoint, api_key,
+        ink::OpenAIServer<ink::Inkling2Model> server(model, tok, served_name, port, otlp_endpoint, api_key,
                                  default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
                                  default_min_p, default_dry_multiplier, default_dry_base,
                                  default_dry_allowed_length, default_dry_penalty_last_n, dashboard,

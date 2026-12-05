@@ -2,11 +2,6 @@
 #include "auth.hpp"
 #include "dashboard_html.hpp"
 #include "json.hpp"
-#if defined(WARPGRID_NO_CUDA)
-namespace ink { class Inkling2Model; }
-#else
-#include "models/inkling/cuda/model.hpp"
-#endif
 #include "prefill_scout.hpp"
 #include "prefix_cache.hpp"
 #include "sampling.hpp"
@@ -33,7 +28,7 @@ namespace ink { class Inkling2Model; }
 
 namespace ink {
 
-template <typename ModelT = Inkling2Model>
+template <typename ModelT>
 class OpenAIServer {
     ModelT& model_;
     Tokenizer& tok_;
@@ -1444,19 +1439,8 @@ class OpenAIServer {
             if (tool_buf.empty()) return;
             try {
                 std::string fname, fargs;
-                size_t first_non_ws = tool_buf.find_first_not_of(" \t\r\n");
-                bool is_qwen4_xml = (tok_.chat_template == Tokenizer::ChatTemplate::Qwen4) &&
-                                    (first_non_ws != std::string::npos && tool_buf[first_non_ws] == '<');
-                if (is_qwen4_xml) {
-                    if (!parse_qwen4_xml_tool(tool_buf, fname, fargs, req_tools)) {
-                        throw std::runtime_error("invalid qwen4 xml tool_call");
-                    }
-                } else {
-                    auto obj = json::parse(tool_buf);
-                    fname = obj["name"].as_str();
-                    if (obj.contains("args")) fargs = json::dump(obj["args"]);
-                    else if (obj.contains("arguments")) fargs = obj["arguments"].is_string() ? obj["arguments"].as_str() : json::dump(obj["arguments"]);
-                    else fargs = "{}";
+                if (!tok_.parse_tool_call(tool_buf, fname, fargs, req_tools)) {
+                    throw std::runtime_error("invalid tool_call payload");
                 }
                 json::Value tc;
                 tc["id"] = json::Value{json::Value::String, false, 0,
@@ -1525,10 +1509,7 @@ class OpenAIServer {
                 break;
             }
             if (tok_.uses_think_tags()) {
-                const bool opens_think = (tok_.chat_template == Tokenizer::ChatTemplate::Qwen4)
-                    ? (!st->prompt_ids.empty() && st->prompt_ids.back() == tok_.thinking_id)
-                    : tok_.prompt_opens_thinking(st->prompt_ids);
-                if (completion_tokens == 1 && opens_think) {
+                if (completion_tokens == 1 && tok_.prompt_opens_thinking(st->prompt_ids)) {
                     set_mode(ParseMode::Thinking);
                 }
                 if (tid == tok_.thinking_id && tok_.thinking_id >= 0) {

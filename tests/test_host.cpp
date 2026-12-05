@@ -7617,6 +7617,32 @@ static void test_prefill_mode_cli_resolution() {
     EXPECT_TRUE(!ink::resolve_prefill_mode("invalid_mode", pm));
 }
 
+static void test_tokenizer_template_dispatch_decoupling() {
+    ink::Tokenizer qtok;
+    qtok.chat_template = ink::Tokenizer::ChatTemplate::Qwen4;
+    qtok.thinking_id = 42;
+    EXPECT_TRUE(qtok.prompt_opens_thinking({1, 2, 42}));
+    EXPECT_TRUE(!qtok.prompt_opens_thinking({1, 42, 99}));
+
+    std::string fname, fargs;
+    EXPECT_TRUE(qtok.parse_tool_call("<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>", fname, fargs));
+    EXPECT_EQ(fname, std::string("bash"));
+    auto parsed = json::parse(fargs);
+    EXPECT_EQ(parsed["command"].as_str(), std::string("ls"));
+
+    // JSON fallback still works under Qwen4 and non-Qwen4 templates.
+    EXPECT_TRUE(qtok.parse_tool_call("{\"name\":\"echo\",\"arguments\":{\"msg\":\"hi\"}}", fname, fargs));
+    EXPECT_EQ(fname, std::string("echo"));
+    EXPECT_EQ(json::parse(fargs)["msg"].as_str(), std::string("hi"));
+
+    ink::Tokenizer itok;
+    itok.chat_template = ink::Tokenizer::ChatTemplate::Inkling;
+    EXPECT_TRUE(itok.parse_tool_call("{\"name\":\"read\",\"args\":{\"path\":\"README.md\"}}", fname, fargs));
+    EXPECT_EQ(fname, std::string("read"));
+    EXPECT_EQ(json::parse(fargs)["path"].as_str(), std::string("README.md"));
+    EXPECT_TRUE(!itok.parse_tool_call("   \n\t  ", fname, fargs));
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -7728,6 +7754,7 @@ int main() {
     run_test("test_prefill_scout_chunking_sinks_tail_order_and_needle", test_prefill_scout_chunking_sinks_tail_order_and_needle);
     run_test("test_prefill_scout_external_scorer_hook_and_probe", test_prefill_scout_external_scorer_hook_and_probe);
     run_test("test_prefill_mode_cli_resolution", test_prefill_mode_cli_resolution);
+    run_test("test_tokenizer_template_dispatch_decoupling", test_tokenizer_template_dispatch_decoupling);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
