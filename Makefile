@@ -49,7 +49,7 @@ src/models/qwen4/metal/model.o: src/models/qwen4/metal/model.mm src/models/qwen4
 $(TARGET): src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o
 	$(CXX) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
+tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
 tests/test_metal_kernels: tests/test_metal_kernels.mm src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
@@ -103,7 +103,7 @@ src/models/qwen4/rocm/kernels.o: src/models/qwen4/rocm/kernels.hip src/models/qw
 $(TARGET): $(ROCM_OBJS)
 	$(HIPCC) $(HIPFLAGS) $(ROCM_OBJS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
+tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
 	g++ -O3 -std=c++20 -Isrc -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 
 tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o src/models/inkling/rocm/kernels.hpp src/models/qwen4/rocm/kernels.hpp src/sampling.hpp
@@ -139,7 +139,7 @@ all: $(TARGET)
 $(TARGET): $(SRCS) $(COMMON_HDRS) $(CUDA_HDRS)
 	$(NVCC) $(CXXFLAGS) $(GENCODE) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
+tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
 	g++ -O3 -std=c++20 -Isrc -pthread -Wall $(HOST_SIMD_FLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 
 tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu $(CUDA_HDRS) $(COMMON_HDRS)
@@ -195,7 +195,7 @@ NOCUDA_HDRS := src/auth.hpp src/dashboard_html.hpp src/json.hpp src/prefill_scou
 $(NOCUDA_TARGET): src/main.cpp $(NOCUDA_HDRS)
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) src/main.cpp -o $(NOCUDA_TARGET) $(NOCUDA_STRIP)
 
-test-nocuda: tests/test_host.cpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
+test-nocuda: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 	./tests/test_host
 
