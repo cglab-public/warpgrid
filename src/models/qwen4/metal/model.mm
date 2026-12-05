@@ -2431,12 +2431,12 @@ struct Qwen4Model::Impl {
         struct ColdStreamState {
             bool active = false;
             int n_bufs = 0;
+            int n_ring = 0;
             int E = 0;
             size_t cursor = 0;
             std::vector<int> layer_seq;
             dispatch_group_t grp[2] = {nil, nil};
             id<MTLCommandBuffer> gpu_cb[2] = {nil, nil};
-            int loaded_layer[2] = {-1, -1};
             std::mutex err_mu;
             std::exception_ptr io_err;
             ~ColdStreamState() {
@@ -2454,22 +2454,23 @@ struct Qwen4Model::Impl {
         if (!cold_stream.layer_seq.empty()) {
             cold_stream.active = true;
             cold_stream.E = (int)E;
-            cold_stream.n_bufs = (cold_pool_slots >= 2 * (int)E) ? 2 : 1;
+            cold_stream.n_ring = std::max(1, cold_pool_slots / (int)E);
+            cold_stream.n_bufs = (cold_stream.n_ring >= 2) ? 2 : 1;
             for (int b = 0; b < cold_stream.n_bufs; ++b) {
                 cold_stream.grp[b] = dispatch_group_create();
             }
-            cold_lru.invalidate_slot_range(0, cold_stream.n_bufs * cold_stream.E);
+            int touched_layers = std::min((int)cold_stream.layer_seq.size(), cold_stream.n_ring);
+            cold_lru.invalidate_slot_range(0, touched_layers * cold_stream.E);
         }
 
         auto schedule_cold_read = [&](size_t k) {
             if (!cold_stream.active || k >= cold_stream.layer_seq.size()) return;
             const int b = (int)(k % (size_t)cold_stream.n_bufs);
             const int layer_id = cold_stream.layer_seq[k];
-            const int slot_base = b * cold_stream.E;
+            const int slot_base = (int)(k % (size_t)cold_stream.n_ring) * cold_stream.E;
             const int E_cnt = cold_stream.E;
             id<MTLCommandBuffer> prev_cb = cold_stream.gpu_cb[b];
             cold_stream.gpu_cb[b] = nil;
-            cold_stream.loaded_layer[b] = layer_id;
             ColdStreamState* cs_ptr = &cold_stream;
             Impl* self_ptr = this;
             dispatch_group_enter(cs_ptr->grp[b]);
@@ -2852,7 +2853,7 @@ struct Qwen4Model::Impl {
             if (lw.moe_cold) {
                 stream_k = cold_stream.cursor++;
                 stream_buf = (int)(stream_k % (size_t)cold_stream.n_bufs);
-                slot_base = (size_t)stream_buf * (size_t)cold_stream.E;
+                slot_base = (stream_k % (size_t)cold_stream.n_ring) * (size_t)cold_stream.E;
                 auto tio0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 dispatch_group_wait(cold_stream.grp[stream_buf], DISPATCH_TIME_FOREVER);
                 if (prof) {
@@ -3066,12 +3067,18 @@ struct Qwen4Model::Impl {
                     }
                     cold_stream.gpu_cb[b] = nil;
                 }
-                if (cold_stream.loaded_layer[b] >= 0) {
-                    cold_lru.populate_contiguous(cold_stream.loaded_layer[b], b * cold_stream.E, cold_stream.E);
-                }
             }
             std::lock_guard<std::mutex> lk(cold_stream.err_mu);
             if (cold_stream.io_err) std::rethrow_exception(cold_stream.io_err);
+            // Populate LRU metadata for all last n_ring layers still resident in the pool
+            // (e.g. 27/40 layers = 6,912 experts hot immediately for decode at zero extra I/O!)
+            size_t n_cold = cold_stream.layer_seq.size();
+            size_t first_kept = (n_cold > (size_t)cold_stream.n_ring) ? (n_cold - (size_t)cold_stream.n_ring) : 0;
+            for (size_t k = first_kept; k < n_cold; ++k) {
+                int layer_id = cold_stream.layer_seq[k];
+                int s_base = (int)(k % (size_t)cold_stream.n_ring) * cold_stream.E;
+                cold_lru.populate_contiguous(layer_id, s_base, cold_stream.E);
+            }
         }
         if (prof) {
             prof_moe_shared_gpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_stage).count();
