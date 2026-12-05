@@ -28,6 +28,32 @@
 
 namespace ink {
 
+template <typename> struct member_fn_owner;
+template <typename C, typename R, typename... A>
+struct member_fn_owner<R (C::*)(A...)> { using type = C; };
+
+template <typename M>
+inline int try_draft_tokens_compat(M& model, int32_t anchor, int pos, int k, int32_t* out_drafts, int slot_id) {
+    if constexpr (requires { model.try_draft_tokens(anchor, pos, k, out_drafts, slot_id); }) {
+        // If a subclass (e.g. a test double inheriting GenericTransformerModel) shadows draft_tokens()
+        // without shadowing try_draft_tokens(), respect its draft_tokens() override.
+        if constexpr (requires { &M::draft_tokens; &M::try_draft_tokens; }) {
+            if constexpr (std::is_same_v<typename member_fn_owner<decltype(&M::draft_tokens)>::type,
+                                         typename member_fn_owner<decltype(&M::try_draft_tokens)>::type>) {
+                return model.try_draft_tokens(anchor, pos, k, out_drafts, slot_id);
+            } else {
+                model.draft_tokens(anchor, pos, k, out_drafts, slot_id);
+                return k;
+            }
+        } else {
+            return model.try_draft_tokens(anchor, pos, k, out_drafts, slot_id);
+        }
+    } else {
+        model.draft_tokens(anchor, pos, k, out_drafts, slot_id);
+        return k;
+    }
+}
+
 template <typename ModelT>
 class OpenAIServer {
     ModelT& model_;
@@ -835,7 +861,7 @@ class OpenAIServer {
                         verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size);
                     }
                 } else {
-                    model_.draft_tokens(r->last_tok, r->pos, cur_k, drafts, 0);
+                    verify_k = try_draft_tokens_compat(model_, r->last_tok, r->pos, cur_k, drafts, 0);
                 }
                 verify_in[0] = r->last_tok;
                 for (int j = 0; j < verify_k; ++j) verify_in[j + 1] = drafts[j];
@@ -862,7 +888,7 @@ class OpenAIServer {
                 r->spec_drafted.fetch_add(verify_k, std::memory_order_relaxed);
                 r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
                 if (is_df2) r->used_dflash2.store(true, std::memory_order_relaxed);
-                if (!is_df2) {
+                if (!is_df2 && verify_k > 0) {
                     if (acc == verify_k && r->dyn_k < model_.draft_k) r->dyn_k++;
                     else if (acc <= verify_k - 2 && r->dyn_k > 3) r->dyn_k--;
                 }
@@ -1006,6 +1032,7 @@ class OpenAIServer {
                             }
                         }
                     } else {
+                        int max_non_df2_k = 0;
                         for (int b = 0; b < B; ++b) {
                             auto& r = active[dec_indices[b]];
                             if (is_df2 && r->temperature > 0.0f) {
@@ -1015,8 +1042,16 @@ class OpenAIServer {
                                 model_.draft_tokens(r->last_tok, r->pos, draft_k_batch, drafts[b], r->slot_id,
                                                     nullptr, h_batch_q + (size_t)b * draft_k_batch);
                             } else {
-                                model_.draft_tokens(r->last_tok, r->pos, draft_k_batch, drafts[b], r->slot_id);
+                                int got = try_draft_tokens_compat(model_, r->last_tok, r->pos, draft_k_batch, drafts[b], r->slot_id);
+                                if (got < 0) got = 0;
+                                if (got > draft_k_batch) got = draft_k_batch;
+                                for (int j = got; j < draft_k_batch; ++j) drafts[b][j] = r->last_tok;
+                                if (got > max_non_df2_k) max_non_df2_k = got;
                             }
+                        }
+                        if (!is_df2) {
+                            batch_k = std::min(batch_k, max_non_df2_k);
+                            L = batch_k + 1;
                         }
                         if (is_df2) {
                             if (force_verify_k > 0) {

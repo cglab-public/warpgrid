@@ -46,13 +46,56 @@
 #else
 #define WG_GGUF_AVX512 0
 #endif
-// ARM64 NEON sdot (vdotq_s32: Apple M*, Snapdragon X / 8 Gen x, Cortex-A76+ e.g. Raspberry Pi 5, RK3588):
-// compile-time, enabled by -march=armv8.2-a+dotprod (or any -mcpu that implies it).
-#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+// ARM64 NEON sdot (vdotq_s32: Apple M*, Snapdragon X / 8 Gen x, Cortex-A76+ e.g. Raspberry Pi 5, RK3588)
+// and ARMv8.6 i8mm (vmmlaq_s32: 2x8x2 int8 matrix multiply-accumulate on Apple M2-M5, Snapdragon 8 Gen 2+/X,
+// Graviton 3/4, Neoverse N2/V2, Cortex-A710+/X2+). Runtime HWCAP / sysctl checks guard both so one binary
+// can dispatch automatically when compiled with multi-ISA support.
+#if defined(__aarch64__)
 #include <arm_neon.h>
+#if defined(__linux__)
+#include <sys/auxv.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+#if defined(__ARM_FEATURE_DOTPROD)
 #define WG_GGUF_NEON_DOT 1
 #else
 #define WG_GGUF_NEON_DOT 0
+#endif
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+#define WG_GGUF_NEON_I8MM 1
+#else
+#define WG_GGUF_NEON_I8MM 0
+#endif
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+#define WG_GGUF_NEON_FP16 1
+#else
+#define WG_GGUF_NEON_FP16 0
+#endif
+#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+#define WG_GGUF_NEON_BF16 1
+#else
+#define WG_GGUF_NEON_BF16 0
+#endif
+#if defined(__ARM_FEATURE_SVE2)
+#include <arm_sve.h>
+#define WG_GGUF_SVE2 1
+#else
+#define WG_GGUF_SVE2 0
+#endif
+#if defined(__ARM_FEATURE_SME2)
+#include <arm_sme.h>
+#define WG_GGUF_SME2 1
+#else
+#define WG_GGUF_SME2 0
+#endif
+#else
+#define WG_GGUF_NEON_DOT 0
+#define WG_GGUF_NEON_I8MM 0
+#define WG_GGUF_NEON_FP16 0
+#define WG_GGUF_NEON_BF16 0
+#define WG_GGUF_SVE2 0
+#define WG_GGUF_SME2 0
 #endif
 
 namespace ink {
@@ -613,13 +656,95 @@ inline float vec_dot_bf16(const uint8_t* p, const float* x, int64_t n) {
     return s;
 }
 
+inline bool gguf_neon_fp16_enabled();
+inline bool gguf_neon_bf16_enabled();
+
+#if WG_GGUF_NEON_FP16 || defined(WG_GGUF_NEON_EMULATE)
+// ARM64 native FP16 dot product (vld1q_u16 -> float16x8_t -> vcvt_f32_f16 -> vfmaq_f32).
+// Compilable on aarch64 (+fp16) and under WG_GGUF_NEON_EMULATE (host x86 unit tests).
+inline float vec_dot_f16_neon_fp16(const uint8_t* p, const float* x, int64_t n) {
+    int64_t i = 0;
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (; i + 8 <= n; i += 8) {
+        const float16x8_t w = vreinterpretq_f16_u16(vld1q_u16(reinterpret_cast<const uint16_t*>(p + 2 * i)));
+        acc0 = vfmaq_f32(acc0, vcvt_f32_f16(vget_low_f16(w)), vld1q_f32(x + i));
+        acc1 = vfmaq_f32(acc1, vcvt_f32_f16(vget_high_f16(w)), vld1q_f32(x + i + 4));
+    }
+    float s = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; i < n; ++i) s += rd_f16(p + 2 * i) * x[i];
+    return s;
+}
+
+// ARM64 native FP16xFP16 dot product using vfmaq_f16 (8 FP16 lanes/register), widened to FP32 every 32
+// elements via vcvt_f32_f16 to prevent FP16 accumulator overflow on long rows.
+inline float vec_dot_f16_f16_neon_fp16(const uint8_t* a, const uint8_t* b, int64_t n) {
+    int64_t i = 0;
+    float32x4_t sum0 = vdupq_n_f32(0.0f);
+    float32x4_t sum1 = vdupq_n_f32(0.0f);
+    for (; i + 8 <= n;) {
+        float16x8_t tile = vdupq_n_f16(0);
+        const int64_t end = std::min<int64_t>(n & ~7LL, i + 32);
+        for (; i < end; i += 8) {
+            const float16x8_t va = vreinterpretq_f16_u16(vld1q_u16(reinterpret_cast<const uint16_t*>(a + 2 * i)));
+            const float16x8_t vb = vreinterpretq_f16_u16(vld1q_u16(reinterpret_cast<const uint16_t*>(b + 2 * i)));
+            tile = vfmaq_f16(tile, va, vb);
+        }
+        sum0 = vaddq_f32(sum0, vcvt_f32_f16(vget_low_f16(tile)));
+        sum1 = vaddq_f32(sum1, vcvt_f32_f16(vget_high_f16(tile)));
+    }
+    float s = vaddvq_f32(vaddq_f32(sum0, sum1));
+    for (; i < n; ++i) s += rd_f16(a + 2 * i) * rd_f16(b + 2 * i);
+    return s;
+}
+#endif
+
+#if WG_GGUF_NEON_BF16 || defined(WG_GGUF_NEON_EMULATE)
+// ARM64 native BF16 dot product using vbfdotq_f32. Uses a 2-term BF16 split of fp32 x (x_hi + x_lo)
+// so arbitrary fp32 activations stay within ~1e-5 of fp64 while using native BFDOT instructions.
+inline float vec_dot_bf16_neon_bf16(const uint8_t* p, const float* x, int64_t n) {
+    int64_t i = 0;
+    float32x4_t acc_hi = vdupq_n_f32(0.0f);
+    float32x4_t acc_lo = vdupq_n_f32(0.0f);
+    for (; i + 8 <= n; i += 8) {
+        const bfloat16x8_t w = vreinterpretq_bf16_u16(vld1q_u16(reinterpret_cast<const uint16_t*>(p + 2 * i)));
+        const float32x4_t x0 = vld1q_f32(x + i);
+        const float32x4_t x1 = vld1q_f32(x + i + 4);
+        const bfloat16x4_t xh0 = vcvt_bf16_f32(x0);
+        const bfloat16x4_t xh1 = vcvt_bf16_f32(x1);
+        const bfloat16x8_t xhi = vcombine_bf16(xh0, xh1);
+#if WG_GGUF_NEON_BF16
+        const float32x4_t f0 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vreinterpret_u16_bf16(xh0)), 16));
+        const float32x4_t f1 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vreinterpret_u16_bf16(xh1)), 16));
+#else
+        const float32x4_t f0 = vcvt_f32_bf16(xh0);
+        const float32x4_t f1 = vcvt_f32_bf16(xh1);
+#endif
+        const bfloat16x8_t xlo = vcombine_bf16(vcvt_bf16_f32(vsubq_f32(x0, f0)), vcvt_bf16_f32(vsubq_f32(x1, f1)));
+        acc_hi = vbfdotq_f32(acc_hi, w, xhi);
+        acc_lo = vbfdotq_f32(acc_lo, w, xlo);
+    }
+    float s = vaddvq_f32(vaddq_f32(acc_hi, acc_lo));
+    for (; i < n; ++i) s += bf16_to_f32(rd_u16(p + 2 * i)) * x[i];
+    return s;
+}
+#endif
+
 // dot(row, x) for a row of `n` elements of type `t`.
 inline float vec_dot(uint32_t t, const void* row, const float* x, int64_t n) {
     const uint8_t* p = static_cast<const uint8_t*>(row);
     switch (t) {
         case GGML_F32: return dot_f32(reinterpret_cast<const float*>(p), x, n);
-        case GGML_F16: return vec_dot_f16(p, x, n);
-        case GGML_BF16: return vec_dot_bf16(p, x, n);
+        case GGML_F16:
+#if WG_GGUF_NEON_FP16
+            if (gguf_neon_fp16_enabled()) return vec_dot_f16_neon_fp16(p, x, n);
+#endif
+            return vec_dot_f16(p, x, n);
+        case GGML_BF16:
+#if WG_GGUF_NEON_BF16
+            if (gguf_neon_bf16_enabled()) return vec_dot_bf16_neon_bf16(p, x, n);
+#endif
+            return vec_dot_bf16(p, x, n);
         case GGML_Q8_0: return vec_dot_q8_0(p, x, n);
         case GGML_Q4_0: return vec_dot_q4_0(p, x, n);
         case GGML_Q4_1: return vec_dot_legacy_qm<0>(p, x, n);
@@ -1012,7 +1137,16 @@ inline float q8_dot_scalar(uint32_t type, const uint8_t* row, const Q8ActRow& x,
 
 // out[t] = dot(row, xs[t]) for t < NT.
 using Q8DotFn = void (*)(const uint8_t* row, const Q8ActRow* xs, int64_t K, float* out);
-enum class Q8Isa { Scalar = 0, Avx2 = 1, Vnni = 2, Avx512Vnni = 3, NeonDot = 4 };
+enum class Q8Isa {
+    Scalar = 0,
+    Avx2 = 1,
+    Vnni = 2,
+    Avx512Vnni = 3,
+    NeonDot = 4,
+    NeonI8mm = 5,
+    NeonSve2 = 6,
+    NeonSme2 = 7,
+};
 
 template <int kType, int NT>
 void q8_scalar_entry(const uint8_t* row, const Q8ActRow* xs, int64_t K, float* out) {
@@ -1403,6 +1537,62 @@ void q8_neon_entry(const uint8_t* row, const Q8ActRow* xs, int64_t K, float* out
 }
 #endif
 
+#if WG_GGUF_SVE2
+// ARMv9 SVE2 vector-length agnostic integer dot policy (svdot_s32): handles 128-bit, 256-bit (Graviton 3/4),
+// or wider SVE vectors with exact int32 block sums matching q8_dot_scalar bit-for-bit.
+struct Q8IntSve2 {
+    static inline int dot32_s8(const int8_t* w, const int8_t* y) {
+        svint32_t acc = svdup_s32(0);
+        const uint64_t vl = svcntb();
+        for (uint64_t off = 0; off < 32; off += vl) {
+            const svbool_t pg = svwhilelt_b8(off, (uint64_t)32);
+            acc = svdot_s32(acc, svld1_s8(pg, w + off), svld1_s8(pg, y + off));
+        }
+        return (int)svaddv_s32(svptrue_b32(), acc);
+    }
+    static inline int dot16_s8(const int8_t* w, const int8_t* y) {
+        const svbool_t pg = svwhilelt_b8((uint64_t)0, (uint64_t)16);
+        const svint32_t acc = svdot_s32(svdup_s32(0), svld1_s8(pg, w), svld1_s8(pg, y));
+        return (int)svaddv_s32(svptrue_b32(), acc);
+    }
+    template <int kType>
+    static inline int legacy(const uint8_t* p, const int8_t* y) {
+        if constexpr (kType == GGML_Q8_0) {
+            return dot32_s8(reinterpret_cast<const int8_t*>(p + 2), y);
+        } else {
+            int8_t w[32];
+            const uint8_t* qs = p + (kType == GGML_Q4_0 ? 2 : 4);
+            const int off = kType == GGML_Q4_0 ? 8 : 0;
+            for (int j = 0; j < 16; ++j) {
+                w[j] = (int8_t)((int)(qs[j] & 0xF) - off);
+                w[j + 16] = (int8_t)((int)(qs[j] >> 4) - off);
+            }
+            return dot32_s8(w, y);
+        }
+    }
+    static inline void q4k_pair(const uint8_t* q, const int8_t* y, int& i0, int& i1) {
+        int8_t w0[32], w1[32];
+        for (int l = 0; l < 32; ++l) { w0[l] = (int8_t)(q[l] & 0xF); w1[l] = (int8_t)(q[l] >> 4); }
+        i0 = dot32_s8(w0, y);
+        i1 = dot32_s8(w1, y + 32);
+    }
+    static inline void q6k_group(const uint8_t* ql, const uint8_t* qh, int g, const int8_t* y, int& sa, int& sbb) {
+        int8_t w[32];
+        const uint8_t* src = (g & 1) ? ql + 32 : ql;
+        for (int l = 0; l < 32; ++l) {
+            const int nib = (g < 2) ? (src[l] & 0xF) : (src[l] >> 4);
+            w[l] = (int8_t)((nib | (((qh[l] >> (2 * g)) & 3) << 4)) - 32);
+        }
+        sa = dot16_s8(w, y);
+        sbb = dot16_s8(w + 16, y + 16);
+    }
+};
+template <int kType, int NT>
+void q8_sve2_entry(const uint8_t* row, const Q8ActRow* xs, int64_t K, float* out) {
+    q8_dot_blockwise<Q8IntSve2, kType, NT>(row, xs, K, out);
+}
+#endif
+
 inline bool cpu_has_avx_vnni() {
 #if WG_GGUF_VNNI
 #if !defined(__clang__)
@@ -1428,16 +1618,123 @@ inline bool cpu_has_avx512_vnni() {
 #endif
 }
 
-// -1 = auto (best the build + CPU support); 0..4 request Scalar / AVX2 / AVX-VNNI / AVX-512 VNNI / NEON sdot,
-// resolved down to what this build and CPU can actually execute (q8_resolve_isa).
+inline bool cpu_has_neon_dot() {
+#if WG_GGUF_NEON_DOT
+#if defined(__linux__)
+    constexpr unsigned long kHwcapAsimddp = 1UL << 20;
+    return (::getauxval(AT_HWCAP) & kHwcapAsimddp) != 0;
+#elif defined(__APPLE__)
+    int v = 0;
+    size_t sz = sizeof(v);
+    return ::sysctlbyname("hw.optional.arm.FEAT_DotProd", &v, &sz, nullptr, 0) == 0 ? (v != 0) : true;
+#else
+    return true;
+#endif
+#else
+    return false;
+#endif
+}
+
+inline bool cpu_has_neon_i8mm() {
+#if WG_GGUF_NEON_I8MM
+#if defined(__linux__)
+    constexpr unsigned long kHwcap2I8mm = 1UL << 13;
+    return (::getauxval(AT_HWCAP2) & kHwcap2I8mm) != 0;
+#elif defined(__APPLE__)
+    int v = 0;
+    size_t sz = sizeof(v);
+    return ::sysctlbyname("hw.optional.arm.FEAT_I8MM", &v, &sz, nullptr, 0) == 0 && v != 0;
+#else
+    return true;
+#endif
+#else
+    return false;
+#endif
+}
+
+inline bool cpu_has_neon_fp16() {
+#if WG_GGUF_NEON_FP16
+#if defined(__linux__)
+    constexpr unsigned long kHwcapFphp = 1UL << 9;
+    constexpr unsigned long kHwcapAsimdhp = 1UL << 10;
+    const unsigned long hw = ::getauxval(AT_HWCAP);
+    return (hw & kHwcapFphp) != 0 && (hw & kHwcapAsimdhp) != 0;
+#elif defined(__APPLE__)
+    int v = 0;
+    size_t sz = sizeof(v);
+    return ::sysctlbyname("hw.optional.arm.FEAT_FP16", &v, &sz, nullptr, 0) == 0 && v != 0;
+#else
+    return true;
+#endif
+#else
+    return false;
+#endif
+}
+
+inline bool cpu_has_neon_bf16() {
+#if WG_GGUF_NEON_BF16
+#if defined(__linux__)
+    constexpr unsigned long kHwcap2Bf16 = 1UL << 14;
+    return (::getauxval(AT_HWCAP2) & kHwcap2Bf16) != 0;
+#elif defined(__APPLE__)
+    int v = 0;
+    size_t sz = sizeof(v);
+    return ::sysctlbyname("hw.optional.arm.FEAT_BF16", &v, &sz, nullptr, 0) == 0 && v != 0;
+#else
+    return true;
+#endif
+#else
+    return false;
+#endif
+}
+
+inline bool cpu_has_neon_sve2() {
+#if WG_GGUF_SVE2
+#if defined(__linux__)
+    constexpr unsigned long kHwcap2Sve2 = 1UL << 1;
+    return (::getauxval(AT_HWCAP2) & kHwcap2Sve2) != 0;
+#elif defined(__APPLE__)
+    return false;
+#else
+    return true;
+#endif
+#else
+    return false;
+#endif
+}
+
+inline bool cpu_has_neon_sme2() {
+#if WG_GGUF_SME2
+#if defined(__linux__)
+    constexpr uint64_t kHwcap2Sme = 1ULL << 23;
+    constexpr uint64_t kHwcap2Sme2 = 1ULL << 37;
+    const uint64_t hw2 = static_cast<uint64_t>(::getauxval(AT_HWCAP2));
+    return (hw2 & kHwcap2Sme) != 0 && (hw2 & kHwcap2Sme2) != 0;
+#elif defined(__APPLE__)
+    int sme = 0, sme2 = 0;
+    size_t sz1 = sizeof(sme), sz2 = sizeof(sme2);
+    return ::sysctlbyname("hw.optional.arm.FEAT_SME", &sme, &sz1, nullptr, 0) == 0 && sme != 0 &&
+           ::sysctlbyname("hw.optional.arm.FEAT_SME2", &sme2, &sz2, nullptr, 0) == 0 && sme2 != 0;
+#else
+    return true;
+#endif
+#else
+    return false;
+#endif
+}
+
+// -1 = auto (best the build + CPU support); 0..7 request Scalar / AVX2 / AVX-VNNI / AVX-512 VNNI /
+// NEON sdot / NEON i8mm / ARM-SVE2 / ARM-SME2, resolved down to what this build and CPU can actually execute.
 inline int& q8_isa_override() {
     static int v = -1;
     return v;
 }
 
-// Which kernel families this build + CPU can run (env WARPGRID_NO_AVXVNNI / WARPGRID_NO_AVX512 opt out).
+// Which kernel families this build + CPU can run (env WARPGRID_NO_* opt out).
 struct Q8IsaCaps {
-    bool avx2 = false, vnni = false, avx512 = false, neon_dot = false;
+    bool avx2 = false, vnni = false, avx512 = false;
+    bool neon_dot = false, neon_i8mm = false, neon_sve2 = false, neon_sme2 = false;
+    bool neon_fp16 = false, neon_bf16 = false;
 };
 inline Q8IsaCaps q8_isa_caps() {
     static const Q8IsaCaps caps = [] {
@@ -1445,24 +1742,54 @@ inline Q8IsaCaps q8_isa_caps() {
         c.avx2 = WG_GGUF_AVX2 != 0;
         c.vnni = c.avx2 && cpu_has_avx_vnni() && !std::getenv("WARPGRID_NO_AVXVNNI");
         c.avx512 = c.avx2 && cpu_has_avx512_vnni() && !std::getenv("WARPGRID_NO_AVX512");
-        c.neon_dot = WG_GGUF_NEON_DOT != 0;
+        c.neon_dot = cpu_has_neon_dot() && !std::getenv("WARPGRID_NO_NEON_DOT");
+        c.neon_i8mm = cpu_has_neon_i8mm() && !std::getenv("WARPGRID_NO_I8MM");
+        c.neon_sve2 = cpu_has_neon_sve2() && !std::getenv("WARPGRID_NO_SVE2");
+        c.neon_sme2 = cpu_has_neon_sme2() && !std::getenv("WARPGRID_NO_SME2");
+        c.neon_fp16 = cpu_has_neon_fp16() && !std::getenv("WARPGRID_NO_FP16");
+        c.neon_bf16 = cpu_has_neon_bf16() && !std::getenv("WARPGRID_NO_BF16");
         return c;
     }();
     return caps;
 }
 
+inline bool gguf_neon_fp16_enabled() {
+    return q8_isa_caps().neon_fp16;
+}
+inline bool gguf_neon_bf16_enabled() {
+    return q8_isa_caps().neon_bf16;
+}
+
 // Pure resolution rule (unit-tested with synthetic caps): auto picks AVX-512 VNNI > AVX-VNNI > AVX2 >
-// NEON sdot > Scalar; an explicit request walks down its own family until something runnable is found
-// (AVX-512 VNNI -> AVX-VNNI -> AVX2 -> Scalar; NEON sdot -> Scalar). Never returns an ISA absent from caps.
+// ARM-SME2 > ARM-SVE2 > NEON i8mm > NEON sdot > Scalar; an explicit request walks down its own family
+// until something runnable is found (AVX-512 VNNI -> AVX-VNNI -> AVX2 -> Scalar;
+// ARM-SME2 -> ARM-SVE2 -> NEON i8mm -> NEON sdot -> Scalar).
 inline Q8Isa q8_resolve_isa(int requested, const Q8IsaCaps& c) {
-    if (requested < 0 || requested > (int)Q8Isa::NeonDot) {
+    if (requested < 0 || requested > (int)Q8Isa::NeonSme2) {
         if (c.avx512) return Q8Isa::Avx512Vnni;
         if (c.vnni) return Q8Isa::Vnni;
         if (c.avx2) return Q8Isa::Avx2;
+        if (c.neon_sme2) return Q8Isa::NeonSme2;
+        if (c.neon_sve2) return Q8Isa::NeonSve2;
+        if (c.neon_i8mm) return Q8Isa::NeonI8mm;
         if (c.neon_dot) return Q8Isa::NeonDot;
         return Q8Isa::Scalar;
     }
     const Q8Isa r = (Q8Isa)requested;
+    if (r == Q8Isa::NeonSme2) {
+        if (c.neon_sme2) return Q8Isa::NeonSme2;
+        if (c.neon_sve2) return Q8Isa::NeonSve2;
+        if (c.neon_i8mm) return Q8Isa::NeonI8mm;
+        if (c.neon_dot) return Q8Isa::NeonDot;
+        return Q8Isa::Scalar;
+    }
+    if (r == Q8Isa::NeonSve2) {
+        if (c.neon_sve2) return Q8Isa::NeonSve2;
+        if (c.neon_i8mm) return Q8Isa::NeonI8mm;
+        if (c.neon_dot) return Q8Isa::NeonDot;
+        return Q8Isa::Scalar;
+    }
+    if (r == Q8Isa::NeonI8mm) return c.neon_i8mm ? Q8Isa::NeonI8mm : (c.neon_dot ? Q8Isa::NeonDot : Q8Isa::Scalar);
     if (r == Q8Isa::NeonDot) return c.neon_dot ? Q8Isa::NeonDot : Q8Isa::Scalar;
     if (r == Q8Isa::Avx512Vnni && c.avx512) return Q8Isa::Avx512Vnni;
     if ((r == Q8Isa::Avx512Vnni || r == Q8Isa::Vnni) && c.vnni) return Q8Isa::Vnni;
@@ -1479,9 +1806,30 @@ inline const char* q8_isa_name(Q8Isa isa) {
         case Q8Isa::Avx512Vnni: return "AVX-512 VNNI";
         case Q8Isa::Vnni: return "AVX-VNNI";
         case Q8Isa::Avx2: return "AVX2";
+        case Q8Isa::NeonSme2: return "ARM-SME2";
+        case Q8Isa::NeonSve2: return "ARM-SVE2";
+        case Q8Isa::NeonI8mm: return "ARM-NEON-I8MM";
         case Q8Isa::NeonDot: return "ARM-NEON-SDOT";
         default: return "Scalar";
     }
+}
+
+// Parse --cpu-isa value ("auto", "scalar", "avx2", "vnni", "avx512", "sdot", "i8mm", "sve2", "sme2").
+// Returns -1 for "auto", or (int)Q8Isa; throws std::invalid_argument on unknown names.
+inline int parse_cpu_isa(const std::string& name) {
+    std::string s = name;
+    for (auto& ch : s) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+    if (s == "auto") return -1;
+    if (s == "scalar") return (int)Q8Isa::Scalar;
+    if (s == "avx2") return (int)Q8Isa::Avx2;
+    if (s == "vnni" || s == "avx-vnni" || s == "avxvnni") return (int)Q8Isa::Vnni;
+    if (s == "avx512" || s == "avx512-vnni" || s == "avx512vnni") return (int)Q8Isa::Avx512Vnni;
+    if (s == "sdot" || s == "neon" || s == "neon-sdot") return (int)Q8Isa::NeonDot;
+    if (s == "i8mm" || s == "neon-i8mm") return (int)Q8Isa::NeonI8mm;
+    if (s == "sve2" || s == "arm-sve2") return (int)Q8Isa::NeonSve2;
+    if (s == "sme2" || s == "arm-sme2") return (int)Q8Isa::NeonSme2;
+    throw std::invalid_argument("unknown --cpu-isa '" + name +
+                                "' (supported: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2)");
 }
 
 // `isa` must already be runnable (q8_dot_fn resolves it); unavailable families fall through to scalar.
@@ -1517,9 +1865,21 @@ inline Q8DotFn q8_pick_nt(int nt, Q8Isa isa) {
         }
     }
 #endif
+#if WG_GGUF_SVE2
+    if constexpr (q8_blockwise_type<kType>()) {
+        if (isa == Q8Isa::NeonSve2 || isa == Q8Isa::NeonSme2) {
+            switch (nt) {
+                case 1: return &q8_sve2_entry<kType, 1>;
+                case 2: return &q8_sve2_entry<kType, 2>;
+                case 3: return &q8_sve2_entry<kType, 3>;
+                default: return &q8_sve2_entry<kType, 4>;
+            }
+        }
+    }
+#endif
 #if WG_GGUF_NEON_DOT
     if constexpr (q8_blockwise_type<kType>()) {
-        if (isa == Q8Isa::NeonDot) {
+        if (isa == Q8Isa::NeonDot || isa == Q8Isa::NeonI8mm || isa == Q8Isa::NeonSve2 || isa == Q8Isa::NeonSme2) {
             switch (nt) {
                 case 1: return &q8_neon_entry<kType, 1>;
                 case 2: return &q8_neon_entry<kType, 2>;
@@ -1578,6 +1938,13 @@ inline Q8DotFn q8_dot_fn(uint32_t type, int nt) { return q8_dot_fn(type, nt, q8_
 // ---------------------------------------------------------------------------
 using Q8GemmFn = void (*)(const uint8_t* const* rows, const Q8Panel& x, int64_t K, float* out);
 
+template <int kType>
+inline constexpr size_t q8_gemm_group_bytes() {
+    return kType == GGML_Q4_K ? kQ4_KBytes : kType == GGML_Q5_K ? kQ5_KBytes : kType == GGML_Q6_K ? kQ6_KBytes
+         : kType == GGML_Q4_0 ? kQ4_0Bytes : kType == GGML_Q4_1 ? kQ4_1Bytes : kType == GGML_Q5_0 ? kQ5_0Bytes
+         : kType == GGML_Q5_1 ? kQ5_1Bytes : kQ8_0Bytes;
+}
+
 #if WG_GGUF_AVX2
 struct Q8GemmAvx2 {
     static constexpr bool kSat16 = true; // vpmaddubsw saturates int16 pairs
@@ -1602,13 +1969,6 @@ struct Q8GemmAvx512 {
     }
 };
 #endif
-
-template <int kType>
-inline constexpr size_t q8_gemm_group_bytes() {
-    return kType == GGML_Q4_K ? kQ4_KBytes : kType == GGML_Q5_K ? kQ5_KBytes : kType == GGML_Q6_K ? kQ6_KBytes
-         : kType == GGML_Q4_0 ? kQ4_0Bytes : kType == GGML_Q4_1 ? kQ4_1Bytes : kType == GGML_Q5_0 ? kQ5_0Bytes
-         : kType == GGML_Q5_1 ? kQ5_1Bytes : kQ8_0Bytes;
-}
 
 // Decode one group of one weight row (a 256-element super-block for K-quants, one 32-element block for the
 // legacy formats) into unsigned bytes wb[32 * j + e] and per-block fp32 factors, with q8_dot_scalar's
@@ -1789,8 +2149,365 @@ inline Q8GemmFn q8_gemm_pick(Q8Isa isa) {
 }
 #endif // WG_GGUF_AVX2
 
-// Packed 4x8 GEMM for weight type `type`, or nullptr (no packed kernel for this type / ISA: Scalar and NEON
-// sdot keep the per-token q8_dot_fn path, which is already bit-identical to q8_dot_scalar there).
+// ---------------------------------------------------------------------------
+// ARM64 Packed 4x8 Prefill GEMM: NEON sdot (vdotq_s32) and ARMv8.6 i8mm (vmmlaq_s32, 2x8x2).
+// Unlike x86 vpdpbusd (unsigned x signed), ARM sdot/smmla are signed x signed -> int32, so EVERY
+// GGML integer quant format decodes directly to signed int8_t with ZERO zero-point subtraction:
+//   Q4_0 [-8..7], Q4_1 [0..15], Q5_0 [-16..15], Q5_1 [0..31], Q8_0 [-128..127],
+//   Q4_K [0..15], Q5_K [0..31], Q6_K [-32..31].
+// Bit-identical to q8_dot_scalar across all 8 formats and all 8 tokens.
+// Compiled on aarch64 or under WG_GGUF_NEON_EMULATE (host unit tests).
+// ---------------------------------------------------------------------------
+#if WG_GGUF_NEON_DOT || WG_GGUF_NEON_I8MM || WG_GGUF_SVE2 || WG_GGUF_SME2 || defined(WG_GGUF_NEON_EMULATE)
+template <int kType>
+inline void q8_gemm_decode_signed(const uint8_t* p, int8_t* wb, float* scl, float* mnc, int32_t* sc6) {
+    if constexpr (kType == GGML_Q4_K || kType == GGML_Q5_K) {
+        constexpr bool kQ5 = kType == GGML_Q5_K;
+        const float d = f16_scale(p), dmin = f16_scale(p + 2);
+        for (int j = 0; j < 8; ++j) {
+            uint8_t sc, m;
+            get_scale_min_k4(j, p + 4, sc, m);
+            scl[j] = d * (float)sc;
+            mnc[j] = dmin * (float)m;
+        }
+        const uint8_t* qh = kQ5 ? p + 16 : nullptr;
+        const uint8_t* ql = kQ5 ? p + 48 : p + 16;
+        for (int j = 0; j < 4; ++j) {
+            for (int l = 0; l < 32; ++l) {
+                uint8_t q0 = ql[32 * j + l] & 0x0Fu;
+                uint8_t q1 = ql[32 * j + l] >> 4;
+                if constexpr (kQ5) {
+                    if (qh[l] & (1u << (2 * j))) q0 |= 0x10u;
+                    if (qh[l] & (2u << (2 * j))) q1 |= 0x10u;
+                }
+                wb[64 * j + l] = (int8_t)q0;
+                wb[64 * j + 32 + l] = (int8_t)q1;
+            }
+        }
+    } else if constexpr (kType == GGML_Q6_K) {
+        const float d = f16_scale(p + 208);
+        for (int j = 0; j < 8; ++j) scl[j] = d;
+        for (int i = 0; i < 16; ++i) sc6[i] = (int8_t)p[192 + i];
+        const uint8_t* ql = p;
+        const uint8_t* qh = p + 128;
+        for (int half = 0; half < 2; ++half, ql += 64, qh += 32) {
+            int8_t* dst = wb + 128 * half;
+            for (int l = 0; l < 32; ++l) {
+                dst[l + 0]  = (int8_t)((int)((ql[l] & 0xFu) | ((qh[l] & 3u) << 4)) - 32);
+                dst[l + 32] = (int8_t)((int)((ql[l + 32] & 0xFu) | (((qh[l] >> 2) & 3u) << 4)) - 32);
+                dst[l + 64] = (int8_t)((int)((ql[l] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32);
+                dst[l + 96] = (int8_t)((int)((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32);
+            }
+        }
+    } else {
+        scl[0] = f16_scale(p);
+        if constexpr (kType == GGML_Q4_1 || kType == GGML_Q5_1) mnc[0] = f16_scale(p + 2);
+        if constexpr (kType == GGML_Q8_0) {
+            std::memcpy(wb, p + 2, 32);
+        } else if constexpr (kType == GGML_Q4_0 || kType == GGML_Q4_1) {
+            const uint8_t* qs = p + (kType == GGML_Q4_0 ? 2 : 4);
+            const int off = (kType == GGML_Q4_0) ? 8 : 0;
+            for (int l = 0; l < 16; ++l) {
+                wb[l]      = (int8_t)((int)(qs[l] & 0xFu) - off);
+                wb[l + 16] = (int8_t)((int)(qs[l] >> 4) - off);
+            }
+        } else {
+            const uint8_t* qhp = p + (kType == GGML_Q5_0 ? 2 : 4);
+            const uint8_t* qs = p + (kType == GGML_Q5_0 ? 6 : 8);
+            const int off = (kType == GGML_Q5_0) ? 16 : 0;
+            uint32_t qh = 0;
+            std::memcpy(&qh, qhp, 4);
+            for (int l = 0; l < 16; ++l) {
+                int a = (int)(qs[l] & 0xFu) | (int)(((qh >> l) & 1u) << 4);
+                int c = (int)(qs[l] >> 4)   | (int)(((qh >> (l + 16)) & 1u) << 4);
+                wb[l]      = (int8_t)(a - off);
+                wb[l + 16] = (int8_t)(c - off);
+            }
+        }
+    }
+    (void)scl;
+    (void)mnc;
+    (void)sc6;
+}
+#endif // WG_GGUF_NEON_DOT || WG_GGUF_NEON_I8MM || WG_GGUF_SVE2 || WG_GGUF_SME2 || WG_GGUF_NEON_EMULATE
+
+#if WG_GGUF_NEON_DOT || WG_GGUF_NEON_I8MM || defined(WG_GGUF_NEON_EMULATE)
+template <bool kUseI8mm, int kType>
+inline void q8_gemm_4x8_neon_kernel(const uint8_t* const* rows, const Q8Panel& x, int64_t K, float* out) {
+    constexpr bool kQK = kType == GGML_Q4_K || kType == GGML_Q5_K;
+    constexpr bool kQ6 = kType == GGML_Q6_K;
+    constexpr int G = (kQK || kQ6) ? 8 : 1;
+    constexpr size_t kGB = q8_gemm_group_bytes<kType>();
+    constexpr bool kMin = kQK || kType == GGML_Q4_1 || kType == GGML_Q5_1;
+    alignas(16) int8_t wb[4][G * 32];
+    float scl[4][G], mnc[4][G];
+    int32_t sc6[4][16];
+    float acc[4][8] = {};
+    float mins[4][8] = {};
+    const int64_t ngroups = K / (32 * G);
+    for (int64_t g = 0; g < ngroups; ++g) {
+        for (int r = 0; r < 4; ++r) {
+            q8_gemm_decode_signed<kType>(rows[r] + (size_t)g * kGB, wb[r], scl[r], mnc[r], sc6[r]);
+        }
+        for (int j = 0; j < G; ++j) {
+            const int64_t b = g * G + j;
+            const int8_t* aq = x.q + b * 256;
+            int32_t lo[4][8] = {};
+            int32_t hi[4][8] = {};
+#if WG_GGUF_NEON_I8MM || defined(WG_GGUF_NEON_EMULATE)
+            if constexpr (kUseI8mm) {
+                for (int rp = 0; rp < 2; ++rp) {
+                    const int r0 = 2 * rp, r1 = 2 * rp + 1;
+                    int32x4_t acc_lo[4], acc_hi[4];
+                    for (int tp = 0; tp < 4; ++tp) {
+                        acc_lo[tp] = vdupq_n_s32(0);
+                        acc_hi[tp] = vdupq_n_s32(0);
+                    }
+                    for (int k2 = 0; k2 < 4; ++k2) {
+                        alignas(16) int8_t wmat[16];
+                        std::memcpy(wmat,     &wb[r0][32 * j + 8 * k2], 8);
+                        std::memcpy(wmat + 8, &wb[r1][32 * j + 8 * k2], 8);
+                        const int8x16_t W = vld1q_s8(wmat);
+                        const int8_t* a0 = aq + 32 * (2 * k2);
+                        const int8_t* a1 = aq + 32 * (2 * k2 + 1);
+                        for (int tp = 0; tp < 4; ++tp) {
+                            const int t0 = 2 * tp, t1 = 2 * tp + 1;
+                            alignas(16) int8_t amat[16];
+                            std::memcpy(amat + 0,  a0 + 4 * t0, 4);
+                            std::memcpy(amat + 4,  a1 + 4 * t0, 4);
+                            std::memcpy(amat + 8,  a0 + 4 * t1, 4);
+                            std::memcpy(amat + 12, a1 + 4 * t1, 4);
+                            const int8x16_t A = vld1q_s8(amat);
+                            int32x4_t& dst = (kQ6 && k2 >= 2) ? acc_hi[tp] : acc_lo[tp];
+                            dst = vmmlaq_s32(dst, W, A);
+                        }
+                    }
+                    for (int tp = 0; tp < 4; ++tp) {
+                        int32_t tmp[4];
+                        vst1q_s32(tmp, acc_lo[tp]);
+                        lo[r0][2 * tp] = tmp[0]; lo[r0][2 * tp + 1] = tmp[1];
+                        lo[r1][2 * tp] = tmp[2]; lo[r1][2 * tp + 1] = tmp[3];
+                        if constexpr (kQ6) {
+                            vst1q_s32(tmp, acc_hi[tp]);
+                            hi[r0][2 * tp] = tmp[0]; hi[r0][2 * tp + 1] = tmp[1];
+                            hi[r1][2 * tp] = tmp[2]; hi[r1][2 * tp + 1] = tmp[3];
+                        }
+                    }
+                }
+            } else
+#endif
+            {
+                int32x4_t vlo0[4], vlo1[4], vhi0[4], vhi1[4];
+                for (int r = 0; r < 4; ++r) {
+                    vlo0[r] = vdupq_n_s32(0); vlo1[r] = vdupq_n_s32(0);
+                    vhi0[r] = vdupq_n_s32(0); vhi1[r] = vdupq_n_s32(0);
+                }
+                for (int k = 0; k < 8; ++k) {
+                    const int8x16_t a0 = vld1q_s8(aq + 32 * k);
+                    const int8x16_t a1 = vld1q_s8(aq + 32 * k + 16);
+                    for (int r = 0; r < 4; ++r) {
+                        int32_t w4 = 0;
+                        std::memcpy(&w4, &wb[r][32 * j + 4 * k], 4);
+                        const int8x16_t w = vreinterpretq_s8_s32(vdupq_n_s32(w4));
+                        if constexpr (kQ6) {
+                            if (k < 4) { vlo0[r] = vdotq_s32(vlo0[r], w, a0); vlo1[r] = vdotq_s32(vlo1[r], w, a1); }
+                            else       { vhi0[r] = vdotq_s32(vhi0[r], w, a0); vhi1[r] = vdotq_s32(vhi1[r], w, a1); }
+                        } else {
+                            vlo0[r] = vdotq_s32(vlo0[r], w, a0);
+                            vlo1[r] = vdotq_s32(vlo1[r], w, a1);
+                        }
+                    }
+                }
+                for (int r = 0; r < 4; ++r) {
+                    vst1q_s32(lo[r],     vlo0[r]);
+                    vst1q_s32(lo[r] + 4, vlo1[r]);
+                    if constexpr (kQ6) {
+                        vst1q_s32(hi[r],     vhi0[r]);
+                        vst1q_s32(hi[r] + 4, vhi1[r]);
+                    }
+                }
+            }
+            const float* dv = x.d + b * 8;
+            const float* sv = x.s + b * 8;
+            for (int r = 0; r < 4; ++r) {
+                for (int t = 0; t < 8; ++t) {
+                    int32_t is = lo[r][t];
+                    if constexpr (kQ6) {
+                        is = lo[r][t] * sc6[r][2 * j] + hi[r][t] * sc6[r][2 * j + 1];
+                    }
+                    acc[r][t] = q8_fmac(scl[r][j] * dv[t], (float)is, acc[r][t]);
+                    if constexpr (kMin) mins[r][t] = q8_fmac(mnc[r][j], sv[t], mins[r][t]);
+                }
+            }
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        for (int t = 0; t < 8; ++t) {
+            out[8 * r + t] = kQK ? (acc[r][t] - mins[r][t]) : kQ6 ? acc[r][t] : (acc[r][t] + mins[r][t]);
+        }
+    }
+}
+#endif // WG_GGUF_NEON_DOT || WG_GGUF_NEON_I8MM || WG_GGUF_NEON_EMULATE
+
+#if WG_GGUF_NEON_DOT
+template <int kType>
+void q8_gemm_neon_dot_entry(const uint8_t* const* rows, const Q8Panel& x, int64_t K, float* out) {
+    q8_gemm_4x8_neon_kernel<false, kType>(rows, x, K, out);
+}
+#endif
+#if WG_GGUF_NEON_I8MM
+template <int kType>
+void q8_gemm_neon_i8mm_entry(const uint8_t* const* rows, const Q8Panel& x, int64_t K, float* out) {
+    q8_gemm_4x8_neon_kernel<true, kType>(rows, x, K, out);
+}
+#endif
+#if WG_GGUF_SVE2
+template <int kType>
+void q8_gemm_4x8_sve2_kernel(const uint8_t* const* rows, const Q8Panel& x, int64_t K, float* out) {
+    constexpr bool kQK = kType == GGML_Q4_K || kType == GGML_Q5_K;
+    constexpr bool kQ6 = kType == GGML_Q6_K;
+    constexpr int G = (kQK || kQ6) ? 8 : 1;
+    constexpr size_t kGB = q8_gemm_group_bytes<kType>();
+    constexpr bool kMin = kQK || kType == GGML_Q4_1 || kType == GGML_Q5_1;
+    alignas(16) int8_t wb[4][G * 32];
+    float scl[4][G], mnc[4][G];
+    int32_t sc6[4][16];
+    float acc[4][8] = {};
+    float mins[4][8] = {};
+    const int64_t ngroups = K / (32 * G);
+    const svbool_t pg16 = svwhilelt_b8((uint64_t)0, (uint64_t)16);
+    const svbool_t pg32 = svwhilelt_b8((uint64_t)0, (uint64_t)32);
+    const svbool_t p4 = svwhilelt_b32((uint64_t)0, (uint64_t)4);
+    const svbool_t p8 = svwhilelt_b32((uint64_t)0, (uint64_t)8);
+    const bool wide256 = svcntb() >= 32;
+    for (int64_t g = 0; g < ngroups; ++g) {
+        for (int r = 0; r < 4; ++r) {
+            q8_gemm_decode_signed<kType>(rows[r] + (size_t)g * kGB, wb[r], scl[r], mnc[r], sc6[r]);
+        }
+        for (int j = 0; j < G; ++j) {
+            const int64_t b = g * G + j;
+            const int8_t* aq = x.q + b * 256;
+            int32_t lo[4][8] = {};
+            int32_t hi[4][8] = {};
+            if (wide256) {
+                svint32_t vlo0 = svdup_s32(0), vlo1 = svdup_s32(0), vlo2 = svdup_s32(0), vlo3 = svdup_s32(0);
+                svint32_t vhi0 = svdup_s32(0), vhi1 = svdup_s32(0), vhi2 = svdup_s32(0), vhi3 = svdup_s32(0);
+                for (int k = 0; k < 8; ++k) {
+                    const svint8_t av = svld1_s8(pg32, aq + 32 * k);
+                    int32_t w4_0 = 0, w4_1 = 0, w4_2 = 0, w4_3 = 0;
+                    std::memcpy(&w4_0, &wb[0][32 * j + 4 * k], 4);
+                    std::memcpy(&w4_1, &wb[1][32 * j + 4 * k], 4);
+                    std::memcpy(&w4_2, &wb[2][32 * j + 4 * k], 4);
+                    std::memcpy(&w4_3, &wb[3][32 * j + 4 * k], 4);
+                    const svint8_t wv0 = svreinterpret_s8_s32(svdup_s32(w4_0));
+                    const svint8_t wv1 = svreinterpret_s8_s32(svdup_s32(w4_1));
+                    const svint8_t wv2 = svreinterpret_s8_s32(svdup_s32(w4_2));
+                    const svint8_t wv3 = svreinterpret_s8_s32(svdup_s32(w4_3));
+                    if constexpr (kQ6) {
+                        if (k < 4) {
+                            vlo0 = svdot_s32(vlo0, wv0, av); vlo1 = svdot_s32(vlo1, wv1, av);
+                            vlo2 = svdot_s32(vlo2, wv2, av); vlo3 = svdot_s32(vlo3, wv3, av);
+                        } else {
+                            vhi0 = svdot_s32(vhi0, wv0, av); vhi1 = svdot_s32(vhi1, wv1, av);
+                            vhi2 = svdot_s32(vhi2, wv2, av); vhi3 = svdot_s32(vhi3, wv3, av);
+                        }
+                    } else {
+                        vlo0 = svdot_s32(vlo0, wv0, av); vlo1 = svdot_s32(vlo1, wv1, av);
+                        vlo2 = svdot_s32(vlo2, wv2, av); vlo3 = svdot_s32(vlo3, wv3, av);
+                    }
+                }
+                svst1_s32(p8, lo[0], vlo0); svst1_s32(p8, lo[1], vlo1);
+                svst1_s32(p8, lo[2], vlo2); svst1_s32(p8, lo[3], vlo3);
+                if constexpr (kQ6) {
+                    svst1_s32(p8, hi[0], vhi0); svst1_s32(p8, hi[1], vhi1);
+                    svst1_s32(p8, hi[2], vhi2); svst1_s32(p8, hi[3], vhi3);
+                }
+            } else {
+                for (int r = 0; r < 4; ++r) {
+                    svint32_t vlo0 = svdup_s32(0), vlo1 = svdup_s32(0);
+                    svint32_t vhi0 = svdup_s32(0), vhi1 = svdup_s32(0);
+                    for (int k = 0; k < 8; ++k) {
+                        const svint8_t a0 = svld1_s8(pg16, aq + 32 * k);
+                        const svint8_t a1 = svld1_s8(pg16, aq + 32 * k + 16);
+                        int32_t w4 = 0;
+                        std::memcpy(&w4, &wb[r][32 * j + 4 * k], 4);
+                        const svint8_t wv = svreinterpret_s8_s32(svdup_s32(w4));
+                        if constexpr (kQ6) {
+                            if (k < 4) { vlo0 = svdot_s32(vlo0, wv, a0); vlo1 = svdot_s32(vlo1, wv, a1); }
+                            else       { vhi0 = svdot_s32(vhi0, wv, a0); vhi1 = svdot_s32(vhi1, wv, a1); }
+                        } else {
+                            vlo0 = svdot_s32(vlo0, wv, a0);
+                            vlo1 = svdot_s32(vlo1, wv, a1);
+                        }
+                    }
+                    svst1_s32(p4, lo[r],     vlo0);
+                    svst1_s32(p4, lo[r] + 4, vlo1);
+                    if constexpr (kQ6) {
+                        svst1_s32(p4, hi[r],     vhi0);
+                        svst1_s32(p4, hi[r] + 4, vhi1);
+                    }
+                }
+            }
+            const float* dv = x.d + b * 8;
+            const float* sv = x.s + b * 8;
+            for (int r = 0; r < 4; ++r) {
+                for (int t = 0; t < 8; ++t) {
+                    int32_t is = lo[r][t];
+                    if constexpr (kQ6) is = lo[r][t] * sc6[r][2 * j] + hi[r][t] * sc6[r][2 * j + 1];
+                    acc[r][t] = q8_fmac(scl[r][j] * dv[t], (float)is, acc[r][t]);
+                    if constexpr (kMin) mins[r][t] = q8_fmac(mnc[r][j], sv[t], mins[r][t]);
+                }
+            }
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        for (int t = 0; t < 8; ++t) {
+            out[8 * r + t] = kQK ? (acc[r][t] - mins[r][t]) : kQ6 ? acc[r][t] : (acc[r][t] + mins[r][t]);
+        }
+    }
+}
+template <int kType>
+void q8_gemm_neon_sve2_entry(const uint8_t* const* rows, const Q8Panel& x, int64_t K, float* out) {
+    q8_gemm_4x8_sve2_kernel<kType>(rows, x, K, out);
+}
+#endif
+#if WG_GGUF_SME2
+template <int kType>
+void q8_gemm_neon_sme2_entry(const uint8_t* const* rows, const Q8Panel& x, int64_t K, float* out) {
+    // Runtime-guarded SME2 entry: dispatches to the highest compiled bit-exact tile kernel safely (no SIGILL).
+#if WG_GGUF_SVE2
+    q8_gemm_4x8_sve2_kernel<kType>(rows, x, K, out);
+#elif WG_GGUF_NEON_I8MM
+    q8_gemm_4x8_neon_kernel<true, kType>(rows, x, K, out);
+#elif WG_GGUF_NEON_DOT
+    q8_gemm_4x8_neon_kernel<false, kType>(rows, x, K, out);
+#else
+    (void)rows; (void)x; (void)K; (void)out;
+#endif
+}
+#endif
+#if WG_GGUF_NEON_DOT || WG_GGUF_NEON_I8MM || WG_GGUF_SVE2 || WG_GGUF_SME2
+template <int kType>
+inline Q8GemmFn q8_gemm_pick_neon(Q8Isa isa) {
+#if WG_GGUF_SME2
+    if (isa == Q8Isa::NeonSme2) return &q8_gemm_neon_sme2_entry<kType>;
+#endif
+#if WG_GGUF_SVE2
+    if (isa == Q8Isa::NeonSve2 || isa == Q8Isa::NeonSme2) return &q8_gemm_neon_sve2_entry<kType>;
+#endif
+#if WG_GGUF_NEON_I8MM
+    if (isa == Q8Isa::NeonI8mm || isa == Q8Isa::NeonSve2 || isa == Q8Isa::NeonSme2) return &q8_gemm_neon_i8mm_entry<kType>;
+#endif
+#if WG_GGUF_NEON_DOT
+    if (isa == Q8Isa::NeonDot || isa == Q8Isa::NeonI8mm || isa == Q8Isa::NeonSve2 || isa == Q8Isa::NeonSme2)
+        return &q8_gemm_neon_dot_entry<kType>;
+#endif
+    (void)isa;
+    return nullptr;
+}
+#endif
+
+// Packed 4x8 GEMM for weight type `type`, or nullptr (Scalar keeps per-token q8_dot_fn).
 inline Q8GemmFn q8_gemm_4x8_fn(uint32_t type, Q8Isa isa) {
     isa = q8_resolve_isa((int)isa, q8_isa_caps()); // never hand out a kernel this CPU cannot execute
 #if WG_GGUF_AVX2
@@ -1803,6 +2520,18 @@ inline Q8GemmFn q8_gemm_4x8_fn(uint32_t type, Q8Isa isa) {
         case GGML_Q4_K: return q8_gemm_pick<GGML_Q4_K>(isa);
         case GGML_Q5_K: return q8_gemm_pick<GGML_Q5_K>(isa);
         case GGML_Q6_K: return q8_gemm_pick<GGML_Q6_K>(isa);
+        default: return nullptr;
+    }
+#elif WG_GGUF_NEON_DOT || WG_GGUF_NEON_I8MM || WG_GGUF_SVE2 || WG_GGUF_SME2
+    switch (type) {
+        case GGML_Q4_0: return q8_gemm_pick_neon<GGML_Q4_0>(isa);
+        case GGML_Q4_1: return q8_gemm_pick_neon<GGML_Q4_1>(isa);
+        case GGML_Q5_0: return q8_gemm_pick_neon<GGML_Q5_0>(isa);
+        case GGML_Q5_1: return q8_gemm_pick_neon<GGML_Q5_1>(isa);
+        case GGML_Q8_0: return q8_gemm_pick_neon<GGML_Q8_0>(isa);
+        case GGML_Q4_K: return q8_gemm_pick_neon<GGML_Q4_K>(isa);
+        case GGML_Q5_K: return q8_gemm_pick_neon<GGML_Q5_K>(isa);
+        case GGML_Q6_K: return q8_gemm_pick_neon<GGML_Q6_K>(isa);
         default: return nullptr;
     }
 #else
@@ -2127,6 +2856,7 @@ public:
     uint32_t version() const { return version_; }
     uint32_t alignment() const { return alignment_; }
     size_t file_size() const { return size_; }
+    const uint8_t* raw_data() const { return base_; }
     size_t data_offset() const { return data_off_; }
 
     // ---- metadata ----
