@@ -2,7 +2,9 @@
 # Qwen4-35B-A3B (Q3_G32_SYM_FP8, 3.25 bpw) on 16 GB Apple Silicon Macs (M4 Mac mini / M3-M5 MacBooks).
 #
 # Recommended 16 GB recipe: cos=0.986 vs NVFP4, 5/5 XML tool-call gate PASS (zero dropped tool calls),
-# 7,113/10,240 experts (69.5%) held in wired Metal LRU pool (8.47 GiB), 2.90 s cold load, zero swap thrashing.
+# 131K context (2.64 GiB KV) with 5,218/10,240 experts (6.21 GiB) hot in wired Metal LRU pool, ~1.2 s cold load,
+# 85.1 tok/s Depth-First lossless prefill (8.6x faster than --no-hybrid swap), and 14-17+ tok/s warm decode.
+# Set MAX_SEQ_LEN=16384 for 7,113/10,240 experts (8.47 GiB, 69.5% resident) if you don't need 131K context.
 #
 # Build:
 #   make -j
@@ -20,7 +22,7 @@ WARPGRID_BIN="${WARPGRID_BIN:-./warpgrid}"
 MODEL_DIR="${MODEL_DIR:-./Qwen4-35B-A3B-Q3}"
 PORT="${PORT:-8888}"
 MAX_SLOTS="${MAX_SLOTS:-1}"
-MAX_SEQ_LEN="${MAX_SEQ_LEN:-16384}"
+MAX_SEQ_LEN="${MAX_SEQ_LEN:-131072}"
 
 exec "${WARPGRID_BIN}" \
     --model "${MODEL_DIR}" \

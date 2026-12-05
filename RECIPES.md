@@ -27,6 +27,7 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
 | **Lossless Default** | *(none)* | Exact checkpoint weights (NVFP4/MXFP8 MoE + BF16 dense/head/KV), **DRY OFF (`--dry-multiplier 0.0`)** | Default for coding agents, tool calling, evaluations, and deterministic `temp=0` runs |
 | **Opt-in Draft NVFP4** *(CUDA Qwen4)* | `--draft-nvfp4` (`MODE=draft-nvfp4`) | Quantizes only the DFlash2 drafter + draft LM head to NVFP4; **target model stays 100% lossless** | Faster speculative decode on CUDA with exact target distribution parity |
 | **Opt-in Fast FP8** *(Lossy)* | `--fast-fp8` (`MODE=fast-fp8`) | Quantizes dense/HC/shared/LM-head + drafter to NVFP4 and enables FP8 KV cache | Maximum throughput when minor quantization drift is acceptable |
+| **Opt-in Prefill Mode** *(Metal)* | `--prefill-mode exact\|fast\|turbo` | `exact` (default, lossless); `fast` (near-lossless top-4 MoE on non-tail prompt tokens); `turbo` (`fast` + lossy Prefill Scout chunk pruning) | `fast` for ~1.2–1.4× faster long prefill; `turbo` for long prose/RAG only (**not dense code**) |
 | **Opt-in Prose DRY** | `--dry-multiplier 0.8 --dry-allowed-length 8` | Suppresses long repetitive prose loops (`dry_allowed_length=8` avoids short identifier collisions) | Long-form creative writing only — **do not enable for coding/CLI workloads** |
 
 > **Safe DRY Guarantee:** DRY is disabled by default (`0.0`) for **all models** (`Qwen4-35B-A3B` and `Inkling-2-Mini`). Even if a server is started with `--dry-multiplier <val>`, greedy requests (`temperature: 0.0`) automatically bypass server-default DRY unless the caller explicitly passes `dry_multiplier` in the request JSON.
@@ -146,16 +147,24 @@ On 16 GB Macs, raising the Metal wired-memory limit before launching avoids unne
 sudo sysctl -w iogpu.wired_limit_mb=14336
 ```
 
-### Option A (Recommended): `Qwen4-35B-A3B-Q3` (`Q3_G32_SYM_FP8`, 3.25 bpw)
+### Option A (Recommended): `Qwen4-35B-A3B-Q3` (`Q3_G32_SYM_FP8`, 3.25 bpw, 131K Context)
 
-Best balance of quality and footprint for 16 GB Apple Silicon Macs: `cos = 0.9850–0.9865` vs NVFP4, **5/5 PASS** on math, coding, and strict XML `<tool_call>` gates (zero dropped tool calls), **7,113 / 10,240 experts (`69.5%`)** held inside the `8.47 GiB` wired LRU pool, **`2.90 s`** cold load, and **`~13.6–14 tok/s`** decode with zero swap thrashing:
+Best balance of quality, context length, and speed for 16 GB Apple Silicon Macs: `cos = 0.9850–0.9865` vs NVFP4, **5/5 PASS** on math, coding, and strict XML `<tool_call>` gates (zero dropped tool calls), **131K context (`2.64 GiB` KV)** alongside **5,218 / 10,240 experts (`6.21 GiB`)** hot in the wired Metal LRU pool (or `7,113` experts / `69.5%` at `MAX_SEQ_LEN=16384`), **`~1.2 s`** cold load, **`85.1 tok/s`** Depth-First lossless prefill, and **`14–17+ tok/s`** warm decode with zero swap thrashing:
+
+| Mode on M4 Mac mini 16 GB | Context | Load | 1K Prefill | Decode |
+|---|---:|---:|---:|---:|
+| **`Qwen4-Q3` Cold-MoE Offloading (default)** | **`131,072`** | **`1.2 s`** | **`85.1 tok/s`** | **`10.1` cold → `14–17+` warm** |
+| **`Qwen4-Q3` Cold-MoE Offloading (`16K`)** | `16,384` | **`1.9 s`** | **`84.4 tok/s`** | **`10.1` cold → `14–17+` warm** |
+| `Qwen4-Q3` Full GPU Resident (`--no-hybrid`, swap) | `2,048` | `38.9 s` | `9.9 tok/s` | `31.9 tok/s` *(unusable swap stalls)* |
+| **`Inkling-2-Mini-Q3` Cold-MoE (`--hybrid --kv-int4`)** | **`131,072`** | fast | **`46.3 tok/s`** | **`18.6 tok/s`** |
+| `Inkling-2-Mini-Q3` Full GPU Resident (`--no-hybrid`) | `16,384` | slower | `28.4 tok/s` | `23.2 tok/s` |
 
 ```bash
 # Download pre-quantized checkpoint OR quantize locally from NVFP4:
 hf download cglab-org/Qwen4-35B-A3B-Q3-warpgrid --local-dir ./Qwen4-35B-A3B-Q3
 # OR: uv run --with numpy python3 scripts/qwen4/quantize_q3.py --src ./Qwen4-35B-A3B-NVFP4 --dst ./Qwen4-35B-A3B-Q3
 
-# Serve at 16K context (zero swap thrashing)
+# Serve at 131K context (zero swap thrashing; pass MAX_SEQ_LEN=16384 for 7,113 hot experts)
 ./recipes/qwen4/macmini-16gb-q3.sh
 ```
 
@@ -198,7 +207,7 @@ Fits 131,072 context in `1.56 GiB` KV with persistent NVMe prefix rehydration (`
 
 ## Coding Agent Client Configuration (`omp` & `pi.dev`)
 
-> **Important `contextWindow` / `maxTokens` Rule:** Always set `contextWindow` to match your server's `--max-seq-len` (e.g., `131072` on DGX Spark / M5 Max / RTX PRO 6000 / MI350X, or `16384` on 16 GB Mac mini Qwen4) and set `maxTokens` to a sane per-turn generation cap (e.g., `8192` or `16384`, strictly smaller than `contextWindow`). If a client has a mismatched tiny `contextWindow` (such as `4096` or `8192`) while sending a 10K prompt, it may clamp `max_tokens` down to `1` and silently truncate every reply!
+> **Important `contextWindow` / `maxTokens` / `compaction` Rule:** Always set `contextWindow` to match your server's `--max-seq-len` (e.g., `131072` across all platforms including 16 GB Mac mini Q3 single-slot, or `16384` if you cap `MAX_SEQ_LEN=16384`) and set `maxTokens` strictly smaller than `contextWindow` (e.g., `8192` or `16384`). In `pi.dev`, if using a `<= 32K` `contextWindow`, also add a `compaction.modelOverrides` entry in `~/.pi/agent/settings.json` (e.g. `reserveTokens: 5120`, `keepRecentTokens: 4096`) because `pi.dev`'s default `keepRecentTokens: 20000` disables auto-compaction on `16K` models.
 
 ### `omp` (`~/.omp/agent/models.yml`)
 
