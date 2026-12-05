@@ -6165,7 +6165,7 @@ static int free_tcp_port() {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in a{};
     a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
     a.sin_port = 0;
     socklen_t len = sizeof(a);
     int port = -1;
