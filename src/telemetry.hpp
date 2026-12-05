@@ -7,7 +7,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
 #include <cpuid.h>
 #endif
 #include <algorithm>
@@ -178,7 +178,7 @@ struct ThroughputSample {
 
 // Best host SIMD ISA available at runtime (startup only).
 inline std::string detect_cpu_isa() {
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
     __builtin_cpu_init();
     unsigned a = 0, b = 0, c = 0, d = 0;
     const bool avx512_vnni = __get_cpuid_count(7, 0, &a, &b, &c, &d) && (c & (1u << 11));
