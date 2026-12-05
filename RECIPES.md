@@ -99,6 +99,10 @@ TP_RANK=1 TP_MASTER=192.168.100.59:29500 ./recipes/inkling/dgx-spark-tp2.sh
 TP_RANK=0 TP_MASTER=192.168.100.59:29500 ./recipes/inkling/dgx-spark-tp2.sh
 ```
 
+**Measured `Qwen4-35B-A3B` (`--fast-fp8`, DFlash2 `k=7`) on DGX Spark (`sm_121a`):**
+- **1× DGX Spark (`TP=1`):** **`6,243 tok/s`** (`chunk=4096`) / **`6,300.1 tok/s`** (`chunk=8192`) 15.3K cold prefill; **`96.91 tok/s`** Rust decode (`mean_a=3.13`), **`123.82 tok/s`** JSON decode (`mean_a=4.41`).
+- **2× DGX Spark (`TP=2`):** **`7,781.5 tok/s`** ~30K–35K cold prefill; **`155.0–166.6 tok/s`** Rust decode (`step_ms=17.93 ms/step`), **`226.7–267.3 tok/s`** JSON decode.
+
 ---
 
 ## 2. CUDA — NVIDIA RTX PRO 6000 Blackwell (`sm_120a`, AWS `g7e.4xlarge`)
