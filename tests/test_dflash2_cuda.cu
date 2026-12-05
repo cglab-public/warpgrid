@@ -5989,6 +5989,324 @@ static void test_moe_tier_manager_3tier_parity() {
     cudaStreamDestroy(stream);
 }
 
+static void test_moe_tier_manager_depth_first_mega_parity() {
+    // End-to-end parity & transfer-reduction test for 3-Tier Depth-First Mega-Batch Prefill:
+    // - 4 layers, E=8, D=256, inter=128, K=2, loop core L1..L2 x 2 passes (6 visits total)
+    // - micro = 16, mega_T = 64 (= 4 * micro), verifying M > max_T_ slicing in launch_gpu_expert_blob
+    // - Compares Breadth-First (4 x 16) vs Depth-First (1 x 64) across hidden states, SConv states,
+    //   and AttnRes block stack, plus verifies ~4x fewer cold PCIe/NVMe transfers and warm LRU pools.
+    const int num_layers = 4, E = 8, D = 256, inter = 128, K = 2;
+    const int micro = 16, mega_T = 64;
+    const float gate_cap = 4.0f, up_cap = 25.0f, eps = 1e-6f;
+    const std::vector<std::pair<int, int>> visits = {
+        {0, 0}, {1, 0}, {2, 0}, {1, 1}, {2, 1}, {3, 0}
+    };
+    const int num_visits = (int)visits.size();
+
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> xdist(-0.4f, 0.4f);
+    std::uniform_real_distribution<float> sdist(0.005f, 0.015f);
+    std::uniform_real_distribution<float> mdist(-0.045f, -0.025f); // zero-mean Q3: min + 3.5*scale ~= 0
+
+    std::string st_path = "/tmp/warpgrid_tier_df_test_" + std::to_string((int)getpid()) + ".safetensors";
+    struct TensorBlob { std::string name, dtype; std::vector<int64_t> shape; std::vector<uint8_t> data; };
+    std::vector<TensorBlob> blobs;
+
+    auto make_rand_u8 = [&](size_t n) {
+        std::vector<uint8_t> v(n);
+        for (auto& b : v) b = (uint8_t)(rng() & 0xFF);
+        return v;
+    };
+    auto make_rand_f16 = [&](size_t n, std::uniform_real_distribution<float>& dist) {
+        std::vector<__half> h(n);
+        for (auto& x : h) x = __float2half(dist(rng));
+        std::vector<uint8_t> v(n * sizeof(__half));
+        std::memcpy(v.data(), h.data(), v.size());
+        return v;
+    };
+
+    for (int l = 0; l < num_layers; ++l) {
+        std::string p = "model.llm.layers." + std::to_string(l) + ".mlp.experts.";
+        blobs.push_back({p + "w13_q3_lo", "U8", {E, 2 * inter, D / 4}, make_rand_u8((size_t)E * (2 * inter) * (D / 4))});
+        blobs.push_back({p + "w13_q3_hi", "U8", {E, 2 * inter, D / 8}, make_rand_u8((size_t)E * (2 * inter) * (D / 8))});
+        blobs.push_back({p + "w13_q3_scale", "F16", {E, 2 * inter, D / 64}, make_rand_f16((size_t)E * (2 * inter) * (D / 64), sdist)});
+        blobs.push_back({p + "w13_q3_min", "F16", {E, 2 * inter, D / 64}, make_rand_f16((size_t)E * (2 * inter) * (D / 64), mdist)});
+        blobs.push_back({p + "w2_q3_lo", "U8", {E, D, inter / 4}, make_rand_u8((size_t)E * D * (inter / 4))});
+        blobs.push_back({p + "w2_q3_hi", "U8", {E, D, inter / 8}, make_rand_u8((size_t)E * D * (inter / 8))});
+        blobs.push_back({p + "w2_q3_scale", "F16", {E, D, inter / 64}, make_rand_f16((size_t)E * D * (inter / 64), sdist)});
+        blobs.push_back({p + "w2_q3_min", "F16", {E, D, inter / 64}, make_rand_f16((size_t)E * D * (inter / 64), mdist)});
+    }
+    {
+        std::string hdr = "{";
+        size_t off = 0;
+        for (size_t i = 0; i < blobs.size(); ++i) {
+            if (i > 0) hdr += ",";
+            hdr += "\"" + blobs[i].name + "\":{\"dtype\":\"" + blobs[i].dtype + "\",\"shape\":[";
+            for (size_t j = 0; j < blobs[i].shape.size(); ++j) {
+                if (j > 0) hdr += ",";
+                hdr += std::to_string(blobs[i].shape[j]);
+            }
+            hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + blobs[i].data.size()) + "]}";
+            off += blobs[i].data.size();
+        }
+        hdr += "}";
+        std::ofstream f(st_path, std::ios::binary);
+        uint64_t hlen = hdr.size();
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hdr.data(), (std::streamsize)hdr.size());
+        for (const auto& b : blobs) f.write(reinterpret_cast<const char*>(b.data.data()), (std::streamsize)b.data.size());
+    }
+
+    SafetensorsFile st;
+    st.open(st_path);
+    ::unlink(st_path.c_str());
+
+    cudaStream_t stream = nullptr;
+    cublasHandle_t cublas = nullptr;
+    CHECK_CUDA_TEST(cudaStreamCreate(&stream));
+    cublasCreate(&cublas);
+    cublasSetStream(cublas, stream);
+
+    // Prepare inputs, routing (all 8 experts active in every 16-token chunk, with expert 0 getting > micro tokens
+    // across the 64-token mega-batch to exercise M > max_T_ slicing!), AttnRes queries, norms, and SConv weights.
+    std::vector<__nv_bfloat16> h_x0((size_t)mega_T * D);
+    for (auto& v : h_x0) v = __float2bfloat16(xdist(rng));
+
+    std::vector<std::vector<int32_t>> h_ids(num_visits, std::vector<int32_t>((size_t)mega_T * K));
+    std::vector<std::vector<float>> h_wts(num_visits, std::vector<float>((size_t)mega_T * K));
+    for (int v = 0; v < num_visits; ++v) {
+        for (int t = 0; t < mega_T; ++t) {
+            // Ensure every 16-token micro-chunk hits all 8 experts AND expert 0 gets >= 24 tokens (> micro=16)
+            int e0 = (t % 2 == 0) ? 0 : ((t + v) % E);
+            int e1 = (t + 1 + v) % E;
+            if (e1 == e0) e1 = (e0 + 1) % E;
+            h_ids[v][t * K + 0] = e0;
+            h_ids[v][t * K + 1] = e1;
+            h_wts[v][t * K + 0] = 0.6f;
+            h_wts[v][t * K + 1] = 0.4f;
+        }
+    }
+
+    std::vector<__nv_bfloat16> h_sconv_w((size_t)num_layers * D * 4);
+    for (auto& v : h_sconv_w) v = __float2bfloat16(xdist(rng) * 0.5f);
+    std::vector<__nv_bfloat16> h_norm_w((size_t)num_layers * D);
+    for (auto& v : h_norm_w) v = __float2bfloat16(1.0f + 0.1f * xdist(rng));
+    std::vector<float> h_queries((size_t)num_layers * D);
+    for (auto& v : h_queries) v = xdist(rng) / std::sqrt((float)D);
+
+    // Constrain VRAM to 4/32 slots deterministically and bound RAM LRU to ~11/32 slots
+    // (< 32 experts -> forces Tier-3 NVMe paging when breadth-first thrashes across chunks).
+    const double ram_cap_gb = 0.00046; // ~10-11 slots
+
+    auto init_tm = [&](ink::MoeTierManager& tm) {
+        tm.set_max_vram_slots(4);
+        tm.register_layers(&st, num_layers, E, D, inter, K, micro, gate_cap, up_cap, 1, 3, 2);
+        tm.finalize_allocations(0.0, ram_cap_gb, 4, 0, stream);
+        EXPECT_TRUE(tm.active());
+        EXPECT_TRUE(tm.num_vram_slots() == 4);
+        EXPECT_TRUE(tm.bounded_ram_mode());
+        EXPECT_TRUE(tm.num_ram_slots() > 0 && tm.num_ram_slots() < num_layers * E);
+    };
+
+    // Shared GPU weights + scratch (sized for micro=16 for d_ex/egu/ea/ed, just like Inkling2Model!)
+    __nv_bfloat16 *d_sconv_w = nullptr, *d_norm_w = nullptr;
+    float* d_queries = nullptr;
+    __nv_bfloat16 *d_w13 = nullptr, *d_w2 = nullptr, *d_ex = nullptr, *d_egu = nullptr, *d_ea = nullptr, *d_ed = nullptr;
+    float* d_act = nullptr;
+    CHECK_CUDA_TEST(cudaMalloc(&d_sconv_w, h_sconv_w.size() * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_norm_w, h_norm_w.size() * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_queries, h_queries.size() * sizeof(float)));
+    CHECK_CUDA_TEST(cudaMemcpy(d_sconv_w, h_sconv_w.data(), h_sconv_w.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_norm_w, h_norm_w.data(), h_norm_w.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_queries, h_queries.data(), h_queries.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMalloc(&d_w13, (size_t)(2 * inter) * D * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_w2, (size_t)D * inter * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_ex, (size_t)micro * D * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_egu, (size_t)(micro + 16) * 2 * inter * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_ea, (size_t)micro * inter * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_ed, (size_t)(micro + 16) * D * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_act, (size_t)micro * K * inter * sizeof(float)));
+
+    std::vector<int32_t*> d_ids_v(num_visits, nullptr);
+    std::vector<float*> d_wts_v(num_visits, nullptr);
+    for (int v = 0; v < num_visits; ++v) {
+        CHECK_CUDA_TEST(cudaMalloc(&d_ids_v[v], (size_t)mega_T * K * sizeof(int32_t)));
+        CHECK_CUDA_TEST(cudaMalloc(&d_wts_v[v], (size_t)mega_T * K * sizeof(float)));
+        CHECK_CUDA_TEST(cudaMemcpy(d_ids_v[v], h_ids[v].data(), (size_t)mega_T * K * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(d_wts_v[v], h_wts[v].data(), (size_t)mega_T * K * sizeof(float), cudaMemcpyHostToDevice));
+    }
+
+    // --- 1. Breadth-First baseline: 4 micro-chunks of 16 through all 6 visits ---
+    ink::MoeTierManager tm_bf;
+    init_tm(tm_bf);
+    tm_bf.reset_stats();
+
+    std::vector<__nv_bfloat16> bf_final((size_t)mega_T * D);
+    std::vector<__nv_bfloat16> bf_sconv_states((size_t)num_visits * 3 * D);
+    {
+        __nv_bfloat16 *d_stack = nullptr, *d_mlp_in = nullptr, *d_mlp_raw = nullptr, *d_cs = nullptr;
+        float* d_of32 = nullptr;
+        int32_t* d_etok = nullptr;
+        float* d_egam = nullptr;
+        const int max_blk = 4;
+        const int st_stride = micro * D;
+        CHECK_CUDA_TEST(cudaMalloc(&d_stack, (size_t)max_blk * st_stride * sizeof(__nv_bfloat16)));
+        CHECK_CUDA_TEST(cudaMalloc(&d_mlp_in, (size_t)micro * D * sizeof(__nv_bfloat16)));
+        CHECK_CUDA_TEST(cudaMalloc(&d_mlp_raw, (size_t)micro * D * sizeof(__nv_bfloat16)));
+        CHECK_CUDA_TEST(cudaMalloc(&d_cs, (size_t)num_visits * 3 * D * sizeof(__nv_bfloat16)));
+        CHECK_CUDA_TEST(cudaMemset(d_cs, 0, (size_t)num_visits * 3 * D * sizeof(__nv_bfloat16)));
+        CHECK_CUDA_TEST(cudaMalloc(&d_of32, (size_t)micro * D * sizeof(float)));
+        CHECK_CUDA_TEST(cudaMalloc(&d_etok, (size_t)micro * K * sizeof(int32_t)));
+        CHECK_CUDA_TEST(cudaMalloc(&d_egam, (size_t)micro * K * sizeof(float)));
+
+        for (int c = 0; c < mega_T; c += micro) {
+            CHECK_CUDA_TEST(cudaMemcpyAsync(d_stack, h_x0.data() + (size_t)c * D,
+                                            (size_t)micro * D * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+            int num_blocks = 0;
+            for (int v = 0; v < num_visits; ++v) {
+                int l = visits[v].first;
+                bool first = (v == 0 || v == 1 || v == 3 || v == 5);
+                __nv_bfloat16* partial = d_stack + (size_t)num_blocks * st_stride;
+                ink::launch_attn_res(d_stack, num_blocks, st_stride, partial, nullptr,
+                                     d_queries + (size_t)l * D, 1, d_norm_w + (size_t)l * D,
+                                     d_mlp_in, nullptr, micro, D, eps, stream);
+                tm_bf.execute_layer_moe(
+                    l, d_mlp_in, d_ids_v[v] + (size_t)c * K, d_wts_v[v] + (size_t)c * K,
+                    d_etok, d_egam, d_act, d_of32, d_mlp_raw,
+                    d_w13, d_w2, d_ex, d_egu, d_ea, d_ed, micro, cublas, stream);
+                __nv_bfloat16* cs = d_cs + (size_t)v * 3 * D;
+                if (first && num_blocks + 1 < max_blk) {
+                    num_blocks += 1;
+                    __nv_bfloat16* new_part = d_stack + (size_t)num_blocks * st_stride;
+                    ink::launch_sconv_static(d_mlp_raw, d_sconv_w + (size_t)l * D * 4, cs, new_part, micro, D, stream, nullptr, partial, nullptr);
+                } else {
+                    ink::launch_sconv_static(d_mlp_raw, d_sconv_w + (size_t)l * D * 4, cs, partial, micro, D, stream, nullptr, partial, nullptr);
+                }
+            }
+            CHECK_CUDA_TEST(cudaMemcpyAsync(bf_final.data() + (size_t)c * D,
+                                            d_stack + (size_t)num_blocks * st_stride,
+                                            (size_t)micro * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+        }
+        CHECK_CUDA_TEST(cudaMemcpyAsync(bf_sconv_states.data(), d_cs,
+                                        bf_sconv_states.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA_TEST(cudaStreamSynchronize(stream));
+        cudaFree(d_stack); cudaFree(d_mlp_in); cudaFree(d_mlp_raw); cudaFree(d_cs);
+        cudaFree(d_of32); cudaFree(d_etok); cudaFree(d_egam);
+    }
+    const auto bf_stats = tm_bf.stats();
+    tm_bf.release();
+
+    // --- 2. Depth-First Mega-Batch: 1 mega-batch of 64 tokens through all 6 visits ---
+    ink::MoeTierManager tm_df;
+    init_tm(tm_df);
+    tm_df.reset_stats();
+
+    std::vector<__nv_bfloat16> df_final((size_t)mega_T * D);
+    std::vector<__nv_bfloat16> df_sconv_states((size_t)num_visits * 3 * D);
+    {
+        __nv_bfloat16 *d_stack = nullptr, *d_mlp_in = nullptr, *d_cs = nullptr;
+        float* d_of32 = nullptr;
+        int32_t* d_etok = nullptr;
+        float* d_egam = nullptr;
+        const int max_blk = 4;
+        const int mega_stride = mega_T * D;
+        CHECK_CUDA_TEST(cudaMalloc(&d_stack, (size_t)max_blk * mega_stride * sizeof(__nv_bfloat16)));
+        CHECK_CUDA_TEST(cudaMalloc(&d_mlp_in, (size_t)mega_T * D * sizeof(__nv_bfloat16)));
+        CHECK_CUDA_TEST(cudaMalloc(&d_cs, (size_t)num_visits * 3 * D * sizeof(__nv_bfloat16)));
+        CHECK_CUDA_TEST(cudaMemset(d_cs, 0, (size_t)num_visits * 3 * D * sizeof(__nv_bfloat16)));
+        CHECK_CUDA_TEST(cudaMalloc(&d_of32, (size_t)mega_T * D * sizeof(float)));
+        CHECK_CUDA_TEST(cudaMalloc(&d_etok, (size_t)mega_T * K * sizeof(int32_t)));
+        CHECK_CUDA_TEST(cudaMalloc(&d_egam, (size_t)mega_T * K * sizeof(float)));
+
+        CHECK_CUDA_TEST(cudaMemcpyAsync(d_stack, h_x0.data(),
+                                        (size_t)mega_T * D * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+        int num_blocks = 0;
+        for (int v = 0; v < num_visits; ++v) {
+            int l = visits[v].first;
+            bool first = (v == 0 || v == 1 || v == 3 || v == 5);
+            // Step A: AttnRes per micro-chunk with mega_stride
+            for (int c = 0; c < mega_T; c += micro) {
+                __nv_bfloat16* stack_c = d_stack + (size_t)c * D;
+                __nv_bfloat16* partial_c = stack_c + (size_t)num_blocks * mega_stride;
+                ink::launch_attn_res(stack_c, num_blocks, mega_stride, partial_c, nullptr,
+                                     d_queries + (size_t)l * D, 1, d_norm_w + (size_t)l * D,
+                                     d_mlp_in + (size_t)c * D, nullptr, micro, D, eps, stream);
+            }
+            // Step B: Depth-First 3-tier MoE ONCE for all mega_T tokens (aliasing d_out = d_mlp_in)
+            tm_df.execute_layer_moe(
+                l, d_mlp_in, d_ids_v[v], d_wts_v[v],
+                d_etok, d_egam, d_act, d_of32, d_mlp_in,
+                d_w13, d_w2, d_ex, d_egu, d_ea, d_ed, mega_T, cublas, stream);
+            // Step C: Post-MLP SConv + residual across all mega_T tokens
+            __nv_bfloat16* cs = d_cs + (size_t)v * 3 * D;
+            __nv_bfloat16* prev_part = d_stack + (size_t)num_blocks * mega_stride;
+            if (first && num_blocks + 1 < max_blk) {
+                num_blocks += 1;
+                __nv_bfloat16* new_part = d_stack + (size_t)num_blocks * mega_stride;
+                ink::launch_sconv_static(d_mlp_in, d_sconv_w + (size_t)l * D * 4, cs, new_part, mega_T, D, stream, nullptr, prev_part, nullptr);
+            } else {
+                ink::launch_sconv_static(d_mlp_in, d_sconv_w + (size_t)l * D * 4, cs, prev_part, mega_T, D, stream, nullptr, prev_part, nullptr);
+            }
+        }
+        CHECK_CUDA_TEST(cudaMemcpyAsync(df_final.data(), d_stack + (size_t)num_blocks * mega_stride,
+                                        (size_t)mega_T * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA_TEST(cudaMemcpyAsync(df_sconv_states.data(), d_cs,
+                                        df_sconv_states.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA_TEST(cudaStreamSynchronize(stream));
+        cudaFree(d_stack); cudaFree(d_mlp_in); cudaFree(d_cs);
+        cudaFree(d_of32); cudaFree(d_etok); cudaFree(d_egam);
+    }
+    const auto df_stats = tm_df.stats();
+
+    // 3. Verify numerical parity across ALL hidden states & SConv states!
+    float max_h_err = 0.0f, max_h_abs = 0.0f;
+    for (size_t i = 0; i < bf_final.size(); ++i) {
+        float bv = __bfloat162float(bf_final[i]);
+        float dv = __bfloat162float(df_final[i]);
+        max_h_abs = std::max(max_h_abs, std::fabs(bv));
+        max_h_err = std::max(max_h_err, std::fabs(bv - dv));
+    }
+    float max_cs_err = 0.0f;
+    for (size_t i = 0; i < bf_sconv_states.size(); ++i) {
+        max_cs_err = std::max(max_cs_err, std::fabs(__bfloat162float(bf_sconv_states[i]) - __bfloat162float(df_sconv_states[i])));
+    }
+    printf("  [tier-df] max_h_err=%.6f (max_abs=%.3f) max_cs_err=%.6f | BF calls=%llu pcie=%llu ram_miss=%llu | DF calls=%llu pcie=%llu ram_miss=%llu (%.2fx fewer pcie, %.2fx fewer ram_miss) | warm vram=%d/%d ram=%d/%d\n",
+           max_h_err, max_h_abs, max_cs_err,
+           (unsigned long long)bf_stats.total_expert_calls,
+           (unsigned long long)bf_stats.pcie_streams,
+           (unsigned long long)bf_stats.ram_lru_misses,
+           (unsigned long long)df_stats.total_expert_calls,
+           (unsigned long long)df_stats.pcie_streams,
+           (unsigned long long)df_stats.ram_lru_misses,
+           df_stats.pcie_streams ? ((double)bf_stats.pcie_streams / (double)df_stats.pcie_streams) : 0.0,
+           df_stats.ram_lru_misses ? ((double)bf_stats.ram_lru_misses / (double)df_stats.ram_lru_misses) : 0.0,
+           tm_df.populated_vram_slots(), tm_df.num_vram_slots(),
+           tm_df.populated_ram_slots(), tm_df.num_ram_slots());
+
+    EXPECT_TRUE(max_h_err < 2e-2f);
+    EXPECT_TRUE(max_cs_err < 2e-2f);
+
+    // 4. Verify ~4x reduction in expert calls, PCIe streams, and Tier-3 NVMe->RAM LRU misses!
+    EXPECT_TRUE(bf_stats.total_expert_calls == df_stats.total_expert_calls * 4);
+    EXPECT_TRUE(df_stats.pcie_streams > 0);
+    EXPECT_TRUE(df_stats.pcie_streams * 3 <= bf_stats.pcie_streams);
+    EXPECT_TRUE(df_stats.ram_lru_misses > 0);
+    EXPECT_TRUE(df_stats.ram_lru_misses * 3 <= bf_stats.ram_lru_misses);
+
+    // 5. Verify VRAM and RAM LRU pools remain populated for immediate fast decode!
+    EXPECT_TRUE(tm_df.populated_vram_slots() == tm_df.num_vram_slots());
+    EXPECT_TRUE(tm_df.populated_ram_slots() == tm_df.num_ram_slots());
+
+    for (int v = 0; v < num_visits; ++v) {
+        cudaFree(d_ids_v[v]);
+        cudaFree(d_wts_v[v]);
+    }
+    cudaFree(d_sconv_w); cudaFree(d_norm_w); cudaFree(d_queries);
+    cudaFree(d_w13); cudaFree(d_w2); cudaFree(d_ex); cudaFree(d_egu); cudaFree(d_ea); cudaFree(d_ed); cudaFree(d_act);
+    cublasDestroy(cublas);
+    cudaStreamDestroy(stream);
+}
+
 static void test_shared_prefix_cascade_attention_parity() {
     int dev = 0;
     cudaDeviceProp prop{};
@@ -6655,6 +6973,7 @@ int main() {
     run_test("test_tier_lfu_aged_lru_phase_change", test_tier_lfu_aged_lru_phase_change);
     run_test("test_q3_q2_huge_finite_bf16_zero_code_no_overflow", test_q3_q2_huge_finite_bf16_zero_code_no_overflow);
     run_test("test_moe_tier_manager_3tier_parity", test_moe_tier_manager_3tier_parity);
+    run_test("test_moe_tier_manager_depth_first_mega_parity", test_moe_tier_manager_depth_first_mega_parity);
     run_test("test_shared_prefix_cascade_attention_parity", test_shared_prefix_cascade_attention_parity);
     run_test("test_sealkv_int4_bms_parity", test_sealkv_int4_bms_parity);
     printf("CUDA DFlash2 tests: %d passed, %d skipped, %d failed\n", g_passed, g_skipped, g_failed);

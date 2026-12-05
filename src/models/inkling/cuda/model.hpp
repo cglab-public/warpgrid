@@ -339,6 +339,9 @@ public:
     int slot_vis_count[kMaxSlotsCap] = {};
     __nv_bfloat16* d_aux_states = nullptr; // [4, max_T, D]
     __nv_bfloat16* d_last_aux = nullptr;   // [4, 1, D] (last committed token's aux features)
+    __nv_bfloat16* d_aux_mega_ = nullptr;  // Transient [4, aux_mega_T_, D] for depth-first mega-batch prefill
+    std::vector<__nv_bfloat16> h_aux_mega_; // Host fallback [4, aux_mega_T_, D] if VRAM slab alloc fails with DSpark loaded
+    int aux_mega_T_ = 0;
     int draft_k = 0;                       // 0 = disabled, 1..7 = DSpark speculative tokens
     std::string draft_vocab_file;          // optional frequency-ranked pruned draft vocab binary
     std::string dflash2_dir;
@@ -444,6 +447,7 @@ public:
         int B, std::vector<float>& h_logits);
 
     bool supports_ragged_prefill() const { return tp_size == 1; }
+    int prefill_mega_chunk_size() const;
     void set_common_prefix_pages(int pages) { common_prefix_pages = (pages >= 4) ? pages : 0; }
 
     void forward_ragged_prefill_greedy(
@@ -549,6 +553,8 @@ private:
     void run_controller(const LayerWeights& lw, int s, const float* dest, const float* msg,
                         const __nv_bfloat16* norm_w, __nv_bfloat16* out, int T);
     void run_moe_grouped_prefill(const LayerWeights& lw, const __nv_bfloat16* x, __nv_bfloat16* out, int T);
+    void free_aux_mega() noexcept;
+    bool forward_depth_first_mega(const int32_t* h_tokens, int mega_T, int start_pos, int slot_id);
     void forward_internal(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
     void forward_batch_decode_internal(int B);
     void forward_batch_verify_internal(int B, int L, bool use_cascade = false);

@@ -23,6 +23,15 @@
 
 namespace {
 
+template <typename ModelT>
+int effective_prefill_chunk(const ModelT& m) {
+    int c = m.max_batch_tokens;
+    if constexpr (requires(const ModelT& x) { x.prefill_mega_chunk_size(); }) {
+        c = std::max(c, m.prefill_mega_chunk_size());
+    }
+    return c;
+}
+
 struct GenericRunOptions {
     std::string model_path;
     std::string served_name;
@@ -686,9 +695,10 @@ int main(int argc, char** argv) {
             model.reset_cache();
             if (profile_mode) { model.reset_profile(); model.profile_stages = true; }
             auto t0 = std::chrono::steady_clock::now();
+            int step_chunk = effective_prefill_chunk(model);
             int pos = 0;
             while (pos < eff_prefill) {
-                int n = std::min(model.max_batch_tokens, eff_prefill - pos);
+                int n = std::min(step_chunk, eff_prefill - pos);
 #if defined(WARPGRID_METAL)
                 model.set_prefill_tail_remaining(eff_prefill - (pos + n));
 #endif
@@ -701,10 +711,10 @@ int main(int argc, char** argv) {
             if (eff_prefill != orig_bench_prefill) {
                 printf("Prefill %d -> %d tokens (scout=%.2fx, chunk=%d): %.3f s -> %.1f eff tok/s (%.1f raw tok/s)\n",
                        orig_bench_prefill, eff_prefill, (double)orig_bench_prefill / (double)eff_prefill,
-                       model.max_batch_tokens, s, orig_bench_prefill / s, eff_prefill / s);
+                       step_chunk, s, orig_bench_prefill / s, eff_prefill / s);
             } else {
                 printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
-                       bench_prefill, model.max_batch_tokens, s, bench_prefill / s);
+                       bench_prefill, step_chunk, s, bench_prefill / s);
             }
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             if (model.tier_mgr.active()) {
@@ -735,8 +745,14 @@ int main(int argc, char** argv) {
 
             model.reset_cache();
             auto t0 = std::chrono::steady_clock::now();
-            int32_t next_tok = model.forward_and_greedy(ids.data(), (int)ids.size(), 0);
-            if (model.draft_k > 0) model.commit_dspark_context((int)ids.size(), 0);
+            int step_chunk = effective_prefill_chunk(model);
+            int32_t next_tok = 0;
+            for (int p = 0; p < (int)ids.size(); ) {
+                int n = std::min(step_chunk, (int)ids.size() - p);
+                next_tok = model.forward_and_greedy(ids.data() + p, n, p);
+                if (model.draft_k > 0) model.commit_dspark_context(n, p);
+                p += n;
+            }
             auto t1 = std::chrono::steady_clock::now();
             double prefill_s = std::chrono::duration<double>(t1 - t0).count();
 

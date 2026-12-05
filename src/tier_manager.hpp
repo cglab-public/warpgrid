@@ -198,6 +198,7 @@ class MoeTierManager {
     std::vector<TieredLayerBacking> layers_;
     size_t slot_stride_ = 0;
     int num_vram_slots_ = 0;
+    int max_vram_slots_cap_ = -1; // optional cap (primarily for deterministic constrained-VRAM tests)
     uint8_t* d_vram_pool_ = nullptr;
     std::vector<VramSlot> slots_;
     std::vector<int32_t> slot_of_;         // [num_layers * E] -> slot index or -1
@@ -222,6 +223,12 @@ class MoeTierManager {
     float* h_topk_wts_ = nullptr;
     int32_t* h_packed_tok_ = nullptr;
     float* h_packed_wt_ = nullptr;
+
+    // Reusable host vectors for mega-batch prefill (T > max_T_), avoiding per-layer allocations.
+    std::vector<int32_t> mega_topk_ids_;
+    std::vector<float> mega_topk_wts_;
+    std::vector<int32_t> mega_packed_tok_;
+    std::vector<float> mega_packed_wt_;
 
     // Optional bounded Tier-2 RAM LRU pool (used only when --ram-budget is set for Tier 3 NVMe paging)
     int num_ram_slots_ = 0;
@@ -492,22 +499,34 @@ class MoeTierManager {
             return;
         }
 
-        // Prefill / larger batch (M > 8): dequant to BF16 + cuBLAS BF16 Tensor Cores!
-        launch_gather_bf16(x, d_tok_idx, d_exp_x, M, D_, stream);
+        // Prefill / larger batch (M > 8): dequant to BF16 ONCE + cuBLAS BF16 Tensor Cores!
+        // When M > max_T_ (e.g. depth-first mega-batch prefill), chunk token rows into max_T_
+        // slices so d_exp_x/gu/act/down never overflow while W13/W2 are still dequantized once.
         if (lo.kind == MoeQuantKind::Q3_G64) {
             launch_dequant_q3_matrix(
                 d_blob + lo.off_w13_a, d_blob + lo.off_w13_b,
                 reinterpret_cast<const __half*>(d_blob + lo.off_w13_sc),
                 reinterpret_cast<const __half*>(d_blob + lo.off_w13_mn),
                 0, d_w13_bf16, 2 * inter_, D_, stream);
+            launch_dequant_q3_matrix(
+                d_blob + lo.off_w2_a, d_blob + lo.off_w2_b,
+                reinterpret_cast<const __half*>(d_blob + lo.off_w2_sc),
+                reinterpret_cast<const __half*>(d_blob + lo.off_w2_mn),
+                0, d_w2_bf16, D_, inter_, stream);
         } else if (lo.kind == MoeQuantKind::Q2_G64) {
             launch_dequant_q2_matrix(
                 d_blob + lo.off_w13_a,
                 reinterpret_cast<const __half*>(d_blob + lo.off_w13_sc),
                 reinterpret_cast<const __half*>(d_blob + lo.off_w13_mn),
                 0, d_w13_bf16, 2 * inter_, D_, stream);
+            launch_dequant_q2_matrix(
+                d_blob + lo.off_w2_a,
+                reinterpret_cast<const __half*>(d_blob + lo.off_w2_sc),
+                reinterpret_cast<const __half*>(d_blob + lo.off_w2_mn),
+                0, d_w2_bf16, D_, inter_, stream);
         } else if (lo.kind == MoeQuantKind::MXFP8) {
             launch_dequant_mxfp8_matrix(d_blob + lo.off_w13_a, d_blob + lo.off_w13_b, 0, d_w13_bf16, 2 * inter_, D_, stream);
+            launch_dequant_mxfp8_matrix(d_blob + lo.off_w2_a, d_blob + lo.off_w2_b, 0, d_w2_bf16, D_, inter_, stream);
         } else {
             // NVFP4 single-expert fallback: chunk M to fit d_act_f32 capacity safely (moe_single_nvfp4_w2 uses atomicAdd).
             const int cap_m = (act_f32_cap_rows_ > 0)
@@ -523,41 +542,31 @@ class MoeTierManager {
             }
             return;
         }
-        {
-            float alpha = 1.0f, beta = 0.0f;
-            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                         2 * inter_, M, D_, &alpha,
-                         d_w13_bf16, CUDA_R_16BF, D_,
-                         d_exp_x, CUDA_R_16BF, D_, &beta,
-                         d_exp_gu, CUDA_R_16BF, 2 * inter_,
-                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        const int slice_cap = std::max(1, max_T_);
+        for (int off = 0; off < M; off += slice_cap) {
+            const int ch = std::min(slice_cap, M - off);
+            launch_gather_bf16(x, d_tok_idx + off, d_exp_x, ch, D_, stream);
+            {
+                float alpha = 1.0f, beta = 0.0f;
+                cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                             2 * inter_, ch, D_, &alpha,
+                             d_w13_bf16, CUDA_R_16BF, D_,
+                             d_exp_x, CUDA_R_16BF, D_, &beta,
+                             d_exp_gu, CUDA_R_16BF, 2 * inter_,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            }
+            launch_swiglu_softcap_bf16(d_exp_gu, d_gammas + off, d_exp_act, ch, inter_, gate_cap_, up_cap_, stream);
+            {
+                float alpha = 1.0f, beta = 0.0f;
+                cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                             D_, ch, inter_, &alpha,
+                             d_w2_bf16, CUDA_R_16BF, inter_,
+                             d_exp_act, CUDA_R_16BF, inter_, &beta,
+                             d_exp_down, CUDA_R_16BF, D_,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            }
+            launch_scatter_add_bf16_to_fp32(d_exp_down, d_tok_idx + off, d_out_fp32, ch, D_, stream);
         }
-        launch_swiglu_softcap_bf16(d_exp_gu, d_gammas, d_exp_act, M, inter_, gate_cap_, up_cap_, stream);
-        if (lo.kind == MoeQuantKind::Q3_G64) {
-            launch_dequant_q3_matrix(
-                d_blob + lo.off_w2_a, d_blob + lo.off_w2_b,
-                reinterpret_cast<const __half*>(d_blob + lo.off_w2_sc),
-                reinterpret_cast<const __half*>(d_blob + lo.off_w2_mn),
-                0, d_w2_bf16, D_, inter_, stream);
-        } else if (lo.kind == MoeQuantKind::Q2_G64) {
-            launch_dequant_q2_matrix(
-                d_blob + lo.off_w2_a,
-                reinterpret_cast<const __half*>(d_blob + lo.off_w2_sc),
-                reinterpret_cast<const __half*>(d_blob + lo.off_w2_mn),
-                0, d_w2_bf16, D_, inter_, stream);
-        } else {
-            launch_dequant_mxfp8_matrix(d_blob + lo.off_w2_a, d_blob + lo.off_w2_b, 0, d_w2_bf16, D_, inter_, stream);
-        }
-        {
-            float alpha = 1.0f, beta = 0.0f;
-            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                         D_, M, inter_, &alpha,
-                         d_w2_bf16, CUDA_R_16BF, inter_,
-                         d_exp_act, CUDA_R_16BF, inter_, &beta,
-                         d_exp_down, CUDA_R_16BF, D_,
-                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-        }
-        launch_scatter_add_bf16_to_fp32(d_exp_down, d_tok_idx, d_out_fp32, M, D_, stream);
     }
 
     // LFU-aged LRU eviction: frequency protects hot experts, recency releases stale domains.
@@ -611,6 +620,10 @@ public:
         if (h_topk_wts_) { cudaFreeHost(h_topk_wts_); h_topk_wts_ = nullptr; }
         if (h_packed_tok_) { cudaFreeHost(h_packed_tok_); h_packed_tok_ = nullptr; }
         if (h_packed_wt_) { cudaFreeHost(h_packed_wt_); h_packed_wt_ = nullptr; }
+        mega_topk_ids_.clear();
+        mega_topk_wts_.clear();
+        mega_packed_tok_.clear();
+        mega_packed_wt_.clear();
         bounded_ram_mode_ = false;
         num_ram_slots_ = 0;
         initialized_ = false;
@@ -618,12 +631,25 @@ public:
 
     bool active() const { return initialized_; }
     int num_vram_slots() const { return num_vram_slots_; }
+    int num_ram_slots() const { return num_ram_slots_; }
+    int populated_vram_slots() const {
+        int n = 0;
+        for (const auto& sl : slots_) if (sl.layer >= 0) ++n;
+        return n;
+    }
+    int populated_ram_slots() const {
+        int n = 0;
+        for (int l : ram_slot_layer_) if (l >= 0) ++n;
+        return n;
+    }
     int cpu_pcie_threshold() const { return cpu_pcie_threshold_; }
     const TierManagerStats& stats() const { return stats_; }
+    void reset_stats() { stats_ = TierManagerStats{}; }
     bool bounded_ram_mode() const { return bounded_ram_mode_; }
     bool ram_pool_is_pinned() const { return ram_pool_pinned_ != nullptr; }
     bool uva_zerocopy_available() const { return ram_pool_dev_ != nullptr; }
     void set_uva_zerocopy(bool enabled) { enable_uva_zerocopy_ = enabled; }
+    void set_max_vram_slots(int cap) { max_vram_slots_cap_ = cap; }
     // Read-only startup calibration / pool shape (for the dashboard runtime profile).
     double cal_h2d_ms() const { return cal_h2d_ms_; }
     double cal_cpu_m1_ms() const { return cal_cpu_m1_ms_; }
@@ -766,6 +792,9 @@ public:
 
         const int total_experts = num_layers_ * E_;
         num_vram_slots_ = std::min(total_experts, static_cast<int>(avail_for_pool / slot_stride_));
+        if (max_vram_slots_cap_ >= 0) {
+            num_vram_slots_ = std::min(num_vram_slots_, max_vram_slots_cap_);
+        }
         if (num_vram_slots_ > 0) {
             check_cuda(cudaMalloc(&d_vram_pool_, (size_t)num_vram_slots_ * slot_stride_), "d_vram_pool");
             slots_.resize(num_vram_slots_);
@@ -970,9 +999,26 @@ public:
         cudaStream_t stream)
     {
         const size_t tk = (size_t)T * K_;
-        const bool eager_x_d2h = (T <= 16 && (cpu_pcie_threshold_ > 1 || auto_cpu_pcie_split_));
-        check_cuda(cudaMemcpyAsync(h_topk_ids_, d_topk_ids, tk * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "copy_ids");
-        check_cuda(cudaMemcpyAsync(h_topk_wts_, d_topk_wts, tk * sizeof(float), cudaMemcpyDeviceToHost, stream), "copy_wts");
+        const bool is_mega = (T > max_T_);
+        int32_t* h_ids_ptr = h_topk_ids_;
+        float* h_wts_ptr = h_topk_wts_;
+        int32_t* h_ptok_ptr = h_packed_tok_;
+        float* h_pwt_ptr = h_packed_wt_;
+        if (is_mega) {
+            if (mega_topk_ids_.size() < tk) {
+                mega_topk_ids_.resize(tk);
+                mega_topk_wts_.resize(tk);
+                mega_packed_tok_.resize(tk);
+                mega_packed_wt_.resize(tk);
+            }
+            h_ids_ptr = mega_topk_ids_.data();
+            h_wts_ptr = mega_topk_wts_.data();
+            h_ptok_ptr = mega_packed_tok_.data();
+            h_pwt_ptr = mega_packed_wt_.data();
+        }
+        const bool eager_x_d2h = (!is_mega && T <= 16 && (cpu_pcie_threshold_ > 1 || auto_cpu_pcie_split_));
+        check_cuda(cudaMemcpyAsync(h_ids_ptr, d_topk_ids, tk * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "copy_ids");
+        check_cuda(cudaMemcpyAsync(h_wts_ptr, d_topk_wts, tk * sizeof(float), cudaMemcpyDeviceToHost, stream), "copy_wts");
         if (eager_x_d2h) {
             check_cuda(cudaMemcpyAsync(h_x_bf16_, d_x, (size_t)T * D_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream), "x_d2h_eager");
         }
@@ -982,21 +1028,21 @@ public:
         int counts[128] = {};
         int offsets[129] = {};
         int cur[128] = {};
-        for (size_t i = 0; i < tk; ++i) counts[h_topk_ids_[i]]++;
+        for (size_t i = 0; i < tk; ++i) counts[h_ids_ptr[i]]++;
         for (int e = 0; e < E_; ++e) {
             offsets[e + 1] = offsets[e] + counts[e];
             cur[e] = offsets[e];
         }
         for (int t = 0; t < T; ++t) {
             for (int k = 0; k < K_; ++k) {
-                int e = h_topk_ids_[t * K_ + k];
+                int e = h_ids_ptr[t * K_ + k];
                 int pos = cur[e]++;
-                h_packed_tok_[pos] = t;
-                h_packed_wt_[pos] = h_topk_wts_[t * K_ + k];
+                h_ptok_ptr[pos] = t;
+                h_pwt_ptr[pos] = h_wts_ptr[t * K_ + k];
             }
         }
-        check_cuda(cudaMemcpyAsync(d_exp_tok_idx, h_packed_tok_, tk * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "ptok_h2d");
-        check_cuda(cudaMemcpyAsync(d_exp_gammas, h_packed_wt_, tk * sizeof(float), cudaMemcpyHostToDevice, stream), "pwt_h2d");
+        check_cuda(cudaMemcpyAsync(d_exp_tok_idx, h_ptok_ptr, tk * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "ptok_h2d");
+        check_cuda(cudaMemcpyAsync(d_exp_gammas, h_pwt_ptr, tk * sizeof(float), cudaMemcpyHostToDevice, stream), "pwt_h2d");
 
         const uint64_t vw_mult = (uint64_t)layers_[layer].visit_weight;
         const bool is_decode_like = (T <= 8);
@@ -1110,9 +1156,21 @@ public:
         }
 
         // If we have CPU misses and didn't eagerly copy x [T, D] above, copy it BEFORE launching GPU hits so both overlap!
-        if (!cpu_misses.empty() && !eager_x_d2h) {
-            check_cuda(cudaMemcpyAsync(h_x_bf16_, d_x, (size_t)T * D_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream), "x_d2h");
-            check_cuda(cudaStreamSynchronize(stream), "sync_x");
+        std::vector<uint16_t> mega_x_buf;
+        std::vector<float> mega_cpu_out_buf;
+        uint16_t* cpu_x_ptr = h_x_bf16_;
+        float* cpu_out_ptr = h_cpu_out_fp32_;
+        if (!cpu_misses.empty()) {
+            if (is_mega) {
+                mega_x_buf.resize((size_t)T * D_);
+                mega_cpu_out_buf.resize((size_t)T * D_);
+                cpu_x_ptr = mega_x_buf.data();
+                cpu_out_ptr = mega_cpu_out_buf.data();
+            }
+            if (!eager_x_d2h) {
+                check_cuda(cudaMemcpyAsync(cpu_x_ptr, d_x, (size_t)T * D_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream), "x_d2h");
+                check_cuda(cudaStreamSynchronize(stream), "sync_x");
+            }
         }
 
         // 1. Launch ALL VRAM-resident hits asynchronously on GPU compute stream!
@@ -1253,13 +1311,13 @@ public:
                     ram_slot_cpu_pin_[rs] = 1;
                     cpu_pinned_slots.push_back(rs);
                 }
-                tptrs.push_back(h_packed_tok_ + a.off);
-                gptrs.push_back(h_packed_wt_ + a.off);
+                tptrs.push_back(h_ptok_ptr + a.off);
+                gptrs.push_back(h_pwt_ptr + a.off);
                 ms.push_back(a.M);
             }
             cpu_exec_->start_batch_async(
                 std::move(views), std::move(tptrs), std::move(gptrs), std::move(ms),
-                h_x_bf16_, h_cpu_out_fp32_, T, D_, inter_, gate_cap_, up_cap_);
+                cpu_x_ptr, cpu_out_ptr, T, D_, inter_, gate_cap_, up_cap_);
             cpu_async_launched = true;
         }
 
@@ -1274,18 +1332,29 @@ public:
                 cpu_exec_->wait_batch_async();
                 for (int rs : cpu_pinned_slots) ram_slot_cpu_pin_[rs] = 0;
             } else {
-                std::memset(h_cpu_out_fp32_, 0, (size_t)T * D_ * sizeof(float));
+                std::memset(cpu_out_ptr, 0, (size_t)T * D_ * sizeof(float));
                 std::vector<uint8_t> fb;
                 for (const auto& a : cpu_misses) {
                     ExpertWeightView vw = get_cpu_expert_view(layer, a.e, fb);
                     cpu_exec_->run_single_expert(
-                        vw, h_x_bf16_, h_packed_tok_ + a.off, h_packed_wt_ + a.off,
-                        h_cpu_out_fp32_, a.M, D_, inter_, gate_cap_, up_cap_);
+                        vw, cpu_x_ptr, h_ptok_ptr + a.off, h_pwt_ptr + a.off,
+                        cpu_out_ptr, a.M, D_, inter_, gate_cap_, up_cap_);
                 }
             }
-            check_cuda(cudaMemcpyAsync(d_cpu_out_fp32_, h_cpu_out_fp32_, (size_t)T * D_ * sizeof(float),
-                                       cudaMemcpyHostToDevice, stream), "cpu_out_h2d");
-            launch_add_fp32_inplace(d_moe_out_fp32, d_cpu_out_fp32_, T * D_, stream);
+            if (is_mega) {
+                const int slice_cap = std::max(1, max_T_);
+                for (int off = 0; off < T; off += slice_cap) {
+                    const int ch = std::min(slice_cap, T - off);
+                    check_cuda(cudaMemcpyAsync(d_cpu_out_fp32_, cpu_out_ptr + (size_t)off * D_,
+                                               (size_t)ch * D_ * sizeof(float),
+                                               cudaMemcpyHostToDevice, stream), "cpu_out_h2d");
+                    launch_add_fp32_inplace(d_moe_out_fp32 + (size_t)off * D_, d_cpu_out_fp32_, ch * D_, stream);
+                }
+            } else {
+                check_cuda(cudaMemcpyAsync(d_cpu_out_fp32_, cpu_out_ptr, (size_t)T * D_ * sizeof(float),
+                                           cudaMemcpyHostToDevice, stream), "cpu_out_h2d");
+                launch_add_fp32_inplace(d_moe_out_fp32, d_cpu_out_fp32_, T * D_, stream);
+            }
         }
 
         // 5. Fallback promotion if the winning candidate ran on CPU (never blocks stream compute!)
