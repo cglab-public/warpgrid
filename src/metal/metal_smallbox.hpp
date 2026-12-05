@@ -538,9 +538,14 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
     plan.enable_cold_moe = true;
     const double leftover_total_gib = std::max(min_pool_gib + min_kv_gib, budget_gib - resident_no_moe_gib);
 
-    // Reserve KV cap so the Cold-MoE LRU pool stays generous (~6 GiB / ~3,500-4,000 experts on 16 GB Mac mini).
+    // Reserve KV cap so the Cold-MoE LRU pool stays generous (~6-8 GiB on 16 GB Mac mini).
+    // When the user explicitly requests single-slot long context (--max-slots 1 --max-seq-len > 16384),
+    // allow up to 35% of leftover RAM (capped at 3.2 GiB) so 131K context fits alongside ~5,000+ hot experts.
+    const bool single_slot_long_ctx = (in.requested_slots == 1 && in.requested_seq > 16384);
     const double kv_cap_gib = (plan.gpu_low_mem && in.phys_ram_gib <= 24.0)
-        ? std::max(min_kv_gib, std::min(leftover_total_gib * 0.10, 0.50))
+        ? (single_slot_long_ctx
+            ? std::max(min_kv_gib, std::min(leftover_total_gib * 0.35, 3.2))
+            : std::max(min_kv_gib, std::min(leftover_total_gib * 0.10, 0.50)))
         : std::max(min_kv_gib, std::min(leftover_total_gib * 0.25, 2.0));
     plan.avail_kv_gib = std::min(std::max(min_kv_gib, leftover_total_gib - min_pool_gib), kv_cap_gib);
 
