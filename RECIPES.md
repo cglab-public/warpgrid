@@ -10,6 +10,7 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
 
 | Platform | Backend / Build | `Qwen4-35B-A3B` | `Inkling-2-Mini` |
 |---|---|---|---|
+| **1× NVIDIA DGX Spark (`TP=1`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark.sh`](recipes/qwen4/dgx-spark.sh) | [`recipes/inkling/dgx-spark.sh`](recipes/inkling/dgx-spark.sh) |
 | **2× NVIDIA DGX Spark (`TP=2`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) | [`recipes/inkling/dgx-spark-tp2.sh`](recipes/inkling/dgx-spark-tp2.sh) |
 | **NVIDIA RTX PRO 6000 Blackwell** | CUDA `sm_120a` (`make -j ARCH=sm_120a`) | [`recipes/qwen4/rtx-pro-6000.sh`](recipes/qwen4/rtx-pro-6000.sh) | [`recipes/inkling/rtx-pro-6000.sh`](recipes/inkling/rtx-pro-6000.sh) |
 | **AMD Instinct MI350X** | ROCm/HIP (`make -j ROCM=1 ROCM_ARCH=gfx950`) | [`recipes/qwen4/mi350x-rocm.sh`](recipes/qwen4/mi350x-rocm.sh) | [`recipes/inkling/mi350x-rocm.sh`](recipes/inkling/mi350x-rocm.sh) |
@@ -54,12 +55,26 @@ hf download cglab-org/Inkling-2-Mini-Q3-warpgrid --local-dir ./Inkling-2-Mini-Q3
 
 ---
 
-## 1. CUDA — 2× NVIDIA DGX Spark (`TP=2`, `sm_121a`)
+## 1. CUDA — NVIDIA DGX Spark (`TP=1` & `2× TP=2`, `sm_121a`)
 
-Build on both nodes:
+Build on each node:
 ```bash
 make -j ARCH=sm_121a
 ```
+
+### Single DGX Spark (`TP=1`, 128 GB Unified Memory)
+
+```bash
+# Qwen4-35B-A3B (lossless default, DFlash2 k=7, chunk=4096; or MODE=draft-nvfp4 / MODE=fast-fp8)
+./recipes/qwen4/dgx-spark.sh
+MODE=fast-fp8 ./recipes/qwen4/dgx-spark.sh
+
+# Inkling-2-Mini (lossless default, DFlash2 k=7, chunk=4096; or MODE=fast-fp8)
+./recipes/inkling/dgx-spark.sh
+MODE=fast-fp8 ./recipes/inkling/dgx-spark.sh
+```
+
+### 2× DGX Spark (`TP=2` over 200GbE RoCE RDMA)
 
 Set your RoCE interface and HCA names (`ip -br a`, `ibv_devinfo`). If `libnccl.so.2` is not in the default dynamic linker path, set `WARPGRID_NCCL_LIB=/path/to/libnccl.so.2`.
 

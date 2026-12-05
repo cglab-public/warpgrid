@@ -26,7 +26,7 @@ TP_MASTER="${TP_MASTER:-192.168.100.59:29500}"
 PORT="${PORT:-8888}"
 MAX_SLOTS="${MAX_SLOTS:-4}"
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-131072}"
-MAX_CHUNK="${MAX_CHUNK:-2048}"
+MAX_CHUNK="${MAX_CHUNK:-4096}"
 MODE="${MODE:-lossless}"
 
 # RoCE / NCCL transport (adjust interface/HCA names to match `ip -br a` and `ibv_devinfo`)
