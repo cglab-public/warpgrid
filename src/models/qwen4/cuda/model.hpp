@@ -9,10 +9,12 @@
 #include "tp_comm.hpp"
 #include "vision_preprocess.hpp"
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ink {
@@ -24,6 +26,14 @@ struct Qwen4Nvfp4Weight {
     int K = 0;
 };
 
+struct Qwen4Mxfp8Weight {
+    uint8_t* fp8 = nullptr;
+    uint8_t* sc = nullptr;
+    int N = 0;
+    int N_pad = 0;
+    int K = 0;
+};
+
 struct Qwen4HCWeights {
     __nv_bfloat16* hc_norm = nullptr;               // [hc_count * D]
     __nv_bfloat16* input_mix_weight_down = nullptr; // [hc_lowrank, hc_count * D]
@@ -32,6 +42,7 @@ struct Qwen4HCWeights {
     __nv_bfloat16* down_inj_weight = nullptr;       // [hc_lowrank + hc_count, hc_count * D] stacked for 1-pass prefill GEMM
     Qwen4Nvfp4Weight down_fp4;
     Qwen4Nvfp4Weight up_fp4;
+    Qwen4Mxfp8Weight down_inj_mxfp8;
 };
 
 struct Qwen4PLEWeights {
@@ -80,6 +91,9 @@ struct Qwen4LayerWeights {
     Qwen4Nvfp4Weight lin_z_fp4;
     Qwen4Nvfp4Weight lin_qkvz_fp4;
     Qwen4Nvfp4Weight lin_out_fp4;
+    Qwen4Mxfp8Weight lin_qkv_mxfp8;
+    Qwen4Mxfp8Weight lin_z_mxfp8;
+    Qwen4Mxfp8Weight lin_out_mxfp8;
 
     // Full attention + QSA indexer
     __nv_bfloat16* attn_q_proj = nullptr;    // [8192, 2048]
@@ -96,6 +110,11 @@ struct Qwen4LayerWeights {
     Qwen4Nvfp4Weight attn_v_fp4;
     Qwen4Nvfp4Weight attn_o_fp4;
     Qwen4Nvfp4Weight idx_qk_fp4;
+    Qwen4Mxfp8Weight attn_q_mxfp8;
+    Qwen4Mxfp8Weight attn_k_mxfp8;
+    Qwen4Mxfp8Weight attn_v_mxfp8;
+    Qwen4Mxfp8Weight attn_o_mxfp8;
+    Qwen4Mxfp8Weight idx_qk_mxfp8;
 
     // MoE router + shared expert
     __nv_bfloat16* moe_gate = nullptr;        // [256, 2048]
@@ -108,6 +127,8 @@ struct Qwen4LayerWeights {
     Qwen4Nvfp4Weight shared_up_fp4;
     Qwen4Nvfp4Weight shared_gate_up_fp4;
     Qwen4Nvfp4Weight shared_down_fp4;
+    Qwen4Mxfp8Weight shared_gate_up_mxfp8;
+    Qwen4Mxfp8Weight shared_down_mxfp8;
 
     // MoE NVFP4 routed experts (packed [E, ...])
     uint8_t* w_gate = nullptr;    // [256, 512, 1024]
@@ -164,6 +185,20 @@ public:
     Qwen4Config cfg;
     SafetensorsFile st;
     cublasHandle_t cublas = nullptr;
+    cublasLtHandle_t cublas_lt = nullptr;
+    cublasLtMatmulDesc_t mxfp8_desc = nullptr;
+    struct Mxfp8Plan {
+        cublasLtMatrixLayout_t layoutA = nullptr;
+        cublasLtMatrixLayout_t layoutB = nullptr;
+        cublasLtMatrixLayout_t layoutD = nullptr;
+        cublasLtMatmulAlgo_t algo{};
+    };
+    std::unordered_map<uint64_t, Mxfp8Plan> mxfp8_plan_cache;
+    bool has_blackwell_tc = false;
+    uint8_t* d_mxfp8_x = nullptr;
+    uint8_t* d_mxfp8_sc = nullptr;
+    void* d_lt_workspace = nullptr;
+    static constexpr size_t kLtWorkspaceBytes = 16 * 1024 * 1024;
     cudaStream_t stream = nullptr;
 
     // Public knobs matching OpenAIServer / main.cpp expectations
@@ -424,9 +459,13 @@ public:
 private:
     void* gpu_alloc(size_t bytes);
     Qwen4Nvfp4Weight quantize_nvfp4(const __nv_bfloat16* w_bf16, int N, int K);
+    Qwen4Mxfp8Weight quantize_mxfp8(const __nv_bfloat16* w_bf16, int N, int K);
+    void gemm_mxfp8(int M, const Qwen4Mxfp8Weight& W, const __nv_bfloat16* A, __nv_bfloat16* C,
+                    bool reuse_quant_x = false);
     void gemm_bf16(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C);
     void linear_proj(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
-                     const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C);
+                     const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C,
+                     const Qwen4Mxfp8Weight* B_mxfp8 = nullptr, bool reuse_quant_x = false);
     void forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool save_verify_snaps = false);
     void forward_batch_hidden(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                               int B, int L, bool save_verify_snaps = false);

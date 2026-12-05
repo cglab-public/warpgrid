@@ -18,7 +18,8 @@ void launch_qwen4_hc_silu_scale(
 
 void launch_qwen4_hc_silu_scale_split_inj(
     const __nv_bfloat16* down_inj, __nv_bfloat16* hc_down, __nv_bfloat16* hc_inj,
-    int T, int lowrank, int hc_count, float inv_hc, cudaStream_t stream);
+    int T, int lowrank, int hc_count, float inv_hc, cudaStream_t stream,
+    int in_stride = 0);
 
 // 2. Mix: mixed[t, d] = mean_{s=0..hc-1}( sigmoid(up[t, s*D + d]) * x_norm[t, s*D + d] )
 void launch_qwen4_hc_mix(
@@ -36,7 +37,8 @@ void launch_qwen4_hc_inject_rmsnorm(
     __nv_bfloat16* hyper, const __nv_bfloat16* sub_out,
     const __nv_bfloat16* inj_logits, const __nv_bfloat16* next_norm_w,
     __nv_bfloat16* hyper_norm_out,
-    int T, int hc_count, int D, float eps, cudaStream_t stream);
+    int T, int hc_count, int D, float eps, cudaStream_t stream,
+    uint8_t* mxfp8_out = nullptr, uint8_t* mxfp8_sc_out = nullptr);
 
 // 3c. Fused NVFP4 HC down + SiLU(x / hc) + optional BF16 block_inject (188-SM split-K)
 void launch_qwen4_hc_down_silu_inj_nvfp4(
@@ -52,6 +54,11 @@ void launch_qwen4_hc_up_mix_nvfp4(
     const uint8_t* w_up_fp4, const uint8_t* w_up_sc,
     __nv_bfloat16* mixed_out,
     int T, int hc_count, int hc_lowrank, int D, cudaStream_t stream);
+
+// 3e. Fused BF16 TC HC up (K=256) + sigmoid-weighted stream mix for prefill (zero d_hc_up DRAM traffic)
+void launch_qwen4_hc_up_mix_tc(
+    const __nv_bfloat16* x_norm, const __nv_bfloat16* hc_down, const __nv_bfloat16* w_up,
+    __nv_bfloat16* mixed_out, int T, int hc_count, int hc_lowrank, int D, cudaStream_t stream);
 
 // Split stacked [T, dimA + dimB] -> A [T, dimA] and B [T, dimB] (for T > 1 stacked projections)
 void launch_qwen4_split_2d_bf16(
@@ -153,6 +160,18 @@ void launch_qwen4_deltanet_s_to_bf16_and_scale(
 void launch_qwen4_deltanet_chunk_out(
     const __nv_bfloat16* O_buf, __nv_bfloat16* out,
     int T_chunks, int num_v_heads, int head_dim, int chunk_size, cudaStream_t stream);
+
+// Fused inter-chunk recurrence (nc chunks of 64, head_dim=128) with register-resident FP32 state + m16n8k16 BF16 TC
+void launch_qwen4_deltanet_recurrence_tc(
+    float* state, __nv_bfloat16* U_buf, __nv_bfloat16* O_buf,
+    const __nv_bfloat16* W_buf, const __nv_bfloat16* Qs_buf, const __nv_bfloat16* Ks_buf,
+    const float* G_last, int num_v_heads, int num_chunks, cudaStream_t stream);
+
+// Fused chunk_out transpose ([H, T_chunks, 128]) + 1-centered RMSNorm * gate(z) -> out ([T_chunks, H, 128])
+void launch_qwen4_deltanet_chunk_out_rmsnorm_gated(
+    const __nv_bfloat16* O_buf, const __nv_bfloat16* z, const __nv_bfloat16* w,
+    __nv_bfloat16* out, int T_chunks, int num_v_heads, int head_dim, float eps, bool use_sigmoid,
+    cudaStream_t stream);
 
 // Restore BF16 DeltaNet snapshot -> FP32 state
 void launch_qwen4_bf16_to_f32(
