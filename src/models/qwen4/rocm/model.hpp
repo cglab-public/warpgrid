@@ -28,6 +28,7 @@ struct Qwen4HCWeights {
     __hip_bfloat16* input_mix_weight_down = nullptr; // [hc_lowrank, hc_count * D]
     __hip_bfloat16* input_mix_weight_up = nullptr;   // [hc_count * D, hc_lowrank]
     __hip_bfloat16* block_inject_weight = nullptr;   // [hc_count, hc_count * D] (null for final mixer)
+    __hip_bfloat16* down_inj_weight = nullptr;       // [hc_lowrank + hc_count, hc_count * D] stacked for 1-pass prefill GEMM
     Qwen4Nvfp4Weight down_fp4;
     Qwen4Nvfp4Weight up_fp4;
 };
@@ -336,6 +337,7 @@ public:
     __hip_bfloat16* d_hyper = nullptr;
     __hip_bfloat16* d_hyper_norm = nullptr;
     __hip_bfloat16* d_hc_down = nullptr;
+    __hip_bfloat16* d_hc_down_inj = nullptr;
     __hip_bfloat16* d_hc_up = nullptr;
     __hip_bfloat16* d_hc_inj = nullptr;
     __hip_bfloat16* d_mixed = nullptr;
@@ -356,6 +358,21 @@ public:
     __hip_bfloat16* d_lin_a = nullptr;
     __hip_bfloat16* d_lin_b = nullptr;
     __hip_bfloat16* d_lin_out = nullptr;
+
+    // Chunked DeltaNet prefill scratch (C=64)
+    __hip_bfloat16* d_dn_Q = nullptr;
+    __hip_bfloat16* d_dn_K = nullptr;
+    __hip_bfloat16* d_dn_Qs = nullptr;
+    __hip_bfloat16* d_dn_Ks = nullptr;
+    __hip_bfloat16* d_dn_Kbg = nullptr;
+    __hip_bfloat16* d_dn_Vb = nullptr;
+    float*          d_dn_G = nullptr;
+    float*          d_dn_Glast = nullptr;
+    float*          d_dn_beta = nullptr;
+    float*          d_dn_A = nullptr;
+    float*          d_dn_M = nullptr;
+    __hip_bfloat16* d_dn_Twy = nullptr;
+    __hip_bfloat16* d_dn_M_bf16 = nullptr;
 
     // Full attn + QSA scratch
     __hip_bfloat16* d_attn_qproj = nullptr;
@@ -378,6 +395,7 @@ public:
     int32_t*        d_moe_exp_cursors = nullptr;
     int32_t*        d_moe_sorted_tk = nullptr;
     int32_t*        d_moe_tk_to_sorted = nullptr;
+    int32_t*        d_moe_tile_buf = nullptr;
     __hip_bfloat16* d_moe_x_sorted = nullptr;
     __hip_bfloat16* d_moe_down_sorted = nullptr;
     int32_t*        d_verify_argmax = nullptr;

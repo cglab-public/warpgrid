@@ -666,6 +666,7 @@ __global__ void attn_res_kernel(
     }
 }
 
+template <bool USE_LDS>
 __global__ void attn_res_parN_wave64_kernel(
     const __hip_bfloat16* __restrict__ stack,
     int num_stack,
@@ -696,9 +697,9 @@ __global__ void attn_res_parN_wave64_kernel(
     __shared__ float s_inv_rms[16];
     __shared__ float s_weights[16];
     __shared__ float s_red[16];
-    __shared__ uint2 s_src[8][768];
+    __shared__ uint2 s_src[USE_LDS ? 8 : 1][USE_LDS ? 768 : 1];
 
-    const bool use_lds = (D4 <= 768 && (N + (addend ? 1 : 0)) <= 8);
+    const bool use_lds = USE_LDS && (D4 <= 768 && (N + (addend ? 1 : 0)) <= 8);
     const float4* q4 = reinterpret_cast<const float4*>(queries + (int64_t)q_idx * D);
     const uint2* add4 = addend ? reinterpret_cast<const uint2*>(addend + row_off) : nullptr;
 
@@ -882,9 +883,15 @@ void launch_attn_res(
 {
     int N = num_stack + 1;
     if (has_wave64() && (D & 3) == 0 && N >= 2 && N <= 8 && D <= 4096) {
-        hipLaunchKernelGGL(attn_res_parN_wave64_kernel, dim3(num_q, T), dim3(N * 64), 0, stream,
-                           stack, num_stack, stack_stride, last, addend,
-                           queries, norm_w, out_bf16, out_fp32, T, D, eps, pair_msg, pair_out);
+        if (T >= 64) {
+            hipLaunchKernelGGL((attn_res_parN_wave64_kernel<false>), dim3(num_q, T), dim3(N * 64), 0, stream,
+                               stack, num_stack, stack_stride, last, addend,
+                               queries, norm_w, out_bf16, out_fp32, T, D, eps, pair_msg, pair_out);
+        } else {
+            hipLaunchKernelGGL((attn_res_parN_wave64_kernel<true>), dim3(num_q, T), dim3(N * 64), 0, stream,
+                               stack, num_stack, stack_stride, last, addend,
+                               queries, norm_w, out_bf16, out_fp32, T, D, eps, pair_msg, pair_out);
+        }
         return;
     }
     hipLaunchKernelGGL(attn_res_kernel, dim3(num_q, T), dim3(256), 0, stream,

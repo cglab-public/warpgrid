@@ -518,6 +518,18 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         hc.up_fp4 = quantize_nvfp4(hc.input_mix_weight_up, cfg.hc_count * cfg.hidden_size, cfg.hc_lowrank);
         if (with_inject) {
             hc.block_inject_weight = load_bf16(prefix + ".block_inject_weight.weight");
+            int hc_D_l = cfg.hc_count * cfg.hidden_size;
+            int n_pad = (cfg.hc_lowrank + cfg.hc_count + 15) & ~15;
+            size_t down_elems = (size_t)cfg.hc_lowrank * hc_D_l;
+            size_t inj_elems  = (size_t)cfg.hc_count * hc_D_l;
+            size_t pad_elems  = (size_t)n_pad * hc_D_l;
+            hc.down_inj_weight = reinterpret_cast<__hip_bfloat16*>(
+                gpu_alloc(sizeof(__hip_bfloat16) * pad_elems));
+            Q4_HIP_CHECK(hipMemset(hc.down_inj_weight, 0, sizeof(__hip_bfloat16) * pad_elems));
+            Q4_HIP_CHECK(hipMemcpy(hc.down_inj_weight, hc.input_mix_weight_down,
+                                   sizeof(__hip_bfloat16) * down_elems, hipMemcpyDeviceToDevice));
+            Q4_HIP_CHECK(hipMemcpy(hc.down_inj_weight + down_elems, hc.block_inject_weight,
+                                   sizeof(__hip_bfloat16) * inj_elems, hipMemcpyDeviceToDevice));
         }
         return hc;
     };
@@ -727,7 +739,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     d_embed        = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * D));
     d_hyper        = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * hc_D));
     d_hyper_norm   = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * hc_D));
+    int hc_down_inj_pad = (cfg.hc_lowrank + cfg.hc_count + 15) & ~15;
     d_hc_down      = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * cfg.hc_lowrank));
+    d_hc_down_inj  = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * hc_down_inj_pad));
     d_hc_up        = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * hc_D));
     d_hc_inj       = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * cfg.hc_count));
     d_mixed        = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * D));
@@ -746,6 +760,26 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     d_lin_a        = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * lin_vh_loc));
     d_lin_b        = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * lin_vh_loc));
     d_lin_out      = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * val_dim_loc));
+
+    {
+        size_t max_chunks = std::max<size_t>(1, (T + 63) / 64);
+        size_t dn_HB = (size_t)lin_vh_loc * max_chunks;
+        size_t dn_T_pad = max_chunks * 64;
+        size_t dn_elems = (size_t)lin_vh_loc * dn_T_pad * cfg.linear_value_head_dim;
+        d_dn_Q      = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * dn_elems));
+        d_dn_K      = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * dn_elems));
+        d_dn_Qs     = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * dn_elems));
+        d_dn_Ks     = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * dn_elems));
+        d_dn_Kbg    = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * dn_elems));
+        d_dn_Vb     = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * dn_elems));
+        d_dn_G      = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * dn_HB * 64));
+        d_dn_Glast  = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * dn_HB));
+        d_dn_beta   = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * dn_HB * 64));
+        d_dn_A      = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * dn_HB * 64 * 64));
+        d_dn_M      = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * dn_HB * 64 * 64));
+        d_dn_Twy    = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * dn_HB * 64 * 64));
+        d_dn_M_bf16 = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * dn_HB * 64 * 64));
+    }
 
     int q_dim = q_dim_loc;
     int kv_dim = kv_dim_loc;
@@ -772,6 +806,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     d_moe_exp_cursors = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * E));
     d_moe_sorted_tk   = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * T * cfg.num_experts_per_tok));
     d_moe_tk_to_sorted= reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * T * cfg.num_experts_per_tok));
+    size_t max_moe_tiles = ((size_t)T * cfg.num_experts_per_tok + 63) / 64 + E;
+    d_moe_tile_buf    = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * (1 + 3 * max_moe_tiles)));
     d_moe_x_sorted    = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * cfg.num_experts_per_tok * D));
     d_moe_down_sorted = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * cfg.num_experts_per_tok * D));
     max_batch_logits  = std::max(8, max_slots * 8);
@@ -912,6 +948,22 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 num_kv_blocks, pool_gb, num_snapshots, snap_gb);
     }
 
+    // Warm up hipBLAS Tensile code objects (dense BF16 + strided-batched BF16->FP32/BF16) during load()
+    // so the first prefill request has zero cold-start Tensile load stall
+    gemm_bf16(16, 16, 16, d_embed, d_embed, d_mixed);
+    {
+        const float one = 1.0f, zero = 0.0f;
+        Q4_HIPBLAS_CHECK(hipblasGemmStridedBatchedEx(
+            hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N, 64, 64, 128,
+            &one, d_dn_K, HIP_R_16BF, 128, 64 * 128, d_dn_Q, HIP_R_16BF, 128, 64 * 128,
+            &zero, d_dn_A, HIP_R_32F, 64, 64 * 64, 1,
+            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+        Q4_HIPBLAS_CHECK(hipblasGemmStridedBatchedEx(
+            hipblas, HIPBLAS_OP_N, HIPBLAS_OP_N, 128, 64, 64,
+            &one, d_dn_Kbg, HIP_R_16BF, 128, 64 * 128, d_dn_Twy, HIP_R_16BF, 64, 64 * 64,
+            &zero, d_dn_Q, HIP_R_16BF, 128, 64 * 128, 1,
+            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+    }
     Q4_HIP_CHECK(hipStreamSynchronize(stream));
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr, "[warpgrid-qwen4-rocm] Loaded in %.2f s\n", load_s);
@@ -1146,16 +1198,23 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                 T, hc, D, cfg.hc_lowrank, stream);
         } else {
             if (fuse_prev_inject) {
-                launch_qwen4_hc_inject(d_hyper, d_sub_out, d_hc_inj, d_hyper, T, hc, D, stream);
+                launch_qwen4_hc_inject_rmsnorm(d_hyper, d_sub_out, d_hc_inj, w.hc_norm, d_hyper_norm, T, hc, D, cfg.rms_norm_eps, stream);
+            } else {
+                launch_qwen4_rmsnorm(d_hyper, w.hc_norm, d_hyper_norm, T, hc_D, D, cfg.rms_norm_eps, stream);
             }
-            launch_qwen4_rmsnorm(d_hyper, w.hc_norm, d_hyper_norm, T, hc_D, D, cfg.rms_norm_eps, stream);
-            linear_proj(T, cfg.hc_lowrank, hc_D, d_hyper_norm, w.input_mix_weight_down, w.down_fp4, d_hc_down);
-            launch_qwen4_hc_silu_scale(d_hc_down, T * cfg.hc_lowrank, 1.0f / (float)hc, stream);
+            if (compute_inject && w.down_inj_weight) {
+                int n_pad = (cfg.hc_lowrank + hc + 15) & ~15;
+                gemm_bf16(T, n_pad, hc_D, d_hyper_norm, w.down_inj_weight, d_hc_down_inj);
+                launch_qwen4_hc_silu_scale_split_inj(d_hc_down_inj, d_hc_down, d_hc_inj, T, cfg.hc_lowrank, hc, 1.0f / (float)hc, stream, n_pad);
+            } else {
+                linear_proj(T, cfg.hc_lowrank, hc_D, d_hyper_norm, w.input_mix_weight_down, w.down_fp4, d_hc_down);
+                launch_qwen4_hc_silu_scale(d_hc_down, T * cfg.hc_lowrank, 1.0f / (float)hc, stream);
+                if (compute_inject) {
+                    gemm_bf16(T, hc, hc_D, d_hyper_norm, w.block_inject_weight, d_hc_inj);
+                }
+            }
             linear_proj(T, hc_D, cfg.hc_lowrank, d_hc_down, w.input_mix_weight_up, w.up_fp4, d_hc_up);
             launch_qwen4_hc_mix(d_hyper_norm, d_hc_up, d_mixed, T, hc, D, stream);
-            if (compute_inject) {
-                gemm_bf16(T, hc, hc_D, d_hyper_norm, w.block_inject_weight, d_hc_inj);
-            }
         }
         sync_mark(prof.hc_ms, ev0, ev1);
     };
@@ -1218,15 +1277,92 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                 d_lin_qkv, lw.lin_conv1d_w, sl.lin_conv_state[lw.linear_idx], d_lin_qkv_conv,
                 T, lin_conv_dim, cfg.linear_conv_kernel_dim, stream,
                 save_verify_snaps ? sl.verify_conv_snaps[lw.linear_idx] : nullptr);
-            launch_qwen4_gated_delta_rule(
-                d_lin_qkv_conv, d_lin_a, d_lin_b, lw.lin_A_log, lw.lin_dt_bias,
-                sl.lin_ssm_state[lw.linear_idx], d_lin_out,
-                T, lin_kh_loc, lin_vh_loc, cfg.linear_value_head_dim, stream,
-                save_verify_snaps ? sl.verify_ssm_snaps[lw.linear_idx] : nullptr);
             bool use_sig = (cfg.output_gate_type == "sigmoid");
-            launch_qwen4_rmsnorm_gated(
-                d_lin_out, d_lin_z, lw.lin_norm_w, d_lin_out,
-                T * lin_vh_loc, cfg.linear_value_head_dim, cfg.rms_norm_eps, use_sig, stream);
+            if (!save_verify_snaps && T >= 64 && cfg.linear_value_head_dim == 128 && qwen4_rocm_supports_chunked_deltanet()) {
+                constexpr int C = 64;
+                const int H = lin_vh_loc;
+                const int HD = 128;
+                const int nc = T / C;
+                const int T_chunks = nc * C;
+                const int HB = H * nc;
+                float* S_ptr = sl.lin_ssm_state[lw.linear_idx];
+
+                launch_qwen4_deltanet_chunk_prep(
+                    d_lin_qkv_conv, d_lin_a, d_lin_b, lw.lin_A_log, lw.lin_dt_bias,
+                    d_dn_Q, d_dn_K, d_dn_Qs, d_dn_Ks, d_dn_Kbg, d_dn_Vb, d_dn_G, d_dn_Glast, d_dn_beta,
+                    T_chunks, lin_kh_loc, H, HD, C, stream);
+
+                const float one = 1.0f, zero = 0.0f;
+                const long long s_CD = (long long)C * HD;
+                const long long s_CC = (long long)C * C;
+
+                Q4_HIPBLAS_CHECK(hipblasGemmStridedBatchedEx(
+                    hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N, C, C, HD,
+                    &one, d_dn_K, HIP_R_16BF, HD, s_CD, d_dn_K, HIP_R_16BF, HD, s_CD,
+                    &zero, d_dn_A, HIP_R_32F, C, s_CC, HB,
+                    HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+                Q4_HIPBLAS_CHECK(hipblasGemmStridedBatchedEx(
+                    hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N, C, C, HD,
+                    &one, d_dn_K, HIP_R_16BF, HD, s_CD, d_dn_Q, HIP_R_16BF, HD, s_CD,
+                    &zero, d_dn_M, HIP_R_32F, C, s_CC, HB,
+                    HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+
+                launch_qwen4_deltanet_chunk_wy_solve(d_dn_A, d_dn_M, d_dn_Twy, d_dn_M_bf16, d_dn_G, d_dn_beta, H, nc, C, stream);
+
+                __hip_bfloat16* d_dn_W = d_dn_Q;
+                __hip_bfloat16* d_dn_U = d_dn_K;
+                __hip_bfloat16* d_dn_O = d_dn_Vb;
+                Q4_HIPBLAS_CHECK(hipblasGemmStridedBatchedEx(
+                    hipblas, HIPBLAS_OP_N, HIPBLAS_OP_N, HD, C, C,
+                    &one, d_dn_Kbg, HIP_R_16BF, HD, s_CD, d_dn_Twy, HIP_R_16BF, C, s_CC,
+                    &zero, d_dn_W, HIP_R_16BF, HD, s_CD, HB,
+                    HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+                Q4_HIPBLAS_CHECK(hipblasGemmStridedBatchedEx(
+                    hipblas, HIPBLAS_OP_N, HIPBLAS_OP_N, HD, C, C,
+                    &one, d_dn_Vb, HIP_R_16BF, HD, s_CD, d_dn_Twy, HIP_R_16BF, C, s_CC,
+                    &zero, d_dn_U, HIP_R_16BF, HD, s_CD, HB,
+                    HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+
+                launch_qwen4_deltanet_recurrence_gfx950(
+                    S_ptr, d_dn_U, d_dn_O, d_dn_W, d_dn_Qs, d_dn_Ks, d_dn_Glast, H, nc, stream);
+
+                Q4_HIPBLAS_CHECK(hipblasGemmStridedBatchedEx(
+                    hipblas, HIPBLAS_OP_N, HIPBLAS_OP_N, HD, C, C,
+                    &one, d_dn_U, HIP_R_16BF, HD, s_CD, d_dn_M_bf16, HIP_R_16BF, C, s_CC,
+                    &one, d_dn_O, HIP_R_16BF, HD, s_CD, HB,
+                    HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+
+                launch_qwen4_deltanet_chunk_out_rmsnorm_gated(
+                    d_dn_O, d_lin_z, lw.lin_norm_w, d_lin_out,
+                    T_chunks, H, HD, cfg.rms_norm_eps, use_sig, stream);
+
+                int rem = T - T_chunks;
+                if (rem > 0) {
+                    launch_qwen4_gated_delta_rule(
+                        d_lin_qkv_conv + (size_t)T_chunks * lin_conv_dim,
+                        d_lin_a + (size_t)T_chunks * H,
+                        d_lin_b + (size_t)T_chunks * H,
+                        lw.lin_A_log, lw.lin_dt_bias,
+                        S_ptr,
+                        d_lin_out + (size_t)T_chunks * val_dim,
+                        rem, lin_kh_loc, H, HD, stream, nullptr);
+                    launch_qwen4_rmsnorm_gated(
+                        d_lin_out + (size_t)T_chunks * val_dim,
+                        d_lin_z + (size_t)T_chunks * val_dim,
+                        lw.lin_norm_w,
+                        d_lin_out + (size_t)T_chunks * val_dim,
+                        rem * H, HD, cfg.rms_norm_eps, use_sig, stream);
+                }
+            } else {
+                launch_qwen4_gated_delta_rule(
+                    d_lin_qkv_conv, d_lin_a, d_lin_b, lw.lin_A_log, lw.lin_dt_bias,
+                    sl.lin_ssm_state[lw.linear_idx], d_lin_out,
+                    T, lin_kh_loc, lin_vh_loc, cfg.linear_value_head_dim, stream,
+                    save_verify_snaps ? sl.verify_ssm_snaps[lw.linear_idx] : nullptr);
+                launch_qwen4_rmsnorm_gated(
+                    d_lin_out, d_lin_z, lw.lin_norm_w, d_lin_out,
+                    T * lin_vh_loc, cfg.linear_value_head_dim, cfg.rms_norm_eps, use_sig, stream);
+            }
             sync_mark(prof.deltanet_ms, ev0, ev1);
 
             mark_start();
@@ -1289,7 +1425,7 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                 d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
                 d_moe_sorted_tk, d_moe_tk_to_sorted,
                 d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
-                d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc);
+                d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc, d_moe_tile_buf);
         } else {
             launch_qwen4_moe_nvfp4(
                 d_mixed, d_topk_ids, d_topk_weights,
@@ -1659,16 +1795,23 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
                 T, hc, D, cfg.hc_lowrank, stream);
         } else {
             if (fuse_prev_inject) {
-                launch_qwen4_hc_inject(d_hyper, d_sub_out, d_hc_inj, d_hyper, T, hc, D, stream);
+                launch_qwen4_hc_inject_rmsnorm(d_hyper, d_sub_out, d_hc_inj, w.hc_norm, d_hyper_norm, T, hc, D, cfg.rms_norm_eps, stream);
+            } else {
+                launch_qwen4_rmsnorm(d_hyper, w.hc_norm, d_hyper_norm, T, hc_D, D, cfg.rms_norm_eps, stream);
             }
-            launch_qwen4_rmsnorm(d_hyper, w.hc_norm, d_hyper_norm, T, hc_D, D, cfg.rms_norm_eps, stream);
-            linear_proj(T, cfg.hc_lowrank, hc_D, d_hyper_norm, w.input_mix_weight_down, w.down_fp4, d_hc_down);
-            launch_qwen4_hc_silu_scale(d_hc_down, T * cfg.hc_lowrank, 1.0f / (float)hc, stream);
+            if (compute_inject && w.down_inj_weight) {
+                int n_pad = (cfg.hc_lowrank + hc + 15) & ~15;
+                gemm_bf16(T, n_pad, hc_D, d_hyper_norm, w.down_inj_weight, d_hc_down_inj);
+                launch_qwen4_hc_silu_scale_split_inj(d_hc_down_inj, d_hc_down, d_hc_inj, T, cfg.hc_lowrank, hc, 1.0f / (float)hc, stream, n_pad);
+            } else {
+                linear_proj(T, cfg.hc_lowrank, hc_D, d_hyper_norm, w.input_mix_weight_down, w.down_fp4, d_hc_down);
+                launch_qwen4_hc_silu_scale(d_hc_down, T * cfg.hc_lowrank, 1.0f / (float)hc, stream);
+                if (compute_inject) {
+                    gemm_bf16(T, hc, hc_D, d_hyper_norm, w.block_inject_weight, d_hc_inj);
+                }
+            }
             linear_proj(T, hc_D, cfg.hc_lowrank, d_hc_down, w.input_mix_weight_up, w.up_fp4, d_hc_up);
             launch_qwen4_hc_mix(d_hyper_norm, d_hc_up, d_mixed, T, hc, D, stream);
-            if (compute_inject) {
-                gemm_bf16(T, hc, hc_D, d_hyper_norm, w.block_inject_weight, d_hc_inj);
-            }
         }
     };
 
@@ -2031,16 +2174,23 @@ void Qwen4Model::forward_batch_hidden(
                 T, hc, D, cfg.hc_lowrank, stream);
         } else {
             if (fuse_prev_inject) {
-                launch_qwen4_hc_inject(d_hyper, d_sub_out, d_hc_inj, d_hyper, T, hc, D, stream);
+                launch_qwen4_hc_inject_rmsnorm(d_hyper, d_sub_out, d_hc_inj, w.hc_norm, d_hyper_norm, T, hc, D, cfg.rms_norm_eps, stream);
+            } else {
+                launch_qwen4_rmsnorm(d_hyper, w.hc_norm, d_hyper_norm, T, hc_D, D, cfg.rms_norm_eps, stream);
             }
-            launch_qwen4_rmsnorm(d_hyper, w.hc_norm, d_hyper_norm, T, hc_D, D, cfg.rms_norm_eps, stream);
-            linear_proj(T, cfg.hc_lowrank, hc_D, d_hyper_norm, w.input_mix_weight_down, w.down_fp4, d_hc_down);
-            launch_qwen4_hc_silu_scale(d_hc_down, T * cfg.hc_lowrank, 1.0f / (float)hc, stream);
+            if (compute_inject && w.down_inj_weight) {
+                int n_pad = (cfg.hc_lowrank + hc + 15) & ~15;
+                gemm_bf16(T, n_pad, hc_D, d_hyper_norm, w.down_inj_weight, d_hc_down_inj);
+                launch_qwen4_hc_silu_scale_split_inj(d_hc_down_inj, d_hc_down, d_hc_inj, T, cfg.hc_lowrank, hc, 1.0f / (float)hc, stream, n_pad);
+            } else {
+                linear_proj(T, cfg.hc_lowrank, hc_D, d_hyper_norm, w.input_mix_weight_down, w.down_fp4, d_hc_down);
+                launch_qwen4_hc_silu_scale(d_hc_down, T * cfg.hc_lowrank, 1.0f / (float)hc, stream);
+                if (compute_inject) {
+                    gemm_bf16(T, hc, hc_D, d_hyper_norm, w.block_inject_weight, d_hc_inj);
+                }
+            }
             linear_proj(T, hc_D, cfg.hc_lowrank, d_hc_down, w.input_mix_weight_up, w.up_fp4, d_hc_up);
             launch_qwen4_hc_mix(d_hyper_norm, d_hc_up, d_mixed, T, hc, D, stream);
-            if (compute_inject) {
-                gemm_bf16(T, hc, hc_D, d_hyper_norm, w.block_inject_weight, d_hc_inj);
-            }
         }
     };
 
@@ -2165,7 +2315,7 @@ void Qwen4Model::forward_batch_hidden(
                 d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
                 d_moe_sorted_tk, d_moe_tk_to_sorted,
                 d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
-                d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc);
+                d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc, d_moe_tile_buf);
         } else {
             launch_qwen4_moe_nvfp4(
                 d_mixed, d_topk_ids, d_topk_weights,

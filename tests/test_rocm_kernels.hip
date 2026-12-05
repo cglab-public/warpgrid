@@ -2810,9 +2810,14 @@ static void test_qwen4_rocm_kernels_parity() {
         ink::launch_qwen4_moe_router(d_rlog, d_ids, d_w, T, E, K, true, nullptr);
         ink::launch_qwen4_moe_nvfp4(d_x, d_ids, d_w, d_wg, d_wg_sc, d_wg_gs, d_wu, d_wu_sc, d_wu_gs,
                                     d_wd, d_wd_sc, d_wd_gs, d_act, d_out_dec, T, D, inter, K, nullptr, 0, E);
+        int32_t* d_tile_buf = nullptr;
+        size_t max_tiles = ((size_t)T * K + 63) / 64 + E;
+        CHECK_HIP(hipMalloc(&d_tile_buf, sizeof(int32_t) * (1 + 3 * max_tiles)));
         ink::launch_qwen4_moe_nvfp4_prefill(d_x, d_ids, d_w, d_wg, d_wg_sc, d_wg_gs, d_wu, d_wu_sc, d_wu_gs,
                                             d_wd, d_wd_sc, d_wd_gs, d_cnt, d_off, d_cur, d_stk, d_t2s,
-                                            d_xs, d_act, d_ds, d_out_pre, T, E, D, inter, K, nullptr, 0, E);
+                                            d_xs, d_act, d_ds, d_out_pre, T, E, D, inter, K, nullptr, 0, E, d_tile_buf);
+        CHECK_HIP(hipDeviceSynchronize());
+        CHECK_HIP(hipFree(d_tile_buf));
         ink::launch_qwen4_add_gated_shared(d_out_dec, d_sh_out, d_sh_gl, T, D, nullptr);
         ink::launch_qwen4_add_gated_shared(d_out_pre, d_sh_out, d_sh_gl, T, D, nullptr);
         CHECK_HIP(hipDeviceSynchronize());

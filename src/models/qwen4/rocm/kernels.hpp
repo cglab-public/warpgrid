@@ -15,6 +15,12 @@ void launch_qwen4_rmsnorm(
 void launch_qwen4_hc_silu_scale(
     __hip_bfloat16* x, int n, float inv_hc, hipStream_t stream);
 
+// 1b. Split stacked [T, in_stride] -> hc_down = silu(x * inv_hc), hc_inj = raw
+void launch_qwen4_hc_silu_scale_split_inj(
+    const __hip_bfloat16* down_inj, __hip_bfloat16* hc_down, __hip_bfloat16* hc_inj,
+    int T, int lowrank, int hc_count, float inv_hc, hipStream_t stream,
+    int in_stride = 0);
+
 // 2. Mix: mixed[t, d] = mean_{s=0..hc-1}( sigmoid(up[t, s*D + d]) * x_norm[t, s*D + d] )
 void launch_qwen4_hc_mix(
     const __hip_bfloat16* x_norm, const __hip_bfloat16* up_logits, __hip_bfloat16* mixed_out,
@@ -25,6 +31,13 @@ void launch_qwen4_hc_inject(
     const __hip_bfloat16* hyper_in, const __hip_bfloat16* sub_out,
     const __hip_bfloat16* inj_logits, __hip_bfloat16* hyper_out,
     int T, int hc_count, int D, hipStream_t stream);
+
+// 3b. Fused HC inject (in-place on hyper) + grouped (1+w) RMSNorm -> hyper_norm_out
+void launch_qwen4_hc_inject_rmsnorm(
+    __hip_bfloat16* hyper, const __hip_bfloat16* sub_out,
+    const __hip_bfloat16* inj_logits, const __hip_bfloat16* next_norm_w,
+    __hip_bfloat16* hyper_norm_out,
+    int T, int hc_count, int D, float eps, hipStream_t stream);
 
 // Repeat [T, D] -> [T, hc_count * D]
 void launch_qwen4_repeat_hc(
@@ -75,6 +88,32 @@ void launch_qwen4_gated_delta_rule(
     float* state, __hip_bfloat16* out,
     int T, int num_k_heads, int num_v_heads, int head_dim, hipStream_t stream,
     float* snap_states = nullptr);
+
+// Chunked WY-representation Gated DeltaNet Prefill (C=64, head_dim=128, CDNA 4 gfx950 MFMA)
+bool qwen4_rocm_supports_chunked_deltanet();
+
+void launch_qwen4_deltanet_chunk_prep(
+    const __hip_bfloat16* qkv_conv, const __hip_bfloat16* a, const __hip_bfloat16* b,
+    const __hip_bfloat16* A_log, const __hip_bfloat16* dt_bias,
+    __hip_bfloat16* Q_buf, __hip_bfloat16* K_buf, __hip_bfloat16* Q_scaled, __hip_bfloat16* K_scaled,
+    __hip_bfloat16* K_beta_g, __hip_bfloat16* V_beta, float* G_buf, float* G_last, float* beta_buf,
+    int T_chunks, int num_k_heads, int num_v_heads, int head_dim, int chunk_size, hipStream_t stream);
+
+void launch_qwen4_deltanet_chunk_wy_solve(
+    const float* A_raw, const float* M_raw,
+    __hip_bfloat16* T_wy_out, __hip_bfloat16* M_out,
+    const float* G_buf, const float* beta_buf,
+    int num_v_heads, int num_chunks, int chunk_size, hipStream_t stream);
+
+void launch_qwen4_deltanet_recurrence_gfx950(
+    float* state, __hip_bfloat16* U_buf, __hip_bfloat16* O_buf,
+    const __hip_bfloat16* W_buf, const __hip_bfloat16* Qs_buf, const __hip_bfloat16* Ks_buf,
+    const float* G_last, int num_v_heads, int num_chunks, hipStream_t stream);
+
+void launch_qwen4_deltanet_chunk_out_rmsnorm_gated(
+    const __hip_bfloat16* O_buf, const __hip_bfloat16* z, const __hip_bfloat16* w,
+    __hip_bfloat16* out, int T_chunks, int num_v_heads, int head_dim, float eps, bool use_sigmoid,
+    hipStream_t stream);
 
 // Bulk BF16 -> FP32 conversion
 void launch_qwen4_bf16_to_f32(
@@ -223,7 +262,8 @@ void launch_qwen4_moe_nvfp4_prefill(
     __hip_bfloat16* d_down_sorted,
     __hip_bfloat16* out,
     int T, int E, int D, int inter, int K, hipStream_t stream,
-    int e_start = 0, int e_count = -1);
+    int e_start = 0, int e_count = -1,
+    int32_t* d_tile_buf = nullptr);
 
 // Shared expert SiLU(gate) * up and final sigmoid(shared_gate) * down + routed_out
 void launch_qwen4_swiglu(
