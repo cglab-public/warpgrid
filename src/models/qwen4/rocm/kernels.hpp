@@ -21,6 +21,31 @@ void launch_qwen4_hc_silu_scale_split_inj(
     int T, int lowrank, int hc_count, float inv_hc, hipStream_t stream,
     int in_stride = 0);
 
+// Vectorized 4-way row-split [T, N0+N1+N2+N3] -> y0[T,N0], y1[T,N1], y2[T,N2], y3[T,N3]
+void launch_qwen4_split_4way(
+    const __hip_bfloat16* src,
+    __hip_bfloat16* y0, int N0,
+    __hip_bfloat16* y1, int N1,
+    __hip_bfloat16* y2, int N2,
+    __hip_bfloat16* y3, int N3,
+    int T, hipStream_t stream);
+
+// Pre-swizzle BF16 weight [N, K] into wave64 16x16x32 MFMA layout [N/16, K/32, 64] of uint4 (1024B/wave64!)
+void launch_qwen4_swizzle_bf16_mfma(
+    const __hip_bfloat16* w_in, __hip_bfloat16* w_out, int N, int K, hipStream_t stream);
+
+// Fused gfx950 split-K MFMA HC down + SiLU/scale + inject split -> hc_down & hc_inj
+void launch_qwen4_hc_down_silu_inj_mfma(
+    const __hip_bfloat16* hyper_norm, const __hip_bfloat16* w_down_inj_swz,
+    float* d_part_buf, __hip_bfloat16* hc_down, __hip_bfloat16* hc_inj,
+    int T, int hc_count, int D, int lowrank, float inv_hc, hipStream_t stream);
+
+// Fused gfx950 MFMA HC up + sigmoid * hyper_norm + stream mean -> mixed_out (zero d_hc_up, zero hc_mix!)
+void launch_qwen4_hc_up_mix_mfma(
+    const __hip_bfloat16* hc_down, const __hip_bfloat16* w_up_swz,
+    const __hip_bfloat16* hyper_norm, __hip_bfloat16* mixed_out,
+    int T, int hc_count, int D, int lowrank, hipStream_t stream);
+
 // 2. Mix: mixed[t, d] = mean_{s=0..hc-1}( sigmoid(up[t, s*D + d]) * x_norm[t, s*D + d] )
 void launch_qwen4_hc_mix(
     const __hip_bfloat16* x_norm, const __hip_bfloat16* up_logits, __hip_bfloat16* mixed_out,
@@ -130,7 +155,8 @@ void launch_qwen4_hc_mean(
 // 1-centered RMSNorm * sigmoid(z) (or silu(z)) per head_dim=128
 void launch_qwen4_rmsnorm_gated(
     const __hip_bfloat16* x, const __hip_bfloat16* z, const __hip_bfloat16* w,
-    __hip_bfloat16* out, int rows, int head_dim, float eps, bool use_sigmoid, hipStream_t stream);
+    __hip_bfloat16* out, int rows, int head_dim, float eps, bool use_sigmoid, hipStream_t stream,
+    int z_tok_stride = 0, int num_heads = 0);
 
 // Full Attention: split q_proj [T, Hq, 2*HD] -> Q [T, Hq, HD] & gate [T, Hq, HD],
 // apply (1+w) q_norm / k_norm, partial RoPE (rotary_dim=64, theta=1e7), write K/V into cache at start_pos
@@ -265,10 +291,59 @@ void launch_qwen4_moe_nvfp4_prefill(
     int e_start = 0, int e_count = -1,
     int32_t* d_tile_buf = nullptr);
 
+// Pre-swizzle NVFP4 weights & scales into 100%-coalesced wave64 16x16x32 MFMA layout
+void launch_qwen4_swizzle_nvfp4_mfma(
+    const uint8_t* w_in, const uint8_t* sc_in,
+    uint8_t* w_out, uint8_t* sc_out,
+    int E, int N, int K, hipStream_t stream);
+
+// Pre-swizzle & interleave gate+up NVFP4 weights into uint2 {wg, wu} and uint16_t {sg, su} for 2x wider loads!
+void launch_qwen4_swizzle_nvfp4_gu_mfma(
+    const uint8_t* wg_in, const uint8_t* sg_in,
+    const uint8_t* wu_in, const uint8_t* su_in,
+    uint8_t* wgu_out, uint8_t* sgu_out,
+    int E, int N, int K, hipStream_t stream);
+
+// Lean BM=16 grouped MFMA NVFP4 MoE for batched decode (T=8..128, gfx950) with optional fused shared+HC epilogue
+void launch_qwen4_moe_nvfp4_grouped_bm16(
+    const __hip_bfloat16* x,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w_gu_swz, const uint8_t* w_gu_sc_swz, const float* w_gate_gs, const float* w_up_gs,
+    const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
+    int32_t* d_exp_offsets,
+    int32_t* d_sorted_tk,
+    int32_t* d_tk_to_sorted,
+    int32_t* d_tile_buf,
+    __hip_bfloat16* act_buf,
+    __hip_bfloat16* d_down_sorted,
+    __hip_bfloat16* out_or_null,
+    const __hip_bfloat16* shared_out,
+    const __hip_bfloat16* shared_glogit,
+    __hip_bfloat16* hyper_inout,
+    const __hip_bfloat16* hc_inj_logits,
+    int hc_count,
+    int T, int E, int D, int inter, int K, hipStream_t stream,
+    int e_start = 0, int e_count = -1,
+    const __hip_bfloat16* shared_act = nullptr,
+    const __hip_bfloat16* shared_down_swz = nullptr,
+    int sh_inter = 0);
+
 // Shared expert SiLU(gate) * up and final sigmoid(shared_gate) * down + routed_out
 void launch_qwen4_swiglu(
     const __hip_bfloat16* gate, const __hip_bfloat16* up, __hip_bfloat16* out,
     int n, hipStream_t stream);
+
+// Fused router + shared_swiglu_split from stacked [T, E + 2*sh_inter + 16] -> topk_ids, topk_weights, sh_act, sh_glogit
+void launch_qwen4_router_and_shared_swiglu(
+    const __hip_bfloat16* stacked,
+    int32_t* topk_ids, float* topk_weights,
+    __hip_bfloat16* sh_act, __hip_bfloat16* sh_glogit,
+    int T, int E, int K, bool norm_topk_prob, int sh_inter, int stride, hipStream_t stream);
+
+// Fused split+SwiGLU from stacked [T, 2*sh_inter + 16] -> sh_act[T, sh_inter] & sh_glogit[T]
+void launch_qwen4_shared_swiglu_split(
+    const __hip_bfloat16* stacked, __hip_bfloat16* sh_act, __hip_bfloat16* sh_glogit,
+    int T, int sh_inter, int stride, hipStream_t stream);
 
 void launch_qwen4_add_gated_shared(
     __hip_bfloat16* moe_out, const __hip_bfloat16* shared_out,
@@ -410,7 +485,8 @@ void launch_qwen4_causal_conv1d_silu_batch(
     __hip_bfloat16* const* d_states,
     __hip_bfloat16* out,
     int B, int L, int C, int ksize, hipStream_t stream,
-    __hip_bfloat16* const* d_snap_states = nullptr);
+    __hip_bfloat16* const* d_snap_states = nullptr,
+    int x_stride = 0);
 
 void launch_qwen4_gated_delta_rule_batch(
     const __hip_bfloat16* qkv_conv,
@@ -421,7 +497,8 @@ void launch_qwen4_gated_delta_rule_batch(
     float* const* d_states,
     __hip_bfloat16* out,
     int B, int L, int num_k_heads, int num_v_heads, int head_dim, hipStream_t stream,
-    float* const* d_snap_states = nullptr);
+    float* const* d_snap_states = nullptr,
+    int ab_stride = 0);
 
 void launch_qwen4_attn_qk_prep_batch(
     const __hip_bfloat16* q_proj_out,
@@ -432,7 +509,8 @@ void launch_qwen4_attn_qk_prep_batch(
     __hip_bfloat16* const* d_k_caches, __hip_bfloat16* const* d_v_caches,
     int B, int L, const int32_t* d_positions,
     int Hq, int Hkv, int head_dim, int rotary_dim, float rope_theta, float eps,
-    hipStream_t stream);
+    hipStream_t stream,
+    int qkv_stride = 0);
 
 void launch_qwen4_qsa_k_compress_batch(
     const __hip_bfloat16* idx_qk, const __hip_bfloat16* k_norm_w,
@@ -440,13 +518,15 @@ void launch_qwen4_qsa_k_compress_batch(
     int B, int L, const int32_t* d_positions,
     int n_heads, int head_dim, int rotary_dim, int compress_ratio,
     float rope_theta, float eps, hipStream_t stream,
-    __hip_bfloat16* const* d_snap_tails = nullptr);
+    __hip_bfloat16* const* d_snap_tails = nullptr,
+    int in_stride = 0);
 
 void launch_qwen4_dense_attn_batch(
     const __hip_bfloat16* q, const __hip_bfloat16* gate,
     __hip_bfloat16* const* d_k_caches, __hip_bfloat16* const* d_v_caches,
     __hip_bfloat16* out, int B, int L, const int32_t* d_positions,
-    int Hq, int Hkv, int head_dim, hipStream_t stream);
+    int Hq, int Hkv, int head_dim, hipStream_t stream,
+    float* d_split_buf = nullptr, int split_cap_ts = 0);
 
 // ---------------------------------------------------------------------------
 // Qwen4 DFlash2 helper kernels

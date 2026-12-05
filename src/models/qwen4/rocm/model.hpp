@@ -9,7 +9,9 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
+#include <hipblaslt/hipblaslt.h>
 #include <cstdint>
+#include <unordered_map>
 #include <random>
 #include <string>
 #include <vector>
@@ -29,6 +31,8 @@ struct Qwen4HCWeights {
     __hip_bfloat16* input_mix_weight_up = nullptr;   // [hc_count * D, hc_lowrank]
     __hip_bfloat16* block_inject_weight = nullptr;   // [hc_count, hc_count * D] (null for final mixer)
     __hip_bfloat16* down_inj_weight = nullptr;       // [hc_lowrank + hc_count, hc_count * D] stacked for 1-pass prefill GEMM
+    __hip_bfloat16* down_inj_swz = nullptr;          // gfx950 wave64 16x16x32 MFMA pre-swizzled down+inj weight
+    __hip_bfloat16* up_swz_weight = nullptr;         // gfx950 wave64 16x16x32 MFMA pre-swizzled up weight for fused hc_up_mix
     Qwen4Nvfp4Weight down_fp4;
     Qwen4Nvfp4Weight up_fp4;
 };
@@ -71,6 +75,7 @@ struct Qwen4LayerWeights {
     __hip_bfloat16* lin_in_proj_z = nullptr;   // [4096, 2048]
     __hip_bfloat16* lin_in_proj_a = nullptr;   // [32, 2048]
     __hip_bfloat16* lin_in_proj_b = nullptr;   // [32, 2048]
+    __hip_bfloat16* lin_in_proj_qkvzab = nullptr; // [12352, 2048] stacked for 1-GEMM batched decode/prefill
     __hip_bfloat16* lin_norm_w = nullptr;      // [128]
     __hip_bfloat16* lin_out_proj = nullptr;    // [2048, 4096]
     Qwen4Nvfp4Weight lin_qkv_fp4;
@@ -85,6 +90,7 @@ struct Qwen4LayerWeights {
     __hip_bfloat16* attn_q_norm = nullptr; // [256]
     __hip_bfloat16* attn_k_norm = nullptr; // [256]
     __hip_bfloat16* idx_qk_proj = nullptr; // [640, 2048]
+    __hip_bfloat16* attn_qkvi_proj = nullptr; // [9856, 2048] stacked for 1-GEMM batched decode/prefill
     __hip_bfloat16* idx_q_norm = nullptr;  // [128]
     __hip_bfloat16* idx_k_norm = nullptr;  // [128]
     Qwen4Nvfp4Weight attn_q_fp4;
@@ -98,7 +104,9 @@ struct Qwen4LayerWeights {
     __hip_bfloat16* shared_gate_proj = nullptr;   // [512, 2048]
     __hip_bfloat16* shared_up_proj = nullptr;     // [512, 2048]
     __hip_bfloat16* shared_down_proj = nullptr;   // [2048, 512]
+    __hip_bfloat16* shared_down_swz = nullptr;    // gfx950 wave64 16x16x32 MFMA pre-swizzled shared_down_proj
     __hip_bfloat16* shared_expert_gate = nullptr; // [1, 2048]
+    __hip_bfloat16* shared_gu_glogit = nullptr;   // [256 + 512 + 512 + 16, 2048] stacked router+shared_gu+glogit for 1-GEMM batched decode
     Qwen4Nvfp4Weight shared_gate_fp4;
     Qwen4Nvfp4Weight shared_up_fp4;
     Qwen4Nvfp4Weight shared_down_fp4;
@@ -113,6 +121,11 @@ struct Qwen4LayerWeights {
     uint8_t* w_down = nullptr;    // [256, 2048, 256]
     uint8_t* w_down_sc = nullptr; // [256, 2048, 32]
     float*   w_down_gs = nullptr; // [256]
+    // Optional gfx950 wave64 16x16x32 MFMA pre-swizzled MoE weights (interleaved uint2 gate+up & down!)
+    uint8_t* w_gu_swz = nullptr;
+    uint8_t* w_gu_sc_swz = nullptr;
+    uint8_t* w_down_swz = nullptr;
+    uint8_t* w_down_sc_swz = nullptr;
 };
 
 struct Qwen4Df2LayerRocm {
@@ -280,6 +293,16 @@ public:
     Qwen4Config cfg;
     SafetensorsFile st;
     hipblasHandle_t hipblas = nullptr;
+    hipblasLtHandle_t hipblaslt = nullptr;
+    void* d_hipblaslt_ws = nullptr;
+    size_t hipblaslt_ws_bytes = 0;
+    struct LtPlan {
+        hipblasLtMatmulDesc_t op = nullptr;
+        hipblasLtMatrixLayout_t dB = nullptr, dA = nullptr, dC = nullptr;
+        hipblasLtMatmulAlgo_t algo{};
+        bool valid = false;
+    };
+    std::unordered_map<uint64_t, LtPlan> lt_bf16_plans;
     hipStream_t stream = nullptr;
 
     // Public knobs matching OpenAIServer<Qwen4Model> and main.cpp
@@ -346,6 +369,7 @@ public:
     __hip_bfloat16* d_hyper_norm = nullptr;
     __hip_bfloat16* d_hc_down = nullptr;
     __hip_bfloat16* d_hc_down_inj = nullptr;
+    float*          d_hc_down_part = nullptr; // [4, max_batch_tokens, 528] split-K partial buffer for hc_down_silu_inj_mfma
     __hip_bfloat16* d_hc_up = nullptr;
     __hip_bfloat16* d_hc_inj = nullptr;
     __hip_bfloat16* d_hc_inj_alt = nullptr;
@@ -362,6 +386,7 @@ public:
 
     // Linear attn scratch
     __hip_bfloat16* d_lin_qkv = nullptr;
+    __hip_bfloat16* d_lin_qkvzab = nullptr;
     __hip_bfloat16* d_lin_qkv_conv = nullptr;
     __hip_bfloat16* d_lin_z = nullptr;
     __hip_bfloat16* d_lin_a = nullptr;
@@ -385,6 +410,7 @@ public:
 
     // Full attn + QSA scratch
     __hip_bfloat16* d_attn_qproj = nullptr;
+    __hip_bfloat16* d_attn_qkvi = nullptr;
     __hip_bfloat16* d_attn_q = nullptr;
     __hip_bfloat16* d_attn_gate = nullptr;
     __hip_bfloat16* d_attn_k = nullptr;
@@ -395,6 +421,7 @@ public:
     float*          d_qsa_scores = nullptr;
     int32_t*        d_qsa_sel = nullptr;
     float*          d_attn_split = nullptr;
+    int             attn_split_cap_ts = 0;
 
     // MoE scratch
     __hip_bfloat16* d_router_logits = nullptr;
