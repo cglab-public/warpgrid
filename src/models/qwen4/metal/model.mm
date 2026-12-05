@@ -354,6 +354,7 @@ struct Qwen4Model::Impl {
     id<MTLComputePipelineState> pso_qsa_k_compress_snaps = nil;
     id<MTLComputePipelineState> pso_argmax_batch = nil;
     id<MTLComputePipelineState> pso_df2_concat_taps = nil;
+    id<MTLComputePipelineState> pso_bf16_copy = nil;
     id<MTLComputePipelineState> pso_df2_store_ring_kv = nil;
     // Shared kernels from kernels.metal used by DFlash2
     id<MTLComputePipelineState> pso_df2_rmsnorm = nil;
@@ -470,6 +471,7 @@ struct Qwen4Model::Impl {
     float df2_rope_theta = 10000000.0f;
     float df2_eps = 1e-6f;
     std::vector<int> df2_target_layer_ids = {19, 23, 27, 31, 35};
+    int df2_tap_mode = 1; // 1 = next-layer attn_hc pre-mix (matches CUDA/ROCm), 0 = 4-stream hc_mean
     int df2_aux_stride = 0; // = max_batch_tokens
     id<MTLBuffer> b_aux_taps = nil; // [n_taps, max_batch_tokens, D] BF16
 
@@ -725,7 +727,11 @@ struct Qwen4Model::Impl {
         pso_qsa_k_compress_snaps = make_pso("qwen4_qsa_k_compress_snaps_kernel");
         pso_argmax_batch = make_pso("qwen4_argmax_batch_kernel");
         pso_df2_concat_taps = make_pso("qwen4_df2_concat_taps_kernel");
+        pso_bf16_copy = make_pso("qwen4_bf16_copy_kernel");
         pso_df2_store_ring_kv = make_pso("qwen4_df2_store_ring_kv_kernel");
+        if (const char* tm = std::getenv("WARPGRID_Q4_TAP_MODE")) {
+            df2_tap_mode = std::atoi(tm);
+        }
         pso_df2_rmsnorm = make_pso("rmsnorm_kernel", true);
         pso_df2_add_rmsnorm = make_pso("add_rmsnorm_kernel", true);
         pso_df2_qk_rope = make_pso("qk_norm_rope_kernel", true);
@@ -1357,6 +1363,22 @@ struct Qwen4Model::Impl {
 
             // 2. Attention HC pre-mix
             encode_hc_pre(enc, cfg, lw.attn_hc, T, true);
+            if (df2_loaded && b_aux_taps != nil && df2_tap_mode == 1 && l > 0 &&
+                (size_t)aux_tok_offset + (size_t)T <= (size_t)df2_aux_stride) {
+                for (size_t ti = 0; ti < df2_target_layer_ids.size(); ++ti) {
+                    if (df2_target_layer_ids[ti] == l - 1) {
+                        uint32_t n_m = T * D;
+                        size_t tap_off = (ti * (size_t)df2_aux_stride + (size_t)aux_tok_offset) * (size_t)D * sizeof(uint16_t);
+                        [enc setComputePipelineState:pso_bf16_copy];
+                        [enc setBuffer:b_mixed offset:0 atIndex:0];
+                        [enc setBuffer:b_aux_taps offset:tap_off atIndex:1];
+                        [enc setBytes:&n_m length:sizeof(n_m) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake((n_m + 255u) / 256u, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        break;
+                    }
+                }
+            }
             prof_mark(kProfHC);
 
             // 3. Linear Attention (Gated DeltaNet) or Full Attention (QSA)
@@ -2022,7 +2044,7 @@ struct Qwen4Model::Impl {
 
             // 7. MLP HC inject
             encode_hc_inject(enc, cfg, T);
-            if (df2_loaded && b_aux_taps != nil &&
+            if (df2_loaded && b_aux_taps != nil && df2_tap_mode != 1 &&
                 (size_t)aux_tok_offset + (size_t)T <= (size_t)df2_aux_stride) {
                 for (size_t ti = 0; ti < df2_target_layer_ids.size(); ++ti) {
                     if (df2_target_layer_ids[ti] == l) {
@@ -2053,6 +2075,22 @@ struct Qwen4Model::Impl {
 
         // Final HC mixer -> b_mixed [T, D]
         encode_hc_pre(enc, cfg, final_hc, T, false);
+        if (df2_loaded && b_aux_taps != nil && df2_tap_mode == 1 &&
+            (size_t)aux_tok_offset + (size_t)T <= (size_t)df2_aux_stride) {
+            for (size_t ti = 0; ti < df2_target_layer_ids.size(); ++ti) {
+                if (df2_target_layer_ids[ti] == cfg.num_hidden_layers - 1) {
+                    uint32_t n_m = T * D;
+                    size_t tap_off = (ti * (size_t)df2_aux_stride + (size_t)aux_tok_offset) * (size_t)D * sizeof(uint16_t);
+                    [enc setComputePipelineState:pso_bf16_copy];
+                    [enc setBuffer:b_mixed offset:0 atIndex:0];
+                    [enc setBuffer:b_aux_taps offset:tap_off atIndex:1];
+                    [enc setBytes:&n_m length:sizeof(n_m) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake((n_m + 255u) / 256u, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    break;
+                }
+            }
+        }
         if (prof_res) {
             prof_mark(kProfHC);
         } else if (prof) {

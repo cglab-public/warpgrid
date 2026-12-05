@@ -438,6 +438,16 @@ kernel void qwen4_hc_mean_kernel(
     out[gid] = bfloat(acc / float(p.hc_count));
 }
 
+kernel void qwen4_bf16_copy_kernel(
+    device const bfloat* src [[buffer(0)]],
+    device bfloat* dst       [[buffer(1)]],
+    constant uint& n         [[buffer(2)]],
+    uint gid                 [[thread_position_in_grid]])
+{
+    if (gid >= n) return;
+    dst[gid] = src[gid];
+}
+
 // ---------------------------------------------------------------------------
 // 3. PLE N-gram Embedding Lookup (128-shard FP8) + Gate + Dilated Conv1d
 // ---------------------------------------------------------------------------
