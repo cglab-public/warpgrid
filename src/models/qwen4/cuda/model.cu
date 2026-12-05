@@ -1247,7 +1247,7 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                 d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
                 d_moe_sorted_tk, d_moe_tk_to_sorted,
                 d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
-                d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc);
+                d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc, fast_fp8);
         } else {
             launch_qwen4_moe_nvfp4(
                 d_mixed, d_topk_ids, d_topk_weights,
@@ -2180,7 +2180,7 @@ void Qwen4Model::forward_batch_hidden_gpu(
                 d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
                 d_moe_sorted_tk, d_moe_tk_to_sorted,
                 d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
-                d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc);
+                d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc, fast_fp8);
         } else {
             launch_qwen4_moe_nvfp4(
                 d_mixed, d_topk_ids, d_topk_weights,

@@ -318,7 +318,7 @@ void launch_qwen4_moe_nvfp4_prefill(
     __nv_bfloat16* d_down_sorted,// [T * K, D]
     __nv_bfloat16* out,         // [T, D]
     int T, int E, int D, int inter, int K, cudaStream_t stream,
-    int e_start = 0, int e_count = -1);
+    int e_start = 0, int e_count = -1, bool use_nvfp4_tc = false);
 
 // Batched argmax over [B, V] BF16 logits -> d_out_ids[B]
 void launch_qwen4_argmax_batch(
