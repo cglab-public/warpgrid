@@ -924,7 +924,9 @@ class OpenAIServer {
                 }
                 int eff_rem = std::min((B > 1 && min_rem >= 1) ? model_.draft_k : min_rem, min_ctx_rem);
                 int batch_k = select_batch_verify_k(!model_.dflash2_dir.empty(), B, model_.draft_k, eff_rem, model_.max_batch_tokens);
-                if constexpr (requires(const ModelT& m) { m.effective_batch_draft_k(B, batch_k); }) {
+                if constexpr (requires(const ModelT& m) { m.effective_batch_draft_k(B, batch_k, any_stochastic); }) {
+                    batch_k = model_.effective_batch_draft_k(B, batch_k, any_stochastic);
+                } else if constexpr (requires(const ModelT& m) { m.effective_batch_draft_k(B, batch_k); }) {
                     batch_k = model_.effective_batch_draft_k(B, batch_k);
                 }
                 if (all_ds && batch_k >= 1 && B <= kMaxDFlash2Slots && B * (batch_k + 1) <= kSampledVerifyMaxRows) {
@@ -1199,6 +1201,33 @@ class OpenAIServer {
                 model_.set_common_prefix_pages(common_pages);
                 if (!any_stochastic) {
                     model_.forward_batch_decode_greedy(h_toks.data(), h_slots.data(), h_pos.data(), B, h_out.data());
+                } else if constexpr (requires(ModelT& m,
+                                              const int32_t* t, const int32_t* s, const int32_t* p, int n,
+                                              const float* temps, const float* top_ps, std::mt19937* const* rngs,
+                                              const ThinkingBudgetTracker* const* thinks, int32_t* out,
+                                              const int* top_ks, const float* min_ps,
+                                              const DryRepetitionTracker* const* drys) {
+                    m.forward_batch_decode_sampled(t, s, p, n, temps, top_ps, rngs, thinks, out, top_ks, min_ps, drys);
+                }) {
+                    std::vector<float> b_temps(B), b_top_ps(B), b_min_ps(B);
+                    std::vector<int> b_top_ks(B);
+                    std::vector<std::mt19937*> b_rngs(B);
+                    std::vector<const ThinkingBudgetTracker*> b_thinks(B);
+                    std::vector<const DryRepetitionTracker*> b_drys(B);
+                    for (int b = 0; b < B; ++b) {
+                        auto& r = active[batch_idx[b]];
+                        b_temps[b] = r->temperature;
+                        b_top_ps[b] = r->top_p;
+                        b_min_ps[b] = r->min_p;
+                        b_top_ks[b] = r->top_k;
+                        b_rngs[b] = &r->rng;
+                        b_thinks[b] = (r->think_tracker.end_message_bias() > 0.0f) ? &r->think_tracker : nullptr;
+                        b_drys[b] = r->dry_tracker.is_armed() ? &r->dry_tracker : nullptr;
+                    }
+                    model_.forward_batch_decode_sampled(
+                        h_toks.data(), h_slots.data(), h_pos.data(), B,
+                        b_temps.data(), b_top_ps.data(), b_rngs.data(), b_thinks.data(),
+                        h_out.data(), b_top_ks.data(), b_min_ps.data(), b_drys.data());
                 } else {
                     model_.forward_batch_decode_logits(h_toks.data(), h_slots.data(), h_pos.data(), B, verify_logits);
                     const size_t V = (size_t)model_.cfg.unpadded_vocab_size;

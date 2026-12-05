@@ -397,23 +397,25 @@ void launch_qwen4_argmax(
 // Batched multi-slot kernels (B concurrent slots, L tokens per slot, T = B * L)
 // ---------------------------------------------------------------------------
 void launch_qwen4_causal_conv1d_silu_batch(
-    const __nv_bfloat16* x,         // [B * L, C]
+    const __nv_bfloat16* x,         // [B * L, x_row_stride >= C]
     const __nv_bfloat16* w,         // [C, ksize]
     __nv_bfloat16* const* d_states, // [B] each [(ksize-1), C]
     __nv_bfloat16* out,             // [B * L, C]
     int B, int L, int C, int ksize, cudaStream_t stream,
-    __nv_bfloat16* const* d_snap_states = nullptr);
+    __nv_bfloat16* const* d_snap_states = nullptr,
+    int x_row_stride = 0);
 
 void launch_qwen4_gated_delta_rule_batch(
     const __nv_bfloat16* qkv_conv,  // [B * L, qkv_dim]
-    const __nv_bfloat16* a,         // [B * L, num_v_heads]
-    const __nv_bfloat16* b,         // [B * L, num_v_heads]
+    const __nv_bfloat16* a,         // [B * L, ab_row_stride >= num_v_heads]
+    const __nv_bfloat16* b,         // [B * L, ab_row_stride >= num_v_heads]
     const __nv_bfloat16* A_log,     // [num_v_heads]
     const __nv_bfloat16* dt_bias,   // [num_v_heads]
     float* const* d_states,         // [B] each [num_v_heads, 128, 128] FP32
     __nv_bfloat16* out,             // [B * L, val_dim]
     int B, int L, int num_k_heads, int num_v_heads, int head_dim, cudaStream_t stream,
-    float* const* d_snap_states = nullptr);
+    float* const* d_snap_states = nullptr,
+    int ab_row_stride = 0);
 
 void launch_qwen4_attn_qk_prep_batch(
     const __nv_bfloat16* q_proj_out,

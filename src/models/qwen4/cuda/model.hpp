@@ -372,6 +372,7 @@ public:
     __nv_bfloat16** d_batch_ple_conv_ptrs = nullptr;
     __nv_bfloat16** d_batch_ple_snap_ptrs = nullptr;
     // Pre-allocated host staging tables for forward_batch_hidden (zero per-step heap allocs)
+    std::vector<int32_t>        last_batch_decode_slots;
     std::vector<__nv_bfloat16*> h_batch_conv_ptrs;
     std::vector<__nv_bfloat16*> h_batch_conv_snap_ptrs;
     std::vector<float*>         h_batch_ssm_ptrs;
@@ -402,6 +403,12 @@ public:
                                      int B, int32_t* h_out_tokens);
     void forward_batch_decode_logits(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                                      int B, std::vector<float>& h_logits_flat);
+    void forward_batch_decode_sampled(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B,
+        const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* think_trackers, int32_t* h_out_tokens,
+        const int* top_ks = nullptr, const float* min_ps = nullptr,
+        const DryRepetitionTracker* const* dry_trackers = nullptr);
 
     // Optional features (variadic stubs until wired in hill-climbing)
     bool has_vision() const { return false; }
@@ -409,8 +416,11 @@ public:
     void fill_runtime_profile(RuntimeProfile& p) const; // startup only
     bool supports_ragged_prefill() const { return false; }
     int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : 0; }
-    int  effective_batch_draft_k(int batch_size, int requested_k) const {
+    int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
         if (batch_size <= 1 || requested_k <= 1) return requested_k;
+        // At B>=2 with stochastic sampling (temp>0), low prose acceptance (~1.8 tok/step)
+        // makes batched verify slower than CUDA-graphed batched decode.
+        if (any_stochastic) return 0;
         if (batch_size <= 4) return std::min(requested_k, 3);
         return std::min(requested_k, 2);
     }
@@ -487,6 +497,8 @@ private:
                                   const int32_t* h_slots = nullptr, const int32_t* h_positions = nullptr);
     void forward_decode_step_gpu(int slot_id);
     void forward_verify_step_gpu(int slot_id, int L);
+    void forward_batch_decode_step_gpu(int B);
+    void forward_batch_decode_step(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B);
     void forward_batch_verify_step_gpu(int B, int L);
 };
 

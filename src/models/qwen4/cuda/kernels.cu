@@ -6477,11 +6477,13 @@ __global__ void qwen4_causal_conv1d_silu_batch_kernel(
     __nv_bfloat16* const* __restrict__ d_states,
     __nv_bfloat16* __restrict__ out,
     int L, int C, int ksize,
-    __nv_bfloat16* const* __restrict__ d_snap_states) {
+    __nv_bfloat16* const* __restrict__ d_snap_states,
+    int x_row_stride) {
     int b = blockIdx.y;
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     int S = ksize - 1;
+    int x_str = (x_row_stride > 0) ? x_row_stride : C;
     __nv_bfloat16* conv_state = d_states[b];
     __nv_bfloat16* snap_state = d_snap_states ? d_snap_states[b] : nullptr;
 
@@ -6492,7 +6494,7 @@ __global__ void qwen4_causal_conv1d_silu_batch_kernel(
 
     int tok_base = b * L;
     for (int t = 0; t < L; ++t) {
-        float xt = __bfloat162float(x[(size_t)(tok_base + t) * C + c]);
+        float xt = __bfloat162float(x[(size_t)(tok_base + t) * x_str + c]);
         float acc = xt * wk[ksize - 1];
         for (int i = 0; i < S; ++i) acc += h[i] * wk[i];
         out[(size_t)(tok_base + t) * C + c] = __float2bfloat16(q4_silu(acc));
@@ -6511,10 +6513,11 @@ void launch_qwen4_causal_conv1d_silu_batch(
     const __nv_bfloat16* x, const __nv_bfloat16* w,
     __nv_bfloat16* const* d_states, __nv_bfloat16* out,
     int B, int L, int C, int ksize, cudaStream_t stream,
-    __nv_bfloat16* const* d_snap_states) {
+    __nv_bfloat16* const* d_snap_states,
+    int x_row_stride) {
     dim3 grid((C + 255) / 256, B);
     qwen4_causal_conv1d_silu_batch_kernel<<<grid, 256, 0, stream>>>(
-        x, w, d_states, out, L, C, ksize, d_snap_states);
+        x, w, d_states, out, L, C, ksize, d_snap_states, x_row_stride);
 }
 
 __global__ void qwen4_gated_delta_rule_batch_kernel(
@@ -6526,20 +6529,23 @@ __global__ void qwen4_gated_delta_rule_batch_kernel(
     float* const* __restrict__ d_states,
     __nv_bfloat16* __restrict__ out,
     int L, int num_k_heads, int num_v_heads, int head_dim,
-    float* const* __restrict__ d_snap_states) {
+    float* const* __restrict__ d_snap_states,
+    int ab_row_stride) {
     int hv = blockIdx.x;
     int col_blk = blockIdx.y; // 0..3
     int b = blockIdx.z;
     int hk = hv / (num_v_heads / num_k_heads);
-    int tid = threadIdx.x; // 0..127
-    int col_local = tid >> 2; // 0..31
-    int sub = tid & 3;        // 0..3
+    int tid = threadIdx.x;     // 0..127
+    // Coalesced layout: 32 threads in each warp access 32 contiguous columns j!
+    int col_local = tid & 31;  // 0..31
+    int sub = tid >> 5;        // 0..3
     int j = col_blk * 32 + col_local;
     int i_base = sub * 32;
 
     int key_dim = num_k_heads * head_dim;
     int val_dim = num_v_heads * head_dim;
     int qkv_stride = key_dim * 2 + val_dim;
+    int ab_str = (ab_row_stride > 0) ? ab_row_stride : num_v_heads;
 
     float* S_head = d_states[b] + (size_t)hv * head_dim * head_dim;
     float* snap_states = d_snap_states ? d_snap_states[b] : nullptr;
@@ -6551,6 +6557,7 @@ __global__ void qwen4_gated_delta_rule_batch_kernel(
     __shared__ float s_q[128];
     __shared__ float s_k[128];
     __shared__ float smem[32];
+    __shared__ float s_red[4][32];
 
     float neg_exp_A = -expf(__bfloat162float(A_log[hv]));
     float dt_b = __bfloat162float(dt_bias[hv]);
@@ -6570,8 +6577,8 @@ __global__ void qwen4_gated_delta_rule_batch_kernel(
         s_k[tid] = k_val * rsqrtf(k_ss + 1e-6f);
         __syncthreads();
 
-        float a_val = __bfloat162float(a_in[(size_t)gt * num_v_heads + hv]);
-        float b_val = __bfloat162float(b_in[(size_t)gt * num_v_heads + hv]);
+        float a_val = __bfloat162float(a_in[(size_t)gt * ab_str + hv]);
+        float b_val = __bfloat162float(b_in[(size_t)gt * ab_str + hv]);
         float beta = q4_sigmoid(b_val);
         float decay = expf(neg_exp_A * q4_softplus(a_val + dt_b));
 
@@ -6582,8 +6589,9 @@ __global__ void qwen4_gated_delta_rule_batch_kernel(
             s_reg[r] = s_ij;
             kv_mem += s_ij * s_k[i_base + r];
         }
-        kv_mem += __shfl_xor_sync(0xffffffff, kv_mem, 1);
-        kv_mem += __shfl_xor_sync(0xffffffff, kv_mem, 2);
+        s_red[sub][col_local] = kv_mem;
+        __syncthreads();
+        kv_mem = (s_red[0][col_local] + s_red[1][col_local]) + (s_red[2][col_local] + s_red[3][col_local]);
 
         float delta = (v_val - kv_mem) * beta;
         float o_j = 0.0f;
@@ -6593,10 +6601,14 @@ __global__ void qwen4_gated_delta_rule_batch_kernel(
             s_reg[r] = s_ij;
             o_j += s_ij * s_q[i_base + r];
         }
-        o_j += __shfl_xor_sync(0xffffffff, o_j, 1);
-        o_j += __shfl_xor_sync(0xffffffff, o_j, 2);
+        __syncthreads();
+        s_red[sub][col_local] = o_j;
+        __syncthreads();
 
-        if (sub == 0) out[(size_t)gt * val_dim + hv * 128 + j] = __float2bfloat16(o_j);
+        if (sub == 0) {
+            float tot_o = (s_red[0][col_local] + s_red[1][col_local]) + (s_red[2][col_local] + s_red[3][col_local]);
+            out[(size_t)gt * val_dim + hv * 128 + j] = __float2bfloat16(tot_o);
+        }
         if (snap_states && t < L - 1) {
             float* S_snap = snap_states + ((size_t)t * num_v_heads + hv) * head_dim * head_dim;
             #pragma unroll 4
@@ -6614,10 +6626,11 @@ void launch_qwen4_gated_delta_rule_batch(
     const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias,
     float* const* d_states, __nv_bfloat16* out,
     int B, int L, int num_k_heads, int num_v_heads, int head_dim, cudaStream_t stream,
-    float* const* d_snap_states) {
+    float* const* d_snap_states,
+    int ab_row_stride) {
     dim3 grid(num_v_heads, 4, B);
     qwen4_gated_delta_rule_batch_kernel<<<grid, 128, 0, stream>>>(
-        qkv_conv, a, b, A_log, dt_bias, d_states, out, L, num_k_heads, num_v_heads, head_dim, d_snap_states);
+        qkv_conv, a, b, A_log, dt_bias, d_states, out, L, num_k_heads, num_v_heads, head_dim, d_snap_states, ab_row_stride);
 }
 
 __global__ void qwen4_attn_qk_prep_batch_kernel(
