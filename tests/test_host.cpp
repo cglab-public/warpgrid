@@ -7643,6 +7643,8 @@ static void test_tokenizer_template_dispatch_decoupling() {
     EXPECT_TRUE(!itok.parse_tool_call("   \n\t  ", fname, fargs));
 }
 
+#include "test_host_coverage.inc"
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -7755,6 +7757,23 @@ int main() {
     run_test("test_prefill_scout_external_scorer_hook_and_probe", test_prefill_scout_external_scorer_hook_and_probe);
     run_test("test_prefill_mode_cli_resolution", test_prefill_mode_cli_resolution);
     run_test("test_tokenizer_template_dispatch_decoupling", test_tokenizer_template_dispatch_decoupling);
+    run_test("test_qwen4_config_load_defaults_and_overrides", test_qwen4_config_load_defaults_and_overrides);
+    run_test("test_safetensors_header_validation_errors", test_safetensors_header_validation_errors);
+    run_test("test_safetensors_sharded_directory_index", test_safetensors_sharded_directory_index);
+    run_test("test_sampling_sharded_distribution_matches_full_vocab", test_sampling_sharded_distribution_matches_full_vocab);
+    run_test("test_sampling_speculative_verify_from_shards", test_sampling_speculative_verify_from_shards);
+    run_test("test_sampling_helpers_and_edge_cases", test_sampling_helpers_and_edge_cases);
+    run_test("test_sampling_dry_extra_prefix_and_pack", test_sampling_dry_extra_prefix_and_pack);
+    run_test("test_server_http_routing_auth_and_dashboard", test_server_http_routing_auth_and_dashboard);
+    run_test("test_server_dashboard_off_and_cors_header_injection", test_server_dashboard_off_and_cors_header_injection);
+    run_test("test_server_chat_stream_parser_think_tools_utf8", test_server_chat_stream_parser_think_tools_utf8);
+    run_test("test_server_chat_length_utf8_flush_and_unterminated_tool", test_server_chat_length_utf8_flush_and_unterminated_tool);
+    run_test("test_server_chat_request_errors", test_server_chat_request_errors);
+    run_test("test_server_loop_stop_and_note", test_server_loop_stop_and_note);
+    run_test("test_server_client_disconnect_cancels_request", test_server_client_disconnect_cancels_request);
+    run_test("test_server_sse_keepalive_while_prefill_is_slow", test_server_sse_keepalive_while_prefill_is_slow);
+    run_test("test_server_speculative_dspark_single_and_batched", test_server_speculative_dspark_single_and_batched);
+    run_test("test_server_speculative_dflash2_and_ragged_prefill", test_server_speculative_dflash2_and_ragged_prefill);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
