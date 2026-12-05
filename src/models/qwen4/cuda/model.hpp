@@ -161,13 +161,16 @@ struct Qwen4SlotState {
     __nv_bfloat16* ple_conv_state = nullptr;    // [9, 8192]
 
     // Per-slot speculative verify rollback snapshots (L <= 8, allocated when DFlash2 is loaded)
-    std::vector<float*> verify_ssm_snaps;              // [30] each [7, 32, 128, 128] FP32
-    std::vector<__nv_bfloat16*> verify_conv_snaps;     // [30] each [8, 3, 8192] BF16
+    std::vector<float*> verify_ssm_snaps;              // [30] each [7, H_loc, 128, 128] FP32 (slot 0 = S_pre in replay mode)
+    std::vector<__nv_bfloat16*> verify_conv_snaps;     // [30] each [8, 3, lin_conv_dim] BF16
+    std::vector<__nv_bfloat16*> verify_dn_qkv;         // [30] each [8, lin_conv_dim] BF16 (saved for S_pre replay)
+    std::vector<__nv_bfloat16*> verify_dn_ab;          // [30] each [8, 2 * H_loc] BF16 (saved for S_pre replay)
     std::vector<__nv_bfloat16*> verify_qsa_tail_snaps; // [10] each [7, 4, 128] BF16
     __nv_bfloat16* verify_ple_conv_snaps = nullptr;    // [8, 9, 8192]
     int64_t h_ple_hist_pre[2] = {0, 0};
     int32_t h_verify_tokens[8] = {};
     int last_verify_L = 0;
+    bool verify_ssm_replay = false;
 };
 
 struct Qwen4BoundarySnapshot {
@@ -235,9 +238,14 @@ public:
     bool batch_spec_enabled = true;
 
     // Weights
-    __nv_bfloat16* embed_w = nullptr;   // [vocab, D]
-    __nv_bfloat16* lm_head_w = nullptr; // [vocab, D]
-    Qwen4Nvfp4Weight lm_head_fp4;
+    __nv_bfloat16* embed_w = nullptr;       // [vocab, D]
+    __nv_bfloat16* lm_head_w = nullptr;     // [vocab, D] (rank 0)
+    Qwen4Nvfp4Weight lm_head_fp4;           // [vocab, D] (rank 0)
+    __nv_bfloat16* lm_head_w_loc = nullptr; // [vocab_count_loc, D] (sharded across TP ranks)
+    Qwen4Nvfp4Weight lm_head_fp4_loc;       // [vocab_count_loc, D] (sharded across TP ranks)
+    int vocab_start_loc = 0;
+    int vocab_count_loc = 0;
+    float* d_verify_argmax_val = nullptr;   // [8] local max logit values for TP-sharded argmax
     Qwen4HCWeights final_hc;
     std::vector<Qwen4LayerWeights> layers;
 
@@ -253,6 +261,7 @@ public:
     std::vector<cudaGraphExec_t> decode_graphs;
     std::vector<bool> decode_graph_ready;
     std::vector<std::vector<cudaGraphExec_t>> verify_graphs;       // [slot][L=0..8]
+    std::vector<std::vector<cudaGraphExec_t>> rollback_graphs;     // [slot][accepted_len=0..7]
     std::vector<std::vector<cudaGraphExec_t>> batch_verify_graphs; // [B=0..max_slots][L=0..8]
 
     // Scratch buffers (sized for max_batch_tokens)
@@ -465,7 +474,8 @@ private:
     Qwen4Nvfp4Weight quantize_nvfp4(const __nv_bfloat16* w_bf16, int N, int K);
     Qwen4Mxfp8Weight quantize_mxfp8(const __nv_bfloat16* w_bf16, int N, int K);
     void gemm_mxfp8(int M, const Qwen4Mxfp8Weight& W, const __nv_bfloat16* A, __nv_bfloat16* C,
-                    bool reuse_quant_x = false);
+                    bool reuse_quant_x = false,
+                    const uint8_t* ext_x = nullptr, const uint8_t* ext_sc = nullptr);
     void gemm_bf16(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C);
     void linear_proj(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                      const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C,

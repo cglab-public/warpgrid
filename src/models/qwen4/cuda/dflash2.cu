@@ -29,9 +29,23 @@ __global__ static void q4df_rmsnorm_1centered_kernel(
     __nv_bfloat16* yr = out + (size_t)row * D;
     __shared__ float smem[32];
     float ss = 0.0f;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        float v = __bfloat162float(xr[i]);
-        ss += v * v;
+    if ((D & 7) == 0) {
+        int D8 = D >> 3;
+        const uint4* x4 = reinterpret_cast<const uint4*>(xr);
+        for (int i = threadIdx.x; i < D8; i += blockDim.x) {
+            uint4 xv = x4[i];
+            const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __bfloat1622float2(xb[j]);
+                ss += f.x * f.x + f.y * f.y;
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < D; i += blockDim.x) {
+            float v = __bfloat162float(xr[i]);
+            ss += v * v;
+        }
     }
     int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
     int nw = (blockDim.x + 31) >> 5;
@@ -43,8 +57,30 @@ __global__ static void q4df_rmsnorm_1centered_kernel(
     if (threadIdx.x == 0) smem[0] = tot;
     __syncthreads();
     float inv = rsqrtf(smem[0] / (float)D + eps);
-    for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        yr[i] = __float2bfloat16(__bfloat162float(xr[i]) * inv * __bfloat162float(w[i]));
+    if ((D & 7) == 0) {
+        int D8 = D >> 3;
+        const uint4* x4 = reinterpret_cast<const uint4*>(xr);
+        const uint4* w4 = reinterpret_cast<const uint4*>(w);
+        uint4* y4 = reinterpret_cast<uint4*>(yr);
+        for (int i = threadIdx.x; i < D8; i += blockDim.x) {
+            uint4 xv = x4[i];
+            uint4 wv = w4[i];
+            const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            uint4 yv;
+            __nv_bfloat162* yb = reinterpret_cast<__nv_bfloat162*>(&yv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __bfloat1622float2(xb[j]);
+                float2 wf = __bfloat1622float2(wb[j]);
+                yb[j] = __floats2bfloat162_rn(xf.x * inv * wf.x, xf.y * inv * wf.y);
+            }
+            y4[i] = yv;
+        }
+    } else {
+        for (int i = threadIdx.x; i < D; i += blockDim.x) {
+            yr[i] = __float2bfloat16(__bfloat162float(xr[i]) * inv * __bfloat162float(w[i]));
+        }
     }
 }
 
@@ -118,9 +154,62 @@ __global__ static void q4df_store_ring_kv_kernel(
     v_cache[(size_t)pos * kv_dim + d] = v_in[idx];
 }
 
-__global__ static void q4df_add_inplace_kernel(__nv_bfloat16* dst, const __nv_bfloat16* src, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __float2bfloat16(__bfloat162float(dst[i]) + __bfloat162float(src[i]));
+// Fused residual add (dst += src) + 1-centered RMSNorm -> out (eliminates 10 kernel launches + 10 DRAM round-trips!)
+__global__ static void q4df_add_rmsnorm_1centered_kernel(
+    __nv_bfloat16* __restrict__ res, const __nv_bfloat16* __restrict__ add_src,
+    const __nv_bfloat16* __restrict__ w, __nv_bfloat16* __restrict__ out, int D, float eps) {
+    int row = blockIdx.x;
+    __nv_bfloat16* rr = res + (size_t)row * D;
+    const __nv_bfloat16* ar = add_src + (size_t)row * D;
+    __nv_bfloat16* yr = out + (size_t)row * D;
+    __shared__ float smem[32];
+    int D8 = D >> 3;
+    uint4* r4 = reinterpret_cast<uint4*>(rr);
+    const uint4* a4 = reinterpret_cast<const uint4*>(ar);
+    const uint4* w4 = reinterpret_cast<const uint4*>(w);
+    uint4* y4 = reinterpret_cast<uint4*>(yr);
+
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < D8; i += blockDim.x) {
+        uint4 rv = r4[i];
+        uint4 av = a4[i];
+        __nv_bfloat162* rb = reinterpret_cast<__nv_bfloat162*>(&rv);
+        const __nv_bfloat162* ab = reinterpret_cast<const __nv_bfloat162*>(&av);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 rf = __bfloat1622float2(rb[j]);
+            float2 af = __bfloat1622float2(ab[j]);
+            float x0 = rf.x + af.x, x1 = rf.y + af.y;
+            rb[j] = __floats2bfloat162_rn(x0, x1);
+            ss += x0 * x0 + x1 * x1;
+        }
+        r4[i] = rv;
+    }
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    int nw = (blockDim.x + 31) >> 5;
+    ss = q4df_warp_sum(ss);
+    if (lane == 0) smem[wid] = ss;
+    __syncthreads();
+    float tot = (threadIdx.x < nw) ? smem[threadIdx.x] : 0.0f;
+    if (wid == 0) tot = q4df_warp_sum(tot);
+    if (threadIdx.x == 0) smem[0] = tot;
+    __syncthreads();
+    float inv = rsqrtf(smem[0] / (float)D + eps);
+    for (int i = threadIdx.x; i < D8; i += blockDim.x) {
+        uint4 rv = r4[i];
+        uint4 wv = w4[i];
+        const __nv_bfloat162* rb = reinterpret_cast<const __nv_bfloat162*>(&rv);
+        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        uint4 yv;
+        __nv_bfloat162* yb = reinterpret_cast<__nv_bfloat162*>(&yv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 xf = __bfloat1622float2(rb[j]);
+            float2 wf = __bfloat1622float2(wb[j]);
+            yb[j] = __floats2bfloat162_rn(xf.x * inv * wf.x, xf.y * inv * wf.y);
+        }
+        y4[i] = yv;
+    }
 }
 
 __global__ static void q4df_gather_rows_bf16_kernel(
@@ -266,6 +355,16 @@ void Qwen4DFlash2::load(
         lw.o_fp4 = quant_nvfp4(lw.o_proj, hidden_size, q_dim);
         lw.gate_fp4 = quant_nvfp4(lw.gate_proj, inter_size, hidden_size);
         lw.up_fp4 = quant_nvfp4(lw.up_proj, inter_size, hidden_size);
+        if (use_nvfp4 && lw.gate_fp4.fp4 && lw.up_fp4.fp4) {
+            size_t fp4_half = (size_t)inter_size * (hidden_size / 2);
+            size_t sc_half  = (size_t)inter_size * (hidden_size / 16);
+            lw.gate_up_fp4.fp4 = reinterpret_cast<uint8_t*>(gpu_alloc(fp4_half * 2));
+            lw.gate_up_fp4.sc  = reinterpret_cast<uint8_t*>(gpu_alloc(sc_half * 2));
+            Q4DF_CUDA_CHECK(cudaMemcpyAsync(lw.gate_up_fp4.fp4, lw.gate_fp4.fp4, fp4_half, cudaMemcpyDeviceToDevice, stream));
+            Q4DF_CUDA_CHECK(cudaMemcpyAsync(lw.gate_up_fp4.fp4 + fp4_half, lw.up_fp4.fp4, fp4_half, cudaMemcpyDeviceToDevice, stream));
+            Q4DF_CUDA_CHECK(cudaMemcpyAsync(lw.gate_up_fp4.sc, lw.gate_fp4.sc, sc_half, cudaMemcpyDeviceToDevice, stream));
+            Q4DF_CUDA_CHECK(cudaMemcpyAsync(lw.gate_up_fp4.sc + sc_half, lw.up_fp4.sc, sc_half, cudaMemcpyDeviceToDevice, stream));
+        }
         lw.down_fp4 = quant_nvfp4(lw.down_proj, hidden_size, inter_size);
         int dyn_out = 2 * 2 * (hidden_size / group_size);
         lw.attn_conv_proj_fp4 = quant_nvfp4(lw.attn_conv_proj, dyn_out, hidden_size);
@@ -313,6 +412,7 @@ void Qwen4DFlash2::load(
     d_proj_out = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * block_size * hidden_size));
     d_mlp_g    = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * block_size * inter_size));
     d_mlp_u    = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * block_size * inter_size));
+    d_mlp_gu   = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * block_size * 2 * inter_size));
     d_h_sel    = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * block_size * sel_rank));
     d_logits_bf16 = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * block_size * draft_vocab_size));
     d_top_v    = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * block_size * 16));
@@ -399,7 +499,9 @@ void Qwen4DFlash2::draft_tokens_batch(const int32_t* h_anchors, const int32_t* h
 
             for (int l = 0; l < num_layers; ++l) {
                 const auto& lw = layers[l];
-                q4df_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, lw.input_ln, d_x, hidden_size, rms_norm_eps);
+                if (l == 0) {
+                    q4df_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, lw.input_ln, d_x, hidden_size, rms_norm_eps);
+                }
                 {
                     int dyn_out = 2 * 2 * (hidden_size / group_size);
                     linear_proj(d_x, lw.attn_conv_proj, lw.attn_conv_proj_fp4, d_dyn, B, dyn_out, hidden_size);
@@ -423,30 +525,29 @@ void Qwen4DFlash2::draft_tokens_batch(const int32_t* h_anchors, const int32_t* h
 
                 linear_proj(d_attn_out, lw.o_proj, lw.o_fp4, d_proj_out, B, hidden_size, q_dim);
                 launch_dflash2_grouped_dyn_conv(d_proj_out, lw.attn_conv_base + 2 * hidden_size, d_dyn, d_xc, B, hidden_size, group_size, 1, stream);
-                {
-                    int n = B * hidden_size;
-                    q4df_add_inplace_kernel<<<(n + 255) / 256, 256, 0, stream>>>(d_res, d_xc, n);
-                }
-
-                q4df_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, lw.post_ln, d_x, hidden_size, rms_norm_eps);
+                q4df_add_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, d_xc, lw.post_ln, d_x, hidden_size, rms_norm_eps);
                 {
                     int dyn_out = 2 * 2 * (hidden_size / group_size);
                     linear_proj(d_x, lw.mlp_conv_proj, lw.mlp_conv_proj_fp4, d_dyn, B, dyn_out, hidden_size);
                     launch_dflash2_grouped_dyn_conv(d_x, lw.mlp_conv_base, d_dyn, d_xc, B, hidden_size, group_size, 0, stream);
                 }
-                linear_proj(d_xc, lw.gate_proj, lw.gate_fp4, d_mlp_g, B, inter_size, hidden_size);
-                linear_proj(d_xc, lw.up_proj, lw.up_fp4, d_mlp_u, B, inter_size, hidden_size);
-                launch_qwen4_swiglu(d_mlp_g, d_mlp_u, d_mlp_g, B * inter_size, stream);
+                if (use_nvfp4 && lw.gate_up_fp4.fp4 && B <= 8) {
+                    launch_nvfp4_w4a16_gemm(d_xc, lw.gate_up_fp4.fp4, lw.gate_up_fp4.sc, d_mlp_gu, nullptr, B, 2 * inter_size, hidden_size, stream);
+                    launch_qwen4_swiglu_stacked(d_mlp_gu, d_mlp_g, B, inter_size, stream);
+                } else {
+                    linear_proj(d_xc, lw.gate_proj, lw.gate_fp4, d_mlp_g, B, inter_size, hidden_size);
+                    linear_proj(d_xc, lw.up_proj, lw.up_fp4, d_mlp_u, B, inter_size, hidden_size);
+                    launch_qwen4_swiglu(d_mlp_g, d_mlp_u, d_mlp_g, B * inter_size, stream);
+                }
                 linear_proj(d_mlp_g, lw.down_proj, lw.down_fp4, d_proj_out, B, hidden_size, inter_size);
                 launch_dflash2_grouped_dyn_conv(d_proj_out, lw.mlp_conv_base + 2 * hidden_size, d_dyn, d_xc, B, hidden_size, group_size, 1, stream);
-                {
-                    int n = B * hidden_size;
-                    q4df_add_inplace_kernel<<<(n + 255) / 256, 256, 0, stream>>>(d_res, d_xc, n);
+                if (l + 1 < num_layers) {
+                    q4df_add_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, d_xc, layers[l + 1].input_ln, d_x, hidden_size, rms_norm_eps);
+                } else {
+                    q4df_add_rmsnorm_1centered_kernel<<<nd, 256, 0, stream>>>(
+                        d_res + hidden_size, d_xc + hidden_size, df2_final_norm, d_x, hidden_size, rms_norm_eps);
                 }
             }
-
-            q4df_rmsnorm_1centered_kernel<<<nd, 256, 0, stream>>>(
-                d_res + hidden_size, df2_final_norm, d_x, hidden_size, rms_norm_eps);
 
             linear_proj(d_x, d_pruned_unembed, pruned_unembed_fp4, d_logits_bf16, nd, draft_vocab_size, hidden_size);
             launch_dflash2_topk16_bf16(d_logits_bf16, d_top_v, d_top_i, d_draft_to_target, nd, draft_vocab_size, stream);

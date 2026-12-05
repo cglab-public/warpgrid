@@ -60,6 +60,15 @@ void launch_qwen4_hc_up_mix_tc(
     const __nv_bfloat16* x_norm, const __nv_bfloat16* hc_down, const __nv_bfloat16* w_up,
     __nv_bfloat16* mixed_out, int T, int hc_count, int hc_lowrank, int D, cudaStream_t stream);
 
+// Blackwell sm_100+ NVFP4 m16n8k64 TC fused HC up-proj + sigmoid mix + optional d_mixed MXFP8 quant
+// When x_mxfp8/x_mxfp8_sc are provided, reads compressed E4M3 x_norm (half DRAM bandwidth) instead of BF16 x_norm.
+void launch_qwen4_hc_up_mix_nvfp4_tc(
+    const __nv_bfloat16* x_norm, const __nv_bfloat16* hc_down,
+    const uint8_t* w_up_fp4, const uint8_t* w_up_sc,
+    __nv_bfloat16* mixed_out, int T, int hc_count, int hc_lowrank, int D, cudaStream_t stream,
+    uint8_t* mxfp8_out = nullptr, uint8_t* mxfp8_sc_out = nullptr,
+    const uint8_t* x_mxfp8 = nullptr, const uint8_t* x_mxfp8_sc = nullptr);
+
 // Split stacked [T, dimA + dimB] -> A [T, dimA] and B [T, dimB] (for T > 1 stacked projections)
 void launch_qwen4_split_2d_bf16(
     const __nv_bfloat16* src, __nv_bfloat16* dst_a, __nv_bfloat16* dst_b,
@@ -127,16 +136,23 @@ void launch_qwen4_dilated_conv1d_silu_add_batch(
 void launch_qwen4_causal_conv1d_silu(
     const __nv_bfloat16* x, const __nv_bfloat16* conv_w, __nv_bfloat16* conv_state,
     __nv_bfloat16* out, int T, int C, int K, cudaStream_t stream,
-    __nv_bfloat16* snap_states = nullptr);
+    __nv_bfloat16* snap_states = nullptr, int x_row_stride = 0);
 
 // Linear Attention: Gated DeltaNet recurrent step (handles both T=1 decode and T>1 prefill)
-// Optional snap_states [T-1, 32, 128, 128] BF16 saves per-token post-step state for t < T-1 (zero-recompute rollback)
+// Optional snap_states saves per-token post-step state [T-1, H, 128, 128] FP32, or ONLY S_pre [H, 128, 128] FP32 when snap_pre_only=true
 void launch_qwen4_gated_delta_rule(
     const __nv_bfloat16* qkv_conv, const __nv_bfloat16* a, const __nv_bfloat16* b,
     const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias,
     float* state, __nv_bfloat16* out,
     int T, int num_k_heads, int num_v_heads, int head_dim, cudaStream_t stream,
-    float* snap_states = nullptr);
+    float* snap_states = nullptr, bool snap_pre_only = false, int ab_row_stride = 0);
+
+// Replay `accepted_len` steps from saved S_pre -> state (used for fast lossless speculative rollback)
+void launch_qwen4_gated_delta_rule_replay(
+    const __nv_bfloat16* qkv_conv, const __nv_bfloat16* ab_interleaved,
+    const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias,
+    const float* state_pre, float* state_out,
+    int accepted_len, int num_k_heads, int num_v_heads, int head_dim, cudaStream_t stream);
 
 // Chunked WY-representation Gated DeltaNet helpers (prefill T >= 64, chunk_size=64, head_dim=128, BF16 TC + FP32 state)
 void launch_qwen4_deltanet_chunk_prep(
@@ -162,16 +178,27 @@ void launch_qwen4_deltanet_chunk_out(
     int T_chunks, int num_v_heads, int head_dim, int chunk_size, cudaStream_t stream);
 
 // Fused inter-chunk recurrence (nc chunks of 64, head_dim=128) with register-resident FP32 state + m16n8k16 BF16 TC
+// Also fuses O_c += M_c @ U_c when M_buf != nullptr (eliminates U_c DRAM write + hoisted batched GEMM!)
 void launch_qwen4_deltanet_recurrence_tc(
     float* state, __nv_bfloat16* U_buf, __nv_bfloat16* O_buf,
     const __nv_bfloat16* W_buf, const __nv_bfloat16* Qs_buf, const __nv_bfloat16* Ks_buf,
-    const float* G_last, int num_v_heads, int num_chunks, cudaStream_t stream);
+    const float* G_last, int num_v_heads, int num_chunks, cudaStream_t stream,
+    const __nv_bfloat16* M_buf = nullptr);
 
-// Fused chunk_out transpose ([H, T_chunks, 128]) + 1-centered RMSNorm * gate(z) -> out ([T_chunks, H, 128])
+// Fused DeltaNet prefill prep + M=Q@K^T + A=K@K^T + in-place WY solve + W=Twy@Kbg + U=Twy@Vb (C=64, D=128)
+void launch_qwen4_deltanet_chunk_prep_wy_fused_tc(
+    const __nv_bfloat16* qkv_conv, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias,
+    __nv_bfloat16* W_out, __nv_bfloat16* U_out,
+    __nv_bfloat16* Q_scaled, __nv_bfloat16* K_scaled,
+    __nv_bfloat16* M_out, float* G_last,
+    int T_chunks, int num_k_heads, int num_v_heads, cudaStream_t stream);
+
+// Fused chunk_out transpose ([H, T_chunks, 128]) + 1-centered RMSNorm * gate(z) -> out ([T_chunks, H, 128]) and/or MXFP8
 void launch_qwen4_deltanet_chunk_out_rmsnorm_gated(
     const __nv_bfloat16* O_buf, const __nv_bfloat16* z, const __nv_bfloat16* w,
     __nv_bfloat16* out, int T_chunks, int num_v_heads, int head_dim, float eps, bool use_sigmoid,
-    cudaStream_t stream);
+    cudaStream_t stream, uint8_t* mxfp8_out = nullptr, uint8_t* mxfp8_sc_out = nullptr);
 
 // Restore BF16 DeltaNet snapshot -> FP32 state
 void launch_qwen4_bf16_to_f32(
@@ -184,7 +211,8 @@ void launch_qwen4_hc_mean(
 // 1-centered RMSNorm * sigmoid(z) (or silu(z)) per head_dim=128
 void launch_qwen4_rmsnorm_gated(
     const __nv_bfloat16* x, const __nv_bfloat16* z, const __nv_bfloat16* w,
-    __nv_bfloat16* out, int rows, int head_dim, float eps, bool use_sigmoid, cudaStream_t stream);
+    __nv_bfloat16* out, int rows, int head_dim, float eps, bool use_sigmoid, cudaStream_t stream,
+    int z_tok_stride = 0, int num_v_heads = 0);
 
 // Full Attention: split q_proj [T, Hq, 2*HD] -> Q [T, Hq, HD] & gate [T, Hq, HD],
 // apply (1+w) q_norm / k_norm, partial RoPE (rotary_dim=64, theta=1e7), write K/V into cache at start_pos
@@ -320,6 +348,19 @@ void launch_qwen4_bf16_gemv(
     const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
     int N, int K, cudaStream_t stream);
 
+// Fast vectorized BF16 small-M GEMM for tiny-N projections (M<=8, N<=64: in_proj_ab, shared_expert_gate)
+void launch_qwen4_bf16_gemm_small_mn(
+    const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
+    int M, int N, int K, cudaStream_t stream);
+
+// Fused shared_down (NVFP4) * sigmoid(glogit) + moe_out -> moe_out (M<=8, eliminates d_shared_out & add_gated_shared)
+void launch_qwen4_shared_down_add_gated_nvfp4(
+    const __nv_bfloat16* shared_gate,
+    const uint8_t* w_down_fp4, const uint8_t* w_down_sc,
+    const __nv_bfloat16* shared_glogit,
+    __nv_bfloat16* moe_out,
+    int M, int D, int sh_inter, cudaStream_t stream);
+
 // Grouped WMMA BF16 Tensor Core NVFP4 MoE for prefill (T >= 16): reads each expert ONCE per layer
 void launch_qwen4_moe_nvfp4_prefill(
     const __nv_bfloat16* x,
@@ -342,6 +383,11 @@ void launch_qwen4_moe_nvfp4_prefill(
 // Batched argmax over [B, V] BF16 logits -> d_out_ids[B]
 void launch_qwen4_argmax_batch(
     const __nv_bfloat16* logits, int B, int V, int32_t* d_out_ids, cudaStream_t stream);
+
+// Batched argmax returning both (max_val, max_idx + idx_offset) for TP-sharded LM head
+void launch_qwen4_argmax_val_batch(
+    const __nv_bfloat16* logits, int B, int V, int32_t idx_offset,
+    float* d_out_vals, int32_t* d_out_ids, cudaStream_t stream);
 
 // Argmax over [V] BF16 logits
 void launch_qwen4_argmax(

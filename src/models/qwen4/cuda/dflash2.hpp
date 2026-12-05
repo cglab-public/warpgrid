@@ -35,6 +35,7 @@ struct Qwen4Df2Layer {
     __nv_bfloat16* up_proj = nullptr;
     __nv_bfloat16* down_proj = nullptr;
     Qwen4Df2Nvfp4 q_fp4, k_fp4, v_fp4, o_fp4, gate_fp4, up_fp4, down_fp4;
+    Qwen4Df2Nvfp4 gate_up_fp4;
     Qwen4Df2Nvfp4 attn_conv_proj_fp4, mlp_conv_proj_fp4;
 };
 
@@ -105,6 +106,7 @@ public:
     __nv_bfloat16* d_proj_out = nullptr;  // [8, 2048]
     __nv_bfloat16* d_mlp_g = nullptr;     // [8, 6144]
     __nv_bfloat16* d_mlp_u = nullptr;     // [8, 6144]
+    __nv_bfloat16* d_mlp_gu = nullptr;    // [8, 12288] (fused gate+up output)
     __nv_bfloat16* d_h_sel = nullptr;     // [7, 256]
     __nv_bfloat16* d_logits_bf16 = nullptr;// [7, draft_vocab_size]
     float*         d_top_v = nullptr;     // [7, 16]
