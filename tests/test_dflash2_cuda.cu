@@ -5975,9 +5975,10 @@ static void test_moe_tier_manager_3tier_parity() {
         EXPECT_TRUE(max_err < 5e-3f);
     }
 
-    // Verify resident VRAM, direct pinned DMA, and cold mapped-host zero-copy all ran.
+    // Verify resident VRAM (when budget leaves >=1 slot after staging on unified-memory GPUs),
+    // direct pinned DMA, and cold mapped-host zero-copy all ran.
     EXPECT_TRUE(tm.stats().total_expert_calls == 8);
-    EXPECT_TRUE(tm.stats().vram_hits >= 1);
+    if (tm.num_vram_slots() > 0) EXPECT_TRUE(tm.stats().vram_hits >= 1);
     EXPECT_TRUE(tm.stats().ram_pinned_dmas >= 1);
     EXPECT_TRUE(tm.stats().ram_uva_zerocopy >= 1);
 
