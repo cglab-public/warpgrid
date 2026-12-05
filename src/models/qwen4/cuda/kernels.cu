@@ -152,6 +152,32 @@ void launch_qwen4_hc_silu_scale(__nv_bfloat16* x, int n, float inv_hc, cudaStrea
     qwen4_hc_silu_scale_kernel<<<(n + threads - 1) / threads, threads, 0, stream>>>(x, n, inv_hc);
 }
 
+__global__ void qwen4_hc_silu_scale_split_inj_kernel(
+    const __nv_bfloat16* __restrict__ down_inj,
+    __nv_bfloat16* __restrict__ hc_down,
+    __nv_bfloat16* __restrict__ hc_inj,
+    int T, int lowrank, int hc_count, float inv_hc) {
+    int stride = lowrank + hc_count;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * stride) return;
+    int t = idx / stride;
+    int c = idx - t * stride;
+    if (c < lowrank) {
+        float v = __bfloat162float(down_inj[idx]) * inv_hc;
+        hc_down[(size_t)t * lowrank + c] = __float2bfloat16(v * q4_sigmoid(v));
+    } else {
+        hc_inj[(size_t)t * hc_count + (c - lowrank)] = down_inj[idx];
+    }
+}
+
+void launch_qwen4_hc_silu_scale_split_inj(
+    const __nv_bfloat16* down_inj, __nv_bfloat16* hc_down, __nv_bfloat16* hc_inj,
+    int T, int lowrank, int hc_count, float inv_hc, cudaStream_t stream) {
+    int n = T * (lowrank + hc_count);
+    qwen4_hc_silu_scale_split_inj_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+        down_inj, hc_down, hc_inj, T, lowrank, hc_count, inv_hc);
+}
+
 __global__ void qwen4_hc_mix_vec8_kernel(
     const __nv_bfloat16* __restrict__ x_norm,
     const __nv_bfloat16* __restrict__ up_logits,
@@ -2102,32 +2128,51 @@ __global__ void qwen4_sparse_attn_prefill_gqa8_kernel(
         }
         __syncthreads();
 
-        for (int r = 0; r < valid_cnt; ++r) {
-            uint4 kv = s_K[r][lane];
-            const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kv);
-            float dot = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 kf = __bfloat1622float2(kb[j]);
-                dot += q_reg[2 * j] * kf.x + q_reg[2 * j + 1] * kf.y;
+        // Compute all valid_cnt (<=4) QK dots first, then do ONE softmax rescale per group
+        float dots[4];
+        float g_max = -FLT_MAX;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r < valid_cnt) {
+                uint4 kv = s_K[r][lane];
+                const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kv);
+                float dot = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 kf = __bfloat1622float2(kb[j]);
+                    dot += q_reg[2 * j] * kf.x + q_reg[2 * j + 1] * kf.y;
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+                }
+                dots[r] = dot;
+                g_max = fmaxf(g_max, dot);
+            } else {
+                dots[r] = -FLT_MAX;
             }
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
-            }
-            float m_new = fmaxf(m_i, dot);
-            float alpha = (m_i > -1e30f) ? expf(m_i - m_new) : 0.0f;
-            float p = expf(dot - m_new);
-            l_i = l_i * alpha + p;
-            m_i = m_new;
+        }
 
-            uint4 vv = s_V[r][lane];
-            const __nv_bfloat162* vb = reinterpret_cast<const __nv_bfloat162*>(&vv);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 vf = __bfloat1622float2(vb[j]);
-                acc[2 * j]     = acc[2 * j]     * alpha + p * vf.x;
-                acc[2 * j + 1] = acc[2 * j + 1] * alpha + p * vf.y;
+        float m_new = fmaxf(m_i, g_max);
+        float alpha = (m_i > -1e30f) ? __expf(m_i - m_new) : 0.0f;
+        l_i *= alpha;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] *= alpha;
+        m_i = m_new;
+
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r < valid_cnt) {
+                float p = __expf(dots[r] - m_new);
+                l_i += p;
+                uint4 vv = s_V[r][lane];
+                const __nv_bfloat162* vb = reinterpret_cast<const __nv_bfloat162*>(&vv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 vf = __bfloat1622float2(vb[j]);
+                    acc[2 * j]     += p * vf.x;
+                    acc[2 * j + 1] += p * vf.y;
+                }
             }
         }
         __syncthreads();
@@ -2180,6 +2225,25 @@ void launch_qwen4_sparse_attn(
     cudaStream_t stream) {
     int max_pos = start_pos + T - 1;
     int group_budget = budget / compress_ratio;
+
+    // Fast path: split straddling chunk so [0 .. budget) ALWAYS uses 16x16 dense WMMA
+    if (start_pos < budget && max_pos + 1 > budget && head_dim == 256) {
+        int dense_T = budget - start_pos;
+        if (dense_T >= 16) {
+            dim3 fgrid((dense_T + 15) / 16, Hq);
+            qwen4_dense_attn_prefill_wmma_kernel<<<fgrid, 128, 0, stream>>>(
+                q, gate, k_cache, v_cache, out, dense_T, start_pos, Hq, Hkv, head_dim);
+            // Advance pointers to sparse tail
+            q      += (size_t)dense_T * Hq * head_dim;
+            gate   += (size_t)dense_T * Hq * head_dim;
+            out    += (size_t)dense_T * Hq * head_dim;
+            idx_q  += (size_t)dense_T * idx_heads * idx_dim;
+            start_pos += dense_T;
+            T         -= dense_T;
+            if (T <= 0) return;
+        }
+    }
+
     const int32_t* sel_ptr = nullptr;
     if (max_pos + 1 > budget) {
         int max_groups = (max_pos + 1) / compress_ratio;
@@ -2873,32 +2937,51 @@ __global__ void qwen4_sparse_attn_splitk_dpos_kernel(
         }
         __syncthreads();
 
-        for (int r = 0; r < valid_cnt; ++r) {
-            uint4 kv = s_K[r][lane];
-            const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kv);
-            float dot = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 kf = __bfloat1622float2(kb[j]);
-                dot += q_reg[2 * j] * kf.x + q_reg[2 * j + 1] * kf.y;
+        // Compute all valid_cnt (<=4) QK dots first, then do ONE softmax rescale per group
+        float dots[4];
+        float g_max = -FLT_MAX;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r < valid_cnt) {
+                uint4 kv = s_K[r][lane];
+                const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kv);
+                float dot = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 kf = __bfloat1622float2(kb[j]);
+                    dot += q_reg[2 * j] * kf.x + q_reg[2 * j + 1] * kf.y;
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+                }
+                dots[r] = dot;
+                g_max = fmaxf(g_max, dot);
+            } else {
+                dots[r] = -FLT_MAX;
             }
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
-            }
-            float m_new = fmaxf(m_i, dot);
-            float alpha = (m_i > -1e30f) ? expf(m_i - m_new) : 0.0f;
-            float p = expf(dot - m_new);
-            l_i = l_i * alpha + p;
-            m_i = m_new;
+        }
 
-            uint4 vv = s_V[r][lane];
-            const __nv_bfloat162* vb = reinterpret_cast<const __nv_bfloat162*>(&vv);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 vf = __bfloat1622float2(vb[j]);
-                acc[2 * j]     = acc[2 * j]     * alpha + p * vf.x;
-                acc[2 * j + 1] = acc[2 * j + 1] * alpha + p * vf.y;
+        float m_new = fmaxf(m_i, g_max);
+        float alpha = (m_i > -1e30f) ? __expf(m_i - m_new) : 0.0f;
+        l_i *= alpha;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] *= alpha;
+        m_i = m_new;
+
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r < valid_cnt) {
+                float p = __expf(dots[r] - m_new);
+                l_i += p;
+                uint4 vv = s_V[r][lane];
+                const __nv_bfloat162* vb = reinterpret_cast<const __nv_bfloat162*>(&vv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 vf = __bfloat1622float2(vb[j]);
+                    acc[2 * j]     += p * vf.x;
+                    acc[2 * j + 1] += p * vf.y;
+                }
             }
         }
         __syncthreads();

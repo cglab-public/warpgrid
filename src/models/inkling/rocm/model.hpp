@@ -120,6 +120,7 @@ public:
     void rollback_conv_states(int accepted_len, int slot_id = 0);
     void rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B);
 
+    int dspark_swa_window() const { return !dflash2_dir.empty() ? 2048 : 0; }
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);

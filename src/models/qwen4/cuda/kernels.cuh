@@ -16,6 +16,10 @@ void launch_qwen4_rmsnorm(
 void launch_qwen4_hc_silu_scale(
     __nv_bfloat16* x, int n, float inv_hc, cudaStream_t stream);
 
+void launch_qwen4_hc_silu_scale_split_inj(
+    const __nv_bfloat16* down_inj, __nv_bfloat16* hc_down, __nv_bfloat16* hc_inj,
+    int T, int lowrank, int hc_count, float inv_hc, cudaStream_t stream);
+
 // 2. Mix: mixed[t, d] = mean_{s=0..hc-1}( sigmoid(up[t, s*D + d]) * x_norm[t, s*D + d] )
 void launch_qwen4_hc_mix(
     const __nv_bfloat16* x_norm, const __nv_bfloat16* up_logits, __nv_bfloat16* mixed_out,

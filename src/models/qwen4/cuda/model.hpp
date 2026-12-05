@@ -29,6 +29,7 @@ struct Qwen4HCWeights {
     __nv_bfloat16* input_mix_weight_down = nullptr; // [hc_lowrank, hc_count * D]
     __nv_bfloat16* input_mix_weight_up = nullptr;   // [hc_count * D, hc_lowrank]
     __nv_bfloat16* block_inject_weight = nullptr;   // [hc_count, hc_count * D] (null for final mixer)
+    __nv_bfloat16* down_inj_weight = nullptr;       // [hc_lowrank + hc_count, hc_count * D] stacked for 1-pass prefill GEMM
     Qwen4Nvfp4Weight down_fp4;
     Qwen4Nvfp4Weight up_fp4;
 };
@@ -373,6 +374,7 @@ public:
     void restore_boundary_snapshot(int slot_id, int snap_id);
     template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
     template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
+    int dspark_swa_window() const { return df2.loaded ? df2.window_size : 0; }
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);

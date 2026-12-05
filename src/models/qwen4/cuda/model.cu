@@ -232,6 +232,14 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         hc.up_fp4 = quantize_nvfp4(hc.input_mix_weight_up, cfg.hc_count * cfg.hidden_size, cfg.hc_lowrank);
         if (with_inject) {
             hc.block_inject_weight = load_bf16(prefix + ".block_inject_weight.weight");
+            size_t down_elems = (size_t)cfg.hc_lowrank * cfg.hc_count * cfg.hidden_size;
+            size_t inj_elems  = (size_t)cfg.hc_count * cfg.hc_count * cfg.hidden_size;
+            hc.down_inj_weight = reinterpret_cast<__nv_bfloat16*>(
+                gpu_alloc(sizeof(__nv_bfloat16) * (down_elems + inj_elems)));
+            Q4_CUDA_CHECK(cudaMemcpyAsync(hc.down_inj_weight, hc.input_mix_weight_down,
+                                          sizeof(__nv_bfloat16) * down_elems, cudaMemcpyDeviceToDevice, stream));
+            Q4_CUDA_CHECK(cudaMemcpyAsync(hc.down_inj_weight + down_elems, hc.block_inject_weight,
+                                          sizeof(__nv_bfloat16) * inj_elems, cudaMemcpyDeviceToDevice, stream));
         }
         return hc;
     };
@@ -975,6 +983,13 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
             launch_qwen4_hc_up_mix_nvfp4(
                 d_hyper_norm, d_hc_down, w.up_fp4.fp4, w.up_fp4.sc,
                 d_mixed, T, hc, cfg.hc_lowrank, D, stream);
+        } else if (compute_inject && w.down_inj_weight && T > 32) {
+            // Single cuBLAS GEMM for [down(256); block_inject(4)] — avoids reading 67 MB d_hyper_norm twice!
+            gemm_bf16(T, cfg.hc_lowrank + hc, hc_D, d_hyper_norm, w.down_inj_weight, d_hc_up);
+            launch_qwen4_hc_silu_scale_split_inj(
+                d_hc_up, d_hc_down, d_hc_inj, T, cfg.hc_lowrank, hc, 1.0f / (float)hc, stream);
+            linear_proj(T, hc_D, cfg.hc_lowrank, d_hc_down, w.input_mix_weight_up, w.up_fp4, d_hc_up);
+            launch_qwen4_hc_mix(d_hyper_norm, d_hc_up, d_mixed, T, hc, D, stream);
         } else {
             linear_proj(T, cfg.hc_lowrank, hc_D, d_hyper_norm, w.input_mix_weight_down, w.down_fp4, d_hc_down);
             launch_qwen4_hc_silu_scale(d_hc_down, T * cfg.hc_lowrank, 1.0f / (float)hc, stream);
@@ -1080,7 +1095,6 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                 const long long s_CD = (long long)C * HD;
                 const long long s_CC = (long long)C * C;
                 const long long s_H_CD = (long long)nc * C * HD;
-                const long long s_H_CC = (long long)nc * C * C;
                 const long long s_DD = (long long)HD * HD;
 
                 // A = K @ K^T, M = Q @ K^T (BF16 TC -> FP32)
@@ -1116,7 +1130,6 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                 // Inter-chunk recurrence (nc chunks of 64 tokens, all H heads in parallel, BF16 TC + FP32 state)
                 for (int c = 0; c < nc; ++c) {
                     size_t off_CD = (size_t)c * C * HD;
-                    size_t off_CC = (size_t)c * C * C;
                     // Snapshot S_f32 -> d_dn_S_bf16 AND scale S_f32 *= exp(G_last[c]) in 1 pass
                     launch_qwen4_deltanet_s_to_bf16_and_scale(S_ptr, d_dn_S_bf16, d_dn_Glast, H, nc, c, HD, stream);
                     // U_c = U_c - W_c @ S_bf16
@@ -1131,12 +1144,6 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                         &one, d_dn_S_bf16, CUDA_R_16BF, HD, s_DD, d_dn_Qs + off_CD, CUDA_R_16BF, HD, s_H_CD,
                         &zero, d_dn_O + off_CD, CUDA_R_16BF, HD, s_H_CD, H,
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                    // O_c += M_c @ U_c
-                    Q4_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
-                        cublas, CUBLAS_OP_N, CUBLAS_OP_N, HD, C, C,
-                        &one, d_dn_U + off_CD, CUDA_R_16BF, HD, s_H_CD, d_dn_M_bf16 + off_CC, CUDA_R_16BF, C, s_H_CC,
-                        &one, d_dn_O + off_CD, CUDA_R_16BF, HD, s_H_CD, H,
-                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                     // S_f32 += K_scaled_c^T @ U_c (BF16 x BF16 -> FP32 state!)
                     Q4_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
                         cublas, CUBLAS_OP_N, CUBLAS_OP_T, HD, HD, C,
@@ -1144,6 +1151,12 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                         &one, S_ptr, CUDA_R_32F, HD, s_DD, H,
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                 }
+                // Hoisted O += M @ U across ALL HB = H * nc chunks in ONE batched GEMM!
+                Q4_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+                    cublas, CUBLAS_OP_N, CUBLAS_OP_N, HD, C, C,
+                    &one, d_dn_U, CUDA_R_16BF, HD, s_CD, d_dn_M_bf16, CUDA_R_16BF, C, s_CC,
+                    &one, d_dn_O, CUDA_R_16BF, HD, s_CD, HB,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
                 launch_qwen4_deltanet_chunk_out(d_dn_O, d_lin_out, T_chunks, H, HD, C, stream);
 
@@ -1590,6 +1603,13 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
             launch_qwen4_hc_up_mix_nvfp4(
                 d_hyper_norm, d_hc_down, w.up_fp4.fp4, w.up_fp4.sc,
                 d_mixed, T, hc, cfg.hc_lowrank, D, stream);
+        } else if (compute_inject && w.down_inj_weight && T > 32) {
+            // Single cuBLAS GEMM for [down(256); block_inject(4)] — avoids reading 67 MB d_hyper_norm twice!
+            gemm_bf16(T, cfg.hc_lowrank + hc, hc_D, d_hyper_norm, w.down_inj_weight, d_hc_up);
+            launch_qwen4_hc_silu_scale_split_inj(
+                d_hc_up, d_hc_down, d_hc_inj, T, cfg.hc_lowrank, hc, 1.0f / (float)hc, stream);
+            linear_proj(T, hc_D, cfg.hc_lowrank, d_hc_down, w.input_mix_weight_up, w.up_fp4, d_hc_up);
+            launch_qwen4_hc_mix(d_hyper_norm, d_hc_up, d_mixed, T, hc, D, stream);
         } else {
             linear_proj(T, cfg.hc_lowrank, hc_D, d_hyper_norm, w.input_mix_weight_down, w.down_fp4, d_hc_down);
             launch_qwen4_hc_silu_scale(d_hc_down, T * cfg.hc_lowrank, 1.0f / (float)hc, stream);
@@ -2019,6 +2039,13 @@ void Qwen4Model::forward_batch_hidden_gpu(
             launch_qwen4_hc_up_mix_nvfp4(
                 d_hyper_norm, d_hc_down, w.up_fp4.fp4, w.up_fp4.sc,
                 d_mixed, T, hc, cfg.hc_lowrank, D, stream);
+        } else if (compute_inject && w.down_inj_weight && T > 32) {
+            // Single cuBLAS GEMM for [down(256); block_inject(4)] — avoids reading 67 MB d_hyper_norm twice!
+            gemm_bf16(T, cfg.hc_lowrank + hc, hc_D, d_hyper_norm, w.down_inj_weight, d_hc_up);
+            launch_qwen4_hc_silu_scale_split_inj(
+                d_hc_up, d_hc_down, d_hc_inj, T, cfg.hc_lowrank, hc, 1.0f / (float)hc, stream);
+            linear_proj(T, hc_D, cfg.hc_lowrank, d_hc_down, w.input_mix_weight_up, w.up_fp4, d_hc_up);
+            launch_qwen4_hc_mix(d_hyper_norm, d_hc_up, d_mixed, T, hc, D, stream);
         } else {
             linear_proj(T, cfg.hc_lowrank, hc_D, d_hyper_norm, w.input_mix_weight_down, w.down_fp4, d_hc_down);
             launch_qwen4_hc_silu_scale(d_hc_down, T * cfg.hc_lowrank, 1.0f / (float)hc, stream);

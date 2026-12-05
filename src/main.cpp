@@ -189,7 +189,7 @@ int main(int argc, char** argv) {
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             qmodel.draft_nvfp4 = draft_nvfp4;
-            int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
+            int q4_chunk = max_chunk_explicit ? max_chunk : 4096;
 #elif defined(WARPGRID_METAL)
             int q4_chunk = max_chunk_explicit ? max_chunk : 1024;
 #else

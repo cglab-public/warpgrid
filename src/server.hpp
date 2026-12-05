@@ -553,9 +553,18 @@ class OpenAIServer {
                                 r->prompt_ids.begin() + p + n);
                         }
                         if (r->can_commit_ds) {
-                            model_.commit_dspark_context(n, p, r->slot_id, h_offsets[b]);
-                            slot_dspark_written[r->slot_id] = p + n;
-                            r->dspark_ready = true;
+                            // Pure sliding-window drafters (DFlash2) only attend to the last df2_swa
+                            // tokens; skip earlier rows unless needed for an upcoming prefix checkpoint.
+                            int df2_swa = model_.dspark_swa_window();
+                            int next_cp_target = (r->cp_idx < r->cp_positions.size() && r->cp_positions[r->cp_idx] > 0)
+                                                 ? std::min(plen, r->cp_positions[r->cp_idx]) : plen;
+                            int tail_start = (df2_swa > 0) ? std::max(0, next_cp_target - df2_swa) : 0;
+                            if (p + n > tail_start) {
+                                int skip = std::max(0, tail_start - p);
+                                model_.commit_dspark_context(n - skip, p + skip, r->slot_id, h_offsets[b] + skip);
+                                slot_dspark_written[r->slot_id] = p + n;
+                                r->dspark_ready = true;
+                            }
                         }
                         p += n;
                         r->pos = p;
@@ -658,9 +667,18 @@ class OpenAIServer {
                         cvec.begin() + p + n);
                 }
                 if (r->can_commit_ds) {
-                    model_.commit_dspark_context(n, p, r->slot_id);
-                    slot_dspark_written[r->slot_id] = p + n;
-                    r->dspark_ready = true;
+                    // Pure sliding-window drafters (DFlash2) only attend to the last df2_swa
+                    // tokens; skip earlier rows unless needed for an upcoming prefix checkpoint.
+                    int df2_swa = model_.dspark_swa_window();
+                    int next_cp_target = (r->cp_idx < r->cp_positions.size() && r->cp_positions[r->cp_idx] > 0)
+                                         ? std::min(plen, r->cp_positions[r->cp_idx]) : plen;
+                    int tail_start = (df2_swa > 0) ? std::max(0, next_cp_target - df2_swa) : 0;
+                    if (p + n > tail_start) {
+                        int skip = std::max(0, tail_start - p);
+                        model_.commit_dspark_context(n - skip, p + skip, r->slot_id, skip);
+                        slot_dspark_written[r->slot_id] = p + n;
+                        r->dspark_ready = true;
+                    }
                 }
                 p += n;
                 r->pos = p;
