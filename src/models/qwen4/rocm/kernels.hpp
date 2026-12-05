@@ -198,7 +198,7 @@ void launch_qwen4_sparse_attn_dpos(
     __hip_bfloat16* out,
     int T, const int32_t* d_pos, int max_groups_stride, int Hq, int Hkv, int head_dim,
     int idx_heads, int idx_dim, int compress_ratio, int budget,
-    hipStream_t stream);
+    hipStream_t stream, float* d_split_buf = nullptr);
 
 void launch_qwen4_dense_attn_dpos(
     const __hip_bfloat16* q, const __hip_bfloat16* gate,
@@ -293,9 +293,64 @@ void launch_qwen4_hc_rmsnorm_and_inj(
     const __hip_bfloat16* prev_sub_out = nullptr,
     const __hip_bfloat16* prev_inj_logits = nullptr);
 
+void launch_qwen4_hc_rmsnorm_down_silu_inj_nvfp4(
+    const __hip_bfloat16* hyper_in,
+    __hip_bfloat16* hyper_out,
+    const __hip_bfloat16* hc_norm_w,
+    const uint8_t* w_down_fp4, const uint8_t* w_down_sc,
+    const __hip_bfloat16* w_inj,
+    __hip_bfloat16* hyper_norm_out,
+    __hip_bfloat16* out_down,
+    __hip_bfloat16* out_inj,
+    int M, int hc_count, int D, int lowrank, float eps, float inv_hc, hipStream_t stream,
+    const __hip_bfloat16* prev_sub_out = nullptr,
+    const __hip_bfloat16* prev_inj_logits = nullptr);
+
+void launch_qwen4_hc_up_mix_nvfp4(
+    const __hip_bfloat16* hc_down,
+    const uint8_t* w_up_fp4, const uint8_t* w_up_sc,
+    const __hip_bfloat16* hyper_norm, __hip_bfloat16* mixed_out,
+    int M, int hc_count, int D, int lowrank, hipStream_t stream);
+
+void launch_qwen4_nvfp4_gemv_4way(
+    const __hip_bfloat16* x,
+    const uint8_t* w0_fp4, const uint8_t* w0_sc, int N0, __hip_bfloat16* y0,
+    const uint8_t* w1_fp4, const uint8_t* w1_sc, int N1, __hip_bfloat16* y1,
+    const uint8_t* w2_fp4, const uint8_t* w2_sc, const __hip_bfloat16* w2_bf16, int N2, __hip_bfloat16* y2,
+    const uint8_t* w3_fp4, const uint8_t* w3_sc, const __hip_bfloat16* w3_bf16, int N3, __hip_bfloat16* y3,
+    int M, int K, hipStream_t stream);
+
+void launch_qwen4_hc_rmsnorm_down_silu_inj(
+    const __hip_bfloat16* hyper_in,
+    __hip_bfloat16* hyper_out, // non-null (distinct from hyper_in!) when prev_sub_out != nullptr
+    const __hip_bfloat16* hc_norm_w,
+    const __hip_bfloat16* w_down,
+    const __hip_bfloat16* w_inj,
+    __hip_bfloat16* hyper_norm_out,
+    __hip_bfloat16* out_down,
+    __hip_bfloat16* out_inj,
+    int M, int hc_count, int D, int lowrank, float eps, float inv_hc, hipStream_t stream,
+    const __hip_bfloat16* prev_sub_out = nullptr,
+    const __hip_bfloat16* prev_inj_logits = nullptr);
+
+void launch_qwen4_moe_shared_nvfp4(
+    const __hip_bfloat16* x,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w_gate, const uint8_t* w_gate_sc, const float* w_gate_gs,
+    const uint8_t* w_up,   const uint8_t* w_up_sc,   const float* w_up_gs,
+    const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
+    const __hip_bfloat16* sh_w_gate, const __hip_bfloat16* sh_w_up,
+    const __hip_bfloat16* sh_w_down, const __hip_bfloat16* sh_w_glogit,
+    __hip_bfloat16* act_buf, __hip_bfloat16* sh_act_buf, __hip_bfloat16* sh_glogit_buf,
+    __hip_bfloat16* out_or_null,
+    __hip_bfloat16* hyper_inout, const __hip_bfloat16* hc_inj_logits, int hc_count,
+    int T, int D, int inter, int sh_inter, int K, hipStream_t stream,
+    int e_start = 0, int e_count = 256);
+
 void launch_qwen4_hc_down_silu(
     const __hip_bfloat16* x, const __hip_bfloat16* w, __hip_bfloat16* out,
-    int M, int N, int K, float inv_hc, hipStream_t stream);
+    int M, int N, int K, float inv_hc, hipStream_t stream,
+    const __hip_bfloat16* w_inj = nullptr, __hip_bfloat16* out_inj = nullptr, int hc_count = 0);
 
 void launch_qwen4_hc_up_mix(
     const __hip_bfloat16* hc_down, const __hip_bfloat16* w_up,
@@ -333,6 +388,22 @@ void launch_qwen4_argmax(
 // ---------------------------------------------------------------------------
 // Batched multi-slot kernels (B concurrent slots, L tokens per slot, T = B * L)
 // ---------------------------------------------------------------------------
+void launch_qwen4_ple_ngram_lookup_batch(
+    const int32_t* d_tokens, int B, int L, int32_t eos_token_id,
+    int64_t* const* d_slot_tok_hist_ptrs,
+    const int64_t* d_layer_multipliers,
+    const int64_t* d_head_vocab_sizes,
+    const int64_t* d_head_offsets,
+    const uint8_t* const* d_shard_ptrs,
+    int64_t rows_per_shard, float ngram_weight_scale,
+    __hip_bfloat16* d_out, hipStream_t stream);
+
+void launch_qwen4_dilated_conv1d_silu_add_batch(
+    const __hip_bfloat16* x, const __hip_bfloat16* residual,
+    const __hip_bfloat16* conv_w, __hip_bfloat16* const* d_conv_state_ptrs,
+    __hip_bfloat16* out, int B, int L, int C, int K, int dilation, hipStream_t stream,
+    __hip_bfloat16* const* d_snap_state_ptrs = nullptr);
+
 void launch_qwen4_causal_conv1d_silu_batch(
     const __hip_bfloat16* x,
     const __hip_bfloat16* w,

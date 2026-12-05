@@ -250,7 +250,11 @@ struct Qwen4SlotState {
     __hip_bfloat16* ple_conv_state = nullptr; // [9, 8192]
 
     // Per-slot speculative verify rollback snapshots (L <= 8, allocated when DFlash2 is loaded)
+    // S_pre-only SSM snapshot (1x state/layer) + tiny per-layer (qkv_conv, a, b) replay buffers!
     std::vector<float*> verify_ssm_snaps;
+    std::vector<__hip_bfloat16*> verify_lin_qkv_conv;
+    std::vector<__hip_bfloat16*> verify_lin_a;
+    std::vector<__hip_bfloat16*> verify_lin_b;
     std::vector<__hip_bfloat16*> verify_conv_snaps;
     std::vector<__hip_bfloat16*> verify_qsa_tail_snaps;
     __hip_bfloat16* verify_ple_conv_snaps = nullptr;
@@ -328,6 +332,9 @@ public:
     std::vector<bool> decode_graph_ready;
     std::vector<std::vector<hipGraphExec_t>> verify_graphs;
     std::vector<std::vector<bool>> verify_graph_warmed;
+    std::vector<hipGraphExec_t> batch_decode_graphs;
+    std::vector<bool> batch_decode_graph_warmed;
+    std::vector<int32_t> last_batch_decode_slots;
 
     // Scratch buffers
     int32_t* d_tokens = nullptr;
@@ -335,11 +342,13 @@ public:
     int32_t* d_argmax = nullptr;
     __hip_bfloat16* d_embed = nullptr;
     __hip_bfloat16* d_hyper = nullptr;
+    __hip_bfloat16* d_hyper_alt = nullptr;
     __hip_bfloat16* d_hyper_norm = nullptr;
     __hip_bfloat16* d_hc_down = nullptr;
     __hip_bfloat16* d_hc_down_inj = nullptr;
     __hip_bfloat16* d_hc_up = nullptr;
     __hip_bfloat16* d_hc_inj = nullptr;
+    __hip_bfloat16* d_hc_inj_alt = nullptr;
     __hip_bfloat16* d_mixed = nullptr;
     __hip_bfloat16* d_sub_out = nullptr;
 
@@ -385,6 +394,7 @@ public:
     __hip_bfloat16* d_idx_q = nullptr;
     float*          d_qsa_scores = nullptr;
     int32_t*        d_qsa_sel = nullptr;
+    float*          d_attn_split = nullptr;
 
     // MoE scratch
     __hip_bfloat16* d_router_logits = nullptr;
@@ -415,6 +425,8 @@ public:
     __hip_bfloat16* d_aux_taps = nullptr;
     int max_batch_logits = 8;
     int32_t* d_batch_pos = nullptr;
+    int64_t**        d_batch_ple_hist_ptrs = nullptr;
+    __hip_bfloat16** d_batch_ple_conv_ptrs = nullptr;
     __hip_bfloat16** d_batch_conv_ptrs = nullptr;
     __hip_bfloat16** d_batch_conv_snap_ptrs = nullptr;
     float**          d_batch_ssm_ptrs = nullptr;
@@ -424,6 +436,8 @@ public:
     __hip_bfloat16** d_batch_qsa_tail_ptrs = nullptr;
     __hip_bfloat16** d_batch_qsa_comp_ptrs = nullptr;
     __hip_bfloat16** d_batch_qsa_snap_ptrs = nullptr;
+    std::vector<int64_t*>        h_batch_ple_hist_ptrs;
+    std::vector<__hip_bfloat16*> h_batch_ple_conv_ptrs;
     std::vector<__hip_bfloat16*> h_batch_conv_ptrs;
     std::vector<__hip_bfloat16*> h_batch_conv_snap_ptrs;
     std::vector<float*>          h_batch_ssm_ptrs;
@@ -433,6 +447,14 @@ public:
     std::vector<__hip_bfloat16*> h_batch_qsa_tail_ptrs;
     std::vector<__hip_bfloat16*> h_batch_qsa_comp_ptrs;
     std::vector<__hip_bfloat16*> h_batch_qsa_snap_ptrs;
+
+    // GPU stochastic sampling scratch (zero full-vocab D2H!)
+    SampledRowSummary* d_sampled_summaries = nullptr;
+    SampledCand*       d_sampled_cands = nullptr;
+    SparseDryEntry*    d_dry_entries = nullptr;
+    int32_t*           d_dry_offsets = nullptr;
+    SampledRowSummary* h_sampled_sums_pin = nullptr;
+    SampledCand*       h_sampled_cands_pin = nullptr;
     int tap_mode = 1;
 
     std::vector<void*> owned_allocs;
@@ -449,11 +471,23 @@ public:
                                      int B, int32_t* h_out_tokens);
     void forward_batch_decode_logits(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                                      int B, std::vector<float>& h_logits_flat);
+    void forward_batch_decode_sampled(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B,
+        const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* think_trackers, int32_t* h_out_tokens,
+        const int* top_ks = nullptr, const float* min_ps = nullptr,
+        const DryRepetitionTracker* const* dry_trackers = nullptr);
 
     bool has_vision() const { return false; }
     bool ssd_cache_enabled() const { return false; }
     bool supports_ragged_prefill() const { return false; }
     int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : 0; }
+    int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
+        if (batch_size <= 1 || requested_k <= 1) return requested_k;
+        if (any_stochastic) return 0;
+        if (batch_size <= 4) return std::min(requested_k, 3);
+        return std::min(requested_k, 2);
+    }
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);
@@ -518,8 +552,12 @@ private:
     void forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool save_verify_snaps = false);
     void forward_batch_hidden(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                               int B, int L, bool save_verify_snaps = false);
+    void forward_batch_hidden_gpu(int B, int L, bool save_verify_snaps, bool all_dense_attn,
+                                  const int32_t* h_slots = nullptr, const int32_t* h_positions = nullptr);
     void forward_decode_step_gpu(int slot_id);
     void forward_verify_step_gpu(int slot_id, int L);
+    void forward_batch_decode_step_gpu(int B);
+    void forward_batch_decode_step(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B);
 };
 
 } // namespace ink

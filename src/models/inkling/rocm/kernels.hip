@@ -1498,38 +1498,38 @@ __global__ void bf16_gemv_wave64_kernel(
     int K8 = K >> 3;
     const uint4* w8 = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
 
-    float acc[BM];
+    f32x2_t acc2[BM];
     #pragma unroll
-    for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+    for (int m = 0; m < BM; ++m) acc2[m] = {0.0f, 0.0f};
 
     for (int i = lane; i < K8; i += warpSize) {
         uint4 wv = w8[i];
-        float2 w0 = bf16x2_u32_to_f32x2(wv.x);
-        float2 w1 = bf16x2_u32_to_f32x2(wv.y);
-        float2 w2 = bf16x2_u32_to_f32x2(wv.z);
-        float2 w3 = bf16x2_u32_to_f32x2(wv.w);
+        f32x2_t w0 = {__uint_as_float((wv.x & 0xFFFFu) << 16), __uint_as_float(wv.x & 0xFFFF0000u)};
+        f32x2_t w1 = {__uint_as_float((wv.y & 0xFFFFu) << 16), __uint_as_float(wv.y & 0xFFFF0000u)};
+        f32x2_t w2 = {__uint_as_float((wv.z & 0xFFFFu) << 16), __uint_as_float(wv.z & 0xFFFF0000u)};
+        f32x2_t w3 = {__uint_as_float((wv.w & 0xFFFFu) << 16), __uint_as_float(wv.w & 0xFFFF0000u)};
 
         #pragma unroll
         for (int m = 0; m < BM; ++m) {
             if (m < M) {
                 uint4 xv = reinterpret_cast<const uint4*>(X + (int64_t)m * K)[i];
-                float2 x0 = bf16x2_u32_to_f32x2(xv.x);
-                float2 x1 = bf16x2_u32_to_f32x2(xv.y);
-                float2 x2 = bf16x2_u32_to_f32x2(xv.z);
-                float2 x3 = bf16x2_u32_to_f32x2(xv.w);
-                float s = acc[m];
-                s = fmaf(w0.x, x0.x, s);
-                s = fmaf(w0.y, x0.y, s);
-                s = fmaf(w1.x, x1.x, s);
-                s = fmaf(w1.y, x1.y, s);
-                s = fmaf(w2.x, x2.x, s);
-                s = fmaf(w2.y, x2.y, s);
-                s = fmaf(w3.x, x3.x, s);
-                s = fmaf(w3.y, x3.y, s);
-                acc[m] = s;
+                f32x2_t x0 = {__uint_as_float((xv.x & 0xFFFFu) << 16), __uint_as_float(xv.x & 0xFFFF0000u)};
+                f32x2_t x1 = {__uint_as_float((xv.y & 0xFFFFu) << 16), __uint_as_float(xv.y & 0xFFFF0000u)};
+                f32x2_t x2 = {__uint_as_float((xv.z & 0xFFFFu) << 16), __uint_as_float(xv.z & 0xFFFF0000u)};
+                f32x2_t x3 = {__uint_as_float((xv.w & 0xFFFFu) << 16), __uint_as_float(xv.w & 0xFFFF0000u)};
+                f32x2_t s = acc2[m];
+                s += w0 * x0;
+                s += w1 * x1;
+                s += w2 * x2;
+                s += w3 * x3;
+                acc2[m] = s;
             }
         }
     }
+
+    float acc[BM];
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) acc[m] = acc2[m][0] + acc2[m][1];
 
     int rem_start = K8 << 3;
     if (rem_start < K) {
