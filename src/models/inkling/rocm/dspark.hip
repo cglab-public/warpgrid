@@ -22,7 +22,86 @@
 
 namespace ink {
 
+namespace {
+struct Df2LtKey {
+    int m, n, k, out_fp32;
+    bool operator==(const Df2LtKey& o) const {
+        return m == o.m && n == o.n && k == o.k && out_fp32 == o.out_fp32;
+    }
+};
+struct Df2LtKeyHash {
+    size_t operator()(const Df2LtKey& x) const {
+        size_t h = (size_t)x.m * 2654435761u;
+        h ^= (size_t)x.n * 2246822519u + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= (size_t)x.k * 3266489917u + (size_t)x.out_fp32;
+        return h;
+    }
+};
+struct Df2LtPlan {
+    hipblasLtMatmulDesc_t desc = nullptr;
+    hipblasLtMatrixLayout_t a_desc = nullptr;
+    hipblasLtMatrixLayout_t b_desc = nullptr;
+    hipblasLtMatrixLayout_t c_desc = nullptr;
+    hipblasLtMatmulAlgo_t algo{};
+    bool valid = false;
+};
+static std::unordered_map<Df2LtKey, Df2LtPlan, Df2LtKeyHash>& df2_lt_cache() {
+    static std::unordered_map<Df2LtKey, Df2LtPlan, Df2LtKeyHash> cache;
+    return cache;
+}
+static bool run_df2_lt_bf16(
+    hipblasLtHandle_t lt, void* ws, size_t ws_bytes, hipStream_t stream,
+    int m, int n, int k, const void* W, const void* X, void* Y, bool out_fp32)
+{
+    if (!lt) return false;
+    Df2LtKey key{m, n, k, out_fp32 ? 1 : 0};
+    auto& cache = df2_lt_cache();
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        Df2LtPlan plan{};
+        hipblasOperation_t opA = HIPBLAS_OP_T, opB = HIPBLAS_OP_N;
+        hipDataType out_type = out_fp32 ? HIP_R_32F : HIP_R_16BF;
+        if (hipblasLtMatmulDescCreate(&plan.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) == HIPBLAS_STATUS_SUCCESS) {
+            (void)hipblasLtMatmulDescSetAttribute(plan.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+            (void)hipblasLtMatmulDescSetAttribute(plan.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+            if (hipblasLtMatrixLayoutCreate(&plan.a_desc, HIP_R_16BF, (uint64_t)k, (uint64_t)m, k) == HIPBLAS_STATUS_SUCCESS &&
+                hipblasLtMatrixLayoutCreate(&plan.b_desc, HIP_R_16BF, (uint64_t)k, (uint64_t)n, k) == HIPBLAS_STATUS_SUCCESS &&
+                hipblasLtMatrixLayoutCreate(&plan.c_desc, out_type, (uint64_t)m, (uint64_t)n, m) == HIPBLAS_STATUS_SUCCESS) {
+                hipblasLtMatmulPreference_t pref = nullptr;
+                if (hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS) {
+                    uint64_t wsb = ws ? ws_bytes : 0;
+                    (void)hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsb, sizeof(wsb));
+                    hipblasLtMatmulHeuristicResult_t res{};
+                    int ret = 0;
+                    if (hipblasLtMatmulAlgoGetHeuristic(lt, plan.desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+                                                        pref, 1, &res, &ret) == HIPBLAS_STATUS_SUCCESS &&
+                        ret > 0 && res.state == HIPBLAS_STATUS_SUCCESS) {
+                        plan.algo = res.algo;
+                        plan.valid = true;
+                    }
+                    (void)hipblasLtMatmulPreferenceDestroy(pref);
+                }
+            }
+        }
+        if (!plan.valid) {
+            if (plan.desc) (void)hipblasLtMatmulDescDestroy(plan.desc);
+            if (plan.a_desc) (void)hipblasLtMatrixLayoutDestroy(plan.a_desc);
+            if (plan.b_desc) (void)hipblasLtMatrixLayoutDestroy(plan.b_desc);
+            if (plan.c_desc) (void)hipblasLtMatrixLayoutDestroy(plan.c_desc);
+            plan = Df2LtPlan{};
+        }
+        it = cache.emplace(key, plan).first;
+    }
+    if (!it->second.valid) return false;
+    float alpha = 1.0f, beta = 0.0f;
+    return hipblasLtMatmul(lt, it->second.desc, &alpha, W, it->second.a_desc, X, it->second.b_desc,
+                           &beta, Y, it->second.c_desc, Y, it->second.c_desc,
+                           &it->second.algo, ws, ws ? ws_bytes : 0, stream) == HIPBLAS_STATUS_SUCCESS;
+}
+} // namespace
+
 DSparkDrafterRocm::~DSparkDrafterRocm() {
+    if (lt_handle) (void)hipblasLtDestroy(lt_handle);
     for (int s = 0; s < kMaxDFlash2Slots; ++s) {
         for (int k = 0; k < 8; ++k) {
             if (draft_graphs[s][k]) (void)hipGraphExecDestroy(draft_graphs[s][k]);
@@ -52,6 +131,9 @@ void DSparkDrafterRocm::linear_bf16(
         launch_bf16_gemv(X, W, Y, M, N, K, stream);
         return;
     }
+    if (run_df2_lt_bf16(lt_handle, d_lt_workspace, kDf2LtWorkspaceBytes, stream, N, M, K, W, X, Y, false)) {
+        return;
+    }
     float alpha = 1.0f, beta = 0.0f;
     CHECK_HIPBLAS_DF(hipblasGemmEx(
         hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
@@ -68,6 +150,9 @@ void DSparkDrafterRocm::linear_bf16_to_fp32(
 {
     if (rocm_is_wave64() && M <= 2 && (K & 7) == 0) {
         launch_bf16_gemv_fp32(X, W, Y, M, N, K, stream);
+        return;
+    }
+    if (run_df2_lt_bf16(lt_handle, d_lt_workspace, kDf2LtWorkspaceBytes, stream, N, M, K, W, X, Y, true)) {
         return;
     }
     float alpha = 1.0f, beta = 0.0f;
@@ -98,6 +183,9 @@ void DSparkDrafterRocm::load_dflash2(
     target_unembed_w = unembed_w;
     hipblas = shared_hipblas;
     stream = shared_stream;
+    if (hipblasLtCreate(&lt_handle) == HIPBLAS_STATUS_SUCCESS) {
+        d_lt_workspace = alloc_gpu(kDf2LtWorkspaceBytes);
+    }
     max_dspark_slots = std::max(1, n_dspark_slots);
 
     st.open(df2_dir + "/model.safetensors");

@@ -5,8 +5,10 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
+#include <hipblaslt/hipblaslt.h>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ink {
@@ -33,6 +35,9 @@ class DSparkDrafterRocm {
 public:
     SafetensorsFile st;
     hipblasHandle_t hipblas = nullptr;
+    hipblasLtHandle_t lt_handle = nullptr;
+    void* d_lt_workspace = nullptr;
+    static constexpr size_t kDf2LtWorkspaceBytes = 16 * 1024 * 1024;
     hipStream_t stream = nullptr;
 
     const __hip_bfloat16* target_embed_w = nullptr;

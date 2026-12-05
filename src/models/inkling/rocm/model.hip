@@ -1,11 +1,14 @@
 #include "models/inkling/rocm/model.hpp"
 #include "models/inkling/rocm/kernels.hpp"
+#include <hipblaslt/hipblaslt.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -114,9 +117,44 @@ struct VisitCacheRocm {
     __hip_bfloat16* mlp_cs_snap = nullptr;
 };
 
+struct LtGemmKey {
+    int m, n, k;
+    int transA, transB;
+    int out_fp32;
+    int is_fp8;
+    bool operator==(const LtGemmKey& o) const {
+        return m == o.m && n == o.n && k == o.k &&
+               transA == o.transA && transB == o.transB &&
+               out_fp32 == o.out_fp32 && is_fp8 == o.is_fp8;
+    }
+};
+
+struct LtGemmKeyHash {
+    size_t operator()(const LtGemmKey& x) const {
+        size_t h = (size_t)x.m * 2654435761u;
+        h ^= (size_t)x.n * 2246822519u + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= (size_t)x.k * 3266489917u + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= (size_t)((x.transA << 3) | (x.transB << 2) | (x.out_fp32 << 1) | x.is_fp8);
+        return h;
+    }
+};
+
+struct LtGemmPlan {
+    hipblasLtMatmulDesc_t desc = nullptr;
+    hipblasLtMatrixLayout_t a_desc = nullptr;
+    hipblasLtMatrixLayout_t b_desc = nullptr;
+    hipblasLtMatrixLayout_t c_desc = nullptr;
+    hipblasLtMatmulAlgo_t algo{};
+    bool valid = false;
+};
+
 struct Inkling2Model::Impl {
     hipStream_t stream = nullptr;
     hipblasHandle_t hipblas = nullptr;
+    hipblasLtHandle_t lt_handle = nullptr;
+    void* d_lt_workspace = nullptr;
+    static constexpr size_t kLtWorkspaceBytes = 32 * 1024 * 1024;
+    std::unordered_map<LtGemmKey, LtGemmPlan, LtGemmKeyHash> lt_cache;
 
     __hip_bfloat16* embed_w = nullptr;
     __hip_bfloat16* embed_norm_w = nullptr;
@@ -273,6 +311,14 @@ struct Inkling2Model::Impl {
             if (moe_blas[s]) (void)hipblasDestroy(moe_blas[s]);
             if (moe_streams[s]) (void)hipStreamDestroy(moe_streams[s]);
         }
+        for (auto& kv : lt_cache) {
+            if (kv.second.desc) (void)hipblasLtMatmulDescDestroy(kv.second.desc);
+            if (kv.second.a_desc) (void)hipblasLtMatrixLayoutDestroy(kv.second.a_desc);
+            if (kv.second.b_desc) (void)hipblasLtMatrixLayoutDestroy(kv.second.b_desc);
+            if (kv.second.c_desc) (void)hipblasLtMatrixLayoutDestroy(kv.second.c_desc);
+        }
+        lt_cache.clear();
+        if (lt_handle) (void)hipblasLtDestroy(lt_handle);
         if (hipblas) (void)hipblasDestroy(hipblas);
         if (stream) (void)hipStreamDestroy(stream);
     }
@@ -286,9 +332,80 @@ struct Inkling2Model::Impl {
 
     bool use_gemv = true;
 
+    bool run_lt_bf16_gemm(
+        hipblasOperation_t opA, hipblasOperation_t opB,
+        int m, int n, int k,
+        const void* A, int lda,
+        const void* B, int ldb,
+        void* C, int ldc,
+        bool out_fp32)
+    {
+        if (!lt_handle) return false;
+        LtGemmKey key{m, n, k, (int)opA, (int)opB, out_fp32 ? 1 : 0, 0};
+        auto it = lt_cache.find(key);
+        if (it == lt_cache.end()) {
+            LtGemmPlan plan{};
+            hipDataType out_type = out_fp32 ? HIP_R_32F : HIP_R_16BF;
+            hipblasStatus_t st = hipblasLtMatmulDescCreate(&plan.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F);
+            if (st == HIPBLAS_STATUS_SUCCESS) {
+                (void)hipblasLtMatmulDescSetAttribute(plan.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+                (void)hipblasLtMatmulDescSetAttribute(plan.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+                uint64_t a_rows = (opA == HIPBLAS_OP_T) ? (uint64_t)k : (uint64_t)m;
+                uint64_t a_cols = (opA == HIPBLAS_OP_T) ? (uint64_t)m : (uint64_t)k;
+                uint64_t b_rows = (opB == HIPBLAS_OP_T) ? (uint64_t)n : (uint64_t)k;
+                uint64_t b_cols = (opB == HIPBLAS_OP_T) ? (uint64_t)k : (uint64_t)n;
+                st = hipblasLtMatrixLayoutCreate(&plan.a_desc, HIP_R_16BF, a_rows, a_cols, lda);
+                if (st == HIPBLAS_STATUS_SUCCESS)
+                    st = hipblasLtMatrixLayoutCreate(&plan.b_desc, HIP_R_16BF, b_rows, b_cols, ldb);
+                if (st == HIPBLAS_STATUS_SUCCESS)
+                    st = hipblasLtMatrixLayoutCreate(&plan.c_desc, out_type, (uint64_t)m, (uint64_t)n, ldc);
+                if (st == HIPBLAS_STATUS_SUCCESS) {
+                    hipblasLtMatmulPreference_t pref = nullptr;
+                    if (hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS) {
+                        uint64_t ws = d_lt_workspace ? kLtWorkspaceBytes : 0;
+                        (void)hipblasLtMatmulPreferenceSetAttribute(
+                            pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+                        hipblasLtMatmulHeuristicResult_t res{};
+                        int returned = 0;
+                        if (hipblasLtMatmulAlgoGetHeuristic(
+                                lt_handle, plan.desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+                                pref, 1, &res, &returned) == HIPBLAS_STATUS_SUCCESS && returned > 0 && res.state == HIPBLAS_STATUS_SUCCESS) {
+                            plan.algo = res.algo;
+                            plan.valid = true;
+                        }
+                        (void)hipblasLtMatmulPreferenceDestroy(pref);
+                    }
+                }
+            }
+            if (!plan.valid) {
+                if (plan.desc) (void)hipblasLtMatmulDescDestroy(plan.desc);
+                if (plan.a_desc) (void)hipblasLtMatrixLayoutDestroy(plan.a_desc);
+                if (plan.b_desc) (void)hipblasLtMatrixLayoutDestroy(plan.b_desc);
+                if (plan.c_desc) (void)hipblasLtMatrixLayoutDestroy(plan.c_desc);
+                plan = LtGemmPlan{};
+            }
+            it = lt_cache.emplace(key, plan).first;
+        }
+        if (!it->second.valid) return false;
+        float alpha = 1.0f, beta = 0.0f;
+        hipblasStatus_t st = hipblasLtMatmul(
+            lt_handle, it->second.desc,
+            &alpha, A, it->second.a_desc,
+            B, it->second.b_desc,
+            &beta, C, it->second.c_desc,
+            C, it->second.c_desc,
+            &it->second.algo,
+            d_lt_workspace, d_lt_workspace ? kLtWorkspaceBytes : 0,
+            stream);
+        return st == HIPBLAS_STATUS_SUCCESS;
+    }
+
     void linear_bf16(const __hip_bfloat16* X, const __hip_bfloat16* W, __hip_bfloat16* Y, int M, int N, int K) {
         if (use_gemv && rocm_is_wave64() && M == 1 && (K & 7) == 0) {
             launch_bf16_gemv(X, W, Y, M, N, K, stream);
+            return;
+        }
+        if (run_lt_bf16_gemm(HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K, W, K, X, K, Y, N, false)) {
             return;
         }
         float alpha = 1.0f, beta = 0.0f;
@@ -305,6 +422,9 @@ struct Inkling2Model::Impl {
     void linear_bf16_to_fp32(const __hip_bfloat16* X, const __hip_bfloat16* W, float* Y, int M, int N, int K) {
         if (use_gemv && rocm_is_wave64() && M == 1 && (K & 7) == 0) {
             launch_bf16_gemv_fp32(X, W, Y, M, N, K, stream);
+            return;
+        }
+        if (run_lt_bf16_gemm(HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K, W, K, X, K, Y, N, true)) {
             return;
         }
         float alpha = 1.0f, beta = 0.0f;
@@ -347,7 +467,7 @@ struct Inkling2Model::Impl {
             launch_pair_rms_norm(dest, msg, d_pair_buf, T, D, 1e-6f, stream);
         }
         linear_bf16(d_pair_buf, lw.ctrl_down[s], d_ctrl_h, T, rank, 2 * D);
-        if (T >= 32) {
+        if (T > 64) {
             __hip_bfloat16* g_bf16 = reinterpret_cast<__hip_bfloat16*>(d_moe_gu);
             __hip_bfloat16* f_bf16 = g_bf16 + (int64_t)T * D;
             linear_bf16(d_ctrl_h, lw.ctrl_gain[s], g_bf16, T, D, rank);
@@ -484,7 +604,10 @@ struct Inkling2Model::Impl {
 
     void run_moe_grouped_prefill(
         const LayerWeightsRocm& lw, const __hip_bfloat16* x, __hip_bfloat16* out,
-        int T, const InklingConfig& cfg)
+        int T, const InklingConfig& cfg,
+        const __hip_bfloat16* sconv_w = nullptr, __hip_bfloat16* sconv_state_pool = nullptr,
+        const int32_t* d_slot_ids_arg = nullptr,
+        const __hip_bfloat16* add_a = nullptr, const __hip_bfloat16* add_b = nullptr)
     {
         int E = cfg.n_routed_experts;
         int K = cfg.num_experts_per_tok;
@@ -494,7 +617,7 @@ struct Inkling2Model::Impl {
         int max_tiles = TK / 64 + E;
 
         if (rocm_is_gfx950() && (D & 127) == 0 && (inter & 127) == 0 && d_moe_x_fp8 && d_moe_inv_idx) {
-            int mt = (!lw.is_mxfp8 && T >= 1024) ? 128 : ((!lw.is_mxfp8 && T <= 16) ? 16 : ((!lw.is_mxfp8 && T <= 256) ? 32 : 64));
+            int mt = (!lw.is_mxfp8 && T >= 1024) ? 128 : ((!lw.is_mxfp8 && T <= 128) ? 16 : ((!lw.is_mxfp8 && T <= 256) ? 32 : 64));
             int mt_max = std::min(TK, TK / mt + E);
             launch_moe_build_tiles_gpu(
                 d_topk_ids, d_topk_weights, d_moe_idx, d_moe_gammas,
@@ -517,7 +640,8 @@ struct Inkling2Model::Impl {
                     d_moe_act_bf16, d_moe_act_fp8, d_moe_act_sc, d_moe_y_exp,
                     TK, D, inter, cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream, mt);
             }
-            launch_moe_reduce_topk_bf16(d_moe_y_exp, d_moe_inv_idx, out, T, D, K, stream);
+            launch_moe_reduce_topk_bf16(d_moe_y_exp, d_moe_inv_idx, out, T, D, K, stream,
+                                        sconv_w, sconv_state_pool, d_slot_ids_arg, add_a, add_b);
             return;
         }
 
@@ -663,7 +787,7 @@ struct Inkling2Model::Impl {
                 const float* dest_q = nullptr;
                 const float* dest_k = nullptr;
                 const float* dest_v = nullptr;
-                bool use_ctrl_3x = (rocm_is_wave64() && T < 32 && T * 3 <= max_batch_tokens && cfg.loop_gate_rank == 64 && (D & 3) == 0);
+                bool use_ctrl_3x = (rocm_is_wave64() && T <= 64 && T * 3 <= max_batch_tokens && cfg.loop_gate_rank == 64 && (D & 3) == 0);
                 bool fused_qkv_pair = false;
                 if (i == cfg.loop_core_start) {
                     dest_q = dest_k = dest_v = d_prelude_dest;
@@ -733,6 +857,27 @@ struct Inkling2Model::Impl {
                     k_in, lw.wk_fp4, lw.wk_fp4_sc, d_K, kv_dim,
                     v_in, lw.wv_fp4, lw.wv_fp4_sc, d_V, kv_dim,
                     T, D, stream);
+                if (!fuse_qrgs_prep_rel) {
+                    launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
+                }
+            } else if (q_in == k_in && k_in == v_in && !lw.w_qrgs_fp4 && use_gemv && rocm_is_wave64() && T == 1 && (D & 7) == 0) {
+                launch_bf16_gemv_dual(
+                    q_in,
+                    lw.w_qrgs, d_qrgs, qrgs_dim,
+                    lw.w_kv, d_kv_out, 2 * kv_dim,
+                    1, D, stream);
+                if (!fuse_qrgs_prep_rel) {
+                    launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
+                }
+                if (!fuse_local_kv) {
+                    launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
+                }
+            } else if (k_in != v_in && !lw.w_qrgs_fp4 && use_gemv && rocm_is_wave64() && T == 1 && (D & 7) == 0) {
+                launch_bf16_gemv_triple(
+                    q_in, lw.w_qrgs, d_qrgs, qrgs_dim,
+                    k_in, lw.wk, d_K, kv_dim,
+                    v_in, lw.wv, d_V, kv_dim,
+                    1, D, stream);
                 if (!fuse_qrgs_prep_rel) {
                     launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
                 }
@@ -840,7 +985,11 @@ struct Inkling2Model::Impl {
                         slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt,
                         use_direct_bf16_kv ? d_K : nullptr, use_direct_bf16_kv ? d_V : nullptr);
 
-                    {
+                    if (!run_lt_bf16_gemm(HIPBLAS_OP_N, HIPBLAS_OP_N,
+                                          cfg.rel_extent, T * cfg.num_attention_heads, cfg.d_rel,
+                                          lw.rel_proj, cfg.rel_extent,
+                                          d_R, cfg.d_rel,
+                                          d_rel_logits, cfg.rel_extent, false)) {
                         float alpha = 1.0f, beta = 0.0f;
                         CHECK_HIPBLAS(hipblasGemmEx(
                             hipblas, HIPBLAS_OP_N, HIPBLAS_OP_N,
@@ -871,9 +1020,14 @@ struct Inkling2Model::Impl {
             mark_end(prof_attn_sconv_ms);
 
             mark_start();
-            bool fused_wo_sconv = (T == 1 && !attn_snap && lw.wo_fp4 && rocm_is_wave64() && (q_dim & 15) == 0);
+            bool fused_wo_sconv = (T == 1 && !attn_snap && rocm_is_wave64() &&
+                                   ((lw.wo_fp4 && (q_dim & 15) == 0) || (!lw.wo_fp4 && use_gemv && (q_dim & 7) == 0)));
             if (fused_wo_sconv) {
-                launch_nvfp4_gemv(d_attn_raw, lw.wo_fp4, lw.wo_fp4_sc, d_attn_out, 1, D, q_dim, stream, lw.attn_sconv_w, slot_attn_cs);
+                if (lw.wo_fp4) {
+                    launch_nvfp4_gemv(d_attn_raw, lw.wo_fp4, lw.wo_fp4_sc, d_attn_out, 1, D, q_dim, stream, lw.attn_sconv_w, slot_attn_cs);
+                } else {
+                    launch_bf16_gemv(d_attn_raw, lw.wo, d_attn_out, 1, D, q_dim, stream, lw.attn_sconv_w, slot_attn_cs);
+                }
             } else {
                 linear_dense(d_attn_raw, lw.wo, lw.wo_fp4, lw.wo_fp4_sc, d_attn_proj, T, D, q_dim);
             }
@@ -1100,7 +1254,7 @@ struct Inkling2Model::Impl {
                 const float* dest_q = nullptr;
                 const float* dest_k = nullptr;
                 const float* dest_v = nullptr;
-                bool use_ctrl_3x = (rocm_is_wave64() && T < 32 && T * 3 <= max_batch_tokens && cfg.loop_gate_rank == 64 && (D & 3) == 0);
+                bool use_ctrl_3x = (rocm_is_wave64() && T <= 64 && T * 3 <= max_batch_tokens && cfg.loop_gate_rank == 64 && (D & 3) == 0);
                 bool fused_qkv_pair = false;
                 if (i == cfg.loop_core_start) {
                     dest_q = dest_k = dest_v = d_prelude_dest;
@@ -1148,57 +1302,104 @@ struct Inkling2Model::Impl {
                 v_in = lw.is_local ? d_attn_in : (d_attn_in + (int64_t)2 * T * D);
             }
 
+            bool fuse_b_qrgs = (rocm_is_wave64() && L == 1 && cfg.head_dim == 128 && cfg.d_rel <= 64);
+            bool fuse_b_local_kv = (fuse_b_qrgs && lw.is_local && !save_snaps);
             linear_dense(q_in, lw.w_qrgs, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, d_qrgs, T, qrgs_dim, D);
-            launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
+            if (!fuse_b_qrgs) {
+                launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
+            }
             if (k_in == v_in) {
                 linear_dense(k_in, lw.w_kv, lw.w_kv_fp4, lw.w_kv_fp4_sc, d_kv_out, T, 2 * kv_dim, D);
-                launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
+                if (!fuse_b_local_kv) {
+                    launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
+                }
             } else {
                 linear_dense(k_in, lw.wk, lw.wk_fp4, lw.wk_fp4_sc, d_K, T, kv_dim, D);
                 linear_dense(v_in, lw.wv, lw.wv_fp4, lw.wv_fp4_sc, d_V, T, kv_dim, D);
             }
 
-            if (lw.is_local) {
-                launch_sconv_static_batch_verify(
-                    d_K, lw.k_sconv_w, vc.k_conv_state, save_snaps ? vc.k_conv_snap : nullptr,
-                    d_slot_ids, d_K_conv, B, L, kv_dim, stream);
-                launch_sconv_static_batch_verify(
-                    d_V, lw.v_sconv_w, vc.v_conv_state, save_snaps ? vc.v_conv_snap : nullptr,
-                    d_slot_ids, d_V_conv, B, L, kv_dim, stream);
+            if (fuse_b_local_kv) {
+                launch_qrgs_prep_rel_batched(
+                    d_qrgs, lw.q_clip_scale, lw.rel_clip_scale, lw.rel_proj,
+                    d_Q, d_gate, d_sinks, d_rel_logits,
+                    d_positions, B, L, lw.is_local,
+                    cfg.num_attention_heads, cfg.d_rel, cfg.rel_extent,
+                    cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                    cfg.log_scaling_n_floor, cfg.log_scaling_alpha, stream);
+                launch_kv_sconv_prep_local_batched(
+                    (k_in == v_in) ? d_kv_out : d_K, (k_in == v_in) ? nullptr : d_V,
+                    lw.k_sconv_w, vc.k_conv_state, lw.v_sconv_w, vc.v_conv_state,
+                    vc.k_cache, vc.v_cache, d_slot_ids, d_positions,
+                    B, vc.cap, cfg.num_key_value_heads, cfg.head_dim,
+                    cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, stream,
+                    vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8);
             } else {
-                int dyn_dim = cfg.num_key_value_heads * 4;
-                linear_bf16(k_in, lw.k_sconv_proj, d_dyn_w, T, dyn_dim, D);
-                launch_sconv_dynamic_batch_verify(
-                    d_K, lw.k_sconv_w, d_dyn_w, vc.k_conv_state, save_snaps ? vc.k_conv_snap : nullptr,
-                    d_slot_ids, d_K_conv, B, L, cfg.num_key_value_heads, cfg.head_dim, stream);
-                linear_bf16(v_in, lw.v_sconv_proj, d_dyn_w, T, dyn_dim, D);
-                launch_sconv_dynamic_batch_verify(
-                    d_V, lw.v_sconv_w, d_dyn_w, vc.v_conv_state, save_snaps ? vc.v_conv_snap : nullptr,
-                    d_slot_ids, d_V_conv, B, L, cfg.num_key_value_heads, cfg.head_dim, stream);
-            }
+                if (lw.is_local) {
+                    launch_sconv_static_batch_verify(
+                        d_K, lw.k_sconv_w, vc.k_conv_state, save_snaps ? vc.k_conv_snap : nullptr,
+                        d_slot_ids, d_K_conv, B, L, kv_dim, stream);
+                    launch_sconv_static_batch_verify(
+                        d_V, lw.v_sconv_w, vc.v_conv_state, save_snaps ? vc.v_conv_snap : nullptr,
+                        d_slot_ids, d_V_conv, B, L, kv_dim, stream);
+                } else {
+                    int dyn_dim = cfg.num_key_value_heads * 4;
+                    linear_bf16(k_in, lw.k_sconv_proj, d_dyn_w, T, dyn_dim, D);
+                    launch_sconv_dynamic_batch_verify(
+                        d_K, lw.k_sconv_w, d_dyn_w, vc.k_conv_state, save_snaps ? vc.k_conv_snap : nullptr,
+                        d_slot_ids, d_K_conv, B, L, cfg.num_key_value_heads, cfg.head_dim, stream);
+                    linear_bf16(v_in, lw.v_sconv_proj, d_dyn_w, T, dyn_dim, D);
+                    launch_sconv_dynamic_batch_verify(
+                        d_V, lw.v_sconv_w, d_dyn_w, vc.v_conv_state, save_snaps ? vc.v_conv_snap : nullptr,
+                        d_slot_ids, d_V_conv, B, L, cfg.num_key_value_heads, cfg.head_dim, stream);
+                }
 
-            launch_attn_prep_batched(
-                d_Q, d_K_conv, d_V_conv, d_R,
-                lw.q_clip_scale, lw.rel_clip_scale,
-                vc.k_cache, vc.v_cache, d_slot_ids, d_positions,
-                B, L, vc.cap, lw.is_local,
-                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
-                cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
-                cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
-                vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
-                d_block_tables, max_blocks_per_seq);
+                if (fuse_b_qrgs) {
+                    launch_qrgs_prep_rel_batched(
+                        d_qrgs, lw.q_clip_scale, lw.rel_clip_scale, lw.rel_proj,
+                        d_Q, d_gate, d_sinks, d_rel_logits,
+                        d_positions, B, L, lw.is_local,
+                        cfg.num_attention_heads, cfg.d_rel, cfg.rel_extent,
+                        cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                        cfg.log_scaling_n_floor, cfg.log_scaling_alpha, stream);
+                    launch_attn_prep_batched(
+                        nullptr, d_K_conv, d_V_conv, nullptr,
+                        lw.q_clip_scale, lw.rel_clip_scale,
+                        vc.k_cache, vc.v_cache, d_slot_ids, d_positions,
+                        B, L, vc.cap, lw.is_local,
+                        cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
+                        cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                        cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
+                        vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
+                        d_block_tables, max_blocks_per_seq);
+                } else {
+                    launch_attn_prep_batched(
+                        d_Q, d_K_conv, d_V_conv, d_R,
+                        lw.q_clip_scale, lw.rel_clip_scale,
+                        vc.k_cache, vc.v_cache, d_slot_ids, d_positions,
+                        B, L, vc.cap, lw.is_local,
+                        cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
+                        cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                        cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
+                        vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
+                        d_block_tables, max_blocks_per_seq);
 
-            {
-                float alpha = 1.0f, beta = 0.0f;
-                CHECK_HIPBLAS(hipblasGemmEx(
-                    hipblas, HIPBLAS_OP_N, HIPBLAS_OP_N,
-                    cfg.rel_extent, T * cfg.num_attention_heads, cfg.d_rel,
-                    &alpha,
-                    lw.rel_proj, HIP_R_16BF, cfg.rel_extent,
-                    d_R, HIP_R_16BF, cfg.d_rel,
-                    &beta,
-                    d_rel_logits, HIP_R_16BF, cfg.rel_extent,
-                    HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+                    if (!run_lt_bf16_gemm(HIPBLAS_OP_N, HIPBLAS_OP_N,
+                                          cfg.rel_extent, T * cfg.num_attention_heads, cfg.d_rel,
+                                          lw.rel_proj, cfg.rel_extent,
+                                          d_R, cfg.d_rel,
+                                          d_rel_logits, cfg.rel_extent, false)) {
+                        float alpha = 1.0f, beta = 0.0f;
+                        CHECK_HIPBLAS(hipblasGemmEx(
+                            hipblas, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                            cfg.rel_extent, T * cfg.num_attention_heads, cfg.d_rel,
+                            &alpha,
+                            lw.rel_proj, HIP_R_16BF, cfg.rel_extent,
+                            d_R, HIP_R_16BF, cfg.d_rel,
+                            &beta,
+                            d_rel_logits, HIP_R_16BF, cfg.rel_extent,
+                            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+                    }
+                }
             }
 
             launch_attention_batched(
@@ -1209,6 +1410,7 @@ struct Inkling2Model::Impl {
                 d_block_tables, max_blocks_per_seq, d_attn_split_scratch);
 
             linear_dense(d_attn_raw, lw.wo, lw.wo_fp4, lw.wo_fp4_sc, d_attn_proj, T, D, q_dim);
+
             launch_sconv_static_batch_verify(
                 d_attn_proj, lw.attn_sconv_w, vc.attn_conv_state, save_snaps ? vc.attn_conv_snap : nullptr,
                 d_slot_ids, d_attn_out, B, L, D, stream);
@@ -1242,9 +1444,19 @@ struct Inkling2Model::Impl {
                     T, D, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream);
             }
 
+            bool fused_b_mlp_sconv = false;
             if (T >= 128 || (T >= 2 && rocm_is_gfx950() && !lw.is_mxfp8 && d_moe_x_fp8 && d_moe_inv_idx)) {
                 if (rocm_is_gfx950()) {
-                    run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, T, cfg);
+                    if (L == 1 && !save_snaps && (D & 127) == 0 && (cfg.intermediate_size & 127) == 0 && d_moe_x_fp8 && d_moe_inv_idx) {
+                        fused_b_mlp_sconv = true;
+                        __hip_bfloat16* dst_part = first ? (d_stack + (int64_t)(num_blocks + 1) * stack_stride) : partial;
+                        const __hip_bfloat16* add_a = first ? d_attn_out : partial;
+                        const __hip_bfloat16* add_b = first ? nullptr : d_attn_out;
+                        run_moe_grouped_prefill(lw, d_mlp_in, dst_part, T, cfg,
+                                                lw.mlp_sconv_w, vc.mlp_conv_state, d_slot_ids, add_a, add_b);
+                    } else {
+                        run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, T, cfg);
+                    }
                 } else {
                     run_moe_prefill_hipblas(lw, d_mlp_in, d_mlp_raw, T, cfg);
                 }
@@ -1267,11 +1479,13 @@ struct Inkling2Model::Impl {
 
             if (first) {
                 num_blocks += 1;
-                __hip_bfloat16* new_part = d_stack + (int64_t)num_blocks * stack_stride;
-                launch_sconv_static_batch_verify(
-                    d_mlp_raw, lw.mlp_sconv_w, vc.mlp_conv_state, save_snaps ? vc.mlp_conv_snap : nullptr,
-                    d_slot_ids, new_part, B, L, D, stream, d_attn_out, nullptr);
-            } else {
+                if (!fused_b_mlp_sconv) {
+                    __hip_bfloat16* new_part = d_stack + (int64_t)num_blocks * stack_stride;
+                    launch_sconv_static_batch_verify(
+                        d_mlp_raw, lw.mlp_sconv_w, vc.mlp_conv_state, save_snaps ? vc.mlp_conv_snap : nullptr,
+                        d_slot_ids, new_part, B, L, D, stream, d_attn_out, nullptr);
+                }
+            } else if (!fused_b_mlp_sconv) {
                 launch_sconv_static_batch_verify(
                     d_mlp_raw, lw.mlp_sconv_w, vc.mlp_conv_state, save_snaps ? vc.mlp_conv_snap : nullptr,
                     d_slot_ids, partial, B, L, D, stream, partial, d_attn_out);
@@ -1323,6 +1537,9 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     CHECK_HIP(hipStreamCreate(&impl_->stream));
     CHECK_HIPBLAS(hipblasCreate(&impl_->hipblas));
     CHECK_HIPBLAS(hipblasSetStream(impl_->hipblas, impl_->stream));
+    if (hipblasLtCreate(&impl_->lt_handle) == HIPBLAS_STATUS_SUCCESS) {
+        impl_->d_lt_workspace = impl_->alloc_gpu(Impl::kLtWorkspaceBytes);
+    }
     CHECK_HIP(hipEventCreateWithFlags(&impl_->moe_fork_ev, hipEventDisableTiming));
     for (int s = 0; s < Impl::kMoeStreams; ++s) {
         CHECK_HIP(hipStreamCreateWithFlags(&impl_->moe_streams[s], hipStreamNonBlocking));
@@ -1952,13 +2169,15 @@ void Inkling2Model::forward_ragged_prefill_greedy(
         std::vector<int> grp;
         grp.push_back(b);
         done[b] = true;
-        for (int j = b + 1; j < B; ++j) {
-            if (done[j]) continue;
-            int offj = h_offsets[j];
-            int lenj = h_offsets[j + 1] - offj;
-            if (lenj == len0 && ((int)grp.size() + 1) * len0 <= max_grp_toks && ((int)grp.size() + 1) <= max_slots) {
-                grp.push_back(j);
-                done[j] = true;
+        if (len0 < 256) {
+            for (int j = b + 1; j < B; ++j) {
+                if (done[j]) continue;
+                int offj = h_offsets[j];
+                int lenj = h_offsets[j + 1] - offj;
+                if (lenj == len0 && ((int)grp.size() + 1) * len0 <= max_grp_toks && ((int)grp.size() + 1) <= max_slots) {
+                    grp.push_back(j);
+                    done[j] = true;
+                }
             }
         }
         int gB = (int)grp.size();

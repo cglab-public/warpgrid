@@ -97,6 +97,22 @@ void launch_bf16_gemv(
     const __hip_bfloat16* W,
     __hip_bfloat16* Y,
     int M, int N, int K,
+    hipStream_t stream,
+    const __hip_bfloat16* sconv_w = nullptr,
+    __hip_bfloat16* sconv_state = nullptr);
+
+void launch_bf16_gemv_dual(
+    const __hip_bfloat16* X,
+    const __hip_bfloat16* W1, __hip_bfloat16* Y1, int N1,
+    const __hip_bfloat16* W2, __hip_bfloat16* Y2, int N2,
+    int M, int K,
+    hipStream_t stream);
+
+void launch_bf16_gemv_triple(
+    const __hip_bfloat16* X1, const __hip_bfloat16* W1, __hip_bfloat16* Y1, int N1,
+    const __hip_bfloat16* X2, const __hip_bfloat16* W2, __hip_bfloat16* Y2, int N2,
+    const __hip_bfloat16* X3, const __hip_bfloat16* W3, __hip_bfloat16* Y3, int N3,
+    int M, int K,
     hipStream_t stream);
 
 void launch_bf16_gemv_fp32(
@@ -299,6 +315,32 @@ void launch_qrgs_kv_global_prep_fused(
     float* k_scale_fp8, float* v_scale_fp8,
     const int32_t* block_table);
 
+void launch_qrgs_prep_rel_batched(
+    const __hip_bfloat16* qrgs,
+    const __hip_bfloat16* q_scale,
+    const __hip_bfloat16* r_scale,
+    const __hip_bfloat16* rel_proj,
+    __hip_bfloat16* Q_out,
+    __hip_bfloat16* gate_out,
+    __hip_bfloat16* sinks_out,
+    __hip_bfloat16* rel_logits_out,
+    const int32_t* d_positions, int B, int L, bool is_local,
+    int n_heads, int d_rel, int rel_extent,
+    float qk_clip, float rel_clip, float log_n_floor, float log_alpha,
+    hipStream_t stream);
+
+void launch_kv_sconv_prep_local_batched(
+    const __hip_bfloat16* kv_in,
+    const __hip_bfloat16* v_in,
+    const __hip_bfloat16* wk, __hip_bfloat16* sk_pool,
+    const __hip_bfloat16* wv, __hip_bfloat16* sv_pool,
+    __hip_bfloat16* k_cache_pool, __hip_bfloat16* v_cache_pool,
+    const int32_t* d_slot_ids, const int32_t* d_positions,
+    int B, int cache_cap, int n_kv_heads, int head_dim,
+    float qk_clip, float eps, hipStream_t stream,
+    uint8_t* k_cache_fp8_pool = nullptr, uint8_t* v_cache_fp8_pool = nullptr,
+    float* k_scale_fp8_pool = nullptr, float* v_scale_fp8_pool = nullptr);
+
 void launch_attn_prep_kv_only(
     const __hip_bfloat16* K_in,
     const __hip_bfloat16* V_in,
@@ -500,7 +542,12 @@ void launch_moe_reduce_topk_bf16(
     const int32_t* inv_idx,
     __hip_bfloat16* out,
     int T, int D, int K,
-    hipStream_t stream);
+    hipStream_t stream,
+    const __hip_bfloat16* sconv_w = nullptr,
+    __hip_bfloat16* sconv_state_pool = nullptr,
+    const int32_t* d_slot_ids = nullptr,
+    const __hip_bfloat16* add_a = nullptr,
+    const __hip_bfloat16* add_b = nullptr);
 
 void launch_moe_nvfp4_grouped_mfma(
     const __hip_bfloat16* x_gathered,
