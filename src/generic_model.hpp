@@ -370,8 +370,8 @@ inline void rms_norm_row(const float* x, const float* w, float* y, int n, float 
 }
 
 inline bool gguf_arch_uses_neox_rope(const std::string& arch) {
-    return arch.rfind("qwen", 0) == 0 || arch == "phi2" || arch == "phi3" || arch == "gemma" ||
-           arch == "gemma2" || arch == "gemma3" || arch == "stablelm" || arch == "gptneox" || arch == "olmo2";
+    return arch.rfind("qwen", 0) == 0 || arch == "phi2" || arch == "phi3" ||
+           arch == "gemma3" || arch == "gemma4" || arch == "stablelm" || arch == "gptneox" || arch == "olmo2";
 }
 
 // llama.cpp hard-codes SmolLM3's NoPE period (n_no_rope_layer_step = 4); other archs rope every layer.
@@ -425,7 +425,7 @@ inline void configure_tokenizer_from_gguf(const gguf::GgufFile& g, const ModelFa
         (fam.family == ModelFamily::DeepSeekV2MLA && fam.deepseek_r1_template)) {
         tok.set_chat_template(Tokenizer::ChatTemplate::DeepSeekR1);
     } else if (tok.find_special_or_vocab("<|im_start|>", -1) >= 0) {
-        tok.chatml_think_mode = (arch == "qwen35" || arch == "qwen3_5") ? 2 : (arch.rfind("qwen3", 0) == 0 ? 1 : 0);
+        tok.chatml_think_mode = (arch.rfind("qwen3_7", 0) == 0 || arch.rfind("qwen37", 0) == 0) ? 1 : 0;
         tok.set_chat_template(Tokenizer::ChatTemplate::ChatML);
     } else if (tok.find_special_or_vocab("<|start_header_id|>", -1) >= 0) {
         tok.set_chat_template(Tokenizer::ChatTemplate::Llama3);
@@ -1448,8 +1448,7 @@ private:
         cfg.shared_expert_ffn_length = (int)g.arch_int("expert_shared_feed_forward_length", 0);
         cfg.leading_dense_blocks = (int)g.arch_int("leading_dense_block_count", 0);
         cfg.expert_gating_func = (int)g.arch_int("expert_gating_func", 1);
-        const bool default_norm_topk = (cfg.arch == "qwen3moe" || cfg.arch == "qwen3_moe" ||
-                                        cfg.arch == "qwen2moe" || cfg.arch == "qwen2_moe" ||
+        const bool default_norm_topk = (cfg.arch == "qwen3_7_moe" || cfg.arch == "qwen37moe" ||
                                         cfg.arch == "mixtral" || cfg.arch == "llama");
         cfg.expert_weights_norm = g.get_bool(cfg.arch + ".expert_weights_norm", default_norm_topk);
         cfg.expert_weights_scale = (float)g.arch_f("expert_weights_scale", 1.0);
