@@ -9,8 +9,8 @@
 #   MODE=fast-fp8  Opt-in lossy speed tier (NVFP4 dense/head)
 #   MODE=kv-int4   Opt-in lossy 4-bit SealKV (--kv-int4) for ultra-long / high-concurrency serving
 #
-# Anti-loop protection: DRY_MULTIPLIER defaults to 0.5 for interactive temp>0 sessions
-# (greedy temp=0 requests automatically bypass server-default DRY). Set DRY_MULTIPLIER=0 to disable.
+# Safe DRY guarantee: DRY is OFF (0.0) by default — DRY penalizes repeated variable names in
+# long code generation (e.g. turning `paths` into `paths17`). Only opt in for prose workloads.
 set -euo pipefail
 
 WARPGRID_BIN="${WARPGRID_BIN:-./warpgrid}"
@@ -21,7 +21,7 @@ PORT="${PORT:-8888}"
 MAX_SLOTS="${MAX_SLOTS:-4}"
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-262144}"
 MAX_CHUNK="${MAX_CHUNK:-4096}"
-DRY_MULTIPLIER="${DRY_MULTIPLIER:-0.5}"
+DRY_MULTIPLIER="${DRY_MULTIPLIER:-0.0}"
 MODE="${MODE:-lossless}"
 
 ARGS=(
