@@ -457,7 +457,6 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
         ink::read_state(paths.state_file(), status_argv, status_model, nullptr, &status_epoch);
         if (!ink::read_pid_file(paths.pid_file(), pid) || !identity_matches(pid, status_epoch)) {
             printf("warpgrid (%s) is not running\n", instance.c_str());
-            if (std::filesystem::exists(paths.pid_file())) ink::remove_file_quiet(paths.pid_file());
             return 1;
         }
         printf("warpgrid (%s) is running (pid %d)\n", instance.c_str(), pid);
@@ -502,6 +501,10 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
             if (ink::pid_alive(pid)) ::kill(pid, SIGKILL);
+            if (!ink::wait_for_confirmed_exit(pid, start_epoch, 5000)) {
+                fprintf(stderr, "Error: pid %d did not exit after SIGKILL (see instance %s)\n", pid, instance.c_str());
+                return 1;
+            }
             ink::remove_file_quiet(paths.pid_file());
         }
         int restart_port = 8888;
@@ -570,12 +573,8 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
             fprintf(stderr, "No log file at %s\n", paths.log_file().c_str());
             return 1;
         }
-        std::ifstream f(paths.log_file());
-        std::vector<std::string> lines;
-        std::string line;
-        while (std::getline(f, line)) lines.push_back(line);
-        size_t start = lines.size() > (size_t)tail_n ? lines.size() - tail_n : 0;
-        for (size_t i = start; i < lines.size(); ++i) printf("%s\n", lines[i].c_str());
+        auto lines = ink::read_tail_lines(paths.log_file(), tail_n);
+        for (const auto& l : lines) printf("%s\n", l.c_str());
         if (follow) {
             std::ifstream ff(paths.log_file(), std::ios::in | std::ios::binary | std::ios::ate);
             auto pos = ff.tellg();

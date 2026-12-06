@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <algorithm>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -275,6 +276,80 @@ inline bool wait_for_log_line(const std::string& log_file, const std::string& ne
     // final check on what has been read
     if (pid > 0 && !pid_alive(pid)) return false;
     return false;
+}
+
+// Read the last `max_lines` lines of `path` without loading the whole file.
+// Reads backwards from EOF in chunks (bounded memory: O(max_lines + chunk)).
+inline std::vector<std::string> read_tail_lines(const std::string& path, int max_lines) {
+    std::vector<std::string> out;
+    if (max_lines <= 0) return out;
+    std::ifstream f(path, std::ios::in | std::ios::binary | std::ios::ate);
+    if (!f) return out;
+    auto size = f.tellg();
+    if (size <= 0) return out;
+    const size_t chunk = 4096;
+    // Collect chunks from EOF backwards until we have enough newlines (or hit the start).
+    std::vector<std::string> chunks; // newest-first
+    int newlines = 0;
+    while (size > 0) {
+        size_t to_read = (size > (long long)chunk) ? chunk : (size_t)size;
+        size_t pos = (size_t)size - to_read;
+        f.seekg((long long)pos);
+        std::string piece(to_read, '\0');
+        if (!f.read(piece.data(), (std::streamsize)to_read)) break;
+        newlines += (int)std::count(piece.begin(), piece.end(), '\n');
+        chunks.push_back(piece);
+        size = (long long)pos;
+        if (newlines >= max_lines + 1) break;
+        if (size == 0) break;
+    }
+    // Reverse chunks and assemble file order (only the parts we need).
+    std::string buf_all;
+    for (auto it = chunks.rbegin(); it != chunks.rend(); ++it) buf_all += *it;
+    // Split and take last max_lines, preserving a trailing partial line.
+    std::vector<std::string> lines;
+    std::string cur;
+    for (size_t i = 0; i < buf_all.size(); ++i) {
+        char c = buf_all[i];
+        if (c == '\n') { lines.push_back(cur); cur.clear(); }
+        else cur.push_back(c);
+    }
+    if (!cur.empty()) lines.push_back(cur);
+    if ((int)lines.size() > max_lines) lines.erase(lines.begin(), lines.begin() + ((int)lines.size() - max_lines));
+    return lines;
+}
+
+// Best-effort zombie detection: a zombie's resources are released and it can never
+// change again, so treat it as exited. Linux reads /proc/<pid>/stat field 3; other
+// platforms conservatively return false.
+inline bool is_zombie(int pid) {
+#if defined(__linux__)
+    if (pid <= 0) return false;
+    std::ifstream f(std::string("/proc/") + std::to_string(pid) + "/stat");
+    if (!f) return false;
+    std::string line;
+    if (!std::getline(f, line)) return false;
+    size_t rparen = line.rfind(')');
+    if (rparen == std::string::npos || rparen + 2 >= line.size()) return false;
+    return line[rparen + 2] == 'Z';
+#else
+    (void)pid;
+    return false;
+#endif
+}
+
+// Poll pid until it exits and no longer matches `expected_start_epoch`.
+// Returns true if the process is confirmed gone within timeout_ms; false otherwise.
+inline bool wait_for_confirmed_exit(int pid, long long expected_start_epoch, int timeout_ms) {
+    if (pid <= 0) return true;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (!pid_alive(pid)) return true;
+        if (is_zombie(pid)) return true;
+        if (expected_start_epoch > 0 && !process_matches(pid, expected_start_epoch)) return true; // identity lost = gone
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return !pid_alive(pid);
 }
 
 }

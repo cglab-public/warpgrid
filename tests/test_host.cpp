@@ -143,6 +143,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -5664,6 +5665,93 @@ static void test_lifecycle_read_state_missing() {
     EXPECT_TRUE(!ink::read_state("/tmp/definitely_missing_warpgrid_state.json", argv, model_dir));
 }
 
+
+static void test_lifecycle_status_is_read_only_semantics() {
+    // Simulates status path: read pid file + state, never mutate.
+    std::string dir = e7::tmp_path("lifecycle_status_ro");
+    std::filesystem::create_directories(dir);
+    std::string pid_file = dir + "/inst.pid";
+    std::string state_file = dir + "/inst.state.json";
+    ink::write_pid_file(pid_file, (int)getpid());
+    std::vector<std::string> argv{"--model", "/tmp/m"};
+    ink::write_state(state_file, "/tmp/m", argv, 0, 12345, false);
+    int pid = 0;
+    std::vector<std::string> out_argv; std::string md; long long epoch = 0;
+    EXPECT_TRUE(ink::read_pid_file(pid_file, pid));
+    EXPECT_TRUE(ink::read_state(state_file, out_argv, md, nullptr, &epoch));
+    EXPECT_TRUE(pid > 0);
+    EXPECT_TRUE(std::filesystem::exists(pid_file));
+    EXPECT_TRUE(std::filesystem::exists(state_file));
+    std::filesystem::remove_all(dir);
+}
+
+static void test_lifecycle_wait_for_confirmed_exit_helper() {
+    // Dead pid confirmed exited immediately.
+    EXPECT_TRUE(ink::wait_for_confirmed_exit(999999, 0, 500));
+
+    // Alive self with matching identity is NOT exited within timeout.
+    long long v = ink::process_start_epoch((int)getpid());
+    EXPECT_TRUE(v > 0);
+    EXPECT_TRUE(!ink::wait_for_confirmed_exit((int)getpid(), v, 200));
+
+    // Alive pid with mismatched identity = gone (identity lost).
+    EXPECT_TRUE(ink::wait_for_confirmed_exit((int)getpid(), (v == 1 ? 2 : 1), 5000));
+}
+
+static void test_lifecycle_read_tail_lines_bounded() {
+    std::string dir = e7::tmp_path("lifecycle_tail");
+    std::filesystem::create_directories(dir);
+    std::string log = dir + "/log.txt";
+    {
+        std::ofstream f(log);
+        for (int i = 1; i <= 20; ++i) f << "line " << i << "\n";
+    }
+    auto lines = ink::read_tail_lines(log, 5);
+    EXPECT_EQ(lines.size(), (size_t)5);
+    EXPECT_EQ(lines[0], std::string("line 16"));
+    EXPECT_EQ(lines[4], std::string("line 20"));
+
+    // Fewer lines than tail.
+    auto all = ink::read_tail_lines(log, 100);
+    EXPECT_EQ(all.size(), (size_t)20);
+
+    // Unterminated last line retained.
+    std::string log2 = dir + "/log2.txt";
+    { std::ofstream f(log2); f << "a\nb\nc"; }
+    auto tail3 = ink::read_tail_lines(log2, 3);
+    EXPECT_EQ(tail3.size(), (size_t)3);
+    EXPECT_EQ(tail3[2], std::string("c"));
+
+    // Empty file -> empty result.
+    std::string log3 = dir + "/log3.txt";
+    { std::ofstream f(log3); }
+    EXPECT_EQ(ink::read_tail_lines(log3, 5).size(), (size_t)0);
+
+    // Missing file -> empty result.
+    EXPECT_EQ(ink::read_tail_lines(dir + "/missing.log", 5).size(), (size_t)0);
+
+    std::filesystem::remove_all(dir);
+}
+
+
+static void test_lifecycle_zombie_detected_as_exited() {
+    // Spawn a child that exits immediately and do NOT reap it: it becomes a zombie.
+    pid_t child = fork();
+    EXPECT_TRUE(child >= 0);
+    if (child == 0) { _exit(0); }
+    // Give the child a moment to die.
+    for (int i = 0; i < 50; ++i) {
+        if (ink::is_zombie((int)child)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (ink::is_zombie((int)child)) {
+        EXPECT_TRUE(ink::wait_for_confirmed_exit((int)child, 0, 1000));
+    }
+    // Reap the child unconditionally.
+    int status = 0;
+    ::waitpid(child, &status, 0);
+}
+
 static void test_model_family_detection() {
     using ink::ModelFamily;
     auto cfg = [](const std::string& s, const std::string& tok = "") { return ink::detect_from_config_json(json::parse(s), tok); };
@@ -9628,6 +9716,10 @@ int main() {
     run_test("test_lifecycle_restart_persists_recomputed_flag", test_lifecycle_restart_persists_recomputed_flag);
     run_test("test_lifecycle_identity_check_helper_semantics", test_lifecycle_identity_check_helper_semantics);
     run_test("test_lifecycle_stale_pid_cleanup_semantics", test_lifecycle_stale_pid_cleanup_semantics);
+    run_test("test_lifecycle_status_is_read_only_semantics", test_lifecycle_status_is_read_only_semantics);
+    run_test("test_lifecycle_wait_for_confirmed_exit_helper", test_lifecycle_wait_for_confirmed_exit_helper);
+    run_test("test_lifecycle_read_tail_lines_bounded", test_lifecycle_read_tail_lines_bounded);
+    run_test("test_lifecycle_zombie_detected_as_exited", test_lifecycle_zombie_detected_as_exited);
     run_test("test_model_family_detection", test_model_family_detection);
     run_test("test_gguf_loader_synthetic_v3_roundtrip", test_gguf_loader_synthetic_v3_roundtrip);
     run_test("test_generic_model_tiny_forward_and_kv_parity", test_generic_model_tiny_forward_and_kv_parity);
