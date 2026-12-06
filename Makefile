@@ -158,7 +158,7 @@ endif
 # SPIR-V is built at runtime in pure C++20 (src/vulkan/spv_builder.hpp); no codegen step.
 # make VULKAN=1 tests/test_vulkan_kernels && ./tests/test_vulkan_kernels --device all
 ifeq ($(VULKAN),1)
-VULKAN_HDRS := src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/vk_gguf_backend.hpp
+VULKAN_HDRS := src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
 # -DWARPGRID_VULKAN: the test also runs GenericTransformerModel --vulkan vs CPU end to end.
 VULKAN_CXXFLAGS := -O3 -std=c++20 -pthread -Wall -Wno-unused-function -DWARPGRID_VULKAN
 VULKAN_LDFLAGS := -lvulkan -lpthread -ldl
@@ -197,7 +197,7 @@ NOCUDA_LDLIBS :=
 ifeq ($(VULKAN),1)
 NOCUDA_CXXFLAGS += -DWARPGRID_VULKAN
 NOCUDA_LDLIBS += -lvulkan -ldl
-NOCUDA_HDRS += src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/vk_gguf_backend.hpp
+NOCUDA_HDRS += src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
 endif
 .DEFAULT_GOAL := $(NOCUDA_TARGET)
 

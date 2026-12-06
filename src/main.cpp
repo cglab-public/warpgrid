@@ -57,6 +57,8 @@ struct GenericRunOptions {
     std::string dashboard_cors_origin;
     bool use_vulkan = false;          // --vulkan: offload GGUF projections to a Vulkan device
     std::string vulkan_device;        // --vulkan-device <index|name substring>
+    std::string vulkan_devices;       // --vulkan-devices <auto|all|0,1|nvidia,intel>
+    bool tp_force = false;            // --tp-force: override anti-straggler guard
     double vulkan_budget_gb = 0.0;    // --vram-budget <GB>
     double ram_budget_gb = 0.0;       // --ram-budget <GB>
     double kv_budget_gb = 0.0;        // --kv-budget-gb <GB>
@@ -74,6 +76,8 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     model.n_threads = o.cpu_threads;
     model.use_vulkan = o.use_vulkan;
     model.vulkan_device = o.vulkan_device;
+    model.vulkan_devices = o.vulkan_devices;
+    model.tp_force = o.tp_force;
     model.vulkan_budget_gb = o.vulkan_budget_gb;
     model.ram_budget_gb = o.ram_budget_gb;
     model.kv_budget_gb = o.kv_budget_gb;
@@ -253,6 +257,8 @@ int main(int argc, char** argv) {
     double ram_budget_gb = 0.0;
     bool use_vulkan = false;
     std::string vulkan_device;
+    std::string vulkan_devices;
+    bool tp_force = false;
     int cpu_threads = 0;
     std::string cpu_isa = "auto";
     int cpu_moe_max_m = -1;
@@ -351,6 +357,8 @@ int main(int argc, char** argv) {
         else if (a == "--vram-budget" && i + 1 < argc) vram_budget_gb = std::stod(argv[++i]);
         else if (a == "--vulkan") use_vulkan = true;
         else if (a == "--vulkan-device" && i + 1 < argc) { vulkan_device = argv[++i]; use_vulkan = true; }
+        else if (a == "--vulkan-devices" && i + 1 < argc) { vulkan_devices = argv[++i]; use_vulkan = true; }
+        else if (a == "--tp-force") tp_force = true;
         else if (a == "--ram-budget" && i + 1 < argc) ram_budget_gb = std::stod(argv[++i]);
         else if (a == "--cpu-threads" && i + 1 < argc) cpu_threads = std::stoi(argv[++i]);
         else if (a == "--cpu-isa" && i + 1 < argc) cpu_isa = argv[++i];
@@ -378,6 +386,8 @@ int main(int argc, char** argv) {
                     "  --vulkan               GGUF engine: offload projections to a Vulkan GPU (make NO_CUDA=1 VULKAN=1)\n"
                     "  --vulkan-device <D>    Vulkan device index or name/vendor substring (intel, rtx, amd, llvmpipe);\n"
                     "                         default: discrete > integrated GPU. --vram-budget <GB> caps the weights\n"
+                    "  --vulkan-devices <S>   Multi-GPU heterogeneous Vulkan TP (auto, all, 0,1, amd,intel, nvidia,intel);\n"
+                    "                         auto-probes BW/PCIe/ReBAR with anti-straggler guard (--tp-force overrides)\n"
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
                     "  --spec-ngram           GGUF engine: zero-RAM lossless prompt-lookup N-gram speculative decoding\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
@@ -395,8 +405,8 @@ int main(int argc, char** argv) {
     }
 
 #if !defined(WARPGRID_VULKAN)
-    if (use_vulkan) {
-        fprintf(stderr, "Error: --vulkan / --vulkan-device need the Vulkan backend, which this binary was built without.\n"
+    if (use_vulkan || !vulkan_devices.empty()) {
+        fprintf(stderr, "Error: --vulkan / --vulkan-device / --vulkan-devices need the Vulkan backend, which this binary was built without.\n"
                         "       Rebuild with: make NO_CUDA=1 VULKAN=1\n");
         return 1;
     }
@@ -677,6 +687,8 @@ int main(int argc, char** argv) {
                 o.dashboard_cors_origin = dashboard_cors_origin;
                 o.use_vulkan = use_vulkan;
                 o.vulkan_device = vulkan_device;
+                o.vulkan_devices = vulkan_devices;
+                o.tp_force = tp_force;
                 o.vulkan_budget_gb = vram_budget_gb;
                 o.ram_budget_gb = ram_budget_gb;
                 o.kv_budget_gb = kv_budget_gb;
@@ -693,7 +705,7 @@ int main(int argc, char** argv) {
             (void)local_kv_fp8; (void)low_mem; (void)disable_vision; (void)hybrid_moe; (void)no_hybrid_moe;
             (void)vram_budget_gb; (void)ram_budget_gb; (void)cpu_moe_max_m; (void)ssd_cache_dir; (void)ssd_cache_gb;
             (void)kv_budget_gb; (void)draft_vocab_file; (void)dflash2_dir; (void)dump_imatrix_path; (void)calib_file;
-            (void)moe_group_thresh; (void)tp_rank; (void)tp_master; (void)draft_k;
+            (void)moe_group_thresh; (void)tp_rank; (void)tp_master; (void)draft_k; (void)tp_force;
             throw std::runtime_error(
                 "'" + model_dir + "' is not a GGUF / generic-engine checkpoint (detected family: " +
                 ink::model_family_name(fam.family) + (fam.note.empty() ? "" : ", " + fam.note) +

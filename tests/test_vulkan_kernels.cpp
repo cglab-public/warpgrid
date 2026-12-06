@@ -14,6 +14,7 @@
 #include "../src/vulkan/vulkan_kernels.hpp"
 #include "../src/gguf_loader.hpp"
 #include "../src/generic_model.hpp"
+#include "../src/vulkan/vk_device_pool.hpp"
 #include "../src/vulkan/vk_gguf_backend.hpp"
 
 #include <algorithm>
@@ -295,6 +296,104 @@ void host_tests() {
             ink::vkb::weight_budget_bytes(devs[0], 0.0, 16 * G) == 8 * G &&
             ink::vkb::weight_budget_bytes(devs[0], 12.0, 16 * G) == 8 * G;
         report(b, "Vulkan weight budget: --vram-budget, 70% heap, 90% EXT budget, iGPU <= 50% host RAM");
+    }
+
+    // SPEC-04 Marco PC-1: partition_units, resolve_vulkan_devices, and heterogeneous TP anti-straggler planner
+    {
+        // 1) Proportional sharding (50/50, 42/58, 90/10, K-quant align=256, minimal units)
+        auto s50 = partition_units(4096, {0.5, 0.5}, 1);
+        auto s42 = partition_units(1000, {456.0, 640.0}, 1);
+        auto skq = partition_units(4096, {0.88, 0.12}, 256);
+        auto s1u = partition_units(256, {0.88, 0.12}, 256);
+        auto s2u = partition_units(512, {0.95, 0.05}, 256);
+        // Regression test (H2): zero-bumped shards must NOT receive a second unit over higher-quota shards
+        auto sh2 = partition_units(7, {0.46, 0.26, 0.14, 0.14}, 1);
+        bool ok_part = s50.size() == 2 && s50[0].offset == 0 && s50[0].count == 2048 && s50[1].offset == 2048 && s50[1].count == 2048 &&
+                       s42.size() == 2 && s42[0].count + s42[1].count == 1000 && s42[0].count == 416 && s42[1].count == 584 &&
+                       skq.size() == 2 && skq[0].count % 256 == 0 && skq[1].count % 256 == 0 && skq[0].count + skq[1].count == 4096 &&
+                       skq[0].count == 3584 && skq[1].count == 512 &&
+                       s1u[0].count == 256 && s1u[1].count == 0 &&
+                       s2u[0].count == 256 && s2u[1].count == 256 &&
+                       sh2[0].count == 3 && sh2[1].count == 2 && sh2[2].count == 1 && sh2[3].count == 1;
+        report(ok_part, "PC-1 partition_units: 50/50, 42/58, K-quant 256-align, zero-bump remainder guard");
+
+        // 2) resolve_vulkan_devices
+        std::vector<DeviceInfo> devs(4);
+        devs[0].index = 0; devs[0].vendor = Vendor::Intel; devs[0].type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        devs[0].name = "Intel UHD"; devs[0].device_local_bytes = 16ull << 30; devs[0].unified_memory = true;
+        devs[1].index = 1; devs[1].vendor = Vendor::NVIDIA; devs[1].type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        devs[1].name = "NVIDIA RTX 4050"; devs[1].device_local_bytes = 6ull << 30;
+        devs[2].index = 2; devs[2].vendor = Vendor::AMD; devs[2].type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        devs[2].name = "AMD Radeon RX 9070"; devs[2].device_local_bytes = 16ull << 30;
+        devs[3].index = 3; devs[3].vendor = Vendor::Software; devs[3].type = VK_PHYSICAL_DEVICE_TYPE_CPU;
+        devs[3].name = "llvmpipe"; devs[3].device_local_bytes = 32ull << 30;
+        bool ok_res = resolve_vulkan_devices(devs, "auto") == std::vector<uint32_t>{2, 1, 0} &&
+                      resolve_vulkan_devices(devs, "all") == std::vector<uint32_t>{2, 1, 0} &&
+                      resolve_vulkan_devices(devs, "nvidia,intel") == std::vector<uint32_t>{1, 0} &&
+                      resolve_vulkan_devices(devs, "2,1,2") == std::vector<uint32_t>{2, 1};
+        bool bad_threw = false;
+        try { resolve_vulkan_devices(devs, "99"); } catch (const std::invalid_argument&) { bad_threw = true; }
+        report(ok_res && bad_threw, "PC-1 resolve_vulkan_devices: auto/all excludes sw, discrete-first, dedup");
+
+        // 3) plan_heterogeneous_tp: symmetric 2x Arc B580 (50/50), asymmetric Arc B580 + RX 9070 (42/58),
+        //    anti-straggler RTX 4050 + Intel UHD UMA (auto vs --tp-force), and slow chipset dGPU guard
+        auto mk = [](uint32_t idx, const char* name, Vendor v, bool uma, double bw, double link, double lat_us, uint64_t vram) {
+            GpuTopologyEntry e;
+            e.info.index = idx; e.info.name = name; e.info.vendor = v;
+            e.info.type = uma ? VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU : VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+            e.info.device_local_bytes = vram;
+            e.is_uma = uma;
+            e.has_rebar = !uma;
+            e.bw_vram_gbps = bw;
+            e.bw_h2d_gbps = link;
+            e.bw_d2h_gbps = link;
+            e.sync_lat_us = lat_us;
+            return e;
+        };
+        // Case A: 2x Intel Arc B580 (12 GB, 456 GB/s each) -> 50/50 TP
+        std::vector<GpuTopologyEntry> pair_b580 = {
+            mk(0, "Intel Arc B580 #0", Vendor::Intel, false, 456.0, 24.0, 12.0, 12ull << 30),
+            mk(1, "Intel Arc B580 #1", Vendor::Intel, false, 456.0, 24.0, 12.0, 12ull << 30),
+        };
+        auto plan_a = plan_heterogeneous_tp(pair_b580, false, 16'000'000'000ull, 32, 4096);
+        bool ok_a = plan_a.tp_entry_indices.size() == 2 && !plan_a.anti_straggler_triggered &&
+                    std::fabs(plan_a.tp_weights[0] - 0.5) < 1e-6 && std::fabs(plan_a.tp_weights[1] - 0.5) < 1e-6 &&
+                    plan_a.tp_est_step_ms < plan_a.single_best_step_ms;
+
+        // Case B: Intel Arc B580 (456 GB/s) + AMD RX 9070 (640 GB/s) -> 41.6%/58.4% heterogeneous TP
+        std::vector<GpuTopologyEntry> het_amd_intel = {
+            mk(0, "Intel Arc B580", Vendor::Intel, false, 456.0, 24.0, 14.0, 12ull << 30),
+            mk(1, "AMD RX 9070", Vendor::AMD, false, 640.0, 26.0, 14.0, 16ull << 30),
+        };
+        auto plan_b = plan_heterogeneous_tp(het_amd_intel, false, 16'000'000'000ull, 32, 4096);
+        bool ok_b = plan_b.tp_entry_indices.size() == 2 && !plan_b.anti_straggler_triggered &&
+                    std::fabs(plan_b.tp_weights[0] - 640.0 / (640.0 + 456.0)) < 1e-3 &&
+                    std::fabs(plan_b.tp_weights[1] - 456.0 / (640.0 + 456.0)) < 1e-3 &&
+                    plan_b.tp_est_step_ms < plan_b.single_best_step_ms;
+
+        // Case C: RTX 4050 (192 GB/s) + Intel UHD iGPU (25 GB/s UMA) -> auto excludes iGPU; --tp-force enables 2-GPU TP
+        std::vector<GpuTopologyEntry> rtx_uhd = {
+            mk(0, "NVIDIA RTX 4050", Vendor::NVIDIA, false, 192.0, 12.0, 18.0, 6ull << 30),
+            mk(1, "Intel UHD UMA", Vendor::Intel, true, 25.0, 20.0, 40.0, 16ull << 30),
+        };
+        auto plan_c_auto = plan_heterogeneous_tp(rtx_uhd, false, 5'000'000'000ull, 32, 4096);
+        bool ok_c_auto = plan_c_auto.tp_entry_indices.size() == 1 && plan_c_auto.tp_entry_indices[0] == 0 &&
+                         plan_c_auto.anti_straggler_triggered && rtx_uhd[1].role == GpuRole::Auxiliary;
+        auto plan_c_force = plan_heterogeneous_tp(rtx_uhd, true, 5'000'000'000ull, 32, 4096);
+        bool ok_c_force = plan_c_force.tp_entry_indices.size() == 2 && plan_c_force.forced &&
+                          plan_c_force.tp_weights[0] > 0.85 && plan_c_force.tp_weights[1] > 0.10;
+
+        // Case D: Fast dGPU + very slow high-latency chipset dGPU -> anti-straggler holds slow dGPU as ExpertOrPipeline
+        std::vector<GpuTopologyEntry> fast_slow = {
+            mk(0, "AMD RX 9070", Vendor::AMD, false, 640.0, 26.0, 12.0, 16ull << 30),
+            mk(1, "Slow Chipset GPU", Vendor::Intel, false, 35.0, 2.0, 450.0, 4ull << 30),
+        };
+        auto plan_d = plan_heterogeneous_tp(fast_slow, false, 5'000'000'000ull, 32, 4096);
+        bool ok_d = plan_d.tp_entry_indices.size() == 1 && plan_d.anti_straggler_triggered &&
+                    fast_slow[1].role == GpuRole::ExpertOrPipeline;
+
+        report(ok_a && ok_b && ok_c_auto && ok_c_force && ok_d,
+               "PC-1 plan_heterogeneous_tp: 2xB580 (50/50), B580+RX9070 (42/58), RTX+UHD anti-straggler + --tp-force");
     }
 }
 
@@ -1190,6 +1289,128 @@ int main(int argc, char** argv) {
             report(!opt.require_device, "--device " + opt.device + " matched at least one device");
         }
         for (uint32_t idx : sel) sums.push_back(run_device(*inst, inst->devices()[idx], opt));
+
+        // SPEC-04 Marco PC-1: Real heterogeneous multi-GPU hardware verification when >= 2 hardware GPUs are present
+        if (opt.device == "all" || opt.device.find(',') != std::string::npos) {
+            std::vector<uint32_t> hw_gpus;
+            try {
+                hw_gpus = resolve_vulkan_devices(inst->devices(), "all");
+            } catch (...) {}
+            if (hw_gpus.size() >= 2) {
+                std::printf("\n== SPEC-04 PC-1: Heterogeneous Multi-GPU Port Channel (%zu HW GPUs) ==\n", hw_gpus.size());
+                try {
+                    auto tp0 = std::chrono::steady_clock::now();
+                    auto probed = probe_gpu_topology(*inst, hw_gpus);
+                    auto tp1 = std::chrono::steady_clock::now();
+                    const double probe_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+                    bool probe_ok = probed.size() == hw_gpus.size() && probe_ms < 500.0;
+                    for (const auto& e : probed) {
+                        std::printf("  [probe] #%u %s: BW_vram=%.1f GB/s H2D=%.1f D2H=%.1f sync=%.1f us rebar=%d uma=%d dmabuf=%d\n",
+                                    e.info.index, e.info.name.c_str(), e.bw_vram_gbps, e.bw_h2d_gbps, e.bw_d2h_gbps,
+                                    e.sync_lat_us, e.has_rebar, e.is_uma, e.has_dma_buf);
+                        probe_ok = probe_ok && e.bw_vram_gbps > 0.5 && e.bw_h2d_gbps > 0.1 && e.bw_d2h_gbps > 0.1 && e.sync_lat_us > 0.0;
+                    }
+                    char pmsg[160];
+                    std::snprintf(pmsg, sizeof(pmsg), "PC-1 TopologyProbe (%zu GPUs) completed in %.1f ms", probed.size(), probe_ms);
+                    report(probe_ok, pmsg);
+
+                    // Verify --vulkan-devices auto anti-straggler when discrete + UMA are both present
+                    bool has_disc = false, has_uma = false;
+                    for (const auto& e : probed) {
+                        if (e.is_uma) has_uma = true; else has_disc = true;
+                    }
+                    if (has_disc && has_uma) {
+                        ink::VkDevicePool pool_auto;
+                        pool_auto.init("auto", 0.0, 0, /*tp_force=*/false);
+                        bool no_uma_in_tp = true;
+                        for (uint32_t pi : pool_auto.plan().tp_entry_indices) {
+                            if (pool_auto.probed_topology()[pi].is_uma) no_uma_in_tp = false;
+                        }
+                        report(pool_auto.num_tp_gpus() >= 1 && pool_auto.plan().anti_straggler_triggered && no_uma_in_tp,
+                               "PC-1 auto anti-straggler excludes UMA iGPU when discrete GPU(s) are present");
+                    }
+
+                    // Activate heterogeneous multi-GPU TP across first 2 HW GPUs via tp_force=true
+                    std::string spec2 = std::to_string(hw_gpus[0]) + "," + std::to_string(hw_gpus[1]);
+                    ink::VkDevicePool pool;
+                    pool.init(spec2, 0.0, 0, /*tp_force=*/true);
+                    report(pool.num_tp_gpus() == 2, "PC-1 VkDevicePool initialized 2 heterogeneous HW GPUs: " + pool.plan().summary);
+
+                    Rng mrng(40501);
+                    const uint32_t M = 384, K = 512;
+                    std::vector<float> w_f32(size_t(M) * K), bias(M);
+                    mrng.fill(w_f32, -1.0f, 1.0f);
+                    mrng.fill(bias, -0.5f, 0.5f);
+                    // Build valid Q4_K & Q6_K raw GGUF buffers via ink::gguf::quantize_row
+                    auto make_gguf_mat = [&](uint32_t gtype) {
+                        const size_t rb = ink::gguf::row_bytes(gtype, static_cast<int>(K));
+                        std::vector<uint8_t> raw(size_t(M) * rb);
+                        std::vector<float> deq(size_t(M) * K);
+                        for (uint32_t r = 0; r < M; ++r) {
+                            ink::gguf::quantize_row(gtype, w_f32.data() + size_t(r) * K, raw.data() + size_t(r) * rb, static_cast<int>(K));
+                            ink::gguf::dequant_row(gtype, raw.data() + size_t(r) * rb, deq.data() + size_t(r) * K, static_cast<int>(K));
+                        }
+                        return std::make_pair(std::move(raw), std::move(deq));
+                    };
+                    auto [q4k_raw, q4k_deq] = make_gguf_mat(ink::gguf::GGML_Q4_K);
+                    auto [q6k_raw, q6k_deq] = make_gguf_mat(ink::gguf::GGML_Q6_K);
+
+                    int id_f32_r = pool.upload_row_sharded(ink::gguf::GGML_F32, w_f32.data(), K, M);
+                    int id_f32_c = pool.upload_col_sharded(ink::gguf::GGML_F32, w_f32.data(), K, M);
+                    int id_q4k_r = pool.upload_row_sharded(ink::gguf::GGML_Q4_K, q4k_raw.data(), K, M);
+                    int id_q4k_c = pool.upload_col_sharded(ink::gguf::GGML_Q4_K, q4k_raw.data(), K, M);
+                    int id_q6k_r = pool.upload_row_sharded(ink::gguf::GGML_Q6_K, q6k_raw.data(), K, M);
+                    int id_q6k_c = pool.upload_col_sharded(ink::gguf::GGML_Q6_K, q6k_raw.data(), K, M);
+                    report(id_f32_r >= 0 && id_f32_c >= 0 && id_q4k_r >= 0 && id_q4k_c >= 0 && id_q6k_r >= 0 && id_q6k_c >= 0,
+                           "PC-1 zero-requant RowSharded & ColSharded uploads (F32, Q4_K, Q6_K) across 2 HW GPUs");
+
+                    auto check_mat = [&](const std::string& label, int mid, const std::vector<float>& ref_w, uint32_t T, bool use_bias) {
+                        auto x = rand_vec(mrng, size_t(T) * K, -1.0f, 1.0f);
+                        std::vector<float> got(size_t(T) * M, 0.0f), want(size_t(T) * M, 0.0f);
+                        for (uint32_t t = 0; t < T; ++t) {
+                            ref::gemv(ref_w.data(), x.data() + size_t(t) * K, want.data() + size_t(t) * M, M, K);
+                            if (use_bias)
+                                for (uint32_t r = 0; r < M; ++r) want[size_t(t) * M + r] += bias[r];
+                        }
+                        pool.matmul(mid, x.data(), static_cast<int>(T), got.data(), use_bias ? &bias : nullptr);
+                        parity(label, got, want, 1e-4);
+                    };
+                    for (uint32_t T : {1u, 20u}) {
+                        const std::string ts = " T=" + std::to_string(T);
+                        check_mat("PC-1 2-GPU RowSharded F32" + ts, id_f32_r, w_f32, T, true);
+                        check_mat("PC-1 2-GPU ColSharded F32 AllReduce" + ts, id_f32_c, w_f32, T, true);
+                        check_mat("PC-1 2-GPU RowSharded Q4_K" + ts, id_q4k_r, q4k_deq, T, false);
+                        check_mat("PC-1 2-GPU ColSharded Q4_K AllReduce" + ts, id_q4k_c, q4k_deq, T, true);
+                        check_mat("PC-1 2-GPU RowSharded Q6_K" + ts, id_q6k_r, q6k_deq, T, false);
+                        check_mat("PC-1 2-GPU ColSharded Q6_K AllReduce" + ts, id_q6k_c, q6k_deq, T, true);
+                    }
+
+                    // Per-GPU --vram-budget rejection check (10 KiB budget refuses a 768 KiB upload cleanly)
+                    {
+                        ink::VkDevicePool tiny_pool;
+                        tiny_pool.init(spec2, 0.00001, 0, /*tp_force=*/true);
+                        int rej = tiny_pool.upload_row_sharded(ink::gguf::GGML_F32, w_f32.data(), K, M);
+                        report(rej < 0 && tiny_pool.total_resident_bytes() == 0,
+                               "PC-1 per-GPU --vram-budget rejects oversubscribed shard cleanly with 0 leaked bytes");
+                    }
+
+                    // AllReduce 10 KiB microbenchmark (SPEC-04 PC-1: ring reduce+ReBAR WC bcast < 35 us + full GPU barrier reported)
+                    const auto ar = pool.bench_allreduce_10kib_us(100);
+                    char armsg[220];
+                    std::snprintf(armsg, sizeof(armsg),
+                                  "PC-1 AllReduce 10 KiB across 2 HW GPUs: ring=%.2f us (< 35 us), full GPU fence=%.1f us",
+                                  ar.ring_reduce_bcast_us, ar.full_gpu_barrier_us);
+                    report(ar.ring_reduce_bcast_us > 0.0 && ar.ring_reduce_bcast_us < 35.0 && ar.full_gpu_barrier_us > 0.0, armsg);
+
+                    // Regression test (C1): safe re-init() destroys old mats -> slots -> instance in reverse order
+                    pool.init(spec2, 0.0, 0, /*tp_force=*/true);
+                    report(pool.num_tp_gpus() == 2 && pool.total_resident_bytes() == 0,
+                           "PC-1 VkDevicePool safe re-init() teardown without UAF");
+                } catch (const std::exception& e) {
+                    report(false, std::string("PC-1 multi-GPU test error: ") + e.what());
+                }
+            }
+        }
     } else {
         report(!opt.require_device, "at least one Vulkan device present (--require-device)");
     }

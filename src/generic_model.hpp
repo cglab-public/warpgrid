@@ -40,6 +40,7 @@
 #include "ssd_prefix_cache.hpp"
 #include "tokenizer.hpp"
 #ifdef WARPGRID_VULKAN
+#include "vulkan/vk_device_pool.hpp"
 #include "vulkan/vk_gguf_backend.hpp"
 #endif
 #include <algorithm>
@@ -475,7 +476,9 @@ public:
     // Vulkan projection offload (needs a -DWARPGRID_VULKAN build; load() throws otherwise).
     bool use_vulkan = false;
     std::string vulkan_device;    // --vulkan-device: index or case-insensitive name/vendor substring; "" = auto
-    double vulkan_budget_gb = 0;  // > 0: weight budget on the device; 0 = automatic (vk_gguf_backend.hpp)
+    std::string vulkan_devices;   // --vulkan-devices: multi-GPU spec ("auto", "all", "0,1", "nvidia,intel")
+    bool tp_force = false;        // --tp-force: override anti-straggler guard (e.g. mix discrete GPU + UMA iGPU)
+    double vulkan_budget_gb = 0;  // > 0: weight budget on the device (or per GPU in multi-GPU); 0 = automatic
     double ram_budget_gb = 0;     // > 0: host RAM envelope (--ram-budget); 0 = 70% of MemAvailable
     double kv_budget_gb = 0;      // > 0: explicit KV pool cap (--kv-budget-gb)
     // Persistent NVMe prefix cache (--ssd-cache <dir> [--ssd-cache-gb N])
@@ -561,6 +564,8 @@ public:
 #ifdef WARPGRID_VULKAN
         if (vk_ && vk_->ready() && vk_->shares_host_ram()) {
             vk_host_used = vk_->resident_bytes() + (256ull << 20);
+        } else if (vk_pool_ && vk_pool_->ready() && vk_pool_->uma_resident_bytes() > 0) {
+            vk_host_used = vk_pool_->uma_resident_bytes() + (256ull << 20);
         }
 #endif
         uint64_t rem = host_env > vk_host_used ? (host_env - vk_host_used) : 0;
@@ -905,14 +910,32 @@ public:
         if (vk_ && vk_->ready()) {
             p.gpu_name = vk_->device_name();
             p.vram_total_mib = (double)vk_->device_info().device_local_bytes / kMiB;
+        } else if (vk_pool_ && vk_pool_->ready()) {
+            p.gpu_name = vk_pool_->plan().summary;
+            p.vram_total_mib = (double)vk_pool_->total_vram_bytes() / kMiB;
         }
 #endif
     }
     const char* backend_name() const {
 #ifdef WARPGRID_VULKAN
+        if (vk_pool_) return "vulkan-tp";
         if (vk_) return "vulkan";
 #endif
         return "cpu";
+    }
+    int vulkan_tp_gpus() const {
+#ifdef WARPGRID_VULKAN
+        return vk_pool_ ? static_cast<int>(vk_pool_->num_tp_gpus()) : (vk_ ? 1 : 0);
+#else
+        return 0;
+#endif
+    }
+    std::string vulkan_tp_plan_summary() const {
+#ifdef WARPGRID_VULKAN
+        return vk_pool_ ? vk_pool_->plan().summary : vk_tp_plan_summary_;
+#else
+        return {};
+#endif
     }
     // Matrices resident on the Vulkan device (0 without --vulkan).
     int vulkan_offloaded_matrices() const {
@@ -1265,6 +1288,8 @@ private:
     std::vector<int32_t> vk_gpu_kv_blocks_;
 #ifdef WARPGRID_VULKAN
     std::unique_ptr<VkGgufBackend> vk_;
+    std::unique_ptr<VkDevicePool> vk_pool_;
+    std::string vk_tp_plan_summary_;
 #endif
     std::vector<SlotKv> slots_;
     std::vector<std::unique_ptr<uint8_t[]>> pool_blocks_; // [num_kv_blocks] shared blocks, lazily allocated
@@ -1969,9 +1994,61 @@ private:
         vk_gpu_kv_len_ = 0;
 #ifdef WARPGRID_VULKAN
         vk_.reset();
-        if (!use_vulkan) return;
+        vk_pool_.reset();
+        vk_tp_plan_summary_.clear();
+        if (!use_vulkan && vulkan_devices.empty()) return;
+
+        std::string single_dev_spec = vulkan_device;
+        if (!vulkan_devices.empty()) {
+            auto pool = std::make_unique<VkDevicePool>();
+            pool->init(vulkan_devices, vulkan_budget_gb, host_env, tp_force,
+                       gguf.file_size(), static_cast<uint32_t>(cfg.num_layers),
+                       static_cast<uint32_t>(cfg.hidden_size), /*min_tp_gpus=*/2);
+            vk_tp_plan_summary_ = pool->plan().summary;
+            if (pool->num_tp_gpus() >= 2) {
+                auto up_row = [&](const GgufMatrix& m) {
+                    return m.data ? pool->upload_row_sharded(m.type, m.data, m.K, m.N) : -1;
+                };
+                auto up_col = [&](const GgufMatrix& m) {
+                    return m.data ? pool->upload_col_sharded(m.type, m.data, m.K, m.N) : -1;
+                };
+                for (size_t l = 0; l < layers.size(); ++l) {
+                    const GenericLayer& L = layers[l];
+                    VkLayerIds& id = vk_ids_[l];
+                    id.q = up_row(L.wq);
+                    id.k = up_row(L.wk);
+                    id.v = up_row(L.wv);
+                    id.o = up_col(L.wo);
+                    id.gate = up_row(L.w_gate);
+                    id.up = up_row(L.w_up);
+                    id.down = up_col(L.w_down);
+                }
+                vk_out_ = up_row(output);
+                vk_pool_ = std::move(pool);
+                if (!quiet) {
+                    fprintf(stderr,
+                            "[generic-vulkan-tp] %s | offloaded=%d/%d matrices (%.2f GB total, rebar=%s, dmabuf=%s)\n",
+                            vk_pool_->plan().summary.c_str(), vulkan_offloaded_matrices(),
+                            (int)layers.size() * 7 + 1, (double)vk_pool_->total_resident_bytes() / 1e9,
+                            vk_pool_->all_rebar() ? "yes" : "partial/no",
+                            vk_pool_->all_dma_buf() ? "yes" : "no");
+                }
+                return;
+            }
+            // Anti-straggler (or single-GPU spec) selected 1 GPU: release pool context and run full-resident path.
+            if (!pool->plan().tp_entry_indices.empty()) {
+                const uint32_t win_idx = pool->probed_topology()[pool->plan().tp_entry_indices[0]].info.index;
+                single_dev_spec = std::to_string(win_idx);
+                if (!quiet) {
+                    fprintf(stderr, "[generic-vulkan-tp] %s -> single-GPU full-resident path on device #%u\n",
+                            pool->plan().summary.c_str(), win_idx);
+                }
+            }
+            pool.reset();
+        }
+
         auto vk = std::make_unique<VkGgufBackend>();
-        vk->init(vulkan_device, vulkan_budget_gb, host_env);
+        vk->init(single_dev_spec, vulkan_budget_gb, host_env);
         auto up = [&](const GgufMatrix& m) { return m.data ? vk->upload(m.type, m.data, m.K, m.N) : -1; };
         // Layers first (every layer gains), reserving GPU KV room for dense resident layers before spending
         // the last bytes of budget on tail projections so full-layer 1-submit/token residency activates cleanly.
@@ -2127,16 +2204,20 @@ private:
 #else
         (void)host_env;
         (void)req_max_seq;
-        if (use_vulkan) {
+        if (use_vulkan || !vulkan_devices.empty()) {
             throw std::runtime_error("this build has no Vulkan backend: rebuild with `make NO_CUDA=1 VULKAN=1` to use --vulkan");
         }
 #endif
     }
 
-    // y = W x for T tokens: on the Vulkan device when W is resident there (vk_id >= 0), else the CPU matmul.
+    // y = W x for T tokens: on the Vulkan device(s) when W is resident there (vk_id >= 0), else the CPU matmul.
     void project(const GgufMatrix& W, int vk_id, const float* x, int T, float* y, const std::vector<float>* bias = nullptr,
                  const gguf::Q8ActBuffer* xq = nullptr) {
 #ifdef WARPGRID_VULKAN
+        if (vk_pool_ && vk_id >= 0) {
+            vk_pool_->matmul(vk_id, x, T, y, bias);
+            return;
+        }
         if (vk_ && vk_id >= 0) {
             vk_->matmul(vk_id, x, T, y, bias);
             return;
