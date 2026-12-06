@@ -1349,9 +1349,9 @@ struct LoopDetection {
 
 class RepetitionLoopDetector {
     static constexpr size_t kMaxWindow = 512;
-    static constexpr size_t kNgramWindow = 4096;
-    static constexpr size_t kNgramLen = 16;
-    static constexpr int kNgramMinRepeats = 6;
+    static constexpr size_t kNgramWindow = 8192;
+    static constexpr size_t kNgramLen = 24;
+    static constexpr int kNgramMinRepeats = 10;
 
     std::vector<int32_t> hist_;
     size_t head_ = 0;
@@ -1409,7 +1409,7 @@ public:
         ng_head_ = (ng_head_ + 1) % kNgramWindow;
         ++total_pushed_;
 
-        // Maintain rolling 16-token n-gram window (checked after exact periodic p=1..64)
+        // Maintain rolling 24-token n-gram window (checked after exact periodic p=1..64)
         bool ngram_triggered = false;
         int ngram_repeats = 0;
         if (total_pushed_ >= kNgramLen) {

@@ -9438,13 +9438,21 @@ static void test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels() {
 }
 
 static void test_loop_guard_intra_gen_ngram_and_session_analyzer() {
-    // 1. Tier-1 intra-gen 16-token n-gram repeat (catches >64-tok paragraph loops)
+    // 1. Tier-1 intra-gen 24-token n-gram repeat (catches >64-tok paragraph loops; ignores 6x diff/conflict repeats)
     {
         ink::RepetitionLoopDetector det;
         bool triggered = false;
         ink::LoopDetection last;
-        // Repeat a 72-token paragraph 6 times (period=72 > 64 so exact periodic check won't fire)
-        for (int rep = 0; rep < 7 && !triggered; ++rep) {
+        // 6 repeats of a 72-token block (e.g. Makefile merge-conflict header list) must NOT false-positive
+        for (int rep = 0; rep < 6; ++rep) {
+            for (int i = 0; i < 72; ++i) {
+                last = det.push(1000 + i);
+                if (last.triggered) triggered = true;
+            }
+        }
+        EXPECT_TRUE(!triggered);
+        // Continuing to 10+ repeats (period=72 > 64) triggers the n-gram detector
+        for (int rep = 6; rep < 11 && !triggered; ++rep) {
             for (int i = 0; i < 72; ++i) {
                 last = det.push(1000 + i);
                 if (last.triggered) { triggered = true; break; }
@@ -9452,8 +9460,18 @@ static void test_loop_guard_intra_gen_ngram_and_session_analyzer() {
         }
         EXPECT_TRUE(triggered);
         EXPECT_TRUE(last.ngram);
-        EXPECT_EQ(last.period, 16);
-        EXPECT_TRUE(last.repeats >= 6);
+        EXPECT_EQ(last.period, 24);
+        EXPECT_TRUE(last.repeats >= 10);
+
+        // Long-period (512-token) repeating block must still trigger within kNgramWindow=8192
+        ink::RepetitionLoopDetector det512;
+        bool trig512 = false;
+        for (int rep = 0; rep < 12 && !trig512; ++rep) {
+            for (int i = 0; i < 512; ++i) {
+                if (det512.push(2000 + i).triggered) { trig512 = true; break; }
+            }
+        }
+        EXPECT_TRUE(trig512);
     }
     // 2. Tier-1 zero false positive on realistic code/table with varied lines
     {
