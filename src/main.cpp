@@ -57,6 +57,7 @@ struct GenericRunOptions {
     std::string otlp_endpoint;
     std::string api_key;
     float default_temp = 0.0f, default_top_p = 0.0f, default_min_p = 0.0f;
+    int default_top_k = 0;
     float default_dry_multiplier = 0.0f, default_dry_base = 0.0f;
     int default_dry_allowed_length = 0, default_dry_penalty_last_n = 0;
     int default_thinking_budget = 0;
@@ -228,7 +229,8 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         o.default_temp, o.default_top_p, o.verbose, o.loop_stop, o.default_thinking_budget,
         o.default_min_p, o.default_dry_multiplier, o.default_dry_base,
         o.default_dry_allowed_length, o.default_dry_penalty_last_n, o.dashboard,
-        o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold);
+        o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold,
+        o.default_top_k);
     server.run();
     return 0;
 }
@@ -655,8 +657,10 @@ int main(int argc, char** argv) {
     std::string api_key;
     float default_temp = ink::kDefaultTemperature;
     float default_top_p = ink::kDefaultTopP;
+    int default_top_k = ink::kDefaultTopK;
     bool default_temp_explicit = false;
     bool default_top_p_explicit = false;
+    bool default_top_k_explicit = false;
     float default_min_p = ink::kDefaultMinP;
     float default_dry_multiplier = ink::kDefaultDryMultiplier;
     float default_dry_base = ink::kDefaultDryBase;
@@ -706,6 +710,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--default-temp" && i + 1 < argc) { default_temp = std::stof(argv[++i]); default_temp_explicit = true; }
         else if (a == "--default-top-p" && i + 1 < argc) { default_top_p = std::stof(argv[++i]); default_top_p_explicit = true; }
+        else if (a == "--default-top-k" && i + 1 < argc) { default_top_k = std::max(0, std::stoi(argv[++i])); default_top_k_explicit = true; }
         else if (a == "--default-min-p" && i + 1 < argc) default_min_p = std::stof(argv[++i]);
         else if (a == "--dry-multiplier" && i + 1 < argc) default_dry_multiplier = std::stof(argv[++i]);
         else if (a == "--dry-base" && i + 1 < argc) default_dry_base = std::stof(argv[++i]);
@@ -1029,12 +1034,19 @@ int main(int argc, char** argv) {
                 return 0;
             }
 
+            // Official Qwen4-35B-A3B thinking-mode / agentic reference sampling defaults
+            // (temp=1.0, top_p=0.95, top_k=20, min_p=0.0, DRY=0.0) unless overridden on the CLI.
+            if (!default_temp_explicit) default_temp = 1.0f;
+            if (!default_top_p_explicit) default_top_p = 0.95f;
+            if (!default_top_k_explicit) default_top_k = 20;
+
             ink::OpenAIServer<ink::Qwen4Model> server(
                 qmodel, tok, served_name, port, otlp_endpoint, api_key,
                 default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
                 default_min_p, default_dry_multiplier, default_dry_base,
                 default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold);
+                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                default_top_k);
             server.set_prefill_scout(scout_cfg);
             server.run();
             return 0;
@@ -1063,6 +1075,7 @@ int main(int argc, char** argv) {
                 o.api_key = api_key;
                 o.default_temp = default_temp;
                 o.default_top_p = default_top_p;
+                o.default_top_k = default_top_k;
                 o.default_min_p = default_min_p;
                 o.default_dry_multiplier = default_dry_multiplier;
                 o.default_dry_base = default_dry_base;
@@ -1383,7 +1396,8 @@ int main(int argc, char** argv) {
                                  default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
                                  default_min_p, default_dry_multiplier, default_dry_base,
                                  default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                                 dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold);
+                                 dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                                 default_top_k);
         server.set_prefill_scout(scout_cfg);
         server.run();
         model.shutdown_tp_workers();

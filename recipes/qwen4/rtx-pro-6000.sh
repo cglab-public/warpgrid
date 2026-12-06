@@ -17,6 +17,12 @@ DRAFT_K="${DRAFT_K:-7}"
 PORT="${PORT:-8888}"
 MAX_SLOTS="${MAX_SLOTS:-8}"
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-131072}"
+DEFAULT_TEMP="${DEFAULT_TEMP:-1.0}"
+DEFAULT_TOP_P="${DEFAULT_TOP_P:-0.95}"
+DEFAULT_TOP_K="${DEFAULT_TOP_K:-20}"
+DEFAULT_MIN_P="${DEFAULT_MIN_P:-0.0}"
+DRY_MULTIPLIER="${DRY_MULTIPLIER:-0.0}"
+LOOP_ACTION="${LOOP_ACTION:-compact-hint}"
 MAX_CHUNK="${MAX_CHUNK:-2048}"
 MODE="${MODE:-lossless}"
 
@@ -27,6 +33,12 @@ ARGS=(
     --dashboard
     --max-slots "${MAX_SLOTS}"
     --max-seq-len "${MAX_SEQ_LEN}"
+    --default-temp "${DEFAULT_TEMP}"
+    --default-top-p "${DEFAULT_TOP_P}"
+    --default-top-k "${DEFAULT_TOP_K}"
+    --default-min-p "${DEFAULT_MIN_P}"
+    --dry-multiplier "${DRY_MULTIPLIER}"
+    --loop-action "${LOOP_ACTION}"
     --max-chunk "${MAX_CHUNK}"
 )
 

@@ -9616,6 +9616,37 @@ static void test_loop_guard_intra_gen_ngram_and_session_analyzer() {
     }
 }
 
+static void test_default_top_k_propagation_and_overrides() {
+    using namespace ink;
+    // Qwen4 official defaults: temp=1.0, top_p=0.95, top_k=20, min_p=0.0
+    {
+        auto req = json::parse(R"({"messages":[{"role":"user","content":"hi"}]})");
+        auto sp = parse_sampling_params(req, 1.0f, 0.95f, 0, 20, 0.0f);
+        EXPECT_TRUE(std::fabs(sp.temperature - 1.0f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(sp.top_p - 0.95f) < 1e-6f);
+        EXPECT_EQ(sp.top_k, 20);
+        EXPECT_TRUE(std::fabs(sp.min_p - 0.0f) < 1e-6f);
+    }
+    // Explicit request top_k=0 disables top_k even when server default_top_k=20
+    {
+        auto req = json::parse(R"({"top_k":0,"messages":[{"role":"user","content":"hi"}]})");
+        auto sp = parse_sampling_params(req, 1.0f, 0.95f, 0, 20, 0.0f);
+        EXPECT_EQ(sp.top_k, 0);
+    }
+    // Explicit request top_k=40 overrides server default_top_k=20
+    {
+        auto req = json::parse(R"({"top_k":40,"messages":[{"role":"user","content":"hi"}]})");
+        auto sp = parse_sampling_params(req, 1.0f, 0.95f, 0, 20, 0.0f);
+        EXPECT_EQ(sp.top_k, 40);
+    }
+    // Negative default_top_k clamps cleanly to 0
+    {
+        auto req = json::parse(R"({"messages":[{"role":"user","content":"hi"}]})");
+        auto sp = parse_sampling_params(req, 1.0f, 0.95f, 0, -5, 0.0f);
+        EXPECT_EQ(sp.top_k, 0);
+    }
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -9774,6 +9805,7 @@ int main() {
     run_test("test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64", test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64);
     run_test("test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels", test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels);
     run_test("test_loop_guard_intra_gen_ngram_and_session_analyzer", test_loop_guard_intra_gen_ngram_and_session_analyzer);
+    run_test("test_default_top_k_propagation_and_overrides", test_default_top_k_propagation_and_overrides);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

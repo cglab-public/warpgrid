@@ -65,6 +65,7 @@ class OpenAIServer {
     std::string api_key_;
     float default_temp_ = kDefaultTemperature;
     float default_top_p_ = kDefaultTopP;
+    int default_top_k_ = kDefaultTopK;
     float default_min_p_ = kDefaultMinP;
     float default_dry_multiplier_ = kDefaultDryMultiplier;
     float default_dry_base_ = kDefaultDryBase;
@@ -1331,7 +1332,7 @@ class OpenAIServer {
         st->max_tokens = req.contains("max_tokens") ? req["max_tokens"].as_int(512)
                        : (req.contains("max_completion_tokens") ? req["max_completion_tokens"].as_int(512) : 512);
         auto sp = parse_sampling_params(
-            req, default_temp_, default_top_p_, default_thinking_budget_, kDefaultTopK,
+            req, default_temp_, default_top_p_, default_thinking_budget_, default_top_k_,
             default_min_p_, default_dry_multiplier_, default_dry_base_,
             default_dry_allowed_length_, default_dry_penalty_last_n_);
         st->temperature = sp.temperature;
@@ -1979,7 +1980,8 @@ public:
                  std::string dashboard_cors_origin = "",
                  LoopAction loop_action = LoopAction::Stop,
                  bool loop_nudge = false,
-                 int loop_tool_threshold = 3)
+                 int loop_tool_threshold = 3,
+                 int default_top_k = kDefaultTopK)
         : model_(m),
           tok_(t),
           served_name_(std::move(name)),
@@ -1987,6 +1989,7 @@ public:
           api_key_(std::move(api_key)),
           default_temp_(default_temp),
           default_top_p_(default_top_p),
+          default_top_k_(std::max(0, default_top_k)),
           default_min_p_(clamp_finite_float(default_min_p, 0.0f, 1.0f, kDefaultMinP)),
           default_dry_multiplier_(clamp_finite_float(default_dry_multiplier, 0.0f, 100.0f, kDefaultDryMultiplier)),
           default_dry_base_(clamp_finite_float(default_dry_base, 1.0f, 10.0f, kDefaultDryBase)),
@@ -2046,10 +2049,10 @@ public:
             throw std::runtime_error("bind failed on port " + std::to_string(port_));
         }
         ::listen(sfd, 128);
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d)\n",
+        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_top_k=%d, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d)\n",
                 port_, served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
                 dashboard_enabled_ ? "ON (/dashboard)" : "OFF",
-                default_temp_, default_top_p_, default_min_p_,
+                default_temp_, default_top_p_, default_top_k_, default_min_p_,
                 default_dry_multiplier_, default_dry_base_, default_dry_allowed_length_, default_dry_penalty_last_n_,
                 verbose_ ? "ON" : "OFF", loop_stop_ ? "ON" : "OFF",
                 loop_action_name(loop_action_), loop_nudge_ ? "ON" : "OFF", loop_tool_threshold_,
