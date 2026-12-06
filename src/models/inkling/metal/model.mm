@@ -77,6 +77,7 @@ struct RouterParams { uint32_t T; uint32_t D; uint32_t E; uint32_t K; float rout
 struct RouterPruneParams { uint32_t T; uint32_t D; uint32_t E; uint32_t K; float route_scale; uint32_t prune_k; uint32_t prune_limit; };
 struct MoeParams { uint32_t T; uint32_t D; uint32_t inter; uint32_t K; float gate_cap; float up_cap; };
 struct MoeGroupParams { uint32_t total_tk; uint32_t E; };
+struct MoeGroupIndirectParams { uint32_t total_tk; uint32_t E; uint32_t w13_x; uint32_t w2_x; };
 struct MoeGroupPartParams { uint32_t total_tk; uint32_t E; uint32_t n_parts; };
 struct GemvParams { uint32_t M; uint32_t N; uint32_t K; uint32_t out_fp32; };
 struct QuantParams { uint32_t N; uint32_t K; };
@@ -343,6 +344,7 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_moe_group_scan = nil;
     id<MTLComputePipelineState> pso_moe_group_scatter = nil;
     id<MTLComputePipelineState> pso_moe_group_active = nil;
+    id<MTLComputePipelineState> pso_moe_group_active_indirect = nil;
     id<MTLComputePipelineState> pso_moe_build_tiles64 = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_w13 = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_w2 = nil;
@@ -523,6 +525,8 @@ struct Inkling2Model::Impl {
     id<MTLBuffer> b_moe_sorted_tk = nil;
     id<MTLBuffer> b_moe_tiles = nil;
     id<MTLBuffer> b_moe_tile_count = nil;
+    id<MTLBuffer> b_moe_indirect_w13 = nil;
+    id<MTLBuffer> b_moe_indirect_w2 = nil;
     id<MTLBuffer> b_moe_part_counts = nil;
     id<MTLBuffer> b_moe_w2_out = nil;
     id<MTLBuffer> b_logits = nil;
@@ -725,9 +729,24 @@ struct Inkling2Model::Impl {
         return [device newComputePipelineStateWithFunction:fn error:&err];
     }
 
+    id<MTLCommandBuffer> last_async_cb = nil;
+
+    void commit_async(id<MTLCommandBuffer> cb) {
+        [cb commit];
+        last_async_cb = cb;
+    }
+
+    void sync_async() {
+        if (last_async_cb != nil) {
+            [last_async_cb waitUntilCompleted];
+            last_async_cb = nil;
+        }
+    }
+
     void commit_and_wait(id<MTLCommandBuffer> cb) {
         [cb commit];
         [cb waitUntilCompleted];
+        last_async_cb = nil;
         if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
             throw std::runtime_error(std::string("Metal command buffer failed: ") +
                                      (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
@@ -3455,15 +3474,19 @@ struct Inkling2Model::Impl {
                     encode_moe_reduce(enc, b_moe_w2_out, b_mlp_raw, D, mp);
                     flush_stage(prof_moe_mxfp8_ms);
                 } else if (lw.is_mxfp8 && T >= 2) {
-                    MoeGroupParams gp{(uint32_t)(T * cfg.num_experts_per_tok), (uint32_t)cfg.n_routed_experts};
-                    uint32_t max_act = std::min((uint32_t)cfg.n_routed_experts, gp.total_tk);
-                    [enc setComputePipelineState:pso_moe_group_active];
+                    MoeGroupIndirectParams gip{
+                        (uint32_t)(T * cfg.num_experts_per_tok), (uint32_t)cfg.n_routed_experts,
+                        (mp.inter + 3u) / 4u, (D + 7u) / 8u
+                    };
+                    [enc setComputePipelineState:pso_moe_group_active_indirect];
                     [enc setBuffer:b_topk_ids offset:0 atIndex:0];
                     [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
                     [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
                     [enc setBuffer:b_moe_tiles offset:0 atIndex:3];
                     [enc setBuffer:b_moe_tile_count offset:0 atIndex:4];
-                    [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+                    [enc setBuffer:b_moe_indirect_w13 offset:0 atIndex:5];
+                    [enc setBuffer:b_moe_indirect_w2 offset:0 atIndex:6];
+                    [enc setBytes:&gip length:sizeof(gip) atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                     [enc setComputePipelineState:pso_moe_mxfp8_w13_dedup_act];
@@ -3477,8 +3500,9 @@ struct Inkling2Model::Impl {
                     [enc setBytes:&mp length:sizeof(mp) atIndex:7];
                     [enc setBuffer:b_moe_tiles offset:0 atIndex:8];
                     [enc setBuffer:b_moe_tile_count offset:0 atIndex:9];
-                    [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, max_act, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w13
+                                           indirectBufferOffset:0
+                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                     [enc setComputePipelineState:pso_moe_mxfp8_w2_dedup_act];
                     [enc setBuffer:b_moe_act offset:0 atIndex:0];
@@ -3490,8 +3514,9 @@ struct Inkling2Model::Impl {
                     [enc setBytes:&mp length:sizeof(mp) atIndex:6];
                     [enc setBuffer:b_moe_tiles offset:0 atIndex:7];
                     [enc setBuffer:b_moe_tile_count offset:0 atIndex:8];
-                    [enc dispatchThreadgroups:MTLSizeMake((D + 7u) / 8u, max_act, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w2
+                                           indirectBufferOffset:0
+                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                     encode_moe_reduce(enc, b_moe_w2_out, b_mlp_raw, D, mp);
                     flush_stage(prof_moe_mxfp8_ms);
@@ -3692,15 +3717,19 @@ struct Inkling2Model::Impl {
                     encode_moe_reduce(enc, b_moe_w2_out, b_mlp_raw, D, mp);
                     flush_stage(prof_moe_nvfp4_ms);
                 } else if (T >= 2) {
-                    MoeGroupParams gp{(uint32_t)(T * cfg.num_experts_per_tok), (uint32_t)cfg.n_routed_experts};
-                    uint32_t max_act = std::min((uint32_t)cfg.n_routed_experts, gp.total_tk);
-                    [enc setComputePipelineState:pso_moe_group_active];
+                    MoeGroupIndirectParams gip{
+                        (uint32_t)(T * cfg.num_experts_per_tok), (uint32_t)cfg.n_routed_experts,
+                        (mp.inter + 3u) / 4u, (D + 7u) / 8u
+                    };
+                    [enc setComputePipelineState:pso_moe_group_active_indirect];
                     [enc setBuffer:b_topk_ids offset:0 atIndex:0];
                     [enc setBuffer:b_moe_offsets offset:0 atIndex:1];
                     [enc setBuffer:b_moe_sorted_tk offset:0 atIndex:2];
                     [enc setBuffer:b_moe_tiles offset:0 atIndex:3];
                     [enc setBuffer:b_moe_tile_count offset:0 atIndex:4];
-                    [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+                    [enc setBuffer:b_moe_indirect_w13 offset:0 atIndex:5];
+                    [enc setBuffer:b_moe_indirect_w2 offset:0 atIndex:6];
+                    [enc setBytes:&gip length:sizeof(gip) atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                     [enc setComputePipelineState:pso_moe_nvfp4_w13_dedup_act];
@@ -3716,8 +3745,9 @@ struct Inkling2Model::Impl {
                     [enc setBytes:&mp length:sizeof(mp) atIndex:9];
                     [enc setBuffer:b_moe_tiles offset:0 atIndex:10];
                     [enc setBuffer:b_moe_tile_count offset:0 atIndex:11];
-                    [enc dispatchThreadgroups:MTLSizeMake((mp.inter + 3u) / 4u, max_act, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w13
+                                           indirectBufferOffset:0
+                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                     [enc setComputePipelineState:pso_moe_nvfp4_w2_dedup_act];
                     [enc setBuffer:b_moe_act offset:0 atIndex:0];
@@ -3731,8 +3761,9 @@ struct Inkling2Model::Impl {
                     [enc setBytes:&mp length:sizeof(mp) atIndex:8];
                     [enc setBuffer:b_moe_tiles offset:0 atIndex:9];
                     [enc setBuffer:b_moe_tile_count offset:0 atIndex:10];
-                    [enc dispatchThreadgroups:MTLSizeMake((D + 7u) / 8u, max_act, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w2
+                                           indirectBufferOffset:0
+                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                     encode_moe_reduce(enc, b_moe_w2_out, b_mlp_raw, D, mp);
                     flush_stage(prof_moe_nvfp4_ms);
@@ -4242,7 +4273,7 @@ struct Inkling2Model::Impl {
             [enc dispatchThreads:MTLSizeMake(kv_dim, (uint32_t)T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
         [enc endEncoding];
-        commit_and_wait(cb);
+        commit_async(cb);
     }
 
     void run_dspark_draft(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
@@ -4761,7 +4792,7 @@ struct Inkling2Model::Impl {
             [enc dispatchThreads:MTLSizeMake(kv_dim, (uint32_t)T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
         [enc endEncoding];
-        commit_and_wait(cb);
+        commit_async(cb);
     }
 
     void run_dflash2_draft(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
@@ -5250,6 +5281,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_moe_group_scan = impl_->make_pso("moe_group_scan_kernel");
         impl_->pso_moe_group_scatter = impl_->make_pso("moe_group_scatter_kernel");
         impl_->pso_moe_group_active = impl_->make_pso("moe_group_tokens_active_kernel");
+        impl_->pso_moe_group_active_indirect = impl_->make_pso("moe_group_tokens_active_indirect_kernel");
         impl_->pso_moe_build_tiles64 = impl_->make_pso_optional("moe_build_tiles64_kernel");
         impl_->pso_moe_nvfp4_w13 = impl_->make_pso("moe_nvfp4_w13_kernel");
         impl_->pso_moe_nvfp4_w2 = impl_->make_pso("moe_nvfp4_w2_kernel");
@@ -5705,6 +5737,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         size_t max_moe_tiles = ((size_t)T * cfg.num_experts_per_tok + 63u) / 64u + (size_t)cfg.n_routed_experts;
         impl_->b_moe_tiles = impl_->alloc_shared(max_moe_tiles * 2 * sizeof(uint32_t));
         impl_->b_moe_tile_count = impl_->alloc_shared(sizeof(uint32_t));
+        impl_->b_moe_indirect_w13 = impl_->alloc_shared(sizeof(uint32_t) * 3u);
+        impl_->b_moe_indirect_w2 = impl_->alloc_shared(sizeof(uint32_t) * 3u);
         impl_->b_moe_part_counts = impl_->alloc_shared((size_t)32 * cfg.n_routed_experts * sizeof(uint32_t));
         impl_->b_moe_w2_out = impl_->alloc_shared((size_t)T * cfg.num_experts_per_tok * D * 2);
         impl_->b_logits = impl_->alloc_shared((size_t)8 * cfg.vocab_size * sizeof(float));
@@ -6260,6 +6294,7 @@ void Inkling2Model::save_boundary_snapshot(int slot_id, int snap_id) {
                static_cast<uint8_t*>(vc.mlp_conv_state.contents) + (size_t)slot_id * d_sz, d_sz);
     }
     if (impl_->df2_loaded && !impl_->df2_k_snap.empty() && slot_id >= 0 && slot_id < impl_->dspark_slots) {
+        impl_->sync_async();
         size_t df2_kv_dim = (size_t)impl_->df2_kv_heads * (size_t)impl_->df2_head_dim;
         size_t one_df2 = (size_t)impl_->df2_kv_cap * df2_kv_dim * 2;
         size_t src_off = (size_t)slot_id * one_df2;
@@ -6299,6 +6334,7 @@ void Inkling2Model::restore_boundary_snapshot(int slot_id, int snap_id) {
                static_cast<uint8_t*>(vc.mlp_conv_prefill_snap.contents) + (size_t)snap_id * d_sz, d_sz);
     }
     if (impl_->df2_loaded && !impl_->df2_k_snap.empty() && slot_id >= 0 && slot_id < impl_->dspark_slots) {
+        impl_->sync_async();
         size_t df2_kv_dim = (size_t)impl_->df2_kv_heads * (size_t)impl_->df2_head_dim;
         size_t one_df2 = (size_t)impl_->df2_kv_cap * df2_kv_dim * 2;
         size_t src_off = (size_t)snap_id * one_df2;

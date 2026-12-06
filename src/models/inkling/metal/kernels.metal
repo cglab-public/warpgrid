@@ -4541,6 +4541,99 @@ kernel void moe_group_tokens_active_kernel(
     }
 }
 
+struct MoeGroupIndirectParams {
+    uint total_tk;
+    uint E;
+    uint w13_x;
+    uint w2_x;
+};
+
+// Parallel SIMD prefix-sum active-expert grouper + indirect dispatch args for dedup_active
+// Grid: (1, 1), TG: 128 (supports E <= 128)
+kernel void moe_group_tokens_active_indirect_kernel(
+    device const int* topk_ids           [[buffer(0)]],
+    device uint* offsets                 [[buffer(1)]],
+    device uint* sorted_tk               [[buffer(2)]],
+    device uint* active_exp              [[buffer(3)]],
+    device uint* active_cnt              [[buffer(4)]],
+    device uint* indirect_w13            [[buffer(5)]],
+    device uint* indirect_w2             [[buffer(6)]],
+    constant MoeGroupIndirectParams& p   [[buffer(7)]],
+    uint tid                             [[thread_index_in_threadgroup]],
+    uint sg_id                           [[simdgroup_index_in_threadgroup]],
+    uint lane                            [[thread_index_in_simdgroup]])
+{
+    threadgroup atomic_uint s_cnt[128];
+    threadgroup uint s_sg_tot[4];
+    threadgroup uint s_sg_act[4];
+    threadgroup atomic_uint s_cur[128];
+
+    atomic_store_explicit(&s_cnt[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < p.total_tk; i += 128u) {
+        int e = topk_ids[i];
+        if (e >= 0 && uint(e) < p.E) {
+            atomic_fetch_add_explicit(&s_cnt[e], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint c = (tid < p.E) ? atomic_load_explicit(&s_cnt[tid], memory_order_relaxed) : 0u;
+    uint is_act = (c > 0u) ? 1u : 0u;
+    uint sg_pref = simd_prefix_exclusive_sum(c);
+    uint sg_sum = simd_sum(c);
+    uint act_pref = simd_prefix_exclusive_sum(is_act);
+    uint act_sum = simd_sum(is_act);
+    if (lane == 0u) {
+        s_sg_tot[sg_id] = sg_sum;
+        s_sg_act[sg_id] = act_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        uint v = (lane < 4u) ? s_sg_tot[lane] : 0u;
+        uint pv = simd_prefix_exclusive_sum(v);
+        if (lane < 4u) s_sg_tot[lane] = pv;
+
+        uint a = (lane < 4u) ? s_sg_act[lane] : 0u;
+        uint pa = simd_prefix_exclusive_sum(a);
+        uint tot_a = simd_sum(a);
+        if (lane < 4u) s_sg_act[lane] = pa;
+        if (lane == 0u) {
+            active_cnt[0] = tot_a;
+            indirect_w13[0] = p.w13_x;
+            indirect_w13[1] = tot_a;
+            indirect_w13[2] = 1u;
+            indirect_w2[0] = p.w2_x;
+            indirect_w2[1] = tot_a;
+            indirect_w2[2] = 1u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint off = s_sg_tot[sg_id] + sg_pref;
+    if (tid < p.E) {
+        offsets[tid] = off;
+        atomic_store_explicit(&s_cur[tid], off, memory_order_relaxed);
+        if (is_act != 0u) {
+            active_exp[s_sg_act[sg_id] + act_pref] = tid;
+        }
+    }
+    if (tid == p.E - 1u) {
+        offsets[p.E] = off + c;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < p.total_tk; i += 128u) {
+        int e = topk_ids[i];
+        if (e >= 0 && uint(e) < p.E) {
+            uint pos = atomic_fetch_add_explicit(&s_cur[e], 1u, memory_order_relaxed);
+            sorted_tk[pos] = i;
+        }
+    }
+}
+
 #if __METAL_VERSION__ >= 400
 kernel void moe_build_tiles64_kernel(
     device const uint* offsets [[buffer(0)]],
@@ -8483,8 +8576,8 @@ kernel void moe_nvfp4_w13_dedup_kernel(
                     uint bg1 = (bw_g >> (q * 16u + 8u)) & 0xFFu;
                     uint bu0 = (bw_u >> (q * 16u)) & 0xFFu;
                     uint bu1 = (bw_u >> (q * 16u + 8u)) & 0xFFu;
-                    float4 fg = float4(kE2M1Lut[bg0 & 0xFu], kE2M1Lut[bg0 >> 4], kE2M1Lut[bg1 & 0xFu], kE2M1Lut[bg1 >> 4]);
-                    float4 fu = float4(kE2M1Lut[bu0 & 0xFu], kE2M1Lut[bu0 >> 4], kE2M1Lut[bu1 & 0xFu], kE2M1Lut[bu1 >> 4]);
+                    float4 fg = float4(half4(kE2M1PairHalf[bg0], kE2M1PairHalf[bg1]));
+                    float4 fu = float4(half4(kE2M1PairHalf[bu0], kE2M1PairHalf[bu1]));
                     uint off = blk * 4u + h * 2u + q;
                     float4 v0 = float4(x0[off]);
                     lg0 += dot(fg, v0); lu0 += dot(fu, v0);
@@ -8711,8 +8804,8 @@ kernel void moe_nvfp4_w13_dedup_active_kernel(
                     uint bg1 = (bw_g >> (q * 16u + 8u)) & 0xFFu;
                     uint bu0 = (bw_u >> (q * 16u)) & 0xFFu;
                     uint bu1 = (bw_u >> (q * 16u + 8u)) & 0xFFu;
-                    float4 fg = float4(kE2M1Lut[bg0 & 0xFu], kE2M1Lut[bg0 >> 4], kE2M1Lut[bg1 & 0xFu], kE2M1Lut[bg1 >> 4]);
-                    float4 fu = float4(kE2M1Lut[bu0 & 0xFu], kE2M1Lut[bu0 >> 4], kE2M1Lut[bu1 & 0xFu], kE2M1Lut[bu1 >> 4]);
+                    float4 fg = float4(half4(kE2M1PairHalf[bg0], kE2M1PairHalf[bg1]));
+                    float4 fu = float4(half4(kE2M1PairHalf[bu0], kE2M1PairHalf[bu1]));
                     uint off = blk * 4u + h * 2u + q;
                     float4 v0 = float4(x0[off]); lg0 += dot(fg, v0); lu0 += dot(fu, v0);
                     float4 v1 = float4(x1[off]); lg1 += dot(fg, v1); lu1 += dot(fu, v1);
@@ -8935,8 +9028,8 @@ kernel void moe_nvfp4_w2_dedup_active_kernel(
                     uint a1b = (wa >> (q * 16u + 8u)) & 0xFFu;
                     uint b0b = (wb >> (q * 16u)) & 0xFFu;
                     uint b1b = (wb >> (q * 16u + 8u)) & 0xFFu;
-                    float4 fa = float4(kE2M1Lut[a0b & 0xFu], kE2M1Lut[a0b >> 4], kE2M1Lut[a1b & 0xFu], kE2M1Lut[a1b >> 4]);
-                    float4 fb = float4(kE2M1Lut[b0b & 0xFu], kE2M1Lut[b0b >> 4], kE2M1Lut[b1b & 0xFu], kE2M1Lut[b1b >> 4]);
+                    float4 fa = float4(half4(kE2M1PairHalf[a0b], kE2M1PairHalf[a1b]));
+                    float4 fb = float4(half4(kE2M1PairHalf[b0b], kE2M1PairHalf[b1b]));
                     uint off = blk * 4u + h * 2u + q;
                     float4 v0 = a0[off]; la0 += dot(fa, v0); lb0 += dot(fb, v0);
                     float4 v1 = a1[off]; la1 += dot(fa, v1); lb1 += dot(fb, v1);
