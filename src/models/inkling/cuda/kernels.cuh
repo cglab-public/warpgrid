@@ -643,7 +643,9 @@ void launch_nvfp4_w4a16_gemm(
     __nv_bfloat16* out_bf16,
     float* out_fp32,
     int M, int N, int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const __nv_bfloat16* sconv_w = nullptr,
+    __nv_bfloat16* sconv_state = nullptr);
 
 void init_nvfp4_w4a4_scratch();
 
