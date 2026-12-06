@@ -3110,6 +3110,8 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
     int prelude_blocks = 0;
     bool have_prelude_dest = false;
     bool use_bf16_ctrl = (T >= 16 && cfg.loop_gate_rank == 64 && (D & 15) == 0 && (size_t)16 * D * sizeof(__nv_bfloat16) <= 96 * 1024);
+    int n_core = cfg.loop_core_end - cfg.loop_core_start;
+    bool precompute_loop_msgs = (T == 1 && !use_bf16_ctrl && n_core > 0 && max_batch_tokens >= n_core);
     __nv_bfloat16* d_prelude_dest_bf16 = reinterpret_cast<__nv_bfloat16*>(d_prelude_dest);
     __nv_bfloat16* d_messages_bf16 = reinterpret_cast<__nv_bfloat16*>(d_messages);
     __nv_bfloat16* d_fp32_mix_bf16 = reinterpret_cast<__nv_bfloat16*>(d_fp32_mix);
@@ -3149,6 +3151,13 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
                     use_bf16_ctrl ? nullptr : d_prelude_dest,
                     T, D, cfg.rms_norm_eps, stream);
                 have_prelude_dest = true;
+            }
+            if (precompute_loop_msgs) {
+                launch_attn_res(
+                    d_bank, 1, stack_stride,
+                    d_bank + stack_stride, nullptr,
+                    message_queries, 4 * n_core, nullptr,
+                    nullptr, d_messages, 1, D, cfg.rms_norm_eps, stream);
             }
         }
 
@@ -3229,11 +3238,16 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
                     }
                 }
             } else {
-                launch_attn_res(
-                    d_bank, 1, stack_stride,
-                    d_bank + stack_stride, nullptr,
-                    mq, 4, nullptr,
-                    nullptr, d_messages, T, D, cfg.rms_norm_eps, stream);
+                const float* msg_layer = precompute_loop_msgs
+                    ? (d_messages + (int64_t)(i - cfg.loop_core_start) * 4 * D)
+                    : d_messages;
+                if (!precompute_loop_msgs) {
+                    launch_attn_res(
+                        d_bank, 1, stack_stride,
+                        d_bank + stack_stride, nullptr,
+                        mq, 4, nullptr,
+                        nullptr, d_messages, T, D, cfg.rms_norm_eps, stream);
+                }
 
                 const float* dest_q = nullptr;
                 const float* dest_k = nullptr;
@@ -3254,7 +3268,7 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
 
                 if (T <= 8 && cfg.loop_gate_rank == 64 && (D & 3) == 0) {
                     launch_controller_qkv_small_t(
-                        dest_q, dest_k, dest_v, d_messages,
+                        dest_q, dest_k, dest_v, msg_layer,
                         lw.ctrl_down[0], lw.ctrl_down[1], lw.ctrl_down[2],
                         lw.ctrl_gain[0], lw.ctrl_gain[1], lw.ctrl_gain[2],
                         lw.ctrl_forget[0], lw.ctrl_forget[1], lw.ctrl_forget[2],
@@ -3262,9 +3276,9 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
                         d_ctrl_h, d_ctrl_gain, d_attn_in,
                         T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
                 } else {
-                    run_controller(lw, 0, dest_q, d_messages + (int64_t)0 * T * D, nw_q, d_attn_in + (int64_t)0 * T * D, T);
-                    run_controller(lw, 1, dest_k, d_messages + (int64_t)1 * T * D, nw_k, d_attn_in + (int64_t)1 * T * D, T);
-                    run_controller(lw, 2, dest_v, d_messages + (int64_t)2 * T * D, nw_v, d_attn_in + (int64_t)2 * T * D, T);
+                    run_controller(lw, 0, dest_q, msg_layer + (int64_t)0 * T * D, nw_q, d_attn_in + (int64_t)0 * T * D, T);
+                    run_controller(lw, 1, dest_k, msg_layer + (int64_t)1 * T * D, nw_k, d_attn_in + (int64_t)1 * T * D, T);
+                    run_controller(lw, 2, dest_v, msg_layer + (int64_t)2 * T * D, nw_v, d_attn_in + (int64_t)2 * T * D, T);
                 }
             }
             q_in = d_attn_in + (int64_t)0 * T * D;
@@ -3302,7 +3316,25 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
         bool inline_rel = (!use_sealkv && T >= 16 && cfg.head_dim == 128 &&
                            cfg.num_attention_heads == cfg.num_key_value_heads * 3 &&
                            cfg.d_rel == 16);
-        if (T <= 8) {
+        if (T == 1 && (D & 15) == 0 && ((lw.w_qrgs_fp4 && lw.w_kv_fp4) || (!lw.w_qrgs_fp4 && !lw.w_kv_fp4))) {
+            if (lw.w_qrgs_fp4) {
+                launch_nvfp4_qkv_gemv_t1(
+                    q_in, k_in, v_in,
+                    lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, lw.w_kv_fp4, lw.w_kv_fp4_sc,
+                    d_qrgs, d_K, d_V, qrgs_dim, kv_dim, D, stream);
+            } else {
+                launch_fp8_qkv_gemv_t1(
+                    q_in, k_in, v_in,
+                    lw.w_qrgs_fp8, lw.w_qrgs_sc, lw.w_kv_fp8, lw.w_kv_sc,
+                    d_qrgs, d_K, d_V, qrgs_dim, kv_dim, D, stream);
+            }
+            q_buf = d_qrgs;
+            r_buf = d_qrgs + q_dim;
+            gate_buf = d_qrgs + q_dim + r_dim;
+            sinks_buf = d_qrgs + 2 * q_dim + r_dim;
+            k_buf = d_K;
+            v_buf = d_V;
+        } else if (T <= 8) {
             if (lw.w_qrgs_fp4) {
                 launch_nvfp4_w4a16_gemm(q_in, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, d_qrgs, nullptr, T, qrgs_dim, D, stream);
             } else {
@@ -3404,6 +3436,17 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
                 cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold, cfg.rms_norm_eps, stream,
                 k_snap, v_snap,
                 slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc);
+        } else if (!lw.is_local && T == 1 && !save_conv_snaps && !use_sealkv && cfg.head_dim == 128 && (D & 7) == 0) {
+            launch_sconv_dynamic_kv_attn_prep_t1(
+                q_buf, k_in, lw.k_sconv_proj, k_buf, lw.k_sconv_w, slot_k_cs,
+                v_in, lw.v_sconv_proj, v_buf, lw.v_sconv_w, slot_v_cs,
+                r_buf, lw.q_clip_scale, lw.rel_clip_scale,
+                slot_k_cache, slot_v_cache,
+                start_pos, dev_pos, D,
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
+                cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
+                slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt);
         } else {
             if (lw.is_local) {
                 launch_sconv_static_kv(k_buf, lw.k_sconv_w, slot_k_cs, d_K_conv,
@@ -3534,12 +3577,15 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
                 launch_ctrl_pair_rms_down_tc_bf16(d_fp32_mix_bf16, d_messages_bf16 + (int64_t)3 * T * D, lw.ctrl_down[3], d_ctrl_h, T, D, cfg.loop_gate_rank, 1e-6f, stream);
                 launch_ctrl_up_blend_rmsnorm_tc_bf16(d_ctrl_h, lw.ctrl_gain[3], lw.ctrl_forget[3], d_fp32_mix_bf16, d_messages_bf16 + (int64_t)3 * T * D, lw.mlp_norm, d_mlp_in, T, D, cfg.loop_gate_rank, cfg.rms_norm_eps, stream);
             } else {
+                const float* msg_mlp = precompute_loop_msgs
+                    ? (d_messages + (int64_t)(i - cfg.loop_core_start) * 4 * D + (int64_t)3 * D)
+                    : (d_messages + (int64_t)3 * T * D);
                 launch_attn_res(
                     d_stack, mlp_n_stack, stack_stride,
                     mlp_last, mlp_add,
                     mlp_queries[i], 1, nullptr,
                     nullptr, d_fp32_mix, T, D, cfg.rms_norm_eps, stream);
-                run_controller(lw, 3, d_fp32_mix, d_messages + (int64_t)3 * T * D, lw.mlp_norm, d_mlp_in, T);
+                run_controller(lw, 3, d_fp32_mix, msg_mlp, lw.mlp_norm, d_mlp_in, T);
             }
         } else {
             launch_attn_res(
@@ -3625,20 +3671,34 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
             mark_end(prof_moe_mxfp8_ms);
         } else {
             fused_mlp_sconv = (T == 1 && tp_size == 1 && !save_conv_snaps && cfg.num_experts_per_tok == 8);
+            __nv_bfloat16* moe_dst = d_mlp_raw;
+            const __nv_bfloat16* res_a = nullptr;
+            const __nv_bfloat16* res_b = nullptr;
+            if (fused_mlp_sconv) {
+                if (first) {
+                    num_blocks += 1;
+                    moe_dst = d_stack + (int64_t)num_blocks * stack_stride;
+                    res_a = d_attn_out;
+                } else {
+                    moe_dst = partial;
+                    res_a = partial;
+                    res_b = d_attn_out;
+                }
+            }
             launch_moe_nvfp4(
                 d_mlp_in, d_topk_ids, d_topk_weights,
                 lw.w13_weight, lw.w13_scale, lw.w13_amax, lw.w13_denom,
                 lw.w2_weight, lw.w2_scale, lw.w2_amax, lw.w2_denom,
-                d_moe_act, fused_mlp_sconv ? d_mlp_out : d_mlp_raw,
+                d_moe_act, moe_dst,
                 T, D, cfg.intermediate_size, cfg.num_experts_per_tok,
                 cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream,
                 fused_mlp_sconv ? lw.mlp_sconv_w : nullptr,
-                fused_mlp_sconv ? slot_mlp_cs : nullptr);
+                fused_mlp_sconv ? slot_mlp_cs : nullptr,
+                res_a, res_b);
             mark_end(prof_moe_nvfp4_ms);
         }
         if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_mlp_raw, (size_t)T * D, stream);
-        bool fused_mlp_residual = !fused_mlp_sconv;
-        if (fused_mlp_residual) {
+        if (!fused_mlp_sconv) {
             mark_start();
             if (first) {
                 num_blocks += 1;
@@ -3650,22 +3710,6 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
                                     save_conv_snaps ? vc.mlp_conv_snap : nullptr, partial, d_attn_out);
             }
             mark_end(prof_attn_sconv_ms);
-        } else {
-            if (!fused_mlp_sconv) {
-                mark_start();
-                launch_sconv_static(d_mlp_raw, lw.mlp_sconv_w, slot_mlp_cs, d_mlp_out, T, D, stream,
-                                    save_conv_snaps ? vc.mlp_conv_snap : nullptr);
-                mark_end(prof_attn_sconv_ms);
-            }
-
-            if (first) {
-                num_blocks += 1;
-                __nv_bfloat16* new_part = d_stack + (int64_t)num_blocks * stack_stride;
-                launch_add_bf16(d_attn_out, d_mlp_out, new_part, T * D, stream);
-            } else {
-                launch_add_bf16(partial, d_attn_out, d_attn_proj, T * D, stream);
-                launch_add_bf16(d_attn_proj, d_mlp_out, partial, T * D, stream);
-            }
         }
     }
 

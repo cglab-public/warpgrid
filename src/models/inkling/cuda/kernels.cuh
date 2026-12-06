@@ -194,6 +194,22 @@ void launch_sconv_static_kv_attn_prep(
     uint8_t* k_cache_fp8 = nullptr, uint8_t* v_cache_fp8 = nullptr,
     float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr);
 
+void launch_sconv_dynamic_kv_attn_prep_t1(
+    __nv_bfloat16* Q,
+    const __nv_bfloat16* k_in, const __nv_bfloat16* k_sconv_proj,
+    const __nv_bfloat16* xk, const __nv_bfloat16* wk_static, __nv_bfloat16* sk,
+    const __nv_bfloat16* v_in, const __nv_bfloat16* v_sconv_proj,
+    const __nv_bfloat16* xv, const __nv_bfloat16* wv_static, __nv_bfloat16* sv,
+    __nv_bfloat16* R, const __nv_bfloat16* q_scale, const __nv_bfloat16* r_scale,
+    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
+    int start_pos, const int32_t* d_pos, int D,
+    int n_heads, int n_kv_heads, int head_dim, int d_rel,
+    float qk_clip, float rel_clip, float log_n_floor, float log_alpha, float eps,
+    cudaStream_t stream,
+    uint8_t* k_cache_fp8 = nullptr, uint8_t* v_cache_fp8 = nullptr,
+    float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr,
+    const int32_t* block_table = nullptr);
+
 void launch_attn_prep(
     __nv_bfloat16* Q,             // [T, n_heads, head_dim] in-place
     const __nv_bfloat16* K_in,    // [T, n_kv_heads, head_dim]
@@ -269,7 +285,9 @@ void launch_moe_nvfp4(
     float gate_cap, float up_cap,
     cudaStream_t stream,
     const __nv_bfloat16* sconv_w = nullptr,
-    __nv_bfloat16* sconv_state = nullptr);
+    __nv_bfloat16* sconv_state = nullptr,
+    const __nv_bfloat16* res_a = nullptr,
+    const __nv_bfloat16* res_b = nullptr);
 
 // MoE MXFP8 forward (L20-L23)
 void launch_moe_mxfp8(
@@ -442,6 +460,13 @@ void launch_fp8_small_gemm(
     int M, int N, int K, cudaStream_t stream,
     const __nv_bfloat16* sconv_w = nullptr,
     __nv_bfloat16* sconv_state = nullptr);
+
+void launch_fp8_qkv_gemv_t1(
+    const __nv_bfloat16* q_in, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+    const uint8_t* w_qrgs_fp8, const float* w_qrgs_sc,
+    const uint8_t* w_kv_fp8, const float* w_kv_sc,
+    __nv_bfloat16* y_qrgs, __nv_bfloat16* y_k, __nv_bfloat16* y_v,
+    int qrgs_dim, int kv_dim, int K, cudaStream_t stream);
 
 // Multi-slot batched decode kernels (B active sequences, 1 token each, slot_ids[b] & positions[b])
 void launch_sconv_static_batched(
@@ -646,6 +671,13 @@ void launch_nvfp4_w4a16_gemm(
     cudaStream_t stream,
     const __nv_bfloat16* sconv_w = nullptr,
     __nv_bfloat16* sconv_state = nullptr);
+
+void launch_nvfp4_qkv_gemv_t1(
+    const __nv_bfloat16* q_in, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+    const uint8_t* w_qrgs_fp4, const uint8_t* w_qrgs_sc,
+    const uint8_t* w_kv_fp4, const uint8_t* w_kv_sc,
+    __nv_bfloat16* y_qrgs, __nv_bfloat16* y_k, __nv_bfloat16* y_v,
+    int qrgs_dim, int kv_dim, int K, cudaStream_t stream);
 
 void init_nvfp4_w4a4_scratch();
 
