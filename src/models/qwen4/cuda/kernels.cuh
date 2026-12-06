@@ -60,7 +60,8 @@ void launch_qwen4_hc_inject_rmsnorm(
     int T, int hc_count, int D, float eps, cudaStream_t stream,
     uint8_t* mxfp8_out = nullptr, uint8_t* mxfp8_sc_out = nullptr,
     const void* rdma_recv_base = nullptr, const RdmaCtrlBlock* rdma_ctrl = nullptr,
-    size_t rdma_slot_bytes = 0);
+    size_t rdma_slot_bytes = 0,
+    const __nv_bfloat16* shared_out = nullptr, const __nv_bfloat16* shared_glogit = nullptr);
 
 // 3c. Fused NVFP4 HC down + SiLU(x / hc) + optional BF16 block_inject (188-SM split-K)
 void launch_qwen4_hc_down_silu_inj_nvfp4(
@@ -105,6 +106,17 @@ void launch_qwen4_hc_up_mix_nvfp4_tc(
     __nv_bfloat16* mixed_out, int T, int hc_count, int hc_lowrank, int D, cudaStream_t stream,
     uint8_t* mxfp8_out = nullptr, uint8_t* mxfp8_sc_out = nullptr,
     const uint8_t* x_mxfp8 = nullptr, const uint8_t* x_mxfp8_sc = nullptr);
+
+// 3f. Fused T=1 cooperative HC: [optional add_shared+inject] + rmsnorm + down+silu+inj + up+mix (1 launch on >=128 SMs)
+void launch_qwen4_hc_fused_t1_coop(
+    __nv_bfloat16* hyper, __nv_bfloat16* hyper_norm,
+    const __nv_bfloat16* sub_out, const __nv_bfloat16* shared_out, const __nv_bfloat16* shared_glogit,
+    const __nv_bfloat16* hc_norm_w,
+    const __nv_bfloat16* w_down_bf16, const uint8_t* w_down_fp4, const uint8_t* w_down_sc,
+    const __nv_bfloat16* w_inj_bf16,
+    const __nv_bfloat16* w_up_bf16, const uint8_t* w_up_fp4, const uint8_t* w_up_sc,
+    __nv_bfloat16* hc_down_buf, __nv_bfloat16* hc_inj_buf, __nv_bfloat16* mixed_out,
+    int num_sms, float eps, bool use_nvfp4, cudaStream_t stream);
 
 // Split stacked [T, dimA + dimB] -> A [T, dimA] and B [T, dimB] (for T > 1 stacked projections)
 void launch_qwen4_split_2d_bf16(
@@ -352,6 +364,12 @@ void launch_qwen4_dense_attn_decode_dpos(
 void launch_qwen4_moe_router(
     const __nv_bfloat16* logits, int32_t* topk_ids, float* topk_weights,
     int T, int E, int K, bool norm_topk_prob, cudaStream_t stream);
+
+// Fused T=1 cooperative router GEMV (E=256, D=2048) + softmax + top-K (256 blocks x 128 threads on >=128 SMs)
+void launch_qwen4_moe_router_fused_t1_coop(
+    const __nv_bfloat16* x, const __nv_bfloat16* w_gate,
+    __nv_bfloat16* logits_scratch, int32_t* topk_ids, float* topk_weights,
+    int E, int D, int K, bool norm_topk_prob, cudaStream_t stream);
 
 // MoE NVFP4 (ModelOpt format: separate packed w_gate, w_up, w_down with per-expert weight_scale_2)
 // Adds weighted routed expert output + sigmoid(shared_gate) * shared_out into out[T, D]

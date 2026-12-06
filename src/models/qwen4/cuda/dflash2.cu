@@ -319,7 +319,20 @@ void Qwen4DFlash2::linear_proj(
     const __nv_bfloat16* X, const __nv_bfloat16* W_bf16, const Qwen4Df2Nvfp4& W_fp4,
     __nv_bfloat16* Y, int M, int N, int K) {
     if (use_nvfp4 && W_fp4.fp4 && M <= 8) {
-        launch_nvfp4_w4a16_gemm(X, W_fp4.fp4, W_fp4.sc, Y, nullptr, M, N, K, stream);
+        static int has_sm120 = -1;
+        if (has_sm120 < 0) {
+            int dev = 0, maj = 0, sms = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+            has_sm120 = (maj >= 10 && sms >= 128) ? 1 : 0;
+            if (has_sm120) init_qwen4_w4a4_scratch();
+        }
+        if (has_sm120 && M >= 7 && (K % 128) == 0 && (N % 32) == 0 && K <= 8192) {
+            launch_qwen4_nvfp4_w4a4_small_gemm(X, W_fp4.fp4, W_fp4.sc, Y, M, N, K, stream);
+        } else {
+            launch_nvfp4_w4a16_gemm(X, W_fp4.fp4, W_fp4.sc, Y, nullptr, M, N, K, stream);
+        }
     } else {
         float alpha = 1.0f, beta = 0.0f;
         cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -661,7 +674,7 @@ void Qwen4DFlash2::draft_tokens_batch(const int32_t* h_anchors, const int32_t* h
                     launch_dflash2_grouped_dyn_conv(d_x, lw.mlp_conv_base, d_dyn, d_xc, B, hidden_size, group_size, 0, stream);
                 }
                 if (use_nvfp4 && lw.gate_up_fp4.fp4 && B <= 8) {
-                    launch_nvfp4_w4a16_gemm(d_xc, lw.gate_up_fp4.fp4, lw.gate_up_fp4.sc, d_mlp_gu, nullptr, B, 2 * inter_size, hidden_size, stream);
+                    linear_proj(d_xc, lw.gate_proj, lw.gate_up_fp4, d_mlp_gu, B, 2 * inter_size, hidden_size);
                     launch_qwen4_swiglu_stacked(d_mlp_gu, d_mlp_g, B, inter_size, stream);
                 } else {
                     linear_proj(d_xc, lw.gate_proj, lw.gate_fp4, d_mlp_g, B, inter_size, hidden_size);

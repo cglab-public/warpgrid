@@ -499,7 +499,9 @@ private:
     void gemm_bf16(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C);
     void allreduce_hc_inject_rmsnorm(__nv_bfloat16* sub_out, const __nv_bfloat16* next_norm_w,
                                      __nv_bfloat16* hyper_norm_out, int T,
-                                     uint8_t* mxfp8_out = nullptr, uint8_t* mxfp8_sc_out = nullptr);
+                                     uint8_t* mxfp8_out = nullptr, uint8_t* mxfp8_sc_out = nullptr,
+                                     const __nv_bfloat16* shared_out = nullptr,
+                                     const __nv_bfloat16* shared_glogit = nullptr);
     void linear_proj(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                      const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C,
                      const Qwen4Mxfp8Weight* B_mxfp8 = nullptr, bool reuse_quant_x = false);
