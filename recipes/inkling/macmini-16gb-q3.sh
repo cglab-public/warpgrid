@@ -24,6 +24,7 @@ ARGS=(
     --model "${MODEL_DIR}"
     --served-model-name "${SERVED_MODEL_NAME:-Inkling-2-Mini}"
     --port "${PORT}"
+    --dashboard
     --max-slots "${MAX_SLOTS}"
     --max-seq-len "${MAX_SEQ_LEN}"
     --max-chunk "${MAX_CHUNK}"

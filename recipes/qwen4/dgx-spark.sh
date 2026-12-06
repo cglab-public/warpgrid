@@ -31,6 +31,7 @@ ARGS=(
     --max-seq-len "${MAX_SEQ_LEN}"
     --max-chunk "${MAX_CHUNK}"
     --port "${PORT}"
+    --dashboard
 )
 
 if [[ -n "${DFLASH2_DIR}" && -d "${DFLASH2_DIR}" ]]; then

@@ -57,6 +57,7 @@ exec "${WARPGRID_BIN}" \
     --model "${MODEL_DIR}" \
     --served-model-name "${SERVED_MODEL_NAME:-Qwen4-35B-A3B}" \
     --port "${PORT}" \
+    --dashboard \
     --max-slots "${MAX_SLOTS}" \
     --max-seq-len "${MAX_SEQ_LEN}" \
     --max-chunk "${MAX_CHUNK}" \

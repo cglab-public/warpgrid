@@ -23,11 +23,26 @@ MODEL_DIR="${MODEL_DIR:-./Qwen4-35B-A3B-Q3}"
 PORT="${PORT:-8888}"
 MAX_SLOTS="${MAX_SLOTS:-1}"
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-131072}"
+MODE="${MODE:-lossless}" # lossless | fast-fp8
+SSD_CACHE_DIR="${SSD_CACHE_DIR-${HOME}/.cache/warpgrid-ssd}"
+SSD_CACHE_GB="${SSD_CACHE_GB:-4}"
 
-exec "${WARPGRID_BIN}" \
-    --model "${MODEL_DIR}" \
-    --served-model-name "${SERVED_MODEL_NAME:-Qwen4-35B-A3B}" \
-    --max-slots "${MAX_SLOTS}" \
-    --max-seq-len "${MAX_SEQ_LEN}" \
-    --port "${PORT}" \
-    "$@"
+ARGS=(
+    --model "${MODEL_DIR}"
+    --served-model-name "${SERVED_MODEL_NAME:-Qwen4-35B-A3B}"
+    --max-slots "${MAX_SLOTS}"
+    --max-seq-len "${MAX_SEQ_LEN}"
+    --port "${PORT}"
+    --dashboard
+)
+
+if [[ "${MODE}" == "fast-fp8" ]]; then
+    ARGS+=(--fast-fp8)
+fi
+
+if [[ -n "${SSD_CACHE_DIR}" ]]; then
+    mkdir -p "${SSD_CACHE_DIR}"
+    ARGS+=(--ssd-cache "${SSD_CACHE_DIR}" --ssd-cache-gb "${SSD_CACHE_GB}")
+fi
+
+exec "${WARPGRID_BIN}" "${ARGS[@]}" "$@"

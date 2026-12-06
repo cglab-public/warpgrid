@@ -55,7 +55,7 @@ if [[ -n "${DFLASH2_DIR}" && -d "${DFLASH2_DIR}" ]]; then
 fi
 
 if [[ "${TP_RANK}" == "0" ]]; then
-    ARGS+=(--port "${PORT}")
+    ARGS+=(--port "${PORT}" --dashboard)
 fi
 
 case "${MODE}" in
