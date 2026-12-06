@@ -6,17 +6,22 @@
 #
 # Modes (set MODE=...):
 #   MODE=lossless  (default) 100% resident official NVFP4/MXFP8 MoE + FP8 global KV
+#   MODE=fast-fp8  Opt-in lossy speed tier (NVFP4 dense/head)
 #   MODE=kv-int4   Opt-in lossy 4-bit SealKV (--kv-int4) for ultra-long / high-concurrency serving
+#
+# Anti-loop protection: DRY_MULTIPLIER defaults to 0.5 for interactive temp>0 sessions
+# (greedy temp=0 requests automatically bypass server-default DRY). Set DRY_MULTIPLIER=0 to disable.
 set -euo pipefail
 
 WARPGRID_BIN="${WARPGRID_BIN:-./warpgrid}"
 MODEL_DIR="${MODEL_DIR:-./Inkling-2-Mini}"
 DFLASH2_DIR="${DFLASH2_DIR:-./Inkling-2-Mini-DFlash2}"
-DRAFT_K="${DRAFT_K:-6}"
+DRAFT_K="${DRAFT_K:-7}"
 PORT="${PORT:-8888}"
-MAX_SLOTS="${MAX_SLOTS:-8}"
-MAX_SEQ_LEN="${MAX_SEQ_LEN:-139264}"
+MAX_SLOTS="${MAX_SLOTS:-4}"
+MAX_SEQ_LEN="${MAX_SEQ_LEN:-262144}"
 MAX_CHUNK="${MAX_CHUNK:-4096}"
+DRY_MULTIPLIER="${DRY_MULTIPLIER:-0.5}"
 MODE="${MODE:-lossless}"
 
 ARGS=(
@@ -27,6 +32,7 @@ ARGS=(
     --max-slots "${MAX_SLOTS}"
     --max-seq-len "${MAX_SEQ_LEN}"
     --max-chunk "${MAX_CHUNK}"
+    --dry-multiplier "${DRY_MULTIPLIER}"
 )
 
 if [[ -n "${DFLASH2_DIR}" && -d "${DFLASH2_DIR}" ]]; then
@@ -35,9 +41,10 @@ fi
 
 case "${MODE}" in
     lossless) ;;
+    fast-fp8) ARGS+=(--fast-fp8) ;;
     kv-int4) ARGS+=(--kv-int4) ;;
     *)
-        echo "Error: unknown MODE='${MODE}' (expected: lossless | kv-int4)" >&2
+        echo "Error: unknown MODE='${MODE}' (expected: lossless | fast-fp8 | kv-int4)" >&2
         exit 1
         ;;
 esac
