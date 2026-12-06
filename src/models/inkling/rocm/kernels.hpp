@@ -20,7 +20,8 @@ void launch_rmsnorm(
     const __hip_bfloat16* x,
     const __hip_bfloat16* w,
     __hip_bfloat16* out,
-    int T, int D, float eps, hipStream_t stream);
+    int T, int D, float eps, hipStream_t stream,
+    uint8_t* out_fp8 = nullptr);
 
 void launch_add_bf16(
     const __hip_bfloat16* a,
@@ -51,7 +52,8 @@ void launch_attn_res(
     float* out_fp32,
     int T, int D, float eps, hipStream_t stream,
     const float* pair_msg = nullptr,
-    __hip_bfloat16* pair_out = nullptr);
+    __hip_bfloat16* pair_out = nullptr,
+    uint8_t* out_fp8 = nullptr);
 
 void launch_pair_rms_norm(
     const float* dest,
@@ -69,7 +71,8 @@ void launch_fused_ctrl_blend_rmsnorm(
     __hip_bfloat16* out,
     int T, int D, int rank, float eps, hipStream_t stream,
     float* tmp_fp32 = nullptr,
-    bool transposed_weights = false);
+    bool transposed_weights = false,
+    uint8_t* out_fp8 = nullptr);
 
 void launch_ctrl_blend_rmsnorm_bf16_gf(
     const __hip_bfloat16* gain_bf16,
@@ -90,7 +93,8 @@ void launch_ctrl_qkv_3x(
     __hip_bfloat16* pair_buf, __hip_bfloat16* ctrl_h, float* ctrl_tmp,
     __hip_bfloat16* out_base,
     int T, int D, int rank, float eps, hipStream_t stream,
-    bool skip_pair_rms = false, bool transposed_weights = false);
+    bool skip_pair_rms = false, bool transposed_weights = false,
+    uint8_t* out_fp8_base = nullptr);
 
 void launch_bf16_gemv(
     const __hip_bfloat16* X,
@@ -435,7 +439,8 @@ void launch_attention_batched(
     const float* k_scale_fp8_pool = nullptr, const float* v_scale_fp8_pool = nullptr,
     const int32_t* block_tables = nullptr, int max_blocks_per_seq = 0,
     float* split_scratch = nullptr,
-    bool kv_head_major = false);
+    bool kv_head_major = false,
+    uint8_t* out_fp8 = nullptr);
 
 void launch_moe_router_topk_only(
     const float* logits,
@@ -864,7 +869,8 @@ void launch_inkling_quantize_mxfp8_to_nvfp4(
 void launch_inkling_router_b1(
     const __hip_bfloat16* x, const __hip_bfloat16* gate_weight, const float* gate_bias,
     float* logits_scratch, int32_t* topk_ids, float* topk_weights,
-    int D, int E, int K, float route_scale, hipStream_t stream);
+    int D, int E, int K, float route_scale, hipStream_t stream,
+    int32_t* d_router_done = nullptr);
 
 void launch_inkling_router_mfma_topk_tiles(
     const __hip_bfloat16* x, const __hip_bfloat16* gate_swz, const float* gate_bias,
@@ -872,7 +878,8 @@ void launch_inkling_router_mfma_topk_tiles(
     int32_t* tok_idx, float* gammas,
     int32_t* tile_expert, int32_t* tile_m_off, int32_t* tile_m_len,
     int32_t* d_num_tiles, int32_t* inv_idx,
-    int T, int D, int E, int K, int m_tile, float route_scale, hipStream_t stream);
+    int T, int D, int E, int K, int m_tile, float route_scale, hipStream_t stream,
+    int32_t* d_router_done = nullptr);
 
 void launch_inkling_moe_nvfp4_direct_mfma(
     const __hip_bfloat16* x,
@@ -934,5 +941,42 @@ void launch_bf16_gemm_triple_mfma_gfx950(
     const __hip_bfloat16* x1, const __hip_bfloat16* w1, __hip_bfloat16* y1, int N1,
     const __hip_bfloat16* x2, const __hip_bfloat16* w2, __hip_bfloat16* y2, int N2,
     int M, int K, hipStream_t stream);
+
+void launch_inkling_quantize_bf16_to_fp8_pertensor(
+    const __hip_bfloat16* src, uint8_t* dst, float* d_scale,
+    int N, int N_pad, int K, hipStream_t stream);
+
+void launch_inkling_cast_bf16_to_fp8_unit(
+    const __hip_bfloat16* src, uint8_t* dst, size_t n, hipStream_t stream);
+
+void launch_inkling_swizzle_nvfp4_w13_fp8_k128(
+    const uint8_t* w13_in, const uint8_t* sc13_in,
+    uint8_t* w13_k128, uint8_t* s13_k128,
+    int E, int inter, int D, hipStream_t stream);
+
+void launch_inkling_swizzle_nvfp4_w2_fp8_k128(
+    const uint8_t* w2_in, const uint8_t* sc2_in,
+    uint8_t* w2_k128, uint8_t* s2_k128,
+    int E, int D, int inter, hipStream_t stream);
+
+void launch_inkling_moe_nvfp4_fp8_k128_mfma(
+    const uint8_t* x_fp8,
+    const int32_t* tok_idx, const float* gammas,
+    const int32_t* tile_expert, const int32_t* tile_m_off, const int32_t* tile_m_len,
+    const int32_t* d_num_tiles, int max_tiles,
+    const uint8_t* w13_k128, const uint8_t* s13_k128, const float* w13_amax, const float* w13_denom,
+    const uint8_t* w2_k128, const uint8_t* s2_k128, const float* w2_amax, const float* w2_denom,
+    uint8_t* act_fp8, __hip_bfloat16* y_exp_bf16,
+    int D, int inter, float gate_cap, float up_cap, hipStream_t stream);
+
+void launch_inkling_moe_mxfp4_b1_k128(
+    const uint8_t* x_fp8,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w13_k128, const uint8_t* s13_k128, const float* w13_amax, const float* w13_denom,
+    const uint8_t* w2_k128, const uint8_t* s2_k128, const float* w2_amax, const float* w2_denom,
+    uint8_t* act_fp8, __hip_bfloat16* y_exp_bf16, __hip_bfloat16* out,
+    int D, int inter, int K, float gate_cap, float up_cap, hipStream_t stream,
+    const __hip_bfloat16* sconv_w = nullptr, __hip_bfloat16* sconv_state = nullptr,
+    const __hip_bfloat16* add_a = nullptr, const __hip_bfloat16* add_b = nullptr);
 
 }
