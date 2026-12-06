@@ -205,6 +205,9 @@ public:
     void* d_lt_workspace = nullptr;
     static constexpr size_t kLtWorkspaceBytes = 16 * 1024 * 1024;
     cudaStream_t stream = nullptr;
+    cudaStream_t aux_stream = nullptr;
+    cudaEvent_t fork_ev = nullptr;
+    cudaEvent_t join_ev = nullptr;
 
     // Public knobs matching OpenAIServer / main.cpp expectations
     int max_slots = 4;
