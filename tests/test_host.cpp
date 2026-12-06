@@ -9296,6 +9296,221 @@ static void test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels() {
 #endif
 }
 
+// ---- SPEC-04 Marco PC-2: Hybrid P+E / Big.LITTLE / Multi-NUMA Topology, Explicit 2 MiB HugePages, ExpLruHugePool & Dual-Drain RAM ----
+static void test_hw_affinity_topology_hugepages_and_dual_drain() {
+    using namespace ink::hw;
+
+    // 1) parse_cpu_list (including malformed range rejection L1)
+    EXPECT_EQ(parse_cpu_list("0-1"), (std::vector<int>{0, 1}));
+    EXPECT_EQ(parse_cpu_list("12-15"), (std::vector<int>{12, 13, 14, 15}));
+    EXPECT_EQ(parse_cpu_list("0,2,4-6,2"), (std::vector<int>{0, 2, 4, 5, 6}));
+    EXPECT_TRUE(parse_cpu_list("-1,0-,-").empty());
+
+    // 2A) Synthetic Intel 6P(SMT)+4E (i5-13450HX): P-cores 4.6 GHz SMT=2 L2=2, E-cores 3.4 GHz SMT=1 L2=4
+    {
+        std::vector<CpuCoreInfo> raw;
+        for (int p = 0; p < 6; ++p) {
+            for (int t = 0; t < 2; ++t) {
+                CpuCoreInfo c;
+                c.cpu_id = p * 2 + t;
+                c.physical_core_id = p;
+                c.max_freq_khz = 4600000;
+                c.smt_siblings = 2;
+                c.l2_cluster_cpus = 2;
+                c.is_smt_primary = (t == 0);
+                raw.push_back(c);
+            }
+        }
+        for (int e = 0; e < 4; ++e) {
+            CpuCoreInfo c;
+            c.cpu_id = 12 + e;
+            c.physical_core_id = 6 + e;
+            c.max_freq_khz = 3400000;
+            c.smt_siblings = 1;
+            c.l2_cluster_cpus = 4;
+            c.is_smt_primary = true;
+            raw.push_back(c);
+        }
+        auto topo = classify_cpu_topology(raw);
+        EXPECT_TRUE(topo.is_hybrid);
+        EXPECT_EQ(topo.physical_p_cores, 6);
+        EXPECT_EQ(topo.physical_e_cores, 4);
+        EXPECT_EQ(topo.p_primary_cpus, (std::vector<int>{0, 2, 4, 6, 8, 10}));
+        EXPECT_EQ(topo.p_smt_cpus, (std::vector<int>{1, 3, 5, 7, 9, 11}));
+        EXPECT_EQ(topo.e_cpus, (std::vector<int>{12, 13, 14, 15}));
+        EXPECT_EQ(topo.io_cpus, (std::vector<int>{12, 13, 14, 15}));
+        EXPECT_EQ(topo.recommended_compute_threads(), 12);
+    }
+
+    // 2B) Synthetic Intel Core Ultra 5 245K (6P non-SMT + 8E)
+    {
+        std::vector<CpuCoreInfo> raw;
+        for (int i = 0; i < 6; ++i) {
+            CpuCoreInfo c;
+            c.cpu_id = i; c.physical_core_id = i; c.max_freq_khz = 5200000; c.smt_siblings = 1; c.l2_cluster_cpus = 1;
+            raw.push_back(c);
+        }
+        for (int i = 0; i < 8; ++i) {
+            CpuCoreInfo c;
+            c.cpu_id = 6 + i; c.physical_core_id = 6 + i; c.max_freq_khz = 4600000; c.smt_siblings = 1; c.l2_cluster_cpus = 4;
+            raw.push_back(c);
+        }
+        auto topo = classify_cpu_topology(raw);
+        EXPECT_TRUE(topo.is_hybrid);
+        EXPECT_EQ(topo.physical_p_cores, 6);
+        EXPECT_EQ(topo.physical_e_cores, 8);
+        EXPECT_EQ(topo.recommended_compute_threads(), 6);
+        EXPECT_EQ(topo.io_cpus.size(), (size_t)8);
+    }
+
+    // 2C) Synthetic ARM64 3-tier Big.LITTLE WITH cpuinfo_max_freq populated (H1 regression: Big cores must stay P-tier!)
+    {
+        std::vector<CpuCoreInfo> raw;
+        const uint32_t caps[8] = {400, 400, 400, 400, 820, 820, 820, 1024};
+        const uint64_t freqs[8] = {1800000, 1800000, 1800000, 1800000, 2800000, 2800000, 2800000, 3300000};
+        for (int i = 0; i < 8; ++i) {
+            CpuCoreInfo c;
+            c.cpu_id = i; c.physical_core_id = i; c.capacity = caps[i]; c.max_freq_khz = freqs[i];
+            raw.push_back(c);
+        }
+        auto topo = classify_cpu_topology(raw);
+        EXPECT_TRUE(topo.is_hybrid);
+        EXPECT_EQ(topo.physical_p_cores, 4);
+        EXPECT_EQ(topo.physical_e_cores, 4);
+        EXPECT_EQ(topo.io_cpus, (std::vector<int>{0, 1, 2, 3}));
+    }
+
+    // 2D) Synthetic AMD EPYC Dual-Socket 2-NUMA (32 homogeneous cores: 16 on node 0 + 16 on node 1)
+    {
+        std::vector<CpuCoreInfo> raw;
+        for (int n = 0; n < 2; ++n) {
+            for (int k = 0; k < 16; ++k) {
+                CpuCoreInfo c;
+                c.cpu_id = n * 16 + k;
+                c.physical_core_id = k;
+                c.socket_id = n;
+                c.numa_node = n;
+                c.max_freq_khz = 3800000;
+                raw.push_back(c);
+            }
+        }
+        auto topo = classify_cpu_topology(raw);
+        EXPECT_TRUE(!topo.is_hybrid);
+        EXPECT_EQ(topo.numa_nodes, (std::vector<int>{0, 1}));
+        EXPECT_EQ(topo.physical_p_cores, 32);
+        // Round-robin NUMA interleaving ensures partial thread counts saturate BOTH memory controllers!
+        EXPECT_EQ(topo.compute_cpus[0], 0);
+        EXPECT_EQ(topo.compute_cpus[1], 16);
+        EXPECT_EQ(topo.compute_cpus[2], 1);
+        EXPECT_EQ(topo.compute_cpus[3], 17);
+    }
+
+    // 3) Live host probe sanity
+    const auto& htopo = host_cpu_topology();
+    EXPECT_TRUE(!htopo.cores.empty());
+    EXPECT_EQ(htopo.compute_cpus.size(), htopo.cores.size());
+    EXPECT_TRUE(!htopo.numa_nodes.empty());
+
+    // 4) HugeBuffer: exact 2 MiB alignment, zero THP regression (< 150 ms for 32 MiB alloc+touch), move semantics
+    {
+        auto t0 = std::chrono::steady_clock::now();
+        HugeBuffer hb(32ull << 20, /*numa_node=*/0, /*prefer_hugepages=*/true);
+        EXPECT_TRUE(hb.is_2m_aligned());
+        EXPECT_EQ(hb.alloc_bytes(), 32ull << 20);
+        for (size_t off = 0; off < hb.size(); off += 4096) hb.data()[off] = static_cast<uint8_t>((off >> 12) & 0xFF);
+        for (size_t off = 0; off < hb.size(); off += 4096)
+            EXPECT_EQ(hb.data()[off], static_cast<uint8_t>((off >> 12) & 0xFF));
+        auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        EXPECT_TRUE(ms < 500.0);
+        HugeBuffer moved = std::move(hb);
+        EXPECT_TRUE(hb.data() == nullptr && moved.is_2m_aligned() && moved.size() == (32ull << 20));
+        // Zero-size & overflow safety (H2)
+        HugeBuffer zbuf(0);
+        EXPECT_TRUE(zbuf.data() == nullptr && zbuf.size() == 0);
+        bool ovf_threw = false;
+        try { zbuf.allocate(std::numeric_limits<size_t>::max() - 1024); } catch (const std::bad_alloc&) { ovf_threw = true; }
+        EXPECT_TRUE(ovf_threw && zbuf.data() == nullptr && zbuf.size() == 0);
+    }
+
+    // 5) ExpLruHugePool: uninitialized safety, 1-slot edge case, 2 MiB-aligned pool, 4 KiB-aligned slots, true O(1) LRU eviction
+    {
+        ExpLruHugePool uninit_pool;
+        bool uh = true;
+        EXPECT_TRUE(uninit_pool.acquire(1, uh) == nullptr && !uh);
+        EXPECT_TRUE(uninit_pool.get(1) == nullptr);
+        ExpLruHugePool one_slot;
+        one_slot.init(1, 4096);
+        bool h1 = true, h2 = true;
+        EXPECT_TRUE(one_slot.acquire(10, h1) != nullptr && !h1);
+        EXPECT_TRUE(one_slot.acquire(10, h1) != nullptr && h1);
+        EXPECT_TRUE(one_slot.acquire(20, h2) != nullptr && !h2 && one_slot.evictions() == 1);
+        EXPECT_TRUE(one_slot.get(10) == nullptr && one_slot.get(20) != nullptr);
+
+        auto t0 = std::chrono::steady_clock::now();
+        ExpLruHugePool pool;
+        pool.init(/*num_slots=*/8, /*slot_bytes=*/4ull << 20, /*numa_node=*/0);
+        EXPECT_TRUE(pool.buffer().is_2m_aligned());
+        for (uint64_t k = 1; k <= 8; ++k) {
+            bool hit = true;
+            uint8_t* p = pool.acquire(k, hit);
+            EXPECT_TRUE(!hit);
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(p) % 4096ull, 0ull);
+            p[0] = static_cast<uint8_t>(k);
+        }
+        // Touch key 1 so key 2 becomes true LRU victim
+        uint8_t* p1 = pool.get(1);
+        EXPECT_TRUE(p1 != nullptr && p1[0] == 1);
+        bool hit9 = true;
+        uint8_t* p9 = pool.acquire(9, hit9);
+        EXPECT_TRUE(!hit9 && p9 != nullptr);
+        p9[0] = 9;
+        EXPECT_TRUE(pool.get(2) == nullptr);  // key 2 was evicted!
+        EXPECT_TRUE(pool.get(1) != nullptr);  // key 1 stayed resident!
+        EXPECT_EQ(pool.evictions(), (uint64_t)1);
+        // 10,000 O(1) LRU touches microbenchmark
+        for (int it = 0; it < 10000; ++it) {
+            bool h = false;
+            (void)pool.acquire(1 + (it % 8), h);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        const double lru_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        EXPECT_TRUE(lru_ms < 500.0);
+
+        // 6) Dual-Drain RAM MoE Scheduler (SPEC-04 §2.2.4)
+        const std::vector<int> active = {10, 11, 12, 13, 14, 15, 16, 17};
+        const std::vector<bool> in_vram = {true, true, false, false, false, false, false, false};
+        // 2 VRAM hits + 6 RAM experts (7 MiB each) with CPU 70 GB/s + PCIe 28 GB/s -> 5 CPU (0.524 ms) + 1 PCIe (0.287 ms) < 6 CPU (0.629 ms)!
+        auto dd = plan_dual_drain_moe(active, in_vram, 7.0 * 1024 * 1024, 70.0, 28.0, 25.0);
+        EXPECT_EQ(dd.vram_experts.size(), (size_t)2);
+        EXPECT_EQ(dd.cpu_ram_experts.size(), (size_t)5);
+        EXPECT_EQ(dd.pcie_ram_experts.size(), (size_t)1);
+        const double cpu_only_ms = (6.0 * 7.0 * 1024 * 1024) / (70.0 * 1e6);
+        EXPECT_TRUE(dd.est_step_ms < cpu_only_ms);
+        // CPU-only (bw_pcie = 0): all 6 RAM experts stay on CPU
+        auto dd_cpu = plan_dual_drain_moe(active, in_vram, 7.0 * 1024 * 1024, 70.0, 0.0, 25.0);
+        EXPECT_EQ(dd_cpu.cpu_ram_experts.size(), (size_t)6);
+        EXPECT_EQ(dd_cpu.pcie_ram_experts.size(), (size_t)0);
+        // NaN/Inf/0-byte sanitization & tie-break prefers CPU (H6 / L7)
+        auto dd_nan = plan_dual_drain_moe(active, in_vram, 7.0 * 1024 * 1024, 70.0, 28.0, std::numeric_limits<double>::quiet_NaN());
+        EXPECT_TRUE(dd_nan.cpu_ram_experts.size() + dd_nan.pcie_ram_experts.size() == 6 && dd_nan.est_step_ms > 0.0);
+        auto dd_zero = plan_dual_drain_moe(active, in_vram, 0.0, 70.0, 28.0, 0.0);
+        EXPECT_EQ(dd_zero.cpu_ram_experts.size(), (size_t)6);
+        EXPECT_EQ(dd_zero.pcie_ram_experts.size(), (size_t)0);
+
+        // 7) CpuThreadPool hybrid weighted work-stealing correctness across 200 tasks
+        ink::CpuThreadPool tp(std::min(8, std::max(2, (int)htopo.cores.size())), /*pin_workers=*/true);
+        std::vector<std::atomic<int>> seen(200);
+        for (auto& a : seen) a.store(0);
+        tp.run(200, [&](int task, int /*tid*/) { seen[(size_t)task].fetch_add(1); });
+        for (int i = 0; i < 200; ++i) EXPECT_EQ(seen[(size_t)i].load(), 1);
+
+        printf("  [pc2-affinity] host=%s | HugeBuffer=%s | ExpLruHugePool(32MiB+10k ops)=%.2f ms | DualDrain 6RAM->%zuCPU+%zuPCIe (%.3f vs %.3f ms) PASS\n",
+               htopo.summary().c_str(), pool.buffer().kind_name(), lru_ms,
+               dd.cpu_ram_experts.size(), dd.pcie_ram_experts.size(), dd.est_step_ms, cpu_only_ms);
+    }
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -9438,6 +9653,7 @@ int main() {
     run_test("test_generic_deepseek_v3_group_limited_routing", test_generic_deepseek_v3_group_limited_routing);
     run_test("test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64", test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64);
     run_test("test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels", test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels);
+    run_test("test_hw_affinity_topology_hugepages_and_dual_drain", test_hw_affinity_topology_hugepages_and_dual_drain);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

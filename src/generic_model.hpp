@@ -33,6 +33,7 @@
 // (src/vulkan/vk_gguf_backend.hpp); Q/K/V and gate/up run as one fused batched-GEMM submit each. Every
 // other matrix, attention, norms, RoPE and the KV cache stay on this CPU engine.
 #include "gguf_loader.hpp"
+#include "hw_affinity.hpp"
 #include "model_family.hpp"
 #include "prefix_cache.hpp"
 #include "runtime_profile.hpp"
@@ -65,25 +66,76 @@
 namespace ink {
 
 // ---------------------------------------------------------------------------
-// Minimal persistent thread pool: run(n_tasks, fn(task, thread)) with dynamic task stealing.
-// The calling thread participates; run() returns after every task finished.
+// Persistent hybrid-aware thread pool: run(n_tasks, fn(task, thread)) with weighted P+E task stealing
+// and Linux tier+NUMA CPU-set pinning (keeps workers strictly inside P-cores and their local NUMA node
+// without rigid 1:1 runqueue stalls on shared hosts; calling thread tid=0 is intentionally left unpinned
+// so HTTP/server threads are never constrained).
 // ---------------------------------------------------------------------------
 class CpuThreadPool {
 public:
     using Fn = std::function<void(int, int)>;
-    explicit CpuThreadPool(int n_threads = 0) { resize(n_threads); }
+    explicit CpuThreadPool(int n_threads = 0, bool pin_workers = false) { resize(n_threads, pin_workers); }
     CpuThreadPool(const CpuThreadPool&) = delete;
     CpuThreadPool& operator=(const CpuThreadPool&) = delete;
     ~CpuThreadPool() { stop(); }
 
     int size() const { return n_threads_; }
+    bool pinned() const { return pin_workers_; }
 
-    void resize(int n_threads) {
+    void resize(int n_threads, bool pin_workers = false) {
         stop();
-        if (n_threads <= 0) n_threads = (int)std::max(1u, std::thread::hardware_concurrency());
+        const auto& topo = hw::host_cpu_topology();
+        if (n_threads <= 0) {
+            n_threads = std::max(1, topo.recommended_compute_threads());
+        }
+        const int max_t = std::max(256, static_cast<int>(topo.cores.size()) * 2);
+        n_threads = std::clamp(n_threads, 1, max_t);
         n_threads_ = n_threads;
-        quit_ = false;
-        for (int i = 1; i < n_threads_; ++i) workers_.emplace_back([this, i] { worker(i); });
+#if defined(__linux__)
+        pin_workers_ = pin_workers && n_threads_ > 1 && !topo.compute_cpus.empty();
+#else
+        (void)pin_workers;
+        pin_workers_ = false;
+#endif
+        worker_cpu_sets_.assign((size_t)n_threads_, {});
+        worker_is_ecore_.assign((size_t)n_threads_, 0);
+        if (!topo.compute_cpus.empty()) {
+            for (int i = 0; i < n_threads_; ++i) {
+                const int cid = topo.compute_cpus[(size_t)i % topo.compute_cpus.size()];
+                const bool is_e = (topo.tier_of_cpu(cid) == hw::CoreTier::Efficiency);
+                worker_is_ecore_[(size_t)i] = is_e ? 1u : 0u;
+                const int nid = topo.numa_node_of_cpu(cid);
+                if (!is_e) {
+                    auto it = topo.numa_p_cpus.find(nid);
+                    if (it != topo.numa_p_cpus.end() && !it->second.empty()) {
+                        worker_cpu_sets_[(size_t)i] = it->second;
+                    }
+                } else {
+                    auto it = topo.numa_compute_cpus.find(nid);
+                    if (it != topo.numa_compute_cpus.end() && !it->second.empty()) {
+                        worker_cpu_sets_[(size_t)i] = it->second;
+                    }
+                }
+            }
+        }
+        // Only spin-wait when thread count fits within distinct physical P-cores (never spin SMT siblings
+        // against each other or against tid=0 on the same physical core!).
+        const int phys_p = std::max(1, topo.physical_p_cores);
+        worker_spin_us_ = (n_threads_ <= phys_p) ? kWorkerSpinWaitUs : 0;
+        main_spin_us_ = (n_threads_ <= phys_p) ? kMainSpinWaitUs : 0;
+        gen_.store(0, std::memory_order_relaxed);
+        done_workers_.store(0, std::memory_order_relaxed);
+        sleeping_workers_.store(0, std::memory_order_relaxed);
+        main_sleeping_.store(false, std::memory_order_relaxed);
+        quit_.store(false, std::memory_order_relaxed);
+        try {
+            for (int i = 1; i < n_threads_; ++i) workers_.emplace_back([this, i] { worker(i); });
+        } catch (...) {
+            stop();
+            n_threads_ = 1;
+            pin_workers_ = false;
+            throw;
+        }
     }
 
     void run(int n_tasks, const Fn& fn) {
@@ -92,71 +144,143 @@ public:
             for (int t = 0; t < n_tasks; ++t) fn(t, 0);
             return;
         }
-        std::unique_lock<std::mutex> lk(mu_);
         fn_ = &fn;
         n_tasks_ = n_tasks;
         next_.store(0, std::memory_order_relaxed);
-        ++generation_;
-        lk.unlock();
-        cv_.notify_all();
+        done_workers_.store(0, std::memory_order_relaxed);
+        // seq_cst publish paired with sleeping_workers_ seq_cst check prevents any lost wakeup.
+        gen_.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            cv_.notify_all();
+        }
         drain(fn, n_tasks, 0);
-        lk.lock();
-        // Every worker that joined this generation must leave before fn/next_ can be reused.
-        done_cv_.wait(lk, [&] { return active_ == 0; });
+        // Wait for all workers: fast user-space pause spin (~150 us, zero sched_yield syscalls),
+        // then cleanly block on done_cv_ if any worker was preempted by the OS scheduler.
+        const int want = n_threads_ - 1;
+        if (done_workers_.load(std::memory_order_acquire) < want) {
+            if (main_spin_us_ > 0) {
+                const auto wt0 = std::chrono::steady_clock::now();
+                int iter = 0;
+                while (done_workers_.load(std::memory_order_acquire) < want) {
+                    hw::cpu_pause();
+                    if ((++iter & 63) == 0) {
+                        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - wt0)
+                                            .count();
+                        if (us >= main_spin_us_) break;
+                    }
+                }
+            }
+            if (done_workers_.load(std::memory_order_acquire) < want) {
+                std::unique_lock<std::mutex> lk(done_mu_);
+                main_sleeping_.store(true, std::memory_order_seq_cst);
+                done_cv_.wait(lk, [&] { return done_workers_.load(std::memory_order_seq_cst) >= want; });
+                main_sleeping_.store(false, std::memory_order_release);
+            }
+        }
         fn_ = nullptr;
     }
 
 private:
+    static constexpr int64_t kWorkerSpinWaitUs = 50;  // physical-core-only short spin (zero SMT contention, 0% idle CPU)
+    static constexpr int64_t kMainSpinWaitUs = 30;    // short barrier spin before done_cv_
     int n_threads_ = 1;
+    bool pin_workers_ = false;
+    int64_t worker_spin_us_ = 0;
+    int64_t main_spin_us_ = 0;
+    std::vector<std::vector<int>> worker_cpu_sets_;
+    std::vector<uint8_t> worker_is_ecore_;
     std::vector<std::thread> workers_;
-    std::mutex mu_;
+    std::mutex mu_, done_mu_;
     std::condition_variable cv_, done_cv_;
     const Fn* fn_ = nullptr;
     int n_tasks_ = 0;
-    int active_ = 0;
-    uint64_t generation_ = 0;
-    bool quit_ = false;
-    std::atomic<int> next_{0};
+    alignas(64) std::atomic<uint64_t> gen_{0};
+    alignas(64) std::atomic<int> done_workers_{0};
+    alignas(64) std::atomic<int> next_{0};
+    std::atomic<int> sleeping_workers_{0};
+    std::atomic<bool> main_sleeping_{false};
+    std::atomic<bool> quit_{false};
 
     void drain(const Fn& fn, int n_tasks, int tid) {
+        const bool is_e = (tid >= 0 && (size_t)tid < worker_is_ecore_.size()) ? (worker_is_ecore_[(size_t)tid] != 0) : false;
+        const int64_t nt64 = static_cast<int64_t>(n_threads_);
         for (;;) {
-            int t = next_.fetch_add(1, std::memory_order_relaxed);
-            if (t >= n_tasks) break;
-            fn(t, tid);
+            // Guided weighted stealing: P-cores take small chunks (up to 4) when plenty of work remains,
+            // tapering to 1 near the tail; E-cores always take 1 task so they never stall P-cores.
+            int chunk = 1;
+            if (!is_e && static_cast<int64_t>(n_tasks) >= nt64 * 4) {
+                const int cur = next_.load(std::memory_order_relaxed);
+                const int64_t rem = static_cast<int64_t>(n_tasks) - static_cast<int64_t>(cur);
+                if (rem <= 0) break;
+                chunk = static_cast<int>(std::clamp<int64_t>(rem / (nt64 * 2), 1, 4));
+            }
+            const int t0 = next_.fetch_add(chunk, std::memory_order_relaxed);
+            if (t0 >= n_tasks) break;
+            const int t1 = static_cast<int>(std::min<int64_t>(n_tasks, static_cast<int64_t>(t0) + chunk));
+            for (int t = t0; t < t1; ++t) fn(t, tid);
         }
     }
 
     void worker(int tid) {
+        if (pin_workers_ && (size_t)tid < worker_cpu_sets_.size() && !worker_cpu_sets_[(size_t)tid].empty()) {
+            hw::pin_current_thread_set(worker_cpu_sets_[(size_t)tid]);
+        }
+        const int want = n_threads_ - 1;
         uint64_t seen = 0;
         for (;;) {
-            const Fn* fn = nullptr;
-            int n = 0;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return quit_ || generation_ != seen; });
-                if (quit_) return;
-                seen = generation_;
-                if (!fn_) continue;
-                fn = fn_;
-                n = n_tasks_;
-                ++active_;
+            // 1) Short user-space spin-wait (only when n_threads <= physical P-cores, zero SMT contention).
+            uint64_t cur = gen_.load(std::memory_order_acquire);
+            if (worker_spin_us_ > 0 && cur == seen && !quit_.load(std::memory_order_acquire)) {
+                const auto spin_t0 = std::chrono::steady_clock::now();
+                int iter = 0;
+                for (;;) {
+                    cur = gen_.load(std::memory_order_acquire);
+                    if (cur != seen || quit_.load(std::memory_order_acquire)) break;
+                    hw::cpu_pause();
+                    if ((++iter & 63) == 0) {
+                        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - spin_t0)
+                                            .count();
+                        if (us >= worker_spin_us_) break;
+                    }
+                }
             }
-            drain(*fn, n, tid);
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (--active_ == 0) done_cv_.notify_all();
+            // 2) If still idle after kWorkerSpinWaitUs, drop cleanly into futex sleep (0% CPU between requests).
+            if (cur == seen && !quit_.load(std::memory_order_acquire)) {
+                std::unique_lock<std::mutex> lk(mu_);
+                sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
+                cv_.wait(lk, [&] {
+                    return quit_.load(std::memory_order_seq_cst) || gen_.load(std::memory_order_seq_cst) != seen;
+                });
+                sleeping_workers_.fetch_sub(1, std::memory_order_release);
+                cur = gen_.load(std::memory_order_acquire);
+            }
+            if (quit_.load(std::memory_order_acquire)) return;
+            seen = cur;
+            const Fn* fn = fn_;
+            const int n = n_tasks_;
+            if (fn) drain(*fn, n, tid);
+            if (done_workers_.fetch_add(1, std::memory_order_seq_cst) + 1 == want) {
+                if (main_sleeping_.load(std::memory_order_seq_cst)) {
+                    std::lock_guard<std::mutex> lk(done_mu_);
+                    done_cv_.notify_one();
+                }
             }
         }
     }
 
     void stop() {
+        quit_.store(true, std::memory_order_seq_cst);
         {
             std::lock_guard<std::mutex> lk(mu_);
-            quit_ = true;
+            cv_.notify_all();
         }
-        cv_.notify_all();
         for (auto& w : workers_) w.join();
         workers_.clear();
+        sleeping_workers_.store(0, std::memory_order_relaxed);
+        main_sleeping_.store(false, std::memory_order_relaxed);
     }
 };
 
@@ -467,7 +591,8 @@ public:
 
     // Engine options (set before load())
     KvCacheType kv_type = KvCacheType::F16;
-    int n_threads = 0;            // 0 = hardware_concurrency
+    int n_threads = 0;            // 0 = topology-aware auto (P-cores on hybrid, NUMA-interleaved)
+    bool cpu_pin = true;          // pin CPU pool workers to P-cores / NUMA-interleaved compute CPUs
     int kv_page_tokens = 256;     // KV page granularity (tokens)
     int attn_split_min_len = 512; // split-K attention only for spans longer than this
     bool q8_activations = true;   // INT8 activation GEMM for integer-quantized weights (false: fp32 vec_dot)
@@ -583,6 +708,7 @@ public:
             auto dm = std::make_unique<GenericTransformerModel>();
             dm->kv_type = kv_type;
             dm->n_threads = n_threads;
+            dm->cpu_pin = cpu_pin;
             dm->q8_activations = q8_activations;
             dm->quiet = true;
             // Partition remaining KV envelope strictly between draft (<= 25%) and target (>= 75%).
@@ -648,7 +774,7 @@ public:
                     num_kv_blocks, (double)num_kv_blocks * (double)block_bytes() / 1e9, max_slots, max_seq_len);
         }
 
-        pool_.resize(n_threads);
+        pool_.resize(n_threads, cpu_pin);
         slot_history_.assign((size_t)max_slots, {});
         draft_pos_.assign((size_t)max_slots, 0);
 
@@ -667,6 +793,8 @@ public:
         }
         load_time_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
         if (!quiet) {
+            fprintf(stderr, "[generic] cpu topology: %s | pool=%d threads (pin=%s)\n",
+                    hw::host_cpu_topology().summary().c_str(), pool_.size(), pool_.pinned() ? "on" : "off");
             fprintf(stderr,
                     "[generic] %s (%s, arch=%s): D=%d L=%d heads=%d/%d hd=%d ffn=%d vocab=%d rope=%s theta=%.0f%s%s%s%s%s%s\n",
                     cfg.name.c_str(), model_family_name(cfg.family), cfg.arch.c_str(), cfg.hidden_size, cfg.num_layers,
