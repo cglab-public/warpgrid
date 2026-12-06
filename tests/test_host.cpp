@@ -8564,6 +8564,42 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
             vk_srv.forward_logits(&long_toks[64], 2, 64, lv, 0);
             EXPECT_EQ(vk_srv.vulkan_resident_submits(), sb_hit + 1);
             check_parity(lc, lv, "ext-cache-hit-rehydrate");
+
+            // 5) Compressed Vulkan resident KV (Q8 3.56x & Q4 5.33x): prefill + decode + ext-mirror/rehydrate
+            for (ink::KvCacheType kvt : {ink::KvCacheType::Q8, ink::KvCacheType::Q4}) {
+                ink::GenericTransformerModel vk_q;
+                vk_q.quiet = true;
+                vk_q.n_threads = 2;
+                vk_q.use_vulkan = true;
+                vk_q.vulkan_device = "auto";
+                vk_q.kv_type = kvt;
+                vk_q.load(path, 128, 64, 2);
+                EXPECT_EQ(vk_q.vulkan_resident_layers(), vk_q.cfg.num_layers);
+                EXPECT_TRUE(vk_q.vulkan_resident_has_head());
+                const char* want_fmt = (kvt == ink::KvCacheType::Q8) ? "Q8" : "Q4";
+                EXPECT_TRUE(std::strcmp(vk_q.vulkan_resident_kv_fmt_name(), want_fmt) == 0);
+                vk_q.set_slot_block_table(0, bt, 2);
+                std::vector<float> lq;
+                vk_q.forward_logits(long_toks.data(), 64, 0, lq, 0);
+                EXPECT_EQ(vk_q.vulkan_resident_submits(), (uint64_t)1);
+                for (int step = 0; step < 4; ++step) {
+                    const uint64_t sb = vk_q.vulkan_resident_submits();
+                    const int p = 64 + step;
+                    vk_q.forward_logits(&long_toks[(size_t)p], 1, p, lq, 0);
+                    EXPECT_EQ(vk_q.vulkan_resident_submits(), sb + 1);
+                }
+                // Re-hydrate block 0 from CPU pool into compressed GPU KV (tests upload_kv_range + download_kv_range)
+                vk_q.set_slot_block_table(0, bt_hit, 2);
+                const uint64_t sb_qhit = vk_q.vulkan_resident_submits();
+                vk_q.forward_logits(&long_toks[64], 2, 64, lq, 0);
+                EXPECT_EQ(vk_q.vulkan_resident_submits(), sb_qhit + 1);
+                const double cos_q = e7::cosine(lq.data(), lc.data(), R.nV);
+                const double cos_floor = (kvt == ink::KvCacheType::Q8) ? 0.999 : 0.99;
+                if (!(cos_q >= cos_floor)) {
+                    fprintf(stderr, "  [vk-resident-%s] mismatch: cos=%.6f < %.4f\n", want_fmt, cos_q, cos_floor);
+                    EXPECT_TRUE(false);
+                }
+            }
         }
 
         printf("  [vk-resident] %s (backend=%s, resident=%d/%d+head): prefill+4 decode+reset+server-ext PASS, 1 submit/token\n",

@@ -96,7 +96,7 @@ void host_tests() {
     }
     // SPIR-V table sanity + structural validation of every module
     const auto& shaders = spirv::shaders();
-    bool ok = static_cast<uint32_t>(Kernel::count) == 24 && shaders.size() == 24;
+    bool ok = static_cast<uint32_t>(Kernel::count) == 28 && shaders.size() == 28;
     std::string why;
     for (const auto& s : shaders) {
         ok = ok && s.code.size() > 5 && s.code[0] == 0x07230203u && s.code[1] == 0x00010000u && s.code[4] == 0 &&
@@ -105,7 +105,7 @@ void host_tests() {
         const std::string v = spirv::validate(s.code);
         if (!v.empty()) why += std::string(" ") + s.name + ": " + v;
     }
-    report(ok && why.empty(), "24 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
+    report(ok && why.empty(), "28 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
     // 6 of the 7 Loop-3A kernels are bit-identical to the SPIR-V that shipped before the C++ builder
     // (FNV-1a 64 of the words of the former generated header). gemv_f32 (was 999 words,
     // 0xad743f6d5a3229e6) changed on purpose in M2B: it gained the batched token dimension (WorkgroupId.z).
@@ -963,6 +963,91 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
                     parity(win == 0 ? "kv_write + attn_causal_f32 (full causal T=4)"
                                     : "kv_write + attn_causal_f32 (sliding window=6 T=4)",
                            bO.download_vec<float>(want.size()), want);
+                }
+            }
+            // Compressed Vulkan KV cache parity: Q8 (3.56x) and asymmetric Q4 (5.33x) across D=64 & D=256,
+            // multi-tile seq (S0=135 > 128), sliding window, zero/constant blocks, exact dequant golden + cosine vs FP32.
+            for (VkKvFmt kfmt : {VkKvFmt::Q8, VkKvFmt::Q4}) {
+                for (auto [Dc, S0c, win] : {std::tuple<uint32_t, uint32_t, uint32_t>{64u, 135u, 0u},
+                                            std::tuple<uint32_t, uint32_t, uint32_t>{256u, 12u, 0u},
+                                            std::tuple<uint32_t, uint32_t, uint32_t>{128u, 20u, 6u}}) {
+                    const uint32_t Tc = 4, Hqc = 4, Hkvc = 2;
+                    const uint32_t kvdc = Hkvc * Dc, qdc = Hqc * Dc;
+                    auto Kfull = rand_vec(rrng, size_t(S0c + Tc) * kvdc, -1.5f, 1.5f);
+                    auto Vfull = rand_vec(rrng, size_t(S0c + Tc) * kvdc, -1.5f, 1.5f);
+                    auto Qc = rand_vec(rrng, size_t(Tc) * qdc, -1.0f, 1.0f);
+                    // Inject all-zero and constant non-zero blocks in BOTH pre-filled CPU KV (pos 0)
+                    // AND GPU-written KV (pos S0c) so both host and GPU kv_write amax==0 / span==0 paths are exercised.
+                    for (uint32_t i = 0; i < 32; ++i) {
+                        Kfull[i] = 0.0f;
+                        Vfull[i] = 0.75f;
+                        Kfull[size_t(S0c) * kvdc + i] = 0.0f;
+                        Vfull[size_t(S0c) * kvdc + i] = -0.625f;
+                    }
+                    const uint64_t tok_b = kv_token_bytes(kfmt, kvdc);
+                    std::vector<uint32_t> Kq_init((size_t(S0c + Tc) * tok_b) / 4, 0);
+                    std::vector<uint32_t> Vq_init((size_t(S0c + Tc) * tok_b) / 4, 0);
+                    if (kfmt == VkKvFmt::Q8) {
+                        quantize_kv_q8(Kfull.data(), size_t(S0c) * kvdc, Kq_init.data());
+                        quantize_kv_q8(Vfull.data(), size_t(S0c) * kvdc, Vq_init.data());
+                    } else {
+                        quantize_kv_q4(Kfull.data(), size_t(S0c) * kvdc, Kq_init.data());
+                        quantize_kv_q4(Vfull.data(), size_t(S0c) * kvdc, Vq_init.data());
+                    }
+                    std::vector<float> Knew(Kfull.begin() + size_t(S0c) * kvdc, Kfull.end());
+                    std::vector<float> Vnew(Vfull.begin() + size_t(S0c) * kvdc, Vfull.end());
+                    VkBuf bK(ctx, Kq_init.size() * 4), bV(ctx, Vq_init.size() * 4);
+                    VkBuf bKn(ctx, Knew.size() * 4), bVn(ctx, Vnew.size() * 4);
+                    VkBuf bQ(ctx, Qc.size() * 4), bO(ctx, Qc.size() * 4);
+                    bK.upload(Kq_init); bV.upload(Vq_init); bKn.upload(Knew); bVn.upload(Vnew); bQ.upload(Qc);
+                    const float scale = 1.0f / std::sqrt(float(Dc));
+                    VkBatch b(ctx, 8);
+                    b.begin();
+                    k.kv_write(b, bKn, bVn, bK, bV, S0c, kvdc, Tc, kfmt);
+                    b.barrier();
+                    k.attn_causal(b, bQ, bK, bV, bO, S0c, Hqc, Hkvc, Dc, win, scale, Tc, kfmt);
+                    b.end();
+                    b.submit_wait();
+                    // Verify GPU kv_write + attn_causal matches CPU dequant golden exactly (<= 1e-4)
+                    std::vector<uint32_t> Kq_all((size_t(S0c + Tc) * tok_b) / 4);
+                    std::vector<uint32_t> Vq_all((size_t(S0c + Tc) * tok_b) / 4);
+                    std::vector<float> Kdq(Kfull.size()), Vdq(Vfull.size());
+                    if (kfmt == VkKvFmt::Q8) {
+                        quantize_kv_q8(Kfull.data(), Kfull.size(), Kq_all.data());
+                        quantize_kv_q8(Vfull.data(), Vfull.size(), Vq_all.data());
+                        dequantize_kv_q8(Kq_all.data(), Kfull.size(), Kdq.data());
+                        dequantize_kv_q8(Vq_all.data(), Vfull.size(), Vdq.data());
+                    } else {
+                        quantize_kv_q4(Kfull.data(), Kfull.size(), Kq_all.data());
+                        quantize_kv_q4(Vfull.data(), Vfull.size(), Vq_all.data());
+                        dequantize_kv_q4(Kq_all.data(), Kfull.size(), Kdq.data());
+                        dequantize_kv_q4(Vq_all.data(), Vfull.size(), Vdq.data());
+                    }
+                    std::vector<float> want_q(size_t(Tc) * qdc), want_f32(size_t(Tc) * qdc);
+                    for (uint32_t t = 0; t < Tc; ++t) {
+                        const uint32_t end_p = S0c + t + 1;
+                        const uint32_t lo = (win > 0 && end_p > win) ? (end_p - win) : 0;
+                        ref::attn_decode(Qc.data() + size_t(t) * qdc, Kdq.data() + size_t(lo) * kvdc,
+                                         Vdq.data() + size_t(lo) * kvdc, want_q.data() + size_t(t) * qdc,
+                                         end_p - lo, Hqc, Hkvc, Dc, scale);
+                        ref::attn_decode(Qc.data() + size_t(t) * qdc, Kfull.data() + size_t(lo) * kvdc,
+                                         Vfull.data() + size_t(lo) * kvdc, want_f32.data() + size_t(t) * qdc,
+                                         end_p - lo, Hqc, Hkvc, Dc, scale);
+                    }
+                    const auto got = bO.download_vec<float>(want_q.size());
+                    double dot_p = 0, na = 0, nb = 0;
+                    for (size_t i = 0; i < got.size(); ++i) {
+                        dot_p += double(got[i]) * want_f32[i];
+                        na += double(got[i]) * got[i];
+                        nb += double(want_f32[i]) * want_f32[i];
+                    }
+                    const double cos_sim = dot_p / std::sqrt(std::max(1e-30, na * nb));
+                    const double cos_floor = (kfmt == VkKvFmt::Q8) ? 0.9999 : 0.995;
+                    char nm[160];
+                    std::snprintf(nm, sizeof(nm), "kv_write + attn_causal_%s D=%u S0=%u win=%u (cos=%.5f >= %.4f)",
+                                  kv_fmt_name(kfmt), Dc, S0c, win, cos_sim, cos_floor);
+                    parity(nm, got, want_q, kfmt == VkKvFmt::Q8 ? 2e-4 : 1e-3);
+                    report(cos_sim >= cos_floor, std::string(nm) + " cosine quality");
                 }
             }
         }

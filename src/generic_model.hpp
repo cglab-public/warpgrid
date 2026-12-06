@@ -941,6 +941,13 @@ public:
         return 0;
 #endif
     }
+    const char* vulkan_resident_kv_fmt_name() const {
+#ifdef WARPGRID_VULKAN
+        return (vk_ && vk_->resident_layers() > 0) ? warpgrid::vulkan::kv_fmt_name(vk_->resident_kv_fmt()) : "none";
+#else
+        return "none";
+#endif
+    }
     bool has_vision() const { return false; }
     bool ssd_cache_enabled() const { return ssd_store_.enabled(); }
     uint64_t ssd_model_fingerprint() const { return ssd_store_.model_fingerprint(); }
@@ -1971,16 +1978,72 @@ private:
         const uint64_t kvd = (uint64_t)cfg.num_kv_heads * (uint64_t)cfg.head_dim;
         int gpu_kv_seq = 0;
         uint64_t kv_per_layer = 0;
+        warpgrid::vulkan::VkKvFmt gpu_kv_fmt = warpgrid::vulkan::VkKvFmt::F32;
         if (!cfg.is_mla && cfg.expert_count == 0 && !layers.empty() && kvd > 0 && req_max_seq > 0 &&
             cfg.head_dim % 4 == 0 && cfg.head_dim <= (int)warpgrid::vulkan::spirv::kAttnMaxHeadDim) {
-            // Keep resident FP32 KV within <= 25% of Vulkan budget (and maxStorageBufferRange).
-            // Require full req_max_seq coverage so slot 0 never falls back mid-sequence to empty CPU KV.
-            const uint64_t kv_cap = std::min<uint64_t>(vk->budget_bytes() / 4,
-                                                       vk->device_info().max_storage_buffer_range * (uint64_t)layers.size());
-            const uint64_t max_seq_fit = kv_cap / std::max<uint64_t>(1, (uint64_t)layers.size() * 2ull * kvd * 4ull);
-            if (max_seq_fit >= (uint64_t)req_max_seq) {
-                gpu_kv_seq = req_max_seq;
-                kv_per_layer = (uint64_t)gpu_kv_seq * 2ull * kvd * 4ull;
+            // Keep resident KV within <= 25% (F32), <= 33% (Q8), or <= 40% (Q4) of Vulkan budget and
+            // maxStorageBufferRange. Honor --kv-int4 (Q4, 5.33x vs FP32) and --kv-q8 (Q8, 3.56x vs FP32),
+            // and automatically compress FP32 -> Q8 -> Q4 when long context would otherwise fall back to 0/32!
+            const bool can_quant = (cfg.head_dim % (int)warpgrid::vulkan::spirv::kKvQuantBlockElems) == 0;
+            std::vector<warpgrid::vulkan::VkKvFmt> candidates;
+            if (can_quant && kv_type == KvCacheType::Q4) {
+                candidates = {warpgrid::vulkan::VkKvFmt::Q4};
+            } else if (can_quant && kv_type == KvCacheType::Q8) {
+                candidates = {warpgrid::vulkan::VkKvFmt::Q8, warpgrid::vulkan::VkKvFmt::Q4};
+            } else if (can_quant) {
+                candidates = {warpgrid::vulkan::VkKvFmt::F32, warpgrid::vulkan::VkKvFmt::Q8,
+                              warpgrid::vulkan::VkKvFmt::Q4};
+            } else {
+                candidates = {warpgrid::vulkan::VkKvFmt::F32};
+            }
+            // Measure how many dense layers (+ LM head) fit purely as weights so KV residency prefers keeping
+            // all max_w_layers (+ head) resident first, and never cannibalizes > 4 GPU layers into CPU fallback.
+            std::vector<uint64_t> prefix_w(layers.size() + 1, 0);
+            size_t max_w_layers = 0;
+            for (size_t l = 0; l < layers.size(); ++l) {
+                const GenericLayer& L = layers[l];
+                const uint64_t lw = (L.wq.data ? (uint64_t)L.wq.N * L.wq.row_bytes : 0) +
+                                    (L.wk.data ? (uint64_t)L.wk.N * L.wk.row_bytes : 0) +
+                                    (L.wv.data ? (uint64_t)L.wv.N * L.wv.row_bytes : 0) +
+                                    (L.wo.data ? (uint64_t)L.wo.N * L.wo.row_bytes : 0) +
+                                    (L.w_gate.data ? (uint64_t)L.w_gate.N * L.w_gate.row_bytes : 0) +
+                                    (L.w_up.data ? (uint64_t)L.w_up.N * L.w_up.row_bytes : 0) +
+                                    (L.w_down.data ? (uint64_t)L.w_down.N * L.w_down.row_bytes : 0);
+                prefix_w[l + 1] = prefix_w[l] + lw;
+                if (prefix_w[l + 1] <= vk->remaining_bytes()) max_w_layers = l + 1;
+            }
+            const uint64_t head_w_est = output.data ? (uint64_t)output.N * output.row_bytes : 0;
+            const size_t min_keep = (max_w_layers > 4) ? (max_w_layers - 4) : max_w_layers;
+            auto try_pick = [&](size_t keep_layers, uint64_t extra_w) -> bool {
+                if (keep_layers == 0) return false;
+                const uint64_t need_w = prefix_w[keep_layers] + extra_w;
+                if (vk->remaining_bytes() <= need_w + (4ull << 20)) return false;
+                const uint64_t headroom = vk->remaining_bytes() - need_w - (4ull << 20);
+                for (auto cand : candidates) {
+                    const uint64_t one_tok_one_buf = warpgrid::vulkan::kv_token_bytes(cand, kvd);
+                    const uint64_t kv_cap_budget = std::min<uint64_t>(
+                        headroom,
+                        (cand == warpgrid::vulkan::VkKvFmt::Q4)
+                            ? ((vk->budget_bytes() * 2ull) / 5ull)
+                            : (cand == warpgrid::vulkan::VkKvFmt::Q8)
+                                  ? (vk->budget_bytes() / 3ull)
+                                  : (vk->budget_bytes() / 4ull));
+                    const uint64_t kv_one_bytes = (uint64_t)req_max_seq * one_tok_one_buf;
+                    const uint64_t total_kv_bytes = (uint64_t)keep_layers * 2ull * kv_one_bytes;
+                    if (kv_one_bytes <= vk->device_info().max_storage_buffer_range && total_kv_bytes <= kv_cap_budget) {
+                        gpu_kv_fmt = cand;
+                        gpu_kv_seq = req_max_seq;
+                        kv_per_layer = 2ull * kv_one_bytes;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            // Pass 1: preserve ALL max_w_layers + LM head (zero CPU fallback); Pass 2: all max_w_layers; Pass 3: <=4 layer trade.
+            if (!try_pick(max_w_layers, (max_w_layers == layers.size()) ? head_w_est : 0ull)) {
+                if (!try_pick(max_w_layers, 0ull)) {
+                    try_pick(min_keep, 0ull);
+                }
             }
         }
         uint64_t kv_reserved = 0;
@@ -2050,13 +2113,15 @@ private:
             rc.rms_eps = cfg.rms_eps;
             rc.vocab_size = cfg.vocab_size;
             rc.max_kv_seq = gpu_kv_seq;
+            rc.kv_fmt = gpu_kv_fmt;
             n_res = vk->setup_resident(rc, rdescs, rope.inv_freq, out_norm_id, vk_out_);
         }
         vk_ = std::move(vk);
         if (!quiet) {
-            fprintf(stderr, "[generic-vulkan] device=%s offloaded=%d/%d matrices, resident=%d/%d layers%s (%.2f GB)\n",
+            fprintf(stderr, "[generic-vulkan] device=%s offloaded=%d/%d matrices, resident=%d/%d layers%s (kv=%s %dctx, %.2f GB)\n",
                     vk_->device_name().c_str(), vulkan_offloaded_matrices(), (int)layers.size() * 7 + 1,
                     n_res, (int)layers.size(), vk_->resident_has_head() ? "+head" : "",
+                    warpgrid::vulkan::kv_fmt_name(vk_->resident_kv_fmt()), vk_->resident_max_seq(),
                     (double)vk_->resident_bytes() / 1e9);
         }
 #else

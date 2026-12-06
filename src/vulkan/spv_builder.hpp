@@ -51,6 +51,9 @@ inline constexpr uint32_t kPrefillRowsPerGroup = 64;  // 2D tiled prefill GEMM: 
 inline constexpr uint32_t kPrefillTileT = 64;         // 2D tiled prefill GEMM: tokens per workgroup (BN)
 inline constexpr uint32_t kPrefillTileK = 16;         // 2D tiled prefill GEMM: K-slice per step (BK, divides 32 and 256)
 inline constexpr uint32_t kPrefillMinT = 16;          // Dispatch 2D tiled GEMM when T >= 16 (measured crossover on Intel ANV & RTX 4050)
+inline constexpr uint32_t kKvQuantBlockElems = 32;    // Compressed Vulkan resident KV cache block size (must divide head_dim)
+inline constexpr uint32_t kKvQ8BlockWords = 9;        // KV Q8 block (36 B / 32 elems = 3.56x vs FP32): f32 d + 8 u32 biased u8
+inline constexpr uint32_t kKvQ4BlockWords = 6;        // KV Q4 block (24 B / 32 elems = 5.33x vs FP32): f32 mn + f32 d + 4 u32 nibbles
 inline constexpr uint32_t kGgufQ4_0BlockBytes = 18;   // ggml block_q4_0: fp16 d, qs[16]
 inline constexpr uint32_t kGgufQ4_1BlockBytes = 20;   // ggml block_q4_1: fp16 d, fp16 m, qs[16]
 inline constexpr uint32_t kGgufQ8_0BlockBytes = 34;   // ggml block_q8_0: fp16 d, int8 qs[32]
@@ -72,7 +75,8 @@ enum : uint32_t {
     TypeVector = 23, TypeArray = 28, TypeRuntimeArray = 29, TypeStruct = 30, TypePointer = 32,
     TypeFunction = 33, ConstantTrue = 41, ConstantFalse = 42, Constant = 43, ConstantComposite = 44,
     Function = 54, FunctionEnd = 56, Variable = 59, Load = 61, Store = 62, AccessChain = 65, Decorate = 71,
-    MemberDecorate = 72, CompositeConstruct = 80, CompositeExtract = 81, ConvertUToF = 112, Bitcast = 124,
+    MemberDecorate = 72, CompositeConstruct = 80, CompositeExtract = 81, ConvertFToU = 109, ConvertUToF = 112,
+    Bitcast = 124,
     FNegate = 127, IAdd = 128, FAdd = 129, ISub = 130, FSub = 131, IMul = 132, FMul = 133, UDiv = 134,
     FDiv = 136, UMod = 137, VectorTimesScalar = 142, Dot = 148, LogicalOr = 166, LogicalAnd = 167,
     LogicalNot = 168, Select = 169, IEqual = 170, INotEqual = 171, UGreaterThan = 172,
@@ -97,7 +101,7 @@ enum : uint32_t { NumWorkgroups = 24, WorkgroupId = 26, LocalInvocationId = 27, 
 }
 namespace glsl {  // GLSL.std.450 extended instruction numbers
 enum : uint32_t {
-    Floor = 8, Sin = 13, Cos = 14, Exp = 27, InverseSqrt = 32, FMin = 37, UMin = 38, FMax = 40, UMax = 41,
+    FAbs = 4, Floor = 8, Sin = 13, Cos = 14, Exp = 27, InverseSqrt = 32, FMin = 37, UMin = 38, FMax = 40, UMax = 41,
     Fma = 50, UnpackHalf2x16 = 62,
 };
 }
@@ -441,7 +445,9 @@ public:
         return select(cond, a, bv);
     }
     Val to_f32(Val u) { return op(op::ConvertUToF, u.t == Ty::U32 ? Ty::F32 : Ty::V4F, {u}); }
+    Val to_u32(Val f) { return op(op::ConvertFToU, f.t == Ty::F32 ? Ty::U32 : Ty::V4U, {f}); }
     Val bitcast_f32(Val u) { return op(op::Bitcast, Ty::F32, {u}); }
+    Val bitcast_u32(Val f) { return op(op::Bitcast, Ty::U32, {f}); }
     Val dot(Val a, Val b) { return op(op::Dot, Ty::F32, {a, b}); }
     Val vec(Ty t, std::initializer_list<Val> comps) { return op(op::CompositeConstruct, t, comps); }
     Val udiv(Val a, Val b) { return op(op::UDiv, a.t, {a, b}); }
@@ -2202,6 +2208,349 @@ inline std::vector<uint32_t> k_attn_causal_f32(uint32_t* nb = nullptr, uint32_t*
     return m.finish();
 }
 
+// Quantize & scatter K[T, kv_dim] and V[T, kv_dim] (kv_dim % 32 == 0) into compressed Q8 GPU KV cache
+// at positions [start_pos, start_pos + T). Each 32-element block = 9 u32 words (36 B, 3.56x vs FP32):
+//   word 0    = bitcast<u32>(d),  d = amax / 127.0f
+//   words 1..8 = 32 packed biased uint8 values u = clamp(floor(x/d + 128.5), 1, 255), x_hat = (u - 128) * d.
+inline std::vector<uint32_t> k_kv_write_q8(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("kv_write_q8");
+    const Buffer k_in = m.buffer(0, Ty::V4F, "k_in", true);
+    const Buffer v_in = m.buffer(1, Ty::V4F, "v_in", true);
+    const Buffer k_dst = m.buffer(2, Ty::U32, "k_dst");
+    const Buffer v_dst = m.buffer(3, Ty::U32, "v_dst");
+    const auto pc = m.push_constants({{"start_pos", Ty::U32}, {"kv_dim", Ty::U32}, {"T", Ty::U32}});
+    const Val idx = linear_invocation(m);
+    const Val bpt = pc[1] >> 5u;
+    const Val total = pc[2] * bpt;
+    m.if_(idx < total, [&] {
+        const Val t = m.udiv(idx, bpt);
+        const Val b = idx % bpt;
+        const Val in_v4 = idx << 3u;
+        const Val dst_w = (((pc[0] + t) * bpt) + b) * kKvQ8BlockWords;
+        const Val c128_5 = f4c(m, 128.5), c1 = f4c(m, 1.0), c255 = f4c(m, 255.0);
+        const Val eps = m.cf(1e-30);
+        auto quant_store = [&](const Buffer& src, const Buffer& dst) {
+            Val v[8];
+            for (uint32_t j = 0; j < 8; ++j) v[j] = m.load(src[in_v4 + j]);
+            Val a4 = m.ext(glsl::FAbs, Ty::V4F, {v[0]});
+            for (uint32_t j = 1; j < 8; ++j) a4 = m.ext(glsl::FMax, Ty::V4F, {a4, m.ext(glsl::FAbs, Ty::V4F, {v[j]})});
+            const Val m01 = m.ext(glsl::FMax, Ty::F32, {a4[0], a4[1]});
+            const Val m23 = m.ext(glsl::FMax, Ty::F32, {a4[2], a4[3]});
+            const Val amax = m.ext(glsl::FMax, Ty::F32, {m01, m23});
+            const Val d = amax * (1.0 / 127.0);
+            const Val safe_amax = m.ext(glsl::FMax, Ty::F32, {amax, eps});
+            const Val inv_d = m.select(amax > 0.0, 127.0 / safe_amax, 0.0);
+            m.store(dst[dst_w], m.bitcast_u32(d));
+            for (uint32_t j = 0; j < 8; ++j) {
+                const Val qf = m.ext(glsl::Floor, Ty::V4F, {(v[j] * inv_d) + c128_5});
+                const Val qc = m.ext(glsl::FMin, Ty::V4F, {m.ext(glsl::FMax, Ty::V4F, {qf, c1}), c255});
+                const Val qu = m.to_u32(qc);
+                const Val pk = ((qu[0] | (qu[1] << 8u)) | (qu[2] << 16u)) | (qu[3] << 24u);
+                m.store(dst[dst_w + (1u + j)], pk);
+            }
+        };
+        quant_store(k_in, k_dst);
+        quant_store(v_in, v_dst);
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+// Quantize & scatter K[T, kv_dim] and V[T, kv_dim] (kv_dim % 32 == 0) into compressed asymmetric Q4 GPU KV cache
+// at positions [start_pos, start_pos + T). Each 32-element block = 6 u32 words (24 B, 5.33x vs FP32):
+//   word 0     = bitcast<u32>(mn)
+//   word 1     = bitcast<u32>(d),  d = (mx - mn) / 15.0f
+//   words 2..5 = 32 sequential 4-bit nibbles (8 nibbles/word), x_hat = mn + q * d.
+inline std::vector<uint32_t> k_kv_write_q4(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("kv_write_q4");
+    const Buffer k_in = m.buffer(0, Ty::V4F, "k_in", true);
+    const Buffer v_in = m.buffer(1, Ty::V4F, "v_in", true);
+    const Buffer k_dst = m.buffer(2, Ty::U32, "k_dst");
+    const Buffer v_dst = m.buffer(3, Ty::U32, "v_dst");
+    const auto pc = m.push_constants({{"start_pos", Ty::U32}, {"kv_dim", Ty::U32}, {"T", Ty::U32}});
+    const Val idx = linear_invocation(m);
+    const Val bpt = pc[1] >> 5u;
+    const Val total = pc[2] * bpt;
+    m.if_(idx < total, [&] {
+        const Val t = m.udiv(idx, bpt);
+        const Val b = idx % bpt;
+        const Val in_v4 = idx << 3u;
+        const Val dst_w = (((pc[0] + t) * bpt) + b) * kKvQ4BlockWords;
+        const Val c0_5 = f4c(m, 0.5), c0 = f4c(m, 0.0), c15 = f4c(m, 15.0);
+        const Val eps = m.cf(1e-30);
+        auto quant_store = [&](const Buffer& src, const Buffer& dst) {
+            Val v[8];
+            for (uint32_t j = 0; j < 8; ++j) v[j] = m.load(src[in_v4 + j]);
+            Val mn4 = v[0], mx4 = v[0];
+            for (uint32_t j = 1; j < 8; ++j) {
+                mn4 = m.ext(glsl::FMin, Ty::V4F, {mn4, v[j]});
+                mx4 = m.ext(glsl::FMax, Ty::V4F, {mx4, v[j]});
+            }
+            const Val mn = m.ext(glsl::FMin, Ty::F32, {m.ext(glsl::FMin, Ty::F32, {mn4[0], mn4[1]}),
+                                                       m.ext(glsl::FMin, Ty::F32, {mn4[2], mn4[3]})});
+            const Val mx = m.ext(glsl::FMax, Ty::F32, {m.ext(glsl::FMax, Ty::F32, {mx4[0], mx4[1]}),
+                                                       m.ext(glsl::FMax, Ty::F32, {mx4[2], mx4[3]})});
+            const Val span = mx - mn;
+            const Val d = span * (1.0 / 15.0);
+            const Val safe_span = m.ext(glsl::FMax, Ty::F32, {span, eps});
+            const Val inv_d = m.select(span > 0.0, 15.0 / safe_span, 0.0);
+            m.store(dst[dst_w], m.bitcast_u32(mn));
+            m.store(dst[dst_w + 1u], m.bitcast_u32(d));
+            const Val v_mn = m.vec(Ty::V4F, {mn, mn, mn, mn});
+            auto pack4 = [&](Val vj) {
+                const Val qf = m.ext(glsl::Floor, Ty::V4F, {((vj - v_mn) * inv_d) + c0_5});
+                const Val qc = m.ext(glsl::FMin, Ty::V4F, {m.ext(glsl::FMax, Ty::V4F, {qf, c0}), c15});
+                const Val qu = m.to_u32(qc);
+                return ((qu[0] | (qu[1] << 4u)) | (qu[2] << 8u)) | (qu[3] << 12u);
+            };
+            for (uint32_t j = 0; j < 4; ++j) {
+                const Val lo16 = pack4(v[2 * j]);
+                const Val hi16 = pack4(v[2 * j + 1]);
+                m.store(dst[dst_w + (2u + j)], lo16 | (hi16 << 16u));
+            }
+        };
+        quant_store(k_in, k_dst);
+        quant_store(v_in, v_dst);
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+// Batched causal GQA flash-decoding attention reading compressed Q8 (9 u32 words / 32 elems) K/V buffers.
+// head_dim % 32 == 0, head_dim <= 256. Same push-constant layout & dispatch grid as attn_causal_f32.
+inline std::vector<uint32_t> k_attn_causal_q8(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("attn_causal_q8");
+    const Buffer Q = m.buffer(0, Ty::V4F, "Q", true);
+    const Buffer K = m.buffer(1, Ty::U32, "K", true);
+    const Buffer V = m.buffer(2, Ty::U32, "V", true);
+    const Buffer O = m.buffer(3, Ty::F32, "O");
+    const auto pc = m.push_constants({{"start_pos", Ty::U32}, {"n_heads", Ty::U32}, {"n_kv_heads", Ty::U32},
+                                      {"head_dim", Ty::U32}, {"window", Ty::U32}, {"scale", Ty::F32}});
+    const Shared qsh = m.shared(Ty::V4F, kAttnMaxHeadDim / 4, "q_sh");
+    const Shared psh = m.shared(Ty::F32, kLocalSize, "p_sh");
+    const Shared red = m.shared(Ty::F32, kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val h = wg[0], tok = wg[1];
+    const Val nh = pc[1], nkv = pc[2], D = pc[3], win = pc[4];
+    const Val d4 = D >> 2u;
+    const Val bph = D >> 5u;
+    const Val group = m.udiv(nh, nkv);
+    const Val kvh = m.udiv(h, group);
+    const Val q_row = (tok * nh) + h;
+    const Val q_base = q_row * d4;
+    m.for_range(lid, d4, kLocalSize, [&](Val i) {
+        m.store(qsh[i], m.load(Q[q_base + i]) * pc[5]);
+    });
+    m.barrier();
+    const Val end_pos = (pc[0] + tok) + 1u;
+    const Val use_win = (win > 0.0) & (end_pos > win);
+    const Val lo = m.select(use_win, end_pos - win, 0.0);
+    const Val span = end_pos - lo;
+    const Var m_run = m.var(Ty::F32, kNegBig);
+    const Var l_run = m.var(Ty::F32, 0.0);
+    const Var acc0 = m.var(Ty::F32, 0.0);
+    const Var acc1 = m.var(Ty::F32, 0.0);
+    const Val d0 = lid;
+    const Val d1 = lid + kLocalSize;
+    const Val b0 = d0 >> 5u, in_b0 = d0 & 31u;
+    const Val w_off0 = 1u + (in_b0 >> 2u), sh0 = (in_b0 & 3u) << 3u;
+    const Val b1 = d1 >> 5u, in_b1 = d1 & 31u;
+    const Val w_off1 = 1u + (in_b1 >> 2u), sh1 = (in_b1 & 3u) << 3u;
+    const Val sh_b = m.cvec(Ty::V4U, {0, 8, 16, 24});
+    const Val m255 = u4c(m, 255);
+    const Val c128 = f4c(m, 128.0);
+    m.for_range(0u, span, kLocalSize, [&](Val t0) {
+        const Val rel = t0 + lid;
+        const Val valid = rel < span;
+        const Var sc = m.var(Ty::F32, kNegBig);
+        m.if_(valid, [&] {
+            const Val s = lo + rel;
+            const Val kb_h = ((s * nkv) + kvh) * bph;
+            const Var dsum = m.var(Ty::F32, 0.0);
+            m.for_range(0u, bph, 1u, [&](Val b) {
+                const Val bw = (kb_h + b) * kKvQ8BlockWords;
+                const Val kd = m.bitcast_f32(m.load(K[bw]));
+                const Val qb = b << 3u;
+                Val bdot{};
+                for (uint32_t j = 0; j < 8; ++j) {
+                    const Val w = m.load(K[bw + (1u + j)]);
+                    const Val kv = m.to_f32((m.vec(Ty::V4U, {w, w, w, w}) >> sh_b) & m255) - c128;
+                    const Val dj = m.dot(kv, m.load(qsh[qb + j]));
+                    bdot = j == 0 ? dj : bdot + dj;
+                }
+                dsum.set(m.ext(glsl::Fma, Ty::F32, {kd, bdot, dsum.get()}));
+            });
+            sc.set(dsum.get());
+        });
+        const Val score = sc.get();
+        const Val tile_max = m.reduce(red, lid, score, false);
+        const Val m_old = m_run.get();
+        const Val m_new = m.ext(glsl::FMax, Ty::F32, {m_old, tile_max});
+        const Val e = m.ext(glsl::Exp, Ty::F32, {score - m_new});
+        const Val p = m.select(valid, e, 0.0);
+        m.store(psh[lid], p);
+        const Val tile_sum = m.reduce(red, lid, p, true);
+        const Val corr = m.ext(glsl::Exp, Ty::F32, {m_old - m_new});
+        l_run.set(m.ext(glsl::Fma, Ty::F32, {l_run.get(), corr, tile_sum}));
+        acc0.set(acc0.get() * corr);
+        acc1.set(acc1.get() * corr);
+        const Val cnt = m.ext(glsl::UMin, Ty::U32, {span - t0, m.cu(kLocalSize)});
+        m.for_range(0u, cnt, 1u, [&](Val jj) {
+            const Val pj = m.load(psh[jj]);
+            const Val tj = lo + (t0 + jj);
+            const Val vb_h = ((tj * nkv) + kvh) * bph;
+            m.if_(d0 < D, [&] {
+                const Val bw = (vb_h + b0) * kKvQ8BlockWords;
+                const Val vd = m.bitcast_f32(m.load(V[bw]));
+                const Val u = (m.load(V[bw + w_off0]) >> sh0) & 255u;
+                const Val v = (m.to_f32(u) - 128.0) * vd;
+                acc0.set(m.ext(glsl::Fma, Ty::F32, {pj, v, acc0.get()}));
+            });
+            m.if_(d1 < D, [&] {
+                const Val bw = (vb_h + b1) * kKvQ8BlockWords;
+                const Val vd = m.bitcast_f32(m.load(V[bw]));
+                const Val u = (m.load(V[bw + w_off1]) >> sh1) & 255u;
+                const Val v = (m.to_f32(u) - 128.0) * vd;
+                acc1.set(m.ext(glsl::Fma, Ty::F32, {pj, v, acc1.get()}));
+            });
+        });
+        m_run.set(m_new);
+        m.barrier();
+    });
+    const Val inv_l = 1.0 / l_run.get();
+    const Val o_base = q_row * D;
+    m.if_(d0 < D, [&] { m.store(O[o_base + d0], acc0.get() * inv_l); });
+    m.if_(d1 < D, [&] { m.store(O[o_base + d1], acc1.get() * inv_l); });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+// Batched causal GQA flash-decoding attention reading compressed asymmetric Q4 (6 u32 words / 32 elems) K/V buffers.
+// Precomputes per-32-block Q sums into qsum_sh[8] once per head/token for zero per-key offset overhead.
+inline std::vector<uint32_t> k_attn_causal_q4(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("attn_causal_q4");
+    const Buffer Q = m.buffer(0, Ty::V4F, "Q", true);
+    const Buffer K = m.buffer(1, Ty::U32, "K", true);
+    const Buffer V = m.buffer(2, Ty::U32, "V", true);
+    const Buffer O = m.buffer(3, Ty::F32, "O");
+    const auto pc = m.push_constants({{"start_pos", Ty::U32}, {"n_heads", Ty::U32}, {"n_kv_heads", Ty::U32},
+                                      {"head_dim", Ty::U32}, {"window", Ty::U32}, {"scale", Ty::F32}});
+    const Shared qsh = m.shared(Ty::V4F, kAttnMaxHeadDim / 4, "q_sh");
+    const Shared qsum_sh = m.shared(Ty::F32, kAttnMaxHeadDim / 32, "qsum_sh");
+    const Shared psh = m.shared(Ty::F32, kLocalSize, "p_sh");
+    const Shared red = m.shared(Ty::F32, kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val h = wg[0], tok = wg[1];
+    const Val nh = pc[1], nkv = pc[2], D = pc[3], win = pc[4];
+    const Val d4 = D >> 2u;
+    const Val bph = D >> 5u;
+    const Val group = m.udiv(nh, nkv);
+    const Val kvh = m.udiv(h, group);
+    const Val q_row = (tok * nh) + h;
+    const Val q_base = q_row * d4;
+    m.for_range(lid, d4, kLocalSize, [&](Val i) {
+        m.store(qsh[i], m.load(Q[q_base + i]) * pc[5]);
+    });
+    m.barrier();
+    m.if_(lid < bph, [&] {
+        const Val qb = lid << 3u;
+        Val s4 = m.load(qsh[qb]);
+        for (uint32_t j = 1; j < 8; ++j) s4 = s4 + m.load(qsh[qb + j]);
+        m.store(qsum_sh[lid], m.dot(s4, f4c(m, 1.0)));
+    });
+    m.barrier();
+    const Val end_pos = (pc[0] + tok) + 1u;
+    const Val use_win = (win > 0.0) & (end_pos > win);
+    const Val lo = m.select(use_win, end_pos - win, 0.0);
+    const Val span = end_pos - lo;
+    const Var m_run = m.var(Ty::F32, kNegBig);
+    const Var l_run = m.var(Ty::F32, 0.0);
+    const Var acc0 = m.var(Ty::F32, 0.0);
+    const Var acc1 = m.var(Ty::F32, 0.0);
+    const Val d0 = lid;
+    const Val d1 = lid + kLocalSize;
+    const Val b0 = d0 >> 5u, in_b0 = d0 & 31u;
+    const Val w_off0 = 2u + (in_b0 >> 3u), sh0 = (in_b0 & 7u) << 2u;
+    const Val b1 = d1 >> 5u, in_b1 = d1 & 31u;
+    const Val w_off1 = 2u + (in_b1 >> 3u), sh1 = (in_b1 & 7u) << 2u;
+    const Val sh_lo = m.cvec(Ty::V4U, {0, 4, 8, 12});
+    const Val sh_hi = m.cvec(Ty::V4U, {16, 20, 24, 28});
+    const Val m15 = u4c(m, 15);
+    m.for_range(0u, span, kLocalSize, [&](Val t0) {
+        const Val rel = t0 + lid;
+        const Val valid = rel < span;
+        const Var sc = m.var(Ty::F32, kNegBig);
+        m.if_(valid, [&] {
+            const Val s = lo + rel;
+            const Val kb_h = ((s * nkv) + kvh) * bph;
+            const Var dsum = m.var(Ty::F32, 0.0);
+            m.for_range(0u, bph, 1u, [&](Val b) {
+                const Val bw = (kb_h + b) * kKvQ4BlockWords;
+                const Val kmn = m.bitcast_f32(m.load(K[bw]));
+                const Val kd = m.bitcast_f32(m.load(K[bw + 1u]));
+                const Val qb = b << 3u;
+                Val bdot{};
+                for (uint32_t j = 0; j < 4; ++j) {
+                    const Val w = m.load(K[bw + (2u + j)]);
+                    const Val wv = m.vec(Ty::V4U, {w, w, w, w});
+                    const Val qlo = m.to_f32((wv >> sh_lo) & m15);
+                    const Val qhi = m.to_f32((wv >> sh_hi) & m15);
+                    const Val dj = m.dot(qlo, m.load(qsh[qb + (2 * j)])) +
+                                   m.dot(qhi, m.load(qsh[qb + (2 * j + 1)]));
+                    bdot = j == 0 ? dj : bdot + dj;
+                }
+                const Val a1 = m.ext(glsl::Fma, Ty::F32, {kmn, m.load(qsum_sh[b]), dsum.get()});
+                dsum.set(m.ext(glsl::Fma, Ty::F32, {kd, bdot, a1}));
+            });
+            sc.set(dsum.get());
+        });
+        const Val score = sc.get();
+        const Val tile_max = m.reduce(red, lid, score, false);
+        const Val m_old = m_run.get();
+        const Val m_new = m.ext(glsl::FMax, Ty::F32, {m_old, tile_max});
+        const Val e = m.ext(glsl::Exp, Ty::F32, {score - m_new});
+        const Val p = m.select(valid, e, 0.0);
+        m.store(psh[lid], p);
+        const Val tile_sum = m.reduce(red, lid, p, true);
+        const Val corr = m.ext(glsl::Exp, Ty::F32, {m_old - m_new});
+        l_run.set(m.ext(glsl::Fma, Ty::F32, {l_run.get(), corr, tile_sum}));
+        acc0.set(acc0.get() * corr);
+        acc1.set(acc1.get() * corr);
+        const Val cnt = m.ext(glsl::UMin, Ty::U32, {span - t0, m.cu(kLocalSize)});
+        m.for_range(0u, cnt, 1u, [&](Val jj) {
+            const Val pj = m.load(psh[jj]);
+            const Val tj = lo + (t0 + jj);
+            const Val vb_h = ((tj * nkv) + kvh) * bph;
+            m.if_(d0 < D, [&] {
+                const Val bw = (vb_h + b0) * kKvQ4BlockWords;
+                const Val vmn = m.bitcast_f32(m.load(V[bw]));
+                const Val vd = m.bitcast_f32(m.load(V[bw + 1u]));
+                const Val q = (m.load(V[bw + w_off0]) >> sh0) & 15u;
+                const Val v = m.ext(glsl::Fma, Ty::F32, {m.to_f32(q), vd, vmn});
+                acc0.set(m.ext(glsl::Fma, Ty::F32, {pj, v, acc0.get()}));
+            });
+            m.if_(d1 < D, [&] {
+                const Val bw = (vb_h + b1) * kKvQ4BlockWords;
+                const Val vmn = m.bitcast_f32(m.load(V[bw]));
+                const Val vd = m.bitcast_f32(m.load(V[bw + 1u]));
+                const Val q = (m.load(V[bw + w_off1]) >> sh1) & 15u;
+                const Val v = m.ext(glsl::Fma, Ty::F32, {m.to_f32(q), vd, vmn});
+                acc1.set(m.ext(glsl::Fma, Ty::F32, {pj, v, acc1.get()}));
+            });
+        });
+        m_run.set(m_new);
+        m.barrier();
+    });
+    const Val inv_l = 1.0 / l_run.get();
+    const Val o_base = q_row * D;
+    m.if_(d0 < D, [&] { m.store(O[o_base + d0], acc0.get() * inv_l); });
+    m.if_(d1 < D, [&] { m.store(O[o_base + d1], acc1.get() * inv_l); });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
 // ---------------------------------------------------------------------------
 // Kernel table
 // ---------------------------------------------------------------------------
@@ -2230,7 +2579,11 @@ enum class Kernel : uint32_t {
     gemm_q4_k_gguf = 21,
     gemm_q5_k_gguf = 22,
     gemm_q6_k_gguf = 23,
-    count = 24,
+    kv_write_q8 = 24,
+    kv_write_q4 = 25,
+    attn_causal_q8 = 26,
+    attn_causal_q4 = 27,
+    count = 28,
 };
 
 struct Shader {
@@ -2248,7 +2601,9 @@ inline const char* kernel_name(Kernel k) {
                                             "gemv_q5_k_gguf",  "rope_batch_f32",  "add_bias_f32",
                                             "kv_write_f32",    "attn_causal_f32", "gemm_f32",
                                             "gemm_q4_0_gguf",  "gemm_q4_1_gguf",  "gemm_q8_0_gguf",
-                                            "gemm_q4_k_gguf",  "gemm_q5_k_gguf",  "gemm_q6_k_gguf"};
+                                            "gemm_q4_k_gguf",  "gemm_q5_k_gguf",  "gemm_q6_k_gguf",
+                                            "kv_write_q8",     "kv_write_q4",     "attn_causal_q8",
+                                            "attn_causal_q4"};
     return names[static_cast<uint32_t>(k)];
 }
 
@@ -2285,6 +2640,10 @@ inline std::vector<Shader> build_all() {
             case Kernel::gemm_q4_k_gguf: s.code = k_gemm_q4_k_gguf(nb, pb); break;
             case Kernel::gemm_q5_k_gguf: s.code = k_gemm_q5_k_gguf(nb, pb); break;
             case Kernel::gemm_q6_k_gguf: s.code = k_gemm_q6_k_gguf(nb, pb); break;
+            case Kernel::kv_write_q8: s.code = k_kv_write_q8(nb, pb); break;
+            case Kernel::kv_write_q4: s.code = k_kv_write_q4(nb, pb); break;
+            case Kernel::attn_causal_q8: s.code = k_attn_causal_q8(nb, pb); break;
+            case Kernel::attn_causal_q4: s.code = k_attn_causal_q4(nb, pb); break;
             case Kernel::count: break;
         }
     }
