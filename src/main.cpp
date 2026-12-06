@@ -8,6 +8,7 @@
 #include "models/qwen4/cuda/model.hpp"
 #endif
 #endif
+#include "lifecycle.hpp"
 #include "generic_model.hpp"
 #include "model_family.hpp"
 #include "prefill_scout.hpp"
@@ -19,7 +20,13 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
-#include <vector>
+#include <fstream>
+#include <memory>
+#include <thread>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 namespace {
 
@@ -226,9 +233,383 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     return 0;
 }
 
+
+static std::vector<std::string> normalize_path_flags(std::vector<std::string> in) {
+    auto abs_one = [](const std::string& p) {
+        if (p.empty()) return p;
+        if (p[0] == '/') return p;
+        std::error_code ec;
+        auto a = std::filesystem::absolute(p, ec);
+        if (ec) return p;
+        return a.lexically_normal().string();
+    };
+    auto is_path_flag = [](const std::string& f) {
+        return f == "--draft-model" || f == "--draft-vocab-file" || f == "--dflash2" ||
+               f == "--dump-imatrix" || f == "--calib-file" || f == "--ssd-cache";
+    };
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (is_path_flag(in[i]) && i + 1 < in.size()) {
+            std::string v = in[i + 1];
+            if (in[i] == "--ssd-cache") {
+                std::vector<std::string> parts;
+                std::string cur;
+                for (char c : v) {
+                    if (c == ',') { parts.push_back(cur); cur.clear(); }
+                    else cur.push_back(c);
+                }
+                parts.push_back(cur);
+                std::string joined;
+                for (size_t j = 0; j < parts.size(); ++j) {
+                    if (j) joined += ",";
+                    joined += abs_one(parts[j]);
+                }
+                in[i + 1] = joined;
+            } else {
+                in[i + 1] = abs_one(v);
+            }
+            ++i;
+        }
+    }
+    return in;
+}
+
+// Resolve effective credentials: export an explicit --api-key to the child env (overriding
+// stale env), otherwise fall back to the existing WARPGRID_API_KEY. Recomputes the flag from
+// the effective state so start and restart never persist a stale flag.
+static bool resolve_api_credentials(std::string& api_key) {
+    if (!api_key.empty()) ::setenv("WARPGRID_API_KEY", api_key.c_str(), 1);
+    const char* env = std::getenv("WARPGRID_API_KEY");
+    return env != nullptr && env[0] != '\0';
+}
+
+// Verify a live PID matches a recorded start identity. False when identity cannot be checked.
+static bool identity_matches(int pid, long long start_epoch) {
+    return pid > 0 && start_epoch > 0 && ink::pid_alive(pid) && ink::process_matches(pid, start_epoch);
+}
+
+static std::string self_exe_path() {
+#if defined(__linux__)
+    char buf[4096];
+    ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) { buf[n] = '\0'; return std::string(buf); }
+#elif defined(__APPLE__)
+    char buf[4097];
+    uint32_t size = sizeof(buf);
+    if (_NSGetExecutablePath(buf, &size) == 0) return std::string(buf);
+#endif
+    return "warpgrid";
+}
+
+static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
+    std::string state_dir = ink::default_state_dir();
+    std::string instance = "default";
+    std::string model_dir;
+    std::string served_name;
+    int port = 8888;
+    std::vector<std::string> extra_argv;
+    bool follow = false;
+    int tail_n = 50;
+    int start_timeout_ms = 30000;
+    std::string api_key;
+    for (int i = 0; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--state-dir" && i + 1 < argc) state_dir = argv[++i];
+        else if (a == "--instance" && i + 1 < argc) instance = argv[++i];
+        else if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
+        else if (a == "--served-model-name" && i + 1 < argc) served_name = argv[++i];
+        else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
+        else if (a == "-f" || a == "--follow") follow = true;
+        else if (a == "--tail" && i + 1 < argc) tail_n = std::stoi(argv[++i]);
+        else if (a == "--start-timeout-ms" && i + 1 < argc) start_timeout_ms = std::stoi(argv[++i]);
+        else if (a == "--help" || a == "-h") {
+            fprintf(stderr, "Usage: %s <start|stop|status|restart|logs> [--state-dir DIR] [--instance NAME] [--model DIR] [--port N] [--served-model-name NAME] [--tail N] [-f]\n", "warpgrid");
+            return 0;
+        } else if (a == "--api-key") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "Error: --api-key requires a non-empty value\n");
+                return 1;
+            }
+            api_key = argv[++i];
+        }
+        else extra_argv.push_back(a);
+    }
+    state_dir = ink::make_absolute(state_dir);
+    model_dir = ink::make_absolute(model_dir);
+    ink::LifecyclePaths paths(state_dir, instance);
+    std::unique_ptr<ink::InstanceLock> instance_lock;
+    if (cmd == "start" || cmd == "stop" || cmd == "restart") {
+        ink::ensure_state_dir(state_dir);
+        auto lk = std::make_unique<ink::InstanceLock>(state_dir, paths.instance);
+        if (!lk->valid()) {
+            fprintf(stderr, "Error: could not acquire lifecycle lock for instance %s\n", instance.c_str());
+            return 1;
+        }
+        instance_lock = std::move(lk);
+    }
+    if (cmd == "start") {
+        if (model_dir.empty()) {
+            fprintf(stderr, "Error: start requires --model <snapshot_dir|model.gguf>\n");
+            return 1;
+        }
+        int existing_pid = 0;
+        long long existing_epoch = 0;
+        std::vector<std::string> existing_argv; std::string existing_model;
+        bool existing_state = ink::read_state(paths.state_file(), existing_argv, existing_model, nullptr, &existing_epoch);
+        (void)existing_state;
+        if (ink::read_pid_file(paths.pid_file(), existing_pid) && ink::pid_alive(existing_pid)) {
+            if (identity_matches(existing_pid, existing_epoch)) {
+                fprintf(stderr, "Error: warpgrid (%s) is already running (pid %d)\n", instance.c_str(), existing_pid);
+                return 1;
+            }
+            // Stale pid file (dead daemon, reused pid, or missing/unverifiable identity).
+            ink::remove_file_quiet(paths.pid_file());
+            ink::remove_file_quiet(paths.state_file());
+        }
+        ink::ensure_state_dir(state_dir);
+        std::vector<std::string> daemon_argv{"--model", model_dir};
+        if (!served_name.empty()) { daemon_argv.push_back("--served-model-name"); daemon_argv.push_back(served_name); }
+        daemon_argv.push_back("--port"); daemon_argv.push_back(std::to_string(port));
+        extra_argv = normalize_path_flags(extra_argv);
+        for (const auto& a : extra_argv) daemon_argv.push_back(a);
+        bool has_api_key = resolve_api_credentials(api_key);
+        long long start_epoch = (long long)std::time(nullptr);
+        if (!ink::write_state(paths.state_file(), model_dir, daemon_argv, 0, start_epoch, has_api_key)) {
+            fprintf(stderr, "Error: failed to write state file %s\n", paths.state_file().c_str());
+            return 1;
+        }
+        long long launch_offset = ink::file_size(paths.log_file());
+        int child_pid = 0;
+        if (!ink::daemonize(paths.log_file(), child_pid)) {
+            int pid = 0;
+            bool ok = false;
+            for (int i = 0; i < 100; ++i) {
+                if (ink::read_pid_file(paths.pid_file(), pid) && ink::pid_alive(pid)) { ok = true; break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (ok) {
+                long long real_epoch = ink::process_start_epoch(pid);
+                if (real_epoch > 0) ink::write_state(paths.state_file(), model_dir, daemon_argv, 0, real_epoch, has_api_key);
+            }
+            if (ok && !ink::wait_for_log_line(paths.log_file(), "Listening on", start_timeout_ms, launch_offset, pid)) {
+                fprintf(stderr, "Error: daemon started but did not bind port %d (see %s)\n", port, paths.log_file().c_str());
+                if (ink::pid_alive(pid)) ::kill(pid, SIGTERM);
+                ink::remove_file_quiet(paths.state_file());
+                ink::remove_file_quiet(paths.pid_file());
+                return 1;
+            }
+            if (!ok) {
+                fprintf(stderr, "Error: daemon failed to start (see %s)\n", paths.log_file().c_str());
+                ink::remove_file_quiet(paths.state_file());
+                ink::remove_file_quiet(paths.pid_file());
+                return 1;
+            }
+            printf("Started warpgrid (pid %d)\n", pid);
+            return 0;
+        }
+        ink::write_pid_file(paths.pid_file(), (int)getpid());
+        instance_lock->close_child();
+        instance_lock.reset();
+        std::string exe = self_exe_path();
+        std::vector<std::string> re_argv{exe};
+        for (const auto& a : daemon_argv) re_argv.push_back(a);
+        std::vector<char*> re_argv_ptrs;
+        for (auto& a : re_argv) re_argv_ptrs.push_back(const_cast<char*>(a.c_str()));
+        re_argv_ptrs.push_back(nullptr);
+        execv(exe.c_str(), re_argv_ptrs.data());
+        fprintf(stderr, "Error: failed to exec warpgrid\n");
+        _exit(1);
+    }
+    if (cmd == "stop") {
+        int pid = 0;
+        if (!ink::read_pid_file(paths.pid_file(), pid) || !ink::pid_alive(pid)) {
+            printf("warpgrid (%s) is not running\n", instance.c_str());
+            ink::remove_file_quiet(paths.pid_file());
+            return 0;
+        }
+        long long start_epoch = 0;
+        std::vector<std::string> argv_state; std::string model_dir2;
+        ink::read_state(paths.state_file(), argv_state, model_dir2, nullptr, &start_epoch);
+        if (!identity_matches(pid, start_epoch)) {
+            printf("warpgrid (%s) pid %d does not match recorded start time; refusing to kill\n", instance.c_str(), pid);
+            ink::remove_file_quiet(paths.pid_file());
+            return 1;
+        }
+        ::kill(pid, SIGTERM);
+        for (int i = 0; i < 50; ++i) {
+            if (!ink::pid_alive(pid)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (ink::pid_alive(pid)) {
+            ::kill(pid, SIGKILL);
+            for (int i = 0; i < 20; ++i) {
+                if (!ink::pid_alive(pid)) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+        ink::remove_file_quiet(paths.pid_file());
+        printf("Stopped warpgrid (pid %d)\n", pid);
+        return 0;
+    }
+    if (cmd == "status") {
+        int pid = 0;
+        long long status_epoch = 0;
+        std::vector<std::string> status_argv; std::string status_model;
+        ink::read_state(paths.state_file(), status_argv, status_model, nullptr, &status_epoch);
+        if (!ink::read_pid_file(paths.pid_file(), pid) || !identity_matches(pid, status_epoch)) {
+            printf("warpgrid (%s) is not running\n", instance.c_str());
+            if (std::filesystem::exists(paths.pid_file())) ink::remove_file_quiet(paths.pid_file());
+            return 1;
+        }
+        printf("warpgrid (%s) is running (pid %d)\n", instance.c_str(), pid);
+        std::vector<std::string> argv_state; std::string model_dir2;
+        if (ink::read_state(paths.state_file(), argv_state, model_dir2)) {
+            for (size_t i = 0; i < argv_state.size(); ++i) {
+                if (argv_state[i] == "--port" && i + 1 < argv_state.size()) {
+                    printf("  port: %s\n", argv_state[i + 1].c_str());
+                }
+                if (argv_state[i] == "--model" && i + 1 < argv_state.size()) {
+                    printf("  model: %s\n", argv_state[i + 1].c_str());
+                }
+            }
+        }
+        return 0;
+    }
+    if (cmd == "restart") {
+        int pid = 0;
+        long long start_epoch = 0;
+        std::vector<std::string> argv_state; std::string model_dir2;
+        bool has_api_key_saved = false;
+        if (!ink::read_state(paths.state_file(), argv_state, model_dir2, nullptr, &start_epoch, &has_api_key_saved)) {
+            fprintf(stderr, "Error: no state file found at %s (cannot restart)\n", paths.state_file().c_str());
+            return 1;
+        }
+        // Recompute credentials from the effective environment (explicit --api-key wins);
+        // never persist the stale flag from the original start.
+        bool has_api_key = resolve_api_credentials(api_key);
+        if (!has_api_key && has_api_key_saved) {
+            fprintf(stderr, "Error: instance was started with --api-key, but WARPGRID_API_KEY is not set in this shell; restart would launch with no key\n");
+            return 1;
+        }
+        if (ink::read_pid_file(paths.pid_file(), pid) && ink::pid_alive(pid)) {
+            if (!identity_matches(pid, start_epoch)) {
+                fprintf(stderr, "Error: pid %d does not match recorded start time; refusing to kill\n", pid);
+                ink::remove_file_quiet(paths.pid_file());
+                return 1;
+            }
+            ::kill(pid, SIGTERM);
+            for (int i = 0; i < 50; ++i) {
+                if (!ink::pid_alive(pid)) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (ink::pid_alive(pid)) ::kill(pid, SIGKILL);
+            ink::remove_file_quiet(paths.pid_file());
+        }
+        int restart_port = 8888;
+        for (size_t i = 0; i < argv_state.size(); ++i) {
+            if (argv_state[i] == "--port" && i + 1 < argv_state.size()) {
+                restart_port = std::stoi(argv_state[i + 1]);
+                break;
+            }
+        }
+        std::vector<std::string> daemon_argv = normalize_path_flags(argv_state);
+        for (size_t i = 0; i < daemon_argv.size(); ++i) {
+            if (daemon_argv[i] == "--model" && i + 1 < daemon_argv.size()) {
+                daemon_argv[i + 1] = ink::make_absolute(daemon_argv[i + 1]);
+                ++i;
+            }
+        }
+        long long start_epoch2 = (long long)std::time(nullptr);
+        if (!ink::write_state(paths.state_file(), model_dir2, daemon_argv, 0, start_epoch2, has_api_key)) {
+            fprintf(stderr, "Error: failed to write state file %s\n", paths.state_file().c_str());
+            return 1;
+        }
+        long long launch_offset = ink::file_size(paths.log_file());
+        int child_pid = 0;
+        if (!ink::daemonize(paths.log_file(), child_pid)) {
+            int pid2 = 0;
+            bool ok = false;
+            for (int i = 0; i < 100; ++i) {
+                if (ink::read_pid_file(paths.pid_file(), pid2) && ink::pid_alive(pid2)) { ok = true; break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (ok) {
+                long long real_epoch = ink::process_start_epoch(pid2);
+                if (real_epoch > 0) ink::write_state(paths.state_file(), model_dir2, daemon_argv, 0, real_epoch, has_api_key);
+            }
+            if (ok && !ink::wait_for_log_line(paths.log_file(), "Listening on", start_timeout_ms, launch_offset, pid2)) {
+                fprintf(stderr, "Error: daemon started but did not bind port %d (see %s)\n", restart_port, paths.log_file().c_str());
+                if (ink::pid_alive(pid2)) ::kill(pid2, SIGTERM);
+                ink::remove_file_quiet(paths.state_file());
+                ink::remove_file_quiet(paths.pid_file());
+                return 1;
+            }
+            if (!ok) {
+                fprintf(stderr, "Error: daemon failed to start (see %s)\n", paths.log_file().c_str());
+                ink::remove_file_quiet(paths.state_file());
+                ink::remove_file_quiet(paths.pid_file());
+                return 1;
+            }
+            printf("Restarted warpgrid (pid %d)\n", pid2);
+            return 0;
+        }
+        ink::write_pid_file(paths.pid_file(), (int)getpid());
+        instance_lock->close_child();
+        instance_lock.reset();
+        std::string exe = self_exe_path();
+        std::vector<std::string> re_argv{exe};
+        for (const auto& a : daemon_argv) re_argv.push_back(a);
+        std::vector<char*> re_argv_ptrs;
+        for (auto& a : re_argv) re_argv_ptrs.push_back(const_cast<char*>(a.c_str()));
+        re_argv_ptrs.push_back(nullptr);
+        execv(exe.c_str(), re_argv_ptrs.data());
+        fprintf(stderr, "Error: failed to exec warpgrid\n");
+        _exit(1);
+    }
+    if (cmd == "logs") {
+        if (!std::filesystem::exists(paths.log_file())) {
+            fprintf(stderr, "No log file at %s\n", paths.log_file().c_str());
+            return 1;
+        }
+        std::ifstream f(paths.log_file());
+        std::vector<std::string> lines;
+        std::string line;
+        while (std::getline(f, line)) lines.push_back(line);
+        size_t start = lines.size() > (size_t)tail_n ? lines.size() - tail_n : 0;
+        for (size_t i = start; i < lines.size(); ++i) printf("%s\n", lines[i].c_str());
+        if (follow) {
+            std::ifstream ff(paths.log_file(), std::ios::in | std::ios::binary | std::ios::ate);
+            auto pos = ff.tellg();
+            while (true) {
+                ff.close();
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                ff.open(paths.log_file(), std::ios::in | std::ios::binary | std::ios::ate);
+                auto new_pos = ff.tellg();
+                if (new_pos > pos) {
+                    ff.seekg(pos);
+                    std::string new_line;
+                    while (std::getline(ff, new_line)) {
+                        printf("%s\n", new_line.c_str());
+                        fflush(stdout);
+                    }
+                    pos = new_pos;
+                }
+            }
+        }
+        return 0;
+    }
+    fprintf(stderr, "Unknown lifecycle command: %s\n", cmd.c_str());
+    return 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 2) {
+        std::string cmd = argv[1];
+        if (cmd == "start" || cmd == "stop" || cmd == "status" || cmd == "restart" || cmd == "logs") {
+            return run_lifecycle(cmd, argc - 2, argv + 2);
+        }
+    }
     std::string model_dir;
     std::string served_name = "Inkling-2-Mini";
     int port = 8888;
