@@ -96,7 +96,7 @@ void host_tests() {
     }
     // SPIR-V table sanity + structural validation of every module
     const auto& shaders = spirv::shaders();
-    bool ok = static_cast<uint32_t>(Kernel::count) == 17 && shaders.size() == 17;
+    bool ok = static_cast<uint32_t>(Kernel::count) == 24 && shaders.size() == 24;
     std::string why;
     for (const auto& s : shaders) {
         ok = ok && s.code.size() > 5 && s.code[0] == 0x07230203u && s.code[1] == 0x00010000u && s.code[4] == 0 &&
@@ -105,7 +105,7 @@ void host_tests() {
         const std::string v = spirv::validate(s.code);
         if (!v.empty()) why += std::string(" ") + s.name + ": " + v;
     }
-    report(ok && why.empty(), "17 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
+    report(ok && why.empty(), "24 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
     // 6 of the 7 Loop-3A kernels are bit-identical to the SPIR-V that shipped before the C++ builder
     // (FNV-1a 64 of the words of the former generated header). gemv_f32 (was 999 words,
     // 0xad743f6d5a3229e6) changed on purpose in M2B: it gained the batched token dimension (WorkgroupId.z).
@@ -388,21 +388,140 @@ void gguf_kquant_parity(VkContext& ctx, const VkKernels& k, Rng& rng) {
                    by.download_vec<float>(y0.size()), want);
         }
     }
-    // T = 1 and T = 4 must agree bit for bit on token 0 (z only offsets x / y)
+    // T < kPrefillMinT uses batched GEMV (bit-exact with T=1); T >= kPrefillMinT uses 2D 64x64x16 tiled GEMM
     {
-        const uint32_t M = 37, K = 512;
-        auto W = rand_vec(rng, size_t(M) * K, -1.0f, 1.0f), x = rand_vec(rng, size_t(4) * K, -1.0f, 1.0f);
+        const uint32_t M = 67, K = 512;
+        const uint32_t t_min = spirv::kPrefillMinT;
+        const uint32_t t_big = 67;  // crosses BN=64 tile boundary (2 token tiles) and BM=64 row boundary (2 row tiles)
+        auto W = rand_vec(rng, size_t(M) * K, -1.0f, 1.0f), x = rand_vec(rng, size_t(t_big) * K, -1.0f, 1.0f);
         std::vector<uint8_t> q(pad4(gguf_fmt_bytes(GgufFmt::Q6_K, M, K)), 0);
         const size_t rb = ink::gguf::row_bytes(ink::gguf::GGML_Q6_K, K);
         for (uint32_t r = 0; r < M; ++r) ink::gguf::quantize_row(ink::gguf::GGML_Q6_K, W.data() + size_t(r) * K, q.data() + r * rb, K);
-        VkBuf bW = make_gguf_weight_buffer(ctx, q.data(), size_t(M) * rb), bx(ctx, x.size() * 4), b1(ctx, M * 4), b4(ctx, 4 * M * 4);
+        VkBuf bW = make_gguf_weight_buffer(ctx, q.data(), size_t(M) * rb), bx(ctx, x.size() * 4);
+        VkBuf b1(ctx, M * 4), b3(ctx, 3 * M * 4), btmin(ctx, size_t(t_min) * M * 4), bbig(ctx, size_t(t_big) * M * 4);
         bx.upload(x);
         run_one(ctx, [&](VkBatch& b) {
             k.gemv_q6_k_gguf(b, bW, bx, b1, M, K, false, 1);
-            k.gemv_q6_k_gguf(b, bW, bx, b4, M, K, false, 4);
+            k.gemv_q6_k_gguf(b, bW, bx, b3, M, K, false, 3);
+            k.gemv_q6_k_gguf(b, bW, bx, btmin, M, K, false, t_min);
+            k.gemv_q6_k_gguf(b, bW, bx, bbig, M, K, false, t_big);
         });
-        const auto y1 = b1.download_vec<float>(M), y4 = b4.download_vec<float>(4 * M);
-        report(std::memcmp(y1.data(), y4.data(), M * 4) == 0, "gemv_q6_k_gguf T=1 == token 0 of T=4 (bit-exact)");
+        const auto y1 = b1.download_vec<float>(M), y3 = b3.download_vec<float>(3 * M);
+        const auto ytmin = btmin.download_vec<float>(size_t(t_min) * M), ybig = bbig.download_vec<float>(size_t(t_big) * M);
+        report(std::memcmp(y1.data(), y3.data(), M * 4) == 0, "gemv_q6_k_gguf T=1 == token 0 of T=3 (bit-exact)");
+        report(std::memcmp(ytmin.data(), ybig.data(), size_t(t_min) * M * 4) == 0,
+               "gemm_q6_k_gguf T=kPrefillMinT == tokens 0..kPrefillMinT-1 of T=67 (bit-exact)");
+        std::vector<float> ybig_tok0(ybig.begin(), ybig.begin() + M);
+        parity("gemm_q6_k_gguf T=67 tok 0 vs T=1 GEMV", ybig_tok0, y1, 1e-4);
+    }
+    // 2D 64x64x16 tiled prefill GEMM parity across ALL 7 formats (non-multiple M=137, T=67, acc=false/true)
+    {
+        const uint32_t M = 137, K = 512, T = 67;  // > 2*BM, > BN, exercises full + partial row & token tiles
+        auto x = rand_vec(rng, size_t(T) * K, -1.0f, 1.0f);
+        auto y0 = rand_vec(rng, size_t(T) * M, -1.0f, 1.0f);
+        VkBuf bx(ctx, x.size() * 4), by(ctx, y0.size() * 4);
+        bx.upload(x);
+        // F32 tiled GEMM (including K=48 which is multiple of 16 but not 32)
+        for (uint32_t Kf : {48u, 512u}) {
+            auto Wf = rand_vec(rng, size_t(M) * Kf, -1.0f, 1.0f);
+            auto xf = rand_vec(rng, size_t(T) * Kf, -1.0f, 1.0f);
+            VkBuf bWf(ctx, Wf.size() * 4), bxf(ctx, xf.size() * 4);
+            bWf.upload(Wf);
+            bxf.upload(xf);
+            for (bool acc : {false, true}) {
+                std::vector<float> want = y0;
+                for (uint32_t t = 0; t < T; ++t)
+                    ref::gemv(Wf.data(), xf.data() + size_t(t) * Kf, want.data() + size_t(t) * M, M, Kf, acc);
+                by.upload(y0);
+                run_one(ctx, [&](VkBatch& b) { k.gemv_f32(b, bWf, bxf, by, M, Kf, acc, T); });
+                parity("gemm_f32 2D M=137 K=" + std::to_string(Kf) + " T=67" + (acc ? " +=" : ""),
+                       by.download_vec<float>(y0.size()), want);
+            }
+        }
+        // All 6 native GGUF formats on 2D tiled GEMM
+        for (GgufFmt fmt : {GgufFmt::Q4_0, GgufFmt::Q4_1, GgufFmt::Q8_0, GgufFmt::Q4_K, GgufFmt::Q5_K, GgufFmt::Q6_K}) {
+            const uint32_t gtype = ggml_type_of(fmt);
+            auto W = rand_vec(rng, size_t(M) * K, -1.0f, 1.0f);
+            const size_t rb = ink::gguf::row_bytes(gtype, K);
+            std::vector<uint8_t> q(pad4(size_t(M) * rb), 0);
+            std::vector<float> Wdq(size_t(M) * K);
+            for (uint32_t r = 0; r < M; ++r) {
+                ink::gguf::quantize_row(gtype, W.data() + size_t(r) * K, q.data() + r * rb, K);
+                ink::gguf::dequant_row(gtype, q.data() + r * rb, Wdq.data() + size_t(r) * K, K);
+            }
+            VkBuf bW = make_gguf_weight_buffer(ctx, q.data(), size_t(M) * rb);
+            for (bool acc : {false, true}) {
+                std::vector<float> want = y0;
+                for (uint32_t t = 0; t < T; ++t)
+                    ref::gemv(Wdq.data(), x.data() + size_t(t) * K, want.data() + size_t(t) * M, M, K, acc);
+                by.upload(y0);
+                run_one(ctx, [&](VkBatch& b) { k.gemv_gguf(b, fmt, bW, bx, by, M, K, acc, T); });
+                parity(std::string("gemm_") + gguf_fmt_name(fmt) + "_gguf 2D M=137 K=512 T=67" + (acc ? " +=" : ""),
+                       by.download_vec<float>(y0.size()), want, 1e-4);
+            }
+        }
+        // Boundary shapes: M=1 (heavy row clamping), exact tile M=64 T=64, and M=0 safe no-op
+        for (auto [Mb, Tb] : {std::pair<uint32_t, uint32_t>{1u, spirv::kPrefillMinT}, {64u, 64u}}) {
+            const uint32_t Kb = 256;
+            auto Wb = rand_vec(rng, size_t(Mb) * Kb, -1.0f, 1.0f);
+            auto xb = rand_vec(rng, size_t(Tb) * Kb, -1.0f, 1.0f);
+            const size_t rb = ink::gguf::row_bytes(ink::gguf::GGML_Q4_K, Kb);
+            std::vector<uint8_t> qb(pad4(size_t(Mb) * rb), 0);
+            std::vector<float> Wdq(size_t(Mb) * Kb);
+            for (uint32_t r = 0; r < Mb; ++r) {
+                ink::gguf::quantize_row(ink::gguf::GGML_Q4_K, Wb.data() + size_t(r) * Kb, qb.data() + r * rb, Kb);
+                ink::gguf::dequant_row(ink::gguf::GGML_Q4_K, qb.data() + r * rb, Wdq.data() + size_t(r) * Kb, Kb);
+            }
+            VkBuf bWb = make_gguf_weight_buffer(ctx, qb.data(), size_t(Mb) * rb);
+            VkBuf bxb(ctx, xb.size() * 4), byb(ctx, size_t(Tb) * Mb * 4);
+            bxb.upload(xb);
+            std::vector<float> want(size_t(Tb) * Mb, 0.0f);
+            for (uint32_t t = 0; t < Tb; ++t)
+                ref::gemv(Wdq.data(), xb.data() + size_t(t) * Kb, want.data() + size_t(t) * Mb, Mb, Kb, false);
+            run_one(ctx, [&](VkBatch& b) {
+                k.gemv_q4_k_gguf(b, bWb, bxb, byb, 0, Kb, false, Tb);  // M=0 no-op
+                k.gemv_q4_k_gguf(b, bWb, bxb, byb, Mb, Kb, false, Tb);
+            });
+            parity("gemm_Q4_K_gguf 2D boundary M=" + std::to_string(Mb) + " K=256 T=" + std::to_string(Tb),
+                   byb.download_vec<float>(want.size()), want, 1e-4);
+        }
+        // Odd total block count G (2-byte pad4 tail) on half-word-aligned formats + NaN overwrite (acc=false)
+        for (auto [fmt, Ko] : {std::pair<GgufFmt, uint32_t>{GgufFmt::Q4_0, 32u}, {GgufFmt::Q8_0, 32u}, {GgufFmt::Q6_K, 256u}}) {
+            const uint32_t Mo = 1, To = spirv::kPrefillMinT;
+            const uint32_t gtype = ggml_type_of(fmt);
+            auto Wo = rand_vec(rng, Ko, -1.0f, 1.0f);
+            auto xo = rand_vec(rng, size_t(To) * Ko, -1.0f, 1.0f);
+            const size_t rb = ink::gguf::row_bytes(gtype, Ko);
+            std::vector<uint8_t> qo(pad4(rb), 0);
+            std::vector<float> Wdq(Ko);
+            ink::gguf::quantize_row(gtype, Wo.data(), qo.data(), Ko);
+            ink::gguf::dequant_row(gtype, qo.data(), Wdq.data(), Ko);
+            VkBuf bWo = make_gguf_weight_buffer(ctx, qo.data(), rb);
+            VkBuf bxo(ctx, xo.size() * 4), byo(ctx, size_t(To) * Mo * 4);
+            bxo.upload(xo);
+            std::vector<float> nans(size_t(To) * Mo, std::numeric_limits<float>::quiet_NaN());
+            byo.upload(nans);
+            std::vector<float> want(size_t(To) * Mo, 0.0f);
+            for (uint32_t t = 0; t < To; ++t)
+                ref::gemv(Wdq.data(), xo.data() + size_t(t) * Ko, want.data() + size_t(t) * Mo, Mo, Ko, false);
+            run_one(ctx, [&](VkBatch& b) { k.gemv_gguf(b, fmt, bWo, bxo, byo, Mo, Ko, false, To); });
+            parity(std::string("gemm_") + gguf_fmt_name(fmt) + "_gguf 2D odd-G M=1 K=" + std::to_string(Ko) + " NaN-safe",
+                   byo.download_vec<float>(want.size()), want, 1e-4);
+        }
+        // gemv_f32 fallback when T >= kPrefillMinT but K % 16 != 0
+        {
+            const uint32_t Mf = 7, Kf = 20, Tf = spirv::kPrefillMinT;
+            auto Wf = rand_vec(rng, size_t(Mf) * Kf, -1.0f, 1.0f);
+            auto xf = rand_vec(rng, size_t(Tf) * Kf, -1.0f, 1.0f);
+            VkBuf bWf(ctx, Wf.size() * 4), bxf(ctx, xf.size() * 4), byf(ctx, size_t(Tf) * Mf * 4);
+            bWf.upload(Wf);
+            bxf.upload(xf);
+            std::vector<float> want(size_t(Tf) * Mf, 0.0f);
+            for (uint32_t t = 0; t < Tf; ++t)
+                ref::gemv(Wf.data(), xf.data() + size_t(t) * Kf, want.data() + size_t(t) * Mf, Mf, Kf, false);
+            run_one(ctx, [&](VkBatch& b) { k.gemv_f32(b, bWf, bxf, byf, Mf, Kf, false, Tf); });
+            parity("gemv_f32 fallback K=20 (K%16!=0) T=16", byf.download_vec<float>(want.size()), want);
+        }
     }
     // argument checks
     {
@@ -759,7 +878,7 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
     try {
         VkContext ctx(inst, di);
         VkKernels k(ctx);
-        report(true, "17 compute pipelines created from runtime-built SPIR-V");
+        report(true, std::to_string(spirv::shaders().size()) + " compute pipelines created from runtime-built SPIR-V");
         kernel_parity(ctx, k);
         // Marco A1 full-layer resident kernels parity: rope_batch (NeoX + Llama norm), add_bias, kv_write, attn_causal.
         {

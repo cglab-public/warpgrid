@@ -47,6 +47,10 @@ inline constexpr uint32_t kQ4_0BlockElems = 32;
 inline constexpr uint32_t kQ4_0BlockWords = 5;        // repacked Q4_0: f32 scale + 4 words of 8 nibbles
 inline constexpr uint32_t kQ4_0RowsPerGroup = 8;      // Q4 GEMV output rows per workgroup (power of two)
 inline constexpr uint32_t kQ4LanesPerBlock = 2;       // Q4 GEMV lanes per block (1, 2 or 4)
+inline constexpr uint32_t kPrefillRowsPerGroup = 64;  // 2D tiled prefill GEMM: output rows per workgroup (BM)
+inline constexpr uint32_t kPrefillTileT = 64;         // 2D tiled prefill GEMM: tokens per workgroup (BN)
+inline constexpr uint32_t kPrefillTileK = 16;         // 2D tiled prefill GEMM: K-slice per step (BK, divides 32 and 256)
+inline constexpr uint32_t kPrefillMinT = 16;          // Dispatch 2D tiled GEMM when T >= 16 (measured crossover on Intel ANV & RTX 4050)
 inline constexpr uint32_t kGgufQ4_0BlockBytes = 18;   // ggml block_q4_0: fp16 d, qs[16]
 inline constexpr uint32_t kGgufQ4_1BlockBytes = 20;   // ggml block_q4_1: fp16 d, fp16 m, qs[16]
 inline constexpr uint32_t kGgufQ8_0BlockBytes = 34;   // ggml block_q8_0: fp16 d, int8 qs[32]
@@ -1480,6 +1484,342 @@ inline std::vector<uint32_t> k_gemv_q6_k_gguf(uint32_t* nb = nullptr, uint32_t* 
     return k_gemv_tiled("gemv_q6_k_gguf", kGgufQK_K, 8, load_x, row_dot, nb, pb);
 }
 
+// ---------------------------------------------------------------------------
+// 2D Shared-Memory Tiled Prefill GEMM scaffold (BM=64 rows x BN=64 tokens x BK=16, 10 KiB shared mem):
+//   y[t, M] (+)= dequant(W)[M, K] x[t, K],  t in [wg.z * 64, min(T, wg.z * 64 + 64)), K % block_elems == 0.
+// Workgroup is 128 lanes (8x16 output grid): each lane owns an 8-row x 4-token register tile (32 accumulators)
+// over the entire K dimension — ZERO reduction barriers and 64x reuse of both dequantized weights and activations.
+// Each BK=16 K-step cooperatively stages:
+//   - sh_A[64][5] vec4 (5 KiB, +1 vec4 stride padding avoids LDS bank conflicts): 2 lanes/row dequantize 8 floats each
+//   - sh_B[64][5] vec4 (5 KiB): 2 lanes/token load 8 floats each from x
+// Total Workgroup shared memory = 10 KiB (strictly <= 16 KiB Vulkan 1.0 guaranteed minimum).
+// ---------------------------------------------------------------------------
+template <class LoadA>
+inline std::vector<uint32_t> k_gemm_2d_64x64x16(const char* name, uint32_t block_elems, LoadA&& load_a,
+                                                uint32_t* nb_out, uint32_t* pb, bool f32_weights = false) {
+    Module m(name);
+    const Buffer W = m.buffer(0, f32_weights ? Ty::V4F : Ty::U32, "Wq", true);
+    const Buffer x = m.buffer(1, Ty::V4F, "x", true);
+    const Buffer y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"T", Ty::U32}, {"accumulate", Ty::U32}});
+
+    constexpr uint32_t BM = kPrefillRowsPerGroup;  // 64 rows
+    constexpr uint32_t BN = kPrefillTileT;         // 64 tokens
+    constexpr uint32_t BK = kPrefillTileK;         // 16 elements (4 vec4)
+    constexpr uint32_t BK4 = BK / 4;               // 4 vec4
+    constexpr uint32_t STR = BK4 + 1;              // 5 vec4 (+1 padding eliminates bank conflicts)
+    constexpr uint32_t RM_T = 8;                   // 8 output rows per thread
+    constexpr uint32_t TN_T = 4;                   // 4 output tokens per thread
+    static_assert(BM == 64 && BN == 64 && BK == 16 && (BM / RM_T) * (BN / TN_T) == kLocalSize);
+    constexpr auto log2u = [](uint32_t v) { uint32_t r = 0; while (v > 1) v >>= 1, ++r; return r; };
+    if ((block_elems & (block_elems - 1)) || block_elems < BK)
+        throw std::logic_error(std::string(name) + ": block_elems must be a power of two >= 16");
+
+    const Shared sh_A = m.shared(Ty::V4F, BM * STR, "sh_A");  // 5 KiB
+    const Shared sh_B = m.shared(Ty::V4F, BN * STR, "sh_B");  // 5 KiB
+
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row0 = linear_workgroup(m, wg, nwg) * BM;
+    const Val tok0 = wg[2] * BN;
+    const Val M = pc[0], K = pc[1], T = pc[2], acc_flag = pc[3];
+    const Val K4 = K >> 2u;
+    const Val K16 = K >> 4u;
+    const Val nb = K >> log2u(block_elems);
+    const Val last_row = M - 1u;
+    const Val last_tok = T - 1u;
+
+    // Cooperative staging coordinates (2 threads per row/token, each stages 2 vec4 = 8 floats)
+    const Val ld_idx = lid >> 1u;   // 0..63
+    const Val p_ld = lid & 1u;      // 0..1
+    const Val row_ld_c = m.ext(glsl::UMin, Ty::U32, {row0 + ld_idx, last_row});
+    const Val tok_ld_c = m.ext(glsl::UMin, Ty::U32, {tok0 + ld_idx, last_tok});
+    const Val w_row_base = f32_weights ? (row_ld_c * K4) : (row_ld_c * nb);
+    const Val x_row_base = (tok_ld_c * K4) + (p_ld << 1u);
+    const Val sh_dst = (ld_idx * STR) + (p_ld << 1u);
+
+    // Output register tile coordinates: 8 rows x 16 token-groups = 128 threads
+    const Val ty = lid >> 4u;       // 0..7  -> rows ty*8 .. ty*8+7
+    const Val tx = lid & 15u;       // 0..15 -> tokens tx*4 .. tx*4+3
+    const Val a_base = (ty << 3u) * STR;
+    const Val b_base = (tx << 2u) * STR;
+
+    std::vector<Var> accs;
+    accs.reserve(RM_T * TN_T);
+    for (uint32_t i = 0; i < RM_T * TN_T; ++i) accs.push_back(m.var(Ty::F32, 0.0));
+
+    m.for_range(m.cu(0), K16, 1u, [&](Val k16) {
+        // 1. Cooperatively dequantize 64 rows x 16 weights into sh_A
+        Val a0{}, a1{};
+        load_a(m, W, w_row_base, k16, p_ld, a0, a1);
+        m.store(sh_A[sh_dst], a0);
+        m.store(sh_A[sh_dst + 1u], a1);
+
+        // 2. Cooperatively load 64 tokens x 16 activations into sh_B
+        const Val xk = x_row_base + (k16 << 2u);
+        m.store(sh_B[sh_dst], m.load(x[xk]));
+        m.store(sh_B[sh_dst + 1u], m.load(x[xk + 1u]));
+
+        m.barrier();
+
+        // 3. Outer-product rank-4 update across BK=16 (4 vec4 steps): 8x4 = 32 vec4 dots per kk
+        for (uint32_t kk = 0; kk < BK4; ++kk) {
+            Val av[RM_T];
+            Val bv[TN_T];
+            for (uint32_t ri = 0; ri < RM_T; ++ri) av[ri] = m.load(sh_A[(a_base + (ri * STR)) + kk]);
+            for (uint32_t ti = 0; ti < TN_T; ++ti) bv[ti] = m.load(sh_B[(b_base + (ti * STR)) + kk]);
+            for (uint32_t ri = 0; ri < RM_T; ++ri)
+                for (uint32_t ti = 0; ti < TN_T; ++ti) {
+                    Var& acc = accs[ri * TN_T + ti];
+                    acc.set(acc.get() + m.dot(av[ri], bv[ti]));
+                }
+        }
+
+        m.barrier();
+    });
+
+    // Epilogue: direct write of 8x4 output tile (zero reduction barriers)
+    const Val do_acc = m.ne(acc_flag, 0);
+    const Val r_base = row0 + (ty << 3u);
+    const Val t_base = tok0 + (tx << 2u);
+    Var out_v = m.var(Ty::F32);
+    for (uint32_t ri = 0; ri < RM_T; ++ri) {
+        const Val row = r_base + ri;
+        m.if_(row < M, [&] {
+            for (uint32_t ti = 0; ti < TN_T; ++ti) {
+                const Val tok = t_base + ti;
+                m.if_(tok < T, [&] {
+                    const Val yidx = (tok * M) + row;
+                    out_v.set(accs[ri * TN_T + ti].get());
+                    m.if_(do_acc, [&] { out_v.set(out_v.get() + m.load(y[yidx])); });
+                    m.store(y[yidx], out_v.get());
+                });
+            }
+        });
+    }
+
+    if (nb_out) *nb_out = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+// 2D tiled prefill GEMM: FP32 (K % 16 == 0)
+inline std::vector<uint32_t> k_gemm_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    auto load_a = [](Module& m, const Buffer& W, Val w_row_base, Val k16, Val p_ld, Val& v0, Val& v1) {
+        const Val wb = (w_row_base + (k16 << 2u)) + (p_ld << 1u);
+        v0 = m.load(W[wb]);
+        v1 = m.load(W[wb + 1u]);
+    };
+    return k_gemm_2d_64x64x16("gemm_f32", kPrefillTileK, load_a, nb, pb, /*f32_weights=*/true);
+}
+
+// 2D tiled prefill GEMM: GGUF Q4_0 (18B) and Q4_1 (20B), 32 elems/block
+inline std::vector<uint32_t> k_gemm_q4_gguf(Q4Fmt fmt, uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    const char* nm = fmt == Q4Fmt::GgufQ4_0 ? "gemm_q4_0_gguf" : "gemm_q4_1_gguf";
+    auto load_a = [fmt](Module& m, const Buffer& W, Val w_row_base, Val k16, Val p_ld, Val& v0, Val& v1) {
+        const Val b32 = k16 >> 1u;
+        const Val half16 = k16 & 1u;  // 0 -> low nibbles (elems 0..15), 1 -> high nibbles (elems 16..31)
+        const Val g = w_row_base + b32;
+        const Val w0 = p_ld << 1u;    // 0 or 2 (qs words 0..1 or 2..3)
+        const Val nib_sh = half16 << 2u;
+        const Val sh_nib = m.cvec(Ty::V4U, {0, 8, 16, 24}) + m.vec(Ty::V4U, {nib_sh, nib_sh, nib_sh, nib_sh});
+        const Val mask = u4c(m, 15);
+        const Val eight = f4c(m, 8.0);
+        Val d{}, mn{}, qw0{}, qw1{};
+        if (fmt == Q4Fmt::GgufQ4_0) {
+            const Val g9 = g * 9u;
+            const Val wi = g9 >> 1u;
+            const Val s16 = (g & 1u) << 4u;
+            const Val ns = 16.0 - s16;
+            d = half_to_f32(m, m.load(W[wi]) >> s16);
+            const Val wb = wi + w0;
+            const Val wd0 = m.load(W[wb]);
+            const Val wd1 = m.load(W[wb + 1u]);
+            const Val wd2 = m.load(W[wb + 2u]);
+            qw0 = ((wd0 >> 16u) >> s16) | (wd1 << ns);
+            qw1 = ((wd1 >> 16u) >> s16) | (wd2 << ns);
+        } else {
+            const Val bw = g * 5u;
+            const Val hdr = m.load(W[bw]);
+            d = half_to_f32(m, hdr);
+            mn = half_to_f32(m, hdr >> 16u);
+            const Val ro = (bw + 1u) + w0;
+            qw0 = m.load(W[ro]);
+            qw1 = m.load(W[ro + 1u]);
+        }
+        const Val qv0 = m.vec(Ty::V4U, {qw0, qw0, qw0, qw0});
+        const Val qv1 = m.vec(Ty::V4U, {qw1, qw1, qw1, qw1});
+        const Val f0 = m.to_f32((qv0 >> sh_nib) & mask);
+        const Val f1 = m.to_f32((qv1 >> sh_nib) & mask);
+        if (fmt == Q4Fmt::GgufQ4_0) {
+            v0 = (f0 - eight) * d;
+            v1 = (f1 - eight) * d;
+        } else {
+            const Val v_mn = m.vec(Ty::V4F, {mn, mn, mn, mn});
+            v0 = (f0 * d) + v_mn;
+            v1 = (f1 * d) + v_mn;
+        }
+    };
+    return k_gemm_2d_64x64x16(nm, 32, load_a, nb, pb);
+}
+
+// 2D tiled prefill GEMM: GGUF Q8_0 (34B), 32 elems/block
+inline std::vector<uint32_t> k_gemm_q8_0_gguf(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    auto load_a = [](Module& m, const Buffer& W, Val w_row_base, Val k16, Val p_ld, Val& v0, Val& v1) {
+        const Val b32 = k16 >> 1u;
+        const Val half16 = k16 & 1u;
+        const Val g = w_row_base + b32;
+        const Val g17 = g * 17u;
+        const Val wi = g17 >> 1u;
+        const Val s16 = (g & 1u) << 4u;
+        const Val ns = 16.0 - s16;
+        const Val d = half_to_f32(m, m.load(W[wi]) >> s16);
+        const Val wb = (wi + (half16 << 2u)) + (p_ld << 1u);
+        const Val wd0 = m.load(W[wb]);
+        const Val wd1 = m.load(W[wb + 1u]);
+        const Val wd2 = m.load(W[wb + 2u]);
+        const Val q0 = ((wd0 >> 16u) >> s16) | (wd1 << ns);
+        const Val q1 = ((wd1 >> 16u) >> s16) | (wd2 << ns);
+        const Val shv = m.cvec(Ty::V4U, {0, 8, 16, 24});
+        v0 = s8_to_f32(m, m.vec(Ty::V4U, {q0, q0, q0, q0}) >> shv) * d;
+        v1 = s8_to_f32(m, m.vec(Ty::V4U, {q1, q1, q1, q1}) >> shv) * d;
+    };
+    return k_gemm_2d_64x64x16("gemm_q8_0_gguf", 32, load_a, nb, pb);
+}
+
+// 2D tiled prefill GEMM: GGUF Q4_K (144B, 256 elems/super-block)
+inline std::vector<uint32_t> k_gemm_q4_k_gguf(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    auto load_a = [](Module& m, const Buffer& W, Val w_row_base, Val k16, Val p_ld, Val& v0, Val& v1) {
+        const Val sb = k16 >> 4u;
+        const Val sub8 = (k16 >> 1u) & 7u;  // 0..7 sub-block of 32 elems
+        const Val j = sub8 >> 1u;           // 0..3 chunk of 64 elems
+        const Val hi_nib = sub8 & 1u;       // 0 = low nibbles, 1 = high nibbles
+        const Val half16 = k16 & 1u;        // 0 = l 0..15, 1 = l 16..31
+        const Val bw = (w_row_base + sb) * 36u;
+        const Val w0 = m.load(W[bw]);
+        const Val d = half_to_f32(m, w0);
+        const Val dmin = half_to_f32(m, w0 >> 16u);
+        const Val s0 = m.load(W[bw + 1u]);
+        const Val s1 = m.load(W[bw + 2u]);
+        const Val s2 = m.load(W[bw + 3u]);
+        auto byte = [&](Val k) {
+            const Val w = m.select(k < 4.0, s0, m.select(k < 8.0, s1, s2));
+            return (w >> ((k & 3u) << 3u)) & 255.0;
+        };
+        const Val a = byte(sub8);
+        const Val b = byte(sub8 + 4u);
+        const Val c = byte((sub8 + 4u) & 7u);
+        const Val lowj = sub8 < 4.0;
+        const Val sc = m.to_f32(m.select(lowj, a & 63u, (b & 15u) | ((c >> 6u) << 4u)));
+        const Val mn = m.to_f32(m.select(lowj, b & 63u, (b >> 4u) | ((a >> 6u) << 4u)));
+        const Val dsc = d * sc;
+        const Val ndm = -(dmin * mn);
+        const Val v_ndm = m.vec(Ty::V4F, {ndm, ndm, ndm, ndm});
+        const Val nib_sh = hi_nib << 2u;
+        const Val sh_nib = m.cvec(Ty::V4U, {0, 8, 16, 24}) + m.vec(Ty::V4U, {nib_sh, nib_sh, nib_sh, nib_sh});
+        const Val mask = u4c(m, 15);
+        const Val qb = (((bw + 4u) + (j << 3u)) + (half16 << 2u)) + (p_ld << 1u);
+        const Val q0 = m.load(W[qb]);
+        const Val q1 = m.load(W[qb + 1u]);
+        v0 = (m.to_f32((m.vec(Ty::V4U, {q0, q0, q0, q0}) >> sh_nib) & mask) * dsc) + v_ndm;
+        v1 = (m.to_f32((m.vec(Ty::V4U, {q1, q1, q1, q1}) >> sh_nib) & mask) * dsc) + v_ndm;
+    };
+    return k_gemm_2d_64x64x16("gemm_q4_k_gguf", kGgufQK_K, load_a, nb, pb);
+}
+
+// 2D tiled prefill GEMM: GGUF Q5_K (176B, 256 elems/super-block)
+inline std::vector<uint32_t> k_gemm_q5_k_gguf(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    auto load_a = [](Module& m, const Buffer& W, Val w_row_base, Val k16, Val p_ld, Val& v0, Val& v1) {
+        const Val sb = k16 >> 4u;
+        const Val sub8 = (k16 >> 1u) & 7u;  // 0..7 sub-block (also bit index in qh[l])
+        const Val j = sub8 >> 1u;
+        const Val hi_nib = sub8 & 1u;
+        const Val half16 = k16 & 1u;
+        const Val bw = (w_row_base + sb) * 44u;
+        const Val w0 = m.load(W[bw]);
+        const Val d = half_to_f32(m, w0);
+        const Val dmin = half_to_f32(m, w0 >> 16u);
+        const Val s0 = m.load(W[bw + 1u]);
+        const Val s1 = m.load(W[bw + 2u]);
+        const Val s2 = m.load(W[bw + 3u]);
+        auto byte = [&](Val k) {
+            const Val w = m.select(k < 4.0, s0, m.select(k < 8.0, s1, s2));
+            return (w >> ((k & 3u) << 3u)) & 255.0;
+        };
+        const Val a = byte(sub8);
+        const Val b = byte(sub8 + 4u);
+        const Val c = byte((sub8 + 4u) & 7u);
+        const Val lowj = sub8 < 4.0;
+        const Val sc = m.to_f32(m.select(lowj, a & 63u, (b & 15u) | ((c >> 6u) << 4u)));
+        const Val mn = m.to_f32(m.select(lowj, b & 63u, (b >> 4u) | ((a >> 6u) << 4u)));
+        const Val dsc = d * sc;
+        const Val ndm = -(dmin * mn);
+        const Val v_ndm = m.vec(Ty::V4F, {ndm, ndm, ndm, ndm});
+        const Val sh_byte = m.cvec(Ty::V4U, {0, 8, 16, 24});
+        const Val nib_sh = hi_nib << 2u;
+        const Val sh_nib = sh_byte + m.vec(Ty::V4U, {nib_sh, nib_sh, nib_sh, nib_sh});
+        const Val sub8v = m.vec(Ty::V4U, {sub8, sub8, sub8, sub8});
+        const Val mask15 = u4c(m, 15), one4 = u4c(m, 1), c4 = u4c(m, 4);
+        const Val l_w = (half16 << 2u) + (p_ld << 1u);
+        const Val qhb = (bw + 4u) + l_w;
+        const Val qb = ((bw + 12u) + (j << 3u)) + l_w;
+        auto dq_word = [&](Val i) {
+            const Val q = m.load(W[qb + i]);
+            const Val qhw = m.load(W[qhb + i]);
+            const Val qhv = m.vec(Ty::V4U, {qhw, qhw, qhw, qhw}) >> sh_byte;
+            const Val hb = ((qhv >> sub8v) & one4) << c4;
+            const Val lo = (m.vec(Ty::V4U, {q, q, q, q}) >> sh_nib) & mask15;
+            return (m.to_f32(lo | hb) * dsc) + v_ndm;
+        };
+        v0 = dq_word(m.cu(0));
+        v1 = dq_word(m.cu(1));
+    };
+    return k_gemm_2d_64x64x16("gemm_q5_k_gguf", kGgufQK_K, load_a, nb, pb);
+}
+
+// 2D tiled prefill GEMM: GGUF Q6_K (210B, 256 elems/super-block)
+inline std::vector<uint32_t> k_gemm_q6_k_gguf(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    auto load_a = [](Module& m, const Buffer& W, Val w_row_base, Val k16, Val p_ld, Val& v0, Val& v1) {
+        const Val sb = k16 >> 4u;
+        const Val n = (k16 >> 3u) & 1u;     // half 0/1 of 128 elems
+        const Val grp = (k16 >> 1u) & 3u;   // 0..3 (+0, +32, +64, +96)
+        const Val is = k16 & 1u;            // 0 = l 0..15, 1 = l 16..31
+        const Val l_word = (is << 2u) + (p_ld << 1u);
+
+        const Val g = w_row_base + sb;
+        const Val g105 = g * 105u;  // 210 bytes = 105 half-words (matches Q4_0 g*9 and Q8_0 g*17)
+        const Val wbase = g105 >> 1u;
+        const Val sh = (g & 1u) << 4u;      // 0 or 16
+        auto ld = [&](Val rel_word) { return load_u32_half_aligned(m, W, wbase + rel_word, sh); };
+
+        const Val d = half_to_f32(m, m.load(W[wbase + 52u]) >> sh);
+        const Val sc_idx = ((n << 3u) + (grp << 1u)) + is;
+        const Val sc_w = ld(48u + (sc_idx >> 2u));
+        const Val sc = s8_to_f32(m, sc_w >> ((sc_idx & 3u) << 3u));
+        const Val dsc = d * sc;
+
+        const Val ql_rel = ((n << 4u) + ((grp & 1u) << 3u)) + l_word;
+        const Val qh_rel = (32u + (n << 3u)) + l_word;
+        const Val sh_byte = m.cvec(Ty::V4U, {0, 8, 16, 24});
+        const Val ql_nib_sh = (grp >> 1u) << 2u;
+        const Val sh_nib = sh_byte + m.vec(Ty::V4U, {ql_nib_sh, ql_nib_sh, ql_nib_sh, ql_nib_sh});
+        const Val qh_bit_sh = grp << 1u;
+        const Val qh_shv = m.vec(Ty::V4U, {qh_bit_sh, qh_bit_sh, qh_bit_sh, qh_bit_sh});
+        const Val mask15 = u4c(m, 15), mask3 = u4c(m, 3), c4 = u4c(m, 4);
+        const Val off = f4c(m, 32.0);
+        auto dq_word = [&](Val i) {
+            const Val qlw = ld(ql_rel + i);
+            const Val qhw = ld(qh_rel + i);
+            const Val qlv = (m.vec(Ty::V4U, {qlw, qlw, qlw, qlw}) >> sh_nib) & mask15;
+            const Val qhv = (((m.vec(Ty::V4U, {qhw, qhw, qhw, qhw}) >> sh_byte) >> qh_shv) & mask3) << c4;
+            return (m.to_f32(qlv | qhv) - off) * dsc;
+        };
+        v0 = dq_word(m.cu(0));
+        v1 = dq_word(m.cu(1));
+    };
+    return k_gemm_2d_64x64x16("gemm_q6_k_gguf", kGgufQK_K, load_a, nb, pb);
+}
+
 inline std::vector<uint32_t> k_softmax_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
     Module m("softmax_f32");
     const Buffer x = m.buffer(0, Ty::F32, "x", true);
@@ -1883,7 +2223,14 @@ enum class Kernel : uint32_t {
     add_bias_f32 = 14,
     kv_write_f32 = 15,
     attn_causal_f32 = 16,
-    count = 17,
+    gemm_f32 = 17,
+    gemm_q4_0_gguf = 18,
+    gemm_q4_1_gguf = 19,
+    gemm_q8_0_gguf = 20,
+    gemm_q4_k_gguf = 21,
+    gemm_q5_k_gguf = 22,
+    gemm_q6_k_gguf = 23,
+    count = 24,
 };
 
 struct Shader {
@@ -1899,11 +2246,13 @@ inline const char* kernel_name(Kernel k) {
                                             "attn_decode_f32", "gemv_q4_0_gguf", "gemv_q4_1_gguf",
                                             "gemv_q8_0_gguf",  "gemv_q4_k_gguf",  "gemv_q6_k_gguf",
                                             "gemv_q5_k_gguf",  "rope_batch_f32",  "add_bias_f32",
-                                            "kv_write_f32",    "attn_causal_f32"};
+                                            "kv_write_f32",    "attn_causal_f32", "gemm_f32",
+                                            "gemm_q4_0_gguf",  "gemm_q4_1_gguf",  "gemm_q8_0_gguf",
+                                            "gemm_q4_k_gguf",  "gemm_q5_k_gguf",  "gemm_q6_k_gguf"};
     return names[static_cast<uint32_t>(k)];
 }
 
-// Builds every kernel (uncached). Well under a millisecond for all seventeen on a desktop CPU.
+// Builds every kernel (uncached). Well under a millisecond for all kernels on a desktop CPU.
 inline std::vector<Shader> build_all() {
     std::vector<Shader> out(static_cast<size_t>(Kernel::count));
     for (uint32_t i = 0; i < static_cast<uint32_t>(Kernel::count); ++i) {
@@ -1929,6 +2278,13 @@ inline std::vector<Shader> build_all() {
             case Kernel::add_bias_f32: s.code = k_add_bias_f32(nb, pb); break;
             case Kernel::kv_write_f32: s.code = k_kv_write_f32(nb, pb); break;
             case Kernel::attn_causal_f32: s.code = k_attn_causal_f32(nb, pb); break;
+            case Kernel::gemm_f32: s.code = k_gemm_f32(nb, pb); break;
+            case Kernel::gemm_q4_0_gguf: s.code = k_gemm_q4_gguf(Q4Fmt::GgufQ4_0, nb, pb); break;
+            case Kernel::gemm_q4_1_gguf: s.code = k_gemm_q4_gguf(Q4Fmt::GgufQ4_1, nb, pb); break;
+            case Kernel::gemm_q8_0_gguf: s.code = k_gemm_q8_0_gguf(nb, pb); break;
+            case Kernel::gemm_q4_k_gguf: s.code = k_gemm_q4_k_gguf(nb, pb); break;
+            case Kernel::gemm_q5_k_gguf: s.code = k_gemm_q5_k_gguf(nb, pb); break;
+            case Kernel::gemm_q6_k_gguf: s.code = k_gemm_q6_k_gguf(nb, pb); break;
             case Kernel::count: break;
         }
     }

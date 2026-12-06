@@ -357,7 +357,7 @@ public:
         const wv::DeviceInfo& di = ctx_->info();
         const uint64_t max_tok_bytes = std::max<uint64_t>({uint64_t(D), uint64_t(I), uint64_t(qd)}) * 4ull;
         const int tmax = static_cast<int>(std::max<uint64_t>(
-            1, std::min<uint64_t>({64ull, uint64_t(di.max_wg_count[1]), uint64_t(di.max_wg_count[2]),
+            1, std::min<uint64_t>({128ull, uint64_t(di.max_wg_count[1]), uint64_t(di.max_wg_count[2]),
                                    di.max_storage_buffer_range / std::max<uint64_t>(1, max_tok_bytes)})));
 
         auto dispatch_gemv = [&](int mat_id, wv::BufView xv, wv::BufView yv, bool acc, uint32_t tc) {

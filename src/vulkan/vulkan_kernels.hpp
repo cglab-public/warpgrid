@@ -236,10 +236,12 @@ struct PcRope { uint32_t pos, head_dim, num_heads; };
 struct PcRopeBatch { uint32_t pos0, head_dim, num_heads, rope_dim, mode; float mscale; };
 struct PcKvWrite { uint32_t start_pos, kv_dim, T; };
 struct PcGemv { uint32_t M, K, accumulate; };
+struct PcGemm { uint32_t M, K, T, accumulate; };
 struct PcAttn { uint32_t seq_len, n_heads, n_kv_heads, head_dim; float scale; };
 struct PcAttnCausal { uint32_t start_pos, n_heads, n_kv_heads, head_dim, window; float scale; };
 static_assert(sizeof(PcRmsNorm) == 8 && sizeof(PcRope) == 12 && sizeof(PcRopeBatch) == 24 &&
-              sizeof(PcKvWrite) == 12 && sizeof(PcGemv) == 12 && sizeof(PcAttn) == 20 && sizeof(PcAttnCausal) == 24);
+              sizeof(PcKvWrite) == 12 && sizeof(PcGemv) == 12 && sizeof(PcGemm) == 16 &&
+              sizeof(PcAttn) == 20 && sizeof(PcAttnCausal) == 24);
 
 // Bytes a binding exposes to the shader (range, or the rest of the buffer for VK_WHOLE_SIZE).
 inline uint64_t bound_bytes(const BufView& v) {
@@ -250,7 +252,7 @@ inline uint64_t bound_bytes(const BufView& v) {
 class VkKernels {
 public:
     explicit VkKernels(VkContext& ctx) : ctx_(&ctx) {
-        static_assert(static_cast<uint32_t>(Kernel::count) == 17);
+        static_assert(static_cast<uint32_t>(Kernel::count) == 24);
         const auto& shaders = spirv::shaders();  // built once per process, < 1 ms
         const PushSize push[] = {{Kernel::rmsnorm_f32, sizeof(PcRmsNorm)},   {Kernel::silu_mul_f32, sizeof(PcN)},
                                  {Kernel::rope_f32, sizeof(PcRope)},         {Kernel::gemv_f32, sizeof(PcGemv)},
@@ -260,7 +262,11 @@ public:
                                  {Kernel::gemv_q4_k_gguf, sizeof(PcGemv)},   {Kernel::gemv_q6_k_gguf, sizeof(PcGemv)},
                                  {Kernel::gemv_q5_k_gguf, sizeof(PcGemv)},   {Kernel::rope_batch_f32, sizeof(PcRopeBatch)},
                                  {Kernel::add_bias_f32, sizeof(PcN)},        {Kernel::kv_write_f32, sizeof(PcKvWrite)},
-                                 {Kernel::attn_causal_f32, sizeof(PcAttnCausal)}};
+                                 {Kernel::attn_causal_f32, sizeof(PcAttnCausal)},
+                                 {Kernel::gemm_f32, sizeof(PcGemm)},         {Kernel::gemm_q4_0_gguf, sizeof(PcGemm)},
+                                 {Kernel::gemm_q4_1_gguf, sizeof(PcGemm)},   {Kernel::gemm_q8_0_gguf, sizeof(PcGemm)},
+                                 {Kernel::gemm_q4_k_gguf, sizeof(PcGemm)},   {Kernel::gemm_q5_k_gguf, sizeof(PcGemm)},
+                                 {Kernel::gemm_q6_k_gguf, sizeof(PcGemm)}};
         for (const auto& p : push) {
             const auto& s = shaders[static_cast<uint32_t>(p.k)];
             if (s.push_constant_bytes != p.bytes)
@@ -300,12 +306,23 @@ public:
         auto g = grid_2d((pairs + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
         b.dispatch(pipeline(Kernel::rope_f32), {x, rope_freqs(head_dim, theta)}, &pc, g.first, g.second);
     }
-    // y[t, M] (+)= W[M, K] x[t, K] for t < T   (K % 4 == 0; T = 1 is the single-token GEMV)
+    // y[t, M] (+)= W[M, K] x[t, K] for t < T   (K % 4 == 0; T = 1 is the single-token GEMV;
+    // T >= kPrefillMinT with K % 16 == 0 dispatches the 2D 64x64x16 shared-memory tiled prefill GEMM).
     void gemv_f32(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool accumulate = false,
                   uint32_t T = 1) const {
         if (K % 4) throw std::invalid_argument("gemv_f32: K must be a multiple of 4");
         check_tokens("gemv_f32", x, y, M, K, T);
         if (bound_bytes(W) < uint64_t(M) * K * 4) throw std::invalid_argument("gemv_f32: weight binding smaller than M*K floats");
+        if (M == 0) return;
+        if (T >= spirv::kPrefillMinT && (K % spirv::kPrefillTileK) == 0) {
+            PcGemm pc{M, K, T, accumulate ? 1u : 0u};
+            const uint32_t RM = spirv::kPrefillRowsPerGroup;
+            const uint32_t TN = spirv::kPrefillTileT;
+            auto g = grid_2d((uint64_t(M) + RM - 1) / RM, ctx_->info().max_wg_count[0]);
+            const uint32_t gz = static_cast<uint32_t>((uint64_t(T) + TN - 1) / TN);
+            b.dispatch(pipeline(Kernel::gemm_f32), {W, x, y}, &pc, g.first, g.second, gz);
+            return;
+        }
         PcGemv pc{M, K, accumulate ? 1u : 0u};
         auto g = grid_2d(M, ctx_->info().max_wg_count[0]);
         b.dispatch(pipeline(Kernel::gemv_f32), {W, x, y}, &pc, g.first, g.second, T);
@@ -325,8 +342,9 @@ public:
         gemv_gguf(b, fmt == GgufQ4::Q4_0 ? GgufFmt::Q4_0 : GgufFmt::Q4_1, W, x, y, M, K, accumulate, T);
     }
     // y[t, M] (+)= dequant(W)[M, K] x[t, K] for t < T, W the raw GGUF tensor (any GgufFmt) bound as-is;
-    // K % block_elems == 0 (32, or 256 for Q4_K / Q6_K). The bound range of W must cover
-    // pad4(gguf_fmt_bytes(fmt, M, K)) bytes. T rides on the dispatch z dimension (T <= maxWorkGroupCount.z).
+    // K % block_elems == 0 (32, or 256 for Q4_K / Q5_K / Q6_K). The bound range of W must cover
+    // pad4(gguf_fmt_bytes(fmt, M, K)) bytes. T < kPrefillMinT dispatches batched GEMV (z = T);
+    // T >= kPrefillMinT dispatches the 2D 64x64x16 shared-memory tiled prefill GEMM (z = ceil(T / 64)).
     void gemv_gguf(VkBatch& b, GgufFmt fmt, BufView W, BufView x, BufView y, uint32_t M, uint32_t K,
                    bool accumulate = false, uint32_t T = 1) const {
         const std::string nm = std::string("gemv_") + gguf_fmt_name(fmt) + "_gguf";
@@ -336,6 +354,16 @@ public:
         if (bound_bytes(W) < pad4(gguf_fmt_bytes(fmt, M, K)))
             throw std::invalid_argument(nm + ": weight binding smaller than the padded GGUF tensor");
         check_tokens(nm.c_str(), x, y, M, K, T);
+        if (M == 0) return;
+        if (T >= spirv::kPrefillMinT) {
+            PcGemm pc{M, K, T, accumulate ? 1u : 0u};
+            const uint32_t RM = spirv::kPrefillRowsPerGroup;
+            const uint32_t TN = spirv::kPrefillTileT;
+            auto g = grid_2d((uint64_t(M) + RM - 1) / RM, ctx_->info().max_wg_count[0]);
+            const uint32_t gz = static_cast<uint32_t>((uint64_t(T) + TN - 1) / TN);
+            b.dispatch(pipeline(prefill_kernel_of(fmt)), {W, x, y}, &pc, g.first, g.second, gz);
+            return;
+        }
         PcGemv pc{M, K, accumulate ? 1u : 0u};
         const uint32_t R = spirv::kQ4_0RowsPerGroup;
         auto g = grid_2d((uint64_t(M) + R - 1) / R, ctx_->info().max_wg_count[0]);
@@ -373,6 +401,16 @@ public:
             case GgufFmt::Q4_K: return Kernel::gemv_q4_k_gguf;
             case GgufFmt::Q5_K: return Kernel::gemv_q5_k_gguf;
             default: return Kernel::gemv_q6_k_gguf;
+        }
+    }
+    static Kernel prefill_kernel_of(GgufFmt f) {
+        switch (f) {
+            case GgufFmt::Q4_0: return Kernel::gemm_q4_0_gguf;
+            case GgufFmt::Q4_1: return Kernel::gemm_q4_1_gguf;
+            case GgufFmt::Q8_0: return Kernel::gemm_q8_0_gguf;
+            case GgufFmt::Q4_K: return Kernel::gemm_q4_k_gguf;
+            case GgufFmt::Q5_K: return Kernel::gemm_q5_k_gguf;
+            default: return Kernel::gemm_q6_k_gguf;
         }
     }
     // Batched RoPE (T consecutive tokens starting at pos0), mode=0 NeoX, mode=1 Llama interleaved.
