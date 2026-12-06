@@ -25,6 +25,13 @@ struct Qwen4Nvfp4Weight {
     int K = 0;
 };
 
+struct Qwen4Fp8Weight {
+    uint8_t* fp8 = nullptr;
+    float*   d_scale = nullptr;
+    int N = 0;
+    int K = 0;
+};
+
 struct Qwen4HCWeights {
     __hip_bfloat16* hc_norm = nullptr;               // [hc_count * D]
     __hip_bfloat16* input_mix_weight_down = nullptr; // [hc_lowrank, hc_count * D]
@@ -33,6 +40,10 @@ struct Qwen4HCWeights {
     __hip_bfloat16* down_inj_weight = nullptr;       // [hc_lowrank + hc_count, hc_count * D] stacked for 1-pass prefill GEMM
     __hip_bfloat16* down_inj_swz = nullptr;          // gfx950 wave64 16x16x32 MFMA pre-swizzled down+inj weight
     __hip_bfloat16* up_swz_weight = nullptr;         // gfx950 wave64 16x16x32 MFMA pre-swizzled up weight for fused hc_up_mix
+    uint8_t* down_inj_fp8_swz = nullptr;             // gfx950 wave64 16x16x128 FP8 MFMA pre-swizzled down+inj weight
+    float*   down_inj_fp8_scale = nullptr;
+    uint8_t* up_fp8_swz = nullptr;                   // gfx950 wave64 16x16x128 FP8 MFMA pre-swizzled up weight
+    float*   up_fp8_scale = nullptr;
     Qwen4Nvfp4Weight down_fp4;
     Qwen4Nvfp4Weight up_fp4;
 };
@@ -81,6 +92,8 @@ struct Qwen4LayerWeights {
     Qwen4Nvfp4Weight lin_qkv_fp4;
     Qwen4Nvfp4Weight lin_z_fp4;
     Qwen4Nvfp4Weight lin_out_fp4;
+    Qwen4Fp8Weight   lin_qkvzab_fp8;
+    Qwen4Fp8Weight   lin_out_fp8_w;
 
     // Full attention + QSA indexer
     __hip_bfloat16* attn_q_proj = nullptr; // [8192, 2048]
@@ -98,6 +111,8 @@ struct Qwen4LayerWeights {
     Qwen4Nvfp4Weight attn_v_fp4;
     Qwen4Nvfp4Weight attn_o_fp4;
     Qwen4Nvfp4Weight idx_qk_fp4;
+    Qwen4Fp8Weight   attn_qkvi_fp8;
+    Qwen4Fp8Weight   attn_o_fp8_w;
 
     // MoE router + shared expert
     __hip_bfloat16* moe_gate = nullptr;           // [256, 2048]
@@ -110,6 +125,7 @@ struct Qwen4LayerWeights {
     Qwen4Nvfp4Weight shared_gate_fp4;
     Qwen4Nvfp4Weight shared_up_fp4;
     Qwen4Nvfp4Weight shared_down_fp4;
+    Qwen4Fp8Weight   shared_gu_glogit_fp8;
 
     // MoE NVFP4 routed experts (packed [E, ...])
     uint8_t* w_gate = nullptr;    // [256, 512, 1024]
@@ -303,6 +319,7 @@ public:
         bool valid = false;
     };
     std::unordered_map<uint64_t, LtPlan> lt_bf16_plans;
+    std::unordered_map<uint64_t, LtPlan> lt_fp8_plans;
     hipStream_t stream = nullptr;
 
     // Public knobs matching OpenAIServer<Qwen4Model> and main.cpp
@@ -338,6 +355,9 @@ public:
     __hip_bfloat16* embed_w = nullptr;
     __hip_bfloat16* lm_head_w = nullptr;
     Qwen4Nvfp4Weight lm_head_fp4;
+    Qwen4Fp8Weight   lm_head_fp8_w;
+    uint8_t*         d_act_fp8 = nullptr;
+    float*           d_fp8_one = nullptr;
     Qwen4HCWeights final_hc;
     std::vector<Qwen4LayerWeights> layers;
 
@@ -369,7 +389,7 @@ public:
     __hip_bfloat16* d_hyper_norm = nullptr;
     __hip_bfloat16* d_hc_down = nullptr;
     __hip_bfloat16* d_hc_down_inj = nullptr;
-    float*          d_hc_down_part = nullptr; // [4, max_batch_tokens, 528] split-K partial buffer for hc_down_silu_inj_mfma
+    float*          d_hc_down_part = nullptr; // [8, max_batch_tokens, 528] split-K partial buffer for hc_down_silu_inj_mfma
     __hip_bfloat16* d_hc_up = nullptr;
     __hip_bfloat16* d_hc_inj = nullptr;
     __hip_bfloat16* d_hc_inj_alt = nullptr;
@@ -573,7 +593,10 @@ public:
 private:
     void* gpu_alloc(size_t bytes);
     Qwen4Nvfp4Weight quantize_nvfp4(const __hip_bfloat16* w_bf16, int N, int K);
+    Qwen4Fp8Weight   quantize_fp8(const __hip_bfloat16* w_bf16, int N, int K);
     void gemm_bf16(int M, int N, int K, const __hip_bfloat16* A, const __hip_bfloat16* B, __hip_bfloat16* C);
+    bool gemm_fp8(int M, int N, int K, const uint8_t* A_fp8, const float* d_a_scale,
+                  const Qwen4Fp8Weight& B_fp8, __hip_bfloat16* C);
     void linear_proj(int M, int N, int K, const __hip_bfloat16* A, const __hip_bfloat16* B_bf16,
                      const Qwen4Nvfp4Weight& B_fp4, __hip_bfloat16* C);
     void forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool save_verify_snaps = false);

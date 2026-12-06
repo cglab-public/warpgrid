@@ -8,7 +8,8 @@ namespace ink {
 // Gemma-style (1 + w) RMSNorm, supports grouped normalization (e.g. hc_count=4 groups of group_size=2048)
 void launch_qwen4_rmsnorm(
     const __hip_bfloat16* x, const __hip_bfloat16* w, __hip_bfloat16* out,
-    int rows, int total_dim, int group_size, float eps, hipStream_t stream);
+    int rows, int total_dim, int group_size, float eps, hipStream_t stream,
+    uint8_t* out_fp8 = nullptr);
 
 // Hyper-Connection helpers:
 // 1. Scale by 1/hc_count and apply SiLU in-place on [T, hc_lowrank]
@@ -41,10 +42,33 @@ void launch_qwen4_hc_down_silu_inj_mfma(
     int T, int hc_count, int D, int lowrank, float inv_hc, hipStream_t stream);
 
 // Fused gfx950 MFMA HC up + sigmoid * hyper_norm + stream mean -> mixed_out (zero d_hc_up, zero hc_mix!)
+// Optional mixed_fp8 writes OCP FP8 E4M3 copy alongside BF16 mixed_out with zero extra kernel launch.
 void launch_qwen4_hc_up_mix_mfma(
     const __hip_bfloat16* hc_down, const __hip_bfloat16* w_up_swz,
     const __hip_bfloat16* hyper_norm, __hip_bfloat16* mixed_out,
-    int T, int hc_count, int D, int lowrank, hipStream_t stream);
+    int T, int hc_count, int D, int lowrank, hipStream_t stream,
+    uint8_t* mixed_fp8 = nullptr);
+
+// Pre-swizzle FP8 weight [N, K] into wave64 16x16x128 FP8 MFMA layout [N/16, K/128, 64, 32]
+void launch_qwen4_swizzle_fp8_mfma(
+    const uint8_t* w_in, uint8_t* w_out, int N, int K, hipStream_t stream);
+
+// Fused gfx950 FP8 E4M3 16x16x128 split-K MFMA HC down + SiLU/scale + inject split -> hc_down & hc_inj (& optional hc_down_fp8)
+void launch_qwen4_hc_down_silu_inj_fp8_mfma(
+    const uint8_t* hyper_norm_fp8, const uint8_t* w_down_inj_fp8_swz, const float* d_w_scale,
+    float* d_part_buf, __hip_bfloat16* hc_down, uint8_t* hc_down_fp8, __hip_bfloat16* hc_inj,
+    int T, int hc_count, int D, int lowrank, float inv_hc, hipStream_t stream);
+
+// Fused gfx950 FP8 E4M3 16x16x128 MFMA HC up + sigmoid * hyper_norm + stream mean -> mixed_out (& optional mixed_fp8)
+void launch_qwen4_hc_up_mix_fp8_mfma(
+    const uint8_t* hc_down_fp8, const uint8_t* w_up_fp8_swz, const float* d_w_scale,
+    const __hip_bfloat16* hyper_norm, __hip_bfloat16* mixed_out,
+    int T, int hc_count, int D, int lowrank, hipStream_t stream,
+    uint8_t* mixed_fp8 = nullptr);
+
+// Per-tensor BF16 -> OCP FP8 E4M3 weight quantization (runs once at load time for --fast-fp8)
+void launch_qwen4_quantize_bf16_to_fp8_pertensor(
+    const __hip_bfloat16* src, uint8_t* dst, float* d_scale, size_t n, hipStream_t stream);
 
 // 2. Mix: mixed[t, d] = mean_{s=0..hc-1}( sigmoid(up[t, s*D + d]) * x_norm[t, s*D + d] )
 void launch_qwen4_hc_mix(
@@ -62,7 +86,8 @@ void launch_qwen4_hc_inject_rmsnorm(
     __hip_bfloat16* hyper, const __hip_bfloat16* sub_out,
     const __hip_bfloat16* inj_logits, const __hip_bfloat16* next_norm_w,
     __hip_bfloat16* hyper_norm_out,
-    int T, int hc_count, int D, float eps, hipStream_t stream);
+    int T, int hc_count, int D, float eps, hipStream_t stream,
+    uint8_t* out_fp8 = nullptr);
 
 // Repeat [T, D] -> [T, hc_count * D]
 void launch_qwen4_repeat_hc(
@@ -304,6 +329,44 @@ void launch_qwen4_swizzle_nvfp4_gu_mfma(
     uint8_t* wgu_out, uint8_t* sgu_out,
     int E, int N, int K, hipStream_t stream);
 
+// Pre-swizzle NVFP4 weights & scales into gfx950 wave64 16x16x128 FP8 MFMA layout (--fast-fp8)
+void launch_qwen4_swizzle_nvfp4_gu_k128_mfma(
+    const uint8_t* wg_in, const uint8_t* sg_in,
+    const uint8_t* wu_in, const uint8_t* su_in,
+    uint8_t* wgu_out, uint8_t* sgu_out,
+    int E, int N, int K, hipStream_t stream);
+
+void launch_qwen4_swizzle_nvfp4_dn_k128_mfma(
+    const uint8_t* w_in, const uint8_t* sc_in,
+    uint8_t* w_out, uint8_t* sc_out,
+    int E, int N, int K, hipStream_t stream);
+
+// Lean BM=16 grouped gfx950 FP8xNVFP4 16x16x128 MFMA MoE for --fast-fp8 batched decode (T=8..128)
+void launch_qwen4_moe_nvfp4_grouped_bm16_fp8(
+    const __hip_bfloat16* x_bf16,
+    const uint8_t* x_fp8,
+    uint8_t* x_fp8_scratch,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w_gu_k128, const uint8_t* s_gu_k128, const float* w_gate_gs, const float* w_up_gs,
+    const uint8_t* w_dn_k128, const uint8_t* s_dn_k128, const float* w_down_gs,
+    int32_t* d_exp_offsets,
+    int32_t* d_sorted_tk,
+    int32_t* d_tk_to_sorted,
+    int32_t* d_tile_buf,
+    uint8_t* act_fp8_buf,
+    __hip_bfloat16* d_down_sorted,
+    __hip_bfloat16* out_or_null,
+    const __hip_bfloat16* shared_out,
+    const __hip_bfloat16* shared_glogit,
+    __hip_bfloat16* hyper_inout,
+    const __hip_bfloat16* hc_inj_logits,
+    int hc_count,
+    int T, int E, int D, int inter, int K, hipStream_t stream,
+    int e_start = 0, int e_count = -1,
+    const __hip_bfloat16* shared_act = nullptr,
+    const __hip_bfloat16* shared_down_swz = nullptr,
+    int sh_inter = 0);
+
 // Lean BM=16 grouped MFMA NVFP4 MoE for batched decode (T=8..128, gfx950) with optional fused shared+HC epilogue
 void launch_qwen4_moe_nvfp4_grouped_bm16(
     const __hip_bfloat16* x,
@@ -500,6 +563,38 @@ void launch_qwen4_gated_delta_rule_batch(
     float* const* d_snap_states = nullptr,
     int ab_stride = 0);
 
+// Fully fused L=1 batched DeltaNet: causal_conv1d_silu + gated_delta_rule + rmsnorm_gated (1 launch/layer!)
+void launch_qwen4_deltanet_fused_l1_batch(
+    const __hip_bfloat16* qkvzab,
+    const __hip_bfloat16* conv_w,
+    __hip_bfloat16* const* d_conv_states,
+    const __hip_bfloat16* A_log,
+    const __hip_bfloat16* dt_bias,
+    float* const* d_ssm_states,
+    const __hip_bfloat16* norm_w,
+    __hip_bfloat16* out,
+    int B, int num_k_heads, int num_v_heads, int head_dim, int ksize,
+    float eps, bool use_sigmoid, int in_stride, hipStream_t stream,
+    uint8_t* out_fp8 = nullptr,
+    float* qk_scratch = nullptr);
+
+// Fully fused T=1 single-slot DeltaNet (separate qkv/z/a/b buffers -> 1 launch/layer, -60 launches/step!)
+void launch_qwen4_deltanet_fused_c1(
+    const __hip_bfloat16* qkv,
+    const __hip_bfloat16* z,
+    const __hip_bfloat16* a,
+    const __hip_bfloat16* b,
+    const __hip_bfloat16* conv_w,
+    __hip_bfloat16* conv_state,
+    const __hip_bfloat16* A_log,
+    const __hip_bfloat16* dt_bias,
+    float* ssm_state,
+    const __hip_bfloat16* norm_w,
+    __hip_bfloat16* out,
+    int num_k_heads, int num_v_heads, int head_dim, int ksize,
+    float eps, bool use_sigmoid, hipStream_t stream,
+    float* qk_scratch = nullptr);
+
 void launch_qwen4_attn_qk_prep_batch(
     const __hip_bfloat16* q_proj_out,
     const __hip_bfloat16* k_in,
@@ -511,6 +606,19 @@ void launch_qwen4_attn_qk_prep_batch(
     int Hq, int Hkv, int head_dim, int rotary_dim, float rope_theta, float eps,
     hipStream_t stream,
     int qkv_stride = 0);
+
+// Fused L=1 batched attn_qk_prep + qsa_k_compress (-10 kernel launches/step!)
+void launch_qwen4_attn_qk_prep_and_qsa_l1_batch(
+    const __hip_bfloat16* qkvi,
+    const __hip_bfloat16* q_norm_w, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* q_out, __hip_bfloat16* gate_out,
+    __hip_bfloat16* const* d_k_caches, __hip_bfloat16* const* d_v_caches,
+    const __hip_bfloat16* idx_k_norm_w,
+    __hip_bfloat16* const* d_k_tails, __hip_bfloat16* const* d_comp_ks,
+    int B, const int32_t* d_positions,
+    int Hq, int Hkv, int head_dim, int idx_n_heads, int idx_head_dim,
+    int rotary_dim, int compress_ratio, float rope_theta, float eps,
+    int qkvi_stride, hipStream_t stream);
 
 void launch_qwen4_qsa_k_compress_batch(
     const __hip_bfloat16* idx_qk, const __hip_bfloat16* k_norm_w,
@@ -526,7 +634,8 @@ void launch_qwen4_dense_attn_batch(
     __hip_bfloat16* const* d_k_caches, __hip_bfloat16* const* d_v_caches,
     __hip_bfloat16* out, int B, int L, const int32_t* d_positions,
     int Hq, int Hkv, int head_dim, hipStream_t stream,
-    float* d_split_buf = nullptr, int split_cap_ts = 0);
+    float* d_split_buf = nullptr, int split_cap_ts = 0,
+    uint8_t* out_fp8 = nullptr);
 
 // ---------------------------------------------------------------------------
 // Qwen4 DFlash2 helper kernels

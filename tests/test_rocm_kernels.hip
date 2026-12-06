@@ -3911,6 +3911,299 @@ static void test_qwen4_rocm_batch_concurrency_parity(bool is_gfx950) {
     }
 }
 
+static void test_qwen4_rocm_90pct_climb_parity(bool is_gfx950) {
+    if (!is_gfx950) return;
+    std::mt19937 rng(9090);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+    auto read_bf = [](const __hip_bfloat16* d_ptr, size_t n) {
+        std::vector<__hip_bfloat16> h(n);
+        CHECK_HIP(hipMemcpy(h.data(), d_ptr, n * 2, hipMemcpyDeviceToHost));
+        std::vector<float> f(n);
+        for (size_t i = 0; i < n; ++i) f[i] = h_bf2f(h[i]);
+        return f;
+    };
+
+    // 1. Fused L=1 batched DeltaNet (B=4 2-kernel NT path AND B=18 1-kernel contiguous+NT path) + c=1 2-kernel NT path
+    for (int B : {1, 4, 18}) {
+        const int kh = 4, vh = 8, d = 128, ksize = 4;
+        const int key_dim = kh * d, val_dim = vh * d, qkv_dim = 2 * key_dim + val_dim;
+        const int in_stride = qkv_dim + val_dim + 2 * vh;
+        const float eps = 1e-6f;
+        std::vector<__hip_bfloat16> h_in(B * in_stride), h_cw(qkv_dim * 4), h_A(vh), h_dt(vh), h_nw(d);
+        for (auto& v : h_in) v = h_f2bf(dist(rng));
+        for (auto& v : h_cw) v = h_f2bf(dist(rng));
+        for (auto& v : h_A)  v = h_f2bf(dist(rng));
+        for (auto& v : h_dt) v = h_f2bf(dist(rng));
+        for (auto& v : h_nw) v = h_f2bf(1.0f + dist(rng));
+
+        std::vector<__hip_bfloat16> h_cs(B * 3 * qkv_dim);
+        std::vector<float> h_ssm(B * vh * d * d);
+        for (auto& v : h_cs)  v = h_f2bf(dist(rng));
+        for (auto& v : h_ssm) v = dist(rng) * 0.25f;
+
+        __hip_bfloat16 *d_in, *d_cw, *d_A, *d_dt, *d_nw, *d_conv_tmp, *d_out_ref, *d_out_new;
+        __hip_bfloat16 *d_cs_ref, *d_cs_new;
+        float *d_ssm_ref, *d_ssm_new, *d_qk_scr;
+        CHECK_HIP(hipMalloc(&d_in, h_in.size() * 2));
+        CHECK_HIP(hipMalloc(&d_cw, h_cw.size() * 2));
+        CHECK_HIP(hipMalloc(&d_A, h_A.size() * 2));
+        CHECK_HIP(hipMalloc(&d_dt, h_dt.size() * 2));
+        CHECK_HIP(hipMalloc(&d_nw, h_nw.size() * 2));
+        CHECK_HIP(hipMalloc(&d_conv_tmp, B * qkv_dim * 2));
+        CHECK_HIP(hipMalloc(&d_out_ref, B * val_dim * 2));
+        CHECK_HIP(hipMalloc(&d_out_new, B * val_dim * 2));
+        CHECK_HIP(hipMalloc(&d_cs_ref, h_cs.size() * 2));
+        CHECK_HIP(hipMalloc(&d_cs_new, h_cs.size() * 2));
+        CHECK_HIP(hipMalloc(&d_ssm_ref, h_ssm.size() * 4));
+        CHECK_HIP(hipMalloc(&d_ssm_new, h_ssm.size() * 4));
+        CHECK_HIP(hipMalloc(&d_qk_scr, (size_t)B * 2 * key_dim * 4));
+        CHECK_HIP(hipMemcpy(d_in, h_in.data(), h_in.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_cw, h_cw.data(), h_cw.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_A, h_A.data(), h_A.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_dt, h_dt.data(), h_dt.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_nw, h_nw.data(), h_nw.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_cs_ref, h_cs.data(), h_cs.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_cs_new, h_cs.data(), h_cs.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ssm_ref, h_ssm.data(), h_ssm.size() * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ssm_new, h_ssm.data(), h_ssm.size() * 4, hipMemcpyHostToDevice));
+
+        std::vector<__hip_bfloat16*> h_csp_ref(B), h_csp_new(B);
+        std::vector<float*> h_ssmp_ref(B), h_ssmp_new(B);
+        for (int b = 0; b < B; ++b) {
+            h_csp_ref[b] = d_cs_ref + (size_t)b * 3 * qkv_dim;
+            h_csp_new[b] = d_cs_new + (size_t)b * 3 * qkv_dim;
+            h_ssmp_ref[b] = d_ssm_ref + (size_t)b * vh * d * d;
+            h_ssmp_new[b] = d_ssm_new + (size_t)b * vh * d * d;
+        }
+        __hip_bfloat16 **d_csp_ref, **d_csp_new;
+        float **d_ssmp_ref, **d_ssmp_new;
+        CHECK_HIP(hipMalloc(&d_csp_ref, B * sizeof(__hip_bfloat16*)));
+        CHECK_HIP(hipMalloc(&d_csp_new, B * sizeof(__hip_bfloat16*)));
+        CHECK_HIP(hipMalloc(&d_ssmp_ref, B * sizeof(float*)));
+        CHECK_HIP(hipMalloc(&d_ssmp_new, B * sizeof(float*)));
+        CHECK_HIP(hipMemcpy(d_csp_ref, h_csp_ref.data(), B * sizeof(__hip_bfloat16*), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_csp_new, h_csp_new.data(), B * sizeof(__hip_bfloat16*), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ssmp_ref, h_ssmp_ref.data(), B * sizeof(float*), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ssmp_new, h_ssmp_new.data(), B * sizeof(float*), hipMemcpyHostToDevice));
+
+        // Reference 3-kernel path
+        ink::launch_qwen4_causal_conv1d_silu_batch(d_in, d_cw, d_csp_ref, d_conv_tmp, B, 1, qkv_dim, ksize, nullptr, nullptr, in_stride);
+        ink::launch_qwen4_gated_delta_rule_batch(d_conv_tmp, d_in + qkv_dim + val_dim, d_in + qkv_dim + val_dim + vh,
+                                                 d_A, d_dt, d_ssmp_ref, d_out_ref, B, 1, kh, vh, d, nullptr, nullptr, in_stride);
+        ink::launch_qwen4_rmsnorm_gated(d_out_ref, d_in + qkv_dim, d_nw, d_out_ref, B * vh, d, eps, false, nullptr, in_stride, vh);
+
+        if (B == 1) {
+            ink::launch_qwen4_deltanet_fused_c1(d_in, d_in + qkv_dim, d_in + qkv_dim + val_dim, d_in + qkv_dim + val_dim + vh,
+                                                d_cw, d_cs_new, d_A, d_dt, d_ssm_new, d_nw, d_out_new,
+                                                kh, vh, d, ksize, eps, false, nullptr, d_qk_scr);
+        } else {
+            ink::launch_qwen4_deltanet_fused_l1_batch(d_in, d_cw, d_csp_new, d_A, d_dt, d_ssmp_new, d_nw, d_out_new,
+                                                      B, kh, vh, d, ksize, eps, false, in_stride, nullptr, nullptr, d_qk_scr);
+        }
+        CHECK_HIP(hipDeviceSynchronize());
+        std::string label = (B == 1) ? "qwen4_deltanet_fused_c1_2kern_nt"
+                          : (B <= 16 ? "qwen4_deltanet_fused_l1_batch_2kern_nt" : "qwen4_deltanet_fused_l1_batch_1kern_nt");
+        check_close(label.c_str(), read_bf(d_out_new, B * val_dim), read_bf(d_out_ref, B * val_dim), 2e-2f);
+
+        CHECK_HIP(hipFree(d_in)); CHECK_HIP(hipFree(d_cw)); CHECK_HIP(hipFree(d_A)); CHECK_HIP(hipFree(d_dt));
+        CHECK_HIP(hipFree(d_nw)); CHECK_HIP(hipFree(d_conv_tmp)); CHECK_HIP(hipFree(d_out_ref)); CHECK_HIP(hipFree(d_out_new));
+        CHECK_HIP(hipFree(d_cs_ref)); CHECK_HIP(hipFree(d_cs_new)); CHECK_HIP(hipFree(d_ssm_ref)); CHECK_HIP(hipFree(d_ssm_new));
+        CHECK_HIP(hipFree(d_qk_scr)); CHECK_HIP(hipFree(d_csp_ref)); CHECK_HIP(hipFree(d_csp_new));
+        CHECK_HIP(hipFree(d_ssmp_ref)); CHECK_HIP(hipFree(d_ssmp_new));
+    }
+
+    // 2. 4-wave64 MFMA GQA8 batched dense attention parity vs scalar dense attention
+    {
+        const int B = 4, Hq = 16, Hkv = 2, HD = 256, max_seq = 160;
+        std::vector<int32_t> h_pos = {17, 63, 70, 129};
+        std::vector<__hip_bfloat16> h_q(B * Hq * HD), h_g(B * Hq * HD);
+        std::vector<__hip_bfloat16> h_k(B * max_seq * Hkv * HD), h_v(B * max_seq * Hkv * HD);
+        for (auto& v : h_q) v = h_f2bf(dist(rng));
+        for (auto& v : h_g) v = h_f2bf(dist(rng));
+        for (auto& v : h_k) v = h_f2bf(dist(rng));
+        for (auto& v : h_v) v = h_f2bf(dist(rng));
+
+        __hip_bfloat16 *d_q, *d_g, *d_k, *d_v, *d_out_ref, *d_out_new;
+        float* d_sb; int32_t* d_pos;
+        CHECK_HIP(hipMalloc(&d_q, h_q.size() * 2));
+        CHECK_HIP(hipMalloc(&d_g, h_g.size() * 2));
+        CHECK_HIP(hipMalloc(&d_k, h_k.size() * 2));
+        CHECK_HIP(hipMalloc(&d_v, h_v.size() * 2));
+        CHECK_HIP(hipMalloc(&d_out_ref, B * Hq * HD * 2));
+        CHECK_HIP(hipMalloc(&d_out_new, B * Hq * HD * 2));
+        CHECK_HIP(hipMalloc(&d_sb, (size_t)B * Hq * 32 * 258 * 4));
+        CHECK_HIP(hipMalloc(&d_pos, B * 4));
+        CHECK_HIP(hipMemcpy(d_q, h_q.data(), h_q.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_g, h_g.data(), h_g.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_k, h_k.data(), h_k.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_v, h_v.data(), h_v.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_pos, h_pos.data(), B * 4, hipMemcpyHostToDevice));
+
+        std::vector<__hip_bfloat16*> h_kp(B), h_vp(B);
+        for (int b = 0; b < B; ++b) {
+            h_kp[b] = d_k + (size_t)b * max_seq * Hkv * HD;
+            h_vp[b] = d_v + (size_t)b * max_seq * Hkv * HD;
+        }
+        __hip_bfloat16 **d_kp, **d_vp;
+        CHECK_HIP(hipMalloc(&d_kp, B * sizeof(__hip_bfloat16*)));
+        CHECK_HIP(hipMalloc(&d_vp, B * sizeof(__hip_bfloat16*)));
+        CHECK_HIP(hipMemcpy(d_kp, h_kp.data(), B * sizeof(__hip_bfloat16*), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_vp, h_vp.data(), B * sizeof(__hip_bfloat16*), hipMemcpyHostToDevice));
+
+        ink::launch_qwen4_dense_attn_batch(d_q, d_g, d_kp, d_vp, d_out_ref, B, 1, d_pos, Hq, Hkv, HD, nullptr, nullptr, 0);
+        ink::launch_qwen4_dense_attn_batch(d_q, d_g, d_kp, d_vp, d_out_new, B, 1, d_pos, Hq, Hkv, HD, nullptr, d_sb, B * 32);
+        CHECK_HIP(hipDeviceSynchronize());
+        check_close("qwen4_dense_attn_batch_gqa8_4w_mfma", read_bf(d_out_new, B * Hq * HD), read_bf(d_out_ref, B * Hq * HD), 2e-2f);
+
+        CHECK_HIP(hipFree(d_q)); CHECK_HIP(hipFree(d_g)); CHECK_HIP(hipFree(d_k)); CHECK_HIP(hipFree(d_v));
+        CHECK_HIP(hipFree(d_out_ref)); CHECK_HIP(hipFree(d_out_new)); CHECK_HIP(hipFree(d_sb));
+        CHECK_HIP(hipFree(d_pos)); CHECK_HIP(hipFree(d_kp)); CHECK_HIP(hipFree(d_vp));
+    }
+
+    // 3. FP8 16x16x128 MFMA HC (down_inj + up_mix) parity vs BF16 MFMA HC
+    {
+        const int T = 16, hc = 4, D = 256, hc_D = hc * D, lowrank = 256, n_pad = (lowrank + hc + 15) & ~15;
+        std::vector<__hip_bfloat16> h_hn(T * hc_D), h_wd(n_pad * hc_D, h_f2bf(0.0f)), h_wu(hc_D * lowrank);
+        for (auto& v : h_hn) v = h_f2bf(dist(rng));
+        for (int r = 0; r < lowrank + hc; ++r)
+            for (int c = 0; c < hc_D; ++c) h_wd[r * hc_D + c] = h_f2bf(dist(rng) * 0.1f);
+        for (auto& v : h_wu) v = h_f2bf(dist(rng) * 0.1f);
+
+        __hip_bfloat16 *d_hn, *d_wd, *d_wd_swz, *d_wu, *d_wu_swz, *d_hd_ref, *d_hi_ref, *d_mix_ref, *d_hd_f8o, *d_hi_f8o, *d_mix_f8o;
+        uint8_t *d_hn_f8, *d_wd_f8, *d_wd_f8_swz, *d_wu_f8, *d_wu_f8_swz, *d_hd_f8;
+        float *d_part, *d_wd_sc, *d_wu_sc;
+        CHECK_HIP(hipMalloc(&d_hn, h_hn.size() * 2));
+        CHECK_HIP(hipMalloc(&d_wd, h_wd.size() * 2));
+        CHECK_HIP(hipMalloc(&d_wd_swz, h_wd.size() * 2));
+        CHECK_HIP(hipMalloc(&d_wu, h_wu.size() * 2));
+        CHECK_HIP(hipMalloc(&d_wu_swz, h_wu.size() * 2));
+        CHECK_HIP(hipMalloc(&d_hd_ref, T * lowrank * 2));
+        CHECK_HIP(hipMalloc(&d_hi_ref, T * hc * 2));
+        CHECK_HIP(hipMalloc(&d_mix_ref, T * D * 2));
+        CHECK_HIP(hipMalloc(&d_hd_f8o, T * lowrank * 2));
+        CHECK_HIP(hipMalloc(&d_hi_f8o, T * hc * 2));
+        CHECK_HIP(hipMalloc(&d_mix_f8o, T * D * 2));
+        CHECK_HIP(hipMalloc(&d_hn_f8, T * hc_D));
+        CHECK_HIP(hipMalloc(&d_wd_f8, h_wd.size()));
+        CHECK_HIP(hipMalloc(&d_wd_f8_swz, h_wd.size()));
+        CHECK_HIP(hipMalloc(&d_wu_f8, h_wu.size()));
+        CHECK_HIP(hipMalloc(&d_wu_f8_swz, h_wu.size()));
+        CHECK_HIP(hipMalloc(&d_hd_f8, T * lowrank));
+        CHECK_HIP(hipMalloc(&d_part, 8 * T * n_pad * 4));
+        CHECK_HIP(hipMalloc(&d_wd_sc, 4));
+        CHECK_HIP(hipMalloc(&d_wu_sc, 4));
+        CHECK_HIP(hipMemcpy(d_hn, h_hn.data(), h_hn.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_wd, h_wd.data(), h_wd.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_wu, h_wu.data(), h_wu.size() * 2, hipMemcpyHostToDevice));
+
+        ink::launch_qwen4_swizzle_bf16_mfma(d_wd, d_wd_swz, n_pad, hc_D, nullptr);
+        ink::launch_qwen4_swizzle_bf16_mfma(d_wu, d_wu_swz, hc_D, lowrank, nullptr);
+        ink::launch_qwen4_quantize_bf16_to_fp8_pertensor(d_wd, d_wd_f8, d_wd_sc, h_wd.size(), nullptr);
+        ink::launch_qwen4_swizzle_fp8_mfma(d_wd_f8, d_wd_f8_swz, n_pad, hc_D, nullptr);
+        ink::launch_qwen4_quantize_bf16_to_fp8_pertensor(d_wu, d_wu_f8, d_wu_sc, h_wu.size(), nullptr);
+        ink::launch_qwen4_swizzle_fp8_mfma(d_wu_f8, d_wu_f8_swz, hc_D, lowrank, nullptr);
+
+        // Reuse RMSNorm with zero weight to produce d_hn_f8 cleanly from unit-scale input
+        std::vector<__hip_bfloat16> h_ones_w(hc_D, h_f2bf(0.0f));
+        __hip_bfloat16* d_zw;
+        CHECK_HIP(hipMalloc(&d_zw, hc_D * 2));
+        CHECK_HIP(hipMemcpy(d_zw, h_ones_w.data(), hc_D * 2, hipMemcpyHostToDevice));
+        ink::launch_qwen4_rmsnorm(d_hn, d_zw, d_hn, T, hc_D, D, 1e-6f, nullptr, d_hn_f8);
+
+        ink::launch_qwen4_hc_down_silu_inj_mfma(d_hn, d_wd_swz, d_part, d_hd_ref, d_hi_ref, T, hc, D, lowrank, 0.25f, nullptr);
+        ink::launch_qwen4_hc_up_mix_mfma(d_hd_ref, d_wu_swz, d_hn, d_mix_ref, T, hc, D, lowrank, nullptr);
+
+        ink::launch_qwen4_hc_down_silu_inj_fp8_mfma(d_hn_f8, d_wd_f8_swz, d_wd_sc, d_part, d_hd_f8o, d_hd_f8, d_hi_f8o, T, hc, D, lowrank, 0.25f, nullptr);
+        ink::launch_qwen4_hc_up_mix_fp8_mfma(d_hd_f8, d_wu_f8_swz, d_wu_sc, d_hn, d_mix_f8o, T, hc, D, lowrank, nullptr);
+        CHECK_HIP(hipDeviceSynchronize());
+
+        check_close("qwen4_hc_down_silu_inj_fp8_mfma", read_bf(d_hd_f8o, T * lowrank), read_bf(d_hd_ref, T * lowrank), 1.5e-1f);
+        check_close("qwen4_hc_up_mix_fp8_mfma", read_bf(d_mix_f8o, T * D), read_bf(d_mix_ref, T * D), 8e-2f);
+
+        CHECK_HIP(hipFree(d_hn)); CHECK_HIP(hipFree(d_wd)); CHECK_HIP(hipFree(d_wd_swz));
+        CHECK_HIP(hipFree(d_wu)); CHECK_HIP(hipFree(d_wu_swz)); CHECK_HIP(hipFree(d_hd_ref));
+        CHECK_HIP(hipFree(d_hi_ref)); CHECK_HIP(hipFree(d_mix_ref)); CHECK_HIP(hipFree(d_hd_f8o));
+        CHECK_HIP(hipFree(d_hi_f8o)); CHECK_HIP(hipFree(d_mix_f8o)); CHECK_HIP(hipFree(d_hn_f8));
+        CHECK_HIP(hipFree(d_wd_f8)); CHECK_HIP(hipFree(d_wd_f8_swz)); CHECK_HIP(hipFree(d_wu_f8));
+        CHECK_HIP(hipFree(d_wu_f8_swz)); CHECK_HIP(hipFree(d_hd_f8)); CHECK_HIP(hipFree(d_part));
+        CHECK_HIP(hipFree(d_wd_sc)); CHECK_HIP(hipFree(d_wu_sc)); CHECK_HIP(hipFree(d_zw));
+    }
+
+    // 4. K=128 FP8xNVFP4 Grouped MoE parity vs BF16 Grouped MoE
+    {
+        const int T = 16, E = 8, D = 256, inter = 256, K = 2, hc = 4;
+        std::vector<__hip_bfloat16> hx(T * D), hwg(E * inter * D), hwu(E * inter * D), hwd(E * D * inter);
+        for (auto& v : hx) v = h_f2bf(dist(rng));
+        for (auto& v : hwg) v = h_f2bf(dist(rng) * 0.2f);
+        for (auto& v : hwu) v = h_f2bf(dist(rng) * 0.2f);
+        for (auto& v : hwd) v = h_f2bf(dist(rng) * 0.2f);
+        std::vector<int32_t> hids(T * K);
+        std::vector<float> hwts(T * K), hgs(E, 1.0f);
+        for (int t = 0; t < T; ++t) {
+            hids[t * 2 + 0] = t % E;
+            hids[t * 2 + 1] = (t + 3) % E;
+            hwts[t * 2 + 0] = 0.6f;
+            hwts[t * 2 + 1] = 0.4f;
+        }
+        __hip_bfloat16 *dx, *dwg_bf, *dwu_bf, *dwd_bf, *dact, *ddown_s, *dout_ref, *dout_f8;
+        uint8_t *dwg, *dwg_sc, *dwu, *dwu_sc, *dwd, *dwd_sc;
+        uint8_t *dwgu_64, *dsgu_64, *dwd_64, *dsd_64, *dwgu_128, *dsgu_128, *dwd_128, *dsd_128, *dx_f8;
+        float *dgs, *dwts;
+        int32_t *dids, *doff, *dsorted, *dtk2s, *dtiles;
+        CHECK_HIP(hipMalloc(&dx, hx.size() * 2));
+        CHECK_HIP(hipMalloc(&dwg_bf, hwg.size() * 2)); CHECK_HIP(hipMalloc(&dwu_bf, hwu.size() * 2)); CHECK_HIP(hipMalloc(&dwd_bf, hwd.size() * 2));
+        CHECK_HIP(hipMalloc(&dwg, E * inter * (D / 2))); CHECK_HIP(hipMalloc(&dwg_sc, E * inter * (D / 16)));
+        CHECK_HIP(hipMalloc(&dwu, E * inter * (D / 2))); CHECK_HIP(hipMalloc(&dwu_sc, E * inter * (D / 16)));
+        CHECK_HIP(hipMalloc(&dwd, E * D * (inter / 2))); CHECK_HIP(hipMalloc(&dwd_sc, E * D * (inter / 16)));
+        CHECK_HIP(hipMalloc(&dwgu_64, E * inter * D)); CHECK_HIP(hipMalloc(&dsgu_64, E * inter * (D / 8)));
+        CHECK_HIP(hipMalloc(&dwd_64, E * D * (inter / 2))); CHECK_HIP(hipMalloc(&dsd_64, E * D * (inter / 16)));
+        CHECK_HIP(hipMalloc(&dwgu_128, E * inter * D)); CHECK_HIP(hipMalloc(&dsgu_128, E * inter * (D / 8)));
+        CHECK_HIP(hipMalloc(&dwd_128, E * D * (inter / 2))); CHECK_HIP(hipMalloc(&dsd_128, E * D * (inter / 16)));
+        CHECK_HIP(hipMalloc(&dx_f8, T * D));
+        CHECK_HIP(hipMalloc(&dgs, E * 4)); CHECK_HIP(hipMalloc(&dids, T * K * 4)); CHECK_HIP(hipMalloc(&dwts, T * K * 4));
+        CHECK_HIP(hipMalloc(&doff, (E + 1) * 4)); CHECK_HIP(hipMalloc(&dsorted, T * K * 4));
+        CHECK_HIP(hipMalloc(&dtk2s, T * K * 4)); CHECK_HIP(hipMalloc(&dtiles, (1 + 3 * (T * K + E)) * 4));
+        CHECK_HIP(hipMalloc(&dact, T * K * inter * 2)); CHECK_HIP(hipMalloc(&ddown_s, T * K * D * 2));
+        CHECK_HIP(hipMalloc(&dout_ref, T * D * 2)); CHECK_HIP(hipMalloc(&dout_f8, T * D * 2));
+        CHECK_HIP(hipMemcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dwg_bf, hwg.data(), hwg.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dwu_bf, hwu.data(), hwu.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dwd_bf, hwd.data(), hwd.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dgs, hgs.data(), E * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dids, hids.data(), T * K * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dwts, hwts.data(), T * K * 4, hipMemcpyHostToDevice));
+
+        ink::launch_quantize_bf16_to_nvfp4(dwg_bf, dwg, dwg_sc, E * inter, D, nullptr);
+        ink::launch_quantize_bf16_to_nvfp4(dwu_bf, dwu, dwu_sc, E * inter, D, nullptr);
+        ink::launch_quantize_bf16_to_nvfp4(dwd_bf, dwd, dwd_sc, E * D, inter, nullptr);
+        ink::launch_qwen4_swizzle_nvfp4_gu_mfma(dwg, dwg_sc, dwu, dwu_sc, dwgu_64, dsgu_64, E, inter, D, nullptr);
+        ink::launch_qwen4_swizzle_nvfp4_mfma(dwd, dwd_sc, dwd_64, dsd_64, E, D, inter, nullptr);
+        ink::launch_qwen4_swizzle_nvfp4_gu_k128_mfma(dwg, dwg_sc, dwu, dwu_sc, dwgu_128, dsgu_128, E, inter, D, nullptr);
+        ink::launch_qwen4_swizzle_nvfp4_dn_k128_mfma(dwd, dwd_sc, dwd_128, dsd_128, E, D, inter, nullptr);
+
+        ink::launch_qwen4_moe_nvfp4_grouped_bm16(
+            dx, dids, dwts, dwgu_64, dsgu_64, dgs, dgs, dwd_64, dsd_64, dgs,
+            doff, dsorted, dtk2s, dtiles, dact, ddown_s, dout_ref,
+            nullptr, nullptr, nullptr, nullptr, hc, T, E, D, inter, K, nullptr, 0, E);
+        ink::launch_qwen4_moe_nvfp4_grouped_bm16_fp8(
+            dx, nullptr, dx_f8, dids, dwts, dwgu_128, dsgu_128, dgs, dgs, dwd_128, dsd_128, dgs,
+            doff, dsorted, dtk2s, dtiles, reinterpret_cast<uint8_t*>(dact), ddown_s, dout_f8,
+            nullptr, nullptr, nullptr, nullptr, hc, T, E, D, inter, K, nullptr, 0, E);
+        CHECK_HIP(hipDeviceSynchronize());
+        check_close("qwen4_moe_nvfp4_grouped_bm16_fp8_k128", read_bf(dout_f8, T * D), read_bf(dout_ref, T * D), 8e-2f);
+
+        CHECK_HIP(hipFree(dx)); CHECK_HIP(hipFree(dwg_bf)); CHECK_HIP(hipFree(dwu_bf)); CHECK_HIP(hipFree(dwd_bf));
+        CHECK_HIP(hipFree(dwg)); CHECK_HIP(hipFree(dwg_sc)); CHECK_HIP(hipFree(dwu)); CHECK_HIP(hipFree(dwu_sc));
+        CHECK_HIP(hipFree(dwd)); CHECK_HIP(hipFree(dwd_sc)); CHECK_HIP(hipFree(dwgu_64)); CHECK_HIP(hipFree(dsgu_64));
+        CHECK_HIP(hipFree(dwd_64)); CHECK_HIP(hipFree(dsd_64)); CHECK_HIP(hipFree(dwgu_128)); CHECK_HIP(hipFree(dsgu_128));
+        CHECK_HIP(hipFree(dwd_128)); CHECK_HIP(hipFree(dsd_128)); CHECK_HIP(hipFree(dx_f8));
+        CHECK_HIP(hipFree(dgs)); CHECK_HIP(hipFree(dids)); CHECK_HIP(hipFree(dwts)); CHECK_HIP(hipFree(doff));
+        CHECK_HIP(hipFree(dsorted)); CHECK_HIP(hipFree(dtk2s)); CHECK_HIP(hipFree(dtiles));
+        CHECK_HIP(hipFree(dact)); CHECK_HIP(hipFree(ddown_s)); CHECK_HIP(hipFree(dout_ref)); CHECK_HIP(hipFree(dout_f8));
+    }
+}
+
 int main() {
     hipDeviceProp_t prop{};
     CHECK_HIP(hipGetDeviceProperties(&prop, 0));
@@ -3942,6 +4235,7 @@ int main() {
     test_qwen4_rocm_wave5_fused_parity();
     test_inkling_mi350x_optimizations(prop.warpSize == 64);
     test_qwen4_rocm_batch_concurrency_parity(is_gfx950);
+    test_qwen4_rocm_90pct_climb_parity(is_gfx950);
 
     printf("=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
