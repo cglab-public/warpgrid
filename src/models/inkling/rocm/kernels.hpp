@@ -90,7 +90,7 @@ void launch_ctrl_qkv_3x(
     __hip_bfloat16* pair_buf, __hip_bfloat16* ctrl_h, float* ctrl_tmp,
     __hip_bfloat16* out_base,
     int T, int D, int rank, float eps, hipStream_t stream,
-    bool skip_pair_rms = false);
+    bool skip_pair_rms = false, bool transposed_weights = false);
 
 void launch_bf16_gemv(
     const __hip_bfloat16* X,
@@ -240,7 +240,8 @@ void launch_attn_prep(
     uint8_t* k_cache_fp8 = nullptr, uint8_t* v_cache_fp8 = nullptr,
     float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr,
     const int32_t* block_table = nullptr,
-    __hip_bfloat16* k_bf16_out = nullptr, __hip_bfloat16* v_bf16_out = nullptr);
+    __hip_bfloat16* k_bf16_out = nullptr, __hip_bfloat16* v_bf16_out = nullptr,
+    bool kv_head_major = false);
 
 void launch_qrgs_prep_rel_fused(
     const __hip_bfloat16* qrgs,
@@ -267,7 +268,8 @@ void launch_kv_sconv_prep_fused(
     __hip_bfloat16* snap_k = nullptr, __hip_bfloat16* snap_v = nullptr,
     uint8_t* k_cache_fp8 = nullptr, uint8_t* v_cache_fp8 = nullptr,
     float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr,
-    const __hip_bfloat16* v_in = nullptr);
+    const __hip_bfloat16* v_in = nullptr,
+    bool kv_head_major = false);
 
 void launch_qrgs_kv_local_prep_fused(
     const __hip_bfloat16* qrgs,
@@ -289,7 +291,8 @@ void launch_qrgs_kv_local_prep_fused(
     hipStream_t stream,
     __hip_bfloat16* snap_k = nullptr, __hip_bfloat16* snap_v = nullptr,
     uint8_t* k_cache_fp8 = nullptr, uint8_t* v_cache_fp8 = nullptr,
-    float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr);
+    float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr,
+    int qrgs_stride = 0, int kv_in_stride = 0, bool kv_head_major = false);
 
 void launch_qrgs_kv_global_prep_fused(
     const __hip_bfloat16* k_in, const __hip_bfloat16* k_sconv_proj,
@@ -313,7 +316,8 @@ void launch_qrgs_kv_global_prep_fused(
     hipStream_t stream,
     uint8_t* k_cache_fp8, uint8_t* v_cache_fp8,
     float* k_scale_fp8, float* v_scale_fp8,
-    const int32_t* block_table);
+    const int32_t* block_table,
+    bool kv_head_major = false);
 
 void launch_qrgs_prep_rel_batched(
     const __hip_bfloat16* qrgs,
@@ -327,7 +331,7 @@ void launch_qrgs_prep_rel_batched(
     const int32_t* d_positions, int B, int L, bool is_local,
     int n_heads, int d_rel, int rel_extent,
     float qk_clip, float rel_clip, float log_n_floor, float log_alpha,
-    hipStream_t stream);
+    hipStream_t stream, int qrgs_stride = 0);
 
 void launch_kv_sconv_prep_local_batched(
     const __hip_bfloat16* kv_in,
@@ -339,7 +343,29 @@ void launch_kv_sconv_prep_local_batched(
     int B, int cache_cap, int n_kv_heads, int head_dim,
     float qk_clip, float eps, hipStream_t stream,
     uint8_t* k_cache_fp8_pool = nullptr, uint8_t* v_cache_fp8_pool = nullptr,
-    float* k_scale_fp8_pool = nullptr, float* v_scale_fp8_pool = nullptr);
+    float* k_scale_fp8_pool = nullptr, float* v_scale_fp8_pool = nullptr,
+    int kv_in_stride = 0, bool kv_head_major = false);
+
+void launch_qrgs_kv_local_prep_batched_fused(
+    const __hip_bfloat16* qrgs, int qrgs_stride,
+    const __hip_bfloat16* q_scale,
+    const __hip_bfloat16* r_scale,
+    const __hip_bfloat16* rel_proj,
+    __hip_bfloat16* Q_out,
+    __hip_bfloat16* gate_out,
+    __hip_bfloat16* sinks_out,
+    __hip_bfloat16* rel_logits_out,
+    const __hip_bfloat16* kv_in, int kv_in_stride,
+    const __hip_bfloat16* v_in,
+    const __hip_bfloat16* wk, __hip_bfloat16* sk_pool,
+    const __hip_bfloat16* wv, __hip_bfloat16* sv_pool,
+    __hip_bfloat16* k_cache_pool, __hip_bfloat16* v_cache_pool,
+    const int32_t* d_slot_ids, const int32_t* d_positions,
+    int B, int cache_cap, int n_heads, int n_kv_heads, int d_rel, int rel_extent,
+    float qk_clip, float rel_clip, float eps, hipStream_t stream,
+    uint8_t* k_cache_fp8_pool = nullptr, uint8_t* v_cache_fp8_pool = nullptr,
+    float* k_scale_fp8_pool = nullptr, float* v_scale_fp8_pool = nullptr,
+    bool kv_head_major = false);
 
 void launch_attn_prep_kv_only(
     const __hip_bfloat16* K_in,
@@ -352,7 +378,8 @@ void launch_attn_prep_kv_only(
     uint8_t* k_cache_fp8 = nullptr, uint8_t* v_cache_fp8 = nullptr,
     float* k_scale_fp8 = nullptr, float* v_scale_fp8 = nullptr,
     const int32_t* block_table = nullptr,
-    __hip_bfloat16* k_bf16_out = nullptr, __hip_bfloat16* v_bf16_out = nullptr);
+    __hip_bfloat16* k_bf16_out = nullptr, __hip_bfloat16* v_bf16_out = nullptr,
+    bool kv_head_major = false);
 
 void launch_attn_prep_batched(
     __hip_bfloat16* Q,
@@ -371,7 +398,8 @@ void launch_attn_prep_batched(
     hipStream_t stream,
     uint8_t* k_cache_fp8_pool = nullptr, uint8_t* v_cache_fp8_pool = nullptr,
     float* k_scale_fp8_pool = nullptr, float* v_scale_fp8_pool = nullptr,
-    const int32_t* block_tables = nullptr, int max_blocks_per_seq = 0);
+    const int32_t* block_tables = nullptr, int max_blocks_per_seq = 0,
+    bool kv_head_major = false);
 
 void launch_attention(
     const __hip_bfloat16* Q,
@@ -387,7 +415,8 @@ void launch_attention(
     hipStream_t stream,
     const uint8_t* k_cache_fp8 = nullptr, const uint8_t* v_cache_fp8 = nullptr,
     const float* k_scale_fp8 = nullptr, const float* v_scale_fp8 = nullptr,
-    const int32_t* block_table = nullptr);
+    const int32_t* block_table = nullptr,
+    bool kv_head_major = false);
 
 void launch_attention_batched(
     const __hip_bfloat16* Q,
@@ -405,7 +434,8 @@ void launch_attention_batched(
     const uint8_t* k_cache_fp8_pool = nullptr, const uint8_t* v_cache_fp8_pool = nullptr,
     const float* k_scale_fp8_pool = nullptr, const float* v_scale_fp8_pool = nullptr,
     const int32_t* block_tables = nullptr, int max_blocks_per_seq = 0,
-    float* split_scratch = nullptr);
+    float* split_scratch = nullptr,
+    bool kv_head_major = false);
 
 void launch_moe_router_topk_only(
     const float* logits,
@@ -802,5 +832,107 @@ void launch_vision_scatter_embeds(
 
 void launch_reset_conv_states_slot(
     __hip_bfloat16* const* d_ptrs, int slot_id, int kv_dim, int D, int n_visits, hipStream_t stream);
+
+void launch_inkling_swizzle_bf16_mfma(
+    const __hip_bfloat16* w_in, __hip_bfloat16* w_out, int N, int K, hipStream_t stream);
+
+void launch_inkling_swizzle_nvfp4_w13_mfma(
+    const uint8_t* w13_in, const uint8_t* sc13_in,
+    uint8_t* w13_swz, uint8_t* sc13_swz,
+    int E, int inter, int D, hipStream_t stream);
+
+void launch_inkling_swizzle_nvfp4_w2_mfma(
+    const uint8_t* w2_in, const uint8_t* sc2_in,
+    uint8_t* w2_swz, uint8_t* sc2_swz,
+    int E, int D, int inter, hipStream_t stream);
+
+void launch_inkling_swizzle_mxfp8_w13_mfma(
+    const uint8_t* w13_in, const uint8_t* sc13_in,
+    uint8_t* w13_swz, uint8_t* sc13_swz,
+    int E, int inter, int D, hipStream_t stream);
+
+void launch_inkling_swizzle_mxfp8_w2_mfma(
+    const uint8_t* w2_in, const uint8_t* sc2_in,
+    uint8_t* w2_swz, uint8_t* sc2_swz,
+    int E, int D, int inter, hipStream_t stream);
+
+void launch_inkling_quantize_mxfp8_to_nvfp4(
+    const uint8_t* w_e4m3, const uint8_t* sc_ue8m0,
+    uint8_t* w_fp4, uint8_t* sc_e4m3, float* amax_out, float* denom_out,
+    int E, int N, int K, hipStream_t stream);
+
+void launch_inkling_router_b1(
+    const __hip_bfloat16* x, const __hip_bfloat16* gate_weight, const float* gate_bias,
+    float* logits_scratch, int32_t* topk_ids, float* topk_weights,
+    int D, int E, int K, float route_scale, hipStream_t stream);
+
+void launch_inkling_router_mfma_topk_tiles(
+    const __hip_bfloat16* x, const __hip_bfloat16* gate_swz, const float* gate_bias,
+    float* logits_scratch, int32_t* topk_ids, float* topk_weights,
+    int32_t* tok_idx, float* gammas,
+    int32_t* tile_expert, int32_t* tile_m_off, int32_t* tile_m_len,
+    int32_t* d_num_tiles, int32_t* inv_idx,
+    int T, int D, int E, int K, int m_tile, float route_scale, hipStream_t stream);
+
+void launch_inkling_moe_nvfp4_direct_mfma(
+    const __hip_bfloat16* x,
+    const int32_t* tok_idx, const float* gammas,
+    const int32_t* tile_expert, const int32_t* tile_m_off, const int32_t* tile_m_len,
+    const int32_t* d_num_tiles, int max_tiles,
+    const uint8_t* w13_swz, const uint8_t* w13_sc_swz, const float* w13_amax, const float* w13_denom,
+    const uint8_t* w2_swz, const uint8_t* w2_sc_swz, const float* w2_amax, const float* w2_denom,
+    __hip_bfloat16* act_bf16, __hip_bfloat16* y_exp_bf16,
+    int D, int inter, float gate_cap, float up_cap, hipStream_t stream);
+
+void launch_inkling_moe_mxfp8_direct_mfma(
+    const __hip_bfloat16* x,
+    const int32_t* tok_idx, const float* gammas,
+    const int32_t* tile_expert, const int32_t* tile_m_off, const int32_t* tile_m_len,
+    const int32_t* d_num_tiles, int max_tiles,
+    const uint8_t* w13_swz, const uint8_t* w13_sc_swz,
+    const uint8_t* w2_swz, const uint8_t* w2_sc_swz,
+    __hip_bfloat16* act_bf16, __hip_bfloat16* y_exp_bf16,
+    int D, int inter, float gate_cap, float up_cap, hipStream_t stream);
+
+void launch_inkling_moe_nvfp4_b1_swz(
+    const __hip_bfloat16* x, const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w13_swz, const uint8_t* w13_sc_swz, const float* w13_amax, const float* w13_denom,
+    const uint8_t* w2_swz, const uint8_t* w2_sc_swz, const float* w2_amax, const float* w2_denom,
+    __hip_bfloat16* act_bf16, __hip_bfloat16* out,
+    int D, int inter, int K, float gate_cap, float up_cap, hipStream_t stream,
+    const __hip_bfloat16* sconv_w = nullptr, __hip_bfloat16* sconv_state = nullptr,
+    const __hip_bfloat16* add_a = nullptr, const __hip_bfloat16* add_b = nullptr);
+
+void launch_inkling_moe_mxfp8_b1_swz(
+    const __hip_bfloat16* x, const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w13_swz, const uint8_t* w13_sc_swz,
+    const uint8_t* w2_swz, const uint8_t* w2_sc_swz,
+    __hip_bfloat16* act_bf16, __hip_bfloat16* out,
+    int D, int inter, int K, float gate_cap, float up_cap, hipStream_t stream,
+    const __hip_bfloat16* sconv_w = nullptr, __hip_bfloat16* sconv_state = nullptr,
+    const __hip_bfloat16* add_a = nullptr, const __hip_bfloat16* add_b = nullptr);
+
+void launch_inkling_swizzle_nvfp4_dense_mfma(
+    const uint8_t* w_in, const uint8_t* sc_in,
+    uint8_t* w_swz, uint8_t* sc_swz,
+    int N, int K, hipStream_t stream);
+
+void launch_inkling_nvfp4_dense_mfma(
+    const __hip_bfloat16* x, const uint8_t* w_swz, const uint8_t* sc_swz,
+    __hip_bfloat16* y, int M, int N, int K, hipStream_t stream,
+    int y_stride = 0,
+    const __hip_bfloat16* sconv_w = nullptr,
+    __hip_bfloat16* sconv_state_pool = nullptr,
+    const int32_t* d_slot_ids = nullptr);
+
+void launch_inkling_nvfp4_head_mfma_fp32(
+    const __hip_bfloat16* x, const uint8_t* w_swz, const uint8_t* sc_swz,
+    float* y, int M, int N, int K, hipStream_t stream);
+
+void launch_bf16_gemm_triple_mfma_gfx950(
+    const __hip_bfloat16* x0, const __hip_bfloat16* w0, __hip_bfloat16* y0, int N0,
+    const __hip_bfloat16* x1, const __hip_bfloat16* w1, __hip_bfloat16* y1, int N1,
+    const __hip_bfloat16* x2, const __hip_bfloat16* w2, __hip_bfloat16* y2, int N2,
+    int M, int K, hipStream_t stream);
 
 }
