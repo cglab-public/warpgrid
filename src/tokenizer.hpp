@@ -1129,7 +1129,7 @@ public:
             return false;
         };
 
-        std::string effort_str = "0.7";
+        std::string effort_str = "0.9";
         bool effort_set = false;
         if (req.contains("reasoning_effort")) {
             effort_set = parse_reasoning_effort(req["reasoning_effort"], effort_str);

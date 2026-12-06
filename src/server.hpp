@@ -2,6 +2,7 @@
 #include "auth.hpp"
 #include "dashboard_html.hpp"
 #include "json.hpp"
+#include "loop_guard.hpp"
 #include "prefill_scout.hpp"
 #include "prefix_cache.hpp"
 #include "sampling.hpp"
@@ -72,6 +73,9 @@ class OpenAIServer {
     int default_thinking_budget_ = 0;
     bool verbose_ = false;
     bool loop_stop_ = true;
+    LoopAction loop_action_ = LoopAction::Stop;
+    bool loop_nudge_ = false;
+    int loop_tool_threshold_ = 3;
     bool dashboard_enabled_ = false;
     std::string dashboard_cors_origin_;
     std::vector<uint8_t> dry_breaker_table_;
@@ -1419,14 +1423,94 @@ class OpenAIServer {
         }
         st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
         st->max_tokens = clamped_max_tokens;
+
+        bool loop_nudge_applied = false;
+        SessionLoopResult session_loop_res;
+        if (loop_stop_ && req.contains("messages") && req["messages"].is_array()) {
+            session_loop_res = SessionLoopAnalyzer::analyze(req["messages"], loop_tool_threshold_);
+            if (session_loop_res.triggered) {
+                const char* act_str = loop_action_name(loop_action_);
+                fprintf(stderr, "[warpgrid] warn: session_loop req#%llu prompt=%d tier=%s repeats=%d action=%s detail=\"%s\"\n",
+                        (unsigned long long)st->req_id, prompt_len, session_loop_res.tier.c_str(),
+                        session_loop_res.repeats, act_str, session_loop_res.detail.c_str());
+                std::string extra_hdr = "X-WarpGrid-Loop-Detected: "
+                    + SessionLoopAnalyzer::format_header_value(session_loop_res.tier, session_loop_res.repeats, act_str)
+                    + "\r\n";
+                if (loop_action_ == LoopAction::ContextError) {
+                    metrics_.on_request_error();
+                    send_json(fd, 400,
+                              SessionLoopAnalyzer::format_context_error_json(
+                                  session_loop_res.tier, session_loop_res.repeats, session_loop_res.detail),
+                              extra_hdr);
+                    return;
+                }
+                std::string notice = (loop_action_ == LoopAction::CompactHint)
+                    ? ("[warpgrid] Loop detected (" + session_loop_res.detail + "). Compacting context or changing approach is recommended.")
+                    : ("[warpgrid] Stopped repetition loop (" + session_loop_res.detail + ").");
+                json::Value loop_meta = SessionLoopAnalyzer::make_loop_json(
+                    session_loop_res.tier, session_loop_res.repeats, act_str, session_loop_res.detail);
+                if (stream) {
+                    std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                                      "Cache-Control: no-cache\r\nConnection: close\r\n" + extra_hdr + "\r\n";
+                    if (!send_all(fd, hdr)) return;
+                    std::string c1 = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
+                        + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":"
+                        + json::escape_str(notice) + "},\"finish_reason\":null}]}";
+                    send_all(fd, "data: " + c1 + "\n\n");
+                    std::string c2 = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
+                        + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],"
+                        + "\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_len)
+                        + ",\"completion_tokens\":0,\"total_tokens\":" + std::to_string(prompt_len)
+                        + ",\"prompt_tokens_details\":{\"cached_tokens\":0}},\"warpgrid_loop\":" + json::dump(loop_meta) + "}";
+                    send_all(fd, "data: " + c2 + "\n\ndata: [DONE]\n\n");
+                } else {
+                    json::Value msg;
+                    msg["role"] = json::Value{json::Value::String, false, 0, "assistant"};
+                    msg["content"] = json::Value{json::Value::String, false, 0, notice};
+                    json::Value choice;
+                    choice["index"] = json::Value{json::Value::Number, false, 0};
+                    choice["message"] = std::move(msg);
+                    choice["finish_reason"] = json::Value{json::Value::String, false, 0, "stop"};
+                    json::Value resp;
+                    resp["id"] = json::Value{json::Value::String, false, 0, "chatcmpl-warpgrid"};
+                    resp["object"] = json::Value{json::Value::String, false, 0, "chat.completion"};
+                    resp["model"] = json::Value{json::Value::String, false, 0, served_name_};
+                    resp["choices"].type = json::Value::Array;
+                    resp["choices"].arr.push_back(std::move(choice));
+                    resp["usage"]["prompt_tokens"] = json::Value{json::Value::Number, false, (double)prompt_len};
+                    resp["usage"]["completion_tokens"] = json::Value{json::Value::Number, false, 0.0};
+                    resp["usage"]["total_tokens"] = json::Value{json::Value::Number, false, (double)prompt_len};
+                    resp["usage"]["prompt_tokens_details"]["cached_tokens"] = json::Value{json::Value::Number, false, 0.0};
+                    resp["warpgrid_loop"] = std::move(loop_meta);
+                    send_json(fd, 200, json::dump(resp), extra_hdr);
+                }
+                return;
+            }
+            if (session_loop_res.warn && loop_nudge_) {
+                st->temperature = std::max(st->temperature, 1.0f);
+                st->top_p = 1.0f;
+                st->min_p = 0.0f;
+                loop_nudge_applied = true;
+                fprintf(stderr, "[warpgrid] info: loop_nudge req#%llu tier=%s repeats=%d -> temp=%.2f top_p=1.00 min_p=0.00\n",
+                        (unsigned long long)st->req_id, session_loop_res.tier.c_str(),
+                        session_loop_res.repeats, st->temperature);
+            }
+        }
+
         if (verbose_) {
             fprintf(stderr, "[warpgrid-v] req#%llu start prompt=%d max_tokens=%d temp=%.2f top_p=%.2f stream=%d\n",
                     (unsigned long long)st->req_id, prompt_len, st->max_tokens, st->temperature, st->top_p, (int)stream);
         }
 
         if (stream) {
+            std::string extra_hdr;
+            if (loop_nudge_applied) {
+                extra_hdr = "X-WarpGrid-Loop-Detected: "
+                    + SessionLoopAnalyzer::format_header_value(session_loop_res.tier, session_loop_res.repeats, "nudge")
+                    + "\r\n";
+            }
             std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                              "Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                              "Cache-Control: no-cache\r\nConnection: close\r\n" + extra_hdr + "\r\n";
             if (!send_all(fd, hdr)) return;
         }
 
@@ -1541,6 +1625,7 @@ class OpenAIServer {
 
         bool client_ok = true;
         bool loop_stopped = false;
+        LoopDetection intra_loop_det;
         RepetitionLoopDetector loop_detector;
         double ttft_ms = 0.0;
         bool got_first = false;
@@ -1659,10 +1744,11 @@ class OpenAIServer {
                 LoopDetection ld = loop_detector.push(tid);
                 if (ld.triggered) {
                     int sid = st->assigned_slot.load(std::memory_order_acquire);
-                    fprintf(stderr, "[warpgrid] warn: loop_stop req#%llu slot=%d gen=%d mode=%s period=%d repeats=%d tail=\"%s\"\n",
+                    fprintf(stderr, "[warpgrid] warn: loop_stop req#%llu slot=%d gen=%d mode=%s kind=%s period=%d repeats=%d tail=\"%s\"\n",
                             (unsigned long long)st->req_id, sid, completion_tokens,
-                            parse_mode_name(mode), ld.period, ld.repeats,
+                            parse_mode_name(mode), ld.ngram ? "ngram" : "periodic", ld.period, ld.repeats,
                             format_log_snippet(recent_tail, 160).c_str());
+                    intra_loop_det = ld;
                     loop_stopped = true;
                     break;
                 }
@@ -1743,13 +1829,42 @@ class OpenAIServer {
         }
         record_telemetry(false, loop_stopped ? "loop_stop" : finish_reason);
 
+        bool has_loop_meta = loop_stopped || loop_nudge_applied;
+        json::Value loop_meta;
+        std::string loop_hdr;
+        if (loop_stopped) {
+            std::string tier = intra_loop_det.ngram ? "intra_gen_ngram" : "intra_gen";
+            std::string det = (intra_loop_det.ngram ? "16-tok ngram x" : "period=" + std::to_string(intra_loop_det.period) + " x")
+                + std::to_string(intra_loop_det.repeats);
+            if (!stream && loop_action_ == LoopAction::ContextError) {
+                metrics_.on_request_error();
+                std::string err_hdr = "X-WarpGrid-Loop-Detected: "
+                    + SessionLoopAnalyzer::format_header_value(tier, intra_loop_det.repeats, "context-error") + "\r\n";
+                send_json(fd, 400, SessionLoopAnalyzer::format_context_error_json(tier, intra_loop_det.repeats, det), err_hdr);
+                return;
+            }
+            // Streaming responses already committed HTTP 200 headers; report the action actually performed.
+            std::string act = (stream && loop_action_ == LoopAction::ContextError)
+                ? "stop"
+                : std::string(loop_action_name(loop_action_));
+            loop_meta = SessionLoopAnalyzer::make_loop_json(tier, intra_loop_det.repeats, act, det);
+            loop_hdr = "X-WarpGrid-Loop-Detected: "
+                + SessionLoopAnalyzer::format_header_value(tier, intra_loop_det.repeats, act) + "\r\n";
+        } else if (loop_nudge_applied) {
+            loop_meta = SessionLoopAnalyzer::make_loop_json(
+                session_loop_res.tier, session_loop_res.repeats, "nudge", session_loop_res.detail);
+            loop_hdr = "X-WarpGrid-Loop-Detected: "
+                + SessionLoopAnalyzer::format_header_value(session_loop_res.tier, session_loop_res.repeats, "nudge") + "\r\n";
+        }
+
         if (stream) {
             std::string end_chunk = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
                 + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
                 + json::escape_str(finish_reason) + "}],\"usage\":{\"prompt_tokens\":"
                 + std::to_string(prompt_len) + ",\"completion_tokens\":" + std::to_string(completion_tokens)
                 + ",\"total_tokens\":" + std::to_string(prompt_len + completion_tokens)
-                + ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(st->cached_tokens) + "}}}";
+                + ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(st->cached_tokens) + "}}"
+                + (has_loop_meta ? (",\"warpgrid_loop\":" + json::dump(loop_meta)) : "") + "}";
             send_all(fd, "data: " + end_chunk + "\n\ndata: [DONE]\n\n");
         } else {
             json::Value msg;
@@ -1778,7 +1893,10 @@ class OpenAIServer {
             resp["usage"]["completion_tokens"] = json::Value{json::Value::Number, false, (double)completion_tokens};
             resp["usage"]["total_tokens"] = json::Value{json::Value::Number, false, (double)(prompt_len + completion_tokens)};
             resp["usage"]["prompt_tokens_details"]["cached_tokens"] = json::Value{json::Value::Number, false, (double)st->cached_tokens};
-            send_json(fd, 200, json::dump(resp));
+            if (has_loop_meta) {
+                resp["warpgrid_loop"] = std::move(loop_meta);
+            }
+            send_json(fd, 200, json::dump(resp), loop_hdr);
         }
     }
 
@@ -1858,7 +1976,10 @@ public:
                  int default_dry_allowed_length = kDefaultDryAllowedLength,
                  int default_dry_penalty_last_n = kDefaultDryPenaltyLastN,
                  bool dashboard_enabled = false,
-                 std::string dashboard_cors_origin = "")
+                 std::string dashboard_cors_origin = "",
+                 LoopAction loop_action = LoopAction::Stop,
+                 bool loop_nudge = false,
+                 int loop_tool_threshold = 3)
         : model_(m),
           tok_(t),
           served_name_(std::move(name)),
@@ -1874,6 +1995,9 @@ public:
           default_thinking_budget_(std::max(0, default_thinking_budget)),
           verbose_(verbose),
           loop_stop_(loop_stop),
+          loop_action_(loop_action),
+          loop_nudge_(loop_nudge),
+          loop_tool_threshold_(std::max(2, loop_tool_threshold)),
           dashboard_enabled_(dashboard_enabled),
           dashboard_cors_origin_(std::move(dashboard_cors_origin)),
           dry_breaker_table_(t.build_dry_breaker_table()),
@@ -1922,12 +2046,13 @@ public:
             throw std::runtime_error("bind failed on port " + std::to_string(port_));
         }
         ::listen(sfd, 128);
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s, thinking_budget=%d)\n",
+        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d)\n",
                 port_, served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
                 dashboard_enabled_ ? "ON (/dashboard)" : "OFF",
                 default_temp_, default_top_p_, default_min_p_,
                 default_dry_multiplier_, default_dry_base_, default_dry_allowed_length_, default_dry_penalty_last_n_,
                 verbose_ ? "ON" : "OFF", loop_stop_ ? "ON" : "OFF",
+                loop_action_name(loop_action_), loop_nudge_ ? "ON" : "OFF", loop_tool_threshold_,
                 default_thinking_budget_);
         while (true) {
             int cfd = ::accept(sfd, nullptr, nullptr);

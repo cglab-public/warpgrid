@@ -9175,6 +9175,170 @@ static void test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels() {
 #endif
 }
 
+static void test_loop_guard_intra_gen_ngram_and_session_analyzer() {
+    // 1. Tier-1 intra-gen 16-token n-gram repeat (catches >64-tok paragraph loops)
+    {
+        ink::RepetitionLoopDetector det;
+        bool triggered = false;
+        ink::LoopDetection last;
+        // Repeat a 72-token paragraph 6 times (period=72 > 64 so exact periodic check won't fire)
+        for (int rep = 0; rep < 7 && !triggered; ++rep) {
+            for (int i = 0; i < 72; ++i) {
+                last = det.push(1000 + i);
+                if (last.triggered) { triggered = true; break; }
+            }
+        }
+        EXPECT_TRUE(triggered);
+        EXPECT_TRUE(last.ngram);
+        EXPECT_EQ(last.period, 16);
+        EXPECT_TRUE(last.repeats >= 6);
+    }
+    // 2. Tier-1 zero false positive on realistic code/table with varied lines
+    {
+        ink::RepetitionLoopDetector det;
+        bool triggered = false;
+        for (int row = 0; row < 40; ++row) {
+            int32_t line[10] = {10, 20, 30 + row, 40, 50 + (row * 7), 60, 70 + (row % 5), 80, 90 + row, 100};
+            for (int j = 0; j < 10; ++j) {
+                if (det.push(line[j]).triggered) triggered = true;
+            }
+        }
+        EXPECT_TRUE(!triggered);
+    }
+    // 3. Tier-2A exact tool-call repeat: warn at 2x, trigger at 3x (same tool output)
+    {
+        auto msgs2 = json::parse(R"([
+            {"role":"user","content":"fix main.cpp"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n foo src/main.cpp\"}"}}]},
+            {"role":"tool","tool_call_id":"c1","name":"bash","content":"10: foo"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"c2","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n foo src/main.cpp\"}"}}]},
+            {"role":"tool","tool_call_id":"c2","name":"bash","content":"10: foo"}
+        ])");
+        auto r2 = ink::SessionLoopAnalyzer::analyze(msgs2, 3);
+        EXPECT_TRUE(!r2.triggered);
+        EXPECT_TRUE(r2.warn);
+        EXPECT_EQ(r2.tier, std::string("session_tool_repeat"));
+        EXPECT_EQ(r2.repeats, 2);
+
+        auto msgs3 = json::parse(R"([
+            {"role":"user","content":"fix main.cpp"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n foo src/main.cpp\"}"}}]},
+            {"role":"tool","tool_call_id":"c1","name":"bash","content":"10: foo"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"c2","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n foo src/main.cpp\"}"}}]},
+            {"role":"tool","tool_call_id":"c2","name":"bash","content":"10: foo"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"c3","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n foo src/main.cpp\"}"}}]},
+            {"role":"tool","tool_call_id":"c3","name":"bash","content":"10: foo"}
+        ])");
+        auto r3 = ink::SessionLoopAnalyzer::analyze(msgs3, 3);
+        EXPECT_TRUE(r3.triggered);
+        EXPECT_EQ(r3.tier, std::string("session_tool_repeat"));
+        EXPECT_EQ(r3.repeats, 3);
+    }
+    // 4. Tool-result diff guard: identical polling command with CHANGING output does NOT trigger at 3x
+    {
+        auto msgs_poll = json::parse(R"([
+            {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"tail -n 5 build.log\"}"}}]},
+            {"role":"tool","tool_call_id":"c1","name":"bash","content":"step 1/3"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"c2","type":"function","function":{"name":"bash","arguments":"{\"command\":\"tail -n 5 build.log\"}"}}]},
+            {"role":"tool","tool_call_id":"c2","name":"bash","content":"step 2/3"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"c3","type":"function","function":{"name":"bash","arguments":"{\"command\":\"tail -n 5 build.log\"}"}}]},
+            {"role":"tool","tool_call_id":"c3","name":"bash","content":"step 3/3"}
+        ])");
+        auto rp = ink::SessionLoopAnalyzer::analyze(msgs_poll, 3);
+        EXPECT_TRUE(!rp.triggered);
+    }
+    // 5. Tier-2A 2-step cycle (A, B, A, B, A, B)
+    {
+        auto msgs_cyc = json::parse(R"([
+            {"role":"assistant","content":"","tool_calls":[{"id":"1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep a src/x.cpp\"}"}}]},
+            {"role":"tool","tool_call_id":"1","name":"bash","content":"a"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"2","type":"function","function":{"name":"bash","arguments":"{\"command\":\"sed -n 1,20p src/x.cpp\"}"}}]},
+            {"role":"tool","tool_call_id":"2","name":"bash","content":"b"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"3","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep a src/x.cpp\"}"}}]},
+            {"role":"tool","tool_call_id":"3","name":"bash","content":"a"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"4","type":"function","function":{"name":"bash","arguments":"{\"command\":\"sed -n 1,20p src/x.cpp\"}"}}]},
+            {"role":"tool","tool_call_id":"4","name":"bash","content":"b"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"5","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep a src/x.cpp\"}"}}]},
+            {"role":"tool","tool_call_id":"5","name":"bash","content":"a"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"6","type":"function","function":{"name":"bash","arguments":"{\"command\":\"sed -n 1,20p src/x.cpp\"}"}}]},
+            {"role":"tool","tool_call_id":"6","name":"bash","content":"b"}
+        ])");
+        auto rc = ink::SessionLoopAnalyzer::analyze(msgs_cyc, 3);
+        EXPECT_TRUE(rc.triggered);
+        EXPECT_EQ(rc.tier, std::string("session_tool_cycle"));
+    }
+    // 6. Tier-2B near-duplicate read-only tool churn + mutating-progress reset
+    {
+        auto msgs_nd = json::parse(R"([
+            {"role":"assistant","content":"","tool_calls":[{"id":"1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n forward_batch_decode_sampled|forward_batch_decode_logits src/models/inkling/cuda/model.hpp\"}"}}]},
+            {"role":"tool","tool_call_id":"1","name":"bash","content":"10"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"2","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n forward_batch_decode_sampled|forward_batch_decode_logits src/models/inkling/metal/model.hpp\"}"}}]},
+            {"role":"tool","tool_call_id":"2","name":"bash","content":"20"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"3","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n forward_batch_decode_sampled|forward_batch_decode_logits src/models/inkling/rocm/model.hpp\"}"}}]},
+            {"role":"tool","tool_call_id":"3","name":"bash","content":"30"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"4","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n forward_batch_decode_sampled|forward_batch_decode_logits src/models/inkling/cuda/model.cu\"}"}}]},
+            {"role":"tool","tool_call_id":"4","name":"bash","content":"40"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"5","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n forward_batch_decode_sampled|forward_batch_decode_logits src/models/inkling/metal/model.mm\"}"}}]},
+            {"role":"tool","tool_call_id":"5","name":"bash","content":"50"}
+        ])");
+        auto rnd = ink::SessionLoopAnalyzer::analyze(msgs_nd, 3);
+        EXPECT_TRUE(rnd.triggered);
+        EXPECT_EQ(rnd.tier, std::string("session_near_dup"));
+
+        // Inserting a mutating edit resets the read-only churn window
+        auto msgs_reset = json::parse(R"([
+            {"role":"assistant","content":"","tool_calls":[{"id":"1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n forward_batch_decode_sampled src/models/inkling/cuda/model.hpp\"}"}}]},
+            {"role":"tool","tool_call_id":"1","name":"bash","content":"10"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"2","type":"function","function":{"name":"edit","arguments":"{\"path\":\"src/main.cpp\"}"}}]},
+            {"role":"tool","tool_call_id":"2","name":"edit","content":"ok"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"3","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n forward_batch_decode_sampled src/models/inkling/metal/model.hpp\"}"}}]},
+            {"role":"tool","tool_call_id":"3","name":"bash","content":"20"}
+        ])");
+        auto rr = ink::SessionLoopAnalyzer::analyze(msgs_reset, 3);
+        EXPECT_TRUE(!rr.triggered);
+    }
+    // 7. New user message resets session history (no cross-request false positive) & cycle checks both legs
+    {
+        auto msgs_new_user = json::parse(R"([
+            {"role":"user","content":"q1"},
+            {"role":"assistant","content":"The answer to your question is forty-two and this explanation has more than forty chars."},
+            {"role":"user","content":"q2"},
+            {"role":"assistant","content":"The answer to your question is forty-two and this explanation has more than forty chars."},
+            {"role":"user","content":"q3"},
+            {"role":"assistant","content":"The answer to your question is forty-two and this explanation has more than forty chars."},
+            {"role":"user","content":"unrelated new question"}
+        ])");
+        EXPECT_TRUE(!ink::SessionLoopAnalyzer::analyze(msgs_new_user, 3).triggered);
+
+        // 2-step cycle where leg B makes progress (changing output) must NOT trigger
+        auto msgs_cyc_prog = json::parse(R"([
+            {"role":"assistant","content":"","tool_calls":[{"id":"1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep a src/x.cpp\"}"}}]},
+            {"role":"tool","tool_call_id":"1","name":"bash","content":"same"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"2","type":"function","function":{"name":"bash","arguments":"{\"command\":\"tail -n 1 build.log\"}"}}]},
+            {"role":"tool","tool_call_id":"2","name":"bash","content":"step 1"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"3","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep a src/x.cpp\"}"}}]},
+            {"role":"tool","tool_call_id":"3","name":"bash","content":"same"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"4","type":"function","function":{"name":"bash","arguments":"{\"command\":\"tail -n 1 build.log\"}"}}]},
+            {"role":"tool","tool_call_id":"4","name":"bash","content":"step 2"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"5","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep a src/x.cpp\"}"}}]},
+            {"role":"tool","tool_call_id":"5","name":"bash","content":"same"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"6","type":"function","function":{"name":"bash","arguments":"{\"command\":\"tail -n 1 build.log\"}"}}]},
+            {"role":"tool","tool_call_id":"6","name":"bash","content":"step 3"}
+        ])");
+        EXPECT_TRUE(!ink::SessionLoopAnalyzer::analyze(msgs_cyc_prog, 3).triggered);
+    }
+    // 8. Action parsing & formatting helpers
+    {
+        ink::LoopAction act;
+        EXPECT_TRUE(ink::parse_loop_action("stop", act) && act == ink::LoopAction::Stop);
+        EXPECT_TRUE(ink::parse_loop_action("compact-hint", act) && act == ink::LoopAction::CompactHint);
+        EXPECT_TRUE(ink::parse_loop_action("context-error", act) && act == ink::LoopAction::ContextError);
+        EXPECT_TRUE(!ink::parse_loop_action("invalid", act));
+        EXPECT_TRUE(ink::SessionLoopAnalyzer::format_context_error_json("session_tool_repeat", 3, "bash x3").find("context_length_exceeded") != std::string::npos);
+        EXPECT_EQ(ink::SessionLoopAnalyzer::format_header_value("session_tool_repeat", 3, "nudge"), std::string("session_tool_repeat; repeats=3; action=nudge"));
+    }
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -9316,6 +9480,7 @@ int main() {
     run_test("test_generic_deepseek_v3_group_limited_routing", test_generic_deepseek_v3_group_limited_routing);
     run_test("test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64", test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64);
     run_test("test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels", test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels);
+    run_test("test_loop_guard_intra_gen_ngram_and_session_analyzer", test_loop_guard_intra_gen_ngram_and_session_analyzer);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

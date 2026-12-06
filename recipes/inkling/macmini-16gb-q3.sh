@@ -18,6 +18,11 @@ SSD_CACHE_GB="${SSD_CACHE_GB:-12}"
 PORT="${PORT:-8888}"
 MAX_SLOTS="${MAX_SLOTS:-1}"
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-131072}"
+DEFAULT_TEMP="${DEFAULT_TEMP:-1.0}"
+DEFAULT_TOP_P="${DEFAULT_TOP_P:-1.0}"
+DEFAULT_MIN_P="${DEFAULT_MIN_P:-0.0}"
+DRY_MULTIPLIER="${DRY_MULTIPLIER:-0.0}"
+LOOP_ACTION="${LOOP_ACTION:-compact-hint}"
 MAX_CHUNK="${MAX_CHUNK:-512}"
 
 ARGS=(
@@ -27,6 +32,11 @@ ARGS=(
     --dashboard
     --max-slots "${MAX_SLOTS}"
     --max-seq-len "${MAX_SEQ_LEN}"
+    --default-temp "${DEFAULT_TEMP}"
+    --default-top-p "${DEFAULT_TOP_P}"
+    --default-min-p "${DEFAULT_MIN_P}"
+    --dry-multiplier "${DRY_MULTIPLIER}"
+    --loop-action "${LOOP_ACTION}"
     --max-chunk "${MAX_CHUNK}"
     --kv-int4
     --low-mem

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <random>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1343,17 +1344,47 @@ struct LoopDetection {
     bool triggered = false;
     int period = 0;
     int repeats = 0;
+    bool ngram = false;
 };
 
 class RepetitionLoopDetector {
     static constexpr size_t kMaxWindow = 512;
+    static constexpr size_t kNgramWindow = 4096;
+    static constexpr size_t kNgramLen = 16;
+    static constexpr int kNgramMinRepeats = 6;
+
     std::vector<int32_t> hist_;
     size_t head_ = 0;
     size_t count_ = 0;
 
+    std::vector<int32_t> ng_ring_;
+    size_t ng_head_ = 0;
+    size_t total_pushed_ = 0;
+
+    struct NgramEntry {
+        uint64_t hash = 0;
+        size_t pos = 0;
+        bool valid = false;
+    };
+    std::vector<NgramEntry> ng_evict_;
+    size_t ng_evict_head_ = 0;
+    std::unordered_map<uint64_t, int> ng_counts_;
+    std::unordered_map<uint64_t, size_t> ng_last_pos_;
+
     int32_t at_rev(size_t rev_idx) const {
         size_t idx = (head_ + kMaxWindow - 1 - rev_idx) % kMaxWindow;
         return hist_[idx];
+    }
+
+    uint64_t hash_last_ngram() const {
+        uint64_t h = 14695981039346656037ULL;
+        for (size_t i = kNgramLen; i > 0; --i) {
+            size_t idx = (ng_head_ + kNgramWindow - i) % kNgramWindow;
+            uint64_t v = static_cast<uint64_t>(static_cast<uint32_t>(ng_ring_[idx]));
+            h ^= v;
+            h *= 1099511628211ULL;
+        }
+        return h;
     }
 
     static int min_repeats_for_period(int period) {
@@ -1366,28 +1397,69 @@ class RepetitionLoopDetector {
     }
 
 public:
-    RepetitionLoopDetector() : hist_(kMaxWindow, 0) {}
+    RepetitionLoopDetector()
+        : hist_(kMaxWindow, 0), ng_ring_(kNgramWindow, 0), ng_evict_(kNgramWindow) {}
 
     LoopDetection push(int32_t tok) {
         hist_[head_] = tok;
         head_ = (head_ + 1) % kMaxWindow;
         if (count_ < kMaxWindow) ++count_;
-        if (count_ < 64) return {};
 
-        for (int p = 1; p <= 64; ++p) {
-            int need = min_repeats_for_period(p);
-            size_t total = static_cast<size_t>(p) * static_cast<size_t>(need);
-            if (count_ < total) continue;
-            bool match = true;
-            for (size_t i = static_cast<size_t>(p); i < total; ++i) {
-                if (at_rev(i) != at_rev(i % static_cast<size_t>(p))) {
-                    match = false;
-                    break;
+        ng_ring_[ng_head_] = tok;
+        ng_head_ = (ng_head_ + 1) % kNgramWindow;
+        ++total_pushed_;
+
+        // Maintain rolling 16-token n-gram window (checked after exact periodic p=1..64)
+        bool ngram_triggered = false;
+        int ngram_repeats = 0;
+        if (total_pushed_ >= kNgramLen) {
+            NgramEntry& slot = ng_evict_[ng_evict_head_];
+            if (slot.valid) {
+                auto it = ng_counts_.find(slot.hash);
+                if (it != ng_counts_.end()) {
+                    if (--(it->second) <= 0) {
+                        ng_counts_.erase(it);
+                        ng_last_pos_.erase(slot.hash);
+                    }
+                }
+                slot.valid = false;
+            }
+            uint64_t h = hash_last_ngram();
+            auto lp = ng_last_pos_.find(h);
+            // Only count occurrences separated by >64 tokens so exact periodic detector (p=1..64)
+            // handles short periods while this n-gram detector cleanly covers long periods (65..2048).
+            bool long_span_repeat = (lp == ng_last_pos_.end()) || (total_pushed_ - lp->second > 64);
+            if (long_span_repeat) {
+                ng_last_pos_[h] = total_pushed_;
+                int c = ++ng_counts_[h];
+                slot = {h, total_pushed_, true};
+                if (c >= kNgramMinRepeats) {
+                    ngram_triggered = true;
+                    ngram_repeats = c;
                 }
             }
-            if (match) {
-                return {true, p, need};
+            ng_evict_head_ = (ng_evict_head_ + 1) % kNgramWindow;
+        }
+
+        if (count_ >= 64) {
+            for (int p = 1; p <= 64; ++p) {
+                int need = min_repeats_for_period(p);
+                size_t total = static_cast<size_t>(p) * static_cast<size_t>(need);
+                if (count_ < total) continue;
+                bool match = true;
+                for (size_t i = static_cast<size_t>(p); i < total; ++i) {
+                    if (at_rev(i) != at_rev(i % static_cast<size_t>(p))) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    return {true, p, need, false};
+                }
             }
+        }
+        if (ngram_triggered) {
+            return {true, static_cast<int>(kNgramLen), ngram_repeats, true};
         }
         return {};
     }

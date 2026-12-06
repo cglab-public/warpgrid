@@ -54,6 +54,9 @@ struct GenericRunOptions {
     int default_dry_allowed_length = 0, default_dry_penalty_last_n = 0;
     int default_thinking_budget = 0;
     bool verbose = false, loop_stop = true, dashboard = false;
+    ink::LoopAction loop_action = ink::LoopAction::Stop;
+    bool loop_nudge = false;
+    int loop_tool_threshold = 3;
     std::string dashboard_cors_origin;
     bool use_vulkan = false;          // --vulkan: offload GGUF projections to a Vulkan device
     std::string vulkan_device;        // --vulkan-device <index|name substring>
@@ -218,7 +221,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         o.default_temp, o.default_top_p, o.verbose, o.loop_stop, o.default_thinking_budget,
         o.default_min_p, o.default_dry_multiplier, o.default_dry_base,
         o.default_dry_allowed_length, o.default_dry_penalty_last_n, o.dashboard,
-        o.dashboard_cors_origin);
+        o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold);
     server.run();
     return 0;
 }
@@ -272,6 +275,8 @@ int main(int argc, char** argv) {
     std::string api_key;
     float default_temp = ink::kDefaultTemperature;
     float default_top_p = ink::kDefaultTopP;
+    bool default_temp_explicit = false;
+    bool default_top_p_explicit = false;
     float default_min_p = ink::kDefaultMinP;
     float default_dry_multiplier = ink::kDefaultDryMultiplier;
     float default_dry_base = ink::kDefaultDryBase;
@@ -280,6 +285,9 @@ int main(int argc, char** argv) {
     int default_thinking_budget = 0;
     bool verbose = false;
     bool loop_stop = true;
+    ink::LoopAction loop_action = ink::LoopAction::Stop;
+    bool loop_nudge = false;
+    int loop_tool_threshold = 3;
     bool dashboard = false;
     std::string dashboard_cors_origin;
     int moe_group_thresh = 64;
@@ -316,8 +324,8 @@ int main(int argc, char** argv) {
             }
             api_key = argv[++i];
         }
-        else if (a == "--default-temp" && i + 1 < argc) default_temp = std::stof(argv[++i]);
-        else if (a == "--default-top-p" && i + 1 < argc) default_top_p = std::stof(argv[++i]);
+        else if (a == "--default-temp" && i + 1 < argc) { default_temp = std::stof(argv[++i]); default_temp_explicit = true; }
+        else if (a == "--default-top-p" && i + 1 < argc) { default_top_p = std::stof(argv[++i]); default_top_p_explicit = true; }
         else if (a == "--default-min-p" && i + 1 < argc) default_min_p = std::stof(argv[++i]);
         else if (a == "--dry-multiplier" && i + 1 < argc) default_dry_multiplier = std::stof(argv[++i]);
         else if (a == "--dry-base" && i + 1 < argc) default_dry_base = std::stof(argv[++i]);
@@ -325,7 +333,15 @@ int main(int argc, char** argv) {
         else if (a == "--dry-penalty-last-n" && i + 1 < argc) default_dry_penalty_last_n = std::stoi(argv[++i]);
         else if (a == "--default-thinking-budget" && i + 1 < argc) default_thinking_budget = std::stoi(argv[++i]);
         else if (a == "--verbose" || a == "-v") verbose = true;
-        else if (a == "--no-loop-stop") loop_stop = false;
+        else if (a == "--no-loop-stop" || a == "--no-loop-guard") loop_stop = false;
+        else if (a == "--loop-nudge") loop_nudge = true;
+        else if (a == "--loop-tool-threshold" && i + 1 < argc) loop_tool_threshold = std::max(2, std::stoi(argv[++i]));
+        else if (a == "--loop-action" && i + 1 < argc) {
+            if (!ink::parse_loop_action(argv[++i], loop_action)) {
+                fprintf(stderr, "Error: invalid --loop-action (expected: stop | compact-hint | context-error)\n");
+                return 1;
+            }
+        }
         else if (a == "--dashboard") dashboard = true;
         else if (a == "--dashboard-cors-origin" && i + 1 < argc) dashboard_cors_origin = argv[++i];
         else if (a == "--moe-group-thresh" && i + 1 < argc) moe_group_thresh = std::stoi(argv[++i]);
@@ -638,7 +654,7 @@ int main(int argc, char** argv) {
                 default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
                 default_min_p, default_dry_multiplier, default_dry_base,
                 default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                dashboard_cors_origin);
+                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold);
             server.set_prefill_scout(scout_cfg);
             server.run();
             return 0;
@@ -675,6 +691,9 @@ int main(int argc, char** argv) {
                 o.default_thinking_budget = default_thinking_budget;
                 o.verbose = verbose;
                 o.loop_stop = loop_stop;
+                o.loop_action = loop_action;
+                o.loop_nudge = loop_nudge;
+                o.loop_tool_threshold = loop_tool_threshold;
                 o.dashboard = dashboard;
                 o.dashboard_cors_origin = dashboard_cors_origin;
                 o.use_vulkan = use_vulkan;
@@ -975,11 +994,16 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        // Official Inkling-2-Mini reference sampling defaults (temp=1.0, top_p=1.0, top_k=0, min_p=0.0, DRY=0.0)
+        // unless overridden on the CLI.
+        if (!default_temp_explicit) default_temp = 1.0f;
+        if (!default_top_p_explicit) default_top_p = 1.0f;
+
         ink::OpenAIServer<ink::Inkling2Model> server(model, tok, served_name, port, otlp_endpoint, api_key,
                                  default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
                                  default_min_p, default_dry_multiplier, default_dry_base,
                                  default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                                 dashboard_cors_origin);
+                                 dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold);
         server.set_prefill_scout(scout_cfg);
         server.run();
         model.shutdown_tp_workers();
