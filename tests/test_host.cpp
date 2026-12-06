@@ -9267,23 +9267,38 @@ static void test_loop_guard_intra_gen_ngram_and_session_analyzer() {
         EXPECT_TRUE(rc.triggered);
         EXPECT_EQ(rc.tier, std::string("session_tool_cycle"));
     }
-    // 6. Tier-2B near-duplicate read-only tool churn + mutating-progress reset
+    // 6. Tier-2B near-duplicate read-only tool churn (with overlapping results) + numeric pagination zero-FP + mutating-progress reset
     {
         auto msgs_nd = json::parse(R"([
             {"role":"assistant","content":"","tool_calls":[{"id":"1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n forward_batch_decode_sampled|forward_batch_decode_logits src/models/inkling/cuda/model.hpp\"}"}}]},
-            {"role":"tool","tool_call_id":"1","name":"bash","content":"10"},
+            {"role":"tool","tool_call_id":"1","name":"bash","content":"10: void forward_batch_decode_sampled();"},
             {"role":"assistant","content":"","tool_calls":[{"id":"2","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n forward_batch_decode_sampled|forward_batch_decode_logits src/models/inkling/metal/model.hpp\"}"}}]},
-            {"role":"tool","tool_call_id":"2","name":"bash","content":"20"},
+            {"role":"tool","tool_call_id":"2","name":"bash","content":"10: void forward_batch_decode_sampled();"},
             {"role":"assistant","content":"","tool_calls":[{"id":"3","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n forward_batch_decode_sampled|forward_batch_decode_logits src/models/inkling/rocm/model.hpp\"}"}}]},
-            {"role":"tool","tool_call_id":"3","name":"bash","content":"30"},
+            {"role":"tool","tool_call_id":"3","name":"bash","content":"10: void forward_batch_decode_sampled();"},
             {"role":"assistant","content":"","tool_calls":[{"id":"4","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n forward_batch_decode_sampled|forward_batch_decode_logits src/models/inkling/cuda/model.cu\"}"}}]},
-            {"role":"tool","tool_call_id":"4","name":"bash","content":"40"},
+            {"role":"tool","tool_call_id":"4","name":"bash","content":"10: void forward_batch_decode_sampled();"},
             {"role":"assistant","content":"","tool_calls":[{"id":"5","type":"function","function":{"name":"bash","arguments":"{\"command\":\"grep -n forward_batch_decode_sampled|forward_batch_decode_logits src/models/inkling/metal/model.mm\"}"}}]},
-            {"role":"tool","tool_call_id":"5","name":"bash","content":"50"}
+            {"role":"tool","tool_call_id":"5","name":"bash","content":"10: void forward_batch_decode_sampled();"}
         ])");
         auto rnd = ink::SessionLoopAnalyzer::analyze(msgs_nd, 3);
         EXPECT_TRUE(rnd.triggered);
         EXPECT_EQ(rnd.tier, std::string("session_near_dup"));
+
+        // Legitimate paginated reads returning distinct numeric rows must NOT false-positive
+        auto msgs_paged = json::parse(R"([
+            {"role":"assistant","content":"","tool_calls":[{"id":"1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"sed -n 101,200p data.csv\"}"}}]},
+            {"role":"tool","tool_call_id":"1","name":"bash","content":"101,1001"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"2","type":"function","function":{"name":"bash","arguments":"{\"command\":\"sed -n 201,300p data.csv\"}"}}]},
+            {"role":"tool","tool_call_id":"2","name":"bash","content":"202,2002"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"3","type":"function","function":{"name":"bash","arguments":"{\"command\":\"sed -n 301,400p data.csv\"}"}}]},
+            {"role":"tool","tool_call_id":"3","name":"bash","content":"303,3003"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"4","type":"function","function":{"name":"bash","arguments":"{\"command\":\"sed -n 401,500p data.csv\"}"}}]},
+            {"role":"tool","tool_call_id":"4","name":"bash","content":"404,4004"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"5","type":"function","function":{"name":"bash","arguments":"{\"command\":\"sed -n 501,600p data.csv\"}"}}]},
+            {"role":"tool","tool_call_id":"5","name":"bash","content":"505,5005"}
+        ])");
+        EXPECT_TRUE(!ink::SessionLoopAnalyzer::analyze(msgs_paged, 3).triggered);
 
         // Inserting a mutating edit resets the read-only churn window
         auto msgs_reset = json::parse(R"([
