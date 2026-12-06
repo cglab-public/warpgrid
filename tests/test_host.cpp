@@ -4132,7 +4132,7 @@ static void test_host_meminfo_reader() {
 
     double htot = 0.0, havail = 0.0;
     bool ok = ink::read_host_memory_mib(htot, havail);
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     EXPECT_TRUE(ok);
     EXPECT_TRUE(htot > 0.0);
     EXPECT_TRUE(havail > 0.0 && havail <= htot);

@@ -1,6 +1,7 @@
 #pragma once
 #include "models/qwen4/config.hpp"
 #include "prefix_cache.hpp"
+#include "runtime_profile.hpp"
 #include "ssd_prefix_cache.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
@@ -77,6 +78,7 @@ public:
 
     bool has_vision() const { return false; }
     bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
+    void fill_runtime_profile(RuntimeProfile& p) const;
     bool supports_ragged_prefill() const { return false; }
     int  max_dspark_slots() const;
     bool nvme_ple_enabled() const;

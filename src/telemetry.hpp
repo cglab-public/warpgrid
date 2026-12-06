@@ -27,6 +27,10 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
 
 namespace ink {
 
@@ -240,6 +244,30 @@ inline bool parse_meminfo_file(const char* path, double& total_mib, double& avai
 inline bool read_host_memory_mib(double& total_mib, double& avail_mib) {
 #if defined(__linux__)
     return parse_meminfo_file("/proc/meminfo", total_mib, avail_mib);
+#elif defined(__APPLE__)
+    uint64_t memsize = 0;
+    size_t sz = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &sz, nullptr, 0) != 0 || memsize == 0) {
+        total_mib = avail_mib = 0.0;
+        return false;
+    }
+    mach_port_t host = mach_host_self();
+    vm_size_t page_size = 0;
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    kern_return_t kr_ps = host_page_size(host, &page_size);
+    kern_return_t kr_vm = host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (kr_ps != KERN_SUCCESS || kr_vm != KERN_SUCCESS) {
+        total_mib = avail_mib = 0.0;
+        return false;
+    }
+    uint64_t avail_pages = static_cast<uint64_t>(vm.free_count) +
+                           static_cast<uint64_t>(vm.inactive_count);
+    total_mib = static_cast<double>(memsize) / (1024.0 * 1024.0);
+    avail_mib = static_cast<double>(avail_pages) * static_cast<double>(page_size) / (1024.0 * 1024.0);
+    if (avail_mib > total_mib) avail_mib = total_mib;
+    return true;
 #else
     total_mib = 0.0;
     avail_mib = 0.0;

@@ -571,6 +571,9 @@ struct Qwen4Model::Impl {
     bool cold_moe_active = false;
     bool moe_is_q2 = false;
     bool moe_is_q3 = false;
+    double load_time_s = 0.0;
+    double vram_total_mib = 0.0;
+    std::string weight_format_label;
     int cold_pool_slots = 0;
     size_t gate_w_one = 0;
     size_t gate_sc_one = 0;
@@ -4379,9 +4382,42 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             }
         }
 
+        impl_->vram_total_mib = pin.phys_ram_gib * 1024.0;
+        impl_->weight_format_label = std::string(checkpoint_moe_q3 ? "Q3_G32" : (checkpoint_moe_q2 ? "Q2_G32" : "NVFP4")) +
+                                     (impl_->fp8_dense_active ? "+FP8" : "+BF16");
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        impl_->load_time_s = load_s;
         fprintf(stderr, "[warpgrid-qwen4-metal] Loaded in %.2f s\n", load_s);
     }
+}
+
+void Qwen4Model::fill_runtime_profile(RuntimeProfile& p) const {
+    constexpr double kMiB = 1024.0 * 1024.0;
+    const int n_full = cfg.num_full_layers();
+    const double kv_bpt = 2.0 * n_full * cfg.num_key_value_heads * cfg.head_dim * 2.0;
+    const double full_40_bpt = 2.0 * cfg.num_hidden_layers * cfg.num_key_value_heads * cfg.head_dim * 2.0;
+    p.kv_format = "BF16+QSA";
+    p.kv_bytes_per_token = kv_bpt;
+    p.kv_compression_ratio = (kv_bpt > 0.0 && full_40_bpt > 0.0) ? (full_40_bpt / kv_bpt) : 1.0;
+    double pool_mib = !impl_->kv_pool_k.empty()
+                          ? ((double)num_kv_blocks * (double)kKvBlockSize * kv_bpt / kMiB)
+                          : 0.0;
+    p.kv_total_mib = kv_bpt * (double)max_slots * (double)max_seq_len / kMiB + pool_mib;
+    p.weight_format = impl_->weight_format_label;
+    p.model_load_s = impl_->load_time_s;
+    if (impl_->dev) {
+        p.gpu_name = [impl_->dev.name UTF8String];
+    }
+    p.vram_total_mib = impl_->vram_total_mib;
+    p.low_mem = impl_->gpu_low_mem;
+    p.hybrid_moe = impl_->cold_moe_active;
+    if (impl_->cold_moe_active) {
+        p.vram_expert_slots = impl_->cold_pool_slots;
+        p.total_experts = cfg.num_hidden_layers * cfg.num_experts;
+    }
+    p.prefix_snapshots = num_snapshots;
+    p.ssd_cache_enabled = ssd_cache.enabled();
+    p.ssd_cache_dirs = ssd_cache.enabled() ? (int)ssd_cache.dirs().size() : 0;
 }
 
 void Qwen4Model::reset_cache(int slot_id) {
