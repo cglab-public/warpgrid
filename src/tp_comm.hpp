@@ -321,7 +321,7 @@ void launch_rdma_allreduce_bf16(
 
 #ifdef WARPGRID_HAS_IBVERBS
 class TpRdmaDirect {
-    static constexpr size_t kSlotBytes = 65536;
+    static constexpr size_t kSlotBytes = 524288;
 
     struct Endpoint {
         uint64_t recv_addr;
@@ -502,6 +502,9 @@ public:
     bool active() const { return ready_; }
     bool gpu_driven() const { return ready_ && gpu_driven_; }
     static constexpr size_t max_bytes() { return kSlotBytes; }
+    void* d_send_buf() const { return d_send_buf_; }
+    const void* d_recv_buf() const { return d_recv_buf_; }
+    RdmaCtrlBlock* ctrl_dev() const { return ctrl_dev_; }
 
     void check_health() const {
         if (gpu_driven_ && ctrl_host_ &&
@@ -950,6 +953,21 @@ public:
 #else
         return false;
 #endif
+    }
+
+    bool get_gpu_rdma_ptrs(void*& d_send, const void*& d_recv, RdmaCtrlBlock*& d_ctrl, size_t& slot_bytes) const {
+#ifdef WARPGRID_HAS_IBVERBS
+        if (tp_size == 2 && rdma_.gpu_driven()) {
+            rdma_.check_health();
+            d_send = rdma_.d_send_buf();
+            d_recv = rdma_.d_recv_buf();
+            d_ctrl = rdma_.ctrl_dev();
+            slot_bytes = TpRdmaDirect::max_bytes();
+            return true;
+        }
+#endif
+        (void)d_send; (void)d_recv; (void)d_ctrl; (void)slot_bytes;
+        return false;
     }
 
     bool can_capture_graph(int tokens, int hidden_size) const {

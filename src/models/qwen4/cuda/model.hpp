@@ -200,6 +200,7 @@ public:
     };
     std::unordered_map<uint64_t, Mxfp8Plan> mxfp8_plan_cache;
     bool has_blackwell_tc = false;
+    int num_sms = 0;
     uint8_t* d_mxfp8_x = nullptr;
     uint8_t* d_mxfp8_sc = nullptr;
     void* d_lt_workspace = nullptr;
@@ -496,6 +497,9 @@ private:
                     bool reuse_quant_x = false,
                     const uint8_t* ext_x = nullptr, const uint8_t* ext_sc = nullptr);
     void gemm_bf16(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C);
+    void allreduce_hc_inject_rmsnorm(__nv_bfloat16* sub_out, const __nv_bfloat16* next_norm_w,
+                                     __nv_bfloat16* hyper_norm_out, int T,
+                                     uint8_t* mxfp8_out = nullptr, uint8_t* mxfp8_sc_out = nullptr);
     void linear_proj(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                      const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C,
                      const Qwen4Mxfp8Weight* B_mxfp8 = nullptr, bool reuse_quant_x = false);

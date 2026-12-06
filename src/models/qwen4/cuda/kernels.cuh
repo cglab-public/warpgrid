@@ -6,6 +6,26 @@
 
 namespace ink {
 
+struct RdmaCtrlBlock;
+
+// Multi-block GPU-driven RDMA BF16 exchange (copies buf -> send slot, signals & waits for peer recv slot)
+void launch_qwen4_rdma_exchange_bf16(
+    const __nv_bfloat16* buf,
+    void* d_send_buf,
+    RdmaCtrlBlock* d_ctrl,
+    size_t count,
+    size_t slot_bytes,
+    cudaStream_t stream);
+
+// Multi-block GPU-driven RDMA BF16 add (buf += recv slot) for non-fused paths
+void launch_qwen4_rdma_add_bf16(
+    __nv_bfloat16* buf,
+    const void* d_recv_buf,
+    const RdmaCtrlBlock* d_ctrl,
+    size_t count,
+    size_t slot_bytes,
+    cudaStream_t stream);
+
 // Gemma-style (1 + w) RMSNorm, supports grouped normalization (e.g. hc_count=4 groups of group_size=2048)
 void launch_qwen4_rmsnorm(
     const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
@@ -38,7 +58,9 @@ void launch_qwen4_hc_inject_rmsnorm(
     const __nv_bfloat16* inj_logits, const __nv_bfloat16* next_norm_w,
     __nv_bfloat16* hyper_norm_out,
     int T, int hc_count, int D, float eps, cudaStream_t stream,
-    uint8_t* mxfp8_out = nullptr, uint8_t* mxfp8_sc_out = nullptr);
+    uint8_t* mxfp8_out = nullptr, uint8_t* mxfp8_sc_out = nullptr,
+    const void* rdma_recv_base = nullptr, const RdmaCtrlBlock* rdma_ctrl = nullptr,
+    size_t rdma_slot_bytes = 0);
 
 // 3c. Fused NVFP4 HC down + SiLU(x / hc) + optional BF16 block_inject (188-SM split-K)
 void launch_qwen4_hc_down_silu_inj_nvfp4(
@@ -478,6 +500,24 @@ void launch_qwen4_sparse_attn_batch(
     int B, int L, const int32_t* d_positions, int max_groups_stride,
     int Hq, int Hkv, int head_dim,
     int idx_heads, int idx_dim, int compress_ratio, int budget,
+    cudaStream_t stream);
+
+// Blackwell sm_100+ NVFP4 W4A4 small-M TC GEMM (M <= 32, K % 128 == 0, N % 32 == 0)
+void init_qwen4_w4a4_scratch();
+void launch_qwen4_nvfp4_w4a4_small_gemm(
+    const __nv_bfloat16* x,
+    const uint8_t* w_fp4,
+    const uint8_t* w_scale,
+    __nv_bfloat16* out_bf16,
+    int M, int N, int K,
+    cudaStream_t stream);
+
+// Blackwell sm_100+ NVFP4 W4A4 Split-K=8 HC down + SiLU(x / hc) (M <= 32, N == 256, K == 8192)
+void launch_qwen4_hc_down_silu_w4a4_tc(
+    const __nv_bfloat16* x_norm,
+    const uint8_t* w_down_fp4, const uint8_t* w_down_sc,
+    __nv_bfloat16* hc_down_out,
+    int T, int hc_count, int hc_lowrank, int hc_D,
     cudaStream_t stream);
 
 } // namespace ink
