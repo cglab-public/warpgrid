@@ -436,11 +436,33 @@ void launch_qwen4_qsa_k_compress_batch(
     float rope_theta, float eps, cudaStream_t stream,
     __nv_bfloat16* const* d_snap_tails = nullptr);
 
+void launch_qwen4_qsa_prep_and_compress_batch(
+    const __nv_bfloat16* idx_qk,
+    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
+    __nv_bfloat16* idx_q_out,
+    __nv_bfloat16* const* d_k_tails, __nv_bfloat16* const* d_comp_ks,
+    int B, int L, const int32_t* d_positions,
+    int n_heads, int head_dim, int rotary_dim, int compress_ratio, int budget,
+    float rope_theta, float eps, cudaStream_t stream,
+    __nv_bfloat16* const* d_snap_tails = nullptr);
+
 void launch_qwen4_dense_attn_batch(
     const __nv_bfloat16* q, const __nv_bfloat16* gate,
     __nv_bfloat16* const* d_k_caches, __nv_bfloat16* const* d_v_caches,
     float* d_part_o, float* d_part_ml,
     __nv_bfloat16* out, int B, int L, const int32_t* d_positions,
     int Hq, int Hkv, int head_dim, cudaStream_t stream);
+
+void launch_qwen4_sparse_attn_batch(
+    const __nv_bfloat16* q, const __nv_bfloat16* gate,
+    __nv_bfloat16* const* d_k_caches, __nv_bfloat16* const* d_v_caches,
+    const __nv_bfloat16* idx_q, __nv_bfloat16* const* d_comp_ks,
+    float* d_group_scores, int32_t* d_selected_groups,
+    float* d_part_o, float* d_part_ml,
+    __nv_bfloat16* out,
+    int B, int L, const int32_t* d_positions, int max_groups_stride,
+    int Hq, int Hkv, int head_dim,
+    int idx_heads, int idx_dim, int compress_ratio, int budget,
+    cudaStream_t stream);
 
 } // namespace ink

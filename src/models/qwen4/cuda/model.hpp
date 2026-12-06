@@ -262,7 +262,8 @@ public:
     std::vector<bool> decode_graph_ready;
     std::vector<std::vector<cudaGraphExec_t>> verify_graphs;       // [slot][L=0..8]
     std::vector<std::vector<cudaGraphExec_t>> rollback_graphs;     // [slot][accepted_len=0..7]
-    std::vector<std::vector<cudaGraphExec_t>> batch_verify_graphs; // [B=0..max_slots][L=0..8]
+    std::vector<std::vector<cudaGraphExec_t>> batch_verify_graphs; // [B=0..max_slots][L=0..8] dense
+    std::vector<std::vector<cudaGraphExec_t>> batch_sparse_graphs; // [B=0..max_slots][L=0..8] sparse/mixed QSA
 
     // Scratch buffers (sized for max_batch_tokens)
     int32_t* d_tokens = nullptr;
@@ -418,9 +419,14 @@ public:
     int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : 0; }
     int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
         if (batch_size <= 1 || requested_k <= 1) return requested_k;
-        // At B>=2 with stochastic sampling (temp>0), low prose acceptance (~1.8 tok/step)
-        // makes batched verify slower than CUDA-graphed batched decode.
+        // At B>=2, CUDA-graphed L=1 batched decode with float4 GDR + batched QSA + batched DFlash2 ctx
+        // consistently outperforms batched DFlash2 verify across both 1x and 2x DGX Spark (short & 8K ctx).
         if (any_stochastic) return 0;
+        static const int max_spec_b = []() {
+            const char* env = std::getenv("WARPGRID_Q4_BATCH_SPEC_MAX_B");
+            return env ? std::atoi(env) : 1;
+        }();
+        if (batch_size > max_spec_b) return 0;
         if (batch_size <= 4) return std::min(requested_k, 3);
         return std::min(requested_k, 2);
     }
@@ -497,9 +503,9 @@ private:
                                   const int32_t* h_slots = nullptr, const int32_t* h_positions = nullptr);
     void forward_decode_step_gpu(int slot_id);
     void forward_verify_step_gpu(int slot_id, int L);
-    void forward_batch_decode_step_gpu(int B);
+    void forward_batch_decode_step_gpu(int B, bool all_dense_attn = true);
     void forward_batch_decode_step(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B);
-    void forward_batch_verify_step_gpu(int B, int L);
+    void forward_batch_verify_step_gpu(int B, int L, bool all_dense_attn = true);
 };
 
 } // namespace ink

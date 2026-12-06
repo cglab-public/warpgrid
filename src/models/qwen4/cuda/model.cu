@@ -67,6 +67,12 @@ Qwen4Model::~Qwen4Model() {
         }
     }
     batch_verify_graphs.clear();
+    for (auto& bsg : batch_sparse_graphs) {
+        for (auto& g : bsg) {
+            if (g) cudaGraphExecDestroy(g);
+        }
+    }
+    batch_sparse_graphs.clear();
     for (void* p : owned_allocs) {
         if (p) cudaFree(p);
     }
@@ -570,6 +576,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     verify_graphs.assign(max_slots, std::vector<cudaGraphExec_t>(9, nullptr));
     rollback_graphs.assign(max_slots, std::vector<cudaGraphExec_t>(8, nullptr));
     batch_verify_graphs.assign(max_slots + 1, std::vector<cudaGraphExec_t>(9, nullptr));
+    batch_sparse_graphs.assign(max_slots + 1, std::vector<cudaGraphExec_t>(9, nullptr));
     for (int s = 0; s < max_slots; ++s) {
         auto& sl = slots[s];
         sl.lin_conv_state.resize(n_lin);
@@ -2419,26 +2426,22 @@ void Qwen4Model::forward_batch_hidden_gpu(
                     d_attn_part_o, d_attn_part_ml,
                     d_attn_out, B, L, d_batch_pos, q_heads_loc, kv_heads_loc, cfg.head_dim, stream);
             } else {
-                for (int b = 0; b < B; ++b) {
-                    auto& sl = slots[h_slots[b]];
-                    size_t tok_off = (size_t)b * L;
-                    launch_qwen4_qsa_prep_and_compress(
-                        d_idx_qk + tok_off * idx_qk_dim, lw.idx_q_norm, lw.idx_k_norm,
-                        d_idx_q + tok_off * cfg.indexer_n_heads * cfg.indexer_head_dim,
-                        sl.idx_k_tail[lw.full_idx], sl.idx_comp_k[lw.full_idx],
-                        L, h_positions[b], cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.rotary_dim,
-                        cfg.indexer_compress_ratio, cfg.rope_theta, cfg.rms_norm_eps, stream,
-                        save_verify_snaps ? sl.verify_qsa_tail_snaps[lw.full_idx] : nullptr);
-                    launch_qwen4_sparse_attn(
-                        d_attn_q + tok_off * q_dim, d_attn_gate + tok_off * q_dim,
-                        sl.k_cache[lw.full_idx], sl.v_cache[lw.full_idx],
-                        d_idx_q + tok_off * cfg.indexer_n_heads * cfg.indexer_head_dim,
-                        sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel,
-                        d_attn_out + tok_off * q_dim,
-                        L, h_positions[b], q_heads_loc, kv_heads_loc, cfg.head_dim,
-                        cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
-                        stream);
-                }
+                (void)h_slots;
+                (void)h_positions;
+                int max_groups_stride = max_seq_len / cfg.indexer_compress_ratio + 2;
+                launch_qwen4_qsa_prep_and_compress_batch(
+                    d_idx_qk, lw.idx_q_norm, lw.idx_k_norm, d_idx_q,
+                    d_batch_qsa_tail_ptrs + fbase, d_batch_qsa_comp_ptrs + fbase,
+                    B, L, d_batch_pos, cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.rotary_dim,
+                    cfg.indexer_compress_ratio, cfg.indexer_budget, cfg.rope_theta, cfg.rms_norm_eps, stream,
+                    save_verify_snaps ? (d_batch_qsa_snap_ptrs + fbase) : nullptr);
+                launch_qwen4_sparse_attn_batch(
+                    d_attn_q, d_attn_gate, d_batch_k_ptrs + fbase, d_batch_v_ptrs + fbase,
+                    d_idx_q, d_batch_qsa_comp_ptrs + fbase, d_qsa_scores, d_qsa_sel,
+                    d_attn_part_o, d_attn_part_ml, d_attn_out,
+                    B, L, d_batch_pos, max_groups_stride, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                    cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
+                    stream);
             }
 
             linear_proj(T, D, q_dim, d_attn_out, lw.attn_o_proj, lw.attn_o_fp4, d_sub_out);
@@ -2517,8 +2520,8 @@ void Qwen4Model::forward_batch_hidden_gpu(
     run_hc_pre(final_hc, false, hc_norm_ready);
 }
 
-void Qwen4Model::forward_batch_decode_step_gpu(int B) {
-    forward_batch_hidden_gpu(B, 1, false, true);
+void Qwen4Model::forward_batch_decode_step_gpu(int B, bool all_dense_attn) {
+    forward_batch_hidden_gpu(B, 1, false, all_dense_attn);
     if (tp_rank == 0) {
         linear_proj(B, cfg.vocab_size, cfg.hidden_size, d_mixed, lm_head_w, lm_head_fp4, d_logits);
     }
@@ -2530,7 +2533,7 @@ void Qwen4Model::forward_batch_decode_step(
     for (int b = 0; b < B; ++b) {
         if (h_positions[b] + 1 > cfg.indexer_budget) all_dense_attn = false;
     }
-    bool graph_ok = (use_cuda_graph && !profile_stages && all_dense_attn &&
+    bool graph_ok = (use_cuda_graph && !profile_stages &&
                      B >= 2 && B <= max_slots &&
                      tp_comm.can_capture_graph(B, cfg.hidden_size));
     if (graph_ok) {
@@ -2566,15 +2569,16 @@ void Qwen4Model::forward_batch_decode_step(
             Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_qsa_comp_ptrs, h_batch_qsa_comp_ptrs.data(), sizeof(__nv_bfloat16*) * h_batch_qsa_comp_ptrs.size(), cudaMemcpyHostToDevice, stream));
             last_batch_decode_slots.assign(h_slots, h_slots + B);
         }
-        if (!batch_verify_graphs[B][1]) {
+        cudaGraphExec_t& gexec = all_dense_attn ? batch_verify_graphs[B][1] : batch_sparse_graphs[B][1];
+        if (!gexec) {
             cudaGraph_t graph = nullptr;
             Q4_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
-            forward_batch_decode_step_gpu(B);
+            forward_batch_decode_step_gpu(B, all_dense_attn);
             Q4_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
-            Q4_CUDA_CHECK(cudaGraphInstantiate(&batch_verify_graphs[B][1], graph, nullptr, nullptr, 0));
+            Q4_CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
             cudaGraphDestroy(graph);
         }
-        Q4_CUDA_CHECK(cudaGraphLaunch(batch_verify_graphs[B][1], stream));
+        Q4_CUDA_CHECK(cudaGraphLaunch(gexec, stream));
     } else {
         forward_batch_hidden(h_tokens, h_slots, h_positions, B, 1, false);
         if (tp_rank == 0) {
@@ -2583,8 +2587,8 @@ void Qwen4Model::forward_batch_decode_step(
     }
 }
 
-void Qwen4Model::forward_batch_verify_step_gpu(int B, int L) {
-    forward_batch_hidden_gpu(B, L, true, true);
+void Qwen4Model::forward_batch_verify_step_gpu(int B, int L, bool all_dense_attn) {
+    forward_batch_hidden_gpu(B, L, true, all_dense_attn);
     if (tp_rank == 0) {
         linear_proj(B * L, cfg.vocab_size, cfg.hidden_size, d_mixed, lm_head_w, lm_head_fp4, d_logits);
     }
@@ -2765,9 +2769,8 @@ void Qwen4Model::forward_batch_decode_sampled(
 void Qwen4Model::commit_dspark_context_batch(
     const int32_t* counts, const int32_t* start_pos,
     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) {
-    for (int b = 0; b < B; ++b) {
-        commit_dspark_context(counts[b], start_pos[b], slot_ids[b], aux_tok_offsets[b]);
-    }
+    if (!df2.loaded || !d_aux_taps || B <= 0) return;
+    df2.store_context_kv_batch(d_aux_taps, max_batch_tokens, counts, start_pos, slot_ids, aux_tok_offsets, B);
 }
 
 void Qwen4Model::draft_tokens_batch(
@@ -2810,7 +2813,7 @@ void Qwen4Model::forward_batch_verify_greedy(
     }
 
     int T = B * L;
-    bool graph_ok = (use_cuda_graph && !profile_stages && all_dense_attn &&
+    bool graph_ok = (use_cuda_graph && !profile_stages &&
                      B >= 2 && B <= max_slots && L >= 2 && L <= 8 &&
                      tp_comm.can_capture_graph(T, cfg.hidden_size));
     if (graph_ok) {
@@ -2852,15 +2855,16 @@ void Qwen4Model::forward_batch_verify_greedy(
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_conv_snap_ptrs, h_batch_conv_snap_ptrs.data(), sizeof(__nv_bfloat16*) * h_batch_conv_snap_ptrs.size(), cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_ssm_snap_ptrs, h_batch_ssm_snap_ptrs.data(), sizeof(float*) * h_batch_ssm_snap_ptrs.size(), cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_qsa_snap_ptrs, h_batch_qsa_snap_ptrs.data(), sizeof(__nv_bfloat16*) * h_batch_qsa_snap_ptrs.size(), cudaMemcpyHostToDevice, stream));
-        if (!batch_verify_graphs[B][L]) {
+        cudaGraphExec_t& gexec = all_dense_attn ? batch_verify_graphs[B][L] : batch_sparse_graphs[B][L];
+        if (!gexec) {
             cudaGraph_t graph = nullptr;
             Q4_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
-            forward_batch_verify_step_gpu(B, L);
+            forward_batch_verify_step_gpu(B, L, all_dense_attn);
             Q4_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
-            Q4_CUDA_CHECK(cudaGraphInstantiate(&batch_verify_graphs[B][L], graph, nullptr, nullptr, 0));
+            Q4_CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
             cudaGraphDestroy(graph);
         }
-        Q4_CUDA_CHECK(cudaGraphLaunch(batch_verify_graphs[B][L], stream));
+        Q4_CUDA_CHECK(cudaGraphLaunch(gexec, stream));
     } else {
         forward_batch_hidden(h_tokens, h_slots, h_positions, B, L, true);
         if (tp_rank == 0) {
@@ -2920,7 +2924,7 @@ void Qwen4Model::forward_batch_verify_sampled(
     }
 
     int T = B * L;
-    bool graph_ok = (use_cuda_graph && !profile_stages && all_dense_attn &&
+    bool graph_ok = (use_cuda_graph && !profile_stages &&
                      B >= 2 && B <= max_slots && L >= 2 && L <= 8 &&
                      tp_comm.can_capture_graph(T, cfg.hidden_size));
     if (graph_ok) {
@@ -2962,15 +2966,16 @@ void Qwen4Model::forward_batch_verify_sampled(
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_conv_snap_ptrs, h_batch_conv_snap_ptrs.data(), sizeof(__nv_bfloat16*) * h_batch_conv_snap_ptrs.size(), cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_ssm_snap_ptrs, h_batch_ssm_snap_ptrs.data(), sizeof(float*) * h_batch_ssm_snap_ptrs.size(), cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_qsa_snap_ptrs, h_batch_qsa_snap_ptrs.data(), sizeof(__nv_bfloat16*) * h_batch_qsa_snap_ptrs.size(), cudaMemcpyHostToDevice, stream));
-        if (!batch_verify_graphs[B][L]) {
+        cudaGraphExec_t& gexec = all_dense_attn ? batch_verify_graphs[B][L] : batch_sparse_graphs[B][L];
+        if (!gexec) {
             cudaGraph_t graph = nullptr;
             Q4_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
-            forward_batch_verify_step_gpu(B, L);
+            forward_batch_verify_step_gpu(B, L, all_dense_attn);
             Q4_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
-            Q4_CUDA_CHECK(cudaGraphInstantiate(&batch_verify_graphs[B][L], graph, nullptr, nullptr, 0));
+            Q4_CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
             cudaGraphDestroy(graph);
         }
-        Q4_CUDA_CHECK(cudaGraphLaunch(batch_verify_graphs[B][L], stream));
+        Q4_CUDA_CHECK(cudaGraphLaunch(gexec, stream));
         if (tp_rank != 0) {
             Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
             return;

@@ -95,6 +95,19 @@ __global__ static void q4df_concat_5taps_kernel(
     out[(size_t)t * (n_taps * D) + idx] = taps[((size_t)tap * stride + t) * D + d];
 }
 
+__global__ static void q4df_concat_5taps_batch_kernel(
+    const __nv_bfloat16* __restrict__ taps, int stride,
+    const int32_t* __restrict__ aux_idx,
+    __nv_bfloat16* __restrict__ out, int T, int D, int n_taps) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y;
+    if (idx >= n_taps * D || t >= T) return;
+    int tap = idx / D;
+    int d = idx % D;
+    int src_t = aux_idx[t];
+    out[(size_t)t * (n_taps * D) + idx] = taps[((size_t)tap * stride + src_t) * D + d];
+}
+
 __global__ static void q4df_embed_block_kernel(
     const int32_t* __restrict__ d_anchor_tok, int32_t mask_id,
     const __nv_bfloat16* __restrict__ embed_w, __nv_bfloat16* __restrict__ out, int B, int D) {
@@ -152,6 +165,57 @@ __global__ static void q4df_store_ring_kv_kernel(
     int pos = (start_pos + t) % cap;
     k_cache[(size_t)pos * kv_dim + d] = k_in[idx];
     v_cache[(size_t)pos * kv_dim + d] = v_in[idx];
+}
+
+__global__ static void q4df_head_norm_rope_batch_kernel(
+    __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+    int T, int H, int HD, const int32_t* __restrict__ d_pos_arr, float theta, float eps) {
+    int t = blockIdx.x;
+    int h = blockIdx.y;
+    int d = threadIdx.x;
+    int pos = d_pos_arr[t];
+    __nv_bfloat16* row = x + ((size_t)t * H + h) * HD;
+    __shared__ float smem[32];
+    __shared__ float buf[128];
+
+    float v = __bfloat162float(row[d]);
+    float ss = q4df_warp_sum(v * v);
+    int lane = d & 31, wid = d >> 5;
+    if (lane == 0) smem[wid] = ss;
+    __syncthreads();
+    float tot = (d < 4) ? smem[d] : 0.0f;
+    if (wid == 0) tot = q4df_warp_sum(tot);
+    if (d == 0) smem[0] = tot;
+    __syncthreads();
+    float inv = rsqrtf(smem[0] / (float)HD + eps);
+    buf[d] = v * inv * __bfloat162float(w[d]);
+    __syncthreads();
+
+    int half = HD / 2;
+    if (d < half) {
+        float freq = powf(theta, -2.0f * (float)d / (float)HD);
+        float ang = (float)pos * freq;
+        float c = cosf(ang), s = sinf(ang);
+        float x0 = buf[d], x1 = buf[d + half];
+        row[d] = __float2bfloat16(x0 * c - x1 * s);
+        row[d + half] = __float2bfloat16(x1 * c + x0 * s);
+    }
+}
+
+__global__ static void q4df_store_ring_kv_batch_kernel(
+    const __nv_bfloat16* __restrict__ k_in, const __nv_bfloat16* __restrict__ v_in,
+    __nv_bfloat16* __restrict__ k_cache_base, __nv_bfloat16* __restrict__ v_cache_base,
+    const int32_t* __restrict__ d_pos_arr, const int32_t* __restrict__ d_slot_arr,
+    int T, int cap, int kv_dim) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * kv_dim) return;
+    int t = idx / kv_dim;
+    int d = idx % kv_dim;
+    int slot = d_slot_arr[t];
+    int pos = d_pos_arr[t] % cap;
+    size_t dst = ((size_t)slot * cap + pos) * kv_dim + d;
+    k_cache_base[dst] = k_in[idx];
+    v_cache_base[dst] = v_in[idx];
 }
 
 // Fused residual add (dst += src) + 1-centered RMSNorm -> out (eliminates 10 kernel launches + 10 DRAM round-trips!)
@@ -395,11 +459,18 @@ void Qwen4DFlash2::load(
 
     // Allocate workspace
     size_t mc = (size_t)std::max(max_ctx_chunk, 64);
+    max_ctx_cap = (int)mc;
     d_ctx_cat  = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * mc * n_taps * hidden_size));
     d_ctx_fc   = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * mc * hidden_size));
     d_ctx_norm = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * mc * hidden_size));
     d_ctx_k    = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * mc * kv_dim));
     d_ctx_v    = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * mc * kv_dim));
+    d_ctx_aux_idx = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * mc));
+    d_ctx_pos     = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * mc));
+    d_ctx_slot    = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * mc));
+    h_ctx_aux_idx.resize(mc);
+    h_ctx_pos.resize(mc);
+    h_ctx_slot.resize(mc);
 
     d_res      = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * block_size * hidden_size));
     d_x        = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * block_size * hidden_size));
@@ -450,6 +521,64 @@ void Qwen4DFlash2::store_context_kv(const __nv_bfloat16* aux_taps, int aux_strid
         int n = T * kv_dim;
         q4df_store_ring_kv_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
             d_ctx_k, d_ctx_v, kc, vc, T, start_pos, kv_cap, kv_dim);
+    }
+}
+
+void Qwen4DFlash2::store_context_kv_batch(
+    const __nv_bfloat16* aux_taps, int aux_stride,
+    const int32_t* counts, const int32_t* start_pos,
+    const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) {
+    if (!loaded || B <= 0) return;
+    if (B == 1) {
+        if (counts[0] > 0) {
+            store_context_kv(aux_taps + (size_t)aux_tok_offsets[0] * hidden_size, aux_stride,
+                             counts[0], start_pos[0], slot_ids[0]);
+        }
+        return;
+    }
+    int total = 0;
+    for (int b = 0; b < B; ++b) {
+        if (counts[b] > 0) total += counts[b];
+    }
+    if (total <= 0) return;
+    if (total > max_ctx_cap) {
+        for (int b = 0; b < B; ++b) {
+            if (counts[b] > 0) {
+                store_context_kv(aux_taps + (size_t)aux_tok_offsets[b] * hidden_size, aux_stride,
+                                 counts[b], start_pos[b], slot_ids[b]);
+            }
+        }
+        return;
+    }
+    int idx = 0;
+    for (int b = 0; b < B; ++b) {
+        for (int j = 0; j < counts[b]; ++j) {
+            h_ctx_aux_idx[idx] = aux_tok_offsets[b] + j;
+            h_ctx_pos[idx]     = start_pos[b] + j;
+            h_ctx_slot[idx]    = slot_ids[b];
+            ++idx;
+        }
+    }
+    Q4DF_CUDA_CHECK(cudaMemcpyAsync(d_ctx_aux_idx, h_ctx_aux_idx.data(), sizeof(int32_t) * total, cudaMemcpyHostToDevice, stream));
+    Q4DF_CUDA_CHECK(cudaMemcpyAsync(d_ctx_pos,     h_ctx_pos.data(),     sizeof(int32_t) * total, cudaMemcpyHostToDevice, stream));
+    Q4DF_CUDA_CHECK(cudaMemcpyAsync(d_ctx_slot,    h_ctx_slot.data(),    sizeof(int32_t) * total, cudaMemcpyHostToDevice, stream));
+
+    int n_taps = (int)target_layer_ids.size();
+    int kv_dim = num_kv_heads * head_dim;
+    q4df_concat_5taps_batch_kernel<<<dim3((n_taps * hidden_size + 255) / 256, total), 256, 0, stream>>>(
+        aux_taps, aux_stride, d_ctx_aux_idx, d_ctx_cat, total, hidden_size, n_taps);
+    linear_proj(d_ctx_cat, df2_fc, df2_fc_fp4, d_ctx_fc, total, hidden_size, n_taps * hidden_size);
+    q4df_rmsnorm_1centered_kernel<<<total, 256, 0, stream>>>(d_ctx_fc, df2_hidden_norm, d_ctx_norm, hidden_size, rms_norm_eps);
+
+    int n_kv = total * kv_dim;
+    for (int l = 0; l < num_layers; ++l) {
+        const auto& lw = layers[l];
+        linear_proj(d_ctx_norm, lw.k_proj, lw.k_fp4, d_ctx_k, total, kv_dim, hidden_size);
+        linear_proj(d_ctx_norm, lw.v_proj, lw.v_fp4, d_ctx_v, total, kv_dim, hidden_size);
+        q4df_head_norm_rope_batch_kernel<<<dim3(total, num_kv_heads), head_dim, 0, stream>>>(
+            d_ctx_k, lw.k_norm, total, num_kv_heads, head_dim, d_ctx_pos, rope_theta, rms_norm_eps);
+        q4df_store_ring_kv_batch_kernel<<<(n_kv + 255) / 256, 256, 0, stream>>>(
+            d_ctx_k, d_ctx_v, k_cache[l], v_cache[l], d_ctx_pos, d_ctx_slot, total, kv_cap, kv_dim);
     }
 }
 

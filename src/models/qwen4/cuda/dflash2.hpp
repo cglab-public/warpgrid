@@ -95,6 +95,13 @@ public:
     __nv_bfloat16* d_ctx_norm = nullptr;  // [max_ctx, 2048]
     __nv_bfloat16* d_ctx_k = nullptr;     // [max_ctx, 256]
     __nv_bfloat16* d_ctx_v = nullptr;     // [max_ctx, 256]
+    int32_t*       d_ctx_aux_idx = nullptr; // [max_ctx]
+    int32_t*       d_ctx_pos = nullptr;     // [max_ctx]
+    int32_t*       d_ctx_slot = nullptr;    // [max_ctx]
+    std::vector<int32_t> h_ctx_aux_idx;
+    std::vector<int32_t> h_ctx_pos;
+    std::vector<int32_t> h_ctx_slot;
+    int            max_ctx_cap = 0;
     __nv_bfloat16* d_res = nullptr;       // [8, 2048]
     __nv_bfloat16* d_x = nullptr;         // [8, 2048]
     __nv_bfloat16* d_xc = nullptr;        // [8, 2048]
@@ -136,6 +143,9 @@ public:
               bool fast_nvfp4);
 
     void store_context_kv(const __nv_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
+    void store_context_kv_batch(const __nv_bfloat16* aux_taps, int aux_stride,
+                                const int32_t* counts, const int32_t* start_pos,
+                                const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
                       const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
     void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
