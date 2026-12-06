@@ -478,6 +478,8 @@ int main(int argc, char** argv) {
             qmodel.hybrid_moe = hybrid_moe;
             qmodel.no_hybrid_moe = no_hybrid_moe;
             qmodel.vram_budget_gb = vram_budget_gb;
+            qmodel.ssd_cache_dir = ssd_cache_dir;
+            qmodel.ssd_cache_gb = ssd_cache_gb;
 #else
             int q4_chunk = max_chunk;
 #endif

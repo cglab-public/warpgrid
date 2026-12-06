@@ -1,6 +1,7 @@
 #pragma once
 #include "models/qwen4/config.hpp"
 #include "prefix_cache.hpp"
+#include "ssd_prefix_cache.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include <cstdint>
@@ -24,6 +25,9 @@ public:
     int max_batch_tokens = 512;
     int num_kv_blocks = 0;
     int num_snapshots = 0;
+    std::string ssd_cache_dir;
+    double ssd_cache_gb = 8.0;
+    SsdPrefixCacheStore ssd_cache;
     int draft_k = 0;
     int tp_size = 1;
     int tp_rank = 0;
@@ -72,7 +76,7 @@ public:
     }
 
     bool has_vision() const { return false; }
-    bool ssd_cache_enabled() const { return false; }
+    bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
     bool supports_ragged_prefill() const { return false; }
     int  max_dspark_slots() const;
     bool nvme_ple_enabled() const;
@@ -88,8 +92,10 @@ public:
     void set_common_prefix_pages(int) {}
     void save_boundary_snapshot(int slot_id, int snap_id);
     void restore_boundary_snapshot(int slot_id, int snap_id);
-    template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
-    template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
+    bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens,
+                              int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id);
+    bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
+                                RadixPrefixCache& pcache, PrefixMatch& out_match);
     int dspark_swa_window() const { return !dflash2_dir.empty() ? 2048 : 0; }
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,

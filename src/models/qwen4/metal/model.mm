@@ -3907,8 +3907,12 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             double free_budget_gib = std::max(0.0, mem_plan.wired_budget_gib - mem_plan.est_total_gib);
             int req_snaps = 0;
             bool env_sn_set = false;
+            bool ssd_forced = false;
             if (!impl_->gpu_low_mem && !impl_->cold_moe_active && free_budget_gib >= 1.0) {
                 req_snaps = (pin.phys_ram_gib >= 60.0) ? 16 : ((pin.phys_ram_gib >= 30.0) ? 8 : 0);
+            } else if (!ssd_cache_dir.empty()) {
+                req_snaps = 2;
+                ssd_forced = true;
             }
             if (const char* env_sn = std::getenv("WARPGRID_Q4_SNAPSHOTS")) {
                 req_snaps = std::max(0, std::atoi(env_sn));
@@ -3925,7 +3929,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                                       n_full * tail_bytes + ple_conv_bytes + ple_hist_bytes) / kGiB;
 
                 double prefix_budget_gib = std::max(0.0, free_budget_gib * 0.75);
-                if (!env_sn_set) {
+                if (!env_sn_set && !ssd_forced) {
                     int max_snaps_by_budget = (one_snap_gib > 0.0) ? (int)((prefix_budget_gib * 0.35) / one_snap_gib) : 0;
                     req_snaps = std::min(req_snaps, std::max(0, max_snaps_by_budget));
                 }
@@ -3936,7 +3940,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 int blocks_per_seq = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
                 int desired_blocks = max_slots * blocks_per_seq;
                 double rem_for_pool_gib = std::max(0.0, prefix_budget_gib - (double)req_snaps * one_snap_gib);
-                double cap_gb = std::min((pin.phys_ram_gib >= 60.0) ? 8.0 : 4.0, rem_for_pool_gib);
+                double cap_gb = ssd_forced ? 1.0 : std::min((pin.phys_ram_gib >= 60.0) ? 8.0 : 4.0, rem_for_pool_gib);
                 if (const char* pg = std::getenv("WARPGRID_Q4_PREFIX_GB")) {
                     cap_gb = std::max(0.5, std::atof(pg));
                 }
@@ -4306,6 +4310,75 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     impl_->df2_num_layers, impl_->df2_block, draft_k, draft_v, impl_->fp8_dense_active ? 1 : 0);
         }
 
+        if (!ssd_cache_dir.empty() && num_snapshots > 0 && !impl_->kv_pool_k.empty()) {
+            Sha256Hasher sha;
+            auto mix = [&](uint64_t v) { sha.update(&v, sizeof(v)); };
+            auto mix_file = [&](const std::string& path) {
+                std::ifstream f(path, std::ios::binary);
+                if (!f) return;
+                char buf[8192];
+                while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
+                    sha.update(buf, static_cast<size_t>(f.gcount()));
+                }
+            };
+            const char tag[] = "qwen4-metal-ssd-v1";
+            sha.update(tag, sizeof(tag));
+            mix(static_cast<uint64_t>(cfg.hidden_size));
+            mix(static_cast<uint64_t>(cfg.num_hidden_layers));
+            mix(static_cast<uint64_t>(cfg.num_attention_heads));
+            mix(static_cast<uint64_t>(cfg.num_key_value_heads));
+            mix(static_cast<uint64_t>(cfg.head_dim));
+            mix(static_cast<uint64_t>(cfg.indexer_compress_ratio));
+            mix(static_cast<uint64_t>(cfg.indexer_head_dim));
+            mix(static_cast<uint64_t>(cfg.indexer_budget));
+            mix(static_cast<uint64_t>(prefill_topk));
+            mix(static_cast<uint64_t>(prefill_exact_tail));
+            mix(static_cast<uint64_t>(impl_->fp8_dense_active ? 1 : 0));
+            mix(static_cast<uint64_t>(checkpoint_moe_q3 ? 3 : (checkpoint_moe_q2 ? 2 : 4)));
+            mix_file(model_dir + "/config.json");
+            mix_file(model_dir + "/tokenizer.json");
+            mix_file(model_dir + "/model.safetensors.index.json");
+            {
+                std::vector<std::filesystem::path> shards;
+                std::error_code ec;
+                for (const auto& ent : std::filesystem::directory_iterator(model_dir, ec)) {
+                    if (ent.is_regular_file(ec) && ent.path().extension() == ".safetensors") {
+                        shards.push_back(ent.path());
+                    }
+                }
+                std::sort(shards.begin(), shards.end());
+                for (const auto& sp : shards) {
+                    auto fsz = std::filesystem::file_size(sp, ec);
+                    auto mtime = std::filesystem::last_write_time(sp, ec).time_since_epoch().count();
+                    mix(static_cast<uint64_t>(fsz));
+                    mix(static_cast<uint64_t>(mtime));
+                    std::ifstream sf(sp, std::ios::binary);
+                    if (sf) {
+                        char sbuf[4096];
+                        sf.read(sbuf, sizeof(sbuf));
+                        if (sf.gcount() > 0) sha.update(sbuf, static_cast<size_t>(sf.gcount()));
+                        if (fsz > 2 * sizeof(sbuf)) {
+                            sf.seekg(static_cast<std::streamoff>(fsz / 2), std::ios::beg);
+                            sf.read(sbuf, sizeof(sbuf));
+                            if (sf.gcount() > 0) sha.update(sbuf, static_cast<size_t>(sf.gcount()));
+                        }
+                        if (fsz > sizeof(sbuf)) {
+                            sf.seekg(static_cast<std::streamoff>(fsz - sizeof(sbuf)), std::ios::beg);
+                            sf.read(sbuf, sizeof(sbuf));
+                            if (sf.gcount() > 0) sha.update(sbuf, static_cast<size_t>(sf.gcount()));
+                        }
+                    }
+                }
+            }
+            uint64_t fp = sha.finalize_u64();
+            ssd_cache.init(ssd_cache_dir, fp, ssd_cache_gb);
+            if (ssd_cache.enabled()) {
+                fprintf(stderr, "[warpgrid-qwen4-metal] NVMe SSD prefix cache enabled: %s (quota=%.1f GiB, BF16+DeltaNet, fp=%016llx)\n",
+                        ssd_cache_dir.c_str(), ssd_cache_gb,
+                        static_cast<unsigned long long>(ssd_cache.model_fingerprint()));
+            }
+        }
+
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         fprintf(stderr, "[warpgrid-qwen4-metal] Loaded in %.2f s\n", load_s);
     }
@@ -4481,6 +4554,206 @@ void Qwen4Model::restore_boundary_snapshot(int slot_id, int snap_id) {
         [blit endEncoding];
         impl_->commit_and_wait(cb);
     }
+}
+
+bool Qwen4Model::export_prefix_to_ssd(
+    int slot_id, const std::vector<int64_t>& tokens,
+    int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id)
+{
+    (void)slot_id;
+    if (!ssd_cache.enabled() || num_snapshots <= 0 || impl_->kv_pool_k.empty()) return false;
+    int max_blocks_per_seq = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
+    if (num_blocks <= 0 || num_blocks > max_blocks_per_seq ||
+        snap_id < 0 || snap_id >= num_snapshots) return false;
+    if ((int)phys_blocks.size() < num_blocks || (int)tokens.size() < num_blocks * kKvBlockSize) return false;
+    for (int b = 0; b < num_blocks; ++b) {
+        if (phys_blocks[b] < 0 || phys_blocks[b] >= num_kv_blocks) return false;
+    }
+
+    impl_->sync_async();
+    const auto& sn = impl_->snapshots[snap_id];
+    if (sn.pos != num_blocks * kKvBlockSize) return false;
+    const int n_full = (int)impl_->kv_pool_k.size();
+    const int n_lin  = (int)sn.lin_conv_state.size();
+    const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    const size_t blk_kv_bytes  = sizeof(uint16_t) * (size_t)kKvBlockSize * (size_t)kv_dim;
+    const size_t blk_idx_bytes = sizeof(uint16_t) * (size_t)(kKvBlockSize / cfg.indexer_compress_ratio) * (size_t)cfg.indexer_head_dim;
+    const size_t per_blk_bytes = 2u * blk_kv_bytes + blk_idx_bytes;
+
+    SsdKvPayload payload;
+    payload.hdr.num_blocks        = static_cast<uint32_t>(num_blocks);
+    payload.hdr.num_global_visits = static_cast<uint32_t>(n_full);
+    payload.hdr.num_local_visits  = static_cast<uint32_t>(n_lin);
+    payload.hdr.kv_dim            = static_cast<uint32_t>(kv_dim);
+    payload.hdr.num_kv_heads      = static_cast<uint32_t>(cfg.num_key_value_heads);
+    payload.hdr.hidden_size       = static_cast<uint32_t>(cfg.hidden_size);
+    payload.hdr.local_cap         = static_cast<uint32_t>(cfg.indexer_compress_ratio);
+    payload.hdr.flags             = kSsdKvFlagQwen4MetalBf16;
+    payload.tokens.assign(tokens.begin(), tokens.begin() + (size_t)num_blocks * kKvBlockSize);
+
+    payload.global_kv_raw.resize((size_t)n_full * (size_t)num_blocks * per_blk_bytes);
+    size_t g_off = 0;
+    for (int fi = 0; fi < n_full; ++fi) {
+        const uint8_t* k_base   = static_cast<const uint8_t*>(impl_->kv_pool_k[fi].contents);
+        const uint8_t* v_base   = static_cast<const uint8_t*>(impl_->kv_pool_v[fi].contents);
+        const uint8_t* idx_base = static_cast<const uint8_t*>(impl_->kv_pool_idx_comp_k[fi].contents);
+        for (int b = 0; b < num_blocks; ++b) {
+            size_t phys = static_cast<size_t>(phys_blocks[b]);
+            std::memcpy(payload.global_kv_raw.data() + g_off, k_base + phys * blk_kv_bytes, blk_kv_bytes);
+            g_off += blk_kv_bytes;
+            std::memcpy(payload.global_kv_raw.data() + g_off, v_base + phys * blk_kv_bytes, blk_kv_bytes);
+            g_off += blk_kv_bytes;
+            std::memcpy(payload.global_kv_raw.data() + g_off, idx_base + phys * blk_idx_bytes, blk_idx_bytes);
+            g_off += blk_idx_bytes;
+        }
+    }
+
+    size_t local_bytes = sizeof(int32_t);
+    for (int li = 0; li < n_lin; ++li) {
+        local_bytes += sn.lin_conv_state[li].length + sn.lin_ssm_state[li].length;
+    }
+    for (int fi = 0; fi < n_full; ++fi) {
+        local_bytes += sn.idx_k_tail[fi].length;
+    }
+    local_bytes += sn.ple_tok_hist.length + sn.ple_conv_state.length;
+
+    payload.local_snap_raw.resize(local_bytes);
+    size_t l_off = 0;
+    int32_t sn_pos = sn.pos;
+    std::memcpy(payload.local_snap_raw.data() + l_off, &sn_pos, sizeof(int32_t));
+    l_off += sizeof(int32_t);
+    for (int li = 0; li < n_lin; ++li) {
+        size_t cb = sn.lin_conv_state[li].length;
+        size_t sb = sn.lin_ssm_state[li].length;
+        std::memcpy(payload.local_snap_raw.data() + l_off, sn.lin_conv_state[li].contents, cb);
+        l_off += cb;
+        std::memcpy(payload.local_snap_raw.data() + l_off, sn.lin_ssm_state[li].contents, sb);
+        l_off += sb;
+    }
+    for (int fi = 0; fi < n_full; ++fi) {
+        size_t tb = sn.idx_k_tail[fi].length;
+        std::memcpy(payload.local_snap_raw.data() + l_off, sn.idx_k_tail[fi].contents, tb);
+        l_off += tb;
+    }
+    std::memcpy(payload.local_snap_raw.data() + l_off, sn.ple_tok_hist.contents, sn.ple_tok_hist.length);
+    l_off += sn.ple_tok_hist.length;
+    std::memcpy(payload.local_snap_raw.data() + l_off, sn.ple_conv_state.contents, sn.ple_conv_state.length);
+    l_off += sn.ple_conv_state.length;
+
+    return ssd_cache.save(std::move(payload));
+}
+
+bool Qwen4Model::import_prefix_from_ssd(
+    const std::vector<int64_t>& prompt_tokens,
+    RadixPrefixCache& pcache, PrefixMatch& out_match)
+{
+    if (!ssd_cache.enabled() || num_snapshots <= 0 || impl_->kv_pool_k.empty()) return false;
+    auto t0 = std::chrono::steady_clock::now();
+    SsdKvPayload payload;
+    if (!ssd_cache.load_longest_match(prompt_tokens, payload)) return false;
+
+    if (payload.hdr.flags != kSsdKvFlagQwen4MetalBf16) return false;
+    const int n_full = (int)impl_->kv_pool_k.size();
+    const int n_lin  = (int)impl_->snapshots[0].lin_conv_state.size();
+    const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    const int max_blocks_per_seq = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
+    const int num_blocks = static_cast<int>(payload.hdr.num_blocks);
+
+    if (num_blocks <= 0 || num_blocks > max_blocks_per_seq ||
+        static_cast<int>(payload.hdr.num_global_visits) != n_full ||
+        static_cast<int>(payload.hdr.num_local_visits) != n_lin ||
+        static_cast<int>(payload.hdr.kv_dim) != kv_dim ||
+        static_cast<int>(payload.hdr.num_kv_heads) != cfg.num_key_value_heads ||
+        static_cast<int>(payload.hdr.hidden_size) != cfg.hidden_size ||
+        static_cast<int>(payload.hdr.local_cap) != cfg.indexer_compress_ratio) {
+        return false;
+    }
+
+    const size_t blk_kv_bytes  = sizeof(uint16_t) * (size_t)kKvBlockSize * (size_t)kv_dim;
+    const size_t blk_idx_bytes = sizeof(uint16_t) * (size_t)(kKvBlockSize / cfg.indexer_compress_ratio) * (size_t)cfg.indexer_head_dim;
+    const size_t expected_global_bytes = (size_t)n_full * (size_t)num_blocks * (2u * blk_kv_bytes + blk_idx_bytes);
+
+    const auto& sn0 = impl_->snapshots[0];
+    size_t expected_local_bytes = sizeof(int32_t);
+    for (int li = 0; li < n_lin; ++li) {
+        expected_local_bytes += sn0.lin_conv_state[li].length + sn0.lin_ssm_state[li].length;
+    }
+    for (int fi = 0; fi < n_full; ++fi) {
+        expected_local_bytes += sn0.idx_k_tail[fi].length;
+    }
+    expected_local_bytes += sn0.ple_tok_hist.length + sn0.ple_conv_state.length;
+
+    if (payload.global_kv_raw.size() != expected_global_bytes ||
+        payload.local_snap_raw.size() != expected_local_bytes) {
+        return false;
+    }
+
+    int32_t sn_pos = 0;
+    std::memcpy(&sn_pos, payload.local_snap_raw.data(), sizeof(int32_t));
+    if (sn_pos != num_blocks * kKvBlockSize) return false;
+
+    std::vector<int32_t> blocks;
+    blocks.reserve(static_cast<size_t>(num_blocks));
+    for (int b = 0; b < num_blocks; ++b) {
+        int32_t blk = pcache.alloc_block();
+        if (blk < 0) {
+            pcache.release_slot_blocks(blocks);
+            return false;
+        }
+        blocks.push_back(blk);
+    }
+    int32_t sid = pcache.alloc_snapshot();
+    if (sid < 0 || sid >= num_snapshots) {
+        pcache.release_slot_blocks(blocks);
+        return false;
+    }
+
+    impl_->sync_async();
+    size_t g_off = 0;
+    for (int fi = 0; fi < n_full; ++fi) {
+        uint8_t* k_base   = static_cast<uint8_t*>(impl_->kv_pool_k[fi].contents);
+        uint8_t* v_base   = static_cast<uint8_t*>(impl_->kv_pool_v[fi].contents);
+        uint8_t* idx_base = static_cast<uint8_t*>(impl_->kv_pool_idx_comp_k[fi].contents);
+        for (int b = 0; b < num_blocks; ++b) {
+            size_t phys = static_cast<size_t>(blocks[b]);
+            std::memcpy(k_base + phys * blk_kv_bytes, payload.global_kv_raw.data() + g_off, blk_kv_bytes);
+            g_off += blk_kv_bytes;
+            std::memcpy(v_base + phys * blk_kv_bytes, payload.global_kv_raw.data() + g_off, blk_kv_bytes);
+            g_off += blk_kv_bytes;
+            std::memcpy(idx_base + phys * blk_idx_bytes, payload.global_kv_raw.data() + g_off, blk_idx_bytes);
+            g_off += blk_idx_bytes;
+        }
+    }
+
+    auto& sn = impl_->snapshots[sid];
+    sn.pos = sn_pos;
+    sn.df2_valid = false;
+    size_t l_off = sizeof(int32_t);
+    for (int li = 0; li < n_lin; ++li) {
+        size_t cb = sn.lin_conv_state[li].length;
+        size_t sb = sn.lin_ssm_state[li].length;
+        std::memcpy(sn.lin_conv_state[li].contents, payload.local_snap_raw.data() + l_off, cb);
+        l_off += cb;
+        std::memcpy(sn.lin_ssm_state[li].contents, payload.local_snap_raw.data() + l_off, sb);
+        l_off += sb;
+    }
+    for (int fi = 0; fi < n_full; ++fi) {
+        size_t tb = sn.idx_k_tail[fi].length;
+        std::memcpy(sn.idx_k_tail[fi].contents, payload.local_snap_raw.data() + l_off, tb);
+        l_off += tb;
+    }
+    std::memcpy(sn.ple_tok_hist.contents, payload.local_snap_raw.data() + l_off, sn.ple_tok_hist.length);
+    l_off += sn.ple_tok_hist.length;
+    std::memcpy(sn.ple_conv_state.contents, payload.local_snap_raw.data() + l_off, sn.ple_conv_state.length);
+    l_off += sn.ple_conv_state.length;
+
+    pcache.publish_prefix(payload.tokens, num_blocks, blocks, sid);
+    pcache.release_slot_blocks(blocks);
+    out_match = pcache.acquire_prefix(prompt_tokens);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr, "[warpgrid-ssd] Rehydrated %d cached prefix tokens (%d blocks) from NVMe SSD in %.1f ms!\n",
+            out_match.hit_tokens, num_blocks, ms);
+    return out_match.hit_tokens > 0;
 }
 
 int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
