@@ -307,9 +307,26 @@ inline const CpuTopology& host_cpu_topology() {
     static const CpuTopology kTopo = []() -> CpuTopology {
         std::vector<CpuCoreInfo> raw;
 #if defined(__linux__)
-        cpu_set_t allowed;
-        CPU_ZERO(&allowed);
-        const bool have_affinity = (sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+        int allowed_cpus = CPU_SETSIZE;
+        cpu_set_t* allowed_set = nullptr;
+        size_t allowed_size = 0;
+        bool have_affinity = false;
+        while (allowed_cpus <= 65536) {
+            cpu_set_t* tmp_set = CPU_ALLOC(allowed_cpus);
+            if (!tmp_set) break;
+            size_t tmp_size = CPU_ALLOC_SIZE(allowed_cpus);
+            CPU_ZERO_S(tmp_size, tmp_set);
+            if (sched_getaffinity(0, tmp_size, tmp_set) == 0) {
+                allowed_set = tmp_set;
+                allowed_size = tmp_size;
+                have_affinity = true;
+                break;
+            }
+            const int err = errno;
+            CPU_FREE(tmp_set);
+            if (err != EINVAL) break;
+            allowed_cpus *= 2;
+        }
 
         const std::string base = "/sys/devices/system/cpu";
         DIR* dir = opendir(base.c_str());
@@ -320,7 +337,7 @@ inline const CpuTopology& host_cpu_topology() {
                 char* end = nullptr;
                 long cid = std::strtol(nm + 3, &end, 10);
                 if (!end || *end != '\0' || cid < 0 || cid >= 65536) continue;
-                if (have_affinity && cid < CPU_SETSIZE && !CPU_ISSET(static_cast<int>(cid), &allowed)) continue;
+                if (have_affinity && (cid >= allowed_cpus || !CPU_ISSET_S(static_cast<size_t>(cid), allowed_size, allowed_set))) continue;
 
                 const std::string cdir = base + "/" + nm;
                 uint64_t onl = 1;
@@ -388,6 +405,7 @@ inline const CpuTopology& host_cpu_topology() {
             }
             closedir(dir);
         }
+        if (allowed_set) CPU_FREE(allowed_set);
 #endif
         return classify_cpu_topology(std::move(raw));
     }();
@@ -397,32 +415,55 @@ inline const CpuTopology& host_cpu_topology() {
 // Pin calling thread to a specific logical CPU (Linux pthread_setaffinity_np; safe no-op elsewhere).
 inline bool pin_current_thread(int cpu_id) {
 #if defined(__linux__)
-    if (cpu_id < 0 || cpu_id >= CPU_SETSIZE) return false;
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    CPU_SET(cpu_id, &set);
-    return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+    if (cpu_id < 0 || cpu_id >= 65536) return false;
+    if (cpu_id < CPU_SETSIZE) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(cpu_id, &set);
+        return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+    }
+    const int ncpus = cpu_id + 1;
+    cpu_set_t* set = CPU_ALLOC(ncpus);
+    if (!set) return false;
+    const size_t sz = CPU_ALLOC_SIZE(ncpus);
+    CPU_ZERO_S(sz, set);
+    CPU_SET_S(static_cast<size_t>(cpu_id), sz, set);
+    const bool ok = (pthread_setaffinity_np(pthread_self(), sz, set) == 0);
+    CPU_FREE(set);
+    return ok;
 #else
     (void)cpu_id;
     return false;
 #endif
 }
 
-// Pin calling thread to a set of CPUs (e.g., all P-cores of a NUMA node, or all E-cores for I/O).
 inline bool pin_current_thread_set(const std::vector<int>& cpu_ids) {
 #if defined(__linux__)
     if (cpu_ids.empty()) return false;
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    int added = 0;
+    int max_cpu = -1;
     for (int c : cpu_ids) {
-        if (c >= 0 && c < CPU_SETSIZE) {
-            CPU_SET(c, &set);
-            ++added;
-        }
+        if (c >= 0 && c < 65536 && c > max_cpu) max_cpu = c;
     }
-    if (added == 0) return false;
-    return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+    if (max_cpu < 0) return false;
+    if (max_cpu < CPU_SETSIZE) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (int c : cpu_ids) {
+            if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set);
+        }
+        return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+    }
+    const int ncpus = max_cpu + 1;
+    cpu_set_t* set = CPU_ALLOC(ncpus);
+    if (!set) return false;
+    const size_t sz = CPU_ALLOC_SIZE(ncpus);
+    CPU_ZERO_S(sz, set);
+    for (int c : cpu_ids) {
+        if (c >= 0 && c < ncpus) CPU_SET_S(static_cast<size_t>(c), sz, set);
+    }
+    const bool ok = (pthread_setaffinity_np(pthread_self(), sz, set) == 0);
+    CPU_FREE(set);
+    return ok;
 #else
     (void)cpu_ids;
     return false;
