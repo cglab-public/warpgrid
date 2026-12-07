@@ -303,3 +303,7 @@ MIT
 
 See [docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md) for verified consumer GPU (6 GB NVIDIA), integrated GPU (Intel ANV Vulkan), and CPU 128K benchmarks and submission guidelines.
 
+## Standard Benchmark Suite
+
+`BENCHMARKS.md` and the measured-results block of `docs/COMMUNITY_BENCHMARKS.md` are generated from committed result files. See [bench/README.md](bench/README.md) for how to run the standard prose + code suite on a box between releases and regenerate both documents.
+

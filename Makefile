@@ -223,6 +223,13 @@ endif
 bench-test:
 	python3 -m unittest discover -s bench/tests -t .
 
+bench-render:
+	python3 -m bench.render
+
+bench-check:
+	python3 -m bench.store validate
+	python3 -m bench.render --check
+
 test: bench-test
 
-.PHONY: bench-test
+.PHONY: bench-test bench-render bench-check

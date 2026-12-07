@@ -426,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", default=str(DEFAULT_ROOT))
     parser.add_argument("--box", required=True)
     parser.add_argument("--build", required=True)
-    parser.add_argument("--mode", action="append", help="repeatable; default: every mode of the build")
+    parser.add_argument("--mode", action="append", help="repeatable; default: every mode the box runs for the build")
     parser.add_argument("--attach", help="URL of an already running warpgrid (one mode only)")
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--timeout", type=float, default=600.0, help="per-request timeout in seconds")

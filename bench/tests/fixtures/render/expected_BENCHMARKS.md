@@ -128,3 +128,11 @@ Latest suite result per box for the `prose` workload, `sse` method and each buil
 |---|---|---|---:|---:|
 | Small Box 16 GB | Mini boxes | `v0.1.0` | 45.5 | — |
 | Big Box 128 GB | Desktop boxes | `v0.2.0` | 165.0 | 800.0 |
+
+## See also
+
+- [bench/README.md](bench/README.md) — how to run the suite on a box and regenerate this file
+- [RECIPES.md](RECIPES.md) — ready-to-run launch scripts for every platform
+- [THEORY-METAL.md](THEORY-METAL.md) — Apple M5 Max measured bandwidth, FLOPS and theoretical ceilings
+- [THEORY-QWEN4.md](THEORY-QWEN4.md) — Qwen4-35B-A3B roofline analysis
+- [THEORY-RTX6000.md](THEORY-RTX6000.md) — RTX PRO 6000 Blackwell (`sm_120a`) roofline analysis

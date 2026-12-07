@@ -1,0 +1,34 @@
+{
+  "box": "macmini-m4-16gb",
+  "build": "qwen4-35b-a3b-q3",
+  "corpus_digest": "5c0cc3cb97302e2f6c89b3e8edf2c13d1ab63dd0bac28750b975a08220a2060f",
+  "measured_at": "2026-12-07",
+  "notes": [
+    "Q3_G32_SYM_FP8 (3.25 bpw, cos=0.986), wired LRU + MTLIOCommandQueue + --ssd-cache, zero swap."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 15.8,
+        "sse_wall_tok_s": 13.5,
+        "tool_call_pass": 5,
+        "tool_call_total": 5
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "max_seq_len": 131072
+      },
+      "workload": "long-context-131k"
+    }
+  ],
+  "schema": 1,
+  "source": "BENCHMARKS.md (hand-written, before the suite), small-box footnote",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "edd549f",
+    "version": "v0.7.5-1-gedd549f"
+  }
+}

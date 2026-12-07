@@ -63,6 +63,13 @@ METHODS = (
 TEXT_COLUMNS = {"Mode", "Workload", "Method", "Shape", "Metric", "Flag", "Box", "Tier", "Version", "Kind",
                 "Language", "Compile check", "Status", "Memory", "Usable", "Bandwidth", "Latest result"}
 BACKENDS = {"cuda": "CUDA", "rocm": "ROCm", "metal": "Metal"}
+SEE_ALSO = (
+    ("bench/README.md", "how to run the suite on a box and regenerate this file"),
+    ("RECIPES.md", "ready-to-run launch scripts for every platform"),
+    ("THEORY-METAL.md", "Apple M5 Max measured bandwidth, FLOPS and theoretical ceilings"),
+    ("THEORY-QWEN4.md", "Qwen4-35B-A3B roofline analysis"),
+    ("THEORY-RTX6000.md", "RTX PRO 6000 Blackwell (`sm_120a`) roofline analysis"),
+)
 
 
 class RenderError(ValueError):
@@ -93,6 +100,7 @@ def render_benchmarks(suite: Suite, results: list[Result]) -> str:
     for number, tier in enumerate(suite.tiers, start=1):
         parts.append(_tier(suite, results, tier.id, f"## {number}. {tier.title}"))
     parts.append(_cross_platform(suite, results))
+    parts.append("## See also\n\n" + "\n".join(f"- [{doc}]({doc}) — {what}" for doc, what in SEE_ALSO))
     return "\n\n".join(parts) + "\n"
 
 
