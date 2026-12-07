@@ -1,4 +1,6 @@
 #pragma once
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 
 namespace ink {
@@ -31,5 +33,19 @@ struct RuntimeProfile {
     bool ssd_cache_enabled = false;
     int ssd_cache_dirs = 0;
 };
+
+// Zero-overhead community benchmark invite (~250 bytes .rodata, 0 ns hot-path cost).
+inline constexpr const char* kCommunityBenchProtocolUrl =
+    "https://github.com/cglab-public/warpgrid/blob/main/docs/BENCHMARK_PROTOCOL.md";
+
+inline void print_community_bench_invite(FILE* out = stderr, bool quiet = false) {
+    if (quiet || !out) return;
+    const char* suppress = std::getenv("WARPGRID_NO_INVITE");
+    if (suppress && suppress[0] == '1') return;
+    std::fprintf(
+        out,
+        "[warpgrid] Share your hardware benchmark! Follow the heavy benchmark protocol -> %s (set WARPGRID_NO_INVITE=1 to silence)\n",
+        kCommunityBenchProtocolUrl);
+}
 
 } // namespace ink

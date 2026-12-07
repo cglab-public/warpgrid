@@ -2076,6 +2076,7 @@ public:
                 verbose_ ? "ON" : "OFF", loop_stop_ ? "ON" : "OFF",
                 loop_action_name(loop_action_), loop_nudge_ ? "ON" : "OFF", loop_tool_threshold_,
                 default_thinking_budget_);
+        print_community_bench_invite(stderr);
         fflush(stderr);
         while (true) {
             int cfd = ::accept(sfd, nullptr, nullptr);

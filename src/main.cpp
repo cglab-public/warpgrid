@@ -128,6 +128,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         double s = std::chrono::duration<double>(t1 - t0).count();
         printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s, KV %.1f MB\n", o.bench_prefill,
                model.max_batch_tokens, s, o.bench_prefill / s, model.kv_bytes_allocated() / 1e6);
+        ink::print_community_bench_invite(stderr);
         return 0;
     }
 
@@ -228,6 +229,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         }
         printf("KV     : %s, %.1f MB allocated (%.1f KB/token)\n", ink::kv_cache_type_name(model.kv_type),
                model.kv_bytes_allocated() / 1e6, model.kv_bytes_per_token() / 1024.0);
+        ink::print_community_bench_invite(stderr);
         return 0;
     }
 

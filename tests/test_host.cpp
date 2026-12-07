@@ -10344,6 +10344,31 @@ static void test_ergo_chat_template_rendering() {
     EXPECT_EQ(rendered, std::string("System<ctrl0>Be concise.<ctrl100>\nUser<ctrl0>Hello Ergo<ctrl100>\nAssistant<ctrl0><ctrl1>"));
 }
 
+static void test_community_bench_invite_zero_bloat_and_suppress() {
+    // Verify static invite URL & dashboard footer link without adding runtime bloat
+    ASSERT_TRUE(std::string(ink::kCommunityBenchProtocolUrl).find("docs/BENCHMARK_PROTOCOL.md") != std::string::npos);
+    ASSERT_TRUE(std::string(ink::kDashboardHtml).find("docs/BENCHMARK_PROTOCOL.md") != std::string::npos);
+
+    auto capture_invite = [&](bool quiet, const char* env_val) -> std::string {
+        if (env_val) setenv("WARPGRID_NO_INVITE", env_val, 1);
+        else unsetenv("WARPGRID_NO_INVITE");
+        FILE* f = tmpfile();
+        ASSERT_TRUE(f != nullptr);
+        ink::print_community_bench_invite(f, quiet);
+        std::rewind(f);
+        char buf[512] = {};
+        size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+        std::fclose(f);
+        unsetenv("WARPGRID_NO_INVITE");
+        return std::string(buf, n);
+    };
+
+    std::string shown = capture_invite(false, nullptr);
+    ASSERT_TRUE(shown.find("BENCHMARK_PROTOCOL.md") != std::string::npos);
+    ASSERT_TRUE(capture_invite(true, nullptr).empty());
+    ASSERT_TRUE(capture_invite(false, "1").empty());
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -10515,6 +10540,7 @@ int main() {
     run_test("test_ergo_config_detection_and_hybrid_schedule", test_ergo_config_detection_and_hybrid_schedule);
     run_test("test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000", test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000);
     run_test("test_ergo_chat_template_rendering", test_ergo_chat_template_rendering);
+    run_test("test_community_bench_invite_zero_bloat_and_suppress", test_community_bench_invite_zero_bloat_and_suppress);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
