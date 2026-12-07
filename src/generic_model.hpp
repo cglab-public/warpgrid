@@ -97,7 +97,9 @@ public:
         n_threads = std::clamp(n_threads, 1, max_t);
         n_threads_ = n_threads;
 #if defined(__linux__)
-        pin_workers_ = pin_workers && n_threads_ > 1 && !topo.compute_cpus.empty();
+        const int phys_cores = topo.physical_cores();
+        pin_workers_ = pin_workers && n_threads_ > 1 && !topo.compute_cpus.empty() &&
+                       (phys_cores <= 0 || n_threads_ <= phys_cores);
 #else
         (void)pin_workers;
         pin_workers_ = false;
@@ -833,7 +835,8 @@ public:
 
         const auto& topo = hw::host_cpu_topology();
         const int phys_cores = topo.physical_cores();
-        const bool pool_pin = cpu_pin && (n_threads <= 0 || n_threads <= phys_cores);
+        const int eff_prefill = (n_threads > 0) ? n_threads : std::max(1, topo.recommended_compute_threads());
+        const bool pool_pin = cpu_pin && (phys_cores <= 0 || eff_prefill <= phys_cores);
         pool_.resize(n_threads, pool_pin);
         {
             int eff_dec = pool_.size();

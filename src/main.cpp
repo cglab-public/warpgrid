@@ -51,6 +51,7 @@ struct GenericRunOptions {
     int decode_threads = 0;
     bool cpu_pin = true;
     bool prewarm_mmap = false;
+    bool turbo_max = false;
     bool kv_int4 = false;
     bool kv_q8 = false;
     bool bench_mode = false;
@@ -693,6 +694,7 @@ int main(int argc, char** argv) {
     int decode_threads = 0;
     bool cpu_pin = true;
     bool prewarm_mmap = false;
+    bool turbo_max = false;
     std::string plugin_path;
     std::string plugin_config;
     std::string cpu_isa = "auto";
@@ -817,6 +819,7 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-pin") cpu_pin = true;
         else if (a == "--no-cpu-pin") cpu_pin = false;
         else if (a == "--prewarm-mmap") prewarm_mmap = true;
+        else if (a == "--turbo-max") turbo_max = true;
         else if (a == "--plugin" && i + 1 < argc) plugin_path = argv[++i];
         else if (a == "--plugin-config" && i + 1 < argc) plugin_config = argv[++i];
         else if (a == "--cpu-isa" && i + 1 < argc) cpu_isa = argv[++i];
@@ -855,6 +858,7 @@ int main(int argc, char** argv) {
                     "  --decode-threads <N>   Dedicated CPU worker threads for T=1 decode (0 = auto; capped for <=2.5 GiB models)\n"
                     "  --cpu-pin / --no-cpu-pin Pin CPU workers to P-cores & NUMA-interleaved topology (default: on)\n"
                     "  --prewarm-mmap         Opt-in OS page prefetch (MADV_WILLNEED / PrefetchVirtualMemory) at load\n"
+                    "  --turbo-max            Windows Turbo Max mode: HIGH priority, disable EcoQoS throttling, 1ms timer\n"
                     "  --plugin <lib>         Load C99 Accelerator / NPU plugin (.so / .dll) via WarpGrid Plugin ABI v1\n"
                     "  --plugin-config <str>  Optional configuration string passed to --plugin init()\n"
                     "  --version, -V          Print warpgrid version and exit\n"
@@ -883,6 +887,18 @@ int main(int argc, char** argv) {
                         "       Rebuild with: make NO_CUDA=1 VULKAN=1\n");
         return 1;
     }
+#endif
+
+    if (!turbo_max) {
+        if (const char* env_tm = std::getenv("WARPGRID_TURBO_MAX"); env_tm && env_tm[0] == '1') {
+            turbo_max = true;
+        }
+    }
+#ifdef _WIN32
+    ink::win32::TurboMaxGuard win_turbo_guard;
+    if (turbo_max) win_turbo_guard.enable(false);
+#else
+    (void)turbo_max;
 #endif
 
     if (api_key.empty()) {

@@ -19,6 +19,7 @@
 #include <process.h>
 #include <sys/stat.h>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 #if defined(_MSC_VER)
@@ -80,6 +81,76 @@ inline void prefetch_memory(const void* addr, size_t bytes) {
     Range r{const_cast<void*>(addr), static_cast<SIZE_T>(bytes)};
     (void)fn(GetCurrentProcess(), 1, &r, 0);
 }
+
+// Windows Turbo Max Mode (--turbo-max or WARPGRID_TURBO_MAX=1):
+// 1) Raises process priority to HIGH_PRIORITY_CLASS.
+// 2) Disables Windows 11 EcoQoS / ProcessPowerThrottling (prevents Intel Core Ultra / Snapdragon
+//    hybrid schedulers from demoting compute threads to LP-E cores).
+// 3) Prevents idle sleep/clock drop (ES_CONTINUOUS | ES_SYSTEM_REQUIRED).
+// 4) Sets 1 ms timer resolution via winmm.dll (timeBeginPeriod(1)) to slash thread-pool wake jitter.
+struct TurboMaxGuard {
+    bool active = false;
+    bool timer_1ms = false;
+    DWORD prev_priority = NORMAL_PRIORITY_CLASS;
+
+    void enable(bool quiet = false) {
+        if (active) return;
+        active = true;
+        HANDLE self = GetCurrentProcess();
+        prev_priority = GetPriorityClass(self);
+        const bool prio_ok = SetPriorityClass(self, HIGH_PRIORITY_CLASS) != 0;
+
+        bool eco_off = false;
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        if (k32) {
+            struct PowerThrottlingState {
+                ULONG Version;
+                ULONG ControlMask;
+                ULONG StateMask;
+            };
+            using SetProcInfoFn = BOOL(WINAPI*)(HANDLE, int, void*, DWORD);
+            auto fn = reinterpret_cast<SetProcInfoFn>(GetProcAddress(k32, "SetProcessInformation"));
+            if (fn) {
+                // ProcessPowerThrottling = 4, PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1,
+                // PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+                PowerThrottlingState pts{1u, 0x1u, 0x0u};
+                eco_off = (fn(self, 4, &pts, sizeof(pts)) != 0);
+            }
+        }
+
+        const bool exec_ok = (SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) != 0);
+
+        HMODULE winmm = LoadLibraryA("winmm.dll");
+        if (winmm) {
+            using TimeBeginFn = UINT(WINAPI*)(UINT);
+            auto tbp = reinterpret_cast<TimeBeginFn>(GetProcAddress(winmm, "timeBeginPeriod"));
+            if (tbp && tbp(1) == 0) timer_1ms = true;
+        }
+
+        if (!quiet) {
+            std::fprintf(stderr,
+                         "[warpgrid-win32] Turbo Max enabled: prio=%s EcoQoS=%s timer_1ms=%s exec_state=%s\n",
+                         prio_ok ? "HIGH" : "unchanged",
+                         eco_off ? "OFF" : "n/a",
+                         timer_1ms ? "ON" : "n/a",
+                         exec_ok ? "SYSTEM_REQUIRED" : "n/a");
+        }
+    }
+
+    ~TurboMaxGuard() {
+        if (!active) return;
+        SetThreadExecutionState(ES_CONTINUOUS);
+        if (prev_priority != 0) SetPriorityClass(GetCurrentProcess(), prev_priority);
+        if (timer_1ms) {
+            HMODULE winmm = GetModuleHandleA("winmm.dll");
+            if (winmm) {
+                using TimeEndFn = UINT(WINAPI*)(UINT);
+                auto tep = reinterpret_cast<TimeEndFn>(GetProcAddress(winmm, "timeEndPeriod"));
+                if (tep) tep(1);
+            }
+        }
+    }
+};
 
 }  // namespace ink::win32
 

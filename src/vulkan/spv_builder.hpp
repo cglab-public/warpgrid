@@ -1023,14 +1023,17 @@ inline std::vector<uint32_t> k_gemv_q4(Q4Fmt fmt, uint32_t* nb_out = nullptr, ui
                 const Val dh = dw >> s16;
                 d = half_to_f32(m, dh);
                 const Val wb = wi + w0;
+                const Var w0_var = m.var(Ty::U32);
+                w0_var.set(dw);
+                // Only load W[wb] when odd == 0 and w0 != 0 (25% of cases);
+                // when odd == 1, qs starts at W[wi + 1 + w0] (4-byte aligned, words[0] unused);
+                // when w0 == 0, W[wb] == W[wi] == dw (already in register).
+                m.if_(m.eq(odd, 0) & m.ne(w0, 0), [&] {
+                    w0_var.set(m.load(W[wb]));
+                });
                 Val words[WPL + 1];
-                for (uint32_t k = 0; k <= WPL; ++k) {
-                    if (k == 0) {
-                        words[0] = m.select(m.eq(w0, 0), dw, m.load(W[wb]));
-                    } else {
-                        words[k] = m.load(W[wb + k]);
-                    }
-                }
+                words[0] = w0_var.get();
+                for (uint32_t k = 1; k <= WPL; ++k) words[k] = m.load(W[wb + k]);
                 for (uint32_t j = 0; j < WPL; ++j) {
                     // qs word j of this lane = bytes [2 + 4*(w0+j), 6 + 4*(w0+j)) of the block
                     const Val lo16 = words[j] >> 16u;
@@ -1641,12 +1644,18 @@ inline std::vector<uint32_t> k_gemm_q4_gguf(Q4Fmt fmt, uint32_t* nb = nullptr, u
         if (fmt == Q4Fmt::GgufQ4_0) {
             const Val g9 = g * 9u;
             const Val wi = g9 >> 1u;
-            const Val s16 = (g & 1u) << 4u;
+            const Val odd = g & 1u;
+            const Val s16 = odd << 4u;
             const Val ns = 16.0 - s16;
             const Val dw = m.load(W[wi]);
             d = half_to_f32(m, dw >> s16);
             const Val wb = wi + w0;
-            const Val wd0 = m.select(m.eq(p_ld, 0), dw, m.load(W[wb]));
+            const Var wd0_var = m.var(Ty::U32);
+            wd0_var.set(dw);
+            m.if_(m.eq(odd, 0) & m.ne(p_ld, 0), [&] {
+                wd0_var.set(m.load(W[wb]));
+            });
+            const Val wd0 = wd0_var.get();
             const Val wd1 = m.load(W[wb + 1u]);
             const Val wd2 = m.load(W[wb + 2u]);
             qw0 = ((wd0 >> 16u) >> s16) | (wd1 << ns);
