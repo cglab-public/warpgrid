@@ -247,6 +247,99 @@ kernel void qwen4_linear_nvfp4_kernel(
     }
 }
 
+struct Q4QuantNvfp4Params {
+    uint N;
+    uint K;
+    float gscale;
+};
+
+inline uchar q4_f32_to_fp8_e4m3_pos(float v) {
+    if (v <= 0.0f) return uchar(0);
+    if (v >= 448.0f) return uchar(126);
+    uint lo = 0u;
+    uint hi = 126u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (kQ4E4M3Lut[mid] < v) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo > 0u && (v - kQ4E4M3Lut[lo - 1u]) < (kQ4E4M3Lut[lo] - v)) {
+        return uchar(lo - 1u);
+    }
+    return uchar(lo);
+}
+
+inline uint q4_f32_to_e2m1_nib(float v) {
+    uint sign = (v < 0.0f) ? 8u : 0u;
+    float a = fabs(v);
+    uint mag = (a < 0.25f) ? 0u :
+               (a < 0.75f) ? 1u :
+               (a < 1.25f) ? 2u :
+               (a < 1.75f) ? 3u :
+               (a < 2.5f)  ? 4u :
+               (a < 3.5f)  ? 5u :
+               (a < 5.0f)  ? 6u : 7u;
+    return sign | mag;
+}
+
+kernel void qwen4_quant_bf16_to_nvfp4_kernel(
+    device const bfloat* W_bf     [[buffer(0)]],
+    device uchar* W_q             [[buffer(1)]],
+    device uchar* W_sc            [[buffer(2)]],
+    constant Q4QuantNvfp4Params& p [[buffer(3)]],
+    uint2 gid                     [[thread_position_in_grid]])
+{
+    uint g = gid.x;
+    uint n = gid.y;
+    uint num_groups = p.K >> 4u;
+    if (g >= num_groups || n >= p.N) return;
+
+    device const bfloat* row = W_bf + long(n) * long(p.K) + long(g << 4u);
+    float vals[16];
+    float amax = 0.0f;
+    for (uint i = 0u; i < 16u; ++i) {
+        float v = float(row[i]);
+        vals[i] = v;
+        amax = max(amax, fabs(v));
+    }
+
+    float target_sc = (p.gscale > 0.0f) ? ((amax / 6.0f) / p.gscale) : 0.0f;
+    uchar sc_code = q4_f32_to_fp8_e4m3_pos(target_sc);
+    W_sc[long(n) * long(num_groups) + long(g)] = sc_code;
+
+    float actual_sc = kQ4E4M3Lut[sc_code] * p.gscale;
+    float inv_sc = (actual_sc > 0.0f) ? (1.0f / actual_sc) : 0.0f;
+
+    device uchar* out_b = W_q + long(n) * long(p.K >> 1u) + long(g << 3u);
+    for (uint i = 0u; i < 8u; ++i) {
+        uint n0 = q4_f32_to_e2m1_nib(vals[i * 2u + 0u] * inv_sc);
+        uint n1 = q4_f32_to_e2m1_nib(vals[i * 2u + 1u] * inv_sc);
+        out_b[i] = uchar((n1 << 4u) | n0);
+    }
+}
+
+struct Q4GatherRowsParams {
+    uint B;
+    uint D;
+};
+
+kernel void qwen4_gather_rows_bf16_kernel(
+    device const bfloat* X        [[buffer(0)]],
+    device const uint* row_idx    [[buffer(1)]],
+    device bfloat* Y              [[buffer(2)]],
+    constant Q4GatherRowsParams& p [[buffer(3)]],
+    uint2 gid                     [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint b = gid.y;
+    if (d >= p.D || b >= p.B) return;
+    uint src_row = row_idx[b];
+    Y[long(b) * long(p.D) + long(d)] = X[long(src_row) * long(p.D) + long(d)];
+}
+
 struct Q4ElemParams {
     uint n;
 };
