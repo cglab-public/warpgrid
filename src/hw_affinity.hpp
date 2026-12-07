@@ -101,6 +101,11 @@ struct CpuTopology {
     int physical_p_cores = 0;
     int physical_e_cores = 0;
 
+    int physical_cores() const {
+        const int pc = physical_p_cores + physical_e_cores;
+        return pc > 0 ? pc : static_cast<int>(cores.size());
+    }
+
     int recommended_compute_threads() const {
         if (!p_primary_cpus.empty() || !p_smt_cpus.empty()) {
             if (is_hybrid) {

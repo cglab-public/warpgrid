@@ -10347,7 +10347,7 @@ static void test_ergo_chat_template_rendering() {
 static void test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin() {
     const std::string gguf_path = e7::tmp_path("tiny_dell_r2.gguf");
     e7::TinySpec spec;
-    spec.arch = "qwen2";
+    spec.arch = "qwen3_7";
     spec.bias = true;
     spec.seed = 4242;
     const e7::RefModel R = e7::build_tiny_gguf(spec, gguf_path);
@@ -10440,6 +10440,34 @@ static void test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin() {
         m.commit_dspark_context(3, (int)hist.size(), 0);
         EXPECT_EQ(m.ngram_cooldown_remaining(0), 0);
         EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 5);
+
+        // 2b) <think> reasoning block suspension: inside <think>, speculation is suspended (returns 0).
+        m.set_think_tokens(100, 101); // 100 = <think>, 101 = </think>
+        EXPECT_TRUE(!m.ngram_in_thinking(0));
+        // Entering <think>:
+        int n_think = m.try_draft_tokens(100, (int)hist.size(), 5, drafts, 0);
+        EXPECT_EQ(n_think, 0);
+        EXPECT_TRUE(m.ngram_in_thinking(0));
+        // While in <think>, try_draft_tokens continues returning 0:
+        EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 0);
+        // Exiting </think>:
+        m.try_draft_tokens(101, (int)hist.size(), 5, drafts, 0);
+        EXPECT_TRUE(!m.ngram_in_thinking(0));
+        // Now speculative proposals resume:
+        EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 5);
+    }
+
+    // SMT overflow CPU pin safety guard:
+    {
+        const auto& topo = ink::hw::host_cpu_topology();
+        const int phys = topo.physical_cores();
+        ink::GenericTransformerModel m_smt;
+        m_smt.quiet = true;
+        m_smt.cpu_pin = true;
+        m_smt.decode_threads = phys + 2; // overflow physical cores
+        m_smt.load(gguf_path, 256, 32, 2);
+        EXPECT_EQ(m_smt.decode_pool_size(), phys + 2);
+        EXPECT_TRUE(!m_smt.decode_pool_pinned());
     }
 
     // 3) Live C99 Accelerator / NPU Plugin ABI v1 (dlopen + upload_matrix + matmul_f32 + parity + error paths).

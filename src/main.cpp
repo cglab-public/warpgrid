@@ -74,6 +74,7 @@ struct GenericRunOptions {
     std::string vulkan_device;        // --vulkan-device <index|name substring>
     std::string vulkan_devices;       // --vulkan-devices <auto|all|0,1|nvidia,intel>
     bool tp_force = false;            // --tp-force: override anti-straggler guard
+    int vk_prefill_min_t = 0;         // --vk-prefill-min-t <N>
     double vulkan_budget_gb = 0.0;    // --vram-budget <GB>
     double ram_budget_gb = 0.0;       // --ram-budget <GB>
     double kv_budget_gb = 0.0;        // --kv-budget-gb <GB>
@@ -98,6 +99,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     model.vulkan_device = o.vulkan_device;
     model.vulkan_devices = o.vulkan_devices;
     model.tp_force = o.tp_force;
+    model.vk_prefill_min_t = o.vk_prefill_min_t;
     model.vulkan_budget_gb = o.vulkan_budget_gb;
     model.ram_budget_gb = o.ram_budget_gb;
     model.kv_budget_gb = o.kv_budget_gb;
@@ -685,6 +687,7 @@ int main(int argc, char** argv) {
     bool use_vulkan = false;
     std::string vulkan_device;
     std::string vulkan_devices;
+    int vk_prefill_min_t = 0;
     bool tp_force = false;
     int cpu_threads = 0;
     int decode_threads = 0;
@@ -711,9 +714,9 @@ int main(int argc, char** argv) {
     float default_temp = ink::kDefaultTemperature;
     float default_top_p = ink::kDefaultTopP;
     int default_top_k = ink::kDefaultTopK;
-    bool default_temp_explicit = false;
-    bool default_top_p_explicit = false;
-    bool default_top_k_explicit = false;
+    [[maybe_unused]] bool default_temp_explicit = false;
+    [[maybe_unused]] bool default_top_p_explicit = false;
+    [[maybe_unused]] bool default_top_k_explicit = false;
     float default_min_p = ink::kDefaultMinP;
     float default_dry_multiplier = ink::kDefaultDryMultiplier;
     float default_dry_base = ink::kDefaultDryBase;
@@ -806,6 +809,7 @@ int main(int argc, char** argv) {
         else if (a == "--vulkan") use_vulkan = true;
         else if (a == "--vulkan-device" && i + 1 < argc) { vulkan_device = argv[++i]; use_vulkan = true; }
         else if (a == "--vulkan-devices" && i + 1 < argc) { vulkan_devices = argv[++i]; use_vulkan = true; }
+        else if (a == "--vk-prefill-min-t" && i + 1 < argc) vk_prefill_min_t = std::atoi(argv[++i]);
         else if (a == "--tp-force") tp_force = true;
         else if (a == "--ram-budget" && i + 1 < argc) ram_budget_gb = std::stod(argv[++i]);
         else if (a == "--cpu-threads" && i + 1 < argc) cpu_threads = std::stoi(argv[++i]);
@@ -842,6 +846,7 @@ int main(int argc, char** argv) {
                     "                         default: discrete > integrated GPU. --vram-budget <GB> caps the weights\n"
                     "  --vulkan-devices <S>   Multi-GPU heterogeneous Vulkan TP (auto, all, 0,1, amd,intel, nvidia,intel);\n"
                     "                         auto-probes BW/PCIe/ReBAR with anti-straggler guard (--tp-force overrides)\n"
+                    "  --vk-prefill-min-t <N> Prefill minimum token threshold for Vulkan offload (0 = auto: 16 dGPU, 64 UMA iGPU)\n"
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
                     "  --spec-ngram           GGUF engine: zero-RAM lossless prompt-lookup N-gram speculative decoding\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
@@ -1201,6 +1206,7 @@ int main(int argc, char** argv) {
                 o.use_vulkan = use_vulkan;
                 o.vulkan_device = vulkan_device;
                 o.vulkan_devices = vulkan_devices;
+                o.vk_prefill_min_t = vk_prefill_min_t;
                 o.tp_force = tp_force;
                 o.vulkan_budget_gb = vram_budget_gb;
                 o.ram_budget_gb = ram_budget_gb;

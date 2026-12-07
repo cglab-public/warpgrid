@@ -1024,7 +1024,13 @@ inline std::vector<uint32_t> k_gemv_q4(Q4Fmt fmt, uint32_t* nb_out = nullptr, ui
                 d = half_to_f32(m, dh);
                 const Val wb = wi + w0;
                 Val words[WPL + 1];
-                for (uint32_t k = 0; k <= WPL; ++k) words[k] = m.load(W[wb + k]);
+                for (uint32_t k = 0; k <= WPL; ++k) {
+                    if (k == 0) {
+                        words[0] = m.select(m.eq(w0, 0), dw, m.load(W[wb]));
+                    } else {
+                        words[k] = m.load(W[wb + k]);
+                    }
+                }
                 for (uint32_t j = 0; j < WPL; ++j) {
                     // qs word j of this lane = bytes [2 + 4*(w0+j), 6 + 4*(w0+j)) of the block
                     const Val lo16 = words[j] >> 16u;
@@ -1637,9 +1643,10 @@ inline std::vector<uint32_t> k_gemm_q4_gguf(Q4Fmt fmt, uint32_t* nb = nullptr, u
             const Val wi = g9 >> 1u;
             const Val s16 = (g & 1u) << 4u;
             const Val ns = 16.0 - s16;
-            d = half_to_f32(m, m.load(W[wi]) >> s16);
+            const Val dw = m.load(W[wi]);
+            d = half_to_f32(m, dw >> s16);
             const Val wb = wi + w0;
-            const Val wd0 = m.load(W[wb]);
+            const Val wd0 = m.select(m.eq(p_ld, 0), dw, m.load(W[wb]));
             const Val wd1 = m.load(W[wb + 1u]);
             const Val wd2 = m.load(W[wb + 2u]);
             qw0 = ((wd0 >> 16u) >> s16) | (wd1 << ns);

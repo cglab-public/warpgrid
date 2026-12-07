@@ -600,6 +600,21 @@ public:
     int decode_threads = 0;       // > 0: dedicated T==1 decode thread pool; 0 = auto (capped for <=2.5 GiB models)
     bool cpu_pin = true;          // pin CPU pool workers to P-cores / NUMA-interleaved compute CPUs
     bool prewarm_mmap = false;    // opt-in MADV_WILLNEED / PrefetchVirtualMemory at load() to avoid cold paging stall
+    int vk_prefill_min_t = 0;     // --vk-prefill-min-t: prefill threshold for Vulkan offload (0 = auto: 16 dGPU, 64 UMA iGPU)
+    int32_t think_id_ = -1;
+    int32_t think_end_id_ = -1;
+    void set_think_tokens(int32_t t_id, int32_t te_id) { think_id_ = t_id; think_end_id_ = te_id; }
+    bool ngram_in_thinking(int slot_id = 0) const {
+        if (slot_id < 0 || slot_id >= (int)ngram_gate_.size()) return false;
+        return ngram_gate_[(size_t)slot_id].in_thinking;
+    }
+    int effective_prefill_min_t() const {
+#ifdef WARPGRID_VULKAN
+        if (vk_prefill_min_t > 0) return vk_prefill_min_t;
+        if (vk_) return vk_->prefill_min_t();
+#endif
+        return 16;
+    }
     int kv_page_tokens = 256;     // KV page granularity (tokens)
     int attn_split_min_len = 512; // split-K attention only for spans longer than this
     bool q8_activations = true;   // INT8 activation GEMM for integer-quantized weights (false: fp32 vec_dot)
@@ -675,6 +690,19 @@ public:
         }
         read_config();
         load_weights();
+        {
+            const auto* tok_arr = gguf.get_arr_str("tokenizer.ggml.tokens");
+            if (tok_arr) {
+                for (size_t i = 0; i < tok_arr->size(); ++i) {
+                    const std::string& s = (*tok_arr)[i];
+                    if (s == "<think>" || s == "<|content_thinking|>") {
+                        think_id_ = (int32_t)i;
+                    } else if (s == "</think>") {
+                        think_end_id_ = (int32_t)i;
+                    }
+                }
+            }
+        }
         rope.build(cfg, rope_freq_factors_.empty() ? nullptr : &rope_freq_factors_);
         // Coordinated single host RAM envelope: unified-memory Vulkan weights and KV pool share it.
         const uint64_t host_env = compute_host_ram_envelope();
@@ -803,9 +831,11 @@ public:
                     num_kv_blocks, (double)num_kv_blocks * (double)block_bytes() / 1e9, max_slots, max_seq_len);
         }
 
-        pool_.resize(n_threads, cpu_pin);
+        const auto& topo = hw::host_cpu_topology();
+        const int phys_cores = topo.physical_cores();
+        const bool pool_pin = cpu_pin && (n_threads <= 0 || n_threads <= phys_cores);
+        pool_.resize(n_threads, pool_pin);
         {
-            const auto& topo = hw::host_cpu_topology();
             int eff_dec = pool_.size();
             if (decode_threads > 0) {
                 eff_dec = decode_threads;
@@ -815,9 +845,10 @@ public:
                 const int target_dec = (phys_p >= 4) ? std::min(8, phys_p) : std::min(8, std::max(4, phys_all));
                 eff_dec = std::clamp(target_dec, 1, pool_.size());
             }
-            use_decode_pool_ = (eff_dec != pool_.size());
+            const bool dec_pin = cpu_pin && (eff_dec <= phys_cores);
+            use_decode_pool_ = (eff_dec != pool_.size()) || (!dec_pin && cpu_pin);
             if (use_decode_pool_) {
-                decode_pool_.resize(eff_dec, cpu_pin);
+                decode_pool_.resize(eff_dec, dec_pin);
             } else {
                 decode_pool_.resize(1, false);
             }
@@ -1123,6 +1154,7 @@ public:
     }
     int prefill_pool_size() const { return pool_.size(); }
     int decode_pool_size() const { return use_decode_pool_ ? decode_pool_.size() : pool_.size(); }
+    bool decode_pool_pinned() const { return use_decode_pool_ ? decode_pool_.pinned() : pool_.pinned(); }
     bool plugin_ready() const { return plugin_ && plugin_->ready(); }
     int plugin_offloaded_matrices() const {
         int n = 0;
@@ -1281,7 +1313,14 @@ public:
         if (slot_id < 0 || slot_id >= (int)slot_history_.size() || n < 0) return;
         slot_history_[(size_t)slot_id].assign(tokens, tokens + n);
         draft_pos_[(size_t)slot_id] = 0;
-        if (slot_id < (int)ngram_gate_.size()) ngram_gate_[(size_t)slot_id] = NgramGateState{};
+        if (slot_id < (int)ngram_gate_.size()) {
+            ngram_gate_[(size_t)slot_id] = NgramGateState{};
+            auto& ng = ngram_gate_[(size_t)slot_id];
+            for (int i = 0; i < n; ++i) {
+                if (think_id_ >= 0 && tokens[i] == think_id_) ng.in_thinking = true;
+                if (think_end_id_ >= 0 && tokens[i] == think_end_id_) ng.in_thinking = false;
+            }
+        }
     }
 
     void commit_dspark_context(int n_tokens, int start_pos, int slot_id = 0, int /*aux_off*/ = 0) {
@@ -1292,6 +1331,15 @@ public:
             slot_history_[(size_t)slot_id].resize((size_t)end_pos);
         }
         if (draft_pos_[(size_t)slot_id] > end_pos) draft_pos_[(size_t)slot_id] = end_pos;
+        if (slot_id < (int)ngram_gate_.size() && (think_id_ >= 0 || think_end_id_ >= 0)) {
+            const auto& h = slot_history_[(size_t)slot_id];
+            auto& ng = ngram_gate_[(size_t)slot_id];
+            const int s_idx = std::max(0, start_pos);
+            for (int i = s_idx; i < end_pos && i < (int)h.size(); ++i) {
+                if (think_id_ >= 0 && h[(size_t)i] == think_id_) ng.in_thinking = true;
+                if (think_end_id_ >= 0 && h[(size_t)i] == think_end_id_) ng.in_thinking = false;
+            }
+        }
         record_ngram_commit_unlocked(slot_id, n_tokens);
     }
 
@@ -1306,6 +1354,15 @@ public:
                 slot_history_[(size_t)sid].resize((size_t)end_pos);
             }
             if (draft_pos_[(size_t)sid] > end_pos) draft_pos_[(size_t)sid] = end_pos;
+            if (sid < (int)ngram_gate_.size() && (think_id_ >= 0 || think_end_id_ >= 0)) {
+                const auto& h = slot_history_[(size_t)sid];
+                auto& ng = ngram_gate_[(size_t)sid];
+                const int s_idx = std::max(0, starts[b]);
+                for (int i = s_idx; i < end_pos && i < (int)h.size(); ++i) {
+                    if (think_id_ >= 0 && h[(size_t)i] == think_id_) ng.in_thinking = true;
+                    if (think_end_id_ >= 0 && h[(size_t)i] == think_end_id_) ng.in_thinking = false;
+                }
+            }
             record_ngram_commit_unlocked(sid, counts[b]);
         }
     }
@@ -1487,6 +1544,7 @@ private:
         int steps = 0;
         int cooldown = 0;
         bool probe_next = false;
+        bool in_thinking = false;
         float accept_ema = 1.0f;
     };
     std::vector<NgramGateState> ngram_gate_;
@@ -1676,6 +1734,12 @@ private:
                                  ? &ngram_gate_[(size_t)slot_id]
                                  : nullptr;
         if (ng) {
+            if (think_id_ >= 0 && anchor_tok == think_id_) ng->in_thinking = true;
+            if (think_end_id_ >= 0 && anchor_tok == think_end_id_) ng->in_thinking = false;
+            if (ng->in_thinking) {
+                ng->last_drafted = 0;
+                return 0;
+            }
             if (ng->cooldown > 0) {
                 --ng->cooldown;
                 if (ng->cooldown == 0) ng->probe_next = true;
@@ -2310,6 +2374,23 @@ private:
 
         auto vk = std::make_unique<VkGgufBackend>();
         vk->init(single_dev_spec, vulkan_budget_gb, host_env);
+        if (vk_prefill_min_t > 0) vk->set_prefill_min_t(vk_prefill_min_t);
+
+        bool has_qkv_bias = false;
+        for (const auto& L : layers) {
+            if (!L.bq.empty() || !L.bk.empty() || !L.bv.empty()) {
+                has_qkv_bias = true;
+                break;
+            }
+        }
+        if (cfg.arch == "qwen2") has_qkv_bias = true;
+        if (has_qkv_bias && kv_type == KvCacheType::Q4) {
+            kv_type = KvCacheType::Q8;
+            if (!quiet) {
+                fprintf(stderr, "[generic-vulkan] Detected QKV-bias outlier architecture (%s): auto-upgraded KV cache to Q8 for coherence and SSD cache parity\n",
+                        cfg.arch.c_str());
+            }
+        }
         auto up = [&](const GgufMatrix& m) { return m.data ? vk->upload(m.type, m.data, m.K, m.N) : -1; };
         // Layers first (every layer gains), reserving GPU KV room for dense resident layers before spending
         // the last bytes of budget on tail projections so full-layer 1-submit/token residency activates cleanly.
@@ -2325,12 +2406,15 @@ private:
             const bool can_quant = (cfg.head_dim % (int)warpgrid::vulkan::spirv::kKvQuantBlockElems) == 0;
             std::vector<warpgrid::vulkan::VkKvFmt> candidates;
             if (can_quant && kv_type == KvCacheType::Q4) {
-                candidates = {warpgrid::vulkan::VkKvFmt::Q4};
+                candidates = has_qkv_bias ? std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::Q8}
+                                          : std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::Q4};
             } else if (can_quant && kv_type == KvCacheType::Q8) {
-                candidates = {warpgrid::vulkan::VkKvFmt::Q8, warpgrid::vulkan::VkKvFmt::Q4};
+                candidates = has_qkv_bias ? std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::Q8}
+                                          : std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::Q8, warpgrid::vulkan::VkKvFmt::Q4};
             } else if (can_quant) {
-                candidates = {warpgrid::vulkan::VkKvFmt::F32, warpgrid::vulkan::VkKvFmt::Q8,
-                              warpgrid::vulkan::VkKvFmt::Q4};
+                candidates = has_qkv_bias ? std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::F32, warpgrid::vulkan::VkKvFmt::Q8}
+                                          : std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::F32, warpgrid::vulkan::VkKvFmt::Q8,
+                                                                                  warpgrid::vulkan::VkKvFmt::Q4};
             } else {
                 candidates = {warpgrid::vulkan::VkKvFmt::F32};
             }
@@ -2351,7 +2435,6 @@ private:
                 if (prefix_w[l + 1] <= vk->remaining_bytes()) max_w_layers = l + 1;
             }
             const uint64_t head_w_est = output.data ? (uint64_t)output.N * output.row_bytes : 0;
-            const size_t min_keep = (max_w_layers > 4) ? (max_w_layers - 4) : max_w_layers;
             auto try_pick = [&](size_t keep_layers, uint64_t extra_w) -> bool {
                 if (keep_layers == 0) return false;
                 const uint64_t need_w = prefix_w[keep_layers] + extra_w;
@@ -2377,10 +2460,21 @@ private:
                 }
                 return false;
             };
-            // Pass 1: preserve ALL max_w_layers + LM head (zero CPU fallback); Pass 2: all max_w_layers; Pass 3: <=4 layer trade.
-            if (!try_pick(max_w_layers, (max_w_layers == layers.size()) ? head_w_est : 0ull)) {
-                if (!try_pick(max_w_layers, 0ull)) {
-                    try_pick(min_keep, 0ull);
+            // Budget partial resident layers: search downward from max_w_layers to prevent the
+            // 32/32 -> 0/32 all-or-nothing cliff, prioritizing offloading the LM head when budget permits.
+            bool picked = false;
+            for (size_t kl = max_w_layers; kl >= 1; --kl) {
+                if (try_pick(kl, head_w_est)) {
+                    picked = true;
+                    break;
+                }
+            }
+            if (!picked) {
+                for (size_t kl = max_w_layers; kl >= 1; --kl) {
+                    if (try_pick(kl, 0ull)) {
+                        picked = true;
+                        break;
+                    }
                 }
             }
         }
@@ -2452,6 +2546,7 @@ private:
             rc.vocab_size = cfg.vocab_size;
             rc.max_kv_seq = gpu_kv_seq;
             rc.kv_fmt = gpu_kv_fmt;
+            rc.has_qkv_bias = has_qkv_bias;
             n_res = vk->setup_resident(rc, rdescs, rope.inv_freq, out_norm_id, vk_out_);
         }
         vk_ = std::move(vk);

@@ -195,6 +195,18 @@ public:
         reserve_ = std::min<uint64_t>(budget_ / 32, 96ull << 20);
         used_ = 0;
         mats_.clear();
+        if (di.type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || di.unified_memory) {
+            prefill_min_t_ = 64;
+        } else {
+            prefill_min_t_ = 16;
+        }
+        if (k_) k_->prefill_min_t = static_cast<uint32_t>(prefill_min_t_);
+    }
+
+    int prefill_min_t() const { return k_ ? static_cast<int>(k_->effective_prefill_min_t()) : prefill_min_t_; }
+    void set_prefill_min_t(int t) {
+        prefill_min_t_ = t;
+        if (k_) k_->prefill_min_t = static_cast<uint32_t>(t);
     }
 
     bool ready() const { return ctx_ != nullptr; }
@@ -306,6 +318,7 @@ public:
         int vocab_size = 0;
         int max_kv_seq = 0;
         warpgrid::vulkan::VkKvFmt kv_fmt = warpgrid::vulkan::VkKvFmt::F32;
+        bool has_qkv_bias = false;
     };
     struct ResidentLayerDesc {
         int wq = -1, wk = -1, wv = -1, wo = -1, wg = -1, wu = -1, wd = -1;
@@ -328,7 +341,9 @@ public:
         out_mat_id_ = -1;
         if (!ctx_ || descs.empty() || rc.max_kv_seq <= 0) return 0;
         if (rc.head_dim % 4 != 0 || rc.head_dim > (int)wv::spirv::kAttnMaxHeadDim) return 0;
-        if (rc.kv_fmt != wv::VkKvFmt::F32 && (rc.head_dim % (int)wv::spirv::kKvQuantBlockElems) != 0) return 0;
+        const warpgrid::vulkan::VkKvFmt eff_kv_fmt =
+            (rc.kv_fmt == wv::VkKvFmt::Q4 && rc.has_qkv_bias) ? wv::VkKvFmt::Q8 : rc.kv_fmt;
+        if (eff_kv_fmt != wv::VkKvFmt::F32 && (rc.head_dim % (int)wv::spirv::kKvQuantBlockElems) != 0) return 0;
         if (rc.num_kv_heads <= 0 || rc.num_heads % rc.num_kv_heads != 0) return 0;
 
         // Upload double-split (hi, lo) RoPE frequency table (preserves YaRN/linear/Llama-3 scaling).
@@ -345,7 +360,7 @@ public:
         }
 
         const uint64_t kv_dim = static_cast<uint64_t>(rc.num_kv_heads) * static_cast<uint64_t>(rc.head_dim);
-        const uint64_t kv_one_bytes = static_cast<uint64_t>(rc.max_kv_seq) * wv::kv_token_bytes(rc.kv_fmt, kv_dim);
+        const uint64_t kv_one_bytes = static_cast<uint64_t>(rc.max_kv_seq) * wv::kv_token_bytes(eff_kv_fmt, kv_dim);
         if (kv_one_bytes == 0 || kv_one_bytes > ctx_->info().max_storage_buffer_range) return 0;
 
         for (size_t l = 0; l < descs.size(); ++l) {
@@ -369,6 +384,7 @@ public:
         resident_layers_ = static_cast<int>(res_layers_.size());
         if (resident_layers_ == 0) return 0;
         res_cfg_ = rc;
+        res_cfg_.kv_fmt = eff_kv_fmt;
         if (resident_layers_ == (int)descs.size() && out_norm_id >= 0 && out_mat_id >= 0) {
             out_norm_id_ = out_norm_id;
             out_mat_id_ = out_mat_id;
@@ -689,6 +705,7 @@ private:
     std::vector<warpgrid::vulkan::VkBuf> kv_k_, kv_v_;
     warpgrid::vulkan::VkBuf rope_freqs_buf_;
     int resident_layers_ = 0;
+    int prefill_min_t_ = 16;
     int out_norm_id_ = -1, out_mat_id_ = -1;
     std::atomic<uint64_t> resident_submits_{0};
     std::unique_ptr<warpgrid::vulkan::VkBatch> res_batch_;
