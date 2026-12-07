@@ -5588,8 +5588,8 @@ static void test_metal4_batched_verify_and_fp8_mpp_parity() {
     struct AttnBatchSplitKParams {
         uint32_t T, cache_cap, is_local, window_size, n_heads, n_kv_heads, head_dim, rel_extent;
         uint32_t num_splits, n_seq, max_blocks_per_seq, _pad;
-        uint32_t slots[8];
-        uint32_t positions[8];
+        uint32_t slots[64];
+        uint32_t positions[64];
     };
     struct GemvParams { uint32_t M, N, K, out_fp32; };
 
@@ -5894,8 +5894,8 @@ static void test_kv_int4_bms_parity() {
     struct AttnBatchSplitKParams {
         uint32_t T, cache_cap, is_local, window_size, n_heads, n_kv_heads, head_dim, rel_extent;
         uint32_t num_splits, n_seq, max_blocks_per_seq, _pad;
-        uint32_t slots[8];
-        uint32_t positions[8];
+        uint32_t slots[64];
+        uint32_t positions[64];
     };
 
     const uint32_t n_heads = 24, n_kv_heads = 8, head_dim = 128, rel_extent = 128;
@@ -8917,7 +8917,8 @@ static void test_m5_metal4_fast_fp8_climber_parity() {
         h_log[2 * V + 1234] = f32_to_bf16(99.0f);
         h_log[2 * V + 5678] = f32_to_bf16(99.0f);
 
-        auto blog = buf_from(h_log.data(), h_log.size() * 2);
+        auto blog = g_ctx.buf(h_log.size() * 2);
+    memcpy(blog.contents, h_log.data(), h_log.size() * 2);
         auto bref = g_ctx.buf(sizeof(int32_t) * L);
         auto bvals = g_ctx.buf(sizeof(float) * L * NB);
         auto bidxs = g_ctx.buf(sizeof(int32_t) * L * NB);
@@ -8994,6 +8995,93 @@ static void test_m5_metal4_fast_fp8_climber_parity() {
     }
 }
 
+static void test_qwen4_batched_decode_argmax_64() {
+    const uint32_t B = 64, V = 4096, NB = 64;
+    std::vector<uint16_t> h_log(B * V, f32_to_bf16(-5.0f));
+    std::vector<int32_t> expected(B, 0);
+    for (uint32_t r = 0; r < B; ++r) {
+        int32_t win = (int32_t)((r * 59u + 17u) % V);
+        expected[r] = win;
+        h_log[r * V + (uint32_t)win] = f32_to_bf16(42.0f + (float)(r & 7u));
+        if ((r & 3u) == 0u && win + 100 < (int32_t)V) {
+            h_log[r * V + (uint32_t)(win + 100)] = f32_to_bf16(42.0f + (float)(r & 7u));
+        }
+    }
+    auto blog = g_ctx.buf(h_log.size() * 2);
+    memcpy(blog.contents, h_log.data(), h_log.size() * 2);
+    auto bvals = g_ctx.buf(sizeof(float) * B * NB);
+    auto bidxs = g_ctx.buf(sizeof(int32_t) * B * NB);
+    auto bout = g_ctx.buf(sizeof(int32_t) * B);
+    struct { uint32_t L, V, num_blocks; } p1{B, V, NB};
+    id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:g_ctx.pso("qwen4_argmax_batch_stage1_kernel")];
+    [e setBuffer:blog offset:0 atIndex:0];
+    [e setBuffer:bvals offset:0 atIndex:1];
+    [e setBuffer:bidxs offset:0 atIndex:2];
+    [e setBytes:&p1 length:sizeof(p1) atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(NB, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [e setComputePipelineState:g_ctx.pso("qwen4_argmax_batch_stage2_kernel")];
+    [e setBuffer:bvals offset:0 atIndex:0];
+    [e setBuffer:bidxs offset:0 atIndex:1];
+    [e setBuffer:bout offset:0 atIndex:2];
+    [e setBytes:&p1 length:sizeof(p1) atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(NB, 1, 1)];
+    [e endEncoding];
+    EXPECT_TRUE(g_ctx.run_cb(cb));
+    const int32_t* got = (const int32_t*)bout.contents;
+    for (uint32_t r = 0; r < B; ++r) EXPECT_TRUE(got[r] == expected[r]);
+}
+
+static void test_inkling_sconv_static_batched_t1_parity() {
+    const uint32_t n_seq = 8, C = 256, max_slots = 16;
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<uint16_t> h_x(n_seq * C), h_w(C * 4), h_state(max_slots * 3 * C);
+    for (auto& v : h_x) v = f32_to_bf16(dist(rng));
+    for (auto& v : h_w) v = f32_to_bf16(dist(rng));
+    for (auto& v : h_state) v = f32_to_bf16(dist(rng));
+    uint32_t slots[8] = {15, 2, 11, 0, 7, 4, 13, 9};
+
+    auto bx = g_ctx.buf(h_x.size() * 2); memcpy(bx.contents, h_x.data(), h_x.size() * 2);
+    auto bw = g_ctx.buf(h_w.size() * 2); memcpy(bw.contents, h_w.data(), h_w.size() * 2);
+    auto bs_ref = g_ctx.buf(h_state.size() * 2); memcpy(bs_ref.contents, h_state.data(), h_state.size() * 2);
+    auto bs_bat = g_ctx.buf(h_state.size() * 2); memcpy(bs_bat.contents, h_state.data(), h_state.size() * 2);
+    auto bo_ref = g_ctx.buf(n_seq * C * 2);
+    auto bo_bat = g_ctx.buf(n_seq * C * 2);
+    auto bdummy = g_ctx.buf(64);
+
+    struct { uint32_t T, C, has_snap; } sp{1u, C, 0u};
+    struct { uint32_t n_seq, C, slots[64]; } bp{};
+    bp.n_seq = n_seq; bp.C = C;
+    for (uint32_t b = 0; b < n_seq; ++b) bp.slots[b] = slots[b];
+
+    id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    for (uint32_t b = 0; b < n_seq; ++b) {
+        [e setComputePipelineState:g_ctx.pso("sconv_static_kernel")];
+        [e setBuffer:bx offset:(size_t)b * C * 2 atIndex:0];
+        [e setBuffer:bw offset:0 atIndex:1];
+        [e setBuffer:bs_ref offset:(size_t)slots[b] * 3 * C * 2 atIndex:2];
+        [e setBuffer:bo_ref offset:(size_t)b * C * 2 atIndex:3];
+        [e setBuffer:bdummy offset:0 atIndex:4];
+        [e setBytes:&sp length:sizeof(sp) atIndex:5];
+        [e dispatchThreads:MTLSizeMake(C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    [e setComputePipelineState:g_ctx.pso("sconv_static_batched_t1_kernel")];
+    [e setBuffer:bx offset:0 atIndex:0];
+    [e setBuffer:bw offset:0 atIndex:1];
+    [e setBuffer:bs_bat offset:0 atIndex:2];
+    [e setBuffer:bo_bat offset:0 atIndex:3];
+    [e setBytes:&bp length:sizeof(bp) atIndex:4];
+    [e dispatchThreads:MTLSizeMake(C, n_seq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [e endEncoding];
+    EXPECT_TRUE(g_ctx.run_cb(cb));
+
+    EXPECT_TRUE(memcmp(bo_ref.contents, bo_bat.contents, n_seq * C * 2) == 0);
+    EXPECT_TRUE(memcmp(bs_ref.contents, bs_bat.contents, h_state.size() * 2) == 0);
+}
+
 int main() {
     @autoreleasepool {
         if (!g_ctx.init()) {
@@ -9038,6 +9126,8 @@ int main() {
         run_test("test_qwen4_chunked_wy_deltanet_parity", test_qwen4_chunked_wy_deltanet_parity);
         run_test("test_qwen4_flash_attn_dense_tiled_and_k_compress_parity", test_qwen4_flash_attn_dense_tiled_and_k_compress_parity);
         run_test("test_m5_metal4_fast_fp8_climber_parity", test_m5_metal4_fast_fp8_climber_parity);
+        run_test("test_qwen4_batched_decode_argmax_64", test_qwen4_batched_decode_argmax_64);
+        run_test("test_inkling_sconv_static_batched_t1_parity", test_inkling_sconv_static_batched_t1_parity);
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
