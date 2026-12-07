@@ -5264,7 +5264,7 @@ struct RefModel {
 };
 
 struct TinySpec {
-    std::string arch = "qwen2";
+    std::string arch = "qwen3_7";
     bool bias = true;
     bool qk_norm = false;
     bool tied = false;
@@ -5766,58 +5766,50 @@ static void test_model_family_detection() {
     EXPECT_TRUE(q4.family == ModelFamily::Qwen4);
     EXPECT_TRUE(!ink::routes_to_generic(q4));
 
-    auto q2 = cfg(R"({"model_type":"qwen2","num_hidden_layers":28,"hidden_size":3584,"max_position_embeddings":32768,
-                     "rope_scaling":{"type":"yarn","factor":4.0,"original_max_position_embeddings":32768}})");
-    EXPECT_TRUE(q2.family == ModelFamily::QwenDense);
-    EXPECT_TRUE(q2.runnable_generic && ink::routes_to_generic(q2));
-    EXPECT_EQ(q2.num_layers, 28);
-    EXPECT_EQ(q2.rope_scaling_type, std::string("yarn"));
-    EXPECT_TRUE(std::fabs(q2.rope_scaling_factor - 4.0) < 1e-9);
-    EXPECT_EQ(q2.rope_original_context, (int64_t)32768);
+    auto q37 = cfg(R"({"model_type":"qwen3_7","num_hidden_layers":28,"hidden_size":3584,"max_position_embeddings":32768,
+                      "rope_scaling":{"type":"yarn","factor":4.0,"original_max_position_embeddings":32768}})");
+    EXPECT_TRUE(q37.family == ModelFamily::QwenDense);
+    EXPECT_TRUE(q37.runnable_generic && ink::routes_to_generic(q37));
+    EXPECT_EQ(q37.num_layers, 28);
+    EXPECT_EQ(q37.rope_scaling_type, std::string("yarn"));
+    EXPECT_TRUE(std::fabs(q37.rope_scaling_factor - 4.0) < 1e-9);
+    EXPECT_EQ(q37.rope_original_context, (int64_t)32768);
 
-    auto q3 = cfg(R"({"model_type":"qwen3","max_position_embeddings":40960})");
-    EXPECT_TRUE(q3.family == ModelFamily::QwenDense && q3.runnable_generic && !q3.hybrid_linear_attention);
+    auto q37_hybrid = cfg(R"({"model_type":"qwen3_7","text_config":{"model_type":"qwen3_7","num_hidden_layers":32,
+                             "layer_types":["linear_attention","linear_attention","linear_attention","full_attention"]}})");
+    EXPECT_TRUE(q37_hybrid.family == ModelFamily::QwenDense);
+    EXPECT_TRUE(q37_hybrid.hybrid_linear_attention);
+    EXPECT_TRUE(!q37_hybrid.runnable_generic);
+    EXPECT_TRUE(q37_hybrid.note.find("DeltaNet") != std::string::npos);
+    EXPECT_EQ(q37_hybrid.num_layers, 32);
 
-    auto q35 = cfg(R"({"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":32,
-                      "layer_types":["linear_attention","linear_attention","linear_attention","full_attention"]}})");
-    EXPECT_TRUE(q35.family == ModelFamily::QwenDense);
-    EXPECT_TRUE(q35.hybrid_linear_attention);
-    EXPECT_TRUE(!q35.runnable_generic);
-    EXPECT_TRUE(q35.note.find("DeltaNet") != std::string::npos);
-    EXPECT_EQ(q35.num_layers, 32);
+    auto q37moe = cfg(R"({"model_type":"qwen3_7_moe","num_experts":128})");
+    EXPECT_TRUE(q37moe.family == ModelFamily::QwenDense && q37moe.is_moe && q37moe.runnable_generic);
 
-    auto q3moe = cfg(R"({"model_type":"qwen3_moe","num_experts":128})");
-    EXPECT_TRUE(q3moe.family == ModelFamily::QwenDense && q3moe.is_moe && q3moe.runnable_generic);
-
-    auto r1q = cfg(R"({"model_type":"qwen2","_name_or_path":"deepseek-ai/DeepSeek-R1-Distill-Qwen-7B","max_position_embeddings":131072})");
-    EXPECT_TRUE(r1q.family == ModelFamily::DeepSeekDistill);
-    EXPECT_TRUE(r1q.deepseek_r1_template && r1q.runnable_generic);
-    EXPECT_EQ(r1q.context_length, (int64_t)131072);
-    const std::string r1_tok = "{\"chat_template\":\"<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>\"}";
-    auto r1l = cfg(R"({"model_type":"llama","max_position_embeddings":131072})", r1_tok);
-    EXPECT_TRUE(r1l.family == ModelFamily::DeepSeekDistill);
-
-    auto v3 = cfg(R"({"model_type":"deepseek_v3","architectures":["DeepseekV3ForCausalLM"],"kv_lora_rank":512,
-                     "q_lora_rank":1536,"qk_rope_head_dim":64,"qk_nope_head_dim":128,"v_head_dim":128,
-                     "n_routed_experts":256,"n_shared_experts":1,"num_experts_per_tok":8,"moe_intermediate_size":2048,
-                     "first_k_dense_replace":3,"routed_scaling_factor":2.5,"topk_method":"noaux_tc","n_group":8,"topk_group":4})");
-    EXPECT_TRUE(v3.family == ModelFamily::DeepSeekV2MLA);
-    EXPECT_EQ(v3.mla.kv_lora_rank, 512);
-    EXPECT_EQ(v3.mla.q_lora_rank, 1536);
-    EXPECT_EQ(v3.mla.n_routed_experts, 256);
-    EXPECT_EQ(v3.mla.first_k_dense_replace, 3);
-    EXPECT_EQ(v3.mla.topk_method, std::string("noaux_tc"));
-    EXPECT_TRUE(std::fabs(v3.mla.routed_scaling_factor - 2.5) < 1e-9);
-    EXPECT_TRUE(v3.is_moe && v3.runnable_generic && ink::routes_to_generic(v3));
-    auto v2lite = cfg(R"({"model_type":"deepseek_v2","q_lora_rank":null,"kv_lora_rank":512})");
-    EXPECT_TRUE(v2lite.family == ModelFamily::DeepSeekV2MLA);
-    EXPECT_EQ(v2lite.mla.q_lora_rank, 0);
+    auto ds4 = cfg(R"({"model_type":"deepseek41_flash","architectures":["DeepseekV4ForCausalLM"],"kv_lora_rank":512,
+                      "q_lora_rank":1536,"qk_rope_head_dim":64,"qk_nope_head_dim":128,"v_head_dim":128,
+                      "n_routed_experts":256,"n_shared_experts":1,"num_experts_per_tok":8,"moe_intermediate_size":2048,
+                      "first_k_dense_replace":3,"routed_scaling_factor":2.5,"topk_method":"noaux_tc","n_group":8,"topk_group":4})");
+    EXPECT_TRUE(ds4.family == ModelFamily::DeepSeekV2MLA);
+    EXPECT_EQ(ds4.mla.kv_lora_rank, 512);
+    EXPECT_EQ(ds4.mla.q_lora_rank, 1536);
+    EXPECT_EQ(ds4.mla.n_routed_experts, 256);
+    EXPECT_EQ(ds4.mla.first_k_dense_replace, 3);
+    EXPECT_EQ(ds4.mla.topk_method, std::string("noaux_tc"));
+    EXPECT_TRUE(std::fabs(ds4.mla.routed_scaling_factor - 2.5) < 1e-9);
+    EXPECT_TRUE(ds4.is_moe && ds4.runnable_generic && ink::routes_to_generic(ds4));
+    auto kimi = cfg(R"({"model_type":"kimi_k2","q_lora_rank":null,"kv_lora_rank":512})");
+    EXPECT_TRUE(kimi.family == ModelFamily::DeepSeekV2MLA);
+    EXPECT_EQ(kimi.mla.q_lora_rank, 0);
 
     auto llama = cfg(R"({"model_type":"llama","rope_scaling":{"rope_type":"llama3","factor":8.0}})");
     EXPECT_TRUE(llama.family == ModelFamily::LlamaGeneric && llama.runnable_generic);
     EXPECT_EQ(llama.rope_scaling_type, std::string("llama3"));
     auto mistral = cfg(R"({"architectures":["MistralForCausalLM"]})");
     EXPECT_TRUE(mistral.family == ModelFamily::LlamaGeneric);
+    auto gemma3 = cfg(R"({"model_type":"gemma3","architectures":["Gemma3ForCausalLM"]})");
+    EXPECT_TRUE(gemma3.family == ModelFamily::LlamaGeneric && !gemma3.runnable_generic);
+    EXPECT_TRUE(gemma3.note.find("soft-capping") != std::string::npos);
 
     // DFlash2 drafter (model_type qwen3) must never be treated as a primary model.
     auto draft = cfg(R"({"model_type":"qwen3","architectures":["DFlash2DraftModel"]})");
@@ -5827,10 +5819,9 @@ static void test_model_family_detection() {
     // Directory + bad path detection never throws.
     std::string dir = e7::tmp_path("family_dir");
     std::filesystem::create_directories(dir);
-    { std::ofstream f(dir + "/config.json"); f << R"({"model_type":"qwen2","_name_or_path":"x"})"; }
-    { std::ofstream f(dir + "/tokenizer_config.json"); f << r1_tok; }
+    { std::ofstream f(dir + "/config.json"); f << R"({"model_type":"qwen3_7","_name_or_path":"x"})"; }
     auto d = ink::detect_model_family(dir);
-    EXPECT_TRUE(d.family == ModelFamily::DeepSeekDistill && d.source == ink::ModelSource::ConfigJson);
+    EXPECT_TRUE(d.family == ModelFamily::QwenDense && d.source == ink::ModelSource::ConfigJson);
     auto missing = ink::detect_model_family(dir + "/nope");
     EXPECT_TRUE(missing.family == ModelFamily::Unknown && !missing.note.empty());
     { std::ofstream f(dir + "/config.json"); f << "{broken"; }
@@ -5838,24 +5829,24 @@ static void test_model_family_detection() {
     EXPECT_TRUE(broken.family == ModelFamily::Unknown && !broken.note.empty());
     std::filesystem::remove_all(dir);
 
-    // GGUF metadata detection: DeepSeek-V2 MLA keys + R1-distill pre-tokenizer.
+    // GGUF metadata detection: DeepSeek 4.1 Flash MLA keys.
     {
         e7::GgufBuilder gb;
-        gb.string("general.architecture", "deepseek2");
+        gb.string("general.architecture", "deepseek41_flash");
         gb.string("tokenizer.ggml.model", "gpt2");
-        gb.u32("deepseek2.block_count", 27);
-        gb.u32("deepseek2.context_length", 163840);
-        gb.u32("deepseek2.attention.kv_lora_rank", 512);
-        gb.u32("deepseek2.attention.q_lora_rank", 0);
-        gb.u32("deepseek2.rope.dimension_count", 64);
-        gb.u32("deepseek2.attention.key_length", 192);
-        gb.u32("deepseek2.attention.value_length", 128);
-        gb.u32("deepseek2.expert_count", 64);
-        gb.u32("deepseek2.expert_shared_count", 2);
-        gb.u32("deepseek2.expert_used_count", 6);
-        gb.u32("deepseek2.leading_dense_block_count", 1);
-        gb.f32("deepseek2.expert_weights_scale", 1.0f);
-        std::string p = e7::tmp_path("ds2.gguf");
+        gb.u32("deepseek41_flash.block_count", 27);
+        gb.u32("deepseek41_flash.context_length", 163840);
+        gb.u32("deepseek41_flash.attention.kv_lora_rank", 512);
+        gb.u32("deepseek41_flash.attention.q_lora_rank", 0);
+        gb.u32("deepseek41_flash.rope.dimension_count", 64);
+        gb.u32("deepseek41_flash.attention.key_length", 192);
+        gb.u32("deepseek41_flash.attention.value_length", 128);
+        gb.u32("deepseek41_flash.expert_count", 64);
+        gb.u32("deepseek41_flash.expert_shared_count", 2);
+        gb.u32("deepseek41_flash.expert_used_count", 6);
+        gb.u32("deepseek41_flash.leading_dense_block_count", 1);
+        gb.f32("deepseek41_flash.expert_weights_scale", 1.0f);
+        std::string p = e7::tmp_path("ds41.gguf");
         e7::write_bytes(p, gb.build());
         auto f = ink::detect_model_family(p);
         EXPECT_TRUE(f.source == ink::ModelSource::Gguf && f.family == ModelFamily::DeepSeekV2MLA);
@@ -5864,17 +5855,6 @@ static void test_model_family_detection() {
         EXPECT_EQ(f.mla.n_shared_experts, 2);
         EXPECT_EQ(f.context_length, (int64_t)163840);
         EXPECT_TRUE(f.note.find("MLA") != std::string::npos && f.runnable_generic);
-        std::remove(p.c_str());
-    }
-    {
-        e7::GgufBuilder gb;
-        gb.string("general.architecture", "qwen2");
-        gb.string("tokenizer.ggml.model", "gpt2");
-        gb.string("tokenizer.ggml.pre", "deepseek-r1-qwen");
-        std::string p = e7::tmp_path("r1.gguf");
-        e7::write_bytes(p, gb.build());
-        auto f = ink::detect_model_family(p);
-        EXPECT_TRUE(f.family == ModelFamily::DeepSeekDistill && f.runnable_generic && ink::routes_to_generic(f));
         std::remove(p.c_str());
     }
     {   // Wave 5B: runnable weights + a tokenizer the engine cannot run (SentencePiece 'llama', or none) are
@@ -5893,17 +5873,96 @@ static void test_model_family_detection() {
             std::remove(p.c_str());
         }
     }
+}
+
+static void test_retired_model_families_explicitly_blocked() {
+    using ink::ModelFamily;
+    auto cfg = [](const char* s) { return ink::detect_from_config_json(json::parse(s)); };
+
+    // 1) No Qwen before 3.7
+    const char* retired_qwen[] = {
+        "qwen", "qwen1", "qwen1_5", "qwen2", "qwen2_5", "qwen2_moe", "qwen2moe",
+        "qwen3", "qwen3_moe", "qwen3moe", "qwen3_5", "qwen35", "qwen3_5_text",
+        "qwen3_5_moe", "qwen35moe", "qwen3_next", "qwen3next", "qwen3_6"
+    };
+    for (const char* a : retired_qwen) {
+        EXPECT_TRUE(ink::classify_arch(a) == ModelFamily::Unknown);
+        EXPECT_TRUE(!ink::retired_model_reason(a).empty());
+        std::string j = std::string(R"({"model_type":")") + a + R"("})";
+        auto f = cfg(j.c_str());
+        EXPECT_TRUE(f.family == ModelFamily::Unknown && !f.runnable_generic);
+        EXPECT_TRUE(f.note.find("retired") != std::string::npos);
+    }
+    for (const char* cls : {"Qwen2ForCausalLM", "Qwen3ForCausalLM", "Qwen3MoeForCausalLM"}) {
+        std::string j = std::string(R"({"architectures":[")") + cls + R"("]})";
+        auto f = cfg(j.c_str());
+        EXPECT_TRUE(f.family == ModelFamily::Unknown && !f.runnable_generic);
+        EXPECT_TRUE(f.note.find("retired") != std::string::npos);
+    }
+
+    // 2) No DeepSeek before 4.1 Flash
+    const char* retired_ds[] = {
+        "deepseek", "deepseek_v2", "deepseek2", "deepseek_v3", "deepseek3", "deepseek_v3_2", "deepseek_r1"
+    };
+    for (const char* a : retired_ds) {
+        EXPECT_TRUE(ink::classify_arch(a) == ModelFamily::Unknown);
+        EXPECT_TRUE(!ink::retired_model_reason(a).empty());
+        std::string j = std::string(R"({"model_type":")") + a + R"("})";
+        auto f = cfg(j.c_str());
+        EXPECT_TRUE(f.family == ModelFamily::Unknown && !f.runnable_generic);
+        EXPECT_TRUE(f.note.find("retired") != std::string::npos);
+    }
     {
-        e7::GgufBuilder gb;
-        gb.string("general.architecture", "qwen35");
-        gb.u32("qwen35.ssm.inner_size", 4096);
-        gb.u32("qwen35.full_attention_interval", 4);
-        std::string p = e7::tmp_path("q35.gguf");
-        e7::write_bytes(p, gb.build());
+        auto r1_distill = cfg(R"({"model_type":"llama","_name_or_path":"deepseek-ai/DeepSeek-R1-Distill-Llama-8B"})");
+        EXPECT_TRUE(r1_distill.family == ModelFamily::Unknown && !r1_distill.runnable_generic);
+        EXPECT_TRUE(r1_distill.note.find("retired") != std::string::npos);
+    }
+
+    // 3) No Gemma before 3
+    for (const char* a : {"gemma", "gemma1", "gemma2"}) {
+        EXPECT_TRUE(ink::classify_arch(a) == ModelFamily::Unknown);
+        EXPECT_TRUE(!ink::retired_model_reason(a).empty());
+        std::string j = std::string(R"({"model_type":")") + a + R"("})";
+        auto f = cfg(j.c_str());
+        EXPECT_TRUE(f.family == ModelFamily::Unknown && !f.runnable_generic);
+        EXPECT_TRUE(f.note.find("retired") != std::string::npos);
+    }
+    for (const char* cls : {"GemmaForCausalLM", "Gemma2ForCausalLM"}) {
+        std::string j = std::string(R"({"architectures":[")") + cls + R"("]})";
+        auto f = cfg(j.c_str());
+        EXPECT_TRUE(f.family == ModelFamily::Unknown && !f.runnable_generic);
+        EXPECT_TRUE(f.note.find("retired") != std::string::npos);
+    }
+
+    // 4) End-to-end GGUF detection + GenericTransformerModel::load() explicitly reject retired families
+    for (const char* a : {"qwen2", "qwen3", "qwen35", "deepseek2", "gemma2"}) {
+        e7::TinySpec s; s.arch = a; s.bias = false;
+        std::string p = e7::tmp_path(std::string("retired_") + a + ".gguf");
+        e7::build_tiny_gguf(s, p);
         auto f = ink::detect_model_family(p);
-        EXPECT_TRUE(f.family == ModelFamily::QwenDense && f.hybrid_linear_attention && !f.runnable_generic);
+        EXPECT_TRUE(f.family == ModelFamily::Unknown && !f.runnable_generic);
+        EXPECT_TRUE(f.note.find("retired") != std::string::npos);
+        std::string err;
+        try {
+            ink::GenericTransformerModel m;
+            m.quiet = true;
+            m.load(p, 1024, 32, 1);
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        EXPECT_TRUE(err.find("retired") != std::string::npos);
         std::remove(p.c_str());
     }
+
+    // 5) First-class and allowed modern models remain accepted
+    EXPECT_TRUE(ink::classify_arch("inkling2") == ModelFamily::Inkling2);
+    EXPECT_TRUE(ink::classify_arch("qwen4_moe") == ModelFamily::Qwen4);
+    EXPECT_TRUE(ink::classify_arch("qwen3_7") == ModelFamily::QwenDense);
+    EXPECT_TRUE(ink::classify_arch("qwen3_7_moe") == ModelFamily::QwenDense);
+    EXPECT_TRUE(ink::classify_arch("deepseek41_flash") == ModelFamily::DeepSeekV2MLA);
+    EXPECT_TRUE(ink::classify_arch("kimi_k2") == ModelFamily::DeepSeekV2MLA);
+    EXPECT_TRUE(ink::classify_arch("gemma3") == ModelFamily::LlamaGeneric);
+    EXPECT_TRUE(ink::classify_arch("llama") == ModelFamily::LlamaGeneric);
 }
 
 static void test_gguf_loader_synthetic_v3_roundtrip() {
@@ -6079,8 +6138,8 @@ static void test_generic_model_tiny_forward_and_kv_parity() {
     using ink::KvCacheType;
     struct Variant { e7::TinySpec spec; bool expect_neox; };
     std::vector<Variant> variants;
-    { e7::TinySpec s; s.arch = "qwen2"; s.bias = true; variants.push_back({s, true}); }                         // Qwen2 / R1-Distill-Qwen body
-    { e7::TinySpec s; s.arch = "qwen3"; s.bias = false; s.qk_norm = true; s.tied = true; s.seed = 99; variants.push_back({s, true}); }
+    { e7::TinySpec s; s.arch = "qwen3_7"; s.bias = true; variants.push_back({s, true}); }                         // Qwen2 / R1-Distill-Qwen body
+    { e7::TinySpec s; s.arch = "qwen3_7"; s.bias = false; s.qk_norm = true; s.tied = true; s.seed = 99; variants.push_back({s, true}); }
     { e7::TinySpec s; s.arch = "llama"; s.bias = false; s.template_kind = "llama3"; s.seed = 5; variants.push_back({s, false}); }
 
     for (const auto& var : variants) {
@@ -6192,7 +6251,7 @@ static void test_generic_model_tiny_forward_and_kv_parity() {
 
     // 5) Paged KV + split-K attention + thread count invariance, and INT8 / INT4 KV parity (long sequence).
     e7::TinySpec s;
-    s.arch = "qwen2";
+    s.arch = "qwen3_7";
     const std::string path = e7::tmp_path("tiny_kv.gguf");
     const e7::RefModel R = e7::build_tiny_gguf(s, path);
     auto toks = e7::test_tokens(1100, R.nV, 77);
@@ -6292,7 +6351,7 @@ static void test_generic_kv_int4_sink_f16_and_q4_1() {
 
     // 2) Model: INT4 KV stores positions < 16 in exact F16 (outlier 50.0 survives bit-for-bit), the rest in Q4_1.
     e7::TinySpec s;
-    s.arch = "qwen2";
+    s.arch = "qwen3_7";
     s.seed = 777;
     const std::string path = e7::tmp_path("tiny_kv_sink.gguf");
     const e7::RefModel R = e7::build_tiny_gguf(s, path);
@@ -6387,7 +6446,7 @@ static void test_generic_tokenizer_templates_and_unsupported_archs() {
         return json::parse(std::string(R"({"messages":[{"role":"system","content":"sys"},{"role":"user","content":")") + text + "\"}]}");
     };
     {
-        e7::TinySpec s; s.arch = "qwen3"; s.qk_norm = true; s.bias = false;
+        e7::TinySpec s; s.arch = "qwen3_7"; s.qk_norm = true; s.bias = false;
         std::string p = e7::tmp_path("tok_q3.gguf");
         e7::build_tiny_gguf(s, p);
         Tokenizer tok; ink::ModelFamilyInfo fam;
@@ -6408,25 +6467,21 @@ static void test_generic_tokenizer_templates_and_unsupported_archs() {
         std::remove(p.c_str());
     }
     {
-        e7::TinySpec s; s.arch = "qwen2"; s.template_kind = "r1";
-        std::string p = e7::tmp_path("tok_r1.gguf");
+        e7::TinySpec s; s.arch = "qwen3_7"; s.template_kind = "chatml";
+        std::string p = e7::tmp_path("tok_q37_run.gguf");
         e7::build_tiny_gguf(s, p);
         Tokenizer tok; ink::ModelFamilyInfo fam;
         load_tok(p, tok, fam);
-        EXPECT_TRUE(fam.family == ink::ModelFamily::DeepSeekDistill);
-        EXPECT_TRUE(tok.chat_template == Tokenizer::ChatTemplate::DeepSeekR1);
-        EXPECT_EQ(tok.bos_id, 261);
-        EXPECT_EQ(tok.eos_id, 262);
+        EXPECT_TRUE(fam.family == ink::ModelFamily::QwenDense);
+        EXPECT_TRUE(tok.chat_template == Tokenizer::ChatTemplate::ChatML);
         auto chat = tok.encode_chat(user_req("hi"));
-        EXPECT_EQ(chat.front(), (int32_t)261);
-        EXPECT_TRUE(std::find(chat.begin(), chat.end(), 263) != chat.end()); // <｜User｜>
-        EXPECT_TRUE(tok.prompt_opens_thinking(chat)); // ...<｜Assistant｜><think>\n
+        EXPECT_EQ(chat.front(), (int32_t)256);
         // The generic engine runs it end to end: greedy decode returns in-vocab ids.
         ink::GenericTransformerModel m;
         m.quiet = true;
         m.n_threads = 2;
         m.load(p, 1024, 32, 1);
-        EXPECT_TRUE(m.cfg.family == ink::ModelFamily::DeepSeekDistill);
+        EXPECT_TRUE(m.cfg.family == ink::ModelFamily::QwenDense);
         int pos = 0;
         int32_t nt = 0;
         while (pos < (int)chat.size()) {
@@ -6457,7 +6512,7 @@ static void test_generic_tokenizer_templates_and_unsupported_archs() {
     // Architectures the generic engine refuses with a clear message (no silent garbage).
     struct Bad { std::string arch, key, needle; };
     const Bad bads[] = {
-        {"qwen35", "qwen35.ssm.inner_size", "DeltaNet"},
+        {"qwen3_7", "qwen3_7.ssm.inner_size", "DeltaNet"},
         {"gpt2", "", "unsupported"},
     };
     for (const auto& b : bads) {
@@ -7098,7 +7153,7 @@ static void test_generic_smollm3_nope_parity() {
 // ---- Wave 5B: sliding-window attention (Mistral-style <arch>.attention.sliding_window) ----
 static void test_generic_sliding_window_parity() {
     e7::TinySpec s;
-    s.arch = "qwen2";
+    s.arch = "qwen3_7";
     s.seed = 31;
     s.sliding_window = 8;
     const std::string path = e7::tmp_path("tiny_swa.gguf");
@@ -7153,9 +7208,9 @@ static void test_generic_sliding_window_parity() {
 static void test_generic_rejects_unknown_rope_scaling() {
     for (const char* type : {"longrope", "dynamic", "su"}) {
         e7::TinySpec s;
-        s.arch = "qwen2";
-        s.extra_str = {{"qwen2.rope.scaling.type", type}};
-        s.extra_f32 = {{"qwen2.rope.scaling.factor", 4.0f}};
+        s.arch = "qwen3_7";
+        s.extra_str = {{"qwen3_7.rope.scaling.type", type}};
+        s.extra_f32 = {{"qwen3_7.rope.scaling.factor", 4.0f}};
         const std::string path = e7::tmp_path(std::string("rope_") + type + ".gguf");
         e7::build_tiny_gguf(s, path);
         std::string msg;
@@ -7415,7 +7470,7 @@ static void test_gguf_q8_activation_gemm_vnni_parity() {
     //  - AVX2 and AVX-VNNI give the same logits.
     for (bool legacy : {false, true}) {
         e7::TinySpec s;
-        s.arch = "qwen2";
+        s.arch = "qwen3_7";
         s.seed = legacy ? 61 : 62;
         s.legacy_quants = legacy;
         const std::string path = e7::tmp_path(legacy ? "gemm_legacy.gguf" : "gemm_k.gguf");
@@ -8252,7 +8307,7 @@ static void test_generic_ssd_prefix_cache_roundtrip() {
     std::error_code ec;
     std::filesystem::remove_all(ssd_dir, ec);
     e7::TinySpec spec;
-    spec.arch = "qwen2";
+    spec.arch = "qwen3_7";
     spec.seed = 9101;
     const e7::RefModel R = e7::build_tiny_gguf(spec, path);
 
@@ -8479,20 +8534,20 @@ static void test_generic_moe_gguf_forward_vs_fp64() {
     auto ones_ish = [&](size_t n) { auto v = e7::randn(rng, n, 0.1f); for (auto& x : v) x += 1.0f; return v; };
 
     e7::GgufBuilder gb;
-    gb.string("general.architecture", "qwen3moe");
+    gb.string("general.architecture", "qwen3_7_moe");
     gb.string("general.name", "tiny-qwen3-moe");
-    gb.u32("qwen3moe.block_count", (uint32_t)L);
-    gb.u32("qwen3moe.context_length", 4096);
-    gb.u32("qwen3moe.embedding_length", (uint32_t)D);
-    gb.u32("qwen3moe.feed_forward_length", (uint32_t)Ie);
-    gb.u32("qwen3moe.attention.head_count", (uint32_t)Hq);
-    gb.u32("qwen3moe.attention.head_count_kv", (uint32_t)Hkv);
-    gb.f32("qwen3moe.rope.freq_base", theta);
-    gb.f32("qwen3moe.attention.layer_norm_rms_epsilon", eps);
-    gb.u32("qwen3moe.expert_count", (uint32_t)E);
-    gb.u32("qwen3moe.expert_used_count", (uint32_t)Ktop);
-    gb.u32("qwen3moe.expert_feed_forward_length", (uint32_t)Ie);
-    gb.u32("qwen3moe.expert_shared_feed_forward_length", (uint32_t)Ish);
+    gb.u32("qwen3_7_moe.block_count", (uint32_t)L);
+    gb.u32("qwen3_7_moe.context_length", 4096);
+    gb.u32("qwen3_7_moe.embedding_length", (uint32_t)D);
+    gb.u32("qwen3_7_moe.feed_forward_length", (uint32_t)Ie);
+    gb.u32("qwen3_7_moe.attention.head_count", (uint32_t)Hq);
+    gb.u32("qwen3_7_moe.attention.head_count_kv", (uint32_t)Hkv);
+    gb.f32("qwen3_7_moe.rope.freq_base", theta);
+    gb.f32("qwen3_7_moe.attention.layer_norm_rms_epsilon", eps);
+    gb.u32("qwen3_7_moe.expert_count", (uint32_t)E);
+    gb.u32("qwen3_7_moe.expert_used_count", (uint32_t)Ktop);
+    gb.u32("qwen3_7_moe.expert_feed_forward_length", (uint32_t)Ie);
+    gb.u32("qwen3_7_moe.expert_shared_feed_forward_length", (uint32_t)Ish);
 
     auto toks = e7::gpt2_byte_tokens();
     std::vector<int32_t> types(256, 1);
@@ -8720,7 +8775,7 @@ static void test_arm64_i8mm_and_4x8_neon_gemm_bit_exact() {
 static void test_generic_vulkan_resident_parity_and_single_submit() {
     for (int variant = 0; variant < 2; ++variant) {
         e7::TinySpec s;
-        s.arch = (variant == 0) ? "llama" : "qwen2";
+        s.arch = (variant == 0) ? "llama" : "qwen3_7";
         s.bias = (variant == 1);
         s.sliding_window = (variant == 1) ? 4 : 0;
         s.vk_all_quants = true;
@@ -8966,25 +9021,25 @@ static void test_generic_deepseek_v3_group_limited_routing() {
     const float eps = 1e-6f;
     std::mt19937 rng(9601);
     e7::GgufBuilder gb;
-    gb.string("general.architecture", "qwen3moe");
+    gb.string("general.architecture", "qwen3_7_moe");
     gb.string("general.name", "tiny-dsv3-group-moe");
-    gb.u32("qwen3moe.block_count", (uint32_t)L);
-    gb.u32("qwen3moe.embedding_length", (uint32_t)D);
-    gb.u32("qwen3moe.feed_forward_length", (uint32_t)Ie);
-    gb.u32("qwen3moe.attention.head_count", (uint32_t)Hq);
-    gb.u32("qwen3moe.attention.head_count_kv", (uint32_t)Hkv);
-    gb.u32("qwen3moe.attention.key_length", (uint32_t)hd);
-    gb.u32("qwen3moe.attention.value_length", (uint32_t)hd);
-    gb.f32("qwen3moe.attention.layer_norm_rms_epsilon", eps);
-    gb.f32("qwen3moe.rope.freq_base", 10000.0f);
-    gb.u32("qwen3moe.expert_count", (uint32_t)E);
-    gb.u32("qwen3moe.expert_used_count", (uint32_t)Ktop);
-    gb.u32("qwen3moe.expert_group_count", (uint32_t)G);
-    gb.u32("qwen3moe.expert_group_used_count", (uint32_t)Gused);
-    gb.u32("qwen3moe.expert_feed_forward_length", (uint32_t)Ie);
-    gb.u32("qwen3moe.expert_gating_func", 2); // sigmoid (DeepSeek-V3)
-    gb.boolean("qwen3moe.expert_weights_norm", true);
-    gb.f32("qwen3moe.expert_weights_scale", 2.5f);
+    gb.u32("qwen3_7_moe.block_count", (uint32_t)L);
+    gb.u32("qwen3_7_moe.embedding_length", (uint32_t)D);
+    gb.u32("qwen3_7_moe.feed_forward_length", (uint32_t)Ie);
+    gb.u32("qwen3_7_moe.attention.head_count", (uint32_t)Hq);
+    gb.u32("qwen3_7_moe.attention.head_count_kv", (uint32_t)Hkv);
+    gb.u32("qwen3_7_moe.attention.key_length", (uint32_t)hd);
+    gb.u32("qwen3_7_moe.attention.value_length", (uint32_t)hd);
+    gb.f32("qwen3_7_moe.attention.layer_norm_rms_epsilon", eps);
+    gb.f32("qwen3_7_moe.rope.freq_base", 10000.0f);
+    gb.u32("qwen3_7_moe.expert_count", (uint32_t)E);
+    gb.u32("qwen3_7_moe.expert_used_count", (uint32_t)Ktop);
+    gb.u32("qwen3_7_moe.expert_group_count", (uint32_t)G);
+    gb.u32("qwen3_7_moe.expert_group_used_count", (uint32_t)Gused);
+    gb.u32("qwen3_7_moe.expert_feed_forward_length", (uint32_t)Ie);
+    gb.u32("qwen3_7_moe.expert_gating_func", 2); // sigmoid (DeepSeek-V3)
+    gb.boolean("qwen3_7_moe.expert_weights_norm", true);
+    gb.f32("qwen3_7_moe.expert_weights_scale", 2.5f);
     std::vector<std::string> toks;
     std::vector<int32_t> ttypes;
     for (int i = 0; i < V; ++i) { toks.push_back("t" + std::to_string(i)); ttypes.push_back(1); }
@@ -9126,28 +9181,28 @@ static void test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64() {
     auto ones_ish = [&](size_t n) { auto v = e7::randn(rng, n, 0.1f); for (auto& x : v) x += 1.0f; return v; };
 
     e7::GgufBuilder gb;
-    gb.string("general.architecture", "deepseek2");
+    gb.string("general.architecture", "deepseek41_flash");
     gb.string("general.name", "tiny-deepseek2-mla");
-    gb.u32("deepseek2.block_count", (uint32_t)L);
-    gb.u32("deepseek2.context_length", 4096);
-    gb.u32("deepseek2.embedding_length", (uint32_t)D);
-    gb.u32("deepseek2.feed_forward_length", (uint32_t)Ie);
-    gb.u32("deepseek2.attention.head_count", (uint32_t)Hq);
-    gb.u32("deepseek2.attention.head_count_kv", (uint32_t)Hq);
-    gb.u32("deepseek2.attention.key_length", (uint32_t)d_k);
-    gb.u32("deepseek2.attention.value_length", (uint32_t)d_v);
-    gb.u32("deepseek2.attention.q_lora_rank", (uint32_t)d_q);
-    gb.u32("deepseek2.attention.kv_lora_rank", (uint32_t)d_c);
-    gb.u32("deepseek2.rope.dimension_count", (uint32_t)d_rope);
-    gb.f32("deepseek2.rope.freq_base", theta);
-    gb.f32("deepseek2.attention.layer_norm_rms_epsilon", eps);
-    gb.u32("deepseek2.expert_count", (uint32_t)E);
-    gb.u32("deepseek2.expert_used_count", (uint32_t)Ktop);
-    gb.u32("deepseek2.expert_feed_forward_length", (uint32_t)Ie);
-    gb.u32("deepseek2.expert_shared_feed_forward_length", (uint32_t)Ish);
-    gb.u32("deepseek2.expert_gating_func", 2); // DeepSeek-V3 sigmoid routing
-    gb.boolean("deepseek2.expert_weights_norm", true);
-    gb.f32("deepseek2.expert_weights_scale", 1.5f);
+    gb.u32("deepseek41_flash.block_count", (uint32_t)L);
+    gb.u32("deepseek41_flash.context_length", 4096);
+    gb.u32("deepseek41_flash.embedding_length", (uint32_t)D);
+    gb.u32("deepseek41_flash.feed_forward_length", (uint32_t)Ie);
+    gb.u32("deepseek41_flash.attention.head_count", (uint32_t)Hq);
+    gb.u32("deepseek41_flash.attention.head_count_kv", (uint32_t)Hq);
+    gb.u32("deepseek41_flash.attention.key_length", (uint32_t)d_k);
+    gb.u32("deepseek41_flash.attention.value_length", (uint32_t)d_v);
+    gb.u32("deepseek41_flash.attention.q_lora_rank", (uint32_t)d_q);
+    gb.u32("deepseek41_flash.attention.kv_lora_rank", (uint32_t)d_c);
+    gb.u32("deepseek41_flash.rope.dimension_count", (uint32_t)d_rope);
+    gb.f32("deepseek41_flash.rope.freq_base", theta);
+    gb.f32("deepseek41_flash.attention.layer_norm_rms_epsilon", eps);
+    gb.u32("deepseek41_flash.expert_count", (uint32_t)E);
+    gb.u32("deepseek41_flash.expert_used_count", (uint32_t)Ktop);
+    gb.u32("deepseek41_flash.expert_feed_forward_length", (uint32_t)Ie);
+    gb.u32("deepseek41_flash.expert_shared_feed_forward_length", (uint32_t)Ish);
+    gb.u32("deepseek41_flash.expert_gating_func", 2); // DeepSeek-V3 sigmoid routing
+    gb.boolean("deepseek41_flash.expert_weights_norm", true);
+    gb.f32("deepseek41_flash.expert_weights_scale", 1.5f);
 
     auto toks = e7::gpt2_byte_tokens();
     std::vector<int32_t> types(256, 1);
@@ -9395,21 +9450,21 @@ static void test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64() {
     {
         const std::string lite_path = e7::tmp_path("tiny_deepseek2_lite.gguf");
         e7::GgufBuilder gl;
-        gl.string("general.architecture", "deepseek2");
+        gl.string("general.architecture", "deepseek41_flash");
         gl.string("general.name", "tiny-deepseek2-lite");
-        gl.u32("deepseek2.block_count", 1);
-        gl.u32("deepseek2.context_length", 1024);
-        gl.u32("deepseek2.embedding_length", (uint32_t)D);
-        gl.u32("deepseek2.feed_forward_length", (uint32_t)Ie);
-        gl.u32("deepseek2.attention.head_count", (uint32_t)Hq);
-        gl.u32("deepseek2.attention.head_count_kv", (uint32_t)Hq);
-        gl.u32("deepseek2.attention.key_length", (uint32_t)d_k);
-        gl.u32("deepseek2.attention.value_length", (uint32_t)d_v);
-        gl.u32("deepseek2.attention.q_lora_rank", 0);
-        gl.u32("deepseek2.attention.kv_lora_rank", (uint32_t)d_c);
-        gl.u32("deepseek2.rope.dimension_count", (uint32_t)d_rope);
-        gl.f32("deepseek2.rope.freq_base", theta);
-        gl.f32("deepseek2.attention.layer_norm_rms_epsilon", eps);
+        gl.u32("deepseek41_flash.block_count", 1);
+        gl.u32("deepseek41_flash.context_length", 1024);
+        gl.u32("deepseek41_flash.embedding_length", (uint32_t)D);
+        gl.u32("deepseek41_flash.feed_forward_length", (uint32_t)Ie);
+        gl.u32("deepseek41_flash.attention.head_count", (uint32_t)Hq);
+        gl.u32("deepseek41_flash.attention.head_count_kv", (uint32_t)Hq);
+        gl.u32("deepseek41_flash.attention.key_length", (uint32_t)d_k);
+        gl.u32("deepseek41_flash.attention.value_length", (uint32_t)d_v);
+        gl.u32("deepseek41_flash.attention.q_lora_rank", 0);
+        gl.u32("deepseek41_flash.attention.kv_lora_rank", (uint32_t)d_c);
+        gl.u32("deepseek41_flash.rope.dimension_count", (uint32_t)d_rope);
+        gl.f32("deepseek41_flash.rope.freq_base", theta);
+        gl.f32("deepseek41_flash.attention.layer_norm_rms_epsilon", eps);
         gl.string("tokenizer.ggml.model", "gpt2");
         gl.string("tokenizer.ggml.pre", "deepseek-llm");
         gl.arr_str("tokenizer.ggml.tokens", toks);
@@ -10273,6 +10328,7 @@ int main() {
     run_test("test_thinking_budget_qwen4_prompt_open_and_close_tag", test_thinking_budget_qwen4_prompt_open_and_close_tag);
     run_test("test_lifecycle_list_and_inspect_instances", test_lifecycle_list_and_inspect_instances);
     run_test("test_hw_affinity_topology_hugepages_and_dual_drain", test_hw_affinity_topology_hugepages_and_dual_drain);
+    run_test("test_retired_model_families_explicitly_blocked", test_retired_model_families_explicitly_blocked);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
