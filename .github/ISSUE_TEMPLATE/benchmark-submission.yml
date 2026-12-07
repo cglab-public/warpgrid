@@ -1,0 +1,58 @@
+name: Community Hardware Benchmark Submission
+description: Submit heavy benchmark results (Qwen4-35B-A3B, Inkling-2-Mini, or DeepSeek-V4.1-Flash-1017) with hardware telemetry
+title: "[Benchmark] <Hardware> — <Model>"
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for sharing your hardware results! Please follow [`docs/BENCHMARK_PROTOCOL.md`](https://github.com/cglab-public/warpgrid/blob/main/docs/BENCHMARK_PROTOCOL.md) and attach `hardware_telemetry.json`, `bench-submission-v1.json`, and `BENCHMARK-REPORT.md` (or paste them below).
+  - type: input
+    id: hardware
+    attributes:
+      label: Machine / Motherboard / CPU / GPU / NPU
+      placeholder: "e.g. Dell Pro 14 PC14250 — Core Ultra 7 265U, 32 GiB DDR5-5600, Intel Graphics 8086:7D41, Intel AI Boost NPU"
+    validations:
+      required: true
+  - type: input
+    id: os_driver
+    attributes:
+      label: OS, Kernel/Build & GPU/NPU Driver Versions
+      placeholder: "e.g. Windows 11 Build 26200 (Native PowerShell, WSL off), Intel 32.0.101.8991 / Linux Ubuntu 24.04 ROCm 10.1 Mesa 26.2.5"
+    validations:
+      required: true
+  - type: checkboxes
+    id: models
+    attributes:
+      label: Flagship Models Tested
+      options:
+        - label: Qwen4-35B-A3B
+        - label: Inkling-2-Mini
+        - label: DeepSeek-V4.1-Flash-1017
+        - label: Small-device tier (< 16 GiB RAM/VRAM)
+  - type: input
+    id: baseline
+    attributes:
+      label: Same-Machine Baseline Engine
+      placeholder: "e.g. llama-bench bXXXX / vLLM X.Y.Z"
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: BENCHMARK-REPORT.md (Head-to-Head Tables & Findings)
+      description: Paste your summary tables and any anomalies/bottlenecks observed.
+    validations:
+      required: true
+  - type: textarea
+    id: telemetry_json
+    attributes:
+      label: hardware_telemetry.json (output of scripts/collect_hw_telemetry.py)
+      description: Paste the JSON or drag-and-drop the file / .zip archive here.
+      render: json
+  - type: textarea
+    id: metrics_json
+    attributes:
+      label: bench-submission-v1.json
+      description: Paste the structured metrics JSON or attach the file.
+      render: json
