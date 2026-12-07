@@ -47,6 +47,10 @@ HAND_MEASURED = {
         "296.64", "93,801", "292.52", "112,815", "347.66", "126,440", "257.98", "141,842", "309.38", "153,406",
         "277.65", "41.4",
     ],
+    "Mac mini 100K+ incremental prefill": [
+        "116,182", "1,922.71", "60.4", "497.34", "233.6", "129,907", "261.15", "52.4", "72.81", "188.1",
+        "134,724", "84.83", "56.4", "30.70", "155.9",
+    ],
     "RTX 4050 Inkling Q3": [
         "8.8", "5.7", "13.0", "14.5", "22.1", "25.7", "19.2", "17.6", "25.8", "21.4", "32.9", "27.1",
         "18.0", "1.04", "48,415", "606.47", "79.8", "96,833", "1,719.92", "56.3", "1.68",
@@ -107,6 +111,15 @@ LEGACY_RUNS = [
       "peak_rss_gib": 8.77}),
     (MINI, "qwen4-35b-a3b-q3", "v0.7.5-28-g7239304", "7239304", ("fast-fp8", "session-turn-05", "sse", 1),
      {"context_tokens": 77619, "ttft_s": 296.64, "prefill_tok_s": 53.3, "decode_tok_s": 9.51, "peak_rss_gib": 8.71}),
+    (MINI, "qwen4-35b-a3b-q3", "v0.7.5-30-g54ae5fd", "54ae5fd", ("fast-fp8-baseline", "prefill-turn-1", "sse", 1),
+     {"context_tokens": 116182, "ttft_s": 1922.71, "prefill_tok_s": 60.4, "decode_tok_s": 7.64}),
+    (MINI, "qwen4-35b-a3b-q3", "v0.7.5-30-g54ae5fd", "54ae5fd", ("fast-fp8", "prefill-turn-1", "sse", 1),
+     {"context_tokens": 116182, "ttft_s": 497.34, "prefill_tok_s": 233.6, "decode_tok_s": 6.95,
+      "peak_rss_gib": 8.73}),
+    (MINI, "qwen4-35b-a3b-q3", "v0.7.5-30-g54ae5fd", "54ae5fd", ("fast-fp8", "prefill-turn-2", "sse", 1),
+     {"context_tokens": 129907, "ttft_s": 72.81, "prefill_tok_s": 188.1, "decode_tok_s": 6.96, "peak_rss_gib": 8.70}),
+    (MINI, "qwen4-35b-a3b-q3", "v0.7.5-30-g54ae5fd", "54ae5fd", ("fast-fp8-baseline", "prefill-turn-3", "sse", 1),
+     {"context_tokens": 134724, "ttft_s": 84.83, "prefill_tok_s": 56.4, "decode_tok_s": 8.20}),
     (MINI, "qwen4-35b-a3b-q2", "v0.7.0", "9a37e49", ("lossless", "long-context-131k", "sse", 1),
      {"sse_wall_tok_s": 30.3}),
     (MINI, "inkling-2-mini-q3", "v0.5.2", "bf616f0", ("kv-int4", "decode-16k", "cli", 1), {"decode_tok_s": 15.5}),
@@ -136,6 +149,10 @@ LEGACY_NOTES = [
     (R4050, "inkling-2-mini-q3-hybrid", "v0.7.0-10-ga54a754", "42.83 ms/tok"),
     (R4050, "inkling-2-mini-q3-hybrid", "v0.7.0-8-g4cc0792", "105 MiB host RAM"),
     (R4050, "inkling-2-mini-q3-hybrid", "v0.7.0-8-g4cc0792", "cp_end = 96,832"),
+    (MINI, "qwen4-35b-a3b-q3", "v0.7.5-30-g54ae5fd", "4,719 ms/chunk"),
+    (MINI, "qwen4-35b-a3b-q3", "v0.7.5-30-g54ae5fd", "~174K"),
+    (MINI, "qwen4-35b-a3b-q3", "v0.7.5-30-g54ae5fd", "mega_T=4096"),
+    (MINI, "qwen4-35b-a3b-q3", "v0.7.5-30-g54ae5fd", "exact commit was not recorded"),
     (M5, QN, "v0.7.5-23-g34ac462", "63.6 ms/tok"),
     (M5, QN, "v0.7.5-23-g34ac462", "TG-49281, Halifax"),
     (MINI, "qwen4-35b-a3b-q3", "v0.7.5-23-g34ac462", "Pistachio gelato"),
@@ -174,6 +191,27 @@ class CommittedStoreTest(unittest.TestCase):
                 runs = {run.key: run for run in result.runs}
                 self.assertIn(key, runs)
                 self.assertEqual({m: runs[key].metrics.get(m) for m in metrics}, metrics)
+
+    def test_incremental_prefill_runs_are_pinned_with_their_shapes(self):
+        rows = [
+            (1, 116182, 0, 116182, (1922.71, 60.4, 7.64), (497.34, 233.6, 6.95), 8.73, 820.9),
+            (2, 129907, 116213, 13694, (261.15, 52.4, 8.67), (72.81, 188.1, 6.96), 8.70, 821.8),
+            (3, 134724, 129938, 4786, (84.83, 56.4, 8.20), (30.70, 155.9, 6.33), 8.71, 822.1),
+        ]
+        result = self._result(MINI, "qwen4-35b-a3b-q3", "v0.7.5-30-g54ae5fd")
+        runs = {run.key: run for run in result.runs}
+        self.assertEqual(len(runs), 6)
+        for turn, total, cached, new, before, after, rss, swap in rows:
+            shape = {"cached_tokens": cached, "new_tokens": new, "output_tokens": 32}
+            for mode, (ttft, prefill, decode), extra_shape, extra in (
+                ("fast-fp8-baseline", before, {}, {}),
+                ("fast-fp8", after, {"swap_used_mb": swap}, {"peak_rss_gib": rss}),
+            ):
+                with self.subTest(turn=turn, mode=mode):
+                    run = runs[(mode, f"prefill-turn-{turn}", "sse", 1)]
+                    self.assertEqual(run.shape, dict(shape, **extra_shape))
+                    self.assertEqual(run.metrics, dict(context_tokens=total, ttft_s=ttft, prefill_tok_s=prefill,
+                                                       decode_tok_s=decode, **extra))
 
     def test_backfilled_notes_keep_figures_without_a_metric(self):
         for box, build, version, needle in LEGACY_NOTES:

@@ -32,7 +32,7 @@ Concurrency ladder: `c=1`, `c=8`, `c=32`, `c=64`. Each box runs the steps that f
 
 | Box | Tier | Memory | Usable | Bandwidth | Status | Latest result |
 |---|---|---|---|---|---|---|
-| Apple M4 Mac mini 16 GB | Mini boxes (up to 32 GB) | 16 GB | 14 GB | 99.2 GB/s | measured | v0.7.5-28-g7239304 |
+| Apple M4 Mac mini 16 GB | Mini boxes (up to 32 GB) | 16 GB | 14 GB | 99.2 GB/s | measured | v0.7.5-30-g54ae5fd |
 | NVIDIA RTX 4050 Laptop 6 GB | Mini boxes (up to 32 GB) | 6 GB | 6 GB | not measured | measured | v0.7.0-10-ga54a754 |
 | Apple M5 Max 64 GB | Desktop and workstation boxes | 64 GB | 48 GB | not measured | not yet measured | — |
 | Apple M5 Max 128 GB | Desktop and workstation boxes | 128 GB | 100 GB | 477.2 GB/s | measured | v0.7.5-23-g34ac462 |
@@ -113,6 +113,22 @@ Legacy figures `v0.7.5-28-g7239304` (commit `7239304`, hand-measured 2026-12-07;
 > - Server: Q3_G32 + --fast-fp8 + Cold-MoE MTLIOCommandQueue, --max-seq-len 262144 --max-slots 1, temp=0, thinking off, idx_comp_k 0.16 GiB, 7,202 hot experts (8.57 GiB).
 > - Incremental multi-turn coding session 25.8K → 153.4K tokens on slot 0: exact assistant replies plus ~9K–19K-token C++/Metal tool-output chunks per turn; slot-0 prefix cache hit on turns 2–10.
 > - QSA sparse KV NVMe offload active from turn 1 (dense attention for pos <= 2,048); zero swap growth (788.6 → 775.8 MB). Turn 10 recalled the turn-1 needle (RETRY_BACKOFF_SEED = 0x7A4F) at 153,406 tokens.
+
+Legacy figures `v0.7.5-30-g54ae5fd` (commit `54ae5fd`, hand-measured 2026-12-07; source: BENCHMARKS.md (hand-written, before the suite), small-box 100K+ incremental prefill profile (added in 5966544)):
+
+| Mode | Workload | Method | c | Shape | Decode (tok/s) | Prefill (tok/s) | TTFT (s) | Peak RSS (GiB) | Context (tokens) |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|
+| fast-fp8-baseline | prefill-turn-1 | sse | 1 | cached_tokens=0, new_tokens=116182, output_tokens=32 | 7.6 | 60.4 | 1,922.71 | — | 116,182 |
+| fast-fp8 | prefill-turn-1 | sse | 1 | cached_tokens=0, new_tokens=116182, output_tokens=32, swap_used_mb=820.9 | 7.0 | 233.6 | 497.34 | 8.73 | 116,182 |
+| fast-fp8-baseline | prefill-turn-2 | sse | 1 | cached_tokens=116213, new_tokens=13694, output_tokens=32 | 8.7 | 52.4 | 261.15 | — | 129,907 |
+| fast-fp8 | prefill-turn-2 | sse | 1 | cached_tokens=116213, new_tokens=13694, output_tokens=32, swap_used_mb=821.8 | 7.0 | 188.1 | 72.81 | 8.70 | 129,907 |
+| fast-fp8-baseline | prefill-turn-3 | sse | 1 | cached_tokens=129938, new_tokens=4786, output_tokens=32 | 8.2 | 56.4 | 84.83 | — | 134,724 |
+| fast-fp8 | prefill-turn-3 | sse | 1 | cached_tokens=129938, new_tokens=4786, output_tokens=32, swap_used_mb=822.1 | 6.3 | 155.9 | 30.70 | 8.71 | 134,724 |
+
+> - 3-turn real C++/Metal session (0 → 116.2K → 129.9K → 134.7K tokens), --fast-fp8 --max-slots 1 with QSA sparse KV NVMe offload, temp=0, 32 generated tokens per turn. fast-fp8 = 54ae5fd (forward_depth_first_mega enabled with mega_T=4096, df_min_T=512, plus sorted contiguous-run NVMe KV gather of <= 512 KiB per run).
+> - fast-fp8-baseline = the code before 54ae5fd; its exact commit was not recorded. cold_depth_first_ready() disabled forward_depth_first_mega whenever kv_nvme_active was true.
+> - Baseline profile: 80.6% of incremental chunk time (T=256, 4,719 ms/chunk) sat in moe_gpu (1,667 ms, 35.3%, ungrouped Q3 MoE), kv_pr (1,321 ms, 28.0%, ~174K uncoalesced 4 KiB pread()s per chunk after breadth-first Cold-MoE evicted the 10-layer KV files from page cache) and moe_io (817 ms, 17.3%, synchronous Cold-MoE LRU misses).
+> - Prefill speedup 3.87× / 3.59× / 2.76× (turns 1–3), bit-exact, zero swap growth, peak RSS 8.70–8.73 GiB.
 
 #### Qwen4-35B-A3B Q2_G32_SYM_FP8 (`qwen4-35b-a3b-q2`)
 
