@@ -121,6 +121,14 @@ Measured as `c / step_ms` once all `c` slots are saturated (`v0.7.3` `aedb222`; 
     | 8 | 126,440 | 112,878 | 13,562 | 257.98 s | 52.6 tok/s | 9.31 tok/s (64) | 8.77 GiB | 775.8 MB | QSA NVMe active (`pos > 2048`) |
     | 9 | 141,842 | 126,503 | 15,339 | 309.38 s | 49.6 tok/s | 8.13 tok/s (64) | 8.76 GiB | 775.8 MB | QSA NVMe active (`pos > 2048`) |
     | 10 | 153,406 | 141,905 | 11,501 | 277.65 s | 41.4 tok/s | 6.44 tok/s (24) | 8.76 GiB | 775.8 MB | QSA NVMe active (`pos > 2048`) |
+
+  - **M4 Mac mini (16 GB) 100K+ Incremental Prefill Optimization (Depth-First Mega-Batch + Sorted/Coalesced KV Gather, commit `54ae5fd`):** Profiling a 3-turn real C++/Metal session (`0 → 116.2K → 129.9K → 134.7K`) showed **80.6%** of baseline incremental chunk time (`T=256`, `4,719 ms/chunk`) sat in three phases: `moe_gpu` (`1,667 ms`, 35.3% — ungrouped Q3 MoE), `kv_pr` (`1,321 ms`, 28.0% — ~174K uncoalesced 4 KiB `pread`s/chunk after breadth-first Cold-MoE evicted the 10-layer KV files from page cache), and `moe_io` (`817 ms`, 17.3% — sync Cold-MoE LRU misses), because `cold_depth_first_ready()` disabled `forward_depth_first_mega` whenever `kv_nvme_active == true`. Enabling `forward_depth_first_mega` (`mega_T=4096`, `df_min_T=512`) with sorted contiguous-run NVMe KV gather (`<= 512 KiB/run`) delivered **`2.76×–3.87×`** prefill speedup (bit-exact, zero swap growth, peak RSS `8.70–8.73 GiB`, `gen=32`, `temp=0`):
+
+    | Turn | Total Context | Cached Prefix | New Tokens | Baseline TTFT / Prefill | Optimized TTFT / Prefill | Speedup | Decode (Before → After) | Peak RSS | Swap Used |
+    |---|---:|---:|---:|---|---|---:|---|---:|---:|
+    | **Turn 1 (Cold Fill)** | 116,182 | 0 | 116,182 | 1,922.71 s (`60.4 tok/s`) | **497.34 s (`233.6 tok/s`)** | **`3.87×`** | 7.64 → 6.95 tok/s | 8.73 GiB | 820.9 MB |
+    | **Turn 2 (~13.7K @ 116K)** | 129,907 | 116,213 | 13,694 | 261.15 s (`52.4 tok/s`) | **72.81 s (`188.1 tok/s`)** | **`3.59×`** | 8.67 → 6.96 tok/s | 8.70 GiB | 821.8 MB |
+    | **Turn 3 (~4.8K @ 130K)** | 134,724 | 129,938 | 4,786 | 84.83 s (`56.4 tok/s`) | **30.70 s (`155.9 tok/s`)** | **`2.76×`** | 8.20 → 6.33 tok/s | 8.71 GiB | 822.1 MB |
 - **Filled-Context >131K NIAH — Apple M5 Max (128 GB, `Qwen4-35B-A3B-NVFP4`, `--max-seq-len 262144 --max-slots 1`, `temp=0`, `thinking=off`, offload forced via `WARPGRID_Q4_KV_NVME=1`):**
   - **`164,131` filled prompt tokens** (needle @ 25% depth / ~41K tok): **PASS** (exact `TG-49281`, `Halifax`, and exact surrounding section numbers), prefill/TTFT **`155.13 s`** (`1,058 tok/s`), decode **`15.72 tok/s`** (`63.6 ms/tok`, `gen=64`), KV `pread()` volume **`42.0 MB/tok` (`0.66 GB/s` sustained over step; warm in macOS unified page cache on 128 GB RAM)**.
   - **M5 Max 4,896-tok NIAH depth sweep** (5%, 25%, 50%, 75%, 90%): **5/5 PASS resident** and **5/5 PASS with offload forced (`WARPGRID_Q4_KV_NVME=1`)**.
