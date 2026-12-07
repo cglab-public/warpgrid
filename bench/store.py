@@ -36,6 +36,8 @@ METRICS = {
     "tool_call_total": HIGHER,
 }
 PASS_TOTAL = (("compile_pass", "compile_total"), ("niah_pass", "niah_total"), ("tool_call_pass", "tool_call_total"))
+COMMIT_RE = re.compile(r"^[0-9a-f]{4,40}$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 VERSION_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-(\d+)-g([0-9a-f]{4,40}))?(-dirty)?$")
 DEFAULT_ROOT = Path(__file__).resolve().parent / "results"
 DEFAULT_SUITE = Path(__file__).resolve().parent / "suite.toml"
@@ -101,6 +103,11 @@ def version_key(version: str) -> tuple[int, int, int, int]:
     return (int(major), int(minor), int(patch), int(since or 0))
 
 
+def release_key(version: str) -> tuple[tuple[int, int, int, int], str]:
+    """Total order on versions: :func:`version_key`, then the full string to break ties."""
+    return (version_key(version), version)
+
+
 def parse_result(data: dict, suite: Suite) -> Result:
     """Validate a decoded result document against ``suite`` and return it."""
     if not isinstance(data, dict):
@@ -136,8 +143,8 @@ def parse_result(data: dict, suite: Suite) -> Result:
     if not legacy and version.endswith("-dirty"):
         raise ResultError(f"suite results cannot come from a dirty tree ({version})")
     commit = warpgrid.get("commit")
-    if not isinstance(commit, str) or not commit:
-        raise ResultError("warpgrid.commit is required")
+    if not isinstance(commit, str) or not COMMIT_RE.match(commit):
+        raise ResultError(f"warpgrid.commit must be a lowercase hex git hash, got {commit!r}")
 
     source = data.get("source")
     if legacy and (not isinstance(source, str) or not source):
@@ -146,8 +153,8 @@ def parse_result(data: dict, suite: Suite) -> Result:
     if not isinstance(notes, list) or not all(isinstance(n, str) for n in notes):
         raise ResultError("notes must be a list of strings")
     measured_at = data.get("measured_at")
-    if not isinstance(measured_at, str) or not measured_at:
-        raise ResultError("measured_at is required")
+    if not isinstance(measured_at, str) or not DATE_RE.match(measured_at):
+        raise ResultError(f"measured_at must be a YYYY-MM-DD date, got {measured_at!r}")
 
     raw_runs = data.get("runs")
     if not isinstance(raw_runs, list) or not raw_runs:
@@ -270,18 +277,24 @@ def load_store(root: Path, suite: Suite) -> list[Result]:
     root = Path(root)
     if not root.is_dir():
         return []
-    results = [load_result(path, suite, root=root) for path in sorted(root.rglob("*.json"))]
+    return sort_results(suite, [load_result(path, suite, root=root) for path in sorted(root.rglob("*.json"))])
+
+
+def sort_results(suite: Suite, results: list[Result]) -> list[Result]:
+    """Order results by tier, box (suite order), build, version and provenance."""
     tier_order = {tier.id: i for i, tier in enumerate(suite.tiers)}
     box_order = {box_id: i for i, box_id in enumerate(suite.boxes)}
-    results.sort(key=lambda r: (tier_order[r.tier], box_order[r.box], r.build, version_key(r.version)))
-    return results
+    return sorted(
+        results,
+        key=lambda r: (tier_order[r.tier], box_order[r.box], r.build, release_key(r.version), r.provenance),
+    )
 
 
 def previous_release(results: list[Result], box_id: str, build_id: str, version: str) -> Result | None:
     """Return the newest result older than ``version`` for the same box and build."""
     current = version_key(version)
     older = [r for r in results if r.box == box_id and r.build == build_id and version_key(r.version) < current]
-    return max(older, key=lambda r: version_key(r.version), default=None)
+    return max(older, key=lambda r: release_key(r.version), default=None)
 
 
 def incomparable_reason(previous: Result, current: Result) -> str | None:

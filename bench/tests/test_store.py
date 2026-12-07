@@ -20,6 +20,7 @@ from bench.store import (
     main,
     parse_result,
     previous_release,
+    release_key,
     result_path,
     version_key,
     write_result,
@@ -200,6 +201,16 @@ class ParseResultTest(unittest.TestCase):
     def test_empty_runs_are_rejected(self):
         self.assertResultError(suite_result(runs=[]), "runs")
 
+    def test_commit_must_be_a_hex_hash(self):
+        for commit in ("abc", "ABC1234", "141566b / d36dced", "`x`"):
+            with self.subTest(commit=commit):
+                self.assertResultError(suite_result(warpgrid={"version": "v0.8.0", "commit": commit}), "commit")
+
+    def test_measured_at_must_be_a_date(self):
+        for value in ("yesterday", "2026-12-07\n# x", ""):
+            with self.subTest(value=value):
+                self.assertResultError(suite_result(measured_at=value), "measured_at")
+
     def test_bad_version_is_rejected(self):
         self.assertResultError(suite_result(version="banana"), "banana")
 
@@ -211,6 +222,11 @@ class VersionKeyTest(unittest.TestCase):
             sorted(versions, key=version_key),
             ["v0.7.5", "v0.7.5-3-gabc1234", "v0.7.10", "v0.8.0", "v1.0.0"],
         )
+
+    def test_release_key_breaks_ties_between_equal_distances(self):
+        a, b = "v0.1.0-1-gaaaa111", "v0.1.0-1-gbbbb222"
+        self.assertEqual(version_key(a), version_key(b))
+        self.assertLess(release_key(a), release_key(b))
 
     def test_unparseable_version_raises(self):
         with self.assertRaises(ResultError):
@@ -334,7 +350,7 @@ class CompareTest(unittest.TestCase):
 
     def test_range_values_are_not_compared(self):
         old = parse_result(legacy_result(), SUITE)
-        new = parse_result(legacy_result(warpgrid={"version": "v0.8.0", "commit": "abc"}), SUITE)
+        new = parse_result(legacy_result(warpgrid={"version": "v0.8.0", "commit": "abc1234"}), SUITE)
         self.assertEqual(compare(old, new, noise=0.05), [])
 
     def test_invalid_noise_is_rejected(self):
