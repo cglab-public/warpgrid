@@ -1150,7 +1150,7 @@ static void test_server_http_routing_auth_and_dashboard() {
     // /health is public, carries the dashboard CORS headers.
     auto h = cov::http_req(port, "GET", "/health");
     EXPECT_EQ(h.status, 200);
-    EXPECT_TRUE(h.body == "{\"status\":\"ok\"}");
+    EXPECT_TRUE(h.body == ink::format_health_json());
     EXPECT_TRUE(h.headers.find("Access-Control-Allow-Origin: " + origin) != std::string::npos);
     EXPECT_TRUE(h.headers.find("Vary: Origin") != std::string::npos);
 

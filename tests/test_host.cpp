@@ -9665,6 +9665,57 @@ static void test_default_top_k_propagation_and_overrides() {
     }
 }
 
+static void test_lifecycle_lock_fd_has_cloexec() {
+    std::string dir = e7::tmp_path("cloexec_test_dir");
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    int fd = ink::acquire_instance_lock(dir, "inst");
+    EXPECT_TRUE(fd >= 0);
+    int flags = ::fcntl(fd, F_GETFD);
+    EXPECT_TRUE(flags >= 0);
+    EXPECT_TRUE((flags & FD_CLOEXEC) != 0);
+    ink::release_instance_lock(fd);
+    std::filesystem::remove_all(dir, ec);
+}
+
+static void test_version_and_health_json() {
+    const std::string ver = ink::warpgrid_version();
+    EXPECT_TRUE(!ver.empty());
+    const std::string health = ink::format_health_json();
+    auto v = json::parse(health);
+    EXPECT_EQ(v["status"].as_str(), std::string("ok"));
+    EXPECT_EQ(v["version"].as_str(), ver);
+}
+
+static void test_thinking_budget_qwen4_prompt_open_and_close_tag() {
+    ink::ThinkingBudgetTracker qwen;
+    qwen.budget = 3;
+    qwen.configure(248068, 248069, 248046, true);
+    EXPECT_EQ(qwen.end_message_id, 248069);
+    EXPECT_TRUE(qwen.in_thinking);
+    qwen.on_token(10);
+    qwen.on_token(11);
+    EXPECT_TRUE(qwen.end_message_bias() == 0.0f);
+    qwen.on_token(12);
+    EXPECT_TRUE(qwen.end_message_bias() > 0.0f);
+    qwen.on_token(248069);
+    EXPECT_TRUE(!qwen.in_thinking);
+    EXPECT_TRUE(qwen.end_message_bias() == 0.0f);
+
+    ink::ThinkingBudgetTracker ink_tr;
+    ink_tr.budget = 2;
+    ink_tr.configure(200007, -1, 200008, false);
+    EXPECT_EQ(ink_tr.end_message_id, 200008);
+    EXPECT_TRUE(!ink_tr.in_thinking);
+    ink_tr.on_token(200007);
+    EXPECT_TRUE(ink_tr.in_thinking);
+    ink_tr.on_token(1);
+    ink_tr.on_token(2);
+    EXPECT_TRUE(ink_tr.end_message_bias() > 0.0f);
+    ink_tr.on_token(200008);
+    EXPECT_TRUE(!ink_tr.in_thinking);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -9824,6 +9875,9 @@ int main() {
     run_test("test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels", test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels);
     run_test("test_loop_guard_intra_gen_ngram_and_session_analyzer", test_loop_guard_intra_gen_ngram_and_session_analyzer);
     run_test("test_default_top_k_propagation_and_overrides", test_default_top_k_propagation_and_overrides);
+    run_test("test_lifecycle_lock_fd_has_cloexec", test_lifecycle_lock_fd_has_cloexec);
+    run_test("test_version_and_health_json", test_version_and_health_json);
+    run_test("test_thinking_budget_qwen4_prompt_open_and_close_tag", test_thinking_budget_qwen4_prompt_open_and_close_tag);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

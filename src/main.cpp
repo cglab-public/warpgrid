@@ -607,6 +607,10 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
 int main(int argc, char** argv) {
     if (argc >= 2) {
         std::string cmd = argv[1];
+        if (cmd == "--version" || cmd == "-V") {
+            printf("warpgrid %s\n", ink::warpgrid_version());
+            return 0;
+        }
         if (cmd == "start" || cmd == "stop" || cmd == "status" || cmd == "restart" || cmd == "logs") {
             return run_lifecycle(cmd, argc - 2, argv + 2);
         }

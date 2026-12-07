@@ -144,7 +144,7 @@ inline void remove_file_quiet(const std::string& path) {
 // RAII lock on <instance>.lock; serializes lifecycle operations per instance.
 inline int acquire_instance_lock(const std::string& dir, const std::string& instance) {
     const std::string lock_path = dir + "/" + instance + ".lock";
-    int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+    int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     if (::flock(fd, LOCK_EX) != 0) { ::close(fd); return -1; }
     return fd;
