@@ -17,3 +17,4 @@ tests/test_vulkan_kernels
 # Local demo recordings
 assets/demo-x/
 assets/qwen4-4way-demo.mov
+__pycache__/

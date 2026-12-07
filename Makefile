@@ -219,3 +219,10 @@ clean-nocuda:
 endif
 
 .PHONY: all test clean
+
+bench-test:
+	python3 -m unittest discover -s bench/tests -t .
+
+test: bench-test
+
+.PHONY: bench-test
