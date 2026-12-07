@@ -1,5 +1,6 @@
 #pragma once
 #include "auth.hpp"
+#include "dashboard_control.hpp"
 #include "dashboard_html.hpp"
 #include "json.hpp"
 #include "loop_guard.hpp"
@@ -97,6 +98,13 @@ class OpenAIServer {
     int loop_tool_threshold_ = 3;
     bool dashboard_enabled_ = false;
     std::string dashboard_cors_origin_;
+    std::string models_dir_;
+    std::string current_model_path_;
+    std::string exe_path_;
+    HardwareAutoConfig current_cfg_;
+    std::atomic<bool> stop_server_{false};
+    std::atomic<int> server_fd_{-1};
+    std::function<void(const std::vector<std::string>&)> on_relaunch_request_;
     std::vector<uint8_t> dry_breaker_table_;
     std::atomic<uint64_t> next_req_id_{1};
     ServerMetrics metrics_;
@@ -1958,10 +1966,89 @@ class OpenAIServer {
 
         const std::string cors = dashboard_cors_headers();
         if (dashboard_enabled_ && !dashboard_cors_origin_.empty() && method == "OPTIONS" &&
-            (path == "/status" || path == "/metrics" || path == "/health" || path == "/v1/models")) {
+            (path == "/status" || path == "/metrics" || path == "/health" || path == "/v1/models" ||
+             path == "/api/models/local" || path == "/api/config" || path == "/api/control/launch")) {
             send_text(fd, 204, "text/plain", "", cors);
         } else if (dashboard_enabled_ && method == "GET" && (path == "/dashboard" || path == "/")) {
             send_text(fd, 200, "text/html; charset=utf-8", kDashboardHtml);
+        } else if (dashboard_enabled_ && method == "GET" && path == "/api/models/local") {
+            auto scanned = scan_local_models(models_dir_, current_model_path_);
+            send_json(fd, 200, local_models_to_json(models_dir_, scanned), cors);
+        } else if (dashboard_enabled_ && method == "GET" && path == "/api/config") {
+            HardwareSnapshot hw = probe_hardware_snapshot();
+            uint64_t model_size = 0;
+            std::string fam_guess = "GGUF";
+            std::error_code ec;
+            if (!current_model_path_.empty()) {
+                if (std::filesystem::is_regular_file(current_model_path_, ec)) {
+                    model_size = std::filesystem::file_size(current_model_path_, ec);
+                    fam_guess = guess_model_family(current_model_path_, "gguf");
+                } else if (std::filesystem::is_directory(current_model_path_, ec)) {
+                    for (const auto& item : std::filesystem::directory_iterator(current_model_path_, ec)) {
+                        if (item.is_regular_file(ec) && item.path().extension() == ".safetensors") {
+                            model_size += item.file_size(ec);
+                        }
+                    }
+                    fam_guess = guess_model_family(current_model_path_, "safetensors");
+                }
+            }
+            HardwareAutoConfig rec = compute_recommended_config(hw, model_size, fam_guess);
+            send_json(fd, 200, control_config_to_json(current_cfg_.mode, current_model_path_, hw, rec, current_cfg_), cors);
+        } else if (dashboard_enabled_ && method == "POST" && path == "/api/control/launch") {
+            if (api_key_.empty() && !is_loopback_connection(fd)) {
+                send_json(fd, 403, "{\"error\":\"control writes require loopback when --api-key is not configured\"}", cors);
+                ::close(fd);
+                return;
+            }
+            std::string req_model_path;
+            HardwareAutoConfig req_cfg;
+            std::string parse_err;
+            if (!parse_launch_request_json(body, req_model_path, req_cfg, parse_err)) {
+                send_json(fd, 400, "{\"error\":" + json::escape_str(parse_err) + "}", cors);
+                ::close(fd);
+                return;
+            }
+            auto scanned = scan_local_models(models_dir_, current_model_path_);
+            std::error_code ec;
+            auto canon_req = std::filesystem::weakly_canonical(req_model_path, ec);
+            if (ec || canon_req.empty()) {
+                send_json(fd, 400, "{\"error\":\"invalid model_path\"}", cors);
+                ::close(fd);
+                return;
+            }
+            const LocalModelEntry* found = nullptr;
+            for (const auto& m : scanned) {
+                auto canon_m = std::filesystem::weakly_canonical(m.path, ec);
+                if (!ec && canon_m == canon_req) {
+                    found = &m;
+                    break;
+                }
+            }
+            if (!found) {
+                send_json(fd, 403, "{\"error\":\"model_path not allowed: must be in scanned models_dir allowlist\"}", cors);
+                ::close(fd);
+                return;
+            }
+            HardwareAutoConfig launch_cfg;
+            if (req_cfg.mode == "expert") {
+                launch_cfg = req_cfg;
+            } else {
+                HardwareSnapshot hw = probe_hardware_snapshot();
+                launch_cfg = compute_recommended_config(hw, found->size_bytes, found->family_guess);
+            }
+            std::vector<std::string> launch_argv = build_launch_argv(
+                exe_path_, canon_req.string(), launch_cfg, port_, dashboard_enabled_, models_dir_, api_key_);
+            if (on_relaunch_request_) {
+                on_relaunch_request_(launch_argv);
+            }
+            std::string resp = "{\"status\":\"switching\",\"mode\":" + json::escape_str(launch_cfg.mode) +
+                               ",\"model\":" + json::escape_str(canon_req.string()) + ",\"argv\":[";
+            for (size_t i = 0; i < launch_argv.size(); ++i) {
+                if (i > 0) resp += ",";
+                resp += json::escape_str(launch_argv[i]);
+            }
+            resp += "]}";
+            send_json(fd, 202, resp, cors);
         } else if (method == "GET" && path == "/health") {
             send_json(fd, 200, format_health_json(), cors);
         } else if (method == "GET" && path == "/status") {
@@ -2044,9 +2131,30 @@ public:
           otlp_(otlp_endpoint) {}
 
     ~OpenAIServer() {
+        stop();
         stop_worker_ = true;
         sched_cv_.notify_all();
         if (worker_.joinable()) worker_.join();
+    }
+
+    void set_control_plane(std::string models_dir, std::string current_model_path, std::string exe_path, const HardwareAutoConfig& cur_cfg) {
+        models_dir_ = std::move(models_dir);
+        current_model_path_ = std::move(current_model_path);
+        exe_path_ = std::move(exe_path);
+        current_cfg_ = cur_cfg;
+    }
+
+    void set_on_relaunch_request(std::function<void(const std::vector<std::string>&)> cb) {
+        on_relaunch_request_ = std::move(cb);
+    }
+
+    void stop() {
+        stop_server_.store(true, std::memory_order_relaxed);
+        int sfd = server_fd_.exchange(-1);
+        if (sfd >= 0) {
+            ::shutdown(sfd, SHUT_RDWR);
+            ::close(sfd);
+        }
     }
 
     void set_prefill_scout(const PrefillScoutConfig& cfg) {
@@ -2077,14 +2185,23 @@ public:
                 loop_action_name(loop_action_), loop_nudge_ ? "ON" : "OFF", loop_tool_threshold_,
                 default_thinking_budget_);
         fflush(stderr);
-        while (true) {
+        server_fd_.store(sfd, std::memory_order_relaxed);
+        while (!stop_server_.load(std::memory_order_relaxed)) {
             int cfd = ::accept(sfd, nullptr, nullptr);
-            if (cfd < 0) continue;
+            if (cfd < 0) {
+                if (stop_server_.load(std::memory_order_relaxed)) break;
+                continue;
+            }
 #ifdef SO_NOSIGPIPE
             int nosig = 1;
             ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
 #endif
             std::thread(&OpenAIServer::handle_client, this, cfd).detach();
+        }
+        int cur_sfd = server_fd_.exchange(-1);
+        if (cur_sfd >= 0) {
+            ::shutdown(cur_sfd, SHUT_RDWR);
+            ::close(cur_sfd);
         }
     }
 };

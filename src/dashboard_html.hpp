@@ -161,6 +161,121 @@ tbody tr:hover{background:#f8fbfa}
     <div class="banner" id="auth-banner"></div>
 
     <section class="view active" id="view-overview">
+      <div class="card" id="wg-model-control-card">
+        <div class="section-head">
+          <h2>Model &amp; Optimization Control</h2>
+          <div class="controls">
+            <span class="pill" id="wg-model-badge">Active: —</span>
+            <button type="button" class="btn" id="wg-model-refresh">Refresh</button>
+          </div>
+        </div>
+
+        <div id="wg-control-status" class="banner" style="margin-bottom:14px"></div>
+
+        <div class="form-row" style="margin-bottom:16px;gap:12px;align-items:center">
+          <label for="wg-model-select" style="font-weight:600;font-size:13px">Downloaded Model:</label>
+          <select id="wg-model-select" style="min-width:320px;flex:1"></select>
+          <span class="pill ver" id="wg-model-info-badge">—</span>
+          <button type="button" class="btn primary" id="wg-model-load-btn">Load &amp; Run</button>
+        </div>
+
+        <div style="display:flex;gap:8px;margin-bottom:16px;border-bottom:1px solid var(--border);padding-bottom:12px">
+          <button type="button" class="btn primary" id="wg-mode-auto" style="font-weight:600">Automatic (Recommended)</button>
+          <button type="button" class="btn" id="wg-mode-expert" style="font-weight:600">Expert Mode</button>
+        </div>
+
+        <!-- Automatic Mode View -->
+        <div id="wg-view-auto" style="display:flex;flex-direction:column;gap:12px">
+          <div class="stat-item">
+            <div class="k">Hardware Detection &amp; Memory Topology</div>
+            <div class="v sm" id="wg-auto-hw-summary">Detecting hardware…</div>
+          </div>
+          <div class="card" style="background:var(--surface-alt);border:1px solid var(--border);box-shadow:none;padding:14px">
+            <div style="font-weight:600;margin-bottom:8px;font-size:13px">Automatic Hardware Tuning &amp; Recommendations</div>
+            <ul id="wg-auto-reasons" style="margin:0;padding-left:20px;font-size:13px;color:var(--text);display:flex;flex-direction:column;gap:4px">
+              <li>Loading recommendations…</li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- Expert Mode View -->
+        <div id="wg-view-expert" style="display:none;flex-direction:column;gap:14px">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:500">
+              <input type="checkbox" id="wg-exp-use-vulkan"> Use Vulkan GPU Offload
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:500">
+              <input type="checkbox" id="wg-exp-cpu-pin"> Pin CPU Threads
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:500">
+              <input type="checkbox" id="wg-exp-prewarm-mmap"> Prewarm MMAP
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:500">
+              <input type="checkbox" id="wg-exp-spec-ngram"> Speculative N-Gram
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:500">
+              <input type="checkbox" id="wg-exp-turbo-max"> Windows Turbo Max
+            </label>
+          </div>
+
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">
+            <div style="display:flex;flex-direction:column;gap:4px">
+              <label for="wg-exp-kv-type" style="font-size:12px;color:var(--muted)">KV Cache Type:</label>
+              <select id="wg-exp-kv-type">
+                <option value="f16">F16 (Lossless, Full Precision)</option>
+                <option value="q8">Q8 (Balanced, 50% Memory)</option>
+                <option value="q4">Q4 (Aggressive, Max Context)</option>
+              </select>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px">
+              <label for="wg-exp-vulkan-devices" style="font-size:12px;color:var(--muted)">Vulkan Devices:</label>
+              <input type="text" id="wg-exp-vulkan-devices" placeholder="auto, all, 0,1, etc.">
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px">
+              <label for="wg-exp-vk-prefill-min-t" style="font-size:12px;color:var(--muted)">Vulkan Prefill Min Tokens:</label>
+              <input type="text" id="wg-exp-vk-prefill-min-t" placeholder="16">
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px">
+              <label for="wg-exp-cpu-threads" style="font-size:12px;color:var(--muted)">CPU Threads:</label>
+              <input type="text" id="wg-exp-cpu-threads" placeholder="auto (0)">
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px">
+              <label for="wg-exp-decode-threads" style="font-size:12px;color:var(--muted)">Decode Threads:</label>
+              <input type="text" id="wg-exp-decode-threads" placeholder="auto (0)">
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px">
+              <label for="wg-exp-ssd-cache-dir" style="font-size:12px;color:var(--muted)">SSD Cache Dir:</label>
+              <input type="text" id="wg-exp-ssd-cache-dir" placeholder="/path/to/nvme/cache">
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px">
+              <label for="wg-exp-vram-budget-gb" style="font-size:12px;color:var(--muted)">VRAM Budget (GB):</label>
+              <input type="text" id="wg-exp-vram-budget-gb" placeholder="0.0 (unlimited)">
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px">
+              <label for="wg-exp-ram-budget-gb" style="font-size:12px;color:var(--muted)">RAM Budget (GB):</label>
+              <input type="text" id="wg-exp-ram-budget-gb" placeholder="0.0 (unlimited)">
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px">
+              <label for="wg-exp-default-temp" style="font-size:12px;color:var(--muted)">Default Temperature:</label>
+              <input type="text" id="wg-exp-default-temp" placeholder="0.0">
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px">
+              <label for="wg-exp-default-top-p" style="font-size:12px;color:var(--muted)">Default Top-P:</label>
+              <input type="text" id="wg-exp-default-top-p" placeholder="1.0">
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px">
+              <label for="wg-exp-default-top-k" style="font-size:12px;color:var(--muted)">Default Top-K:</label>
+              <input type="text" id="wg-exp-default-top-k" placeholder="0">
+            </div>
+          </div>
+
+          <div style="display:flex;gap:10px;margin-top:6px">
+            <button type="button" class="btn" id="wg-exp-reset">Reset to Recommended</button>
+            <button type="button" class="btn primary" id="wg-exp-apply">Apply &amp; Restart</button>
+          </div>
+        </div>
+      </div>
+
       <div class="kpi-grid">
         <div class="card">
           <div class="kpi-label">Throughput</div>
@@ -997,6 +1112,230 @@ tbody tr:hover{background:#f8fbfa}
       }
     }
   });
+
+  let localModels = [];
+  let controlConfig = null;
+  let currentControlMode = "auto";
+
+  function setControlBanner(msg, isErr){
+    const b = document.getElementById("wg-control-status");
+    b.textContent = msg;
+    if (msg) {
+      b.className = isErr ? "banner show pill err" : "banner show pill";
+      b.style.display = "block";
+    } else {
+      b.className = "banner";
+      b.style.display = "none";
+    }
+  }
+
+  function updateModelBadge(){
+    const sel = document.getElementById("wg-model-select");
+    const badge = document.getElementById("wg-model-info-badge");
+    const m = localModels.find(x => x.path === sel.value);
+    if (!m) {
+      badge.textContent = "—";
+      return;
+    }
+    const szGb = m.size_bytes > 0 ? (m.size_bytes / (1024*1024*1024)).toFixed(2) + " GB" : "—";
+    badge.textContent = m.format.toUpperCase() + " · " + m.family_guess + " · " + szGb;
+  }
+
+  function setMode(mode){
+    currentControlMode = mode;
+    const btnAuto = document.getElementById("wg-mode-auto");
+    const btnExp = document.getElementById("wg-mode-expert");
+    const viewAuto = document.getElementById("wg-view-auto");
+    const viewExp = document.getElementById("wg-view-expert");
+    if (mode === "auto") {
+      btnAuto.className = "btn primary";
+      btnExp.className = "btn";
+      viewAuto.style.display = "flex";
+      viewExp.style.display = "none";
+    } else {
+      btnAuto.className = "btn";
+      btnExp.className = "btn primary";
+      viewAuto.style.display = "none";
+      viewExp.style.display = "flex";
+    }
+  }
+
+  function applyConfigToExpertForm(cfg){
+    if (!cfg) return;
+    document.getElementById("wg-exp-use-vulkan").checked = !!cfg.use_vulkan;
+    document.getElementById("wg-exp-cpu-pin").checked = !!cfg.cpu_pin;
+    document.getElementById("wg-exp-prewarm-mmap").checked = !!cfg.prewarm_mmap;
+    document.getElementById("wg-exp-spec-ngram").checked = !!cfg.spec_ngram;
+    document.getElementById("wg-exp-turbo-max").checked = !!cfg.turbo_max;
+    if (cfg.kv_type) document.getElementById("wg-exp-kv-type").value = cfg.kv_type;
+    document.getElementById("wg-exp-vulkan-devices").value = cfg.vulkan_devices || "";
+    document.getElementById("wg-exp-vk-prefill-min-t").value = cfg.vk_prefill_min_t ? String(cfg.vk_prefill_min_t) : "";
+    document.getElementById("wg-exp-cpu-threads").value = cfg.cpu_threads ? String(cfg.cpu_threads) : "";
+    document.getElementById("wg-exp-decode-threads").value = cfg.decode_threads ? String(cfg.decode_threads) : "";
+    document.getElementById("wg-exp-ssd-cache-dir").value = cfg.ssd_cache_dir || "";
+    document.getElementById("wg-exp-vram-budget-gb").value = cfg.vram_budget_gb ? String(cfg.vram_budget_gb) : "";
+    document.getElementById("wg-exp-ram-budget-gb").value = cfg.ram_budget_gb ? String(cfg.ram_budget_gb) : "";
+    document.getElementById("wg-exp-default-temp").value = String(cfg.default_temp != null ? cfg.default_temp : 0.0);
+    document.getElementById("wg-exp-default-top-p").value = String(cfg.default_top_p != null ? cfg.default_top_p : 1.0);
+    document.getElementById("wg-exp-default-top-k").value = String(cfg.default_top_k != null ? cfg.default_top_k : 0);
+  }
+
+  async function fetchLocalModels(){
+    try {
+      const activeNode = selectedNodeId === "all" ? nodes[0] : (nodes.find(n => n.id === selectedNodeId) || nodes[0]);
+      if (!activeNode) return;
+      const base = (activeNode.url || "").replace(/\/+$/,"");
+      const headers = {};
+      if (activeNode.apiKey) headers["Authorization"] = "Bearer " + activeNode.apiKey;
+      const resp = await fetch(base + "/api/models/local", { headers });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      localModels = data.models || [];
+      const sel = document.getElementById("wg-model-select");
+      const prevVal = sel.value;
+      while (sel.firstChild) sel.removeChild(sel.firstChild);
+
+      let activeFound = null;
+      for (const m of localModels) {
+        const opt = document.createElement("option");
+        opt.value = m.path;
+        const sz = m.size_bytes > 0 ? (" (" + (m.size_bytes / (1024*1024*1024)).toFixed(2) + " GB)") : "";
+        opt.textContent = m.name + sz;
+        if (m.active) activeFound = m;
+        sel.appendChild(opt);
+      }
+      if (activeFound) {
+        sel.value = activeFound.path;
+        document.getElementById("wg-model-badge").textContent = "Active: " + activeFound.name;
+      } else if (prevVal && localModels.some(x => x.path === prevVal)) {
+        sel.value = prevVal;
+      }
+      updateModelBadge();
+    } catch(e){}
+  }
+
+  async function fetchControlConfig(){
+    try {
+      const activeNode = selectedNodeId === "all" ? nodes[0] : (nodes.find(n => n.id === selectedNodeId) || nodes[0]);
+      if (!activeNode) return;
+      const base = (activeNode.url || "").replace(/\/+$/,"");
+      const headers = {};
+      if (activeNode.apiKey) headers["Authorization"] = "Bearer " + activeNode.apiKey;
+      const resp = await fetch(base + "/api/config", { headers });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      controlConfig = data;
+
+      const hw = data.hardware || {};
+      const hwSummary = document.getElementById("wg-auto-hw-summary");
+      const ramGb = (hw.ram_avail_bytes > 0 && hw.ram_total_bytes > 0)
+        ? ((hw.ram_avail_bytes / (1024*1024*1024)).toFixed(1) + " / " + (hw.ram_total_bytes / (1024*1024*1024)).toFixed(1) + " GiB")
+        : "—";
+      const gpuStr = hw.has_gpu ? (" · GPU: " + (hw.device_name || "Vulkan") + (hw.is_uma_igpu ? " (UMA iGPU)" : " (Discrete)")) : " · Pure CPU";
+      hwSummary.textContent = hw.physical_cores + " physical cores (" + hw.logical_cores + " threads) · RAM: " + ramGb + gpuStr;
+
+      const reasonsUl = document.getElementById("wg-auto-reasons");
+      while (reasonsUl.firstChild) reasonsUl.removeChild(reasonsUl.firstChild);
+      const rec = data.recommended || {};
+      const reasons = rec.reasons || [];
+      if (reasons.length === 0) {
+        const li = document.createElement("li");
+        li.textContent = "Automatic optimization active.";
+        reasonsUl.appendChild(li);
+      } else {
+        for (const r of reasons) {
+          const li = document.createElement("li");
+          li.textContent = r;
+          reasonsUl.appendChild(li);
+        }
+      }
+
+      if (data.mode === "expert" || data.mode === "auto") {
+        setMode(data.mode);
+      }
+      applyConfigToExpertForm(data.current || data.recommended);
+    } catch(e){}
+  }
+
+  async function launchModelSwitch(){
+    const sel = document.getElementById("wg-model-select");
+    const modelPath = sel.value;
+    if (!modelPath) {
+      setControlBanner("No model selected.", true);
+      return;
+    }
+    const payload = {
+      model_path: modelPath,
+      mode: currentControlMode
+    };
+    if (currentControlMode === "expert") {
+      payload.use_vulkan = document.getElementById("wg-exp-use-vulkan").checked;
+      payload.cpu_pin = document.getElementById("wg-exp-cpu-pin").checked;
+      payload.prewarm_mmap = document.getElementById("wg-exp-prewarm-mmap").checked;
+      payload.spec_ngram = document.getElementById("wg-exp-spec-ngram").checked;
+      payload.turbo_max = document.getElementById("wg-exp-turbo-max").checked;
+      payload.kv_type = document.getElementById("wg-exp-kv-type").value;
+      payload.vulkan_devices = document.getElementById("wg-exp-vulkan-devices").value.trim();
+      const ptf = parseInt(document.getElementById("wg-exp-vk-prefill-min-t").value, 10);
+      if (!isNaN(ptf)) payload.vk_prefill_min_t = ptf;
+      const ct = parseInt(document.getElementById("wg-exp-cpu-threads").value, 10);
+      if (!isNaN(ct)) payload.cpu_threads = ct;
+      const dt = parseInt(document.getElementById("wg-exp-decode-threads").value, 10);
+      if (!isNaN(dt)) payload.decode_threads = dt;
+      payload.ssd_cache_dir = document.getElementById("wg-exp-ssd-cache-dir").value.trim();
+      const vb = parseFloat(document.getElementById("wg-exp-vram-budget-gb").value);
+      if (!isNaN(vb)) payload.vram_budget_gb = vb;
+      const rb = parseFloat(document.getElementById("wg-exp-ram-budget-gb").value);
+      if (!isNaN(rb)) payload.ram_budget_gb = rb;
+      const tmp = parseFloat(document.getElementById("wg-exp-default-temp").value);
+      if (!isNaN(tmp)) payload.default_temp = tmp;
+      const tp = parseFloat(document.getElementById("wg-exp-default-top-p").value);
+      if (!isNaN(tp)) payload.default_top_p = tp;
+      const tk = parseInt(document.getElementById("wg-exp-default-top-k").value, 10);
+      if (!isNaN(tk)) payload.default_top_k = tk;
+    }
+
+    setControlBanner("Requesting model switch to " + modelPath + "…", false);
+    try {
+      const activeNode = selectedNodeId === "all" ? nodes[0] : (nodes.find(n => n.id === selectedNodeId) || nodes[0]);
+      if (!activeNode) return;
+      const base = (activeNode.url || "").replace(/\/+$/,"");
+      const headers = { "Content-Type": "application/json" };
+      if (activeNode.apiKey) headers["Authorization"] = "Bearer " + activeNode.apiKey;
+      const resp = await fetch(base + "/api/control/launch", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload)
+      });
+      const resJson = await resp.json().catch(() => ({}));
+      if (resp.status === 202) {
+        setControlBanner("Model switch accepted! Server is restarting with validated configuration (" + (resJson.mode || currentControlMode) + " mode)…", false);
+        setTimeout(() => { fetchLocalModels(); fetchControlConfig(); }, 3000);
+      } else {
+        setControlBanner("Model switch rejected (" + resp.status + "): " + (resJson.error || "Unknown error"), true);
+      }
+    } catch(e){
+      setControlBanner("Connection error during model switch: " + e.message, true);
+    }
+  }
+
+  document.getElementById("wg-model-refresh").addEventListener("click", () => {
+    fetchLocalModels();
+    fetchControlConfig();
+  });
+  document.getElementById("wg-model-select").addEventListener("change", updateModelBadge);
+  document.getElementById("wg-mode-auto").addEventListener("click", () => setMode("auto"));
+  document.getElementById("wg-mode-expert").addEventListener("click", () => setMode("expert"));
+  document.getElementById("wg-model-load-btn").addEventListener("click", launchModelSwitch);
+  document.getElementById("wg-exp-apply").addEventListener("click", launchModelSwitch);
+  document.getElementById("wg-exp-reset").addEventListener("click", () => {
+    if (controlConfig && controlConfig.recommended) {
+      applyConfigToExpertForm(controlConfig.recommended);
+    }
+  });
+
+  fetchLocalModels();
+  fetchControlConfig();
 
   rebuildNodeSelect();
   restartTimer();

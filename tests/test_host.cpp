@@ -6601,6 +6601,83 @@ static std::string http_post(int port, const std::string& path, const std::strin
     size_t p = resp.find("\r\n\r\n");
     return p == std::string::npos ? std::string() : resp.substr(p + 4);
 }
+
+static std::string http_get_with_status(int port, const std::string& path, const std::string& auth_hdr, int* status_code) {
+    int fd = -1;
+    for (int attempt = 0; attempt < 200 && fd < 0; ++attempt) {
+        fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = htons((uint16_t)port);
+        if (::connect(fd, (sockaddr*)&a, sizeof(a)) != 0) {
+            ::close(fd);
+            fd = -1;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    }
+    if (fd < 0) return "";
+    std::string req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+    if (!auth_hdr.empty()) req += auth_hdr + "\r\n";
+    req += "\r\n";
+    ::send(fd, req.data(), req.size(), 0);
+    std::string resp;
+    char buf[4096];
+    for (;;) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, (size_t)n);
+    }
+    ::close(fd);
+    if (status_code) {
+        if (resp.size() >= 12 && resp.substr(0, 5) == "HTTP/") {
+            *status_code = std::atoi(resp.substr(9, 3).c_str());
+        } else {
+            *status_code = -1;
+        }
+    }
+    size_t pos = resp.find("\r\n\r\n");
+    return pos == std::string::npos ? std::string() : resp.substr(pos + 4);
+}
+
+static std::string http_post_with_status(int port, const std::string& path, const std::string& body, const std::string& auth_hdr, int* status_code) {
+    int fd = -1;
+    for (int attempt = 0; attempt < 200 && fd < 0; ++attempt) {
+        fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = htons((uint16_t)port);
+        if (::connect(fd, (sockaddr*)&a, sizeof(a)) != 0) {
+            ::close(fd);
+            fd = -1;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    }
+    if (fd < 0) return "";
+    std::string req = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\nConnection: close\r\n";
+    if (!auth_hdr.empty()) req += auth_hdr + "\r\n";
+    req += "\r\n" + body;
+    ::send(fd, req.data(), req.size(), 0);
+    std::string resp;
+    char buf[4096];
+    for (;;) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, (size_t)n);
+    }
+    ::close(fd);
+    if (status_code) {
+        if (resp.size() >= 12 && resp.substr(0, 5) == "HTTP/") {
+            *status_code = std::atoi(resp.substr(9, 3).c_str());
+        } else {
+            *status_code = -1;
+        }
+    }
+    size_t pos = resp.find("\r\n\r\n");
+    return pos == std::string::npos ? std::string() : resp.substr(pos + 4);
+}
 } // namespace e7
 
 static void test_generic_kv_block_pool_serves_openai_requests() {
@@ -10344,6 +10421,329 @@ static void test_ergo_chat_template_rendering() {
     EXPECT_EQ(rendered, std::string("System<ctrl0>Be concise.<ctrl100>\nUser<ctrl0>Hello Ergo<ctrl100>\nAssistant<ctrl0><ctrl1>"));
 }
 
+static void test_dashboard_model_scanner_and_traversal_block() {
+    std::string base_dir = "/tmp/wg_test_scan_" + std::to_string(getpid()) + "_" + std::to_string(ink::now_unix_ns());
+    std::string outside_dir = "/tmp/wg_test_outside_" + std::to_string(getpid()) + "_" + std::to_string(ink::now_unix_ns());
+    std::error_code ec;
+    std::filesystem::create_directories(base_dir, ec);
+    std::filesystem::create_directories(outside_dir, ec);
+
+    // 1. Outside model
+    std::string outside_file = outside_dir + "/secret_outside.gguf";
+    {
+        std::ofstream f(outside_file, std::ios::binary);
+        std::string dummy(512, 'x');
+        f.write(dummy.data(), dummy.size());
+    }
+
+    // 2. Standalone GGUF
+    std::string qwen_file = base_dir + "/qwen4-test.gguf";
+    {
+        std::ofstream f(qwen_file, std::ios::binary);
+        std::string dummy(1024, 'a');
+        f.write(dummy.data(), dummy.size());
+    }
+
+    // 3. Sharded GGUF: shard 1 and shard 2
+    std::string ds_shard1 = base_dir + "/deepseek-00001-of-00002.gguf";
+    std::string ds_shard2 = base_dir + "/deepseek-00002-of-00002.gguf";
+    {
+        std::ofstream f1(ds_shard1, std::ios::binary);
+        std::string dummy1(2048, 'b');
+        f1.write(dummy1.data(), dummy1.size());
+        std::ofstream f2(ds_shard2, std::ios::binary);
+        std::string dummy2(2048, 'c');
+        f2.write(dummy2.data(), dummy2.size());
+    }
+
+    // 4. Safetensors subfolder
+    std::string st_dir = base_dir + "/inkling-hf";
+    std::filesystem::create_directories(st_dir, ec);
+    {
+        std::ofstream fc(st_dir + "/config.json");
+        fc << "{\"model_type\":\"inkling2\"}";
+        std::ofstream fs(st_dir + "/model.safetensors", std::ios::binary);
+        std::string dummy(4096, 'd');
+        fs.write(dummy.data(), dummy.size());
+    }
+
+    // 5. Symlink escaping models_dir
+    std::string symlink_file = base_dir + "/symlink_outside.gguf";
+    std::filesystem::create_symlink(outside_file, symlink_file, ec);
+
+    // Run scanner
+    auto models = ink::scan_local_models(base_dir, qwen_file);
+    EXPECT_EQ((int)models.size(), 3);
+
+    bool found_qwen = false, found_ds = false, found_ink = false, found_symlink = false;
+    for (const auto& m : models) {
+        if (m.name.find("qwen4-test") != std::string::npos) {
+            found_qwen = true;
+            EXPECT_EQ(m.format, "gguf");
+            EXPECT_EQ(m.family_guess, "Qwen4");
+            EXPECT_EQ(m.size_bytes, 1024ULL);
+            EXPECT_TRUE(m.active);
+        } else if (m.name.find("deepseek") != std::string::npos) {
+            found_ds = true;
+            EXPECT_EQ(m.format, "gguf");
+            EXPECT_EQ(m.family_guess, "DeepSeek-V4.1");
+            EXPECT_EQ(m.size_bytes, 4096ULL);
+            EXPECT_TRUE(!m.active);
+        } else if (m.name == "inkling-hf") {
+            found_ink = true;
+            EXPECT_EQ(m.format, "safetensors");
+            EXPECT_EQ(m.family_guess, "Inkling");
+            EXPECT_EQ(m.size_bytes, 4096ULL);
+            EXPECT_TRUE(!m.active);
+        } else if (m.name.find("outside") != std::string::npos) {
+            found_symlink = true;
+        }
+    }
+    EXPECT_TRUE(found_qwen);
+    EXPECT_TRUE(found_ds);
+    EXPECT_TRUE(found_ink);
+    EXPECT_TRUE(!found_symlink);
+
+    // Traversal check
+    EXPECT_TRUE(!ink::is_strictly_inside_dir(base_dir, base_dir + "/../outside.gguf"));
+    EXPECT_TRUE(!ink::is_strictly_inside_dir(base_dir, outside_file));
+    EXPECT_TRUE(!ink::is_strictly_inside_dir(base_dir, symlink_file));
+
+    std::filesystem::remove_all(base_dir, ec);
+    std::filesystem::remove_all(outside_dir, ec);
+}
+
+static void test_dashboard_auto_vs_expert_config_and_argv() {
+    // 1. Discrete GPU
+    ink::HardwareSnapshot hw_disc;
+    hw_disc.has_gpu = true;
+    hw_disc.is_uma_igpu = false;
+    hw_disc.physical_cores = 8;
+    hw_disc.logical_cores = 16;
+    hw_disc.ram_avail_bytes = 32ULL << 30;
+    hw_disc.vram_avail_bytes = 16ULL << 30;
+    auto cfg_disc = ink::compute_recommended_config(hw_disc, 4ULL << 30, "Llama");
+    EXPECT_TRUE(cfg_disc.use_vulkan);
+    EXPECT_EQ(cfg_disc.vk_prefill_min_t, 16);
+    EXPECT_EQ(cfg_disc.kv_type, "f16");
+    EXPECT_TRUE(cfg_disc.prewarm_mmap);
+    EXPECT_EQ(cfg_disc.cpu_threads, 8);
+    EXPECT_EQ(cfg_disc.decode_threads, 8);
+    EXPECT_TRUE(cfg_disc.cpu_pin);
+    EXPECT_TRUE(!cfg_disc.reasons.empty());
+
+    // 2. UMA iGPU
+    ink::HardwareSnapshot hw_uma;
+    hw_uma.has_gpu = true;
+    hw_uma.is_uma_igpu = true;
+    hw_uma.physical_cores = 6;
+    hw_uma.logical_cores = 12;
+    hw_uma.ram_avail_bytes = 16ULL << 30;
+    auto cfg_uma = ink::compute_recommended_config(hw_uma, 4ULL << 30, "Llama");
+    EXPECT_TRUE(cfg_uma.use_vulkan);
+    EXPECT_EQ(cfg_uma.vk_prefill_min_t, 64);
+    EXPECT_EQ(cfg_uma.cpu_threads, 6);
+    EXPECT_EQ(cfg_uma.decode_threads, 6);
+
+    // 3. Low RAM non-outlier
+    ink::HardwareSnapshot hw_low;
+    hw_low.has_gpu = false;
+    hw_low.physical_cores = 4;
+    hw_low.ram_avail_bytes = 4ULL << 30;
+    auto cfg_low = ink::compute_recommended_config(hw_low, 3800ULL << 20, "Llama");
+    EXPECT_TRUE(!cfg_low.use_vulkan);
+    EXPECT_EQ(cfg_low.kv_type, "q4");
+    EXPECT_TRUE(!cfg_low.prewarm_mmap);
+
+    // 4. Low RAM Qwen/outlier
+    auto cfg_qwen = ink::compute_recommended_config(hw_low, 3800ULL << 20, "Qwen4");
+    EXPECT_EQ(cfg_qwen.kv_type, "q8");
+
+    // 5. Windows
+    ink::HardwareSnapshot hw_win;
+    hw_win.is_windows = true;
+    hw_win.ram_avail_bytes = 16ULL << 30;
+    auto cfg_win = ink::compute_recommended_config(hw_win, 2ULL << 30, "Llama");
+    EXPECT_TRUE(cfg_win.turbo_max);
+
+    // Expert mode JSON parsing & bounds clamping
+    std::string expert_json = R"({
+        "model_path": "/valid/path/model.gguf",
+        "mode": "expert",
+        "cpu_threads": 9999,
+        "decode_threads": -10,
+        "cpu_pin": false,
+        "use_vulkan": true,
+        "vulkan_devices": "0,1",
+        "vk_prefill_min_t": 99999,
+        "kv_type": "q4",
+        "prewarm_mmap": true,
+        "spec_ngram": true,
+        "turbo_max": true,
+        "ssd_cache_dir": "/mnt/nvme",
+        "vram_budget_gb": 5000.0,
+        "ram_budget_gb": 9000.0,
+        "default_temp": 15.0,
+        "default_top_p": 2.5,
+        "default_top_k": 5000
+    })";
+    std::string parsed_model;
+    ink::HardwareAutoConfig parsed_cfg;
+    std::string err;
+    EXPECT_TRUE(ink::parse_launch_request_json(expert_json, parsed_model, parsed_cfg, err));
+    EXPECT_EQ(parsed_model, "/valid/path/model.gguf");
+    EXPECT_EQ(parsed_cfg.mode, "expert");
+    EXPECT_EQ(parsed_cfg.cpu_threads, 512);
+    EXPECT_EQ(parsed_cfg.decode_threads, 0);
+    EXPECT_TRUE(!parsed_cfg.cpu_pin);
+    EXPECT_TRUE(parsed_cfg.use_vulkan);
+    EXPECT_EQ(parsed_cfg.vulkan_devices, "0,1");
+    EXPECT_EQ(parsed_cfg.vk_prefill_min_t, 8192);
+    EXPECT_EQ(parsed_cfg.kv_type, "q4");
+    EXPECT_TRUE(parsed_cfg.prewarm_mmap);
+    EXPECT_TRUE(parsed_cfg.spec_ngram);
+    EXPECT_TRUE(parsed_cfg.turbo_max);
+    EXPECT_EQ(parsed_cfg.ssd_cache_dir, "/mnt/nvme");
+    EXPECT_EQ(parsed_cfg.vram_budget_gb, 1024.0);
+    EXPECT_EQ(parsed_cfg.ram_budget_gb, 4096.0);
+    EXPECT_EQ(parsed_cfg.default_temp, 5.0f);
+    EXPECT_EQ(parsed_cfg.default_top_p, 1.0f);
+    EXPECT_EQ(parsed_cfg.default_top_k, 1000);
+
+    // Safe argv building
+    auto argv = ink::build_launch_argv("./warpgrid", "/path/model.gguf", parsed_cfg, 8888, true, "/path", "secret-key");
+    EXPECT_EQ(argv[0], "./warpgrid");
+    EXPECT_EQ(argv[1], "--model");
+    EXPECT_EQ(argv[2], "/path/model.gguf");
+    EXPECT_EQ(argv[3], "--port");
+    EXPECT_EQ(argv[4], "8888");
+    EXPECT_TRUE(std::find(argv.begin(), argv.end(), "--dashboard") != argv.end());
+    EXPECT_TRUE(std::find(argv.begin(), argv.end(), "--vulkan") != argv.end());
+    EXPECT_TRUE(std::find(argv.begin(), argv.end(), "--kv-int4") != argv.end());
+    EXPECT_TRUE(std::find(argv.begin(), argv.end(), "--no-cpu-pin") != argv.end());
+}
+
+static void test_dashboard_control_http_endpoints_and_security() {
+    using ink::GenericTransformerModel;
+    std::string test_dir = "/tmp/wg_test_ctrl_" + std::to_string(getpid()) + "_" + std::to_string(ink::now_unix_ns());
+    std::error_code ec;
+    std::filesystem::create_directories(test_dir, ec);
+    const std::string model_path = test_dir + "/tiny_ctrl.gguf";
+    e7::TinySpec spec;
+    e7::build_tiny_gguf(spec, model_path);
+
+    const std::string other_path = test_dir + "/second_model.gguf";
+    e7::build_tiny_gguf(spec, other_path);
+
+    auto* model = new GenericTransformerModel;
+    model->quiet = true;
+    model->n_threads = 2;
+    model->load(model_path, 256, 64, 2);
+    auto* tok = new ink::Tokenizer;
+    ink::configure_tokenizer_from_gguf(model->gguf, model->family_info, *tok, true);
+
+    const int port = e7::free_tcp_port();
+    EXPECT_TRUE(port > 0);
+
+    auto* srv = new ink::OpenAIServer<GenericTransformerModel>(
+        *model, *tok, "tiny-ctrl", port, "", "", 0.0f, 1.0f, false, false, 0,
+        0.0f, 0.0f, 0.0f, 1, 0, true);
+
+    ink::HardwareAutoConfig cur;
+    cur.mode = "expert";
+    cur.cpu_threads = 4;
+    srv->set_control_plane(test_dir, model_path, "./warpgrid", cur);
+
+    std::vector<std::string> captured_argv;
+    srv->set_on_relaunch_request([&captured_argv](const std::vector<std::string>& a) {
+        captured_argv = a;
+    });
+
+    std::thread srv_th([srv] { srv->run(); });
+    srv_th.detach();
+
+    // 1. GET /api/models/local
+    int status = -1;
+    std::string resp_models = e7::http_get_with_status(port, "/api/models/local", "", &status);
+    EXPECT_EQ(status, 200);
+    auto j_models = json::parse(resp_models);
+    EXPECT_TRUE(j_models["models"].is_array());
+    EXPECT_EQ((int)j_models["models"].arr.size(), 2);
+
+    // 2. GET /api/config
+    std::string resp_cfg = e7::http_get_with_status(port, "/api/config", "", &status);
+    EXPECT_EQ(status, 200);
+    auto j_cfg = json::parse(resp_cfg);
+    EXPECT_EQ(j_cfg["mode"].as_str(), "expert");
+    EXPECT_TRUE(j_cfg["hardware"].is_object());
+    EXPECT_TRUE(j_cfg["recommended"].is_object());
+    EXPECT_TRUE(j_cfg["current"].is_object());
+
+    // 3. POST /api/control/launch (valid model)
+    std::string launch_body = "{\"model_path\":\"" + other_path + "\",\"mode\":\"auto\"}";
+    std::string resp_launch = e7::http_post_with_status(port, "/api/control/launch", launch_body, "", &status);
+    EXPECT_EQ(status, 202);
+    auto j_launch = json::parse(resp_launch);
+    EXPECT_EQ(j_launch["status"].as_str(), "switching");
+    EXPECT_TRUE(!captured_argv.empty());
+    EXPECT_EQ(captured_argv[1], "--model");
+    EXPECT_EQ(captured_argv[2], other_path);
+
+    // 4. POST /api/control/launch (path traversal attack)
+    std::string bad_launch = "{\"model_path\":\"../../../../etc/passwd\",\"mode\":\"auto\"}";
+    std::string resp_bad = e7::http_post_with_status(port, "/api/control/launch", bad_launch, "", &status);
+    EXPECT_TRUE(status == 400 || status == 403);
+
+    // 5. POST /api/control/launch (invalid JSON)
+    std::string resp_bad_json = e7::http_post_with_status(port, "/api/control/launch", "not-a-json", "", &status);
+    EXPECT_EQ(status, 400);
+
+    // 6. Dashboard HTML UI & Zero CDN checks
+    std::string html(ink::kDashboardHtml);
+    for (const char* elem_id : {
+        "id=\"wg-model-select\"",
+        "id=\"wg-model-refresh\"",
+        "id=\"wg-mode-auto\"",
+        "id=\"wg-mode-expert\"",
+        "id=\"wg-view-auto\"",
+        "id=\"wg-view-expert\"",
+        "id=\"wg-exp-use-vulkan\"",
+        "id=\"wg-exp-reset\"",
+        "id=\"wg-exp-apply\"",
+        "id=\"wg-control-status\"",
+        "id=\"wg-model-load-btn\""
+    }) {
+        EXPECT_TRUE(html.find(elem_id) != std::string::npos);
+    }
+    EXPECT_TRUE(html.find("cdn.") == std::string::npos);
+    EXPECT_TRUE(html.find("<link") == std::string::npos);
+    EXPECT_TRUE(html.find("<script src") == std::string::npos);
+    EXPECT_TRUE(html.find("@import") == std::string::npos);
+    EXPECT_TRUE(html.find("src=\"http") == std::string::npos);
+
+    // 7. Security: Test auth when --api-key is configured
+    const int port_auth = e7::free_tcp_port();
+    EXPECT_TRUE(port_auth > 0);
+    auto* srv_auth = new ink::OpenAIServer<GenericTransformerModel>(
+        *model, *tok, "tiny-auth", port_auth, "", "secret-pass-123", 0.0f, 1.0f, false, false, 0,
+        0.0f, 0.0f, 0.0f, 1, 0, true);
+    srv_auth->set_control_plane(test_dir, model_path, "./warpgrid", cur);
+    std::thread srv_auth_th([srv_auth] { srv_auth->run(); });
+    srv_auth_th.detach();
+
+    int auth_status = -1;
+    (void)e7::http_post_with_status(port_auth, "/api/control/launch", launch_body, "", &auth_status);
+    EXPECT_EQ(auth_status, 401);
+
+    (void)e7::http_post_with_status(port_auth, "/api/control/launch", launch_body, "Authorization: Bearer secret-pass-123", &auth_status);
+    EXPECT_EQ(auth_status, 202);
+
+    srv->stop();
+    srv_auth->stop();
+
+    std::filesystem::remove_all(test_dir, ec);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -10515,6 +10915,9 @@ int main() {
     run_test("test_ergo_config_detection_and_hybrid_schedule", test_ergo_config_detection_and_hybrid_schedule);
     run_test("test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000", test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000);
     run_test("test_ergo_chat_template_rendering", test_ergo_chat_template_rendering);
+    run_test("test_dashboard_model_scanner_and_traversal_block", test_dashboard_model_scanner_and_traversal_block);
+    run_test("test_dashboard_auto_vs_expert_config_and_argv", test_dashboard_auto_vs_expert_config_and_argv);
+    run_test("test_dashboard_control_http_endpoints_and_security", test_dashboard_control_http_endpoints_and_security);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

@@ -14,6 +14,7 @@
 #include "model_family.hpp"
 #include "prefill_scout.hpp"
 #include "server.hpp"
+#include "dashboard_control.hpp"
 #include "tokenizer.hpp"
 #include <chrono>
 #include <cstdio>
@@ -80,7 +81,32 @@ struct GenericRunOptions {
     std::string draft_model_path;     // --draft-model <small.gguf>
     bool spec_ngram = false;          // --spec-ngram
     int draft_k = 0;                  // --draft-k <N>
+    std::string models_dir;
+    std::string exe_path;
+    ink::HardwareAutoConfig current_cfg;
 };
+
+static void execute_relaunch(const std::vector<std::string>& argv) {
+    if (argv.empty()) return;
+#if !defined(_WIN32)
+    std::vector<char*> c_argv;
+    for (const auto& a : argv) {
+        c_argv.push_back(const_cast<char*>(a.c_str()));
+    }
+    c_argv.push_back(nullptr);
+    ::execv(c_argv[0], c_argv.data());
+    perror("[warpgrid] execv failed");
+    std::exit(1);
+#else
+    std::vector<const char*> c_argv;
+    for (const auto& a : argv) {
+        c_argv.push_back(a.c_str());
+    }
+    c_argv.push_back(nullptr);
+    _spawnv(_P_NOWAIT, c_argv[0], c_argv.data());
+    std::exit(0);
+#endif
+}
 
 // GGUF / non-Inkling, non-Qwen4 checkpoints: portable multi-threaded CPU engine (GenericTransformerModel).
 int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
@@ -238,7 +264,19 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         o.default_dry_allowed_length, o.default_dry_penalty_last_n, o.dashboard,
         o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold,
         o.default_top_k);
+    server.set_control_plane(o.models_dir, o.model_path, o.exe_path, o.current_cfg);
+    std::vector<std::string> pending_relaunch;
+    server.set_on_relaunch_request([&server, &pending_relaunch](const std::vector<std::string>& r_argv) {
+        pending_relaunch = r_argv;
+        std::thread([&server]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            server.stop();
+        }).detach();
+    });
     server.run();
+    if (!pending_relaunch.empty()) {
+        execute_relaunch(pending_relaunch);
+    }
     return 0;
 }
 
@@ -721,6 +759,11 @@ int main(int argc, char** argv) {
     std::string tp_master = "127.0.0.1:29500";
     std::string prefill_mode = "exact";
     std::string bench_prompt = "What is 17 * 19? Reply with just the number.";
+    std::string models_dir;
+    int decode_threads = 0;
+    bool prewarm_mmap = false;
+    bool turbo_max = false;
+    int vk_prefill_min_t = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -804,6 +847,12 @@ int main(int argc, char** argv) {
         else if (a == "--ssd-cache" && i + 1 < argc) ssd_cache_dir = argv[++i];
         else if (a == "--ssd-cache-gb" && i + 1 < argc) ssd_cache_gb = std::stod(argv[++i]);
         else if (a == "--prefill-mode" && i + 1 < argc) prefill_mode = argv[++i];
+        else if (a == "--models-dir" && i + 1 < argc) models_dir = argv[++i];
+        else if (a == "--decode-threads" && i + 1 < argc) decode_threads = std::stoi(argv[++i]);
+        else if (a == "--prewarm-mmap") prewarm_mmap = true;
+        else if (a == "--no-prewarm-mmap") prewarm_mmap = false;
+        else if (a == "--turbo-max") turbo_max = true;
+        else if (a == "--vk-prefill-min-t" && i + 1 < argc) vk_prefill_min_t = std::stoi(argv[++i]);
         else if (a == "--help" || a == "-h") {
             fprintf(stderr,
                     "Usage: %s --model <snapshot_dir> [options]\n"
@@ -889,6 +938,15 @@ int main(int argc, char** argv) {
     const int prefill_exact_tail = pm.prefill_exact_tail;
     (void)prefill_topk;
     (void)prefill_exact_tail;
+    (void)default_temp_explicit;
+    (void)default_top_p_explicit;
+    (void)default_top_k_explicit;
+    if (models_dir.empty() && !model_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::path mp(model_dir);
+        models_dir = mp.parent_path().string();
+        if (models_dir.empty()) models_dir = ".";
+    }
     const ink::PrefillScoutConfig scout_cfg = pm.scout;
     ink::PrefillScout prefill_scout(scout_cfg);
 
@@ -1187,6 +1245,26 @@ int main(int argc, char** argv) {
                 o.draft_model_path = draft_model_path;
                 o.spec_ngram = spec_ngram;
                 o.draft_k = draft_k;
+                o.models_dir = models_dir;
+                o.exe_path = argv[0];
+                o.current_cfg.mode = "expert";
+                o.current_cfg.cpu_threads = cpu_threads;
+                o.current_cfg.decode_threads = decode_threads;
+                o.current_cfg.cpu_pin = cpu_pin;
+                o.current_cfg.use_vulkan = use_vulkan;
+                o.current_cfg.vulkan_device = vulkan_device;
+                o.current_cfg.vulkan_devices = vulkan_devices;
+                o.current_cfg.vk_prefill_min_t = vk_prefill_min_t;
+                o.current_cfg.kv_type = kv_int4 ? "q4" : (kv_q8 ? "q8" : "f16");
+                o.current_cfg.prewarm_mmap = prewarm_mmap;
+                o.current_cfg.spec_ngram = spec_ngram;
+                o.current_cfg.turbo_max = turbo_max;
+                o.current_cfg.ssd_cache_dir = ssd_cache_dir;
+                o.current_cfg.vram_budget_gb = vram_budget_gb;
+                o.current_cfg.ram_budget_gb = ram_budget_gb;
+                o.current_cfg.default_temp = default_temp;
+                o.current_cfg.default_top_p = default_top_p;
+                o.current_cfg.default_top_k = default_top_k;
                 return run_generic_model(std::move(o), fam);
             }
 #if defined(WARPGRID_NO_CUDA)
@@ -1196,6 +1274,7 @@ int main(int argc, char** argv) {
             (void)vram_budget_gb; (void)ram_budget_gb; (void)cpu_moe_max_m; (void)ssd_cache_dir; (void)ssd_cache_gb;
             (void)kv_budget_gb; (void)draft_vocab_file; (void)dflash2_dir; (void)dump_imatrix_path; (void)calib_file;
             (void)moe_group_thresh; (void)tp_rank; (void)tp_master; (void)draft_k; (void)tp_force;
+            (void)models_dir; (void)decode_threads; (void)prewarm_mmap; (void)turbo_max; (void)vk_prefill_min_t;
             throw std::runtime_error(
                 "'" + model_dir + "' is not a GGUF / generic-engine checkpoint (detected family: " +
                 ink::model_family_name(fam.family) + (fam.note.empty() ? "" : ", " + fam.note) +
