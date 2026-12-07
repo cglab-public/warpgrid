@@ -300,6 +300,23 @@ class ValidationTest(unittest.TestCase):
             with self.subTest(new=new):
                 self.assertSpecError(_minimal_toml().replace(old, new, 1), "prose_short")
 
+    def test_box_modes_must_be_a_subset_of_the_build_modes(self):
+        ok = _minimal_toml().replace('builds = ["m-nvfp4"]\n\n[[box]]', 'builds = ["m-nvfp4"]\nmodes = { "m-nvfp4" = ["lossless"] }\n\n[[box]]')
+        with _TempSuite(ok) as ts:
+            suite = load_suite(ts.path)
+        self.assertEqual(suite.box_modes("box-a", "m-nvfp4"), ("lossless",))
+        self.assertEqual(suite.box_modes("box-b", "m-nvfp4"), ("lossless",))
+        for modes in ('["turbo"]', "[]", '"lossless"'):
+            with self.subTest(modes=modes):
+                bad = _minimal_toml().replace(
+                    'builds = ["m-nvfp4"]\n\n[[box]]', f'builds = ["m-nvfp4"]\nmodes = {{ "m-nvfp4" = {modes} }}\n\n[[box]]'
+                )
+                self.assertSpecError(bad, "modes")
+
+    def test_box_modes_for_an_unlisted_build_are_rejected(self):
+        bad = _minimal_toml().replace('builds = ["m-nvfp4"]\n\n[[box]]', 'builds = ["m-nvfp4"]\nmodes = { "ghost" = ["lossless"] }\n\n[[box]]')
+        self.assertSpecError(bad, "ghost")
+
     def test_missing_section_is_rejected(self):
         self.assertSpecError(_minimal_toml(compilers=""), "compiler")
 

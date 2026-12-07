@@ -184,6 +184,7 @@ bandwidth_gbs = 99.22
 status = "measured"
 builds = ["qwen4-35b-a3b-q3", "qwen4-35b-a3b-q2", "inkling-2-mini-q3"]
 recipes = { "qwen4-35b-a3b-q3" = "recipes/qwen4/macmini-16gb-q3.sh", "qwen4-35b-a3b-q2" = "recipes/qwen4/macmini-16gb-q2.sh", "inkling-2-mini-q3" = "recipes/inkling/macmini-16gb-q3.sh" }
+modes = { "qwen4-35b-a3b-q3" = ["lossless", "fast-fp8"], "qwen4-35b-a3b-q2" = ["lossless"], "inkling-2-mini-q3" = ["kv-int4"] }
 
 [[box]]
 id = "rtx-4050-laptop-6gb"
@@ -195,6 +196,7 @@ memory_gib = 6
 usable_gib = 6
 status = "measured"
 builds = ["inkling-2-mini-q3-hybrid"]
+modes = { "inkling-2-mini-q3-hybrid" = ["kv-int4"] }
 
 [[box]]
 id = "m5max-64gb"
@@ -207,6 +209,7 @@ usable_gib = 48
 status = "untested"
 builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
 recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/m5max-128gb.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/m5max-128gb.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2", "kv-int4"] }
 
 [[box]]
 id = "m5max-128gb"
@@ -220,6 +223,7 @@ bandwidth_gbs = 477.17
 status = "measured"
 builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
 recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/m5max-128gb.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/m5max-128gb.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2", "kv-int4"] }
 
 [[box]]
 id = "mac-studio-m4max-128gb"
@@ -232,6 +236,7 @@ usable_gib = 100
 status = "untested"
 builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
 recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/m5max-128gb.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/m5max-128gb.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2", "kv-int4"] }
 
 [[box]]
 id = "mac-studio-m3ultra-512gb"
@@ -244,6 +249,7 @@ usable_gib = 384
 status = "untested"
 builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
 recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/m5max-128gb.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/m5max-128gb.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2", "kv-int4"] }
 
 [[box]]
 id = "dgx-spark-128gb"
@@ -257,6 +263,7 @@ bandwidth_gbs = 222.30
 status = "measured"
 builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
 recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/dgx-spark.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/dgx-spark.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2"] }
 
 [[box]]
 id = "ai-max-395-128gb"
@@ -268,6 +275,7 @@ memory_gib = 128
 usable_gib = 96
 status = "untested"
 builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2"] }
 
 [[box]]
 id = "dgx-spark-tp2"
@@ -281,6 +289,7 @@ usable_gib = 210
 status = "measured"
 builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
 recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/dgx-spark-tp2.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/dgx-spark-tp2.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2"] }
 
 [[box]]
 id = "mac-studio-tb5-pair"
@@ -293,6 +302,7 @@ nodes = 2
 usable_gib = 768
 status = "planned"
 builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2"] }
 
 [[box]]
 id = "ai-max-395-pair"
@@ -305,6 +315,7 @@ nodes = 2
 usable_gib = 192
 status = "planned"
 builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2"] }
 
 [[box]]
 id = "rtx-pro-6000-96gb"
@@ -318,6 +329,7 @@ bandwidth_gbs = 1451.99
 status = "measured"
 builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
 recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/rtx-pro-6000.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/rtx-pro-6000.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2"] }
 
 [[box]]
 id = "mi350x-288gb"
@@ -330,3 +342,4 @@ usable_gib = 280
 status = "measured"
 builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
 recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/mi350x-rocm.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/mi350x-rocm.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2"] }

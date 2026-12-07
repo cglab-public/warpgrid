@@ -57,6 +57,7 @@ class Box:
     builds: tuple[str, ...]
     bandwidth_gbs: float | None = None
     recipes: dict[str, str] = field(default_factory=dict)
+    modes: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -117,6 +118,10 @@ class Suite:
     corpus: dict[str, CorpusItem]
     workloads: dict[str, Workload]
     compilers: dict[str, Compiler]
+
+    def box_modes(self, box_id: str, build_id: str) -> tuple[str, ...]:
+        """Modes ``box_id`` runs for ``build_id``: its declared subset, else every build mode."""
+        return self.boxes[box_id].modes.get(build_id, self.builds[build_id].modes)
 
     def boxes_by_tier(self) -> dict[str, list[Box]]:
         """Group boxes by tier, in tier order and then file order."""
@@ -269,6 +274,15 @@ def load_suite(path: str | Path) -> Suite:
             if bid not in builds:
                 raise SpecError(f"{where}: unknown build {bid!r}")
         recipes = dict(entry.get("recipes", {}))
+        box_modes = {}
+        for bid, names in dict(entry.get("modes", {})).items():
+            if bid not in box_builds:
+                raise SpecError(f"{where}: modes for unlisted build {bid!r}")
+            names = tuple(names) if isinstance(names, list) else ()
+            unknown = [m for m in names if m not in builds[bid].modes]
+            if not names or unknown:
+                raise SpecError(f"{where}: modes for {bid} must be a non-empty subset of the build's modes")
+            box_modes[bid] = names
         for bid in recipes:
             if bid not in box_builds:
                 raise SpecError(f"{where}: recipe for unlisted build {bid!r}")
@@ -286,6 +300,7 @@ def load_suite(path: str | Path) -> Suite:
             backend=_str(entry, "backend", where), memory_gib=memory, usable_gib=usable, nodes=nodes,
             status=status, builds=box_builds,
             bandwidth_gbs=float(bandwidth) if bandwidth is not None else None, recipes=recipes,
+            modes=box_modes,
         )
 
     suite = Suite(
