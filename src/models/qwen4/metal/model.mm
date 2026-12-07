@@ -290,6 +290,8 @@ struct Qwen4Model::Impl {
     id<MTLComputePipelineState> pso_embed = nil;
     id<MTLComputePipelineState> pso_embed_nvfp4 = nil;
     id<MTLComputePipelineState> pso_linear_nvfp4 = nil;
+    id<MTLComputePipelineState> pso_linear_nvfp4_gemv4 = nil;
+    id<MTLComputePipelineState> pso_linear_nvfp4_mpp64 = nil;
     id<MTLComputePipelineState> pso_quant_nvfp4 = nil;
     id<MTLComputePipelineState> pso_gather_rows_bf16 = nil;
     id<MTLComputePipelineState> pso_bf16_add_inplace = nil;
@@ -751,6 +753,8 @@ struct Qwen4Model::Impl {
         pso_embed = make_pso("qwen4_embed_kernel");
         pso_embed_nvfp4 = make_pso("qwen4_embed_nvfp4_kernel");
         pso_linear_nvfp4 = make_pso("qwen4_linear_nvfp4_kernel");
+        pso_linear_nvfp4_gemv4 = make_pso("qwen4_linear_nvfp4_gemv4_kernel");
+        pso_linear_nvfp4_mpp64 = make_pso("qwen4_linear_nvfp4_mpp64_kernel", true);
         pso_quant_nvfp4 = make_pso("qwen4_quant_bf16_to_nvfp4_kernel");
         pso_gather_rows_bf16 = make_pso("qwen4_gather_rows_bf16_kernel");
         pso_bf16_add_inplace = make_pso("qwen4_bf16_add_inplace_kernel");
@@ -1023,6 +1027,18 @@ struct Qwen4Model::Impl {
     {
         if (W.is_nvfp4) {
             Q4LinearNvfp4Params p{M, N, K, out_fp32 ? 1u : 0u, W.w_gs};
+            if (M >= 4u && pso_linear_nvfp4_mpp64 != nil) {
+                [enc setComputePipelineState:pso_linear_nvfp4_mpp64];
+                [enc setBuffer:X offset:x_off atIndex:0];
+                [enc setBuffer:W.w offset:W.w_off atIndex:1];
+                [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
+                [enc setBuffer:(Y_bf ? Y_bf : b_dummy) offset:y_bf_off atIndex:3];
+                [enc setBuffer:(Y_f32 ? Y_f32 : b_dummy) offset:y_f32_off atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 31u) / 32u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
             [enc setComputePipelineState:pso_linear_nvfp4];
             [enc setBuffer:X offset:x_off atIndex:0];
             [enc setBuffer:W.w offset:W.w_off atIndex:1];
@@ -4234,17 +4250,23 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 MetalQ4Linear stacked;
                 if (parts.size() == 0) return stacked;
                 const MetalQ4Linear* first = *parts.begin();
-                if (first->is_nvfp4) return stacked; // only stack BF16 or FP8
+                bool is_nvfp4 = first->is_nvfp4;
                 bool is_fp8 = first->is_fp8;
+                float gs = first->w_gs;
+                bool has_sc = is_fp8 || is_nvfp4;
                 size_t total_w = 0, total_sc = 0;
                 for (auto* p : parts) {
-                    if (p->is_nvfp4 || p->is_fp8 != is_fp8 || p->w == nil) return stacked;
+                    if (p->is_nvfp4 != is_nvfp4 || p->is_fp8 != is_fp8 || p->w == nil) return stacked;
+                    if (is_nvfp4 && p->w_gs != gs) return stacked;
+                    if (has_sc && p->w_sc == nil) return stacked;
                     total_w += p->w.length;
-                    if (is_fp8) total_sc += p->w_sc.length;
+                    if (has_sc) total_sc += p->w_sc.length;
                 }
+                stacked.is_nvfp4 = is_nvfp4;
                 stacked.is_fp8 = is_fp8;
+                stacked.w_gs = gs;
                 stacked.w = impl_->alloc_buf(total_w);
-                if (is_fp8) stacked.w_sc = impl_->alloc_buf(total_sc);
+                if (has_sc) stacked.w_sc = impl_->alloc_buf(total_sc);
                 size_t w_off = 0, sc_off = 0;
                 for (auto* p : parts) {
                     memcpy((uint8_t*)stacked.w.contents + w_off, p->w.contents, p->w.length);
@@ -4252,7 +4274,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     p->w = stacked.w;
                     p->w_off = w_off;
                     w_off += w_len;
-                    if (is_fp8) {
+                    if (has_sc) {
                         memcpy((uint8_t*)stacked.w_sc.contents + sc_off, p->w_sc.contents, p->w_sc.length);
                         size_t sc_len = p->w_sc.length;
                         p->w_sc = stacked.w_sc;

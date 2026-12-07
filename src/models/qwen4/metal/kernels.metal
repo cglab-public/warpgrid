@@ -247,6 +247,194 @@ kernel void qwen4_linear_nvfp4_kernel(
     }
 }
 
+inline float q4_lin_nvfp4_dot16(uint2 bw, float4 xv0, float4 xv1, float4 xv2, float4 xv3) {
+    uint w0 = bw.x;
+    uint w1 = bw.y;
+    float4 f0 = float4(kQ4E2M1Lut[w0 & 0xFu],         kQ4E2M1Lut[(w0 >> 4u) & 0xFu],
+                       kQ4E2M1Lut[(w0 >> 8u) & 0xFu],  kQ4E2M1Lut[(w0 >> 12u) & 0xFu]);
+    float4 f1 = float4(kQ4E2M1Lut[(w0 >> 16u) & 0xFu], kQ4E2M1Lut[(w0 >> 20u) & 0xFu],
+                       kQ4E2M1Lut[(w0 >> 24u) & 0xFu], kQ4E2M1Lut[(w0 >> 28u) & 0xFu]);
+    float4 f2 = float4(kQ4E2M1Lut[w1 & 0xFu],         kQ4E2M1Lut[(w1 >> 4u) & 0xFu],
+                       kQ4E2M1Lut[(w1 >> 8u) & 0xFu],  kQ4E2M1Lut[(w1 >> 12u) & 0xFu]);
+    float4 f3 = float4(kQ4E2M1Lut[(w1 >> 16u) & 0xFu], kQ4E2M1Lut[(w1 >> 20u) & 0xFu],
+                       kQ4E2M1Lut[(w1 >> 24u) & 0xFu], kQ4E2M1Lut[(w1 >> 28u) & 0xFu]);
+    return dot(f0, xv0) + dot(f1, xv1) + dot(f2, xv2) + dot(f3, xv3);
+}
+
+kernel void qwen4_linear_nvfp4_gemv4_kernel(
+    device const bfloat* X          [[buffer(0)]],
+    device const uchar* W           [[buffer(1)]],
+    device const uchar* W_sc        [[buffer(2)]],
+    device bfloat* Y_bf             [[buffer(3)]],
+    device float* Y_f32             [[buffer(4)]],
+    constant Q4LinearNvfp4Params& p [[buffer(5)]],
+    uint2 tgid                      [[threadgroup_position_in_grid]],
+    uint sg_id                      [[simdgroup_index_in_threadgroup]],
+    uint lane                       [[thread_index_in_simdgroup]])
+{
+    uint n0 = tgid.x * 16u + sg_id * 4u;
+    uint m = tgid.y;
+    if (n0 >= p.N || m >= p.M) return;
+
+    long w_stride = long(p.K >> 1u);
+    long sc_stride = long(p.K >> 4u);
+    device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(X + long(m) * long(p.K));
+
+    bool ok1 = (n0 + 1u) < p.N;
+    bool ok2 = (n0 + 2u) < p.N;
+    bool ok3 = (n0 + 3u) < p.N;
+
+    device const uint2* w2_0 = reinterpret_cast<device const uint2*>(W + long(n0) * w_stride);
+    device const uint2* w2_1 = ok1 ? reinterpret_cast<device const uint2*>(W + long(n0 + 1u) * w_stride) : w2_0;
+    device const uint2* w2_2 = ok2 ? reinterpret_cast<device const uint2*>(W + long(n0 + 2u) * w_stride) : w2_0;
+    device const uint2* w2_3 = ok3 ? reinterpret_cast<device const uint2*>(W + long(n0 + 3u) * w_stride) : w2_0;
+
+    device const uchar* sc_0 = W_sc + long(n0) * sc_stride;
+    device const uchar* sc_1 = ok1 ? (W_sc + long(n0 + 1u) * sc_stride) : sc_0;
+    device const uchar* sc_2 = ok2 ? (W_sc + long(n0 + 2u) * sc_stride) : sc_0;
+    device const uchar* sc_3 = ok3 ? (W_sc + long(n0 + 3u) * sc_stride) : sc_0;
+
+    uint num_groups = p.K >> 4u;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+
+    for (uint g = lane; g < num_groups; g += 32u) {
+        float4 xv0 = float4(x4[g * 4u + 0u]);
+        float4 xv1 = float4(x4[g * 4u + 1u]);
+        float4 xv2 = float4(x4[g * 4u + 2u]);
+        float4 xv3 = float4(x4[g * 4u + 3u]);
+
+        acc0 = fma(q4_lin_nvfp4_dot16(w2_0[g], xv0, xv1, xv2, xv3), q4_fp8_e4m3_to_f32(sc_0[g]), acc0);
+        if (ok1) acc1 = fma(q4_lin_nvfp4_dot16(w2_1[g], xv0, xv1, xv2, xv3), q4_fp8_e4m3_to_f32(sc_1[g]), acc1);
+        if (ok2) acc2 = fma(q4_lin_nvfp4_dot16(w2_2[g], xv0, xv1, xv2, xv3), q4_fp8_e4m3_to_f32(sc_2[g]), acc2);
+        if (ok3) acc3 = fma(q4_lin_nvfp4_dot16(w2_3[g], xv0, xv1, xv2, xv3), q4_fp8_e4m3_to_f32(sc_3[g]), acc3);
+    }
+
+    acc0 = simd_sum(acc0) * p.gscale;
+    acc1 = simd_sum(acc1) * p.gscale;
+    acc2 = simd_sum(acc2) * p.gscale;
+    acc3 = simd_sum(acc3) * p.gscale;
+
+    if (lane == 0u) {
+        long base = long(m) * long(p.N) + long(n0);
+        if (p.out_fp32 != 0u) {
+            Y_f32[base] = acc0;
+            if (ok1) Y_f32[base + 1] = acc1;
+            if (ok2) Y_f32[base + 2] = acc2;
+            if (ok3) Y_f32[base + 3] = acc3;
+        } else {
+            Y_bf[base] = bfloat(acc0);
+            if (ok1) Y_bf[base + 1] = bfloat(acc1);
+            if (ok2) Y_bf[base + 2] = bfloat(acc2);
+            if (ok3) Y_bf[base + 3] = bfloat(acc3);
+        }
+    }
+}
+
+#if __METAL_VERSION__ >= 400
+kernel void qwen4_linear_nvfp4_mpp64_kernel(
+    device const bfloat* X          [[buffer(0)]],
+    device const uchar* W           [[buffer(1)]],
+    device const uchar* W_sc        [[buffer(2)]],
+    device bfloat* Y_bf             [[buffer(3)]],
+    device float* Y_f32             [[buffer(4)]],
+    constant Q4LinearNvfp4Params& p [[buffer(5)]],
+    uint2 tgid                      [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]])
+{
+    uint n0 = tgid.x * 64u;
+    uint m0 = tgid.y * 32u;
+    if (n0 >= p.N || m0 >= p.M) return;
+
+    threadgroup half sA[32 * 64];
+    threadgroup half sB[64 * 64];
+
+    auto tA = tensor<threadgroup half, extents<int32_t, 64, 32>, tensor_inline>(sA, extents<int32_t, 64, 32>());
+    auto tB = tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline>(sB, extents<int32_t, 64, 64>());
+
+    constexpr auto desc = matmul2d_descriptor(32, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto cOut = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    for (uint i = 0u; i < cOut.get_capacity(); ++i) if (cOut.is_valid_element(i)) cOut[i] = 0.0f;
+
+    uint a_r = tid >> 2u;
+    uint a_c = (tid & 3u) * 16u;
+    uint b_r0 = tid >> 2u;
+    uint b_c = (tid & 3u) * 16u;
+
+    long w_stride = long(p.K >> 1u);
+    long sc_stride = long(p.K >> 4u);
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
+        uint gm = m0 + a_r;
+        uint gk = k0 + a_c;
+        threadgroup half4* dst_a = reinterpret_cast<threadgroup half4*>(sA + a_r * 64u + a_c);
+        if (gm < p.M && gk < p.K) {
+            device const bfloat4* xp = reinterpret_cast<device const bfloat4*>(X + long(gm) * long(p.K) + long(gk));
+            dst_a[0] = half4(xp[0]);
+            dst_a[1] = half4(xp[1]);
+            dst_a[2] = half4(xp[2]);
+            dst_a[3] = half4(xp[3]);
+        } else {
+            dst_a[0] = half4(0.0h);
+            dst_a[1] = half4(0.0h);
+            dst_a[2] = half4(0.0h);
+            dst_a[3] = half4(0.0h);
+        }
+
+        uint b_gk = k0 + b_c;
+        for (uint p2 = 0u; p2 < 2u; ++p2) {
+            uint br = b_r0 + p2 * 32u;
+            uint gn = n0 + br;
+            threadgroup half4* dst_b = reinterpret_cast<threadgroup half4*>(sB + br * 64u + b_c);
+            if (gn < p.N && b_gk < p.K) {
+                uint g = b_gk >> 4u;
+                half sc = half(q4_fp8_e4m3_to_f32(W_sc[long(gn) * sc_stride + long(g)]) * p.gscale);
+                uint2 bw = reinterpret_cast<device const uint2*>(W + long(gn) * w_stride)[g];
+                uint w0 = bw.x;
+                uint w1 = bw.y;
+                dst_b[0] = half4(half(kQ4E2M1Lut[w0 & 0xFu]),         half(kQ4E2M1Lut[(w0 >> 4u) & 0xFu]),
+                                 half(kQ4E2M1Lut[(w0 >> 8u) & 0xFu]),  half(kQ4E2M1Lut[(w0 >> 12u) & 0xFu])) * sc;
+                dst_b[1] = half4(half(kQ4E2M1Lut[(w0 >> 16u) & 0xFu]), half(kQ4E2M1Lut[(w0 >> 20u) & 0xFu]),
+                                 half(kQ4E2M1Lut[(w0 >> 24u) & 0xFu]), half(kQ4E2M1Lut[(w0 >> 28u) & 0xFu])) * sc;
+                dst_b[2] = half4(half(kQ4E2M1Lut[w1 & 0xFu]),         half(kQ4E2M1Lut[(w1 >> 4u) & 0xFu]),
+                                 half(kQ4E2M1Lut[(w1 >> 8u) & 0xFu]),  half(kQ4E2M1Lut[(w1 >> 12u) & 0xFu])) * sc;
+                dst_b[3] = half4(half(kQ4E2M1Lut[(w1 >> 16u) & 0xFu]), half(kQ4E2M1Lut[(w1 >> 20u) & 0xFu]),
+                                 half(kQ4E2M1Lut[(w1 >> 24u) & 0xFu]), half(kQ4E2M1Lut[(w1 >> 28u) & 0xFu])) * sc;
+            } else {
+                dst_b[0] = half4(0.0h);
+                dst_b[1] = half4(0.0h);
+                dst_b[2] = half4(0.0h);
+                dst_b[3] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        op.run(tA, tB, cOut);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0u; i < cOut.get_capacity(); ++i) {
+        if (cOut.is_valid_element(i)) {
+            auto idx = cOut.get_multidimensional_index(i);
+            uint gn = n0 + uint(idx[0]);
+            uint gm = m0 + uint(idx[1]);
+            if (gm < p.M && gn < p.N) {
+                float val = cOut[i];
+                long off = long(gm) * long(p.N) + long(gn);
+                if (p.out_fp32 != 0u) {
+                    Y_f32[off] = val;
+                } else {
+                    Y_bf[off] = bfloat(val);
+                }
+            }
+        }
+    }
+}
+#endif
+
 struct Q4QuantNvfp4Params {
     uint N;
     uint K;

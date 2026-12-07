@@ -9184,6 +9184,122 @@ static void test_qwen4_quant_bf16_to_nvfp4_and_gather_parity() {
     }
 }
 
+static void test_qwen4_nvfp4_gemv4_and_mpp_gemm_parity() {
+    const uint32_t M = 37, N = 131, K = 144;
+    const float gscale = 1.0f / 64.0f;
+    std::mt19937 rng(31415);
+    std::normal_distribution<float> dist(0.0f, 0.25f);
+    std::vector<uint16_t> h_x(M * K), h_w(N * K);
+    for (auto& v : h_x) v = f32_to_bf16(dist(rng));
+    for (auto& v : h_w) v = f32_to_bf16(dist(rng));
+
+    auto bx = g_ctx.buf(h_x.size() * 2, h_x.data());
+    auto bw_bf = g_ctx.buf(h_w.size() * 2, h_w.data());
+    auto bw_q = g_ctx.buf((size_t)N * (K / 2));
+    auto bw_sc = g_ctx.buf((size_t)N * (K / 16));
+    auto by_ref_m1 = g_ctx.buf((size_t)N * sizeof(float));
+    auto by_g4_m1 = g_ctx.buf((size_t)N * sizeof(float));
+    auto by_g4_bf = g_ctx.buf((size_t)N * sizeof(uint16_t));
+    auto by_ref_gemm = g_ctx.buf((size_t)M * N * sizeof(float));
+    auto by_mpp_gemm = g_ctx.buf((size_t)M * N * sizeof(float));
+    auto by_mpp_bf = g_ctx.buf((size_t)M * N * sizeof(uint16_t));
+    auto bdummy = g_ctx.buf(64);
+
+    struct { uint32_t N, K; float gscale; } qp{N, K, gscale};
+    struct { uint32_t M, N, K, out_fp32; float gscale; } lp1{1u, N, K, 1u, gscale};
+    struct { uint32_t M, N, K, out_fp32; float gscale; } lp1_bf{1u, N, K, 0u, gscale};
+    struct { uint32_t M, N, K, out_fp32; float gscale; } lpm{M, N, K, 1u, gscale};
+    struct { uint32_t M, N, K, out_fp32; float gscale; } lpm_bf{M, N, K, 0u, gscale};
+
+    id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:g_ctx.pso("qwen4_quant_bf16_to_nvfp4_kernel")];
+    [e setBuffer:bw_bf offset:0 atIndex:0];
+    [e setBuffer:bw_q offset:0 atIndex:1];
+    [e setBuffer:bw_sc offset:0 atIndex:2];
+    [e setBytes:&qp length:sizeof(qp) atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(((K / 16u) + 255u) / 256u, N, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    [e setComputePipelineState:g_ctx.pso("qwen4_linear_nvfp4_kernel")];
+    [e setBuffer:bx offset:0 atIndex:0];
+    [e setBuffer:bw_q offset:0 atIndex:1];
+    [e setBuffer:bw_sc offset:0 atIndex:2];
+    [e setBuffer:bdummy offset:0 atIndex:3];
+    [e setBuffer:by_ref_m1 offset:0 atIndex:4];
+    [e setBytes:&lp1 length:sizeof(lp1) atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, 1u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    [e setComputePipelineState:g_ctx.pso("qwen4_linear_nvfp4_gemv4_kernel")];
+    [e setBuffer:bx offset:0 atIndex:0];
+    [e setBuffer:bw_q offset:0 atIndex:1];
+    [e setBuffer:bw_sc offset:0 atIndex:2];
+    [e setBuffer:bdummy offset:0 atIndex:3];
+    [e setBuffer:by_g4_m1 offset:0 atIndex:4];
+    [e setBytes:&lp1 length:sizeof(lp1) atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake((N + 15u) / 16u, 1u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    [e setComputePipelineState:g_ctx.pso("qwen4_linear_nvfp4_gemv4_kernel")];
+    [e setBuffer:bx offset:0 atIndex:0];
+    [e setBuffer:bw_q offset:0 atIndex:1];
+    [e setBuffer:bw_sc offset:0 atIndex:2];
+    [e setBuffer:by_g4_bf offset:0 atIndex:3];
+    [e setBuffer:bdummy offset:0 atIndex:4];
+    [e setBytes:&lp1_bf length:sizeof(lp1_bf) atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake((N + 15u) / 16u, 1u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    id<MTLFunction> fn_mpp = [g_ctx.lib newFunctionWithName:@"qwen4_linear_nvfp4_mpp64_kernel"];
+    const bool has_mpp = (fn_mpp != nil);
+
+    if (has_mpp) {
+        [e setComputePipelineState:g_ctx.pso("qwen4_linear_nvfp4_kernel")];
+        [e setBuffer:bx offset:0 atIndex:0];
+        [e setBuffer:bw_q offset:0 atIndex:1];
+        [e setBuffer:bw_sc offset:0 atIndex:2];
+        [e setBuffer:bdummy offset:0 atIndex:3];
+        [e setBuffer:by_ref_gemm offset:0 atIndex:4];
+        [e setBytes:&lpm length:sizeof(lpm) atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [e setComputePipelineState:g_ctx.pso("qwen4_linear_nvfp4_mpp64_kernel")];
+        [e setBuffer:bx offset:0 atIndex:0];
+        [e setBuffer:bw_q offset:0 atIndex:1];
+        [e setBuffer:bw_sc offset:0 atIndex:2];
+        [e setBuffer:bdummy offset:0 atIndex:3];
+        [e setBuffer:by_mpp_gemm offset:0 atIndex:4];
+        [e setBytes:&lpm length:sizeof(lpm) atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [e setComputePipelineState:g_ctx.pso("qwen4_linear_nvfp4_mpp64_kernel")];
+        [e setBuffer:bx offset:0 atIndex:0];
+        [e setBuffer:bw_q offset:0 atIndex:1];
+        [e setBuffer:bw_sc offset:0 atIndex:2];
+        [e setBuffer:by_mpp_bf offset:0 atIndex:3];
+        [e setBuffer:bdummy offset:0 atIndex:4];
+        [e setBytes:&lpm_bf length:sizeof(lpm_bf) atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    [e endEncoding];
+    EXPECT_TRUE(g_ctx.run_cb(cb));
+
+    const float* ref1 = (const float*)by_ref_m1.contents;
+    const float* g4 = (const float*)by_g4_m1.contents;
+    const uint16_t* g4_bf = (const uint16_t*)by_g4_bf.contents;
+    for (uint32_t n = 0; n < N; ++n) {
+        EXPECT_TRUE(std::fabs(g4[n] - ref1[n]) <= 1e-4f * std::max(1.0f, std::fabs(ref1[n])));
+        EXPECT_TRUE(std::fabs(bf16_to_f32(g4_bf[n]) - ref1[n]) <= 2e-2f * std::max(1.0f, std::fabs(ref1[n])));
+    }
+
+    if (has_mpp) {
+        const float* refm = (const float*)by_ref_gemm.contents;
+        const float* mpp = (const float*)by_mpp_gemm.contents;
+        const uint16_t* mpp_bf = (const uint16_t*)by_mpp_bf.contents;
+        for (uint32_t i = 0; i < M * N; ++i) {
+            EXPECT_TRUE(std::fabs(mpp[i] - refm[i]) <= 2e-2f * std::max(1.0f, std::fabs(refm[i])));
+            EXPECT_TRUE(std::fabs(bf16_to_f32(mpp_bf[i]) - refm[i]) <= 3e-2f * std::max(1.0f, std::fabs(refm[i])));
+        }
+    }
+}
+
 int main() {
     @autoreleasepool {
         if (!g_ctx.init()) {
@@ -9231,6 +9347,7 @@ int main() {
         run_test("test_qwen4_batched_decode_argmax_64", test_qwen4_batched_decode_argmax_64);
         run_test("test_inkling_sconv_static_batched_t1_parity", test_inkling_sconv_static_batched_t1_parity);
         run_test("test_qwen4_quant_bf16_to_nvfp4_and_gather_parity", test_qwen4_quant_bf16_to_nvfp4_and_gather_parity);
+        run_test("test_qwen4_nvfp4_gemv4_and_mpp_gemm_parity", test_qwen4_nvfp4_gemv4_and_mpp_gemm_parity);
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
