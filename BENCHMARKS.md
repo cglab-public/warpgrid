@@ -14,30 +14,40 @@ Three distinct metrics appear in the tables below — they are **never mixed**:
 
 ---
 
-## 1. Apple M5 Max (128 GiB Unified Memory, Metal 4 — `f40f766`)
+## 1. Apple M5 Max (128 GiB Unified Memory, Metal 4 — `141566b`)
 
 Measured hardware (`bench_hw/hw_probe_metal.mm`): **40 GPU cores**, **477.17 GB/s** D2D memory bandwidth (`465.69 GB/s` read-only stream), **59.68 TFLOPS** FP16 compute.
 
-### `Qwen4-35B-A3B-NVFP4` — Metal 4 Concurrent Hill-Climb (`v0.7.5` → `f40f766`)
+### `Qwen4-35B-A3B-NVFP4` — Metal 4 Wave-2 + Wave-3 Hill-Climb (`v0.7.5` → `141566b`)
 
 Checkpoint: `RadixArk/Qwen4-35B-A3B-NVFP4` (`+ RadixArk/Qwen4-35B-A3B-Dflash2` where noted).
-Method: HTTP SSE `86 in / 128 out`, `temp=0`, `cached=0`, `enable_thinking=false`, `--max-slots 64 --max-seq-len 2048`.
+Method (prose): HTTP SSE `86 in / 128 out`, `temp=0`, `cached=0`, `enable_thinking=false`, `--max-slots 64 --max-seq-len 2048`.
 CLI `c=1` (`61 in / 127 out`, `temp=0`): **`78.69 tok/s`** lossless (`96.99` w/ DF2 `k=7`), **`106.22 tok/s`** `--fast-fp8` (`123.35` w/ DF2 `k=7`).
 
-| Mode | Concurrency | Baseline (`v0.7.5`) SSE / Pure | **`f40f766` SSE / Pure** | Median TTFT | Gain vs Baseline (Pure) |
-|---|---:|---:|---:|---:|---:|
-| **Lossless** (no spec) | `c=1` | 66.9 / 80.3 | **67.0 / 80.0** | 308.9 ms | 1.00× |
-| **Lossless** (no spec) | `c=8` | 66.7 / 75.8 | **181.9 / 264.6** | 1,758.2 ms | **3.49× (+249%)** |
-| **Lossless** (no spec) | `c=32` | 64.1 / 71.7 | **211.5 / 318.7** | 6,516.6 ms | **4.44× (+344%)** |
-| **Lossless** (no spec) | `c=64` | 59.8 / 67.3 | **241.0 / 403.9** | 13,704.2 ms | **6.00× (+500%)** |
-| **`--fast-fp8`** (no spec) | `c=1` | 87.6 / 104.1 | **90.8 / 107.3** | 218.0 ms | 1.03× |
-| **`--fast-fp8`** (no spec) | `c=8` | 81.6 / 92.0 | **239.7 / 349.6** | 1,342.6 ms | **3.80× (+280%)** |
-| **`--fast-fp8`** (no spec) | `c=32` | 77.4 / 87.0 | **237.3 / 339.0** | 5,175.5 ms | **3.90× (+290%)** |
-| **`--fast-fp8`** (no spec) | `c=64` | 78.3 / 88.1 | **276.9 / 432.5** | 10,645.0 ms | **4.91× (+391%)** |
-| **Lossless + DFlash 2 `k=7`** *(prose)* | `c=1 / 8 / 32 / 64` | — | **65.1 / 67.1 / 72.5 / 47.9** SSE<br>**77.7 / 76.5 / 82.6 / 52.2** Pure | 0.32s / 1.87s / 6.91s / 14.27s | *(note 1)* |
-| **`--fast-fp8` + DFlash 2 `k=7`** *(prose)* | `c=1 / 8 / 32 / 64` | — | **61.5 / 62.4 / 75.1 / 58.6** SSE<br>**68.7 / 70.0 / 84.0 / 64.1** Pure | 0.22s / 1.77s / 5.78s / 11.98s | *(note 1)* |
+| Mode | Concurrency | Baseline (`v0.7.5`) SSE / Pure | Wave-2 (`f40f766`) SSE / Pure | **Wave-3 (`141566b`) SSE / Pure** | Wave-3 Med TTFT | Gain vs Baseline (SSE / Pure) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Lossless** (no spec) | `c=1` | 66.9 / 80.3 | 67.0 / 80.0 | **57.8 / 80.3** | 621.0 ms | 1.00× |
+| **Lossless** (no spec) | `c=8` | 66.7 / 75.8 | 181.9 / 264.6 | **282.2 / 331.2** | 535.8 ms | **4.23× / 4.37×** |
+| **Lossless** (no spec) | `c=32` | 64.1 / 71.7 | 211.5 / 318.7 | **383.2 / 436.2** | 1,299.2 ms | **5.98× / 6.08×** |
+| **Lossless** (no spec) | `c=64` | 59.8 / 67.3 | 241.0 / 403.9 | **520.8 / 600.9** | **2,098.4 ms** *(6.53×↓)* | **8.71× / 8.93×** |
+| **`--fast-fp8`** (no spec) | `c=1` | 87.6 / 104.1 | 90.8 / 107.3 | **87.6 / 107.8** | 274.4 ms | 1.04× |
+| **`--fast-fp8`** (no spec) | `c=8` | 81.6 / 92.0 | 239.7 / 349.6 | **344.9 / 416.3** | 509.0 ms | **4.23× / 4.53×** |
+| **`--fast-fp8`** (no spec) | `c=32` | 77.4 / 87.0 | 237.3 / 339.0 | **353.0 / 402.1** | 1,415.9 ms | **4.56× / 4.62×** |
+| **`--fast-fp8`** (no spec) | `c=64` | 78.3 / 88.1 | 276.9 / 432.5 | **454.3 / 523.6** | **2,388.3 ms** *(4.44×↓)* | **5.80× / 5.94×** |
+| **`--fast-fp8` + `WARPGRID_Q4_NVFP4_HEAD=1`** | `c=1` | — | — | **90.8 / 111.8** | 264.1 ms | **+3.7%** vs `--fast-fp8` |
+| **`WARPGRID_Q4_NVFP4_DENSE=1`** *(opt-in)* | `c=1` | — | — | **90.5 / 121.3** | 360.2 ms | **+51.1%** vs Lossless |
 
-> **Note 1 (DFlash 2 on Qwen4 Metal):** On `f40f766`, `forward_batch_decode_greedy` / `forward_batch_decode_logits` (no-spec) runs single-CB batched dense/HC/MoE/LM-head + `MTLDispatchTypeConcurrent` GDN & Full Attention + `dedup` MoE (`T<=64`), whereas `forward_batch_verify_greedy` (DFlash 2) still loops per-slot sequentially. For high-concurrency Qwen4 serving on Apple Silicon (`c >= 8`), omit `--dflash2` until batched Metal verify lands; for `c=1` code/structured prompts, `--dflash2 --draft-k 7` hits up to **`123.35 tok/s`** CLI (`--fast-fp8`).
+### `Qwen4-35B-A3B` & `Inkling-2-Mini` — C++20 Code Generation + `DFlash 2 k=7` (`141566b` / `f40f766`)
+
+Method: HTTP SSE `127 in / 256 out` (C++20 lock-free SPSC ring buffer), `temp=0`, `cached=0`, `enable_thinking=false`, `--dflash2 ... --draft-k 7`, `--max-slots 16 --max-seq-len 2048`.
+
+| Model & Mode | `c=1` SSE / Pure | `c=4` SSE / Pure | `c=8` SSE / Pure | Wave-3 vs Wave-2 (`c=8`) |
+|---|---:|---:|---:|---:|
+| **Qwen4 Lossless + DF2 `k=7`** | **116.4 / 127.4** *(mean_a=3.39)* | **142.5 / 148.6** | **180.2 / 193.5** | **+54.8% SSE / +55.0% Pure** |
+| **Qwen4 `--fast-fp8` + DF2 `k=7`** | **145.1 / 164.9** *(peak `151.0 / 171.3`)* | **128.3 / 135.4** | **191.8 / 207.0** | **+48.9% SSE / +47.0% Pure** |
+| **Inkling-2-Mini Lossless + DF2 `k=7`** | **115.2 / 132.3** | **119.4 / 134.0** | **154.8 / 187.2** | Batched MPP verify (`f40f766`) |
+
+> **Note 1 (Apple M5 Max mode selection):** On `141566b`, **100% Lossless** is actually the fastest concurrency mode at `c=32..64` (**`520.8 SSE / 600.9 pure`** at `c=64`!) because Metal 4 BF16 tiled `matmul` avoids FP8 per-tile dequant overhead at large `M`. For single-user `c=1` no-spec, opt-in `WARPGRID_Q4_NVFP4_DENSE=1` reaches **`121.3 tok/s`** pure decode; for `c=1` code/structured generation, `--fast-fp8 --dflash2 --draft-k 7` reaches **`165–171 tok/s`** pure decode.
 
 ### `Inkling-2-Mini` — Metal 4 Concurrent Hill-Climb (`v0.7.5` → `f40f766`)
 
@@ -52,9 +62,10 @@ Method: HTTP SSE `74 in / 128 out`, `temp=0`, `cached=0`, `--max-slots 64 --max-
 | **Lossless** (no spec) | `c=64` | 167.8 / 226.4 | **206.0 / 301.1** | 12,552.0 ms | **1.33× (+33.0%)** |
 | **Lossless + DFlash 2 `k=7`** *(prose)* | `c=1 / 8 / 32 / 64` | — | **45.9 / 140.8 / 178.7 / 193.6** SSE<br>**49.7 / 197.1 / 260.7 / 287.1** Pure | 0.21s / 2.08s / 7.21s / 13.77s | Batched MPP verify scales to `287.1` at `c=64` |
 
-**Key `f40f766` Metal 4 optimizations:**
-- **Qwen4:** True single-CB batched decode (`forward_batch_decode_greedy` / `forward_batch_decode_logits`), `MTLDispatchTypeConcurrent` for all 30 GDN layers + 10 Full Attention layers (`T >= 8`), raised `dedup` active-expert indirect MoE threshold from `T < 16` to `T <= 64`.
-- **Inkling:** Extended batched MPP split-K attention (`did_batched_mpp_attn`) from `n_seq <= 8` verify-only to `n_seq <= 64, t_seq == 1` (`6,144 → 48` dispatches/step), plus bit-exact `sconv_static_batched_t1_kernel` (`6,144 → 96` dispatches/step).
+**Key `f40f766` + `141566b` Metal 4 optimizations:**
+- **Qwen4 Wave-2 (`f40f766`):** True single-CB batched decode (`forward_batch_decode_greedy` / `forward_batch_decode_logits`), `MTLDispatchTypeConcurrent` for all 30 GDN layers + 10 Full Attention layers (`T >= 8`), raised `dedup` active-expert indirect MoE threshold from `T < 16` to `T <= 64`.
+- **Qwen4 Wave-3 (`141566b`):** Unified multi-segment `encode_forward_hidden` powering **Ragged Batched Prefill** (`forward_ragged_prefill_greedy` + `qwen4_gather_rows_bf16_kernel`, packing up to `2,048` prompt tokens per CB), **Batched `DFlash 2` Verify** (`forward_batch_verify_greedy` / `forward_batch_verify_sampled` in 1 CB), and opt-in streaming GPU BF16→NVFP4 head/dense quantization (`WARPGRID_Q4_NVFP4_HEAD=1` / `WARPGRID_Q4_NVFP4_DENSE=1`).
+- **Inkling Wave-2 (`f40f766`):** Extended batched MPP split-K attention (`did_batched_mpp_attn`) from `n_seq <= 8` verify-only to `n_seq <= 64, t_seq == 1` (`6,144 → 48` dispatches/step), plus bit-exact `sconv_static_batched_t1_kernel` (`6,144 → 96` dispatches/step).
 
 ---
 
@@ -72,8 +83,8 @@ All HTTP SSE rows below use `temp=0`, `cached=0`, `enable_thinking=false`, `128`
 | **2× DGX Spark `TP=2` (`sm_121a`)** | `v0.7.5` | `--fast-fp8` | *(SSE `c=1`: 103.8 / 112.9)* | **329.7 / 430.1** | **505.7 / 779.4** | **572.0 / 961.9** | 5,805.8 ms |
 | **1× DGX Spark (`sm_121a`)** | `v0.7.5` | Lossless | **40.6** *(DF2: 51.7)* | **162.7 / 196.7** | **284.9 / 405.1** | **346.6 / 529.7** | 8,169.4 ms |
 | **1× DGX Spark (`sm_121a`)** | `v0.7.5` | `--fast-fp8` | **94.4** *(DF2: 84.3)* | **233.7 / 298.1** | **343.7 / 492.6** | **409.6 / 638.7** | 7,174.5 ms |
-| **Apple M5 Max (128 GB, Metal 4)** | `f40f766` | Lossless | **78.7** *(DF2: 97.0)* | **181.9 / 264.6** | **211.5 / 318.7** | **241.0 / 403.9** | 13,704.2 ms |
-| **Apple M5 Max (128 GB, Metal 4)** | `f40f766` | `--fast-fp8` | **106.2** *(DF2: 123.4)* | **239.7 / 349.6** | **237.3 / 339.0** | **276.9 / 432.5** | 10,645.0 ms |
+| **Apple M5 Max (128 GB, Metal 4)** | `141566b` | Lossless | **78.7** *(DF2: 97.0)* | **282.2 / 331.2** | **383.2 / 436.2** | **520.8 / 600.9** | **2,098.4 ms** |
+| **Apple M5 Max (128 GB, Metal 4)** | `141566b` | `--fast-fp8` | **106.2** *(DF2: 123.4; NVFP4 dense: 121.3)* | **344.9 / 416.3** | **353.0 / 402.1** | **454.3 / 523.6** | **2,388.3 ms** |
 
 ### Steady-State Saturated GPU Batch Decode (`MI350X`, `~1,030 in / 256 out`, `temp=0`, `cached=0`)
 
