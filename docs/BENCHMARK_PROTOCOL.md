@@ -18,7 +18,7 @@
 2. **Mandatory Same-Machine Baseline (`WarpGrid` vs `llama.cpp` or `vLLM`):**
    - Never publish WarpGrid numbers in isolation when a baseline engine can run the same model on that hardware.
    - Run **`WarpGrid` vs `llama.cpp` (`llama-bench` / `llama-server`) and/or `vLLM`** on the **exact same physical machine**, same OS, same power/thermal profile, identical prompt lengths, identical output lengths, and matching quantization/quality tier.
-   - On Windows hosts with WSL2 installed, **run natively in Windows PowerShell with WSL shut down (`wsl --shutdown`)** so the host does not split RAM with `vmmemWSL` — enable `--turbo-max` + *Ultimate Performance* power plan (and restore on exit).
+   - On Windows hosts with WSL2 installed, **run natively in Windows PowerShell with WSL shut down (`wsl --shutdown`)** so the host does not split RAM with `vmmemWSL` — enable the *Ultimate Performance* power plan (and `--turbo-max` where supported) and restore power settings on exit.
 
 3. **Zero Silent Degradation / Zero Superficial Short Prompts:**
    - Toy 20-token prompts and 32-token decodes hide thermal throttling, KV cache growth, paging stalls, and reasoning loops.
@@ -30,13 +30,13 @@
 
 | Stage | Name | Exact Workload | Metrics Recorded |
 |---|---|---|---|
-| **S1** | **Cold Load & Full-Weight Residency Stress** | Cold process start (dropped OS page cache / post-reboot where possible) vs `--prewarm-mmap` | Cold load time (s), major page faults, peak RSS & VRAM (GiB), layers resident (`L/N + lm_head`) |
+| **S1** | **Cold Load & Full-Weight Residency Stress** | Cold process start (dropped OS page cache / post-reboot where possible) vs pre-warmed mmap (`--prewarm-mmap` where supported) | Cold load time (s), major page faults, peak RSS & VRAM (GiB), layers resident (`L/N + lm_head`) |
 | **S2** | **Long-Context Prefill Ladder** | Sustained prefill sweep at **`T = 128, 512, 2048, 8192, 32768`** (and **`131072`** where memory/KV permits) | TTFT (ms), prefill `tok/s` at every `T`, thermal/clock drift from `T=128` to `T=32K+` |
 | **S3** | **Sustained Long Decode Under Context Pressure** | Generate **`N >= 512`** (target **`1024`**) tokens at **`4K`**, **`32K`**, and **`131K`** context (`B = 1`) | Decode `tok/s`, `ms/tok` (p50/p95/p99), effective memory bandwidth (`GB/s` & `%` of measured DDR/VRAM roof), voluntary context switches/tok |
 | **S4** | **Concurrency & Continuous Batching Ladder** | HTTP `/v1/chat/completions` streaming at **`c = 1, 4, 8, 16, 32, 64`** concurrent clients (up to hardware slot limit) | Aggregate SSE `tok/s`, per-user `tok/s`, TTFT p50/p95, queue wait, zero dropped requests |
 | **S5** | **Persistent NVMe Prefix Cache Across Full Restart** | Long static prefix (**`>= 2,048` to `32,768` tokens**) with `--ssd-cache`: Run 1 cold → **full process restart** → Run 2 warm | Cold TTFT (ms) vs warm TTFT (ms), speedup (`×`), `cached_tokens`, `.wgkv` bytes on disk, **byte-exact output parity** |
 | **S6** | **Heavy Quality, Reasoning & Numerical Parity Gate** | 1) Automated backend vs CPU FP32 logit check (`max_err`), 2) multi-step math/reasoning (`>= 256` tok past `</think>`), 3) C++/Python code refactor, 4) structured JSON tool-calling | `max_err` vs CPU FP32, exact pass/fail on reasoning, coding, and tool-call JSON validity (zero repetition loops or gibberish) |
-| **S7** | **Full Hardware, Driver & Platform Telemetry** | Run `python3 scripts/collect_hw_telemetry.py -o hardware_telemetry.json` (stdlib-only, Linux/Windows/macOS, privacy-safe — **zero core binary overhead**) capturing exact OS/kernel/THP/HugePages/Large Pages, motherboard vendor/model & BIOS version/date, CPU hybrid P/E/NUMA topology & SIMD flags, DIMMs & measured DDR bandwidth (`GB/s`), GPU PCIe IDs, PCIe *upstream* link width/gen, ReBAR (`BAR0`), `VK_KHR_cooperative_matrix` (`FP16`/`BF16`/`FP8`), NPU driver/DLLs (`ze_loader.dll`, `DirectML.dll`, XDNA, QNN), NVMe models, and BIOS memory/power profile (XMP/EXPO/Gigabyte High Bandwidth/MSI High-Efficiency/ASRock BFB) | `hardware_telemetry.json` + raw command logs |
+| **S7** | **Full Hardware, Driver & Platform Telemetry** | Run `python3 scripts/collect_hw_telemetry.py -o hardware_telemetry.json` (stdlib-only, Linux/Windows/macOS, privacy-safe — **zero core binary overhead**) capturing OS/kernel/THP/HugePages/Large Pages, motherboard vendor/model & BIOS version/date, CPU P/E/NUMA topology & ISA flags, RAM/DIMMs (Windows), GPU PCIe IDs & drivers, Vulkan (`VK_KHR_cooperative_matrix`, subgroups, `dma_buf`), ROCm/CUDA/Metal GPU summary, NPU drivers/DLLs (`ze_loader.dll`, `DirectML.dll`, `/dev/accel`), and NVMe models; supplement with measured DDR `GB/s`, ReBAR `BAR0`, and BIOS tuning profile (XMP/EXPO/Gigabyte High Bandwidth/MSI High-Efficiency/ASRock BFB) in `BENCHMARK-REPORT.md` | `hardware_telemetry.json` + raw command logs |
 
 ---
 
@@ -115,4 +115,4 @@ Every submission package (PR or GitHub Issue attachment) MUST contain:
 1. Run your heavy benchmark suite (or use WarpGrid's official `bench/run.py` suite when targeting server ladders).
 2. Open a Pull Request adding your verified row to [`docs/COMMUNITY_BENCHMARKS.md`](COMMUNITY_BENCHMARKS.md) along with your `BENCHMARK-REPORT.md` + `bench-submission-v1.json`, **or** open a GitHub Issue at `https://github.com/cglab-public/warpgrid/issues/new` titled:
    `[Benchmark] <Hardware> — <Qwen4 / Inkling / DeepSeek-V4.1-Flash>`
-3. To suppress the 1-line startup benchmark invite in CI or automated scripts, set `WARPGRID_NO_INVITE=1` or pass `--quiet`.
+3. To suppress the 1-line startup benchmark invite in CI or automated scripts, set `WARPGRID_NO_INVITE=1`.

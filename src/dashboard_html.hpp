@@ -368,11 +368,11 @@ tbody tr:hover{background:#f8fbfa}
         </div>
       </div>
     </section>
+      <footer style="margin-top:16px;padding:10px 14px;border-top:1px solid var(--border);font-size:12px;color:var(--muted);display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <span>WarpGrid Community Benchmarks — share your heavy hardware results (Qwen4 / Inkling / DeepSeek-V4.1)</span>
+        <a href="https://github.com/cglab-public/warpgrid/blob/main/docs/BENCHMARK_PROTOCOL.md" target="_blank" rel="noopener noreferrer" style="color:var(--accent-deep);text-decoration:none;font-weight:500">Submit Benchmark Protocol &rarr;</a>
+      </footer>
   </main>
-  <footer style="margin-top:16px;padding:10px 14px;border-top:1px solid #222938;font-size:12px;color:#8b95a7;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">
-    <span>WarpGrid Community Benchmarks — share your heavy hardware results (Qwen4 / Inkling / DeepSeek-V4.1)</span>
-    <a href="https://github.com/cglab-public/warpgrid/blob/main/docs/BENCHMARK_PROTOCOL.md" target="_blank" rel="noopener noreferrer" style="color:#60a5fa;text-decoration:none">Submit Benchmark Protocol &rarr;</a>
-  </footer>
 </div>
 
 <script>

@@ -6,15 +6,16 @@ Zero impact on WarpGrid's C++20 core binary; stdlib-only Python 3 (Linux / Windo
 Collects rich, privacy-safe hardware diagnostics so every community benchmark gives
 WarpGrid engineers actionable data to optimize for that exact silicon:
 - OS, kernel, virtualization/WSL, THP/HugePages, power plan / Large Pages
-- Motherboard vendor/model, BIOS version/date, platform tuning hints
+- Motherboard vendor/model, BIOS version/date
 - CPU model, hybrid P/E/NUMA topology, caches, SIMD/ISA flags
-- RAM total/available, DIMM speed/channels/part numbers
-- GPUs: PCIe IDs, upstream link width/gen, ReBAR BAR0, Vulkan extensions (coopmat/subgroup/dma_buf),
-  ROCm (rocminfo/rocm-smi), CUDA (nvidia-smi), Metal (system_profiler)
-- NPUs: Intel AI Boost (ze_loader.dll / DirectML.dll / /dev/accel), AMD XDNA, Qualcomm Hexagon, ANE
-- NVMe/Storage: drive models, firmware, bus, filesystem, free space
+- RAM total/available, DIMM speed/part numbers (Windows)
+- GPUs: PCIe vendor/device IDs, Vulkan extensions (coopmat/subgroup/dma_buf),
+  ROCm (rocminfo/rocm-smi), CUDA (nvidia-smi), Metal (allowlisted GPU fields only)
+- NPUs: Intel AI Boost (ze_loader.dll / DirectML.dll / /dev/accel), AMD XDNA, Qualcomm Hexagon
+- NVMe/Storage: drive models, firmware, bus
 
-Privacy guarantee: never captures usernames, serial numbers, IP/MAC addresses, env vars, or API keys.
+Privacy guarantee: never captures usernames, display/device serial numbers, GUIDs,
+IP/MAC addresses, env vars, raw paths, or API keys.
 """
 
 from __future__ import annotations
@@ -33,10 +34,21 @@ from typing import Any
 
 
 def run_cmd(cmd: list[str], timeout: int = 12) -> str | None:
-    if not shutil.which(cmd[0]):
+    exe = cmd[0]
+    if not (Path(exe).is_file() or shutil.which(exe)):
         return None
     try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+        p = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        if p.returncode != 0:
+            return None
         out = (p.stdout or "").strip()
         return out if out else None
     except Exception:
@@ -47,16 +59,23 @@ def read_text(path: str, limit: int = 4096) -> str | None:
     try:
         p = Path(path)
         if p.exists():
-            return p.read_text(errors="ignore").strip()[:limit]
+            return p.read_text(encoding="utf-8", errors="replace").strip()[:limit]
     except Exception:
         pass
     return None
 
 
+def _sanitize_pnp_id(pnp: str | None) -> str | None:
+    """Strip post-backslash instance/serial segments from Windows PNPDeviceID / InstanceId."""
+    if not pnp:
+        return pnp
+    parts = pnp.split("\\")
+    return "\\".join(parts[:2]) if len(parts) >= 2 else pnp
+
+
 def collect_linux() -> dict[str, Any]:
     out: dict[str, Any] = {}
 
-    # Motherboard & BIOS (DMI sysfs - no root required for vendor/name/bios)
     dmi = {}
     for k, p in (
         ("board_vendor", "/sys/devices/virtual/dmi/id/board_vendor"),
@@ -73,8 +92,7 @@ def collect_linux() -> dict[str, Any]:
             dmi[k] = v
     out["motherboard_bios"] = dmi
 
-    # Kernel memory & scheduler
-    os_detail: dict[str, Any] = {
+    out["os_tuning"] = {
         "os_release": read_text("/etc/os-release", 1024),
         "is_wsl": "microsoft" in platform.release().lower(),
         "thp_enabled": read_text("/sys/kernel/mm/transparent_hugepage/enabled", 128),
@@ -82,27 +100,35 @@ def collect_linux() -> dict[str, Any]:
         "vm_max_map_count": read_text("/proc/sys/vm/max_map_count", 64),
         "io_uring_disabled": read_text("/proc/sys/kernel/io_uring_disabled", 32),
     }
-    out["os_tuning"] = os_detail
 
-    # CPU & hybrid topology
     cpu: dict[str, Any] = {"logical_cpus": os.cpu_count()}
     lscpu = run_cmd(["lscpu"])
     if lscpu:
-        for field in ("Model name", "Architecture", "CPU(s)", "Thread(s) per core", "Core(s) per socket", "NUMA node(s)", "L1d cache", "L2 cache", "L3 cache"):
+        for field in (
+            "Model name", "Architecture", "CPU(s)", "Thread(s) per core",
+            "Core(s) per socket", "NUMA node(s)", "L1d cache", "L2 cache", "L3 cache",
+        ):
             m = re.search(rf"^{re.escape(field)}:\s+(.+)$", lscpu, re.M)
             if m:
                 cpu[field.lower().replace(" ", "_").replace("(", "").replace(")", "")] = m.group(1).strip()
         m_flags = re.search(r"^Flags:\s+(.+)$", lscpu, re.M)
         if m_flags:
             flags = set(m_flags.group(1).split())
-            isa_of_interest = ["avx2", "fma", "f16c", "avx_vnni", "avx512f", "avx512_vnni", "avx512_bf16", "amx_bf16", "amx_int8", "asimddp", "i8mm", "bf16", "sve", "sve2", "sme", "sme2"]
+            isa_of_interest = [
+                "avx2", "fma", "f16c", "avx_vnni", "avx512f", "avx512_vnni",
+                "avx512_bf16", "amx_bf16", "amx_int8", "asimddp", "i8mm",
+                "bf16", "sve", "sve2", "sme", "sme2",
+            ]
             cpu["key_isa_flags"] = sorted(flags.intersection(isa_of_interest))
-    caps = sorted({read_text(str(p), 32) for p in Path("/sys/devices/system/cpu").glob("cpu[0-9]*/cpu_capacity") if read_text(str(p), 32)})
+    caps = sorted({
+        read_text(str(p), 32)
+        for p in Path("/sys/devices/system/cpu").glob("cpu[0-9]*/cpu_capacity")
+        if read_text(str(p), 32)
+    })
     if caps:
         cpu["cpu_capacity_tiers"] = caps
     out["cpu"] = cpu
 
-    # RAM
     mem: dict[str, Any] = {}
     meminfo = read_text("/proc/meminfo", 4096)
     if meminfo:
@@ -112,17 +138,25 @@ def collect_linux() -> dict[str, Any]:
                 mem[k.lower()] = int(m.group(1))
     out["memory"] = mem
 
-    # GPUs, PCIe links & accelerators
     gpus: dict[str, Any] = {}
     if lspci := run_cmd(["lspci", "-nn"]):
         gpus["pci_display_and_accel"] = [
             line for line in lspci.splitlines()
             if re.search(r"VGA|3D controller|Display controller|Processing accelerators|NPU", line, re.I)
         ]
-    if nv := run_cmd(["nvidia-smi", "--query-gpu=name,driver_version,memory.total,pcie.link.gen.current,pcie.link.width.current", "--format=csv,noheader"]):
+    if nv := run_cmd([
+        "nvidia-smi",
+        "--query-gpu=name,driver_version,memory.total,pcie.link.gen.current,pcie.link.width.current",
+        "--format=csv,noheader",
+    ]):
         gpus["nvidia_smi"] = nv.splitlines()
     if rocm := run_cmd(["rocm-smi", "--showproductname", "--showmeminfo", "vram", "--showclocks"]):
-        gpus["rocm_smi"] = rocm[:2000]
+        # Strip any GUID / Serial lines for privacy
+        filtered = [
+            ln for ln in rocm.splitlines()
+            if not re.search(r"\b(GUID|Serial|Unique ID)\b", ln, re.I)
+        ]
+        gpus["rocm_smi"] = "\n".join(filtered)[:2000]
     if rocminfo := run_cmd(["rocminfo"]):
         gpus["rocminfo_summary"] = [
             line.strip() for line in rocminfo.splitlines()
@@ -130,12 +164,10 @@ def collect_linux() -> dict[str, Any]:
         ][:30]
     out["gpus"] = gpus
 
-    # NPU / /dev/accel
     accel_nodes = sorted(str(p) for p in Path("/dev/accel").glob("*")) if Path("/dev/accel").exists() else []
     dri_nodes = sorted(str(p) for p in Path("/dev/dri").glob("*")) if Path("/dev/dri").exists() else []
     out["npu_and_dev_nodes"] = {"dev_accel": accel_nodes, "dev_dri": dri_nodes}
 
-    # Storage
     if lsblk := run_cmd(["lsblk", "-d", "-o", "NAME,MODEL,SIZE,ROTA,TRAN"]):
         out["storage"] = lsblk.splitlines()
 
@@ -144,16 +176,17 @@ def collect_linux() -> dict[str, Any]:
 
 def collect_windows() -> dict[str, Any]:
     ps_script = r"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $res = @{}
 $cs = Get-CimInstance Win32_ComputerSystem
 $bb = Get-CimInstance Win32_BaseBoard
 $bios = Get-CimInstance Win32_BIOS
 $os = Get-CimInstance Win32_OperatingSystem
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
-$dimms = Get-CimInstance Win32_PhysicalMemory | Select-Object Manufacturer,PartNumber,Capacity,Speed,ConfiguredClockSpeed
-$gpus = Get-CimInstance Win32_VideoController | Select-Object Name,PNPDeviceID,DriverVersion,AdapterRAM,Status
-$npus = Get-PnpDevice -Class ComputeAccelerator -ErrorAction SilentlyContinue | Select-Object FriendlyName,InstanceId,Status
-$disks = Get-PhysicalDisk -ErrorAction SilentlyContinue | Select-Object FriendlyName,MediaType,BusType,Size,FirmwareVersion
+$dimms = @(Get-CimInstance Win32_PhysicalMemory | Select-Object Manufacturer,PartNumber,Capacity,Speed,ConfiguredClockSpeed)
+$gpus = @(Get-CimInstance Win32_VideoController | Select-Object Name,PNPDeviceID,DriverVersion,AdapterRAM,Status)
+$npus = @(Get-PnpDevice -Class ComputeAccelerator -ErrorAction SilentlyContinue | Select-Object FriendlyName,InstanceId,Status)
+$disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | Select-Object FriendlyName,MediaType,BusType,Size,FirmwareVersion)
 $power = (& powercfg /getactivescheme 2>&1) -join " "
 $priv = (& whoami /priv 2>&1) -join "`n"
 $dlls = @{}
@@ -196,12 +229,22 @@ $res["storage"] = $disks
 $res | ConvertTo-Json -Depth 6
 """
     raw = run_cmd(["powershell", "-NoProfile", "-Command", ps_script], timeout=25)
-    if raw:
-        try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
-            return {"raw_powershell": raw[:4000]}
-    return {"error": "powershell telemetry unavailable"}
+    if not raw:
+        return {"error": "powershell_telemetry_unavailable"}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return {"error": "powershell_json_parse_failed"}
+
+    # Privacy scrub: strip device instance/serial tails from PNPDeviceID & InstanceId
+    for g in data.get("gpus") or []:
+        if isinstance(g, dict) and "PNPDeviceID" in g:
+            g["PNPDeviceID"] = _sanitize_pnp_id(g.get("PNPDeviceID"))
+    npu_block = data.get("npu_and_dlls") or {}
+    for n in npu_block.get("devices") or []:
+        if isinstance(n, dict) and "InstanceId" in n:
+            n["InstanceId"] = _sanitize_pnp_id(n.get("InstanceId"))
+    return data
 
 
 def collect_macos() -> dict[str, Any]:
@@ -220,7 +263,18 @@ def collect_macos() -> dict[str, Any]:
             out[k] = v
     if sp := run_cmd(["system_profiler", "SPDisplaysDataType", "-json"], timeout=15):
         try:
-            out["displays_gpu"] = json.loads(sp)
+            parsed = json.loads(sp)
+            # Explicit GPU-only allowlist (strips spdisplays_ndrvs monitor serial numbers)
+            allow = (
+                "sppci_model", "sppci_cores", "sppci_vendor", "sppci_bus",
+                "spdisplays_vram", "spdisplays_vram_shared", "spdisplays_metal",
+                "spdisplays_mtlgpucopy",
+            )
+            gpus_clean = []
+            for item in parsed.get("SPDisplaysDataType") or []:
+                if isinstance(item, dict):
+                    gpus_clean.append({k: item[k] for k in allow if k in item})
+            out["displays_gpu"] = gpus_clean
         except json.JSONDecodeError:
             pass
     return out
@@ -231,7 +285,10 @@ def collect_vulkan_common() -> dict[str, Any]:
     if summary := run_cmd(["vulkaninfo", "--summary"], timeout=15):
         vk["summary_lines"] = [
             line.strip() for line in summary.splitlines()
-            if re.search(r"Vulkan Instance Version|deviceName|driverName|driverInfo|vendorID|deviceID|deviceType|apiVersion", line)
+            if re.search(
+                r"Vulkan Instance Version|deviceName|driverName|driverInfo|vendorID|deviceID|deviceType|apiVersion",
+                line,
+            )
         ][:40]
     if full := run_cmd(["vulkaninfo"], timeout=20):
         vk["key_extensions"] = sorted({
@@ -264,8 +321,10 @@ def main() -> int:
         },
         "vulkan": collect_vulkan_common(),
     }
-    if args.warpgrid_bin and Path(args.warpgrid_bin).exists():
-        payload["warpgrid_version"] = run_cmd([args.warpgrid_bin, "--version"])
+    if args.warpgrid_bin:
+        bin_path = Path(args.warpgrid_bin)
+        if bin_path.is_file():
+            payload["warpgrid_version"] = run_cmd([str(bin_path.resolve()), "--version"])
 
     if sys_name == "Linux":
         payload["host"] = collect_linux()

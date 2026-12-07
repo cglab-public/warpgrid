@@ -10349,17 +10349,34 @@ static void test_community_bench_invite_zero_bloat_and_suppress() {
     EXPECT_TRUE(std::string(ink::kCommunityBenchProtocolUrl).find("docs/BENCHMARK_PROTOCOL.md") != std::string::npos);
     EXPECT_TRUE(std::string(ink::kDashboardHtml).find("docs/BENCHMARK_PROTOCOL.md") != std::string::npos);
 
+    struct EnvRestore {
+        bool had = false;
+        std::string prev;
+        EnvRestore() {
+            if (const char* v = std::getenv("WARPGRID_NO_INVITE")) { had = true; prev = v; }
+        }
+        static void set(const char* val) {
+#ifdef _WIN32
+            _putenv_s("WARPGRID_NO_INVITE", val ? val : "");
+#else
+            if (val) setenv("WARPGRID_NO_INVITE", val, 1);
+            else unsetenv("WARPGRID_NO_INVITE");
+#endif
+        }
+        ~EnvRestore() { set(had ? prev.c_str() : nullptr); }
+    } env_guard;
+
+    auto tmp_path = std::filesystem::temp_directory_path() / "wg_test_bench_invite.txt";
     auto capture_invite = [&](bool quiet, const char* env_val) -> std::string {
-        if (env_val) setenv("WARPGRID_NO_INVITE", env_val, 1);
-        else unsetenv("WARPGRID_NO_INVITE");
-        FILE* f = tmpfile();
+        EnvRestore::set(env_val);
+        FILE* f = std::fopen(tmp_path.string().c_str(), "wb+");
         if (!f) return "";
         ink::print_community_bench_invite(f, quiet);
+        std::fflush(f);
         std::rewind(f);
         char buf[512] = {};
         size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
         std::fclose(f);
-        unsetenv("WARPGRID_NO_INVITE");
         return std::string(buf, n);
     };
 
@@ -10367,6 +10384,10 @@ static void test_community_bench_invite_zero_bloat_and_suppress() {
     EXPECT_TRUE(shown.find("BENCHMARK_PROTOCOL.md") != std::string::npos);
     EXPECT_TRUE(capture_invite(true, nullptr).empty());
     EXPECT_TRUE(capture_invite(false, "1").empty());
+    EXPECT_TRUE(capture_invite(false, "true").empty());
+    EXPECT_TRUE(!capture_invite(false, "0").empty());
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
 }
 
 int main() {

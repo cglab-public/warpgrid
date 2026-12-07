@@ -41,7 +41,7 @@ inline constexpr const char* kCommunityBenchProtocolUrl =
 inline void print_community_bench_invite(FILE* out = stderr, bool quiet = false) {
     if (quiet || !out) return;
     const char* suppress = std::getenv("WARPGRID_NO_INVITE");
-    if (suppress && suppress[0] == '1') return;
+    if (suppress && suppress[0] != '\0' && suppress[0] != '0') return;
     std::fprintf(
         out,
         "[warpgrid] Share your hardware benchmark! Follow the heavy benchmark protocol -> %s (set WARPGRID_NO_INVITE=1 to silence)\n",
