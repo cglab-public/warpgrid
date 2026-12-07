@@ -9300,6 +9300,66 @@ static void test_qwen4_nvfp4_gemv4_and_mpp_gemm_parity() {
     }
 }
 
+static void test_mtlio_async_submit_finish_parity() {
+    if (@available(macOS 14.0, *)) {
+        const uint32_t N = 256;
+        std::vector<uint8_t> raw(8192, 0u);
+        const size_t off_bf = 137u;
+        const size_t off_f32 = 4099u;
+        std::vector<uint16_t> h_src(N);
+        for (uint32_t i = 0; i < N; ++i) h_src[i] = f32_to_bf16(0.5f + 0.01f * (float)i);
+        const float h_gs = 0.375f;
+        memcpy(raw.data() + off_bf, h_src.data(), N * sizeof(uint16_t));
+        memcpy(raw.data() + off_f32, &h_gs, sizeof(float));
+
+        char tmpl[] = "/tmp/wg_mtlio_test_XXXXXX";
+        int fd = mkstemp(tmpl);
+        EXPECT_TRUE(fd >= 0);
+        if (fd < 0) return;
+        ssize_t nw = write(fd, raw.data(), raw.size());
+        close(fd);
+        EXPECT_TRUE(nw == (ssize_t)raw.size());
+
+        NSError* err = nil;
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmpl]];
+        id<MTLIOFileHandle> fh = [g_ctx.dev newIOFileHandleWithURL:url error:&err];
+        MTLIOCommandQueueDescriptor* desc = [MTLIOCommandQueueDescriptor new];
+        desc.type = MTLIOCommandQueueTypeConcurrent;
+        desc.priority = MTLIOPriorityHigh;
+        id<MTLIOCommandQueue> ioq = [g_ctx.dev newIOCommandQueueWithDescriptor:desc error:&err];
+        id<MTLSharedEvent> ev = [g_ctx.dev newSharedEvent];
+        EXPECT_TRUE(fh != nil && ioq != nil && ev != nil);
+
+        auto b_dst = g_ctx.buf(N * sizeof(uint16_t));
+        auto b_gs = g_ctx.buf(sizeof(float));
+        auto b_out = g_ctx.buf(N * sizeof(uint16_t));
+        memset(b_dst.contents, 0, b_dst.length);
+        memset(b_gs.contents, 0, b_gs.length);
+
+        id<MTLIOCommandBuffer> iocb = [ioq commandBuffer];
+        [iocb loadBuffer:b_dst offset:0 size:N * sizeof(uint16_t) sourceHandle:fh sourceHandleOffset:off_bf];
+        [iocb loadBuffer:b_gs offset:0 size:sizeof(float) sourceHandle:fh sourceHandleOffset:off_f32];
+        [iocb signalEvent:ev value:1ull];
+        [iocb commit];
+
+        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+        [cb encodeWaitForEvent:ev value:1ull];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        uint32_t n_elems = N;
+        [enc setComputePipelineState:g_ctx.pso("qwen4_bf16_copy_kernel")];
+        [enc setBuffer:b_dst offset:0 atIndex:0];
+        [enc setBuffer:b_out offset:0 atIndex:1];
+        [enc setBytes:&n_elems length:sizeof(n_elems) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        EXPECT_TRUE(g_ctx.run_cb(cb));
+        unlink(tmpl);
+
+        EXPECT_TRUE(memcmp(b_out.contents, h_src.data(), N * sizeof(uint16_t)) == 0);
+        EXPECT_TRUE(memcmp(b_gs.contents, &h_gs, sizeof(float)) == 0);
+    }
+}
+
 int main() {
     @autoreleasepool {
         if (!g_ctx.init()) {
@@ -9348,6 +9408,7 @@ int main() {
         run_test("test_inkling_sconv_static_batched_t1_parity", test_inkling_sconv_static_batched_t1_parity);
         run_test("test_qwen4_quant_bf16_to_nvfp4_and_gather_parity", test_qwen4_quant_bf16_to_nvfp4_and_gather_parity);
         run_test("test_qwen4_nvfp4_gemv4_and_mpp_gemm_parity", test_qwen4_nvfp4_gemv4_and_mpp_gemm_parity);
+        run_test("test_mtlio_async_submit_finish_parity", test_mtlio_async_submit_finish_parity);
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }

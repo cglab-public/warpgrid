@@ -635,6 +635,13 @@ struct Qwen4Model::Impl {
     uint64_t ple_nvme_reads = 0;
     bool cold_moe_nocache = false;
     bool cold_no_depth_first = false;
+    bool cold_mtlio_active = false;
+    id<MTLIOCommandQueue> cold_mtlio_queue = nil;
+    id<MTLSharedEvent> cold_mtlio_event = nil;
+    uint64_t cold_mtlio_seq = 0;
+    std::vector<id<MTLIOFileHandle>> cold_mtlio_handles;
+    id<MTLIOCommandBuffer> cold_mtlio_last_cb = nil;
+    std::shared_ptr<std::atomic<bool>> cold_mtlio_failed = std::make_shared<std::atomic<bool>>(false);
     dispatch_queue_t cold_io_queue = nil;
 
     // Per-stage profiler counters (active when profile_stages == true)
@@ -1362,6 +1369,66 @@ struct Qwen4Model::Impl {
         SafetensorsFile::pread_resolved(es.w_down,    0, p_wd    + s * down_w_one,  down_w_one,    nc);
         SafetensorsFile::pread_resolved(es.w_down_sc, 0, p_wd_sc + s * down_sc_one, down_sc_one,   nc);
         SafetensorsFile::pread_resolved(es.w_down_gs, 0, &p_wd_gs[s],               sizeof(float), nc);
+    }
+
+    void check_cold_mtlio_status() {
+        if (!cold_mtlio_active) return;
+        if (cold_mtlio_last_cb != nil) {
+            if (@available(macOS 14.0, *)) {
+                [cold_mtlio_last_cb waitUntilCompleted];
+                MTLIOStatus st = cold_mtlio_last_cb.status;
+                cold_mtlio_last_cb = nil;
+                if (st != MTLIOStatusComplete) {
+                    cold_mtlio_failed->store(true, std::memory_order_release);
+                }
+            }
+        }
+        if (cold_mtlio_failed->exchange(false, std::memory_order_acq_rel)) {
+            throw std::runtime_error("Cold-MoE MTLIOCommandBuffer read failed");
+        }
+    }
+
+    uint64_t submit_cold_misses_mtlio(const MetalQ4LayerWeights& lw,
+                                      const std::vector<std::pair<int, int>>& misses) {
+        if (@available(macOS 14.0, *)) {
+            check_cold_mtlio_status();
+            id<MTLIOCommandBuffer> iocb = [cold_mtlio_queue commandBuffer];
+            for (const auto& mp : misses) {
+                const auto& es = lw.cold_experts[static_cast<size_t>(mp.first)];
+                const size_t s = static_cast<size_t>(mp.second);
+                auto load_part = [&](const SafetensorsFile::ResolvedSlice& rs, id<MTLBuffer> dst, size_t dst_off, size_t nbytes) {
+                    if (nbytes == 0u) return;
+                    [iocb loadBuffer:dst offset:dst_off size:nbytes
+                        sourceHandle:cold_mtlio_handles[rs.shard_idx]
+                  sourceHandleOffset:static_cast<NSUInteger>(rs.file_offset)];
+                };
+                load_part(es.w_gate,    pool_w_gate,    s * gate_w_one,  gate_w_one);
+                load_part(es.w_gate_sc, pool_w_gate_sc, s * gate_sc_one, gate_sc_one);
+                load_part(es.w_gate_gs, pool_w_gate_gs, s * sizeof(float), sizeof(float));
+                load_part(es.w_up,      pool_w_up,      s * gate_w_one,  gate_w_one);
+                load_part(es.w_up_sc,   pool_w_up_sc,   s * gate_sc_one, gate_sc_one);
+                load_part(es.w_up_gs,   pool_w_up_gs,   s * sizeof(float), sizeof(float));
+                load_part(es.w_down,    pool_w_down,    s * down_w_one,  down_w_one);
+                load_part(es.w_down_sc, pool_w_down_sc, s * down_sc_one, down_sc_one);
+                load_part(es.w_down_gs, pool_w_down_gs, s * sizeof(float), sizeof(float));
+            }
+            uint64_t sig = ++cold_mtlio_seq;
+            std::shared_ptr<std::atomic<bool>> failed_ptr = cold_mtlio_failed;
+            id<MTLSharedEvent> ev = cold_mtlio_event;
+            [iocb addCompletedHandler:^(id<MTLIOCommandBuffer> done) {
+                if (done.status != MTLIOStatusComplete) {
+                    failed_ptr->store(true, std::memory_order_release);
+                    if (ev.signaledValue < sig) {
+                        ev.signaledValue = sig;
+                    }
+                }
+            }];
+            [iocb signalEvent:cold_mtlio_event value:sig];
+            cold_mtlio_last_cb = iocb;
+            [iocb commit];
+            return sig;
+        }
+        return 0ull;
     }
 
     void load_cold_layer_into_slots(const MetalQ4LayerWeights& lw, int slot_base, int num_experts) {
@@ -2547,6 +2614,7 @@ struct Qwen4Model::Impl {
                 // Flush router outputs to host, stage missing experts via LRU pool + pread(), then run MoE.
                 [enc endEncoding];
                 commit_and_wait(cb);
+                check_cold_mtlio_status();
                 if (prof) {
                     auto now = std::chrono::steady_clock::now();
                     prof_attn_hc_gpu_ms += std::chrono::duration<double, std::milli>(now - t_stage).count();
@@ -2605,16 +2673,31 @@ struct Qwen4Model::Impl {
                         auto now = std::chrono::steady_clock::now();
                         prof_cold_lru_ms += std::chrono::duration<double, std::milli>(now - t_stage).count();
                     }
-                    if (!misses.empty()) {
-                        // Overlap Shared Expert GPU compute with Cold-MoE NVMe pread()
+                    uint64_t mtlio_wait_val = 0ull;
+                    if (!misses.empty() && cold_mtlio_active && misses.size() <= 32u) {
+                        auto tio0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                        if (prof) prof_cold_misses += misses.size();
+                        mtlio_wait_val = submit_cold_misses_mtlio(lw, misses);
+                        if (prof) {
+                            prof_cold_pread_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tio0).count();
+                        }
                         id<MTLCommandBuffer> cb_sh = [queue commandBuffer];
                         id<MTLComputeCommandEncoder> enc_sh = [cb_sh computeCommandEncoder];
                         encode_shared_expert(enc_sh);
                         [enc_sh endEncoding];
                         [cb_sh commit];
                         shared_dispatched = true;
+                    } else {
+                        if (!misses.empty()) {
+                            id<MTLCommandBuffer> cb_sh = [queue commandBuffer];
+                            id<MTLComputeCommandEncoder> enc_sh = [cb_sh computeCommandEncoder];
+                            encode_shared_expert(enc_sh);
+                            [enc_sh endEncoding];
+                            [cb_sh commit];
+                            shared_dispatched = true;
+                        }
+                        load_misses(misses);
                     }
-                    load_misses(misses);
                     if (prof) t_stage = std::chrono::steady_clock::now();
                     for (size_t i = 0; i < unique_experts.size(); ++i) {
                         e_to_slot[static_cast<size_t>(unique_experts[i])] = wave_slots[i];
@@ -2625,6 +2708,9 @@ struct Qwen4Model::Impl {
                     }
 
                     cb = [queue commandBuffer];
+                    if (mtlio_wait_val != 0ull) {
+                        [cb encodeWaitForEvent:cold_mtlio_event value:mtlio_wait_val];
+                    }
                     enc = [cb computeCommandEncoder];
                     Q4MoeNvfp4Params p{D, inter, K, static_cast<uint32_t>(cold_pool_slots)};
                     [enc setComputePipelineState:pso_moe_gu];
@@ -2663,7 +2749,17 @@ struct Qwen4Model::Impl {
                             auto now = std::chrono::steady_clock::now();
                             prof_cold_lru_ms += std::chrono::duration<double, std::milli>(now - t_stage).count();
                         }
-                        load_misses(misses);
+                        uint64_t wave_io_val = 0ull;
+                        if (!misses.empty() && cold_mtlio_active && misses.size() <= 32u) {
+                            auto tio0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                            if (prof) prof_cold_misses += misses.size();
+                            wave_io_val = submit_cold_misses_mtlio(lw, misses);
+                            if (prof) {
+                                prof_cold_pread_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tio0).count();
+                            }
+                        } else {
+                            load_misses(misses);
+                        }
                         if (prof) t_stage = std::chrono::steady_clock::now();
                         std::fill(e_to_slot.begin(), e_to_slot.end(), -1);
                         for (size_t i = 0; i < w_cnt; ++i) {
@@ -2675,6 +2771,9 @@ struct Qwen4Model::Impl {
                         }
 
                         cb = [queue commandBuffer];
+                        if (wave_io_val != 0ull) {
+                            [cb encodeWaitForEvent:cold_mtlio_event value:wave_io_val];
+                        }
                         enc = [cb computeCommandEncoder];
                         Q4MoeNvfp4Params p{D, inter, K, static_cast<uint32_t>(cold_pool_slots)};
                         [enc setComputePipelineState:pso_moe_gu];
@@ -2718,6 +2817,7 @@ struct Qwen4Model::Impl {
                         if (!last_wave) {
                             [enc endEncoding];
                             commit_and_wait(cb);
+                            check_cold_mtlio_status();
                             if (prof) {
                                 auto now = std::chrono::steady_clock::now();
                                 prof_moe_shared_gpu_ms += std::chrono::duration<double, std::milli>(now - t_stage).count();
@@ -2972,6 +3072,7 @@ struct Qwen4Model::Impl {
             if (prof && lw.moe_cold) {
                 [enc endEncoding];
                 commit_and_wait(cb);
+                check_cold_mtlio_status();
                 auto now = std::chrono::steady_clock::now();
                 prof_moe_shared_gpu_ms += std::chrono::duration<double, std::milli>(now - t_stage).count();
                 t_stage = now;
@@ -3149,6 +3250,7 @@ struct Qwen4Model::Impl {
             if (c > 0u) {
                 [enc endEncoding];
                 commit_and_wait(cb);
+                check_cold_mtlio_status();
                 cb = [queue commandBuffer];
                 enc = [cb computeCommandEncoder];
             }
@@ -3745,6 +3847,7 @@ struct Qwen4Model::Impl {
             throw std::runtime_error(std::string("Metal command buffer failed: ") +
                                      (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
         }
+        check_cold_mtlio_status();
     }
 };
 
@@ -3972,6 +4075,40 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         impl_->cold_pool_slots = mem_plan.cold_pool_slots;
         if (impl_->cold_moe_active) {
             impl_->cold_io_queue = dispatch_queue_create("warpgrid.qwen4.cold_io", DISPATCH_QUEUE_SERIAL);
+            bool disable_mtlio = false;
+            if (const char* env_nm = std::getenv("WARPGRID_Q4_NO_MTLIO")) {
+                disable_mtlio = (std::atoi(env_nm) != 0);
+            }
+            if (!disable_mtlio) {
+                if (@available(macOS 14.0, *)) {
+                    NSError* io_err = nil;
+                    MTLIOCommandQueueDescriptor* desc = [MTLIOCommandQueueDescriptor new];
+                    desc.type = MTLIOCommandQueueTypeConcurrent;
+                    desc.priority = MTLIOPriorityHigh;
+                    id<MTLIOCommandQueue> ioq = [impl_->dev newIOCommandQueueWithDescriptor:desc error:&io_err];
+                    id<MTLSharedEvent> ioev = [impl_->dev newSharedEvent];
+                    if (ioq != nil && ioev != nil && st.num_shards() > 0) {
+                        std::vector<id<MTLIOFileHandle>> handles(st.num_shards(), nil);
+                        bool all_ok = true;
+                        for (size_t si = 0; si < st.num_shards(); ++si) {
+                            NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:st.shard_path(si).c_str()]];
+                            handles[si] = [impl_->dev newIOFileHandleWithURL:url error:&io_err];
+                            if (handles[si] == nil) {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if (all_ok) {
+                            impl_->cold_mtlio_queue = ioq;
+                            impl_->cold_mtlio_event = ioev;
+                            impl_->cold_mtlio_handles = std::move(handles);
+                            impl_->cold_mtlio_active = true;
+                            fprintf(stderr, "[warpgrid-qwen4-metal] Cold-MoE MTLIOCommandQueue enabled (%zu shards)\n",
+                                    impl_->cold_mtlio_handles.size());
+                        }
+                    }
+                }
+            }
             if (const char* env_nc = std::getenv("WARPGRID_Q4_COLD_MOE_NOCACHE")) {
                 impl_->cold_moe_nocache = (std::atoi(env_nc) != 0);
             }
