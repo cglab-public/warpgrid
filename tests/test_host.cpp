@@ -8826,12 +8826,133 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
             vk_srv.forward_logits(&long_toks[64], 2, 64, lv, 0);
             EXPECT_EQ(vk_srv.vulkan_resident_submits(), sb_hit + 1);
             check_parity(lc, lv, "ext-cache-hit-rehydrate");
+
+            // 5) Compressed Vulkan resident KV (Q8 3.56x & Q4 5.33x): prefill + decode + ext-mirror/rehydrate
+            for (ink::KvCacheType kvt : {ink::KvCacheType::Q8, ink::KvCacheType::Q4}) {
+                ink::GenericTransformerModel vk_q;
+                vk_q.quiet = true;
+                vk_q.n_threads = 2;
+                vk_q.use_vulkan = true;
+                vk_q.vulkan_device = "auto";
+                vk_q.kv_type = kvt;
+                vk_q.load(path, 128, 64, 2);
+                EXPECT_EQ(vk_q.vulkan_resident_layers(), vk_q.cfg.num_layers);
+                EXPECT_TRUE(vk_q.vulkan_resident_has_head());
+                const char* want_fmt = (kvt == ink::KvCacheType::Q8) ? "Q8" : "Q4";
+                EXPECT_TRUE(std::strcmp(vk_q.vulkan_resident_kv_fmt_name(), want_fmt) == 0);
+                vk_q.set_slot_block_table(0, bt, 2);
+                std::vector<float> lq;
+                vk_q.forward_logits(long_toks.data(), 64, 0, lq, 0);
+                EXPECT_EQ(vk_q.vulkan_resident_submits(), (uint64_t)1);
+                for (int step = 0; step < 4; ++step) {
+                    const uint64_t sb = vk_q.vulkan_resident_submits();
+                    const int p = 64 + step;
+                    vk_q.forward_logits(&long_toks[(size_t)p], 1, p, lq, 0);
+                    EXPECT_EQ(vk_q.vulkan_resident_submits(), sb + 1);
+                }
+                // Re-hydrate block 0 from CPU pool into compressed GPU KV (tests upload_kv_range + download_kv_range)
+                vk_q.set_slot_block_table(0, bt_hit, 2);
+                const uint64_t sb_qhit = vk_q.vulkan_resident_submits();
+                vk_q.forward_logits(&long_toks[64], 2, 64, lq, 0);
+                EXPECT_EQ(vk_q.vulkan_resident_submits(), sb_qhit + 1);
+                const double cos_q = e7::cosine(lq.data(), lc.data(), R.nV);
+                const double cos_floor = (kvt == ink::KvCacheType::Q8) ? 0.999 : 0.99;
+                if (!(cos_q >= cos_floor)) {
+                    fprintf(stderr, "  [vk-resident-%s] mismatch: cos=%.6f < %.4f\n", want_fmt, cos_q, cos_floor);
+                    EXPECT_TRUE(false);
+                }
+            }
         }
 
         printf("  [vk-resident] %s (backend=%s, resident=%d/%d+head): prefill+4 decode+reset+server-ext PASS, 1 submit/token\n",
                s.arch.c_str(), vk.backend_name(), vk.vulkan_resident_layers(), vk.cfg.num_layers);
         std::remove(path.c_str());
     }
+}
+
+// ---- SPEC-04 Marco PC-1: Heterogeneous Multi-GPU Vulkan TP end-to-end parity vs 1-GPU Vulkan ----
+static void test_generic_vulkan_heterogeneous_tp_parity() {
+    std::vector<uint32_t> hw_gpus;
+    try {
+        warpgrid::vulkan::Instance inst("warpgrid-pc1-test");
+        hw_gpus = warpgrid::vulkan::resolve_vulkan_devices(inst.devices(), "all");
+    } catch (const std::exception& e) {
+        printf("  [vk-tp] skipping (%s)\n", e.what());
+        return;
+    }
+    if (hw_gpus.size() < 2) {
+        printf("  [vk-tp] skipping (only %zu HW Vulkan GPU present)\n", hw_gpus.size());
+        return;
+    }
+
+    e7::TinySpec s;
+    s.arch = "llama";
+    s.bias = false;
+    s.vk_all_quants = true;
+    s.seed = 9610;
+    const std::string path = e7::tmp_path("vk_tp_llama.gguf");
+    const e7::RefModel R = e7::build_tiny_gguf(s, path);
+
+    const std::string spec2 = std::to_string(hw_gpus[0]) + "," + std::to_string(hw_gpus[1]);
+    ink::GenericTransformerModel cpu, vk1, vktp;
+    cpu.quiet = vk1.quiet = vktp.quiet = true;
+    cpu.n_threads = vk1.n_threads = vktp.n_threads = 2;
+    cpu.q8_activations = false; // FP32 activations + F16 KV, matching vktp KV precision
+    vk1.use_vulkan = true;
+    vk1.vulkan_device = std::to_string(hw_gpus[0]);
+    vktp.use_vulkan = true;
+    vktp.vulkan_devices = spec2;
+    vktp.tp_force = true;
+
+    cpu.load(path, 64, 64, 2);
+    vk1.load(path, 64, 64, 2);
+    vktp.load(path, 64, 64, 2);
+
+    EXPECT_TRUE(std::strcmp(vktp.backend_name(), "vulkan-tp") == 0);
+    EXPECT_EQ(vktp.vulkan_tp_gpus(), 2);
+    EXPECT_EQ(vktp.vulkan_offloaded_matrices(), vk1.cfg.num_layers * 7 + 1);
+
+    auto toks = e7::test_tokens(11, R.nV, 9620);
+    std::vector<float> lc, l1, ltp;
+    auto check = [&](const char* tag) {
+        double max_cpu = 0.0, max_vk1 = 0.0, scale = 0.0;
+        int ac = 0, a1 = 0, atp = 0;
+        for (int v = 0; v < R.nV; ++v) {
+            max_cpu = std::max(max_cpu, (double)std::fabs(lc[(size_t)v] - ltp[(size_t)v]));
+            max_vk1 = std::max(max_vk1, (double)std::fabs(l1[(size_t)v] - ltp[(size_t)v]));
+            scale = std::max(scale, (double)std::fabs(l1[(size_t)v]));
+            if (lc[(size_t)v] > lc[(size_t)ac]) ac = v;
+            if (l1[(size_t)v] > l1[(size_t)a1]) a1 = v;
+            if (ltp[(size_t)v] > ltp[(size_t)atp]) atp = v;
+        }
+        const double cos_cpu = e7::cosine(ltp.data(), lc.data(), R.nV);
+        const double cos_vk1 = e7::cosine(ltp.data(), l1.data(), R.nV);
+        // Same F16 KV vs CPU FP32-act reference: strict < 1e-4; vs 1-GPU Vulkan (FP32 KV): cos > 0.99999 & identical argmax.
+        if (!(max_cpu < 1e-4 && cos_cpu > 0.999999 && max_vk1 <= 5e-3 * scale + 1e-4 && cos_vk1 > 0.99999 &&
+              atp == ac && atp == a1)) {
+            fprintf(stderr,
+                    "  [vk-tp] %s mismatch: max_cpu=%.3e cos_cpu=%.8f max_vk1=%.3e cos_vk1=%.8f argmax=%d vs cpu=%d vk1=%d\n",
+                    tag, max_cpu, cos_cpu, max_vk1, cos_vk1, atp, ac, a1);
+            EXPECT_TRUE(false);
+        }
+    };
+
+    // Prefill (7 tokens) + 4 decode steps: exact parity (< 1e-4 vs CPU F16-KV, cos > 0.999999 & identical argmax vs 1-GPU Vulkan)!
+    cpu.forward_logits(toks.data(), 7, 0, lc, 0);
+    vk1.forward_logits(toks.data(), 7, 0, l1, 0);
+    vktp.forward_logits(toks.data(), 7, 0, ltp, 0);
+    check("prefill");
+    for (int step = 0; step < 4; ++step) {
+        const int pos = 7 + step;
+        cpu.forward_logits(&toks[(size_t)pos], 1, pos, lc, 0);
+        vk1.forward_logits(&toks[(size_t)pos], 1, pos, l1, 0);
+        vktp.forward_logits(&toks[(size_t)pos], 1, pos, ltp, 0);
+        check("decode");
+    }
+
+    printf("  [vk-tp] 2-GPU heterogeneous TP (%s) vs CPU & 1-GPU Vulkan: prefill+4 decode PASS (max_err < 1e-4, identical argmax)\n",
+           vktp.vulkan_tp_plan_summary().c_str());
+    std::remove(path.c_str());
 }
 #endif
 
@@ -9924,6 +10045,7 @@ int main() {
     run_test("test_arm64_i8mm_and_4x8_neon_gemm_bit_exact", test_arm64_i8mm_and_4x8_neon_gemm_bit_exact);
 #ifdef WARPGRID_VULKAN
     run_test("test_generic_vulkan_resident_parity_and_single_submit", test_generic_vulkan_resident_parity_and_single_submit);
+    run_test("test_generic_vulkan_heterogeneous_tp_parity", test_generic_vulkan_heterogeneous_tp_parity);
 #endif
     run_test("test_generic_deepseek_v3_group_limited_routing", test_generic_deepseek_v3_group_limited_routing);
     run_test("test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64", test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64);
