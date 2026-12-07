@@ -34,8 +34,8 @@ CLI `c=1` (`61 in / 127 out`, `temp=0`): **`78.69 tok/s`** lossless (`96.99` w/ 
 | **`--fast-fp8`** (no spec) | `c=8` | 81.6 / 92.0 | 239.7 / 349.6 | **344.9 / 416.3** | 509.0 ms | **4.23× / 4.53×** |
 | **`--fast-fp8`** (no spec) | `c=32` | 77.4 / 87.0 | 237.3 / 339.0 | **353.0 / 402.1** | 1,415.9 ms | **4.56× / 4.62×** |
 | **`--fast-fp8`** (no spec) | `c=64` | 78.3 / 88.1 | 276.9 / 432.5 | **454.3 / 523.6** | **2,388.3 ms** *(4.44×↓)* | **5.80× / 5.94×** |
-| **`--fast-fp8` + `WARPGRID_Q4_NVFP4_HEAD=1`** | `c=1` | — | — | **90.8 / 111.8** | 264.1 ms | **+3.7%** vs `--fast-fp8` |
-| **`WARPGRID_Q4_NVFP4_DENSE=1`** *(opt-in)* | `c=1` | — | — | **90.5 / 121.3** | 360.2 ms | **+51.1%** vs Lossless |
+| **`--fast-fp8` + `WARPGRID_Q4_NVFP4_HEAD=1`** | `c=1 / 8 / 64` | — | — | **90.9 / 112.0** (`c=1`)<br>**343.5 / 413.1** (`c=8`)<br>**437.0 / 505.7** (`c=64`) | 264.8 ms / 501.9 ms / 2,548.7 ms | **+3.9%** (`c=1`), **+24%** (`c=64` via MPP) |
+| **`WARPGRID_Q4_NVFP4_DENSE=1`** *(opt-in)* | `c=1 / 32 / 64` | — | — | **90.5 / 121.3** (`c=1`)<br>**378.7 / 437.5** (`c=32`)<br>**506.7 / 581.4** (`c=64`) | 360.2 ms / 1,453.3 ms / **2,077.7 ms** | **+51.1%** (`c=1`), **3.24×** (`c=64` via MPP) |
 
 ### `Qwen4-35B-A3B` & `Inkling-2-Mini` — C++20 Code Generation + `DFlash 2 k=7` (`141566b` / `f40f766`)
 
@@ -64,7 +64,7 @@ Method: HTTP SSE `74 in / 128 out`, `temp=0`, `cached=0`, `--max-slots 64 --max-
 
 **Key `f40f766` + `141566b` Metal 4 optimizations:**
 - **Qwen4 Wave-2 (`f40f766`):** True single-CB batched decode (`forward_batch_decode_greedy` / `forward_batch_decode_logits`), `MTLDispatchTypeConcurrent` for all 30 GDN layers + 10 Full Attention layers (`T >= 8`), raised `dedup` active-expert indirect MoE threshold from `T < 16` to `T <= 64`.
-- **Qwen4 Wave-3 (`141566b`):** Unified multi-segment `encode_forward_hidden` powering **Ragged Batched Prefill** (`forward_ragged_prefill_greedy` + `qwen4_gather_rows_bf16_kernel`, packing up to `2,048` prompt tokens per CB), **Batched `DFlash 2` Verify** (`forward_batch_verify_greedy` / `forward_batch_verify_sampled` in 1 CB), and opt-in streaming GPU BF16→NVFP4 head/dense quantization (`WARPGRID_Q4_NVFP4_HEAD=1` / `WARPGRID_Q4_NVFP4_DENSE=1`).
+- **Qwen4 Wave-3 (`141566b` + MPP NVFP4 GEMM):** Unified multi-segment `encode_forward_hidden` powering **Ragged Batched Prefill** (`forward_ragged_prefill_greedy` + `qwen4_gather_rows_bf16_kernel`, packing up to `2,048` prompt tokens per CB), **Batched `DFlash 2` Verify** (`forward_batch_verify_greedy` / `forward_batch_verify_sampled` in 1 CB), opt-in streaming GPU BF16→NVFP4 head/dense quantization (`WARPGRID_Q4_NVFP4_HEAD=1` / `WARPGRID_Q4_NVFP4_DENSE=1`), **Metal 4 MPP `32×64×64` tiled NVFP4 GEMM** (`qwen4_linear_nvfp4_mpp64_kernel` for `M >= 4`), and NVFP4 `stack_linears` QKVZ/QKV+Idx fusion.
 - **Inkling Wave-2 (`f40f766`):** Extended batched MPP split-K attention (`did_batched_mpp_attn`) from `n_seq <= 8` verify-only to `n_seq <= 64, t_seq == 1` (`6,144 → 48` dispatches/step), plus bit-exact `sconv_static_batched_t1_kernel` (`6,144 → 96` dispatches/step).
 
 ---
