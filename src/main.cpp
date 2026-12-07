@@ -51,7 +51,6 @@ struct GenericRunOptions {
     int decode_threads = 0;
     bool cpu_pin = true;
     bool prewarm_mmap = false;
-    bool turbo_max = false;
     bool kv_int4 = false;
     bool kv_q8 = false;
     bool bench_mode = false;

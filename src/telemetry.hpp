@@ -1,9 +1,8 @@
 #pragma once
 #include "json.hpp"
 #include "runtime_profile.hpp"
-#ifdef _WIN32
 #include "win32_compat.hpp"
-#else
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -973,14 +972,14 @@ class OtlpExporter {
         if (::getaddrinfo(url_.host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
             return;
         }
-        int fd = -1;
+        socket_t fd = kInvalidSocket;
         for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
-            fd = static_cast<int>(::socket(p->ai_family, p->ai_socktype, p->ai_protocol));
-            if (fd < 0) continue;
+            fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+            if (fd == kInvalidSocket) continue;
 #ifdef _WIN32
             DWORD tv_ms = 2000;
-            ::setsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
-            ::setsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+            ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
 #else
             timeval tv{};
             tv.tv_sec = 2;
@@ -992,15 +991,11 @@ class OtlpExporter {
             ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
 #endif
             if (::connect(fd, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) break;
-#ifdef _WIN32
             ink::win32::close_socket(fd);
-#else
-            ::close(fd);
-#endif
-            fd = -1;
+            fd = kInvalidSocket;
         }
         ::freeaddrinfo(res);
-        if (fd < 0) return;
+        if (fd == kInvalidSocket) return;
 
         std::string host_hdr = (url_.host.find(':') != std::string::npos)
             ? ("[" + url_.host + "]") : url_.host;
@@ -1022,11 +1017,7 @@ class OtlpExporter {
         }
         char drain[256];
         (void)::recv(fd, drain, sizeof(drain), 0);
-#ifdef _WIN32
         ink::win32::close_socket(fd);
-#else
-        ::close(fd);
-#endif
     }
 
     void run_loop() {

@@ -37,6 +37,11 @@ using ssize_t = SSIZE_T;
 #define MSG_NOSIGNAL 0
 #endif
 
+namespace ink {
+using socket_t = SOCKET;
+inline constexpr socket_t kInvalidSocket = INVALID_SOCKET;
+}  // namespace ink
+
 namespace ink::win32 {
 
 // One-time Winsock2 initializer for HTTP server & OTLP telemetry on Windows.
@@ -48,8 +53,8 @@ inline bool ensure_winsock() {
     return ok;
 }
 
-inline int close_socket(int fd) {
-    return ::closesocket(static_cast<SOCKET>(fd));
+inline int close_socket(socket_t fd) {
+    return ::closesocket(fd);
 }
 
 inline uint64_t available_ram_bytes() {
@@ -91,7 +96,15 @@ inline void prefetch_memory(const void* addr, size_t bytes) {
 struct TurboMaxGuard {
     bool active = false;
     bool timer_1ms = false;
+    bool eco_modified_ = false;
+    HMODULE winmm_ = nullptr;
     DWORD prev_priority = NORMAL_PRIORITY_CLASS;
+
+    TurboMaxGuard() = default;
+    TurboMaxGuard(const TurboMaxGuard&) = delete;
+    TurboMaxGuard& operator=(const TurboMaxGuard&) = delete;
+    TurboMaxGuard(TurboMaxGuard&&) = delete;
+    TurboMaxGuard& operator=(TurboMaxGuard&&) = delete;
 
     void enable(bool quiet = false) {
         if (active) return;
@@ -117,13 +130,17 @@ struct TurboMaxGuard {
                 eco_off = (fn(self, 4, &pts, sizeof(pts)) != 0);
             }
         }
+        eco_modified_ = eco_off;
 
         const bool exec_ok = (SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) != 0);
 
-        HMODULE winmm = LoadLibraryA("winmm.dll");
-        if (winmm) {
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+        winmm_ = LoadLibraryExA("winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (winmm_) {
             using TimeBeginFn = UINT(WINAPI*)(UINT);
-            auto tbp = reinterpret_cast<TimeBeginFn>(GetProcAddress(winmm, "timeBeginPeriod"));
+            auto tbp = reinterpret_cast<TimeBeginFn>(GetProcAddress(winmm_, "timeBeginPeriod"));
             if (tbp && tbp(1) == 0) timer_1ms = true;
         }
 
@@ -141,17 +158,50 @@ struct TurboMaxGuard {
         if (!active) return;
         SetThreadExecutionState(ES_CONTINUOUS);
         if (prev_priority != 0) SetPriorityClass(GetCurrentProcess(), prev_priority);
-        if (timer_1ms) {
-            HMODULE winmm = GetModuleHandleA("winmm.dll");
-            if (winmm) {
-                using TimeEndFn = UINT(WINAPI*)(UINT);
-                auto tep = reinterpret_cast<TimeEndFn>(GetProcAddress(winmm, "timeEndPeriod"));
-                if (tep) tep(1);
+        if (eco_modified_) {
+            HMODULE k32 = GetModuleHandleA("kernel32.dll");
+            if (k32) {
+                struct PowerThrottlingState {
+                    ULONG Version;
+                    ULONG ControlMask;
+                    ULONG StateMask;
+                };
+                using SetProcInfoFn = BOOL(WINAPI*)(HANDLE, int, void*, DWORD);
+                auto fn = reinterpret_cast<SetProcInfoFn>(GetProcAddress(k32, "SetProcessInformation"));
+                if (fn) {
+                    PowerThrottlingState pts{1u, 0x0u, 0x0u};
+                    fn(GetCurrentProcess(), 4, &pts, sizeof(pts));
+                }
             }
+        }
+        if (timer_1ms && winmm_) {
+            using TimeEndFn = UINT(WINAPI*)(UINT);
+            auto tep = reinterpret_cast<TimeEndFn>(GetProcAddress(winmm_, "timeEndPeriod"));
+            if (tep) tep(1);
+        }
+        if (winmm_) {
+            FreeLibrary(winmm_);
+            winmm_ = nullptr;
         }
     }
 };
 
+}  // namespace ink::win32
+
+#else  // !_WIN32
+
+#include <unistd.h>
+#include <sys/socket.h>
+
+namespace ink {
+using socket_t = int;
+inline constexpr socket_t kInvalidSocket = -1;
+}  // namespace ink
+
+namespace ink::win32 {
+inline int close_socket(socket_t fd) {
+    return ::close(fd);
+}
 }  // namespace ink::win32
 
 #endif  // _WIN32

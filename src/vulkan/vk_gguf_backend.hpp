@@ -205,8 +205,8 @@ public:
 
     int prefill_min_t() const { return k_ ? static_cast<int>(k_->effective_prefill_min_t()) : prefill_min_t_; }
     void set_prefill_min_t(int t) {
-        prefill_min_t_ = t;
-        if (k_) k_->prefill_min_t = static_cast<uint32_t>(t);
+        prefill_min_t_ = std::max(0, t);
+        if (k_) k_->prefill_min_t = static_cast<uint32_t>(prefill_min_t_);
     }
 
     bool ready() const { return ctx_ != nullptr; }

@@ -607,6 +607,7 @@ public:
     int32_t think_end_id_ = -1;
     void set_think_tokens(int32_t t_id, int32_t te_id) { think_id_ = t_id; think_end_id_ = te_id; }
     bool ngram_in_thinking(int slot_id = 0) const {
+        std::lock_guard<std::mutex> lk(mu_);
         if (slot_id < 0 || slot_id >= (int)ngram_gate_.size()) return false;
         return ngram_gate_[(size_t)slot_id].in_thinking;
     }
@@ -655,6 +656,8 @@ public:
     void load(const std::string& path, int max_seq = 32768, int max_chunk = 512, int n_slots = 4) {
         std::lock_guard<std::mutex> lk(mu_);
         const auto load_t0 = std::chrono::steady_clock::now();
+        think_id_ = -1;
+        think_end_id_ = -1;
         std::string file = path;
         std::error_code ec;
         if (std::filesystem::is_directory(path, ec)) {
@@ -697,11 +700,27 @@ public:
             if (tok_arr) {
                 for (size_t i = 0; i < tok_arr->size(); ++i) {
                     const std::string& s = (*tok_arr)[i];
-                    if (s == "<think>" || s == "<|content_thinking|>") {
+                    if (s == "<think>") {
                         think_id_ = (int32_t)i;
                     } else if (s == "</think>") {
                         think_end_id_ = (int32_t)i;
                     }
+                }
+            }
+        }
+        {
+            bool has_qkv_bias = false;
+            for (const auto& L : layers) {
+                if (!L.bq.empty() || !L.bk.empty() || !L.bv.empty()) {
+                    has_qkv_bias = true;
+                    break;
+                }
+            }
+            if ((use_vulkan || !vulkan_devices.empty()) && has_qkv_bias && kv_type == KvCacheType::Q4) {
+                kv_type = KvCacheType::Q8;
+                if (!quiet) {
+                    fprintf(stderr, "[generic-vulkan] Detected QKV-bias outlier architecture (%s): auto-upgraded KV cache to Q8 for coherence and SSD cache parity\n",
+                            cfg.arch.c_str());
                 }
             }
         }
@@ -848,8 +867,8 @@ public:
                 const int target_dec = (phys_p >= 4) ? std::min(8, phys_p) : std::min(8, std::max(4, phys_all));
                 eff_dec = std::clamp(target_dec, 1, pool_.size());
             }
-            const bool dec_pin = cpu_pin && (eff_dec <= phys_cores);
-            use_decode_pool_ = (eff_dec != pool_.size()) || (!dec_pin && cpu_pin);
+            const bool dec_pin = cpu_pin && (phys_cores <= 0 || eff_dec <= phys_cores);
+            use_decode_pool_ = (eff_dec != pool_.size()) || (dec_pin != pool_.pinned());
             if (use_decode_pool_) {
                 decode_pool_.resize(eff_dec, dec_pin);
             } else {
@@ -2386,7 +2405,6 @@ private:
                 break;
             }
         }
-        if (cfg.arch == "qwen2") has_qkv_bias = true;
         if (has_qkv_bias && kv_type == KvCacheType::Q4) {
             kv_type = KvCacheType::Q8;
             if (!quiet) {
@@ -2401,6 +2419,7 @@ private:
         int gpu_kv_seq = 0;
         uint64_t kv_per_layer = 0;
         warpgrid::vulkan::VkKvFmt gpu_kv_fmt = warpgrid::vulkan::VkKvFmt::F32;
+        size_t chosen_kl = 0;
         if (!cfg.is_mla && cfg.expert_count == 0 && !layers.empty() && kvd > 0 && req_max_seq > 0 &&
             cfg.head_dim % 4 == 0 && cfg.head_dim <= (int)warpgrid::vulkan::spirv::kAttnMaxHeadDim) {
             // Keep resident KV within <= 25% (F32), <= 33% (Q8), or <= 40% (Q4) of Vulkan budget and
@@ -2464,11 +2483,13 @@ private:
                 return false;
             };
             // Budget partial resident layers: search downward from max_w_layers to prevent the
-            // 32/32 -> 0/32 all-or-nothing cliff, prioritizing offloading the LM head when budget permits.
+            // 32/32 -> 0/32 all-or-nothing cliff, prioritizing offloading the LM head when all layers fit.
             bool picked = false;
             for (size_t kl = max_w_layers; kl >= 1; --kl) {
-                if (try_pick(kl, head_w_est)) {
+                const uint64_t extra = (kl == layers.size()) ? head_w_est : 0ull;
+                if (try_pick(kl, extra)) {
                     picked = true;
+                    chosen_kl = kl;
                     break;
                 }
             }
@@ -2476,13 +2497,16 @@ private:
                 for (size_t kl = max_w_layers; kl >= 1; --kl) {
                     if (try_pick(kl, 0ull)) {
                         picked = true;
+                        chosen_kl = kl;
                         break;
                     }
                 }
             }
         }
         uint64_t kv_reserved = 0;
+        const size_t upload_limit = (chosen_kl > 0) ? chosen_kl : layers.size();
         for (size_t l = 0; l < layers.size(); ++l) {
+            if (chosen_kl > 0 && l >= upload_limit && kv_reserved > 0) break;
             const GenericLayer& L = layers[l];
             VkLayerIds& id = vk_ids_[l];
             // Check if keeping KV headroom for already-resident layers + this layer fits.

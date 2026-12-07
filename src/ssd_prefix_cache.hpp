@@ -13,7 +13,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #ifndef O_NOFOLLOW
-#define O_NOFOLLOW 0
+#define O_NOFOLLOW 0x10000000 // handled by open_bin_fd_win32 via FILE_FLAG_OPEN_REPARSE_POINT
 #endif
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -416,9 +416,102 @@ class SsdPrefixCacheStore {
 #endif
     }
 
+    static void touch_fd(int fd) {
+#ifdef _WIN32
+        HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+        if (h != INVALID_HANDLE_VALUE) {
+            FILETIME ft{};
+            GetSystemTimeAsFileTime(&ft);
+            SetFileTime(h, nullptr, &ft, &ft);
+        }
+#else
+        ::futimens(fd, nullptr);
+#endif
+    }
+
+    static void touch_path(const std::string& path_u8) {
+#ifdef _WIN32
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, path_u8.c_str(), -1, nullptr, 0);
+        if (wlen > 0) {
+            std::wstring wpath((size_t)wlen, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, path_u8.c_str(), -1, wpath.data(), wlen);
+            wpath.pop_back();
+            HANDLE h = CreateFileW(wpath.c_str(), FILE_WRITE_ATTRIBUTES,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                BY_HANDLE_FILE_INFORMATION info{};
+                if (GetFileInformationByHandle(h, &info) && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                    FILETIME ft{};
+                    GetSystemTimeAsFileTime(&ft);
+                    SetFileTime(h, nullptr, &ft, &ft);
+                }
+                CloseHandle(h);
+            }
+        }
+#else
+        ::utimensat(AT_FDCWD, path_u8.c_str(), nullptr, 0);
+#endif
+    }
+
+#ifdef _WIN32
+    static int open_bin_fd_win32(const std::string& path_u8, int flags, int /*mode*/ = 0600) {
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, path_u8.c_str(), -1, nullptr, 0);
+        if (wlen <= 0) return -1;
+        std::wstring wpath((size_t)wlen, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, path_u8.c_str(), -1, wpath.data(), wlen);
+        wpath.pop_back();
+
+        DWORD access = 0;
+        if ((flags & O_ACCMODE) == O_RDONLY) {
+            access = GENERIC_READ;
+        } else if ((flags & O_ACCMODE) == O_WRONLY) {
+            access = GENERIC_WRITE;
+        } else if ((flags & O_ACCMODE) == O_RDWR) {
+            access = GENERIC_READ | GENERIC_WRITE;
+        }
+
+        DWORD disposition = OPEN_EXISTING;
+        if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+            disposition = CREATE_NEW;
+        } else if (flags & O_CREAT) {
+            disposition = (flags & O_TRUNC) ? CREATE_ALWAYS : OPEN_ALWAYS;
+        } else if (flags & O_TRUNC) {
+            disposition = TRUNCATE_EXISTING;
+        }
+
+        HANDLE h = CreateFileW(
+            wpath.c_str(), access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, disposition,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) return -1;
+
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(h, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            CloseHandle(h);
+            return -1;
+        }
+
+        int osf_flags = _O_BINARY;
+        if ((flags & O_ACCMODE) == O_RDONLY) osf_flags |= _O_RDONLY;
+        else if ((flags & O_ACCMODE) == O_WRONLY) osf_flags |= _O_WRONLY;
+        else osf_flags |= _O_RDWR;
+
+        int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), osf_flags);
+        if (fd < 0) {
+            CloseHandle(h);
+            return -1;
+        }
+        return fd;
+    }
+#endif
+
     static int open_bin_fd(const std::string& path, int flags, int mode = 0600) {
 #ifdef _WIN32
-        return _open(path.c_str(), flags | _O_BINARY, mode);
+        return open_bin_fd_win32(path, flags, mode);
 #else
         return ::open(path.c_str(), flags, mode);
 #endif
@@ -1033,9 +1126,7 @@ private:
         for (uint64_t i = 0; i < k; ++i) {
             count_io(false, stripe_dir_index(h, i), sizeof(SsdStripeHeader) + hdrs[i].stripe_bytes);
         }
-#ifndef _WIN32
-        ::futimens(fds[0], nullptr); // LRU touch (best effort): eviction ranks a group by its newest mtime
-#endif
+        touch_fd(fds[0]); // LRU touch (best effort): eviction ranks a group by its newest mtime
         out = std::move(tmp);
         return true;
     }
@@ -1123,9 +1214,7 @@ private:
             return false;
         }
         count_io(false, 0, file_size);
-#ifndef _WIN32
-        ::utimensat(AT_FDCWD, path.c_str(), nullptr, 0); // LRU touch (best effort) so eviction is not FIFO
-#endif
+        touch_path(path.string()); // LRU touch (best effort) so eviction is not FIFO
         out = std::move(tmp);
         return true;
     }

@@ -84,16 +84,23 @@ struct Table {
     HMODULE dll = nullptr;
 
     Table() {
-        dll = LoadLibraryA("vulkan-1.dll");
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+        dll = LoadLibraryExA("vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!dll) throw std::runtime_error("WarpGrid Vulkan: failed to load vulkan-1.dll (install GPU driver)");
 #define WG_LOAD(fn) p_##fn = reinterpret_cast<PFN_##fn>(GetProcAddress(dll, #fn));
         WG_VK_SYM_LIST(WG_LOAD)
 #undef WG_LOAD
-        if (!p_vkCreateInstance || !p_vkGetInstanceProcAddr) {
-            FreeLibrary(dll);
-            dll = nullptr;
-            throw std::runtime_error("WarpGrid Vulkan: vulkan-1.dll missing core entry points");
+#define WG_CHECK(fn) \
+        if (std::strcmp(#fn, "vkEnumerateInstanceVersion") != 0 && !p_##fn) { \
+            std::string sym = #fn; \
+            FreeLibrary(dll); \
+            dll = nullptr; \
+            throw std::runtime_error("WarpGrid Vulkan: vulkan-1.dll missing required symbol " + sym); \
         }
+        WG_VK_SYM_LIST(WG_CHECK)
+#undef WG_CHECK
     }
 };
 

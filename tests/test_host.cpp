@@ -10468,6 +10468,16 @@ static void test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin() {
         m_smt.load(gguf_path, 256, 32, 2);
         EXPECT_EQ(m_smt.decode_pool_size(), phys + 2);
         EXPECT_TRUE(!m_smt.decode_pool_pinned());
+
+        if (phys >= 2) {
+            ink::GenericTransformerModel m_pin;
+            m_pin.quiet = true;
+            m_pin.cpu_pin = true;
+            m_pin.decode_threads = 2; // <= physical cores
+            m_pin.load(gguf_path, 256, 32, 2);
+            EXPECT_EQ(m_pin.decode_pool_size(), 2);
+            EXPECT_TRUE(m_pin.decode_pool_pinned());
+        }
     }
 
     // 3) Live C99 Accelerator / NPU Plugin ABI v1 (dlopen + upload_matrix + matmul_f32 + parity + error paths).

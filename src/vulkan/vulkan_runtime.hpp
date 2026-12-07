@@ -293,6 +293,22 @@ private:
         d.has_external_memory_host = has_ext(exts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
         d.has_external_memory_dma_buf = has_ext(exts, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
         if (d.has_cooperative_matrix) {
+#ifndef VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR
+#define VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR static_cast<VkStructureType>(1000506001)
+#endif
+            struct CoopMatProp {
+                VkStructureType sType;
+                void* pNext;
+                uint32_t MSize;
+                uint32_t NSize;
+                uint32_t KSize;
+                uint32_t AType;
+                uint32_t BType;
+                uint32_t CType;
+                uint32_t ResultType;
+                VkBool32 saturatingAccumulation;
+                uint32_t scope;
+            };
             typedef VkResult (VKAPI_PTR *PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_t)(
                 VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount, void* pProperties);
             auto fn_coop = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_t>(
@@ -300,25 +316,24 @@ private:
             if (fn_coop) {
                 uint32_t num_props = 0;
                 if (fn_coop(pd, &num_props, nullptr) == VK_SUCCESS && num_props > 0) {
-#ifdef VK_KHR_cooperative_matrix
-                    std::vector<VkCooperativeMatrixPropertiesKHR> props(num_props);
+                    std::vector<CoopMatProp> props(num_props);
                     for (auto& p : props) {
                         p.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
                         p.pNext = nullptr;
                     }
                     if (fn_coop(pd, &num_props, props.data()) == VK_SUCCESS) {
                         for (uint32_t i = 0; i < num_props; ++i) {
-                            const uint32_t atype = static_cast<uint32_t>(props[i].AType);
-                            const uint32_t btype = static_cast<uint32_t>(props[i].BType);
-                            if (atype == 0 || btype == 0) d.coopmat_fp16 = true;
-                            if (atype == 1000141000u || btype == 1000141000u) d.coopmat_bf16 = true;
-                            if (atype == 1000491002u || atype == 1000491003u ||
-                                btype == 1000491002u || btype == 1000491003u) d.coopmat_fp8 = true;
+                            const uint32_t atype = props[i].AType;
+                            const uint32_t btype = props[i].BType;
+                            const uint32_t scope = props[i].scope;
+                            // Require subgroup scope (VK_SCOPE_SUBGROUP_KHR = 3) and matching AType == BType
+                            if (scope == 3u && atype == btype) {
+                                if (atype == 0) d.coopmat_fp16 = true;
+                                if (atype == 1000141000u) d.coopmat_bf16 = true;
+                                if (atype == 1000491002u || atype == 1000491003u) d.coopmat_fp8 = true;
+                            }
                         }
                     }
-#else
-                    (void)fn_coop;
-#endif
                 }
             }
         }
