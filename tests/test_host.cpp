@@ -9716,6 +9716,45 @@ static void test_thinking_budget_qwen4_prompt_open_and_close_tag() {
     EXPECT_TRUE(!ink_tr.in_thinking);
 }
 
+static void test_lifecycle_list_and_inspect_instances() {
+    std::string dir = e7::tmp_path("list_instances_dir");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    EXPECT_TRUE(ink::list_instances(dir).empty());
+
+    ink::ensure_state_dir(dir);
+    ink::LifecyclePaths pa(dir, "alpha");
+    ink::LifecyclePaths pb(dir, "beta");
+    int self_pid = static_cast<int>(::getpid());
+    long long self_epoch = ink::process_start_epoch(self_pid);
+    EXPECT_TRUE(self_epoch > 0);
+    EXPECT_TRUE(ink::write_pid_file(pa.pid_file(), self_pid));
+    EXPECT_TRUE(ink::write_state(pa.state_file(), "/tmp/m1", {"--model", "/tmp/m1", "--port", "18083"}, false, self_epoch));
+    EXPECT_TRUE(ink::write_state(pb.state_file(), "/tmp/m2", {"--model", "/tmp/m2", "--port", "8888"}, false, 12345));
+    {
+        std::ofstream lf(pa.log_file());
+        lf << "log\n";
+    }
+
+    auto names = ink::list_instances(dir);
+    EXPECT_EQ(names.size(), static_cast<size_t>(2));
+    EXPECT_EQ(names[0], std::string("alpha"));
+    EXPECT_EQ(names[1], std::string("beta"));
+
+    auto sa = ink::inspect_instance(dir, "alpha");
+    EXPECT_TRUE(sa.running);
+    EXPECT_EQ(sa.pid, self_pid);
+    EXPECT_EQ(sa.port, std::string("18083"));
+    EXPECT_EQ(sa.model, std::string("/tmp/m1"));
+
+    auto sb = ink::inspect_instance(dir, "beta");
+    EXPECT_TRUE(!sb.running);
+    EXPECT_EQ(sb.port, std::string("8888"));
+    EXPECT_EQ(sb.model, std::string("/tmp/m2"));
+
+    std::filesystem::remove_all(dir, ec);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -9878,6 +9917,7 @@ int main() {
     run_test("test_lifecycle_lock_fd_has_cloexec", test_lifecycle_lock_fd_has_cloexec);
     run_test("test_version_and_health_json", test_version_and_health_json);
     run_test("test_thinking_budget_qwen4_prompt_open_and_close_tag", test_thinking_budget_qwen4_prompt_open_and_close_tag);
+    run_test("test_lifecycle_list_and_inspect_instances", test_lifecycle_list_and_inspect_instances);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

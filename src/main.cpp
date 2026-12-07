@@ -305,6 +305,8 @@ static std::string self_exe_path() {
 static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
     std::string state_dir = ink::default_state_dir();
     std::string instance = "default";
+    bool instance_explicit = false;
+    bool show_all = false;
     std::string model_dir;
     std::string served_name;
     int port = 8888;
@@ -316,7 +318,8 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
     for (int i = 0; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--state-dir" && i + 1 < argc) state_dir = argv[++i];
-        else if (a == "--instance" && i + 1 < argc) instance = argv[++i];
+        else if (a == "--instance" && i + 1 < argc) { instance = argv[++i]; instance_explicit = true; }
+        else if (a == "--all" || a == "-a") show_all = true;
         else if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--served-model-name" && i + 1 < argc) served_name = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
@@ -324,7 +327,7 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
         else if (a == "--tail" && i + 1 < argc) tail_n = std::stoi(argv[++i]);
         else if (a == "--start-timeout-ms" && i + 1 < argc) start_timeout_ms = std::stoi(argv[++i]);
         else if (a == "--help" || a == "-h") {
-            fprintf(stderr, "Usage: %s <start|stop|status|restart|logs> [--state-dir DIR] [--instance NAME] [--model DIR] [--port N] [--served-model-name NAME] [--tail N] [-f]\n", "warpgrid");
+            fprintf(stderr, "Usage: %s <start|stop|status|restart|logs|list|ps> [--state-dir DIR] [--instance NAME] [--all] [--model DIR] [--port N] [--served-model-name NAME] [--start-timeout-ms MS] [--tail N] [-f]\n", "warpgrid");
             return 0;
         } else if (a == "--api-key") {
             if (i + 1 >= argc || argv[i + 1][0] == '\0') {
@@ -452,27 +455,51 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
         printf("Stopped warpgrid (pid %d)\n", pid);
         return 0;
     }
+    auto print_instance_list = [&]() -> int {
+        auto names = ink::list_instances(state_dir);
+        if (names.empty()) {
+            printf("No warpgrid instances found in %s\n", state_dir.c_str());
+            return (cmd == "status") ? 1 : 0;
+        }
+        int running_count = 0;
+        printf("%-20s %-10s %-8s %-7s %s\n", "INSTANCE", "STATUS", "PID", "PORT", "MODEL");
+        for (const auto& name : names) {
+            auto info = ink::inspect_instance(state_dir, name);
+            if (info.running) ++running_count;
+            std::string pid_str = info.running ? std::to_string(info.pid) : "-";
+            std::string port_str = info.port.empty() ? "-" : info.port;
+            std::string model_str = info.model.empty() ? "-" : info.model;
+            printf("%-20s %-10s %-8s %-7s %s\n",
+                   info.name.c_str(),
+                   info.running ? "running" : "stopped",
+                   pid_str.c_str(),
+                   port_str.c_str(),
+                   model_str.c_str());
+        }
+        return (cmd == "status" && running_count == 0) ? 1 : 0;
+    };
+
+    if (cmd == "list" || cmd == "ps") {
+        return print_instance_list();
+    }
     if (cmd == "status") {
-        int pid = 0;
-        long long status_epoch = 0;
-        std::vector<std::string> status_argv; std::string status_model;
-        ink::read_state(paths.state_file(), status_argv, status_model, nullptr, &status_epoch);
-        if (!ink::read_pid_file(paths.pid_file(), pid) || !identity_matches(pid, status_epoch)) {
+        if (show_all) {
+            return print_instance_list();
+        }
+        auto info = ink::inspect_instance(state_dir, instance);
+        if (!info.running) {
+            if (!instance_explicit) {
+                auto names = ink::list_instances(state_dir);
+                if (!names.empty()) {
+                    return print_instance_list();
+                }
+            }
             printf("warpgrid (%s) is not running\n", instance.c_str());
             return 1;
         }
-        printf("warpgrid (%s) is running (pid %d)\n", instance.c_str(), pid);
-        std::vector<std::string> argv_state; std::string model_dir2;
-        if (ink::read_state(paths.state_file(), argv_state, model_dir2)) {
-            for (size_t i = 0; i < argv_state.size(); ++i) {
-                if (argv_state[i] == "--port" && i + 1 < argv_state.size()) {
-                    printf("  port: %s\n", argv_state[i + 1].c_str());
-                }
-                if (argv_state[i] == "--model" && i + 1 < argv_state.size()) {
-                    printf("  model: %s\n", argv_state[i + 1].c_str());
-                }
-            }
-        }
+        printf("warpgrid (%s) is running (pid %d)\n", instance.c_str(), info.pid);
+        if (!info.port.empty()) printf("  port: %s\n", info.port.c_str());
+        if (!info.model.empty()) printf("  model: %s\n", info.model.c_str());
         return 0;
     }
     if (cmd == "restart") {
@@ -611,7 +638,7 @@ int main(int argc, char** argv) {
             printf("warpgrid %s\n", ink::warpgrid_version());
             return 0;
         }
-        if (cmd == "start" || cmd == "stop" || cmd == "status" || cmd == "restart" || cmd == "logs") {
+        if (cmd == "start" || cmd == "stop" || cmd == "status" || cmd == "restart" || cmd == "logs" || cmd == "list" || cmd == "ps") {
             return run_lifecycle(cmd, argc - 2, argv + 2);
         }
     }
@@ -786,8 +813,16 @@ int main(int argc, char** argv) {
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
                     "  --spec-ngram           GGUF engine: zero-RAM lossless prompt-lookup N-gram speculative decoding\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
-                    "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2\n",
-                    argv[0]);
+                    "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2\n"
+                    "  --version, -V          Print warpgrid version and exit\n"
+                    "\nDaemon lifecycle subcommands:\n"
+                    "  %s start   --model <dir> [--instance NAME] [--port N] [--start-timeout-ms MS] [server options...]\n"
+                    "  %s stop    [--instance NAME]\n"
+                    "  %s restart [--instance NAME] [--api-key KEY] [--start-timeout-ms MS]\n"
+                    "  %s status  [--instance NAME | --all]\n"
+                    "  %s list    (or ps) List all instances in --state-dir\n"
+                    "  %s logs    [--instance NAME] [--tail N] [-f]\n",
+                    argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
             return 0;
         }
         else if (a == "--fast-fp8") {
