@@ -47,6 +47,7 @@ struct GenericRunOptions {
     int max_chunk = 512;
     int max_slots = 8;
     int cpu_threads = 0;
+    bool cpu_pin = true;
     bool kv_int4 = false;
     bool kv_q8 = false;
     bool bench_mode = false;
@@ -85,6 +86,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     ink::GenericTransformerModel model;
     model.kv_type = o.kv_int4 ? ink::KvCacheType::Q4 : (o.kv_q8 ? ink::KvCacheType::Q8 : ink::KvCacheType::F16);
     model.n_threads = o.cpu_threads;
+    model.cpu_pin = o.cpu_pin;
     model.use_vulkan = o.use_vulkan;
     model.vulkan_device = o.vulkan_device;
     model.vulkan_devices = o.vulkan_devices;
@@ -676,6 +678,7 @@ int main(int argc, char** argv) {
     std::string vulkan_devices;
     bool tp_force = false;
     int cpu_threads = 0;
+    bool cpu_pin = true;
     std::string cpu_isa = "auto";
     int cpu_moe_max_m = -1;
     std::string ssd_cache_dir;
@@ -793,6 +796,8 @@ int main(int argc, char** argv) {
         else if (a == "--tp-force") tp_force = true;
         else if (a == "--ram-budget" && i + 1 < argc) ram_budget_gb = std::stod(argv[++i]);
         else if (a == "--cpu-threads" && i + 1 < argc) cpu_threads = std::stoi(argv[++i]);
+        else if (a == "--cpu-pin") cpu_pin = true;
+        else if (a == "--no-cpu-pin") cpu_pin = false;
         else if (a == "--cpu-isa" && i + 1 < argc) cpu_isa = argv[++i];
         else if (a == "--cpu-moe-max-m" && i + 1 < argc) cpu_moe_max_m = std::stoi(argv[++i]);
         else if (a == "--ssd-cache" && i + 1 < argc) ssd_cache_dir = argv[++i];
@@ -824,6 +829,7 @@ int main(int argc, char** argv) {
                     "  --spec-ngram           GGUF engine: zero-RAM lossless prompt-lookup N-gram speculative decoding\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
                     "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2\n"
+                    "  --cpu-pin / --no-cpu-pin Pin CPU workers to P-cores & NUMA-interleaved topology (default: on)\n"
                     "  --version, -V          Print warpgrid version and exit\n"
                     "\nDaemon lifecycle subcommands:\n"
                     "  %s start   --model <dir> [--instance NAME] [--port N] [--start-timeout-ms MS] [server options...]\n"
@@ -1113,6 +1119,7 @@ int main(int argc, char** argv) {
                 o.max_chunk = max_chunk;
                 o.max_slots = max_slots;
                 o.cpu_threads = cpu_threads;
+                o.cpu_pin = cpu_pin;
                 o.kv_int4 = kv_int4;
                 o.kv_q8 = kv_q8;
                 o.bench_mode = bench_mode;
