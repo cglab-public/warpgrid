@@ -296,7 +296,7 @@ Optional authentication: pass `--api-key <key>` or set `WARPGRID_API_KEY=<key>` 
 
 ## License
 
-MIT
+Apache License 2.0 — see [LICENSE](LICENSE).
 
 
 ## Community Benchmarks
