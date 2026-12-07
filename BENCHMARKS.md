@@ -101,7 +101,8 @@ Measured as `c / step_ms` once all `c` slots are saturated (`v0.7.3` `aedb222`; 
 
 ## 3. Small-Box Footnote — Apple M4 Mac mini (16 GB)
 
-- **`Qwen4-35B-A3B-Q3` (`Q3_G32_SYM_FP8`, `3.25 bpw`, `cos=0.986`, wired LRU + `--ssd-cache`, zero swap):** **`13.5 tok/s`** HTTP / **`15.8 tok/s`** pure decode, **131K context**, **5/5 tool-call PASS** (`30.3 tok/s` on `Q2_G32` 100% RAM).
+- **`Qwen4-35B-A3B-Q3` (`Q3_G32_SYM_FP8`, `3.25 bpw`, `cos=0.986`, wired LRU + `MTLIOCommandQueue` + `--ssd-cache`, zero swap):** **`13.5 tok/s`** HTTP / **`15.8 tok/s`** pure decode at **131K context**, **5/5 tool-call PASS** (`30.3 tok/s` on `Q2_G32` 100% RAM).
+- **`Qwen4-35B-A3B-Q3` Extended Context (`QSA Sparse KV NVMe Offload`, `--fast-fp8 --max-slots 1`, auto-enabled above 131K):** **512K context** (`idx_comp_k=0.31 GiB`, est KV `0.43 GiB`, expands Cold-MoE pool from `5,218` → **`7,071` hot experts / `8.42 GiB`**; `9.37 tok/s` cold-start `--bench`, **2/2 needle-in-a-haystack PASS** at 6,045 tok @ 15% & 18,190 tok @ 35%) and **1M context** (`--max-seq-len 1048576`, `idx_comp_k=0.63 GiB`, `6,808` hot experts / `8.10 GiB`, `11.25 tok/s` `--bench` decode).
 - **`Inkling-2-Mini-Q3` (`Q3Core/Q2Outer`, `--kv-int4` + `--ssd-cache`):** **`15.5 tok/s`** @ 16K (`131,072` ctx in `1.56 GiB` KV), **`585–850 ms`** 15K NVMe prefix restore.
 
 ---

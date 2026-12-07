@@ -10162,6 +10162,51 @@ static void test_hw_affinity_topology_hugepages_and_dual_drain() {
     }
 }
 
+static void test_qwen4_kv_nvme_512k_1m_memory_plan() {
+    ink::Qwen4MetalMemoryPlanInput in;
+    in.phys_ram_gib = 16.0;
+    in.gpu_ws_gib = 10.7;
+    in.dense_gib = 5.30;
+    in.fp8_dense_saved_gib = 2.25;
+    in.embed_gib = 0.95;
+    in.ple_table_gib = 3.0;
+    in.moe_gib = 12.19;
+    in.expert_bytes = 1277952;
+    in.num_layers = 40;
+    in.num_linear_layers = 30;
+    in.num_full_layers = 10;
+    in.num_experts_per_layer = 256;
+    in.num_kv_heads = 2;
+    in.head_dim = 256;
+    in.indexer_head_dim = 128;
+    in.indexer_compress_ratio = 4;
+    in.linear_num_value_heads = 32;
+    in.linear_key_head_dim = 128;
+    in.linear_value_head_dim = 128;
+    in.requested_slots = 1;
+    in.requested_chunk = 2048;
+    in.fast_fp8_flag = true;
+
+    in.requested_seq = 131072;
+    auto p131 = ink::plan_qwen4_metal_memory(in);
+    EXPECT_TRUE(!p131.kv_nvme);
+    EXPECT_EQ(p131.final_seq, 131072);
+
+    in.requested_seq = 524288;
+    auto p512 = ink::plan_qwen4_metal_memory(in);
+    EXPECT_TRUE(p512.kv_nvme);
+    EXPECT_EQ(p512.final_seq, 524288);
+    EXPECT_TRUE(p512.est_kv_gib < 0.8);
+    EXPECT_TRUE(p512.cold_pool_slots > p131.cold_pool_slots + 1000);
+
+    in.requested_seq = 1048576;
+    auto p1m = ink::plan_qwen4_metal_memory(in);
+    EXPECT_TRUE(p1m.kv_nvme);
+    EXPECT_EQ(p1m.final_seq, 1048576);
+    EXPECT_TRUE(p1m.est_kv_gib < 1.2);
+    EXPECT_TRUE(p1m.cold_pool_slots > p131.cold_pool_slots + 1000);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -10329,6 +10374,7 @@ int main() {
     run_test("test_lifecycle_list_and_inspect_instances", test_lifecycle_list_and_inspect_instances);
     run_test("test_hw_affinity_topology_hugepages_and_dual_drain", test_hw_affinity_topology_hugepages_and_dual_drain);
     run_test("test_retired_model_families_explicitly_blocked", test_retired_model_families_explicitly_blocked);
+    run_test("test_qwen4_kv_nvme_512k_1m_memory_plan", test_qwen4_kv_nvme_512k_1m_memory_plan);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

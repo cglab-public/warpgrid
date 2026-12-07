@@ -3962,6 +3962,7 @@ __global__ void qwen4_qsa_topk_groups_kernel(
         __syncthreads();
     }
     float lo = s_val[0];
+    __syncthreads();
     s_val[threadIdx.x] = local_max;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
@@ -3969,6 +3970,7 @@ __global__ void qwen4_qsa_topk_groups_kernel(
         __syncthreads();
     }
     float hi = s_val[0];
+    __syncthreads();
 
     for (int it = 0; it < 24; ++it) {
         float mid = 0.5f * (lo + hi);
@@ -3984,6 +3986,7 @@ __global__ void qwen4_qsa_topk_groups_kernel(
         }
         if (s_idx[0] >= rem_budget) lo = mid;
         else hi = mid;
+        __syncthreads();
     }
     float thresh = lo;
 
@@ -5161,6 +5164,7 @@ __global__ void qwen4_qsa_topk_groups_dpos_kernel(
         __syncthreads();
     }
     float lo = s_val[0];
+    __syncthreads();
     s_val[threadIdx.x] = local_max;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
@@ -5168,6 +5172,7 @@ __global__ void qwen4_qsa_topk_groups_dpos_kernel(
         __syncthreads();
     }
     float hi = s_val[0];
+    __syncthreads();
 
     for (int it = 0; it < 24; ++it) {
         float mid = 0.5f * (lo + hi);
@@ -5183,6 +5188,7 @@ __global__ void qwen4_qsa_topk_groups_dpos_kernel(
         }
         if (s_idx[0] >= rem_budget) lo = mid;
         else hi = mid;
+        __syncthreads();
     }
     float thresh = lo;
 
@@ -9647,6 +9653,7 @@ __global__ void qwen4_qsa_topk_groups_batch_kernel(
         __syncthreads();
     }
     float lo = s_val[0];
+    __syncthreads();
     s_val[threadIdx.x] = local_max;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
@@ -9654,6 +9661,7 @@ __global__ void qwen4_qsa_topk_groups_batch_kernel(
         __syncthreads();
     }
     float hi = s_val[0];
+    __syncthreads();
 
     for (int it = 0; it < 24; ++it) {
         float mid = 0.5f * (lo + hi);
@@ -9669,6 +9677,7 @@ __global__ void qwen4_qsa_topk_groups_batch_kernel(
         }
         if (s_idx[0] >= rem_budget) lo = mid;
         else hi = mid;
+        __syncthreads();
     }
     float thresh = lo;
 
