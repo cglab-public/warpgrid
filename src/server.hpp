@@ -2038,17 +2038,18 @@ class OpenAIServer {
             }
             std::vector<std::string> launch_argv = build_launch_argv(
                 exe_path_, canon_req.string(), launch_cfg, port_, dashboard_enabled_, models_dir_, api_key_);
-            if (on_relaunch_request_) {
-                on_relaunch_request_(launch_argv);
-            }
             std::string resp = "{\"status\":\"switching\",\"mode\":" + json::escape_str(launch_cfg.mode) +
                                ",\"model\":" + json::escape_str(canon_req.string()) + ",\"argv\":[";
             for (size_t i = 0; i < launch_argv.size(); ++i) {
                 if (i > 0) resp += ",";
-                resp += json::escape_str(launch_argv[i]);
+                const bool redact = (i > 0 && launch_argv[i - 1] == "--api-key");
+                resp += json::escape_str(redact ? "[REDACTED]" : launch_argv[i]);
             }
             resp += "]}";
             send_json(fd, 202, resp, cors);
+            if (on_relaunch_request_) {
+                on_relaunch_request_(launch_argv);
+            }
         } else if (method == "GET" && path == "/health") {
             send_json(fd, 200, format_health_json(), cors);
         } else if (method == "GET" && path == "/status") {
