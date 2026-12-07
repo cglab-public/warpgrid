@@ -32,8 +32,8 @@ CLI `c=1` (`61 in / 127 out`, `temp=0`): **`78.69 tok/s`** lossless (`96.99` w/ 
 | **Lossless** (no spec) | `c=64` | 59.8 / 67.3 | 241.0 / 403.9 | **520.8 / 600.9** | **2,098.4 ms** *(6.53×↓)* | **8.71× / 8.93×** |
 | **`--fast-fp8`** (no spec) | `c=1` | 87.6 / 104.1 | 90.8 / 107.3 | **87.6 / 107.8** | 274.4 ms | 1.04× |
 | **`--fast-fp8`** (no spec) | `c=8` | 81.6 / 92.0 | 239.7 / 349.6 | **344.9 / 416.3** | 509.0 ms | **4.23× / 4.53×** |
-| **`--fast-fp8`** (no spec) | `c=32` | 77.4 / 87.0 | 237.3 / 339.0 | **353.0 / 402.1** | 1,415.9 ms | **4.56× / 4.62×** |
-| **`--fast-fp8`** (no spec) | `c=64` | 78.3 / 88.1 | 276.9 / 432.5 | **454.3 / 523.6** | **2,388.3 ms** *(4.44×↓)* | **5.80× / 5.94×** |
+| **`--fast-fp8`** (no spec) | `c=32` | 77.4 / 87.0 | 237.3 / 339.0 | **337.6–353.0 / 402.1–403.3** | 1,415.9–1,976.4 ms | **4.36×–4.56× / 4.62×** |
+| **`--fast-fp8`** (no spec) | `c=64` | 78.3 / 88.1 | 276.9 / 432.5 | **454.3–470.2 / 523.6–534.6** | **2,099.8–2,388.3 ms** *(4.44×–5.07×↓)* | **5.80×–6.01× / 5.94×–6.07×** |
 | **`--fast-fp8` + `WARPGRID_Q4_NVFP4_HEAD=1`** | `c=1 / 8 / 64` | — | — | **90.9 / 112.0** (`c=1`)<br>**343.5 / 413.1** (`c=8`)<br>**437.0 / 505.7** (`c=64`) | 264.8 ms / 501.9 ms / 2,548.7 ms | **+3.9%** (`c=1`), **+24%** (`c=64` via MPP) |
 | **`WARPGRID_Q4_NVFP4_DENSE=1`** *(opt-in)* | `c=1 / 32 / 64` | — | — | **90.5 / 121.3** (`c=1`)<br>**378.7 / 437.5** (`c=32`)<br>**506.7 / 581.4** (`c=64`) | 360.2 ms / 1,453.3 ms / **2,077.7 ms** | **+51.1%** (`c=1`), **3.24×** (`c=64` via MPP) |
 
@@ -43,11 +43,13 @@ Method: HTTP SSE `127 in / 256 out` (C++20 lock-free SPSC ring buffer), `temp=0`
 
 | Model & Mode | `c=1` SSE / Pure | `c=4` SSE / Pure | `c=8` SSE / Pure | Wave-3 vs Wave-2 (`c=8`) |
 |---|---:|---:|---:|---:|
-| **Qwen4 Lossless + DF2 `k=7`** | **116.4 / 127.4** *(mean_a=3.39)* | **142.5 / 148.6** | **180.2 / 193.5** | **+54.8% SSE / +55.0% Pure** |
-| **Qwen4 `--fast-fp8` + DF2 `k=7`** | **145.1 / 164.9** *(peak `151.0 / 171.3`)* | **128.3 / 135.4** | **191.8 / 207.0** | **+48.9% SSE / +47.0% Pure** |
+| **Qwen4 Lossless + DF2 `k=7`** *(no-spec `c=1`: 76.2 / 80.5)* | **138.8 / 153.8** *(1.91× vs no-spec)* | **142.5 / 148.6** | **180.2 / 193.5** | **+54.8% SSE / +55.0% Pure** |
+| **Qwen4 `--fast-fp8` + DF2 `k=7`** *(no-spec `c=1`: 98.8 / 107.1)* | **159.4 / 182.0** *(1.70× vs no-spec)* | **128.3 / 135.4** | **191.8 / 207.0** | **+48.9% SSE / +47.0% Pure** |
 | **Inkling-2-Mini Lossless + DF2 `k=7`** | **115.2 / 132.3** | **119.4 / 134.0** | **154.8 / 187.2** | Batched MPP verify (`f40f766`) |
 
-> **Note 1 (Apple M5 Max mode selection):** On `141566b`, **100% Lossless** is actually the fastest concurrency mode at `c=32..64` (**`520.8 SSE / 600.9 pure`** at `c=64`!) because Metal 4 BF16 tiled `matmul` avoids FP8 per-tile dequant overhead at large `M`. For single-user `c=1` no-spec, opt-in `WARPGRID_Q4_NVFP4_DENSE=1` reaches **`121.3 tok/s`** pure decode; for `c=1` code/structured generation, `--fast-fp8 --dflash2 --draft-k 7` reaches **`165–171 tok/s`** pure decode.
+> **Note 1 (Apple M5 Max mode selection — `--fast-fp8` is NOT always faster):** On M5 Max Metal 4 (`141566b` / `d36dced`), `--fast-fp8` wins at low concurrency (`c=1..8`, memory-bandwidth bound: `107.8` vs `80.3` pure at `c=1`, `344.9 / 416.3` vs `282.2 / 331.2` at `c=8`), whereas **100% Lossless is faster at `c=32..64`** (`383.2 / 436.2` vs `337.6–353.0 / 402.1–403.3` at `c=32`; **`520.8 / 600.9`** vs `454.3–470.2 / 523.6–534.6` at `c=64`). This gap is real and reproducible: at large `M`, `encode_linear_bf16` feeds BF16 directly into a `128×64` hardware tiled matmul (`pso_bf16_gemm_tiled128x64`) with zero dequantization ALU, while `encode_linear_fp8` uses a smaller `32×64` tile (`pso_fp8_gemm_mpp64`) plus per-element `kE4M3Lut` dequantization and row-scale epilogue. For single-user `c=1` no-spec, opt-in `WARPGRID_Q4_NVFP4_DENSE=1` reaches **`121.3–124.2 tok/s`** pure decode; for `c=1` code generation, `--fast-fp8 --dflash2 --draft-k 7` reaches **`182.0 tok/s`** pure decode.
+>
+> **Note 2 (Cross-platform Spark comparison):** On **lossless end-to-end SSE wall at `c=64`**, Apple M5 Max (`520.8 tok/s`, `2.10 s` TTFT) beats 1× DGX Spark (`346.6 tok/s`) and 2× DGX Spark `TP=2` lossless (`497.6 tok/s`). However, 2× DGX Spark `TP=2` wins with `--fast-fp8` (`572.0 tok/s` SSE wall) and on pure decode (`808.5 tok/s` lossless, `961.9 tok/s` `--fast-fp8`).
 
 ### `Inkling-2-Mini` — Metal 4 Concurrent Hill-Climb (`v0.7.5` → `f40f766`)
 
@@ -84,7 +86,7 @@ All HTTP SSE rows below use `temp=0`, `cached=0`, `enable_thinking=false`, `128`
 | **1× DGX Spark (`sm_121a`)** | `v0.7.5` | Lossless | **40.6** *(DF2: 51.7)* | **162.7 / 196.7** | **284.9 / 405.1** | **346.6 / 529.7** | 8,169.4 ms |
 | **1× DGX Spark (`sm_121a`)** | `v0.7.5` | `--fast-fp8` | **94.4** *(DF2: 84.3)* | **233.7 / 298.1** | **343.7 / 492.6** | **409.6 / 638.7** | 7,174.5 ms |
 | **Apple M5 Max (128 GB, Metal 4)** | `141566b` | Lossless | **78.7** *(DF2: 97.0)* | **282.2 / 331.2** | **383.2 / 436.2** | **520.8 / 600.9** | **2,098.4 ms** |
-| **Apple M5 Max (128 GB, Metal 4)** | `141566b` | `--fast-fp8` | **106.2** *(DF2: 123.4; NVFP4 dense: 121.3)* | **344.9 / 416.3** | **353.0 / 402.1** | **454.3 / 523.6** | **2,388.3 ms** |
+| **Apple M5 Max (128 GB, Metal 4)** | `141566b` / `d36dced` | `--fast-fp8` | **106.2** *(DF2: 123.4; NVFP4 dense: 121.3)* | **344.9 / 416.3** | **337.6–353.0 / 402.1–403.3** | **454.3–470.2 / 523.6–534.6** | **2,099.8–2,388.3 ms** |
 
 ### Steady-State Saturated GPU Batch Decode (`MI350X`, `~1,030 in / 256 out`, `temp=0`, `cached=0`)
 
