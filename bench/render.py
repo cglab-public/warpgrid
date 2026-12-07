@@ -6,7 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from bench.spec import Box, Build, SpecError, Suite, capacity, load_suite
+from bench.spec import Box, Build, SpecError, Suite, load_suite, server_capacity
 from bench.store import (
     DEFAULT_ROOT,
     DEFAULT_SUITE,
@@ -226,6 +226,8 @@ def _build(suite: Suite, results: list[Result], box: Box, build: Build) -> str:
         latest = suite_results[-1]
         parts.append(f"Suite result `{latest.version}` (commit `{latest.commit}`, measured {latest.measured_at}):")
         parts.append(_runs_table(latest.runs))
+        if latest.notes:
+            parts.append("\n".join(f"> - {_inline(note)}" for note in latest.notes))
         previous = previous_release(suite_results, box.id, build.id, latest.version)
         if previous is not None:
             parts.append(_deltas(previous, latest))
@@ -241,23 +243,15 @@ def _build(suite: Suite, results: list[Result], box: Box, build: Build) -> str:
 
 
 def _capacity_line(suite: Suite, box: Box, build: Build) -> str:
-    tier = next(t for t in suite.tiers if t.id == box.tier)
-    fits, misses = [], []
-    for workload_id in tier.workloads:
-        workload = suite.workloads[workload_id]
-        cap = capacity(suite, box.id, build.id, max_seq_len=workload.max_seq_len)
-        if cap.fits:
-            ladder = ", ".join(str(c) for c in cap.ladder)
-            fits.append(f"`{workload_id}` up to {cap.max_slots:,} concurrent (ladder c={ladder})")
-        else:
-            misses.append(f"`{workload_id}`")
-    if not fits:
-        return (f"Does not fit: needs {build.resident_gib:g} GiB resident plus KV cache; "
+    server_len, cap = server_capacity(suite, box.id, build.id)
+    if not cap.fits:
+        return (f"Does not fit: needs {build.resident_gib:g} GiB resident plus KV cache for {server_len:,} tokens; "
                 f"{box.usable_gib:g} GiB usable.")
-    line = "Fits: " + "; ".join(fits) + "."
-    if misses:
-        line += " Does not fit: " + ", ".join(misses) + "."
-    return line
+    tier = next(t for t in suite.tiers if t.id == box.tier)
+    workloads = ", ".join(f"`{w}`" for w in tier.workloads)
+    ladder = ", ".join(str(c) for c in cap.ladder)
+    return (f"Fits: one server at {server_len:,} tokens for {workloads}, up to {cap.max_slots:,} concurrent "
+            f"(ladder c={ladder}).")
 
 
 def _columns(runs: tuple[Run, ...]) -> list[str]:

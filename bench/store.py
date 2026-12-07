@@ -36,6 +36,8 @@ METRICS = {
     "tool_call_total": HIGHER,
 }
 PASS_TOTAL = (("compile_pass", "compile_total"), ("niah_pass", "niah_total"), ("tool_call_pass", "tool_call_total"))
+PASS_OF = dict(PASS_TOTAL)
+TOTALS = frozenset(PASS_OF.values())
 COMMIT_RE = re.compile(r"^[0-9a-f]{4,40}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 VERSION_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-(\d+)-g([0-9a-f]{4,40}))?(-dirty)?$")
@@ -57,6 +59,7 @@ class Run:
     concurrency: int
     metrics: dict[str, float | tuple[float, float]]
     shape: dict
+    checked: tuple[str, ...] = ()
 
     @property
     def key(self) -> tuple[str, str, str, int]:
@@ -162,7 +165,7 @@ def parse_result(data: dict, suite: Suite) -> Result:
     runs = []
     seen = set()
     for index, raw in enumerate(raw_runs):
-        run = _parse_run(raw, index, suite, build.modes, legacy)
+        run = _parse_run(raw, index, suite, build.modes, legacy, current=pair[0] == suite.version)
         if run.key in seen:
             raise ResultError(f"duplicate run {run.key}")
         seen.add(run.key)
@@ -175,7 +178,7 @@ def parse_result(data: dict, suite: Suite) -> Result:
     )
 
 
-def _parse_run(raw: dict, index: int, suite: Suite, modes: tuple[str, ...], legacy: bool) -> Run:
+def _parse_run(raw: dict, index: int, suite: Suite, modes: tuple[str, ...], legacy: bool, *, current: bool) -> Run:
     where = f"runs[{index}]"
     if not isinstance(raw, dict):
         raise ResultError(f"{where} must be an object")
@@ -183,7 +186,7 @@ def _parse_run(raw: dict, index: int, suite: Suite, modes: tuple[str, ...], lega
     for name, value in (("mode", mode), ("workload", workload), ("method", method)):
         if not isinstance(value, str) or not value:
             raise ResultError(f"{where}.{name} must be a non-empty string")
-    if not legacy:
+    if not legacy and current:
         if workload not in suite.workloads:
             raise ResultError(f"{where}: workload {workload!r} is not in the suite")
         if mode not in modes:
@@ -210,7 +213,32 @@ def _parse_run(raw: dict, index: int, suite: Suite, modes: tuple[str, ...], lega
             total_low, total_high = _bounds(metrics[total])
             if pass_low > total_low or pass_high > total_high:
                 raise ResultError(f"{where}: {passed} exceeds {total}")
-    return Run(mode=mode, workload=workload, method=method, concurrency=concurrency, metrics=metrics, shape=shape)
+    checked = _checked(raw, where, suite, workload, metrics, legacy, current)
+    return Run(mode=mode, workload=workload, method=method, concurrency=concurrency, metrics=metrics, shape=shape,
+               checked=checked)
+
+
+def _checked(raw: dict, where: str, suite: Suite, workload: str, metrics: dict, legacy: bool,
+             current: bool) -> tuple[str, ...]:
+    value = raw.get("checked")
+    if value is None:
+        if not legacy and "compile_pass" in metrics:
+            raise ResultError(f"{where}: a suite compile score needs checked, the prompt ids it compiled")
+        return ()
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        raise ResultError(f"{where}.checked must be a list of prompt ids")
+    if len(set(value)) != len(value):
+        raise ResultError(f"{where}.checked lists a prompt twice")
+    if not legacy and current:
+        allowed = set(suite.workloads[workload].prompts)
+        foreign = [v for v in value if v not in allowed]
+        if foreign:
+            raise ResultError(f"{where}.checked names prompts outside workload {workload}: {', '.join(foreign)}")
+    if not legacy:
+        if "compile_total" in metrics and len(value) != metrics["compile_total"]:
+            raise ResultError(f"{where}.checked lists {len(value)} prompts but compile_total is "
+                              f"{metrics['compile_total']}")
+    return tuple(value)
 
 
 def _bounds(value: float | tuple[float, float]) -> tuple[float, float]:
@@ -290,10 +318,12 @@ def sort_results(suite: Suite, results: list[Result]) -> list[Result]:
     )
 
 
-def previous_release(results: list[Result], box_id: str, build_id: str, version: str) -> Result | None:
-    """Return the newest result older than ``version`` for the same box and build."""
+def previous_release(results: list[Result], box_id: str, build_id: str, version: str, *,
+                     provenance: str | None = None) -> Result | None:
+    """Return the newest result older than ``version`` for the same box and build (and provenance, if given)."""
     current = version_key(version)
-    older = [r for r in results if r.box == box_id and r.build == build_id and version_key(r.version) < current]
+    older = [r for r in results if r.box == box_id and r.build == build_id and version_key(r.version) < current
+             and (provenance is None or r.provenance == provenance)]
     return max(older, key=lambda r: release_key(r.version), default=None)
 
 
@@ -301,6 +331,8 @@ def incomparable_reason(previous: Result, current: Result) -> str | None:
     """Return why two results cannot be compared, or ``None`` when they can."""
     if (previous.box, previous.build) != (current.box, current.build):
         return f"different box/build ({previous.box}/{previous.build} vs {current.box}/{current.build})"
+    if previous.provenance != current.provenance:
+        return f"different provenance ({previous.provenance} vs {current.provenance})"
     if (previous.suite_version, previous.corpus_digest) != (current.suite_version, current.corpus_digest):
         return f"different suite versions (v{previous.suite_version} vs v{current.suite_version})"
     return None
@@ -310,7 +342,8 @@ def compare(previous: Result, current: Result, *, noise: float) -> list[Delta]:
     """Compare matching runs and metrics; flag changes worse than ``noise`` as regressions.
 
     Runs match on mode, workload, method and concurrency, and must also share the same
-    request shape. Raises :class:`ResultError` for an invalid ``noise`` or for results
+    request shape. A pass count (such as ``compile_pass``) is compared only when both runs
+    checked the same items, and the totals themselves are never compared. Raises :class:`ResultError` for an invalid ``noise`` or for results
     that measured different things (see :func:`incomparable_reason`).
     """
     if not isinstance(noise, (int, float)) or not math.isfinite(noise) or noise < 0:
@@ -325,6 +358,11 @@ def compare(previous: Result, current: Result, *, noise: float) -> list[Delta]:
         if old is None or old.shape != run.shape:
             continue
         for metric, after in run.metrics.items():
+            if metric in TOTALS:
+                continue
+            if metric in PASS_OF and (old.metrics.get(PASS_OF[metric]) != run.metrics.get(PASS_OF[metric])
+                                      or old.checked != run.checked):
+                continue
             before = old.metrics.get(metric)
             if before is None or isinstance(before, tuple) or isinstance(after, tuple) or before == 0:
                 continue
@@ -375,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     if current is None:
         print(f"no result for {args.box} / {args.build} / {args.version}")
         return 1
-    previous = previous_release(results, args.box, args.build, args.version)
+    previous = previous_release(results, args.box, args.build, args.version, provenance=current.provenance)
     if previous is None:
         print(f"no previous release for {args.box} / {args.build} before {args.version}")
         return 0

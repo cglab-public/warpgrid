@@ -22,7 +22,7 @@ class FakeServer:
 
     def __init__(self, token_delay: float = 0.001, first_token_delay: float = 0.005, broken_code: bool = False,
                  omit_done: bool = False, omit_usage: bool = False, error_event: bool = False, trickle_s: float = 0.0, trickle_headers: bool = False,
-                 chunked: bool = False):
+                 chunked: bool = False, version: str | None = "v0.8.0"):
         self.token_delay = token_delay
         self.first_token_delay = first_token_delay
         self.broken_code = broken_code
@@ -32,6 +32,7 @@ class FakeServer:
         self.trickle_s = trickle_s
         self.trickle_headers = trickle_headers
         self.chunked = chunked
+        self.version = version
         self.requests: list[dict] = []
         self.in_flight = 0
         self.max_in_flight = 0
@@ -67,6 +68,17 @@ class FakeServer:
                 return
 
             def do_GET(self):
+                if self.path == "/health":
+                    health = {"status": "ok"}
+                    if server.version is not None:
+                        health["version"] = server.version
+                    body = json.dumps(health).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if self.path != "/v1/models":
                     self.send_error(404)
                     return

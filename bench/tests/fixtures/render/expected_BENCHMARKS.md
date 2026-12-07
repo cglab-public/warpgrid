@@ -42,7 +42,7 @@ Chip S · Metal · 16 GB · 12 GB usable · 100.00 GB/s measured bandwidth
 
 #### Tiny Q4 (`tiny-q4`)
 
-Fits: `prose` up to 3,413 concurrent (ladder c=1, 8); `code` up to 2,048 concurrent (ladder c=1, 8).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 2,048 concurrent (ladder c=1, 8).
 
 Suite result `v0.1.0` (commit `deadbee`, measured 2026-12-01):
 
@@ -53,7 +53,7 @@ Suite result `v0.1.0` (commit `deadbee`, measured 2026-12-01):
 
 #### Big BF16 (`big-bf16`)
 
-Does not fit: needs 60 GiB resident plus KV cache; 12 GiB usable.
+Does not fit: needs 60 GiB resident plus KV cache for 4,096 tokens; 12 GiB usable.
 
 ## 2. Desktop boxes
 
@@ -63,7 +63,7 @@ Chip B · CUDA · 128 GB · 100 GB usable · 400.50 GB/s measured bandwidth
 
 #### Tiny Q4 (`tiny-q4`)
 
-Fits: `prose` up to 33,450 concurrent (ladder c=1, 8); `code` up to 20,070 concurrent (ladder c=1, 8).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 20,070 concurrent (ladder c=1, 8).
 
 Suite result `v0.2.0` (commit `deadbee`, measured 2026-12-01):
 
@@ -86,7 +86,7 @@ Change vs `v0.1.0` (noise band 5%):
 
 #### Big BF16 (`big-bf16`)
 
-Fits: `prose` up to 4,551 concurrent (ladder c=1, 8); `code` up to 2,409 concurrent (ladder c=1, 8).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 2,409 concurrent (ladder c=1, 8).
 
 Legacy figures `v0.0.9-3-gabc1234` (commit `abc1234`, hand-measured 2026-12-01; source: BENCHMARKS.md section 2 (hand-written)):
 
@@ -106,7 +106,7 @@ Not yet measured.
 
 #### Tiny Q4 (`tiny-q4`)
 
-Fits: `prose` up to 15,701 concurrent (ladder c=1, 8); `code` up to 9,420 concurrent (ladder c=1, 8).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 9,420 concurrent (ladder c=1, 8).
 
 ### Future Pair
 
@@ -116,7 +116,7 @@ Planned: not yet supported by `warpgrid`; listed so the matrix shows where it wi
 
 #### Tiny Q4 (`tiny-q4`)
 
-Fits: `prose` up to 32,085 concurrent (ladder c=1, 8); `code` up to 19,251 concurrent (ladder c=1, 8).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 19,251 concurrent (ladder c=1, 8).
 
 ## Cross-Platform Comparison
 

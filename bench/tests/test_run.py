@@ -17,6 +17,7 @@ from bench.run import (
     Stream,
     aggregate,
     build_result,
+    check_server_version,
     compile_check,
     extract_code,
     git_version,
@@ -28,6 +29,7 @@ from bench.run import (
     plan,
     recipe_env,
     run_mode,
+    step_samples,
     stream_chat,
 )
 from bench.spec import Compiler, capacity, load_suite
@@ -289,6 +291,53 @@ class PlanTest(unittest.TestCase):
         self.assertIn("is not a mode macmini-m4-16gb runs", str(ctx.exception))
 
 
+class ServerVersionTest(unittest.TestCase):
+    def test_matching_version_passes(self):
+        with FakeServer(version="v0.8.0") as server:
+            check_server_version(server.url, "v0.8.0", timeout=5)
+
+    def test_other_version_is_refused(self):
+        with FakeServer(version="v0.7.5-3-gabc1234-dirty") as server:
+            with self.assertRaises(RunError) as ctx:
+                check_server_version(server.url, "v0.8.0", timeout=5)
+        self.assertIn("v0.7.5-3-gabc1234-dirty", str(ctx.exception))
+
+    def test_server_without_a_version_is_refused(self):
+        with FakeServer(version=None) as server:
+            with self.assertRaises(RunError):
+                check_server_version(server.url, "v0.8.0", timeout=5)
+
+
+class SamplingTest(unittest.TestCase):
+    def test_every_step_covers_every_prompt(self):
+        self.assertEqual(step_samples(4, 1, 1), 4)
+        self.assertEqual(step_samples(4, 1, 6), 6)
+        self.assertEqual(step_samples(5, 2, 1), 3)
+        self.assertEqual(step_samples(4, 8, 3), 3)
+
+    def test_runs_record_their_sampling_shape(self):
+        with FakeServer() as server:
+            runs, _ = run_mode(SUITE, "small-box", "tiny-q4", "lossless", server.url, samples=2, timeout=10,
+                               compile_timeout=60)
+        for run in runs:
+            c = run["concurrency"]
+            self.assertEqual(run["shape"], {"samples": 2, "requests": 2 * c, "prompts": 1})
+
+    def test_edited_corpus_is_refused_before_any_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "suite"
+            shutil.copytree(FIXTURE_SUITE.parent, copy)
+            prompt = copy / "corpus" / "p1.txt"
+            prompt.write_text(prompt.read_text() + "Edited.\n")
+            suite = load_suite(copy / "suite.toml")
+            with FakeServer() as server:
+                with self.assertRaises(RunError) as ctx:
+                    run_mode(suite, "small-box", "tiny-q4", "lossless", server.url, samples=1, timeout=10,
+                             compile_timeout=60)
+                self.assertEqual(server.requests, [])
+        self.assertIn("p1", str(ctx.exception))
+
+
 class GitVersionTest(unittest.TestCase):
     def _git(self, outputs):
         def run(args):
@@ -321,6 +370,7 @@ class RunModeTest(unittest.TestCase):
         code_c1 = runs[2]["metrics"]
         if shutil.which("c++"):
             self.assertEqual((code_c1["compile_pass"], code_c1["compile_total"]), (1, 1))
+            self.assertEqual(runs[2]["checked"], ["c1"])
         else:
             self.assertNotIn("compile_pass", code_c1)
             self.assertTrue(any("cpp" in n for n in notes))
@@ -402,6 +452,21 @@ class MainTest(unittest.TestCase):
             self.assertEqual([(r.box, r.build, r.version) for r in results], [("small-box", "tiny-q4", "v0.8.0")])
             path = root / "mini" / "small-box" / "tiny-q4" / "v0.8.0.json"
             self.assertEqual(json.loads(path.read_text())["provenance"], "suite")
+
+    def test_attach_to_a_server_of_another_version_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp, FakeServer(version="v0.7.5") as server:
+            root = Path(tmp) / "results"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main([
+                    "--suite", str(FIXTURE_SUITE), "--root", str(root), "--box", "small-box", "--build", "tiny-q4",
+                    "--mode", "lossless", "--attach", server.url, "--samples", "1",
+                    "--version", "v0.8.0", "--commit", "abc1234", "--measured-at", "2026-12-07",
+                ])
+            self.assertEqual(code, 1)
+            self.assertIn("v0.7.5", out.getvalue())
+            self.assertFalse(root.exists())
+            self.assertEqual(server.requests, [])
 
     def test_attach_with_several_modes_is_refused(self):
         with contextlib.redirect_stdout(io.StringIO()):

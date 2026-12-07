@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import tomllib
 from dataclasses import dataclass, field
@@ -132,8 +133,18 @@ class Suite:
 
 
 def corpus_digest(suite: Suite) -> str:
-    """Return a hash binding every prompt id to its file hash, independent of order."""
-    return _digest_of(f"{item.id}:{item.sha256}" for item in suite.corpus.values())
+    """Return the suite digest: every prompt's kind, language and file hash, every workload, compile check and the ladder.
+
+    Any change to what a run measures changes the digest, so it needs a new suite version.
+    """
+    records = [f"{item.id}:{item.kind}:{item.lang or '-'}:{item.sha256}" for item in suite.corpus.values()]
+    records += [
+        f"workload:{w.id}:{w.kind}:{','.join(w.prompts)}:{w.max_tokens}:{w.max_seq_len}"
+        for w in suite.workloads.values()
+    ]
+    records += [f"compiler:{c.lang}:{json.dumps(list(c.cmd))}:{c.suffix}" for c in suite.compilers.values()]
+    records.append("ladder:" + ",".join(str(c) for c in suite.ladder))
+    return _digest_of(records)
 
 
 def verify_corpus(suite: Suite) -> list[str]:
@@ -147,6 +158,20 @@ def verify_corpus(suite: Suite) -> list[str]:
         if actual != item.sha256:
             problems.append(f"corpus {item.id}: sha256 {actual} != manifest {item.sha256}")
     return problems
+
+
+def server_capacity(suite: Suite, box_id: str, build_id: str) -> tuple[int, Capacity]:
+    """Return the sequence length one server needs for every workload of the box's tier, and its capacity.
+
+    The runner starts one server per mode for all of the tier's workloads, so the server is sized
+    for the longest workload and every workload's ladder is capped by the slots that fit at that length.
+    """
+    box = suite.boxes.get(box_id)
+    if box is None:
+        raise SpecError(f"unknown box {box_id!r}")
+    tier = next(t for t in suite.tiers if t.id == box.tier)
+    server_len = max(suite.workloads[w].max_seq_len for w in tier.workloads)
+    return server_len, capacity(suite, box_id, build_id, max_seq_len=server_len)
 
 
 def capacity(suite: Suite, box_id: str, build_id: str, *, max_seq_len: int) -> Capacity:

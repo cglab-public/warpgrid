@@ -4,7 +4,7 @@ ladder = [1, 8]
 
 [[suite.history]]
 version = 1
-corpus_digest = "455ade16cd4967dc516c8a5dd76f0bc11888c7892d41d530733968f35e631dfb"
+corpus_digest = "1c5e30f40d3577cc65cb06e0015c7e054ef780538ffae18c5f30a5201972d175"
 
 [compiler.cpp]
 cmd = ["c++", "-std=c++20", "-fsyntax-only", "-x", "c++", "{src}"]

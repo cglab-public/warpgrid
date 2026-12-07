@@ -54,7 +54,7 @@ Apple M4 · Metal · 16 GB · 14 GB usable · 99.22 GB/s measured bandwidth
 
 #### Qwen4-35B-A3B Q3_G32_SYM_FP8 (`qwen4-35b-a3b-q3`)
 
-Fits: `prose` up to 63 concurrent (ladder c=1, 8, 32); `code` up to 45 concurrent (ladder c=1, 8, 32).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 45 concurrent (ladder c=1, 8, 32).
 
 Legacy figures `v0.7.5-1-gedd549f` (commit `edd549f`, hand-measured 2026-12-07; source: BENCHMARKS.md (hand-written, before the suite), small-box footnote):
 
@@ -116,7 +116,7 @@ Legacy figures `v0.7.5-28-g7239304` (commit `7239304`, hand-measured 2026-12-07;
 
 #### Qwen4-35B-A3B Q2_G32_SYM_FP8 (`qwen4-35b-a3b-q2`)
 
-Fits: `prose` up to 40 concurrent (ladder c=1, 8, 32); `code` up to 29 concurrent (ladder c=1, 8).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 29 concurrent (ladder c=1, 8).
 
 Legacy figures `v0.7.0` (commit `9a37e49`, hand-measured 2026-12-04; source: BENCHMARKS.md (hand-written, before the suite), small-box footnote):
 
@@ -128,7 +128,7 @@ Legacy figures `v0.7.0` (commit `9a37e49`, hand-measured 2026-12-04; source: BEN
 
 #### Inkling-2-Mini Q3Core/Q2Outer (`inkling-2-mini-q3`)
 
-Fits: `prose` up to 13 concurrent (ladder c=1, 8); `code` up to 11 concurrent (ladder c=1, 8).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 11 concurrent (ladder c=1, 8).
 
 Legacy figures `v0.5.2` (commit `bf616f0`, hand-measured 2026-12-03; source: BENCHMARKS.md (hand-written, before the suite), small-box footnote):
 
@@ -144,7 +144,7 @@ AD107 (sm_89) · CUDA · 6 GB · 6 GB usable · bandwidth not measured
 
 #### Inkling-2-Mini Q3_G64 (VRAM+RAM+NVMe) (`inkling-2-mini-q3-hybrid`)
 
-Fits: `prose` up to 12 concurrent (ladder c=1, 8); `code` up to 10 concurrent (ladder c=1, 8).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 10 concurrent (ladder c=1, 8).
 
 Legacy figures `v0.7.0-8-g4cc0792` (commit `4cc0792`, hand-measured 2026-12-05; source: docs/COMMUNITY_BENCHMARKS.md (hand-written, before the suite), §2.2 NIAH + striped prefix cache):
 
@@ -211,11 +211,11 @@ Not yet measured.
 
 #### Qwen4-35B-A3B NVFP4 (`qwen4-35b-a3b-nvfp4`)
 
-Fits: `prose` up to 43 concurrent (ladder c=1, 8, 32); `code` up to 31 concurrent (ladder c=1, 8).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 31 concurrent (ladder c=1, 8).
 
 #### Inkling-2-Mini NVFP4 (`inkling-2-mini-nvfp4`)
 
-Fits: `prose` up to 131 concurrent (ladder c=1, 8, 32, 64); `code` up to 102 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 102 concurrent (ladder c=1, 8, 32, 64).
 
 ### Apple M5 Max 128 GB
 
@@ -223,7 +223,7 @@ Apple M5 Max · Metal · 128 GB · 100 GB usable · 477.17 GB/s measured bandwid
 
 #### Qwen4-35B-A3B NVFP4 (`qwen4-35b-a3b-nvfp4`)
 
-Fits: `prose` up to 567 concurrent (ladder c=1, 8, 32, 64); `code` up to 407 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 407 concurrent (ladder c=1, 8, 32, 64).
 
 Legacy figures `v0.7.5` (commit `e7174d7`, hand-measured 2026-12-07; source: BENCHMARKS.md (hand-written, before the suite), M5 Max Qwen4 hill-climb baseline column):
 
@@ -308,7 +308,7 @@ Legacy figures `v0.7.5-23-g34ac462` (commit `34ac462`, hand-measured 2026-12-07;
 
 #### Inkling-2-Mini NVFP4 (`inkling-2-mini-nvfp4`)
 
-Fits: `prose` up to 369 concurrent (ladder c=1, 8, 32, 64); `code` up to 287 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 287 concurrent (ladder c=1, 8, 32, 64).
 
 Legacy figures `v0.7.5` (commit `e7174d7`, hand-measured 2026-12-07; source: BENCHMARKS.md (hand-written, before the suite), M5 Max Inkling hill-climb baseline column):
 
@@ -348,11 +348,11 @@ Not yet measured.
 
 #### Qwen4-35B-A3B NVFP4 (`qwen4-35b-a3b-nvfp4`)
 
-Fits: `prose` up to 567 concurrent (ladder c=1, 8, 32, 64); `code` up to 407 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 407 concurrent (ladder c=1, 8, 32, 64).
 
 #### Inkling-2-Mini NVFP4 (`inkling-2-mini-nvfp4`)
 
-Fits: `prose` up to 369 concurrent (ladder c=1, 8, 32, 64); `code` up to 287 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 287 concurrent (ladder c=1, 8, 32, 64).
 
 ### Apple Mac Studio M3 Ultra 512 GB
 
@@ -362,11 +362,11 @@ Not yet measured.
 
 #### Qwen4-35B-A3B NVFP4 (`qwen4-35b-a3b-nvfp4`)
 
-Fits: `prose` up to 3,433 concurrent (ladder c=1, 8, 32, 64); `code` up to 2,462 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 2,462 concurrent (ladder c=1, 8, 32, 64).
 
 #### Inkling-2-Mini NVFP4 (`inkling-2-mini-nvfp4`)
 
-Fits: `prose` up to 1,667 concurrent (ladder c=1, 8, 32, 64); `code` up to 1,297 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 1,297 concurrent (ladder c=1, 8, 32, 64).
 
 ### NVIDIA DGX Spark (GB10) 128 GB
 
@@ -374,7 +374,7 @@ NVIDIA GB10 (sm_121a) · CUDA · 121.69 GB · 105 GB usable · 222.30 GB/s measu
 
 #### Qwen4-35B-A3B NVFP4 (`qwen4-35b-a3b-nvfp4`)
 
-Fits: `prose` up to 618 concurrent (ladder c=1, 8, 32, 64); `code` up to 443 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 443 concurrent (ladder c=1, 8, 32, 64).
 
 Legacy figures `v0.7.5` (commit `e7174d7`, hand-measured 2026-12-07; source: BENCHMARKS.md (hand-written, before the suite), cross-platform table):
 
@@ -395,7 +395,7 @@ Legacy figures `v0.7.5` (commit `e7174d7`, hand-measured 2026-12-07; source: BEN
 
 #### Inkling-2-Mini NVFP4 (`inkling-2-mini-nvfp4`)
 
-Fits: `prose` up to 392 concurrent (ladder c=1, 8, 32, 64); `code` up to 305 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 305 concurrent (ladder c=1, 8, 32, 64).
 
 ### Beelink AMD Ryzen AI Max+ 395 128 GB
 
@@ -405,11 +405,11 @@ Not yet measured.
 
 #### Qwen4-35B-A3B NVFP4 (`qwen4-35b-a3b-nvfp4`)
 
-Fits: `prose` up to 527 concurrent (ladder c=1, 8, 32, 64); `code` up to 378 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 378 concurrent (ladder c=1, 8, 32, 64).
 
 #### Inkling-2-Mini NVFP4 (`inkling-2-mini-nvfp4`)
 
-Fits: `prose` up to 351 concurrent (ladder c=1, 8, 32, 64); `code` up to 273 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 273 concurrent (ladder c=1, 8, 32, 64).
 
 ## 3. Desktop clusters (multi-node)
 
@@ -419,7 +419,7 @@ NVIDIA GB10 (sm_121a) · CUDA · 121.69 GB × 2 nodes · 210 GB usable · bandwi
 
 #### Qwen4-35B-A3B NVFP4 (`qwen4-35b-a3b-nvfp4`)
 
-Fits: `prose` up to 1,677 concurrent (ladder c=1, 8, 32, 64); `code` up to 1,203 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 1,203 concurrent (ladder c=1, 8, 32, 64).
 
 Legacy figures `v0.7.5` (commit `e7174d7`, hand-measured 2026-12-07; source: BENCHMARKS.md (hand-written, before the suite), cross-platform table):
 
@@ -438,7 +438,7 @@ Legacy figures `v0.7.5` (commit `e7174d7`, hand-measured 2026-12-07; source: BEN
 
 #### Inkling-2-Mini NVFP4 (`inkling-2-mini-nvfp4`)
 
-Fits: `prose` up to 872 concurrent (ladder c=1, 8, 32, 64); `code` up to 678 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 678 concurrent (ladder c=1, 8, 32, 64).
 
 ### 2x Apple Mac Studio M3 Ultra 512 GB (Thunderbolt 5)
 
@@ -448,11 +448,11 @@ Planned: not yet supported by `warpgrid`; listed so the matrix shows where it wi
 
 #### Qwen4-35B-A3B NVFP4 (`qwen4-35b-a3b-nvfp4`)
 
-Fits: `prose` up to 7,307 concurrent (ladder c=1, 8, 32, 64); `code` up to 5,241 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 5,241 concurrent (ladder c=1, 8, 32, 64).
 
 #### Inkling-2-Mini NVFP4 (`inkling-2-mini-nvfp4`)
 
-Fits: `prose` up to 3,423 concurrent (ladder c=1, 8, 32, 64); `code` up to 2,662 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 2,662 concurrent (ladder c=1, 8, 32, 64).
 
 ### 2x Beelink AMD Ryzen AI Max+ 395 128 GB
 
@@ -462,11 +462,11 @@ Planned: not yet supported by `warpgrid`; listed so the matrix shows where it wi
 
 #### Qwen4-35B-A3B NVFP4 (`qwen4-35b-a3b-nvfp4`)
 
-Fits: `prose` up to 1,496 concurrent (ladder c=1, 8, 32, 64); `code` up to 1,073 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 1,073 concurrent (ladder c=1, 8, 32, 64).
 
 #### Inkling-2-Mini NVFP4 (`inkling-2-mini-nvfp4`)
 
-Fits: `prose` up to 789 concurrent (ladder c=1, 8, 32, 64); `code` up to 614 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 614 concurrent (ladder c=1, 8, 32, 64).
 
 ## 4. Datacenter accelerators
 
@@ -476,7 +476,7 @@ NVIDIA GB202 (sm_120a) · CUDA · 96 GB · 94.97 GB usable · 1,451.99 GB/s meas
 
 #### Qwen4-35B-A3B NVFP4 (`qwen4-35b-a3b-nvfp4`)
 
-Fits: `prose` up to 517 concurrent (ladder c=1, 8, 32, 64); `code` up to 371 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 371 concurrent (ladder c=1, 8, 32, 64).
 
 Legacy figures `v0.7.5` (commit `e7174d7`, hand-measured 2026-12-07; source: BENCHMARKS.md (hand-written, before the suite), cross-platform table):
 
@@ -492,7 +492,7 @@ Legacy figures `v0.7.5` (commit `e7174d7`, hand-measured 2026-12-07; source: BEN
 
 #### Inkling-2-Mini NVFP4 (`inkling-2-mini-nvfp4`)
 
-Fits: `prose` up to 346 concurrent (ladder c=1, 8, 32, 64); `code` up to 269 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 269 concurrent (ladder c=1, 8, 32, 64).
 
 ### AMD Instinct MI350X 288 GB
 
@@ -500,7 +500,7 @@ AMD MI350X (gfx950) · ROCm · 288 GB · 280 GB usable · bandwidth not measured
 
 #### Qwen4-35B-A3B NVFP4 (`qwen4-35b-a3b-nvfp4`)
 
-Fits: `prose` up to 2,383 concurrent (ladder c=1, 8, 32, 64); `code` up to 1,710 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 1,710 concurrent (ladder c=1, 8, 32, 64).
 
 Legacy figures `v0.7.3` (commit `aedb222`, hand-measured 2026-12-05; source: BENCHMARKS.md (hand-written, before the suite), MI350X steady-state table):
 
@@ -534,7 +534,7 @@ Legacy figures `v0.7.4-15-g05121b8` (commit `05121b8`, hand-measured 2026-12-06;
 
 #### Inkling-2-Mini NVFP4 (`inkling-2-mini-nvfp4`)
 
-Fits: `prose` up to 1,192 concurrent (ladder c=1, 8, 32, 64); `code` up to 927 concurrent (ladder c=1, 8, 32, 64).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 927 concurrent (ladder c=1, 8, 32, 64).
 
 ## Cross-Platform Comparison
 

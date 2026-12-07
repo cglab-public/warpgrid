@@ -1,7 +1,7 @@
 {
   "box": "dgx-spark-tp2",
   "build": "qwen4-35b-a3b-nvfp4",
-  "corpus_digest": "5c0cc3cb97302e2f6c89b3e8edf2c13d1ab63dd0bac28750b975a08220a2060f",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
   "measured_at": "2026-12-07",
   "notes": [
     "2× DGX Spark (sm_121a), tensor parallel TP=2."

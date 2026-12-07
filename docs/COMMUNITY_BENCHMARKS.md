@@ -79,7 +79,7 @@ Apple M4 · Metal · 16 GB · 14 GB usable · 99.22 GB/s measured bandwidth
 
 #### Qwen4-35B-A3B Q3_G32_SYM_FP8 (`qwen4-35b-a3b-q3`)
 
-Fits: `prose` up to 63 concurrent (ladder c=1, 8, 32); `code` up to 45 concurrent (ladder c=1, 8, 32).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 45 concurrent (ladder c=1, 8, 32).
 
 Legacy figures `v0.7.5-1-gedd549f` (commit `edd549f`, hand-measured 2026-12-07; source: BENCHMARKS.md (hand-written, before the suite), small-box footnote):
 
@@ -141,7 +141,7 @@ Legacy figures `v0.7.5-28-g7239304` (commit `7239304`, hand-measured 2026-12-07;
 
 #### Qwen4-35B-A3B Q2_G32_SYM_FP8 (`qwen4-35b-a3b-q2`)
 
-Fits: `prose` up to 40 concurrent (ladder c=1, 8, 32); `code` up to 29 concurrent (ladder c=1, 8).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 29 concurrent (ladder c=1, 8).
 
 Legacy figures `v0.7.0` (commit `9a37e49`, hand-measured 2026-12-04; source: BENCHMARKS.md (hand-written, before the suite), small-box footnote):
 
@@ -153,7 +153,7 @@ Legacy figures `v0.7.0` (commit `9a37e49`, hand-measured 2026-12-04; source: BEN
 
 #### Inkling-2-Mini Q3Core/Q2Outer (`inkling-2-mini-q3`)
 
-Fits: `prose` up to 13 concurrent (ladder c=1, 8); `code` up to 11 concurrent (ladder c=1, 8).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 11 concurrent (ladder c=1, 8).
 
 Legacy figures `v0.5.2` (commit `bf616f0`, hand-measured 2026-12-03; source: BENCHMARKS.md (hand-written, before the suite), small-box footnote):
 
@@ -169,7 +169,7 @@ AD107 (sm_89) · CUDA · 6 GB · 6 GB usable · bandwidth not measured
 
 #### Inkling-2-Mini Q3_G64 (VRAM+RAM+NVMe) (`inkling-2-mini-q3-hybrid`)
 
-Fits: `prose` up to 12 concurrent (ladder c=1, 8); `code` up to 10 concurrent (ladder c=1, 8).
+Fits: one server at 4,096 tokens for `prose`, `code`, up to 10 concurrent (ladder c=1, 8).
 
 Legacy figures `v0.7.0-8-g4cc0792` (commit `4cc0792`, hand-measured 2026-12-05; source: docs/COMMUNITY_BENCHMARKS.md (hand-written, before the suite), §2.2 NIAH + striped prefix cache):
 

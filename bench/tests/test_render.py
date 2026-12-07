@@ -17,8 +17,9 @@ from bench.render import (
     render_benchmarks,
     render_community_region,
 )
-from bench.spec import corpus_digest, load_suite
-from bench.store import load_store, write_result
+from bench.render import _capacity_line
+from bench.spec import corpus_digest, load_suite, server_capacity
+from bench.store import load_store, parse_result, write_result
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "render"
 SUITE_PATH = FIXTURES / "suite.toml"
@@ -55,7 +56,7 @@ def fixture_results() -> list[dict]:
         _result("small-box", "tiny-q4", "v0.1.0", [
             _prose("lossless", 1, 40.26, 45.5, 210.0),
             {"mode": "lossless", "workload": "code", "method": "sse", "concurrency": 1,
-             "metrics": {"pure_decode_tok_s": 47.0, "compile_pass": 1, "compile_total": 1}},
+             "metrics": {"pure_decode_tok_s": 47.0, "compile_pass": 1, "compile_total": 1}, "checked": ["c1"]},
         ]),
         _result("big-box", "tiny-q4", "v0.1.0", [
             _prose("lossless", 1, 150.0, 160.0, 90.0),
@@ -65,7 +66,7 @@ def fixture_results() -> list[dict]:
             _prose("lossless", 1, 155.0, 165.0, 88.0),
             _prose("lossless", 8, 700.0, 800.0, 310.0),
             {"mode": "lossless", "workload": "code", "method": "sse", "concurrency": 1,
-             "metrics": {"pure_decode_tok_s": 170.0, "compile_pass": 0, "compile_total": 1}},
+             "metrics": {"pure_decode_tok_s": 170.0, "compile_pass": 0, "compile_total": 1}, "checked": ["c1"]},
         ]),
         _result("big-box", "big-bf16", "v0.0.9-3-gabc1234", [
             {"mode": "lossless + spec k=7", "workload": "niah-128k", "method": "sse", "concurrency": 64,
@@ -169,7 +170,7 @@ class RenderBenchmarksTest(unittest.TestCase):
 
     def test_capacity_line_for_a_build_that_fits(self):
         small = _section(self.text, "### Small Box 16 GB")
-        self.assertIn("Fits: `prose` up to", small)
+        self.assertIn("Fits: one server at 4,096 tokens for `prose`, `code`, up to", small)
 
     def test_untested_and_planned_boxes_say_not_yet_measured(self):
         self.assertIn("Not yet measured.", _section(self.text, "### Quiet Box 64 GB"))
@@ -381,6 +382,30 @@ class CliTest(unittest.TestCase):
         code, out = self._run("--check")
         self.assertEqual(code, 1)
         self.assertIn(str(bad), out)
+
+
+class SharedCapacityTest(unittest.TestCase):
+    def test_capacity_line_shows_the_ladder_the_runner_executes(self):
+        suite = load_suite(Path(__file__).resolve().parents[2] / "bench" / "suite.toml")
+        for box in suite.boxes.values():
+            for build_id in box.builds:
+                server_len, cap = server_capacity(suite, box.id, build_id)
+                if not cap.fits:
+                    continue
+                with self.subTest(box=box.id, build=build_id):
+                    line = _capacity_line(suite, box, suite.builds[build_id])
+                    ladder = ", ".join(str(c) for c in cap.ladder)
+                    self.assertIn(f"{server_len:,} tokens", line)
+                    self.assertIn(f"ladder c={ladder})", line)
+                    self.assertEqual(line.count("ladder c="), 1)
+
+
+class SuiteNotesTest(unittest.TestCase):
+    def test_suite_result_notes_are_rendered(self):
+        data = _result("small-box", "tiny-q4", "v0.1.0", [_prose("lossless", 1, 40.0, 45.0, 200.0)],
+                       notes=["compile check skipped for rust: compiler not installed"])
+        text = render_benchmarks(SUITE, [parse_result(data, SUITE)])
+        self.assertIn("> - compile check skipped for rust: compiler not installed", text)
 
 
 if __name__ == "__main__":

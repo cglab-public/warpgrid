@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import signal
@@ -22,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from bench.spec import Compiler, SpecError, Suite, capacity, corpus_digest, load_suite
+from bench.spec import Compiler, SpecError, Suite, corpus_digest, load_suite, server_capacity, verify_corpus
 from bench.store import DEFAULT_ROOT, DEFAULT_SUITE, ResultError, result_path, version_key, write_result
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -264,15 +265,33 @@ def plan(suite: Suite, box_id: str, build_id: str) -> tuple[int, list[tuple[str,
     """Return the server's sequence length and ``(workload, ladder)`` for every workload of the tier.
 
     One server serves every workload, so it is sized for the longest workload, and every
-    ladder is capped by the slots that fit at that length.
+    ladder is capped by the slots that fit at that length (see :func:`bench.spec.server_capacity`).
     """
     box = suite.boxes[box_id]
     tier = next(t for t in suite.tiers if t.id == box.tier)
-    server_len = max(suite.workloads[w].max_seq_len for w in tier.workloads)
-    server = capacity(suite, box_id, build_id, max_seq_len=server_len)
+    server_len, server = server_capacity(suite, box_id, build_id)
     if not server.fits:
         raise RunError(f"{build_id} does not fit on {box_id} at {server_len} tokens")
     return server_len, [(w, server.ladder) for w in tier.workloads]
+
+
+def step_samples(prompt_count: int, concurrency: int, samples: int) -> int:
+    """Return how many samples one ladder step takes: at least ``samples``, and enough to send every prompt."""
+    return max(samples, math.ceil(prompt_count / concurrency))
+
+
+def check_server_version(base_url: str, expected: str, *, timeout: float) -> None:
+    """Refuse to measure unless the server's ``/health`` version is the version the result will record."""
+    try:
+        with urllib.request.urlopen(base_url.rstrip("/") + "/health", timeout=timeout) as response:
+            version = json.loads(response.read()).get("version")
+    except (urllib.error.URLError, OSError, json.JSONDecodeError, AttributeError) as exc:
+        raise RunError(f"cannot read the server version from {base_url}/health: {exc}") from exc
+    if not isinstance(version, str) or not version:
+        raise RunError(f"the server at {base_url} does not report its version on /health")
+    if version != expected:
+        raise RunError(f"the server at {base_url} is warpgrid {version}, but this run records {expected}; "
+                       "rebuild warpgrid from this checkout or pass the matching --version")
 
 
 def run_mode(suite: Suite, box_id: str, build_id: str, mode: str, base_url: str, *, samples: int,
@@ -282,6 +301,9 @@ def run_mode(suite: Suite, box_id: str, build_id: str, mode: str, base_url: str,
         raise RunError(f"box {box_id!r} does not list build {build_id!r}")
     if mode not in suite.box_modes(box_id, build_id):
         raise RunError(f"mode {mode!r} is not a mode {box_id} runs for {build_id}")
+    problems = verify_corpus(suite)
+    if problems:
+        raise RunError("the prompt corpus does not match the suite manifest: " + "; ".join(problems))
     _, steps = plan(suite, box_id, build_id)
     model = _model_id(base_url, timeout)
     salt = os.urandom(6).hex()
@@ -293,25 +315,29 @@ def run_mode(suite: Suite, box_id: str, build_id: str, mode: str, base_url: str,
         stream_chat(base_url, _payload(model, prompts[0], f"{salt}-warmup-{workload_id}", WARMUP_TOKENS),
                     timeout=timeout)
         for concurrency in ladder:
+            count = step_samples(len(prompts), concurrency, samples)
             per_sample = [
                 measure_step(base_url, model, prompts, concurrency=concurrency, max_tokens=workload.max_tokens,
                              sample=s, salt=f"{salt}-{workload_id}", timeout=timeout)
-                for s in range(samples)
+                for s in range(count)
             ]
             runs.append({"mode": mode, "workload": workload_id, "method": "sse", "concurrency": concurrency,
+                         "shape": {"samples": count, "requests": count * concurrency, "prompts": len(prompts)},
                          "metrics": median_metrics(per_sample)})
         if workload.kind == "code":
-            passed, total, skipped = _compile_pass(suite, workload.prompts, model, base_url, salt,
+            passed, checked, skipped = _compile_pass(suite, workload.prompts, model, base_url, salt,
                                                    workload.max_tokens, timeout, compile_timeout)
             notes += [f"compile check skipped for {lang}: compiler not installed" for lang in skipped]
             first = next(r for r in runs if r["workload"] == workload_id and r["concurrency"] == ladder[0])
-            if total:
-                first["metrics"].update(compile_pass=passed, compile_total=total)
+            if checked:
+                first["metrics"].update(compile_pass=passed, compile_total=len(checked))
+                first["checked"] = checked
     return runs, notes
 
 
 def _compile_pass(suite: Suite, prompt_ids, model, base_url, salt, max_tokens, timeout, compile_timeout):
-    passed = total = 0
+    passed = 0
+    checked: list[str] = []
     skipped: list[str] = []
     for prompt_id in prompt_ids:
         item = suite.corpus[prompt_id]
@@ -322,9 +348,9 @@ def _compile_pass(suite: Suite, prompt_ids, model, base_url, salt, max_tokens, t
             if item.lang not in skipped:
                 skipped.append(item.lang)
             continue
-        total += 1
+        checked.append(prompt_id)
         passed += int(ok)
-    return passed, total, skipped
+    return passed, checked, skipped
 
 
 def build_result(suite: Suite, box_id: str, build_id: str, version: str, commit: str, measured_at: str,
@@ -397,7 +423,7 @@ def _stop(process: subprocess.Popen) -> None:
         process.wait()
 
 
-def _launch_and_run(suite: Suite, args, mode: str) -> tuple[list[dict], list[str]]:
+def _launch_and_run(suite: Suite, args, mode: str, version: str) -> tuple[list[dict], list[str]]:
     box = suite.boxes[args.box]
     recipe = box.recipes.get(args.build)
     if recipe is None:
@@ -413,6 +439,7 @@ def _launch_and_run(suite: Suite, args, mode: str) -> tuple[list[dict], list[str
         try:
             base_url = f"http://127.0.0.1:{args.port}"
             _wait_ready(base_url, process, args.startup_timeout)
+            check_server_version(base_url, version, timeout=args.timeout)
             return run_mode(suite, args.box, args.build, mode, base_url, samples=args.samples,
                             timeout=args.timeout, compile_timeout=args.compile_timeout)
         finally:
@@ -455,11 +482,12 @@ def main(argv: list[str] | None = None) -> int:
         notes: list[str] = []
         for mode in modes:
             if args.attach:
+                check_server_version(args.attach, version, timeout=args.timeout)
                 mode_runs, mode_notes = run_mode(suite, args.box, args.build, mode, args.attach,
                                                  samples=args.samples, timeout=args.timeout,
                                                  compile_timeout=args.compile_timeout)
             else:
-                mode_runs, mode_notes = _launch_and_run(suite, args, mode)
+                mode_runs, mode_notes = _launch_and_run(suite, args, mode, version)
             runs += mode_runs
             notes += [n for n in mode_notes if n not in notes]
         new = build_result(suite, args.box, args.build, version, commit, args.measured_at, runs, notes)

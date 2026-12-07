@@ -1,5 +1,6 @@
 """Tests for the benchmark suite specification (bench/suite.toml)."""
 
+import dataclasses
 import hashlib
 import tempfile
 import textwrap
@@ -12,6 +13,7 @@ from bench.spec import (
     capacity,
     corpus_digest,
     load_suite,
+    server_capacity,
     verify_corpus,
 )
 
@@ -31,6 +33,18 @@ def _digest(*hashes: str) -> str:
     return hashlib.sha256("\n".join(sorted(hashes)).encode("utf-8")).hexdigest()
 
 
+def _minimal_digest() -> str:
+    """Digest of the minimal suite: prompts, workloads, compilers and the ladder."""
+    return _digest(
+        "p1:prose:-:" + _sha(PROSE_TEXT),
+        "c1:code:cpp:" + _sha(CODE_TEXT),
+        "workload:prose_short:prose:p1:128:2048",
+        "workload:code_short:code:c1:256:2048",
+        'compiler:cpp:["c++", "-std=c++20", "-fsyntax-only", "{src}"]:.cpp',
+        "ladder:1,8,32",
+    )
+
+
 def _minimal_toml(**overrides: str) -> str:
     """Return a small valid suite; keyword overrides replace whole sections."""
     sections = {
@@ -46,7 +60,7 @@ def _minimal_toml(**overrides: str) -> str:
 
             [[suite.history]]
             version = 2
-            corpus_digest = "{_digest("p1:" + _sha(PROSE_TEXT), "c1:" + _sha(CODE_TEXT))}"
+            corpus_digest = "{_minimal_digest()}"
             """
         ),
         "tiers": textwrap.dedent(
@@ -343,12 +357,35 @@ class CorpusTest(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("p1", problems[0])
 
-    def test_corpus_digest_binds_prompt_ids_to_file_hashes(self):
+    def test_suite_digest_binds_prompts_workloads_compilers_and_ladder(self):
         with _TempSuite(_minimal_toml()) as ts:
             suite = load_suite(ts.path)
-        self.assertEqual(
-            corpus_digest(suite), _digest("c1:" + _sha(CODE_TEXT), "p1:" + _sha(PROSE_TEXT))
-        )
+        self.assertEqual(corpus_digest(suite), _minimal_digest())
+
+    def test_workload_compiler_or_ladder_change_needs_a_new_version(self):
+        for old, new in (
+            ("max_tokens = 128", "max_tokens = 8192"),
+            ("max_seq_len = 2048\n\n[[workload]]", "max_seq_len = 4096\n\n[[workload]]"),
+            ('"-fsyntax-only", "{src}"', '"-fsyntax-only", "-w", "{src}"'),
+            ("ladder = [1, 8, 32]", "ladder = [1, 4, 32]"),
+        ):
+            with self.subTest(change=new):
+                text = _minimal_toml()
+                self.assertIn(old, text)
+                with _TempSuite(text.replace(old, new, 1)) as ts:
+                    with self.assertRaises(SpecError) as ctx:
+                        load_suite(ts.path)
+                self.assertIn("corpus_digest", str(ctx.exception))
+
+    def test_prompt_kind_or_language_change_changes_the_digest(self):
+        with _TempSuite(_minimal_toml()) as ts:
+            suite = load_suite(ts.path)
+        base = corpus_digest(suite)
+        for field, value in (("lang", "python"), ("kind", "prose")):
+            with self.subTest(field=field):
+                item = dataclasses.replace(suite.corpus["c1"], **{field: value})
+                changed = dataclasses.replace(suite, corpus=dict(suite.corpus, c1=item))
+                self.assertNotEqual(corpus_digest(changed), base)
 
     def test_swapping_prompt_contents_needs_a_new_version(self):
         """Exchanging two prompts' files and hashes must not pass under the same digest."""
@@ -432,6 +469,11 @@ class RealSuiteTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.suite = load_suite(SUITE_PATH)
+
+    def test_server_capacity_is_sized_for_the_longest_tier_workload(self):
+        server_len, cap = server_capacity(self.suite, "m5max-64gb", "qwen4-35b-a3b-nvfp4")
+        self.assertEqual(server_len, 4096)
+        self.assertEqual(cap, capacity(self.suite, "m5max-64gb", "qwen4-35b-a3b-nvfp4", max_seq_len=4096))
 
     def test_committed_corpus_matches_manifest(self):
         self.assertEqual(verify_corpus(self.suite), [])

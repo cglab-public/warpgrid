@@ -55,6 +55,7 @@ def suite_result(version: str = "v0.8.0", **overrides) -> dict:
                 "method": "sse",
                 "concurrency": 1,
                 "metrics": {"pure_decode_tok_s": 90.0, "compile_pass": 4, "compile_total": 5},
+                "checked": ["code-cpp-spsc-ring", "code-cpp-lru-cache", "code-py-async-backoff", "code-rust-bst", "code-go-worker-pool"],
             },
         ],
     }
@@ -182,6 +183,32 @@ class ParseResultTest(unittest.TestCase):
                 bad = legacy_result()
                 bad["runs"][0]["metrics"].update(compile_pass=passed, compile_total=total)
                 self.assertResultError(bad, "compile_pass")
+
+    def test_suite_compile_score_must_name_the_prompts_it_checked(self):
+        missing = suite_result()
+        del missing["runs"][1]["checked"]
+        self.assertResultError(missing, "checked")
+        short = suite_result()
+        short["runs"][1]["checked"] = short["runs"][1]["checked"][:4]
+        self.assertResultError(short, "checked")
+        foreign = suite_result()
+        foreign["runs"][1]["checked"][0] = "prose-bandwidth"
+        self.assertResultError(foreign, "checked")
+        twice = suite_result()
+        twice["runs"][1]["checked"][1] = twice["runs"][1]["checked"][0]
+        self.assertResultError(twice, "checked")
+
+    def test_results_of_an_older_suite_version_are_not_held_to_current_workloads(self):
+        upgraded = dataclasses.replace(SUITE, version=SUITE.version + 1,
+                                       corpus_digests=SUITE.corpus_digests + ((SUITE.version + 1, "f" * 64),))
+        old = suite_result()
+        old["runs"][1]["checked"][0] = "code-retired-prompt"
+        old["runs"][1]["workload"] = "code-v1"
+        result = parse_result(old, upgraded)
+        self.assertEqual(result.runs[1].checked[0], "code-retired-prompt")
+        current = suite_result()
+        current["runs"][1]["checked"][0] = "code-retired-prompt"
+        self.assertResultError(current, "checked")
 
     def test_pass_count_without_total_is_rejected(self):
         data = suite_result()
@@ -388,6 +415,53 @@ class CompareTest(unittest.TestCase):
         self.assertIsNone(previous_release(results, "m5max-128gb", "qwen4-35b-a3b-nvfp4", "v0.7.5"))
 
 
+class ComparisonIdentityTest(unittest.TestCase):
+    def _legacy_like_suite(self, version):
+        data = suite_result(version=version)
+        data.update(provenance="legacy", source="hand-measured")
+        return data
+
+    def test_legacy_and_suite_results_are_not_comparable(self):
+        old = parse_result(self._legacy_like_suite("v0.7.10"), SUITE)
+        new = parse_result(suite_result(version="v0.8.0"), SUITE)
+        self.assertIn("provenance", incomparable_reason(old, new))
+        with self.assertRaises(ResultError):
+            compare(old, new, noise=0.05)
+
+    def test_previous_release_can_be_limited_to_one_provenance(self):
+        results = [parse_result(self._legacy_like_suite("v0.7.10"), SUITE),
+                   parse_result(suite_result(version="v0.7.9"), SUITE)]
+        found = previous_release(results, "m5max-128gb", "qwen4-35b-a3b-nvfp4", "v0.8.0", provenance="suite")
+        self.assertEqual(found.version, "v0.7.9")
+
+    PROMPTS = ["code-cpp-spsc-ring", "code-cpp-lru-cache", "code-py-async-backoff", "code-rust-bst",
+               "code-go-worker-pool"]
+
+    def _code_pair(self, before, after, checked_before=None, checked_after=None):
+        old, new = suite_result(version="v0.7.10"), suite_result(version="v0.8.0")
+        old["runs"][1]["metrics"].update(compile_pass=before[0], compile_total=before[1])
+        new["runs"][1]["metrics"].update(compile_pass=after[0], compile_total=after[1])
+        old["runs"][1]["checked"] = checked_before or self.PROMPTS[:before[1]]
+        new["runs"][1]["checked"] = checked_after or self.PROMPTS[:after[1]]
+        deltas = compare(parse_result(old, SUITE), parse_result(new, SUITE), noise=0.05)
+        return {d.metric: d for d in deltas if d.key[1] == "code"}
+
+    def test_compile_scores_are_not_compared_when_coverage_differs(self):
+        deltas = self._code_pair((5, 5), (4, 4))
+        self.assertNotIn("compile_pass", deltas)
+        self.assertNotIn("compile_total", deltas)
+
+    def test_compile_scores_are_not_compared_across_different_prompts(self):
+        deltas = self._code_pair((1, 1), (0, 1), checked_before=["code-py-async-backoff"],
+                                 checked_after=["code-rust-bst"])
+        self.assertNotIn("compile_pass", deltas)
+
+    def test_compile_pass_is_compared_at_equal_coverage_and_total_never_is(self):
+        deltas = self._code_pair((5, 5), (3, 5))
+        self.assertTrue(deltas["compile_pass"].regression)
+        self.assertNotIn("compile_total", deltas)
+
+
 class CliTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -448,6 +522,18 @@ class CliTest(unittest.TestCase):
                             "--version", "v0.8.0", "--noise", noise,
                         )
                 self.assertEqual(ctx.exception.code, 2)
+
+    def test_compare_skips_an_older_legacy_result(self):
+        legacy = suite_result(version="v0.7.10")
+        legacy.update(provenance="legacy", source="hand-measured")
+        legacy["runs"][0]["metrics"]["pure_decode_tok_s"] = 500.0
+        write_result(self.root, SUITE, legacy)
+        write_result(self.root, SUITE, suite_result(version="v0.8.0"))
+        code, out = self._run(
+            "compare", "--box", "m5max-128gb", "--build", "qwen4-35b-a3b-nvfp4", "--version", "v0.8.0"
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("no previous release", out)
 
     def test_compare_without_a_previous_release_says_so(self):
         write_result(self.root, SUITE, suite_result(version="v0.8.0"))
