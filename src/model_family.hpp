@@ -19,6 +19,7 @@ enum class ModelFamily {
     Unknown,
     Inkling2,        // inkling2 / inkling2_loop (first-class CUDA/Metal/ROCm Inkling2Model)
     Qwen4,           // qwen4_moe NVFP4 MoE + Gated DeltaNet (first-class CUDA/Metal/ROCm Qwen4Model)
+    Ergo,            // Amazon-FMR/Ergo 1.1T/55B active MoE (first-class CUDA ErgoModel)
     QwenDense,       // Qwen 3.7+ (qwen3_7 / qwen3_7_moe; Qwen < 3.7 retired)
     DeepSeekDistill, // (retired: DeepSeek < 4.1 Flash blocked at detection time)
     DeepSeekV2MLA,   // DeepSeek 4.1 Flash+ / Kimi-K2 MLA + MoE (DeepSeek < 4.1 Flash retired)
@@ -31,6 +32,7 @@ inline const char* model_family_name(ModelFamily f) {
     switch (f) {
         case ModelFamily::Inkling2: return "Inkling2";
         case ModelFamily::Qwen4: return "Qwen4";
+        case ModelFamily::Ergo: return "Ergo";
         case ModelFamily::QwenDense: return "QwenDense";
         case ModelFamily::DeepSeekDistill: return "DeepSeekDistill";
         case ModelFamily::DeepSeekV2MLA: return "DeepSeekV2MLA";
@@ -188,6 +190,7 @@ inline ModelFamily classify_arch(const std::string& arch) {
     if (!retired_model_reason(arch).empty()) return ModelFamily::Unknown;
     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "inkling") return ModelFamily::Inkling2;
     if (arch == "qwen4_moe" || arch == "qwen4_moe_text" || arch == "qwen4") return ModelFamily::Qwen4;
+    if (arch == "ergo") return ModelFamily::Ergo;
     if (arch == "qwen3_7" || arch == "qwen37" || arch == "qwen3_7_moe" || arch == "qwen37moe")
         return ModelFamily::QwenDense;
     if (arch == "deepseek4_flash" || arch == "deepseek41_flash" ||
@@ -238,6 +241,7 @@ inline ModelFamilyInfo detect_from_config_json(const json::Value& root, const st
     if (info.family == ModelFamily::Unknown) {
         if (detail::icontains(archs, "Inkling2")) info.family = ModelFamily::Inkling2;
         else if (detail::icontains(archs, "Qwen4Moe")) info.family = ModelFamily::Qwen4;
+        else if (detail::icontains(archs, "ErgoForCausalLM")) info.family = ModelFamily::Ergo;
         else if (detail::icontains(archs, "DeepseekV4") || detail::icontains(archs, "Deepseek4")) info.family = ModelFamily::DeepSeekV2MLA;
         else if (detail::icontains(archs, "Qwen3_7") || detail::icontains(archs, "Qwen37")) info.family = ModelFamily::QwenDense;
         else if (detail::icontains(archs, "Gemma3") || detail::icontains(archs, "Gemma4") ||

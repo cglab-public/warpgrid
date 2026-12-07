@@ -6,6 +6,7 @@
 #include "models/qwen4/rocm/model.hpp"
 #else
 #include "models/qwen4/cuda/model.hpp"
+#include "models/ergo/cuda/model.hpp"
 #endif
 #endif
 #include "lifecycle.hpp"
@@ -1106,6 +1107,35 @@ int main(int argc, char** argv) {
             server.run();
             return 0;
         }
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+        if (ink::ErgoConfig::is_ergo_model_dir(model_dir)) {
+            if (served_name == "Inkling-2-Mini") served_name = "Amazon-Ergo";
+            ink::Tokenizer tok;
+            std::string tok_path = model_dir + "/tokenizer.json";
+            tok.load(tok_path);
+            tok.set_chat_template(ink::Tokenizer::ChatTemplate::Ergo);
+
+            ink::ErgoModel emodel;
+            if (vram_budget_gb > 0.0) {
+                emodel.vram_expert_budget_bytes = (size_t)(vram_budget_gb * 1024.0 * 1024.0 * 1024.0);
+            }
+            emodel.load(model_dir, max_seq, max_chunk, max_slots);
+
+            if (!default_temp_explicit) default_temp = 1.0f;
+            if (!default_top_p_explicit) default_top_p = 0.99f;
+
+            ink::OpenAIServer<ink::ErgoModel> server(
+                emodel, tok, served_name, port, otlp_endpoint, api_key,
+                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                default_min_p, default_dry_multiplier, default_dry_base,
+                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                default_top_k);
+            server.set_prefill_scout(scout_cfg);
+            server.run();
+            return 0;
+        }
+#endif
 #endif // !WARPGRID_NO_CUDA
         {
             const ink::ModelFamilyInfo fam = ink::detect_model_family(model_dir);

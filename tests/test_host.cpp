@@ -110,6 +110,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/bf16x.hpp"
 #include "models/inkling/config.hpp"
 #include "models/qwen4/config.hpp"
+#include "models/ergo/config.hpp"
 #include "../src/dashboard_html.hpp"
 #include "../src/cpu_moe.hpp"
 #include "../src/json.hpp"
@@ -10207,6 +10208,142 @@ static void test_qwen4_kv_nvme_512k_1m_memory_plan() {
     EXPECT_TRUE(p1m.cold_pool_slots > p131.cold_pool_slots + 1000);
 }
 
+static void test_ergo_config_detection_and_hybrid_schedule() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / ("wg_ergo_cfg_" + std::to_string((long)getpid()));
+    fs::create_directories(dir);
+    const std::string cfg_json = R"({
+      "architectures": ["ErgoForCausalLM"],
+      "bos_token_id": 2,
+      "eos_token_id": [1, 248],
+      "first_dense_intermediate_size": 32768,
+      "global_attention_every_n_layers": 4,
+      "global_attention_scale": null,
+      "head_dim": 128,
+      "hidden_size": 8192,
+      "intermediate_size": 4096,
+      "local_attention_window": 512,
+      "max_position_embeddings": 1048576,
+      "model_flavor": "55b",
+      "model_type": "ergo",
+      "moe_expert_output_rms_norm": true,
+      "moe_intermediate_size": 4096,
+      "moe_latent_size": 0,
+      "moe_load_balance_strategy": "deepseek",
+      "moe_routed_scaling_factor": 2.8284271247461903,
+      "moe_routing_method": "sigmoid_topk",
+      "num_attention_heads": 64,
+      "num_dense_blocks": 1,
+      "num_experts": 256,
+      "num_experts_per_tok": 8,
+      "num_hidden_layers": 64,
+      "num_key_value_heads": 8,
+      "pad_token_id": 0,
+      "quantization_config": {"quant_method": "mxfp4"},
+      "rms_norm_eps": 1e-12,
+      "rope_theta": 1000000.0,
+      "shared_intermediate_size": 8192,
+      "tie_word_embeddings": false,
+      "vocab_size": 262144,
+      "warpgrid_smart_quant": {
+        "dense_quant": "fp8",
+        "hot_expert_quant": "q3_g32",
+        "cold_expert_quant": "q2_g64",
+        "hot_expert_ratio": 0.15
+      }
+    })";
+    {
+        std::ofstream f(dir / "config.json");
+        f << cfg_json;
+    }
+
+    EXPECT_TRUE(ink::ErgoConfig::is_ergo_model_dir(dir.string()));
+    auto fam = ink::detect_model_family(dir.string());
+    EXPECT_TRUE(fam.family == ink::ModelFamily::Ergo);
+
+    auto c = ink::ErgoConfig::load((dir / "config.json").string());
+    EXPECT_EQ(c.hidden_size, 8192);
+    EXPECT_EQ(c.num_hidden_layers, 64);
+    EXPECT_EQ(c.num_dense_blocks, 1);
+    EXPECT_EQ(c.num_moe_layers(), 63);
+    EXPECT_EQ(c.num_global_layers(), 16);
+    EXPECT_EQ(c.num_local_layers(), 48);
+    EXPECT_TRUE(c.is_dense_layer(0));
+    EXPECT_TRUE(!c.is_dense_layer(1));
+    EXPECT_TRUE(!c.is_global_attention(0));
+    EXPECT_TRUE(c.uses_rope(0));
+    EXPECT_TRUE(c.is_global_attention(3));
+    EXPECT_TRUE(!c.uses_rope(3));
+    EXPECT_TRUE(c.is_global_attention(63));
+    EXPECT_EQ(c.eos_token_id, 1);
+    EXPECT_EQ(c.ctrl100_token_id, 248);
+    EXPECT_TRUE(c.warpgrid_smart_quant);
+    EXPECT_EQ(c.dense_quant, std::string("fp8"));
+    EXPECT_TRUE(c.hot_expert_quant == ink::ErgoExpertQuant::Q3_G32);
+    EXPECT_TRUE(c.cold_expert_quant == ink::ErgoExpertQuant::Q2_G64);
+
+    auto l_fp4 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::MXFP4, 8192, 4096);
+    auto l_q3 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q3_G32, 8192, 4096);
+    auto l_q2_32 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q2_G32, 8192, 4096);
+    auto l_q2_64 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q2_G64, 8192, 4096);
+    EXPECT_EQ(l_fp4.total_bytes, (size_t)34u << 20);
+    EXPECT_EQ(l_q3.total_bytes, (size_t)28u << 20);
+    EXPECT_EQ(l_q2_32.total_bytes, (size_t)20u << 20);
+    EXPECT_EQ(l_q2_64.total_bytes, (size_t)18u << 20);
+
+    fs::remove_all(dir);
+}
+
+static void test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000() {
+    ink::ErgoConfig c;
+    const size_t GiB = (size_t)1u << 30;
+
+    auto p1_smart = c.plan_tiers(
+        1, 96u * GiB, 256u * GiB, 65536, 1,
+        ink::ErgoExpertQuant::Q3_G32, ink::ErgoExpertQuant::Q2_G64, 0.10, true, true);
+    EXPECT_TRUE(p1_smart.fits_zero_nvme_spill());
+    EXPECT_EQ(p1_smart.nvme_spill_experts, 0);
+    EXPECT_EQ(p1_smart.total_experts, 16128);
+    EXPECT_TRUE(p1_smart.vram_hot_slots > 1500);
+    EXPECT_TRUE(p1_smart.total_model_bytes < 340u * GiB);
+
+    auto p1_raw = c.plan_tiers(
+        1, 96u * GiB, 256u * GiB, 65536, 1,
+        ink::ErgoExpertQuant::MXFP4, ink::ErgoExpertQuant::MXFP4, 1.0, false, false);
+    EXPECT_TRUE(!p1_raw.fits_zero_nvme_spill());
+    EXPECT_TRUE(p1_raw.nvme_spill_experts > 5000);
+
+    auto p2_fp4 = c.plan_tiers(
+        2, 96u * GiB, 512u * GiB, 65536, 1,
+        ink::ErgoExpertQuant::MXFP4, ink::ErgoExpertQuant::MXFP4, 1.0, true, true);
+    EXPECT_TRUE(p2_fp4.fits_zero_nvme_spill());
+    EXPECT_TRUE(p2_fp4.vram_hot_slots > 3500);
+
+    auto p4_fp4 = c.plan_tiers(
+        4, 96u * GiB, 1024u * GiB, 131072, 2,
+        ink::ErgoExpertQuant::MXFP4, ink::ErgoExpertQuant::MXFP4, 1.0, true, true);
+    EXPECT_TRUE(p4_fp4.fits_zero_nvme_spill());
+    EXPECT_TRUE(p4_fp4.vram_hot_slots > 9000);
+}
+
+static void test_ergo_chat_template_rendering() {
+    ink::Tokenizer tok;
+    tok.set_chat_template(ink::Tokenizer::ChatTemplate::Ergo);
+    EXPECT_EQ(tok.eos_id, 248);
+    EXPECT_EQ(tok.eos_alt_id, 1);
+
+    auto req = json::parse(R"({
+      "messages": [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": "Hello Ergo"}
+      ]
+    })");
+    auto segs = tok.render_ergo_chat_segments(req);
+    std::string rendered;
+    for (const auto& s : segs) rendered += s.text;
+    EXPECT_EQ(rendered, std::string("System<ctrl0>Be concise.<ctrl100>\nUser<ctrl0>Hello Ergo<ctrl100>\nAssistant<ctrl0><ctrl1>"));
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -10375,6 +10512,9 @@ int main() {
     run_test("test_hw_affinity_topology_hugepages_and_dual_drain", test_hw_affinity_topology_hugepages_and_dual_drain);
     run_test("test_retired_model_families_explicitly_blocked", test_retired_model_families_explicitly_blocked);
     run_test("test_qwen4_kv_nvme_512k_1m_memory_plan", test_qwen4_kv_nvme_512k_1m_memory_plan);
+    run_test("test_ergo_config_detection_and_hybrid_schedule", test_ergo_config_detection_and_hybrid_schedule);
+    run_test("test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000", test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000);
+    run_test("test_ergo_chat_template_rendering", test_ergo_chat_template_rendering);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
