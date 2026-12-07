@@ -10466,6 +10466,9 @@ static void test_dashboard_model_scanner_and_traversal_block() {
         std::string dummy(4096, 'd');
         fs.write(dummy.data(), dummy.size());
     }
+    // 4b. Symlink inside safetensors subfolder pointing outside (must be blocked by is_strictly_inside_dir)
+    std::string st_symlink = st_dir + "/escape.safetensors";
+    std::filesystem::create_symlink(outside_file, st_symlink, ec);
 
     // 5. Symlink escaping models_dir
     std::string symlink_file = base_dir + "/symlink_outside.gguf";
@@ -10610,8 +10613,8 @@ static void test_dashboard_auto_vs_expert_config_and_argv() {
     EXPECT_EQ(parsed_cfg.default_top_p, 1.0f);
     EXPECT_EQ(parsed_cfg.default_top_k, 1000);
 
-    // Safe argv building
-    auto argv = ink::build_launch_argv("./warpgrid", "/path/model.gguf", parsed_cfg, 8888, true, "/path", "secret-key");
+    // Safe argv building (HIGH-5: secret API key MUST NEVER be placed into argv!)
+    auto argv = ink::build_launch_argv("./warpgrid", "/path/model.gguf", parsed_cfg, 8888, true, "/path", "secret-key-to-not-leak");
     EXPECT_EQ(argv[0], "./warpgrid");
     EXPECT_EQ(argv[1], "--model");
     EXPECT_EQ(argv[2], "/path/model.gguf");
@@ -10621,6 +10624,21 @@ static void test_dashboard_auto_vs_expert_config_and_argv() {
     EXPECT_TRUE(std::find(argv.begin(), argv.end(), "--vulkan") != argv.end());
     EXPECT_TRUE(std::find(argv.begin(), argv.end(), "--kv-int4") != argv.end());
     EXPECT_TRUE(std::find(argv.begin(), argv.end(), "--no-cpu-pin") != argv.end());
+    EXPECT_TRUE(std::find(argv.begin(), argv.end(), "--control-mode") != argv.end());
+    EXPECT_TRUE(std::find(argv.begin(), argv.end(), "--api-key") == argv.end());
+    EXPECT_TRUE(std::find(argv.begin(), argv.end(), "secret-key-to-not-leak") == argv.end());
+
+    // Argument injection attempts on vulkan_device / vulkan_devices must be rejected
+    std::string bad_dev_json = R"({"model_path":"/valid.gguf","mode":"expert","vulkan_devices":"--injection-flag"})";
+    std::string p_model;
+    ink::HardwareAutoConfig p_cfg;
+    std::string p_err;
+    EXPECT_TRUE(!ink::parse_launch_request_json(bad_dev_json, p_model, p_cfg, p_err));
+    EXPECT_TRUE(!p_err.empty());
+
+    std::string bad_dev_quote = R"({"model_path":"/valid.gguf","mode":"expert","vulkan_device":"intel \" && evil"})";
+    EXPECT_TRUE(!ink::parse_launch_request_json(bad_dev_quote, p_model, p_cfg, p_err));
+    EXPECT_TRUE(!p_err.empty());
 }
 
 static void test_dashboard_control_http_endpoints_and_security() {
@@ -10679,9 +10697,10 @@ static void test_dashboard_control_http_endpoints_and_security() {
     EXPECT_TRUE(j_cfg["recommended"].is_object());
     EXPECT_TRUE(j_cfg["current"].is_object());
 
-    // 3. POST /api/control/launch (valid model)
+    // 3. POST /api/control/launch (valid model with CSRF protection: X-WarpGrid-Control: 1)
+    std::string valid_headers = "X-WarpGrid-Control: 1";
     std::string launch_body = "{\"model_path\":\"" + other_path + "\",\"mode\":\"auto\"}";
-    std::string resp_launch = e7::http_post_with_status(port, "/api/control/launch", launch_body, "", &status);
+    std::string resp_launch = e7::http_post_with_status(port, "/api/control/launch", launch_body, valid_headers, &status);
     EXPECT_EQ(status, 202);
     auto j_launch = json::parse(resp_launch);
     EXPECT_EQ(j_launch["status"].as_str(), "switching");
@@ -10689,13 +10708,66 @@ static void test_dashboard_control_http_endpoints_and_security() {
     EXPECT_EQ(captured_argv[1], "--model");
     EXPECT_EQ(captured_argv[2], other_path);
 
+    srv->reset_relaunch_pending();
+
+    // 3b. CSRF Check: missing X-WarpGrid-Control header MUST return 403
+    int no_ctrl_status = -1;
+    (void)e7::http_post_with_status(port, "/api/control/launch", launch_body, "", &no_ctrl_status);
+    EXPECT_EQ(no_ctrl_status, 403);
+
+    // 3c. Content-Type Check: non-JSON content-type MUST return 415
+    {
+        int wrong_ct_status = -1;
+        int s_fd = -1;
+        for (int attempt = 0; attempt < 100 && s_fd < 0; ++attempt) {
+            s_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons((uint16_t)port);
+            if (::connect(s_fd, (sockaddr*)&a, sizeof(a)) != 0) { ::close(s_fd); s_fd = -1; std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+        }
+        if (s_fd >= 0) {
+            std::string req = "POST /api/control/launch HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nX-WarpGrid-Control: 1\r\nContent-Length: " +
+                              std::to_string(launch_body.size()) + "\r\nConnection: close\r\n\r\n" + launch_body;
+            ::send(s_fd, req.data(), req.size(), 0);
+            char b[512]; ssize_t rn = ::recv(s_fd, b, sizeof(b) - 1, 0);
+            if (rn > 12) {
+                b[rn] = '\0';
+                wrong_ct_status = std::atoi(b + 9);
+            }
+            ::close(s_fd);
+        }
+        EXPECT_EQ(wrong_ct_status, 415);
+    }
+
+    // 3d. Proxy Header Check: X-Forwarded-For or Forwarded without API key MUST return 403
+    int fwd_status = -1;
+    (void)e7::http_post_with_status(port, "/api/control/launch", launch_body, "X-WarpGrid-Control: 1\r\nX-Forwarded-For: 198.51.100.1", &fwd_status);
+    EXPECT_EQ(fwd_status, 403);
+
+    // 3e. Arbitrary ssd_cache_dir MUST return 403
+    srv->reset_relaunch_pending();
+    int bad_ssd_status = -1;
+    std::string bad_ssd_body = "{\"model_path\":\"" + other_path + "\",\"mode\":\"expert\",\"ssd_cache_dir\":\"/var/arbitrary\"}";
+    (void)e7::http_post_with_status(port, "/api/control/launch", bad_ssd_body, valid_headers, &bad_ssd_status);
+    EXPECT_EQ(bad_ssd_status, 403);
+
+    // 3f. Allowed ssd_cache_dir inside models_dir/.warpgrid-ssd-cache
+    srv->reset_relaunch_pending();
+    std::string safe_ssd = test_dir + "/.warpgrid-ssd-cache/cache0";
+    std::filesystem::create_directories(safe_ssd, ec);
+    std::string ok_ssd_body = "{\"model_path\":\"" + other_path + "\",\"mode\":\"expert\",\"ssd_cache_dir\":\"" + safe_ssd + "\"}";
+    int ok_ssd_status = -1;
+    (void)e7::http_post_with_status(port, "/api/control/launch", ok_ssd_body, valid_headers, &ok_ssd_status);
+    EXPECT_EQ(ok_ssd_status, 202);
+
     // 4. POST /api/control/launch (path traversal attack)
+    srv->reset_relaunch_pending();
     std::string bad_launch = "{\"model_path\":\"../../../../etc/passwd\",\"mode\":\"auto\"}";
-    std::string resp_bad = e7::http_post_with_status(port, "/api/control/launch", bad_launch, "", &status);
+    std::string resp_bad = e7::http_post_with_status(port, "/api/control/launch", bad_launch, valid_headers, &status);
     EXPECT_TRUE(status == 400 || status == 403);
 
     // 5. POST /api/control/launch (invalid JSON)
-    std::string resp_bad_json = e7::http_post_with_status(port, "/api/control/launch", "not-a-json", "", &status);
+    srv->reset_relaunch_pending();
+    std::string resp_bad_json = e7::http_post_with_status(port, "/api/control/launch", "not-a-json", valid_headers, &status);
     EXPECT_EQ(status, 400);
 
     // 6. Dashboard HTML UI & Zero CDN checks
@@ -10728,18 +10800,24 @@ static void test_dashboard_control_http_endpoints_and_security() {
         *model, *tok, "tiny-auth", port_auth, "", "secret-pass-123", 0.0f, 1.0f, false, false, 0,
         0.0f, 0.0f, 0.0f, 1, 0, true);
     srv_auth->set_control_plane(test_dir, model_path, "./warpgrid", cur);
+    srv_auth->set_on_relaunch_request([](const auto&) {});
     std::thread srv_auth_th([srv_auth] { srv_auth->run(); });
     srv_auth_th.detach();
 
     int auth_status = -1;
-    (void)e7::http_post_with_status(port_auth, "/api/control/launch", launch_body, "", &auth_status);
+    (void)e7::http_post_with_status(port_auth, "/api/control/launch", launch_body, valid_headers, &auth_status);
     EXPECT_EQ(auth_status, 401);
 
-    (void)e7::http_post_with_status(port_auth, "/api/control/launch", launch_body, "Authorization: Bearer secret-pass-123", &auth_status);
+    // Authenticated POST /api/control/launch with valid Bearer token returns 202
+    (void)e7::http_post_with_status(port_auth, "/api/control/launch", launch_body, "Authorization: Bearer secret-pass-123\r\nX-WarpGrid-Control: 1", &auth_status);
     EXPECT_EQ(auth_status, 202);
 
     srv->stop();
     srv_auth->stop();
+    delete srv;
+    delete srv_auth;
+    delete model;
+    delete tok;
 
     std::filesystem::remove_all(test_dir, ec);
 }

@@ -35,6 +35,10 @@
 #endif
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #endif
@@ -165,6 +169,16 @@ inline HardwareSnapshot probe_hardware_snapshot() {
         hw.ram_total_bytes = static_cast<uint64_t>(tot_mib * 1024.0 * 1024.0);
         hw.ram_avail_bytes = static_cast<uint64_t>(avail_mib * 1024.0 * 1024.0);
     }
+#if defined(_WIN32)
+    if (hw.ram_total_bytes == 0) {
+        MEMORYSTATUSEX ms;
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            hw.ram_total_bytes = ms.ullTotalPhys;
+            hw.ram_avail_bytes = ms.ullAvailPhys;
+        }
+    }
+#endif
 
 #if defined(WARPGRID_VULKAN)
     try {
@@ -192,6 +206,20 @@ inline HardwareSnapshot probe_hardware_snapshot() {
     return hw;
 }
 
+// Validates safety of vulkan_device / vulkan_devices strings: alphanumeric, comma, dot, underscore, colon, dash
+// Rejects whitespace, quotes, control chars, and leading dash to prevent argument injection
+inline bool is_safe_vulkan_device_str(const std::string& s) {
+    if (s.empty() || s.size() > 64) return false;
+    if (s[0] == '-') return false;
+    for (char c : s) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == ',' || c == '.' || c == '_' || c == ':' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Checks if path `p` is strictly contained within canonical `base`
 inline bool is_strictly_inside_dir(const std::filesystem::path& base, const std::filesystem::path& p) {
     std::error_code ec;
@@ -214,6 +242,7 @@ inline std::pair<int, int> parse_gguf_shard(const std::string& filename) {
     if (filename.substr(filename.size() - 5) != ".gguf") return {0, 0};
     size_t of_pos = filename.rfind("-of-");
     if (of_pos == std::string::npos || of_pos < 6) return {0, 0};
+    if (of_pos + 14 != filename.size()) return {0, 0};
     size_t shard_dash = of_pos - 6;
     if (filename[shard_dash] != '-') return {0, 0};
 
@@ -226,10 +255,11 @@ inline std::pair<int, int> parse_gguf_shard(const std::string& filename) {
     try {
         int shard_idx = std::stoi(filename.substr(shard_dash + 1, 5));
         int total_shards = std::stoi(filename.substr(of_pos + 4, 5));
-        return {shard_idx, total_shards};
-    } catch (...) {
-        return {0, 0};
-    }
+        if (shard_idx >= 1 && total_shards >= 1 && shard_idx <= total_shards) {
+            return {shard_idx, total_shards};
+        }
+    } catch (...) {}
+    return {0, 0};
 }
 
 // Model family heuristic guessing
@@ -321,15 +351,21 @@ inline std::vector<LocalModelEntry> scan_local_models(const std::string& models_
     auto check_safetensors_dir = [&](const std::filesystem::path& dir_path) -> bool {
         if (!is_strictly_inside_dir(base_path, dir_path)) return false;
         std::filesystem::path cfg_file = dir_path / "config.json";
-        if (!std::filesystem::is_regular_file(cfg_file, ec)) return false;
+        if (!is_strictly_inside_dir(base_path, cfg_file)) return false;
+        std::error_code ec_cfg;
+        if (!std::filesystem::is_regular_file(cfg_file, ec_cfg) || ec_cfg) return false;
 
         uint64_t total_st_bytes = 0;
         bool has_st = false;
-        for (const auto& item : std::filesystem::directory_iterator(dir_path, ec)) {
-            if (ec) break;
-            if (item.is_regular_file(ec) && item.path().extension() == ".safetensors") {
+        std::error_code ec_iter;
+        for (const auto& item : std::filesystem::directory_iterator(dir_path, ec_iter)) {
+            if (ec_iter) break;
+            std::error_code ec_item;
+            if (!is_strictly_inside_dir(base_path, item.path())) continue;
+            if (item.is_regular_file(ec_item) && !ec_item && item.path().extension() == ".safetensors") {
                 has_st = true;
-                total_st_bytes += item.file_size(ec);
+                std::error_code ec_sz;
+                total_st_bytes += item.file_size(ec_sz);
             }
         }
         if (!has_st) return false;
@@ -349,8 +385,9 @@ inline std::vector<LocalModelEntry> scan_local_models(const std::string& models_
         entry.size_bytes = total_st_bytes;
         entry.family_guess = guess_model_family(dir_path.string(), "safetensors", cfg_text);
         if (!canon_active.empty()) {
-            auto c = std::filesystem::weakly_canonical(dir_path, ec);
-            if (!ec && c == canon_active) entry.active = true;
+            std::error_code ec_act;
+            auto c = std::filesystem::weakly_canonical(dir_path, ec_act);
+            if (!ec_act && c == canon_active) entry.active = true;
         }
         results.push_back(std::move(entry));
         return true;
@@ -360,27 +397,33 @@ inline std::vector<LocalModelEntry> scan_local_models(const std::string& models_
     check_safetensors_dir(base_path);
 
     // Iterate models_dir (depth 1)
-    for (const auto& entry : std::filesystem::directory_iterator(base_path, ec)) {
-        if (ec) break;
+    std::error_code ec_dir;
+    for (const auto& entry : std::filesystem::directory_iterator(base_path, ec_dir)) {
+        if (ec_dir) break;
         const auto& p = entry.path();
         if (!is_strictly_inside_dir(base_path, p)) continue;
 
-        if (entry.is_directory(ec)) {
+        std::error_code ec_type;
+        if (entry.is_directory(ec_type)) {
             // Check if subfolder is safetensors
             if (!check_safetensors_dir(p)) {
                 // Also scan .gguf files inside 1 level of subdirectory
-                for (const auto& sub : std::filesystem::directory_iterator(p, ec)) {
-                    if (ec) break;
-                    if (!sub.is_regular_file(ec)) continue;
+                std::error_code ec_sub;
+                for (const auto& sub : std::filesystem::directory_iterator(p, ec_sub)) {
+                    if (ec_sub) break;
+                    std::error_code ec_subf;
+                    if (!sub.is_regular_file(ec_subf) || ec_subf) continue;
                     const auto& sub_p = sub.path();
                     if (!is_strictly_inside_dir(base_path, sub_p)) continue;
                     if (sub_p.extension() != ".gguf") continue;
-                    process_gguf_file(sub_p, sub.file_size(ec));
+                    std::error_code ec_fsz;
+                    process_gguf_file(sub_p, sub.file_size(ec_fsz));
                 }
             }
-        } else if (entry.is_regular_file(ec)) {
+        } else if (entry.is_regular_file(ec_type)) {
             if (p.extension() == ".gguf") {
-                process_gguf_file(p, entry.file_size(ec));
+                std::error_code ec_fsz;
+                process_gguf_file(p, entry.file_size(ec_fsz));
             }
         }
     }
@@ -497,6 +540,8 @@ inline HardwareAutoConfig compute_recommended_config(
 }
 
 // Builds launch argv explicitly with bounded numeric fields and safe parameter passing (NO shell interpolation!)
+// Note: Secret API keys are NEVER placed into argv (preventing /proc/PID/cmdline leakage).
+// API keys are preserved across process relaunch via the WARPGRID_API_KEY environment variable.
 inline std::vector<std::string> build_launch_argv(
     const std::string& exe_path,
     const std::string& validated_model_path,
@@ -504,7 +549,7 @@ inline std::vector<std::string> build_launch_argv(
     int port,
     bool dashboard_enabled,
     const std::string& models_dir,
-    const std::string& api_key) {
+    const std::string& /* api_key */ = "") {
     std::vector<std::string> argv;
     argv.push_back(exe_path.empty() ? "./warpgrid" : exe_path);
     argv.push_back("--model");
@@ -519,10 +564,8 @@ inline std::vector<std::string> build_launch_argv(
         argv.push_back("--models-dir");
         argv.push_back(models_dir);
     }
-    if (!api_key.empty()) {
-        argv.push_back("--api-key");
-        argv.push_back(api_key);
-    }
+    argv.push_back("--control-mode");
+    argv.push_back(cfg.mode == "expert" ? "expert" : "auto");
     if (cfg.cpu_threads > 0) {
         argv.push_back("--cpu-threads");
         argv.push_back(std::to_string(std::clamp(cfg.cpu_threads, 1, 256)));
@@ -717,10 +760,24 @@ inline bool parse_launch_request_json(
             out_cfg.use_vulkan = root["use_vulkan"].as_bool();
         }
         if (root.contains("vulkan_device") && root["vulkan_device"].is_string()) {
-            out_cfg.vulkan_device = root["vulkan_device"].as_str();
+            std::string dev = root["vulkan_device"].as_str();
+            if (!dev.empty()) {
+                if (!is_safe_vulkan_device_str(dev)) {
+                    err = "invalid vulkan_device: only alphanumeric and [.,_:-] allowed, no leading dash or whitespace";
+                    return false;
+                }
+                out_cfg.vulkan_device = dev;
+            }
         }
         if (root.contains("vulkan_devices") && root["vulkan_devices"].is_string()) {
-            out_cfg.vulkan_devices = root["vulkan_devices"].as_str();
+            std::string devs = root["vulkan_devices"].as_str();
+            if (!devs.empty()) {
+                if (!is_safe_vulkan_device_str(devs)) {
+                    err = "invalid vulkan_devices: only alphanumeric and [.,_:-] allowed, no leading dash or whitespace";
+                    return false;
+                }
+                out_cfg.vulkan_devices = devs;
+            }
         }
         if (root.contains("vk_prefill_min_t") && root["vk_prefill_min_t"].is_number()) {
             out_cfg.vk_prefill_min_t = std::clamp(root["vk_prefill_min_t"].as_int(), 0, 8192);
@@ -741,7 +798,14 @@ inline bool parse_launch_request_json(
             out_cfg.turbo_max = root["turbo_max"].as_bool();
         }
         if (root.contains("ssd_cache_dir") && root["ssd_cache_dir"].is_string()) {
-            out_cfg.ssd_cache_dir = root["ssd_cache_dir"].as_str();
+            std::string scd = root["ssd_cache_dir"].as_str();
+            if (!scd.empty()) {
+                if (scd.find("..") != std::string::npos) {
+                    err = "ssd_cache_dir must not contain directory traversal '..'";
+                    return false;
+                }
+                out_cfg.ssd_cache_dir = scd;
+            }
         }
         if (root.contains("vram_budget_gb") && root["vram_budget_gb"].is_number()) {
             out_cfg.vram_budget_gb = std::clamp(root["vram_budget_gb"].as_double(), 0.0, 1024.0);

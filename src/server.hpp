@@ -14,6 +14,15 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <poll.h>
+#define WG_SHUT_RDWR SHUT_RDWR
+#define wg_close_socket ::close
+#else
+#define WG_SHUT_RDWR SD_BOTH
+#define wg_close_socket ::closesocket
+#endif
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -102,8 +111,15 @@ class OpenAIServer {
     std::string current_model_path_;
     std::string exe_path_;
     HardwareAutoConfig current_cfg_;
+    HardwareSnapshot cached_hardware_;
     std::atomic<bool> stop_server_{false};
     std::atomic<int> server_fd_{-1};
+    int wake_pipe_[2] = {-1, -1};
+    std::atomic<int> active_clients_{0};
+    std::mutex clients_mu_;
+    std::condition_variable clients_cv_;
+    std::mutex relaunch_mu_;
+    std::atomic<bool> relaunch_pending_{false};
     std::function<void(const std::vector<std::string>&)> on_relaunch_request_;
     std::vector<uint8_t> dry_breaker_table_;
     std::atomic<uint64_t> next_req_id_{1};
@@ -216,13 +232,14 @@ class OpenAIServer {
         send_text(fd, status, "application/json", body, extra_headers);
     }
 
-    std::string dashboard_cors_headers() const {
+    std::string dashboard_cors_headers(std::string_view path = "") const {
         if (!dashboard_enabled_ || dashboard_cors_origin_.empty()) return "";
         if (dashboard_cors_origin_.find_first_of("\r\n") != std::string::npos) return "";
+        std::string methods = (path == "/api/control/launch") ? "GET, POST, OPTIONS" : "GET, OPTIONS";
         return "Access-Control-Allow-Origin: " + dashboard_cors_origin_ + "\r\n"
                "Vary: Origin\r\n"
-               "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
-               "Access-Control-Allow-Methods: GET, OPTIONS\r\n";
+               "Access-Control-Allow-Headers: Authorization, Content-Type, X-WarpGrid-Control\r\n"
+               "Access-Control-Allow-Methods: " + methods + "\r\n";
     }
 
     static void send_unauthorized(int fd, const std::string& extra_headers = "") {
@@ -1928,7 +1945,54 @@ class OpenAIServer {
         }
     }
 
+    static std::string get_http_header_value(std::string_view hdrs, std::string_view name) {
+        size_t pos = 0;
+        while (pos < hdrs.size()) {
+            size_t eol = hdrs.find("\r\n", pos);
+            if (eol == std::string_view::npos) eol = hdrs.size();
+            std::string_view line = hdrs.substr(pos, eol - pos);
+            size_t colon = line.find(':');
+            if (colon != std::string_view::npos && colon > 0) {
+                std::string_view hname = line.substr(0, colon);
+                if (hname.size() == name.size()) {
+                    bool match = true;
+                    for (size_t i = 0; i < hname.size(); ++i) {
+                        if (std::tolower((unsigned char)hname[i]) != std::tolower((unsigned char)name[i])) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (match) {
+                        std::string_view val = line.substr(colon + 1);
+                        while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
+                        while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1);
+                        return std::string(val);
+                    }
+                }
+            }
+            pos = eol + 2;
+        }
+        return "";
+    }
+
+    static bool has_http_header(std::string_view hdrs, std::string_view name) {
+        return !get_http_header_value(hdrs, name).empty();
+    }
+
     void handle_client(int fd) {
+        struct ClientGuard {
+            std::atomic<int>& count;
+            std::mutex& mu;
+            std::condition_variable& cv;
+            ~ClientGuard() {
+                if (count.fetch_sub(1, std::memory_order_release) == 1) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    cv.notify_all();
+                }
+            }
+        };
+        active_clients_.fetch_add(1, std::memory_order_relaxed);
+        ClientGuard guard{active_clients_, clients_mu_, clients_cv_};
         std::string buf;
         char tmp[4096];
         size_t header_end = std::string::npos;
@@ -1960,11 +2024,12 @@ class OpenAIServer {
             }
             if (header_end != std::string::npos && buf.size() >= header_end + 4 + content_len) break;
         }
-        if (header_end == std::string::npos) { ::close(fd); return; }
+        if (header_end == std::string::npos) { wg_close_socket(fd); return; }
 
+        std::string_view hdrs(buf.data(), header_end);
         std::string body = buf.substr(header_end + 4, content_len);
 
-        const std::string cors = dashboard_cors_headers();
+        const std::string cors = dashboard_cors_headers(path);
         if (dashboard_enabled_ && !dashboard_cors_origin_.empty() && method == "OPTIONS" &&
             (path == "/status" || path == "/metrics" || path == "/health" || path == "/v1/models" ||
              path == "/api/models/local" || path == "/api/config" || path == "/api/control/launch")) {
@@ -1972,18 +2037,32 @@ class OpenAIServer {
         } else if (dashboard_enabled_ && method == "GET" && (path == "/dashboard" || path == "/")) {
             send_text(fd, 200, "text/html; charset=utf-8", kDashboardHtml);
         } else if (dashboard_enabled_ && method == "GET" && path == "/api/models/local") {
+            if (api_key_.empty()) {
+                if (!is_loopback_connection(fd) || has_http_header(hdrs, "X-Forwarded-For") || has_http_header(hdrs, "Forwarded")) {
+                    send_json(fd, 403, "{\"error\":\"Control plane read requires loopback without proxy forwarding when --api-key is not configured\"}", cors);
+                    wg_close_socket(fd);
+                    return;
+                }
+            }
             auto scanned = scan_local_models(models_dir_, current_model_path_);
             send_json(fd, 200, local_models_to_json(models_dir_, scanned), cors);
         } else if (dashboard_enabled_ && method == "GET" && path == "/api/config") {
-            HardwareSnapshot hw = probe_hardware_snapshot();
+            if (api_key_.empty()) {
+                if (!is_loopback_connection(fd) || has_http_header(hdrs, "X-Forwarded-For") || has_http_header(hdrs, "Forwarded")) {
+                    send_json(fd, 403, "{\"error\":\"Control plane read requires loopback without proxy forwarding when --api-key is not configured\"}", cors);
+                    wg_close_socket(fd);
+                    return;
+                }
+            }
+            HardwareSnapshot hw = cached_hardware_;
             uint64_t model_size = 0;
             std::string fam_guess = "GGUF";
             std::error_code ec;
             if (!current_model_path_.empty()) {
-                if (std::filesystem::is_regular_file(current_model_path_, ec)) {
+                if (std::filesystem::is_regular_file(current_model_path_, ec) && !ec) {
                     model_size = std::filesystem::file_size(current_model_path_, ec);
                     fam_guess = guess_model_family(current_model_path_, "gguf");
-                } else if (std::filesystem::is_directory(current_model_path_, ec)) {
+                } else if (std::filesystem::is_directory(current_model_path_, ec) && !ec) {
                     for (const auto& item : std::filesystem::directory_iterator(current_model_path_, ec)) {
                         if (item.is_regular_file(ec) && item.path().extension() == ".safetensors") {
                             model_size += item.file_size(ec);
@@ -1995,58 +2074,132 @@ class OpenAIServer {
             HardwareAutoConfig rec = compute_recommended_config(hw, model_size, fam_guess);
             send_json(fd, 200, control_config_to_json(current_cfg_.mode, current_model_path_, hw, rec, current_cfg_), cors);
         } else if (dashboard_enabled_ && method == "POST" && path == "/api/control/launch") {
-            if (api_key_.empty() && !is_loopback_connection(fd)) {
-                send_json(fd, 403, "{\"error\":\"control writes require loopback when --api-key is not configured\"}", cors);
-                ::close(fd);
+            // (a) Content-Type must start with application/json
+            std::string ct = get_http_header_value(hdrs, "Content-Type");
+            std::string ct_lower = ct;
+            for (char& c : ct_lower) c = (char)std::tolower((unsigned char)c);
+            if (ct_lower.rfind("application/json", 0) != 0) {
+                send_json(fd, 415, "{\"error\":\"Unsupported Media Type: Content-Type must start with application/json\"}", cors);
+                wg_close_socket(fd);
                 return;
             }
+
+            // (b) Custom non-safelisted header X-WarpGrid-Control: 1 required
+            std::string ctrl_hdr = get_http_header_value(hdrs, "X-WarpGrid-Control");
+            if (ctrl_hdr != "1") {
+                send_json(fd, 403, "{\"error\":\"Missing or invalid X-WarpGrid-Control header\"}", cors);
+                wg_close_socket(fd);
+                return;
+            }
+
+            // (c) Origin header validation if present
+            std::string origin = get_http_header_value(hdrs, "Origin");
+            if (!origin.empty()) {
+                bool origin_ok = false;
+                if (!dashboard_cors_origin_.empty() && origin == dashboard_cors_origin_) {
+                    origin_ok = true;
+                } else if (origin.rfind("http://127.0.0.1", 0) == 0 ||
+                           origin.rfind("http://localhost", 0) == 0 ||
+                           origin.rfind("http://[::1]", 0) == 0) {
+                    origin_ok = true;
+                }
+                if (!origin_ok) {
+                    send_json(fd, 403, "{\"error\":\"Cross-origin launch request rejected\"}", cors);
+                    wg_close_socket(fd);
+                    return;
+                }
+            }
+
+            // (d) When relying on loopback auth (api_key_ is empty):
+            if (api_key_.empty()) {
+                if (!is_loopback_connection(fd) || has_http_header(hdrs, "X-Forwarded-For") || has_http_header(hdrs, "Forwarded")) {
+                    send_json(fd, 403, "{\"error\":\"Control writes require direct loopback (no proxy forwarding) when --api-key is not configured\"}", cors);
+                    wg_close_socket(fd);
+                    return;
+                }
+            }
+
+            // (e) Relaunch handler wired check
+            if (!on_relaunch_request_) {
+                send_json(fd, 501, "{\"error\":\"Control plane relaunch not implemented on this backend\"}", cors);
+                wg_close_socket(fd);
+                return;
+            }
+
+            // (f) Relaunch concurrency / duplicate check
+            bool expected_relaunch = false;
+            if (!relaunch_pending_.compare_exchange_strong(expected_relaunch, true)) {
+                send_json(fd, 409, "{\"error\":\"A relaunch request is already in progress\"}", cors);
+                wg_close_socket(fd);
+                return;
+            }
+
             std::string req_model_path;
             HardwareAutoConfig req_cfg;
             std::string parse_err;
             if (!parse_launch_request_json(body, req_model_path, req_cfg, parse_err)) {
+                relaunch_pending_.store(false);
                 send_json(fd, 400, "{\"error\":" + json::escape_str(parse_err) + "}", cors);
-                ::close(fd);
+                wg_close_socket(fd);
                 return;
             }
+
+            // (g) ssd_cache_dir restriction
+            if (!req_cfg.ssd_cache_dir.empty()) {
+                std::filesystem::path safe_ssd_root = std::filesystem::path(models_dir_) / ".warpgrid-ssd-cache";
+                bool ssd_allowed = (req_cfg.ssd_cache_dir == current_cfg_.ssd_cache_dir) ||
+                                   is_strictly_inside_dir(safe_ssd_root, req_cfg.ssd_cache_dir);
+                if (!ssd_allowed) {
+                    relaunch_pending_.store(false);
+                    send_json(fd, 403, "{\"error\":\"ssd_cache_dir not allowed: must be startup directory or inside models_dir/.warpgrid-ssd-cache\"}", cors);
+                    wg_close_socket(fd);
+                    return;
+                }
+            }
+
             auto scanned = scan_local_models(models_dir_, current_model_path_);
             std::error_code ec;
             auto canon_req = std::filesystem::weakly_canonical(req_model_path, ec);
             if (ec || canon_req.empty()) {
+                relaunch_pending_.store(false);
                 send_json(fd, 400, "{\"error\":\"invalid model_path\"}", cors);
-                ::close(fd);
+                wg_close_socket(fd);
                 return;
             }
             const LocalModelEntry* found = nullptr;
             for (const auto& m : scanned) {
-                auto canon_m = std::filesystem::weakly_canonical(m.path, ec);
-                if (!ec && canon_m == canon_req) {
+                std::error_code ec_m;
+                auto canon_m = std::filesystem::weakly_canonical(m.path, ec_m);
+                if (!ec_m && canon_m == canon_req) {
                     found = &m;
                     break;
                 }
             }
             if (!found) {
+                relaunch_pending_.store(false);
                 send_json(fd, 403, "{\"error\":\"model_path not allowed: must be in scanned models_dir allowlist\"}", cors);
-                ::close(fd);
+                wg_close_socket(fd);
                 return;
             }
+
             HardwareAutoConfig launch_cfg;
             if (req_cfg.mode == "expert") {
                 launch_cfg = req_cfg;
             } else {
-                HardwareSnapshot hw = probe_hardware_snapshot();
-                launch_cfg = compute_recommended_config(hw, found->size_bytes, found->family_guess);
+                launch_cfg = compute_recommended_config(cached_hardware_, found->size_bytes, found->family_guess);
             }
             std::vector<std::string> launch_argv = build_launch_argv(
-                exe_path_, canon_req.string(), launch_cfg, port_, dashboard_enabled_, models_dir_, api_key_);
+                exe_path_, canon_req.string(), launch_cfg, port_, dashboard_enabled_, models_dir_);
+
             std::string resp = "{\"status\":\"switching\",\"mode\":" + json::escape_str(launch_cfg.mode) +
                                ",\"model\":" + json::escape_str(canon_req.string()) + ",\"argv\":[";
             for (size_t i = 0; i < launch_argv.size(); ++i) {
                 if (i > 0) resp += ",";
-                const bool redact = (i > 0 && launch_argv[i - 1] == "--api-key");
-                resp += json::escape_str(redact ? "[REDACTED]" : launch_argv[i]);
+                resp += json::escape_str(launch_argv[i]);
             }
             resp += "]}";
             send_json(fd, 202, resp, cors);
+
             if (on_relaunch_request_) {
                 on_relaunch_request_(launch_argv);
             }
@@ -2070,7 +2223,7 @@ class OpenAIServer {
         } else {
             send_json(fd, 404, "{\"error\":\"not found\"}");
         }
-        ::close(fd);
+        wg_close_socket(fd);
     }
 
 public:
@@ -2133,6 +2286,10 @@ public:
 
     ~OpenAIServer() {
         stop();
+#if !defined(_WIN32)
+        if (wake_pipe_[0] >= 0) { ::close(wake_pipe_[0]); wake_pipe_[0] = -1; }
+        if (wake_pipe_[1] >= 0) { ::close(wake_pipe_[1]); wake_pipe_[1] = -1; }
+#endif
         stop_worker_ = true;
         sched_cv_.notify_all();
         if (worker_.joinable()) worker_.join();
@@ -2149,13 +2306,28 @@ public:
         on_relaunch_request_ = std::move(cb);
     }
 
+    void reset_relaunch_pending() {
+        relaunch_pending_.store(false, std::memory_order_relaxed);
+    }
+
     void stop() {
-        stop_server_.store(true, std::memory_order_relaxed);
+        stop_server_.store(true, std::memory_order_release);
+#if !defined(_WIN32)
+        if (wake_pipe_[1] >= 0) {
+            char b = 1;
+            ssize_t wr = ::write(wake_pipe_[1], &b, 1);
+            (void)wr;
+        }
+#endif
         int sfd = server_fd_.exchange(-1);
         if (sfd >= 0) {
-            ::shutdown(sfd, SHUT_RDWR);
-            ::close(sfd);
+            ::shutdown(sfd, WG_SHUT_RDWR);
+            wg_close_socket(sfd);
         }
+        std::unique_lock<std::mutex> lk(clients_mu_);
+        clients_cv_.wait_for(lk, std::chrono::milliseconds(2500), [this]() {
+            return active_clients_.load(std::memory_order_acquire) == 0;
+        });
     }
 
     void set_prefill_scout(const PrefillScoutConfig& cfg) {
@@ -2165,10 +2337,14 @@ public:
     void run() {
         std::signal(SIGPIPE, SIG_IGN);
         metrics_.set_runtime_profile(collect_runtime_profile(model_)); // once, before serving
+        cached_hardware_ = probe_hardware_snapshot();
         worker_ = std::thread(&OpenAIServer::worker_loop, this);
         int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
         int opt = 1;
         ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#if defined(FD_CLOEXEC)
+        fcntl(sfd, F_SETFD, FD_CLOEXEC);
+#endif
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = INADDR_ANY;
@@ -2187,22 +2363,62 @@ public:
                 default_thinking_budget_);
         fflush(stderr);
         server_fd_.store(sfd, std::memory_order_relaxed);
+
+#if !defined(_WIN32)
+        if (::pipe(wake_pipe_) == 0) {
+#if defined(FD_CLOEXEC)
+            fcntl(wake_pipe_[0], F_SETFD, FD_CLOEXEC);
+            fcntl(wake_pipe_[1], F_SETFD, FD_CLOEXEC);
+#endif
+            int fl0 = fcntl(wake_pipe_[0], F_GETFL, 0);
+            fcntl(wake_pipe_[0], F_SETFL, fl0 | O_NONBLOCK);
+            int fl1 = fcntl(wake_pipe_[1], F_GETFL, 0);
+            fcntl(wake_pipe_[1], F_SETFL, fl1 | O_NONBLOCK);
+        }
+        pollfd pfd[2];
+        pfd[0].fd = sfd;
+        pfd[0].events = POLLIN;
+        pfd[1].fd = wake_pipe_[0];
+        pfd[1].events = POLLIN;
         while (!stop_server_.load(std::memory_order_relaxed)) {
-            int cfd = ::accept(sfd, nullptr, nullptr);
-            if (cfd < 0) {
-                if (stop_server_.load(std::memory_order_relaxed)) break;
-                continue;
+            int pr = ::poll(pfd, (wake_pipe_[0] >= 0 ? 2 : 1), 500);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
             }
+            if (stop_server_.load(std::memory_order_relaxed)) break;
+            if (wake_pipe_[0] >= 0 && (pfd[1].revents & POLLIN)) break;
+            if (!(pfd[0].revents & POLLIN)) continue;
+
+            int cfd = ::accept(sfd, nullptr, nullptr);
+            if (cfd < 0) continue;
+#if defined(FD_CLOEXEC)
+            fcntl(cfd, F_SETFD, FD_CLOEXEC);
+#endif
 #ifdef SO_NOSIGPIPE
             int nosig = 1;
             ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
 #endif
             std::thread(&OpenAIServer::handle_client, this, cfd).detach();
         }
+#else
+        while (!stop_server_.load(std::memory_order_relaxed)) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(sfd, &rfds);
+            timeval tv{0, 100000};
+            int sel = ::select(sfd + 1, &rfds, nullptr, nullptr, &tv);
+            if (sel <= 0) continue;
+            if (stop_server_.load(std::memory_order_relaxed)) break;
+            int cfd = ::accept(sfd, nullptr, nullptr);
+            if (cfd < 0) continue;
+            std::thread(&OpenAIServer::handle_client, this, cfd).detach();
+        }
+#endif
         int cur_sfd = server_fd_.exchange(-1);
         if (cur_sfd >= 0) {
-            ::shutdown(cur_sfd, SHUT_RDWR);
-            ::close(cur_sfd);
+            ::shutdown(cur_sfd, WG_SHUT_RDWR);
+            wg_close_socket(cur_sfd);
         }
     }
 };

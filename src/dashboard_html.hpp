@@ -1300,7 +1300,7 @@ tbody tr:hover{background:#f8fbfa}
       const activeNode = selectedNodeId === "all" ? nodes[0] : (nodes.find(n => n.id === selectedNodeId) || nodes[0]);
       if (!activeNode) return;
       const base = (activeNode.url || "").replace(/\/+$/,"");
-      const headers = { "Content-Type": "application/json" };
+      const headers = { "Content-Type": "application/json", "X-WarpGrid-Control": "1" };
       if (activeNode.apiKey) headers["Authorization"] = "Bearer " + activeNode.apiKey;
       const resp = await fetch(base + "/api/control/launch", {
         method: "POST",

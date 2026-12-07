@@ -25,7 +25,14 @@
 #include <fstream>
 #include <memory>
 #include <thread>
+#if !defined(_WIN32)
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
@@ -86,6 +93,39 @@ struct GenericRunOptions {
     ink::HardwareAutoConfig current_cfg;
 };
 
+static std::string get_self_exe_path(const char* argv0) {
+#if defined(__linux__)
+    char buf[4096];
+    ssize_t len = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (len > 0) {
+        buf[len] = '\0';
+        return std::string(buf);
+    }
+#elif defined(__APPLE__)
+    char buf[4096];
+    uint32_t size = sizeof(buf);
+    if (_NSGetExecutablePath(buf, &size) == 0) {
+        std::error_code ec;
+        return std::filesystem::weakly_canonical(buf, ec).string();
+    }
+#elif defined(_WIN32)
+    wchar_t wbuf[MAX_PATH];
+    if (GetModuleFileNameW(NULL, wbuf, MAX_PATH) > 0) {
+        int needed = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, NULL, 0, NULL, NULL);
+        if (needed > 0) {
+            std::string res(needed - 1, '\0');
+            WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, res.data(), needed, NULL, NULL);
+            return res;
+        }
+    }
+#endif
+    if (argv0 && argv0[0] != '\0') {
+        std::error_code ec;
+        return std::filesystem::weakly_canonical(argv0, ec).string();
+    }
+    return "./warpgrid";
+}
+
 static void execute_relaunch(const std::vector<std::string>& argv) {
     if (argv.empty()) return;
 #if !defined(_WIN32)
@@ -98,12 +138,31 @@ static void execute_relaunch(const std::vector<std::string>& argv) {
     perror("[warpgrid] execv failed");
     std::exit(1);
 #else
-    std::vector<const char*> c_argv;
-    for (const auto& a : argv) {
-        c_argv.push_back(a.c_str());
+    std::wstring cmdline;
+    for (size_t i = 0; i < argv.size(); ++i) {
+        if (i > 0) cmdline += L" ";
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, argv[i].c_str(), -1, NULL, 0);
+        std::wstring warg(wlen > 0 ? wlen - 1 : 0, L'\0');
+        if (wlen > 0) MultiByteToWideChar(CP_UTF8, 0, argv[i].c_str(), -1, warg.data(), wlen);
+        bool need_quote = warg.find(L' ') != std::wstring::npos || warg.find(L'\t') != std::wstring::npos || warg.empty();
+        if (need_quote) cmdline += L"\"";
+        for (wchar_t wc : warg) {
+            if (wc == L'"') cmdline += L"\\\"";
+            else if (wc == L'\\') cmdline += L"\\\\";
+            else cmdline += wc;
+        }
+        if (need_quote) cmdline += L"\"";
     }
-    c_argv.push_back(nullptr);
-    _spawnv(_P_NOWAIT, c_argv[0], c_argv.data());
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmdline_buf(cmdline.begin(), cmdline.end());
+    cmdline_buf.push_back(L'\0');
+    if (!CreateProcessW(NULL, cmdline_buf.data(), NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        std::exit(1);
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
     std::exit(0);
 #endif
 }
@@ -257,24 +316,34 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         return 0;
     }
 
-    ink::OpenAIServer<ink::GenericTransformerModel> server(
-        model, tok, o.served_name, o.port, o.otlp_endpoint, o.api_key,
-        o.default_temp, o.default_top_p, o.verbose, o.loop_stop, o.default_thinking_budget,
-        o.default_min_p, o.default_dry_multiplier, o.default_dry_base,
-        o.default_dry_allowed_length, o.default_dry_penalty_last_n, o.dashboard,
-        o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold,
-        o.default_top_k);
-    server.set_control_plane(o.models_dir, o.model_path, o.exe_path, o.current_cfg);
     std::vector<std::string> pending_relaunch;
-    server.set_on_relaunch_request([&server, &pending_relaunch](const std::vector<std::string>& r_argv) {
-        pending_relaunch = r_argv;
-        std::thread([&server]() {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            server.stop();
-        }).detach();
-    });
-    server.run();
+    std::string api_key_to_preserve = o.api_key;
+    {
+        ink::OpenAIServer<ink::GenericTransformerModel> server(
+            model, tok, o.served_name, o.port, o.otlp_endpoint, o.api_key,
+            o.default_temp, o.default_top_p, o.verbose, o.loop_stop, o.default_thinking_budget,
+            o.default_min_p, o.default_dry_multiplier, o.default_dry_base,
+            o.default_dry_allowed_length, o.default_dry_penalty_last_n, o.dashboard,
+            o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold,
+            o.default_top_k);
+        server.set_control_plane(o.models_dir, o.model_path, o.exe_path, o.current_cfg);
+        server.set_on_relaunch_request([&server, &pending_relaunch](const std::vector<std::string>& r_argv) {
+            pending_relaunch = r_argv;
+            std::thread([&server]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                server.stop();
+            }).detach();
+        });
+        server.run();
+    }
     if (!pending_relaunch.empty()) {
+        if (!api_key_to_preserve.empty()) {
+#if !defined(_WIN32)
+            ::setenv("WARPGRID_API_KEY", api_key_to_preserve.c_str(), 1);
+#else
+            _putenv_s("WARPGRID_API_KEY", api_key_to_preserve.c_str());
+#endif
+        }
         execute_relaunch(pending_relaunch);
     }
     return 0;
@@ -760,6 +829,7 @@ int main(int argc, char** argv) {
     std::string prefill_mode = "exact";
     std::string bench_prompt = "What is 17 * 19? Reply with just the number.";
     std::string models_dir;
+    std::string control_mode = "expert";
     int decode_threads = 0;
     bool prewarm_mmap = false;
     bool turbo_max = false;
@@ -848,6 +918,10 @@ int main(int argc, char** argv) {
         else if (a == "--ssd-cache-gb" && i + 1 < argc) ssd_cache_gb = std::stod(argv[++i]);
         else if (a == "--prefill-mode" && i + 1 < argc) prefill_mode = argv[++i];
         else if (a == "--models-dir" && i + 1 < argc) models_dir = argv[++i];
+        else if (a == "--control-mode" && i + 1 < argc) {
+            std::string cm = argv[++i];
+            control_mode = (cm == "auto") ? "auto" : "expert";
+        }
         else if (a == "--decode-threads" && i + 1 < argc) decode_threads = std::stoi(argv[++i]);
         else if (a == "--prewarm-mmap") prewarm_mmap = true;
         else if (a == "--no-prewarm-mmap") prewarm_mmap = false;
@@ -942,8 +1016,11 @@ int main(int argc, char** argv) {
     (void)default_top_p_explicit;
     (void)default_top_k_explicit;
     if (models_dir.empty() && !model_dir.empty()) {
-        std::error_code ec;
-        std::filesystem::path mp(model_dir);
+        std::string norm_m = model_dir;
+        while (norm_m.size() > 1 && (norm_m.back() == '/' || norm_m.back() == '\\')) {
+            norm_m.pop_back();
+        }
+        std::filesystem::path mp(norm_m);
         models_dir = mp.parent_path().string();
         if (models_dir.empty()) models_dir = ".";
     }
@@ -1246,8 +1323,8 @@ int main(int argc, char** argv) {
                 o.spec_ngram = spec_ngram;
                 o.draft_k = draft_k;
                 o.models_dir = models_dir;
-                o.exe_path = argv[0];
-                o.current_cfg.mode = "expert";
+                o.exe_path = get_self_exe_path(argv[0]);
+                o.current_cfg.mode = control_mode;
                 o.current_cfg.cpu_threads = cpu_threads;
                 o.current_cfg.decode_threads = decode_threads;
                 o.current_cfg.cpu_pin = cpu_pin;
@@ -1275,6 +1352,7 @@ int main(int argc, char** argv) {
             (void)kv_budget_gb; (void)draft_vocab_file; (void)dflash2_dir; (void)dump_imatrix_path; (void)calib_file;
             (void)moe_group_thresh; (void)tp_rank; (void)tp_master; (void)draft_k; (void)tp_force;
             (void)models_dir; (void)decode_threads; (void)prewarm_mmap; (void)turbo_max; (void)vk_prefill_min_t;
+            (void)control_mode;
             throw std::runtime_error(
                 "'" + model_dir + "' is not a GGUF / generic-engine checkpoint (detected family: " +
                 ink::model_family_name(fam.family) + (fam.note.empty() ? "" : ", " + fam.note) +
