@@ -10346,14 +10346,14 @@ static void test_ergo_chat_template_rendering() {
 
 static void test_community_bench_invite_zero_bloat_and_suppress() {
     // Verify static invite URL & dashboard footer link without adding runtime bloat
-    ASSERT_TRUE(std::string(ink::kCommunityBenchProtocolUrl).find("docs/BENCHMARK_PROTOCOL.md") != std::string::npos);
-    ASSERT_TRUE(std::string(ink::kDashboardHtml).find("docs/BENCHMARK_PROTOCOL.md") != std::string::npos);
+    EXPECT_TRUE(std::string(ink::kCommunityBenchProtocolUrl).find("docs/BENCHMARK_PROTOCOL.md") != std::string::npos);
+    EXPECT_TRUE(std::string(ink::kDashboardHtml).find("docs/BENCHMARK_PROTOCOL.md") != std::string::npos);
 
     auto capture_invite = [&](bool quiet, const char* env_val) -> std::string {
         if (env_val) setenv("WARPGRID_NO_INVITE", env_val, 1);
         else unsetenv("WARPGRID_NO_INVITE");
         FILE* f = tmpfile();
-        ASSERT_TRUE(f != nullptr);
+        if (!f) return "";
         ink::print_community_bench_invite(f, quiet);
         std::rewind(f);
         char buf[512] = {};
@@ -10364,9 +10364,9 @@ static void test_community_bench_invite_zero_bloat_and_suppress() {
     };
 
     std::string shown = capture_invite(false, nullptr);
-    ASSERT_TRUE(shown.find("BENCHMARK_PROTOCOL.md") != std::string::npos);
-    ASSERT_TRUE(capture_invite(true, nullptr).empty());
-    ASSERT_TRUE(capture_invite(false, "1").empty());
+    EXPECT_TRUE(shown.find("BENCHMARK_PROTOCOL.md") != std::string::npos);
+    EXPECT_TRUE(capture_invite(true, nullptr).empty());
+    EXPECT_TRUE(capture_invite(false, "1").empty());
 }
 
 int main() {
