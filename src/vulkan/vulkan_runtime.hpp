@@ -21,7 +21,11 @@
 //   VkBatch           - recorded command buffer of dispatches, submit/wait, wall + GPU timing
 #pragma once
 
+#if defined(_WIN32) && defined(WARPGRID_WIN32_DLOPEN_VULKAN)
+#include "vulkan_win32_loader.hpp"
+#else
 #include <vulkan/vulkan.h>
+#endif
 
 #include <algorithm>
 #include <cctype>

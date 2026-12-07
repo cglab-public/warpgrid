@@ -48,7 +48,9 @@ struct GenericRunOptions {
     int max_chunk = 512;
     int max_slots = 8;
     int cpu_threads = 0;
+    int decode_threads = 0;
     bool cpu_pin = true;
+    bool prewarm_mmap = false;
     bool kv_int4 = false;
     bool kv_q8 = false;
     bool bench_mode = false;
@@ -80,6 +82,8 @@ struct GenericRunOptions {
     std::string draft_model_path;     // --draft-model <small.gguf>
     bool spec_ngram = false;          // --spec-ngram
     int draft_k = 0;                  // --draft-k <N>
+    std::string plugin_path;          // --plugin <lib.so|lib.dll>
+    std::string plugin_config;        // --plugin-config <str>
 };
 
 // GGUF / non-Inkling, non-Qwen4 checkpoints: portable multi-threaded CPU engine (GenericTransformerModel).
@@ -87,7 +91,9 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     ink::GenericTransformerModel model;
     model.kv_type = o.kv_int4 ? ink::KvCacheType::Q4 : (o.kv_q8 ? ink::KvCacheType::Q8 : ink::KvCacheType::F16);
     model.n_threads = o.cpu_threads;
+    model.decode_threads = o.decode_threads;
     model.cpu_pin = o.cpu_pin;
+    model.prewarm_mmap = o.prewarm_mmap;
     model.use_vulkan = o.use_vulkan;
     model.vulkan_device = o.vulkan_device;
     model.vulkan_devices = o.vulkan_devices;
@@ -100,6 +106,8 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     model.draft_model_path = o.draft_model_path;
     model.spec_ngram = o.spec_ngram;
     model.draft_k = o.draft_k;
+    model.plugin_path = o.plugin_path;
+    model.plugin_config = o.plugin_config;
     model.load(o.model_path, o.max_seq, o.max_chunk, o.max_slots);
 
     ink::Tokenizer tok;
@@ -679,7 +687,11 @@ int main(int argc, char** argv) {
     std::string vulkan_devices;
     bool tp_force = false;
     int cpu_threads = 0;
+    int decode_threads = 0;
     bool cpu_pin = true;
+    bool prewarm_mmap = false;
+    std::string plugin_path;
+    std::string plugin_config;
     std::string cpu_isa = "auto";
     int cpu_moe_max_m = -1;
     std::string ssd_cache_dir;
@@ -797,8 +809,12 @@ int main(int argc, char** argv) {
         else if (a == "--tp-force") tp_force = true;
         else if (a == "--ram-budget" && i + 1 < argc) ram_budget_gb = std::stod(argv[++i]);
         else if (a == "--cpu-threads" && i + 1 < argc) cpu_threads = std::stoi(argv[++i]);
+        else if (a == "--decode-threads" && i + 1 < argc) decode_threads = std::stoi(argv[++i]);
         else if (a == "--cpu-pin") cpu_pin = true;
         else if (a == "--no-cpu-pin") cpu_pin = false;
+        else if (a == "--prewarm-mmap") prewarm_mmap = true;
+        else if (a == "--plugin" && i + 1 < argc) plugin_path = argv[++i];
+        else if (a == "--plugin-config" && i + 1 < argc) plugin_config = argv[++i];
         else if (a == "--cpu-isa" && i + 1 < argc) cpu_isa = argv[++i];
         else if (a == "--cpu-moe-max-m" && i + 1 < argc) cpu_moe_max_m = std::stoi(argv[++i]);
         else if (a == "--ssd-cache" && i + 1 < argc) ssd_cache_dir = argv[++i];
@@ -830,7 +846,12 @@ int main(int argc, char** argv) {
                     "  --spec-ngram           GGUF engine: zero-RAM lossless prompt-lookup N-gram speculative decoding\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
                     "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2\n"
+                    "  --cpu-threads <N>      CPU worker threads for prefill (0 = topology-aware auto)\n"
+                    "  --decode-threads <N>   Dedicated CPU worker threads for T=1 decode (0 = auto; capped for <=2.5 GiB models)\n"
                     "  --cpu-pin / --no-cpu-pin Pin CPU workers to P-cores & NUMA-interleaved topology (default: on)\n"
+                    "  --prewarm-mmap         Opt-in OS page prefetch (MADV_WILLNEED / PrefetchVirtualMemory) at load\n"
+                    "  --plugin <lib>         Load C99 Accelerator / NPU plugin (.so / .dll) via WarpGrid Plugin ABI v1\n"
+                    "  --plugin-config <str>  Optional configuration string passed to --plugin init()\n"
                     "  --version, -V          Print warpgrid version and exit\n"
                     "\nDaemon lifecycle subcommands:\n"
                     "  %s start   --model <dir> [--instance NAME] [--port N] [--start-timeout-ms MS] [server options...]\n"
@@ -1149,7 +1170,9 @@ int main(int argc, char** argv) {
                 o.max_chunk = max_chunk;
                 o.max_slots = max_slots;
                 o.cpu_threads = cpu_threads;
+                o.decode_threads = decode_threads;
                 o.cpu_pin = cpu_pin;
+                o.prewarm_mmap = prewarm_mmap;
                 o.kv_int4 = kv_int4;
                 o.kv_q8 = kv_q8;
                 o.bench_mode = bench_mode;
@@ -1187,6 +1210,8 @@ int main(int argc, char** argv) {
                 o.draft_model_path = draft_model_path;
                 o.spec_ngram = spec_ngram;
                 o.draft_k = draft_k;
+                o.plugin_path = plugin_path;
+                o.plugin_config = plugin_config;
                 return run_generic_model(std::move(o), fam);
             }
 #if defined(WARPGRID_NO_CUDA)
@@ -1196,6 +1221,7 @@ int main(int argc, char** argv) {
             (void)vram_budget_gb; (void)ram_budget_gb; (void)cpu_moe_max_m; (void)ssd_cache_dir; (void)ssd_cache_gb;
             (void)kv_budget_gb; (void)draft_vocab_file; (void)dflash2_dir; (void)dump_imatrix_path; (void)calib_file;
             (void)moe_group_thresh; (void)tp_rank; (void)tp_master; (void)draft_k; (void)tp_force;
+            (void)decode_threads; (void)prewarm_mmap; (void)plugin_path; (void)plugin_config;
             throw std::runtime_error(
                 "'" + model_dir + "' is not a GGUF / generic-engine checkpoint (detected family: " +
                 ink::model_family_name(fam.family) + (fam.note.empty() ? "" : ", " + fam.note) +

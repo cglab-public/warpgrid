@@ -30,7 +30,9 @@
 #include <fstream>
 #include <thread>
 #include <tuple>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <utility>
 #include <vector>
 

@@ -8,20 +8,38 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#ifdef _WIN32
+#include "win32_compat.hpp"
 #include <fcntl.h>
+#include <sys/stat.h>
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0
+#endif
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
+#endif
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
-#include <cerrno>
 #include <iomanip>
 #include <limits>
 #include <map>
 #include <memory>
 #include <sstream>
 #include <string>
-#include <sys/file.h>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 namespace ink {
@@ -331,6 +349,20 @@ class SsdPrefixCacheStore {
     }
 
     static bool pwrite_all(int fd, const uint8_t* p, uint64_t n, uint64_t off) {
+#ifdef _WIN32
+        HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+        if (h == INVALID_HANDLE_VALUE) return false;
+        while (n > 0) {
+            DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(n, 1ull << 30));
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFull);
+            ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+            DWORD w = 0;
+            if (!WriteFile(h, p, chunk, &w, &ov) || w == 0) return false;
+            p += w; n -= w; off += w;
+        }
+        return true;
+#else
         while (n > 0) {
             const size_t chunk = (size_t)std::min<uint64_t>(n, 1ull << 30);
             ssize_t w = ::pwrite(fd, p, chunk, (off_t)off);
@@ -339,9 +371,24 @@ class SsdPrefixCacheStore {
             p += w; n -= (uint64_t)w; off += (uint64_t)w;
         }
         return true;
+#endif
     }
 
     static bool pread_all(int fd, uint8_t* p, uint64_t n, uint64_t off) {
+#ifdef _WIN32
+        HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+        if (h == INVALID_HANDLE_VALUE) return false;
+        while (n > 0) {
+            DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(n, 1ull << 30));
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFull);
+            ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+            DWORD r = 0;
+            if (!ReadFile(h, p, chunk, &r, &ov) || r == 0) return false;
+            p += r; n -= r; off += r;
+        }
+        return true;
+#else
         while (n > 0) {
             const size_t chunk = (size_t)std::min<uint64_t>(n, 1ull << 30);
             ssize_t r = ::pread(fd, p, chunk, (off_t)off);
@@ -350,6 +397,39 @@ class SsdPrefixCacheStore {
             p += r; n -= (uint64_t)r; off += (uint64_t)r;
         }
         return true;
+#endif
+    }
+
+    static int fsync_fd(int fd) {
+#ifdef _WIN32
+        return _commit(fd);
+#else
+        return ::fsync(fd);
+#endif
+    }
+
+    static int close_file_fd(int fd) {
+#ifdef _WIN32
+        return _close(fd);
+#else
+        return ::close(fd);
+#endif
+    }
+
+    static int open_bin_fd(const std::string& path, int flags, int mode = 0600) {
+#ifdef _WIN32
+        return _open(path.c_str(), flags | _O_BINARY, mode);
+#else
+        return ::open(path.c_str(), flags, mode);
+#endif
+    }
+
+    static int proc_pid() {
+#ifdef _WIN32
+        return _getpid();
+#else
+        return static_cast<int>(getpid());
+#endif
     }
 
     static uint64_t stripe_header_checksum(const SsdStripeHeader& sh) {
@@ -360,9 +440,30 @@ class SsdPrefixCacheStore {
         return fnv1a_64_update(14695981039346656037ULL, &sh, offsetof(SsdStripeHeader, header_checksum));
     }
 
-    // Exclusive flock() on "<dir>/.wg-commit.lock". flock() locks belong to the open file description, so every
-    // holder's own open() contends with every other one: threads of this process and other processes alike.
+    // Exclusive flock() / LockFileEx() on "<dir>/.wg-commit.lock".
     class CommitLock {
+#ifdef _WIN32
+        HANDLE h_ = INVALID_HANDLE_VALUE;
+    public:
+        explicit CommitLock(const std::string& dir) {
+            h_ = CreateFileA((dir + "/.wg-commit.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h_ == INVALID_HANDLE_VALUE) return;
+            OVERLAPPED ov{};
+            if (!LockFileEx(h_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov)) {
+                CloseHandle(h_);
+                h_ = INVALID_HANDLE_VALUE;
+            }
+        }
+        ~CommitLock() {
+            if (h_ != INVALID_HANDLE_VALUE) {
+                OVERLAPPED ov{};
+                UnlockFileEx(h_, 0, 1, 0, &ov);
+                CloseHandle(h_);
+            }
+        }
+        bool held() const { return h_ != INVALID_HANDLE_VALUE; }
+#else
         int fd_ = -1;
     public:
         explicit CommitLock(const std::string& dir) {
@@ -373,14 +474,15 @@ class SsdPrefixCacheStore {
             if (r != 0) { ::close(fd_); fd_ = -1; }
         }
         ~CommitLock() { if (fd_ >= 0) ::close(fd_); } // close() releases the lock
+        bool held() const { return fd_ >= 0; }
+#endif
         CommitLock(const CommitLock&) = delete;
         CommitLock& operator=(const CommitLock&) = delete;
-        bool held() const { return fd_ >= 0; }
     };
 
     static uint64_t make_write_nonce() {
         static std::atomic<uint64_t> seq{0};
-        uint64_t x = now_ns() ^ ((uint64_t)getpid() << 32) ^
+        uint64_t x = now_ns() ^ ((uint64_t)proc_pid() << 32) ^
                      ((seq.fetch_add(1, std::memory_order_relaxed) + 1) * 0x9E3779B97F4A7C15ULL);
         x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33;
         return x | 1ull;
@@ -528,7 +630,9 @@ public:
             }
             canon.push_back(key);
             // Restrict cache directory permissions to owner-only (protects cached prompt tokens).
+#ifndef _WIN32
             ::chmod(d.c_str(), 0700);
+#endif
             dirs_.push_back(d);
         }
         if (dirs_.empty()) return;
@@ -592,14 +696,18 @@ public:
         uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
         uint64_t ns = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
         fs::path tmp_path = final_path;
-        tmp_path += ".tmp." + std::to_string((int)getpid()) + "." + std::to_string(seq) + "." + std::to_string(ns);
+        tmp_path += ".tmp." + std::to_string(proc_pid()) + "." + std::to_string(seq) + "." + std::to_string(ns);
 
         // O_CREAT | O_EXCL | O_NOFOLLOW + mode 0600: prevents symlink clobber and restricts prompt data to owner.
-        int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        int fd = open_bin_fd(tmp_path.string(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
         if (fd < 0) return false;
+#ifdef _WIN32
+        FILE* fp = _fdopen(fd, "wb");
+#else
         FILE* fp = ::fdopen(fd, "wb");
+#endif
         if (!fp) {
-            ::close(fd);
+            close_file_fd(fd);
             std::error_code ec;
             fs::remove(tmp_path, ec);
             return false;
@@ -616,7 +724,11 @@ public:
             ok = (std::fwrite(payload.local_snap_raw.data(), 1, payload.local_snap_raw.size(), fp) == payload.local_snap_raw.size());
         }
         if (ok) {
-            ok = (std::fflush(fp) == 0) && (::fsync(fileno(fp)) == 0);
+#ifdef _WIN32
+            ok = (std::fflush(fp) == 0) && (fsync_fd(_fileno(fp)) == 0);
+#else
+            ok = (std::fflush(fp) == 0) && (fsync_fd(fileno(fp)) == 0);
+#endif
         }
         if (std::fclose(fp) != 0) ok = false;
         if (!ok) {
@@ -630,6 +742,7 @@ public:
             fs::remove(tmp_path, ec);
             return false;
         }
+#ifndef _WIN32
         // Fsync parent directory so the renamed entry is durable across power loss.
         int dfd = ::open(dir_.c_str(), O_RDONLY | O_DIRECTORY);
         if (dfd >= 0) {
@@ -637,6 +750,7 @@ public:
             ::close(dfd);
             if (r != 0) return false;
         }
+#endif
         enforce_quota();
         count_io(true, 0, sizeof(payload.hdr) + payload.tokens.size() * sizeof(int64_t) +
                               payload.global_kv_raw.size() + payload.local_snap_raw.size());
@@ -690,7 +804,7 @@ private:
         const uint64_t nonce = make_write_nonce();
 
         static std::atomic<uint64_t> tmp_seq{0};
-        const std::string tmp_suffix = ".tmp." + std::to_string((int)getpid()) + "." +
+        const std::string tmp_suffix = ".tmp." + std::to_string(proc_pid()) + "." +
                                        std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed)) + "." +
                                        std::to_string(t0);
         std::vector<fs::path> finals(k), tmps(k);
@@ -714,7 +828,7 @@ private:
             sh.stripe_bytes = std::min(unit, total - sh.stripe_offset);
             sh.header_checksum = stripe_header_only_checksum(sh);
             uint64_t csum = stripe_header_checksum(sh);
-            int fd = ::open(tmps[i].c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+            int fd = open_bin_fd(tmps[i].string(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
             if (fd < 0) return;
             bool good = for_range(segs, sh.stripe_offset, sh.stripe_bytes,
                                   [&](const uint8_t* p, uint64_t n, uint64_t rel) {
@@ -723,8 +837,8 @@ private:
                                   });
             sh.stripe_checksum = csum;
             good = good && pwrite_all(fd, reinterpret_cast<const uint8_t*>(&sh), sizeof(sh), 0);
-            good = good && (::fsync(fd) == 0);
-            if (::close(fd) != 0) good = false;
+            good = good && (fsync_fd(fd) == 0);
+            if (close_file_fd(fd) != 0) good = false;
             ok[i] = good ? 1 : 0;
         };
 
@@ -759,20 +873,27 @@ private:
             remove_tmps();
             return false;
         }
+        auto unlink_file_only = [](const fs::path& p) {
+#ifdef _WIN32
+            ::DeleteFileW(p.c_str());
+#else
+            ::unlink(p.c_str());
+#endif
+        };
         for (uint64_t i = 0; i < k; ++i) {
             std::error_code ec;
             fs::rename(tmps[i], finals[i], ec);
             if (ec) {
                 // Partial commit: drop every stripe index of this prefix (just renamed, older or stale) and
                 // the remaining temps, so no half entry, orphan stripe or quota drift is left behind.
-                // unlink() never removes a directory squatting on a stripe path.
-                for (uint64_t j = 0; j < dirs_.size(); ++j) ::unlink(stripe_path(h, j).c_str());
+                // unlink_file_only() never removes a directory squatting on a stripe path.
+                for (uint64_t j = 0; j < dirs_.size(); ++j) unlink_file_only(stripe_path(h, j));
                 remove_tmps();
                 return false;
             }
         }
         // Drop higher-index stripes left by an older, larger save of the same prefix (keeps quota exact).
-        for (uint64_t i = k; i < dirs_.size(); ++i) ::unlink(stripe_path(h, i).c_str());
+        for (uint64_t i = k; i < dirs_.size(); ++i) unlink_file_only(stripe_path(h, i));
         // Fsync each stripe's parent directory so the renamed entries are durable across power loss.
         std::vector<char> synced(dirs_.size(), 0);
         bool durable = true;
@@ -781,11 +902,13 @@ private:
             count_io(true, di, sizeof(SsdStripeHeader) + std::min(unit, total - i * unit));
             if (synced[di]) continue;
             synced[di] = 1;
+#ifndef _WIN32
             int dfd = ::open(dirs_[di].c_str(), O_RDONLY | O_DIRECTORY);
             if (dfd >= 0) {
                 if (::fsync(dfd) != 0) durable = false;
                 ::close(dfd);
             }
+#endif
         }
         if (!durable) return false;
         enforce_quota();
@@ -803,18 +926,24 @@ private:
         std::vector<int> fds; // fds[i] = stripe i, kept open from validation through reading
         struct FdGuard {
             std::vector<int>& v;
-            ~FdGuard() { for (int fd : v) ::close(fd); }
+            ~FdGuard() { for (int fd : v) close_file_fd(fd); }
         } fd_guard{fds};
         std::vector<SsdStripeHeader> hdrs;
         // Opens stripe i (must be the next one) and validates its header and actual on-disk size.
         auto open_stripe = [&](uint64_t i) {
-            const int fd = ::open(stripe_path(h, i).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            const int fd = open_bin_fd(stripe_path(h, i).string(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
             if (fd < 0) return false;
             fds.push_back(fd);
             hdrs.emplace_back();
             SsdStripeHeader& sh = hdrs.back();
+#ifdef _WIN32
+            struct _stat64 st{};
+            const bool stat_ok = (_fstat64(fd, &st) == 0);
+#else
             struct stat st{};
-            return ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size >= sizeof(sh) &&
+            const bool stat_ok = (::fstat(fd, &st) == 0);
+#endif
+            return stat_ok && S_ISREG(st.st_mode) && (uint64_t)st.st_size >= sizeof(sh) &&
                    pread_all(fd, reinterpret_cast<uint8_t*>(&sh), sizeof(sh), 0) &&
                    std::memcmp(sh.magic, "WGKS0001", 8) == 0 && sh.version == 2 &&
                    sh.header_checksum == stripe_header_only_checksum(sh) && sh.stripe_index == i &&
@@ -904,7 +1033,9 @@ private:
         for (uint64_t i = 0; i < k; ++i) {
             count_io(false, stripe_dir_index(h, i), sizeof(SsdStripeHeader) + hdrs[i].stripe_bytes);
         }
+#ifndef _WIN32
         ::futimens(fds[0], nullptr); // LRU touch (best effort): eviction ranks a group by its newest mtime
+#endif
         out = std::move(tmp);
         return true;
     }
@@ -913,22 +1044,32 @@ private:
                          const std::vector<int64_t>& prompt_tokens,
                          int expected_blocks,
                          SsdKvPayload& out) const {
-        int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+        int fd = open_bin_fd(path.string(), O_RDONLY | O_NOFOLLOW, 0);
         if (fd < 0) return false;
+#ifdef _WIN32
+        struct _stat64 st_buf{};
+        const bool stat_ok = (_fstat64(fd, &st_buf) == 0);
+#else
         struct stat st_buf{};
-        if (::fstat(fd, &st_buf) != 0 || !S_ISREG(st_buf.st_mode) || st_buf.st_size < (off_t)sizeof(SsdKvEntryHeader)) {
-            ::close(fd);
+        const bool stat_ok = (::fstat(fd, &st_buf) == 0);
+#endif
+        if (!stat_ok || !S_ISREG(st_buf.st_mode) || st_buf.st_size < (int64_t)sizeof(SsdKvEntryHeader)) {
+            close_file_fd(fd);
             return false;
         }
         const uint64_t file_size = static_cast<uint64_t>(st_buf.st_size);
         // Bound single entry size against configured quota (or 16 GiB safety cap if unlimited)
         const uint64_t hard_cap = (max_bytes_ > 0) ? (uint64_t)max_bytes_ : (16ULL << 30);
         if (file_size > hard_cap) {
-            ::close(fd);
+            close_file_fd(fd);
             return false;
         }
+#ifdef _WIN32
+        FILE* fp = _fdopen(fd, "rb");
+#else
         FILE* fp = ::fdopen(fd, "rb");
-        if (!fp) { ::close(fd); return false; }
+#endif
+        if (!fp) { close_file_fd(fd); return false; }
 
         SsdKvEntryHeader hdr{};
         if (std::fread(&hdr, sizeof(hdr), 1, fp) != 1) { std::fclose(fp); return false; }
@@ -982,7 +1123,9 @@ private:
             return false;
         }
         count_io(false, 0, file_size);
+#ifndef _WIN32
         ::utimensat(AT_FDCWD, path.c_str(), nullptr, 0); // LRU touch (best effort) so eviction is not FIFO
+#endif
         out = std::move(tmp);
         return true;
     }

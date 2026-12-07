@@ -51,6 +51,9 @@
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #include <immintrin.h>
 #endif
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 
 namespace ink::hw {
 
@@ -613,6 +616,17 @@ public:
         (void)madvise(ptr_, alloc_bytes_, MADV_NOHUGEPAGE);
 #endif
         if (numa_node >= 0) numa_bound_ = bind_memory_numa_node(ptr_, alloc_bytes_, numa_node, /*preferred=*/false);
+#elif defined(_WIN32)
+        (void)prefer_hugepages;
+        void* p = _aligned_malloc(rounded, kHugePage2M);
+        if (!p) throw std::bad_alloc();
+        raw_ = p;
+        raw_bytes_ = rounded;
+        ptr_ = p;
+        size_ = bytes;
+        alloc_bytes_ = rounded;
+        kind_ = AllocKind::Aligned2MNoThp;
+        numa_node_ = numa_node;
 #else
         (void)prefer_hugepages;
         void* p = std::aligned_alloc(kHugePage2M, rounded);
@@ -631,6 +645,8 @@ public:
         if (raw_) {
 #if defined(__linux__)
             munmap(raw_, raw_bytes_);
+#elif defined(_WIN32)
+            _aligned_free(raw_);
 #else
             std::free(raw_);
 #endif

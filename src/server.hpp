@@ -9,10 +9,14 @@
 #include "telemetry.hpp"
 #include "tokenizer.hpp"
 #include "vision_preprocess.hpp"
+#ifdef _WIN32
+#include "win32_compat.hpp"
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -177,7 +181,7 @@ class OpenAIServer {
 #else
             int flags = 0;
 #endif
-            ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, flags);
+            ssize_t n = ::send(fd, data.data() + sent, static_cast<int>(data.size() - sent), flags);
             if (n <= 0) return false;
             sent += (size_t)n;
         }
@@ -1920,6 +1924,14 @@ class OpenAIServer {
         }
     }
 
+    static void close_fd(int fd) {
+#ifdef _WIN32
+        ink::win32::close_socket(fd);
+#else
+        ::close(fd);
+#endif
+    }
+
     void handle_client(int fd) {
         std::string buf;
         char tmp[4096];
@@ -1928,7 +1940,7 @@ class OpenAIServer {
         std::string method, path;
 
         while (true) {
-            ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+            ssize_t n = ::recv(fd, tmp, static_cast<int>(sizeof(tmp)), 0);
             if (n <= 0) break;
             buf.append(tmp, (size_t)n);
             if (header_end == std::string::npos) {
@@ -1943,7 +1955,7 @@ class OpenAIServer {
                              is_dashboard_public_path(method, path, dashboard_enabled_));
                         if (!is_pub && !is_request_authorized(hdrs, api_key_)) {
                             send_unauthorized(fd, dashboard_cors_headers());
-                            ::close(fd);
+                            close_fd(fd);
                             return;
                         }
                     }
@@ -1952,7 +1964,7 @@ class OpenAIServer {
             }
             if (header_end != std::string::npos && buf.size() >= header_end + 4 + content_len) break;
         }
-        if (header_end == std::string::npos) { ::close(fd); return; }
+        if (header_end == std::string::npos) { close_fd(fd); return; }
 
         std::string body = buf.substr(header_end + 4, content_len);
 
@@ -1982,7 +1994,7 @@ class OpenAIServer {
         } else {
             send_json(fd, 404, "{\"error\":\"not found\"}");
         }
-        ::close(fd);
+        close_fd(fd);
     }
 
 public:
@@ -2054,12 +2066,16 @@ public:
     }
 
     void run() {
+#ifdef _WIN32
+        ink::win32::ensure_winsock();
+#else
         std::signal(SIGPIPE, SIG_IGN);
+#endif
         metrics_.set_runtime_profile(collect_runtime_profile(model_)); // once, before serving
         worker_ = std::thread(&OpenAIServer::worker_loop, this);
-        int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        int sfd = static_cast<int>(::socket(AF_INET, SOCK_STREAM, 0));
         int opt = 1;
-        ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = INADDR_ANY;
@@ -2078,7 +2094,7 @@ public:
                 default_thinking_budget_);
         fflush(stderr);
         while (true) {
-            int cfd = ::accept(sfd, nullptr, nullptr);
+            int cfd = static_cast<int>(::accept(sfd, nullptr, nullptr));
             if (cfd < 0) continue;
 #ifdef SO_NOSIGPIPE
             int nosig = 1;

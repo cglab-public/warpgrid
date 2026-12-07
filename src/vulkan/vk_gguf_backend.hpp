@@ -30,7 +30,11 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#include "../win32_compat.hpp"
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 
 namespace ink {
@@ -121,11 +125,18 @@ inline uint64_t weight_budget_bytes(const DeviceInfo& d, double budget_gb, uint6
 }
 
 inline uint64_t host_ram_bytes() {
+#ifdef _WIN32
+    return ink::win32::total_ram_bytes();
+#else
     const long pages = ::sysconf(_SC_PHYS_PAGES), psz = ::sysconf(_SC_PAGE_SIZE);
     return pages > 0 && psz > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(psz) : 0;
+#endif
 }
 
 inline uint64_t host_available_ram_bytes() {
+#ifdef _WIN32
+    return ink::win32::available_ram_bytes();
+#else
     if (FILE* f = std::fopen("/proc/meminfo", "r")) {
         char line[256];
         uint64_t avail = 0;
@@ -141,6 +152,7 @@ inline uint64_t host_available_ram_bytes() {
         if (avail > 0) return avail;
     }
     return host_ram_bytes() / 2;
+#endif
 }
 
 // Vulkan kernel for a GGUF tensor type, or false when the type / shape is not offloadable.
