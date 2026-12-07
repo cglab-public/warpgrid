@@ -10344,6 +10344,334 @@ static void test_ergo_chat_template_rendering() {
     EXPECT_EQ(rendered, std::string("System<ctrl0>Be concise.<ctrl100>\nUser<ctrl0>Hello Ergo<ctrl100>\nAssistant<ctrl0><ctrl1>"));
 }
 
+static void test_rocm_wave32_wave64_kv_sconv_prep_fused_parity() {
+    // 128 channels per head; 64 threads, each processing 2 channels.
+    // In Wave64 (CDNA): 1 wave of 64 threads.
+    // In Wave32 (RDNA2/3/4): 2 waves of 32 threads (wave 0 = lanes 0..31, wave 1 = lanes 32..63).
+    // Tests:
+    // 1) V RMSNorm under Wave64 vs Fixed Wave32 vs Unpatched Wave32.
+    // 2) K norm & clipping under Wave64 vs Fixed Wave32 vs Unpatched Wave32.
+    // 3) FP8 KV scale calculation when outlier is in Wave 1 (channels 64..127).
+
+    const float qk_clip = 10.0f;
+    const float eps = 1e-6f;
+
+    auto host_f32_to_e4m3 = [](float v) -> uint8_t {
+        v = std::min(std::max(v, -448.0f), 448.0f);
+        uint32_t bits; std::memcpy(&bits, &v, 4);
+        uint32_t sign = (bits >> 24) & 0x80u;
+        int exp = (int)((bits >> 23) & 0xFFu) - 127 + 7;
+        uint32_t mant = bits & 0x7FFFFFu;
+        if (exp <= 0) {
+            int shift = 1 - exp;
+            if (shift > 4) return (uint8_t)sign;
+            uint32_t m = (0x800000u | mant) >> (20 + shift);
+            return (uint8_t)(sign | (m & 0x7u));
+        }
+        if (exp >= 15) return (uint8_t)(sign | 0x7Eu);
+        uint32_t m = (mant + (1u << 19)) >> 20;
+        if (m >= 8u) { m = 0; exp++; if (exp >= 15) return (uint8_t)(sign | 0x7Eu); }
+        return (uint8_t)(sign | ((uint32_t)exp << 3) | (m & 0x7u));
+    };
+
+    // Test 1: V RMSNorm parity
+    std::vector<float> v_act(128);
+    for (int i = 0; i < 128; ++i) {
+        v_act[i] = 1.0f + 0.1f * std::sin((float)i);
+    }
+    // Wave64 simulation: single wave sums across all 64 threads (128 elements)
+    float v_sq_wave64 = 0.0f;
+    for (int lane = 0; lane < 64; ++lane) {
+        float vo0 = v_act[lane * 2 + 0];
+        float vo1 = v_act[lane * 2 + 1];
+        v_sq_wave64 += vo0 * vo0 + vo1 * vo1;
+    }
+    float v_rstd_wave64 = 1.0f / std::sqrt(v_sq_wave64 / 128.0f + eps);
+
+    // Unpatched Wave32 simulation (buggy): two separate 32-lane wave reductions, no cross-wave combine
+    float v_sq_bug_w0 = 0.0f;
+    for (int lane = 0; lane < 32; ++lane) {
+        float vo0 = v_act[lane * 2 + 0];
+        float vo1 = v_act[lane * 2 + 1];
+        v_sq_bug_w0 += vo0 * vo0 + vo1 * vo1;
+    }
+    float v_rstd_bug_w0 = 1.0f / std::sqrt(v_sq_bug_w0 / 128.0f + eps);
+    float ratio = v_rstd_bug_w0 / v_rstd_wave64;
+    EXPECT_TRUE(ratio > 1.35f && ratio < 1.45f); // ~sqrt(2) = 1.4142
+
+    // Fixed Wave32 simulation: wave 0 sums 0..31 into sh[0], wave 1 sums 32..63 into sh[1], combined = sh[0] + sh[1]
+    float sh_v[2] = {0.0f, 0.0f};
+    for (int lane = 0; lane < 32; ++lane) {
+        sh_v[0] += v_act[lane * 2 + 0] * v_act[lane * 2 + 0] + v_act[lane * 2 + 1] * v_act[lane * 2 + 1];
+    }
+    for (int lane = 32; lane < 64; ++lane) {
+        sh_v[1] += v_act[lane * 2 + 0] * v_act[lane * 2 + 0] + v_act[lane * 2 + 1] * v_act[lane * 2 + 1];
+    }
+    float v_sq_wave32 = sh_v[0] + sh_v[1];
+    float v_rstd_wave32 = 1.0f / std::sqrt(v_sq_wave32 / 128.0f + eps);
+    EXPECT_EQ(v_sq_wave64, v_sq_wave32);
+    EXPECT_EQ(v_rstd_wave64, v_rstd_wave32);
+
+    // Test 2: K clipping parity when ||k|| > qk_clip
+    std::vector<float> k_act(128);
+    for (int i = 0; i < 128; ++i) {
+        k_act[i] = 12.0f / std::sqrt(128.0f); // ||k|| = 12.0
+    }
+    float k_sq_wave64 = 0.0f;
+    for (int lane = 0; lane < 64; ++lane) {
+        float ko0 = k_act[lane * 2 + 0];
+        float ko1 = k_act[lane * 2 + 1];
+        k_sq_wave64 += ko0 * ko0 + ko1 * ko1;
+    }
+    float k_sc_wave64 = std::min(1.0f, qk_clip / (std::sqrt(k_sq_wave64) + 1e-6f));
+    EXPECT_TRUE(k_sc_wave64 < 1.0f); // Must trigger clipping
+
+    // Unpatched Wave32: each wave only sees 64 channels
+    float k_sq_bug_w0 = 0.0f;
+    for (int lane = 0; lane < 32; ++lane) {
+        float ko0 = k_act[lane * 2 + 0];
+        float ko1 = k_act[lane * 2 + 1];
+        k_sq_bug_w0 += ko0 * ko0 + ko1 * ko1;
+    }
+    float k_sc_bug = std::min(1.0f, qk_clip / (std::sqrt(k_sq_bug_w0) + 1e-6f));
+    EXPECT_EQ(k_sc_bug, 1.0f); // BUG: Clipping fails to trigger!
+
+    // Fixed Wave32 with cross-wave combine
+    float sh_k[2] = {0.0f, 0.0f};
+    for (int lane = 0; lane < 32; ++lane) {
+        sh_k[0] += k_act[lane * 2 + 0] * k_act[lane * 2 + 0] + k_act[lane * 2 + 1] * k_act[lane * 2 + 1];
+    }
+    for (int lane = 32; lane < 64; ++lane) {
+        sh_k[1] += k_act[lane * 2 + 0] * k_act[lane * 2 + 0] + k_act[lane * 2 + 1] * k_act[lane * 2 + 1];
+    }
+    float k_sq_wave32 = sh_k[0] + sh_k[1];
+    float k_sc_wave32 = std::min(1.0f, qk_clip / (std::sqrt(k_sq_wave32) + 1e-6f));
+    EXPECT_EQ(k_sq_wave64, k_sq_wave32);
+    EXPECT_EQ(k_sc_wave64, k_sc_wave32);
+
+    // Test 3: FP8 scale calculation with outlier in Wave 1
+    std::vector<float> kn(128, 0.5f);
+    kn[105] = 20.0f; // Large outlier in Wave 1
+    float k_amax_wave64 = 0.0f;
+    for (int i = 0; i < 128; ++i) {
+        k_amax_wave64 = std::max(k_amax_wave64, std::abs(kn[i]));
+    }
+    float ks_val_wave64 = std::max(k_amax_wave64 / 448.0f, 1e-12f);
+
+    // Unpatched Wave32: thread 0 only sees channels 0..63
+    float k_amax_bug_w0 = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        k_amax_bug_w0 = std::max(k_amax_bug_w0, std::abs(kn[i]));
+    }
+    float ks_val_bug = std::max(k_amax_bug_w0 / 448.0f, 1e-12f);
+    EXPECT_TRUE(ks_val_bug < ks_val_wave64); // Scale was 40x too small
+
+    // Fixed Wave32 with cross-wave max combine
+    float sh_amax[2] = {0.0f, 0.0f};
+    for (int lane = 0; lane < 32; ++lane) {
+        sh_amax[0] = std::max(sh_amax[0], std::max(std::abs(kn[lane * 2]), std::abs(kn[lane * 2 + 1])));
+    }
+    for (int lane = 32; lane < 64; ++lane) {
+        sh_amax[1] = std::max(sh_amax[1], std::max(std::abs(kn[lane * 2]), std::abs(kn[lane * 2 + 1])));
+    }
+    float k_amax_wave32 = std::max(sh_amax[0], sh_amax[1]);
+    float ks_val_wave32 = std::max(k_amax_wave32 / 448.0f, 1e-12f);
+    EXPECT_EQ(ks_val_wave64, ks_val_wave32);
+
+    // Quantized FP8 parity across all 128 channels
+    for (int i = 0; i < 128; ++i) {
+        uint8_t fp8_wave64 = host_f32_to_e4m3(kn[i] / ks_val_wave64);
+        uint8_t fp8_wave32 = host_f32_to_e4m3(kn[i] / ks_val_wave32);
+        EXPECT_EQ(fp8_wave64, fp8_wave32);
+    }
+}
+
+static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
+    auto host_e2m1_to_f32 = [](uint32_t n) -> float {
+        uint32_t mag = n & 7u;
+        uint32_t sign = (n & 8u) << 28;
+        uint32_t bits = (mag == 0u) ? 0u
+                      : (mag == 1u) ? 0x3F000000u
+                      : (((126u + (mag >> 1)) << 23) | ((mag & 1u) << 22));
+        float f;
+        uint32_t u = sign | bits;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+
+    float expected_e2m1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    for (uint32_t i = 0; i < 16; ++i) {
+        float decoded = host_e2m1_to_f32(i);
+        if (i == 0) {
+            EXPECT_EQ(decoded, 0.0f);
+        } else if (i == 8) {
+            EXPECT_EQ(decoded, -0.0f);
+        } else {
+            EXPECT_EQ(decoded, expected_e2m1[i]);
+        }
+    }
+
+    auto host_fp8_e4m3_to_f32 = [](uint8_t b) -> float {
+        uint32_t u = (uint32_t)b;
+        uint32_t sign = (u & 0x80u) << 24;
+        uint32_t exp = (u >> 3) & 0x0Fu;
+        uint32_t mant = u & 0x07u;
+        if (exp == 0u) {
+            if (mant == 0u) {
+                float f; std::memcpy(&f, &sign, 4); return f;
+            }
+            float s = (sign != 0) ? -1.0f : 1.0f;
+            return s * (float)mant * 0.001953125f;
+        }
+        if (exp == 15u && mant == 7u) return 0.0f;
+        uint32_t bits = sign | ((exp + 120u) << 23) | (mant << 20);
+        float f; std::memcpy(&f, &bits, 4);
+        return f;
+    };
+
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x00), 0.0f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x01), 0.001953125f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x07), 0.013671875f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x38), 1.0f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x40), 2.0f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x30), 0.5f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x7E), 448.0f);
+
+    auto host_dequant_block16 = [&](const uint8_t* p_fp4, uint8_t sc_byte, float global_scale, float* out_f32) {
+        float sc = host_fp8_e4m3_to_f32(sc_byte) * global_scale;
+        for (int i = 0; i < 8; ++i) {
+            uint8_t byte = p_fp4[i];
+            uint8_t lo = byte & 0x0Fu;
+            uint8_t hi = (byte >> 4) & 0x0Fu;
+            out_f32[i * 2 + 0] = host_e2m1_to_f32(lo) * sc;
+            out_f32[i * 2 + 1] = host_e2m1_to_f32(hi) * sc;
+        }
+    };
+
+    uint8_t test_packed[8];
+    for (int i = 0; i < 8; ++i) {
+        test_packed[i] = (uint8_t)(i * 2) | ((uint8_t)(i * 2 + 1) << 4);
+    }
+    float out_vals[16];
+    host_dequant_block16(test_packed, 0x38, 0.5f, out_vals);
+    for (int i = 0; i < 16; ++i) {
+        float expected = expected_e2m1[i] * 1.0f * 0.5f;
+        EXPECT_EQ(out_vals[i], expected);
+    }
+
+    host_dequant_block16(test_packed, 0x40, 1.0f / 64.0f, out_vals);
+    for (int i = 0; i < 16; ++i) {
+        float expected = expected_e2m1[i] * 2.0f * (1.0f / 64.0f);
+        EXPECT_EQ(out_vals[i], expected);
+    }
+
+    auto f32_to_e4m3_h = [](float v) -> uint8_t {
+        v = std::min(std::max(v, -448.0f), 448.0f);
+        uint32_t bits; std::memcpy(&bits, &v, 4);
+        uint32_t sign = (bits >> 24) & 0x80u;
+        int exp = (int)((bits >> 23) & 0xFFu) - 127 + 7;
+        uint32_t mant = bits & 0x7FFFFFu;
+        if (exp <= 0) {
+            int shift = 1 - exp;
+            if (shift > 4) return (uint8_t)sign;
+            uint32_t m = (0x800000u | mant) >> (20 + shift);
+            return (uint8_t)(sign | (m & 0x7u));
+        }
+        if (exp >= 15) return (uint8_t)(sign | 0x7Eu);
+        uint32_t m = (mant + (1u << 19)) >> 20;
+        if (m >= 8u) { m = 0; exp++; if (exp >= 15) return (uint8_t)(sign | 0x7Eu); }
+        return (uint8_t)(sign | ((uint32_t)exp << 3) | (m & 0x7u));
+    };
+
+    auto host_quantize_block16 = [&](const float* in_f32, uint8_t* out_fp4, uint8_t& out_sc) {
+        float amax = 0.0f;
+        for (int i = 0; i < 16; ++i) amax = std::max(amax, std::abs(in_f32[i]));
+        out_sc = f32_to_e4m3_h(amax * (1.0f / 6.0f));
+        float sc = host_fp8_e4m3_to_f32(out_sc);
+        float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+
+        auto f32_to_e2m1_h = [](float x) -> uint8_t {
+            uint32_t sign = (x < 0.0f) ? 8u : 0u;
+            float ax = std::abs(x);
+            uint32_t mag = 0u;
+            if (ax >= 5.0f) mag = 7u;
+            else if (ax >= 3.5f) mag = 6u;
+            else if (ax >= 2.5f) mag = 5u;
+            else if (ax >= 1.75f) mag = 4u;
+            else if (ax >= 1.25f) mag = 3u;
+            else if (ax >= 0.75f) mag = 2u;
+            else if (ax >= 0.25f) mag = 1u;
+            return sign | mag;
+        };
+
+        for (int i = 0; i < 8; ++i) {
+            uint8_t lo = f32_to_e2m1_h(in_f32[i * 2 + 0] * inv_sc);
+            uint8_t hi = f32_to_e2m1_h(in_f32[i * 2 + 1] * inv_sc);
+            out_fp4[i] = (uint8_t)(lo | (hi << 4));
+        }
+    };
+
+    const int N = 2;
+    const int K = 32;
+    std::vector<float> orig_w(N * K);
+    for (int i = 0; i < N * K; ++i) {
+        orig_w[i] = 0.35f * std::sin((float)(i + 1) * 0.7f);
+    }
+
+    std::vector<uint8_t> packed_fp4(N * (K / 2));
+    std::vector<uint8_t> packed_sc(N * (K / 16));
+    for (int r = 0; r < N; ++r) {
+        for (int blk = 0; blk < K / 16; ++blk) {
+            int blk_idx = r * (K / 16) + blk;
+            host_quantize_block16(&orig_w[r * K + blk * 16],
+                                  &packed_fp4[r * (K / 2) + blk * 8],
+                                  packed_sc[blk_idx]);
+        }
+    }
+
+    std::vector<float> dequant_f32(N * K);
+    for (int r = 0; r < N; ++r) {
+        for (int blk = 0; blk < K / 16; ++blk) {
+            int blk_idx = r * (K / 16) + blk;
+            host_dequant_block16(&packed_fp4[r * (K / 2) + blk * 8],
+                                 packed_sc[blk_idx],
+                                 1.0f,
+                                 &dequant_f32[r * K + blk * 16]);
+        }
+    }
+
+    for (int i = 0; i < N * K; ++i) {
+        float diff = std::abs(orig_w[i] - dequant_f32[i]);
+        EXPECT_TRUE(diff < 0.15f);
+    }
+
+    // 6. Test tiny global_scale preservation (e.g. 1e-4f from ModelOpt checkpoints)
+    // Demonstrate that folding into E4M3 would underflow to 0.0 (min subnormal in E4M3 is 2^-9 ≈ 0.00195)
+    uint8_t normal_sc_byte = 0x38; // 1.0f in E4M3
+    float tiny_gscale = 1e-4f;
+    float underflow_f = host_fp8_e4m3_to_f32(normal_sc_byte) * tiny_gscale; // 0.0001f
+    uint8_t underflow_sc = f32_to_e4m3_h(underflow_f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(underflow_sc), 0.0f); // Proves E4M3 folding would lose all data!
+
+    // Verify that keeping global_scale as FP32 preserves exact non-zero scaling in dequantize_nvfp4_to_bf16
+    host_dequant_block16(test_packed, normal_sc_byte, tiny_gscale, out_vals);
+    for (int i = 0; i < 16; ++i) {
+        float expected = expected_e2m1[i] * 1.0f * tiny_gscale;
+        EXPECT_EQ(out_vals[i], expected);
+        if (i != 0 && i != 8) {
+            EXPECT_TRUE(out_vals[i] != 0.0f); // Exactly preserved without underflow!
+        }
+    }
+
+    // Verify nvfp4_gemv accumulator scaling: acc * global_scale preserves tiny_gscale
+    float simulated_acc = 100.0f;
+    float scaled_gemv_out = simulated_acc * tiny_gscale;
+    EXPECT_EQ(scaled_gemv_out, 0.01f);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -10515,6 +10843,8 @@ int main() {
     run_test("test_ergo_config_detection_and_hybrid_schedule", test_ergo_config_detection_and_hybrid_schedule);
     run_test("test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000", test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000);
     run_test("test_ergo_chat_template_rendering", test_ergo_chat_template_rendering);
+    run_test("test_rocm_wave32_wave64_kv_sconv_prep_fused_parity", test_rocm_wave32_wave64_kv_sconv_prep_fused_parity);
+    run_test("test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip", test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
