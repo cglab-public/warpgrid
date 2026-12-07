@@ -99,10 +99,16 @@ Measured as `c / step_ms` once all `c` slots are saturated (`v0.7.3` `aedb222`; 
 
 ---
 
-## 3. Small-Box Footnote — Apple M4 Mac mini (16 GB)
+## 3. Small-Box Footnote — Apple M4 Mac mini (16 GB) & QSA Sparse KV NVMe Offload
 
 - **`Qwen4-35B-A3B-Q3` (`Q3_G32_SYM_FP8`, `3.25 bpw`, `cos=0.986`, wired LRU + `MTLIOCommandQueue` + `--ssd-cache`, zero swap):** **`13.5 tok/s`** HTTP / **`15.8 tok/s`** pure decode at **131K context**, **5/5 tool-call PASS** (`30.3 tok/s` on `Q2_G32` 100% RAM).
-- **`Qwen4-35B-A3B-Q3` Extended Context (`QSA Sparse KV NVMe Offload`, `--fast-fp8 --max-slots 1`, auto-enabled above 131K):** **512K context** (`idx_comp_k=0.31 GiB`, est KV `0.43 GiB`, expands Cold-MoE pool from `5,218` → **`7,071` hot experts / `8.42 GiB`**; `9.37 tok/s` cold-start `--bench`, **2/2 needle-in-a-haystack PASS** at 6,045 tok @ 15% & 18,190 tok @ 35%) and **1M context** (`--max-seq-len 1048576`, `idx_comp_k=0.63 GiB`, `6,808` hot experts / `8.10 GiB`, `11.25 tok/s` `--bench` decode).
+- **`Qwen4-35B-A3B-Q3` Extended-Context Capacity (`QSA Sparse KV NVMe Offload`, `--fast-fp8 --max-slots 1`, auto-enabled when `--max-seq-len > 131,072` exceeds KV RAM budget):**
+  - `--max-seq-len 524288` (38-token `--bench` prompt, not filled-context throughput): `idx_comp_k=0.31 GiB` (est KV `0.43 GiB`), expands Cold-MoE pool from `5,218` → **`7,071` hot experts (`8.42 GiB`)**, `9.37 tok/s` cold-start decode (`17*19=323` PASS).
+  - `--max-seq-len 1048576` (38-token `--bench` prompt, not filled-context throughput): `idx_comp_k=0.63 GiB` (est KV `0.74 GiB`), **`6,808` hot experts (`8.10 GiB`)**, `11.25 tok/s` decode (`17*19=323` PASS).
+  - **M4 Mac mini (16 GB) NIAH** (`--max-seq-len 524288`, offload **auto-enabled by `--max-seq-len 524288`**; prompts below 131K): **2/2 PASS** — `6,045 tok` @ 15% depth (`TG-49281`, `58.9 s` wall) and `18,190 tok` @ 35% depth (`Pistachio gelato`, `154.2 s` wall).
+- **Filled-Context >131K NIAH — Apple M5 Max (128 GB, `Qwen4-35B-A3B-NVFP4`, `--max-seq-len 262144 --max-slots 1`, `temp=0`, `thinking=off`, offload forced via `WARPGRID_Q4_KV_NVME=1`):**
+  - **`164,131` filled prompt tokens** (needle @ 25% depth / ~41K tok): **PASS** (exact `TG-49281`, `Halifax`, and exact surrounding section numbers), prefill/TTFT **`155.13 s`** (`1,058 tok/s`), decode **`15.72 tok/s`** (`63.6 ms/tok`, `gen=64`), KV `pread()` volume **`42.0 MB/tok` (`0.66 GB/s` sustained over step; warm in macOS unified page cache on 128 GB RAM)**.
+  - **M5 Max 4,896-tok NIAH depth sweep** (5%, 25%, 50%, 75%, 90%): **5/5 PASS resident** and **5/5 PASS with offload forced (`WARPGRID_Q4_KV_NVME=1`)**.
 - **`Inkling-2-Mini-Q3` (`Q3Core/Q2Outer`, `--kv-int4` + `--ssd-cache`):** **`15.5 tok/s`** @ 16K (`131,072` ctx in `1.56 GiB` KV), **`585–850 ms`** 15K NVMe prefix restore.
 
 ---
