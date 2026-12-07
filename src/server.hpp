@@ -2040,7 +2040,7 @@ public:
                        }
                    }(),
                    m.max_slots, m.max_seq_len, !m.dflash2_dir.empty(),
-                   parse_http_url(otlp_endpoint).valid),
+                   parse_http_url(otlp_endpoint).valid, warpgrid_version()),
           otlp_(otlp_endpoint) {}
 
     ~OpenAIServer() {

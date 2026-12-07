@@ -9687,6 +9687,22 @@ static void test_version_and_health_json() {
     EXPECT_EQ(v["version"].as_str(), ver);
 }
 
+static void test_status_json_and_dashboard_version() {
+    ink::ServerMetrics m_default("Qwen4-35B-A3B", "metal", 4, 8192, false, false);
+    auto j_def = json::parse(m_default.format_status_json());
+    EXPECT_TRUE(j_def.contains("version"));
+    EXPECT_EQ(j_def["version"].as_str(), std::string(""));
+
+    ink::ServerMetrics m_ver("Qwen4-35B-A3B", "metal", 4, 8192, false, false, "v0.7.5");
+    auto j_ver = json::parse(m_ver.format_status_json());
+    EXPECT_EQ(j_ver["version"].as_str(), std::string("v0.7.5"));
+
+    std::string html(ink::kDashboardHtml);
+    EXPECT_TRUE(html.find("id=\"version-pill\"") != std::string::npos);
+    EXPECT_TRUE(html.find("id=\"foot-version\"") != std::string::npos);
+    EXPECT_TRUE(html.find("d.version") != std::string::npos);
+}
+
 static void test_thinking_budget_qwen4_prompt_open_and_close_tag() {
     ink::ThinkingBudgetTracker qwen;
     qwen.budget = 3;
@@ -9916,6 +9932,7 @@ int main() {
     run_test("test_default_top_k_propagation_and_overrides", test_default_top_k_propagation_and_overrides);
     run_test("test_lifecycle_lock_fd_has_cloexec", test_lifecycle_lock_fd_has_cloexec);
     run_test("test_version_and_health_json", test_version_and_health_json);
+    run_test("test_status_json_and_dashboard_version", test_status_json_and_dashboard_version);
     run_test("test_thinking_budget_qwen4_prompt_open_and_close_tag", test_thinking_budget_qwen4_prompt_open_and_close_tag);
     run_test("test_lifecycle_list_and_inspect_instances", test_lifecycle_list_and_inspect_instances);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
