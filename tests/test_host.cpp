@@ -8715,9 +8715,10 @@ static void test_generic_moe_gguf_forward_vs_fp64() {
             vk_m.n_threads = 2;
             vk_m.q8_activations = false;
             vk_m.use_vulkan = true;
-            // Each expert here is ~9 KiB (Q4_0 gate + Q8_0 up + Q4_0 down); cap pool at 160 KiB -> ~4/8 slots.
+            // Each expert here is ~35 KiB (Q4_0 gate + Q8_0 up + Q4_0 down); cap pool at 160 KiB -> 4/8 slots.
             vk_m.vulkan_moe_pool_max_bytes = 160ull << 10;
             vk_m.vulkan_moe_promote_threshold = 2;
+            vk_m.vulkan_moe_adaptive_crossover = false;
             vk_m.load(path, 512, 64, 2);
             const uint32_t cap = vk_m.vulkan_moe_slots_capacity();
             EXPECT_TRUE(cap >= 1u && cap < (uint32_t)(L * E));

@@ -1274,6 +1274,45 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
                        st.vram_hits == 5 && st.vram_promotions == 5 && st.vram_evictions == 1 && st.cpu_fallbacks == 1 &&
                        worst_q3 <= 1e-4,
                    smsg);
+
+            // V6: Fused multi-expert single-submit layer batch parity + adaptive crossover gate
+            std::vector<std::vector<float>> b_out(4, std::vector<float>(2u * D, 0.0f));
+            std::vector<VkMoeQ3BatchItem> bitems;
+            for (uint32_t j = 0; j < 4; ++j) {
+                const uint32_t ee = j;  // (0,0), (0,1), (0,2) are resident; (0,3) was evicted (freq=1 < 2 -> CPU fallback!)
+                const Q3Exp& ex = exps[ee];
+                VkMoeQ3BatchItem it{};
+                it.expert = ee;
+                it.view = {ex.gw.data(), ex.gs.data(), ex.g_gs, ex.uw.data(), ex.us.data(), ex.u_gs,
+                           ex.dw.data(), ex.ds.data(), ex.d_gs};
+                it.x = x.data();
+                it.T = (j % 2 == 0) ? 1u : 2u;
+                it.out = b_out[j].data();
+                bitems.push_back(it);
+            }
+            const uint32_t ran_gpu = mgr.exec_q3_layer_batch(0, bitems);
+            double worst_batch = 0.0;
+            for (uint32_t j = 0; j < 4; ++j) {
+                if (bitems[j].executed_on_gpu) {
+                    exec_cpu_q3(exps[j], x.data(), bitems[j].T, want.data());
+                    worst_batch = std::max(worst_batch, max_err(b_out[j].data(), want.data(), size_t(bitems[j].T) * D));
+                }
+            }
+            const auto st_b = mgr.stats();
+            // Adaptive crossover gate: tiny slot (< 3 MiB) with total_tokens=1 -> skipped cleanly to Tier-2 CPU
+            mgr.set_adaptive_crossover(true, 3ull << 20, 4u);
+            std::vector<VkMoeQ3BatchItem> tiny1(1, bitems[0]);
+            tiny1[0].T = 1;
+            const uint32_t skip_ran = mgr.exec_q3_layer_batch(0, tiny1);
+            const auto st_c = mgr.stats();
+            char bmsg[220];
+            std::snprintf(bmsg, sizeof(bmsg),
+                          "V6 fused single-submit MoE batch (ran_gpu=%u/4 submits=%llu err=%.2e) + crossover_skips=%llu",
+                          ran_gpu, (unsigned long long)st_b.fused_layer_submits, worst_batch,
+                          (unsigned long long)st_c.crossover_cpu_skips);
+            report(ran_gpu == 3 && !bitems[3].executed_on_gpu && st_b.fused_layer_submits == 1 && worst_batch <= 1e-4 &&
+                       skip_ran == 0 && st_c.crossover_cpu_skips == 1,
+                   bmsg);
         }
 
         // V5: Hardware A/B benchmark (Q3_G32 GEMV bandwidth + Qwen4-35B-A3B top-8 MoE layer CPU vs Vulkan Tier-1 GPU)
@@ -1313,14 +1352,27 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
             VkMoeQ3ExpertView mv{gw.data(), gs.data(), 1.0f, gw.data(), gs.data(), 1.0f, dw.data(), ds.data(), 1.0f};
             // Warm all 8 experts into Tier-1 VRAM
             for (uint32_t e = 0; e < kTop; ++e) bm.try_exec_q3_expert(0, e, mv, mx.data(), 1, mout.data());
-            std::vector<double> gpu_ms;
+            std::vector<double> gpu_ms, fused_ms;
             for (int it = 0; it < 5; ++it) {
                 auto t0 = std::chrono::steady_clock::now();
                 for (uint32_t e = 0; e < kTop; ++e) bm.try_exec_q3_expert(0, e, mv, mx.data(), 1, mout.data());
                 auto t1 = std::chrono::steady_clock::now();
                 gpu_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
             }
+            std::vector<std::vector<float>> fouts(kTop, std::vector<float>(MD, 0.0f));
+            std::vector<VkMoeQ3BatchItem> fitems(kTop);
+            for (uint32_t e = 0; e < kTop; ++e) {
+                fitems[e] = {e, mv, mx.data(), 1u, fouts[e].data(), false};
+            }
+            bm.exec_q3_layer_batch(0, fitems);  // warmup
+            for (int it = 0; it < 5; ++it) {
+                auto t0 = std::chrono::steady_clock::now();
+                bm.exec_q3_layer_batch(0, fitems);
+                auto t1 = std::chrono::steady_clock::now();
+                fused_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+            }
             std::sort(gpu_ms.begin(), gpu_ms.end());
+            std::sort(fused_ms.begin(), fused_ms.end());
             // CPU scalar baseline for 1 expert * kTop
             std::vector<float> cg(MI), cu(MI);
             auto t0 = std::chrono::steady_clock::now();
@@ -1331,9 +1383,10 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
             auto t1 = std::chrono::steady_clock::now();
             const double cpu_1exp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             const double vk_8exp_ms = gpu_ms[gpu_ms.size() / 2];
-            std::printf("  [V5 Q3_G32_SYM_FP8]: gemv %ux%u = %.1f GB/s (%.3f ms) | 8xMoE(D=%u,I=%u) Tier1-Vk=%.2f ms/layer vs CPU-ref=%.2f ms (%.1fx)\n",
-                        BM, BK, q3_gbps, q3_ms, MD, MI, vk_8exp_ms, cpu_1exp_ms * kTop,
-                        (cpu_1exp_ms * kTop) / std::max(1e-6, vk_8exp_ms));
+            const double vk_fused_ms = fused_ms[fused_ms.size() / 2];
+            std::printf("  [V5/V6 Q3_G32_SYM_FP8]: gemv %ux%u = %.1f GB/s (%.3f ms) | 8xMoE(D=%u,I=%u) per-exp=%.2f ms -> V6-fused=%.2f ms (%.2fx, %.1fx vs CPU)\n",
+                        BM, BK, q3_gbps, q3_ms, MD, MI, vk_8exp_ms, vk_fused_ms,
+                        vk_8exp_ms / std::max(1e-6, vk_fused_ms), (cpu_1exp_ms * kTop) / std::max(1e-6, vk_fused_ms));
         }
 
         if (opt.bench) {

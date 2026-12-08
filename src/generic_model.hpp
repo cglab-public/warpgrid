@@ -607,6 +607,7 @@ public:
     double vulkan_budget_gb = 0;  // > 0: weight budget on the device (or per GPU in multi-GPU); 0 = automatic
     uint64_t vulkan_moe_pool_max_bytes = 0;      // > 0: cap Tier-1 MoE expert VRAM pool bytes (0 = remaining budget)
     uint32_t vulkan_moe_promote_threshold = 2;   // LFU calls before evicting a resident expert slot
+    bool vulkan_moe_adaptive_crossover = true;   // keep tiny L3-resident T=1 experts on CPU AVX-VNNI
     double ram_budget_gb = 0;     // > 0: host RAM envelope (--ram-budget); 0 = 70% of MemAvailable
     double kv_budget_gb = 0;      // > 0: explicit KV pool cap (--kv-budget-gb)
     // Persistent NVMe prefix cache (--ssd-cache <dir> [--ssd-cache-gb N])
@@ -2382,6 +2383,7 @@ private:
                                        static_cast<uint32_t>(cfg.num_layers), static_cast<uint32_t>(cfg.expert_count),
                                        static_cast<uint32_t>(cfg.hidden_size), static_cast<uint32_t>(cfg.expert_ffn_length),
                                        max_gb, max_ub, max_db, vulkan_moe_promote_threshold)) {
+                        moe->set_adaptive_crossover(vulkan_moe_adaptive_crossover);
                         if (!quiet) {
                             const auto st = moe->stats();
                             fprintf(stderr, "[generic-vulkan-moe] device=%s tier1_slots=%u/%d (%.1f MiB pool, %.1f KiB/expert)\n",
@@ -2885,37 +2887,94 @@ private:
         }
 
         std::vector<float> ex_in, ex_g, ex_u, ex_out;
-        for (int e = 0; e < E; ++e) {
-            const auto& list = exp_tokens[(size_t)e];
-            if (list.empty()) continue;
-            const int Te = (int)list.size();
-            ex_in.resize((size_t)Te * D);
-            ex_g.resize((size_t)Te * Ie);
-            ex_u.resize((size_t)Te * Ie);
-            ex_out.resize((size_t)Te * D);
-            for (int i = 0; i < Te; ++i) {
-                std::memcpy(ex_in.data() + (size_t)i * D, xn_.data() + (size_t)list[(size_t)i].first * D, (size_t)D * 4);
-            }
-            bool ran_on_vk = false;
 #ifdef WARPGRID_VULKAN
-            if (vk_moe_ && vk_moe_->ready()) {
-                const GgufMatrix& mg = L.exp_gate[(size_t)e];
-                const GgufMatrix& mu = L.exp_up[(size_t)e];
-                const GgufMatrix& md = L.exp_down[(size_t)e];
-                warpgrid::vulkan::VkMoeGgufExpertView ev{};
-                if (vkb::vk_format_of(mg.type, mg.K, ev.gate_f32, ev.gate_fmt) &&
-                    vkb::vk_format_of(mu.type, mu.K, ev.up_f32, ev.up_fmt) &&
-                    vkb::vk_format_of(md.type, md.K, ev.down_f32, ev.down_fmt)) {
-                    ev.gate_data = mg.data; ev.gate_bytes = (uint64_t)mg.N * mg.row_bytes;
-                    ev.up_data   = mu.data; ev.up_bytes   = (uint64_t)mu.N * mu.row_bytes;
-                    ev.down_data = md.data; ev.down_bytes = (uint64_t)md.N * md.row_bytes;
-                    ran_on_vk = vk_moe_->try_exec_gguf_expert(static_cast<uint32_t>(layer_idx),
-                                                              static_cast<uint32_t>(e), ev,
-                                                              ex_in.data(), static_cast<uint32_t>(Te), ex_out.data());
+        if (vk_moe_ && vk_moe_->ready()) {
+            // V6: Pack all active experts of this MoE layer into ONE fused Vulkan submit (eliminates K-1 fence waits).
+            struct ActiveExp {
+                int e;
+                int Te;
+                size_t flat_off;
+                int vk_job_idx;
+            };
+            std::vector<ActiveExp> active;
+            size_t total_toks = 0;
+            for (int e = 0; e < E; ++e) {
+                if (!exp_tokens[(size_t)e].empty()) {
+                    active.push_back({e, (int)exp_tokens[(size_t)e].size(), total_toks, -1});
+                    total_toks += exp_tokens[(size_t)e].size();
                 }
             }
+            std::vector<float> all_in(total_toks * (size_t)D);
+            std::vector<float> all_out(total_toks * (size_t)D, 0.0f);
+            std::vector<warpgrid::vulkan::VkMoeGgufBatchItem> vk_jobs;
+            vk_jobs.reserve(active.size());
+            for (auto& ae : active) {
+                const auto& list = exp_tokens[(size_t)ae.e];
+                for (int i = 0; i < ae.Te; ++i) {
+                    std::memcpy(all_in.data() + (ae.flat_off + (size_t)i) * D,
+                                xn_.data() + (size_t)list[(size_t)i].first * D, (size_t)D * 4);
+                }
+                const GgufMatrix& mg = L.exp_gate[(size_t)ae.e];
+                const GgufMatrix& mu = L.exp_up[(size_t)ae.e];
+                const GgufMatrix& md = L.exp_down[(size_t)ae.e];
+                warpgrid::vulkan::VkMoeGgufBatchItem jb{};
+                jb.expert = static_cast<uint32_t>(ae.e);
+                if (vkb::vk_format_of(mg.type, mg.K, jb.view.gate_f32, jb.view.gate_fmt) &&
+                    vkb::vk_format_of(mu.type, mu.K, jb.view.up_f32, jb.view.up_fmt) &&
+                    vkb::vk_format_of(md.type, md.K, jb.view.down_f32, jb.view.down_fmt)) {
+                    jb.view.gate_data = mg.data; jb.view.gate_bytes = (uint64_t)mg.N * mg.row_bytes;
+                    jb.view.up_data   = mu.data; jb.view.up_bytes   = (uint64_t)mu.N * mu.row_bytes;
+                    jb.view.down_data = md.data; jb.view.down_bytes = (uint64_t)md.N * md.row_bytes;
+                    jb.x = all_in.data() + ae.flat_off * (size_t)D;
+                    jb.T = static_cast<uint32_t>(ae.Te);
+                    jb.out = all_out.data() + ae.flat_off * (size_t)D;
+                    ae.vk_job_idx = static_cast<int>(vk_jobs.size());
+                    vk_jobs.push_back(jb);
+                }
+            }
+            if (!vk_jobs.empty()) {
+                vk_moe_->exec_gguf_layer_batch(static_cast<uint32_t>(layer_idx), vk_jobs);
+            }
+            for (const auto& ae : active) {
+                const bool ran_on_vk = (ae.vk_job_idx >= 0 && vk_jobs[(size_t)ae.vk_job_idx].executed_on_gpu);
+                float* e_in = all_in.data() + ae.flat_off * (size_t)D;
+                float* e_out = all_out.data() + ae.flat_off * (size_t)D;
+                if (!ran_on_vk) {
+                    ex_g.resize((size_t)ae.Te * Ie);
+                    ex_u.resize((size_t)ae.Te * Ie);
+                    const bool q8 = uses_q8(L.exp_gate[(size_t)ae.e]) || uses_q8(L.exp_up[(size_t)ae.e]);
+                    if (q8) quantize_act(e_in, ae.Te, D, actq_);
+                    matmul(L.exp_gate[(size_t)ae.e], e_in, ae.Te, ex_g.data(), nullptr, q8 ? &actq_ : nullptr);
+                    matmul(L.exp_up[(size_t)ae.e], e_in, ae.Te, ex_u.data(), nullptr, q8 ? &actq_ : nullptr);
+                    for (size_t i = 0; i < (size_t)ae.Te * Ie; ++i) {
+                        float gv = ex_g[i];
+                        ex_g[i] = gv / (1.0f + std::exp(-gv)) * ex_u[i];
+                    }
+                    matmul(L.exp_down[(size_t)ae.e], ex_g.data(), ae.Te, e_out);
+                }
+                const auto& list = exp_tokens[(size_t)ae.e];
+                for (int i = 0; i < ae.Te; ++i) {
+                    const int tok_i = list[(size_t)i].first;
+                    const float w = list[(size_t)i].second;
+                    float* dst = x_.data() + (size_t)tok_i * D;
+                    const float* src = e_out + (size_t)i * D;
+                    for (int d = 0; d < D; ++d) dst[d] += w * src[d];
+                }
+            }
+        } else
 #endif
-            if (!ran_on_vk) {
+        {
+            for (int e = 0; e < E; ++e) {
+                const auto& list = exp_tokens[(size_t)e];
+                if (list.empty()) continue;
+                const int Te = (int)list.size();
+                ex_in.resize((size_t)Te * D);
+                ex_g.resize((size_t)Te * Ie);
+                ex_u.resize((size_t)Te * Ie);
+                ex_out.resize((size_t)Te * D);
+                for (int i = 0; i < Te; ++i) {
+                    std::memcpy(ex_in.data() + (size_t)i * D, xn_.data() + (size_t)list[(size_t)i].first * D, (size_t)D * 4);
+                }
                 const bool q8 = uses_q8(L.exp_gate[(size_t)e]) || uses_q8(L.exp_up[(size_t)e]);
                 if (q8) quantize_act(ex_in.data(), Te, D, actq_);
                 matmul(L.exp_gate[(size_t)e], ex_in.data(), Te, ex_g.data(), nullptr, q8 ? &actq_ : nullptr);
@@ -2925,13 +2984,13 @@ private:
                     ex_g[i] = gv / (1.0f + std::exp(-gv)) * ex_u[i];
                 }
                 matmul(L.exp_down[(size_t)e], ex_g.data(), Te, ex_out.data());
-            }
-            for (int i = 0; i < Te; ++i) {
-                const int tok_i = list[(size_t)i].first;
-                const float w = list[(size_t)i].second;
-                float* dst = x_.data() + (size_t)tok_i * D;
-                const float* src = ex_out.data() + (size_t)i * D;
-                for (int d = 0; d < D; ++d) dst[d] += w * src[d];
+                for (int i = 0; i < Te; ++i) {
+                    const int tok_i = list[(size_t)i].first;
+                    const float w = list[(size_t)i].second;
+                    float* dst = x_.data() + (size_t)tok_i * D;
+                    const float* src = ex_out.data() + (size_t)i * D;
+                    for (int d = 0; d < D; ++d) dst[d] += w * src[d];
+                }
             }
         }
 

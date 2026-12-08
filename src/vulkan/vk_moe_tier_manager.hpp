@@ -30,6 +30,8 @@ struct VkMoeTierStats {
     uint64_t vram_evictions = 0;
     uint64_t cpu_fallbacks = 0;
     uint64_t lfu_decays = 0;
+    uint64_t fused_layer_submits = 0;
+    uint64_t crossover_cpu_skips = 0;
     uint32_t slots_capacity = 0;
     uint32_t slots_used = 0;
     uint64_t slot_bytes = 0;
@@ -74,6 +76,24 @@ struct VkMoeQ3ExpertView {
     const uint8_t* down_w = nullptr;
     const uint8_t* down_s = nullptr;
     float down_gs = 1.0f;
+};
+
+struct VkMoeGgufBatchItem {
+    uint32_t expert = 0;
+    VkMoeGgufExpertView view{};
+    const float* x = nullptr;   // [T, D]
+    uint32_t T = 0;
+    float* out = nullptr;       // [T, D]
+    bool executed_on_gpu = false;
+};
+
+struct VkMoeQ3BatchItem {
+    uint32_t expert = 0;
+    VkMoeQ3ExpertView view{};
+    const float* x = nullptr;   // [T, D]
+    uint32_t T = 0;
+    float* out = nullptr;       // [T, D]
+    bool executed_on_gpu = false;
 };
 
 class VkMoeTierManager {
@@ -162,6 +182,16 @@ public:
     uint32_t slots_capacity() const { return slots_capacity_; }
     uint64_t vram_pool_bytes() const { return stats_.vram_pool_bytes; }
 
+    // Adaptive CPU-vs-GPU crossover: tiny L3-resident experts on T=1 decode can run faster on
+    // AVX2/AVX-VNNI CPU than paying Vulkan fence-sync latency. Enabled with conservative defaults
+    // (skip GPU only when single-expert slot < min_gpu_slot_bytes AND batch total tokens < min_batch_tokens).
+    void set_adaptive_crossover(bool enabled, uint64_t min_gpu_slot_bytes = 3ull << 20, uint32_t min_batch_tokens = 4) {
+        std::lock_guard<std::mutex> lk(mu_);
+        crossover_enabled_ = enabled;
+        crossover_min_slot_bytes_ = min_gpu_slot_bytes;
+        crossover_min_batch_tokens_ = min_batch_tokens;
+    }
+
     VkMoeTierStats stats() const {
         std::lock_guard<std::mutex> lk(mu_);
         VkMoeTierStats s = stats_;
@@ -179,6 +209,269 @@ public:
         stats_.slots_used = slots_used_;
         stats_.slot_bytes = slot_stride_;
         stats_.vram_pool_bytes = pool;
+    }
+
+    // Fused single-submit execution of ALL active GGUF experts in a MoE layer:
+    //   - Runs all Tier-1 resident/promoted experts in ONE VkBatch (parallel gate+up -> 1 barrier ->
+    //     1 unified silu_mul -> 1 barrier -> parallel down -> 1 fence wait), eliminating (K-1) fence waits.
+    //   - Respects adaptive CPU-vs-GPU crossover for tiny L3-resident single-token experts.
+    // Returns the number of items executed on Vulkan GPU (items[i].executed_on_gpu marks each one).
+    uint32_t exec_gguf_layer_batch(uint32_t layer, std::vector<VkMoeGgufBatchItem>& items) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& it : items) it.executed_on_gpu = false;
+        if (!ready() || kind_ != VkMoeExpertKind::GGUF || layer >= num_layers_ || items.empty()) return 0;
+
+        uint32_t total_req_tokens = 0;
+        for (const auto& it : items) total_req_tokens += it.T;
+        if (total_req_tokens == 0) return 0;
+
+        if (crossover_enabled_ && slot_stride_ < crossover_min_slot_bytes_ &&
+            total_req_tokens < crossover_min_batch_tokens_) {
+            stats_.crossover_cpu_skips += items.size();
+            return 0;
+        }
+
+        struct ReadyJob {
+            size_t item_idx;
+            uint32_t slot;
+            uint64_t x_off;
+            uint64_t h_off;
+            uint32_t T;
+        };
+        const DeviceInfo& di = ctx_->info();
+        const uint64_t align = std::max<uint64_t>(256u, di.min_storage_offset_align);
+        auto aup = [&](uint64_t v) { return (v + align - 1u) & ~(align - 1u); };
+
+        std::vector<ReadyJob> jobs;
+        jobs.reserve(items.size());
+        uint64_t cur_x = 0, cur_h = 0;
+        uint32_t gpu_tokens = 0;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& it = items[i];
+            if (it.T == 0 || it.expert >= num_experts_ || !it.x || !it.out) continue;
+            if (!it.view.gate_data || !it.view.up_data || !it.view.down_data) continue;
+            if (pad4(it.view.gate_bytes) > cap_gate_w_ || pad4(it.view.up_bytes) > cap_up_w_ ||
+                pad4(it.view.down_bytes) > cap_down_w_)
+                continue;
+            const uint32_t eid = layer * num_experts_ + it.expert;
+            const int32_t slot = acquire_slot_unlocked(eid, [&](uint32_t s) { upload_gguf_slot_unlocked(s, it.view); });
+            if (slot < 0) continue;
+            jobs.push_back(ReadyJob{i, static_cast<uint32_t>(slot), cur_x, cur_h, it.T});
+            cur_x = aup(cur_x + uint64_t(it.T) * D_ * 4u);
+            cur_h = aup(cur_h + uint64_t(it.T) * inter_ * 4u);
+            gpu_tokens += it.T;
+        }
+        if (jobs.empty()) return 0;
+
+        const uint64_t total_xb = cur_x;
+        const uint64_t total_hb = cur_h;
+        // Fall back to per-item exec if combined scratch would exceed maxStorageBufferRange.
+        if (total_xb > di.max_storage_buffer_range || total_hb > di.max_storage_buffer_range) {
+            for (const auto& j : jobs) {
+                exec_slot_unlocked(j.slot, items[j.item_idx].x, j.T, items[j.item_idx].out);
+                items[j.item_idx].executed_on_gpu = true;
+            }
+            return static_cast<uint32_t>(jobs.size());
+        }
+
+        ensure_scratch_unlocked(dx_, total_xb, false);
+        ensure_scratch_unlocked(dg_, total_hb, false);
+        ensure_scratch_unlocked(du_, total_hb, false);
+        ensure_scratch_unlocked(dout_, total_xb, false);
+        const bool x_direct = dx_.host_mapped();
+        const bool o_direct = dout_.host_mapped();
+        if (!x_direct) ensure_scratch_unlocked(sx_, total_xb, true);
+        if (!o_direct) ensure_scratch_unlocked(sout_, total_xb, true);
+
+        uint8_t* x_dst = static_cast<uint8_t*>(x_direct ? dx_.mapped() : sx_.mapped());
+        for (const auto& j : jobs) {
+            std::memcpy(x_dst + j.x_off, items[j.item_idx].x, size_t(j.T) * D_ * 4u);
+        }
+
+        const bool contiguous_h = (total_hb == uint64_t(gpu_tokens) * inter_ * 4u);
+        const uint32_t need_dispatches = static_cast<uint32_t>(jobs.size() * (contiguous_h ? 3u : 4u) + 4u);
+        ensure_batch_unlocked(need_dispatches);
+
+        batch_->begin();
+        if (!x_direct) batch_->copy(sx_, dx_, total_xb);
+
+        // Phase 1: all active experts' gate + up projections in parallel before 1 barrier
+        for (const auto& j : jobs) {
+            const SlotMeta& sm = slots_[j.slot];
+            const VkBuf& slab = slabs_[sm.slab_idx];
+            const BufView xv(dx_, j.x_off, uint64_t(j.T) * D_ * 4u);
+            const BufView gv(dg_, j.h_off, uint64_t(j.T) * inter_ * 4u);
+            const BufView uv(du_, j.h_off, uint64_t(j.T) * inter_ * 4u);
+            const BufView wg(slab, sm.slab_offset + off_gate_w_, sm.gate_bytes);
+            const BufView wu(slab, sm.slab_offset + off_up_w_, sm.up_bytes);
+            if (sm.gate_f32) k_->gemv_f32(*batch_, wg, xv, gv, inter_, D_, false, j.T);
+            else k_->gemv_gguf(*batch_, sm.gate_fmt, wg, xv, gv, inter_, D_, false, j.T);
+            if (sm.up_f32) k_->gemv_f32(*batch_, wu, xv, uv, inter_, D_, false, j.T);
+            else k_->gemv_gguf(*batch_, sm.up_fmt, wu, xv, uv, inter_, D_, false, j.T);
+        }
+        batch_->barrier();
+
+        // Phase 2: fused silu_mul (1 unified dispatch when aligned-contiguous, else per-job in same batch)
+        if (contiguous_h) {
+            k_->silu_mul(*batch_, BufView(dg_, 0, total_hb), BufView(du_, 0, total_hb),
+                         BufView(dg_, 0, total_hb), gpu_tokens * inter_);
+        } else {
+            for (const auto& j : jobs) {
+                const uint64_t hb = uint64_t(j.T) * inter_ * 4u;
+                k_->silu_mul(*batch_, BufView(dg_, j.h_off, hb), BufView(du_, j.h_off, hb),
+                             BufView(dg_, j.h_off, hb), j.T * inter_);
+            }
+        }
+        batch_->barrier();
+
+        // Phase 3: all active experts' down projections in parallel
+        for (const auto& j : jobs) {
+            const SlotMeta& sm = slots_[j.slot];
+            const VkBuf& slab = slabs_[sm.slab_idx];
+            const BufView gv(dg_, j.h_off, uint64_t(j.T) * inter_ * 4u);
+            const BufView ov(dout_, j.x_off, uint64_t(j.T) * D_ * 4u);
+            const BufView wd(slab, sm.slab_offset + off_down_w_, sm.down_bytes);
+            if (sm.down_f32) k_->gemv_f32(*batch_, wd, gv, ov, D_, inter_, false, j.T);
+            else k_->gemv_gguf(*batch_, sm.down_fmt, wd, gv, ov, D_, inter_, false, j.T);
+        }
+        if (!o_direct) batch_->copy(dout_, sout_, total_xb);
+        batch_->end();
+        batch_->submit_wait();
+        ++stats_.fused_layer_submits;
+
+        const uint8_t* o_src = static_cast<const uint8_t*>(o_direct ? dout_.mapped() : sout_.mapped());
+        for (const auto& j : jobs) {
+            std::memcpy(items[j.item_idx].out, o_src + j.x_off, size_t(j.T) * D_ * 4u);
+            items[j.item_idx].executed_on_gpu = true;
+        }
+        return static_cast<uint32_t>(jobs.size());
+    }
+
+    // Fused single-submit execution of ALL active Q3_G32_SYM_FP8 experts in a MoE layer.
+    uint32_t exec_q3_layer_batch(uint32_t layer, std::vector<VkMoeQ3BatchItem>& items) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& it : items) it.executed_on_gpu = false;
+        if (!ready() || kind_ != VkMoeExpertKind::Q3_G32_FP8 || layer >= num_layers_ || items.empty()) return 0;
+
+        uint32_t total_req_tokens = 0;
+        for (const auto& it : items) total_req_tokens += it.T;
+        if (total_req_tokens == 0) return 0;
+
+        if (crossover_enabled_ && slot_stride_ < crossover_min_slot_bytes_ &&
+            total_req_tokens < crossover_min_batch_tokens_) {
+            stats_.crossover_cpu_skips += items.size();
+            return 0;
+        }
+
+        struct ReadyJob {
+            size_t item_idx;
+            uint32_t slot;
+            uint64_t x_off;
+            uint64_t h_off;
+            uint32_t T;
+        };
+        const DeviceInfo& di = ctx_->info();
+        const uint64_t align = std::max<uint64_t>(256u, di.min_storage_offset_align);
+        auto aup = [&](uint64_t v) { return (v + align - 1u) & ~(align - 1u); };
+
+        std::vector<ReadyJob> jobs;
+        jobs.reserve(items.size());
+        uint64_t cur_x = 0, cur_h = 0;
+        uint32_t gpu_tokens = 0;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& it = items[i];
+            if (it.T == 0 || it.expert >= num_experts_ || !it.x || !it.out) continue;
+            if (!it.view.gate_w || !it.view.gate_s || !it.view.up_w || !it.view.up_s ||
+                !it.view.down_w || !it.view.down_s)
+                continue;
+            const uint32_t eid = layer * num_experts_ + it.expert;
+            const int32_t slot = acquire_slot_unlocked(eid, [&](uint32_t s) { upload_q3_slot_unlocked(s, it.view); });
+            if (slot < 0) continue;
+            jobs.push_back(ReadyJob{i, static_cast<uint32_t>(slot), cur_x, cur_h, it.T});
+            cur_x = aup(cur_x + uint64_t(it.T) * D_ * 4u);
+            cur_h = aup(cur_h + uint64_t(it.T) * inter_ * 4u);
+            gpu_tokens += it.T;
+        }
+        if (jobs.empty()) return 0;
+
+        const uint64_t total_xb = cur_x;
+        const uint64_t total_hb = cur_h;
+        if (total_xb > di.max_storage_buffer_range || total_hb > di.max_storage_buffer_range) {
+            for (const auto& j : jobs) {
+                exec_slot_unlocked(j.slot, items[j.item_idx].x, j.T, items[j.item_idx].out);
+                items[j.item_idx].executed_on_gpu = true;
+            }
+            return static_cast<uint32_t>(jobs.size());
+        }
+
+        ensure_scratch_unlocked(dx_, total_xb, false);
+        ensure_scratch_unlocked(dg_, total_hb, false);
+        ensure_scratch_unlocked(du_, total_hb, false);
+        ensure_scratch_unlocked(dout_, total_xb, false);
+        const bool x_direct = dx_.host_mapped();
+        const bool o_direct = dout_.host_mapped();
+        if (!x_direct) ensure_scratch_unlocked(sx_, total_xb, true);
+        if (!o_direct) ensure_scratch_unlocked(sout_, total_xb, true);
+
+        uint8_t* x_dst = static_cast<uint8_t*>(x_direct ? dx_.mapped() : sx_.mapped());
+        for (const auto& j : jobs) {
+            std::memcpy(x_dst + j.x_off, items[j.item_idx].x, size_t(j.T) * D_ * 4u);
+        }
+
+        const bool contiguous_h = (total_hb == uint64_t(gpu_tokens) * inter_ * 4u);
+        const uint32_t need_dispatches = static_cast<uint32_t>(jobs.size() * (contiguous_h ? 3u : 4u) + 4u);
+        ensure_batch_unlocked(need_dispatches);
+
+        batch_->begin();
+        if (!x_direct) batch_->copy(sx_, dx_, total_xb);
+
+        for (const auto& j : jobs) {
+            const SlotMeta& sm = slots_[j.slot];
+            const VkBuf& slab = slabs_[sm.slab_idx];
+            const BufView xv(dx_, j.x_off, uint64_t(j.T) * D_ * 4u);
+            const BufView gv(dg_, j.h_off, uint64_t(j.T) * inter_ * 4u);
+            const BufView uv(du_, j.h_off, uint64_t(j.T) * inter_ * 4u);
+            const BufView wgw(slab, sm.slab_offset + off_gate_w_, cap_gate_w_);
+            const BufView wgs(slab, sm.slab_offset + off_gate_s_, cap_gate_s_);
+            const BufView wuw(slab, sm.slab_offset + off_up_w_, cap_up_w_);
+            const BufView wus(slab, sm.slab_offset + off_up_s_, cap_up_s_);
+            k_->gemv_q3_g32_fp8(*batch_, wgw, wgs, xv, gv, inter_, D_, sm.gate_gs, false, j.T);
+            k_->gemv_q3_g32_fp8(*batch_, wuw, wus, xv, uv, inter_, D_, sm.up_gs, false, j.T);
+        }
+        batch_->barrier();
+
+        if (contiguous_h) {
+            k_->silu_mul(*batch_, BufView(dg_, 0, total_hb), BufView(du_, 0, total_hb),
+                         BufView(dg_, 0, total_hb), gpu_tokens * inter_);
+        } else {
+            for (const auto& j : jobs) {
+                const uint64_t hb = uint64_t(j.T) * inter_ * 4u;
+                k_->silu_mul(*batch_, BufView(dg_, j.h_off, hb), BufView(du_, j.h_off, hb),
+                             BufView(dg_, j.h_off, hb), j.T * inter_);
+            }
+        }
+        batch_->barrier();
+
+        for (const auto& j : jobs) {
+            const SlotMeta& sm = slots_[j.slot];
+            const VkBuf& slab = slabs_[sm.slab_idx];
+            const BufView gv(dg_, j.h_off, uint64_t(j.T) * inter_ * 4u);
+            const BufView ov(dout_, j.x_off, uint64_t(j.T) * D_ * 4u);
+            const BufView wdw(slab, sm.slab_offset + off_down_w_, cap_down_w_);
+            const BufView wds(slab, sm.slab_offset + off_down_s_, cap_down_s_);
+            k_->gemv_q3_g32_fp8(*batch_, wdw, wds, gv, ov, D_, inter_, sm.down_gs, false, j.T);
+        }
+        if (!o_direct) batch_->copy(dout_, sout_, total_xb);
+        batch_->end();
+        batch_->submit_wait();
+        ++stats_.fused_layer_submits;
+
+        const uint8_t* o_src = static_cast<const uint8_t*>(o_direct ? dout_.mapped() : sout_.mapped());
+        for (const auto& j : jobs) {
+            std::memcpy(items[j.item_idx].out, o_src + j.x_off, size_t(j.T) * D_ * 4u);
+            items[j.item_idx].executed_on_gpu = true;
+        }
+        return static_cast<uint32_t>(jobs.size());
     }
 
     // Attempts Tier-1 GPU execution of a GGUF routed expert:
@@ -233,6 +526,7 @@ private:
 
     void reset_unlocked() {
         batch_.reset();
+        batch_cap_ = 0;
         dx_ = {}; sx_ = {}; dg_ = {}; du_ = {}; dout_ = {}; sout_ = {};
         slabs_.clear();
         slots_.clear();
@@ -276,14 +570,18 @@ private:
                 }
                 remaining -= take;
             }
-            batch_ = std::make_unique<VkBatch>(*ctx_, 12);
+            batch_cap_ = 32;
+            batch_ = std::make_unique<VkBatch>(*ctx_, batch_cap_);
         } catch (const std::exception&) {
             // Partial allocation failure: keep any already-allocated slabs if at least 1 slot succeeded
             if (slots_.empty()) {
                 reset_unlocked();
                 return false;
             }
-            if (!batch_) batch_ = std::make_unique<VkBatch>(*ctx_, 12);
+            if (!batch_) {
+                batch_cap_ = 32;
+                batch_ = std::make_unique<VkBatch>(*ctx_, batch_cap_);
+            }
         }
 
         slots_capacity_ = static_cast<uint32_t>(slots_.size());
@@ -393,6 +691,14 @@ private:
         sm.down_gs = v.down_gs;
     }
 
+    void ensure_batch_unlocked(uint32_t need_dispatches) {
+        if (batch_ && batch_cap_ >= need_dispatches) return;
+        uint32_t cap = std::max<uint32_t>(32u, batch_cap_);
+        while (cap < need_dispatches) cap *= 2u;
+        batch_ = std::make_unique<VkBatch>(*ctx_, cap);
+        batch_cap_ = cap;
+    }
+
     void ensure_scratch_unlocked(VkBuf& b, uint64_t bytes, bool host_visible) {
         if (b.handle() && b.size() >= bytes) return;
         uint64_t sz = 16ull << 10;
@@ -486,6 +792,10 @@ private:
     uint64_t tick_ = 0;
 
     std::unique_ptr<VkBatch> batch_;
+    uint32_t batch_cap_ = 0;
+    bool crossover_enabled_ = false;
+    uint64_t crossover_min_slot_bytes_ = 3ull << 20;
+    uint32_t crossover_min_batch_tokens_ = 4;
     VkBuf dx_, sx_, dg_, du_, dout_, sout_;
     VkMoeTierStats stats_{};
     mutable std::mutex mu_;
