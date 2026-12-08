@@ -351,7 +351,7 @@ inline void dequantize_kv_q4(const uint32_t* src, uint64_t n, float* dst) {
 
 class VkKernels {
 public:
-    explicit VkKernels(VkContext& ctx) : ctx_(&ctx) {
+    explicit VkKernels(VkContext& ctx, bool force_no_coopmat = false, bool allow_sw_coopmat = false) : ctx_(&ctx) {
         static_assert(static_cast<uint32_t>(Kernel::count) == 28);
         const auto& shaders = spirv::shaders();  // built once per process, < 2 ms
         const PushSize push[] = {{Kernel::rmsnorm_f32, sizeof(PcRmsNorm)},   {Kernel::silu_mul_f32, sizeof(PcN)},
@@ -381,7 +381,34 @@ public:
             pipes_[i] = std::make_unique<VkComputePipeline>(ctx, s.name, s.code.data(), s.code.size(), s.num_bindings,
                                                             s.push_constant_bytes);
         }
+        const DeviceInfo& di = ctx.info();
+        const bool cm_eligible = !force_no_coopmat && (ctx.has_hw_coopmat() || (allow_sw_coopmat && ctx.has_coopmat()));
+        const bool shape_ok =
+            (di.coopmat_m == 16 && di.coopmat_n == 16 && di.coopmat_k == 16 &&
+             (di.subgroup_size == 32 || di.subgroup_size == 16)) ||
+            (di.coopmat_m == 8 && di.coopmat_n == 8 && di.coopmat_k == 8 && di.subgroup_size == 8);
+        if (cm_eligible && shape_ok) {
+            try {
+                auto cm_sh = spirv::build_coopmat_gemms(di.coopmat_m, di.coopmat_n, di.coopmat_k, di.subgroup_size);
+                static constexpr Kernel kGemms[7] = {
+                    Kernel::gemm_f32,        Kernel::gemm_q4_0_gguf, Kernel::gemm_q4_1_gguf, Kernel::gemm_q8_0_gguf,
+                    Kernel::gemm_q4_k_gguf,  Kernel::gemm_q5_k_gguf, Kernel::gemm_q6_k_gguf,
+                };
+                std::array<std::unique_ptr<VkComputePipeline>, 7> cm_pipes;
+                for (size_t i = 0; i < 7; ++i) {
+                    const auto& s = cm_sh[i];
+                    cm_pipes[i] = std::make_unique<VkComputePipeline>(ctx, s.name, s.code.data(), s.code.size(),
+                                                                      s.num_bindings, s.push_constant_bytes);
+                }
+                for (size_t i = 0; i < 7; ++i) pipes_[static_cast<size_t>(kGemms[i])] = std::move(cm_pipes[i]);
+                using_coopmat_ = true;
+            } catch (const std::exception&) {
+                using_coopmat_ = false;  // Keep SPIR-V 1.0 tiled 64x64x16 fallback cleanly
+            }
+        }
     }
+
+    bool using_coopmat() const { return using_coopmat_; }
 
     const VkComputePipeline& pipeline(Kernel k) const { return *pipes_[static_cast<uint32_t>(k)]; }
     VkContext& context() const { return *ctx_; }
@@ -636,6 +663,7 @@ private:
         if (bound_bytes(y) < uint64_t(T) * M * 4) throw std::invalid_argument(nm + ": y binding smaller than T*M floats");
     }
     VkContext* ctx_;
+    bool using_coopmat_ = false;
     std::array<std::unique_ptr<VkComputePipeline>, static_cast<size_t>(Kernel::count)> pipes_;
     mutable std::mutex rope_mu_;  // guards rope_freqs_ (lazily filled from const methods)
     mutable std::map<uint64_t, std::unique_ptr<VkBuf>> rope_freqs_;

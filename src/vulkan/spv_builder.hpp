@@ -67,15 +67,36 @@ inline constexpr uint32_t kGgufQ6_KBlockBytes = 210;  // ggml block_q6_K: ql[128
 // ---------------------------------------------------------------------------
 inline constexpr uint32_t kMagic = 0x07230203u;
 inline constexpr uint32_t kVersion1_0 = 0x00010000u;
+inline constexpr uint32_t kVersion1_3 = 0x00010300u;
+
+namespace cap {
+enum : uint32_t {
+    Shader = 1,
+    Float16 = 9,
+    GroupNonUniform = 61,
+    VulkanMemoryModel = 5345,
+    CooperativeMatrixKHR = 6022,
+};
+}
+
+struct CoopMatConfig {
+    bool enabled = false;
+    uint32_t cM = 16, cN = 16, cK = 16, sg_size = 32;
+};
+
+inline CoopMatConfig& tls_coopmat_cfg() {
+    thread_local CoopMatConfig cfg{};
+    return cfg;
+}
 
 namespace op {
 enum : uint32_t {
-    Name = 5, MemberName = 6, ExtInstImport = 11, ExtInst = 12, MemoryModel = 14, EntryPoint = 15,
+    Name = 5, MemberName = 6, Extension = 10, ExtInstImport = 11, ExtInst = 12, MemoryModel = 14, EntryPoint = 15,
     ExecutionMode = 16, Capability = 17, TypeVoid = 19, TypeBool = 20, TypeInt = 21, TypeFloat = 22,
     TypeVector = 23, TypeArray = 28, TypeRuntimeArray = 29, TypeStruct = 30, TypePointer = 32,
-    TypeFunction = 33, ConstantTrue = 41, ConstantFalse = 42, Constant = 43, ConstantComposite = 44,
+    TypeFunction = 33, ConstantTrue = 41, ConstantFalse = 42, Constant = 43, ConstantComposite = 44, ConstantNull = 46,
     Function = 54, FunctionEnd = 56, Variable = 59, Load = 61, Store = 62, AccessChain = 65, Decorate = 71,
-    MemberDecorate = 72, CompositeConstruct = 80, CompositeExtract = 81, ConvertFToU = 109, ConvertUToF = 112,
+    MemberDecorate = 72, CompositeConstruct = 80, CompositeExtract = 81, ConvertFToU = 109, ConvertUToF = 112, FConvert = 115,
     Bitcast = 124,
     FNegate = 127, IAdd = 128, FAdd = 129, ISub = 130, FSub = 131, IMul = 132, FMul = 133, UDiv = 134,
     FDiv = 136, UMod = 137, VectorTimesScalar = 142, Dot = 148, LogicalOr = 166, LogicalAnd = 167,
@@ -84,6 +105,8 @@ enum : uint32_t {
     FOrdGreaterThan = 186, ShiftRightLogical = 194, ShiftLeftLogical = 196, BitwiseOr = 197,
     BitwiseAnd = 199, ControlBarrier = 224, LoopMerge = 246, SelectionMerge = 247, Label = 248,
     Branch = 249, BranchConditional = 250, Return = 253,
+    TypeCooperativeMatrixKHR = 4456, CooperativeMatrixLoadKHR = 4457, CooperativeMatrixStoreKHR = 4458,
+    CooperativeMatrixMulAddKHR = 4459,
 };
 }  // namespace op
 
@@ -97,7 +120,10 @@ enum : uint32_t {
 };
 }
 namespace builtin {
-enum : uint32_t { NumWorkgroups = 24, WorkgroupId = 26, LocalInvocationId = 27, GlobalInvocationId = 28 };
+enum : uint32_t {
+    NumWorkgroups = 24, WorkgroupId = 26, LocalInvocationId = 27, GlobalInvocationId = 28,
+    SubgroupId = 40, SubgroupLocalInvocationId = 41,
+};
 }
 namespace glsl {  // GLSL.std.450 extended instruction numbers
 enum : uint32_t {
@@ -108,12 +134,13 @@ enum : uint32_t {
 inline constexpr uint32_t kExecModelGLCompute = 5;
 inline constexpr uint32_t kExecModeLocalSize = 17;
 inline constexpr uint32_t kScopeWorkgroup = 2;
+inline constexpr uint32_t kScopeSubgroup = 3;
 inline constexpr uint32_t kSemAcqRelWorkgroup = 0x8 | 0x100;  // AcquireRelease | WorkgroupMemory
 
 // ---------------------------------------------------------------------------
 // Typed SSA value DSL
 // ---------------------------------------------------------------------------
-enum class Ty : uint8_t { Void, Bool, U32, F32, V2F, V3U, V4U, V4F, Count };
+enum class Ty : uint8_t { Void, Bool, U32, F16, F32, V2F, V3U, V4U, V4F, Count };
 
 inline constexpr Ty base_of(Ty t) {
     return t == Ty::V3U || t == Ty::V4U ? Ty::U32 : t == Ty::V2F || t == Ty::V4F ? Ty::F32 : t;
@@ -219,6 +246,7 @@ public:
             case Ty::Void: slot = new_id(); inst(globals_, op::TypeVoid, {slot}); break;
             case Ty::Bool: slot = new_id(); inst(globals_, op::TypeBool, {slot}); break;
             case Ty::U32: slot = new_id(); inst(globals_, op::TypeInt, {slot, 32, 0}); break;
+            case Ty::F16: slot = new_id(); needs_f16_ = true; inst(globals_, op::TypeFloat, {slot, 16}); break;
             case Ty::F32: slot = new_id(); inst(globals_, op::TypeFloat, {slot, 32}); break;
             default: {
                 const uint32_t comp = type_id(base_of(t));
@@ -438,6 +466,69 @@ public:
         return v;
     }
 
+    Val builtin_u32(uint32_t which) {
+        for (const auto& [w, v] : builtins_)
+            if (w == which) return v;
+        if (which == builtin::SubgroupId || which == builtin::SubgroupLocalInvocationId) needs_subgroups_ = true;
+        const uint32_t var_id = new_id();
+        inst(globals_, op::Variable, {ptr_type(sc::Input, type_id(Ty::U32)), var_id, sc::Input});
+        inst(annot_, op::Decorate, {var_id, dec::BuiltIn, which});
+        interface_.push_back(var_id);
+        const Val v = load({var_id, Ty::U32});
+        builtins_.emplace_back(which, v);
+        return v;
+    }
+
+    // ---- Cooperative Matrix KHR helpers (SPV_KHR_cooperative_matrix) ----------
+    Val f32_to_f16(Val v) {
+        if (v.t != Ty::F32) throw std::logic_error(std::string(name_) + ": f32_to_f16 requires F32");
+        return op(op::FConvert, Ty::F16, {v});
+    }
+    uint32_t coopmat_type(Ty comp_ty, uint32_t rows, uint32_t cols, uint32_t use) {
+        needs_coopmat_ = true;
+        const uint32_t cid = type_id(comp_ty);
+        const uint32_t sc_id = cu(kScopeSubgroup).id;
+        const uint32_t r_id = cu(rows).id;
+        const uint32_t c_id = cu(cols).id;
+        const uint32_t u_id = cu(use).id;
+        const uint32_t rid = new_id();
+        inst(globals_, op::TypeCooperativeMatrixKHR, {rid, cid, sc_id, r_id, c_id, u_id});
+        return rid;
+    }
+    uint32_t coopmat_null(uint32_t cty) {
+        const uint32_t rid = new_id();
+        inst(globals_, op::ConstantNull, {cty, rid});
+        return rid;
+    }
+    uint32_t coopmat_var(uint32_t cty) {
+        const uint32_t vid = new_id();
+        inst(fvars_, op::Variable, {ptr_type(sc::Function, cty), vid, sc::Function});
+        return vid;
+    }
+    uint32_t load_raw(uint32_t ty_id, uint32_t ptr_id) {
+        const uint32_t rid = new_id();
+        emit({ty_id, rid, ptr_id}, op::Load);
+        return rid;
+    }
+    void store_raw(uint32_t ptr_id, uint32_t val_id) { emit({ptr_id, val_id}, op::Store); }
+    uint32_t coopmat_load(uint32_t cty, Ptr p, uint32_t layout, uint32_t stride) {
+        const uint32_t rid = new_id();
+        const uint32_t l_id = cu(layout).id;
+        const uint32_t s_id = cu(stride).id;
+        emit({cty, rid, p.id, l_id, s_id}, op::CooperativeMatrixLoadKHR);
+        return rid;
+    }
+    void coopmat_store(Ptr p, uint32_t obj_id, uint32_t layout, uint32_t stride) {
+        const uint32_t l_id = cu(layout).id;
+        const uint32_t s_id = cu(stride).id;
+        emit({p.id, obj_id, l_id, s_id}, op::CooperativeMatrixStoreKHR);
+    }
+    uint32_t coopmat_muladd(uint32_t cty, uint32_t a_id, uint32_t b_id, uint32_t c_id) {
+        const uint32_t rid = new_id();
+        emit({cty, rid, a_id, b_id, c_id}, op::CooperativeMatrixMulAddKHR);
+        return rid;
+    }
+
     // ---- helpers --------------------------------------------------------------
     Val select(Val cond, Val a, Val b) { return op(op::Select, a.t, {cond, a, b}); }
     Val select(Val cond, Val a, double b) {
@@ -514,10 +605,19 @@ public:
         }
         std::vector<uint32_t> w;
         w.reserve(64 + debug_.size() + annot_.size() + globals_.size() + fvars_.size() + body_.size());
-        w.insert(w.end(), {kMagic, kVersion1_0, 0u, bound_, 0u});
-        inst(w, op::Capability, {1});  // Shader
+        const bool v13 = needs_subgroups_ || needs_coopmat_;
+        w.insert(w.end(), {kMagic, v13 ? kVersion1_3 : kVersion1_0, 0u, bound_, 0u});
+        inst(w, op::Capability, {cap::Shader});
+        if (needs_f16_) inst(w, op::Capability, {cap::Float16});
+        if (needs_subgroups_) inst(w, op::Capability, {cap::GroupNonUniform});
+        if (needs_coopmat_) {
+            inst(w, op::Capability, {cap::VulkanMemoryModel});
+            inst(w, op::Capability, {cap::CooperativeMatrixKHR});
+            inst_str(w, op::Extension, {}, "SPV_KHR_vulkan_memory_model");
+            inst_str(w, op::Extension, {}, "SPV_KHR_cooperative_matrix");
+        }
         inst_str(w, op::ExtInstImport, {glsl_}, "GLSL.std.450");
-        inst(w, op::MemoryModel, {0, 1});  // Logical GLSL450
+        inst(w, op::MemoryModel, {0, needs_coopmat_ ? 3u : 1u});  // Logical (Vulkan or GLSL450)
         {
             std::vector<uint32_t> ep{kExecModelGLCompute, main_};
             append_str(ep, "main");
@@ -600,6 +700,9 @@ private:
     uint32_t num_bindings_ = 0, push_bytes_ = 0;
     bool terminated_ = false;
     bool exact_ = false;
+    bool needs_f16_ = false;
+    bool needs_subgroups_ = false;
+    bool needs_coopmat_ = false;
 };
 
 // ---- out-of-class DSL definitions -------------------------------------------------
@@ -1500,9 +1603,156 @@ inline std::vector<uint32_t> k_gemv_q6_k_gguf(uint32_t* nb = nullptr, uint32_t* 
 //   - sh_B[64][5] vec4 (5 KiB): 2 lanes/token load 8 floats each from x
 // Total Workgroup shared memory = 10 KiB (strictly <= 16 KiB Vulkan 1.0 guaranteed minimum).
 // ---------------------------------------------------------------------------
+// V4: Cooperative Matrix (VK_KHR_cooperative_matrix: Intel Arc/Xe2 XMX, AMD RDNA3/4 WMMA, NVIDIA Tensor Cores)
+// 2D 64x64x16 prefill GEMM reusing the exact same LoadA staging lambdas as k_gemm_2d_64x64x16.
+// Stages dequantized weights & activations as FP16 in Workgroup memory (stride 24 F16 = 48 B, 16B-aligned)
+// and accumulates into FP32 cooperative matrix tiles via OpCooperativeMatrixMulAddKHR.
+template <class LoadA>
+inline std::vector<uint32_t> k_gemm_coopmat_64x64x16(const char* name, uint32_t block_elems, LoadA&& load_a,
+                                                     uint32_t* nb_out, uint32_t* pb, bool f32_weights,
+                                                     const CoopMatConfig& cm) {
+    Module m(name);
+    const Buffer W = m.buffer(0, f32_weights ? Ty::V4F : Ty::U32, "Wq", true);
+    const Buffer x = m.buffer(1, Ty::V4F, "x", true);
+    const Buffer y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"T", Ty::U32}, {"accumulate", Ty::U32}});
+
+    constexpr uint32_t BM = kPrefillRowsPerGroup;  // 64 rows
+    constexpr uint32_t BN = kPrefillTileT;         // 64 tokens
+    constexpr uint32_t BK = kPrefillTileK;         // 16 elements
+    constexpr uint32_t STR_H = BK + 8;             // 24 F16s = 48 bytes (16B aligned, avoids bank conflicts)
+    constexpr auto log2u = [](uint32_t v) { uint32_t r = 0; while (v > 1) v >>= 1, ++r; return r; };
+
+    const uint32_t cM = cm.cM, cN = cm.cN, cK = cm.cK, sg_sz = cm.sg_size;
+    const uint32_t nsg = kLocalSize / sg_sz;       // 4 (sg=32), 8 (sg=16), or 16 (sg=8)
+    const uint32_t k_steps = BK / cK;              // 1 (cK=16) or 2 (cK=8)
+    const uint32_t sg_cols = (nsg == 16) ? 4u : 2u;
+    const uint32_t sg_rows = nsg / sg_cols;
+    const uint32_t TM = (BM / cM) / sg_rows;
+    const uint32_t TN = (BN / cN) / sg_cols;
+    const uint32_t tile_elems = cM * cN;
+
+    const Shared sh_A = m.shared(Ty::F16, BM * STR_H, "sh_A_h");        // 3 KiB
+    const Shared sh_B = m.shared(Ty::F16, BN * STR_H, "sh_B_h");        // 3 KiB
+    const Shared sh_C = m.shared(Ty::F32, nsg * tile_elems, "sh_C_f");  // 4-8 KiB
+
+    const uint32_t tyA = m.coopmat_type(Ty::F16, cM, cK, 0u);  // MatrixA
+    const uint32_t tyB = m.coopmat_type(Ty::F16, cK, cN, 1u);  // MatrixB
+    const uint32_t tyC = m.coopmat_type(Ty::F32, cM, cN, 2u);  // MatrixAccumulator
+    const uint32_t zeroC = m.coopmat_null(tyC);
+
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val sg_id = m.builtin_u32(builtin::SubgroupId);
+    const Val sg_lane = m.builtin_u32(builtin::SubgroupLocalInvocationId);
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row0 = linear_workgroup(m, wg, nwg) * BM;
+    const Val tok0 = wg[2] * BN;
+    const Val M = pc[0], K = pc[1], T = pc[2], acc_flag = pc[3];
+    const Val K4 = K >> 2u;
+    const Val K16 = K >> 4u;
+    const Val nb = K >> log2u(block_elems);
+    const Val last_row = M - 1u;
+    const Val last_tok = T - 1u;
+
+    const Val ld_idx = lid >> 1u;   // 0..63
+    const Val p_ld = lid & 1u;      // 0..1
+    const Val row_ld_c = m.ext(glsl::UMin, Ty::U32, {row0 + ld_idx, last_row});
+    const Val tok_ld_c = m.ext(glsl::UMin, Ty::U32, {tok0 + ld_idx, last_tok});
+    const Val w_row_base = f32_weights ? (row_ld_c * K4) : (row_ld_c * nb);
+    const Val x_row_base = (tok_ld_c * K4) + (p_ld << 1u);
+    const Val sh_h_dst = (ld_idx * STR_H) + (p_ld << 3u);
+
+    const Val sg_r = sg_id >> log2u(sg_cols);
+    const Val sg_c = sg_id & (sg_cols - 1u);
+    const Val sg_m0 = sg_r * (TM * cM);
+    const Val sg_n0 = sg_c * (TN * cN);
+
+    std::vector<uint32_t> acc_vars(TM * TN);
+    for (uint32_t i = 0; i < TM * TN; ++i) {
+        acc_vars[i] = m.coopmat_var(tyC);
+        m.store_raw(acc_vars[i], zeroC);
+    }
+
+    auto store_v4_as_f16 = [&](const Shared& sh, Val base, Val v) {
+        for (uint32_t c = 0; c < 4; ++c) m.store(sh[base + c], m.f32_to_f16(v[c]));
+    };
+
+    m.for_range(m.cu(0), K16, 1u, [&](Val k16) {
+        Val a0{}, a1{};
+        load_a(m, W, w_row_base, k16, p_ld, a0, a1);
+        store_v4_as_f16(sh_A, sh_h_dst, a0);
+        store_v4_as_f16(sh_A, sh_h_dst + 4u, a1);
+
+        const Val xk = x_row_base + (k16 << 2u);
+        store_v4_as_f16(sh_B, sh_h_dst, m.load(x[xk]));
+        store_v4_as_f16(sh_B, sh_h_dst + 4u, m.load(x[xk + 1u]));
+
+        m.barrier();
+
+        for (uint32_t ks = 0; ks < k_steps; ++ks) {
+            const uint32_t k_off = ks * cK;
+            std::vector<uint32_t> matA(TM), matB(TN);
+            for (uint32_t r = 0; r < TM; ++r) {
+                const Val a_idx = ((sg_m0 + (r * cM)) * STR_H) + k_off;
+                matA[r] = m.coopmat_load(tyA, sh_A[a_idx], /*RowMajor=*/0u, STR_H);
+            }
+            for (uint32_t c = 0; c < TN; ++c) {
+                const Val b_idx = ((sg_n0 + (c * cN)) * STR_H) + k_off;
+                matB[c] = m.coopmat_load(tyB, sh_B[b_idx], /*ColumnMajor=*/1u, STR_H);
+            }
+            for (uint32_t r = 0; r < TM; ++r) {
+                for (uint32_t c = 0; c < TN; ++c) {
+                    const uint32_t idx = r * TN + c;
+                    const uint32_t cur = m.load_raw(tyC, acc_vars[idx]);
+                    const uint32_t nxt = m.coopmat_muladd(tyC, matA[r], matB[c], cur);
+                    m.store_raw(acc_vars[idx], nxt);
+                }
+            }
+        }
+
+        m.barrier();
+    });
+
+    // Epilogue: store each subgroup's cM x cN FP32 tile to sh_C (ColumnMajor -> row-contiguous) and write y[tok, row].
+    const Val do_acc = m.ne(acc_flag, 0);
+    const Val sh_c_base = sg_id * tile_elems;
+    const uint32_t log_cm = log2u(cM);
+    Var out_v = m.var(Ty::F32);
+    for (uint32_t r = 0; r < TM; ++r) {
+        for (uint32_t c = 0; c < TN; ++c) {
+            const uint32_t mat_c = m.load_raw(tyC, acc_vars[r * TN + c]);
+            m.coopmat_store(sh_C[sh_c_base], mat_c, /*ColumnMajor=*/1u, cM);
+            m.barrier();
+            const Val r_tile0 = row0 + (sg_m0 + (r * cM));
+            const Val t_tile0 = tok0 + (sg_n0 + (c * cN));
+            m.for_range(sg_lane, m.cu(tile_elems), sg_sz, [&](Val idx) {
+                const Val ri = idx & (cM - 1u);
+                const Val ti = idx >> log_cm;
+                const Val row = r_tile0 + ri;
+                const Val tok = t_tile0 + ti;
+                m.if_((row < M) & (tok < T), [&] {
+                    const Val yidx = (tok * M) + row;
+                    out_v.set(m.load(sh_C[sh_c_base + idx]));
+                    m.if_(do_acc, [&] { out_v.set(out_v.get() + m.load(y[yidx])); });
+                    m.store(y[yidx], out_v.get());
+                });
+            });
+            m.barrier();
+        }
+    }
+
+    if (nb_out) *nb_out = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
 template <class LoadA>
 inline std::vector<uint32_t> k_gemm_2d_64x64x16(const char* name, uint32_t block_elems, LoadA&& load_a,
                                                 uint32_t* nb_out, uint32_t* pb, bool f32_weights = false) {
+    if (tls_coopmat_cfg().enabled) {
+        return k_gemm_coopmat_64x64x16(name, block_elems, std::forward<LoadA>(load_a), nb_out, pb, f32_weights,
+                                       tls_coopmat_cfg());
+    }
     Module m(name);
     const Buffer W = m.buffer(0, f32_weights ? Ty::V4F : Ty::U32, "Wq", true);
     const Buffer x = m.buffer(1, Ty::V4F, "x", true);
@@ -2656,6 +2906,38 @@ inline const std::vector<Shader>& shaders() {
     return table;
 }
 
+// Build the 7 Cooperative Matrix prefill GEMM shaders (F32, Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, Q6_K)
+// for a given (cM, cN, cK, sg_size) tile shape (e.g., 16x16x16@sg32/16 or 8x8x8@sg8).
+inline std::vector<Shader> build_coopmat_gemms(uint32_t cM, uint32_t cN, uint32_t cK, uint32_t sg_size) {
+    struct ScopeReset {
+        CoopMatConfig prev;
+        explicit ScopeReset(CoopMatConfig next) : prev(tls_coopmat_cfg()) { tls_coopmat_cfg() = next; }
+        ~ScopeReset() { tls_coopmat_cfg() = prev; }
+    } guard(CoopMatConfig{true, cM, cN, cK, sg_size});
+    static constexpr Kernel kGemms[7] = {
+        Kernel::gemm_f32,        Kernel::gemm_q4_0_gguf, Kernel::gemm_q4_1_gguf, Kernel::gemm_q8_0_gguf,
+        Kernel::gemm_q4_k_gguf,  Kernel::gemm_q5_k_gguf, Kernel::gemm_q6_k_gguf,
+    };
+    std::vector<Shader> out(7);
+    for (size_t i = 0; i < 7; ++i) {
+        Shader& s = out[i];
+        s.name = kernel_name(kGemms[i]);
+        uint32_t* nb = &s.num_bindings;
+        uint32_t* pb = &s.push_constant_bytes;
+        switch (kGemms[i]) {
+            case Kernel::gemm_f32: s.code = k_gemm_f32(nb, pb); break;
+            case Kernel::gemm_q4_0_gguf: s.code = k_gemm_q4_gguf(Q4Fmt::GgufQ4_0, nb, pb); break;
+            case Kernel::gemm_q4_1_gguf: s.code = k_gemm_q4_gguf(Q4Fmt::GgufQ4_1, nb, pb); break;
+            case Kernel::gemm_q8_0_gguf: s.code = k_gemm_q8_0_gguf(nb, pb); break;
+            case Kernel::gemm_q4_k_gguf: s.code = k_gemm_q4_k_gguf(nb, pb); break;
+            case Kernel::gemm_q5_k_gguf: s.code = k_gemm_q5_k_gguf(nb, pb); break;
+            case Kernel::gemm_q6_k_gguf: s.code = k_gemm_q6_k_gguf(nb, pb); break;
+            default: break;
+        }
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Structural validator (the subset of spirv-val that matters for these modules). Used by the tests;
 // never on the startup path. Returns an empty string when the module is well formed.
@@ -2663,7 +2945,7 @@ inline const std::vector<Shader>& shaders() {
 inline std::string validate(const std::vector<uint32_t>& w, uint32_t want_local_x = kLocalSize) {
     if (w.size() < 5) return "module shorter than header";
     if (w[0] != kMagic) return "bad magic";
-    if (w[1] != kVersion1_0) return "version != SPIR-V 1.0";
+    if (w[1] != kVersion1_0 && w[1] != kVersion1_3) return "version != SPIR-V 1.0/1.3";
     if (w[4] != 0) return "schema != 0";
     const uint32_t bound = w[3];
     std::vector<uint8_t> defined(bound, 0);
@@ -2677,14 +2959,15 @@ inline std::string validate(const std::vector<uint32_t>& w, uint32_t want_local_
     auto section_of = [](uint32_t opc) -> int {
         switch (opc) {
             case op::Capability: return 0;
-            case op::ExtInstImport: return 1;
-            case op::MemoryModel: return 2;
-            case op::EntryPoint: return 3;
-            case op::ExecutionMode: return 4;
-            case op::Name: case op::MemberName: return 5;
-            case op::Decorate: case op::MemberDecorate: return 6;
-            case op::Function: return 8;
-            default: return 7;
+            case op::Extension: return 1;
+            case op::ExtInstImport: return 2;
+            case op::MemoryModel: return 3;
+            case op::EntryPoint: return 4;
+            case op::ExecutionMode: return 5;
+            case op::Name: case op::MemberName: return 6;
+            case op::Decorate: case op::MemberDecorate: return 7;
+            case op::Function: return 9;
+            default: return 8;
         }
     };
     int section = 0;
@@ -2728,13 +3011,13 @@ inline std::string validate(const std::vector<uint32_t>& w, uint32_t want_local_
         switch (opc) {
             case op::ExtInstImport: case op::TypeVoid: case op::TypeBool: case op::TypeInt: case op::TypeFloat:
             case op::TypeVector: case op::TypeArray: case op::TypeRuntimeArray: case op::TypeStruct:
-            case op::TypePointer: case op::TypeFunction:
+            case op::TypePointer: case op::TypeFunction: case op::TypeCooperativeMatrixKHR:
                 rid = o[0];
                 break;
-            case op::Name: case op::MemberName: case op::MemoryModel: case op::EntryPoint: case op::ExecutionMode:
+            case op::Name: case op::MemberName: case op::Extension: case op::MemoryModel: case op::EntryPoint: case op::ExecutionMode:
             case op::Capability: case op::Decorate: case op::MemberDecorate: case op::Store: case op::ControlBarrier:
             case op::LoopMerge: case op::SelectionMerge: case op::Label: case op::Branch: case op::BranchConditional:
-            case op::Return: case op::FunctionEnd: case op::Function:
+            case op::Return: case op::FunctionEnd: case op::Function: case op::CooperativeMatrixStoreKHR:
                 break;
             default:
                 if (n < 2) return "result-typed instruction too short";

@@ -95,6 +95,22 @@ void host_tests() {
                       cold.size(), words, g_spirv_cold_ms, g_spirv_warm_ms);
         report(g_spirv_cold_ms < 2.0 && g_spirv_warm_ms < 2.0, nm);
     }
+    // V4 Cooperative Matrix structural validation for 16x16x16@sg32 (NVIDIA/AMD/Intel32), 16x16x16@sg16 (Intel Arc XMX), and 8x8x8@sg8 (llvmpipe)
+    for (auto [cm, sg] : {std::pair<uint32_t, uint32_t>{16, 32}, {16, 16}, {8, 8}}) {
+        auto shs = spirv::build_coopmat_gemms(cm, cm, cm, sg);
+        bool ok = shs.size() == 7;
+        std::string ferr;
+        for (const auto& s : shs) {
+            std::string e = spirv::validate(s.code);
+            if (!e.empty()) {
+                ok = false;
+                if (ferr.empty()) ferr = std::string(s.name) + ": " + e;
+            }
+        }
+        report(ok, "V4 CoopMat " + std::to_string(cm) + "x" + std::to_string(cm) + "x" + std::to_string(cm) +
+                       "@sg" + std::to_string(sg) + " SPIR-V structural validation" +
+                       (ferr.empty() ? "" : (" (" + ferr + ")")));
+    }
     // SPIR-V table sanity + structural validation of every module
     const auto& shaders = spirv::shaders();
     bool ok = static_cast<uint32_t>(Kernel::count) == 28 && shaders.size() == 28;
@@ -510,11 +526,13 @@ void gguf_kquant_parity(VkContext& ctx, const VkKernels& k, Rng& rng) {
         report(std::memcmp(y1.data(), y3.data(), M * 4) == 0, "gemv_q6_k_gguf T=1 == token 0 of T=3 (bit-exact)");
         report(std::memcmp(ytmin.data(), ybig.data(), size_t(t_min) * M * 4) == 0,
                "gemm_q6_k_gguf T=kPrefillMinT == tokens 0..kPrefillMinT-1 of T=67 (bit-exact)");
+        const double gemm_tol = k.using_coopmat() ? 1.5e-2 : 1e-4;
         std::vector<float> ybig_tok0(ybig.begin(), ybig.begin() + M);
-        parity("gemm_q6_k_gguf T=67 tok 0 vs T=1 GEMV", ybig_tok0, y1, 1e-4);
+        parity("gemm_q6_k_gguf T=67 tok 0 vs T=1 GEMV", ybig_tok0, y1, gemm_tol);
     }
     // 2D 64x64x16 tiled prefill GEMM parity across ALL 7 formats (non-multiple M=137, T=67, acc=false/true)
     {
+        const double gemm_tol = k.using_coopmat() ? 1.5e-2 : 1e-4;
         const uint32_t M = 137, K = 512, T = 67;  // > 2*BM, > BN, exercises full + partial row & token tiles
         auto x = rand_vec(rng, size_t(T) * K, -1.0f, 1.0f);
         auto y0 = rand_vec(rng, size_t(T) * M, -1.0f, 1.0f);
@@ -534,7 +552,7 @@ void gguf_kquant_parity(VkContext& ctx, const VkKernels& k, Rng& rng) {
                 by.upload(y0);
                 run_one(ctx, [&](VkBatch& b) { k.gemv_f32(b, bWf, bxf, by, M, Kf, acc, T); });
                 parity("gemm_f32 2D M=137 K=" + std::to_string(Kf) + " T=67" + (acc ? " +=" : ""),
-                       by.download_vec<float>(y0.size()), want);
+                       by.download_vec<float>(y0.size()), want, gemm_tol);
             }
         }
         // All 6 native GGUF formats on 2D tiled GEMM
@@ -556,7 +574,7 @@ void gguf_kquant_parity(VkContext& ctx, const VkKernels& k, Rng& rng) {
                 by.upload(y0);
                 run_one(ctx, [&](VkBatch& b) { k.gemv_gguf(b, fmt, bW, bx, by, M, K, acc, T); });
                 parity(std::string("gemm_") + gguf_fmt_name(fmt) + "_gguf 2D M=137 K=512 T=67" + (acc ? " +=" : ""),
-                       by.download_vec<float>(y0.size()), want, 1e-4);
+                       by.download_vec<float>(y0.size()), want, gemm_tol);
             }
         }
         // Boundary shapes: M=1 (heavy row clamping), exact tile M=64 T=64, and M=0 safe no-op
@@ -582,7 +600,7 @@ void gguf_kquant_parity(VkContext& ctx, const VkKernels& k, Rng& rng) {
                 k.gemv_q4_k_gguf(b, bWb, bxb, byb, Mb, Kb, false, Tb);
             });
             parity("gemm_Q4_K_gguf 2D boundary M=" + std::to_string(Mb) + " K=256 T=" + std::to_string(Tb),
-                   byb.download_vec<float>(want.size()), want, 1e-4);
+                   byb.download_vec<float>(want.size()), want, gemm_tol);
         }
         // Odd total block count G (2-byte pad4 tail) on half-word-aligned formats + NaN overwrite (acc=false)
         for (auto [fmt, Ko] : {std::pair<GgufFmt, uint32_t>{GgufFmt::Q4_0, 32u}, {GgufFmt::Q8_0, 32u}, {GgufFmt::Q6_K, 256u}}) {
@@ -605,7 +623,7 @@ void gguf_kquant_parity(VkContext& ctx, const VkKernels& k, Rng& rng) {
                 ref::gemv(Wdq.data(), xo.data() + size_t(t) * Ko, want.data() + size_t(t) * Mo, Mo, Ko, false);
             run_one(ctx, [&](VkBatch& b) { k.gemv_gguf(b, fmt, bWo, bxo, byo, Mo, Ko, false, To); });
             parity(std::string("gemm_") + gguf_fmt_name(fmt) + "_gguf 2D odd-G M=1 K=" + std::to_string(Ko) + " NaN-safe",
-                   byo.download_vec<float>(want.size()), want, 1e-4);
+                   byo.download_vec<float>(want.size()), want, gemm_tol);
         }
         // gemv_f32 fallback when T >= kPrefillMinT but K % 16 != 0
         {
@@ -1152,6 +1170,119 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
         }
         concurrency_test(ctx, k);
 
+        // V4: Cooperative Matrix (VK_KHR_cooperative_matrix) parity & A/B prefill GEMM benchmark
+        if (ctx.has_coopmat()) {
+            VkKernels k_cm(ctx, /*force_no_coopmat=*/false, /*allow_sw_coopmat=*/true);
+            VkKernels k_ref(ctx, /*force_no_coopmat=*/true, /*allow_sw_coopmat=*/false);
+            report(k_cm.using_coopmat(), "V4 Cooperative Matrix pipelines active (" +
+                                             std::to_string(di.coopmat_m) + "x" + std::to_string(di.coopmat_n) + "x" +
+                                             std::to_string(di.coopmat_k) + " @ sg=" + std::to_string(di.subgroup_size) + ")");
+            if (k_cm.using_coopmat()) {
+                Rng crng(40404);
+                // Non-multiple dimensions (M=131, T=37, K=256) + accumulate=true test bounds & exact FP16-input parity
+                const uint32_t M = 131, K = 256, Tc = 37;
+                auto x = rand_vec(crng, size_t(Tc) * K, -0.5f, 0.5f);
+                auto x_h = x;
+                for (float& v : x_h) v = fp16_to_f32(f32_to_fp16(v));
+                auto init_y = rand_vec(crng, size_t(Tc) * M, -0.25f, 0.25f);
+                VkBuf bx(ctx, x.size() * 4), by_ref(ctx, init_y.size() * 4), by_cm(ctx, init_y.size() * 4);
+                bx.upload(x);
+                auto check_cm_exact = [&](const std::string& name, const std::vector<float>& Wdq,
+                                          const std::vector<float>& yc, const std::vector<float>& yr) {
+                    std::vector<float> W_h(Wdq.size());
+                    for (size_t i = 0; i < Wdq.size(); ++i) W_h[i] = fp16_to_f32(f32_to_fp16(Wdq[i]));
+                    std::vector<float> want_f16 = init_y;
+                    for (uint32_t t = 0; t < Tc; ++t)
+                        ref::gemv(W_h.data(), x_h.data() + size_t(t) * K, want_f16.data() + size_t(t) * M, M, K, true);
+                    parity(name + " vs FP16-in golden", yc, want_f16, 1e-4);
+                    parity(name + " vs FP32 tiled", yc, yr, 5e-3);
+                };
+                // FP32 prefill GEMM parity
+                {
+                    auto wf = rand_vec(crng, size_t(M) * K, -0.5f, 0.5f);
+                    VkBuf bW(ctx, wf.size() * 4);
+                    bW.upload(wf);
+                    by_ref.upload(init_y);
+                    by_cm.upload(init_y);
+                    run_one(ctx, [&](VkBatch& b) {
+                        k_ref.gemv_f32(b, bW, bx, by_ref, M, K, true, Tc);
+                        k_cm.gemv_f32(b, bW, bx, by_cm, M, K, true, Tc);
+                    });
+                    const auto yr = by_ref.download_vec<float>(init_y.size());
+                    const auto yc = by_cm.download_vec<float>(init_y.size());
+                    check_cm_exact("V4 CoopMat gemm_f32 (131x256x37 acc=1)", wf, yc, yr);
+                }
+                // Quantized GGUF prefill GEMM parity (Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, Q6_K)
+                for (GgufFmt fmt : {GgufFmt::Q4_0, GgufFmt::Q4_1, GgufFmt::Q8_0, GgufFmt::Q4_K, GgufFmt::Q5_K, GgufFmt::Q6_K}) {
+                    const uint32_t gtype = ggml_type_of(fmt);
+                    auto W = rand_vec(crng, size_t(M) * K, -0.5f, 0.5f);
+                    const size_t rb = ink::gguf::row_bytes(gtype, K);
+                    std::vector<uint8_t> raw(pad4(size_t(M) * rb), 0);
+                    std::vector<float> Wdq(size_t(M) * K);
+                    for (uint32_t r = 0; r < M; ++r) {
+                        ink::gguf::quantize_row(gtype, W.data() + size_t(r) * K, raw.data() + r * rb, K);
+                        ink::gguf::dequant_row(gtype, raw.data() + r * rb, Wdq.data() + size_t(r) * K, K);
+                    }
+                    VkBuf bW = make_gguf_weight_buffer(ctx, raw.data(), size_t(M) * rb);
+                    by_ref.upload(init_y);
+                    by_cm.upload(init_y);
+                    run_one(ctx, [&](VkBatch& b) {
+                        k_ref.gemv_gguf(b, fmt, bW, bx, by_ref, M, K, true, Tc);
+                        k_cm.gemv_gguf(b, fmt, bW, bx, by_cm, M, K, true, Tc);
+                    });
+                    const auto yr = by_ref.download_vec<float>(init_y.size());
+                    const auto yc = by_cm.download_vec<float>(init_y.size());
+                    check_cm_exact(std::string("V4 CoopMat gemm_") + gguf_fmt_name(fmt) + " (131x256x37 acc=1)", Wdq, yc, yr);
+                }
+
+                // Hardware A/B prefill GEMM benchmark (T=256, M=4096, K=4096) on GPU: FP32 tiled vs CoopMat XMX/WMMA/TC
+                if (opt.bench && di.is_gpu()) {
+                    const uint32_t BM = 4096, BK = 4096, BT = 256;
+                    VkBuf bxb(ctx, size_t(BT) * BK * 4), byb(ctx, size_t(BT) * BM * 4);
+                    bxb.upload(rand_vec(crng, size_t(BT) * BK, -0.5f, 0.5f));
+                    auto bench_gemm = [&](const VkKernels& kk, bool is_f32, GgufFmt fmt, const VkBuf& bW) {
+                        const int reps = 5;
+                        VkBatch b(ctx, reps + 2);
+                        b.begin();
+                        for (int r = 0; r < reps; ++r) {
+                            if (is_f32) kk.gemv_f32(b, bW, bxb, byb, BM, BK, false, BT);
+                            else kk.gemv_gguf(b, fmt, bW, bxb, byb, BM, BK, false, BT);
+                            b.barrier();
+                        }
+                        b.end();
+                        b.submit_wait();
+                        std::vector<double> ts;
+                        for (int it = 0; it < 5; ++it) {
+                            double w = b.submit_wait();
+                            ts.push_back(b.last_gpu_ms() > 0 ? b.last_gpu_ms() : w);
+                        }
+                        std::sort(ts.begin(), ts.end());
+                        return ts[ts.size() / 2] / reps;
+                    };
+                    const double flops = 2.0 * double(BM) * double(BK) * double(BT);
+                    std::printf("  [V4 CoopMat Prefill GEMM A/B %ux%ux%u (Tiled -> CoopMat)]:", BM, BK, BT);
+                    {
+                        const size_t wb = size_t(BM) * BK * 4;
+                        VkBuf bW(ctx, wb);
+                        bW.upload(std::vector<float>(size_t(BM) * BK, 0.01f));
+                        const double ms0 = bench_gemm(k_ref, true, GgufFmt::Q4_0, bW);
+                        const double ms1 = bench_gemm(k_cm, true, GgufFmt::Q4_0, bW);
+                        std::printf("  F32 %.2f->%.2f ms (%.2fx, %.1f TF)", ms0, ms1, ms0 / ms1, flops / (ms1 * 1e9));
+                    }
+                    for (GgufFmt fmt : {GgufFmt::Q4_0, GgufFmt::Q4_K, GgufFmt::Q6_K}) {
+                        const size_t wb = gguf_fmt_bytes(fmt, BM, BK);
+                        VkBuf bW(ctx, pad4(wb));
+                        bW.upload(std::vector<uint32_t>(pad4(wb) / 4, 0x38003800u));
+                        const double ms0 = bench_gemm(k_ref, false, fmt, bW);
+                        const double ms1 = bench_gemm(k_cm, false, fmt, bW);
+                        std::printf("  %s %.2f->%.2f ms (%.2fx, %.1f TF)", gguf_fmt_name(fmt), ms0, ms1, ms0 / ms1,
+                                    flops / (ms1 * 1e9));
+                    }
+                    std::printf("\n");
+                }
+            }
+        }
+
         if (opt.bench) {
             const bool gpu = di.is_gpu();
             // GEMV bandwidth: 128 MiB FP32 matrix on GPUs (well above any LLC), 16 MiB on CPU devices.
@@ -1364,6 +1495,10 @@ int main(int argc, char** argv) {
                     report(id_f32_r >= 0 && id_f32_c >= 0 && id_q4k_r >= 0 && id_q4k_c >= 0 && id_q6k_r >= 0 && id_q6k_c >= 0,
                            "PC-1 zero-requant RowSharded & ColSharded uploads (F32, Q4_K, Q6_K) across 2 HW GPUs");
 
+                    bool pool_has_coopmat = false;
+                    for (uint32_t pi : pool.plan().tp_entry_indices) {
+                        if (pool.probed_topology()[pi].info.coopmat_hw) pool_has_coopmat = true;
+                    }
                     auto check_mat = [&](const std::string& label, int mid, const std::vector<float>& ref_w, uint32_t T, bool use_bias) {
                         auto x = rand_vec(mrng, size_t(T) * K, -1.0f, 1.0f);
                         std::vector<float> got(size_t(T) * M, 0.0f), want(size_t(T) * M, 0.0f);
@@ -1373,7 +1508,8 @@ int main(int argc, char** argv) {
                                 for (uint32_t r = 0; r < M; ++r) want[size_t(t) * M + r] += bias[r];
                         }
                         pool.matmul(mid, x.data(), static_cast<int>(T), got.data(), use_bias ? &bias : nullptr);
-                        parity(label, got, want, 1e-4);
+                        const double tol = (T >= spirv::kPrefillMinT && pool_has_coopmat) ? 1.5e-2 : 1e-4;
+                        parity(label, got, want, tol);
                     };
                     for (uint32_t T : {1u, 20u}) {
                         const std::string ts = " T=" + std::to_string(T);

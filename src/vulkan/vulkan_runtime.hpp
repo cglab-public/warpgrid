@@ -126,6 +126,9 @@ struct DeviceInfo {
     bool unified_memory = false;          // iGPU/CPU: device-local memory is host-coherent system RAM
     uint32_t subgroup_size = 0;
     bool subgroup_arith_compute = false;
+    bool coopmat_f16_f32 = false;     // VK_KHR_cooperative_matrix (f16*f16+f32->f32, subgroup scope)
+    bool coopmat_hw = false;          // true on hardware GPUs (XMX / WMMA / Tensor Cores)
+    uint32_t coopmat_m = 0, coopmat_n = 0, coopmat_k = 0;
     uint32_t max_wg_invocations = 0;
     uint32_t max_wg_size[3] = {0, 0, 0};
     uint32_t max_wg_count[3] = {0, 0, 0};
@@ -166,7 +169,8 @@ public:
         app.applicationVersion = 1;
         app.pEngineName = "warpgrid";
         app.engineVersion = 1;
-        app.apiVersion = loader_ver >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
+        app.apiVersion = loader_ver >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3
+                       : (loader_ver >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1);
         api_ = app.apiVersion;
 
         std::vector<const char*> exts;
@@ -278,6 +282,56 @@ private:
             d.driver_name = drv.driverName;
             d.driver_info = drv.driverInfo;
         }
+#if defined(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)
+        if (has_ext(exts, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) && base.apiVersion >= VK_API_VERSION_1_2) {
+            VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm_feat{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+            VkPhysicalDeviceVulkanMemoryModelFeatures vmm_feat{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES};
+            VkPhysicalDeviceShaderFloat16Int8Features f16_feat{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+            VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            f2.pNext = &cm_feat;
+            cm_feat.pNext = &vmm_feat;
+            vmm_feat.pNext = &f16_feat;
+            vkGetPhysicalDeviceFeatures2(pd, &f2);
+            if (cm_feat.cooperativeMatrix == VK_TRUE && vmm_feat.vulkanMemoryModel == VK_TRUE &&
+                f16_feat.shaderFloat16 == VK_TRUE) {
+                auto fn_cm = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+                    vkGetInstanceProcAddr(inst_, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+                if (fn_cm) {
+                    uint32_t n_cm = 0;
+                    if (fn_cm(pd, &n_cm, nullptr) == VK_SUCCESS && n_cm > 0) {
+                        std::vector<VkCooperativeMatrixPropertiesKHR> props(
+                            n_cm, VkCooperativeMatrixPropertiesKHR{
+                                      VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+                        if (fn_cm(pd, &n_cm, props.data()) == VK_SUCCESS) {
+                            // Prefer 16x16x16 (Intel Arc/Xe2 XMX, AMD RDNA3/4 WMMA, NVIDIA Tensor Cores),
+                            // then 8x8x8 (llvmpipe / fallback) for f16*f16 + f32 -> f32 subgroup scope.
+                            for (const auto& pr : props) {
+                                if (pr.scope != VK_SCOPE_SUBGROUP_KHR ||
+                                    pr.AType != VK_COMPONENT_TYPE_FLOAT16_KHR ||
+                                    pr.BType != VK_COMPONENT_TYPE_FLOAT16_KHR ||
+                                    pr.CType != VK_COMPONENT_TYPE_FLOAT32_KHR ||
+                                    pr.ResultType != VK_COMPONENT_TYPE_FLOAT32_KHR)
+                                    continue;
+                                const bool is_16 = (pr.MSize == 16 && pr.NSize == 16 && pr.KSize == 16);
+                                const bool is_8 = (pr.MSize == 8 && pr.NSize == 8 && pr.KSize == 8);
+                                if (is_16 || (is_8 && !d.coopmat_f16_f32)) {
+                                    d.coopmat_f16_f32 = true;
+                                    d.coopmat_m = pr.MSize;
+                                    d.coopmat_n = pr.NSize;
+                                    d.coopmat_k = pr.KSize;
+                                    d.coopmat_hw = d.is_gpu();
+                                    if (is_16) break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif
 
         // Memory heaps / budget / unified-memory detection
         VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
@@ -340,9 +394,11 @@ inline void print_device(const DeviceInfo& d, FILE* f = stdout) {
                  d.device_local_bytes / gib,
                  d.device_local_budget ? (std::to_string(d.device_local_budget / gib).substr(0, 5) + " GiB").c_str() : "n/a",
                  d.unified_memory ? "yes" : "no", d.host_visible_device_local_bytes / gib);
-    std::fprintf(f, "      subgroup=%u (arith=%s) max-wg-invocations=%u max-wg-size=[%u,%u,%u] shared=%u KiB "
+    std::fprintf(f, "      subgroup=%u (arith=%s) coopmat=%s(%ux%ux%u f16->f32) max-wg-invocations=%u max-wg-size=[%u,%u,%u] shared=%u KiB "
                     "max-ssbo-range=%.2f GiB ts-period=%.2f ns\n",
-                 d.subgroup_size, d.subgroup_arith_compute ? "yes" : "no", d.max_wg_invocations, d.max_wg_size[0],
+                 d.subgroup_size, d.subgroup_arith_compute ? "yes" : "no",
+                 d.coopmat_f16_f32 ? "yes" : "no", d.coopmat_m, d.coopmat_n, d.coopmat_k,
+                 d.max_wg_invocations, d.max_wg_size[0],
                  d.max_wg_size[1], d.max_wg_size[2], d.max_shared_bytes / 1024,
                  d.max_storage_buffer_range / gib, d.timestamp_period_ns);
 }
@@ -420,6 +476,24 @@ public:
                 exts.push_back(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);  // required on MoltenVK
 #endif
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+#if defined(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm_feat{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+        VkPhysicalDeviceVulkanMemoryModelFeatures vmm_feat{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES};
+        VkPhysicalDeviceShaderFloat16Int8Features f16_feat{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+        if (info.coopmat_f16_f32) {
+            exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+            cm_feat.cooperativeMatrix = VK_TRUE;
+            vmm_feat.vulkanMemoryModel = VK_TRUE;
+            f16_feat.shaderFloat16 = VK_TRUE;
+            dci.pNext = &cm_feat;
+            cm_feat.pNext = &vmm_feat;
+            vmm_feat.pNext = &f16_feat;
+            coopmat_enabled_ = true;
+        }
+#endif
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
@@ -451,6 +525,8 @@ public:
     std::mutex& queue_mutex() const { return queue_mu_; }
     std::mutex& pool_mutex() const { return pool_mu_; }
     const DeviceInfo& info() const { return info_; }
+    bool has_coopmat() const { return coopmat_enabled_ && info_.coopmat_f16_f32; }
+    bool has_hw_coopmat() const { return has_coopmat() && info_.coopmat_hw; }
 
     // Thread-safe vkQueueSubmit (VkQueue requires external synchronisation).
     VkResult submit(const VkSubmitInfo& si, VkFence fence) const {
@@ -525,6 +601,7 @@ private:
     uint32_t qfam_ = 0;
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem_props_{};
+    bool coopmat_enabled_ = false;
     mutable std::mutex queue_mu_;  // guards queue_ (vkQueueSubmit)
     mutable std::mutex pool_mu_;   // guards cmd_pool_ and command buffers allocated from it
 };
