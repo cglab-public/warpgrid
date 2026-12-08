@@ -13,6 +13,8 @@
    - **`Qwen4-35B-A3B`** (e.g. `RadixArk/Qwen4-35B-A3B-NVFP4`, `cglab-org/Qwen4-35B-A3B-Q3-warpgrid`, or GGUF equivalent + optional `DFlash 2`)
    - **`Inkling-2-Mini`** (e.g. `thinkingmachines/Inkling-2-Mini`, `cglab-org/Inkling-2-Mini-Q3-warpgrid` + optional `incoai/Inkling-2-Mini-DFlash2`)
    - **`DeepSeek-V4.1-Flash-1017`** (e.g. `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` `UD-IQ1_S`/`UD-IQ2_XXS`, or abliterated `huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF` `UD-IQ1_S`)
+   - **`MiniMax-M3.1-Flash` / `MiniMax-M3`** (e.g. `orcarouter/MiniMax-M3.1-Flash-abliterated-GGUF` or `unsloth/MiniMax-M3.1-Flash-GGUF` + optional `dspark-MiniMax-M3.1-Flash`)
+   - **`MopMonk`** (when public open weights are available)
    - *(Devices with `< 16 GiB` physical RAM such as phones/SBCs must clearly tag submissions as `tier: "small-device"` if none of the flagship checkpoints fit even with NVMe/NAND streaming.)*
 
 2. **Mandatory Same-Machine Baseline (`WarpGrid` vs `llama.cpp` or `vLLM`):**
@@ -22,11 +24,11 @@
 
 3. **Zero Silent Degradation / Zero Superficial Short Prompts:**
    - Toy 20-token prompts and 32-token decodes hide thermal throttling, KV cache growth, paging stalls, and reasoning loops.
-   - Every submission MUST execute the **7 Heavy Stress Stages** below.
+   - Every submission MUST execute the **8 Heavy Stress Stages** below (S1–S7 mandatory; S8 standardized 3D game generation + math/functional quality benchmark strongly recommended for end-to-end quality × speed scoring).
 
 ---
 
-## 2. The 7 Mandatory Heavy Stress Stages
+## 2. The 8 Heavy Stress Stages
 
 | Stage | Name | Exact Workload | Metrics Recorded |
 |---|---|---|---|
@@ -37,6 +39,7 @@
 | **S5** | **Persistent NVMe Prefix Cache Across Full Restart** | Long static prefix (**`>= 2,048` to `32,768` tokens**) with `--ssd-cache`: Run 1 cold → **full process restart** → Run 2 warm | Cold TTFT (ms) vs warm TTFT (ms), speedup (`×`), `cached_tokens`, `.wgkv` bytes on disk, **byte-exact output parity** |
 | **S6** | **Heavy Quality, Reasoning & Numerical Parity Gate** | 1) Automated backend vs CPU FP32 logit check (`max_err`), 2) multi-step math/reasoning (`>= 256` tok past `</think>`), 3) C++/Python code refactor, 4) structured JSON tool-calling | `max_err` vs CPU FP32, exact pass/fail on reasoning, coding, and tool-call JSON validity (zero repetition loops or gibberish) |
 | **S7** | **Full Hardware, Driver & Platform Telemetry** | Run `python3 scripts/collect_hw_telemetry.py -o hardware_telemetry.json` (stdlib-only, Linux/Windows/macOS, privacy-safe — **zero core binary overhead**) capturing OS/kernel/THP/HugePages/Large Pages, motherboard vendor/model & BIOS version/date, CPU P/E/NUMA topology & ISA flags, RAM/DIMMs (Windows), GPU PCIe IDs & drivers, Vulkan (`VK_KHR_cooperative_matrix`, subgroups, `dma_buf`), ROCm/CUDA/Metal GPU summary, NPU drivers/DLLs (`ze_loader.dll`, `DirectML.dll`, `/dev/accel`), and NVMe models; supplement with measured DDR `GB/s`, ReBAR `BAR0`, and BIOS tuning profile (XMP/EXPO/Gigabyte High Bandwidth/MSI High-Efficiency/ASRock BFB) in `BENCHMARK-REPORT.md` | `hardware_telemetry.json` + raw command logs |
+| **S8** | **Standardized 3D Game Generation & Math/Functional Oracle (`WarpRunner 3D`)** | Run `python3 scripts/run_3d_game_bench.py --endpoint http://127.0.0.1:8888 --engine warpgrid --model <model> --out-dir ./bench_3d` using the compact skill [`docs/BENCHMARK_3D_GAME_SKILL.md`](BENCHMARK_3D_GAME_SKILL.md) so any model generates the same zero-CDN 3D game exposing `window.WG3D` | `decode tok/s`, TTFT, total time, ITL p50/p95/p99, 0–100 composite score (structural/non-functional 20 + 3D projection/AABB math oracles 30 + functional gameplay 30 + runtime quality 20), error count, and **Quality-Adjusted Throughput = `tok/s × (score / 100)`** |
 
 ---
 
