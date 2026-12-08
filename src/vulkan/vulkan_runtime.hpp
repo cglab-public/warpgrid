@@ -126,6 +126,11 @@ struct DeviceInfo {
     bool unified_memory = false;          // iGPU/CPU: device-local memory is host-coherent system RAM
     uint32_t subgroup_size = 0;
     bool subgroup_arith_compute = false;
+    bool subgroup_size_control = false;
+    bool compute_full_subgroups = false;
+    uint32_t min_subgroup_size = 0;
+    uint32_t max_subgroup_size = 0;
+    bool required_subgroup_size_compute = false;
     uint32_t max_wg_invocations = 0;
     uint32_t max_wg_size[3] = {0, 0, 0};
     uint32_t max_wg_count[3] = {0, 0, 0};
@@ -166,7 +171,8 @@ public:
         app.applicationVersion = 1;
         app.pEngineName = "warpgrid";
         app.engineVersion = 1;
-        app.apiVersion = loader_ver >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
+        app.apiVersion = loader_ver >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3
+                       : (loader_ver >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1);
         api_ = app.apiVersion;
 
         std::vector<const char*> exts;
@@ -262,14 +268,24 @@ private:
         vkEnumerateDeviceExtensionProperties(pd, nullptr, &n_ext, exts.data());
         d.memory_budget_ext = has_ext(exts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 
-        // Subgroup + driver properties (core 1.1 / 1.2)
+        // Subgroup + driver + subgroup-size-control properties (core 1.1 / 1.2 / 1.3)
         VkPhysicalDeviceSubgroupProperties sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+#ifdef VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME
+        const bool has_ssc_ext = base.apiVersion >= VK_API_VERSION_1_3 ||
+                                 has_ext(exts, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+        VkPhysicalDeviceSubgroupSizeControlProperties ssc_props{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+#endif
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-        p2.pNext = &sg;
+        void** tail = &p2.pNext;
+        *tail = &sg; tail = &sg.pNext;
         const bool driver_props = base.apiVersion >= VK_API_VERSION_1_2 ||
                                   has_ext(exts, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);
-        if (driver_props) sg.pNext = &drv;
+        if (driver_props) { *tail = &drv; tail = &drv.pNext; }
+#ifdef VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME
+        if (has_ssc_ext) { *tail = &ssc_props; tail = &ssc_props.pNext; }
+#endif
         vkGetPhysicalDeviceProperties2(pd, &p2);
         d.subgroup_size = sg.subgroupSize;
         d.subgroup_arith_compute = (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
@@ -278,6 +294,21 @@ private:
             d.driver_name = drv.driverName;
             d.driver_info = drv.driverInfo;
         }
+#ifdef VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME
+        if (has_ssc_ext) {
+            VkPhysicalDeviceSubgroupSizeControlFeatures ssc_feat{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
+            VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            f2.pNext = &ssc_feat;
+            vkGetPhysicalDeviceFeatures2(pd, &f2);
+            d.subgroup_size_control = ssc_feat.subgroupSizeControl == VK_TRUE;
+            d.compute_full_subgroups = ssc_feat.computeFullSubgroups == VK_TRUE;
+            d.min_subgroup_size = ssc_props.minSubgroupSize;
+            d.max_subgroup_size = ssc_props.maxSubgroupSize;
+            d.required_subgroup_size_compute =
+                (ssc_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+        }
+#endif
 
         // Memory heaps / budget / unified-memory detection
         VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
@@ -340,9 +371,11 @@ inline void print_device(const DeviceInfo& d, FILE* f = stdout) {
                  d.device_local_bytes / gib,
                  d.device_local_budget ? (std::to_string(d.device_local_budget / gib).substr(0, 5) + " GiB").c_str() : "n/a",
                  d.unified_memory ? "yes" : "no", d.host_visible_device_local_bytes / gib);
-    std::fprintf(f, "      subgroup=%u (arith=%s) max-wg-invocations=%u max-wg-size=[%u,%u,%u] shared=%u KiB "
+    std::fprintf(f, "      subgroup=%u (arith=%s, ctrl=%s[%u..%u]) max-wg-invocations=%u max-wg-size=[%u,%u,%u] shared=%u KiB "
                     "max-ssbo-range=%.2f GiB ts-period=%.2f ns\n",
-                 d.subgroup_size, d.subgroup_arith_compute ? "yes" : "no", d.max_wg_invocations, d.max_wg_size[0],
+                 d.subgroup_size, d.subgroup_arith_compute ? "yes" : "no",
+                 d.subgroup_size_control ? "yes" : "no", d.min_subgroup_size, d.max_subgroup_size,
+                 d.max_wg_invocations, d.max_wg_size[0],
                  d.max_wg_size[1], d.max_wg_size[2], d.max_shared_bytes / 1024,
                  d.max_storage_buffer_range / gib, d.timestamp_period_ns);
 }
@@ -420,6 +453,19 @@ public:
                 exts.push_back(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);  // required on MoltenVK
 #endif
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+#ifdef VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME
+        VkPhysicalDeviceSubgroupSizeControlFeatures ssc_feat{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
+        if (info.subgroup_size_control) {
+            if (info.api_version < VK_API_VERSION_1_3) {
+                exts.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+            }
+            ssc_feat.subgroupSizeControl = VK_TRUE;
+            ssc_feat.computeFullSubgroups = info.compute_full_subgroups ? VK_TRUE : VK_FALSE;
+            dci.pNext = &ssc_feat;
+            subgroup_size_control_ = true;
+        }
+#endif
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
@@ -451,6 +497,7 @@ public:
     std::mutex& queue_mutex() const { return queue_mu_; }
     std::mutex& pool_mutex() const { return pool_mu_; }
     const DeviceInfo& info() const { return info_; }
+    bool has_subgroup_size_control() const { return subgroup_size_control_; }
 
     // Thread-safe vkQueueSubmit (VkQueue requires external synchronisation).
     VkResult submit(const VkSubmitInfo& si, VkFence fence) const {
@@ -525,6 +572,7 @@ private:
     uint32_t qfam_ = 0;
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem_props_{};
+    bool subgroup_size_control_ = false;
     mutable std::mutex queue_mu_;  // guards queue_ (vkQueueSubmit)
     mutable std::mutex pool_mu_;   // guards cmd_pool_ and command buffers allocated from it
 };
@@ -693,7 +741,7 @@ struct BufView {
 class VkComputePipeline {
 public:
     VkComputePipeline(VkContext& ctx, const char* name, const uint32_t* code, size_t words, uint32_t num_bindings,
-                      uint32_t push_bytes)
+                      uint32_t push_bytes, uint32_t required_subgroup_size = 0)
         : ctx_(&ctx), name_(name), num_bindings_(num_bindings), push_bytes_(push_bytes) {
         VkDevice dev = ctx.device();
         if (push_bytes > ctx.info().max_push_constant_bytes)
@@ -725,6 +773,22 @@ public:
         cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         cp.stage.module = module_;
         cp.stage.pName = "main";
+#ifdef VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_sg{
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+        if (required_subgroup_size > 0 && ctx.has_subgroup_size_control() &&
+            ctx.info().required_subgroup_size_compute &&
+            required_subgroup_size >= ctx.info().min_subgroup_size &&
+            required_subgroup_size <= ctx.info().max_subgroup_size) {
+            req_sg.requiredSubgroupSize = required_subgroup_size;
+            cp.stage.pNext = &req_sg;
+            if (ctx.info().compute_full_subgroups) {
+                cp.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+            }
+        }
+#else
+        (void)required_subgroup_size;
+#endif
         cp.layout = layout_;
         vk_check(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp, nullptr, &pipe_),
                  (std::string("vkCreateComputePipelines ") + name).c_str());

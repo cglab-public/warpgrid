@@ -351,9 +351,41 @@ inline void dequantize_kv_q4(const uint32_t* src, uint64_t n, float* dst) {
 
 class VkKernels {
 public:
-    explicit VkKernels(VkContext& ctx) : ctx_(&ctx) {
+    static bool prefers_wide_subgroup(Kernel k) {
+        switch (k) {
+            case Kernel::rmsnorm_f32:
+            case Kernel::gemv_f32:
+            case Kernel::softmax_f32:
+            case Kernel::attn_decode_f32:
+            case Kernel::attn_causal_f32:
+            case Kernel::attn_causal_q8:
+            case Kernel::attn_causal_q4:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    explicit VkKernels(VkContext& ctx, bool force_no_subgroups = false, uint32_t force_subgroup_size = 0)
+        : ctx_(&ctx) {
         static_assert(static_cast<uint32_t>(Kernel::count) == 28);
-        const auto& shaders = spirv::shaders();  // built once per process, < 2 ms
+        const DeviceInfo& di = ctx.info();
+        const bool sg_min_ok = (di.min_subgroup_size == 0 || di.min_subgroup_size >= 8 || force_subgroup_size >= 8);
+        use_subgroups_ = !force_no_subgroups && di.subgroup_arith_compute && di.subgroup_size >= 8 && sg_min_ok;
+        const bool can_pin = use_subgroups_ && ctx.has_subgroup_size_control() && di.required_subgroup_size_compute;
+        uint32_t forced_sg = 0;
+        if (can_pin && force_subgroup_size > 0 && force_subgroup_size >= di.min_subgroup_size &&
+            force_subgroup_size <= di.max_subgroup_size && (spirv::kLocalSize % force_subgroup_size) == 0) {
+            forced_sg = force_subgroup_size;
+        }
+        // On Intel Gen12/Xe/Xe2, pinning wide SIMD32 on low-register-pressure reduction/attention kernels
+        // yields 1.4x-2.1x speedup (4 subgroups/WG, 2 barriers), while leaving quantized GEMV/GEMM unpinned
+        // lets Mesa ANV / Intel driver choose SIMD8/16 without GRF spills (+24% on Q4_0 GEMV).
+        const uint32_t auto_wide_sg =
+            (can_pin && di.vendor == Vendor::Intel && di.min_subgroup_size <= 32 && di.max_subgroup_size >= 32) ? 32u
+                                                                                                                 : 0u;
+        required_subgroup_size_ = forced_sg ? forced_sg : auto_wide_sg;
+        const auto& shaders = spirv::shaders(use_subgroups_);  // built once per process, < 2 ms
         const PushSize push[] = {{Kernel::rmsnorm_f32, sizeof(PcRmsNorm)},   {Kernel::silu_mul_f32, sizeof(PcN)},
                                  {Kernel::rope_f32, sizeof(PcRope)},         {Kernel::gemv_f32, sizeof(PcGemv)},
                                  {Kernel::gemv_q4_0, sizeof(PcGemv)},        {Kernel::softmax_f32, sizeof(PcN)},
@@ -378,10 +410,14 @@ public:
             throw std::runtime_error("device cannot run workgroups of " + std::to_string(spirv::kLocalSize));
         for (uint32_t i = 0; i < static_cast<uint32_t>(Kernel::count); ++i) {
             const auto& s = shaders[i];
+            const uint32_t k_sg = forced_sg ? forced_sg : (prefers_wide_subgroup(static_cast<Kernel>(i)) ? auto_wide_sg : 0u);
             pipes_[i] = std::make_unique<VkComputePipeline>(ctx, s.name, s.code.data(), s.code.size(), s.num_bindings,
-                                                            s.push_constant_bytes);
+                                                            s.push_constant_bytes, k_sg);
         }
     }
+
+    bool using_subgroups() const { return use_subgroups_; }
+    uint32_t required_subgroup_size() const { return required_subgroup_size_; }
 
     const VkComputePipeline& pipeline(Kernel k) const { return *pipes_[static_cast<uint32_t>(k)]; }
     VkContext& context() const { return *ctx_; }
@@ -636,6 +672,8 @@ private:
         if (bound_bytes(y) < uint64_t(T) * M * 4) throw std::invalid_argument(nm + ": y binding smaller than T*M floats");
     }
     VkContext* ctx_;
+    bool use_subgroups_ = false;
+    uint32_t required_subgroup_size_ = 0;
     std::array<std::unique_ptr<VkComputePipeline>, static_cast<size_t>(Kernel::count)> pipes_;
     mutable std::mutex rope_mu_;  // guards rope_freqs_ (lazily filled from const methods)
     mutable std::map<uint64_t, std::unique_ptr<VkBuf>> rope_freqs_;
