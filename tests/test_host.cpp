@@ -10527,11 +10527,8 @@ static void test_dashboard_auto_vs_expert_config_and_argv() {
     hw_disc.vram_avail_bytes = 16ULL << 30;
     auto cfg_disc = ink::compute_recommended_config(hw_disc, 4ULL << 30, "Llama");
     EXPECT_TRUE(cfg_disc.use_vulkan);
-    EXPECT_EQ(cfg_disc.vk_prefill_min_t, 16);
     EXPECT_EQ(cfg_disc.kv_type, "f16");
-    EXPECT_TRUE(cfg_disc.prewarm_mmap);
     EXPECT_EQ(cfg_disc.cpu_threads, 8);
-    EXPECT_EQ(cfg_disc.decode_threads, 8);
     EXPECT_TRUE(cfg_disc.cpu_pin);
     EXPECT_TRUE(!cfg_disc.reasons.empty());
 
@@ -10544,9 +10541,7 @@ static void test_dashboard_auto_vs_expert_config_and_argv() {
     hw_uma.ram_avail_bytes = 16ULL << 30;
     auto cfg_uma = ink::compute_recommended_config(hw_uma, 4ULL << 30, "Llama");
     EXPECT_TRUE(cfg_uma.use_vulkan);
-    EXPECT_EQ(cfg_uma.vk_prefill_min_t, 64);
     EXPECT_EQ(cfg_uma.cpu_threads, 6);
-    EXPECT_EQ(cfg_uma.decode_threads, 6);
 
     // 3. Low RAM non-outlier
     ink::HardwareSnapshot hw_low;
@@ -10556,33 +10551,44 @@ static void test_dashboard_auto_vs_expert_config_and_argv() {
     auto cfg_low = ink::compute_recommended_config(hw_low, 3800ULL << 20, "Llama");
     EXPECT_TRUE(!cfg_low.use_vulkan);
     EXPECT_EQ(cfg_low.kv_type, "q4");
-    EXPECT_TRUE(!cfg_low.prewarm_mmap);
 
     // 4. Low RAM Qwen/outlier
     auto cfg_qwen = ink::compute_recommended_config(hw_low, 3800ULL << 20, "Qwen4");
     EXPECT_EQ(cfg_qwen.kv_type, "q8");
 
-    // 5. Windows
-    ink::HardwareSnapshot hw_win;
-    hw_win.is_windows = true;
-    hw_win.ram_avail_bytes = 16ULL << 30;
-    auto cfg_win = ink::compute_recommended_config(hw_win, 2ULL << 30, "Llama");
-    EXPECT_TRUE(cfg_win.turbo_max);
+    // 5. Strict Origin & Host header parsers (blocks prefix-match and DNS-rebinding bypasses)
+    EXPECT_TRUE(ink::is_loopback_origin("http://localhost:8888"));
+    EXPECT_TRUE(ink::is_loopback_origin("http://127.0.0.1:8888"));
+    EXPECT_TRUE(ink::is_loopback_origin("http://[::1]:8888"));
+    EXPECT_TRUE(!ink::is_loopback_origin("http://localhost.attacker.com:8888"));
+    EXPECT_TRUE(!ink::is_loopback_origin("http://127.0.0.1.evil.test:8888"));
+    EXPECT_TRUE(!ink::is_loopback_origin("http://localhost@evil.com:8888"));
+    EXPECT_TRUE(!ink::is_loopback_origin("http://localhost:8888/path"));
+    EXPECT_TRUE(ink::is_loopback_host_header("127.0.0.1:8888"));
+    EXPECT_TRUE(ink::is_loopback_host_header("localhost"));
+    EXPECT_TRUE(ink::is_loopback_host_header("[::1]:8888"));
+    EXPECT_TRUE(!ink::is_loopback_host_header("attacker.com:8888"));
+    EXPECT_TRUE(!ink::is_loopback_host_header("localhost.attacker.com:8888"));
+    EXPECT_TRUE(ink::origin_matches_host_header("https://gpu-box.lan", "gpu-box.lan"));
+    EXPECT_TRUE(ink::origin_matches_host_header("http://192.168.1.50:8888", "192.168.1.50:8888"));
+    EXPECT_TRUE(!ink::origin_matches_host_header("https://evil.lan", "gpu-box.lan"));
+
+    // 6. Standard Win32 CommandLineToArgvW quoting (preserves C:\models\a.gguf)
+    EXPECT_EQ(ink::quote_win32_arg_utf8("C:\\models\\a.gguf"), "C:\\models\\a.gguf");
+    EXPECT_EQ(ink::quote_win32_arg_utf8("C:\\My Models\\a.gguf"), "\"C:\\My Models\\a.gguf\"");
+    EXPECT_EQ(ink::quote_win32_arg_utf8("C:\\My Models\\"), "\"C:\\My Models\\\\\"");
+    EXPECT_EQ(ink::quote_win32_arg_utf8("a\\\"b"), "\"a\\\\\\\"b\"");
 
     // Expert mode JSON parsing & bounds clamping
     std::string expert_json = R"({
         "model_path": "/valid/path/model.gguf",
         "mode": "expert",
         "cpu_threads": 9999,
-        "decode_threads": -10,
         "cpu_pin": false,
         "use_vulkan": true,
         "vulkan_devices": "0,1",
-        "vk_prefill_min_t": 99999,
         "kv_type": "q4",
-        "prewarm_mmap": true,
         "spec_ngram": true,
-        "turbo_max": true,
         "ssd_cache_dir": "/mnt/nvme",
         "vram_budget_gb": 5000.0,
         "ram_budget_gb": 9000.0,
@@ -10597,15 +10603,11 @@ static void test_dashboard_auto_vs_expert_config_and_argv() {
     EXPECT_EQ(parsed_model, "/valid/path/model.gguf");
     EXPECT_EQ(parsed_cfg.mode, "expert");
     EXPECT_EQ(parsed_cfg.cpu_threads, 512);
-    EXPECT_EQ(parsed_cfg.decode_threads, 0);
     EXPECT_TRUE(!parsed_cfg.cpu_pin);
     EXPECT_TRUE(parsed_cfg.use_vulkan);
     EXPECT_EQ(parsed_cfg.vulkan_devices, "0,1");
-    EXPECT_EQ(parsed_cfg.vk_prefill_min_t, 8192);
     EXPECT_EQ(parsed_cfg.kv_type, "q4");
-    EXPECT_TRUE(parsed_cfg.prewarm_mmap);
     EXPECT_TRUE(parsed_cfg.spec_ngram);
-    EXPECT_TRUE(parsed_cfg.turbo_max);
     EXPECT_EQ(parsed_cfg.ssd_cache_dir, "/mnt/nvme");
     EXPECT_EQ(parsed_cfg.vram_budget_gb, 1024.0);
     EXPECT_EQ(parsed_cfg.ram_budget_gb, 4096.0);
@@ -10613,18 +10615,44 @@ static void test_dashboard_auto_vs_expert_config_and_argv() {
     EXPECT_EQ(parsed_cfg.default_top_p, 1.0f);
     EXPECT_EQ(parsed_cfg.default_top_k, 1000);
 
-    // Safe argv building (HIGH-5: secret API key MUST NEVER be placed into argv!)
-    auto argv = ink::build_launch_argv("./warpgrid", "/path/model.gguf", parsed_cfg, 8888, true, "/path", "secret-key-to-not-leak");
+    // Safe argv building: preserves server/runtime flags and NEVER places secret API key into argv
+    ink::ControlLaunchPreserveOpts pres;
+    pres.dashboard_cors_origin = "https://dash.example.com";
+    pres.max_seq_len = 65536;
+    pres.max_chunk = 1024;
+    pres.max_slots = 4;
+    pres.served_name = "custom-served";
+    pres.otlp_endpoint = "http://127.0.0.1:4318/v1/traces";
+    pres.ssd_cache_gb = 32.0;
+    pres.kv_budget_gb = 6.0;
+    pres.verbose = true;
+    pres.loop_stop = false;
+    pres.loop_action = "compact-hint";
+    pres.loop_nudge = true;
+    pres.loop_tool_threshold = 5;
+    pres.default_min_p = 0.05f;
+    pres.dry_multiplier = 0.8f;
+    pres.dry_base = 1.75f;
+    pres.dry_allowed_length = 4;
+    pres.dry_penalty_last_n = 512;
+    pres.default_thinking_budget = 2048;
+
+    auto argv = ink::build_launch_argv("./warpgrid", "/path/model.gguf", parsed_cfg, 8888, true, "/path", "secret-key-to-not-leak", pres);
     EXPECT_EQ(argv[0], "./warpgrid");
     EXPECT_EQ(argv[1], "--model");
     EXPECT_EQ(argv[2], "/path/model.gguf");
     EXPECT_EQ(argv[3], "--port");
     EXPECT_EQ(argv[4], "8888");
-    EXPECT_TRUE(std::find(argv.begin(), argv.end(), "--dashboard") != argv.end());
-    EXPECT_TRUE(std::find(argv.begin(), argv.end(), "--vulkan") != argv.end());
-    EXPECT_TRUE(std::find(argv.begin(), argv.end(), "--kv-int4") != argv.end());
-    EXPECT_TRUE(std::find(argv.begin(), argv.end(), "--no-cpu-pin") != argv.end());
-    EXPECT_TRUE(std::find(argv.begin(), argv.end(), "--control-mode") != argv.end());
+    for (const char* expected_flag : {
+        "--dashboard", "--dashboard-cors-origin", "--max-seq-len", "--max-chunk",
+        "--max-slots", "--served-model-name", "--otlp-endpoint", "--ssd-cache-gb",
+        "--kv-budget-gb", "--verbose", "--no-loop-stop", "--loop-action",
+        "--loop-nudge", "--loop-tool-threshold", "--default-min-p",
+        "--dry-multiplier", "--default-thinking-budget", "--vulkan", "--kv-int4",
+        "--no-cpu-pin", "--control-mode"
+    }) {
+        EXPECT_TRUE(std::find(argv.begin(), argv.end(), expected_flag) != argv.end());
+    }
     EXPECT_TRUE(std::find(argv.begin(), argv.end(), "--api-key") == argv.end());
     EXPECT_TRUE(std::find(argv.begin(), argv.end(), "secret-key-to-not-leak") == argv.end());
 
@@ -10672,13 +10700,36 @@ static void test_dashboard_control_http_endpoints_and_security() {
     cur.cpu_threads = 4;
     srv->set_control_plane(test_dir, model_path, "./warpgrid", cur);
 
+    std::mutex cap_mu;
     std::vector<std::string> captured_argv;
-    srv->set_on_relaunch_request([&captured_argv](const std::vector<std::string>& a) {
+    srv->set_on_relaunch_request([&cap_mu, &captured_argv](const std::vector<std::string>& a) {
+        std::lock_guard<std::mutex> lk(cap_mu);
         captured_argv = a;
     });
 
     std::thread srv_th([srv] { srv->run(); });
-    srv_th.detach();
+
+    // Helper for custom raw HTTP requests (testing Host/Origin/OPTIONS/DNS rebinding)
+    auto send_raw_http = [](int target_port, const std::string& raw_req, std::string* out_raw = nullptr) -> int {
+        int s_fd = -1;
+        for (int attempt = 0; attempt < 100 && s_fd < 0; ++attempt) {
+            s_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons((uint16_t)target_port);
+            if (::connect(s_fd, (sockaddr*)&a, sizeof(a)) != 0) { ::close(s_fd); s_fd = -1; std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+        }
+        if (s_fd < 0) return -1;
+        ::send(s_fd, raw_req.data(), raw_req.size(), 0);
+        std::string all;
+        char b[2048];
+        while (true) {
+            ssize_t rn = ::recv(s_fd, b, sizeof(b), 0);
+            if (rn <= 0) break;
+            all.append(b, (size_t)rn);
+        }
+        ::close(s_fd);
+        if (out_raw) *out_raw = all;
+        return all.size() > 12 ? std::atoi(all.c_str() + 9) : -1;
+    };
 
     // 1. GET /api/models/local
     int status = -1;
@@ -10687,6 +10738,10 @@ static void test_dashboard_control_http_endpoints_and_security() {
     auto j_models = json::parse(resp_models);
     EXPECT_TRUE(j_models["models"].is_array());
     EXPECT_EQ((int)j_models["models"].arr.size(), 2);
+
+    // 1b. DNS-rebinding Host check on GET /api/models/local & GET /api/config when api_key is empty
+    EXPECT_EQ(send_raw_http(port, "GET /api/models/local HTTP/1.1\r\nHost: evil.attacker.com:8888\r\nConnection: close\r\n\r\n"), 403);
+    EXPECT_EQ(send_raw_http(port, "GET /api/config HTTP/1.1\r\nHost: localhost.attacker.com:8888\r\nConnection: close\r\n\r\n"), 403);
 
     // 2. GET /api/config
     std::string resp_cfg = e7::http_get_with_status(port, "/api/config", "", &status);
@@ -10704,9 +10759,12 @@ static void test_dashboard_control_http_endpoints_and_security() {
     EXPECT_EQ(status, 202);
     auto j_launch = json::parse(resp_launch);
     EXPECT_EQ(j_launch["status"].as_str(), "switching");
-    EXPECT_TRUE(!captured_argv.empty());
-    EXPECT_EQ(captured_argv[1], "--model");
-    EXPECT_EQ(captured_argv[2], other_path);
+    {
+        std::lock_guard<std::mutex> lk(cap_mu);
+        EXPECT_TRUE(!captured_argv.empty());
+        EXPECT_EQ(captured_argv[1], "--model");
+        EXPECT_EQ(captured_argv[2], std::filesystem::weakly_canonical(other_path, ec).string());
+    }
 
     srv->reset_relaunch_pending();
 
@@ -10715,28 +10773,23 @@ static void test_dashboard_control_http_endpoints_and_security() {
     (void)e7::http_post_with_status(port, "/api/control/launch", launch_body, "", &no_ctrl_status);
     EXPECT_EQ(no_ctrl_status, 403);
 
+    // 3b2. Origin prefix-match bypass MUST return 403
+    int evil_origin_status = -1;
+    (void)e7::http_post_with_status(port, "/api/control/launch", launch_body,
+                                    "X-WarpGrid-Control: 1\r\nOrigin: http://localhost.attacker.com:8888", &evil_origin_status);
+    EXPECT_EQ(evil_origin_status, 403);
+
+    // 3b3. DNS-rebinding Host header MUST return 403 on POST /api/control/launch
+    std::string rebind_post = "POST /api/control/launch HTTP/1.1\r\nHost: rebind.attacker.com:8888\r\n"
+                              "Origin: http://127.0.0.1:8888\r\nContent-Type: application/json\r\n"
+                              "X-WarpGrid-Control: 1\r\nContent-Length: " + std::to_string(launch_body.size()) +
+                              "\r\nConnection: close\r\n\r\n" + launch_body;
+    EXPECT_EQ(send_raw_http(port, rebind_post), 403);
+
     // 3c. Content-Type Check: non-JSON content-type MUST return 415
-    {
-        int wrong_ct_status = -1;
-        int s_fd = -1;
-        for (int attempt = 0; attempt < 100 && s_fd < 0; ++attempt) {
-            s_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-            sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons((uint16_t)port);
-            if (::connect(s_fd, (sockaddr*)&a, sizeof(a)) != 0) { ::close(s_fd); s_fd = -1; std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
-        }
-        if (s_fd >= 0) {
-            std::string req = "POST /api/control/launch HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nX-WarpGrid-Control: 1\r\nContent-Length: " +
-                              std::to_string(launch_body.size()) + "\r\nConnection: close\r\n\r\n" + launch_body;
-            ::send(s_fd, req.data(), req.size(), 0);
-            char b[512]; ssize_t rn = ::recv(s_fd, b, sizeof(b) - 1, 0);
-            if (rn > 12) {
-                b[rn] = '\0';
-                wrong_ct_status = std::atoi(b + 9);
-            }
-            ::close(s_fd);
-        }
-        EXPECT_EQ(wrong_ct_status, 415);
-    }
+    std::string wrong_ct_req = "POST /api/control/launch HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nX-WarpGrid-Control: 1\r\nContent-Length: " +
+                               std::to_string(launch_body.size()) + "\r\nConnection: close\r\n\r\n" + launch_body;
+    EXPECT_EQ(send_raw_http(port, wrong_ct_req), 415);
 
     // 3d. Proxy Header Check: X-Forwarded-For or Forwarded without API key MUST return 403
     int fwd_status = -1;
@@ -10750,11 +10803,20 @@ static void test_dashboard_control_http_endpoints_and_security() {
     (void)e7::http_post_with_status(port, "/api/control/launch", bad_ssd_body, valid_headers, &bad_ssd_status);
     EXPECT_EQ(bad_ssd_status, 403);
 
-    // 3f. Allowed ssd_cache_dir inside models_dir/.warpgrid-ssd-cache
+    // 3e2. Comma-separated ssd_cache_dir allowlist bypass MUST return 403
     srv->reset_relaunch_pending();
     std::string safe_ssd = test_dir + "/.warpgrid-ssd-cache/cache0";
+    std::string safe_ssd_b = test_dir + "/.warpgrid-ssd-cache/cache1";
     std::filesystem::create_directories(safe_ssd, ec);
-    std::string ok_ssd_body = "{\"model_path\":\"" + other_path + "\",\"mode\":\"expert\",\"ssd_cache_dir\":\"" + safe_ssd + "\"}";
+    std::filesystem::create_directories(safe_ssd_b, ec);
+    std::string comma_bypass_body = "{\"model_path\":\"" + other_path + "\",\"mode\":\"expert\",\"ssd_cache_dir\":\"" + safe_ssd + ",/tmp/arbitrary\"}";
+    int comma_bypass_status = -1;
+    (void)e7::http_post_with_status(port, "/api/control/launch", comma_bypass_body, valid_headers, &comma_bypass_status);
+    EXPECT_EQ(comma_bypass_status, 403);
+
+    // 3f. Allowed ssd_cache_dir (including multi-dir inside models_dir/.warpgrid-ssd-cache)
+    srv->reset_relaunch_pending();
+    std::string ok_ssd_body = "{\"model_path\":\"" + other_path + "\",\"mode\":\"expert\",\"ssd_cache_dir\":\"" + safe_ssd + "," + safe_ssd_b + "\"}";
     int ok_ssd_status = -1;
     (void)e7::http_post_with_status(port, "/api/control/launch", ok_ssd_body, valid_headers, &ok_ssd_status);
     EXPECT_EQ(ok_ssd_status, 202);
@@ -10793,27 +10855,61 @@ static void test_dashboard_control_http_endpoints_and_security() {
     EXPECT_TRUE(html.find("@import") == std::string::npos);
     EXPECT_TRUE(html.find("src=\"http") == std::string::npos);
 
-    // 7. Security: Test auth when --api-key is configured
+    // 7. Security: Test auth + wildcard CORS rejection + authenticated same-origin LAN/HTTPS + clean relaunch shutdown
     const int port_auth = e7::free_tcp_port();
     EXPECT_TRUE(port_auth > 0);
     auto* srv_auth = new ink::OpenAIServer<GenericTransformerModel>(
         *model, *tok, "tiny-auth", port_auth, "", "secret-pass-123", 0.0f, 1.0f, false, false, 0,
-        0.0f, 0.0f, 0.0f, 1, 0, true);
+        0.0f, 0.0f, 0.0f, 1, 0, true, "*");
     srv_auth->set_control_plane(test_dir, model_path, "./warpgrid", cur);
-    srv_auth->set_on_relaunch_request([](const auto&) {});
+    std::mutex auth_relaunch_mu;
+    std::vector<std::string> auth_relaunch_argv;
+    srv_auth->set_on_relaunch_request([srv_auth, &auth_relaunch_mu, &auth_relaunch_argv](const std::vector<std::string>& a) {
+        {
+            std::lock_guard<std::mutex> lk(auth_relaunch_mu);
+            auth_relaunch_argv = a;
+        }
+        srv_auth->request_stop();
+    });
     std::thread srv_auth_th([srv_auth] { srv_auth->run(); });
-    srv_auth_th.detach();
 
     int auth_status = -1;
     (void)e7::http_post_with_status(port_auth, "/api/control/launch", launch_body, valid_headers, &auth_status);
     EXPECT_EQ(auth_status, 401);
 
-    // Authenticated POST /api/control/launch with valid Bearer token returns 202
-    (void)e7::http_post_with_status(port_auth, "/api/control/launch", launch_body, "Authorization: Bearer secret-pass-123\r\nX-WarpGrid-Control: 1", &auth_status);
-    EXPECT_EQ(auth_status, 202);
+    // Wildcard --dashboard-cors-origin "*" MUST NOT expose OPTIONS /api/control/launch with ACAO: *
+    std::string opt_raw;
+    int opt_status = send_raw_http(port_auth,
+        "OPTIONS /api/control/launch HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+        &opt_raw);
+    EXPECT_EQ(opt_status, 403);
+    EXPECT_TRUE(opt_raw.find("Access-Control-Allow-Origin: *") == std::string::npos);
+
+    // Authenticated same-origin LAN/HTTPS request passes and cleanly triggers request_stop() -> joinable shutdown!
+    std::string lan_post = "POST /api/control/launch HTTP/1.1\r\nHost: gpu-box.lan\r\n"
+                           "Origin: https://gpu-box.lan\r\nAuthorization: Bearer secret-pass-123\r\n"
+                           "Content-Type: application/json\r\nX-WarpGrid-Control: 1\r\nContent-Length: " +
+                           std::to_string(launch_body.size()) + "\r\nConnection: close\r\n\r\n" + launch_body;
+    EXPECT_EQ(send_raw_http(port_auth, lan_post), 202);
+
+    // srv_auth_th MUST exit cleanly on its own via request_stop() without UAF or hang!
+    srv_auth_th.join();
+    {
+        std::lock_guard<std::mutex> lk(auth_relaunch_mu);
+        EXPECT_TRUE(!auth_relaunch_argv.empty());
+    }
+
+    // 8. Multi-shard GGUF size aggregation helper (compute_model_size_bytes)
+    {
+        std::string s1 = test_dir + "/multi-00001-of-00002.gguf";
+        std::string s2 = test_dir + "/multi-00002-of-00002.gguf";
+        { std::ofstream f1(s1, std::ios::binary); f1 << std::string(1234, 'A'); }
+        { std::ofstream f2(s2, std::ios::binary); f2 << std::string(2345, 'B'); }
+        EXPECT_EQ(ink::compute_model_size_bytes(s1), (uint64_t)(1234 + 2345));
+    }
 
     srv->stop();
-    srv_auth->stop();
+    srv_th.join();
     delete srv;
     delete srv_auth;
     delete model;

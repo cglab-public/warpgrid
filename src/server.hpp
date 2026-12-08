@@ -111,13 +111,23 @@ class OpenAIServer {
     std::string current_model_path_;
     std::string exe_path_;
     HardwareAutoConfig current_cfg_;
+    ControlLaunchPreserveOpts preserve_opts_;
     HardwareSnapshot cached_hardware_;
     std::atomic<bool> stop_server_{false};
     std::atomic<int> server_fd_{-1};
     int wake_pipe_[2] = {-1, -1};
     std::atomic<int> active_clients_{0};
-    std::mutex clients_mu_;
-    std::condition_variable clients_cv_;
+    struct ClientThreadSlot {
+        std::thread th;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::mutex client_threads_mu_;
+    std::vector<ClientThreadSlot> client_threads_;
+    std::vector<int> active_client_fds_;
+    std::mutex stop_mu_;
+    std::condition_variable run_done_cv_;
+    bool run_active_ = false;
+    std::thread::id run_thread_id_{};
     std::mutex relaunch_mu_;
     std::atomic<bool> relaunch_pending_{false};
     std::function<void(const std::vector<std::string>&)> on_relaunch_request_;
@@ -211,10 +221,15 @@ class OpenAIServer {
     static const char* http_status_text(int status) {
         switch (status) {
             case 200: return "OK";
+            case 202: return "Accepted";
             case 204: return "No Content";
             case 400: return "Bad Request";
             case 401: return "Unauthorized";
+            case 403: return "Forbidden";
             case 404: return "Not Found";
+            case 409: return "Conflict";
+            case 415: return "Unsupported Media Type";
+            case 501: return "Not Implemented";
             default:  return "Error";
         }
     }
@@ -235,6 +250,8 @@ class OpenAIServer {
     std::string dashboard_cors_headers(std::string_view path = "") const {
         if (!dashboard_enabled_ || dashboard_cors_origin_.empty()) return "";
         if (dashboard_cors_origin_.find_first_of("\r\n") != std::string::npos) return "";
+        // Never allow wildcard "*" CORS on mutating control endpoints.
+        if (path == "/api/control/launch" && dashboard_cors_origin_ == "*") return "";
         std::string methods = (path == "/api/control/launch") ? "GET, POST, OPTIONS" : "GET, OPTIONS";
         return "Access-Control-Allow-Origin: " + dashboard_cors_origin_ + "\r\n"
                "Vary: Origin\r\n"
@@ -1365,6 +1382,18 @@ class OpenAIServer {
                 }
             }
         }
+        // Wake any remaining waiting HTTP client threads immediately on shutdown.
+        for (auto& r : active) {
+            r->mark_done("server shutting down");
+        }
+        active.clear();
+        {
+            std::lock_guard<std::mutex> lk(sched_mu_);
+            while (!pending_.empty()) {
+                pending_.front()->mark_done("server shutting down");
+                pending_.pop_front();
+            }
+        }
     }
 
     enum class ParseMode { None, Header, Thinking, Content, ToolJson };
@@ -1979,20 +2008,105 @@ class OpenAIServer {
         return !get_http_header_value(hdrs, name).empty();
     }
 
-    void handle_client(int fd) {
-        struct ClientGuard {
-            std::atomic<int>& count;
-            std::mutex& mu;
-            std::condition_variable& cv;
-            ~ClientGuard() {
-                if (count.fetch_sub(1, std::memory_order_release) == 1) {
-                    std::lock_guard<std::mutex> lk(mu);
-                    cv.notify_all();
+    // Strict validation for dashboard control plane endpoints (read and mutating):
+    // - When api_key_ is empty: enforces direct loopback peer, rejects proxy forwarding headers,
+    //   validates loopback Host header (blocks DNS rebinding), and strictly parses Origin.
+    // - When api_key_ is configured: Bearer auth has already passed; allows configured
+    //   --dashboard-cors-origin (never wildcard "*" on mutating endpoints), loopback Origin,
+    //   or authenticated same-origin requests matching the request Host header.
+    bool validate_control_origin_and_host(int fd, std::string_view hdrs, bool is_mutating, std::string& err_out) const {
+        std::string host_hdr = get_http_header_value(hdrs, "Host");
+        std::string origin = get_http_header_value(hdrs, "Origin");
+
+        if (api_key_.empty()) {
+            if (!is_loopback_connection(fd) ||
+                has_http_header(hdrs, "X-Forwarded-For") ||
+                has_http_header(hdrs, "Forwarded")) {
+                err_out = "Control plane requires direct loopback without proxy forwarding when --api-key is not configured";
+                return false;
+            }
+            if (!is_loopback_host_header(host_hdr)) {
+                err_out = "Control plane requires a loopback Host header (localhost, 127.0.0.1, or [::1]) when --api-key is not configured";
+                return false;
+            }
+        }
+
+        if (!origin.empty()) {
+            std::string scheme, orig_host;
+            int orig_port = 0;
+            if (!parse_origin_strict(origin, scheme, orig_host, orig_port)) {
+                err_out = "Malformed Origin header rejected";
+                return false;
+            }
+            bool origin_ok = false;
+            if (!dashboard_cors_origin_.empty()) {
+                if (dashboard_cors_origin_ == "*") {
+                    // Wildcard "*" is never allowed on mutating control endpoints or unauthenticated control plane.
+                    if (!is_mutating && !api_key_.empty()) origin_ok = true;
+                } else if (origin == dashboard_cors_origin_) {
+                    origin_ok = true;
                 }
             }
-        };
+            if (!origin_ok && is_loopback_host(orig_host)) {
+                origin_ok = true;
+            }
+            if (!origin_ok && !api_key_.empty() && origin_matches_host_header(origin, host_hdr)) {
+                origin_ok = true;
+            }
+            if (!origin_ok) {
+                err_out = "Cross-origin control plane request rejected";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void reap_finished_clients_locked() {
+        auto it = client_threads_.begin();
+        while (it != client_threads_.end()) {
+            if (it->done && it->done->load(std::memory_order_acquire)) {
+                if (it->th.joinable()) it->th.join();
+                it = client_threads_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void register_client_fd(int fd) {
+        std::lock_guard<std::mutex> lk(client_threads_mu_);
+        active_client_fds_.push_back(fd);
+    }
+
+    void unregister_client_fd(int fd) {
+        std::lock_guard<std::mutex> lk(client_threads_mu_);
+        active_client_fds_.erase(
+            std::remove(active_client_fds_.begin(), active_client_fds_.end(), fd),
+            active_client_fds_.end());
+    }
+
+    void handle_client(int fd, std::shared_ptr<std::atomic<bool>> done_flag) {
+        register_client_fd(fd);
         active_clients_.fetch_add(1, std::memory_order_relaxed);
-        ClientGuard guard{active_clients_, clients_mu_, clients_cv_};
+        bool fd_closed = false;
+        auto close_client_fd = [&]() {
+            if (!fd_closed) {
+                fd_closed = true;
+                unregister_client_fd(fd);
+                wg_close_socket(fd);
+            }
+        };
+        struct ClientGuard {
+            std::atomic<int>& count;
+            std::shared_ptr<std::atomic<bool>>& done;
+            std::function<void()> cleanup_fd;
+            ~ClientGuard() {
+                cleanup_fd();
+                count.fetch_sub(1, std::memory_order_release);
+                if (done) done->store(true, std::memory_order_release);
+            }
+        };
+        ClientGuard guard{active_clients_, done_flag, close_client_fd};
         std::string buf;
         char tmp[4096];
         size_t header_end = std::string::npos;
@@ -2014,8 +2128,8 @@ class OpenAIServer {
                             (is_public_endpoint(method, path) ||
                              is_dashboard_public_path(method, path, dashboard_enabled_));
                         if (!is_pub && !is_request_authorized(hdrs, api_key_)) {
-                            send_unauthorized(fd, dashboard_cors_headers());
-                            ::close(fd);
+                            send_unauthorized(fd, dashboard_cors_headers(path));
+                            close_client_fd();
                             return;
                         }
                     }
@@ -2024,7 +2138,7 @@ class OpenAIServer {
             }
             if (header_end != std::string::npos && buf.size() >= header_end + 4 + content_len) break;
         }
-        if (header_end == std::string::npos) { wg_close_socket(fd); return; }
+        if (header_end == std::string::npos) { close_client_fd(); return; }
 
         std::string_view hdrs(buf.data(), header_end);
         std::string body = buf.substr(header_end + 4, content_len);
@@ -2033,41 +2147,37 @@ class OpenAIServer {
         if (dashboard_enabled_ && !dashboard_cors_origin_.empty() && method == "OPTIONS" &&
             (path == "/status" || path == "/metrics" || path == "/health" || path == "/v1/models" ||
              path == "/api/models/local" || path == "/api/config" || path == "/api/control/launch")) {
-            send_text(fd, 204, "text/plain", "", cors);
+            if (path == "/api/control/launch" && dashboard_cors_origin_ == "*") {
+                send_json(fd, 403, "{\"error\":\"Wildcard CORS origin '*' is not allowed on /api/control/launch\"}");
+            } else {
+                send_text(fd, 204, "text/plain", "", cors);
+            }
         } else if (dashboard_enabled_ && method == "GET" && (path == "/dashboard" || path == "/")) {
             send_text(fd, 200, "text/html; charset=utf-8", kDashboardHtml);
         } else if (dashboard_enabled_ && method == "GET" && path == "/api/models/local") {
-            if (api_key_.empty()) {
-                if (!is_loopback_connection(fd) || has_http_header(hdrs, "X-Forwarded-For") || has_http_header(hdrs, "Forwarded")) {
-                    send_json(fd, 403, "{\"error\":\"Control plane read requires loopback without proxy forwarding when --api-key is not configured\"}", cors);
-                    wg_close_socket(fd);
-                    return;
-                }
+            std::string sec_err;
+            if (!validate_control_origin_and_host(fd, hdrs, false, sec_err)) {
+                send_json(fd, 403, "{\"error\":" + json::escape_str(sec_err) + "}", cors);
+                close_client_fd();
+                return;
             }
             auto scanned = scan_local_models(models_dir_, current_model_path_);
             send_json(fd, 200, local_models_to_json(models_dir_, scanned), cors);
         } else if (dashboard_enabled_ && method == "GET" && path == "/api/config") {
-            if (api_key_.empty()) {
-                if (!is_loopback_connection(fd) || has_http_header(hdrs, "X-Forwarded-For") || has_http_header(hdrs, "Forwarded")) {
-                    send_json(fd, 403, "{\"error\":\"Control plane read requires loopback without proxy forwarding when --api-key is not configured\"}", cors);
-                    wg_close_socket(fd);
-                    return;
-                }
+            std::string sec_err;
+            if (!validate_control_origin_and_host(fd, hdrs, false, sec_err)) {
+                send_json(fd, 403, "{\"error\":" + json::escape_str(sec_err) + "}", cors);
+                close_client_fd();
+                return;
             }
             HardwareSnapshot hw = cached_hardware_;
-            uint64_t model_size = 0;
+            uint64_t model_size = compute_model_size_bytes(current_model_path_);
             std::string fam_guess = "GGUF";
             std::error_code ec;
             if (!current_model_path_.empty()) {
                 if (std::filesystem::is_regular_file(current_model_path_, ec) && !ec) {
-                    model_size = std::filesystem::file_size(current_model_path_, ec);
                     fam_guess = guess_model_family(current_model_path_, "gguf");
                 } else if (std::filesystem::is_directory(current_model_path_, ec) && !ec) {
-                    for (const auto& item : std::filesystem::directory_iterator(current_model_path_, ec)) {
-                        if (item.is_regular_file(ec) && item.path().extension() == ".safetensors") {
-                            model_size += item.file_size(ec);
-                        }
-                    }
                     fam_guess = guess_model_family(current_model_path_, "safetensors");
                 }
             }
@@ -2080,7 +2190,7 @@ class OpenAIServer {
             for (char& c : ct_lower) c = (char)std::tolower((unsigned char)c);
             if (ct_lower.rfind("application/json", 0) != 0) {
                 send_json(fd, 415, "{\"error\":\"Unsupported Media Type: Content-Type must start with application/json\"}", cors);
-                wg_close_socket(fd);
+                close_client_fd();
                 return;
             }
 
@@ -2088,49 +2198,30 @@ class OpenAIServer {
             std::string ctrl_hdr = get_http_header_value(hdrs, "X-WarpGrid-Control");
             if (ctrl_hdr != "1") {
                 send_json(fd, 403, "{\"error\":\"Missing or invalid X-WarpGrid-Control header\"}", cors);
-                wg_close_socket(fd);
+                close_client_fd();
                 return;
             }
 
-            // (c) Origin header validation if present
-            std::string origin = get_http_header_value(hdrs, "Origin");
-            if (!origin.empty()) {
-                bool origin_ok = false;
-                if (!dashboard_cors_origin_.empty() && origin == dashboard_cors_origin_) {
-                    origin_ok = true;
-                } else if (origin.rfind("http://127.0.0.1", 0) == 0 ||
-                           origin.rfind("http://localhost", 0) == 0 ||
-                           origin.rfind("http://[::1]", 0) == 0) {
-                    origin_ok = true;
-                }
-                if (!origin_ok) {
-                    send_json(fd, 403, "{\"error\":\"Cross-origin launch request rejected\"}", cors);
-                    wg_close_socket(fd);
-                    return;
-                }
+            // (c) Strict Origin + Host + loopback/auth validation
+            std::string sec_err;
+            if (!validate_control_origin_and_host(fd, hdrs, true, sec_err)) {
+                send_json(fd, 403, "{\"error\":" + json::escape_str(sec_err) + "}", cors);
+                close_client_fd();
+                return;
             }
 
-            // (d) When relying on loopback auth (api_key_ is empty):
-            if (api_key_.empty()) {
-                if (!is_loopback_connection(fd) || has_http_header(hdrs, "X-Forwarded-For") || has_http_header(hdrs, "Forwarded")) {
-                    send_json(fd, 403, "{\"error\":\"Control writes require direct loopback (no proxy forwarding) when --api-key is not configured\"}", cors);
-                    wg_close_socket(fd);
-                    return;
-                }
-            }
-
-            // (e) Relaunch handler wired check
+            // (d) Relaunch handler wired check
             if (!on_relaunch_request_) {
                 send_json(fd, 501, "{\"error\":\"Control plane relaunch not implemented on this backend\"}", cors);
-                wg_close_socket(fd);
+                close_client_fd();
                 return;
             }
 
-            // (f) Relaunch concurrency / duplicate check
+            // (e) Relaunch concurrency / duplicate check
             bool expected_relaunch = false;
             if (!relaunch_pending_.compare_exchange_strong(expected_relaunch, true)) {
                 send_json(fd, 409, "{\"error\":\"A relaunch request is already in progress\"}", cors);
-                wg_close_socket(fd);
+                close_client_fd();
                 return;
             }
 
@@ -2140,21 +2231,23 @@ class OpenAIServer {
             if (!parse_launch_request_json(body, req_model_path, req_cfg, parse_err)) {
                 relaunch_pending_.store(false);
                 send_json(fd, 400, "{\"error\":" + json::escape_str(parse_err) + "}", cors);
-                wg_close_socket(fd);
+                close_client_fd();
                 return;
             }
 
-            // (g) ssd_cache_dir restriction
+            // (f) ssd_cache_dir restriction: split comma-separated list and validate every entry individually
             if (!req_cfg.ssd_cache_dir.empty()) {
                 std::filesystem::path safe_ssd_root = std::filesystem::path(models_dir_) / ".warpgrid-ssd-cache";
-                bool ssd_allowed = (req_cfg.ssd_cache_dir == current_cfg_.ssd_cache_dir) ||
-                                   is_strictly_inside_dir(safe_ssd_root, req_cfg.ssd_cache_dir);
-                if (!ssd_allowed) {
+                std::string validated_ssd;
+                std::string ssd_err;
+                if (!validate_ssd_cache_spec_allowlist(
+                        req_cfg.ssd_cache_dir, current_cfg_.ssd_cache_dir, safe_ssd_root, validated_ssd, ssd_err)) {
                     relaunch_pending_.store(false);
-                    send_json(fd, 403, "{\"error\":\"ssd_cache_dir not allowed: must be startup directory or inside models_dir/.warpgrid-ssd-cache\"}", cors);
-                    wg_close_socket(fd);
+                    send_json(fd, 403, "{\"error\":" + json::escape_str(ssd_err) + "}", cors);
+                    close_client_fd();
                     return;
                 }
+                req_cfg.ssd_cache_dir = std::move(validated_ssd);
             }
 
             auto scanned = scan_local_models(models_dir_, current_model_path_);
@@ -2163,7 +2256,7 @@ class OpenAIServer {
             if (ec || canon_req.empty()) {
                 relaunch_pending_.store(false);
                 send_json(fd, 400, "{\"error\":\"invalid model_path\"}", cors);
-                wg_close_socket(fd);
+                close_client_fd();
                 return;
             }
             const LocalModelEntry* found = nullptr;
@@ -2178,7 +2271,7 @@ class OpenAIServer {
             if (!found) {
                 relaunch_pending_.store(false);
                 send_json(fd, 403, "{\"error\":\"model_path not allowed: must be in scanned models_dir allowlist\"}", cors);
-                wg_close_socket(fd);
+                close_client_fd();
                 return;
             }
 
@@ -2188,8 +2281,16 @@ class OpenAIServer {
             } else {
                 launch_cfg = compute_recommended_config(cached_hardware_, found->size_bytes, found->family_guess);
             }
+#if !defined(WARPGRID_VULKAN)
+            if (launch_cfg.use_vulkan || !launch_cfg.vulkan_devices.empty() || !launch_cfg.vulkan_device.empty()) {
+                relaunch_pending_.store(false);
+                send_json(fd, 400, "{\"error\":\"Vulkan backend is not compiled into this binary\"}", cors);
+                close_client_fd();
+                return;
+            }
+#endif
             std::vector<std::string> launch_argv = build_launch_argv(
-                exe_path_, canon_req.string(), launch_cfg, port_, dashboard_enabled_, models_dir_);
+                exe_path_, canon_req.string(), launch_cfg, port_, dashboard_enabled_, models_dir_, "", preserve_opts_);
 
             std::string resp = "{\"status\":\"switching\",\"mode\":" + json::escape_str(launch_cfg.mode) +
                                ",\"model\":" + json::escape_str(canon_req.string()) + ",\"argv\":[";
@@ -2199,10 +2300,14 @@ class OpenAIServer {
             }
             resp += "]}";
             send_json(fd, 202, resp, cors);
+            // Flush & close client socket BEFORE triggering relaunch shutdown so the 202 response
+            // is fully delivered and no detached thread or UAF is needed.
+            close_client_fd();
 
             if (on_relaunch_request_) {
                 on_relaunch_request_(launch_argv);
             }
+            return;
         } else if (method == "GET" && path == "/health") {
             send_json(fd, 200, format_health_json(), cors);
         } else if (method == "GET" && path == "/status") {
@@ -2223,7 +2328,7 @@ class OpenAIServer {
         } else {
             send_json(fd, 404, "{\"error\":\"not found\"}");
         }
-        wg_close_socket(fd);
+        close_client_fd();
     }
 
 public:
@@ -2290,16 +2395,16 @@ public:
         if (wake_pipe_[0] >= 0) { ::close(wake_pipe_[0]); wake_pipe_[0] = -1; }
         if (wake_pipe_[1] >= 0) { ::close(wake_pipe_[1]); wake_pipe_[1] = -1; }
 #endif
-        stop_worker_ = true;
-        sched_cv_.notify_all();
-        if (worker_.joinable()) worker_.join();
     }
 
-    void set_control_plane(std::string models_dir, std::string current_model_path, std::string exe_path, const HardwareAutoConfig& cur_cfg) {
+    void set_control_plane(std::string models_dir, std::string current_model_path, std::string exe_path,
+                           const HardwareAutoConfig& cur_cfg,
+                           const ControlLaunchPreserveOpts& preserve_opts = {}) {
         models_dir_ = std::move(models_dir);
         current_model_path_ = std::move(current_model_path);
         exe_path_ = std::move(exe_path);
         current_cfg_ = cur_cfg;
+        preserve_opts_ = preserve_opts;
     }
 
     void set_on_relaunch_request(std::function<void(const std::vector<std::string>&)> cb) {
@@ -2310,7 +2415,9 @@ public:
         relaunch_pending_.store(false, std::memory_order_relaxed);
     }
 
-    void stop() {
+    // Non-blocking shutdown signal safe to call from inside a client handler callback
+    // (no detached thread, no wait on client threads).
+    void request_stop() {
         stop_server_.store(true, std::memory_order_release);
 #if !defined(_WIN32)
         if (wake_pipe_[1] >= 0) {
@@ -2319,15 +2426,57 @@ public:
             (void)wr;
         }
 #endif
+    }
+
+    void cleanup_runtime_threads() {
         int sfd = server_fd_.exchange(-1);
         if (sfd >= 0) {
             ::shutdown(sfd, WG_SHUT_RDWR);
             wg_close_socket(sfd);
         }
-        std::unique_lock<std::mutex> lk(clients_mu_);
-        clients_cv_.wait_for(lk, std::chrono::milliseconds(2500), [this]() {
-            return active_clients_.load(std::memory_order_acquire) == 0;
-        });
+        // Hold sched_mu_ while setting stop_worker_ to prevent lost wakeup on sched_cv_.
+        {
+            std::lock_guard<std::mutex> lk(sched_mu_);
+            stop_worker_.store(true, std::memory_order_release);
+        }
+        sched_cv_.notify_all();
+        if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
+            worker_.join();
+        }
+        // Unblock any client threads waiting in recv()/send() and join all client threads
+        // before returning so no client thread can outlive OpenAIServer.
+        std::vector<ClientThreadSlot> to_join;
+        {
+            std::lock_guard<std::mutex> lk(client_threads_mu_);
+            for (int cfd : active_client_fds_) {
+                ::shutdown(cfd, WG_SHUT_RDWR);
+            }
+            to_join.swap(client_threads_);
+        }
+        const auto self_id = std::this_thread::get_id();
+        for (auto& slot : to_join) {
+            if (slot.th.joinable()) {
+                if (slot.th.get_id() != self_id) {
+                    slot.th.join();
+                } else {
+                    slot.th.detach();
+                }
+            }
+        }
+    }
+
+    void stop() {
+        request_stop();
+        // If run() is active on another thread, wait for its RunExitGuard to finish
+        // closing sockets and joining worker_ + all client_threads_ (avoids concurrent join).
+        {
+            std::unique_lock<std::mutex> lk(stop_mu_);
+            if (run_active_ && run_thread_id_ != std::this_thread::get_id()) {
+                run_done_cv_.wait(lk, [this]() { return !run_active_; });
+                return;
+            }
+        }
+        cleanup_runtime_threads();
     }
 
     void set_prefill_scout(const PrefillScoutConfig& cfg) {
@@ -2335,6 +2484,23 @@ public:
     }
 
     void run() {
+        {
+            std::lock_guard<std::mutex> lk(stop_mu_);
+            run_active_ = true;
+            run_thread_id_ = std::this_thread::get_id();
+        }
+        struct RunExitGuard {
+            OpenAIServer* self;
+            ~RunExitGuard() {
+                self->cleanup_runtime_threads();
+                {
+                    std::lock_guard<std::mutex> lk(self->stop_mu_);
+                    self->run_active_ = false;
+                }
+                self->run_done_cv_.notify_all();
+            }
+        } run_guard{this};
+
         std::signal(SIGPIPE, SIG_IGN);
         metrics_.set_runtime_profile(collect_runtime_profile(model_)); // once, before serving
         cached_hardware_ = probe_hardware_snapshot();
@@ -2399,7 +2565,15 @@ public:
             int nosig = 1;
             ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
 #endif
-            std::thread(&OpenAIServer::handle_client, this, cfd).detach();
+            auto done_flag = std::make_shared<std::atomic<bool>>(false);
+            {
+                std::lock_guard<std::mutex> lk(client_threads_mu_);
+                reap_finished_clients_locked();
+                client_threads_.push_back(ClientThreadSlot{
+                    std::thread(&OpenAIServer::handle_client, this, cfd, done_flag),
+                    done_flag
+                });
+            }
         }
 #else
         while (!stop_server_.load(std::memory_order_relaxed)) {
@@ -2412,14 +2586,18 @@ public:
             if (stop_server_.load(std::memory_order_relaxed)) break;
             int cfd = ::accept(sfd, nullptr, nullptr);
             if (cfd < 0) continue;
-            std::thread(&OpenAIServer::handle_client, this, cfd).detach();
+            auto done_flag = std::make_shared<std::atomic<bool>>(false);
+            {
+                std::lock_guard<std::mutex> lk(client_threads_mu_);
+                reap_finished_clients_locked();
+                client_threads_.push_back(ClientThreadSlot{
+                    std::thread(&OpenAIServer::handle_client, this, cfd, done_flag),
+                    done_flag
+                });
+            }
         }
 #endif
-        int cur_sfd = server_fd_.exchange(-1);
-        if (cur_sfd >= 0) {
-            ::shutdown(cur_sfd, WG_SHUT_RDWR);
-            wg_close_socket(cur_sfd);
-        }
+        // RunExitGuard closes listening socket and joins worker + all client threads before run() returns.
     }
 };
 

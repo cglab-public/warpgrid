@@ -72,16 +72,12 @@ struct HardwareSnapshot {
 struct HardwareAutoConfig {
     std::string mode = "auto"; // "auto" or "expert"
     int cpu_threads = 0;
-    int decode_threads = 0;
     bool cpu_pin = true;
     bool use_vulkan = false;
     std::string vulkan_device;
     std::string vulkan_devices;
-    int vk_prefill_min_t = 0;
     std::string kv_type = "f16"; // "f16", "q8", "q4"
-    bool prewarm_mmap = false;
     bool spec_ngram = false;
-    bool turbo_max = false;
     std::string ssd_cache_dir;
     double vram_budget_gb = 0.0;
     double ram_budget_gb = 0.0;
@@ -90,6 +86,184 @@ struct HardwareAutoConfig {
     int default_top_k = 0;
     std::vector<std::string> reasons;
 };
+
+// Server/runtime CLI flags preserved across dashboard-initiated relaunches.
+struct ControlLaunchPreserveOpts {
+    std::string dashboard_cors_origin;
+    int max_seq_len = 0;
+    int max_chunk = 0;
+    int max_slots = 0;
+    std::string served_name;         // Only set when user explicitly passed --served-model-name
+    std::string otlp_endpoint;
+    double ssd_cache_gb = 0.0;
+    double kv_budget_gb = 0.0;
+    bool verbose = false;
+    bool loop_stop = true;
+    std::string loop_action;         // "stop" | "compact-hint" | "context-error"
+    bool loop_nudge = false;
+    int loop_tool_threshold = 3;
+    float default_min_p = 0.0f;
+    float dry_multiplier = 0.0f;
+    float dry_base = 1.75f;
+    int dry_allowed_length = 3;
+    int dry_penalty_last_n = 1024;
+    int default_thinking_budget = 0;
+    std::string prefill_mode;
+    bool tp_force = false;
+    std::string cpu_isa;
+    std::string dflash2_dir;
+    std::string draft_model_path;
+    int draft_k = 0;
+};
+
+// Strict Origin / Host parsing helpers (prevents prefix-match bypasses like http://localhost.attacker.com
+// and DNS-rebinding attacks against unauthenticated loopback endpoints).
+inline bool parse_port_str_strict(std::string_view p, int& out_port) {
+    if (p.empty() || p.size() > 5) return false;
+    int val = 0;
+    for (char c : p) {
+        if (c < '0' || c > '9') return false;
+        val = val * 10 + (c - '0');
+    }
+    if (val < 1 || val > 65535) return false;
+    out_port = val;
+    return true;
+}
+
+inline bool parse_host_port_strict(std::string_view authority, std::string& out_host_lower, int& out_port) {
+    out_host_lower.clear();
+    out_port = 0;
+    if (authority.empty() || authority.size() > 260) return false;
+    for (char c : authority) {
+        if ((unsigned char)c <= 0x20 || c == '/' || c == '?' || c == '#' || c == '@' || c == '\\') {
+            return false;
+        }
+    }
+    std::string_view host_part;
+    if (authority.front() == '[') {
+        size_t close_br = authority.find(']');
+        if (close_br == std::string_view::npos || close_br < 2) return false;
+        host_part = authority.substr(0, close_br + 1);
+        for (size_t i = 1; i < close_br; ++i) {
+            char c = authority[i];
+            bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                      (c >= 'A' && c <= 'F') || c == ':' || c == '.';
+            if (!ok) return false;
+        }
+        if (close_br + 1 < authority.size()) {
+            if (authority[close_br + 1] != ':') return false;
+            if (!parse_port_str_strict(authority.substr(close_br + 2), out_port)) return false;
+        }
+    } else {
+        size_t colon = authority.find(':');
+        if (colon != std::string_view::npos) {
+            if (authority.find(':', colon + 1) != std::string_view::npos) return false;
+            host_part = authority.substr(0, colon);
+            if (!parse_port_str_strict(authority.substr(colon + 1), out_port)) return false;
+        } else {
+            host_part = authority;
+        }
+        if (host_part.empty()) return false;
+        for (char c : host_part) {
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '.' || c == '-';
+            if (!ok) return false;
+        }
+    }
+    out_host_lower.resize(host_part.size());
+    for (size_t i = 0; i < host_part.size(); ++i) {
+        out_host_lower[i] = (char)std::tolower((unsigned char)host_part[i]);
+    }
+    return true;
+}
+
+inline bool parse_origin_strict(std::string_view origin, std::string& out_scheme,
+                                std::string& out_host_lower, int& out_port) {
+    out_scheme.clear();
+    out_host_lower.clear();
+    out_port = 0;
+    if (origin.empty()) return false;
+    std::string_view rest;
+    if (origin.size() > 7 &&
+        std::tolower((unsigned char)origin[0]) == 'h' &&
+        std::tolower((unsigned char)origin[1]) == 't' &&
+        std::tolower((unsigned char)origin[2]) == 't' &&
+        std::tolower((unsigned char)origin[3]) == 'p' &&
+        origin.substr(4, 3) == "://") {
+        out_scheme = "http";
+        rest = origin.substr(7);
+    } else if (origin.size() > 8 &&
+        std::tolower((unsigned char)origin[0]) == 'h' &&
+        std::tolower((unsigned char)origin[1]) == 't' &&
+        std::tolower((unsigned char)origin[2]) == 't' &&
+        std::tolower((unsigned char)origin[3]) == 'p' &&
+        std::tolower((unsigned char)origin[4]) == 's' &&
+        origin.substr(5, 3) == "://") {
+        out_scheme = "https";
+        rest = origin.substr(8);
+    } else {
+        return false;
+    }
+    return parse_host_port_strict(rest, out_host_lower, out_port);
+}
+
+inline bool is_loopback_host(std::string_view host_lower) {
+    return host_lower == "localhost" || host_lower == "127.0.0.1" || host_lower == "[::1]";
+}
+
+inline bool is_loopback_host_header(std::string_view host_hdr) {
+    std::string host_lower;
+    int port = 0;
+    if (!parse_host_port_strict(host_hdr, host_lower, port)) return false;
+    return is_loopback_host(host_lower);
+}
+
+inline bool is_loopback_origin(std::string_view origin) {
+    std::string scheme, host_lower;
+    int port = 0;
+    if (!parse_origin_strict(origin, scheme, host_lower, port)) return false;
+    return is_loopback_host(host_lower);
+}
+
+inline bool origin_matches_host_header(std::string_view origin, std::string_view host_hdr) {
+    std::string scheme, orig_host, req_host;
+    int orig_port = 0, req_port = 0;
+    if (!parse_origin_strict(origin, scheme, orig_host, orig_port)) return false;
+    if (!parse_host_port_strict(host_hdr, req_host, req_port)) return false;
+    if (orig_host != req_host) return false;
+    int eff_orig_port = (orig_port != 0) ? orig_port : (scheme == "https" ? 443 : 80);
+    int eff_req_port  = (req_port  != 0) ? req_port  : (scheme == "https" ? 443 : 80);
+    return eff_orig_port == eff_req_port;
+}
+
+// Standard Win32 CommandLineToArgvW argument quoting (UTF-8 version so it is testable on all OSes).
+// Never doubles ordinary path backslashes like C:\models\a.gguf; only doubles backslashes
+// immediately preceding a quote or the closing quote.
+inline std::string quote_win32_arg_utf8(const std::string& arg) {
+    bool need_quote = arg.empty() || arg.find_first_of(" \t\"") != std::string::npos;
+    if (!need_quote) return arg;
+    std::string out;
+    out.push_back('"');
+    size_t bs_count = 0;
+    for (char c : arg) {
+        if (c == '\\') {
+            ++bs_count;
+        } else if (c == '"') {
+            out.append(bs_count * 2 + 1, '\\');
+            out.push_back('"');
+            bs_count = 0;
+        } else {
+            if (bs_count > 0) {
+                out.append(bs_count, '\\');
+                bs_count = 0;
+            }
+            out.push_back(c);
+        }
+    }
+    if (bs_count > 0) out.append(bs_count * 2, '\\');
+    out.push_back('"');
+    return out;
+}
 
 // Check if an accepted TCP file descriptor is from loopback
 inline bool is_loopback_connection(int fd) {
@@ -236,6 +410,100 @@ inline bool is_strictly_inside_dir(const std::filesystem::path& base, const std:
     return true;
 }
 
+// Portable mirror of ink::parse_ssd_cache_dirs: splits a comma-separated --ssd-cache spec,
+// trims whitespace, drops empty entries and lexically normalized duplicates while keeping order.
+inline std::vector<std::string> split_ssd_cache_spec(const std::string& spec) {
+    std::vector<std::string> out;
+    std::vector<std::string> keys;
+    size_t pos = 0;
+    while (pos <= spec.size()) {
+        size_t comma = spec.find(',', pos);
+        if (comma == std::string::npos) comma = spec.size();
+        std::string item = spec.substr(pos, comma - pos);
+        size_t b = item.find_first_not_of(" \t\r\n");
+        size_t e = item.find_last_not_of(" \t\r\n");
+        item = (b == std::string::npos) ? std::string() : item.substr(b, e - b + 1);
+        if (!item.empty()) {
+            std::string key = std::filesystem::path(item).lexically_normal().string();
+            while (key.size() > 1 && (key.back() == '/' || key.back() == '\\')) key.pop_back();
+            if (std::find(keys.begin(), keys.end(), key) == keys.end()) {
+                keys.push_back(key);
+                out.push_back(item);
+            }
+        }
+        pos = comma + 1;
+    }
+    return out;
+}
+
+// Validates every comma-separated directory in req_spec individually against either
+// an entry from startup_spec or safe_ssd_root (models_dir/.warpgrid-ssd-cache).
+// Returns canonicalized comma-joined string in out_validated_spec.
+inline bool validate_ssd_cache_spec_allowlist(
+    const std::string& req_spec,
+    const std::string& startup_spec,
+    const std::filesystem::path& safe_ssd_root,
+    std::string& out_validated_spec,
+    std::string& err) {
+    out_validated_spec.clear();
+    if (req_spec.empty()) return true;
+
+    std::vector<std::string> req_entries = split_ssd_cache_spec(req_spec);
+    if (req_entries.empty()) {
+        err = "ssd_cache_dir contains no valid directory entries";
+        return false;
+    }
+
+    std::vector<std::filesystem::path> startup_canon;
+    for (const auto& s : split_ssd_cache_spec(startup_spec)) {
+        std::error_code ec;
+        auto cs = std::filesystem::weakly_canonical(s, ec);
+        if (!ec && !cs.empty()) startup_canon.push_back(cs);
+    }
+
+    std::vector<std::string> validated;
+    validated.reserve(req_entries.size());
+    for (const auto& entry : req_entries) {
+        if (entry.find("..") != std::string::npos) {
+            err = "ssd_cache_dir entry must not contain directory traversal '..'";
+            return false;
+        }
+        for (char c : entry) {
+            if ((unsigned char)c < 0x20 || c == 0x7f) {
+                err = "ssd_cache_dir entry contains invalid control characters";
+                return false;
+            }
+        }
+        std::error_code ec;
+        auto canon_entry = std::filesystem::weakly_canonical(entry, ec);
+        if (ec || canon_entry.empty()) {
+            err = "ssd_cache_dir entry could not be canonicalized";
+            return false;
+        }
+        bool allowed = false;
+        for (const auto& sc : startup_canon) {
+            if (canon_entry == sc) {
+                allowed = true;
+                break;
+            }
+        }
+        if (!allowed && !safe_ssd_root.empty() && is_strictly_inside_dir(safe_ssd_root, canon_entry)) {
+            allowed = true;
+        }
+        if (!allowed) {
+            err = "ssd_cache_dir not allowed: every entry must match a startup directory or reside inside models_dir/.warpgrid-ssd-cache";
+            return false;
+        }
+        validated.push_back(canon_entry.string());
+    }
+
+    for (size_t i = 0; i < validated.size(); ++i) {
+        if (i > 0) out_validated_spec += ",";
+        out_validated_spec += validated[i];
+    }
+    return true;
+}
+
 // Extracts shard index and total shards if matching *-00001-of-00004.gguf
 inline std::pair<int, int> parse_gguf_shard(const std::string& filename) {
     if (filename.size() < 20) return {0, 0};
@@ -260,6 +528,51 @@ inline std::pair<int, int> parse_gguf_shard(const std::string& filename) {
         }
     } catch (...) {}
     return {0, 0};
+}
+
+// Computes full on-disk model size, aggregating all shards for multi-shard GGUFs
+// (*-00001-of-0000N.gguf) and all .safetensors files in a SafeTensors directory.
+inline uint64_t compute_model_size_bytes(const std::string& model_path) {
+    if (model_path.empty()) return 0;
+    std::error_code ec;
+    std::filesystem::path mp(model_path);
+    if (std::filesystem::is_regular_file(mp, ec) && !ec) {
+        std::string fname = mp.filename().string();
+        auto [shard_idx, total_shards] = parse_gguf_shard(fname);
+        if (shard_idx > 0 && total_shards > 1) {
+            std::string prefix = fname.substr(0, fname.rfind("-of-") - 6);
+            uint64_t total = 0;
+            std::error_code ec_iter;
+            for (const auto& item : std::filesystem::directory_iterator(mp.parent_path(), ec_iter)) {
+                if (ec_iter) break;
+                std::error_code ec_f;
+                if (!item.is_regular_file(ec_f) || ec_f) continue;
+                std::string fn = item.path().filename().string();
+                auto [si, ts] = parse_gguf_shard(fn);
+                if (si > 0 && ts == total_shards && fn.substr(0, fn.rfind("-of-") - 6) == prefix) {
+                    std::error_code ec_sz;
+                    total += item.file_size(ec_sz);
+                }
+            }
+            if (total > 0) return total;
+        }
+        return std::filesystem::file_size(mp, ec);
+    }
+    if (std::filesystem::is_directory(mp, ec) && !ec) {
+        uint64_t total = 0;
+        std::error_code ec_iter;
+        for (const auto& item : std::filesystem::directory_iterator(mp, ec_iter)) {
+            if (ec_iter) break;
+            std::error_code ec_f;
+            if (!is_strictly_inside_dir(mp, item.path())) continue;
+            if (item.is_regular_file(ec_f) && !ec_f && item.path().extension() == ".safetensors") {
+                std::error_code ec_sz;
+                total += item.file_size(ec_sz);
+            }
+        }
+        return total;
+    }
+    return 0;
 }
 
 // Model family heuristic guessing
@@ -444,30 +757,26 @@ inline HardwareAutoConfig compute_recommended_config(
     HardwareAutoConfig cfg;
     cfg.mode = "auto";
 
-    // 1. CPU & Decode Threads
+    // 1. CPU Threads & Pinning
     int phys = std::max(1, hw.physical_cores);
     cfg.cpu_threads = phys;
-    cfg.decode_threads = phys;
-    cfg.cpu_pin = (cfg.decode_threads <= phys);
+    cfg.cpu_pin = (cfg.cpu_threads <= phys);
     if (cfg.cpu_pin) {
-        cfg.reasons.push_back("Pinning " + std::to_string(cfg.decode_threads) +
-                              " decode threads to physical cores for optimal cache locality");
+        cfg.reasons.push_back("Pinning " + std::to_string(cfg.cpu_threads) +
+                              " CPU threads to physical cores for optimal cache locality");
     } else {
-        cfg.reasons.push_back("Unpinning CPU workers because decode threads exceed physical cores");
+        cfg.reasons.push_back("Unpinning CPU workers because CPU threads exceed physical cores");
     }
 
     // 2. Vulkan GPU Offloading
     cfg.use_vulkan = hw.has_gpu;
     if (hw.has_gpu) {
         if (hw.is_uma_igpu) {
-            cfg.vk_prefill_min_t = 64;
-            cfg.reasons.push_back("Vulkan enabled on UMA iGPU: vk_prefill_min_t set to 64 to avoid small-tensor launch overhead");
+            cfg.reasons.push_back("Vulkan enabled on UMA iGPU for unified-memory projection offload");
         } else {
-            cfg.vk_prefill_min_t = 16;
-            cfg.reasons.push_back("Vulkan enabled on discrete GPU: vk_prefill_min_t set to 16 for high-throughput GEMM offload");
+            cfg.reasons.push_back("Vulkan enabled on discrete GPU for high-throughput GEMM offload");
         }
     } else {
-        cfg.vk_prefill_min_t = 0;
         cfg.reasons.push_back("Vulkan disabled: pure CPU execution selected (no GPU detected)");
     }
 
@@ -502,30 +811,13 @@ inline HardwareAutoConfig compute_recommended_config(
         cfg.reasons.push_back("KV cache set to F16: abundant memory headroom available for lossless precision");
     }
 
-    // 4. Prewarm MMAP
-    if (model_bytes > 0 && model_bytes < static_cast<uint64_t>(0.85 * (double)hw.ram_avail_bytes)) {
-        cfg.prewarm_mmap = true;
-        cfg.reasons.push_back("Prewarm mmap enabled: model fits comfortably in available RAM (<85% available)");
-    } else {
-        cfg.prewarm_mmap = false;
-        cfg.reasons.push_back("Prewarm mmap disabled: memory budget tight, avoiding OS page cache pressure");
-    }
-
-    // 5. Windows Turbo Max
-    cfg.turbo_max = hw.is_windows;
-    if (cfg.turbo_max) {
-        cfg.reasons.push_back("Turbo max enabled for Windows high-performance process scheduling");
-    } else {
-        cfg.reasons.push_back("Turbo max disabled on POSIX/Linux host");
-    }
-
-    // 6. Speculative N-gram
+    // 4. Speculative N-gram
     if (hw.has_gpu || phys >= 4) {
         cfg.spec_ngram = true;
         cfg.reasons.push_back("Speculative n-gram decoding enabled: zero-VRAM acceleration for repetitive tokens");
     }
 
-    // 7. Sampling defaults
+    // 5. Sampling defaults
     if (is_outlier) {
         cfg.default_temp = 0.7f;
         cfg.default_top_p = 0.8f;
@@ -549,7 +841,8 @@ inline std::vector<std::string> build_launch_argv(
     int port,
     bool dashboard_enabled,
     const std::string& models_dir,
-    const std::string& /* api_key */ = "") {
+    const std::string& /* api_key */ = "",
+    const ControlLaunchPreserveOpts& preserve = {}) {
     std::vector<std::string> argv;
     argv.push_back(exe_path.empty() ? "./warpgrid" : exe_path);
     argv.push_back("--model");
@@ -560,19 +853,109 @@ inline std::vector<std::string> build_launch_argv(
     if (dashboard_enabled) {
         argv.push_back("--dashboard");
     }
+    if (!preserve.dashboard_cors_origin.empty()) {
+        argv.push_back("--dashboard-cors-origin");
+        argv.push_back(preserve.dashboard_cors_origin);
+    }
     if (!models_dir.empty()) {
         argv.push_back("--models-dir");
         argv.push_back(models_dir);
     }
+    if (preserve.max_seq_len > 0) {
+        argv.push_back("--max-seq-len");
+        argv.push_back(std::to_string(preserve.max_seq_len));
+    }
+    if (preserve.max_chunk > 0) {
+        argv.push_back("--max-chunk");
+        argv.push_back(std::to_string(preserve.max_chunk));
+    }
+    if (preserve.max_slots > 0) {
+        argv.push_back("--max-slots");
+        argv.push_back(std::to_string(preserve.max_slots));
+    }
+    if (!preserve.served_name.empty()) {
+        argv.push_back("--served-model-name");
+        argv.push_back(preserve.served_name);
+    }
+    if (!preserve.otlp_endpoint.empty()) {
+        argv.push_back("--otlp-endpoint");
+        argv.push_back(preserve.otlp_endpoint);
+    }
+    if (preserve.verbose) {
+        argv.push_back("--verbose");
+    }
+    if (!preserve.loop_stop) {
+        argv.push_back("--no-loop-stop");
+    }
+    if (!preserve.loop_action.empty() && preserve.loop_action != "stop") {
+        argv.push_back("--loop-action");
+        argv.push_back(preserve.loop_action);
+    }
+    if (preserve.loop_nudge) {
+        argv.push_back("--loop-nudge");
+    }
+    if (preserve.loop_tool_threshold != 3 && preserve.loop_tool_threshold >= 2) {
+        argv.push_back("--loop-tool-threshold");
+        argv.push_back(std::to_string(preserve.loop_tool_threshold));
+    }
+    if (preserve.default_min_p > 0.0f) {
+        argv.push_back("--default-min-p");
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.4f", std::clamp(preserve.default_min_p, 0.0f, 1.0f));
+        argv.push_back(buf);
+    }
+    if (preserve.dry_multiplier > 0.0f) {
+        char buf[32];
+        argv.push_back("--dry-multiplier");
+        std::snprintf(buf, sizeof(buf), "%.4f", std::clamp(preserve.dry_multiplier, 0.0f, 100.0f));
+        argv.push_back(buf);
+        argv.push_back("--dry-base");
+        std::snprintf(buf, sizeof(buf), "%.4f", std::clamp(preserve.dry_base, 1.0f, 10.0f));
+        argv.push_back(buf);
+        argv.push_back("--dry-allowed-length");
+        argv.push_back(std::to_string(std::clamp(preserve.dry_allowed_length, 1, 64)));
+        argv.push_back("--dry-penalty-last-n");
+        argv.push_back(std::to_string(std::clamp(preserve.dry_penalty_last_n, 0, 8192)));
+    }
+    if (preserve.default_thinking_budget > 0) {
+        argv.push_back("--default-thinking-budget");
+        argv.push_back(std::to_string(preserve.default_thinking_budget));
+    }
+    if (!preserve.prefill_mode.empty() && preserve.prefill_mode != "exact") {
+        argv.push_back("--prefill-mode");
+        argv.push_back(preserve.prefill_mode);
+    }
+    if (preserve.tp_force) {
+        argv.push_back("--tp-force");
+    }
+    if (!preserve.cpu_isa.empty() && preserve.cpu_isa != "auto") {
+        argv.push_back("--cpu-isa");
+        argv.push_back(preserve.cpu_isa);
+    }
+    if (!preserve.dflash2_dir.empty()) {
+        argv.push_back("--dflash2");
+        argv.push_back(preserve.dflash2_dir);
+    }
+    if (!preserve.draft_model_path.empty()) {
+        argv.push_back("--draft-model");
+        argv.push_back(preserve.draft_model_path);
+    }
+    if (preserve.draft_k > 0) {
+        argv.push_back("--draft-k");
+        argv.push_back(std::to_string(preserve.draft_k));
+    }
+    if (preserve.kv_budget_gb > 0.0) {
+        argv.push_back("--kv-budget-gb");
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.2f", std::clamp(preserve.kv_budget_gb, 0.1, 4096.0));
+        argv.push_back(buf);
+    }
+
     argv.push_back("--control-mode");
     argv.push_back(cfg.mode == "expert" ? "expert" : "auto");
     if (cfg.cpu_threads > 0) {
         argv.push_back("--cpu-threads");
         argv.push_back(std::to_string(std::clamp(cfg.cpu_threads, 1, 256)));
-    }
-    if (cfg.decode_threads > 0) {
-        argv.push_back("--decode-threads");
-        argv.push_back(std::to_string(std::clamp(cfg.decode_threads, 1, 256)));
     }
     if (cfg.cpu_pin) {
         argv.push_back("--cpu-pin");
@@ -589,30 +972,24 @@ inline std::vector<std::string> build_launch_argv(
             argv.push_back("--vulkan-devices");
             argv.push_back(cfg.vulkan_devices);
         }
-        if (cfg.vk_prefill_min_t > 0) {
-            argv.push_back("--vk-prefill-min-t");
-            argv.push_back(std::to_string(std::clamp(cfg.vk_prefill_min_t, 1, 8192)));
-        }
     }
     if (cfg.kv_type == "q8") {
         argv.push_back("--kv-q8");
     } else if (cfg.kv_type == "q4") {
         argv.push_back("--kv-int4");
     }
-    if (cfg.prewarm_mmap) {
-        argv.push_back("--prewarm-mmap");
-    } else {
-        argv.push_back("--no-prewarm-mmap");
-    }
     if (cfg.spec_ngram) {
         argv.push_back("--spec-ngram");
-    }
-    if (cfg.turbo_max) {
-        argv.push_back("--turbo-max");
     }
     if (!cfg.ssd_cache_dir.empty()) {
         argv.push_back("--ssd-cache");
         argv.push_back(cfg.ssd_cache_dir);
+        if (preserve.ssd_cache_gb > 0.0) {
+            argv.push_back("--ssd-cache-gb");
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.2f", std::clamp(preserve.ssd_cache_gb, 0.1, 65536.0));
+            argv.push_back(buf);
+        }
     }
     if (cfg.vram_budget_gb > 0.0) {
         argv.push_back("--vram-budget");
@@ -665,16 +1042,12 @@ inline std::string local_models_to_json(const std::string& models_dir, const std
 inline std::string auto_config_to_json_fields(const HardwareAutoConfig& cfg) {
     std::string out = "\"mode\":" + json::escape_str(cfg.mode) +
         ",\"cpu_threads\":" + std::to_string(cfg.cpu_threads) +
-        ",\"decode_threads\":" + std::to_string(cfg.decode_threads) +
         ",\"cpu_pin\":" + (cfg.cpu_pin ? "true" : "false") +
         ",\"use_vulkan\":" + (cfg.use_vulkan ? "true" : "false") +
         ",\"vulkan_device\":" + json::escape_str(cfg.vulkan_device) +
         ",\"vulkan_devices\":" + json::escape_str(cfg.vulkan_devices) +
-        ",\"vk_prefill_min_t\":" + std::to_string(cfg.vk_prefill_min_t) +
         ",\"kv_type\":" + json::escape_str(cfg.kv_type) +
-        ",\"prewarm_mmap\":" + (cfg.prewarm_mmap ? "true" : "false") +
         ",\"spec_ngram\":" + (cfg.spec_ngram ? "true" : "false") +
-        ",\"turbo_max\":" + (cfg.turbo_max ? "true" : "false") +
         ",\"ssd_cache_dir\":" + json::escape_str(cfg.ssd_cache_dir) +
         ",\"vram_budget_gb\":" + std::to_string(cfg.vram_budget_gb) +
         ",\"ram_budget_gb\":" + std::to_string(cfg.ram_budget_gb) +
@@ -750,9 +1123,6 @@ inline bool parse_launch_request_json(
         if (root.contains("cpu_threads") && root["cpu_threads"].is_number()) {
             out_cfg.cpu_threads = std::clamp(root["cpu_threads"].as_int(), 0, 512);
         }
-        if (root.contains("decode_threads") && root["decode_threads"].is_number()) {
-            out_cfg.decode_threads = std::clamp(root["decode_threads"].as_int(), 0, 512);
-        }
         if (root.contains("cpu_pin") && root["cpu_pin"].is_bool()) {
             out_cfg.cpu_pin = root["cpu_pin"].as_bool();
         }
@@ -779,23 +1149,14 @@ inline bool parse_launch_request_json(
                 out_cfg.vulkan_devices = devs;
             }
         }
-        if (root.contains("vk_prefill_min_t") && root["vk_prefill_min_t"].is_number()) {
-            out_cfg.vk_prefill_min_t = std::clamp(root["vk_prefill_min_t"].as_int(), 0, 8192);
-        }
         if (root.contains("kv_type") && root["kv_type"].is_string()) {
             std::string kt = root["kv_type"].as_str();
             if (kt == "q8" || kt == "q4" || kt == "f16") {
                 out_cfg.kv_type = kt;
             }
         }
-        if (root.contains("prewarm_mmap") && root["prewarm_mmap"].is_bool()) {
-            out_cfg.prewarm_mmap = root["prewarm_mmap"].as_bool();
-        }
         if (root.contains("spec_ngram") && root["spec_ngram"].is_bool()) {
             out_cfg.spec_ngram = root["spec_ngram"].as_bool();
-        }
-        if (root.contains("turbo_max") && root["turbo_max"].is_bool()) {
-            out_cfg.turbo_max = root["turbo_max"].as_bool();
         }
         if (root.contains("ssd_cache_dir") && root["ssd_cache_dir"].is_string()) {
             std::string scd = root["ssd_cache_dir"].as_str();

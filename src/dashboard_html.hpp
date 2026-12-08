@@ -208,13 +208,7 @@ tbody tr:hover{background:#f8fbfa}
               <input type="checkbox" id="wg-exp-cpu-pin"> Pin CPU Threads
             </label>
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:500">
-              <input type="checkbox" id="wg-exp-prewarm-mmap"> Prewarm MMAP
-            </label>
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:500">
               <input type="checkbox" id="wg-exp-spec-ngram"> Speculative N-Gram
-            </label>
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:500">
-              <input type="checkbox" id="wg-exp-turbo-max"> Windows Turbo Max
             </label>
           </div>
 
@@ -232,16 +226,8 @@ tbody tr:hover{background:#f8fbfa}
               <input type="text" id="wg-exp-vulkan-devices" placeholder="auto, all, 0,1, etc.">
             </div>
             <div style="display:flex;flex-direction:column;gap:4px">
-              <label for="wg-exp-vk-prefill-min-t" style="font-size:12px;color:var(--muted)">Vulkan Prefill Min Tokens:</label>
-              <input type="text" id="wg-exp-vk-prefill-min-t" placeholder="16">
-            </div>
-            <div style="display:flex;flex-direction:column;gap:4px">
               <label for="wg-exp-cpu-threads" style="font-size:12px;color:var(--muted)">CPU Threads:</label>
               <input type="text" id="wg-exp-cpu-threads" placeholder="auto (0)">
-            </div>
-            <div style="display:flex;flex-direction:column;gap:4px">
-              <label for="wg-exp-decode-threads" style="font-size:12px;color:var(--muted)">Decode Threads:</label>
-              <input type="text" id="wg-exp-decode-threads" placeholder="auto (0)">
             </div>
             <div style="display:flex;flex-direction:column;gap:4px">
               <label for="wg-exp-ssd-cache-dir" style="font-size:12px;color:var(--muted)">SSD Cache Dir:</label>
@@ -1036,6 +1022,7 @@ tbody tr:hover{background:#f8fbfa}
     renderMetricsText();
     renderAll();
     if (document.getElementById("view-metrics").classList.contains("active")) fetchMetricsText();
+    refreshControlPlaneForSelectedNode();
   });
 
   document.getElementById("pause-btn").addEventListener("click", function(ev){
@@ -1097,6 +1084,7 @@ tbody tr:hover{background:#f8fbfa}
       saveNodes();
       rebuildNodeSelect();
       renderAll();
+      refreshControlPlaneForSelectedNode();
       return;
     }
     const editId = ev.target.getAttribute("data-edit-key");
@@ -1109,6 +1097,7 @@ tbody tr:hover{background:#f8fbfa}
         saveNodes();
         renderCfgNodes();
         restartTimer();
+        refreshControlPlaneForSelectedNode();
       }
     }
   });
@@ -1116,6 +1105,27 @@ tbody tr:hover{background:#f8fbfa}
   let localModels = [];
   let controlConfig = null;
   let currentControlMode = "auto";
+  let controlFetchGen = 0;
+
+  function clearControlPlaneState(){
+    localModels = [];
+    controlConfig = null;
+    const sel = document.getElementById("wg-model-select");
+    while (sel.firstChild) sel.removeChild(sel.firstChild);
+    document.getElementById("wg-model-info-badge").textContent = "—";
+    document.getElementById("wg-model-badge").textContent = "Active: —";
+    document.getElementById("wg-auto-hw-summary").textContent = "Detecting hardware…";
+    const reasonsUl = document.getElementById("wg-auto-reasons");
+    while (reasonsUl.firstChild) reasonsUl.removeChild(reasonsUl.firstChild);
+    setControlBanner("", false);
+  }
+
+  function refreshControlPlaneForSelectedNode(){
+    controlFetchGen++;
+    clearControlPlaneState();
+    fetchLocalModels(controlFetchGen);
+    fetchControlConfig(controlFetchGen);
+  }
 
   function setControlBanner(msg, isErr){
     const b = document.getElementById("wg-control-status");
@@ -1164,14 +1174,10 @@ tbody tr:hover{background:#f8fbfa}
     if (!cfg) return;
     document.getElementById("wg-exp-use-vulkan").checked = !!cfg.use_vulkan;
     document.getElementById("wg-exp-cpu-pin").checked = !!cfg.cpu_pin;
-    document.getElementById("wg-exp-prewarm-mmap").checked = !!cfg.prewarm_mmap;
     document.getElementById("wg-exp-spec-ngram").checked = !!cfg.spec_ngram;
-    document.getElementById("wg-exp-turbo-max").checked = !!cfg.turbo_max;
     if (cfg.kv_type) document.getElementById("wg-exp-kv-type").value = cfg.kv_type;
     document.getElementById("wg-exp-vulkan-devices").value = cfg.vulkan_devices || "";
-    document.getElementById("wg-exp-vk-prefill-min-t").value = cfg.vk_prefill_min_t ? String(cfg.vk_prefill_min_t) : "";
     document.getElementById("wg-exp-cpu-threads").value = cfg.cpu_threads ? String(cfg.cpu_threads) : "";
-    document.getElementById("wg-exp-decode-threads").value = cfg.decode_threads ? String(cfg.decode_threads) : "";
     document.getElementById("wg-exp-ssd-cache-dir").value = cfg.ssd_cache_dir || "";
     document.getElementById("wg-exp-vram-budget-gb").value = cfg.vram_budget_gb ? String(cfg.vram_budget_gb) : "";
     document.getElementById("wg-exp-ram-budget-gb").value = cfg.ram_budget_gb ? String(cfg.ram_budget_gb) : "";
@@ -1180,7 +1186,8 @@ tbody tr:hover{background:#f8fbfa}
     document.getElementById("wg-exp-default-top-k").value = String(cfg.default_top_k != null ? cfg.default_top_k : 0);
   }
 
-  async function fetchLocalModels(){
+  async function fetchLocalModels(gen){
+    const reqGen = (gen !== undefined) ? gen : controlFetchGen;
     try {
       const activeNode = selectedNodeId === "all" ? nodes[0] : (nodes.find(n => n.id === selectedNodeId) || nodes[0]);
       if (!activeNode) return;
@@ -1188,8 +1195,16 @@ tbody tr:hover{background:#f8fbfa}
       const headers = {};
       if (activeNode.apiKey) headers["Authorization"] = "Bearer " + activeNode.apiKey;
       const resp = await fetch(base + "/api/models/local", { headers });
-      if (!resp.ok) return;
+      if (reqGen !== controlFetchGen) return;
+      if (!resp.ok) {
+        localModels = [];
+        const sel = document.getElementById("wg-model-select");
+        while (sel.firstChild) sel.removeChild(sel.firstChild);
+        updateModelBadge();
+        return;
+      }
       const data = await resp.json();
+      if (reqGen !== controlFetchGen) return;
       localModels = data.models || [];
       const sel = document.getElementById("wg-model-select");
       const prevVal = sel.value;
@@ -1214,7 +1229,8 @@ tbody tr:hover{background:#f8fbfa}
     } catch(e){}
   }
 
-  async function fetchControlConfig(){
+  async function fetchControlConfig(gen){
+    const reqGen = (gen !== undefined) ? gen : controlFetchGen;
     try {
       const activeNode = selectedNodeId === "all" ? nodes[0] : (nodes.find(n => n.id === selectedNodeId) || nodes[0]);
       if (!activeNode) return;
@@ -1222,8 +1238,10 @@ tbody tr:hover{background:#f8fbfa}
       const headers = {};
       if (activeNode.apiKey) headers["Authorization"] = "Bearer " + activeNode.apiKey;
       const resp = await fetch(base + "/api/config", { headers });
+      if (reqGen !== controlFetchGen) return;
       if (!resp.ok) return;
       const data = await resp.json();
+      if (reqGen !== controlFetchGen) return;
       controlConfig = data;
 
       const hw = data.hardware || {};
@@ -1271,17 +1289,11 @@ tbody tr:hover{background:#f8fbfa}
     if (currentControlMode === "expert") {
       payload.use_vulkan = document.getElementById("wg-exp-use-vulkan").checked;
       payload.cpu_pin = document.getElementById("wg-exp-cpu-pin").checked;
-      payload.prewarm_mmap = document.getElementById("wg-exp-prewarm-mmap").checked;
       payload.spec_ngram = document.getElementById("wg-exp-spec-ngram").checked;
-      payload.turbo_max = document.getElementById("wg-exp-turbo-max").checked;
       payload.kv_type = document.getElementById("wg-exp-kv-type").value;
       payload.vulkan_devices = document.getElementById("wg-exp-vulkan-devices").value.trim();
-      const ptf = parseInt(document.getElementById("wg-exp-vk-prefill-min-t").value, 10);
-      if (!isNaN(ptf)) payload.vk_prefill_min_t = ptf;
       const ct = parseInt(document.getElementById("wg-exp-cpu-threads").value, 10);
       if (!isNaN(ct)) payload.cpu_threads = ct;
-      const dt = parseInt(document.getElementById("wg-exp-decode-threads").value, 10);
-      if (!isNaN(dt)) payload.decode_threads = dt;
       payload.ssd_cache_dir = document.getElementById("wg-exp-ssd-cache-dir").value.trim();
       const vb = parseFloat(document.getElementById("wg-exp-vram-budget-gb").value);
       if (!isNaN(vb)) payload.vram_budget_gb = vb;

@@ -91,6 +91,7 @@ struct GenericRunOptions {
     std::string models_dir;
     std::string exe_path;
     ink::HardwareAutoConfig current_cfg;
+    ink::ControlLaunchPreserveOpts preserve_opts;
 };
 
 static std::string get_self_exe_path(const char* argv0) {
@@ -141,17 +142,11 @@ static void execute_relaunch(const std::vector<std::string>& argv) {
     std::wstring cmdline;
     for (size_t i = 0; i < argv.size(); ++i) {
         if (i > 0) cmdline += L" ";
-        int wlen = MultiByteToWideChar(CP_UTF8, 0, argv[i].c_str(), -1, NULL, 0);
+        std::string quoted = ink::quote_win32_arg_utf8(argv[i]);
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, quoted.c_str(), -1, NULL, 0);
         std::wstring warg(wlen > 0 ? wlen - 1 : 0, L'\0');
-        if (wlen > 0) MultiByteToWideChar(CP_UTF8, 0, argv[i].c_str(), -1, warg.data(), wlen);
-        bool need_quote = warg.find(L' ') != std::wstring::npos || warg.find(L'\t') != std::wstring::npos || warg.empty();
-        if (need_quote) cmdline += L"\"";
-        for (wchar_t wc : warg) {
-            if (wc == L'"') cmdline += L"\\\"";
-            else if (wc == L'\\') cmdline += L"\\\\";
-            else cmdline += wc;
-        }
-        if (need_quote) cmdline += L"\"";
+        if (wlen > 0) MultiByteToWideChar(CP_UTF8, 0, quoted.c_str(), -1, warg.data(), wlen);
+        cmdline += warg;
     }
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -167,185 +162,199 @@ static void execute_relaunch(const std::vector<std::string>& argv) {
 #endif
 }
 
+static void perform_relaunch_with_key(const std::vector<std::string>& pending_relaunch,
+                                      const std::string& api_key_to_preserve) {
+    if (pending_relaunch.empty()) return;
+    if (!api_key_to_preserve.empty()) {
+#if !defined(_WIN32)
+        ::setenv("WARPGRID_API_KEY", api_key_to_preserve.c_str(), 1);
+#else
+        _putenv_s("WARPGRID_API_KEY", api_key_to_preserve.c_str());
+#endif
+    }
+    execute_relaunch(pending_relaunch);
+}
+
 // GGUF / non-Inkling, non-Qwen4 checkpoints: portable multi-threaded CPU engine (GenericTransformerModel).
 int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
-    ink::GenericTransformerModel model;
-    model.kv_type = o.kv_int4 ? ink::KvCacheType::Q4 : (o.kv_q8 ? ink::KvCacheType::Q8 : ink::KvCacheType::F16);
-    model.n_threads = o.cpu_threads;
-    model.cpu_pin = o.cpu_pin;
-    model.use_vulkan = o.use_vulkan;
-    model.vulkan_device = o.vulkan_device;
-    model.vulkan_devices = o.vulkan_devices;
-    model.tp_force = o.tp_force;
-    model.vulkan_budget_gb = o.vulkan_budget_gb;
-    model.ram_budget_gb = o.ram_budget_gb;
-    model.kv_budget_gb = o.kv_budget_gb;
-    model.ssd_cache_dir = o.ssd_cache_dir;
-    model.ssd_cache_gb = o.ssd_cache_gb;
-    model.draft_model_path = o.draft_model_path;
-    model.spec_ngram = o.spec_ngram;
-    model.draft_k = o.draft_k;
-    model.load(o.model_path, o.max_seq, o.max_chunk, o.max_slots);
-
-    ink::Tokenizer tok;
-    ink::configure_tokenizer_from_gguf(model.gguf, model.family_info, tok);
-    if (o.served_name.empty() || o.served_name == "Inkling-2-Mini") o.served_name = model.cfg.name;
-    fprintf(stderr, "[warpgrid] Generic engine: family=%s (detected from %s as %s), chat template=%d\n",
-            ink::model_family_name(model.family_info.family),
-            fam.source == ink::ModelSource::Gguf ? "GGUF" : "config.json", ink::model_family_name(fam.family),
-            (int)tok.chat_template);
-
-    if (o.bench_prefill > 0) {
-        std::vector<int32_t> ptoks(o.bench_prefill);
-        int vocab = std::max(2, model.cfg.n_vocab_tokens);
-        for (int i = 0; i < o.bench_prefill; ++i) ptoks[i] = (1000 + i % 5000) % vocab;
-        model.reset_cache();
-        if (o.profile_mode) { model.reset_profile(); model.profile_stages = true; }
-        auto t0 = std::chrono::steady_clock::now();
-        int pos = 0;
-        while (pos < o.bench_prefill) {
-            int n = std::min(model.max_batch_tokens, o.bench_prefill - pos);
-            model.forward_and_greedy(ptoks.data() + pos, n, pos);
-            pos += n;
-        }
-        auto t1 = std::chrono::steady_clock::now();
-        if (o.profile_mode) model.print_profile();
-        double s = std::chrono::duration<double>(t1 - t0).count();
-        printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s, KV %.1f MB\n", o.bench_prefill,
-               model.max_batch_tokens, s, o.bench_prefill / s, model.kv_bytes_allocated() / 1e6);
-        return 0;
-    }
-
-    if (o.bench_mode) {
-        json::Value req;
-        req["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
-        req["messages"].type = json::Value::Array;
-        json::Value m;
-        m["role"] = json::Value{json::Value::String, false, 0, "user"};
-        m["content"] = json::Value{json::Value::String, false, 0, o.bench_prompt};
-        req["messages"].arr.push_back(std::move(m));
-        auto ids = tok.encode_chat(req);
-        fprintf(stderr, "[bench-generic] Prompt tokens: %zu\n", ids.size());
-        if ((int)ids.size() >= model.max_seq_len) throw std::runtime_error("prompt longer than --max-seq-len");
-
-        model.reset_cache();
-        if (o.profile_mode) { model.reset_profile(); model.profile_stages = true; }
-        auto t0 = std::chrono::steady_clock::now();
-        int32_t next_tok = 0;
-        for (int p = 0; p < (int)ids.size();) {
-            int n = std::min(model.max_batch_tokens, (int)ids.size() - p);
-            next_tok = model.forward_and_greedy(ids.data() + p, n, p);
-            p += n;
-        }
-        auto t1 = std::chrono::steady_clock::now();
-        double prefill_s = std::chrono::duration<double>(t1 - t0).count();
-
-        std::vector<int32_t> gen{next_tok};
-        int pos = (int)ids.size();
-        int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
-        auto td0 = std::chrono::steady_clock::now();
-        if (model.draft_k > 0) {
-            int32_t drafts[8], verify_in[8], verify_out[8];
-            while ((int)gen.size() < o.bench_tokens && pos < model.max_seq_len) {
-                if (tok.is_stop_token(next_tok)) break;
-                int cur_k = std::min({model.draft_k, o.bench_tokens - (int)gen.size(), model.max_seq_len - pos - 1});
-                if (cur_k <= 0) {
-                    next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
-                    gen.push_back(next_tok);
-                    break;
-                }
-                int n_draft = model.try_draft_tokens(next_tok, pos, cur_k, drafts, 0);
-                if (n_draft <= 0) {
-                    next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
-                    gen.push_back(next_tok);
-                    continue;
-                }
-                verify_in[0] = next_tok;
-                for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];
-                model.forward_verify_greedy(verify_in, n_draft + 1, pos, verify_out, 0);
-                int acc = 0;
-                for (int j = 0; j < n_draft; ++j) {
-                    if (verify_out[j] == drafts[j]) ++acc;
-                    else break;
-                }
-                int emitted = acc + 1;
-                model.commit_dspark_context(emitted, pos, 0);
-                spec_steps += 1;
-                spec_drafted += n_draft;
-                spec_accepted += acc;
-                bool hit_eos = false;
-                for (int j = 0; j < acc; ++j) {
-                    gen.push_back(drafts[j]);
-                    if (tok.is_stop_token(drafts[j])) { hit_eos = true; break; }
-                }
-                if (!hit_eos && (int)gen.size() < o.bench_tokens) {
-                    next_tok = verify_out[acc];
-                    gen.push_back(next_tok);
-                    if (tok.is_stop_token(next_tok)) hit_eos = true;
-                }
-                pos += emitted;
-                if (hit_eos) break;
-            }
-        } else {
-            for (int step = 1; step < o.bench_tokens && pos < model.max_seq_len; ++step) {
-                if (tok.is_stop_token(next_tok)) break;
-                next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
-                gen.push_back(next_tok);
-            }
-        }
-        auto td1 = std::chrono::steady_clock::now();
-        if (o.profile_mode) model.print_profile();
-        double dec_s = std::chrono::duration<double>(td1 - td0).count();
-        int dec_n = (int)gen.size() - 1;
-        printf("=== OUTPUT (%zu tokens) ===\n%s\n", gen.size(), tok.decode(gen, false).c_str());
-        printf("=== METRICS ===\n");
-        printf("Prefill: %zu tokens in %.3f s (%.1f tok/s)\n", ids.size(), prefill_s, ids.size() / prefill_s);
-        if (dec_n > 0) {
-            printf("Decode : %d tokens in %.3f s (%.2f tok/s, %.2f ms/tok)\n", dec_n, dec_s, dec_n / dec_s,
-                   (dec_s * 1000.0) / dec_n);
-        }
-        if (spec_steps > 0) {
-            printf("Spec   : %s k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step\n",
-                   model.has_draft_model() ? "draft-gguf" : "ngram-pld", model.draft_k,
-                   spec_steps, spec_accepted, spec_drafted,
-                   100.0 * spec_accepted / std::max(1, spec_drafted),
-                   (double)(spec_accepted + spec_steps) / spec_steps);
-        }
-        printf("KV     : %s, %.1f MB allocated (%.1f KB/token)\n", ink::kv_cache_type_name(model.kv_type),
-               model.kv_bytes_allocated() / 1e6, model.kv_bytes_per_token() / 1024.0);
-        return 0;
-    }
-
+    std::mutex relaunch_mu;
     std::vector<std::string> pending_relaunch;
     std::string api_key_to_preserve = o.api_key;
     {
-        ink::OpenAIServer<ink::GenericTransformerModel> server(
-            model, tok, o.served_name, o.port, o.otlp_endpoint, o.api_key,
-            o.default_temp, o.default_top_p, o.verbose, o.loop_stop, o.default_thinking_budget,
-            o.default_min_p, o.default_dry_multiplier, o.default_dry_base,
-            o.default_dry_allowed_length, o.default_dry_penalty_last_n, o.dashboard,
-            o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold,
-            o.default_top_k);
-        server.set_control_plane(o.models_dir, o.model_path, o.exe_path, o.current_cfg);
-        server.set_on_relaunch_request([&server, &pending_relaunch](const std::vector<std::string>& r_argv) {
-            pending_relaunch = r_argv;
-            std::thread([&server]() {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                server.stop();
-            }).detach();
-        });
-        server.run();
-    }
-    if (!pending_relaunch.empty()) {
-        if (!api_key_to_preserve.empty()) {
-#if !defined(_WIN32)
-            ::setenv("WARPGRID_API_KEY", api_key_to_preserve.c_str(), 1);
-#else
-            _putenv_s("WARPGRID_API_KEY", api_key_to_preserve.c_str());
-#endif
+        ink::GenericTransformerModel model;
+        model.kv_type = o.kv_int4 ? ink::KvCacheType::Q4 : (o.kv_q8 ? ink::KvCacheType::Q8 : ink::KvCacheType::F16);
+        model.n_threads = o.cpu_threads;
+        model.cpu_pin = o.cpu_pin;
+        model.use_vulkan = o.use_vulkan;
+        model.vulkan_device = o.vulkan_device;
+        model.vulkan_devices = o.vulkan_devices;
+        model.tp_force = o.tp_force;
+        model.vulkan_budget_gb = o.vulkan_budget_gb;
+        model.ram_budget_gb = o.ram_budget_gb;
+        model.kv_budget_gb = o.kv_budget_gb;
+        model.ssd_cache_dir = o.ssd_cache_dir;
+        model.ssd_cache_gb = o.ssd_cache_gb;
+        model.draft_model_path = o.draft_model_path;
+        model.spec_ngram = o.spec_ngram;
+        model.draft_k = o.draft_k;
+        model.load(o.model_path, o.max_seq, o.max_chunk, o.max_slots);
+
+        ink::Tokenizer tok;
+        ink::configure_tokenizer_from_gguf(model.gguf, model.family_info, tok);
+        if (o.served_name.empty() || o.served_name == "Inkling-2-Mini") o.served_name = model.cfg.name;
+        fprintf(stderr, "[warpgrid] Generic engine: family=%s (detected from %s as %s), chat template=%d\n",
+                ink::model_family_name(model.family_info.family),
+                fam.source == ink::ModelSource::Gguf ? "GGUF" : "config.json", ink::model_family_name(fam.family),
+                (int)tok.chat_template);
+
+        if (o.bench_prefill > 0) {
+            std::vector<int32_t> ptoks(o.bench_prefill);
+            int vocab = std::max(2, model.cfg.n_vocab_tokens);
+            for (int i = 0; i < o.bench_prefill; ++i) ptoks[i] = (1000 + i % 5000) % vocab;
+            model.reset_cache();
+            if (o.profile_mode) { model.reset_profile(); model.profile_stages = true; }
+            auto t0 = std::chrono::steady_clock::now();
+            int pos = 0;
+            while (pos < o.bench_prefill) {
+                int n = std::min(model.max_batch_tokens, o.bench_prefill - pos);
+                model.forward_and_greedy(ptoks.data() + pos, n, pos);
+                pos += n;
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            if (o.profile_mode) model.print_profile();
+            double s = std::chrono::duration<double>(t1 - t0).count();
+            printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s, KV %.1f MB\n", o.bench_prefill,
+                   model.max_batch_tokens, s, o.bench_prefill / s, model.kv_bytes_allocated() / 1e6);
+            return 0;
         }
-        execute_relaunch(pending_relaunch);
+
+        if (o.bench_mode) {
+            json::Value req;
+            req["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
+            req["messages"].type = json::Value::Array;
+            json::Value m;
+            m["role"] = json::Value{json::Value::String, false, 0, "user"};
+            m["content"] = json::Value{json::Value::String, false, 0, o.bench_prompt};
+            req["messages"].arr.push_back(std::move(m));
+            auto ids = tok.encode_chat(req);
+            fprintf(stderr, "[bench-generic] Prompt tokens: %zu\n", ids.size());
+            if ((int)ids.size() >= model.max_seq_len) throw std::runtime_error("prompt longer than --max-seq-len");
+
+            model.reset_cache();
+            if (o.profile_mode) { model.reset_profile(); model.profile_stages = true; }
+            auto t0 = std::chrono::steady_clock::now();
+            int32_t next_tok = 0;
+            for (int p = 0; p < (int)ids.size();) {
+                int n = std::min(model.max_batch_tokens, (int)ids.size() - p);
+                next_tok = model.forward_and_greedy(ids.data() + p, n, p);
+                p += n;
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            double prefill_s = std::chrono::duration<double>(t1 - t0).count();
+
+            std::vector<int32_t> gen{next_tok};
+            int pos = (int)ids.size();
+            int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
+            auto td0 = std::chrono::steady_clock::now();
+            if (model.draft_k > 0) {
+                int32_t drafts[8], verify_in[8], verify_out[8];
+                while ((int)gen.size() < o.bench_tokens && pos < model.max_seq_len) {
+                    if (tok.is_stop_token(next_tok)) break;
+                    int cur_k = std::min({model.draft_k, o.bench_tokens - (int)gen.size(), model.max_seq_len - pos - 1});
+                    if (cur_k <= 0) {
+                        next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
+                        gen.push_back(next_tok);
+                        break;
+                    }
+                    int n_draft = model.try_draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                    if (n_draft <= 0) {
+                        next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
+                        gen.push_back(next_tok);
+                        continue;
+                    }
+                    verify_in[0] = next_tok;
+                    for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];
+                    model.forward_verify_greedy(verify_in, n_draft + 1, pos, verify_out, 0);
+                    int acc = 0;
+                    for (int j = 0; j < n_draft; ++j) {
+                        if (verify_out[j] == drafts[j]) ++acc;
+                        else break;
+                    }
+                    int emitted = acc + 1;
+                    model.commit_dspark_context(emitted, pos, 0);
+                    spec_steps += 1;
+                    spec_drafted += n_draft;
+                    spec_accepted += acc;
+                    bool hit_eos = false;
+                    for (int j = 0; j < acc; ++j) {
+                        gen.push_back(drafts[j]);
+                        if (tok.is_stop_token(drafts[j])) { hit_eos = true; break; }
+                    }
+                    if (!hit_eos && (int)gen.size() < o.bench_tokens) {
+                        next_tok = verify_out[acc];
+                        gen.push_back(next_tok);
+                        if (tok.is_stop_token(next_tok)) hit_eos = true;
+                    }
+                    pos += emitted;
+                    if (hit_eos) break;
+                }
+            } else {
+                for (int step = 1; step < o.bench_tokens && pos < model.max_seq_len; ++step) {
+                    if (tok.is_stop_token(next_tok)) break;
+                    next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
+                    gen.push_back(next_tok);
+                }
+            }
+            auto td1 = std::chrono::steady_clock::now();
+            if (o.profile_mode) model.print_profile();
+            double dec_s = std::chrono::duration<double>(td1 - td0).count();
+            int dec_n = (int)gen.size() - 1;
+            printf("=== OUTPUT (%zu tokens) ===\n%s\n", gen.size(), tok.decode(gen, false).c_str());
+            printf("=== METRICS ===\n");
+            printf("Prefill: %zu tokens in %.3f s (%.1f tok/s)\n", ids.size(), prefill_s, ids.size() / prefill_s);
+            if (dec_n > 0) {
+                printf("Decode : %d tokens in %.3f s (%.2f tok/s, %.2f ms/tok)\n", dec_n, dec_s, dec_n / dec_s,
+                       (dec_s * 1000.0) / dec_n);
+            }
+            if (spec_steps > 0) {
+                printf("Spec   : %s k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step\n",
+                       model.has_draft_model() ? "draft-gguf" : "ngram-pld", model.draft_k,
+                       spec_steps, spec_accepted, spec_drafted,
+                       100.0 * spec_accepted / std::max(1, spec_drafted),
+                       (double)(spec_accepted + spec_steps) / spec_steps);
+            }
+            printf("KV     : %s, %.1f MB allocated (%.1f KB/token)\n", ink::kv_cache_type_name(model.kv_type),
+                   model.kv_bytes_allocated() / 1e6, model.kv_bytes_per_token() / 1024.0);
+            return 0;
+        }
+
+        {
+            ink::OpenAIServer<ink::GenericTransformerModel> server(
+                model, tok, o.served_name, o.port, o.otlp_endpoint, o.api_key,
+                o.default_temp, o.default_top_p, o.verbose, o.loop_stop, o.default_thinking_budget,
+                o.default_min_p, o.default_dry_multiplier, o.default_dry_base,
+                o.default_dry_allowed_length, o.default_dry_penalty_last_n, o.dashboard,
+                o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold,
+                o.default_top_k);
+            server.set_control_plane(o.models_dir, o.model_path, o.exe_path, o.current_cfg, o.preserve_opts);
+            server.set_on_relaunch_request([&server, &relaunch_mu, &pending_relaunch](const std::vector<std::string>& r_argv) {
+                {
+                    std::lock_guard<std::mutex> lk(relaunch_mu);
+                    pending_relaunch = r_argv;
+                }
+                server.request_stop();
+            });
+            server.run();
+        }
     }
+    // Both OpenAIServer (including all client/worker threads) and GenericTransformerModel
+    // have now been destroyed and their RAM/VRAM/mmap resources released.
+    std::vector<std::string> to_exec;
+    {
+        std::lock_guard<std::mutex> lk(relaunch_mu);
+        to_exec = std::move(pending_relaunch);
+    }
+    perform_relaunch_with_key(to_exec, api_key_to_preserve);
     return 0;
 }
 
@@ -830,15 +839,12 @@ int main(int argc, char** argv) {
     std::string bench_prompt = "What is 17 * 19? Reply with just the number.";
     std::string models_dir;
     std::string control_mode = "expert";
-    int decode_threads = 0;
-    bool prewarm_mmap = false;
-    bool turbo_max = false;
-    int vk_prefill_min_t = 0;
+    bool served_name_explicit = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
-        else if (a == "--served-model-name" && i + 1 < argc) served_name = argv[++i];
+        else if (a == "--served-model-name" && i + 1 < argc) { served_name = argv[++i]; served_name_explicit = true; }
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
         else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) max_seq = std::stoi(argv[++i]);
         else if (a == "--max-chunk" && i + 1 < argc) { max_chunk = std::stoi(argv[++i]); max_chunk_explicit = true; }
@@ -922,11 +928,6 @@ int main(int argc, char** argv) {
             std::string cm = argv[++i];
             control_mode = (cm == "auto") ? "auto" : "expert";
         }
-        else if (a == "--decode-threads" && i + 1 < argc) decode_threads = std::stoi(argv[++i]);
-        else if (a == "--prewarm-mmap") prewarm_mmap = true;
-        else if (a == "--no-prewarm-mmap") prewarm_mmap = false;
-        else if (a == "--turbo-max") turbo_max = true;
-        else if (a == "--vk-prefill-min-t" && i + 1 < argc) vk_prefill_min_t = std::stoi(argv[++i]);
         else if (a == "--help" || a == "-h") {
             fprintf(stderr,
                     "Usage: %s --model <snapshot_dir> [options]\n"
@@ -1024,6 +1025,50 @@ int main(int argc, char** argv) {
         models_dir = mp.parent_path().string();
         if (models_dir.empty()) models_dir = ".";
     }
+    const std::string self_exe_path = get_self_exe_path(argv[0]);
+    ink::HardwareAutoConfig current_ctrl_cfg;
+    current_ctrl_cfg.mode = control_mode;
+    current_ctrl_cfg.cpu_threads = cpu_threads;
+    current_ctrl_cfg.cpu_pin = cpu_pin;
+    current_ctrl_cfg.use_vulkan = use_vulkan;
+    current_ctrl_cfg.vulkan_device = vulkan_device;
+    current_ctrl_cfg.vulkan_devices = vulkan_devices;
+    current_ctrl_cfg.kv_type = kv_int4 ? "q4" : (kv_q8 ? "q8" : "f16");
+    current_ctrl_cfg.spec_ngram = spec_ngram;
+    current_ctrl_cfg.ssd_cache_dir = ssd_cache_dir;
+    current_ctrl_cfg.vram_budget_gb = vram_budget_gb;
+    current_ctrl_cfg.ram_budget_gb = ram_budget_gb;
+    current_ctrl_cfg.default_temp = default_temp;
+    current_ctrl_cfg.default_top_p = default_top_p;
+    current_ctrl_cfg.default_top_k = default_top_k;
+
+    ink::ControlLaunchPreserveOpts preserve_ctrl_opts;
+    preserve_ctrl_opts.dashboard_cors_origin = dashboard_cors_origin;
+    preserve_ctrl_opts.max_seq_len = max_seq;
+    preserve_ctrl_opts.max_chunk = max_chunk_explicit ? max_chunk : 0;
+    preserve_ctrl_opts.max_slots = max_slots_explicit ? max_slots : 0;
+    preserve_ctrl_opts.served_name = served_name_explicit ? served_name : "";
+    preserve_ctrl_opts.otlp_endpoint = otlp_endpoint;
+    preserve_ctrl_opts.ssd_cache_gb = ssd_cache_gb;
+    preserve_ctrl_opts.kv_budget_gb = kv_budget_gb;
+    preserve_ctrl_opts.verbose = verbose;
+    preserve_ctrl_opts.loop_stop = loop_stop;
+    preserve_ctrl_opts.loop_action = ink::loop_action_name(loop_action);
+    preserve_ctrl_opts.loop_nudge = loop_nudge;
+    preserve_ctrl_opts.loop_tool_threshold = loop_tool_threshold;
+    preserve_ctrl_opts.default_min_p = default_min_p;
+    preserve_ctrl_opts.dry_multiplier = default_dry_multiplier;
+    preserve_ctrl_opts.dry_base = default_dry_base;
+    preserve_ctrl_opts.dry_allowed_length = default_dry_allowed_length;
+    preserve_ctrl_opts.dry_penalty_last_n = default_dry_penalty_last_n;
+    preserve_ctrl_opts.default_thinking_budget = default_thinking_budget;
+    preserve_ctrl_opts.prefill_mode = prefill_mode;
+    preserve_ctrl_opts.tp_force = tp_force;
+    preserve_ctrl_opts.cpu_isa = cpu_isa;
+    preserve_ctrl_opts.dflash2_dir = dflash2_dir;
+    preserve_ctrl_opts.draft_model_path = draft_model_path;
+    preserve_ctrl_opts.draft_k = draft_k;
+
     const ink::PrefillScoutConfig scout_cfg = pm.scout;
     ink::PrefillScout prefill_scout(scout_cfg);
 
@@ -1048,226 +1093,270 @@ int main(int argc, char** argv) {
 #if !defined(WARPGRID_NO_CUDA)
         if (ink::Qwen4Config::is_qwen4_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "Qwen4-35B-A3B";
-            ink::Tokenizer tok;
-            std::string tok_path = model_dir + "/tokenizer.json";
-            if (!std::filesystem::exists(tok_path) && std::filesystem::exists(model_dir + "/tokenizer-compat/tokenizer.json")) {
-                tok_path = model_dir + "/tokenizer-compat/tokenizer.json";
-            }
-            tok.load(tok_path);
-            tok.set_chat_template(ink::Tokenizer::ChatTemplate::Qwen4);
+            std::mutex relaunch_mu;
+            std::vector<std::string> pending_relaunch;
+            {
+                ink::Tokenizer tok;
+                std::string tok_path = model_dir + "/tokenizer.json";
+                if (!std::filesystem::exists(tok_path) && std::filesystem::exists(model_dir + "/tokenizer-compat/tokenizer.json")) {
+                    tok_path = model_dir + "/tokenizer-compat/tokenizer.json";
+                }
+                tok.load(tok_path);
+                tok.set_chat_template(ink::Tokenizer::ChatTemplate::Qwen4);
 
-            ink::Qwen4Model qmodel;
-            qmodel.use_cuda_graph = !no_graph;
-            qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
+                ink::Qwen4Model qmodel;
+                qmodel.use_cuda_graph = !no_graph;
+                qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
-            qmodel.draft_nvfp4 = draft_nvfp4;
-            int q4_chunk = max_chunk_explicit ? max_chunk : 4096;
+                qmodel.draft_nvfp4 = draft_nvfp4;
+                int q4_chunk = max_chunk_explicit ? max_chunk : 4096;
 #elif defined(WARPGRID_METAL)
-            int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
-            qmodel.prefill_topk = std::max(0, prefill_topk);
-            qmodel.prefill_exact_tail = std::max(0, prefill_exact_tail);
-            qmodel.low_mem = low_mem;
-            qmodel.hybrid_moe = hybrid_moe;
-            qmodel.no_hybrid_moe = no_hybrid_moe;
-            qmodel.vram_budget_gb = vram_budget_gb;
-            qmodel.ssd_cache_dir = ssd_cache_dir;
-            qmodel.ssd_cache_gb = ssd_cache_gb;
+                int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
+                qmodel.prefill_topk = std::max(0, prefill_topk);
+                qmodel.prefill_exact_tail = std::max(0, prefill_exact_tail);
+                qmodel.low_mem = low_mem;
+                qmodel.hybrid_moe = hybrid_moe;
+                qmodel.no_hybrid_moe = no_hybrid_moe;
+                qmodel.vram_budget_gb = vram_budget_gb;
+                qmodel.ssd_cache_dir = ssd_cache_dir;
+                qmodel.ssd_cache_gb = ssd_cache_gb;
 #else
-            int q4_chunk = max_chunk;
+                int q4_chunk = max_chunk;
 #endif
-            qmodel.dflash2_dir = dflash2_dir;
-            qmodel.draft_k = draft_k;
-            qmodel.tp_size = tp_size;
-            qmodel.tp_rank = tp_rank;
-            qmodel.tp_master = tp_master;
-            qmodel.load(model_dir, max_seq, q4_chunk, max_slots);
+                qmodel.dflash2_dir = dflash2_dir;
+                qmodel.draft_k = draft_k;
+                qmodel.tp_size = tp_size;
+                qmodel.tp_rank = tp_rank;
+                qmodel.tp_master = tp_master;
+                qmodel.load(model_dir, max_seq, q4_chunk, max_slots);
 
-            if (tp_size > 1 && tp_rank > 0) {
-                qmodel.run_tp_worker_loop();
-                return 0;
-            }
+                if (tp_size > 1 && tp_rank > 0) {
+                    qmodel.run_tp_worker_loop();
+                    return 0;
+                }
 
-            if (bench_prefill > 0) {
-                std::vector<int32_t> ptoks(bench_prefill);
-                for (int i = 0; i < bench_prefill; ++i) ptoks[i] = 1000 + (i % 5000);
-                int orig_bench_prefill = bench_prefill;
-                if (prefill_scout.enabled()) {
-                    auto sr = prefill_scout.prune(ptoks);
-                    if (sr.applied) {
-                        ptoks = std::move(sr.pruned_tokens);
+                if (bench_prefill > 0) {
+                    std::vector<int32_t> ptoks(bench_prefill);
+                    for (int i = 0; i < bench_prefill; ++i) ptoks[i] = 1000 + (i % 5000);
+                    int orig_bench_prefill = bench_prefill;
+                    if (prefill_scout.enabled()) {
+                        auto sr = prefill_scout.prune(ptoks);
+                        if (sr.applied) {
+                            ptoks = std::move(sr.pruned_tokens);
+                        }
                     }
-                }
-                int eff_prefill = (int)ptoks.size();
-                qmodel.reset_cache();
-                if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
-                auto t0 = std::chrono::steady_clock::now();
-                int step_chunk = qmodel.max_batch_tokens;
+                    int eff_prefill = (int)ptoks.size();
+                    qmodel.reset_cache();
+                    if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
+                    auto t0 = std::chrono::steady_clock::now();
+                    int step_chunk = qmodel.max_batch_tokens;
 #if defined(WARPGRID_METAL)
-                step_chunk = std::max(step_chunk, qmodel.prefill_mega_chunk_size());
+                    step_chunk = std::max(step_chunk, qmodel.prefill_mega_chunk_size());
 #endif
-                int pos = 0;
-                while (pos < eff_prefill) {
-                    int n = std::min(step_chunk, eff_prefill - pos);
+                    int pos = 0;
+                    while (pos < eff_prefill) {
+                        int n = std::min(step_chunk, eff_prefill - pos);
 #if defined(WARPGRID_METAL)
-                    qmodel.set_prefill_tail_remaining(eff_prefill - (pos + n));
+                        qmodel.set_prefill_tail_remaining(eff_prefill - (pos + n));
 #endif
-                    qmodel.forward_and_greedy(ptoks.data() + pos, n, pos);
-                    pos += n;
+                        qmodel.forward_and_greedy(ptoks.data() + pos, n, pos);
+                        pos += n;
+                    }
+                    auto t1 = std::chrono::steady_clock::now();
+                    if (profile_mode) { qmodel.print_profile(); qmodel.profile_stages = false; }
+                    double s = std::chrono::duration<double>(t1 - t0).count();
+                    if (eff_prefill != orig_bench_prefill) {
+                        printf("Prefill %d -> %d tokens (scout=%.2fx, chunk=%d): %.3f s -> %.1f eff tok/s (%.1f raw tok/s)\n",
+                               orig_bench_prefill, eff_prefill, (double)orig_bench_prefill / (double)eff_prefill,
+                               step_chunk, s, orig_bench_prefill / s, eff_prefill / s);
+                    } else {
+                        printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
+                               bench_prefill, step_chunk, s, bench_prefill / s);
+                    }
+                    qmodel.shutdown_tp_workers();
+                    return 0;
                 }
-                auto t1 = std::chrono::steady_clock::now();
-                if (profile_mode) { qmodel.print_profile(); qmodel.profile_stages = false; }
-                double s = std::chrono::duration<double>(t1 - t0).count();
-                if (eff_prefill != orig_bench_prefill) {
-                    printf("Prefill %d -> %d tokens (scout=%.2fx, chunk=%d): %.3f s -> %.1f eff tok/s (%.1f raw tok/s)\n",
-                           orig_bench_prefill, eff_prefill, (double)orig_bench_prefill / (double)eff_prefill,
-                           step_chunk, s, orig_bench_prefill / s, eff_prefill / s);
-                } else {
-                    printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
-                           bench_prefill, step_chunk, s, bench_prefill / s);
-                }
-                qmodel.shutdown_tp_workers();
-                return 0;
-            }
 
-            if (bench_mode) {
-                json::Value req;
-                req["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
-                req["messages"].type = json::Value::Array;
-                json::Value m;
-                m["role"] = json::Value{json::Value::String, false, 0, "user"};
-                m["content"] = json::Value{json::Value::String, false, 0, bench_prompt};
-                req["messages"].arr.push_back(std::move(m));
+                if (bench_mode) {
+                    json::Value req;
+                    req["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
+                    req["messages"].type = json::Value::Array;
+                    json::Value m;
+                    m["role"] = json::Value{json::Value::String, false, 0, "user"};
+                    m["content"] = json::Value{json::Value::String, false, 0, bench_prompt};
+                    req["messages"].arr.push_back(std::move(m));
 
-                auto ids = tok.encode_chat(req);
-                fprintf(stderr, "[bench-qwen4] Prompt tokens: %zu\n", ids.size());
+                    auto ids = tok.encode_chat(req);
+                    fprintf(stderr, "[bench-qwen4] Prompt tokens: %zu\n", ids.size());
 
-                qmodel.reset_cache();
-                auto t0 = std::chrono::steady_clock::now();
-                int32_t next_tok = qmodel.forward_and_greedy(ids.data(), (int)ids.size(), 0);
-                if (qmodel.draft_k > 0) qmodel.commit_dspark_context((int)ids.size(), 0);
-                auto t1 = std::chrono::steady_clock::now();
-                double prefill_s = std::chrono::duration<double>(t1 - t0).count();
+                    qmodel.reset_cache();
+                    auto t0 = std::chrono::steady_clock::now();
+                    int32_t next_tok = qmodel.forward_and_greedy(ids.data(), (int)ids.size(), 0);
+                    if (qmodel.draft_k > 0) qmodel.commit_dspark_context((int)ids.size(), 0);
+                    auto t1 = std::chrono::steady_clock::now();
+                    double prefill_s = std::chrono::duration<double>(t1 - t0).count();
 
-                std::vector<int32_t> gen;
-                gen.push_back(next_tok);
-                int pos = (int)ids.size();
+                    std::vector<int32_t> gen;
+                    gen.push_back(next_tok);
+                    int pos = (int)ids.size();
 
-                int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
-                double total_draft_ms = 0.0, total_verify_ms = 0.0;
-                auto td0 = std::chrono::steady_clock::now();
-                if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
-                if (qmodel.df2.loaded && qmodel.draft_k > 0) {
-                    int k = std::min(qmodel.draft_k, 7);
-                    int32_t drafts[8], verify_in[8], verify_out[8];
-                    while ((int)gen.size() < bench_tokens) {
-                        if (tok.is_stop_token(next_tok)) break;
-                        int cur_k = std::min(k, bench_tokens - (int)gen.size());
-                        if (cur_k <= 0) break;
-                        auto s0 = std::chrono::steady_clock::now();
-                        qmodel.draft_tokens(next_tok, pos, cur_k, drafts, 0);
-                        auto s1 = std::chrono::steady_clock::now();
-                        verify_in[0] = next_tok;
-                        for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
-                        qmodel.forward_verify_greedy(verify_in, cur_k + 1, pos, verify_out, 0);
-                        auto s2 = std::chrono::steady_clock::now();
-                        total_draft_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
-                        total_verify_ms += std::chrono::duration<double, std::milli>(s2 - s1).count();
-                        int acc = 0;
-                        for (int j = 0; j < cur_k; ++j) {
-                            if (verify_out[j] == drafts[j]) ++acc;
-                            else break;
+                    int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
+                    double total_draft_ms = 0.0, total_verify_ms = 0.0;
+                    auto td0 = std::chrono::steady_clock::now();
+                    if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
+                    if (qmodel.df2.loaded && qmodel.draft_k > 0) {
+                        int k = std::min(qmodel.draft_k, 7);
+                        int32_t drafts[8], verify_in[8], verify_out[8];
+                        while ((int)gen.size() < bench_tokens) {
+                            if (tok.is_stop_token(next_tok)) break;
+                            int cur_k = std::min(k, bench_tokens - (int)gen.size());
+                            if (cur_k <= 0) break;
+                            auto s0 = std::chrono::steady_clock::now();
+                            qmodel.draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                            auto s1 = std::chrono::steady_clock::now();
+                            verify_in[0] = next_tok;
+                            for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
+                            qmodel.forward_verify_greedy(verify_in, cur_k + 1, pos, verify_out, 0);
+                            auto s2 = std::chrono::steady_clock::now();
+                            total_draft_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
+                            total_verify_ms += std::chrono::duration<double, std::milli>(s2 - s1).count();
+                            int acc = 0;
+                            for (int j = 0; j < cur_k; ++j) {
+                                if (verify_out[j] == drafts[j]) ++acc;
+                                else break;
+                            }
+                            int emitted = acc + 1;
+                            if (emitted < cur_k + 1) qmodel.rollback_conv_states(emitted, 0);
+                            qmodel.commit_dspark_context(emitted, pos, 0);
+                            spec_steps += 1; spec_drafted += cur_k; spec_accepted += acc;
+                            bool hit_eos = false;
+                            for (int j = 0; j < acc; ++j) {
+                                gen.push_back(drafts[j]);
+                                if (tok.is_stop_token(drafts[j])) { hit_eos = true; break; }
+                            }
+                            if (!hit_eos && (int)gen.size() < bench_tokens) {
+                                next_tok = verify_out[acc];
+                                gen.push_back(next_tok);
+                                if (tok.is_stop_token(next_tok)) hit_eos = true;
+                            }
+                            pos += emitted;
+                            if (hit_eos) break;
                         }
-                        int emitted = acc + 1;
-                        if (emitted < cur_k + 1) qmodel.rollback_conv_states(emitted, 0);
-                        qmodel.commit_dspark_context(emitted, pos, 0);
-                        spec_steps += 1; spec_drafted += cur_k; spec_accepted += acc;
-                        bool hit_eos = false;
-                        for (int j = 0; j < acc; ++j) {
-                            gen.push_back(drafts[j]);
-                            if (tok.is_stop_token(drafts[j])) { hit_eos = true; break; }
-                        }
-                        if (!hit_eos && (int)gen.size() < bench_tokens) {
-                            next_tok = verify_out[acc];
+                    } else {
+                        for (int step = 1; step < bench_tokens; ++step) {
+                            if (tok.is_stop_token(next_tok)) break;
+                            next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++);
                             gen.push_back(next_tok);
-                            if (tok.is_stop_token(next_tok)) hit_eos = true;
                         }
-                        pos += emitted;
-                        if (hit_eos) break;
                     }
-                } else {
-                    for (int step = 1; step < bench_tokens; ++step) {
-                        if (tok.is_stop_token(next_tok)) break;
-                        next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++);
-                        gen.push_back(next_tok);
-                    }
-                }
-                auto td1 = std::chrono::steady_clock::now();
-                if (profile_mode) { qmodel.print_profile(); qmodel.profile_stages = false; }
-                double dec_s = std::chrono::duration<double>(td1 - td0).count();
-                int dec_n = (int)gen.size() - 1;
+                    auto td1 = std::chrono::steady_clock::now();
+                    if (profile_mode) { qmodel.print_profile(); qmodel.profile_stages = false; }
+                    double dec_s = std::chrono::duration<double>(td1 - td0).count();
+                    int dec_n = (int)gen.size() - 1;
 
-                printf("=== OUTPUT (%zu tokens) ===\n%s\n", gen.size(), tok.decode(gen, false).c_str());
-                printf("=== METRICS ===\n");
-                printf("Prefill: %zu tokens in %.3f s (%.1f tok/s)\n", ids.size(), prefill_s, ids.size() / prefill_s);
-                if (dec_n > 0) {
-                    printf("Decode : %d tokens in %.3f s (%.2f tok/s, %.2f ms/tok)\n",
-                           dec_n, dec_s, dec_n / dec_s, (dec_s * 1000.0) / dec_n);
+                    printf("=== OUTPUT (%zu tokens) ===\n%s\n", gen.size(), tok.decode(gen, false).c_str());
+                    printf("=== METRICS ===\n");
+                    printf("Prefill: %zu tokens in %.3f s (%.1f tok/s)\n", ids.size(), prefill_s, ids.size() / prefill_s);
+                    if (dec_n > 0) {
+                        printf("Decode : %d tokens in %.3f s (%.2f tok/s, %.2f ms/tok)\n",
+                               dec_n, dec_s, dec_n / dec_s, (dec_s * 1000.0) / dec_n);
+                    }
+                    if (spec_steps > 0) {
+                        printf("DFlash2: k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
+                               qmodel.draft_k, spec_steps, spec_accepted, spec_drafted,
+                               100.0 * spec_accepted / std::max(1, spec_drafted),
+                               (double)(spec_accepted + spec_steps) / spec_steps,
+                               (dec_s * 1000.0) / spec_steps,
+                               total_draft_ms / spec_steps, total_verify_ms / spec_steps);
+                    }
+                    qmodel.shutdown_tp_workers();
+                    return 0;
                 }
-                if (spec_steps > 0) {
-                    printf("DFlash2: k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
-                           qmodel.draft_k, spec_steps, spec_accepted, spec_drafted,
-                           100.0 * spec_accepted / std::max(1, spec_drafted),
-                           (double)(spec_accepted + spec_steps) / spec_steps,
-                           (dec_s * 1000.0) / spec_steps,
-                           total_draft_ms / spec_steps, total_verify_ms / spec_steps);
+
+                // Official Qwen4-35B-A3B thinking-mode / agentic reference sampling defaults
+                // (temp=1.0, top_p=0.95, top_k=20, min_p=0.0, DRY=0.0) unless overridden on the CLI.
+                if (!default_temp_explicit) default_temp = 1.0f;
+                if (!default_top_p_explicit) default_top_p = 0.95f;
+                if (!default_top_k_explicit) default_top_k = 20;
+                current_ctrl_cfg.default_temp = default_temp;
+                current_ctrl_cfg.default_top_p = default_top_p;
+                current_ctrl_cfg.default_top_k = default_top_k;
+
+                {
+                    ink::OpenAIServer<ink::Qwen4Model> server(
+                        qmodel, tok, served_name, port, otlp_endpoint, api_key,
+                        default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                        default_min_p, default_dry_multiplier, default_dry_base,
+                        default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                        dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                        default_top_k);
+                    server.set_prefill_scout(scout_cfg);
+                    server.set_control_plane(models_dir, model_dir, self_exe_path, current_ctrl_cfg, preserve_ctrl_opts);
+                    server.set_on_relaunch_request([&server, &relaunch_mu, &pending_relaunch](const std::vector<std::string>& r_argv) {
+                        {
+                            std::lock_guard<std::mutex> lk(relaunch_mu);
+                            pending_relaunch = r_argv;
+                        }
+                        server.request_stop();
+                    });
+                    server.run();
                 }
                 qmodel.shutdown_tp_workers();
-                return 0;
             }
-
-            // Official Qwen4-35B-A3B thinking-mode / agentic reference sampling defaults
-            // (temp=1.0, top_p=0.95, top_k=20, min_p=0.0, DRY=0.0) unless overridden on the CLI.
-            if (!default_temp_explicit) default_temp = 1.0f;
-            if (!default_top_p_explicit) default_top_p = 0.95f;
-            if (!default_top_k_explicit) default_top_k = 20;
-
-            ink::OpenAIServer<ink::Qwen4Model> server(
-                qmodel, tok, served_name, port, otlp_endpoint, api_key,
-                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                default_min_p, default_dry_multiplier, default_dry_base,
-                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                default_top_k);
-            server.set_prefill_scout(scout_cfg);
-            server.run();
+            std::vector<std::string> to_exec;
+            {
+                std::lock_guard<std::mutex> lk(relaunch_mu);
+                to_exec = std::move(pending_relaunch);
+            }
+            perform_relaunch_with_key(to_exec, api_key);
             return 0;
         }
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
         if (ink::ErgoConfig::is_ergo_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "Amazon-Ergo";
-            ink::Tokenizer tok;
-            std::string tok_path = model_dir + "/tokenizer.json";
-            tok.load(tok_path);
-            tok.set_chat_template(ink::Tokenizer::ChatTemplate::Ergo);
+            std::mutex relaunch_mu;
+            std::vector<std::string> pending_relaunch;
+            {
+                ink::Tokenizer tok;
+                std::string tok_path = model_dir + "/tokenizer.json";
+                tok.load(tok_path);
+                tok.set_chat_template(ink::Tokenizer::ChatTemplate::Ergo);
 
-            ink::ErgoModel emodel;
-            if (vram_budget_gb > 0.0) {
-                emodel.vram_expert_budget_bytes = (size_t)(vram_budget_gb * 1024.0 * 1024.0 * 1024.0);
+                ink::ErgoModel emodel;
+                if (vram_budget_gb > 0.0) {
+                    emodel.vram_expert_budget_bytes = (size_t)(vram_budget_gb * 1024.0 * 1024.0 * 1024.0);
+                }
+                emodel.load(model_dir, max_seq, max_chunk, max_slots);
+
+                if (!default_temp_explicit) default_temp = 1.0f;
+                if (!default_top_p_explicit) default_top_p = 0.99f;
+                current_ctrl_cfg.default_temp = default_temp;
+                current_ctrl_cfg.default_top_p = default_top_p;
+
+                ink::OpenAIServer<ink::ErgoModel> server(
+                    emodel, tok, served_name, port, otlp_endpoint, api_key,
+                    default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                    default_min_p, default_dry_multiplier, default_dry_base,
+                    default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                    dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                    default_top_k);
+                server.set_prefill_scout(scout_cfg);
+                server.set_control_plane(models_dir, model_dir, self_exe_path, current_ctrl_cfg, preserve_ctrl_opts);
+                server.set_on_relaunch_request([&server, &relaunch_mu, &pending_relaunch](const std::vector<std::string>& r_argv) {
+                    {
+                        std::lock_guard<std::mutex> lk(relaunch_mu);
+                        pending_relaunch = r_argv;
+                    }
+                    server.request_stop();
+                });
+                server.run();
             }
-            emodel.load(model_dir, max_seq, max_chunk, max_slots);
-
-            if (!default_temp_explicit) default_temp = 1.0f;
-            if (!default_top_p_explicit) default_top_p = 0.99f;
-
-            ink::OpenAIServer<ink::ErgoModel> server(
-                emodel, tok, served_name, port, otlp_endpoint, api_key,
-                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                default_min_p, default_dry_multiplier, default_dry_base,
-                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                default_top_k);
-            server.set_prefill_scout(scout_cfg);
-            server.run();
+            std::vector<std::string> to_exec;
+            {
+                std::lock_guard<std::mutex> lk(relaunch_mu);
+                to_exec = std::move(pending_relaunch);
+            }
+            perform_relaunch_with_key(to_exec, api_key);
             return 0;
         }
 #endif
@@ -1323,25 +1412,9 @@ int main(int argc, char** argv) {
                 o.spec_ngram = spec_ngram;
                 o.draft_k = draft_k;
                 o.models_dir = models_dir;
-                o.exe_path = get_self_exe_path(argv[0]);
-                o.current_cfg.mode = control_mode;
-                o.current_cfg.cpu_threads = cpu_threads;
-                o.current_cfg.decode_threads = decode_threads;
-                o.current_cfg.cpu_pin = cpu_pin;
-                o.current_cfg.use_vulkan = use_vulkan;
-                o.current_cfg.vulkan_device = vulkan_device;
-                o.current_cfg.vulkan_devices = vulkan_devices;
-                o.current_cfg.vk_prefill_min_t = vk_prefill_min_t;
-                o.current_cfg.kv_type = kv_int4 ? "q4" : (kv_q8 ? "q8" : "f16");
-                o.current_cfg.prewarm_mmap = prewarm_mmap;
-                o.current_cfg.spec_ngram = spec_ngram;
-                o.current_cfg.turbo_max = turbo_max;
-                o.current_cfg.ssd_cache_dir = ssd_cache_dir;
-                o.current_cfg.vram_budget_gb = vram_budget_gb;
-                o.current_cfg.ram_budget_gb = ram_budget_gb;
-                o.current_cfg.default_temp = default_temp;
-                o.current_cfg.default_top_p = default_top_p;
-                o.current_cfg.default_top_k = default_top_k;
+                o.exe_path = self_exe_path;
+                o.current_cfg = current_ctrl_cfg;
+                o.preserve_opts = preserve_ctrl_opts;
                 return run_generic_model(std::move(o), fam);
             }
 #if defined(WARPGRID_NO_CUDA)
@@ -1351,8 +1424,7 @@ int main(int argc, char** argv) {
             (void)vram_budget_gb; (void)ram_budget_gb; (void)cpu_moe_max_m; (void)ssd_cache_dir; (void)ssd_cache_gb;
             (void)kv_budget_gb; (void)draft_vocab_file; (void)dflash2_dir; (void)dump_imatrix_path; (void)calib_file;
             (void)moe_group_thresh; (void)tp_rank; (void)tp_master; (void)draft_k; (void)tp_force;
-            (void)models_dir; (void)decode_threads; (void)prewarm_mmap; (void)turbo_max; (void)vk_prefill_min_t;
-            (void)control_mode;
+            (void)models_dir; (void)control_mode; (void)served_name_explicit;
             throw std::runtime_error(
                 "'" + model_dir + "' is not a GGUF / generic-engine checkpoint (detected family: " +
                 ink::model_family_name(fam.family) + (fam.note.empty() ? "" : ", " + fam.note) +
@@ -1362,290 +1434,312 @@ int main(int argc, char** argv) {
 #endif
         }
 #if !defined(WARPGRID_NO_CUDA)
-        ink::Tokenizer tok;
-        tok.load(model_dir + "/tokenizer.json");
+        std::mutex ink_relaunch_mu;
+        std::vector<std::string> ink_pending_relaunch;
+        {
+            ink::Tokenizer tok;
+            tok.load(model_dir + "/tokenizer.json");
 
-        ink::Inkling2Model model;
-        model.use_bf16_gemv = !no_gemv;
-        model.use_cuda_graph = !no_graph;
-        model.head_nvfp4 = head_nvfp4;
-        model.draft_nvfp4 = draft_nvfp4;
-        model.dense_nvfp4 = dense_nvfp4;
-        model.moe_nvfp4 = moe_nvfp4;
-        model.local_kv_fp8 = local_kv_fp8;
-        model.kv_int4 = kv_int4;
+            ink::Inkling2Model model;
+            model.use_bf16_gemv = !no_gemv;
+            model.use_cuda_graph = !no_graph;
+            model.head_nvfp4 = head_nvfp4;
+            model.draft_nvfp4 = draft_nvfp4;
+            model.dense_nvfp4 = dense_nvfp4;
+            model.moe_nvfp4 = moe_nvfp4;
+            model.local_kv_fp8 = local_kv_fp8;
+            model.kv_int4 = kv_int4;
 #if defined(WARPGRID_ROCM)
-        if (kv_int4) {
-            fprintf(stderr, "[warpgrid] Note: --kv-int4 is not yet supported on ROCm; falling back to FP8 KV\n");
-            model.kv_int4 = false;
-        }
+            if (kv_int4) {
+                fprintf(stderr, "[warpgrid] Note: --kv-int4 is not yet supported on ROCm; falling back to FP8 KV\n");
+                model.kv_int4 = false;
+            }
 #endif
 #if !defined(WARPGRID_ROCM)
-        model.low_mem = low_mem;
-        model.disable_vision = disable_vision;
-        model.hybrid_moe = hybrid_moe;
-        model.no_hybrid_moe = no_hybrid_moe;
-        model.max_slots_explicit = max_slots_explicit;
-        model.max_chunk_explicit = max_chunk_explicit;
-        model.vram_budget_gb = vram_budget_gb;
-        model.ssd_cache_dir = ssd_cache_dir;
-        model.ssd_cache_gb = ssd_cache_gb;
+            model.low_mem = low_mem;
+            model.disable_vision = disable_vision;
+            model.hybrid_moe = hybrid_moe;
+            model.no_hybrid_moe = no_hybrid_moe;
+            model.max_slots_explicit = max_slots_explicit;
+            model.max_chunk_explicit = max_chunk_explicit;
+            model.vram_budget_gb = vram_budget_gb;
+            model.ssd_cache_dir = ssd_cache_dir;
+            model.ssd_cache_gb = ssd_cache_gb;
 #if !defined(WARPGRID_METAL)
-        model.ram_budget_gb = ram_budget_gb;
-        model.cpu_threads = cpu_threads;
-        model.cpu_moe_max_m = cpu_moe_max_m;
+            model.ram_budget_gb = ram_budget_gb;
+            model.cpu_threads = cpu_threads;
+            model.cpu_moe_max_m = cpu_moe_max_m;
 #else
-        (void)ram_budget_gb; (void)cpu_threads; (void)cpu_moe_max_m;
+            (void)ram_budget_gb; (void)cpu_threads; (void)cpu_moe_max_m;
 #endif
 #else
-        (void)low_mem; (void)disable_vision; (void)hybrid_moe; (void)no_hybrid_moe;
-        (void)max_slots_explicit; (void)max_chunk_explicit;
-        (void)vram_budget_gb; (void)ram_budget_gb; (void)cpu_threads; (void)cpu_moe_max_m;
-        (void)ssd_cache_dir; (void)ssd_cache_gb;
+            (void)low_mem; (void)disable_vision; (void)hybrid_moe; (void)no_hybrid_moe;
+            (void)max_slots_explicit; (void)max_chunk_explicit;
+            (void)vram_budget_gb; (void)ram_budget_gb; (void)cpu_threads; (void)cpu_moe_max_m;
+            (void)ssd_cache_dir; (void)ssd_cache_gb;
 #endif
-        model.kv_budget_gb = kv_budget_gb;
-        model.draft_k = (draft_k == 0 && !dflash2_dir.empty()) ? 7 : draft_k;
-        model.draft_vocab_file = draft_vocab_file;
-        model.dflash2_dir = dflash2_dir;
-        model.moe_group_thresh = moe_group_thresh;
-        model.tp_size = tp_size;
-        model.tp_rank = tp_rank;
-        model.tp_master = tp_master;
+            model.kv_budget_gb = kv_budget_gb;
+            model.draft_k = (draft_k == 0 && !dflash2_dir.empty()) ? 7 : draft_k;
+            model.draft_vocab_file = draft_vocab_file;
+            model.dflash2_dir = dflash2_dir;
+            model.moe_group_thresh = moe_group_thresh;
+            model.tp_size = tp_size;
+            model.tp_rank = tp_rank;
+            model.tp_master = tp_master;
 #if defined(WARPGRID_METAL) || defined(WARPGRID_ROCM)
-        if (tp_size > 1) {
-            throw std::runtime_error("--tp-size > 1 is only supported on the CUDA backend");
-        }
+            if (tp_size > 1) {
+                throw std::runtime_error("--tp-size > 1 is only supported on the CUDA backend");
+            }
 #endif
 #if defined(WARPGRID_METAL)
-        model.prefill_topk = std::max(0, prefill_topk);
-        model.prefill_exact_tail = std::max(0, prefill_exact_tail);
+            model.prefill_topk = std::max(0, prefill_topk);
+            model.prefill_exact_tail = std::max(0, prefill_exact_tail);
 #endif
-        model.load(model_dir, max_seq, max_chunk, max_slots);
+            model.load(model_dir, max_seq, max_chunk, max_slots);
 
-        if (tp_size > 1 && tp_rank > 0) {
-            model.run_tp_worker_loop();
-            return 0;
-        }
+            if (tp_size > 1 && tp_rank > 0) {
+                model.run_tp_worker_loop();
+                return 0;
+            }
 
-        if (!dump_imatrix_path.empty()) {
+            if (!dump_imatrix_path.empty()) {
 #ifdef WARPGRID_METAL
-            std::string ctext = bench_prompt;
-            if (!calib_file.empty()) {
-                std::ifstream cf(calib_file);
-                if (!cf) throw std::runtime_error("Cannot open calib file: " + calib_file);
-                ctext.assign((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
-            }
-            auto cids = tok.encode(ctext);
-            int max_t = std::min((int)cids.size(), model.max_seq_len);
-            fprintf(stderr, "[imatrix] Calibrating on %d tokens...\n", max_t);
-            model.reset_cache();
-            model.enable_imatrix_capture(true);
-            int pos = 0;
-            while (pos < max_t) {
-                int n = std::min(model.max_batch_tokens, max_t - pos);
-                model.forward_and_greedy(cids.data() + pos, n, pos);
-                pos += n;
-            }
-            model.enable_imatrix_capture(false);
-            model.save_imatrix(dump_imatrix_path);
-            return 0;
+                std::string ctext = bench_prompt;
+                if (!calib_file.empty()) {
+                    std::ifstream cf(calib_file);
+                    if (!cf) throw std::runtime_error("Cannot open calib file: " + calib_file);
+                    ctext.assign((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+                }
+                auto cids = tok.encode(ctext);
+                int max_t = std::min((int)cids.size(), model.max_seq_len);
+                fprintf(stderr, "[imatrix] Calibrating on %d tokens...\n", max_t);
+                model.reset_cache();
+                model.enable_imatrix_capture(true);
+                int pos = 0;
+                while (pos < max_t) {
+                    int n = std::min(model.max_batch_tokens, max_t - pos);
+                    model.forward_and_greedy(cids.data() + pos, n, pos);
+                    pos += n;
+                }
+                model.enable_imatrix_capture(false);
+                model.save_imatrix(dump_imatrix_path);
+                return 0;
 #else
-            throw std::runtime_error("--dump-imatrix is only supported on the Metal backend");
+                throw std::runtime_error("--dump-imatrix is only supported on the Metal backend");
 #endif
-        }
-
-        if (bench_prefill > 0) {
-            std::vector<int32_t> ptoks(bench_prefill);
-            for (int i = 0; i < bench_prefill; ++i) ptoks[i] = 1000 + (i % 5000);
-            int orig_bench_prefill = bench_prefill;
-            if (prefill_scout.enabled()) {
-                auto sr = prefill_scout.prune(ptoks);
-                if (sr.applied) {
-                    ptoks = std::move(sr.pruned_tokens);
-                }
             }
-            int eff_prefill = (int)ptoks.size();
-            model.reset_cache();
-            if (profile_mode) { model.reset_profile(); model.profile_stages = true; }
-            auto t0 = std::chrono::steady_clock::now();
-            int step_chunk = effective_prefill_chunk(model);
-            int pos = 0;
-            while (pos < eff_prefill) {
-                int n = std::min(step_chunk, eff_prefill - pos);
+
+            if (bench_prefill > 0) {
+                std::vector<int32_t> ptoks(bench_prefill);
+                for (int i = 0; i < bench_prefill; ++i) ptoks[i] = 1000 + (i % 5000);
+                int orig_bench_prefill = bench_prefill;
+                if (prefill_scout.enabled()) {
+                    auto sr = prefill_scout.prune(ptoks);
+                    if (sr.applied) {
+                        ptoks = std::move(sr.pruned_tokens);
+                    }
+                }
+                int eff_prefill = (int)ptoks.size();
+                model.reset_cache();
+                if (profile_mode) { model.reset_profile(); model.profile_stages = true; }
+                auto t0 = std::chrono::steady_clock::now();
+                int step_chunk = effective_prefill_chunk(model);
+                int pos = 0;
+                while (pos < eff_prefill) {
+                    int n = std::min(step_chunk, eff_prefill - pos);
 #if defined(WARPGRID_METAL)
-                model.set_prefill_tail_remaining(eff_prefill - (pos + n));
+                    model.set_prefill_tail_remaining(eff_prefill - (pos + n));
 #endif
-                model.forward_and_greedy(ptoks.data() + pos, n, pos);
-                pos += n;
-            }
-            auto t1 = std::chrono::steady_clock::now();
-            if (profile_mode) { model.print_profile(); model.profile_stages = false; }
-            double s = std::chrono::duration<double>(t1 - t0).count();
-            if (eff_prefill != orig_bench_prefill) {
-                printf("Prefill %d -> %d tokens (scout=%.2fx, chunk=%d): %.3f s -> %.1f eff tok/s (%.1f raw tok/s)\n",
-                       orig_bench_prefill, eff_prefill, (double)orig_bench_prefill / (double)eff_prefill,
-                       step_chunk, s, orig_bench_prefill / s, eff_prefill / s);
-            } else {
-                printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
-                       bench_prefill, step_chunk, s, bench_prefill / s);
-            }
+                    model.forward_and_greedy(ptoks.data() + pos, n, pos);
+                    pos += n;
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                if (profile_mode) { model.print_profile(); model.profile_stages = false; }
+                double s = std::chrono::duration<double>(t1 - t0).count();
+                if (eff_prefill != orig_bench_prefill) {
+                    printf("Prefill %d -> %d tokens (scout=%.2fx, chunk=%d): %.3f s -> %.1f eff tok/s (%.1f raw tok/s)\n",
+                           orig_bench_prefill, eff_prefill, (double)orig_bench_prefill / (double)eff_prefill,
+                           step_chunk, s, orig_bench_prefill / s, eff_prefill / s);
+                } else {
+                    printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
+                           bench_prefill, step_chunk, s, bench_prefill / s);
+                }
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
-            if (model.tier_mgr.active()) {
-                const auto& ts = model.tier_mgr.stats();
-                double hp = ts.total_expert_calls ? (100.0 * (double)ts.vram_hits / (double)ts.total_expert_calls) : 0.0;
-                printf("Hybrid : calls=%llu, vram_hits=%llu (%.1f%%), cpu=%llu, pcie=%llu, promo=%llu, ram_miss=%llu (slots=%d, cpu_max_m=%d)\n",
-                       (unsigned long long)ts.total_expert_calls, (unsigned long long)ts.vram_hits, hp,
-                       (unsigned long long)ts.cpu_executions, (unsigned long long)ts.pcie_streams,
-                       (unsigned long long)ts.vram_promotions, (unsigned long long)ts.ram_lru_misses,
-                       model.tier_mgr.num_vram_slots(), model.tier_mgr.cpu_pcie_threshold());
-            }
+                if (model.tier_mgr.active()) {
+                    const auto& ts = model.tier_mgr.stats();
+                    double hp = ts.total_expert_calls ? (100.0 * (double)ts.vram_hits / (double)ts.total_expert_calls) : 0.0;
+                    printf("Hybrid : calls=%llu, vram_hits=%llu (%.1f%%), cpu=%llu, pcie=%llu, promo=%llu, ram_miss=%llu (slots=%d, cpu_max_m=%d)\n",
+                           (unsigned long long)ts.total_expert_calls, (unsigned long long)ts.vram_hits, hp,
+                           (unsigned long long)ts.cpu_executions, (unsigned long long)ts.pcie_streams,
+                           (unsigned long long)ts.vram_promotions, (unsigned long long)ts.ram_lru_misses,
+                           model.tier_mgr.num_vram_slots(), model.tier_mgr.cpu_pcie_threshold());
+                }
 #endif
-            model.shutdown_tp_workers();
-            return 0;
-        }
-
-        if (bench_mode) {
-            json::Value req;
-            req["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
-            req["messages"].type = json::Value::Array;
-            json::Value m;
-            m["role"] = json::Value{json::Value::String, false, 0, "user"};
-            m["content"] = json::Value{json::Value::String, false, 0, bench_prompt};
-            req["messages"].arr.push_back(std::move(m));
-
-            auto ids = tok.encode_chat(req);
-            fprintf(stderr, "[bench] Prompt tokens: %zu\n", ids.size());
-
-            model.reset_cache();
-            auto t0 = std::chrono::steady_clock::now();
-            int step_chunk = effective_prefill_chunk(model);
-            int32_t next_tok = 0;
-            for (int p = 0; p < (int)ids.size(); ) {
-                int n = std::min(step_chunk, (int)ids.size() - p);
-                next_tok = model.forward_and_greedy(ids.data() + p, n, p);
-                if (model.draft_k > 0) model.commit_dspark_context(n, p);
-                p += n;
+                model.shutdown_tp_workers();
+                return 0;
             }
-            auto t1 = std::chrono::steady_clock::now();
-            double prefill_s = std::chrono::duration<double>(t1 - t0).count();
 
-            std::vector<int32_t> gen;
-            gen.push_back(next_tok);
-            int pos = (int)ids.size();
+            if (bench_mode) {
+                json::Value req;
+                req["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
+                req["messages"].type = json::Value::Array;
+                json::Value m;
+                m["role"] = json::Value{json::Value::String, false, 0, "user"};
+                m["content"] = json::Value{json::Value::String, false, 0, bench_prompt};
+                req["messages"].arr.push_back(std::move(m));
 
-            int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
-            double total_draft_ms = 0.0, total_verify_ms = 0.0;
-            auto td0 = std::chrono::steady_clock::now();
-            if (profile_mode) { model.reset_profile(); model.profile_stages = true; }
+                auto ids = tok.encode_chat(req);
+                fprintf(stderr, "[bench] Prompt tokens: %zu\n", ids.size());
 
-            if (model.draft_k > 0) {
-                int k = model.draft_k;
-                int32_t drafts[8];
-                int32_t verify_in[8];
-                int32_t verify_out[8];
-                while ((int)gen.size() < bench_tokens) {
-                    if (next_tok == tok.eos_id) break;
-                    int cur_k = std::min(k, bench_tokens - (int)gen.size());
-                    if (cur_k <= 0) break;
+                model.reset_cache();
+                auto t0 = std::chrono::steady_clock::now();
+                int step_chunk = effective_prefill_chunk(model);
+                int32_t next_tok = 0;
+                for (int p = 0; p < (int)ids.size(); ) {
+                    int n = std::min(step_chunk, (int)ids.size() - p);
+                    next_tok = model.forward_and_greedy(ids.data() + p, n, p);
+                    if (model.draft_k > 0) model.commit_dspark_context(n, p);
+                    p += n;
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                double prefill_s = std::chrono::duration<double>(t1 - t0).count();
 
-                    auto s0 = std::chrono::steady_clock::now();
-                    model.draft_tokens(next_tok, pos, cur_k, drafts, 0);
-                    auto s1 = std::chrono::steady_clock::now();
-                    verify_in[0] = next_tok;
-                    for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
+                std::vector<int32_t> gen;
+                gen.push_back(next_tok);
+                int pos = (int)ids.size();
 
-                    model.forward_verify_greedy(verify_in, cur_k + 1, pos, verify_out);
-                    auto s2 = std::chrono::steady_clock::now();
-                    total_draft_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
-                    total_verify_ms += std::chrono::duration<double, std::milli>(s2 - s1).count();
+                int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
+                double total_draft_ms = 0.0, total_verify_ms = 0.0;
+                auto td0 = std::chrono::steady_clock::now();
+                if (profile_mode) { model.reset_profile(); model.profile_stages = true; }
 
-                    int acc = 0;
-                    for (int j = 0; j < cur_k; ++j) {
-                        if (verify_out[j] == drafts[j]) {
-                            ++acc;
-                        } else {
-                            break;
+                if (model.draft_k > 0) {
+                    int k = model.draft_k;
+                    int32_t drafts[8];
+                    int32_t verify_in[8];
+                    int32_t verify_out[8];
+                    while ((int)gen.size() < bench_tokens) {
+                        if (next_tok == tok.eos_id) break;
+                        int cur_k = std::min(k, bench_tokens - (int)gen.size());
+                        if (cur_k <= 0) break;
+
+                        auto s0 = std::chrono::steady_clock::now();
+                        model.draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                        auto s1 = std::chrono::steady_clock::now();
+                        verify_in[0] = next_tok;
+                        for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
+
+                        model.forward_verify_greedy(verify_in, cur_k + 1, pos, verify_out);
+                        auto s2 = std::chrono::steady_clock::now();
+                        total_draft_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
+                        total_verify_ms += std::chrono::duration<double, std::milli>(s2 - s1).count();
+
+                        int acc = 0;
+                        for (int j = 0; j < cur_k; ++j) {
+                            if (verify_out[j] == drafts[j]) {
+                                ++acc;
+                            } else {
+                                break;
+                            }
                         }
-                    }
-                    int emitted = acc + 1; // acc matching drafts + 1 bonus token verify_out[acc]
-                    if (emitted < cur_k + 1) {
-                        model.rollback_conv_states(emitted);
-                    }
-                    model.commit_dspark_context(emitted, pos);
+                        int emitted = acc + 1; // acc matching drafts + 1 bonus token verify_out[acc]
+                        if (emitted < cur_k + 1) {
+                            model.rollback_conv_states(emitted);
+                        }
+                        model.commit_dspark_context(emitted, pos);
 
-                    spec_steps += 1;
-                    spec_drafted += cur_k;
-                    spec_accepted += acc;
+                        spec_steps += 1;
+                        spec_drafted += cur_k;
+                        spec_accepted += acc;
 
-                    bool hit_eos = false;
-                    for (int j = 0; j < acc; ++j) {
-                        gen.push_back(drafts[j]);
-                        if (drafts[j] == tok.eos_id) { hit_eos = true; break; }
+                        bool hit_eos = false;
+                        for (int j = 0; j < acc; ++j) {
+                            gen.push_back(drafts[j]);
+                            if (drafts[j] == tok.eos_id) { hit_eos = true; break; }
+                        }
+                        if (!hit_eos && (int)gen.size() < bench_tokens) {
+                            next_tok = verify_out[acc];
+                            gen.push_back(next_tok);
+                            if (next_tok == tok.eos_id) hit_eos = true;
+                        }
+                        pos += emitted;
+                        if (hit_eos) break;
                     }
-                    if (!hit_eos && (int)gen.size() < bench_tokens) {
-                        next_tok = verify_out[acc];
+                } else {
+                    for (int step = 1; step < bench_tokens; ++step) {
+                        if (next_tok == tok.eos_id) break;
+                        next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
                         gen.push_back(next_tok);
-                        if (next_tok == tok.eos_id) hit_eos = true;
                     }
-                    pos += emitted;
-                    if (hit_eos) break;
                 }
-            } else {
-                for (int step = 1; step < bench_tokens; ++step) {
-                    if (next_tok == tok.eos_id) break;
-                    next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
-                    gen.push_back(next_tok);
-                }
-            }
-            auto td1 = std::chrono::steady_clock::now();
-            if (profile_mode) { model.print_profile(); model.profile_stages = false; }
-            double dec_s = std::chrono::duration<double>(td1 - td0).count();
-            int dec_n = (int)gen.size() - 1;
+                auto td1 = std::chrono::steady_clock::now();
+                if (profile_mode) { model.print_profile(); model.profile_stages = false; }
+                double dec_s = std::chrono::duration<double>(td1 - td0).count();
+                int dec_n = (int)gen.size() - 1;
 
-            printf("=== OUTPUT (%zu tokens) ===\n%s\n", gen.size(), tok.decode(gen, false).c_str());
-            printf("=== METRICS ===\n");
-            printf("Prefill: %zu tokens in %.3f s (%.1f tok/s)\n", ids.size(), prefill_s, ids.size() / prefill_s);
-            if (dec_n > 0) {
-                printf("Decode : %d tokens in %.3f s (%.2f tok/s, %.2f ms/tok)\n",
-                       dec_n, dec_s, dec_n / dec_s, (dec_s * 1000.0) / dec_n);
-            }
-            if (spec_steps > 0) {
-                printf("DSpark : k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
-                       model.draft_k, spec_steps, spec_accepted, spec_drafted,
-                       100.0 * spec_accepted / std::max(1, spec_drafted),
-                       (double)(spec_accepted + spec_steps) / spec_steps,
-                       (dec_s * 1000.0) / spec_steps,
-                       total_draft_ms / spec_steps, total_verify_ms / spec_steps);
-            }
+                printf("=== OUTPUT (%zu tokens) ===\n%s\n", gen.size(), tok.decode(gen, false).c_str());
+                printf("=== METRICS ===\n");
+                printf("Prefill: %zu tokens in %.3f s (%.1f tok/s)\n", ids.size(), prefill_s, ids.size() / prefill_s);
+                if (dec_n > 0) {
+                    printf("Decode : %d tokens in %.3f s (%.2f tok/s, %.2f ms/tok)\n",
+                           dec_n, dec_s, dec_n / dec_s, (dec_s * 1000.0) / dec_n);
+                }
+                if (spec_steps > 0) {
+                    printf("DSpark : k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
+                           model.draft_k, spec_steps, spec_accepted, spec_drafted,
+                           100.0 * spec_accepted / std::max(1, spec_drafted),
+                           (double)(spec_accepted + spec_steps) / spec_steps,
+                           (dec_s * 1000.0) / spec_steps,
+                           total_draft_ms / spec_steps, total_verify_ms / spec_steps);
+                }
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
-            if (model.tier_mgr.active()) {
-                const auto& ts = model.tier_mgr.stats();
-                double hp = ts.total_expert_calls ? (100.0 * (double)ts.vram_hits / (double)ts.total_expert_calls) : 0.0;
-                printf("Hybrid : calls=%llu, vram_hits=%llu (%.1f%%), cpu=%llu, pcie=%llu, promo=%llu, ram_miss=%llu (slots=%d, cpu_max_m=%d)\n",
-                       (unsigned long long)ts.total_expert_calls, (unsigned long long)ts.vram_hits, hp,
-                       (unsigned long long)ts.cpu_executions, (unsigned long long)ts.pcie_streams,
-                       (unsigned long long)ts.vram_promotions, (unsigned long long)ts.ram_lru_misses,
-                       model.tier_mgr.num_vram_slots(), model.tier_mgr.cpu_pcie_threshold());
-            }
+                if (model.tier_mgr.active()) {
+                    const auto& ts = model.tier_mgr.stats();
+                    double hp = ts.total_expert_calls ? (100.0 * (double)ts.vram_hits / (double)ts.total_expert_calls) : 0.0;
+                    printf("Hybrid : calls=%llu, vram_hits=%llu (%.1f%%), cpu=%llu, pcie=%llu, promo=%llu, ram_miss=%llu (slots=%d, cpu_max_m=%d)\n",
+                           (unsigned long long)ts.total_expert_calls, (unsigned long long)ts.vram_hits, hp,
+                           (unsigned long long)ts.cpu_executions, (unsigned long long)ts.pcie_streams,
+                           (unsigned long long)ts.vram_promotions, (unsigned long long)ts.ram_lru_misses,
+                           model.tier_mgr.num_vram_slots(), model.tier_mgr.cpu_pcie_threshold());
+                }
 #endif
+                model.shutdown_tp_workers();
+                return 0;
+            }
+
+            // Official Inkling-2-Mini reference sampling defaults (temp=1.0, top_p=1.0, top_k=0, min_p=0.0, DRY=0.0)
+            // unless overridden on the CLI.
+            if (!default_temp_explicit) default_temp = 1.0f;
+            if (!default_top_p_explicit) default_top_p = 1.0f;
+            current_ctrl_cfg.default_temp = default_temp;
+            current_ctrl_cfg.default_top_p = default_top_p;
+
+            {
+                ink::OpenAIServer<ink::Inkling2Model> server(model, tok, served_name, port, otlp_endpoint, api_key,
+                                         default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                                         default_min_p, default_dry_multiplier, default_dry_base,
+                                         default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                                         dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                                         default_top_k);
+                server.set_prefill_scout(scout_cfg);
+                server.set_control_plane(models_dir, model_dir, self_exe_path, current_ctrl_cfg, preserve_ctrl_opts);
+                server.set_on_relaunch_request([&server, &ink_relaunch_mu, &ink_pending_relaunch](const std::vector<std::string>& r_argv) {
+                    {
+                        std::lock_guard<std::mutex> lk(ink_relaunch_mu);
+                        ink_pending_relaunch = r_argv;
+                    }
+                    server.request_stop();
+                });
+                server.run();
+            }
             model.shutdown_tp_workers();
-            return 0;
         }
-
-        // Official Inkling-2-Mini reference sampling defaults (temp=1.0, top_p=1.0, top_k=0, min_p=0.0, DRY=0.0)
-        // unless overridden on the CLI.
-        if (!default_temp_explicit) default_temp = 1.0f;
-        if (!default_top_p_explicit) default_top_p = 1.0f;
-
-        ink::OpenAIServer<ink::Inkling2Model> server(model, tok, served_name, port, otlp_endpoint, api_key,
-                                 default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                                 default_min_p, default_dry_multiplier, default_dry_base,
-                                 default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                                 dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                                 default_top_k);
-        server.set_prefill_scout(scout_cfg);
-        server.run();
-        model.shutdown_tp_workers();
+        std::vector<std::string> ink_to_exec;
+        {
+            std::lock_guard<std::mutex> lk(ink_relaunch_mu);
+            ink_to_exec = std::move(ink_pending_relaunch);
+        }
+        perform_relaunch_with_key(ink_to_exec, api_key);
 #endif // !WARPGRID_NO_CUDA
     } catch (const std::exception& e) {
         fprintf(stderr, "FATAL: %s\n", e.what());
