@@ -2176,6 +2176,7 @@ private:
 
         auto vk = std::make_unique<VkGgufBackend>();
         vk->init(single_dev_spec, vulkan_budget_gb, host_env);
+        vk->set_q8_activations(q8_activations && vk->device_info().dp4a_accelerated);
         auto up = [&](const GgufMatrix& m) { return m.data ? vk->upload(m.type, m.data, m.K, m.N) : -1; };
         // Layers first (every layer gains), reserving GPU KV room for dense resident layers before spending
         // the last bytes of budget on tail projections so full-layer 1-submit/token residency activates cleanly.

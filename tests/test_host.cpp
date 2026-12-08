@@ -8788,7 +8788,7 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
         ink::GenericTransformerModel cpu, vk;
         cpu.quiet = vk.quiet = true;
         cpu.n_threads = vk.n_threads = 2;
-        cpu.q8_activations = false; // compare FP32 CPU reference vs FP32 Vulkan activations
+        cpu.q8_activations = vk.q8_activations = false; // compare FP32 CPU reference vs FP32 Vulkan activations
         vk.use_vulkan = true;
         vk.vulkan_device = "auto";
         cpu.load(path, 64, 64, 2);
@@ -8851,7 +8851,7 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
             ink::GenericTransformerModel vk_srv, cpu_srv;
             vk_srv.quiet = cpu_srv.quiet = true;
             vk_srv.n_threads = cpu_srv.n_threads = 2;
-            cpu_srv.q8_activations = false;
+            cpu_srv.q8_activations = vk_srv.q8_activations = false;
             vk_srv.use_vulkan = true;
             vk_srv.vulkan_device = "auto";
             cpu_srv.load(path, 128, 64, 2);
@@ -8926,6 +8926,57 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
     }
 }
 
+static void test_generic_vulkan_dp4a_q8_activations_parity() {
+    e7::TinySpec s;
+    s.arch = "llama";
+    s.vk_all_quants = true;
+    s.seed = 9710;
+    const std::string path = e7::tmp_path("vk_dp4a_llama.gguf");
+    const e7::RefModel R = e7::build_tiny_gguf(s, path);
+
+    ink::GenericTransformerModel cpu, vk_dp4a;
+    cpu.quiet = vk_dp4a.quiet = true;
+    cpu.n_threads = vk_dp4a.n_threads = 2;
+    cpu.q8_activations = false;
+    vk_dp4a.q8_activations = true;
+    vk_dp4a.use_vulkan = true;
+    vk_dp4a.vulkan_device = "auto";
+    cpu.load(path, 64, 64, 2);
+    try {
+        vk_dp4a.load(path, 64, 64, 2);
+    } catch (const std::exception& e) {
+        printf("  [vk-dp4a] skipping (%s)\n", e.what());
+        std::remove(path.c_str());
+        return;
+    }
+
+    auto toks = e7::test_tokens(11, R.nV, 9720);
+    std::vector<float> lc, lv;
+    cpu.forward_logits(toks.data(), 7, 0, lc, 0);
+    vk_dp4a.forward_logits(toks.data(), 7, 0, lv, 0);
+    auto check_dp4a = [&](const std::vector<float>& a, const std::vector<float>& b, const char* tag) {
+        int ac = 0, av = 0;
+        for (int v = 0; v < R.nV; ++v) {
+            if (a[(size_t)v] > a[(size_t)ac]) ac = v;
+            if (b[(size_t)v] > b[(size_t)av]) av = v;
+        }
+        const double cos = e7::cosine(b.data(), a.data(), R.nV);
+        if (!(cos > 0.999 && ac == av)) {
+            fprintf(stderr, "  [vk-dp4a] %s mismatch: cos=%.6f argmax=%d vs %d\n", tag, cos, av, ac);
+            EXPECT_TRUE(false);
+        }
+    };
+    check_dp4a(lc, lv, "prefill");
+    for (int step = 0; step < 4; ++step) {
+        cpu.forward_logits(&toks[(size_t)(7 + step)], 1, 7 + step, lc, 0);
+        vk_dp4a.forward_logits(&toks[(size_t)(7 + step)], 1, 7 + step, lv, 0);
+        check_dp4a(lc, lv, "decode");
+    }
+    printf("  [vk-dp4a] resident=%d/%d+head prefill+4 decode vs FP32 CPU PASS (cos > 0.999, identical argmax)\n",
+           vk_dp4a.vulkan_resident_layers(), vk_dp4a.cfg.num_layers);
+    std::remove(path.c_str());
+}
+
 // ---- SPEC-04 Marco PC-1: Heterogeneous Multi-GPU Vulkan TP end-to-end parity vs 1-GPU Vulkan ----
 static void test_generic_vulkan_heterogeneous_tp_parity() {
     std::vector<uint32_t> hw_gpus;
@@ -8953,7 +9004,7 @@ static void test_generic_vulkan_heterogeneous_tp_parity() {
     ink::GenericTransformerModel cpu, vk1, vktp;
     cpu.quiet = vk1.quiet = vktp.quiet = true;
     cpu.n_threads = vk1.n_threads = vktp.n_threads = 2;
-    cpu.q8_activations = false; // FP32 activations + F16 KV, matching vktp KV precision
+    cpu.q8_activations = vk1.q8_activations = false; // FP32 activations + F16 KV, matching vktp KV precision
     vk1.use_vulkan = true;
     vk1.vulkan_device = std::to_string(hw_gpus[0]);
     vktp.use_vulkan = true;
@@ -10497,6 +10548,7 @@ int main() {
     run_test("test_arm64_i8mm_and_4x8_neon_gemm_bit_exact", test_arm64_i8mm_and_4x8_neon_gemm_bit_exact);
 #ifdef WARPGRID_VULKAN
     run_test("test_generic_vulkan_resident_parity_and_single_submit", test_generic_vulkan_resident_parity_and_single_submit);
+    run_test("test_generic_vulkan_dp4a_q8_activations_parity", test_generic_vulkan_dp4a_q8_activations_parity);
     run_test("test_generic_vulkan_heterogeneous_tp_parity", test_generic_vulkan_heterogeneous_tp_parity);
 #endif
     run_test("test_generic_deepseek_v3_group_limited_routing", test_generic_deepseek_v3_group_limited_routing);

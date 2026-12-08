@@ -126,6 +126,8 @@ struct DeviceInfo {
     bool unified_memory = false;          // iGPU/CPU: device-local memory is host-coherent system RAM
     uint32_t subgroup_size = 0;
     bool subgroup_arith_compute = false;
+    bool dp4a_supported = false;       // VK_KHR_shader_integer_dot_product (OpSDotKHR 4x8BitPacked)
+    bool dp4a_accelerated = false;     // integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE
     uint32_t max_wg_invocations = 0;
     uint32_t max_wg_size[3] = {0, 0, 0};
     uint32_t max_wg_count[3] = {0, 0, 0};
@@ -166,7 +168,8 @@ public:
         app.applicationVersion = 1;
         app.pEngineName = "warpgrid";
         app.engineVersion = 1;
-        app.apiVersion = loader_ver >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
+        app.apiVersion = loader_ver >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3
+                       : (loader_ver >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1);
         api_ = app.apiVersion;
 
         std::vector<const char*> exts;
@@ -262,14 +265,24 @@ private:
         vkEnumerateDeviceExtensionProperties(pd, nullptr, &n_ext, exts.data());
         d.memory_budget_ext = has_ext(exts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 
-        // Subgroup + driver properties (core 1.1 / 1.2)
+        // Subgroup + driver + integer dot product (DP4a) properties (core 1.1 / 1.2 / 1.3)
         VkPhysicalDeviceSubgroupProperties sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+#ifdef VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME
+        const bool has_dp_ext = base.apiVersion >= VK_API_VERSION_1_3 ||
+                                has_ext(exts, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
+        VkPhysicalDeviceShaderIntegerDotProductProperties dp_props{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES};
+#endif
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-        p2.pNext = &sg;
+        void** tail = &p2.pNext;
+        *tail = &sg; tail = &sg.pNext;
         const bool driver_props = base.apiVersion >= VK_API_VERSION_1_2 ||
                                   has_ext(exts, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);
-        if (driver_props) sg.pNext = &drv;
+        if (driver_props) { *tail = &drv; tail = &drv.pNext; }
+#ifdef VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME
+        if (has_dp_ext) { *tail = &dp_props; tail = &dp_props.pNext; }
+#endif
         vkGetPhysicalDeviceProperties2(pd, &p2);
         d.subgroup_size = sg.subgroupSize;
         d.subgroup_arith_compute = (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
@@ -278,6 +291,18 @@ private:
             d.driver_name = drv.driverName;
             d.driver_info = drv.driverInfo;
         }
+#ifdef VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME
+        if (has_dp_ext) {
+            VkPhysicalDeviceShaderIntegerDotProductFeatures dp_feat{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES};
+            VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            f2.pNext = &dp_feat;
+            vkGetPhysicalDeviceFeatures2(pd, &f2);
+            d.dp4a_supported = (dp_feat.shaderIntegerDotProduct == VK_TRUE);
+            d.dp4a_accelerated = d.dp4a_supported &&
+                                 (dp_props.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE);
+        }
+#endif
 
         // Memory heaps / budget / unified-memory detection
         VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
@@ -340,9 +365,11 @@ inline void print_device(const DeviceInfo& d, FILE* f = stdout) {
                  d.device_local_bytes / gib,
                  d.device_local_budget ? (std::to_string(d.device_local_budget / gib).substr(0, 5) + " GiB").c_str() : "n/a",
                  d.unified_memory ? "yes" : "no", d.host_visible_device_local_bytes / gib);
-    std::fprintf(f, "      subgroup=%u (arith=%s) max-wg-invocations=%u max-wg-size=[%u,%u,%u] shared=%u KiB "
+    std::fprintf(f, "      subgroup=%u (arith=%s) dp4a=%s(hw=%s) max-wg-invocations=%u max-wg-size=[%u,%u,%u] shared=%u KiB "
                     "max-ssbo-range=%.2f GiB ts-period=%.2f ns\n",
-                 d.subgroup_size, d.subgroup_arith_compute ? "yes" : "no", d.max_wg_invocations, d.max_wg_size[0],
+                 d.subgroup_size, d.subgroup_arith_compute ? "yes" : "no",
+                 d.dp4a_supported ? "yes" : "no", d.dp4a_accelerated ? "yes" : "no",
+                 d.max_wg_invocations, d.max_wg_size[0],
                  d.max_wg_size[1], d.max_wg_size[2], d.max_shared_bytes / 1024,
                  d.max_storage_buffer_range / gib, d.timestamp_period_ns);
 }
@@ -420,6 +447,18 @@ public:
                 exts.push_back(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);  // required on MoltenVK
 #endif
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+#ifdef VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME
+        VkPhysicalDeviceShaderIntegerDotProductFeatures dp_feat{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES};
+        if (info.dp4a_supported) {
+            if (info.api_version < VK_API_VERSION_1_3) {
+                exts.push_back(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
+            }
+            dp_feat.shaderIntegerDotProduct = VK_TRUE;
+            dci.pNext = &dp_feat;
+            dp4a_enabled_ = true;
+        }
+#endif
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
@@ -451,6 +490,8 @@ public:
     std::mutex& queue_mutex() const { return queue_mu_; }
     std::mutex& pool_mutex() const { return pool_mu_; }
     const DeviceInfo& info() const { return info_; }
+    bool has_dp4a() const { return dp4a_enabled_; }
+    bool has_hw_dp4a() const { return dp4a_enabled_ && info_.dp4a_accelerated; }
 
     // Thread-safe vkQueueSubmit (VkQueue requires external synchronisation).
     VkResult submit(const VkSubmitInfo& si, VkFence fence) const {
@@ -525,6 +566,7 @@ private:
     uint32_t qfam_ = 0;
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem_props_{};
+    bool dp4a_enabled_ = false;
     mutable std::mutex queue_mu_;  // guards queue_ (vkQueueSubmit)
     mutable std::mutex pool_mu_;   // guards cmd_pool_ and command buffers allocated from it
 };

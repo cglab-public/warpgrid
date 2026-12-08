@@ -95,6 +95,21 @@ void host_tests() {
                       cold.size(), words, g_spirv_cold_ms, g_spirv_warm_ms);
         report(g_spirv_cold_ms < 2.0 && g_spirv_warm_ms < 2.0, nm);
     }
+    // Validate V3 DP4a shader table structurally
+    {
+        const auto& dsh = spirv::dp4a_shaders();
+        report(dsh.size() == static_cast<size_t>(spirv::Dp4aKernel::count), "DP4a SPIR-V table size == 5");
+        bool ok = true;
+        std::string ferr;
+        for (const auto& s : dsh) {
+            std::string e = spirv::validate(s.code);
+            if (!e.empty()) {
+                ok = false;
+                if (ferr.empty()) ferr = std::string(s.name) + ": " + e;
+            }
+        }
+        report(ok, std::string("DP4a SPIR-V 1.3 structural validation") + (ferr.empty() ? "" : (" (" + ferr + ")")));
+    }
     // SPIR-V table sanity + structural validation of every module
     const auto& shaders = spirv::shaders();
     bool ok = static_cast<uint32_t>(Kernel::count) == 28 && shaders.size() == 28;
@@ -1151,6 +1166,123 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
             }
         }
         concurrency_test(ctx, k);
+
+        // V3: Hardware DP4a (VK_KHR_shader_integer_dot_product / OpSDotKHR) parity & A/B benchmark
+        if (k.has_dp4a()) {
+            Rng drng(30303);
+            const uint32_t M = 256, K = 512, Tb = 3;
+            auto x = rand_vec(drng, size_t(Tb) * K, -1.0f, 1.0f);
+            VkBuf bx(ctx, x.size() * 4), bxq(ctx, VkKernels::q8_1_bytes(Tb, K));
+            bx.upload(x);
+            run_one(ctx, [&](VkBatch& b) { k.quantize_q8_1(b, bx, bxq, Tb, K); });
+            const auto xq_got = bxq.download_vec<uint32_t>(VkKernels::q8_1_bytes(Tb, K) / 4);
+            // Verify Q8_1 quantization matches FP32 x with cosine > 0.9999
+            double dp = 0, nx = 0, nq = 0;
+            for (uint32_t t = 0; t < Tb; ++t) {
+                for (uint32_t blk = 0; blk < K / 32; ++blk) {
+                    const uint32_t* bp = xq_got.data() + (size_t(t) * (K / 32) + blk) * spirv::kQ8_1BlockWords;
+                    float d = 0.0f, s = 0.0f;
+                    std::memcpy(&d, &bp[0], 4);
+                    std::memcpy(&s, &bp[1], 4);
+                    int sum_i = 0;
+                    for (uint32_t j = 0; j < 8; ++j) {
+                        uint32_t w = bp[2 + j];
+                        for (uint32_t c = 0; c < 4; ++c) {
+                            int8_t qi = static_cast<int8_t>((w >> (c * 8)) & 0xFFu);
+                            sum_i += qi;
+                            float xf = x[size_t(t) * K + blk * 32 + j * 4 + c];
+                            float xh = d * float(qi);
+                            dp += double(xf) * xh;
+                            nx += double(xf) * xf;
+                            nq += double(xh) * xh;
+                        }
+                    }
+                    if (std::fabs(s - d * float(sum_i)) > 1e-4f * std::max(1.0f, std::fabs(s))) {
+                        report(false, "V3 quantize_q8_1 block sum mismatch");
+                    }
+                }
+            }
+            const double qcos = dp / std::sqrt(std::max(1e-30, nx * nq));
+            report(qcos > 0.9999, "V3 quantize_q8_1 roundtrip cosine=" + std::to_string(qcos));
+
+            // Parity for Q4_0, Q4_1, Q8_0, Q4_K (T=3 batched + accumulate=true vs FP32 Vulkan path)
+            for (GgufFmt fmt : {GgufFmt::Q4_0, GgufFmt::Q4_1, GgufFmt::Q8_0, GgufFmt::Q4_K}) {
+                const size_t raw_b = gguf_fmt_bytes(fmt, M, K);
+                std::vector<uint8_t> raw(pad4(raw_b), 0);
+                for (size_t i = 0; i < raw_b; ++i) raw[i] = static_cast<uint8_t>(drng.next() & 0x3Fu);
+                // Set clean non-NaN fp16 scales at block headers
+                const uint32_t bb = gguf_fmt_block_bytes(fmt);
+                const size_t nblks = size_t(M) * (K / gguf_fmt_block_elems(fmt));
+                const uint16_t h_one = f32_to_fp16(0.05f), h_min = f32_to_fp16(0.01f);
+                for (size_t g = 0; g < nblks; ++g) {
+                    uint8_t* p = raw.data() + g * bb;
+                    std::memcpy(p, &h_one, 2);
+                    if (fmt == GgufFmt::Q4_1 || fmt == GgufFmt::Q4_K) std::memcpy(p + 2, &h_min, 2);
+                }
+                VkBuf bW = make_gguf_weight_buffer(ctx, raw.data(), raw_b);
+                auto init_y = rand_vec(drng, size_t(Tb) * M, -0.5f, 0.5f);
+                VkBuf by_fp32(ctx, init_y.size() * 4), by_dp4a(ctx, init_y.size() * 4);
+                by_fp32.upload(init_y);
+                by_dp4a.upload(init_y);
+                run_one(ctx, [&](VkBatch& b) {
+                    k.gemv_gguf(b, fmt, bW, bx, by_fp32, M, K, true, Tb);
+                    k.gemv_gguf_dp4a(b, fmt, bW, bxq, by_dp4a, M, K, true, Tb);
+                });
+                const auto yf = by_fp32.download_vec<float>(init_y.size());
+                const auto yd = by_dp4a.download_vec<float>(init_y.size());
+                double cdot = 0, nf = 0, nd = 0;
+                for (size_t i = 0; i < yf.size(); ++i) {
+                    cdot += double(yf[i]) * yd[i];
+                    nf += double(yf[i]) * yf[i];
+                    nd += double(yd[i]) * yd[i];
+                }
+                const double cos_sim = cdot / std::sqrt(std::max(1e-30, nf * nd));
+                char nm[160];
+                std::snprintf(nm, sizeof(nm), "V3 DP4a gemv_%s_gguf (T=%u acc=1) vs FP32 cos=%.6f (> 0.9995)",
+                              gguf_fmt_name(fmt), Tb, cos_sim);
+                report(cos_sim > 0.9995, nm);
+            }
+
+            // A/B Bandwidth Benchmark on GPU: FP32 dequant vs DP4a (OpSDotKHR) at 8192x4096
+            if (opt.bench && di.is_gpu()) {
+                const uint32_t BM = 8192, BK = 4096;
+                VkBuf bxb(ctx, size_t(BK) * 4), bxqb(ctx, VkKernels::q8_1_bytes(1, BK)), byb(ctx, size_t(BM) * 4);
+                bxb.upload(rand_vec(drng, BK, -1.0f, 1.0f));
+                std::printf("  [V3 DP4a A/B %ux%u (FP32 -> DP4a OpSDotKHR)]:", BM, BK);
+                for (GgufFmt fmt : {GgufFmt::Q4_0, GgufFmt::Q4_1, GgufFmt::Q8_0, GgufFmt::Q4_K}) {
+                    const size_t wb = gguf_fmt_bytes(fmt, BM, BK);
+                    VkBuf bW(ctx, pad4(wb));
+                    std::vector<uint32_t> fill(pad4(wb) / 4, 0x38003800u);
+                    bW.upload(fill);
+                    auto measure = [&](bool dp4a_path) {
+                        const int reps = 10;
+                        VkBatch b(ctx, reps * 2 + 4);
+                        b.begin();
+                        if (dp4a_path) { k.quantize_q8_1(b, bxb, bxqb, 1, BK); b.barrier(); }
+                        for (int r = 0; r < reps; ++r) {
+                            if (dp4a_path) k.gemv_gguf_dp4a(b, fmt, bW, bxqb, byb, BM, BK, false, 1);
+                            else k.gemv_gguf(b, fmt, bW, bxb, byb, BM, BK, false, 1);
+                            b.barrier();
+                        }
+                        b.end();
+                        b.submit_wait();
+                        std::vector<double> ts;
+                        for (int it = 0; it < 7; ++it) {
+                            double w = b.submit_wait();
+                            ts.push_back(b.last_gpu_ms() > 0 ? b.last_gpu_ms() : w);
+                        }
+                        std::sort(ts.begin(), ts.end());
+                        const double ms = ts[ts.size() / 2] / reps;
+                        return (double(wb) + BK * 4.0 + BM * 4.0) / (ms * 1e-3) / 1e9;
+                    };
+                    const double g_fp32 = measure(false);
+                    const double g_dp4a = measure(true);
+                    std::printf("  %s %.1f->%.1f GB/s (%.2fx)", gguf_fmt_name(fmt), g_fp32, g_dp4a,
+                                g_dp4a / std::max(0.01, g_fp32));
+                }
+                std::printf("\n");
+            }
+        }
 
         if (opt.bench) {
             const bool gpu = di.is_gpu();

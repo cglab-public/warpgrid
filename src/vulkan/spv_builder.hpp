@@ -61,29 +61,37 @@ inline constexpr uint32_t kGgufQK_K = 256;            // K-quant super-block ele
 inline constexpr uint32_t kGgufQ4_KBlockBytes = 144;  // ggml block_q4_K: fp16 d, fp16 dmin, scales[12], qs[128]
 inline constexpr uint32_t kGgufQ5_KBlockBytes = 176;  // ggml block_q5_K: fp16 d, fp16 dmin, scales[12], qh[32], qs[128]
 inline constexpr uint32_t kGgufQ6_KBlockBytes = 210;  // ggml block_q6_K: ql[128], qh[64], int8 scales[16], fp16 d
+inline constexpr uint32_t kQ8_1BlockElems = 32;       // On-GPU Q8_1 activation block for DP4a (OpSDotKHR)
+inline constexpr uint32_t kQ8_1BlockWords = 10;       // f32 d | f32 s | 8 x u32 packed signed int8 (40 B / 32 elems)
 
 // ---------------------------------------------------------------------------
 // SPIR-V enums (only what we use). Values from the SPIR-V 1.0 unified spec.
 // ---------------------------------------------------------------------------
 inline constexpr uint32_t kMagic = 0x07230203u;
 inline constexpr uint32_t kVersion1_0 = 0x00010000u;
+inline constexpr uint32_t kVersion1_3 = 0x00010300u;
+
+namespace cap {
+enum : uint32_t { Shader = 1, DotProduct = 6019, DotProductInput4x8BitPacked = 6022 };
+}
 
 namespace op {
 enum : uint32_t {
-    Name = 5, MemberName = 6, ExtInstImport = 11, ExtInst = 12, MemoryModel = 14, EntryPoint = 15,
+    Name = 5, MemberName = 6, Extension = 10, ExtInstImport = 11, ExtInst = 12, MemoryModel = 14, EntryPoint = 15,
     ExecutionMode = 16, Capability = 17, TypeVoid = 19, TypeBool = 20, TypeInt = 21, TypeFloat = 22,
     TypeVector = 23, TypeArray = 28, TypeRuntimeArray = 29, TypeStruct = 30, TypePointer = 32,
     TypeFunction = 33, ConstantTrue = 41, ConstantFalse = 42, Constant = 43, ConstantComposite = 44,
     Function = 54, FunctionEnd = 56, Variable = 59, Load = 61, Store = 62, AccessChain = 65, Decorate = 71,
-    MemberDecorate = 72, CompositeConstruct = 80, CompositeExtract = 81, ConvertFToU = 109, ConvertUToF = 112,
+    MemberDecorate = 72, CompositeConstruct = 80, CompositeExtract = 81, ConvertFToU = 109, ConvertSToF = 111, ConvertUToF = 112,
     Bitcast = 124,
     FNegate = 127, IAdd = 128, FAdd = 129, ISub = 130, FSub = 131, IMul = 132, FMul = 133, UDiv = 134,
     FDiv = 136, UMod = 137, VectorTimesScalar = 142, Dot = 148, LogicalOr = 166, LogicalAnd = 167,
     LogicalNot = 168, Select = 169, IEqual = 170, INotEqual = 171, UGreaterThan = 172,
     UGreaterThanEqual = 174, ULessThan = 176, ULessThanEqual = 178, FOrdLessThan = 184,
-    FOrdGreaterThan = 186, ShiftRightLogical = 194, ShiftLeftLogical = 196, BitwiseOr = 197,
+    FOrdGreaterThan = 186, ShiftRightLogical = 194, ShiftLeftLogical = 196, BitwiseOr = 197, BitwiseXor = 198,
     BitwiseAnd = 199, ControlBarrier = 224, LoopMerge = 246, SelectionMerge = 247, Label = 248,
     Branch = 249, BranchConditional = 250, Return = 253,
+    SDot = 4450,
 };
 }  // namespace op
 
@@ -113,7 +121,7 @@ inline constexpr uint32_t kSemAcqRelWorkgroup = 0x8 | 0x100;  // AcquireRelease 
 // ---------------------------------------------------------------------------
 // Typed SSA value DSL
 // ---------------------------------------------------------------------------
-enum class Ty : uint8_t { Void, Bool, U32, F32, V2F, V3U, V4U, V4F, Count };
+enum class Ty : uint8_t { Void, Bool, U32, I32, F32, V2F, V3U, V4U, V4F, Count };
 
 inline constexpr Ty base_of(Ty t) {
     return t == Ty::V3U || t == Ty::V4U ? Ty::U32 : t == Ty::V2F || t == Ty::V4F ? Ty::F32 : t;
@@ -219,6 +227,7 @@ public:
             case Ty::Void: slot = new_id(); inst(globals_, op::TypeVoid, {slot}); break;
             case Ty::Bool: slot = new_id(); inst(globals_, op::TypeBool, {slot}); break;
             case Ty::U32: slot = new_id(); inst(globals_, op::TypeInt, {slot, 32, 0}); break;
+            case Ty::I32: slot = new_id(); inst(globals_, op::TypeInt, {slot, 32, 1}); break;
             case Ty::F32: slot = new_id(); inst(globals_, op::TypeFloat, {slot, 32}); break;
             default: {
                 const uint32_t comp = type_id(base_of(t));
@@ -445,7 +454,17 @@ public:
         return select(cond, a, bv);
     }
     Val to_f32(Val u) { return op(op::ConvertUToF, u.t == Ty::U32 ? Ty::F32 : Ty::V4F, {u}); }
+    Val s_to_f32(Val i) { return op(op::ConvertSToF, Ty::F32, {i}); }
     Val to_u32(Val f) { return op(op::ConvertFToU, f.t == Ty::F32 ? Ty::U32 : Ty::V4U, {f}); }
+    Val sdot_4x8(Val a, Val b) {
+        if (a.t != Ty::U32 || b.t != Ty::U32)
+            throw std::logic_error(std::string(name_) + ": sdot_4x8 requires U32 packed operands");
+        needs_dp4a_ = true;
+        const uint32_t rid = new_id();
+        // OpSDotKHR with literal PackedVectorFormat4x8BitKHR (0)
+        emit({type_id(Ty::I32), rid, a.id, b.id, 0u}, op::SDot);
+        return {this, rid, Ty::I32};
+    }
     Val bitcast_f32(Val u) { return op(op::Bitcast, Ty::F32, {u}); }
     Val bitcast_u32(Val f) { return op(op::Bitcast, Ty::U32, {f}); }
     Val dot(Val a, Val b) { return op(op::Dot, Ty::F32, {a, b}); }
@@ -514,8 +533,13 @@ public:
         }
         std::vector<uint32_t> w;
         w.reserve(64 + debug_.size() + annot_.size() + globals_.size() + fvars_.size() + body_.size());
-        w.insert(w.end(), {kMagic, kVersion1_0, 0u, bound_, 0u});
-        inst(w, op::Capability, {1});  // Shader
+        w.insert(w.end(), {kMagic, needs_dp4a_ ? kVersion1_3 : kVersion1_0, 0u, bound_, 0u});
+        inst(w, op::Capability, {cap::Shader});
+        if (needs_dp4a_) {
+            inst(w, op::Capability, {cap::DotProduct});
+            inst(w, op::Capability, {cap::DotProductInput4x8BitPacked});
+            inst_str(w, op::Extension, {}, "SPV_KHR_shader_integer_dot_product");
+        }
         inst_str(w, op::ExtInstImport, {glsl_}, "GLSL.std.450");
         inst(w, op::MemoryModel, {0, 1});  // Logical GLSL450
         {
@@ -600,6 +624,7 @@ private:
     uint32_t num_bindings_ = 0, push_bytes_ = 0;
     bool terminated_ = false;
     bool exact_ = false;
+    bool needs_dp4a_ = false;
 };
 
 // ---- out-of-class DSL definitions -------------------------------------------------
@@ -618,7 +643,7 @@ inline Ptr Shared::operator[](uint32_t idx) const { return (*this)[m_->cu(idx)];
 namespace detail {
 inline uint32_t pick(Ty t, uint32_t u_op, uint32_t f_op, uint32_t b_op = 0) {
     const Ty b = base_of(t);
-    const uint32_t r = b == Ty::U32 ? u_op : b == Ty::F32 ? f_op : b_op;
+    const uint32_t r = (b == Ty::U32 || b == Ty::I32) ? u_op : b == Ty::F32 ? f_op : b_op;
     if (!r) throw std::logic_error("SPIR-V DSL: operator not defined for this type");
     return r;
 }
@@ -644,6 +669,7 @@ WG_SPV_BIN(/, 0, op::FDiv, 0)
 WG_SPV_BIN(%, op::UMod, 0, 0)
 WG_SPV_BIN(&, op::BitwiseAnd, 0, op::LogicalAnd)
 WG_SPV_BIN(|, op::BitwiseOr, 0, op::LogicalOr)
+WG_SPV_BIN(^, op::BitwiseXor, 0, 0)
 WG_SPV_BIN(>>, op::ShiftRightLogical, 0, 0)
 WG_SPV_BIN(<<, op::ShiftLeftLogical, 0, 0)
 #undef WG_SPV_BIN
@@ -2657,13 +2683,331 @@ inline const std::vector<Shader>& shaders() {
 }
 
 // ---------------------------------------------------------------------------
+// V3: Hardware DP4a (VK_KHR_shader_integer_dot_product / OpSDotKHR 4x8BitPacked) kernels
+//   quantize_q8_1        : x[T, K] FP32 -> xq[T, K/32] Q8_1 (10 u32 words: f32 d | f32 s | 8 x u32 int8[4])
+//   gemv_q4_0_gguf_dp4a  : GGUF Q4_0(18B) x Q8_1 via OpSDotKHR (4 DP4a insts / 16 weights)
+//   gemv_q4_1_gguf_dp4a  : GGUF Q4_1(20B) x Q8_1 via OpSDotKHR
+//   gemv_q8_0_gguf_dp4a  : GGUF Q8_0(34B) x Q8_1 via OpSDotKHR (zero nibble unpack)
+//   gemv_q4_k_gguf_dp4a  : GGUF Q4_K(144B) x Q8_1 via OpSDotKHR
+// ---------------------------------------------------------------------------
+inline std::vector<uint32_t> k_quantize_q8_1(uint32_t* nb_out = nullptr, uint32_t* pb = nullptr) {
+    Module m("quantize_q8_1");
+    const Buffer x = m.buffer(0, Ty::V4F, "x", true);
+    const Buffer xq = m.buffer(1, Ty::U32, "xq");
+    const auto pc = m.push_constants({{"total_blocks", Ty::U32}});
+    const Val b = linear_invocation(m);
+    m.if_(b < pc[0], [&] {
+        const Val xb = b << 3u;  // 8 vec4s = 32 floats
+        Val v[8];
+        Val amax = m.cf(0.0);
+        for (uint32_t j = 0; j < 8; ++j) {
+            v[j] = m.load(x[xb + j]);
+            const Val av = m.ext(glsl::FAbs, Ty::V4F, {v[j]});
+            const Val m0 = m.ext(glsl::FMax, Ty::F32, {av[0], av[1]});
+            const Val m1 = m.ext(glsl::FMax, Ty::F32, {av[2], av[3]});
+            amax = m.ext(glsl::FMax, Ty::F32, {amax, m.ext(glsl::FMax, Ty::F32, {m0, m1})});
+        }
+        const Val nz = amax > 0.0;
+        const Val d = amax * (1.0 / 127.0);
+        const Val inv_d = m.select(nz, 127.0 / m.ext(glsl::FMax, Ty::F32, {amax, m.cf(1e-30)}), 0.0);
+        const Val ob = b * kQ8_1BlockWords;
+        m.store(xq[ob], m.bitcast_u32(d));
+        const Val one_v = f4c(m, 1.0);
+        const Val max_v = f4c(m, 255.0);
+        const Val bias_v = f4c(m, 128.5);
+        Val sum_biased = m.cu(0);
+        for (uint32_t j = 0; j < 8; ++j) {
+            const Val scaled = m.ext(glsl::Floor, Ty::V4F, {(v[j] * inv_d) + bias_v});
+            const Val cl = m.ext(glsl::FMin, Ty::V4F, {m.ext(glsl::FMax, Ty::V4F, {scaled, one_v}), max_v});
+            const Val qv = m.to_u32(cl);  // [1..255] = signed [-127..+127] + 128
+            const Val b0 = qv[0], b1 = qv[1], b2 = qv[2], b3 = qv[3];
+            sum_biased = sum_biased + ((b0 + b1) + (b2 + b3));
+            // XOR with 0x80 converts biased [1..255] into two's-complement signed int8 [-127..+127]
+            const Val pk = ((b0 ^ 128.0) | ((b1 ^ 128.0) << 8u)) | (((b2 ^ 128.0) << 16u) | ((b3 ^ 128.0) << 24u));
+            m.store(xq[ob + (2u + j)], pk);
+        }
+        const Val sum_signed = m.to_f32(sum_biased) - 4096.0;  // 32 * 128
+        const Val s = d * sum_signed;
+        m.store(xq[ob + 1u], m.bitcast_u32(s));
+    });
+    if (nb_out) *nb_out = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+// Generic row-tiled DP4a GEMV scaffold taking pre-quantized Q8_1 activations (u32 SSBO).
+template <class LoadXQ, class RowDotDP4A>
+inline std::vector<uint32_t> k_gemv_tiled_dp4a(const char* name, uint32_t block_elems, uint32_t lpb, LoadXQ&& load_xq,
+                                               RowDotDP4A&& row_dot, uint32_t* nb_out, uint32_t* pb) {
+    Module m(name);
+    const Buffer W = m.buffer(0, Ty::U32, "Wq", true);
+    const Buffer xq = m.buffer(1, Ty::U32, "xq", true);
+    const Buffer y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"accumulate", Ty::U32}});
+    constexpr uint32_t R = kQ4_0RowsPerGroup, T = kLocalSize / R, STRIDE = kLocalSize + T;
+    constexpr auto log2u = [](uint32_t v) { uint32_t r = 0; while (v > 1) v >>= 1, ++r; return r; };
+    const Shared sh = m.shared(Ty::F32, R * STRIDE, "part");
+    const Shared sh2 = m.shared(Ty::F32, kLocalSize, "part2");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row0 = linear_workgroup(m, wg, nwg) * R;
+    const Val tok = wg[2];
+    const Val xq_tok_words = (pc[1] >> 5u) * kQ8_1BlockWords;
+    const Val xq_off = tok * xq_tok_words;
+    const Val yoff = tok * pc[0];
+    const Val nb = pc[1] >> log2u(block_elems);
+    const Val sub = lpb == 1 ? m.cu(0) : lid & (lpb - 1);
+    const Val blk = lid >> log2u(lpb);
+    const Val last = pc[0] - 1;
+    Val rbase[R];
+    for (uint32_t r = 0; r < R; ++r) {
+        const Val rr = row0 + r;
+        const Val rowc = m.ext(glsl::UMin, Ty::U32, {rr, last});
+        rbase[r] = rowc * nb;
+    }
+    std::vector<Var> accs;
+    for (uint32_t r = 0; r < R; ++r) accs.push_back(m.var(Ty::F32, 0.0));
+    m.for_range(blk, nb, kLocalSize / lpb, [&](Val b) {
+        const Val xq_blk = b * (block_elems / kQ8_1BlockElems);
+        const Val xqb = xq_off + (xq_blk * kQ8_1BlockWords);
+        const auto xs = load_xq(m, xq, xqb, sub);
+        for (uint32_t r = 0; r < R; ++r) {
+            const Val g = rbase[r] + b;
+            const Val a = accs[r].get();
+            accs[r].set(row_dot(m, W, g, sub, xs, a));
+        }
+    });
+    for (uint32_t r = 0; r < R; ++r) {
+        const Ptr dst = sh[static_cast<double>(r * STRIDE) + lid];
+        m.store(dst, accs[r].get());
+    }
+    m.barrier();
+    const Val rr = lid >> log2u(T);
+    const Val p = lid & (T - 1);
+    const Val base = (rr * STRIDE) + p;
+    Val s = m.load(sh[base]);
+    for (uint32_t i = 1; i < R; ++i) s = s + m.load(sh[base + i * T]);
+    m.store(sh2[lid], s);
+    m.barrier();
+    const Val row = row0 + lid;
+    const Val c1 = lid < R;
+    const Val c2 = row < pc[0];
+    m.if_(c1 & c2, [&] {
+        const Val b2 = lid * T;
+        Val tot = m.load(sh2[b2]);
+        for (uint32_t i = 1; i < T; ++i) tot = tot + m.load(sh2[b2 + i]);
+        const Val c = m.ne(pc[2], 0);
+        const Val yrow = row + yoff;
+        const Val yv = m.load(y[yrow]);
+        const Val prev = m.select(c, yv, 0.0);
+        m.store(y[yrow], tot + prev);
+    });
+    if (nb_out) *nb_out = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline std::vector<uint32_t> k_gemv_q4_gguf_dp4a(Q4Fmt fmt, uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    struct XS { Val dx, sx_lane, xlo[2], xhi[2], w0; };
+    auto load_xq = [](Module& m, const Buffer& xq, Val xqb, Val sub) {
+        XS s;
+        s.dx = m.bitcast_f32(m.load(xq[xqb]));
+        const Val sx = m.bitcast_f32(m.load(xq[xqb + 1u]));
+        s.sx_lane = m.select(m.eq(sub, 0), sx, 0.0);
+        s.w0 = sub << 1u;
+        for (uint32_t j = 0; j < 2; ++j) {
+            s.xlo[j] = m.load(xq[xqb + (2u + j) + s.w0]);
+            s.xhi[j] = m.load(xq[xqb + (6u + j) + s.w0]);
+        }
+        return s;
+    };
+    auto row_dot = [fmt](Module& m, const Buffer& W, Val g, Val /*sub*/, const XS& xs, Val acc) {
+        Val d{}, mn{}, q0{}, q1{};
+        if (fmt == Q4Fmt::GgufQ4_0) {
+            const Val g9 = g * 9u;
+            const Val wi = g9 >> 1u;
+            const Val odd = g & 1u;
+            const Val s16 = odd << 4u;
+            const Val ns = 16.0 - s16;
+            d = half_to_f32(m, m.load(W[wi]) >> s16);
+            const Val wb = wi + xs.w0;
+            const Val w0 = m.load(W[wb]);
+            const Val w1 = m.load(W[wb + 1u]);
+            const Val w2 = m.load(W[wb + 2u]);
+            q0 = ((w0 >> 16u) >> s16) | (w1 << ns);
+            q1 = ((w1 >> 16u) >> s16) | (w2 << ns);
+        } else {
+            const Val b = g * 5u;
+            const Val dm = m.load(W[b]);
+            d = half_to_f32(m, dm);
+            mn = half_to_f32(m, dm >> 16u);
+            const Val wb = b + 1u + xs.w0;
+            q0 = m.load(W[wb]);
+            q1 = m.load(W[wb + 1u]);
+        }
+        const Val nib_mask = m.cu(0x0F0F0F0Fu);
+        const Val lo0 = q0 & nib_mask;
+        const Val hi0 = (q0 >> 4u) & nib_mask;
+        const Val lo1 = q1 & nib_mask;
+        const Val hi1 = (q1 >> 4u) & nib_mask;
+        const Val idot = (m.sdot_4x8(lo0, xs.xlo[0]) + m.sdot_4x8(hi0, xs.xhi[0])) +
+                         (m.sdot_4x8(lo1, xs.xlo[1]) + m.sdot_4x8(hi1, xs.xhi[1]));
+        const Val fdot = m.s_to_f32(idot);
+        if (fmt == Q4Fmt::GgufQ4_0) {
+            const Val term = m.ext(glsl::Fma, Ty::F32, {xs.dx, fdot, xs.sx_lane * (-8.0)});
+            return m.ext(glsl::Fma, Ty::F32, {d, term, acc});
+        }
+        const Val a1 = m.ext(glsl::Fma, Ty::F32, {mn, xs.sx_lane, acc});
+        return m.ext(glsl::Fma, Ty::F32, {d * xs.dx, fdot, a1});
+    };
+    return k_gemv_tiled_dp4a(fmt == Q4Fmt::GgufQ4_0 ? "gemv_q4_0_gguf_dp4a" : "gemv_q4_1_gguf_dp4a",
+                             32, 2, load_xq, row_dot, nb, pb);
+}
+
+inline std::vector<uint32_t> k_gemv_q8_0_gguf_dp4a(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    struct XS { Val dx, xw[4]; };
+    auto load_xq = [](Module& m, const Buffer& xq, Val xqb, Val sub) {
+        XS s;
+        s.dx = m.bitcast_f32(m.load(xq[xqb]));
+        const Val base = xqb + 2u + (sub << 2u);
+        for (uint32_t j = 0; j < 4; ++j) s.xw[j] = m.load(xq[base + j]);
+        return s;
+    };
+    auto row_dot = [](Module& m, const Buffer& W, Val g, Val sub, const XS& xs, Val acc) {
+        const Val g17 = g * 17u;
+        const Val wi = g17 >> 1u;
+        const Val odd = g & 1u;
+        const Val s16 = odd << 4u;
+        const Val ns = 16.0 - s16;
+        const Val d = half_to_f32(m, m.load(W[wi]) >> s16);
+        const Val wb = wi + (sub << 2u);
+        Val words[5];
+        for (uint32_t k = 0; k <= 4; ++k) words[k] = m.load(W[wb + k]);
+        Val idot{};
+        for (uint32_t j = 0; j < 4; ++j) {
+            const Val q = ((words[j] >> 16u) >> s16) | (words[j + 1] << ns);
+            const Val dj = m.sdot_4x8(q, xs.xw[j]);
+            idot = j == 0 ? dj : (idot + dj);
+        }
+        return m.ext(glsl::Fma, Ty::F32, {d * xs.dx, m.s_to_f32(idot), acc});
+    };
+    return k_gemv_tiled_dp4a("gemv_q8_0_gguf_dp4a", 32, 2, load_xq, row_dot, nb, pb);
+}
+
+inline std::vector<uint32_t> k_gemv_q4_k_gguf_dp4a(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    struct XS { Val dx0, dx1, sx0_lane, sx1_lane, xlo[4], xhi[4], is0, is1, qoff; };
+    auto load_xq = [](Module& m, const Buffer& xq, Val xqb, Val sub) {
+        XS s;
+        const Val j = sub >> 1u;
+        const Val h = sub & 1u;
+        const Val is0 = j << 1u;
+        const Val is1 = is0 + 1u;
+        const Val b0 = xqb + (is0 * kQ8_1BlockWords);
+        const Val b1 = xqb + (is1 * kQ8_1BlockWords);
+        s.dx0 = m.bitcast_f32(m.load(xq[b0]));
+        s.dx1 = m.bitcast_f32(m.load(xq[b1]));
+        const Val sx0 = m.bitcast_f32(m.load(xq[b0 + 1u]));
+        const Val sx1 = m.bitcast_f32(m.load(xq[b1 + 1u]));
+        const Val is_h0 = m.eq(h, 0);
+        s.sx0_lane = m.select(is_h0, sx0, 0.0);
+        s.sx1_lane = m.select(is_h0, sx1, 0.0);
+        const Val hoff = 2u + (h << 2u);
+        for (uint32_t i = 0; i < 4; ++i) {
+            s.xlo[i] = m.load(xq[b0 + hoff + i]);
+            s.xhi[i] = m.load(xq[b1 + hoff + i]);
+        }
+        s.is0 = is0;
+        s.is1 = is1;
+        s.qoff = (j << 3u) + (h << 2u) + 4u;
+        return s;
+    };
+    auto row_dot = [](Module& m, const Buffer& W, Val g, Val /*sub*/, const XS& xs, Val acc) {
+        const Val bw = g * 36u;
+        const Val w0 = m.load(W[bw]);
+        const Val d = half_to_f32(m, w0);
+        const Val dmin = half_to_f32(m, w0 >> 16u);
+        const Val s0 = m.load(W[bw + 1u]);
+        const Val s1 = m.load(W[bw + 2u]);
+        const Val s2 = m.load(W[bw + 3u]);
+        auto byte = [&](Val k) {
+            const Val c4 = k < 4.0;
+            const Val c8 = k < 8.0;
+            const Val w = m.select(c4, s0, m.select(c8, s1, s2));
+            const Val sh = (k & 3u) << 3u;
+            return (w >> sh) & 255.0;
+        };
+        auto scale_min = [&](Val is) {
+            const Val a = byte(is);
+            const Val b = byte(is + 4u);
+            const Val c = byte((is + 4u) & 7u);
+            const Val lowj = is < 4.0;
+            const Val sc_hi = (b & 15u) | ((c >> 6u) << 4u);
+            const Val m_hi = (b >> 4u) | ((a >> 6u) << 4u);
+            return std::pair<Val, Val>{m.to_f32(m.select(lowj, a & 63u, sc_hi)),
+                                       m.to_f32(m.select(lowj, b & 63u, m_hi))};
+        };
+        const auto [sc0, m0] = scale_min(xs.is0);
+        const auto [sc1, m1] = scale_min(xs.is1);
+        const Val nib_mask = m.cu(0x0F0F0F0Fu);
+        const Val qb = bw + xs.qoff;
+        Val ilo{}, ihi{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            const Val q = m.load(W[qb + i]);
+            const Val d0 = m.sdot_4x8(q & nib_mask, xs.xlo[i]);
+            const Val d1 = m.sdot_4x8((q >> 4u) & nib_mask, xs.xhi[i]);
+            ilo = i == 0 ? d0 : (ilo + d0);
+            ihi = i == 0 ? d1 : (ihi + d1);
+        }
+        const Val pos = m.ext(glsl::Fma, Ty::F32, {sc0 * xs.dx0, m.s_to_f32(ilo), (sc1 * xs.dx1) * m.s_to_f32(ihi)});
+        const Val neg = m.ext(glsl::Fma, Ty::F32, {m0, xs.sx0_lane, m1 * xs.sx1_lane});
+        const Val a1 = m.ext(glsl::Fma, Ty::F32, {d, pos, acc});
+        return m.ext(glsl::Fma, Ty::F32, {-dmin, neg, a1});
+    };
+    return k_gemv_tiled_dp4a("gemv_q4_k_gguf_dp4a", 256, 8, load_xq, row_dot, nb, pb);
+}
+
+enum class Dp4aKernel : uint32_t {
+    quantize_q8_1 = 0,
+    gemv_q4_0_gguf_dp4a = 1,
+    gemv_q4_1_gguf_dp4a = 2,
+    gemv_q8_0_gguf_dp4a = 3,
+    gemv_q4_k_gguf_dp4a = 4,
+    count = 5,
+};
+
+inline std::vector<Shader> build_dp4a_all() {
+    std::vector<Shader> out(static_cast<size_t>(Dp4aKernel::count));
+    static constexpr const char* names[] = {"quantize_q8_1", "gemv_q4_0_gguf_dp4a", "gemv_q4_1_gguf_dp4a",
+                                            "gemv_q8_0_gguf_dp4a", "gemv_q4_k_gguf_dp4a"};
+    for (uint32_t i = 0; i < static_cast<uint32_t>(Dp4aKernel::count); ++i) {
+        Shader& s = out[i];
+        s.name = names[i];
+        uint32_t* nb = &s.num_bindings;
+        uint32_t* pb = &s.push_constant_bytes;
+        switch (static_cast<Dp4aKernel>(i)) {
+            case Dp4aKernel::quantize_q8_1: s.code = k_quantize_q8_1(nb, pb); break;
+            case Dp4aKernel::gemv_q4_0_gguf_dp4a: s.code = k_gemv_q4_gguf_dp4a(Q4Fmt::GgufQ4_0, nb, pb); break;
+            case Dp4aKernel::gemv_q4_1_gguf_dp4a: s.code = k_gemv_q4_gguf_dp4a(Q4Fmt::GgufQ4_1, nb, pb); break;
+            case Dp4aKernel::gemv_q8_0_gguf_dp4a: s.code = k_gemv_q8_0_gguf_dp4a(nb, pb); break;
+            case Dp4aKernel::gemv_q4_k_gguf_dp4a: s.code = k_gemv_q4_k_gguf_dp4a(nb, pb); break;
+            case Dp4aKernel::count: break;
+        }
+    }
+    return out;
+}
+
+inline const std::vector<Shader>& dp4a_shaders() {
+    static const std::vector<Shader> table = build_dp4a_all();
+    return table;
+}
+
+// ---------------------------------------------------------------------------
 // Structural validator (the subset of spirv-val that matters for these modules). Used by the tests;
 // never on the startup path. Returns an empty string when the module is well formed.
 // ---------------------------------------------------------------------------
 inline std::string validate(const std::vector<uint32_t>& w, uint32_t want_local_x = kLocalSize) {
     if (w.size() < 5) return "module shorter than header";
     if (w[0] != kMagic) return "bad magic";
-    if (w[1] != kVersion1_0) return "version != SPIR-V 1.0";
+    if (w[1] != kVersion1_0 && w[1] != kVersion1_3) return "version != SPIR-V 1.0/1.3";
     if (w[4] != 0) return "schema != 0";
     const uint32_t bound = w[3];
     std::vector<uint8_t> defined(bound, 0);
@@ -2677,14 +3021,15 @@ inline std::string validate(const std::vector<uint32_t>& w, uint32_t want_local_
     auto section_of = [](uint32_t opc) -> int {
         switch (opc) {
             case op::Capability: return 0;
-            case op::ExtInstImport: return 1;
-            case op::MemoryModel: return 2;
-            case op::EntryPoint: return 3;
-            case op::ExecutionMode: return 4;
-            case op::Name: case op::MemberName: return 5;
-            case op::Decorate: case op::MemberDecorate: return 6;
-            case op::Function: return 8;
-            default: return 7;
+            case op::Extension: return 1;
+            case op::ExtInstImport: return 2;
+            case op::MemoryModel: return 3;
+            case op::EntryPoint: return 4;
+            case op::ExecutionMode: return 5;
+            case op::Name: case op::MemberName: return 6;
+            case op::Decorate: case op::MemberDecorate: return 7;
+            case op::Function: return 9;
+            default: return 8;
         }
     };
     int section = 0;
@@ -2731,7 +3076,7 @@ inline std::string validate(const std::vector<uint32_t>& w, uint32_t want_local_
             case op::TypePointer: case op::TypeFunction:
                 rid = o[0];
                 break;
-            case op::Name: case op::MemberName: case op::MemoryModel: case op::EntryPoint: case op::ExecutionMode:
+            case op::Name: case op::MemberName: case op::Extension: case op::MemoryModel: case op::EntryPoint: case op::ExecutionMode:
             case op::Capability: case op::Decorate: case op::MemberDecorate: case op::Store: case op::ControlBarrier:
             case op::LoopMerge: case op::SelectionMerge: case op::Label: case op::Branch: case op::BranchConditional:
             case op::Return: case op::FunctionEnd: case op::Function:

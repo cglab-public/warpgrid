@@ -381,9 +381,57 @@ public:
             pipes_[i] = std::make_unique<VkComputePipeline>(ctx, s.name, s.code.data(), s.code.size(), s.num_bindings,
                                                             s.push_constant_bytes);
         }
+        if (ctx.has_dp4a()) {
+            const auto& dsh = spirv::dp4a_shaders();
+            static_assert(static_cast<uint32_t>(spirv::Dp4aKernel::count) == 5);
+            for (uint32_t i = 0; i < static_cast<uint32_t>(spirv::Dp4aKernel::count); ++i) {
+                const auto& s = dsh[i];
+                dp4a_pipes_[i] = std::make_unique<VkComputePipeline>(ctx, s.name, s.code.data(), s.code.size(),
+                                                                     s.num_bindings, s.push_constant_bytes);
+            }
+            dp4a_ready_ = true;
+        }
     }
 
     const VkComputePipeline& pipeline(Kernel k) const { return *pipes_[static_cast<uint32_t>(k)]; }
+    bool has_dp4a() const { return dp4a_ready_; }
+    bool has_hw_dp4a() const { return dp4a_ready_ && ctx_->has_hw_dp4a(); }
+    static bool dp4a_supports(GgufFmt f) {
+        return f == GgufFmt::Q4_0 || f == GgufFmt::Q4_1 || f == GgufFmt::Q8_0 || f == GgufFmt::Q4_K;
+    }
+    static uint64_t q8_1_bytes(uint32_t T, uint32_t K) {
+        return uint64_t(T) * (uint64_t(K) / spirv::kQ8_1BlockElems) * spirv::kQ8_1BlockWords * 4ull;
+    }
+    void quantize_q8_1(VkBatch& b, BufView x, BufView xq, uint32_t T, uint32_t K) const {
+        if (!dp4a_ready_) throw std::runtime_error("quantize_q8_1: DP4a pipelines unavailable");
+        if (T == 0 || K == 0 || (K % spirv::kQ8_1BlockElems) != 0)
+            throw std::invalid_argument("quantize_q8_1: K must be a positive multiple of 32");
+        const uint64_t total_blocks = uint64_t(T) * (uint64_t(K) / spirv::kQ8_1BlockElems);
+        if (bound_bytes(x) < uint64_t(T) * K * 4ull || bound_bytes(xq) < q8_1_bytes(T, K))
+            throw std::invalid_argument("quantize_q8_1: binding too small");
+        PcN pc{static_cast<uint32_t>(total_blocks)};
+        auto g = grid_2d((total_blocks + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
+        b.dispatch(*dp4a_pipes_[static_cast<uint32_t>(spirv::Dp4aKernel::quantize_q8_1)], {x, xq}, &pc, g.first, g.second);
+    }
+    void gemv_gguf_dp4a(VkBatch& b, GgufFmt fmt, BufView W, BufView xq, BufView y, uint32_t M, uint32_t K,
+                        bool accumulate = false, uint32_t T = 1) const {
+        if (!dp4a_ready_ || !dp4a_supports(fmt))
+            throw std::invalid_argument("gemv_gguf_dp4a: format not supported by DP4a");
+        if (K % gguf_fmt_block_elems(fmt))
+            throw std::invalid_argument("gemv_gguf_dp4a: bad K alignment");
+        if (bound_bytes(W) < pad4(gguf_fmt_bytes(fmt, M, K)) || bound_bytes(xq) < q8_1_bytes(T, K) ||
+            bound_bytes(y) < uint64_t(T) * M * 4ull)
+            throw std::invalid_argument("gemv_gguf_dp4a: binding too small");
+        if (M == 0) return;
+        PcGemv pc{M, K, accumulate ? 1u : 0u};
+        const uint32_t R = spirv::kQ4_0RowsPerGroup;
+        auto g = grid_2d((uint64_t(M) + R - 1) / R, ctx_->info().max_wg_count[0]);
+        spirv::Dp4aKernel dk = spirv::Dp4aKernel::gemv_q4_0_gguf_dp4a;
+        if (fmt == GgufFmt::Q4_1) dk = spirv::Dp4aKernel::gemv_q4_1_gguf_dp4a;
+        else if (fmt == GgufFmt::Q8_0) dk = spirv::Dp4aKernel::gemv_q8_0_gguf_dp4a;
+        else if (fmt == GgufFmt::Q4_K) dk = spirv::Dp4aKernel::gemv_q4_k_gguf_dp4a;
+        b.dispatch(*dp4a_pipes_[static_cast<uint32_t>(dk)], {W, xq, y}, &pc, g.first, g.second, T);
+    }
     VkContext& context() const { return *ctx_; }
 
     // y[r, :] = x[r, :] * rsqrt(mean(x[r, :]^2) + eps) * w   (rows <= maxComputeWorkGroupCount.x)
@@ -636,7 +684,9 @@ private:
         if (bound_bytes(y) < uint64_t(T) * M * 4) throw std::invalid_argument(nm + ": y binding smaller than T*M floats");
     }
     VkContext* ctx_;
+    bool dp4a_ready_ = false;
     std::array<std::unique_ptr<VkComputePipeline>, static_cast<size_t>(Kernel::count)> pipes_;
+    std::array<std::unique_ptr<VkComputePipeline>, static_cast<size_t>(spirv::Dp4aKernel::count)> dp4a_pipes_;
     mutable std::mutex rope_mu_;  // guards rope_freqs_ (lazily filled from const methods)
     mutable std::map<uint64_t, std::unique_ptr<VkBuf>> rope_freqs_;
 };
