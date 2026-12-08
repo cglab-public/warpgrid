@@ -20,7 +20,8 @@
 2. **Mandatory Same-Machine Baseline (`WarpGrid` vs `llama.cpp` or `vLLM`):**
    - Never publish WarpGrid numbers in isolation when a baseline engine can run the same model on that hardware.
    - Run **`WarpGrid` vs `llama.cpp` (`llama-bench` / `llama-server`) and/or `vLLM`** on the **exact same physical machine**, same OS, same power/thermal profile, identical prompt lengths, identical output lengths, and matching quantization/quality tier.
-   - On Windows hosts with WSL2 installed, **run natively in Windows PowerShell with WSL shut down (`wsl --shutdown`)** so the host does not split RAM with `vmmemWSL` — enable the *Ultimate Performance* power plan (and `--turbo-max` where supported) and restore power settings on exit.
+   - On Windows hosts with WSL2 installed, **run natively in Windows PowerShell with WSL shut down (`wsl --shutdown`)** so the host does not split RAM with `vmmemWSL` — enable the *Ultimate Performance* power plan (falling back to *High performance* if OEM/policy restricts Ultimate Performance, and `--turbo-max` where supported) and restore power settings on exit.
+   - Python helper scripts (`scripts/collect_hw_telemetry.py`, `scripts/run_3d_game_bench.py`) require **Python >= 3.10** (invoke with `python3` on Linux/macOS, or `py -3` / `python` on Windows PowerShell).
 
 3. **Zero Silent Degradation / Zero Superficial Short Prompts:**
    - Toy 20-token prompts and 32-token decodes hide thermal throttling, KV cache growth, paging stalls, and reasoning loops.

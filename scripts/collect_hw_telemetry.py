@@ -164,9 +164,9 @@ def collect_linux() -> dict[str, Any]:
         ][:30]
     out["gpus"] = gpus
 
-    accel_nodes = sorted(str(p) for p in Path("/dev/accel").glob("*")) if Path("/dev/accel").exists() else []
-    dri_nodes = sorted(str(p) for p in Path("/dev/dri").glob("*")) if Path("/dev/dri").exists() else []
-    out["npu_and_dev_nodes"] = {"dev_accel": accel_nodes, "dev_dri": dri_nodes}
+    accel_nodes = sorted(p.name for p in Path("/dev/accel").glob("*")) if Path("/dev/accel").exists() else []
+    dri_nodes = sorted(p.name for p in Path("/dev/dri").glob("*")) if Path("/dev/dri").exists() else []
+    out["npu_and_dev_nodes"] = {"dev_accel_names": accel_nodes, "dev_dri_names": dri_nodes}
 
     if lsblk := run_cmd(["lsblk", "-d", "-o", "NAME,MODEL,SIZE,ROTA,TRAN"]):
         out["storage"] = lsblk.splitlines()
@@ -187,7 +187,12 @@ $dimms = @(Get-CimInstance Win32_PhysicalMemory | Select-Object Manufacturer,Par
 $gpus = @(Get-CimInstance Win32_VideoController | Select-Object Name,PNPDeviceID,DriverVersion,AdapterRAM,Status)
 $npus = @(Get-PnpDevice -Class ComputeAccelerator -ErrorAction SilentlyContinue | Select-Object FriendlyName,InstanceId,Status)
 $disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | Select-Object FriendlyName,MediaType,BusType,Size,FirmwareVersion)
-$power = (& powercfg /getactivescheme 2>&1) -join " "
+$power_raw = (& powercfg /getactivescheme 2>&1) -join " "
+$power = if ($power_raw -match "e9a42b02-d5df-448d-aa00-03f14749eb61|Ultimate Performance") { "ultimate_performance" }
+         elseif ($power_raw -match "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c|High performance") { "high_performance" }
+         elseif ($power_raw -match "381b4222-f694-41f0-9685-ff5bb260df2e|Balanced") { "balanced" }
+         elseif ($power_raw -match "a1841308-3541-4fab-bc81-f71556f20b4a|Power saver") { "power_saver" }
+         else { "custom_or_oem" }
 $priv = (& whoami /priv 2>&1) -join "`n"
 $dlls = @{}
 foreach ($d in @("vulkan-1.dll","ze_loader.dll","ze_intel_npu.dll","DirectML.dll","QnnHtp.dll")) {
@@ -335,8 +340,19 @@ def main() -> int:
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    # Final recursive privacy scrub: strip any stray GUIDs (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)
+    guid_re = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+    def scrub_rec(v: Any) -> Any:
+        if isinstance(v, str):
+            return guid_re.sub("<redacted-guid>", v)
+        if isinstance(v, list):
+            return [scrub_rec(x) for x in v]
+        if isinstance(v, dict):
+            return {k: scrub_rec(val) for k, val in v.items()}
+        return v
+    payload = scrub_rec(payload)
     out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    print(f"[warpgrid-telemetry] Wrote privacy-safe hardware snapshot to {out_path}")
+    print(f"[warpgrid-telemetry] Wrote privacy-safe hardware snapshot ({out_path.name})")
     return 0
 
 

@@ -10366,10 +10366,9 @@ static void test_community_bench_invite_zero_bloat_and_suppress() {
         ~EnvRestore() { set(had ? prev.c_str() : nullptr); }
     } env_guard;
 
-    auto tmp_path = std::filesystem::temp_directory_path() / "wg_test_bench_invite.txt";
     auto capture_invite = [&](bool quiet, const char* env_val) -> std::string {
         EnvRestore::set(env_val);
-        FILE* f = std::fopen(tmp_path.string().c_str(), "wb+");
+        FILE* f = std::tmpfile();
         if (!f) return "";
         ink::print_community_bench_invite(f, quiet);
         std::fflush(f);
@@ -10386,8 +10385,6 @@ static void test_community_bench_invite_zero_bloat_and_suppress() {
     EXPECT_TRUE(capture_invite(false, "1").empty());
     EXPECT_TRUE(capture_invite(false, "true").empty());
     EXPECT_TRUE(!capture_invite(false, "0").empty());
-    std::error_code ec;
-    std::filesystem::remove(tmp_path, ec);
 }
 
 int main() {

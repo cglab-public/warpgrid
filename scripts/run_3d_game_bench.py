@@ -2,18 +2,26 @@
 """
 WarpGrid Standard 3D Game Benchmark Runner & Automated Quality/Math Evaluator.
 
-Measures BOTH inference performance (TTFT, decode tok/s, total wall time, ITL p50/p95/p99,
-token count, HTTP/stream errors) AND output quality across 4 objective dimensions (0-100):
+Measures BOTH inference performance (TTFT, server-reported decode tok/s, total wall time,
+chunk inter-arrival p50/p95/p99, token count, HTTP/stream errors) AND output quality across
+4 objective dimensions (0-100):
   A. Structural & Non-Functional (20 pts): single-file HTML5, zero CDN/external links, JS syntax, rAF dt clamp.
   B. 3D Math & Physics Oracles (30 pts): perspective projection invariants, near-plane guard, 3D AABB oracle suite,
-     zero NaN/Inf across 300 deterministic ticks.
+     recursive zero-NaN/Inf verification across 300 full deterministic simulation ticks.
   C. Functional Gameplay (30 pts): WG3D API contract, lane movement/clamping, jump/gravity, obstacle spawn/motion,
      score progression, collision -> gameOver, clean reset(seed) determinism.
-  D. Code Quality & Runtime Fidelity (20 pts): zero uncaught exceptions in headless JS execution, keyboard bindings,
-     depth sorting, HUD presence, no degenerate repetition loops.
+  D. Code Quality & Runtime Fidelity (20 pts): zero uncaught exceptions in sandboxed headless JS execution,
+     keyboard bindings, depth sorting, HUD presence, no degenerate repetition loops.
+
+Security:
+  Untrusted LLM-generated JS is NEVER executed unsandboxed by default. The Node.js oracle requires
+  either bubblewrap (`bwrap --unshare-net`) or Node.js Permission Model (`--permission` /
+  `--experimental-permission`, read-only to the temp dir, no fs write, no child_process, no workers,
+  no codegen from strings, sanitized empty env, per-call vm timeout + process timeout). If neither
+  is available, the oracle is skipped cleanly unless `--allow-unsafe-eval` is explicitly passed.
 
 Composite metric: Quality-Adjusted Throughput = decode_tok_s * (total_score / 100.0).
-Zero external Python dependencies (stdlib + optional `node` for live headless JS verification).
+Requires Python >= 3.10 (zero external Python dependencies).
 """
 
 from __future__ import annotations
@@ -25,7 +33,6 @@ import math
 import os
 import re
 import shutil
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -71,11 +78,72 @@ def detect_repetition_loop(text: str, window: int = 80, min_repeats: int = 4) ->
     return False
 
 
-def run_node_headless_oracle(js_code: str, timeout_s: int = 10) -> dict[str, Any]:
-    """Executes the extracted inline JS in a minimal mocked DOM inside Node.js and runs math + gameplay oracles."""
+def _detect_node_permission_flag(node_bin: str) -> str | None:
+    """Returns '--permission' (Node 22.13+/23+) or '--experimental-permission' (Node 20-22.12), else None."""
+    for flag in ("--permission", "--experimental-permission"):
+        try:
+            proc = subprocess.run(
+                [node_bin, flag, "-e", "process.exit(0)"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                env={"PATH": os.environ.get("PATH", "")},
+            )
+            if proc.returncode == 0:
+                return flag
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def _build_sandboxed_node_cmd(node_bin: str, runner_file: Path, js_file: Path, td: str, allow_unsafe_eval: bool) -> tuple[list[str] | None, str]:
+    perm_flag = _detect_node_permission_flag(node_bin)
+    bwrap_bin = shutil.which("bwrap")
+
+    node_args = [node_bin, "--disallow-code-generation-from-strings"]
+    sandbox_modes: list[str] = []
+    if perm_flag:
+        node_args.extend([perm_flag, f"--allow-fs-read={td}"])
+        sandbox_modes.append(f"node:{perm_flag}")
+
+    node_args.extend([str(runner_file), str(js_file)])
+
+    if bwrap_bin and sys.platform.startswith("linux"):
+        cmd = [
+            bwrap_bin,
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--ro-bind", "/usr", "/usr",
+            "--ro-bind", "/bin", "/bin",
+            "--ro-bind", "/lib", "/lib",
+        ]
+        if Path("/lib64").exists():
+            cmd.extend(["--ro-bind", "/lib64", "/lib64"])
+        if Path("/etc/ld.so.cache").exists():
+            cmd.extend(["--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache"])
+        node_parent = str(Path(node_bin).resolve().parent)
+        if not node_parent.startswith(("/usr", "/bin")):
+            cmd.extend(["--ro-bind", node_parent, node_parent])
+        cmd.extend(["--ro-bind", td, td, "--chdir", td, "--"])
+        cmd.extend(node_args)
+        sandbox_modes.insert(0, "bwrap-net-ro")
+        return cmd, "+".join(sandbox_modes)
+
+    if perm_flag:
+        return node_args, "+".join(sandbox_modes)
+
+    if allow_unsafe_eval:
+        return [node_bin, str(runner_file), str(js_file)], "unsafe-explicit-opt-in"
+
+    return None, "unavailable"
+
+
+def run_node_headless_oracle(js_code: str, timeout_s: int = 10, allow_unsafe_eval: bool = False) -> dict[str, Any]:
+    """Executes the extracted inline JS in a sandboxed Node.js harness and runs math + gameplay oracles."""
     node_bin = shutil.which("node")
     if not node_bin:
-        return {"available": False, "error": "node not installed"}
+        return {"available": False, "sandbox": "no-node", "error": "node not installed"}
 
     harness = r"""
 const fs = require("fs");
@@ -109,7 +177,8 @@ const elements = {};
 const canvas = makeEl("game");
 elements["game"] = canvas;
 
-const sandbox = {
+const sandbox = Object.create(null);
+Object.assign(sandbox, {
   console: { log() {}, warn() {}, error() {} },
   Math, Date, Number, String, Boolean, Array, Object, JSON, Set, Map, Float32Array, Int32Array, Uint32Array,
   performance: { now: () => 0 },
@@ -132,7 +201,7 @@ const sandbox = {
     addEventListener: (ev, fn) => { (listeners[ev] ||= []).push(fn); },
     removeEventListener: () => {},
   },
-};
+});
 sandbox.window = sandbox;
 sandbox.self = sandbox;
 sandbox.globalThis = sandbox;
@@ -155,11 +224,28 @@ const report = {
   details: {}
 };
 
+const ctx = vm.createContext(sandbox, {
+  codeGeneration: { strings: false, wasm: false }
+});
+
+function runTimed(expr, ms) {
+  return vm.runInContext(expr, ctx, { timeout: ms || 1000 });
+}
+
+function allNumbersFinite(val, depth) {
+  if (depth > 8) return true;
+  if (typeof val === "number") return Number.isFinite(val);
+  if (Array.isArray(val)) return val.every(x => allNumbersFinite(x, depth + 1));
+  if (val && typeof val === "object") {
+    return Object.keys(val).every(k => allNumbersFinite(val[k], depth + 1));
+  }
+  return true;
+}
+
 try {
   const script = new vm.Script(code, { filename: "generated_game.js" });
   report.syntax_ok = true;
-  const ctx = vm.createContext(sandbox);
-  script.runInContext(ctx, { timeout: 3000 });
+  script.runInContext(ctx, { timeout: 2500 });
   report.runtime_init_ok = true;
 } catch (err) {
   report.errors.push("init: " + String(err && err.message || err));
@@ -179,14 +265,14 @@ if (!report.api_present) {
   report.errors.push("missing WG3D methods: " + reqMethods.filter(m => typeof api[m] !== "function").join(","));
 }
 
-// 1. 3D Projection Math Oracles
+// 1. 3D Projection Math Oracles (every call bounded by vm timeout)
 if (typeof api.project3D === "function") {
   try {
-    const pNear = api.project3D(1, 0, 5, 800, 600);
-    const pFar  = api.project3D(1, 0, 20, 800, 600);
-    const pCenter = api.project3D(0, 0, 10, 800, 600);
-    const pBehind = api.project3D(0, 0, -5, 800, 600);
-    const pZero = api.project3D(0, 0, 0, 800, 600);
+    const pNear = runTimed("WG3D.project3D(1, 0, 5, 800, 600)", 500);
+    const pFar  = runTimed("WG3D.project3D(1, 0, 20, 800, 600)", 500);
+    const pCenter = runTimed("WG3D.project3D(0, 0, 10, 800, 600)", 500);
+    const pBehind = runTimed("WG3D.project3D(0, 0, -5, 800, 600)", 500);
+    const pZero = runTimed("WG3D.project3D(0, 0, 0, 800, 600)", 500);
     const finiteOk = pNear && pFar && pCenter &&
       Number.isFinite(pNear.sx) && Number.isFinite(pNear.sy) && Number.isFinite(pNear.scale) &&
       Number.isFinite(pFar.sx) && Number.isFinite(pFar.scale);
@@ -197,7 +283,6 @@ if (typeof api.project3D === "function") {
       pNear.scale > pFar.scale && pFar.scale > 0;
     report.math_project_ok = !!perspectiveOk;
     report.math_near_guard_ok = !!(pBehind && pBehind.visible === false && pZero && pZero.visible === false);
-    report.details.project = { pNear, pFar, pBehind };
   } catch (e) {
     report.errors.push("project3D: " + String(e.message || e));
   }
@@ -206,92 +291,110 @@ if (typeof api.project3D === "function") {
 // 2. 3D AABB Collision Oracles
 if (typeof api.checkAABB === "function") {
   try {
-    const a = { x: 0, y: 0, z: 0, hw: 1, hh: 1, hd: 1 };
-    const hit1 = api.checkAABB(a, { x: 0.5, y: 0.5, z: 0.5, hw: 1, hh: 1, hd: 1 });
-    const missX = api.checkAABB(a, { x: 3.0, y: 0, z: 0, hw: 1, hh: 1, hd: 1 });
-    const missY = api.checkAABB(a, { x: 0, y: 2.5, z: 0, hw: 1, hh: 1, hd: 1 });
-    const missZ = api.checkAABB(a, { x: 0, y: 0, z: -2.5, hw: 1, hh: 1, hd: 1 });
-    report.math_aabb_ok = (hit1 === true && missX === false && missY === false && missZ === false);
+    const res = runTimed(`(function(){
+      const a = { x: 0, y: 0, z: 0, hw: 1, hh: 1, hd: 1 };
+      return WG3D.checkAABB(a, { x: 0.5, y: 0.5, z: 0.5, hw: 1, hh: 1, hd: 1 }) === true &&
+             WG3D.checkAABB(a, { x: 3.0, y: 0, z: 0, hw: 1, hh: 1, hd: 1 }) === false &&
+             WG3D.checkAABB(a, { x: 0, y: 2.5, z: 0, hw: 1, hh: 1, hd: 1 }) === false &&
+             WG3D.checkAABB(a, { x: 0, y: 0, z: -2.5, hw: 1, hh: 1, hd: 1 }) === false;
+    })()`, 500);
+    report.math_aabb_ok = (res === true);
   } catch (e) {
     report.errors.push("checkAABB: " + String(e.message || e));
   }
 }
 
-// 3. Deterministic Reset, Movement, Jump, Score, 300-tick Stability, Collision
+// 3. Deterministic Reset, Movement, Jump, Score, Full 300-tick Recursive Stability, Collision
 if (typeof api.reset === "function" && typeof api.step === "function" && typeof api.getState === "function") {
   try {
-    api.reset(1337);
-    for (let i = 0; i < 40; i++) api.step(1/60, {});
-    const snap1 = JSON.stringify(api.getState());
-    api.reset(1337);
-    for (let i = 0; i < 40; i++) api.step(1/60, {});
-    const snap2 = JSON.stringify(api.getState());
-    report.func_reset_deterministic = (snap1 === snap2);
+    const detOk = runTimed(`(function(){
+      WG3D.reset(1337);
+      for (let i = 0; i < 40; i++) WG3D.step(1/60, {});
+      const s1 = JSON.stringify(WG3D.getState());
+      WG3D.reset(1337);
+      for (let i = 0; i < 40; i++) WG3D.step(1/60, {});
+      const s2 = JSON.stringify(WG3D.getState());
+      return s1 === s2;
+    })()`, 1500);
+    report.func_reset_deterministic = (detOk === true);
 
     // Lane move & clamping
-    api.reset(42);
-    api.step(1/60, { left: true });
-    const sLeft1 = api.getState();
-    api.step(1/60, { left: true });
-    api.step(1/60, { left: true });
-    const sLeftClamp = api.getState();
-    api.step(1/60, { right: true });
-    api.step(1/60, { right: true });
-    api.step(1/60, { right: true });
-    const sRightClamp = api.getState();
-    const xL1 = sLeft1 && sLeft1.player ? sLeft1.player.x : NaN;
-    const xLC = sLeftClamp && sLeftClamp.player ? sLeftClamp.player.x : NaN;
-    const xRC = sRightClamp && sRightClamp.player ? sRightClamp.player.x : NaN;
-    report.func_lane_move_clamp = (Number.isFinite(xL1) && xL1 < 0 && xLC >= -2.01 && xRC > 0 && xRC <= 2.01);
+    const laneOk = runTimed(`(function(){
+      WG3D.reset(42);
+      WG3D.step(1/60, { left: true });
+      const xL1 = WG3D.getState().player.x;
+      WG3D.step(1/60, { left: true });
+      WG3D.step(1/60, { left: true });
+      const xLC = WG3D.getState().player.x;
+      WG3D.step(1/60, { right: true });
+      WG3D.step(1/60, { right: true });
+      WG3D.step(1/60, { right: true });
+      const xRC = WG3D.getState().player.x;
+      return Number.isFinite(xL1) && xL1 < 0 && xLC >= -2.01 && xRC > 0 && xRC <= 2.01;
+    })()`, 1000);
+    report.func_lane_move_clamp = (laneOk === true);
 
     // Jump & gravity
-    api.reset(42);
-    api.step(1/60, { jump: true });
-    let peakY = 0;
-    for (let i = 0; i < 90; i++) {
-      const st = api.step(1/60, {});
-      if (st && st.player && st.player.y > peakY) peakY = st.player.y;
-    }
-    const afterLand = api.getState();
-    report.func_jump_gravity = (peakY > 0.2 && afterLand && afterLand.player && afterLand.player.y >= -1e-4 && afterLand.player.y <= 0.05);
+    const jumpOk = runTimed(`(function(){
+      WG3D.reset(42);
+      WG3D.step(1/60, { jump: true });
+      let peakY = 0;
+      for (let i = 0; i < 90; i++) {
+        const st = WG3D.step(1/60, {});
+        if (st && st.player && st.player.y > peakY) peakY = st.player.y;
+      }
+      const after = WG3D.getState();
+      return peakY > 0.2 && after && after.player && after.player.y >= -1e-4 && after.player.y <= 0.05;
+    })()`, 1500);
+    report.func_jump_gravity = (jumpOk === true);
 
-    // 300-tick stability + score progression + collision test
-    api.reset(7);
+    // Full 300 effective ticks checking EVERY numeric field recursively (resets on gameOver so all 300 ticks run!)
     let allFinite = true;
     let maxScore = 0;
     let sawGameOver = false;
-    for (let i = 0; i < 600; i++) {
-      const st = api.step(1/60, {});
-      if (!st || !st.player || !Number.isFinite(st.score) || !Number.isFinite(st.player.x) || !Number.isFinite(st.player.y)) {
+    let ticksDone = 0;
+    runTimed("WG3D.reset(7)", 500);
+    for (let i = 0; i < 300; i++) {
+      const st = runTimed("WG3D.step(1/60, {})", 200);
+      ticksDone++;
+      if (!st || !st.player || !allNumbersFinite(st, 0)) {
         allFinite = false;
         break;
       }
       if (st.score > maxScore) maxScore = st.score;
       if (st.gameOver) {
         sawGameOver = true;
-        break;
-      }
-    }
-    // If passive run didn't hit an obstacle, try moving across lanes across 3 seeds to verify collision works
-    if (!sawGameOver) {
-      for (const sd of [1, 2, 3, 99]) {
-        api.reset(sd);
-        for (let i = 0; i < 600; i++) {
-          const st = api.step(1/60, {});
-          if (st && st.gameOver) { sawGameOver = true; break; }
+        const resetSt = runTimed("WG3D.reset(" + (8 + i) + ")", 200);
+        if (resetSt && resetSt.gameOver === false && resetSt.score === 0) {
+          report.func_reset_clears_gameover = true;
         }
-        if (sawGameOver) break;
       }
     }
-    report.math_300ticks_finite = allFinite;
+    // Active collision seek if passive run didn't hit an obstacle: steer directly toward nearest obstacle lane!
+    if (!sawGameOver) {
+      runTimed("WG3D.reset(1)", 200);
+      for (let i = 0; i < 600; i++) {
+        const cur = runTimed("WG3D.getState()", 200);
+        let inp = "{}";
+        if (cur && Array.isArray(cur.obstacles) && cur.obstacles.length > 0 && cur.player) {
+          const target = cur.obstacles.reduce((a, b) => (a.z < b.z ? a : b));
+          if (target.x < cur.player.x - 0.5) inp = "{left:true}";
+          else if (target.x > cur.player.x + 0.5) inp = "{right:true}";
+        }
+        const st = runTimed("WG3D.step(1/60, " + inp + ")", 200);
+        if (st && st.gameOver) {
+          sawGameOver = true;
+          const resetSt = runTimed("WG3D.reset(1)", 200);
+          if (resetSt && resetSt.gameOver === false && resetSt.score === 0) {
+            report.func_reset_clears_gameover = true;
+          }
+          break;
+        }
+      }
+    }
+    report.math_300ticks_finite = (allFinite && ticksDone === 300);
     report.func_score_advances = (maxScore > 0);
     report.func_collision_gameover = sawGameOver;
-
-    // Reset after gameOver
-    if (sawGameOver) {
-      const resetSt = api.reset(7);
-      report.func_reset_clears_gameover = !!(resetSt && resetSt.gameOver === false && resetSt.score === 0);
-    }
   } catch (e) {
     report.errors.push("sim: " + String(e.message || e));
   }
@@ -304,24 +407,33 @@ console.log(JSON.stringify(report));
         runner_file = Path(td) / "runner.js"
         js_file.write_text(js_code, encoding="utf-8")
         runner_file.write_text(harness, encoding="utf-8")
+        cmd, sandbox_mode = _build_sandboxed_node_cmd(node_bin, runner_file, js_file, td, allow_unsafe_eval)
+        if cmd is None:
+            return {
+                "available": False,
+                "sandbox": sandbox_mode,
+                "error": "No OS/Node permission sandbox available; refusing to execute untrusted LLM JS (use --allow-unsafe-eval to override)",
+            }
         try:
             proc = subprocess.run(
-                [node_bin, str(runner_file), str(js_file)],
+                cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 timeout=timeout_s,
+                env={"PATH": os.environ.get("PATH", "")},
             )
             if proc.returncode != 0:
-                return {"available": True, "error": proc.stderr.strip()[:500]}
+                return {"available": True, "sandbox": sandbox_mode, "error": proc.stderr.strip()[:500]}
             out = json.loads(proc.stdout.strip().splitlines()[-1])
             out["available"] = True
+            out["sandbox"] = sandbox_mode
             return out
         except Exception as exc:  # noqa: BLE001
-            return {"available": True, "error": str(exc)}
+            return {"available": True, "sandbox": sandbox_mode, "error": str(exc)}
 
 
-def grade_generated_game(raw_output: str) -> dict[str, Any]:
+def grade_generated_game(raw_output: str, allow_unsafe_eval: bool = False) -> dict[str, Any]:
     html = extract_html_document(raw_output)
     js = extract_inline_scripts(html)
     lower = html.lower()
@@ -333,8 +445,10 @@ def grade_generated_game(raw_output: str) -> dict[str, Any]:
         "has_raf_and_dt_clamp": ("requestanimationframe" in lower and ("math.min" in lower or "0.05" in html)),
         "no_degenerate_loop": not detect_repetition_loop(raw_output),
     }
-    oracle = run_node_headless_oracle(js) if js else {"available": False, "error": "no inline script"}
-    a_checks["js_syntax_valid"] = bool(oracle.get("syntax_ok")) if oracle.get("available") else bool(js.strip())
+    oracle = run_node_headless_oracle(js, allow_unsafe_eval=allow_unsafe_eval) if js else {
+        "available": False, "sandbox": "none", "error": "no inline script"
+    }
+    a_checks["js_syntax_valid"] = bool(oracle.get("syntax_ok")) if oracle.get("available") else False
     score_a = sum(4 for ok in a_checks.values() if ok)
 
     # Dimension B: 3D Math & Physics Oracles (30 pts)
@@ -397,6 +511,7 @@ def grade_generated_game(raw_output: str) -> dict[str, Any]:
         "js_bytes": len(js.encode("utf-8")),
         "oracle_errors": oracle.get("errors", []) + ([oracle["error"]] if "error" in oracle else []),
         "node_oracle_available": bool(oracle.get("available")),
+        "oracle_sandbox": oracle.get("sandbox", "unknown"),
     }
 
 
@@ -419,6 +534,7 @@ def run_sse_completion(
         "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": True,
+        "stream_options": {"include_usage": True},
     }
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -428,11 +544,12 @@ def run_sse_completion(
     t0 = time.perf_counter()
     first_tok_t: float | None = None
     prev_tok_t: float | None = None
-    itls_ms: list[float] = []
+    chunk_gaps_ms: list[float] = []
     chunks_text: list[str] = []
     finish_reason = ""
     usage: dict[str, Any] = {}
     stream_errors: list[str] = []
+    saw_done = False
 
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
@@ -442,6 +559,7 @@ def run_sse_completion(
                     continue
                 data_str = line[5:].strip()
                 if data_str == "[DONE]":
+                    saw_done = True
                     break
                 try:
                     ev = json.loads(data_str)
@@ -463,7 +581,7 @@ def run_sse_completion(
                     if first_tok_t is None:
                         first_tok_t = now
                     else:
-                        itls_ms.append((now - prev_tok_t) * 1000.0)
+                        chunk_gaps_ms.append((now - prev_tok_t) * 1000.0)
                     prev_tok_t = now
                     chunks_text.append(piece)
     except Exception as exc:  # noqa: BLE001
@@ -474,9 +592,19 @@ def run_sse_completion(
     total_s = t_end - t0
     ttft_ms = ((first_tok_t - t0) * 1000.0) if first_tok_t is not None else -1.0
     decode_s = (t_end - first_tok_t) if first_tok_t is not None else 0.0
-    completion_tokens = int(usage.get("completion_tokens") or len(chunks_text))
+
+    # Only report decode_tok_s from real server-reported usage.completion_tokens (never fake chunks as tokens).
+    raw_comp_toks = usage.get("completion_tokens")
+    if isinstance(raw_comp_toks, (int, float)) and int(raw_comp_toks) > 0:
+        completion_tokens: int | None = int(raw_comp_toks)
+        token_count_source = "server_usage"
+        decode_tps: float | None = round(completion_tokens / decode_s, 2) if decode_s > 0 else None
+    else:
+        completion_tokens = None
+        token_count_source = "unavailable"
+        decode_tps = None
+
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
-    decode_tps = (completion_tokens / decode_s) if (decode_s > 0 and completion_tokens > 0) else 0.0
 
     def pct(arr: list[float], p: float) -> float:
         if not arr:
@@ -490,17 +618,26 @@ def run_sse_completion(
         "perf": {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
+            "token_count_source": token_count_source,
+            "sse_content_chunks": len(chunks_text),
+            "saw_done": saw_done,
             "ttft_ms": round(ttft_ms, 2),
             "total_time_s": round(total_s, 3),
             "decode_time_s": round(decode_s, 3),
-            "decode_tok_s": round(decode_tps, 2),
-            "itl_p50_ms": pct(itls_ms, 0.50),
-            "itl_p95_ms": pct(itls_ms, 0.95),
-            "itl_p99_ms": pct(itls_ms, 0.99),
+            "decode_tok_s": decode_tps,
+            "chunk_interarrival_p50_ms": pct(chunk_gaps_ms, 0.50),
+            "chunk_interarrival_p95_ms": pct(chunk_gaps_ms, 0.95),
+            "chunk_interarrival_p99_ms": pct(chunk_gaps_ms, 0.99),
             "finish_reason": finish_reason,
             "stream_errors": stream_errors,
         },
     }
+
+
+def _safe_slug(val: str, fallback: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "_", val).strip("._-")
+    cleaned = cleaned.replace("..", "_")
+    return cleaned or fallback
 
 
 def main() -> int:
@@ -514,15 +651,26 @@ def main() -> int:
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--grade-file", help="Offline mode: grade an already-generated HTML file instead of querying endpoint")
+    ap.add_argument("--allow-partial", action="store_true", help="Exit 0 even if SSE stream had transport errors or incomplete finish_reason")
+    ap.add_argument("--allow-unsafe-eval", action="store_true", help="Allow running Node.js oracle without bwrap/permission sandbox (not recommended)")
     ap.add_argument("--out-dir", required=True, help="Directory to write game HTML, JSON report, and Markdown summary")
     args = ap.parse_args()
 
-    out_dir = Path(args.out_dir)
+    out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    transport_failed = False
     if args.grade_file:
         raw_text = Path(args.grade_file).read_text(encoding="utf-8")
-        perf: dict[str, Any] = {"offline_grade": True, "decode_tok_s": 0.0, "ttft_ms": 0.0, "total_time_s": 0.0, "stream_errors": []}
+        perf: dict[str, Any] = {
+            "offline_grade": True,
+            "decode_tok_s": None,
+            "token_count_source": "offline",
+            "ttft_ms": 0.0,
+            "total_time_s": 0.0,
+            "finish_reason": "offline",
+            "stream_errors": [],
+        }
     else:
         if not args.endpoint:
             ap.error("--endpoint is required unless --grade-file is specified")
@@ -532,20 +680,27 @@ def main() -> int:
         )
         raw_text = res["text"]
         perf = res["perf"]
+        if perf["stream_errors"] or not raw_text.strip() or perf["finish_reason"] not in ("stop", "length"):
+            transport_failed = True
 
+    safe_engine = _safe_slug(args.engine, "engine")
+    safe_model = _safe_slug(args.model, "model")
     html = extract_html_document(raw_text)
-    html_path = out_dir / f"{args.engine}_{re.sub(r'[^a-zA-Z0-9._-]+', '_', args.model)}_warprunner3d.html"
+    html_path = (out_dir / f"{safe_engine}_{safe_model}_warprunner3d.html").resolve()
+    if not html_path.is_relative_to(out_dir):
+        raise SystemExit("Refusing to write outside --out-dir")
     html_path.write_text(html, encoding="utf-8")
 
-    quality = grade_generated_game(raw_text)
-    q_adj_tps = round(perf.get("decode_tok_s", 0.0) * (quality["total_score"] / 100.0), 2)
+    quality = grade_generated_game(raw_text, allow_unsafe_eval=args.allow_unsafe_eval)
+    tps_val = perf.get("decode_tok_s")
+    q_adj_tps = round(tps_val * (quality["total_score"] / 100.0), 2) if isinstance(tps_val, (int, float)) else None
 
     report = {
         "benchmark": "warpgrid-3d-game-warprunner3d-v1",
         "timestamp": dt.datetime.now().astimezone().isoformat(),
-        "engine": args.engine,
-        "model": args.model,
-        "generated_html": str(html_path),
+        "engine": safe_engine,
+        "model": safe_model,
+        "generated_html": html_path.name,
         "performance": perf,
         "quality": quality,
         "composite": {
@@ -559,27 +714,32 @@ def main() -> int:
 
     json_path = out_dir / "bench_3d_game_report.json"
     md_path = out_dir / "bench_3d_game_report.md"
-    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     c = report["composite"]
+    tps_str = f"{tps_val} tok/s" if tps_val is not None else f"N/A ({perf.get('token_count_source')})"
+    q_tps_str = f"{q_adj_tps} eff tok/s" if q_adj_tps is not None else "N/A"
     md = (
-        f"# WarpGrid 3D Game Benchmark (`WarpRunner 3D`) — {args.engine} / {args.model}\n\n"
+        f"# WarpGrid 3D Game Benchmark (`WarpRunner 3D`) — {safe_engine} / {safe_model}\n\n"
         f"| Metric | Value |\n|---|---:|\n"
-        f"| Decode Throughput | `{perf.get('decode_tok_s', 0.0)} tok/s` |\n"
-        f"| **Quality-Adjusted Throughput** | **`{c['quality_adjusted_tok_s']} eff tok/s`** |\n"
+        f"| Decode Throughput | `{tps_str}` |\n"
+        f"| **Quality-Adjusted Throughput** | **`{q_tps_str}`** |\n"
         f"| TTFT | `{perf.get('ttft_ms', 0.0)} ms` |\n"
         f"| Total Generation Time | `{perf.get('total_time_s', 0.0)} s` |\n"
-        f"| ITL p50 / p95 / p99 | `{perf.get('itl_p50_ms', 0.0)} / {perf.get('itl_p95_ms', 0.0)} / {perf.get('itl_p99_ms', 0.0)} ms` |\n"
+        f"| Chunk Inter-Arrival p50 / p95 / p99 | `{perf.get('chunk_interarrival_p50_ms', 0.0)} / {perf.get('chunk_interarrival_p95_ms', 0.0)} / {perf.get('chunk_interarrival_p99_ms', 0.0)} ms` |\n"
         f"| Overall Quality Score | **`{c['quality_score_pct']} / 100`** |\n"
         f"| 3D Math & Physics Accuracy | `{c['math_accuracy_pct']}%` (`{quality['dimensions']['math_3d_and_physics']['score']}/30`) |\n"
         f"| Functional Gameplay Accuracy | `{c['functional_accuracy_pct']}%` (`{quality['dimensions']['functional_gameplay']['score']}/30`) |\n"
         f"| Structural & Non-Functional | `{quality['dimensions']['structural_non_functional']['score']}/20` |\n"
         f"| Code Quality & Runtime Fidelity | `{quality['dimensions']['quality_runtime_fidelity']['score']}/20` |\n"
+        f"| Oracle Sandbox | `{quality['oracle_sandbox']}` |\n"
         f"| Total Errors | `{c['error_count']}` |\n"
         f"| Generated File | `{html_path.name}` (`{quality['html_bytes']} bytes`) |\n"
     )
     md_path.write_text(md, encoding="utf-8")
     print(md)
+    if transport_failed and not args.allow_partial:
+        return 1
     return 0
 
 
