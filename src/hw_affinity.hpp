@@ -57,8 +57,11 @@ namespace ink::hw {
 inline void cpu_pause() noexcept {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
     _mm_pause();
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(_M_ARM64)
     asm volatile("yield");
+#elif defined(__riscv)
+    // RISC-V Zihintpause `pause` hint (decodes as a harmless fence NOP on cores without Zihintpause).
+    asm volatile(".insn i 0x0F, 0, x0, x0, 0x010" ::: "memory");
 #else
     std::this_thread::yield();
 #endif
@@ -130,6 +133,85 @@ struct CpuTopology {
         return std::string(buf);
     }
 };
+
+enum class PortableSocClass : uint8_t {
+    GenericDesktop = 0,
+    SnapdragonX = 1,       // Qualcomm Oryon laptop/desktop ARM64 (Windows/Linux)
+    SnapdragonMobile = 2,  // Qualcomm Snapdragon 8 Gen x / 8 Elite (Prime+Perf+Eff)
+    ArmBigLittleSbc = 3,   // ARM64 Big.LITTLE SBC / Mobile (RK3588, RPi 5, Tensor, Dimensity)
+    RiscvRvvBoard = 4,     // RISC-V 64-bit Vector 1.0 SBC/Workstation (SpacemiT K1, SG2044, P670)
+    RiscvScalarBoard = 5,  // RISC-V 64-bit scalar rv64gc board (JH7110 / VisionFive 2)
+};
+
+inline const char* portable_soc_class_name(PortableSocClass c) {
+    switch (c) {
+        case PortableSocClass::SnapdragonX: return "snapdragon-x";
+        case PortableSocClass::SnapdragonMobile: return "snapdragon-mobile";
+        case PortableSocClass::ArmBigLittleSbc: return "arm-big-little-sbc";
+        case PortableSocClass::RiscvRvvBoard: return "riscv-rvv";
+        case PortableSocClass::RiscvScalarBoard: return "riscv-scalar";
+        default: return "generic";
+    }
+}
+
+struct PortableDevicePlan {
+    PortableSocClass soc_class = PortableSocClass::GenericDesktop;
+    int recommended_decode_threads = 1;
+    int recommended_prefill_threads = 1;
+    bool prefer_uma_zero_copy = false;
+    bool thermal_cap_efficiency_cores = false;
+};
+
+// Pure-function portable device planner (unit-testable across Snapdragon X, Snapdragon 8 Elite,
+// ARM Big.LITTLE SBCs, and RISC-V RVV/scalar boards).
+inline PortableDevicePlan classify_portable_soc_profile(
+    const std::string& arch_name,
+    const std::string& cpu_brand_or_model,
+    const CpuTopology& topo,
+    bool has_rvv_vector = false) {
+    PortableDevicePlan plan;
+    std::string low_arch = arch_name;
+    std::string low_brand = cpu_brand_or_model;
+    for (char& ch : low_arch) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    for (char& ch : low_brand) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+
+    const int p_cnt = std::max(1, topo.physical_p_cores > 0 ? topo.physical_p_cores : (int)topo.p_primary_cpus.size());
+    const int tot_cnt = std::max(1, (int)topo.cores.size());
+    plan.recommended_decode_threads = p_cnt;
+    plan.recommended_prefill_threads = topo.recommended_compute_threads();
+
+    if (low_arch.find("riscv") != std::string::npos) {
+        plan.soc_class = has_rvv_vector ? PortableSocClass::RiscvRvvBoard : PortableSocClass::RiscvScalarBoard;
+        plan.prefer_uma_zero_copy = true;
+        plan.recommended_decode_threads = p_cnt;
+        plan.recommended_prefill_threads = topo.is_hybrid ? p_cnt : tot_cnt;
+        return plan;
+    }
+
+    const bool is_arm = (low_arch.find("aarch64") != std::string::npos || low_arch.find("arm64") != std::string::npos);
+    if (is_arm) {
+        plan.prefer_uma_zero_copy = true;
+        if (low_brand.find("oryon") != std::string::npos || low_brand.find("snapdragon x") != std::string::npos ||
+            low_brand.find("x1e") != std::string::npos || low_brand.find("x1p") != std::string::npos) {
+            plan.soc_class = PortableSocClass::SnapdragonX;
+            plan.recommended_decode_threads = std::min(p_cnt, 8);
+            plan.recommended_prefill_threads = p_cnt;
+        } else if (low_brand.find("snapdragon") != std::string::npos || low_brand.find("qualcomm") != std::string::npos ||
+                   low_brand.find("sm8") != std::string::npos) {
+            plan.soc_class = PortableSocClass::SnapdragonMobile;
+            plan.recommended_decode_threads = std::min(p_cnt, 6);
+            plan.recommended_prefill_threads = p_cnt;
+            plan.thermal_cap_efficiency_cores = true;
+        } else if (topo.is_hybrid || low_brand.find("cortex") != std::string::npos ||
+                   low_brand.find("rk3588") != std::string::npos || low_brand.find("raspberry") != std::string::npos) {
+            plan.soc_class = PortableSocClass::ArmBigLittleSbc;
+            plan.recommended_decode_threads = p_cnt;
+            plan.recommended_prefill_threads = p_cnt;
+            plan.thermal_cap_efficiency_cores = topo.is_hybrid;
+        }
+    }
+    return plan;
+}
 
 // Parse Linux CPU list format like "0-1", "12-15", "0,2,4-5" into sorted unique CPU IDs.
 // Rejects malformed range tokens such as "-1" or "0-".

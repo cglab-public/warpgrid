@@ -829,7 +829,7 @@ int main(int argc, char** argv) {
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
                     "  --spec-ngram           GGUF engine: zero-RAM lossless prompt-lookup N-gram speculative decoding\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
-                    "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2\n"
+                    "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2|rvv\n"
                     "  --cpu-pin / --no-cpu-pin Pin CPU workers to P-cores & NUMA-interleaved topology (default: on)\n"
                     "  --version, -V          Print warpgrid version and exit\n"
                     "\nDaemon lifecycle subcommands:\n"

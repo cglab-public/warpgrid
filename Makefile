@@ -184,14 +184,16 @@ endif
 #   make NO_CUDA=1            (or: make NO_CUDA=1 warpgrid-nocuda)
 #   make NO_CUDA=1 test-nocuda
 # x86_64: AVX2/FMA/F16C baseline; AVX-VNNI and AVX-512 VNNI kernels are picked at runtime.
-# aarch64/arm64: NEON sdot kernels when the build host has asimddp (Apple M*, Snapdragon X, RPi 5,
-# RK3588, ...); override with NOCUDA_SIMD_FLAGS= (e.g. empty for an ARMv8.0 Raspberry Pi 4 build).
+# aarch64/arm64: NEON sdot/i8mm/fp16/bf16 when host supports them (Apple M*, Snapdragon X/8, RPi 5, RK3588);
+# riscv64: RVV 1.0 (-march=rv64gcv) when host supports Vector extension (SpacemiT K1, SG2044, P670), else rv64gc.
+# Override with NOCUDA_SIMD_FLAGS= (e.g. empty for an ARMv8.0 Raspberry Pi 4 build).
 ifeq ($(NO_CUDA),1)
 NOCUDA_TARGET := warpgrid-nocuda
 NOCUDA_CXX ?= g++
 NOCUDA_UNAME_M := $(shell uname -m)
-NOCUDA_ARM_SIMD := $(shell if grep -qw i8mm /proc/cpuinfo 2>/dev/null || (test "$$(uname -s)" = Darwin && test "$$(sysctl -n hw.optional.arm.FEAT_I8MM 2>/dev/null)" = 1); then echo -march=armv8.2-a+dotprod+i8mm; elif grep -qw asimddp /proc/cpuinfo 2>/dev/null || test "$$(uname -s)" = Darwin; then echo -march=armv8.2-a+dotprod; fi)
-NOCUDA_SIMD_FLAGS ?= $(if $(filter x86_64 amd64,$(NOCUDA_UNAME_M)),-mavx2 -mfma -mf16c,$(if $(filter aarch64 arm64,$(NOCUDA_UNAME_M)),$(NOCUDA_ARM_SIMD),))
+NOCUDA_ARM_SIMD := $(shell if grep -qw i8mm /proc/cpuinfo 2>/dev/null || (test "$$(uname -s)" = Darwin && test "$$(sysctl -n hw.optional.arm.FEAT_I8MM 2>/dev/null)" = 1); then echo -march=armv8.2-a+dotprod+fp16+i8mm; elif grep -qw asimddp /proc/cpuinfo 2>/dev/null || test "$$(uname -s)" = Darwin; then echo -march=armv8.2-a+dotprod+fp16; fi)
+NOCUDA_RISCV_SIMD := $(shell if grep -Eq '^isa[[:space:]]*:.*(_v|rv64[a-z]*v)' /proc/cpuinfo 2>/dev/null; then echo -march=rv64gcv; else echo -march=rv64gc; fi)
+NOCUDA_SIMD_FLAGS ?= $(if $(filter x86_64 amd64,$(NOCUDA_UNAME_M)),-mavx2 -mfma -mf16c,$(if $(filter aarch64 arm64,$(NOCUDA_UNAME_M)),$(NOCUDA_ARM_SIMD),$(if $(filter riscv64,$(NOCUDA_UNAME_M)),$(NOCUDA_RISCV_SIMD),)))
 NOCUDA_STRIP := $(if $(filter Darwin,$(UNAME_S)),,-s)
 NOCUDA_CXXFLAGS := -O3 -std=c++20 -Isrc -pthread -Wall -Wno-unused-function -DWARPGRID_NO_CUDA $(NOCUDA_SIMD_FLAGS)
 NOCUDA_HDRS := src/auth.hpp src/dashboard_html.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
