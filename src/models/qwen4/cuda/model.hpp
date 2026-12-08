@@ -2,12 +2,14 @@
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/cuda/dflash2.hpp"
 #include "models/qwen4/cuda/kernels.cuh"
+#include "models/qwen4/cuda/tier_manager.hpp"
 #include "models/inkling/cuda/kernels.cuh"
 #include "prefix_cache.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include "tp_comm.hpp"
 #include "vision_preprocess.hpp"
+#include <array>
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -24,6 +26,7 @@ struct RuntimeProfile;
 struct Qwen4Nvfp4Weight {
     uint8_t* fp4 = nullptr;
     uint8_t* sc = nullptr;
+    float global_scale = 1.0f;
     int N = 0;
     int K = 0;
 };
@@ -66,6 +69,15 @@ struct Qwen4PLEWeights {
     std::vector<uint8_t*> h_shard_ptrs;
     int64_t rows_per_shard = 1250028;
     float ngram_weight_scale = 1.0f;
+
+    // NVMe / Host-RAM PLE mode (0 VRAM for 19.3 GiB FP8 n-gram shards)
+    bool nvme_mode = false;
+    int64_t h_layer_multipliers[3] = {0, 0, 0};
+    int64_t h_head_vocab_sizes[16] = {};
+    int64_t h_head_offsets[16] = {};
+    std::vector<std::string> shard_names;
+    std::vector<const uint8_t*> shard_mmaps;
+    std::array<uint16_t, 256> fp8_to_bf16_lut{};
 };
 
 struct Qwen4LayerWeights {
@@ -240,6 +252,29 @@ public:
     bool fast_fp8 = false;
     bool draft_nvfp4 = false;
     bool batch_spec_enabled = true;
+    bool low_mem = false;
+    bool hybrid_moe = false;
+    bool no_hybrid_moe = false;
+    bool max_slots_explicit = false;
+    bool max_chunk_explicit = false;
+    double vram_budget_gb = 0.0;
+    double ram_budget_gb = 0.0;
+    int cpu_threads = 0;
+
+    // Low-mem / 3-Tier Hybrid MoE & Q3_G32 runtime state
+    bool checkpoint_moe_q3 = false;
+    bool dense_nvfp4_prequant = false;
+    bool nvme_embed_active = false;
+    bool nvme_ple_active = false;
+    const uint8_t* embed_mmap_ptr = nullptr;
+    uint16_t* h_embed_pinned = nullptr;
+    uint16_t* h_ple_pinned = nullptr;
+    __nv_bfloat16* d_nvfp4_dequant_scratch = nullptr;
+    static constexpr size_t kNvfp4DeqScratchElems = 8192ULL * 4096ULL; // 64 MiB max (covers [8192, 4096] & [256, 8192])
+    std::vector<std::array<int64_t, 2>> h_ple_tok_hist;
+    std::vector<std::array<int64_t, 2>> h_snap_ple_tok_hist;
+    std::vector<int32_t> h_active_tokens;
+    Qwen4TierManager tier_mgr;
 
     // Weights
     __nv_bfloat16* embed_w = nullptr;       // [vocab, D]
@@ -505,6 +540,12 @@ private:
     void linear_proj(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                      const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C,
                      const Qwen4Mxfp8Weight* B_mxfp8 = nullptr, bool reuse_quant_x = false);
+    void linear_proj_on_stream(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
+                               const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C, cudaStream_t s);
+    void run_embed_lookup(const int32_t* h_tokens, int T);
+    void run_ple_ngram_lookup_single(const Qwen4PLEWeights& ple, const int32_t* h_tokens, int T, int slot_id);
+    void run_ple_ngram_lookup_batch(const Qwen4PLEWeights& ple, const int32_t* h_tokens, const int32_t* h_slots, int B, int L);
+    void run_moe_layer(int l, int T, cudaStream_t s);
     void forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool save_verify_snaps = false);
     void forward_batch_hidden(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                               int B, int L, bool save_verify_snaps = false);

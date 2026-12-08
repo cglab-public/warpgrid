@@ -538,4 +538,63 @@ void launch_qwen4_hc_down_silu_w4a4_tc(
     int T, int hc_count, int hc_lowrank, int hc_D,
     cudaStream_t stream);
 
+// Scaled NVFP4 W4A16 GEMM (supports arbitrary pre-quantized weight_scale_2 global_scale on sm_80+)
+void launch_qwen4_nvfp4_w4a16_scaled(
+    const __nv_bfloat16* x,
+    const uint8_t* w_fp4,
+    const uint8_t* w_scale,
+    float global_scale,
+    __nv_bfloat16* out_bf16,
+    int M, int N, int K,
+    cudaStream_t stream);
+
+// Dequantize NVFP4 [N, K/2] + F8_E4M3 [N, K/16] to BF16 [N, K] (global_scale applied by cuBLAS alpha)
+void launch_qwen4_dequant_nvfp4_to_bf16(
+    const uint8_t* w_fp4,
+    const uint8_t* w_scale,
+    __nv_bfloat16* out_bf16,
+    int N, int K,
+    cudaStream_t stream);
+
+// Resident Q3_G32_SYM_FP8 MoE forward (3.25 bpw Lloyd-Max 8-level LUT, group_size=32)
+void launch_qwen4_moe_q3_resident(
+    const __nv_bfloat16* x,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const uint8_t* w_gate, const uint8_t* w_gate_sc, const float* w_gate_gs,
+    const uint8_t* w_up,   const uint8_t* w_up_sc,   const float* w_up_gs,
+    const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
+    __nv_bfloat16* act_buf,
+    __nv_bfloat16* out,
+    int T, int D, int inter, int K,
+    cudaStream_t stream,
+    int e_start = 0, int e_count = -1);
+
+// Tiered 3-Tier Hybrid MoE (VRAM LFU pool / PCIe-staged slots) for Q3_G32_SYM_FP8 & NVFP4
+struct Qwen4TieredOffsets {
+    size_t slot_stride = 0;
+    size_t off_gate_w = 0, off_gate_sc = 0;
+    size_t off_up_w = 0,   off_up_sc = 0;
+    size_t off_down_w = 0, off_down_sc = 0;
+    size_t off_gs = 0; // float[3]: {gate_gs, up_gs, down_gs}
+};
+
+void launch_qwen4_moe_tiered(
+    bool is_q3,
+    const __nv_bfloat16* x,
+    const uint8_t* d_pool_base,
+    const Qwen4TieredOffsets& off,
+    const int32_t* d_job_tokens,
+    const int32_t* d_job_slots,
+    const float* d_job_weights,
+    const int32_t* d_tok_offsets,
+    int num_jobs, int T, int D, int inter,
+    __nv_bfloat16* act_buf,
+    __nv_bfloat16* out,
+    bool add_to_out,
+    cudaStream_t stream);
+
+void launch_qwen4_bf16_add_inplace_ext(
+    __nv_bfloat16* dst, const __nv_bfloat16* src, int n, cudaStream_t stream);
+
 } // namespace ink
