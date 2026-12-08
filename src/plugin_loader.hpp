@@ -31,8 +31,23 @@ public:
         if (lib_path.empty()) throw std::invalid_argument("plugin: empty library path");
 
 #ifdef _WIN32
-        HMODULE h = LoadLibraryA(lib_path.c_str());
-        if (!h) throw std::runtime_error("plugin: LoadLibraryA failed for '" + lib_path + "'");
+#ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+#define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR 0x00000100
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+        std::wstring wpath = ink::win32::utf8_to_wide(lib_path);
+        if (wpath.empty()) throw std::runtime_error("plugin: invalid UTF-8 path '" + lib_path + "'");
+        DWORD req = GetFullPathNameW(wpath.c_str(), 0, nullptr, nullptr);
+        if (req == 0) throw std::runtime_error("plugin: GetFullPathNameW failed for '" + lib_path + "'");
+        std::wstring abs_wpath(static_cast<size_t>(req), L'\0');
+        DWORD got = GetFullPathNameW(wpath.c_str(), req, abs_wpath.data(), nullptr);
+        if (got == 0 || got >= req) throw std::runtime_error("plugin: GetFullPathNameW failed for '" + lib_path + "'");
+        abs_wpath.resize(static_cast<size_t>(got));
+        HMODULE h = LoadLibraryExW(abs_wpath.c_str(), nullptr,
+                                   LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!h) throw std::runtime_error("plugin: LoadLibraryExW failed for '" + lib_path + "'");
         auto entry = reinterpret_cast<wg_plugin_entry_fn>(GetProcAddress(h, "warpgrid_plugin_v1"));
         if (!entry) {
             FreeLibrary(h);

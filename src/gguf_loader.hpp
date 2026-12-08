@@ -2811,7 +2811,9 @@ public:
 
     static bool has_gguf_magic(const std::string& path) {
 #ifdef _WIN32
-        HANDLE hf = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        std::wstring wpath = ink::win32::utf8_to_wide(path);
+        if (wpath.empty()) return false;
+        HANDLE hf = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hf == INVALID_HANDLE_VALUE) return false;
         uint32_t m = 0;
         DWORD n = 0;
@@ -2832,7 +2834,9 @@ public:
         close();
         path_ = path;
 #ifdef _WIN32
-        HANDLE hf = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        std::wstring wpath = ink::win32::utf8_to_wide(path);
+        if (wpath.empty()) throw std::runtime_error("gguf: invalid path " + path);
+        HANDLE hf = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hf == INVALID_HANDLE_VALUE) throw std::runtime_error("gguf: cannot open " + path);
         LARGE_INTEGER fsz{};
         if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 24) {
@@ -2840,10 +2844,10 @@ public:
             throw std::runtime_error("gguf: file too small or unreadable: " + path);
         }
         size_ = static_cast<size_t>(fsz.QuadPart);
-        HANDLE hm = CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        HANDLE hm = CreateFileMappingW(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (!hm) {
             CloseHandle(hf);
-            throw std::runtime_error("gguf: CreateFileMappingA failed: " + path);
+            throw std::runtime_error("gguf: CreateFileMappingW failed: " + path);
         }
         void* m = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
         if (!m) {

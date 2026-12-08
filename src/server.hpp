@@ -2073,7 +2073,13 @@ public:
             throw std::runtime_error("socket creation failed on port " + std::to_string(port_));
         }
         int opt = 1;
+#ifdef _WIN32
+        // On Windows SO_REUSEADDR allows another local process to bind the same port (hijacking);
+        // use SO_EXCLUSIVEADDRUSE instead to prevent port theft.
+        ::setsockopt(sfd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&opt), sizeof(opt));
+#else
         ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+#endif
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = INADDR_ANY;

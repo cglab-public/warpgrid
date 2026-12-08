@@ -539,9 +539,18 @@ class SsdPrefixCacheStore {
         HANDLE h_ = INVALID_HANDLE_VALUE;
     public:
         explicit CommitLock(const std::string& dir) {
-            h_ = CreateFileA((dir + "/.wg-commit.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            std::wstring wpath = ink::win32::utf8_to_wide(dir + "/.wg-commit.lock");
+            if (wpath.empty()) return;
+            h_ = CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
             if (h_ == INVALID_HANDLE_VALUE) return;
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(h_, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                CloseHandle(h_);
+                h_ = INVALID_HANDLE_VALUE;
+                return;
+            }
             OVERLAPPED ov{};
             if (!LockFileEx(h_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov)) {
                 CloseHandle(h_);

@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 #if defined(_MSC_VER)
 #include <BaseTsd.h>
@@ -55,6 +56,22 @@ inline bool ensure_winsock() {
 
 inline int close_socket(socket_t fd) {
     return ::closesocket(fd);
+}
+
+// Convert UTF-8 path/string to UTF-16 for Win32 *W APIs (supports full Unicode paths).
+inline std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (wlen <= 0) {
+        wlen = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        if (wlen <= 0) return {};
+        std::wstring out(static_cast<size_t>(wlen), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), wlen);
+        return out;
+    }
+    std::wstring out(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), wlen);
+    return out;
 }
 
 inline uint64_t available_ram_bytes() {
