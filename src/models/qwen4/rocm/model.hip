@@ -174,37 +174,57 @@ void Qwen4DFlash2Rocm::load(
 
     auto load_global_scale = [&](const std::string& gs_name) -> float {
         const auto& m_gs = st.info(gs_name);
+        int64_t nelem = 1;
+        for (int64_t d : m_gs.shape) nelem *= d;
+        if (nelem != 1) {
+            throw std::runtime_error("NVFP4 global_scale must be scalar (1 element) for " + gs_name);
+        }
         if (m_gs.dtype == "F32" && m_gs.nbytes == 4) {
             float val = 1.0f;
             st.read_into(gs_name, &val, sizeof(float));
             return val;
-        } else if (m_gs.nbytes == 2) {
+        }
+        if (m_gs.dtype == "BF16" && m_gs.nbytes == 2) {
             uint16_t u16 = 0;
             st.read_into(gs_name, &u16, sizeof(uint16_t));
-            if (m_gs.dtype == "BF16") {
-                uint32_t u32 = (uint32_t)u16 << 16;
-                float f;
-                std::memcpy(&f, &u32, sizeof(float));
-                return f;
-            } else if (m_gs.dtype == "F16") {
-                return __half2float(*reinterpret_cast<__half*>(&u16));
-            }
+            uint32_t u32 = (uint32_t)u16 << 16;
+            float f = 1.0f;
+            std::memcpy(&f, &u32, sizeof(float));
+            return f;
         }
-        float val = 1.0f;
-        st.read_into(gs_name, &val, sizeof(float));
-        return val;
+        if (m_gs.dtype == "F16" && m_gs.nbytes == 2) {
+            uint16_t u16 = 0;
+            st.read_into(gs_name, &u16, sizeof(uint16_t));
+            __half h;
+            std::memcpy(&h, &u16, sizeof(h));
+            return __half2float(h);
+        }
+        throw std::runtime_error("Unsupported NVFP4 global_scale dtype/size (" + m_gs.dtype + ", " +
+                                 std::to_string(m_gs.nbytes) + "B) for " + gs_name);
+    };
+
+    auto validate_nvfp4_sidecars = [&](const std::string& name, int N, int K) {
+        if (!st.has(name + "_scale") || !st.has(name + "_scale_2")) {
+            throw std::runtime_error("Incomplete NVFP4 checkpoint: U8 weight " + name +
+                                     " is missing required _scale or _scale_2 sidecar");
+        }
+        const auto& m_fp4 = st.info(name);
+        const auto& m_sc  = st.info(name + "_scale");
+        if (m_sc.dtype != "F8_E4M3" && m_sc.dtype != "U8") {
+            throw std::runtime_error("Unsupported NVFP4 _scale dtype (" + m_sc.dtype + ") for " + name);
+        }
+        if ((K & 15) != 0 ||
+            m_fp4.shape.size() != 2 || m_fp4.shape[0] != N || m_fp4.shape[1] != (K / 2) ||
+            m_sc.shape.size()  != 2 || m_sc.shape[0]  != N || m_sc.shape[1]  != (K / 16) ||
+            m_fp4.nbytes != (size_t)N * (K / 2) ||
+            m_sc.nbytes  != (size_t)N * (K / 16)) {
+            throw std::runtime_error("Invalid NVFP4 tensor dimensions or byte size for " + name);
+        }
     };
 
     auto load_linear_weight = [&](const std::string& name, int N, int K, __hip_bfloat16*& out_bf16, Qwen4Nvfp4Weight& out_fp4) {
-        if (st.has(name) && st.info(name).dtype == "U8" &&
-            st.has(name + "_scale") && st.has(name + "_scale_2")) {
-            const auto& m_fp4 = st.info(name);
-            const auto& m_sc  = st.info(name + "_scale");
-            if ((K & 15) != 0 ||
-                m_fp4.nbytes != (size_t)N * (K / 2) ||
-                m_sc.nbytes  != (size_t)N * (K / 16)) {
-                throw std::runtime_error("Invalid NVFP4 tensor dimensions or byte size for " + name);
-            }
+        if (st.has(name) && st.info(name).dtype == "U8") {
+            validate_nvfp4_sidecars(name, N, K);
             out_fp4.N = N;
             out_fp4.K = K;
             out_fp4.fp4 = reinterpret_cast<uint8_t*>(st.load_to_gpu(name, scratch));
@@ -213,6 +233,9 @@ void Qwen4DFlash2Rocm::load(
             out_bf16 = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)N * K));
             launch_dequantize_nvfp4_to_bf16(out_fp4.fp4, out_fp4.sc, out_fp4.global_scale, out_bf16, N, K, stream);
         } else {
+            if (st.has(name) && st.info(name).dtype != "BF16") {
+                throw std::runtime_error("Expected BF16 or U8 NVFP4 weight for " + name + ", got " + st.info(name).dtype);
+            }
             out_bf16 = load_bf16(name);
             out_fp4 = quant_nvfp4(out_bf16, N, K);
         }
@@ -734,37 +757,57 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
     auto load_global_scale = [&](const std::string& gs_name) -> float {
         const auto& m_gs = st.info(gs_name);
+        int64_t nelem = 1;
+        for (int64_t d : m_gs.shape) nelem *= d;
+        if (nelem != 1) {
+            throw std::runtime_error("NVFP4 global_scale must be scalar (1 element) for " + gs_name);
+        }
         if (m_gs.dtype == "F32" && m_gs.nbytes == 4) {
             float val = 1.0f;
             st.read_into(gs_name, &val, sizeof(float));
             return val;
-        } else if (m_gs.nbytes == 2) {
+        }
+        if (m_gs.dtype == "BF16" && m_gs.nbytes == 2) {
             uint16_t u16 = 0;
             st.read_into(gs_name, &u16, sizeof(uint16_t));
-            if (m_gs.dtype == "BF16") {
-                uint32_t u32 = (uint32_t)u16 << 16;
-                float f;
-                std::memcpy(&f, &u32, sizeof(float));
-                return f;
-            } else if (m_gs.dtype == "F16") {
-                return __half2float(*reinterpret_cast<__half*>(&u16));
-            }
+            uint32_t u32 = (uint32_t)u16 << 16;
+            float f = 1.0f;
+            std::memcpy(&f, &u32, sizeof(float));
+            return f;
         }
-        float val = 1.0f;
-        st.read_into(gs_name, &val, sizeof(float));
-        return val;
+        if (m_gs.dtype == "F16" && m_gs.nbytes == 2) {
+            uint16_t u16 = 0;
+            st.read_into(gs_name, &u16, sizeof(uint16_t));
+            __half h;
+            std::memcpy(&h, &u16, sizeof(h));
+            return __half2float(h);
+        }
+        throw std::runtime_error("Unsupported NVFP4 global_scale dtype/size (" + m_gs.dtype + ", " +
+                                 std::to_string(m_gs.nbytes) + "B) for " + gs_name);
+    };
+
+    auto validate_nvfp4_sidecars = [&](const std::string& name, int N, int K) {
+        if (!st.has(name + "_scale") || !st.has(name + "_scale_2")) {
+            throw std::runtime_error("Incomplete NVFP4 checkpoint: U8 weight " + name +
+                                     " is missing required _scale or _scale_2 sidecar");
+        }
+        const auto& m_fp4 = st.info(name);
+        const auto& m_sc  = st.info(name + "_scale");
+        if (m_sc.dtype != "F8_E4M3" && m_sc.dtype != "U8") {
+            throw std::runtime_error("Unsupported NVFP4 _scale dtype (" + m_sc.dtype + ") for " + name);
+        }
+        if ((K & 15) != 0 ||
+            m_fp4.shape.size() != 2 || m_fp4.shape[0] != N || m_fp4.shape[1] != (K / 2) ||
+            m_sc.shape.size()  != 2 || m_sc.shape[0]  != N || m_sc.shape[1]  != (K / 16) ||
+            m_fp4.nbytes != (size_t)N * (K / 2) ||
+            m_sc.nbytes  != (size_t)N * (K / 16)) {
+            throw std::runtime_error("Invalid NVFP4 tensor dimensions or byte size for " + name);
+        }
     };
 
     auto load_linear_weight = [&](const std::string& name, int N, int K, __hip_bfloat16*& out_bf16, Qwen4Nvfp4Weight& out_fp4) {
-        if (st.has(name) && st.info(name).dtype == "U8" &&
-            st.has(name + "_scale") && st.has(name + "_scale_2")) {
-            const auto& m_fp4 = st.info(name);
-            const auto& m_sc  = st.info(name + "_scale");
-            if ((K & 15) != 0 ||
-                m_fp4.nbytes != (size_t)N * (K / 2) ||
-                m_sc.nbytes  != (size_t)N * (K / 16)) {
-                throw std::runtime_error("Invalid NVFP4 tensor dimensions or byte size for " + name);
-            }
+        if (st.has(name) && st.info(name).dtype == "U8") {
+            validate_nvfp4_sidecars(name, N, K);
             out_fp4.N = N;
             out_fp4.K = K;
             out_fp4.fp4 = reinterpret_cast<uint8_t*>(st.load_to_gpu(name, scratch));
@@ -773,21 +816,19 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             out_bf16 = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)N * K));
             launch_dequantize_nvfp4_to_bf16(out_fp4.fp4, out_fp4.sc, out_fp4.global_scale, out_bf16, N, K, stream);
         } else {
+            if (st.has(name) && st.info(name).dtype != "BF16") {
+                throw std::runtime_error("Expected BF16 or U8 NVFP4 weight for " + name + ", got " + st.info(name).dtype);
+            }
             out_bf16 = load_bf16(name);
             out_fp4 = quantize_nvfp4(out_bf16, N, K);
         }
     };
 
     auto load_or_dequant_bf16 = [&](const std::string& name, int N, int K) -> __hip_bfloat16* {
-        if (st.has(name) && st.info(name).dtype == "U8" &&
-            st.has(name + "_scale") && st.has(name + "_scale_2")) {
+        if (st.has(name) && st.info(name).dtype == "U8") {
+            validate_nvfp4_sidecars(name, N, K);
             const auto& m_fp4 = st.info(name);
             const auto& m_sc = st.info(name + "_scale");
-            if ((K & 15) != 0 ||
-                m_fp4.nbytes != (size_t)N * (K / 2) ||
-                m_sc.nbytes  != (size_t)N * (K / 16)) {
-                throw std::runtime_error("Invalid NVFP4 tensor dimensions or byte size for " + name);
-            }
             struct GpuBufGuard {
                 void* p = nullptr;
                 ~GpuBufGuard() { if (p) hipFree(p); }
@@ -812,6 +853,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                                            gs, bf16, N, K, stream);
             Q4_HIP_CHECK(hipStreamSynchronize(stream));
             return bf16;
+        }
+        if (st.has(name) && st.info(name).dtype != "BF16") {
+            throw std::runtime_error("Expected BF16 or U8 NVFP4 weight for " + name + ", got " + st.info(name).dtype);
         }
         return load_bf16(name);
     };
