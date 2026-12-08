@@ -77,6 +77,7 @@ struct Qwen4PLEWeights {
     int64_t h_head_offsets[16] = {};
     std::vector<std::string> shard_names;
     std::vector<const uint8_t*> shard_mmaps;
+    std::vector<int64_t> shard_rows;
     std::array<uint16_t, 256> fp8_to_bf16_lut{};
 };
 
@@ -272,6 +273,7 @@ public:
     __nv_bfloat16* d_nvfp4_dequant_scratch = nullptr;
     static constexpr size_t kNvfp4DeqScratchElems = 8192ULL * 4096ULL; // 64 MiB max (covers [8192, 4096] & [256, 8192])
     std::vector<std::array<int64_t, 2>> h_ple_tok_hist;
+    std::vector<std::array<int64_t, 2>> h_ple_tok_hist_pre;
     std::vector<std::array<int64_t, 2>> h_snap_ple_tok_hist;
     std::vector<int32_t> h_active_tokens;
     Qwen4TierManager tier_mgr;

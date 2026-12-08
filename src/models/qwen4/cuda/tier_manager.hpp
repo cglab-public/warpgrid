@@ -434,7 +434,7 @@ public:
         vram_slot_freq_.assign(num_vram_slots_, 0);
         vram_slot_stamp_.assign(num_vram_slots_, 0);
 
-        // Allocate small job-dispatch & pinned host staging buffers
+        // Allocate small job-dispatch & pinned host staging buffers (+1 extra slot for CPU promo so PCIe never overwrites it)
         max_jobs_ = max_T_ * K_;
         check_cuda(cudaMalloc(&d_job_tokens_,  sizeof(int32_t) * max_jobs_));
         check_cuda(cudaMalloc(&d_job_slots_,   sizeof(int32_t) * max_jobs_));
@@ -442,7 +442,7 @@ public:
         check_cuda(cudaMalloc(&d_tok_offsets_, sizeof(int32_t) * (max_T_ + 1)));
         check_cuda(cudaMalloc(&d_cpu_out_,     sizeof(__nv_bfloat16) * (size_t)max_T_ * D_));
 
-        check_cuda(cudaMallocHost(&h_stage_pinned_, (size_t)kStageSlots * layout_.off.slot_stride));
+        check_cuda(cudaMallocHost(&h_stage_pinned_, (size_t)(kStageSlots + 1) * layout_.off.slot_stride));
         check_cuda(cudaMallocHost(&h_topk_ids_,     sizeof(int32_t) * max_jobs_));
         check_cuda(cudaMallocHost(&h_topk_weights_, sizeof(float)   * max_jobs_));
         check_cuda(cudaMallocHost(&h_x_bf16_,       sizeof(uint16_t) * (size_t)max_T_ * D_));
@@ -518,6 +518,9 @@ public:
         int T,
         cudaStream_t stream) {
         if (!active_ || T <= 0) return;
+        if (layer_id < 0 || layer_id >= num_layers_ || T > max_T_) {
+            throw std::invalid_argument("Qwen4TierManager::forward_layer: layer_id or T out of bounds");
+        }
         const int n_tk = T * K_;
         check_cuda(cudaMemcpyAsync(h_topk_ids_, d_topk_ids, sizeof(int32_t) * n_tk, cudaMemcpyDeviceToHost, stream));
         check_cuda(cudaMemcpyAsync(h_topk_weights_, d_topk_weights, sizeof(float) * n_tk, cudaMemcpyDeviceToHost, stream));
@@ -608,51 +611,80 @@ public:
             if ((int)h_cpu_out_f32_.size() < T * D_) h_cpu_out_f32_.resize((size_t)T * D_);
             std::fill(h_cpu_out_f32_.begin(), h_cpu_out_f32_.begin() + (size_t)T * D_, 0.0f);
 
-            // Pre-ensure bounded RAM LRU entries on main thread if bounded_ram_mode()
-            std::vector<const uint8_t*> cpu_blobs;
-            if (bounded_ram_mode()) {
-                cpu_blobs.resize(cpu_jobs.size());
-                for (size_t i = 0; i < cpu_jobs.size(); ++i) {
-                    cpu_blobs[i] = get_or_load_ram_lru(cpu_jobs[i].gid);
-                }
-            }
-
-            // Execute CPU jobs across P-core worker pool with per-thread output accumulators
-            const int n_jobs = (int)cpu_jobs.size();
-            const int n_w = std::min(num_cpu_threads_, n_jobs);
-            run_parallel(n_w, [&](int wid) {
-                auto& act = worker_act_[wid];
-                auto& out_loc = worker_out_[wid];
-                if ((int)act.size() < inter_) act.resize(inter_);
-                if ((int)out_loc.size() < T * D_) out_loc.resize((size_t)T * D_);
-                std::fill(out_loc.begin(), out_loc.begin() + (size_t)T * D_, 0.0f);
-                for (int idx = wid; idx < n_jobs; idx += n_w) {
-                    const auto& j = cpu_jobs[idx];
-                    if (bounded_ram_mode()) {
-                        const uint8_t* blob = cpu_blobs[idx];
-                        const float* gs = reinterpret_cast<const float*>(blob + layout_.off.off_gs);
-                        q4_cpu::exec_expert_cpu(
-                            layout_.is_q3, D_, inter_,
-                            blob + layout_.off.off_gate_w, blob + layout_.off.off_gate_sc, gs[0],
-                            blob + layout_.off.off_up_w,   blob + layout_.off.off_up_sc,   gs[1],
-                            blob + layout_.off.off_down_w, blob + layout_.off.off_down_sc, gs[2],
-                            h_x_f32_.data() + (size_t)j.t * D_, j.w,
-                            act.data(), out_loc.data() + (size_t)j.t * D_);
-                    } else {
-                        const auto& ref = experts_[j.gid];
-                        q4_cpu::exec_expert_cpu(
-                            layout_.is_q3, D_, inter_,
-                            ref.p_gw, ref.p_gsc, ref.gs_gate,
-                            ref.p_uw, ref.p_usc, ref.gs_up,
-                            ref.p_dw, ref.p_dsc, ref.gs_down,
-                            h_x_f32_.data() + (size_t)j.t * D_, j.w,
-                            act.data(), out_loc.data() + (size_t)j.t * D_);
+            // In bounded RAM LRU mode, process unique expert gids in safe chunks <= ram_lru_slots_ so
+            // preloading can never evict a slot still referenced by cpu_blobs during run_parallel().
+            auto run_cpu_subset = [&](const std::vector<MissReq>& subset, const std::vector<const uint8_t*>* blobs) {
+                const int n_jobs = (int)subset.size();
+                if (n_jobs <= 0) return;
+                const int n_w = std::min(num_cpu_threads_, n_jobs);
+                run_parallel(n_w, [&](int wid) {
+                    auto& act = worker_act_[wid];
+                    auto& out_loc = worker_out_[wid];
+                    if ((int)act.size() < inter_) act.resize(inter_);
+                    if ((int)out_loc.size() < T * D_) out_loc.resize((size_t)T * D_);
+                    std::fill(out_loc.begin(), out_loc.begin() + (size_t)T * D_, 0.0f);
+                    for (int idx = wid; idx < n_jobs; idx += n_w) {
+                        const auto& j = subset[idx];
+                        if (blobs) {
+                            const uint8_t* blob = (*blobs)[idx];
+                            const float* gs = reinterpret_cast<const float*>(blob + layout_.off.off_gs);
+                            q4_cpu::exec_expert_cpu(
+                                layout_.is_q3, D_, inter_,
+                                blob + layout_.off.off_gate_w, blob + layout_.off.off_gate_sc, gs[0],
+                                blob + layout_.off.off_up_w,   blob + layout_.off.off_up_sc,   gs[1],
+                                blob + layout_.off.off_down_w, blob + layout_.off.off_down_sc, gs[2],
+                                h_x_f32_.data() + (size_t)j.t * D_, j.w,
+                                act.data(), out_loc.data() + (size_t)j.t * D_);
+                        } else {
+                            const auto& ref = experts_[j.gid];
+                            q4_cpu::exec_expert_cpu(
+                                layout_.is_q3, D_, inter_,
+                                ref.p_gw, ref.p_gsc, ref.gs_gate,
+                                ref.p_uw, ref.p_usc, ref.gs_up,
+                                ref.p_dw, ref.p_dsc, ref.gs_down,
+                                h_x_f32_.data() + (size_t)j.t * D_, j.w,
+                                act.data(), out_loc.data() + (size_t)j.t * D_);
+                        }
                     }
+                });
+                for (int wid = 0; wid < n_w; ++wid) {
+                    const float* src = worker_out_[wid].data();
+                    for (int i = 0; i < T * D_; ++i) h_cpu_out_f32_[i] += src[i];
                 }
-            });
-            for (int wid = 0; wid < n_w; ++wid) {
-                const float* src = worker_out_[wid].data();
-                for (int i = 0; i < T * D_; ++i) h_cpu_out_f32_[i] += src[i];
+            };
+
+            if (bounded_ram_mode()) {
+                // Group jobs by unique gid and execute in batches of at most ram_lru_slots_ unique experts
+                std::unordered_map<int, std::vector<MissReq>> by_gid;
+                std::vector<int> unique_gids;
+                for (const auto& j : cpu_jobs) {
+                    if (by_gid.find(j.gid) == by_gid.end()) unique_gids.push_back(j.gid);
+                    by_gid[j.gid].push_back(j);
+                }
+                const size_t max_u = (size_t)std::max(1, ram_lru_slots_);
+                for (size_t u0 = 0; u0 < unique_gids.size(); u0 += max_u) {
+                    size_t u1 = std::min(unique_gids.size(), u0 + max_u);
+                    const uint64_t pin_after = clock_;
+                    std::unordered_map<int, const uint8_t*> gid_blob;
+                    gid_blob.reserve(u1 - u0);
+                    for (size_t ui = u0; ui < u1; ++ui) {
+                        int g = unique_gids[ui];
+                        gid_blob[g] = get_or_load_ram_lru(g, pin_after);
+                    }
+                    std::vector<MissReq> chunk_jobs;
+                    std::vector<const uint8_t*> chunk_blobs;
+                    for (size_t ui = u0; ui < u1; ++ui) {
+                        int g = unique_gids[ui];
+                        const uint8_t* b = gid_blob[g];
+                        for (const auto& j : by_gid[g]) {
+                            chunk_jobs.push_back(j);
+                            chunk_blobs.push_back(b);
+                        }
+                    }
+                    run_cpu_subset(chunk_jobs, &chunk_blobs);
+                }
+            } else {
+                run_cpu_subset(cpu_jobs, nullptr);
             }
             for (int i = 0; i < T * D_; ++i) {
                 h_cpu_out_bf16_[i] = q4_cpu::f32_to_bf16_u16(h_cpu_out_f32_[i]);
@@ -666,15 +698,16 @@ public:
                 launch_qwen4_bf16_add_inplace_ext(d_out, d_cpu_out_, T * D_, stream);
             }
 
-            // Promote up to 1 hot CPU-executed expert per layer into Tier 1 VRAM so Zipf cache warms up
+            // Promote up to 1 hot CPU-executed expert per layer into Tier 1 VRAM using dedicated pinned slot kStageSlots
             int promo_gid = cpu_jobs[0].gid;
             if (expert_to_vram_slot_[promo_gid] < 0) {
                 int victim = pick_vram_victim(layer_start_clock);
                 if (victim >= 0) {
-                    pack_expert_to_buf(promo_gid, h_stage_pinned_);
+                    uint8_t* h_promo = h_stage_pinned_ + (size_t)kStageSlots * layout_.off.slot_stride;
+                    pack_expert_to_buf(promo_gid, h_promo);
                     check_cuda(cudaMemcpyAsync(
                         d_vram_pool_ + (size_t)victim * layout_.off.slot_stride,
-                        h_stage_pinned_, layout_.off.slot_stride,
+                        h_promo, layout_.off.slot_stride,
                         cudaMemcpyHostToDevice, stream));
                     install_vram_slot(victim, promo_gid);
                     ++stats_.vram_promotions;
@@ -787,22 +820,24 @@ private:
         std::memcpy(dst + layout_.off.off_gs, gs, sizeof(gs));
     }
 
-    const uint8_t* get_or_load_ram_lru(int gid) {
+    const uint8_t* get_or_load_ram_lru(int gid, uint64_t protected_after_clock = std::numeric_limits<uint64_t>::max()) {
         int slot = expert_to_ram_slot_[gid];
         if (slot >= 0) {
             ram_lru_slot_stamp_[slot] = ++clock_;
             return ram_lru_buf_.data() + (size_t)slot * layout_.off.slot_stride;
         }
         ++stats_.ram_lru_misses;
-        int victim = 0;
+        int victim = -1;
         uint64_t best_stamp = std::numeric_limits<uint64_t>::max();
         for (int s = 0; s < ram_lru_slots_; ++s) {
             if (ram_lru_slot_expert_[s] < 0) { victim = s; break; }
+            if (ram_lru_slot_stamp_[s] > protected_after_clock) continue;
             if (ram_lru_slot_stamp_[s] < best_stamp) {
                 best_stamp = ram_lru_slot_stamp_[s];
                 victim = s;
             }
         }
+        if (victim < 0) victim = 0;
         int old_gid = ram_lru_slot_expert_[victim];
         if (old_gid >= 0) expert_to_ram_slot_[old_gid] = -1;
         uint8_t* dst = ram_lru_buf_.data() + (size_t)victim * layout_.off.slot_stride;

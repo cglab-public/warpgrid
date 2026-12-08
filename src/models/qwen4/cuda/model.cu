@@ -286,6 +286,9 @@ void Qwen4Model::run_ple_ngram_lookup_single(const Qwen4PLEWeights& ple, const i
             d_ple_emb, stream);
         return;
     }
+    if (slot_id < 0 || slot_id >= (int)h_ple_tok_hist.size()) {
+        throw std::invalid_argument("run_ple_ngram_lookup_single: slot_id out of bounds");
+    }
     auto& hist = h_ple_tok_hist[slot_id];
     auto get_hist = [&](int idx) -> int64_t {
         if (idx < 2) return hist[idx];
@@ -306,14 +309,21 @@ void Qwen4Model::run_ple_ngram_lookup_single(const Qwen4PLEWeights& ple, const i
         for (int h = 0; h < 16; ++h) {
             int64_t mixed = (h >= 8) ? (m01 ^ m2) : m01;
             int64_t vs = ple.h_head_vocab_sizes[h];
+            if (vs <= 0 || ple.rows_per_shard <= 0) {
+                throw std::runtime_error("run_ple_ngram_lookup_single: invalid PLE head vocab size or rows_per_shard");
+            }
             int64_t r = mixed % vs;
             if (r < 0) r += vs;
             int64_t global_row = r + ple.h_head_offsets[h];
             int64_t shard = global_row / ple.rows_per_shard;
             int64_t local_row = global_row % ple.rows_per_shard;
+            if (global_row < 0 || shard < 0 || shard >= (int64_t)ple.shard_names.size() ||
+                local_row < 0 || local_row >= ple.shard_rows[(size_t)shard]) {
+                throw std::out_of_range("run_ple_ngram_lookup_single: PLE shard/row index out of range");
+            }
             const uint8_t* src = nullptr;
-            if (shard >= 0 && shard < (int64_t)ple.shard_mmaps.size() && ple.shard_mmaps[shard]) {
-                src = ple.shard_mmaps[shard] + (size_t)local_row * 128;
+            if (ple.shard_mmaps[(size_t)shard]) {
+                src = ple.shard_mmaps[(size_t)shard] + (size_t)local_row * 128;
             } else {
                 st.pread_slice(ple.shard_names[(size_t)shard], (size_t)local_row * 128, row_fp8, 128);
                 src = row_fp8;
@@ -346,6 +356,9 @@ void Qwen4Model::run_ple_ngram_lookup_batch(const Qwen4PLEWeights& ple, const in
     uint8_t row_fp8[128];
     for (int b = 0; b < B; ++b) {
         int sid = h_slots[b];
+        if (sid < 0 || sid >= (int)h_ple_tok_hist.size()) {
+            throw std::invalid_argument("run_ple_ngram_lookup_batch: slot_id out of bounds");
+        }
         auto& hist = h_ple_tok_hist[sid];
         const int32_t* toks_b = h_tokens + (size_t)b * L;
         auto get_hist = [&](int idx) -> int64_t {
@@ -366,14 +379,21 @@ void Qwen4Model::run_ple_ngram_lookup_batch(const Qwen4PLEWeights& ple, const in
             for (int h = 0; h < 16; ++h) {
                 int64_t mixed = (h >= 8) ? (m01 ^ m2) : m01;
                 int64_t vs = ple.h_head_vocab_sizes[h];
+                if (vs <= 0 || ple.rows_per_shard <= 0) {
+                    throw std::runtime_error("run_ple_ngram_lookup_batch: invalid PLE head vocab size or rows_per_shard");
+                }
                 int64_t r = mixed % vs;
                 if (r < 0) r += vs;
                 int64_t global_row = r + ple.h_head_offsets[h];
                 int64_t shard = global_row / ple.rows_per_shard;
                 int64_t local_row = global_row % ple.rows_per_shard;
+                if (global_row < 0 || shard < 0 || shard >= (int64_t)ple.shard_names.size() ||
+                    local_row < 0 || local_row >= ple.shard_rows[(size_t)shard]) {
+                    throw std::out_of_range("run_ple_ngram_lookup_batch: PLE shard/row index out of range");
+                }
                 const uint8_t* src = nullptr;
-                if (shard >= 0 && shard < (int64_t)ple.shard_mmaps.size() && ple.shard_mmaps[shard]) {
-                    src = ple.shard_mmaps[shard] + (size_t)local_row * 128;
+                if (ple.shard_mmaps[(size_t)shard]) {
+                    src = ple.shard_mmaps[(size_t)shard] + (size_t)local_row * 128;
                 } else {
                     st.pread_slice(ple.shard_names[(size_t)shard], (size_t)local_row * 128, row_fp8, 128);
                     src = row_fp8;
@@ -568,6 +588,11 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         hybrid_moe || vram_budget_gb > 0.0 || ram_budget_gb > 0.0 ||
         (moe_total_gib > vram_free_gib * 0.65));
 
+    if (tp_size > 1 && (dense_nvfp4_prequant || use_hybrid_3tier)) {
+        throw std::runtime_error(
+            "Qwen4Model CUDA: pre-quantized NVFP4_MIXED dense checkpoints and 3-tier hybrid MoE currently require --tp-size 1");
+    }
+
     if (use_hybrid_3tier && !hybrid_moe) {
         fprintf(stderr, "[warpgrid-qwen4] Model MoE weights (%.2f GiB %s) exceed 65%% of free VRAM (%.2f GiB); auto-enabling --hybrid 3-tier mode\n",
                 moe_total_gib, checkpoint_moe_q3 ? "Q3_G32" : "NVFP4", vram_free_gib);
@@ -588,7 +613,18 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             num_kv_blocks = max_slots * ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
         }
         nvme_ple_active = !cfg.ple_layer_ids.empty() && (vram_free_gib < 28.0 || low_mem);
+        if (nvme_ple_active && cfg.ple_embed_dim != 2048) {
+            throw std::runtime_error("Qwen4Model NVMe PLE expects ple_embed_dim == 2048 (16 heads x 128)");
+        }
         nvme_embed_active = (vram_free_gib < 16.0 || low_mem) && !cfg.tie_word_embeddings;
+        if (nvme_embed_active) {
+            const auto& em = st.info("model.language_model.embed_tokens.weight");
+            const size_t expected_bytes = (size_t)cfg.vocab_size * (size_t)cfg.hidden_size * sizeof(uint16_t);
+            if (em.dtype != "BF16" || em.nbytes != expected_bytes) {
+                throw std::runtime_error(
+                    "Qwen4Model NVMe embed requires BF16 embed_tokens.weight of shape [vocab, hidden_size]");
+            }
+        }
         if (use_hybrid_3tier || nvme_ple_active || nvme_embed_active) {
             use_cuda_graph = false; // dynamic 3-tier CPU/GPU routing & host NVMe lookups
         }
@@ -855,13 +891,18 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 st.read_into(ep + ".ngram_heads_offsets", lw.ple.h_head_offsets, sizeof(lw.ple.h_head_offsets));
                 lw.ple.shard_names.resize(cfg.split_ngram_parts);
                 lw.ple.shard_mmaps.resize(cfg.split_ngram_parts, nullptr);
+                lw.ple.shard_rows.resize(cfg.split_ngram_parts, 0);
                 int mmapped = 0;
                 for (int s = 0; s < cfg.split_ngram_parts; ++s) {
                     std::string sname = ep + ".ngram_embedding.shard_" + std::to_string(s) + ".weight";
+                    const auto& m = st.info(sname);
+                    if (m.shape.size() < 2 || m.shape[1] != 128) {
+                        throw std::runtime_error("Qwen4Model NVMe PLE: unexpected shard shape for " + sname);
+                    }
                     if (s == 0) {
-                        const auto& m = st.info(sname);
                         lw.ple.rows_per_shard = m.shape[0];
                     }
+                    lw.ple.shard_rows[s] = m.shape[0];
                     lw.ple.shard_names[s] = sname;
                     lw.ple.shard_mmaps[s] = st.tensor_ptr(sname);
                     if (lw.ple.shard_mmaps[s]) ++mmapped;
@@ -1045,6 +1086,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     }
 
     h_ple_tok_hist.assign(max_slots, {cfg.eos_token_id, cfg.eos_token_id});
+    h_ple_tok_hist_pre.assign(max_slots, {cfg.eos_token_id, cfg.eos_token_id});
 
     // Allocate per-slot state (using per-rank sharded dimensions!)
     int n_lin = cfg.num_linear_layers();
@@ -1737,7 +1779,7 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
         } else {
             linear_proj(T, cfg.hc_lowrank, hc_D, d_hyper_norm, w.input_mix_weight_down, w.down_fp4, d_hc_down);
             launch_qwen4_hc_silu_scale(d_hc_down, T * cfg.hc_lowrank, 1.0f / (float)hc, stream);
-            if (fast_fp8 && has_blackwell_tc && w.up_fp4.fp4 && T >= 32 && cfg.hc_lowrank == 256 && hc == 4 && (D & 63) == 0) {
+            if (fast_fp8 && has_blackwell_tc && w.up_fp4.global_scale == 1.0f && w.up_fp4.fp4 && T >= 32 && cfg.hc_lowrank == 256 && hc == 4 && (D & 63) == 0) {
                 launch_qwen4_hc_up_mix_nvfp4_tc(
                     d_hyper_norm, d_hc_down, w.up_fp4.fp4, w.up_fp4.sc, d_mixed, T, hc, cfg.hc_lowrank, D, stream,
                     quant_mixed_mxfp8 ? d_mxfp8_x : nullptr,
@@ -2470,7 +2512,7 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
         } else {
             linear_proj(T, cfg.hc_lowrank, hc_D, d_hyper_norm, w.input_mix_weight_down, w.down_fp4, d_hc_down);
             launch_qwen4_hc_silu_scale(d_hc_down, T * cfg.hc_lowrank, 1.0f / (float)hc, stream);
-            if (fast_fp8 && has_blackwell_tc && w.up_fp4.fp4 && T >= 32 && cfg.hc_lowrank == 256 && hc == 4 && (D & 63) == 0) {
+            if (fast_fp8 && has_blackwell_tc && w.up_fp4.global_scale == 1.0f && w.up_fp4.fp4 && T >= 32 && cfg.hc_lowrank == 256 && hc == 4 && (D & 63) == 0) {
                 launch_qwen4_hc_up_mix_nvfp4_tc(
                     d_hyper_norm, d_hc_down, w.up_fp4.fp4, w.up_fp4.sc, d_mixed,
                     T, hc, cfg.hc_lowrank, D, stream);
@@ -2676,6 +2718,9 @@ void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start
     }
     auto& sl = slots[slot_id];
     Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist_pre, sl.ple_tok_hist, sizeof(int64_t) * (cfg.ngram_size - 1), cudaMemcpyDeviceToDevice, stream));
+    if (slot_id >= 0 && slot_id < (int)h_ple_tok_hist.size()) {
+        h_ple_tok_hist_pre[slot_id] = h_ple_tok_hist[slot_id];
+    }
     sl.last_verify_L = L;
     for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[i];
 
@@ -2753,6 +2798,9 @@ SpecVerifyResult Qwen4Model::forward_verify_sampled(
     }
     auto& sl = slots[slot_id];
     Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist_pre, sl.ple_tok_hist, sizeof(int64_t) * (cfg.ngram_size - 1), cudaMemcpyDeviceToDevice, stream));
+    if (slot_id >= 0 && slot_id < (int)h_ple_tok_hist.size()) {
+        h_ple_tok_hist_pre[slot_id] = h_ple_tok_hist[slot_id];
+    }
     sl.last_verify_L = L;
     for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[i];
 
@@ -2898,15 +2946,21 @@ void Qwen4Model::rollback_conv_states(int accepted_len, int slot_id) {
     } else {
         run_rollback_gpu();
     }
-    // Recompute exact 2-token PLE history after `accepted_len` tokens
+    // Recompute exact 2-token PLE history after `accepted_len` tokens (GPU + host NVMe PLE mirror)
     if (accepted_len >= 2) {
         sl.h_ple_hist_pre[0] = sl.h_verify_tokens[accepted_len - 2];
         sl.h_ple_hist_pre[1] = sl.h_verify_tokens[accepted_len - 1];
         Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist, sl.h_ple_hist_pre, sizeof(int64_t) * 2, cudaMemcpyHostToDevice, stream));
+        if (slot_id >= 0 && slot_id < (int)h_ple_tok_hist.size()) {
+            h_ple_tok_hist[slot_id] = { sl.h_ple_hist_pre[0], sl.h_ple_hist_pre[1] };
+        }
     } else {
         Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist, sl.ple_tok_hist_pre + 1, sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
         sl.h_ple_hist_pre[1] = sl.h_verify_tokens[0];
         Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist + 1, &sl.h_ple_hist_pre[1], sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+        if (slot_id >= 0 && slot_id < (int)h_ple_tok_hist.size()) {
+            h_ple_tok_hist[slot_id] = { h_ple_tok_hist_pre[slot_id][1], sl.h_ple_hist_pre[1] };
+        }
     }
 }
 
@@ -3068,7 +3122,7 @@ void Qwen4Model::forward_batch_hidden_gpu(
         } else {
             linear_proj(T, cfg.hc_lowrank, hc_D, d_hyper_norm, w.input_mix_weight_down, w.down_fp4, d_hc_down);
             launch_qwen4_hc_silu_scale(d_hc_down, T * cfg.hc_lowrank, 1.0f / (float)hc, stream);
-            if (fast_fp8 && has_blackwell_tc && w.up_fp4.fp4 && T >= 32 && cfg.hc_lowrank == 256 && hc == 4 && (D & 63) == 0) {
+            if (fast_fp8 && has_blackwell_tc && w.up_fp4.global_scale == 1.0f && w.up_fp4.fp4 && T >= 32 && cfg.hc_lowrank == 256 && hc == 4 && (D & 63) == 0) {
                 launch_qwen4_hc_up_mix_nvfp4_tc(
                     d_hyper_norm, d_hc_down, w.up_fp4.fp4, w.up_fp4.sc, d_mixed,
                     T, hc, cfg.hc_lowrank, D, stream,
@@ -3579,6 +3633,9 @@ void Qwen4Model::forward_batch_verify_greedy(
     for (int b = 0; b < B; ++b) {
         auto& sl = slots[h_slots[b]];
         Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist_pre, sl.ple_tok_hist, sizeof(int64_t) * (cfg.ngram_size - 1), cudaMemcpyDeviceToDevice, stream));
+        if (h_slots[b] >= 0 && h_slots[b] < (int)h_ple_tok_hist.size()) {
+            h_ple_tok_hist_pre[h_slots[b]] = h_ple_tok_hist[h_slots[b]];
+        }
         sl.last_verify_L = L;
         sl.verify_ssm_replay = false;
         for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[b * L + i];
@@ -3690,6 +3747,9 @@ void Qwen4Model::forward_batch_verify_sampled(
     for (int b = 0; b < B; ++b) {
         auto& sl = slots[h_slots[b]];
         Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist_pre, sl.ple_tok_hist, sizeof(int64_t) * (cfg.ngram_size - 1), cudaMemcpyDeviceToDevice, stream));
+        if (h_slots[b] >= 0 && h_slots[b] < (int)h_ple_tok_hist.size()) {
+            h_ple_tok_hist_pre[h_slots[b]] = h_ple_tok_hist[h_slots[b]];
+        }
         sl.last_verify_L = L;
         sl.verify_ssm_replay = false;
         for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[b * L + i];
