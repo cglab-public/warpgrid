@@ -103,8 +103,8 @@
 #define WG_GGUF_SME2 0
 #endif
 // RISC-V Vector 1.0 (RVV 1.0: SpacemiT K1, Banana Pi BPI-F3, Sophgo SG2044, SiFive P670, Tenstorrent Ascalon).
-// Vector-length agnostic (VLEN=128/256/512/1024+) with Linux AT_HWCAP runtime guard so binaries never SIGILL
-// on scalar rv64gc boards (e.g. StarFive JH7110 / VisionFive 2).
+// Vector-length agnostic (VLEN=128/256/512/1024+) with Linux AT_HWCAP runtime guard (plus WARPGRID_NO_RVV).
+// Note: building with -march=rv64gcv targets RVV 1.0 hosts; pass NOCUDA_SIMD_FLAGS=-march=rv64gc for scalar-only boards.
 #if defined(__riscv)
 #if defined(__linux__)
 #include <sys/auxv.h>
@@ -1628,7 +1628,7 @@ struct Q8IntRvv {
             vint8m1_t vw = __riscv_vle8_v_i8m1(w + off, vl);
             vint8m1_t vy = __riscv_vle8_v_i8m1(y + off, vl);
             vint16m2_t prod = __riscv_vwmul_vv_i16m2(vw, vy, vl);
-            vint32m1_t zero = __riscv_vmv_s_x_i32m1(0, 1);
+            vint32m1_t zero = __riscv_vmv_v_x_i32m1(0, 1);
             vint32m1_t sum = __riscv_vwredsum_vs_i16m2_i32m1(prod, zero, vl);
             total += __riscv_vmv_x_s_i32m1_i32(sum);
             off += vl;
@@ -1760,9 +1760,12 @@ inline bool cpu_has_neon_dot() {
     size_t sz = sizeof(v);
     return ::sysctlbyname("hw.optional.arm.FEAT_DotProd", &v, &sz, nullptr, 0) == 0 ? (v != 0) : true;
 #elif defined(_WIN32)
-    // Windows-on-ARM64 (Snapdragon X Elite/Plus, 8cx): PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE == 43
-    constexpr DWORD kPfArmV82Dp = 43;
-    return ::IsProcessorFeaturePresent(kPfArmV82Dp) != 0;
+    // Documented Win32 SDK feature ID: PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE == 43 (Snapdragon X / 8cx).
+#if defined(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE)
+    return ::IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE) != 0;
+#else
+    return ::IsProcessorFeaturePresent(43) != 0;
+#endif
 #else
     return true;
 #endif
@@ -1781,9 +1784,13 @@ inline bool cpu_has_neon_i8mm() {
     size_t sz = sizeof(v);
     return ::sysctlbyname("hw.optional.arm.FEAT_I8MM", &v, &sz, nullptr, 0) == 0 && v != 0;
 #elif defined(_WIN32)
-    // Windows 11 24H2+ ARM64 (Snapdragon X): PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE == 66
-    constexpr DWORD kPfArmI8mm = 66;
-    return ::IsProcessorFeaturePresent(kPfArmI8mm) != 0;
+    // Conservative unless Windows SDK defines an explicit AdvSIMD I8MM processor feature macro
+    // (avoiding unverified numeric IDs that alias SME2/SVE features).
+#if defined(PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE)
+    return ::IsProcessorFeaturePresent(PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE) != 0;
+#else
+    return false;
+#endif
 #else
     return true;
 #endif
@@ -1804,9 +1811,13 @@ inline bool cpu_has_neon_fp16() {
     size_t sz = sizeof(v);
     return ::sysctlbyname("hw.optional.arm.FEAT_FP16", &v, &sz, nullptr, 0) == 0 && v != 0;
 #elif defined(_WIN32)
-    // PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE == 44 (Snapdragon X / 8cx Gen3+)
-    constexpr DWORD kPfArmFp16 = 44;
-    return ::IsProcessorFeaturePresent(kPfArmFp16) != 0;
+    // Conservative unless Windows SDK defines an explicit AdvSIMD FP16 feature macro
+    // (note: ID 44 is PF_ARM_V83_JSCVT_INSTRUCTIONS_AVAILABLE, not FP16).
+#if defined(PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE)
+    return ::IsProcessorFeaturePresent(PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE) != 0;
+#else
+    return false;
+#endif
 #else
     return true;
 #endif
@@ -1825,9 +1836,13 @@ inline bool cpu_has_neon_bf16() {
     size_t sz = sizeof(v);
     return ::sysctlbyname("hw.optional.arm.FEAT_BF16", &v, &sz, nullptr, 0) == 0 && v != 0;
 #elif defined(_WIN32)
-    // PF_ARM_V86_BF16_INSTRUCTIONS_AVAILABLE == 50 (guarded fallback)
-    constexpr DWORD kPfArmBf16 = 50;
-    return ::IsProcessorFeaturePresent(kPfArmBf16) != 0;
+    // Conservative unless Windows SDK defines an explicit AdvSIMD BF16 feature macro
+    // (note: ID 50 is PF_ARM_SVE_PMULL128_INSTRUCTIONS_AVAILABLE, not AdvSIMD BF16).
+#if defined(PF_ARM_V86_BF16_INSTRUCTIONS_AVAILABLE)
+    return ::IsProcessorFeaturePresent(PF_ARM_V86_BF16_INSTRUCTIONS_AVAILABLE) != 0;
+#else
+    return false;
+#endif
 #else
     return true;
 #endif
@@ -2727,18 +2742,6 @@ inline Q8GemmFn q8_gemm_4x8_fn(uint32_t type, Q8Isa isa) {
     }
 #else
     (void)type;
-#if WG_GGUF_RVV
-    if constexpr (q8_blockwise_type<kType>()) {
-        if (isa == Q8Isa::RiscvRvv) {
-            switch (nt) {
-                case 1: return &q8_rvv_entry<kType, 1>;
-                case 2: return &q8_rvv_entry<kType, 2>;
-                case 3: return &q8_rvv_entry<kType, 3>;
-                default: return &q8_rvv_entry<kType, 4>;
-            }
-        }
-    }
-#endif
     (void)isa;
     return nullptr;
 #endif

@@ -50,6 +50,8 @@
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #include <immintrin.h>
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+#include <intrin.h>
 #endif
 
 namespace ink::hw {
@@ -57,7 +59,9 @@ namespace ink::hw {
 inline void cpu_pause() noexcept {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
     _mm_pause();
-#elif defined(__aarch64__) || defined(_M_ARM64)
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
+#elif defined(__aarch64__)
     asm volatile("yield");
 #elif defined(__riscv)
     // RISC-V Zihintpause `pause` hint (decodes as a harmless fence NOP on cores without Zihintpause).
@@ -494,7 +498,17 @@ inline const CpuTopology& host_cpu_topology() {
     return kTopo;
 }
 
-// Pin calling thread to a specific logical CPU (Linux pthread_setaffinity_np; safe no-op elsewhere).
+#if defined(__linux__)
+inline bool set_current_thread_affinity(size_t sz, const cpu_set_t* set) {
+#if defined(__ANDROID__)
+    return ::sched_setaffinity(0, sz, set) == 0;
+#else
+    return ::pthread_setaffinity_np(::pthread_self(), sz, set) == 0;
+#endif
+}
+#endif
+
+// Pin calling thread to a specific logical CPU (Linux pthread_setaffinity_np / Android sched_setaffinity; safe no-op elsewhere).
 inline bool pin_current_thread(int cpu_id) {
 #if defined(__linux__)
     if (cpu_id < 0 || cpu_id >= 65536) return false;
@@ -502,7 +516,7 @@ inline bool pin_current_thread(int cpu_id) {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(cpu_id, &set);
-        return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+        return set_current_thread_affinity(sizeof(set), &set);
     }
     const int ncpus = cpu_id + 1;
     cpu_set_t* set = CPU_ALLOC(ncpus);
@@ -510,7 +524,7 @@ inline bool pin_current_thread(int cpu_id) {
     const size_t sz = CPU_ALLOC_SIZE(ncpus);
     CPU_ZERO_S(sz, set);
     CPU_SET_S(static_cast<size_t>(cpu_id), sz, set);
-    const bool ok = (pthread_setaffinity_np(pthread_self(), sz, set) == 0);
+    const bool ok = set_current_thread_affinity(sz, set);
     CPU_FREE(set);
     return ok;
 #else
@@ -533,7 +547,7 @@ inline bool pin_current_thread_set(const std::vector<int>& cpu_ids) {
         for (int c : cpu_ids) {
             if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set);
         }
-        return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+        return set_current_thread_affinity(sizeof(set), &set);
     }
     const int ncpus = max_cpu + 1;
     cpu_set_t* set = CPU_ALLOC(ncpus);
@@ -543,7 +557,7 @@ inline bool pin_current_thread_set(const std::vector<int>& cpu_ids) {
     for (int c : cpu_ids) {
         if (c >= 0 && c < ncpus) CPU_SET_S(static_cast<size_t>(c), sz, set);
     }
-    const bool ok = (pthread_setaffinity_np(pthread_self(), sz, set) == 0);
+    const bool ok = set_current_thread_affinity(sz, set);
     CPU_FREE(set);
     return ok;
 #else
