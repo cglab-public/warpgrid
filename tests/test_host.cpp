@@ -10542,15 +10542,79 @@ static void test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke() {
     EXPECT_TRUE(m2["last_cancelled"].as_bool(false));
     EXPECT_EQ(m2["total_requests"].as_int(0), 2);
 
-    // 5. Explicit cancel + unload frees model cleanly
-    wg_mobile_cancel();
-    wg_mobile_unload();
+    // 5. Reentrant callback safety (zero deadlock!) + BUSY guard + non-blocking deferred unload
+    struct ReentryCtx {
+        int calls = 0;
+        bool saw_generating_metric = false;
+        int reentry_gen_rc = 0;
+        int reentry_load_rc = 0;
+        int loaded_after_unload_call = -1;
+    } rctx;
+    auto on_reentry = [](const char* /*piece*/, void* ud) -> int {
+        auto* c = static_cast<ReentryCtx*>(ud);
+        c->calls += 1;
+        if (c->calls == 1) {
+            auto mj = json::parse(wg_mobile_metrics_json());
+            c->saw_generating_metric = mj["generating"].as_bool(false);
+            c->reentry_gen_rc = wg_mobile_generate("nested", 4, 0.0f, nullptr, nullptr);
+            c->reentry_load_rc = wg_mobile_load_model("/nonexistent.gguf", 512, 1, 0, 1);
+            // Non-blocking deferred unload inside callback: must return immediately without deadlock
+            wg_mobile_unload();
+            c->loaded_after_unload_call = wg_mobile_is_loaded();
+        }
+        return 0;  // let cooperative cancel_flag from wg_mobile_unload() terminate the loop
+    };
+    const int n_re = wg_mobile_generate("hello", 12, 0.0f, on_reentry, &rctx);
+    EXPECT_TRUE(n_re >= 1 && n_re <= 12);
+    EXPECT_TRUE(rctx.calls >= 1);
+    EXPECT_TRUE(rctx.saw_generating_metric);
+    EXPECT_EQ(rctx.reentry_gen_rc, WG_MOBILE_ERR_BUSY);
+    EXPECT_EQ(rctx.reentry_load_rc, WG_MOBILE_ERR_BUSY);
+    EXPECT_EQ(rctx.loaded_after_unload_call, 0);
+    // After generate exits, RAII guard must have released the model cleanly
     EXPECT_EQ(wg_mobile_is_loaded(), 0);
     auto m3 = json::parse(wg_mobile_metrics_json());
     EXPECT_TRUE(!m3["loaded"].as_bool(true));
+    EXPECT_TRUE(!m3["generating"].as_bool(true));
+    EXPECT_TRUE(wg_mobile_generate("after-unload", 4, 0.0f, nullptr, nullptr) < 0);
+
+    // 6. Strict RFC 3629 UTF-8 stream validation & JSON non-UTF-8 sanitization
+    {
+        using warpgrid::mobile::detail::Utf8StreamBuffer;
+        using warpgrid::mobile::detail::json_escape;
+        const std::string kRep = "\xEF\xBF\xBD";
+
+        // Valid multi-byte UTF-8 split across chunks (PT-BR 'ã' + 4-byte rocket emoji)
+        Utf8StreamBuffer sb;
+        std::string acc;
+        acc += sb.push(std::string("p\xC3"));
+        EXPECT_EQ(acc, std::string("p"));
+        acc += sb.push(std::string("\xA3o \xF0\x9F"));
+        EXPECT_EQ(acc, std::string("p\xC3\xA3o "));
+        acc += sb.push(std::string("\x9A\x80"));
+        acc += sb.flush();
+        EXPECT_EQ(acc, std::string("p\xC3\xA3o \xF0\x9F\x9A\x80"));
+
+        // Overlong (0xC0 0xAF), encoded UTF-16 surrogate (0xED 0xA0 0x80), >U+10FFFF (0xF4 0x90 0x80 0x80), truncated tail
+        Utf8StreamBuffer bad;
+        std::string cleaned = bad.push(std::string("A\xC0\xAF""B\xED\xA0\x80""C\xF4\x90\x80\x80""D\xE2\x82"));
+        cleaned += bad.flush();
+        EXPECT_TRUE(cleaned.find(kRep) != std::string::npos);
+        EXPECT_TRUE(cleaned.find('\xC0') == std::string::npos);
+        EXPECT_TRUE(cleaned.find('\xED') == std::string::npos);
+        EXPECT_TRUE(cleaned.find('\xF4') == std::string::npos);
+        EXPECT_TRUE(cleaned.find('\xE2') == std::string::npos);
+
+        // JSON escape sanitizes invalid UTF-8 to \uFFFD and parses cleanly as JSON
+        const std::string raw_bad = std::string("ok-\xC0\xAF-\xED\xA0\x80-\xF4\x90\x80\x80-\xE2");
+        const std::string esc = json_escape(raw_bad);
+        EXPECT_TRUE(esc.find("\\uFFFD") != std::string::npos);
+        auto parsed = json::parse("\"" + esc + "\"");
+        EXPECT_TRUE(parsed.is_string());
+    }
 
     std::remove(path.c_str());
-    printf("  [android-mobile-api] hw_json + load(kv=q8) + stream(%d tok) + cancel + unload PASS\n", n_gen);
+    printf("  [android-mobile-api] hw_json + load(kv=q8) + stream(%d tok) + reentry/deferred-unload + strict-utf8 PASS\n", n_gen);
 }
 
 int main() {

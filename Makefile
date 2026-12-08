@@ -234,12 +234,14 @@ clean-nocuda:
 endif
 
 # Android NDK cross-compilation (zero-CUDA, pure C++20, static libc++, optional Vulkan + JNI):
-#   make ANDROID=1                             -> warpgrid-android-arm64 (CPU-only ARMv8.2+dotprod+fp16)
+#   make ANDROID=1                             -> warpgrid-android-arm64 (safe arm64-v8a baseline -march=armv8-a)
 #   make ANDROID=1 VULKAN=1                    -> warpgrid-android-arm64 (+ native Vulkan SPIR-V offload)
 #   make ANDROID=1 ANDROID_JNI=1 VULKAN=1      -> libwarpgrid_android.so (JNI shared lib for Android APK)
 #   make ANDROID=1 ANDROID_ABI=x86_64          -> warpgrid-android-x86_64 (Android emulator / x86_64)
 #   make ANDROID=1 android-all VULKAN=1        -> both standalone CLI and libwarpgrid_android.so
-# Overrides: ANDROID_NDK=/path/to/ndk, ANDROID_ABI=arm64-v8a|x86_64, ANDROID_API=28, ANDROID_SIMD_FLAGS=...
+# Overrides: ANDROID_NDK=/path/to/ndk, ANDROID_ABI=arm64-v8a|x86_64, ANDROID_API=28,
+#   ANDROID_ARM64_MARCH=-march=armv8.2-a+dotprod+fp16 (opt-in for 2019+ ARMv8.2+ SoCs; default -march=armv8-a
+#   guarantees zero SIGILL on ARMv8.0-A arm64-v8a devices).
 ifeq ($(ANDROID),1)
 ANDROID_API ?= 28
 ANDROID_ABI ?= arm64-v8a
@@ -250,7 +252,8 @@ ANDROID_TOOLCHAIN_BIN := $(ANDROID_NDK)/toolchains/llvm/prebuilt/$(ANDROID_HOST_
 ifeq ($(ANDROID_ABI),arm64-v8a)
 ANDROID_TRIPLE := aarch64-linux-android
 ANDROID_CLI_TARGET := warpgrid-android-arm64
-ANDROID_SIMD_FLAGS ?= -march=armv8.2-a+dotprod+fp16
+ANDROID_ARM64_MARCH ?= -march=armv8-a
+ANDROID_SIMD_FLAGS ?= $(ANDROID_ARM64_MARCH)
 else ifeq ($(ANDROID_ABI),x86_64)
 ANDROID_TRIPLE := x86_64-linux-android
 ANDROID_CLI_TARGET := warpgrid-android-x86_64

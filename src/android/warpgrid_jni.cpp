@@ -7,7 +7,7 @@
 //   package com.warpgrid.android
 //   object WarpGridNative {
 //       init { System.loadLibrary("warpgrid_android") }
-//       interface TokenCallback { fun onToken(piece: String): Boolean }
+//       fun interface TokenCallback { fun onToken(piece: String): Boolean }
 //       external fun nativeInit(): Int
 //       external fun nativeLoadModel(modelPath: String, maxSeq: Int, threads: Int, useVulkan: Boolean, kvQ8: Int): Int
 //       external fun nativeGenerate(prompt: String, maxTokens: Int, temp: Float, callback: TokenCallback?): Int
@@ -24,65 +24,76 @@
 
 #include <jni.h>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
 namespace {
 
-// Convert arbitrary UTF-8 (including 4-byte emoji and PT-BR accents) to UTF-16 jchar array.
-// Avoids JNI NewStringUTF crashes on supplementary Unicode planes (Modified UTF-8 limitation).
+// Strict RFC 3629 UTF-8 -> UTF-16 jstring conversion.
+// Rejects overlong encodings, encoded surrogates (U+D800..U+DFFF), > U+10FFFF, and invalid
+// continuations by emitting U+FFFD. Avoids JNI NewStringUTF Modified-UTF-8 aborts on 4-byte emoji.
 static jstring utf8_to_jstring(JNIEnv* env, const char* utf8) {
-    if (!utf8) return env->NewStringUTF("");
+    if (!utf8) {
+        static const jchar kEmpty = 0;
+        return env->NewString(&kEmpty, 0);
+    }
+    const auto* data = reinterpret_cast<const unsigned char*>(utf8);
+    const size_t n = std::strlen(utf8);
     std::vector<jchar> out;
-    const unsigned char* p = reinterpret_cast<const unsigned char*>(utf8);
-    while (*p) {
+    out.reserve(n);
+    size_t i = 0;
+    while (i < n) {
         uint32_t cp = 0;
-        if ((*p & 0x80u) == 0) {
-            cp = *p++;
-        } else if ((*p & 0xE0u) == 0xC0u && p[1]) {
-            cp = ((uint32_t)(p[0] & 0x1Fu) << 6) | (uint32_t)(p[1] & 0x3Fu);
-            p += 2;
-        } else if ((*p & 0xF0u) == 0xE0u && p[1] && p[2]) {
-            cp = ((uint32_t)(p[0] & 0x0Fu) << 12) | ((uint32_t)(p[1] & 0x3Fu) << 6) | (uint32_t)(p[2] & 0x3Fu);
-            p += 3;
-        } else if ((*p & 0xF8u) == 0xF0u && p[1] && p[2] && p[3]) {
-            cp = ((uint32_t)(p[0] & 0x07u) << 18) | ((uint32_t)(p[1] & 0x3Fu) << 12) |
-                 ((uint32_t)(p[2] & 0x3Fu) << 6) | (uint32_t)(p[3] & 0x3Fu);
-            p += 4;
-        } else {
-            cp = 0xFFFDu;
-            ++p;
-        }
-        if (cp <= 0xFFFFu) {
-            out.push_back(static_cast<jchar>(cp));
-        } else if (cp <= 0x10FFFFu) {
-            cp -= 0x10000u;
-            out.push_back(static_cast<jchar>(0xD800u | (cp >> 10)));
-            out.push_back(static_cast<jchar>(0xDC00u | (cp & 0x3FFu)));
+        const int r = warpgrid::mobile::detail::utf8_classify_one(data + i, n - i, cp);
+        if (r > 0) {
+            if (cp <= 0xFFFFu) {
+                out.push_back(static_cast<jchar>(cp));
+            } else {
+                cp -= 0x10000u;
+                out.push_back(static_cast<jchar>(0xD800u | (cp >> 10)));
+                out.push_back(static_cast<jchar>(0xDC00u | (cp & 0x3FFu)));
+            }
+            i += static_cast<size_t>(r);
+        } else if (r == 0) {
+            out.push_back(static_cast<jchar>(0xFFFDu));
+            break;
         } else {
             out.push_back(static_cast<jchar>(0xFFFDu));
+            i += static_cast<size_t>(-r);
         }
     }
     return env->NewString(out.data(), static_cast<jsize>(out.size()));
 }
 
-static std::string jstring_to_utf8(JNIEnv* env, jstring jstr) {
-    if (!jstr) return {};
+// Strict UTF-16 jstring -> RFC 3629 UTF-8 conversion.
+// Replaces unpaired high/low surrogates with U+FFFD and preserves JNI exceptions on failure.
+static bool jstring_to_utf8(JNIEnv* env, jstring jstr, std::string& out) {
+    out.clear();
+    if (!jstr) return true;
     const jsize len = env->GetStringLength(jstr);
-    if (len <= 0) return {};
+    if (env->ExceptionCheck()) return false;
+    if (len <= 0) return true;
     const jchar* chars = env->GetStringChars(jstr, nullptr);
-    if (!chars) return {};
-    std::string out;
+    if (!chars || env->ExceptionCheck()) return false;
+
     out.reserve(static_cast<size_t>(len) * 2);
     for (jsize i = 0; i < len; ++i) {
         uint32_t cp = chars[i];
-        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < len) {
-            uint32_t lo = chars[i + 1];
-            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+            // High surrogate: must pair with a following low surrogate, else U+FFFD.
+            if (i + 1 < len && chars[i + 1] >= 0xDC00u && chars[i + 1] <= 0xDFFFu) {
+                const uint32_t lo = chars[i + 1];
                 cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
                 ++i;
+            } else {
+                cp = 0xFFFDu;
             }
+        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            // Unpaired low surrogate -> U+FFFD.
+            cp = 0xFFFDu;
         }
+
         if (cp <= 0x7Fu) {
             out.push_back(static_cast<char>(cp));
         } else if (cp <= 0x7FFu) {
@@ -100,31 +111,25 @@ static std::string jstring_to_utf8(JNIEnv* env, jstring jstr) {
         }
     }
     env->ReleaseStringChars(jstr, chars);
-    return out;
+    return !env->ExceptionCheck();
 }
 
 struct JniCallbackCtx {
     JNIEnv* env = nullptr;
     jobject callback_obj = nullptr;
     jmethodID on_token_bool = nullptr;
-    jmethodID on_token_void = nullptr;
 };
 
 static int jni_token_trampoline(const char* utf8_piece, void* user_data) {
     auto* ctx = static_cast<JniCallbackCtx*>(user_data);
-    if (!ctx || !ctx->env || !ctx->callback_obj) return 0;
+    if (!ctx || !ctx->env || !ctx->callback_obj || !ctx->on_token_bool) return 0;
+    if (ctx->env->ExceptionCheck()) return 1;
     jstring jpiece = utf8_to_jstring(ctx->env, utf8_piece);
-    if (!jpiece) return 1;
-    int stop = 0;
-    if (ctx->on_token_bool) {
-        jboolean keep_going = ctx->env->CallBooleanMethod(ctx->callback_obj, ctx->on_token_bool, jpiece);
-        if (ctx->env->ExceptionCheck() || keep_going == JNI_FALSE) stop = 1;
-    } else if (ctx->on_token_void) {
-        ctx->env->CallVoidMethod(ctx->callback_obj, ctx->on_token_void, jpiece);
-        if (ctx->env->ExceptionCheck()) stop = 1;
-    }
+    if (!jpiece || ctx->env->ExceptionCheck()) return 1;
+    const jboolean keep_going = ctx->env->CallBooleanMethod(ctx->callback_obj, ctx->on_token_bool, jpiece);
     ctx->env->DeleteLocalRef(jpiece);
-    return stop;
+    if (ctx->env->ExceptionCheck() || keep_going == JNI_FALSE) return 1;
+    return 0;
 }
 
 }  // namespace
@@ -144,7 +149,8 @@ Java_com_warpgrid_android_WarpGridNative_nativeLoadModel(JNIEnv* env,
                                                          jint threads,
                                                          jboolean use_vulkan,
                                                          jint kv_q8) {
-    const std::string path = jstring_to_utf8(env, model_path);
+    std::string path;
+    if (!jstring_to_utf8(env, model_path, path)) return static_cast<jint>(WG_MOBILE_ERR_INVALID);
     return static_cast<jint>(wg_mobile_load_model(
         path.c_str(), static_cast<int>(max_seq), static_cast<int>(threads),
         use_vulkan == JNI_TRUE ? 1 : 0, static_cast<int>(kv_q8)));
@@ -157,26 +163,24 @@ Java_com_warpgrid_android_WarpGridNative_nativeGenerate(JNIEnv* env,
                                                         jint max_tokens,
                                                         jfloat temp,
                                                         jobject callback) {
-    const std::string prompt_utf8 = jstring_to_utf8(env, prompt);
+    std::string prompt_utf8;
+    if (!jstring_to_utf8(env, prompt, prompt_utf8)) return static_cast<jint>(WG_MOBILE_ERR_INVALID);
+
     JniCallbackCtx ctx;
     wg_mobile_token_cb cb = nullptr;
     if (callback != nullptr) {
         jclass cls = env->GetObjectClass(callback);
-        if (cls != nullptr) {
-            ctx.env = env;
-            ctx.callback_obj = callback;
-            ctx.on_token_bool = env->GetMethodID(cls, "onToken", "(Ljava/lang/String;)Z");
-            if (!ctx.on_token_bool) {
-                env->ExceptionClear();
-                ctx.on_token_void = env->GetMethodID(cls, "onToken", "(Ljava/lang/String;)V");
-                if (!ctx.on_token_void) env->ExceptionClear();
-            }
-            env->DeleteLocalRef(cls);
-            if (ctx.on_token_bool || ctx.on_token_void) {
-                cb = &jni_token_trampoline;
-            }
-        }
+        if (!cls || env->ExceptionCheck()) return static_cast<jint>(WG_MOBILE_ERR_INVALID);
+        // Exact declared contract: fun onToken(piece: String): Boolean (never swallows Java exceptions).
+        jmethodID mid = env->GetMethodID(cls, "onToken", "(Ljava/lang/String;)Z");
+        env->DeleteLocalRef(cls);
+        if (!mid || env->ExceptionCheck()) return static_cast<jint>(WG_MOBILE_ERR_INVALID);
+        ctx.env = env;
+        ctx.callback_obj = callback;
+        ctx.on_token_bool = mid;
+        cb = &jni_token_trampoline;
     }
+
     return static_cast<jint>(wg_mobile_generate(
         prompt_utf8.c_str(), static_cast<int>(max_tokens), static_cast<float>(temp), cb, &ctx));
 }
