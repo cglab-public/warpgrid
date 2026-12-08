@@ -2859,6 +2859,18 @@ public:
     const uint8_t* raw_data() const { return base_; }
     size_t data_offset() const { return data_off_; }
 
+    // Promote the private file mapping to PROT_READ|PROT_WRITE (copy-on-write, never modifying the
+    // read-only file on disk) so Linux UMA GPU drivers (e.g. Intel i915/Mesa ANV userptr) can pin
+    // pages via VK_EXT_external_memory_host without FOLL_WRITE faulting at vkQueueSubmit.
+    bool enable_private_cow_for_gpu_import() {
+        if (!base_ || size_ == 0) return false;
+#if defined(__linux__)
+        return ::mprotect(const_cast<uint8_t*>(base_), size_, PROT_READ | PROT_WRITE) == 0;
+#else
+        return true;
+#endif
+    }
+
     // ---- metadata ----
     bool has(const std::string& key) const { return kv_.count(key) > 0; }
     const GgufValue* find(const std::string& key) const {

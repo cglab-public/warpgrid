@@ -8926,6 +8926,97 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
     }
 }
 
+static void test_generic_vulkan_zero_copy_uma_parity() {
+    std::string uma_spec;
+    try {
+        warpgrid::vulkan::Instance inst("warpgrid-zc-test");
+        for (const auto& d : inst.devices()) {
+            if (d.unified_memory && d.ext_memory_host && d.min_imported_host_ptr_align > 0 && d.is_gpu()) {
+                uma_spec = std::to_string(d.index);
+                break;
+            }
+        }
+        if (uma_spec.empty()) {
+            for (const auto& d : inst.devices()) {
+                if (d.unified_memory && d.ext_memory_host && d.min_imported_host_ptr_align > 0) {
+                    uma_spec = std::to_string(d.index);
+                    break;
+                }
+            }
+        }
+    } catch (const std::exception& e) {
+        printf("  [vk-zerocopy-uma] skipping (%s)\n", e.what());
+        return;
+    }
+    if (uma_spec.empty()) {
+        printf("  [vk-zerocopy-uma] skipping (no unified-memory Vulkan device with VK_EXT_external_memory_host)\n");
+        return;
+    }
+
+    e7::TinySpec s;
+    s.arch = "llama";
+    s.vk_all_quants = true;
+    s.seed = 9610;
+    const std::string path = e7::tmp_path("vk_zerocopy_uma.gguf");
+    const e7::RefModel R = e7::build_tiny_gguf(s, path);
+
+    ink::GenericTransformerModel cpu, vk;
+    cpu.quiet = vk.quiet = true;
+    cpu.n_threads = vk.n_threads = 2;
+    cpu.q8_activations = false;
+    vk.use_vulkan = true;
+    vk.vulkan_device = uma_spec;
+    cpu.load(path, 64, 64, 2);
+    vk.load(path, 64, 64, 2);
+
+    EXPECT_TRUE(vk.vulkan_zero_copy_uma());
+    EXPECT_TRUE(vk.vulkan_zero_copy_matrices() > 0);
+    EXPECT_EQ(vk.vulkan_zero_copy_matrices(), vk.vulkan_offloaded_matrices());
+    EXPECT_TRUE(vk.vulkan_zero_copy_bytes() > 0);
+    EXPECT_EQ(vk.vulkan_resident_layers(), vk.cfg.num_layers);
+    EXPECT_TRUE(vk.vulkan_resident_has_head());
+
+    auto toks = e7::test_tokens(11, R.nV, 9620);
+    std::vector<float> lc, lv;
+    cpu.forward_logits(toks.data(), 7, 0, lc, 0);
+    vk.forward_logits(toks.data(), 7, 0, lv, 0);
+    auto check_parity = [&](const std::vector<float>& a, const std::vector<float>& b, const char* tag) {
+        double maxd = 0.0, scale = 0.0;
+        int ac = 0, av = 0;
+        for (int v = 0; v < R.nV; ++v) {
+            maxd = std::max(maxd, (double)std::fabs(a[(size_t)v] - b[(size_t)v]));
+            scale = std::max(scale, (double)std::fabs(a[(size_t)v]));
+            if (a[(size_t)v] > a[(size_t)ac]) ac = v;
+            if (b[(size_t)v] > b[(size_t)av]) av = v;
+        }
+        const double cos = e7::cosine(b.data(), a.data(), R.nV);
+        if (!(maxd <= 5e-3 * scale + 1e-4 && cos > 0.9999 && ac == av)) {
+            fprintf(stderr, "  [vk-zerocopy-uma] %s mismatch: maxd=%.3e scale=%.3f cos=%.6f argmax=%d vs %d\n",
+                    tag, maxd, scale, cos, av, ac);
+            EXPECT_TRUE(false);
+        }
+    };
+    check_parity(lc, lv, "prefill");
+    for (int step = 0; step < 4; ++step) {
+        cpu.forward_logits(&toks[(size_t)(7 + step)], 1, 7 + step, lc, 0);
+        vk.forward_logits(&toks[(size_t)(7 + step)], 1, 7 + step, lv, 0);
+        check_parity(lc, lv, "decode");
+    }
+
+    // Reload safety: re-calling load() must release imported Vulkan host buffers before munmap().
+    cpu.reset_cache(0);
+    vk.load(path, 64, 64, 2);
+    EXPECT_TRUE(vk.vulkan_zero_copy_uma());
+    vk.forward_logits(toks.data(), 7, 0, lv, 0);
+    cpu.forward_logits(toks.data(), 7, 0, lc, 0);
+    check_parity(lc, lv, "reload");
+
+    printf("  [vk-zerocopy-uma] device=#%s zero_copy=%d/%d matrices (%.1f KiB zero-copy, %.1f KiB alloc): prefill+4 decode+reload PASS\n",
+           uma_spec.c_str(), vk.vulkan_zero_copy_matrices(), vk.vulkan_offloaded_matrices(),
+           vk.vulkan_zero_copy_bytes() / 1024.0, vk.vulkan_allocated_bytes() / 1024.0);
+    std::remove(path.c_str());
+}
+
 // ---- SPEC-04 Marco PC-1: Heterogeneous Multi-GPU Vulkan TP end-to-end parity vs 1-GPU Vulkan ----
 static void test_generic_vulkan_heterogeneous_tp_parity() {
     std::vector<uint32_t> hw_gpus;
@@ -10497,6 +10588,7 @@ int main() {
     run_test("test_arm64_i8mm_and_4x8_neon_gemm_bit_exact", test_arm64_i8mm_and_4x8_neon_gemm_bit_exact);
 #ifdef WARPGRID_VULKAN
     run_test("test_generic_vulkan_resident_parity_and_single_submit", test_generic_vulkan_resident_parity_and_single_submit);
+    run_test("test_generic_vulkan_zero_copy_uma_parity", test_generic_vulkan_zero_copy_uma_parity);
     run_test("test_generic_vulkan_heterogeneous_tp_parity", test_generic_vulkan_heterogeneous_tp_parity);
 #endif
     run_test("test_generic_deepseek_v3_group_limited_routing", test_generic_deepseek_v3_group_limited_routing);

@@ -28,6 +28,8 @@
 #include <memory>
 #include <string>
 #include <fstream>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <thread>
 #include <tuple>
 #include <unistd.h>
@@ -893,6 +895,133 @@ void concurrency_test(VkContext& ctx, const VkKernels& k) {
                                " concurrent rope+submit on one context (queue/pool/RoPE-cache mutexes)" + msg);
 }
 
+// V1: Zero-Copy UMA via VK_EXT_external_memory_host (direct read-only mmap import on unified memory).
+void zero_copy_uma_test_and_bench(VkContext& ctx, const VkKernels& k, bool do_bench) {
+    const DeviceInfo& di = ctx.info();
+    if (!di.unified_memory || !ctx.has_ext_memory_host()) return;
+
+    const uint64_t align = std::max<uint64_t>(4096ull, di.min_imported_host_ptr_align);
+    const uint32_t M = 256, K = 512;
+    Rng rng(314159);
+    auto wf = rand_vec(rng, size_t(M) * K, -1.0f, 1.0f);
+    auto x = rand_vec(rng, K, -1.0f, 1.0f);
+    auto q4 = quantize_gguf_q4(GgufQ4::Q4_0, wf.data(), M, K);
+    std::vector<float> want(M);
+    ref::gemv_gguf_q4(GgufQ4::Q4_0, q4.data(), x.data(), want.data(), M, K);
+
+    // 1) File-backed PROT_READ MAP_PRIVATE mmap import parity (exact path used by GgufFile).
+    const size_t file_sz = ((q4.size() + 64 + align - 1) / align) * align;
+    std::string tmp_path = "/tmp/wg_vk_zerocopy_" + std::to_string(::getpid()) + "_" + std::to_string(di.index) + ".bin";
+    int fd = ::open(tmp_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0) {
+        report(false, "V1 zero-copy UMA: failed to create temp mmap file");
+        return;
+    }
+    std::vector<uint8_t> disk(file_sz, 0);
+    // Put matrix at a non-zero GGUF-like offset (aligned to min_storage_offset_align, e.g. 64 bytes).
+    const size_t off = std::max<size_t>(64, di.min_storage_offset_align);
+    std::memcpy(disk.data() + off, q4.data(), q4.size());
+    const ssize_t wr = ::write(fd, disk.data(), disk.size());
+    (void)wr;
+    void* mapped = ::mmap(nullptr, file_sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    ::unlink(tmp_path.c_str());
+    if (mapped == MAP_FAILED) {
+        report(false, "V1 zero-copy UMA: mmap failed");
+        return;
+    }
+    if (::mprotect(mapped, file_sz, PROT_READ | PROT_WRITE) != 0) {
+        ::munmap(mapped, file_sz);
+        report(false, "V1 zero-copy UMA: mprotect(PROT_READ|PROT_WRITE) failed");
+        return;
+    }
+    try {
+        VkBuf zbuf = VkBuf::import_host_readonly(ctx, mapped, file_sz);
+        VkBuf bx(ctx, size_t(K) * 4), by(ctx, size_t(M) * 4);
+        bx.upload(x);
+        BufView wv(zbuf, off, pad4(gguf_q4_bytes(GgufQ4::Q4_0, M, K)));
+        run_one(ctx, [&](VkBatch& b) { k.gemv_q4_0_gguf(b, wv, bx, by, M, K); });
+        auto got = by.download_vec<float>(M);
+        parity("V1 zero-copy UMA file mmap PROT_READ gemv_q4_0_gguf (offset=" + std::to_string(off) + ")", got, want);
+        report(zbuf.is_imported_host() && !zbuf.host_mapped(), "V1 VkBuf::import_host_readonly flags & lifecycle");
+
+        // 2) VkGgufBackend budget expansion & zero-copy matrix binding check.
+        const uint64_t fake_env = 16ull << 30;
+        const uint64_t b_copy = ink::vkb::weight_budget_bytes(di, 0.0, fake_env, false);
+        const uint64_t b_zc = ink::vkb::weight_budget_bytes(di, 0.0, fake_env, true);
+        report(b_zc > b_copy, "V1 UMA weight budget expands with zero-copy (" +
+                                  std::to_string(b_copy >> 20) + " MiB -> " + std::to_string(b_zc >> 20) + " MiB)");
+
+        ink::VkGgufBackend vkb;
+        vkb.init(std::to_string(di.index), 0.0, fake_env);
+        const bool attached = vkb.attach_host_mapping(static_cast<const uint8_t*>(mapped), file_sz, true);
+        const int mid = vkb.upload(ink::gguf::GGML_Q4_0, static_cast<const uint8_t*>(mapped) + off, K, M);
+        std::vector<float> y_vkb(M, 0.0f);
+        if (mid >= 0) vkb.matmul(mid, x.data(), 1, y_vkb.data());
+        report(attached && vkb.zero_copy_uma() && mid >= 0 && vkb.zero_copy_matrices() == 1 &&
+                   vkb.allocated_bytes() == 0 && vkb.zero_copy_bytes() == pad4(gguf_q4_bytes(GgufQ4::Q4_0, M, K)),
+               "V1 VkGgufBackend zero-copy attach + 0-byte alloc matmul");
+        parity("V1 VkGgufBackend zero-copy matmul parity", y_vkb, want);
+    } catch (const std::exception& e) {
+        report(false, std::string("V1 zero-copy UMA exception: ") + e.what());
+    }
+    ::munmap(mapped, file_sz);
+
+    // 3) Real hardware A/B benchmark (Copy vs Zero-Copy UMA) on 128 MiB of GGUF Q4_0 weights.
+    if (do_bench && di.is_gpu() && (128ull << 20) <= di.max_storage_buffer_range) {
+        const uint32_t BM = 16384, BK = 14336;  // 16384 * (14336/32) * 18 = 132.1 MB (~126 MiB)
+        const size_t raw_bytes = gguf_q4_bytes(GgufQ4::Q4_0, BM, BK);
+        const size_t map_bytes = ((pad4(raw_bytes) + align - 1) / align) * align;
+        void* host_mem = ::mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (host_mem != MAP_FAILED) {
+            // Touch every page once so page faults are excluded from both Copy and Zero-Copy timings.
+            auto* u32 = static_cast<uint32_t*>(host_mem);
+            for (size_t i = 0; i < map_bytes / 4; ++i) u32[i] = 0x38003800u;
+
+            VkBuf bx(ctx, size_t(BK) * 4), by(ctx, size_t(BM) * 4);
+            bx.upload(rand_vec(rng, BK, -1.0f, 1.0f));
+
+            auto t0 = std::chrono::steady_clock::now();
+            VkBuf b_copy(ctx, pad4(raw_bytes));
+            b_copy.upload(host_mem, raw_bytes);
+            auto t1 = std::chrono::steady_clock::now();
+            const double copy_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+            auto run_gemv_gbps = [&](BufView wv) {
+                VkBatch b(ctx, 8);
+                b.begin();
+                for (int r = 0; r < 5; ++r) {
+                    k.gemv_q4_0_gguf(b, wv, bx, by, BM, BK);
+                    b.barrier();
+                }
+                b.end();
+                b.submit_wait();
+                double best = 1e9;
+                for (int it = 0; it < 5; ++it) {
+                    double w = b.submit_wait();
+                    best = std::min(best, b.last_gpu_ms() > 0 ? b.last_gpu_ms() : w);
+                }
+                return (double(raw_bytes) + BK * 4.0 + BM * 4.0) / ((best / 5.0) * 1e-3) / 1e9;
+            };
+            const double copy_gbps = run_gemv_gbps(b_copy);
+            b_copy.reset();
+
+            auto t2 = std::chrono::steady_clock::now();
+            VkBuf b_zc = VkBuf::import_host_readonly(ctx, host_mem, map_bytes);
+            auto t3 = std::chrono::steady_clock::now();
+            const double zc_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+            const double zc_gbps = run_gemv_gbps(BufView(b_zc, 0, pad4(raw_bytes)));
+            b_zc.reset();
+
+            std::printf("  [V1 A/B 126 MiB GGUF-Q4_0 UMA] Copy: load=%.2f ms, extra_ram=%.1f MiB, gemv=%.1f GB/s | "
+                        "Zero-Copy: load=%.3f ms (%.0fx faster), extra_ram=0.0 MiB, gemv=%.1f GB/s\n",
+                        copy_ms, raw_bytes / 1048576.0, copy_gbps,
+                        zc_ms, copy_ms / std::max(0.001, zc_ms), zc_gbps);
+            ::munmap(host_mem, map_bytes);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Bandwidth + transformer block benchmark
 // ---------------------------------------------------------------------------
@@ -1151,6 +1280,7 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
             }
         }
         concurrency_test(ctx, k);
+        zero_copy_uma_test_and_bench(ctx, k, opt.bench);
 
         if (opt.bench) {
             const bool gpu = di.is_gpu();

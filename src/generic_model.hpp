@@ -637,6 +637,11 @@ public:
                                          " (safetensors checkpoints of this family must be converted to GGUF first)");
             }
         }
+#ifdef WARPGRID_VULKAN
+        // Release any zero-copy imported Vulkan host mappings before gguf.open() unmaps the previous file.
+        vk_.reset();
+        vk_pool_.reset();
+#endif
         gguf.open(file);
         rope_freq_factors_.clear(); // a reload must not inherit the previous checkpoint's rope_freqs.weight
         family_info = detect_from_gguf(gguf);
@@ -688,7 +693,9 @@ public:
         uint64_t vk_host_used = 0;
 #ifdef WARPGRID_VULKAN
         if (vk_ && vk_->ready() && vk_->shares_host_ram()) {
-            vk_host_used = vk_->resident_bytes() + (256ull << 20);
+            // Only count newly allocated Vulkan buffers (KV, scratch, non-zero-copy matrices);
+            // zero-copy UMA weights share the mmap page cache without duplicating RAM.
+            vk_host_used = vk_->allocated_bytes() + (256ull << 20);
         } else if (vk_pool_ && vk_pool_->ready() && vk_pool_->uma_resident_bytes() > 0) {
             vk_host_used = vk_pool_->uma_resident_bytes() + (256ull << 20);
         }
@@ -1074,6 +1081,34 @@ public:
     int vulkan_resident_layers() const {
 #ifdef WARPGRID_VULKAN
         return vk_ ? vk_->resident_layers() : 0;
+#else
+        return 0;
+#endif
+    }
+    bool vulkan_zero_copy_uma() const {
+#ifdef WARPGRID_VULKAN
+        return vk_ && vk_->zero_copy_uma();
+#else
+        return false;
+#endif
+    }
+    int vulkan_zero_copy_matrices() const {
+#ifdef WARPGRID_VULKAN
+        return vk_ ? vk_->zero_copy_matrices() : 0;
+#else
+        return 0;
+#endif
+    }
+    uint64_t vulkan_zero_copy_bytes() const {
+#ifdef WARPGRID_VULKAN
+        return vk_ ? vk_->zero_copy_bytes() : 0;
+#else
+        return 0;
+#endif
+    }
+    uint64_t vulkan_allocated_bytes() const {
+#ifdef WARPGRID_VULKAN
+        return vk_ ? vk_->allocated_bytes() : 0;
 #else
         return 0;
 #endif
@@ -2176,6 +2211,10 @@ private:
 
         auto vk = std::make_unique<VkGgufBackend>();
         vk->init(single_dev_spec, vulkan_budget_gb, host_env);
+        if (vk->can_zero_copy_uma() && gguf.is_open() && gguf.raw_data() && gguf.file_size() > 0 &&
+            gguf.enable_private_cow_for_gpu_import()) {
+            vk->attach_host_mapping(gguf.raw_data(), gguf.file_size(), /*page_backed_mmap=*/true);
+        }
         auto up = [&](const GgufMatrix& m) { return m.data ? vk->upload(m.type, m.data, m.K, m.N) : -1; };
         // Layers first (every layer gains), reserving GPU KV room for dense resident layers before spending
         // the last bytes of budget on tail projections so full-layer 1-submit/token residency activates cleanly.
@@ -2322,11 +2361,14 @@ private:
         }
         vk_ = std::move(vk);
         if (!quiet) {
-            fprintf(stderr, "[generic-vulkan] device=%s offloaded=%d/%d matrices, resident=%d/%d layers%s (kv=%s %dctx, %.2f GB)\n",
+            fprintf(stderr,
+                    "[generic-vulkan] device=%s offloaded=%d/%d matrices (zero_copy=%d), resident=%d/%d layers%s "
+                    "(kv=%s %dctx, %.2f GB total: %.2f GB zero-copy + %.2f GB alloc)\n",
                     vk_->device_name().c_str(), vulkan_offloaded_matrices(), (int)layers.size() * 7 + 1,
-                    n_res, (int)layers.size(), vk_->resident_has_head() ? "+head" : "",
+                    vk_->zero_copy_matrices(), n_res, (int)layers.size(), vk_->resident_has_head() ? "+head" : "",
                     warpgrid::vulkan::kv_fmt_name(vk_->resident_kv_fmt()), vk_->resident_max_seq(),
-                    (double)vk_->resident_bytes() / 1e9);
+                    (double)vk_->resident_bytes() / 1e9, (double)vk_->zero_copy_bytes() / 1e9,
+                    (double)vk_->allocated_bytes() / 1e9);
         }
 #else
         (void)host_env;
