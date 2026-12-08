@@ -129,6 +129,8 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/lifecycle.hpp"
 #include "../src/generic_model.hpp"
 #include "../src/server.hpp"
+#define WARPGRID_MOBILE_API_IMPLEMENTATION
+#include "../src/android/warpgrid_mobile_api.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -10470,6 +10472,87 @@ static void test_portable_snapdragon_arm_riscv_rvv_and_topology() {
 #endif
 }
 
+static void test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke() {
+    // 1. Initialize and verify hardware telemetry JSON
+    wg_mobile_unload();
+    EXPECT_EQ(wg_mobile_init(), 0);
+    EXPECT_EQ(wg_mobile_is_loaded(), 0);
+
+    auto hw = json::parse(wg_mobile_hw_info_json());
+    EXPECT_TRUE(hw.is_object());
+    EXPECT_TRUE(hw.contains("version") && !hw["version"].as_str().empty());
+    EXPECT_TRUE(hw.contains("platform") && !hw["platform"].as_str().empty());
+    EXPECT_TRUE(hw.contains("arch") && !hw["arch"].as_str().empty());
+    EXPECT_TRUE(hw.contains("cpu_isa") && !hw["cpu_isa"].as_str().empty());
+    EXPECT_TRUE(hw["cpu_logical_cores"].as_int(0) >= 1);
+    EXPECT_TRUE(hw["recommended_threads"].as_int(0) >= 1);
+    EXPECT_TRUE(hw.contains("vulkan_compiled") && hw.contains("vulkan_devices"));
+
+    // 2. Clean error paths when unloaded or given bad path
+    EXPECT_TRUE(wg_mobile_load_model("", 512, 2, 0, 1) < 0);
+    EXPECT_TRUE(std::strlen(wg_mobile_last_error()) > 0);
+    EXPECT_TRUE(wg_mobile_generate("hello", 8, 0.0f, nullptr, nullptr) < 0);
+
+    // 3. Build a tiny synthetic Llama GGUF and verify live load + Q8 KV + streaming generate + metrics
+    e7::TinySpec sp;
+    sp.arch = "llama";
+    sp.bias = false;
+    sp.template_kind = "llama3";
+    sp.seed = 42;
+    const std::string path = e7::tmp_path("mobile_api_smoke.gguf");
+    (void)e7::build_tiny_gguf(sp, path);
+
+    EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, /*use_vulkan=*/0, /*kv_q8=*/1), 0);
+    EXPECT_EQ(wg_mobile_is_loaded(), 1);
+    EXPECT_EQ(std::string(wg_mobile_last_error()), std::string(""));
+
+    struct CbCtx {
+        int calls = 0;
+        int stop_after = 0;
+        std::string text;
+    };
+    auto on_piece = [](const char* piece, void* ud) -> int {
+        auto* c = static_cast<CbCtx*>(ud);
+        c->calls += 1;
+        if (piece) c->text += piece;
+        if (c->stop_after > 0 && c->calls >= c->stop_after) return 1;
+        return 0;
+    };
+
+    CbCtx ctx1;
+    const int n_gen = wg_mobile_generate("hello", 6, 0.0f, on_piece, &ctx1);
+    EXPECT_TRUE(n_gen >= 1 && n_gen <= 6);
+    EXPECT_TRUE(ctx1.calls >= 1);
+
+    auto m1 = json::parse(wg_mobile_metrics_json());
+    EXPECT_TRUE(m1["loaded"].as_bool(false));
+    EXPECT_EQ(m1["model_arch"].as_str(), std::string("llama"));
+    EXPECT_EQ(m1["kv_format"].as_str(), std::string("Q8_0 (INT8)"));
+    EXPECT_EQ(m1["last_generated_tokens"].as_int(-1), n_gen);
+    EXPECT_EQ(m1["total_requests"].as_int(0), 1);
+    EXPECT_TRUE(!m1["last_cancelled"].as_bool(true));
+    EXPECT_TRUE(m1["last_prompt_tokens"].as_int(0) >= 1);
+
+    // 4. Streaming callback early cancellation + sampled decode path
+    CbCtx ctx2;
+    ctx2.stop_after = 1;
+    const int n_cancel = wg_mobile_generate("hello", 12, 0.7f, on_piece, &ctx2);
+    EXPECT_TRUE(n_cancel >= 1 && n_cancel <= 12);
+    auto m2 = json::parse(wg_mobile_metrics_json());
+    EXPECT_TRUE(m2["last_cancelled"].as_bool(false));
+    EXPECT_EQ(m2["total_requests"].as_int(0), 2);
+
+    // 5. Explicit cancel + unload frees model cleanly
+    wg_mobile_cancel();
+    wg_mobile_unload();
+    EXPECT_EQ(wg_mobile_is_loaded(), 0);
+    auto m3 = json::parse(wg_mobile_metrics_json());
+    EXPECT_TRUE(!m3["loaded"].as_bool(true));
+
+    std::remove(path.c_str());
+    printf("  [android-mobile-api] hw_json + load(kv=q8) + stream(%d tok) + cancel + unload PASS\n", n_gen);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -10642,6 +10725,7 @@ int main() {
     run_test("test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000", test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000);
     run_test("test_ergo_chat_template_rendering", test_ergo_chat_template_rendering);
     run_test("test_portable_snapdragon_arm_riscv_rvv_and_topology", test_portable_snapdragon_arm_riscv_rvv_and_topology);
+    run_test("test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke", test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

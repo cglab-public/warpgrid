@@ -223,7 +223,7 @@ endif
 $(NOCUDA_TARGET): src/main.cpp $(NOCUDA_HDRS)
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) src/main.cpp -o $(NOCUDA_TARGET) $(NOCUDA_STRIP) $(NOCUDA_LDLIBS)
 
-test-nocuda: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
+test-nocuda: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/android/warpgrid_mobile_api.h
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host $(NOCUDA_LDLIBS)
 	./tests/test_host
 
@@ -231,6 +231,66 @@ clean-nocuda:
 	rm -f $(NOCUDA_TARGET)
 
 .PHONY: test-nocuda clean-nocuda
+endif
+
+# Android NDK cross-compilation (zero-CUDA, pure C++20, static libc++, optional Vulkan + JNI):
+#   make ANDROID=1                             -> warpgrid-android-arm64 (CPU-only ARMv8.2+dotprod+fp16)
+#   make ANDROID=1 VULKAN=1                    -> warpgrid-android-arm64 (+ native Vulkan SPIR-V offload)
+#   make ANDROID=1 ANDROID_JNI=1 VULKAN=1      -> libwarpgrid_android.so (JNI shared lib for Android APK)
+#   make ANDROID=1 ANDROID_ABI=x86_64          -> warpgrid-android-x86_64 (Android emulator / x86_64)
+#   make ANDROID=1 android-all VULKAN=1        -> both standalone CLI and libwarpgrid_android.so
+# Overrides: ANDROID_NDK=/path/to/ndk, ANDROID_ABI=arm64-v8a|x86_64, ANDROID_API=28, ANDROID_SIMD_FLAGS=...
+ifeq ($(ANDROID),1)
+ANDROID_API ?= 28
+ANDROID_ABI ?= arm64-v8a
+ANDROID_HOST_TAG := $(if $(filter Darwin,$(UNAME_S)),darwin-x86_64,linux-x86_64)
+ANDROID_NDK ?= $(firstword $(ANDROID_NDK_HOME) $(ANDROID_NDK_ROOT) $(shell ls -d $(HOME)/Android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1))
+ANDROID_TOOLCHAIN_BIN := $(ANDROID_NDK)/toolchains/llvm/prebuilt/$(ANDROID_HOST_TAG)/bin
+
+ifeq ($(ANDROID_ABI),arm64-v8a)
+ANDROID_TRIPLE := aarch64-linux-android
+ANDROID_CLI_TARGET := warpgrid-android-arm64
+ANDROID_SIMD_FLAGS ?= -march=armv8.2-a+dotprod+fp16
+else ifeq ($(ANDROID_ABI),x86_64)
+ANDROID_TRIPLE := x86_64-linux-android
+ANDROID_CLI_TARGET := warpgrid-android-x86_64
+ANDROID_SIMD_FLAGS ?= -msse4.2
+else
+$(error Unsupported ANDROID_ABI '$(ANDROID_ABI)': use arm64-v8a or x86_64)
+endif
+
+ANDROID_CXX := $(ANDROID_TOOLCHAIN_BIN)/$(ANDROID_TRIPLE)$(ANDROID_API)-clang++
+ANDROID_JNI_TARGET := libwarpgrid_android.so
+ANDROID_CXXFLAGS := -O3 -std=c++20 -Isrc -pthread -Wall -Wno-unused-function -DWARPGRID_NO_CUDA -DWARPGRID_ANDROID $(ANDROID_SIMD_FLAGS)
+ANDROID_LDFLAGS := -static-libstdc++ -llog -ldl -s
+ANDROID_HDRS := src/auth.hpp src/dashboard_html.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
+
+ifeq ($(VULKAN),1)
+ANDROID_CXXFLAGS += -DWARPGRID_VULKAN
+ANDROID_LDFLAGS += -lvulkan
+ANDROID_HDRS += src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
+endif
+
+ifeq ($(ANDROID_JNI),1)
+.DEFAULT_GOAL := $(ANDROID_JNI_TARGET)
+else
+.DEFAULT_GOAL := $(ANDROID_CLI_TARGET)
+endif
+
+$(ANDROID_CLI_TARGET): src/main.cpp $(ANDROID_HDRS)
+	@test -x "$(ANDROID_CXX)" || { echo "Error: Android NDK compiler not found at '$(ANDROID_CXX)'. Set ANDROID_NDK=/path/to/ndk."; exit 1; }
+	$(ANDROID_CXX) $(ANDROID_CXXFLAGS) src/main.cpp -o $(ANDROID_CLI_TARGET) $(ANDROID_LDFLAGS)
+
+$(ANDROID_JNI_TARGET): src/android/warpgrid_jni.cpp src/android/warpgrid_mobile_api.h $(ANDROID_HDRS)
+	@test -x "$(ANDROID_CXX)" || { echo "Error: Android NDK compiler not found at '$(ANDROID_CXX)'. Set ANDROID_NDK=/path/to/ndk."; exit 1; }
+	$(ANDROID_CXX) $(ANDROID_CXXFLAGS) -DWARPGRID_ANDROID_JNI -fPIC -fvisibility=hidden -shared -Wl,-soname,$(ANDROID_JNI_TARGET) src/android/warpgrid_jni.cpp -o $(ANDROID_JNI_TARGET) $(ANDROID_LDFLAGS)
+
+android-all: $(ANDROID_CLI_TARGET) $(ANDROID_JNI_TARGET)
+
+clean-android:
+	rm -f warpgrid-android-arm64 warpgrid-android-x86_64 $(ANDROID_JNI_TARGET)
+
+.PHONY: android-all clean-android
 endif
 
 .PHONY: all test clean
