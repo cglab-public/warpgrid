@@ -125,6 +125,7 @@ class OpenAIServer {
     std::vector<ClientThreadSlot> client_threads_;
     std::vector<int> active_client_fds_;
     std::mutex stop_mu_;
+    std::mutex cleanup_mu_;
     std::condition_variable run_done_cv_;
     bool run_active_ = false;
     std::thread::id run_thread_id_{};
@@ -2086,7 +2087,8 @@ class OpenAIServer {
     }
 
     void handle_client(int fd, std::shared_ptr<std::atomic<bool>> done_flag) {
-        register_client_fd(fd);
+        // fd is pre-registered in active_client_fds_ under client_threads_mu_ before
+        // this thread is spawned so cleanup_runtime_threads() can never miss it.
         active_clients_.fetch_add(1, std::memory_order_relaxed);
         bool fd_closed = false;
         auto close_client_fd = [&]() {
@@ -2429,6 +2431,7 @@ public:
     }
 
     void cleanup_runtime_threads() {
+        std::lock_guard<std::mutex> cleanup_lk(cleanup_mu_);
         int sfd = server_fd_.exchange(-1);
         if (sfd >= 0) {
             ::shutdown(sfd, WG_SHUT_RDWR);
@@ -2569,31 +2572,56 @@ public:
             {
                 std::lock_guard<std::mutex> lk(client_threads_mu_);
                 reap_finished_clients_locked();
-                client_threads_.push_back(ClientThreadSlot{
-                    std::thread(&OpenAIServer::handle_client, this, cfd, done_flag),
-                    done_flag
-                });
+                active_client_fds_.push_back(cfd);
+                try {
+                    client_threads_.push_back(ClientThreadSlot{
+                        std::thread(&OpenAIServer::handle_client, this, cfd, done_flag),
+                        done_flag
+                    });
+                } catch (...) {
+                    active_client_fds_.pop_back();
+                    wg_close_socket(cfd);
+                    continue;
+                }
             }
         }
 #else
+        {
+            // Keep listening socket non-blocking on Win32 so accept() can never block
+            // indefinitely after select() if a client aborts before accept() or during stop().
+            u_long nb = 1;
+            ioctlsocket((SOCKET)sfd, FIONBIO, &nb);
+        }
         while (!stop_server_.load(std::memory_order_relaxed)) {
             fd_set rfds;
             FD_ZERO(&rfds);
-            FD_SET(sfd, &rfds);
-            timeval tv{0, 100000};
-            int sel = ::select(sfd + 1, &rfds, nullptr, nullptr, &tv);
+            FD_SET((SOCKET)sfd, &rfds);
+            timeval tv{0, 50000};
+            int sel = ::select(0, &rfds, nullptr, nullptr, &tv);
             if (sel <= 0) continue;
             if (stop_server_.load(std::memory_order_relaxed)) break;
-            int cfd = ::accept(sfd, nullptr, nullptr);
+            int cfd = (int)::accept((SOCKET)sfd, nullptr, nullptr);
             if (cfd < 0) continue;
+            {
+                // Accepted sockets inherit FIONBIO on Winsock; restore blocking mode for client I/O.
+                u_long blocking = 0;
+                ioctlsocket((SOCKET)cfd, FIONBIO, &blocking);
+            }
             auto done_flag = std::make_shared<std::atomic<bool>>(false);
             {
                 std::lock_guard<std::mutex> lk(client_threads_mu_);
                 reap_finished_clients_locked();
-                client_threads_.push_back(ClientThreadSlot{
-                    std::thread(&OpenAIServer::handle_client, this, cfd, done_flag),
-                    done_flag
-                });
+                active_client_fds_.push_back(cfd);
+                try {
+                    client_threads_.push_back(ClientThreadSlot{
+                        std::thread(&OpenAIServer::handle_client, this, cfd, done_flag),
+                        done_flag
+                    });
+                } catch (...) {
+                    active_client_fds_.pop_back();
+                    wg_close_socket(cfd);
+                    continue;
+                }
             }
         }
 #endif
