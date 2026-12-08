@@ -2282,6 +2282,12 @@ class OpenAIServer {
                 launch_cfg = req_cfg;
             } else {
                 launch_cfg = compute_recommended_config(cached_hardware_, found->size_bytes, found->family_guess);
+                if (req_cfg.max_seq_len > 0) {
+                    launch_cfg.max_seq_len = req_cfg.max_seq_len;
+                }
+                if (req_cfg.kv_type_explicit && !req_cfg.kv_type.empty()) {
+                    launch_cfg.kv_type = req_cfg.kv_type;
+                }
             }
 #if !defined(WARPGRID_VULKAN)
             if (launch_cfg.use_vulkan || !launch_cfg.vulkan_devices.empty() || !launch_cfg.vulkan_device.empty()) {
@@ -2307,6 +2313,8 @@ class OpenAIServer {
             close_client_fd();
 
             if (on_relaunch_request_) {
+                fprintf(stderr, "[warpgrid-ctrl] Relaunch requested via dashboard: model=%s mode=%s\n",
+                        canon_req.string().c_str(), launch_cfg.mode.c_str());
                 on_relaunch_request_(launch_argv);
             }
             return;

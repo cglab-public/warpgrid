@@ -10,6 +10,10 @@
 #if defined(WARPGRID_VULKAN)
 #include "vulkan/vulkan_runtime.hpp"
 #endif
+#if !defined(WARPGRID_NO_CUDA) && !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+#include <cuda_runtime.h>
+#define WG_HAS_CUDA_PROBE 1
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -76,7 +80,9 @@ struct HardwareAutoConfig {
     bool use_vulkan = false;
     std::string vulkan_device;
     std::string vulkan_devices;
+    int max_seq_len = 0; // 0 = auto / preserve current; otherwise [512, 1048576]
     std::string kv_type = "f16"; // "f16", "q8", "q4"
+    bool kv_type_explicit = false;
     bool spec_ngram = false;
     std::string ssd_cache_dir;
     double vram_budget_gb = 0.0;
@@ -350,6 +356,26 @@ inline HardwareSnapshot probe_hardware_snapshot() {
         if (GlobalMemoryStatusEx(&ms)) {
             hw.ram_total_bytes = ms.ullTotalPhys;
             hw.ram_avail_bytes = ms.ullAvailPhys;
+        }
+    }
+#endif
+
+#if defined(WG_HAS_CUDA_PROBE)
+    if (!hw.has_gpu) {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            hw.has_gpu = true;
+            hw.device_name = prop.name;
+            hw.is_uma_igpu = (prop.integrated != 0);
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                hw.vram_total_bytes = static_cast<uint64_t>(total_b);
+                hw.vram_avail_bytes = static_cast<uint64_t>(free_b);
+            } else {
+                hw.vram_total_bytes = static_cast<uint64_t>(prop.totalGlobalMem);
+                hw.vram_avail_bytes = hw.vram_total_bytes;
+            }
         }
     }
 #endif
@@ -691,6 +717,13 @@ inline std::vector<LocalModelEntry> scan_local_models(const std::string& models_
             cfg_text = ss.str();
         }
 
+        // Skip speculative draft-only checkpoints (e.g., DFlash2DraftModel) in standalone Model Selector
+        if (cfg_text.find("DFlash2DraftModel") != std::string::npos ||
+            cfg_text.find("DFlashDraftModel") != std::string::npos ||
+            cfg_text.find("\"dflash_config\"") != std::string::npos) {
+            return false;
+        }
+
         LocalModelEntry entry;
         entry.name = dir_path.filename().string();
         entry.path = dir_path.string();
@@ -768,7 +801,17 @@ inline HardwareAutoConfig compute_recommended_config(
         cfg.reasons.push_back("Unpinning CPU workers because CPU threads exceed physical cores");
     }
 
-    // 2. Vulkan GPU Offloading
+    // 2. GPU Offloading (CUDA native vs Vulkan portable)
+#if defined(WG_HAS_CUDA_PROBE)
+    cfg.use_vulkan = false;
+    if (hw.has_gpu) {
+        cfg.reasons.push_back("CUDA native GPU active (" +
+                              (hw.device_name.empty() ? std::string("NVIDIA GPU") : hw.device_name) +
+                              ") with automatic 3-tier Hybrid MoE");
+    } else {
+        cfg.reasons.push_back("No CUDA GPU detected; falling back to CPU execution");
+    }
+#else
     cfg.use_vulkan = hw.has_gpu;
     if (hw.has_gpu) {
         if (hw.is_uma_igpu) {
@@ -779,6 +822,7 @@ inline HardwareAutoConfig compute_recommended_config(
     } else {
         cfg.reasons.push_back("Vulkan disabled: pure CPU execution selected (no GPU detected)");
     }
+#endif
 
     // 3. KV Cache Quantization
     std::string fam_lower = family_guess;
@@ -809,6 +853,18 @@ inline HardwareAutoConfig compute_recommended_config(
     } else {
         cfg.kv_type = "f16";
         cfg.reasons.push_back("KV cache set to F16: abundant memory headroom available for lossless precision");
+    }
+
+    // 3b. Recommended Context Window (max_seq_len)
+    if (target_mem > 0 && target_mem < 3ULL * 1024 * 1024 * 1024) {
+        cfg.max_seq_len = 8192;
+        cfg.reasons.push_back("Context window set to 8K (8192 tokens): conservative limit for <3 GiB available memory");
+    } else if (target_mem > 0 && target_mem < 5ULL * 1024 * 1024 * 1024) {
+        cfg.max_seq_len = 16384;
+        cfg.reasons.push_back("Context window set to 16K (16384 tokens): balanced for 3–5 GiB available memory");
+    } else {
+        cfg.max_seq_len = 32768;
+        cfg.reasons.push_back("Context window set to 32K (32768 tokens): default balanced context window for detected hardware");
     }
 
     // 4. Speculative N-gram
@@ -861,9 +917,12 @@ inline std::vector<std::string> build_launch_argv(
         argv.push_back("--models-dir");
         argv.push_back(models_dir);
     }
-    if (preserve.max_seq_len > 0) {
+    const int effective_max_seq = (cfg.max_seq_len > 0)
+        ? std::clamp(cfg.max_seq_len, 512, 1048576)
+        : preserve.max_seq_len;
+    if (effective_max_seq > 0) {
         argv.push_back("--max-seq-len");
-        argv.push_back(std::to_string(preserve.max_seq_len));
+        argv.push_back(std::to_string(std::clamp(effective_max_seq, 512, 1048576)));
     }
     if (preserve.max_chunk > 0) {
         argv.push_back("--max-chunk");
@@ -1046,6 +1105,7 @@ inline std::string auto_config_to_json_fields(const HardwareAutoConfig& cfg) {
         ",\"use_vulkan\":" + (cfg.use_vulkan ? "true" : "false") +
         ",\"vulkan_device\":" + json::escape_str(cfg.vulkan_device) +
         ",\"vulkan_devices\":" + json::escape_str(cfg.vulkan_devices) +
+        ",\"max_seq_len\":" + std::to_string(cfg.max_seq_len) +
         ",\"kv_type\":" + json::escape_str(cfg.kv_type) +
         ",\"spec_ngram\":" + (cfg.spec_ngram ? "true" : "false") +
         ",\"ssd_cache_dir\":" + json::escape_str(cfg.ssd_cache_dir) +
@@ -1149,10 +1209,15 @@ inline bool parse_launch_request_json(
                 out_cfg.vulkan_devices = devs;
             }
         }
+        if (root.contains("max_seq_len") && root["max_seq_len"].is_number()) {
+            int ms = root["max_seq_len"].as_int();
+            out_cfg.max_seq_len = (ms > 0) ? std::clamp(ms, 512, 1048576) : 0;
+        }
         if (root.contains("kv_type") && root["kv_type"].is_string()) {
             std::string kt = root["kv_type"].as_str();
             if (kt == "q8" || kt == "q4" || kt == "f16") {
                 out_cfg.kv_type = kt;
+                out_cfg.kv_type_explicit = true;
             }
         }
         if (root.contains("spec_ngram") && root["spec_ngram"].is_bool()) {

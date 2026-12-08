@@ -166,17 +166,42 @@ tbody tr:hover{background:#f8fbfa}
           <h2>Model &amp; Optimization Control</h2>
           <div class="controls">
             <span class="pill" id="wg-model-badge">Active: —</span>
+            <span class="pill ver" id="wg-ctx-badge">Ctx: —</span>
             <button type="button" class="btn" id="wg-model-refresh">Refresh</button>
           </div>
         </div>
 
         <div id="wg-control-status" class="banner" style="margin-bottom:14px"></div>
 
-        <div class="form-row" style="margin-bottom:16px;gap:12px;align-items:center">
+        <div class="form-row" style="margin-bottom:12px;gap:12px;align-items:center">
           <label for="wg-model-select" style="font-weight:600;font-size:13px">Downloaded Model:</label>
-          <select id="wg-model-select" style="min-width:320px;flex:1"></select>
+          <select id="wg-model-select" style="min-width:280px;flex:1"></select>
           <span class="pill ver" id="wg-model-info-badge">—</span>
           <button type="button" class="btn primary" id="wg-model-load-btn">Load &amp; Run</button>
+        </div>
+
+        <div class="form-row" style="margin-bottom:16px;gap:12px;align-items:center;flex-wrap:wrap">
+          <label for="wg-ctx-select" style="font-weight:600;font-size:13px">Context Window:</label>
+          <select id="wg-ctx-select" style="min-width:170px">
+            <option value="0">Auto (Recommended)</option>
+            <option value="4096">4K (4,096 tokens)</option>
+            <option value="8192">8K (8,192 tokens)</option>
+            <option value="16384">16K (16,384 tokens)</option>
+            <option value="32768">32K (32,768 tokens)</option>
+            <option value="65536">64K (65,536 tokens)</option>
+            <option value="131072">128K (131,072 tokens)</option>
+            <option value="262144">256K (262,144 tokens)</option>
+            <option value="524288">512K (524,288 tokens)</option>
+            <option value="1048576">1M (1,048,576 tokens)</option>
+          </select>
+          <label for="wg-kv-quick-select" style="font-weight:600;font-size:13px">KV Cache Bits:</label>
+          <select id="wg-kv-quick-select" style="min-width:210px" title="Runtime precision of the KV context cache. Model weight bits (e.g. Q3/Q4/Q8) are fixed by the checkpoint file.">
+            <option value="auto">Auto (Recommended)</option>
+            <option value="f16">16-bit F16 (Lossless)</option>
+            <option value="q8">8-bit Q8 (Balanced, -50% mem)</option>
+            <option value="q4">4-bit Q4 (Max Context, -75% mem)</option>
+          </select>
+          <span style="font-size:12px;color:var(--muted)">KV bits control context memory at runtime; model weight bits (Q3/Q4/Q8) come from the selected checkpoint.</span>
         </div>
 
         <div style="display:flex;gap:8px;margin-bottom:16px;border-bottom:1px solid var(--border);padding-bottom:12px">
@@ -214,11 +239,15 @@ tbody tr:hover{background:#f8fbfa}
 
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">
             <div style="display:flex;flex-direction:column;gap:4px">
-              <label for="wg-exp-kv-type" style="font-size:12px;color:var(--muted)">KV Cache Type:</label>
+              <label for="wg-exp-max-seq-len" style="font-size:12px;color:var(--muted)">Context Window (tokens):</label>
+              <input type="text" id="wg-exp-max-seq-len" placeholder="32768 (512..1048576)">
+            </div>
+            <div style="display:flex;flex-direction:column;gap:4px">
+              <label for="wg-exp-kv-type" style="font-size:12px;color:var(--muted)">KV Cache Bits (Runtime):</label>
               <select id="wg-exp-kv-type">
-                <option value="f16">F16 (Lossless, Full Precision)</option>
-                <option value="q8">Q8 (Balanced, 50% Memory)</option>
-                <option value="q4">Q4 (Aggressive, Max Context)</option>
+                <option value="f16">16-bit F16 (Lossless, Full Precision)</option>
+                <option value="q8">8-bit Q8 (Balanced, 50% Memory)</option>
+                <option value="q4">4-bit Q4 (Aggressive, Max Context)</option>
               </select>
             </div>
             <div style="display:flex;flex-direction:column;gap:4px">
@@ -1114,6 +1143,7 @@ tbody tr:hover{background:#f8fbfa}
     while (sel.firstChild) sel.removeChild(sel.firstChild);
     document.getElementById("wg-model-info-badge").textContent = "—";
     document.getElementById("wg-model-badge").textContent = "Active: —";
+    document.getElementById("wg-ctx-badge").textContent = "Ctx: —";
     document.getElementById("wg-auto-hw-summary").textContent = "Detecting hardware…";
     const reasonsUl = document.getElementById("wg-auto-reasons");
     while (reasonsUl.firstChild) reasonsUl.removeChild(reasonsUl.firstChild);
@@ -1176,6 +1206,26 @@ tbody tr:hover{background:#f8fbfa}
     document.getElementById("wg-exp-cpu-pin").checked = !!cfg.cpu_pin;
     document.getElementById("wg-exp-spec-ngram").checked = !!cfg.spec_ngram;
     if (cfg.kv_type) document.getElementById("wg-exp-kv-type").value = cfg.kv_type;
+    document.getElementById("wg-exp-max-seq-len").value = cfg.max_seq_len ? String(cfg.max_seq_len) : "";
+    const ctxSel = document.getElementById("wg-ctx-select");
+    if (ctxSel && cfg.max_seq_len > 0) {
+      const strVal = String(cfg.max_seq_len);
+      let matched = false;
+      for (const opt of ctxSel.options) {
+        if (opt.value === strVal) { matched = true; break; }
+      }
+      if (!matched) {
+        const customOpt = document.createElement("option");
+        customOpt.value = strVal;
+        customOpt.textContent = Math.round(cfg.max_seq_len / 1024) + "K (" + cfg.max_seq_len.toLocaleString() + " tokens)";
+        ctxSel.appendChild(customOpt);
+      }
+      ctxSel.value = strVal;
+    }
+    const kvQuick = document.getElementById("wg-kv-quick-select");
+    if (kvQuick) {
+      kvQuick.value = (cfg.mode === "expert" && cfg.kv_type) ? cfg.kv_type : "auto";
+    }
     document.getElementById("wg-exp-vulkan-devices").value = cfg.vulkan_devices || "";
     document.getElementById("wg-exp-cpu-threads").value = cfg.cpu_threads ? String(cfg.cpu_threads) : "";
     document.getElementById("wg-exp-ssd-cache-dir").value = cfg.ssd_cache_dir || "";
@@ -1249,8 +1299,15 @@ tbody tr:hover{background:#f8fbfa}
       const ramGb = (hw.ram_avail_bytes > 0 && hw.ram_total_bytes > 0)
         ? ((hw.ram_avail_bytes / (1024*1024*1024)).toFixed(1) + " / " + (hw.ram_total_bytes / (1024*1024*1024)).toFixed(1) + " GiB")
         : "—";
-      const gpuStr = hw.has_gpu ? (" · GPU: " + (hw.device_name || "Vulkan") + (hw.is_uma_igpu ? " (UMA iGPU)" : " (Discrete)")) : " · Pure CPU";
+      const vramGb = hw.vram_total_bytes > 0 ? (" (" + (hw.vram_total_bytes / (1024*1024*1024)).toFixed(2) + " GiB VRAM)") : "";
+      const gpuStr = hw.has_gpu ? (" · GPU: " + (hw.device_name || "GPU") + vramGb + (hw.is_uma_igpu ? " (UMA iGPU)" : "")) : " · Pure CPU";
       hwSummary.textContent = hw.physical_cores + " physical cores (" + hw.logical_cores + " threads) · RAM: " + ramGb + gpuStr;
+
+      const cur = data.current || data.recommended || {};
+      const ctxVal = cur.max_seq_len || (data.recommended && data.recommended.max_seq_len) || 0;
+      const kvVal = (cur.kv_type || "f16").toUpperCase();
+      const ctxLabel = ctxVal >= 1048576 ? (Math.round(ctxVal / 1048576) + "M") : (ctxVal >= 1024 ? (Math.round(ctxVal / 1024) + "K") : (ctxVal > 0 ? String(ctxVal) : "—"));
+      document.getElementById("wg-ctx-badge").textContent = "Ctx: " + ctxLabel + " · KV: " + kvVal;
 
       const reasonsUl = document.getElementById("wg-auto-reasons");
       while (reasonsUl.firstChild) reasonsUl.removeChild(reasonsUl.firstChild);
@@ -1286,11 +1343,17 @@ tbody tr:hover{background:#f8fbfa}
       model_path: modelPath,
       mode: currentControlMode
     };
+    const quickCtx = parseInt(document.getElementById("wg-ctx-select").value, 10);
+    if (!isNaN(quickCtx) && quickCtx > 0) payload.max_seq_len = quickCtx;
+    const quickKv = document.getElementById("wg-kv-quick-select").value;
+    if (quickKv && quickKv !== "auto") payload.kv_type = quickKv;
     if (currentControlMode === "expert") {
       payload.use_vulkan = document.getElementById("wg-exp-use-vulkan").checked;
       payload.cpu_pin = document.getElementById("wg-exp-cpu-pin").checked;
       payload.spec_ngram = document.getElementById("wg-exp-spec-ngram").checked;
       payload.kv_type = document.getElementById("wg-exp-kv-type").value;
+      const expCtx = parseInt(document.getElementById("wg-exp-max-seq-len").value, 10);
+      if (!isNaN(expCtx) && expCtx > 0) payload.max_seq_len = expCtx;
       payload.vulkan_devices = document.getElementById("wg-exp-vulkan-devices").value.trim();
       const ct = parseInt(document.getElementById("wg-exp-cpu-threads").value, 10);
       if (!isNaN(ct)) payload.cpu_threads = ct;
@@ -1336,6 +1399,17 @@ tbody tr:hover{background:#f8fbfa}
     fetchControlConfig();
   });
   document.getElementById("wg-model-select").addEventListener("change", updateModelBadge);
+  document.getElementById("wg-ctx-select").addEventListener("change", () => {
+    const v = document.getElementById("wg-ctx-select").value;
+    if (v && v !== "0") document.getElementById("wg-exp-max-seq-len").value = v;
+  });
+  document.getElementById("wg-kv-quick-select").addEventListener("change", () => {
+    const v = document.getElementById("wg-kv-quick-select").value;
+    if (v && v !== "auto") document.getElementById("wg-exp-kv-type").value = v;
+  });
+  document.getElementById("wg-exp-kv-type").addEventListener("change", () => {
+    document.getElementById("wg-kv-quick-select").value = document.getElementById("wg-exp-kv-type").value;
+  });
   document.getElementById("wg-mode-auto").addEventListener("click", () => setMode("auto"));
   document.getElementById("wg-mode-expert").addEventListener("click", () => setMode("expert"));
   document.getElementById("wg-model-load-btn").addEventListener("click", launchModelSwitch);

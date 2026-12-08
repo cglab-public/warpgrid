@@ -838,15 +838,21 @@ int main(int argc, char** argv) {
     std::string prefill_mode = "exact";
     std::string bench_prompt = "What is 17 * 19? Reply with just the number.";
     std::string models_dir;
-    std::string control_mode = "expert";
+    std::string control_mode = "auto";
     bool served_name_explicit = false;
+    bool max_seq_explicit = false;
+    bool cpu_threads_explicit = false;
+    bool cpu_pin_explicit = false;
+    bool use_vulkan_explicit = false;
+    bool kv_explicit = false;
+    bool spec_ngram_explicit = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--served-model-name" && i + 1 < argc) { served_name = argv[++i]; served_name_explicit = true; }
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
-        else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) max_seq = std::stoi(argv[++i]);
+        else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) { max_seq = std::stoi(argv[++i]); max_seq_explicit = true; }
         else if (a == "--max-chunk" && i + 1 < argc) { max_chunk = std::stoi(argv[++i]); max_chunk_explicit = true; }
         else if (a == "--max-slots" && i + 1 < argc) { max_slots = std::stoi(argv[++i]); max_slots_explicit = true; }
         else if (a == "--bench") bench_mode = true;
@@ -855,7 +861,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::stoi(argv[++i]);
         else if (a == "--draft-k" && i + 1 < argc) draft_k = std::stoi(argv[++i]);
         else if (a == "--draft-model" && i + 1 < argc) draft_model_path = argv[++i];
-        else if (a == "--spec-ngram") spec_ngram = true;
+        else if (a == "--spec-ngram") { spec_ngram = true; spec_ngram_explicit = true; }
         else if (a == "--draft-vocab-file" && i + 1 < argc) draft_vocab_file = argv[++i];
         else if (a == "--dflash2" && i + 1 < argc) dflash2_dir = argv[++i];
         else if (a == "--dump-imatrix" && i + 1 < argc) dump_imatrix_path = argv[++i];
@@ -903,21 +909,21 @@ int main(int argc, char** argv) {
         else if (a == "--moe-nvfp4") moe_nvfp4 = true;
         else if (a == "--local-kv-fp8") local_kv_fp8 = true;
         else if (a == "--no-local-kv-fp8") local_kv_fp8 = false;
-        else if (a == "--kv-int4") kv_int4 = true;
-        else if (a == "--kv-q8") kv_q8 = true;
+        else if (a == "--kv-int4") { kv_int4 = true; kv_explicit = true; }
+        else if (a == "--kv-q8") { kv_q8 = true; kv_explicit = true; }
         else if (a == "--low-mem") low_mem = true;
         else if (a == "--no-vision") disable_vision = true;
         else if (a == "--hybrid") hybrid_moe = true;
         else if (a == "--no-hybrid") no_hybrid_moe = true;
         else if (a == "--vram-budget" && i + 1 < argc) vram_budget_gb = std::stod(argv[++i]);
-        else if (a == "--vulkan") use_vulkan = true;
-        else if (a == "--vulkan-device" && i + 1 < argc) { vulkan_device = argv[++i]; use_vulkan = true; }
-        else if (a == "--vulkan-devices" && i + 1 < argc) { vulkan_devices = argv[++i]; use_vulkan = true; }
+        else if (a == "--vulkan") { use_vulkan = true; use_vulkan_explicit = true; }
+        else if (a == "--vulkan-device" && i + 1 < argc) { vulkan_device = argv[++i]; use_vulkan = true; use_vulkan_explicit = true; }
+        else if (a == "--vulkan-devices" && i + 1 < argc) { vulkan_devices = argv[++i]; use_vulkan = true; use_vulkan_explicit = true; }
         else if (a == "--tp-force") tp_force = true;
         else if (a == "--ram-budget" && i + 1 < argc) ram_budget_gb = std::stod(argv[++i]);
-        else if (a == "--cpu-threads" && i + 1 < argc) cpu_threads = std::stoi(argv[++i]);
-        else if (a == "--cpu-pin") cpu_pin = true;
-        else if (a == "--no-cpu-pin") cpu_pin = false;
+        else if (a == "--cpu-threads" && i + 1 < argc) { cpu_threads = std::stoi(argv[++i]); cpu_threads_explicit = true; }
+        else if (a == "--cpu-pin") { cpu_pin = true; cpu_pin_explicit = true; }
+        else if (a == "--no-cpu-pin") { cpu_pin = false; cpu_pin_explicit = true; }
         else if (a == "--cpu-isa" && i + 1 < argc) cpu_isa = argv[++i];
         else if (a == "--cpu-moe-max-m" && i + 1 < argc) cpu_moe_max_m = std::stoi(argv[++i]);
         else if (a == "--ssd-cache" && i + 1 < argc) ssd_cache_dir = argv[++i];
@@ -983,6 +989,74 @@ int main(int argc, char** argv) {
     }
 #endif
 
+    // Default startup auto-tuning: probe host hardware and apply recommended settings
+    // for any flag not explicitly overridden on the CLI. Pass --control-mode expert to disable.
+    std::vector<std::string> auto_reasons;
+    if (control_mode == "auto" && !model_dir.empty()) {
+        ink::HardwareSnapshot startup_hw = ink::probe_hardware_snapshot();
+        uint64_t startup_model_bytes = 0;
+        std::string startup_fam = "Unknown";
+        {
+            std::error_code ec;
+            std::filesystem::path mp(model_dir);
+            if (std::filesystem::is_regular_file(mp, ec)) {
+                startup_model_bytes = static_cast<uint64_t>(std::filesystem::file_size(mp, ec));
+                startup_fam = ink::guess_model_family(model_dir, "gguf");
+            } else if (std::filesystem::is_directory(mp, ec)) {
+                for (const auto& f : std::filesystem::directory_iterator(mp, ec)) {
+                    if (f.is_regular_file(ec)) {
+                        std::string ext = f.path().extension().string();
+                        if (ext == ".safetensors" || ext == ".bin" || ext == ".gguf") {
+                            startup_model_bytes += static_cast<uint64_t>(f.file_size(ec));
+                        }
+                    }
+                }
+                startup_fam = ink::guess_model_family(model_dir, "safetensors");
+            }
+        }
+        ink::HardwareAutoConfig rec = ink::compute_recommended_config(startup_hw, startup_model_bytes, startup_fam);
+        if (!cpu_threads_explicit) cpu_threads = rec.cpu_threads;
+        if (!cpu_pin_explicit) cpu_pin = rec.cpu_pin;
+#if defined(WARPGRID_VULKAN)
+        if (!use_vulkan_explicit) use_vulkan = rec.use_vulkan;
+#else
+        (void)use_vulkan_explicit;
+#endif
+        if (!kv_explicit) {
+            kv_int4 = (rec.kv_type == "q4");
+            kv_q8 = (rec.kv_type == "q8");
+        }
+        if (!max_seq_explicit && rec.max_seq_len > 0) max_seq = rec.max_seq_len;
+        if (!spec_ngram_explicit) spec_ngram = rec.spec_ngram;
+        if (!default_temp_explicit) default_temp = rec.default_temp;
+        if (!default_top_p_explicit) default_top_p = rec.default_top_p;
+        if (!default_top_k_explicit) default_top_k = rec.default_top_k;
+        auto_reasons = std::move(rec.reasons);
+
+        const double ram_avail_gib = static_cast<double>(startup_hw.ram_avail_bytes) / (1024.0 * 1024.0 * 1024.0);
+        const double ram_tot_gib = static_cast<double>(startup_hw.ram_total_bytes) / (1024.0 * 1024.0 * 1024.0);
+        const double vram_tot_gib = static_cast<double>(startup_hw.vram_total_bytes) / (1024.0 * 1024.0 * 1024.0);
+        const char* kv_str = kv_int4 ? "q4" : (kv_q8 ? "q8" : "f16");
+        if (startup_hw.has_gpu) {
+            fprintf(stderr,
+                    "[warpgrid-auto] Mode=auto | HW: %s (%.2f GiB VRAM), %dC/%dT CPU, %.1f/%.1f GiB RAM | "
+                    "Applied: ctx=%d, cpu_threads=%d, pin=%s, kv=%s, spec_ngram=%s, vulkan=%s\n",
+                    startup_hw.device_name.empty() ? "GPU" : startup_hw.device_name.c_str(),
+                    vram_tot_gib, startup_hw.physical_cores, startup_hw.logical_cores,
+                    ram_avail_gib, ram_tot_gib,
+                    max_seq, cpu_threads, cpu_pin ? "ON" : "OFF", kv_str,
+                    spec_ngram ? "ON" : "OFF", use_vulkan ? "ON" : "OFF");
+        } else {
+            fprintf(stderr,
+                    "[warpgrid-auto] Mode=auto | HW: Pure CPU %dC/%dT, %.1f/%.1f GiB RAM | "
+                    "Applied: ctx=%d, cpu_threads=%d, pin=%s, kv=%s, spec_ngram=%s\n",
+                    startup_hw.physical_cores, startup_hw.logical_cores,
+                    ram_avail_gib, ram_tot_gib,
+                    max_seq, cpu_threads, cpu_pin ? "ON" : "OFF", kv_str,
+                    spec_ngram ? "ON" : "OFF");
+        }
+    }
+
     if (api_key.empty()) {
         if (const char* env_key = std::getenv("WARPGRID_API_KEY"); env_key && env_key[0] != '\0') {
             api_key = env_key;
@@ -1034,6 +1108,7 @@ int main(int argc, char** argv) {
     current_ctrl_cfg.vulkan_device = vulkan_device;
     current_ctrl_cfg.vulkan_devices = vulkan_devices;
     current_ctrl_cfg.kv_type = kv_int4 ? "q4" : (kv_q8 ? "q8" : "f16");
+    current_ctrl_cfg.max_seq_len = max_seq;
     current_ctrl_cfg.spec_ngram = spec_ngram;
     current_ctrl_cfg.ssd_cache_dir = ssd_cache_dir;
     current_ctrl_cfg.vram_budget_gb = vram_budget_gb;
@@ -1041,6 +1116,7 @@ int main(int argc, char** argv) {
     current_ctrl_cfg.default_temp = default_temp;
     current_ctrl_cfg.default_top_p = default_top_p;
     current_ctrl_cfg.default_top_k = default_top_k;
+    current_ctrl_cfg.reasons = std::move(auto_reasons);
 
     ink::ControlLaunchPreserveOpts preserve_ctrl_opts;
     preserve_ctrl_opts.dashboard_cors_origin = dashboard_cors_origin;
