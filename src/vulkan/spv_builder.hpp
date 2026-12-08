@@ -2965,19 +2965,142 @@ inline std::vector<uint32_t> k_gemv_q4_k_gguf_dp4a(uint32_t* nb = nullptr, uint3
     return k_gemv_tiled_dp4a("gemv_q4_k_gguf_dp4a", 256, 8, load_xq, row_dot, nb, pb);
 }
 
+// Fused RMSNorm + on-GPU Q8_1 quantization (V7):
+// Computes y[r, i] = (x[r, i] / sqrt(mean(x[r]^2) + eps)) * w[i] AND simultaneously quantizes each
+// 32-element block of y directly from registers into Q8_1 xq (10 u32 words: f32 d | f32 s | 8 x 4xi8).
+// Eliminates the separate quantize_q8_1 dispatch, pipeline barrier, and DRAM round-trip of y.
+// Requirement: n % 32 == 0.
+inline std::vector<uint32_t> k_rmsnorm_q8_1(uint32_t* nb_out = nullptr, uint32_t* pb = nullptr) {
+    Module m("rmsnorm_q8_1");
+    const Buffer x = m.buffer(0, Ty::V4F, "x", true);
+    const Buffer w = m.buffer(1, Ty::V4F, "w", true);
+    const Buffer y = m.buffer(2, Ty::V4F, "y");
+    const Buffer xq = m.buffer(3, Ty::U32, "xq");
+    const auto pc = m.push_constants({{"n", Ty::U32}, {"eps", Ty::F32}});
+    const Shared sh = m.shared(Ty::F32, kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val row = m.builtin(builtin::WorkgroupId)[0];
+    const Val n = pc[0];
+    const Val n4 = n >> 2u;
+    const Val nb = n >> 5u;
+    const Val base4 = row * n4;
+    const Val base_blk = row * nb;
+
+    const Var acc = m.var(Ty::F32, 0.0);
+    m.for_range(lid, n4, kLocalSize, [&](Val i) {
+        const Val v = m.load(x[base4 + i]);
+        const Val d2 = m.dot(v, v);
+        acc.set(acc.get() + d2);
+    });
+    const Val total = m.reduce(sh, lid, acc.get(), true);
+    const Val inv = m.ext(glsl::InverseSqrt, Ty::F32, {(total / m.to_f32(n)) + pc[1]});
+    const Val inv_v = m.vec(Ty::V4F, {inv, inv, inv, inv});
+    const Val one_v = f4c(m, 1.0);
+    const Val max_v = f4c(m, 255.0);
+    const Val bias_v = f4c(m, 128.5);
+
+    m.for_range(lid, nb, kLocalSize, [&](Val b) {
+        const Val v4_off = b << 3u;  // 8 vec4s = 32 floats
+        Val v[8];
+        Val amax = m.cf(0.0);
+        for (uint32_t j = 0; j < 8; ++j) {
+            const Val xv = m.load(x[base4 + v4_off + j]);
+            const Val wv = m.load(w[v4_off + j]);
+            v[j] = (xv * inv_v) * wv;
+            m.store(y[base4 + v4_off + j], v[j]);
+            const Val av = m.ext(glsl::FAbs, Ty::V4F, {v[j]});
+            const Val m0 = m.ext(glsl::FMax, Ty::F32, {av[0], av[1]});
+            const Val m1 = m.ext(glsl::FMax, Ty::F32, {av[2], av[3]});
+            amax = m.ext(glsl::FMax, Ty::F32, {amax, m.ext(glsl::FMax, Ty::F32, {m0, m1})});
+        }
+        const Val nz = amax > 0.0;
+        const Val d = amax * (1.0 / 127.0);
+        const Val inv_d = m.select(nz, 127.0 / m.ext(glsl::FMax, Ty::F32, {amax, m.cf(1e-30)}), 0.0);
+        const Val ob = (base_blk + b) * kQ8_1BlockWords;
+        m.store(xq[ob], m.bitcast_u32(d));
+        Val sum_biased = m.cu(0);
+        for (uint32_t j = 0; j < 8; ++j) {
+            const Val scaled = m.ext(glsl::Floor, Ty::V4F, {(v[j] * inv_d) + bias_v});
+            const Val cl = m.ext(glsl::FMin, Ty::V4F, {m.ext(glsl::FMax, Ty::V4F, {scaled, one_v}), max_v});
+            const Val qv = m.to_u32(cl);
+            const Val b0 = qv[0], b1 = qv[1], b2 = qv[2], b3 = qv[3];
+            sum_biased = sum_biased + ((b0 + b1) + (b2 + b3));
+            const Val pk = ((b0 ^ 128.0) | ((b1 ^ 128.0) << 8u)) | (((b2 ^ 128.0) << 16u) | ((b3 ^ 128.0) << 24u));
+            m.store(xq[ob + (2u + j)], pk);
+        }
+        const Val sum_signed = m.to_f32(sum_biased) - 4096.0;
+        m.store(xq[ob + 1u], m.bitcast_u32(d * sum_signed));
+    });
+    if (nb_out) *nb_out = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+// Fused SiLU*Up + on-GPU Q8_1 quantization (V7):
+// Computes act = (gate / (1 + exp(-gate))) * up AND quantizes each 32-elem block into Q8_1 xq in 1 pass.
+inline std::vector<uint32_t> k_silu_mul_q8_1(uint32_t* nb_out = nullptr, uint32_t* pb = nullptr) {
+    Module m("silu_mul_q8_1");
+    const Buffer gate = m.buffer(0, Ty::V4F, "gate", true);
+    const Buffer up = m.buffer(1, Ty::V4F, "up", true);
+    const Buffer out = m.buffer(2, Ty::V4F, "out");
+    const Buffer xq = m.buffer(3, Ty::U32, "xq");
+    const auto pc = m.push_constants({{"total_blocks", Ty::U32}});
+    const Val b = linear_invocation(m);
+    m.if_(b < pc[0], [&] {
+        const Val xb = b << 3u;
+        const Val one_v = f4c(m, 1.0);
+        const Val max_v = f4c(m, 255.0);
+        const Val bias_v = f4c(m, 128.5);
+        Val v[8];
+        Val amax = m.cf(0.0);
+        for (uint32_t j = 0; j < 8; ++j) {
+            const Val g = m.load(gate[xb + j]);
+            const Val u = m.load(up[xb + j]);
+            const Val eg = m.ext(glsl::Exp, Ty::V4F, {-g});
+            v[j] = (g / (one_v + eg)) * u;
+            m.store(out[xb + j], v[j]);
+            const Val av = m.ext(glsl::FAbs, Ty::V4F, {v[j]});
+            const Val m0 = m.ext(glsl::FMax, Ty::F32, {av[0], av[1]});
+            const Val m1 = m.ext(glsl::FMax, Ty::F32, {av[2], av[3]});
+            amax = m.ext(glsl::FMax, Ty::F32, {amax, m.ext(glsl::FMax, Ty::F32, {m0, m1})});
+        }
+        const Val nz = amax > 0.0;
+        const Val d = amax * (1.0 / 127.0);
+        const Val inv_d = m.select(nz, 127.0 / m.ext(glsl::FMax, Ty::F32, {amax, m.cf(1e-30)}), 0.0);
+        const Val ob = b * kQ8_1BlockWords;
+        m.store(xq[ob], m.bitcast_u32(d));
+        Val sum_biased = m.cu(0);
+        for (uint32_t j = 0; j < 8; ++j) {
+            const Val scaled = m.ext(glsl::Floor, Ty::V4F, {(v[j] * inv_d) + bias_v});
+            const Val cl = m.ext(glsl::FMin, Ty::V4F, {m.ext(glsl::FMax, Ty::V4F, {scaled, one_v}), max_v});
+            const Val qv = m.to_u32(cl);
+            const Val b0 = qv[0], b1 = qv[1], b2 = qv[2], b3 = qv[3];
+            sum_biased = sum_biased + ((b0 + b1) + (b2 + b3));
+            const Val pk = ((b0 ^ 128.0) | ((b1 ^ 128.0) << 8u)) | (((b2 ^ 128.0) << 16u) | ((b3 ^ 128.0) << 24u));
+            m.store(xq[ob + (2u + j)], pk);
+        }
+        const Val sum_signed = m.to_f32(sum_biased) - 4096.0;
+        m.store(xq[ob + 1u], m.bitcast_u32(d * sum_signed));
+    });
+    if (nb_out) *nb_out = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
 enum class Dp4aKernel : uint32_t {
     quantize_q8_1 = 0,
     gemv_q4_0_gguf_dp4a = 1,
     gemv_q4_1_gguf_dp4a = 2,
     gemv_q8_0_gguf_dp4a = 3,
     gemv_q4_k_gguf_dp4a = 4,
-    count = 5,
+    rmsnorm_q8_1 = 5,
+    silu_mul_q8_1 = 6,
+    count = 7,
 };
 
 inline std::vector<Shader> build_dp4a_all() {
     std::vector<Shader> out(static_cast<size_t>(Dp4aKernel::count));
     static constexpr const char* names[] = {"quantize_q8_1", "gemv_q4_0_gguf_dp4a", "gemv_q4_1_gguf_dp4a",
-                                            "gemv_q8_0_gguf_dp4a", "gemv_q4_k_gguf_dp4a"};
+                                            "gemv_q8_0_gguf_dp4a", "gemv_q4_k_gguf_dp4a",
+                                            "rmsnorm_q8_1", "silu_mul_q8_1"};
     for (uint32_t i = 0; i < static_cast<uint32_t>(Dp4aKernel::count); ++i) {
         Shader& s = out[i];
         s.name = names[i];
@@ -2989,6 +3112,8 @@ inline std::vector<Shader> build_dp4a_all() {
             case Dp4aKernel::gemv_q4_1_gguf_dp4a: s.code = k_gemv_q4_gguf_dp4a(Q4Fmt::GgufQ4_1, nb, pb); break;
             case Dp4aKernel::gemv_q8_0_gguf_dp4a: s.code = k_gemv_q8_0_gguf_dp4a(nb, pb); break;
             case Dp4aKernel::gemv_q4_k_gguf_dp4a: s.code = k_gemv_q4_k_gguf_dp4a(nb, pb); break;
+            case Dp4aKernel::rmsnorm_q8_1: s.code = k_rmsnorm_q8_1(nb, pb); break;
+            case Dp4aKernel::silu_mul_q8_1: s.code = k_silu_mul_q8_1(nb, pb); break;
             case Dp4aKernel::count: break;
         }
     }

@@ -463,15 +463,21 @@ public:
 
             for (int l = 0; l < resident_layers_; ++l) {
                 const auto& ld = res_layers_[static_cast<size_t>(l)];
-                k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.attn_norm)], vxn, tc, D, res_cfg_.rms_eps);
-                res_batch_->barrier();
-
                 const bool qkv_dp4a = can_dp4a_mat(ld.wq, tc) || can_dp4a_mat(ld.wk, tc) || can_dp4a_mat(ld.wv, tc);
                 wv::BufView vxq_d;
-                if (qkv_dp4a) {
+                if (qkv_dp4a && (D % wv::spirv::kQ8_1BlockElems) == 0) {
                     vxq_d = wv::BufView(rxq_, 0, wv::VkKernels::q8_1_bytes(tc, D));
-                    k_->quantize_q8_1(*res_batch_, vxn, vxq_d, tc, D);
+                    k_->rmsnorm_q8_1(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.attn_norm)], vxn, vxq_d, tc, D,
+                                     res_cfg_.rms_eps);
                     res_batch_->barrier();
+                } else {
+                    k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.attn_norm)], vxn, tc, D, res_cfg_.rms_eps);
+                    res_batch_->barrier();
+                    if (qkv_dp4a) {
+                        vxq_d = wv::BufView(rxq_, 0, wv::VkKernels::q8_1_bytes(tc, D));
+                        k_->quantize_q8_1(*res_batch_, vxn, vxq_d, tc, D);
+                        res_batch_->barrier();
+                    }
                 }
                 dispatch_gemv(ld.wq, vxn, vq, false, tc, qkv_dp4a ? &vxq_d : nullptr);
                 dispatch_gemv(ld.wk, vxn, vk, false, tc, qkv_dp4a ? &vxq_d : nullptr);
@@ -519,51 +525,78 @@ public:
                 }
                 res_batch_->barrier();
 
-                k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.ffn_norm)], vxn, tc, D, res_cfg_.rms_eps);
-                res_batch_->barrier();
-
                 const bool gu_dp4a = can_dp4a_mat(ld.wg, tc) || can_dp4a_mat(ld.wu, tc);
-                if (gu_dp4a) {
+                if (gu_dp4a && (D % wv::spirv::kQ8_1BlockElems) == 0) {
                     const wv::BufView vxq_g(rxq_, 0, wv::VkKernels::q8_1_bytes(tc, D));
-                    k_->quantize_q8_1(*res_batch_, vxn, vxq_g, tc, D);
+                    k_->rmsnorm_q8_1(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.ffn_norm)], vxn, vxq_g, tc, D,
+                                     res_cfg_.rms_eps);
                     res_batch_->barrier();
                     dispatch_gemv(ld.wg, vxn, vg, false, tc, &vxq_g);
                     dispatch_gemv(ld.wu, vxn, vu, false, tc, &vxq_g);
                 } else {
-                    dispatch_gemv(ld.wg, vxn, vg, false, tc);
-                    dispatch_gemv(ld.wu, vxn, vu, false, tc);
+                    k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.ffn_norm)], vxn, tc, D, res_cfg_.rms_eps);
+                    res_batch_->barrier();
+                    if (gu_dp4a) {
+                        const wv::BufView vxq_g(rxq_, 0, wv::VkKernels::q8_1_bytes(tc, D));
+                        k_->quantize_q8_1(*res_batch_, vxn, vxq_g, tc, D);
+                        res_batch_->barrier();
+                        dispatch_gemv(ld.wg, vxn, vg, false, tc, &vxq_g);
+                        dispatch_gemv(ld.wu, vxn, vu, false, tc, &vxq_g);
+                    } else {
+                        dispatch_gemv(ld.wg, vxn, vg, false, tc);
+                        dispatch_gemv(ld.wu, vxn, vu, false, tc);
+                    }
                 }
                 res_batch_->barrier();
 
-                k_->silu_mul(*res_batch_, vg, vu, vact, tc * I);
-                res_batch_->barrier();
-
-                if (can_dp4a_mat(ld.wd, tc)) {
+                if (can_dp4a_mat(ld.wd, tc) && (I % wv::spirv::kQ8_1BlockElems) == 0) {
                     const wv::BufView vxq_i(rxq_, 0, wv::VkKernels::q8_1_bytes(tc, I));
-                    k_->quantize_q8_1(*res_batch_, vact, vxq_i, tc, I);
+                    k_->silu_mul_q8_1(*res_batch_, vg, vu, vact, vxq_i, tc, I);
                     res_batch_->barrier();
                     dispatch_gemv(ld.wd, vact, vx, true, tc, &vxq_i);
                 } else {
-                    dispatch_gemv(ld.wd, vact, vx, true, tc);
+                    k_->silu_mul(*res_batch_, vg, vu, vact, tc * I);
+                    res_batch_->barrier();
+                    if (can_dp4a_mat(ld.wd, tc)) {
+                        const wv::BufView vxq_i(rxq_, 0, wv::VkKernels::q8_1_bytes(tc, I));
+                        k_->quantize_q8_1(*res_batch_, vact, vxq_i, tc, I);
+                        res_batch_->barrier();
+                        dispatch_gemv(ld.wd, vact, vx, true, tc, &vxq_i);
+                    } else {
+                        dispatch_gemv(ld.wd, vact, vx, true, tc);
+                    }
                 }
                 res_batch_->barrier();
             }
 
             if (do_head) {
                 const uint64_t last_off = uint64_t(tc - 1) * D * 4ull;
-                k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(out_norm_id_)], vxn, tc, D, res_cfg_.rms_eps);
-                res_batch_->barrier();
                 const uint64_t align = std::max<uint64_t>(1, di.min_storage_offset_align);
-                if (last_off % align == 0) {
-                    const wv::BufView vxn_last(rxn_, last_off, uint64_t(D) * 4ull);
-                    const wv::BufView vlog(rlog_, 0, uint64_t(V) * 4ull);
-                    dispatch_gemv(out_mat_id_, vxn_last, vlog, false, 1);
-                } else {
-                    res_batch_->copy(rxn_, rx_, uint64_t(D) * 4ull, last_off, 0);
+                const bool head_dp4a = can_dp4a_mat(out_mat_id_, 1) && (D % wv::spirv::kQ8_1BlockElems) == 0;
+                const uint64_t q8_last_off = uint64_t(tc - 1) * wv::VkKernels::q8_1_bytes(1, D);
+                if (head_dp4a && (last_off % align == 0) && (q8_last_off % align == 0)) {
+                    const wv::BufView vxq_all(rxq_, 0, wv::VkKernels::q8_1_bytes(tc, D));
+                    k_->rmsnorm_q8_1(*res_batch_, vx, *vecs_[static_cast<size_t>(out_norm_id_)], vxn, vxq_all, tc, D,
+                                     res_cfg_.rms_eps);
                     res_batch_->barrier();
-                    const wv::BufView vxn0(rx_, 0, uint64_t(D) * 4ull);
+                    const wv::BufView vxn_last(rxn_, last_off, uint64_t(D) * 4ull);
+                    const wv::BufView vxq_last(rxq_, q8_last_off, wv::VkKernels::q8_1_bytes(1, D));
                     const wv::BufView vlog(rlog_, 0, uint64_t(V) * 4ull);
-                    dispatch_gemv(out_mat_id_, vxn0, vlog, false, 1);
+                    dispatch_gemv(out_mat_id_, vxn_last, vlog, false, 1, &vxq_last);
+                } else {
+                    k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(out_norm_id_)], vxn, tc, D, res_cfg_.rms_eps);
+                    res_batch_->barrier();
+                    if (last_off % align == 0) {
+                        const wv::BufView vxn_last(rxn_, last_off, uint64_t(D) * 4ull);
+                        const wv::BufView vlog(rlog_, 0, uint64_t(V) * 4ull);
+                        dispatch_gemv(out_mat_id_, vxn_last, vlog, false, 1);
+                    } else {
+                        res_batch_->copy(rxn_, rx_, uint64_t(D) * 4ull, last_off, 0);
+                        res_batch_->barrier();
+                        const wv::BufView vxn0(rx_, 0, uint64_t(D) * 4ull);
+                        const wv::BufView vlog(rlog_, 0, uint64_t(V) * 4ull);
+                        dispatch_gemv(out_mat_id_, vxn0, vlog, false, 1);
+                    }
                 }
                 if (!rlog_.host_mapped()) {
                     res_batch_->barrier();

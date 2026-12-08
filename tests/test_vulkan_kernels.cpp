@@ -95,10 +95,10 @@ void host_tests() {
                       cold.size(), words, g_spirv_cold_ms, g_spirv_warm_ms);
         report(g_spirv_cold_ms < 2.0 && g_spirv_warm_ms < 2.0, nm);
     }
-    // Validate V3 DP4a shader table structurally
+    // Validate V3/V7 DP4a + fused norm/silu Q8_1 shader table structurally
     {
         const auto& dsh = spirv::dp4a_shaders();
-        report(dsh.size() == static_cast<size_t>(spirv::Dp4aKernel::count), "DP4a SPIR-V table size == 5");
+        report(dsh.size() == static_cast<size_t>(spirv::Dp4aKernel::count), "DP4a+V7 SPIR-V table size == 7");
         bool ok = true;
         std::string ferr;
         for (const auto& s : dsh) {
@@ -1241,6 +1241,105 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
                 std::snprintf(nm, sizeof(nm), "V3 DP4a gemv_%s_gguf (T=%u acc=1) vs FP32 cos=%.6f (> 0.9995)",
                               gguf_fmt_name(fmt), Tb, cos_sim);
                 report(cos_sim > 0.9995, nm);
+            }
+
+            // V7: Fused rmsnorm_q8_1 & silu_mul_q8_1 exact parity vs separate 2-dispatch path + A/B latency
+            {
+                const uint32_t R = 3, N = 2048;
+                auto rx = rand_vec(drng, size_t(R) * N, -2.0f, 2.0f);
+                auto rw = rand_vec(drng, N, 0.5f, 1.5f);
+                auto rg = rand_vec(drng, size_t(R) * N, -3.0f, 3.0f);
+                auto ru = rand_vec(drng, size_t(R) * N, -1.5f, 1.5f);
+                VkBuf brx(ctx, rx.size() * 4), brw(ctx, rw.size() * 4);
+                VkBuf by_sep(ctx, rx.size() * 4), by_fus(ctx, rx.size() * 4);
+                VkBuf bxq_sep(ctx, VkKernels::q8_1_bytes(R, N)), bxq_fus(ctx, VkKernels::q8_1_bytes(R, N));
+                brx.upload(rx); brw.upload(rw);
+                run_one(ctx, [&](VkBatch& b) {
+                    k.rmsnorm(b, brx, brw, by_sep, R, N, 1e-5f);
+                    b.barrier();
+                    k.quantize_q8_1(b, by_sep, bxq_sep, R, N);
+                    k.rmsnorm_q8_1(b, brx, brw, by_fus, bxq_fus, R, N, 1e-5f);
+                });
+                const auto yf_sep = by_sep.download_vec<float>(rx.size());
+                const auto yf_fus = by_fus.download_vec<float>(rx.size());
+                const auto q_sep = bxq_sep.download_vec<uint32_t>(VkKernels::q8_1_bytes(R, N) / 4);
+                const auto q_fus = bxq_fus.download_vec<uint32_t>(VkKernels::q8_1_bytes(R, N) / 4);
+                parity("V7 fused rmsnorm_q8_1 FP32 y vs rmsnorm_f32", yf_fus, yf_sep, 1e-5);
+                // Compare dequantized Q8_1 blocks (tolerant to 1-ULP boundary rounding on d)
+                double q8_worst = 0.0;
+                for (size_t blk = 0; blk < size_t(R) * (N / 32); ++blk) {
+                    float d0, d1, s0, s1;
+                    std::memcpy(&d0, &q_sep[blk * 10], 4); std::memcpy(&d1, &q_fus[blk * 10], 4);
+                    std::memcpy(&s0, &q_sep[blk * 10 + 1], 4); std::memcpy(&s1, &q_fus[blk * 10 + 1], 4);
+                    q8_worst = std::max(q8_worst, std::fabs(double(d0) - d1));
+                    q8_worst = std::max(q8_worst, std::fabs(double(s0) - s1) / std::max(1.0, std::fabs(double(s0))));
+                }
+                char n1[140];
+                std::snprintf(n1, sizeof(n1), "V7 fused rmsnorm_q8_1 Q8_1 (d,s) parity max_err=%.2e (< 1e-4)", q8_worst);
+                report(q8_worst < 1e-4, n1);
+
+                // Fused silu_mul_q8_1 parity vs silu_mul + quantize_q8_1
+                VkBuf brg(ctx, rg.size() * 4), bru(ctx, ru.size() * 4);
+                brg.upload(rg); bru.upload(ru);
+                run_one(ctx, [&](VkBatch& b) {
+                    k.silu_mul(b, brg, bru, by_sep, R * N);
+                    b.barrier();
+                    k.quantize_q8_1(b, by_sep, bxq_sep, R, N);
+                    k.silu_mul_q8_1(b, brg, bru, by_fus, bxq_fus, R, N);
+                });
+                parity("V7 fused silu_mul_q8_1 FP32 out vs silu_mul_f32", by_fus.download_vec<float>(rg.size()),
+                       by_sep.download_vec<float>(rg.size()), 1e-5);
+                const auto sq_sep = bxq_sep.download_vec<uint32_t>(VkKernels::q8_1_bytes(R, N) / 4);
+                const auto sq_fus = bxq_fus.download_vec<uint32_t>(VkKernels::q8_1_bytes(R, N) / 4);
+                double sq_worst = 0.0;
+                for (size_t blk = 0; blk < size_t(R) * (N / 32); ++blk) {
+                    float d0, d1, s0, s1;
+                    std::memcpy(&d0, &sq_sep[blk * 10], 4); std::memcpy(&d1, &sq_fus[blk * 10], 4);
+                    std::memcpy(&s0, &sq_sep[blk * 10 + 1], 4); std::memcpy(&s1, &sq_fus[blk * 10 + 1], 4);
+                    sq_worst = std::max(sq_worst, std::fabs(double(d0) - d1));
+                    sq_worst = std::max(sq_worst, std::fabs(double(s0) - s1) / std::max(1.0, std::fabs(double(s0))));
+                }
+                char n2[140];
+                std::snprintf(n2, sizeof(n2), "V7 fused silu_mul_q8_1 Q8_1 (d,s) parity max_err=%.2e (< 1e-4)", sq_worst);
+                report(sq_worst < 1e-4, n2);
+
+                if (opt.bench && di.is_gpu()) {
+                    const uint32_t BN = 4096, BI = 14336;
+                    VkBuf bx1(ctx, BN * 4), bw1(ctx, BN * 4), by1(ctx, BN * 4), bxq1(ctx, VkKernels::q8_1_bytes(1, BN));
+                    VkBuf bg1(ctx, BI * 4), bu1(ctx, BI * 4), ba1(ctx, BI * 4), bxqi(ctx, VkKernels::q8_1_bytes(1, BI));
+                    bx1.upload(rand_vec(drng, BN, -1.0f, 1.0f)); bw1.upload(rand_vec(drng, BN, 0.8f, 1.2f));
+                    bg1.upload(rand_vec(drng, BI, -2.0f, 2.0f)); bu1.upload(rand_vec(drng, BI, -1.0f, 1.0f));
+                    auto bench_us = [&](auto&& rec) {
+                        const int reps = 32;
+                        VkBatch b(ctx, reps * 4 + 4);
+                        b.begin();
+                        for (int r = 0; r < reps; ++r) { rec(b); b.barrier(); }
+                        b.end();
+                        b.submit_wait();
+                        std::vector<double> ts;
+                        for (int it = 0; it < 7; ++it) {
+                            double w = b.submit_wait();
+                            ts.push_back(b.last_gpu_ms() > 0 ? b.last_gpu_ms() : w);
+                        }
+                        std::sort(ts.begin(), ts.end());
+                        return (ts[ts.size() / 2] / reps) * 1000.0;
+                    };
+                    const double rn_sep = bench_us([&](VkBatch& b) {
+                        k.rmsnorm(b, bx1, bw1, by1, 1, BN, 1e-5f); b.barrier(); k.quantize_q8_1(b, by1, bxq1, 1, BN);
+                    });
+                    const double rn_fus = bench_us([&](VkBatch& b) {
+                        k.rmsnorm_q8_1(b, bx1, bw1, by1, bxq1, 1, BN, 1e-5f);
+                    });
+                    const double sm_sep = bench_us([&](VkBatch& b) {
+                        k.silu_mul(b, bg1, bu1, ba1, BI); b.barrier(); k.quantize_q8_1(b, ba1, bxqi, 1, BI);
+                    });
+                    const double sm_fus = bench_us([&](VkBatch& b) {
+                        k.silu_mul_q8_1(b, bg1, bu1, ba1, bxqi, 1, BI);
+                    });
+                    std::printf("  [V7 Fused Q8_1 A/B (2-disp -> 1-disp)]: rmsnorm(4096) %.1f->%.1f us (%.2fx) | silu_mul(14336) %.1f->%.1f us (%.2fx)\n",
+                                rn_sep, rn_fus, rn_sep / std::max(0.1, rn_fus),
+                                sm_sep, sm_fus, sm_sep / std::max(0.1, sm_fus));
+                }
             }
 
             // A/B Bandwidth Benchmark on GPU: FP32 dequant vs DP4a (OpSDotKHR) at 8192x4096

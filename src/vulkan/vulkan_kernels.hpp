@@ -383,7 +383,7 @@ public:
         }
         if (ctx.has_dp4a()) {
             const auto& dsh = spirv::dp4a_shaders();
-            static_assert(static_cast<uint32_t>(spirv::Dp4aKernel::count) == 5);
+            static_assert(static_cast<uint32_t>(spirv::Dp4aKernel::count) == 7);
             for (uint32_t i = 0; i < static_cast<uint32_t>(spirv::Dp4aKernel::count); ++i) {
                 const auto& s = dsh[i];
                 dp4a_pipes_[i] = std::make_unique<VkComputePipeline>(ctx, s.name, s.code.data(), s.code.size(),
@@ -412,6 +412,31 @@ public:
         PcN pc{static_cast<uint32_t>(total_blocks)};
         auto g = grid_2d((total_blocks + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
         b.dispatch(*dp4a_pipes_[static_cast<uint32_t>(spirv::Dp4aKernel::quantize_q8_1)], {x, xq}, &pc, g.first, g.second);
+    }
+    void rmsnorm_q8_1(VkBatch& b, BufView x, BufView w, BufView y, BufView xq, uint32_t rows, uint32_t n, float eps) const {
+        if (!dp4a_ready_) throw std::runtime_error("rmsnorm_q8_1: DP4a pipelines unavailable");
+        if (rows == 0 || n == 0 || (n % spirv::kQ8_1BlockElems) != 0)
+            throw std::invalid_argument("rmsnorm_q8_1: n must be a positive multiple of 32");
+        const uint64_t fbytes = static_cast<uint64_t>(rows) * n * 4ull;
+        if (bound_bytes(x) < fbytes || bound_bytes(w) < static_cast<uint64_t>(n) * 4ull ||
+            bound_bytes(y) < fbytes || bound_bytes(xq) < q8_1_bytes(rows, n))
+            throw std::invalid_argument("rmsnorm_q8_1: binding too small");
+        PcRmsNorm pc{n, eps};
+        b.dispatch(*dp4a_pipes_[static_cast<uint32_t>(spirv::Dp4aKernel::rmsnorm_q8_1)], {x, w, y, xq}, &pc, rows);
+    }
+    void silu_mul_q8_1(VkBatch& b, BufView gate, BufView up, BufView out, BufView xq, uint32_t T, uint32_t I) const {
+        if (!dp4a_ready_) throw std::runtime_error("silu_mul_q8_1: DP4a pipelines unavailable");
+        if (T == 0 || I == 0 || (I % spirv::kQ8_1BlockElems) != 0)
+            throw std::invalid_argument("silu_mul_q8_1: I must be a positive multiple of 32");
+        const uint64_t fbytes = static_cast<uint64_t>(T) * I * 4ull;
+        if (bound_bytes(gate) < fbytes || bound_bytes(up) < fbytes || bound_bytes(out) < fbytes ||
+            bound_bytes(xq) < q8_1_bytes(T, I))
+            throw std::invalid_argument("silu_mul_q8_1: binding too small");
+        const uint32_t total_blocks = T * (I / spirv::kQ8_1BlockElems);
+        PcN pc{total_blocks};
+        auto g = grid_2d((total_blocks + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
+        b.dispatch(*dp4a_pipes_[static_cast<uint32_t>(spirv::Dp4aKernel::silu_mul_q8_1)], {gate, up, out, xq}, &pc,
+                   g.first, g.second);
     }
     void gemv_gguf_dp4a(VkBatch& b, GgufFmt fmt, BufView W, BufView xq, BufView y, uint32_t M, uint32_t K,
                         bool accumulate = false, uint32_t T = 1) const {
