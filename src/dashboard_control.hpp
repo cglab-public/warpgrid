@@ -829,8 +829,13 @@ inline HardwareAutoConfig compute_recommended_config(
     for (char& c : fam_lower) c = (char)std::tolower((unsigned char)c);
     bool is_outlier = (fam_lower.find("qwen") != std::string::npos);
 
-    uint64_t target_mem = (hw.has_gpu && !hw.is_uma_igpu && hw.vram_avail_bytes > 0)
-        ? hw.vram_avail_bytes
+    // Prefer total VRAM * 0.85 when known: while WarpGrid is already serving a model,
+    // cudaMemGetInfo reports artificially low free VRAM, but WarpGrid frees its own VRAM on relaunch.
+    uint64_t gpu_mem = hw.vram_total_bytes > 0
+        ? static_cast<uint64_t>(static_cast<double>(hw.vram_total_bytes) * 0.85)
+        : hw.vram_avail_bytes;
+    uint64_t target_mem = (hw.has_gpu && !hw.is_uma_igpu && gpu_mem > 0)
+        ? gpu_mem
         : hw.ram_avail_bytes;
 
     double mem_ratio = target_mem > 0 ? (double)model_bytes / (double)target_mem : 1.0;
@@ -856,12 +861,12 @@ inline HardwareAutoConfig compute_recommended_config(
     }
 
     // 3b. Recommended Context Window (max_seq_len)
-    if (target_mem > 0 && target_mem < 3ULL * 1024 * 1024 * 1024) {
+    if (target_mem > 0 && target_mem < (uint64_t)(2.5 * 1024.0 * 1024.0 * 1024.0)) {
         cfg.max_seq_len = 8192;
-        cfg.reasons.push_back("Context window set to 8K (8192 tokens): conservative limit for <3 GiB available memory");
-    } else if (target_mem > 0 && target_mem < 5ULL * 1024 * 1024 * 1024) {
+        cfg.reasons.push_back("Context window set to 8K (8192 tokens): conservative limit for <2.5 GiB available memory");
+    } else if (target_mem > 0 && target_mem < 4ULL * 1024 * 1024 * 1024) {
         cfg.max_seq_len = 16384;
-        cfg.reasons.push_back("Context window set to 16K (16384 tokens): balanced for 3–5 GiB available memory");
+        cfg.reasons.push_back("Context window set to 16K (16384 tokens): balanced for 2.5–4 GiB available memory");
     } else {
         cfg.max_seq_len = 32768;
         cfg.reasons.push_back("Context window set to 32K (32768 tokens): default balanced context window for detected hardware");
