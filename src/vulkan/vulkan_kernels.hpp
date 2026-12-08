@@ -219,6 +219,97 @@ inline size_t gguf_fmt_bytes(GgufFmt f, size_t M, size_t K) {
     return M * (K / gguf_fmt_block_elems(f)) * gguf_fmt_block_bytes(f);
 }
 
+// ---------------------------------------------------------------------------
+// Qwen4 / Inkling Q3_G32_SYM_FP8 format helpers (3-bit Lloyd-Max + FP8 E4M3 per 32 elems + gscale)
+// ---------------------------------------------------------------------------
+inline constexpr float kQ3LmLut[8] = {
+    -2.1519460678100586f, -1.3439090251922607f, -0.7560049891471863f, -0.24509400129318237f,
+     0.24509400129318237f,  0.7560049891471863f,  1.3439090251922607f,  2.1519460678100586f,
+};
+
+inline float fp8_e4m3_to_f32(uint8_t b) {
+    const int sign = (b >> 7) & 1;
+    const int exp = (b >> 3) & 0xF;
+    const int mant = b & 0x7;
+    if (exp == 15 && mant == 7) return 0.0f;
+    const float val = (exp == 0) ? std::ldexp(static_cast<float>(mant), -9)
+                                 : std::ldexp(1.0f + static_cast<float>(mant) * 0.125f, exp - 7);
+    return sign ? -val : val;
+}
+
+inline uint8_t f32_to_fp8_e4m3(float v) {
+    if (!std::isfinite(v) || v == 0.0f) return 0u;
+    const uint8_t sign = v < 0.0f ? 0x80u : 0x00u;
+    const float a = std::fabs(v);
+    uint8_t best = 0u;
+    float best_err = std::fabs(a);
+    for (uint8_t b = 1; b < 0x7Fu; ++b) {
+        const float cand = fp8_e4m3_to_f32(b);
+        const float err = std::fabs(a - cand);
+        if (err < best_err) { best_err = err; best = b; }
+    }
+    return static_cast<uint8_t>(sign | best);
+}
+
+inline size_t q3_g32_weight_bytes(size_t M, size_t K) { return M * (K / 8u) * 3u; }
+inline size_t q3_g32_scale_bytes(size_t M, size_t K) { return M * (K / 32u); }
+
+inline void quantize_q3_g32_fp8(const float* w, size_t M, size_t K, float gscale,
+                                std::vector<uint8_t>& w_out, std::vector<uint8_t>& s_out) {
+    if (K % 32u != 0) throw std::invalid_argument("quantize_q3_g32_fp8: K must be a multiple of 32");
+    const size_t nb = K / 32u;
+    w_out.assign(pad4(q3_g32_weight_bytes(M, K)), 0);
+    s_out.assign(pad4(q3_g32_scale_bytes(M, K)), 0);
+    const float inv_gs = (gscale != 0.0f) ? (1.0f / gscale) : 0.0f;
+    for (size_t r = 0; r < M; ++r) {
+        for (size_t b = 0; b < nb; ++b) {
+            const float* x = w + r * K + b * 32u;
+            float amax = 0.0f;
+            for (uint32_t j = 0; j < 32u; ++j) amax = std::max(amax, std::fabs(x[j]));
+            const float target_sc = (amax * inv_gs) / kQ3LmLut[7];
+            const uint8_t sb = f32_to_fp8_e4m3(target_sc);
+            s_out[r * nb + b] = sb;
+            const float eff = fp8_e4m3_to_f32(sb) * gscale;
+            const float inv_eff = eff != 0.0f ? (1.0f / eff) : 0.0f;
+            uint32_t words[3] = {0, 0, 0};
+            for (uint32_t j = 0; j < 32u; ++j) {
+                const float vn = x[j] * inv_eff;
+                uint32_t best_c = 0;
+                float best_d = std::fabs(vn - kQ3LmLut[0]);
+                for (uint32_t c = 1; c < 8u; ++c) {
+                    const float d = std::fabs(vn - kQ3LmLut[c]);
+                    if (d < best_d) { best_d = d; best_c = c; }
+                }
+                const uint32_t bit = j * 3u;
+                const uint32_t wi = bit >> 5u, bo = bit & 31u;
+                words[wi] |= (best_c << bo);
+                if (bo > 29u) words[wi + 1] |= (best_c >> (32u - bo));
+            }
+            std::memcpy(w_out.data() + (r * nb + b) * 12u, words, 12u);
+        }
+    }
+}
+
+inline void dequantize_q3_g32_fp8(const uint8_t* w_bytes, const uint8_t* s_bytes, float gscale,
+                                  size_t M, size_t K, float* out) {
+    const size_t nb = K / 32u;
+    for (size_t r = 0; r < M; ++r) {
+        for (size_t b = 0; b < nb; ++b) {
+            uint32_t words[3];
+            std::memcpy(words, w_bytes + (r * nb + b) * 12u, 12u);
+            const float sc = fp8_e4m3_to_f32(s_bytes[r * nb + b]) * gscale;
+            float* dst = out + r * K + b * 32u;
+            for (uint32_t j = 0; j < 32u; ++j) {
+                const uint32_t bit = j * 3u;
+                const uint32_t wi = bit >> 5u, bo = bit & 31u;
+                uint32_t code = (words[wi] >> bo) & 7u;
+                if (bo > 29u) code |= ((words[wi + 1] << (32u - bo)) & 7u);
+                dst[j] = kQ3LmLut[code] * sc;
+            }
+        }
+    }
+}
+
 // Device buffer holding a raw GGUF Q4 tensor exactly as stored in the file (e.g. a pointer into the
 // mmap'd model): copied verbatim, zero requantization, size padded to a multiple of 4 bytes.
 inline VkBuf make_gguf_weight_buffer(VkContext& ctx, const void* raw, size_t bytes) {
@@ -236,12 +327,13 @@ struct PcRope { uint32_t pos, head_dim, num_heads; };
 struct PcRopeBatch { uint32_t pos0, head_dim, num_heads, rope_dim, mode; float mscale; };
 struct PcKvWrite { uint32_t start_pos, kv_dim, T; };
 struct PcGemv { uint32_t M, K, accumulate; };
+struct PcGemvQ3 { uint32_t M, K, accumulate; float gscale; };
 struct PcGemm { uint32_t M, K, T, accumulate; };
 struct PcAttn { uint32_t seq_len, n_heads, n_kv_heads, head_dim; float scale; };
 struct PcAttnCausal { uint32_t start_pos, n_heads, n_kv_heads, head_dim, window; float scale; };
 static_assert(sizeof(PcRmsNorm) == 8 && sizeof(PcRope) == 12 && sizeof(PcRopeBatch) == 24 &&
-              sizeof(PcKvWrite) == 12 && sizeof(PcGemv) == 12 && sizeof(PcGemm) == 16 &&
-              sizeof(PcAttn) == 20 && sizeof(PcAttnCausal) == 24);
+              sizeof(PcKvWrite) == 12 && sizeof(PcGemv) == 12 && sizeof(PcGemvQ3) == 16 &&
+              sizeof(PcGemm) == 16 && sizeof(PcAttn) == 20 && sizeof(PcAttnCausal) == 24);
 
 // Bytes a binding exposes to the shader (range, or the rest of the buffer for VK_WHOLE_SIZE).
 inline uint64_t bound_bytes(const BufView& v) {
@@ -352,7 +444,7 @@ inline void dequantize_kv_q4(const uint32_t* src, uint64_t n, float* dst) {
 class VkKernels {
 public:
     explicit VkKernels(VkContext& ctx) : ctx_(&ctx) {
-        static_assert(static_cast<uint32_t>(Kernel::count) == 28);
+        static_assert(static_cast<uint32_t>(Kernel::count) == 29);
         const auto& shaders = spirv::shaders();  // built once per process, < 2 ms
         const PushSize push[] = {{Kernel::rmsnorm_f32, sizeof(PcRmsNorm)},   {Kernel::silu_mul_f32, sizeof(PcN)},
                                  {Kernel::rope_f32, sizeof(PcRope)},         {Kernel::gemv_f32, sizeof(PcGemv)},
@@ -494,6 +586,24 @@ public:
     void gemv_q6_k_gguf(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool acc = false,
                         uint32_t T = 1) const {
         gemv_gguf(b, GgufFmt::Q6_K, W, x, y, M, K, acc, T);
+    }
+    // Qwen4 / Inkling Q3_G32_SYM_FP8 batched GEMV/GEMM: y[t, M] (+)= gscale * dequant(W, S) * x[t, K].
+    void gemv_q3_g32_fp8(VkBatch& b, BufView W, BufView S, BufView x, BufView y, uint32_t M, uint32_t K,
+                         float gscale = 1.0f, bool accumulate = false, uint32_t T = 1) const {
+        if (M == 0) return;
+        if (K == 0 || K % 32u != 0 || T == 0)
+            throw std::invalid_argument("gemv_q3_g32_fp8: K must be a positive multiple of 32 and T >= 1");
+        if (T > ctx_->info().max_wg_count[2])
+            throw std::invalid_argument("gemv_q3_g32_fp8: T exceeds maxWorkGroupCount.z");
+        const uint64_t need_w = pad4(q3_g32_weight_bytes(M, K));
+        const uint64_t need_s = pad4(q3_g32_scale_bytes(M, K));
+        const uint64_t need_x = static_cast<uint64_t>(T) * K * 4ull;
+        const uint64_t need_y = static_cast<uint64_t>(T) * M * 4ull;
+        if (bound_bytes(W) < need_w || bound_bytes(S) < need_s || bound_bytes(x) < need_x || bound_bytes(y) < need_y)
+            throw std::invalid_argument("gemv_q3_g32_fp8: binding shorter than tensor");
+        PcGemvQ3 pc{M, K, accumulate ? 1u : 0u, gscale};
+        auto g = grid_2d((M + spirv::kQ4_0RowsPerGroup - 1) / spirv::kQ4_0RowsPerGroup, ctx_->info().max_wg_count[0]);
+        b.dispatch(pipeline(Kernel::gemv_q3_g32_fp8), {W, S, x, y}, &pc, g.first, g.second, T);
     }
     static Kernel kernel_of(GgufFmt f) {
         switch (f) {
@@ -707,6 +817,30 @@ inline void gemv_gguf_q4(GgufQ4 f, const uint8_t* q, const float* x, float* y, s
             }
         }
         y[r] = static_cast<float>(acc + (accumulate ? y[r] : 0.0));
+    }
+}
+
+inline void gemv_q3_g32_fp8(const uint8_t* w_bytes, const uint8_t* s_bytes, float gscale,
+                            const float* x, float* y, size_t M, size_t K, bool accumulate = false) {
+    const size_t nb = K / 32u;
+    for (size_t r = 0; r < M; ++r) {
+        double acc = 0.0;
+        for (size_t b = 0; b < nb; ++b) {
+            uint32_t words[3];
+            std::memcpy(words, w_bytes + (r * nb + b) * 12u, 12u);
+            const double sc = fp8_e4m3_to_f32(s_bytes[r * nb + b]);
+            const float* xb = x + b * 32u;
+            double blk = 0.0;
+            for (uint32_t j = 0; j < 32u; ++j) {
+                const uint32_t bit = j * 3u;
+                const uint32_t wi = bit >> 5u, bo = bit & 31u;
+                uint32_t code = (words[wi] >> bo) & 7u;
+                if (bo > 29u) code |= ((words[wi + 1] << (32u - bo)) & 7u);
+                blk += static_cast<double>(kQ3LmLut[code]) * xb[j];
+            }
+            acc += blk * sc;
+        }
+        y[r] = static_cast<float>(acc * static_cast<double>(gscale) + (accumulate ? y[r] : 0.0));
     }
 }
 

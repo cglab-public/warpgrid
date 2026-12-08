@@ -194,6 +194,8 @@ public:
     }
     const std::string& device_name() const { return ctx_->info().name; }
     const warpgrid::vulkan::DeviceInfo& device_info() const { return ctx_->info(); }
+    warpgrid::vulkan::VkContext& context() { return *ctx_; }
+    const warpgrid::vulkan::VkKernels& kernels() const { return *k_; }
     uint64_t budget_bytes() const { return budget_; }
     uint64_t reserve_bytes() const { return reserve_; }
     uint64_t resident_bytes() const { return used_; }

@@ -1240,6 +1240,130 @@ inline std::vector<uint32_t> k_gemv_q8_0_gguf(uint32_t* nb = nullptr, uint32_t* 
     return k_gemv_tiled("gemv_q8_0_gguf", 32, 2, load_x, row_dot, nb, pb);
 }
 
+// Exact IEEE-style FP8 E4M3 (1 sign | 4 exp bias 7 | 3 mant; NaN = exp 15, mant 7 -> 0) -> fp32.
+// Bit-identical to q4_cpu::fp8_e4m3_lut() / Qwen4 & Inkling Q3_G32_SYM_FP8 scale format.
+inline Val fp8_e4m3_to_f32(Module& m, Val b) {
+    const Val e = (b >> 3) & 15.0;
+    const Val mant = b & 7.0;
+    const Val sign = (b & 128.0) << 24;
+    const Val norm = sign | ((e + 120.0) << 23) | (mant << 20);
+    const Val sub_f = m.to_f32(mant) * 0x1.0p-9;
+    const Val sub = m.op(op::Bitcast, Ty::U32, {sub_f}) | sign;
+    const Val is_nan = m.eq(e, 15) & m.eq(mant, 7);
+    const Val val = m.select(m.eq(e, 0), sub, norm);
+    return m.bitcast_f32(m.select(is_nan, m.cu(0), val));
+}
+
+// Branchless 3-bit Lloyd-Max centroid lookup (exact match to Qwen4/Inkling kQ3LmLut[0..7]).
+inline Val q3_code_to_f32(Module& m, Val c) {
+    const Val pos = m.ne(c & 4.0, 0);
+    const Val lo2 = c & 3.0;
+    const Val idx = m.select(pos, lo2, 3.0 - lo2);
+    const Val a = m.select(m.ne(idx & 1.0, 0), m.cf(0.7560049891471863), m.cf(0.24509400129318237));
+    const Val b = m.select(m.ne(idx & 1.0, 0), m.cf(2.1519460678100586), m.cf(1.3439090251922607));
+    const Val mag = m.select(m.ne(idx & 2.0, 0), b, a);
+    const Val sign = m.select(pos, m.cu(0), m.cu(0x80000000u));
+    return m.bitcast_f32(m.op(op::Bitcast, Ty::U32, {mag}) | sign);
+}
+
+// Qwen4 / Inkling Q3_G32_SYM_FP8 batched GEMV/GEMM:
+//   y[t, M] (+)= gscale * dequant(W, S)[M, K] * x[t, K],  t = WorkgroupId.z, K % 32 == 0.
+//   W: M * (K/32) * 3 u32 words (96 bits = 32 x 3-bit LSB-packed Lloyd-Max codes per group).
+//   S: M * (K/32) FP8 E4M3 scale bytes packed into u32 SSBO (padded to 4 bytes).
+// LPB = 2 lanes per 32-elem group (sub=0: elements 0..15, sub=1: elements 16..31).
+inline std::vector<uint32_t> k_gemv_q3_g32_fp8(uint32_t* nb_out = nullptr, uint32_t* pb = nullptr) {
+    Module m("gemv_q3_g32_fp8");
+    const Buffer W = m.buffer(0, Ty::U32, "Wq", true);
+    const Buffer S = m.buffer(1, Ty::U32, "Sc", true);
+    const Buffer x = m.buffer(2, Ty::V4F, "x", true);
+    const Buffer y = m.buffer(3, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"accumulate", Ty::U32}, {"gscale", Ty::F32}});
+    constexpr uint32_t R = kQ4_0RowsPerGroup, T = kLocalSize / R, STRIDE = kLocalSize + T;
+    constexpr auto log2u = [](uint32_t v) { uint32_t r = 0; while (v > 1) v >>= 1, ++r; return r; };
+    const Shared sh = m.shared(Ty::F32, R * STRIDE, "part");
+    const Shared sh2 = m.shared(Ty::F32, kLocalSize, "part2");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row0 = linear_workgroup(m, wg, nwg) * R;
+    const Val tok = wg[2];
+    const Val xoff = tok * (pc[1] >> 2);
+    const Val yoff = tok * pc[0];
+    const Val nb = pc[1] >> 5;
+    const Val sub = lid & 1u;
+    const Val is_hi = m.ne(sub, 0);
+    const Val blk = lid >> 1u;
+    const Val last = pc[0] - 1;
+    Val rbase[R];
+    for (uint32_t r = 0; r < R; ++r) {
+        const Val rr = row0 + r;
+        const Val rowc = m.ext(glsl::UMin, Ty::U32, {rr, last});
+        rbase[r] = rowc * nb;
+    }
+    std::vector<Var> accs;
+    for (uint32_t r = 0; r < R; ++r) accs.push_back(m.var(Ty::F32, 0.0));
+    m.for_range(blk, nb, kLocalSize / 2, [&](Val b) {
+        const Val xb = (b << 3u) + xoff + (sub << 2u);
+        Val xv[4];
+        for (uint32_t j = 0; j < 4; ++j) xv[j] = m.load(x[xb + j]);
+        for (uint32_t r = 0; r < R; ++r) {
+            const Val g = rbase[r] + b;
+            const Val woff = g * 3u;
+            const Val w0 = m.load(W[woff]);
+            const Val w1 = m.load(W[woff + 1]);
+            const Val w2 = m.load(W[woff + 2]);
+            const Val lo = m.select(is_hi, (w1 >> 16u) | (w2 << 16u), w0);
+            const Val hi = m.select(is_hi, w2 >> 16u, w1);
+            const Val sw = m.load(S[g >> 2u]);
+            const Val sb = (sw >> ((g & 3u) << 3u)) & 255.0;
+            const Val sc = fp8_e4m3_to_f32(m, sb);
+            Val codes[16];
+            for (uint32_t k = 0; k < 10; ++k) codes[k] = (lo >> (k * 3u)) & 7.0;
+            codes[10] = ((lo >> 30u) & 3.0) | ((hi & 1.0) << 2u);
+            for (uint32_t k = 11; k < 16; ++k) codes[k] = (hi >> ((k - 11) * 3u + 1u)) & 7.0;
+            Val dot_sum{};
+            for (uint32_t j = 0; j < 4; ++j) {
+                const Val wv = m.vec(Ty::V4F, {q3_code_to_f32(m, codes[4 * j + 0]),
+                                               q3_code_to_f32(m, codes[4 * j + 1]),
+                                               q3_code_to_f32(m, codes[4 * j + 2]),
+                                               q3_code_to_f32(m, codes[4 * j + 3])});
+                const Val dj = m.dot(wv, xv[j]);
+                dot_sum = j == 0 ? dj : dot_sum + dj;
+            }
+            accs[r].set(m.ext(glsl::Fma, Ty::F32, {sc, dot_sum, accs[r].get()}));
+        }
+    });
+    for (uint32_t r = 0; r < R; ++r) {
+        const Ptr dst = sh[static_cast<double>(r * STRIDE) + lid];
+        m.store(dst, accs[r].get());
+    }
+    m.barrier();
+    const Val rr = lid >> log2u(T);
+    const Val p = lid & (T - 1);
+    const Val base = (rr * STRIDE) + p;
+    Val s = m.load(sh[base]);
+    for (uint32_t i = 1; i < R; ++i) s = s + m.load(sh[base + i * T]);
+    m.store(sh2[lid], s);
+    m.barrier();
+    const Val row = row0 + lid;
+    const Val c1 = lid < R;
+    const Val c2 = row < pc[0];
+    m.if_(c1 & c2, [&] {
+        const Val b2 = lid * T;
+        Val tot = m.load(sh2[b2]);
+        for (uint32_t i = 1; i < T; ++i) tot = tot + m.load(sh2[b2 + i]);
+        const Val scaled = tot * pc[3];
+        const Val c = m.ne(pc[2], 0);
+        const Val yrow = row + yoff;
+        const Val yv = m.load(y[yrow]);
+        const Val prev = m.select(c, yv, 0.0);
+        const Ptr dst = y[yrow];
+        m.store(dst, scaled + prev);
+    });
+    if (nb_out) *nb_out = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
 // GGUF Q4_K, 144-byte super-blocks of 256 (always word aligned): fp16 d | fp16 dmin | scales[12] | qs[128].
 // Chunk j (0..3) of 64 elements: qs[32j + l] low nibble -> element 64j + l (sub-block 2j), high nibble ->
 // element 64j + 32 + l (sub-block 2j + 1); w = d * sc[is] * q - dmin * m[is] with (sc, m) =
@@ -2583,7 +2707,8 @@ enum class Kernel : uint32_t {
     kv_write_q4 = 25,
     attn_causal_q8 = 26,
     attn_causal_q4 = 27,
-    count = 28,
+    gemv_q3_g32_fp8 = 28,
+    count = 29,
 };
 
 struct Shader {
@@ -2603,7 +2728,7 @@ inline const char* kernel_name(Kernel k) {
                                             "gemm_q4_0_gguf",  "gemm_q4_1_gguf",  "gemm_q8_0_gguf",
                                             "gemm_q4_k_gguf",  "gemm_q5_k_gguf",  "gemm_q6_k_gguf",
                                             "kv_write_q8",     "kv_write_q4",     "attn_causal_q8",
-                                            "attn_causal_q4"};
+                                            "attn_causal_q4",  "gemv_q3_g32_fp8"};
     return names[static_cast<uint32_t>(k)];
 }
 
@@ -2644,6 +2769,7 @@ inline std::vector<Shader> build_all() {
             case Kernel::kv_write_q4: s.code = k_kv_write_q4(nb, pb); break;
             case Kernel::attn_causal_q8: s.code = k_attn_causal_q8(nb, pb); break;
             case Kernel::attn_causal_q4: s.code = k_attn_causal_q4(nb, pb); break;
+            case Kernel::gemv_q3_g32_fp8: s.code = k_gemv_q3_g32_fp8(nb, pb); break;
             case Kernel::count: break;
         }
     }

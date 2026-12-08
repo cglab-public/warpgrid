@@ -43,6 +43,7 @@
 #ifdef WARPGRID_VULKAN
 #include "vulkan/vk_device_pool.hpp"
 #include "vulkan/vk_gguf_backend.hpp"
+#include "vulkan/vk_moe_tier_manager.hpp"
 #endif
 #include <algorithm>
 #include <atomic>
@@ -604,6 +605,8 @@ public:
     std::string vulkan_devices;   // --vulkan-devices: multi-GPU spec ("auto", "all", "0,1", "nvidia,intel")
     bool tp_force = false;        // --tp-force: override anti-straggler guard (e.g. mix discrete GPU + UMA iGPU)
     double vulkan_budget_gb = 0;  // > 0: weight budget on the device (or per GPU in multi-GPU); 0 = automatic
+    uint64_t vulkan_moe_pool_max_bytes = 0;      // > 0: cap Tier-1 MoE expert VRAM pool bytes (0 = remaining budget)
+    uint32_t vulkan_moe_promote_threshold = 2;   // LFU calls before evicting a resident expert slot
     double ram_budget_gb = 0;     // > 0: host RAM envelope (--ram-budget); 0 = 70% of MemAvailable
     double kv_budget_gb = 0;      // > 0: explicit KV pool cap (--kv-budget-gb)
     // Persistent NVMe prefix cache (--ssd-cache <dir> [--ssd-cache-gb N])
@@ -688,7 +691,7 @@ public:
         uint64_t vk_host_used = 0;
 #ifdef WARPGRID_VULKAN
         if (vk_ && vk_->ready() && vk_->shares_host_ram()) {
-            vk_host_used = vk_->resident_bytes() + (256ull << 20);
+            vk_host_used = vk_->resident_bytes() + (vk_moe_ ? vk_moe_->vram_pool_bytes() : 0ull) + (256ull << 20);
         } else if (vk_pool_ && vk_pool_->ready() && vk_pool_->uma_resident_bytes() > 0) {
             vk_host_used = vk_pool_->uma_resident_bytes() + (256ull << 20);
         }
@@ -1068,9 +1071,23 @@ public:
     // Matrices resident on the Vulkan device (0 without --vulkan).
     int vulkan_offloaded_matrices() const {
         int n = 0;
-        for (const auto& v : vk_ids_) n += (v.q >= 0) + (v.k >= 0) + (v.v >= 0) + (v.o >= 0) + (v.gate >= 0) + (v.up >= 0) + (v.down >= 0);
+        for (const auto& v : vk_ids_)
+            n += (v.q >= 0) + (v.k >= 0) + (v.v >= 0) + (v.o >= 0) + (v.gate >= 0) + (v.up >= 0) + (v.down >= 0) +
+                 (v.ffn_router >= 0) + (v.sh_gate >= 0) + (v.sh_up >= 0) + (v.sh_down >= 0);
         return n + (vk_out_ >= 0);
     }
+    uint32_t vulkan_moe_slots_capacity() const {
+#ifdef WARPGRID_VULKAN
+        return vk_moe_ ? vk_moe_->slots_capacity() : 0u;
+#else
+        return 0u;
+#endif
+    }
+#ifdef WARPGRID_VULKAN
+    warpgrid::vulkan::VkMoeTierStats vulkan_moe_stats() const {
+        return vk_moe_ ? vk_moe_->stats() : warpgrid::vulkan::VkMoeTierStats{};
+    }
+#endif
     int vulkan_resident_layers() const {
 #ifdef WARPGRID_VULKAN
         return vk_ ? vk_->resident_layers() : 0;
@@ -1408,7 +1425,10 @@ private:
     mutable std::mutex mu_; // serializes every public entry point (scratch buffers, KV, thread pool)
     CpuThreadPool pool_{1};
     // Vulkan ids of each layer's projections (-1 = CPU); empty / -1 everywhere without --vulkan.
-    struct VkLayerIds { int q = -1, k = -1, v = -1, o = -1, gate = -1, up = -1, down = -1; };
+    struct VkLayerIds {
+        int q = -1, k = -1, v = -1, o = -1, gate = -1, up = -1, down = -1;
+        int ffn_router = -1, sh_gate = -1, sh_up = -1, sh_down = -1;
+    };
     std::vector<VkLayerIds> vk_ids_;
     int vk_out_ = -1;
     int vk_gpu_kv_len_ = 0;
@@ -1416,6 +1436,7 @@ private:
     std::vector<int32_t> vk_gpu_kv_blocks_;
 #ifdef WARPGRID_VULKAN
     std::unique_ptr<VkGgufBackend> vk_;
+    std::unique_ptr<warpgrid::vulkan::VkMoeTierManager> vk_moe_; // destroyed BEFORE vk_
     std::unique_ptr<VkDevicePool> vk_pool_;
     std::string vk_tp_plan_summary_;
 #endif
@@ -2120,6 +2141,7 @@ private:
         vk_out_ = -1;
         vk_gpu_kv_len_ = 0;
 #ifdef WARPGRID_VULKAN
+        vk_moe_.reset();
         vk_.reset();
         vk_pool_.reset();
         vk_tp_plan_summary_.clear();
@@ -2271,7 +2293,15 @@ private:
                 }
             } else if (kv_reserved == 0) {
                 id.q = up(L.wq); id.k = up(L.wk); id.v = up(L.wv); id.o = up(L.wo);
-                id.gate = up(L.w_gate); id.up = up(L.w_up); id.down = up(L.w_down);
+                if (L.is_moe) {
+                    // Pin always-hot router and shared expert weights in Tier-1 VRAM.
+                    id.ffn_router = up(L.ffn_gate_inp);
+                    id.sh_gate = up(L.sh_gate);
+                    id.sh_up = up(L.sh_up);
+                    id.sh_down = up(L.sh_down);
+                } else {
+                    id.gate = up(L.w_gate); id.up = up(L.w_up); id.down = up(L.w_down);
+                }
             } else {
                 // Stop uploading partial tail weights so KV buffers for [0..l-1] fit cleanly inside budget.
                 break;
@@ -2321,6 +2351,50 @@ private:
             n_res = vk->setup_resident(rc, rdescs, rope.inv_freq, out_norm_id, vk_out_);
         }
         vk_ = std::move(vk);
+        // V5: Portable Vulkan 3-Tier Hybrid MoE expert pool for routed MoE layers (LFU+LRU slab cache + CPU Tier-2).
+        if (cfg.expert_count > 0 && vk_ && vk_->ready()) {
+            uint64_t max_gb = 0, max_ub = 0, max_db = 0;
+            bool any_offloadable = false;
+            for (const auto& L : layers) {
+                if (!L.is_moe) continue;
+                for (size_t e = 0; e < L.exp_gate.size(); ++e) {
+                    bool f32_g = false, f32_u = false, f32_d = false;
+                    warpgrid::vulkan::GgufFmt fmt_g, fmt_u, fmt_d;
+                    if (L.exp_gate[e].data && L.exp_up[e].data && L.exp_down[e].data &&
+                        vkb::vk_format_of(L.exp_gate[e].type, L.exp_gate[e].K, f32_g, fmt_g) &&
+                        vkb::vk_format_of(L.exp_up[e].type, L.exp_up[e].K, f32_u, fmt_u) &&
+                        vkb::vk_format_of(L.exp_down[e].type, L.exp_down[e].K, f32_d, fmt_d)) {
+                        any_offloadable = true;
+                        max_gb = std::max<uint64_t>(max_gb, (uint64_t)L.exp_gate[e].N * L.exp_gate[e].row_bytes);
+                        max_ub = std::max<uint64_t>(max_ub, (uint64_t)L.exp_up[e].N * L.exp_up[e].row_bytes);
+                        max_db = std::max<uint64_t>(max_db, (uint64_t)L.exp_down[e].N * L.exp_down[e].row_bytes);
+                    }
+                }
+            }
+            if (any_offloadable) {
+                const uint64_t rem = vk_->remaining_bytes();
+                const uint64_t safety = (vulkan_moe_pool_max_bytes > 0) ? 0ull : (16ull << 20);
+                uint64_t pool_budget = rem > safety ? (rem - safety) : 0ull;
+                if (vulkan_moe_pool_max_bytes > 0) pool_budget = std::min<uint64_t>(pool_budget, vulkan_moe_pool_max_bytes);
+                if (pool_budget > 0) {
+                    auto moe = std::make_unique<warpgrid::vulkan::VkMoeTierManager>();
+                    if (moe->init_gguf(vk_->context(), vk_->kernels(), pool_budget,
+                                       static_cast<uint32_t>(cfg.num_layers), static_cast<uint32_t>(cfg.expert_count),
+                                       static_cast<uint32_t>(cfg.hidden_size), static_cast<uint32_t>(cfg.expert_ffn_length),
+                                       max_gb, max_ub, max_db, vulkan_moe_promote_threshold)) {
+                        if (!quiet) {
+                            const auto st = moe->stats();
+                            fprintf(stderr, "[generic-vulkan-moe] device=%s tier1_slots=%u/%d (%.1f MiB pool, %.1f KiB/expert)\n",
+                                    vk_->device_name().c_str(), st.slots_capacity,
+                                    cfg.num_layers * cfg.expert_count,
+                                    (double)st.vram_pool_bytes / (1024.0 * 1024.0),
+                                    (double)st.slot_bytes / 1024.0);
+                        }
+                        vk_moe_ = std::move(moe);
+                    }
+                }
+            }
+        }
         if (!quiet) {
             fprintf(stderr, "[generic-vulkan] device=%s offloaded=%d/%d matrices, resident=%d/%d layers%s (kv=%s %dctx, %.2f GB)\n",
                     vk_->device_name().c_str(), vulkan_offloaded_matrices(), (int)layers.size() * 7 + 1,
@@ -2733,10 +2807,12 @@ private:
     }
 
     // ---- routed MoE FFN (x += sum_{k in topK} w_k * Expert_k(xn) [+ SharedExpert(xn)]) ----
-    void forward_moe_ffn(const GenericLayer& L, int T) {
+    void forward_moe_ffn(const GenericLayer& L, int T, int layer_idx) {
         const int D = cfg.hidden_size, E = cfg.expert_count, K = cfg.expert_used_count, Ie = cfg.expert_ffn_length;
+        const VkLayerIds& vid = vk_ids_[(size_t)layer_idx];
         std::vector<float> router_logits((size_t)T * E);
-        matmul(L.ffn_gate_inp, xn_.data(), T, router_logits.data(), L.ffn_gate_inp_b.empty() ? nullptr : &L.ffn_gate_inp_b);
+        project(L.ffn_gate_inp, vid.ffn_router, xn_.data(), T, router_logits.data(),
+                L.ffn_gate_inp_b.empty() ? nullptr : &L.ffn_gate_inp_b);
 
         // Select top-K experts per token and group tokens by expert for batched matmul.
         std::vector<std::vector<std::pair<int, float>>> exp_tokens((size_t)E);
@@ -2820,15 +2896,36 @@ private:
             for (int i = 0; i < Te; ++i) {
                 std::memcpy(ex_in.data() + (size_t)i * D, xn_.data() + (size_t)list[(size_t)i].first * D, (size_t)D * 4);
             }
-            const bool q8 = uses_q8(L.exp_gate[(size_t)e]) || uses_q8(L.exp_up[(size_t)e]);
-            if (q8) quantize_act(ex_in.data(), Te, D, actq_);
-            matmul(L.exp_gate[(size_t)e], ex_in.data(), Te, ex_g.data(), nullptr, q8 ? &actq_ : nullptr);
-            matmul(L.exp_up[(size_t)e], ex_in.data(), Te, ex_u.data(), nullptr, q8 ? &actq_ : nullptr);
-            for (size_t i = 0; i < (size_t)Te * Ie; ++i) {
-                float gv = ex_g[i];
-                ex_g[i] = gv / (1.0f + std::exp(-gv)) * ex_u[i];
+            bool ran_on_vk = false;
+#ifdef WARPGRID_VULKAN
+            if (vk_moe_ && vk_moe_->ready()) {
+                const GgufMatrix& mg = L.exp_gate[(size_t)e];
+                const GgufMatrix& mu = L.exp_up[(size_t)e];
+                const GgufMatrix& md = L.exp_down[(size_t)e];
+                warpgrid::vulkan::VkMoeGgufExpertView ev{};
+                if (vkb::vk_format_of(mg.type, mg.K, ev.gate_f32, ev.gate_fmt) &&
+                    vkb::vk_format_of(mu.type, mu.K, ev.up_f32, ev.up_fmt) &&
+                    vkb::vk_format_of(md.type, md.K, ev.down_f32, ev.down_fmt)) {
+                    ev.gate_data = mg.data; ev.gate_bytes = (uint64_t)mg.N * mg.row_bytes;
+                    ev.up_data   = mu.data; ev.up_bytes   = (uint64_t)mu.N * mu.row_bytes;
+                    ev.down_data = md.data; ev.down_bytes = (uint64_t)md.N * md.row_bytes;
+                    ran_on_vk = vk_moe_->try_exec_gguf_expert(static_cast<uint32_t>(layer_idx),
+                                                              static_cast<uint32_t>(e), ev,
+                                                              ex_in.data(), static_cast<uint32_t>(Te), ex_out.data());
+                }
             }
-            matmul(L.exp_down[(size_t)e], ex_g.data(), Te, ex_out.data());
+#endif
+            if (!ran_on_vk) {
+                const bool q8 = uses_q8(L.exp_gate[(size_t)e]) || uses_q8(L.exp_up[(size_t)e]);
+                if (q8) quantize_act(ex_in.data(), Te, D, actq_);
+                matmul(L.exp_gate[(size_t)e], ex_in.data(), Te, ex_g.data(), nullptr, q8 ? &actq_ : nullptr);
+                matmul(L.exp_up[(size_t)e], ex_in.data(), Te, ex_u.data(), nullptr, q8 ? &actq_ : nullptr);
+                for (size_t i = 0; i < (size_t)Te * Ie; ++i) {
+                    float gv = ex_g[i];
+                    ex_g[i] = gv / (1.0f + std::exp(-gv)) * ex_u[i];
+                }
+                matmul(L.exp_down[(size_t)e], ex_g.data(), Te, ex_out.data());
+            }
             for (int i = 0; i < Te; ++i) {
                 const int tok_i = list[(size_t)i].first;
                 const float w = list[(size_t)i].second;
@@ -2844,15 +2941,18 @@ private:
             ex_g.resize((size_t)T * Ish);
             ex_u.resize((size_t)T * Ish);
             ex_out.resize((size_t)T * D);
-            const bool q8 = uses_q8(L.sh_gate) || uses_q8(L.sh_up);
-            if (q8) quantize_act(xn_.data(), T, D, actq_);
-            matmul(L.sh_gate, xn_.data(), T, ex_g.data(), nullptr, q8 ? &actq_ : nullptr);
-            matmul(L.sh_up, xn_.data(), T, ex_u.data(), nullptr, q8 ? &actq_ : nullptr);
+            {
+                const GgufMatrix* W[2] = {&L.sh_gate, &L.sh_up};
+                const int ids[2] = {vid.sh_gate, vid.sh_up};
+                float* ys[2] = {ex_g.data(), ex_u.data()};
+                const std::vector<float>* bs[2] = {nullptr, nullptr};
+                project_group(2, W, ids, xn_.data(), T, D, ys, bs);
+            }
             for (size_t i = 0; i < (size_t)T * Ish; ++i) {
                 float gv = ex_g[i];
                 ex_g[i] = gv / (1.0f + std::exp(-gv)) * ex_u[i];
             }
-            matmul(L.sh_down, ex_g.data(), T, ex_out.data());
+            project(L.sh_down, vid.sh_down, ex_g.data(), T, ex_out.data());
             std::vector<float> sh_scale((size_t)T, 1.0f);
             if (L.sh_gate_inp.data) {
                 matmul(L.sh_gate_inp, xn_.data(), T, sh_scale.data());
@@ -3102,7 +3202,7 @@ private:
                 rms_norm_row(x_.data() + (size_t)t * D, L.ffn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps);
             auto t3 = clk::now();
             if (L.is_moe) {
-                forward_moe_ffn(L, T);
+                forward_moe_ffn(L, T, l);
             } else {
                 const GgufMatrix* W[2] = {&L.w_gate, &L.w_up};
                 const int ids[2] = {vid.gate, vid.up};

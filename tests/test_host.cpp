@@ -8699,6 +8699,69 @@ static void test_generic_moe_gguf_forward_vs_fp64() {
     EXPECT_TRUE(max_d_fp32 < 2e-3 * scale + 1e-4);
     EXPECT_EQ(agree, T);
     EXPECT_TRUE(min_cos_q8 > 0.999);
+
+#ifdef WARPGRID_VULKAN
+    // V5: End-to-end GenericTransformerModel Vulkan 3-Tier Hybrid MoE parity (constrained 4/8 VRAM slots:
+    // exercises Tier-1 GPU hits, LFU+LRU promotions/evictions, Tier-2 CPU fallbacks, and pinned router+shared).
+    {
+        bool has_vk = false;
+        try {
+            warpgrid::vulkan::Instance inst("wg-test-moe");
+            has_vk = !inst.devices().empty();
+        } catch (...) {}
+        if (has_vk) {
+            ink::GenericTransformerModel vk_m;
+            vk_m.quiet = true;
+            vk_m.n_threads = 2;
+            vk_m.q8_activations = false;
+            vk_m.use_vulkan = true;
+            // Each expert here is ~9 KiB (Q4_0 gate + Q8_0 up + Q4_0 down); cap pool at 160 KiB -> ~4/8 slots.
+            vk_m.vulkan_moe_pool_max_bytes = 160ull << 10;
+            vk_m.vulkan_moe_promote_threshold = 2;
+            vk_m.load(path, 512, 64, 2);
+            const uint32_t cap = vk_m.vulkan_moe_slots_capacity();
+            EXPECT_TRUE(cap >= 1u && cap < (uint32_t)(L * E));
+            std::vector<float> vk_prefill;
+            vk_m.forward_all_logits(seq.data(), T, 0, vk_prefill, 0);
+            // Run 6 additional single-token decode steps so hot experts hit VRAM and cold ones exercise 3-tier policy.
+            std::vector<float> cpu_dec(V), vk_dec(V);
+            m.q8_activations = false;
+            m.reset_cache(0);
+            std::vector<float> cpu_prefill;
+            m.forward_all_logits(seq.data(), T, 0, cpu_prefill, 0);
+            double max_vk_diff = 0.0;
+            int vk_agree = 0;
+            for (int t = 0; t < T; ++t) {
+                int ac = 0, av = 0;
+                for (int v = 0; v < V; ++v) {
+                    max_vk_diff = std::max(max_vk_diff, std::fabs((double)vk_prefill[(size_t)t * V + v] - cpu_prefill[(size_t)t * V + v]));
+                    if (cpu_prefill[(size_t)t * V + v] > cpu_prefill[(size_t)t * V + ac]) ac = v;
+                    if (vk_prefill[(size_t)t * V + v] > vk_prefill[(size_t)t * V + av]) av = v;
+                }
+                if (ac == av) ++vk_agree;
+            }
+            for (int step = 0; step < 6; ++step) {
+                int32_t tok = seq[(size_t)(step % T)];
+                m.forward_logits(&tok, 1, T + step, cpu_dec, 0);
+                vk_m.forward_logits(&tok, 1, T + step, vk_dec, 0);
+                int ac = 0, av = 0;
+                for (int v = 0; v < V; ++v) {
+                    max_vk_diff = std::max(max_vk_diff, std::fabs((double)vk_dec[(size_t)v] - cpu_dec[(size_t)v]));
+                    if (cpu_dec[(size_t)v] > cpu_dec[(size_t)ac]) ac = v;
+                    if (vk_dec[(size_t)v] > vk_dec[(size_t)av]) av = v;
+                }
+                EXPECT_EQ(ac, av);
+            }
+            const auto st = vk_m.vulkan_moe_stats();
+            EXPECT_TRUE(max_vk_diff < 1e-3 * scale + 1e-4);
+            EXPECT_EQ(vk_agree, T);
+            EXPECT_TRUE(st.vram_hits > 0 && st.vram_promotions > 0 && (st.vram_evictions > 0 || st.cpu_fallbacks > 0));
+            printf("  [generic-moe-vk] 3-tier slots=%u/%d hits=%llu prom=%llu evict=%llu cpu_fb=%llu max|diff|=%.2e argmax=%d/%d+6\n",
+                   st.slots_capacity, L * E, (unsigned long long)st.vram_hits, (unsigned long long)st.vram_promotions,
+                   (unsigned long long)st.vram_evictions, (unsigned long long)st.cpu_fallbacks, max_vk_diff, vk_agree, T);
+        }
+    }
+#endif
     std::remove(path.c_str());
     printf("  [generic-moe] qwen3moe (4E top-2 + shared + sigmoid): fp32 max|diff|=%.2e, argmax=%d/%d, q8 min_cos=%.6f\n",
            max_d_fp32, agree, T, min_cos_q8);

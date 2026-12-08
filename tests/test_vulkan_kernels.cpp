@@ -16,6 +16,7 @@
 #include "../src/generic_model.hpp"
 #include "../src/vulkan/vk_device_pool.hpp"
 #include "../src/vulkan/vk_gguf_backend.hpp"
+#include "../src/vulkan/vk_moe_tier_manager.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -97,7 +98,7 @@ void host_tests() {
     }
     // SPIR-V table sanity + structural validation of every module
     const auto& shaders = spirv::shaders();
-    bool ok = static_cast<uint32_t>(Kernel::count) == 28 && shaders.size() == 28;
+    bool ok = static_cast<uint32_t>(Kernel::count) == 29 && shaders.size() == 29;
     std::string why;
     for (const auto& s : shaders) {
         ok = ok && s.code.size() > 5 && s.code[0] == 0x07230203u && s.code[1] == 0x00010000u && s.code[4] == 0 &&
@@ -106,7 +107,27 @@ void host_tests() {
         const std::string v = spirv::validate(s.code);
         if (!v.empty()) why += std::string(" ") + s.name + ": " + v;
     }
-    report(ok && why.empty(), "28 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
+    report(ok && why.empty(), "29 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
+    // V5: FP8 E4M3 decode + Q3_G32_SYM_FP8 quantize/dequantize host check
+    {
+        bool fp8_ok = (fp8_e4m3_to_f32(0x00) == 0.0f) && (fp8_e4m3_to_f32(0x38) == 1.0f) &&
+                      (fp8_e4m3_to_f32(0xB8) == -1.0f) && (fp8_e4m3_to_f32(0x7F) == 0.0f) &&
+                      (fp8_e4m3_to_f32(0xFF) == 0.0f) && (std::fabs(fp8_e4m3_to_f32(0x01) - std::ldexp(1.0f, -9)) < 1e-9f) &&
+                      (std::fabs(fp8_e4m3_to_f32(0x7E) - 448.0f) < 1e-4f);
+        Rng qrng(5050);
+        std::vector<float> w(9u * 96u), x(96u);
+        qrng.fill(w, -1.0f, 1.0f);
+        qrng.fill(x, -1.0f, 1.0f);
+        std::vector<uint8_t> qw, qs;
+        quantize_q3_g32_fp8(w.data(), 9, 96, 0.75f, qw, qs);
+        std::vector<float> dq(w.size());
+        dequantize_q3_g32_fp8(qw.data(), qs.data(), 0.75f, 9, 96, dq.data());
+        std::vector<float> y1(9), y2(9);
+        ref::gemv(dq.data(), x.data(), y1.data(), 9, 96);
+        ref::gemv_q3_g32_fp8(qw.data(), qs.data(), 0.75f, x.data(), y2.data(), 9, 96);
+        report(fp8_ok && max_err(y1.data(), y2.data(), 9) < 1e-6,
+               "V5 FP8 E4M3 exact decode & Q3_G32_SYM_FP8 raw-byte golden == dequantized golden");
+    }
     // 6 of the 7 Loop-3A kernels are bit-identical to the SPIR-V that shipped before the C++ builder
     // (FNV-1a 64 of the words of the former generated header). gemv_f32 (was 999 words,
     // 0xad743f6d5a3229e6) changed on purpose in M2B: it gained the batched token dimension (WorkgroupId.z).
@@ -1151,6 +1172,169 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
             }
         }
         concurrency_test(ctx, k);
+
+        // V5: Qwen4 / Inkling Q3_G32_SYM_FP8 kernel parity (T=1, T=4, acc=false/true, gscale, subnormal/NaN scales)
+        {
+            Rng qrng(5511);
+            for (auto [M, K] : {std::pair<uint32_t, uint32_t>{513, 2048}, {77, 96}, {1, 32}}) {
+                auto W = rand_vec(qrng, size_t(M) * K, -1.0f, 1.0f);
+                const float gscale = 0.37f;
+                std::vector<uint8_t> qw, qs;
+                quantize_q3_g32_fp8(W.data(), M, K, gscale, qw, qs);
+                // Force subnormal and NaN scale bytes on the first row to verify exact FP8 E4M3 handling on GPU
+                if (qs.size() >= 2) { qs[0] = 0x01u; qs[1] = 0x7Fu; }
+                VkBuf bW(ctx, pad4(qw.size())), bS(ctx, pad4(qs.size()));
+                bW.upload(qw.data(), qw.size());
+                bS.upload(qs.data(), qs.size());
+                for (uint32_t T : {1u, 4u}) {
+                    auto x = rand_vec(qrng, size_t(T) * K, -1.0f, 1.0f);
+                    auto y0 = rand_vec(qrng, size_t(T) * M, -0.5f, 0.5f);
+                    VkBuf bx(ctx, x.size() * 4), by(ctx, y0.size() * 4);
+                    bx.upload(x);
+                    for (bool acc : {false, true}) {
+                        std::vector<float> want = y0;
+                        for (uint32_t t = 0; t < T; ++t)
+                            ref::gemv_q3_g32_fp8(qw.data(), qs.data(), gscale, x.data() + size_t(t) * K,
+                                                 want.data() + size_t(t) * M, M, K, acc);
+                        by.upload(y0);
+                        run_one(ctx, [&](VkBatch& b) { k.gemv_q3_g32_fp8(b, bW, bS, bx, by, M, K, gscale, acc, T); });
+                        parity("V5 gemv_q3_g32_fp8 M=" + std::to_string(M) + " K=" + std::to_string(K) +
+                                   " T=" + std::to_string(T) + (acc ? " +=" : ""),
+                               by.download_vec<float>(y0.size()), want, 1e-4);
+                    }
+                }
+            }
+        }
+
+        // V5: Portable Vulkan 3-Tier Hybrid MoE Manager (LFU+LRU slab pool + CPU fallback + fused GPU parity)
+        {
+            Rng mrng(5522);
+            const uint32_t L = 2, E = 8, D = 256, Ie = 256;
+            struct Q3Exp { std::vector<uint8_t> gw, gs, uw, us, dw, ds; float g_gs, u_gs, d_gs; };
+            std::vector<Q3Exp> exps(L * E);
+            for (uint32_t i = 0; i < L * E; ++i) {
+                auto wg = rand_vec(mrng, size_t(Ie) * D, -0.4f, 0.4f);
+                auto wu = rand_vec(mrng, size_t(Ie) * D, -0.4f, 0.4f);
+                auto wd = rand_vec(mrng, size_t(D) * Ie, -0.4f, 0.4f);
+                exps[i].g_gs = 0.85f; exps[i].u_gs = 0.90f; exps[i].d_gs = 0.75f;
+                quantize_q3_g32_fp8(wg.data(), Ie, D, exps[i].g_gs, exps[i].gw, exps[i].gs);
+                quantize_q3_g32_fp8(wu.data(), Ie, D, exps[i].u_gs, exps[i].uw, exps[i].us);
+                quantize_q3_g32_fp8(wd.data(), D, Ie, exps[i].d_gs, exps[i].dw, exps[i].ds);
+            }
+            auto exec_cpu_q3 = [&](const Q3Exp& ex, const float* x, uint32_t T, float* out) {
+                std::vector<float> g(size_t(T) * Ie), u(size_t(T) * Ie);
+                for (uint32_t t = 0; t < T; ++t) {
+                    ref::gemv_q3_g32_fp8(ex.gw.data(), ex.gs.data(), ex.g_gs, x + size_t(t) * D, g.data() + size_t(t) * Ie, Ie, D);
+                    ref::gemv_q3_g32_fp8(ex.uw.data(), ex.us.data(), ex.u_gs, x + size_t(t) * D, u.data() + size_t(t) * Ie, Ie, D);
+                    for (uint32_t j = 0; j < Ie; ++j) {
+                        const float gv = g[size_t(t) * Ie + j];
+                        g[size_t(t) * Ie + j] = (gv / (1.0f + std::exp(-gv))) * u[size_t(t) * Ie + j];
+                    }
+                    ref::gemv_q3_g32_fp8(ex.dw.data(), ex.ds.data(), ex.d_gs, g.data() + size_t(t) * Ie, out + size_t(t) * D, D, Ie);
+                }
+            };
+            // Size budget to hold EXACTLY 4 slots out of 16 total experts -> tests hits, CPU fallbacks, promotions & evictions!
+            const uint64_t align = std::max<uint64_t>(256u, di.min_storage_offset_align);
+            auto aup = [&](uint64_t v) { return (v + align - 1u) & ~(align - 1u); };
+            const uint64_t slot_est = 2u * (aup(pad4(q3_g32_weight_bytes(Ie, D))) + aup(pad4(q3_g32_scale_bytes(Ie, D)))) +
+                                      aup(pad4(q3_g32_weight_bytes(D, Ie))) + aup(pad4(q3_g32_scale_bytes(D, Ie)));
+            VkMoeTierManager mgr;
+            const bool init_ok = mgr.init_q3_g32(ctx, k, slot_est * 4u, L, E, D, Ie, /*promote_threshold=*/2, /*decay_interval=*/64);
+            report(init_ok && mgr.slots_capacity() == 4u, "V5 VkMoeTierManager Q3_G32 slab pool (4/16 slots)");
+            auto x = rand_vec(mrng, 3u * D, -0.5f, 0.5f);
+            std::vector<float> got(3u * D), want(3u * D);
+            double worst_q3 = 0.0;
+            auto run_e = [&](uint32_t l, uint32_t e, uint32_t T) {
+                const Q3Exp& ex = exps[l * E + e];
+                VkMoeQ3ExpertView v{ex.gw.data(), ex.gs.data(), ex.g_gs, ex.uw.data(), ex.us.data(), ex.u_gs,
+                                    ex.dw.data(), ex.ds.data(), ex.d_gs};
+                const bool on_gpu = mgr.try_exec_q3_expert(l, e, v, x.data(), T, got.data());
+                if (on_gpu) {
+                    exec_cpu_q3(ex, x.data(), T, want.data());
+                    worst_q3 = std::max(worst_q3, max_err(got.data(), want.data(), size_t(T) * D));
+                }
+                return on_gpu;
+            };
+            // Warm 4 slots: (0,0), (0,1), (0,2), (0,3) -> 4 promotions, then 4 hits
+            bool phase1 = run_e(0, 0, 1) && run_e(0, 1, 2) && run_e(0, 2, 1) && run_e(0, 3, 3);
+            bool phase2 = run_e(0, 0, 1) && run_e(0, 1, 1) && run_e(0, 2, 1) && run_e(0, 0, 1);  // (0,3) is coldest (freq=1)
+            // Cold expert (1,5) first call -> freq=1 < threshold(2) -> CPU fallback (returns false)
+            bool cold_fb = !run_e(1, 5, 1);
+            // Hot expert (1,5) second call -> freq=2 > victim (0,3) freq=1 -> evicts (0,3) & promotes (1,5)
+            bool promoted = run_e(1, 5, 2);
+            // Subsequent call to (1,5) -> VRAM hit
+            bool hit_after = run_e(1, 5, 1);
+            const auto st = mgr.stats();
+            char smsg[200];
+            std::snprintf(smsg, sizeof(smsg),
+                          "V5 VkMoeTierManager Q3_G32 3-tier lifecycle (hits=%llu prom=%llu evict=%llu cpu_fb=%llu err=%.2e)",
+                          (unsigned long long)st.vram_hits, (unsigned long long)st.vram_promotions,
+                          (unsigned long long)st.vram_evictions, (unsigned long long)st.cpu_fallbacks, worst_q3);
+            report(phase1 && phase2 && cold_fb && promoted && hit_after &&
+                       st.vram_hits == 5 && st.vram_promotions == 5 && st.vram_evictions == 1 && st.cpu_fallbacks == 1 &&
+                       worst_q3 <= 1e-4,
+                   smsg);
+        }
+
+        // V5: Hardware A/B benchmark (Q3_G32 GEMV bandwidth + Qwen4-35B-A3B top-8 MoE layer CPU vs Vulkan Tier-1 GPU)
+        if (opt.bench && di.is_gpu()) {
+            Rng brng(5533);
+            // 1) Q3_G32_SYM_FP8 GEMV bandwidth (8192x4096)
+            const uint32_t BM = 8192, BK = 4096;
+            const size_t wb = q3_g32_weight_bytes(BM, BK), sb = q3_g32_scale_bytes(BM, BK);
+            VkBuf bW(ctx, pad4(wb)), bS(ctx, pad4(sb)), bx(ctx, BK * 4), by(ctx, BM * 4);
+            bW.upload(std::vector<uint32_t>(pad4(wb) / 4, 0x24924924u));
+            bS.upload(std::vector<uint32_t>(pad4(sb) / 4, 0x38383838u));
+            bx.upload(rand_vec(brng, BK, -0.5f, 0.5f));
+            const int reps = 10;
+            VkBatch b(ctx, reps + 2);
+            b.begin();
+            for (int r = 0; r < reps; ++r) { k.gemv_q3_g32_fp8(b, bW, bS, bx, by, BM, BK, 1.0f, false, 1); b.barrier(); }
+            b.end();
+            b.submit_wait();
+            std::vector<double> ts;
+            for (int it = 0; it < 5; ++it) {
+                double w = b.submit_wait();
+                ts.push_back(b.last_gpu_ms() > 0 ? b.last_gpu_ms() : w);
+            }
+            std::sort(ts.begin(), ts.end());
+            const double q3_ms = ts[ts.size() / 2] / reps;
+            const double q3_gbps = (double(wb + sb) + double(BK + BM) * 4.0) / (q3_ms * 1e-3) / 1e9;
+
+            // 2) Qwen4-35B-A3B realistic expert shape (D=2048, inter=1024, Q3_G32_SYM_FP8, 8 active experts/layer)
+            const uint32_t MD = 2048, MI = 1024, kTop = 8;
+            const size_t e_gw = q3_g32_weight_bytes(MI, MD), e_gs = q3_g32_scale_bytes(MI, MD);
+            const size_t e_dw = q3_g32_weight_bytes(MD, MI), e_ds = q3_g32_scale_bytes(MD, MI);
+            std::vector<uint8_t> gw(pad4(e_gw), 0x49u), gs(pad4(e_gs), 0x38u), dw(pad4(e_dw), 0x49u), ds(pad4(e_ds), 0x38u);
+            auto mx = rand_vec(brng, MD, -0.5f, 0.5f);
+            std::vector<float> mout(MD, 0.0f);
+            VkMoeTierManager bm;
+            bm.init_q3_g32(ctx, k, 64ull << 20, 1, kTop, MD, MI);
+            VkMoeQ3ExpertView mv{gw.data(), gs.data(), 1.0f, gw.data(), gs.data(), 1.0f, dw.data(), ds.data(), 1.0f};
+            // Warm all 8 experts into Tier-1 VRAM
+            for (uint32_t e = 0; e < kTop; ++e) bm.try_exec_q3_expert(0, e, mv, mx.data(), 1, mout.data());
+            std::vector<double> gpu_ms;
+            for (int it = 0; it < 5; ++it) {
+                auto t0 = std::chrono::steady_clock::now();
+                for (uint32_t e = 0; e < kTop; ++e) bm.try_exec_q3_expert(0, e, mv, mx.data(), 1, mout.data());
+                auto t1 = std::chrono::steady_clock::now();
+                gpu_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+            }
+            std::sort(gpu_ms.begin(), gpu_ms.end());
+            // CPU scalar baseline for 1 expert * kTop
+            std::vector<float> cg(MI), cu(MI);
+            auto t0 = std::chrono::steady_clock::now();
+            ref::gemv_q3_g32_fp8(gw.data(), gs.data(), 1.0f, mx.data(), cg.data(), MI, MD);
+            ref::gemv_q3_g32_fp8(gw.data(), gs.data(), 1.0f, mx.data(), cu.data(), MI, MD);
+            for (uint32_t j = 0; j < MI; ++j) cg[j] = (cg[j] / (1.0f + std::exp(-cg[j]))) * cu[j];
+            ref::gemv_q3_g32_fp8(dw.data(), ds.data(), 1.0f, cg.data(), mout.data(), MD, MI);
+            auto t1 = std::chrono::steady_clock::now();
+            const double cpu_1exp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            const double vk_8exp_ms = gpu_ms[gpu_ms.size() / 2];
+            std::printf("  [V5 Q3_G32_SYM_FP8]: gemv %ux%u = %.1f GB/s (%.3f ms) | 8xMoE(D=%u,I=%u) Tier1-Vk=%.2f ms/layer vs CPU-ref=%.2f ms (%.1fx)\n",
+                        BM, BK, q3_gbps, q3_ms, MD, MI, vk_8exp_ms, cpu_1exp_ms * kTop,
+                        (cpu_1exp_ms * kTop) / std::max(1e-6, vk_8exp_ms));
+        }
 
         if (opt.bench) {
             const bool gpu = di.is_gpu();
