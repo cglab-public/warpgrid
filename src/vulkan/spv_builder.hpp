@@ -72,7 +72,7 @@ inline constexpr uint32_t kVersion1_0 = 0x00010000u;
 inline constexpr uint32_t kVersion1_3 = 0x00010300u;
 
 namespace cap {
-enum : uint32_t { Shader = 1, DotProduct = 6019, DotProductInput4x8BitPacked = 6022 };
+enum : uint32_t { Shader = 1, DotProduct = 6019, DotProductInput4x8BitPacked = 6018 };
 }
 
 namespace op {
