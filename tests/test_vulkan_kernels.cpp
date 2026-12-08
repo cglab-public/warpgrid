@@ -97,7 +97,7 @@ void host_tests() {
     }
     // SPIR-V table sanity + structural validation of every module
     const auto& shaders = spirv::shaders();
-    bool ok = static_cast<uint32_t>(Kernel::count) == 28 && shaders.size() == 28;
+    bool ok = static_cast<uint32_t>(Kernel::count) == 30 && shaders.size() == 30;
     std::string why;
     for (const auto& s : shaders) {
         ok = ok && s.code.size() > 5 && s.code[0] == 0x07230203u && s.code[1] == 0x00010000u && s.code[4] == 0 &&
@@ -106,7 +106,7 @@ void host_tests() {
         const std::string v = spirv::validate(s.code);
         if (!v.empty()) why += std::string(" ") + s.name + ": " + v;
     }
-    report(ok && why.empty(), "28 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
+    report(ok && why.empty(), "30 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
     // 6 of the 7 Loop-3A kernels are bit-identical to the SPIR-V that shipped before the C++ builder
     // (FNV-1a 64 of the words of the former generated header). gemv_f32 (was 999 words,
     // 0xad743f6d5a3229e6) changed on purpose in M2B: it gained the batched token dimension (WorkgroupId.z).
@@ -1151,6 +1151,79 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
             }
         }
         concurrency_test(ctx, k);
+
+        // V8: Inkling-2-Mini native Q3_G64 & Q2_G64 Vulkan kernel parity & bandwidth benchmark
+        {
+            Rng irng(8801);
+            for (bool is_q3 : {true, false}) {
+                const char* qname = is_q3 ? "gemv_q3_g64" : "gemv_q2_g64";
+                for (auto [M, K] : {std::pair<uint32_t, uint32_t>{513, 2048}, {77, 192}, {1, 64}}) {
+                    auto W = rand_vec(irng, size_t(M) * K, -1.0f, 1.0f);
+                    std::vector<uint8_t> wp, sm;
+                    uint32_t hi_off = 0, mn_off = 0;
+                    quantize_inkling_g64(is_q3, W.data(), M, K, wp, hi_off, sm, mn_off);
+                    VkBuf bW(ctx, pad4(wp.size())), bSM(ctx, pad4(sm.size()));
+                    bW.upload(wp.data(), wp.size());
+                    bSM.upload(sm.data(), sm.size());
+                    for (uint32_t T : {1u, 4u}) {
+                        auto x = rand_vec(irng, size_t(T) * K, -1.0f, 1.0f);
+                        auto y0 = rand_vec(irng, size_t(T) * M, -0.5f, 0.5f);
+                        VkBuf bx(ctx, x.size() * 4), by(ctx, y0.size() * 4);
+                        bx.upload(x);
+                        for (bool acc : {false, true}) {
+                            std::vector<float> want = y0;
+                            for (uint32_t t = 0; t < T; ++t)
+                                ref::gemv_inkling_g64(is_q3, wp.data(), hi_off, sm.data(), mn_off,
+                                                      x.data() + size_t(t) * K, want.data() + size_t(t) * M, M, K, acc);
+                            by.upload(y0);
+                            run_one(ctx, [&](VkBatch& b) {
+                                if (is_q3) k.gemv_q3_g64(b, bW, hi_off, bSM, mn_off, bx, by, M, K, acc, T);
+                                else k.gemv_q2_g64(b, bW, bSM, mn_off, bx, by, M, K, acc, T);
+                            });
+                            parity(std::string("V8 ") + qname + " M=" + std::to_string(M) + " K=" + std::to_string(K) +
+                                       " T=" + std::to_string(T) + (acc ? " +=" : ""),
+                                   by.download_vec<float>(y0.size()), want, 1e-4);
+                        }
+                    }
+                }
+            }
+            if (opt.bench && di.is_gpu()) {
+                const uint32_t BM = 4096, BK = 4096;
+                std::printf("  [V8 Inkling Q3_G64/Q2_G64 %ux%u (weight bytes streamed)]:", BM, BK);
+                for (bool is_q3 : {true, false}) {
+                    const size_t lo_b = pad4(q3_g64_lo_bytes(BM, BK));
+                    const size_t hi_b = is_q3 ? pad4(q3_g64_hi_bytes(BM, BK)) : 0u;
+                    const size_t sc_b = pad4(q64_sc_bytes(BM, BK));
+                    const uint32_t hi_off = static_cast<uint32_t>(lo_b / 4u);
+                    const uint32_t mn_off = static_cast<uint32_t>(sc_b / 4u);
+                    VkBuf bW(ctx, lo_b + hi_b), bSM(ctx, sc_b * 2u), bx(ctx, BK * 4), by(ctx, BM * 4);
+                    bW.upload(std::vector<uint32_t>((lo_b + hi_b) / 4, 0x55555555u));
+                    bSM.upload(std::vector<uint32_t>((sc_b * 2u) / 4, 0x38003800u));
+                    bx.upload(rand_vec(irng, BK, -0.5f, 0.5f));
+                    const int reps = 10;
+                    VkBatch b(ctx, reps + 2);
+                    b.begin();
+                    for (int r = 0; r < reps; ++r) {
+                        if (is_q3) k.gemv_q3_g64(b, bW, hi_off, bSM, mn_off, bx, by, BM, BK, false, 1);
+                        else k.gemv_q2_g64(b, bW, bSM, mn_off, bx, by, BM, BK, false, 1);
+                        b.barrier();
+                    }
+                    b.end();
+                    b.submit_wait();
+                    std::vector<double> ts;
+                    for (int it = 0; it < 5; ++it) {
+                        double w = b.submit_wait();
+                        ts.push_back(b.last_gpu_ms() > 0 ? b.last_gpu_ms() : w);
+                    }
+                    std::sort(ts.begin(), ts.end());
+                    const double ms = ts[ts.size() / 2] / reps;
+                    const double bytes = double(lo_b + hi_b + sc_b * 2u) + double(BK + BM) * 4.0;
+                    std::printf("  %s %.1f GB/s (%.3f ms)", is_q3 ? "Q3_G64" : "Q2_G64",
+                                bytes / (ms * 1e-3) / 1e9, ms);
+                }
+                std::printf("\n");
+            }
+        }
 
         if (opt.bench) {
             const bool gpu = di.is_gpu();

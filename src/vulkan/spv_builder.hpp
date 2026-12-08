@@ -1240,6 +1240,126 @@ inline std::vector<uint32_t> k_gemv_q8_0_gguf(uint32_t* nb = nullptr, uint32_t* 
     return k_gemv_tiled("gemv_q8_0_gguf", 32, 2, load_x, row_dot, nb, pb);
 }
 
+// Inkling-2-Mini native Q3_G64 / Q2_G64 asymmetric per-64-element group batched GEMV/GEMM:
+//   y[t, M] (+)= dequant(W, ScMn)[M, K] * x[t, K],  t = WorkgroupId.z, K % 64 == 0.
+//   w[i] = q[i] * fp16(sc[g]) + fp16(mn[g]), with:
+//     Q2_G64: q[i] in [0..3], 2-bit LSB-packed in w_lo (16 B / 4 u32 words per 64-elem group)
+//     Q3_G64: q[i] in [0..7], low 2 bits in w_lo + bit 2 in w_hi (8 B / 2 u32 words per group)
+//   Bindings (4):
+//     0: W    (u32[], readonly) — w_lo at [0..hi_word_off), w_hi (Q3 only) at [hi_word_off..)
+//     1: ScMn (u32[], readonly) — fp16 sc[] at [0..mn_word_off), fp16 mn[] at [mn_word_off..)
+//     2: x    (vec4[], readonly)
+//     3: y    (float[], read/write)
+//   LPB = 4 lanes per 64-elem group (each lane owns 16 consecutive elements = 4 vec4s of x).
+inline std::vector<uint32_t> k_gemv_inkling_g64(bool is_q3, uint32_t* nb_out = nullptr, uint32_t* pb = nullptr) {
+    Module m(is_q3 ? "gemv_q3_g64" : "gemv_q2_g64");
+    const Buffer W = m.buffer(0, Ty::U32, "Wq", true);
+    const Buffer SM = m.buffer(1, Ty::U32, "ScMn", true);
+    const Buffer x = m.buffer(2, Ty::V4F, "x", true);
+    const Buffer y = m.buffer(3, Ty::F32, "y");
+    const auto pc = is_q3
+        ? m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"accumulate", Ty::U32},
+                            {"hi_word_off", Ty::U32}, {"mn_word_off", Ty::U32}})
+        : m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"accumulate", Ty::U32},
+                            {"mn_word_off", Ty::U32}});
+    const Val mn_word_off = is_q3 ? pc[4] : pc[3];
+    constexpr uint32_t R = kQ4_0RowsPerGroup, T = kLocalSize / R, STRIDE = kLocalSize + T;
+    constexpr auto log2u = [](uint32_t v) { uint32_t r = 0; while (v > 1) v >>= 1, ++r; return r; };
+    const Shared sh = m.shared(Ty::F32, R * STRIDE, "part");
+    const Shared sh2 = m.shared(Ty::F32, kLocalSize, "part2");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row0 = linear_workgroup(m, wg, nwg) * R;
+    const Val tok = wg[2];
+    const Val xoff = tok * (pc[1] >> 2u);
+    const Val yoff = tok * pc[0];
+    const Val nb = pc[1] >> 6u;  // K / 64 groups per row
+    const Val sub = lid & 3u;    // 0..3: 16 elements per lane
+    const Val blk = lid >> 2u;   // 64 groups per pass across 256 threads
+    const Val last = pc[0] - 1;
+    Val rbase[R];
+    for (uint32_t r = 0; r < R; ++r) {
+        const Val rr = row0 + r;
+        const Val rowc = m.ext(glsl::UMin, Ty::U32, {rr, last});
+        rbase[r] = rowc * nb;
+    }
+    const Val lo_sh = m.cvec(Ty::V4U, {0, 2, 4, 6});
+    const Val lo_mk = u4c(m, 3);
+    const Val hi_sh = m.cvec(Ty::V4U, {0, 1, 2, 3});
+    const Val hi_mk = u4c(m, 1);
+    const Val hi_l2 = u4c(m, 2);
+    const Val one4 = f4c(m, 1.0);
+    std::vector<Var> accs;
+    for (uint32_t r = 0; r < R; ++r) accs.push_back(m.var(Ty::F32, 0.0));
+    m.for_range(blk, nb, kLocalSize / 4, [&](Val b) {
+        const Val xb = (b << 4u) + xoff + (sub << 2u);  // 16 vec4s per group + 4 vec4s per lane
+        Val xv[4];
+        Val xsum{};
+        for (uint32_t j = 0; j < 4; ++j) {
+            xv[j] = m.load(x[xb + j]);
+            const Val s = m.dot(xv[j], one4);
+            xsum = j == 0 ? s : (xsum + s);
+        }
+        const Val hi_sub = sub >> 1u;
+        const Val hi_half_sh = (sub & 1u) << 4u;
+        for (uint32_t r = 0; r < R; ++r) {
+            const Val g = rbase[r] + b;
+            const Val sm_wi = g >> 1u;
+            const Val sm_sh = (g & 1u) << 4u;
+            const Val sc = half_to_f32(m, m.load(SM[sm_wi]) >> sm_sh);
+            const Val mn = half_to_f32(m, m.load(SM[mn_word_off + sm_wi]) >> sm_sh);
+            const Val lo_w = m.load(W[(g << 2u) + sub]);
+            Val hi_w{};
+            if (is_q3) {
+                hi_w = m.load(W[pc[3] + (g << 1u) + hi_sub]) >> hi_half_sh;
+            }
+            Val qdot{};
+            for (uint32_t j = 0; j < 4; ++j) {
+                const Val lb = lo_w >> (j * 8u);
+                const Val lv = (m.vec(Ty::V4U, {lb, lb, lb, lb}) >> lo_sh) & lo_mk;
+                Val qv = lv;
+                if (is_q3) {
+                    const Val hb = hi_w >> (j * 4u);
+                    const Val hv = ((m.vec(Ty::V4U, {hb, hb, hb, hb}) >> hi_sh) & hi_mk) << hi_l2;
+                    qv = lv | hv;
+                }
+                const Val dj = m.dot(m.to_f32(qv), xv[j]);
+                qdot = j == 0 ? dj : (qdot + dj);
+            }
+            const Val a0 = m.ext(glsl::Fma, Ty::F32, {mn, xsum, accs[r].get()});
+            accs[r].set(m.ext(glsl::Fma, Ty::F32, {sc, qdot, a0}));
+        }
+    });
+    for (uint32_t r = 0; r < R; ++r) {
+        const Ptr dst = sh[static_cast<double>(r * STRIDE) + lid];
+        m.store(dst, accs[r].get());
+    }
+    m.barrier();
+    const Val rr = lid >> log2u(T);
+    const Val p = lid & (T - 1);
+    const Val base = (rr * STRIDE) + p;
+    Val s = m.load(sh[base]);
+    for (uint32_t i = 1; i < R; ++i) s = s + m.load(sh[base + i * T]);
+    m.store(sh2[lid], s);
+    m.barrier();
+    const Val row = row0 + lid;
+    const Val c1 = lid < R;
+    const Val c2 = row < pc[0];
+    m.if_(c1 & c2, [&] {
+        const Val b2 = lid * T;
+        Val tot = m.load(sh2[b2]);
+        for (uint32_t i = 1; i < T; ++i) tot = tot + m.load(sh2[b2 + i]);
+        const Val c = m.ne(pc[2], 0);
+        const Val yrow = row + yoff;
+        const Val yv = m.load(y[yrow]);
+        const Val prev = m.select(c, yv, 0.0);
+        m.store(y[yrow], tot + prev);
+    });
+    if (nb_out) *nb_out = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
 // GGUF Q4_K, 144-byte super-blocks of 256 (always word aligned): fp16 d | fp16 dmin | scales[12] | qs[128].
 // Chunk j (0..3) of 64 elements: qs[32j + l] low nibble -> element 64j + l (sub-block 2j), high nibble ->
 // element 64j + 32 + l (sub-block 2j + 1); w = d * sc[is] * q - dmin * m[is] with (sc, m) =
@@ -2583,7 +2703,9 @@ enum class Kernel : uint32_t {
     kv_write_q4 = 25,
     attn_causal_q8 = 26,
     attn_causal_q4 = 27,
-    count = 28,
+    gemv_q3_g64 = 28,
+    gemv_q2_g64 = 29,
+    count = 30,
 };
 
 struct Shader {
@@ -2603,7 +2725,7 @@ inline const char* kernel_name(Kernel k) {
                                             "gemm_q4_0_gguf",  "gemm_q4_1_gguf",  "gemm_q8_0_gguf",
                                             "gemm_q4_k_gguf",  "gemm_q5_k_gguf",  "gemm_q6_k_gguf",
                                             "kv_write_q8",     "kv_write_q4",     "attn_causal_q8",
-                                            "attn_causal_q4"};
+                                            "attn_causal_q4",  "gemv_q3_g64",     "gemv_q2_g64"};
     return names[static_cast<uint32_t>(k)];
 }
 
@@ -2644,6 +2766,8 @@ inline std::vector<Shader> build_all() {
             case Kernel::kv_write_q4: s.code = k_kv_write_q4(nb, pb); break;
             case Kernel::attn_causal_q8: s.code = k_attn_causal_q8(nb, pb); break;
             case Kernel::attn_causal_q4: s.code = k_attn_causal_q4(nb, pb); break;
+            case Kernel::gemv_q3_g64: s.code = k_gemv_inkling_g64(true, nb, pb); break;
+            case Kernel::gemv_q2_g64: s.code = k_gemv_inkling_g64(false, nb, pb); break;
             case Kernel::count: break;
         }
     }

@@ -219,6 +219,53 @@ inline size_t gguf_fmt_bytes(GgufFmt f, size_t M, size_t K) {
     return M * (K / gguf_fmt_block_elems(f)) * gguf_fmt_block_bytes(f);
 }
 
+// ---------------------------------------------------------------------------
+// Inkling-2-Mini native Q3_G64 / Q2_G64 format helpers (asymmetric per-64 FP16 scale + min)
+// ---------------------------------------------------------------------------
+inline size_t q3_g64_lo_bytes(size_t M, size_t K) { return M * (K / 4u); }
+inline size_t q3_g64_hi_bytes(size_t M, size_t K) { return M * (K / 8u); }
+inline size_t q64_sc_bytes(size_t M, size_t K) { return M * (K / 64u) * 2u; }
+
+inline void quantize_inkling_g64(bool is_q3, const float* w, size_t M, size_t K,
+                                 std::vector<uint8_t>& w_packed, uint32_t& hi_word_off,
+                                 std::vector<uint8_t>& sm_packed, uint32_t& mn_word_off) {
+    if (K % 64u != 0) throw std::invalid_argument("quantize_inkling_g64: K must be a multiple of 64");
+    const size_t nb = K / 64u;
+    const size_t lo_b = pad4(q3_g64_lo_bytes(M, K));
+    const size_t hi_b = is_q3 ? pad4(q3_g64_hi_bytes(M, K)) : 0u;
+    const size_t sc_b = pad4(q64_sc_bytes(M, K));
+    hi_word_off = static_cast<uint32_t>(lo_b / 4u);
+    mn_word_off = static_cast<uint32_t>(sc_b / 4u);
+    w_packed.assign(lo_b + hi_b, 0);
+    sm_packed.assign(sc_b * 2u, 0);
+    uint8_t* lo_dst = w_packed.data();
+    uint8_t* hi_dst = is_q3 ? (w_packed.data() + lo_b) : nullptr;
+    uint16_t* sc_dst = reinterpret_cast<uint16_t*>(sm_packed.data());
+    uint16_t* mn_dst = reinterpret_cast<uint16_t*>(sm_packed.data() + sc_b);
+    const int qmax = is_q3 ? 7 : 3;
+    for (size_t r = 0; r < M; ++r) {
+        for (size_t g = 0; g < nb; ++g) {
+            const float* src = w + r * K + g * 64u;
+            float mn = src[0], mx = src[0];
+            for (uint32_t i = 1; i < 64u; ++i) { mn = std::min(mn, src[i]); mx = std::max(mx, src[i]); }
+            const float sc = (mx - mn) / static_cast<float>(qmax);
+            const uint16_t sc_h = f32_to_fp16(sc), mn_h = f32_to_fp16(mn);
+            const size_t gi = r * nb + g;
+            sc_dst[gi] = sc_h;
+            mn_dst[gi] = mn_h;
+            const float sc_f = fp16_to_f32(sc_h), mn_f = fp16_to_f32(mn_h);
+            const float inv = sc_f > 0.0f ? (1.0f / sc_f) : 0.0f;
+            uint8_t* lp = lo_dst + gi * 16u;
+            uint8_t* hp = hi_dst ? (hi_dst + gi * 8u) : nullptr;
+            for (uint32_t i = 0; i < 64u; ++i) {
+                const int q = std::clamp(static_cast<int>(std::lrintf((src[i] - mn_f) * inv)), 0, qmax);
+                lp[i >> 2u] |= static_cast<uint8_t>((q & 3) << ((i & 3u) * 2u));
+                if (hp && (q & 4)) hp[i >> 3u] |= static_cast<uint8_t>(1u << (i & 7u));
+            }
+        }
+    }
+}
+
 // Device buffer holding a raw GGUF Q4 tensor exactly as stored in the file (e.g. a pointer into the
 // mmap'd model): copied verbatim, zero requantization, size padded to a multiple of 4 bytes.
 inline VkBuf make_gguf_weight_buffer(VkContext& ctx, const void* raw, size_t bytes) {
@@ -236,11 +283,14 @@ struct PcRope { uint32_t pos, head_dim, num_heads; };
 struct PcRopeBatch { uint32_t pos0, head_dim, num_heads, rope_dim, mode; float mscale; };
 struct PcKvWrite { uint32_t start_pos, kv_dim, T; };
 struct PcGemv { uint32_t M, K, accumulate; };
+struct PcGemvQ3G64 { uint32_t M, K, accumulate, hi_word_off, mn_word_off; };
+struct PcGemvQ2G64 { uint32_t M, K, accumulate, mn_word_off; };
 struct PcGemm { uint32_t M, K, T, accumulate; };
 struct PcAttn { uint32_t seq_len, n_heads, n_kv_heads, head_dim; float scale; };
 struct PcAttnCausal { uint32_t start_pos, n_heads, n_kv_heads, head_dim, window; float scale; };
 static_assert(sizeof(PcRmsNorm) == 8 && sizeof(PcRope) == 12 && sizeof(PcRopeBatch) == 24 &&
-              sizeof(PcKvWrite) == 12 && sizeof(PcGemv) == 12 && sizeof(PcGemm) == 16 &&
+              sizeof(PcKvWrite) == 12 && sizeof(PcGemv) == 12 && sizeof(PcGemvQ3G64) == 20 &&
+              sizeof(PcGemvQ2G64) == 16 && sizeof(PcGemm) == 16 &&
               sizeof(PcAttn) == 20 && sizeof(PcAttnCausal) == 24);
 
 // Bytes a binding exposes to the shader (range, or the rest of the buffer for VK_WHOLE_SIZE).
@@ -352,7 +402,7 @@ inline void dequantize_kv_q4(const uint32_t* src, uint64_t n, float* dst) {
 class VkKernels {
 public:
     explicit VkKernels(VkContext& ctx) : ctx_(&ctx) {
-        static_assert(static_cast<uint32_t>(Kernel::count) == 28);
+        static_assert(static_cast<uint32_t>(Kernel::count) == 30);
         const auto& shaders = spirv::shaders();  // built once per process, < 2 ms
         const PushSize push[] = {{Kernel::rmsnorm_f32, sizeof(PcRmsNorm)},   {Kernel::silu_mul_f32, sizeof(PcN)},
                                  {Kernel::rope_f32, sizeof(PcRope)},         {Kernel::gemv_f32, sizeof(PcGemv)},
@@ -368,7 +418,8 @@ public:
                                  {Kernel::gemm_q4_k_gguf, sizeof(PcGemm)},   {Kernel::gemm_q5_k_gguf, sizeof(PcGemm)},
                                  {Kernel::gemm_q6_k_gguf, sizeof(PcGemm)},   {Kernel::kv_write_q8, sizeof(PcKvWrite)},
                                  {Kernel::kv_write_q4, sizeof(PcKvWrite)},   {Kernel::attn_causal_q8, sizeof(PcAttnCausal)},
-                                 {Kernel::attn_causal_q4, sizeof(PcAttnCausal)}};
+                                 {Kernel::attn_causal_q4, sizeof(PcAttnCausal)},
+                                 {Kernel::gemv_q3_g64, sizeof(PcGemvQ3G64)}, {Kernel::gemv_q2_g64, sizeof(PcGemvQ2G64)}};
         for (const auto& p : push) {
             const auto& s = shaders[static_cast<uint32_t>(p.k)];
             if (s.push_constant_bytes != p.bytes)
@@ -494,6 +545,39 @@ public:
     void gemv_q6_k_gguf(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool acc = false,
                         uint32_t T = 1) const {
         gemv_gguf(b, GgufFmt::Q6_K, W, x, y, M, K, acc, T);
+    }
+    // Inkling-2-Mini native Q3_G64 / Q2_G64 batched GEMV/GEMM.
+    void gemv_q3_g64(VkBatch& b, BufView W_lohi, uint32_t hi_word_off, BufView ScMn, uint32_t mn_word_off,
+                     BufView x, BufView y, uint32_t M, uint32_t K, bool accumulate = false, uint32_t T = 1) const {
+        if (M == 0) return;
+        if (K == 0 || K % 64u != 0 || T == 0)
+            throw std::invalid_argument("gemv_q3_g64: K must be a positive multiple of 64 and T >= 1");
+        if (T > ctx_->info().max_wg_count[2])
+            throw std::invalid_argument("gemv_q3_g64: T exceeds maxWorkGroupCount.z");
+        const uint64_t need_w = static_cast<uint64_t>(hi_word_off) * 4ull + pad4(q3_g64_hi_bytes(M, K));
+        const uint64_t need_sm = static_cast<uint64_t>(mn_word_off) * 4ull + pad4(q64_sc_bytes(M, K));
+        if (bound_bytes(W_lohi) < need_w || bound_bytes(ScMn) < need_sm ||
+            bound_bytes(x) < static_cast<uint64_t>(T) * K * 4ull || bound_bytes(y) < static_cast<uint64_t>(T) * M * 4ull)
+            throw std::invalid_argument("gemv_q3_g64: binding shorter than tensor");
+        PcGemvQ3G64 pc{M, K, accumulate ? 1u : 0u, hi_word_off, mn_word_off};
+        auto g = grid_2d((M + spirv::kQ4_0RowsPerGroup - 1) / spirv::kQ4_0RowsPerGroup, ctx_->info().max_wg_count[0]);
+        b.dispatch(pipeline(Kernel::gemv_q3_g64), {W_lohi, ScMn, x, y}, &pc, g.first, g.second, T);
+    }
+    void gemv_q2_g64(VkBatch& b, BufView W_lo, BufView ScMn, uint32_t mn_word_off,
+                     BufView x, BufView y, uint32_t M, uint32_t K, bool accumulate = false, uint32_t T = 1) const {
+        if (M == 0) return;
+        if (K == 0 || K % 64u != 0 || T == 0)
+            throw std::invalid_argument("gemv_q2_g64: K must be a positive multiple of 64 and T >= 1");
+        if (T > ctx_->info().max_wg_count[2])
+            throw std::invalid_argument("gemv_q2_g64: T exceeds maxWorkGroupCount.z");
+        const uint64_t need_w = pad4(q3_g64_lo_bytes(M, K));
+        const uint64_t need_sm = static_cast<uint64_t>(mn_word_off) * 4ull + pad4(q64_sc_bytes(M, K));
+        if (bound_bytes(W_lo) < need_w || bound_bytes(ScMn) < need_sm ||
+            bound_bytes(x) < static_cast<uint64_t>(T) * K * 4ull || bound_bytes(y) < static_cast<uint64_t>(T) * M * 4ull)
+            throw std::invalid_argument("gemv_q2_g64: binding shorter than tensor");
+        PcGemvQ2G64 pc{M, K, accumulate ? 1u : 0u, mn_word_off};
+        auto g = grid_2d((M + spirv::kQ4_0RowsPerGroup - 1) / spirv::kQ4_0RowsPerGroup, ctx_->info().max_wg_count[0]);
+        b.dispatch(pipeline(Kernel::gemv_q2_g64), {W_lo, ScMn, x, y}, &pc, g.first, g.second, T);
     }
     static Kernel kernel_of(GgufFmt f) {
         switch (f) {
@@ -705,6 +789,36 @@ inline void gemv_gguf_q4(GgufQ4 f, const uint8_t* q, const float* x, float* y, s
                 const double w1 = f == GgufQ4::Q4_0 ? (q1 - 8.0) * d : q1 * d + m;
                 acc += w0 * xb[j] + w1 * xb[j + 16];
             }
+        }
+        y[r] = static_cast<float>(acc + (accumulate ? y[r] : 0.0));
+    }
+}
+
+inline void gemv_inkling_g64(bool is_q3, const uint8_t* w_packed, uint32_t hi_word_off,
+                             const uint8_t* sm_packed, uint32_t mn_word_off,
+                             const float* x, float* y, size_t M, size_t K, bool accumulate = false) {
+    const size_t nb = K / 64u;
+    const uint8_t* lo_base = w_packed;
+    const uint8_t* hi_base = is_q3 ? (w_packed + size_t(hi_word_off) * 4u) : nullptr;
+    const uint16_t* sc_base = reinterpret_cast<const uint16_t*>(sm_packed);
+    const uint16_t* mn_base = reinterpret_cast<const uint16_t*>(sm_packed + size_t(mn_word_off) * 4u);
+    for (size_t r = 0; r < M; ++r) {
+        double acc = 0.0;
+        for (size_t g = 0; g < nb; ++g) {
+            const size_t gi = r * nb + g;
+            const double sc = fp16_to_f32(sc_base[gi]);
+            const double mn = fp16_to_f32(mn_base[gi]);
+            const uint8_t* lp = lo_base + gi * 16u;
+            const uint8_t* hp = hi_base ? (hi_base + gi * 8u) : nullptr;
+            const float* xb = x + g * 64u;
+            double qx = 0.0, xs = 0.0;
+            for (uint32_t i = 0; i < 64u; ++i) {
+                uint32_t q = (static_cast<uint32_t>(lp[i >> 2u]) >> ((i & 3u) * 2u)) & 3u;
+                if (hp) q |= (((static_cast<uint32_t>(hp[i >> 3u]) >> (i & 7u)) & 1u) << 2u);
+                qx += static_cast<double>(q) * xb[i];
+                xs += xb[i];
+            }
+            acc += qx * sc + xs * mn;
         }
         y[r] = static_cast<float>(acc + (accumulate ? y[r] : 0.0));
     }
