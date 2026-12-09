@@ -24,7 +24,14 @@
 #include <fstream>
 #include <memory>
 #include <thread>
+#if !defined(_WIN32)
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
@@ -315,6 +322,10 @@ static std::string self_exe_path() {
     char buf[4097];
     uint32_t size = sizeof(buf);
     if (_NSGetExecutablePath(buf, &size) == 0) return std::string(buf);
+#elif defined(_WIN32)
+    char buf[MAX_PATH];
+    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) return std::string(buf, n);
 #endif
     return "warpgrid";
 }
@@ -414,7 +425,7 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
             }
             if (ok && !ink::wait_for_log_line(paths.log_file(), "Listening on", start_timeout_ms, launch_offset, pid)) {
                 fprintf(stderr, "Error: daemon started but did not bind port %d (see %s)\n", port, paths.log_file().c_str());
-                if (ink::pid_alive(pid)) ::kill(pid, SIGTERM);
+                if (ink::pid_alive(pid)) ink::terminate_pid(pid, false);
                 ink::remove_file_quiet(paths.state_file());
                 ink::remove_file_quiet(paths.pid_file());
                 return 1;
@@ -428,6 +439,10 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
             printf("Started warpgrid (pid %d)\n", pid);
             return 0;
         }
+#if defined(_WIN32)
+        fprintf(stderr, "Error: daemon start is not supported on Windows; run warpgrid directly in foreground or via Start-Process\n");
+        return 1;
+#else
         ink::write_pid_file(paths.pid_file(), (int)getpid());
         instance_lock->close_child();
         instance_lock.reset();
@@ -440,6 +455,7 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
         execv(exe.c_str(), re_argv_ptrs.data());
         fprintf(stderr, "Error: failed to exec warpgrid\n");
         _exit(1);
+#endif
     }
     if (cmd == "stop") {
         int pid = 0;
@@ -456,13 +472,13 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
             ink::remove_file_quiet(paths.pid_file());
             return 1;
         }
-        ::kill(pid, SIGTERM);
+        ink::terminate_pid(pid, false);
         for (int i = 0; i < 50; ++i) {
             if (!ink::pid_alive(pid)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         if (ink::pid_alive(pid)) {
-            ::kill(pid, SIGKILL);
+            ink::terminate_pid(pid, true);
             for (int i = 0; i < 20; ++i) {
                 if (!ink::pid_alive(pid)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -541,12 +557,12 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
                 ink::remove_file_quiet(paths.pid_file());
                 return 1;
             }
-            ::kill(pid, SIGTERM);
+            ink::terminate_pid(pid, false);
             for (int i = 0; i < 50; ++i) {
                 if (!ink::pid_alive(pid)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
-            if (ink::pid_alive(pid)) ::kill(pid, SIGKILL);
+            if (ink::pid_alive(pid)) ink::terminate_pid(pid, true);
             if (!ink::wait_for_confirmed_exit(pid, start_epoch, 5000)) {
                 fprintf(stderr, "Error: pid %d did not exit after SIGKILL (see instance %s)\n", pid, instance.c_str());
                 return 1;
@@ -587,7 +603,7 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
             }
             if (ok && !ink::wait_for_log_line(paths.log_file(), "Listening on", start_timeout_ms, launch_offset, pid2)) {
                 fprintf(stderr, "Error: daemon started but did not bind port %d (see %s)\n", restart_port, paths.log_file().c_str());
-                if (ink::pid_alive(pid2)) ::kill(pid2, SIGTERM);
+                if (ink::pid_alive(pid2)) ink::terminate_pid(pid2, false);
                 ink::remove_file_quiet(paths.state_file());
                 ink::remove_file_quiet(paths.pid_file());
                 return 1;
@@ -601,6 +617,10 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
             printf("Restarted warpgrid (pid %d)\n", pid2);
             return 0;
         }
+#if defined(_WIN32)
+        fprintf(stderr, "Error: daemon restart is not supported on Windows; run warpgrid directly\n");
+        return 1;
+#else
         ink::write_pid_file(paths.pid_file(), (int)getpid());
         instance_lock->close_child();
         instance_lock.reset();
@@ -613,6 +633,7 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
         execv(exe.c_str(), re_argv_ptrs.data());
         fprintf(stderr, "Error: failed to exec warpgrid\n");
         _exit(1);
+#endif
     }
     if (cmd == "logs") {
         if (!std::filesystem::exists(paths.log_file())) {
