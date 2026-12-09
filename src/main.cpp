@@ -303,7 +303,11 @@ static std::vector<std::string> normalize_path_flags(std::vector<std::string> in
 // stale env), otherwise fall back to the existing WARPGRID_API_KEY. Recomputes the flag from
 // the effective state so start and restart never persist a stale flag.
 static bool resolve_api_credentials(std::string& api_key) {
+#if !defined(_WIN32)
     if (!api_key.empty()) ::setenv("WARPGRID_API_KEY", api_key.c_str(), 1);
+#else
+    if (!api_key.empty()) _putenv_s("WARPGRID_API_KEY", api_key.c_str());
+#endif
     const char* env = std::getenv("WARPGRID_API_KEY");
     return env != nullptr && env[0] != '\0';
 }
