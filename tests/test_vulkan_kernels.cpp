@@ -99,7 +99,23 @@ void host_tests() {
                       cold.size(), words, g_spirv_cold_ms, g_spirv_warm_ms);
         report(g_spirv_cold_ms < 2.0 && g_spirv_warm_ms < 2.0, nm);
     }
-    // SPIR-V table sanity + structural validation of every module
+    // SPIR-V table sanity + structural validation of every module (both SPIR-V 1.0 and SPIR-V 1.3 subgroup variants)
+    for (bool sg : {false, true}) {
+        const auto& shs = spirv::shaders(sg);
+        report(shs.size() == static_cast<size_t>(Kernel::count),
+               std::string("SPIR-V ") + (sg ? "1.3-subgroup" : "1.0") + " table size == Kernel::count");
+        bool all_ok = true;
+        std::string first_err;
+        for (const auto& s : shs) {
+            std::string e = spirv::validate(s.code);
+            if (!e.empty()) {
+                all_ok = false;
+                if (first_err.empty()) first_err = std::string(s.name) + ": " + e;
+            }
+        }
+        report(all_ok, std::string("SPIR-V ") + (sg ? "1.3-subgroup" : "1.0") + " structural validation" +
+                           (first_err.empty() ? "" : (" (" + first_err + ")")));
+    }
     const auto& shaders = spirv::shaders();
     bool ok = static_cast<uint32_t>(Kernel::count) == 28 && shaders.size() == 28;
     std::string why;
@@ -1422,6 +1438,44 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
         test_vulkan_vs_cpu_fp32_transformer_layer_parity(ctx, k);
         concurrency_test(ctx, k);
         zero_copy_uma_test_and_bench(ctx, k, opt.bench);
+
+        // V2 A/B benchmark: SPIR-V 1.0 vs SPIR-V 1.3 Subgroups (+ subgroup_size_control on Intel)
+        if (opt.bench && k.using_subgroups() && di.is_gpu()) {
+            VkKernels k_base(ctx, /*force_no_subgroups=*/true, 0);
+            const auto bench_attn = [&](const VkKernels& kk) {
+                Rng arng(4242);
+                const uint32_t seq = 4096, heads = 16, nkv = 4, D = 128;
+                VkBuf bq(ctx, size_t(heads) * D * 4), bK(ctx, size_t(seq) * nkv * D * 4),
+                      bV(ctx, size_t(seq) * nkv * D * 4), bO(ctx, size_t(heads) * D * 4);
+                bq.upload(rand_vec(arng, size_t(heads) * D, -1.0f, 1.0f));
+                bK.upload(rand_vec(arng, size_t(seq) * nkv * D, -0.5f, 0.5f));
+                bV.upload(rand_vec(arng, size_t(seq) * nkv * D, -0.5f, 0.5f));
+                const float sc = 1.0f / std::sqrt(float(D));
+                VkBatch b(ctx, 10);
+                b.begin();
+                for (int r = 0; r < 5; ++r) { kk.attn_decode(b, bq, bK, bV, bO, seq, heads, nkv, D, sc); b.barrier(); }
+                b.end();
+                b.submit_wait();
+                double best = 1e9;
+                for (int it = 0; it < 5; ++it) {
+                    double w = b.submit_wait();
+                    best = std::min(best, b.last_gpu_ms() > 0 ? b.last_gpu_ms() : w);
+                }
+                return best / 5.0;
+            };
+            const double attn_v10 = bench_attn(k_base);
+            const double attn_v13 = bench_attn(k);
+            const double gq4_v10 = gemv_bandwidth(ctx, k_base, WeightFormat::GGUF_Q4_0, 8192, 4096, 5);
+            const double gq4_v13 = gemv_bandwidth(ctx, k, WeightFormat::GGUF_Q4_0, 8192, 4096, 5);
+            const BlockResult blk_v10 = bench_transformer_block(ctx, k_base, BlockShape::llama_1b(), WeightFormat::GGUF_Q4_0, 5, 8);
+            const BlockResult blk_v13 = bench_transformer_block(ctx, k, BlockShape::llama_1b(), WeightFormat::GGUF_Q4_0, 5, 8);
+            const double ms10 = blk_v10.ms_gpu > 0 ? blk_v10.ms_gpu : blk_v10.ms_wall;
+            const double ms13 = blk_v13.ms_gpu > 0 ? blk_v13.ms_gpu : blk_v13.ms_wall;
+            std::printf("  [V2 A/B SPIR-V 1.0 vs 1.3-Subgroups(wide_sg=%u)] attn4k: %.3f -> %.3f ms (%.2fx) | "
+                        "gguf_q4_0 gemv: %.1f -> %.1f GB/s | llama-1b layer: %.3f -> %.3f ms (%.2fx)\n",
+                        k.required_subgroup_size(), attn_v10, attn_v13, attn_v10 / std::max(1e-4, attn_v13),
+                        gq4_v10, gq4_v13, ms10, ms13, ms10 / std::max(1e-4, ms13));
+        }
 
         if (opt.bench) {
             const bool gpu = di.is_gpu();
