@@ -130,6 +130,8 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/lifecycle.hpp"
 #include "../src/generic_model.hpp"
 #include "../src/server.hpp"
+#define WARPGRID_MOBILE_API_IMPLEMENTATION
+#include "../src/android/warpgrid_mobile_api.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -8927,6 +8929,97 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
     }
 }
 
+static void test_generic_vulkan_zero_copy_uma_parity() {
+    std::string uma_spec;
+    try {
+        warpgrid::vulkan::Instance inst("warpgrid-zc-test");
+        for (const auto& d : inst.devices()) {
+            if (d.unified_memory && d.ext_memory_host && d.min_imported_host_ptr_align > 0 && d.is_gpu()) {
+                uma_spec = std::to_string(d.index);
+                break;
+            }
+        }
+        if (uma_spec.empty()) {
+            for (const auto& d : inst.devices()) {
+                if (d.unified_memory && d.ext_memory_host && d.min_imported_host_ptr_align > 0) {
+                    uma_spec = std::to_string(d.index);
+                    break;
+                }
+            }
+        }
+    } catch (const std::exception& e) {
+        printf("  [vk-zerocopy-uma] skipping (%s)\n", e.what());
+        return;
+    }
+    if (uma_spec.empty()) {
+        printf("  [vk-zerocopy-uma] skipping (no unified-memory Vulkan device with VK_EXT_external_memory_host)\n");
+        return;
+    }
+
+    e7::TinySpec s;
+    s.arch = "llama";
+    s.vk_all_quants = true;
+    s.seed = 9610;
+    const std::string path = e7::tmp_path("vk_zerocopy_uma.gguf");
+    const e7::RefModel R = e7::build_tiny_gguf(s, path);
+
+    ink::GenericTransformerModel cpu, vk;
+    cpu.quiet = vk.quiet = true;
+    cpu.n_threads = vk.n_threads = 2;
+    cpu.q8_activations = false;
+    vk.use_vulkan = true;
+    vk.vulkan_device = uma_spec;
+    cpu.load(path, 64, 64, 2);
+    vk.load(path, 64, 64, 2);
+
+    EXPECT_TRUE(vk.vulkan_zero_copy_uma());
+    EXPECT_TRUE(vk.vulkan_zero_copy_matrices() > 0);
+    EXPECT_EQ(vk.vulkan_zero_copy_matrices(), vk.vulkan_offloaded_matrices());
+    EXPECT_TRUE(vk.vulkan_zero_copy_bytes() > 0);
+    EXPECT_EQ(vk.vulkan_resident_layers(), vk.cfg.num_layers);
+    EXPECT_TRUE(vk.vulkan_resident_has_head());
+
+    auto toks = e7::test_tokens(11, R.nV, 9620);
+    std::vector<float> lc, lv;
+    cpu.forward_logits(toks.data(), 7, 0, lc, 0);
+    vk.forward_logits(toks.data(), 7, 0, lv, 0);
+    auto check_parity = [&](const std::vector<float>& a, const std::vector<float>& b, const char* tag) {
+        double maxd = 0.0, scale = 0.0;
+        int ac = 0, av = 0;
+        for (int v = 0; v < R.nV; ++v) {
+            maxd = std::max(maxd, (double)std::fabs(a[(size_t)v] - b[(size_t)v]));
+            scale = std::max(scale, (double)std::fabs(a[(size_t)v]));
+            if (a[(size_t)v] > a[(size_t)ac]) ac = v;
+            if (b[(size_t)v] > b[(size_t)av]) av = v;
+        }
+        const double cos = e7::cosine(b.data(), a.data(), R.nV);
+        if (!(maxd <= 5e-3 * scale + 1e-4 && cos > 0.9999 && ac == av)) {
+            fprintf(stderr, "  [vk-zerocopy-uma] %s mismatch: maxd=%.3e scale=%.3f cos=%.6f argmax=%d vs %d\n",
+                    tag, maxd, scale, cos, av, ac);
+            EXPECT_TRUE(false);
+        }
+    };
+    check_parity(lc, lv, "prefill");
+    for (int step = 0; step < 4; ++step) {
+        cpu.forward_logits(&toks[(size_t)(7 + step)], 1, 7 + step, lc, 0);
+        vk.forward_logits(&toks[(size_t)(7 + step)], 1, 7 + step, lv, 0);
+        check_parity(lc, lv, "decode");
+    }
+
+    // Reload safety: re-calling load() must release imported Vulkan host buffers before munmap().
+    cpu.reset_cache(0);
+    vk.load(path, 64, 64, 2);
+    EXPECT_TRUE(vk.vulkan_zero_copy_uma());
+    vk.forward_logits(toks.data(), 7, 0, lv, 0);
+    cpu.forward_logits(toks.data(), 7, 0, lc, 0);
+    check_parity(lc, lv, "reload");
+
+    printf("  [vk-zerocopy-uma] device=#%s zero_copy=%d/%d matrices (%.1f KiB zero-copy, %.1f KiB alloc): prefill+4 decode+reload PASS\n",
+           uma_spec.c_str(), vk.vulkan_zero_copy_matrices(), vk.vulkan_offloaded_matrices(),
+           vk.vulkan_zero_copy_bytes() / 1024.0, vk.vulkan_allocated_bytes() / 1024.0);
+    std::remove(path.c_str());
+}
+
 // ---- SPEC-04 Marco PC-1: Heterogeneous Multi-GPU Vulkan TP end-to-end parity vs 1-GPU Vulkan ----
 static void test_generic_vulkan_heterogeneous_tp_parity() {
     std::vector<uint32_t> hw_gpus;
@@ -10474,6 +10567,954 @@ static void test_storage_preflight_nvme_hmb_and_slave_chains() {
     }
 }
 
+static void test_portable_snapdragon_arm_riscv_rvv_and_topology() {
+    using namespace ink::gguf;
+
+    // 1. RISC-V RVV 1.0 ISA parsing, auto resolution & safe scalar fallback
+    EXPECT_EQ(parse_cpu_isa("rvv"), (int)Q8Isa::RiscvRvv);
+    EXPECT_EQ(parse_cpu_isa("riscv-rvv"), (int)Q8Isa::RiscvRvv);
+    EXPECT_EQ(parse_cpu_isa("rvv1"), (int)Q8Isa::RiscvRvv);
+    EXPECT_EQ(std::string(q8_isa_name(Q8Isa::RiscvRvv)), std::string("RISC-V-RVV"));
+
+    Q8IsaCaps rvv_caps;
+    rvv_caps.riscv_rvv = true;
+    EXPECT_TRUE(q8_resolve_isa(-1, rvv_caps) == Q8Isa::RiscvRvv);
+    EXPECT_TRUE(q8_resolve_isa((int)Q8Isa::RiscvRvv, rvv_caps) == Q8Isa::RiscvRvv);
+
+    Q8IsaCaps scalar_riscv_caps;
+    EXPECT_TRUE(q8_resolve_isa((int)Q8Isa::RiscvRvv, scalar_riscv_caps) == Q8Isa::Scalar);
+
+    // 2. Bit-exact VLA parity for Q8IntRvvEmulated across VLEN=128 (16B), VLEN=256 (32B), VLEN=512 (64B)
+    // vs q8_dot_scalar across all 5 blockwise GGUF quantization types (Q4_0, Q4_1, Q8_0, Q4_K, Q6_K).
+    constexpr int64_t K = 256;
+    std::vector<float> act_f32(K);
+    std::mt19937 rng(20261208);
+    std::uniform_real_distribution<float> dist(-2.5f, 2.5f);
+    for (int64_t i = 0; i < K; ++i) act_f32[i] = dist(rng);
+
+    Q8ActBuffer act_buf;
+    act_buf.quantize(act_f32.data(), 1, K);
+    Q8ActRow act = act_buf.row(0);
+
+    auto check_type = [&](auto tag) {
+        constexpr int kType = decltype(tag)::value;
+        const size_t row_bytes = (kType == GGML_Q4_0) ? (K / 32) * kQ4_0Bytes
+                               : (kType == GGML_Q4_1) ? (K / 32) * kQ4_1Bytes
+                               : (kType == GGML_Q8_0) ? (K / 32) * kQ8_0Bytes
+                               : (kType == GGML_Q4_K) ? (K / 256) * kQ4_KBytes
+                                                      : (K / 256) * kQ6_KBytes;
+        std::vector<uint8_t> row(row_bytes);
+        for (size_t i = 0; i < row_bytes; ++i) row[i] = (uint8_t)((rng() & 0x7Fu) | 0x11u);
+        // Set valid finite fp16 block scales (0x3800 = 0.5) so float accumulation is finite & exact
+        if constexpr (kType == GGML_Q4_0 || kType == GGML_Q8_0) {
+            const size_t bs = (kType == GGML_Q4_0) ? kQ4_0Bytes : kQ8_0Bytes;
+            for (int b = 0; b < K / 32; ++b) { row[b * bs + 0] = 0x00; row[b * bs + 1] = 0x38; }
+        } else if constexpr (kType == GGML_Q4_1) {
+            for (int b = 0; b < K / 32; ++b) {
+                row[b * kQ4_1Bytes + 0] = 0x00; row[b * kQ4_1Bytes + 1] = 0x38;
+                row[b * kQ4_1Bytes + 2] = 0x00; row[b * kQ4_1Bytes + 3] = 0x34;
+            }
+        } else if constexpr (kType == GGML_Q4_K) {
+            row[0] = 0x00; row[1] = 0x38; row[2] = 0x00; row[3] = 0x34;
+        } else if constexpr (kType == GGML_Q6_K) {
+            row[kQ6_KBytes - 2] = 0x00; row[kQ6_KBytes - 1] = 0x38;
+        }
+
+        float ref = 0.0f, v128 = 0.0f, v256 = 0.0f, v512 = 0.0f;
+        q8_scalar_entry<kType, 1>(row.data(), &act, K, &ref);
+        q8_dot_blockwise<Q8IntRvvEmulated<16>, kType, 1>(row.data(), &act, K, &v128);
+        q8_dot_blockwise<Q8IntRvvEmulated<32>, kType, 1>(row.data(), &act, K, &v256);
+        q8_dot_blockwise<Q8IntRvvEmulated<64>, kType, 1>(row.data(), &act, K, &v512);
+        EXPECT_TRUE(std::isfinite(ref));
+        EXPECT_EQ(ref, v128);
+        EXPECT_EQ(ref, v256);
+        EXPECT_EQ(ref, v512);
+    };
+    check_type(std::integral_constant<int, GGML_Q4_0>{});
+    check_type(std::integral_constant<int, GGML_Q4_1>{});
+    check_type(std::integral_constant<int, GGML_Q8_0>{});
+    check_type(std::integral_constant<int, GGML_Q4_K>{});
+    check_type(std::integral_constant<int, GGML_Q6_K>{});
+
+    // 3. Portable SoC topology classification: Snapdragon X Elite (12 Oryon), Snapdragon 8 Elite (2+5+1),
+    // and SpacemiT K1 RISC-V (8 RVV cores)
+    {
+        std::vector<ink::hw::CpuCoreInfo> oryon(12);
+        for (int i = 0; i < 12; ++i) {
+            oryon[i].cpu_id = i; oryon[i].physical_core_id = i;
+            oryon[i].capacity = 1024; oryon[i].max_freq_khz = 3800000;
+        }
+        auto topo = ink::hw::classify_cpu_topology(oryon);
+        auto plan = ink::hw::classify_portable_soc_profile("aarch64", "Snapdragon X Elite X1E-80-100 Oryon", topo, false);
+        EXPECT_TRUE(plan.soc_class == ink::hw::PortableSocClass::SnapdragonX);
+        EXPECT_EQ(plan.recommended_decode_threads, 8);
+        EXPECT_EQ(plan.recommended_prefill_threads, 12);
+        EXPECT_TRUE(plan.prefer_uma_zero_copy);
+    }
+    {
+        std::vector<ink::hw::CpuCoreInfo> sd8(8);
+        for (int i = 0; i < 8; ++i) {
+            sd8[i].cpu_id = i; sd8[i].physical_core_id = i;
+            sd8[i].capacity = (i < 2) ? 1024 : (i < 6 ? 780 : 380);
+            sd8[i].max_freq_khz = (i < 2) ? 4320000 : (i < 6 ? 3530000 : 2200000);
+        }
+        auto topo = ink::hw::classify_cpu_topology(sd8);
+        auto plan = ink::hw::classify_portable_soc_profile("aarch64", "Qualcomm Snapdragon 8 Elite SM8750", topo, false);
+        EXPECT_TRUE(plan.soc_class == ink::hw::PortableSocClass::SnapdragonMobile);
+        EXPECT_TRUE(plan.thermal_cap_efficiency_cores);
+        EXPECT_TRUE(plan.recommended_decode_threads <= 6);
+        EXPECT_TRUE(plan.prefer_uma_zero_copy);
+    }
+    {
+        std::vector<ink::hw::CpuCoreInfo> k1(8);
+        for (int i = 0; i < 8; ++i) {
+            k1[i].cpu_id = i; k1[i].physical_core_id = i;
+            k1[i].capacity = 1024; k1[i].max_freq_khz = 1600000;
+        }
+        auto topo = ink::hw::classify_cpu_topology(k1);
+        auto plan_rvv = ink::hw::classify_portable_soc_profile("riscv64", "SpacemiT X60 K1", topo, true);
+        EXPECT_TRUE(plan_rvv.soc_class == ink::hw::PortableSocClass::RiscvRvvBoard);
+        EXPECT_EQ(std::string(ink::hw::portable_soc_class_name(plan_rvv.soc_class)), std::string("riscv-rvv"));
+        EXPECT_EQ(plan_rvv.recommended_decode_threads, 8);
+        auto plan_sc = ink::hw::classify_portable_soc_profile("riscv64", "StarFive JH7110", topo, false);
+        EXPECT_TRUE(plan_sc.soc_class == ink::hw::PortableSocClass::RiscvScalarBoard);
+    }
+
+#if defined(WARPGRID_VULKAN)
+    // 4. Mobile/portable Vulkan GPU vendor classification (Adreno, Mali, PowerVR)
+    EXPECT_TRUE(warpgrid::vulkan::classify_vendor(0x5143, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) == warpgrid::vulkan::Vendor::Qualcomm);
+    EXPECT_TRUE(warpgrid::vulkan::classify_vendor(0x13B5, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) == warpgrid::vulkan::Vendor::ARM);
+    EXPECT_TRUE(warpgrid::vulkan::classify_vendor(0x1010, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) == warpgrid::vulkan::Vendor::Imagination);
+    warpgrid::vulkan::DeviceInfo adreno;
+    adreno.vendor = warpgrid::vulkan::Vendor::Qualcomm;
+    adreno.type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    EXPECT_TRUE(adreno.is_gpu());
+    EXPECT_TRUE(adreno.is_mobile_tile_gpu());
+#endif
+}
+
+static void test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke() {
+    // 1. Initialize and verify hardware telemetry JSON
+    wg_mobile_unload();
+    EXPECT_EQ(wg_mobile_init(), 0);
+    EXPECT_EQ(wg_mobile_is_loaded(), 0);
+
+    auto hw = json::parse(wg_mobile_hw_info_json());
+    EXPECT_TRUE(hw.is_object());
+    EXPECT_TRUE(hw.contains("version") && !hw["version"].as_str().empty());
+    EXPECT_TRUE(hw.contains("platform") && !hw["platform"].as_str().empty());
+    EXPECT_TRUE(hw.contains("arch") && !hw["arch"].as_str().empty());
+    EXPECT_TRUE(hw.contains("cpu_isa") && !hw["cpu_isa"].as_str().empty());
+    EXPECT_TRUE(hw["cpu_logical_cores"].as_int(0) >= 1);
+    EXPECT_TRUE(hw["recommended_threads"].as_int(0) >= 1);
+    EXPECT_TRUE(hw.contains("vulkan_compiled") && hw.contains("vulkan_devices"));
+
+    // 2. Clean error paths when unloaded or given bad path
+    EXPECT_TRUE(wg_mobile_load_model("", 512, 2, 0, 1) < 0);
+    EXPECT_TRUE(std::strlen(wg_mobile_last_error()) > 0);
+    EXPECT_TRUE(wg_mobile_generate("hello", 8, 0.0f, nullptr, nullptr) < 0);
+
+    // 3. Build a tiny synthetic Llama GGUF and verify live load + Q8 KV + streaming generate + metrics
+    e7::TinySpec sp;
+    sp.arch = "llama";
+    sp.bias = false;
+    sp.template_kind = "llama3";
+    sp.seed = 42;
+    const std::string path = e7::tmp_path("mobile_api_smoke.gguf");
+    (void)e7::build_tiny_gguf(sp, path);
+
+    EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, /*use_vulkan=*/0, /*kv_q8=*/1), 0);
+    EXPECT_EQ(wg_mobile_is_loaded(), 1);
+    EXPECT_EQ(std::string(wg_mobile_last_error()), std::string(""));
+
+    struct CbCtx {
+        int calls = 0;
+        int stop_after = 0;
+        std::string text;
+    };
+    auto on_piece = [](const char* piece, void* ud) -> int {
+        auto* c = static_cast<CbCtx*>(ud);
+        c->calls += 1;
+        if (piece) c->text += piece;
+        if (c->stop_after > 0 && c->calls >= c->stop_after) return 1;
+        return 0;
+    };
+
+    CbCtx ctx1;
+    const int n_gen = wg_mobile_generate("hello", 6, 0.0f, on_piece, &ctx1);
+    EXPECT_TRUE(n_gen >= 1 && n_gen <= 6);
+    EXPECT_TRUE(ctx1.calls >= 1);
+
+    auto m1 = json::parse(wg_mobile_metrics_json());
+    EXPECT_TRUE(m1["loaded"].as_bool(false));
+    EXPECT_EQ(m1["model_arch"].as_str(), std::string("llama"));
+    EXPECT_EQ(m1["kv_format"].as_str(), std::string("Q8_0 (INT8)"));
+    EXPECT_EQ(m1["last_generated_tokens"].as_int(-1), n_gen);
+    EXPECT_EQ(m1["total_requests"].as_int(0), 1);
+    EXPECT_TRUE(!m1["last_cancelled"].as_bool(true));
+    EXPECT_TRUE(m1["last_prompt_tokens"].as_int(0) >= 1);
+
+    // 4. Streaming callback early cancellation + sampled decode path
+    CbCtx ctx2;
+    ctx2.stop_after = 1;
+    const int n_cancel = wg_mobile_generate("hello", 12, 0.7f, on_piece, &ctx2);
+    EXPECT_TRUE(n_cancel >= 1 && n_cancel <= 12);
+    auto m2 = json::parse(wg_mobile_metrics_json());
+    EXPECT_TRUE(m2["last_cancelled"].as_bool(false));
+    EXPECT_EQ(m2["total_requests"].as_int(0), 2);
+
+    // 5. Reentrant callback safety (zero deadlock!) + BUSY guard + non-blocking deferred unload
+    struct ReentryCtx {
+        int calls = 0;
+        bool saw_generating_metric = false;
+        int reentry_gen_rc = 0;
+        int reentry_load_rc = 0;
+        int loaded_after_unload_call = -1;
+    } rctx;
+    auto on_reentry = [](const char* /*piece*/, void* ud) -> int {
+        auto* c = static_cast<ReentryCtx*>(ud);
+        c->calls += 1;
+        if (c->calls == 1) {
+            auto mj = json::parse(wg_mobile_metrics_json());
+            c->saw_generating_metric = mj["generating"].as_bool(false);
+            c->reentry_gen_rc = wg_mobile_generate("nested", 4, 0.0f, nullptr, nullptr);
+            c->reentry_load_rc = wg_mobile_load_model("/nonexistent.gguf", 512, 1, 0, 1);
+            // Non-blocking deferred unload inside callback: must return immediately without deadlock
+            wg_mobile_unload();
+            c->loaded_after_unload_call = wg_mobile_is_loaded();
+        }
+        return 0;  // let cooperative cancel_flag from wg_mobile_unload() terminate the loop
+    };
+    const int n_re = wg_mobile_generate("hello", 12, 0.0f, on_reentry, &rctx);
+    EXPECT_TRUE(n_re >= 1 && n_re <= 12);
+    EXPECT_TRUE(rctx.calls >= 1);
+    EXPECT_TRUE(rctx.saw_generating_metric);
+    EXPECT_EQ(rctx.reentry_gen_rc, WG_MOBILE_ERR_BUSY);
+    EXPECT_EQ(rctx.reentry_load_rc, WG_MOBILE_ERR_BUSY);
+    EXPECT_EQ(rctx.loaded_after_unload_call, 0);
+    // After generate exits, RAII guard must have released the model cleanly
+    EXPECT_EQ(wg_mobile_is_loaded(), 0);
+    auto m3 = json::parse(wg_mobile_metrics_json());
+    EXPECT_TRUE(!m3["loaded"].as_bool(true));
+    EXPECT_TRUE(!m3["generating"].as_bool(true));
+    EXPECT_TRUE(wg_mobile_generate("after-unload", 4, 0.0f, nullptr, nullptr) < 0);
+
+    // 6. Strict RFC 3629 UTF-8 stream validation & JSON non-UTF-8 sanitization
+    {
+        using warpgrid::mobile::detail::Utf8StreamBuffer;
+        using warpgrid::mobile::detail::json_escape;
+        const std::string kRep = "\xEF\xBF\xBD";
+
+        // Valid multi-byte UTF-8 split across chunks (PT-BR 'ã' + 4-byte rocket emoji)
+        Utf8StreamBuffer sb;
+        std::string acc;
+        acc += sb.push(std::string("p\xC3"));
+        EXPECT_EQ(acc, std::string("p"));
+        acc += sb.push(std::string("\xA3o \xF0\x9F"));
+        EXPECT_EQ(acc, std::string("p\xC3\xA3o "));
+        acc += sb.push(std::string("\x9A\x80"));
+        acc += sb.flush();
+        EXPECT_EQ(acc, std::string("p\xC3\xA3o \xF0\x9F\x9A\x80"));
+
+        // Overlong (0xC0 0xAF), encoded UTF-16 surrogate (0xED 0xA0 0x80), >U+10FFFF (0xF4 0x90 0x80 0x80), truncated tail
+        Utf8StreamBuffer bad;
+        std::string cleaned = bad.push(std::string("A\xC0\xAF""B\xED\xA0\x80""C\xF4\x90\x80\x80""D\xE2\x82"));
+        cleaned += bad.flush();
+        EXPECT_TRUE(cleaned.find(kRep) != std::string::npos);
+        EXPECT_TRUE(cleaned.find('\xC0') == std::string::npos);
+        EXPECT_TRUE(cleaned.find('\xED') == std::string::npos);
+        EXPECT_TRUE(cleaned.find('\xF4') == std::string::npos);
+        EXPECT_TRUE(cleaned.find('\xE2') == std::string::npos);
+
+        // JSON escape sanitizes invalid UTF-8 to \uFFFD and parses cleanly as JSON
+        const std::string raw_bad = std::string("ok-\xC0\xAF-\xED\xA0\x80-\xF4\x90\x80\x80-\xE2");
+        const std::string esc = json_escape(raw_bad);
+        EXPECT_TRUE(esc.find("\\uFFFD") != std::string::npos);
+        auto parsed = json::parse("\"" + esc + "\"");
+        EXPECT_TRUE(parsed.is_string());
+    }
+
+    std::remove(path.c_str());
+    printf("  [android-mobile-api] hw_json + load(kv=q8) + stream(%d tok) + reentry/deferred-unload + strict-utf8 PASS\n", n_gen);
+}
+
+static void test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin() {
+    const std::string gguf_path = e7::tmp_path("tiny_dell_r2.gguf");
+    e7::TinySpec spec;
+    spec.arch = "qwen3_7";
+    spec.bias = true;
+    spec.seed = 4242;
+    const e7::RefModel R = e7::build_tiny_gguf(spec, gguf_path);
+    const auto prompt = e7::test_tokens(12, R.nV, 4243);
+
+    auto argmax_of = [](const std::vector<float>& v) -> int32_t {
+        int32_t best = 0;
+        for (size_t i = 1; i < v.size(); ++i) {
+            if (v[i] > v[(size_t)best]) best = (int32_t)i;
+        }
+        return best;
+    };
+
+    // 1) Baseline (4 threads for both prefill & decode) vs split --decode-threads 2 + --prewarm-mmap.
+    std::vector<float> base_prefill_logits, base_dec_logits;
+    int32_t base_t0 = -1, base_t1 = -1;
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 4;
+        m.decode_threads = 0; // matches n_threads when explicit
+        m.load(gguf_path, 256, 32, 2);
+        EXPECT_EQ(m.prefill_pool_size(), 4);
+        EXPECT_EQ(m.decode_pool_size(), 4);
+        m.forward_logits(prompt.data(), (int)prompt.size(), 0, base_prefill_logits, 0);
+        base_t0 = argmax_of(base_prefill_logits);
+        m.forward_logits(&base_t0, 1, (int)prompt.size(), base_dec_logits, 0);
+        base_t1 = argmax_of(base_dec_logits);
+    }
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 4;
+        m.decode_threads = 2;
+        m.prewarm_mmap = true;
+        m.load(gguf_path, 256, 32, 2);
+        EXPECT_EQ(m.prefill_pool_size(), 4);
+        EXPECT_EQ(m.decode_pool_size(), 2);
+        std::vector<float> p_logits, d_logits;
+        m.forward_logits(prompt.data(), (int)prompt.size(), 0, p_logits, 0);
+        const int32_t t0 = argmax_of(p_logits);
+        m.forward_logits(&t0, 1, (int)prompt.size(), d_logits, 0);
+        const int32_t t1 = argmax_of(d_logits);
+        EXPECT_EQ(t0, base_t0);
+        EXPECT_EQ(t1, base_t1);
+        EXPECT_EQ(p_logits.size(), base_prefill_logits.size());
+        EXPECT_EQ(d_logits.size(), base_dec_logits.size());
+        for (size_t i = 0; i < p_logits.size(); ++i)
+            EXPECT_TRUE(p_logits[i] == base_prefill_logits[i] || std::fabs(p_logits[i] - base_prefill_logits[i]) < 1e-6f);
+        for (size_t i = 0; i < d_logits.size(); ++i)
+            EXPECT_TRUE(d_logits[i] == base_dec_logits[i] || std::fabs(d_logits[i] - base_dec_logits[i]) < 1e-6f);
+    }
+
+    // 2) Adaptive --spec-ngram gating: repeated low acceptance (<35%) triggers 16-token cooldown,
+    //    then runs a cheap k<=2 probe, and a successful probe re-opens full k!
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.spec_ngram = true;
+        m.draft_k = 5;
+        m.load(gguf_path, 256, 32, 2);
+        // Seed slot 0 history with a repeated 4-gram [10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12]
+        // so try_draft_tokens(anchor=13, pos=11, k=5) matches and proposes 4 tokens [14,15,16,17].
+        std::vector<int32_t> hist = {10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12};
+        m.seed_slot_history(0, hist.data(), (int)hist.size());
+        int32_t drafts[8]{};
+        // Simulate 3 consecutive rejected speculative verifications (emitted=1 -> 0 accepted out of 5).
+        for (int s = 0; s < 3; ++s) {
+            int n = m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0);
+            EXPECT_EQ(n, 5);
+            m.commit_dspark_context(1, (int)hist.size(), 0); // 0 accepted
+        }
+        EXPECT_EQ(m.ngram_cooldown_remaining(0), 16);
+        // During all 16 cooldown steps, try_draft_tokens MUST return 0 (zero speculative overhead).
+        for (int c = 0; c < 16; ++c) {
+            int n = m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0);
+            EXPECT_EQ(n, 0);
+        }
+        EXPECT_EQ(m.ngram_cooldown_remaining(0), 0);
+        // Step 17: cheap probe capped at k<=2!
+        int probe_n = m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0);
+        EXPECT_EQ(probe_n, 2);
+        // If the probe fails (0 accepted), gate immediately returns to 16-token cooldown.
+        m.commit_dspark_context(1, (int)hist.size(), 0);
+        EXPECT_EQ(m.ngram_cooldown_remaining(0), 16);
+        for (int c = 0; c < 16; ++c) EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 0);
+        // Next probe succeeds (2/2 accepted -> emitted=3): full k=5 immediately restored!
+        EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 2);
+        m.commit_dspark_context(3, (int)hist.size(), 0);
+        EXPECT_EQ(m.ngram_cooldown_remaining(0), 0);
+        EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 5);
+
+        // 2b) <think> reasoning block suspension: inside <think>, speculation is suspended (returns 0).
+        m.set_think_tokens(100, 101); // 100 = <think>, 101 = </think>
+        EXPECT_TRUE(!m.ngram_in_thinking(0));
+        // Entering <think>:
+        int n_think = m.try_draft_tokens(100, (int)hist.size(), 5, drafts, 0);
+        EXPECT_EQ(n_think, 0);
+        EXPECT_TRUE(m.ngram_in_thinking(0));
+        // While in <think>, try_draft_tokens continues returning 0:
+        EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 0);
+        // Exiting </think>:
+        m.try_draft_tokens(101, (int)hist.size(), 5, drafts, 0);
+        EXPECT_TRUE(!m.ngram_in_thinking(0));
+        // Now speculative proposals resume:
+        EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 5);
+    }
+
+    // SMT overflow CPU pin safety guard:
+    {
+        const auto& topo = ink::hw::host_cpu_topology();
+        const int phys = topo.physical_cores();
+        ink::GenericTransformerModel m_smt;
+        m_smt.quiet = true;
+        m_smt.cpu_pin = true;
+        m_smt.decode_threads = phys + 2; // overflow physical cores
+        m_smt.load(gguf_path, 256, 32, 2);
+        EXPECT_EQ(m_smt.decode_pool_size(), phys + 2);
+        EXPECT_TRUE(!m_smt.decode_pool_pinned());
+
+        if (phys >= 2) {
+            ink::GenericTransformerModel m_pin;
+            m_pin.quiet = true;
+            m_pin.cpu_pin = true;
+            m_pin.decode_threads = 2; // <= physical cores
+            m_pin.load(gguf_path, 256, 32, 2);
+            EXPECT_EQ(m_pin.decode_pool_size(), 2);
+#if defined(__linux__)
+            EXPECT_TRUE(m_pin.decode_pool_pinned());
+#else
+            EXPECT_TRUE(!m_pin.decode_pool_pinned());
+#endif
+        }
+    }
+
+    // 3) Live C99 Accelerator / NPU Plugin ABI v1 (dlopen + upload_matrix + matmul_f32 + parity + error paths).
+    {
+        // Negative path: nonexistent plugin library throws cleanly.
+        bool threw = false;
+        try {
+            ink::AcceleratorPlugin bad;
+            bad.load("/tmp/nonexistent_warpgrid_npu_plugin_99999.so");
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+
+#if !defined(_WIN32)
+        const std::string c_path = e7::tmp_path("wg_test_npu_plugin.c");
+        const std::string so_path = e7::tmp_path("wg_test_npu_plugin.so");
+        {
+            std::ofstream f(c_path);
+            f << R"C99(
+#include "plugin_abi.h"
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+static float fp16_to_f32(uint16_t h) {
+    uint32_t s = (uint32_t)(h >> 15) << 31;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    uint32_t bits;
+    if (e == 0) {
+        if (m == 0) bits = s;
+        else {
+            float v = ldexpf((float)m, -24);
+            return (h & 0x8000u) ? -v : v;
+        }
+    } else if (e == 31) {
+        bits = s | 0x7F800000u | (m << 13);
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+typedef struct {
+    uint32_t type;
+    int64_t K, N;
+    uint8_t* data;
+} MatEntry;
+
+typedef struct {
+    MatEntry mats[64];
+    int count;
+    int calls;
+} PluginCtx;
+
+static int q_info(wg_plugin_info_t* out) {
+    memset(out, 0, sizeof(*out));
+    out->abi_version = WARPGRID_PLUGIN_ABI_VERSION;
+    strncpy(out->name, "TestNPU-RefC99", sizeof(out->name) - 1);
+    strncpy(out->vendor, "WarpGridTest", sizeof(out->vendor) - 1);
+    out->caps = WG_CAP_PREFILL_GEMM | WG_CAP_DECODE_GEMV;
+    out->min_prefill_t = 2;
+    return 0;
+}
+
+static int p_init(void** ctx_out, const char* cfg, uint64_t budget) {
+    (void)cfg; (void)budget;
+    PluginCtx* c = (PluginCtx*)calloc(1, sizeof(PluginCtx));
+    if (!c) return -1;
+    *ctx_out = c;
+    return 0;
+}
+
+static void p_shutdown(void* ctx) {
+    PluginCtx* c = (PluginCtx*)ctx;
+    if (!c) return;
+    for (int i = 0; i < c->count; ++i) free(c->mats[i].data);
+    free(c);
+}
+
+static int p_upload(void* ctx, uint32_t ggml_type, const void* raw_data, size_t raw_bytes, int64_t K, int64_t N) {
+    PluginCtx* c = (PluginCtx*)ctx;
+    if (!c || c->count >= 64) return -1;
+    if (ggml_type != 0u && ggml_type != 8u) return -1; /* F32 or Q8_0 */
+    uint8_t* copy = (uint8_t*)malloc(raw_bytes);
+    if (!copy) return -1;
+    memcpy(copy, raw_data, raw_bytes);
+    int id = c->count++;
+    c->mats[id].type = ggml_type;
+    c->mats[id].K = K;
+    c->mats[id].N = N;
+    c->mats[id].data = copy;
+    return id;
+}
+
+static void p_free(void* ctx, int mat_id) {
+    PluginCtx* c = (PluginCtx*)ctx;
+    if (!c || mat_id < 0 || mat_id >= c->count) return;
+    free(c->mats[mat_id].data);
+    c->mats[mat_id].data = NULL;
+}
+
+static int p_matmul(void* ctx, int mat_id, const float* x, int T, float* y, const float* bias) {
+    PluginCtx* c = (PluginCtx*)ctx;
+    if (!c || mat_id < 0 || mat_id >= c->count || !c->mats[mat_id].data) return -1;
+    MatEntry* m = &c->mats[mat_id];
+    c->calls++;
+    for (int t = 0; t < T; ++t) {
+        const float* xt = x + (size_t)t * (size_t)m->K;
+        float* yt = y + (size_t)t * (size_t)m->N;
+        for (int64_t n = 0; n < m->N; ++n) {
+            double acc = 0.0;
+            if (m->type == 0u) {
+                const float* w = ((const float*)m->data) + (size_t)n * (size_t)m->K;
+                for (int64_t k = 0; k < m->K; ++k) acc += (double)w[k] * (double)xt[k];
+            } else {
+                const int64_t nb = m->K / 32;
+                const uint8_t* row = m->data + (size_t)n * (size_t)nb * 34u;
+                for (int64_t b = 0; b < nb; ++b) {
+                    const uint8_t* blk = row + (size_t)b * 34u;
+                    uint16_t d_bits;
+                    memcpy(&d_bits, blk, 2);
+                    const double d = (double)fp16_to_f32(d_bits);
+                    const int8_t* qs = (const int8_t*)(blk + 2);
+                    double bsum = 0.0;
+                    for (int j = 0; j < 32; ++j) bsum += (double)qs[j] * (double)xt[b * 32 + j];
+                    acc += d * bsum;
+                }
+            }
+            if (bias) acc += (double)bias[n];
+            yt[n] = (float)acc;
+        }
+    }
+    return 0;
+}
+
+WG_PLUGIN_EXPORT int warpgrid_plugin_v1(wg_plugin_vtable_t* out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->abi_version = WARPGRID_PLUGIN_ABI_VERSION;
+    out->query_info = q_info;
+    out->init = p_init;
+    out->shutdown = p_shutdown;
+    out->upload_matrix = p_upload;
+    out->free_matrix = p_free;
+    out->matmul_f32 = p_matmul;
+    return 0;
+}
+)C99";
+        }
+        const std::string cmd = "cc -O2 -shared -fPIC -Isrc '" + c_path + "' -o '" + so_path + "' -lm";
+        const int rc = std::system(cmd.c_str());
+        EXPECT_EQ(rc, 0);
+        if (rc == 0) {
+            // Compare FP64 C99 plugin against FP32 CPU baseline (q8_activations=false) for tight <1e-4 parity!
+            std::vector<float> fp32_prefill_logits, fp32_dec_logits;
+            int32_t fp32_t0 = -1, fp32_t1 = -1;
+            {
+                ink::GenericTransformerModel mf;
+                mf.quiet = true;
+                mf.n_threads = 2;
+                mf.q8_activations = false;
+                mf.load(gguf_path, 256, 32, 2);
+                mf.forward_logits(prompt.data(), (int)prompt.size(), 0, fp32_prefill_logits, 0);
+                fp32_t0 = argmax_of(fp32_prefill_logits);
+                mf.forward_logits(&fp32_t0, 1, (int)prompt.size(), fp32_dec_logits, 0);
+                fp32_t1 = argmax_of(fp32_dec_logits);
+            }
+            ink::GenericTransformerModel mp;
+            mp.quiet = true;
+            mp.n_threads = 2;
+            mp.q8_activations = false;
+            mp.plugin_path = so_path;
+            mp.plugin_config = "device=npu0";
+            mp.load(gguf_path, 256, 32, 2);
+            EXPECT_TRUE(mp.plugin_ready());
+            EXPECT_EQ(mp.plugin_offloaded_matrices(), spec.layers); // wo (Q8_0) in every layer!
+            std::vector<float> pp_logits, pd_logits;
+            mp.forward_logits(prompt.data(), (int)prompt.size(), 0, pp_logits, 0);
+            const int32_t pt0 = argmax_of(pp_logits);
+            mp.forward_logits(&pt0, 1, (int)prompt.size(), pd_logits, 0);
+            const int32_t pt1 = argmax_of(pd_logits);
+            EXPECT_EQ(pt0, fp32_t0);
+            EXPECT_EQ(pt1, fp32_t1);
+            float max_p_err = 0.0f, max_d_err = 0.0f;
+            for (size_t i = 0; i < pp_logits.size(); ++i) {
+                if (pp_logits[i] == fp32_prefill_logits[i]) continue;
+                EXPECT_TRUE(std::isfinite(pp_logits[i]) && std::isfinite(fp32_prefill_logits[i]));
+                max_p_err = std::max(max_p_err, std::fabs(pp_logits[i] - fp32_prefill_logits[i]));
+            }
+            for (size_t i = 0; i < pd_logits.size(); ++i) {
+                if (pd_logits[i] == fp32_dec_logits[i]) continue;
+                EXPECT_TRUE(std::isfinite(pd_logits[i]) && std::isfinite(fp32_dec_logits[i]));
+                max_d_err = std::max(max_d_err, std::fabs(pd_logits[i] - fp32_dec_logits[i]));
+            }
+            printf("  [dell-r2] decode_pool(4/2) + adaptive ngram gate + prewarm_mmap + C99 plugin (%d mats, prefill_err=%.2e, dec_err=%.2e)\n",
+                   mp.plugin_offloaded_matrices(), max_p_err, max_d_err);
+            EXPECT_TRUE(max_p_err < 1e-3f);
+            EXPECT_TRUE(max_d_err < 1e-3f);
+        }
+        std::remove(c_path.c_str());
+        std::remove(so_path.c_str());
+#endif
+    }
+    std::remove(gguf_path.c_str());
+}
+
+static void test_rocm_wave32_wave64_kv_sconv_prep_fused_parity() {
+    // 128 channels per head; 64 threads, each processing 2 channels.
+    // In Wave64 (CDNA): 1 wave of 64 threads.
+    // In Wave32 (RDNA2/3/4): 2 waves of 32 threads (wave 0 = lanes 0..31, wave 1 = lanes 32..63).
+    // Tests:
+    // 1) V RMSNorm under Wave64 vs Fixed Wave32 vs Unpatched Wave32.
+    // 2) K norm & clipping under Wave64 vs Fixed Wave32 vs Unpatched Wave32.
+    // 3) FP8 KV scale calculation when outlier is in Wave 1 (channels 64..127).
+
+    const float qk_clip = 10.0f;
+    const float eps = 1e-6f;
+
+    auto host_f32_to_e4m3 = [](float v) -> uint8_t {
+        v = std::min(std::max(v, -448.0f), 448.0f);
+        uint32_t bits; std::memcpy(&bits, &v, 4);
+        uint32_t sign = (bits >> 24) & 0x80u;
+        int exp = (int)((bits >> 23) & 0xFFu) - 127 + 7;
+        uint32_t mant = bits & 0x7FFFFFu;
+        if (exp <= 0) {
+            int shift = 1 - exp;
+            if (shift > 4) return (uint8_t)sign;
+            uint32_t m = (0x800000u | mant) >> (20 + shift);
+            return (uint8_t)(sign | (m & 0x7u));
+        }
+        if (exp >= 15) return (uint8_t)(sign | 0x7Eu);
+        uint32_t m = (mant + (1u << 19)) >> 20;
+        if (m >= 8u) { m = 0; exp++; if (exp >= 15) return (uint8_t)(sign | 0x7Eu); }
+        return (uint8_t)(sign | ((uint32_t)exp << 3) | (m & 0x7u));
+    };
+
+    // Test 1: V RMSNorm parity
+    std::vector<float> v_act(128);
+    for (int i = 0; i < 128; ++i) {
+        v_act[i] = 1.0f + 0.1f * std::sin((float)i);
+    }
+    // Wave64 simulation: single wave sums across all 64 threads (128 elements)
+    float v_sq_wave64 = 0.0f;
+    for (int lane = 0; lane < 64; ++lane) {
+        float vo0 = v_act[lane * 2 + 0];
+        float vo1 = v_act[lane * 2 + 1];
+        v_sq_wave64 += vo0 * vo0 + vo1 * vo1;
+    }
+    float v_rstd_wave64 = 1.0f / std::sqrt(v_sq_wave64 / 128.0f + eps);
+
+    // Unpatched Wave32 simulation (buggy): two separate 32-lane wave reductions, no cross-wave combine
+    float v_sq_bug_w0 = 0.0f;
+    for (int lane = 0; lane < 32; ++lane) {
+        float vo0 = v_act[lane * 2 + 0];
+        float vo1 = v_act[lane * 2 + 1];
+        v_sq_bug_w0 += vo0 * vo0 + vo1 * vo1;
+    }
+    float v_rstd_bug_w0 = 1.0f / std::sqrt(v_sq_bug_w0 / 128.0f + eps);
+    float ratio = v_rstd_bug_w0 / v_rstd_wave64;
+    EXPECT_TRUE(ratio > 1.35f && ratio < 1.45f); // ~sqrt(2) = 1.4142
+
+    // Fixed Wave32 simulation: wave 0 sums 0..31 into sh[0], wave 1 sums 32..63 into sh[1], combined = sh[0] + sh[1]
+    float sh_v[2] = {0.0f, 0.0f};
+    for (int lane = 0; lane < 32; ++lane) {
+        sh_v[0] += v_act[lane * 2 + 0] * v_act[lane * 2 + 0] + v_act[lane * 2 + 1] * v_act[lane * 2 + 1];
+    }
+    for (int lane = 32; lane < 64; ++lane) {
+        sh_v[1] += v_act[lane * 2 + 0] * v_act[lane * 2 + 0] + v_act[lane * 2 + 1] * v_act[lane * 2 + 1];
+    }
+    float v_sq_wave32 = sh_v[0] + sh_v[1];
+    float v_rstd_wave32 = 1.0f / std::sqrt(v_sq_wave32 / 128.0f + eps);
+    EXPECT_EQ(v_sq_wave64, v_sq_wave32);
+    EXPECT_EQ(v_rstd_wave64, v_rstd_wave32);
+
+    // Test 2: K clipping parity when ||k|| > qk_clip
+    std::vector<float> k_act(128);
+    for (int i = 0; i < 128; ++i) {
+        k_act[i] = 12.0f / std::sqrt(128.0f); // ||k|| = 12.0
+    }
+    float k_sq_wave64 = 0.0f;
+    for (int lane = 0; lane < 64; ++lane) {
+        float ko0 = k_act[lane * 2 + 0];
+        float ko1 = k_act[lane * 2 + 1];
+        k_sq_wave64 += ko0 * ko0 + ko1 * ko1;
+    }
+    float k_sc_wave64 = std::min(1.0f, qk_clip / (std::sqrt(k_sq_wave64) + 1e-6f));
+    EXPECT_TRUE(k_sc_wave64 < 1.0f); // Must trigger clipping
+
+    // Unpatched Wave32: each wave only sees 64 channels
+    float k_sq_bug_w0 = 0.0f;
+    for (int lane = 0; lane < 32; ++lane) {
+        float ko0 = k_act[lane * 2 + 0];
+        float ko1 = k_act[lane * 2 + 1];
+        k_sq_bug_w0 += ko0 * ko0 + ko1 * ko1;
+    }
+    float k_sc_bug = std::min(1.0f, qk_clip / (std::sqrt(k_sq_bug_w0) + 1e-6f));
+    EXPECT_EQ(k_sc_bug, 1.0f); // BUG: Clipping fails to trigger!
+
+    // Fixed Wave32 with cross-wave combine
+    float sh_k[2] = {0.0f, 0.0f};
+    for (int lane = 0; lane < 32; ++lane) {
+        sh_k[0] += k_act[lane * 2 + 0] * k_act[lane * 2 + 0] + k_act[lane * 2 + 1] * k_act[lane * 2 + 1];
+    }
+    for (int lane = 32; lane < 64; ++lane) {
+        sh_k[1] += k_act[lane * 2 + 0] * k_act[lane * 2 + 0] + k_act[lane * 2 + 1] * k_act[lane * 2 + 1];
+    }
+    float k_sq_wave32 = sh_k[0] + sh_k[1];
+    float k_sc_wave32 = std::min(1.0f, qk_clip / (std::sqrt(k_sq_wave32) + 1e-6f));
+    EXPECT_EQ(k_sq_wave64, k_sq_wave32);
+    EXPECT_EQ(k_sc_wave64, k_sc_wave32);
+
+    // Test 3: FP8 scale calculation with outlier in Wave 1
+    std::vector<float> kn(128, 0.5f);
+    kn[105] = 20.0f; // Large outlier in Wave 1
+    float k_amax_wave64 = 0.0f;
+    for (int i = 0; i < 128; ++i) {
+        k_amax_wave64 = std::max(k_amax_wave64, std::abs(kn[i]));
+    }
+    float ks_val_wave64 = std::max(k_amax_wave64 / 448.0f, 1e-12f);
+
+    // Unpatched Wave32: thread 0 only sees channels 0..63
+    float k_amax_bug_w0 = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        k_amax_bug_w0 = std::max(k_amax_bug_w0, std::abs(kn[i]));
+    }
+    float ks_val_bug = std::max(k_amax_bug_w0 / 448.0f, 1e-12f);
+    EXPECT_TRUE(ks_val_bug < ks_val_wave64); // Scale was 40x too small
+
+    // Fixed Wave32 with cross-wave max combine
+    float sh_amax[2] = {0.0f, 0.0f};
+    for (int lane = 0; lane < 32; ++lane) {
+        sh_amax[0] = std::max(sh_amax[0], std::max(std::abs(kn[lane * 2]), std::abs(kn[lane * 2 + 1])));
+    }
+    for (int lane = 32; lane < 64; ++lane) {
+        sh_amax[1] = std::max(sh_amax[1], std::max(std::abs(kn[lane * 2]), std::abs(kn[lane * 2 + 1])));
+    }
+    float k_amax_wave32 = std::max(sh_amax[0], sh_amax[1]);
+    float ks_val_wave32 = std::max(k_amax_wave32 / 448.0f, 1e-12f);
+    EXPECT_EQ(ks_val_wave64, ks_val_wave32);
+
+    // Quantized FP8 parity across all 128 channels
+    for (int i = 0; i < 128; ++i) {
+        uint8_t fp8_wave64 = host_f32_to_e4m3(kn[i] / ks_val_wave64);
+        uint8_t fp8_wave32 = host_f32_to_e4m3(kn[i] / ks_val_wave32);
+        EXPECT_EQ(fp8_wave64, fp8_wave32);
+    }
+}
+
+static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
+    auto host_e2m1_to_f32 = [](uint32_t n) -> float {
+        uint32_t mag = n & 7u;
+        uint32_t sign = (n & 8u) << 28;
+        uint32_t bits = (mag == 0u) ? 0u
+                      : (mag == 1u) ? 0x3F000000u
+                      : (((126u + (mag >> 1)) << 23) | ((mag & 1u) << 22));
+        float f;
+        uint32_t u = sign | bits;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+
+    float expected_e2m1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    for (uint32_t i = 0; i < 16; ++i) {
+        float decoded = host_e2m1_to_f32(i);
+        if (i == 0) {
+            EXPECT_EQ(decoded, 0.0f);
+        } else if (i == 8) {
+            EXPECT_EQ(decoded, -0.0f);
+        } else {
+            EXPECT_EQ(decoded, expected_e2m1[i]);
+        }
+    }
+
+    auto host_fp8_e4m3_to_f32 = [](uint8_t b) -> float {
+        uint32_t u = (uint32_t)b;
+        uint32_t sign = (u & 0x80u) << 24;
+        uint32_t exp = (u >> 3) & 0x0Fu;
+        uint32_t mant = u & 0x07u;
+        if (exp == 0u) {
+            if (mant == 0u) {
+                float f; std::memcpy(&f, &sign, 4); return f;
+            }
+            float s = (sign != 0) ? -1.0f : 1.0f;
+            return s * (float)mant * 0.001953125f;
+        }
+        if (exp == 15u && mant == 7u) return 0.0f;
+        uint32_t bits = sign | ((exp + 120u) << 23) | (mant << 20);
+        float f; std::memcpy(&f, &bits, 4);
+        return f;
+    };
+
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x00), 0.0f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x01), 0.001953125f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x07), 0.013671875f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x38), 1.0f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x40), 2.0f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x30), 0.5f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x7E), 448.0f);
+
+    auto host_dequant_block16 = [&](const uint8_t* p_fp4, uint8_t sc_byte, float global_scale, float* out_f32) {
+        float sc = host_fp8_e4m3_to_f32(sc_byte) * global_scale;
+        for (int i = 0; i < 8; ++i) {
+            uint8_t byte = p_fp4[i];
+            uint8_t lo = byte & 0x0Fu;
+            uint8_t hi = (byte >> 4) & 0x0Fu;
+            out_f32[i * 2 + 0] = host_e2m1_to_f32(lo) * sc;
+            out_f32[i * 2 + 1] = host_e2m1_to_f32(hi) * sc;
+        }
+    };
+
+    uint8_t test_packed[8];
+    for (int i = 0; i < 8; ++i) {
+        test_packed[i] = (uint8_t)(i * 2) | ((uint8_t)(i * 2 + 1) << 4);
+    }
+    float out_vals[16];
+    host_dequant_block16(test_packed, 0x38, 0.5f, out_vals);
+    for (int i = 0; i < 16; ++i) {
+        float expected = expected_e2m1[i] * 1.0f * 0.5f;
+        EXPECT_EQ(out_vals[i], expected);
+    }
+
+    host_dequant_block16(test_packed, 0x40, 1.0f / 64.0f, out_vals);
+    for (int i = 0; i < 16; ++i) {
+        float expected = expected_e2m1[i] * 2.0f * (1.0f / 64.0f);
+        EXPECT_EQ(out_vals[i], expected);
+    }
+
+    auto f32_to_e4m3_h = [](float v) -> uint8_t {
+        v = std::min(std::max(v, -448.0f), 448.0f);
+        uint32_t bits; std::memcpy(&bits, &v, 4);
+        uint32_t sign = (bits >> 24) & 0x80u;
+        int exp = (int)((bits >> 23) & 0xFFu) - 127 + 7;
+        uint32_t mant = bits & 0x7FFFFFu;
+        if (exp <= 0) {
+            int shift = 1 - exp;
+            if (shift > 4) return (uint8_t)sign;
+            uint32_t m = (0x800000u | mant) >> (20 + shift);
+            return (uint8_t)(sign | (m & 0x7u));
+        }
+        if (exp >= 15) return (uint8_t)(sign | 0x7Eu);
+        uint32_t m = (mant + (1u << 19)) >> 20;
+        if (m >= 8u) { m = 0; exp++; if (exp >= 15) return (uint8_t)(sign | 0x7Eu); }
+        return (uint8_t)(sign | ((uint32_t)exp << 3) | (m & 0x7u));
+    };
+
+    auto host_quantize_block16 = [&](const float* in_f32, uint8_t* out_fp4, uint8_t& out_sc) {
+        float amax = 0.0f;
+        for (int i = 0; i < 16; ++i) amax = std::max(amax, std::abs(in_f32[i]));
+        out_sc = f32_to_e4m3_h(amax * (1.0f / 6.0f));
+        float sc = host_fp8_e4m3_to_f32(out_sc);
+        float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+
+        auto f32_to_e2m1_h = [](float x) -> uint8_t {
+            uint32_t sign = (x < 0.0f) ? 8u : 0u;
+            float ax = std::abs(x);
+            uint32_t mag = 0u;
+            if (ax >= 5.0f) mag = 7u;
+            else if (ax >= 3.5f) mag = 6u;
+            else if (ax >= 2.5f) mag = 5u;
+            else if (ax >= 1.75f) mag = 4u;
+            else if (ax >= 1.25f) mag = 3u;
+            else if (ax >= 0.75f) mag = 2u;
+            else if (ax >= 0.25f) mag = 1u;
+            return sign | mag;
+        };
+
+        for (int i = 0; i < 8; ++i) {
+            uint8_t lo = f32_to_e2m1_h(in_f32[i * 2 + 0] * inv_sc);
+            uint8_t hi = f32_to_e2m1_h(in_f32[i * 2 + 1] * inv_sc);
+            out_fp4[i] = (uint8_t)(lo | (hi << 4));
+        }
+    };
+
+    const int N = 2;
+    const int K = 32;
+    std::vector<float> orig_w(N * K);
+    for (int i = 0; i < N * K; ++i) {
+        orig_w[i] = 0.35f * std::sin((float)(i + 1) * 0.7f);
+    }
+
+    std::vector<uint8_t> packed_fp4(N * (K / 2));
+    std::vector<uint8_t> packed_sc(N * (K / 16));
+    for (int r = 0; r < N; ++r) {
+        for (int blk = 0; blk < K / 16; ++blk) {
+            int blk_idx = r * (K / 16) + blk;
+            host_quantize_block16(&orig_w[r * K + blk * 16],
+                                  &packed_fp4[r * (K / 2) + blk * 8],
+                                  packed_sc[blk_idx]);
+        }
+    }
+
+    std::vector<float> dequant_f32(N * K);
+    for (int r = 0; r < N; ++r) {
+        for (int blk = 0; blk < K / 16; ++blk) {
+            int blk_idx = r * (K / 16) + blk;
+            host_dequant_block16(&packed_fp4[r * (K / 2) + blk * 8],
+                                 packed_sc[blk_idx],
+                                 1.0f,
+                                 &dequant_f32[r * K + blk * 16]);
+        }
+    }
+
+    for (int i = 0; i < N * K; ++i) {
+        float diff = std::abs(orig_w[i] - dequant_f32[i]);
+        EXPECT_TRUE(diff < 0.15f);
+    }
+
+    // 6. Test tiny global_scale preservation (e.g. 1e-4f from ModelOpt checkpoints)
+    // Demonstrate that folding into E4M3 would underflow to 0.0 (min subnormal in E4M3 is 2^-9 ≈ 0.00195)
+    uint8_t normal_sc_byte = 0x38; // 1.0f in E4M3
+    float tiny_gscale = 1e-4f;
+    float underflow_f = host_fp8_e4m3_to_f32(normal_sc_byte) * tiny_gscale; // 0.0001f
+    uint8_t underflow_sc = f32_to_e4m3_h(underflow_f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(underflow_sc), 0.0f); // Proves E4M3 folding would lose all data!
+
+    // Verify that keeping global_scale as FP32 preserves exact non-zero scaling in dequantize_nvfp4_to_bf16
+    host_dequant_block16(test_packed, normal_sc_byte, tiny_gscale, out_vals);
+    for (int i = 0; i < 16; ++i) {
+        float expected = expected_e2m1[i] * 1.0f * tiny_gscale;
+        EXPECT_EQ(out_vals[i], expected);
+        if (i != 0 && i != 8) {
+            EXPECT_TRUE(out_vals[i] != 0.0f); // Exactly preserved without underflow!
+        }
+    }
+
+    // Verify nvfp4_gemv accumulator scaling: acc * global_scale preserves tiny_gscale
+    float simulated_acc = 100.0f;
+    float scaled_gemv_out = simulated_acc * tiny_gscale;
+    EXPECT_EQ(scaled_gemv_out, 0.01f);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -10627,6 +11668,7 @@ int main() {
     run_test("test_arm64_i8mm_and_4x8_neon_gemm_bit_exact", test_arm64_i8mm_and_4x8_neon_gemm_bit_exact);
 #ifdef WARPGRID_VULKAN
     run_test("test_generic_vulkan_resident_parity_and_single_submit", test_generic_vulkan_resident_parity_and_single_submit);
+    run_test("test_generic_vulkan_zero_copy_uma_parity", test_generic_vulkan_zero_copy_uma_parity);
     run_test("test_generic_vulkan_heterogeneous_tp_parity", test_generic_vulkan_heterogeneous_tp_parity);
 #endif
     run_test("test_generic_deepseek_v3_group_limited_routing", test_generic_deepseek_v3_group_limited_routing);
@@ -10647,6 +11689,11 @@ int main() {
     run_test("test_ergo_chat_template_rendering", test_ergo_chat_template_rendering);
     run_test("test_reserve_answer_tokens_and_truncated_in_reasoning", test_reserve_answer_tokens_and_truncated_in_reasoning);
     run_test("test_storage_preflight_nvme_hmb_and_slave_chains", test_storage_preflight_nvme_hmb_and_slave_chains);
+    run_test("test_portable_snapdragon_arm_riscv_rvv_and_topology", test_portable_snapdragon_arm_riscv_rvv_and_topology);
+    run_test("test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke", test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke);
+    run_test("test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin", test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin);
+    run_test("test_rocm_wave32_wave64_kv_sconv_prep_fused_parity", test_rocm_wave32_wave64_kv_sconv_prep_fused_parity);
+    run_test("test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip", test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

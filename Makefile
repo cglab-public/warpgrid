@@ -3,7 +3,8 @@ TARGET := warpgrid
 WARPGRID_VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 _HASH := \#
 _UPDATE_VERSION_STAMP := $(shell printf '$(_HASH)pragma once\n$(_HASH)define WARPGRID_VERSION "%s"\n' "$(WARPGRID_VERSION)" > src/version_stamp.hpp.tmp && (cmp -s src/version_stamp.hpp.tmp src/version_stamp.hpp 2>/dev/null && rm -f src/version_stamp.hpp.tmp || mv src/version_stamp.hpp.tmp src/version_stamp.hpp))
-COMMON_HDRS := src/auth.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/dashboard_html.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
+NOCUDA_IS_WIN := $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)),1,0)
+COMMON_HDRS := src/auth.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/dashboard_html.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++
@@ -72,12 +73,15 @@ USE_ROCM := $(if $(filter 1,$(ROCM)),1,$(if $(and $(filter 0,$(HAS_NVCC)),$(filt
 
 ifeq ($(USE_ROCM),1)
 HIPCC ?= hipcc
+comma := ,
 ROCM_ARCH ?= $(shell rocminfo 2>/dev/null | awk '/Name:[[:space:]]+gfx/{print $$2; exit}')
-ifeq ($(ROCM_ARCH),)
-ROCM_ARCH := gfx950
+ROCM_ARCHS := $(strip $(subst ;, ,$(subst $(comma), ,$(ROCM_ARCH))))
+ifeq ($(ROCM_ARCHS),)
+ROCM_ARCHS := gfx950
 endif
+ROCM_OFFLOAD_FLAGS := $(foreach arch,$(ROCM_ARCHS),--offload-arch=$(arch))
 CXXFLAGS := -O3 -std=c++20 -Isrc -DWARPGRID_ROCM -DHIPBLAS_V2 -Wall -Wno-unused-function -pthread
-HIPFLAGS := $(CXXFLAGS) --offload-arch=$(ROCM_ARCH)
+HIPFLAGS := $(CXXFLAGS) $(ROCM_OFFLOAD_FLAGS)
 LDFLAGS := -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl
 
 ROCM_HDRS := src/models/inkling/rocm/model.hpp src/models/inkling/rocm/kernels.hpp src/models/inkling/rocm/dspark.hpp src/models/qwen4/rocm/model.hpp src/models/qwen4/rocm/kernels.hpp
@@ -107,7 +111,7 @@ $(TARGET): $(ROCM_OBJS)
 	$(HIPCC) $(HIPFLAGS) $(ROCM_OBJS) -o $(TARGET) $(LDFLAGS)
 
 tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
-	g++ -O3 -std=c++20 -Isrc -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
+	g++ -O3 -std=c++20 -Isrc -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host -ldl
 
 tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o src/models/inkling/rocm/kernels.hpp src/models/qwen4/rocm/kernels.hpp src/sampling.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_kernels.hip -x none src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o -o tests/test_rocm_kernels $(LDFLAGS)
@@ -144,7 +148,7 @@ $(TARGET): $(SRCS) $(COMMON_HDRS) $(CUDA_HDRS)
 	$(NVCC) $(CXXFLAGS) $(GENCODE) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
 tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
-	g++ -O3 -std=c++20 -Isrc -pthread -Wall $(HOST_SIMD_FLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
+	g++ -O3 -std=c++20 -Isrc -pthread -Wall $(HOST_SIMD_FLAGS) -DWARPGRID_METAL $(if $(filter 1,$(NOCUDA_IS_WIN)),-DWARPGRID_WIN32_DLOPEN_VULKAN,) tests/test_host.cpp -o tests/test_host $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,-ldl)
 
 tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu $(CUDA_HDRS) $(COMMON_HDRS)
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu -o tests/test_dflash2_cuda $(LDFLAGS)
@@ -162,12 +166,12 @@ endif
 # SPIR-V is built at runtime in pure C++20 (src/vulkan/spv_builder.hpp); no codegen step.
 # make VULKAN=1 tests/test_vulkan_kernels && ./tests/test_vulkan_kernels --device all
 ifeq ($(VULKAN),1)
-VULKAN_HDRS := src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
+VULKAN_HDRS := src/vulkan/spv_builder.hpp src/vulkan/vulkan_win32_loader.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
 # -DWARPGRID_VULKAN: the test also runs GenericTransformerModel --vulkan vs CPU end to end.
-VULKAN_CXXFLAGS := -O3 -std=c++20 -pthread -Wall -Wno-unused-function -DWARPGRID_VULKAN
-VULKAN_LDFLAGS := -lvulkan -lpthread -ldl
+VULKAN_CXXFLAGS := -O3 -std=c++20 -pthread -Wall -Wno-unused-function -DWARPGRID_VULKAN $(if $(filter 1,$(NOCUDA_IS_WIN)),-DWARPGRID_WIN32_DLOPEN_VULKAN,)
+VULKAN_LDFLAGS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,-lvulkan -ldl) -lpthread
 
-tests/test_vulkan_kernels: tests/test_vulkan_kernels.cpp $(VULKAN_HDRS) src/gguf_loader.hpp src/hw_affinity.hpp src/generic_model.hpp src/model_family.hpp
+tests/test_vulkan_kernels: tests/test_vulkan_kernels.cpp $(VULKAN_HDRS) src/gguf_loader.hpp src/hw_affinity.hpp src/plugin_abi.h src/plugin_loader.hpp src/win32_compat.hpp src/generic_model.hpp src/model_family.hpp
 	g++ $(VULKAN_CXXFLAGS) tests/test_vulkan_kernels.cpp -o tests/test_vulkan_kernels $(VULKAN_LDFLAGS)
 
 test-vulkan: tests/test_vulkan_kernels
@@ -184,31 +188,58 @@ endif
 #   make NO_CUDA=1            (or: make NO_CUDA=1 warpgrid-nocuda)
 #   make NO_CUDA=1 test-nocuda
 # x86_64: AVX2/FMA/F16C baseline; AVX-VNNI and AVX-512 VNNI kernels are picked at runtime.
-# aarch64/arm64: NEON sdot kernels when the build host has asimddp (Apple M*, Snapdragon X, RPi 5,
-# RK3588, ...); override with NOCUDA_SIMD_FLAGS= (e.g. empty for an ARMv8.0 Raspberry Pi 4 build).
+# aarch64/arm64: detects dotprod, fp16, i8mm, and bf16 individually from host CPU features (Apple M*, Snapdragon X/8, RPi 5, RK3588);
+# riscv64: host-tuned RVV 1.0 (-march=rv64gcv) when host supports Vector extension (SpacemiT K1, SG2044, P670), else -march=rv64gc.
+# Override with NOCUDA_SIMD_FLAGS= (e.g. empty for ARMv8.0 RPi 4 or -march=rv64gc for portable scalar RISC-V builds).
 ifeq ($(NO_CUDA),1)
 NOCUDA_TARGET := warpgrid-nocuda
 NOCUDA_CXX ?= g++
 NOCUDA_UNAME_M := $(shell uname -m)
-NOCUDA_ARM_SIMD := $(shell if grep -qw i8mm /proc/cpuinfo 2>/dev/null || (test "$$(uname -s)" = Darwin && test "$$(sysctl -n hw.optional.arm.FEAT_I8MM 2>/dev/null)" = 1); then echo -march=armv8.2-a+dotprod+i8mm; elif grep -qw asimddp /proc/cpuinfo 2>/dev/null || test "$$(uname -s)" = Darwin; then echo -march=armv8.2-a+dotprod; fi)
-NOCUDA_SIMD_FLAGS ?= $(if $(filter x86_64 amd64,$(NOCUDA_UNAME_M)),-mavx2 -mfma -mf16c,$(if $(filter aarch64 arm64,$(NOCUDA_UNAME_M)),$(NOCUDA_ARM_SIMD),))
+NOCUDA_ARM_SIMD := $(shell \
+	if test "$$(uname -s)" = Darwin; then \
+		f="-march=armv8.2-a+dotprod"; \
+		test "$$(sysctl -n hw.optional.arm.FEAT_FP16 2>/dev/null)" = 1 && f="$$f+fp16"; \
+		test "$$(sysctl -n hw.optional.arm.FEAT_I8MM 2>/dev/null)" = 1 && f="$$f+i8mm"; \
+		test "$$(sysctl -n hw.optional.arm.FEAT_BF16 2>/dev/null)" = 1 && f="$$f+bf16"; \
+		echo "$$f"; \
+	elif grep -qw asimddp /proc/cpuinfo 2>/dev/null; then \
+		f="-march=armv8.2-a+dotprod"; \
+		grep -qw fphp /proc/cpuinfo 2>/dev/null && grep -qw asimdhp /proc/cpuinfo 2>/dev/null && f="$$f+fp16"; \
+		grep -qw i8mm /proc/cpuinfo 2>/dev/null && f="$$f+i8mm"; \
+		grep -qw bf16 /proc/cpuinfo 2>/dev/null && f="$$f+bf16"; \
+		echo "$$f"; \
+	fi)
+NOCUDA_RISCV_SIMD := $(shell if grep -Eq '^isa[[:space:]]*:.*(_v|rv64[a-z]*v)' /proc/cpuinfo 2>/dev/null; then echo -march=rv64gcv; else echo -march=rv64gc; fi)
+NOCUDA_SIMD_FLAGS ?= $(if $(filter x86_64 amd64,$(NOCUDA_UNAME_M)),-mavx2 -mfma -mf16c,$(if $(filter aarch64 arm64,$(NOCUDA_UNAME_M)),$(NOCUDA_ARM_SIMD),$(if $(filter riscv64,$(NOCUDA_UNAME_M)),$(NOCUDA_RISCV_SIMD),)))
 NOCUDA_STRIP := $(if $(filter Darwin,$(UNAME_S)),,-s)
 NOCUDA_CXXFLAGS := -O3 -std=c++20 -Isrc -pthread -Wall -Wno-unused-function -DWARPGRID_NO_CUDA $(NOCUDA_SIMD_FLAGS)
-NOCUDA_HDRS := src/auth.hpp src/dashboard_html.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
-NOCUDA_LDLIBS :=
+NOCUDA_IS_WIN := $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)),1,0)
+ifeq ($(NOCUDA_IS_WIN),1)
+ifneq ($(findstring -mavx2,$(NOCUDA_SIMD_FLAGS)),)
+NOCUDA_SIMD_FLAGS += -Wa,-muse-unaligned-vector-move
+endif
+ifneq ($(findstring -mavx2,$(HOST_SIMD_FLAGS)),)
+HOST_SIMD_FLAGS += -Wa,-muse-unaligned-vector-move
+endif
+ifneq ($(findstring -mavx2,$(VULKAN_CXXFLAGS)),)
+VULKAN_CXXFLAGS += -Wa,-muse-unaligned-vector-move
+endif
+endif
+NOCUDA_HDRS := src/auth.hpp src/dashboard_html.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
+NOCUDA_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
 # make NO_CUDA=1 VULKAN=1: same binary + `--vulkan` GGUF projection offload (pure C++20 SPIR-V, links only
 # the Vulkan loader; still no CUDA / cuBLAS). Without VULKAN=1 the build has zero Vulkan dependency.
 ifeq ($(VULKAN),1)
-NOCUDA_CXXFLAGS += -DWARPGRID_VULKAN
-NOCUDA_LDLIBS += -lvulkan -ldl
-NOCUDA_HDRS += src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
+NOCUDA_CXXFLAGS += -DWARPGRID_VULKAN $(if $(filter 1,$(NOCUDA_IS_WIN)),-DWARPGRID_WIN32_DLOPEN_VULKAN,)
+NOCUDA_LDLIBS += $(if $(filter 1,$(NOCUDA_IS_WIN)),,-lvulkan)
+NOCUDA_HDRS += src/vulkan/spv_builder.hpp src/vulkan/vulkan_win32_loader.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
 endif
 .DEFAULT_GOAL := $(NOCUDA_TARGET)
 
 $(NOCUDA_TARGET): src/main.cpp $(NOCUDA_HDRS)
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) src/main.cpp -o $(NOCUDA_TARGET) $(NOCUDA_STRIP) $(NOCUDA_LDLIBS)
 
-test-nocuda: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
+test-nocuda: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/android/warpgrid_mobile_api.h
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host $(NOCUDA_LDLIBS)
 	./tests/test_host
 
@@ -216,6 +247,69 @@ clean-nocuda:
 	rm -f $(NOCUDA_TARGET)
 
 .PHONY: test-nocuda clean-nocuda
+endif
+
+# Android NDK cross-compilation (zero-CUDA, pure C++20, static libc++, optional Vulkan + JNI):
+#   make ANDROID=1                             -> warpgrid-android-arm64 (safe arm64-v8a baseline -march=armv8-a)
+#   make ANDROID=1 VULKAN=1                    -> warpgrid-android-arm64 (+ native Vulkan SPIR-V offload)
+#   make ANDROID=1 ANDROID_JNI=1 VULKAN=1      -> libwarpgrid_android.so (JNI shared lib for Android APK)
+#   make ANDROID=1 ANDROID_ABI=x86_64          -> warpgrid-android-x86_64 (Android emulator / x86_64)
+#   make ANDROID=1 android-all VULKAN=1        -> both standalone CLI and libwarpgrid_android.so
+# Overrides: ANDROID_NDK=/path/to/ndk, ANDROID_ABI=arm64-v8a|x86_64, ANDROID_API=28,
+#   ANDROID_ARM64_MARCH=-march=armv8.2-a+dotprod+fp16 (opt-in for 2019+ ARMv8.2+ SoCs; default -march=armv8-a
+#   guarantees zero SIGILL on ARMv8.0-A arm64-v8a devices).
+ifeq ($(ANDROID),1)
+ANDROID_API ?= 28
+ANDROID_ABI ?= arm64-v8a
+ANDROID_HOST_TAG := $(if $(filter Darwin,$(UNAME_S)),darwin-x86_64,linux-x86_64)
+ANDROID_NDK ?= $(firstword $(ANDROID_NDK_HOME) $(ANDROID_NDK_ROOT) $(shell ls -d $(HOME)/Android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1))
+ANDROID_TOOLCHAIN_BIN := $(ANDROID_NDK)/toolchains/llvm/prebuilt/$(ANDROID_HOST_TAG)/bin
+
+ifeq ($(ANDROID_ABI),arm64-v8a)
+ANDROID_TRIPLE := aarch64-linux-android
+ANDROID_CLI_TARGET := warpgrid-android-arm64
+ANDROID_ARM64_MARCH ?= -march=armv8-a
+ANDROID_SIMD_FLAGS ?= $(ANDROID_ARM64_MARCH)
+else ifeq ($(ANDROID_ABI),x86_64)
+ANDROID_TRIPLE := x86_64-linux-android
+ANDROID_CLI_TARGET := warpgrid-android-x86_64
+ANDROID_SIMD_FLAGS ?= -msse4.2
+else
+$(error Unsupported ANDROID_ABI '$(ANDROID_ABI)': use arm64-v8a or x86_64)
+endif
+
+ANDROID_CXX := $(ANDROID_TOOLCHAIN_BIN)/$(ANDROID_TRIPLE)$(ANDROID_API)-clang++
+ANDROID_JNI_TARGET := libwarpgrid_android.so
+ANDROID_CXXFLAGS := -O3 -std=c++20 -Isrc -pthread -Wall -Wno-unused-function -DWARPGRID_NO_CUDA -DWARPGRID_ANDROID $(ANDROID_SIMD_FLAGS)
+ANDROID_LDFLAGS := -static-libstdc++ -llog -ldl -s
+ANDROID_HDRS := src/auth.hpp src/dashboard_html.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
+
+ifeq ($(VULKAN),1)
+ANDROID_CXXFLAGS += -DWARPGRID_VULKAN
+ANDROID_LDFLAGS += -lvulkan
+ANDROID_HDRS += src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
+endif
+
+ifeq ($(ANDROID_JNI),1)
+.DEFAULT_GOAL := $(ANDROID_JNI_TARGET)
+else
+.DEFAULT_GOAL := $(ANDROID_CLI_TARGET)
+endif
+
+$(ANDROID_CLI_TARGET): src/main.cpp $(ANDROID_HDRS)
+	@test -x "$(ANDROID_CXX)" || { echo "Error: Android NDK compiler not found at '$(ANDROID_CXX)'. Set ANDROID_NDK=/path/to/ndk."; exit 1; }
+	$(ANDROID_CXX) $(ANDROID_CXXFLAGS) src/main.cpp -o $(ANDROID_CLI_TARGET) $(ANDROID_LDFLAGS)
+
+$(ANDROID_JNI_TARGET): src/android/warpgrid_jni.cpp src/android/warpgrid_mobile_api.h $(ANDROID_HDRS)
+	@test -x "$(ANDROID_CXX)" || { echo "Error: Android NDK compiler not found at '$(ANDROID_CXX)'. Set ANDROID_NDK=/path/to/ndk."; exit 1; }
+	$(ANDROID_CXX) $(ANDROID_CXXFLAGS) -DWARPGRID_ANDROID_JNI -fPIC -fvisibility=hidden -shared -Wl,-soname,$(ANDROID_JNI_TARGET) src/android/warpgrid_jni.cpp -o $(ANDROID_JNI_TARGET) $(ANDROID_LDFLAGS)
+
+android-all: $(ANDROID_CLI_TARGET) $(ANDROID_JNI_TARGET)
+
+clean-android:
+	rm -f warpgrid-android-arm64 warpgrid-android-x86_64 $(ANDROID_JNI_TARGET)
+
+.PHONY: android-all clean-android
 endif
 
 .PHONY: all test clean
