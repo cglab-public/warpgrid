@@ -79,7 +79,7 @@ inline void vk_check(VkResult r, const char* what) {
 // ---------------------------------------------------------------------------
 // Device discovery
 // ---------------------------------------------------------------------------
-enum class Vendor { Intel, AMD, NVIDIA, Apple, Software, Other };
+enum class Vendor { Intel, AMD, NVIDIA, Apple, Qualcomm, ARM, Imagination, Software, Other };
 
 inline const char* vendor_name(Vendor v) {
     switch (v) {
@@ -87,6 +87,9 @@ inline const char* vendor_name(Vendor v) {
         case Vendor::AMD: return "AMD";
         case Vendor::NVIDIA: return "NVIDIA";
         case Vendor::Apple: return "Apple";
+        case Vendor::Qualcomm: return "Qualcomm";
+        case Vendor::ARM: return "ARM";
+        case Vendor::Imagination: return "Imagination";
         case Vendor::Software: return "Software";
         default: return "Other";
     }
@@ -109,7 +112,10 @@ inline Vendor classify_vendor(uint32_t vendor_id, VkPhysicalDeviceType type) {
         case 0x1002: case 0x1022: return Vendor::AMD;
         case 0x10DE: return Vendor::NVIDIA;
         case 0x106B: return Vendor::Apple;
-        case 0x10005: return Vendor::Software;  // VK_VENDOR_ID_MESA (lavapipe)
+        case 0x5143: return Vendor::Qualcomm;      // Snapdragon Adreno (Windows/Android/Turnip)
+        case 0x13B5: return Vendor::ARM;           // ARM Mali / Immortalis (Panthor/Bifrost/Valhall)
+        case 0x1010: return Vendor::Imagination;   // PowerVR (RISC-V JH7110 / SpacemiT K1)
+        case 0x10005: return Vendor::Software;     // VK_VENDOR_ID_MESA (lavapipe)
         default: return Vendor::Other;
     }
 }
@@ -152,6 +158,9 @@ struct DeviceInfo {
     bool has_external_memory_dma_buf = false;
 
     bool is_gpu() const { return type != VK_PHYSICAL_DEVICE_TYPE_CPU && vendor != Vendor::Software; }
+    bool is_mobile_tile_gpu() const {
+        return vendor == Vendor::Qualcomm || vendor == Vendor::ARM || vendor == Vendor::Imagination;
+    }
     bool has_rebar() const {
         return type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && !unified_memory &&
                host_visible_device_local_bytes > (256ull << 20);

@@ -188,14 +188,29 @@ endif
 #   make NO_CUDA=1            (or: make NO_CUDA=1 warpgrid-nocuda)
 #   make NO_CUDA=1 test-nocuda
 # x86_64: AVX2/FMA/F16C baseline; AVX-VNNI and AVX-512 VNNI kernels are picked at runtime.
-# aarch64/arm64: NEON sdot kernels when the build host has asimddp (Apple M*, Snapdragon X, RPi 5,
-# RK3588, ...); override with NOCUDA_SIMD_FLAGS= (e.g. empty for an ARMv8.0 Raspberry Pi 4 build).
+# aarch64/arm64: detects dotprod, fp16, i8mm, and bf16 individually from host CPU features (Apple M*, Snapdragon X/8, RPi 5, RK3588);
+# riscv64: host-tuned RVV 1.0 (-march=rv64gcv) when host supports Vector extension (SpacemiT K1, SG2044, P670), else -march=rv64gc.
+# Override with NOCUDA_SIMD_FLAGS= (e.g. empty for ARMv8.0 RPi 4 or -march=rv64gc for portable scalar RISC-V builds).
 ifeq ($(NO_CUDA),1)
 NOCUDA_TARGET := warpgrid-nocuda
 NOCUDA_CXX ?= g++
 NOCUDA_UNAME_M := $(shell uname -m)
-NOCUDA_ARM_SIMD := $(shell if grep -qw i8mm /proc/cpuinfo 2>/dev/null || (test "$$(uname -s)" = Darwin && test "$$(sysctl -n hw.optional.arm.FEAT_I8MM 2>/dev/null)" = 1); then echo -march=armv8.2-a+dotprod+i8mm; elif grep -qw asimddp /proc/cpuinfo 2>/dev/null || test "$$(uname -s)" = Darwin; then echo -march=armv8.2-a+dotprod; fi)
-NOCUDA_SIMD_FLAGS ?= $(if $(filter x86_64 amd64,$(NOCUDA_UNAME_M)),-mavx2 -mfma -mf16c,$(if $(filter aarch64 arm64,$(NOCUDA_UNAME_M)),$(NOCUDA_ARM_SIMD),))
+NOCUDA_ARM_SIMD := $(shell \
+	if test "$$(uname -s)" = Darwin; then \
+		f="-march=armv8.2-a+dotprod"; \
+		test "$$(sysctl -n hw.optional.arm.FEAT_FP16 2>/dev/null)" = 1 && f="$$f+fp16"; \
+		test "$$(sysctl -n hw.optional.arm.FEAT_I8MM 2>/dev/null)" = 1 && f="$$f+i8mm"; \
+		test "$$(sysctl -n hw.optional.arm.FEAT_BF16 2>/dev/null)" = 1 && f="$$f+bf16"; \
+		echo "$$f"; \
+	elif grep -qw asimddp /proc/cpuinfo 2>/dev/null; then \
+		f="-march=armv8.2-a+dotprod"; \
+		grep -qw fphp /proc/cpuinfo 2>/dev/null && grep -qw asimdhp /proc/cpuinfo 2>/dev/null && f="$$f+fp16"; \
+		grep -qw i8mm /proc/cpuinfo 2>/dev/null && f="$$f+i8mm"; \
+		grep -qw bf16 /proc/cpuinfo 2>/dev/null && f="$$f+bf16"; \
+		echo "$$f"; \
+	fi)
+NOCUDA_RISCV_SIMD := $(shell if grep -Eq '^isa[[:space:]]*:.*(_v|rv64[a-z]*v)' /proc/cpuinfo 2>/dev/null; then echo -march=rv64gcv; else echo -march=rv64gc; fi)
+NOCUDA_SIMD_FLAGS ?= $(if $(filter x86_64 amd64,$(NOCUDA_UNAME_M)),-mavx2 -mfma -mf16c,$(if $(filter aarch64 arm64,$(NOCUDA_UNAME_M)),$(NOCUDA_ARM_SIMD),$(if $(filter riscv64,$(NOCUDA_UNAME_M)),$(NOCUDA_RISCV_SIMD),)))
 NOCUDA_STRIP := $(if $(filter Darwin,$(UNAME_S)),,-s)
 NOCUDA_CXXFLAGS := -O3 -std=c++20 -Isrc -pthread -Wall -Wno-unused-function -DWARPGRID_NO_CUDA $(NOCUDA_SIMD_FLAGS)
 NOCUDA_IS_WIN := $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)),1,0)

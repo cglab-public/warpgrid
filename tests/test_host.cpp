@@ -10435,6 +10435,132 @@ static void test_ergo_chat_template_rendering() {
     EXPECT_EQ(rendered, std::string("System<ctrl0>Be concise.<ctrl100>\nUser<ctrl0>Hello Ergo<ctrl100>\nAssistant<ctrl0><ctrl1>"));
 }
 
+static void test_portable_snapdragon_arm_riscv_rvv_and_topology() {
+    using namespace ink::gguf;
+
+    // 1. RISC-V RVV 1.0 ISA parsing, auto resolution & safe scalar fallback
+    EXPECT_EQ(parse_cpu_isa("rvv"), (int)Q8Isa::RiscvRvv);
+    EXPECT_EQ(parse_cpu_isa("riscv-rvv"), (int)Q8Isa::RiscvRvv);
+    EXPECT_EQ(parse_cpu_isa("rvv1"), (int)Q8Isa::RiscvRvv);
+    EXPECT_EQ(std::string(q8_isa_name(Q8Isa::RiscvRvv)), std::string("RISC-V-RVV"));
+
+    Q8IsaCaps rvv_caps;
+    rvv_caps.riscv_rvv = true;
+    EXPECT_TRUE(q8_resolve_isa(-1, rvv_caps) == Q8Isa::RiscvRvv);
+    EXPECT_TRUE(q8_resolve_isa((int)Q8Isa::RiscvRvv, rvv_caps) == Q8Isa::RiscvRvv);
+
+    Q8IsaCaps scalar_riscv_caps;
+    EXPECT_TRUE(q8_resolve_isa((int)Q8Isa::RiscvRvv, scalar_riscv_caps) == Q8Isa::Scalar);
+
+    // 2. Bit-exact VLA parity for Q8IntRvvEmulated across VLEN=128 (16B), VLEN=256 (32B), VLEN=512 (64B)
+    // vs q8_dot_scalar across all 5 blockwise GGUF quantization types (Q4_0, Q4_1, Q8_0, Q4_K, Q6_K).
+    constexpr int64_t K = 256;
+    std::vector<float> act_f32(K);
+    std::mt19937 rng(20261208);
+    std::uniform_real_distribution<float> dist(-2.5f, 2.5f);
+    for (int64_t i = 0; i < K; ++i) act_f32[i] = dist(rng);
+
+    Q8ActBuffer act_buf;
+    act_buf.quantize(act_f32.data(), 1, K);
+    Q8ActRow act = act_buf.row(0);
+
+    auto check_type = [&](auto tag) {
+        constexpr int kType = decltype(tag)::value;
+        const size_t row_bytes = (kType == GGML_Q4_0) ? (K / 32) * kQ4_0Bytes
+                               : (kType == GGML_Q4_1) ? (K / 32) * kQ4_1Bytes
+                               : (kType == GGML_Q8_0) ? (K / 32) * kQ8_0Bytes
+                               : (kType == GGML_Q4_K) ? (K / 256) * kQ4_KBytes
+                                                      : (K / 256) * kQ6_KBytes;
+        std::vector<uint8_t> row(row_bytes);
+        for (size_t i = 0; i < row_bytes; ++i) row[i] = (uint8_t)((rng() & 0x7Fu) | 0x11u);
+        // Set valid finite fp16 block scales (0x3800 = 0.5) so float accumulation is finite & exact
+        if constexpr (kType == GGML_Q4_0 || kType == GGML_Q8_0) {
+            const size_t bs = (kType == GGML_Q4_0) ? kQ4_0Bytes : kQ8_0Bytes;
+            for (int b = 0; b < K / 32; ++b) { row[b * bs + 0] = 0x00; row[b * bs + 1] = 0x38; }
+        } else if constexpr (kType == GGML_Q4_1) {
+            for (int b = 0; b < K / 32; ++b) {
+                row[b * kQ4_1Bytes + 0] = 0x00; row[b * kQ4_1Bytes + 1] = 0x38;
+                row[b * kQ4_1Bytes + 2] = 0x00; row[b * kQ4_1Bytes + 3] = 0x34;
+            }
+        } else if constexpr (kType == GGML_Q4_K) {
+            row[0] = 0x00; row[1] = 0x38; row[2] = 0x00; row[3] = 0x34;
+        } else if constexpr (kType == GGML_Q6_K) {
+            row[kQ6_KBytes - 2] = 0x00; row[kQ6_KBytes - 1] = 0x38;
+        }
+
+        float ref = 0.0f, v128 = 0.0f, v256 = 0.0f, v512 = 0.0f;
+        q8_scalar_entry<kType, 1>(row.data(), &act, K, &ref);
+        q8_dot_blockwise<Q8IntRvvEmulated<16>, kType, 1>(row.data(), &act, K, &v128);
+        q8_dot_blockwise<Q8IntRvvEmulated<32>, kType, 1>(row.data(), &act, K, &v256);
+        q8_dot_blockwise<Q8IntRvvEmulated<64>, kType, 1>(row.data(), &act, K, &v512);
+        EXPECT_TRUE(std::isfinite(ref));
+        EXPECT_EQ(ref, v128);
+        EXPECT_EQ(ref, v256);
+        EXPECT_EQ(ref, v512);
+    };
+    check_type(std::integral_constant<int, GGML_Q4_0>{});
+    check_type(std::integral_constant<int, GGML_Q4_1>{});
+    check_type(std::integral_constant<int, GGML_Q8_0>{});
+    check_type(std::integral_constant<int, GGML_Q4_K>{});
+    check_type(std::integral_constant<int, GGML_Q6_K>{});
+
+    // 3. Portable SoC topology classification: Snapdragon X Elite (12 Oryon), Snapdragon 8 Elite (2+5+1),
+    // and SpacemiT K1 RISC-V (8 RVV cores)
+    {
+        std::vector<ink::hw::CpuCoreInfo> oryon(12);
+        for (int i = 0; i < 12; ++i) {
+            oryon[i].cpu_id = i; oryon[i].physical_core_id = i;
+            oryon[i].capacity = 1024; oryon[i].max_freq_khz = 3800000;
+        }
+        auto topo = ink::hw::classify_cpu_topology(oryon);
+        auto plan = ink::hw::classify_portable_soc_profile("aarch64", "Snapdragon X Elite X1E-80-100 Oryon", topo, false);
+        EXPECT_TRUE(plan.soc_class == ink::hw::PortableSocClass::SnapdragonX);
+        EXPECT_EQ(plan.recommended_decode_threads, 8);
+        EXPECT_EQ(plan.recommended_prefill_threads, 12);
+        EXPECT_TRUE(plan.prefer_uma_zero_copy);
+    }
+    {
+        std::vector<ink::hw::CpuCoreInfo> sd8(8);
+        for (int i = 0; i < 8; ++i) {
+            sd8[i].cpu_id = i; sd8[i].physical_core_id = i;
+            sd8[i].capacity = (i < 2) ? 1024 : (i < 6 ? 780 : 380);
+            sd8[i].max_freq_khz = (i < 2) ? 4320000 : (i < 6 ? 3530000 : 2200000);
+        }
+        auto topo = ink::hw::classify_cpu_topology(sd8);
+        auto plan = ink::hw::classify_portable_soc_profile("aarch64", "Qualcomm Snapdragon 8 Elite SM8750", topo, false);
+        EXPECT_TRUE(plan.soc_class == ink::hw::PortableSocClass::SnapdragonMobile);
+        EXPECT_TRUE(plan.thermal_cap_efficiency_cores);
+        EXPECT_TRUE(plan.recommended_decode_threads <= 6);
+        EXPECT_TRUE(plan.prefer_uma_zero_copy);
+    }
+    {
+        std::vector<ink::hw::CpuCoreInfo> k1(8);
+        for (int i = 0; i < 8; ++i) {
+            k1[i].cpu_id = i; k1[i].physical_core_id = i;
+            k1[i].capacity = 1024; k1[i].max_freq_khz = 1600000;
+        }
+        auto topo = ink::hw::classify_cpu_topology(k1);
+        auto plan_rvv = ink::hw::classify_portable_soc_profile("riscv64", "SpacemiT X60 K1", topo, true);
+        EXPECT_TRUE(plan_rvv.soc_class == ink::hw::PortableSocClass::RiscvRvvBoard);
+        EXPECT_EQ(std::string(ink::hw::portable_soc_class_name(plan_rvv.soc_class)), std::string("riscv-rvv"));
+        EXPECT_EQ(plan_rvv.recommended_decode_threads, 8);
+        auto plan_sc = ink::hw::classify_portable_soc_profile("riscv64", "StarFive JH7110", topo, false);
+        EXPECT_TRUE(plan_sc.soc_class == ink::hw::PortableSocClass::RiscvScalarBoard);
+    }
+
+#if defined(WARPGRID_VULKAN)
+    // 4. Mobile/portable Vulkan GPU vendor classification (Adreno, Mali, PowerVR)
+    EXPECT_TRUE(warpgrid::vulkan::classify_vendor(0x5143, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) == warpgrid::vulkan::Vendor::Qualcomm);
+    EXPECT_TRUE(warpgrid::vulkan::classify_vendor(0x13B5, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) == warpgrid::vulkan::Vendor::ARM);
+    EXPECT_TRUE(warpgrid::vulkan::classify_vendor(0x1010, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) == warpgrid::vulkan::Vendor::Imagination);
+    warpgrid::vulkan::DeviceInfo adreno;
+    adreno.vendor = warpgrid::vulkan::Vendor::Qualcomm;
+    adreno.type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    EXPECT_TRUE(adreno.is_gpu());
+    EXPECT_TRUE(adreno.is_mobile_tile_gpu());
+#endif
+}
+
 static void test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin() {
     const std::string gguf_path = e7::tmp_path("tiny_dell_r2.gguf");
     e7::TinySpec spec;
@@ -11284,6 +11410,7 @@ int main() {
     run_test("test_ergo_config_detection_and_hybrid_schedule", test_ergo_config_detection_and_hybrid_schedule);
     run_test("test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000", test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000);
     run_test("test_ergo_chat_template_rendering", test_ergo_chat_template_rendering);
+    run_test("test_portable_snapdragon_arm_riscv_rvv_and_topology", test_portable_snapdragon_arm_riscv_rvv_and_topology);
     run_test("test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin", test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin);
     run_test("test_rocm_wave32_wave64_kv_sconv_prep_fused_parity", test_rocm_wave32_wave64_kv_sconv_prep_fused_parity);
     run_test("test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip", test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip);
