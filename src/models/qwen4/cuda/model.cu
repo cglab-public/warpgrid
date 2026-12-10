@@ -557,6 +557,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             Q4_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(mxfp8_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm8, sizeof(sm8)));
             Q4_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(mxfp8_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm8, sizeof(sm8)));
             d_lt_workspace = gpu_alloc(kLtWorkspaceBytes);
+        }
+        if (has_blackwell_tc && (fast_fp8 || head_nvfp4)) {
             init_nvfp4_w4a4_scratch();
             init_qwen4_w4a4_scratch();
         }
@@ -734,13 +736,13 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     vocab_start_loc = (tp_size == 1 || tp_rank == 0) ? 0 : (cfg.vocab_size / 2);
     vocab_count_loc = (tp_size == 1) ? cfg.vocab_size
                                      : ((tp_rank == 0) ? (cfg.vocab_size / 2) : (cfg.vocab_size - cfg.vocab_size / 2));
+    const std::string hname = "lm_head.weight";
+    const bool lm_head_prequant = !cfg.tie_word_embeddings && is_prequant_nvfp4(hname);
+    if (lm_head_prequant && tp_size > 1) {
+        throw std::runtime_error("Qwen4Model CUDA: pre-quantized NVFP4 lm_head.weight requires --tp-size 1");
+    }
     if (tp_rank == 0) {
-        const std::string hname = "lm_head.weight";
-        const bool lm_head_prequant = !cfg.tie_word_embeddings && is_prequant_nvfp4(hname);
         if (lm_head_prequant) {
-            if (tp_size > 1) {
-                throw std::runtime_error("Qwen4Model CUDA: pre-quantized NVFP4 lm_head.weight requires --tp-size 1");
-            }
             lm_head_fp4 = load_prequant_nvfp4(hname, cfg.vocab_size, cfg.hidden_size);
             lm_head_w = nullptr;
             lm_head_w_loc = nullptr;
