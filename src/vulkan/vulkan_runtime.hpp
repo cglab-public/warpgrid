@@ -123,6 +123,8 @@ struct DeviceInfo {
     uint64_t device_local_budget = 0;     // VK_EXT_memory_budget (0 if unavailable)
     uint64_t host_visible_device_local_bytes = 0;  // largest heap with a DEVICE_LOCAL|HOST_VISIBLE type
     bool memory_budget_ext = false;
+    bool ext_memory_host = false;         // VK_EXT_external_memory_host (zero-copy mmap import on UMA)
+    uint64_t min_imported_host_ptr_align = 0;
     bool unified_memory = false;          // iGPU/CPU: device-local memory is host-coherent system RAM
     uint32_t subgroup_size = 0;
     bool subgroup_arith_compute = false;
@@ -261,15 +263,33 @@ private:
         std::vector<VkExtensionProperties> exts(n_ext);
         vkEnumerateDeviceExtensionProperties(pd, nullptr, &n_ext, exts.data());
         d.memory_budget_ext = has_ext(exts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        d.ext_memory_host = has_ext(exts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+#endif
 
-        // Subgroup + driver properties (core 1.1 / 1.2)
+        // Subgroup + driver + external-memory-host properties (core 1.1 / 1.2)
         VkPhysicalDeviceSubgroupProperties sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT ext_host{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+#endif
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-        p2.pNext = &sg;
+        void** tail_next = &p2.pNext;
+        *tail_next = &sg;
+        tail_next = &sg.pNext;
         const bool driver_props = base.apiVersion >= VK_API_VERSION_1_2 ||
                                   has_ext(exts, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);
-        if (driver_props) sg.pNext = &drv;
+        if (driver_props) {
+            *tail_next = &drv;
+            tail_next = &drv.pNext;
+        }
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        if (d.ext_memory_host) {
+            *tail_next = &ext_host;
+            tail_next = &ext_host.pNext;
+        }
+#endif
         vkGetPhysicalDeviceProperties2(pd, &p2);
         d.subgroup_size = sg.subgroupSize;
         d.subgroup_arith_compute = (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
@@ -278,6 +298,11 @@ private:
             d.driver_name = drv.driverName;
             d.driver_info = drv.driverInfo;
         }
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        if (d.ext_memory_host) {
+            d.min_imported_host_ptr_align = ext_host.minImportedHostPointerAlignment;
+        }
+#endif
 
         // Memory heaps / budget / unified-memory detection
         VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
@@ -341,10 +366,12 @@ inline void print_device(const DeviceInfo& d, FILE* f = stdout) {
                  d.device_local_budget ? (std::to_string(d.device_local_budget / gib).substr(0, 5) + " GiB").c_str() : "n/a",
                  d.unified_memory ? "yes" : "no", d.host_visible_device_local_bytes / gib);
     std::fprintf(f, "      subgroup=%u (arith=%s) max-wg-invocations=%u max-wg-size=[%u,%u,%u] shared=%u KiB "
-                    "max-ssbo-range=%.2f GiB ts-period=%.2f ns\n",
+                    "max-ssbo-range=%.2f GiB ssbo-align=%llu ts-period=%.2f ns ext-host-mem=%s(align=%llu)\n",
                  d.subgroup_size, d.subgroup_arith_compute ? "yes" : "no", d.max_wg_invocations, d.max_wg_size[0],
                  d.max_wg_size[1], d.max_wg_size[2], d.max_shared_bytes / 1024,
-                 d.max_storage_buffer_range / gib, d.timestamp_period_ns);
+                 d.max_storage_buffer_range / gib, static_cast<unsigned long long>(d.min_storage_offset_align),
+                 d.timestamp_period_ns, d.ext_memory_host ? "yes" : "no",
+                 static_cast<unsigned long long>(d.min_imported_host_ptr_align));
 }
 
 // Parses "--device" specs: all | auto | intel | amd | nvidia | apple | cpu|lavapipe|software | <index>,
@@ -419,12 +446,23 @@ public:
             if (std::strcmp(e.extensionName, VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME) == 0)
                 exts.push_back(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);  // required on MoltenVK
 #endif
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        if (info.ext_memory_host && info.min_imported_host_ptr_align > 0) {
+            exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        }
+#endif
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
         dci.ppEnabledExtensionNames = exts.data();
         vk_check(vkCreateDevice(info.pd, &dci, nullptr, &dev_), "vkCreateDevice");
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        if (info.ext_memory_host && info.min_imported_host_ptr_align > 0) {
+            pfn_get_host_ptr_props_ = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+                vkGetDeviceProcAddr(dev_, "vkGetMemoryHostPointerPropertiesEXT"));
+        }
+#endif
         vkGetDeviceQueue(dev_, qfam_, 0, &queue_);
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -451,6 +489,20 @@ public:
     std::mutex& queue_mutex() const { return queue_mu_; }
     std::mutex& pool_mutex() const { return pool_mu_; }
     const DeviceInfo& info() const { return info_; }
+    bool has_ext_memory_host() const {
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        return pfn_get_host_ptr_props_ != nullptr && info_.min_imported_host_ptr_align > 0;
+#else
+        return false;
+#endif
+    }
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+    VkResult get_memory_host_pointer_properties(const void* ptr, VkMemoryHostPointerPropertiesEXT& out) const {
+        if (!pfn_get_host_ptr_props_) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        out = VkMemoryHostPointerPropertiesEXT{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+        return pfn_get_host_ptr_props_(dev_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &out);
+    }
+#endif
 
     // Thread-safe vkQueueSubmit (VkQueue requires external synchronisation).
     VkResult submit(const VkSubmitInfo& si, VkFence fence) const {
@@ -525,6 +577,9 @@ private:
     uint32_t qfam_ = 0;
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem_props_{};
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+    PFN_vkGetMemoryHostPointerPropertiesEXT pfn_get_host_ptr_props_ = nullptr;
+#endif
     mutable std::mutex queue_mu_;  // guards queue_ (vkQueueSubmit)
     mutable std::mutex pool_mu_;   // guards cmd_pool_ and command buffers allocated from it
 };
@@ -596,13 +651,86 @@ public:
             mem_ = std::exchange(o.mem_, VK_NULL_HANDLE);
             mapped_ = std::exchange(o.mapped_, nullptr);
             size_ = std::exchange(o.size_, 0);
+            imported_host_ = std::exchange(o.imported_host_, false);
         }
         return *this;
     }
 
+    // Zero-copy import of an existing host-owned memory range (e.g. an mmap'd GGUF file on UMA iGPU)
+    // via VK_EXT_external_memory_host. Both host_ptr and bytes must be aligned to
+    // ctx.info().min_imported_host_ptr_align and bytes <= ctx.info().max_storage_buffer_range.
+    // Caller must keep the backing host memory alive longer than the returned VkBuf.
+    static VkBuf import_host_readonly(VkContext& ctx, const void* host_ptr, VkDeviceSize bytes) {
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        if (!ctx.has_ext_memory_host())
+            throw std::runtime_error("VkBuf::import_host_readonly: VK_EXT_external_memory_host unavailable");
+        const uint64_t align = ctx.info().min_imported_host_ptr_align;
+        if (!host_ptr || bytes == 0 || align == 0)
+            throw std::invalid_argument("VkBuf::import_host_readonly: null pointer or zero size");
+        if ((reinterpret_cast<uintptr_t>(host_ptr) % align) != 0 || (bytes % align) != 0)
+            throw std::invalid_argument("VkBuf::import_host_readonly: pointer/size not aligned to minImportedHostPointerAlignment");
+        if (bytes > ctx.info().max_storage_buffer_range)
+            throw std::invalid_argument("VkBuf::import_host_readonly: range exceeds maxStorageBufferRange");
+
+        VkMemoryHostPointerPropertiesEXT hpp{};
+        vk_check(ctx.get_memory_host_pointer_properties(host_ptr, hpp), "vkGetMemoryHostPointerPropertiesEXT");
+
+        VkExternalMemoryBufferCreateInfo embci{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+        embci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.pNext = &embci;
+        bci.size = bytes;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VkDevice dev = ctx.device();
+        VkBuf out;
+        out.ctx_ = &ctx;
+        out.size_ = bytes;
+        out.imported_host_ = true;
+        vk_check(vkCreateBuffer(dev, &bci, nullptr, &out.buf_), "vkCreateBuffer(ext_host)");
+
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(dev, out.buf_, &req);
+        if (req.size > bytes) {
+            out.reset();
+            throw std::runtime_error("VkBuf::import_host_readonly: buffer memory requirement exceeds host slice");
+        }
+        const uint32_t valid_bits = req.memoryTypeBits & hpp.memoryTypeBits;
+        uint32_t type = ctx.find_memory_type(valid_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (type == UINT32_MAX) type = ctx.find_memory_type(valid_bits, 0);
+        if (type == UINT32_MAX) {
+            out.reset();
+            throw std::runtime_error("VkBuf::import_host_readonly: no compatible memory type");
+        }
+
+        VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+        imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        imp.pHostPointer = const_cast<void*>(host_ptr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.pNext = &imp;
+        mai.allocationSize = bytes;
+        mai.memoryTypeIndex = type;
+        VkResult r = vkAllocateMemory(dev, &mai, nullptr, &out.mem_);
+        if (r != VK_SUCCESS) {
+            out.reset();
+            vk_check(r, "vkAllocateMemory(import_host)");
+        }
+        r = vkBindBufferMemory(dev, out.buf_, out.mem_, 0);
+        if (r != VK_SUCCESS) {
+            out.reset();
+            vk_check(r, "vkBindBufferMemory(import_host)");
+        }
+        return out;
+#else
+        (void)ctx; (void)host_ptr; (void)bytes;
+        throw std::runtime_error("VkBuf::import_host_readonly: built without VK_EXT_external_memory_host");
+#endif
+    }
+
     void reset() {
         if (ctx_ && ctx_->device()) {
-            if (mapped_) vkUnmapMemory(ctx_->device(), mem_);
+            if (!imported_host_ && mapped_) vkUnmapMemory(ctx_->device(), mem_);
             if (buf_) vkDestroyBuffer(ctx_->device(), buf_, nullptr);
             if (mem_) vkFreeMemory(ctx_->device(), mem_, nullptr);
         }
@@ -610,14 +738,17 @@ public:
         mem_ = VK_NULL_HANDLE;
         mapped_ = nullptr;
         size_ = 0;
+        imported_host_ = false;
     }
 
     VkBuffer handle() const { return buf_; }
     VkDeviceSize size() const { return size_; }
     bool host_mapped() const { return mapped_ != nullptr; }
+    bool is_imported_host() const { return imported_host_; }
     void* mapped() const { return mapped_; }
 
     void upload(const void* src, VkDeviceSize bytes, VkDeviceSize offset = 0) {
+        if (imported_host_) throw std::logic_error("VkBuf::upload called on read-only imported host buffer");
         if (offset + bytes > size_) throw std::out_of_range("VkBuf::upload out of range");
         // Vulkan requires VkBufferCopy::size (and dstOffset) to be a multiple of 4 when copying
         // to storage buffers (e.g. GGUF Q8_0 / Q6_K tensors with raw byte length == 2 mod 4).
@@ -675,6 +806,7 @@ private:
     VkDeviceMemory mem_ = VK_NULL_HANDLE;
     void* mapped_ = nullptr;
     VkDeviceSize size_ = 0;
+    bool imported_host_ = false;
 };
 
 // A (buffer, offset, range) storage-buffer binding.
