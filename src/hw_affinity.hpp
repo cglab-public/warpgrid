@@ -575,8 +575,9 @@ inline bool pin_current_thread_set(const std::vector<int>& cpu_ids) {
 }
 
 // Query free explicit 2 MiB HugePages on Linux (per-NUMA node when numa_node >= 0, else global).
+// Disabled on Android where SELinux denies /sys/kernel/mm/hugepages and MAP_HUGETLB is unavailable to apps.
 inline uint64_t free_explicit_hugepages_2m(int numa_node = -1) {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
     uint64_t free_hp = 0;
     if (numa_node >= 0) {
         const std::string npath = "/sys/devices/system/node/node" + std::to_string(numa_node) +
@@ -595,10 +596,11 @@ inline uint64_t free_explicit_hugepages_2m(int numa_node = -1) {
 }
 
 // Direct Linux SYS_mbind (32/64-bit ABI-safe nodemask supporting up to 1024 NUMA nodes, zero libnuma).
+// Disabled on Android where untrusted_app seccomp policies reject SYS_mbind with SIGSYS.
 // `preferred = true` uses MPOL_PREFERRED (1, safe with MAP_HUGETLB so TOCTOU races never SIGBUS);
 // `preferred = false` uses MPOL_BIND (2, strict local placement for anonymous fallback buffers).
 inline bool bind_memory_numa_node(void* ptr, size_t bytes, int numa_node, bool preferred = false) {
-#if defined(__linux__) && defined(SYS_mbind)
+#if defined(__linux__) && defined(SYS_mbind) && !defined(__ANDROID__)
     constexpr int kBitsPerLong = static_cast<int>(sizeof(unsigned long) * 8);
     constexpr int kMaxNodes = 1024;
     constexpr size_t kWords = (kMaxNodes + kBitsPerLong - 1) / kBitsPerLong;
