@@ -1,4 +1,5 @@
 #pragma once
+#include "win32_compat.hpp"
 #include "auth.hpp"
 #include "dashboard_html.hpp"
 #include "json.hpp"
@@ -9,10 +10,12 @@
 #include "telemetry.hpp"
 #include "tokenizer.hpp"
 #include "vision_preprocess.hpp"
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -90,6 +93,7 @@ class OpenAIServer {
     int default_dry_allowed_length_ = kDefaultDryAllowedLength;
     int default_dry_penalty_last_n_ = kDefaultDryPenaltyLastN;
     int default_thinking_budget_ = 0;
+    int default_reserve_answer_tokens_ = 0;
     bool verbose_ = false;
     bool loop_stop_ = true;
     LoopAction loop_action_ = LoopAction::Stop;
@@ -169,7 +173,7 @@ class OpenAIServer {
     std::atomic<bool> stop_worker_{false};
     std::thread worker_;
 
-    static bool send_all(int fd, const std::string& data) {
+    static bool send_all(socket_t fd, const std::string& data) {
         size_t sent = 0;
         while (sent < data.size()) {
 #ifdef MSG_NOSIGNAL
@@ -177,7 +181,7 @@ class OpenAIServer {
 #else
             int flags = 0;
 #endif
-            ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, flags);
+            ssize_t n = ::send(fd, data.data() + sent, static_cast<int>(data.size() - sent), flags);
             if (n <= 0) return false;
             sent += (size_t)n;
         }
@@ -195,7 +199,7 @@ class OpenAIServer {
         }
     }
 
-    static void send_text(int fd, int status, const char* content_type, const std::string& body,
+    static void send_text(socket_t fd, int status, const char* content_type, const std::string& body,
                           const std::string& extra_headers = "") {
         std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + http_status_text(status) +
                           "\r\nContent-Type: " + content_type + "\r\nContent-Length: " +
@@ -204,7 +208,7 @@ class OpenAIServer {
         send_all(fd, hdr + body);
     }
 
-    static void send_json(int fd, int status, const std::string& body, const std::string& extra_headers = "") {
+    static void send_json(socket_t fd, int status, const std::string& body, const std::string& extra_headers = "") {
         send_text(fd, status, "application/json", body, extra_headers);
     }
 
@@ -217,7 +221,7 @@ class OpenAIServer {
                "Access-Control-Allow-Methods: GET, OPTIONS\r\n";
     }
 
-    static void send_unauthorized(int fd, const std::string& extra_headers = "") {
+    static void send_unauthorized(socket_t fd, const std::string& extra_headers = "") {
         send_text(fd, 401, "application/json",
                   "{\"error\":{\"message\":\"Unauthorized: invalid or missing API key\","
                   "\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}",
@@ -1344,7 +1348,7 @@ class OpenAIServer {
 
     enum class ParseMode { None, Header, Thinking, Content, ToolJson };
 
-    void handle_chat(int fd, const json::Value& req) {
+    void handle_chat(socket_t fd, const json::Value& req) {
         bool stream = req.contains("stream") && req["stream"].as_bool(false);
         auto st = std::make_shared<RequestState>();
         st->max_tokens = req.contains("max_tokens") ? req["max_tokens"].as_int(512)
@@ -1443,6 +1447,9 @@ class OpenAIServer {
         }
         st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
         st->max_tokens = clamped_max_tokens;
+        const int reserve_ans = parse_reserve_answer_tokens(req, default_reserve_answer_tokens_);
+        st->think_tracker.budget = compute_effective_thinking_budget(
+            sp.thinking_budget, clamped_max_tokens, reserve_ans);
 
         bool loop_nudge_applied = false;
         SessionLoopResult session_loop_res;
@@ -1877,6 +1884,26 @@ class OpenAIServer {
                 + SessionLoopAnalyzer::format_header_value(session_loop_res.tier, session_loop_res.repeats, "nudge") + "\r\n";
         }
 
+        const bool truncated_in_reasoning =
+            (!loop_stopped && finish_reason == "length" && full_content.empty() &&
+             tool_calls.empty() && !full_reasoning.empty());
+        json::Value trunc_warn;
+        if (truncated_in_reasoning) {
+            fprintf(stderr,
+                    "[warpgrid] warn: truncated_in_reasoning req#%llu prompt=%d completion=%d max_seq_len=%d "
+                    "(content empty; raise --max-seq-len or set --reserve-answer-tokens)\n",
+                    (unsigned long long)st->req_id, prompt_len, completion_tokens, model_.max_seq_len);
+            trunc_warn["code"] = json::Value{json::Value::String, false, 0, "truncated_in_reasoning"};
+            trunc_warn["prompt_tokens"] = json::Value{json::Value::Number, false, (double)prompt_len};
+            trunc_warn["completion_tokens"] = json::Value{json::Value::Number, false, (double)completion_tokens};
+            trunc_warn["max_seq_len"] = json::Value{json::Value::Number, false, (double)model_.max_seq_len};
+            trunc_warn["message"] = json::Value{
+                json::Value::String, false, 0,
+                "Token/context limit reached during reasoning before final content was emitted; "
+                "increase --max-seq-len or set --reserve-answer-tokens."};
+            loop_hdr += "X-WarpGrid-Truncated-In-Reasoning: true\r\n";
+        }
+
         if (stream) {
             std::string end_chunk = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
                 + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
@@ -1884,7 +1911,8 @@ class OpenAIServer {
                 + std::to_string(prompt_len) + ",\"completion_tokens\":" + std::to_string(completion_tokens)
                 + ",\"total_tokens\":" + std::to_string(prompt_len + completion_tokens)
                 + ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(st->cached_tokens) + "}}"
-                + (has_loop_meta ? (",\"warpgrid_loop\":" + json::dump(loop_meta)) : "") + "}";
+                + (has_loop_meta ? (",\"warpgrid_loop\":" + json::dump(loop_meta)) : "")
+                + (truncated_in_reasoning ? (",\"warpgrid_warning\":" + json::dump(trunc_warn)) : "") + "}";
             send_all(fd, "data: " + end_chunk + "\n\ndata: [DONE]\n\n");
         } else {
             json::Value msg;
@@ -1916,11 +1944,18 @@ class OpenAIServer {
             if (has_loop_meta) {
                 resp["warpgrid_loop"] = std::move(loop_meta);
             }
+            if (truncated_in_reasoning) {
+                resp["warpgrid_warning"] = std::move(trunc_warn);
+            }
             send_json(fd, 200, json::dump(resp), loop_hdr);
         }
     }
 
-    void handle_client(int fd) {
+    static void close_fd(socket_t fd) {
+        ink::win32::close_socket(fd);
+    }
+
+    void handle_client(socket_t fd) {
         std::string buf;
         char tmp[4096];
         size_t header_end = std::string::npos;
@@ -1928,7 +1963,7 @@ class OpenAIServer {
         std::string method, path;
 
         while (true) {
-            ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+            ssize_t n = ::recv(fd, tmp, static_cast<int>(sizeof(tmp)), 0);
             if (n <= 0) break;
             buf.append(tmp, (size_t)n);
             if (header_end == std::string::npos) {
@@ -1943,7 +1978,7 @@ class OpenAIServer {
                              is_dashboard_public_path(method, path, dashboard_enabled_));
                         if (!is_pub && !is_request_authorized(hdrs, api_key_)) {
                             send_unauthorized(fd, dashboard_cors_headers());
-                            ::close(fd);
+                            close_fd(fd);
                             return;
                         }
                     }
@@ -1952,7 +1987,7 @@ class OpenAIServer {
             }
             if (header_end != std::string::npos && buf.size() >= header_end + 4 + content_len) break;
         }
-        if (header_end == std::string::npos) { ::close(fd); return; }
+        if (header_end == std::string::npos) { close_fd(fd); return; }
 
         std::string body = buf.substr(header_end + 4, content_len);
 
@@ -1982,7 +2017,7 @@ class OpenAIServer {
         } else {
             send_json(fd, 404, "{\"error\":\"not found\"}");
         }
-        ::close(fd);
+        close_fd(fd);
     }
 
 public:
@@ -2000,7 +2035,8 @@ public:
                  LoopAction loop_action = LoopAction::Stop,
                  bool loop_nudge = false,
                  int loop_tool_threshold = 3,
-                 int default_top_k = kDefaultTopK)
+                 int default_top_k = kDefaultTopK,
+                 int default_reserve_answer_tokens = 0)
         : model_(m),
           tok_(t),
           served_name_(std::move(name)),
@@ -2015,6 +2051,7 @@ public:
           default_dry_allowed_length_(std::min(64, std::max(1, default_dry_allowed_length))),
           default_dry_penalty_last_n_(std::min(8192, std::max(0, default_dry_penalty_last_n))),
           default_thinking_budget_(std::max(0, default_thinking_budget)),
+          default_reserve_answer_tokens_(std::max(0, default_reserve_answer_tokens)),
           verbose_(verbose),
           loop_stop_(loop_stop),
           loop_action_(loop_action),
@@ -2054,32 +2091,46 @@ public:
     }
 
     void run() {
+#ifdef _WIN32
+        ink::win32::ensure_winsock();
+#else
         std::signal(SIGPIPE, SIG_IGN);
+#endif
         metrics_.set_runtime_profile(collect_runtime_profile(model_)); // once, before serving
         worker_ = std::thread(&OpenAIServer::worker_loop, this);
-        int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        socket_t sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (sfd == kInvalidSocket) {
+            throw std::runtime_error("socket creation failed on port " + std::to_string(port_));
+        }
         int opt = 1;
-        ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#ifdef _WIN32
+        // On Windows SO_REUSEADDR allows another local process to bind the same port (hijacking);
+        // use SO_EXCLUSIVEADDRUSE instead to prevent port theft.
+        ::setsockopt(sfd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&opt), sizeof(opt));
+#else
+        ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+#endif
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = INADDR_ANY;
         addr.sin_port = htons((uint16_t)port_);
         if (::bind(sfd, (sockaddr*)&addr, sizeof(addr)) < 0) {
+            close_fd(sfd);
             throw std::runtime_error("bind failed on port " + std::to_string(port_));
         }
         ::listen(sfd, 128);
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_top_k=%d, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d)\n",
+        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_top_k=%d, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d, reserve_answer=%d)\n",
                 port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
                 dashboard_enabled_ ? "ON (/dashboard)" : "OFF",
                 default_temp_, default_top_p_, default_top_k_, default_min_p_,
                 default_dry_multiplier_, default_dry_base_, default_dry_allowed_length_, default_dry_penalty_last_n_,
                 verbose_ ? "ON" : "OFF", loop_stop_ ? "ON" : "OFF",
                 loop_action_name(loop_action_), loop_nudge_ ? "ON" : "OFF", loop_tool_threshold_,
-                default_thinking_budget_);
+                default_thinking_budget_, default_reserve_answer_tokens_);
         fflush(stderr);
         while (true) {
-            int cfd = ::accept(sfd, nullptr, nullptr);
-            if (cfd < 0) continue;
+            socket_t cfd = ::accept(sfd, nullptr, nullptr);
+            if (cfd == kInvalidSocket) continue;
 #ifdef SO_NOSIGPIPE
             int nosig = 1;
             ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));

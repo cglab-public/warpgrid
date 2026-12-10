@@ -529,6 +529,27 @@ inline SamplingParams parse_sampling_params(
     return p;
 }
 
+// Compute the effective thinking budget when reserving tokens for the final answer
+// inside the clamped completion window (prevents long reasoning chains from exhausting
+// max_seq_len / max_tokens and returning empty content).
+inline int compute_effective_thinking_budget(int requested_budget, int clamped_max_tokens,
+                                             int reserve_answer_tokens) {
+    const int req = std::max(0, requested_budget);
+    if (reserve_answer_tokens <= 0 || clamped_max_tokens <= 0) return req;
+    const int cap = (clamped_max_tokens > reserve_answer_tokens)
+                        ? (clamped_max_tokens - reserve_answer_tokens)
+                        : std::max(1, clamped_max_tokens / 4);
+    return (req > 0) ? std::min(req, cap) : cap;
+}
+
+inline int parse_reserve_answer_tokens(const json::Value& req, int default_reserve = 0) {
+    int reserve = std::max(0, default_reserve);
+    if (req.contains("reserve_answer_tokens") && req["reserve_answer_tokens"].is_number()) {
+        reserve = std::max(0, req["reserve_answer_tokens"].as_int(reserve));
+    }
+    return reserve;
+}
+
 inline bool can_use_speculative_slot(
     bool dspark_ready, int draft_k, int slot_id, int max_dspark_slots, bool cancelled, float) {
     return !cancelled && dspark_ready && draft_k > 0 && slot_id >= 0 && slot_id < max_dspark_slots;
