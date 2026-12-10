@@ -350,7 +350,6 @@ public:
         if (d_job_slots_) { cudaFree(d_job_slots_); d_job_slots_ = nullptr; }
         if (d_job_weights_) { cudaFree(d_job_weights_); d_job_weights_ = nullptr; }
         if (d_tok_offsets_) { cudaFree(d_tok_offsets_); d_tok_offsets_ = nullptr; }
-        if (d_cpu_out_) { cudaFree(d_cpu_out_); d_cpu_out_ = nullptr; }
         if (d_out_f32_) { cudaFree(d_out_f32_); d_out_f32_ = nullptr; }
         if (d_cpu_out_f32_) { cudaFree(d_cpu_out_f32_); d_cpu_out_f32_ = nullptr; }
         if (d_act_f32_) { cudaFree(d_act_f32_); d_act_f32_ = nullptr; }
@@ -358,7 +357,6 @@ public:
         if (h_topk_ids_) { cudaFreeHost(h_topk_ids_); h_topk_ids_ = nullptr; }
         if (h_topk_weights_) { cudaFreeHost(h_topk_weights_); h_topk_weights_ = nullptr; }
         if (h_x_bf16_) { cudaFreeHost(h_x_bf16_); h_x_bf16_ = nullptr; }
-        if (h_cpu_out_bf16_) { cudaFreeHost(h_cpu_out_bf16_); h_cpu_out_bf16_ = nullptr; }
         if (h_cpu_out_f32_pinned_) { cudaFreeHost(h_cpu_out_f32_pinned_); h_cpu_out_f32_pinned_ = nullptr; }
         active_ = false;
     }
@@ -418,7 +416,7 @@ public:
             }
         }
 
-        // Size Tier 1 VRAM Hot Pool (+ reserve kStageSlots PCIe staging slots in VRAM + ~16 MiB for FP32 accumulators)
+        // Size Tier 1 VRAM Hot Pool (+ reserve kStageSlots PCIe staging slots and FP32 aux buffers scaling with max_T_)
         const size_t fp32_aux_bytes =
             sizeof(float) * (size_t)max_T_ * D_ * 2u +
             sizeof(float) * (size_t)max_T_ * K_ * inter_ + (4ULL << 20);
@@ -448,7 +446,6 @@ public:
         check_cuda(cudaMalloc(&d_job_slots_,   sizeof(int32_t) * max_jobs_));
         check_cuda(cudaMalloc(&d_job_weights_, sizeof(float)   * max_jobs_));
         check_cuda(cudaMalloc(&d_tok_offsets_, sizeof(int32_t) * (max_T_ + 1)));
-        check_cuda(cudaMalloc(&d_cpu_out_,     sizeof(__nv_bfloat16) * (size_t)max_T_ * D_));
         check_cuda(cudaMalloc(&d_out_f32_,     sizeof(float) * (size_t)max_T_ * D_));
         check_cuda(cudaMalloc(&d_cpu_out_f32_, sizeof(float) * (size_t)max_T_ * D_));
         check_cuda(cudaMalloc(&d_act_f32_,     sizeof(float) * (size_t)max_jobs_ * inter_));
@@ -457,7 +454,6 @@ public:
         check_cuda(cudaMallocHost(&h_topk_ids_,     sizeof(int32_t) * max_jobs_));
         check_cuda(cudaMallocHost(&h_topk_weights_, sizeof(float)   * max_jobs_));
         check_cuda(cudaMallocHost(&h_x_bf16_,       sizeof(uint16_t) * (size_t)max_T_ * D_));
-        check_cuda(cudaMallocHost(&h_cpu_out_bf16_, sizeof(uint16_t) * (size_t)max_T_ * D_));
         check_cuda(cudaMallocHost(&h_cpu_out_f32_pinned_, sizeof(float) * (size_t)max_T_ * D_));
 
         // Tier 2 / Tier 3 bounded RAM LRU if --ram-budget is specified OR mmap unavailable
@@ -1035,7 +1031,6 @@ private:
     int32_t* d_job_slots_ = nullptr;
     float*   d_job_weights_ = nullptr;
     int32_t* d_tok_offsets_ = nullptr;
-    __nv_bfloat16* d_cpu_out_ = nullptr;
     float*   d_out_f32_ = nullptr;
     float*   d_cpu_out_f32_ = nullptr;
     float*   d_act_f32_ = nullptr;
@@ -1044,7 +1039,6 @@ private:
     int32_t*  h_topk_ids_ = nullptr;
     float*    h_topk_weights_ = nullptr;
     uint16_t* h_x_bf16_ = nullptr;
-    uint16_t* h_cpu_out_bf16_ = nullptr;
     float*    h_cpu_out_f32_pinned_ = nullptr;
 
     std::vector<int32_t> h_gpu_toks_, h_gpu_slots_, h_tok_offsets_;

@@ -104,9 +104,9 @@ void* Qwen4Model::gpu_alloc(size_t bytes) {
     return p;
 }
 
-Qwen4Nvfp4Weight Qwen4Model::quantize_nvfp4(const __nv_bfloat16* w_bf16, int N, int K) {
+Qwen4Nvfp4Weight Qwen4Model::quantize_nvfp4(const __nv_bfloat16* w_bf16, int N, int K, bool force) {
     Qwen4Nvfp4Weight q;
-    if (!fast_fp8 || !w_bf16 || (K % 16) != 0) return q;
+    if ((!fast_fp8 && !force) || !w_bf16 || (K % 16) != 0) return q;
     q.N = N;
     q.K = K;
     q.fp4 = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)N * (K / 2)));
@@ -232,12 +232,12 @@ void Qwen4Model::linear_proj(int M, int N, int K, const __nv_bfloat16* A, const 
     }
     if (fast_fp8 && has_blackwell_tc && B_mxfp8 && B_mxfp8->fp8 && B_mxfp8->N == B_mxfp8->N_pad && M >= 33) {
         gemm_mxfp8(M, *B_mxfp8, A, C, reuse_quant_x);
-    } else if (fast_fp8 && has_blackwell_tc && B_fp4.fp4 && M >= 32 && M <= 192 && (K % 128) == 0) {
+    } else if (B_fp4.fp4 && has_blackwell_tc && M >= 32 && M <= 192 && (K % 128) == 0) {
         launch_nvfp4_w4a4_gemm(A, B_fp4.fp4, B_fp4.sc, C, nullptr, M, N, K, stream);
-    } else if (fast_fp8 && has_blackwell_tc && B_fp4.fp4 &&
+    } else if (B_fp4.fp4 && has_blackwell_tc &&
                M >= (num_sms >= 128 ? 8 : 9) && M <= 31 && (K % 128) == 0 && (N % 32) == 0 && K <= 8192) {
         launch_qwen4_nvfp4_w4a4_small_gemm(A, B_fp4.fp4, B_fp4.sc, C, M, N, K, stream);
-    } else if (fast_fp8 && B_fp4.fp4 && (M <= 32 || (M <= 64 && (K % 32) == 0))) {
+    } else if (B_fp4.fp4 && (M <= 32 || (M <= 64 && (K % 32) == 0))) {
         launch_nvfp4_w4a16_gemm(A, B_fp4.fp4, B_fp4.sc, C, nullptr, M, N, K, stream);
     } else {
         gemm_bf16(M, N, K, A, B_bf16, C);
@@ -248,7 +248,7 @@ void Qwen4Model::linear_proj_on_stream(int M, int N, int K, const __nv_bfloat16*
                                        const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C, cudaStream_t s) {
     if (B_fp4.fp4 && (B_bf16 == nullptr || B_fp4.global_scale != 1.0f)) {
         launch_qwen4_nvfp4_w4a16_scaled(A, B_fp4.fp4, B_fp4.sc, B_fp4.global_scale, C, M, N, K, s);
-    } else if (fast_fp8 && B_fp4.fp4) {
+    } else if (B_fp4.fp4) {
         launch_nvfp4_w4a16_gemm(A, B_fp4.fp4, B_fp4.sc, C, nullptr, M, N, K, s);
     } else if (M == 1) {
         launch_qwen4_bf16_gemv(A, B_bf16, C, N, K, s);
@@ -735,44 +735,55 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     vocab_count_loc = (tp_size == 1) ? cfg.vocab_size
                                      : ((tp_rank == 0) ? (cfg.vocab_size / 2) : (cfg.vocab_size - cfg.vocab_size / 2));
     if (tp_rank == 0) {
-        if ((head_nvfp4 || fast_fp8) && !cfg.tie_word_embeddings && tp_size == 1 && (cfg.hidden_size % 16) == 0) {
-            // Opt-in (--head-nvfp4 / --fast-fp8): chunk-quantize lm_head.weight directly from host into NVFP4
-            const std::string hname = "lm_head.weight";
-            if (is_prequant_nvfp4(hname)) {
-                lm_head_fp4 = load_prequant_nvfp4(hname, cfg.vocab_size, cfg.hidden_size);
-            } else {
-                const int N = cfg.vocab_size;
-                const int K = cfg.hidden_size;
-                lm_head_fp4.N = N;
-                lm_head_fp4.K = K;
-                lm_head_fp4.global_scale = 1.0f;
-                lm_head_fp4.fp4 = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)N * (K / 2)));
-                lm_head_fp4.sc  = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)N * (K / 16)));
-                const int chunk_rows = 8192;
-                const size_t row_bytes = (size_t)K * sizeof(__nv_bfloat16);
-                std::vector<uint8_t> h_chunk((size_t)chunk_rows * row_bytes);
-                for (int r0 = 0; r0 < N; r0 += chunk_rows) {
-                    int nr = std::min(chunk_rows, N - r0);
-                    st.pread_slice(hname, (size_t)r0 * row_bytes, h_chunk.data(), (size_t)nr * row_bytes);
-                    Q4_CUDA_CHECK(cudaMemcpyAsync(d_nvfp4_dequant_scratch, h_chunk.data(), (size_t)nr * row_bytes,
-                                                  cudaMemcpyHostToDevice, stream));
-                    launch_quantize_bf16_to_nvfp4(
-                        d_nvfp4_dequant_scratch,
-                        lm_head_fp4.fp4 + (size_t)r0 * (K / 2),
-                        lm_head_fp4.sc  + (size_t)r0 * (K / 16),
-                        nr, K, stream);
-                    Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
-                }
+        const std::string hname = "lm_head.weight";
+        const bool lm_head_prequant = !cfg.tie_word_embeddings && is_prequant_nvfp4(hname);
+        if (lm_head_prequant) {
+            if (tp_size > 1) {
+                throw std::runtime_error("Qwen4Model CUDA: pre-quantized NVFP4 lm_head.weight requires --tp-size 1");
+            }
+            lm_head_fp4 = load_prequant_nvfp4(hname, cfg.vocab_size, cfg.hidden_size);
+            lm_head_w = nullptr;
+            lm_head_w_loc = nullptr;
+            lm_head_fp4_loc = lm_head_fp4;
+            lm_head_fp4_loc.N = vocab_count_loc;
+            fprintf(stderr, "[warpgrid-qwen4] lm_head loaded as pre-quantized NVFP4 in VRAM (%.0f MiB)\n",
+                    ((double)cfg.vocab_size * ((double)cfg.hidden_size * 0.5625)) / (1024.0 * 1024.0));
+        } else if (low_mem && (head_nvfp4 || fast_fp8) && dflash2_dir.empty() &&
+                   !cfg.tie_word_embeddings && tp_size == 1 && (cfg.hidden_size % 16) == 0) {
+            // Opt-in (--head-nvfp4 / --fast-fp8) under --low-mem without DFlash2:
+            // chunk-quantize BF16 lm_head directly from host into NVFP4 without holding a BF16 copy in VRAM.
+            const int N = cfg.vocab_size;
+            const int K = cfg.hidden_size;
+            lm_head_fp4.N = N;
+            lm_head_fp4.K = K;
+            lm_head_fp4.global_scale = 1.0f;
+            lm_head_fp4.fp4 = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)N * (K / 2)));
+            lm_head_fp4.sc  = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)N * (K / 16)));
+            const int chunk_rows = 8192;
+            const size_t row_bytes = (size_t)K * sizeof(__nv_bfloat16);
+            std::vector<uint8_t> h_chunk((size_t)chunk_rows * row_bytes);
+            for (int r0 = 0; r0 < N; r0 += chunk_rows) {
+                int nr = std::min(chunk_rows, N - r0);
+                st.pread_slice(hname, (size_t)r0 * row_bytes, h_chunk.data(), (size_t)nr * row_bytes);
+                Q4_CUDA_CHECK(cudaMemcpyAsync(d_nvfp4_dequant_scratch, h_chunk.data(), (size_t)nr * row_bytes,
+                                              cudaMemcpyHostToDevice, stream));
+                launch_quantize_bf16_to_nvfp4(
+                    d_nvfp4_dequant_scratch,
+                    lm_head_fp4.fp4 + (size_t)r0 * (K / 2),
+                    lm_head_fp4.sc  + (size_t)r0 * (K / 16),
+                    nr, K, stream);
+                Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
             }
             lm_head_w = nullptr;
             lm_head_w_loc = nullptr;
             lm_head_fp4_loc = lm_head_fp4;
             lm_head_fp4_loc.N = vocab_count_loc;
-            fprintf(stderr, "[warpgrid-qwen4] lm_head quantized to NVFP4 in VRAM (%.0f MiB, saved 970 MiB BF16)\n",
-                    ((double)cfg.vocab_size * ((double)cfg.hidden_size * 0.5625)) / (1024.0 * 1024.0));
+            const double bf16_mib = ((double)cfg.vocab_size * (double)cfg.hidden_size * 2.0) / (1024.0 * 1024.0);
+            fprintf(stderr, "[warpgrid-qwen4] lm_head quantized to NVFP4 in VRAM (%.0f MiB, saved %.0f MiB BF16)\n",
+                    ((double)cfg.vocab_size * ((double)cfg.hidden_size * 0.5625)) / (1024.0 * 1024.0), bf16_mib);
         } else {
-            lm_head_w = cfg.tie_word_embeddings ? embed_w : load_bf16("lm_head.weight");
-            lm_head_fp4 = quantize_nvfp4(lm_head_w, cfg.vocab_size, cfg.hidden_size);
+            lm_head_w = cfg.tie_word_embeddings ? embed_w : load_bf16(hname);
+            lm_head_fp4 = quantize_nvfp4(lm_head_w, cfg.vocab_size, cfg.hidden_size, head_nvfp4);
             lm_head_w_loc = lm_head_w;
             lm_head_fp4_loc = lm_head_fp4;
             lm_head_fp4_loc.N = vocab_count_loc;
@@ -781,7 +792,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         lm_head_w_loc = cfg.tie_word_embeddings
             ? (embed_w + (size_t)vocab_start_loc * cfg.hidden_size)
             : load_bf16_rows("lm_head.weight", vocab_start_loc, vocab_count_loc, cfg.hidden_size);
-        lm_head_fp4_loc = quantize_nvfp4(lm_head_w_loc, vocab_count_loc, cfg.hidden_size);
+        lm_head_fp4_loc = quantize_nvfp4(lm_head_w_loc, vocab_count_loc, cfg.hidden_size, head_nvfp4);
     }
 
     auto load_hc = [&](const std::string& prefix, bool with_inject) -> Qwen4HCWeights {
@@ -1285,6 +1296,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
     if (!dflash2_dir.empty()) {
         if (tp_rank == 0) {
+            if (!embed_w || !lm_head_w) {
+                throw std::runtime_error(
+                    "Qwen4Model CUDA: --dflash2 requires resident BF16 embed_tokens and lm_head weights in VRAM");
+            }
             std::string tok_path = model_dir + "/tokenizer-compat/tokenizer.json";
             if (!std::filesystem::exists(tok_path)) tok_path = model_dir + "/tokenizer.json";
             df2.load(dflash2_dir, embed_w, lm_head_w, cfg.vocab_size, cublas, stream,
