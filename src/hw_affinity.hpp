@@ -53,6 +53,9 @@
 #elif defined(_MSC_VER) && defined(_M_ARM64)
 #include <intrin.h>
 #endif
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 
 namespace ink::hw {
 
@@ -104,6 +107,11 @@ struct CpuTopology {
     bool is_hybrid = false;
     int physical_p_cores = 0;
     int physical_e_cores = 0;
+
+    int physical_cores() const {
+        const int pc = physical_p_cores + physical_e_cores;
+        return pc > 0 ? pc : static_cast<int>(cores.size());
+    }
 
     int recommended_compute_threads() const {
         if (!p_primary_cpus.empty() || !p_smt_cpus.empty()) {
@@ -711,6 +719,17 @@ public:
         (void)madvise(ptr_, alloc_bytes_, MADV_NOHUGEPAGE);
 #endif
         if (numa_node >= 0) numa_bound_ = bind_memory_numa_node(ptr_, alloc_bytes_, numa_node, /*preferred=*/false);
+#elif defined(_WIN32)
+        (void)prefer_hugepages;
+        void* p = _aligned_malloc(rounded, kHugePage2M);
+        if (!p) throw std::bad_alloc();
+        raw_ = p;
+        raw_bytes_ = rounded;
+        ptr_ = p;
+        size_ = bytes;
+        alloc_bytes_ = rounded;
+        kind_ = AllocKind::Aligned2MNoThp;
+        numa_node_ = numa_node;
 #else
         (void)prefer_hugepages;
         void* p = std::aligned_alloc(kHugePage2M, rounded);
@@ -729,6 +748,8 @@ public:
         if (raw_) {
 #if defined(__linux__)
             munmap(raw_, raw_bytes_);
+#elif defined(_WIN32)
+            _aligned_free(raw_);
 #else
             std::free(raw_);
 #endif

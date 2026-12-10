@@ -430,6 +430,7 @@ struct MobileEngine {
     std::mutex err_mu;
     std::atomic<bool> initialized{false};
     std::atomic<bool> loaded{false};
+    std::atomic<bool> loading{false};
     std::atomic<bool> generating{false};
     std::atomic<bool> unload_pending{false};
     std::atomic<bool> cancel_flag{false};
@@ -607,20 +608,25 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
         if (init_rc != WG_MOBILE_OK) return init_rc;
     }
 
-    // Refuse concurrent load while a generation is actively running; release previous model
+    // Refuse concurrent load while a generation or another load is actively running; release previous model
     // before mapping the new GGUF so peak RAM never doubles on 4 GB Android devices.
     std::shared_ptr<LoadedModel> prev_model;
     {
         std::lock_guard<std::mutex> lk(eng.mu);
-        if (eng.generating.load(std::memory_order_acquire)) {
-            eng.set_error("cannot load model while generation is in progress");
+        if (eng.generating.load(std::memory_order_acquire) || eng.loading.load(std::memory_order_acquire)) {
+            eng.set_error("cannot load model while generation or another load is in progress");
             return WG_MOBILE_ERR_BUSY;
         }
+        eng.loading.store(true, std::memory_order_release);
         eng.cancel_flag.store(false, std::memory_order_relaxed);
         eng.unload_pending.store(false, std::memory_order_relaxed);
         prev_model = std::move(eng.active_model);
         eng.loaded.store(false, std::memory_order_release);
     }
+    struct LoadGuard {
+        MobileEngine& e;
+        ~LoadGuard() { e.loading.store(false, std::memory_order_release); }
+    } load_guard{eng};
     prev_model.reset();  // free old mmap & KV outside engine mutex
 
     const int eff_seq = (max_seq > 0) ? max_seq : 2048;
@@ -686,8 +692,15 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
         lm->tok = std::move(tk);
 
         const double load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const std::shared_ptr<LoadedModel> installed = lm;
         {
             std::lock_guard<std::mutex> lk(eng.mu);
+            if (eng.unload_pending.load(std::memory_order_acquire)) {
+                eng.unload_pending.store(false, std::memory_order_relaxed);
+                eng.loaded.store(false, std::memory_order_release);
+                eng.set_error("model load cancelled by unload");
+                return WG_MOBILE_ERR_LOAD;
+            }
             if (eng.generating.load(std::memory_order_acquire)) {
                 eng.set_error("cannot install model while generation is in progress");
                 return WG_MOBILE_ERR_BUSY;
@@ -703,9 +716,9 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
         }
         eng.set_error("");
         WG_MOBILE_LOGI("Loaded model '%s' (%s, backend=%s, seq=%d, kv=%s) in %.1f ms",
-                       eng.active_model->model_name.c_str(), eng.active_model->model_arch.c_str(),
-                       eng.active_model->backend.c_str(), eng.active_model->max_seq_len,
-                       eng.active_model->kv_format.c_str(), load_ms);
+                       installed->model_name.c_str(), installed->model_arch.c_str(),
+                       installed->backend.c_str(), installed->max_seq_len,
+                       installed->kv_format.c_str(), load_ms);
         return WG_MOBILE_OK;
     } catch (const std::exception& e) {
         eng.loaded.store(false, std::memory_order_release);
@@ -934,8 +947,8 @@ WG_MOBILE_API void wg_mobile_unload(void) {
     std::shared_ptr<warpgrid::mobile::detail::LoadedModel> doomed;
     {
         std::lock_guard<std::mutex> lk(eng.mu);
-        if (eng.generating.load(std::memory_order_acquire)) {
-            // Non-blocking: defer actual model destruction to wg_mobile_generate()'s RAII guard.
+        if (eng.generating.load(std::memory_order_acquire) || eng.loading.load(std::memory_order_acquire)) {
+            // Non-blocking: defer actual model destruction to wg_mobile_generate()/wg_mobile_load_model().
             eng.unload_pending.store(true, std::memory_order_release);
             eng.loaded.store(false, std::memory_order_release);
             return;

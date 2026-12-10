@@ -409,14 +409,23 @@ public:
         b.dispatch(pipeline(Kernel::rope_f32), {x, rope_freqs(head_dim, theta)}, &pc, g.first, g.second);
     }
     // y[t, M] (+)= W[M, K] x[t, K] for t < T   (K % 4 == 0; T = 1 is the single-token GEMV;
-    // T >= kPrefillMinT with K % 16 == 0 dispatches the 2D 64x64x16 shared-memory tiled prefill GEMM).
+    // T >= prefill_min_t() with K % 16 == 0 dispatches the 2D 64x64x16 shared-memory tiled prefill GEMM).
+    uint32_t effective_prefill_min_t() const {
+        if (prefill_min_t > 0) return prefill_min_t;
+        if (ctx_ && (ctx_->info().type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || ctx_->info().unified_memory))
+            return 64u;
+        return 16u;
+    }
+
+    mutable uint32_t prefill_min_t = 0;
+
     void gemv_f32(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool accumulate = false,
                   uint32_t T = 1) const {
         if (K % 4) throw std::invalid_argument("gemv_f32: K must be a multiple of 4");
         check_tokens("gemv_f32", x, y, M, K, T);
         if (bound_bytes(W) < uint64_t(M) * K * 4) throw std::invalid_argument("gemv_f32: weight binding smaller than M*K floats");
         if (M == 0) return;
-        if (T >= spirv::kPrefillMinT && (K % spirv::kPrefillTileK) == 0) {
+        if (T >= effective_prefill_min_t() && (K % spirv::kPrefillTileK) == 0) {
             PcGemm pc{M, K, T, accumulate ? 1u : 0u};
             const uint32_t RM = spirv::kPrefillRowsPerGroup;
             const uint32_t TN = spirv::kPrefillTileT;
@@ -457,7 +466,7 @@ public:
             throw std::invalid_argument(nm + ": weight binding smaller than the padded GGUF tensor");
         check_tokens(nm.c_str(), x, y, M, K, T);
         if (M == 0) return;
-        if (T >= spirv::kPrefillMinT) {
+        if (T >= effective_prefill_min_t()) {
             PcGemm pc{M, K, T, accumulate ? 1u : 0u};
             const uint32_t RM = spirv::kPrefillRowsPerGroup;
             const uint32_t TN = spirv::kPrefillTileT;
