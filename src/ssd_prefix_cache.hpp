@@ -1135,7 +1135,11 @@ private:
         for (uint64_t i = 0; i < k; ++i) {
             count_io(false, stripe_dir_index(h, i), sizeof(SsdStripeHeader) + hdrs[i].stripe_bytes);
         }
+#ifdef _WIN32
+        touch_path(stripe_path(h, 0).string()); // LRU touch (best effort): SetFileTime needs FILE_WRITE_ATTRIBUTES
+#else
         touch_fd(fds[0]); // LRU touch (best effort): eviction ranks a group by its newest mtime
+#endif
         out = std::move(tmp);
         return true;
     }

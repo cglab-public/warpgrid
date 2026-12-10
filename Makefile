@@ -73,12 +73,15 @@ USE_ROCM := $(if $(filter 1,$(ROCM)),1,$(if $(and $(filter 0,$(HAS_NVCC)),$(filt
 
 ifeq ($(USE_ROCM),1)
 HIPCC ?= hipcc
+comma := ,
 ROCM_ARCH ?= $(shell rocminfo 2>/dev/null | awk '/Name:[[:space:]]+gfx/{print $$2; exit}')
-ifeq ($(ROCM_ARCH),)
-ROCM_ARCH := gfx950
+ROCM_ARCHS := $(strip $(subst ;, ,$(subst $(comma), ,$(ROCM_ARCH))))
+ifeq ($(ROCM_ARCHS),)
+ROCM_ARCHS := gfx950
 endif
+ROCM_OFFLOAD_FLAGS := $(foreach arch,$(ROCM_ARCHS),--offload-arch=$(arch))
 CXXFLAGS := -O3 -std=c++20 -Isrc -DWARPGRID_ROCM -DHIPBLAS_V2 -Wall -Wno-unused-function -pthread
-HIPFLAGS := $(CXXFLAGS) --offload-arch=$(ROCM_ARCH)
+HIPFLAGS := $(CXXFLAGS) $(ROCM_OFFLOAD_FLAGS)
 LDFLAGS := -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl
 
 ROCM_HDRS := src/models/inkling/rocm/model.hpp src/models/inkling/rocm/kernels.hpp src/models/inkling/rocm/dspark.hpp src/models/qwen4/rocm/model.hpp src/models/qwen4/rocm/kernels.hpp
