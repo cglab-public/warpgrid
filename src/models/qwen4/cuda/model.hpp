@@ -251,6 +251,7 @@ public:
     bool profile_stages = false;
     double load_time_s = 0.0; // recorded once by load() for the dashboard runtime profile
     bool fast_fp8 = false;
+    bool head_nvfp4 = false;
     bool draft_nvfp4 = false;
     bool batch_spec_enabled = true;
     bool low_mem = false;

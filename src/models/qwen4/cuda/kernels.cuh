@@ -589,12 +589,18 @@ void launch_qwen4_moe_tiered(
     const float* d_job_weights,
     const int32_t* d_tok_offsets,
     int num_jobs, int T, int D, int inter,
-    __nv_bfloat16* act_buf,
-    __nv_bfloat16* out,
+    float* act_buf_f32,
+    float* out_f32,
     bool add_to_out,
     cudaStream_t stream);
 
 void launch_qwen4_bf16_add_inplace_ext(
     __nv_bfloat16* dst, const __nv_bfloat16* src, int n, cudaStream_t stream);
+
+void launch_qwen4_f32_add_inplace_ext(
+    float* dst, const float* src, int n, cudaStream_t stream);
+
+void launch_qwen4_f32_to_bf16_ext(
+    const float* src, __nv_bfloat16* dst, int n, cudaStream_t stream);
 
 } // namespace ink

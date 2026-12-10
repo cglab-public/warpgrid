@@ -351,11 +351,15 @@ public:
         if (d_job_weights_) { cudaFree(d_job_weights_); d_job_weights_ = nullptr; }
         if (d_tok_offsets_) { cudaFree(d_tok_offsets_); d_tok_offsets_ = nullptr; }
         if (d_cpu_out_) { cudaFree(d_cpu_out_); d_cpu_out_ = nullptr; }
+        if (d_out_f32_) { cudaFree(d_out_f32_); d_out_f32_ = nullptr; }
+        if (d_cpu_out_f32_) { cudaFree(d_cpu_out_f32_); d_cpu_out_f32_ = nullptr; }
+        if (d_act_f32_) { cudaFree(d_act_f32_); d_act_f32_ = nullptr; }
         if (h_stage_pinned_) { cudaFreeHost(h_stage_pinned_); h_stage_pinned_ = nullptr; }
         if (h_topk_ids_) { cudaFreeHost(h_topk_ids_); h_topk_ids_ = nullptr; }
         if (h_topk_weights_) { cudaFreeHost(h_topk_weights_); h_topk_weights_ = nullptr; }
         if (h_x_bf16_) { cudaFreeHost(h_x_bf16_); h_x_bf16_ = nullptr; }
         if (h_cpu_out_bf16_) { cudaFreeHost(h_cpu_out_bf16_); h_cpu_out_bf16_ = nullptr; }
+        if (h_cpu_out_f32_pinned_) { cudaFreeHost(h_cpu_out_f32_pinned_); h_cpu_out_f32_pinned_ = nullptr; }
         active_ = false;
     }
 
@@ -414,9 +418,13 @@ public:
             }
         }
 
-        // Size Tier 1 VRAM Hot Pool (+ reserve kStageSlots PCIe staging slots in VRAM)
+        // Size Tier 1 VRAM Hot Pool (+ reserve kStageSlots PCIe staging slots in VRAM + ~16 MiB for FP32 accumulators)
+        const size_t fp32_aux_bytes =
+            sizeof(float) * (size_t)max_T_ * D_ * 2u +
+            sizeof(float) * (size_t)max_T_ * K_ * inter_ + (4ULL << 20);
+        const size_t pool_budget = (vram_budget_bytes > fp32_aux_bytes) ? (vram_budget_bytes - fp32_aux_bytes) : 0;
         const int min_slots = kStageSlots + std::max(K_ * 2, 16);
-        int total_pool_slots = (int)(vram_budget_bytes / layout_.off.slot_stride);
+        int total_pool_slots = (int)(pool_budget / layout_.off.slot_stride);
         if (total_pool_slots < min_slots) {
             total_pool_slots = min_slots;
         }
@@ -441,12 +449,16 @@ public:
         check_cuda(cudaMalloc(&d_job_weights_, sizeof(float)   * max_jobs_));
         check_cuda(cudaMalloc(&d_tok_offsets_, sizeof(int32_t) * (max_T_ + 1)));
         check_cuda(cudaMalloc(&d_cpu_out_,     sizeof(__nv_bfloat16) * (size_t)max_T_ * D_));
+        check_cuda(cudaMalloc(&d_out_f32_,     sizeof(float) * (size_t)max_T_ * D_));
+        check_cuda(cudaMalloc(&d_cpu_out_f32_, sizeof(float) * (size_t)max_T_ * D_));
+        check_cuda(cudaMalloc(&d_act_f32_,     sizeof(float) * (size_t)max_jobs_ * inter_));
 
         check_cuda(cudaMallocHost(&h_stage_pinned_, (size_t)(kStageSlots + 1) * layout_.off.slot_stride));
         check_cuda(cudaMallocHost(&h_topk_ids_,     sizeof(int32_t) * max_jobs_));
         check_cuda(cudaMallocHost(&h_topk_weights_, sizeof(float)   * max_jobs_));
         check_cuda(cudaMallocHost(&h_x_bf16_,       sizeof(uint16_t) * (size_t)max_T_ * D_));
         check_cuda(cudaMallocHost(&h_cpu_out_bf16_, sizeof(uint16_t) * (size_t)max_T_ * D_));
+        check_cuda(cudaMallocHost(&h_cpu_out_f32_pinned_, sizeof(float) * (size_t)max_T_ * D_));
 
         // Tier 2 / Tier 3 bounded RAM LRU if --ram-budget is specified OR mmap unavailable
         if (ram_budget_gb > 0.0 || any_mmap_missing) {
@@ -597,7 +609,7 @@ public:
             launch_qwen4_moe_tiered(
                 layout_.is_q3, d_x, d_vram_pool_, layout_.off,
                 d_job_tokens_, d_job_slots_, d_job_weights_, d_tok_offsets_,
-                nj, T, D_, inter_, d_act_buf, d_out, false, stream);
+                nj, T, D_, inter_, d_act_f32_, d_out_f32_, false, stream);
             out_initialized = true;
         }
 
@@ -686,16 +698,14 @@ public:
             } else {
                 run_cpu_subset(cpu_jobs, nullptr);
             }
-            for (int i = 0; i < T * D_; ++i) {
-                h_cpu_out_bf16_[i] = q4_cpu::f32_to_bf16_u16(h_cpu_out_f32_[i]);
-            }
+            std::memcpy(h_cpu_out_f32_pinned_, h_cpu_out_f32_.data(), sizeof(float) * (size_t)T * D_);
 
             if (!out_initialized) {
-                check_cuda(cudaMemcpyAsync(d_out, h_cpu_out_bf16_, sizeof(uint16_t) * (size_t)T * D_, cudaMemcpyHostToDevice, stream));
+                check_cuda(cudaMemcpyAsync(d_out_f32_, h_cpu_out_f32_pinned_, sizeof(float) * (size_t)T * D_, cudaMemcpyHostToDevice, stream));
                 out_initialized = true;
             } else {
-                check_cuda(cudaMemcpyAsync(d_cpu_out_, h_cpu_out_bf16_, sizeof(uint16_t) * (size_t)T * D_, cudaMemcpyHostToDevice, stream));
-                launch_qwen4_bf16_add_inplace_ext(d_out, d_cpu_out_, T * D_, stream);
+                check_cuda(cudaMemcpyAsync(d_cpu_out_f32_, h_cpu_out_f32_pinned_, sizeof(float) * (size_t)T * D_, cudaMemcpyHostToDevice, stream));
+                launch_qwen4_f32_add_inplace_ext(d_out_f32_, d_cpu_out_f32_, T * D_, stream);
             }
 
             // Promote up to 1 hot CPU-executed expert per layer into Tier 1 VRAM using dedicated pinned slot kStageSlots
@@ -715,11 +725,12 @@ public:
             }
         }
 
-        // 3. Stream PCIe DMA misses -> VRAM (promoting directly into Tier 1 LFU slots when safe, zero double-copy!)
+        // 3. Stream PCIe DMA misses -> VRAM (deterministic sorted gid order + FP32 accumulation)
         if (!pcie_groups.empty()) {
             std::vector<int> gids;
             gids.reserve(pcie_groups.size());
             for (const auto& kv : pcie_groups) gids.push_back(kv.first);
+            std::sort(gids.begin(), gids.end());
 
             for (size_t base = 0; base < gids.size(); base += kStageSlots) {
                 size_t cnt = std::min<size_t>(kStageSlots, gids.size() - base);
@@ -768,7 +779,7 @@ public:
                     launch_qwen4_moe_tiered(
                         layout_.is_q3, d_x, d_vram_pool_, layout_.off,
                         d_job_tokens_, d_job_slots_, d_job_weights_, d_tok_offsets_,
-                        nj, T, D_, inter_, d_act_buf, d_out, out_initialized, stream);
+                        nj, T, D_, inter_, d_act_f32_, d_out_f32_, out_initialized, stream);
                     out_initialized = true;
                 }
                 // Sync before reusing pinned staging slots for next batch
@@ -780,7 +791,10 @@ public:
 
         if (!out_initialized) {
             check_cuda(cudaMemsetAsync(d_out, 0, sizeof(__nv_bfloat16) * (size_t)T * D_, stream));
+        } else {
+            launch_qwen4_f32_to_bf16_ext(d_out_f32_, d_out, T * D_, stream);
         }
+        (void)d_act_buf;
     }
 
 private:
@@ -1022,12 +1036,16 @@ private:
     float*   d_job_weights_ = nullptr;
     int32_t* d_tok_offsets_ = nullptr;
     __nv_bfloat16* d_cpu_out_ = nullptr;
+    float*   d_out_f32_ = nullptr;
+    float*   d_cpu_out_f32_ = nullptr;
+    float*   d_act_f32_ = nullptr;
 
     uint8_t*  h_stage_pinned_ = nullptr;
     int32_t*  h_topk_ids_ = nullptr;
     float*    h_topk_weights_ = nullptr;
     uint16_t* h_x_bf16_ = nullptr;
     uint16_t* h_cpu_out_bf16_ = nullptr;
+    float*    h_cpu_out_f32_pinned_ = nullptr;
 
     std::vector<int32_t> h_gpu_toks_, h_gpu_slots_, h_tok_offsets_;
     std::vector<float>   h_gpu_weights_, h_x_f32_, h_cpu_out_f32_;

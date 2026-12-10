@@ -630,7 +630,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         }
     }
 
-    if (dense_nvfp4_prequant || low_mem) {
+    if (dense_nvfp4_prequant || low_mem || head_nvfp4 || fast_fp8) {
         d_nvfp4_dequant_scratch = reinterpret_cast<__nv_bfloat16*>(
             gpu_alloc(sizeof(__nv_bfloat16) * kNvfp4DeqScratchElems));
     }
@@ -735,8 +735,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     vocab_count_loc = (tp_size == 1) ? cfg.vocab_size
                                      : ((tp_rank == 0) ? (cfg.vocab_size / 2) : (cfg.vocab_size - cfg.vocab_size / 2));
     if (tp_rank == 0) {
-        if (low_mem && !cfg.tie_word_embeddings && tp_size == 1 && (cfg.hidden_size % 16) == 0) {
-            // Chunk-quantize lm_head.weight directly from host into NVFP4 (515 MiB VRAM instead of 970+515 MiB)
+        if ((head_nvfp4 || fast_fp8) && !cfg.tie_word_embeddings && tp_size == 1 && (cfg.hidden_size % 16) == 0) {
+            // Opt-in (--head-nvfp4 / --fast-fp8): chunk-quantize lm_head.weight directly from host into NVFP4
             const std::string hname = "lm_head.weight";
             if (is_prequant_nvfp4(hname)) {
                 lm_head_fp4 = load_prequant_nvfp4(hname, cfg.vocab_size, cfg.hidden_size);

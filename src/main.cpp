@@ -923,8 +923,9 @@ int main(int argc, char** argv) {
 
             ink::Qwen4Model qmodel;
             qmodel.use_cuda_graph = !no_graph;
-            qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+            qmodel.fast_fp8 = dense_nvfp4;
+            qmodel.head_nvfp4 = head_nvfp4;
             qmodel.draft_nvfp4 = draft_nvfp4;
             qmodel.low_mem = low_mem;
             qmodel.hybrid_moe = hybrid_moe;
@@ -936,6 +937,7 @@ int main(int argc, char** argv) {
             qmodel.cpu_threads = cpu_threads;
             int q4_chunk = max_chunk_explicit ? max_chunk : 4096;
 #elif defined(WARPGRID_METAL)
+            qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
             qmodel.prefill_topk = std::max(0, prefill_topk);
             qmodel.prefill_exact_tail = std::max(0, prefill_exact_tail);
@@ -946,6 +948,7 @@ int main(int argc, char** argv) {
             qmodel.ssd_cache_dir = ssd_cache_dir;
             qmodel.ssd_cache_gb = ssd_cache_gb;
 #else
+            qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             int q4_chunk = max_chunk;
 #endif
             qmodel.dflash2_dir = dflash2_dir;

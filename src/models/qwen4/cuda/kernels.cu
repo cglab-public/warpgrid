@@ -10046,6 +10046,50 @@ __device__ __forceinline__ float q4_nvfp4_dot16_dev(
     return acc;
 }
 
+__device__ __forceinline__ float q4_q3_dot16_f32_dev(
+    uint32_t lo, uint32_t hi, const float* x) {
+    float acc = 0.0f;
+    uint32_t c10 = ((lo >> 30) & 3u) | ((hi & 1u) << 2);
+    acc = fmaf(kQ4Q3LmLutDev[(lo >>  0) & 7u], x[ 0], acc);
+    acc = fmaf(kQ4Q3LmLutDev[(lo >>  3) & 7u], x[ 1], acc);
+    acc = fmaf(kQ4Q3LmLutDev[(lo >>  6) & 7u], x[ 2], acc);
+    acc = fmaf(kQ4Q3LmLutDev[(lo >>  9) & 7u], x[ 3], acc);
+    acc = fmaf(kQ4Q3LmLutDev[(lo >> 12) & 7u], x[ 4], acc);
+    acc = fmaf(kQ4Q3LmLutDev[(lo >> 15) & 7u], x[ 5], acc);
+    acc = fmaf(kQ4Q3LmLutDev[(lo >> 18) & 7u], x[ 6], acc);
+    acc = fmaf(kQ4Q3LmLutDev[(lo >> 21) & 7u], x[ 7], acc);
+    acc = fmaf(kQ4Q3LmLutDev[(lo >> 24) & 7u], x[ 8], acc);
+    acc = fmaf(kQ4Q3LmLutDev[(lo >> 27) & 7u], x[ 9], acc);
+    acc = fmaf(kQ4Q3LmLutDev[c10],             x[10], acc);
+    acc = fmaf(kQ4Q3LmLutDev[(hi >>  1) & 7u], x[11], acc);
+    acc = fmaf(kQ4Q3LmLutDev[(hi >>  4) & 7u], x[12], acc);
+    acc = fmaf(kQ4Q3LmLutDev[(hi >>  7) & 7u], x[13], acc);
+    acc = fmaf(kQ4Q3LmLutDev[(hi >> 10) & 7u], x[14], acc);
+    acc = fmaf(kQ4Q3LmLutDev[(hi >> 13) & 7u], x[15], acc);
+    return acc;
+}
+
+__device__ __forceinline__ float q4_nvfp4_dot16_f32_dev(
+    const uint8_t* w8, const float* x) {
+    uint2 packed = *reinterpret_cast<const uint2*>(w8);
+    float acc = 0.0f;
+    uint32_t p0 = packed.x;
+    uint32_t p1 = packed.y;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint8_t b = (p0 >> (i * 8)) & 0xFFu;
+        acc = fmaf(q4_e2m1_to_f32(b & 0xFu), x[2 * i + 0], acc);
+        acc = fmaf(q4_e2m1_to_f32(b >> 4),   x[2 * i + 1], acc);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint8_t b = (p1 >> (i * 8)) & 0xFFu;
+        acc = fmaf(q4_e2m1_to_f32(b & 0xFu), x[8 + 2 * i + 0], acc);
+        acc = fmaf(q4_e2m1_to_f32(b >> 4),   x[8 + 2 * i + 1], acc);
+    }
+    return acc;
+}
+
 // Scaled NVFP4 W4A16 GEMM: 4 warps/block, 1 warp per output row n, grid = ((N+3)/4, M)
 __global__ void qwen4_nvfp4_w4a16_scaled_kernel(
     const __nv_bfloat16* __restrict__ X,
@@ -10258,6 +10302,8 @@ void launch_qwen4_moe_q3_resident(
 }
 
 // Tiered 3-Tier Hybrid MoE kernels (slot-indexed contiguous VRAM pool / PCIe staging)
+// Uses FP32 intermediate SwiGLU activations and FP32 accumulation across VRAM/CPU/PCIe waves
+// to eliminate multi-wave BF16 truncation drift and match CPU FP32 precision.
 __global__ void qwen4_moe_tiered_gate_up_kernel(
     bool is_q3,
     const __nv_bfloat16* __restrict__ x,
@@ -10265,7 +10311,7 @@ __global__ void qwen4_moe_tiered_gate_up_kernel(
     Qwen4TieredOffsets off,
     const int32_t* __restrict__ job_tokens,
     const int32_t* __restrict__ job_slots,
-    __nv_bfloat16* __restrict__ act_buf,
+    float* __restrict__ act_buf_f32,
     int num_jobs, int D, int inter) {
     int job = blockIdx.x;
     if (job >= num_jobs) return;
@@ -10322,19 +10368,19 @@ __global__ void qwen4_moe_tiered_gate_up_kernel(
     acc_g = q4_warp_sum(acc_g) * gs[0];
     acc_u = q4_warp_sum(acc_u) * gs[1];
     if (lane == 0) {
-        act_buf[(size_t)job * inter + row] = __float2bfloat16(q4_silu(acc_g) * acc_u);
+        act_buf_f32[(size_t)job * inter + row] = q4_silu(acc_g) * acc_u;
     }
 }
 
 __global__ void qwen4_moe_tiered_down_kernel(
     bool is_q3,
-    const __nv_bfloat16* __restrict__ act_buf,
+    const float* __restrict__ act_buf_f32,
     const uint8_t* __restrict__ pool,
     Qwen4TieredOffsets off,
     const int32_t* __restrict__ job_slots,
     const float* __restrict__ job_weights,
     const int32_t* __restrict__ tok_offsets,
-    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ out_f32,
     bool add_to_out,
     int T, int D, int inter) {
     int t = blockIdx.x;
@@ -10346,7 +10392,7 @@ __global__ void qwen4_moe_tiered_down_kernel(
     int j0 = tok_offsets[t];
     int j1 = tok_offsets[t + 1];
     if (j0 >= j1) {
-        if (!add_to_out && lane == 0) out[(size_t)t * D + d] = __float2bfloat16(0.0f);
+        if (!add_to_out && lane == 0) out_f32[(size_t)t * D + d] = 0.0f;
         return;
     }
 
@@ -10356,7 +10402,7 @@ __global__ void qwen4_moe_tiered_down_kernel(
         float rw = job_weights[job];
         const uint8_t* sb = pool + (size_t)slot * off.slot_stride;
         const float* gs = reinterpret_cast<const float*>(sb + off.off_gs);
-        const __nv_bfloat16* at = act_buf + (size_t)job * inter;
+        const float* at = act_buf_f32 + (size_t)job * inter;
 
         float acc = 0.0f;
         if (is_q3) {
@@ -10369,9 +10415,9 @@ __global__ void qwen4_moe_tiered_down_kernel(
                 float sd = q4_fp8_e4m3_to_f32(wd_sc[g]);
                 int g3 = g * 3;
                 uint32_t dw0 = wd3[g3 + 0], dw1 = wd3[g3 + 1], dw2 = wd3[g3 + 2];
-                const __nv_bfloat16* ag = at + g * 32;
-                float ld = q4_q3_dot16_dev(dw0, dw1 & 0xFFFFu, ag)
-                         + q4_q3_dot16_dev((dw1 >> 16) | (dw2 << 16), dw2 >> 16, ag + 16);
+                const float* ag = at + g * 32;
+                float ld = q4_q3_dot16_f32_dev(dw0, dw1 & 0xFFFFu, ag)
+                         + q4_q3_dot16_f32_dev((dw1 >> 16) | (dw2 << 16), dw2 >> 16, ag + 16);
                 acc = fmaf(ld, sd, acc);
             }
         } else {
@@ -10382,8 +10428,8 @@ __global__ void qwen4_moe_tiered_down_kernel(
             int num_groups = inter >> 4;
             for (int g = lane; g < num_groups; g += 32) {
                 float sd = q4_fp8_e4m3_to_f32(wd_sc[g]);
-                const __nv_bfloat16* ag = at + g * 16;
-                acc = fmaf(q4_nvfp4_dot16_dev(wd + (size_t)g * 8, ag), sd, acc);
+                const float* ag = at + g * 16;
+                acc = fmaf(q4_nvfp4_dot16_f32_dev(wd + (size_t)g * 8, ag), sd, acc);
             }
         }
         acc = q4_warp_sum(acc) * gs[2];
@@ -10392,9 +10438,9 @@ __global__ void qwen4_moe_tiered_down_kernel(
     if (lane == 0) {
         size_t oidx = (size_t)t * D + d;
         if (add_to_out) {
-            total += __bfloat162float(out[oidx]);
+            total += out_f32[oidx];
         }
-        out[oidx] = __float2bfloat16(total);
+        out_f32[oidx] = total;
     }
 }
 
@@ -10408,19 +10454,19 @@ void launch_qwen4_moe_tiered(
     const float* d_job_weights,
     const int32_t* d_tok_offsets,
     int num_jobs, int T, int D, int inter,
-    __nv_bfloat16* act_buf,
-    __nv_bfloat16* out,
+    float* act_buf_f32,
+    float* out_f32,
     bool add_to_out,
     cudaStream_t stream) {
     if (num_jobs > 0) {
         dim3 g1(num_jobs, (inter + 3) / 4);
         qwen4_moe_tiered_gate_up_kernel<<<g1, 128, 0, stream>>>(
-            is_q3, x, d_pool_base, off, d_job_tokens, d_job_slots, act_buf, num_jobs, D, inter);
+            is_q3, x, d_pool_base, off, d_job_tokens, d_job_slots, act_buf_f32, num_jobs, D, inter);
     }
     dim3 g2(T, (D + 3) / 4);
     qwen4_moe_tiered_down_kernel<<<g2, 128, 0, stream>>>(
-        is_q3, act_buf, d_pool_base, off, d_job_slots, d_job_weights, d_tok_offsets,
-        out, add_to_out, T, D, inter);
+        is_q3, act_buf_f32, d_pool_base, off, d_job_slots, d_job_weights, d_tok_offsets,
+        out_f32, add_to_out, T, D, inter);
 }
 
 __global__ void qwen4_bf16_add_inplace_ext_kernel(
@@ -10435,6 +10481,34 @@ void launch_qwen4_bf16_add_inplace_ext(
     __nv_bfloat16* dst, const __nv_bfloat16* src, int n, cudaStream_t stream) {
     if (n <= 0) return;
     qwen4_bf16_add_inplace_ext_kernel<<<(n + 255) / 256, 256, 0, stream>>>(dst, src, n);
+}
+
+__global__ void qwen4_f32_add_inplace_ext_kernel(
+    float* __restrict__ dst, const float* __restrict__ src, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] += src[i];
+    }
+}
+
+void launch_qwen4_f32_add_inplace_ext(
+    float* dst, const float* src, int n, cudaStream_t stream) {
+    if (n <= 0) return;
+    qwen4_f32_add_inplace_ext_kernel<<<(n + 255) / 256, 256, 0, stream>>>(dst, src, n);
+}
+
+__global__ void qwen4_f32_to_bf16_ext_kernel(
+    const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = __float2bfloat16(src[i]);
+    }
+}
+
+void launch_qwen4_f32_to_bf16_ext(
+    const float* src, __nv_bfloat16* dst, int n, cudaStream_t stream) {
+    if (n <= 0) return;
+    qwen4_f32_to_bf16_ext_kernel<<<(n + 255) / 256, 256, 0, stream>>>(src, dst, n);
 }
 
 } // namespace ink
