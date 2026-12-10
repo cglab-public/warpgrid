@@ -21,7 +21,11 @@
 //   VkBatch           - recorded command buffer of dispatches, submit/wait, wall + GPU timing
 #pragma once
 
+#if defined(_WIN32) && defined(WARPGRID_WIN32_DLOPEN_VULKAN)
+#include "vulkan_win32_loader.hpp"
+#else
 #include <vulkan/vulkan.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -139,6 +143,13 @@ struct DeviceInfo {
     float timestamp_period_ns = 0.0f;
     uint32_t compute_queue_family = UINT32_MAX;
     uint32_t timestamp_valid_bits = 0;
+    bool has_cooperative_matrix = false;
+    bool coopmat_fp16 = false;
+    bool coopmat_bf16 = false;
+    bool coopmat_fp8 = false;
+    bool has_subgroup_size_control = false;
+    bool has_external_memory_host = false;
+    bool has_external_memory_dma_buf = false;
 
     bool is_gpu() const { return type != VK_PHYSICAL_DEVICE_TYPE_CPU && vendor != Vendor::Software; }
     bool has_rebar() const {
@@ -152,6 +163,8 @@ struct DeviceInfo {
                std::to_string(VK_API_VERSION_PATCH(api_version));
     }
 };
+
+using VulkanDeviceInfo = DeviceInfo;
 
 class Instance {
 public:
@@ -267,6 +280,66 @@ private:
         d.ext_memory_host = has_ext(exts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 #endif
 
+        // Hardware feature & extension probing: cooperative matrix, subgroup size control, external memory
+#ifndef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
+#define VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME "VK_KHR_cooperative_matrix"
+#endif
+#ifndef VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME
+#define VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME "VK_EXT_subgroup_size_control"
+#endif
+#ifndef VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME
+#define VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME "VK_EXT_external_memory_dma_buf"
+#endif
+        d.has_cooperative_matrix = has_ext(exts, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        d.has_subgroup_size_control = has_ext(exts, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+        d.has_external_memory_host = has_ext(exts, "VK_EXT_external_memory_host");
+        d.has_external_memory_dma_buf = has_ext(exts, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+        if (d.has_cooperative_matrix) {
+#ifndef VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR
+#define VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR static_cast<VkStructureType>(1000506001)
+#endif
+            struct CoopMatProp {
+                VkStructureType sType;
+                void* pNext;
+                uint32_t MSize;
+                uint32_t NSize;
+                uint32_t KSize;
+                uint32_t AType;
+                uint32_t BType;
+                uint32_t CType;
+                uint32_t ResultType;
+                VkBool32 saturatingAccumulation;
+                uint32_t scope;
+            };
+            typedef VkResult (VKAPI_PTR *PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_t)(
+                VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount, void* pProperties);
+            auto fn_coop = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_t>(
+                vkGetInstanceProcAddr(inst_, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+            if (fn_coop) {
+                uint32_t num_props = 0;
+                if (fn_coop(pd, &num_props, nullptr) == VK_SUCCESS && num_props > 0) {
+                    std::vector<CoopMatProp> props(num_props);
+                    for (auto& p : props) {
+                        p.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                        p.pNext = nullptr;
+                    }
+                    if (fn_coop(pd, &num_props, props.data()) == VK_SUCCESS) {
+                        for (uint32_t i = 0; i < num_props; ++i) {
+                            const uint32_t atype = props[i].AType;
+                            const uint32_t btype = props[i].BType;
+                            const uint32_t scope = props[i].scope;
+                            // Require subgroup scope (VK_SCOPE_SUBGROUP_KHR = 3) and matching AType == BType
+                            if (scope == 3u && atype == btype) {
+                                if (atype == 0) d.coopmat_fp16 = true;
+                                if (atype == 1000141000u) d.coopmat_bf16 = true;
+                                if (atype == 1000491002u || atype == 1000491003u) d.coopmat_fp8 = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Subgroup + driver + external-memory-host properties (core 1.1 / 1.2)
         VkPhysicalDeviceSubgroupProperties sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
@@ -372,6 +445,14 @@ inline void print_device(const DeviceInfo& d, FILE* f = stdout) {
                  d.max_storage_buffer_range / gib, static_cast<unsigned long long>(d.min_storage_offset_align),
                  d.timestamp_period_ns, d.ext_memory_host ? "yes" : "no",
                  static_cast<unsigned long long>(d.min_imported_host_ptr_align));
+    std::fprintf(f, "      features=coopmat:%s(fp16:%s,bf16:%s,fp8:%s) subgroup_size_control:%s ext_mem_host:%s ext_mem_dma_buf:%s\n",
+                 d.has_cooperative_matrix ? "yes" : "no",
+                 d.coopmat_fp16 ? "yes" : "no",
+                 d.coopmat_bf16 ? "yes" : "no",
+                 d.coopmat_fp8 ? "yes" : "no",
+                 d.has_subgroup_size_control ? "yes" : "no",
+                 d.has_external_memory_host ? "yes" : "no",
+                 d.has_external_memory_dma_buf ? "yes" : "no");
 }
 
 // Parses "--device" specs: all | auto | intel | amd | nvidia | apple | cpu|lavapipe|software | <index>,

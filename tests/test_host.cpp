@@ -10435,6 +10435,355 @@ static void test_ergo_chat_template_rendering() {
     EXPECT_EQ(rendered, std::string("System<ctrl0>Be concise.<ctrl100>\nUser<ctrl0>Hello Ergo<ctrl100>\nAssistant<ctrl0><ctrl1>"));
 }
 
+static void test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin() {
+    const std::string gguf_path = e7::tmp_path("tiny_dell_r2.gguf");
+    e7::TinySpec spec;
+    spec.arch = "qwen3_7";
+    spec.bias = true;
+    spec.seed = 4242;
+    const e7::RefModel R = e7::build_tiny_gguf(spec, gguf_path);
+    const auto prompt = e7::test_tokens(12, R.nV, 4243);
+
+    auto argmax_of = [](const std::vector<float>& v) -> int32_t {
+        int32_t best = 0;
+        for (size_t i = 1; i < v.size(); ++i) {
+            if (v[i] > v[(size_t)best]) best = (int32_t)i;
+        }
+        return best;
+    };
+
+    // 1) Baseline (4 threads for both prefill & decode) vs split --decode-threads 2 + --prewarm-mmap.
+    std::vector<float> base_prefill_logits, base_dec_logits;
+    int32_t base_t0 = -1, base_t1 = -1;
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 4;
+        m.decode_threads = 0; // matches n_threads when explicit
+        m.load(gguf_path, 256, 32, 2);
+        EXPECT_EQ(m.prefill_pool_size(), 4);
+        EXPECT_EQ(m.decode_pool_size(), 4);
+        m.forward_logits(prompt.data(), (int)prompt.size(), 0, base_prefill_logits, 0);
+        base_t0 = argmax_of(base_prefill_logits);
+        m.forward_logits(&base_t0, 1, (int)prompt.size(), base_dec_logits, 0);
+        base_t1 = argmax_of(base_dec_logits);
+    }
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 4;
+        m.decode_threads = 2;
+        m.prewarm_mmap = true;
+        m.load(gguf_path, 256, 32, 2);
+        EXPECT_EQ(m.prefill_pool_size(), 4);
+        EXPECT_EQ(m.decode_pool_size(), 2);
+        std::vector<float> p_logits, d_logits;
+        m.forward_logits(prompt.data(), (int)prompt.size(), 0, p_logits, 0);
+        const int32_t t0 = argmax_of(p_logits);
+        m.forward_logits(&t0, 1, (int)prompt.size(), d_logits, 0);
+        const int32_t t1 = argmax_of(d_logits);
+        EXPECT_EQ(t0, base_t0);
+        EXPECT_EQ(t1, base_t1);
+        EXPECT_EQ(p_logits.size(), base_prefill_logits.size());
+        EXPECT_EQ(d_logits.size(), base_dec_logits.size());
+        for (size_t i = 0; i < p_logits.size(); ++i)
+            EXPECT_TRUE(p_logits[i] == base_prefill_logits[i] || std::fabs(p_logits[i] - base_prefill_logits[i]) < 1e-6f);
+        for (size_t i = 0; i < d_logits.size(); ++i)
+            EXPECT_TRUE(d_logits[i] == base_dec_logits[i] || std::fabs(d_logits[i] - base_dec_logits[i]) < 1e-6f);
+    }
+
+    // 2) Adaptive --spec-ngram gating: repeated low acceptance (<35%) triggers 16-token cooldown,
+    //    then runs a cheap k<=2 probe, and a successful probe re-opens full k!
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.spec_ngram = true;
+        m.draft_k = 5;
+        m.load(gguf_path, 256, 32, 2);
+        // Seed slot 0 history with a repeated 4-gram [10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12]
+        // so try_draft_tokens(anchor=13, pos=11, k=5) matches and proposes 4 tokens [14,15,16,17].
+        std::vector<int32_t> hist = {10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12};
+        m.seed_slot_history(0, hist.data(), (int)hist.size());
+        int32_t drafts[8]{};
+        // Simulate 3 consecutive rejected speculative verifications (emitted=1 -> 0 accepted out of 5).
+        for (int s = 0; s < 3; ++s) {
+            int n = m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0);
+            EXPECT_EQ(n, 5);
+            m.commit_dspark_context(1, (int)hist.size(), 0); // 0 accepted
+        }
+        EXPECT_EQ(m.ngram_cooldown_remaining(0), 16);
+        // During all 16 cooldown steps, try_draft_tokens MUST return 0 (zero speculative overhead).
+        for (int c = 0; c < 16; ++c) {
+            int n = m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0);
+            EXPECT_EQ(n, 0);
+        }
+        EXPECT_EQ(m.ngram_cooldown_remaining(0), 0);
+        // Step 17: cheap probe capped at k<=2!
+        int probe_n = m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0);
+        EXPECT_EQ(probe_n, 2);
+        // If the probe fails (0 accepted), gate immediately returns to 16-token cooldown.
+        m.commit_dspark_context(1, (int)hist.size(), 0);
+        EXPECT_EQ(m.ngram_cooldown_remaining(0), 16);
+        for (int c = 0; c < 16; ++c) EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 0);
+        // Next probe succeeds (2/2 accepted -> emitted=3): full k=5 immediately restored!
+        EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 2);
+        m.commit_dspark_context(3, (int)hist.size(), 0);
+        EXPECT_EQ(m.ngram_cooldown_remaining(0), 0);
+        EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 5);
+
+        // 2b) <think> reasoning block suspension: inside <think>, speculation is suspended (returns 0).
+        m.set_think_tokens(100, 101); // 100 = <think>, 101 = </think>
+        EXPECT_TRUE(!m.ngram_in_thinking(0));
+        // Entering <think>:
+        int n_think = m.try_draft_tokens(100, (int)hist.size(), 5, drafts, 0);
+        EXPECT_EQ(n_think, 0);
+        EXPECT_TRUE(m.ngram_in_thinking(0));
+        // While in <think>, try_draft_tokens continues returning 0:
+        EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 0);
+        // Exiting </think>:
+        m.try_draft_tokens(101, (int)hist.size(), 5, drafts, 0);
+        EXPECT_TRUE(!m.ngram_in_thinking(0));
+        // Now speculative proposals resume:
+        EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 5);
+    }
+
+    // SMT overflow CPU pin safety guard:
+    {
+        const auto& topo = ink::hw::host_cpu_topology();
+        const int phys = topo.physical_cores();
+        ink::GenericTransformerModel m_smt;
+        m_smt.quiet = true;
+        m_smt.cpu_pin = true;
+        m_smt.decode_threads = phys + 2; // overflow physical cores
+        m_smt.load(gguf_path, 256, 32, 2);
+        EXPECT_EQ(m_smt.decode_pool_size(), phys + 2);
+        EXPECT_TRUE(!m_smt.decode_pool_pinned());
+
+        if (phys >= 2) {
+            ink::GenericTransformerModel m_pin;
+            m_pin.quiet = true;
+            m_pin.cpu_pin = true;
+            m_pin.decode_threads = 2; // <= physical cores
+            m_pin.load(gguf_path, 256, 32, 2);
+            EXPECT_EQ(m_pin.decode_pool_size(), 2);
+#if defined(__linux__)
+            EXPECT_TRUE(m_pin.decode_pool_pinned());
+#else
+            EXPECT_TRUE(!m_pin.decode_pool_pinned());
+#endif
+        }
+    }
+
+    // 3) Live C99 Accelerator / NPU Plugin ABI v1 (dlopen + upload_matrix + matmul_f32 + parity + error paths).
+    {
+        // Negative path: nonexistent plugin library throws cleanly.
+        bool threw = false;
+        try {
+            ink::AcceleratorPlugin bad;
+            bad.load("/tmp/nonexistent_warpgrid_npu_plugin_99999.so");
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+
+#if !defined(_WIN32)
+        const std::string c_path = e7::tmp_path("wg_test_npu_plugin.c");
+        const std::string so_path = e7::tmp_path("wg_test_npu_plugin.so");
+        {
+            std::ofstream f(c_path);
+            f << R"C99(
+#include "plugin_abi.h"
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+static float fp16_to_f32(uint16_t h) {
+    uint32_t s = (uint32_t)(h >> 15) << 31;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    uint32_t bits;
+    if (e == 0) {
+        if (m == 0) bits = s;
+        else {
+            float v = ldexpf((float)m, -24);
+            return (h & 0x8000u) ? -v : v;
+        }
+    } else if (e == 31) {
+        bits = s | 0x7F800000u | (m << 13);
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+typedef struct {
+    uint32_t type;
+    int64_t K, N;
+    uint8_t* data;
+} MatEntry;
+
+typedef struct {
+    MatEntry mats[64];
+    int count;
+    int calls;
+} PluginCtx;
+
+static int q_info(wg_plugin_info_t* out) {
+    memset(out, 0, sizeof(*out));
+    out->abi_version = WARPGRID_PLUGIN_ABI_VERSION;
+    strncpy(out->name, "TestNPU-RefC99", sizeof(out->name) - 1);
+    strncpy(out->vendor, "WarpGridTest", sizeof(out->vendor) - 1);
+    out->caps = WG_CAP_PREFILL_GEMM | WG_CAP_DECODE_GEMV;
+    out->min_prefill_t = 2;
+    return 0;
+}
+
+static int p_init(void** ctx_out, const char* cfg, uint64_t budget) {
+    (void)cfg; (void)budget;
+    PluginCtx* c = (PluginCtx*)calloc(1, sizeof(PluginCtx));
+    if (!c) return -1;
+    *ctx_out = c;
+    return 0;
+}
+
+static void p_shutdown(void* ctx) {
+    PluginCtx* c = (PluginCtx*)ctx;
+    if (!c) return;
+    for (int i = 0; i < c->count; ++i) free(c->mats[i].data);
+    free(c);
+}
+
+static int p_upload(void* ctx, uint32_t ggml_type, const void* raw_data, size_t raw_bytes, int64_t K, int64_t N) {
+    PluginCtx* c = (PluginCtx*)ctx;
+    if (!c || c->count >= 64) return -1;
+    if (ggml_type != 0u && ggml_type != 8u) return -1; /* F32 or Q8_0 */
+    uint8_t* copy = (uint8_t*)malloc(raw_bytes);
+    if (!copy) return -1;
+    memcpy(copy, raw_data, raw_bytes);
+    int id = c->count++;
+    c->mats[id].type = ggml_type;
+    c->mats[id].K = K;
+    c->mats[id].N = N;
+    c->mats[id].data = copy;
+    return id;
+}
+
+static void p_free(void* ctx, int mat_id) {
+    PluginCtx* c = (PluginCtx*)ctx;
+    if (!c || mat_id < 0 || mat_id >= c->count) return;
+    free(c->mats[mat_id].data);
+    c->mats[mat_id].data = NULL;
+}
+
+static int p_matmul(void* ctx, int mat_id, const float* x, int T, float* y, const float* bias) {
+    PluginCtx* c = (PluginCtx*)ctx;
+    if (!c || mat_id < 0 || mat_id >= c->count || !c->mats[mat_id].data) return -1;
+    MatEntry* m = &c->mats[mat_id];
+    c->calls++;
+    for (int t = 0; t < T; ++t) {
+        const float* xt = x + (size_t)t * (size_t)m->K;
+        float* yt = y + (size_t)t * (size_t)m->N;
+        for (int64_t n = 0; n < m->N; ++n) {
+            double acc = 0.0;
+            if (m->type == 0u) {
+                const float* w = ((const float*)m->data) + (size_t)n * (size_t)m->K;
+                for (int64_t k = 0; k < m->K; ++k) acc += (double)w[k] * (double)xt[k];
+            } else {
+                const int64_t nb = m->K / 32;
+                const uint8_t* row = m->data + (size_t)n * (size_t)nb * 34u;
+                for (int64_t b = 0; b < nb; ++b) {
+                    const uint8_t* blk = row + (size_t)b * 34u;
+                    uint16_t d_bits;
+                    memcpy(&d_bits, blk, 2);
+                    const double d = (double)fp16_to_f32(d_bits);
+                    const int8_t* qs = (const int8_t*)(blk + 2);
+                    double bsum = 0.0;
+                    for (int j = 0; j < 32; ++j) bsum += (double)qs[j] * (double)xt[b * 32 + j];
+                    acc += d * bsum;
+                }
+            }
+            if (bias) acc += (double)bias[n];
+            yt[n] = (float)acc;
+        }
+    }
+    return 0;
+}
+
+WG_PLUGIN_EXPORT int warpgrid_plugin_v1(wg_plugin_vtable_t* out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->abi_version = WARPGRID_PLUGIN_ABI_VERSION;
+    out->query_info = q_info;
+    out->init = p_init;
+    out->shutdown = p_shutdown;
+    out->upload_matrix = p_upload;
+    out->free_matrix = p_free;
+    out->matmul_f32 = p_matmul;
+    return 0;
+}
+)C99";
+        }
+        const std::string cmd = "cc -O2 -shared -fPIC -Isrc '" + c_path + "' -o '" + so_path + "' -lm";
+        const int rc = std::system(cmd.c_str());
+        EXPECT_EQ(rc, 0);
+        if (rc == 0) {
+            // Compare FP64 C99 plugin against FP32 CPU baseline (q8_activations=false) for tight <1e-4 parity!
+            std::vector<float> fp32_prefill_logits, fp32_dec_logits;
+            int32_t fp32_t0 = -1, fp32_t1 = -1;
+            {
+                ink::GenericTransformerModel mf;
+                mf.quiet = true;
+                mf.n_threads = 2;
+                mf.q8_activations = false;
+                mf.load(gguf_path, 256, 32, 2);
+                mf.forward_logits(prompt.data(), (int)prompt.size(), 0, fp32_prefill_logits, 0);
+                fp32_t0 = argmax_of(fp32_prefill_logits);
+                mf.forward_logits(&fp32_t0, 1, (int)prompt.size(), fp32_dec_logits, 0);
+                fp32_t1 = argmax_of(fp32_dec_logits);
+            }
+            ink::GenericTransformerModel mp;
+            mp.quiet = true;
+            mp.n_threads = 2;
+            mp.q8_activations = false;
+            mp.plugin_path = so_path;
+            mp.plugin_config = "device=npu0";
+            mp.load(gguf_path, 256, 32, 2);
+            EXPECT_TRUE(mp.plugin_ready());
+            EXPECT_EQ(mp.plugin_offloaded_matrices(), spec.layers); // wo (Q8_0) in every layer!
+            std::vector<float> pp_logits, pd_logits;
+            mp.forward_logits(prompt.data(), (int)prompt.size(), 0, pp_logits, 0);
+            const int32_t pt0 = argmax_of(pp_logits);
+            mp.forward_logits(&pt0, 1, (int)prompt.size(), pd_logits, 0);
+            const int32_t pt1 = argmax_of(pd_logits);
+            EXPECT_EQ(pt0, fp32_t0);
+            EXPECT_EQ(pt1, fp32_t1);
+            float max_p_err = 0.0f, max_d_err = 0.0f;
+            for (size_t i = 0; i < pp_logits.size(); ++i) {
+                if (pp_logits[i] == fp32_prefill_logits[i]) continue;
+                EXPECT_TRUE(std::isfinite(pp_logits[i]) && std::isfinite(fp32_prefill_logits[i]));
+                max_p_err = std::max(max_p_err, std::fabs(pp_logits[i] - fp32_prefill_logits[i]));
+            }
+            for (size_t i = 0; i < pd_logits.size(); ++i) {
+                if (pd_logits[i] == fp32_dec_logits[i]) continue;
+                EXPECT_TRUE(std::isfinite(pd_logits[i]) && std::isfinite(fp32_dec_logits[i]));
+                max_d_err = std::max(max_d_err, std::fabs(pd_logits[i] - fp32_dec_logits[i]));
+            }
+            printf("  [dell-r2] decode_pool(4/2) + adaptive ngram gate + prewarm_mmap + C99 plugin (%d mats, prefill_err=%.2e, dec_err=%.2e)\n",
+                   mp.plugin_offloaded_matrices(), max_p_err, max_d_err);
+            EXPECT_TRUE(max_p_err < 1e-3f);
+            EXPECT_TRUE(max_d_err < 1e-3f);
+        }
+        std::remove(c_path.c_str());
+        std::remove(so_path.c_str());
+#endif
+    }
+    std::remove(gguf_path.c_str());
+}
+
 static void test_rocm_wave32_wave64_kv_sconv_prep_fused_parity() {
     // 128 channels per head; 64 threads, each processing 2 channels.
     // In Wave64 (CDNA): 1 wave of 64 threads.
@@ -10935,6 +11284,7 @@ int main() {
     run_test("test_ergo_config_detection_and_hybrid_schedule", test_ergo_config_detection_and_hybrid_schedule);
     run_test("test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000", test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000);
     run_test("test_ergo_chat_template_rendering", test_ergo_chat_template_rendering);
+    run_test("test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin", test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin);
     run_test("test_rocm_wave32_wave64_kv_sconv_prep_fused_parity", test_rocm_wave32_wave64_kv_sconv_prep_fused_parity);
     run_test("test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip", test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);

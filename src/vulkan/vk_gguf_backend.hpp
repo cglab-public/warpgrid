@@ -30,7 +30,11 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#include "../win32_compat.hpp"
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 
 namespace ink {
@@ -126,11 +130,18 @@ inline uint64_t weight_budget_bytes(const DeviceInfo& d, double budget_gb, uint6
 }
 
 inline uint64_t host_ram_bytes() {
+#ifdef _WIN32
+    return ink::win32::total_ram_bytes();
+#else
     const long pages = ::sysconf(_SC_PHYS_PAGES), psz = ::sysconf(_SC_PAGE_SIZE);
     return pages > 0 && psz > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(psz) : 0;
+#endif
 }
 
 inline uint64_t host_available_ram_bytes() {
+#ifdef _WIN32
+    return ink::win32::available_ram_bytes();
+#else
     if (FILE* f = std::fopen("/proc/meminfo", "r")) {
         char line[256];
         uint64_t avail = 0;
@@ -146,6 +157,7 @@ inline uint64_t host_available_ram_bytes() {
         if (avail > 0) return avail;
     }
     return host_ram_bytes() / 2;
+#endif
 }
 
 // Vulkan kernel for a GGUF tensor type, or false when the type / shape is not offloadable.
@@ -196,6 +208,18 @@ public:
         host_map_end_ = 0;
         mats_.clear();
         imported_slices_.clear();
+        if (di.type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || di.unified_memory) {
+            prefill_min_t_ = 64;
+        } else {
+            prefill_min_t_ = 16;
+        }
+        if (k_) k_->prefill_min_t = static_cast<uint32_t>(prefill_min_t_);
+    }
+
+    int prefill_min_t() const { return k_ ? static_cast<int>(k_->effective_prefill_min_t()) : prefill_min_t_; }
+    void set_prefill_min_t(int t) {
+        prefill_min_t_ = std::max(0, t);
+        if (k_) k_->prefill_min_t = static_cast<uint32_t>(prefill_min_t_);
     }
 
     // Attach an existing page-aligned host weight mapping (such as a read-only mmap'd GGUF file)
@@ -216,8 +240,12 @@ public:
 
         uint64_t safe_end = 0;
         if (page_backed_mmap) {
+#ifdef _WIN32
+            const uint64_t page_sz = 4096ull;
+#else
             const long psz = ::sysconf(_SC_PAGE_SIZE);
             const uint64_t page_sz = (psz > 0) ? static_cast<uint64_t>(psz) : 4096ull;
+#endif
             if (align <= page_sz) {
                 safe_end = ((static_cast<uint64_t>(file_size) + align - 1ull) / align) * align;
             } else {
@@ -373,6 +401,7 @@ public:
         int vocab_size = 0;
         int max_kv_seq = 0;
         warpgrid::vulkan::VkKvFmt kv_fmt = warpgrid::vulkan::VkKvFmt::F32;
+        bool has_qkv_bias = false;
     };
     struct ResidentLayerDesc {
         int wq = -1, wk = -1, wv = -1, wo = -1, wg = -1, wu = -1, wd = -1;
@@ -395,7 +424,9 @@ public:
         out_mat_id_ = -1;
         if (!ctx_ || descs.empty() || rc.max_kv_seq <= 0) return 0;
         if (rc.head_dim % 4 != 0 || rc.head_dim > (int)wv::spirv::kAttnMaxHeadDim) return 0;
-        if (rc.kv_fmt != wv::VkKvFmt::F32 && (rc.head_dim % (int)wv::spirv::kKvQuantBlockElems) != 0) return 0;
+        const warpgrid::vulkan::VkKvFmt eff_kv_fmt =
+            (rc.kv_fmt == wv::VkKvFmt::Q4 && rc.has_qkv_bias) ? wv::VkKvFmt::Q8 : rc.kv_fmt;
+        if (eff_kv_fmt != wv::VkKvFmt::F32 && (rc.head_dim % (int)wv::spirv::kKvQuantBlockElems) != 0) return 0;
         if (rc.num_kv_heads <= 0 || rc.num_heads % rc.num_kv_heads != 0) return 0;
 
         // Upload double-split (hi, lo) RoPE frequency table (preserves YaRN/linear/Llama-3 scaling).
@@ -412,7 +443,7 @@ public:
         }
 
         const uint64_t kv_dim = static_cast<uint64_t>(rc.num_kv_heads) * static_cast<uint64_t>(rc.head_dim);
-        const uint64_t kv_one_bytes = static_cast<uint64_t>(rc.max_kv_seq) * wv::kv_token_bytes(rc.kv_fmt, kv_dim);
+        const uint64_t kv_one_bytes = static_cast<uint64_t>(rc.max_kv_seq) * wv::kv_token_bytes(eff_kv_fmt, kv_dim);
         if (kv_one_bytes == 0 || kv_one_bytes > ctx_->info().max_storage_buffer_range) return 0;
 
         for (size_t l = 0; l < descs.size(); ++l) {
@@ -436,6 +467,7 @@ public:
         resident_layers_ = static_cast<int>(res_layers_.size());
         if (resident_layers_ == 0) return 0;
         res_cfg_ = rc;
+        res_cfg_.kv_fmt = eff_kv_fmt;
         if (resident_layers_ == (int)descs.size() && out_norm_id >= 0 && out_mat_id >= 0) {
             out_norm_id_ = out_norm_id;
             out_mat_id_ = out_mat_id;
@@ -822,6 +854,7 @@ private:
     std::vector<warpgrid::vulkan::VkBuf> kv_k_, kv_v_;
     warpgrid::vulkan::VkBuf rope_freqs_buf_;
     int resident_layers_ = 0;
+    int prefill_min_t_ = 16;
     int out_norm_id_ = -1, out_mat_id_ = -1;
     std::atomic<uint64_t> resident_submits_{0};
     std::unique_ptr<warpgrid::vulkan::VkBatch> res_batch_;

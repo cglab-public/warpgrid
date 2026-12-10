@@ -7,10 +7,14 @@
 // - Row dequantization + fused dot products for F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K,
 //   Q6_K (AVX2/FMA fast paths on x86_64 when compiled with -mavx2 -mfma, portable scalar fallback).
 // - Reference quantizers for Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K (used by tests and the INT8/INT4 KV cache).
+#ifdef _WIN32
+#include "win32_compat.hpp"
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -2806,17 +2810,55 @@ public:
     ~GgufFile() { close(); }
 
     static bool has_gguf_magic(const std::string& path) {
+#ifdef _WIN32
+        std::wstring wpath = ink::win32::utf8_to_wide(path);
+        if (wpath.empty()) return false;
+        HANDLE hf = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) return false;
+        uint32_t m = 0;
+        DWORD n = 0;
+        BOOL ok = ReadFile(hf, &m, 4, &n, nullptr);
+        CloseHandle(hf);
+        return ok && n == 4 && m == kGgufMagic;
+#else
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) return false;
         uint32_t m = 0;
         ssize_t n = ::pread(fd, &m, 4, 0);
         ::close(fd);
         return n == 4 && m == kGgufMagic;
+#endif
     }
 
     void open(const std::string& path) {
         close();
         path_ = path;
+#ifdef _WIN32
+        std::wstring wpath = ink::win32::utf8_to_wide(path);
+        if (wpath.empty()) throw std::runtime_error("gguf: invalid path " + path);
+        HANDLE hf = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) throw std::runtime_error("gguf: cannot open " + path);
+        LARGE_INTEGER fsz{};
+        if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 24) {
+            CloseHandle(hf);
+            throw std::runtime_error("gguf: file too small or unreadable: " + path);
+        }
+        size_ = static_cast<size_t>(fsz.QuadPart);
+        HANDLE hm = CreateFileMappingW(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!hm) {
+            CloseHandle(hf);
+            throw std::runtime_error("gguf: CreateFileMappingW failed: " + path);
+        }
+        void* m = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
+        if (!m) {
+            CloseHandle(hm);
+            CloseHandle(hf);
+            throw std::runtime_error("gguf: MapViewOfFile failed: " + path);
+        }
+        win_file_ = hf;
+        win_map_ = hm;
+        base_ = static_cast<const uint8_t*>(m);
+#else
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("gguf: cannot open " + path);
         struct stat st{};
@@ -2833,6 +2875,7 @@ public:
         ::close(fd);
         if (m == MAP_FAILED) throw std::runtime_error("gguf: mmap failed: " + path);
         base_ = static_cast<const uint8_t*>(m);
+#endif
         try {
             parse();
         } catch (...) {
@@ -2841,8 +2884,26 @@ public:
         }
     }
 
+    // Opt-in sequential page-in hint (MADV_WILLNEED / PrefetchVirtualMemory; NEVER MADV_HUGEPAGE).
+    void prewarm() const noexcept {
+        if (!base_ || size_ == 0) return;
+#ifdef _WIN32
+        ink::win32::prefetch_memory(base_, size_);
+#elif defined(MADV_WILLNEED)
+        (void)::madvise(const_cast<uint8_t*>(base_), size_, MADV_WILLNEED);
+#endif
+    }
+
     void close() noexcept {
+#ifdef _WIN32
+        if (base_) UnmapViewOfFile(base_);
+        if (win_map_) CloseHandle(static_cast<HANDLE>(win_map_));
+        if (win_file_) CloseHandle(static_cast<HANDLE>(win_file_));
+        win_map_ = nullptr;
+        win_file_ = nullptr;
+#else
         if (base_) ::munmap(const_cast<uint8_t*>(base_), size_);
+#endif
         base_ = nullptr;
         size_ = 0;
         kv_.clear();
@@ -2923,6 +2984,10 @@ public:
 
 private:
     std::string path_;
+#ifdef _WIN32
+    void* win_file_ = nullptr;
+    void* win_map_ = nullptr;
+#endif
     const uint8_t* base_ = nullptr;
     size_t size_ = 0;
     size_t cur_ = 0;
