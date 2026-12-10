@@ -93,6 +93,7 @@ class OpenAIServer {
     int default_dry_allowed_length_ = kDefaultDryAllowedLength;
     int default_dry_penalty_last_n_ = kDefaultDryPenaltyLastN;
     int default_thinking_budget_ = 0;
+    int default_reserve_answer_tokens_ = 0;
     bool verbose_ = false;
     bool loop_stop_ = true;
     LoopAction loop_action_ = LoopAction::Stop;
@@ -1446,6 +1447,9 @@ class OpenAIServer {
         }
         st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
         st->max_tokens = clamped_max_tokens;
+        const int reserve_ans = parse_reserve_answer_tokens(req, default_reserve_answer_tokens_);
+        st->think_tracker.budget = compute_effective_thinking_budget(
+            sp.thinking_budget, clamped_max_tokens, reserve_ans);
 
         bool loop_nudge_applied = false;
         SessionLoopResult session_loop_res;
@@ -1880,6 +1884,26 @@ class OpenAIServer {
                 + SessionLoopAnalyzer::format_header_value(session_loop_res.tier, session_loop_res.repeats, "nudge") + "\r\n";
         }
 
+        const bool truncated_in_reasoning =
+            (!loop_stopped && finish_reason == "length" && full_content.empty() &&
+             tool_calls.empty() && !full_reasoning.empty());
+        json::Value trunc_warn;
+        if (truncated_in_reasoning) {
+            fprintf(stderr,
+                    "[warpgrid] warn: truncated_in_reasoning req#%llu prompt=%d completion=%d max_seq_len=%d "
+                    "(content empty; raise --max-seq-len or set --reserve-answer-tokens)\n",
+                    (unsigned long long)st->req_id, prompt_len, completion_tokens, model_.max_seq_len);
+            trunc_warn["code"] = json::Value{json::Value::String, false, 0, "truncated_in_reasoning"};
+            trunc_warn["prompt_tokens"] = json::Value{json::Value::Number, false, (double)prompt_len};
+            trunc_warn["completion_tokens"] = json::Value{json::Value::Number, false, (double)completion_tokens};
+            trunc_warn["max_seq_len"] = json::Value{json::Value::Number, false, (double)model_.max_seq_len};
+            trunc_warn["message"] = json::Value{
+                json::Value::String, false, 0,
+                "Token/context limit reached during reasoning before final content was emitted; "
+                "increase --max-seq-len or set --reserve-answer-tokens."};
+            loop_hdr += "X-WarpGrid-Truncated-In-Reasoning: true\r\n";
+        }
+
         if (stream) {
             std::string end_chunk = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
                 + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
@@ -1887,7 +1911,8 @@ class OpenAIServer {
                 + std::to_string(prompt_len) + ",\"completion_tokens\":" + std::to_string(completion_tokens)
                 + ",\"total_tokens\":" + std::to_string(prompt_len + completion_tokens)
                 + ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(st->cached_tokens) + "}}"
-                + (has_loop_meta ? (",\"warpgrid_loop\":" + json::dump(loop_meta)) : "") + "}";
+                + (has_loop_meta ? (",\"warpgrid_loop\":" + json::dump(loop_meta)) : "")
+                + (truncated_in_reasoning ? (",\"warpgrid_warning\":" + json::dump(trunc_warn)) : "") + "}";
             send_all(fd, "data: " + end_chunk + "\n\ndata: [DONE]\n\n");
         } else {
             json::Value msg;
@@ -1918,6 +1943,9 @@ class OpenAIServer {
             resp["usage"]["prompt_tokens_details"]["cached_tokens"] = json::Value{json::Value::Number, false, (double)st->cached_tokens};
             if (has_loop_meta) {
                 resp["warpgrid_loop"] = std::move(loop_meta);
+            }
+            if (truncated_in_reasoning) {
+                resp["warpgrid_warning"] = std::move(trunc_warn);
             }
             send_json(fd, 200, json::dump(resp), loop_hdr);
         }
@@ -2007,7 +2035,8 @@ public:
                  LoopAction loop_action = LoopAction::Stop,
                  bool loop_nudge = false,
                  int loop_tool_threshold = 3,
-                 int default_top_k = kDefaultTopK)
+                 int default_top_k = kDefaultTopK,
+                 int default_reserve_answer_tokens = 0)
         : model_(m),
           tok_(t),
           served_name_(std::move(name)),
@@ -2022,6 +2051,7 @@ public:
           default_dry_allowed_length_(std::min(64, std::max(1, default_dry_allowed_length))),
           default_dry_penalty_last_n_(std::min(8192, std::max(0, default_dry_penalty_last_n))),
           default_thinking_budget_(std::max(0, default_thinking_budget)),
+          default_reserve_answer_tokens_(std::max(0, default_reserve_answer_tokens)),
           verbose_(verbose),
           loop_stop_(loop_stop),
           loop_action_(loop_action),
@@ -2089,14 +2119,14 @@ public:
             throw std::runtime_error("bind failed on port " + std::to_string(port_));
         }
         ::listen(sfd, 128);
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_top_k=%d, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d)\n",
+        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_top_k=%d, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d, reserve_answer=%d)\n",
                 port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
                 dashboard_enabled_ ? "ON (/dashboard)" : "OFF",
                 default_temp_, default_top_p_, default_top_k_, default_min_p_,
                 default_dry_multiplier_, default_dry_base_, default_dry_allowed_length_, default_dry_penalty_last_n_,
                 verbose_ ? "ON" : "OFF", loop_stop_ ? "ON" : "OFF",
                 loop_action_name(loop_action_), loop_nudge_ ? "ON" : "OFF", loop_tool_threshold_,
-                default_thinking_budget_);
+                default_thinking_budget_, default_reserve_answer_tokens_);
         fflush(stderr);
         while (true) {
             socket_t cfd = ::accept(sfd, nullptr, nullptr);

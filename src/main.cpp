@@ -14,6 +14,7 @@
 #include "model_family.hpp"
 #include "prefill_scout.hpp"
 #include "server.hpp"
+#include "storage_preflight.hpp"
 #include "tokenizer.hpp"
 #include <chrono>
 #include <cstdio>
@@ -72,6 +73,7 @@ struct GenericRunOptions {
     float default_dry_multiplier = 0.0f, default_dry_base = 0.0f;
     int default_dry_allowed_length = 0, default_dry_penalty_last_n = 0;
     int default_thinking_budget = 0;
+    int default_reserve_answer_tokens = 0;
     bool verbose = false, loop_stop = true, dashboard = false;
     ink::LoopAction loop_action = ink::LoopAction::Stop;
     bool loop_nudge = false;
@@ -254,7 +256,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         o.default_min_p, o.default_dry_multiplier, o.default_dry_base,
         o.default_dry_allowed_length, o.default_dry_penalty_last_n, o.dashboard,
         o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold,
-        o.default_top_k);
+        o.default_top_k, o.default_reserve_answer_tokens);
     server.run();
     return 0;
 }
@@ -749,6 +751,7 @@ int main(int argc, char** argv) {
     int default_dry_allowed_length = ink::kDefaultDryAllowedLength;
     int default_dry_penalty_last_n = ink::kDefaultDryPenaltyLastN;
     int default_thinking_budget = 0;
+    int default_reserve_answer_tokens = 0;
     bool verbose = false;
     bool loop_stop = true;
     ink::LoopAction loop_action = ink::LoopAction::Stop;
@@ -799,6 +802,7 @@ int main(int argc, char** argv) {
         else if (a == "--dry-allowed-length" && i + 1 < argc) default_dry_allowed_length = std::stoi(argv[++i]);
         else if (a == "--dry-penalty-last-n" && i + 1 < argc) default_dry_penalty_last_n = std::stoi(argv[++i]);
         else if (a == "--default-thinking-budget" && i + 1 < argc) default_thinking_budget = std::stoi(argv[++i]);
+        else if (a == "--reserve-answer-tokens" && i + 1 < argc) default_reserve_answer_tokens = std::max(0, std::stoi(argv[++i]));
         else if (a == "--verbose" || a == "-v") verbose = true;
         else if (a == "--no-loop-stop" || a == "--no-loop-guard") loop_stop = false;
         else if (a == "--loop-nudge") loop_nudge = true;
@@ -875,6 +879,7 @@ int main(int argc, char** argv) {
                     "                         auto-probes BW/PCIe/ReBAR with anti-straggler guard (--tp-force overrides)\n"
                     "  --vk-prefill-min-t <N> Prefill minimum token threshold for Vulkan offload (0 = auto: 16 dGPU, 64 UMA iGPU)\n"
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
+                    "  --reserve-answer-tokens <N> Reserve N tokens inside the completion window for final content after reasoning\n"
                     "  --spec-ngram           GGUF engine: zero-RAM lossless prompt-lookup N-gram speculative decoding\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
                     "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2|rvv\n"
@@ -974,6 +979,8 @@ int main(int argc, char** argv) {
                         "       --ssd-cache-gb is the total quota across all dirs.\n");
         return 1;
     }
+
+    ink::storage::log_storage_preflight({model_dir, ssd_cache_dir});
 
     try {
 #if !defined(WARPGRID_NO_CUDA)
@@ -1168,7 +1175,7 @@ int main(int argc, char** argv) {
                 default_min_p, default_dry_multiplier, default_dry_base,
                 default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
                 dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                default_top_k);
+                default_top_k, default_reserve_answer_tokens);
             server.set_prefill_scout(scout_cfg);
             server.run();
             return 0;
@@ -1196,7 +1203,7 @@ int main(int argc, char** argv) {
                 default_min_p, default_dry_multiplier, default_dry_base,
                 default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
                 dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                default_top_k);
+                default_top_k, default_reserve_answer_tokens);
             server.set_prefill_scout(scout_cfg);
             server.run();
             return 0;
@@ -1236,6 +1243,7 @@ int main(int argc, char** argv) {
                 o.default_dry_allowed_length = default_dry_allowed_length;
                 o.default_dry_penalty_last_n = default_dry_penalty_last_n;
                 o.default_thinking_budget = default_thinking_budget;
+                o.default_reserve_answer_tokens = default_reserve_answer_tokens;
                 o.verbose = verbose;
                 o.loop_stop = loop_stop;
                 o.loop_action = loop_action;
@@ -1557,7 +1565,7 @@ int main(int argc, char** argv) {
                                  default_min_p, default_dry_multiplier, default_dry_base,
                                  default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
                                  dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                                 default_top_k);
+                                 default_top_k, default_reserve_answer_tokens);
         server.set_prefill_scout(scout_cfg);
         server.run();
         model.shutdown_tp_workers();

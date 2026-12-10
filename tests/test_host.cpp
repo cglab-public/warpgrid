@@ -119,6 +119,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/safetensors.hpp"
 #include "../src/sampling.hpp"
 #include "../src/ssd_prefix_cache.hpp"
+#include "../src/storage_preflight.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "../src/telemetry.hpp"
 #include "../src/tokenizer.hpp"
@@ -10437,6 +10438,135 @@ static void test_ergo_chat_template_rendering() {
     EXPECT_EQ(rendered, std::string("System<ctrl0>Be concise.<ctrl100>\nUser<ctrl0>Hello Ergo<ctrl100>\nAssistant<ctrl0><ctrl1>"));
 }
 
+static void test_reserve_answer_tokens_and_truncated_in_reasoning() {
+    // 1) Pure helper edge cases
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 8000, 0), 0);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(500, 8000, 0), 500);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 8000, 2048), 5952);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(1000, 8000, 2048), 1000);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(7000, 8000, 2048), 5952);
+    // Tight window: never returns 0 (which would disable ThinkingBudgetTracker!)
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 1000, 2048), 250);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 3, 2048), 1);
+
+    // 2) JSON request parsing
+    auto req_default = json::parse(R"({"messages":[]})");
+    auto req_override = json::parse(R"({"reserve_answer_tokens": 1024})");
+    auto req_disable = json::parse(R"({"reserve_answer_tokens": 0})");
+    auto req_neg = json::parse(R"({"reserve_answer_tokens": -50})");
+    EXPECT_EQ(ink::parse_reserve_answer_tokens(req_default, 2048), 2048);
+    EXPECT_EQ(ink::parse_reserve_answer_tokens(req_override, 2048), 1024);
+    EXPECT_EQ(ink::parse_reserve_answer_tokens(req_disable, 2048), 0);
+    EXPECT_EQ(ink::parse_reserve_answer_tokens(req_neg, 2048), 0);
+
+    // 3) End-to-end HTTP test: truncated inside reasoning emits header + warpgrid_warning
+    auto& fx = cov::server_fixture();
+    const auto& tok = *fx.tok;
+    const int port = cov::chat_port();
+
+    std::vector<int32_t> long_think = {tok.thinking_id};
+    auto body_ids = cov::byte_ids(tok, "long reasoning chain without closing tag");
+    long_think.insert(long_think.end(), body_ids.begin(), body_ids.end());
+    long_think.push_back(tok.eos_id);
+    fx.model->set_script(long_think);
+
+    // Non-streaming truncated inside reasoning
+    auto r = cov::http_req(port, "POST", "/v1/chat/completions",
+                           cov::chat_body("audit", "\"max_tokens\":8"));
+    EXPECT_EQ(r.status, 200);
+    EXPECT_TRUE(r.headers.find("X-WarpGrid-Truncated-In-Reasoning: true") != std::string::npos);
+    auto j = json::parse(r.body);
+    EXPECT_EQ(j["choices"].arr.at(0)["finish_reason"].as_str(), std::string("length"));
+    EXPECT_EQ(j["choices"].arr.at(0)["message"]["content"].as_str(), std::string(""));
+    EXPECT_TRUE(!j["choices"].arr.at(0)["message"]["reasoning_content"].as_str().empty());
+    EXPECT_TRUE(j.contains("warpgrid_warning"));
+    EXPECT_EQ(j["warpgrid_warning"]["code"].as_str(), std::string("truncated_in_reasoning"));
+
+    // Streaming truncated inside reasoning
+    auto rs = cov::http_req(port, "POST", "/v1/chat/completions",
+                            cov::chat_body("audit", "\"max_tokens\":8,\"stream\":true"));
+    bool done = false;
+    auto frames = cov::sse_frames(rs.body, &done);
+    EXPECT_TRUE(done && !frames.empty());
+    EXPECT_EQ(frames.back()["choices"].arr.at(0)["finish_reason"].as_str(), std::string("length"));
+    EXPECT_TRUE(frames.back().contains("warpgrid_warning"));
+    EXPECT_EQ(frames.back()["warpgrid_warning"]["code"].as_str(), std::string("truncated_in_reasoning"));
+
+    // Normal finish with content must NOT emit warpgrid_warning or header
+    std::vector<int32_t> ok_script = {tok.thinking_id};
+    auto t_ids = cov::byte_ids(tok, "ok");
+    ok_script.insert(ok_script.end(), t_ids.begin(), t_ids.end());
+    ok_script.push_back(tok.thinking_end_id);
+    auto a_ids = cov::byte_ids(tok, "done");
+    ok_script.insert(ok_script.end(), a_ids.begin(), a_ids.end());
+    ok_script.push_back(tok.eos_id);
+    fx.model->set_script(ok_script);
+    auto r_ok = cov::http_req(port, "POST", "/v1/chat/completions",
+                              cov::chat_body("audit", "\"max_tokens\":64,\"reserve_answer_tokens\":16"));
+    EXPECT_EQ(r_ok.status, 200);
+    EXPECT_TRUE(r_ok.headers.find("X-WarpGrid-Truncated-In-Reasoning") == std::string::npos);
+    auto j_ok = json::parse(r_ok.body);
+    EXPECT_TRUE(!j_ok.contains("warpgrid_warning"));
+    EXPECT_EQ(j_ok["choices"].arr.at(0)["message"]["content"].as_str(), std::string("done"));
+    fx.model->set_script({tok.eos_id});
+}
+
+static void test_storage_preflight_nvme_hmb_and_slave_chains() {
+    namespace fs = std::filesystem;
+    // 1) Controller name parsing
+    EXPECT_EQ(ink::storage::extract_nvme_ctrl_name("nvme0n1"), std::string("nvme0"));
+    EXPECT_EQ(ink::storage::extract_nvme_ctrl_name("nvme0n1p3"), std::string("nvme0"));
+    EXPECT_EQ(ink::storage::extract_nvme_ctrl_name("nvme12c3n1"), std::string("nvme3"));
+    EXPECT_EQ(ink::storage::extract_nvme_ctrl_name("nvme1"), std::string("nvme1"));
+    EXPECT_EQ(ink::storage::extract_nvme_ctrl_name("sda1"), std::string(""));
+    EXPECT_EQ(ink::storage::extract_nvme_ctrl_name("dm-1"), std::string(""));
+    EXPECT_EQ(ink::storage::extract_nvme_ctrl_name("nvmex"), std::string(""));
+
+    // 2) Synthetic sysfs fixture: dm-1 -> dm-0 -> nvme0n1p3 (HMB=1 DRAM-less) and nvme1 (HMB=0 DRAM)
+    const fs::path root = fs::temp_directory_path() / ("wg_storage_test_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "class/block/dm-1/slaves");
+    fs::create_directories(root / "class/block/dm-0/slaves");
+    fs::create_directories(root / "class/nvme/nvme0");
+    fs::create_directories(root / "class/nvme/nvme1");
+    {
+        std::ofstream(root / "class/block/dm-1/slaves/dm-0") << "";
+        std::ofstream(root / "class/block/dm-0/slaves/nvme0n1p3") << "";
+        std::ofstream(root / "class/nvme/nvme0/hmb") << "1\n";
+        std::ofstream(root / "class/nvme/nvme0/model") << "SKHynix_HFS512GEJ4X112N  \n";
+        std::ofstream(root / "class/nvme/nvme0/firmware_rev") << "51030C31\n";
+        std::ofstream(root / "class/nvme/nvme1/hmb") << "0\n";
+        std::ofstream(root / "class/nvme/nvme1/model") << "Samsung SSD 990 PRO 2TB\n";
+        std::ofstream(root / "class/nvme/nvme1/firmware_rev") << "4B2QJXD7\n";
+    }
+
+    auto [ctrl, leaf] = ink::storage::resolve_nvme_ctrl_from_sysfs_block("dm-1", root / "class/block");
+    EXPECT_EQ(ctrl, std::string("nvme0"));
+    EXPECT_EQ(leaf, std::string("nvme0n1p3"));
+
+    auto hmb_info = ink::storage::probe_nvme_ctrl_sysfs(root / "class/nvme/nvme0", "nvme0", leaf, "/models");
+    EXPECT_TRUE(hmb_info.is_nvme);
+    EXPECT_TRUE(hmb_info.hmb_active);
+    EXPECT_TRUE(hmb_info.dram_less_suspected);
+    EXPECT_EQ(hmb_info.model, std::string("SKHynix_HFS512GEJ4X112N"));
+    EXPECT_TRUE(hmb_info.warning.find("HMB-only") != std::string::npos);
+
+    auto dram_info = ink::storage::probe_nvme_ctrl_sysfs(root / "class/nvme/nvme1", "nvme1", "nvme1n1", "/fast");
+    EXPECT_TRUE(dram_info.is_nvme);
+    EXPECT_TRUE(!dram_info.hmb_active);
+    EXPECT_TRUE(!dram_info.dram_less_suspected);
+    EXPECT_TRUE(dram_info.warning.empty());
+
+    fs::remove_all(root, ec);
+
+    // 3) Live probe sanity on current working directory (must never throw)
+    auto live = ink::storage::probe_storage_volume(".");
+    if (live.is_nvme) {
+        EXPECT_TRUE(!live.nvme_ctrl.empty());
+    }
+}
+
 static void test_portable_snapdragon_arm_riscv_rvv_and_topology() {
     using namespace ink::gguf;
 
@@ -11557,6 +11687,8 @@ int main() {
     run_test("test_ergo_config_detection_and_hybrid_schedule", test_ergo_config_detection_and_hybrid_schedule);
     run_test("test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000", test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000);
     run_test("test_ergo_chat_template_rendering", test_ergo_chat_template_rendering);
+    run_test("test_reserve_answer_tokens_and_truncated_in_reasoning", test_reserve_answer_tokens_and_truncated_in_reasoning);
+    run_test("test_storage_preflight_nvme_hmb_and_slave_chains", test_storage_preflight_nvme_hmb_and_slave_chains);
     run_test("test_portable_snapdragon_arm_riscv_rvv_and_topology", test_portable_snapdragon_arm_riscv_rvv_and_topology);
     run_test("test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke", test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke);
     run_test("test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin", test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin);
