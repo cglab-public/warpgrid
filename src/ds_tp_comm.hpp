@@ -74,6 +74,7 @@ enum class DsTpOp : int32_t {
     ResetDsparkCache = 16,
     ImportSlotState = 17,
     SampledExtract = 18,
+    ForwardBatchVerifyCommitDraft = 19,
 };
 
 struct DsTpStepCmd {

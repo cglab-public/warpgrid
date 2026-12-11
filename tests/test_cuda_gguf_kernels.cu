@@ -2788,6 +2788,154 @@ static void test_cuda_batch_prefill_comp_long_context_parity() {
     EXPECT_TRUE(max_diff == 0.0f);
 }
 
+static void test_cuda_batch_verify_accept_and_ragged_dspark_kv_commit_parity() {
+    constexpr uint32_t S = 4u;
+    constexpr uint32_t next_L = 5u;
+    constexpr uint32_t n_swa = 8u;
+    constexpr uint32_t head_dim = 64u;
+    constexpr uint32_t max_slots = 4u;
+    constexpr int32_t mask_tok = 99999;
+
+    // 4 mixed-length sequences: L = {2, 5, 3, 6}, total = 16
+    const int32_t h_offs[4] = {0, 2, 7, 10};
+    const int32_t h_lens[4] = {2, 5, 3, 6};
+    const int32_t h_slots[4] = {2, 0, 3, 1};
+    const int32_t h_start_pos[4] = {3, 6, 1, 5}; // slots 0 and 1 wrap around n_swa=8!
+    constexpr uint32_t total = 16u;
+    constexpr uint32_t max_L = 6u;
+
+    int32_t h_verify_in[total] = {
+        // s=0 (L=2, k=1): 0 accepted
+        10, 11,
+        // s=1 (L=5, k=4): 2 accepted
+        20, 21, 22, 23, 24,
+        // s=2 (L=3, k=2): full 2 accepted
+        30, 31, 32,
+        // s=3 (L=6, k=5): 4 accepted
+        40, 41, 42, 43, 44, 45
+    };
+    int32_t h_verify_out[total] = {
+        // s=0: mismatch at j=0 -> acc=0, emitted=1, next_anchor=100
+        100, 101,
+        // s=1: match j=0,1 (21,22), mismatch j=2 -> acc=2, emitted=3, next_anchor=200
+        21, 22, 200, 201, 202,
+        // s=2: match j=0,1 (31,32) -> acc=2, emitted=3, next_anchor=300
+        31, 32, 300,
+        // s=3: match j=0..3 (41..44), mismatch j=4 -> acc=4, emitted=5, next_anchor=400
+        41, 42, 43, 44, 400, 401
+    };
+
+    int32_t h_seq_meta[32] = {};
+    for (uint32_t s = 0; s < S; ++s) {
+        h_seq_meta[s] = h_offs[s];
+        h_seq_meta[8 + s] = h_lens[s];
+        h_seq_meta[16 + s] = h_slots[s];
+        h_seq_meta[24 + s] = h_start_pos[s];
+    }
+
+    std::vector<float> h_src_kv((size_t)total * head_dim);
+    for (uint32_t r = 0; r < total; ++r) {
+        for (uint32_t d = 0; d < head_dim; ++d) {
+            h_src_kv[(size_t)r * head_dim + d] = (float)(r * 100u + d) + 0.25f;
+        }
+    }
+    const float kSentinel = -999.0f;
+    std::vector<float> h_kv_ring_ref((size_t)max_slots * n_swa * head_dim, kSentinel);
+
+    int32_t ref_emitted[S] = {};
+    int32_t ref_batch_slots[24] = {};
+    int32_t ref_batch_pos[S * next_L] = {};
+    int32_t ref_markov[S * (next_L + 1)] = {};
+    int32_t ref_embed[S * next_L] = {};
+    for (uint32_t s = 0; s < S; ++s) {
+        int off = h_offs[s];
+        int k = h_lens[s] - 1;
+        int acc = 0;
+        for (int j = 0; j < k; ++j) {
+            if (h_verify_out[off + j] == h_verify_in[off + j + 1]) ++acc;
+            else break;
+        }
+        int emitted = acc + 1;
+        int next_anchor = h_verify_out[off + acc];
+        int next_pos = h_start_pos[s] + emitted;
+        ref_emitted[s] = emitted;
+        ref_batch_slots[s] = h_slots[s];
+        ref_batch_slots[16 + s] = next_pos;
+        ref_markov[s * (next_L + 1)] = next_anchor;
+        for (uint32_t i = 0; i < next_L; ++i) {
+            ref_batch_pos[s * next_L + i] = next_pos + (int32_t)i;
+            ref_embed[s * next_L + i] = (i == 0u) ? next_anchor : mask_tok;
+            ref_markov[s * (next_L + 1) + i + 1u] = 0;
+        }
+        for (int t = 0; t < emitted; ++t) {
+            uint32_t r = (uint32_t)(h_start_pos[s] + t) % n_swa;
+            for (uint32_t d = 0; d < head_dim; ++d) {
+                h_kv_ring_ref[((size_t)h_slots[s] * n_swa + r) * head_dim + d] =
+                    h_src_kv[(size_t)(off + t) * head_dim + d];
+            }
+        }
+    }
+
+    int32_t *d_vin = nullptr, *d_vout = nullptr, *d_meta = nullptr, *d_emit = nullptr;
+    int32_t *d_bslots = nullptr, *d_bpos = nullptr, *d_mt = nullptr, *d_emb = nullptr;
+    float *d_src_kv = nullptr, *d_ring = nullptr;
+    cudaMalloc(&d_vin, total * sizeof(int32_t));
+    cudaMalloc(&d_vout, total * sizeof(int32_t));
+    cudaMalloc(&d_meta, 32 * sizeof(int32_t));
+    cudaMalloc(&d_emit, 16 * sizeof(int32_t));
+    cudaMalloc(&d_bslots, 24 * sizeof(int32_t));
+    cudaMalloc(&d_bpos, S * next_L * sizeof(int32_t));
+    cudaMalloc(&d_mt, S * (next_L + 1) * sizeof(int32_t));
+    cudaMalloc(&d_emb, S * next_L * sizeof(int32_t));
+    cudaMalloc(&d_src_kv, h_src_kv.size() * sizeof(float));
+    cudaMalloc(&d_ring, h_kv_ring_ref.size() * sizeof(float));
+
+    std::vector<float> h_ring_init(h_kv_ring_ref.size(), kSentinel);
+    cudaMemcpy(d_vin, h_verify_in, total * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_vout, h_verify_out, total * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_meta, h_seq_meta, 32 * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemset(d_bslots, 0, 24 * sizeof(int32_t));
+    cudaMemset(d_mt, 0x7f, S * (next_L + 1) * sizeof(int32_t));
+    cudaMemcpy(d_src_kv, h_src_kv.data(), h_src_kv.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ring, h_ring_init.data(), h_ring_init.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+    ink::cuda_gguf::launch_batch_verify_accept_prepare_draft(
+        d_vin, d_vout, d_meta, d_emit, d_bslots, d_bpos, d_mt, d_emb, S, next_L, mask_tok, 0);
+    ink::cuda_gguf::launch_dspark_kv_ring_write_ragged_dcount(
+        d_src_kv, d_ring, d_meta, d_emit, S, max_L, n_swa, head_dim, 0);
+    EXPECT_TRUE(cudaDeviceSynchronize() == cudaSuccess);
+
+    int32_t got_emit[S] = {}, got_bslots[24] = {}, got_bpos[S * next_L] = {};
+    int32_t got_mt[S * (next_L + 1)] = {}, got_emb[S * next_L] = {};
+    std::vector<float> got_ring(h_kv_ring_ref.size());
+    cudaMemcpy(got_emit, d_emit, S * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(got_bslots, d_bslots, 24 * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(got_bpos, d_bpos, S * next_L * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(got_mt, d_mt, S * (next_L + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(got_emb, d_emb, S * next_L * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(got_ring.data(), d_ring, got_ring.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+    for (uint32_t s = 0; s < S; ++s) {
+        EXPECT_TRUE(got_emit[s] == ref_emitted[s]);
+        EXPECT_TRUE(got_bslots[s] == ref_batch_slots[s]);
+        EXPECT_TRUE(got_bslots[16 + s] == ref_batch_slots[16 + s]);
+    }
+    for (uint32_t i = 0; i < S * next_L; ++i) {
+        EXPECT_TRUE(got_bpos[i] == ref_batch_pos[i]);
+        EXPECT_TRUE(got_emb[i] == ref_embed[i]);
+    }
+    for (uint32_t i = 0; i < S * (next_L + 1); ++i) {
+        EXPECT_TRUE(got_mt[i] == ref_markov[i]);
+    }
+    for (size_t i = 0; i < h_kv_ring_ref.size(); ++i) {
+        EXPECT_TRUE(got_ring[i] == h_kv_ring_ref[i]);
+    }
+
+    cudaFree(d_vin); cudaFree(d_vout); cudaFree(d_meta); cudaFree(d_emit);
+    cudaFree(d_bslots); cudaFree(d_bpos); cudaFree(d_mt); cudaFree(d_emb);
+    cudaFree(d_src_kv); cudaFree(d_ring);
+}
+
 int main() {
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
@@ -2818,6 +2966,7 @@ int main() {
     run_test("test_cuda_kv_and_comp_raw_ring_wraparound", test_cuda_kv_and_comp_raw_ring_wraparound);
     run_test("test_cuda_ds_slot_state_export_import_roundtrip", test_cuda_ds_slot_state_export_import_roundtrip);
     run_test("test_cuda_batch_prefill_comp_long_context_parity", test_cuda_batch_prefill_comp_long_context_parity);
+    run_test("test_cuda_batch_verify_accept_and_ragged_dspark_kv_commit_parity", test_cuda_batch_verify_accept_and_ragged_dspark_kv_commit_parity);
     printf("GGUF CUDA kernel tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

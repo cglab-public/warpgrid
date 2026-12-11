@@ -471,6 +471,16 @@ void launch_dspark_kv_ring_write_dcount(const float* src_kv, float* kv_ring_slot
                                         const int32_t* d_count, uint32_t max_count,
                                         uint32_t start_pos, uint32_t n_swa, uint32_t head_dim,
                                         cudaStream_t stream);
+void launch_batch_verify_accept_prepare_draft(const int32_t* d_verify_in, const int32_t* d_verify_out,
+                                              const int32_t* d_seq_meta, int32_t* d_out_emitted,
+                                              int32_t* d_batch_slots, int32_t* d_batch_pos,
+                                              int32_t* d_markov_toks, int32_t* d_embed_toks,
+                                              uint32_t S, uint32_t next_L, int32_t mask_token_id,
+                                              cudaStream_t stream);
+void launch_dspark_kv_ring_write_ragged_dcount(const float* src_kv, float* kv_ring_base,
+                                               const int32_t* d_seq_meta, const int32_t* d_emitted,
+                                               uint32_t S, uint32_t max_L, uint32_t n_swa,
+                                               uint32_t head_dim, cudaStream_t stream);
 
 // Fused 1-kernel mHC boundary (T <= 8, hc_mult == 4, BF16 hc_fn): GEMV + Sinkhorn hc_mixes with self-resetting atomic ticket.
 void launch_gemv_xbf16_hc_mixes(const uint16_t* streams, const uint8_t* fn_bf16,

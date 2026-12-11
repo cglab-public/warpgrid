@@ -88,6 +88,10 @@ struct DeepSeekV41Model : public ModelBackend {
     void forward_batch_verify_ragged_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         const int32_t* h_lens, int B, int32_t* h_out_tokens) override;
+    bool forward_batch_verify_ragged_commit_draft(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int B, int next_L,
+        int32_t* h_verify_out, int32_t* h_next_drafts, float* h_next_probs) override;
     bool supports_sampled_verify() const override { return true; }
     void draft_tokens_sampled(
         int32_t anchor_tok, int anchor_pos, int num_draft,

@@ -639,6 +639,9 @@ struct DeepSeekV41Model::Impl {
     int32_t* d_verify_emitted = nullptr;
     int32_t* h_embed_toks_pin = nullptr;
     int32_t* h_verify_in_pin = nullptr;
+    int32_t* h_verify_out_pin = nullptr;
+    float* h_conf_probs_pin = nullptr;
+    bool batch_chained_active = false;
     int chained_draft_B = 0;
     int32_t* chained_next_drafts_out = nullptr;
     float* chained_next_probs_out = nullptr;
@@ -692,6 +695,8 @@ struct DeepSeekV41Model::Impl {
         if (h_hidden_pin) cudaFreeHost(h_hidden_pin);
         if (h_embed_toks_pin) cudaFreeHost(h_embed_toks_pin);
         if (h_verify_in_pin) cudaFreeHost(h_verify_in_pin);
+        if (h_verify_out_pin) cudaFreeHost(h_verify_out_pin);
+        if (h_conf_probs_pin) cudaFreeHost(h_conf_probs_pin);
         if (h_tree_pos_pin) cudaFreeHost(h_tree_pos_pin);
         if (h_tree_mask_pin) cudaFreeHost(h_tree_mask_pin);
         if (h_tree_parent_pin) cudaFreeHost(h_tree_parent_pin);
@@ -3736,14 +3741,16 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     impl_->b_commit_meta = impl_->alloc_dev<int32_t>(96);
     impl_->d_pos_slot = impl_->alloc_dev<int32_t>(3);
     impl_->d_embed_toks = impl_->alloc_dev<int32_t>(std::max<size_t>(32u, Tmax));
-    impl_->d_verify_in = impl_->alloc_dev<int32_t>(16);
-    impl_->d_verify_emitted = impl_->alloc_dev<int32_t>(4);
+    impl_->d_verify_in = impl_->alloc_dev<int32_t>(32);
+    impl_->d_verify_emitted = impl_->alloc_dev<int32_t>(16);
     impl_->d_tree_pos = impl_->alloc_dev<int32_t>(8);
     impl_->d_tree_mask = impl_->alloc_dev<uint8_t>(8);
     impl_->d_tree_parent = impl_->alloc_dev<int32_t>(8);
     cuda_check(cudaHostAlloc(&impl_->h_pos_slot_pin, 3 * sizeof(int32_t), cudaHostAllocDefault), "cudaHostAlloc pos_slot");
     cuda_check(cudaHostAlloc(&impl_->h_embed_toks_pin, 32 * sizeof(int32_t), cudaHostAllocDefault), "cudaHostAlloc embed_toks");
-    cuda_check(cudaHostAlloc(&impl_->h_verify_in_pin, 16 * sizeof(int32_t), cudaHostAllocDefault), "cudaHostAlloc verify_in");
+    cuda_check(cudaHostAlloc(&impl_->h_verify_in_pin, 32 * sizeof(int32_t), cudaHostAllocDefault), "cudaHostAlloc verify_in");
+    cuda_check(cudaHostAlloc(&impl_->h_verify_out_pin, 32 * sizeof(int32_t), cudaHostAllocDefault), "cudaHostAlloc verify_out");
+    cuda_check(cudaHostAlloc(&impl_->h_conf_probs_pin, 48 * sizeof(float), cudaHostAllocDefault), "cudaHostAlloc conf_probs");
     cuda_check(cudaHostAlloc(&impl_->h_tree_pos_pin, 8 * sizeof(int32_t), cudaHostAllocDefault), "cudaHostAlloc tree_pos");
     cuda_check(cudaHostAlloc(&impl_->h_tree_mask_pin, 8 * sizeof(uint8_t), cudaHostAllocDefault), "cudaHostAlloc tree_mask");
     impl_->d_sampled_sums = impl_->alloc_dev<SampledRowSummary>(32u);
@@ -4341,6 +4348,15 @@ void DeepSeekV41Model::run_tp_worker() {
             const int32_t* tok_p = (toks.size() >= (size_t)(3 * B)) ? (toks.data() + 2 * B) : nullptr;
             impl_->batch_active_rows = (cmd.start_pos > 0 && cmd.start_pos < B) ? cmd.start_pos : 0;
             forward_batch_decode_greedy(tok_p, slots_p, pos_p, B, nullptr);
+        } else if (cmd.op == DsTpOp::ForwardBatchVerifyCommitDraft) {
+            int S = cmd.T;
+            int next_L = cmd.start_pos;
+            int total = cmd.slot_id;
+            if (S >= 2 && S <= 8 && next_L >= 1 && total >= 2 && toks.size() >= (size_t)(3 * S + total)) {
+                forward_batch_verify_ragged_commit_draft(
+                    toks.data() + 3 * S, toks.data(), toks.data() + S, toks.data() + 2 * S,
+                    S, next_L, nullptr, nullptr, nullptr);
+            }
         } else if (cmd.op == DsTpOp::ForwardBatchPrefill) {
             int total_T = cmd.T;
             int n_reqs = cmd.start_pos;
@@ -6636,6 +6652,209 @@ void DeepSeekV41Model::forward_batch_verify_ragged_greedy(
     }
 }
 
+bool DeepSeekV41Model::forward_batch_verify_ragged_commit_draft(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+    const int32_t* h_lens, int S, int next_L,
+    int32_t* h_verify_out, int32_t* h_next_drafts, float* h_next_probs) {
+    auto& ds = impl_->dspark;
+    if (!ds.loaded || impl_->graphs_disabled || profile_stages || cfg.head_dim != 512 ||
+        impl_->d_embed_bf16 == nullptr || ds.b_precommit_kv == nullptr ||
+        impl_->shexp_stream == nullptr || impl_->b_shexp_xh == nullptr) return false;
+    if (S < 2 || S > 8 || next_L < 1 || next_L > ds.block_size ||
+        S * next_L > 32 || S * next_L > max_batch_tokens || S * (next_L + 1) > 48) return false;
+    if (impl_->lm_head_tp && !ds.markov_tp) return false;
+    if (tp_size > 1 && (!ds.tp_sharded || !impl_->workers_local_embed)) return false;
+    size_t D = (size_t)cfg.hidden_size;
+    if (!ds.fc.is_exl3() || ds.fc.cols > 3u * (uint32_t)D || ds.n_swa <= 0 ||
+        (impl_->lm_head.rows / 128u) < 48u) return false;
+    for (int il = 0; il < ds.num_layers; ++il) {
+        if (!ds.layers[(size_t)il].wkv.is_exl3()) return false;
+    }
+
+    int total = 0;
+    int max_L = 0;
+    int32_t seq_offs[8] = {};
+    for (int s = 0; s < S; ++s) {
+        if (h_lens[s] < 1 || h_lens[s] > 8 || h_slots[s] < 0 || h_slots[s] >= max_slots) return false;
+        seq_offs[s] = total;
+        total += h_lens[s];
+        if (h_lens[s] > max_L) max_L = h_lens[s];
+    }
+    if (total < 2 || total > (int)Impl::kPrecommitCap || total > max_batch_tokens) return false;
+
+    int32_t flat_tokens[32];
+    int32_t flat_slots[32];
+    int32_t flat_pos[32];
+    int off = 0;
+    int min_b = 0;
+    int min_end = h_positions[0] + h_lens[0];
+    int max_b_pos = 0;
+    for (int s = 0; s < S; ++s) {
+        int L = h_lens[s];
+        int end_p = h_positions[s] + L;
+        if (end_p < min_end) {
+            min_end = end_p;
+            min_b = s;
+        }
+        for (int j = 0; j < L; ++j) {
+            flat_tokens[off + j] = h_tokens[off + j];
+            flat_slots[off + j] = h_slots[s];
+            flat_pos[off + j] = h_positions[s] + j;
+            if (flat_pos[off + j] > max_b_pos) max_b_pos = flat_pos[off + j];
+        }
+        off += L;
+    }
+    int bucket = total;
+    if (impl_->is_exl3) {
+        static constexpr int kBuckets[] = {2, 4, 6, 8, 10, 12, 16, 20, 24};
+        int cap = std::min((int)Impl::kPrecommitCap, max_batch_tokens);
+        for (int bk : kBuckets) {
+            if (bk >= total && bk <= cap) {
+                bucket = bk;
+                break;
+            }
+        }
+    }
+    int pad_n = bucket - total;
+    bool can_pad = (pad_n > 0 && min_end + pad_n <= max_seq_len);
+    if (can_pad && cfg.sliding_window > 0) {
+        int sw_lim = cfg.sliding_window + std::max(1, cfg.index_topk);
+        if (max_b_pos + 1 <= sw_lim && min_end + pad_n > sw_lim) can_pad = false;
+    }
+    int run_B = can_pad ? bucket : total;
+    if (run_B > (int)Impl::kPrecommitCap) return false;
+    if (can_pad) {
+        for (int i = total; i < bucket; ++i) {
+            flat_tokens[i] = flat_tokens[0];
+            flat_slots[i] = h_slots[min_b];
+            flat_pos[i] = min_end + (i - total);
+        }
+    }
+    uint32_t batch_topk_cap = (uint32_t)std::max(1, cfg.index_topk);
+    bool batch_skip_indexer = (max_b_pos + 1 <= (int)batch_topk_cap);
+    int bkey = run_B * 2 + (batch_skip_indexer ? 1 : 0);
+    uint32_t dgkey = (uint32_t)S * 16u + (uint32_t)next_L;
+    auto dgit = impl_->draft_batch_graphs.find(dgkey);
+    if (tp_size <= 1 || tp_rank == 0) {
+        if (impl_->batch_graphs.find(bkey) == impl_->batch_graphs.end()) return false;
+        if (dgit == impl_->draft_batch_graphs.end()) return false;
+        if (tp_size > 1) {
+            DsTpStepCmd cmd{};
+            cmd.op = DsTpOp::ForwardBatchVerifyCommitDraft;
+            cmd.T = S;
+            cmd.start_pos = next_L;
+            cmd.slot_id = total;
+            std::vector<int32_t> meta((size_t)(3 * S + total));
+            for (int s = 0; s < S; ++s) {
+                meta[(size_t)s] = h_slots[s];
+                meta[(size_t)(S + s)] = h_positions[s];
+                meta[(size_t)(2 * S + s)] = h_lens[s];
+            }
+            std::memcpy(meta.data() + 3 * S, h_tokens, (size_t)total * sizeof(int32_t));
+            impl_->comm.ctrl.broadcast_cmd(cmd, meta.data(), 3 * S + total);
+        }
+    }
+    if (dgit == impl_->draft_batch_graphs.end()) {
+        throw std::runtime_error("forward_batch_verify_ragged_commit_draft missing draft_batch_graph on worker");
+    }
+
+    struct ChainGuard {
+        Impl* im;
+        ~ChainGuard() {
+            im->batch_chained_active = false;
+            im->batch_active_rows = 0;
+        }
+    } cg{impl_.get()};
+    impl_->batch_chained_active = true;
+    impl_->batch_active_rows = can_pad ? total : 0;
+    forward_batch_decode_greedy(flat_tokens, flat_slots, flat_pos, run_B, nullptr);
+
+    std::memcpy(impl_->h_verify_in_pin, h_tokens, (size_t)total * sizeof(int32_t));
+    cuda_check(cudaMemcpyAsync(impl_->d_verify_in, impl_->h_verify_in_pin, (size_t)total * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, impl_->stream), "copy_batch_chained_verify_in");
+    std::memset(impl_->h_commit_meta_pin, 0, 32 * sizeof(int32_t));
+    for (int s = 0; s < S; ++s) {
+        impl_->h_commit_meta_pin[s] = seq_offs[s];
+        impl_->h_commit_meta_pin[8 + s] = h_lens[s];
+        impl_->h_commit_meta_pin[16 + s] = h_slots[s];
+        impl_->h_commit_meta_pin[24 + s] = h_positions[s];
+    }
+    cuda_check(cudaMemcpyAsync(impl_->b_commit_meta, impl_->h_commit_meta_pin, 32 * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, impl_->stream), "copy_batch_chained_meta");
+
+    cuda_gguf::launch_batch_verify_accept_prepare_draft(
+        impl_->d_verify_in, impl_->b_argmax, impl_->b_commit_meta, impl_->d_verify_emitted,
+        impl_->b_batch_slots, impl_->b_batch_pos, ds.b_markov_toks, impl_->d_embed_toks,
+        (uint32_t)S, (uint32_t)next_L, ds.mask_token_id, impl_->stream);
+
+    if ((tp_size <= 1 || tp_rank == 0) && h_verify_out != nullptr) {
+        cuda_check(cudaMemcpyAsync(impl_->h_verify_out_pin, impl_->b_argmax, (size_t)total * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, impl_->stream), "copy_batch_chained_verify_out");
+    }
+
+    for (int il = 0; il < ds.num_layers; ++il) {
+        const float* src_kv = ds.b_precommit_kv + (size_t)il * Impl::kPrecommitCap * (size_t)ds.head_dim;
+        cuda_gguf::launch_dspark_kv_ring_write_ragged_dcount(
+            src_kv, ds.kv_rings[(size_t)il], impl_->b_commit_meta, impl_->d_verify_emitted,
+            (uint32_t)S, (uint32_t)max_L, (uint32_t)ds.n_swa, (uint32_t)ds.head_dim, impl_->stream);
+    }
+
+    uint32_t V = (uint32_t)cfg.vocab_size;
+    int draft_total = S * next_L;
+    cuda_gguf::launch_embed_bf16_to_f32(
+        impl_->d_embed_bf16, impl_->d_embed_toks, impl_->b_hidden,
+        (uint32_t)draft_total, (uint32_t)D, V, impl_->stream);
+    if (ds.tp_sharded) impl_->check_rdma_ok();
+    cuda_check(cudaGraphLaunch(dgit->second, impl_->stream), "chained_draft_batch_graph_launch");
+    if (impl_->lm_head_tp && ds.markov_tp) {
+        impl_->run_dspark_markov_tp(S, next_L, (uint32_t)D, V, nullptr, true);
+    }
+
+    if (tp_size > 1 && tp_rank > 0) {
+        cuda_check(cudaStreamSynchronize(impl_->stream), "chained_batch_worker_sync");
+        impl_->check_rdma_ok();
+        return true;
+    }
+
+    bool copied_conf = false;
+    if (h_next_probs != nullptr) {
+        if (ds.conf_w != nullptr && ds.b_conf_probs != nullptr) {
+            const uint16_t* w1 = reinterpret_cast<const uint16_t*>(ds.markov_w1.ptr);
+            cuda_gguf::launch_dspark_confidence_f16(
+                impl_->b_hidden, w1, ds.conf_w, ds.b_markov_toks, ds.b_conf_probs,
+                (uint32_t)S, (uint32_t)next_L, (uint32_t)D, (uint32_t)ds.markov_rank, V, impl_->stream);
+            cuda_check(cudaMemcpyAsync(impl_->h_conf_probs_pin, ds.b_conf_probs,
+                                       (size_t)draft_total * sizeof(float),
+                                       cudaMemcpyDeviceToHost, impl_->stream), "copy_chained_batch_conf");
+            copied_conf = true;
+        } else {
+            for (int i = 0; i < draft_total; ++i) h_next_probs[i] = 0.5f;
+        }
+    }
+    if (h_next_drafts != nullptr) {
+        cuda_check(cudaMemcpyAsync(impl_->h_markov_pin, ds.b_markov_toks,
+                                   (size_t)(S * (next_L + 1)) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, impl_->stream), "copy_chained_batch_drafts");
+    }
+    cuda_check(cudaStreamSynchronize(impl_->stream), "forward_batch_verify_chained_sync");
+    impl_->check_rdma_ok();
+
+    if (h_verify_out != nullptr) {
+        std::memcpy(h_verify_out, impl_->h_verify_out_pin, (size_t)total * sizeof(int32_t));
+    }
+    if (copied_conf && h_next_probs != nullptr) {
+        std::memcpy(h_next_probs, impl_->h_conf_probs_pin, (size_t)draft_total * sizeof(float));
+    }
+    if (h_next_drafts != nullptr) {
+        for (int s = 0; s < S; ++s) {
+            for (int i = 0; i < next_L; ++i) {
+                h_next_drafts[s * next_L + i] = impl_->h_markov_pin[s * (next_L + 1) + i + 1];
+            }
+        }
+    }
+    return true;
+}
+
 void DeepSeekV41Model::forward_batch_verify_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int L, int32_t* h_out_tokens) {
@@ -8696,7 +8915,7 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
     impl_->dspark_precommitted_pos = -1;
     impl_->dspark_precommitted_slot = -1;
     impl_->dspark_batch_precommitted_B = 0;
-    if (tp_size > 1 && tp_rank == 0) {
+    if (tp_size > 1 && tp_rank == 0 && !impl_->batch_chained_active) {
         DsTpStepCmd cmd{};
         cmd.op = DsTpOp::ForwardBatchDecode;
         cmd.T = B;
@@ -9261,7 +9480,8 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
             }
             cuda_gguf::launch_rmsnorm(impl_->b_hidden, impl_->output_norm, impl_->b_norm, (uint32_t)B, (uint32_t)D, cfg.rms_norm_eps, impl_->stream);
             if (impl_->lm_head_tp) {
-                impl_->run_lm_head_argmax_tp((uint32_t)B, impl_->b_argmax);
+                bool sym_lm = (tp_size > 1 && impl_->dspark.loaded && impl_->dspark.tp_sharded);
+                impl_->run_lm_head_argmax_tp((uint32_t)B, impl_->b_argmax, sym_lm);
             } else {
                 uint32_t V = (uint32_t)cfg.vocab_size;
                 impl_->run_linear(impl_->lm_head, impl_->b_norm, impl_->b_batch_logits, (uint32_t)B);
@@ -9349,6 +9569,10 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
     }
     if (!ran_graph) {
         emit_batch_range(0, cfg.num_hidden_layers, true, true, true);
+    }
+    if (impl_->batch_chained_active) {
+        impl_->dspark_batch_precommitted_B = 0;
+        return;
     }
 
     auto mark_batch_precommit = [&]() {

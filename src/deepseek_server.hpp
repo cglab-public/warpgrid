@@ -346,6 +346,18 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         float c1_cached_probs[8] = {};
         int32_t c1_cached_sib_drafts[3][3] = {};
         float c1_cached_sib_probs[5] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+        int batch_cached_B = 0;
+        int batch_cached_L = 0;
+        const void* batch_cached_reqs[8] = {};
+        int32_t batch_cached_slots[8] = {};
+        int32_t batch_cached_pos[8] = {};
+        int32_t batch_cached_anchors[8] = {};
+        int32_t batch_cached_drafts[48] = {};
+        float batch_cached_probs[48] = {};
+        auto invalidate_batch_draft_cache = [&]() {
+            batch_cached_B = 0;
+            batch_cached_L = 0;
+        };
 
         while (!stop_worker_) {
             // 1. Admit pending requests into free slots using cross-slot paged RadixPrefixCache!
@@ -531,6 +543,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     active.erase(active.begin() + (ptrdiff_t)idx);
                     continue;
                 }
+                invalidate_batch_draft_cache();
                 if (r->slot_id == 0) {
                     c1_cached_B = 0;
                     c1_cached_req = nullptr;
@@ -781,6 +794,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 active[0]->slot_id == 0 && active[0]->dspark_ready && model_.draft_k > 0 &&
                 (active[0]->temperature <= 0.0f || model_.supports_sampled_verify()))
             {
+                invalidate_batch_draft_cache();
                 auto& r = active[0];
                 if (r->cancelled) {
                     r->mark_done();
@@ -1162,7 +1176,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     using BClk = std::chrono::steady_clock;
                     auto t_batch_round0 = BClk::now();
                     int total_v_used = 0;
+                    bool batch_chained = false;
                     if (any_sampled) {
+                        invalidate_batch_draft_cache();
                         int L = batch_k + 1;
                         total_v_used = B * L;
                         float temps[8], top_ps[8];
@@ -1198,7 +1214,26 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         }();
                         auto bt0 = t_batch_round0;
                         int32_t flat_drafts[48];
-                        model_.draft_tokens_batch_with_conf(h_anchors, h_pos, h_slots, B, draft_L, flat_drafts, flat_probs);
+                        bool used_cached_batch_draft = (batch_cached_B == B && batch_cached_L == draft_L);
+                        if (used_cached_batch_draft) {
+                            for (int b = 0; b < B; ++b) {
+                                if (batch_cached_reqs[b] != active[b].get() ||
+                                    batch_cached_slots[b] != h_slots[b] ||
+                                    batch_cached_pos[b] != h_pos[b] ||
+                                    batch_cached_anchors[b] != h_anchors[b]) {
+                                    used_cached_batch_draft = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (used_cached_batch_draft) {
+                            std::memcpy(flat_drafts, batch_cached_drafts, (size_t)(B * draft_L) * sizeof(int32_t));
+                            std::memcpy(flat_probs, batch_cached_probs, (size_t)(B * draft_L) * sizeof(float));
+                            invalidate_batch_draft_cache();
+                        } else {
+                            invalidate_batch_draft_cache();
+                            model_.draft_tokens_batch_with_conf(h_anchors, h_pos, h_slots, B, draft_L, flat_drafts, flat_probs);
+                        }
                         auto bt1 = kBatchSpecTiming ? BClk::now() : BClk::time_point{};
                         float surv[8][8];
                         int k_alloc[8] = {};
@@ -1262,15 +1297,24 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         }
                         total_v_used = off;
                         auto bt2 = kBatchSpecTiming ? BClk::now() : BClk::time_point{};
-                        model_.forward_batch_verify_ragged_greedy(verify_in, h_slots, h_pos, h_lens, B, verify_out);
+                        if (B >= 2 && B <= 8 && draft_L >= 1 && B * draft_L <= 32 && B * (draft_L + 1) <= 48 &&
+                            total_v_used <= 24) {
+                            batch_chained = model_.forward_batch_verify_ragged_commit_draft(
+                                verify_in, h_slots, h_pos, h_lens, B, draft_L,
+                                verify_out, batch_cached_drafts, batch_cached_probs);
+                        }
+                        if (!batch_chained) {
+                            model_.forward_batch_verify_ragged_greedy(verify_in, h_slots, h_pos, h_lens, B, verify_out);
+                        }
                         if (kBatchSpecTiming) {
                             auto bt3 = BClk::now();
                             double d_ms = std::chrono::duration<double, std::milli>(bt1 - bt0).count();
                             double v_ms = std::chrono::duration<double, std::milli>(bt3 - bt2).count();
-                            fprintf(stderr, "[spec-batch] B=%d draft_L=%d total_v=%d draft=%.2fms verify=%.2fms\n",
-                                    B, draft_L, off, d_ms, v_ms);
+                            fprintf(stderr, "[spec-batch] B=%d draft_L=%d total_v=%d chained=%d cached=%d draft=%.2fms verify=%.2fms\n",
+                                    B, draft_L, off, batch_chained ? 1 : 0, used_cached_batch_draft ? 1 : 0, d_ms, v_ms);
                         }
                     } else {
+                        invalidate_batch_draft_cache();
                         int L = batch_k + 1;
                         total_v_used = B * L;
                         if (B >= 2) {
@@ -1301,6 +1345,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     int n_commit = 0;
                     int fb_prob_offs[8] = {}, fb_k[8] = {}, fb_acc[8] = {}, fb_slots[8] = {};
                     int n_fb = 0;
+                    bool any_finished = false;
                     for (int b = B - 1; b >= 0; --b) {
                         auto& r = active[b];
                         int off_b = h_offs[b];
@@ -1359,13 +1404,37 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         r->pos += emitted;
                         publish_slot(r);
                         if (done || r->generated >= r->max_tokens) {
+                            any_finished = true;
                             r->mark_done();
                             release_slot(r->slot_id);
                             active.erase(active.begin() + b);
                         }
                     }
-                    if (n_commit > 0) {
+                    if (!batch_chained && n_commit > 0) {
                         model_.commit_dspark_context_batch(commit_counts, commit_pos, commit_slots, commit_offs, n_commit);
+                    }
+                    if (batch_chained && !any_finished && (int)active.size() == B) {
+                        bool cache_ok = true;
+                        for (int b = 0; b < B; ++b) {
+                            if (active[b]->cancelled || active[b]->pos + draft_L >= model_.max_seq_len) {
+                                cache_ok = false;
+                                break;
+                            }
+                        }
+                        if (cache_ok) {
+                            batch_cached_B = B;
+                            batch_cached_L = draft_L;
+                            for (int b = 0; b < B; ++b) {
+                                batch_cached_reqs[b] = active[b].get();
+                                batch_cached_slots[b] = active[b]->slot_id;
+                                batch_cached_pos[b] = active[b]->pos;
+                                batch_cached_anchors[b] = active[b]->last_tok;
+                            }
+                        } else {
+                            invalidate_batch_draft_cache();
+                        }
+                    } else {
+                        invalidate_batch_draft_cache();
                     }
                     if (use_conf_ragged && n_fb > 0) {
                         double batch_round_ms = std::chrono::duration<double, std::milli>(
@@ -1384,6 +1453,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             // 4. Parallel continuous-batching decode step across ALL ready-to-decode sequences!
             // When prefilling slots are interleaved, run up to 4 decode steps per chunk so newly
             // finished cache-hit requests emit their first visible token immediately and stream smoothly.
+            invalidate_batch_draft_cache();
             int decode_burst = any_prefilling ? 4 : 1;
             for (int step = 0; step < decode_burst; ++step) {
                 std::vector<size_t> batch_idx;

@@ -12780,6 +12780,267 @@ int main() {
         EXPECT_EQ(cr2.status, 200);
         EXPECT_EQ(model->forward_logits_decode_calls.load(), 0);
     });
+
+    run_test("test_deepseek_server_batched_chained_verify_parity", []() {
+        struct MockRaggedChainedBackend : public ink::ModelBackend {
+            bool enable_chained = false;
+            int32_t tok_eos = 130;
+            int32_t tok_think_end = 135;
+            std::atomic<int> draft_batch_calls{0};
+            std::atomic<int> ragged_unchained_calls{0};
+            std::atomic<int> ragged_chained_calls{0};
+            std::atomic<int> commit_batch_calls{0};
+            std::atomic<int> max_batch_seen{0};
+            int slot_tag[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+            int slot_prompt_len[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            std::vector<int> slot_dspark_positions[8];
+
+            MockRaggedChainedBackend(bool chained) : enable_chained(chained) {
+                max_slots = 4;
+                max_seq_len = 2048;
+                max_batch_tokens = 512;
+                num_kv_blocks = 64;
+                num_snapshots = 0;
+                draft_k = 6;
+            }
+            std::string arch_name() const override { return "deepseek_v41_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int sid) override {
+                if (sid >= 0 && sid < 8) {
+                    slot_tag[sid] = -1;
+                    slot_prompt_len[sid] = 0;
+                    slot_dspark_positions[sid].clear();
+                }
+            }
+            int max_dspark_slots() const override { return 4; }
+            int max_batch_verify_tokens() const override { return 24; }
+            bool has_dspark_confidence() const override { return true; }
+            SlotPrefixCacheInfo slot_prefix_cache_info() const override {
+                SlotPrefixCacheInfo info{};
+                info.enabled = false;
+                return info;
+            }
+            int32_t target_tok_for(int sid, int pos) const {
+                int tag = (sid >= 0 && sid < 8 && slot_tag[sid] >= 0) ? slot_tag[sid] : 0;
+                int gen_idx = pos - slot_prompt_len[sid];
+                // Tag 0 hits early EOS at gen_idx == 5; tags 1..3 continue for different lengths.
+                if (tag == 0 && gen_idx >= 5) return tok_eos;
+                if (gen_idx < 0) return tok_think_end;
+                static const char kAlpha[17] = "ABCDEFGHIJKLMNOP";
+                return (int32_t)kAlpha[(tag * 5 + gen_idx * 3 + 1) & 15];
+            }
+            int32_t draft_tok_for(int sid, int pos, int j) const {
+                // Match target on positions where (pos + j) % 3 != 2 so we get a mix of 0, partial, and full accepts.
+                int32_t tgt = target_tok_for(sid, pos + j);
+                if (((pos + j) % 3) == 2) return (int32_t)'Z';
+                return tgt;
+            }
+            void detect_tag(const int32_t* toks, int T, int sid) {
+                if (sid < 0 || sid >= 8) return;
+                for (int i = 0; i < T; ++i) {
+                    if (toks[i] >= (int32_t)'0' && toks[i] <= (int32_t)'3') {
+                        slot_tag[sid] = toks[i] - (int32_t)'0';
+                    }
+                }
+            }
+            int32_t forward_and_greedy(const int32_t* toks, int T, int pos, int sid) override {
+                if (pos == 0 && sid >= 0 && sid < 8) {
+                    detect_tag(toks, T, sid);
+                    slot_prompt_len[sid] = T;
+                }
+                return target_tok_for(sid, pos + T - 1);
+            }
+            bool forward_batch_prefill_greedy(
+                const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+                const int32_t* h_lens, int n_reqs, int32_t* h_out_tokens) override {
+                int off = 0;
+                for (int r = 0; r < n_reqs; ++r) {
+                    int sid = h_slots[r];
+                    if (h_positions[r] == 0 && sid >= 0 && sid < 8) {
+                        detect_tag(h_tokens + off, h_lens[r], sid);
+                        slot_prompt_len[sid] = h_lens[r];
+                    }
+                    h_out_tokens[r] = target_tok_for(sid, h_positions[r] + h_lens[r] - 1);
+                    off += h_lens[r];
+                }
+                return true;
+            }
+            void forward_verify_greedy(const int32_t*, int T, int start_pos, int32_t* h_out_tokens) override {
+                for (int j = 0; j < T; ++j) h_out_tokens[j] = target_tok_for(0, start_pos + j);
+            }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t* h_slots, const int32_t* h_positions,
+                                             int B, int32_t* h_out_tokens) override {
+                for (int b = 0; b < B; ++b) h_out_tokens[b] = target_tok_for(h_slots[b], h_positions[b]);
+            }
+            void forward_batch_verify_greedy(const int32_t*, const int32_t* h_slots, const int32_t* h_positions,
+                                             int B, int L, int32_t* h_out_tokens) override {
+                for (int b = 0; b < B; ++b) {
+                    for (int j = 0; j < L; ++j) {
+                        h_out_tokens[b * L + j] = target_tok_for(h_slots[b], h_positions[b] + j);
+                    }
+                }
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(160, -10.0f);
+                logits[(size_t)tok_eos] = 10.0f;
+            }
+            void draft_tokens(int32_t, int anchor_pos, int num_draft, int32_t* out, int sid) override {
+                for (int j = 0; j < num_draft; ++j) out[j] = draft_tok_for(sid, anchor_pos, j);
+            }
+            void draft_tokens_batch_with_conf(const int32_t*, const int32_t* anchor_pos,
+                                              const int32_t* slots, int S, int num_draft,
+                                              int32_t* h_out_drafts, float* h_out_probs) override {
+                draft_batch_calls.fetch_add(1, std::memory_order_relaxed);
+                for (int s = 0; s < S; ++s) {
+                    for (int j = 0; j < num_draft; ++j) {
+                        h_out_drafts[s * num_draft + j] = draft_tok_for(slots[s], anchor_pos[s], j);
+                        if (h_out_probs) h_out_probs[s * num_draft + j] = 0.88f - 0.08f * (float)j;
+                    }
+                }
+            }
+            void commit_dspark_context(int count, int start_pos, int sid, int) override {
+                if (sid >= 0 && sid < 8) {
+                    for (int i = 0; i < count; ++i) slot_dspark_positions[sid].push_back(start_pos + i);
+                }
+            }
+            void commit_dspark_context_batch(const int32_t* h_counts, const int32_t* h_start_pos,
+                                             const int32_t* h_slots, const int32_t*, int B) override {
+                commit_batch_calls.fetch_add(1, std::memory_order_relaxed);
+                for (int b = 0; b < B; ++b) {
+                    int sid = h_slots[b];
+                    if (sid >= 0 && sid < 8) {
+                        for (int i = 0; i < h_counts[b]; ++i) slot_dspark_positions[sid].push_back(h_start_pos[b] + i);
+                    }
+                }
+            }
+            void forward_batch_verify_ragged_greedy(
+                const int32_t*, const int32_t* h_slots, const int32_t* h_positions,
+                const int32_t* h_lens, int B, int32_t* h_out_tokens) override {
+                ragged_unchained_calls.fetch_add(1, std::memory_order_relaxed);
+                int prev = max_batch_seen.load(std::memory_order_relaxed);
+                while (B > prev && !max_batch_seen.compare_exchange_weak(prev, B)) {}
+                int off = 0;
+                for (int b = 0; b < B; ++b) {
+                    for (int j = 0; j < h_lens[b]; ++j) {
+                        h_out_tokens[off + j] = target_tok_for(h_slots[b], h_positions[b] + j);
+                    }
+                    off += h_lens[b];
+                }
+            }
+            bool forward_batch_verify_ragged_commit_draft(
+                const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+                const int32_t* h_lens, int B, int next_L,
+                int32_t* h_verify_out, int32_t* h_next_drafts, float* h_next_probs) override {
+                if (!enable_chained) return false;
+                ragged_chained_calls.fetch_add(1, std::memory_order_relaxed);
+                int prev = max_batch_seen.load(std::memory_order_relaxed);
+                while (B > prev && !max_batch_seen.compare_exchange_weak(prev, B)) {}
+                int off = 0;
+                for (int b = 0; b < B; ++b) {
+                    int L = h_lens[b];
+                    for (int j = 0; j < L; ++j) {
+                        h_verify_out[off + j] = target_tok_for(h_slots[b], h_positions[b] + j);
+                    }
+                    int k = L - 1;
+                    int acc = 0;
+                    for (int j = 0; j < k; ++j) {
+                        if (h_verify_out[off + j] == h_tokens[off + j + 1]) ++acc;
+                        else break;
+                    }
+                    int emitted = acc + 1;
+                    int sid = h_slots[b];
+                    if (sid >= 0 && sid < 8) {
+                        for (int i = 0; i < emitted; ++i) slot_dspark_positions[sid].push_back(h_positions[b] + i);
+                    }
+                    int next_pos = h_positions[b] + emitted;
+                    for (int j = 0; j < next_L; ++j) {
+                        h_next_drafts[b * next_L + j] = draft_tok_for(sid, next_pos, j);
+                        if (h_next_probs) h_next_probs[b * next_L + j] = 0.88f - 0.08f * (float)j;
+                    }
+                    off += L;
+                }
+                return true;
+            }
+        };
+
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+        tok->think_end_id = tok_think_end;
+
+        struct RunOut {
+            std::string content[4];
+            std::string finish[4];
+            int draft_calls = 0;
+            int chained_calls = 0;
+            int unchained_calls = 0;
+            int max_b = 0;
+        };
+        auto run_batch = [&](bool chained, RunOut& out) {
+            auto* m = new MockRaggedChainedBackend(chained);
+            m->tok_eos = tok_eos;
+            m->tok_think_end = tok_think_end;
+            int port = cov::start_server<MockRaggedChainedBackend>([&](int p) {
+                return new ink::DeepSeekOpenAIServer(*m, *tok, "ds-chained-batch", p);
+            });
+            EXPECT_TRUE(port > 0);
+            const char* prompts[4] = {"tag0 early eos", "tag1 medium seq", "tag2 longer seq", "tag3 longest seq"};
+            const int max_toks[4] = {18, 12, 16, 20};
+            cov::HttpResp resps[4];
+            std::thread ts[4];
+            for (int i = 0; i < 4; ++i) {
+                ts[i] = std::thread([&, i]() {
+                    std::string extra = "\"temperature\":0.0,\"max_tokens\":" + std::to_string(max_toks[i]);
+                    resps[i] = cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body(prompts[i], extra));
+                });
+            }
+            for (int i = 0; i < 4; ++i) ts[i].join();
+            for (int i = 0; i < 4; ++i) {
+                EXPECT_EQ(resps[i].status, 200);
+                auto j = json::parse(resps[i].body);
+                out.content[i] = j["choices"].arr.at(0)["message"]["content"].as_str();
+                out.finish[i] = j["choices"].arr.at(0)["finish_reason"].as_str();
+            }
+            out.draft_calls = m->draft_batch_calls.load();
+            out.chained_calls = m->ragged_chained_calls.load();
+            out.unchained_calls = m->ragged_unchained_calls.load();
+            out.max_b = m->max_batch_seen.load();
+        };
+
+        RunOut ref{}, ch{};
+        run_batch(false, ref);
+        run_batch(true, ch);
+
+        EXPECT_TRUE(ref.max_b >= 2);
+        EXPECT_TRUE(ch.max_b >= 2);
+        EXPECT_TRUE(ch.chained_calls > 0);
+        EXPECT_EQ(ch.unchained_calls, 0);
+        EXPECT_EQ(ref.finish[0], std::string("stop"));
+        EXPECT_EQ(ch.finish[0], std::string("stop"));
+        for (int i = 0; i < 4; ++i) {
+            EXPECT_EQ(ch.content[i], ref.content[i]);
+            EXPECT_EQ(ch.finish[i], ref.finish[i]);
+            EXPECT_TRUE(!ch.content[i].empty());
+        }
+        // Chained mode must reuse cached next-round batch drafts (strictly fewer unchained draft_batch calls).
+        EXPECT_TRUE(ch.draft_calls < ref.draft_calls);
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

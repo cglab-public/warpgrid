@@ -10042,6 +10042,85 @@ void launch_dspark_kv_ring_write_dcount(const float* src_kv, float* kv_ring_slot
         src_kv, kv_ring_slot, d_count, max_count, start_pos, n_swa, head_dim);
 }
 
+__global__ void k_ds_batch_verify_accept_prepare_draft(const int32_t* __restrict__ d_verify_in,
+                                                       const int32_t* __restrict__ d_verify_out,
+                                                       const int32_t* __restrict__ d_seq_meta,
+                                                       int32_t* __restrict__ d_out_emitted,
+                                                       int32_t* __restrict__ d_batch_slots,
+                                                       int32_t* __restrict__ d_batch_pos,
+                                                       int32_t* __restrict__ d_markov_toks,
+                                                       int32_t* __restrict__ d_embed_toks,
+                                                       uint32_t S, uint32_t next_L, int32_t mask_token_id) {
+    uint32_t s = threadIdx.x;
+    if (s >= S) return;
+    int32_t off = d_seq_meta[s];
+    int32_t L = d_seq_meta[8u + s];
+    int32_t slot = d_seq_meta[16u + s];
+    int32_t start_pos = d_seq_meta[24u + s];
+    int32_t k = (L > 0) ? (L - 1) : 0;
+    int32_t acc = 0;
+    for (int32_t j = 0; j < k; ++j) {
+        if (d_verify_out[off + j] == d_verify_in[off + j + 1]) ++acc;
+        else break;
+    }
+    int32_t emitted = acc + 1;
+    int32_t next_anchor = d_verify_out[off + acc];
+    int32_t next_pos = start_pos + emitted;
+    d_out_emitted[s] = emitted;
+    d_batch_slots[s] = slot;
+    d_batch_slots[16u + s] = next_pos;
+    uint32_t mt_off = s * (next_L + 1u);
+    d_markov_toks[mt_off] = next_anchor;
+    for (uint32_t i = 0u; i < next_L; ++i) {
+        d_batch_pos[s * next_L + i] = next_pos + (int32_t)i;
+        d_embed_toks[s * next_L + i] = (i == 0u) ? next_anchor : mask_token_id;
+        d_markov_toks[mt_off + i + 1u] = 0;
+    }
+}
+
+__global__ void k_ds_dspark_kv_ring_write_ragged_dcount(const float* __restrict__ src_kv,
+                                                        float* __restrict__ kv_ring_base,
+                                                        const int32_t* __restrict__ d_seq_meta,
+                                                        const int32_t* __restrict__ d_emitted,
+                                                        uint32_t S, uint32_t max_L,
+                                                        uint32_t n_swa, uint32_t head_dim) {
+    uint32_t s = blockIdx.z;
+    uint32_t t = blockIdx.y;
+    uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= S || t >= max_L || d >= head_dim) return;
+    uint32_t emitted = (uint32_t)d_emitted[s];
+    if (t >= emitted) return;
+    uint32_t off = (uint32_t)d_seq_meta[s];
+    uint32_t slot = (uint32_t)d_seq_meta[16u + s];
+    uint32_t start_pos = (uint32_t)d_seq_meta[24u + s];
+    uint32_t r = (start_pos + t) % n_swa;
+    size_t dst_idx = ((size_t)slot * (size_t)n_swa + (size_t)r) * (size_t)head_dim + (size_t)d;
+    size_t src_idx = (size_t)(off + t) * (size_t)head_dim + (size_t)d;
+    kv_ring_base[dst_idx] = src_kv[src_idx];
+}
+
+void launch_batch_verify_accept_prepare_draft(const int32_t* d_verify_in, const int32_t* d_verify_out,
+                                              const int32_t* d_seq_meta, int32_t* d_out_emitted,
+                                              int32_t* d_batch_slots, int32_t* d_batch_pos,
+                                              int32_t* d_markov_toks, int32_t* d_embed_toks,
+                                              uint32_t S, uint32_t next_L, int32_t mask_token_id,
+                                              cudaStream_t stream) {
+    if (S == 0u || next_L == 0u) return;
+    k_ds_batch_verify_accept_prepare_draft<<<1, 32, 0, stream>>>(
+        d_verify_in, d_verify_out, d_seq_meta, d_out_emitted,
+        d_batch_slots, d_batch_pos, d_markov_toks, d_embed_toks,
+        S, next_L, mask_token_id);
+}
+
+void launch_dspark_kv_ring_write_ragged_dcount(const float* src_kv, float* kv_ring_base,
+                                               const int32_t* d_seq_meta, const int32_t* d_emitted,
+                                               uint32_t S, uint32_t max_L, uint32_t n_swa,
+                                               uint32_t head_dim, cudaStream_t stream) {
+    if (S == 0u || max_L == 0u || n_swa == 0u || head_dim == 0u) return;
+    k_ds_dspark_kv_ring_write_ragged_dcount<<<dim3((head_dim + 255u) / 256u, max_L, S), 256, 0, stream>>>(
+        src_kv, kv_ring_base, d_seq_meta, d_emitted, S, max_L, n_swa, head_dim);
+}
+
 namespace {
 struct HcMixScratch {
     float* sk_part = nullptr;

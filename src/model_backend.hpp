@@ -181,6 +181,14 @@ public:
         (void)h_verify_out; (void)h_next_drafts; (void)h_next_probs; (void)slot_id;
         return false;
     }
+    virtual bool forward_batch_verify_ragged_commit_draft(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int B, int next_L,
+        int32_t* h_verify_out, int32_t* h_next_drafts, float* h_next_probs) {
+        (void)h_tokens; (void)h_slots; (void)h_positions; (void)h_lens;
+        (void)B; (void)next_L; (void)h_verify_out; (void)h_next_drafts; (void)h_next_probs;
+        return false;
+    }
     struct DraftTreePlan {
         int k_main = 0;
         int len_sib[2] = {0, 0};
