@@ -8,7 +8,8 @@ WarpGrid `v0.8.0` introduces full **DeepSeek-V4.1-Flash** TP=2 CUDA serving (EXL
 - **EXL3 & GGUF Kernels:** Custom EXL3 W4/2.9bpw trellis GEMM/GEMV, FP8 MQA, CSA2 compressed-KV attention, L2-streaming BF16 router GEMV, no-spill register-resident router top-k, and 2-chunk pipelined Direct ibverbs Dual-Rail 400GbE Big-RDMA all-reduce.
 - **DSpark Tree Speculation & Ragged Batch Verify:** First-position sibling tree speculation (`--draft-k 5`), confidence-weighted ragged batch verification, and pending-queue preservation so DSpark stays active when all slots are occupied.
 - **`4 × 300K` KV Ring Buffer:** Ring-buffered SWA KV + CSA2 compressed-KV scratch cuts `4 × 300K` KV memory from `50.16 GiB` down to `4.35 GiB` (`45.81 GiB` saved).
-- **Per-Slot Prefix Caching:** `SlotPrefixCache` with longest-prefix routing, ring-wraparound safety, and DSpark priming preservation (`99.6%` cache hit, `0.38s` TTFT at 28.9K context, `31.69 tok/s` sustained at 43.2K context).
+- **Per-Slot Prefix Caching & Persistent NVMe Spill (`--ssd-cache`):** `SlotPrefixCache` with longest-prefix routing, ring-wraparound safety, and DSpark priming preservation (`99.6%` cache hit, `0.32s` TTFT at 28.9K context, `36.43 tok/s` sustained at 43.2K context), backed by `--ssd-cache` / `--ssd-cache-gb` `.wgds` active-range slot spill/restore (`179.4 MiB` at 70K ctx, `760.3 MiB` at 300K ctx) with TP=2 state broadcast for `> max_slots` multi-developer workloads.
+- **Built-in `/dashboard` Parity:** Full `--dashboard` / `--dashboard-cors-origin`, `/dashboard`, `/status`, and `/metrics` parity across DeepSeek-V4.1, Qwen4, Inkling, and GGUF servers.
 - **Native DSML Tool Calling:** Full DeepSeek-V4.1 chat template, pre-tokenizer sequence, non-special added token handling, DSML prompt rendering, and streaming/non-streaming DSML tool-call parser.
 - **Configurable Router Pruning:** Opt-in `--router-top-p` and `--router-min-k` flags (default off).
 
