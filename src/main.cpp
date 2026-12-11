@@ -1255,7 +1255,8 @@ int main(int argc, char** argv) {
                 return 0;
             }
 
-            ink::DeepSeekOpenAIServer server(*ds, tok, served_name, port, otlp_endpoint, api_key);
+            ink::DeepSeekOpenAIServer server(*ds, tok, served_name, port, otlp_endpoint, api_key,
+                                             dashboard, dashboard_cors_origin);
             server.run();
             return 0;
         }

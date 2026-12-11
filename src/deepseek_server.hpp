@@ -1,5 +1,6 @@
 #pragma once
 #include "auth.hpp"
+#include "dashboard_html.hpp"
 #include "json.hpp"
 #include "model_backend.hpp"
 #include "prefix_cache.hpp"
@@ -31,6 +32,8 @@ class DeepSeekOpenAIServer {
     std::string served_name_;
     int port_;
     std::string api_key_;
+    bool dashboard_enabled_ = false;
+    std::string dashboard_cors_origin_;
     ServerMetrics metrics_;
     OtlpExporter otlp_;
 
@@ -110,6 +113,7 @@ class DeepSeekOpenAIServer {
     static const char* http_status_text(int status) {
         switch (status) {
             case 200: return "OK";
+            case 204: return "No Content";
             case 400: return "Bad Request";
             case 401: return "Unauthorized";
             case 404: return "Not Found";
@@ -126,15 +130,25 @@ class DeepSeekOpenAIServer {
         send_all(fd, hdr + body);
     }
 
-    static void send_json(int fd, int status, const std::string& body) {
-        send_text(fd, status, "application/json", body);
+    static void send_json(int fd, int status, const std::string& body,
+                          const std::string& extra_headers = "") {
+        send_text(fd, status, "application/json", body, extra_headers);
     }
 
-    static void send_unauthorized(int fd) {
+    std::string dashboard_cors_headers() const {
+        if (!dashboard_enabled_ || dashboard_cors_origin_.empty()) return "";
+        if (dashboard_cors_origin_.find_first_of("\r\n") != std::string::npos) return "";
+        return "Access-Control-Allow-Origin: " + dashboard_cors_origin_ + "\r\n"
+               "Vary: Origin\r\n"
+               "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
+               "Access-Control-Allow-Methods: GET, OPTIONS\r\n";
+    }
+
+    static void send_unauthorized(int fd, const std::string& extra_headers = "") {
         send_text(fd, 401, "application/json",
                   "{\"error\":{\"message\":\"Unauthorized: invalid or missing API key\","
                   "\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}",
-                  "WWW-Authenticate: Bearer\r\n");
+                  "WWW-Authenticate: Bearer\r\n" + extra_headers);
     }
 
     static int32_t sample_token(const std::vector<float>& logits, float temp, float top_p, std::mt19937& rng) {
@@ -1571,9 +1585,11 @@ class DeepSeekOpenAIServer {
                     std::string_view req_line = hdrs.substr(0, hdrs.find("\r\n"));
                     bool valid_req_line = parse_request_line(req_line, method, path);
                     if (!api_key_.empty()) {
-                        bool is_pub = valid_req_line && is_public_endpoint(method, path);
+                        bool is_pub = valid_req_line &&
+                            (is_public_endpoint(method, path) ||
+                             is_dashboard_public_path(method, path, dashboard_enabled_));
                         if (!is_pub && !is_request_authorized(hdrs, api_key_)) {
-                            send_unauthorized(fd);
+                            send_unauthorized(fd, dashboard_cors_headers());
                             ::close(fd);
                             return;
                         }
@@ -1587,14 +1603,20 @@ class DeepSeekOpenAIServer {
 
         std::string body = buf.substr(header_end + 4, content_len);
 
-        if (method == "GET" && path == "/health") {
-            send_json(fd, 200, "{\"status\":\"ok\"}");
+        const std::string cors = dashboard_cors_headers();
+        if (dashboard_enabled_ && !dashboard_cors_origin_.empty() && method == "OPTIONS" &&
+            (path == "/status" || path == "/metrics" || path == "/health" || path == "/v1/models")) {
+            send_text(fd, 204, "text/plain", "", cors);
+        } else if (dashboard_enabled_ && method == "GET" && (path == "/dashboard" || path == "/")) {
+            send_text(fd, 200, "text/html; charset=utf-8", kDashboardHtml);
+        } else if (method == "GET" && path == "/health") {
+            send_json(fd, 200, "{\"status\":\"ok\"}", cors);
         } else if (method == "GET" && path == "/status") {
-            send_json(fd, 200, metrics_.format_status_json());
+            send_json(fd, 200, metrics_.format_status_json(), cors);
         } else if (method == "GET" && path == "/metrics") {
-            send_text(fd, 200, "text/plain; version=0.0.4; charset=utf-8", metrics_.format_prometheus());
+            send_text(fd, 200, "text/plain; version=0.0.4; charset=utf-8", metrics_.format_prometheus(), cors);
         } else if (method == "GET" && path == "/v1/models") {
-            send_json(fd, 200, "{\"object\":\"list\",\"data\":[{\"id\":" + json::escape_str(served_name_) + ",\"object\":\"model\"}]}");
+            send_json(fd, 200, "{\"object\":\"list\",\"data\":[{\"id\":" + json::escape_str(served_name_) + ",\"object\":\"model\"}]}", cors);
         } else if (method == "POST" && path == "/v1/chat/completions") {
             try {
                 auto req = json::parse(body);
@@ -1612,12 +1634,15 @@ class DeepSeekOpenAIServer {
 
 public:
     DeepSeekOpenAIServer(ModelBackend& m, Tokenizer& t, std::string name, int port,
-                 std::string otlp_endpoint = "", std::string api_key = "")
+                 std::string otlp_endpoint = "", std::string api_key = "",
+                 bool dashboard_enabled = false, std::string dashboard_cors_origin = "")
         : model_(m),
           tok_(t),
           served_name_(std::move(name)),
           port_(port),
           api_key_(std::move(api_key)),
+          dashboard_enabled_(dashboard_enabled),
+          dashboard_cors_origin_(std::move(dashboard_cors_origin)),
           metrics_(served_name_,
 #ifdef WARPGRID_METAL
                    "metal",
@@ -1648,8 +1673,9 @@ public:
             throw std::runtime_error("bind failed on port " + std::to_string(port_));
         }
         ::listen(sfd, 128);
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s)\n",
-                port_, served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON");
+        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s)\n",
+                port_, served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
+                dashboard_enabled_ ? "ON (/dashboard)" : "OFF");
         while (true) {
             int cfd = ::accept(sfd, nullptr, nullptr);
             if (cfd < 0) continue;
