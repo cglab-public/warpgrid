@@ -726,7 +726,7 @@ class OpenAIServer : public HttpServerBase {
             }
 
             // 3. Single active request on slot 0 with DSpark enabled -> speculative decode!
-            if (!any_prefilling && active.size() == 1 && !has_pending && active[0]->slot_id == 0 &&
+            if (!any_prefilling && active.size() == 1 && (!has_pending || (int)active.size() >= max_slots) && active[0]->slot_id == 0 &&
                 can_use_speculative_slot(active[0]->dspark_ready, model_.draft_k, active[0]->slot_id,
                                          model_.max_dspark_slots(), false, active[0]->temperature))
             {
