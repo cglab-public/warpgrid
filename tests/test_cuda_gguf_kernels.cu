@@ -2503,6 +2503,291 @@ static void test_cuda_indexer_score_topk_multicta_parity() {
     }
 }
 
+static void test_cuda_batch_prefill_comp_long_context_parity() {
+    // Verify batched incremental prefill for 2 concurrent slots at pos > sliding_window
+    // (and > kv_ring_cap wraparound) matches single-request prefill bit-for-bit across
+    // KV FP8 ring write, comp_raw ring + comp_group_reduce, comp_kv FP8 write,
+    // indexer_score_topk, and mqa_sink_comp_attn_fp8.
+    constexpr uint32_t H = 32u;
+    constexpr uint32_t D = 512u;
+    constexpr uint32_t swa = 64u;
+    constexpr uint32_t kv_ring_cap = 128u;
+    constexpr uint32_t cr_ring_cap = 128u;
+    constexpr uint32_t ratio = 4u;
+    constexpr uint32_t topk_cap = 16u;
+    constexpr uint32_t idx_heads = 4u;
+    constexpr uint32_t idx_dim = 64u;
+    constexpr uint32_t max_seq = 512u;
+    constexpr uint32_t max_comp = max_seq / ratio + 16u;
+    constexpr uint32_t n_rot = 64u;
+    constexpr uint32_t n_nope = D - n_rot;
+    constexpr float freq_base = 10000.0f;
+    constexpr float eps = 1e-6f;
+    const float attn_scale = 1.0f / std::sqrt((float)D);
+    const float idx_scale = 1.0f / std::sqrt((float)(idx_dim * idx_heads));
+
+    const uint32_t pos_r[2] = {180u, 214u};
+    const uint32_t len_r[2] = {36u, 28u};
+    const uint32_t off_r[2] = {0u, 36u};
+    const uint32_t total_T = len_r[0] + len_r[1];
+
+    std::vector<float> h_kv_pref[2], h_cr_pref[2], h_sc_pref[2], h_ik_pref[2];
+    std::vector<float> h_kv_suf(total_T * D), h_cr_suf(total_T * D), h_sc_suf(total_T * D);
+    std::vector<float> h_q_suf(total_T * H * D);
+    std::vector<float> h_iq_suf(total_T * idx_heads * idx_dim), h_iw_suf(total_T * idx_heads);
+    std::vector<float> h_norm_w(D), h_sinks(H);
+
+    for (uint32_t d = 0; d < D; ++d) h_norm_w[d] = 0.9f + 0.1f * std::sin((float)d * 0.05f);
+    for (uint32_t h = 0; h < H; ++h) h_sinks[h] = -0.25f + 0.015f * (float)h;
+    for (int r = 0; r < 2; ++r) {
+        h_kv_pref[r].resize((size_t)pos_r[r] * D);
+        h_cr_pref[r].resize((size_t)pos_r[r] * D);
+        h_sc_pref[r].resize((size_t)pos_r[r] * D);
+        uint32_t n_blk = (pos_r[r] + len_r[r]) / ratio;
+        h_ik_pref[r].resize((size_t)n_blk * idx_dim);
+        for (size_t i = 0; i < h_kv_pref[r].size(); ++i) {
+            h_kv_pref[r][i] = 0.22f * std::sin((float)(i + (size_t)r * 777u) * 0.011f);
+            h_cr_pref[r][i] = 0.26f * std::cos((float)(i + (size_t)r * 555u) * 0.013f);
+            h_sc_pref[r][i] = 0.18f * std::sin((float)(i + (size_t)r * 333u) * 0.017f);
+        }
+        for (size_t i = 0; i < h_ik_pref[r].size(); ++i) {
+            h_ik_pref[r][i] = 0.2f * std::sin((float)(i + (size_t)r * 999u) * 0.019f);
+        }
+    }
+    for (size_t i = 0; i < h_kv_suf.size(); ++i) {
+        h_kv_suf[i] = 0.23f * std::cos((float)i * 0.015f + 0.2f);
+        h_cr_suf[i] = 0.27f * std::sin((float)i * 0.019f - 0.1f);
+        h_sc_suf[i] = 0.19f * std::cos((float)i * 0.021f + 0.4f);
+    }
+    for (size_t i = 0; i < h_q_suf.size(); ++i) h_q_suf[i] = 0.14f * std::sin((float)i * 0.007f + 0.3f);
+    for (size_t i = 0; i < h_iq_suf.size(); ++i) h_iq_suf[i] = 0.17f * std::cos((float)i * 0.023f);
+    for (size_t i = 0; i < h_iw_suf.size(); ++i) h_iw_suf[i] = 0.3f + 0.1f * std::sin((float)i * 0.11f);
+
+    auto run_pipeline = [&](bool batched, std::vector<float>& out_all, std::vector<int32_t>& topk_all) {
+        uint8_t *d_kv = nullptr, *d_comp_kv = nullptr;
+        float *d_kv_sc = nullptr, *d_comp_sc = nullptr;
+        float *d_cr_kv = nullptr, *d_cr_sc = nullptr, *d_comp_ik = nullptr;
+        float *d_q = nullptr, *d_kv_in = nullptr, *d_cr_in = nullptr, *d_sc_in = nullptr;
+        float *d_comp_tmp = nullptr, *d_iq = nullptr, *d_iw = nullptr, *d_idx_scores = nullptr;
+        float *d_norm_w = nullptr, *d_sinks = nullptr, *d_out = nullptr;
+        int32_t *d_topk = nullptr;
+
+        size_t slot_kv_elems = (size_t)kv_ring_cap * D;
+        size_t slot_kv_sc_elems = (size_t)kv_ring_cap * 8u;
+        size_t slot_cr_elems = (size_t)cr_ring_cap * D;
+        size_t slot_comp_elems = (size_t)max_comp * D;
+        size_t slot_comp_sc_elems = (size_t)max_comp * 8u;
+        size_t slot_ik_elems = (size_t)max_comp * idx_dim;
+
+        EXPECT_TRUE(cudaMalloc(&d_kv, 2u * slot_kv_elems) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_kv_sc, 2u * slot_kv_sc_elems * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_comp_kv, 2u * slot_comp_elems) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_comp_sc, 2u * slot_comp_sc_elems * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_cr_kv, 2u * slot_cr_elems * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_cr_sc, 2u * slot_cr_elems * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_comp_ik, 2u * slot_ik_elems * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_q, total_T * H * D * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_kv_in, std::max<size_t>(total_T, 256u) * D * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_cr_in, std::max<size_t>(total_T, 256u) * D * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_sc_in, std::max<size_t>(total_T, 256u) * D * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_comp_tmp, max_comp * D * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_iq, total_T * idx_heads * idx_dim * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_iw, total_T * idx_heads * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_idx_scores, total_T * (max_seq + 16u) * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_norm_w, D * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_sinks, H * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_out, total_T * H * D * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_topk, total_T * topk_cap * sizeof(int32_t)) == cudaSuccess);
+
+        EXPECT_TRUE(cudaMemset(d_kv, 0, 2u * slot_kv_elems) == cudaSuccess);
+        EXPECT_TRUE(cudaMemset(d_kv_sc, 0, 2u * slot_kv_sc_elems * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMemset(d_comp_kv, 0, 2u * slot_comp_elems) == cudaSuccess);
+        EXPECT_TRUE(cudaMemset(d_comp_sc, 0, 2u * slot_comp_sc_elems * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMemset(d_cr_kv, 0, 2u * slot_cr_elems * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMemset(d_cr_sc, 0, 2u * slot_cr_elems * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMemset(d_out, 0, total_T * H * D * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMemcpy(d_norm_w, h_norm_w.data(), D * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXPECT_TRUE(cudaMemcpy(d_sinks, h_sinks.data(), H * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        auto copy_ring = [&](float* dst, const float* src, uint32_t pos, uint32_t count) {
+            uint32_t rem = count, p = pos, s_off = 0u;
+            while (rem > 0u) {
+                uint32_t dst_idx = p & (cr_ring_cap - 1u);
+                uint32_t chunk = std::min(rem, cr_ring_cap - dst_idx);
+                EXPECT_TRUE(cudaMemcpy(dst + (size_t)dst_idx * D, src + (size_t)s_off * D,
+                                       (size_t)chunk * D * sizeof(float), cudaMemcpyDeviceToDevice) == cudaSuccess);
+                p += chunk; s_off += chunk; rem -= chunk;
+            }
+        };
+
+        // Populate prefix state for both slots identically in chunks <= kv_ring_cap / 2
+        // (matching real prefill where T <= max_batch_tokens < kv_ring_cap, so ring slots never race).
+        for (int r = 0; r < 2; ++r) {
+            EXPECT_TRUE(cudaMemcpy(d_kv_in, h_kv_pref[r].data(), h_kv_pref[r].size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            ink::cuda_gguf::launch_rope_partial(d_kv_in, pos_r[r], 0u, 1u, 1u, D, n_nope, n_rot, 0u, freq_base, 0);
+            for (uint32_t p = 0u; p < pos_r[r]; p += 64u) {
+                uint32_t ch = std::min(64u, pos_r[r] - p);
+                ink::cuda_gguf::launch_kv_write_fp8(d_kv_in + (size_t)p * D, d_kv + (size_t)r * slot_kv_elems,
+                                                    d_kv_sc + (size_t)r * slot_kv_sc_elems,
+                                                    ch, p, D, 0, kv_ring_cap);
+            }
+            EXPECT_TRUE(cudaMemcpy(d_cr_in, h_cr_pref[r].data(), h_cr_pref[r].size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(d_sc_in, h_sc_pref[r].data(), h_sc_pref[r].size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            for (uint32_t p = 0u; p < pos_r[r]; p += 64u) {
+                uint32_t ch = std::min(64u, pos_r[r] - p);
+                copy_ring(d_cr_kv + (size_t)r * slot_cr_elems, d_cr_in + (size_t)p * D, p, ch);
+                copy_ring(d_cr_sc + (size_t)r * slot_cr_elems, d_sc_in + (size_t)p * D, p, ch);
+                uint32_t fb = p / ratio;
+                uint32_t tb = (p + ch) / ratio;
+                if (tb > fb) {
+                    uint32_t nb = tb - fb;
+                    ink::cuda_gguf::launch_comp_group_reduce(
+                        d_cr_kv + (size_t)r * slot_cr_elems, d_cr_sc + (size_t)r * slot_cr_elems,
+                        d_norm_w, d_comp_tmp, nb, ratio, D, eps, 0, fb * ratio, cr_ring_cap);
+                    ink::cuda_gguf::launch_rope_partial(d_comp_tmp, nb, fb * ratio, ratio, 1u, D, n_nope, n_rot, 0u, freq_base, 0);
+                    ink::cuda_gguf::launch_kv_write_fp8(d_comp_tmp, d_comp_kv + (size_t)r * slot_comp_elems,
+                                                        d_comp_sc + (size_t)r * slot_comp_sc_elems, nb, fb, D, 0);
+                }
+            }
+            EXPECT_TRUE(cudaMemcpy(d_comp_ik + (size_t)r * slot_ik_elems, h_ik_pref[r].data(),
+                                   h_ik_pref[r].size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        }
+
+        // Load suffix inputs
+        EXPECT_TRUE(cudaMemcpy(d_q, h_q_suf.data(), h_q_suf.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXPECT_TRUE(cudaMemcpy(d_kv_in, h_kv_suf.data(), h_kv_suf.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXPECT_TRUE(cudaMemcpy(d_cr_in, h_cr_suf.data(), h_cr_suf.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXPECT_TRUE(cudaMemcpy(d_sc_in, h_sc_suf.data(), h_sc_suf.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXPECT_TRUE(cudaMemcpy(d_iq, h_iq_suf.data(), h_iq_suf.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXPECT_TRUE(cudaMemcpy(d_iw, h_iw_suf.data(), h_iw_suf.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        if (batched) {
+            // Mirror bp.active order: all slots KV write -> all slots comp_raw copy -> all slots comp_group_reduce
+            // -> all slots indexer_score_topk -> all slots mqa_sink_comp_attn_fp8
+            for (int r = 0; r < 2; ++r) {
+                float* q_r = d_q + (size_t)off_r[r] * H * D;
+                float* kv_r = d_kv_in + (size_t)off_r[r] * D;
+                ink::cuda_gguf::launch_rope_partial(q_r, len_r[r], pos_r[r], 1u, H, D, n_nope, n_rot, 0u, freq_base, 0);
+                ink::cuda_gguf::launch_rope_partial(kv_r, len_r[r], pos_r[r], 1u, 1u, D, n_nope, n_rot, 0u, freq_base, 0);
+                ink::cuda_gguf::launch_kv_write_fp8(kv_r, d_kv + (size_t)r * slot_kv_elems,
+                                                    d_kv_sc + (size_t)r * slot_kv_sc_elems,
+                                                    len_r[r], pos_r[r], D, 0, kv_ring_cap);
+            }
+            for (int r = 0; r < 2; ++r) {
+                copy_ring(d_cr_kv + (size_t)r * slot_cr_elems, d_cr_in + (size_t)off_r[r] * D, pos_r[r], len_r[r]);
+                copy_ring(d_cr_sc + (size_t)r * slot_cr_elems, d_sc_in + (size_t)off_r[r] * D, pos_r[r], len_r[r]);
+            }
+            for (int r = 0; r < 2; ++r) {
+                uint32_t total_comp = (pos_r[r] + len_r[r]) / ratio;
+                uint32_t first_blk = pos_r[r] / ratio;
+                uint32_t n_new = total_comp - first_blk;
+                ink::cuda_gguf::launch_comp_group_reduce(
+                    d_cr_kv + (size_t)r * slot_cr_elems, d_cr_sc + (size_t)r * slot_cr_elems,
+                    d_norm_w, d_comp_tmp, n_new, ratio, D, eps, 0, first_blk * ratio, cr_ring_cap);
+                ink::cuda_gguf::launch_rope_partial(d_comp_tmp, n_new, first_blk * ratio, ratio, 1u, D, n_nope, n_rot, 0u, freq_base, 0);
+                ink::cuda_gguf::launch_kv_write_fp8(d_comp_tmp, d_comp_kv + (size_t)r * slot_comp_elems,
+                                                    d_comp_sc + (size_t)r * slot_comp_sc_elems, n_new, first_blk, D, 0);
+            }
+            for (int r = 0; r < 2; ++r) {
+                uint32_t total_comp = (pos_r[r] + len_r[r]) / ratio;
+                ink::cuda_gguf::launch_indexer_score_topk(
+                    d_iq + (size_t)off_r[r] * idx_heads * idx_dim,
+                    d_comp_ik + (size_t)r * slot_ik_elems,
+                    d_iw + (size_t)off_r[r] * idx_heads,
+                    d_idx_scores, d_topk + (size_t)off_r[r] * topk_cap,
+                    len_r[r], pos_r[r], total_comp, max_seq + 1u,
+                    idx_heads, idx_dim, ratio, swa, topk_cap, idx_scale, 0);
+            }
+            for (int r = 0; r < 2; ++r) {
+                float* q_r = d_q + (size_t)off_r[r] * H * D;
+                float* o_r = d_out + (size_t)off_r[r] * H * D;
+                ink::cuda_gguf::launch_mqa_sink_comp_attn_fp8(
+                    q_r, d_kv + (size_t)r * slot_kv_elems, d_kv_sc + (size_t)r * slot_kv_sc_elems,
+                    d_comp_kv + (size_t)r * slot_comp_elems, d_comp_sc + (size_t)r * slot_comp_sc_elems,
+                    d_topk + (size_t)off_r[r] * topk_cap, d_sinks, o_r,
+                    len_r[r], pos_r[r], H, D, swa, topk_cap, attn_scale, 0,
+                    0u, freq_base, nullptr, nullptr, kv_ring_cap);
+                ink::cuda_gguf::launch_rope_partial(o_r, len_r[r], pos_r[r], 1u, H, D, n_nope, n_rot, 1u, freq_base, 0);
+            }
+        } else {
+            // Single-request prefill independently for each slot
+            for (int r = 0; r < 2; ++r) {
+                float* q_r = d_q + (size_t)off_r[r] * H * D;
+                float* kv_r = d_kv_in + (size_t)off_r[r] * D;
+                float* o_r = d_out + (size_t)off_r[r] * H * D;
+                ink::cuda_gguf::launch_rope_partial(q_r, len_r[r], pos_r[r], 1u, H, D, n_nope, n_rot, 0u, freq_base, 0);
+                ink::cuda_gguf::launch_rope_partial(kv_r, len_r[r], pos_r[r], 1u, 1u, D, n_nope, n_rot, 0u, freq_base, 0);
+                ink::cuda_gguf::launch_kv_write_fp8(kv_r, d_kv + (size_t)r * slot_kv_elems,
+                                                    d_kv_sc + (size_t)r * slot_kv_sc_elems,
+                                                    len_r[r], pos_r[r], D, 0, kv_ring_cap);
+                copy_ring(d_cr_kv + (size_t)r * slot_cr_elems, d_cr_in + (size_t)off_r[r] * D, pos_r[r], len_r[r]);
+                copy_ring(d_cr_sc + (size_t)r * slot_cr_elems, d_sc_in + (size_t)off_r[r] * D, pos_r[r], len_r[r]);
+                uint32_t total_comp = (pos_r[r] + len_r[r]) / ratio;
+                uint32_t first_blk = pos_r[r] / ratio;
+                uint32_t n_new = total_comp - first_blk;
+                ink::cuda_gguf::launch_comp_group_reduce(
+                    d_cr_kv + (size_t)r * slot_cr_elems, d_cr_sc + (size_t)r * slot_cr_elems,
+                    d_norm_w, d_comp_tmp, n_new, ratio, D, eps, 0, first_blk * ratio, cr_ring_cap);
+                ink::cuda_gguf::launch_rope_partial(d_comp_tmp, n_new, first_blk * ratio, ratio, 1u, D, n_nope, n_rot, 0u, freq_base, 0);
+                ink::cuda_gguf::launch_kv_write_fp8(d_comp_tmp, d_comp_kv + (size_t)r * slot_comp_elems,
+                                                    d_comp_sc + (size_t)r * slot_comp_sc_elems, n_new, first_blk, D, 0);
+                ink::cuda_gguf::launch_indexer_score_topk(
+                    d_iq + (size_t)off_r[r] * idx_heads * idx_dim,
+                    d_comp_ik + (size_t)r * slot_ik_elems,
+                    d_iw + (size_t)off_r[r] * idx_heads,
+                    d_idx_scores, d_topk + (size_t)off_r[r] * topk_cap,
+                    len_r[r], pos_r[r], total_comp, max_seq + 1u,
+                    idx_heads, idx_dim, ratio, swa, topk_cap, idx_scale, 0);
+                ink::cuda_gguf::launch_mqa_sink_comp_attn_fp8(
+                    q_r, d_kv + (size_t)r * slot_kv_elems, d_kv_sc + (size_t)r * slot_kv_sc_elems,
+                    d_comp_kv + (size_t)r * slot_comp_elems, d_comp_sc + (size_t)r * slot_comp_sc_elems,
+                    d_topk + (size_t)off_r[r] * topk_cap, d_sinks, o_r,
+                    len_r[r], pos_r[r], H, D, swa, topk_cap, attn_scale, 0,
+                    0u, freq_base, nullptr, nullptr, kv_ring_cap);
+                ink::cuda_gguf::launch_rope_partial(o_r, len_r[r], pos_r[r], 1u, H, D, n_nope, n_rot, 1u, freq_base, 0);
+            }
+        }
+
+        EXPECT_TRUE(cudaDeviceSynchronize() == cudaSuccess);
+        out_all.resize(total_T * H * D);
+        topk_all.resize(total_T * topk_cap);
+        EXPECT_TRUE(cudaMemcpy(out_all.data(), d_out, out_all.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+        EXPECT_TRUE(cudaMemcpy(topk_all.data(), d_topk, topk_all.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+        cudaFree(d_kv); cudaFree(d_kv_sc); cudaFree(d_comp_kv); cudaFree(d_comp_sc);
+        cudaFree(d_cr_kv); cudaFree(d_cr_sc); cudaFree(d_comp_ik);
+        cudaFree(d_q); cudaFree(d_kv_in); cudaFree(d_cr_in); cudaFree(d_sc_in);
+        cudaFree(d_comp_tmp); cudaFree(d_iq); cudaFree(d_iw); cudaFree(d_idx_scores);
+        cudaFree(d_norm_w); cudaFree(d_sinks); cudaFree(d_out); cudaFree(d_topk);
+    };
+
+    std::vector<float> out_single, out_batched;
+    std::vector<int32_t> topk_single, topk_batched;
+    run_pipeline(false, out_single, topk_single);
+    run_pipeline(true, out_batched, topk_batched);
+
+    EXPECT_TRUE(topk_single == topk_batched);
+    float max_diff = 0.0f;
+    bool any_nan = false;
+    for (size_t i = 0; i < out_single.size(); ++i) {
+        if (!std::isfinite(out_single[i]) || !std::isfinite(out_batched[i])) any_nan = true;
+        max_diff = std::max(max_diff, std::fabs(out_single[i] - out_batched[i]));
+    }
+    if (any_nan || max_diff != 0.0f) {
+        size_t bad_i = 0;
+        for (size_t i = 0; i < out_single.size(); ++i) {
+            if (std::fabs(out_single[i] - out_batched[i]) == max_diff) { bad_i = i; break; }
+        }
+        size_t bad_t = bad_i / (H * D);
+        size_t bad_h = (bad_i / D) % H;
+        size_t bad_d = bad_i % D;
+        fprintf(stderr, "  [batch_prefill_comp] any_nan=%d max_diff=%.6g at t=%zu h=%zu d=%zu single=%.6g batched=%.6g\n",
+                (int)any_nan, max_diff, bad_t, bad_h, bad_d, out_single[bad_i], out_batched[bad_i]);
+    }
+    EXPECT_TRUE(!any_nan);
+    EXPECT_TRUE(max_diff == 0.0f);
+}
+
 int main() {
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
@@ -2532,6 +2817,7 @@ int main() {
     run_test("test_cuda_tree_comp_kv_and_indexer", test_cuda_tree_comp_kv_and_indexer);
     run_test("test_cuda_kv_and_comp_raw_ring_wraparound", test_cuda_kv_and_comp_raw_ring_wraparound);
     run_test("test_cuda_ds_slot_state_export_import_roundtrip", test_cuda_ds_slot_state_export_import_roundtrip);
+    run_test("test_cuda_batch_prefill_comp_long_context_parity", test_cuda_batch_prefill_comp_long_context_parity);
     printf("GGUF CUDA kernel tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

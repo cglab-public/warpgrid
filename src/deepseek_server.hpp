@@ -376,7 +376,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         int hit = 0;
                         if (slot_pc_info.enabled) {
                             int live_hit = slot_pc.peek_best_hit(pending_[i]->prompt_ids, slot_used, model_.max_dspark_slots(),
-                                                                 model_.draft_k > 0 && pending_[i]->temperature <= 0.0f,
+                                                                 model_.draft_k > 0 && (pending_[i]->temperature <= 0.0f || model_.supports_sampled_verify()),
                                                                  &slot_dspark_valid, &slot_dspark_written);
                             int ssd_hit = ssd_spill_enabled
                                 ? ssd_cache_->peek_best_match(pending_[i]->prompt_ids, kSsdMinSpillTokens) : 0;
@@ -411,7 +411,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     if (slot_pc_info.enabled) {
                         SlotPrefixSelection sel = slot_pc.select_slot(
                             req->prompt_ids, slot_used, model_.max_dspark_slots(),
-                            model_.draft_k > 0 && req->temperature <= 0.0f,
+                            model_.draft_k > 0 && (req->temperature <= 0.0f || model_.supports_sampled_verify()),
                             &slot_dspark_valid, &slot_dspark_written);
                         int ssd_hit = ssd_spill_enabled
                             ? ssd_cache_->peek_best_match(req->prompt_ids, kSsdMinSpillTokens) : 0;
@@ -541,7 +541,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     slot_pc.on_admit(r->slot_id, r->cached_tokens);
                     if (r->cached_tokens > 0) {
                         r->pos = r->cached_tokens;
-                        if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 && r->temperature <= 0.0f) {
+                        if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 &&
+                            (r->temperature <= 0.0f || model_.supports_sampled_verify())) {
                             if (r->reuse_dspark_cache && slot_dspark_valid[r->slot_id] &&
                                 slot_dspark_written[r->slot_id] == r->cached_tokens) {
                                 r->can_commit_ds = true;
@@ -607,7 +608,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     if (r->temperature > 0.0f || r->cp_shared > 0 || r->cp_end > 0 || r->cp_ssd > 0) continue;
                     int plen = (int)r->prompt_ids.size();
                     int rem = plen - r->pos;
-                    if (rem <= 0 || plen > 512) continue;
+                    if (rem <= 0 || rem > 512) continue;
                     if (bp_total_T + rem > chunk) continue;
                     bp_idx.push_back(idx);
                     bp_total_T += rem;
@@ -777,13 +778,86 @@ class DeepSeekOpenAIServer : public HttpServerBase {
 
             // 3. Single active request on slot 0 with DSpark enabled -> speculative decode!
             if (!any_prefilling && active.size() == 1 && (!has_pending || (int)active.size() >= max_slots) &&
-                active[0]->slot_id == 0 && active[0]->dspark_ready && model_.draft_k > 0 && active[0]->temperature <= 0.0f)
+                active[0]->slot_id == 0 && active[0]->dspark_ready && model_.draft_k > 0 &&
+                (active[0]->temperature <= 0.0f || model_.supports_sampled_verify()))
             {
                 auto& r = active[0];
                 if (r->cancelled) {
                     r->mark_done();
                     release_slot(r->slot_id);
                     active.clear();
+                    continue;
+                }
+                if (r->temperature > 0.0f) {
+                    int cur_k = std::min(7, std::min(std::min(r->dyn_k, model_.draft_k), r->max_tokens - r->generated));
+                    if (cur_k <= 0) {
+                        r->mark_done();
+                        release_slot(r->slot_id);
+                        active.clear();
+                        continue;
+                    }
+                    int need_pos = std::min(model_.max_seq_len, r->pos + cur_k + 1);
+                    if (!ensure_blocks(r->slot_id, need_pos)) {
+                        slot_dspark_valid[r->slot_id] = false;
+                        r->mark_done("KV cache block pool exhausted");
+                        release_slot(r->slot_id);
+                        active.clear();
+                        continue;
+                    }
+                    c1_cached_B = 0;
+                    c1_cached_req = nullptr;
+                    c1_cached_pos = -1;
+                    int32_t drafts[8] = {}, verify_in[8] = {};
+                    DraftTokenDist q_dists[8] = {};
+                    model_.draft_tokens_sampled(r->last_tok, r->pos, cur_k, r->temperature, r->top_p, r->rng,
+                                                drafts, q_dists, nullptr, 0);
+                    verify_in[0] = r->last_tok;
+                    for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
+                    auto q_vec = draft_token_dists_to_vec(q_dists, cur_k);
+                    SpecVerifyResult vres = model_.forward_verify_sampled(
+                        verify_in, cur_k + 1, r->pos, r->temperature, r->top_p, r->rng, &q_vec, 0);
+                    int acc = std::clamp(vres.accepted, 0, cur_k);
+                    int32_t bonus_tok = vres.next_token;
+                    int emitted = acc + 1;
+                    r->spec_steps.fetch_add(1, std::memory_order_relaxed);
+                    r->spec_drafted.fetch_add(cur_k, std::memory_order_relaxed);
+                    r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
+                    if (emitted < cur_k + 1) model_.rollback_conv_states(emitted, 0);
+                    model_.commit_dspark_context(emitted, r->pos, 0);
+                    slot_dspark_written[r->slot_id] = r->pos + emitted;
+                    r->spec_ema = 0.7f * r->spec_ema + 0.3f * (float)acc;
+                    if (acc >= cur_k || r->spec_ema >= 2.6f) {
+                        r->dyn_k = std::min(model_.draft_k, r->dyn_k + 1);
+                    } else if (r->spec_ema < 1.25f) {
+                        r->dyn_k = std::max(2, r->dyn_k - 1);
+                    } else if (r->spec_ema < 2.1f && r->dyn_k > 3) {
+                        r->dyn_k = 3;
+                    }
+                    bool done = false;
+                    for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
+                        r->push_token(drafts[j]);
+                        r->generated++;
+                        if (drafts[j] == tok_.eos_id) done = true;
+                    }
+                    if (!done && r->generated < r->max_tokens) {
+                        r->last_tok = bonus_tok;
+                        r->push_token(r->last_tok);
+                        r->generated++;
+                        if (r->last_tok == tok_.eos_id) done = true;
+                    }
+                    if (slot_pc_info.enabled) {
+                        int32_t committed_toks[8];
+                        committed_toks[0] = verify_in[0];
+                        for (int j = 0; j < acc; ++j) committed_toks[j + 1] = drafts[j];
+                        slot_pc.record_tokens(r->slot_id, r->pos, committed_toks, emitted, r->pos + cur_k + 1);
+                    }
+                    r->pos += emitted;
+                    publish_slot(r);
+                    if (done || r->generated >= r->max_tokens) {
+                        r->mark_done();
+                        release_slot(r->slot_id);
+                        active.clear();
+                    }
                     continue;
                 }
                 bool is_df2 = !model_.dflash2_dir.empty();
@@ -1046,24 +1120,27 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 (!has_pending || (int)active.size() >= max_slots) && model_.draft_k > 0) {
                 int B = (int)active.size();
                 bool all_ds = true;
+                bool any_sampled = false;
                 int min_rem = 1000000;
                 for (int b = 0; b < B; ++b) {
                     auto& r = active[b];
                     if (r->cancelled || r->slot_id >= model_.max_dspark_slots() ||
-                        !r->dspark_ready || r->temperature > 0.0f) {
+                        !r->dspark_ready || (r->temperature > 0.0f && !model_.supports_sampled_verify())) {
                         all_ds = false;
                         break;
                     }
+                    if (r->temperature > 0.0f) any_sampled = true;
                     min_rem = std::min(min_rem, r->max_tokens - r->generated);
                 }
                 int conc_cap = (B == 1) ? model_.draft_k : ((B == 2) ? 3 : ((B == 3) ? 4 : ((B == 4) ? 3 : 2)));
                 int max_k_for_b = (B == 1) ? model_.draft_k : std::min(conc_cap, std::max(1, model_.max_batch_verify_tokens() / B - 1));
                 int batch_k = std::min(8, std::min(max_k_for_b, std::min(model_.draft_k, min_rem)));
-                bool use_conf_ragged = (B >= 2 && model_.has_dspark_confidence() && min_rem >= 1);
+                bool use_conf_ragged = (!any_sampled && B >= 2 && model_.has_dspark_confidence() && min_rem >= 1);
                 if (all_ds && (use_conf_ragged || (batch_k >= 1 && B * (batch_k + 1) <= 32))) {
                     int32_t drafts[8][8];
                     float flat_probs[48] = {};
                     int32_t verify_in[48], verify_out[48];
+                    SpecVerifyResult sampled_res[8] = {};
                     int32_t h_slots[8], h_pos[8], h_anchors[8], h_lens[8], h_offs[8];
                     int max_bv = model_.max_batch_verify_tokens();
                     int draft_L = use_conf_ragged
@@ -1085,7 +1162,36 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     using BClk = std::chrono::steady_clock;
                     auto t_batch_round0 = BClk::now();
                     int total_v_used = 0;
-                    if (use_conf_ragged) {
+                    if (any_sampled) {
+                        int L = batch_k + 1;
+                        total_v_used = B * L;
+                        float temps[8], top_ps[8];
+                        std::mt19937* rngs[8];
+                        for (int b = 0; b < B; ++b) {
+                            temps[b] = active[b]->temperature;
+                            top_ps[b] = active[b]->top_p;
+                            rngs[b] = &active[b]->rng;
+                        }
+                        int32_t flat_drafts[64] = {};
+                        DraftTokenDist flat_q[64] = {};
+                        model_.draft_tokens_batch_sampled(
+                            h_anchors, h_pos, h_slots, B, batch_k, temps, top_ps, rngs, flat_drafts, flat_q);
+                        std::vector<std::vector<std::pair<double, int32_t>>> q_vecs[8];
+                        const std::vector<std::vector<std::pair<double, int32_t>>>* q_ptrs[8];
+                        for (int b = 0; b < B; ++b) {
+                            h_offs[b] = b * L;
+                            h_lens[b] = L;
+                            verify_in[b * L + 0] = h_anchors[b];
+                            for (int j = 0; j < batch_k; ++j) {
+                                drafts[b][j] = flat_drafts[b * batch_k + j];
+                                verify_in[b * L + j + 1] = drafts[b][j];
+                            }
+                            q_vecs[b] = draft_token_dists_to_vec(flat_q + b * batch_k, batch_k);
+                            q_ptrs[b] = &q_vecs[b];
+                        }
+                        model_.forward_batch_verify_sampled(
+                            verify_in, h_slots, h_pos, B, L, temps, top_ps, rngs, q_ptrs, sampled_res);
+                    } else if (use_conf_ragged) {
                         static const bool kBatchSpecTiming = []() {
                             const char* e = std::getenv("WARPGRID_SPEC_TIMING");
                             return e && e[0] == '1';
@@ -1201,9 +1307,16 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         int L_b = h_lens[b];
                         int k_b = L_b - 1;
                         int acc = 0;
-                        for (int j = 0; j < k_b; ++j) {
-                            if (verify_out[off_b + j] == drafts[b][j]) ++acc;
-                            else break;
+                        int32_t bonus_tok = 0;
+                        if (any_sampled) {
+                            acc = std::clamp(sampled_res[b].accepted, 0, k_b);
+                            bonus_tok = sampled_res[b].next_token;
+                        } else {
+                            for (int j = 0; j < k_b; ++j) {
+                                if (verify_out[off_b + j] == drafts[b][j]) ++acc;
+                                else break;
+                            }
+                            bonus_tok = verify_out[off_b + acc];
                         }
                         int emitted = acc + 1;
                         r->spec_steps.fetch_add(1, std::memory_order_relaxed);
@@ -1232,7 +1345,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             if (drafts[b][j] == tok_.eos_id) done = true;
                         }
                         if (!done && r->generated < r->max_tokens) {
-                            r->last_tok = verify_out[off_b + acc];
+                            r->last_tok = bonus_tok;
                             r->push_token(r->last_tok);
                             r->generated++;
                             if (r->last_tok == tok_.eos_id) done = true;
@@ -1292,34 +1405,39 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 if (batch_idx.empty()) break;
                 const int total_B = (int)batch_idx.size();
                 std::vector<int32_t> all_toks(total_B), all_pos(total_B), all_out(total_B);
-                std::vector<int> greedy_pos_in_batch;
-                greedy_pos_in_batch.reserve(total_B);
+                std::vector<int> batched_pos_in_batch;
+                batched_pos_in_batch.reserve(total_B);
+                bool can_batch_sampled = model_.supports_sampled_verify();
                 for (int b = 0; b < total_B; ++b) {
                     auto& r = active[batch_idx[b]];
                     all_toks[b] = r->last_tok;
                     all_pos[b] = r->pos;
-                    if (r->temperature > 0.0f) {
+                    if (r->temperature > 0.0f && !can_batch_sampled) {
                         r->dspark_ready = false;
                         slot_dspark_valid[r->slot_id] = false;
                         model_.forward_logits(&all_toks[b], 1, r->pos, logits, r->slot_id);
                         all_out[b] = sample_token(logits, r->temperature, r->top_p, r->rng);
                     } else {
-                        greedy_pos_in_batch.push_back(b);
+                        batched_pos_in_batch.push_back(b);
                     }
                 }
-                const int greedy_B = (int)greedy_pos_in_batch.size();
-                for (int off = 0; off < greedy_B; off += 8) {
-                    int B = std::min(8, greedy_B - off);
+                const int batched_B = (int)batched_pos_in_batch.size();
+                for (int off = 0; off < batched_B; off += 8) {
+                    int B = std::min(8, batched_B - off);
                     int32_t h_toks[8], h_slots[8], h_pos[8], h_out[8];
-                    bool keep_ds_all = (greedy_B <= 8 && B >= 1 && model_.draft_k > 0);
-                    for (int i = 0; i < B && keep_ds_all; ++i) {
-                        auto& r = active[batch_idx[greedy_pos_in_batch[off + i]]];
-                        if (!r->dspark_ready || r->slot_id >= model_.max_dspark_slots()) {
+                    float h_temps[8], h_top_ps[8];
+                    std::mt19937* h_rngs[8];
+                    bool any_chunk_sampled = false;
+                    bool keep_ds_all = (batched_B <= 8 && B >= 1 && model_.draft_k > 0);
+                    for (int i = 0; i < B; ++i) {
+                        auto& r = active[batch_idx[batched_pos_in_batch[off + i]]];
+                        if (r->temperature > 0.0f) any_chunk_sampled = true;
+                        if (keep_ds_all && (!r->dspark_ready || r->slot_id >= model_.max_dspark_slots())) {
                             keep_ds_all = false;
                         }
                     }
                     for (int i = 0; i < B; ++i) {
-                        int b = greedy_pos_in_batch[off + i];
+                        int b = batched_pos_in_batch[off + i];
                         auto& r = active[batch_idx[b]];
                         if (!keep_ds_all) {
                             r->dspark_ready = false;
@@ -1328,8 +1446,19 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         h_toks[i] = all_toks[b];
                         h_slots[i] = r->slot_id;
                         h_pos[i] = all_pos[b];
+                        h_temps[i] = r->temperature;
+                        h_top_ps[i] = r->top_p;
+                        h_rngs[i] = &r->rng;
                     }
-                    if (keep_ds_all) {
+                    if (any_chunk_sampled) {
+                        model_.forward_batch_decode_sampled(h_toks, h_slots, h_pos, B, h_temps, h_top_ps, h_rngs, h_out);
+                        if (keep_ds_all) {
+                            for (int i = 0; i < B; ++i) {
+                                model_.commit_dspark_context(1, h_pos[i], h_slots[i], i);
+                                slot_dspark_written[h_slots[i]] = h_pos[i] + 1;
+                            }
+                        }
+                    } else if (keep_ds_all) {
                         if (B == 1) {
                             h_out[0] = model_.forward_and_greedy(&h_toks[0], 1, h_pos[0], h_slots[0]);
                         } else {
@@ -1343,7 +1472,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         model_.forward_batch_decode_greedy(h_toks, h_slots, h_pos, B, h_out);
                     }
                     for (int i = 0; i < B; ++i) {
-                        all_out[greedy_pos_in_batch[off + i]] = h_out[i];
+                        all_out[batched_pos_in_batch[off + i]] = h_out[i];
                     }
                 }
 

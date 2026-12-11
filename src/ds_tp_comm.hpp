@@ -73,6 +73,7 @@ enum class DsTpOp : int32_t {
     CompactTreeKv = 15,
     ResetDsparkCache = 16,
     ImportSlotState = 17,
+    SampledExtract = 18,
 };
 
 struct DsTpStepCmd {

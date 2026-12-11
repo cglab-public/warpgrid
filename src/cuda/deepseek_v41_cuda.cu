@@ -4,6 +4,7 @@
 #include "kernels_gguf.cuh"
 #include "../ds_tp_comm.hpp"
 #include "../prefix_cache.hpp"
+#include "../models/inkling/cuda/kernels.cuh"
 #include "../safetensors.hpp"
 #include "../ssd_prefix_cache.hpp"
 #include <cuda_fp16.h>
@@ -430,6 +431,14 @@ struct DeepSeekV41Model::Impl {
     int batch_active_rows = 0;
     int32_t* b_commit_meta = nullptr;
     float* b_batch_logits = nullptr;
+    bool dspark_sampled_logits_only = false;
+    SampledRowSummary* d_sampled_sums = nullptr;
+    SampledCand* d_sampled_cands = nullptr;
+    SampledRowSummary* d_sampled_sums_ag = nullptr;
+    SampledCand* d_sampled_cands_ag = nullptr;
+    SampledRowSummary* h_sampled_sums_pin = nullptr;
+    SampledCand* h_sampled_cands_pin = nullptr;
+    std::vector<float> h_sampled_logits_fallback;
     int32_t* d_pos_slot = nullptr;
     float* b_comp_new_kv = nullptr;
     float* b_comp_new_ik = nullptr;
@@ -686,6 +695,8 @@ struct DeepSeekV41Model::Impl {
         if (h_tree_pos_pin) cudaFreeHost(h_tree_pos_pin);
         if (h_tree_mask_pin) cudaFreeHost(h_tree_mask_pin);
         if (h_tree_parent_pin) cudaFreeHost(h_tree_parent_pin);
+        if (h_sampled_sums_pin) cudaFreeHost(h_sampled_sums_pin);
+        if (h_sampled_cands_pin) cudaFreeHost(h_sampled_cands_pin);
         if (ev_shexp_start) cudaEventDestroy(ev_shexp_start);
         if (ev_shexp_done) cudaEventDestroy(ev_shexp_done);
         if (ev_worker_h2d_done) cudaEventDestroy(ev_worker_h2d_done);
@@ -2786,11 +2797,116 @@ struct DeepSeekV41Model::Impl {
             uint32_t chunk = std::min<uint32_t>(kMaxLmBatch, B - off);
             run_linear(lm_head, b_norm + (size_t)off * D, b_logits_local, chunk);
             comm.allgather_f32(b_logits_local, b_logits_ag, (size_t)chunk * lm_head_local_v, stream);
-            if (comm.tp_rank == 0 && out_full_logits) {
-                cuda_gguf::launch_deinterleave_tp_logits(b_logits_ag, out_full_logits + (size_t)off * full_v,
-                                                         chunk, (uint32_t)comm.tp_size, lm_head_local_v, stream);
-            }
+        if (comm.tp_rank == 0 && out_full_logits) {
+            cuda_gguf::launch_deinterleave_tp_logits(b_logits_ag, out_full_logits + (size_t)off * full_v,
+                                                     chunk, (uint32_t)comm.tp_size, lm_head_local_v, stream);
         }
+        }
+    }
+
+    int extract_sampled_shards(const float* logits_tp1, int M, int vocab_size, const SampledVerifyExtractArgs& args) {
+        if (!lm_head_tp) {
+            launch_sampled_verify_extract(
+                logits_tp1, d_sampled_sums, d_sampled_cands,
+                M, 0, vocab_size, 0, vocab_size, 0.0f, args, stream);
+            cuda_check(cudaMemcpyAsync(h_sampled_sums_pin, d_sampled_sums,
+                                       (size_t)M * sizeof(SampledRowSummary), cudaMemcpyDeviceToHost, stream),
+                       "copy_sampled_sums");
+            cuda_check(cudaMemcpyAsync(h_sampled_cands_pin, d_sampled_cands,
+                                       (size_t)M * kSampledVerifyMaxCand * sizeof(SampledCand), cudaMemcpyDeviceToHost, stream),
+                       "copy_sampled_cands");
+            cuda_check(cudaStreamSynchronize(stream), "sampled_extract_sync");
+            return 1;
+        }
+        if (comm.tp_rank == 0) {
+            DsTpStepCmd cmd{};
+            cmd.op = DsTpOp::SampledExtract;
+            cmd.T = M;
+            comm.ctrl.broadcast_cmd(cmd);
+            comm.ctrl.broadcast_bytes(&args, sizeof(args));
+        }
+        launch_sampled_verify_extract(
+            b_logits_local, d_sampled_sums, d_sampled_cands,
+            M, 0, (int)lm_head_local_v, comm.tp_rank * (int)lm_head_local_v, vocab_size,
+            0.0f, args, stream);
+        comm.allgather_u8(d_sampled_sums, d_sampled_sums_ag, (size_t)M * sizeof(SampledRowSummary), stream);
+        comm.allgather_u8(d_sampled_cands, d_sampled_cands_ag, (size_t)M * kSampledVerifyMaxCand * sizeof(SampledCand), stream);
+        if (comm.tp_rank == 0) {
+            size_t total_rows = (size_t)comm.tp_size * (size_t)M;
+            cuda_check(cudaMemcpyAsync(h_sampled_sums_pin, d_sampled_sums_ag,
+                                       total_rows * sizeof(SampledRowSummary), cudaMemcpyDeviceToHost, stream),
+                       "copy_sampled_sums_tp");
+            cuda_check(cudaMemcpyAsync(h_sampled_cands_pin, d_sampled_cands_ag,
+                                       total_rows * kSampledVerifyMaxCand * sizeof(SampledCand), cudaMemcpyDeviceToHost, stream),
+                       "copy_sampled_cands_tp");
+        }
+        cuda_check(cudaStreamSynchronize(stream), "sampled_extract_tp_sync");
+        return comm.tp_size;
+    }
+
+    int extract_markov_sampled_shards_tp(
+        int S, int L, int step_i, const int32_t* h_prev_toks,
+        int vocab_size, const SampledVerifyExtractArgs& args) {
+        if (comm.tp_rank == 0) {
+            DsTpStepCmd cmd{};
+            cmd.op = DsTpOp::SampledExtract;
+            cmd.T = S;
+            cmd.start_pos = step_i * 64 + L;
+            cmd.slot_id = 1;
+            comm.ctrl.broadcast_cmd(cmd, h_prev_toks, S);
+            comm.ctrl.broadcast_bytes(&args, sizeof(args));
+        }
+        if (h_markov_pin && S <= 64) {
+            std::memcpy(h_markov_pin, h_prev_toks, (size_t)S * sizeof(int32_t));
+            cudaMemcpyAsync(dspark.b_markov_toks, h_markov_pin, (size_t)S * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream);
+        } else {
+            cudaMemcpyAsync(dspark.b_markov_toks, h_prev_toks, (size_t)S * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream);
+        }
+        const uint16_t* w1 = reinterpret_cast<const uint16_t*>(dspark.markov_w1.ptr);
+        const uint16_t* w2 = reinterpret_cast<const uint16_t*>(dspark.markov_w2.ptr);
+        for (int s = 0; s < S; ++s) {
+            cuda_gguf::launch_markov_bias_add_bf16(
+                b_logits_local + (size_t)(s * L + step_i) * lm_head_local_v,
+                w1, w2, dspark.b_markov_toks + s,
+                b_logits_ag + (size_t)s * lm_head_local_v,
+                lm_head_local_v, (uint32_t)dspark.markov_rank, stream, (uint32_t)vocab_size);
+        }
+        launch_sampled_verify_extract(
+            b_logits_ag, d_sampled_sums, d_sampled_cands,
+            S, 0, (int)lm_head_local_v, comm.tp_rank * (int)lm_head_local_v, vocab_size,
+            0.0f, args, stream);
+        comm.allgather_u8(d_sampled_sums, d_sampled_sums_ag, (size_t)S * sizeof(SampledRowSummary), stream);
+        comm.allgather_u8(d_sampled_cands, d_sampled_cands_ag, (size_t)S * kSampledVerifyMaxCand * sizeof(SampledCand), stream);
+        if (comm.tp_rank == 0) {
+            size_t total_rows = (size_t)comm.tp_size * (size_t)S;
+            cuda_check(cudaMemcpyAsync(h_sampled_sums_pin, d_sampled_sums_ag,
+                                       total_rows * sizeof(SampledRowSummary), cudaMemcpyDeviceToHost, stream),
+                       "copy_markov_sampled_sums_tp");
+            cuda_check(cudaMemcpyAsync(h_sampled_cands_pin, d_sampled_cands_ag,
+                                       total_rows * kSampledVerifyMaxCand * sizeof(SampledCand), cudaMemcpyDeviceToHost, stream),
+                       "copy_markov_sampled_cands_tp");
+        }
+        cuda_check(cudaStreamSynchronize(stream), "markov_sampled_extract_tp_sync");
+        return comm.tp_size;
+    }
+
+    void gather_markov_biased_logits_tp(int S, float* out_full_logits) {
+        if (comm.tp_rank == 0) {
+            DsTpStepCmd cmd{};
+            cmd.op = DsTpOp::SampledExtract;
+            cmd.T = S;
+            cmd.slot_id = 2;
+            comm.ctrl.broadcast_cmd(cmd);
+        }
+        float* ag_dst = b_logits_ag + 8u * (size_t)lm_head_local_v;
+        comm.allgather_f32(b_logits_ag, ag_dst, (size_t)S * lm_head_local_v, stream);
+        if (comm.tp_rank == 0 && out_full_logits) {
+            cuda_gguf::launch_deinterleave_tp_logits(
+                ag_dst, out_full_logits, (uint32_t)S, (uint32_t)comm.tp_size, lm_head_local_v, stream);
+        }
+        cuda_check(cudaStreamSynchronize(stream), "gather_markov_biased_tp_sync");
     }
 
     void encode_hc_mixes(const uint16_t* streams, const CudaWeightBuf& fn, const float* scale, const float* base,
@@ -3630,6 +3746,16 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     cuda_check(cudaHostAlloc(&impl_->h_verify_in_pin, 16 * sizeof(int32_t), cudaHostAllocDefault), "cudaHostAlloc verify_in");
     cuda_check(cudaHostAlloc(&impl_->h_tree_pos_pin, 8 * sizeof(int32_t), cudaHostAllocDefault), "cudaHostAlloc tree_pos");
     cuda_check(cudaHostAlloc(&impl_->h_tree_mask_pin, 8 * sizeof(uint8_t), cudaHostAllocDefault), "cudaHostAlloc tree_mask");
+    impl_->d_sampled_sums = impl_->alloc_dev<SampledRowSummary>(32u);
+    impl_->d_sampled_cands = impl_->alloc_dev<SampledCand>(32u * (size_t)kSampledVerifyMaxCand);
+    if (impl_->lm_head_tp) {
+        impl_->d_sampled_sums_ag = impl_->alloc_dev<SampledRowSummary>((size_t)tp_size * 32u);
+        impl_->d_sampled_cands_ag = impl_->alloc_dev<SampledCand>((size_t)tp_size * 32u * (size_t)kSampledVerifyMaxCand);
+    }
+    if (tp_size <= 1 || tp_rank == 0) {
+        cuda_check(cudaHostAlloc(&impl_->h_sampled_sums_pin, (size_t)tp_size * 32u * sizeof(SampledRowSummary), cudaHostAllocDefault), "cudaHostAlloc sampled_sums");
+        cuda_check(cudaHostAlloc(&impl_->h_sampled_cands_pin, (size_t)tp_size * 32u * (size_t)kSampledVerifyMaxCand * sizeof(SampledCand), cudaHostAllocDefault), "cudaHostAlloc sampled_cands");
+    }
     cuda_check(cudaHostAlloc(&impl_->h_tree_parent_pin, 8 * sizeof(int32_t), cudaHostAllocDefault), "cudaHostAlloc tree_parent");
     cuda_check(cudaHostAlloc(&impl_->h_batch_slots_pin, 32 * sizeof(int32_t), cudaHostAllocDefault), "cudaHostAlloc batch_slots");
     cuda_check(cudaHostAlloc(&impl_->h_batch_pos_pin, 32 * sizeof(int32_t), cudaHostAllocDefault), "cudaHostAlloc batch_pos");
@@ -4234,6 +4360,9 @@ void DeepSeekV41Model::run_tp_worker() {
                     int L = cmd.T / S;
                     impl_->run_dspark_markov_tp(S, L, (uint32_t)cfg.hidden_size, (uint32_t)cfg.vocab_size,
                                                 toks.size() >= (size_t)S ? toks.data() : nullptr);
+                } else if (cmd.slot_id == 4 && cmd.T > 0 && cmd.T <= 32) {
+                    impl_->bcast_f32_fast(impl_->b_norm, (size_t)cmd.T * (size_t)cfg.hidden_size);
+                    impl_->run_linear(impl_->lm_head, impl_->b_norm, impl_->b_logits_local, (uint32_t)cmd.T);
                 }
                 cuda_check(cudaStreamSynchronize(impl_->stream), "lm_head_worker_sync");
                 impl_->check_rdma_ok();
@@ -4248,12 +4377,39 @@ void DeepSeekV41Model::run_tp_worker() {
             }
         } else if (cmd.op == DsTpOp::DsparkDraft) {
             int32_t anchor_tok = (!toks.empty()) ? toks[0] : 0;
-            draft_tokens_with_conf(anchor_tok, cmd.start_pos, cmd.T, nullptr, nullptr, cmd.slot_id);
+            bool sampled_only = (cmd.T < 0);
+            int draft_n = sampled_only ? -cmd.T : cmd.T;
+            impl_->dspark_sampled_logits_only = sampled_only;
+            struct DsFlagReset { Impl* im; ~DsFlagReset() { im->dspark_sampled_logits_only = false; } } ds_rg{impl_.get()};
+            draft_tokens_with_conf(anchor_tok, cmd.start_pos, draft_n, nullptr, nullptr, cmd.slot_id);
         } else if (cmd.op == DsTpOp::DsparkDraftBatch) {
             int S = cmd.T;
             int L = cmd.start_pos;
             if (S > 0 && L > 0 && toks.size() >= (size_t)(3 * S)) {
+                impl_->dspark_sampled_logits_only = (cmd.slot_id == 1);
+                struct DsFlagReset { Impl* im; ~DsFlagReset() { im->dspark_sampled_logits_only = false; } } ds_rg{impl_.get()};
                 draft_tokens_batch_with_conf(toks.data(), toks.data() + S, toks.data() + 2 * S, S, L, nullptr, nullptr);
+            }
+        } else if (cmd.op == DsTpOp::SampledExtract) {
+            if (cmd.slot_id == 1) {
+                SampledVerifyExtractArgs sargs{};
+                impl_->comm.ctrl.recv_bytes(&sargs, sizeof(sargs));
+                int S = cmd.T;
+                int L = cmd.start_pos & 63;
+                int step_i = cmd.start_pos >> 6;
+                if (impl_->lm_head_tp && S > 0 && S <= 8 && L > 0 && toks.size() >= (size_t)S) {
+                    impl_->extract_markov_sampled_shards_tp(S, L, step_i, toks.data(), cfg.vocab_size, sargs);
+                }
+            } else if (cmd.slot_id == 2) {
+                if (impl_->lm_head_tp && cmd.T > 0 && cmd.T <= 8) {
+                    impl_->gather_markov_biased_logits_tp(cmd.T, nullptr);
+                }
+            } else {
+                SampledVerifyExtractArgs sargs{};
+                impl_->comm.ctrl.recv_bytes(&sargs, sizeof(sargs));
+                if (impl_->lm_head_tp && cmd.T > 0 && cmd.T <= 32) {
+                    impl_->extract_sampled_shards(nullptr, cmd.T, cfg.vocab_size, sargs);
+                }
             }
         } else if (cmd.op == DsTpOp::DsparkSyncTaps) {
             if (impl_->dspark.loaded && cmd.T > 0) {
@@ -5519,6 +5675,18 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
             if (ratio > 0 && cfg.topk_src[(size_t)l] == l) {
                 int src_kv_l = cfg.kv_src[(size_t)l];
                 size_t max_comp = (size_t)(max_seq_len / ratio) + 16;
+                bool bp_all_need_full_idx = (bp.n_reqs > 0);
+                for (int r = 0; r < bp.n_reqs; ++r) {
+                    uint32_t r_total_comp = (uint32_t)((bp.pos[r] + bp.lens[r]) / ratio);
+                    if (r_total_comp == 0u || bp.pos[r] < first_need_pos) {
+                        bp_all_need_full_idx = false;
+                        break;
+                    }
+                }
+                if (bp_all_need_full_idx) {
+                    impl_->run_linear(lw.idx_q_b, impl_->b_qr_norm, impl_->b_idx_q, (uint32_t)T);
+                    impl_->run_linear(lw.idx_proj, impl_->b_norm, impl_->b_idx_w, (uint32_t)T);
+                }
                 for (int r = 0; r < bp.n_reqs; ++r) {
                     uint32_t r_total_comp = (uint32_t)((bp.pos[r] + bp.lens[r]) / ratio);
                     if (r_total_comp == 0u) continue;
@@ -5530,14 +5698,18 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                         int skip_t = std::max(0, first_need_pos - r_pos);
                         uint32_t need_t = (uint32_t)(r_len - skip_t);
                         float* idx_q_dst = impl_->b_idx_q + (size_t)(r_off + skip_t) * (size_t)cfg.index_head_count * (size_t)cfg.index_head_dim;
-                        impl_->run_linear(lw.idx_q_b, impl_->b_qr_norm + (size_t)(r_off + skip_t) * (size_t)cfg.q_lora_rank, idx_q_dst, need_t);
+                        if (!bp_all_need_full_idx) {
+                            impl_->run_linear(lw.idx_q_b, impl_->b_qr_norm + (size_t)(r_off + skip_t) * (size_t)cfg.q_lora_rank, idx_q_dst, need_t);
+                        }
                         if (n_rot >= 2u) {
                             uint32_t iq_nope = (uint32_t)std::max(0, cfg.index_head_dim - cfg.n_rot);
                             cuda_gguf::launch_rope_partial(idx_q_dst, need_t, (uint32_t)(r_pos + skip_t), 1u,
                                                            (uint32_t)cfg.index_head_count, (uint32_t)cfg.index_head_dim, iq_nope, n_rot, 0u, freq_base_l, impl_->stream);
                         }
-                        impl_->run_linear(lw.idx_proj, impl_->b_norm + (size_t)(r_off + skip_t) * D,
-                                          impl_->b_idx_w + (size_t)(r_off + skip_t) * (size_t)cfg.index_head_count, need_t);
+                        if (!bp_all_need_full_idx) {
+                            impl_->run_linear(lw.idx_proj, impl_->b_norm + (size_t)(r_off + skip_t) * D,
+                                              impl_->b_idx_w + (size_t)(r_off + skip_t) * (size_t)cfg.index_head_count, need_t);
+                        }
                     }
                     for (uint32_t tc = 0u; tc < (uint32_t)r_len; tc += Impl::kIdxScoreTile) {
                         uint32_t tn = std::min<uint32_t>(Impl::kIdxScoreTile, (uint32_t)r_len - tc);
@@ -6309,15 +6481,10 @@ bool DeepSeekV41Model::forward_batch_prefill_greedy(
     const int32_t* h_lens, int n_reqs, int32_t* h_out_tokens)
 {
     if (!impl_ || n_reqs < 2 || n_reqs > 16 || !h_tokens || !h_slots || !h_positions || !h_lens) return false;
-    bool has_comp_layers = false;
-    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
-        if (cfg.compress_ratio_for(l) > 0) { has_comp_layers = true; break; }
-    }
     int total_T = 0;
     for (int r = 0; r < n_reqs; ++r) {
         if (h_lens[r] <= 0 || h_slots[r] < 0 || h_slots[r] >= max_slots || h_positions[r] < 0) return false;
         if (h_positions[r] + h_lens[r] > max_seq_len) return false;
-        if (has_comp_layers && cfg.sliding_window > 0 && h_positions[r] + h_lens[r] > cfg.sliding_window) return false;
         for (int j = 0; j < r; ++j) {
             if (h_slots[j] == h_slots[r]) return false;
         }
@@ -6730,7 +6897,7 @@ void DeepSeekV41Model::draft_tokens_with_conf(int32_t anchor_tok, int anchor_pos
     if (ds.tp_sharded && tp_size > 1 && tp_rank == 0) {
         DsTpStepCmd cmd{};
         cmd.op = DsTpOp::DsparkDraft;
-        cmd.T = B;
+        cmd.T = impl_->dspark_sampled_logits_only ? -B : B;
         cmd.start_pos = anchor_pos;
         cmd.slot_id = slot_id;
         impl_->comm.ctrl.broadcast_cmd(cmd, &anchor_tok, 1);
@@ -6991,6 +7158,33 @@ void DeepSeekV41Model::draft_tokens_with_conf(int32_t anchor_tok, int anchor_pos
     if (!launched) {
         emit_draft_body(false);
     }
+    if (impl_->dspark_sampled_logits_only) {
+        if (impl_->lm_head_tp && ds.markov_tp) {
+            if (!ds.tp_sharded && tp_size > 1 && tp_rank == 0) {
+                DsTpStepCmd cmd{};
+                cmd.op = DsTpOp::LmHead;
+                cmd.T = B;
+                cmd.slot_id = 4;
+                impl_->comm.ctrl.broadcast_cmd(cmd);
+                impl_->bcast_f32_fast(impl_->b_norm, (size_t)B * D);
+            }
+            impl_->run_linear(impl_->lm_head, impl_->b_norm, impl_->b_logits_local, (uint32_t)B);
+            if (tp_size > 1 && tp_rank > 0) {
+                cuda_check(cudaStreamSynchronize(impl_->stream), "dspark_draft_sampled_worker_sync");
+                impl_->check_rdma_ok();
+            }
+            return;
+        }
+        if (tp_size > 1 && tp_rank > 0) {
+            cuda_check(cudaStreamSynchronize(impl_->stream), "dspark_draft_sampled_worker_sync");
+            impl_->check_rdma_ok();
+            return;
+        }
+        if (impl_->lm_head_tp) {
+            impl_->run_lm_head_full_tp((uint32_t)B, (uint32_t)D, ds.b_logits_blk);
+        }
+        return;
+    }
     if (impl_->lm_head_tp) {
         if (ds.markov_tp) {
             impl_->run_dspark_markov_tp(1, B, (uint32_t)D, V, &anchor_tok, ds.tp_sharded);
@@ -7064,6 +7258,7 @@ void DeepSeekV41Model::draft_tokens_batch_with_conf(const int32_t* anchor_toks, 
         cmd.op = DsTpOp::DsparkDraftBatch;
         cmd.T = S;
         cmd.start_pos = L;
+        cmd.slot_id = impl_->dspark_sampled_logits_only ? 1 : 0;
         std::vector<int32_t> meta((size_t)(3 * S));
         for (int s = 0; s < S; ++s) {
             meta[(size_t)s] = anchor_toks[s];
@@ -7327,6 +7522,33 @@ void DeepSeekV41Model::draft_tokens_batch_with_conf(const int32_t* anchor_toks, 
     if (!launched) {
         emit_body();
     }
+    if (impl_->dspark_sampled_logits_only) {
+        if (impl_->lm_head_tp && ds.markov_tp) {
+            if (!ds.tp_sharded && tp_size > 1 && tp_rank == 0) {
+                DsTpStepCmd cmd{};
+                cmd.op = DsTpOp::LmHead;
+                cmd.T = total;
+                cmd.slot_id = 4;
+                impl_->comm.ctrl.broadcast_cmd(cmd);
+                impl_->bcast_f32_fast(impl_->b_norm, (size_t)total * D);
+            }
+            impl_->run_linear(impl_->lm_head, impl_->b_norm, impl_->b_logits_local, (uint32_t)total);
+            if (tp_size > 1 && tp_rank > 0) {
+                cuda_check(cudaStreamSynchronize(impl_->stream), "dspark_draft_batch_sampled_worker_sync");
+                impl_->check_rdma_ok();
+            }
+            return;
+        }
+        if (tp_size > 1 && tp_rank > 0) {
+            cuda_check(cudaStreamSynchronize(impl_->stream), "dspark_draft_batch_sampled_worker_sync");
+            impl_->check_rdma_ok();
+            return;
+        }
+        if (impl_->lm_head_tp) {
+            impl_->run_lm_head_full_tp((uint32_t)total, (uint32_t)D, impl_->b_batch_logits);
+        }
+        return;
+    }
     if (impl_->lm_head_tp) {
         if (ds.markov_tp) {
             impl_->run_dspark_markov_tp(S, L, (uint32_t)D, V, anchor_toks, ds.tp_sharded);
@@ -7365,6 +7587,596 @@ void DeepSeekV41Model::draft_tokens_batch_with_conf(const int32_t* anchor_toks, 
     for (int s = 0; s < S; ++s) {
         for (int i = 0; i < L; ++i) {
             h_out_drafts[s * L + i] = mt_out[s * (L + 1) + i + 1];
+        }
+    }
+}
+
+void DeepSeekV41Model::draft_tokens_sampled(
+    int32_t anchor_tok, int anchor_pos, int num_draft,
+    float temp, float top_p, std::mt19937& rng,
+    int32_t* h_out_drafts, DraftTokenDist* h_out_q,
+    float* h_out_probs, int slot_id) {
+    if (!impl_->dspark.loaded || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return;
+    int B = std::clamp(num_draft, 1, impl_->dspark.block_size);
+    if (temp <= 0.0f) {
+        draft_tokens_with_conf(anchor_tok, anchor_pos, B, h_out_drafts, h_out_probs, slot_id);
+        if (h_out_q) {
+            for (int i = 0; i < B; ++i) {
+                h_out_q[i].count = 1;
+                h_out_q[i].probs[0] = 1.0f;
+                h_out_q[i].ids[0] = h_out_drafts[i];
+                h_out_q[i].pre_conf = h_out_probs ? h_out_probs[i] : 0.5f;
+            }
+        }
+        return;
+    }
+    auto& ds = impl_->dspark;
+    uint32_t V = (uint32_t)cfg.vocab_size;
+    size_t D = (size_t)ds.hidden_size;
+    const uint16_t* w1 = reinterpret_cast<const uint16_t*>(ds.markov_w1.ptr);
+    const uint16_t* w2 = reinterpret_cast<const uint16_t*>(ds.markov_w2.ptr);
+
+    {
+        impl_->dspark_sampled_logits_only = true;
+        struct DsFlagReset { Impl* im; ~DsFlagReset() { im->dspark_sampled_logits_only = false; } } rg{impl_.get()};
+        draft_tokens_with_conf(anchor_tok, anchor_pos, B, nullptr, nullptr, slot_id);
+    }
+    if (tp_size > 1 && tp_rank > 0) return;
+
+    impl_->h_markov_pin[0] = anchor_tok;
+    cudaMemcpyAsync(ds.b_markov_toks, impl_->h_markov_pin, sizeof(int32_t), cudaMemcpyHostToDevice, impl_->stream);
+
+    SampledVerifyExtractArgs sargs{};
+    fill_verify_row_args(sargs, 0, 0, nullptr, temp, top_p, nullptr, 0);
+    std::vector<std::pair<double, int32_t>> q_dist;
+    q_dist.reserve(256);
+    const bool sharded_markov = (impl_->lm_head_tp && ds.markov_tp);
+    int32_t prev_tok = anchor_tok;
+    int32_t sampled_seq[16] = {};
+    sampled_seq[0] = anchor_tok;
+
+    for (int i = 0; i < B; ++i) {
+        if (sharded_markov) {
+            int n_shards = impl_->extract_markov_sampled_shards_tp(1, B, i, &prev_tok, cfg.vocab_size, sargs);
+            std::vector<SampledRowSummary> rsums((size_t)n_shards);
+            std::vector<const SampledCand*> rcands((size_t)n_shards);
+            for (int sh = 0; sh < n_shards; ++sh) {
+                rsums[(size_t)sh] = impl_->h_sampled_sums_pin[sh];
+                rcands[(size_t)sh] = impl_->h_sampled_cands_pin + (size_t)sh * (size_t)kSampledVerifyMaxCand;
+            }
+            if (!build_filtered_distribution_from_shards(
+                    rsums.data(), rcands.data(), n_shards, cfg.vocab_size, temp, top_p, q_dist, 0)) {
+                impl_->gather_markov_biased_logits_tp(1, ds.b_logits_blk);
+                impl_->h_sampled_logits_fallback.resize((size_t)cfg.vocab_size);
+                cuda_check(cudaMemcpy(impl_->h_sampled_logits_fallback.data(), ds.b_logits_blk,
+                                      (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost),
+                           "copy_draft_sampled_tp_fallback");
+                q_dist = build_filtered_distribution(impl_->h_sampled_logits_fallback.data(), cfg.vocab_size, temp, top_p);
+            }
+        } else {
+            cuda_gguf::launch_markov_bias_add_bf16(
+                ds.b_logits_blk + (size_t)i * V, w1, w2,
+                ds.b_markov_toks + i, ds.b_markov_logits, V, (uint32_t)ds.markov_rank, impl_->stream);
+            launch_sampled_verify_extract(
+                ds.b_markov_logits, impl_->d_sampled_sums, impl_->d_sampled_cands,
+                1, 0, cfg.vocab_size, 0, cfg.vocab_size, 0.0f, sargs, impl_->stream);
+            cuda_check(cudaMemcpyAsync(impl_->h_sampled_sums_pin, impl_->d_sampled_sums,
+                                       sizeof(SampledRowSummary), cudaMemcpyDeviceToHost, impl_->stream),
+                       "copy_draft_sampled_sum");
+            cuda_check(cudaMemcpyAsync(impl_->h_sampled_cands_pin, impl_->d_sampled_cands,
+                                       (size_t)kSampledVerifyMaxCand * sizeof(SampledCand), cudaMemcpyDeviceToHost, impl_->stream),
+                       "copy_draft_sampled_cands");
+            cuda_check(cudaStreamSynchronize(impl_->stream), "draft_sampled_step_sync");
+
+            const SampledCand* cands_ptr = impl_->h_sampled_cands_pin;
+            if (!build_filtered_distribution_from_shards(
+                    impl_->h_sampled_sums_pin, &cands_ptr, 1, cfg.vocab_size, temp, top_p, q_dist, 0)) {
+                impl_->h_sampled_logits_fallback.resize((size_t)cfg.vocab_size);
+                cuda_check(cudaMemcpy(impl_->h_sampled_logits_fallback.data(), ds.b_markov_logits,
+                                      (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost),
+                           "copy_draft_sampled_fallback");
+                q_dist = build_filtered_distribution(impl_->h_sampled_logits_fallback.data(), cfg.vocab_size, temp, top_p);
+            }
+        }
+        int32_t tok = sample_draft_token_and_dist(q_dist, rng, h_out_q ? (h_out_q + i) : nullptr, 0.5f);
+        h_out_drafts[i] = tok;
+        prev_tok = tok;
+        if (i + 1 < 16) sampled_seq[i + 1] = tok;
+        if (!sharded_markov) {
+            impl_->h_markov_pin[i + 1] = tok;
+            cudaMemcpyAsync(ds.b_markov_toks + i + 1, impl_->h_markov_pin + i + 1, sizeof(int32_t),
+                            cudaMemcpyHostToDevice, impl_->stream);
+        }
+    }
+    if (sharded_markov && h_out_probs != nullptr) {
+        for (int i = 0; i <= B && i < 16; ++i) impl_->h_markov_pin[i] = sampled_seq[i];
+        cudaMemcpyAsync(ds.b_markov_toks, impl_->h_markov_pin, (size_t)(B + 1) * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, impl_->stream);
+    }
+
+    if (h_out_probs != nullptr) {
+        if (ds.conf_w != nullptr && ds.b_conf_probs != nullptr) {
+            cuda_gguf::launch_dspark_confidence_f16(
+                impl_->b_hidden, w1, ds.conf_w, ds.b_markov_toks, ds.b_conf_probs,
+                1u, (uint32_t)B, (uint32_t)D, (uint32_t)ds.markov_rank, V, impl_->stream);
+            cuda_check(cudaMemcpyAsync(h_out_probs, ds.b_conf_probs, (size_t)B * sizeof(float),
+                                       cudaMemcpyDeviceToHost, impl_->stream), "copy_dspark_sampled_conf");
+            cuda_check(cudaStreamSynchronize(impl_->stream), "dspark_sampled_conf_sync");
+        } else {
+            for (int i = 0; i < B; ++i) h_out_probs[i] = 0.5f;
+        }
+        if (h_out_q) {
+            for (int i = 0; i < B; ++i) h_out_q[i].pre_conf = h_out_probs[i];
+        }
+    } else {
+        cuda_check(cudaStreamSynchronize(impl_->stream), "dspark_sampled_done_sync");
+    }
+}
+
+void DeepSeekV41Model::draft_tokens_batch_sampled(
+    const int32_t* anchor_toks, const int32_t* anchor_pos,
+    const int32_t* slots, int S, int num_draft,
+    const float* temps, const float* top_ps, std::mt19937* const* rngs,
+    int32_t* h_out_drafts, DraftTokenDist* h_out_q,
+    float* h_out_probs) {
+    if (!impl_->dspark.loaded || S <= 0 || num_draft <= 0) return;
+    if (S == 1) {
+        draft_tokens_sampled(
+            anchor_toks[0], anchor_pos[0], num_draft,
+            temps ? temps[0] : 0.0f, top_ps ? top_ps[0] : 1.0f, *rngs[0],
+            h_out_drafts, h_out_q, h_out_probs, slots[0]);
+        return;
+    }
+    auto& ds = impl_->dspark;
+    int L = std::clamp(num_draft, 1, ds.block_size);
+    int total = S * L;
+    if (S > 8 || total > 32 || total > max_batch_tokens || L != num_draft || (S * (L + 1)) > 48) {
+        for (int s = 0; s < S; ++s) {
+            draft_tokens_sampled(
+                anchor_toks[s], anchor_pos[s], num_draft,
+                temps ? temps[s] : 0.0f, top_ps ? top_ps[s] : 1.0f, *rngs[s],
+                h_out_drafts + s * num_draft,
+                h_out_q ? (h_out_q + s * num_draft) : nullptr,
+                h_out_probs ? (h_out_probs + s * num_draft) : nullptr,
+                slots[s]);
+        }
+        return;
+    }
+    uint32_t V = (uint32_t)cfg.vocab_size;
+    size_t D = (size_t)ds.hidden_size;
+    const uint16_t* w1 = reinterpret_cast<const uint16_t*>(ds.markov_w1.ptr);
+    const uint16_t* w2 = reinterpret_cast<const uint16_t*>(ds.markov_w2.ptr);
+
+    {
+        impl_->dspark_sampled_logits_only = true;
+        struct DsFlagReset { Impl* im; ~DsFlagReset() { im->dspark_sampled_logits_only = false; } } rg{impl_.get()};
+        draft_tokens_batch_with_conf(anchor_toks, anchor_pos, slots, S, L, nullptr, nullptr);
+    }
+    if (tp_size > 1 && tp_rank > 0) return;
+
+    int n_mt = S * (L + 1);
+    for (int i = 0; i < n_mt; ++i) impl_->h_markov_pin[i] = 0;
+    for (int s = 0; s < S; ++s) impl_->h_markov_pin[s * (L + 1)] = anchor_toks[s];
+    cudaMemcpyAsync(ds.b_markov_toks, impl_->h_markov_pin, (size_t)n_mt * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, impl_->stream);
+
+    SampledVerifyExtractArgs sargs{};
+    for (int s = 0; s < S; ++s) {
+        float t = temps ? temps[s] : 0.0f;
+        float p = top_ps ? top_ps[s] : 1.0f;
+        fill_verify_row_args(sargs, s, 0, nullptr, t, p, nullptr, 0);
+    }
+
+    std::vector<std::pair<double, int32_t>> q_dist;
+    q_dist.reserve(256);
+    const bool sharded_markov = (impl_->lm_head_tp && ds.markov_tp);
+    int32_t prev_toks[8] = {};
+    int32_t sampled_mt[64] = {};
+    for (int s = 0; s < S; ++s) {
+        prev_toks[s] = anchor_toks[s];
+        sampled_mt[s * (L + 1)] = anchor_toks[s];
+    }
+
+    for (int i = 0; i < L; ++i) {
+        if (sharded_markov) {
+            int n_shards = impl_->extract_markov_sampled_shards_tp(S, L, i, prev_toks, cfg.vocab_size, sargs);
+            bool need_gather = false;
+            bool ok_s[8] = {};
+            std::vector<std::pair<double, int32_t>> q_dists_s[8];
+            std::vector<SampledRowSummary> rsums((size_t)n_shards);
+            std::vector<const SampledCand*> rcands((size_t)n_shards);
+            for (int s = 0; s < S; ++s) {
+                float t = temps ? temps[s] : 0.0f;
+                float p = top_ps ? top_ps[s] : 1.0f;
+                for (int sh = 0; sh < n_shards; ++sh) {
+                    int idx = sh * S + s;
+                    rsums[(size_t)sh] = impl_->h_sampled_sums_pin[idx];
+                    rcands[(size_t)sh] = impl_->h_sampled_cands_pin + (size_t)idx * (size_t)kSampledVerifyMaxCand;
+                }
+                ok_s[s] = build_filtered_distribution_from_shards(
+                    rsums.data(), rcands.data(), n_shards, cfg.vocab_size, t, p, q_dists_s[s], 0);
+                if (!ok_s[s]) need_gather = true;
+            }
+            if (need_gather) {
+                impl_->gather_markov_biased_logits_tp(S, ds.b_logits_blk);
+                impl_->h_sampled_logits_fallback.resize((size_t)S * (size_t)cfg.vocab_size);
+                cuda_check(cudaMemcpy(impl_->h_sampled_logits_fallback.data(), ds.b_logits_blk,
+                                      (size_t)S * (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost),
+                           "copy_batch_draft_sampled_tp_fallback");
+                for (int s = 0; s < S; ++s) {
+                    if (ok_s[s]) continue;
+                    float t = temps ? temps[s] : 0.0f;
+                    float p = top_ps ? top_ps[s] : 1.0f;
+                    q_dists_s[s] = build_filtered_distribution(
+                        impl_->h_sampled_logits_fallback.data() + (size_t)s * (size_t)cfg.vocab_size,
+                        cfg.vocab_size, t, p);
+                }
+            }
+            for (int s = 0; s < S; ++s) {
+                DraftTokenDist* q_dst = h_out_q ? (h_out_q + s * L + i) : nullptr;
+                int32_t tok = sample_draft_token_and_dist(q_dists_s[s], *rngs[s], q_dst, 0.5f);
+                h_out_drafts[s * L + i] = tok;
+                prev_toks[s] = tok;
+                sampled_mt[s * (L + 1) + i + 1] = tok;
+            }
+        } else {
+            for (int s = 0; s < S; ++s) {
+                int mt_off = s * (L + 1);
+                cuda_gguf::launch_markov_bias_add_bf16(
+                    impl_->b_batch_logits + (size_t)(s * L + i) * V, w1, w2,
+                    ds.b_markov_toks + mt_off + i, ds.b_logits_blk + (size_t)s * V, V,
+                    (uint32_t)ds.markov_rank, impl_->stream);
+            }
+            launch_sampled_verify_extract(
+                ds.b_logits_blk, impl_->d_sampled_sums, impl_->d_sampled_cands,
+                S, 0, cfg.vocab_size, 0, cfg.vocab_size, 0.0f, sargs, impl_->stream);
+            cuda_check(cudaMemcpyAsync(impl_->h_sampled_sums_pin, impl_->d_sampled_sums,
+                                       (size_t)S * sizeof(SampledRowSummary), cudaMemcpyDeviceToHost, impl_->stream),
+                       "copy_batch_draft_sampled_sums");
+            cuda_check(cudaMemcpyAsync(impl_->h_sampled_cands_pin, impl_->d_sampled_cands,
+                                       (size_t)S * (size_t)kSampledVerifyMaxCand * sizeof(SampledCand), cudaMemcpyDeviceToHost, impl_->stream),
+                       "copy_batch_draft_sampled_cands");
+            cuda_check(cudaStreamSynchronize(impl_->stream), "batch_draft_sampled_step_sync");
+
+            for (int s = 0; s < S; ++s) {
+                float t = temps ? temps[s] : 0.0f;
+                float p = top_ps ? top_ps[s] : 1.0f;
+                const SampledCand* cands_ptr = impl_->h_sampled_cands_pin + (size_t)s * (size_t)kSampledVerifyMaxCand;
+                if (!build_filtered_distribution_from_shards(
+                        impl_->h_sampled_sums_pin + s, &cands_ptr, 1, cfg.vocab_size, t, p, q_dist, 0)) {
+                    impl_->h_sampled_logits_fallback.resize((size_t)cfg.vocab_size);
+                    cuda_check(cudaMemcpy(impl_->h_sampled_logits_fallback.data(), ds.b_logits_blk + (size_t)s * V,
+                                          (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost),
+                               "copy_batch_draft_sampled_fallback");
+                    q_dist = build_filtered_distribution(impl_->h_sampled_logits_fallback.data(), cfg.vocab_size, t, p);
+                }
+                DraftTokenDist* q_dst = h_out_q ? (h_out_q + s * L + i) : nullptr;
+                int32_t tok = sample_draft_token_and_dist(q_dist, *rngs[s], q_dst, 0.5f);
+                h_out_drafts[s * L + i] = tok;
+                impl_->h_markov_pin[s * (L + 1) + i + 1] = tok;
+            }
+            cudaMemcpyAsync(ds.b_markov_toks, impl_->h_markov_pin, (size_t)n_mt * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, impl_->stream);
+        }
+    }
+    if (sharded_markov && h_out_probs != nullptr) {
+        for (int i = 0; i < n_mt && i < 64; ++i) impl_->h_markov_pin[i] = sampled_mt[i];
+        cudaMemcpyAsync(ds.b_markov_toks, impl_->h_markov_pin, (size_t)n_mt * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, impl_->stream);
+    }
+
+    if (h_out_probs != nullptr) {
+        if (ds.conf_w != nullptr && ds.b_conf_probs != nullptr) {
+            cuda_gguf::launch_dspark_confidence_f16(
+                impl_->b_hidden, w1, ds.conf_w, ds.b_markov_toks, ds.b_conf_probs,
+                (uint32_t)S, (uint32_t)L, (uint32_t)D, (uint32_t)ds.markov_rank, V, impl_->stream);
+            cuda_check(cudaMemcpyAsync(h_out_probs, ds.b_conf_probs, (size_t)total * sizeof(float),
+                                       cudaMemcpyDeviceToHost, impl_->stream), "copy_dspark_batch_sampled_conf");
+            cuda_check(cudaStreamSynchronize(impl_->stream), "dspark_batch_sampled_conf_sync");
+        } else {
+            for (int i = 0; i < total; ++i) h_out_probs[i] = 0.5f;
+        }
+        if (h_out_q) {
+            for (int i = 0; i < total; ++i) h_out_q[i].pre_conf = h_out_probs[i];
+        }
+    } else {
+        cuda_check(cudaStreamSynchronize(impl_->stream), "dspark_batch_sampled_done_sync");
+    }
+}
+
+SpecVerifyResult DeepSeekV41Model::forward_verify_sampled(
+    const int32_t* h_tokens, int T, int start_pos,
+    float temp, float top_p, std::mt19937& rng,
+    const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists,
+    int slot_id) {
+    SpecVerifyResult res{};
+    if (T <= 0) return res;
+    if (T == 1) {
+        forward_and_greedy(h_tokens, 1, start_pos, slot_id);
+        if (tp_size > 1 && tp_rank > 0) return res;
+        // For T == 1, forward_and_greedy already materialized full [1, V] logits in impl_->b_logits on rank 0.
+        SampledVerifyExtractArgs sargs{};
+        fill_verify_row_args(sargs, 0, 0, nullptr, temp, top_p, nullptr, 0);
+        launch_sampled_verify_extract(
+            impl_->b_logits, impl_->d_sampled_sums, impl_->d_sampled_cands,
+            1, 0, cfg.vocab_size, 0, cfg.vocab_size, 0.0f, sargs, impl_->stream);
+        cuda_check(cudaMemcpyAsync(impl_->h_sampled_sums_pin, impl_->d_sampled_sums,
+                                   sizeof(SampledRowSummary), cudaMemcpyDeviceToHost, impl_->stream),
+                   "copy_verify1_sampled_sum");
+        cuda_check(cudaMemcpyAsync(impl_->h_sampled_cands_pin, impl_->d_sampled_cands,
+                                   (size_t)kSampledVerifyMaxCand * sizeof(SampledCand), cudaMemcpyDeviceToHost, impl_->stream),
+                   "copy_verify1_sampled_cands");
+        cuda_check(cudaStreamSynchronize(impl_->stream), "verify1_sampled_sync");
+        if (!speculative_verify_from_shards(
+                impl_->h_sampled_sums_pin, impl_->h_sampled_cands_pin, 1, 1, 0, 0,
+                cfg.vocab_size, nullptr, temp, top_p, rng, res, 0, nullptr)) {
+            impl_->h_sampled_logits_fallback.resize((size_t)cfg.vocab_size);
+            cuda_check(cudaMemcpy(impl_->h_sampled_logits_fallback.data(), impl_->b_logits,
+                                  (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost),
+                       "copy_verify1_fallback");
+            res = speculative_verify_sequence(
+                impl_->h_sampled_logits_fallback.data(), 0, cfg.vocab_size, nullptr, temp, top_p, rng);
+        }
+        return res;
+    }
+    if (slot_id == 0 && impl_->dspark.loaded && T <= 8) {
+        int32_t dummy_out[8] = {};
+        forward_verify_greedy(h_tokens, T, start_pos, dummy_out);
+        if (tp_size > 1 && tp_rank > 0) return res;
+        SampledVerifyExtractArgs sargs{};
+        fill_verify_row_args(sargs, 0, T - 1, h_tokens + 1, temp, top_p, nullptr, 0);
+        int n_shards = impl_->extract_sampled_shards(impl_->dspark.b_logits_blk, T, cfg.vocab_size, sargs);
+        if (speculative_verify_from_shards(
+                impl_->h_sampled_sums_pin, impl_->h_sampled_cands_pin, n_shards, T, 0, T - 1,
+                cfg.vocab_size, h_tokens + 1, temp, top_p, rng, res, 0, draft_dists)) {
+            return res;
+        }
+        if (impl_->lm_head_tp) {
+            impl_->run_lm_head_full_tp((uint32_t)T, (uint32_t)cfg.hidden_size, impl_->dspark.b_logits_blk);
+        }
+        size_t n_logits = (size_t)T * (size_t)cfg.vocab_size;
+        impl_->h_sampled_logits_fallback.resize(n_logits);
+        cuda_check(cudaMemcpy(impl_->h_sampled_logits_fallback.data(), impl_->dspark.b_logits_blk,
+                              n_logits * sizeof(float), cudaMemcpyDeviceToHost),
+                   "copy_verify_sampled_fallback");
+        return speculative_verify_sequence(
+            impl_->h_sampled_logits_fallback.data(), T - 1, cfg.vocab_size, h_tokens + 1,
+            temp, top_p, rng, 0.0f, draft_dists);
+    }
+    if (T >= 2 && T <= 32 && T <= max_batch_tokens && cfg.head_dim == 512) {
+        std::mt19937* rng_ptr = &rng;
+        const std::vector<std::vector<std::pair<double, int32_t>>>* dd_ptr = draft_dists;
+        forward_batch_verify_sampled(h_tokens, &slot_id, &start_pos, 1, T, &temp, &top_p, &rng_ptr, &dd_ptr, &res);
+        return res;
+    }
+    // Genuine sequential verification fallback (arbitrary slot_id, head_dim, or T > 32)
+    impl_->lm_head_mode = 1;
+    struct ResetLmGuard { Impl* im; ~ResetLmGuard() { im->lm_head_mode = 0; } } lmg{impl_.get()};
+    forward_and_greedy(h_tokens, T, start_pos, slot_id);
+    impl_->lm_head_mode = 0;
+    if (tp_size > 1 && tp_rank > 0) return res;
+    size_t n_logits = (size_t)T * (size_t)cfg.vocab_size;
+    impl_->h_sampled_logits_fallback.resize(n_logits);
+    if (impl_->lm_head_tp) {
+        for (int off = 0; off < T; off += 32) {
+            int n = std::min(32, T - off);
+            if (off > 0) {
+                cudaMemcpyAsync(impl_->b_norm, impl_->b_norm + (size_t)off * (size_t)cfg.hidden_size,
+                                (size_t)n * (size_t)cfg.hidden_size * sizeof(float),
+                                cudaMemcpyDeviceToDevice, impl_->stream);
+            }
+            impl_->run_lm_head_full_tp((uint32_t)n, (uint32_t)cfg.hidden_size, impl_->b_batch_logits);
+            cuda_check(cudaMemcpy(impl_->h_sampled_logits_fallback.data() + (size_t)off * (size_t)cfg.vocab_size,
+                                  impl_->b_batch_logits, (size_t)n * (size_t)cfg.vocab_size * sizeof(float),
+                                  cudaMemcpyDeviceToHost), "copy_verify_seq_tp_fallback");
+        }
+    } else {
+        for (int off = 0; off < T; off += 32) {
+            int n = std::min(32, T - off);
+            impl_->run_linear(impl_->lm_head, impl_->b_norm + (size_t)off * (size_t)cfg.hidden_size,
+                              impl_->b_batch_logits, (uint32_t)n);
+            cuda_check(cudaMemcpy(impl_->h_sampled_logits_fallback.data() + (size_t)off * (size_t)cfg.vocab_size,
+                                  impl_->b_batch_logits, (size_t)n * (size_t)cfg.vocab_size * sizeof(float),
+                                  cudaMemcpyDeviceToHost), "copy_verify_seq_fallback");
+        }
+    }
+    return speculative_verify_sequence(
+        impl_->h_sampled_logits_fallback.data(), T - 1, cfg.vocab_size, h_tokens + 1,
+        temp, top_p, rng, 0.0f, draft_dists);
+}
+
+void DeepSeekV41Model::forward_batch_verify_sampled(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+    int B, int L,
+    const float* temps, const float* top_ps, std::mt19937* const* rngs,
+    const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists,
+    SpecVerifyResult* h_out_results) {
+    if (B <= 0 || L <= 0) return;
+    if (B == 1 && h_slots[0] == 0 && impl_->dspark.loaded && L <= 8) {
+        h_out_results[0] = forward_verify_sampled(
+            h_tokens, L, h_positions[0],
+            temps ? temps[0] : 0.0f, top_ps ? top_ps[0] : 1.0f, *rngs[0],
+            draft_dists ? draft_dists[0] : nullptr, h_slots[0]);
+        return;
+    }
+    int total = B * L;
+    bool can_batch = (total >= 2 && total <= 32 && total <= max_batch_tokens && cfg.head_dim == 512);
+    if (can_batch) {
+        int32_t flat_slots[32] = {};
+        int32_t flat_pos[32] = {};
+        int32_t dummy_out[32] = {};
+        for (int b = 0; b < B; ++b) {
+            for (int j = 0; j < L; ++j) {
+                flat_slots[b * L + j] = h_slots[b];
+                flat_pos[b * L + j] = h_positions[b] + j;
+            }
+        }
+        forward_batch_decode_greedy(h_tokens, flat_slots, flat_pos, total, dummy_out);
+        if (tp_size > 1 && tp_rank > 0) return;
+
+        SampledVerifyExtractArgs sargs{};
+        for (int b = 0; b < B; ++b) {
+            float t = temps ? temps[b] : 0.0f;
+            float p = top_ps ? top_ps[b] : 1.0f;
+            fill_verify_row_args(sargs, b * L, L - 1, h_tokens + b * L + 1, t, p, nullptr, 0);
+        }
+        int n_shards = impl_->extract_sampled_shards(impl_->b_batch_logits, total, cfg.vocab_size, sargs);
+
+        bool seq_ok[32] = {};
+        bool any_fallback = false;
+        for (int b = 0; b < B; ++b) {
+            float t = temps ? temps[b] : 0.0f;
+            float p = top_ps ? top_ps[b] : 1.0f;
+            seq_ok[b] = speculative_verify_from_shards(
+                impl_->h_sampled_sums_pin, impl_->h_sampled_cands_pin, n_shards, total, b * L, L - 1,
+                cfg.vocab_size, h_tokens + b * L + 1, t, p, *rngs[b], h_out_results[b],
+                0, draft_dists ? draft_dists[b] : nullptr);
+            if (!seq_ok[b]) any_fallback = true;
+        }
+        if (any_fallback) {
+            if (impl_->lm_head_tp) {
+                impl_->run_lm_head_full_tp((uint32_t)total, (uint32_t)cfg.hidden_size, impl_->b_batch_logits);
+            }
+            size_t n_logits = (size_t)total * (size_t)cfg.vocab_size;
+            impl_->h_sampled_logits_fallback.resize(n_logits);
+            cuda_check(cudaMemcpy(impl_->h_sampled_logits_fallback.data(), impl_->b_batch_logits,
+                                  n_logits * sizeof(float), cudaMemcpyDeviceToHost),
+                       "copy_batch_verify_sampled_fallback");
+            for (int b = 0; b < B; ++b) {
+                if (seq_ok[b]) continue;
+                float t = temps ? temps[b] : 0.0f;
+                float p = top_ps ? top_ps[b] : 1.0f;
+                const float* row_logits = impl_->h_sampled_logits_fallback.data() + (size_t)b * (size_t)L * (size_t)cfg.vocab_size;
+                h_out_results[b] = speculative_verify_sequence(
+                    row_logits, L - 1, cfg.vocab_size, h_tokens + b * L + 1,
+                    t, p, *rngs[b], 0.0f, draft_dists ? draft_dists[b] : nullptr);
+            }
+        }
+        return;
+    }
+    size_t tap_cap_toks = std::max<size_t>((size_t)max_batch_tokens, 32u);
+    if (impl_->dspark.loaded && (size_t)total > tap_cap_toks) {
+        throw std::runtime_error("forward_batch_verify_sampled aggregate batch exceeds DSpark tap capacity");
+    }
+    size_t tap_tok_elems = impl_->dspark.loaded ? (impl_->dspark.target_layers.size() * (size_t)cfg.hidden_size) : 0;
+    std::vector<float> saved_taps((size_t)total * tap_tok_elems);
+    for (int b = 0; b < B; ++b) {
+        h_out_results[b] = forward_verify_sampled(
+            h_tokens + b * L, L, h_positions[b],
+            temps ? temps[b] : 0.0f, top_ps ? top_ps[b] : 1.0f, *rngs[b],
+            draft_dists ? draft_dists[b] : nullptr, h_slots[b]);
+        if (impl_->dspark.loaded && tap_tok_elems > 0 && (tp_size <= 1 || tp_rank == 0)) {
+            cuda_check(cudaMemcpy(saved_taps.data() + (size_t)b * (size_t)L * tap_tok_elems,
+                                  impl_->dspark.b_taps, (size_t)L * tap_tok_elems * sizeof(float),
+                                  cudaMemcpyDeviceToHost), "save_batch_sampled_taps");
+        }
+    }
+    if (impl_->dspark.loaded && tap_tok_elems > 0 && (tp_size <= 1 || tp_rank == 0)) {
+        cuda_check(cudaMemcpy(impl_->dspark.b_taps, saved_taps.data(),
+                              (size_t)total * tap_tok_elems * sizeof(float),
+                              cudaMemcpyHostToDevice), "restore_batch_sampled_taps");
+        if (impl_->dspark.tp_sharded && tp_size > 1 && tp_rank == 0) {
+            DsTpStepCmd cmd{};
+            cmd.op = DsTpOp::DsparkSyncTaps;
+            cmd.T = total;
+            impl_->comm.ctrl.broadcast_cmd(cmd);
+            impl_->comm.broadcast_f32(impl_->dspark.b_taps, (size_t)total * tap_tok_elems, 0, impl_->stream);
+            cuda_check(cudaStreamSynchronize(impl_->stream), "batch_sampled_taps_sync");
+        }
+    }
+}
+
+void DeepSeekV41Model::forward_batch_decode_sampled(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+    int B, const float* temps, const float* top_ps, std::mt19937* const* rngs,
+    int32_t* h_out_tokens) {
+    if (B <= 0) return;
+    if (B == 1) {
+        SpecVerifyResult r = forward_verify_sampled(
+            h_tokens, 1, h_positions[0],
+            temps ? temps[0] : 0.0f, top_ps ? top_ps[0] : 1.0f, *rngs[0], nullptr, h_slots[0]);
+        h_out_tokens[0] = r.next_token;
+        return;
+    }
+    for (int off = 0; off < B; off += 32) {
+        int n = std::min(32, B - off);
+        bool can_batch = (n >= 2 && n <= max_batch_tokens && cfg.head_dim == 512);
+        if (!can_batch) {
+            size_t tap_tok_elems = impl_->dspark.loaded ? (impl_->dspark.target_layers.size() * (size_t)cfg.hidden_size) : 0;
+            bool save_taps = (impl_->dspark.loaded && tap_tok_elems > 0 && n > 1 && off == 0 && B <= 32);
+            std::vector<float> saved_taps(save_taps ? ((size_t)n * tap_tok_elems) : 0u);
+            for (int b = 0; b < n; ++b) {
+                SpecVerifyResult r = forward_verify_sampled(
+                    h_tokens + off + b, 1, h_positions[off + b],
+                    temps ? temps[off + b] : 0.0f, top_ps ? top_ps[off + b] : 1.0f,
+                    *rngs[off + b], nullptr, h_slots[off + b]);
+                h_out_tokens[off + b] = r.next_token;
+                if (save_taps && (tp_size <= 1 || tp_rank == 0)) {
+                    cuda_check(cudaMemcpy(saved_taps.data() + (size_t)b * tap_tok_elems,
+                                          impl_->dspark.b_taps, tap_tok_elems * sizeof(float),
+                                          cudaMemcpyDeviceToHost), "save_batch_dec_sampled_taps");
+                }
+            }
+            if (save_taps && (tp_size <= 1 || tp_rank == 0)) {
+                cuda_check(cudaMemcpy(impl_->dspark.b_taps, saved_taps.data(),
+                                      (size_t)n * tap_tok_elems * sizeof(float),
+                                      cudaMemcpyHostToDevice), "restore_batch_dec_sampled_taps");
+                if (impl_->dspark.tp_sharded && tp_size > 1 && tp_rank == 0) {
+                    DsTpStepCmd cmd{};
+                    cmd.op = DsTpOp::DsparkSyncTaps;
+                    cmd.T = n;
+                    impl_->comm.ctrl.broadcast_cmd(cmd);
+                    impl_->comm.broadcast_f32(impl_->dspark.b_taps, (size_t)n * tap_tok_elems, 0, impl_->stream);
+                    cuda_check(cudaStreamSynchronize(impl_->stream), "batch_dec_sampled_taps_sync");
+                }
+            }
+            continue;
+        }
+        int32_t dummy_out[32] = {};
+        forward_batch_decode_greedy(h_tokens + off, h_slots + off, h_positions + off, n, dummy_out);
+        if (tp_size > 1 && tp_rank > 0) continue;
+
+        SampledVerifyExtractArgs sargs{};
+        for (int b = 0; b < n; ++b) {
+            float t = temps ? temps[off + b] : 0.0f;
+            float p = top_ps ? top_ps[off + b] : 1.0f;
+            fill_verify_row_args(sargs, b, 0, nullptr, t, p, nullptr, 0);
+        }
+        int n_shards = impl_->extract_sampled_shards(impl_->b_batch_logits, n, cfg.vocab_size, sargs);
+
+        bool seq_ok[32] = {};
+        bool any_fallback = false;
+        for (int b = 0; b < n; ++b) {
+            float t = temps ? temps[off + b] : 0.0f;
+            float p = top_ps ? top_ps[off + b] : 1.0f;
+            SpecVerifyResult vr{};
+            seq_ok[b] = speculative_verify_from_shards(
+                impl_->h_sampled_sums_pin, impl_->h_sampled_cands_pin, n_shards, n, b, 0,
+                cfg.vocab_size, nullptr, t, p, *rngs[off + b], vr, 0, nullptr);
+            if (seq_ok[b]) {
+                h_out_tokens[off + b] = vr.next_token;
+            } else {
+                any_fallback = true;
+            }
+        }
+        if (any_fallback) {
+            if (impl_->lm_head_tp) {
+                impl_->run_lm_head_full_tp((uint32_t)n, (uint32_t)cfg.hidden_size, impl_->b_batch_logits);
+            }
+            size_t n_logits = (size_t)n * (size_t)cfg.vocab_size;
+            impl_->h_sampled_logits_fallback.resize(n_logits);
+            cuda_check(cudaMemcpy(impl_->h_sampled_logits_fallback.data(), impl_->b_batch_logits,
+                                  n_logits * sizeof(float), cudaMemcpyDeviceToHost),
+                       "copy_batch_decode_sampled_fallback");
+            for (int b = 0; b < n; ++b) {
+                if (seq_ok[b]) continue;
+                float t = temps ? temps[off + b] : 0.0f;
+                float p = top_ps ? top_ps[off + b] : 1.0f;
+                const float* row_logits = impl_->h_sampled_logits_fallback.data() + (size_t)b * (size_t)cfg.vocab_size;
+                SpecVerifyResult vr = speculative_verify_sequence(
+                    row_logits, 0, cfg.vocab_size, nullptr, t, p, *rngs[off + b]);
+                h_out_tokens[off + b] = vr.next_token;
+            }
         }
     }
 }
