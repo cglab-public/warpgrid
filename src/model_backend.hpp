@@ -112,6 +112,20 @@ public:
     };
     virtual SlotPrefixCacheInfo slot_prefix_cache_info() const { return {}; }
     virtual bool in_place_prefix_cache() const { return false; }
+    virtual bool supports_slot_state_spill() const { return false; }
+    virtual uint64_t slot_state_fingerprint() const { return 0; }
+    virtual bool export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) {
+        (void)slot_id;
+        (void)valid_len;
+        (void)out;
+        return false;
+    }
+    virtual bool import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) {
+        (void)slot_id;
+        (void)valid_len;
+        (void)in;
+        return false;
+    }
 
     virtual void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0) {
         (void)anchor_tok;

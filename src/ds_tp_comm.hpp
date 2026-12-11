@@ -72,6 +72,7 @@ enum class DsTpOp : int32_t {
     ForwardVerifyCommitDraft = 14,
     CompactTreeKv = 15,
     ResetDsparkCache = 16,
+    ImportSlotState = 17,
 };
 
 struct DsTpStepCmd {

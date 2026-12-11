@@ -34,6 +34,10 @@ struct DeepSeekV41Model : public ModelBackend {
     void reset_cache(int slot_id = 0) override;
     void reset_dspark_cache(int slot_id = 0) override;
     SlotPrefixCacheInfo slot_prefix_cache_info() const override;
+    bool supports_slot_state_spill() const override;
+    uint64_t slot_state_fingerprint() const override;
+    bool export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) override;
+    bool import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) override;
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) override;
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) override;
     void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) override;

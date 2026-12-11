@@ -4,6 +4,7 @@
 #include "json.hpp"
 #include "model_backend.hpp"
 #include "prefix_cache.hpp"
+#include "ssd_prefix_cache.hpp"
 #include "telemetry.hpp"
 #include "tokenizer.hpp"
 #include <arpa/inet.h>
@@ -34,6 +35,7 @@ class DeepSeekOpenAIServer {
     std::string api_key_;
     bool dashboard_enabled_ = false;
     std::string dashboard_cors_origin_;
+    DeepSeekSsdSlotCache* ssd_cache_ = nullptr;
     ServerMetrics metrics_;
     OtlpExporter otlp_;
 
@@ -239,6 +241,33 @@ class DeepSeekOpenAIServer {
             metrics_.clear_slot(sid);
         };
 
+        static constexpr int kSsdMinSpillTokens = 1024;
+        static constexpr int kSsdMinGainTokens = 512;
+        const bool ssd_spill_enabled = (ssd_cache_ != nullptr && ssd_cache_->enabled() &&
+                                        slot_pc_info.enabled && model_.supports_slot_state_spill());
+
+        auto try_spill_slot = [&](int sid) {
+            if (!ssd_spill_enabled || sid < 0 || sid >= max_slots) return;
+            const auto& toks = slot_pc.slot_tokens(sid);
+            int valid_len = (int)toks.size();
+            if (valid_len < kSsdMinSpillTokens) return;
+            int mw = slot_pc.slot_max_written(sid);
+            if (slot_pc_info.sliding_window > 0 && slot_pc_info.kv_ring_cap > 0 &&
+                mw > slot_pc_info.kv_ring_cap &&
+                (mw - valid_len) > (slot_pc_info.kv_ring_cap - slot_pc_info.sliding_window)) {
+                return;
+            }
+            if (ssd_cache_->has_exact_snapshot(toks)) return;
+            auto t0 = std::chrono::steady_clock::now();
+            std::vector<uint8_t> payload;
+            if (!model_.export_slot_state(sid, valid_len, payload)) return;
+            if (ssd_cache_->save(toks, payload)) {
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                fprintf(stderr, "[warpgrid-ssd] spilled slot %d: %d tokens (%.1f MiB) in %.1f ms\n",
+                        sid, valid_len, (double)payload.size() / (1024.0 * 1024.0), ms);
+            }
+        };
+
         auto has_active_leader = [&]() -> bool {
             for (const auto& r : active) {
                 if (!r->prefill_done && r->shared_checkpoint_pos > 0 && r->pos < r->shared_checkpoint_pos) {
@@ -333,10 +362,17 @@ class DeepSeekOpenAIServer {
                     int best_rem = std::numeric_limits<int>::max();
                     int best_peek_hit = 0;
                     for (size_t i = 0; i < pending_.size(); ++i) {
-                        int hit = slot_pc_info.enabled
-                            ? slot_pc.peek_best_hit(pending_[i]->prompt_ids, slot_used, model_.max_dspark_slots(),
-                                                    model_.draft_k > 0 && pending_[i]->temperature <= 0.0f)
-                            : prefix_cache.peek_prefix_hit(pending_[i]->prompt_ids);
+                        int hit = 0;
+                        if (slot_pc_info.enabled) {
+                            int live_hit = slot_pc.peek_best_hit(pending_[i]->prompt_ids, slot_used, model_.max_dspark_slots(),
+                                                                 model_.draft_k > 0 && pending_[i]->temperature <= 0.0f);
+                            int ssd_hit = ssd_spill_enabled
+                                ? ssd_cache_->peek_best_match(pending_[i]->prompt_ids, kSsdMinSpillTokens) : 0;
+                            hit = (ssd_hit >= kSsdMinSpillTokens && ssd_hit >= live_hit + kSsdMinGainTokens)
+                                ? ssd_hit : live_hit;
+                        } else {
+                            hit = prefix_cache.peek_prefix_hit(pending_[i]->prompt_ids);
+                        }
                         int rem = (int)pending_[i]->prompt_ids.size() - hit;
                         if (rem < best_rem) {
                             best_rem = rem;
@@ -364,11 +400,49 @@ class DeepSeekOpenAIServer {
                         SlotPrefixSelection sel = slot_pc.select_slot(
                             req->prompt_ids, slot_used, model_.max_dspark_slots(),
                             model_.draft_k > 0 && req->temperature <= 0.0f);
+                        int ssd_hit = ssd_spill_enabled
+                            ? ssd_cache_->peek_best_match(req->prompt_ids, kSsdMinSpillTokens) : 0;
+                        bool restored_ssd = false;
                         int sid = (sel.slot_id >= 0) ? sel.slot_id : first_free;
+                        int hit_tokens = sel.hit_tokens;
+
+                        if (ssd_spill_enabled && ssd_hit >= kSsdMinSpillTokens &&
+                            ssd_hit >= sel.hit_tokens + kSsdMinGainTokens) {
+                            int evict_sid = slot_pc.select_evict_slot(slot_used);
+                            if (evict_sid < 0) evict_sid = first_free;
+                            lk.unlock();
+                            try_spill_slot(evict_sid);
+                            auto t_imp0 = std::chrono::steady_clock::now();
+                            std::vector<int32_t> snap_toks;
+                            std::vector<uint8_t> snap_payload;
+                            if (ssd_cache_->load_best_match(req->prompt_ids, snap_toks, snap_payload, kSsdMinSpillTokens) &&
+                                !snap_toks.empty() && snap_toks.size() < req->prompt_ids.size() &&
+                                model_.import_slot_state(evict_sid, (int)snap_toks.size(), snap_payload)) {
+                                slot_pc.restore_slot(evict_sid, snap_toks);
+                                sid = evict_sid;
+                                hit_tokens = (int)snap_toks.size();
+                                restored_ssd = true;
+                                double imp_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t_imp0).count();
+                                fprintf(stderr, "[warpgrid-ssd] restored slot %d: %d/%zu tokens (%.1f MiB) in %.1f ms\n",
+                                        sid, hit_tokens, req->prompt_ids.size(),
+                                        (double)snap_payload.size() / (1024.0 * 1024.0), imp_ms);
+                            }
+                            lk.lock();
+                        }
+
+                        if (!restored_ssd && ssd_spill_enabled &&
+                            slot_pc.slot_len(sid) >= (size_t)kSsdMinSpillTokens &&
+                            (hit_tokens == 0 || slot_pc.slot_len(sid) > (size_t)hit_tokens + (size_t)kSsdMinGainTokens)) {
+                            lk.unlock();
+                            try_spill_slot(sid);
+                            lk.lock();
+                        }
+
                         slot_used[sid] = true;
                         slot_blocks[sid].clear();
                         req->slot_id = sid;
-                        req->cached_tokens = sel.hit_tokens;
+                        req->cached_tokens = hit_tokens;
                         req->hit_snap_id = -1;
                         req->shared_checkpoint_pos = 0;
                     } else {
@@ -1227,6 +1301,11 @@ class DeepSeekOpenAIServer {
                 }
             }
         }
+        if (ssd_spill_enabled) {
+            for (int s = 0; s < max_slots; ++s) {
+                if (!slot_used[s]) try_spill_slot(s);
+            }
+        }
     }
 
     enum class ParseMode { None, Header, Thinking, Content, ToolJson, DsmlTool };
@@ -1636,7 +1715,8 @@ class DeepSeekOpenAIServer {
 public:
     DeepSeekOpenAIServer(ModelBackend& m, Tokenizer& t, std::string name, int port,
                  std::string otlp_endpoint = "", std::string api_key = "",
-                 bool dashboard_enabled = false, std::string dashboard_cors_origin = "")
+                 bool dashboard_enabled = false, std::string dashboard_cors_origin = "",
+                 DeepSeekSsdSlotCache* ssd_cache = nullptr)
         : model_(m),
           tok_(t),
           served_name_(std::move(name)),
@@ -1644,6 +1724,7 @@ public:
           api_key_(std::move(api_key)),
           dashboard_enabled_(dashboard_enabled),
           dashboard_cors_origin_(std::move(dashboard_cors_origin)),
+          ssd_cache_(ssd_cache),
           metrics_(served_name_,
 #ifdef WARPGRID_METAL
                    "metal",

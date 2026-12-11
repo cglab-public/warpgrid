@@ -37,6 +37,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -1230,6 +1231,532 @@ private:
         touch_path(path.string()); // LRU touch (best effort) so eviction is not FIFO
         out = std::move(tmp);
         return true;
+    }
+};
+
+// Persistent NVMe SSD slot-state spill cache for ring-buffered models (e.g. DeepSeek-V4.1 CUDA).
+// Stores exact per-slot serialized KV/CSA2 snapshots keyed by their exact token sequence.
+// Because SWA ring buffers cannot be truncated to an earlier position without losing overwritten
+// history, restore ONLY matches snapshots with snap.tokens.size() < prompt.size() and exact
+// token prefix equality (always leaving >= 1 token to prefill).
+struct DeepSeekSsdSlotHeader {
+    char magic[8] = {'W', 'G', 'D', 'S', '0', '0', '0', '1'};
+    uint32_t version = 1;
+    uint32_t num_tokens = 0;
+    uint64_t model_fingerprint = 0;
+    uint64_t token_hash = 0;
+    uint64_t payload_bytes = 0;
+    uint64_t payload_checksum = 0;
+};
+
+inline uint64_t compute_ds_ssd_token_hash(const int32_t* tokens, size_t count) {
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_64_update(h, &count, sizeof(count));
+    if (tokens && count > 0) {
+        h = fnv1a_64_update(h, tokens, count * sizeof(int32_t));
+    }
+    return h;
+}
+
+inline uint64_t compute_ds_ssd_checksum(const DeepSeekSsdSlotHeader& hdr,
+                                        const int32_t* tokens, size_t num_tokens,
+                                        const uint8_t* payload, size_t payload_bytes) {
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_64_update(h, &hdr, offsetof(DeepSeekSsdSlotHeader, payload_checksum));
+    if (tokens && num_tokens > 0) {
+        h = fnv1a_64_update(h, tokens, num_tokens * sizeof(int32_t));
+    }
+    if (payload && payload_bytes > 0) {
+        h = fnv1a_64_update(h, payload, payload_bytes);
+    }
+    return h;
+}
+
+class DeepSeekSsdSlotCache {
+    struct Entry {
+        std::vector<int32_t> tokens;
+        uint64_t token_hash = 0;
+        std::filesystem::path path;
+        uint64_t file_bytes = 0;
+        uint64_t last_used_ts = 0;
+    };
+
+    mutable std::mutex mu_;
+    std::vector<std::string> dirs_;
+    uint64_t model_fingerprint_ = 0;
+    uint64_t max_bytes_ = 0; // 0 = unlimited
+    uint64_t total_bytes_ = 0;
+    uint64_t clock_ = 0;
+    bool enabled_ = false;
+    std::vector<Entry> entries_;
+
+    std::atomic<uint64_t> saves_{0};
+    std::atomic<uint64_t> loads_{0};
+    std::atomic<uint64_t> bytes_written_{0};
+    std::atomic<uint64_t> bytes_read_{0};
+    std::atomic<uint64_t> write_ns_{0};
+    std::atomic<uint64_t> read_ns_{0};
+    std::atomic<uint64_t> tmp_seq_{0};
+
+    static uint64_t now_ns() {
+        return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    static std::string hash_hex(uint64_t h) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+        return std::string(buf);
+    }
+
+    std::filesystem::path entry_path_for(uint64_t token_hash, size_t num_tokens) const {
+        size_t dir_idx = dirs_.empty() ? 0 : (size_t)(token_hash % dirs_.size());
+        return std::filesystem::path(dirs_[dir_idx]) / (hash_hex(token_hash) + "_" + std::to_string(num_tokens) + ".wgds");
+    }
+
+    static bool write_all_fd(int fd, const void* buf, size_t nbytes) {
+        const uint8_t* p = static_cast<const uint8_t*>(buf);
+        size_t done = 0;
+        while (done < nbytes) {
+#ifdef _WIN32
+            int chunk = (int)std::min<size_t>(nbytes - done, 1u << 30);
+            int w = ::_write(fd, p + done, chunk);
+#else
+            ssize_t w = ::write(fd, p + done, nbytes - done);
+#endif
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (w == 0) return false;
+            done += (size_t)w;
+        }
+        return true;
+    }
+
+    static bool read_all_fd(int fd, void* buf, size_t nbytes) {
+        uint8_t* p = static_cast<uint8_t*>(buf);
+        size_t done = 0;
+        while (done < nbytes) {
+#ifdef _WIN32
+            int chunk = (int)std::min<size_t>(nbytes - done, 1u << 30);
+            int r = ::_read(fd, p + done, chunk);
+#else
+            ssize_t r = ::read(fd, p + done, nbytes - done);
+#endif
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) return false;
+            done += (size_t)r;
+        }
+        return true;
+    }
+
+    static int open_read_regular(const std::filesystem::path& path, uint64_t& out_size) {
+        out_size = 0;
+#ifdef _WIN32
+        int fd = ::_open(path.string().c_str(), _O_RDONLY | _O_BINARY);
+#else
+        int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+#endif
+        if (fd < 0) return -1;
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+            ::close(fd);
+            return -1;
+        }
+        out_size = (uint64_t)st.st_size;
+        return fd;
+    }
+
+    static void touch_file(const std::filesystem::path& p) {
+        std::error_code ec;
+        std::filesystem::last_write_time(p, std::filesystem::file_time_type::clock::now(), ec);
+    }
+
+    void evict_locked(const std::filesystem::path* keep_path = nullptr) {
+        if (max_bytes_ == 0 || total_bytes_ <= max_bytes_) return;
+        std::error_code ec;
+        while (total_bytes_ > max_bytes_ && !entries_.empty()) {
+            size_t victim = entries_.size();
+            uint64_t oldest_ts = std::numeric_limits<uint64_t>::max();
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                if (keep_path && entries_[i].path == *keep_path) continue;
+                if (entries_[i].last_used_ts < oldest_ts) {
+                    oldest_ts = entries_[i].last_used_ts;
+                    victim = i;
+                }
+            }
+            if (victim >= entries_.size()) break;
+            std::filesystem::remove(entries_[victim].path, ec);
+            total_bytes_ = (total_bytes_ > entries_[victim].file_bytes)
+                ? (total_bytes_ - entries_[victim].file_bytes) : 0;
+            entries_.erase(entries_.begin() + (ptrdiff_t)victim);
+        }
+    }
+
+    void scan_existing_locked() {
+        namespace fs = std::filesystem;
+        entries_.clear();
+        total_bytes_ = 0;
+        struct Discovered {
+            Entry e;
+            fs::file_time_type mtime;
+        };
+        std::vector<Discovered> found;
+        std::error_code ec;
+        for (const auto& d : dirs_) {
+            fs::directory_iterator it(d, ec), end;
+            if (ec) { ec.clear(); continue; }
+            for (; it != end; it.increment(ec)) {
+                if (ec) { ec.clear(); continue; }
+                const auto& p = it->path();
+                if (p.extension() != ".wgds") continue;
+                uint64_t fsz = 0;
+                int fd = open_read_regular(p, fsz);
+                if (fd < 0) continue;
+                if (fsz < sizeof(DeepSeekSsdSlotHeader)) { ::close(fd); continue; }
+                DeepSeekSsdSlotHeader hdr{};
+                if (!read_all_fd(fd, &hdr, sizeof(hdr))) { ::close(fd); continue; }
+                if (std::memcmp(hdr.magic, "WGDS0001", 8) != 0 ||
+                    hdr.version != 1u ||
+                    hdr.model_fingerprint != model_fingerprint_ ||
+                    hdr.num_tokens == 0u ||
+                    hdr.payload_bytes == 0u) {
+                    ::close(fd);
+                    continue;
+                }
+                uint64_t tok_bytes = (uint64_t)hdr.num_tokens * sizeof(int32_t);
+                if (tok_bytes > fsz || hdr.payload_bytes > fsz ||
+                    sizeof(DeepSeekSsdSlotHeader) + tok_bytes > fsz ||
+                    fsz - (sizeof(DeepSeekSsdSlotHeader) + tok_bytes) != hdr.payload_bytes) {
+                    ::close(fd);
+                    continue;
+                }
+                std::vector<int32_t> toks((size_t)hdr.num_tokens);
+                if (!read_all_fd(fd, toks.data(), (size_t)tok_bytes)) { ::close(fd); continue; }
+                ::close(fd);
+                if (compute_ds_ssd_token_hash(toks.data(), toks.size()) != hdr.token_hash) {
+                    continue;
+                }
+                Discovered disc{};
+                disc.e.tokens = std::move(toks);
+                disc.e.token_hash = hdr.token_hash;
+                disc.e.path = p;
+                disc.e.file_bytes = fsz;
+                disc.mtime = fs::last_write_time(p, ec);
+                if (ec) { ec.clear(); disc.mtime = fs::file_time_type{}; }
+                found.push_back(std::move(disc));
+            }
+        }
+        std::sort(found.begin(), found.end(), [](const Discovered& a, const Discovered& b) {
+            return a.mtime < b.mtime;
+        });
+        for (auto& disc : found) {
+            disc.e.last_used_ts = ++clock_;
+            total_bytes_ += disc.e.file_bytes;
+            entries_.push_back(std::move(disc.e));
+        }
+        evict_locked();
+    }
+
+    int find_exact_locked(uint64_t token_hash, const std::vector<int32_t>& tokens) const {
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].token_hash == token_hash &&
+                entries_[i].tokens.size() == tokens.size() &&
+                std::memcmp(entries_[i].tokens.data(), tokens.data(), tokens.size() * sizeof(int32_t)) == 0) {
+                return (int)i;
+            }
+        }
+        return -1;
+    }
+
+public:
+    DeepSeekSsdSlotCache() = default;
+
+    void init(const std::string& cache_dir, uint64_t model_fingerprint, double max_gb = 8.0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        model_fingerprint_ = model_fingerprint;
+        max_bytes_ = (max_gb > 0.0) ? static_cast<uint64_t>(max_gb * 1024.0 * 1024.0 * 1024.0) : 0ULL;
+        dirs_.clear();
+        entries_.clear();
+        total_bytes_ = 0;
+        clock_ = 0;
+        enabled_ = false;
+        if (cache_dir.empty()) return;
+
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::vector<std::string> cand;
+        if (cache_dir.find(',') == std::string::npos || fs::is_directory(cache_dir, ec)) {
+            cand.push_back(cache_dir);
+        } else {
+            cand = parse_ssd_cache_dirs(cache_dir);
+        }
+        if (cand.size() > kSsdMaxStripeDirs) cand.resize(kSsdMaxStripeDirs);
+
+        std::vector<std::string> canon;
+        for (const auto& d : cand) {
+            ec.clear();
+            fs::create_directories(d, ec);
+            if (ec) {
+                fprintf(stderr, "[warpgrid-ssd] Failed to create DeepSeek spill dir %s: %s\n",
+                        d.c_str(), ec.message().c_str());
+                continue;
+            }
+            fs::path c = fs::weakly_canonical(d, ec);
+            const std::string key = ec ? d : c.string();
+            if (std::find(canon.begin(), canon.end(), key) != canon.end()) continue;
+            canon.push_back(key);
+#ifndef _WIN32
+            ::chmod(d.c_str(), 0700);
+#endif
+            dirs_.push_back(d);
+        }
+        if (dirs_.empty()) return;
+        enabled_ = true;
+        scan_existing_locked();
+    }
+
+    void set_max_bytes(uint64_t max_bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        max_bytes_ = max_bytes;
+        evict_locked();
+    }
+
+    bool enabled() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return enabled_;
+    }
+
+    uint64_t model_fingerprint() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return model_fingerprint_;
+    }
+
+    size_t entry_count() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return entries_.size();
+    }
+
+    uint64_t total_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return total_bytes_;
+    }
+
+    SsdCacheStats stats() const {
+        SsdCacheStats s;
+        s.num_stripes = (int)dirs_.size();
+        s.saves = saves_.load(std::memory_order_relaxed);
+        s.loads = loads_.load(std::memory_order_relaxed);
+        s.bytes_written = bytes_written_.load(std::memory_order_relaxed);
+        s.bytes_read = bytes_read_.load(std::memory_order_relaxed);
+        s.write_ns = write_ns_.load(std::memory_order_relaxed);
+        s.read_ns = read_ns_.load(std::memory_order_relaxed);
+        return s;
+    }
+
+    bool has_exact_snapshot(const std::vector<int32_t>& tokens) const {
+        if (tokens.empty()) return false;
+        uint64_t th = compute_ds_ssd_token_hash(tokens.data(), tokens.size());
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!enabled_) return false;
+        return find_exact_locked(th, tokens) >= 0;
+    }
+
+    // Returns the longest exact snapshot length strictly less than prompt.size() (>= min_match_len), or 0.
+    int peek_best_match(const std::vector<int32_t>& prompt, int min_match_len = 1024) const {
+        if (prompt.size() <= (size_t)std::max(1, min_match_len)) return 0;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!enabled_) return 0;
+        size_t best_len = 0;
+        for (const auto& e : entries_) {
+            size_t elen = e.tokens.size();
+            if (elen < (size_t)min_match_len || elen >= prompt.size() || elen <= best_len) continue;
+            if (std::memcmp(e.tokens.data(), prompt.data(), elen * sizeof(int32_t)) == 0) {
+                best_len = elen;
+            }
+        }
+        return (int)best_len;
+    }
+
+    bool save(const std::vector<int32_t>& tokens, const std::vector<uint8_t>& payload) {
+        if (tokens.empty() || payload.empty()) return false;
+        uint64_t th = compute_ds_ssd_token_hash(tokens.data(), tokens.size());
+        uint64_t fsz = (uint64_t)sizeof(DeepSeekSsdSlotHeader) +
+                       (uint64_t)tokens.size() * sizeof(int32_t) +
+                       (uint64_t)payload.size();
+
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!enabled_) return false;
+        if (max_bytes_ > 0 && fsz > max_bytes_) return false;
+
+        int existing = find_exact_locked(th, tokens);
+        if (existing >= 0) {
+            entries_[(size_t)existing].last_used_ts = ++clock_;
+            touch_file(entries_[(size_t)existing].path);
+            return true;
+        }
+
+        DeepSeekSsdSlotHeader hdr{};
+        hdr.num_tokens = (uint32_t)tokens.size();
+        hdr.model_fingerprint = model_fingerprint_;
+        hdr.token_hash = th;
+        hdr.payload_bytes = (uint64_t)payload.size();
+        hdr.payload_checksum = compute_ds_ssd_checksum(hdr, tokens.data(), tokens.size(),
+                                                       payload.data(), payload.size());
+
+        std::filesystem::path dst = entry_path_for(th, tokens.size());
+        uint64_t seq = tmp_seq_.fetch_add(1, std::memory_order_relaxed);
+#ifdef _WIN32
+        unsigned long pid = (unsigned long)::_getpid();
+#else
+        unsigned long pid = (unsigned long)::getpid();
+#endif
+        std::filesystem::path tmp = dst;
+        tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
+
+        const uint64_t t0 = now_ns();
+#ifdef _WIN32
+        int fd = ::_open(tmp.string().c_str(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+        int fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+#endif
+        if (fd < 0) return false;
+
+        bool ok = write_all_fd(fd, &hdr, sizeof(hdr)) &&
+                  write_all_fd(fd, tokens.data(), tokens.size() * sizeof(int32_t)) &&
+                  write_all_fd(fd, payload.data(), payload.size());
+#ifndef _WIN32
+        if (ok && ::fsync(fd) != 0) ok = false;
+#endif
+        ::close(fd);
+        if (!ok) {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp, dst, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+
+        // Remove any prior entry at the same path (hash collision with same length)
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].path == dst) {
+                total_bytes_ = (total_bytes_ > entries_[i].file_bytes)
+                    ? (total_bytes_ - entries_[i].file_bytes) : 0;
+                entries_.erase(entries_.begin() + (ptrdiff_t)i);
+                break;
+            }
+        }
+        Entry e{};
+        e.tokens = tokens;
+        e.token_hash = th;
+        e.path = dst;
+        e.file_bytes = fsz;
+        e.last_used_ts = ++clock_;
+        total_bytes_ += fsz;
+        entries_.push_back(std::move(e));
+        evict_locked(&dst);
+
+        saves_.fetch_add(1, std::memory_order_relaxed);
+        bytes_written_.fetch_add(fsz, std::memory_order_relaxed);
+        write_ns_.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool load_best_match(const std::vector<int32_t>& prompt,
+                         std::vector<int32_t>& out_tokens,
+                         std::vector<uint8_t>& out_payload,
+                         int min_match_len = 1024) {
+        if (prompt.size() <= (size_t)std::max(1, min_match_len)) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!enabled_) return false;
+
+        std::vector<size_t> cands;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            size_t elen = entries_[i].tokens.size();
+            if (elen < (size_t)min_match_len || elen >= prompt.size()) continue;
+            if (std::memcmp(entries_[i].tokens.data(), prompt.data(), elen * sizeof(int32_t)) == 0) {
+                cands.push_back(i);
+            }
+        }
+        if (cands.empty()) return false;
+        std::sort(cands.begin(), cands.end(), [&](size_t a, size_t b) {
+            if (entries_[a].tokens.size() != entries_[b].tokens.size()) {
+                return entries_[a].tokens.size() > entries_[b].tokens.size();
+            }
+            return entries_[a].last_used_ts > entries_[b].last_used_ts;
+        });
+
+        std::vector<size_t> bad_indices;
+        bool loaded = false;
+        for (size_t idx : cands) {
+            const uint64_t t0 = now_ns();
+            const auto& e = entries_[idx];
+            uint64_t fsz = 0;
+            int fd = open_read_regular(e.path, fsz);
+            if (fd < 0) { bad_indices.push_back(idx); continue; }
+
+            DeepSeekSsdSlotHeader hdr{};
+            if (fsz < sizeof(hdr) || !read_all_fd(fd, &hdr, sizeof(hdr))) {
+                ::close(fd);
+                bad_indices.push_back(idx);
+                continue;
+            }
+            uint64_t tok_bytes = (uint64_t)hdr.num_tokens * sizeof(int32_t);
+            if (std::memcmp(hdr.magic, "WGDS0001", 8) != 0 ||
+                hdr.version != 1u ||
+                hdr.model_fingerprint != model_fingerprint_ ||
+                hdr.num_tokens != (uint32_t)e.tokens.size() ||
+                hdr.token_hash != e.token_hash ||
+                hdr.payload_bytes == 0u ||
+                tok_bytes > fsz || hdr.payload_bytes > fsz ||
+                sizeof(hdr) + tok_bytes > fsz ||
+                fsz - (sizeof(hdr) + tok_bytes) != hdr.payload_bytes) {
+                ::close(fd);
+                bad_indices.push_back(idx);
+                continue;
+            }
+            std::vector<int32_t> toks((size_t)hdr.num_tokens);
+            std::vector<uint8_t> payload((size_t)hdr.payload_bytes);
+            bool rd_ok = read_all_fd(fd, toks.data(), (size_t)tok_bytes) &&
+                         read_all_fd(fd, payload.data(), (size_t)hdr.payload_bytes);
+            ::close(fd);
+            if (!rd_ok ||
+                std::memcmp(toks.data(), prompt.data(), (size_t)tok_bytes) != 0 ||
+                compute_ds_ssd_checksum(hdr, toks.data(), toks.size(), payload.data(), payload.size()) != hdr.payload_checksum) {
+                bad_indices.push_back(idx);
+                continue;
+            }
+
+            entries_[idx].last_used_ts = ++clock_;
+            touch_file(entries_[idx].path);
+            loads_.fetch_add(1, std::memory_order_relaxed);
+            bytes_read_.fetch_add(fsz, std::memory_order_relaxed);
+            read_ns_.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+            out_tokens = std::move(toks);
+            out_payload = std::move(payload);
+            loaded = true;
+            break;
+        }
+
+        if (!bad_indices.empty()) {
+            std::error_code ec;
+            std::sort(bad_indices.rbegin(), bad_indices.rend());
+            for (size_t bi : bad_indices) {
+                std::filesystem::remove(entries_[bi].path, ec);
+                total_bytes_ = (total_bytes_ > entries_[bi].file_bytes)
+                    ? (total_bytes_ - entries_[bi].file_bytes) : 0;
+                entries_.erase(entries_.begin() + (ptrdiff_t)bi);
+            }
+        }
+        return loaded;
     }
 };
 

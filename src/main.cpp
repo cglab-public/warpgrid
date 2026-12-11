@@ -1255,8 +1255,19 @@ int main(int argc, char** argv) {
                 return 0;
             }
 
+            ink::DeepSeekSsdSlotCache ds_ssd_cache;
+            if (!ssd_cache_dir.empty() && ds->supports_slot_state_spill()) {
+                ds_ssd_cache.init(ssd_cache_dir, ds->slot_state_fingerprint(), ssd_cache_gb);
+                if (ds_ssd_cache.enabled()) {
+                    fprintf(stderr, "[warpgrid-ssd] DeepSeek slot spill cache enabled: dir=%s quota=%.1f GiB fingerprint=%016llx entries=%zu\n",
+                            ssd_cache_dir.c_str(), ssd_cache_gb,
+                            (unsigned long long)ds_ssd_cache.model_fingerprint(),
+                            ds_ssd_cache.entry_count());
+                }
+            }
             ink::DeepSeekOpenAIServer server(*ds, tok, served_name, port, otlp_endpoint, api_key,
-                                             dashboard, dashboard_cors_origin);
+                                             dashboard, dashboard_cors_origin,
+                                             ds_ssd_cache.enabled() ? &ds_ssd_cache : nullptr);
             server.run();
             return 0;
         }

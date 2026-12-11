@@ -879,6 +879,7 @@ class SlotPrefixCache {
     uint64_t clock_ = 0;
     std::vector<std::vector<int32_t>> tokens_;
     std::vector<int> max_written_;
+    std::vector<int> min_valid_swa_;
     std::vector<uint64_t> last_touch_;
 
 public:
@@ -891,6 +892,7 @@ public:
         clock_ = 0;
         tokens_.assign((size_t)max_slots_, {});
         max_written_.assign((size_t)max_slots_, 0);
+        min_valid_swa_.assign((size_t)max_slots_, 0);
         last_touch_.assign((size_t)max_slots_, 0);
     }
 
@@ -917,6 +919,12 @@ public:
         int mw = std::max(max_written_[(size_t)slot_id], (int)cached.size());
         if (sliding_window_ > 0 && kv_ring_cap_ > 0 && mw > kv_ring_cap_) {
             if (kv_ring_cap_ <= sliding_window_ || (mw - hit) > (kv_ring_cap_ - sliding_window_)) {
+                return 0;
+            }
+        }
+        if (min_valid_swa_[(size_t)slot_id] > 0) {
+            int need_earliest = (sliding_window_ > 0) ? std::max(0, hit - sliding_window_) : 0;
+            if (need_earliest < min_valid_swa_[(size_t)slot_id]) {
                 return 0;
             }
         }
@@ -978,6 +986,7 @@ public:
         if (hit_tokens <= 0) {
             tokens_[(size_t)slot_id].clear();
             max_written_[(size_t)slot_id] = 0;
+            min_valid_swa_[(size_t)slot_id] = 0;
         } else {
             if ((int)tokens_[(size_t)slot_id].size() > hit_tokens) {
                 tokens_[(size_t)slot_id].resize((size_t)hit_tokens);
@@ -1007,6 +1016,7 @@ public:
         if (slot_id < 0 || slot_id >= max_slots_) return;
         tokens_[(size_t)slot_id].clear();
         max_written_[(size_t)slot_id] = 0;
+        min_valid_swa_[(size_t)slot_id] = 0;
         last_touch_[(size_t)slot_id] = 0;
     }
 
@@ -1015,9 +1025,45 @@ public:
         return tokens_[(size_t)slot_id].size();
     }
 
+    const std::vector<int32_t>& slot_tokens(int slot_id) const {
+        static const std::vector<int32_t> kEmpty;
+        if (slot_id < 0 || slot_id >= max_slots_) return kEmpty;
+        return tokens_[(size_t)slot_id];
+    }
+
     int slot_max_written(int slot_id) const {
         if (slot_id < 0 || slot_id >= max_slots_) return 0;
         return max_written_[(size_t)slot_id];
+    }
+
+    int select_evict_slot(const std::vector<bool>& slot_used) const {
+        for (int s = 0; s < max_slots_ && s < (int)slot_used.size(); ++s) {
+            if (!slot_used[(size_t)s] && tokens_[(size_t)s].empty()) return s;
+        }
+        int victim = -1;
+        size_t victim_len = std::numeric_limits<size_t>::max();
+        uint64_t victim_touch = std::numeric_limits<uint64_t>::max();
+        for (int s = 0; s < max_slots_ && s < (int)slot_used.size(); ++s) {
+            if (slot_used[(size_t)s]) continue;
+            size_t len = tokens_[(size_t)s].size();
+            uint64_t ts = last_touch_[(size_t)s];
+            if (len < victim_len || (len == victim_len && ts < victim_touch)) {
+                victim = s;
+                victim_len = len;
+                victim_touch = ts;
+            }
+        }
+        return victim;
+    }
+
+    void restore_slot(int slot_id, const std::vector<int32_t>& toks) {
+        if (slot_id < 0 || slot_id >= max_slots_) return;
+        tokens_[(size_t)slot_id] = toks;
+        max_written_[(size_t)slot_id] = (int)toks.size();
+        min_valid_swa_[(size_t)slot_id] =
+            (sliding_window_ > 0 && (int)toks.size() > sliding_window_)
+            ? ((int)toks.size() - sliding_window_) : 0;
+        last_touch_[(size_t)slot_id] = ++clock_;
     }
 };
 

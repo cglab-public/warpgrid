@@ -11908,6 +11908,147 @@ int main() {
         auto s_bg_hit = pc.select_slot(bg_follow, used, 4, true);
         EXPECT_EQ(s_bg_hit.slot_id, 3);
         EXPECT_EQ(s_bg_hit.hit_tokens, 300);
+
+        // Verify select_evict_slot and restore_slot helpers
+        int ev = pc.select_evict_slot(used);
+        EXPECT_TRUE(ev >= 1 && ev <= 3);
+        std::vector<int32_t> restored_toks(12000);
+        for (size_t i = 0; i < restored_toks.size(); ++i) restored_toks[i] = (int32_t)(300000 + i);
+        pc.restore_slot(ev, restored_toks);
+        EXPECT_EQ((int)pc.slot_len(ev), 12000);
+        EXPECT_EQ(pc.slot_max_written(ev), 12000);
+        EXPECT_EQ(pc.slot_tokens(ev).size(), (size_t)12000);
+        // Rewinding before restored snapshot length must return 0 (SWA rows < N-window were zeroed on import)
+        std::vector<int32_t> rewind_p(restored_toks.begin(), restored_toks.begin() + 11500);
+        for (int i = 0; i < 300; ++i) rewind_p.push_back(444000 + i);
+        EXPECT_EQ(pc.compute_hit(ev, rewind_p, false), 0);
+        // Extending at or beyond restored snapshot length must hit!
+        std::vector<int32_t> extend_p = restored_toks;
+        for (int i = 0; i < 300; ++i) extend_p.push_back(455000 + i);
+        EXPECT_EQ(pc.compute_hit(ev, extend_p, false), 12000);
+    });
+    run_test("deepseek_ssd_slot_cache_roundtrip_strict_prefix_integrity_lru_restart", []() {
+        namespace fs = std::filesystem;
+        std::string base = "/tmp/warpgrid_ds_ssd_slot_test_" + std::to_string((int)getpid());
+        std::string dir0 = base + "/nvme0";
+        std::string dir1 = base + "/nvme1";
+        std::error_code ec;
+        fs::remove_all(base, ec);
+
+        const uint64_t fp1 = 0x55aa112233445566ULL;
+        const uint64_t fp2 = 0x9988776655443322ULL;
+
+        ink::DeepSeekSsdSlotCache cache;
+        cache.init(dir0 + "," + dir1, fp1, 1.0);
+        EXPECT_TRUE(cache.enabled());
+        EXPECT_EQ(cache.entry_count(), (size_t)0);
+
+        auto make_toks = [](int base_val, int n) {
+            std::vector<int32_t> t((size_t)n);
+            for (int i = 0; i < n; ++i) t[(size_t)i] = base_val + i;
+            return t;
+        };
+        auto make_payload = [](uint8_t seed, size_t n) {
+            std::vector<uint8_t> p(n);
+            for (size_t i = 0; i < n; ++i) p[i] = (uint8_t)((seed + i * 29u) & 0xFFu);
+            return p;
+        };
+
+        auto t1024 = make_toks(1000, 1024);
+        auto p1024 = make_payload(0x11, 4096);
+        auto t2048 = make_toks(1000, 2048); // extends t1024
+        auto p2048 = make_payload(0x22, 4096);
+        auto t_other = make_toks(50000, 1500);
+        auto p_other = make_payload(0x33, 4096);
+
+        EXPECT_TRUE(cache.save(t1024, p1024));
+        EXPECT_TRUE(cache.has_exact_snapshot(t1024));
+        EXPECT_TRUE(!cache.has_exact_snapshot(t2048));
+        EXPECT_TRUE(cache.save(t2048, p2048));
+        EXPECT_TRUE(cache.save(t_other, p_other));
+        EXPECT_EQ(cache.entry_count(), (size_t)3);
+
+        // Strict snap.len < prompt.len invariant:
+        // Prompt of exact length 1024 must NOT match t1024 (no shorter snap exists).
+        EXPECT_EQ(cache.peek_best_match(t1024, 1024), 0);
+        std::vector<int32_t> out_toks;
+        std::vector<uint8_t> out_pay;
+        EXPECT_TRUE(!cache.load_best_match(t1024, out_toks, out_pay, 1024));
+
+        // Prompt of exact length 2048 must NOT match t2048, so it falls back to t1024!
+        EXPECT_EQ(cache.peek_best_match(t2048, 1024), 1024);
+        EXPECT_TRUE(cache.load_best_match(t2048, out_toks, out_pay, 1024));
+        EXPECT_EQ(out_toks.size(), (size_t)1024);
+        EXPECT_TRUE(out_pay == p1024);
+
+        // Prompt of length 2100 sharing first 2048 tokens must match longest (t2048)!
+        auto prompt2100 = make_toks(1000, 2100);
+        EXPECT_EQ(cache.peek_best_match(prompt2100, 1024), 2048);
+        EXPECT_TRUE(cache.load_best_match(prompt2100, out_toks, out_pay, 1024));
+        EXPECT_EQ(out_toks.size(), (size_t)2048);
+        EXPECT_TRUE(out_pay == p2048);
+
+        // Restart scan with matching fingerprint restores all 3 entries
+        {
+            ink::DeepSeekSsdSlotCache reopened;
+            reopened.init(dir0 + "," + dir1, fp1, 1.0);
+            EXPECT_TRUE(reopened.enabled());
+            EXPECT_EQ(reopened.entry_count(), (size_t)3);
+            EXPECT_EQ(reopened.peek_best_match(prompt2100, 1024), 2048);
+            EXPECT_TRUE(reopened.load_best_match(prompt2100, out_toks, out_pay, 1024));
+            EXPECT_EQ(out_toks.size(), (size_t)2048);
+            EXPECT_TRUE(out_pay == p2048);
+        }
+
+        // Fingerprint mismatch rejects all entries cleanly
+        {
+            ink::DeepSeekSsdSlotCache wrong_fp;
+            wrong_fp.init(dir0 + "," + dir1, fp2, 1.0);
+            EXPECT_TRUE(wrong_fp.enabled());
+            EXPECT_EQ(wrong_fp.entry_count(), (size_t)0);
+            EXPECT_EQ(wrong_fp.peek_best_match(prompt2100, 1024), 0);
+        }
+
+        // Corrupt the 2048-token file -> checksum rejects it and falls back to 1024-token snapshot!
+        for (const auto& d : {dir0, dir1}) {
+            for (const auto& de : fs::directory_iterator(d, ec)) {
+                if (de.path().filename().string().find("_2048.wgds") != std::string::npos) {
+                    std::fstream f(de.path(), std::ios::in | std::ios::out | std::ios::binary);
+                    f.seekg(-1, std::ios::end);
+                    char c = 0;
+                    f.read(&c, 1);
+                    c ^= 0xA5;
+                    f.seekp(-1, std::ios::end);
+                    f.write(&c, 1);
+                    f.flush();
+                }
+            }
+        }
+        EXPECT_TRUE(cache.load_best_match(prompt2100, out_toks, out_pay, 1024));
+        EXPECT_EQ(out_toks.size(), (size_t)1024);
+        EXPECT_TRUE(out_pay == p1024);
+        EXPECT_EQ(cache.entry_count(), (size_t)2); // corrupted 2048 entry purged from index and deleted on disk
+        {
+            ink::DeepSeekSsdSlotCache rescan;
+            rescan.init(dir0 + "," + dir1, fp1, 1.0);
+            EXPECT_EQ(rescan.entry_count(), (size_t)2);
+        }
+
+        // LRU quota eviction: touch t1024 (making t_other oldest), then set quota to fit 2 entries,
+        // and save a 3rd entry -> t_other must be evicted, t1024 + new entry must survive!
+        auto prompt1200 = make_toks(1000, 1200);
+        EXPECT_TRUE(cache.load_best_match(prompt1200, out_toks, out_pay, 1024)); // touch t1024
+        auto t_new = make_toks(80000, 1100);
+        auto p_new = make_payload(0x44, 4096);
+        uint64_t approx_two = cache.total_bytes() + 512; // enough for ~2 entries, not 3
+        cache.set_max_bytes(approx_two);
+        EXPECT_TRUE(cache.save(t_new, p_new));
+        EXPECT_TRUE(cache.total_bytes() <= approx_two);
+        EXPECT_TRUE(cache.has_exact_snapshot(t_new));
+        EXPECT_TRUE(cache.has_exact_snapshot(t1024));
+        EXPECT_TRUE(!cache.has_exact_snapshot(t_other));
+
+        fs::remove_all(base, ec);
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

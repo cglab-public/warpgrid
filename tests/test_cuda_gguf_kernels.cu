@@ -1,3 +1,4 @@
+#include "../src/cuda/ds_slot_state_io.cuh"
 #include "../src/cuda/kernels_gguf.cuh"
 #include "../src/gguf_iq_tables.hpp"
 #include <cuda_fp16.h>
@@ -2070,6 +2071,215 @@ static void test_cuda_kv_and_comp_raw_ring_wraparound() {
     cudaFree(d_raw_src_kv); cudaFree(d_raw_src_sc);
 }
 
+static void test_cuda_ds_slot_state_export_import_roundtrip() {
+    // Test both FP8 (head_dim=512) and F16 (head_dim=128) with wrapped ring positions
+    // (valid_len > kv_ring_cap and valid_len > comp_raw_cap, and valid_len % ratio != 0).
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool is_fp8 = (mode == 0);
+        ink::DsSlotStateLayout layout{};
+        layout.max_slots = 4;
+        layout.max_seq_len = 2048;
+        layout.num_layers = 3;
+        layout.head_dim = is_fp8 ? 512 : 128;
+        layout.index_head_dim = 64;
+        layout.sliding_window = 100;
+        layout.kv_ring_cap = 128;
+        layout.comp_raw_cap = 64;
+
+        // Choose valid_len so:
+        // - swa_start = 420 - 100 = 320 -> 320 % 128 = 64, wraps across 128 -> [64..128) + [0..36)
+        // - layer 1 (ratio=16): tail_start = (420/16)*16 = 416 -> 416 % 64 = 32, tail_rows = 4
+        // - layer 2 (ratio=24): tail_start = (420/24)*24 = 408 -> 408 % 64 = 24, tail_rows = 12
+        const int valid_len = 420;
+        const int src_slot = 1;
+        const int dst_slot = 2;
+        const int ratios[3] = {0, 16, 24};
+
+        std::vector<ink::DsSlotLayerView> views((size_t)layout.num_layers);
+        std::vector<void*> allocs;
+        auto alloc_d = [&](size_t bytes) -> void* {
+            void* p = nullptr;
+            if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
+            if (cudaMemset(p, 0, bytes) != cudaSuccess) { cudaFree(p); return nullptr; }
+            allocs.push_back(p);
+            return p;
+        };
+
+        size_t kv_slot_elems = layout.kv_ring_cap * (size_t)layout.head_dim;
+        size_t kv_sc_slot_elems = layout.kv_ring_cap * 8u;
+        size_t cr_slot_elems = layout.comp_raw_cap * (size_t)layout.head_dim;
+
+        for (int l = 0; l < layout.num_layers; ++l) {
+            auto& v = views[(size_t)l];
+            v.compress_ratio = ratios[l];
+            if (is_fp8) {
+                v.kv_cache = static_cast<uint8_t*>(alloc_d((size_t)layout.max_slots * kv_slot_elems * sizeof(uint8_t)));
+                v.kv_scales = static_cast<float*>(alloc_d((size_t)layout.max_slots * kv_sc_slot_elems * sizeof(float)));
+            } else {
+                v.kv_cache_f16 = static_cast<uint16_t*>(alloc_d((size_t)layout.max_slots * kv_slot_elems * sizeof(uint16_t)));
+            }
+            if (ratios[l] > 0) {
+                size_t max_comp = (size_t)(layout.max_seq_len / ratios[l]) + 16u;
+                v.comp_raw_kv = static_cast<float*>(alloc_d((size_t)layout.max_slots * cr_slot_elems * sizeof(float)));
+                v.comp_raw_score = static_cast<float*>(alloc_d((size_t)layout.max_slots * cr_slot_elems * sizeof(float)));
+                if (is_fp8) {
+                    v.comp_kv = static_cast<uint8_t*>(alloc_d((size_t)layout.max_slots * max_comp * (size_t)layout.head_dim * sizeof(uint8_t)));
+                    v.comp_kv_scales = static_cast<float*>(alloc_d((size_t)layout.max_slots * max_comp * 8u * sizeof(float)));
+                } else {
+                    v.comp_kv_f16 = static_cast<uint16_t*>(alloc_d((size_t)layout.max_slots * max_comp * (size_t)layout.head_dim * sizeof(uint16_t)));
+                }
+                v.comp_ik = static_cast<float*>(alloc_d((size_t)layout.max_slots * max_comp * (size_t)layout.index_head_dim * sizeof(float)));
+            }
+        }
+
+        // Fill src_slot with deterministic non-zero patterns
+        for (int l = 0; l < layout.num_layers; ++l) {
+            const auto& v = views[(size_t)l];
+            if (is_fp8) {
+                std::vector<uint8_t> h_kv(kv_slot_elems);
+                std::vector<float> h_sc(kv_sc_slot_elems);
+                for (size_t i = 0; i < kv_slot_elems; ++i) h_kv[i] = (uint8_t)((l * 53 + i * 17 + 7) & 0xFFu);
+                for (size_t i = 0; i < kv_sc_slot_elems; ++i) h_sc[i] = 0.01f * (float)((l * 13 + i) % 97 + 1);
+                EXPECT_TRUE(cudaMemcpy(v.kv_cache + (size_t)src_slot * kv_slot_elems, h_kv.data(),
+                                       kv_slot_elems * sizeof(uint8_t), cudaMemcpyHostToDevice) == cudaSuccess);
+                EXPECT_TRUE(cudaMemcpy(v.kv_scales + (size_t)src_slot * kv_sc_slot_elems, h_sc.data(),
+                                       kv_sc_slot_elems * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            } else {
+                std::vector<uint16_t> h_kv(kv_slot_elems);
+                for (size_t i = 0; i < kv_slot_elems; ++i) h_kv[i] = (uint16_t)((l * 97 + i * 31 + 3) & 0xFFFFu);
+                EXPECT_TRUE(cudaMemcpy(v.kv_cache_f16 + (size_t)src_slot * kv_slot_elems, h_kv.data(),
+                                       kv_slot_elems * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+            }
+            if (ratios[l] > 0) {
+                size_t max_comp = (size_t)(layout.max_seq_len / ratios[l]) + 16u;
+                std::vector<float> h_cr(cr_slot_elems), h_crs(cr_slot_elems);
+                for (size_t i = 0; i < cr_slot_elems; ++i) {
+                    h_cr[i] = (float)((l * 7 + (int)(i % 131)) * 0.125f);
+                    h_crs[i] = (float)((l * 11 + (int)(i % 89)) * 0.25f);
+                }
+                EXPECT_TRUE(cudaMemcpy(v.comp_raw_kv + (size_t)src_slot * cr_slot_elems, h_cr.data(),
+                                       cr_slot_elems * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+                EXPECT_TRUE(cudaMemcpy(v.comp_raw_score + (size_t)src_slot * cr_slot_elems, h_crs.data(),
+                                       cr_slot_elems * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+                if (is_fp8) {
+                    std::vector<uint8_t> h_ckv(max_comp * (size_t)layout.head_dim);
+                    std::vector<float> h_csc(max_comp * 8u);
+                    for (size_t i = 0; i < h_ckv.size(); ++i) h_ckv[i] = (uint8_t)((l * 41 + i * 13 + 5) & 0xFFu);
+                    for (size_t i = 0; i < h_csc.size(); ++i) h_csc[i] = 0.02f * (float)((l * 19 + i) % 101 + 1);
+                    EXPECT_TRUE(cudaMemcpy(v.comp_kv + (size_t)src_slot * max_comp * (size_t)layout.head_dim, h_ckv.data(),
+                                           h_ckv.size() * sizeof(uint8_t), cudaMemcpyHostToDevice) == cudaSuccess);
+                    EXPECT_TRUE(cudaMemcpy(v.comp_kv_scales + (size_t)src_slot * max_comp * 8u, h_csc.data(),
+                                           h_csc.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+                } else {
+                    std::vector<uint16_t> h_ckv(max_comp * (size_t)layout.head_dim);
+                    for (size_t i = 0; i < h_ckv.size(); ++i) h_ckv[i] = (uint16_t)((l * 67 + i * 23 + 9) & 0xFFFFu);
+                    EXPECT_TRUE(cudaMemcpy(v.comp_kv_f16 + (size_t)src_slot * max_comp * (size_t)layout.head_dim, h_ckv.data(),
+                                           h_ckv.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+                }
+                std::vector<float> h_ik(max_comp * (size_t)layout.index_head_dim);
+                for (size_t i = 0; i < h_ik.size(); ++i) h_ik[i] = (float)((l * 29 + (int)(i % 73)) * 0.0625f);
+                EXPECT_TRUE(cudaMemcpy(v.comp_ik + (size_t)src_slot * max_comp * (size_t)layout.index_head_dim, h_ik.data(),
+                                       h_ik.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            }
+        }
+
+        std::vector<int32_t> src_hist((size_t)valid_len);
+        for (int i = 0; i < valid_len; ++i) src_hist[(size_t)i] = 7000 + i;
+
+        std::vector<uint8_t> blob;
+        EXPECT_TRUE(ink::ds_export_slot_state_cuda(layout, views, src_hist, src_slot, valid_len, blob, 0));
+        EXPECT_TRUE(ink::ds_validate_slot_state(layout, views, valid_len, blob));
+
+        // Tampered header / truncated blob must be rejected
+        std::vector<uint8_t> bad_blob = blob;
+        bad_blob.pop_back();
+        EXPECT_TRUE(!ink::ds_validate_slot_state(layout, views, valid_len, bad_blob));
+        bad_blob = blob;
+        bad_blob[0] = 'X';
+        EXPECT_TRUE(!ink::ds_validate_slot_state(layout, views, valid_len, bad_blob));
+
+        std::vector<int32_t> dst_hist;
+        EXPECT_TRUE(ink::ds_import_slot_state_cuda(layout, views, dst_hist, dst_slot, valid_len, blob, 0));
+        EXPECT_TRUE(dst_hist == src_hist);
+
+        // Verify bit-exact parity of every active SWA ring position [320..420), CSA2 blocks [0..valid_len/ratio),
+        // and CSA2 raw tail [(valid_len/ratio)*ratio .. valid_len).
+        const int swa_start = valid_len - layout.sliding_window;
+        for (int l = 0; l < layout.num_layers; ++l) {
+            const auto& v = views[(size_t)l];
+            if (is_fp8) {
+                std::vector<uint8_t> s_kv(kv_slot_elems), d_kv(kv_slot_elems);
+                std::vector<float> s_sc(kv_sc_slot_elems), d_sc(kv_sc_slot_elems);
+                cudaMemcpy(s_kv.data(), v.kv_cache + (size_t)src_slot * kv_slot_elems, kv_slot_elems, cudaMemcpyDeviceToHost);
+                cudaMemcpy(d_kv.data(), v.kv_cache + (size_t)dst_slot * kv_slot_elems, kv_slot_elems, cudaMemcpyDeviceToHost);
+                cudaMemcpy(s_sc.data(), v.kv_scales + (size_t)src_slot * kv_sc_slot_elems, kv_sc_slot_elems * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(d_sc.data(), v.kv_scales + (size_t)dst_slot * kv_sc_slot_elems, kv_sc_slot_elems * sizeof(float), cudaMemcpyDeviceToHost);
+                for (int p = swa_start; p < valid_len; ++p) {
+                    size_t rp = (size_t)p % layout.kv_ring_cap;
+                    EXPECT_TRUE(std::memcmp(s_kv.data() + rp * (size_t)layout.head_dim,
+                                            d_kv.data() + rp * (size_t)layout.head_dim,
+                                            (size_t)layout.head_dim) == 0);
+                    EXPECT_TRUE(std::memcmp(s_sc.data() + rp * 8u,
+                                            d_sc.data() + rp * 8u,
+                                            8u * sizeof(float)) == 0);
+                }
+            } else {
+                std::vector<uint16_t> s_kv(kv_slot_elems), d_kv(kv_slot_elems);
+                cudaMemcpy(s_kv.data(), v.kv_cache_f16 + (size_t)src_slot * kv_slot_elems, kv_slot_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+                cudaMemcpy(d_kv.data(), v.kv_cache_f16 + (size_t)dst_slot * kv_slot_elems, kv_slot_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+                for (int p = swa_start; p < valid_len; ++p) {
+                    size_t rp = (size_t)p % layout.kv_ring_cap;
+                    EXPECT_TRUE(std::memcmp(s_kv.data() + rp * (size_t)layout.head_dim,
+                                            d_kv.data() + rp * (size_t)layout.head_dim,
+                                            (size_t)layout.head_dim * sizeof(uint16_t)) == 0);
+                }
+            }
+            if (ratios[l] > 0) {
+                size_t max_comp = (size_t)(layout.max_seq_len / ratios[l]) + 16u;
+                size_t n_comp = (size_t)(valid_len / ratios[l]);
+                if (is_fp8) {
+                    std::vector<uint8_t> s_ckv(n_comp * (size_t)layout.head_dim), d_ckv(n_comp * (size_t)layout.head_dim);
+                    std::vector<float> s_csc(n_comp * 8u), d_csc(n_comp * 8u);
+                    cudaMemcpy(s_ckv.data(), v.comp_kv + (size_t)src_slot * max_comp * (size_t)layout.head_dim, s_ckv.size(), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(d_ckv.data(), v.comp_kv + (size_t)dst_slot * max_comp * (size_t)layout.head_dim, d_ckv.size(), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(s_csc.data(), v.comp_kv_scales + (size_t)src_slot * max_comp * 8u, s_csc.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(d_csc.data(), v.comp_kv_scales + (size_t)dst_slot * max_comp * 8u, d_csc.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    EXPECT_TRUE(s_ckv == d_ckv);
+                    EXPECT_TRUE(s_csc == d_csc);
+                } else {
+                    std::vector<uint16_t> s_ckv(n_comp * (size_t)layout.head_dim), d_ckv(n_comp * (size_t)layout.head_dim);
+                    cudaMemcpy(s_ckv.data(), v.comp_kv_f16 + (size_t)src_slot * max_comp * (size_t)layout.head_dim, s_ckv.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(d_ckv.data(), v.comp_kv_f16 + (size_t)dst_slot * max_comp * (size_t)layout.head_dim, d_ckv.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+                    EXPECT_TRUE(s_ckv == d_ckv);
+                }
+                std::vector<float> s_ik(n_comp * (size_t)layout.index_head_dim), d_ik(n_comp * (size_t)layout.index_head_dim);
+                cudaMemcpy(s_ik.data(), v.comp_ik + (size_t)src_slot * max_comp * (size_t)layout.index_head_dim, s_ik.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(d_ik.data(), v.comp_ik + (size_t)dst_slot * max_comp * (size_t)layout.index_head_dim, d_ik.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                EXPECT_TRUE(s_ik == d_ik);
+
+                std::vector<float> s_cr(cr_slot_elems), d_cr(cr_slot_elems);
+                std::vector<float> s_crs(cr_slot_elems), d_crs(cr_slot_elems);
+                cudaMemcpy(s_cr.data(), v.comp_raw_kv + (size_t)src_slot * cr_slot_elems, cr_slot_elems * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(d_cr.data(), v.comp_raw_kv + (size_t)dst_slot * cr_slot_elems, cr_slot_elems * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(s_crs.data(), v.comp_raw_score + (size_t)src_slot * cr_slot_elems, cr_slot_elems * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(d_crs.data(), v.comp_raw_score + (size_t)dst_slot * cr_slot_elems, cr_slot_elems * sizeof(float), cudaMemcpyDeviceToHost);
+                int tail_start = (valid_len / ratios[l]) * ratios[l];
+                for (int p = tail_start; p < valid_len; ++p) {
+                    size_t rp = (size_t)p % layout.comp_raw_cap;
+                    EXPECT_TRUE(std::memcmp(s_cr.data() + rp * (size_t)layout.head_dim,
+                                            d_cr.data() + rp * (size_t)layout.head_dim,
+                                            (size_t)layout.head_dim * sizeof(float)) == 0);
+                    EXPECT_TRUE(std::memcmp(s_crs.data() + rp * (size_t)layout.head_dim,
+                                            d_crs.data() + rp * (size_t)layout.head_dim,
+                                            (size_t)layout.head_dim * sizeof(float)) == 0);
+                }
+            }
+        }
+
+        for (void* p : allocs) cudaFree(p);
+    }
+}
+
 int main() {
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
@@ -2097,6 +2307,7 @@ int main() {
     run_test("test_cuda_tree_mask_mqa_parity", test_cuda_tree_mask_mqa_parity);
     run_test("test_cuda_tree_comp_kv_and_indexer", test_cuda_tree_comp_kv_and_indexer);
     run_test("test_cuda_kv_and_comp_raw_ring_wraparound", test_cuda_kv_and_comp_raw_ring_wraparound);
+    run_test("test_cuda_ds_slot_state_export_import_roundtrip", test_cuda_ds_slot_state_export_import_roundtrip);
     printf("GGUF CUDA kernel tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

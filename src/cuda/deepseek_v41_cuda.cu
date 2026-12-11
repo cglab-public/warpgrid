@@ -1,8 +1,10 @@
 #include "deepseek_v41_cuda.hpp"
+#include "ds_slot_state_io.cuh"
 #include "kernels_exl3.cuh"
 #include "kernels_gguf.cuh"
 #include "../ds_tp_comm.hpp"
 #include "../safetensors.hpp"
+#include "../ssd_prefix_cache.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <sys/mman.h>
@@ -301,6 +303,7 @@ struct DeepSeekV41Model::Impl {
     std::vector<CudaLayerKv> kv_caches;
     size_t kv_ring_cap = 0;
     size_t comp_raw_cap = 0;
+    uint64_t model_fingerprint = 0;
     std::vector<std::vector<int32_t>> slot_tok_history;
     CudaDsparkState dspark;
 
@@ -2880,6 +2883,53 @@ struct DeepSeekV41Model::Impl {
         }
     }
 
+    DsSlotStateLayout build_slot_state_layout(int max_slots_v, int max_seq_len_v, const DeepSeekConfig& cfg_v) const {
+        DsSlotStateLayout layout{};
+        layout.max_slots = max_slots_v;
+        layout.max_seq_len = max_seq_len_v;
+        layout.num_layers = cfg_v.num_hidden_layers;
+        layout.head_dim = cfg_v.head_dim;
+        layout.index_head_dim = cfg_v.index_head_dim;
+        layout.sliding_window = cfg_v.sliding_window;
+        layout.kv_ring_cap = kv_ring_cap;
+        layout.comp_raw_cap = comp_raw_cap;
+        return layout;
+    }
+
+    std::vector<DsSlotLayerView> build_slot_layer_views(const DeepSeekConfig& cfg_v) const {
+        std::vector<DsSlotLayerView> views(kv_caches.size());
+        for (size_t l = 0; l < kv_caches.size(); ++l) {
+            const auto& kv = kv_caches[l];
+            auto& v = views[l];
+            v.kv_cache = kv.kv_cache;
+            v.kv_cache_f16 = kv.kv_cache_f16;
+            v.kv_scales = kv.kv_scales;
+            v.comp_raw_kv = kv.comp_raw_kv;
+            v.comp_raw_score = kv.comp_raw_score;
+            v.comp_kv = kv.comp_kv;
+            v.comp_kv_f16 = kv.comp_kv_f16;
+            v.comp_kv_scales = kv.comp_kv_scales;
+            v.comp_ik = kv.comp_ik;
+            int ratio = cfg_v.compress_ratio_for((int)l);
+            v.compress_ratio = (ratio > 0 && l < cfg_v.kv_src.size() && cfg_v.kv_src[l] == (int)l) ? ratio : 0;
+        }
+        return views;
+    }
+
+    bool import_slot_state_local(int slot_id, int valid_len, const std::vector<uint8_t>& in,
+                                 int max_slots_v, int max_seq_len_v, const DeepSeekConfig& cfg_v) {
+        if (slot_id < 0 || slot_id >= max_slots_v) return false;
+        dspark_cal.reset_slot(slot_id);
+        reset_dspark_cache_local(slot_id, max_slots_v);
+        auto layout = build_slot_state_layout(max_slots_v, max_seq_len_v, cfg_v);
+        auto views = build_slot_layer_views(cfg_v);
+        if ((size_t)slot_id >= slot_tok_history.size()) {
+            slot_tok_history.resize((size_t)max_slots_v);
+        }
+        return ds_import_slot_state_cuda(layout, views, slot_tok_history[(size_t)slot_id],
+                                         slot_id, valid_len, in, stream);
+    }
+
     void embed_tokens_to_gpu(const GgufFile& gf, int vocab_size, size_t D, const int32_t* h_tokens, int T) {
         if (is_exl3 && d_embed_bf16 != nullptr && d_embed_toks != nullptr) {
             if (T <= 32 && h_embed_toks_pin != nullptr) {
@@ -3903,6 +3953,164 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
 
     if (!impl_->dspark.loaded) draft_k = 0;
 
+    // Compute deterministic 64-bit model fingerprint for persistent SSD slot spill compatibility.
+    {
+        Sha256Hasher sha;
+        auto mix_u64 = [&](uint64_t v) { sha.update(&v, sizeof(v)); };
+        auto mix_f32 = [&](float v) { sha.update(&v, sizeof(v)); };
+        auto mix_file = [&](const std::string& p) {
+            std::ifstream f(p, std::ios::binary);
+            if (!f) { mix_u64(0u); return; }
+            mix_u64(1u);
+            char buf[65536];
+            while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
+                sha.update(buf, (size_t)f.gcount());
+            }
+        };
+        sha.update(cfg.arch.data(), cfg.arch.size());
+        mix_u64((uint64_t)cfg.num_hidden_layers);
+        mix_u64((uint64_t)cfg.hidden_size);
+        mix_u64((uint64_t)cfg.num_attention_heads);
+        mix_u64((uint64_t)cfg.head_dim);
+        mix_u64((uint64_t)cfg.sliding_window);
+        mix_u64((uint64_t)cfg.index_head_dim);
+        mix_u64((uint64_t)cfg.index_head_count);
+        mix_u64((uint64_t)cfg.index_topk);
+        mix_u64((uint64_t)cfg.n_rot);
+        mix_u64((uint64_t)cfg.vocab_size);
+        mix_u64((uint64_t)cfg.hc_mult);
+        mix_u64((uint64_t)cfg.n_routed_experts);
+        mix_u64((uint64_t)cfg.num_experts_per_tok);
+        mix_u64((uint64_t)cfg.ple_ngram_size);
+        mix_u64((uint64_t)cfg.ple_n_heads);
+        mix_u64((uint64_t)cfg.ple_head_dim);
+        mix_f32(cfg.rms_norm_eps);
+        mix_f32(cfg.rope_freq_base);
+        mix_u64((uint64_t)(impl_->is_exl3 ? 1u : 0u));
+        mix_u64((uint64_t)(impl_->has_engram ? 1u : 0u));
+        mix_u64((uint64_t)tp_size);
+        mix_f32(router_top_p);
+        mix_u64((uint64_t)router_min_k);
+        mix_u64((uint64_t)impl_->kv_ring_cap);
+        mix_u64((uint64_t)impl_->comp_raw_cap);
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            mix_u64((uint64_t)cfg.compress_ratio_for(l));
+            mix_u64((uint64_t)(l < (int)cfg.kv_src.size() ? cfg.kv_src[(size_t)l] : -1));
+            mix_u64((uint64_t)(l < (int)cfg.topk_src.size() ? cfg.topk_src[(size_t)l] : -1));
+        }
+        auto mix_file_samples = [&](const std::string& p, size_t n_windows) {
+            std::error_code f_ec;
+            auto fsz = std::filesystem::file_size(p, f_ec);
+            if (f_ec) { mix_u64(0u); return; }
+            mix_u64((uint64_t)fsz);
+            std::ifstream f(p, std::ios::binary);
+            if (!f || fsz == 0) return;
+            static constexpr size_t kWinBytes = 4096u;
+            char buf[kWinBytes];
+            if (fsz <= kWinBytes * n_windows) {
+                while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
+                    sha.update(buf, (size_t)f.gcount());
+                }
+                return;
+            }
+            for (size_t w = 0; w < n_windows; ++w) {
+                uint64_t off = (n_windows > 1)
+                    ? ((uint64_t)(fsz - kWinBytes) * (uint64_t)w) / (uint64_t)(n_windows - 1) : 0ULL;
+                f.seekg((std::streamoff)off, std::ios::beg);
+                f.read(buf, kWinBytes);
+                if (f.gcount() > 0) sha.update(buf, (size_t)f.gcount());
+            }
+        };
+        std::error_code ec;
+        if (impl_->is_exl3 && std::filesystem::is_directory(model_path, ec)) {
+            mix_file(model_path + "/config.json");
+            mix_file(model_path + "/model.safetensors.index.json");
+            mix_file(model_path + "/tokenizer.json");
+            std::vector<std::string> shard_paths;
+            for (const auto& de : std::filesystem::directory_iterator(model_path, ec)) {
+                if (ec) break;
+                if (de.path().extension() == ".safetensors") {
+                    shard_paths.push_back(de.path().string());
+                }
+            }
+            std::sort(shard_paths.begin(), shard_paths.end());
+            mix_u64((uint64_t)shard_paths.size());
+            for (const auto& sp : shard_paths) {
+                std::string bname = std::filesystem::path(sp).filename().string();
+                sha.update(bname.data(), bname.size());
+                mix_file_samples(sp, 4u);
+            }
+        } else {
+            size_t n_sh = gguf.num_shards();
+            mix_u64((uint64_t)n_sh);
+            for (size_t i = 0; i < n_sh; ++i) {
+                const std::string& sp = gguf.shard_path(i);
+                std::string bname = std::filesystem::path(sp).filename().string();
+                sha.update(bname.data(), bname.size());
+                mix_file_samples(sp, 8u);
+            }
+            if (n_sh == 0) {
+                std::string bname = std::filesystem::path(model_path).filename().string();
+                sha.update(bname.data(), bname.size());
+                mix_file_samples(model_path, 8u);
+            }
+        }
+        if (impl_->has_engram) {
+            mix_u64((uint64_t)cfg.ple_layers.size());
+            if (!cfg.ple_layers.empty()) {
+                sha.update(cfg.ple_layers.data(), cfg.ple_layers.size() * sizeof(int));
+            }
+            if (!cfg.ple_layer_multipliers.empty()) {
+                sha.update(cfg.ple_layer_multipliers.data(), cfg.ple_layer_multipliers.size() * sizeof(uint64_t));
+            }
+            if (!cfg.ple_head_vocab_sizes.empty()) {
+                sha.update(cfg.ple_head_vocab_sizes.data(), cfg.ple_head_vocab_sizes.size() * sizeof(uint32_t));
+            }
+            if (!cfg.ple_head_offsets.empty()) {
+                sha.update(cfg.ple_head_offsets.data(), cfg.ple_head_offsets.size() * sizeof(uint32_t));
+            }
+            if (!cfg.engram_token_map.empty()) {
+                sha.update(cfg.engram_token_map.data(), cfg.engram_token_map.size() * sizeof(int32_t));
+            }
+            if (!engram_path.empty()) {
+                ec.clear();
+                if (std::filesystem::is_directory(engram_path, ec)) {
+                    mix_file(engram_path + "/engram.json");
+                    mix_file(engram_path + "/dsv41_token_map.json");
+                    std::vector<std::string> eshards;
+                    for (const auto& de : std::filesystem::directory_iterator(engram_path, ec)) {
+                        if (ec) break;
+                        if (de.path().extension() == ".safetensors") {
+                            eshards.push_back(de.path().string());
+                        }
+                    }
+                    std::sort(eshards.begin(), eshards.end());
+                    mix_u64((uint64_t)eshards.size());
+                    for (const auto& sp : eshards) {
+                        std::string bname = std::filesystem::path(sp).filename().string();
+                        sha.update(bname.data(), bname.size());
+                        mix_file_samples(sp, 4u);
+                    }
+                } else {
+                    size_t n_esh = engram.is_open() ? engram.gguf().num_shards() : 0u;
+                    mix_u64((uint64_t)n_esh);
+                    for (size_t i = 0; i < n_esh; ++i) {
+                        const std::string& sp = engram.gguf().shard_path(i);
+                        std::string bname = std::filesystem::path(sp).filename().string();
+                        sha.update(bname.data(), bname.size());
+                        mix_file_samples(sp, 8u);
+                    }
+                    if (n_esh == 0) {
+                        std::string bname = std::filesystem::path(engram_path).filename().string();
+                        sha.update(bname.data(), bname.size());
+                        mix_file_samples(engram_path, 8u);
+                    }
+                }
+            }
+        }
+        impl_->model_fingerprint = sha.finalize_u64();
+    }
+
     size_t free_after = 0, total_after = 0;
     cudaMemGetInfo(&free_after, &total_after);
     fprintf(stderr, "[warpgrid] Loaded DeepSeek-V4.1 CUDA (%s) rank=%d/%d: %d layers, D=%d, H=%d, hc=%d, E=%d (local=%u..%u, top-%d), slots=%d, max_seq=%d, engram=%s, free_mem=%.1f/%.1fGiB\n",
@@ -3931,6 +4139,17 @@ void DeepSeekV41Model::run_tp_worker() {
             impl_->reset_cache_local(cmd.slot_id, max_slots, max_seq_len, cfg.head_dim);
         } else if (cmd.op == DsTpOp::ResetDsparkCache) {
             impl_->reset_dspark_cache_local(cmd.slot_id, max_slots);
+        } else if (cmd.op == DsTpOp::ImportSlotState) {
+            uint64_t payload_sz = 0;
+            impl_->comm.ctrl.recv_bytes(&payload_sz, sizeof(payload_sz));
+            std::vector<uint8_t> buf((size_t)payload_sz);
+            if (payload_sz > 0) {
+                impl_->comm.ctrl.recv_bytes(buf.data(), (size_t)payload_sz);
+            }
+            if (!impl_->import_slot_state_local(cmd.slot_id, cmd.T, buf, max_slots, max_seq_len, cfg)) {
+                fprintf(stderr, "[warpgrid-ds-ep] Worker rank %d failed to import slot %d state (len=%d, bytes=%llu)\n",
+                        tp_rank, cmd.slot_id, cmd.T, (unsigned long long)payload_sz);
+            }
         } else if (cmd.op == DsTpOp::ForwardGreedy || cmd.op == DsTpOp::ForwardLogits ||
                    cmd.op == DsTpOp::ForwardSkipLm || cmd.op == DsTpOp::ForwardVerify) {
             impl_->lm_head_mode = (cmd.op == DsTpOp::ForwardSkipLm) ? 1 : (cmd.op == DsTpOp::ForwardVerify ? 2 : 0);
@@ -4068,6 +4287,47 @@ ModelBackend::SlotPrefixCacheInfo DeepSeekV41Model::slot_prefix_cache_info() con
     info.comp_ratio_align = align;
     info.dspark_swa = (impl_->dspark.loaded && impl_->dspark.n_swa > 0) ? impl_->dspark.n_swa : 0;
     return info;
+}
+
+bool DeepSeekV41Model::supports_slot_state_spill() const {
+    return impl_->kv_ring_cap > 0 && !impl_->kv_caches.empty() && cfg.num_hidden_layers > 0;
+}
+
+uint64_t DeepSeekV41Model::slot_state_fingerprint() const {
+    return impl_->model_fingerprint;
+}
+
+bool DeepSeekV41Model::export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) {
+    if (!supports_slot_state_spill()) return false;
+    if (slot_id < 0 || slot_id >= max_slots || valid_len <= 0 || valid_len > max_seq_len) return false;
+    auto layout = impl_->build_slot_state_layout(max_slots, max_seq_len, cfg);
+    auto views = impl_->build_slot_layer_views(cfg);
+    static const std::vector<int32_t> kEmptyHist;
+    const auto& hist = ((size_t)slot_id < impl_->slot_tok_history.size())
+        ? impl_->slot_tok_history[(size_t)slot_id] : kEmptyHist;
+    return ds_export_slot_state_cuda(layout, views, hist, slot_id, valid_len, out, impl_->stream);
+}
+
+bool DeepSeekV41Model::import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) {
+    if (!supports_slot_state_spill()) return false;
+    if (slot_id < 0 || slot_id >= max_slots || valid_len <= 0 || valid_len > max_seq_len) return false;
+    auto layout = impl_->build_slot_state_layout(max_slots, max_seq_len, cfg);
+    auto views = impl_->build_slot_layer_views(cfg);
+    if (!ds_validate_slot_state(layout, views, valid_len, in)) return false;
+
+    if (tp_size > 1 && tp_rank == 0) {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::ImportSlotState;
+        cmd.T = valid_len;
+        cmd.slot_id = slot_id;
+        impl_->comm.ctrl.broadcast_cmd(cmd);
+        uint64_t payload_sz = (uint64_t)in.size();
+        impl_->comm.ctrl.broadcast_bytes(&payload_sz, sizeof(payload_sz));
+        if (payload_sz > 0) {
+            impl_->comm.ctrl.broadcast_bytes(in.data(), (size_t)payload_sz);
+        }
+    }
+    return impl_->import_slot_state_local(slot_id, valid_len, in, max_slots, max_seq_len, cfg);
 }
 
 void DeepSeekV41Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
