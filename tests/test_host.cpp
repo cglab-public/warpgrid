@@ -2956,6 +2956,20 @@ static void test_safetensors_multishard_and_hardening() {
         threw = false;
         try { SafetensorsFile st; st.open(base + "/bad_header/unknown_dtype.safetensors"); } catch (const std::runtime_error&) { threw = true; }
         EXPECT_TRUE(threw);
+
+        // F8_E8M0 (1-byte MXFP/Engram scale exponent) must be accepted
+        write_synthetic_safetensors(
+            base + "/bad_header/f8_e8m0.safetensors",
+            R"({"s":{"dtype":"F8_E8M0","shape":[8],"data_offsets":[0,8]}})",
+            raw);
+        {
+            SafetensorsFile st;
+            st.open(base + "/bad_header/f8_e8m0.safetensors");
+            EXPECT_TRUE(st.has("s"));
+            std::vector<uint8_t> got(8, 0);
+            st.read_into("s", got.data(), got.size());
+            EXPECT_EQ(got[0], raw[0]);
+        }
     }
 
     // 7. Hugging Face cache snapshot layout: leaf symlinks into sibling ../../blobs/<hash> MUST succeed,

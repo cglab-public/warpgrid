@@ -335,7 +335,7 @@ To publish this exact release after inspecting dist/$TAG/:
   git tag -a "$TAG" -m "$TITLE"
   git push "$GIT_REMOTE" "$TAG"
   gh release create "$TAG" "$DIST_DIR"/*.tar.gz "$DIST_DIR/SHA256SUMS" \\
-    -R "$GH_REPO" --title "$TITLE" $( [[ -n "$NOTES_FILE" ]] && printf '--notes-file "%s"' "$NOTES_FILE" || printf '--generate-notes' )
+    -R "$GH_REPO" --title "$TITLE" $( [[ -n "$NOTES_FILE" ]] && printf -- '--notes-file "%s"' "$NOTES_FILE" || printf -- '--generate-notes' )
 EOF
   exit 0
 fi
