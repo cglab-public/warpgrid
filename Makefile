@@ -4,7 +4,8 @@ WARPGRID_VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || 
 _HASH := \#
 _UPDATE_VERSION_STAMP := $(shell printf '$(_HASH)pragma once\n$(_HASH)define WARPGRID_VERSION "%s"\n' "$(WARPGRID_VERSION)" > src/version_stamp.hpp.tmp && (cmp -s src/version_stamp.hpp.tmp src/version_stamp.hpp 2>/dev/null && rm -f src/version_stamp.hpp.tmp || mv src/version_stamp.hpp.tmp src/version_stamp.hpp))
 NOCUDA_IS_WIN := $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)),1,0)
-COMMON_HDRS := src/auth.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/qwen4/loop_sidecar.hpp src/models/ergo/config.hpp src/dashboard_html.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
+COMMON_HDRS := src/auth.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/dashboard_html.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
+COMMON_HDRS += src/models/qwen4/loop_sidecar.hpp src/deepseek_unicode_tables.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++
@@ -126,21 +127,32 @@ else
 UNAME_M := $(shell uname -m)
 NVCC ?= /usr/local/cuda/bin/nvcc
 ARCH ?= sm_121a
-ARCH_NUM := $(patsubst sm_%,%,$(ARCH))
+CUDA_ARCH ?= $(ARCH)
+ARCH_NUM := $(patsubst sm_%,%,$(CUDA_ARCH))
 GENCODE := -gencode arch=compute_$(ARCH_NUM),code=sm_$(ARCH_NUM)
 HOST_SIMD_FLAGS ?= $(if $(filter x86_64,$(UNAME_M)),-mavx2 -mfma -mf16c,)
 NVCC_SIMD_FLAGS ?= $(if $(filter x86_64,$(UNAME_M)),-Xcompiler -mavx2 -Xcompiler -mfma -Xcompiler -mf16c,)
-CXXFLAGS := -O3 -std=c++20 -Isrc -Xcompiler -pthread -Xcompiler -Wall -Xcompiler -Wno-unused-function $(NVCC_SIMD_FLAGS) -lineinfo
+HAS_LIBURING := $(shell printf '#include <liburing.h>\nint main(){return 0;}\n' | g++ -x c++ - -luring -o /dev/null 2>/dev/null && echo 1 || echo 0)
+URING_CXXFLAGS := $(if $(filter 1,$(HAS_LIBURING)),-DWARPGRID_USE_IO_URING,)
+URING_LDFLAGS := $(if $(filter 1,$(HAS_LIBURING)),-luring,)
+HAS_IBVERBS := $(shell printf '#include <infiniband/verbs.h>\nint main(){return 0;}\n' | g++ -x c++ - -libverbs -o /dev/null 2>/dev/null && echo 1 || echo 0)
+IBVERBS_CXXFLAGS := $(if $(filter 1,$(HAS_IBVERBS)),-DWARPGRID_USE_IBVERBS,)
+IBVERBS_LDFLAGS := $(if $(filter 1,$(HAS_IBVERBS)),-libverbs,)
+CXXFLAGS := -O3 -std=c++20 -Isrc -Xcompiler -pthread -Xcompiler -Wall -Xcompiler -Wno-unused-function $(NVCC_SIMD_FLAGS) -lineinfo $(URING_CXXFLAGS) $(IBVERBS_CXXFLAGS)
 CUDA_LIB_DIR ?=
 CUDA_LIB_FLAGS := $(if $(CUDA_LIB_DIR),-L$(CUDA_LIB_DIR) -Xlinker -rpath -Xlinker $(CUDA_LIB_DIR),)
-LDFLAGS := $(CUDA_LIB_FLAGS) -lcublas -lcublasLt -lpthread -ldl
+LDFLAGS := $(CUDA_LIB_FLAGS) -lcublas -lcublasLt -lpthread -ldl $(URING_LDFLAGS) $(IBVERBS_LDFLAGS)
 
 INKLING_CUDA_SRCS := src/models/inkling/cuda/model.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/vision.cu src/sealkv.cu
 QWEN4_CUDA_SRCS := src/models/qwen4/cuda/model.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/dflash2.cu
 ERGO_CUDA_SRCS := src/models/ergo/cuda/model.cu src/models/ergo/cuda/kernels.cu
 SRCS := src/main.cpp $(INKLING_CUDA_SRCS) $(QWEN4_CUDA_SRCS) $(ERGO_CUDA_SRCS)
+DEEPSEEK_CUDA_SRCS := src/cuda/kernels_gguf.cu src/cuda/kernels_exl3.cu src/cuda/deepseek_v41_cuda.cu
+SRCS += $(DEEPSEEK_CUDA_SRCS)
 
 CUDA_HDRS := src/models/inkling/cuda/kernels.cuh src/models/inkling/cuda/quant_q3_q2.cuh src/sealkv.cuh src/cpu_moe.hpp src/tier_manager.hpp src/models/inkling/cuda/dspark.hpp src/models/inkling/cuda/vision.hpp src/models/qwen4/cuda/model.hpp src/models/qwen4/cuda/kernels.cuh src/models/qwen4/cuda/dflash2.hpp src/models/qwen4/cuda/tier_manager.hpp src/models/ergo/cuda/model.hpp src/models/ergo/cuda/kernels.cuh src/models/ergo/cuda/tier_pool.hpp
+DEEPSEEK_CUDA_HDRS := src/cuda/kernels_gguf.cuh src/cuda/kernels_exl3.cuh src/cuda/deepseek_v41_cuda.hpp src/deepseek_config.hpp src/deepseek_profile.hpp src/deepseek_server.hpp src/ds_tp_comm.hpp src/engram.hpp src/gguf.hpp src/gguf_iq_tables.hpp src/model_backend.hpp
+CUDA_HDRS += $(DEEPSEEK_CUDA_HDRS)
 
 all: $(TARGET)
 
@@ -153,12 +165,16 @@ tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS)
 tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu $(CUDA_HDRS) $(COMMON_HDRS)
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu -o tests/test_dflash2_cuda $(LDFLAGS)
 
-test: tests/test_host tests/test_dflash2_cuda
+tests/test_cuda_gguf_kernels: tests/test_cuda_gguf_kernels.cu src/cuda/kernels_gguf.cu src/cuda/kernels_gguf.cuh src/gguf.hpp src/gguf_iq_tables.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_cuda_gguf_kernels.cu src/cuda/kernels_gguf.cu -o tests/test_cuda_gguf_kernels $(LDFLAGS)
+
+test: tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels
 	./tests/test_host
 	./tests/test_dflash2_cuda
+	./tests/test_cuda_gguf_kernels
 
 clean:
-	rm -f $(TARGET) tests/test_host tests/test_dflash2_cuda
+	rm -f $(TARGET) tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels
 endif
 endif
 
@@ -225,7 +241,7 @@ ifneq ($(findstring -mavx2,$(VULKAN_CXXFLAGS)),)
 VULKAN_CXXFLAGS += -Wa,-muse-unaligned-vector-move
 endif
 endif
-NOCUDA_HDRS := src/auth.hpp src/dashboard_html.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
+NOCUDA_HDRS := src/auth.hpp src/dashboard_html.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/deepseek_unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
 NOCUDA_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
 # make NO_CUDA=1 VULKAN=1: same binary + `--vulkan` GGUF projection offload (pure C++20 SPIR-V, links only
 # the Vulkan loader; still no CUDA / cuBLAS). Without VULKAN=1 the build has zero Vulkan dependency.

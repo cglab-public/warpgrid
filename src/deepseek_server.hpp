@@ -1,0 +1,1620 @@
+#pragma once
+#include "auth.hpp"
+#include "json.hpp"
+#include "model_backend.hpp"
+#include "prefix_cache.hpp"
+#include "telemetry.hpp"
+#include "tokenizer.hpp"
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace ink {
+
+class DeepSeekOpenAIServer {
+    ModelBackend& model_;
+    Tokenizer& tok_;
+    std::string served_name_;
+    int port_;
+    std::string api_key_;
+    ServerMetrics metrics_;
+    OtlpExporter otlp_;
+
+    struct RequestState {
+        std::vector<int32_t> prompt_ids;
+        int max_tokens = 512;
+        float temperature = 0.0f;
+        float top_p = 1.0f;
+        uint32_t seed = 42;
+        std::chrono::steady_clock::time_point t_start{};
+        uint64_t start_unix_ns = 0;
+
+        // Runtime state owned by GPU worker
+        int slot_id = -1;
+        int pos = 0;
+        int cached_tokens = 0;
+        int32_t hit_snap_id = -1;
+        int shared_checkpoint_pos = 0;
+        bool prefill_initialized = false;
+        bool prefill_done = false;
+        bool can_commit_ds = false;
+        int cp_shared = 0;
+        int cp_end = 0;
+        int generated = 0;
+        int32_t last_tok = 0;
+        bool dspark_ready = false;
+        int dyn_k = 3;
+        float spec_ema = 2.5f;
+        std::atomic<int> spec_steps{0};
+        std::atomic<int> spec_drafted{0};
+        std::atomic<int> spec_accepted{0};
+        std::atomic<bool> used_dflash2{false};
+
+        // Output token stream consumed by HTTP thread
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<int32_t> tokens;
+        bool finished = false;
+        std::atomic<bool> cancelled{false};
+        std::string error;
+
+        void push_token(int32_t tid) {
+            std::lock_guard<std::mutex> lk(mu);
+            tokens.push_back(tid);
+            cv.notify_one();
+        }
+        void mark_done(const std::string& err = "") {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!err.empty()) error = err;
+            finished = true;
+            cv.notify_one();
+        }
+    };
+
+    std::mutex sched_mu_;
+    std::condition_variable sched_cv_;
+    std::deque<std::shared_ptr<RequestState>> pending_;
+    std::atomic<bool> stop_worker_{false};
+    std::thread worker_;
+
+    static bool send_all(int fd, const std::string& data) {
+        size_t sent = 0;
+        while (sent < data.size()) {
+#ifdef MSG_NOSIGNAL
+            int flags = MSG_NOSIGNAL;
+#else
+            int flags = 0;
+#endif
+            ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, flags);
+            if (n <= 0) return false;
+            sent += (size_t)n;
+        }
+        return true;
+    }
+
+    static const char* http_status_text(int status) {
+        switch (status) {
+            case 200: return "OK";
+            case 400: return "Bad Request";
+            case 401: return "Unauthorized";
+            case 404: return "Not Found";
+            default:  return "Error";
+        }
+    }
+
+    static void send_text(int fd, int status, const char* content_type, const std::string& body,
+                          const std::string& extra_headers = "") {
+        std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + http_status_text(status) +
+                          "\r\nContent-Type: " + content_type + "\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n" + extra_headers +
+                          "Connection: close\r\n\r\n";
+        send_all(fd, hdr + body);
+    }
+
+    static void send_json(int fd, int status, const std::string& body) {
+        send_text(fd, status, "application/json", body);
+    }
+
+    static void send_unauthorized(int fd) {
+        send_text(fd, 401, "application/json",
+                  "{\"error\":{\"message\":\"Unauthorized: invalid or missing API key\","
+                  "\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}",
+                  "WWW-Authenticate: Bearer\r\n");
+    }
+
+    static int32_t sample_token(const std::vector<float>& logits, float temp, float top_p, std::mt19937& rng) {
+        if (temp <= 0.0f) {
+            int32_t best = 0;
+            float bv = logits[0];
+            for (size_t i = 1; i < logits.size(); ++i) {
+                if (logits[i] > bv) { bv = logits[i]; best = (int32_t)i; }
+            }
+            return best;
+        }
+        float inv_t = 1.0f / temp;
+        float max_l = logits[0];
+        for (float v : logits) if (v > max_l) max_l = v;
+        std::vector<std::pair<float, int32_t>> probs;
+        probs.reserve(logits.size());
+        double sum = 0.0;
+        for (size_t i = 0; i < logits.size(); ++i) {
+            float p = std::exp((logits[i] - max_l) * inv_t);
+            sum += p;
+            if (p > 1e-7f) probs.push_back({p, (int32_t)i});
+        }
+        if (top_p < 1.0f) {
+            std::sort(probs.begin(), probs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            double cum = 0.0;
+            size_t cut = probs.size();
+            for (size_t i = 0; i < probs.size(); ++i) {
+                cum += probs[i].first / sum;
+                if (cum >= top_p) { cut = i + 1; break; }
+            }
+            probs.resize(cut);
+            sum = 0.0;
+            for (const auto& p : probs) sum += p.first;
+        }
+        std::uniform_real_distribution<double> dist(0.0, sum);
+        double r = dist(rng);
+        double acc = 0.0;
+        for (const auto& p : probs) {
+            acc += p.first;
+            if (acc >= r) return p.second;
+        }
+        return probs.empty() ? 0 : probs.back().second;
+    }
+
+    void worker_loop() {
+        int max_slots = model_.max_slots;
+        std::vector<bool> slot_used(max_slots, false);
+        std::vector<bool> slot_dspark_valid(max_slots, false);
+        std::vector<int> slot_dspark_written(max_slots, 0);
+        std::vector<std::vector<int32_t>> slot_blocks(max_slots);
+        RadixPrefixCache prefix_cache;
+        prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
+        ModelBackend::SlotPrefixCacheInfo slot_pc_info = model_.slot_prefix_cache_info();
+        SlotPrefixCache slot_pc;
+        if (slot_pc_info.enabled) {
+            slot_pc.init(max_slots, slot_pc_info.kv_ring_cap, slot_pc_info.sliding_window,
+                         slot_pc_info.comp_ratio_align, slot_pc_info.dspark_swa);
+        }
+        std::vector<std::shared_ptr<RequestState>> active;
+        std::vector<float> logits;
+
+        auto ensure_blocks = [&](int sid, int end_pos) -> bool {
+            int needed = (end_pos + kKvBlockSize - 1) / kKvBlockSize;
+            if ((int)slot_blocks[sid].size() >= needed) return true;
+            while ((int)slot_blocks[sid].size() < needed) {
+                int32_t blk = prefix_cache.alloc_block();
+                if (blk < 0) return false;
+                slot_blocks[sid].push_back(blk);
+            }
+            model_.set_slot_block_table(sid, slot_blocks[sid].data(), (int)slot_blocks[sid].size());
+            return true;
+        };
+
+        auto publish_slot = [&](const std::shared_ptr<RequestState>& r) {
+            SlotTelemetry st;
+            st.slot_id = r->slot_id;
+            st.active = true;
+            st.pos = r->pos;
+            st.cached_tokens = r->cached_tokens;
+            st.generated = r->generated;
+            st.dflash2_active = r->dspark_ready && !model_.dflash2_dir.empty();
+            metrics_.update_slot(st);
+        };
+        auto release_slot = [&](int sid) {
+            prefix_cache.release_slot_blocks(slot_blocks[sid]);
+            if (slot_pc_info.enabled) slot_pc.touch_slot(sid);
+            slot_used[sid] = false;
+            metrics_.clear_slot(sid);
+        };
+
+        auto has_active_leader = [&]() -> bool {
+            for (const auto& r : active) {
+                if (!r->prefill_done && r->shared_checkpoint_pos > 0 && r->pos < r->shared_checkpoint_pos) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // Pre-warm decode & speculative CUDA graphs at startup so the first request pays zero capture latency.
+        const char* skip_wu = std::getenv("WARPGRID_SKIP_WARMUP");
+        bool do_warmup = !(skip_wu && skip_wu[0] == '1' && skip_wu[1] == '\0');
+        int max_wu_t = std::min({model_.supports_dspark_tree() ? 8 : 6, model_.supports_dspark_tree() ? 8 : (model_.draft_k + 1), model_.max_batch_tokens, std::max(0, model_.max_seq_len - 1)});
+        int wu_b = std::min({5, model_.draft_k, model_.max_batch_tokens, std::max(0, model_.max_seq_len - 1)});
+        if (do_warmup && model_.draft_k > 0 && model_.max_dspark_slots() > 0 && max_slots > 0 &&
+            model_.dflash2_dir.empty() && max_wu_t >= 1 && wu_b >= 1 && ensure_blocks(0, max_wu_t + 2)) {
+            auto t_wu0 = std::chrono::steady_clock::now();
+            int32_t w_toks[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+            int32_t w_out[8] = {};
+            int32_t w_drafts[8] = {};
+            // Two passes per shape: pass 0 warms lazy scratch/cuBLAS, pass 1 captures the CUDA graph.
+            for (int rep = 0; rep < 2; ++rep) {
+                model_.forward_and_greedy(w_toks, 1, 0, 0);
+            }
+            model_.commit_dspark_context(1, 0);
+            int wb_start = model_.has_dspark_confidence() ? std::min(3, wu_b) : std::min(2, wu_b);
+            for (int wb = wb_start; wb <= wu_b; ++wb) {
+                for (int rep = 0; rep < 2; ++rep) {
+                    model_.draft_tokens(w_toks[0], 1, wb, w_drafts, 0);
+                }
+            }
+            for (int wt = 2; wt <= max_wu_t; ++wt) {
+                for (int rep = 0; rep < 2; ++rep) {
+                    model_.forward_verify_greedy(w_toks, wt, 1, w_out);
+                }
+            }
+            release_slot(0);
+            if (slot_pc_info.enabled) slot_pc.clear_slot(0);
+            slot_dspark_valid[0] = false;
+            slot_dspark_written[0] = 0;
+            double wu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wu0).count();
+            fprintf(stderr, "[server] warmed up & captured decode/spec CUDA graphs (T=1..%d, draft B=%d) in %.1f ms\n",
+                    max_wu_t, wu_b, wu_ms);
+        }
+
+        const char* spec_timing_env = std::getenv("WARPGRID_SPEC_TIMING");
+        bool log_spec_timing = (spec_timing_env && spec_timing_env[0] == '1' && spec_timing_env[1] == '\0');
+        struct SpecTimingAccum {
+            double draft_ms = 0.0;
+            double verify_ms = 0.0;
+            double commit_ms = 0.0;
+            double other_ms = 0.0;
+            double verify_ms_by_t[9] = {};
+            int verify_cnt_by_t[9] = {};
+            int steps = 0;
+            int drafted = 0;
+            int accepted = 0;
+            int sib_wins = 0;
+            void reset() { *this = SpecTimingAccum{}; }
+        } c1_timing;
+        const void* c1_cached_req = nullptr;
+        int c1_cached_pos = -1;
+        int c1_cached_B = 0;
+        int32_t c1_cached_drafts[8] = {};
+        float c1_cached_probs[8] = {};
+        int32_t c1_cached_sib_drafts[3][3] = {};
+        float c1_cached_sib_probs[5] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+
+        while (!stop_worker_) {
+            // 1. Admit pending requests into free slots using cross-slot paged RadixPrefixCache!
+            {
+                std::unique_lock<std::mutex> lk(sched_mu_);
+                if (active.empty() && pending_.empty()) {
+                    sched_cv_.wait(lk, [&]() { return stop_worker_ || !pending_.empty(); });
+                    if (stop_worker_) break;
+                    if (max_slots >= 2 && pending_.size() == 1 && pending_[0]->prompt_ids.size() <= 512) {
+                        auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(1500);
+                        sched_cv_.wait_until(lk, deadline, [&]() { return stop_worker_ || (int)pending_.size() >= max_slots; });
+                        if (stop_worker_) break;
+                    }
+                }
+                while (!pending_.empty() && (int)active.size() < max_slots && !has_active_leader()) {
+                    int first_free = -1;
+                    for (int s = 0; s < max_slots; ++s) {
+                        if (!slot_used[s]) { first_free = s; break; }
+                    }
+                    if (first_free < 0) break;
+
+                    // Pick the pending request with the smallest remaining uncached prefill
+                    // (so cache-hit requests aren't head-of-line blocked behind cold 30K prefills!).
+                    size_t best_idx = 0;
+                    int best_rem = std::numeric_limits<int>::max();
+                    int best_peek_hit = 0;
+                    for (size_t i = 0; i < pending_.size(); ++i) {
+                        int hit = slot_pc_info.enabled
+                            ? slot_pc.peek_best_hit(pending_[i]->prompt_ids, slot_used, model_.max_dspark_slots(),
+                                                    model_.draft_k > 0 && pending_[i]->temperature <= 0.0f)
+                            : prefix_cache.peek_prefix_hit(pending_[i]->prompt_ids);
+                        int rem = (int)pending_[i]->prompt_ids.size() - hit;
+                        if (rem < best_rem) {
+                            best_rem = rem;
+                            best_idx = i;
+                            best_peek_hit = hit;
+                        }
+                    }
+
+                    auto req = pending_[best_idx];
+                    int peek_hit = best_peek_hit;
+                    // Leader/follower detection: if another queued request shares a longer uncached
+                    // prefix with `req`, admit `req` alone first so it prefills and publishes that
+                    // shared prefix before followers are admitted!
+                    int shared_lcp = 0;
+                    if (!slot_pc_info.enabled) {
+                        for (size_t j = 0; j < pending_.size(); ++j) {
+                            if (j == best_idx) continue;
+                            int lcp = compute_lcp_aligned(req->prompt_ids, pending_[j]->prompt_ids);
+                            if (lcp > peek_hit && lcp > shared_lcp) shared_lcp = lcp;
+                        }
+                    }
+
+                    pending_.erase(pending_.begin() + (ptrdiff_t)best_idx);
+                    if (slot_pc_info.enabled) {
+                        SlotPrefixSelection sel = slot_pc.select_slot(
+                            req->prompt_ids, slot_used, model_.max_dspark_slots(),
+                            model_.draft_k > 0 && req->temperature <= 0.0f);
+                        int sid = (sel.slot_id >= 0) ? sel.slot_id : first_free;
+                        slot_used[sid] = true;
+                        slot_blocks[sid].clear();
+                        req->slot_id = sid;
+                        req->cached_tokens = sel.hit_tokens;
+                        req->hit_snap_id = -1;
+                        req->shared_checkpoint_pos = 0;
+                    } else {
+                        PrefixMatch match = prefix_cache.acquire_prefix(req->prompt_ids);
+                        slot_used[first_free] = true;
+                        slot_blocks[first_free] = std::move(match.phys_blocks);
+                        req->slot_id = first_free;
+                        req->cached_tokens = match.hit_tokens;
+                        req->hit_snap_id = match.snap_id;
+                        req->shared_checkpoint_pos = (model_.num_snapshots > 0) ? shared_lcp : 0;
+                        if (!slot_blocks[first_free].empty()) {
+                            model_.set_slot_block_table(first_free, slot_blocks[first_free].data(),
+                                                        (int)slot_blocks[first_free].size());
+                        }
+                    }
+                    active.push_back(req);
+                    metrics_.on_dequeue();
+                    publish_slot(req);
+                    if (shared_lcp > peek_hit) {
+                        // Break so leader prefills & checkpoints shared_lcp before admitting followers
+                        break;
+                    }
+                }
+            }
+
+            // 2. Chunked Prefill Interleaving:
+            //    - Finish any tiny remaining prefills (<= 1 chunk, e.g. cache hits & short prompts) immediately.
+            //    - If any request just finished prefill (generated < 4), go straight to decode so it emits
+            //      its first visible SSE token without waiting behind a cold 30K prefill chunk.
+            //    - Otherwise run ONE prefill chunk (max_chunk) on ONE prefilling request (leader first),
+            //      then interleave batched decode steps for all ready-to-decode slots!
+            int chunk = model_.max_batch_tokens;
+            bool did_heavy_chunk = false;
+            bool defer_heavy_for_ttft = false;
+            for (const auto& r : active) {
+                if (r->prefill_done && r->generated < 4) { defer_heavy_for_ttft = true; break; }
+            }
+
+            // 2a. Initialize any newly admitted prefilling requests, then batch-prefill
+            //     concurrent short greedy prompts in one shared dense+MoE forward pass.
+            for (size_t idx = 0; idx < active.size(); ) {
+                auto& r = active[idx];
+                if (r->prefill_done || r->prefill_initialized) { ++idx; continue; }
+                int plen = (int)r->prompt_ids.size();
+                if (plen >= model_.max_seq_len) {
+                    if (r->hit_snap_id >= 0) {
+                        prefix_cache.release_snapshot_pin(r->hit_snap_id);
+                        r->hit_snap_id = -1;
+                    }
+                    r->mark_done("prompt exceeds max_seq_len");
+                    release_slot(r->slot_id);
+                    active.erase(active.begin() + (ptrdiff_t)idx);
+                    continue;
+                }
+                if (r->max_tokens > model_.max_seq_len - plen) {
+                    r->max_tokens = model_.max_seq_len - plen;
+                }
+                if (r->cached_tokens == 0 && model_.in_place_prefix_cache()) {
+                    prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
+                }
+                if (!ensure_blocks(r->slot_id, plen)) {
+                    if (r->hit_snap_id >= 0) {
+                        prefix_cache.release_snapshot_pin(r->hit_snap_id);
+                        r->hit_snap_id = -1;
+                    }
+                    r->mark_done("KV cache block pool exhausted");
+                    release_slot(r->slot_id);
+                    active.erase(active.begin() + (ptrdiff_t)idx);
+                    continue;
+                }
+                if (r->slot_id == 0) {
+                    c1_cached_B = 0;
+                    c1_cached_req = nullptr;
+                    c1_cached_pos = -1;
+                }
+                r->can_commit_ds = false;
+                if (slot_pc_info.enabled) {
+                    slot_pc.on_admit(r->slot_id, r->cached_tokens);
+                    if (r->cached_tokens > 0) {
+                        r->pos = r->cached_tokens;
+                        if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 && r->temperature <= 0.0f) {
+                            model_.reset_dspark_cache(r->slot_id);
+                            slot_dspark_valid[r->slot_id] = true;
+                            slot_dspark_written[r->slot_id] = r->cached_tokens;
+                            r->can_commit_ds = true;
+                        } else {
+                            slot_dspark_valid[r->slot_id] = false;
+                        }
+                    } else {
+                        model_.reset_cache(r->slot_id);
+                        r->pos = 0;
+                        if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0) {
+                            slot_dspark_valid[r->slot_id] = true;
+                            slot_dspark_written[r->slot_id] = 0;
+                            r->can_commit_ds = true;
+                        }
+                    }
+                } else {
+                    if (r->cached_tokens > 0) {
+                        model_.restore_boundary_snapshot(r->slot_id, r->hit_snap_id);
+                        prefix_cache.release_snapshot_pin(r->hit_snap_id);
+                        r->hit_snap_id = -1;
+                        slot_dspark_valid[r->slot_id] = false;
+                        r->pos = r->cached_tokens;
+                    } else {
+                        model_.reset_cache(r->slot_id);
+                        r->pos = 0;
+                    }
+                    if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 && r->cached_tokens == 0) {
+                        slot_dspark_valid[r->slot_id] = true;
+                        slot_dspark_written[r->slot_id] = 0;
+                        r->can_commit_ds = true;
+                    }
+                }
+                bool need_cp_split = (model_.num_snapshots > 0);
+                r->cp_shared = (need_cp_split && r->shared_checkpoint_pos > r->pos && r->shared_checkpoint_pos < plen)
+                    ? r->shared_checkpoint_pos : 0;
+                r->cp_end = (need_cp_split && plen > kKvBlockSize)
+                    ? (((plen - 1) / kKvBlockSize) * kKvBlockSize) : 0;
+                if (r->cp_end <= r->pos) r->cp_end = 0;
+                r->prefill_initialized = true;
+                ++idx;
+            }
+
+            {
+                std::vector<size_t> bp_idx;
+                int bp_total_T = 0;
+                for (size_t idx = 0; idx < active.size() && bp_idx.size() < 16; ++idx) {
+                    const auto& r = active[idx];
+                    if (r->prefill_done || r->cancelled || !r->prefill_initialized) continue;
+                    if (r->temperature > 0.0f || r->cp_shared > 0 || r->cp_end > 0) continue;
+                    int plen = (int)r->prompt_ids.size();
+                    int rem = plen - r->pos;
+                    if (rem <= 0 || plen > 512) continue;
+                    if (bp_total_T + rem > chunk) continue;
+                    bp_idx.push_back(idx);
+                    bp_total_T += rem;
+                }
+                if (bp_idx.size() >= 2) {
+                    int n_bp = (int)bp_idx.size();
+                    std::vector<int32_t> bp_tokens;
+                    bp_tokens.reserve((size_t)bp_total_T);
+                    std::vector<int32_t> bp_slots(n_bp), bp_pos(n_bp), bp_lens(n_bp), bp_offs(n_bp), bp_out(n_bp, 0);
+                    int off = 0;
+                    for (int j = 0; j < n_bp; ++j) {
+                        const auto& r = active[bp_idx[(size_t)j]];
+                        int rem = (int)r->prompt_ids.size() - r->pos;
+                        bp_slots[(size_t)j] = r->slot_id;
+                        bp_pos[(size_t)j] = r->pos;
+                        bp_lens[(size_t)j] = rem;
+                        bp_offs[(size_t)j] = off;
+                        bp_tokens.insert(bp_tokens.end(), r->prompt_ids.begin() + r->pos, r->prompt_ids.end());
+                        off += rem;
+                    }
+                    if (model_.forward_batch_prefill_greedy(
+                            bp_tokens.data(), bp_slots.data(), bp_pos.data(), bp_lens.data(), n_bp, bp_out.data())) {
+                        std::vector<int32_t> ds_counts, ds_pos, ds_slots, ds_offs;
+                        std::vector<size_t> finished_idx;
+                        for (int j = 0; j < n_bp; ++j) {
+                            auto& r = active[bp_idx[(size_t)j]];
+                            int32_t first_tok = bp_out[(size_t)j];
+                            r->prefill_done = true;
+                            r->last_tok = first_tok;
+                            r->generated = 1;
+                            r->push_token(first_tok);
+                            bool finished_on_first = (first_tok == tok_.eos_id || r->generated >= r->max_tokens);
+                            if (r->can_commit_ds && !finished_on_first) {
+                                ds_counts.push_back(bp_lens[(size_t)j]);
+                                ds_pos.push_back(bp_pos[(size_t)j]);
+                                ds_slots.push_back(bp_slots[(size_t)j]);
+                                ds_offs.push_back(bp_offs[(size_t)j]);
+                                slot_dspark_written[r->slot_id] = bp_pos[(size_t)j] + bp_lens[(size_t)j];
+                                r->dspark_ready = true;
+                            }
+                            if (slot_pc_info.enabled) {
+                                slot_pc.record_tokens(r->slot_id, bp_pos[(size_t)j],
+                                                      r->prompt_ids.data() + bp_pos[(size_t)j], bp_lens[(size_t)j]);
+                            }
+                            r->pos = bp_pos[(size_t)j] + bp_lens[(size_t)j];
+                            publish_slot(r);
+                            defer_heavy_for_ttft = true;
+                            if (finished_on_first) finished_idx.push_back(bp_idx[(size_t)j]);
+                        }
+                        if (!ds_counts.empty()) {
+                            model_.commit_dspark_context_batch(
+                                ds_counts.data(), ds_pos.data(), ds_slots.data(), ds_offs.data(), (int)ds_counts.size());
+                        }
+                        for (auto it = finished_idx.rbegin(); it != finished_idx.rend(); ++it) {
+                            auto& r = active[*it];
+                            r->mark_done();
+                            release_slot(r->slot_id);
+                            active.erase(active.begin() + (ptrdiff_t)(*it));
+                        }
+                    }
+                }
+            }
+
+            for (size_t idx = 0; idx < active.size(); ) {
+                auto& r = active[idx];
+                if (r->prefill_done) { ++idx; continue; }
+                int plen = (int)r->prompt_ids.size();
+
+                int rem = plen - r->pos;
+                bool is_tiny = (rem <= chunk);
+                bool is_leader = (r->cp_shared > 0 && r->pos < r->cp_shared);
+                if (!is_tiny) {
+                    if (did_heavy_chunk || defer_heavy_for_ttft) { ++idx; continue; }
+                    if (has_active_leader() && !is_leader) { ++idx; continue; }
+                }
+
+                int p = r->pos;
+                int n = std::min(chunk, plen - p);
+                if (r->cp_shared > 0 && p < r->cp_shared && p + n > r->cp_shared) {
+                    n = r->cp_shared - p;
+                } else if (r->cp_end > 0 && p < r->cp_end && p + n > r->cp_end) {
+                    n = r->cp_end - p;
+                }
+                bool last = (p + n == plen);
+                int32_t first_tok = 0;
+                if (last && r->temperature > 0.0f) {
+                    std::mt19937 rng(r->seed);
+                    model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
+                    first_tok = sample_token(logits, r->temperature, r->top_p, rng);
+                } else {
+                    first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
+                }
+                if (last) {
+                    r->prefill_done = true;
+                    r->last_tok = first_tok;
+                    r->generated = 1;
+                    r->push_token(first_tok);
+                }
+                bool finished_on_first = (last && (first_tok == tok_.eos_id || r->generated >= r->max_tokens));
+                if (r->can_commit_ds && !finished_on_first) {
+                    model_.commit_dspark_context(n, p, r->slot_id);
+                    slot_dspark_written[r->slot_id] = p + n;
+                    r->dspark_ready = true;
+                }
+                if (slot_pc_info.enabled) {
+                    slot_pc.record_tokens(r->slot_id, p, r->prompt_ids.data() + p, n);
+                }
+                p += n;
+                r->pos = p;
+                publish_slot(r);
+
+                if ((r->cp_shared > 0 && p == r->cp_shared) || (r->cp_end > 0 && p == r->cp_end)) {
+                    int32_t sid = prefix_cache.alloc_snapshot();
+                    if (sid >= 0) model_.save_boundary_snapshot(r->slot_id, sid);
+                    prefix_cache.publish_prefix(r->prompt_ids, p / kKvBlockSize,
+                                                slot_blocks[r->slot_id], sid);
+                    model_.set_slot_block_table(r->slot_id, slot_blocks[r->slot_id].data(),
+                                                (int)slot_blocks[r->slot_id].size());
+                }
+                if (!is_tiny) did_heavy_chunk = true;
+
+                if (last) {
+                    defer_heavy_for_ttft = true;
+                    if (finished_on_first) {
+                        r->mark_done();
+                        release_slot(r->slot_id);
+                        active.erase(active.begin() + (ptrdiff_t)idx);
+                        continue;
+                    }
+                }
+                ++idx;
+            }
+
+            if (active.empty()) continue;
+
+            // Collect ready-to-decode slots
+            std::vector<size_t> dec_indices;
+            dec_indices.reserve(active.size());
+            for (size_t i = 0; i < active.size(); ++i) {
+                if (active[i]->prefill_done) dec_indices.push_back(i);
+            }
+            bool any_prefilling = (dec_indices.size() < active.size());
+
+            // If more requests arrived and we have free slots (and aren't waiting on a leader),
+            // admit them before decoding unless we have new decoders waiting for their first visible token!
+            bool has_pending = false;
+            {
+                std::lock_guard<std::mutex> lk(sched_mu_);
+                has_pending = !pending_.empty();
+            }
+            if (dec_indices.empty()) continue;
+            if (has_pending && (int)active.size() < max_slots && !has_active_leader() && !defer_heavy_for_ttft) {
+                continue;
+            }
+
+            // 3. Single active request on slot 0 with DSpark enabled -> speculative decode!
+            if (!any_prefilling && active.size() == 1 && (!has_pending || (int)active.size() >= max_slots) &&
+                active[0]->slot_id == 0 && active[0]->dspark_ready && model_.draft_k > 0 && active[0]->temperature <= 0.0f)
+            {
+                auto& r = active[0];
+                if (r->cancelled) {
+                    r->mark_done();
+                    release_slot(r->slot_id);
+                    active.clear();
+                    continue;
+                }
+                bool is_df2 = !model_.dflash2_dir.empty();
+                bool use_conf_c1 = (!is_df2 && model_.has_dspark_confidence());
+                int conf_b = model_.draft_k;
+                int cur_k = std::min(is_df2 ? model_.draft_k : (use_conf_c1 ? conf_b : std::min(r->dyn_k, model_.draft_k)), r->max_tokens - r->generated);
+                if (cur_k <= 0) {
+                    r->mark_done();
+                    release_slot(r->slot_id);
+                    active.clear();
+                    continue;
+                }
+                int32_t drafts[8], verify_in[8], verify_out[8];
+                int need_pos = std::min(model_.max_seq_len, r->pos + (model_.supports_dspark_tree() ? std::max(cur_k + 1, 8) : (cur_k + 1)));
+                if (!ensure_blocks(r->slot_id, need_pos)) {
+                    r->mark_done("KV cache block pool exhausted");
+                    release_slot(r->slot_id);
+                    active.clear();
+                    continue;
+                }
+                auto t_round0 = std::chrono::steady_clock::now();
+                bool use_tree_c1 = (!is_df2 && use_conf_c1 && model_.supports_dspark_tree());
+                bool used_cached_draft = (c1_cached_req == r.get() && c1_cached_pos == r->pos && c1_cached_B > 0);
+                ModelBackend::DraftTreePlan tree{};
+                if (use_tree_c1) {
+                    int32_t main_cand[8] = {};
+                    float main_p[8] = {};
+                    int32_t sib_cand[3][3] = {};
+                    float sib_p[5] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+                    int avail_b = 0;
+                    if (used_cached_draft) {
+                        avail_b = std::min(c1_cached_B, cur_k);
+                        for (int j = 0; j < avail_b; ++j) {
+                            main_cand[j] = c1_cached_drafts[j];
+                            main_p[j] = c1_cached_probs[j];
+                        }
+                        std::memcpy(sib_cand, c1_cached_sib_drafts, sizeof(sib_cand));
+                        std::memcpy(sib_p, c1_cached_sib_probs, sizeof(sib_p));
+                        c1_cached_B = 0;
+                        c1_cached_req = nullptr;
+                        c1_cached_pos = -1;
+                    } else {
+                        avail_b = cur_k;
+                        model_.draft_tokens_tree_candidates(r->last_tok, r->pos, avail_b, main_cand, main_p, sib_cand, sib_p, 0);
+                    }
+                    tree = model_.select_draft_tree(r->last_tok, r->pos, main_cand, main_p, avail_b,
+                                                    sib_cand, sib_p, r->max_tokens - r->generated, 0);
+                    cur_k = tree.k_main;
+                    for (int j = 0; j < cur_k; ++j) drafts[j] = main_cand[j];
+                } else {
+                    if (used_cached_draft) {
+                        int avail_b = std::min(c1_cached_B, cur_k);
+                        cur_k = model_.select_draft_k_from_probs(c1_cached_probs, avail_b, 0);
+                        for (int j = 0; j < cur_k; ++j) drafts[j] = c1_cached_drafts[j];
+                        c1_cached_B = 0;
+                        c1_cached_req = nullptr;
+                        c1_cached_pos = -1;
+                    } else {
+                        cur_k = model_.draft_tokens_adaptive(r->last_tok, r->pos, cur_k, drafts, 0);
+                    }
+                    tree.k_main = cur_k;
+                    tree.total_rows = cur_k + 1;
+                    tree.tokens[0] = r->last_tok; tree.pos[0] = r->pos; tree.mask[0] = 1u; tree.parent_row[0] = -1;
+                    for (int j = 0; j < cur_k; ++j) {
+                        tree.tokens[j + 1] = drafts[j];
+                        tree.pos[j + 1] = r->pos + j + 1;
+                        tree.mask[j + 1] = (uint8_t)((1u << (j + 2)) - 1u);
+                        tree.parent_row[j + 1] = j;
+                    }
+                }
+                auto t_after_draft = std::chrono::steady_clock::now();
+                int verify_T = tree.total_rows;
+                for (int j = 0; j < verify_T; ++j) verify_in[j] = tree.tokens[j];
+                int next_B = (!is_df2 && use_conf_c1 && (r->max_tokens - r->generated) > 1) ? conf_b : 0;
+                bool chained = false;
+                if (next_B > 0) {
+                    if (use_tree_c1) {
+                        chained = model_.forward_verify_tree_commit_draft(
+                            tree, r->pos, next_B, verify_out,
+                            c1_cached_drafts, c1_cached_probs,
+                            c1_cached_sib_drafts, c1_cached_sib_probs, 0);
+                    } else {
+                        chained = model_.forward_verify_commit_draft(
+                            verify_in, cur_k + 1, r->pos, next_B, verify_out,
+                            c1_cached_drafts, c1_cached_probs, 0);
+                    }
+                }
+                if (!chained) {
+                    // Fallback linear verify if tree graph unavailable
+                    verify_T = cur_k + 1;
+                    model_.forward_verify_greedy(verify_in, verify_T, r->pos, verify_out);
+                    tree.len_sib[0] = 0;
+                    tree.len_sib[1] = 0;
+                }
+                auto t_after_verify = std::chrono::steady_clock::now();
+
+                int acc = 0;
+                int won_sib = -1;
+                int32_t accepted_toks[8] = {};
+                int32_t bonus_tok = verify_out[0];
+                if (cur_k > 0 && verify_out[0] == drafts[0]) {
+                    for (int j = 0; j < cur_k; ++j) {
+                        if (verify_out[j] == drafts[j]) {
+                            accepted_toks[acc++] = drafts[j];
+                        } else {
+                            break;
+                        }
+                    }
+                    bonus_tok = verify_out[acc];
+                    if (acc == 1) {
+                        for (int s = 0; s < 2; ++s) {
+                            if (tree.len_sib[s] > 0 && tree.sib_depth[s] == 1 && verify_out[1] == tree.tokens[tree.sib_off[s]]) {
+                                won_sib = s;
+                                int off = tree.sib_off[s];
+                                accepted_toks[acc++] = tree.tokens[off];
+                                for (int j = 1; j < tree.len_sib[s]; ++j) {
+                                    if (verify_out[off + j - 1] == tree.tokens[off + j]) {
+                                        accepted_toks[acc++] = tree.tokens[off + j];
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                bonus_tok = verify_out[off + acc - 2];
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for (int s = 0; s < 2; ++s) {
+                        if (tree.len_sib[s] > 0 && tree.sib_depth[s] == 0 && verify_out[0] == tree.tokens[tree.sib_off[s]]) {
+                            won_sib = s;
+                            int off = tree.sib_off[s];
+                            accepted_toks[acc++] = tree.tokens[off];
+                            for (int j = 1; j < tree.len_sib[s]; ++j) {
+                                if (verify_out[off + j - 1] == tree.tokens[off + j]) {
+                                    accepted_toks[acc++] = tree.tokens[off + j];
+                                } else {
+                                    break;
+                                }
+                            }
+                            bonus_tok = verify_out[off + acc - 1];
+                            break;
+                        }
+                    }
+                }
+                r->spec_steps.fetch_add(1, std::memory_order_relaxed);
+                r->spec_drafted.fetch_add(verify_T - 1, std::memory_order_relaxed);
+                r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
+                int emitted = acc + 1;
+                if (won_sib >= 0) {
+                    model_.compact_tree_kv_and_commit_dspark(0, r->pos, tree.sib_off[won_sib], acc, tree.sib_depth[won_sib] + 1);
+                    c1_timing.sib_wins += 1;
+                    if (chained) {
+                        c1_cached_req = r.get();
+                        c1_cached_pos = r->pos + emitted;
+                        c1_cached_B = next_B;
+                    } else {
+                        c1_cached_B = 0;
+                        c1_cached_req = nullptr;
+                        c1_cached_pos = -1;
+                    }
+                } else if (chained) {
+                    c1_cached_req = r.get();
+                    c1_cached_pos = r->pos + emitted;
+                    c1_cached_B = next_B;
+                } else {
+                    if (emitted < verify_T) model_.rollback_conv_states(emitted);
+                    model_.commit_dspark_context(emitted, r->pos);
+                    c1_cached_B = 0;
+                    c1_cached_req = nullptr;
+                    c1_cached_pos = -1;
+                }
+                slot_dspark_written[r->slot_id] = r->pos + emitted;
+                auto t_after_commit = std::chrono::steady_clock::now();
+                double round_ms = std::chrono::duration<double, std::milli>(t_after_commit - t_round0).count();
+                if (use_conf_c1) model_.record_dspark_feedback(nullptr, cur_k, (won_sib >= 0) ? tree.sib_depth[won_sib] : acc, 0, round_ms);
+                if (log_spec_timing) {
+                    double d_ms = std::chrono::duration<double, std::milli>(t_after_draft - t_round0).count();
+                    double v_ms = std::chrono::duration<double, std::milli>(t_after_verify - t_after_draft).count();
+                    double c_ms = std::chrono::duration<double, std::milli>(t_after_commit - t_after_verify).count();
+                    c1_timing.draft_ms += d_ms;
+                    c1_timing.verify_ms += v_ms;
+                    c1_timing.commit_ms += c_ms;
+                    int vt = std::min(verify_T, 8);
+                    c1_timing.verify_ms_by_t[vt] += v_ms;
+                    c1_timing.verify_cnt_by_t[vt] += 1;
+                    c1_timing.steps += 1;
+                    c1_timing.drafted += (verify_T - 1);
+                    c1_timing.accepted += acc;
+                }
+                if (is_df2) r->used_dflash2.store(true, std::memory_order_relaxed);
+                if (!is_df2) {
+                    r->spec_ema = 0.7f * r->spec_ema + 0.3f * (float)acc;
+                    if (acc >= cur_k || r->spec_ema >= 2.6f) {
+                        r->dyn_k = std::min(model_.draft_k, r->dyn_k + 1);
+                    } else if (r->spec_ema < 1.25f) {
+                        r->dyn_k = std::max(2, r->dyn_k - 1);
+                    } else if (r->spec_ema < 2.1f && r->dyn_k > 3) {
+                        r->dyn_k = 3;
+                    }
+                }
+
+                bool done = false;
+                for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
+                    r->push_token(accepted_toks[j]);
+                    r->generated++;
+                    if (accepted_toks[j] == tok_.eos_id) done = true;
+                }
+                if (!done && r->generated < r->max_tokens) {
+                    r->last_tok = bonus_tok;
+                    r->push_token(r->last_tok);
+                    r->generated++;
+                    if (r->last_tok == tok_.eos_id) done = true;
+                }
+                if (slot_pc_info.enabled) {
+                    int32_t committed_toks[8];
+                    committed_toks[0] = verify_in[0];
+                    for (int j = 0; j < acc; ++j) committed_toks[j + 1] = accepted_toks[j];
+                    slot_pc.record_tokens(r->slot_id, r->pos, committed_toks, emitted, r->pos + verify_T);
+                }
+                r->pos += emitted;
+                publish_slot(r);
+                if (done || r->generated >= r->max_tokens) {
+                    if (c1_timing.sib_wins > 0) {
+                        fprintf(stderr, "[warpgrid] tree_spec slot=%d steps=%llu sib_wins=%d mean_a=%.2f\n",
+                                r->slot_id, (unsigned long long)r->spec_steps.load(), c1_timing.sib_wins,
+                                r->spec_steps.load() > 0 ? (double)(r->spec_accepted.load() + r->spec_steps.load()) / (double)r->spec_steps.load() : 1.0);
+                        c1_timing.sib_wins = 0;
+                    }
+                    if (log_spec_timing && c1_timing.steps > 0) {
+                        double st = (double)c1_timing.steps;
+                        fprintf(stderr,
+                                "[spec_timing c=1] steps=%d mean_k=%.2f mean_a=%.2f draft=%.2fms verify=%.2fms commit=%.2fms tot=%.2fms | by_T:",
+                                c1_timing.steps, (double)c1_timing.drafted / st, (double)c1_timing.accepted / st,
+                                c1_timing.draft_ms / st, c1_timing.verify_ms / st, c1_timing.commit_ms / st,
+                                (c1_timing.draft_ms + c1_timing.verify_ms + c1_timing.commit_ms) / st);
+                        for (int vt = 1; vt <= 8; ++vt) {
+                            if (c1_timing.verify_cnt_by_t[vt] > 0) {
+                                fprintf(stderr, " T=%d:%.2fms(n=%d)", vt,
+                                        c1_timing.verify_ms_by_t[vt] / (double)c1_timing.verify_cnt_by_t[vt],
+                                        c1_timing.verify_cnt_by_t[vt]);
+                            }
+                        }
+                        fprintf(stderr, "\n");
+                        c1_timing.reset();
+                    }
+                    r->mark_done();
+                    release_slot(r->slot_id);
+                    active.clear();
+                }
+                continue;
+            }
+
+            // 3b. Batched DSpark speculative decode for B = 1..2 active sequences on DSpark slots (0..1)!
+            if (!any_prefilling && active.size() >= 1 && active.size() <= 8 && !has_pending && model_.draft_k > 0) {
+                int B = (int)active.size();
+                bool all_ds = true;
+                int min_rem = 1000000;
+                for (int b = 0; b < B; ++b) {
+                    auto& r = active[b];
+                    if (r->cancelled || r->slot_id >= model_.max_dspark_slots() ||
+                        !r->dspark_ready || r->temperature > 0.0f) {
+                        all_ds = false;
+                        break;
+                    }
+                    min_rem = std::min(min_rem, r->max_tokens - r->generated);
+                }
+                int conc_cap = (B == 1) ? model_.draft_k : ((B == 2) ? 3 : ((B == 3) ? 4 : ((B == 4) ? 3 : 2)));
+                int max_k_for_b = (B == 1) ? model_.draft_k : std::min(conc_cap, std::max(1, model_.max_batch_verify_tokens() / B - 1));
+                int batch_k = std::min(8, std::min(max_k_for_b, std::min(model_.draft_k, min_rem)));
+                bool use_conf_ragged = (B >= 2 && model_.has_dspark_confidence() && min_rem >= 1);
+                if (all_ds && (use_conf_ragged || (batch_k >= 1 && B * (batch_k + 1) <= 32))) {
+                    int32_t drafts[8][8];
+                    float flat_probs[48] = {};
+                    int32_t verify_in[48], verify_out[48];
+                    int32_t h_slots[8], h_pos[8], h_anchors[8], h_lens[8], h_offs[8];
+                    int max_bv = model_.max_batch_verify_tokens();
+                    int draft_L = use_conf_ragged
+                        ? std::min(model_.draft_k, (B == 2) ? 4 : ((B <= 4) ? 5 : 3))
+                        : batch_k;
+                    bool blocks_ok = (draft_L >= 1);
+                    for (int b = 0; b < B && blocks_ok; ++b) {
+                        if (!ensure_blocks(active[b]->slot_id, active[b]->pos + draft_L + 1)) blocks_ok = false;
+                    }
+                    if (blocks_ok) {
+                    for (int b = 0; b < B; ++b) {
+                        auto& r = active[b];
+                        h_slots[b] = r->slot_id;
+                        h_pos[b] = r->pos;
+                        h_anchors[b] = r->last_tok;
+                    }
+                    if (use_conf_ragged) {
+                        static const bool kBatchSpecTiming = []() {
+                            const char* e = std::getenv("WARPGRID_SPEC_TIMING");
+                            return e && e[0] == '1';
+                        }();
+                        using BClk = std::chrono::steady_clock;
+                        auto bt0 = kBatchSpecTiming ? BClk::now() : BClk::time_point{};
+                        int32_t flat_drafts[48];
+                        model_.draft_tokens_batch_with_conf(h_anchors, h_pos, h_slots, B, draft_L, flat_drafts, flat_probs);
+                        auto bt1 = kBatchSpecTiming ? BClk::now() : BClk::time_point{};
+                        float surv[8][8];
+                        int k_alloc[8] = {};
+                        int k_max[8] = {};
+                        for (int b = 0; b < B; ++b) {
+                            int rem = active[b]->max_tokens - active[b]->generated;
+                            k_max[b] = std::min(draft_L, std::max(0, rem - 1));
+                            float prod = 1.0f;
+                            for (int j = 0; j < draft_L; ++j) {
+                                drafts[b][j] = flat_drafts[b * draft_L + j];
+                                prod *= std::clamp(model_.calibrate_dspark_prob(j, flat_probs[b * draft_L + j]), 0.0f, 1.0f);
+                                surv[b][j] = prod;
+                            }
+                        }
+                        int T_max = (B == 2) ? 10 : ((B == 3) ? 12 : ((B == 4) ? 16 : std::min(24, std::min(max_bv, B * (draft_L + 1)))));
+                        // Cost-derived greedy joint allocation with bucketed total_v (<=4 CUDA graphs per B).
+                        float kBatchBaseMs = (B == 2) ? 27.5f : (32.0f + 0.6f * (float)B);
+                        float kBatchSlopeMs = (B == 2)
+                            ? (model_.is_router_pruned() ? 3.08f : 3.85f)
+                            : (model_.is_router_pruned() ? 3.2f : 4.0f);
+                        float total_E = (float)B;
+                        int total_v = B;
+                        int best_k_alloc[8] = {};
+                        float best_rate = total_E / (kBatchBaseMs + kBatchSlopeMs * (float)total_v);
+                        auto is_bucket = [&](int tv) -> bool {
+                            if (tv == T_max || tv == B) return true;
+                            if (B == 2) return (tv == 4 || tv == 6 || tv == 8);
+                            if (B == 3) return (tv == 6 || tv == 9);
+                            if (B == 4) return (tv == 8 || tv == 12);
+                            return (tv == 12 || tv == 16 || tv == 20);
+                        };
+                        while (total_v < T_max) {
+                            int best_b = -1;
+                            float best_s = -1.0f;
+                            for (int b = 0; b < B; ++b) {
+                                if (k_alloc[b] < k_max[b] && surv[b][k_alloc[b]] > best_s) {
+                                    best_s = surv[b][k_alloc[b]];
+                                    best_b = b;
+                                }
+                            }
+                            if (best_b < 0) break;
+                            k_alloc[best_b]++;
+                            total_E += best_s;
+                            total_v++;
+                            if (is_bucket(total_v)) {
+                                float rate = total_E / (kBatchBaseMs + kBatchSlopeMs * (float)total_v);
+                                if (rate > best_rate + 1e-6f) {
+                                    best_rate = rate;
+                                    for (int b = 0; b < B; ++b) best_k_alloc[b] = k_alloc[b];
+                                }
+                            }
+                        }
+                        for (int b = 0; b < B; ++b) k_alloc[b] = best_k_alloc[b];
+                        int off = 0;
+                        for (int b = 0; b < B; ++b) {
+                            h_offs[b] = off;
+                            h_lens[b] = k_alloc[b] + 1;
+                            verify_in[off++] = h_anchors[b];
+                            for (int j = 0; j < k_alloc[b]; ++j) verify_in[off++] = drafts[b][j];
+                        }
+                        auto bt2 = kBatchSpecTiming ? BClk::now() : BClk::time_point{};
+                        model_.forward_batch_verify_ragged_greedy(verify_in, h_slots, h_pos, h_lens, B, verify_out);
+                        if (kBatchSpecTiming) {
+                            auto bt3 = BClk::now();
+                            double d_ms = std::chrono::duration<double, std::milli>(bt1 - bt0).count();
+                            double v_ms = std::chrono::duration<double, std::milli>(bt3 - bt2).count();
+                            fprintf(stderr, "[spec-batch] B=%d draft_L=%d total_v=%d draft=%.2fms verify=%.2fms\n",
+                                    B, draft_L, off, d_ms, v_ms);
+                        }
+                    } else {
+                        int L = batch_k + 1;
+                        if (B >= 2) {
+                            int32_t flat_drafts[32];
+                            model_.draft_tokens_batch(h_anchors, h_pos, h_slots, B, batch_k, flat_drafts);
+                            for (int b = 0; b < B; ++b) {
+                                h_offs[b] = b * L;
+                                h_lens[b] = L;
+                                verify_in[b * L + 0] = h_anchors[b];
+                                for (int j = 0; j < batch_k; ++j) {
+                                    drafts[b][j] = flat_drafts[b * batch_k + j];
+                                    verify_in[b * L + j + 1] = drafts[b][j];
+                                }
+                            }
+                        } else {
+                            for (int b = 0; b < B; ++b) {
+                                model_.draft_tokens(h_anchors[b], h_pos[b], batch_k, drafts[b], h_slots[b]);
+                                h_offs[b] = b * L;
+                                h_lens[b] = L;
+                                verify_in[b * L + 0] = h_anchors[b];
+                                for (int j = 0; j < batch_k; ++j) verify_in[b * L + j + 1] = drafts[b][j];
+                            }
+                        }
+                        model_.forward_batch_verify_greedy(verify_in, h_slots, h_pos, B, L, verify_out);
+                    }
+
+                    int32_t commit_counts[8] = {}, commit_pos[8] = {}, commit_slots[8] = {}, commit_offs[8] = {};
+                    int n_commit = 0;
+                    for (int b = B - 1; b >= 0; --b) {
+                        auto& r = active[b];
+                        int off_b = h_offs[b];
+                        int L_b = h_lens[b];
+                        int k_b = L_b - 1;
+                        int acc = 0;
+                        for (int j = 0; j < k_b; ++j) {
+                            if (verify_out[off_b + j] == drafts[b][j]) ++acc;
+                            else break;
+                        }
+                        int emitted = acc + 1;
+                        r->spec_steps.fetch_add(1, std::memory_order_relaxed);
+                        r->spec_drafted.fetch_add(k_b, std::memory_order_relaxed);
+                        r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
+                        if (use_conf_ragged) {
+                            model_.record_dspark_feedback(flat_probs + b * draft_L, k_b, acc, r->slot_id);
+                        }
+                        r->spec_ema = 0.7f * r->spec_ema + 0.3f * (float)acc;
+                        if (!model_.dflash2_dir.empty()) r->used_dflash2.store(true, std::memory_order_relaxed);
+                        if (emitted < L_b) model_.rollback_conv_states(emitted, r->slot_id);
+                        commit_counts[n_commit] = emitted;
+                        commit_pos[n_commit] = r->pos;
+                        commit_slots[n_commit] = r->slot_id;
+                        commit_offs[n_commit] = off_b;
+                        ++n_commit;
+                        slot_dspark_written[r->slot_id] = r->pos + emitted;
+                        bool done = false;
+                        for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
+                            r->push_token(drafts[b][j]);
+                            r->generated++;
+                            if (drafts[b][j] == tok_.eos_id) done = true;
+                        }
+                        if (!done && r->generated < r->max_tokens) {
+                            r->last_tok = verify_out[off_b + acc];
+                            r->push_token(r->last_tok);
+                            r->generated++;
+                            if (r->last_tok == tok_.eos_id) done = true;
+                        }
+                        if (slot_pc_info.enabled) {
+                            int32_t committed_toks[9];
+                            committed_toks[0] = h_anchors[b];
+                            for (int j = 0; j < acc; ++j) committed_toks[j + 1] = drafts[b][j];
+                            slot_pc.record_tokens(r->slot_id, r->pos, committed_toks, emitted, r->pos + L_b);
+                        }
+                        r->pos += emitted;
+                        publish_slot(r);
+                        if (done || r->generated >= r->max_tokens) {
+                            r->mark_done();
+                            release_slot(r->slot_id);
+                            active.erase(active.begin() + b);
+                        }
+                    }
+                    if (n_commit > 0) {
+                        model_.commit_dspark_context_batch(commit_counts, commit_pos, commit_slots, commit_offs, n_commit);
+                    }
+                    continue;
+                    }
+                }
+            }
+
+            // 4. Parallel continuous-batching decode step across ALL ready-to-decode sequences!
+            // When prefilling slots are interleaved, run up to 4 decode steps per chunk so newly
+            // finished cache-hit requests emit their first visible token immediately and stream smoothly.
+            int decode_burst = any_prefilling ? 4 : 1;
+            for (int step = 0; step < decode_burst; ++step) {
+                std::vector<size_t> batch_idx;
+                batch_idx.reserve(active.size());
+                for (size_t i = 0; i < active.size(); ++i) {
+                    if (active[i]->prefill_done) batch_idx.push_back(i);
+                }
+                for (int k = (int)batch_idx.size() - 1; k >= 0; --k) {
+                    auto& r = active[batch_idx[k]];
+                    if (!ensure_blocks(r->slot_id, r->pos + 1)) {
+                        r->mark_done("KV cache block pool exhausted");
+                        release_slot(r->slot_id);
+                        active.erase(active.begin() + (ptrdiff_t)batch_idx[k]);
+                        batch_idx.erase(batch_idx.begin() + k);
+                        for (size_t m = (size_t)k; m < batch_idx.size(); ++m) batch_idx[m]--;
+                    }
+                }
+                if (batch_idx.empty()) break;
+                int B = (int)batch_idx.size();
+                int32_t h_toks[8], h_slots[8], h_pos[8], h_out[8];
+                bool keep_ds_all = (B >= 1 && B <= 8 && model_.draft_k > 0);
+                for (int b = 0; b < B && keep_ds_all; ++b) {
+                    auto& r = active[batch_idx[b]];
+                    if (!r->dspark_ready || r->slot_id >= model_.max_dspark_slots() || r->temperature > 0.0f) {
+                        keep_ds_all = false;
+                    }
+                }
+                for (int b = 0; b < B; ++b) {
+                    auto& r = active[batch_idx[b]];
+                    if (!keep_ds_all) {
+                        r->dspark_ready = false;
+                        slot_dspark_valid[r->slot_id] = false;
+                    }
+                    h_toks[b] = r->last_tok;
+                    h_slots[b] = r->slot_id;
+                    h_pos[b] = r->pos;
+                }
+                if (keep_ds_all) {
+                    if (B == 1) {
+                        h_out[0] = model_.forward_and_greedy(&h_toks[0], 1, h_pos[0], h_slots[0]);
+                    } else {
+                        model_.forward_batch_verify_greedy(h_toks, h_slots, h_pos, B, 1, h_out);
+                    }
+                    for (int b = 0; b < B; ++b) {
+                        model_.commit_dspark_context(1, h_pos[b], h_slots[b], b);
+                        slot_dspark_written[h_slots[b]] = h_pos[b] + 1;
+                    }
+                } else {
+                    model_.forward_batch_decode_greedy(h_toks, h_slots, h_pos, B, h_out);
+                }
+
+                for (int b = B - 1; b >= 0; --b) {
+                    size_t ai = batch_idx[b];
+                    auto& r = active[ai];
+                    if (slot_pc_info.enabled) {
+                        slot_pc.record_tokens(r->slot_id, h_pos[b], &h_toks[b], 1, h_pos[b] + 1);
+                    }
+                    if (r->cancelled) {
+                        r->mark_done();
+                        release_slot(r->slot_id);
+                        active.erase(active.begin() + (ptrdiff_t)ai);
+                        continue;
+                    }
+                    r->last_tok = h_out[b];
+                    r->pos += 1;
+                    r->generated += 1;
+                    r->push_token(r->last_tok);
+                    publish_slot(r);
+                    if (r->last_tok == tok_.eos_id || r->generated >= r->max_tokens) {
+                        r->mark_done();
+                        release_slot(r->slot_id);
+                        active.erase(active.begin() + (ptrdiff_t)ai);
+                    }
+                }
+            }
+        }
+    }
+
+    enum class ParseMode { None, Header, Thinking, Content, ToolJson, DsmlTool };
+
+    void handle_chat(int fd, const json::Value& req) {
+        bool stream = req.contains("stream") && req["stream"].as_bool(false);
+        auto st = std::make_shared<RequestState>();
+        st->max_tokens = req.contains("max_tokens") ? req["max_tokens"].as_int(512)
+                       : (req.contains("max_completion_tokens") ? req["max_completion_tokens"].as_int(512) : 512);
+        st->temperature = req.contains("temperature") ? (float)req["temperature"].as_double(0.0) : 0.0f;
+        st->top_p = req.contains("top_p") ? (float)req["top_p"].as_double(1.0) : 1.0f;
+        st->seed = req.contains("seed") ? (uint32_t)req["seed"].as_i64(42) : 42;
+        st->t_start = std::chrono::steady_clock::now();
+        st->start_unix_ns = now_unix_ns();
+
+        std::string prompt = tok_.render_chat_for_format(req);
+        st->prompt_ids = tok_.encode(prompt);
+        int prompt_len = (int)st->prompt_ids.size();
+
+        if (prompt_len >= model_.max_seq_len) {
+            metrics_.on_request_error();
+            fprintf(stderr, "[warpgrid] req_error 400 prompt=%d exceeds max_seq_len=%d\n",
+                    prompt_len, model_.max_seq_len);
+            send_json(fd, 400, "{\"error\":\"prompt exceeds max_seq_len\"}");
+            return;
+        }
+        if (st->max_tokens < 1) {
+            st->max_tokens = 1;
+        }
+        int remaining = model_.max_seq_len - prompt_len;
+        if (st->max_tokens > remaining) {
+            st->max_tokens = remaining;
+        }
+
+        if (stream) {
+            std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                              "Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            if (!send_all(fd, hdr)) return;
+        }
+
+        metrics_.on_enqueue();
+        {
+            std::lock_guard<std::mutex> lk(sched_mu_);
+            pending_.push_back(st);
+        }
+        sched_cv_.notify_one();
+
+        ParseMode mode = (tok_.chat_format == ChatFormat::DeepSeek &&
+                          prompt.size() >= 7 &&
+                          prompt.rfind("<think>") == prompt.size() - 7)
+            ? ParseMode::Thinking
+            : ParseMode::None;
+        std::string full_reasoning, full_content, tool_buf, dsml_pending;
+        std::vector<json::Value> tool_calls;
+        int completion_tokens = 0;
+        std::string finish_reason = "length";
+        bool client_ok = true;
+
+        auto emit_sse_delta = [&](const std::string& field, const std::string& text) -> bool {
+            if (!stream || text.empty()) return true;
+            std::string chunk_json = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
+                + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{"
+                + json::escape_str(field) + ":" + json::escape_str(text) + "},\"finish_reason\":null}]}";
+            return send_all(fd, "data: " + chunk_json + "\n\n");
+        };
+
+        auto emit_tool_call = [&](const std::string& fname, const std::string& fargs) {
+            json::Value tc;
+            tc["id"] = json::Value{json::Value::String, false, 0, "call_" + std::to_string(tool_calls.size())};
+            tc["type"] = json::Value{json::Value::String, false, 0, "function"};
+            tc["function"]["name"] = json::Value{json::Value::String, false, 0, fname};
+            tc["function"]["arguments"] = json::Value{json::Value::String, false, 0, fargs};
+            if (stream) {
+                json::Value delta_tc = tc;
+                delta_tc["index"] = json::Value{json::Value::Number, false, (double)tool_calls.size()};
+                std::string chunk_json = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
+                    + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":["
+                    + json::dump(delta_tc) + "]},\"finish_reason\":null}]}";
+                send_all(fd, "data: " + chunk_json + "\n\n");
+            }
+            tool_calls.push_back(std::move(tc));
+        };
+
+        auto finish_dsml_buf = [&]() {
+            if (tool_buf.empty()) return;
+            auto parsed = Tokenizer::parse_deepseek_dsml_calls(tool_buf);
+            for (const auto& kv : parsed) {
+                emit_tool_call(kv.first, kv.second);
+            }
+            tool_buf.clear();
+        };
+
+        auto flush_dsml_pending = [&]() {
+            if (dsml_pending.empty()) return;
+            full_content += dsml_pending;
+            client_ok = emit_sse_delta("content", dsml_pending);
+            dsml_pending.clear();
+        };
+
+        auto finish_tool_buf = [&]() {
+            if (mode == ParseMode::DsmlTool) {
+                finish_dsml_buf();
+                return;
+            }
+            if (tool_buf.empty()) return;
+            try {
+                auto obj = json::parse(tool_buf);
+                std::string fname = obj["name"].as_str();
+                std::string fargs = json::dump(obj["args"]);
+                emit_tool_call(fname, fargs);
+            } catch (...) {}
+            tool_buf.clear();
+        };
+
+        double ttft_ms = 0.0;
+        bool got_first = false;
+        while (client_ok) {
+            int32_t tid = -1;
+            {
+                std::unique_lock<std::mutex> lk(st->mu);
+                st->cv.wait(lk, [&]() { return !st->tokens.empty() || st->finished; });
+                if (st->tokens.empty()) break;
+                tid = st->tokens.front();
+                st->tokens.pop_front();
+            }
+            if (!got_first) {
+                got_first = true;
+                ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st->t_start).count();
+            }
+            ++completion_tokens;
+            if (tid == tok_.eos_id) {
+                flush_dsml_pending();
+                finish_tool_buf();
+                finish_reason = tool_calls.empty() ? "stop" : "tool_calls";
+                break;
+            }
+            if (tok_.chat_format == ChatFormat::DeepSeek) {
+                if (tok_.think_start_id >= 0 && tid == tok_.think_start_id) {
+                    mode = ParseMode::Thinking;
+                } else if (tok_.think_end_id >= 0 && tid == tok_.think_end_id) {
+                    mode = ParseMode::Content;
+                } else {
+                    std::string piece = tok_.decode_token(tid, true);
+                    if (mode == ParseMode::Thinking) {
+                        full_reasoning += piece;
+                        client_ok = emit_sse_delta("reasoning", piece);
+                    } else if (mode == ParseMode::DsmlTool) {
+                        tool_buf += piece;
+                        static const char* kCloseTags[] = {
+                            "</｜DSML｜ calls>", "</｜DSML｜calls>",
+                            "</｜DSML｜ function_calls>", "</｜DSML｜function_calls>"
+                        };
+                        for (const char* ct : kCloseTags) {
+                            size_t cp = tool_buf.find(ct);
+                            if (cp != std::string::npos) {
+                                std::string after = tool_buf.substr(cp + std::strlen(ct));
+                                tool_buf.resize(cp);
+                                finish_dsml_buf();
+                                mode = ParseMode::Content;
+                                if (!after.empty()) dsml_pending += after;
+                                break;
+                            }
+                        }
+                    } else {
+                        dsml_pending += piece;
+                        static const char* kOpenTags[] = {
+                            "<｜DSML｜ calls>", "<｜DSML｜calls>",
+                            "<｜DSML｜ function_calls>", "<｜DSML｜function_calls>"
+                        };
+                        bool opened = false;
+                        for (const char* ot : kOpenTags) {
+                            size_t op = dsml_pending.find(ot);
+                            if (op != std::string::npos) {
+                                if (op > 0) {
+                                    std::string pre = dsml_pending.substr(0, op);
+                                    full_content += pre;
+                                    client_ok = emit_sse_delta("content", pre);
+                                }
+                                tool_buf = dsml_pending.substr(op + std::strlen(ot));
+                                dsml_pending.clear();
+                                mode = ParseMode::DsmlTool;
+                                opened = true;
+                                break;
+                            }
+                        }
+                        if (!opened) {
+                            // Hold back only a trailing prefix that could still match an open DSML tag.
+                            size_t hold = 0;
+                            size_t lt = dsml_pending.rfind('<');
+                            if (lt != std::string::npos) {
+                                std::string tail = dsml_pending.substr(lt);
+                                for (const char* ot : kOpenTags) {
+                                    size_t ot_len = std::strlen(ot);
+                                    if (tail.size() < ot_len && std::memcmp(ot, tail.data(), tail.size()) == 0) {
+                                        hold = tail.size();
+                                        break;
+                                    }
+                                }
+                            }
+                            size_t emit_len = dsml_pending.size() - hold;
+                            if (emit_len > 0) {
+                                std::string chunk = dsml_pending.substr(0, emit_len);
+                                dsml_pending.erase(0, emit_len);
+                                full_content += chunk;
+                                client_ok = emit_sse_delta("content", chunk);
+                            }
+                        }
+                    }
+                }
+            } else if (tid == tok_.message_model_id) {
+                finish_tool_buf();
+                mode = ParseMode::Header;
+            } else if (tid == tok_.thinking_id) {
+                mode = ParseMode::Thinking;
+            } else if (tid == tok_.content_text_id) {
+                mode = ParseMode::Content;
+            } else if (tid == tok_.invoke_tool_id) {
+                mode = ParseMode::ToolJson;
+                tool_buf.clear();
+            } else if (tid == tok_.end_message_id) {
+                if (mode == ParseMode::ToolJson) finish_tool_buf();
+                mode = ParseMode::None;
+            } else {
+                std::string piece = tok_.decode_token(tid, true);
+                if (mode == ParseMode::Thinking) {
+                    full_reasoning += piece;
+                    client_ok = emit_sse_delta("reasoning", piece);
+                } else if (mode == ParseMode::Content || mode == ParseMode::None) {
+                    full_content += piece;
+                    client_ok = emit_sse_delta("content", piece);
+                } else if (mode == ParseMode::ToolJson) {
+                    tool_buf += piece;
+                }
+            }
+        }
+        auto record_telemetry = [&](bool cancelled, const std::string& fin_reason) {
+            double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st->t_start).count();
+            double gen_ms = std::max(0.0, total_ms - ttft_ms);
+            double gen_tps = (completion_tokens > 1 && gen_ms > 0.0)
+                ? ((completion_tokens - 1) * 1000.0 / gen_ms)
+                : (total_ms > 0.0 ? (completion_tokens * 1000.0 / total_ms) : 0.0);
+            int s_steps = st->spec_steps.load(std::memory_order_relaxed);
+            int s_drafted = st->spec_drafted.load(std::memory_order_relaxed);
+            int s_accepted = st->spec_accepted.load(std::memory_order_relaxed);
+            bool used_df2 = st->used_dflash2.load(std::memory_order_relaxed);
+            double mean_a = s_steps > 0 ? (double)(s_accepted + s_steps) / (double)s_steps : 0.0;
+
+            RequestSpan sp;
+            sp.model = served_name_;
+            sp.slot_id = st->slot_id;
+            sp.prompt_tokens = prompt_len;
+            sp.cached_tokens = st->cached_tokens;
+            sp.completion_tokens = completion_tokens;
+            sp.ttft_ms = ttft_ms;
+            sp.total_ms = total_ms;
+            sp.gen_tok_per_sec = gen_tps;
+            sp.spec_mean_a = mean_a;
+            sp.dflash2_active = used_df2;
+            sp.finish_reason = cancelled ? "cancelled" : fin_reason;
+            sp.cancelled = cancelled;
+            sp.error = st->error;
+            sp.start_unix_ns = st->start_unix_ns;
+            sp.end_unix_ns = now_unix_ns();
+
+            metrics_.on_request_complete(sp, s_steps, s_drafted, s_accepted);
+            otlp_.emit(sp);
+            const char* spec_lbl = s_steps > 0 ? (used_df2 ? "df2" : "dspark") : "off";
+            fprintf(stderr, "[warpgrid] req slot=%d prompt=%d cached=%d gen=%d ttft=%.1fms tps=%.2f spec=%s(mean_a=%.2f) temp=%.2f finish=%s\n",
+                    st->slot_id, prompt_len, st->cached_tokens, completion_tokens, ttft_ms, gen_tps,
+                    spec_lbl, mean_a, st->temperature, sp.finish_reason.c_str());
+        };
+
+        if (!client_ok) {
+            st->cancelled.store(true, std::memory_order_relaxed);
+            record_telemetry(true, "cancelled");
+            return;
+        }
+        flush_dsml_pending();
+        finish_tool_buf();
+        record_telemetry(false, finish_reason);
+
+        if (stream) {
+            std::string end_chunk = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
+                + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+                + json::escape_str(finish_reason) + "}],\"usage\":{\"prompt_tokens\":"
+                + std::to_string(prompt_len) + ",\"completion_tokens\":" + std::to_string(completion_tokens)
+                + ",\"total_tokens\":" + std::to_string(prompt_len + completion_tokens)
+                + ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(st->cached_tokens) + "}}}";
+            send_all(fd, "data: " + end_chunk + "\n\ndata: [DONE]\n\n");
+        } else {
+            json::Value msg;
+            msg["role"] = json::Value{json::Value::String, false, 0, "assistant"};
+            msg["content"] = json::Value{json::Value::String, false, 0, full_content};
+            if (!full_reasoning.empty()) {
+                msg["reasoning"] = json::Value{json::Value::String, false, 0, full_reasoning};
+                msg["reasoning_content"] = json::Value{json::Value::String, false, 0, full_reasoning};
+            }
+            if (!tool_calls.empty()) {
+                msg["tool_calls"].type = json::Value::Array;
+                msg["tool_calls"].arr = std::move(tool_calls);
+            }
+            json::Value choice;
+            choice["index"] = json::Value{json::Value::Number, false, 0};
+            choice["message"] = std::move(msg);
+            choice["finish_reason"] = json::Value{json::Value::String, false, 0, finish_reason};
+
+            json::Value resp;
+            resp["id"] = json::Value{json::Value::String, false, 0, "chatcmpl-warpgrid"};
+            resp["object"] = json::Value{json::Value::String, false, 0, "chat.completion"};
+            resp["model"] = json::Value{json::Value::String, false, 0, served_name_};
+            resp["choices"].type = json::Value::Array;
+            resp["choices"].arr.push_back(std::move(choice));
+            resp["usage"]["prompt_tokens"] = json::Value{json::Value::Number, false, (double)prompt_len};
+            resp["usage"]["completion_tokens"] = json::Value{json::Value::Number, false, (double)completion_tokens};
+            resp["usage"]["total_tokens"] = json::Value{json::Value::Number, false, (double)(prompt_len + completion_tokens)};
+            resp["usage"]["prompt_tokens_details"]["cached_tokens"] = json::Value{json::Value::Number, false, (double)st->cached_tokens};
+            send_json(fd, 200, json::dump(resp));
+        }
+    }
+
+    void handle_client(int fd) {
+        std::string buf;
+        char tmp[4096];
+        size_t header_end = std::string::npos;
+        size_t content_len = 0;
+        std::string method, path;
+
+        while (true) {
+            ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+            if (n <= 0) break;
+            buf.append(tmp, (size_t)n);
+            if (header_end == std::string::npos) {
+                header_end = buf.find("\r\n\r\n");
+                if (header_end != std::string::npos) {
+                    std::string_view hdrs(buf.data(), header_end);
+                    std::string_view req_line = hdrs.substr(0, hdrs.find("\r\n"));
+                    bool valid_req_line = parse_request_line(req_line, method, path);
+                    if (!api_key_.empty()) {
+                        bool is_pub = valid_req_line && is_public_endpoint(method, path);
+                        if (!is_pub && !is_request_authorized(hdrs, api_key_)) {
+                            send_unauthorized(fd);
+                            ::close(fd);
+                            return;
+                        }
+                    }
+                    content_len = parse_content_length(hdrs);
+                }
+            }
+            if (header_end != std::string::npos && buf.size() >= header_end + 4 + content_len) break;
+        }
+        if (header_end == std::string::npos) { ::close(fd); return; }
+
+        std::string body = buf.substr(header_end + 4, content_len);
+
+        if (method == "GET" && path == "/health") {
+            send_json(fd, 200, "{\"status\":\"ok\"}");
+        } else if (method == "GET" && path == "/status") {
+            send_json(fd, 200, metrics_.format_status_json());
+        } else if (method == "GET" && path == "/metrics") {
+            send_text(fd, 200, "text/plain; version=0.0.4; charset=utf-8", metrics_.format_prometheus());
+        } else if (method == "GET" && path == "/v1/models") {
+            send_json(fd, 200, "{\"object\":\"list\",\"data\":[{\"id\":" + json::escape_str(served_name_) + ",\"object\":\"model\"}]}");
+        } else if (method == "POST" && path == "/v1/chat/completions") {
+            try {
+                auto req = json::parse(body);
+                handle_chat(fd, req);
+            } catch (const std::exception& e) {
+                metrics_.on_request_error();
+                fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
+                send_json(fd, 400, std::string("{\"error\":") + json::escape_str(e.what()) + "}");
+            }
+        } else {
+            send_json(fd, 404, "{\"error\":\"not found\"}");
+        }
+        ::close(fd);
+    }
+
+public:
+    DeepSeekOpenAIServer(ModelBackend& m, Tokenizer& t, std::string name, int port,
+                 std::string otlp_endpoint = "", std::string api_key = "")
+        : model_(m),
+          tok_(t),
+          served_name_(std::move(name)),
+          port_(port),
+          api_key_(std::move(api_key)),
+          metrics_(served_name_,
+#ifdef WARPGRID_METAL
+                   "metal",
+#else
+                   "cuda",
+#endif
+                   m.max_slots, m.max_seq_len, !m.dflash2_dir.empty(),
+                   parse_http_url(otlp_endpoint).valid),
+          otlp_(otlp_endpoint) {}
+
+    ~DeepSeekOpenAIServer() {
+        stop_worker_ = true;
+        sched_cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    void run() {
+        std::signal(SIGPIPE, SIG_IGN);
+        worker_ = std::thread(&DeepSeekOpenAIServer::worker_loop, this);
+        int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        int opt = 1;
+        ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_port = htons((uint16_t)port_);
+        if (::bind(sfd, (sockaddr*)&addr, sizeof(addr)) < 0) {
+            throw std::runtime_error("bind failed on port " + std::to_string(port_));
+        }
+        ::listen(sfd, 128);
+        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s)\n",
+                port_, served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON");
+        while (true) {
+            int cfd = ::accept(sfd, nullptr, nullptr);
+            if (cfd < 0) continue;
+#ifdef SO_NOSIGPIPE
+            int nosig = 1;
+            ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
+            std::thread(&DeepSeekOpenAIServer::handle_client, this, cfd).detach();
+        }
+    }
+};
+
+} // namespace ink

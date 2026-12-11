@@ -7,6 +7,8 @@
 #else
 #include "models/qwen4/cuda/model.hpp"
 #include "models/ergo/cuda/model.hpp"
+#include "cuda/deepseek_v41_cuda.hpp"
+#include "deepseek_server.hpp"
 #endif
 #endif
 #include "lifecycle.hpp"
@@ -735,6 +737,11 @@ int main(int argc, char** argv) {
     bool spec_ngram = false;
     std::string draft_vocab_file;
     std::string dflash2_dir;
+    std::string dspark_path;
+    std::string engram_path;
+    float router_top_p = 1.0f;
+    int router_min_k = 0;
+    bool served_name_explicit = false;
     std::string loop_sidecar_path;
     std::string loop_mode = "auto";
     std::string dump_imatrix_path;
@@ -771,7 +778,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
-        else if (a == "--served-model-name" && i + 1 < argc) served_name = argv[++i];
+        else if (a == "--served-model-name" && i + 1 < argc) { served_name = argv[++i]; served_name_explicit = true; }
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
         else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) max_seq = std::stoi(argv[++i]);
         else if (a == "--max-chunk" && i + 1 < argc) { max_chunk = std::stoi(argv[++i]); max_chunk_explicit = true; }
@@ -785,6 +792,36 @@ int main(int argc, char** argv) {
         else if (a == "--spec-ngram") spec_ngram = true;
         else if (a == "--draft-vocab-file" && i + 1 < argc) draft_vocab_file = argv[++i];
         else if (a == "--dflash2" && i + 1 < argc) dflash2_dir = argv[++i];
+        else if (a == "--dspark" && i + 1 < argc) dspark_path = argv[++i];
+        else if ((a == "--engram" || a == "--ple") && i + 1 < argc) engram_path = argv[++i];
+        else if (a == "--router-top-p") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --router-top-p requires a float in (0.0, 1.0]\n");
+                return 1;
+            }
+            try { router_top_p = std::stof(argv[++i]); } catch (...) {
+                fprintf(stderr, "Error: --router-top-p must be a valid float in (0.0, 1.0]\n");
+                return 1;
+            }
+            if (!(router_top_p > 0.0f && router_top_p <= 1.0f)) {
+                fprintf(stderr, "Error: --router-top-p must be in (0.0, 1.0]\n");
+                return 1;
+            }
+        }
+        else if (a == "--router-min-k") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --router-min-k requires a non-negative integer\n");
+                return 1;
+            }
+            try { router_min_k = std::stoi(argv[++i]); } catch (...) {
+                fprintf(stderr, "Error: --router-min-k must be a valid non-negative integer\n");
+                return 1;
+            }
+            if (router_min_k < 0) {
+                fprintf(stderr, "Error: --router-min-k must be >= 0\n");
+                return 1;
+            }
+        }
         else if (a == "--loop-sidecar" && i + 1 < argc) loop_sidecar_path = argv[++i];
         else if (a == "--loop-mode" && i + 1 < argc) loop_mode = argv[++i];
         else if (a == "--dump-imatrix" && i + 1 < argc) dump_imatrix_path = argv[++i];
@@ -867,6 +904,10 @@ int main(int argc, char** argv) {
                     "  --max-chunk <N>        Prefill chunk size (default: 2048 for Qwen4, 512 otherwise)\n"
                     "  --max-slots <N>        Concurrent sequence slots (default: 4)\n"
                     "  --dflash2 <dir>        DFlash2 speculative drafter directory\n"
+                    "  --dspark <path>        DeepSeek-V4.1 DSpark speculative drafter path\n"
+                    "  --engram <path>        DeepSeek-V4.1 Engram sidecar GGUF path\n"
+                    "  --router-top-p <F>     DeepSeek-V4.1 MoE router top-p expert pruning in (0.0, 1.0] (default: 1.0 = off)\n"
+                    "  --router-min-k <N>     DeepSeek-V4.1 MoE router minimum active experts per token (default: 0)\n"
                     "  --loop-sidecar <path>  Qwen4 Adaptive-Loop sidecar (.safetensors or directory)\n"
                     "  --loop-mode <M>        Qwen4 loop mode: auto (default), t1, t2, t3\n"
                     "  --draft-k <N>          Speculative draft width (default: 5..7)\n"
@@ -976,7 +1017,18 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const bool ds_tp_worker_no_model = (tp_size > 1 && tp_rank > 0 && model_dir.empty());
+    (void)ds_tp_worker_no_model;
+    (void)served_name_explicit;
+    (void)dspark_path;
+    (void)engram_path;
+    (void)router_top_p;
+    (void)router_min_k;
+#if !defined(WARPGRID_NO_CUDA) && !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+    if (!ds_tp_worker_no_model && model_dir.empty()) {
+#else
     if (model_dir.empty()) {
+#endif
         fprintf(stderr, "Usage: %s --model <snapshot_dir|model.gguf> [--port 8888] [--api-key <key>] [--max-seq-len 32768] [--bench]\n"
                         "       GGUF / Qwen2-3 / DeepSeek-R1-Distill / Llama: [--kv-q8 | --kv-int4] [--cpu-threads N] [--prompt TEXT]\n", argv[0]);
         fprintf(stderr, "       [--ssd-cache <dir>[,<dir2>,...]] [--ssd-cache-gb 16]\n"
@@ -990,6 +1042,224 @@ int main(int argc, char** argv) {
 
     try {
 #if !defined(WARPGRID_NO_CUDA)
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+        // Detect DeepSeek-V4.1 (EXL3 directory or GGUF with deepseek41 architecture, or TP worker without --model)
+        enum class Ds41Kind { None, Exl3, Gguf };
+        auto detect_ds41 = [&](const std::string& p) -> Ds41Kind {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            if (p.empty()) return ds_tp_worker_no_model ? Ds41Kind::Gguf : Ds41Kind::None;
+            if (!fs::exists(p, ec)) return Ds41Kind::None;
+            auto is_ds41_gguf = [](const std::string& gp) -> bool {
+                try {
+                    ink::GgufFile gf;
+                    gf.open(gp);
+                    std::string arch = gf.get_str("general.architecture", "");
+                    return arch == "deepseek41" || arch == "deepseek_v41";
+                } catch (...) {
+                    return false;
+                }
+            };
+            if (fs::is_regular_file(p, ec)) {
+                return is_ds41_gguf(p) ? Ds41Kind::Gguf : Ds41Kind::None;
+            }
+            if (fs::is_directory(p, ec)) {
+                auto cfg_path = fs::path(p) / "config.json";
+                if (fs::exists(cfg_path, ec)) {
+                    std::ifstream cf(cfg_path);
+                    if (cf) {
+                        std::string text((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+                        try {
+                            auto j = json::parse(text);
+                            bool is_ds41 = false;
+                            if (j.contains("model_type") && j["model_type"].as_str() == "deepseek_v41") is_ds41 = true;
+                            if (j.contains("architectures") && j["architectures"].is_array()) {
+                                for (const auto& a : j["architectures"].arr) {
+                                    if (a.as_str() == "DeepseekV41ForCausalLM") is_ds41 = true;
+                                }
+                            }
+                            bool is_exl3 = j.contains("quantization_config") &&
+                                           j["quantization_config"].contains("quant_method") &&
+                                           j["quantization_config"]["quant_method"].as_str() == "exl3";
+                            if (is_ds41 && is_exl3) return Ds41Kind::Exl3;
+                        } catch (...) {}
+                    }
+                    return Ds41Kind::None;
+                }
+                for (const auto& entry : fs::directory_iterator(p, ec)) {
+                    if (entry.is_regular_file(ec)) {
+                        std::string ep = entry.path().string();
+                        if (ep.size() >= 5) {
+                            std::string ext = ep.substr(ep.size() - 5);
+                            std::transform(ext.begin(), ext.end(), ext.begin(),
+                                           [](unsigned char c) { return (char)std::tolower(c); });
+                            if (ext == ".gguf" && is_ds41_gguf(ep)) return Ds41Kind::Gguf;
+                        }
+                    }
+                }
+            }
+            return Ds41Kind::None;
+        };
+
+        Ds41Kind ds_kind = detect_ds41(model_dir);
+        if (ds_kind != Ds41Kind::None) {
+            if (!served_name_explicit) served_name = "DeepSeek-V4.1-Flash";
+            auto ds = std::make_unique<ink::DeepSeekV41Model>();
+            ds->engram_path = engram_path;
+            ds->dspark_path = dspark_path;
+            ds->draft_k = (!dspark_path.empty() || (ds_kind == Ds41Kind::Exl3 && draft_k > 0))
+                              ? (draft_k > 0 ? draft_k : 5)
+                              : 0;
+            ds->tp_size = tp_size;
+            ds->tp_rank = tp_rank;
+            ds->tp_master = tp_master;
+            ds->router_top_p = router_top_p;
+            ds->router_min_k = router_min_k;
+            ds->load(model_dir, max_seq, max_chunk, max_slots);
+            if (tp_size > 1 && tp_rank > 0) {
+                ds->run_tp_worker();
+                return 0;
+            }
+            ink::Tokenizer tok;
+            if (ds_kind == Ds41Kind::Exl3) {
+                tok.load(model_dir + "/tokenizer.json");
+                tok.configure_deepseek_format();
+            } else {
+                ds->load_tokenizer(tok);
+            }
+
+            if (bench_prefill > 0) {
+                std::vector<int32_t> ptoks(bench_prefill);
+                for (int i = 0; i < bench_prefill; ++i) ptoks[i] = 1000 + (i % 5000);
+                ds->reset_cache();
+                if (profile_mode) { ds->reset_profile(); ds->profile_stages = true; }
+                auto t0 = std::chrono::steady_clock::now();
+                int pos = 0;
+                while (pos < bench_prefill) {
+                    int n = std::min(ds->max_batch_tokens, bench_prefill - pos);
+                    ds->forward_and_greedy(ptoks.data() + pos, n, pos);
+                    pos += n;
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                if (profile_mode) { ds->print_profile(); ds->profile_stages = false; }
+                double s = std::chrono::duration<double>(t1 - t0).count();
+                printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
+                       bench_prefill, ds->max_batch_tokens, s, bench_prefill / s);
+                return 0;
+            }
+
+            if (bench_mode) {
+                json::Value req;
+                req["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
+                req["messages"].type = json::Value::Array;
+                json::Value m;
+                m["role"] = json::Value{json::Value::String, false, 0, "user"};
+                m["content"] = json::Value{json::Value::String, false, 0, bench_prompt};
+                req["messages"].arr.push_back(std::move(m));
+
+                std::string rendered = tok.render_chat_for_format(req);
+                auto ids = tok.encode(rendered);
+                fprintf(stderr, "[bench] Prompt tokens: %zu\n", ids.size());
+
+                ds->reset_cache();
+                auto t0 = std::chrono::steady_clock::now();
+                int32_t next_tok = ds->forward_and_greedy(ids.data(), (int)ids.size(), 0);
+                if (ds->draft_k > 0) ds->commit_dspark_context((int)ids.size(), 0);
+                auto t1 = std::chrono::steady_clock::now();
+                double prefill_s = std::chrono::duration<double>(t1 - t0).count();
+
+                std::vector<int32_t> gen;
+                gen.push_back(next_tok);
+                int pos = (int)ids.size();
+
+                int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
+                double total_draft_ms = 0.0, total_verify_ms = 0.0;
+                auto td0 = std::chrono::steady_clock::now();
+                if (profile_mode) { ds->reset_profile(); ds->profile_stages = true; }
+
+                if (ds->draft_k > 0) {
+                    int k = ds->draft_k;
+                    int32_t drafts[8];
+                    int32_t verify_in[8];
+                    int32_t verify_out[8];
+                    while ((int)gen.size() < bench_tokens) {
+                        if (next_tok == tok.eos_id) break;
+                        int cur_k = std::min(k, bench_tokens - (int)gen.size());
+                        if (cur_k <= 0) break;
+
+                        auto s0 = std::chrono::steady_clock::now();
+                        cur_k = ds->draft_tokens_adaptive(next_tok, pos, cur_k, drafts, 0);
+                        auto s1 = std::chrono::steady_clock::now();
+                        verify_in[0] = next_tok;
+                        for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
+
+                        ds->forward_verify_greedy(verify_in, cur_k + 1, pos, verify_out);
+                        auto s2 = std::chrono::steady_clock::now();
+                        total_draft_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
+                        total_verify_ms += std::chrono::duration<double, std::milli>(s2 - s1).count();
+
+                        int acc = 0;
+                        for (int j = 0; j < cur_k; ++j) {
+                            if (verify_out[j] == drafts[j]) ++acc;
+                            else break;
+                        }
+                        int emitted = acc + 1;
+                        if (emitted < cur_k + 1) ds->rollback_conv_states(emitted);
+                        ds->commit_dspark_context(emitted, pos);
+
+                        spec_steps += 1;
+                        spec_drafted += cur_k;
+                        spec_accepted += acc;
+                        ds->record_dspark_feedback(nullptr, cur_k, acc, 0);
+
+                        bool hit_eos = false;
+                        for (int j = 0; j < acc; ++j) {
+                            gen.push_back(drafts[j]);
+                            if (drafts[j] == tok.eos_id) { hit_eos = true; break; }
+                        }
+                        if (!hit_eos && (int)gen.size() < bench_tokens) {
+                            next_tok = verify_out[acc];
+                            gen.push_back(next_tok);
+                            if (next_tok == tok.eos_id) hit_eos = true;
+                        }
+                        pos += emitted;
+                        if (hit_eos) break;
+                    }
+                } else {
+                    for (int step = 1; step < bench_tokens; ++step) {
+                        if (next_tok == tok.eos_id) break;
+                        next_tok = ds->forward_and_greedy(&next_tok, 1, pos++);
+                        gen.push_back(next_tok);
+                    }
+                }
+                auto td1 = std::chrono::steady_clock::now();
+                if (profile_mode) { ds->print_profile(); ds->profile_stages = false; }
+                double dec_s = std::chrono::duration<double>(td1 - td0).count();
+                int dec_n = (int)gen.size() - 1;
+
+                printf("=== OUTPUT (%zu tokens) ===\n%s\n", gen.size(), tok.decode(gen, false).c_str());
+                printf("=== METRICS ===\n");
+                printf("Prefill: %zu tokens in %.3f s (%.1f tok/s)\n", ids.size(), prefill_s, ids.size() / prefill_s);
+                if (dec_n > 0) {
+                    printf("Decode : %d tokens in %.3f s (%.2f tok/s, %.2f ms/tok)\n",
+                           dec_n, dec_s, dec_n / dec_s, (dec_s * 1000.0) / dec_n);
+                }
+                if (spec_steps > 0) {
+                    printf("DSpark : k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
+                           ds->draft_k, spec_steps, spec_accepted, spec_drafted,
+                           100.0 * spec_accepted / std::max(1, spec_drafted),
+                           (double)(spec_accepted + spec_steps) / spec_steps,
+                           (dec_s * 1000.0) / spec_steps,
+                           total_draft_ms / spec_steps, total_verify_ms / spec_steps);
+                }
+                return 0;
+            }
+
+            ink::DeepSeekOpenAIServer server(*ds, tok, served_name, port, otlp_endpoint, api_key);
+            server.run();
+            return 0;
+        }
+#endif
         if (ink::Qwen4Config::is_qwen4_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "Qwen4-35B-A3B";
             ink::Tokenizer tok;

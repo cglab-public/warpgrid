@@ -1,0 +1,233 @@
+#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace ink {
+
+class ModelBackend {
+public:
+    int max_slots = 8;
+    int max_seq_len = 32768;
+    int max_batch_tokens = 2048;
+    int max_blocks_per_seq = 0;
+    int num_kv_blocks = 0;
+    int num_snapshots = 0;
+
+    int draft_k = 0;
+    std::string draft_vocab_file;
+    std::string dflash2_dir;
+    std::string dspark_path;
+    std::string engram_path;
+    int moe_group_thresh = 64;
+    bool use_bf16_gemv = true;
+    bool use_cuda_graph = true;
+    bool profile_stages = false;
+
+    virtual ~ModelBackend() = default;
+
+    virtual std::string arch_name() const = 0;
+
+    virtual void load(const std::string& model_path, int max_seq = 32768, int max_chunk = 512, int n_slots = 8) = 0;
+    virtual void reset_cache(int slot_id = 0) = 0;
+    virtual void reset_dspark_cache(int slot_id = 0) { (void)slot_id; }
+    virtual void save_prefill_snapshot(int slot_id) { (void)slot_id; }
+    virtual void restore_prefill_snapshot(int slot_id) { (void)slot_id; }
+    virtual void save_boundary_snapshot(int slot_id, int snap_id) {
+        (void)slot_id;
+        (void)snap_id;
+    }
+    virtual void restore_boundary_snapshot(int slot_id, int snap_id) {
+        (void)slot_id;
+        (void)snap_id;
+    }
+    virtual void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) {
+        (void)slot_id;
+        (void)blocks;
+        (void)num_blocks;
+    }
+
+    virtual int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) = 0;
+
+    virtual void forward_batch_decode_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int32_t* h_out_tokens) = 0;
+
+    virtual bool forward_batch_prefill_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int n_reqs, int32_t* h_out_tokens) {
+        (void)h_tokens; (void)h_slots; (void)h_positions; (void)h_lens; (void)n_reqs; (void)h_out_tokens;
+        return false;
+    }
+
+    virtual void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) {
+        (void)h_tokens;
+        (void)T;
+        (void)start_pos;
+        (void)h_out_tokens;
+    }
+
+    virtual void forward_batch_verify_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int L, int32_t* h_out_tokens) {
+        (void)h_tokens;
+        (void)h_slots;
+        (void)h_positions;
+        (void)B;
+        (void)L;
+        (void)h_out_tokens;
+    }
+
+    virtual void rollback_conv_states(int accepted_len, int slot_id = 0) {
+        (void)accepted_len;
+        (void)slot_id;
+    }
+
+    virtual void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0) {
+        (void)count;
+        (void)start_pos;
+        (void)slot_id;
+        (void)aux_tok_offset;
+    }
+
+    virtual void commit_dspark_context_batch(const int32_t* h_counts, const int32_t* h_start_pos,
+                                             const int32_t* h_slots, const int32_t* h_aux_offsets, int B) {
+        for (int b = 0; b < B; ++b) {
+            if (h_counts[b] > 0) {
+                commit_dspark_context(h_counts[b], h_start_pos[b], h_slots[b], h_aux_offsets[b]);
+            }
+        }
+    }
+
+    virtual int max_dspark_slots() const { return 0; }
+    virtual int max_batch_verify_tokens() const { return 8; }
+    virtual bool has_dspark_confidence() const { return false; }
+    virtual bool is_router_pruned() const { return false; }
+    struct SlotPrefixCacheInfo {
+        bool enabled = false;
+        int kv_ring_cap = 0;
+        int sliding_window = 0;
+        int comp_ratio_align = 1;
+        int dspark_swa = 0;
+    };
+    virtual SlotPrefixCacheInfo slot_prefix_cache_info() const { return {}; }
+    virtual bool in_place_prefix_cache() const { return false; }
+
+    virtual void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0) {
+        (void)anchor_tok;
+        (void)anchor_pos;
+        (void)num_draft;
+        (void)h_out_drafts;
+        (void)slot_id;
+    }
+
+    virtual void draft_tokens_batch(const int32_t* anchor_toks, const int32_t* anchor_pos,
+                                    const int32_t* slots, int S, int num_draft, int32_t* h_out_drafts) {
+        for (int s = 0; s < S; ++s) {
+            draft_tokens(anchor_toks[s], anchor_pos[s], num_draft, h_out_drafts + s * num_draft, slots[s]);
+        }
+    }
+
+    virtual void draft_tokens_batch_with_conf(const int32_t* anchor_toks, const int32_t* anchor_pos,
+                                              const int32_t* slots, int S, int num_draft,
+                                              int32_t* h_out_drafts, float* h_out_probs) {
+        draft_tokens_batch(anchor_toks, anchor_pos, slots, S, num_draft, h_out_drafts);
+        if (h_out_probs) {
+            for (int i = 0; i < S * num_draft; ++i) h_out_probs[i] = 0.5f;
+        }
+    }
+
+    virtual void forward_batch_verify_ragged_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int B, int32_t* h_out_tokens) {
+        int off = 0;
+        for (int b = 0; b < B; ++b) {
+            int L = h_lens[b];
+            forward_batch_verify_greedy(h_tokens + off, h_slots + b, h_positions + b, 1, L, h_out_tokens + off);
+            off += L;
+        }
+    }
+
+    virtual int draft_tokens_adaptive(int32_t anchor_tok, int anchor_pos, int max_draft, int32_t* h_out_drafts, int slot_id = 0) {
+        draft_tokens(anchor_tok, anchor_pos, max_draft, h_out_drafts, slot_id);
+        return max_draft;
+    }
+    virtual int select_draft_k_from_probs(const float* probs, int B, int slot_id = 0) {
+        (void)probs; (void)slot_id;
+        return B;
+    }
+    virtual bool forward_verify_commit_draft(const int32_t* h_verify_in, int T, int start_pos, int next_B,
+                                             int32_t* h_verify_out, int32_t* h_next_drafts,
+                                             float* h_next_probs, int slot_id = 0) {
+        (void)h_verify_in; (void)T; (void)start_pos; (void)next_B;
+        (void)h_verify_out; (void)h_next_drafts; (void)h_next_probs; (void)slot_id;
+        return false;
+    }
+    struct DraftTreePlan {
+        int k_main = 0;
+        int len_sib[2] = {0, 0};
+        int total_rows = 1;
+        int32_t tokens[8] = {};
+        int32_t pos[8] = {};
+        uint8_t mask[8] = {};
+        int32_t parent_row[8] = {};
+        int sib_off[2] = {0, 0};
+        int sib_depth[2] = {0, 0};
+    };
+    virtual bool supports_dspark_tree() const { return false; }
+    virtual void draft_tokens_tree_candidates(int32_t anchor_tok, int anchor_pos, int B,
+                                              int32_t* h_main_drafts, float* h_main_probs,
+                                              int32_t h_sib_drafts[3][3], float h_sib_probs[5],
+                                              int slot_id = 0) {
+        draft_tokens(anchor_tok, anchor_pos, B, h_main_drafts, slot_id);
+        for (int j = 0; j < B; ++j) h_main_probs[j] = 0.5f;
+        for (int s = 0; s < 3; ++s) for (int j = 0; j < 3; ++j) h_sib_drafts[s][j] = 0;
+        h_sib_probs[0] = 1.0f; h_sib_probs[1] = 0.0f; h_sib_probs[2] = 0.0f;
+        h_sib_probs[3] = 1.0f; h_sib_probs[4] = 0.0f;
+    }
+    virtual DraftTreePlan select_draft_tree(int32_t anchor_tok, int anchor_pos,
+                                            const int32_t* main_drafts, const float* main_probs, int B,
+                                            const int32_t sib_drafts[3][3], const float sib_probs[5],
+                                            int max_emit, int slot_id = 0) {
+        (void)sib_drafts; (void)sib_probs;
+        DraftTreePlan plan{};
+        int k = std::min(select_draft_k_from_probs(main_probs, B, slot_id), std::max(0, max_emit - 1));
+        plan.k_main = k;
+        plan.total_rows = 1 + k;
+        plan.tokens[0] = anchor_tok; plan.pos[0] = anchor_pos; plan.mask[0] = 1u; plan.parent_row[0] = -1;
+        for (int j = 0; j < k; ++j) {
+            plan.tokens[j + 1] = main_drafts[j];
+            plan.pos[j + 1] = anchor_pos + j + 1;
+            plan.mask[j + 1] = (uint8_t)((1u << (j + 2)) - 1u);
+            plan.parent_row[j + 1] = j;
+        }
+        return plan;
+    }
+    virtual bool forward_verify_tree_commit_draft(const DraftTreePlan& tree, int start_pos, int next_B,
+                                                  int32_t* h_verify_out, int32_t* h_next_drafts,
+                                                  float* h_next_probs, int32_t h_next_sib_drafts[3][3],
+                                                  float h_next_sib_probs[5], int slot_id = 0) {
+        (void)tree; (void)start_pos; (void)next_B; (void)h_verify_out;
+        (void)h_next_drafts; (void)h_next_probs; (void)h_next_sib_drafts; (void)h_next_sib_probs; (void)slot_id;
+        return false;
+    }
+    virtual void compact_tree_kv_and_commit_dspark(int slot_id, int anchor_pos, int src_off, int acc_len, int dst_off = 1) {
+        (void)slot_id; (void)anchor_pos; (void)src_off; (void)acc_len; (void)dst_off;
+    }
+    virtual float calibrate_dspark_prob(int pos_idx, float raw_p) const {
+        (void)pos_idx;
+        return raw_p;
+    }
+    virtual void record_dspark_feedback(const float* probs, int drafted, int accepted, int slot_id = 0, double round_ms = 0.0) {
+        (void)probs; (void)drafted; (void)accepted; (void)slot_id; (void)round_ms;
+    }
+
+    virtual void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) = 0;
+
+    virtual void reset_profile() {}
+    virtual void print_profile() const {}
+    virtual void enable_imatrix_capture(bool enable) { (void)enable; }
+    virtual void save_imatrix(const std::string& path) const { (void)path; }
+};
+
+}

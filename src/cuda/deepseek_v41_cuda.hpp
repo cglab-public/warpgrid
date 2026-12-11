@@ -1,0 +1,97 @@
+#pragma once
+#include "../deepseek_config.hpp"
+#include "../engram.hpp"
+#include "../gguf.hpp"
+#include "../model_backend.hpp"
+#include "../tokenizer.hpp"
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace ink {
+
+struct DeepSeekV41Model : public ModelBackend {
+    DeepSeekConfig cfg;
+    GgufFile gguf;
+    EngramTable engram;
+    int tp_size = 1;
+    int tp_rank = 0;
+    std::string tp_master = "127.0.0.1:29500";
+    float router_top_p = 1.0f;
+    int router_min_k = 0;
+
+    DeepSeekV41Model();
+    ~DeepSeekV41Model() override;
+    DeepSeekV41Model(const DeepSeekV41Model&) = delete;
+    DeepSeekV41Model& operator=(const DeepSeekV41Model&) = delete;
+
+    std::string arch_name() const override { return cfg.arch; }
+
+    void load(const std::string& model_path, int max_seq = 32768, int max_chunk = 512, int n_slots = 1) override;
+    void run_tp_worker();
+    void load_tokenizer(Tokenizer& tok) const;
+    void reset_cache(int slot_id = 0) override;
+    void reset_dspark_cache(int slot_id = 0) override;
+    SlotPrefixCacheInfo slot_prefix_cache_info() const override;
+    void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) override;
+    int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) override;
+    void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) override;
+    void forward_batch_verify_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int L, int32_t* h_out_tokens) override;
+    void forward_batch_decode_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int32_t* h_out_tokens) override;
+    bool forward_batch_prefill_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int n_reqs, int32_t* h_out_tokens) override;
+    void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0) override;
+    void commit_dspark_context_batch(const int32_t* h_counts, const int32_t* h_start_pos,
+                                     const int32_t* h_slots, const int32_t* h_aux_offsets, int B) override;
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0) override;
+    void draft_tokens_with_conf(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, float* h_out_probs, int slot_id = 0);
+    int draft_tokens_adaptive(int32_t anchor_tok, int anchor_pos, int max_draft, int32_t* h_out_drafts, int slot_id = 0) override;
+    int select_draft_k_from_probs(const float* probs, int B, int slot_id = 0) override;
+    bool forward_verify_commit_draft(const int32_t* h_verify_in, int T, int start_pos, int next_B,
+                                     int32_t* h_verify_out, int32_t* h_next_drafts,
+                                     float* h_next_probs, int slot_id = 0) override;
+    bool supports_dspark_tree() const override;
+    void draft_tokens_tree_candidates(int32_t anchor_tok, int anchor_pos, int B,
+                                      int32_t* h_main_drafts, float* h_main_probs,
+                                      int32_t h_sib_drafts[3][3], float h_sib_probs[5],
+                                      int slot_id = 0) override;
+    DraftTreePlan select_draft_tree(int32_t anchor_tok, int anchor_pos,
+                                    const int32_t* main_drafts, const float* main_probs, int B,
+                                    const int32_t sib_drafts[3][3], const float sib_probs[5],
+                                    int max_emit, int slot_id = 0) override;
+    bool forward_verify_tree_commit_draft(const DraftTreePlan& tree, int start_pos, int next_B,
+                                          int32_t* h_verify_out, int32_t* h_next_drafts,
+                                          float* h_next_probs, int32_t h_next_sib_drafts[3][3],
+                                          float h_next_sib_probs[5], int slot_id = 0) override;
+    void compact_tree_kv_and_commit_dspark(int slot_id, int anchor_pos, int src_off, int acc_len, int dst_off = 1) override;
+    float calibrate_dspark_prob(int pos_idx, float raw_p) const override;
+    void record_dspark_feedback(const float* probs, int drafted, int accepted, int slot_id = 0, double round_ms = 0.0) override;
+    void draft_tokens_batch(const int32_t* anchor_toks, const int32_t* anchor_pos,
+                            const int32_t* slots, int S, int num_draft, int32_t* h_out_drafts) override;
+    void draft_tokens_batch_with_conf(const int32_t* anchor_toks, const int32_t* anchor_pos,
+                                      const int32_t* slots, int S, int num_draft,
+                                      int32_t* h_out_drafts, float* h_out_probs) override;
+    void forward_batch_verify_ragged_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int B, int32_t* h_out_tokens) override;
+    int max_dspark_slots() const override;
+    int max_batch_verify_tokens() const override { return 32; }
+    bool has_dspark_confidence() const override;
+    bool is_router_pruned() const override { return router_top_p < 1.0f; }
+    void reset_profile() override;
+    void print_profile() const override;
+    void enable_imatrix_capture(bool enable) override;
+    void save_imatrix(const std::string& path) const override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}

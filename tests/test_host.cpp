@@ -11730,6 +11730,171 @@ int main() {
         EXPECT_EQ((int)st.p3, 1);
         EXPECT_TRUE(std::fabs(st.t_bar() - 1.75) < 1e-9);
     });
+    run_test("test_tokenizer_gguf_vectors_and_deepseek_chat_template", []() {
+        std::vector<std::string> tokens = {
+            "<｜begin▁of▁sentence｜>",
+            "<｜end▁of▁sentence｜>",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<think>",
+            "</think>",
+            "h", "i", "hi", "!"
+        };
+        std::vector<int32_t> token_types = {3, 3, 3, 3, 3, 3, 1, 1, 1, 1};
+        std::vector<std::string> merges = {"h i"};
+
+        ink::Tokenizer tok;
+        tok.load_from_vectors(tokens, merges, token_types, 0, 1, ink::ChatFormat::DeepSeek);
+
+        EXPECT_EQ(tok.bos_id, 0);
+        EXPECT_EQ(tok.eos_id, 1);
+        EXPECT_EQ(tok.think_start_id, 4);
+        EXPECT_EQ(tok.think_end_id, 5);
+        EXPECT_EQ((int)tok.chat_format, (int)ink::ChatFormat::DeepSeek);
+
+        auto ids = tok.encode("<｜begin▁of▁sentence｜><｜User｜>hi!<｜Assistant｜><think>");
+        EXPECT_EQ(ids.size(), (size_t)6);
+        EXPECT_EQ(ids[0], 0);
+        EXPECT_EQ(ids[1], 2);
+        EXPECT_EQ(ids[2], 8);
+        EXPECT_EQ(ids[3], 9);
+        EXPECT_EQ(ids[4], 3);
+        EXPECT_EQ(ids[5], 4);
+        EXPECT_EQ(tok.decode(ids, true), std::string("hi!"));
+
+        auto req = json::parse(R"({
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": "Hello"}
+            ]
+        })");
+        std::string rendered = tok.render_chat_for_format(req);
+        EXPECT_TRUE(rendered.find("<｜begin▁of▁sentence｜>") != std::string::npos);
+        EXPECT_TRUE(rendered.find("Be concise.") != std::string::npos);
+        EXPECT_TRUE(rendered.find("<｜User｜>Hello<｜Assistant｜>") != std::string::npos);
+    });
+    run_test("test_deepseek_dsml_tool_calling", []() {
+        ink::Tokenizer tok;
+        tok.chat_format = ink::ChatFormat::DeepSeek;
+
+        auto req = json::parse(R"({
+            "tools": [
+                {"type": "function", "function": {"name": "bash", "description": "Run shell", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}
+            ],
+            "messages": [
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Inspect repo"},
+                {"role": "assistant", "content": "Checking.", "tool_calls": [
+                    {"id": "call_0", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"ls -la\",\"timeout\":30}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_0", "content": "README.md"},
+                {"role": "tool", "tool_call_id": "call_1", "content": "package.json"}
+            ]
+        })");
+        std::string prompt = tok.render_deepseek_chat(req);
+        EXPECT_TRUE(prompt.find("### Available Tool Schemas") != std::string::npos);
+        EXPECT_TRUE(prompt.find("<｜DSML｜ calls>") != std::string::npos);
+        EXPECT_TRUE(prompt.find("<｜DSML｜ invoke name=\"bash\">") != std::string::npos);
+        EXPECT_TRUE(prompt.find("name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>") != std::string::npos);
+        EXPECT_TRUE(prompt.find("name=\"timeout\" string=\"false\">30</｜DSML｜ parameter>") != std::string::npos);
+        EXPECT_TRUE(prompt.find("<｜User｜><tool_result>README.md</tool_result>\n\n<tool_result>package.json</tool_result>") != std::string::npos);
+
+        std::string dsml =
+            "\n <｜DSML｜ invoke name=\"bash\">\n"
+            " <｜DSML｜ parameter name=\"command\" string=\"true\">ls -la && git status --short</｜DSML｜ parameter>\n"
+            " <｜DSML｜ parameter name=\"i\" string=\"true\">Listing repo root</｜DSML｜ parameter>\n"
+            " </｜DSML｜ invoke>\n"
+            " <｜DSML｜ invoke name=\"read\">\n"
+            " <｜DSML｜ parameter name=\"path\" string=\"true\">README.md</｜DSML｜ parameter>\n"
+            " <｜DSML｜ parameter name=\"limit\" string=\"false\">80</｜DSML｜ parameter>\n"
+            " <｜DSML｜ parameter name=\"raw\" string=\"false\">true</｜DSML｜ parameter>\n"
+            " </｜DSML｜ invoke>\n";
+        auto calls = ink::Tokenizer::parse_deepseek_dsml_calls(dsml);
+        EXPECT_EQ((int)calls.size(), 2);
+        EXPECT_EQ(calls[0].first, std::string("bash"));
+        auto a0 = json::parse(calls[0].second);
+        EXPECT_EQ(a0["command"].as_str(), std::string("ls -la && git status --short"));
+        EXPECT_EQ(a0["i"].as_str(), std::string("Listing repo root"));
+        EXPECT_EQ(calls[1].first, std::string("read"));
+        auto a1 = json::parse(calls[1].second);
+        EXPECT_EQ(a1["path"].as_str(), std::string("README.md"));
+        EXPECT_EQ(a1["limit"].as_int(), 80);
+        EXPECT_TRUE(a1["raw"].as_bool());
+
+        std::string trunc =
+            "<｜DSML｜ invoke name=\"bash\">\n"
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">rm -rf /tmp/partial";
+        auto trunc_calls = ink::Tokenizer::parse_deepseek_dsml_calls(trunc);
+        EXPECT_EQ((int)trunc_calls.size(), 0);
+    });
+    run_test("test_slot_prefix_cache_routing_and_invariants", []() {
+        ink::SlotPrefixCache pc;
+        pc.init(4, 8192, 128, 2, 128);
+        std::vector<bool> used(4, false);
+
+        std::vector<int32_t> main_t1(25000);
+        for (size_t i = 0; i < main_t1.size(); ++i) main_t1[i] = (int32_t)(1000 + i);
+        auto s0 = pc.select_slot(main_t1, used, 4, true);
+        EXPECT_EQ(s0.slot_id, 0);
+        EXPECT_EQ(s0.hit_tokens, 0);
+        pc.on_admit(0, 0);
+        pc.record_tokens(0, 0, main_t1.data(), (int)main_t1.size());
+        pc.touch_slot(0);
+
+        for (int bg = 0; bg < 5; ++bg) {
+            std::vector<int32_t> bg_prompt(500);
+            for (size_t i = 0; i < bg_prompt.size(); ++i) bg_prompt[i] = (int32_t)(900000 + bg * 1000 + i);
+            auto sel = pc.select_slot(bg_prompt, used, 4, true);
+            EXPECT_TRUE(sel.slot_id != 0);
+            EXPECT_EQ(sel.hit_tokens, 0);
+            if (bg < 3) EXPECT_EQ(sel.slot_id, bg + 1);
+            else if (bg == 3) EXPECT_EQ(sel.slot_id, 1);
+            pc.on_admit(sel.slot_id, 0);
+            pc.record_tokens(sel.slot_id, 0, bg_prompt.data(), (int)bg_prompt.size());
+            pc.touch_slot(sel.slot_id);
+        }
+        EXPECT_EQ((int)pc.slot_len(0), 25000);
+
+        std::vector<int32_t> main_t2_short = main_t1;
+        for (int i = 0; i < 20; ++i) main_t2_short.push_back(700000 + i);
+        auto s_short = pc.select_slot(main_t2_short, used, 4, true);
+        EXPECT_EQ(s_short.slot_id, 0);
+        EXPECT_EQ(s_short.hit_tokens, 24892);
+
+        std::vector<int32_t> main_t2_long = main_t1;
+        for (int i = 0; i < 300; ++i) main_t2_long.push_back(710000 + i);
+        auto s_long = pc.select_slot(main_t2_long, used, 4, true);
+        EXPECT_EQ(s_long.slot_id, 0);
+        EXPECT_EQ(s_long.hit_tokens, 25000);
+
+        int32_t extra_tok = 888888;
+        pc.record_tokens(0, 25000, &extra_tok, 1, 25006);
+        EXPECT_EQ(pc.slot_max_written(0), 25006);
+        std::vector<int32_t> main_t2_odd = main_t1;
+        main_t2_odd.push_back(extra_tok);
+        for (int i = 0; i < 200; ++i) main_t2_odd.push_back(720000 + i);
+        auto s_odd = pc.select_slot(main_t2_odd, used, 4, true);
+        EXPECT_EQ(s_odd.slot_id, 0);
+        EXPECT_EQ(s_odd.hit_tokens, 25000);
+
+        auto s_exact_nods = pc.compute_hit(0, main_t1, false);
+        EXPECT_EQ(s_exact_nods, 24998);
+
+        std::vector<int32_t> p_ok(main_t1.begin(), main_t1.begin() + 16942);
+        for (int i = 0; i < 200; ++i) p_ok.push_back(600000 + i);
+        EXPECT_EQ(pc.compute_hit(0, p_ok, true), 16942);
+
+        std::vector<int32_t> p_stale(main_t1.begin(), main_t1.begin() + 16940);
+        for (int i = 0; i < 200; ++i) p_stale.push_back(610000 + i);
+        EXPECT_EQ(pc.compute_hit(0, p_stale, true), 0);
+
+        std::vector<int32_t> bg_follow(500);
+        for (size_t i = 0; i < 300; ++i) bg_follow[i] = (int32_t)(900000 + 2 * 1000 + i);
+        for (size_t i = 300; i < 500; ++i) bg_follow[i] = (int32_t)(550000 + i);
+        auto s_bg_hit = pc.select_slot(bg_follow, used, 4, true);
+        EXPECT_EQ(s_bg_hit.slot_id, 3);
+        EXPECT_EQ(s_bg_hit.hit_tokens, 300);
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

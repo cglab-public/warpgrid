@@ -862,4 +862,163 @@ inline int compute_common_prefix_pages(
     return (common >= 4) ? common : 0;
 }
 
+struct SlotPrefixSelection {
+    int slot_id = -1;
+    int hit_tokens = 0;
+};
+
+// Per-slot in-place prefix cache for models with fixed per-slot ring-buffered SWA KV + CSA2 caches
+// (e.g. DeepSeek-V4.1 CUDA). Tracks the exact token sequence residing in each slot's KV cache plus
+// the high-water mark of physically written positions so ring-buffer wraparound is strictly respected.
+class SlotPrefixCache {
+    int max_slots_ = 0;
+    int kv_ring_cap_ = 0;
+    int sliding_window_ = 0;
+    int comp_ratio_align_ = 1;
+    int dspark_swa_ = 0;
+    uint64_t clock_ = 0;
+    std::vector<std::vector<int32_t>> tokens_;
+    std::vector<int> max_written_;
+    std::vector<uint64_t> last_touch_;
+
+public:
+    void init(int max_slots, int kv_ring_cap, int sliding_window, int comp_ratio_align, int dspark_swa) {
+        max_slots_ = std::max(0, max_slots);
+        kv_ring_cap_ = std::max(0, kv_ring_cap);
+        sliding_window_ = std::max(0, sliding_window);
+        comp_ratio_align_ = std::max(1, comp_ratio_align);
+        dspark_swa_ = std::max(0, dspark_swa);
+        clock_ = 0;
+        tokens_.assign((size_t)max_slots_, {});
+        max_written_.assign((size_t)max_slots_, 0);
+        last_touch_.assign((size_t)max_slots_, 0);
+    }
+
+    int compute_hit(int slot_id, const std::vector<int32_t>& prompt, bool want_dspark) const {
+        if (slot_id < 0 || slot_id >= max_slots_) return 0;
+        if (prompt.size() < 2u) return 0;
+        const auto& cached = tokens_[(size_t)slot_id];
+        if (cached.empty()) return 0;
+
+        size_t lim = std::min(cached.size(), prompt.size());
+        size_t lcp = 0;
+        while (lcp < lim && cached[lcp] == prompt[lcp]) ++lcp;
+        if (lcp >= prompt.size()) lcp = prompt.size() - 1u;
+        if (lcp == 0u) return 0;
+
+        int hit = (int)lcp;
+        if (want_dspark && dspark_swa_ > 0) {
+            int max_hit_ds = std::max(0, (int)prompt.size() - dspark_swa_);
+            if (hit > max_hit_ds) hit = max_hit_ds;
+        }
+        hit = (hit / comp_ratio_align_) * comp_ratio_align_;
+        if (hit <= 0) return 0;
+
+        int mw = std::max(max_written_[(size_t)slot_id], (int)cached.size());
+        if (sliding_window_ > 0 && kv_ring_cap_ > 0 && mw > kv_ring_cap_) {
+            if (kv_ring_cap_ <= sliding_window_ || (mw - hit) > (kv_ring_cap_ - sliding_window_)) {
+                return 0;
+            }
+        }
+        return hit;
+    }
+
+    SlotPrefixSelection select_slot(const std::vector<int32_t>& prompt,
+                                    const std::vector<bool>& slot_used,
+                                    int max_dspark_slots,
+                                    bool can_dspark) const {
+        SlotPrefixSelection best{};
+        uint64_t best_touch = 0;
+        for (int s = 0; s < max_slots_ && s < (int)slot_used.size(); ++s) {
+            if (slot_used[(size_t)s]) continue;
+            bool want_ds = (can_dspark && s < max_dspark_slots);
+            int h = compute_hit(s, prompt, want_ds);
+            if (h > best.hit_tokens || (h > 0 && h == best.hit_tokens && last_touch_[(size_t)s] > best_touch)) {
+                best.slot_id = s;
+                best.hit_tokens = h;
+                best_touch = last_touch_[(size_t)s];
+            }
+        }
+        if (best.slot_id >= 0) return best;
+
+        // No prefix hit: prefer an empty free slot first so cached long conversations stay intact.
+        for (int s = 0; s < max_slots_ && s < (int)slot_used.size(); ++s) {
+            if (!slot_used[(size_t)s] && tokens_[(size_t)s].empty()) {
+                return {s, 0};
+            }
+        }
+
+        // All free slots have cached tokens: evict the shortest-cached (tie-break by LRU).
+        int victim = -1;
+        size_t victim_len = std::numeric_limits<size_t>::max();
+        uint64_t victim_touch = std::numeric_limits<uint64_t>::max();
+        for (int s = 0; s < max_slots_ && s < (int)slot_used.size(); ++s) {
+            if (slot_used[(size_t)s]) continue;
+            size_t len = tokens_[(size_t)s].size();
+            uint64_t ts = last_touch_[(size_t)s];
+            if (len < victim_len || (len == victim_len && ts < victim_touch)) {
+                victim = s;
+                victim_len = len;
+                victim_touch = ts;
+            }
+        }
+        return {victim, 0};
+    }
+
+    int peek_best_hit(const std::vector<int32_t>& prompt,
+                      const std::vector<bool>& slot_used,
+                      int max_dspark_slots,
+                      bool can_dspark) const {
+        return select_slot(prompt, slot_used, max_dspark_slots, can_dspark).hit_tokens;
+    }
+
+    void on_admit(int slot_id, int hit_tokens) {
+        if (slot_id < 0 || slot_id >= max_slots_) return;
+        last_touch_[(size_t)slot_id] = ++clock_;
+        if (hit_tokens <= 0) {
+            tokens_[(size_t)slot_id].clear();
+            max_written_[(size_t)slot_id] = 0;
+        } else {
+            if ((int)tokens_[(size_t)slot_id].size() > hit_tokens) {
+                tokens_[(size_t)slot_id].resize((size_t)hit_tokens);
+            }
+        }
+    }
+
+    void record_tokens(int slot_id, int start_pos, const int32_t* toks, int count, int written_end = -1) {
+        if (slot_id < 0 || slot_id >= max_slots_ || start_pos < 0 || count < 0) return;
+        auto& dst = tokens_[(size_t)slot_id];
+        if (count > 0 && toks != nullptr) {
+            size_t end_pos = (size_t)start_pos + (size_t)count;
+            if (dst.size() < end_pos) dst.resize(end_pos, 0);
+            for (int i = 0; i < count; ++i) dst[(size_t)start_pos + (size_t)i] = toks[i];
+        }
+        int w_end = (written_end >= 0) ? written_end : (start_pos + count);
+        if (w_end > max_written_[(size_t)slot_id]) max_written_[(size_t)slot_id] = w_end;
+        last_touch_[(size_t)slot_id] = ++clock_;
+    }
+
+    void touch_slot(int slot_id) {
+        if (slot_id < 0 || slot_id >= max_slots_) return;
+        last_touch_[(size_t)slot_id] = ++clock_;
+    }
+
+    void clear_slot(int slot_id) {
+        if (slot_id < 0 || slot_id >= max_slots_) return;
+        tokens_[(size_t)slot_id].clear();
+        max_written_[(size_t)slot_id] = 0;
+        last_touch_[(size_t)slot_id] = 0;
+    }
+
+    size_t slot_len(int slot_id) const {
+        if (slot_id < 0 || slot_id >= max_slots_) return 0;
+        return tokens_[(size_t)slot_id].size();
+    }
+
+    int slot_max_written(int slot_id) const {
+        if (slot_id < 0 || slot_id >= max_slots_) return 0;
+        return max_written_[(size_t)slot_id];
+    }
+};
+
 } // namespace ink
