@@ -1497,12 +1497,23 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         bool got_first = false;
         while (client_ok) {
             int32_t tid = -1;
+            bool woke = false;
             {
                 std::unique_lock<std::mutex> lk(st->mu);
-                st->cv.wait(lk, [&]() { return !st->tokens.empty() || st->finished; });
-                if (st->tokens.empty()) break;
-                tid = st->tokens.front();
-                st->tokens.pop_front();
+                woke = st->cv.wait_for(lk, std::chrono::milliseconds(1000),
+                                       [&]() { return !st->tokens.empty() || st->finished; });
+                if (woke) {
+                    if (st->tokens.empty()) break;
+                    tid = st->tokens.front();
+                    st->tokens.pop_front();
+                }
+            }
+            if (!woke) {
+                if (stream) {
+                    // Write-side keepalive detects closed sockets without rejecting shutdown(SHUT_WR) half-closes.
+                    client_ok = send_all(fd, ": keepalive\n\n");
+                }
+                continue;
             }
             if (!got_first) {
                 got_first = true;
@@ -1636,6 +1647,10 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         if (!client_ok) {
             st->cancelled.store(true, std::memory_order_relaxed);
             sched_cv_.notify_one();
+            {
+                std::unique_lock<std::mutex> lk(st->mu);
+                st->cv.wait(lk, [&]() { return st->finished || stop_worker_.load(std::memory_order_relaxed); });
+            }
             record_telemetry(true, "cancelled");
             return;
         }
