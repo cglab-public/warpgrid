@@ -40,6 +40,7 @@ class DeepSeekOpenAIServer {
         float temperature = 0.0f;
         float top_p = 1.0f;
         uint32_t seed = 42;
+        std::mt19937 rng{42};
         std::chrono::steady_clock::time_point t_start{};
         uint64_t start_unix_ns = 0;
 
@@ -574,9 +575,8 @@ class DeepSeekOpenAIServer {
                 bool last = (p + n == plen);
                 int32_t first_tok = 0;
                 if (last && r->temperature > 0.0f) {
-                    std::mt19937 rng(r->seed);
                     model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
-                    first_tok = sample_token(logits, r->temperature, r->top_p, rng);
+                    first_tok = sample_token(logits, r->temperature, r->top_p, r->rng);
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
@@ -1130,44 +1130,68 @@ class DeepSeekOpenAIServer {
                     }
                 }
                 if (batch_idx.empty()) break;
-                int B = (int)batch_idx.size();
-                int32_t h_toks[8], h_slots[8], h_pos[8], h_out[8];
-                bool keep_ds_all = (B >= 1 && B <= 8 && model_.draft_k > 0);
-                for (int b = 0; b < B && keep_ds_all; ++b) {
+                const int total_B = (int)batch_idx.size();
+                std::vector<int32_t> all_toks(total_B), all_pos(total_B), all_out(total_B);
+                std::vector<int> greedy_pos_in_batch;
+                greedy_pos_in_batch.reserve(total_B);
+                for (int b = 0; b < total_B; ++b) {
                     auto& r = active[batch_idx[b]];
-                    if (!r->dspark_ready || r->slot_id >= model_.max_dspark_slots() || r->temperature > 0.0f) {
-                        keep_ds_all = false;
-                    }
-                }
-                for (int b = 0; b < B; ++b) {
-                    auto& r = active[batch_idx[b]];
-                    if (!keep_ds_all) {
+                    all_toks[b] = r->last_tok;
+                    all_pos[b] = r->pos;
+                    if (r->temperature > 0.0f) {
                         r->dspark_ready = false;
                         slot_dspark_valid[r->slot_id] = false;
-                    }
-                    h_toks[b] = r->last_tok;
-                    h_slots[b] = r->slot_id;
-                    h_pos[b] = r->pos;
-                }
-                if (keep_ds_all) {
-                    if (B == 1) {
-                        h_out[0] = model_.forward_and_greedy(&h_toks[0], 1, h_pos[0], h_slots[0]);
+                        model_.forward_logits(&all_toks[b], 1, r->pos, logits, r->slot_id);
+                        all_out[b] = sample_token(logits, r->temperature, r->top_p, r->rng);
                     } else {
-                        model_.forward_batch_verify_greedy(h_toks, h_slots, h_pos, B, 1, h_out);
+                        greedy_pos_in_batch.push_back(b);
                     }
-                    for (int b = 0; b < B; ++b) {
-                        model_.commit_dspark_context(1, h_pos[b], h_slots[b], b);
-                        slot_dspark_written[h_slots[b]] = h_pos[b] + 1;
+                }
+                const int greedy_B = (int)greedy_pos_in_batch.size();
+                for (int off = 0; off < greedy_B; off += 8) {
+                    int B = std::min(8, greedy_B - off);
+                    int32_t h_toks[8], h_slots[8], h_pos[8], h_out[8];
+                    bool keep_ds_all = (greedy_B <= 8 && B >= 1 && model_.draft_k > 0);
+                    for (int i = 0; i < B && keep_ds_all; ++i) {
+                        auto& r = active[batch_idx[greedy_pos_in_batch[off + i]]];
+                        if (!r->dspark_ready || r->slot_id >= model_.max_dspark_slots()) {
+                            keep_ds_all = false;
+                        }
                     }
-                } else {
-                    model_.forward_batch_decode_greedy(h_toks, h_slots, h_pos, B, h_out);
+                    for (int i = 0; i < B; ++i) {
+                        int b = greedy_pos_in_batch[off + i];
+                        auto& r = active[batch_idx[b]];
+                        if (!keep_ds_all) {
+                            r->dspark_ready = false;
+                            slot_dspark_valid[r->slot_id] = false;
+                        }
+                        h_toks[i] = all_toks[b];
+                        h_slots[i] = r->slot_id;
+                        h_pos[i] = all_pos[b];
+                    }
+                    if (keep_ds_all) {
+                        if (B == 1) {
+                            h_out[0] = model_.forward_and_greedy(&h_toks[0], 1, h_pos[0], h_slots[0]);
+                        } else {
+                            model_.forward_batch_verify_greedy(h_toks, h_slots, h_pos, B, 1, h_out);
+                        }
+                        for (int i = 0; i < B; ++i) {
+                            model_.commit_dspark_context(1, h_pos[i], h_slots[i], i);
+                            slot_dspark_written[h_slots[i]] = h_pos[i] + 1;
+                        }
+                    } else {
+                        model_.forward_batch_decode_greedy(h_toks, h_slots, h_pos, B, h_out);
+                    }
+                    for (int i = 0; i < B; ++i) {
+                        all_out[greedy_pos_in_batch[off + i]] = h_out[i];
+                    }
                 }
 
-                for (int b = B - 1; b >= 0; --b) {
+                for (int b = total_B - 1; b >= 0; --b) {
                     size_t ai = batch_idx[b];
                     auto& r = active[ai];
                     if (slot_pc_info.enabled) {
-                        slot_pc.record_tokens(r->slot_id, h_pos[b], &h_toks[b], 1, h_pos[b] + 1);
+                        slot_pc.record_tokens(r->slot_id, all_pos[b], &all_toks[b], 1, all_pos[b] + 1);
                     }
                     if (r->cancelled) {
                         r->mark_done();
@@ -1175,7 +1199,7 @@ class DeepSeekOpenAIServer {
                         active.erase(active.begin() + (ptrdiff_t)ai);
                         continue;
                     }
-                    r->last_tok = h_out[b];
+                    r->last_tok = all_out[b];
                     r->pos += 1;
                     r->generated += 1;
                     r->push_token(r->last_tok);
@@ -1200,6 +1224,7 @@ class DeepSeekOpenAIServer {
         st->temperature = req.contains("temperature") ? (float)req["temperature"].as_double(0.0) : 0.0f;
         st->top_p = req.contains("top_p") ? (float)req["top_p"].as_double(1.0) : 1.0f;
         st->seed = req.contains("seed") ? (uint32_t)req["seed"].as_i64(42) : 42;
+        st->rng.seed(st->seed);
         st->t_start = std::chrono::steady_clock::now();
         st->start_unix_ns = now_unix_ns();
 
@@ -1246,12 +1271,32 @@ class DeepSeekOpenAIServer {
         std::string finish_reason = "length";
         bool client_ok = true;
 
+        std::string utf8_reasoning_pending;
+        std::string utf8_content_pending;
+
         auto emit_sse_delta = [&](const std::string& field, const std::string& text) -> bool {
             if (!stream || text.empty()) return true;
             std::string chunk_json = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
                 + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{"
                 + json::escape_str(field) + ":" + json::escape_str(text) + "},\"finish_reason\":null}]}";
             return send_all(fd, "data: " + chunk_json + "\n\n");
+        };
+
+        auto emit_utf8_delta = [&](const std::string& field, std::string& pending,
+                                   const std::string& text, std::string& full_buf) -> bool {
+            if (text.empty()) return true;
+            pending += text;
+            std::string ready = ink::extract_complete_utf8_prefix(pending);
+            if (ready.empty()) return true;
+            full_buf += ready;
+            return emit_sse_delta(field, ready);
+        };
+
+        auto flush_utf8_buf = [&](const std::string& field, std::string& pending, std::string& full_buf) {
+            if (pending.empty()) return;
+            full_buf += pending;
+            if (client_ok) client_ok = emit_sse_delta(field, pending);
+            pending.clear();
         };
 
         auto emit_tool_call = [&](const std::string& fname, const std::string& fargs) {
@@ -1281,10 +1326,12 @@ class DeepSeekOpenAIServer {
         };
 
         auto flush_dsml_pending = [&]() {
-            if (dsml_pending.empty()) return;
-            full_content += dsml_pending;
-            client_ok = emit_sse_delta("content", dsml_pending);
-            dsml_pending.clear();
+            if (!dsml_pending.empty()) {
+                client_ok = emit_utf8_delta("content", utf8_content_pending, dsml_pending, full_content);
+                dsml_pending.clear();
+            }
+            flush_utf8_buf("reasoning", utf8_reasoning_pending, full_reasoning);
+            flush_utf8_buf("content", utf8_content_pending, full_content);
         };
 
         auto finish_tool_buf = [&]() {
@@ -1328,12 +1375,12 @@ class DeepSeekOpenAIServer {
                 if (tok_.think_start_id >= 0 && tid == tok_.think_start_id) {
                     mode = ParseMode::Thinking;
                 } else if (tok_.think_end_id >= 0 && tid == tok_.think_end_id) {
+                    flush_utf8_buf("reasoning", utf8_reasoning_pending, full_reasoning);
                     mode = ParseMode::Content;
                 } else {
                     std::string piece = tok_.decode_token(tid, true);
                     if (mode == ParseMode::Thinking) {
-                        full_reasoning += piece;
-                        client_ok = emit_sse_delta("reasoning", piece);
+                        client_ok = emit_utf8_delta("reasoning", utf8_reasoning_pending, piece, full_reasoning);
                     } else if (mode == ParseMode::DsmlTool) {
                         tool_buf += piece;
                         static const char* kCloseTags[] = {
@@ -1363,8 +1410,8 @@ class DeepSeekOpenAIServer {
                             if (op != std::string::npos) {
                                 if (op > 0) {
                                     std::string pre = dsml_pending.substr(0, op);
-                                    full_content += pre;
-                                    client_ok = emit_sse_delta("content", pre);
+                                    client_ok = emit_utf8_delta("content", utf8_content_pending, pre, full_content);
+                                    flush_utf8_buf("content", utf8_content_pending, full_content);
                                 }
                                 tool_buf = dsml_pending.substr(op + std::strlen(ot));
                                 dsml_pending.clear();
@@ -1391,8 +1438,7 @@ class DeepSeekOpenAIServer {
                             if (emit_len > 0) {
                                 std::string chunk = dsml_pending.substr(0, emit_len);
                                 dsml_pending.erase(0, emit_len);
-                                full_content += chunk;
-                                client_ok = emit_sse_delta("content", chunk);
+                                client_ok = emit_utf8_delta("content", utf8_content_pending, chunk, full_content);
                             }
                         }
                     }
@@ -1413,16 +1459,15 @@ class DeepSeekOpenAIServer {
             } else {
                 std::string piece = tok_.decode_token(tid, true);
                 if (mode == ParseMode::Thinking) {
-                    full_reasoning += piece;
-                    client_ok = emit_sse_delta("reasoning", piece);
+                    client_ok = emit_utf8_delta("reasoning", utf8_reasoning_pending, piece, full_reasoning);
                 } else if (mode == ParseMode::Content || mode == ParseMode::None) {
-                    full_content += piece;
-                    client_ok = emit_sse_delta("content", piece);
+                    client_ok = emit_utf8_delta("content", utf8_content_pending, piece, full_content);
                 } else if (mode == ParseMode::ToolJson) {
                     tool_buf += piece;
                 }
             }
         }
+        flush_dsml_pending();
         auto record_telemetry = [&](bool cancelled, const std::string& fin_reason) {
             double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st->t_start).count();
             double gen_ms = std::max(0.0, total_ms - ttft_ms);
