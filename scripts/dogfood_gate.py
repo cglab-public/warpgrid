@@ -273,7 +273,7 @@ def main() -> int:
             out: list[tuple[str, int, dict]] = []
             d1 = stream_chat(
                 base_url,
-                {"model": model, "temperature": max(args.temperature, 0.2), "max_tokens": 160, "tools": tools, "messages": dmsgs},
+                {"model": model, "temperature": args.temperature, "max_tokens": 160, "tools": tools, "messages": dmsgs},
             )
             out.append(("T1_tool", dev_id, d1))
             tc = d1["tool_calls"] if d1["tool_calls"] else [
@@ -289,7 +289,7 @@ def main() -> int:
                     dmsgs.append({"role": "user", "content": f"Turn {turn_i}: Give 2 short bullets on compute_block_offset for dev #{dev_id}."})
                 dt = stream_chat(
                     base_url,
-                    {"model": model, "temperature": max(args.temperature, 0.2), "max_tokens": 160, "tools": tools, "messages": dmsgs},
+                    {"model": model, "temperature": args.temperature, "max_tokens": 160, "tools": tools, "messages": dmsgs},
                 )
                 out.append((f"T{turn_i}", dev_id, dt))
                 dmsgs.append({"role": "assistant", "content": dt["content"] or "Done."})

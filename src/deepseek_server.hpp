@@ -919,8 +919,9 @@ class DeepSeekOpenAIServer {
                 continue;
             }
 
-            // 3b. Batched DSpark speculative decode for B = 1..2 active sequences on DSpark slots (0..1)!
-            if (!any_prefilling && active.size() >= 1 && active.size() <= 8 && !has_pending && model_.draft_k > 0) {
+            // 3b. Batched DSpark speculative decode for B = 1..8 active sequences on DSpark slots!
+            if (!any_prefilling && active.size() >= 1 && active.size() <= 8 &&
+                (!has_pending || (int)active.size() >= max_slots) && model_.draft_k > 0) {
                 int B = (int)active.size();
                 bool all_ds = true;
                 int min_rem = 1000000;
