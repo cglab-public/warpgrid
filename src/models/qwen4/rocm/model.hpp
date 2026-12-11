@@ -334,6 +334,8 @@ public:
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
     std::string dflash2_dir;
+    std::string loop_sidecar_path;
+    std::string loop_mode = "auto";
     bool use_cuda_graph = true;
     bool profile_stages = false;
     bool fast_fp8 = false;
@@ -582,6 +584,7 @@ public:
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
     void reset_profile();
     void print_profile();
+    void print_loop_stats() const {}
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
 

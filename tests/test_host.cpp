@@ -110,6 +110,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/bf16x.hpp"
 #include "models/inkling/config.hpp"
 #include "models/qwen4/config.hpp"
+#include "models/qwen4/loop_sidecar.hpp"
 #include "models/ergo/config.hpp"
 #include "../src/dashboard_html.hpp"
 #include "../src/cpu_moe.hpp"
@@ -11694,6 +11695,41 @@ int main() {
     run_test("test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin", test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin);
     run_test("test_rocm_wave32_wave64_kv_sconv_prep_fused_parity", test_rocm_wave32_wave64_kv_sconv_prep_fused_parity);
     run_test("test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip", test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip);
+    run_test("test_qwen4_loop_sidecar_config_and_math", []() {
+        EXPECT_EQ((int)ink::parse_qwen4_loop_mode("auto"), (int)ink::Qwen4LoopMode::Auto);
+        EXPECT_EQ((int)ink::parse_qwen4_loop_mode("t1"), (int)ink::Qwen4LoopMode::T1);
+        EXPECT_EQ((int)ink::parse_qwen4_loop_mode("t2"), (int)ink::Qwen4LoopMode::T2);
+        EXPECT_EQ((int)ink::parse_qwen4_loop_mode("t3"), (int)ink::Qwen4LoopMode::T3);
+        bool threw = false;
+        try { (void)ink::parse_qwen4_loop_mode("bogus"); } catch (...) { threw = true; }
+        EXPECT_TRUE(threw);
+
+        // Syndrome invariants:
+        // 1. 4 identical unit streams -> s = 4 - ||4 u||^2 / 4 = 4 - 16/4 = 0
+        std::vector<float> h(4 * 16, 0.0f);
+        for (int c = 0; c < 4; ++c) h[c * 16 + 0] = 3.5f;
+        EXPECT_TRUE(std::fabs(ink::Qwen4LoopSidecarHost::hc_syndrome_l27_cpu(h.data(), 4, 16) - 0.0f) < 1e-4f);
+
+        // 2. 4 mutually orthogonal streams -> s = 4 - 4/4 = 3.0
+        std::fill(h.begin(), h.end(), 0.0f);
+        for (int c = 0; c < 4; ++c) h[c * 16 + c] = 2.0f;
+        EXPECT_TRUE(std::fabs(ink::Qwen4LoopSidecarHost::hc_syndrome_l27_cpu(h.data(), 4, 16) - 3.0f) < 1e-4f);
+
+        // 3. 2 opposite pairs -> s_vec = 0 -> s = 4.0
+        std::fill(h.begin(), h.end(), 0.0f);
+        h[0 * 16 + 0] = 1.0f; h[1 * 16 + 0] = -1.0f;
+        h[2 * 16 + 1] = 1.0f; h[3 * 16 + 1] = -1.0f;
+        EXPECT_TRUE(std::fabs(ink::Qwen4LoopSidecarHost::hc_syndrome_l27_cpu(h.data(), 4, 16) - 4.0f) < 1e-4f);
+
+        // 4. Stats tracking
+        ink::Qwen4LoopStats st;
+        st.record(1); st.record(1); st.record(2); st.record(3);
+        EXPECT_EQ((int)st.tokens, 4);
+        EXPECT_EQ((int)st.p1, 2);
+        EXPECT_EQ((int)st.p2, 1);
+        EXPECT_EQ((int)st.p3, 1);
+        EXPECT_TRUE(std::fabs(st.t_bar() - 1.75) < 1e-9);
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

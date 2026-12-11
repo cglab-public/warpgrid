@@ -603,4 +603,43 @@ void launch_qwen4_f32_add_inplace_ext(
 void launch_qwen4_f32_to_bf16_ext(
     const float* src, __nv_bfloat16* dst, int n, cudaStream_t stream);
 
+// Adaptive-Loop Sidecar kernels
+void launch_qwen4_loop_entry_prep(
+    const __nv_bfloat16* anchor, const __nv_bfloat16* s_prev,
+    const float* norm_s_w, const float* norm_a_w,
+    float* cat_out, float* s_hat_out, float* af_rms_out,
+    int T, int hc, int H, float eps, bool mul_ref_rms, cudaStream_t stream);
+
+void launch_qwen4_loop_bf16w_f32io_proj(
+    const float* X, const __nv_bfloat16* W, float* Y,
+    int T, int N, int K, cudaStream_t stream);
+
+void launch_qwen4_loop_entry_combine(
+    const __nv_bfloat16* anchor, const float* s_hat, const float* delta,
+    const float* af_rms, const float* gs_tanh, const float* gm_eff,
+    __nv_bfloat16* out, int T, int hc, int H, float eps, bool delta_rms_match,
+    cudaStream_t stream);
+
+void launch_qwen4_loop_mixer_norm(
+    const __nv_bfloat16* m_prev, const float* norm_w, float* u_out,
+    int T, int hc, int H, float eps, cudaStream_t stream);
+
+void launch_qwen4_loop_mixer_combine(
+    __nv_bfloat16* x, const float* delta, const float* g_eff, const float* dk_eff,
+    int T, int hc, int H, float eps, bool delta_rms_match, cudaStream_t stream);
+
+void launch_qwen4_loop_hc_syndrome(
+    const __nv_bfloat16* h, float* syndrome,
+    int T, int hc, int H, cudaStream_t stream);
+
+void launch_qwen4_loop_masked_copy(
+    const __nv_bfloat16* src, const uint8_t* mask, __nv_bfloat16* dst,
+    int T, int SD, cudaStream_t stream);
+
+void launch_qwen4_loop_kv_snap_dpos(
+    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, __nv_bfloat16* idx_comp_k,
+    __nv_bfloat16* snap_k,  __nv_bfloat16* snap_v,  __nv_bfloat16* snap_idx_comp_k,
+    const int32_t* d_pos, int kv_dim, int idx_dim, int compress_ratio,
+    bool is_restore, cudaStream_t stream);
+
 } // namespace ink

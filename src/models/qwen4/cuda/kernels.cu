@@ -10511,4 +10511,430 @@ void launch_qwen4_f32_to_bf16_ext(
     qwen4_f32_to_bf16_ext_kernel<<<(n + 255) / 256, 256, 0, stream>>>(src, dst, n);
 }
 
+// ============================================================================
+// Adaptive-Loop Sidecar CUDA Kernels
+// ============================================================================
+
+__device__ __forceinline__ float q4_loop_warp_sum(float v) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, offset);
+    }
+    return v;
+}
+
+__global__ void qwen4_loop_entry_prep_kernel(
+    const __nv_bfloat16* __restrict__ anchor,
+    const __nv_bfloat16* __restrict__ s_prev,
+    const float* __restrict__ norm_s_w,
+    const float* __restrict__ norm_a_w,
+    float* __restrict__ cat_out,
+    float* __restrict__ s_hat_out,
+    float* __restrict__ af_rms_out,
+    int T, int hc, int H, float eps, int mul_ref_rms)
+{
+    int tok = blockIdx.x;
+    int c = blockIdx.y;
+    if (tok >= T || c >= hc) return;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int SD = hc * H;
+    int64_t base = (int64_t)tok * SD + (int64_t)c * H;
+    int w_base = c * H;
+
+    float sq_s = 0.0f, sq_a = 0.0f;
+    for (int d = tid; d < H; d += 256) {
+        float sv = __bfloat162float(s_prev[base + d]);
+        float av = __bfloat162float(anchor[base + d]);
+        sq_s += sv * sv;
+        sq_a += av * av;
+    }
+    sq_s = q4_loop_warp_sum(sq_s);
+    sq_a = q4_loop_warp_sum(sq_a);
+    __shared__ float sm_s[8], sm_a[8];
+    if (lane == 0) { sm_s[wid] = sq_s; sm_a[wid] = sq_a; }
+    __syncthreads();
+    if (tid == 0) {
+        float ts = 0.0f, ta = 0.0f;
+        for (int i = 0; i < 8; ++i) { ts += sm_s[i]; ta += sm_a[i]; }
+        sm_s[0] = rsqrtf(ts / (float)H + eps);
+        float a_mean = ta / (float)H + eps;
+        sm_a[0] = rsqrtf(a_mean);
+        sm_a[1] = sqrtf(a_mean);
+        af_rms_out[(int64_t)tok * hc + c] = sm_a[1];
+    }
+    __syncthreads();
+    float inv_s = sm_s[0], inv_a = sm_a[0], af_rms = sm_a[1];
+
+    int64_t cat_ns_base = (int64_t)tok * (2 * SD) + (int64_t)c * H;
+    int64_t cat_na_base = cat_ns_base + SD;
+    float sq_ns = 0.0f;
+    for (int d = tid; d < H; d += 256) {
+        float sv = __bfloat162float(s_prev[base + d]);
+        float av = __bfloat162float(anchor[base + d]);
+        float ns_v = sv * inv_s * norm_s_w[w_base + d];
+        float na_v = av * inv_a * norm_a_w[w_base + d];
+        cat_out[cat_ns_base + d] = ns_v;
+        cat_out[cat_na_base + d] = na_v;
+        sq_ns += ns_v * ns_v;
+    }
+    sq_ns = q4_loop_warp_sum(sq_ns);
+    __shared__ float sm_ns[8];
+    if (lane == 0) sm_ns[wid] = sq_ns;
+    __syncthreads();
+    if (tid == 0) {
+        float tns = 0.0f;
+        for (int i = 0; i < 8; ++i) tns += sm_ns[i];
+        float ns_rms = sqrtf(tns / (float)H + eps);
+        sm_ns[0] = mul_ref_rms ? af_rms : (af_rms / ns_rms);
+    }
+    __syncthreads();
+    float s_scale = sm_ns[0];
+    for (int d = tid; d < H; d += 256) {
+        s_hat_out[base + d] = cat_out[cat_ns_base + d] * s_scale;
+    }
+}
+
+__global__ void qwen4_loop_bf16w_f32io_proj_kernel(
+    const float* __restrict__ X,
+    const __nv_bfloat16* __restrict__ W,
+    float* __restrict__ Y,
+    int T, int N, int K)
+{
+    int n = blockIdx.x;
+    int t0 = blockIdx.y * 8;
+    if (n >= N || t0 >= T) return;
+    int nt = (T - t0) < 8 ? (T - t0) : 8;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    const __nv_bfloat16* w_row = W + (int64_t)n * K;
+    __shared__ float sm[8][4];
+
+    if (nt == 1) {
+        const float* x0 = X + (int64_t)t0 * K;
+        float a0 = 0.0f;
+        for (int k = tid * 4; k < K; k += 128 * 4) {
+            float4 xv = *reinterpret_cast<const float4*>(x0 + k);
+            uint2 wbits = *reinterpret_cast<const uint2*>(w_row + k);
+            const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&wbits);
+            a0 += xv.x * __bfloat162float(wb[0]) + xv.y * __bfloat162float(wb[1])
+                + xv.z * __bfloat162float(wb[2]) + xv.w * __bfloat162float(wb[3]);
+        }
+        a0 = q4_loop_warp_sum(a0);
+        if (lane == 0) sm[0][wid] = a0;
+        __syncthreads();
+        if (tid == 0) Y[(int64_t)t0 * N + n] = (sm[0][0] + sm[0][1]) + (sm[0][2] + sm[0][3]);
+        return;
+    }
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int k = tid * 4; k < K; k += 128 * 4) {
+        uint2 wbits = *reinterpret_cast<const uint2*>(w_row + k);
+        const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&wbits);
+        float w0 = __bfloat162float(wb[0]), w1 = __bfloat162float(wb[1]);
+        float w2 = __bfloat162float(wb[2]), w3 = __bfloat162float(wb[3]);
+        for (int b = 0; b < nt; ++b) {
+            float4 xv = *reinterpret_cast<const float4*>(X + (int64_t)(t0 + b) * K + k);
+            acc[b] += xv.x * w0 + xv.y * w1 + xv.z * w2 + xv.w * w3;
+        }
+    }
+    for (int b = 0; b < nt; ++b) {
+        float s = q4_loop_warp_sum(acc[b]);
+        if (lane == 0) sm[b][wid] = s;
+    }
+    __syncthreads();
+    if (tid < nt) {
+        Y[(int64_t)(t0 + tid) * N + n] = (sm[tid][0] + sm[tid][1]) + (sm[tid][2] + sm[tid][3]);
+    }
+}
+
+__global__ void qwen4_loop_entry_combine_kernel(
+    const __nv_bfloat16* __restrict__ anchor,
+    const float* __restrict__ s_hat,
+    const float* __restrict__ delta,
+    const float* __restrict__ af_rms,
+    const float* __restrict__ gs_tanh,
+    const float* __restrict__ gm_eff,
+    __nv_bfloat16* __restrict__ out,
+    int T, int hc, int H, float eps, int delta_rms_match)
+{
+    int tok = blockIdx.x;
+    int c = blockIdx.y;
+    if (tok >= T || c >= hc) return;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int SD = hc * H;
+    int64_t base = (int64_t)tok * SD + (int64_t)c * H;
+    int w_base = c * H;
+
+    float d_scale = 1.0f;
+    if (delta_rms_match) {
+        float sq_d = 0.0f;
+        for (int d = tid; d < H; d += 256) {
+            float dv = delta[base + d];
+            sq_d += dv * dv;
+        }
+        sq_d = q4_loop_warp_sum(sq_d);
+        __shared__ float sm[8];
+        if (lane == 0) sm[wid] = sq_d;
+        __syncthreads();
+        if (tid == 0) {
+            float td = 0.0f;
+            for (int i = 0; i < 8; ++i) td += sm[i];
+            sm[0] = af_rms[(int64_t)tok * hc + c] / sqrtf(td / (float)H + eps);
+        }
+        __syncthreads();
+        d_scale = sm[0];
+    }
+    for (int d = tid; d < H; d += 256) {
+        float av = __bfloat162float(anchor[base + d]);
+        float sh = s_hat[base + d];
+        float dv = delta[base + d] * d_scale;
+        out[base + d] = __float2bfloat16(av + gs_tanh[w_base + d] * (sh - av) + gm_eff[w_base + d] * dv);
+    }
+}
+
+__global__ void qwen4_loop_mixer_norm_kernel(
+    const __nv_bfloat16* __restrict__ m_prev,
+    const float* __restrict__ norm_w,
+    float* __restrict__ u_out,
+    int T, int hc, int H, float eps)
+{
+    int tok = blockIdx.x;
+    int c = blockIdx.y;
+    if (tok >= T || c >= hc) return;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int SD = hc * H;
+    int64_t base = (int64_t)tok * SD + (int64_t)c * H;
+    int w_base = c * H;
+
+    float sq = 0.0f;
+    for (int d = tid; d < H; d += 256) {
+        float v = __bfloat162float(m_prev[base + d]);
+        sq += v * v;
+    }
+    sq = q4_loop_warp_sum(sq);
+    __shared__ float sm[8];
+    if (lane == 0) sm[wid] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        for (int i = 0; i < 8; ++i) t += sm[i];
+        sm[0] = rsqrtf(t / (float)H + eps);
+    }
+    __syncthreads();
+    float inv = sm[0];
+    for (int d = tid; d < H; d += 256) {
+        u_out[base + d] = __bfloat162float(m_prev[base + d]) * inv * norm_w[w_base + d];
+    }
+}
+
+__global__ void qwen4_loop_mixer_combine_kernel(
+    __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ delta,
+    const float* __restrict__ g_eff,
+    const float* __restrict__ dk_eff,
+    int T, int hc, int H, float eps, int delta_rms_match)
+{
+    int tok = blockIdx.x;
+    int c = blockIdx.y;
+    if (tok >= T || c >= hc) return;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int SD = hc * H;
+    int64_t base = (int64_t)tok * SD + (int64_t)c * H;
+    int w_base = c * H;
+
+    float d_scale = 1.0f;
+    if (delta_rms_match) {
+        float sq_x = 0.0f, sq_d = 0.0f;
+        for (int d = tid; d < H; d += 256) {
+            float xv = __bfloat162float(x[base + d]);
+            float dv = delta[base + d];
+            sq_x += xv * xv;
+            sq_d += dv * dv;
+        }
+        sq_x = q4_loop_warp_sum(sq_x);
+        sq_d = q4_loop_warp_sum(sq_d);
+        __shared__ float sm_x[8], sm_d[8];
+        if (lane == 0) { sm_x[wid] = sq_x; sm_d[wid] = sq_d; }
+        __syncthreads();
+        if (tid == 0) {
+            float tx = 0.0f, td = 0.0f;
+            for (int i = 0; i < 8; ++i) { tx += sm_x[i]; td += sm_d[i]; }
+            sm_x[0] = sqrtf(tx / (float)H + eps) / sqrtf(td / (float)H + eps);
+        }
+        __syncthreads();
+        d_scale = sm_x[0];
+    }
+    for (int d = tid; d < H; d += 256) {
+        float xv = __bfloat162float(x[base + d]);
+        float dv = delta[base + d] * d_scale;
+        x[base + d] = __float2bfloat16(xv + dk_eff[w_base + d] * xv + g_eff[w_base + d] * dv);
+    }
+}
+
+__global__ void qwen4_loop_hc_syndrome_kernel(
+    const __nv_bfloat16* __restrict__ h,
+    float* __restrict__ syndrome,
+    int T, int hc, int H)
+{
+    int tok = blockIdx.x;
+    if (tok >= T) return;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int SD = hc * H;
+    int64_t base = (int64_t)tok * SD;
+
+    __shared__ float inv_norm[8];
+    __shared__ float sm[8];
+    for (int c = 0; c < hc; ++c) {
+        float sq = 0.0f;
+        int64_t cbase = base + (int64_t)c * H;
+        for (int d = tid; d < H; d += 256) {
+            float v = __bfloat162float(h[cbase + d]);
+            sq += v * v;
+        }
+        sq = q4_loop_warp_sum(sq);
+        if (lane == 0) sm[wid] = sq;
+        __syncthreads();
+        if (tid == 0) {
+            float t = 0.0f;
+            for (int i = 0; i < 8; ++i) t += sm[i];
+            inv_norm[c] = 1.0f / (sqrtf(t) + 1e-8f);
+        }
+        __syncthreads();
+    }
+    float sum_sq = 0.0f;
+    for (int d = tid; d < H; d += 256) {
+        float s = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            s += __bfloat162float(h[base + (int64_t)c * H + d]) * inv_norm[c];
+        }
+        sum_sq += s * s;
+    }
+    sum_sq = q4_loop_warp_sum(sum_sq);
+    if (lane == 0) sm[wid] = sum_sq;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += sm[i];
+        syndrome[tok] = (float)hc - tot / (float)hc;
+    }
+}
+
+__global__ void qwen4_loop_masked_copy_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    const uint8_t* __restrict__ mask,
+    __nv_bfloat16* __restrict__ dst,
+    int T, int SD)
+{
+    int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = T * SD;
+    if (gid >= total) return;
+    if (mask[gid / SD] != 0) dst[gid] = src[gid];
+}
+
+__global__ void qwen4_loop_kv_snap_dpos_kernel(
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    __nv_bfloat16* __restrict__ idx_comp_k,
+    __nv_bfloat16* __restrict__ snap_k,
+    __nv_bfloat16* __restrict__ snap_v,
+    __nv_bfloat16* __restrict__ snap_idx_comp_k,
+    const int32_t* __restrict__ d_pos,
+    int kv_dim, int idx_dim, int compress_ratio, int is_restore)
+{
+    int pos = d_pos[0];
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < kv_dim) {
+        int64_t off = (int64_t)pos * kv_dim + tid;
+        if (!is_restore) {
+            snap_k[tid] = k_cache[off];
+            snap_v[tid] = v_cache[off];
+        } else {
+            k_cache[off] = snap_k[tid];
+            v_cache[off] = snap_v[tid];
+        }
+    }
+    if (tid < idx_dim) {
+        int g = pos / compress_ratio;
+        int64_t off = (int64_t)g * idx_dim + tid;
+        if (!is_restore) {
+            snap_idx_comp_k[tid] = idx_comp_k[off];
+        } else {
+            idx_comp_k[off] = snap_idx_comp_k[tid];
+        }
+    }
+}
+
+void launch_qwen4_loop_entry_prep(
+    const __nv_bfloat16* anchor, const __nv_bfloat16* s_prev,
+    const float* norm_s_w, const float* norm_a_w,
+    float* cat_out, float* s_hat_out, float* af_rms_out,
+    int T, int hc, int H, float eps, bool mul_ref_rms, cudaStream_t stream) {
+    qwen4_loop_entry_prep_kernel<<<dim3(T, hc), 256, 0, stream>>>(
+        anchor, s_prev, norm_s_w, norm_a_w, cat_out, s_hat_out, af_rms_out,
+        T, hc, H, eps, mul_ref_rms ? 1 : 0);
+}
+
+void launch_qwen4_loop_bf16w_f32io_proj(
+    const float* X, const __nv_bfloat16* W, float* Y,
+    int T, int N, int K, cudaStream_t stream) {
+    qwen4_loop_bf16w_f32io_proj_kernel<<<dim3(N, (T + 7) / 8), 128, 0, stream>>>(X, W, Y, T, N, K);
+}
+
+void launch_qwen4_loop_entry_combine(
+    const __nv_bfloat16* anchor, const float* s_hat, const float* delta,
+    const float* af_rms, const float* gs_tanh, const float* gm_eff,
+    __nv_bfloat16* out, int T, int hc, int H, float eps, bool delta_rms_match,
+    cudaStream_t stream) {
+    qwen4_loop_entry_combine_kernel<<<dim3(T, hc), 256, 0, stream>>>(
+        anchor, s_hat, delta, af_rms, gs_tanh, gm_eff, out,
+        T, hc, H, eps, delta_rms_match ? 1 : 0);
+}
+
+void launch_qwen4_loop_mixer_norm(
+    const __nv_bfloat16* m_prev, const float* norm_w, float* u_out,
+    int T, int hc, int H, float eps, cudaStream_t stream) {
+    qwen4_loop_mixer_norm_kernel<<<dim3(T, hc), 256, 0, stream>>>(m_prev, norm_w, u_out, T, hc, H, eps);
+}
+
+void launch_qwen4_loop_mixer_combine(
+    __nv_bfloat16* x, const float* delta, const float* g_eff, const float* dk_eff,
+    int T, int hc, int H, float eps, bool delta_rms_match, cudaStream_t stream) {
+    qwen4_loop_mixer_combine_kernel<<<dim3(T, hc), 256, 0, stream>>>(
+        x, delta, g_eff, dk_eff, T, hc, H, eps, delta_rms_match ? 1 : 0);
+}
+
+void launch_qwen4_loop_hc_syndrome(
+    const __nv_bfloat16* h, float* syndrome,
+    int T, int hc, int H, cudaStream_t stream) {
+    qwen4_loop_hc_syndrome_kernel<<<T, 256, 0, stream>>>(h, syndrome, T, hc, H);
+}
+
+void launch_qwen4_loop_masked_copy(
+    const __nv_bfloat16* src, const uint8_t* mask, __nv_bfloat16* dst,
+    int T, int SD, cudaStream_t stream) {
+    int total = T * SD;
+    qwen4_loop_masked_copy_kernel<<<(total + 255) / 256, 256, 0, stream>>>(src, mask, dst, T, SD);
+}
+
+void launch_qwen4_loop_kv_snap_dpos(
+    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, __nv_bfloat16* idx_comp_k,
+    __nv_bfloat16* snap_k,  __nv_bfloat16* snap_v,  __nv_bfloat16* snap_idx_comp_k,
+    const int32_t* d_pos, int kv_dim, int idx_dim, int compress_ratio,
+    bool is_restore, cudaStream_t stream) {
+    int n = kv_dim > idx_dim ? kv_dim : idx_dim;
+    qwen4_loop_kv_snap_dpos_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+        k_cache, v_cache, idx_comp_k, snap_k, snap_v, snap_idx_comp_k,
+        d_pos, kv_dim, idx_dim, compress_ratio, is_restore ? 1 : 0);
+}
+
 } // namespace ink

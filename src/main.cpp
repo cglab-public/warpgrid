@@ -273,7 +273,7 @@ static std::vector<std::string> normalize_path_flags(std::vector<std::string> in
     };
     auto is_path_flag = [](const std::string& f) {
         return f == "--draft-model" || f == "--draft-vocab-file" || f == "--dflash2" ||
-               f == "--dump-imatrix" || f == "--calib-file" || f == "--ssd-cache";
+               f == "--loop-sidecar" || f == "--dump-imatrix" || f == "--calib-file" || f == "--ssd-cache";
     };
     for (size_t i = 0; i < in.size(); ++i) {
         if (is_path_flag(in[i]) && i + 1 < in.size()) {
@@ -735,6 +735,8 @@ int main(int argc, char** argv) {
     bool spec_ngram = false;
     std::string draft_vocab_file;
     std::string dflash2_dir;
+    std::string loop_sidecar_path;
+    std::string loop_mode = "auto";
     std::string dump_imatrix_path;
     std::string calib_file;
     std::string otlp_endpoint;
@@ -783,6 +785,8 @@ int main(int argc, char** argv) {
         else if (a == "--spec-ngram") spec_ngram = true;
         else if (a == "--draft-vocab-file" && i + 1 < argc) draft_vocab_file = argv[++i];
         else if (a == "--dflash2" && i + 1 < argc) dflash2_dir = argv[++i];
+        else if (a == "--loop-sidecar" && i + 1 < argc) loop_sidecar_path = argv[++i];
+        else if (a == "--loop-mode" && i + 1 < argc) loop_mode = argv[++i];
         else if (a == "--dump-imatrix" && i + 1 < argc) dump_imatrix_path = argv[++i];
         else if (a == "--calib-file" && i + 1 < argc) calib_file = argv[++i];
         else if (a == "--otlp-endpoint" && i + 1 < argc) otlp_endpoint = argv[++i];
@@ -863,6 +867,8 @@ int main(int argc, char** argv) {
                     "  --max-chunk <N>        Prefill chunk size (default: 2048 for Qwen4, 512 otherwise)\n"
                     "  --max-slots <N>        Concurrent sequence slots (default: 4)\n"
                     "  --dflash2 <dir>        DFlash2 speculative drafter directory\n"
+                    "  --loop-sidecar <path>  Qwen4 Adaptive-Loop sidecar (.safetensors or directory)\n"
+                    "  --loop-mode <M>        Qwen4 loop mode: auto (default), t1, t2, t3\n"
                     "  --draft-k <N>          Speculative draft width (default: 5..7)\n"
                     "  --draft-nvfp4          Opt-in: quantize DFlash2 drafter + draft LM head to NVFP4 (keeps target lossless)\n"
                     "  --fast-fp8             Opt-in: quantize dense/HC/shared/LM-head + drafter to NVFP4 + FP8 KV\n"
@@ -1025,6 +1031,8 @@ int main(int argc, char** argv) {
             int q4_chunk = max_chunk;
 #endif
             qmodel.dflash2_dir = dflash2_dir;
+            qmodel.loop_sidecar_path = loop_sidecar_path;
+            qmodel.loop_mode = loop_mode;
             qmodel.draft_k = draft_k;
             qmodel.tp_size = tp_size;
             qmodel.tp_rank = tp_rank;
@@ -1074,6 +1082,7 @@ int main(int argc, char** argv) {
                     printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
                            bench_prefill, step_chunk, s, bench_prefill / s);
                 }
+                qmodel.print_loop_stats();
                 qmodel.shutdown_tp_workers();
                 return 0;
             }
@@ -1170,6 +1179,7 @@ int main(int argc, char** argv) {
                            (dec_s * 1000.0) / spec_steps,
                            total_draft_ms / spec_steps, total_verify_ms / spec_steps);
                 }
+                qmodel.print_loop_stats();
                 qmodel.shutdown_tp_workers();
                 return 0;
             }
