@@ -2280,6 +2280,229 @@ static void test_cuda_ds_slot_state_export_import_roundtrip() {
     }
 }
 
+static void test_cuda_indexer_score_topk_multicta_parity() {
+    const uint32_t idx_dim = 128u;
+    const uint32_t n_idx_head = 64u;
+    const float iw_scale = 1.0f / std::sqrt((float)(idx_dim * n_idx_head));
+
+    auto fill_inputs = [&](std::vector<float>& h_q, std::vector<float>& h_k, std::vector<float>& h_w,
+                           uint32_t n_comp_keys) {
+        for (size_t i = 0; i < h_q.size(); ++i) {
+            h_q[i] = std::sin((float)(i + 1u) * 0.0137f) * 0.45f;
+        }
+        for (size_t i = 0; i < h_k.size(); ++i) {
+            h_k[i] = std::cos((float)(i + 7u) * 0.0193f) * 0.45f;
+        }
+        for (size_t i = 0; i < h_w.size(); ++i) {
+            h_w[i] = 0.25f + 0.75f * std::sin((float)(i + 5u) * 0.113f);
+        }
+        if (n_comp_keys > 256u) {
+            const uint32_t tie_targets[] = {17u, 63u, 64u, 255u, 4096u, n_comp_keys - 3u, n_comp_keys - 1u};
+            for (uint32_t idx : tie_targets) {
+                if (idx < n_comp_keys) {
+                    std::memcpy(h_k.data() + (size_t)idx * idx_dim, h_k.data() + (size_t)17u * idx_dim, idx_dim * sizeof(float));
+                }
+            }
+        }
+    };
+
+    const uint32_t comp_sizes[] = {8192u, 32768u};
+    for (uint32_t n_comp : comp_sizes) {
+        uint32_t max_comp = n_comp + 32u;
+
+        {
+            const uint32_t Ts[] = {1u, 6u};
+            const uint32_t topks[] = {128u, 1024u};
+            for (uint32_t T : Ts) {
+                for (uint32_t top_k : topks) {
+                    uint32_t ratio = (n_comp == 8192u) ? 4u : 1u;
+                    uint32_t start_pos = n_comp * ratio - T;
+                    std::vector<float> h_q((size_t)T * n_idx_head * idx_dim);
+                    std::vector<float> h_k((size_t)max_comp * idx_dim);
+                    std::vector<float> h_w((size_t)T * n_idx_head);
+                    fill_inputs(h_q, h_k, h_w, n_comp);
+
+                    float *d_q = nullptr, *d_k = nullptr, *d_w = nullptr, *d_sc_a = nullptr, *d_sc_b = nullptr;
+                    int32_t *d_tk_a = nullptr, *d_tk_b = nullptr;
+                    EXPECT_TRUE(cudaMalloc(&d_q, h_q.size() * sizeof(float)) == cudaSuccess);
+                    EXPECT_TRUE(cudaMalloc(&d_k, h_k.size() * sizeof(float)) == cudaSuccess);
+                    EXPECT_TRUE(cudaMalloc(&d_w, h_w.size() * sizeof(float)) == cudaSuccess);
+                    EXPECT_TRUE(cudaMalloc(&d_sc_a, (size_t)T * max_comp * sizeof(float)) == cudaSuccess);
+                    EXPECT_TRUE(cudaMalloc(&d_sc_b, (size_t)T * max_comp * sizeof(float)) == cudaSuccess);
+                    EXPECT_TRUE(cudaMalloc(&d_tk_a, (size_t)T * top_k * sizeof(int32_t)) == cudaSuccess);
+                    EXPECT_TRUE(cudaMalloc(&d_tk_b, (size_t)T * top_k * sizeof(int32_t)) == cudaSuccess);
+                    EXPECT_TRUE(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+                    EXPECT_TRUE(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+                    EXPECT_TRUE(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+                    EXPECT_TRUE(cudaMemset(d_sc_a, 0, (size_t)T * max_comp * sizeof(float)) == cudaSuccess);
+                    EXPECT_TRUE(cudaMemset(d_sc_b, 0, (size_t)T * max_comp * sizeof(float)) == cudaSuccess);
+
+                    ink::cuda_gguf::launch_indexer_score_topk(
+                        d_q, d_k, d_w, d_sc_a, d_tk_a,
+                        T, start_pos, n_comp, max_comp, n_idx_head, idx_dim, ratio, 128u, top_k, iw_scale, 0, false);
+                    ink::cuda_gguf::launch_indexer_score_topk(
+                        d_q, d_k, d_w, d_sc_b, d_tk_b,
+                        T, start_pos, n_comp, max_comp, n_idx_head, idx_dim, ratio, 128u, top_k, iw_scale, 0, true);
+                    EXPECT_TRUE(cudaDeviceSynchronize() == cudaSuccess);
+
+                    std::vector<int32_t> tk_a((size_t)T * top_k), tk_b((size_t)T * top_k);
+                    EXPECT_TRUE(cudaMemcpy(tk_a.data(), d_tk_a, tk_a.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+                    EXPECT_TRUE(cudaMemcpy(tk_b.data(), d_tk_b, tk_b.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+                    EXPECT_TRUE(tk_a == tk_b);
+
+                    cudaFree(d_q); cudaFree(d_k); cudaFree(d_w);
+                    cudaFree(d_sc_a); cudaFree(d_sc_b); cudaFree(d_tk_a); cudaFree(d_tk_b);
+                }
+            }
+        }
+
+        {
+            const uint32_t T = 6u;
+            const uint32_t top_k = 128u;
+            const uint32_t ratio = (n_comp == 8192u) ? 4u : 1u;
+            const uint32_t anchor_pos = (n_comp - 12u) * ratio + (ratio > 1u ? (ratio - 1u) : 0u);
+            const int32_t rel_pos[6] = {0, 1, 2, 1, 2, 2};
+            const uint8_t tree_mask[6] = {0x01u, 0x03u, 0x07u, 0x09u, 0x19u, 0x23u};
+            const int32_t k_main = 2;
+
+            std::vector<float> h_q((size_t)T * n_idx_head * idx_dim);
+            std::vector<float> h_k((size_t)max_comp * idx_dim);
+            std::vector<float> h_w((size_t)T * n_idx_head);
+            fill_inputs(h_q, h_k, h_w, max_comp);
+
+            float *d_q = nullptr, *d_k = nullptr, *d_w = nullptr, *d_sc_a = nullptr, *d_sc_b = nullptr;
+            int32_t *d_tk_a = nullptr, *d_tk_b = nullptr, *d_ps = nullptr, *d_tpos = nullptr;
+            uint8_t* d_tmask = nullptr;
+            EXPECT_TRUE(cudaMalloc(&d_q, h_q.size() * sizeof(float)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_k, h_k.size() * sizeof(float)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_w, h_w.size() * sizeof(float)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_sc_a, (size_t)T * max_comp * sizeof(float)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_sc_b, (size_t)T * max_comp * sizeof(float)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_tk_a, (size_t)T * top_k * sizeof(int32_t)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_tk_b, (size_t)T * top_k * sizeof(int32_t)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_ps, 3u * sizeof(int32_t)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_tpos, T * sizeof(int32_t)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_tmask, T * sizeof(uint8_t)) == cudaSuccess);
+
+            EXPECT_TRUE(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+
+            int32_t ps_tree[3] = {(int32_t)anchor_pos, 0, k_main};
+            int32_t tpos[6];
+            for (int i = 0; i < 6; ++i) tpos[i] = (int32_t)anchor_pos + rel_pos[i];
+            EXPECT_TRUE(cudaMemcpy(d_ps, ps_tree, 3u * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(d_tpos, tpos, T * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(d_tmask, tree_mask, T * sizeof(uint8_t), cudaMemcpyHostToDevice) == cudaSuccess);
+
+            cudaStream_t cap_stream = nullptr;
+            EXPECT_TRUE(cudaStreamCreate(&cap_stream) == cudaSuccess);
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t graph_exec = nullptr;
+            EXPECT_TRUE(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeGlobal) == cudaSuccess);
+            ink::cuda_gguf::launch_indexer_score_topk_dpos(
+                d_q, d_k, d_w, d_sc_a, d_tk_a, d_ps, T, max_comp, n_idx_head, idx_dim,
+                ratio, 128u, top_k, iw_scale, cap_stream, d_tpos, d_tmask, false);
+            EXPECT_TRUE(cudaStreamEndCapture(cap_stream, &graph) == cudaSuccess);
+            EXPECT_TRUE(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0) == cudaSuccess);
+            EXPECT_TRUE(cudaGraphLaunch(graph_exec, cap_stream) == cudaSuccess);
+            EXPECT_TRUE(cudaStreamSynchronize(cap_stream) == cudaSuccess);
+
+            ink::cuda_gguf::launch_indexer_score_topk_dpos(
+                d_q, d_k, d_w, d_sc_b, d_tk_b, d_ps, T, max_comp, n_idx_head, idx_dim,
+                ratio, 128u, top_k, iw_scale, 0, d_tpos, d_tmask, true);
+            EXPECT_TRUE(cudaDeviceSynchronize() == cudaSuccess);
+
+            std::vector<int32_t> tk_a((size_t)T * top_k), tk_b((size_t)T * top_k);
+            EXPECT_TRUE(cudaMemcpy(tk_a.data(), d_tk_a, tk_a.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(tk_b.data(), d_tk_b, tk_b.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXPECT_TRUE(tk_a == tk_b);
+
+            int32_t ps_short[3] = {(int32_t)(32u * ratio), 0, k_main};
+            for (int i = 0; i < 6; ++i) tpos[i] = ps_short[0] + rel_pos[i];
+            EXPECT_TRUE(cudaMemcpy(d_ps, ps_short, 3u * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(d_tpos, tpos, T * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXPECT_TRUE(cudaGraphLaunch(graph_exec, cap_stream) == cudaSuccess);
+            EXPECT_TRUE(cudaStreamSynchronize(cap_stream) == cudaSuccess);
+            ink::cuda_gguf::launch_indexer_score_topk_dpos(
+                d_q, d_k, d_w, d_sc_b, d_tk_b, d_ps, T, max_comp, n_idx_head, idx_dim,
+                ratio, 128u, top_k, iw_scale, 0, d_tpos, d_tmask, true);
+            EXPECT_TRUE(cudaDeviceSynchronize() == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(tk_a.data(), d_tk_a, tk_a.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(tk_b.data(), d_tk_b, tk_b.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXPECT_TRUE(tk_a == tk_b);
+
+            cudaGraphExecDestroy(graph_exec);
+            cudaGraphDestroy(graph);
+            cudaStreamDestroy(cap_stream);
+            cudaFree(d_q); cudaFree(d_k); cudaFree(d_w);
+            cudaFree(d_sc_a); cudaFree(d_sc_b); cudaFree(d_tk_a); cudaFree(d_tk_b);
+            cudaFree(d_ps); cudaFree(d_tpos); cudaFree(d_tmask);
+        }
+
+        {
+            const uint32_t B = 8u;
+            const uint32_t n_slots = 2u;
+            const uint32_t top_k = 128u;
+            const uint32_t ratio = (n_comp == 8192u) ? 4u : 1u;
+            std::vector<int32_t> h_slots = {0, 1, 0, 1, 0, 1, 0, 1};
+            std::vector<int32_t> h_pos = {
+                (int32_t)(16u * ratio),
+                (int32_t)(128u * ratio - 1u),
+                (int32_t)(1024u * ratio + 3u),
+                (int32_t)(4096u * ratio + 1u),
+                (int32_t)(n_comp * ratio - 1u),
+                (int32_t)((n_comp - 513u) * ratio),
+                (int32_t)(n_comp * ratio - 1u),
+                (int32_t)(64u * ratio),
+            };
+            std::vector<float> h_q((size_t)B * n_idx_head * idx_dim);
+            std::vector<float> h_k((size_t)n_slots * max_comp * idx_dim);
+            std::vector<float> h_w((size_t)B * n_idx_head);
+            fill_inputs(h_q, h_k, h_w, n_comp);
+            for (uint32_t idx : {17u, 64u, 4096u, n_comp - 1u}) {
+                std::memcpy(h_k.data() + ((size_t)max_comp + idx) * idx_dim,
+                            h_k.data() + ((size_t)max_comp + 17u) * idx_dim, idx_dim * sizeof(float));
+            }
+
+            float *d_q = nullptr, *d_k = nullptr, *d_w = nullptr, *d_sc_a = nullptr, *d_sc_b = nullptr;
+            int32_t *d_tk_a = nullptr, *d_tk_b = nullptr, *d_slots = nullptr, *d_pos = nullptr;
+            EXPECT_TRUE(cudaMalloc(&d_q, h_q.size() * sizeof(float)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_k, h_k.size() * sizeof(float)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_w, h_w.size() * sizeof(float)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_sc_a, (size_t)B * max_comp * sizeof(float)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_sc_b, (size_t)B * max_comp * sizeof(float)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_tk_a, (size_t)B * top_k * sizeof(int32_t)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_tk_b, (size_t)B * top_k * sizeof(int32_t)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_slots, B * sizeof(int32_t)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_pos, B * sizeof(int32_t)) == cudaSuccess);
+
+            EXPECT_TRUE(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(d_slots, h_slots.data(), B * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(d_pos, h_pos.data(), B * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+
+            ink::cuda_gguf::launch_indexer_score_topk_batched(
+                d_q, d_k, d_w, d_sc_a, d_tk_a, d_slots, d_pos, B, max_comp,
+                n_idx_head, idx_dim, ratio, 128u, top_k, iw_scale, 0, false);
+            ink::cuda_gguf::launch_indexer_score_topk_batched(
+                d_q, d_k, d_w, d_sc_b, d_tk_b, d_slots, d_pos, B, max_comp,
+                n_idx_head, idx_dim, ratio, 128u, top_k, iw_scale, 0, true);
+            EXPECT_TRUE(cudaDeviceSynchronize() == cudaSuccess);
+
+            std::vector<int32_t> tk_a((size_t)B * top_k), tk_b((size_t)B * top_k);
+            EXPECT_TRUE(cudaMemcpy(tk_a.data(), d_tk_a, tk_a.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(tk_b.data(), d_tk_b, tk_b.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXPECT_TRUE(tk_a == tk_b);
+
+            cudaFree(d_q); cudaFree(d_k); cudaFree(d_w);
+            cudaFree(d_sc_a); cudaFree(d_sc_b); cudaFree(d_tk_a); cudaFree(d_tk_b);
+            cudaFree(d_slots); cudaFree(d_pos);
+        }
+    }
+}
+
 int main() {
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
@@ -2298,6 +2521,7 @@ int main() {
     run_test("test_cuda_hc_post_rmsnorm_inv_bf16_parity", test_cuda_hc_post_rmsnorm_inv_bf16_parity);
     run_test("test_cuda_hc_post_bf16_sub_parity", test_cuda_hc_post_bf16_sub_parity);
     run_test("test_cuda_indexer_score_topk_prefill_mma", test_cuda_indexer_score_topk_prefill_mma);
+    run_test("test_cuda_indexer_score_topk_multicta_parity", test_cuda_indexer_score_topk_multicta_parity);
     run_test("test_cuda_router_top_p_pruning", test_cuda_router_top_p_pruning);
     run_test("test_cuda_kv_norm_rope_write_and_splitkv_mqa_parity", test_cuda_kv_norm_rope_write_and_splitkv_mqa_parity);
     run_test("test_cuda_hc_post_rmsnorm_inv_hc_fn_bf16_parity", test_cuda_hc_post_rmsnorm_inv_hc_fn_bf16_parity);

@@ -109,7 +109,8 @@ void launch_indexer_score_topk(const float* idx_q, const float* comp_ik, const f
                                float* scratch_scores, int32_t* out_topk,
                                uint32_t T, uint32_t start_pos, uint32_t n_comp, uint32_t max_comp,
                                uint32_t n_idx_head, uint32_t idx_dim, uint32_t ratio,
-                               uint32_t sliding_window, uint32_t top_k, float iw_scale, cudaStream_t stream);
+                               uint32_t sliding_window, uint32_t top_k, float iw_scale, cudaStream_t stream,
+                               bool force_single_cta = false);
 
 void launch_mqa_flash_mma_prefill(const float* q, const uint16_t* kv_cache, const uint16_t* comp_kv,
                                   const int32_t* topk_sel, const float* sinks, float* out,
@@ -279,7 +280,8 @@ void launch_indexer_score_topk_dpos(const float* idx_q, const float* comp_ik_bas
                                     uint32_t T, uint32_t max_comp, uint32_t n_idx_head, uint32_t idx_dim,
                                     uint32_t ratio, uint32_t sliding_window, uint32_t top_k,
                                     float iw_scale, cudaStream_t stream,
-                                    const int32_t* d_tree_pos = nullptr, const uint8_t* d_tree_mask = nullptr);
+                                    const int32_t* d_tree_pos = nullptr, const uint8_t* d_tree_mask = nullptr,
+                                    bool force_single_cta = false);
 
 void launch_mqa_sink_attn_dpos(const float* q, const uint16_t* kv_cache_base, const uint16_t* comp_kv_base,
                                const int32_t* topk_sel, const float* sinks, float* out,
@@ -346,7 +348,8 @@ void launch_indexer_score_topk_batched(const float* idx_q, const float* comp_ik_
                                        const int32_t* d_slots, const int32_t* d_pos, uint32_t B,
                                        uint32_t max_comp, uint32_t n_idx_head, uint32_t idx_dim,
                                        uint32_t ratio, uint32_t sliding_window, uint32_t top_k,
-                                       float iw_scale, cudaStream_t stream);
+                                       float iw_scale, cudaStream_t stream,
+                                       bool force_single_cta = false);
 void launch_mqa_sink_comp_attn_batched(const float* q, const uint16_t* kv_cache_base, const uint16_t* comp_kv_base,
                                        const int32_t* topk_sel, const float* sinks, float* out,
                                        const int32_t* d_slots, const int32_t* d_pos, uint32_t B,

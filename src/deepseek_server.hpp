@@ -73,8 +73,10 @@ class DeepSeekOpenAIServer {
     DeepSeekSsdSlotCache* ssd_cache_ = nullptr;
     ServerMetrics metrics_;
     OtlpExporter otlp_;
+    std::atomic<uint64_t> next_req_id_{1};
 
     struct RequestState {
+        uint64_t req_id = 0;
         std::vector<int32_t> prompt_ids;
         int max_tokens = 512;
         float temperature = 0.0f;
@@ -303,6 +305,7 @@ class DeepSeekOpenAIServer {
         auto publish_slot = [&](const std::shared_ptr<RequestState>& r) {
             SlotTelemetry st;
             st.slot_id = r->slot_id;
+            st.req_id = r->req_id;
             st.active = true;
             st.pos = r->pos;
             st.cached_tokens = r->cached_tokens;
@@ -1406,6 +1409,7 @@ class DeepSeekOpenAIServer {
     void handle_chat(int fd, const json::Value& req) {
         bool stream = req.contains("stream") && req["stream"].as_bool(false);
         auto st = std::make_shared<RequestState>();
+        st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
         st->max_tokens = req.contains("max_tokens") ? req["max_tokens"].as_int(512)
                        : (req.contains("max_completion_tokens") ? req["max_completion_tokens"].as_int(512) : 512);
         st->temperature = req.contains("temperature") ? (float)req["temperature"].as_double(0.0) : 0.0f;
@@ -1668,6 +1672,8 @@ class DeepSeekOpenAIServer {
             double mean_a = s_steps > 0 ? (double)(s_accepted + s_steps) / (double)s_steps : 0.0;
 
             RequestSpan sp;
+            sp.req_id = st->req_id;
+            sp.request_id = "req-" + std::to_string(st->req_id);
             sp.model = served_name_;
             sp.slot_id = st->slot_id;
             sp.prompt_tokens = prompt_len;
