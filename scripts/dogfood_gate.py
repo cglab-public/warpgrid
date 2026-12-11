@@ -11,7 +11,10 @@ and single-turn benchmarks miss:
 """
 
 import argparse
+import concurrent.futures
 import json
+import random
+import statistics
 import sys
 import time
 import urllib.error
@@ -130,6 +133,16 @@ def main() -> int:
     ap.add_argument("--min-tps", type=float, default=12.0, help="Minimum decode tok/s floor on Turn 3 (default: 12.0)")
     ap.add_argument("--min-speed-retention", type=float, default=0.35, help="Turn 3 tps / Turn 1 tps floor (default: 0.35)")
     ap.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (default: 0.0)")
+    ap.add_argument(
+        "--multi-dev",
+        default="",
+        help="Optional comma-separated staggered multi-dev phases for larger boxes, e.g. '2,4,8' (default: off)",
+    )
+    ap.add_argument("--multi-dev-turns", type=int, default=3, help="Turns per dev in --multi-dev phases (default: 3)")
+    ap.add_argument("--arrival-window", type=float, default=4.0, help="Jittered dev arrival window in seconds (default: 4.0)")
+    ap.add_argument("--think-min", type=float, default=0.4, help="Min inter-turn think/tool jitter in seconds (default: 0.4)")
+    ap.add_argument("--think-max", type=float, default=2.2, help="Max inter-turn think/tool jitter in seconds (default: 2.2)")
+    ap.add_argument("--jitter-seed", type=int, default=42, help="Deterministic RNG seed for arrival/think jitter (default: 42)")
     args = ap.parse_args()
 
     base_url = args.url.rstrip("/")
@@ -237,6 +250,116 @@ def main() -> int:
             f"Turn 3 speed cliff detected: {r3['tps']:.2f} tok/s vs Turn 1 {r1['tps']:.2f} tok/s "
             f"(retention={r3['tps']/r1['tps']:.2f} < {args.min_speed_retention:.2f})"
         )
+
+    # --- Optional jittered multi-dev staggered concurrency phases (for larger boxes) ---
+    if args.multi_dev.strip():
+        phases = [int(x.strip()) for x in args.multi_dev.split(",") if x.strip()]
+        shared_sys = (
+            "You are a concise coding agent reviewing WarpGrid. Always use the bash tool when asked to run a command.\n\n"
+            + make_code_filler(10, 2000)
+        )
+
+        def run_dev_session(phase_idx: int, dev_id: int) -> list[tuple[str, int, dict]]:
+            rng = random.Random(args.jitter_seed + phase_idx * 1009 + dev_id * 37)
+            time.sleep(rng.uniform(0.0, max(0.0, args.arrival_window)))
+            dev_ctx = f"[Dev #{dev_id} workspace]\n" + make_code_filler(100 + dev_id, 2400)
+            dmsgs: list[dict] = [
+                {"role": "system", "content": shared_sys},
+                {
+                    "role": "user",
+                    "content": f"{dev_ctx}\nRun `git log -1 --oneline -- src/dev_{dev_id}.cpp` using the bash tool.",
+                },
+            ]
+            out: list[tuple[str, int, dict]] = []
+            d1 = stream_chat(
+                base_url,
+                {"model": model, "temperature": max(args.temperature, 0.2), "max_tokens": 160, "tools": tools, "messages": dmsgs},
+            )
+            out.append(("T1_tool", dev_id, d1))
+            tc = d1["tool_calls"] if d1["tool_calls"] else [
+                {"id": f"call_{dev_id}_1", "type": "function", "function": {"name": "bash", "arguments": f'{{"command":"git log -1 --oneline -- src/dev_{dev_id}.cpp"}}'}}
+            ]
+            dmsgs.append({"role": "assistant", "content": d1["content"], "tool_calls": tc})
+            dmsgs.append({"role": "tool", "tool_call_id": tc[0]["id"], "content": f"abc{dev_id:04d} verified ring_offset invariant for dev_{dev_id}"})
+            for turn_i in range(2, args.multi_dev_turns + 1):
+                time.sleep(rng.uniform(max(0.0, args.think_min), max(args.think_min, args.think_max)))
+                if turn_i == 2:
+                    dmsgs.append({"role": "user", "content": f"Acknowledge the commit for dev #{dev_id} in one sentence."})
+                else:
+                    dmsgs.append({"role": "user", "content": f"Turn {turn_i}: Give 2 short bullets on compute_block_offset for dev #{dev_id}."})
+                dt = stream_chat(
+                    base_url,
+                    {"model": model, "temperature": max(args.temperature, 0.2), "max_tokens": 160, "tools": tools, "messages": dmsgs},
+                )
+                out.append((f"T{turn_i}", dev_id, dt))
+                dmsgs.append({"role": "assistant", "content": dt["content"] or "Done."})
+            return out
+
+        for p_idx, n_devs in enumerate(phases):
+            print(
+                f"\n[dogfood] Multi-dev phase: {n_devs} jittered devs "
+                f"(arrival=0..{args.arrival_window:.1f}s, think={args.think_min:.1f}..{args.think_max:.1f}s, "
+                f"{args.multi_dev_turns} turns/dev = {n_devs * args.multi_dev_turns} reqs)",
+                flush=True,
+            )
+            pt0 = time.monotonic()
+            phase_res: list[tuple[str, int, dict]] = []
+            phase_errs: list[tuple[int, str]] = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_devs) as ex:
+                futs = {ex.submit(run_dev_session, p_idx, i): i for i in range(n_devs)}
+                for fut in concurrent.futures.as_completed(futs):
+                    did = futs[fut]
+                    try:
+                        phase_res.extend(fut.result())
+                    except Exception as exc:
+                        phase_errs.append((did, repr(exc)))
+            pwall = max(1e-6, time.monotonic() - pt0)
+            t1_list = [r for tag, _, r in phase_res if tag == "T1_tool"]
+            fu_list = [r for tag, _, r in phase_res if tag != "T1_tool"]
+
+            def valid_bash_tool_call(r: dict) -> bool:
+                if r["finish_reason"] != "tool_calls" or not r["tool_calls"]:
+                    return False
+                tc0 = r["tool_calls"][0]
+                if (tc0.get("function") or {}).get("name") != "bash":
+                    return False
+                try:
+                    parsed = json.loads((tc0.get("function") or {}).get("arguments") or "")
+                    return isinstance(parsed, dict) and "command" in parsed
+                except Exception:
+                    return False
+
+            tool_ok = sum(1 for r in t1_list if valid_bash_tool_call(r))
+            fu_ok = sum(
+                1 for r in fu_list
+                if r["completion_tokens"] >= 1 and r["finish_reason"] in ("stop", "length", "tool_calls")
+            )
+            tot_gen = sum(r["completion_tokens"] for _, _, r in phase_res)
+            ttfts = [r["ttft_s"] for _, _, r in phase_res]
+            tpss = [r["tps"] for _, _, r in phase_res if r["tps"] > 0]
+            crates = [100.0 * r["cached_tokens"] / max(1, r["prompt_tokens"]) for r in fu_list]
+            p90 = sorted(ttfts)[min(len(ttfts) - 1, int(0.9 * len(ttfts)))] if ttfts else 0.0
+            print(
+                f"[dogfood]   Completed={len(phase_res)}/{n_devs * args.multi_dev_turns} in {pwall:.1f}s | "
+                f"errors={len(phase_errs)} | T1_tool_calls={tool_ok}/{len(t1_list)} | followups_ok={fu_ok}/{len(fu_list)}",
+                flush=True,
+            )
+            if ttfts and tpss:
+                print(
+                    f"[dogfood]   TTFT med={statistics.median(ttfts):.2f}s p90={p90:.2f}s max={max(ttfts):.2f}s | "
+                    f"decode med={statistics.median(tpss):.2f} tok/s | agg_wall={tot_gen / pwall:.2f} tok/s ({tot_gen} tok)",
+                    flush=True,
+                )
+            if crates:
+                print(f"[dogfood]   Follow-up cache hit: med={statistics.median(crates):.1f}% max={max(crates):.1f}%", flush=True)
+            if phase_errs:
+                failures.append(f"Multi-dev n={n_devs} had {len(phase_errs)} request error(s): {phase_errs[0]}")
+            if len(phase_res) != n_devs * args.multi_dev_turns:
+                failures.append(f"Multi-dev n={n_devs} completed {len(phase_res)}/{n_devs * args.multi_dev_turns} turns")
+            if tool_ok < len(t1_list):
+                failures.append(f"Multi-dev n={n_devs} T1 valid bash tool_calls {tool_ok}/{len(t1_list)} < 100%")
+            if fu_ok < len(fu_list):
+                failures.append(f"Multi-dev n={n_devs} valid non-empty follow-up turns {fu_ok}/{len(fu_list)} < 100%")
 
     # --- Metrics check (best-effort) ---
     metrics_url = base_url[:-3] + "/metrics" if base_url.endswith("/v1") else base_url + "/metrics"

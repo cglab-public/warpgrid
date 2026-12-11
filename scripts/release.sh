@@ -29,6 +29,7 @@ SKIP_MAC=0
 SKIP_SPARK=0
 SKIP_TESTS=0
 DOGFOOD_URL="${WARPGRID_DOGFOOD_URL:-}"
+DOGFOOD_MULTI_DEV="${WARPGRID_DOGFOOD_MULTI_DEV:-}"
 SKIP_DOGFOOD=0
 ALLOW_DIRTY=0
 PUBLISH=0
@@ -54,6 +55,7 @@ Options:
   --skip-spark              Skip remote DGX Spark linux-aarch64 builds
   --skip-tests              Skip unit test suites (not recommended for production releases)
   --dogfood-url <url>       OpenAI /v1 URL to run scripts/dogfood_gate.py against (required for --publish)
+  --dogfood-multi-dev <csv> Optional jittered multi-dev phases for larger boxes (e.g. "2,4,8")
   --skip-dogfood            Skip the multi-turn agentic dogfood gate (staging only unless explicitly forced)
   --allow-dirty             Allow uncommitted changes (staging only; blocked with --publish)
   --draft                   Create GitHub release as a draft (implies --publish)
@@ -142,6 +144,11 @@ while [[ $# -gt 0 ]]; do
     --dogfood-url)
       [[ $# -ge 2 ]] || die "--dogfood-url requires an argument"
       DOGFOOD_URL="$2"
+      shift 2
+      ;;
+    --dogfood-multi-dev)
+      [[ $# -ge 2 ]] || die "--dogfood-multi-dev requires an argument"
+      DOGFOOD_MULTI_DEV="$2"
       shift 2
       ;;
     --skip-dogfood)
@@ -323,7 +330,11 @@ ls -lh "$DIST_DIR"
 # --- Step 4b: Automated Multi-Turn Agentic Dogfood Gate ---
 if [[ "$SKIP_DOGFOOD" -eq 0 && -n "$DOGFOOD_URL" ]]; then
   log "Running multi-turn agentic dogfood gate against $DOGFOOD_URL..."
-  python3 "$SCRIPT_DIR/dogfood_gate.py" --url "$DOGFOOD_URL"
+  DOGFOOD_ARGS=(--url "$DOGFOOD_URL")
+  if [[ -n "$DOGFOOD_MULTI_DEV" ]]; then
+    DOGFOOD_ARGS+=(--multi-dev "$DOGFOOD_MULTI_DEV")
+  fi
+  python3 "$SCRIPT_DIR/dogfood_gate.py" "${DOGFOOD_ARGS[@]}"
 fi
 
 # --- Step 5: Tag & Publish (only if --publish) ---
