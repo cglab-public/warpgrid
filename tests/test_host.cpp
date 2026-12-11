@@ -12175,6 +12175,200 @@ int main() {
 
         fs::remove_all(base, ec);
     });
+    run_test("unified_http_transport_parity_openai_and_deepseek", []() {
+        struct MockDeepSeekBackend : public ink::ModelBackend {
+            std::mutex mu;
+            std::vector<int32_t> script;
+            size_t cursor = 0;
+
+            MockDeepSeekBackend() {
+                max_slots = 2;
+                max_seq_len = 256;
+                max_batch_tokens = 256;
+                num_kv_blocks = 16;
+                num_snapshots = 0;
+                draft_k = 0;
+            }
+            void set_script(std::vector<int32_t> s) {
+                std::lock_guard<std::mutex> lk(mu);
+                script = std::move(s);
+                cursor = 0;
+            }
+            int32_t next_tok() {
+                std::lock_guard<std::mutex> lk(mu);
+                if (script.empty()) return 0;
+                int32_t t = script[std::min(cursor, script.size() - 1)];
+                if (cursor + 1 < script.size()) ++cursor;
+                return t;
+            }
+            std::string arch_name() const override { return "deepseek_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override { return next_tok(); }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = next_tok();
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(256, -10.0f);
+                int32_t t = next_tok();
+                if (t >= 0 && t < 256) logits[(size_t)t] = 10.0f;
+            }
+            ink::RuntimeProfile runtime_profile() const override {
+                ink::RuntimeProfile rp;
+                rp.kv_format = "FP8-SWA+CSA2";
+                rp.weight_format = "EXL3-mock";
+                rp.gpu_name = "mock-gpu";
+                return rp;
+            }
+        };
+
+        auto* ds_tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_hi = (int32_t)vocab.size();
+        vocab.push_back("Hi\xC4\xA0"); token_types.push_back(1);
+        const int32_t tok_emoji_hi = (int32_t)vocab.size();
+        vocab.push_back("\xC3\xB0\xC5\x81"); token_types.push_back(1);
+        const int32_t tok_emoji_lo = (int32_t)vocab.size();
+        vocab.push_back("\xC4\xB3\xC4\xAD"); token_types.push_back(1);
+        const int32_t tok_bang = (int32_t)'!';
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        ds_tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        ds_tok->think_start_id = ds_tok->find_special_or_vocab("<think>", -1);
+        ds_tok->think_end_id = tok_think_end;
+
+        auto* ds_model = new MockDeepSeekBackend();
+        const std::string key = "sk-unified-test";
+        const std::string key_hdr = "Authorization: Bearer " + key + "\r\n";
+        const std::string origin = "https://dash.unified.test";
+
+        const int ds_port = cov::start_server<MockDeepSeekBackend>([&](int p) {
+            return new ink::DeepSeekOpenAIServer(*ds_model, *ds_tok, "ds-unified", p, "", key, true, origin);
+        });
+        EXPECT_TRUE(ds_port > 0);
+
+        auto& fx = cov::server_fixture();
+        const int oai_port = cov::start_server<cov::ScriptedModel>([&](int p) {
+            return new ink::OpenAIServer<cov::ScriptedModel>(*fx.model, *fx.tok, "oai-unified", p, "", key,
+                                                             0.0f, 1.0f, false, true, 0, 0.0f, 0.0f, 1.75f, 3, 1024,
+                                                             true, origin);
+        });
+        EXPECT_TRUE(oai_port > 0);
+
+        auto verify_http_parity = [&](int port, const std::string& expected_model) {
+            auto h = cov::http_req(port, "GET", "/health");
+            EXPECT_EQ(h.status, 200);
+            EXPECT_EQ(h.body, ink::format_health_json());
+            auto hj = json::parse(h.body);
+            EXPECT_EQ(hj["status"].as_str(), std::string("ok"));
+            EXPECT_EQ(hj["version"].as_str(), std::string(ink::warpgrid_version()));
+            EXPECT_TRUE(h.headers.find("Access-Control-Allow-Origin: " + origin) != std::string::npos);
+            EXPECT_TRUE(h.headers.find("Vary: Origin") != std::string::npos);
+
+            for (const char* p : {"/status", "/metrics", "/health", "/v1/models"}) {
+                auto o = cov::http_req(port, "OPTIONS", p);
+                EXPECT_EQ(o.status, 204);
+                EXPECT_TRUE(o.headers.find("Access-Control-Allow-Methods: GET, OPTIONS") != std::string::npos);
+                EXPECT_TRUE(o.body.empty());
+            }
+
+            auto d = cov::http_req(port, "GET", "/dashboard");
+            EXPECT_EQ(d.status, 200);
+            EXPECT_TRUE(d.headers.find("text/html") != std::string::npos);
+            EXPECT_EQ(d.body, std::string(ink::kDashboardHtml));
+            EXPECT_EQ(cov::http_req(port, "GET", "/").status, 200);
+
+            auto u = cov::http_req(port, "GET", "/v1/models");
+            EXPECT_EQ(u.status, 401);
+            EXPECT_TRUE(u.headers.find("WWW-Authenticate: Bearer") != std::string::npos);
+            EXPECT_TRUE(u.headers.find("Access-Control-Allow-Origin: " + origin) != std::string::npos);
+            EXPECT_TRUE(u.body.find("invalid_api_key") != std::string::npos);
+            EXPECT_EQ(cov::http_req(port, "GET", "/status").status, 401);
+            EXPECT_EQ(cov::http_req(port, "GET", "/metrics").status, 401);
+            EXPECT_EQ(cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body("hi")).status, 401);
+
+            auto m = cov::http_req(port, "GET", "/v1/models", "", key_hdr);
+            EXPECT_EQ(m.status, 200);
+            auto mj = json::parse(m.body);
+            EXPECT_EQ(mj["data"].arr.at(0)["id"].as_str(), expected_model);
+
+            auto st = cov::http_req(port, "GET", "/status", "", key_hdr);
+            EXPECT_EQ(st.status, 200);
+            auto stj = json::parse(st.body);
+            EXPECT_EQ(stj["version"].as_str(), std::string(ink::warpgrid_version()));
+            EXPECT_TRUE(stj.contains("requests"));
+
+            auto me = cov::http_req(port, "GET", "/metrics", "", key_hdr);
+            EXPECT_EQ(me.status, 200);
+            EXPECT_TRUE(me.headers.find("text/plain; version=0.0.4") != std::string::npos);
+            EXPECT_TRUE(me.body.find("warpgrid_requests_total") != std::string::npos);
+
+            auto nf = cov::http_req(port, "GET", "/does-not-exist", "", key_hdr);
+            EXPECT_EQ(nf.status, 404);
+            EXPECT_TRUE(nf.body.find("not found") != std::string::npos);
+
+            auto bad = cov::http_req(port, "POST", "/v1/chat/completions", "{bad json", key_hdr);
+            EXPECT_EQ(bad.status, 400);
+
+            std::string huge_prompt(600, 'a');
+            auto ctx_err = cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body(huge_prompt), key_hdr);
+            EXPECT_EQ(ctx_err.status, 400);
+            EXPECT_TRUE(ctx_err.body.find("context_length_exceeded") != std::string::npos);
+        };
+
+        verify_http_parity(ds_port, "ds-unified");
+        verify_http_parity(oai_port, "oai-unified");
+
+        // Verify UTF-8-safe SSE streaming and non-streaming completion on DeepSeekOpenAIServer
+        ds_model->set_script({tok_think_end, tok_hi, tok_emoji_hi, tok_emoji_lo, tok_bang, tok_eos});
+        auto sse_resp = cov::http_req(ds_port, "POST", "/v1/chat/completions",
+                                      cov::chat_body("hi", "\"stream\":true,\"max_tokens\":16"), key_hdr);
+        EXPECT_EQ(sse_resp.status, 200);
+        EXPECT_TRUE(sse_resp.headers.find("text/event-stream") != std::string::npos);
+        bool saw_done = false;
+        auto frames = cov::sse_frames(sse_resp.body, &saw_done);
+        EXPECT_TRUE(saw_done);
+        std::string streamed;
+        std::string fin_reason;
+        for (const auto& f : frames) {
+            const auto& ch = f["choices"].arr.at(0);
+            if (ch["delta"].contains("content")) {
+                std::string piece = ch["delta"]["content"].as_str();
+                std::string check = piece;
+                EXPECT_EQ(ink::extract_complete_utf8_prefix(check), piece);
+                EXPECT_TRUE(check.empty());
+                streamed += piece;
+            }
+            if (ch["finish_reason"].type == json::Value::String) {
+                fin_reason = ch["finish_reason"].as_str();
+            }
+        }
+        EXPECT_EQ(streamed, std::string("Hi \xF0\x9F\x91\x8B!"));
+        EXPECT_EQ(fin_reason, std::string("stop"));
+
+        ds_model->set_script({tok_think_end, tok_hi, tok_emoji_hi, tok_emoji_lo, tok_bang, tok_eos});
+        auto ns_resp = cov::http_req(ds_port, "POST", "/v1/chat/completions",
+                                     cov::chat_body("hi", "\"stream\":false,\"max_tokens\":16"), key_hdr);
+        EXPECT_EQ(ns_resp.status, 200);
+        auto ns_json = json::parse(ns_resp.body);
+        EXPECT_EQ(ns_json["object"].as_str(), std::string("chat.completion"));
+        EXPECT_EQ(ns_json["model"].as_str(), std::string("ds-unified"));
+        EXPECT_EQ(ns_json["choices"].arr.at(0)["message"]["content"].as_str(), std::string("Hi \xF0\x9F\x91\x8B!"));
+        EXPECT_EQ(ns_json["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

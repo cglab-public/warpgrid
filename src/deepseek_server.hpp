@@ -1,20 +1,11 @@
 #pragma once
-#include "auth.hpp"
-#include "dashboard_html.hpp"
-#include "json.hpp"
+#include "http_server_common.hpp"
 #include "model_backend.hpp"
 #include "prefix_cache.hpp"
 #include "ssd_prefix_cache.hpp"
-#include "telemetry.hpp"
-#include "tokenizer.hpp"
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -62,18 +53,10 @@ inline int compute_deepseek_ssd_prefill_checkpoint(const std::vector<int32_t>& p
     return (end > 0 && end < plen) ? end : 0;
 }
 
-class DeepSeekOpenAIServer {
+class DeepSeekOpenAIServer : public HttpServerBase {
     ModelBackend& model_;
     Tokenizer& tok_;
-    std::string served_name_;
-    int port_;
-    std::string api_key_;
-    bool dashboard_enabled_ = false;
-    std::string dashboard_cors_origin_;
     DeepSeekSsdSlotCache* ssd_cache_ = nullptr;
-    ServerMetrics metrics_;
-    OtlpExporter otlp_;
-    std::atomic<uint64_t> next_req_id_{1};
 
     struct RequestState {
         uint64_t req_id = 0;
@@ -134,62 +117,6 @@ class DeepSeekOpenAIServer {
     std::deque<std::shared_ptr<RequestState>> pending_;
     std::atomic<bool> stop_worker_{false};
     std::thread worker_;
-
-    static bool send_all(int fd, const std::string& data) {
-        size_t sent = 0;
-        while (sent < data.size()) {
-#ifdef MSG_NOSIGNAL
-            int flags = MSG_NOSIGNAL;
-#else
-            int flags = 0;
-#endif
-            ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, flags);
-            if (n <= 0) return false;
-            sent += (size_t)n;
-        }
-        return true;
-    }
-
-    static const char* http_status_text(int status) {
-        switch (status) {
-            case 200: return "OK";
-            case 204: return "No Content";
-            case 400: return "Bad Request";
-            case 401: return "Unauthorized";
-            case 404: return "Not Found";
-            default:  return "Error";
-        }
-    }
-
-    static void send_text(int fd, int status, const char* content_type, const std::string& body,
-                          const std::string& extra_headers = "") {
-        std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + http_status_text(status) +
-                          "\r\nContent-Type: " + content_type + "\r\nContent-Length: " +
-                          std::to_string(body.size()) + "\r\n" + extra_headers +
-                          "Connection: close\r\n\r\n";
-        send_all(fd, hdr + body);
-    }
-
-    static void send_json(int fd, int status, const std::string& body,
-                          const std::string& extra_headers = "") {
-        send_text(fd, status, "application/json", body, extra_headers);
-    }
-
-    std::string dashboard_cors_headers() const {
-        if (!dashboard_enabled_ || dashboard_cors_origin_.empty()) return "";
-        if (dashboard_cors_origin_.find_first_of("\r\n") != std::string::npos) return "";
-        return "Access-Control-Allow-Origin: " + dashboard_cors_origin_ + "\r\n"
-               "Vary: Origin\r\n"
-               "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
-               "Access-Control-Allow-Methods: GET, OPTIONS\r\n";
-    }
-
-    static void send_unauthorized(int fd, const std::string& extra_headers = "") {
-        send_text(fd, 401, "application/json",
-                  "{\"error\":{\"message\":\"Unauthorized: invalid or missing API key\","
-                  "\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}",
-                  "WWW-Authenticate: Bearer\r\n" + extra_headers);
-    }
 
     static int32_t sample_token(const std::vector<float>& logits, float temp, float top_p, std::mt19937& rng) {
         if (temp <= 0.0f) {
@@ -311,6 +238,7 @@ class DeepSeekOpenAIServer {
             st.cached_tokens = r->cached_tokens;
             st.generated = r->generated;
             st.dflash2_active = r->dspark_ready && !model_.dflash2_dir.empty();
+            st.temperature = r->temperature;
             metrics_.update_slot(st);
             publish_kv_usage();
         };
@@ -574,7 +502,7 @@ class DeepSeekOpenAIServer {
                         prefix_cache.release_snapshot_pin(r->hit_snap_id);
                         r->hit_snap_id = -1;
                     }
-                    r->mark_done("prompt exceeds max_seq_len");
+                    r->mark_done(format_context_length_exceeded_message(plen, model_.max_seq_len));
                     release_slot(r->slot_id);
                     active.erase(active.begin() + (ptrdiff_t)idx);
                     continue;
@@ -1406,7 +1334,7 @@ class DeepSeekOpenAIServer {
 
     enum class ParseMode { None, Header, Thinking, Content, ToolJson, DsmlTool };
 
-    void handle_chat(int fd, const json::Value& req) {
+    void handle_chat(socket_t fd, const json::Value& req) override {
         bool stream = req.contains("stream") && req["stream"].as_bool(false);
         auto st = std::make_shared<RequestState>();
         st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
@@ -1423,25 +1351,19 @@ class DeepSeekOpenAIServer {
         st->prompt_ids = tok_.encode(prompt);
         int prompt_len = (int)st->prompt_ids.size();
 
-        if (prompt_len >= model_.max_seq_len) {
+        int clamped_max_tokens = clamp_max_tokens(prompt_len, st->max_tokens, model_.max_seq_len);
+        if (clamped_max_tokens <= 0) {
             metrics_.on_request_error();
             fprintf(stderr, "[warpgrid] req_error 400 prompt=%d exceeds max_seq_len=%d\n",
                     prompt_len, model_.max_seq_len);
-            send_json(fd, 400, "{\"error\":\"prompt exceeds max_seq_len\"}");
+            send_json(fd, 400, format_context_length_exceeded_error_json(prompt_len, model_.max_seq_len));
             return;
         }
-        if (st->max_tokens < 1) {
-            st->max_tokens = 1;
-        }
-        int remaining = model_.max_seq_len - prompt_len;
-        if (st->max_tokens > remaining) {
-            st->max_tokens = remaining;
-        }
+        st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
+        st->max_tokens = clamped_max_tokens;
 
         if (stream) {
-            std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                              "Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
-            if (!send_all(fd, hdr)) return;
+            if (!send_sse_headers(fd)) return;
         }
 
         metrics_.on_enqueue();
@@ -1464,30 +1386,21 @@ class DeepSeekOpenAIServer {
 
         std::string utf8_reasoning_pending;
         std::string utf8_content_pending;
-
-        auto emit_sse_delta = [&](const std::string& field, const std::string& text) -> bool {
-            if (!stream || text.empty()) return true;
-            std::string chunk_json = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
-                + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{"
-                + json::escape_str(field) + ":" + json::escape_str(text) + "},\"finish_reason\":null}]}";
-            return send_all(fd, "data: " + chunk_json + "\n\n");
-        };
+        SseDeltaEmitter sse{fd, served_name_, stream};
 
         auto emit_utf8_delta = [&](const std::string& field, std::string& pending,
                                    const std::string& text, std::string& full_buf) -> bool {
-            if (text.empty()) return true;
-            pending += text;
-            std::string ready = ink::extract_complete_utf8_prefix(pending);
-            if (ready.empty()) return true;
-            full_buf += ready;
-            return emit_sse_delta(field, ready);
+            return sse.push_utf8(field, pending, text, full_buf);
         };
 
         auto flush_utf8_buf = [&](const std::string& field, std::string& pending, std::string& full_buf) {
             if (pending.empty()) return;
-            full_buf += pending;
-            if (client_ok) client_ok = emit_sse_delta(field, pending);
-            pending.clear();
+            if (client_ok) {
+                client_ok = sse.flush_utf8(field, pending, full_buf);
+            } else {
+                full_buf += pending;
+                pending.clear();
+            }
         };
 
         auto emit_tool_call = [&](const std::string& fname, const std::string& fargs) {
@@ -1496,14 +1409,7 @@ class DeepSeekOpenAIServer {
             tc["type"] = json::Value{json::Value::String, false, 0, "function"};
             tc["function"]["name"] = json::Value{json::Value::String, false, 0, fname};
             tc["function"]["arguments"] = json::Value{json::Value::String, false, 0, fargs};
-            if (stream) {
-                json::Value delta_tc = tc;
-                delta_tc["index"] = json::Value{json::Value::Number, false, (double)tool_calls.size()};
-                std::string chunk_json = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
-                    + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":["
-                    + json::dump(delta_tc) + "]},\"finish_reason\":null}]}";
-                send_all(fd, "data: " + chunk_json + "\n\n");
-            }
+            sse.send_tool_call(tc, tool_calls.size());
             tool_calls.push_back(std::move(tc));
         };
 
@@ -1660,46 +1566,29 @@ class DeepSeekOpenAIServer {
         }
         flush_dsml_pending();
         auto record_telemetry = [&](bool cancelled, const std::string& fin_reason) {
-            double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st->t_start).count();
-            double gen_ms = std::max(0.0, total_ms - ttft_ms);
-            double gen_tps = (completion_tokens > 1 && gen_ms > 0.0)
-                ? ((completion_tokens - 1) * 1000.0 / gen_ms)
-                : (total_ms > 0.0 ? (completion_tokens * 1000.0 / total_ms) : 0.0);
-            int s_steps = st->spec_steps.load(std::memory_order_relaxed);
-            int s_drafted = st->spec_drafted.load(std::memory_order_relaxed);
-            int s_accepted = st->spec_accepted.load(std::memory_order_relaxed);
-            bool used_df2 = st->used_dflash2.load(std::memory_order_relaxed);
-            double mean_a = s_steps > 0 ? (double)(s_accepted + s_steps) / (double)s_steps : 0.0;
-
-            RequestSpan sp;
-            sp.req_id = st->req_id;
-            sp.request_id = "req-" + std::to_string(st->req_id);
-            sp.model = served_name_;
-            sp.slot_id = st->slot_id;
-            sp.prompt_tokens = prompt_len;
-            sp.cached_tokens = st->cached_tokens;
-            sp.completion_tokens = completion_tokens;
-            sp.ttft_ms = ttft_ms;
-            sp.total_ms = total_ms;
-            sp.gen_tok_per_sec = gen_tps;
-            sp.spec_mean_a = mean_a;
-            sp.dflash2_active = used_df2;
-            sp.finish_reason = cancelled ? "cancelled" : fin_reason;
-            sp.cancelled = cancelled;
-            sp.error = st->error;
-            sp.start_unix_ns = st->start_unix_ns;
-            sp.end_unix_ns = now_unix_ns();
-
-            metrics_.on_request_complete(sp, s_steps, s_drafted, s_accepted);
-            otlp_.emit(sp);
-            const char* spec_lbl = s_steps > 0 ? (used_df2 ? "df2" : "dspark") : "off";
-            fprintf(stderr, "[warpgrid] req slot=%d prompt=%d cached=%d gen=%d ttft=%.1fms tps=%.2f spec=%s(mean_a=%.2f) temp=%.2f finish=%s\n",
-                    st->slot_id, prompt_len, st->cached_tokens, completion_tokens, ttft_ms, gen_tps,
-                    spec_lbl, mean_a, st->temperature, sp.finish_reason.c_str());
+            RequestTelemetryInput tin;
+            tin.req_id = st->req_id;
+            tin.slot_id = st->slot_id;
+            tin.prompt_tokens = prompt_len;
+            tin.cached_tokens = st->cached_tokens;
+            tin.completion_tokens = completion_tokens;
+            tin.ttft_ms = ttft_ms;
+            tin.temperature = st->temperature;
+            tin.t_start = st->t_start;
+            tin.start_unix_ns = st->start_unix_ns;
+            tin.spec_steps = st->spec_steps.load(std::memory_order_relaxed);
+            tin.spec_drafted = st->spec_drafted.load(std::memory_order_relaxed);
+            tin.spec_accepted = st->spec_accepted.load(std::memory_order_relaxed);
+            tin.used_dflash2 = st->used_dflash2.load(std::memory_order_relaxed);
+            tin.cancelled = cancelled;
+            tin.finish_reason = fin_reason;
+            tin.error = st->error;
+            record_request_telemetry(tin);
         };
 
         if (!client_ok) {
             st->cancelled.store(true, std::memory_order_relaxed);
+            sched_cv_.notify_one();
             record_telemetry(true, "cancelled");
             return;
         }
@@ -1708,107 +1597,23 @@ class DeepSeekOpenAIServer {
         record_telemetry(false, finish_reason);
 
         if (stream) {
-            std::string end_chunk = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
-                + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-                + json::escape_str(finish_reason) + "}],\"usage\":{\"prompt_tokens\":"
-                + std::to_string(prompt_len) + ",\"completion_tokens\":" + std::to_string(completion_tokens)
-                + ",\"total_tokens\":" + std::to_string(prompt_len + completion_tokens)
-                + ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(st->cached_tokens) + "}}}";
-            send_all(fd, "data: " + end_chunk + "\n\ndata: [DONE]\n\n");
+            send_sse_done(fd, served_name_, finish_reason, prompt_len, completion_tokens, st->cached_tokens);
         } else {
-            json::Value msg;
-            msg["role"] = json::Value{json::Value::String, false, 0, "assistant"};
-            msg["content"] = json::Value{json::Value::String, false, 0, full_content};
-            if (!full_reasoning.empty()) {
-                msg["reasoning"] = json::Value{json::Value::String, false, 0, full_reasoning};
-                msg["reasoning_content"] = json::Value{json::Value::String, false, 0, full_reasoning};
-            }
-            if (!tool_calls.empty()) {
-                msg["tool_calls"].type = json::Value::Array;
-                msg["tool_calls"].arr = std::move(tool_calls);
-            }
-            json::Value choice;
-            choice["index"] = json::Value{json::Value::Number, false, 0};
-            choice["message"] = std::move(msg);
-            choice["finish_reason"] = json::Value{json::Value::String, false, 0, finish_reason};
-
-            json::Value resp;
-            resp["id"] = json::Value{json::Value::String, false, 0, "chatcmpl-warpgrid"};
-            resp["object"] = json::Value{json::Value::String, false, 0, "chat.completion"};
-            resp["model"] = json::Value{json::Value::String, false, 0, served_name_};
-            resp["choices"].type = json::Value::Array;
-            resp["choices"].arr.push_back(std::move(choice));
-            resp["usage"]["prompt_tokens"] = json::Value{json::Value::Number, false, (double)prompt_len};
-            resp["usage"]["completion_tokens"] = json::Value{json::Value::Number, false, (double)completion_tokens};
-            resp["usage"]["total_tokens"] = json::Value{json::Value::Number, false, (double)(prompt_len + completion_tokens)};
-            resp["usage"]["prompt_tokens_details"]["cached_tokens"] = json::Value{json::Value::Number, false, (double)st->cached_tokens};
+            json::Value resp = build_chat_completion_response(
+                served_name_, full_content, full_reasoning, std::move(tool_calls),
+                finish_reason, prompt_len, completion_tokens, st->cached_tokens);
             send_json(fd, 200, json::dump(resp));
         }
     }
 
-    void handle_client(int fd) {
-        std::string buf;
-        char tmp[4096];
-        size_t header_end = std::string::npos;
-        size_t content_len = 0;
-        std::string method, path;
+    void on_before_start() override {
+        worker_ = std::thread(&DeepSeekOpenAIServer::worker_loop, this);
+    }
 
-        while (true) {
-            ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-            if (n <= 0) break;
-            buf.append(tmp, (size_t)n);
-            if (header_end == std::string::npos) {
-                header_end = buf.find("\r\n\r\n");
-                if (header_end != std::string::npos) {
-                    std::string_view hdrs(buf.data(), header_end);
-                    std::string_view req_line = hdrs.substr(0, hdrs.find("\r\n"));
-                    bool valid_req_line = parse_request_line(req_line, method, path);
-                    if (!api_key_.empty()) {
-                        bool is_pub = valid_req_line &&
-                            (is_public_endpoint(method, path) ||
-                             is_dashboard_public_path(method, path, dashboard_enabled_));
-                        if (!is_pub && !is_request_authorized(hdrs, api_key_)) {
-                            send_unauthorized(fd, dashboard_cors_headers());
-                            ::close(fd);
-                            return;
-                        }
-                    }
-                    content_len = parse_content_length(hdrs);
-                }
-            }
-            if (header_end != std::string::npos && buf.size() >= header_end + 4 + content_len) break;
-        }
-        if (header_end == std::string::npos) { ::close(fd); return; }
-
-        std::string body = buf.substr(header_end + 4, content_len);
-
-        const std::string cors = dashboard_cors_headers();
-        if (dashboard_enabled_ && !dashboard_cors_origin_.empty() && method == "OPTIONS" &&
-            (path == "/status" || path == "/metrics" || path == "/health" || path == "/v1/models")) {
-            send_text(fd, 204, "text/plain", "", cors);
-        } else if (dashboard_enabled_ && method == "GET" && (path == "/dashboard" || path == "/")) {
-            send_text(fd, 200, "text/html; charset=utf-8", kDashboardHtml);
-        } else if (method == "GET" && path == "/health") {
-            send_json(fd, 200, "{\"status\":\"ok\"}", cors);
-        } else if (method == "GET" && path == "/status") {
-            send_json(fd, 200, metrics_.format_status_json(), cors);
-        } else if (method == "GET" && path == "/metrics") {
-            send_text(fd, 200, "text/plain; version=0.0.4; charset=utf-8", metrics_.format_prometheus(), cors);
-        } else if (method == "GET" && path == "/v1/models") {
-            send_json(fd, 200, "{\"object\":\"list\",\"data\":[{\"id\":" + json::escape_str(served_name_) + ",\"object\":\"model\"}]}", cors);
-        } else if (method == "POST" && path == "/v1/chat/completions") {
-            try {
-                auto req = json::parse(body);
-                handle_chat(fd, req);
-            } catch (const std::exception& e) {
-                metrics_.on_request_error();
-                fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
-                send_json(fd, 400, std::string("{\"error\":") + json::escape_str(e.what()) + "}");
-            }
-        } else {
-            send_json(fd, 404, "{\"error\":\"not found\"}");
-        }
-        ::close(fd);
+    void log_listening() const override {
+        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s)\n",
+                port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
+                dashboard_enabled_ ? "ON (/dashboard)" : "OFF");
     }
 
 public:
@@ -1816,56 +1621,23 @@ public:
                  std::string otlp_endpoint = "", std::string api_key = "",
                  bool dashboard_enabled = false, std::string dashboard_cors_origin = "",
                  DeepSeekSsdSlotCache* ssd_cache = nullptr)
-        : model_(m),
-          tok_(t),
-          served_name_(std::move(name)),
-          port_(port),
-          api_key_(std::move(api_key)),
-          dashboard_enabled_(dashboard_enabled),
-          dashboard_cors_origin_(std::move(dashboard_cors_origin)),
-          ssd_cache_(ssd_cache),
-          metrics_(served_name_,
+        : HttpServerBase(
+              std::move(name), port, std::move(otlp_endpoint), std::move(api_key),
+              dashboard_enabled, std::move(dashboard_cors_origin),
 #ifdef WARPGRID_METAL
-                   "metal",
+              "metal",
 #else
-                   "cuda",
+              "cuda",
 #endif
-                   m.max_slots, m.max_seq_len, !m.dflash2_dir.empty(),
-                   parse_http_url(otlp_endpoint).valid),
-          otlp_(otlp_endpoint) {}
+              m.max_slots, m.max_seq_len, !m.dflash2_dir.empty()),
+          model_(m),
+          tok_(t),
+          ssd_cache_(ssd_cache) {}
 
-    ~DeepSeekOpenAIServer() {
+    ~DeepSeekOpenAIServer() override {
         stop_worker_ = true;
         sched_cv_.notify_all();
         if (worker_.joinable()) worker_.join();
-    }
-
-    void run() {
-        std::signal(SIGPIPE, SIG_IGN);
-        worker_ = std::thread(&DeepSeekOpenAIServer::worker_loop, this);
-        int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
-        int opt = 1;
-        ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
-        addr.sin_port = htons((uint16_t)port_);
-        if (::bind(sfd, (sockaddr*)&addr, sizeof(addr)) < 0) {
-            throw std::runtime_error("bind failed on port " + std::to_string(port_));
-        }
-        ::listen(sfd, 128);
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s)\n",
-                port_, served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
-                dashboard_enabled_ ? "ON (/dashboard)" : "OFF");
-        while (true) {
-            int cfd = ::accept(sfd, nullptr, nullptr);
-            if (cfd < 0) continue;
-#ifdef SO_NOSIGPIPE
-            int nosig = 1;
-            ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
-#endif
-            std::thread(&DeepSeekOpenAIServer::handle_client, this, cfd).detach();
-        }
     }
 };
 
