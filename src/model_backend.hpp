@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime_profile.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -114,6 +115,7 @@ public:
     virtual bool in_place_prefix_cache() const { return false; }
     virtual bool supports_slot_state_spill() const { return false; }
     virtual uint64_t slot_state_fingerprint() const { return 0; }
+    virtual RuntimeProfile runtime_profile() const { return {}; }
     virtual bool export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) {
         (void)slot_id;
         (void)valid_len;

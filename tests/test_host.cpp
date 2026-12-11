@@ -131,6 +131,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/lifecycle.hpp"
 #include "../src/generic_model.hpp"
 #include "../src/server.hpp"
+#include "../src/deepseek_server.hpp"
 #define WARPGRID_MOBILE_API_IMPLEMENTATION
 #include "../src/android/warpgrid_mobile_api.h"
 #include <arpa/inet.h>
@@ -12047,6 +12048,130 @@ int main() {
         EXPECT_TRUE(cache.has_exact_snapshot(t_new));
         EXPECT_TRUE(cache.has_exact_snapshot(t1024));
         EXPECT_TRUE(!cache.has_exact_snapshot(t_other));
+
+        fs::remove_all(base, ec);
+    });
+    run_test("deepseek_ssd_prefill_boundary_multiturn_chat_and_tools", []() {
+        namespace fs = std::filesystem;
+        std::string base = "/tmp/warpgrid_ds_ssd_boundary_test_" + std::to_string((int)getpid());
+        std::error_code ec;
+        fs::remove_all(base, ec);
+
+        // Build a synthetic DeepSeek-V4.1 tokenizer with the real special tokens + printable ASCII vocab
+        ink::Tokenizer tok;
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        std::vector<std::string> specials = {
+            "<｜begin▁of▁sentence｜>",
+            "<｜end▁of▁sentence｜>",
+            "<｜System｜>",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<think>",
+            "</think>",
+            "<｜DSML｜ calls>",
+            "</｜DSML｜ calls>",
+            "<｜DSML｜ invoke",
+            "</｜DSML｜ invoke>",
+            "<｜DSML｜ parameter",
+            "</｜DSML｜ parameter>"
+        };
+        for (const auto& s : specials) {
+            vocab.push_back(s);
+            token_types.push_back(3);
+        }
+        tok.load_from_vectors(vocab, {}, token_types, 128, 129, ink::ChatFormat::DeepSeek);
+        tok.thinking_id = tok.find_special_or_vocab("<think>", -1);
+        tok.thinking_end_id = tok.find_special_or_vocab("</think>", -1);
+
+        // Turn 1: system + tools + user message (~1200+ tokens so >= 1024)
+        std::string big_ctx;
+        for (int i = 0; i < 60; ++i) big_ctx += "context_line_" + std::to_string(i) + "_abcdef0123456789 ";
+        auto req1 = json::parse(R"({
+            "tools": [{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],
+            "messages": [
+                {"role":"system","content":"You are a coding assistant."},
+                {"role":"user","content":")" + big_ctx + R"("}
+            ]
+        })");
+        std::string s1 = ink::Tokenizer::render_deepseek_chat(req1);
+        auto ids1 = tok.encode(s1);
+        EXPECT_TRUE(ids1.size() >= 1100u);
+
+        int cp = ink::compute_deepseek_ssd_prefill_checkpoint(ids1, tok, 2);
+        EXPECT_TRUE(cp >= 1024);
+        EXPECT_TRUE(cp < (int)ids1.size());
+        EXPECT_EQ(cp % 2, 0);
+        // Should trim only <｜Assistant｜><think> (2 tokens, or 3 if odd length aligned down to 2)
+        EXPECT_TRUE((int)ids1.size() - cp <= 3);
+
+        // Spill the Turn 1 prefill-boundary snapshot to SSD
+        ink::DeepSeekSsdSlotCache cache;
+        cache.init(base, 0xabcdef0123456789ULL, 1.0);
+        std::vector<int32_t> snap_toks(ids1.begin(), ids1.begin() + cp);
+        std::vector<uint8_t> snap_pay(2048, 0x7A);
+        EXPECT_TRUE(cache.save(snap_toks, snap_pay));
+
+        // Turn 2a: assistant reply with DSML tool call (no reasoning_content in history) + tool result
+        auto req2_no_rc = json::parse(R"({
+            "tools": [{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],
+            "messages": [
+                {"role":"system","content":"You are a coding assistant."},
+                {"role":"user","content":")" + big_ctx + R"("},
+                {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"src/main.cpp\"}"}}]},
+                {"role":"tool","tool_call_id":"c1","content":"int main() { return 0; }"}
+            ]
+        })");
+        auto ids2a = tok.encode(ink::Tokenizer::render_deepseek_chat(req2_no_rc));
+        EXPECT_EQ(cache.peek_best_match(ids2a, 1024), cp);
+        std::vector<int32_t> loaded_toks;
+        std::vector<uint8_t> loaded_pay;
+        EXPECT_TRUE(cache.load_best_match(ids2a, loaded_toks, loaded_pay, 1024));
+        EXPECT_EQ((int)loaded_toks.size(), cp);
+        EXPECT_TRUE(loaded_pay == snap_pay);
+
+        // Turn 2b: assistant reply WITH reasoning_content preserved in history
+        auto req2_with_rc = json::parse(R"({
+            "tools": [{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],
+            "messages": [
+                {"role":"system","content":"You are a coding assistant."},
+                {"role":"user","content":")" + big_ctx + R"("},
+                {"role":"assistant","reasoning_content":"Let me inspect main.cpp","content":"Done."},
+                {"role":"user","content":"Now summarize it."}
+            ]
+        })");
+        auto ids2b = tok.encode(ink::Tokenizer::render_deepseek_chat(req2_with_rc));
+        EXPECT_EQ(cache.peek_best_match(ids2b, 1024), cp);
+
+        // Verify RuntimeProfile + KV usage telemetry JSON formatting for DeepSeek dashboard parity
+        ink::ServerMetrics sm("DeepSeek-V4.1-Flash", "cuda", 4, 300000, false, false);
+        ink::RuntimeProfile rp;
+        rp.kv_format = "FP8-SWA+CSA2";
+        rp.kv_compression_ratio = 15.5;
+        rp.kv_bytes_per_token = 2640.0;
+        rp.kv_total_mib = 4400.0;
+        rp.weight_format = "EXL3 (TP=2)";
+        rp.model_load_s = 12.3;
+        rp.gpu_name = "2x NVIDIA GB10";
+        rp.vram_total_mib = 262144.0;
+        rp.total_experts = 384;
+        rp.ssd_cache_enabled = true;
+        rp.ssd_cache_dirs = 1;
+        rp.prefix_snapshots = 3;
+        sm.set_runtime_profile(rp);
+        sm.update_kv_usage(500, 18752);
+        auto st_json = json::parse(sm.format_status_json());
+        EXPECT_TRUE(st_json["runtime_profile"]["available"].as_bool(false));
+        EXPECT_EQ(st_json["runtime_profile"]["kv_format"].as_str(), std::string("FP8-SWA+CSA2"));
+        EXPECT_EQ(st_json["runtime_profile"]["weight_format"].as_str(), std::string("EXL3 (TP=2)"));
+        EXPECT_EQ(st_json["runtime_profile"]["prefix_snapshots"].as_int(0), 3);
+        EXPECT_TRUE(st_json["runtime_profile"]["ssd_cache_enabled"].as_bool(false));
+        EXPECT_EQ(st_json["kv_cache"]["blocks_used"].as_int(0), 500);
+        EXPECT_EQ(st_json["kv_cache"]["blocks_total"].as_int(0), 18752);
 
         fs::remove_all(base, ec);
     });

@@ -27,6 +27,41 @@
 
 namespace ink {
 
+// Compute the stable prefill-boundary checkpoint for persistent SSD spill.
+// Strips trailing assistant-turn opener tokens that change when re-rendered as history on the next turn
+// (e.g. `<｜Assistant｜><think>` -> `<｜Assistant｜></think>...` in DeepSeek-V4.1, or `<think>\n` in R1)
+// and aligns down to comp_ratio_align so CSA2 partial tails are clean.
+inline int compute_deepseek_ssd_prefill_checkpoint(const std::vector<int32_t>& prompt_ids,
+                                                   const Tokenizer& tok,
+                                                   int comp_ratio_align = 1) {
+    int plen = (int)prompt_ids.size();
+    if (plen <= 2) return 0;
+
+    static const std::string kDsAsstTag = "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>";
+    int end = plen;
+    int trimmed = 0;
+    while (end > 1 && trimmed < 4) {
+        int32_t tid = prompt_ids[(size_t)(end - 1)];
+        std::string s = tok.decode_token(tid, false);
+        bool is_asst = (s == kDsAsstTag);
+        bool unstable = is_asst ||
+            (tok.thinking_id >= 0 && tid == tok.thinking_id) ||
+            (tok.thinking_end_id >= 0 && tid == tok.thinking_end_id) ||
+            s == "<think>" || s == "</think>" ||
+            (!s.empty() && s.find_first_not_of(" \t\r\n") == std::string::npos);
+        if (!unstable) break;
+        --end;
+        ++trimmed;
+        if (is_asst) break;
+    }
+    if (end == plen) end = plen - 1;
+    int align = std::max(1, comp_ratio_align);
+    if (align > 1) {
+        end = (end / align) * align;
+    }
+    return (end > 0 && end < plen) ? end : 0;
+}
+
 class DeepSeekOpenAIServer {
     ModelBackend& model_;
     Tokenizer& tok_;
@@ -60,6 +95,7 @@ class DeepSeekOpenAIServer {
         bool can_commit_ds = false;
         int cp_shared = 0;
         int cp_end = 0;
+        int cp_ssd = 0;
         int generated = 0;
         int32_t last_tok = 0;
         bool dspark_ready = false;
@@ -224,6 +260,46 @@ class DeepSeekOpenAIServer {
             return true;
         };
 
+        auto publish_kv_usage = [&]() {
+            if (slot_pc_info.enabled) {
+                int blocks_per_slot = (model_.max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
+                int total_blocks = max_slots * blocks_per_slot;
+                int used_blocks = 0;
+                for (int s = 0; s < max_slots; ++s) {
+                    int tok_len = (int)slot_pc.slot_len(s);
+                    for (const auto& ar : active) {
+                        if (ar->slot_id == s && ar->pos > tok_len) tok_len = ar->pos;
+                    }
+                    if (tok_len > 0) {
+                        used_blocks += std::min(blocks_per_slot, (tok_len + kKvBlockSize - 1) / kKvBlockSize);
+                    }
+                }
+                metrics_.update_kv_usage(used_blocks, total_blocks);
+            } else if (model_.num_kv_blocks > 0) {
+                int used_blocks = 0;
+                for (int s = 0; s < max_slots; ++s) {
+                    if (slot_used[s]) used_blocks += (int)slot_blocks[s].size();
+                }
+                metrics_.update_kv_usage(used_blocks, model_.num_kv_blocks);
+            }
+        };
+
+        auto publish_runtime_profile = [&]() {
+            RuntimeProfile rp = model_.runtime_profile();
+            if (ssd_cache_ != nullptr && ssd_cache_->enabled()) {
+                rp.ssd_cache_enabled = true;
+                rp.ssd_cache_dirs = ssd_cache_->num_dirs();
+                rp.prefix_snapshots = (int)ssd_cache_->entry_count();
+            } else {
+                rp.prefix_snapshots = model_.num_snapshots;
+            }
+            if (!rp.kv_format.empty() || !rp.gpu_name.empty() || rp.ssd_cache_enabled) {
+                metrics_.set_runtime_profile(rp);
+            }
+        };
+        publish_runtime_profile();
+        publish_kv_usage();
+
         auto publish_slot = [&](const std::shared_ptr<RequestState>& r) {
             SlotTelemetry st;
             st.slot_id = r->slot_id;
@@ -233,12 +309,14 @@ class DeepSeekOpenAIServer {
             st.generated = r->generated;
             st.dflash2_active = r->dspark_ready && !model_.dflash2_dir.empty();
             metrics_.update_slot(st);
+            publish_kv_usage();
         };
         auto release_slot = [&](int sid) {
             prefix_cache.release_slot_blocks(slot_blocks[sid]);
             if (slot_pc_info.enabled) slot_pc.touch_slot(sid);
             slot_used[sid] = false;
             metrics_.clear_slot(sid);
+            publish_kv_usage();
         };
 
         static constexpr int kSsdMinSpillTokens = 1024;
@@ -265,6 +343,7 @@ class DeepSeekOpenAIServer {
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 fprintf(stderr, "[warpgrid-ssd] spilled slot %d: %d tokens (%.1f MiB) in %.1f ms\n",
                         sid, valid_len, (double)payload.size() / (1024.0 * 1024.0), ms);
+                publish_runtime_profile();
             }
         };
 
@@ -563,6 +642,13 @@ class DeepSeekOpenAIServer {
                 r->cp_end = (need_cp_split && plen > kKvBlockSize)
                     ? (((plen - 1) / kKvBlockSize) * kKvBlockSize) : 0;
                 if (r->cp_end <= r->pos) r->cp_end = 0;
+                r->cp_ssd = 0;
+                if (ssd_spill_enabled && plen >= kSsdMinSpillTokens && (plen - r->pos) >= kSsdMinGainTokens) {
+                    int cand = compute_deepseek_ssd_prefill_checkpoint(r->prompt_ids, tok_, slot_pc_info.comp_ratio_align);
+                    if (cand >= kSsdMinSpillTokens && cand > r->pos && cand < plen) {
+                        r->cp_ssd = cand;
+                    }
+                }
                 r->prefill_initialized = true;
                 ++idx;
             }
@@ -573,7 +659,7 @@ class DeepSeekOpenAIServer {
                 for (size_t idx = 0; idx < active.size() && bp_idx.size() < 16; ++idx) {
                     const auto& r = active[idx];
                     if (r->prefill_done || r->cancelled || !r->prefill_initialized) continue;
-                    if (r->temperature > 0.0f || r->cp_shared > 0 || r->cp_end > 0) continue;
+                    if (r->temperature > 0.0f || r->cp_shared > 0 || r->cp_end > 0 || r->cp_ssd > 0) continue;
                     int plen = (int)r->prompt_ids.size();
                     int rem = plen - r->pos;
                     if (rem <= 0 || plen > 512) continue;
@@ -659,6 +745,8 @@ class DeepSeekOpenAIServer {
                     n = r->cp_shared - p;
                 } else if (r->cp_end > 0 && p < r->cp_end && p + n > r->cp_end) {
                     n = r->cp_end - p;
+                } else if (r->cp_ssd > 0 && p < r->cp_ssd && p + n > r->cp_ssd) {
+                    n = r->cp_ssd - p;
                 }
                 bool last = (p + n == plen);
                 int32_t first_tok = 0;
@@ -686,6 +774,11 @@ class DeepSeekOpenAIServer {
                 p += n;
                 r->pos = p;
                 publish_slot(r);
+
+                if (r->cp_ssd > 0 && p == r->cp_ssd) {
+                    try_spill_slot(r->slot_id);
+                    r->cp_ssd = 0;
+                }
 
                 if ((r->cp_shared > 0 && p == r->cp_shared) || (r->cp_end > 0 && p == r->cp_end)) {
                     int32_t sid = prefix_cache.alloc_snapshot();

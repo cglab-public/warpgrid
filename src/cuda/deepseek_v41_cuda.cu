@@ -304,6 +304,9 @@ struct DeepSeekV41Model::Impl {
     size_t kv_ring_cap = 0;
     size_t comp_raw_cap = 0;
     uint64_t model_fingerprint = 0;
+    double model_load_s = 0.0;
+    std::string gpu_name;
+    double vram_total_mib = 0.0;
     std::vector<std::vector<int32_t>> slot_tok_history;
     CudaDsparkState dspark;
 
@@ -2975,6 +2978,7 @@ void DeepSeekV41Model::load_tokenizer(Tokenizer& tok) const {
 }
 
 void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_chunk, int n_slots) {
+    const auto t_load0 = std::chrono::steady_clock::now();
     if (tp_size > 1) {
         int ndev = 0;
         if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 1) {
@@ -4113,6 +4117,20 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
 
     size_t free_after = 0, total_after = 0;
     cudaMemGetInfo(&free_after, &total_after);
+    {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            impl_->gpu_name = (tp_size > 1)
+                ? (std::to_string(tp_size) + "x " + prop.name)
+                : std::string(prop.name);
+            impl_->vram_total_mib = ((double)prop.totalGlobalMem * (double)std::max(1, tp_size)) / (1024.0 * 1024.0);
+        } else if (total_after > 0) {
+            impl_->vram_total_mib = ((double)total_after * (double)std::max(1, tp_size)) / (1024.0 * 1024.0);
+        }
+        impl_->model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+    }
     fprintf(stderr, "[warpgrid] Loaded DeepSeek-V4.1 CUDA (%s) rank=%d/%d: %d layers, D=%d, H=%d, hc=%d, E=%d (local=%u..%u, top-%d), slots=%d, max_seq=%d, engram=%s, free_mem=%.1f/%.1fGiB\n",
             cfg.arch.c_str(), tp_rank, tp_size, cfg.num_hidden_layers, cfg.hidden_size, cfg.num_attention_heads,
             cfg.hc_mult, cfg.n_routed_experts, impl_->ep_plan.e_start, impl_->ep_plan.e_start + impl_->ep_plan.e_count,
@@ -4295,6 +4313,50 @@ bool DeepSeekV41Model::supports_slot_state_spill() const {
 
 uint64_t DeepSeekV41Model::slot_state_fingerprint() const {
     return impl_->model_fingerprint;
+}
+
+RuntimeProfile DeepSeekV41Model::runtime_profile() const {
+    RuntimeProfile rp{};
+    const bool is_fp8 = (cfg.head_dim == 512);
+    rp.kv_format = is_fp8 ? "FP8-SWA+CSA2" : "F16-SWA+CSA2";
+    const size_t kv_row_bytes = is_fp8
+        ? ((size_t)cfg.head_dim * sizeof(uint8_t) + 8u * sizeof(float))
+        : ((size_t)cfg.head_dim * sizeof(uint16_t));
+
+    // Context-scaling KV bytes/token (CSA2 compressed KV + indexer keys) and total allocated KV footprint.
+    double bytes_per_tok = 0.0;
+    size_t kv_per_slot = (size_t)cfg.num_hidden_layers * impl_->kv_ring_cap * kv_row_bytes;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        int ratio = cfg.compress_ratio_for(l);
+        if (ratio > 0 && l < (int)cfg.kv_src.size() && cfg.kv_src[(size_t)l] == l) {
+            size_t max_comp = (size_t)(max_seq_len / ratio) + 16u;
+            size_t block_bytes = kv_row_bytes + (size_t)cfg.index_head_dim * sizeof(float);
+            bytes_per_tok += (double)block_bytes / (double)ratio;
+            kv_per_slot += impl_->comp_raw_cap * (size_t)cfg.head_dim * sizeof(float) * (ratio > 1 ? 2u : 1u);
+            kv_per_slot += max_comp * block_bytes;
+        }
+    }
+    if (bytes_per_tok <= 0.0) {
+        bytes_per_tok = (double)((size_t)cfg.num_hidden_layers * kv_row_bytes);
+    }
+    double bf16_baseline_bpt = (double)((size_t)cfg.num_hidden_layers * (size_t)cfg.head_dim * sizeof(uint16_t));
+    rp.kv_bytes_per_token = bytes_per_tok;
+    rp.kv_compression_ratio = (bytes_per_tok > 0.0) ? (bf16_baseline_bpt / bytes_per_tok) : 1.0;
+    rp.kv_total_mib = ((double)kv_per_slot * (double)std::max(1, max_slots)) / (1024.0 * 1024.0);
+    rp.weight_format = impl_->is_exl3
+        ? (tp_size > 1 ? ("EXL3 (TP=" + std::to_string(tp_size) + ")") : "EXL3")
+        : (tp_size > 1 ? ("GGUF (TP=" + std::to_string(tp_size) + ")") : "GGUF");
+    rp.model_load_s = impl_->model_load_s;
+    rp.gpu_name = impl_->gpu_name;
+    rp.vram_total_mib = impl_->vram_total_mib;
+    rp.total_experts = cfg.n_routed_experts;
+    rp.cpu_threads = (int)std::thread::hardware_concurrency();
+#if defined(__aarch64__) || defined(_M_ARM64)
+    rp.cpu_isa = "NEON";
+#elif defined(__AVX2__)
+    rp.cpu_isa = "AVX2";
+#endif
+    return rp;
 }
 
 bool DeepSeekV41Model::export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) {

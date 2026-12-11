@@ -1541,6 +1541,11 @@ public:
         return entries_.size();
     }
 
+    int num_dirs() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return (int)dirs_.size();
+    }
+
     uint64_t total_bytes() const {
         std::lock_guard<std::mutex> lk(mu_);
         return total_bytes_;
