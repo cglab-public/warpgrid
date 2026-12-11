@@ -1,6 +1,8 @@
 #pragma once
 #include "runtime_profile.hpp"
+#include "sampling.hpp"
 #include <cstdint>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -239,6 +241,102 @@ public:
     }
 
     virtual void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) = 0;
+
+    virtual bool supports_sampled_verify() const { return false; }
+
+    virtual void draft_tokens_sampled(
+        int32_t anchor_tok, int anchor_pos, int num_draft,
+        float temp, float top_p, std::mt19937& rng,
+        int32_t* h_out_drafts, DraftTokenDist* h_out_q = nullptr,
+        float* h_out_probs = nullptr, int slot_id = 0) {
+        (void)temp; (void)top_p; (void)rng;
+        draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
+        if (h_out_q) {
+            for (int i = 0; i < num_draft; ++i) {
+                h_out_q[i].count = 1;
+                h_out_q[i].probs[0] = 1.0f;
+                h_out_q[i].ids[0] = h_out_drafts[i];
+                h_out_q[i].pre_conf = 0.5f;
+            }
+        }
+        if (h_out_probs) {
+            for (int i = 0; i < num_draft; ++i) h_out_probs[i] = 0.5f;
+        }
+    }
+
+    virtual void draft_tokens_batch_sampled(
+        const int32_t* anchor_toks, const int32_t* anchor_pos,
+        const int32_t* slots, int S, int num_draft,
+        const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        int32_t* h_out_drafts, DraftTokenDist* h_out_q = nullptr,
+        float* h_out_probs = nullptr) {
+        for (int s = 0; s < S; ++s) {
+            draft_tokens_sampled(
+                anchor_toks[s], anchor_pos[s], num_draft,
+                temps ? temps[s] : 0.0f, top_ps ? top_ps[s] : 1.0f, *rngs[s],
+                h_out_drafts + s * num_draft,
+                h_out_q ? (h_out_q + s * num_draft) : nullptr,
+                h_out_probs ? (h_out_probs + s * num_draft) : nullptr,
+                slots[s]);
+        }
+    }
+
+    virtual SpecVerifyResult forward_verify_sampled(
+        const int32_t* h_tokens, int T, int start_pos,
+        float temp, float top_p, std::mt19937& rng,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
+        int slot_id = 0) {
+        (void)draft_dists;
+        SpecVerifyResult res{};
+        if (T <= 0) return res;
+        std::vector<float> logits;
+        if (T == 1) {
+            forward_logits(h_tokens, 1, start_pos, logits, slot_id);
+            res.next_token = (temp > 0.0f) ? sample_token(logits, temp, top_p, rng) : argmax_token(logits.data(), (int)logits.size());
+            return res;
+        }
+        for (int i = 0; i < T - 1; ++i) {
+            forward_logits(h_tokens + i, 1, start_pos + i, logits, slot_id);
+            int32_t tok = (temp > 0.0f) ? sample_token(logits, temp, top_p, rng) : argmax_token(logits.data(), (int)logits.size());
+            if (tok == h_tokens[i + 1]) {
+                ++res.accepted;
+            } else {
+                res.next_token = tok;
+                return res;
+            }
+        }
+        forward_logits(h_tokens + T - 1, 1, start_pos + T - 1, logits, slot_id);
+        res.next_token = (temp > 0.0f) ? sample_token(logits, temp, top_p, rng) : argmax_token(logits.data(), (int)logits.size());
+        return res;
+    }
+
+    virtual void forward_batch_verify_sampled(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int L,
+        const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists,
+        SpecVerifyResult* h_out_results) {
+        for (int b = 0; b < B; ++b) {
+            h_out_results[b] = forward_verify_sampled(
+                h_tokens + b * L, L, h_positions[b],
+                temps ? temps[b] : 0.0f, top_ps ? top_ps[b] : 1.0f, *rngs[b],
+                draft_dists ? draft_dists[b] : nullptr, h_slots[b]);
+        }
+    }
+
+    virtual void forward_batch_decode_sampled(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        int32_t* h_out_tokens) {
+        std::vector<float> logits;
+        for (int b = 0; b < B; ++b) {
+            forward_logits(h_tokens + b, 1, h_positions[b], logits, h_slots[b]);
+            float t = temps ? temps[b] : 0.0f;
+            float p = top_ps ? top_ps[b] : 1.0f;
+            h_out_tokens[b] = (t > 0.0f) ? sample_token(logits, t, p, *rngs[b])
+                                         : argmax_token(logits.data(), (int)logits.size());
+        }
+    }
 
     virtual void reset_profile() {}
     virtual void print_profile() const {}
