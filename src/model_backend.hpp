@@ -168,8 +168,8 @@ public:
         draft_tokens(anchor_tok, anchor_pos, max_draft, h_out_drafts, slot_id);
         return max_draft;
     }
-    virtual int select_draft_k_from_probs(const float* probs, int B, int slot_id = 0) {
-        (void)probs; (void)slot_id;
+    virtual int select_draft_k_from_probs(const float* probs, int B, int slot_id = 0, int seq_pos = 0) {
+        (void)probs; (void)slot_id; (void)seq_pos;
         return B;
     }
     virtual bool forward_verify_commit_draft(const int32_t* h_verify_in, int T, int start_pos, int next_B,
@@ -234,8 +234,15 @@ public:
         (void)pos_idx;
         return raw_p;
     }
-    virtual void record_dspark_feedback(const float* probs, int drafted, int accepted, int slot_id = 0, double round_ms = 0.0) {
+    virtual void record_dspark_feedback(const float* probs, int drafted, int accepted, int slot_id = 0,
+                                        double round_ms = 0.0, int batch_size = 1, int total_rows = 0,
+                                        int seq_pos = 0, bool update_latency_ewma = true) {
         (void)probs; (void)drafted; (void)accepted; (void)slot_id; (void)round_ms;
+        (void)batch_size; (void)total_rows; (void)seq_pos; (void)update_latency_ewma;
+    }
+    virtual double estimate_dspark_round_ms(int batch_size, int total_rows, int seq_pos, double prior_ms) const {
+        (void)batch_size; (void)total_rows; (void)seq_pos;
+        return prior_ms;
     }
 
     virtual void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) = 0;

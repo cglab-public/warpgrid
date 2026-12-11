@@ -3,6 +3,7 @@
 #include "kernels_exl3.cuh"
 #include "kernels_gguf.cuh"
 #include "../ds_tp_comm.hpp"
+#include "../prefix_cache.hpp"
 #include "../safetensors.hpp"
 #include "../ssd_prefix_cache.hpp"
 #include <cuda_fp16.h>
@@ -367,6 +368,7 @@ struct DeepSeekV41Model::Impl {
         double rate_ms[kMaxSlots][kRateWin] = {};
         int rate_len[kMaxSlots] = {};
         int rate_head[kMaxSlots] = {};
+        AdaptiveKLatencyTracker latency_ewma{AdaptiveKLatencyTracker::kDefaultAlpha};
 
         void reset_slot(int slot_id) {
             if (slot_id >= 0 && slot_id < kMaxSlots) {
@@ -7371,10 +7373,27 @@ float DeepSeekV41Model::calibrate_dspark_prob(int pos_idx, float raw_p) const {
     return impl_->dspark_cal.calibrate(pos_idx, raw_p);
 }
 
-void DeepSeekV41Model::record_dspark_feedback(const float* probs, int drafted, int accepted, int slot_id, double round_ms) {
+void DeepSeekV41Model::record_dspark_feedback(const float* probs, int drafted, int accepted, int slot_id,
+                                              double round_ms, int batch_size, int total_rows,
+                                              int seq_pos, bool update_latency_ewma) {
     if (drafted < 0) return;
-    if (round_ms <= 0.0) {
-        bool pruned = (router_top_p < 1.0f);
+    const bool has_measured_ms = (round_ms > 0.0 && std::isfinite(round_ms));
+    const bool pruned = (router_top_p < 1.0f);
+    if (has_measured_ms && update_latency_ewma) {
+        int b = std::max(1, batch_size);
+        int rows = (total_rows > 0) ? total_rows : (drafted + 1);
+        int ctx_bucket = adaptive_k_ctx_bucket(seq_pos);
+        double prior_ms = 0.0;
+        if (b == 1) {
+            prior_ms = supports_dspark_tree()
+                ? dspark_c1_tree_prior_round_ms(rows, pruned, impl_->dspark.tp_sharded)
+                : dspark_c1_linear_prior_round_ms(rows, pruned, impl_->dspark.tp_sharded);
+        } else {
+            prior_ms = dspark_batch_prior_round_ms(b, rows, pruned);
+        }
+        impl_->dspark_cal.latency_ewma.observe(b, rows, ctx_bucket, round_ms, prior_ms);
+    }
+    if (!has_measured_ms) {
         double verify_base = pruned ? 23.0 : 25.0;
         double verify_slope = pruned ? 3.5 : 4.0;
         double draft_ms = impl_->dspark.tp_sharded ? 3.7 : 5.5;
@@ -7387,7 +7406,12 @@ void DeepSeekV41Model::record_dspark_feedback(const float* probs, int drafted, i
     impl_->dspark_cal.record(p, drafted, accepted, slot_id, round_ms);
 }
 
-int DeepSeekV41Model::select_draft_k_from_probs(const float* probs, int B, int slot_id) {
+double DeepSeekV41Model::estimate_dspark_round_ms(int batch_size, int total_rows, int seq_pos, double prior_ms) const {
+    return impl_->dspark_cal.latency_ewma.estimate_ms(
+        std::max(1, batch_size), std::max(1, total_rows), adaptive_k_ctx_bucket(seq_pos), prior_ms);
+}
+
+int DeepSeekV41Model::select_draft_k_from_probs(const float* probs, int B, int slot_id, int seq_pos) {
     if (!impl_->dspark.loaded || B <= 0 || slot_id < 0 || slot_id >= max_slots) return 0;
     if (!has_dspark_confidence() || probs == nullptr) return B;
     if (slot_id >= 0 && slot_id < Impl::DsparkCalib::kMaxSlots) {
@@ -7395,22 +7419,22 @@ int DeepSeekV41Model::select_draft_k_from_probs(const float* probs, int B, int s
         for (int j = 0; j < n; ++j) impl_->dspark_cal.last_probs[slot_id][j] = probs[j];
     }
     bool pruned = (router_top_p < 1.0f);
-    double kDraftMs = impl_->dspark.tp_sharded ? 3.5 : 5.5;
-    double kVerifyBaseMs = pruned ? 22.0 : 24.0;
-    double kVerifySlopeMs = pruned ? 3.4 : 3.9;
+    int ctx_bucket = adaptive_k_ctx_bucket(seq_pos);
     double slot_rate = 0.0;
     bool has_rate = impl_->dspark_cal.slot_rate(slot_id, slot_rate);
 
     double surv = 1.0;
     double exp_toks = 1.0;
     int best_k = 0;
-    double c0 = kDraftMs + kVerifyBaseMs + kVerifySlopeMs;
+    double c0 = impl_->dspark_cal.latency_ewma.estimate_ms(
+        1, 1, ctx_bucket, dspark_c1_linear_prior_round_ms(1, pruned, impl_->dspark.tp_sharded));
     double best_obj = has_rate ? (exp_toks - slot_rate * c0) : (exp_toks / c0);
     for (int k = 1; k <= B; ++k) {
         double q = (double)impl_->dspark_cal.calibrate(k - 1, probs[k - 1]);
         surv *= q;
         exp_toks += surv;
-        double cost_ms = kDraftMs + kVerifyBaseMs + kVerifySlopeMs * (double)(k + 1);
+        double cost_ms = impl_->dspark_cal.latency_ewma.estimate_ms(
+            1, k + 1, ctx_bucket, dspark_c1_linear_prior_round_ms(k + 1, pruned, impl_->dspark.tp_sharded));
         double obj = has_rate ? (exp_toks - slot_rate * cost_ms) : (exp_toks / cost_ms);
         if (obj > best_obj + 1e-6) {
             best_obj = obj;
@@ -7429,7 +7453,7 @@ int DeepSeekV41Model::draft_tokens_adaptive(int32_t anchor_tok, int anchor_pos, 
     }
     float probs[16] = {};
     draft_tokens_with_conf(anchor_tok, anchor_pos, B, h_out_drafts, probs, slot_id);
-    return select_draft_k_from_probs(probs, B, slot_id);
+    return select_draft_k_from_probs(probs, B, slot_id, anchor_pos);
 }
 
 bool DeepSeekV41Model::forward_verify_commit_draft(const int32_t* h_verify_in, int T, int start_pos, int next_B,
@@ -7543,11 +7567,7 @@ ModelBackend::DraftTreePlan DeepSeekV41Model::select_draft_tree(
                       (anchor_pos + 6 <= max_seq_len);
 
     bool pruned = (router_top_p < 1.0f);
-    // Empirically measured concave round latency (ms) by verify width T=1..6 (includes chained draft).
-    static constexpr double kPrunedMs[7] = {0.0, 27.3, 31.0, 34.5, 37.7, 40.6, 43.3};
-    static constexpr double kExactMs[7]  = {0.0, 29.2, 33.6, 37.8, 41.2, 44.3, 47.0};
-    const double* round_ms_tbl = pruned ? kPrunedMs : kExactMs;
-    double extra_draft_ms = impl_->dspark.tp_sharded ? 0.0 : 2.9;
+    int ctx_bucket = adaptive_k_ctx_bucket(anchor_pos);
     double dup_ms = 0.05; // GPU-chained sibling wins only pay ~10us main-KV compaction
     double slot_rate = 0.0;
     bool has_rate = impl_->dspark_cal.slot_rate(slot_id, slot_rate);
@@ -7632,7 +7652,9 @@ ModelBackend::DraftTreePlan DeepSeekV41Model::select_draft_tree(
             e += picked[m - 1].p;
             if (picked[m - 1].kind == 1u) ++dups;
         }
-        double ms = round_ms_tbl[m + 1] + extra_draft_ms + dup_ms * (double)dups;
+        double prior_ms = dspark_c1_tree_prior_round_ms(m + 1, pruned, impl_->dspark.tp_sharded);
+        double base_ms = impl_->dspark_cal.latency_ewma.estimate_ms(1, m + 1, ctx_bucket, prior_ms);
+        double ms = base_ms + dup_ms * (double)dups;
         double obj = has_rate ? (e - slot_rate * ms) : (e / ms);
         if (obj > best_obj + 1e-9) {
             best_obj = obj;

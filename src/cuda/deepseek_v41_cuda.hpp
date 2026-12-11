@@ -57,7 +57,7 @@ struct DeepSeekV41Model : public ModelBackend {
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0) override;
     void draft_tokens_with_conf(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, float* h_out_probs, int slot_id = 0);
     int draft_tokens_adaptive(int32_t anchor_tok, int anchor_pos, int max_draft, int32_t* h_out_drafts, int slot_id = 0) override;
-    int select_draft_k_from_probs(const float* probs, int B, int slot_id = 0) override;
+    int select_draft_k_from_probs(const float* probs, int B, int slot_id = 0, int seq_pos = 0) override;
     bool forward_verify_commit_draft(const int32_t* h_verify_in, int T, int start_pos, int next_B,
                                      int32_t* h_verify_out, int32_t* h_next_drafts,
                                      float* h_next_probs, int slot_id = 0) override;
@@ -76,7 +76,10 @@ struct DeepSeekV41Model : public ModelBackend {
                                           float h_next_sib_probs[5], int slot_id = 0) override;
     void compact_tree_kv_and_commit_dspark(int slot_id, int anchor_pos, int src_off, int acc_len, int dst_off = 1) override;
     float calibrate_dspark_prob(int pos_idx, float raw_p) const override;
-    void record_dspark_feedback(const float* probs, int drafted, int accepted, int slot_id = 0, double round_ms = 0.0) override;
+    void record_dspark_feedback(const float* probs, int drafted, int accepted, int slot_id = 0,
+                                double round_ms = 0.0, int batch_size = 1, int total_rows = 0,
+                                int seq_pos = 0, bool update_latency_ewma = true) override;
+    double estimate_dspark_round_ms(int batch_size, int total_rows, int seq_pos, double prior_ms) const override;
     void draft_tokens_batch(const int32_t* anchor_toks, const int32_t* anchor_pos,
                             const int32_t* slots, int S, int num_draft, int32_t* h_out_drafts) override;
     void draft_tokens_batch_with_conf(const int32_t* anchor_toks, const int32_t* anchor_pos,

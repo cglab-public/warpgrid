@@ -202,6 +202,8 @@ class OpenAIServer : public HttpServerBase {
             return false;
         };
 
+        VcapCostTracker vcap_cost_tracker;
+
         while (!stop_worker_) {
             // 1. Admit pending requests into free slots using cross-slot paged RadixPrefixCache!
             {
@@ -767,6 +769,7 @@ class OpenAIServer : public HttpServerBase {
 #endif
                 static const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
                 int verify_k = cur_k;
+                auto t_vcap0 = std::chrono::steady_clock::now();
                 if (is_df2 && r->temperature > 0.0f) {
                     DFlash2SelectParams sel_p{};
                     sel_p.inv_temp = 1.0f / r->temperature;
@@ -781,7 +784,7 @@ class OpenAIServer : public HttpServerBase {
                     } else if (vcap_enabled && cur_k > 1) {
                         float confs[8];
                         for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
-                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size);
+                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size, &vcap_cost_tracker);
                     }
                     q_vec = draft_token_dists_to_vec(h_q_dists, verify_k);
                     q_ptr = &q_vec;
@@ -792,7 +795,7 @@ class OpenAIServer : public HttpServerBase {
                     } else if (vcap_enabled && cur_k > 1) {
                         float confs[8];
                         for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
-                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size);
+                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size, &vcap_cost_tracker);
                     }
                 } else {
                     verify_k = try_draft_tokens_compat(model_, r->last_tok, r->pos, cur_k, drafts, 0);
@@ -836,6 +839,11 @@ class OpenAIServer : public HttpServerBase {
                 }
                 model_.commit_dspark_context(emitted, r->pos);
                 slot_dspark_written[r->slot_id] = r->pos + emitted;
+                if (is_df2) {
+                    double round_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_vcap0).count();
+                    vcap_cost_tracker.observe(1, verify_k + 1, r->pos, round_ms, model_.tp_size);
+                }
 
                 bool done = false;
                 for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
@@ -935,6 +943,7 @@ class OpenAIServer : public HttpServerBase {
 #endif
                     static const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
                     int draft_k_batch = is_df2 ? std::min(model_.draft_k, std::max(batch_k, 1)) : batch_k;
+                    auto t_vcap_batch0 = std::chrono::steady_clock::now();
                     if (is_df2 && B > 1) {
                         model_.draft_tokens_batch(
                             h_anchors, h_pos, h_slots, B, draft_k_batch,
@@ -948,7 +957,7 @@ class OpenAIServer : public HttpServerBase {
                                     confs[(size_t)b * draft_k_batch + j] = h_batch_q[(size_t)b * draft_k_batch + j].pre_conf;
                                 }
                             }
-                            int vk = select_vcap_verify_k(B, batch_k, eff_rem, model_.max_batch_tokens, confs, draft_k_batch, max_seq_pos, model_.tp_size);
+                            int vk = select_vcap_verify_k(B, batch_k, eff_rem, model_.max_batch_tokens, confs, draft_k_batch, max_seq_pos, model_.tp_size, &vcap_cost_tracker);
                             batch_k = select_adaptive_batch_verify_k(is_df2, B, vk);
                         } else {
                             batch_k = select_adaptive_batch_verify_k(is_df2, B, batch_k);
@@ -996,7 +1005,7 @@ class OpenAIServer : public HttpServerBase {
                                         confs[(size_t)b * draft_k_batch + j] = h_batch_q[(size_t)b * draft_k_batch + j].pre_conf;
                                     }
                                 }
-                                batch_k = select_vcap_verify_k(B, draft_k_batch, eff_rem, model_.max_batch_tokens, confs, draft_k_batch, max_seq_pos);
+                                batch_k = select_vcap_verify_k(B, draft_k_batch, eff_rem, model_.max_batch_tokens, confs, draft_k_batch, max_seq_pos, model_.tp_size, &vcap_cost_tracker);
                             }
                             L = batch_k + 1;
                         }
@@ -1118,6 +1127,11 @@ class OpenAIServer : public HttpServerBase {
                     }
                     if (c_n > 0) {
                         model_.commit_dspark_context_batch(c_counts, c_starts, c_slots, c_aux_offs, c_n);
+                    }
+                    if (is_df2) {
+                        double round_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_vcap_batch0).count();
+                        vcap_cost_tracker.observe(B, L, max_seq_pos, round_ms, model_.tp_size);
                     }
                     continue;
                     }

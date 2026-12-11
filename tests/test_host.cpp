@@ -12369,6 +12369,178 @@ int main() {
         EXPECT_EQ(ns_json["choices"].arr.at(0)["message"]["content"].as_str(), std::string("Hi \xF0\x9F\x91\x8B!"));
         EXPECT_EQ(ns_json["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
     });
+    run_test("test_slot_prefix_cache_dspark_exact_tail_reuse", []() {
+        ink::SlotPrefixCache pc;
+        pc.init(4, 8192, 128, 2, 128);
+        std::vector<bool> used(4, false);
+        std::vector<bool> ds_valid(4, false);
+        std::vector<int> ds_written(4, 0);
+
+        // Turn 1: prefill & commit 25,000 tokens on slot 0 with valid DSpark state
+        std::vector<int32_t> turn1(25000);
+        for (size_t i = 0; i < turn1.size(); ++i) turn1[i] = (int32_t)(1000 + i);
+        pc.on_admit(0, 0);
+        pc.record_tokens(0, 0, turn1.data(), (int)turn1.size());
+        ds_valid[0] = true;
+        ds_written[0] = 25000;
+
+        // 1. Exact-tail reuse: 25,000 cached + 20 new -> replays ONLY 20 tokens, no reset_dspark_cache!
+        std::vector<int32_t> turn2_exact = turn1;
+        for (int i = 0; i < 20; ++i) turn2_exact.push_back(700000 + i);
+        auto sel_exact = pc.select_slot(turn2_exact, used, 4, true, &ds_valid, &ds_written);
+        EXPECT_EQ(sel_exact.slot_id, 0);
+        EXPECT_EQ(sel_exact.hit_tokens, 25000);
+        EXPECT_TRUE(sel_exact.dspark_reusable);
+        EXPECT_EQ((int)turn2_exact.size() - sel_exact.hit_tokens, 20);
+        EXPECT_EQ(pc.peek_best_hit(turn2_exact, used, 4, true, &ds_valid, &ds_written), 25000);
+
+        // 2. Divergent history fallback: diverges at 24,990 + 20 new -> raw_hit != ds_written -> 128-tok replay!
+        std::vector<int32_t> turn2_div(turn1.begin(), turn1.begin() + 24990);
+        for (int i = 0; i < 20; ++i) turn2_div.push_back(800000 + i);
+        auto sel_div = pc.select_slot(turn2_div, used, 4, true, &ds_valid, &ds_written);
+        EXPECT_EQ(sel_div.slot_id, 0);
+        EXPECT_TRUE(!sel_div.dspark_reusable);
+        EXPECT_EQ(sel_div.hit_tokens, 24882); // (25010 - 128) aligned to 2
+        EXPECT_EQ((int)turn2_div.size() - sel_div.hit_tokens, 128);
+
+        // 3. raw_hit == prompt.size() edge case: identical 25,000-token prompt must leave >= 1 token to prefill
+        //    and cannot reuse DSpark tail (must fall back to 128-tok replay + reset_dspark_cache).
+        auto sel_same = pc.select_slot(turn1, used, 4, true, &ds_valid, &ds_written);
+        EXPECT_EQ(sel_same.slot_id, 0);
+        EXPECT_TRUE(!sel_same.dspark_reusable);
+        EXPECT_EQ(sel_same.hit_tokens, 24872); // 25000 - 128
+        EXPECT_TRUE((int)turn1.size() - sel_same.hit_tokens >= 1);
+
+        // 4. SSD restore: slot_dspark_valid = false -> must NOT reuse DSpark.
+        //    - With <128 new tokens, rewinding into zeroed SWA rows (< N - swa) is rejected (hit = 0).
+        //    - With >=128 new tokens, slot 1 hits at 25,000 with dspark_reusable = false (forces reset_dspark_cache).
+        pc.restore_slot(1, turn1);
+        ds_valid[1] = false;
+        ds_written[1] = 0;
+        used[0] = true; // hide slot 0 so slot 1 is tested
+        bool ssd_reuse_short = true;
+        EXPECT_EQ(pc.compute_hit(1, turn2_exact, true, ds_valid[1], ds_written[1], &ssd_reuse_short), 0);
+        EXPECT_TRUE(!ssd_reuse_short);
+        std::vector<int32_t> turn2_ssd_long = turn1;
+        for (int i = 0; i < 200; ++i) turn2_ssd_long.push_back(705000 + i);
+        auto sel_ssd = pc.select_slot(turn2_ssd_long, used, 4, true, &ds_valid, &ds_written);
+        EXPECT_EQ(sel_ssd.slot_id, 1);
+        EXPECT_TRUE(!sel_ssd.dspark_reusable);
+        EXPECT_EQ(sel_ssd.hit_tokens, 25000);
+        used[0] = false;
+
+        // 5. Unaligned comp_ratio_align edge case: 25,001 tokens with comp_ratio_align=2 -> cannot exact-reuse
+        int32_t odd_tok = 999999;
+        pc.record_tokens(0, 25000, &odd_tok, 1);
+        ds_written[0] = 25001;
+        std::vector<int32_t> turn2_odd = turn1;
+        turn2_odd.push_back(odd_tok);
+        for (int i = 0; i < 20; ++i) turn2_odd.push_back(710000 + i);
+        auto sel_odd = pc.select_slot(turn2_odd, used, 4, true, &ds_valid, &ds_written);
+        EXPECT_EQ(sel_odd.slot_id, 0);
+        EXPECT_TRUE(!sel_odd.dspark_reusable);
+        EXPECT_EQ(sel_odd.hit_tokens, 24892); // (25021 - 128) / 2 * 2
+
+        // 6. Mismatch between cached.size() and dspark_written -> cannot exact-reuse
+        int32_t even_tok = 999998;
+        pc.record_tokens(0, 25001, &even_tok, 1);
+        // slot_len(0) is now 25002 (aligned), but ds_written[0] is still 25001
+        std::vector<int32_t> turn2_mismatch = turn1;
+        turn2_mismatch.push_back(odd_tok);
+        turn2_mismatch.push_back(even_tok);
+        for (int i = 0; i < 20; ++i) turn2_mismatch.push_back(720000 + i);
+        auto sel_mis = pc.select_slot(turn2_mismatch, used, 4, true, &ds_valid, &ds_written);
+        EXPECT_EQ(sel_mis.slot_id, 0);
+        EXPECT_TRUE(!sel_mis.dspark_reusable);
+        EXPECT_EQ(sel_mis.hit_tokens, 24894); // 25022 - 128
+    });
+    run_test("test_adaptive_k_ewma_latency_calibration", []() {
+        auto approx = [](double a, double b, double tol) { return std::fabs(a - b) <= tol; };
+        // 1. Context length bucketing
+        EXPECT_EQ(ink::adaptive_k_ctx_bucket(0), 0);
+        EXPECT_EQ(ink::adaptive_k_ctx_bucket(8191), 0);
+        EXPECT_EQ(ink::adaptive_k_ctx_bucket(8192), 1);
+        EXPECT_EQ(ink::adaptive_k_ctx_bucket(32767), 1);
+        EXPECT_EQ(ink::adaptive_k_ctx_bucket(32768), 2);
+        EXPECT_EQ(ink::adaptive_k_ctx_bucket(131071), 2);
+        EXPECT_EQ(ink::adaptive_k_ctx_bucket(131072), 3);
+
+        // 2. Prior seeding and exact alpha=0.15 EWMA recurrence for DeepSeek priors
+        ink::AdaptiveKLatencyTracker ds_tracker;
+        EXPECT_TRUE(approx(ds_tracker.alpha(), 0.15, 1e-9));
+        double prior_c1 = ink::dspark_c1_tree_prior_round_ms(4, true, true);
+        EXPECT_TRUE(approx(prior_c1, 37.7, 1e-9));
+        EXPECT_TRUE(!ds_tracker.has_entry(1, 4, 0));
+        EXPECT_TRUE(approx(ds_tracker.estimate_ms(1, 4, 0, prior_c1), prior_c1, 1e-9));
+
+        // Observe 60.0 ms once -> exact 0.85 * prior + 0.15 * 60.0
+        double step1 = ds_tracker.observe(1, 4, 0, 60.0, prior_c1);
+        EXPECT_TRUE(approx(step1, 0.85 * prior_c1 + 0.15 * 60.0, 1e-9));
+        EXPECT_TRUE(ds_tracker.has_entry(1, 4, 0));
+        // Other ctx_bucket (bucket 2) remains untouched at its prior!
+        EXPECT_TRUE(!ds_tracker.has_entry(1, 4, 2));
+        EXPECT_TRUE(approx(ds_tracker.estimate_ms(1, 4, 2, prior_c1), prior_c1, 1e-9));
+
+        // Non-positive / NaN measurements are ignored
+        double after_bad = ds_tracker.observe(1, 4, 0, 0.0, prior_c1);
+        EXPECT_TRUE(approx(after_bad, step1, 1e-9));
+        after_bad = ds_tracker.observe(1, 4, 0, -5.0, prior_c1);
+        EXPECT_TRUE(approx(after_bad, step1, 1e-9));
+
+        // Convergence after 60 observations of 60.0 ms
+        for (int i = 0; i < 60; ++i) {
+            ds_tracker.observe(1, 4, 0, 60.0, prior_c1);
+        }
+        EXPECT_TRUE(approx(ds_tracker.estimate_ms(1, 4, 0, prior_c1), 60.0, 0.01));
+
+        // DeepSeek batched prior check
+        double prior_b2 = ink::dspark_batch_prior_round_ms(2, 6, true);
+        EXPECT_TRUE(approx(prior_b2, 27.5 + 3.08 * 6.0, 1e-9));
+        EXPECT_TRUE(approx(ds_tracker.estimate_ms(2, 6, 1, prior_b2), prior_b2, 1e-9));
+
+        // 3. Qwen4 VcapCostTracker prior seeding + EWMA convergence
+        ink::VcapCostTracker vcap_tracker;
+        double prior_q1 = ink::vcap_prior_round_cost_ms(1, 5, 4096, 1);
+        EXPECT_TRUE(approx(vcap_tracker.cost_ms(1, 5, 4096, 1), prior_q1, 1e-9));
+        double v1 = vcap_tracker.observe(1, 5, 4096, 50.0, 1);
+        EXPECT_TRUE(approx(v1, 0.85 * prior_q1 + 0.15 * 50.0, 1e-9));
+        for (int i = 0; i < 60; ++i) vcap_tracker.observe(1, 5, 4096, 50.0, 1);
+        EXPECT_TRUE(approx(vcap_tracker.cost_ms(1, 5, 4096, 1), 50.0, 0.01));
+
+        // 4. Monotonic adaptive-K adjustment when long-context step latency changes
+        const float mid_confs[7] = {0.82f, 0.74f, 0.66f, 0.58f, 0.50f, 0.42f, 0.34f};
+        const int long_pos = 65536; // ctx_bucket 2 (32K-128K)
+        ink::VcapCostTracker baseline_tracker;
+        int k_prior = ink::select_vcap_verify_k(1, 7, 128, 4096, mid_confs, 7, long_pos, 1, &baseline_tracker);
+        EXPECT_EQ(k_prior, ink::select_vcap_verify_k(1, 7, 128, 4096, mid_confs, 7, long_pos, 1, nullptr));
+
+        // Case A: Higher fixed long-context attention overhead (+80 ms across all k) -> larger k amortizes step cost
+        ink::VcapCostTracker high_base_tracker;
+        for (int iter = 0; iter < 40; ++iter) {
+            for (int k = 1; k <= 7; ++k) {
+                double p = ink::vcap_prior_round_cost_ms(1, k + 1, long_pos, 1);
+                high_base_tracker.observe(1, k + 1, long_pos, p + 80.0, 1);
+            }
+        }
+        int k_high_base = ink::select_vcap_verify_k(1, 7, 128, 4096, mid_confs, 7, long_pos, 1, &high_base_tracker);
+        EXPECT_TRUE(k_high_base > k_prior);
+
+        // Case B: Steeper marginal per-row verify cost (+15 ms per extra row) -> smaller k avoids wasted rows
+        ink::VcapCostTracker steep_slope_tracker;
+        for (int iter = 0; iter < 40; ++iter) {
+            for (int k = 1; k <= 7; ++k) {
+                double base = ink::vcap_prior_round_cost_ms(1, 2, long_pos, 1);
+                steep_slope_tracker.observe(1, k + 1, long_pos, base + 15.0 * (double)(k - 1), 1);
+            }
+        }
+        int k_steep = ink::select_vcap_verify_k(1, 7, 128, 4096, mid_confs, 7, long_pos, 1, &steep_slope_tracker);
+        EXPECT_TRUE(k_steep < k_prior);
+
+        // Verify short-context bucket (pos=1024, bucket 0) was unaffected by long-context observations
+        int k_short_prior = ink::select_vcap_verify_k(1, 7, 128, 4096, mid_confs, 7, 1024, 1, nullptr);
+        int k_short_after = ink::select_vcap_verify_k(1, 7, 128, 4096, mid_confs, 7, 1024, 1, &high_base_tracker);
+        EXPECT_EQ(k_short_after, k_short_prior);
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
