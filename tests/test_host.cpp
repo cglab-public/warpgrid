@@ -13713,8 +13713,8 @@ int main() {
         EXPECT_TRUE(port > 0);
 
         // Connect raw TCP socket, send streaming long-prefill request, read SSE headers, then disconnect mid-prefill!
-        int cfd = cov::connect_port(port);
-        EXPECT_TRUE(cfd >= 0);
+        ink::socket_t cfd = cov::connect_port(port);
+        EXPECT_TRUE(cfd != ink::kInvalidSocket);
         std::string long_msg(450, 'q');
         std::string body = cov::chat_body(long_msg, "\"stream\":true,\"temperature\":0.0,\"max_tokens\":4");
         std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
@@ -13727,7 +13727,7 @@ int main() {
             EXPECT_TRUE(m->cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return m->first_chunk_entered; }));
         }
         // Close client socket abruptly mid-prefill
-        ::close(cfd);
+        ink::win32::close_socket(cfd);
         // Give keepalive (15ms interval) time to detect broken socket and set st->cancelled = true
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
         // Release chunk 1 -> worker must see cancelled before chunk 2 and skip remaining ~7 chunks!
@@ -13845,11 +13845,11 @@ int main() {
 
         // 2. Verify bounded connection concurrency (max_connections=1):
         // Hold 1 idle connection open -> 2nd connection is immediately rejected with HTTP 503!
-        int held_fd = cov::connect_port(port);
-        EXPECT_TRUE(held_fd >= 0);
+        ink::socket_t held_fd = cov::connect_port(port);
+        EXPECT_TRUE(held_fd != ink::kInvalidSocket);
         struct FdGuard {
-            int& fd;
-            ~FdGuard() { if (fd >= 0) { ::close(fd); fd = -1; } }
+            ink::socket_t& fd;
+            ~FdGuard() { if (fd != ink::kInvalidSocket) { ink::win32::close_socket(fd); fd = ink::kInvalidSocket; } }
         } fd_guard{held_fd};
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
         while (srv->active_connections() < 1 && std::chrono::steady_clock::now() < deadline) {
@@ -13861,8 +13861,8 @@ int main() {
         EXPECT_TRUE(r_over.body.find("Too many concurrent connections") != std::string::npos);
 
         // Close held connection -> next request succeeds
-        ::close(held_fd);
-        held_fd = -1;
+        ink::win32::close_socket(held_fd);
+        held_fd = ink::kInvalidSocket;
         deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
         while (srv->active_connections() > 0 && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));

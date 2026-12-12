@@ -27,6 +27,7 @@
 #include <io.h>
 #include <process.h>
 #include <sys/stat.h>
+#include <wchar.h>
 #ifndef S_ISREG
 #define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
 #endif
@@ -246,8 +247,13 @@ inline std::vector<RankCacheShardMeta> collect_model_shard_metadata(const std::s
     if (model_path.empty() || !fs::exists(model_path, ec)) return out;
 
     auto add_file = [&](const fs::path& p, const std::string& rel_name) {
+#ifdef _WIN32
+        struct _stat64 st{};
+        if (::_wstat64(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+#else
         struct stat st{};
         if (::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+#endif
             RankCacheShardMeta m;
             m.name = rel_name;
             m.size_bytes = static_cast<uint64_t>(st.st_size);
@@ -828,8 +834,13 @@ public:
             return false;
         }
 
+#ifdef _WIN32
+        struct _stat64 st{};
+        if (::_fstat64(fd_, &st) != 0 || !S_ISREG(st.st_mode)) {
+#else
         struct stat st{};
         if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) {
+#endif
             err = "not a regular file";
             close();
             return false;
