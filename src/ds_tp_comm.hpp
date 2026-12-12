@@ -257,6 +257,44 @@ public:
         }
     }
 
+    uint8_t allreduce_and_u8(uint8_t local_val, int tp_rank) {
+        if (tp_rank == 0) {
+            uint8_t acc = local_val ? 1u : 0u;
+            for (int fd : peer_fds_) {
+                uint8_t v = 0;
+                recv_all(fd, &v, 1);
+                acc = (acc && v) ? 1u : 0u;
+            }
+            broadcast_bytes(&acc, 1);
+            return acc;
+        } else {
+            uint8_t v = local_val ? 1u : 0u;
+            send_all(master_fd_, &v, 1);
+            uint8_t acc = 0;
+            recv_all(master_fd_, &acc, 1);
+            return acc;
+        }
+    }
+
+    uint8_t allreduce_or_u8(uint8_t local_val, int tp_rank) {
+        if (tp_rank == 0) {
+            uint8_t acc = local_val ? 1u : 0u;
+            for (int fd : peer_fds_) {
+                uint8_t v = 0;
+                recv_all(fd, &v, 1);
+                acc = (acc || v) ? 1u : 0u;
+            }
+            broadcast_bytes(&acc, 1);
+            return acc;
+        } else {
+            uint8_t v = local_val ? 1u : 0u;
+            send_all(master_fd_, &v, 1);
+            uint8_t acc = 0;
+            recv_all(master_fd_, &acc, 1);
+            return acc;
+        }
+    }
+
     void broadcast_cmd(const DsTpStepCmd& cmd, const int32_t* toks = nullptr, size_t n_toks = 0) {
         DsTpStepCmd wire = cmd;
         wire.n_toks = (int32_t)n_toks;

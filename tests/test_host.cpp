@@ -120,6 +120,8 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/safetensors.hpp"
 #include "../src/sampling.hpp"
 #include "../src/ssd_prefix_cache.hpp"
+#include "../src/rank_cache.hpp"
+#include "../src/ds_tp_comm.hpp"
 #include "../src/storage_preflight.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "../src/telemetry.hpp"
@@ -13873,6 +13875,575 @@ int main() {
         srv_thr.join();
         stop_guard.s = nullptr;
         srv.reset();
+    });
+
+    run_test("test_rank_cache_fingerprinting_and_shard_metadata", []() {
+        namespace fs = std::filesystem;
+        fs::path tmp_root = fs::temp_directory_path() / ("wg_rc_fp_" + std::to_string(::getpid()));
+        std::error_code ec;
+        fs::remove_all(tmp_root, ec);
+        fs::create_directories(tmp_root, ec);
+
+        // Create a synthetic EXL3 model directory with config.json and 2 shards.
+        {
+            std::ofstream f(tmp_root / "config.json");
+            f << "{\"hidden_size\":4096,\"num_hidden_layers\":40}";
+        }
+        {
+            std::ofstream f(tmp_root / "model-00002-of-00002.safetensors", std::ios::binary);
+            std::string payload(128, 'B');
+            f.write(payload.data(), (std::streamsize)payload.size());
+        }
+        {
+            std::ofstream f(tmp_root / "model-00001-of-00002.safetensors", std::ios::binary);
+            std::string payload(64, 'A');
+            f.write(payload.data(), (std::streamsize)payload.size());
+        }
+        {
+            std::ofstream f(tmp_root / "README.md");
+            f << "ignored non-shard file";
+        }
+
+        auto shards = ink::collect_model_shard_metadata(tmp_root.string());
+        EXPECT_EQ((int)shards.size(), 3);
+        EXPECT_EQ(shards[0].name, std::string("config.json"));
+        EXPECT_EQ(shards[1].name, std::string("model-00001-of-00002.safetensors"));
+        EXPECT_EQ(shards[1].size_bytes, (uint64_t)64);
+        EXPECT_EQ(shards[2].name, std::string("model-00002-of-00002.safetensors"));
+        EXPECT_EQ(shards[2].size_bytes, (uint64_t)128);
+
+        ink::RankCacheModelSpec spec;
+        spec.model_path = tmp_root.string();
+        spec.tp_size = 2;
+        spec.flags = ink::kRankCacheFlagExl3 | ink::kRankCacheFlagAttnTp | ink::kRankCacheFlagMoeTpParity;
+        spec.vocab_size = 129280;
+        spec.hidden_size = 4096;
+        spec.num_hidden_layers = 40;
+        spec.shards = shards;
+        spec.config_json_bytes = "{\"hidden_size\":4096,\"num_hidden_layers\":40}";
+
+        auto fp1 = ink::compute_model_fingerprint(spec);
+        // Reversing shard order must produce identical fingerprint (deterministic sort).
+        auto spec_rev = spec;
+        std::reverse(spec_rev.shards.begin(), spec_rev.shards.end());
+        auto fp2 = ink::compute_model_fingerprint(spec_rev);
+        EXPECT_TRUE(fp1 == fp2);
+
+        // Changing shard size must change fingerprint.
+        auto spec_sz = spec;
+        spec_sz.shards[1].size_bytes += 1;
+        EXPECT_TRUE(ink::compute_model_fingerprint(spec_sz) != fp1);
+
+        // Changing shard mtime must change fingerprint.
+        auto spec_mt = spec;
+        spec_mt.shards[1].mtime_sec += 10;
+        EXPECT_TRUE(ink::compute_model_fingerprint(spec_mt) != fp1);
+
+        // Changing tp_size must change fingerprint.
+        auto spec_tp = spec;
+        spec_tp.tp_size = 4;
+        EXPECT_TRUE(ink::compute_model_fingerprint(spec_tp) != fp1);
+
+        // Changing sharding flags must change fingerprint.
+        auto spec_fl = spec;
+        spec_fl.flags ^= ink::kRankCacheFlagLmHeadTp;
+        EXPECT_TRUE(ink::compute_model_fingerprint(spec_fl) != fp1);
+
+        // Changing config.json content must change fingerprint.
+        auto spec_cfg = spec;
+        spec_cfg.config_json_bytes += " ";
+        EXPECT_TRUE(ink::compute_model_fingerprint(spec_cfg) != fp1);
+
+        // Per-rank fingerprints must isolate rank 0 vs rank 1.
+        auto rfp0 = ink::derive_rank_fingerprint(fp1, 2, 0);
+        auto rfp1 = ink::derive_rank_fingerprint(fp1, 2, 1);
+        EXPECT_TRUE(rfp0 != rfp1);
+        EXPECT_TRUE(rfp0 != fp1);
+        EXPECT_TRUE(rfp1 != fp1);
+
+        // Streaming checksummer must be chunk-boundary invariant and detect 1-bit flips.
+        std::vector<uint8_t> data(8197);
+        for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+        uint64_t c_full = ink::RankCacheChecksummer::compute(data.data(), data.size());
+        for (size_t step : {size_t(1), size_t(7), size_t(31), size_t(32), size_t(33), size_t(127), size_t(1024)}) {
+            ink::RankCacheChecksummer cs;
+            for (size_t off = 0; off < data.size(); off += step) {
+                cs.update(data.data() + off, std::min(step, data.size() - off));
+            }
+            EXPECT_EQ(cs.finalize(), c_full);
+        }
+        data[4099] ^= 0x01u;
+        EXPECT_TRUE(ink::RankCacheChecksummer::compute(data.data(), data.size()) != c_full);
+
+        // Multi-shard GGUF discovery must cover all sibling shards whether given shard 1, shard 2, or a bare relative path.
+        {
+            fs::path gguf_dir = tmp_root / "gguf_shards";
+            fs::create_directories(gguf_dir, ec);
+            {
+                std::ofstream f(gguf_dir / "ds-00001-of-00002.gguf", std::ios::binary);
+                f.write("AAAA", 4);
+            }
+            {
+                std::ofstream f(gguf_dir / "ds-00002-of-00002.gguf", std::ios::binary);
+                f.write("BBBBBBBB", 8);
+            }
+            // Test selecting shard 2 explicitly
+            auto s_from_2 = ink::collect_model_shard_metadata((gguf_dir / "ds-00002-of-00002.gguf").string());
+            EXPECT_EQ((int)s_from_2.size(), 2);
+            EXPECT_EQ(s_from_2[0].name, std::string("ds-00001-of-00002.gguf"));
+            EXPECT_EQ(s_from_2[0].size_bytes, (uint64_t)4);
+            EXPECT_EQ(s_from_2[1].name, std::string("ds-00002-of-00002.gguf"));
+            EXPECT_EQ(s_from_2[1].size_bytes, (uint64_t)8);
+
+            // Test bare relative filename (empty parent_path)
+            fs::path old_cwd = fs::current_path(ec);
+            fs::current_path(gguf_dir, ec);
+            auto s_rel = ink::collect_model_shard_metadata("ds-00001-of-00002.gguf");
+            fs::current_path(old_cwd, ec);
+            EXPECT_EQ((int)s_rel.size(), 2);
+            EXPECT_EQ(s_rel[0].name, std::string("ds-00001-of-00002.gguf"));
+            EXPECT_EQ(s_rel[1].name, std::string("ds-00002-of-00002.gguf"));
+
+            ink::RankCacheModelSpec gspec;
+            gspec.model_path = (gguf_dir / "ds-00001-of-00002.gguf").string();
+            gspec.tp_size = 2;
+            gspec.shards = s_rel;
+            auto gfp1 = ink::compute_model_fingerprint(gspec);
+
+            // Mutate sibling shard 2 size -> fingerprint must change
+            {
+                std::ofstream f(gguf_dir / "ds-00002-of-00002.gguf", std::ios::binary | std::ios::app);
+                f.write("CCCC", 4);
+            }
+            gspec.shards = ink::collect_model_shard_metadata(gspec.model_path);
+            EXPECT_EQ(gspec.shards[1].size_bytes, (uint64_t)12);
+            EXPECT_TRUE(ink::compute_model_fingerprint(gspec) != gfp1);
+        }
+
+        // Index-referenced nested safetensors shards & canonical model path isolation.
+        {
+            fs::path nested_dir = tmp_root / "nested_exl3";
+            fs::create_directories(nested_dir / "sub", ec);
+            { std::ofstream f(nested_dir / "config.json"); f << "{}"; }
+            { std::ofstream f(nested_dir / "model.safetensors.index.json"); f << R"({"weight_map":{"a":"sub/a.safetensors"}})"; }
+            { std::ofstream f(nested_dir / "sub/a.safetensors", std::ios::binary); f.write("1234", 4); }
+            auto nshards1 = ink::collect_model_shard_metadata(nested_dir.string());
+            EXPECT_EQ((int)nshards1.size(), 3);
+            ink::RankCacheModelSpec nspec;
+            nspec.model_path = nested_dir.string();
+            nspec.tp_size = 2;
+            nspec.shards = nshards1;
+            auto nfp1 = ink::compute_model_fingerprint(nspec);
+            { std::ofstream f(nested_dir / "sub/a.safetensors", std::ios::binary | std::ios::app); f.write("5678", 4); }
+            nspec.shards = ink::collect_model_shard_metadata(nested_dir.string());
+            EXPECT_TRUE(ink::compute_model_fingerprint(nspec) != nfp1);
+
+            // Relative "--model model" from two different working dirs must produce distinct fingerprints.
+            fs::path d1 = tmp_root / "cwd1" / "model";
+            fs::path d2 = tmp_root / "cwd2" / "model";
+            fs::create_directories(d1, ec);
+            fs::create_directories(d2, ec);
+            { std::ofstream f(d1 / "model.safetensors", std::ios::binary); f.write("AAAA", 4); }
+            { std::ofstream f(d2 / "model.safetensors", std::ios::binary); f.write("BBBB", 4); }
+            auto ts = fs::last_write_time(d1 / "model.safetensors", ec);
+            fs::last_write_time(d2 / "model.safetensors", ts, ec);
+            fs::path old_cwd = fs::current_path(ec);
+            ink::RankCacheModelSpec rspec;
+            rspec.model_path = "model";
+            rspec.tp_size = 2;
+            fs::current_path(tmp_root / "cwd1", ec);
+            rspec.shards = ink::collect_model_shard_metadata(rspec.model_path);
+            auto rfp_a = ink::compute_model_fingerprint(rspec);
+            fs::current_path(tmp_root / "cwd2", ec);
+            rspec.shards = ink::collect_model_shard_metadata(rspec.model_path);
+            auto rfp_b = ink::compute_model_fingerprint(rspec);
+            fs::current_path(old_cwd, ec);
+            EXPECT_TRUE(rfp_a != rfp_b);
+        }
+
+        fs::remove_all(tmp_root, ec);
+    });
+
+    run_test("test_rank_cache_atomic_roundtrip_and_streaming", []() {
+        namespace fs = std::filesystem;
+        fs::path tmp_dir = fs::temp_directory_path() / ("wg_rc_rt_" + std::to_string(::getpid()));
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+
+        ink::RankCacheModelSpec spec;
+        spec.model_path = "/models/deepseek-v41-flash-exl3";
+        spec.tp_size = 2;
+        spec.flags = ink::kRankCacheFlagExl3 | ink::kRankCacheFlagAttnTp | ink::kRankCacheFlagMoeTpParity;
+        spec.vocab_size = 129280;
+        spec.hidden_size = 4096;
+        spec.num_hidden_layers = 40;
+        auto model_fp = ink::compute_model_fingerprint(spec);
+        auto rank0_fp = ink::derive_rank_fingerprint(model_fp, 2, 0);
+        std::string cache_path = ink::rank_cache_file_path(tmp_dir.string(), 0, rank0_fp);
+
+        // Prepare diverse synthetic tensors.
+        std::vector<float> f32_norm(256);
+        for (size_t i = 0; i < f32_norm.size(); ++i) f32_norm[i] = static_cast<float>(i) * 0.25f - 3.5f;
+
+        std::vector<uint8_t> exl3_trellis(131072 + 17);
+        for (size_t i = 0; i < exl3_trellis.size(); ++i) exl3_trellis[i] = static_cast<uint8_t>((i * 19u + 7u) & 0xFFu);
+
+        std::vector<uint16_t> exl3_suh(512), exl3_svh(256);
+        for (size_t i = 0; i < exl3_suh.size(); ++i) exl3_suh[i] = static_cast<uint16_t>(0x3C00u + (i & 0xFFu));
+        for (size_t i = 0; i < exl3_svh.size(); ++i) exl3_svh[i] = static_cast<uint16_t>(0xBC00u + (i & 0xFFu));
+
+        // Write atomically.
+        {
+            ink::RankCacheWriter writer;
+            std::string err;
+            EXPECT_TRUE(writer.open(cache_path, model_fp, rank0_fp, 2, 0, spec.flags, err, 64));
+
+            ink::RankCacheTensorEntry m_norm{};
+            m_norm.kind = static_cast<uint32_t>(ink::RankCacheTensorKind::Float32);
+            EXPECT_TRUE(writer.write_tensor_bytes("L0.attn_norm", m_norm, f32_norm.data(), f32_norm.size() * sizeof(float), err));
+
+            ink::RankCacheTensorEntry m_wb{};
+            m_wb.kind = static_cast<uint32_t>(ink::RankCacheTensorKind::WeightBuf);
+            m_wb.ggml_type = 0;
+            m_wb.rows = 256;
+            m_wb.cols = 512;
+            m_wb.groups = 128;
+            m_wb.group_stride_bytes = 1024;
+            m_wb.e_start = 0;
+            m_wb.e_count = 256;
+            m_wb.exl3_bits = 3;
+            m_wb.exl3_flags = 1;
+            EXPECT_TRUE(writer.write_tensor_bytes("L0.ffn_gate_exps", m_wb, exl3_trellis.data(), exl3_trellis.size(), err));
+
+            ink::RankCacheTensorEntry m_su{};
+            m_su.kind = static_cast<uint32_t>(ink::RankCacheTensorKind::Exl3Suh);
+            EXPECT_TRUE(writer.write_tensor_bytes("L0.ffn_gate_exps.suh", m_su, exl3_suh.data(), exl3_suh.size() * sizeof(uint16_t), err));
+
+            ink::RankCacheTensorEntry m_sv{};
+            m_sv.kind = static_cast<uint32_t>(ink::RankCacheTensorKind::Exl3Svh);
+            EXPECT_TRUE(writer.write_tensor_bytes("L0.ffn_gate_exps.svh", m_sv, exl3_svh.data(), exl3_svh.size() * sizeof(uint16_t), err));
+
+            ink::RankCacheTensorEntry m_empty{};
+            m_empty.kind = static_cast<uint32_t>(ink::RankCacheTensorKind::RawBytes);
+            EXPECT_TRUE(writer.write_tensor_bytes("empty_blob", m_empty, nullptr, 0, err));
+
+            EXPECT_TRUE(writer.finalize(err));
+            EXPECT_EQ((int)writer.num_tensors(), 5);
+        }
+
+        // Verify no leftover .tmp files exist after atomic rename.
+        int file_count = 0;
+        for (const auto& ent : fs::directory_iterator(tmp_dir, ec)) {
+            ++file_count;
+            EXPECT_TRUE(ent.path().filename().string().find(".tmp.") == std::string::npos);
+        }
+        EXPECT_EQ(file_count, 1);
+
+        // Read back and validate all metadata + payloads via all 3 read APIs.
+        {
+            ink::RankCacheReader reader;
+            std::string err;
+            EXPECT_TRUE(reader.open_and_validate(cache_path, model_fp, rank0_fp, 2, 0, spec.flags, err));
+            EXPECT_EQ((int)reader.num_tensors(), 5);
+
+            const auto* e_wb = reader.find("L0.ffn_gate_exps");
+            EXPECT_TRUE(e_wb != nullptr);
+            EXPECT_EQ(e_wb->rows, 256u);
+            EXPECT_EQ(e_wb->cols, 512u);
+            EXPECT_EQ(e_wb->groups, 128u);
+            EXPECT_EQ(e_wb->group_stride_bytes, 1024u);
+            EXPECT_EQ(e_wb->e_count, 256u);
+            EXPECT_EQ(e_wb->exl3_bits, 3u);
+            EXPECT_EQ(e_wb->exl3_flags, 1u);
+            EXPECT_EQ(e_wb->nbytes, (uint64_t)exl3_trellis.size());
+            EXPECT_EQ(e_wb->data_offset % ink::kRankCacheAlign, 0ull);
+
+            // 1. Direct read_tensor_into
+            std::vector<float> got_norm(f32_norm.size(), 0.0f);
+            EXPECT_TRUE(reader.read_tensor_into("L0.attn_norm", got_norm.data(), got_norm.size() * sizeof(float), err));
+            EXPECT_TRUE(std::memcmp(got_norm.data(), f32_norm.data(), f32_norm.size() * sizeof(float)) == 0);
+
+            // 2. Single-buffered streaming read (small staging buffer to force multi-chunk)
+            std::vector<uint8_t> got_trellis(exl3_trellis.size(), 0);
+            std::vector<uint8_t> stage(4093);
+            EXPECT_TRUE(reader.read_tensor_streamed(
+                "L0.ffn_gate_exps", stage.data(), stage.size(),
+                [&](const void* ptr, size_t n, uint64_t off) -> bool {
+                    std::memcpy(got_trellis.data() + off, ptr, n);
+                    return true;
+                },
+                err));
+            EXPECT_TRUE(got_trellis == exl3_trellis);
+
+            // 3. Double-buffered streaming read
+            std::vector<uint8_t> got_trellis2(exl3_trellis.size(), 0);
+            std::vector<uint8_t> buf0(8192), buf1(8192);
+            int waits = 0;
+            EXPECT_TRUE(reader.read_tensor_double_buffered(
+                "L0.ffn_gate_exps", buf0.data(), buf1.data(), buf0.size(),
+                [&](int /*bi*/, const void* ptr, size_t n, uint64_t off) -> bool {
+                    std::memcpy(got_trellis2.data() + off, ptr, n);
+                    return true;
+                },
+                [&](int /*bi*/) { ++waits; },
+                err));
+            EXPECT_TRUE(got_trellis2 == exl3_trellis);
+            EXPECT_TRUE(waits > 1);
+
+            // 4. Empty blob read
+            EXPECT_TRUE(reader.read_tensor_into("empty_blob", nullptr, 0, err));
+        }
+
+        // Unfinalized writer must clean up its .tmp file on destruction.
+        {
+            std::string unfin_path = (tmp_dir / "never_committed.wgrc").string();
+            {
+                ink::RankCacheWriter w;
+                std::string err;
+                EXPECT_TRUE(w.open(unfin_path, model_fp, rank0_fp, 2, 0, spec.flags, err, 16));
+                ink::RankCacheTensorEntry m{};
+                EXPECT_TRUE(w.write_tensor_bytes("t", m, exl3_suh.data(), exl3_suh.size() * sizeof(uint16_t), err));
+                // intentionally do NOT call w.finalize()
+            }
+            EXPECT_TRUE(!fs::exists(unfin_path, ec));
+            for (const auto& ent : fs::directory_iterator(tmp_dir, ec)) {
+                EXPECT_TRUE(ent.path().filename().string().find(".tmp.") == std::string::npos);
+            }
+        }
+
+        fs::remove_all(tmp_dir, ec);
+    });
+
+    run_test("test_rank_cache_corruption_size_mismatch_and_fallback", []() {
+        namespace fs = std::filesystem;
+        fs::path tmp_dir = fs::temp_directory_path() / ("wg_rc_corrupt_" + std::to_string(::getpid()));
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+
+        ink::RankCacheModelSpec spec;
+        spec.model_path = "/models/ds-test";
+        spec.tp_size = 2;
+        spec.flags = ink::kRankCacheFlagExl3;
+        auto model_fp = ink::compute_model_fingerprint(spec);
+        auto rank_fp = ink::derive_rank_fingerprint(model_fp, 2, 0);
+        std::string orig_path = ink::rank_cache_file_path(tmp_dir.string(), 0, rank_fp);
+
+        std::vector<uint8_t> payload(16384);
+        for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 13u + 5u) & 0xFFu);
+
+        {
+            ink::RankCacheWriter w;
+            std::string err;
+            EXPECT_TRUE(w.open(orig_path, model_fp, rank_fp, 2, 0, spec.flags, err, 16));
+            ink::RankCacheTensorEntry m{};
+            m.kind = static_cast<uint32_t>(ink::RankCacheTensorKind::WeightBuf);
+            m.rows = 128;
+            m.cols = 128;
+            EXPECT_TRUE(w.write_tensor_bytes("L0.wq_a", m, payload.data(), payload.size(), err));
+            EXPECT_TRUE(w.finalize(err));
+        }
+
+        auto read_file_bytes = [](const std::string& p) {
+            std::ifstream f(p, std::ios::binary);
+            return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        };
+        auto write_file_bytes = [](const std::string& p, const std::vector<uint8_t>& b) {
+            std::ofstream f(p, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(b.data()), (std::streamsize)b.size());
+        };
+
+        const std::vector<uint8_t> good_bytes = read_file_bytes(orig_path);
+        EXPECT_TRUE(good_bytes.size() > sizeof(ink::RankCacheHeader) + payload.size());
+
+        // 1. Corrupt magic
+        {
+            auto b = good_bytes;
+            b[0] = 'X';
+            std::string p = (tmp_dir / "bad_magic.wgrc").string();
+            write_file_bytes(p, b);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(!r.open_and_validate(p, model_fp, rank_fp, 2, 0, spec.flags, err));
+            EXPECT_TRUE(err.find("magic") != std::string::npos);
+        }
+
+        // 2. Corrupt version (with recomputed header checksum so version check specifically fires)
+        {
+            auto b = good_bytes;
+            ink::RankCacheHeader hdr{};
+            std::memcpy(&hdr, b.data(), sizeof(hdr));
+            hdr.version = ink::kRankCacheVersion + 1u;
+            hdr.header_checksum = ink::compute_rank_cache_header_checksum(hdr);
+            std::memcpy(b.data(), &hdr, sizeof(hdr));
+            std::string p = (tmp_dir / "bad_ver.wgrc").string();
+            write_file_bytes(p, b);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(!r.open_and_validate(p, model_fp, rank_fp, 2, 0, spec.flags, err));
+            EXPECT_TRUE(err.find("version") != std::string::npos);
+        }
+
+        // 3. Truncated file (size mismatch)
+        {
+            auto b = good_bytes;
+            b.resize(b.size() - 17);
+            std::string p = (tmp_dir / "truncated.wgrc").string();
+            write_file_bytes(p, b);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(!r.open_and_validate(p, model_fp, rank_fp, 2, 0, spec.flags, err));
+            EXPECT_TRUE(err.find("size") != std::string::npos);
+        }
+
+        // 4. Extra trailing bytes (size mismatch)
+        {
+            auto b = good_bytes;
+            b.push_back(0xAAu);
+            std::string p = (tmp_dir / "trailing.wgrc").string();
+            write_file_bytes(p, b);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(!r.open_and_validate(p, model_fp, rank_fp, 2, 0, spec.flags, err));
+            EXPECT_TRUE(err.find("size") != std::string::npos);
+        }
+
+        // 5. Corrupt header bit (header checksum mismatch)
+        {
+            auto b = good_bytes;
+            b[12] ^= 0x80u; // flip bit in flags without updating header_checksum
+            std::string p = (tmp_dir / "bad_hdr_csum.wgrc").string();
+            write_file_bytes(p, b);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(!r.open_and_validate(p, model_fp, rank_fp, 2, 0, spec.flags, err));
+            EXPECT_TRUE(err.find("header checksum") != std::string::npos);
+        }
+
+        // 6. Corrupt tensor table bit (table checksum mismatch)
+        {
+            auto b = good_bytes;
+            b[sizeof(ink::RankCacheHeader) + 3] ^= 0x01u;
+            std::string p = (tmp_dir / "bad_table.wgrc").string();
+            write_file_bytes(p, b);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(!r.open_and_validate(p, model_fp, rank_fp, 2, 0, spec.flags, err));
+            EXPECT_TRUE(err.find("table checksum") != std::string::npos);
+        }
+
+        // 7. Corrupt payload byte (caught during read_tensor_into / read_tensor_streamed)
+        {
+            auto b = good_bytes;
+            b[b.size() - 100] ^= 0x40u;
+            std::string p = (tmp_dir / "bad_payload.wgrc").string();
+            write_file_bytes(p, b);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(r.open_and_validate(p, model_fp, rank_fp, 2, 0, spec.flags, err));
+            std::vector<uint8_t> dst(payload.size());
+            EXPECT_TRUE(!r.read_tensor_into("L0.wq_a", dst.data(), dst.size(), err));
+            EXPECT_TRUE(err.find("payload checksum") != std::string::npos);
+            std::vector<uint8_t> stage(2048);
+            EXPECT_TRUE(!r.read_tensor_streamed("L0.wq_a", stage.data(), stage.size(), nullptr, err));
+            EXPECT_TRUE(err.find("payload checksum") != std::string::npos);
+        }
+
+        // 8. Stale model fingerprint rejected cleanly
+        {
+            auto stale_fp = model_fp;
+            stale_fp[0] ^= 0xFFu;
+            auto stale_rfp = ink::derive_rank_fingerprint(stale_fp, 2, 0);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(!r.open_and_validate(orig_path, stale_fp, stale_rfp, 2, 0, spec.flags, err));
+            EXPECT_TRUE(err.find("fingerprint") != std::string::npos);
+        }
+
+        fs::remove_all(tmp_dir, ec);
+    });
+
+    run_test("test_rank_cache_tp_rank_isolation_and_consensus", []() {
+        namespace fs = std::filesystem;
+        fs::path tmp_dir = fs::temp_directory_path() / ("wg_rc_iso_" + std::to_string(::getpid()));
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+
+        ink::RankCacheModelSpec spec;
+        spec.model_path = "/models/deepseek-v41-flash-tp2";
+        spec.tp_size = 2;
+        spec.flags = ink::kRankCacheFlagExl3 | ink::kRankCacheFlagAttnTp | ink::kRankCacheFlagLmHeadTp;
+        auto model_fp = ink::compute_model_fingerprint(spec);
+        auto rfp0 = ink::derive_rank_fingerprint(model_fp, 2, 0);
+        auto rfp1 = ink::derive_rank_fingerprint(model_fp, 2, 1);
+
+        std::string p0 = ink::rank_cache_file_path(tmp_dir.string(), 0, rfp0);
+        std::string p1 = ink::rank_cache_file_path(tmp_dir.string(), 1, rfp1);
+        EXPECT_TRUE(p0 != p1);
+
+        std::vector<uint8_t> w_rank0(4096, 0xA0u);
+        std::vector<uint8_t> w_rank1(4096, 0xB1u);
+
+        std::string err;
+        {
+            ink::RankCacheWriter w0, w1;
+            ink::RankCacheTensorEntry m{};
+            m.kind = static_cast<uint32_t>(ink::RankCacheTensorKind::WeightBuf);
+            m.rows = 64;
+            m.cols = 64;
+            EXPECT_TRUE(w0.open(p0, model_fp, rfp0, 2, 0, spec.flags, err, 16));
+            EXPECT_TRUE(w0.write_tensor_bytes("L0.wq_b", m, w_rank0.data(), w_rank0.size(), err));
+            EXPECT_TRUE(w0.finalize(err));
+
+            EXPECT_TRUE(w1.open(p1, model_fp, rfp1, 2, 1, spec.flags, err, 16));
+            EXPECT_TRUE(w1.write_tensor_bytes("L0.wq_b", m, w_rank1.data(), w_rank1.size(), err));
+            EXPECT_TRUE(w1.finalize(err));
+        }
+
+        // Rank 0 reads rank 0's blob; Rank 1 reads rank 1's blob.
+        {
+            ink::RankCacheReader r0, r1;
+            EXPECT_TRUE(r0.open_and_validate(p0, model_fp, rfp0, 2, 0, spec.flags, err));
+            EXPECT_TRUE(r1.open_and_validate(p1, model_fp, rfp1, 2, 1, spec.flags, err));
+            std::vector<uint8_t> got0(4096), got1(4096);
+            EXPECT_TRUE(r0.read_tensor_into("L0.wq_b", got0.data(), got0.size(), err));
+            EXPECT_TRUE(r1.read_tensor_into("L0.wq_b", got1.data(), got1.size(), err));
+            EXPECT_TRUE(got0 == w_rank0);
+            EXPECT_TRUE(got1 == w_rank1);
+        }
+
+        // Cross-rank isolation: opening rank 0's file as rank 1 (or vice versa) MUST fail.
+        {
+            ink::RankCacheReader bad;
+            EXPECT_TRUE(!bad.open_and_validate(p0, model_fp, rfp1, 2, 1, spec.flags, err));
+            EXPECT_TRUE(!bad.open_and_validate(p1, model_fp, rfp0, 2, 0, spec.flags, err));
+        }
+
+        // Verify DsTpControlLink::allreduce_and_u8 / allreduce_or_u8 consensus over loopback TCP.
+        {
+            int port = 39500 + (static_cast<int>(::getpid()) % 10000);
+            ink::DsTpControlLink master, worker;
+            master.listen_on("127.0.0.1", port);
+            uint8_t w_and1 = 0, w_and2 = 0, w_or1 = 0, w_or2 = 0;
+            std::thread wt([&]() {
+                worker.connect_to("127.0.0.1", port, 1, 5);
+                w_and1 = worker.allreduce_and_u8(1, 1); // 1 & 1 -> 1
+                w_and2 = worker.allreduce_and_u8(0, 1); // 1 & 0 -> 0
+                w_or1  = worker.allreduce_or_u8(0, 1);  // 1 | 0 -> 1
+                w_or2  = worker.allreduce_or_u8(0, 1);  // 0 | 0 -> 0
+            });
+            master.accept_workers(2);
+            uint8_t m_and1 = master.allreduce_and_u8(1, 0);
+            uint8_t m_and2 = master.allreduce_and_u8(1, 0);
+            uint8_t m_or1  = master.allreduce_or_u8(1, 0);
+            uint8_t m_or2  = master.allreduce_or_u8(0, 0);
+            wt.join();
+            EXPECT_EQ(m_and1, 1u); EXPECT_EQ(w_and1, 1u);
+            EXPECT_EQ(m_and2, 0u); EXPECT_EQ(w_and2, 0u);
+            EXPECT_EQ(m_or1,  1u); EXPECT_EQ(w_or1,  1u);
+            EXPECT_EQ(m_or2,  0u); EXPECT_EQ(w_or2,  0u);
+        }
+
+        fs::remove_all(tmp_dir, ec);
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
