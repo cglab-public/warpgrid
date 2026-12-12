@@ -359,7 +359,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             batch_cached_L = 0;
         };
 
-        double decode_burst_budget_ms = 1500.0;
+        double decode_burst_budget_ms = 0.0;
         if (const char* env_burst = std::getenv("WARPGRID_DECODE_BURST_MS")) {
             char* endp = nullptr;
             double v = std::strtod(env_burst, &endp);

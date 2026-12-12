@@ -24,6 +24,15 @@ WarpGrid `v0.8.0` introduces full **DeepSeek-V4.1-Flash** TP=2 CUDA serving (EXL
 | `prefill_2k` | `1,908.8 tok/s` | **`1,954.8 tok/s`** | — | `+2.4%` |
 | `prefill_4k` | `2,126.1 tok/s` | **`2,190.5 tok/s`** | — | `+3.0%` |
 
+#### Multi-Developer Long-Context Dogfood (`2× DGX Spark`, `--max-slots 8 --max-seq-len 300000 --ssd-cache 64 GiB`, `~75K–90K` ctx, `Exp(20s)` think, `300s`/rung, `0` errors across all `251` turns)
+| Concurrent Devs | Turn Latency p50 | TTFT p50 | Peak Decode | Cache Hit p50 | Turns / 5 min | Head RAM Avail |
+|---:|---:|---:|---:|---:|---:|---:|
+| `1` | **`2.13s`** | **`0.80s`** | `85.7 tok/s` | `99.7%` | `14` | `5.0 GiB` |
+| `2` | **`2.59s`** | **`0.88s`** | `75.3 tok/s` | `99.6%` | `24` | `5.0 GiB` |
+| `4` | **`3.21s`** | **`0.88s`** | `97.5 tok/s` | `99.6%` | `48` | `4.8 GiB` |
+| `6` | **`4.21s`** | **`1.45s`** | `86.4 tok/s` | `99.7%` | `72` | `4.6 GiB` |
+| `8` | **`6.01s`** | **`1.71s`** | `75.6 tok/s` | `99.7%` | `93` | `4.6 GiB` |
+
 ### 2. Adaptive-Looped Qwen4-35B-A3B (`--loop-sidecar`)
 - **Metal 4 & CUDA Support:** Load the `rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B` Apache-2.0 sidecar (`23.9 MB`, `1.00×` KV/GDN cache footprint) via `--loop-sidecar <path>` and `--loop-mode auto|t1|t2|t3`.
 - **CUDA Pinned Host-Mapped PLE:** Automatic pinned host-mapped PLE fallback on `< 46 GiB` GPUs (e.g., 32 GB RTX 5090) alongside `--low-mem`.
