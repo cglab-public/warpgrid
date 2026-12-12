@@ -1696,6 +1696,14 @@ class DeepSeekOpenAIServer : public HttpServerBase {
 
     void handle_chat(socket_t fd, const json::Value& req) override {
         bool stream = req.contains("stream") && req["stream"].as_bool(false);
+        std::vector<std::string> stop_seqs;
+        std::string stop_err;
+        if (!parse_stop_sequences(req, stop_seqs, stop_err)) {
+            metrics_.on_request_error();
+            send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(stop_err) +
+                               ",\"type\":\"invalid_request_error\",\"param\":\"stop\"}}");
+            return;
+        }
         auto st = std::make_shared<RequestState>();
         st->max_tokens = req.contains("max_tokens") ? req["max_tokens"].as_int(512)
                        : (req.contains("max_completion_tokens") ? req["max_completion_tokens"].as_int(512) : 512);
@@ -1743,6 +1751,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         std::string utf8_reasoning_pending;
         std::string utf8_content_pending;
         SseDeltaEmitter sse{fd, served_name_, stream};
+        StopSequenceMatcher stop_matcher(std::move(stop_seqs));
+        bool stop_triggered = false;
 
         auto emit_utf8_delta = [&](const std::string& field, std::string& pending,
                                    const std::string& text, std::string& full_buf) -> bool {
@@ -1756,6 +1766,35 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             } else {
                 full_buf += pending;
                 pending.clear();
+            }
+        };
+
+        auto emit_content_with_stop = [&](const std::string& text) -> bool {
+            auto sr = stop_matcher.push(text);
+            bool ok = true;
+            if (!sr.emit.empty()) {
+                ok = emit_utf8_delta("content", utf8_content_pending, sr.emit, full_content);
+            }
+            if (sr.matched) {
+                stop_triggered = true;
+                if (ok && !utf8_content_pending.empty()) {
+                    ok = sse.flush_utf8("content", utf8_content_pending, full_content);
+                }
+                finish_reason = "stop";
+            }
+            return ok;
+        };
+
+        auto flush_stop_pending = [&]() {
+            if (!stop_triggered && stop_matcher.active()) {
+                std::string tail = stop_matcher.flush();
+                if (!tail.empty()) {
+                    if (client_ok) {
+                        client_ok = emit_utf8_delta("content", utf8_content_pending, tail, full_content);
+                    } else {
+                        full_content += tail;
+                    }
+                }
             }
         };
 
@@ -1780,9 +1819,12 @@ class DeepSeekOpenAIServer : public HttpServerBase {
 
         auto flush_dsml_pending = [&]() {
             if (!dsml_pending.empty()) {
-                client_ok = emit_utf8_delta("content", utf8_content_pending, dsml_pending, full_content);
+                if (!stop_triggered) {
+                    client_ok = emit_content_with_stop(dsml_pending);
+                }
                 dsml_pending.clear();
             }
+            flush_stop_pending();
             flush_utf8_buf("reasoning", utf8_reasoning_pending, full_reasoning);
             flush_utf8_buf("content", utf8_content_pending, full_content);
         };
@@ -1877,9 +1919,15 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             if (op != std::string::npos) {
                                 if (op > 0) {
                                     std::string pre = dsml_pending.substr(0, op);
-                                    client_ok = emit_utf8_delta("content", utf8_content_pending, pre, full_content);
-                                    flush_utf8_buf("content", utf8_content_pending, full_content);
+                                    client_ok = emit_content_with_stop(pre);
+                                    if (stop_triggered) {
+                                        dsml_pending.clear();
+                                        opened = true;
+                                        break;
+                                    }
                                 }
+                                flush_stop_pending();
+                                flush_utf8_buf("content", utf8_content_pending, full_content);
                                 tool_buf = dsml_pending.substr(op + std::strlen(ot));
                                 dsml_pending.clear();
                                 mode = ParseMode::DsmlTool;
@@ -1905,22 +1953,30 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             if (emit_len > 0) {
                                 std::string chunk = dsml_pending.substr(0, emit_len);
                                 dsml_pending.erase(0, emit_len);
-                                client_ok = emit_utf8_delta("content", utf8_content_pending, chunk, full_content);
+                                client_ok = emit_content_with_stop(chunk);
                             }
                         }
                     }
                 }
             } else if (tid == tok_.message_model_id) {
+                flush_stop_pending();
+                flush_utf8_buf("content", utf8_content_pending, full_content);
                 finish_tool_buf();
                 mode = ParseMode::Header;
             } else if (tid == tok_.thinking_id) {
+                flush_stop_pending();
+                flush_utf8_buf("content", utf8_content_pending, full_content);
                 mode = ParseMode::Thinking;
             } else if (tid == tok_.content_text_id) {
                 mode = ParseMode::Content;
             } else if (tid == tok_.invoke_tool_id) {
+                flush_stop_pending();
+                flush_utf8_buf("content", utf8_content_pending, full_content);
                 mode = ParseMode::ToolJson;
                 tool_buf.clear();
             } else if (tid == tok_.end_message_id) {
+                flush_stop_pending();
+                flush_utf8_buf("content", utf8_content_pending, full_content);
                 if (mode == ParseMode::ToolJson) finish_tool_buf();
                 mode = ParseMode::None;
             } else {
@@ -1928,11 +1984,12 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 if (mode == ParseMode::Thinking) {
                     client_ok = emit_utf8_delta("reasoning", utf8_reasoning_pending, piece, full_reasoning);
                 } else if (mode == ParseMode::Content || mode == ParseMode::None) {
-                    client_ok = emit_utf8_delta("content", utf8_content_pending, piece, full_content);
+                    client_ok = emit_content_with_stop(piece);
                 } else if (mode == ParseMode::ToolJson) {
                     tool_buf += piece;
                 }
             }
+            if (stop_triggered) break;
         }
         RequestErrorInfo worker_err = st->read_error();
         auto record_telemetry = [&](bool cancelled, const std::string& fin_reason) {
@@ -1968,8 +2025,15 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             send_client_error(fd, stream, worker_err);
             return;
         }
-        flush_dsml_pending();
-        finish_tool_buf();
+        if (stop_triggered) {
+            st->cancelled.store(true, std::memory_order_relaxed);
+            sched_cv_.notify_one();
+            st->wait_until_finished(stop_worker_);
+            finish_reason = "stop";
+        } else {
+            flush_dsml_pending();
+            finish_tool_buf();
+        }
         record_telemetry(false, finish_reason);
 
         if (stream) {

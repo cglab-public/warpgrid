@@ -845,4 +845,112 @@ struct SseDeltaEmitter {
     }
 };
 
+static constexpr size_t kMaxStopSequences = 4;
+
+// Parse OpenAI `stop` parameter: absent/null, a single string, or an array of up to 4 strings.
+// Empty strings are ignored. Returns false with an error message on invalid type or >4 entries.
+inline bool parse_stop_sequences(const json::Value& req,
+                                 std::vector<std::string>& out,
+                                 std::string& err_out) {
+    out.clear();
+    err_out.clear();
+    if (!req.contains("stop")) return true;
+    const json::Value& v = req["stop"];
+    if (v.is_null()) return true;
+    if (v.is_string()) {
+        if (!v.as_str().empty()) out.push_back(v.as_str());
+        return true;
+    }
+    if (v.is_array()) {
+        if (v.arr.size() > kMaxStopSequences) {
+            err_out = "'stop' array must have at most 4 items";
+            return false;
+        }
+        for (const auto& item : v.arr) {
+            if (!item.is_string()) {
+                err_out = "'stop' array elements must be strings";
+                return false;
+            }
+            const std::string& s = item.as_str();
+            if (!s.empty() && std::find(out.begin(), out.end(), s) == out.end()) {
+                out.push_back(s);
+            }
+        }
+        return true;
+    }
+    err_out = "'stop' must be a string, an array of up to 4 strings, or null";
+    return false;
+}
+
+// Streaming & non-streaming OpenAI stop-sequence matcher.
+// Holds back only the shortest suffix that could still complete a stop sequence,
+// emits safe prefix bytes immediately for low-latency SSE, and strips the matched
+// stop sequence (plus any trailing bytes in the triggering piece) on match.
+class StopSequenceMatcher {
+    std::vector<std::string> stops_;
+    std::string pending_;
+    bool matched_ = false;
+
+public:
+    StopSequenceMatcher() = default;
+    explicit StopSequenceMatcher(std::vector<std::string> stops) : stops_(std::move(stops)) {
+        stops_.erase(std::remove_if(stops_.begin(), stops_.end(),
+                                    [](const std::string& s) { return s.empty(); }),
+                     stops_.end());
+    }
+
+    bool active() const { return !stops_.empty(); }
+    bool matched() const { return matched_; }
+
+    struct StepResult {
+        std::string emit;
+        bool matched = false;
+    };
+
+    StepResult push(std::string_view piece) {
+        if (matched_) return {{}, true};
+        if (stops_.empty()) return {std::string(piece), false};
+        if (piece.empty()) return {{}, false};
+
+        pending_.append(piece.data(), piece.size());
+
+        size_t best_pos = std::string::npos;
+        for (const auto& s : stops_) {
+            size_t pos = pending_.find(s);
+            if (pos != std::string::npos && pos < best_pos) {
+                best_pos = pos;
+            }
+        }
+        if (best_pos != std::string::npos) {
+            std::string out = pending_.substr(0, best_pos);
+            pending_.clear();
+            matched_ = true;
+            return {std::move(out), true};
+        }
+
+        size_t hold = 0;
+        for (const auto& s : stops_) {
+            size_t max_len = std::min(pending_.size(), s.size() - 1);
+            for (size_t len = max_len; len > hold; --len) {
+                if (pending_.compare(pending_.size() - len, len, s, 0, len) == 0) {
+                    hold = len;
+                    break;
+                }
+            }
+        }
+
+        size_t safe_len = pending_.size() - hold;
+        if (safe_len == 0) return {{}, false};
+        std::string out = pending_.substr(0, safe_len);
+        pending_.erase(0, safe_len);
+        return {std::move(out), false};
+    }
+
+    std::string flush() {
+        std::string out;
+        out.swap(pending_);
+        return out;
+    }
+};
+
 } // namespace ink

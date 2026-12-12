@@ -121,39 +121,42 @@ class FakeServer:
                             return
                         time.sleep(0.05)
                     return
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                if server.chunked:
-                    self.send_header("Transfer-Encoding", "chunked")
-                self.end_headers()
-                time.sleep(server.first_token_delay)
-                if server.error_event:
-                    self.wfile.write(b'data: {"error": "out of KV blocks"}\n\n')
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    if server.chunked:
+                        self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    time.sleep(server.first_token_delay)
+                    if server.error_event:
+                        self.wfile.write(b'data: {"error": "out of KV blocks"}\n\n')
+                        self.wfile.flush()
+                        return
+                    if server.trickle_s and not server.trickle_headers:
+                        stop = time.perf_counter() + server.trickle_s
+                        self.wfile.write(b'data: {"choices": ')
+                        while time.perf_counter() < stop:
+                            try:
+                                self.wfile.write(b" ")
+                                self.wfile.flush()
+                            except OSError:
+                                return
+                            time.sleep(0.05)
+                        return
+                    for token in tokens:
+                        chunk = {"choices": [{"delta": {"content": token}}]}
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                        self.wfile.flush()
+                        time.sleep(server.token_delay)
+                    prompt_tokens = sum(len(m["content"].split()) for m in payload["messages"])
+                    usage = {"prompt_tokens": prompt_tokens, "completion_tokens": len(tokens)}
+                    if not server.omit_usage:
+                        final = {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": usage}
+                        self.wfile.write(f"data: {json.dumps(final)}\n\n".encode())
+                    if not server.omit_done:
+                        self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
                     return
-                if server.trickle_s and not server.trickle_headers:
-                    stop = time.perf_counter() + server.trickle_s
-                    self.wfile.write(b'data: {"choices": ')
-                    while time.perf_counter() < stop:
-                        try:
-                            self.wfile.write(b" ")
-                            self.wfile.flush()
-                        except OSError:
-                            return
-                        time.sleep(0.05)
-                    return
-                for token in tokens:
-                    chunk = {"choices": [{"delta": {"content": token}}]}
-                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
-                    self.wfile.flush()
-                    time.sleep(server.token_delay)
-                prompt_tokens = sum(len(m["content"].split()) for m in payload["messages"])
-                usage = {"prompt_tokens": prompt_tokens, "completion_tokens": len(tokens)}
-                if not server.omit_usage:
-                    final = {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": usage}
-                    self.wfile.write(f"data: {json.dumps(final)}\n\n".encode())
-                if not server.omit_done:
-                    self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
 
         return Handler

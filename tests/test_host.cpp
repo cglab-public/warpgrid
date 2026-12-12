@@ -13380,7 +13380,6 @@ int main() {
         run_case("0", no_burst);
         EXPECT_TRUE(no_burst >= 1 && no_burst < 7);
     });
-
     run_test("test_worker_exception_boundary_and_fail_closed_health", []() {
         auto make_ds_tok = []() {
             auto* tok = new ink::Tokenizer();
@@ -14444,6 +14443,273 @@ int main() {
         }
 
         fs::remove_all(tmp_dir, ec);
+    });
+
+    run_test("test_stop_sequence_parser_and_matcher", []() {
+        std::vector<std::string> stops;
+        std::string err;
+
+        // Absent / null / empty string
+        EXPECT_TRUE(ink::parse_stop_sequences(json::parse("{}"), stops, err));
+        EXPECT_TRUE(stops.empty());
+        EXPECT_TRUE(ink::parse_stop_sequences(json::parse("{\"stop\":null}"), stops, err));
+        EXPECT_TRUE(stops.empty());
+        EXPECT_TRUE(ink::parse_stop_sequences(json::parse("{\"stop\":\"\"}"), stops, err));
+        EXPECT_TRUE(stops.empty());
+
+        // Single string
+        EXPECT_TRUE(ink::parse_stop_sequences(json::parse("{\"stop\":\"END\"}"), stops, err));
+        EXPECT_EQ(stops.size(), (size_t)1);
+        EXPECT_EQ(stops[0], std::string("END"));
+
+        // Array of up to 4 strings (skips empty, deduplicates)
+        EXPECT_TRUE(ink::parse_stop_sequences(json::parse("{\"stop\":[\"\\n\\n\",\"END\",\"\",\"END\"]}"), stops, err));
+        EXPECT_EQ(stops.size(), (size_t)2);
+        EXPECT_EQ(stops[0], std::string("\n\n"));
+        EXPECT_EQ(stops[1], std::string("END"));
+
+        // Invalid: >4 strings, non-string array element, non-string/non-array type
+        EXPECT_TRUE(!ink::parse_stop_sequences(json::parse("{\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}"), stops, err));
+        EXPECT_TRUE(!err.empty());
+        EXPECT_TRUE(!ink::parse_stop_sequences(json::parse("{\"stop\":[\"ok\", 123]}"), stops, err));
+        EXPECT_TRUE(!err.empty());
+        EXPECT_TRUE(!ink::parse_stop_sequences(json::parse("{\"stop\":42}"), stops, err));
+        EXPECT_TRUE(!err.empty());
+
+        // Matcher: empty stops -> direct pass-through
+        {
+            ink::StopSequenceMatcher m(std::vector<std::string>{});
+            EXPECT_TRUE(!m.active());
+            auto r = m.push("hello world");
+            EXPECT_EQ(r.emit, std::string("hello world"));
+            EXPECT_TRUE(!r.matched);
+        }
+
+        // Matcher: single-token match strips stop sequence and trailing text
+        {
+            ink::StopSequenceMatcher m({"END"});
+            auto r = m.push("hello END world");
+            EXPECT_EQ(r.emit, std::string("hello "));
+            EXPECT_TRUE(r.matched);
+            EXPECT_TRUE(m.flush().empty());
+        }
+
+        // Matcher: multi-token split match holds back prefix then strips cleanly
+        {
+            ink::StopSequenceMatcher m({"END"});
+            auto r1 = m.push("foo E");
+            EXPECT_EQ(r1.emit, std::string("foo "));
+            EXPECT_TRUE(!r1.matched);
+            auto r2 = m.push("ND bar");
+            EXPECT_EQ(r2.emit, std::string(""));
+            EXPECT_TRUE(r2.matched);
+        }
+
+        // Matcher: partial prefix false alarm emits held suffix
+        {
+            ink::StopSequenceMatcher m({"END"});
+            auto r1 = m.push("foo E");
+            EXPECT_EQ(r1.emit, std::string("foo "));
+            EXPECT_TRUE(!r1.matched);
+            auto r2 = m.push("X");
+            EXPECT_EQ(r2.emit, std::string("EX"));
+            EXPECT_TRUE(!r2.matched);
+            EXPECT_TRUE(m.flush().empty());
+        }
+
+        // Matcher: partial prefix at EOS flushes cleanly
+        {
+            ink::StopSequenceMatcher m({"END"});
+            auto r1 = m.push("foo EN");
+            EXPECT_EQ(r1.emit, std::string("foo "));
+            EXPECT_TRUE(!r1.matched);
+            EXPECT_EQ(m.flush(), std::string("EN"));
+        }
+
+        // Matcher: multiple stop sequences -> earliest match wins, overlapping prefixes handled
+        {
+            ink::StopSequenceMatcher m({"\n\n", "STOP", "</s>", "END"});
+            auto r = m.push("ab STOP cd END");
+            EXPECT_EQ(r.emit, std::string("ab "));
+            EXPECT_TRUE(r.matched);
+
+            ink::StopSequenceMatcher ov({"aab", "ab"});
+            auto o1 = ov.push("xxa");
+            EXPECT_EQ(o1.emit, std::string("xx"));
+            EXPECT_TRUE(!o1.matched);
+            auto o2 = ov.push("a");
+            EXPECT_EQ(o2.emit, std::string(""));
+            EXPECT_TRUE(!o2.matched);
+            auto o3 = ov.push("b!");
+            EXPECT_EQ(o3.emit, std::string(""));
+            EXPECT_TRUE(o3.matched);
+        }
+
+        // Matcher: 1-byte stop sequence & multi-byte UTF-8 stop sequence split across tokens
+        {
+            ink::StopSequenceMatcher s1({";"});
+            auto r1 = s1.push("abc");
+            EXPECT_EQ(r1.emit, std::string("abc"));
+            EXPECT_TRUE(!r1.matched);
+            auto r2 = s1.push("d;ef");
+            EXPECT_EQ(r2.emit, std::string("d"));
+            EXPECT_TRUE(r2.matched);
+
+            ink::StopSequenceMatcher u8({"\xE3\x80\x82"}); // U+3002 "。"
+            auto u1 = u8.push("ok\xE3");
+            EXPECT_EQ(u1.emit, std::string("ok"));
+            EXPECT_TRUE(!u1.matched);
+            auto u2 = u8.push("\x80\x82more");
+            EXPECT_EQ(u2.emit, std::string(""));
+            EXPECT_TRUE(u2.matched);
+        }
+    });
+    run_test("test_openai_and_deepseek_server_stop_sequences", []() {
+        // Shared byte-level tokenizer (ASCII 0..127 + DeepSeek special tokens)
+        auto* ds_tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        ds_tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        ds_tok->think_start_id = ds_tok->find_special_or_vocab("<think>", -1);
+        ds_tok->think_end_id = tok_think_end;
+
+        auto str_to_toks = [&](const std::string& s, bool add_eos) {
+            std::vector<int32_t> out;
+            out.push_back(tok_think_end); // close initial <think>
+            for (unsigned char c : s) out.push_back((int32_t)c);
+            if (add_eos) out.push_back(tok_eos);
+            return out;
+        };
+
+        struct MockStopBackend : public ink::ModelBackend {
+            std::mutex mu;
+            std::vector<int32_t> script;
+            size_t cursor = 0;
+            MockStopBackend() {
+                max_slots = 2; max_seq_len = 256; max_batch_tokens = 256;
+                num_kv_blocks = 16; num_snapshots = 0; draft_k = 0;
+            }
+            void set_script(std::vector<int32_t> s) {
+                std::lock_guard<std::mutex> lk(mu);
+                script = std::move(s);
+                cursor = 0;
+            }
+            int32_t next_tok() {
+                std::lock_guard<std::mutex> lk(mu);
+                if (script.empty()) return 0;
+                int32_t t = script[std::min(cursor, script.size() - 1)];
+                if (cursor + 1 < script.size()) ++cursor;
+                return t;
+            }
+            std::string arch_name() const override { return "deepseek_stop_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override { return next_tok(); }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = next_tok();
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(256, -10.0f);
+                int32_t t = next_tok();
+                if (t >= 0 && t < 256) logits[(size_t)t] = 10.0f;
+            }
+        };
+
+        auto* ds_model = new MockStopBackend();
+        const int ds_port = cov::start_server<MockStopBackend>([&](int p) {
+            return new ink::DeepSeekOpenAIServer(*ds_model, *ds_tok, "ds-stop", p);
+        });
+        EXPECT_TRUE(ds_port > 0);
+
+        auto& fx = cov::server_fixture();
+        const int oai_port = cov::start_server<cov::ScriptedModel>([&](int p) {
+            return new ink::OpenAIServer<cov::ScriptedModel>(*fx.model, *fx.tok, "oai-stop", p);
+        });
+        EXPECT_TRUE(oai_port > 0);
+
+        auto parse_sse = [](const std::string& body, std::string& content_out, std::string& fin_out, bool& saw_done) {
+            content_out.clear();
+            fin_out.clear();
+            saw_done = false;
+            size_t pos = 0;
+            while (pos < body.size()) {
+                size_t nl = body.find('\n', pos);
+                std::string line = (nl == std::string::npos) ? body.substr(pos) : body.substr(pos, nl - pos);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                pos = (nl == std::string::npos) ? body.size() : nl + 1;
+                if (line.rfind("data: ", 0) != 0) continue;
+                std::string payload = line.substr(6);
+                if (payload == "[DONE]") { saw_done = true; break; }
+                auto j = json::parse(payload);
+                const auto& ch = j["choices"].arr[0];
+                if (ch["delta"].contains("content") && ch["delta"]["content"].is_string()) {
+                    content_out += ch["delta"]["content"].as_str();
+                }
+                if (ch.contains("finish_reason") && ch["finish_reason"].is_string()) {
+                    fin_out = ch["finish_reason"].as_str();
+                }
+            }
+        };
+
+        auto verify_server = [&](int port, int partial_max_tokens, std::function<void(const std::string&, bool)> set_seq) {
+            // 1. Non-streaming JSON with single string stop (multi-token split "E","N","D")
+            set_seq("Hello World END trailing", true);
+            auto r1 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                    cov::chat_body("hi", "\"temperature\":0.0,\"max_tokens\":40,\"stop\":\"END\""));
+            EXPECT_EQ(r1.status, 200);
+            auto j1 = json::parse(r1.body);
+            EXPECT_EQ(j1["choices"].arr[0]["message"]["content"].as_str(), std::string("Hello World "));
+            EXPECT_EQ(j1["choices"].arr[0]["finish_reason"].as_str(), std::string("stop"));
+
+            // 2. Streaming SSE with array of 4 stop sequences
+            set_seq("Alpha Beta STOP Gamma", true);
+            auto r2 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                    cov::chat_body("hi", "\"stream\":true,\"temperature\":0.0,\"max_tokens\":40,\"stop\":[\"\\n\\n\",\"STOP\",\"END\",\"###\"]"));
+            EXPECT_EQ(r2.status, 200);
+            std::string sse_content, sse_fin;
+            bool saw_done = false;
+            parse_sse(r2.body, sse_content, sse_fin, saw_done);
+            EXPECT_EQ(sse_content, std::string("Alpha Beta "));
+            EXPECT_EQ(sse_fin, std::string("stop"));
+            EXPECT_TRUE(saw_done);
+
+            // 3. Partial prefix at max_tokens (no match) flushes held suffix and returns finish_reason="length"
+            set_seq("Hi EN", false);
+            auto r3 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                    cov::chat_body("hi", "\"temperature\":0.0,\"max_tokens\":" + std::to_string(partial_max_tokens) + ",\"stop\":\"END\""));
+            EXPECT_EQ(r3.status, 200);
+            auto j3 = json::parse(r3.body);
+            EXPECT_EQ(j3["choices"].arr[0]["message"]["content"].as_str(), std::string("Hi EN"));
+            EXPECT_EQ(j3["choices"].arr[0]["finish_reason"].as_str(), std::string("length"));
+
+            // 4. Invalid stop (>4 items) returns HTTP 400
+            auto r4 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                    cov::chat_body("hi", "\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]"));
+            EXPECT_EQ(r4.status, 400);
+        };
+
+        verify_server(ds_port, 6, [&](const std::string& s, bool add_eos) {
+            ds_model->set_script(str_to_toks(s, add_eos));
+        });
+        verify_server(oai_port, 5, [&](const std::string& s, bool add_eos) {
+            auto ids = cov::byte_ids(*fx.tok, s);
+            if (add_eos) ids.push_back(fx.tok->eos_id);
+            fx.model->set_script(std::move(ids));
+        });
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

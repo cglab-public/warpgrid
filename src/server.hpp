@@ -1273,6 +1273,14 @@ class OpenAIServer : public HttpServerBase {
 
     void handle_chat(socket_t fd, const json::Value& req) override {
         bool stream = req.contains("stream") && req["stream"].as_bool(false);
+        std::vector<std::string> stop_seqs;
+        std::string stop_err;
+        if (!parse_stop_sequences(req, stop_seqs, stop_err)) {
+            metrics_.on_request_error();
+            send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(stop_err) +
+                               ",\"type\":\"invalid_request_error\",\"param\":\"stop\"}}");
+            return;
+        }
         auto st = std::make_shared<RequestState>();
         st->max_tokens = req.contains("max_tokens") ? req["max_tokens"].as_int(512)
                        : (req.contains("max_completion_tokens") ? req["max_completion_tokens"].as_int(512) : 512);
@@ -1483,11 +1491,19 @@ class OpenAIServer : public HttpServerBase {
 
         const int ka_ms = keepalive_interval_ms_.load(std::memory_order_relaxed);
         SseDeltaEmitter sse{fd, served_name_, stream, ka_ms};
+        StopSequenceMatcher stop_matcher(std::move(stop_seqs));
+        bool stop_triggered = false;
 
         auto flush_pending_utf8 = [&]() -> bool {
             bool ok = true;
             if (!pending_reasoning_utf8.empty()) {
                 ok = sse.flush_utf8("reasoning", pending_reasoning_utf8, full_reasoning) && ok;
+            }
+            if (!stop_triggered && stop_matcher.active()) {
+                std::string tail = stop_matcher.flush();
+                if (!tail.empty()) {
+                    ok = sse.push_utf8("content", pending_content_utf8, tail, full_content) && ok;
+                }
             }
             if (!pending_content_utf8.empty()) {
                 ok = sse.flush_utf8("content", pending_content_utf8, full_content) && ok;
@@ -1613,7 +1629,18 @@ class OpenAIServer : public HttpServerBase {
                 if (mode == ParseMode::Thinking) {
                     client_ok = sse.push_utf8("reasoning", pending_reasoning_utf8, piece, full_reasoning);
                 } else if (mode == ParseMode::Content || mode == ParseMode::None) {
-                    client_ok = sse.push_utf8("content", pending_content_utf8, piece, full_content);
+                    auto sr = stop_matcher.push(piece);
+                    if (!sr.emit.empty()) {
+                        client_ok = sse.push_utf8("content", pending_content_utf8, sr.emit, full_content);
+                    }
+                    if (sr.matched) {
+                        stop_triggered = true;
+                        if (client_ok) {
+                            client_ok = sse.flush_utf8("content", pending_content_utf8, full_content);
+                        }
+                        finish_reason = "stop";
+                        break;
+                    }
                 } else if (mode == ParseMode::ToolJson) {
                     tool_buf += piece;
                 }
@@ -1686,11 +1713,20 @@ class OpenAIServer : public HttpServerBase {
                 std::unique_lock<std::mutex> lk(st->mu);
                 st->cv.wait(lk, [&]() { return st->finished || stop_worker_.load(std::memory_order_relaxed); });
             }
+            flush_pending_utf8();
             tool_buf.clear();
             if (full_content.empty() && tool_calls.empty()) {
                 const std::string note = "[warpgrid] stopped a repetition loop; please retry with a simpler step.";
                 full_content = note;
                 sse.send_delta("content", note);
+            }
+            finish_reason = "stop";
+        } else if (stop_triggered) {
+            st->cancelled.store(true, std::memory_order_relaxed);
+            sched_cv_.notify_one();
+            {
+                std::unique_lock<std::mutex> lk(st->mu);
+                st->cv.wait(lk, [&]() { return st->finished || stop_worker_.load(std::memory_order_relaxed); });
             }
             finish_reason = "stop";
         } else {
