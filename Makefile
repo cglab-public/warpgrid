@@ -75,15 +75,20 @@ USE_ROCM := $(if $(filter 1,$(ROCM)),1,$(if $(and $(filter 0,$(HAS_NVCC)),$(filt
 ifeq ($(USE_ROCM),1)
 HIPCC ?= hipcc
 comma := ,
+ROCM_PATH ?= $(shell hipconfig --rocmpath 2>/dev/null)
+ROCM_PATH := $(strip $(ROCM_PATH))
+ifeq ($(ROCM_PATH),)
+ROCM_PATH := /opt/rocm
+endif
 ROCM_ARCH ?= $(shell rocminfo 2>/dev/null | awk '/Name:[[:space:]]+gfx/{print $$2; exit}')
 ROCM_ARCHS := $(strip $(subst ;, ,$(subst $(comma), ,$(ROCM_ARCH))))
 ifeq ($(ROCM_ARCHS),)
 ROCM_ARCHS := gfx950
 endif
 ROCM_OFFLOAD_FLAGS := $(foreach arch,$(ROCM_ARCHS),--offload-arch=$(arch))
-CXXFLAGS := -O3 -std=c++20 -Isrc -DWARPGRID_ROCM -DHIPBLAS_V2 -Wall -Wno-unused-function -pthread
+CXXFLAGS := -O3 -std=c++20 -Isrc -I$(ROCM_PATH)/include -DWARPGRID_ROCM -DHIPBLAS_V2 -Wall -Wno-unused-function -pthread
 HIPFLAGS := $(CXXFLAGS) $(ROCM_OFFLOAD_FLAGS)
-LDFLAGS := -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl
+LDFLAGS := -L$(ROCM_PATH)/lib -Wl,-rpath,$(ROCM_PATH)/lib -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl
 
 ROCM_HDRS := src/models/inkling/rocm/model.hpp src/models/inkling/rocm/kernels.hpp src/models/inkling/rocm/dspark.hpp src/models/qwen4/rocm/model.hpp src/models/qwen4/rocm/kernels.hpp
 ROCM_OBJS := src/main_rocm.o src/models/inkling/rocm/model.o src/models/inkling/rocm/kernels.o src/models/inkling/rocm/dspark.o src/models/qwen4/rocm/model.o src/models/qwen4/rocm/kernels.o

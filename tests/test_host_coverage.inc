@@ -1023,27 +1023,36 @@ struct HttpResp {
     std::string body;
 };
 
-static int connect_port(int port) {
+static ink::socket_t connect_port(int port) {
     for (int attempt = 0; attempt < 200; ++attempt) {
-        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        ink::socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd == ink::kInvalidSocket) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            continue;
+        }
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         a.sin_port = htons((uint16_t)port);
         if (::connect(fd, (sockaddr*)&a, sizeof(a)) == 0) {
             // Never hang the suite: a response that stalls for 30 s reads as EOF and fails the test.
+#ifdef _WIN32
+            DWORD tv_ms = 30000;
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+#else
             timeval tv{30, 0};
             ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
 #ifdef SO_NOSIGPIPE
             int one = 1;
-            ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+            ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, reinterpret_cast<const char*>(&one), sizeof(one));
 #endif
             return fd;
         }
-        ::close(fd);
+        ink::win32::close_socket(fd);
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
-    return -1;
+    return ink::kInvalidSocket;
 }
 
 static HttpResp parse_resp(const std::string& raw) {
@@ -1058,7 +1067,7 @@ static HttpResp parse_resp(const std::string& raw) {
 
 // Reads until the peer closes. Returns false on a receive error/timeout or after a 60 s overall
 // deadline (e.g. a stuck stream that keeps sending keepalives), so the caller fails instead of hanging.
-static bool read_all(int fd, std::string& resp, int deadline_ms = 60000) {
+static bool read_all(ink::socket_t fd, std::string& resp, int deadline_ms = 60000) {
     const auto t0 = std::chrono::steady_clock::now();
     char buf[4096];
     for (;;) {
@@ -1078,15 +1087,15 @@ static bool read_all(int fd, std::string& resp, int deadline_ms = 60000) {
 
 // Sends `parts` one after another (with a short pause between) and reads the whole response.
 static HttpResp http_raw(int port, const std::vector<std::string>& parts) {
-    int fd = connect_port(port);
-    if (fd < 0) return {};
+    ink::socket_t fd = connect_port(port);
+    if (fd == ink::kInvalidSocket) return {};
     for (size_t i = 0; i < parts.size(); ++i) {
         if (i) std::this_thread::sleep_for(std::chrono::milliseconds(30));
-        ::send(fd, parts[i].data(), parts[i].size(), 0);
+        ::send(fd, parts[i].data(), static_cast<int>(parts[i].size()), 0);
     }
     std::string raw;
     const bool ok = read_all(fd, raw);
-    ::close(fd);
+    ink::win32::close_socket(fd);
     HttpResp r = parse_resp(raw);
     if (!ok) r.status = -1; // incomplete response: every status assertion fails
     return r;
@@ -1216,14 +1225,18 @@ static void test_server_http_routing_auth_and_dashboard() {
 
     // A client that hangs up before finishing its headers gets nothing and the server keeps serving.
     {
-        int fd = cov::connect_port(port);
+        ink::socket_t fd = cov::connect_port(port);
         const std::string partial = "GET /health HTTP/1.1\r\nHost: x\r\n";
-        ::send(fd, partial.data(), partial.size(), 0);
+        ::send(fd, partial.data(), static_cast<int>(partial.size()), 0);
+#ifdef _WIN32
+        ::shutdown(fd, SD_SEND);
+#else
         ::shutdown(fd, SHUT_WR);
+#endif
         std::string got;
         const bool closed = cov::read_all(fd, got, 10000);
         EXPECT_TRUE(closed && got.empty());
-        ::close(fd);
+        ink::win32::close_socket(fd);
     }
     EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 200);
 }
@@ -1510,18 +1523,18 @@ static void test_server_client_disconnect_cancels_request() {
     const int cancelled_before = cov::status_json(port)["requests"]["cancelled"].as_int(0);
     // A slow, effectively endless stream: the client reads the first bytes and hangs up.
     fx.model->set_script(cov::byte_ids(tok, "xyz"), 0, 5);
-    int fd = cov::connect_port(port);
+    ink::socket_t fd = cov::connect_port(port);
     const std::string body = cov::chat_body("long", "\"stream\":true,\"max_tokens\":100000");
     const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: " +
                             std::to_string(body.size()) + "\r\n\r\n" + body;
-    ::send(fd, req.data(), req.size(), 0);
+    ::send(fd, req.data(), static_cast<int>(req.size()), 0);
     char buf[256];
     ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
     EXPECT_TRUE(n > 0);
     EXPECT_TRUE(std::string(buf, (size_t)n).rfind("HTTP/1.1 200 OK", 0) == 0);
     linger lg{1, 0}; // reset the connection so the server's next send fails at once
-    ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
-    ::close(fd);
+    ::setsockopt(fd, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&lg), sizeof(lg));
+    ink::win32::close_socket(fd);
 
     int cancelled = cancelled_before;
     for (int i = 0; i < 200 && cancelled <= cancelled_before; ++i) {
@@ -1545,11 +1558,11 @@ static void test_server_sse_keepalive_while_prefill_is_slow() {
     s.push_back(tok.eos_id);
     fx.model->set_script(s);
     fx.model->hold_next_prefill = true;
-    int fd = cov::connect_port(port);
+    ink::socket_t fd = cov::connect_port(port);
     const std::string body = cov::chat_body("slow", "\"stream\":true");
     const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: " +
                             std::to_string(body.size()) + "\r\n\r\n" + body;
-    ::send(fd, req.data(), req.size(), 0);
+    ::send(fd, req.data(), static_cast<int>(req.size()), 0);
     const bool gated = fx.model->wait_in_gate();
     std::string raw;
     char buf[1024];
@@ -1562,7 +1575,7 @@ static void test_server_sse_keepalive_while_prefill_is_slow() {
     }
     fx.model->release_gate();
     const bool rest_ok = cov::read_all(fd, raw);
-    ::close(fd);
+    ink::win32::close_socket(fd);
     EXPECT_TRUE(gated && rest_ok);
     auto r = cov::parse_resp(raw);
     EXPECT_EQ(r.status, 200);

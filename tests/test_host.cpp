@@ -134,9 +134,12 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/deepseek_server.hpp"
 #define WARPGRID_MOBILE_API_IMPLEMENTATION
 #include "../src/android/warpgrid_mobile_api.h"
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -149,8 +152,9 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <sys/wait.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <vector>
 
 static int g_passed = 0;
@@ -701,10 +705,10 @@ static void test_telemetry_otlp_payload_and_loopback() {
     EXPECT_EQ(span["traceId"].as_str().size(), (size_t)32);
     EXPECT_EQ(span["spanId"].as_str().size(), (size_t)16);
 
-    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
-    EXPECT_TRUE(lfd >= 0);
+    ink::socket_t lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_TRUE(lfd != ink::kInvalidSocket);
     int opt = 1;
-    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -717,8 +721,8 @@ static void test_telemetry_otlp_payload_and_loopback() {
 
     std::string received;
     std::thread srv([&]() {
-        int cfd = ::accept(lfd, nullptr, nullptr);
-        if (cfd >= 0) {
+        ink::socket_t cfd = ::accept(lfd, nullptr, nullptr);
+        if (cfd != ink::kInvalidSocket) {
             char buf[4096];
             ssize_t n = 0;
             while ((n = ::recv(cfd, buf, sizeof(buf), 0)) > 0) {
@@ -733,10 +737,10 @@ static void test_telemetry_otlp_payload_and_loopback() {
                 }
             }
             const char* ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-            (void)::send(cfd, ok, std::strlen(ok), 0);
-            ::close(cfd);
+            (void)::send(cfd, ok, static_cast<int>(std::strlen(ok)), 0);
+            ink::win32::close_socket(cfd);
         }
-        ::close(lfd);
+        ink::win32::close_socket(lfd);
     });
 
     {
@@ -926,10 +930,10 @@ static void test_sse_keepalive_and_disconnect() {
     EXPECT_TRUE(!frame.empty() && frame.front() == ':');
     EXPECT_TRUE(frame.size() >= 2 && frame.substr(frame.size() - 2) == "\n\n");
     EXPECT_TRUE(ink::kSseKeepaliveIntervalMs > 0 && ink::kSseKeepaliveIntervalMs <= 15000);
-    EXPECT_TRUE(ink::is_socket_write_broken(-1));
+    EXPECT_TRUE(ink::is_socket_write_broken(ink::kInvalidSocket));
 
-    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
-    EXPECT_TRUE(lfd >= 0);
+    ink::socket_t lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_TRUE(lfd != ink::kInvalidSocket);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -939,27 +943,35 @@ static void test_sse_keepalive_and_disconnect() {
     socklen_t alen = sizeof(addr);
     EXPECT_EQ(::getsockname(lfd, (sockaddr*)&addr, &alen), 0);
 
-    int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
-    EXPECT_TRUE(cfd >= 0);
+    ink::socket_t cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_TRUE(cfd != ink::kInvalidSocket);
     EXPECT_EQ(::connect(cfd, (sockaddr*)&addr, sizeof(addr)), 0);
-    int sfd = ::accept(lfd, nullptr, nullptr);
-    EXPECT_TRUE(sfd >= 0);
+    ink::socket_t sfd = ::accept(lfd, nullptr, nullptr);
+    EXPECT_TRUE(sfd != ink::kInvalidSocket);
     EXPECT_TRUE(!ink::is_socket_write_broken(sfd));
 
+#ifdef _WIN32
+    EXPECT_EQ(::shutdown(cfd, SD_SEND), 0);
+    WSAPOLLFD wait_pfd{};
+    wait_pfd.fd = sfd;
+    wait_pfd.events = POLLRDNORM;
+    ::WSAPoll(&wait_pfd, 1, 200);
+#else
     EXPECT_EQ(::shutdown(cfd, SHUT_WR), 0);
     struct pollfd wait_pfd{};
     wait_pfd.fd = sfd;
     wait_pfd.events = POLLIN;
     ::poll(&wait_pfd, 1, 200);
+#endif
     EXPECT_TRUE(!ink::is_socket_write_broken(sfd));
-    EXPECT_EQ(::send(sfd, frame.data(), frame.size(), 0), (ssize_t)frame.size());
+    EXPECT_EQ(::send(sfd, frame.data(), static_cast<int>(frame.size()), 0), (ssize_t)frame.size());
     char rbuf[32] = {};
-    EXPECT_EQ(::recv(cfd, rbuf, frame.size(), 0), (ssize_t)frame.size());
+    EXPECT_EQ(::recv(cfd, rbuf, static_cast<int>(frame.size()), 0), (ssize_t)frame.size());
     EXPECT_EQ(std::string_view(rbuf, frame.size()), frame);
 
-    ::close(cfd);
-    ::close(sfd);
-    ::close(lfd);
+    ink::win32::close_socket(cfd);
+    ink::win32::close_socket(sfd);
+    ink::win32::close_socket(lfd);
 }
 
 static void test_inplace_slot_prefix_match() {
@@ -3541,6 +3553,7 @@ static void test_ssd_striped_concurrent_same_key_saves_serialize() {
     s.set_min_stripe_bytes(4096); // ~61 KiB entries -> 8 stripes of 8 KiB: a long rename sequence to interleave
     EXPECT_EQ(s.num_stripes(), 8);
 
+#ifndef _WIN32
     // (a) The commit waits for the cross-process lock another holder (here: this test) owns.
     {
         ink::SsdKvPayload p = make_ssd_payload(2, 300000, 60000, 1000, 1);
@@ -3563,6 +3576,7 @@ static void test_ssd_striped_concurrent_same_key_saves_serialize() {
         EXPECT_TRUE(s.load_longest_match(ssd_query(p), got));
         EXPECT_TRUE(ssd_payload_equal(got, p));
     }
+#endif
 
     // (b) Stress: 8 writers race on one prefix with different contents; the survivor is always one whole save.
     constexpr int kWriters = 8;
@@ -4110,12 +4124,14 @@ static void test_ttft_percentiles_poll_only() {
 }
 
 static void test_host_meminfo_reader() {
-    char path[] = "/tmp/wg_meminfo_XXXXXX";
-    int fd = mkstemp(path);
-    EXPECT_TRUE(fd >= 0);
-    const char* body = "MemTotal:       16777216 kB\nMemFree:         1048576 kB\nMemAvailable:    8388608 kB\nBuffers: 1 kB\n";
-    EXPECT_TRUE(write(fd, body, std::strlen(body)) == (ssize_t)std::strlen(body));
-    close(fd);
+    const std::string path_str = (std::filesystem::temp_directory_path() /
+                                  ("wg_meminfo_" + std::to_string((int)getpid()) + ".txt")).string();
+    const char* path = path_str.c_str();
+    {
+        std::ofstream f(path, std::ios::trunc);
+        EXPECT_TRUE(f.good());
+        f << "MemTotal:       16777216 kB\nMemFree:         1048576 kB\nMemAvailable:    8388608 kB\nBuffers: 1 kB\n";
+    }
     double tot = -1.0, avail = -1.0;
     EXPECT_TRUE(ink::parse_meminfo_file(path, tot, avail));
     EXPECT_EQ(tot, 16384.0);
@@ -5754,6 +5770,7 @@ static void test_lifecycle_read_tail_lines_bounded() {
 }
 
 
+#ifndef _WIN32
 static void test_lifecycle_zombie_detected_as_exited() {
     // Spawn a child that exits immediately and do NOT reap it: it becomes a zombie.
     pid_t child = fork();
@@ -5771,6 +5788,7 @@ static void test_lifecycle_zombie_detected_as_exited() {
     int status = 0;
     ::waitpid(child, &status, 0);
 }
+#endif
 
 static void test_model_family_detection() {
     using ink::ModelFamily;
@@ -6578,7 +6596,8 @@ static void test_generic_tokenizer_templates_and_unsupported_archs() {
 // ---- Codex E7.1 review, H1: GenericTransformerModel must size OpenAIServer's KV block pool ----
 namespace e7 {
 static int free_tcp_port() {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ink::socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == ink::kInvalidSocket) return -1;
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -6586,29 +6605,33 @@ static int free_tcp_port() {
     socklen_t len = sizeof(a);
     int port = -1;
     if (::bind(fd, (sockaddr*)&a, sizeof(a)) == 0 && ::getsockname(fd, (sockaddr*)&a, &len) == 0) port = ntohs(a.sin_port);
-    ::close(fd);
+    ink::win32::close_socket(fd);
     return port;
 }
 
 // One HTTP/1.1 request to 127.0.0.1:port (retries the connect while the server starts); returns the body.
 static std::string http_post(int port, const std::string& path, const std::string& body) {
-    int fd = -1;
-    for (int attempt = 0; attempt < 200 && fd < 0; ++attempt) {
+    ink::socket_t fd = ink::kInvalidSocket;
+    for (int attempt = 0; attempt < 200 && fd == ink::kInvalidSocket; ++attempt) {
         fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd == ink::kInvalidSocket) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            continue;
+        }
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         a.sin_port = htons((uint16_t)port);
         if (::connect(fd, (sockaddr*)&a, sizeof(a)) != 0) {
-            ::close(fd);
-            fd = -1;
+            ink::win32::close_socket(fd);
+            fd = ink::kInvalidSocket;
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }
     }
-    if (fd < 0) return "";
+    if (fd == ink::kInvalidSocket) return "";
     std::string req = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
                       std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
-    ::send(fd, req.data(), req.size(), 0);
+    ::send(fd, req.data(), static_cast<int>(req.size()), 0);
     std::string resp;
     char buf[4096];
     for (;;) {
@@ -6616,7 +6639,7 @@ static std::string http_post(int port, const std::string& path, const std::strin
         if (n <= 0) break;
         resp.append(buf, (size_t)n);
     }
-    ::close(fd);
+    ink::win32::close_socket(fd);
     size_t p = resp.find("\r\n\r\n");
     return p == std::string::npos ? std::string() : resp.substr(p + 4);
 }
@@ -9952,6 +9975,7 @@ static void test_default_top_k_propagation_and_overrides() {
     }
 }
 
+#ifndef _WIN32
 static void test_lifecycle_lock_fd_has_cloexec() {
     std::string dir = e7::tmp_path("cloexec_test_dir");
     std::error_code ec;
@@ -9964,6 +9988,7 @@ static void test_lifecycle_lock_fd_has_cloexec() {
     ink::release_instance_lock(fd);
     std::filesystem::remove_all(dir, ec);
 }
+#endif
 
 static void test_version_and_health_json() {
     const std::string ver = ink::warpgrid_version();
@@ -11532,6 +11557,9 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 }
 
 int main() {
+#ifdef _WIN32
+    ink::win32::ensure_winsock();
+#endif
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
@@ -11634,7 +11662,9 @@ int main() {
     run_test("test_lifecycle_status_is_read_only_semantics", test_lifecycle_status_is_read_only_semantics);
     run_test("test_lifecycle_wait_for_confirmed_exit_helper", test_lifecycle_wait_for_confirmed_exit_helper);
     run_test("test_lifecycle_read_tail_lines_bounded", test_lifecycle_read_tail_lines_bounded);
+#ifndef _WIN32
     run_test("test_lifecycle_zombie_detected_as_exited", test_lifecycle_zombie_detected_as_exited);
+#endif
     run_test("test_model_family_detection", test_model_family_detection);
     run_test("test_gguf_loader_synthetic_v3_roundtrip", test_gguf_loader_synthetic_v3_roundtrip);
     run_test("test_generic_model_tiny_forward_and_kv_parity", test_generic_model_tiny_forward_and_kv_parity);
@@ -11692,7 +11722,9 @@ int main() {
     run_test("test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels", test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels);
     run_test("test_loop_guard_intra_gen_ngram_and_session_analyzer", test_loop_guard_intra_gen_ngram_and_session_analyzer);
     run_test("test_default_top_k_propagation_and_overrides", test_default_top_k_propagation_and_overrides);
+#ifndef _WIN32
     run_test("test_lifecycle_lock_fd_has_cloexec", test_lifecycle_lock_fd_has_cloexec);
+#endif
     run_test("test_version_and_health_json", test_version_and_health_json);
     run_test("test_status_json_and_dashboard_version", test_status_json_and_dashboard_version);
     run_test("test_thinking_budget_qwen4_prompt_open_and_close_tag", test_thinking_budget_qwen4_prompt_open_and_close_tag);
@@ -13124,7 +13156,11 @@ int main() {
         std::string long_prompt(1300, 'x');
 
         auto run_case = [&](const char* burst_env, int& out_decode_at_second_prefill) {
+#ifdef _WIN32
+            _putenv_s("WARPGRID_DECODE_BURST_MS", burst_env);
+#else
             setenv("WARPGRID_DECODE_BURST_MS", burst_env, 1);
+#endif
             auto* mp = new MockBurstBackend();
             mp->tok_eos = tok_eos;
             int port = cov::start_server<MockBurstBackend>([&](int p) {
@@ -13149,7 +13185,11 @@ int main() {
             });
             t1.join();
             t2.join();
+#ifdef _WIN32
+            _putenv_s("WARPGRID_DECODE_BURST_MS", "");
+#else
             unsetenv("WARPGRID_DECODE_BURST_MS");
+#endif
             EXPECT_EQ(r1.status, 200);
             EXPECT_EQ(r2.status, 200);
             out_decode_at_second_prefill = mp->decode_calls_at_second_prefill.load();
