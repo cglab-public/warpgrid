@@ -12645,6 +12645,15 @@ int main() {
             std::atomic<int> batch_decode_sampled_calls{0};
             std::atomic<int> batch_prefill_long_calls{0};
             std::atomic<int> forward_logits_decode_calls{0};
+            std::atomic<int> max_draft_batch_width{0};
+            std::atomic<int> max_verify_batch_width{0};
+            std::atomic<int> max_decode_batch_width{0};
+            std::atomic<int> max_prefill_batch_width{0};
+            std::atomic<int> hold_prefill_pending_target{0};
+            std::mutex gate_mu;
+            std::condition_variable gate_cv;
+            bool prefill_gate_entered = false;
+            ink::DeepSeekOpenAIServer* srv_ptr = nullptr;
             int32_t tok_a = (int32_t)'A';
             int32_t tok_b = (int32_t)'B';
             int32_t tok_eos = 130;
@@ -12658,6 +12667,35 @@ int main() {
                 num_snapshots = 0;
                 draft_k = 3;
             }
+            static void record_max(std::atomic<int>& dst, int v) {
+                int prev = dst.load(std::memory_order_relaxed);
+                while (v > prev && !dst.compare_exchange_weak(prev, v, std::memory_order_relaxed)) {}
+            }
+            void maybe_hold_for_pending() {
+                int target = hold_prefill_pending_target.exchange(0, std::memory_order_acq_rel);
+                if (target <= 0 || !srv_ptr) return;
+                {
+                    std::lock_guard<std::mutex> lk(gate_mu);
+                    prefill_gate_entered = true;
+                }
+                gate_cv.notify_all();
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                while ((int)srv_ptr->pending_count() < target &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+            void arm_hold(int pending_target) {
+                {
+                    std::lock_guard<std::mutex> lk(gate_mu);
+                    prefill_gate_entered = false;
+                }
+                hold_prefill_pending_target.store(pending_target, std::memory_order_release);
+            }
+            void wait_hold_entered() {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                gate_cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return prefill_gate_entered; });
+            }
             std::string arch_name() const override { return "deepseek_v41_mock"; }
             void load(const std::string&, int, int, int) override {}
             void reset_cache(int) override {}
@@ -12666,19 +12704,23 @@ int main() {
             SlotPrefixCacheInfo slot_prefix_cache_info() const override {
                 SlotPrefixCacheInfo info{};
                 info.enabled = true;
-                info.kv_ring_cap = 256;
+                info.kv_ring_cap = 1024;
                 info.sliding_window = 64;
                 info.comp_ratio_align = 4;
                 info.dspark_swa = 64;
                 return info;
             }
-            int32_t forward_and_greedy(const int32_t*, int, int, int) override { return tok_think_end; }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override {
+                maybe_hold_for_pending();
+                return tok_eos;
+            }
             void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
                 for (int b = 0; b < B; ++b) out[b] = tok_eos;
             }
             bool forward_batch_prefill_greedy(
                 const int32_t*, const int32_t*, const int32_t* h_positions,
                 const int32_t* h_lens, int n_reqs, int32_t* h_out_tokens) override {
+                record_max(max_prefill_batch_width, n_reqs);
                 bool any_long = false;
                 for (int r = 0; r < n_reqs; ++r) {
                     if (h_positions[r] + h_lens[r] > 512) any_long = true;
@@ -12689,6 +12731,7 @@ int main() {
             }
             void forward_logits(const int32_t*, int T, int, std::vector<float>& logits, int) override {
                 if (T == 1) forward_logits_decode_calls.fetch_add(1, std::memory_order_relaxed);
+                else maybe_hold_for_pending();
                 logits.assign(160, -10.0f);
                 logits[(size_t)tok_think_end] = 10.0f;
             }
@@ -12706,6 +12749,7 @@ int main() {
                 const float*, const float*, std::mt19937* const* rngs,
                 int32_t* h_out_drafts, ink::DraftTokenDist* h_out_q, float*) override {
                 draft_batch_sampled_calls.fetch_add(1, std::memory_order_relaxed);
+                record_max(max_draft_batch_width, S);
                 std::vector<std::pair<double, int32_t>> q = {{0.6, tok_a}, {0.4, tok_b}};
                 for (int s = 0; s < S; ++s) {
                     for (int i = 0; i < num_draft; ++i) {
@@ -12731,6 +12775,7 @@ int main() {
                 const std::vector<std::vector<std::pair<double, int32_t>>>* const*,
                 ink::SpecVerifyResult* h_out_results) override {
                 verify_batch_sampled_calls.fetch_add(1, std::memory_order_relaxed);
+                record_max(max_verify_batch_width, B);
                 std::uniform_int_distribution<int> d(0, 1);
                 for (int b = 0; b < B; ++b) {
                     h_out_results[b].accepted = std::max(0, std::min(1, L - 1));
@@ -12742,6 +12787,7 @@ int main() {
                 const float*, const float*, std::mt19937* const* rngs,
                 int32_t* h_out_tokens) override {
                 batch_decode_sampled_calls.fetch_add(1, std::memory_order_relaxed);
+                record_max(max_decode_batch_width, B);
                 std::uniform_int_distribution<int> d(0, 1);
                 for (int b = 0; b < B; ++b) {
                     h_out_tokens[b] = (d(*rngs[b]) == 0) ? tok_a : tok_b;
@@ -12774,11 +12820,13 @@ int main() {
         model->tok_eos = tok_eos;
         model->tok_think_end = tok_think_end;
         int port = cov::start_server<MockSampledDsparkBackend>([&](int p) {
-            return new ink::DeepSeekOpenAIServer(*model, *tok, "ds-sampled", p);
+            auto* s = new ink::DeepSeekOpenAIServer(*model, *tok, "ds-sampled", p);
+            model->srv_ptr = s;
+            return s;
         });
         EXPECT_TRUE(port > 0);
 
-        // C=1 sampled DSpark with deterministic seed
+        // 1. C=1 sampled DSpark with deterministic seed & reference parity outputs
         auto r1 = cov::http_req(port, "POST", "/v1/chat/completions",
                                 cov::chat_body("hi", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":77,\"max_tokens\":8"));
         EXPECT_EQ(r1.status, 200);
@@ -12789,15 +12837,31 @@ int main() {
         EXPECT_TRUE(model->verify_sampled_calls.load() > 0);
         EXPECT_EQ(model->forward_logits_decode_calls.load(), 0);
 
-        // Same seed produces identical output
         auto r2 = cov::http_req(port, "POST", "/v1/chat/completions",
                                 cov::chat_body("hi", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":77,\"max_tokens\":8"));
         EXPECT_EQ(r2.status, 200);
-        auto j2 = json::parse(r2.body);
-        EXPECT_EQ(j2["choices"].arr.at(0)["message"]["content"].as_str(), c1);
+        EXPECT_EQ(json::parse(r2.body)["choices"].arr.at(0)["message"]["content"].as_str(), c1);
 
-        // C=2 concurrent sampled requests complete without falling back to unbatched forward_logits
-        cov::HttpResp cr1, cr2;
+        // Capture C=1 reference outputs for seeds 11 & 22 to verify per-request RNG parity under B=2 batching
+        auto ref11_r = cov::http_req(port, "POST", "/v1/chat/completions",
+                                     cov::chat_body("req one", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":11,\"max_tokens\":10"));
+        auto ref22_r = cov::http_req(port, "POST", "/v1/chat/completions",
+                                     cov::chat_body("req two", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":22,\"max_tokens\":10"));
+        EXPECT_EQ(ref11_r.status, 200);
+        EXPECT_EQ(ref22_r.status, 200);
+        std::string ref11 = json::parse(ref11_r.body)["choices"].arr.at(0)["message"]["content"].as_str();
+        std::string ref22 = json::parse(ref22_r.body)["choices"].arr.at(0)["message"]["content"].as_str();
+
+        // 2. Deterministic C=2 concurrent sampled DSpark: assert batch_width >= 2, non-zero counters & RNG parity.
+        // Hold a short greedy blocker until BOTH sampled requests are queued in pending_, so both are
+        // admitted and enter Step 3b batched sampled DSpark together from step 1 with identical RNG schedules.
+        model->arm_hold(2);
+        cov::HttpResp blk_s, cr1, cr2;
+        std::thread tblk_s([&]() {
+            blk_s = cov::http_req(port, "POST", "/v1/chat/completions",
+                                  cov::chat_body("blk_s", "\"temperature\":0.0,\"max_tokens\":1"));
+        });
+        model->wait_hold_entered();
         std::thread t1([&]() {
             cr1 = cov::http_req(port, "POST", "/v1/chat/completions",
                                 cov::chat_body("req one", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":11,\"max_tokens\":10"));
@@ -12806,11 +12870,120 @@ int main() {
             cr2 = cov::http_req(port, "POST", "/v1/chat/completions",
                                 cov::chat_body("req two", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":22,\"max_tokens\":10"));
         });
+        tblk_s.join();
         t1.join();
         t2.join();
+        EXPECT_EQ(blk_s.status, 200);
         EXPECT_EQ(cr1.status, 200);
         EXPECT_EQ(cr2.status, 200);
+        EXPECT_TRUE(model->draft_batch_sampled_calls.load() > 0);
+        EXPECT_TRUE(model->verify_batch_sampled_calls.load() > 0);
+        EXPECT_TRUE(model->max_draft_batch_width.load() >= 2);
+        EXPECT_TRUE(model->max_verify_batch_width.load() >= 2);
         EXPECT_EQ(model->forward_logits_decode_calls.load(), 0);
+        EXPECT_EQ(json::parse(cr1.body)["choices"].arr.at(0)["message"]["content"].as_str(), ref11);
+        EXPECT_EQ(json::parse(cr2.body)["choices"].arr.at(0)["message"]["content"].as_str(), ref22);
+
+        // 3. Deterministic C=2 long cached prefix (>512) + short uncached suffix -> batch_prefill_long_calls > 0
+        std::string long_p1(560, 'x');
+        std::string long_p2(560, 'y');
+        std::string long_p3(560, 'z');
+        // Warm three distinct slots concurrently (>512 tokens each -> 2 chunks, so all 3 occupy distinct slots 0, 1, 2)
+        model->arm_hold(2);
+        cov::HttpResp w0, w1, w2;
+        std::thread tw0([&]() {
+            w0 = cov::http_req(port, "POST", "/v1/chat/completions",
+                               cov::chat_body(long_p3 + " init3", "\"temperature\":0.0,\"max_tokens\":2"));
+        });
+        model->wait_hold_entered();
+        std::thread tw1([&]() {
+            w1 = cov::http_req(port, "POST", "/v1/chat/completions",
+                               cov::chat_body(long_p1 + " init1", "\"temperature\":0.0,\"max_tokens\":2"));
+        });
+        std::thread tw2([&]() {
+            w2 = cov::http_req(port, "POST", "/v1/chat/completions",
+                               cov::chat_body(long_p2 + " init2", "\"temperature\":0.0,\"max_tokens\":2"));
+        });
+        tw0.join();
+        tw1.join();
+        tw2.join();
+        EXPECT_EQ(w0.status, 200);
+        EXPECT_EQ(w1.status, 200);
+        EXPECT_EQ(w2.status, 200);
+
+        // Hold blk_r on long_p3's slot (cached > 512, never evicting long_p1 or long_p2) until BOTH lp1_r & lp2_r are queued.
+        model->arm_hold(2);
+        cov::HttpResp blk_r, lp1_r, lp2_r;
+        std::thread tblk([&]() {
+            blk_r = cov::http_req(port, "POST", "/v1/chat/completions",
+                                  cov::chat_body(long_p3 + " blk", "\"temperature\":0.0,\"max_tokens\":1"));
+        });
+        model->wait_hold_entered();
+        std::thread tlp1([&]() {
+            lp1_r = cov::http_req(port, "POST", "/v1/chat/completions",
+                                  cov::chat_body(long_p1 + " suffix_a", "\"temperature\":0.0,\"max_tokens\":2"));
+        });
+        std::thread tlp2([&]() {
+            lp2_r = cov::http_req(port, "POST", "/v1/chat/completions",
+                                  cov::chat_body(long_p2 + " suffix_b", "\"temperature\":0.0,\"max_tokens\":2"));
+        });
+        tblk.join();
+        tlp1.join();
+        tlp2.join();
+        EXPECT_EQ(blk_r.status, 200);
+        EXPECT_EQ(lp1_r.status, 200);
+        EXPECT_EQ(lp2_r.status, 200);
+        EXPECT_TRUE(model->batch_prefill_long_calls.load() > 0);
+        EXPECT_TRUE(model->max_prefill_batch_width.load() >= 2);
+
+        // 4. Deterministic C=2 non-spec sampled batch decode: assert batch_decode_sampled_calls > 0, width >= 2 & RNG parity
+        auto* dec_model = new MockSampledDsparkBackend();
+        dec_model->draft_k = 0;
+        dec_model->tok_eos = tok_eos;
+        dec_model->tok_think_end = tok_think_end;
+        int dec_port = cov::start_server<MockSampledDsparkBackend>([&](int p) {
+            auto* s = new ink::DeepSeekOpenAIServer(*dec_model, *tok, "ds-sampled-dec", p);
+            dec_model->srv_ptr = s;
+            return s;
+        });
+        EXPECT_TRUE(dec_port > 0);
+        auto dref1_r = cov::http_req(dec_port, "POST", "/v1/chat/completions",
+                                     cov::chat_body("dec one", "\"temperature\":0.8,\"top_p\":0.9,\"seed\":31,\"max_tokens\":8"));
+        auto dref2_r = cov::http_req(dec_port, "POST", "/v1/chat/completions",
+                                     cov::chat_body("dec two", "\"temperature\":0.8,\"top_p\":0.9,\"seed\":32,\"max_tokens\":8"));
+        EXPECT_EQ(dref1_r.status, 200);
+        EXPECT_EQ(dref2_r.status, 200);
+        std::string dref1 = json::parse(dref1_r.body)["choices"].arr.at(0)["message"]["content"].as_str();
+        std::string dref2 = json::parse(dref2_r.body)["choices"].arr.at(0)["message"]["content"].as_str();
+
+        dec_model->batch_decode_sampled_calls.store(0);
+        dec_model->max_decode_batch_width.store(0);
+        dec_model->arm_hold(2);
+        cov::HttpResp blk_d, dr1, dr2;
+        std::thread tblk_d([&]() {
+            blk_d = cov::http_req(dec_port, "POST", "/v1/chat/completions",
+                                  cov::chat_body("blk_d", "\"temperature\":0.0,\"max_tokens\":1"));
+        });
+        dec_model->wait_hold_entered();
+        std::thread td1([&]() {
+            dr1 = cov::http_req(dec_port, "POST", "/v1/chat/completions",
+                                cov::chat_body("dec one", "\"temperature\":0.8,\"top_p\":0.9,\"seed\":31,\"max_tokens\":8"));
+        });
+        std::thread td2([&]() {
+            dr2 = cov::http_req(dec_port, "POST", "/v1/chat/completions",
+                                cov::chat_body("dec two", "\"temperature\":0.8,\"top_p\":0.9,\"seed\":32,\"max_tokens\":8"));
+        });
+        tblk_d.join();
+        td1.join();
+        td2.join();
+        EXPECT_EQ(blk_d.status, 200);
+        EXPECT_EQ(dr1.status, 200);
+        EXPECT_EQ(dr2.status, 200);
+        EXPECT_TRUE(dec_model->batch_decode_sampled_calls.load() > 0);
+        EXPECT_TRUE(dec_model->max_decode_batch_width.load() >= 2);
+        EXPECT_EQ(dec_model->forward_logits_decode_calls.load(), 0);
+        EXPECT_EQ(json::parse(dr1.body)["choices"].arr.at(0)["message"]["content"].as_str(), dref1);
+        EXPECT_EQ(json::parse(dr2.body)["choices"].arr.at(0)["message"]["content"].as_str(), dref2);
     });
 
     run_test("test_deepseek_server_batched_chained_verify_parity", []() {
@@ -13204,6 +13377,502 @@ int main() {
         int no_burst = -1;
         run_case("0", no_burst);
         EXPECT_TRUE(no_burst >= 1 && no_burst < 7);
+    });
+
+    run_test("test_worker_exception_boundary_and_fail_closed_health", []() {
+        auto make_ds_tok = []() {
+            auto* tok = new ink::Tokenizer();
+            std::vector<std::string> vocab;
+            std::vector<int32_t> token_types;
+            for (int c = 0; c < 128; ++c) {
+                vocab.push_back(std::string(1, (char)c));
+                token_types.push_back(1);
+            }
+            const int32_t tok_bos = (int32_t)vocab.size();
+            vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+            const int32_t tok_eos = (int32_t)vocab.size();
+            vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+            vocab.push_back("<｜System｜>"); token_types.push_back(3);
+            vocab.push_back("<｜User｜>"); token_types.push_back(3);
+            vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+            vocab.push_back("<think>"); token_types.push_back(3);
+            const int32_t tok_think_end = (int32_t)vocab.size();
+            vocab.push_back("</think>"); token_types.push_back(3);
+            tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+            tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+            tok->think_end_id = tok_think_end;
+            return tok;
+        };
+
+        struct FaultyDeepSeekBackend : public ink::ModelBackend {
+            std::atomic<bool> fail_next{false};
+            int32_t tok_eos = 129;
+            FaultyDeepSeekBackend() {
+                max_slots = 2;
+                max_seq_len = 512;
+                max_batch_tokens = 256;
+                num_kv_blocks = 16;
+                num_snapshots = 0;
+                draft_k = 0;
+            }
+            std::string arch_name() const override { return "deepseek_fault_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            SlotPrefixCacheInfo slot_prefix_cache_info() const override {
+                SlotPrefixCacheInfo info{};
+                info.enabled = false;
+                return info;
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override {
+                if (fail_next.load(std::memory_order_acquire)) {
+                    throw std::runtime_error("simulated CUDA/NCCL device fault");
+                }
+                return tok_eos;
+            }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = tok_eos;
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(160, -10.0f);
+                logits[(size_t)tok_eos] = 10.0f;
+            }
+        };
+
+        // 1. Non-streaming fatal worker exception -> HTTP 503 JSON error + /health 503 fail-closed
+        {
+            auto* tok = make_ds_tok();
+            auto* m = new FaultyDeepSeekBackend();
+            m->tok_eos = tok->eos_id;
+            int port = cov::start_server<FaultyDeepSeekBackend>([&](int p) {
+                return new ink::DeepSeekOpenAIServer(*m, *tok, "ds-fault", p);
+            });
+            EXPECT_TRUE(port > 0);
+            EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 200);
+
+            m->fail_next.store(true, std::memory_order_release);
+            auto r_err = cov::http_req(port, "POST", "/v1/chat/completions",
+                                       cov::chat_body("trigger fault", "\"temperature\":0.0,\"max_tokens\":4"));
+            EXPECT_EQ(r_err.status, 503);
+            EXPECT_TRUE(r_err.body.find("simulated CUDA/NCCL device fault") != std::string::npos);
+
+            // /health must now fail closed with HTTP 503 and status=unhealthy
+            auto h_bad = cov::http_req(port, "GET", "/health");
+            EXPECT_EQ(h_bad.status, 503);
+            EXPECT_TRUE(h_bad.body.find("\"status\":\"unhealthy\"") != std::string::npos);
+            EXPECT_TRUE(h_bad.body.find("simulated CUDA/NCCL device fault") != std::string::npos);
+
+            // Subsequent chat requests fail immediately with HTTP 503 (never hang)
+            auto r_after = cov::http_req(port, "POST", "/v1/chat/completions",
+                                         cov::chat_body("after fault", "\"temperature\":0.0,\"max_tokens\":4"));
+            EXPECT_EQ(r_after.status, 503);
+        }
+
+        // 1b. Fatal exception thrown mid-admission (set_slot_block_table) must unblock admitting request with HTTP 503
+        {
+            struct AdmitFaultBackend : public FaultyDeepSeekBackend {
+                std::atomic<bool> fail_block_table{false};
+                AdmitFaultBackend() { num_snapshots = 2; }
+                void set_slot_block_table(int, const int32_t*, int) override {
+                    if (fail_block_table.load(std::memory_order_acquire)) {
+                        throw std::runtime_error("simulated admission block-table fault");
+                    }
+                }
+            };
+            auto* tok = make_ds_tok();
+            auto* m = new AdmitFaultBackend();
+            m->tok_eos = tok->eos_id;
+            int port = cov::start_server<AdmitFaultBackend>([&](int p) {
+                return new ink::DeepSeekOpenAIServer(*m, *tok, "ds-admit-fault", p);
+            });
+            EXPECT_TRUE(port > 0);
+            // Warm one request to publish a prefix block so the 2nd request hits set_slot_block_table during admission
+            std::string pfx(120, 'm');
+            EXPECT_EQ(cov::http_req(port, "POST", "/v1/chat/completions",
+                                    cov::chat_body(pfx + " a", "\"temperature\":0.0,\"max_tokens\":2")).status, 200);
+            m->fail_block_table.store(true, std::memory_order_release);
+            auto r_admit_err = cov::http_req(port, "POST", "/v1/chat/completions",
+                                             cov::chat_body(pfx + " b", "\"temperature\":0.0,\"max_tokens\":2"));
+            EXPECT_EQ(r_admit_err.status, 503);
+            EXPECT_TRUE(r_admit_err.body.find("simulated admission block-table fault") != std::string::npos);
+            EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 503);
+        }
+
+        // 2. Streaming fatal worker exception -> explicit SSE error event + /health 503
+        {
+            auto* tok = make_ds_tok();
+            auto* m = new FaultyDeepSeekBackend();
+            m->tok_eos = tok->eos_id;
+            m->fail_next.store(true, std::memory_order_release);
+            int port = cov::start_server<FaultyDeepSeekBackend>([&](int p) {
+                return new ink::DeepSeekOpenAIServer(*m, *tok, "ds-fault-sse", p);
+            });
+            EXPECT_TRUE(port > 0);
+            auto r_sse = cov::http_req(port, "POST", "/v1/chat/completions",
+                                       cov::chat_body("trigger sse fault", "\"stream\":true,\"temperature\":0.0,\"max_tokens\":4"));
+            EXPECT_EQ(r_sse.status, 200);
+            EXPECT_TRUE(r_sse.body.find("event: error") != std::string::npos);
+            EXPECT_TRUE(r_sse.body.find("simulated CUDA/NCCL device fault") != std::string::npos);
+            EXPECT_TRUE(r_sse.body.find("[DONE]") == std::string::npos);
+            EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 503);
+        }
+
+        // 3. OpenAIServer fatal worker exception -> HTTP 503 + /health 503
+        {
+            struct FaultyOpenAIModel : public cov::ScriptedModel {
+                std::atomic<bool> fail_next{false};
+                int32_t forward_and_greedy(const int32_t* toks, int T, int pos, int slot) {
+                    if (fail_next.load(std::memory_order_acquire)) {
+                        throw std::runtime_error("simulated Metal/CUDA fault in OpenAIServer");
+                    }
+                    return cov::ScriptedModel::forward_and_greedy(toks, T, pos, slot);
+                }
+            };
+            auto& fx = cov::server_fixture();
+            auto* fm = new FaultyOpenAIModel();
+            fm->quiet = true;
+            fm->n_threads = 1;
+            const std::string path = e7::tmp_path("cov_fault_oai.gguf");
+            e7::TinySpec spec;
+            e7::build_tiny_gguf(spec, path);
+            fm->load(path, 256, 64, 2);
+            std::remove(path.c_str());
+            int port = cov::start_server<FaultyOpenAIModel>([&](int p) {
+                return new ink::OpenAIServer<FaultyOpenAIModel>(*fm, *fx.tok, "oai-fault", p);
+            });
+            EXPECT_TRUE(port > 0);
+            EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 200);
+            fm->fail_next.store(true, std::memory_order_release);
+            auto r_err = cov::http_req(port, "POST", "/v1/chat/completions",
+                                       cov::chat_body("boom", "\"temperature\":0.0,\"max_tokens\":4"));
+            EXPECT_EQ(r_err.status, 503);
+            EXPECT_TRUE(r_err.body.find("simulated Metal/CUDA fault in OpenAIServer") != std::string::npos);
+            EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 503);
+        }
+    });
+
+    run_test("test_kv_cache_exhaustion_recoverable_error", []() {
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+        tok->think_end_id = tok_think_end;
+
+        struct TinyKvBackend : public ink::ModelBackend {
+            int32_t tok_eos = 129;
+            TinyKvBackend() {
+                max_slots = 2;
+                max_seq_len = 512;
+                max_batch_tokens = 256;
+                num_kv_blocks = 2; // 2 * 64 = 128 tokens max
+                num_snapshots = 0;
+                draft_k = 0;
+            }
+            std::string arch_name() const override { return "deepseek_tiny_kv_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            SlotPrefixCacheInfo slot_prefix_cache_info() const override {
+                SlotPrefixCacheInfo info{};
+                info.enabled = false;
+                return info;
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override { return tok_eos; }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = tok_eos;
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(160, -10.0f);
+                logits[(size_t)tok_eos] = 10.0f;
+            }
+        };
+
+        auto* m = new TinyKvBackend();
+        m->tok_eos = tok_eos;
+        int port = cov::start_server<TinyKvBackend>([&](int p) {
+            return new ink::DeepSeekOpenAIServer(*m, *tok, "ds-tiny-kv", p);
+        });
+        EXPECT_TRUE(port > 0);
+
+        // Prompt of ~220 tokens needs 4 KV blocks (> 2 available) -> recoverable HTTP 503 error (never silent HTTP 200!)
+        std::string too_big_for_kv(220, 'a');
+        auto r_oom = cov::http_req(port, "POST", "/v1/chat/completions",
+                                   cov::chat_body(too_big_for_kv, "\"temperature\":0.0,\"max_tokens\":4"));
+        EXPECT_EQ(r_oom.status, 503);
+        EXPECT_TRUE(r_oom.body.find("KV cache block pool exhausted") != std::string::npos);
+
+        // Streaming KV exhaustion returns explicit SSE error event (not silent [DONE])
+        auto r_oom_sse = cov::http_req(port, "POST", "/v1/chat/completions",
+                                       cov::chat_body(too_big_for_kv, "\"stream\":true,\"temperature\":0.0,\"max_tokens\":4"));
+        EXPECT_EQ(r_oom_sse.status, 200);
+        EXPECT_TRUE(r_oom_sse.body.find("event: error") != std::string::npos);
+        EXPECT_TRUE(r_oom_sse.body.find("KV cache block pool exhausted") != std::string::npos);
+        EXPECT_TRUE(r_oom_sse.body.find("[DONE]") == std::string::npos);
+
+        // Server MUST remain healthy and a smaller request MUST succeed cleanly!
+        EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 200);
+        auto r_ok = cov::http_req(port, "POST", "/v1/chat/completions",
+                                  cov::chat_body("hi", "\"temperature\":0.0,\"max_tokens\":4"));
+        EXPECT_EQ(r_ok.status, 200);
+    });
+
+    run_test("test_chunk_prefill_cancellation_and_slot_reuse", []() {
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+        tok->think_end_id = tok_think_end;
+
+        struct ChunkedCancelBackend : public ink::ModelBackend {
+            int32_t tok_eos = 129;
+            std::atomic<int> prefill_chunks{0};
+            std::atomic<bool> hold_first_chunk{true};
+            std::mutex mu;
+            std::condition_variable cv;
+            bool first_chunk_entered = false;
+            bool allow_continue = false;
+
+            ChunkedCancelBackend() {
+                max_slots = 1;
+                max_seq_len = 1024;
+                max_batch_tokens = 64; // ~450-token prompt -> ~8 chunks
+                num_kv_blocks = 32;
+                num_snapshots = 0;
+                draft_k = 0;
+            }
+            std::string arch_name() const override { return "deepseek_cancel_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            SlotPrefixCacheInfo slot_prefix_cache_info() const override {
+                SlotPrefixCacheInfo info{};
+                info.enabled = true;
+                info.kv_ring_cap = 1024;
+                info.sliding_window = 64;
+                info.comp_ratio_align = 4;
+                info.dspark_swa = 64;
+                return info;
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override {
+                int c = prefill_chunks.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (c == 1 && hold_first_chunk.load(std::memory_order_acquire)) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        first_chunk_entered = true;
+                    }
+                    cv.notify_all();
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return allow_continue; });
+                }
+                return tok_eos;
+            }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = tok_eos;
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(160, -10.0f);
+                logits[(size_t)tok_eos] = 10.0f;
+            }
+        };
+
+        auto* m = new ChunkedCancelBackend();
+        m->tok_eos = tok_eos;
+        int port = cov::start_server<ChunkedCancelBackend>([&](int p) {
+            auto* s = new ink::DeepSeekOpenAIServer(*m, *tok, "ds-cancel", p);
+            s->set_keepalive_interval_ms(15);
+            return s;
+        });
+        EXPECT_TRUE(port > 0);
+
+        // Connect raw TCP socket, send streaming long-prefill request, read SSE headers, then disconnect mid-prefill!
+        int cfd = cov::connect_port(port);
+        EXPECT_TRUE(cfd >= 0);
+        std::string long_msg(450, 'q');
+        std::string body = cov::chat_body(long_msg, "\"stream\":true,\"temperature\":0.0,\"max_tokens\":4");
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        EXPECT_TRUE(ink::HttpServerBase::send_all(cfd, req));
+
+        // Wait until worker enters prefill chunk 1
+        {
+            std::unique_lock<std::mutex> lk(m->mu);
+            EXPECT_TRUE(m->cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return m->first_chunk_entered; }));
+        }
+        // Close client socket abruptly mid-prefill
+        ::close(cfd);
+        // Give keepalive (15ms interval) time to detect broken socket and set st->cancelled = true
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        // Release chunk 1 -> worker must see cancelled before chunk 2 and skip remaining ~7 chunks!
+        {
+            std::lock_guard<std::mutex> lk(m->mu);
+            m->allow_continue = true;
+        }
+        m->cv.notify_all();
+
+        // Subsequent request must cleanly reuse slot 0 and succeed
+        m->hold_first_chunk.store(false, std::memory_order_release);
+        int chunks_before_reuse = 0;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (std::chrono::steady_clock::now() < deadline) {
+            auto st_r = cov::http_req(port, "GET", "/status");
+            if (st_r.status == 200) {
+                auto sj_poll = json::parse(st_r.body);
+                if (sj_poll["requests"]["cancelled"].as_int(0) >= 1) {
+                    chunks_before_reuse = m->prefill_chunks.load();
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        // Only chunk 1 (or at most 2 if timing overlapped) ran out of ~8 total chunks!
+        EXPECT_TRUE(chunks_before_reuse >= 1 && chunks_before_reuse <= 2);
+
+        auto r_reuse = cov::http_req(port, "POST", "/v1/chat/completions",
+                                     cov::chat_body("reuse slot 0", "\"temperature\":0.0,\"max_tokens\":4"));
+        EXPECT_EQ(r_reuse.status, 200);
+        auto st_after = cov::http_req(port, "GET", "/status");
+        EXPECT_EQ(st_after.status, 200);
+        auto sj = json::parse(st_after.body);
+        EXPECT_EQ(sj["requests"]["pending"].as_int(-1), 0);
+        EXPECT_EQ(sj["requests"]["active"].as_int(-1), 0);
+        EXPECT_TRUE(sj["requests"]["cancelled"].as_int(0) >= 1);
+    });
+
+    run_test("test_server_hygiene_connection_bound_and_req_id", []() {
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+        tok->think_end_id = tok_think_end;
+
+        struct SimpleHygieneBackend : public ink::ModelBackend {
+            int32_t tok_eos = 129;
+            SimpleHygieneBackend() {
+                max_slots = 2;
+                max_seq_len = 512;
+                max_batch_tokens = 256;
+                num_kv_blocks = 16;
+                num_snapshots = 0;
+                draft_k = 0;
+            }
+            std::string arch_name() const override { return "deepseek_hygiene_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            SlotPrefixCacheInfo slot_prefix_cache_info() const override {
+                SlotPrefixCacheInfo info{};
+                info.enabled = false;
+                return info;
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override { return tok_eos; }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = tok_eos;
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(160, -10.0f);
+                logits[(size_t)tok_eos] = 10.0f;
+            }
+        };
+
+        auto* m = new SimpleHygieneBackend();
+        m->tok_eos = tok_eos;
+        const int port = e7::free_tcp_port();
+        auto srv = std::make_unique<ink::DeepSeekOpenAIServer>(*m, *tok, "ds-hygiene", port);
+        srv->set_max_connections(1);
+        std::thread srv_thr([&]() { srv->run(); });
+        struct StopGuard {
+            ink::DeepSeekOpenAIServer* s;
+            std::thread* t;
+            ~StopGuard() {
+                if (s) s->request_stop();
+                if (t && t->joinable()) t->join();
+            }
+        } stop_guard{srv.get(), &srv_thr};
+
+        // Wait for server to listen
+        EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 200);
+
+        // 1. Verify single req_id increment per request (req-1, req-2 — no duplicate increment!)
+        EXPECT_EQ(cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body("first")).status, 200);
+        EXPECT_EQ(cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body("second")).status, 200);
+        auto st_r = cov::http_req(port, "GET", "/status");
+        EXPECT_EQ(st_r.status, 200);
+        EXPECT_TRUE(st_r.body.find("\"req-1\"") != std::string::npos);
+        EXPECT_TRUE(st_r.body.find("\"req-2\"") != std::string::npos);
+        EXPECT_TRUE(st_r.body.find("\"req-3\"") == std::string::npos);
+
+        // 2. Verify bounded connection concurrency (max_connections=1):
+        // Hold 1 idle connection open -> 2nd connection is immediately rejected with HTTP 503!
+        int held_fd = cov::connect_port(port);
+        EXPECT_TRUE(held_fd >= 0);
+        struct FdGuard {
+            int& fd;
+            ~FdGuard() { if (fd >= 0) { ::close(fd); fd = -1; } }
+        } fd_guard{held_fd};
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+        while (srv->active_connections() < 1 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXPECT_EQ(srv->active_connections(), 1);
+        auto r_over = cov::http_req(port, "GET", "/health");
+        EXPECT_EQ(r_over.status, 503);
+        EXPECT_TRUE(r_over.body.find("Too many concurrent connections") != std::string::npos);
+
+        // Close held connection -> next request succeeds
+        ::close(held_fd);
+        held_fd = -1;
+        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+        while (srv->active_connections() > 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 200);
+
+        // 3. Clean thread shutdown via request_stop()
+        srv->request_stop();
+        srv_thr.join();
+        stop_guard.s = nullptr;
+        srv.reset();
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

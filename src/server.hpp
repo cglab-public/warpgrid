@@ -68,7 +68,7 @@ class OpenAIServer : public HttpServerBase {
     int loop_tool_threshold_ = 3;
     std::vector<uint8_t> dry_breaker_table_;
 
-    struct RequestState {
+    struct RequestState : public RequestChannel {
         uint64_t req_id = 0;
         std::vector<int32_t> prompt_ids;
         std::vector<int64_t> cache_keys;
@@ -107,26 +107,6 @@ class OpenAIServer : public HttpServerBase {
         std::atomic<int> spec_drafted{0};
         std::atomic<int> spec_accepted{0};
         std::atomic<bool> used_dflash2{false};
-
-        // Output token stream consumed by HTTP thread
-        std::mutex mu;
-        std::condition_variable cv;
-        std::deque<int32_t> tokens;
-        bool finished = false;
-        std::atomic<bool> cancelled{false};
-        std::string error;
-
-        void push_token(int32_t tid) {
-            std::lock_guard<std::mutex> lk(mu);
-            tokens.push_back(tid);
-            cv.notify_one();
-        }
-        void mark_done(const std::string& err = "") {
-            std::lock_guard<std::mutex> lk(mu);
-            if (!err.empty()) error = err;
-            finished = true;
-            cv.notify_one();
-        }
     };
 
     std::mutex sched_mu_;
@@ -150,6 +130,7 @@ class OpenAIServer : public HttpServerBase {
         metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
                                  prefix_cache.total_blocks());
         std::vector<std::shared_ptr<RequestState>> active;
+        std::shared_ptr<RequestState> admitting_req;
         std::vector<float> logits;
         std::vector<float> verify_logits;
 
@@ -193,6 +174,46 @@ class OpenAIServer : public HttpServerBase {
                                      prefix_cache.total_blocks());
         };
 
+        auto finish_active_at = [&](size_t idx,
+                                    const std::string& err = "",
+                                    int status = 500,
+                                    const char* type = "server_error",
+                                    const char* code = "internal_error",
+                                    bool keep_inplace = true) {
+            auto& r = active[idx];
+            if (r->hit_snap_id >= 0) {
+                prefix_cache.release_snapshot_pin(r->hit_snap_id);
+                r->hit_snap_id = -1;
+            }
+            int sid = r->slot_id;
+            r->mark_done(err, status, type, code);
+            if (sid >= 0 && sid < max_slots) {
+                release_slot(sid, keep_inplace);
+            }
+            active.erase(active.begin() + (ptrdiff_t)idx);
+        };
+
+        auto drain_all_requests = [&](const std::string& reason, int status,
+                                      const char* type, const char* code) {
+            if (admitting_req) {
+                auto r = std::move(admitting_req);
+                if (r->hit_snap_id >= 0) {
+                    prefix_cache.release_snapshot_pin(r->hit_snap_id);
+                    r->hit_snap_id = -1;
+                }
+                int sid = r->slot_id;
+                metrics_.on_dequeue();
+                r->mark_done(reason, status, type, code);
+                if (sid >= 0 && sid < max_slots && slot_used[sid]) {
+                    release_slot(sid, false);
+                }
+            }
+            while (!active.empty()) {
+                finish_active_at(active.size() - 1, reason, status, type, code, false);
+            }
+            drain_pending_requests(sched_mu_, pending_, reason, status, type, code);
+        };
+
         auto has_active_leader = [&]() -> bool {
             for (const auto& r : active) {
                 if (!r->prefill_done && r->shared_checkpoint_pos > 0 && r->pos < r->shared_checkpoint_pos) {
@@ -204,6 +225,7 @@ class OpenAIServer : public HttpServerBase {
 
         VcapCostTracker vcap_cost_tracker;
 
+        run_worker_with_boundary([&]() {
         while (!stop_worker_) {
             // 1. Admit pending requests into free slots using cross-slot paged RadixPrefixCache!
             {
@@ -212,15 +234,7 @@ class OpenAIServer : public HttpServerBase {
                     sched_cv_.wait(lk, [&]() { return stop_worker_ || !pending_.empty(); });
                     if (stop_worker_) break;
                 }
-                for (auto it = pending_.begin(); it != pending_.end(); ) {
-                    if ((*it)->cancelled.load(std::memory_order_relaxed)) {
-                        (*it)->mark_done();
-                        metrics_.on_dequeue();
-                        it = pending_.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
+                prune_cancelled_pending_locked(pending_);
                 while (!pending_.empty() && (int)active.size() < max_slots && !has_active_leader()) {
                     int first_free = -1;
                     for (int s = 0; s < max_slots; ++s) {
@@ -259,6 +273,7 @@ class OpenAIServer : public HttpServerBase {
                         }
                     }
 
+                    admitting_req = req;
                     pending_.erase(pending_.begin() + (ptrdiff_t)best_idx);
                     if (use_inplace_cache) {
                         int inplace_hit = match_inplace_slot_prefix(slot_inplace_toks[first_free], req_cview);
@@ -301,6 +316,7 @@ class OpenAIServer : public HttpServerBase {
                                                     (int)slot_blocks[first_free].size());
                     }
                     active.push_back(req);
+                    admitting_req.reset();
                     metrics_.on_dequeue();
                     publish_slot(req);
                     if (shared_lcp > peek_hit) {
@@ -335,36 +351,20 @@ class OpenAIServer : public HttpServerBase {
                 auto& r = active[idx];
                 if (r->prefill_done || r->prefill_initialized) { ++idx; continue; }
                 if (r->cancelled.load(std::memory_order_relaxed)) {
-                    if (r->hit_snap_id >= 0) {
-                        prefix_cache.release_snapshot_pin(r->hit_snap_id);
-                        r->hit_snap_id = -1;
-                    }
-                    r->mark_done();
-                    release_slot(r->slot_id);
-                    active.erase(active.begin() + (ptrdiff_t)idx);
+                    finish_active_at(idx);
                     continue;
                 }
                 int plen = (int)r->prompt_ids.size();
                 int clamped_max_tokens = clamp_max_tokens(plen, r->max_tokens, model_.max_seq_len);
                 if (clamped_max_tokens <= 0) {
-                    if (r->hit_snap_id >= 0) {
-                        prefix_cache.release_snapshot_pin(r->hit_snap_id);
-                        r->hit_snap_id = -1;
-                    }
-                    r->mark_done(format_context_length_exceeded_message(plen, model_.max_seq_len));
-                    release_slot(r->slot_id);
-                    active.erase(active.begin() + (ptrdiff_t)idx);
+                    finish_active_at(idx, format_context_length_exceeded_message(plen, model_.max_seq_len),
+                                     400, "invalid_request_error", "context_length_exceeded", true);
                     continue;
                 }
                 r->max_tokens = clamped_max_tokens;
                 if (!ensure_blocks(r->slot_id, plen)) {
-                    if (r->hit_snap_id >= 0) {
-                        prefix_cache.release_snapshot_pin(r->hit_snap_id);
-                        r->hit_snap_id = -1;
-                    }
-                    r->mark_done("KV cache block pool exhausted");
-                    release_slot(r->slot_id, false);
-                    active.erase(active.begin() + (ptrdiff_t)idx);
+                    finish_active_at(idx, "KV cache block pool exhausted",
+                                     503, "server_error", "kv_cache_exhausted", false);
                     continue;
                 }
                 bool restored_df2 = false;
@@ -395,9 +395,7 @@ class OpenAIServer : public HttpServerBase {
                     try {
                         model_.prepare_slot_vision(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
                     } catch (const std::exception& e) {
-                        r->mark_done(e.what());
-                        release_slot(r->slot_id, false);
-                        active.erase(active.begin() + (ptrdiff_t)idx);
+                        finish_active_at(idx, e.what(), 400, "invalid_request_error", "vision_error", false);
                         continue;
                     }
                 } else {
@@ -588,13 +586,7 @@ class OpenAIServer : public HttpServerBase {
                 auto& r = active[idx];
                 if (r->prefill_done) { ++idx; continue; }
                 if (r->cancelled.load(std::memory_order_relaxed)) {
-                    if (r->hit_snap_id >= 0) {
-                        prefix_cache.release_snapshot_pin(r->hit_snap_id);
-                        r->hit_snap_id = -1;
-                    }
-                    r->mark_done();
-                    release_slot(r->slot_id);
-                    active.erase(active.begin() + (ptrdiff_t)idx);
+                    finish_active_at(idx);
                     continue;
                 }
                 int plen = (int)r->prompt_ids.size();
@@ -751,15 +743,14 @@ class OpenAIServer : public HttpServerBase {
                 int cur_k = is_df2 ? std::min(model_.draft_k, ctx_rem)
                                    : std::min(std::min(r->dyn_k, model_.draft_k), std::min(rem, ctx_rem));
                 if (cur_k >= 1) {
-                int32_t drafts[8], verify_in[8], verify_out[8];
+                int32_t drafts[kMaxDraftTokens], verify_in[kMaxDraftTokens], verify_out[kMaxDraftTokens];
                 if (!ensure_blocks(r->slot_id, r->pos + cur_k + 1)) {
-                    r->mark_done("KV cache block pool exhausted");
-                    release_slot(r->slot_id, false);
-                    active.clear();
+                    finish_active_at(0, "KV cache block pool exhausted",
+                                     503, "server_error", "kv_cache_exhausted", false);
                     continue;
                 }
                 bool need_logits_verify = (r->temperature > 0.0f) || r->think_tracker.may_trigger_within(cur_k + 1);
-                DraftTokenDist h_q_dists[8] = {};
+                DraftTokenDist h_q_dists[kMaxDraftTokens] = {};
                 std::vector<std::vector<std::pair<double, int32_t>>> q_vec;
                 const std::vector<std::vector<std::pair<double, int32_t>>>* q_ptr = nullptr;
 #ifdef WARPGRID_METAL
@@ -899,7 +890,7 @@ class OpenAIServer : public HttpServerBase {
                 }
                 if (all_ds && batch_k >= 1 && B <= kMaxDFlash2Slots && B * (batch_k + 1) <= kSampledVerifyMaxRows) {
                     int L = batch_k + 1;
-                    int32_t drafts[kMaxDFlash2Slots][8];
+                    int32_t drafts[kMaxDFlash2Slots][kMaxDraftTokens];
                     int32_t verify_in[kSampledVerifyMaxRows], verify_out[kSampledVerifyMaxRows];
                     int32_t h_slots[kMaxDFlash2Slots], h_pos[kMaxDFlash2Slots];
                     bool blocks_ok = true;
@@ -910,9 +901,9 @@ class OpenAIServer : public HttpServerBase {
                     bool is_df2 = !model_.dflash2_dir.empty();
                     int32_t h_anchors[kMaxDFlash2Slots];
                     DFlash2SelectParams h_sel_params[kMaxDFlash2Slots];
-                    DraftTokenDist h_batch_q[kMaxDFlash2Slots * 8];
-                    int32_t flat_drafts[kMaxDFlash2Slots * 8];
-                    float confs[kMaxDFlash2Slots * 8];
+                    DraftTokenDist h_batch_q[kMaxDFlash2Slots * kMaxDraftTokens];
+                    int32_t flat_drafts[kMaxDFlash2Slots * kMaxDraftTokens];
+                    float confs[kMaxDFlash2Slots * kMaxDraftTokens];
                     std::vector<std::vector<std::pair<double, int32_t>>> b_q_vecs[kMaxDFlash2Slots];
                     const std::vector<std::vector<std::pair<double, int32_t>>>* b_q_ptrs[kMaxDFlash2Slots] = {};
                     int max_seq_pos = 0;
@@ -1150,10 +1141,15 @@ class OpenAIServer : public HttpServerBase {
                 }
                 for (int k = (int)batch_idx.size() - 1; k >= 0; --k) {
                     auto& r = active[batch_idx[k]];
+                    if (r->cancelled.load(std::memory_order_relaxed)) {
+                        finish_active_at(batch_idx[k]);
+                        batch_idx.erase(batch_idx.begin() + k);
+                        for (size_t m = (size_t)k; m < batch_idx.size(); ++m) batch_idx[m]--;
+                        continue;
+                    }
                     if (!ensure_blocks(r->slot_id, r->pos + 1)) {
-                        r->mark_done("KV cache block pool exhausted");
-                        release_slot(r->slot_id, false);
-                        active.erase(active.begin() + (ptrdiff_t)batch_idx[k]);
+                        finish_active_at(batch_idx[k], "KV cache block pool exhausted",
+                                         503, "server_error", "kv_cache_exhausted", false);
                         batch_idx.erase(batch_idx.begin() + k);
                         for (size_t m = (size_t)k; m < batch_idx.size(); ++m) batch_idx[m]--;
                     }
@@ -1265,6 +1261,12 @@ class OpenAIServer : public HttpServerBase {
                 }
             }
         }
+        if (stop_worker_) {
+            drain_all_requests("server shutting down", 503, "server_error", "service_unavailable");
+        }
+        }, [&](const std::string& reason) {
+            drain_all_requests(reason, 503, "server_error", "worker_unhealthy");
+        });
     }
 
     enum class ParseMode { None, Header, Thinking, Content, ToolJson };
@@ -1439,12 +1441,9 @@ class OpenAIServer : public HttpServerBase {
             if (!send_sse_headers(fd, extra_hdr)) return;
         }
 
-        metrics_.on_enqueue();
-        {
-            std::lock_guard<std::mutex> lk(sched_mu_);
-            pending_.push_back(st);
+        if (!enqueue_request_or_reject(sched_mu_, sched_cv_, pending_, stop_worker_, fd, stream, st)) {
+            return;
         }
-        sched_cv_.notify_one();
 
         ParseMode mode = ParseMode::None;
         std::string full_reasoning, full_content, tool_buf, recent_tail;
@@ -1482,7 +1481,8 @@ class OpenAIServer : public HttpServerBase {
             publish_stream_state();
         };
 
-        SseDeltaEmitter sse{fd, served_name_, stream};
+        const int ka_ms = keepalive_interval_ms_.load(std::memory_order_relaxed);
+        SseDeltaEmitter sse{fd, served_name_, stream, ka_ms};
 
         auto flush_pending_utf8 = [&]() -> bool {
             bool ok = true;
@@ -1532,7 +1532,7 @@ class OpenAIServer : public HttpServerBase {
             bool woke = false;
             {
                 std::unique_lock<std::mutex> lk(st->mu);
-                woke = st->cv.wait_for(lk, std::chrono::milliseconds(kSseKeepaliveIntervalMs),
+                woke = st->cv.wait_for(lk, std::chrono::milliseconds(ka_ms),
                                        [&]() { return !st->tokens.empty() || st->finished; });
                 if (woke) {
                     if (st->tokens.empty()) break;
@@ -1645,6 +1645,7 @@ class OpenAIServer : public HttpServerBase {
                 client_ok = maybe_keepalive();
             }
         }
+        RequestErrorInfo worker_err = st->read_error();
         auto record_telemetry = [&](bool cancelled, const std::string& fin_reason) {
             RequestTelemetryInput tin;
             tin.req_id = st->req_id;
@@ -1662,18 +1663,20 @@ class OpenAIServer : public HttpServerBase {
             tin.used_dflash2 = st->used_dflash2.load(std::memory_order_relaxed);
             tin.cancelled = cancelled;
             tin.finish_reason = fin_reason;
-            tin.error = st->error;
+            tin.error = worker_err.message;
             record_request_telemetry(tin);
         };
 
         if (!client_ok) {
             st->cancelled.store(true, std::memory_order_relaxed);
             sched_cv_.notify_one();
-            {
-                std::unique_lock<std::mutex> lk(st->mu);
-                st->cv.wait(lk, [&]() { return st->finished || stop_worker_.load(std::memory_order_relaxed); });
-            }
+            st->wait_until_finished(stop_worker_);
             record_telemetry(true, "cancelled");
+            return;
+        }
+        if (!worker_err.message.empty()) {
+            record_telemetry(false, "error");
+            send_client_error(fd, stream, worker_err);
             return;
         }
         if (loop_stopped) {
@@ -1771,6 +1774,11 @@ class OpenAIServer : public HttpServerBase {
         worker_ = std::thread(&OpenAIServer::worker_loop, this);
     }
 
+    void on_request_stop() override {
+        stop_worker_.store(true, std::memory_order_release);
+        sched_cv_.notify_all();
+    }
+
     void log_listening() const override {
         fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_top_k=%d, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d, reserve_answer=%d)\n",
                 port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
@@ -1838,9 +1846,7 @@ public:
           dry_breaker_table_(t.build_dry_breaker_table()) {}
 
     ~OpenAIServer() override {
-        stop_worker_ = true;
-        sched_cv_.notify_all();
-        if (worker_.joinable()) worker_.join();
+        shutdown_worker_and_clients(stop_worker_, sched_cv_, worker_);
     }
 
     void set_prefill_scout(const PrefillScoutConfig& cfg) {
