@@ -359,9 +359,64 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             batch_cached_L = 0;
         };
 
+        double decode_burst_budget_ms = 1500.0;
+        if (const char* env_burst = std::getenv("WARPGRID_DECODE_BURST_MS")) {
+            char* endp = nullptr;
+            double v = std::strtod(env_burst, &endp);
+            if (endp && endp != env_burst && std::isfinite(v) && v >= 0.0) {
+                decode_burst_budget_ms = v;
+            }
+        }
+        bool decode_burst_active = false;
+        auto decode_burst_start = std::chrono::steady_clock::now();
+
         while (!stop_worker_) {
+            // Decode-priority bounded burst: when at least one request is already decoding,
+            // let active decoders run uninterrupted for up to `decode_burst_budget_ms` before
+            // admitting/prefilling incoming requests. Short turns finish at full decode tok/s
+            // without mid-stream prefill stalls, while long turns still yield fairly and
+            // incoming arrivals coalesce for batched prefill.
+            bool has_active_decoders = false;
+            bool has_short_prefill_work = false;
+            for (const auto& r : active) {
+                if (r->prefill_done && !r->cancelled) {
+                    has_active_decoders = true;
+                } else if (!r->prefill_done && !r->cancelled && r->prompt_ids.size() <= 1024) {
+                    has_short_prefill_work = true;
+                }
+            }
+            if (has_active_decoders && !has_short_prefill_work) {
+                std::lock_guard<std::mutex> lk(sched_mu_);
+                for (const auto& p_req : pending_) {
+                    if (p_req && p_req->prompt_ids.size() <= 1024) {
+                        has_short_prefill_work = true;
+                        break;
+                    }
+                }
+            }
+            bool yield_for_prefill = false;
+            if (!has_active_decoders) {
+                decode_burst_active = false;
+            } else if (has_short_prefill_work) {
+                // Short-context prefills (<= 1024 total tokens) complete in milliseconds and
+                // should join the decode batch immediately without deferral.
+                yield_for_prefill = true;
+            } else {
+                auto now = std::chrono::steady_clock::now();
+                if (!decode_burst_active) {
+                    decode_burst_active = true;
+                    decode_burst_start = now;
+                }
+                double burst_elapsed_ms = std::chrono::duration<double, std::milli>(now - decode_burst_start).count();
+                if (decode_burst_budget_ms <= 0.0 || burst_elapsed_ms >= decode_burst_budget_ms) {
+                    yield_for_prefill = true;
+                }
+            }
+            bool defer_prefill_for_decode = has_active_decoders && !yield_for_prefill;
+            bool ran_prefill_work = false;
+
             // 1. Admit pending requests into free slots using cross-slot paged RadixPrefixCache!
-            {
+            if (!defer_prefill_for_decode) {
                 std::unique_lock<std::mutex> lk(sched_mu_);
                 if (active.empty() && pending_.empty()) {
                     sched_cv_.wait(lk, [&]() { return stop_worker_ || !pending_.empty(); });
@@ -504,13 +559,14 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             //      its first visible SSE token without waiting behind a cold 30K prefill chunk.
             //    - Otherwise run ONE prefill chunk (max_chunk) on ONE prefilling request (leader first),
             //      then interleave batched decode steps for all ready-to-decode slots!
-            int chunk = model_.max_batch_tokens;
+            int chunk = has_active_decoders ? std::min(model_.max_batch_tokens, 1024) : model_.max_batch_tokens;
             bool did_heavy_chunk = false;
             bool defer_heavy_for_ttft = false;
             for (const auto& r : active) {
                 if (r->prefill_done && r->generated < 4) { defer_heavy_for_ttft = true; break; }
             }
 
+            if (!defer_prefill_for_decode) {
             // 2a. Initialize any newly admitted prefilling requests, then batch-prefill
             //     concurrent short greedy prompts in one shared dense+MoE forward pass.
             for (size_t idx = 0; idx < active.size(); ) {
@@ -644,6 +700,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     }
                     if (model_.forward_batch_prefill_greedy(
                             bp_tokens.data(), bp_slots.data(), bp_pos.data(), bp_lens.data(), n_bp, bp_out.data())) {
+                        ran_prefill_work = true;
                         std::vector<int32_t> ds_counts, ds_pos, ds_slots, ds_offs;
                         std::vector<size_t> finished_idx;
                         for (int j = 0; j < n_bp; ++j) {
@@ -718,6 +775,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
+                ran_prefill_work = true;
                 if (last) {
                     r->prefill_done = true;
                     r->last_tok = first_tok;
@@ -766,6 +824,10 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 }
                 ++idx;
             }
+            if (yield_for_prefill && ran_prefill_work) {
+                decode_burst_active = false;
+            }
+            } // !defer_prefill_for_decode
 
             if (active.empty()) continue;
 
@@ -778,19 +840,20 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             bool any_prefilling = (dec_indices.size() < active.size());
 
             // If more requests arrived and we have free slots (and aren't waiting on a leader),
-            // admit them before decoding unless we have new decoders waiting for their first visible token!
+            // admit them before decoding unless we have new decoders waiting for their first visible token
+            // or we are inside a decode-priority burst!
             bool has_pending = false;
             {
                 std::lock_guard<std::mutex> lk(sched_mu_);
                 has_pending = !pending_.empty();
             }
             if (dec_indices.empty()) continue;
-            if (has_pending && (int)active.size() < max_slots && !has_active_leader() && !defer_heavy_for_ttft) {
+            if (has_pending && (int)active.size() < max_slots && !has_active_leader() && !defer_heavy_for_ttft && !defer_prefill_for_decode) {
                 continue;
             }
 
             // 3. Single active request on slot 0 with DSpark enabled -> speculative decode!
-            if (!any_prefilling && active.size() == 1 && (!has_pending || (int)active.size() >= max_slots) &&
+            if (!any_prefilling && active.size() == 1 && (!has_pending || defer_prefill_for_decode || (int)active.size() >= max_slots) &&
                 active[0]->slot_id == 0 && active[0]->dspark_ready && model_.draft_k > 0 &&
                 (active[0]->temperature <= 0.0f || model_.supports_sampled_verify()))
             {
@@ -1131,7 +1194,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
 
             // 3b. Batched DSpark speculative decode for B = 1..8 active sequences on DSpark slots!
             if (!any_prefilling && active.size() >= 1 && active.size() <= 8 &&
-                (!has_pending || (int)active.size() >= max_slots) && model_.draft_k > 0) {
+                (!has_pending || defer_prefill_for_decode || (int)active.size() >= max_slots) && model_.draft_k > 0) {
                 int B = (int)active.size();
                 bool all_ds = true;
                 bool any_sampled = false;
@@ -1894,6 +1957,11 @@ public:
           model_(m),
           tok_(t),
           ssd_cache_(ssd_cache) {}
+
+    size_t pending_count() {
+        std::lock_guard<std::mutex> lk(sched_mu_);
+        return pending_.size();
+    }
 
     ~DeepSeekOpenAIServer() override {
         stop_worker_ = true;

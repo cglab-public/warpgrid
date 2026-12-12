@@ -13041,6 +13041,130 @@ int main() {
         // Chained mode must reuse cached next-round batch drafts (strictly fewer unchained draft_batch calls).
         EXPECT_TRUE(ch.draft_calls < ref.draft_calls);
     });
+
+    run_test("test_deepseek_server_decode_priority_burst", []() {
+        struct MockBurstBackend : public ink::ModelBackend {
+            int32_t tok_eos = 130;
+            std::atomic<int> prefill_calls{0};
+            std::atomic<int> decode_calls{0};
+            std::atomic<int> decode_calls_at_second_prefill{-1};
+            std::mutex mu;
+            std::condition_variable cv;
+            bool first_decode_entered = false;
+            ink::DeepSeekOpenAIServer* srv_ptr = nullptr;
+
+            MockBurstBackend() {
+                max_slots = 4;
+                max_seq_len = 4096;
+                max_batch_tokens = 2048;
+                num_kv_blocks = 128;
+                num_snapshots = 0;
+                draft_k = 0;
+            }
+            std::string arch_name() const override { return "deepseek_v41_burst_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            SlotPrefixCacheInfo slot_prefix_cache_info() const override {
+                SlotPrefixCacheInfo info{};
+                info.enabled = false;
+                return info;
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override {
+                int pc = prefill_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (pc == 2) {
+                    decode_calls_at_second_prefill.store(decode_calls.load(std::memory_order_relaxed),
+                                                         std::memory_order_relaxed);
+                }
+                return (int32_t)'A';
+            }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*,
+                                             int B, int32_t* h_out_tokens) override {
+                int dc = decode_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (dc == 1) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        first_decode_entered = true;
+                    }
+                    cv.notify_all();
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+                    while (srv_ptr && srv_ptr->pending_count() == 0 &&
+                           std::chrono::steady_clock::now() < deadline) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                for (int b = 0; b < B; ++b) h_out_tokens[b] = (int32_t)'B';
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(160, -10.0f);
+                logits[(size_t)tok_eos] = 10.0f;
+            }
+        };
+
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+        tok->think_end_id = tok_think_end;
+
+        std::string long_prompt(1300, 'x');
+
+        auto run_case = [&](const char* burst_env, int& out_decode_at_second_prefill) {
+            setenv("WARPGRID_DECODE_BURST_MS", burst_env, 1);
+            auto* mp = new MockBurstBackend();
+            mp->tok_eos = tok_eos;
+            int port = cov::start_server<MockBurstBackend>([&](int p) {
+                auto* s = new ink::DeepSeekOpenAIServer(*mp, *tok, "ds-burst", p);
+                mp->srv_ptr = s;
+                return s;
+            });
+            EXPECT_TRUE(port > 0);
+
+            cov::HttpResp r1, r2;
+            std::thread t1([&]() {
+                r1 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                   cov::chat_body(long_prompt, "\"temperature\":0.0,\"max_tokens\":8"));
+            });
+            std::thread t2([&]() {
+                {
+                    std::unique_lock<std::mutex> lk(mp->mu);
+                    mp->cv.wait_for(lk, std::chrono::milliseconds(1000), [&]() { return mp->first_decode_entered; });
+                }
+                r2 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                   cov::chat_body(long_prompt, "\"temperature\":0.0,\"max_tokens\":4"));
+            });
+            t1.join();
+            t2.join();
+            unsetenv("WARPGRID_DECODE_BURST_MS");
+            EXPECT_EQ(r1.status, 200);
+            EXPECT_EQ(r2.status, 200);
+            out_decode_at_second_prefill = mp->decode_calls_at_second_prefill.load();
+        };
+
+        // With 1500ms decode burst, req1 finishes all 7 decode steps before req2 prefills.
+        int with_burst = -1;
+        run_case("1500", with_burst);
+        EXPECT_EQ(with_burst, 7);
+
+        // With 0ms burst (disabled), req2 preempts req1 mid-decode (after step 1).
+        int no_burst = -1;
+        run_case("0", no_burst);
+        EXPECT_TRUE(no_burst >= 1 && no_burst < 7);
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
