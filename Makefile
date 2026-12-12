@@ -65,7 +65,7 @@ test: tests/test_host tests/test_metal_kernels
 	./tests/test_metal_kernels
 
 clean:
-	rm -rf $(TARGET) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_metal_kernels
+	rm -rf $(TARGET) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
 
 else
 HAS_NVCC := $(shell command -v nvcc >/dev/null 2>&1 || test -x /usr/local/cuda/bin/nvcc && echo 1 || echo 0)
@@ -127,7 +127,7 @@ test: tests/test_host tests/test_rocm_kernels
 	./tests/test_rocm_kernels
 
 clean:
-	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_host_asan tests/test_rocm_kernels
+	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_rocm_kernels
 else
 UNAME_M := $(shell uname -m)
 NVCC ?= /usr/local/cuda/bin/nvcc
@@ -179,7 +179,7 @@ test: tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels
 	./tests/test_cuda_gguf_kernels
 
 clean:
-	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_dflash2_cuda tests/test_cuda_gguf_kernels
+	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels
 endif
 endif
 
@@ -347,7 +347,25 @@ tests/test_host_asan: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_
 asan: tests/test_host_asan
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_host_asan
 
-.PHONY: all test test-host asan clean
+COV_MIN_LINES ?= 80
+COV_CXX ?= $(if $(filter Darwin,$(UNAME_S)),xcrun clang++,clang++)
+COV_PROFDATA ?= $(if $(filter Darwin,$(UNAME_S)),xcrun llvm-profdata,llvm-profdata)
+COV_LLVM_COV ?= $(if $(filter Darwin,$(UNAME_S)),xcrun llvm-cov,llvm-cov)
+COV_SIMD_FLAGS ?= $(if $(filter x86_64,$(shell uname -m)),-mavx2 -mfma -mf16c,)
+COV_CXXFLAGS := -O1 -g -std=c++20 -Isrc -pthread -Wall -Wno-unused-function $(COV_SIMD_FLAGS) $(if $(filter 1,$(NO_CUDA)),-DWARPGRID_NO_CUDA,) -DWARPGRID_METAL -fprofile-instr-generate -fcoverage-mapping
+COV_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
+
+tests/test_host_cov: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp
+	$(COV_CXX) $(COV_CXXFLAGS) tests/test_host.cpp -o tests/test_host_cov $(COV_LDLIBS)
+
+coverage: tests/test_host_cov
+	rm -f tests/test_host_cov.profraw tests/test_host_cov.profdata
+	LLVM_PROFILE_FILE=tests/test_host_cov.profraw ./tests/test_host_cov
+	$(COV_PROFDATA) merge -sparse tests/test_host_cov.profraw -o tests/test_host_cov.profdata
+	$(COV_LLVM_COV) report ./tests/test_host_cov -instr-profile=tests/test_host_cov.profdata --ignore-filename-regex='tests/|third_party/'
+	@$(COV_LLVM_COV) export ./tests/test_host_cov -instr-profile=tests/test_host_cov.profdata --ignore-filename-regex='tests/|third_party/' --summary-only | python3 -c "import json,sys; d=json.load(sys.stdin); pct=d['data'][0]['totals']['lines']['percent']; min_pct=float('$(COV_MIN_LINES)'); print(f'Line coverage: {pct:.2f}% (minimum required: {min_pct:.2f}%)'); sys.exit(0 if pct >= min_pct else 1)"
+
+.PHONY: all test test-host asan coverage clean
 
 bench-test:
 	python3 -m unittest discover -s bench/tests -t .
