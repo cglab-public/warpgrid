@@ -177,13 +177,31 @@ tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspa
 tests/test_cuda_gguf_kernels: tests/test_cuda_gguf_kernels.cu src/cuda/kernels_gguf.cu src/cuda/kernels_gguf.cuh src/cuda/ds_slot_state_io.cuh src/gguf.hpp src/gguf_iq_tables.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_cuda_gguf_kernels.cu src/cuda/kernels_gguf.cu -o tests/test_cuda_gguf_kernels $(LDFLAGS)
 
+WG3D_CUDA_SRCS := src/models/wg3d/cuda/kernels.cu src/models/wg3d/cuda/dit_model.cu src/models/wg3d/cuda/dinov3.cu src/models/wg3d/cuda/ss_decoder.cu src/models/wg3d/cuda/sparse_decoder.cu
+WG3D_CUDA_HDRS := src/models/wg3d/config.hpp src/models/wg3d/bg_removal.hpp src/models/wg3d/gguf_loader.hpp src/models/wg3d/mesh_export.hpp src/models/wg3d/pixal3d_proj.hpp src/models/wg3d/cuda/kernels.cuh src/models/wg3d/cuda/dit_model.hpp src/models/wg3d/cuda/dinov3.hpp src/models/wg3d/cuda/ss_decoder.hpp src/models/wg3d/cuda/sparse_decoder.hpp
+
+warpgrid-3d: src/models/wg3d/cuda/warpgrid_3d_main.cu $(WG3D_CUDA_SRCS) $(WG3D_CUDA_HDRS) src/gguf.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) src/models/wg3d/cuda/warpgrid_3d_main.cu $(WG3D_CUDA_SRCS) -o warpgrid-3d $(LDFLAGS)
+
+tests/test_wg3d_dit: tests/test_wg3d_dit.cu $(WG3D_CUDA_SRCS) $(WG3D_CUDA_HDRS) src/gguf.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_wg3d_dit.cu src/models/wg3d/cuda/kernels.cu src/models/wg3d/cuda/dit_model.cu -o tests/test_wg3d_dit $(LDFLAGS)
+
+tests/test_wg3d_m2a_parity: tests/test_wg3d_m2a_parity.cu $(WG3D_CUDA_SRCS) $(WG3D_CUDA_HDRS) src/gguf.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_wg3d_m2a_parity.cu src/models/wg3d/cuda/kernels.cu src/models/wg3d/cuda/dit_model.cu src/models/wg3d/cuda/dinov3.cu -o tests/test_wg3d_m2a_parity $(LDFLAGS)
+
+tests/test_wg3d_sparse_dec: tests/test_wg3d_sparse_dec.cu $(WG3D_CUDA_SRCS) $(WG3D_CUDA_HDRS) src/gguf.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_wg3d_sparse_dec.cu $(WG3D_CUDA_SRCS) -o tests/test_wg3d_sparse_dec $(LDFLAGS)
+
+tests/test_wg3d_host: tests/test_wg3d_host.cpp src/models/wg3d/config.hpp src/models/wg3d/bg_removal.hpp src/models/wg3d/gguf_loader.hpp src/models/wg3d/mesh_export.hpp src/models/wg3d/pixal3d_proj.hpp src/gguf.hpp
+	g++ -O3 -std=c++20 -Isrc -Wall tests/test_wg3d_host.cpp -o tests/test_wg3d_host
+
 test: tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels
 	./tests/test_host
 	./tests/test_dflash2_cuda
 	./tests/test_cuda_gguf_kernels
 
 clean:
-	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels
+	rm -f $(TARGET) warpgrid-3d tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_wg3d_dit tests/test_wg3d_host tests/test_wg3d_m2a_parity tests/test_wg3d_sparse_dec
 endif
 endif
 

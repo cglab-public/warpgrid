@@ -615,6 +615,7 @@ public:
     }
 
     const std::unordered_map<std::string, GgufTensorInfo>& all_tensors() const { return tensors_; }
+    const std::unordered_map<std::string, GgufValue>& all_kvs() const { return kv_; }
 
     void load_tokenizer(Tokenizer& tok) const {
         if (!has_kv("tokenizer.ggml.tokens")) {
