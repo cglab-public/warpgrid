@@ -15027,6 +15027,8 @@ int main() {
             addr.sin_family = AF_INET;
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             addr.sin_port = 0;
+            int small_buf = 4096;
+            ::setsockopt(lfd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&small_buf), sizeof(small_buf));
             EXPECT_EQ(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
             EXPECT_EQ(::listen(lfd, 1), 0);
             socklen_t alen = sizeof(addr);
@@ -15038,18 +15040,21 @@ int main() {
             ink::socket_t stalled_peer = ::accept(lfd, nullptr, nullptr);
             EXPECT_TRUE(stalled_peer != ink::kInvalidSocket);
 
-            int small_buf = 4096;
             ::setsockopt(sender, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&small_buf), sizeof(small_buf));
             ::setsockopt(stalled_peer, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&small_buf), sizeof(small_buf));
             EXPECT_TRUE(ink::HttpServerBase::set_socket_timeout_ms(sender, SO_SNDTIMEO, 50));
 
-            std::string big_payload(8 * 1024 * 1024, 'Z');
+            // Loopback buffers (notably Windows AFD) can absorb >8 MiB before backpressure kicks in.
+            std::string chunk(1024 * 1024, 'Z');
             auto t0 = std::chrono::steady_clock::now();
-            bool ok = ink::HttpServerBase::send_all(sender, big_payload);
+            bool ok = true;
+            for (int iter = 0; iter < 128 && ok; ++iter) {
+                ok = ink::HttpServerBase::send_all(sender, chunk);
+            }
             auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - t0).count();
             EXPECT_TRUE(!ok);
-            EXPECT_TRUE(elapsed_ms < 2000);
+            EXPECT_TRUE(elapsed_ms < 4000);
 
             ink::win32::close_socket(sender);
             ink::win32::close_socket(stalled_peer);
