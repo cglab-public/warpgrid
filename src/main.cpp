@@ -1400,6 +1400,9 @@ int main(int argc, char** argv) {
             qmodel.moe_tc_thresh = moe_tc_thresh;
             int q4_chunk = max_chunk_explicit ? max_chunk : 4096;
 #elif defined(WARPGRID_METAL)
+            if (kv_dtype_str == "fp8") {
+                fprintf(stderr, "[warpgrid] warn: --kv-dtype fp8 is currently supported on Qwen4 CUDA only; using bf16\n");
+            }
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
             qmodel.prefill_topk = std::max(0, prefill_topk);
@@ -1411,6 +1414,9 @@ int main(int argc, char** argv) {
             qmodel.ssd_cache_dir = ssd_cache_dir;
             qmodel.ssd_cache_gb = ssd_cache_gb;
 #else
+            if (kv_dtype_str == "fp8") {
+                fprintf(stderr, "[warpgrid] warn: --kv-dtype fp8 is currently supported on Qwen4 CUDA only; using bf16\n");
+            }
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             int q4_chunk = max_chunk;
 #endif
