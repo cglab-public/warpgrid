@@ -781,6 +781,19 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         throw std::runtime_error("--tp-size > 1 is only supported on the CUDA backend");
     }
     cfg = Qwen4Config::load(model_dir + "/config.json");
+    const char* nvme_ple_env = std::getenv("WARPGRID_Q4_NVME_PLE");
+    const bool want_nvme = !nvme_ple_env || std::atoi(nvme_ple_env) != 0;
+    const char* ngram_path = std::getenv("WARPGRID_Q4_NGRAM_BF16");
+    if (ngram_path && *ngram_path) {
+        if (!want_nvme)
+            throw std::runtime_error("WARPGRID_Q4_NGRAM_BF16 requires WARPGRID_Q4_NVME_PLE=1");
+        if (cfg.ple_layer_ids.empty() || cfg.split_ngram_parts <= 0 ||
+            cfg.ple_embed_dim != 16 * 128 || cfg.ngram_size != 3 || cfg.heads_per_ngram != 8)
+            throw std::runtime_error("WARPGRID_Q4_NGRAM_BF16 requires a Qwen4 PLE table with 16 x 128 values");
+        ngram_bf16 = std::make_unique<SafetensorsFile>();
+        ngram_bf16->open(ngram_path);
+        fprintf(stderr, "[warpgrid-qwen4-rocm] External BF16 n-gram table: %s\n", ngram_path);
+    }
     if (const char* qb = std::getenv("WARPGRID_Q4_QSA_BUDGET")) {
         int b = std::atoi(qb);
         if (b >= 256) cfg.indexer_budget = b;
@@ -1087,33 +1100,29 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             lw.ple.d_head_vocab_sizes = reinterpret_cast<int64_t*>(st.load_to_gpu(ep + ".ngram_heads_vocab_sizes", scratch));
             lw.ple.d_head_offsets = reinterpret_cast<int64_t*>(st.load_to_gpu(ep + ".ngram_heads_offsets", scratch));
 
-            if (st.has(ep + ".ngram_embedding.weight_scale")) {
+            if (!ngram_bf16 && st.has(ep + ".ngram_embedding.weight_scale")) {
                 st.read_into(ep + ".ngram_embedding.weight_scale", &lw.ple.ngram_weight_scale, sizeof(float));
             }
 
-            // PLE NVMe staging: default ON for qwen4-rocm (19 GiB of shards
-            // cannot be resident alongside the rest). Explicit disable via env.
-            const char* nvme_ple_env = std::getenv("WARPGRID_Q4_NVME_PLE");
-            const bool want_nvme = nvme_ple_env ? (std::atoi(nvme_ple_env) != 0) : true;
             if (want_nvme) {
-                // NVMe staging: shards stay on disk; host locates rows per token.
-                // Validate geometry before committing (advisor gate).
+                const auto& table = ngram_bf16 ? *ngram_bf16 : st;
+                const char* dtype = ngram_bf16 ? "BF16" : "F8_E4M3";
+                const size_t row_bytes = ngram_row_bytes();
                 lw.ple.shard_names.resize(cfg.split_ngram_parts);
                 lw.ple.mapped_shards.resize(cfg.split_ngram_parts);
                 for (int s = 0; s < cfg.split_ngram_parts; ++s) {
                     std::string sname = ep + ".ngram_embedding.shard_" + std::to_string(s) + ".weight";
-                    const auto& m = st.info(sname);
-                    if (m.dtype != "F8_E4M3") {
-                        throw std::runtime_error("PLE NVMe: unexpected shard dtype " + m.dtype);
-                    }
-                    if (m.shape.size() != 2 || m.shape[1] != 128) {
-                        throw std::runtime_error("PLE NVMe: unexpected shard shape");
-                    }
+                    const auto& m = table.info(sname);
+                    if (m.dtype != dtype)
+                        throw std::runtime_error("PLE: expected " + std::string(dtype) + " for " + sname + ", got " + m.dtype);
+                    if (m.shape.size() != 2 || m.shape[0] <= 0 || m.shape[1] != 128 ||
+                        (ngram_bf16 && m.shape != st.info(sname).shape))
+                        throw std::runtime_error("PLE: incompatible n-gram shard shape for " + sname);
                     if (s == 0) lw.ple.rows_per_shard = m.shape[0];
                     lw.ple.shard_names[s] = sname;
                     // A short last shard still uses read_slice's per-row bounds check.
-                    if (m.nbytes / 128u >= (size_t)lw.ple.rows_per_shard)
-                        lw.ple.mapped_shards[s] = st.tensor_ptr(sname);
+                    if (m.nbytes / row_bytes >= (size_t)lw.ple.rows_per_shard)
+                        lw.ple.mapped_shards[s] = table.tensor_ptr(sname);
                 }
                 if (lw.ple.rows_per_shard <= 0) {
                     throw std::runtime_error("PLE NVMe: invalid rows_per_shard");
@@ -1130,23 +1139,18 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                         throw std::runtime_error("PLE NVMe: non-positive head vocab size");
                     }
                 }
-                // Staging buffers: device mirror owned by owned_allocs; pinned host buffer
-                // enables true async DMA on the 4 MiB per-chunk PLE upload.
-                const size_t ple_stage_bytes = (size_t)max_batch_tokens * 16u * 128u;
-                lw.ple.h_staged.assign(ple_stage_bytes, 0);
+                lw.ple.staged_bytes = (size_t)max_batch_tokens * 16u * row_bytes;
                 Q4_HIP_CHECK(hipHostAlloc(reinterpret_cast<void**>(&lw.ple.h_staged_pin),
-                                          ple_stage_bytes, hipHostMallocDefault));
-                lw.ple.d_staged = reinterpret_cast<uint8_t*>(gpu_alloc(ple_stage_bytes));
+                                          lw.ple.staged_bytes, hipHostMallocDefault));
+                if (!ngram_bf16)
+                    lw.ple.d_staged = reinterpret_cast<uint8_t*>(gpu_alloc(lw.ple.staged_bytes));
                 lw.ple.nvme_mode = true;
                 ple_nvme_enabled = true;
                 fprintf(stderr,
-                        "[warpgrid-qwen4-rocm] PLE NVMe staging ENABLED: %d FP8 shards kept on disk "
-                        "(saved ~%.2f GiB VRAM, scale=%.6f, staging=%.1f KiB). "
-                        "HIP graphs are DISABLED while staging is active (host staging is not replay-safe).\n",
-                        cfg.split_ngram_parts,
-                        (double)((size_t)cfg.split_ngram_parts * lw.ple.rows_per_shard * 128u) / (1024.0 * 1024.0 * 1024.0),
-                        lw.ple.ngram_weight_scale,
-                        (double)((size_t)max_batch_tokens * 16u * 128u) / 1024.0);
+                        "[warpgrid-qwen4-rocm] PLE NVMe staging ENABLED: %d %s shards, "
+                        "%zu bytes/row, staging=%.1f KiB, %s\n",
+                        cfg.split_ngram_parts, ngram_bf16 ? "BF16" : "FP8", row_bytes,
+                        lw.ple.staged_bytes / 1024.0, ngram_bf16 ? "direct BF16 upload" : "FP8 dequantization");
             } else {
                 fprintf(stderr, "[warpgrid-qwen4-rocm] Loading %d FP8 PLE n-gram shards (scale=%.6f)...\n",
                         cfg.split_ngram_parts, lw.ple.ngram_weight_scale);
@@ -1838,6 +1842,12 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             hash_i32(cfg.vocab_size);
             hash_i32(fast_fp8 ? 1 : 0);
             hicache_hash_checkpoint_files(sha, model_dir);
+            if (ngram_bf16) {
+                // Never reuse SSD snapshots from another embedding table.
+                constexpr char tag_bf16[] = "BF16-NGRAMS";
+                sha.update(tag_bf16, sizeof(tag_bf16) - 1);
+                hicache_hash_checkpoint_files(sha, ngram_path);
+            }
             uint64_t fp = sha.finalize_u64();
             ssd_cache.init(ssd_cache_dir, fp, ssd_cache_gb);
             if (ssd_cache.enabled()) {
@@ -2407,8 +2417,7 @@ inline Qwen4PleNvmeLocation qwen4_ple_nvme_locate(
 // h_slot_ids[b] is the slot whose device ple_tok_hist is authoritative for sequence b
 // (for single-slot paths h_slot_ids = &slot_id). The device history is copied back on
 // the current stream first — same-stream ordering observes any preceding reset/rollback
-// — then rows are located on the host and FP8 bytes gathered into ple.h_staged with
-// layout ((b*L + t)*16 + h)*128, uploaded to ple.d_staged.
+// — then the host gathers 16 rows per token in the selected dtype.
 //
 // Host staging is only replay-safe OUTSIDE HIP graph capture: callers must run this
 // before graph launch (graphs are disabled while staging is active — see load()).
@@ -2416,7 +2425,9 @@ void Qwen4Model::stage_ple_nvme(const Qwen4PLEWeights& ple, const int32_t* h_tok
                                 const int32_t* h_slot_ids, int n_seqs, int L) {
     if (!ple_nvme_enabled || T <= 0 || n_seqs <= 0 || L <= 0) return;
     const int rows = T * 16;
-    if ((size_t)rows * 128u > ple.h_staged.size()) {
+    const auto& table = ngram_bf16 ? *ngram_bf16 : st;
+    const size_t row_bytes = ngram_row_bytes();
+    if (!ple.h_staged_pin || (size_t)rows * row_bytes > ple.staged_bytes) {
         throw std::runtime_error("PLE NVMe staging buffer too small for T=" + std::to_string(T));
     }
 
@@ -2457,14 +2468,13 @@ void Qwen4Model::stage_ple_nvme(const Qwen4PLEWeights& ple, const int32_t* h_tok
                                              " (shard=" + std::to_string(loc.shard) +
                                              ", row=" + std::to_string(loc.local_row) + ")");
                 }
-                uint8_t* dst = (ple.h_staged_pin ? ple.h_staged_pin : const_cast<uint8_t*>(ple.h_staged.data())) +
-                    (((size_t)b * L + t) * 16u + h) * 128u;
+                uint8_t* dst = ple.h_staged_pin + (((size_t)b * L + t) * 16u + h) * row_bytes;
                 auto tl1 = ple_trace ? std::chrono::steady_clock::now() : tp0;
-                const size_t offset = (size_t)loc.local_row * 128u;
+                const size_t offset = (size_t)loc.local_row * row_bytes;
                 if (const auto* base = ple.mapped_shards[loc.shard])
-                    std::memcpy(dst, base + offset, 128u);
+                    std::memcpy(dst, base + offset, row_bytes);
                 else
-                    st.read_slice(ple.shard_names[loc.shard], offset, dst, 128u);
+                    table.read_slice(ple.shard_names[loc.shard], offset, dst, row_bytes);
                 if (ple_trace) {
                     acc_locate += std::chrono::duration<double, std::milli>(tl1 - tl0).count();
                     acc_read   += std::chrono::duration<double, std::milli>(
@@ -2503,12 +2513,12 @@ void Qwen4Model::stage_ple_nvme(const Qwen4PLEWeights& ple, const int32_t* h_tok
         }
     }
 
-    // 3. Upload. Ordered on the stream: the consuming dequant kernel launched after
-    //    this call sees the fresh bytes; h_staged is not reused until the next staging,
-    //    which synchronizes the stream first (step 1), so the async read cannot race.
-    const uint8_t* ple_src = ple.h_staged_pin ? ple.h_staged_pin : ple.h_staged.data();
-    Q4_HIP_CHECK(hipMemcpyAsync(ple.d_staged, ple_src,
-                                (size_t)rows * 128u, hipMemcpyHostToDevice, stream));
+    // 3. Upload on the compute stream. Step 1 fences the next use of h_staged_pin.
+    void* dst = ngram_bf16 ? static_cast<void*>(d_ple_emb) : static_cast<void*>(ple.d_staged);
+    Q4_HIP_CHECK(hipMemcpyAsync(dst, ple.h_staged_pin, (size_t)rows * row_bytes,
+                                hipMemcpyHostToDevice, stream));
+    if (!ngram_bf16)
+        launch_qwen4_ple_dequant_staged(ple.d_staged, rows, ple.ngram_weight_scale, d_ple_emb, stream);
 }
 
 // ---------------------------------------------------------------------------
@@ -2894,8 +2904,6 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
             mark_start();
             if (ple_nvme_enabled) {
                 stage_ple_nvme(lw.ple, h_tokens, T, &slot_id, 1, T);
-                launch_qwen4_ple_dequant_staged(lw.ple.d_staged, T * 16,
-                                                lw.ple.ngram_weight_scale, d_ple_emb, stream);
                 launch_qwen4_ple_update_hist(d_tokens, T, sl.ple_tok_hist, stream);
             } else {
                 launch_qwen4_ple_ngram_lookup(
@@ -4278,8 +4286,6 @@ void Qwen4Model::forward_batch_hidden_gpu(
                                              "graph-captured batch decode is not supported with staging");
                 }
                 stage_ple_nvme(lw.ple, h_tokens, B * L, h_slots, B, L);
-                launch_qwen4_ple_dequant_staged(lw.ple.d_staged, B * L * 16,
-                                                lw.ple.ngram_weight_scale, d_ple_emb, stream);
                 launch_qwen4_ple_update_hist_batch(d_tokens, B, L, d_batch_ple_hist_ptrs, stream);
             } else {
                 launch_qwen4_ple_ngram_lookup_batch(

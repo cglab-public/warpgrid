@@ -15,6 +15,7 @@
 #include <hipblaslt/hipblaslt.h>
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <cstdlib>
 #include <unordered_map>
 #include <random>
@@ -95,17 +96,15 @@ struct Qwen4PLEWeights {
     int64_t rows_per_shard = 1250028;
     float ngram_weight_scale = 1.0f;
 
-    // NVMe staging (WARPGRID_Q4_NVME_PLE=1): shards stay on disk; the host locates
-    // rows via the bit-exact CPU mirror of qwen4_ple_ngram_lookup_kernel, stages FP8
-    // bytes into h_staged, and the GPU dequant kernel reads d_staged. When false the
-    // original all-resident path above is used unchanged.
+    // Pinned host staging for the checkpoint's FP8 rows or external BF16
+    // rows. Only the FP8 path needs a device staging buffer for dequantization.
     bool nvme_mode = false;
     std::vector<std::string> shard_names;   // [split_ngram_parts] safetensors tensor names
     std::vector<const uint8_t*> mapped_shards; // borrowed from st, null for pread
     std::vector<int64_t> h_mult;            // [3]  host copies of the i64 records (locate inputs)
     std::vector<int64_t> h_head_vs;         // [16]
     std::vector<int64_t> h_head_off;        // [16]
-    std::vector<uint8_t> h_staged;          // host gather buffer, max_batch_tokens*16*128 bytes
+    size_t staged_bytes = 0;
     uint8_t* h_staged_pin = nullptr;        // pinned DMA staging buffer (true async H2D)
     uint8_t* d_staged = nullptr;            // device mirror of h_staged (owned_allocs)
     int64_t h_hist[2] = {0, 0};             // dedicated host copy of ple_tok_hist (NOT h_ple_hist_pre:
@@ -363,6 +362,8 @@ class Qwen4Model {
 public:
     Qwen4Config cfg;
     SafetensorsFile st;
+    std::unique_ptr<SafetensorsFile> ngram_bf16;
+    size_t ngram_row_bytes() const { return 128u * (ngram_bf16 ? sizeof(__hip_bfloat16) : 1u); }
     hipblasHandle_t hipblas = nullptr;
     hipblasLtHandle_t hipblaslt = nullptr;
     void* d_hipblaslt_ws = nullptr;
@@ -741,7 +742,7 @@ private:
     // Returns the number of rows in d_mixed after the final chunk.
     int forward_hidden(const int32_t* tokens, int count, int first_pos, int slot_id, bool save_verify_snaps = false);
     // NVMe PLE staging: locate rows on the host from the authoritative device token
-    // history, gather FP8 bytes into ple.h_staged, and upload to ple.d_staged.
+    // history, gather rows in their stored dtype and populate d_ple_emb.
     // seq_layout: out row for (b, t, h) is ((b*L + t)*16 + h)*128 (batch) or t*16*128 (single).
     void stage_ple_nvme(const Qwen4PLEWeights& ple, const int32_t* h_tokens, int T,
                         const int32_t* h_slot_ids, int n_seqs, int L);
