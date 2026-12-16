@@ -1670,29 +1670,122 @@ public:
 
             // Promote VRAM misses into Tier-1 VRAM via async h2d_stream_ (zero host sync on compute_done)
             const int main_slots = num_vram_slots_ - decode_bypass_count_;
-            // SPEC-20B: With the ~0.098 ms/expert fused AVX2 Q3 kernel, routing 1..t1_cpu_miss_max_
-            // (default 3) RAM-resident misses to CPU in parallel with GPU VRAM hits avoids 0.15-0.45 ms
-            // serial PCIe H2D stalls while still promoting hot experts asynchronously on h2d_stream_.
-            // Also eliminates the O(num_vram_slots) coldest-slot scan previously run on every layer!
-            int layer_ram_misses = 0;
+            // SPEC-20B + Partial Hybrid Split:
+            // Route up to t1_cpu_miss_max_ (default 4) coldest RAM-resident misses to pinned CPU P-cores
+            // in parallel with GPU VRAM hits AND (when layer_ram_misses > t1_cpu_miss_max_) async H2D
+            // promotion of the remaining hottest misses on h2d_stream_, eliminating the >4-miss PCIe cliff.
+            std::vector<int> ram_miss_experts;
             if (use_cpu_miss_t1 && t1_cpu_miss_max_ > 0) {
+                ram_miss_experts.reserve(unique_experts.size());
                 for (int e : unique_experts) {
                     int e_id = layer * num_experts_ + e;
                     if (vram_map_[e_id] < 0 && ram_map_[e_id] >= 0) {
-                        ++layer_ram_misses;
+                        ram_miss_experts.push_back(e);
                     }
                 }
             }
-            const bool dispatch_cpu_miss = use_cpu_miss_t1 &&
-                layer_ram_misses >= 1 && layer_ram_misses <= t1_cpu_miss_max_;
+            const bool dispatch_cpu_miss = use_cpu_miss_t1 && t1_cpu_miss_max_ > 0 && !ram_miss_experts.empty();
             if (dispatch_cpu_miss) {
-                // Ensure any previous layer's async promotion on h2d_stream_ is visible to GPU stream
-                if (pending_promo_h2d_) {
+                // When misses exceed t1_cpu_miss_max_, keep the coldest t1_cpu_miss_max_ misses on CPU
+                // and asynchronously promote the hottest overflow misses to Tier-1 VRAM on h2d_stream_
+                // so PCIe H2D + GPU execution overlap with CPU AVX2 compute in parallel.
+                bool any_sync_h2d = false;
+                if (static_cast<int>(ram_miss_experts.size()) > t1_cpu_miss_max_) {
+                    auto split_it = ram_miss_experts.begin() + t1_cpu_miss_max_;
+                    std::nth_element(ram_miss_experts.begin(), split_it, ram_miss_experts.end(),
+                                     [&](int a, int b) noexcept {
+                                         uint32_t fa = expert_freq_[layer * num_experts_ + a];
+                                         uint32_t fb = expert_freq_[layer * num_experts_ + b];
+                                         return (fa != fb) ? (fa < fb) : (a < b);
+                                     });
+                    for (auto it = split_it; it != ram_miss_experts.end(); ++it) {
+                        int e = *it;
+                        int e_id = layer * num_experts_ + e;
+                        if (vram_map_[e_id] >= 0) continue;
+                        bool victim_was_demoted = false;
+                        int victim = vram_belady_.select_victim(
+                            main_slots, true /* is_demand */, step_,
+                            [&](int s) noexcept { return vram_slots_[s].owner >= 0; },
+                            [&](int s) noexcept { return std::make_pair(vram_slots_[s].layer, vram_slots_[s].expert); },
+                            [&](int s) noexcept {
+                                if (vram_slots_[s].owner < 0) return 0ULL;
+                                int sid = vram_slots_[s].owner;
+                                uint64_t f = static_cast<uint64_t>(expert_freq_[sid]);
+                                return (f << 32) | (vram_slots_[s].last_use_step & 0xFFFFFFFFULL);
+                            },
+                            [&](int s) noexcept { return vram_slots_[s].pin_count > 0; },
+                            &victim_was_demoted);
+                        if (decode_bypass_count_ > 0 && victim >= 0 && vram_slots_[victim].owner >= 0 &&
+                            !victim_was_demoted) {
+                            int vic_id = vram_slots_[victim].owner;
+                            if (expert_freq_[e_id] < expert_freq_[vic_id]) {
+                                int bypass_off = ink::expert_victim(
+                                    decode_bypass_count_,
+                                    [&](int tries) noexcept {
+                                        int cand = main_slots + ((decode_bypass_cursor_ + tries) % decode_bypass_count_);
+                                        return vram_slots_[cand].pin_count == 0;
+                                    },
+                                    [](int) noexcept { return false; },
+                                    [](int) noexcept { return 0; },
+                                    [](int) noexcept { return 0; });
+                                if (bypass_off >= 0) {
+                                    int cand = main_slots + ((decode_bypass_cursor_ + bypass_off) % decode_bypass_count_);
+                                    decode_bypass_cursor_ = (decode_bypass_cursor_ + bypass_off + 1) % decode_bypass_count_;
+                                    victim = cand;
+                                    ++telemetry_.bypass_inserts;
+                                }
+                            }
+                        }
+                        if (victim < 0) {
+                            victim = vram_belady_.select_victim(
+                                num_vram_slots_, true /* is_demand */, step_,
+                                [&](int s) noexcept { return vram_slots_[s].owner >= 0; },
+                                [&](int s) noexcept { return std::make_pair(vram_slots_[s].layer, vram_slots_[s].expert); },
+                                [&](int s) noexcept { return vram_slots_[s].last_use_step; },
+                                [&](int s) noexcept { return vram_slots_[s].pin_count > 0; });
+                        }
+                        if (victim < 0) {
+                            throw std::runtime_error("Qwen4MoeTierPool: VRAM pool exhausted / all pinned in partial hybrid split!");
+                        }
+                        if (vram_slots_[victim].event_recorded) {
+                            Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, vram_slots_[victim].compute_done, 0));
+                            vram_slots_[victim].event_recorded = false;
+                        }
+                        if (vram_slots_[victim].owner >= 0) {
+                            vram_map_[vram_slots_[victim].owner] = -1;
+                        }
+                        int rs = ram_map_[e_id];
+                        ink::replace_expert_slot(
+                            vram_slots_[victim].owner, e_id,
+                            [&] {
+                                stage_ram_to_vram_async(rs, victim, h2d_stream_);
+                            },
+                            [&] {
+                                clear_vram_slot_meta(victim);
+                                vram_map_[e_id] = -1;
+                            });
+                        any_sync_h2d = true;
+                        vram_slots_[victim].layer = layer;
+                        vram_slots_[victim].expert = e;
+                        vram_slots_[victim].generation++;
+                        vram_slots_[victim].last_use_step = step_;
+                        vram_slots_[victim].soft_pinned = false;
+                        vram_slots_[victim].pin_count++;
+                        pinned_vram_slots.push_back(victim);
+                        vram_map_[e_id] = victim;
+                    }
+                }
+                if (any_sync_h2d) {
+                    Q4_TIER_CUDA_CHECK(cudaEventRecord(decode_h2d_done_, h2d_stream_));
+                    Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(stream, decode_h2d_done_, 0));
+                    pending_promo_h2d_ = false;
+                } else if (pending_promo_h2d_) {
+                    // Ensure any previous layer's async promotion on h2d_stream_ is visible to GPU stream
                     Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(stream, decode_h2d_done_, 0));
                     pending_promo_h2d_ = false;
                 }
 
-                // Partition K=8 routed experts: VRAM hits run on GPU, RAM misses run in parallel on CPU!
+                // Partition K=8 routed experts: VRAM hits + promoted overflow run on GPU, coldest <=t1_cpu_miss_max_ RAM misses run in parallel on CPU!
                 const float* topk_w = topk_w_t1;
                 Qwen4SlotIdsK8 slot_ids{};
                 Qwen4CpuMissExecutor::ExpertTask cpu_tasks[8];

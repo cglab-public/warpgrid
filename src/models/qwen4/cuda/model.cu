@@ -3797,11 +3797,31 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         fprintf(stderr, "[warpgrid-qwen4] SPEC-14A dense TC dequant scratch: off (exact SIMT GS GEMM)\n");
     }
 
+    if (!disable_vision && cfg.has_vision) {
+        std::vector<uint8_t> vis_scratch;
+        vision.try_load(st, cfg, vis_scratch);
+    } else if (disable_vision && cfg.has_vision) {
+        fprintf(stderr, "[warpgrid-qwen4] Vision encoder skipped (--no-vision)\n");
+    }
+
     if (tiered_moe_q3) {
         Qwen4Q3ExpertSlotLayout layout = Qwen4Q3ExpertSlotLayout::compute(D, inter);
         size_t free_vram = 0, total_vram = 0;
         Q4_CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
-        size_t reserve = std::max<size_t>(512ULL * 1024 * 1024, (total_vram * 15ULL) / 100ULL);
+        // On 6-8 GiB discrete GPUs (excluding UMA/integrated GPUs like Jetson where VRAM and
+        // Host RAM share the same physical pool), free_vram already excludes desktop/driver
+        // allocations and dense/KV/head buffers are allocated above; a 512 MiB reserve keeps
+        // safe headroom for CUDA graphs/cuBLASLt workspaces while reclaiming hundreds of MoE slots.
+        const bool small_dgpu = (!xstream.mapped) && (total_vram <= 8700ULL * 1024 * 1024);
+        size_t reserve = small_dgpu
+            ? (512ULL * 1024 * 1024)
+            : std::max<size_t>(512ULL * 1024 * 1024, (total_vram * 15ULL) / 100ULL);
+        if (const char* rv = std::getenv("WARPGRID_Q4_VRAM_RESERVE_MIB")) {
+            long mib = std::atol(rv);
+            if (mib >= 256 && mib <= 4096) {
+                reserve = static_cast<size_t>(mib) * 1024ULL * 1024ULL;
+            }
+        }
         size_t usable_vram = (free_vram > reserve) ? (free_vram - reserve) : 0;
         if (vram_budget_gb > 0.0) {
             size_t used_so_far = (total_vram > free_vram) ? (total_vram - free_vram) : 0;
@@ -3994,12 +4014,6 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                         static_cast<unsigned long long>(ssd_cache.model_fingerprint()));
             }
         }
-    }
-    if (!disable_vision && cfg.has_vision) {
-        std::vector<uint8_t> vis_scratch;
-        vision.try_load(st, cfg, vis_scratch);
-    } else if (disable_vision && cfg.has_vision) {
-        fprintf(stderr, "[warpgrid-qwen4] Vision encoder skipped (--no-vision)\n");
     }
 
     Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
