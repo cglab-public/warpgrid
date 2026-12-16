@@ -1,6 +1,7 @@
 #pragma once
 #include "win32_compat.hpp"
 #include "auth.hpp"
+#include "dashboard_control.hpp"
 #include "dashboard_html.hpp"
 #include "json.hpp"
 #include "telemetry.hpp"
@@ -183,6 +184,12 @@ protected:
     std::atomic<int> read_timeout_ms_{kDefaultSocketReadTimeoutMs};
     std::atomic<int> write_timeout_ms_{kDefaultSocketWriteTimeoutMs};
 
+    // Dashboard Control Plane state (model selector, expert tuning & clean relaunch)
+    mutable std::mutex control_mu_;
+    ControlPlaneContext control_ctx_;
+    bool relaunch_triggered_ = false;
+    std::vector<std::string> pending_relaunch_argv_;
+
     void reap_finished_client_threads_locked() {
         for (auto it = client_threads_.begin(); it != client_threads_.end(); ) {
             if (it->state && it->state->done.load(std::memory_order_acquire)) {
@@ -315,6 +322,18 @@ public:
     std::string unhealthy_reason() const {
         std::lock_guard<std::mutex> lk(health_mu_);
         return unhealthy_reason_;
+    }
+
+    void set_control_plane(ControlPlaneContext ctx) {
+        std::lock_guard<std::mutex> lk(control_mu_);
+        control_ctx_ = std::move(ctx);
+        relaunch_triggered_ = false;
+        pending_relaunch_argv_.clear();
+    }
+
+    std::vector<std::string> pending_relaunch_argv() const {
+        std::lock_guard<std::mutex> lk(control_mu_);
+        return pending_relaunch_argv_;
     }
 
     void request_stop() {
@@ -907,11 +926,133 @@ protected:
         std::string body = buf.substr(header_end + 4, content_len);
 
         const std::string cors = dashboard_cors_headers();
+        const std::string_view hdrs_view(buf.data(), header_end);
         if (dashboard_enabled_ && !dashboard_cors_origin_.empty() && method == "OPTIONS" &&
-            (path == "/status" || path == "/metrics" || path == "/health" || path == "/v1/models")) {
+            (path == "/status" || path == "/metrics" || path == "/health" || path == "/v1/models" ||
+             path == "/api/models/local" || path == "/api/config" ||
+             path == "/api/control/preview" || path == "/api/control/launch")) {
             send_text(fd, 204, "text/plain", "", cors);
         } else if (dashboard_enabled_ && method == "GET" && (path == "/dashboard" || path == "/")) {
             send_text(fd, 200, "text/html; charset=utf-8", kDashboardHtml);
+        } else if (dashboard_enabled_ && method == "GET" && path == "/api/models/local") {
+            std::string sec_err;
+            if (!is_control_request_safe(fd, hdrs_view, !api_key_.empty(), sec_err)) {
+                send_json(fd, 403, format_openai_error_json(sec_err, "permission_error", "control_forbidden"), cors);
+            } else {
+                ControlPlaneContext ctx_copy;
+                {
+                    std::lock_guard<std::mutex> lk(control_mu_);
+                    ctx_copy = control_ctx_;
+                }
+                auto models = scan_local_models(ctx_copy.models_dirs, ctx_copy.active_model_path);
+                send_json(fd, 200, local_models_to_json(ctx_copy.models_dirs, models), cors);
+            }
+        } else if (dashboard_enabled_ && method == "GET" && path == "/api/config") {
+            std::string sec_err;
+            if (!is_control_request_safe(fd, hdrs_view, !api_key_.empty(), sec_err)) {
+                send_json(fd, 403, format_openai_error_json(sec_err, "permission_error", "control_forbidden"), cors);
+            } else {
+                ControlPlaneContext ctx_copy;
+                {
+                    std::lock_guard<std::mutex> lk(control_mu_);
+                    ctx_copy = control_ctx_;
+                }
+                auto rec = compute_control_recommendation(ctx_copy.active_model_path, ctx_copy.current.ssd_cache_dir);
+                auto argv = build_launch_argv(ctx_copy.exe_path, ctx_copy.active_model_path,
+                                              ctx_copy.current, ctx_copy.port, ctx_copy.dashboard_enabled,
+                                              ctx_copy.models_dirs, ctx_copy.preserve);
+                send_json(fd, 200, control_recommendation_to_json(ctx_copy, rec, format_argv_preview(argv)), cors);
+            }
+        } else if (dashboard_enabled_ && method == "POST" && path == "/api/control/preview") {
+            std::string sec_err;
+            if (!is_control_request_safe(fd, hdrs_view, !api_key_.empty(), sec_err)) {
+                send_json(fd, 403, format_openai_error_json(sec_err, "permission_error", "control_forbidden"), cors);
+            } else {
+                ControlPlaneContext ctx_copy;
+                {
+                    std::lock_guard<std::mutex> lk(control_mu_);
+                    ctx_copy = control_ctx_;
+                }
+                std::string raw_model;
+                ControlConfig req_cfg = ctx_copy.current;
+                std::string parse_err, canon_model, valid_ssd;
+                if (!parse_control_request_json(body, raw_model, req_cfg, parse_err)) {
+                    send_json(fd, 400, format_openai_error_json(parse_err, "invalid_request_error", "invalid_control_config"), cors);
+                } else if (!validate_model_path_in_roots(raw_model, ctx_copy.models_dirs, ctx_copy.active_model_path, canon_model, parse_err)) {
+                    send_json(fd, 400, format_openai_error_json(parse_err, "invalid_request_error", "invalid_model_path"), cors);
+                } else if (!validate_ssd_cache_spec(req_cfg.ssd_cache_dir, ctx_copy.preserve.startup_ssd_cache_spec,
+                                                    ctx_copy.models_dirs, valid_ssd, parse_err)) {
+                    send_json(fd, 400, format_openai_error_json(parse_err, "invalid_request_error", "invalid_ssd_cache"), cors);
+                } else {
+                    req_cfg.ssd_cache_dir = valid_ssd;
+                    auto rec = compute_control_recommendation(canon_model, valid_ssd);
+                    ControlConfig effective = resolve_effective_launch_config(req_cfg, valid_ssd);
+                    auto argv = build_launch_argv(ctx_copy.exe_path, canon_model, effective,
+                                                  ctx_copy.port, ctx_copy.dashboard_enabled,
+                                                  ctx_copy.models_dirs, ctx_copy.preserve);
+                    ControlPlaneContext preview_ctx = ctx_copy;
+                    preview_ctx.current = effective;
+                    send_json(fd, 200, control_recommendation_to_json(preview_ctx, rec, format_argv_preview(argv)), cors);
+                }
+            }
+        } else if (dashboard_enabled_ && method == "POST" && path == "/api/control/launch") {
+            std::string sec_err;
+            if (!is_control_request_safe(fd, hdrs_view, !api_key_.empty(), sec_err)) {
+                send_json(fd, 403, format_openai_error_json(sec_err, "permission_error", "control_forbidden"), cors);
+            } else {
+                ControlPlaneContext ctx_copy;
+                bool already_relaunching = false;
+                {
+                    std::lock_guard<std::mutex> lk(control_mu_);
+                    ctx_copy = control_ctx_;
+                    already_relaunching = relaunch_triggered_;
+                }
+                if (!ctx_copy.enabled) {
+                    send_json(fd, 403, format_openai_error_json("control plane launch is disabled on this server", "permission_error", "control_disabled"), cors);
+                } else if (already_relaunching) {
+                    send_json(fd, 409, format_openai_error_json("relaunch already in progress", "conflict_error", "relaunch_in_progress"), cors);
+                } else {
+                    std::string raw_model;
+                    ControlConfig req_cfg = ctx_copy.current;
+                    std::string parse_err, canon_model, valid_ssd;
+                    if (!parse_control_request_json(body, raw_model, req_cfg, parse_err)) {
+                        send_json(fd, 400, format_openai_error_json(parse_err, "invalid_request_error", "invalid_control_config"), cors);
+                    } else if (!validate_model_path_in_roots(raw_model, ctx_copy.models_dirs, ctx_copy.active_model_path, canon_model, parse_err)) {
+                        send_json(fd, 400, format_openai_error_json(parse_err, "invalid_request_error", "invalid_model_path"), cors);
+                    } else if (!validate_ssd_cache_spec(req_cfg.ssd_cache_dir, ctx_copy.preserve.startup_ssd_cache_spec,
+                                                        ctx_copy.models_dirs, valid_ssd, parse_err)) {
+                        send_json(fd, 400, format_openai_error_json(parse_err, "invalid_request_error", "invalid_ssd_cache"), cors);
+                    } else {
+                        ControlConfig launch_cfg = resolve_effective_launch_config(req_cfg, valid_ssd);
+                        auto argv = build_launch_argv(ctx_copy.exe_path, canon_model, launch_cfg,
+                                                      ctx_copy.port, ctx_copy.dashboard_enabled,
+                                                      ctx_copy.models_dirs, ctx_copy.preserve);
+                        bool committed = false;
+                        {
+                            std::lock_guard<std::mutex> lk(control_mu_);
+                            if (!relaunch_triggered_) {
+                                relaunch_triggered_ = true;
+                                pending_relaunch_argv_ = argv;
+                                committed = true;
+                            }
+                        }
+                        if (!committed) {
+                            send_json(fd, 409, format_openai_error_json("relaunch already in progress", "conflict_error", "relaunch_in_progress"), cors);
+                        } else {
+                            std::string resp = "{\"status\":\"relaunching\",\"mode\":" + json::escape_str(launch_cfg.mode) +
+                                               ",\"model\":" + json::escape_str(canon_model) +
+                                               ",\"command_preview\":" + json::escape_str(format_argv_preview(argv)) + "}";
+                            send_json(fd, 202, resp, cors);
+#ifdef _WIN32
+                            ::shutdown(fd, SD_SEND);
+#else
+                            ::shutdown(fd, SHUT_WR);
+#endif
+                            request_stop();
+                        }
+                    }
+                }
+            }
         } else if (method == "GET" && path == "/health") {
             if (is_healthy()) {
                 send_json(fd, 200, format_health_json(), cors);
