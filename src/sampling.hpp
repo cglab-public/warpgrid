@@ -1511,6 +1511,17 @@ public:
     RepetitionLoopDetector()
         : hist_(kMaxWindow, 0), ng_ring_(kNgramWindow, 0), ng_evict_(kNgramWindow) {}
 
+    void reset() {
+        head_ = 0;
+        count_ = 0;
+        ng_head_ = 0;
+        total_pushed_ = 0;
+        ng_evict_head_ = 0;
+        for (auto& e : ng_evict_) e.valid = false;
+        ng_counts_.clear();
+        ng_last_pos_.clear();
+    }
+
     LoopDetection push(int32_t tok) {
         hist_[head_] = tok;
         head_ = (head_ + 1) % kMaxWindow;
