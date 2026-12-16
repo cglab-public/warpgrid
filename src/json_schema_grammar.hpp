@@ -392,8 +392,7 @@ private:
     static bool reject_unsupported_keywords(const json::Value& s, std::string& err) {
         static const char* kUnsupported[] = {
             "allOf", "not", "if", "then", "else", "pattern", "patternProperties",
-            "propertyNames", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
-            "multipleOf", "minProperties", "maxProperties", "uniqueItems", "contains",
+            "propertyNames", "minProperties", "maxProperties", "contains",
             "dependentRequired", "dependentSchemas", "unevaluatedProperties",
             "unevaluatedItems", "prefixItems"
         };
@@ -1843,6 +1842,28 @@ inline bool parse_response_format(const json::Value& req, ResponseFormatConfig& 
     return false;
 }
 
+inline bool prompt_opens_think_block(const Tokenizer& tok,
+                                     const std::vector<int32_t>& prompt_ids,
+                                     int32_t think_start,
+                                     int32_t think_end) {
+    if (prompt_ids.empty() || think_start < 0) return false;
+    for (size_t i = prompt_ids.size(); i > 0; --i) {
+        int32_t tid = prompt_ids[i - 1];
+        if (tid == think_start) return true;
+        if (think_end >= 0 && tid == think_end) return false;
+        std::string piece = tok.decode_token(tid, false);
+        bool all_ws = !piece.empty();
+        for (unsigned char c : piece) {
+            if (!detail::is_json_ws(c)) {
+                all_ws = false;
+                break;
+            }
+        }
+        if (!all_ws) return false;
+    }
+    return false;
+}
+
 inline std::unique_ptr<JsonSchemaMatcher> build_request_grammar_matcher(
     const ResponseFormatConfig& cfg,
     const JsonSchemaVocabIndex* vocab,
@@ -1865,10 +1886,12 @@ inline std::unique_ptr<JsonSchemaMatcher> build_request_grammar_matcher(
     }
     bool wait_for_trigger = false;
     int32_t trigger_id = -1;
-    if (tok.thinking_end_id >= 0) {
-        if (tok.prompt_opens_thinking(prompt_ids)) {
+    const int32_t think_start = (tok.thinking_id >= 0) ? tok.thinking_id : tok.think_start_id;
+    const int32_t think_end = (tok.thinking_end_id >= 0) ? tok.thinking_end_id : tok.think_end_id;
+    if (think_end >= 0) {
+        if (prompt_opens_think_block(tok, prompt_ids, think_start, think_end)) {
             wait_for_trigger = true;
-            trigger_id = tok.thinking_end_id;
+            trigger_id = think_end;
         }
     } else if (tok.content_text_id >= 0) {
         if (prompt_ids.empty() || prompt_ids.back() != tok.content_text_id) {
