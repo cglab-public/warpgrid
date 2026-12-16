@@ -102,6 +102,8 @@ struct GenericRunOptions {
     int draft_k = 0;                  // --draft-k <N>
     std::string plugin_path;          // --plugin <lib.so|lib.dll>
     std::string plugin_config;        // --plugin-config <str>
+    ink::ControlPlaneContext control_ctx;
+    std::vector<std::string>* out_relaunch_argv = nullptr;
 };
 
 // GGUF / non-Inkling, non-Qwen4 checkpoints: portable multi-threaded CPU engine (GenericTransformerModel).
@@ -267,7 +269,11 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         o.default_dry_allowed_length, o.default_dry_penalty_last_n, o.dashboard,
         o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold,
         o.default_top_k, o.default_reserve_answer_tokens);
+    if (o.control_ctx.enabled) server.set_control_plane(o.control_ctx);
     server.run();
+    if (o.out_relaunch_argv) {
+        *o.out_relaunch_argv = server.pending_relaunch_argv();
+    }
     return 0;
 }
 
@@ -935,6 +941,8 @@ int main(int argc, char** argv) {
     int loop_tool_threshold = 3;
     bool dashboard = false;
     std::string dashboard_cors_origin;
+    std::string models_dir_spec;
+    std::string control_mode = "auto";
     int moe_group_thresh = 64;
     int tp_size = 1;
     int tp_rank = 0;
@@ -1045,6 +1053,15 @@ int main(int argc, char** argv) {
         }
         else if (a == "--dashboard") dashboard = true;
         else if (a == "--dashboard-cors-origin" && i + 1 < argc) dashboard_cors_origin = argv[++i];
+        else if (a == "--models-dir" && i + 1 < argc) models_dir_spec = argv[++i];
+        else if (a == "--control-mode" && i + 1 < argc) {
+            std::string cm = argv[++i];
+            if (cm != "auto" && cm != "expert") {
+                fprintf(stderr, "Error: invalid --control-mode '%s' (expected: auto | expert)\n", cm.c_str());
+                return 1;
+            }
+            control_mode = cm;
+        }
         else if (a == "--moe-group-thresh" && i + 1 < argc) moe_group_thresh = std::stoi(argv[++i]);
         else if (a == "--tp-size" && i + 1 < argc) tp_size = std::stoi(argv[++i]);
         else if (a == "--tp-rank" && i + 1 < argc) tp_rank = std::stoi(argv[++i]);
@@ -1223,6 +1240,9 @@ int main(int argc, char** argv) {
                     "  --turbo-max            Windows Turbo Max mode: HIGH priority, disable EcoQoS throttling, 1ms timer\n"
                     "  --plugin <lib>         Load C99 Accelerator / NPU plugin (.so / .dll) via WarpGrid Plugin ABI v1\n"
                     "  --plugin-config <str>  Optional configuration string passed to --plugin init()\n"
+                    "  --dashboard            Enable embedded observability & control plane UI on /dashboard\n"
+                    "  --models-dir <dirs>    Comma-separated local model roots for /dashboard Model Selector (default: parent of --model)\n"
+                    "  --control-mode <M>     Dashboard control mode: auto (default) or expert\n"
                     "  --version, -V          Print warpgrid version and exit\n"
                     "\nDaemon lifecycle subcommands:\n"
                     "  %s start   --model <dir> [--instance NAME] [--port N] [--start-timeout-ms MS] [server options...]\n"
@@ -1407,6 +1427,94 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%s", summary.c_str());
     }
 
+    auto make_control_ctx = [&]() -> ink::ControlPlaneContext {
+        ink::ControlPlaneContext ctx;
+        ctx.enabled = dashboard && !bench_mode && tp_size <= 1;
+        ctx.exe_path = ink::resolve_self_exe(argc > 0 ? argv[0] : "./warpgrid");
+        ctx.active_model_path = model_dir;
+        if (!models_dir_spec.empty()) {
+            ctx.models_dirs = ink::split_comma_paths(models_dir_spec);
+        } else if (!model_dir.empty()) {
+            std::error_code ec;
+            auto mp = std::filesystem::weakly_canonical(model_dir, ec);
+            if (!ec && !mp.empty() && mp.has_parent_path()) {
+                ctx.models_dirs.push_back(mp.parent_path().string());
+            }
+        }
+        ctx.port = port;
+        ctx.dashboard_enabled = dashboard;
+
+        auto& c = ctx.current;
+        c.mode = control_mode;
+        c.max_seq_len = max_seq;
+        c.max_slots = max_slots;
+        c.max_chunk = max_chunk;
+        if (kv_int4) c.kv_dtype = "q4";
+        else if (kv_q8) c.kv_dtype = "q8";
+        else c.kv_dtype = kv_dtype_str;
+        c.hicache_ram_gb = hicache_ram_gb;
+        c.ssd_cache_dir = ssd_cache_dir;
+        c.ssd_cache_gb = ssd_cache_gb;
+        c.vram_budget_gb = vram_budget_gb;
+        c.ram_budget_gb = ram_budget_gb;
+        c.low_mem = low_mem;
+        c.disable_vision = disable_vision;
+        c.prefill_mode = prefill_mode;
+        c.tc_dtype = tc_dtype_str;
+        c.moe_tc_dtype = moe_tc_dtype_str;
+        c.moe_tc_thresh = moe_tc_thresh;
+        c.head_screen = head_screen_offload ? "offload" : (head_screen ? "on" : "off");
+        c.head_screen_bits = head_screen_bits;
+        c.hybrid_cpu_miss = hybrid_cpu_miss;
+        c.fast_fp8 = dense_nvfp4 && draft_nvfp4 && head_nvfp4;
+        c.spec_ngram = spec_ngram;
+        c.draft_k = draft_k;
+        c.router_top_p = router_top_p;
+        c.router_min_k = router_min_k;
+        c.cpu_threads = cpu_threads;
+        c.decode_threads = decode_threads;
+        c.cpu_pin = cpu_pin;
+        c.cpu_isa = cpu_isa;
+        c.use_vulkan = use_vulkan;
+        c.vulkan_device = vulkan_device;
+        c.vulkan_devices = vulkan_devices;
+        c.prewarm_mmap = prewarm_mmap;
+        c.default_temp = default_temp_explicit ? default_temp : -1.0f;
+        c.default_top_p = default_top_p_explicit ? default_top_p : -1.0f;
+        c.default_top_k = default_top_k;
+        c.default_min_p = default_min_p;
+        c.dry_multiplier = default_dry_multiplier;
+        c.dry_base = default_dry_base;
+        c.dry_allowed_length = default_dry_allowed_length;
+        c.dry_penalty_last_n = default_dry_penalty_last_n;
+        c.default_thinking_budget = default_thinking_budget;
+        c.reserve_answer_tokens = default_reserve_answer_tokens;
+        c.loop_stop = loop_stop;
+        c.loop_action = (loop_action == ink::LoopAction::CompactHint) ? "compact-hint"
+                      : (loop_action == ink::LoopAction::ContextError ? "context-error" : "stop");
+        c.loop_nudge = loop_nudge;
+        c.loop_tool_threshold = loop_tool_threshold;
+
+        auto& p = ctx.preserve;
+        p.dashboard_cors_origin = dashboard_cors_origin;
+        p.served_name = served_name_explicit ? served_name : "";
+        p.otlp_endpoint = otlp_endpoint;
+        p.verbose = verbose;
+        p.tp_force = tp_force;
+        p.dflash2_dir = dflash2_dir;
+        p.dspark_path = dspark_path;
+        p.draft_model_path = draft_model_path;
+        p.engram_path = engram_path;
+        p.rank_cache_dir = rank_cache_dir;
+        p.cold_moe_pct = ds_cold_moe.cold_pct;
+        p.moe_nvme_dir = ds_cold_moe.nvme_dir;
+        p.startup_ssd_cache_spec = ssd_cache_dir;
+        p.kv_budget_gb = kv_budget_gb;
+        return ctx;
+    };
+
+    std::vector<std::string> pending_relaunch;
+    int exit_code = 0;
     try {
 #if !defined(WARPGRID_NO_CUDA)
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
@@ -1636,11 +1744,17 @@ int main(int argc, char** argv) {
                             ds_ssd_cache.entry_count());
                 }
             }
-            ink::DeepSeekOpenAIServer server(*ds, tok, served_name, port, otlp_endpoint, api_key,
-                                             dashboard, dashboard_cors_origin,
-                                             ds_ssd_cache.enabled() ? &ds_ssd_cache : nullptr);
-            server.run();
-            return 0;
+            {
+                ink::DeepSeekOpenAIServer server(*ds, tok, served_name, port, otlp_endpoint, api_key,
+                                                 dashboard, dashboard_cors_origin,
+                                                 ds_ssd_cache.enabled() ? &ds_ssd_cache : nullptr);
+                server.set_control_plane(make_control_ctx());
+                server.run();
+                pending_relaunch = server.pending_relaunch_argv();
+            }
+            ds.reset();
+            if (pending_relaunch.empty()) return 0;
+            goto do_relaunch;
         }
 #endif
         if (ink::Qwen4Config::is_qwen4_model_dir(model_dir)) {
@@ -2228,16 +2342,22 @@ int main(int argc, char** argv) {
             if (!default_top_p_explicit) default_top_p = 0.95f;
             if (!default_top_k_explicit) default_top_k = 20;
 
-            ink::OpenAIServer<ink::Qwen4Model> server(
-                qmodel, tok, served_name, port, otlp_endpoint, api_key,
-                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                default_min_p, default_dry_multiplier, default_dry_base,
-                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                default_top_k, default_reserve_answer_tokens);
-            server.set_prefill_scout(scout_cfg);
-            server.run();
-            return 0;
+            {
+                ink::OpenAIServer<ink::Qwen4Model> server(
+                    qmodel, tok, served_name, port, otlp_endpoint, api_key,
+                    default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                    default_min_p, default_dry_multiplier, default_dry_base,
+                    default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                    dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                    default_top_k, default_reserve_answer_tokens);
+                server.set_prefill_scout(scout_cfg);
+                server.set_control_plane(make_control_ctx());
+                server.run();
+                pending_relaunch = server.pending_relaunch_argv();
+            }
+            qmodel.shutdown_tp_workers();
+            if (pending_relaunch.empty()) return 0;
+            goto do_relaunch;
         }
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
         if (ink::ErgoConfig::is_ergo_model_dir(model_dir)) {
@@ -2276,16 +2396,21 @@ int main(int argc, char** argv) {
             if (!default_temp_explicit) default_temp = 1.0f;
             if (!default_top_p_explicit) default_top_p = 0.99f;
 
-            ink::OpenAIServer<ink::ErgoModel> server(
-                emodel, tok, served_name, port, otlp_endpoint, api_key,
-                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                default_min_p, default_dry_multiplier, default_dry_base,
-                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                default_top_k, default_reserve_answer_tokens);
-            server.set_prefill_scout(scout_cfg);
-            server.run();
-            return 0;
+            {
+                ink::OpenAIServer<ink::ErgoModel> server(
+                    emodel, tok, served_name, port, otlp_endpoint, api_key,
+                    default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                    default_min_p, default_dry_multiplier, default_dry_base,
+                    default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                    dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                    default_top_k, default_reserve_answer_tokens);
+                server.set_prefill_scout(scout_cfg);
+                server.set_control_plane(make_control_ctx());
+                server.run();
+                pending_relaunch = server.pending_relaunch_argv();
+            }
+            if (pending_relaunch.empty()) return 0;
+            goto do_relaunch;
         }
 #endif
 #endif // !WARPGRID_NO_CUDA
@@ -2347,7 +2472,11 @@ int main(int argc, char** argv) {
                 o.draft_k = draft_k;
                 o.plugin_path = plugin_path;
                 o.plugin_config = plugin_config;
-                return run_generic_model(std::move(o), fam);
+                o.control_ctx = make_control_ctx();
+                o.out_relaunch_argv = &pending_relaunch;
+                exit_code = run_generic_model(std::move(o), fam);
+                if (pending_relaunch.empty()) return exit_code;
+                goto do_relaunch;
             }
 #if defined(WARPGRID_NO_CUDA)
             (void)served_name; (void)port; (void)max_chunk_explicit; (void)max_slots_explicit; (void)no_gemv;
@@ -2652,19 +2781,27 @@ int main(int argc, char** argv) {
         if (!default_temp_explicit) default_temp = 1.0f;
         if (!default_top_p_explicit) default_top_p = 1.0f;
 
-        ink::OpenAIServer<ink::Inkling2Model> server(model, tok, served_name, port, otlp_endpoint, api_key,
-                                 default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                                 default_min_p, default_dry_multiplier, default_dry_base,
-                                 default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                                 dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                                 default_top_k, default_reserve_answer_tokens);
-        server.set_prefill_scout(scout_cfg);
-        server.run();
+        {
+            ink::OpenAIServer<ink::Inkling2Model> server(model, tok, served_name, port, otlp_endpoint, api_key,
+                                     default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                                     default_min_p, default_dry_multiplier, default_dry_base,
+                                     default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                                     dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                                     default_top_k, default_reserve_answer_tokens);
+            server.set_prefill_scout(scout_cfg);
+            server.set_control_plane(make_control_ctx());
+            server.run();
+            pending_relaunch = server.pending_relaunch_argv();
+        }
         model.shutdown_tp_workers();
 #endif // !WARPGRID_NO_CUDA
     } catch (const std::exception& e) {
         fprintf(stderr, "FATAL: %s\n", e.what());
         return 1;
     }
-    return 0;
+do_relaunch:
+    if (!pending_relaunch.empty()) {
+        return ink::exec_relaunch(pending_relaunch, api_key);
+    }
+    return exit_code;
 }

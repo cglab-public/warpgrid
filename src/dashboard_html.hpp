@@ -100,6 +100,43 @@ tbody tr:hover{background:#f8fbfa}
 .form-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .banner{padding:10px 14px;border-radius:10px;background:var(--warn-soft);color:#92400e;font-size:13px;display:none}
 .banner.show{display:block}
+.banner.ok{background:var(--accent-soft);color:var(--accent-deep)}
+.banner.err{background:var(--danger-soft);color:#b91c1c}
+.pill.model{cursor:pointer}
+.pill.model:hover{border-color:var(--accent)}
+.seg-ctrl{display:inline-flex;background:var(--surface-alt);border:1px solid var(--border);border-radius:10px;padding:3px;gap:3px}
+.seg-ctrl button{border:0;background:transparent;color:var(--muted);font:inherit;font-size:13px;font-weight:600;padding:6px 14px;border-radius:8px;cursor:pointer;transition:background .12s,color .12s}
+.seg-ctrl button.active{background:var(--surface);color:var(--accent-deep);box-shadow:0 1px 2px rgba(15,23,42,.08)}
+.model-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:10px}
+.model-card{background:var(--surface-alt);border:1.5px solid var(--border);border-radius:10px;padding:12px 14px;cursor:pointer;display:flex;flex-direction:column;gap:6px;transition:border-color .12s,background .12s}
+.model-card:hover{border-color:#94a3b8;background:var(--surface)}
+.model-card.selected{border-color:var(--accent-deep);background:var(--accent-soft)}
+.model-card .mc-title{font-weight:600;font-size:13.5px;color:var(--text);word-break:break-word}
+.model-card .mc-meta{display:flex;flex-wrap:wrap;gap:5px;align-items:center;font-size:11.5px;color:var(--muted)}
+.tag{display:inline-flex;align-items:center;padding:2px 7px;border-radius:6px;font-size:11px;font-weight:600;background:var(--surface);border:1px solid var(--border);color:var(--muted)}
+.tag.acc{background:var(--accent-soft);border-color:#a7f3d0;color:var(--accent-deep)}
+.tag.warn{background:var(--warn-soft);border-color:#fde68a;color:#b45309}
+.preset-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:12px}
+.preset-btn{background:var(--surface-alt);border:1px solid var(--border);border-radius:8px;padding:5px 10px;font:inherit;font-size:12px;font-weight:600;color:var(--text);cursor:pointer}
+.preset-btn:hover{border-color:var(--accent-deep);color:var(--accent-deep);background:var(--accent-soft)}
+.param-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.field{display:flex;flex-direction:column;gap:4px}
+.field label{font-size:12px;font-weight:600;color:var(--text);display:flex;align-items:center;justify-content:space-between;gap:6px}
+.field .hint{font-size:11px;color:var(--muted);font-weight:400}
+.field input[type=number],.field input[type=text],.field select,.field textarea{width:100%;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:7px 10px;font:inherit;font-size:13px;color:var(--text);outline:none}
+.field textarea{resize:vertical;min-height:74px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+.field input:focus,.field select:focus,.field textarea:focus{border-color:var(--accent)}
+.check-row{display:flex;align-items:center;gap:8px;padding:8px 10px;background:var(--surface-alt);border:1px solid var(--border);border-radius:8px;font-size:12.5px;font-weight:500;cursor:pointer}
+.check-row input[type=checkbox]{width:15px;height:15px;accent-color:var(--accent-deep);cursor:pointer}
+.quick-pills{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}
+.qpill{border:1px solid var(--border);background:var(--surface-alt);color:var(--muted);border-radius:6px;padding:2px 7px;font-size:11px;font-weight:600;cursor:pointer}
+.qpill:hover,.qpill.active{border-color:var(--accent-deep);color:var(--accent-deep);background:var(--accent-soft)}
+.cli-box{background:#0f172a;color:#e2e8f0;padding:12px 14px;border-radius:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.5;overflow-x:auto;white-space:pre-wrap;word-break:break-all;margin:0}
+.delta-good{color:var(--accent-deep);font-weight:700}
+.delta-bad{color:#b91c1c;font-weight:700}
+.lab-out{background:var(--surface-alt);border:1px solid var(--border);border-radius:10px;padding:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.5;max-height:210px;overflow:auto;white-space:pre-wrap;word-break:break-word;margin:0}
+@media (max-width: 980px){.param-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width: 640px){.param-grid{grid-template-columns:1fr}}
 @container (max-width: 560px){
   table{font-size:12px}
   thead th,tbody td,tbody th{padding:8px 8px}
@@ -135,6 +172,7 @@ tbody tr:hover{background:#f8fbfa}
     </div>
     <nav class="nav" id="nav">
       <button type="button" data-view="overview" class="active"><svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Overview</button>
+      <button type="button" data-view="control"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="11" cy="18" r="2"/></svg>Models &amp; Expert</button>
       <button type="button" data-view="workers"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01"/></svg>Workers</button>
       <button type="button" data-view="routers"><svg viewBox="0 0 24 24"><path d="M4 7h12m0 0-3-3m3 3-3 3M20 17H8m0 0 3-3m-3 3 3 3"/></svg>Routers</button>
       <button type="button" data-view="logs"><svg viewBox="0 0 24 24"><path d="M7 4h10l3 3v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/><path d="M9 11h6M9 15h6"/></svg>Logs</button>
@@ -293,6 +331,359 @@ tbody tr:hover{background:#f8fbfa}
               </tr>
             </thead>
             <tbody id="nodes-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-control">
+      <div class="banner" id="ctrl-banner"></div>
+
+      <div class="card">
+        <div class="section-head">
+          <h2>Local Model Selector</h2>
+          <div class="controls">
+            <input type="search" id="ctrl-model-search" placeholder="Search model name, family, quant…">
+            <select id="ctrl-format-filter" aria-label="Filter model format">
+              <option value="all">All formats</option>
+              <option value="safetensors">SafeTensors</option>
+              <option value="gguf">GGUF</option>
+            </select>
+            <button type="button" class="btn" id="ctrl-refresh-btn">Rescan</button>
+          </div>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:10px" id="ctrl-roots-info">Scanning local model roots…</div>
+        <div class="model-grid" id="ctrl-model-grid"></div>
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <h2>Optimization &amp; Execution Mode</h2>
+            <span class="pill neutral" id="ctrl-hw-pill">Hardware: —</span>
+            <span class="pill" id="ctrl-lossy-pill" style="display:none"></span>
+          </div>
+          <div class="seg-ctrl" role="tablist" aria-label="Control mode">
+            <button type="button" id="ctrl-mode-auto" class="active">Automatic (--auto)</button>
+            <button type="button" id="ctrl-mode-expert">Expert Lab</button>
+          </div>
+        </div>
+
+        <div id="ctrl-auto-panel">
+          <div style="font-size:13px;color:var(--muted);margin-bottom:10px">
+            Automatic mode uses WarpGrid's official hardware-aware optimizer (<span class="mono">--auto</span>) with zero silent precision downgrades on Qwen4/CUDA.
+          </div>
+          <div class="stat-list" id="ctrl-model-profile-stats" style="margin-bottom:12px"></div>
+          <div class="table-wrapper" style="max-block-size:240px">
+            <table>
+              <thead><tr><th>Flag</th><th>Resolved Value</th><th>Rationale</th></tr></thead>
+              <tbody id="ctrl-decisions-tbody"></tbody>
+            </table>
+          </div>
+          <div id="ctrl-warnings-box" style="margin-top:10px"></div>
+        </div>
+
+        <div id="ctrl-expert-panel" style="display:none">
+          <div class="preset-bar">
+            <span style="font-size:12px;font-weight:600;color:var(--muted)">Presets:</span>
+            <button type="button" class="preset-btn" data-preset="quality">Max Quality (Exact BF16)</button>
+            <button type="button" class="preset-btn" data-preset="balanced">Balanced 64K (FP8 KV + HiCache)</button>
+            <button type="button" class="preset-btn" data-preset="speed">Max Speed (Fast + Screen + N-gram)</button>
+            <button type="button" class="preset-btn" data-preset="lowvram">Low-VRAM 6 GiB</button>
+            <button type="button" class="preset-btn" data-preset="longctx">Long Context 131K</button>
+            <button type="button" class="btn" id="ctrl-load-rec-btn" style="margin-left:auto;font-size:12px;padding:5px 10px">Load Recommended</button>
+            <button type="button" class="btn" id="ctrl-load-cur-btn" style="font-size:12px;padding:5px 10px">Reset to Active</button>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:14px">
+            <div style="border-top:1px solid var(--border);padding-top:12px">
+              <div style="font-size:13px;font-weight:700;margin-bottom:10px">1. Context, Batching &amp; 3-Tier HiCache</div>
+              <div class="param-grid">
+                <div class="field">
+                  <label for="ex-max-seq">Context Window (--max-seq-len)<span class="hint">512–1M</span></label>
+                  <input type="number" id="ex-max-seq" min="512" max="1048576" step="512" value="65536">
+                  <div class="quick-pills" id="ex-seq-pills">
+                    <button type="button" class="qpill" data-seq="8192">8K</button>
+                    <button type="button" class="qpill" data-seq="16384">16K</button>
+                    <button type="button" class="qpill" data-seq="32768">32K</button>
+                    <button type="button" class="qpill" data-seq="65536">64K</button>
+                    <button type="button" class="qpill" data-seq="131072">131K</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="ex-max-slots">Concurrent Slots (--max-slots)<span class="hint">1–64</span></label>
+                  <input type="number" id="ex-max-slots" min="1" max="64" value="4">
+                </div>
+                <div class="field">
+                  <label for="ex-max-chunk">Prefill Chunk (--max-chunk)<span class="hint">128–16384</span></label>
+                  <input type="number" id="ex-max-chunk" min="128" max="16384" step="128" value="2048">
+                </div>
+                <div class="field">
+                  <label for="ex-kv-dtype">KV Cache Precision<span class="hint">BF16 lossless / FP8 -49%</span></label>
+                  <select id="ex-kv-dtype">
+                    <option value="bf16">bf16 (Qwen4 CUDA lossless)</option>
+                    <option value="fp8">fp8 (Qwen4 CUDA -49% KV VRAM)</option>
+                    <option value="f16">f16 (GGUF lossless)</option>
+                    <option value="q8">q8 (GGUF --kv-q8)</option>
+                    <option value="q4">q4 (GGUF --kv-int4)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ex-hicache-ram">Tier-2 HiCache RAM GiB<span class="hint">-1=auto, 0=off</span></label>
+                  <input type="number" id="ex-hicache-ram" min="-1" max="4096" step="0.5" value="-1">
+                </div>
+                <div class="field">
+                  <label for="ex-ssd-dir">Tier-3 NVMe SSD Dir<span class="hint">allowed root</span></label>
+                  <input type="text" id="ex-ssd-dir" placeholder="Empty = off (or startup / .warpgrid-ssd-cache)">
+                </div>
+                <div class="field">
+                  <label for="ex-ssd-gb">Tier-3 SSD Quota GiB<span class="hint">0 = default</span></label>
+                  <input type="number" id="ex-ssd-gb" min="0" max="65536" step="1" value="8">
+                </div>
+                <div class="field">
+                  <label for="ex-vram-gb">VRAM Budget GiB<span class="hint">0 = auto</span></label>
+                  <input type="number" id="ex-vram-gb" min="0" max="1024" step="0.25" value="0">
+                </div>
+                <div class="field">
+                  <label for="ex-ram-gb">RAM Budget GiB<span class="hint">0 = auto</span></label>
+                  <input type="number" id="ex-ram-gb" min="0" max="4096" step="1" value="0">
+                </div>
+              </div>
+              <div class="form-row" style="margin-top:10px">
+                <label class="check-row"><input type="checkbox" id="ex-low-mem"> Low-VRAM Mode (--low-mem)</label>
+                <label class="check-row"><input type="checkbox" id="ex-no-vision"> Disable Vision (--no-vision, +VRAM pool)</label>
+                <label class="check-row"><input type="checkbox" id="ex-prewarm-mmap"> OS Page Prewarm (--prewarm-mmap)</label>
+              </div>
+            </div>
+
+            <div style="border-top:1px solid var(--border);padding-top:12px">
+              <div style="font-size:13px;font-weight:700;margin-bottom:10px">2. Compute, Kernels &amp; Speculative Acceleration</div>
+              <div class="param-grid">
+                <div class="field">
+                  <label for="ex-prefill-mode">Prefill Mode (--prefill-mode)</label>
+                  <select id="ex-prefill-mode">
+                    <option value="exact">exact (100% lossless)</option>
+                    <option value="fast">fast (top-4 MoE prefill, exact decode)</option>
+                    <option value="turbo">turbo (fast + scout chunk pruning)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ex-tc-dtype">Dense Tensor Core (--tc-dtype)</label>
+                  <select id="ex-tc-dtype">
+                    <option value="bf16">bf16 (default)</option>
+                    <option value="fp16">fp16</option>
+                    <option value="tf32">tf32</option>
+                    <option value="off">off (exact SIMT)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ex-moe-tc-dtype">MoE Tensor Core (--moe-tc-dtype)</label>
+                  <select id="ex-moe-tc-dtype">
+                    <option value="fp16">fp16 (default)</option>
+                    <option value="bf16">bf16</option>
+                    <option value="off">off (exact SIMT)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ex-moe-tc-thresh">MoE TC Threshold (--moe-tc-thresh)</label>
+                  <input type="number" id="ex-moe-tc-thresh" min="1" max="65536" value="8">
+                </div>
+                <div class="field">
+                  <label for="ex-head-screen">Certified LM-Head Screen</label>
+                  <select id="ex-head-screen">
+                    <option value="off">off</option>
+                    <option value="on">--head-screen (VRAM)</option>
+                    <option value="offload">--head-screen-offload (Host RAM exact)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ex-head-bits">Screen Bitwidth (--head-screen-bits)</label>
+                  <select id="ex-head-bits">
+                    <option value="0">auto</option>
+                    <option value="6">6 (Q6_G64)</option>
+                    <option value="8">8 (Q8)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ex-draft-k">Speculative Draft K (--draft-k)<span class="hint">0 = auto</span></label>
+                  <input type="number" id="ex-draft-k" min="0" max="16" value="0">
+                </div>
+                <div class="field">
+                  <label for="ex-router-top-p">MoE Router Top-P<span class="hint">DeepSeek 0.01–1.0</span></label>
+                  <input type="number" id="ex-router-top-p" min="0.01" max="1" step="0.01" value="1">
+                </div>
+                <div class="field">
+                  <label for="ex-router-min-k">MoE Router Min-K<span class="hint">DeepSeek 0–64</span></label>
+                  <input type="number" id="ex-router-min-k" min="0" max="64" value="0">
+                </div>
+                <div class="field">
+                  <label for="ex-cpu-threads">CPU Prefill Threads<span class="hint">0 = auto</span></label>
+                  <input type="number" id="ex-cpu-threads" min="0" max="512" value="0">
+                </div>
+                <div class="field">
+                  <label for="ex-decode-threads">CPU Decode Threads<span class="hint">0 = auto</span></label>
+                  <input type="number" id="ex-decode-threads" min="0" max="512" value="0">
+                </div>
+                <div class="field">
+                  <label for="ex-cpu-isa">CPU ISA Override (--cpu-isa)</label>
+                  <select id="ex-cpu-isa">
+                    <option value="auto">auto</option>
+                    <option value="avx2">avx2</option>
+                    <option value="vnni">vnni</option>
+                    <option value="avx512">avx512</option>
+                    <option value="scalar">scalar</option>
+                    <option value="sdot">sdot (ARM)</option>
+                    <option value="i8mm">i8mm (ARM)</option>
+                    <option value="sve2">sve2 (ARM)</option>
+                    <option value="sme2">sme2 (ARM)</option>
+                    <option value="rvv">rvv (RISC-V)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ex-vk-dev">Vulkan Device (--vulkan-device)</label>
+                  <input type="text" id="ex-vk-dev" placeholder="e.g. 0, rtx, intel, amd">
+                </div>
+                <div class="field">
+                  <label for="ex-vk-devs">Vulkan Multi-GPU (--vulkan-devices)</label>
+                  <input type="text" id="ex-vk-devs" placeholder="e.g. auto, all, 0,1">
+                </div>
+              </div>
+              <div class="form-row" style="margin-top:10px">
+                <label class="check-row"><input type="checkbox" id="ex-hybrid-cpu"> Hybrid AVX2 CPU-Miss MoE (--hybrid-cpu-miss)</label>
+                <label class="check-row"><input type="checkbox" id="ex-spec-ngram"> Zero-VRAM N-gram Speculative (--spec-ngram)</label>
+                <label class="check-row"><input type="checkbox" id="ex-fast-fp8"> Fast FP8/NVFP4 Quant (--fast-fp8)</label>
+                <label class="check-row"><input type="checkbox" id="ex-cpu-pin" checked> Pin CPU Workers (--cpu-pin)</label>
+                <label class="check-row"><input type="checkbox" id="ex-use-vulkan"> Enable Vulkan GGUF Offload (--vulkan)</label>
+              </div>
+            </div>
+
+            <div style="border-top:1px solid var(--border);padding-top:12px">
+              <div style="font-size:13px;font-weight:700;margin-bottom:10px">3. Sampling, Reasoning &amp; Loop Guard</div>
+              <div class="param-grid">
+                <div class="field">
+                  <label for="ex-temp">Default Temperature<span class="hint">-1 = model default</span></label>
+                  <input type="number" id="ex-temp" min="-1" max="5" step="0.05" value="-1">
+                </div>
+                <div class="field">
+                  <label for="ex-top-p">Default Top-P<span class="hint">-1 = model default</span></label>
+                  <input type="number" id="ex-top-p" min="-1" max="1" step="0.01" value="-1">
+                </div>
+                <div class="field">
+                  <label for="ex-top-k">Default Top-K<span class="hint">0 = off</span></label>
+                  <input type="number" id="ex-top-k" min="0" max="1000" value="0">
+                </div>
+                <div class="field">
+                  <label for="ex-min-p">Default Min-P<span class="hint">0.0–1.0</span></label>
+                  <input type="number" id="ex-min-p" min="0" max="1" step="0.01" value="0">
+                </div>
+                <div class="field">
+                  <label for="ex-dry-mult">DRY Multiplier<span class="hint">0 = off</span></label>
+                  <input type="number" id="ex-dry-mult" min="0" max="100" step="0.1" value="0">
+                </div>
+                <div class="field">
+                  <label for="ex-dry-base">DRY Base<span class="hint">1.0–10.0</span></label>
+                  <input type="number" id="ex-dry-base" min="1" max="10" step="0.05" value="1.75">
+                </div>
+                <div class="field">
+                  <label for="ex-dry-len">DRY Allowed Len<span class="hint">1–64</span></label>
+                  <input type="number" id="ex-dry-len" min="1" max="64" value="3">
+                </div>
+                <div class="field">
+                  <label for="ex-dry-last">DRY Penalty Last N<span class="hint">0–8192</span></label>
+                  <input type="number" id="ex-dry-last" min="0" max="8192" step="64" value="1024">
+                </div>
+                <div class="field">
+                  <label for="ex-think-budget">Thinking Budget<span class="hint">0 = unlimited</span></label>
+                  <input type="number" id="ex-think-budget" min="0" max="1048576" step="256" value="0">
+                </div>
+                <div class="field">
+                  <label for="ex-reserve-ans">Reserve Answer Tokens<span class="hint">0–65536</span></label>
+                  <input type="number" id="ex-reserve-ans" min="0" max="65536" step="64" value="0">
+                </div>
+                <div class="field">
+                  <label for="ex-loop-action">Loop Action (--loop-action)</label>
+                  <select id="ex-loop-action">
+                    <option value="stop">stop</option>
+                    <option value="compact-hint">compact-hint</option>
+                    <option value="context-error">context-error</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ex-loop-thresh">Loop Tool Threshold<span class="hint">2–64</span></label>
+                  <input type="number" id="ex-loop-thresh" min="2" max="64" value="3">
+                </div>
+              </div>
+              <div class="form-row" style="margin-top:10px">
+                <label class="check-row"><input type="checkbox" id="ex-loop-stop" checked> Loop Guard Active (uncheck for --no-loop-stop)</label>
+                <label class="check-row"><input type="checkbox" id="ex-loop-nudge"> Loop Nudge (--loop-nudge)</label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div style="border-top:1px solid var(--border);margin-top:14px;padding-top:14px">
+          <div class="section-head" style="margin-bottom:8px">
+            <h2>Live Launch Command Preview</h2>
+            <div class="controls">
+              <button type="button" class="btn" id="ctrl-copy-cli-btn">Copy CLI</button>
+              <button type="button" class="btn primary" id="ctrl-launch-btn">Apply &amp; Relaunch Server</button>
+            </div>
+          </div>
+          <pre class="cli-box" id="ctrl-cli-preview">Select a model to preview launch command…</pre>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <h2>Expert Benchmark &amp; A/B Test Lab</h2>
+          <div class="controls">
+            <select id="lab-workload" aria-label="Benchmark workload">
+              <option value="code">Code Generation (C++20 / algorithms)</option>
+              <option value="reasoning">Analytical Reasoning</option>
+              <option value="longprefill">Long Prefill (~3K tokens)</option>
+              <option value="hicache">HiCache 2-Turn Repeat (Cold vs Warm)</option>
+              <option value="custom">Custom Prompt</option>
+            </select>
+            <input type="number" id="lab-max-tokens" min="16" max="1024" value="128" style="width:92px" title="Max completion tokens">
+            <input type="number" id="lab-temp" min="0" max="2" step="0.1" value="0" style="width:76px" title="Temperature">
+            <button type="button" class="btn primary" id="lab-run-btn">Run Live Test</button>
+            <button type="button" class="btn danger" id="lab-stop-btn" style="display:none">Stop</button>
+          </div>
+        </div>
+        <div class="field" id="lab-custom-wrap" style="display:none;margin-bottom:10px">
+          <label for="lab-custom-prompt">Custom Test Prompt</label>
+          <textarea id="lab-custom-prompt" placeholder="Write any prompt to benchmark TTFT, prefill, decode tok/s, and output quality…"></textarea>
+        </div>
+        <div class="kpi-grid" style="margin-bottom:12px">
+          <div class="stat-item"><div class="k">Live TTFT</div><div class="v" id="lab-kpi-ttft">—</div></div>
+          <div class="stat-item"><div class="k">Live Decode</div><div class="v" id="lab-kpi-tps">—</div></div>
+          <div class="stat-item"><div class="k">Prompt / Cached</div><div class="v" id="lab-kpi-cache">—</div></div>
+          <div class="stat-item"><div class="k">Total Wall / Gen</div><div class="v" id="lab-kpi-wall">—</div></div>
+        </div>
+        <pre class="lab-out" id="lab-output">Click "Run Live Test" to benchmark the active model and compare A/B parameter changes below.</pre>
+
+        <div class="section-head" style="margin-top:14px;margin-bottom:8px">
+          <h2>A/B Experiment History</h2>
+          <div class="controls">
+            <button type="button" class="btn" id="lab-export-btn">Export JSON</button>
+            <button type="button" class="btn danger" id="lab-clear-btn">Clear</button>
+          </div>
+        </div>
+        <div tabindex="0" role="region" aria-label="A/B Experiment History" class="table-wrapper" style="max-block-size:260px">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Model &amp; Config Signature</th>
+                <th>Workload</th>
+                <th>TTFT (Δ vs Base)</th>
+                <th>Decode tok/s (Δ vs Base)</th>
+                <th>Cached / Prompt</th>
+                <th>Wall</th>
+                <th>Baseline</th>
+              </tr>
+            </thead>
+            <tbody id="lab-history-tbody"></tbody>
           </table>
         </div>
       </div>
@@ -1221,6 +1612,647 @@ tbody tr:hover{background:#f8fbfa}
     document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b === btn));
     document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + view));
     if (view === "metrics") fetchMetricsText();
+    if (view === "control") loadControlPlane();
+  });
+
+  // Clicking the active model pill in the topbar jumps straight to Models & Expert Lab
+  const topModelPill = document.getElementById("model-pill");
+  if (topModelPill) {
+    topModelPill.title = "Click to switch model or tune Expert parameters";
+    topModelPill.addEventListener("click", function(){
+      const btn = document.querySelector('#nav button[data-view="control"]');
+      if (btn) btn.click();
+    });
+  }
+
+  // ============================================================================
+  // Control Plane v2 & Expert Benchmark Lab
+  // ============================================================================
+  const LAB_STORAGE_KEY = "warpgrid_ab_lab_runs_v1";
+  let ctrlModels = [];
+  let ctrlRoots = [];
+  let ctrlSelectedModel = "";
+  let ctrlMode = "auto";
+  let ctrlActiveConfig = null;
+  let ctrlRecommendedConfig = null;
+  let ctrlLastPreview = null;
+  let ctrlLoadedOnce = false;
+  let ctrlPreviewTimer = null;
+  let labAbort = null;
+  let labRuns = [];
+  let labBaseId = null;
+  try {
+    const savedLab = JSON.parse(localStorage.getItem(LAB_STORAGE_KEY) || "null");
+    if (savedLab && Array.isArray(savedLab.runs)) {
+      labRuns = savedLab.runs;
+      labBaseId = savedLab.baseId || (labRuns.length ? labRuns[0].id : null);
+    }
+  } catch(_){}
+
+  function saveLabRuns(){
+    try { localStorage.setItem(LAB_STORAGE_KEY, JSON.stringify({ baseId: labBaseId, runs: labRuns.slice(0, 40) })); } catch(_){}
+  }
+
+  function localAuthHeaders(extra){
+    const localNode = nodes.find(n => n.id === "local") || { apiKey: "" };
+    const h = Object.assign({}, extra || {});
+    if (localNode.apiKey) h["Authorization"] = "Bearer " + localNode.apiKey;
+    return h;
+  }
+
+  function setCtrlBanner(msg, kind){
+    const b = document.getElementById("ctrl-banner");
+    if (!msg) { b.className = "banner"; b.textContent = ""; return; }
+    b.className = "banner show" + (kind ? " " + kind : "");
+    b.textContent = msg;
+  }
+
+  function applyConfigToExpertForm(c){
+    if (!c) return;
+    const setVal = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined && v !== null) el.value = String(v); };
+    const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = !!v; };
+    setVal("ex-max-seq", c.max_seq_len || 32768);
+    setVal("ex-max-slots", c.max_slots || 4);
+    setVal("ex-max-chunk", c.max_chunk || 2048);
+    setVal("ex-kv-dtype", c.kv_dtype || "bf16");
+    setVal("ex-hicache-ram", c.hicache_ram_gb !== undefined ? c.hicache_ram_gb : -1);
+    setVal("ex-ssd-dir", c.ssd_cache_dir || "");
+    setVal("ex-ssd-gb", c.ssd_cache_gb !== undefined ? c.ssd_cache_gb : 8);
+    setVal("ex-vram-gb", c.vram_budget_gb || 0);
+    setVal("ex-ram-gb", c.ram_budget_gb || 0);
+    setChk("ex-low-mem", c.low_mem);
+    setChk("ex-no-vision", c.disable_vision);
+    setChk("ex-prewarm-mmap", c.prewarm_mmap);
+    setVal("ex-prefill-mode", c.prefill_mode || "exact");
+    setVal("ex-tc-dtype", c.tc_dtype || "bf16");
+    setVal("ex-moe-tc-dtype", c.moe_tc_dtype || "fp16");
+    setVal("ex-moe-tc-thresh", c.moe_tc_thresh || 8);
+    setVal("ex-head-screen", c.head_screen || "off");
+    setVal("ex-head-bits", c.head_screen_bits || 0);
+    setVal("ex-draft-k", c.draft_k || 0);
+    setVal("ex-router-top-p", c.router_top_p !== undefined ? c.router_top_p : 1);
+    setVal("ex-router-min-k", c.router_min_k || 0);
+    setVal("ex-cpu-threads", c.cpu_threads || 0);
+    setVal("ex-decode-threads", c.decode_threads || 0);
+    setVal("ex-cpu-isa", c.cpu_isa || "auto");
+    setVal("ex-vk-dev", c.vulkan_device || "");
+    setVal("ex-vk-devs", c.vulkan_devices || "");
+    setChk("ex-hybrid-cpu", c.hybrid_cpu_miss);
+    setChk("ex-spec-ngram", c.spec_ngram);
+    setChk("ex-fast-fp8", c.fast_fp8);
+    setChk("ex-cpu-pin", c.cpu_pin !== false);
+    setChk("ex-use-vulkan", c.use_vulkan);
+    setVal("ex-temp", c.default_temp !== undefined ? c.default_temp : -1);
+    setVal("ex-top-p", c.default_top_p !== undefined ? c.default_top_p : -1);
+    setVal("ex-top-k", c.default_top_k || 0);
+    setVal("ex-min-p", c.default_min_p || 0);
+    setVal("ex-dry-mult", c.dry_multiplier || 0);
+    setVal("ex-dry-base", c.dry_base || 1.75);
+    setVal("ex-dry-len", c.dry_allowed_length || 3);
+    setVal("ex-dry-last", c.dry_penalty_last_n !== undefined ? c.dry_penalty_last_n : 1024);
+    setVal("ex-think-budget", c.default_thinking_budget || 0);
+    setVal("ex-reserve-ans", c.reserve_answer_tokens || 0);
+    setVal("ex-loop-action", c.loop_action || "stop");
+    setVal("ex-loop-thresh", c.loop_tool_threshold || 3);
+    setChk("ex-loop-stop", c.loop_stop !== false);
+    setChk("ex-loop-nudge", c.loop_nudge);
+    syncSeqPills();
+    updateLossyBadge();
+  }
+
+  function readExpertFormPayload(){
+    const nVal = (id, def) => { const v = Number(document.getElementById(id).value); return Number.isFinite(v) ? v : def; };
+    const iVal = (id, def) => { const v = parseInt(document.getElementById(id).value, 10); return Number.isFinite(v) ? v : def; };
+    const sVal = (id) => String(document.getElementById(id).value || "").trim();
+    const bVal = (id) => !!document.getElementById(id).checked;
+    return {
+      model_path: ctrlSelectedModel,
+      mode: ctrlMode,
+      max_seq_len: iVal("ex-max-seq", 32768),
+      max_slots: iVal("ex-max-slots", 4),
+      max_chunk: iVal("ex-max-chunk", 2048),
+      kv_dtype: sVal("ex-kv-dtype"),
+      hicache_ram_gb: nVal("ex-hicache-ram", -1),
+      ssd_cache_dir: sVal("ex-ssd-dir"),
+      ssd_cache_gb: nVal("ex-ssd-gb", 8),
+      vram_budget_gb: nVal("ex-vram-gb", 0),
+      ram_budget_gb: nVal("ex-ram-gb", 0),
+      low_mem: bVal("ex-low-mem"),
+      disable_vision: bVal("ex-no-vision"),
+      prewarm_mmap: bVal("ex-prewarm-mmap"),
+      prefill_mode: sVal("ex-prefill-mode"),
+      tc_dtype: sVal("ex-tc-dtype"),
+      moe_tc_dtype: sVal("ex-moe-tc-dtype"),
+      moe_tc_thresh: iVal("ex-moe-tc-thresh", 8),
+      head_screen: sVal("ex-head-screen"),
+      head_screen_bits: iVal("ex-head-bits", 0),
+      hybrid_cpu_miss: bVal("ex-hybrid-cpu"),
+      fast_fp8: bVal("ex-fast-fp8"),
+      spec_ngram: bVal("ex-spec-ngram"),
+      draft_k: iVal("ex-draft-k", 0),
+      router_top_p: nVal("ex-router-top-p", 1.0),
+      router_min_k: iVal("ex-router-min-k", 0),
+      cpu_threads: iVal("ex-cpu-threads", 0),
+      decode_threads: iVal("ex-decode-threads", 0),
+      cpu_pin: bVal("ex-cpu-pin"),
+      cpu_isa: sVal("ex-cpu-isa"),
+      use_vulkan: bVal("ex-use-vulkan"),
+      vulkan_device: sVal("ex-vk-dev"),
+      vulkan_devices: sVal("ex-vk-devs"),
+      default_temp: nVal("ex-temp", -1),
+      default_top_p: nVal("ex-top-p", -1),
+      default_top_k: iVal("ex-top-k", 0),
+      default_min_p: nVal("ex-min-p", 0),
+      dry_multiplier: nVal("ex-dry-mult", 0),
+      dry_base: nVal("ex-dry-base", 1.75),
+      dry_allowed_length: iVal("ex-dry-len", 3),
+      dry_penalty_last_n: iVal("ex-dry-last", 1024),
+      default_thinking_budget: iVal("ex-think-budget", 0),
+      reserve_answer_tokens: iVal("ex-reserve-ans", 0),
+      loop_stop: bVal("ex-loop-stop"),
+      loop_action: sVal("ex-loop-action"),
+      loop_nudge: bVal("ex-loop-nudge"),
+      loop_tool_threshold: iVal("ex-loop-thresh", 3)
+    };
+  }
+
+  function syncSeqPills(){
+    const cur = String(document.getElementById("ex-max-seq").value);
+    document.querySelectorAll("#ex-seq-pills .qpill").forEach(b => {
+      b.classList.toggle("active", b.getAttribute("data-seq") === cur);
+    });
+  }
+
+  function updateLossyBadge(){
+    const pill = document.getElementById("ctrl-lossy-pill");
+    if (ctrlMode !== "expert") { pill.style.display = "none"; return; }
+    const p = readExpertFormPayload();
+    const notes = [];
+    if (p.kv_dtype === "fp8" || p.kv_dtype === "q8" || p.kv_dtype === "q4") notes.push("KV=" + p.kv_dtype.toUpperCase());
+    if (p.prefill_mode !== "exact") notes.push("prefill=" + p.prefill_mode);
+    if (p.fast_fp8) notes.push("fast-fp8");
+    if (notes.length > 0) {
+      pill.className = "pill warn";
+      pill.textContent = "Opt-in approx: " + notes.join(" · ");
+      pill.style.display = "inline-flex";
+    } else {
+      pill.className = "pill";
+      pill.textContent = "100% Lossless Path";
+      pill.style.display = "inline-flex";
+    }
+  }
+
+  function setCtrlMode(mode){
+    ctrlMode = (mode === "expert") ? "expert" : "auto";
+    document.getElementById("ctrl-mode-auto").classList.toggle("active", ctrlMode === "auto");
+    document.getElementById("ctrl-mode-expert").classList.toggle("active", ctrlMode === "expert");
+    document.getElementById("ctrl-auto-panel").style.display = ctrlMode === "auto" ? "" : "none";
+    document.getElementById("ctrl-expert-panel").style.display = ctrlMode === "expert" ? "" : "none";
+    updateLossyBadge();
+    schedulePreview();
+  }
+
+  function renderLocalModels(){
+    const grid = document.getElementById("ctrl-model-grid");
+    const q = (document.getElementById("ctrl-model-search").value || "").toLowerCase();
+    const fmt = document.getElementById("ctrl-format-filter").value;
+    document.getElementById("ctrl-roots-info").textContent =
+      "Roots: " + (ctrlRoots.length ? ctrlRoots.join(", ") : "parent of active model") + " (" + ctrlModels.length + " model" + (ctrlModels.length === 1 ? "" : "s") + " found)";
+    const filtered = ctrlModels.filter(m => {
+      if (fmt !== "all" && m.format !== fmt) return false;
+      if (q && !(m.name.toLowerCase().includes(q) || m.family_guess.toLowerCase().includes(q) || (m.quant_hint || "").toLowerCase().includes(q))) return false;
+      return true;
+    });
+    if (!filtered.length) {
+      grid.innerHTML = '<div style="color:var(--muted);font-size:13px;padding:8px 0">No matching local models. Start WarpGrid with <span class="mono">--models-dir &lt;path&gt;</span> to scan additional folders.</div>';
+      return;
+    }
+    grid.innerHTML = filtered.map(m => {
+      const sel = m.path === ctrlSelectedModel;
+      return '<div class="model-card' + (sel ? ' selected' : '') + '" data-model-path="' + esc(m.path) + '">' +
+        '<div class="mc-title">' + esc(m.name) + '</div>' +
+        '<div class="mc-meta">' +
+          (m.active ? '<span class="tag acc">RUNNING</span>' : '') +
+          '<span class="tag">' + esc(m.family_guess) + '</span>' +
+          '<span class="tag">' + esc(m.format.toUpperCase()) + '</span>' +
+          (m.quant_hint ? '<span class="tag">' + esc(m.quant_hint) + '</span>' : '') +
+          (m.has_vision ? '<span class="tag acc">VISION</span>' : '') +
+          '<span class="mono" style="margin-left:auto">' + esc(fmtBytes(m.size_bytes)) + '</span>' +
+        '</div>' +
+      '</div>';
+    }).join("");
+  }
+
+  function renderPreviewData(data){
+    if (!data) return;
+    ctrlLastPreview = data;
+    ctrlRecommendedConfig = data.recommended || null;
+    const hw = data.hardware || {};
+    const mp = data.model_profile || {};
+    document.getElementById("ctrl-hw-pill").textContent =
+      "HW: " + (hw.gpu_name || hw.backend || "CPU") + " · " +
+      (hw.gpu_vram_bytes > 0 ? fmtBytes(hw.gpu_vram_bytes) + (hw.unified_memory ? " UMA" : " VRAM") : fmtBytes(hw.ram_total_bytes) + " RAM") +
+      " · " + (hw.cpu_threads || 0) + "T";
+    document.getElementById("ctrl-model-profile-stats").innerHTML =
+      '<div class="stat-item"><div class="k">Architecture</div><div class="v sm">' + esc(mp.arch || "—") + (mp.quant_method ? ' (' + esc(mp.quant_method) + ')' : '') + '</div></div>' +
+      '<div class="stat-item"><div class="k">Weights / Layers</div><div class="v sm">' + esc(fmtBytes(mp.weight_bytes)) + (mp.num_layers ? ' · ' + esc(mp.num_layers) + 'L' : '') + (mp.is_moe ? ' MoE' : '') + '</div></div>' +
+      '<div class="stat-item"><div class="k">Native Context</div><div class="v sm">' + esc(mp.native_context_len ? fmtNum(mp.native_context_len, 0) + ' tok' : '—') + '</div></div>' +
+      '<div class="stat-item"><div class="k">Detected Drafter</div><div class="v sm">' + esc(mp.drafter || "none") + '</div></div>';
+    const decs = Array.isArray(data.decisions) ? data.decisions : [];
+    document.getElementById("ctrl-decisions-tbody").innerHTML = decs.length
+      ? decs.map(d => '<tr><td class="mono">' + esc(d.flag) + '</td><td class="mono">' + esc(d.value) + '</td><td>' + esc(d.reason) + '</td></tr>').join("")
+      : '<tr><td colspan="3" style="color:var(--muted)">Default safe configuration</td></tr>';
+    const warns = Array.isArray(data.warnings) ? data.warnings : [];
+    document.getElementById("ctrl-warnings-box").innerHTML = warns.map(w => '<div class="banner show" style="margin-bottom:6px">' + esc(w) + '</div>').join("");
+    document.getElementById("ctrl-cli-preview").textContent = data.cli_preview || "";
+    const launchBtn = document.getElementById("ctrl-launch-btn");
+    if (data.control_enabled === false) {
+      launchBtn.disabled = true;
+      launchBtn.title = "Control launch is disabled (e.g. multi-rank TP)";
+    } else {
+      launchBtn.disabled = false;
+      launchBtn.title = "";
+    }
+  }
+
+  function schedulePreview(){
+    if (ctrlPreviewTimer) clearTimeout(ctrlPreviewTimer);
+    ctrlPreviewTimer = setTimeout(fetchControlPreview, 180);
+  }
+
+  function buildControlPayload(){
+    if (ctrlMode === "expert") return readExpertFormPayload();
+    return {
+      model_path: ctrlSelectedModel,
+      mode: "auto",
+      ssd_cache_dir: String(document.getElementById("ex-ssd-dir").value || "").trim(),
+      ssd_cache_gb: Number(document.getElementById("ex-ssd-gb").value) || 0
+    };
+  }
+
+  async function fetchControlPreview(){
+    if (!ctrlSelectedModel) return;
+    try {
+      const payload = buildControlPayload();
+      const r = await fetch("/api/control/preview", {
+        method: "POST",
+        headers: localAuthHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(payload)
+      });
+      const j = await r.json();
+      if (!r.ok) {
+        setCtrlBanner((j.error && j.error.message) || j.error || ("Preview error HTTP " + r.status), "err");
+        return;
+      }
+      setCtrlBanner("", "");
+      renderPreviewData(j);
+    } catch (e) {
+      setCtrlBanner("Preview request failed: " + e.message, "err");
+    }
+  }
+
+  async function loadControlPlane(){
+    try {
+      const [mr, cr] = await Promise.all([
+        fetch("/api/models/local", { headers: localAuthHeaders() }),
+        fetch("/api/config", { headers: localAuthHeaders() })
+      ]);
+      if (!mr.ok || !cr.ok) {
+        const msg = mr.status === 401 || cr.status === 401
+          ? "Control plane requires Bearer API key (configure Local Node key in Settings)."
+          : "Control plane unavailable (HTTP " + mr.status + "/" + cr.status + ").";
+        setCtrlBanner(msg, "err");
+        return;
+      }
+      const mj = await mr.json();
+      const cj = await cr.json();
+      setCtrlBanner("", "");
+      ctrlRoots = Array.isArray(mj.models_dirs) ? mj.models_dirs : [];
+      ctrlModels = Array.isArray(mj.models) ? mj.models : [];
+      ctrlActiveConfig = cj.current || null;
+      ctrlRecommendedConfig = cj.recommended || null;
+      if (!ctrlSelectedModel || !ctrlModels.some(m => m.path === ctrlSelectedModel)) {
+        ctrlSelectedModel = cj.active_model || (ctrlModels[0] ? ctrlModels[0].path : "");
+      }
+      if (!ctrlLoadedOnce) {
+        ctrlLoadedOnce = true;
+        applyConfigToExpertForm(ctrlActiveConfig || ctrlRecommendedConfig);
+        setCtrlMode(cj.mode === "expert" ? "expert" : "auto");
+      }
+      renderLocalModels();
+      renderPreviewData(cj);
+      renderLabHistory();
+    } catch (e) {
+      setCtrlBanner("Failed to load control plane: " + e.message, "err");
+    }
+  }
+
+  document.getElementById("ctrl-refresh-btn").addEventListener("click", loadControlPlane);
+  document.getElementById("ctrl-model-search").addEventListener("input", renderLocalModels);
+  document.getElementById("ctrl-format-filter").addEventListener("change", renderLocalModels);
+  document.getElementById("ctrl-model-grid").addEventListener("click", function(ev){
+    const card = ev.target.closest(".model-card[data-model-path]");
+    if (!card) return;
+    ctrlSelectedModel = card.getAttribute("data-model-path");
+    renderLocalModels();
+    fetchControlPreview();
+  });
+  document.getElementById("ctrl-mode-auto").addEventListener("click", () => setCtrlMode("auto"));
+  document.getElementById("ctrl-mode-expert").addEventListener("click", () => setCtrlMode("expert"));
+
+  document.getElementById("ex-seq-pills").addEventListener("click", function(ev){
+    const b = ev.target.closest("button[data-seq]");
+    if (!b) return;
+    document.getElementById("ex-max-seq").value = b.getAttribute("data-seq");
+    syncSeqPills();
+    schedulePreview();
+  });
+
+  document.getElementById("ctrl-expert-panel").addEventListener("input", function(){
+    syncSeqPills();
+    updateLossyBadge();
+    schedulePreview();
+  });
+  document.getElementById("ctrl-expert-panel").addEventListener("change", function(){
+    syncSeqPills();
+    updateLossyBadge();
+    schedulePreview();
+  });
+
+  document.querySelectorAll(".preset-btn[data-preset]").forEach(btn => {
+    btn.addEventListener("click", function(){
+      const p = btn.getAttribute("data-preset");
+      const base = Object.assign({}, ctrlActiveConfig || ctrlRecommendedConfig || {});
+      base.mode = "expert";
+      if (p === "quality") {
+        Object.assign(base, { max_seq_len: 32768, kv_dtype: "bf16", prefill_mode: "exact", tc_dtype: "bf16", moe_tc_dtype: "bf16", head_screen: "off", fast_fp8: false, hicache_ram_gb: -1, default_temp: 0.0 });
+      } else if (p === "balanced") {
+        Object.assign(base, { max_seq_len: 65536, max_slots: 4, max_chunk: 2048, kv_dtype: "fp8", prefill_mode: "exact", tc_dtype: "bf16", moe_tc_dtype: "fp16", head_screen: "offload", head_screen_bits: 6, hybrid_cpu_miss: true, hicache_ram_gb: -1, fast_fp8: false });
+      } else if (p === "speed") {
+        Object.assign(base, { max_seq_len: 65536, max_chunk: 2048, kv_dtype: "fp8", prefill_mode: "fast", tc_dtype: "fp16", moe_tc_dtype: "fp16", head_screen: "offload", head_screen_bits: 6, hybrid_cpu_miss: true, spec_ngram: true, hicache_ram_gb: -1 });
+      } else if (p === "lowvram") {
+        Object.assign(base, { max_seq_len: 65536, max_slots: 1, max_chunk: 2048, kv_dtype: "fp8", low_mem: true, disable_vision: true, head_screen: "offload", head_screen_bits: 6, hybrid_cpu_miss: true, hicache_ram_gb: -1 });
+      } else if (p === "longctx") {
+        Object.assign(base, { max_seq_len: 131072, max_slots: 1, max_chunk: 2048, kv_dtype: "fp8", low_mem: true, disable_vision: true, head_screen: "offload", head_screen_bits: 6, hybrid_cpu_miss: true, hicache_ram_gb: -1 });
+      }
+      applyConfigToExpertForm(base);
+      schedulePreview();
+    });
+  });
+
+  document.getElementById("ctrl-load-rec-btn").addEventListener("click", function(){
+    if (ctrlRecommendedConfig) { applyConfigToExpertForm(ctrlRecommendedConfig); schedulePreview(); }
+  });
+  document.getElementById("ctrl-load-cur-btn").addEventListener("click", function(){
+    if (ctrlActiveConfig) { applyConfigToExpertForm(ctrlActiveConfig); schedulePreview(); }
+  });
+  document.getElementById("ctrl-copy-cli-btn").addEventListener("click", function(){
+    const txt = document.getElementById("ctrl-cli-preview").textContent || "";
+    if (navigator.clipboard && txt) navigator.clipboard.writeText(txt);
+  });
+
+  document.getElementById("ctrl-launch-btn").addEventListener("click", async function(){
+    if (!ctrlSelectedModel) return;
+    const btn = document.getElementById("ctrl-launch-btn");
+    btn.disabled = true;
+    const payload = buildControlPayload();
+    setCtrlBanner("Relaunching WarpGrid with selected model and parameters…", "");
+    try {
+      const r = await fetch("/api/control/launch", {
+        method: "POST",
+        headers: localAuthHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(payload)
+      });
+      const j = await r.json();
+      if (!r.ok) {
+        setCtrlBanner((j.error && j.error.message) || j.error || ("Launch rejected HTTP " + r.status), "err");
+        btn.disabled = false;
+        return;
+      }
+      setCtrlBanner("Server accepted relaunch (" + j.mode + "). Waiting for model reload on /health…", "");
+      // Poll /health until new server is ready (up to 180s)
+      const deadline = Date.now() + 180000;
+      await new Promise(res => setTimeout(res, 1500));
+      while (Date.now() < deadline) {
+        try {
+          const hr = await fetch("/health", { cache: "no-store" });
+          if (hr.ok) {
+            ctrlLoadedOnce = false;
+            await loadControlPlane();
+            setCtrlBanner("WarpGrid relaunched successfully with the new configuration!", "ok");
+            btn.disabled = false;
+            return;
+          }
+        } catch(_){}
+        await new Promise(res => setTimeout(res, 1000));
+      }
+      setCtrlBanner("Timed out waiting for server /health after relaunch. Check server logs.", "err");
+    } catch (e) {
+      setCtrlBanner("Launch error: " + e.message, "err");
+    }
+    btn.disabled = false;
+  });
+
+  // --- Built-in Expert Benchmark & A/B Test Lab ---
+  document.getElementById("lab-workload").addEventListener("change", function(ev){
+    document.getElementById("lab-custom-wrap").style.display = ev.target.value === "custom" ? "" : "none";
+  });
+
+  function buildLabMessages(kind){
+    if (kind === "code") {
+      return [{ role: "user", content: "Write a clean, lock-free C++20 SPSC ring buffer with power-of-two capacity and brief complexity notes." }];
+    }
+    if (kind === "reasoning") {
+      return [{ role: "user", content: "A GPU has 6 GiB VRAM and 64 GiB DDR5 RAM. A 35B MoE model uses 16 GiB weights (3B active) and 131K FP8 KV cache uses 1.8 GiB. Explain step-by-step how to partition VRAM, DDR5, and NVMe for maximum decode tok/s and minimum TTFT." }];
+    }
+    if (kind === "longprefill") {
+      const block = "WarpGrid distributed inference telemetry specification: KV block size 16 tokens, FP8 E4M3 per-head dynamic scales, DeltaNet recurrent boundary snapshots, async pinned DMA ring.\n";
+      return [
+        { role: "system", content: block.repeat(95) },
+        { role: "user", content: "Summarize the 4 architectural components listed in the specification in 4 crisp bullet points." }
+      ];
+    }
+    const custom = (document.getElementById("lab-custom-prompt").value || "").trim();
+    return [{ role: "user", content: custom || "Explain Mixture-of-Experts (MoE) inference bottlenecks in 3 concise sentences." }];
+  }
+
+  function currentConfigSignature(){
+    const snap = lastSnapshots["local"] || {};
+    const mName = snap.model || (ctrlSelectedModel ? ctrlSelectedModel.split(/[\\/]/).pop() : "active");
+    const c = ctrlActiveConfig || {};
+    const parts = [mName];
+    if (c.max_seq_len) parts.push(Math.round(c.max_seq_len / 1024) + "K");
+    if (c.kv_dtype) parts.push(c.kv_dtype);
+    if (c.prefill_mode && c.prefill_mode !== "exact") parts.push("pf=" + c.prefill_mode);
+    if (c.head_screen && c.head_screen !== "off") parts.push("scr=" + c.head_screen);
+    if (c.hybrid_cpu_miss) parts.push("cpu-miss");
+    if (c.spec_ngram) parts.push("ngram");
+    if (c.hicache_ram_gb === 0) parts.push("hicache=off");
+    return parts.join(" · ");
+  }
+
+  async function runSingleStreamProbe(messages, maxTokens, temp, signal, outEl){
+    const t0 = performance.now();
+    let ttftMs = 0;
+    let text = "";
+    let usage = null;
+    let chunks = 0;
+    const r = await fetch("/v1/chat/completions", {
+      method: "POST",
+      signal,
+      headers: localAuthHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        model: (lastSnapshots["local"] && lastSnapshots["local"].model) || "default",
+        messages,
+        max_tokens: maxTokens,
+        temperature: temp,
+        stream: true,
+        stream_options: { include_usage: true }
+      })
+    });
+    if (!r.ok) throw new Error("HTTP " + r.status + ": " + (await r.text()).slice(0, 200));
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (payload === "[DONE]") continue;
+        try {
+          const obj = JSON.parse(payload);
+          if (obj.usage) usage = obj.usage;
+          const delta = obj.choices && obj.choices[0] && obj.choices[0].delta;
+          if (delta) {
+            const piece = (delta.content || "") + (delta.reasoning_content || "");
+            if (piece) {
+              if (!ttftMs) ttftMs = performance.now() - t0;
+              chunks++;
+              text += piece;
+              if (outEl) outEl.textContent = text;
+            }
+          }
+        } catch(_){}
+      }
+    }
+    const wallMs = performance.now() - t0;
+    const promptTok = (usage && usage.prompt_tokens) || 0;
+    const cachedTok = (usage && usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens) || 0;
+    const genTok = (usage && usage.completion_tokens) || chunks;
+    const decMs = Math.max(1, wallMs - (ttftMs || wallMs));
+    const tps = genTok > 1 ? ((genTok - 1) / (decMs / 1000)) : (genTok / (wallMs / 1000));
+    return { ttftMs: ttftMs || wallMs, wallMs, promptTok, cachedTok, genTok, tps, text };
+  }
+
+  function renderLabHistory(){
+    const tb = document.getElementById("lab-history-tbody");
+    if (!labRuns.length) {
+      tb.innerHTML = '<tr><td colspan="8" style="color:var(--muted)">No benchmark runs yet. Run a test, tweak Expert parameters, relaunch, and compare deltas here.</td></tr>';
+      return;
+    }
+    const base = labRuns.find(r => r.id === labBaseId) || labRuns[0];
+    const fmtDelta = (val, ref, lowerIsBetter) => {
+      if (!ref || !val || val === ref) return "";
+      const pct = ((val - ref) / ref) * 100;
+      const good = lowerIsBetter ? (pct < 0) : (pct > 0);
+      const sign = pct > 0 ? "+" : "";
+      return ' <span class="' + (good ? 'delta-good' : 'delta-bad') + '">(' + sign + pct.toFixed(1) + '%)</span>';
+    };
+    tb.innerHTML = labRuns.map(r => {
+      const isBase = base && r.id === base.id;
+      const ttftDelta = (!isBase && base) ? fmtDelta(r.ttftMs, base.ttftMs, true) : "";
+      const tpsDelta = (!isBase && base) ? fmtDelta(r.tps, base.tps, false) : "";
+      return '<tr>' +
+        '<td class="mono">' + esc(fmtTime(r.ts)) + '</td>' +
+        '<td class="mono">' + esc(r.sig) + '</td>' +
+        '<td>' + esc(r.workload) + '</td>' +
+        '<td class="mono">' + esc(fmtDurationMs(r.ttftMs)) + ttftDelta + '</td>' +
+        '<td class="mono">' + esc(fmtNum(r.tps, 2)) + ' tok/s' + tpsDelta + '</td>' +
+        '<td class="mono">' + esc(r.cachedTok + ' / ' + r.promptTok) + '</td>' +
+        '<td class="mono">' + esc(fmtDurationMs(r.wallMs)) + '</td>' +
+        '<td>' + (isBase ? '<span class="tag acc">BASE</span>' : '<button type="button" class="qpill" data-pin-base="' + esc(r.id) + '">Set Base</button>') + '</td>' +
+      '</tr>';
+    }).join("");
+  }
+
+  document.getElementById("lab-history-tbody").addEventListener("click", function(ev){
+    const id = ev.target.getAttribute("data-pin-base");
+    if (id) { labBaseId = id; saveLabRuns(); renderLabHistory(); }
+  });
+  document.getElementById("lab-clear-btn").addEventListener("click", function(){
+    labRuns = []; labBaseId = null; saveLabRuns(); renderLabHistory();
+  });
+  document.getElementById("lab-export-btn").addEventListener("click", function(){
+    const blob = new Blob([JSON.stringify({ exported_at: new Date().toISOString(), baseline_id: labBaseId, runs: labRuns }, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "warpgrid-expert-ab-results.json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+
+  document.getElementById("lab-stop-btn").addEventListener("click", function(){
+    if (labAbort) labAbort.abort();
+  });
+
+  document.getElementById("lab-run-btn").addEventListener("click", async function(){
+    const runBtn = document.getElementById("lab-run-btn");
+    const stopBtn = document.getElementById("lab-stop-btn");
+    const outEl = document.getElementById("lab-output");
+    const workload = document.getElementById("lab-workload").value;
+    const maxTok = Math.max(16, Math.min(1024, parseInt(document.getElementById("lab-max-tokens").value, 10) || 128));
+    const temp = Math.max(0, Math.min(2, Number(document.getElementById("lab-temp").value) || 0));
+    labAbort = new AbortController();
+    runBtn.disabled = true;
+    stopBtn.style.display = "";
+    outEl.textContent = "Running benchmark…";
+    try {
+      const sig = currentConfigSignature();
+      if (workload === "hicache") {
+        const prefix = "WarpGrid SPEC-23 3-Tier HiCache benchmark context block with unique token diversity #" + (Date.now() % 10000) + ". " +
+          "Tier-1 VRAM serves active slots; Tier-2 pinned host DDR5 stores FP8 KV blocks and DeltaNet boundary snapshots; Tier-3 NVMe persists across restarts.\n";
+        const sys = prefix.repeat(55);
+        outEl.textContent = "[Turn 1 — Cold Prefill] Running…";
+        const r1 = await runSingleStreamProbe([
+          { role: "system", content: sys },
+          { role: "user", content: "List the 3 tiers in one sentence." }
+        ], Math.min(maxTok, 64), temp, labAbort.signal, outEl);
+        labRuns.unshift({ id: "r-" + Date.now() + "-1", ts: Date.now(), sig, workload: "hicache (cold)", ...r1 });
+        outEl.textContent = "[Turn 2 — Warm HiCache Hit] Running…";
+        const r2 = await runSingleStreamProbe([
+          { role: "system", content: sys },
+          { role: "user", content: "Which tier survives restarts?" }
+        ], Math.min(maxTok, 64), temp, labAbort.signal, outEl);
+        labRuns.unshift({ id: "r-" + Date.now() + "-2", ts: Date.now(), sig, workload: "hicache (warm)", ...r2 });
+        if (!labBaseId) labBaseId = labRuns[1].id;
+        document.getElementById("lab-kpi-ttft").textContent = fmtDurationMs(r1.ttftMs) + " → " + fmtDurationMs(r2.ttftMs);
+        document.getElementById("lab-kpi-tps").textContent = fmtNum(r2.tps, 2) + " tok/s";
+        document.getElementById("lab-kpi-cache").textContent = r2.cachedTok + " / " + r2.promptTok;
+        document.getElementById("lab-kpi-wall").textContent = fmtDurationMs(r2.wallMs) + " (" + r2.genTok + " tok)";
+      } else {
+        const res = await runSingleStreamProbe(buildLabMessages(workload), maxTok, temp, labAbort.signal, outEl);
+        const rec = { id: "r-" + Date.now(), ts: Date.now(), sig, workload, ...res };
+        labRuns.unshift(rec);
+        if (!labBaseId) labBaseId = rec.id;
+        document.getElementById("lab-kpi-ttft").textContent = fmtDurationMs(res.ttftMs);
+        document.getElementById("lab-kpi-tps").textContent = fmtNum(res.tps, 2) + " tok/s";
+        document.getElementById("lab-kpi-cache").textContent = res.cachedTok + " / " + res.promptTok;
+        document.getElementById("lab-kpi-wall").textContent = fmtDurationMs(res.wallMs) + " (" + res.genTok + " tok)";
+      }
+      saveLabRuns();
+      renderLabHistory();
+    } catch (e) {
+      outEl.textContent = (e.name === "AbortError") ? "Benchmark cancelled." : ("Benchmark error: " + e.message);
+    }
+    labAbort = null;
+    runBtn.disabled = false;
+    stopBtn.style.display = "none";
   });
 
   document.getElementById("node-select").addEventListener("change", function(ev){
