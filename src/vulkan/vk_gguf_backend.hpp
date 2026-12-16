@@ -265,7 +265,8 @@ public:
         host_map_end_ = 0;
         mats_.clear();
         imported_slices_.clear();
-        if (di.type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || di.unified_memory) {
+        if ((di.type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || di.unified_memory) &&
+            di.vendor != wv::Vendor::Imagination) {
             prefill_min_t_ = 64;
         } else {
             prefill_min_t_ = 16;

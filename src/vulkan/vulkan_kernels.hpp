@@ -425,10 +425,12 @@ public:
         }
         if (ctx.info().max_wg_invocations < spirv::kLocalSize || ctx.info().max_wg_size[0] < spirv::kLocalSize)
             throw std::runtime_error("device cannot run workgroups of " + std::to_string(spirv::kLocalSize));
+        const bool pin_all_kernels = (di.vendor == Vendor::Imagination && pol.pinned_subgroup_size > 0);
         for (uint32_t i = 0; i < static_cast<uint32_t>(Kernel::count); ++i) {
             const auto& s = shaders[i];
             if (s.num_bindings > ctx.info().max_per_stage_storage_buffers) continue;
-            const uint32_t k_sg = forced_sg ? forced_sg : (prefers_wide_subgroup(static_cast<Kernel>(i)) ? auto_wide_sg : 0u);
+            const uint32_t k_sg = forced_sg ? forced_sg
+                                : ((pin_all_kernels || prefers_wide_subgroup(static_cast<Kernel>(i))) ? auto_wide_sg : 0u);
             pipes_[i] = std::make_unique<VkComputePipeline>(ctx, s.name, s.code.data(), s.code.size(), s.num_bindings,
                                                             s.push_constant_bytes, k_sg);
         }
@@ -471,7 +473,8 @@ public:
     // T >= prefill_min_t() with K % 16 == 0 dispatches the 2D 64x64x16 shared-memory tiled prefill GEMM).
     uint32_t effective_prefill_min_t() const {
         if (prefill_min_t > 0) return prefill_min_t;
-        if (ctx_ && (ctx_->info().type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || ctx_->info().unified_memory))
+        if (ctx_ && (ctx_->info().type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || ctx_->info().unified_memory) &&
+            ctx_->info().vendor != Vendor::Imagination)
             return 64u;
         return 16u;
     }
@@ -537,7 +540,10 @@ public:
             return;
         }
         PcGemv pc{M, K, accumulate ? 1u : 0u};
-        const uint32_t R = (fmt == GgufFmt::F16) ? 1u : spirv::kQ4_0RowsPerGroup;
+        const uint32_t R = (fmt == GgufFmt::F16) ? 1u
+                         : (fmt == GgufFmt::Q4_K) ? spirv::kQ4KRowsPerGroup
+                         : (fmt == GgufFmt::Q6_K) ? spirv::kQ6KRowsPerGroup
+                         : spirv::kQ4_0RowsPerGroup;
         auto g = grid_2d((uint64_t(M) + R - 1) / R, ctx_->info().max_wg_count[0]);
         b.dispatch(pipeline(kernel_of(fmt)), {W, x, y}, &pc, g.first, g.second, T);
     }
