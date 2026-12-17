@@ -514,6 +514,7 @@ struct HiCacheBudgetRequest {
     int max_seq_len = 32768;
     size_t bytes_per_block = 0;
     size_t bytes_per_snapshot = 0;
+    int max_host_snapshots = 16;
     int prefix_cache_env = -1;
     bool prefix_gb_env_set = false;
     double prefix_gb_env = 0.0;
@@ -648,8 +649,9 @@ inline HiCachePlan compute_hicache_plan(const HiCacheBudgetRequest& req) {
         ? budget_bytes
         : std::min(max_snap_bytes_by_floor,
                    std::max<uint64_t>(min_snaps_bytes, static_cast<uint64_t>(budget_bytes_d * 0.35)));
+    const uint64_t max_snaps_cap = static_cast<uint64_t>(std::max(2, req.max_host_snapshots));
     const uint64_t n_snaps_u64 = std::clamp<uint64_t>(
-        target_snap_bytes / static_cast<uint64_t>(req.bytes_per_snapshot), 2u, 16u);
+        target_snap_bytes / static_cast<uint64_t>(req.bytes_per_snapshot), 2u, max_snaps_cap);
     const int n_snaps = static_cast<int>(n_snaps_u64);
 
     uint64_t actual_snap_bytes = 0;

@@ -6,6 +6,8 @@ namespace ink {
 
 struct Qwen4CudaSsdLayout {
     bool fp8_kv = false;
+    bool q4_kv = false;   // SPEC-24B Q4_1_G32 (takes precedence over fp8_kv)
+    bool ssm_fp16 = false;
     int n_full = 0;
     int n_lin = 0;
     int kv_heads_loc = 0;
@@ -26,11 +28,16 @@ struct Qwen4CudaSsdLayout {
     size_t ple_conv_bytes = 0;
 
     uint32_t expected_flags() const noexcept {
-        return fp8_kv ? kSsdKvFlagQwen4CudaFp8 : kSsdKvFlagQwen4CudaBf16;
+        uint32_t f = q4_kv ? kSsdKvFlagQwen4CudaQ4
+                   : (fp8_kv ? kSsdKvFlagQwen4CudaFp8 : kSsdKvFlagQwen4CudaBf16);
+        if (ssm_fp16) f |= kSsdKvFlagSsmFp16;
+        return f;
     }
 
+    bool has_kv_scales() const noexcept { return fp8_kv || q4_kv; }
+
     size_t per_layer_block_bytes() const noexcept {
-        return fp8_kv
+        return has_kv_scales()
             ? (2u * blk_kv_bytes + 2u * blk_sc_bytes + blk_idx_bytes)
             : (2u * blk_kv_bytes + blk_idx_bytes);
     }
@@ -85,7 +92,8 @@ inline bool qwen4_cuda_build_planes_and_slices(
         !view.snap_ple_tok_hist || !view.snap_ple_conv) {
         return false;
     }
-    if (lay.fp8_kv &&
+    const bool has_scales = lay.fp8_kv || lay.q4_kv;
+    if (has_scales &&
         (static_cast<int>(view.kv_k_scale.size()) != lay.n_full ||
          static_cast<int>(view.kv_v_scale.size()) != lay.n_full)) {
         return false;
@@ -99,11 +107,11 @@ inline bool qwen4_cuda_build_planes_and_slices(
     };
 
     planes.clear();
-    planes.reserve(static_cast<size_t>(lay.n_full) * (lay.fp8_kv ? 5u : 3u));
+    planes.reserve(static_cast<size_t>(lay.n_full) * (has_scales ? 5u : 3u));
     for (int fi = 0; fi < lay.n_full; ++fi) {
         planes.push_back(mk_plane(view.kv_k[fi], lay.blk_kv_bytes));
         planes.push_back(mk_plane(view.kv_v[fi], lay.blk_kv_bytes));
-        if (lay.fp8_kv) {
+        if (has_scales) {
             planes.push_back(mk_plane(view.kv_k_scale[fi], lay.blk_sc_bytes));
             planes.push_back(mk_plane(view.kv_v_scale[fi], lay.blk_sc_bytes));
         }
