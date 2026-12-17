@@ -1294,6 +1294,36 @@ static int test_spec20c_certified_sampled_distribution_exact() {
     return 0;
 }
 
+static int test_repetition_loop_detector_reset() {
+    ink::RepetitionLoopDetector det;
+    // Period 12 triggers at 10 repeats: push 9 repeats (1 shy of trigger), then reset() (Thinking -> Content).
+    for (int rep = 0; rep < 9; ++rep) {
+        for (int i = 0; i < 12; ++i) {
+            auto r = det.push(1000 + i);
+            CHECK(!r.triggered);
+        }
+    }
+    det.reset();
+    // Repeating the same 12-token block twice after reset must NOT falsely trigger from pre-reset history.
+    for (int rep = 0; rep < 2; ++rep) {
+        for (int i = 0; i < 12; ++i) {
+            auto r = det.push(1000 + i);
+            CHECK(!r.triggered);
+        }
+    }
+    // Genuine sustained repetition (10 total repeats after reset) MUST still trigger detection.
+    bool triggered = false;
+    for (int rep = 0; rep < 10 && !triggered; ++rep) {
+        for (int i = 0; i < 12 && !triggered; ++i) {
+            if (det.push(1000 + i).triggered) triggered = true;
+        }
+    }
+    CHECK(triggered);
+    ++g_pass;
+    std::printf("[PASS] test_repetition_loop_detector_reset\n");
+    return 0;
+}
+
 int main() {
     if (test_spec16a_certified_screen_exact_and_adversarial() != 0) return 1;
     if (test_spec20a_q6_g64_certified_screen_exact_and_adversarial() != 0) return 1;
@@ -1302,6 +1332,7 @@ int main() {
     if (test_spec16b_piece_coordinator_and_belady_demote() != 0) return 1;
     if (test_spec16b_m1_m2_async_error_drain_and_fallback_fd() != 0) return 1;
     if (test_spec16b_m3_m4_tail_clamping_and_speculative_isolation() != 0) return 1;
+    if (test_repetition_loop_detector_reset() != 0) return 1;
     std::printf("SPEC-16 host tests: %d passed, 0 failed\n", g_pass);
     return 0;
 }

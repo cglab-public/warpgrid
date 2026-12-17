@@ -27,6 +27,7 @@
 #include <immintrin.h>
 #endif
 
+#include "hw_affinity.hpp"
 #include "models/qwen4/cuda/kernels.cuh"
 
 namespace ink {
@@ -315,9 +316,18 @@ public:
     explicit Qwen4CpuMissExecutor(int num_threads = 0) {
         int hw = static_cast<int>(std::thread::hardware_concurrency());
         if (hw <= 0) hw = 4;
+        const auto& topo = ink::hw::host_cpu_topology();
+        pin_cpus_ = topo.compute_cpus;
+        if (const char* np = std::getenv("WARPGRID_Q4_NO_CPU_PIN"); np && np[0] == '1') {
+            pin_enabled_ = false;
+        }
         if (num_threads <= 0) {
-            // Default: up to 8 threads (matches i5-13450HX P-cores + HT without oversubscribing)
-            num_threads = std::min(8, std::max(2, hw / 2));
+            // Hybrid CPUs (e.g. i5-13450HX 6P+4E): default to physical P-cores to avoid E-core barrier jitter.
+            if (topo.is_hybrid && topo.p_primary_cpus.size() >= 2) {
+                num_threads = std::min<int>(8, static_cast<int>(topo.p_primary_cpus.size()));
+            } else {
+                num_threads = std::min(8, std::max(2, hw / 2));
+            }
         }
         num_threads_ = std::max(1, std::min(num_threads, 16));
         if (num_threads_ > 1) {
@@ -769,6 +779,9 @@ private:
     }
 
     void worker_loop(int tid) noexcept {
+        if (pin_enabled_ && tid > 0 && static_cast<size_t>(tid) < pin_cpus_.size()) {
+            ink::hw::pin_current_thread(pin_cpus_[static_cast<size_t>(tid)]);
+        }
         uint64_t my_gen = 0;
         for (;;) {
             // Brief spin (~15 us) for back-to-back MoE layers before sleeping on condvar
@@ -797,6 +810,8 @@ private:
     }
 
     int num_threads_ = 1;
+    bool pin_enabled_ = true;
+    std::vector<int> pin_cpus_;
     std::vector<std::thread> workers_;
     std::mutex mu_;
     std::condition_variable cv_;

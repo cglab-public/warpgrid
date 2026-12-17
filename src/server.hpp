@@ -1842,6 +1842,7 @@ class OpenAIServer : public HttpServerBase {
                 } else if (tid == tok_.thinking_end_id && tok_.thinking_end_id >= 0) {
                     client_ok = flush_pending_utf8();
                     set_mode(ParseMode::Content);
+                    loop_detector.reset();
                     continue;
                 } else if (mode != ParseMode::Thinking && tid == tok_.invoke_tool_id && tok_.invoke_tool_id >= 0) {
                     client_ok = flush_pending_utf8();
@@ -1866,6 +1867,7 @@ class OpenAIServer : public HttpServerBase {
                 set_mode(ParseMode::Thinking);
             } else if (tok_.content_text_id >= 0 && tid == tok_.content_text_id) {
                 client_ok = flush_pending_utf8();
+                if (mode == ParseMode::Thinking) loop_detector.reset();
                 set_mode(ParseMode::Content);
             } else if (tok_.invoke_tool_id >= 0 && tid == tok_.invoke_tool_id) {
                 client_ok = flush_pending_utf8();
