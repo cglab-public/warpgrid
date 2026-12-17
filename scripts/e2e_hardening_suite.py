@@ -61,6 +61,32 @@ def png_url(w, h, r, g, b):
     return "data:image/png;base64," + base64.b64encode(make_png(w, h, r, g, b)).decode()
 
 
+def png_shape_url(w, h, pixel_fn):
+    """Return a base64 PNG data URL synthesized by pixel_fn(x, y) -> (r, g, b)."""
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        for x in range(w):
+            raw.extend(pixel_fn(x, y))
+
+    def chunk(tag, data):
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw)))
+        + chunk(b"IEND", b"")
+    )
+    return "data:image/png;base64," + base64.b64encode(png).decode()
+
+
 def percentile(sorted_vals, pct):
     """Compute nearest-rank percentile from a non-empty sorted sequence."""
     if not sorted_vals:
@@ -495,18 +521,24 @@ class HardeningRunner:
             c = out["choices"][0]["message"].get("content", "") if st == 200 else str(out)
             self.record(suite, cname, st == 200 and expect in c.lower(), f"st={st} content={c!r}", ms)
 
-        for mname, c1, e1, c2, e2 in [
-            ("multi_img_blue_yellow", (0, 0, 255), "blue", (255, 255, 0), "yellow"),
-            ("multi_img_red_green", (255, 0, 0), "red", (0, 255, 0), "green"),
+        red_circle = png_shape_url(
+            96, 96, lambda x, y: (255, 0, 0) if (x - 48) ** 2 + (y - 48) ** 2 < 30 ** 2 else (255, 255, 255)
+        )
+        green_square = png_shape_url(
+            96, 96, lambda x, y: (0, 200, 0) if 20 <= x <= 76 and 20 <= y <= 76 else (0, 0, 0)
+        )
+        for mname, img1, e1, img2, e2 in [
+            ("multi_img_blue_yellow", png_url(128, 128, 0, 0, 255), "blue", png_url(128, 128, 255, 255, 0), "yellow"),
+            ("multi_img_red_circle_green_square", red_circle, "red", green_square, "green"),
         ]:
             st, out, ms = self.call({
                 "temperature": 0.0, "max_tokens": 384, "reasoning_effort": "low",
                 "messages": [{"role": "user", "content": [
                     {"type": "text", "text": "Image A:"},
-                    {"type": "image_url", "image_url": {"url": png_url(128, 128, *c1)}},
+                    {"type": "image_url", "image_url": {"url": img1}},
                     {"type": "text", "text": "Image B:"},
-                    {"type": "image_url", "image_url": {"url": png_url(128, 128, *c2)}},
-                    {"type": "text", "text": "State the color of Image A and the color of Image B concisely."},
+                    {"type": "image_url", "image_url": {"url": img2}},
+                    {"type": "text", "text": "Describe the color and shape of Image A and Image B concisely."},
                 ]}],
             })
             c = out["choices"][0]["message"].get("content", "") if st == 200 else str(out)
@@ -669,7 +701,12 @@ class HardeningRunner:
 
         def drop_one(_):
             raw_sock = socket.create_connection((host, port), timeout=15)
-            s = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=host) if use_tls else raw_sock
+            if use_tls:
+                tls_ctx = ssl.create_default_context()
+                tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                s = tls_ctx.wrap_socket(raw_sock, server_hostname=host)
+            else:
+                s = raw_sock
             try:
                 body = json.dumps({
                     "model": self.model, "stream": True, "max_tokens": 512,
