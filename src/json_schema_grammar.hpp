@@ -1870,6 +1870,94 @@ public:
         }
     }
 
+    // Jump-Forward Decoding: extract the maximal deterministic ASCII byte continuation
+    // where the grammar permits exactly one next byte at every step (e.g. remaining JSON
+    // object keys, const/single-enum literals, true/false/null suffixes).
+    // Returns empty immediately inside unbounded free-form strings (O(1) fast-exit).
+    std::string extract_forced_bytes(size_t max_bytes = 64) const {
+        if (!is_constraining() || branch_ != BranchState::JsonLocked || !schema_ ||
+            is_accepting() || is_complete() ||
+            detail::is_pure_unbounded_string_state(*schema_, state_)) {
+            return {};
+        }
+        detail::PdaState cur = state_;
+        std::string out;
+        out.reserve(max_bytes);
+        for (size_t step = 0; step < max_bytes; ++step) {
+            if (cur.threads.empty() || cur.threads.size() > 8) break;
+            bool accepting = false;
+            for (const auto& t : cur.threads) {
+                if (t.stack.empty()) { accepting = true; break; }
+            }
+            if (accepting) break;
+            int found = 0;
+            uint8_t only_b = 0;
+            detail::PdaState only_next;
+            auto try_byte = [&](uint8_t b) {
+                auto nxt = detail::step_state_byte(*schema_, cur, b);
+                if (!nxt.threads.empty()) {
+                    ++found;
+                    if (found == 1) {
+                        only_b = b;
+                        only_next = std::move(nxt);
+                    }
+                }
+            };
+            try_byte('\t'); if (found > 1) break;
+            try_byte('\n'); if (found > 1) break;
+            try_byte('\r'); if (found > 1) break;
+            for (int b = 0x20; b <= 0x7F && found <= 1; ++b) {
+                try_byte(static_cast<uint8_t>(b));
+            }
+            if (found != 1) break;
+            // Ensure no non-ASCII UTF-8 byte (continuation or lead byte 0x80..0xF4) is also valid
+            // (e.g. {"enum": ["cafe", "café"]} or {"enum": ["ok", "日本語"]}).
+            bool has_non_ascii = false;
+            for (int b = 0x80; b <= 0xF4; ++b) {
+                if (!detail::step_state_byte(*schema_, cur, static_cast<uint8_t>(b)).threads.empty()) {
+                    has_non_ascii = true;
+                    break;
+                }
+            }
+            if (has_non_ascii) break;
+            out.push_back(static_cast<char>(only_b));
+            cur = std::move(only_next);
+        }
+        return out;
+    }
+
+    // Tokenize deterministic forced bytes (>= 2 bytes) into verified token IDs for
+    // single-pass Jump-Forward decoding. Strictly lossless: verifies exact byte round-trip
+    // and grammar validity on every emitted token.
+    bool extract_forced_tokens(const Tokenizer& tok, std::vector<int32_t>& out_tokens, int max_tokens = 16) const {
+        out_tokens.clear();
+        if (max_tokens <= 0 || !vocab_ || !vocab_->ready()) return false;
+        std::string forced = extract_forced_bytes(64);
+        // Do not consume a trailing closing quote `"` during Jump-Forward: LLMs typically
+        // emit merged BPE tokens like `": "` or `",\n` starting with the closing quote.
+        // Stopping just before `"` preserves natural BPE boundaries and avoids inflating
+        // token counts with split `"` + ` :` sequences.
+        if (!forced.empty() && forced.back() == '"') {
+            forced.pop_back();
+        }
+        if (forced.size() < 2) return false;
+        std::vector<int32_t> ids = tok.encode(forced, false);
+        if (ids.empty() || static_cast<int>(ids.size()) > max_tokens) return false;
+        std::string roundtrip;
+        roundtrip.reserve(forced.size());
+        for (int32_t id : ids) {
+            if (id < 0 || static_cast<size_t>(id) >= vocab_->vocab_size() || tok.is_stop_token(id)) {
+                return false;
+            }
+            const std::string& tb = vocab_->token_bytes(id);
+            if (tb.empty()) return false;
+            roundtrip.append(tb);
+        }
+        if (roundtrip != forced) return false;
+        out_tokens = std::move(ids);
+        return true;
+    }
+
     static std::shared_ptr<const CompiledJsonSchema> compile_json_object() {
         static const std::shared_ptr<const CompiledJsonSchema> kCached = []() {
             std::string err;

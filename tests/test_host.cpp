@@ -26031,6 +26031,64 @@ int main(int argc, char** argv) {
 
         fs::remove_all(base, ec);
     });
+    run_test("json_schema_jump_forward_forced_tokens", []() {
+        std::vector<std::string> vocab;
+        vocab.push_back("<|im_end|>");
+        for (int c = 0x20; c <= 0x7E; ++c) vocab.push_back(std::string(1, (char)c));
+        std::vector<int32_t> ttypes(vocab.size(), 1);
+        ttypes[0] = 3;
+        ink::Tokenizer tok;
+        tok.load_from_vectors(vocab, {}, ttypes, 0, 0, ink::ChatFormat::DeepSeek);
+        ink::JsonSchemaVocabIndex idx;
+        idx.build(tok);
+
+        std::string err;
+        auto schema = ink::JsonSchemaMatcher::compile_schema(json::parse(
+            R"({
+              "type": "object",
+              "properties": {
+                "schema_version": {"const": "warpgrid-v2"},
+                "status": {"type": "boolean"}
+              },
+              "required": ["schema_version", "status"],
+              "additionalProperties": false
+            })"), err);
+        EXPECT_TRUE(schema != nullptr);
+
+        ink::JsonSchemaMatcher m(schema, &idx);
+        // Opening `{"s` has two keys ("schema_version", "status") -> not forced yet.
+        EXPECT_TRUE(m.accept_bytes("{\"s"));
+        EXPECT_TRUE(m.extract_forced_bytes().empty());
+        // After `c`, only "schema_version" remains.
+        EXPECT_TRUE(m.accept_bytes("c"));
+        EXPECT_EQ(m.extract_forced_bytes(), std::string("hema_version\""));
+        // After full `"schema_version":"` -> const value `"warpgrid-v2"` is forced.
+        EXPECT_TRUE(m.accept_bytes("hema_version\":\""));
+        EXPECT_EQ(m.extract_forced_bytes(), std::string("warpgrid-v2\""));
+        std::vector<int32_t> forced_toks;
+        EXPECT_TRUE(m.extract_forced_tokens(tok, forced_toks, 16));
+        // Must stop before trailing `"` so BPE token `": "` / `",\n` is preserved.
+        EXPECT_EQ(tok.decode(forced_toks), std::string("warpgrid-v2"));
+        for (int32_t ft : forced_toks) m.on_token(ft);
+        EXPECT_TRUE(m.accept_bytes("\",\"status\":t"));
+        // Boolean suffix `rue` is forced.
+        EXPECT_EQ(m.extract_forced_bytes(), std::string("rue"));
+        EXPECT_TRUE(m.extract_forced_tokens(tok, forced_toks, 16));
+        EXPECT_EQ(tok.decode(forced_toks), std::string("rue"));
+        for (int32_t ft : forced_toks) m.on_token(ft);
+        EXPECT_TRUE(m.accept_bytes("}"));
+        EXPECT_TRUE(m.is_complete());
+        EXPECT_TRUE(m.extract_forced_bytes().empty());
+
+        // Non-ASCII UTF-8 alternative (e.g. {"enum": ["cafe", "café"]} or {"enum": ["ok", "日本語"]}):
+        // must NOT falsely force the ASCII branch.
+        auto utf8_schema = ink::JsonSchemaMatcher::compile_schema(json::parse(
+            "{\"enum\":[\"cafe\",\"caf\xC3\xA9\"]}"), err);
+        EXPECT_TRUE(utf8_schema != nullptr);
+        ink::JsonSchemaMatcher mu(utf8_schema, &idx);
+        EXPECT_TRUE(mu.accept_bytes("\"caf"));
+        EXPECT_TRUE(mu.extract_forced_bytes().empty());
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
