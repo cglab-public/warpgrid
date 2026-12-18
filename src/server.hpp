@@ -1386,7 +1386,11 @@ class OpenAIServer : public HttpServerBase {
                     int batch_rem = std::max(0, model_.max_batch_tokens - 1);
                     int max_jump = std::min(16, std::min(batch_rem, std::min(std::max(0, rem - 1), ctx_rem)));
                     std::vector<int32_t> forced_toks;
-                    if (max_jump >= 1 && r->grammar->extract_forced_tokens(tok_, forced_toks, max_jump)) {
+                    // Only fire Jump-Forward when at least 2 forced tokens can be batched
+                    // (emitting >= 3 tokens in one forward_logits pass); 1-token jumps pay
+                    // T=2 prefill overhead and can split natural BPE boundaries.
+                    if (max_jump >= 2 && r->grammar->extract_forced_tokens(tok_, forced_toks, max_jump) &&
+                        forced_toks.size() >= 2) {
                         int K = (int)forced_toks.size();
                         if (ensure_blocks(r->slot_id, r->pos + K + 1)) {
                             r->dspark_ready = false;

@@ -1880,6 +1880,13 @@ public:
             detail::is_pure_unbounded_string_state(*schema_, state_)) {
             return {};
         }
+        // O(1) fast-exit inside numeric states (digits 0..9 are never uniquely forced).
+        if (state_.threads.size() == 1 && !state_.threads[0].stack.empty()) {
+            const auto k = state_.threads[0].stack.back().kind;
+            if (k == detail::PdaFrame::Kind::Integer || k == detail::PdaFrame::Kind::Number) {
+                return {};
+            }
+        }
         detail::PdaState cur = state_;
         std::string out;
         out.reserve(max_bytes);
