@@ -19,6 +19,7 @@
 
 #ifdef __linux__
 #include <fcntl.h>
+#include <sys/mman.h>
 #endif
 
 #include <cublas_v2.h>
@@ -131,7 +132,9 @@ class Qwen4PleOffload {
 
     std::vector<int> shard_fds_;
     std::vector<uint64_t> shard_base_offs_;
+    std::vector<uint64_t> shard_nbytes_;
     std::vector<int64_t> shard_rows_;
+    uint64_t prefill_fadvise_tokens_ = 0;
     ink::tier::DeterministicNgramPrefetcher::TableSpec table_spec_;
 
     ink::AsyncBlockReader reader_{64, true};
@@ -170,7 +173,9 @@ public:
           weight_scale_(o.weight_scale_),
           shard_fds_(std::move(o.shard_fds_)),
           shard_base_offs_(std::move(o.shard_base_offs_)),
+          shard_nbytes_(std::move(o.shard_nbytes_)),
           shard_rows_(std::move(o.shard_rows_)),
+          prefill_fadvise_tokens_(o.prefill_fadvise_tokens_),
           table_spec_(o.table_spec_),
           reader_(std::move(o.reader_)),
           next_buf_(o.next_buf_),
@@ -204,7 +209,9 @@ public:
             weight_scale_ = o.weight_scale_;
             shard_fds_ = std::move(o.shard_fds_);
             shard_base_offs_ = std::move(o.shard_base_offs_);
+            shard_nbytes_ = std::move(o.shard_nbytes_);
             shard_rows_ = std::move(o.shard_rows_);
+            prefill_fadvise_tokens_ = o.prefill_fadvise_tokens_;
             table_spec_ = o.table_spec_;
             reader_ = std::move(o.reader_);
             next_buf_ = o.next_buf_;
@@ -249,7 +256,9 @@ public:
         }
         shard_fds_.clear();
         shard_base_offs_.clear();
+        shard_nbytes_.clear();
         shard_rows_.clear();
+        prefill_fadvise_tokens_ = 0;
     }
 
     void init(const SafetensorsFile& st, const std::string& ep, int split_ngram_parts, int max_T, bool allow_io_uring = true) {
@@ -278,6 +287,7 @@ public:
 
         shard_fds_.resize(split_ngram_parts_);
         shard_base_offs_.resize(split_ngram_parts_);
+        shard_nbytes_.resize(split_ngram_parts_);
         shard_rows_.resize(split_ngram_parts_);
 
         for (int s = 0; s < split_ngram_parts_; ++s) {
@@ -302,8 +312,21 @@ public:
             }
             shard_fds_[s] = fd;
             shard_base_offs_[s] = file_off;
+            shard_nbytes_[s] = m.nbytes;
             shard_rows_[s] = s_rows;
         }
+#ifdef __linux__
+        {
+            // Disable aggressive kernel readahead (128 KiB per 128 B random PLE row) to prevent
+            // 19+ GiB PLE page-cache floods from evicting hot MoE experts in h_ram_pool_ to swap.
+            std::unordered_set<int> seen_fds;
+            for (int fd : shard_fds_) {
+                if (fd >= 0 && seen_fds.insert(fd).second) {
+                    (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+                }
+            }
+        }
+#endif
 
         table_spec_.num_shards = split_ngram_parts_;
         table_spec_.rows_per_shard = rows_per_shard_;
@@ -403,6 +426,25 @@ public:
         unique_rows_read += static_cast<uint64_t>(slices.size());
         ++batch_reads;
         physical_bytes += static_cast<uint64_t>(touched_pages.size()) * 4096ULL;
+
+#ifdef __linux__
+        // During long-context prefill (T >= 32), periodically drop ONLY the PLE shard byte ranges
+        // from Linux page cache so 19+ GiB of cold PLE reads never push hot MoE RAM pool to swap.
+        if (T >= 32) {
+            prefill_fadvise_tokens_ += static_cast<uint64_t>(T);
+            if (prefill_fadvise_tokens_ >= 512ULL) {
+                prefill_fadvise_tokens_ = 0;
+                for (int s = 0; s < split_ngram_parts_; ++s) {
+                    if (shard_fds_[s] >= 0 && shard_nbytes_[s] > 0) {
+                        (void)::posix_fadvise(shard_fds_[s],
+                                              static_cast<off_t>(shard_base_offs_[s]),
+                                              static_cast<off_t>(shard_nbytes_[s]),
+                                              POSIX_FADV_DONTNEED);
+                    }
+                }
+            }
+        }
+#endif
 
         int b = next_buf_;
         next_buf_ ^= 1;
@@ -552,6 +594,9 @@ private:
 
     // Tier-2 Host RAM Pool
     uint8_t* h_ram_pool_ = nullptr;
+    size_t ram_pool_bytes_ = 0;
+    bool ram_pool_mlocked_ = false;
+    int cpu_threads_ = 0;
     std::vector<RamSlotMeta> ram_slots_;
 
     // Pinned H2D staging ring (kPinRing = 128 = 2x wave_cap to eliminate mid-wave host stalls)
@@ -591,6 +636,8 @@ private:
     // SPEC-14C: Regime-aware cache policy (dynamic prefill soft-pin <=6 layers -> flush-free TinyLFU/LFU + bypass ring)
     int max_soft_pin_layers_ = 0;
     bool has_active_soft_pins_ = false;
+    bool prefill_zipf_hot_pool_ = false;
+    int prefill_stream_cursor_ = 0;
     int decode_bypass_count_ = 0;
     int decode_bypass_cursor_ = 0;
     uint64_t decode_decay_counter_ = 0;
@@ -614,7 +661,11 @@ private:
     static constexpr int kMaxVerifyCpuCap = 64;
     static constexpr int kDefaultT1CpuMissMax = 4;
     bool hybrid_cpu_miss_ = false;
+    bool draft_vram_only_ = false;
     bool pending_promo_h2d_ = false;
+    float* d_draft_renorm_w_ = nullptr;
+    ink::AlignedPinnedBuffer h_draft_renorm_w_[2];
+    int next_draft_w_buf_ = 0;
     int verify_cpu_miss_cap_ = kDefaultVerifyCpuCap;
     int t1_cpu_miss_max_ = kDefaultT1CpuMissMax;
     std::unique_ptr<Qwen4CpuMissExecutor> cpu_miss_exec_;
@@ -991,6 +1042,12 @@ public:
         if (d_gpu_out_f32_) { cudaFree(d_gpu_out_f32_); d_gpu_out_f32_ = nullptr; }
         if (d_cpu_verify_down_f32_) { cudaFree(d_cpu_verify_down_f32_); d_cpu_verify_down_f32_ = nullptr; }
         if (d_cpu_verify_tk_) { cudaFree(d_cpu_verify_tk_); d_cpu_verify_tk_ = nullptr; }
+        if (d_draft_renorm_w_) { cudaFree(d_draft_renorm_w_); d_draft_renorm_w_ = nullptr; }
+        for (int b = 0; b < 2; ++b) {
+            h_draft_renorm_w_[b].release();
+        }
+        next_draft_w_buf_ = 0;
+        draft_vram_only_ = false;
         for (int b = 0; b < 2; ++b) {
             if (cpu_out_h2d_in_flight_[b] && cpu_out_h2d_done_[b]) {
                 cudaEventSynchronize(cpu_out_h2d_done_[b]);
@@ -1024,9 +1081,17 @@ public:
         if (topk_ready_ev_) { cudaEventDestroy(topk_ready_ev_); topk_ready_ev_ = nullptr; }
 
         if (h_ram_pool_) {
+#ifdef __linux__
+            if (ram_pool_mlocked_ && ram_pool_bytes_ > 0) {
+                (void)::munlock(h_ram_pool_, ram_pool_bytes_);
+                ram_pool_mlocked_ = false;
+            }
+#endif
             std::free(h_ram_pool_);
             h_ram_pool_ = nullptr;
+            ram_pool_bytes_ = 0;
         }
+        cpu_threads_ = 0;
         ram_slots_.clear();
 
         h_topk_ids_pin_.release();
@@ -1036,6 +1101,8 @@ public:
         expert_freq_.clear();
         max_soft_pin_layers_ = 0;
         has_active_soft_pins_ = false;
+        prefill_zipf_hot_pool_ = false;
+        prefill_stream_cursor_ = 0;
         decode_bypass_count_ = 0;
         decode_bypass_cursor_ = 0;
         decode_decay_counter_ = 0;
@@ -1226,15 +1293,56 @@ public:
             vram_slots_[s].event_recorded = false;
         }
 
-        // Allocate Tier-2 Host RAM pool (aligned posix_memalign, no global cudaHostRegister)
+        // Allocate Tier-2 Host RAM pool (2 MiB aligned for Linux Transparent Huge Pages + zero-swap protection)
         size_t total_ram_bytes = static_cast<size_t>(num_ram_slots_) * layout_.slot_stride;
         void* p_ram = nullptr;
+#ifdef __linux__
+        constexpr size_t kRamAlign = 2ULL * 1024ULL * 1024ULL;
+        int ret = ::posix_memalign(&p_ram, kRamAlign, total_ram_bytes);
+        if (ret != 0 || !p_ram) {
+            ret = ::posix_memalign(&p_ram, 4096, total_ram_bytes);
+        }
+#else
         int ret = ::posix_memalign(&p_ram, 4096, total_ram_bytes);
+#endif
         if (ret != 0 || !p_ram) {
             throw std::bad_alloc();
         }
         h_ram_pool_ = static_cast<uint8_t*>(p_ram);
+        ram_pool_bytes_ = total_ram_bytes;
+        ram_pool_mlocked_ = false;
+#ifdef __linux__
+        (void)::madvise(h_ram_pool_, total_ram_bytes, MADV_HUGEPAGE);
+#endif
         std::memset(h_ram_pool_, 0, total_ram_bytes);
+#ifdef __linux__
+        (void)::madvise(h_ram_pool_, total_ram_bytes, MADV_WILLNEED);
+        // Optional bounded mlock prevents the Linux kernel from swapping hot MoE experts to SSD under desktop/browser bursts.
+        bool want_mlock = true;
+        if (const char* ml = std::getenv("WARPGRID_Q4_RAM_MLOCK")) {
+            want_mlock = (std::atoi(ml) != 0);
+        }
+        if (want_mlock && total_ram_bytes > 0) {
+            size_t mem_avail_now = 0;
+            if (FILE* fp = std::fopen("/proc/meminfo", "r")) {
+                char line[256];
+                while (std::fgets(line, sizeof(line), fp)) {
+                    unsigned long val = 0;
+                    if (std::sscanf(line, "MemAvailable: %lu kB", &val) == 1) {
+                        mem_avail_now = static_cast<size_t>(val) * 1024ULL;
+                        break;
+                    }
+                }
+                std::fclose(fp);
+            }
+            constexpr size_t kMlockHeadroom = 6ULL * 1024ULL * 1024ULL * 1024ULL;
+            if (mem_avail_now >= kMlockHeadroom) {
+                if (::mlock(h_ram_pool_, total_ram_bytes) == 0) {
+                    ram_pool_mlocked_ = true;
+                }
+            }
+        }
+#endif
         ram_slots_.resize(num_ram_slots_);
 
         // Allocate Pinned H2D staging ring
@@ -1280,6 +1388,11 @@ public:
         Q4_TIER_CUDA_CHECK(cudaMalloc(&d_slot_for_k_, slot_for_k_bytes));
         Q4_TIER_CUDA_CHECK(cudaMalloc(&d_down_tk_f32_, d_down_bytes));
         Q4_TIER_CUDA_CHECK(cudaEventCreateWithFlags(&topk_ready_ev_, cudaEventDisableTiming));
+        Q4_TIER_CUDA_CHECK(cudaMalloc(&d_draft_renorm_w_, sizeof(float) * static_cast<size_t>(std::max(8, K_))));
+        for (int b = 0; b < 2; ++b) {
+            h_draft_renorm_w_[b].allocate(sizeof(float) * static_cast<size_t>(std::max(8, K_)), true);
+        }
+        next_draft_w_buf_ = 0;
 
         // SPEC-15A.2: Allocate L2-hot 4 MiB single-address TC scratch (8.25 MiB total) when MoE TC enabled
         if (moe_tc_dtype_ != MoeTcDtype::OFF) {
@@ -1317,6 +1430,7 @@ public:
             Q4_TIER_CUDA_CHECK(cudaMalloc(&d_cpu_verify_tk_, verify_cap_alloc * sizeof(int32_t)));
             pending_promo_h2d_ = false;
             cpu_miss_exec_ = std::make_unique<Qwen4CpuMissExecutor>(cpu_threads);
+            cpu_threads_ = (cpu_threads > 0) ? cpu_threads : 4;
         }
 
         // Allocate host transfer pinned buffers (double-buffered worklists)
@@ -1385,6 +1499,13 @@ public:
         int avail_for_pin = (num_vram_slots_ > working_reserve) ? (num_vram_slots_ - working_reserve) : 0;
         max_soft_pin_layers_ = std::min(6, ink::expert_slot_count(avail_for_pin, std::max(1, num_experts_), num_layers_));
         has_active_soft_pins_ = false;
+        {
+            const char* pz_env = std::getenv("WARPGRID_Q4_PREFILL_ZIPF");
+            const bool pz_enabled = !(pz_env && pz_env[0] == '0' && pz_env[1] == '\0');
+            prefill_zipf_hot_pool_ = pz_enabled && (num_layers_ >= 8) &&
+                                     (num_vram_slots_ >= 2 * init_wave_cap + num_layers_ * 8);
+            prefill_stream_cursor_ = 0;
+        }
 
         int desired_bypass = std::max(2 * K_, 32);
         decode_bypass_count_ = (num_vram_slots_ >= std::max(64, desired_bypass * 2)) ? desired_bypass : 0;
@@ -1474,6 +1595,7 @@ public:
 
         const size_t topk_count = static_cast<size_t>(T) * static_cast<size_t>(K_);
         const bool use_cpu_miss_t1 = (T == 1 && K_ == 8 && hybrid_cpu_miss_ && cpu_miss_exec_ != nullptr);
+        const bool need_topk_weights_t1 = use_cpu_miss_t1 || (T == 1 && K_ == 8 && draft_vram_only_);
         const bool use_cpu_miss_verify = (T >= 2 && T <= kMaxHybridVerifyT && K_ == 8 &&
                                           hybrid_cpu_miss_ && cpu_miss_exec_ != nullptr &&
                                           verify_cpu_miss_cap_ > 0);
@@ -1487,7 +1609,7 @@ public:
             if (!handoff_pre_exported) {
                 launch_qwen4_export_t1_handoff(
                     d_topk_ids,
-                    use_cpu_miss_t1 ? d_topk_weights : nullptr,
+                    need_topk_weights_t1 ? d_topk_weights : nullptr,
                     use_cpu_miss_t1 ? d_x : nullptr,
                     d_handoff_hdr_,
                     use_cpu_miss_t1 ? d_handoff_x_ : nullptr,
@@ -1529,7 +1651,7 @@ public:
             }
             ++telemetry_.zero_sync_handoffs;
             topk_ids = h_handoff_hdr_->topk_ids;
-            topk_w_t1 = h_handoff_hdr_->topk_weights;
+            topk_w_t1 = need_topk_weights_t1 ? h_handoff_hdr_->topk_weights : nullptr;
             h_x_u16_t1 = h_handoff_x_;
         } else {
             // Legacy pinned D2H memcpy + lightweight event sync (T > 1 or fallback when zero-sync disabled)
@@ -1541,6 +1663,9 @@ public:
                                                    static_cast<size_t>(D_) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
                 Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(h_topk_weights_pin_.data(), d_topk_weights,
                                                    static_cast<size_t>(K_) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            } else if (need_topk_weights_t1) {
+                Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(h_topk_weights_pin_.data(), d_topk_weights,
+                                                   static_cast<size_t>(K_) * sizeof(float), cudaMemcpyDeviceToHost, stream));
             } else if (use_cpu_miss_verify) {
                 // SPEC-19B: Piggyback [T, D] BF16 (<= 32 KiB) onto the exact same topk_ready_ev_ (zero extra sync)
                 Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(h_x_t1_pin_.data(), d_x,
@@ -1550,7 +1675,7 @@ public:
             Q4_TIER_CUDA_CHECK(cudaEventRecord(topk_ready_ev_, stream));
             Q4_TIER_CUDA_CHECK(cudaEventSynchronize(topk_ready_ev_));
             topk_ids = reinterpret_cast<const int32_t*>(h_topk_ids_pin_.data());
-            topk_w_t1 = reinterpret_cast<const float*>(h_topk_weights_pin_.data());
+            topk_w_t1 = need_topk_weights_t1 ? reinterpret_cast<const float*>(h_topk_weights_pin_.data()) : nullptr;
             h_x_u16_t1 = reinterpret_cast<const uint16_t*>(h_x_t1_pin_.data());
         }
 
@@ -1558,6 +1683,54 @@ public:
         // Fast path: Decode (T == 1)
         // -------------------------------------------------------------------
         if (T == 1) {
+            // SPEC-25: VRAM-Only Self-Speculative MoE Draft fast path (0 RAM reads, 0 CPU sync, 0 PCIe, 0 TinyLFU mutation).
+            // Runs ONLY experts already resident in Tier-1 VRAM with renormalized routing weights; exact verify follows!
+            if (draft_vram_only_ && K_ == 8) {
+                if (pending_promo_h2d_) {
+                    Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(stream, decode_h2d_done_, 0));
+                    pending_promo_h2d_ = false;
+                }
+                const float* topk_w = topk_w_t1;
+                Qwen4SlotIdsK8 slot_ids{};
+                float renorm_w[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                float hit_w_sum = 0.0f;
+                float tot_w_sum = 0.0f;
+                int n_hits = 0;
+                for (int k = 0; k < 8; ++k) {
+                    const int e = topk_ids[k];
+                    const float w = topk_w ? topk_w[k] : 0.125f;
+                    tot_w_sum += w;
+                    int vs = -1;
+                    if (e >= 0 && e < num_experts_) {
+                        vs = vram_map_[layer * num_experts_ + e];
+                    }
+                    slot_ids.s[k] = vs;
+                    if (vs >= 0) {
+                        renorm_w[k] = w;
+                        hit_w_sum += w;
+                        ++n_hits;
+                    }
+                }
+                if (n_hits > 0) {
+                    const float* d_w_ptr = d_topk_weights;
+                    if (n_hits < 8 && hit_w_sum > 1e-5f && tot_w_sum > 1e-5f && d_draft_renorm_w_) {
+                        const float scale = tot_w_sum / hit_w_sum;
+                        const int wb = next_draft_w_buf_;
+                        next_draft_w_buf_ ^= 1;
+                        float* hw = reinterpret_cast<float*>(h_draft_renorm_w_[wb].data());
+                        for (int k = 0; k < 8; ++k) hw[k] = renorm_w[k] * scale;
+                        Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_draft_renorm_w_, hw, sizeof(float) * 8,
+                                                           cudaMemcpyHostToDevice, stream));
+                        d_w_ptr = d_draft_renorm_w_;
+                    }
+                    launch_qwen4_moe_q3_gate_up_slot_t1_val(d_x, slot_ids, d_vram_slot_ptrs_, layout_, d_act_buf, D_, inter_, stream);
+                    launch_qwen4_moe_q3_down_slot_t1_val(d_act_buf, slot_ids, d_w_ptr, d_vram_slot_ptrs_, layout_,
+                                                         d_out, D_, inter_, stream, nullptr);
+                } else {
+                    Q4_TIER_CUDA_CHECK(cudaMemsetAsync(d_out, 0, sizeof(__nv_bfloat16) * static_cast<size_t>(D_), stream));
+                }
+                return;
+            }
             ++telemetry_.decode_steps;
 
             // SPEC-14C (Codex M2): Release all prefill soft-pin flags once on flush-free transition
@@ -2082,9 +2255,18 @@ public:
                 // Skip when T < 16 so speculative verify does not double-increment TinyLFU below.
                 if (T >= 16) {
                     int e_id = layer * num_experts_ + e;
-                    uint32_t add = std::min<uint32_t>(3u, static_cast<uint32_t>(expert_to_tk[e].size()));
-                    if (expert_freq_[e_id] < 6u) {
-                        expert_freq_[e_id] = std::min<uint32_t>(6u, expert_freq_[e_id] + add);
+                    if (prefill_zipf_hot_pool_) {
+                        // Track Zipf prefill routing intensity up to 64 so hot experts outrank cold tail experts,
+                        // while decode-warmed experts (>64) stay protected across subsequent multi-turn prefills.
+                        uint32_t add = std::min<uint32_t>(16u, static_cast<uint32_t>(expert_to_tk[e].size()));
+                        if (expert_freq_[e_id] < 64u) {
+                            expert_freq_[e_id] = std::min<uint32_t>(64u, expert_freq_[e_id] + add);
+                        }
+                    } else {
+                        uint32_t add = std::min<uint32_t>(3u, static_cast<uint32_t>(expert_to_tk[e].size()));
+                        if (expert_freq_[e_id] < 6u) {
+                            expert_freq_[e_id] = std::min<uint32_t>(6u, expert_freq_[e_id] + add);
+                        }
                     }
                 }
             }
@@ -2226,8 +2408,10 @@ public:
         if (avail_ram_for_waves < eff_wave_cap) {
             eff_wave_cap = std::max(1, avail_ram_for_waves / 2);
         }
-        const bool layer_soft_pin = (!is_spec_verify) && (layer < max_soft_pin_layers_);
-        const int non_soft_pin_vram = is_spec_verify
+        const bool use_prefill_zipf = (!is_spec_verify) && prefill_zipf_hot_pool_ &&
+                                      (num_vram_slots_ >= 2 * eff_wave_cap + num_layers_ * 8);
+        const bool layer_soft_pin = (!is_spec_verify) && (!use_prefill_zipf) && (layer < max_soft_pin_layers_);
+        const int non_soft_pin_vram = (is_spec_verify || use_prefill_zipf)
             ? num_vram_slots_
             : (num_vram_slots_ - max_soft_pin_layers_ * num_experts_);
         const bool hold_prev_bank = (2 * eff_wave_cap <= non_soft_pin_vram) && (2 * eff_wave_cap <= avail_ram_for_waves);
@@ -2333,7 +2517,22 @@ public:
 
             // Pass C: Promote VRAM misses into Tier-1 VRAM on dedicated h2d_stream_
             // For speculative verify (T < 16): use TinyLFU + bypass ring so cold verify experts NEVER evict hot VRAM slots!
+            // For bulk prefill (T >= 16) with use_prefill_zipf: maintain a balanced per-layer Zipf hot pool in
+            // [0 .. main_slots_p - 1] across ALL layers and stream cold tail experts through a 2*wave_cap ring,
+            // eliminating the post-prefill cold-decode cliff where layers 6..36 started decode with 0 VRAM experts.
             const int main_slots_v = is_spec_verify ? (num_vram_slots_ - decode_bypass_count_) : num_vram_slots_;
+            const int prefill_ring_slots = use_prefill_zipf ? std::max(decode_bypass_count_, 2 * eff_wave_cap) : 0;
+            const int main_slots_p = use_prefill_zipf ? (num_vram_slots_ - prefill_ring_slots) : num_vram_slots_;
+            const int per_layer_hot_cap = use_prefill_zipf ? std::max(8, main_slots_p / std::max(1, num_layers_)) : 0;
+            std::vector<int> layer_main_counts;
+            if (use_prefill_zipf) {
+                layer_main_counts.assign(static_cast<size_t>(num_layers_), 0);
+                for (int s = 0; s < main_slots_p; ++s) {
+                    if (vram_slots_[s].owner >= 0 && vram_slots_[s].layer >= 0 && vram_slots_[s].layer < num_layers_) {
+                        ++layer_main_counts[static_cast<size_t>(vram_slots_[s].layer)];
+                    }
+                }
+            }
             for (size_t i = wave_start; i < wave_end; ++i) {
                 int e = gpu_experts[i];
                 int e_id = layer * num_experts_ + e;
@@ -2372,6 +2571,72 @@ public:
                                     ++telemetry_.bypass_inserts;
                                 }
                             }
+                        }
+                    } else if (use_prefill_zipf) {
+                        const uint32_t e_freq = expert_freq_[e_id];
+                        const int my_cnt = layer_main_counts[static_cast<size_t>(layer)];
+                        int free_slot = -1;
+                        int over_slot = -1;
+                        uint64_t over_key = UINT64_MAX;
+                        int same_slot = -1;
+                        uint32_t same_freq = UINT32_MAX;
+                        uint64_t same_key = UINT64_MAX;
+                        int glob_slot = -1;
+                        uint32_t glob_freq = UINT32_MAX;
+                        uint64_t glob_key = UINT64_MAX;
+                        for (int s = 0; s < main_slots_p; ++s) {
+                            const auto& sm = vram_slots_[s];
+                            if (sm.pin_count > 0) continue;
+                            if (sm.owner < 0) {
+                                if (free_slot < 0) free_slot = s;
+                                continue;
+                            }
+                            const uint32_t sf = expert_freq_[sm.owner];
+                            const uint64_t sk = (static_cast<uint64_t>(sf) << 32) | (sm.last_use_step & 0xFFFFFFFFULL);
+                            if (sk < glob_key) {
+                                glob_key = sk;
+                                glob_freq = sf;
+                                glob_slot = s;
+                            }
+                            if (sm.layer == layer) {
+                                if (sk < same_key) {
+                                    same_key = sk;
+                                    same_freq = sf;
+                                    same_slot = s;
+                                }
+                            } else if (sm.layer >= 0 && sm.layer < num_layers_ &&
+                                       layer_main_counts[static_cast<size_t>(sm.layer)] > per_layer_hot_cap) {
+                                if (sk < over_key) {
+                                    over_key = sk;
+                                    over_slot = s;
+                                }
+                            }
+                        }
+                        if (my_cnt < per_layer_hot_cap && free_slot >= 0) {
+                            victim = free_slot;
+                        } else if (my_cnt < per_layer_hot_cap && over_slot >= 0) {
+                            victim = over_slot;
+                        } else if (my_cnt < per_layer_hot_cap && glob_slot >= 0 && e_freq > glob_freq) {
+                            victim = glob_slot;
+                        } else if (my_cnt >= per_layer_hot_cap && same_slot >= 0 && e_freq > same_freq) {
+                            victim = same_slot;
+                        } else if (prefill_ring_slots > 0) {
+                            for (int tries = 0; tries < prefill_ring_slots; ++tries) {
+                                int cand = main_slots_p + ((prefill_stream_cursor_ + tries) % prefill_ring_slots);
+                                if (vram_slots_[cand].pin_count == 0) {
+                                    prefill_stream_cursor_ = (prefill_stream_cursor_ + tries + 1) % prefill_ring_slots;
+                                    victim = cand;
+                                    ++telemetry_.bypass_inserts;
+                                    break;
+                                }
+                            }
+                        }
+                        if (victim >= 0 && victim < main_slots_p) {
+                            if (vram_slots_[victim].owner >= 0 &&
+                                vram_slots_[victim].layer >= 0 && vram_slots_[victim].layer < num_layers_) {
+                                --layer_main_counts[static_cast<size_t>(vram_slots_[victim].layer)];
+                            }
+                            ++layer_main_counts[static_cast<size_t>(layer)];
                         }
                     } else {
                         victim = vram_belady_.select_victim(
@@ -2710,6 +2975,10 @@ public:
 
     bool zero_sync_handoff_active() const noexcept { return zero_sync_handoff_; }
     bool hybrid_cpu_miss_active() const noexcept { return hybrid_cpu_miss_ && cpu_miss_exec_ != nullptr && K_ == 8; }
+    void set_draft_vram_only(bool enabled) noexcept { draft_vram_only_ = enabled; }
+    bool draft_vram_only() const noexcept { return draft_vram_only_; }
+    int  cpu_threads_active() const noexcept { return hybrid_cpu_miss_active() ? cpu_threads_ : 0; }
+    bool ram_pool_mlocked() const noexcept { return ram_pool_mlocked_; }
     Qwen4T1HandoffHeader* d_handoff_hdr() const noexcept { return d_handoff_hdr_; }
     uint16_t* d_handoff_x() const noexcept { return d_handoff_x_; }
     uint32_t* d_handoff_gpu_seq() const noexcept { return d_handoff_gpu_seq_; }

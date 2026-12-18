@@ -7,6 +7,7 @@
 #include "models/qwen4/cuda/dflash2.hpp"
 #include "models/qwen4/cuda/kernels.cuh"
 #include "models/qwen4/cuda/kv_fp8_kernels.cuh"
+#include "models/qwen4/cuda/kv_q4_kernels.cuh"
 #include "models/qwen4/cuda/tier_manager.hpp"
 #include "models/qwen4/qwen4_tier_pool.hpp"
 #include "models/inkling/cuda/kernels.cuh"
@@ -426,6 +427,7 @@ struct Qwen4BoundarySnapshot {
     bool df2_valid = false;
     std::vector<__nv_bfloat16*> lin_conv_state;
     std::vector<float*>         lin_ssm_state;
+    std::vector<uint16_t*>      lin_ssm_state_fp16;
     std::vector<__nv_bfloat16*> idx_k_tail;
     int64_t*                    ple_tok_hist = nullptr;
     __nv_bfloat16*              ple_conv_state = nullptr;
@@ -500,6 +502,18 @@ public:
     int head_screen_bits = 0; // 0 = auto (6 when low_mem && head_screen_offload && K%64==0, else 8), or explicit 6|8
     bool hybrid_cpu_miss = false;
     bool spec_ngram = false; // SPEC-21: Zero-VRAM CPU N-gram / Suffix speculative decoding
+    bool spec_self_moe = false; // SPEC-25: Model-agnostic VRAM-only Self-Speculative MoE fallback (0 extra weights, 100% lossless)
+    int  spec_self_k = 3;
+    struct SelfSpecState {
+        bool last_was_self = false;
+        int  last_k = 0;
+        float accept_ema = 0.65f;
+        uint64_t steps = 0;
+        uint64_t drafted = 0;
+        uint64_t accepted = 0;
+        int cooldown = 0;
+    };
+    std::vector<SelfSpecState> self_spec_states;
     std::vector<NgramSuffixDrafter> ngram_drafters;
     std::vector<std::vector<int32_t>> h_snap_ngram_toks;
     bool draft_nvfp4 = false;
@@ -524,8 +538,11 @@ public:
     Qwen4ExpertStream xstream;
     enum class TcDtype : int { BF16 = 0, FP16 = 1, TF32 = 2, OFF = 3 };
     TcDtype tc_dtype = TcDtype::BF16;
-    enum class KvDtype : int { BF16 = 0, FP8 = 1 };
+    enum class KvDtype : int { BF16 = 0, FP8 = 1, Q4 = 2 };
     KvDtype kv_dtype = KvDtype::BF16;
+    enum class KvOffloadMode : int { AUTO = 0, VRAM = 1, HOST = 2 };
+    KvOffloadMode kv_offload_mode = KvOffloadMode::AUTO;
+    bool kv_host_mapped = false;
     Qwen4MoeTierPool::MoeTcDtype moe_tc_dtype = Qwen4MoeTierPool::MoeTcDtype::FP16;
     int moe_tc_thresh = 8;
 
@@ -813,10 +830,13 @@ public:
     std::vector<__nv_bfloat16*> h_batch_ple_snap_ptrs;
     int tap_mode = 1; // 1=d_mixed entering layer l+1 (exact RadixArk DFlash2 tap!)
 
-    // SPEC-23: 3-Tier HiCache (Tier-2 Host RAM + Tier-3 NVMe SSD) runtime state
+    // SPEC-23/24: 3-Tier HiCache (Tier-2 Host RAM + Tier-3 NVMe SSD) runtime state
     bool hicache_host_backed = false;
     bool hicache_host_pinned = false;
+    bool hicache_ssm_fp16 = false;
     cudaEvent_t hicache_io_ev = nullptr; // fences both D2H save and H2D restore on stream
+    cudaEvent_t hicache_stage_ev[2] = {nullptr, nullptr}; // ping-pong FP32<->FP16 SSM staging fences
+    float* h_ssm_stage_f32[2] = {nullptr, nullptr};       // 2x 2 MiB pinned FP32 staging buffers
     SsdPrefixCacheStore ssd_cache;
     uint64_t hicache_saves = 0;
     uint64_t hicache_restores = 0;
@@ -888,6 +908,7 @@ public:
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
     int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
+    int try_self_spec_vram_draft(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
                       const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
     void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
@@ -940,6 +961,7 @@ public:
 private:
     void* gpu_alloc(size_t bytes);
     void* hicache_host_alloc(size_t bytes);
+    void* kv_alloc_mapped(size_t bytes);
     Qwen4CudaSsdLayout build_ssd_layout() const;
     Qwen4CudaHostPoolView build_host_pool_view(int snap_id) const;
     Qwen4Nvfp4Weight quantize_nvfp4(const __nv_bfloat16* w_bf16, int N, int K, bool force = false);

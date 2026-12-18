@@ -981,6 +981,7 @@ int main(int argc, char** argv) {
     std::string prefill_mode = "exact";
     [[maybe_unused]] std::string tc_dtype_str = "bf16";
     [[maybe_unused]] std::string kv_dtype_str = "bf16";
+    [[maybe_unused]] std::string kv_offload_str = "auto";
     [[maybe_unused]] std::string moe_tc_dtype_str = "fp16";
     [[maybe_unused]] int moe_tc_thresh = 8;
     if (const char* mt = std::getenv("WARPGRID_Q4_MOE_TC_THRESH")) {
@@ -1209,12 +1210,23 @@ int main(int argc, char** argv) {
         else if (a == "--tc-dtype" && i + 1 < argc) tc_dtype_str = argv[++i];
         else if (a == "--kv-dtype") {
             if (i + 1 >= argc) {
-                fprintf(stderr, "Error: --kv-dtype requires a value (bf16 or fp8)\n");
+                fprintf(stderr, "Error: --kv-dtype requires a value (bf16, fp8, or q4)\n");
                 return 1;
             }
             kv_dtype_str = argv[++i];
-            if (kv_dtype_str != "bf16" && kv_dtype_str != "fp8") {
-                fprintf(stderr, "Error: invalid --kv-dtype '%s' (expected: bf16 or fp8)\n", kv_dtype_str.c_str());
+            if (kv_dtype_str != "bf16" && kv_dtype_str != "fp8" && kv_dtype_str != "q4") {
+                fprintf(stderr, "Error: invalid --kv-dtype '%s' (expected: bf16, fp8, or q4)\n", kv_dtype_str.c_str());
+                return 1;
+            }
+        }
+        else if (a == "--kv-offload") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --kv-offload requires a value (auto, vram, or host)\n");
+                return 1;
+            }
+            kv_offload_str = argv[++i];
+            if (kv_offload_str != "auto" && kv_offload_str != "vram" && kv_offload_str != "host") {
+                fprintf(stderr, "Error: invalid --kv-offload '%s' (expected: auto, vram, or host)\n", kv_offload_str.c_str());
                 return 1;
             }
         }
@@ -1274,7 +1286,8 @@ int main(int argc, char** argv) {
                     "  --head-screen-offload  Qwen4 CUDA certified LM-head screen with exact BF16 offloaded to Host RAM\n"
                     "  --head-screen-bits <B> Certified LM-head screen bitwidth: 6 (Q6_G64) or 8 (Q8); default auto (6 under --low-mem offload)\n"
                     "  --tc-dtype <D>         Qwen4 CUDA dense NVFP4 TC dtype: bf16 (default), fp16, tf32, or off (exact SIMT)\n"
-                    "  --kv-dtype <D>         Qwen4 CUDA KV cache dtype: bf16 (default) or fp8 (dynamic per-head-token FP8 E4M3, -49.2%% KV VRAM)\n"
+                    "  --kv-dtype <D>         Qwen4 CUDA KV cache dtype: bf16 (default), fp8 (-49.2%% KV VRAM), or q4 (-68.8%% KV VRAM)\n"
+                    "  --kv-offload <M>       Qwen4 CUDA KV cache placement: auto (default: Host-Pinned on <=8 GiB GPU when >256 MiB), vram, or host\n"
                     "  --moe-tc-dtype <D>     Qwen4 CUDA 3-tier Q3 MoE L2-hot TC dtype: fp16 (default), bf16, or off (exact SIMT)\n"
                     "  --moe-tc-thresh <N>    Qwen4 CUDA 3-tier Q3 MoE min tokens/expert for TC path (default: 8)\n"
                     "  --bench [--bench-tokens N] [--bench-prefill N] [--profile]\n"
@@ -1775,10 +1788,19 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "Error: invalid --tc-dtype '%s' (expected: bf16, fp16, tf32, or off)\n", tc_dtype_str.c_str());
                 return 1;
             }
-            if (kv_dtype_str == "fp8") {
+            if (kv_dtype_str == "q4") {
+                qmodel.kv_dtype = ink::Qwen4Model::KvDtype::Q4;
+            } else if (kv_dtype_str == "fp8") {
                 qmodel.kv_dtype = ink::Qwen4Model::KvDtype::FP8;
             } else {
                 qmodel.kv_dtype = ink::Qwen4Model::KvDtype::BF16;
+            }
+            if (kv_offload_str == "host") {
+                qmodel.kv_offload_mode = ink::Qwen4Model::KvOffloadMode::HOST;
+            } else if (kv_offload_str == "vram") {
+                qmodel.kv_offload_mode = ink::Qwen4Model::KvOffloadMode::VRAM;
+            } else {
+                qmodel.kv_offload_mode = ink::Qwen4Model::KvOffloadMode::AUTO;
             }
             if (moe_tc_dtype_str == "fp16") {
                 qmodel.moe_tc_dtype = ink::Qwen4MoeTierPool::MoeTcDtype::FP16;
@@ -1794,8 +1816,8 @@ int main(int argc, char** argv) {
             qmodel.spec_ngram = spec_ngram;
             int q4_chunk = max_chunk_explicit ? max_chunk : 4096;
 #elif defined(WARPGRID_METAL)
-            if (kv_dtype_str == "fp8") {
-                fprintf(stderr, "[warpgrid] warn: --kv-dtype fp8 is currently supported on Qwen4 CUDA only; using bf16\n");
+            if (kv_dtype_str == "fp8" || kv_dtype_str == "q4") {
+                fprintf(stderr, "[warpgrid] warn: --kv-dtype %s is currently supported on Qwen4 CUDA only; using bf16\n", kv_dtype_str.c_str());
             }
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
@@ -1812,8 +1834,8 @@ int main(int argc, char** argv) {
             qmodel.spec_ngram = spec_ngram;
             qmodel.set_think_tokens(tok.thinking_id, tok.thinking_end_id);
 #else
-            if (kv_dtype_str == "fp8") {
-                fprintf(stderr, "[warpgrid] warn: --kv-dtype fp8 is currently supported on Qwen4 CUDA only; using bf16\n");
+            if (kv_dtype_str == "fp8" || kv_dtype_str == "q4") {
+                fprintf(stderr, "[warpgrid] warn: --kv-dtype %s is currently supported on Qwen4 CUDA only; using bf16\n", kv_dtype_str.c_str());
             }
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             qmodel.vram_budget_gb = vram_budget_gb;

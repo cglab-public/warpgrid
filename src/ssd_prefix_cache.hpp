@@ -1,4 +1,5 @@
 #pragma once
+#include "fast_compress.hpp"
 #include "prefix_cache.hpp"
 #include <algorithm>
 #include <array>
@@ -63,6 +64,11 @@ static constexpr uint32_t kSsdKvFlagQwen4CudaBf16 = 8u;
 static constexpr uint32_t kSsdKvFlagQwen4CudaFp8 = 16u;
 static constexpr uint32_t kSsdKvFlagErgoCudaFp8 = 32u;
 static constexpr uint32_t kSsdKvFlagErgoCudaBf16 = 64u;
+// SPEC-24B: Qwen4 CUDA asymmetric 4-bit KV (Q4_1_G32: packed nibbles + __half2 {scale,min} per 32 dims)
+static constexpr uint32_t kSsdKvFlagQwen4CudaQ4 = 128u;
+// SPEC-24: compact DeltaNet FP16 SSM snapshots + transparent chunked Byte-Shuffle + LZ4 SSD storage.
+static constexpr uint32_t kSsdKvFlagSsmFp16 = (1u << 16);
+static constexpr uint32_t kSsdKvFlagLz4Compressed = (1u << 30);
 
 struct SsdKvEntryHeader {
     char magic[8] = {'W', 'G', 'K', 'V', '0', '0', '0', '1'};
@@ -833,12 +839,113 @@ public:
         return h;
     }
 
+    static bool ssd_compress_enabled() noexcept {
+        const char* env = std::getenv("WARPGRID_SSD_COMPRESS");
+        if (!env || !*env) return true;
+        return std::atoi(env) != 0;
+    }
+
+    static uint8_t ssd_global_stride_for_flags(uint32_t flags) noexcept {
+        if (flags & (kSsdKvFlagQwen4CudaBf16 | kSsdKvFlagQwen4MetalBf16 | kSsdKvFlagErgoCudaBf16)) {
+            return 2u;
+        }
+        return 1u;
+    }
+
+    static uint8_t ssd_local_stride_for_flags(uint32_t flags) noexcept {
+        if (flags & kSsdKvFlagSsmFp16) return 2u;
+        if (flags & (kSsdKvFlagQwen4CudaFp8 | kSsdKvFlagQwen4CudaQ4 | kSsdKvFlagQwen4CudaBf16 | kSsdKvFlagQwen4MetalBf16)) {
+            return 4u;
+        }
+        return 2u;
+    }
+
+    uint64_t entry_hard_cap() const noexcept {
+        return (max_bytes_ > 0) ? static_cast<uint64_t>(max_bytes_) : (16ULL << 30);
+    }
+
+    static size_t max_decompressed_bytes(uint64_t hard_cap) noexcept {
+        // Bound COMBINED decompressed output (global + local) against configured quota (max 4 GiB)
+        // so a tiny crafted stream cannot trigger multi-GiB allocations per section.
+        const uint64_t scaled = (hard_cap <= (std::numeric_limits<uint64_t>::max() / 2ULL))
+            ? (hard_cap * 2ULL)
+            : std::numeric_limits<uint64_t>::max();
+        return static_cast<size_t>(std::min<uint64_t>(
+            4ULL << 30,
+            std::max<uint64_t>(scaled, 512ULL << 20)));
+    }
+
+    static void maybe_compress_payload(SsdKvPayload& payload, uint64_t hard_cap = (16ULL << 30)) {
+        if (!ssd_compress_enabled()) return;
+        if ((payload.hdr.flags & kSsdKvFlagLz4Compressed) != 0u) return;
+
+        const size_t raw_total = payload.global_kv_raw.size() + payload.local_snap_raw.size();
+        // Leave payloads that exceed the loader's decompression cap uncompressed so save() never
+        // writes a compressed entry that maybe_decompress_payload() would unconditionally reject.
+        if (raw_total < 4096u || raw_total > max_decompressed_bytes(hard_cap)) return;
+
+        std::vector<uint8_t> comp_g;
+        std::vector<uint8_t> comp_l;
+        const uint8_t g_stride = ssd_global_stride_for_flags(payload.hdr.flags);
+        const uint8_t l_stride = ssd_local_stride_for_flags(payload.hdr.flags);
+
+        if (!payload.global_kv_raw.empty()) {
+            if (!fast_compress::chunked_lz4_compress(
+                    payload.global_kv_raw.data(), payload.global_kv_raw.size(), comp_g, g_stride)) {
+                return;
+            }
+        }
+        if (!payload.local_snap_raw.empty()) {
+            if (!fast_compress::chunked_lz4_compress(
+                    payload.local_snap_raw.data(), payload.local_snap_raw.size(), comp_l, l_stride)) {
+                return;
+            }
+        }
+
+        const size_t comp_total = comp_g.size() + comp_l.size();
+        // Only store compressed when total payload shrinks by at least ~5% (keeps incompressible files zero-overhead).
+        if (comp_total < raw_total - (raw_total / 20u)) {
+            payload.global_kv_raw = std::move(comp_g);
+            payload.local_snap_raw = std::move(comp_l);
+            payload.hdr.flags |= kSsdKvFlagLz4Compressed;
+        }
+    }
+
+    bool maybe_decompress_payload(SsdKvPayload& payload, uint64_t hard_cap) const {
+        if ((payload.hdr.flags & kSsdKvFlagLz4Compressed) == 0u) return true;
+        const size_t max_total = max_decompressed_bytes(hard_cap);
+        size_t remaining = max_total;
+        if (!payload.global_kv_raw.empty()) {
+            std::vector<uint8_t> raw_g;
+            if (!fast_compress::chunked_lz4_decompress(
+                    payload.global_kv_raw.data(), payload.global_kv_raw.size(), raw_g, remaining)) {
+                return false;
+            }
+            if (raw_g.size() > remaining) return false;
+            remaining -= raw_g.size();
+            payload.global_kv_raw = std::move(raw_g);
+        }
+        if (!payload.local_snap_raw.empty()) {
+            std::vector<uint8_t> raw_l;
+            if (!fast_compress::chunked_lz4_decompress(
+                    payload.local_snap_raw.data(), payload.local_snap_raw.size(), raw_l, remaining)) {
+                return false;
+            }
+            payload.local_snap_raw = std::move(raw_l);
+        }
+        payload.hdr.flags &= ~kSsdKvFlagLz4Compressed;
+        payload.hdr.global_kv_bytes = payload.global_kv_raw.size();
+        payload.hdr.local_snap_bytes = payload.local_snap_raw.size();
+        return true;
+    }
+
     // Atomic save to NVMe SSD (write tmp -> flush/fsync -> rename).
     bool save(SsdKvPayload payload) const {
         if (!enabled_ || payload.hdr.num_blocks == 0) return false;
         if (payload.tokens.size() != (size_t)payload.hdr.num_blocks * kKvBlockSize) return false;
         const uint64_t t0 = now_ns();
 
+        maybe_compress_payload(payload, entry_hard_cap());
         payload.hdr.version = 1;
         payload.hdr.kv_block_size = kKvBlockSize;
         payload.hdr.model_fingerprint = model_fingerprint_;
@@ -1206,6 +1313,7 @@ private:
         if (std::memcmp(&tmp.hdr, &eh, sizeof(eh)) != 0) return false;
         // Verify exact token identity (guards against any 64-bit hash collision).
         if (std::memcmp(tmp.tokens.data(), prompt_tokens.data(), (size_t)tok_bytes) != 0) return false;
+        if (!maybe_decompress_payload(tmp, hard_cap)) return false;
         for (uint64_t i = 0; i < k; ++i) {
             count_io(false, stripe_dir_index(h, i), sizeof(SsdStripeHeader) + hdrs[i].stripe_bytes);
         }
@@ -1298,6 +1406,9 @@ private:
         std::fclose(fp);
 
         if (compute_ssd_payload_checksum(tmp) != hdr.payload_checksum) {
+            return false;
+        }
+        if (!maybe_decompress_payload(tmp, hard_cap)) {
             return false;
         }
         count_io(false, 0, file_size);
