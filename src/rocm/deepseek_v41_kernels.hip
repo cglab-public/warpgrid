@@ -33,6 +33,7 @@ struct Ds41Scratch {
     hipblasHandle_t blas = nullptr;
     uint16_t* x_bf16 = nullptr;
     size_t x_bf16_elems = 0;
+    uint64_t generation = 1ull;
 
     void ensure_blas() {
         if (!blas) check_hipblas(hipblasCreate(&blas), "ds41_hipblasCreate");
@@ -43,6 +44,7 @@ struct Ds41Scratch {
             if (x_bf16) (void)hipFree(x_bf16);
             check_hip(hipMalloc(&x_bf16, elems * sizeof(uint16_t)), "ds41_x_bf16");
             x_bf16_elems = elems;
+            ++generation;
         }
         return x_bf16;
     }
@@ -50,6 +52,7 @@ struct Ds41Scratch {
     void release() {
         if (x_bf16) { (void)hipFree(x_bf16); x_bf16 = nullptr; x_bf16_elems = 0; }
         if (blas) { (void)hipblasDestroy(blas); blas = nullptr; }
+        ++generation;
     }
 };
 
@@ -1438,6 +1441,329 @@ __global__ void k_bf16_gemv_xbf16_splitk(const uint16_t* __restrict__ x_bf16, co
     if (threadIdx.x == 0u) atomicAdd(&y_f32[(size_t)m * N + n], total);
 }
 
+__global__ void k_rope_partial_batched(float* __restrict__ x, const int32_t* __restrict__ d_pos,
+                                       uint32_t N_tot, uint32_t n_heads, uint32_t head_dim,
+                                       uint32_t n_nope, uint32_t n_rot, uint32_t inverse, float freq_base) {
+    uint32_t half_rot = n_rot >> 1;
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = N_tot * n_heads * half_rot;
+    if (idx >= total) return;
+    uint32_t i = idx % half_rot;
+    uint32_t tmp = idx / half_rot;
+    uint32_t h = tmp % n_heads;
+    uint32_t t = tmp / n_heads;
+    float pos = (float)d_pos[t];
+    float freq = powf(freq_base, -2.0f * (float)i / (float)n_rot);
+    float ang = pos * freq;
+    float c = cosf(ang);
+    float s = inverse ? -sinf(ang) : sinf(ang);
+    float* p = x + ((size_t)t * n_heads + h) * head_dim + n_nope;
+    float a = p[2u * i];
+    float b = p[2u * i + 1u];
+    p[2u * i] = a * c - b * s;
+    p[2u * i + 1u] = a * s + b * c;
+}
+
+__global__ void k_kv_write_f16_batched(const float* __restrict__ src, uint16_t* const* __restrict__ kv_ptrs,
+                                       const int32_t* __restrict__ d_slots, const int32_t* __restrict__ d_pos,
+                                       uint32_t N_tot, uint32_t head_dim, uint32_t ring_cap) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= N_tot * head_dim) return;
+    uint32_t t = idx / head_dim;
+    uint32_t d = idx - t * head_dim;
+    uint32_t pos = (uint32_t)d_pos[t];
+    if (ring_cap > 0u) pos %= ring_cap;
+    kv_ptrs[d_slots[t]][(size_t)pos * head_dim + d] = f32_to_f16(src[idx]);
+}
+
+__global__ void k_copy_to_ring_f32_batched(const float* __restrict__ src, float* const* __restrict__ ring_ptrs,
+                                           const int32_t* __restrict__ d_slots, const int32_t* __restrict__ d_pos,
+                                           uint32_t N_tot, uint32_t row_elems, uint32_t ring_cap) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= N_tot * row_elems) return;
+    uint32_t t = idx / row_elems;
+    uint32_t d = idx - t * row_elems;
+    uint32_t pos = ((uint32_t)d_pos[t]) % ring_cap;
+    ring_ptrs[d_slots[t]][(size_t)pos * row_elems + d] = src[idx];
+}
+
+__global__ void k_comp_group_reduce_batched(float* const* __restrict__ raw_kv_ptrs,
+                                            float* const* __restrict__ raw_score_ptrs,
+                                            const float* __restrict__ norm_w,
+                                            uint16_t* const* __restrict__ comp_kv_ptrs,
+                                            float* __restrict__ comp_tmp_kv,
+                                            const int32_t* __restrict__ d_slots,
+                                            const int32_t* __restrict__ d_pos,
+                                            uint32_t N_tot, uint32_t ratio, uint32_t head_dim,
+                                            float eps, uint32_t raw_cap) {
+    uint32_t t = blockIdx.x;
+    if (t >= N_tot) return;
+    uint32_t pos = (uint32_t)d_pos[t];
+    if (((pos + 1u) % ratio) != 0u) return;
+    int32_t slot = d_slots[t];
+    const float* raw_kv = raw_kv_ptrs[slot];
+    const float* raw_score = raw_score_ptrs ? raw_score_ptrs[slot] : nullptr;
+    uint16_t* comp_kv_f16 = comp_kv_ptrs[slot];
+    uint32_t blk = pos / ratio;
+    uint32_t start_raw = blk * ratio;
+    uint32_t d = threadIdx.x;
+    if (d >= head_dim) return;
+
+    float val = 0.0f;
+    if (raw_score && ratio > 1u) {
+        float mx = -FLT_MAX;
+        for (uint32_t r = 0; r < ratio; ++r) {
+            uint32_t rp = (start_raw + r) % raw_cap;
+            float sc = raw_score[(size_t)rp * head_dim + d];
+            if (sc > mx) mx = sc;
+        }
+        float wsum = 0.0f;
+        float acc = 0.0f;
+        for (uint32_t r = 0; r < ratio; ++r) {
+            uint32_t rp = (start_raw + r) % raw_cap;
+            float w = expf(raw_score[(size_t)rp * head_dim + d] - mx);
+            wsum += w;
+            acc = fmaf(w, raw_kv[(size_t)rp * head_dim + d], acc);
+        }
+        val = acc / fmaxf(wsum, 1e-12f);
+    } else {
+        float acc = 0.0f;
+        for (uint32_t r = 0; r < ratio; ++r) {
+            uint32_t rp = (start_raw + r) % raw_cap;
+            acc += raw_kv[(size_t)rp * head_dim + d];
+        }
+        val = acc / (float)ratio;
+    }
+    __shared__ float smem[32];
+    float ss = block_reduce_sum(val * val, smem);
+    float inv = rsqrtf(ss / (float)head_dim + eps);
+    float out_v = val * inv * (norm_w ? norm_w[d] : 1.0f);
+    comp_tmp_kv[(size_t)t * head_dim + d] = out_v;
+    comp_kv_f16[(size_t)blk * head_dim + d] = f32_to_f16(out_v);
+}
+
+__global__ void k_comp_finish_batched(float* __restrict__ comp_tmp_kv, float* __restrict__ idx_k_tmp,
+                                      uint16_t* const* __restrict__ comp_kv_ptrs,
+                                      uint16_t* const* __restrict__ comp_ik_ptrs,
+                                      const int32_t* __restrict__ d_slots,
+                                      const int32_t* __restrict__ d_pos,
+                                      uint32_t N_tot, uint32_t ratio,
+                                      uint32_t head_dim, uint32_t idx_dim,
+                                      uint32_t n_rot, float freq_base) {
+    uint32_t t = blockIdx.x;
+    if (t >= N_tot) return;
+    uint32_t pos = (uint32_t)d_pos[t];
+    if (((pos + 1u) % ratio) != 0u) return;
+    int32_t slot = d_slots[t];
+    uint16_t* comp_kv_f16 = comp_kv_ptrs[slot];
+    uint16_t* comp_ik_f16 = comp_ik_ptrs ? comp_ik_ptrs[slot] : nullptr;
+    const float* kv_row = comp_tmp_kv + (size_t)t * head_dim;
+    const float* ik_row = idx_k_tmp ? (idx_k_tmp + (size_t)t * idx_dim) : nullptr;
+    uint32_t blk = pos / ratio;
+    float rpos = (float)(blk * ratio);
+    uint32_t d = threadIdx.x;
+    uint32_t half_rot = n_rot >> 1;
+    uint32_t kv_nope = head_dim - n_rot;
+    if (d < head_dim) {
+        float v = kv_row[d];
+        if (n_rot >= 2u && d >= kv_nope) {
+            uint32_t j = (d - kv_nope) >> 1;
+            float ang = rpos * powf(freq_base, -2.0f * (float)j / (float)n_rot);
+            float c = cosf(ang), s = sinf(ang);
+            float a = kv_row[kv_nope + 2u * j];
+            float b = kv_row[kv_nope + 2u * j + 1u];
+            v = ((d - kv_nope) & 1u) ? (a * s + b * c) : (a * c - b * s);
+        }
+        comp_kv_f16[(size_t)blk * head_dim + d] = f32_to_f16(v);
+    }
+    if (comp_ik_f16 && ik_row && d < idx_dim) {
+        uint32_t ik_nope = (idx_dim > n_rot) ? (idx_dim - n_rot) : 0u;
+        float v = ik_row[d];
+        if (n_rot >= 2u && d >= ik_nope && ((d - ik_nope) >> 1) < half_rot) {
+            uint32_t j = (d - ik_nope) >> 1;
+            float ang = rpos * powf(freq_base, -2.0f * (float)j / (float)n_rot);
+            float c = cosf(ang), s = sinf(ang);
+            float a = ik_row[ik_nope + 2u * j];
+            float b = ik_row[ik_nope + 2u * j + 1u];
+            v = ((d - ik_nope) & 1u) ? (a * s + b * c) : (a * c - b * s);
+        }
+        comp_ik_f16[(size_t)blk * idx_dim + d] = f32_to_f16(v);
+    }
+}
+
+__global__ void k_indexer_score_batched(const float* __restrict__ idx_q,
+                                        uint16_t* const* __restrict__ comp_ik_ptrs,
+                                        const float* __restrict__ idx_w,
+                                        float* __restrict__ scores,
+                                        const int32_t* __restrict__ d_slots,
+                                        const int32_t* __restrict__ d_pos,
+                                        uint32_t N_tot, uint32_t max_comp,
+                                        uint32_t n_idx_head, uint32_t idx_dim,
+                                        uint32_t ratio, float iw_scale) {
+    uint32_t t = blockIdx.y;
+    if (t >= N_tot) return;
+    uint32_t qpos = (uint32_t)d_pos[t];
+    uint32_t n_eligible = min((qpos + 1u) / ratio, max_comp);
+    if (blockIdx.x >= n_eligible) return;
+    const uint16_t* comp_ik = comp_ik_ptrs[d_slots[t]];
+    const float* qt = idx_q + (size_t)t * n_idx_head * idx_dim;
+    const float* wt = idx_w + (size_t)t * n_idx_head;
+    float* st = scores + (size_t)t * max_comp;
+    uint32_t sw = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t n_sw = blockDim.x >> 5;
+    __shared__ float sm_k[256];
+    __shared__ float smem[32];
+
+    for (uint32_t c = blockIdx.x; c < n_eligible; c += gridDim.x) {
+        const uint16_t* kt = comp_ik + (size_t)c * idx_dim;
+        for (uint32_t d = threadIdx.x; d < idx_dim; d += blockDim.x) sm_k[d] = f16_to_f32(kt[d]);
+        __syncthreads();
+        float sum = 0.0f;
+        if ((idx_dim & 3u) == 0u && idx_dim <= 128u) {
+            uint32_t d4 = idx_dim >> 2;
+            for (uint32_t h = sw; h < n_idx_head; h += n_sw) {
+                float dot = 0.0f;
+                if (lane < d4) {
+                    float4 qv = *reinterpret_cast<const float4*>(qt + (size_t)h * idx_dim + lane * 4u);
+                    float4 kv = *reinterpret_cast<const float4*>(sm_k + lane * 4u);
+                    dot = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+                if (lane == 0u) sum = fmaf(wt[h] * iw_scale, fmaxf(dot, 0.0f), sum);
+            }
+        } else {
+            for (uint32_t h = threadIdx.x; h < n_idx_head; h += blockDim.x) {
+                const float* qh = qt + (size_t)h * idx_dim;
+                float dot = 0.0f;
+                for (uint32_t d = 0; d < idx_dim; ++d) dot = fmaf(qh[d], sm_k[d], dot);
+                sum = fmaf(wt[h] * iw_scale, fmaxf(dot, 0.0f), sum);
+            }
+        }
+        float total = block_reduce_sum(sum, smem);
+        if (threadIdx.x == 0u) st[c] = total;
+        __syncthreads();
+    }
+}
+
+__global__ void k_indexer_select_topk_batched(const float* __restrict__ scores, int32_t* __restrict__ out_topk,
+                                              const int32_t* __restrict__ d_pos, uint32_t N_tot,
+                                              uint32_t ratio, uint32_t max_comp, uint32_t top_k) {
+    uint32_t t = blockIdx.x;
+    if (t >= N_tot) return;
+    uint32_t qpos = (uint32_t)d_pos[t];
+    uint32_t n_comp = min((qpos + 1u) / ratio, max_comp);
+    int32_t* dst = out_topk + (size_t)t * top_k;
+    if (n_comp <= top_k) {
+        for (uint32_t k = threadIdx.x; k < top_k; k += blockDim.x) {
+            dst[k] = (k < n_comp) ? (int32_t)k : -1;
+        }
+        return;
+    }
+    indexer_select_topk_radix_impl(scores + (size_t)t * max_comp, dst, n_comp, top_k);
+}
+
+__global__ void k_mqa_sink_attn_batched_hd512(const float* __restrict__ q,
+                                              uint16_t* const* __restrict__ kv_ptrs,
+                                              uint16_t* const* __restrict__ comp_kv_ptrs,
+                                              const int32_t* __restrict__ topk_sel,
+                                              const float* __restrict__ sinks,
+                                              float* __restrict__ out,
+                                              const int32_t* __restrict__ d_slots,
+                                              const int32_t* __restrict__ d_pos,
+                                              uint32_t N_tot, uint32_t n_heads,
+                                              uint32_t sliding_window, uint32_t n_comp_sel,
+                                              float scale, uint32_t kv_ring_cap) {
+    uint32_t h = blockIdx.x;
+    uint32_t t = blockIdx.y;
+    if (h >= n_heads || t >= N_tot) return;
+    int32_t slot = d_slots[t];
+    uint32_t qpos = (uint32_t)d_pos[t];
+    uint32_t w_start = (qpos + 1u > sliding_window) ? (qpos + 1u - sliding_window) : 0u;
+    const float* qh = q + ((size_t)t * n_heads + h) * 512u;
+    float* out_h = out + ((size_t)t * n_heads + h) * 512u;
+    const uint16_t* kv_cache = kv_ptrs[slot];
+    const uint16_t* comp_kv = comp_kv_ptrs ? comp_kv_ptrs[slot] : nullptr;
+    const int32_t* sel = (topk_sel && n_comp_sel > 0u) ? (topk_sel + (size_t)t * n_comp_sel) : nullptr;
+    mqa_sink_attn_hd512_impl(qh, kv_cache, comp_kv, sel, sinks, out_h, h, qpos, w_start, n_comp_sel, scale, kv_ring_cap);
+}
+
+__global__ void k_mqa_sink_attn_batched_gen(const float* __restrict__ q,
+                                            uint16_t* const* __restrict__ kv_ptrs,
+                                            uint16_t* const* __restrict__ comp_kv_ptrs,
+                                            const int32_t* __restrict__ topk_sel,
+                                            const float* __restrict__ sinks,
+                                            float* __restrict__ out,
+                                            const int32_t* __restrict__ d_slots,
+                                            const int32_t* __restrict__ d_pos,
+                                            uint32_t N_tot, uint32_t n_heads, uint32_t head_dim,
+                                            uint32_t sliding_window, uint32_t n_comp_sel,
+                                            float scale, uint32_t kv_ring_cap) {
+    uint32_t h = blockIdx.x;
+    uint32_t t = blockIdx.y;
+    if (h >= n_heads || t >= N_tot) return;
+    uint32_t d = threadIdx.x;
+    if (d >= head_dim) return;
+    int32_t slot = d_slots[t];
+    uint32_t qpos = (uint32_t)d_pos[t];
+    uint32_t w_start = (qpos + 1u > sliding_window) ? (qpos + 1u - sliding_window) : 0u;
+    const float* qh = q + ((size_t)t * n_heads + h) * head_dim;
+    float qd = qh[d];
+    const uint16_t* kv_cache = kv_ptrs[slot];
+    const uint16_t* comp_kv = comp_kv_ptrs ? comp_kv_ptrs[slot] : nullptr;
+    const int32_t* sel = (topk_sel && n_comp_sel > 0u) ? (topk_sel + (size_t)t * n_comp_sel) : nullptr;
+    float m_max = sinks ? sinks[h] : -FLT_MAX;
+    float l_sum = sinks ? 1.0f : 0.0f;
+    float acc = 0.0f;
+    __shared__ float smem[32];
+    if (comp_kv && sel && n_comp_sel > 0u) {
+        for (uint32_t i = 0; i < n_comp_sel; ++i) {
+            int32_t cid = sel[i];
+            if (cid < 0) break;
+            float kd = f16_to_f32(comp_kv[(size_t)cid * head_dim + d]);
+            float dot = block_reduce_sum(qd * kd, smem) * scale;
+            float nm = fmaxf(m_max, dot);
+            float alpha = expf(m_max - nm);
+            float beta = expf(dot - nm);
+            acc = acc * alpha + beta * kd;
+            l_sum = l_sum * alpha + beta;
+            m_max = nm;
+        }
+    }
+    for (uint32_t p = w_start; p <= qpos; ++p) {
+        uint32_t rp = (kv_ring_cap > 0u) ? (p % kv_ring_cap) : p;
+        float kd = f16_to_f32(kv_cache[(size_t)rp * head_dim + d]);
+        float dot = block_reduce_sum(qd * kd, smem) * scale;
+        float nm = fmaxf(m_max, dot);
+        float alpha = expf(m_max - nm);
+        float beta = expf(dot - nm);
+        acc = acc * alpha + beta * kd;
+        l_sum = l_sum * alpha + beta;
+        m_max = nm;
+    }
+    out[((size_t)t * n_heads + h) * head_dim + d] = (l_sum > 0.0f) ? (acc / l_sum) : 0.0f;
+}
+
+__global__ void k_hc_mean_to_tap_bf16_batched(const uint16_t* __restrict__ streams,
+                                              float* const* __restrict__ taps_ptrs,
+                                              const int32_t* __restrict__ d_slots,
+                                              const int32_t* __restrict__ d_tap_rows,
+                                              uint32_t N_tot, uint32_t D, uint32_t hc,
+                                              uint32_t n_taps, uint32_t tap_idx) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= N_tot * D) return;
+    uint32_t t = idx / D;
+    uint32_t d = idx - t * D;
+    float* dst_taps = taps_ptrs[d_slots[t]];
+    if (!dst_taps) return;
+    int32_t row = d_tap_rows[t];
+    if (row < 0) return;
+    float acc = 0.0f;
+    for (uint32_t s = 0; s < hc; ++s) acc += bf16_to_f32(streams[((size_t)t * hc + s) * D + d]);
+    dst_taps[((size_t)row * n_taps + tap_idx) * D + d] = acc / (float)hc;
+}
+
 __global__ void k_add_f32(float* __restrict__ dst, const float* __restrict__ src, uint32_t n) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] += src[i];
@@ -1698,7 +2024,7 @@ void launch_embed_lookup_bf16(const uint16_t* embed_bf16, const int32_t* tokens,
 void launch_bf16_linear_xbf16_f32(const uint16_t* x_bf16, const uint16_t* w_bf16, float* y_f32,
                                   uint32_t M, uint32_t N, uint32_t K, hipStream_t stream) {
     if (M == 0u || N == 0u || K == 0u) return;
-    if (M <= 8u && N <= 512u) {
+    if (M <= 8u) {
         if ((K & 7u) == 0u && N <= 64u && K >= 4096u) {
             uint32_t sk = 16u;
             (void)hipMemsetAsync(y_f32, 0, (size_t)M * N * sizeof(float), stream);
@@ -1728,7 +2054,7 @@ void launch_bf16_linear_xbf16_f32(const uint16_t* x_bf16, const uint16_t* w_bf16
 void launch_bf16_linear_f32(const float* x_f32, const uint16_t* w_bf16, float* y_f32,
                             uint32_t M, uint32_t N, uint32_t K, hipStream_t stream) {
     if (M == 0u || N == 0u || K == 0u) return;
-    if (M <= 8u && N <= 512u) {
+    if (M <= 8u) {
         dim3 grid(N, M);
         k_bf16_gemv_f32<<<grid, 256u, 0, stream>>>(x_f32, w_bf16, y_f32, M, N, K);
         return;
@@ -1787,6 +2113,106 @@ void launch_markov_bias_add_bf16(const float* base_logits, const uint16_t* w1_bf
         base_logits, w1_bf16, w2_bf16, prev_tok_buf, out_logits, V, R, V_w1);
 }
 
+void launch_rope_partial_batched(float* x, const int32_t* d_pos, uint32_t N_tot,
+                                 uint32_t n_heads, uint32_t head_dim, uint32_t n_nope,
+                                 uint32_t n_rot, uint32_t inverse, float freq_base,
+                                 hipStream_t stream) {
+    uint32_t total = N_tot * n_heads * (n_rot >> 1);
+    if (total == 0u) return;
+    k_rope_partial_batched<<<(total + 255u) / 256u, 256u, 0, stream>>>(
+        x, d_pos, N_tot, n_heads, head_dim, n_nope, n_rot, inverse, freq_base);
+}
+
+void launch_kv_write_f16_batched(const float* src, uint16_t* const* kv_ptrs,
+                                 const int32_t* d_slots, const int32_t* d_pos,
+                                 uint32_t N_tot, uint32_t head_dim, uint32_t ring_cap,
+                                 hipStream_t stream) {
+    uint32_t total = N_tot * head_dim;
+    if (total == 0u) return;
+    k_kv_write_f16_batched<<<(total + 255u) / 256u, 256u, 0, stream>>>(
+        src, kv_ptrs, d_slots, d_pos, N_tot, head_dim, ring_cap);
+}
+
+void launch_copy_to_ring_f32_batched(const float* src, float* const* ring_ptrs,
+                                     const int32_t* d_slots, const int32_t* d_pos,
+                                     uint32_t N_tot, uint32_t row_elems, uint32_t ring_cap,
+                                     hipStream_t stream) {
+    uint32_t total = N_tot * row_elems;
+    if (total == 0u || ring_cap == 0u) return;
+    k_copy_to_ring_f32_batched<<<(total + 255u) / 256u, 256u, 0, stream>>>(
+        src, ring_ptrs, d_slots, d_pos, N_tot, row_elems, ring_cap);
+}
+
+void launch_comp_group_reduce_batched(float* const* raw_kv_ptrs, float* const* raw_score_ptrs,
+                                      const float* norm_w, uint16_t* const* comp_kv_ptrs,
+                                      float* comp_tmp_kv, const int32_t* d_slots, const int32_t* d_pos,
+                                      uint32_t N_tot, uint32_t ratio, uint32_t head_dim,
+                                      float eps, uint32_t raw_cap, hipStream_t stream) {
+    if (N_tot == 0u || head_dim == 0u || ratio == 0u) return;
+    k_comp_group_reduce_batched<<<N_tot, head_dim, 0, stream>>>(
+        raw_kv_ptrs, raw_score_ptrs, norm_w, comp_kv_ptrs, comp_tmp_kv,
+        d_slots, d_pos, N_tot, ratio, head_dim, eps, raw_cap);
+}
+
+void launch_comp_finish_batched(float* comp_tmp_kv, float* idx_k_tmp,
+                                uint16_t* const* comp_kv_ptrs, uint16_t* const* comp_ik_ptrs,
+                                const int32_t* d_slots, const int32_t* d_pos,
+                                uint32_t N_tot, uint32_t ratio,
+                                uint32_t head_dim, uint32_t idx_dim,
+                                uint32_t n_rot, float freq_base, hipStream_t stream) {
+    uint32_t threads = std::max(head_dim, idx_dim);
+    if (N_tot == 0u || threads == 0u || ratio == 0u) return;
+    k_comp_finish_batched<<<N_tot, threads, 0, stream>>>(
+        comp_tmp_kv, idx_k_tmp, comp_kv_ptrs, comp_ik_ptrs,
+        d_slots, d_pos, N_tot, ratio, head_dim, idx_dim, n_rot, freq_base);
+}
+
+void launch_indexer_score_topk_batched(const float* idx_q, uint16_t* const* comp_ik_ptrs,
+                                       const float* idx_w, float* scratch_scores, int32_t* out_topk,
+                                       const int32_t* d_slots, const int32_t* d_pos,
+                                       uint32_t N_tot, uint32_t max_comp,
+                                       uint32_t n_idx_head, uint32_t idx_dim, uint32_t ratio,
+                                       uint32_t top_k, float iw_scale, hipStream_t stream) {
+    if (N_tot == 0u || top_k == 0u || max_comp == 0u) return;
+    uint32_t gx = std::min<uint32_t>(max_comp, 256u);
+    dim3 sgrid(gx, N_tot);
+    k_indexer_score_batched<<<sgrid, 256u, 0, stream>>>(
+        idx_q, comp_ik_ptrs, idx_w, scratch_scores, d_slots, d_pos,
+        N_tot, max_comp, n_idx_head, idx_dim, ratio, iw_scale);
+    k_indexer_select_topk_batched<<<N_tot, 256u, 0, stream>>>(
+        scratch_scores, out_topk, d_pos, N_tot, ratio, max_comp, top_k);
+}
+
+void launch_mqa_sink_attn_batched(const float* q, uint16_t* const* kv_ptrs,
+                                  uint16_t* const* comp_kv_ptrs, const int32_t* topk_sel,
+                                  const float* sinks, float* out,
+                                  const int32_t* d_slots, const int32_t* d_pos,
+                                  uint32_t N_tot, uint32_t n_heads, uint32_t head_dim,
+                                  uint32_t sliding_window, uint32_t n_comp_sel,
+                                  float scale, uint32_t kv_ring_cap, hipStream_t stream) {
+    if (N_tot == 0u || n_heads == 0u || head_dim == 0u) return;
+    dim3 grid(n_heads, N_tot);
+    if (head_dim == 512u) {
+        k_mqa_sink_attn_batched_hd512<<<grid, 256u, 0, stream>>>(
+            q, kv_ptrs, comp_kv_ptrs, topk_sel, sinks, out, d_slots, d_pos,
+            N_tot, n_heads, sliding_window, n_comp_sel, scale, kv_ring_cap);
+        return;
+    }
+    k_mqa_sink_attn_batched_gen<<<grid, head_dim, 0, stream>>>(
+        q, kv_ptrs, comp_kv_ptrs, topk_sel, sinks, out, d_slots, d_pos,
+        N_tot, n_heads, head_dim, sliding_window, n_comp_sel, scale, kv_ring_cap);
+}
+
+void launch_hc_mean_to_tap_bf16_batched(const uint16_t* streams, float* const* taps_ptrs,
+                                        const int32_t* d_slots, const int32_t* d_tap_rows,
+                                        uint32_t N_tot, uint32_t D, uint32_t hc,
+                                        uint32_t n_taps, uint32_t tap_idx, hipStream_t stream) {
+    uint32_t total = N_tot * D;
+    if (total == 0u) return;
+    k_hc_mean_to_tap_bf16_batched<<<(total + 255u) / 256u, 256u, 0, stream>>>(
+        streams, taps_ptrs, d_slots, d_tap_rows, N_tot, D, hc, n_taps, tap_idx);
+}
+
 void launch_add_f32(float* dst, const float* src, uint32_t n, hipStream_t stream) {
     if (n == 0u) return;
     k_add_f32<<<(n + 255u) / 256u, 256u, 0, stream>>>(dst, src, n);
@@ -1817,6 +2243,10 @@ void launch_bf16_to_f32(const uint16_t* src, float* dst, size_t n, hipStream_t s
 void launch_f16_to_f32(const uint16_t* src, float* dst, size_t n, hipStream_t stream) {
     if (n == 0u) return;
     k_f16_to_f32_vec<<<(uint32_t)((n + 255u) / 256u), 256u, 0, stream>>>(src, dst, n);
+}
+
+uint64_t get_ds41_rocm_scratch_generation() {
+    return get_ds_scratch().generation;
 }
 
 void release_ds41_rocm_scratch() {

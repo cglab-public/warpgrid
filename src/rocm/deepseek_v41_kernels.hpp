@@ -127,6 +127,54 @@ void launch_markov_bias_add_bf16(const float* base_logits, const uint16_t* w1_bf
                                  float* out_logits, uint32_t V, uint32_t R, uint32_t V_w1,
                                  hipStream_t stream);
 
+void launch_rope_partial_batched(float* x, const int32_t* d_pos, uint32_t N_tot,
+                                 uint32_t n_heads, uint32_t head_dim, uint32_t n_nope,
+                                 uint32_t n_rot, uint32_t inverse, float freq_base,
+                                 hipStream_t stream);
+
+void launch_kv_write_f16_batched(const float* src, uint16_t* const* kv_ptrs,
+                                 const int32_t* d_slots, const int32_t* d_pos,
+                                 uint32_t N_tot, uint32_t head_dim, uint32_t ring_cap,
+                                 hipStream_t stream);
+
+void launch_copy_to_ring_f32_batched(const float* src, float* const* ring_ptrs,
+                                     const int32_t* d_slots, const int32_t* d_pos,
+                                     uint32_t N_tot, uint32_t row_elems, uint32_t ring_cap,
+                                     hipStream_t stream);
+
+void launch_comp_group_reduce_batched(float* const* raw_kv_ptrs, float* const* raw_score_ptrs,
+                                      const float* norm_w, uint16_t* const* comp_kv_ptrs,
+                                      float* comp_tmp_kv, const int32_t* d_slots, const int32_t* d_pos,
+                                      uint32_t N_tot, uint32_t ratio, uint32_t head_dim,
+                                      float eps, uint32_t raw_cap, hipStream_t stream);
+
+void launch_comp_finish_batched(float* comp_tmp_kv, float* idx_k_tmp,
+                                uint16_t* const* comp_kv_ptrs, uint16_t* const* comp_ik_ptrs,
+                                const int32_t* d_slots, const int32_t* d_pos,
+                                uint32_t N_tot, uint32_t ratio,
+                                uint32_t head_dim, uint32_t idx_dim,
+                                uint32_t n_rot, float freq_base, hipStream_t stream);
+
+void launch_indexer_score_topk_batched(const float* idx_q, uint16_t* const* comp_ik_ptrs,
+                                       const float* idx_w, float* scratch_scores, int32_t* out_topk,
+                                       const int32_t* d_slots, const int32_t* d_pos,
+                                       uint32_t N_tot, uint32_t max_comp,
+                                       uint32_t n_idx_head, uint32_t idx_dim, uint32_t ratio,
+                                       uint32_t top_k, float iw_scale, hipStream_t stream);
+
+void launch_mqa_sink_attn_batched(const float* q, uint16_t* const* kv_ptrs,
+                                  uint16_t* const* comp_kv_ptrs, const int32_t* topk_sel,
+                                  const float* sinks, float* out,
+                                  const int32_t* d_slots, const int32_t* d_pos,
+                                  uint32_t N_tot, uint32_t n_heads, uint32_t head_dim,
+                                  uint32_t sliding_window, uint32_t n_comp_sel,
+                                  float scale, uint32_t kv_ring_cap, hipStream_t stream);
+
+void launch_hc_mean_to_tap_bf16_batched(const uint16_t* streams, float* const* taps_ptrs,
+                                        const int32_t* d_slots, const int32_t* d_tap_rows,
+                                        uint32_t N_tot, uint32_t D, uint32_t hc,
+                                        uint32_t n_taps, uint32_t tap_idx, hipStream_t stream);
+
 void launch_add_f32(float* dst, const float* src, uint32_t n, hipStream_t stream);
 void launch_zero_f32(float* dst, uint32_t n, hipStream_t stream);
 void launch_copy_to_ring_f32(const float* src, float* ring_dst, uint32_t T, uint32_t start_pos,
@@ -134,6 +182,8 @@ void launch_copy_to_ring_f32(const float* src, float* ring_dst, uint32_t T, uint
 void launch_f32_to_bf16(const float* src, uint16_t* dst, size_t n, hipStream_t stream);
 void launch_bf16_to_f32(const uint16_t* src, float* dst, size_t n, hipStream_t stream);
 void launch_f16_to_f32(const uint16_t* src, float* dst, size_t n, hipStream_t stream);
+uint64_t get_ds41_rocm_scratch_generation();
+
 void release_ds41_rocm_scratch();
 
 }

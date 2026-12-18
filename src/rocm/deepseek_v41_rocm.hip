@@ -193,9 +193,22 @@ struct DeepSeekV41Model::Impl {
 
     int32_t* d_tokens = nullptr;
     int32_t* d_pos = nullptr;
+    int32_t* d_batch_slots = nullptr;
+    int32_t* d_batch_pos = nullptr;
+    int32_t* d_batch_tap_rows = nullptr;
+    std::vector<uint16_t**> d_kv_ptrs;
+    std::vector<uint16_t**> d_comp_kv_ptrs;
+    std::vector<uint16_t**> d_comp_ik_ptrs;
+    std::vector<float**> d_raw_comp_kv_ptrs;
+    std::vector<float**> d_raw_comp_score_ptrs;
+    std::vector<int32_t*> d_batch_topk_sel;
+    float** d_taps_ptrs = nullptr;
     std::unordered_map<int, hipGraphExec_t> decode_graphs;
     std::unordered_map<int, int> decode_graph_warmup;
-    uint64_t decode_graph_scratch_gen = 0ull;
+    std::unordered_map<int, hipGraphExec_t> batch_graphs;
+    std::unordered_map<int, int> batch_graph_warmup;
+    uint64_t decode_graph_exl3_gen = 0ull;
+    uint64_t decode_graph_ds41_gen = 0ull;
     float* d_embed = nullptr;
     uint16_t* d_streams = nullptr;
     uint16_t* d_streams_alt = nullptr;
@@ -261,6 +274,10 @@ struct DeepSeekV41Model::Impl {
             if (kv.second) (void)hipGraphExecDestroy(kv.second);
         }
         decode_graphs.clear();
+        for (auto& kv : batch_graphs) {
+            if (kv.second) (void)hipGraphExecDestroy(kv.second);
+        }
+        batch_graphs.clear();
         rocm_exl3::release_exl3_rocm_scratch();
         rocm_ds41::release_ds41_rocm_scratch();
         for (void* p : owned_allocs) {
@@ -968,6 +985,276 @@ struct DeepSeekV41Model::Impl {
         rocm_ds41::launch_argmax_batch(d_logits, d_argmax, 1u, (uint32_t)cfg.vocab_size, stream);
     }
 
+    void invalidate_graphs_if_scratch_changed() {
+        uint64_t eg = rocm_exl3::get_exl3_rocm_scratch_generation();
+        uint64_t dg = rocm_ds41::get_ds41_rocm_scratch_generation();
+        if (eg != decode_graph_exl3_gen || dg != decode_graph_ds41_gen) {
+            for (auto& kv : decode_graphs) {
+                if (kv.second) (void)hipGraphExecDestroy(kv.second);
+            }
+            decode_graphs.clear();
+            decode_graph_warmup.clear();
+            for (auto& kv : batch_graphs) {
+                if (kv.second) (void)hipGraphExecDestroy(kv.second);
+            }
+            batch_graphs.clear();
+            batch_graph_warmup.clear();
+            decode_graph_exl3_gen = eg;
+            decode_graph_ds41_gen = dg;
+        }
+    }
+
+    void run_batched_forward_body(const DeepSeekConfig& cfg, uint32_t N_tot, float router_top_p, int router_min_k) {
+        const uint32_t D = (uint32_t)cfg.hidden_size;
+        const uint32_t hc = (uint32_t)cfg.hc_mult;
+        const uint32_t H = (uint32_t)cfg.num_attention_heads;
+        const uint32_t HD = (uint32_t)cfg.head_dim;
+        const uint32_t n_rot = (uint32_t)cfg.n_rot;
+        const uint32_t n_nope = HD - n_rot;
+        const float attn_scale = 1.0f / std::sqrt((float)HD);
+
+        uint16_t* sa = d_streams;
+        uint16_t* sb = d_streams_alt;
+
+        rocm_ds41::launch_embed_lookup_bf16(reinterpret_cast<const uint16_t*>(tok_embd.ptr), d_tokens, d_embed,
+                                            N_tot, D, (uint32_t)cfg.vocab_size, stream);
+        rocm_ds41::launch_mhc_expand_bf16(d_embed, sa, N_tot, D, hc, stream);
+
+        uint32_t tap_cursor = 0u;
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            const auto& lw = layers[(size_t)l];
+            if (has_dspark && d_taps_ptrs && tap_cursor < (uint32_t)dspark_tap_layers.size() && dspark_tap_layers[tap_cursor] == l) {
+                rocm_ds41::launch_hc_mean_to_tap_bf16_batched(sa, d_taps_ptrs, d_batch_slots, d_batch_tap_rows,
+                                                              N_tot, D, hc, (uint32_t)dspark_n_taps, tap_cursor, stream);
+                ++tap_cursor;
+            }
+            rocm_ds41::launch_rmsnorm_inv_bf16(sa, d_inv_rms, N_tot, hc * D, cfg.rms_norm_eps, stream);
+            rocm_ds41::launch_bf16_linear_xbf16_f32(sa, reinterpret_cast<const uint16_t*>(lw.hc_attn_fn.ptr),
+                                                    d_hc_raw, N_tot, lw.hc_attn_fn.rows, lw.hc_attn_fn.cols, stream);
+            rocm_ds41::launch_hc_mixes(d_hc_raw, lw.hc_attn_scale, lw.hc_attn_base,
+                                       d_hc_pre_attn, d_hc_post, d_hc_comb,
+                                       N_tot, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, stream, d_inv_rms);
+            if (l > 0) {
+                rocm_ds41::launch_hc_pre_bf16(sa, d_hc_pre_ffn, d_hidden, N_tot, D, hc, stream);
+            } else {
+                rocm_ds41::launch_bf16_stream0_to_f32(sa, d_hidden, N_tot, D, hc, stream);
+            }
+
+            int comp_ratio = cfg.compress_ratio_for(l);
+            float freq_base_l = (comp_ratio > 0) ? cfg.compress_rope_freq_base : cfg.rope_freq_base;
+
+            if (lw.wq_a.is_exl3 && lw.wkv.is_exl3) {
+                uint16_t* xh_a = reinterpret_cast<uint16_t*>(d_xh);
+                uint16_t* xh_b = xh_a + (size_t)N_tot * D;
+                rocm_exl3::launch_rmsnorm_hadamard128_pre_dual_f16(
+                    d_hidden, lw.attn_norm, lw.wq_a.exl3_suh, lw.wkv.exl3_suh,
+                    xh_a, xh_b, d_norm, N_tot, D, cfg.rms_norm_eps, stream);
+                rocm_exl3::launch_exl3_gemv_from_xh_f16(xh_a, lw.wq_a.ptr, lw.wq_a.exl3_svh, d_qa,
+                                                        N_tot, lw.wq_a.rows, lw.wq_a.cols, lw.wq_a.exl3_bits_x2, stream, lw.wq_a.exl3_n_major);
+                rocm_exl3::launch_exl3_gemv_from_xh_f16(xh_b, lw.wkv.ptr, lw.wkv.exl3_svh, d_kv,
+                                                        N_tot, lw.wkv.rows, lw.wkv.cols, lw.wkv.exl3_bits_x2, stream, lw.wkv.exl3_n_major);
+            } else {
+                rocm_ds41::launch_rmsnorm(d_hidden, lw.attn_norm, d_norm, N_tot, D, cfg.rms_norm_eps, stream);
+                run_linear(lw.wq_a, d_norm, d_qa, N_tot);
+                run_linear(lw.wkv, d_norm, d_kv, N_tot);
+            }
+            rocm_ds41::launch_rmsnorm(d_qa, lw.q_norm, d_qa, N_tot, (uint32_t)cfg.q_lora_rank, cfg.rms_norm_eps, stream);
+            run_linear(lw.wq_b, d_qa, d_q, N_tot);
+            if (n_rot >= 2u) {
+                rocm_ds41::launch_rope_partial_batched(d_q, d_batch_pos, N_tot, H, HD, n_nope, n_rot, 0u, freq_base_l, stream);
+            }
+
+            rocm_ds41::launch_rmsnorm(d_kv, lw.kv_norm, d_kv, N_tot, HD, cfg.rms_norm_eps, stream);
+            if (n_rot >= 2u) {
+                rocm_ds41::launch_rope_partial_batched(d_kv, d_batch_pos, N_tot, 1u, HD, n_nope, n_rot, 0u, freq_base_l, stream);
+            }
+            rocm_ds41::launch_kv_write_f16_batched(d_kv, d_kv_ptrs[(size_t)l], d_batch_slots, d_batch_pos,
+                                                   N_tot, HD, (uint32_t)max_seq, stream);
+
+            int src_kv_l = (l < (int)cfg.kv_src.size() && cfg.kv_src[(size_t)l] >= 0) ? cfg.kv_src[(size_t)l] : l;
+            if (comp_ratio > 0 && src_kv_l == l && lw.comp_wkv.valid() &&
+                d_raw_comp_kv_ptrs[(size_t)l] && d_comp_kv_ptrs[(size_t)l]) {
+                run_linear(lw.comp_wkv, d_norm, d_comp_tmp_kv, N_tot);
+                rocm_ds41::launch_copy_to_ring_f32_batched(d_comp_tmp_kv, d_raw_comp_kv_ptrs[(size_t)l],
+                                                           d_batch_slots, d_batch_pos, N_tot, HD, (uint32_t)max_seq, stream);
+                if (comp_ratio > 1 && lw.comp_wgate.valid() && d_raw_comp_score_ptrs[(size_t)l]) {
+                    run_linear(lw.comp_wgate, d_norm, d_comp_tmp_score, N_tot);
+                    rocm_ds41::launch_copy_to_ring_f32_batched(d_comp_tmp_score, d_raw_comp_score_ptrs[(size_t)l],
+                                                               d_batch_slots, d_batch_pos, N_tot, HD, (uint32_t)max_seq, stream);
+                }
+                rocm_ds41::launch_comp_group_reduce_batched(
+                    d_raw_comp_kv_ptrs[(size_t)l],
+                    (comp_ratio > 1) ? d_raw_comp_score_ptrs[(size_t)l] : nullptr,
+                    lw.comp_norm, d_comp_kv_ptrs[(size_t)l], d_comp_tmp_kv,
+                    d_batch_slots, d_batch_pos, N_tot, (uint32_t)comp_ratio, HD, cfg.rms_norm_eps, (uint32_t)max_seq, stream);
+                if (lw.idx_k.valid() && d_comp_ik_ptrs[(size_t)l]) {
+                    run_linear(lw.idx_k, d_comp_tmp_kv, d_idx_k_tmp, N_tot);
+                    if (lw.idx_k_norm) {
+                        rocm_ds41::launch_rmsnorm(d_idx_k_tmp, lw.idx_k_norm, d_idx_k_tmp, N_tot,
+                                                  (uint32_t)cfg.index_head_dim, cfg.rms_norm_eps, stream);
+                    }
+                }
+                rocm_ds41::launch_comp_finish_batched(
+                    d_comp_tmp_kv, lw.idx_k.valid() ? d_idx_k_tmp : nullptr,
+                    d_comp_kv_ptrs[(size_t)l], d_comp_ik_ptrs[(size_t)l],
+                    d_batch_slots, d_batch_pos, N_tot, (uint32_t)comp_ratio, HD,
+                    (uint32_t)cfg.index_head_dim, n_rot, freq_base_l, stream);
+            }
+
+            int topk_layer = (l < (int)cfg.topk_src.size() && cfg.topk_src[(size_t)l] >= 0) ? cfg.topk_src[(size_t)l] : l;
+            if (comp_ratio > 0 && d_comp_kv_ptrs[(size_t)src_kv_l] && d_batch_topk_sel[(size_t)topk_layer]) {
+                uint32_t max_comp = (uint32_t)((max_seq + comp_ratio - 1) / comp_ratio);
+                if (topk_layer == l && lw.idx_q_b.valid() && lw.idx_proj.valid()) {
+                    run_linear(lw.idx_q_b, d_qa, d_idx_q, N_tot);
+                    if (n_rot >= 2u) {
+                        uint32_t iq_nope = (uint32_t)std::max(0, cfg.index_head_dim - cfg.n_rot);
+                        rocm_ds41::launch_rope_partial_batched(d_idx_q, d_batch_pos, N_tot,
+                                                               (uint32_t)cfg.index_head_count, (uint32_t)cfg.index_head_dim,
+                                                               iq_nope, n_rot, 0u, freq_base_l, stream);
+                    }
+                    run_linear(lw.idx_proj, d_norm, d_idx_w, N_tot);
+                    rocm_ds41::launch_indexer_score_topk_batched(
+                        d_idx_q, d_comp_ik_ptrs[(size_t)src_kv_l], d_idx_w, d_idx_scores, d_batch_topk_sel[(size_t)l],
+                        d_batch_slots, d_batch_pos, N_tot, max_comp,
+                        (uint32_t)cfg.index_head_count, (uint32_t)cfg.index_head_dim,
+                        (uint32_t)comp_ratio, (uint32_t)cfg.index_topk,
+                        1.0f / std::sqrt((float)(cfg.index_head_dim * cfg.index_head_count)), stream);
+                }
+                rocm_ds41::launch_mqa_sink_attn_batched(
+                    d_q, d_kv_ptrs[(size_t)l], d_comp_kv_ptrs[(size_t)src_kv_l], d_batch_topk_sel[(size_t)topk_layer],
+                    lw.attn_sinks, d_attn_out, d_batch_slots, d_batch_pos, N_tot, H, HD,
+                    (uint32_t)cfg.sliding_window, (uint32_t)cfg.index_topk, attn_scale, (uint32_t)max_seq, stream);
+            } else {
+                rocm_ds41::launch_mqa_sink_attn_batched(
+                    d_q, d_kv_ptrs[(size_t)l], nullptr, nullptr,
+                    lw.attn_sinks, d_attn_out, d_batch_slots, d_batch_pos, N_tot, H, HD,
+                    (uint32_t)cfg.sliding_window, 0u, attn_scale, (uint32_t)max_seq, stream);
+            }
+
+            if (n_rot >= 2u) {
+                rocm_ds41::launch_rope_partial_batched(d_attn_out, d_batch_pos, N_tot, H, HD, n_nope, n_rot, 1u, freq_base_l, stream);
+            }
+
+            if (lw.wo_a.valid() && lw.wo_b.valid()) {
+                if (lw.wo_a.groups > 1u && lw.wo_a.is_exl3) {
+                    rocm_exl3::launch_exl3_grouped_gemv(
+                        d_attn_out, lw.wo_a.ptr, lw.wo_a.exl3_suh, lw.wo_a.exl3_svh, d_xh, d_wo_mid,
+                        N_tot, lw.wo_a.groups, lw.wo_a.rows, lw.wo_a.cols,
+                        lw.wo_a.exl3_bits_x2, lw.wo_a.group_stride_bytes, stream, lw.wo_a.exl3_n_major);
+                } else {
+                    run_linear(lw.wo_a, d_attn_out, d_wo_mid, N_tot);
+                }
+                run_linear(lw.wo_b, d_wo_mid, d_sub, N_tot);
+            } else {
+                run_linear(lw.wo_b, d_attn_out, d_sub, N_tot);
+            }
+            rocm_ds41::launch_hc_post_bf16(d_sub, sa, d_hc_post, d_hc_comb, sb, N_tot, D, hc, stream);
+            std::swap(sa, sb);
+
+            rocm_ds41::launch_rmsnorm_inv_bf16(sa, d_inv_rms, N_tot, hc * D, cfg.rms_norm_eps, stream);
+            rocm_ds41::launch_bf16_linear_xbf16_f32(sa, reinterpret_cast<const uint16_t*>(lw.hc_ffn_fn.ptr),
+                                                    d_hc_raw, N_tot, lw.hc_ffn_fn.rows, lw.hc_ffn_fn.cols, stream);
+            rocm_ds41::launch_hc_mixes(d_hc_raw, lw.hc_ffn_scale, lw.hc_ffn_base,
+                                       d_hc_pre_ffn, d_hc_post, d_hc_comb,
+                                       N_tot, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, stream, d_inv_rms);
+            rocm_ds41::launch_hc_pre_bf16(sa, d_hc_pre_attn, d_hidden, N_tot, D, hc, stream);
+            rocm_ds41::launch_rmsnorm(d_hidden, lw.ffn_norm, d_norm, N_tot, D, cfg.rms_norm_eps, stream);
+
+            if (lw.ffn_gate_dense.valid()) {
+                rocm_exl3::launch_exl3_dense_gate_up_swiglu(
+                    d_norm,
+                    lw.ffn_gate_dense.ptr, lw.ffn_gate_dense.exl3_suh, lw.ffn_gate_dense.exl3_svh, lw.ffn_gate_dense.exl3_bits_x2,
+                    lw.ffn_up_dense.ptr, lw.ffn_up_dense.exl3_suh, lw.ffn_up_dense.exl3_svh, lw.ffn_up_dense.exl3_bits_x2,
+                    d_xh, d_shexp_g, d_shexp_u, d_shexp_act,
+                    N_tot, lw.ffn_gate_dense.rows, D, cfg.swiglu_clamp_shexp, stream,
+                    lw.ffn_gate_dense.exl3_n_major);
+                run_linear(lw.ffn_down_dense, d_shexp_act, d_sub, N_tot);
+            } else {
+                run_linear(lw.router_w, d_norm, d_router_logits, N_tot);
+                rocm_ds41::launch_router_sqrtsoftplus_topk(
+                    d_router_logits, lw.router_bias, d_topk_ids, d_topk_w,
+                    N_tot, (uint32_t)cfg.n_routed_experts, (uint32_t)cfg.num_experts_per_tok,
+                    lw.router_bias ? 1u : 0u, cfg.route_scale, stream, router_top_p, (uint32_t)router_min_k);
+                rocm_exl3::launch_exl3_moe_gate_up_swiglu(
+                    d_norm,
+                    lw.ffn_gate_exps.ptr, lw.ffn_gate_exps.exl3_suh, lw.ffn_gate_exps.exl3_svh,
+                    lw.ffn_gate_exps.exl3_bits_x2, lw.ffn_gate_exps.group_stride_bytes,
+                    lw.ffn_up_exps.ptr, lw.ffn_up_exps.exl3_suh, lw.ffn_up_exps.exl3_svh,
+                    lw.ffn_up_exps.exl3_bits_x2, lw.ffn_up_exps.group_stride_bytes,
+                    d_topk_ids, d_xh, d_moe_act,
+                    N_tot, (uint32_t)cfg.num_experts_per_tok, lw.ffn_gate_exps.rows, D,
+                    lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, stream,
+                    d_moe_gtmp, d_moe_utmp, lw.ffn_gate_exps.exl3_n_major);
+                rocm_exl3::launch_exl3_moe_down_accum(
+                    d_moe_act,
+                    lw.ffn_down_exps.ptr, lw.ffn_down_exps.exl3_suh, lw.ffn_down_exps.exl3_svh,
+                    lw.ffn_down_exps.exl3_bits_x2, lw.ffn_down_exps.group_stride_bytes,
+                    d_topk_ids, d_topk_w, d_xh, d_sub,
+                    N_tot, (uint32_t)cfg.num_experts_per_tok, D, lw.ffn_down_exps.cols,
+                    lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, stream,
+                    lw.ffn_down_exps.exl3_n_major, true);
+                if (lw.shexp_gate.valid() && lw.shexp_up.valid() && lw.shexp_down.valid()) {
+                    rocm_exl3::launch_exl3_dense_gate_up_swiglu(
+                        d_norm,
+                        lw.shexp_gate.ptr, lw.shexp_gate.exl3_suh, lw.shexp_gate.exl3_svh, lw.shexp_gate.exl3_bits_x2,
+                        lw.shexp_up.ptr, lw.shexp_up.exl3_suh, lw.shexp_up.exl3_svh, lw.shexp_up.exl3_bits_x2,
+                        d_xh, d_shexp_g, d_shexp_u, d_shexp_act,
+                        N_tot, lw.shexp_gate.rows, D, cfg.swiglu_clamp_shexp, stream,
+                        lw.shexp_gate.exl3_n_major);
+                    run_linear(lw.shexp_down, d_shexp_act, d_shexp_out, N_tot);
+                    rocm_ds41::launch_add_f32(d_sub, d_shexp_out, N_tot * D, stream);
+                }
+            }
+            rocm_ds41::launch_hc_post_bf16(d_sub, sa, d_hc_post, d_hc_comb, sb, N_tot, D, hc, stream);
+            std::swap(sa, sb);
+        }
+
+        rocm_ds41::launch_hc_pre_bf16(sa, d_hc_pre_ffn, d_hidden, N_tot, D, hc, stream);
+        rocm_ds41::launch_rmsnorm(d_hidden, output_norm, d_norm, N_tot, D, cfg.rms_norm_eps, stream);
+        run_linear(lm_head, d_norm, d_logits, N_tot);
+        rocm_ds41::launch_argmax_batch(d_logits, d_argmax, N_tot, (uint32_t)cfg.vocab_size, stream);
+    }
+
+    void run_batched_forward(const DeepSeekConfig& cfg,
+                             const int32_t* h_toks, const int32_t* h_slots,
+                             const int32_t* h_pos, const int32_t* h_tap_rows,
+                             uint32_t N_tot, float router_top_p, int router_min_k,
+                             bool allow_graph) {
+        invalidate_graphs_if_scratch_changed();
+        hip_check(hipMemcpyAsync(d_tokens, h_toks, (size_t)N_tot * sizeof(int32_t), hipMemcpyHostToDevice, stream), "bg_tok");
+        hip_check(hipMemcpyAsync(d_batch_slots, h_slots, (size_t)N_tot * sizeof(int32_t), hipMemcpyHostToDevice, stream), "bg_slot");
+        hip_check(hipMemcpyAsync(d_batch_pos, h_pos, (size_t)N_tot * sizeof(int32_t), hipMemcpyHostToDevice, stream), "bg_pos");
+        hip_check(hipMemcpyAsync(d_batch_tap_rows, h_tap_rows, (size_t)N_tot * sizeof(int32_t), hipMemcpyHostToDevice, stream), "bg_trow");
+
+        if (allow_graph && N_tot <= 8u) {
+            int key = (int)N_tot;
+            auto it = batch_graphs.find(key);
+            if (it != batch_graphs.end() && it->second) {
+                hip_check(hipGraphLaunch(it->second, stream), "batch_hipGraphLaunch");
+                return;
+            }
+            if (batch_graph_warmup[key] == 0) {
+                run_batched_forward_body(cfg, N_tot, router_top_p, router_min_k);
+                invalidate_graphs_if_scratch_changed();
+                batch_graph_warmup[key] = 1;
+                return;
+            }
+            hipGraph_t graph = nullptr;
+            hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "batch_beginCapture");
+            run_batched_forward_body(cfg, N_tot, router_top_p, router_min_k);
+            hip_check(hipStreamEndCapture(stream, &graph), "batch_endCapture");
+            hipGraphExec_t exec = nullptr;
+            hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "batch_instantiate");
+            (void)hipGraphDestroy(graph);
+            batch_graphs[key] = exec;
+            decode_graph_exl3_gen = rocm_exl3::get_exl3_rocm_scratch_generation();
+            decode_graph_ds41_gen = rocm_ds41::get_ds41_rocm_scratch_generation();
+            hip_check(hipGraphLaunch(exec, stream), "batch_hipGraphLaunch_first");
+            return;
+        }
+        run_batched_forward_body(cfg, N_tot, router_top_p, router_min_k);
+    }
+
     void dispatch_forward_rows(const DeepSeekConfig& cfg, EngramTable& engram,
                                const int32_t* h_tokens, int T, int start_pos, int slot_id,
                                float router_top_p, int router_min_k, bool compute_logits,
@@ -1201,6 +1488,9 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
 
     impl_->d_tokens = impl_->alloc_dev<int32_t>(Tmax);
     impl_->d_pos = impl_->alloc_dev<int32_t>(1);
+    impl_->d_batch_slots = impl_->alloc_dev<int32_t>(Tmax);
+    impl_->d_batch_pos = impl_->alloc_dev<int32_t>(Tmax);
+    impl_->d_batch_tap_rows = impl_->alloc_dev<int32_t>(Tmax);
     impl_->d_embed = impl_->alloc_dev<float>(Tmax * D);
     impl_->d_streams = impl_->alloc_dev<uint16_t>(Tmax * hc * D);
     impl_->d_streams_alt = impl_->alloc_dev<uint16_t>(Tmax * hc * D);
@@ -1282,6 +1572,52 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                 sc.topk_sel[(size_t)l] = impl_->alloc_dev<int32_t>(Tmax * (size_t)cfg.index_topk);
             }
         }
+    }
+
+    impl_->d_kv_ptrs.assign((size_t)cfg.num_hidden_layers, nullptr);
+    impl_->d_comp_kv_ptrs.assign((size_t)cfg.num_hidden_layers, nullptr);
+    impl_->d_comp_ik_ptrs.assign((size_t)cfg.num_hidden_layers, nullptr);
+    impl_->d_raw_comp_kv_ptrs.assign((size_t)cfg.num_hidden_layers, nullptr);
+    impl_->d_raw_comp_score_ptrs.assign((size_t)cfg.num_hidden_layers, nullptr);
+    impl_->d_batch_topk_sel.assign((size_t)cfg.num_hidden_layers, nullptr);
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        std::vector<uint16_t*> h_kv((size_t)impl_->n_slots);
+        for (int s = 0; s < impl_->n_slots; ++s) h_kv[(size_t)s] = impl_->slots[(size_t)s].kv_f16[(size_t)l];
+        impl_->d_kv_ptrs[(size_t)l] = impl_->alloc_dev<uint16_t*>((size_t)impl_->n_slots);
+        hip_check(hipMemcpy(impl_->d_kv_ptrs[(size_t)l], h_kv.data(), (size_t)impl_->n_slots * sizeof(uint16_t*), hipMemcpyHostToDevice), "kv_ptrs");
+
+        int r = cfg.compress_ratio_for(l);
+        int src_kv_l = (l < (int)cfg.kv_src.size() && cfg.kv_src[(size_t)l] >= 0) ? cfg.kv_src[(size_t)l] : l;
+        if (r > 0 && src_kv_l == l) {
+            std::vector<uint16_t*> h_ckv((size_t)impl_->n_slots), h_cik((size_t)impl_->n_slots);
+            std::vector<float*> h_rkv((size_t)impl_->n_slots), h_rsc((size_t)impl_->n_slots);
+            for (int s = 0; s < impl_->n_slots; ++s) {
+                h_ckv[(size_t)s] = impl_->slots[(size_t)s].comp_kv_f16[(size_t)l];
+                h_cik[(size_t)s] = impl_->slots[(size_t)s].comp_ik_f16[(size_t)l];
+                h_rkv[(size_t)s] = impl_->slots[(size_t)s].raw_comp_kv[(size_t)l];
+                h_rsc[(size_t)s] = impl_->slots[(size_t)s].raw_comp_score[(size_t)l];
+            }
+            impl_->d_comp_kv_ptrs[(size_t)l] = impl_->alloc_dev<uint16_t*>((size_t)impl_->n_slots);
+            impl_->d_comp_ik_ptrs[(size_t)l] = impl_->alloc_dev<uint16_t*>((size_t)impl_->n_slots);
+            impl_->d_raw_comp_kv_ptrs[(size_t)l] = impl_->alloc_dev<float*>((size_t)impl_->n_slots);
+            hip_check(hipMemcpy(impl_->d_comp_kv_ptrs[(size_t)l], h_ckv.data(), (size_t)impl_->n_slots * sizeof(uint16_t*), hipMemcpyHostToDevice), "ckv_ptrs");
+            hip_check(hipMemcpy(impl_->d_comp_ik_ptrs[(size_t)l], h_cik.data(), (size_t)impl_->n_slots * sizeof(uint16_t*), hipMemcpyHostToDevice), "cik_ptrs");
+            hip_check(hipMemcpy(impl_->d_raw_comp_kv_ptrs[(size_t)l], h_rkv.data(), (size_t)impl_->n_slots * sizeof(float*), hipMemcpyHostToDevice), "rkv_ptrs");
+            if (r > 1) {
+                impl_->d_raw_comp_score_ptrs[(size_t)l] = impl_->alloc_dev<float*>((size_t)impl_->n_slots);
+                hip_check(hipMemcpy(impl_->d_raw_comp_score_ptrs[(size_t)l], h_rsc.data(), (size_t)impl_->n_slots * sizeof(float*), hipMemcpyHostToDevice), "rsc_ptrs");
+            }
+        }
+        int topk_l = (l < (int)cfg.topk_src.size() && cfg.topk_src[(size_t)l] >= 0) ? cfg.topk_src[(size_t)l] : l;
+        if (r > 0 && topk_l == l) {
+            impl_->d_batch_topk_sel[(size_t)l] = impl_->alloc_dev<int32_t>(Tmax * (size_t)cfg.index_topk);
+        }
+    }
+    if (impl_->has_dspark) {
+        std::vector<float*> h_tp((size_t)impl_->n_slots);
+        for (int s = 0; s < impl_->n_slots; ++s) h_tp[(size_t)s] = impl_->slots[(size_t)s].d_taps;
+        impl_->d_taps_ptrs = impl_->alloc_dev<float*>((size_t)impl_->n_slots);
+        hip_check(hipMemcpy(impl_->d_taps_ptrs, h_tp.data(), (size_t)impl_->n_slots * sizeof(float*), hipMemcpyHostToDevice), "taps_ptrs");
     }
 
     uint64_t fp = 0xcbf29ce484222325ULL;
@@ -1406,15 +1742,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
             sc.last_taps_len = 1;
         }
 
-        uint64_t cur_gen = rocm_exl3::get_exl3_rocm_scratch_generation();
-        if (cur_gen != impl_->decode_graph_scratch_gen) {
-            for (auto& kv : impl_->decode_graphs) {
-                if (kv.second) (void)hipGraphExecDestroy(kv.second);
-            }
-            impl_->decode_graphs.clear();
-            impl_->decode_graph_warmup.clear();
-            impl_->decode_graph_scratch_gen = cur_gen;
-        }
+        impl_->invalidate_graphs_if_scratch_changed();
 
         int32_t pos_i32 = start_pos;
         hip_check(hipMemcpyAsync(impl_->d_tokens, h_tokens, sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream), "g_tok");
@@ -1425,7 +1753,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
             hip_check(hipGraphLaunch(it->second, impl_->stream), "hipGraphLaunch");
         } else if (impl_->decode_graph_warmup[slot_id] == 0) {
             impl_->run_decode_t1_body(cfg, slot_id, router_top_p, router_min_k);
-            impl_->decode_graph_scratch_gen = rocm_exl3::get_exl3_rocm_scratch_generation();
+            impl_->invalidate_graphs_if_scratch_changed();
             impl_->decode_graph_warmup[slot_id] = 1;
         } else {
             hipGraph_t graph = nullptr;
@@ -1436,7 +1764,8 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
             hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "hipGraphInstantiate");
             (void)hipGraphDestroy(graph);
             impl_->decode_graphs[slot_id] = exec;
-            impl_->decode_graph_scratch_gen = rocm_exl3::get_exl3_rocm_scratch_generation();
+            impl_->decode_graph_exl3_gen = rocm_exl3::get_exl3_rocm_scratch_generation();
+            impl_->decode_graph_ds41_gen = rocm_ds41::get_ds41_rocm_scratch_generation();
             hip_check(hipGraphLaunch(exec, impl_->stream), "hipGraphLaunch_first");
         }
 
@@ -1469,6 +1798,28 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
 void DeepSeekV41Model::forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) {
     impl_->prefill_encoder_only = false;
     impl_->prefill_suffix_origin = 0;
+    if (!impl_->has_engram && tp_size <= 1 && T > 0 && T <= impl_->max_chunk && !profile_stages) {
+        auto& sc = impl_->slots[0];
+        if ((int)sc.token_hist.size() < start_pos + T) sc.token_hist.resize((size_t)(start_pos + T), 0);
+        std::vector<int32_t> h_slots((size_t)T, 0);
+        std::vector<int32_t> h_pos((size_t)T);
+        std::vector<int32_t> h_trows((size_t)T);
+        for (int i = 0; i < T; ++i) {
+            sc.token_hist[(size_t)(start_pos + i)] = h_tokens[i];
+            h_pos[(size_t)i] = start_pos + i;
+            h_trows[(size_t)i] = i;
+        }
+        sc.valid_len = std::max(sc.valid_len, start_pos + T);
+        if (impl_->has_dspark && sc.d_taps) {
+            sc.last_taps_start_pos = start_pos;
+            sc.last_taps_len = T;
+        }
+        impl_->run_batched_forward(cfg, h_tokens, h_slots.data(), h_pos.data(), h_trows.data(),
+                                   (uint32_t)T, router_top_p, router_min_k, use_cuda_graph);
+        hip_check(hipMemcpyAsync(h_out_tokens, impl_->d_argmax, (size_t)T * sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream), "verify_d2h");
+        hip_check(hipStreamSynchronize(impl_->stream), "verify_argmax_sync");
+        return;
+    }
     impl_->dispatch_forward_rows(cfg, engram, h_tokens, T, start_pos, 0, router_top_p, router_min_k, true, false, 0);
     rocm_ds41::launch_argmax_batch(impl_->d_logits, impl_->d_argmax, (uint32_t)T, (uint32_t)cfg.vocab_size, impl_->stream);
     hip_check(hipStreamSynchronize(impl_->stream), "verify_argmax_sync");
@@ -1480,6 +1831,35 @@ void DeepSeekV41Model::forward_batch_verify_greedy(
     int B, int L, int32_t* h_out_tokens) {
     impl_->prefill_encoder_only = false;
     impl_->prefill_suffix_origin = 0;
+    int N_tot = B * L;
+    if (!impl_->has_engram && tp_size <= 1 && N_tot > 0 && N_tot <= impl_->max_chunk && !profile_stages) {
+        std::vector<int32_t> flat_slots((size_t)N_tot);
+        std::vector<int32_t> flat_pos((size_t)N_tot);
+        std::vector<int32_t> flat_trows((size_t)N_tot);
+        for (int b = 0; b < B; ++b) {
+            int sid = h_slots[b];
+            int p0 = h_positions[b];
+            auto& sc = impl_->slots[(size_t)sid];
+            if ((int)sc.token_hist.size() < p0 + L) sc.token_hist.resize((size_t)(p0 + L), 0);
+            for (int j = 0; j < L; ++j) {
+                size_t idx = (size_t)b * (size_t)L + (size_t)j;
+                sc.token_hist[(size_t)(p0 + j)] = h_tokens[idx];
+                flat_slots[idx] = sid;
+                flat_pos[idx] = p0 + j;
+                flat_trows[idx] = j;
+            }
+            sc.valid_len = std::max(sc.valid_len, p0 + L);
+            if (impl_->has_dspark && sc.d_taps) {
+                sc.last_taps_start_pos = p0;
+                sc.last_taps_len = L;
+            }
+        }
+        impl_->run_batched_forward(cfg, h_tokens, flat_slots.data(), flat_pos.data(), flat_trows.data(),
+                                   (uint32_t)N_tot, router_top_p, router_min_k, use_cuda_graph);
+        hip_check(hipMemcpyAsync(h_out_tokens, impl_->d_argmax, (size_t)N_tot * sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream), "bverify_d2h");
+        hip_check(hipStreamSynchronize(impl_->stream), "bverify_sync");
+        return;
+    }
     for (int b = 0; b < B; ++b) {
         impl_->dispatch_forward_rows(cfg, engram, h_tokens + (size_t)b * L, L, h_positions[b], h_slots[b],
                                      router_top_p, router_min_k, true, false, 0);
@@ -1492,6 +1872,31 @@ void DeepSeekV41Model::forward_batch_verify_greedy(
 void DeepSeekV41Model::forward_batch_decode_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int32_t* h_out_tokens) {
+    if (B <= 0) return;
+    if (B == 1) {
+        h_out_tokens[0] = forward_and_greedy(&h_tokens[0], 1, h_positions[0], h_slots[0]);
+        return;
+    }
+    if (!impl_->has_engram && tp_size <= 1 && B <= impl_->max_chunk && !profile_stages) {
+        std::vector<int32_t> flat_trows((size_t)B, 0);
+        for (int b = 0; b < B; ++b) {
+            int sid = h_slots[b];
+            int p0 = h_positions[b];
+            auto& sc = impl_->slots[(size_t)sid];
+            if ((int)sc.token_hist.size() < p0 + 1) sc.token_hist.resize((size_t)(p0 + 1), 0);
+            sc.token_hist[(size_t)p0] = h_tokens[b];
+            sc.valid_len = std::max(sc.valid_len, p0 + 1);
+            if (impl_->has_dspark && sc.d_taps) {
+                sc.last_taps_start_pos = p0;
+                sc.last_taps_len = 1;
+            }
+        }
+        impl_->run_batched_forward(cfg, h_tokens, h_slots, h_positions, flat_trows.data(),
+                                   (uint32_t)B, router_top_p, router_min_k, use_cuda_graph);
+        hip_check(hipMemcpyAsync(h_out_tokens, impl_->d_argmax, (size_t)B * sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream), "bdec_d2h");
+        hip_check(hipStreamSynchronize(impl_->stream), "bdec_sync");
+        return;
+    }
     for (int b = 0; b < B; ++b) {
         h_out_tokens[b] = forward_and_greedy(&h_tokens[b], 1, h_positions[b], h_slots[b]);
     }
@@ -1772,6 +2177,39 @@ void DeepSeekV41Model::forward_batch_verify_ragged_greedy(
     const int32_t* h_lens, int B, int32_t* h_out_tokens) {
     impl_->prefill_encoder_only = false;
     impl_->prefill_suffix_origin = 0;
+    int N_tot = 0;
+    for (int b = 0; b < B; ++b) N_tot += h_lens[b];
+    if (!impl_->has_engram && tp_size <= 1 && N_tot > 0 && N_tot <= impl_->max_chunk && !profile_stages) {
+        std::vector<int32_t> flat_slots((size_t)N_tot);
+        std::vector<int32_t> flat_pos((size_t)N_tot);
+        std::vector<int32_t> flat_trows((size_t)N_tot);
+        int off = 0;
+        for (int b = 0; b < B; ++b) {
+            int sid = h_slots[b];
+            int p0 = h_positions[b];
+            int lb = h_lens[b];
+            auto& sc = impl_->slots[(size_t)sid];
+            if ((int)sc.token_hist.size() < p0 + lb) sc.token_hist.resize((size_t)(p0 + lb), 0);
+            for (int j = 0; j < lb; ++j) {
+                size_t idx = (size_t)(off + j);
+                sc.token_hist[(size_t)(p0 + j)] = h_tokens[idx];
+                flat_slots[idx] = sid;
+                flat_pos[idx] = p0 + j;
+                flat_trows[idx] = j;
+            }
+            sc.valid_len = std::max(sc.valid_len, p0 + lb);
+            if (impl_->has_dspark && sc.d_taps) {
+                sc.last_taps_start_pos = p0;
+                sc.last_taps_len = lb;
+            }
+            off += lb;
+        }
+        impl_->run_batched_forward(cfg, h_tokens, flat_slots.data(), flat_pos.data(), flat_trows.data(),
+                                   (uint32_t)N_tot, router_top_p, router_min_k, use_cuda_graph);
+        hip_check(hipMemcpyAsync(h_out_tokens, impl_->d_argmax, (size_t)N_tot * sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream), "ragged_verify_d2h");
+        hip_check(hipStreamSynchronize(impl_->stream), "ragged_verify_sync");
+        return;
+    }
     int off = 0;
     for (int b = 0; b < B; ++b) {
         impl_->dispatch_forward_rows(cfg, engram, h_tokens + off, h_lens[b], h_positions[b], h_slots[b],
@@ -1839,6 +2277,62 @@ void DeepSeekV41Model::forward_batch_verify_sampled(
     int B, int L, const float* temps, const float* top_ps, std::mt19937* const* rngs,
     const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists,
     SpecVerifyResult* h_out_results) {
+    int N_tot = B * L;
+    if (!impl_->has_engram && tp_size <= 1 && N_tot > 0 && N_tot <= impl_->max_chunk && !profile_stages) {
+        std::vector<int32_t> flat_slots((size_t)N_tot);
+        std::vector<int32_t> flat_pos((size_t)N_tot);
+        std::vector<int32_t> flat_trows((size_t)N_tot);
+        for (int b = 0; b < B; ++b) {
+            int sid = h_slots[b];
+            int p0 = h_positions[b];
+            auto& sc = impl_->slots[(size_t)sid];
+            if ((int)sc.token_hist.size() < p0 + L) sc.token_hist.resize((size_t)(p0 + L), 0);
+            for (int j = 0; j < L; ++j) {
+                size_t idx = (size_t)b * (size_t)L + (size_t)j;
+                sc.token_hist[(size_t)(p0 + j)] = h_tokens[idx];
+                flat_slots[idx] = sid;
+                flat_pos[idx] = p0 + j;
+                flat_trows[idx] = j;
+            }
+            sc.valid_len = std::max(sc.valid_len, p0 + L);
+            if (impl_->has_dspark && sc.d_taps) {
+                sc.last_taps_start_pos = p0;
+                sc.last_taps_len = L;
+            }
+        }
+        impl_->run_batched_forward(cfg, h_tokens, flat_slots.data(), flat_pos.data(), flat_trows.data(),
+                                   (uint32_t)N_tot, router_top_p, router_min_k, use_cuda_graph);
+        std::vector<float> logits((size_t)N_tot * (size_t)cfg.vocab_size);
+        hip_check(hipMemcpyAsync(logits.data(), impl_->d_logits, logits.size() * sizeof(float), hipMemcpyDeviceToHost, impl_->stream), "bvsamp_d2h");
+        hip_check(hipStreamSynchronize(impl_->stream), "bvsamp_sync");
+        for (int b = 0; b < B; ++b) {
+            SpecVerifyResult res{};
+            const int32_t* bt = h_tokens + (size_t)b * (size_t)L;
+            int acc = 0;
+            bool stopped = false;
+            for (int i = 0; i < L - 1; ++i) {
+                const float* row = logits.data() + ((size_t)b * (size_t)L + (size_t)i) * (size_t)cfg.vocab_size;
+                int32_t sampled = (temps[b] > 0.0f) ? sample_token(row, cfg.vocab_size, temps[b], top_ps[b], *rngs[b])
+                                                    : argmax_token(row, cfg.vocab_size);
+                if (sampled == bt[i + 1]) {
+                    ++acc;
+                } else {
+                    res.accepted = acc;
+                    res.next_token = sampled;
+                    stopped = true;
+                    break;
+                }
+            }
+            if (!stopped) {
+                const float* last_row = logits.data() + ((size_t)b * (size_t)L + (size_t)(L - 1)) * (size_t)cfg.vocab_size;
+                res.accepted = acc;
+                res.next_token = (temps[b] > 0.0f) ? sample_token(last_row, cfg.vocab_size, temps[b], top_ps[b], *rngs[b])
+                                                   : argmax_token(last_row, cfg.vocab_size);
+            }
+            h_out_results[b] = res;
+        }
+        return;
+    }
     for (int b = 0; b < B; ++b) {
         h_out_results[b] = forward_verify_sampled(
             h_tokens + (size_t)b * L, L, h_positions[b], temps[b], top_ps[b], *rngs[b],
@@ -1850,6 +2344,33 @@ void DeepSeekV41Model::forward_batch_decode_sampled(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, const float* temps, const float* top_ps, std::mt19937* const* rngs,
     int32_t* h_out_tokens) {
+    if (!impl_->has_engram && tp_size <= 1 && B > 0 && B <= impl_->max_chunk && !profile_stages) {
+        std::vector<int32_t> flat_trows((size_t)B, 0);
+        for (int b = 0; b < B; ++b) {
+            int sid = h_slots[b];
+            int p0 = h_positions[b];
+            auto& sc = impl_->slots[(size_t)sid];
+            if ((int)sc.token_hist.size() < p0 + 1) sc.token_hist.resize((size_t)(p0 + 1), 0);
+            sc.token_hist[(size_t)p0] = h_tokens[b];
+            sc.valid_len = std::max(sc.valid_len, p0 + 1);
+            if (impl_->has_dspark && sc.d_taps) {
+                sc.last_taps_start_pos = p0;
+                sc.last_taps_len = 1;
+            }
+        }
+        impl_->run_batched_forward(cfg, h_tokens, h_slots, h_positions, flat_trows.data(),
+                                   (uint32_t)B, router_top_p, router_min_k, use_cuda_graph);
+        std::vector<float> logits((size_t)B * (size_t)cfg.vocab_size);
+        hip_check(hipMemcpyAsync(logits.data(), impl_->d_logits, logits.size() * sizeof(float), hipMemcpyDeviceToHost, impl_->stream), "bdsamp_d2h");
+        hip_check(hipStreamSynchronize(impl_->stream), "bdsamp_sync");
+        for (int b = 0; b < B; ++b) {
+            const float* row = logits.data() + (size_t)b * (size_t)cfg.vocab_size;
+            h_out_tokens[b] = (temps[b] > 0.0f)
+                ? sample_token(row, cfg.vocab_size, temps[b], top_ps[b], *rngs[b])
+                : argmax_token(row, cfg.vocab_size);
+        }
+        return;
+    }
     std::vector<float> logits;
     for (int b = 0; b < B; ++b) {
         forward_logits(&h_tokens[b], 1, h_positions[b], logits, h_slots[b]);
