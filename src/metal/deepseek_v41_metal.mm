@@ -23,6 +23,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -49,6 +50,9 @@ struct DsRopeParams {
 struct DsKvWriteParams {
     uint32_t T; uint32_t start_pos; uint32_t kv_ring_cap; uint32_t head_dim;
     uint32_t n_nope; uint32_t n_rot; float freq_base; float eps;
+};
+struct DsKvRingWriteF32Params {
+    uint32_t T; uint32_t start_pos; uint32_t ring_cap; uint32_t head_dim;
 };
 struct DsCompReduceParams {
     uint32_t n_blocks; uint32_t ratio; uint32_t head_dim;
@@ -224,6 +228,7 @@ struct DeepSeekV41Model::Impl {
     id<MTLComputePipelineState> p_engram_apply = nil;
     id<MTLComputePipelineState> p_rope = nil;
     id<MTLComputePipelineState> p_kv_write = nil;
+    id<MTLComputePipelineState> p_kv_write_f32_ring = nil;
     id<MTLComputePipelineState> p_comp_reduce = nil;
     id<MTLComputePipelineState> p_comp_scatter = nil;
     id<MTLComputePipelineState> p_indexer = nil;
@@ -290,12 +295,19 @@ struct DeepSeekV41Model::Impl {
     id<MTLBuffer> b_engram_rows = nil;
     id<MTLBuffer> b_engram_kv = nil;
     id<MTLBuffer> b_logits = nil;
+    id<MTLBuffer> b_last_hidden = nil;
+    id<MTLBuffer> b_last_norm = nil;
     id<MTLBuffer> b_argmax_out = nil;
     id<MTLBuffer> b_dummy = nil;
+    id<MTLBuffer> b_cold_in = nil;
+    id<MTLBuffer> b_cold_g = nil;
+    id<MTLBuffer> b_cold_u = nil;
+    id<MTLBuffer> b_cold_a = nil;
+    id<MTLBuffer> b_cold_d = nil;
 
     DsColdMoePlan cold_plan;
     DsColdMoeStoreReader cold_reader;
-    size_t cold_lru_cap = 128;
+    size_t cold_lru_cap = 512;
     std::list<ColdExpertLruSlot> cold_lru;
     std::unordered_map<uint64_t, std::list<ColdExpertLruSlot>::iterator> cold_lru_map;
     uint64_t cold_hits = 0;
@@ -396,6 +408,7 @@ struct DeepSeekV41Model::Impl {
         p_engram_apply = make_pso("ds_engram_apply_bf16");
         p_rope = make_pso("ds_rope_partial_f32");
         p_kv_write = make_pso("ds_kv_norm_rope_write_f16");
+        p_kv_write_f32_ring = make_pso("ds_kv_write_f32_ring");
         p_comp_reduce = make_pso("ds_comp_group_reduce");
         p_comp_scatter = make_pso("ds_comp_scatter_rope_f16");
         p_indexer = make_pso("ds_indexer_score_topk");
@@ -529,14 +542,15 @@ struct DeepSeekV41Model::Impl {
         return wb;
     }
 
-    void encode_linear(id<MTLComputeCommandEncoder> enc, const MetalWeightBuf& w,
-                       id<MTLBuffer> x, id<MTLBuffer> y, uint32_t M) {
+    void encode_linear_full(id<MTLComputeCommandEncoder> enc, const MetalWeightBuf& w,
+                            size_t w_off, size_t suh_off, size_t svh_off,
+                            id<MTLBuffer> x, size_t x_off, id<MTLBuffer> y, size_t y_off, uint32_t M) {
         if (w.is_exl3()) {
             const auto& ps = ensure_exl3_pso(w.bits_x2);
             Exl3HadamardParams hp{M, w.cols};
             [enc setComputePipelineState:p_exl3_pre];
-            [enc setBuffer:x offset:0 atIndex:0];
-            [enc setBuffer:w.suh offset:0 atIndex:1];
+            [enc setBuffer:x offset:x_off atIndex:0];
+            [enc setBuffer:w.suh offset:suh_off atIndex:1];
             [enc setBuffer:b_exl3_xh offset:0 atIndex:2];
             [enc setBytes:&hp length:sizeof(hp) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(w.cols / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -545,15 +559,15 @@ struct DeepSeekV41Model::Impl {
             if (M < 16u) {
                 [enc setComputePipelineState:ps.gemv];
                 [enc setBuffer:b_exl3_xh offset:0 atIndex:0];
-                [enc setBuffer:w.buf offset:0 atIndex:1];
-                [enc setBuffer:w.svh offset:0 atIndex:2];
-                [enc setBuffer:y offset:0 atIndex:3];
+                [enc setBuffer:w.buf offset:w_off atIndex:1];
+                [enc setBuffer:w.svh offset:svh_off atIndex:2];
+                [enc setBuffer:y offset:y_off atIndex:3];
                 [enc setBytes:&gp length:sizeof(gp) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake((w.rows + 127u) / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
                 [enc setComputePipelineState:ps.gemm];
                 [enc setBuffer:b_exl3_xh offset:0 atIndex:0];
-                [enc setBuffer:w.buf offset:0 atIndex:1];
+                [enc setBuffer:w.buf offset:w_off atIndex:1];
                 [enc setBuffer:b_exl3_yh offset:0 atIndex:2];
                 [enc setBytes:&gp length:sizeof(gp) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((w.rows + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -561,20 +575,30 @@ struct DeepSeekV41Model::Impl {
                 Exl3HadamardParams hpost{M, w.rows};
                 [enc setComputePipelineState:p_exl3_post];
                 [enc setBuffer:b_exl3_yh offset:0 atIndex:0];
-                [enc setBuffer:w.svh offset:0 atIndex:1];
-                [enc setBuffer:y offset:0 atIndex:2];
+                [enc setBuffer:w.svh offset:svh_off atIndex:1];
+                [enc setBuffer:y offset:y_off atIndex:2];
                 [enc setBytes:&hpost length:sizeof(hpost) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(w.rows / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
         } else {
             DsDenseGemvParams gp{M, w.rows, w.cols};
             [enc setComputePipelineState:p_dense_gemv];
-            [enc setBuffer:x offset:0 atIndex:0];
-            [enc setBuffer:w.buf offset:0 atIndex:1];
-            [enc setBuffer:y offset:0 atIndex:2];
+            [enc setBuffer:x offset:x_off atIndex:0];
+            [enc setBuffer:w.buf offset:w_off atIndex:1];
+            [enc setBuffer:y offset:y_off atIndex:2];
             [enc setBytes:&gp length:sizeof(gp) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((w.rows + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
+    }
+
+    void encode_linear_off(id<MTLComputeCommandEncoder> enc, const MetalWeightBuf& w,
+                           id<MTLBuffer> x, size_t x_off, id<MTLBuffer> y, size_t y_off, uint32_t M) {
+        encode_linear_full(enc, w, 0, 0, 0, x, x_off, y, y_off, M);
+    }
+
+    void encode_linear(id<MTLComputeCommandEncoder> enc, const MetalWeightBuf& w,
+                       id<MTLBuffer> x, id<MTLBuffer> y, uint32_t M) {
+        encode_linear_full(enc, w, 0, 0, 0, x, 0, y, 0, M);
     }
 
     void encode_grouped_linear(id<MTLComputeCommandEncoder> enc, const MetalWeightBuf& w,
@@ -740,32 +764,40 @@ struct DeepSeekV41Model::Impl {
         ++cold_misses;
         cold_nvme_bytes += rec->total_bytes;
 
+        ColdExpertLruSlot slot;
         if (cold_lru.size() >= cold_lru_cap) {
             cold_lru_map.erase(cold_lru.back().key);
+            slot = std::move(cold_lru.back());
             cold_lru.pop_back();
         }
-        ColdExpertLruSlot slot;
+        auto copy_or_alloc = [&](__strong id<MTLBuffer>& dst, const uint8_t* src, size_t nbytes) {
+            if (dst == nil || dst.length < nbytes) {
+                dst = alloc_buf(nbytes, src);
+            } else if (nbytes > 0) {
+                std::memcpy(dst.contents, src, nbytes);
+            }
+        };
         slot.key = key;
         slot.gate_bits_x2 = rec->gate_bits;
         slot.up_bits_x2 = rec->up_bits;
         slot.down_bits_x2 = rec->down_bits;
         size_t off = 0;
-        slot.gate_t = alloc_buf(rec->gate_t_bytes, payload.data() + off); off += rec->gate_t_bytes;
-        slot.gate_suh = alloc_buf(rec->suh_gate_bytes, payload.data() + off); off += rec->suh_gate_bytes;
-        slot.gate_svh = alloc_buf(rec->svh_gate_bytes, payload.data() + off); off += rec->svh_gate_bytes;
-        slot.up_t = alloc_buf(rec->up_t_bytes, payload.data() + off); off += rec->up_t_bytes;
-        slot.up_suh = alloc_buf(rec->suh_up_bytes, payload.data() + off); off += rec->suh_up_bytes;
-        slot.up_svh = alloc_buf(rec->svh_up_bytes, payload.data() + off); off += rec->svh_up_bytes;
-        slot.down_t = alloc_buf(rec->down_t_bytes, payload.data() + off); off += rec->down_t_bytes;
-        slot.down_suh = alloc_buf(rec->suh_down_bytes, payload.data() + off); off += rec->suh_down_bytes;
-        slot.down_svh = alloc_buf(rec->svh_down_bytes, payload.data() + off);
+        copy_or_alloc(slot.gate_t, payload.data() + off, rec->gate_t_bytes); off += rec->gate_t_bytes;
+        copy_or_alloc(slot.gate_suh, payload.data() + off, rec->suh_gate_bytes); off += rec->suh_gate_bytes;
+        copy_or_alloc(slot.gate_svh, payload.data() + off, rec->svh_gate_bytes); off += rec->svh_gate_bytes;
+        copy_or_alloc(slot.up_t, payload.data() + off, rec->up_t_bytes); off += rec->up_t_bytes;
+        copy_or_alloc(slot.up_suh, payload.data() + off, rec->suh_up_bytes); off += rec->suh_up_bytes;
+        copy_or_alloc(slot.up_svh, payload.data() + off, rec->svh_up_bytes); off += rec->svh_up_bytes;
+        copy_or_alloc(slot.down_t, payload.data() + off, rec->down_t_bytes); off += rec->down_t_bytes;
+        copy_or_alloc(slot.down_suh, payload.data() + off, rec->suh_down_bytes); off += rec->suh_down_bytes;
+        copy_or_alloc(slot.down_svh, payload.data() + off, rec->svh_down_bytes);
         cold_lru.push_front(std::move(slot));
         cold_lru_map[key] = cold_lru.begin();
         return &cold_lru.front();
     }
 
     bool run_forward_internal(DeepSeekV41Model& self, const int32_t* h_tokens, int T, int start_pos,
-                              int slot_id, bool compute_logits) {
+                              int slot_id, bool compute_logits, bool logits_all_rows = false) {
         const bool enc_only = prefill_encoder_only;
         prefill_encoder_only = false;
         prefill_suffix_origin = 0;
@@ -897,27 +929,22 @@ struct DeepSeekV41Model::Impl {
 
             if (ratio > 0 && cfg.kv_src[(size_t)l] == l) {
                 encode_linear(enc, lw.comp_wkv, b_norm, b_comp_tmp_kv, (uint32_t)T);
+                DsKvRingWriteF32Params rwp{(uint32_t)T, (uint32_t)start_pos, comp_raw_cap, head_dim};
+                [enc setComputePipelineState:p_kv_write_f32_ring];
+                [enc setBuffer:b_comp_tmp_kv offset:0 atIndex:0];
+                [enc setBuffer:kv.comp_raw_kv offset:0 atIndex:1];
+                [enc setBytes:&rwp length:sizeof(rwp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(head_dim, (uint32_t)T, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 if (ratio > 1 && lw.comp_wgate.valid()) {
                     encode_linear(enc, lw.comp_wgate, b_norm, b_comp_tmp_score, (uint32_t)T);
-                }
-                [enc endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
-                for (int t = 0; t < T; ++t) {
-                    uint32_t rp_slot = ((uint32_t)(start_pos + t)) % comp_raw_cap;
-                    std::memcpy(static_cast<float*>(kv.comp_raw_kv.contents) + (size_t)rp_slot * head_dim,
-                                static_cast<float*>(b_comp_tmp_kv.contents) + (size_t)t * head_dim,
-                                head_dim * sizeof(float));
-                    if (ratio > 1 && kv.comp_raw_score != nil) {
-                        std::memcpy(static_cast<float*>(kv.comp_raw_score.contents) + (size_t)rp_slot * head_dim,
-                                    static_cast<float*>(b_comp_tmp_score.contents) + (size_t)t * head_dim,
-                                    head_dim * sizeof(float));
-                    }
+                    [enc setComputePipelineState:p_kv_write_f32_ring];
+                    [enc setBuffer:b_comp_tmp_score offset:0 atIndex:0];
+                    [enc setBuffer:kv.comp_raw_score offset:0 atIndex:1];
+                    [enc setBytes:&rwp length:sizeof(rwp) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(head_dim, (uint32_t)T, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 }
                 uint32_t prev_comp = (uint32_t)start_pos / (uint32_t)ratio;
                 uint32_t new_comp = (uint32_t)(start_pos + T) / (uint32_t)ratio;
-                cb = [queue commandBuffer];
-                enc = [cb computeCommandEncoder];
                 if (new_comp > prev_comp) {
                     uint32_t n_blk = new_comp - prev_comp;
                     DsCompReduceParams crp{n_blk, (uint32_t)ratio, head_dim, prev_comp * (uint32_t)ratio, comp_raw_cap, cfg.rms_norm_eps};
@@ -1047,7 +1074,78 @@ struct DeepSeekV41Model::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((uint32_t)T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
             if (!cold_plan.active()) {
-                encode_hot_moe_experts(enc, lw, (uint32_t)T, D, top_k, cfg.swiglu_clamp_exp);
+                if (T < 16) {
+                    encode_hot_moe_experts(enc, lw, (uint32_t)T, D, top_k, cfg.swiglu_clamp_exp);
+                } else {
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    const int32_t* ids_p = static_cast<const int32_t*>(b_topk_ids.contents);
+                    const float* w_p = static_cast<const float*>(b_topk_w.contents);
+                    const float* norm_p = static_cast<const float*>(b_norm.contents);
+                    std::unordered_map<int32_t, std::vector<int>> hot_by_e;
+                    for (int s = 0; s < T * (int)top_k; ++s) {
+                        int32_t eid = ids_p[s];
+                        if (eid >= 0 && eid < (int32_t)lw.ffn_gate_exps.e_count) hot_by_e[eid].push_back(s);
+                    }
+                    struct HotGrp { uint32_t le; uint32_t row_off; std::vector<int> slots; };
+                    std::vector<HotGrp> hgrps;
+                    hgrps.reserve(hot_by_e.size());
+                    float* cin_p = static_cast<float*>(b_cold_in.contents);
+                    uint32_t total_rows = 0;
+                    for (auto& kv_h : hot_by_e) {
+                        HotGrp hg{(uint32_t)kv_h.first, total_rows, std::move(kv_h.second)};
+                        for (int s : hg.slots) {
+                            std::memcpy(cin_p + (size_t)total_rows * D, norm_p + (size_t)(s / (int)top_k) * D, D * sizeof(float));
+                            ++total_rows;
+                        }
+                        hgrps.push_back(std::move(hg));
+                    }
+                    cb = [queue commandBuffer];
+                    enc = [cb computeCommandEncoder];
+                    if (total_rows > 0u) {
+                        uint32_t inter_u = lw.ffn_gate_exps.rows;
+                        size_t g_wstride = (size_t)lw.ffn_gate_exps.group_stride_words * sizeof(uint32_t);
+                        size_t u_wstride = (size_t)lw.ffn_up_exps.group_stride_words * sizeof(uint32_t);
+                        size_t d_wstride = (size_t)lw.ffn_down_exps.group_stride_words * sizeof(uint32_t);
+                        for (const auto& hg : hgrps) {
+                            uint32_t m_e = (uint32_t)hg.slots.size();
+                            size_t d_off = (size_t)hg.row_off * D * sizeof(float);
+                            encode_linear_full(enc, lw.ffn_gate_exps, (size_t)hg.le * g_wstride,
+                                               (size_t)hg.le * D * sizeof(uint16_t), (size_t)hg.le * inter_u * sizeof(uint16_t),
+                                               b_cold_in, d_off, b_cold_g, 0, m_e);
+                            encode_linear_full(enc, lw.ffn_up_exps, (size_t)hg.le * u_wstride,
+                                               (size_t)hg.le * D * sizeof(uint16_t), (size_t)hg.le * inter_u * sizeof(uint16_t),
+                                               b_cold_in, d_off, b_cold_u, 0, m_e);
+                            DsSwigluParams sw_e{m_e * inter_u, cfg.swiglu_clamp_exp};
+                            [enc setComputePipelineState:p_swiglu];
+                            [enc setBuffer:b_cold_g offset:0 atIndex:0];
+                            [enc setBuffer:b_cold_u offset:0 atIndex:1];
+                            [enc setBuffer:b_cold_a offset:0 atIndex:2];
+                            [enc setBytes:&sw_e length:sizeof(sw_e) atIndex:3];
+                            [enc dispatchThreads:MTLSizeMake(sw_e.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            encode_linear_full(enc, lw.ffn_down_exps, (size_t)hg.le * d_wstride,
+                                               (size_t)hg.le * inter_u * sizeof(uint16_t), (size_t)hg.le * D * sizeof(uint16_t),
+                                               b_cold_a, 0, b_cold_d, d_off, m_e);
+                        }
+                        [enc endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        float* sub_p = static_cast<float*>(b_sub_out.contents);
+                        const float* cd_p = static_cast<const float*>(b_cold_d.contents);
+                        for (const auto& hg : hgrps) {
+                            for (size_t j = 0; j < hg.slots.size(); ++j) {
+                                int s = hg.slots[j];
+                                float rw = w_p[s];
+                                const float* dp = cd_p + (size_t)(hg.row_off + (uint32_t)j) * D;
+                                float* out_row = sub_p + (size_t)(s / (int)top_k) * D;
+                                for (uint32_t d = 0; d < D; ++d) out_row[d] += rw * dp[d];
+                            }
+                        }
+                        cb = [queue commandBuffer];
+                        enc = [cb computeCommandEncoder];
+                    }
+                }
             } else {
                 [enc endEncoding];
                 [cb commit];
@@ -1059,65 +1157,242 @@ struct DeepSeekV41Model::Impl {
                 std::vector<int32_t> orig_ids((size_t)T * top_k);
                 std::vector<int32_t> hot_ids((size_t)T * top_k, -1);
                 std::vector<std::pair<int, int32_t>> cold_slots;
+                std::unordered_map<int32_t, std::vector<int>> hot_by_e;
                 for (int s = 0; s < T * (int)top_k; ++s) {
                     int32_t eid = ids_p[s];
                     orig_ids[(size_t)s] = eid;
                     if (eid >= 0 && eid < (int32_t)lp.n_experts) {
                         int32_t hid = lp.expert_to_hot[(size_t)eid];
-                        if (hid >= 0) hot_ids[(size_t)s] = hid;
-                        else cold_slots.push_back({s, eid});
+                        if (hid >= 0) {
+                            hot_ids[(size_t)s] = hid;
+                            if (T >= 16) hot_by_e[hid].push_back(s);
+                        } else {
+                            cold_slots.push_back({s, eid});
+                        }
                     }
                 }
                 std::memcpy(ids_p, hot_ids.data(), hot_ids.size() * sizeof(int32_t));
 
                 cb = [queue commandBuffer];
                 enc = [cb computeCommandEncoder];
-                encode_hot_moe_experts(enc, lw, (uint32_t)T, D, top_k, cfg.swiglu_clamp_exp);
-
-                if (!cold_slots.empty()) {
+                if (T < 16) {
+                    encode_hot_moe_experts(enc, lw, (uint32_t)T, D, top_k, cfg.swiglu_clamp_exp);
+                } else if (!hot_by_e.empty()) {
+                    struct HotGrp { uint32_t le; uint32_t row_off; std::vector<int> slots; };
+                    std::vector<HotGrp> hgrps;
+                    hgrps.reserve(hot_by_e.size());
+                    const float* norm_p = static_cast<const float*>(b_norm.contents);
+                    float* cin_p = static_cast<float*>(b_cold_in.contents);
+                    uint32_t total_rows = 0;
+                    for (auto& kv_h : hot_by_e) {
+                        HotGrp hg{(uint32_t)kv_h.first, total_rows, std::move(kv_h.second)};
+                        for (int s : hg.slots) {
+                            std::memcpy(cin_p + (size_t)total_rows * D, norm_p + (size_t)(s / (int)top_k) * D, D * sizeof(float));
+                            ++total_rows;
+                        }
+                        hgrps.push_back(std::move(hg));
+                    }
+                    uint32_t inter_u = lw.ffn_gate_exps.rows;
+                    size_t g_wstride = (size_t)lw.ffn_gate_exps.group_stride_words * sizeof(uint32_t);
+                    size_t u_wstride = (size_t)lw.ffn_up_exps.group_stride_words * sizeof(uint32_t);
+                    size_t d_wstride = (size_t)lw.ffn_down_exps.group_stride_words * sizeof(uint32_t);
+                    for (const auto& hg : hgrps) {
+                        uint32_t m_e = (uint32_t)hg.slots.size();
+                        size_t d_off = (size_t)hg.row_off * D * sizeof(float);
+                        encode_linear_full(enc, lw.ffn_gate_exps, (size_t)hg.le * g_wstride,
+                                           (size_t)hg.le * D * sizeof(uint16_t), (size_t)hg.le * inter_u * sizeof(uint16_t),
+                                           b_cold_in, d_off, b_cold_g, 0, m_e);
+                        encode_linear_full(enc, lw.ffn_up_exps, (size_t)hg.le * u_wstride,
+                                           (size_t)hg.le * D * sizeof(uint16_t), (size_t)hg.le * inter_u * sizeof(uint16_t),
+                                           b_cold_in, d_off, b_cold_u, 0, m_e);
+                        DsSwigluParams sw_e{m_e * inter_u, cfg.swiglu_clamp_exp};
+                        [enc setComputePipelineState:p_swiglu];
+                        [enc setBuffer:b_cold_g offset:0 atIndex:0];
+                        [enc setBuffer:b_cold_u offset:0 atIndex:1];
+                        [enc setBuffer:b_cold_a offset:0 atIndex:2];
+                        [enc setBytes:&sw_e length:sizeof(sw_e) atIndex:3];
+                        [enc dispatchThreads:MTLSizeMake(sw_e.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        encode_linear_full(enc, lw.ffn_down_exps, (size_t)hg.le * d_wstride,
+                                           (size_t)hg.le * inter_u * sizeof(uint16_t), (size_t)hg.le * D * sizeof(uint16_t),
+                                           b_cold_a, 0, b_cold_d, d_off, m_e);
+                    }
                     [enc endEncoding];
                     [cb commit];
                     [cb waitUntilCompleted];
-
-                    id<MTLBuffer> tmp_in = alloc_buf(D * sizeof(float));
-                    id<MTLBuffer> tmp_g = alloc_buf((size_t)cfg.expert_intermediate_size * sizeof(float));
-                    id<MTLBuffer> tmp_u = alloc_buf((size_t)cfg.expert_intermediate_size * sizeof(float));
-                    id<MTLBuffer> tmp_a = alloc_buf((size_t)cfg.expert_intermediate_size * sizeof(float));
-                    id<MTLBuffer> tmp_d = alloc_buf(D * sizeof(float));
                     float* sub_p = static_cast<float*>(b_sub_out.contents);
-                    const float* norm_p = static_cast<const float*>(b_norm.contents);
-
-                    for (const auto& cs : cold_slots) {
-                        int s = cs.first;
-                        int t_idx = s / (int)top_k;
-                        const ColdExpertLruSlot* ce = get_or_load_cold_expert((uint32_t)l, (uint32_t)cs.second);
-                        if (!ce) continue;
-                        std::memcpy(tmp_in.contents, norm_p + (size_t)t_idx * D, D * sizeof(float));
-                        MetalWeightBuf wg{ce->gate_t, ce->gate_suh, ce->gate_svh, (uint32_t)cfg.expert_intermediate_size, D, ce->gate_bits_x2};
-                        MetalWeightBuf wu{ce->up_t, ce->up_suh, ce->up_svh, (uint32_t)cfg.expert_intermediate_size, D, ce->up_bits_x2};
-                        MetalWeightBuf wd{ce->down_t, ce->down_suh, ce->down_svh, D, (uint32_t)cfg.expert_intermediate_size, ce->down_bits_x2};
-                        id<MTLCommandBuffer> ccb = [queue commandBuffer];
-                        id<MTLComputeCommandEncoder> cenc = [ccb computeCommandEncoder];
-                        encode_linear(cenc, wg, tmp_in, tmp_g, 1u);
-                        encode_linear(cenc, wu, tmp_in, tmp_u, 1u);
-                        DsSwigluParams sw1{(uint32_t)cfg.expert_intermediate_size, cfg.swiglu_clamp_exp};
-                        [cenc setComputePipelineState:p_swiglu];
-                        [cenc setBuffer:tmp_g offset:0 atIndex:0];
-                        [cenc setBuffer:tmp_u offset:0 atIndex:1];
-                        [cenc setBuffer:tmp_a offset:0 atIndex:2];
-                        [cenc setBytes:&sw1 length:sizeof(sw1) atIndex:3];
-                        [cenc dispatchThreads:MTLSizeMake(sw1.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                        encode_linear(cenc, wd, tmp_a, tmp_d, 1u);
-                        [cenc endEncoding];
-                        [ccb commit];
-                        [ccb waitUntilCompleted];
-                        float rw = w_p[s];
-                        const float* dp = static_cast<const float*>(tmp_d.contents);
-                        float* out_row = sub_p + (size_t)t_idx * D;
-                        for (uint32_t d = 0; d < D; ++d) out_row[d] += rw * dp[d];
+                    const float* cd_p = static_cast<const float*>(b_cold_d.contents);
+                    for (const auto& hg : hgrps) {
+                        for (size_t j = 0; j < hg.slots.size(); ++j) {
+                            int s = hg.slots[j];
+                            float rw = w_p[s];
+                            const float* dp = cd_p + (size_t)(hg.row_off + (uint32_t)j) * D;
+                            float* out_row = sub_p + (size_t)(s / (int)top_k) * D;
+                            for (uint32_t d = 0; d < D; ++d) out_row[d] += rw * dp[d];
+                        }
                     }
                     cb = [queue commandBuffer];
                     enc = [cb computeCommandEncoder];
+                }
+
+                if (!cold_slots.empty()) {
+                    std::unordered_map<int32_t, std::vector<int>> by_expert;
+                    for (const auto& cs : cold_slots) {
+                        by_expert[cs.second].push_back(cs.first);
+                    }
+                    std::vector<std::pair<int32_t, std::vector<int>>> expert_list;
+                    expert_list.reserve(by_expert.size());
+                    for (auto& kv_e : by_expert) {
+                        expert_list.emplace_back(kv_e.first, std::move(kv_e.second));
+                    }
+                    const size_t batch_cap = std::max<size_t>(1u, cold_lru_cap);
+                    const float* norm_p = static_cast<const float*>(b_norm.contents);
+                    float* cold_in_p = static_cast<float*>(b_cold_in.contents);
+                    uint32_t inter_u = (uint32_t)cfg.expert_intermediate_size;
+                    for (size_t b0 = 0; b0 < expert_list.size(); b0 += batch_cap) {
+                        size_t b1 = std::min(expert_list.size(), b0 + batch_cap);
+                        std::vector<int32_t> miss_eids;
+                        for (size_t bi = b0; bi < b1; ++bi) {
+                            uint64_t key = ((uint64_t)(uint32_t)l << 32) | (uint64_t)(uint32_t)expert_list[bi].first;
+                            auto it = cold_lru_map.find(key);
+                            if (it == cold_lru_map.end()) {
+                                miss_eids.push_back(expert_list[bi].first);
+                            } else {
+                                if (miss_eids.size() >= 4u || (b1 - b0) >= 4u) {
+                                    cold_lru.splice(cold_lru.begin(), cold_lru, it->second);
+                                }
+                            }
+                        }
+                        bool did_prefetch = (miss_eids.size() >= 4u);
+                        if (did_prefetch) {
+                            for (size_t bi = b0; bi < b1; ++bi) {
+                                uint64_t key = ((uint64_t)(uint32_t)l << 32) | (uint64_t)(uint32_t)expert_list[bi].first;
+                                if (cold_lru_map.find(key) != cold_lru_map.end()) ++cold_hits;
+                            }
+                            std::vector<std::vector<uint8_t>> prefetched(miss_eids.size());
+                            std::vector<DsColdMoeRecord> recs(miss_eids.size());
+                            std::vector<uint8_t> read_ok(miss_eids.size(), 0u);
+                            std::vector<std::string> read_err(miss_eids.size());
+                            size_t n_thr = std::min<size_t>(8u, miss_eids.size());
+                            std::vector<std::thread> workers;
+                            workers.reserve(n_thr);
+                            for (size_t wi = 0; wi < n_thr; ++wi) {
+                                workers.emplace_back([&, wi]() {
+                                    for (size_t idx = wi; idx < miss_eids.size(); idx += n_thr) {
+                                        uint32_t eid = (uint32_t)miss_eids[idx];
+                                        const DsColdMoeRecord* rec = cold_reader.find_record((uint32_t)l, eid);
+                                        if (!rec) {
+                                            read_err[idx] = "missing cold expert record";
+                                            continue;
+                                        }
+                                        prefetched[idx].resize(rec->total_bytes);
+                                        if (cold_reader.read_expert((uint32_t)l, eid, prefetched[idx].data(), prefetched[idx].size(), recs[idx], read_err[idx])) {
+                                            read_ok[idx] = 1u;
+                                        }
+                                    }
+                                });
+                            }
+                            for (auto& th : workers) th.join();
+                            for (size_t idx = 0; idx < miss_eids.size(); ++idx) {
+                                if (!read_ok[idx]) {
+                                    throw std::runtime_error("Cold-MoE parallel read failed: " + read_err[idx]);
+                                }
+                                uint32_t eid = (uint32_t)miss_eids[idx];
+                                uint64_t key = ((uint64_t)(uint32_t)l << 32) | (uint64_t)eid;
+                                const auto& rec = recs[idx];
+                                ++cold_misses;
+                                cold_nvme_bytes += rec.total_bytes;
+                                ColdExpertLruSlot slot;
+                                if (cold_lru.size() >= cold_lru_cap) {
+                                    cold_lru_map.erase(cold_lru.back().key);
+                                    slot = std::move(cold_lru.back());
+                                    cold_lru.pop_back();
+                                }
+                                auto copy_or_alloc = [&](__strong id<MTLBuffer>& dst, const uint8_t* src, size_t nbytes) {
+                                    if (dst == nil || dst.length < nbytes) dst = alloc_buf(nbytes, src);
+                                    else if (nbytes > 0) std::memcpy(dst.contents, src, nbytes);
+                                };
+                                slot.key = key;
+                                slot.gate_bits_x2 = rec.gate_bits;
+                                slot.up_bits_x2 = rec.up_bits;
+                                slot.down_bits_x2 = rec.down_bits;
+                                size_t off = 0;
+                                const uint8_t* pdata = prefetched[idx].data();
+                                copy_or_alloc(slot.gate_t, pdata + off, rec.gate_t_bytes); off += rec.gate_t_bytes;
+                                copy_or_alloc(slot.gate_suh, pdata + off, rec.suh_gate_bytes); off += rec.suh_gate_bytes;
+                                copy_or_alloc(slot.gate_svh, pdata + off, rec.svh_gate_bytes); off += rec.svh_gate_bytes;
+                                copy_or_alloc(slot.up_t, pdata + off, rec.up_t_bytes); off += rec.up_t_bytes;
+                                copy_or_alloc(slot.up_suh, pdata + off, rec.suh_up_bytes); off += rec.suh_up_bytes;
+                                copy_or_alloc(slot.up_svh, pdata + off, rec.svh_up_bytes); off += rec.svh_up_bytes;
+                                copy_or_alloc(slot.down_t, pdata + off, rec.down_t_bytes); off += rec.down_t_bytes;
+                                copy_or_alloc(slot.down_suh, pdata + off, rec.suh_down_bytes); off += rec.suh_down_bytes;
+                                copy_or_alloc(slot.down_svh, pdata + off, rec.svh_down_bytes);
+                                cold_lru.push_front(std::move(slot));
+                                cold_lru_map[key] = cold_lru.begin();
+                            }
+                        }
+                        struct ColdGroup {
+                            const ColdExpertLruSlot* ce;
+                            uint32_t row_off;
+                            const std::vector<int>* slots;
+                        };
+                        std::vector<ColdGroup> groups;
+                        groups.reserve(b1 - b0);
+                        uint32_t total_rows = 0;
+                        for (size_t bi = b0; bi < b1; ++bi) {
+                            const ColdExpertLruSlot* ce = nullptr;
+                            if (did_prefetch) {
+                                uint64_t key = ((uint64_t)(uint32_t)l << 32) | (uint64_t)(uint32_t)expert_list[bi].first;
+                                auto it = cold_lru_map.find(key);
+                                if (it != cold_lru_map.end()) ce = &(*it->second);
+                            } else {
+                                ce = get_or_load_cold_expert((uint32_t)l, (uint32_t)expert_list[bi].first);
+                            }
+                            if (!ce) continue;
+                            ColdGroup grp{ce, total_rows, &expert_list[bi].second};
+                            for (int s : *grp.slots) {
+                                int t_idx = s / (int)top_k;
+                                std::memcpy(cold_in_p + (size_t)total_rows * D, norm_p + (size_t)t_idx * D, D * sizeof(float));
+                                ++total_rows;
+                            }
+                            groups.push_back(grp);
+                        }
+                        if (total_rows > 0u) {
+                            for (const auto& grp : groups) {
+                                uint32_t m_e = (uint32_t)grp.slots->size();
+                                size_t d_off = (size_t)grp.row_off * D * sizeof(float);
+                                MetalWeightBuf wg{grp.ce->gate_t, grp.ce->gate_suh, grp.ce->gate_svh, inter_u, D, grp.ce->gate_bits_x2};
+                                MetalWeightBuf wu{grp.ce->up_t, grp.ce->up_suh, grp.ce->up_svh, inter_u, D, grp.ce->up_bits_x2};
+                                MetalWeightBuf wd{grp.ce->down_t, grp.ce->down_suh, grp.ce->down_svh, D, inter_u, grp.ce->down_bits_x2};
+                                encode_linear_off(enc, wg, b_cold_in, d_off, b_cold_g, 0, m_e);
+                                encode_linear_off(enc, wu, b_cold_in, d_off, b_cold_u, 0, m_e);
+                                DsSwigluParams sw_e{m_e * inter_u, cfg.swiglu_clamp_exp};
+                                [enc setComputePipelineState:p_swiglu];
+                                [enc setBuffer:b_cold_g offset:0 atIndex:0];
+                                [enc setBuffer:b_cold_u offset:0 atIndex:1];
+                                [enc setBuffer:b_cold_a offset:0 atIndex:2];
+                                [enc setBytes:&sw_e length:sizeof(sw_e) atIndex:3];
+                                [enc dispatchThreads:MTLSizeMake(sw_e.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                encode_linear_off(enc, wd, b_cold_a, 0, b_cold_d, d_off, m_e);
+                            }
+                            [enc endEncoding];
+                            [cb commit];
+                            [cb waitUntilCompleted];
+                            float* sub_p = static_cast<float*>(b_sub_out.contents);
+                            const float* cold_d_p = static_cast<const float*>(b_cold_d.contents);
+                            for (const auto& grp : groups) {
+                                for (size_t j = 0; j < grp.slots->size(); ++j) {
+                                    int s = (*grp.slots)[j];
+                                    int t_idx = s / (int)top_k;
+                                    float rw = w_p[s];
+                                    const float* dp = cold_d_p + (size_t)(grp.row_off + (uint32_t)j) * D;
+                                    float* out_row = sub_p + (size_t)t_idx * D;
+                                    for (uint32_t d = 0; d < D; ++d) out_row[d] += rw * dp[d];
+                                }
+                            }
+                            cb = [queue commandBuffer];
+                            enc = [cb computeCommandEncoder];
+                        }
+                    }
                 }
             }
 
@@ -1140,8 +1415,21 @@ struct DeepSeekV41Model::Impl {
             [enc setBytes:&hexp length:sizeof(hexp) atIndex:3];
             [enc dispatchThreads:MTLSizeMake(D, (uint32_t)T, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-            encode_rmsnorm(enc, b_hidden, output_norm, b_norm, (uint32_t)T, D, cfg.rms_norm_eps);
-            encode_linear(enc, lm_head, b_norm, b_logits, (uint32_t)T);
+            if (logits_all_rows || T == 1) {
+                encode_rmsnorm(enc, b_hidden, output_norm, b_norm, (uint32_t)T, D, cfg.rms_norm_eps);
+                encode_linear(enc, lm_head, b_norm, b_logits, (uint32_t)T);
+            } else {
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                std::memcpy(b_last_hidden.contents,
+                            static_cast<const float*>(b_hidden.contents) + (size_t)(T - 1) * D,
+                            D * sizeof(float));
+                cb = [queue commandBuffer];
+                enc = [cb computeCommandEncoder];
+                encode_rmsnorm(enc, b_last_hidden, output_norm, b_last_norm, 1u, D, cfg.rms_norm_eps);
+                encode_linear(enc, lm_head, b_last_norm, b_logits, 1u);
+            }
         }
 
         [enc endEncoding];
@@ -1185,18 +1473,29 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             std::string idx_text((std::istreambuf_iterator<char>(idx_f)), std::istreambuf_iterator<char>());
             fp = ds_cold_moe_fnv1a(idx_text.data(), idx_text.size(), fp);
         }
-        std::vector<std::pair<std::string, uint64_t>> shard_sig;
+        struct ShardSig {
+            std::string name;
+            uint64_t sz;
+            uint64_t mtime;
+        };
+        std::vector<ShardSig> shard_sig;
         for (const auto& ent : fs::directory_iterator(model_path, ec)) {
             if (!ent.is_regular_file(ec)) continue;
             auto fn = ent.path().filename().string();
             if (fn.size() > 12 && fn.compare(fn.size() - 12, 12, ".safetensors") == 0) {
-                shard_sig.push_back({fn, (uint64_t)ent.file_size(ec)});
+                uint64_t sz = (uint64_t)ent.file_size(ec);
+                auto mt = ent.last_write_time(ec);
+                uint64_t mtime = ec ? 0ull : (uint64_t)mt.time_since_epoch().count();
+                shard_sig.push_back({fn, sz, mtime});
             }
         }
-        std::sort(shard_sig.begin(), shard_sig.end());
+        std::sort(shard_sig.begin(), shard_sig.end(), [](const ShardSig& a, const ShardSig& b) {
+            return a.name < b.name;
+        });
         for (const auto& s : shard_sig) {
-            fp = ds_cold_moe_fnv1a(s.first.data(), s.first.size(), fp);
-            fp = ds_cold_moe_fnv1a(&s.second, sizeof(s.second), fp);
+            fp = ds_cold_moe_fnv1a(s.name.data(), s.name.size(), fp);
+            fp = ds_cold_moe_fnv1a(&s.sz, sizeof(s.sz), fp);
+            fp = ds_cold_moe_fnv1a(&s.mtime, sizeof(s.mtime), fp);
         }
     }
 
@@ -1231,7 +1530,8 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         }
     }
 
-    auto emb_wb = impl_->load_st_dense(st, "embed_tokens.weight");
+    const std::string emb_name = st.has("embed.weight") ? "embed.weight" : "embed_tokens.weight";
+    auto emb_wb = impl_->load_st_dense(st, emb_name);
     impl_->embed_tokens = emb_wb.buf;
     impl_->output_norm = impl_->load_st_f32(st, "norm.weight");
     impl_->lm_head = impl_->load_st_exl3_or_dense(st, "head");
@@ -1245,18 +1545,31 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         impl_->cold_plan = DsColdMoePlan::build(
             cfg.num_hidden_layers, (uint32_t)cfg.n_routed_experts, cold_moe.cold_pct, false,
             counts.empty() ? nullptr : &counts);
+        if (cold_moe.cache_mb > 0) {
+            size_t est_exp_bytes = 3ull * (size_t)cfg.hidden_size * (size_t)cfg.expert_intermediate_size + 65536ull;
+            size_t budget_bytes = (size_t)cold_moe.cache_mb * 1024ull * 1024ull;
+            impl_->cold_lru_cap = std::max<size_t>(1u, budget_bytes / std::max<size_t>(1u, est_exp_bytes));
+        }
     }
 
     DsColdMoeStoreWriter cold_writer;
     std::string cold_path;
+    bool cold_need_write = false;
     if (impl_->cold_plan.active()) {
         std::string dir = ds_cold_moe_resolve_dir(cold_moe, rank_cache_dir);
         cold_path = ds_cold_moe_file_path(dir, 0u, impl_->cold_plan.fingerprint);
-        std::string err;
-        uint64_t max_rec = 0;
-        for (const auto& lp : impl_->cold_plan.layers) max_rec += lp.n_cold;
-        if (!cold_writer.begin(cold_path, 1u, 0u, impl_->cold_plan, impl_->model_fingerprint, max_rec, err)) {
-            throw std::runtime_error("Cold-MoE NVMe writer begin failed: " + err);
+        std::string verr;
+        if (impl_->cold_reader.open_and_validate(cold_path, 1u, 0u, impl_->cold_plan, impl_->model_fingerprint, verr)) {
+            fprintf(stderr, "[warpgrid-ds-metal] Reusing validated Cold-MoE NVMe store: %s (%zu records)\n",
+                    cold_path.c_str(), impl_->cold_reader.num_records());
+        } else {
+            cold_need_write = true;
+            std::string err;
+            uint64_t max_rec = 0;
+            for (const auto& lp : impl_->cold_plan.layers) max_rec += lp.n_cold;
+            if (!cold_writer.begin(cold_path, 1u, 0u, impl_->cold_plan, impl_->model_fingerprint, max_rec, err)) {
+                throw std::runtime_error("Cold-MoE NVMe writer begin failed: " + err);
+            }
         }
     }
 
@@ -1315,7 +1628,8 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             lw.ffn_up_exps = impl_->load_st_exl3_groups(st, p + "ffn.experts.", ".w3", lp.hot_orig);
             lw.ffn_down_exps = impl_->load_st_exl3_groups(st, p + "ffn.experts.", ".w2", lp.hot_orig);
 
-            for (uint32_t eid : lp.cold_orig) {
+            if (cold_need_write) {
+                for (uint32_t eid : lp.cold_orig) {
                 std::string pg = p + "ffn.experts." + std::to_string(eid);
                 auto read_one = [&](const std::string& sub, std::vector<uint8_t>& t,
                                     std::vector<uint8_t>& suh, std::vector<uint8_t>& svh,
@@ -1362,8 +1676,9 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                 push(ut); push(usu); push(usv);
                 push(dt); push(dsu); push(dsv);
                 std::string err;
-                if (!cold_writer.append_expert(rec, packed.data(), err)) {
-                    throw std::runtime_error("Cold-MoE append failed: " + err);
+                    if (!cold_writer.append_expert(rec, packed.data(), err)) {
+                        throw std::runtime_error("Cold-MoE append failed: " + err);
+                    }
                 }
             }
         } else {
@@ -1373,9 +1688,14 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             lw.ffn_up_exps = impl_->load_st_exl3_groups(st, p + "ffn.experts.", ".w3", all_ids);
             lw.ffn_down_exps = impl_->load_st_exl3_groups(st, p + "ffn.experts.", ".w2", all_ids);
         }
+        st.evict_all_pages();
+        if (((l + 1) % 10 == 0) || (l + 1 == cfg.num_hidden_layers)) {
+            fprintf(stderr, "[warpgrid-ds-metal] loaded layer %d/%d (experts=%d, hot=%u)\n",
+                    l + 1, cfg.num_hidden_layers, cfg.n_routed_experts, lw.ffn_gate_exps.e_count);
+        }
     }
 
-    if (impl_->cold_plan.active()) {
+    if (impl_->cold_plan.active() && cold_need_write) {
         std::string err;
         uint64_t cold_bytes = 0;
         if (!cold_writer.finalize(err, &cold_bytes)) {
@@ -1384,11 +1704,14 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         if (!impl_->cold_reader.open_and_validate(cold_path, 1u, 0u, impl_->cold_plan, impl_->model_fingerprint, err)) {
             throw std::runtime_error("Cold-MoE validate failed: " + err);
         }
+        fprintf(stderr, "[warpgrid-ds-metal] wrote %.2f GiB Cold-MoE NVMe store to %s (%zu records)\n",
+                (double)cold_bytes / (1024.0 * 1024.0 * 1024.0), cold_path.c_str(), impl_->cold_reader.num_records());
     }
 
     if (draft_k > 0 && st.has("mtp.0.main_proj.trellis")) {
         impl_->dspark.main_proj = impl_->load_st_exl3(st, "mtp.0.main_proj");
-        if (st.has("mtp.0.norm.weight")) impl_->dspark.norm_w = impl_->load_st_f32(st, "mtp.0.norm.weight");
+        if (st.has("mtp.0.main_norm.weight")) impl_->dspark.norm_w = impl_->load_st_f32(st, "mtp.0.main_norm.weight");
+        else if (st.has("mtp.0.norm.weight")) impl_->dspark.norm_w = impl_->load_st_f32(st, "mtp.0.norm.weight");
         impl_->dspark.slot_last_hidden.assign((size_t)max_slots, {});
         impl_->dspark.loaded = true;
     }
@@ -1447,7 +1770,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     impl_->b_oa = impl_->alloc_buf(T_cap * (size_t)std::max(1, cfg.o_group_count) * (size_t)cfg.o_lora_rank * sizeof(float));
     impl_->b_sub_out = impl_->alloc_buf(T_cap * D * sizeof(float));
     impl_->b_exl3_xh = impl_->alloc_buf(max_xh * sizeof(uint16_t));
-    impl_->b_exl3_yh = impl_->alloc_buf(std::max(T_cap * (size_t)cfg.vocab_size, max_xh) * sizeof(float));
+    impl_->b_exl3_yh = impl_->alloc_buf(std::max((size_t)32u * (size_t)cfg.vocab_size, max_xh) * sizeof(float));
     impl_->b_router_logits = impl_->alloc_buf(T_cap * (size_t)cfg.n_routed_experts * sizeof(float));
     impl_->b_topk_ids = impl_->alloc_buf(T_cap * top_k * sizeof(int32_t));
     impl_->b_topk_w = impl_->alloc_buf(T_cap * top_k * sizeof(float));
@@ -1466,8 +1789,15 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     size_t ple_dim = (size_t)std::max(1, cfg.ple_n_heads * cfg.ple_head_dim);
     impl_->b_engram_rows = impl_->alloc_buf(T_cap * ple_dim * sizeof(float));
     impl_->b_engram_kv = impl_->alloc_buf(T_cap * (hc + 1) * D * sizeof(float));
-    impl_->b_logits = impl_->alloc_buf(T_cap * (size_t)cfg.vocab_size * sizeof(float));
+    impl_->b_logits = impl_->alloc_buf((size_t)32u * (size_t)cfg.vocab_size * sizeof(float));
+    impl_->b_last_hidden = impl_->alloc_buf(D * sizeof(float));
+    impl_->b_last_norm = impl_->alloc_buf(D * sizeof(float));
     impl_->b_argmax_out = impl_->alloc_buf(sizeof(int32_t));
+    impl_->b_cold_in = impl_->alloc_buf(T_cap * top_k * D * sizeof(float));
+    impl_->b_cold_g = impl_->alloc_buf(T_cap * (size_t)cfg.expert_intermediate_size * sizeof(float));
+    impl_->b_cold_u = impl_->alloc_buf(T_cap * (size_t)cfg.expert_intermediate_size * sizeof(float));
+    impl_->b_cold_a = impl_->alloc_buf(T_cap * (size_t)cfg.expert_intermediate_size * sizeof(float));
+    impl_->b_cold_d = impl_->alloc_buf(T_cap * top_k * D * sizeof(float));
 }
 
 void DeepSeekV41Model::run_tp_worker() {}
@@ -1626,33 +1956,29 @@ void DeepSeekV41Model::forward_logits(const int32_t* h_tokens, int T, int start_
                                       std::vector<float>& h_logits, int slot_id) {
     int cap = (int)impl_->b_toks_cap;
     int off = 0;
-    int last_chunk = 0;
     while (off < T) {
         int chunk = std::min(cap, T - off);
         bool is_last = (off + chunk == T);
-        impl_->run_forward_internal(*this, h_tokens + off, chunk, start_pos + off, slot_id, is_last);
-        last_chunk = chunk;
+        impl_->run_forward_internal(*this, h_tokens + off, chunk, start_pos + off, slot_id, is_last, false);
         off += chunk;
     }
     h_logits.resize((size_t)cfg.vocab_size);
-    const float* last_row = static_cast<const float*>(impl_->b_logits.contents) + (size_t)(last_chunk - 1) * (size_t)cfg.vocab_size;
+    const float* last_row = static_cast<const float*>(impl_->b_logits.contents);
     std::memcpy(h_logits.data(), last_row, (size_t)cfg.vocab_size * sizeof(float));
 }
 
 int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
     int cap = (int)impl_->b_toks_cap;
     int off = 0;
-    int last_chunk = 0;
     bool was_enc_only = false;
     while (off < T) {
         int chunk = std::min(cap, T - off);
         bool is_last = (off + chunk == T);
-        was_enc_only = impl_->run_forward_internal(*this, h_tokens + off, chunk, start_pos + off, slot_id, is_last);
-        last_chunk = chunk;
+        was_enc_only = impl_->run_forward_internal(*this, h_tokens + off, chunk, start_pos + off, slot_id, is_last, false);
         off += chunk;
     }
-    if (was_enc_only || last_chunk <= 0) return 0;
-    const float* last_row = static_cast<const float*>(impl_->b_logits.contents) + (size_t)(last_chunk - 1) * (size_t)cfg.vocab_size;
+    if (was_enc_only || T <= 0) return 0;
+    const float* last_row = static_cast<const float*>(impl_->b_logits.contents);
     int32_t best = 0;
     float bv = last_row[0];
     for (int i = 1; i < cfg.vocab_size; ++i) {
@@ -1674,7 +2000,7 @@ void DeepSeekV41Model::set_prefill_decoder_suffix(bool encoder_only, int suffix_
 }
 
 void DeepSeekV41Model::forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) {
-    impl_->run_forward_internal(*this, h_tokens, T, start_pos, 0, true);
+    impl_->run_forward_internal(*this, h_tokens, T, start_pos, 0, true, true);
     const float* lp = static_cast<const float*>(impl_->b_logits.contents);
     for (int t = 0; t < T; ++t) {
         const float* row = lp + (size_t)t * (size_t)cfg.vocab_size;
@@ -1691,7 +2017,7 @@ void DeepSeekV41Model::forward_batch_verify_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int L, int32_t* h_out_tokens) {
     for (int b = 0; b < B; ++b) {
-        impl_->run_forward_internal(*this, h_tokens + (size_t)b * L, L, h_positions[b], h_slots[b], true);
+        impl_->run_forward_internal(*this, h_tokens + (size_t)b * L, L, h_positions[b], h_slots[b], true, true);
         const float* lp = static_cast<const float*>(impl_->b_logits.contents);
         for (int t = 0; t < L; ++t) {
             const float* row = lp + (size_t)t * (size_t)cfg.vocab_size;
@@ -1752,7 +2078,7 @@ SpecVerifyResult DeepSeekV41Model::forward_verify_sampled(
     const std::vector<std::vector<std::pair<double, int32_t>>>*,
     int slot_id) {
     SpecVerifyResult res;
-    impl_->run_forward_internal(*this, h_tokens, T, start_pos, slot_id, true);
+    impl_->run_forward_internal(*this, h_tokens, T, start_pos, slot_id, true, true);
     const float* lp = static_cast<const float*>(impl_->b_logits.contents);
     std::vector<float> row((size_t)cfg.vocab_size);
     int acc = 0;

@@ -429,6 +429,26 @@ kernel void ds_kv_norm_rope_write_f16(
     }
 }
 
+struct DsKvRingWriteF32Params {
+    uint T;
+    uint start_pos;
+    uint ring_cap;
+    uint head_dim;
+};
+
+kernel void ds_kv_write_f32_ring(
+    device const float* src           [[buffer(0)]],
+    device float* dst_ring            [[buffer(1)]],
+    constant DsKvRingWriteF32Params& p [[buffer(2)]],
+    uint2 gid                         [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint t = gid.y;
+    if (d >= p.head_dim || t >= p.T) return;
+    uint slot_pos = ds_kv_ring_pos(p.start_pos + t, p.ring_cap);
+    dst_ring[ulong(slot_pos) * ulong(p.head_dim) + ulong(d)] = src[ulong(t) * ulong(p.head_dim) + ulong(d)];
+}
+
 struct DsCompReduceParams {
     uint n_blocks;
     uint ratio;

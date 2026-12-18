@@ -53,7 +53,7 @@ struct Exl3TileRegs {
     }
 
     inline uint get(uint idx, uint nwords) const {
-        uint m = idx % nwords;
+        uint m = ((nwords & (nwords - 1u)) == 0u) ? (idx & (nwords - 1u)) : ((idx >= nwords) ? (idx - nwords) : idx);
         uint lo = simd_shuffle(w0, ushort(m & 31u));
         uint hi = simd_shuffle(w1, ushort(m & 31u));
         return (m < 32u) ? lo : hi;
@@ -70,6 +70,32 @@ inline uint exl3_extract_state(thread const Exl3TileRegs& tr, uint t_off, uint b
     uint b = tr.get(i1, nwords);
     ulong merged = (ulong(a) << 32ul) | ulong(b);
     return uint((merged >> ulong(s0)) & 0xfffful);
+}
+
+inline void exl3_dq4_f32(thread const Exl3TileRegs& tr, uint t_off, uint bits_x2, uint nwords,
+                         thread float& d0, thread float& d1, thread float& d2, thread float& d3) {
+    if (bits_x2 <= 8u) {
+        uint b1_0 = ((t_off + 257u) * bits_x2) >> 1u;
+        uint b1_1 = ((t_off + 258u) * bits_x2) >> 1u;
+        uint b1_2 = ((t_off + 259u) * bits_x2) >> 1u;
+        uint b1_3 = ((t_off + 260u) * bits_x2) >> 1u;
+        uint b0 = b1_0 - 16u;
+        uint i0 = b0 >> 5u;
+        uint i3 = (b1_3 - 1u) >> 5u;
+        uint top_bit = (i3 + 1u) << 5u;
+        uint a = tr.get(i0, nwords);
+        uint b = tr.get(i3, nwords);
+        ulong merged = (ulong(a) << 32ul) | ulong(b);
+        d0 = float(exl3_decode_mul1_half(uint((merged >> ulong(top_bit - b1_0)) & 0xfffful)));
+        d1 = float(exl3_decode_mul1_half(uint((merged >> ulong(top_bit - b1_1)) & 0xfffful)));
+        d2 = float(exl3_decode_mul1_half(uint((merged >> ulong(top_bit - b1_2)) & 0xfffful)));
+        d3 = float(exl3_decode_mul1_half(uint((merged >> ulong(top_bit - b1_3)) & 0xfffful)));
+    } else {
+        d0 = float(exl3_decode_mul1_half(exl3_extract_state(tr, t_off + 0u, bits_x2, nwords)));
+        d1 = float(exl3_decode_mul1_half(exl3_extract_state(tr, t_off + 1u, bits_x2, nwords)));
+        d2 = float(exl3_decode_mul1_half(exl3_extract_state(tr, t_off + 2u, bits_x2, nwords)));
+        d3 = float(exl3_decode_mul1_half(exl3_extract_state(tr, t_off + 3u, bits_x2, nwords)));
+    }
 }
 
 struct Exl3UnpackParams {
@@ -193,16 +219,10 @@ kernel void exl3_gemv_from_xh_f16(
             float x2 = float(xm[kbase + r0 + 8u]);
             float x3 = float(xm[kbase + r0 + 9u]);
 
-            float w0 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 0u, kBitsX2, nwords)));
-            float w1 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 1u, kBitsX2, nwords)));
-            float w2 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 2u, kBitsX2, nwords)));
-            float w3 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 3u, kBitsX2, nwords)));
+            float w0, w1, w2, w3, w4, w5, w6, w7;
+            exl3_dq4_f32(tr, lane * 8u + 0u, kBitsX2, nwords, w0, w1, w2, w3);
             acc_lo = fma(x0, w0, fma(x1, w1, fma(x2, w2, fma(x3, w3, acc_lo))));
-
-            float w4 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 4u, kBitsX2, nwords)));
-            float w5 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 5u, kBitsX2, nwords)));
-            float w6 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 6u, kBitsX2, nwords)));
-            float w7 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 7u, kBitsX2, nwords)));
+            exl3_dq4_f32(tr, lane * 8u + 4u, kBitsX2, nwords, w4, w5, w6, w7);
             acc_hi = fma(x0, w4, fma(x1, w5, fma(x2, w6, fma(x3, w7, acc_hi))));
         }
     }
@@ -298,9 +318,25 @@ kernel void exl3_gemm_from_xh_f16(
                 device const uint* tptr = trellis + (ulong(tk) * ulong(tiles_n) + ulong(tn)) * ulong(nwords);
                 Exl3TileRegs tr;
                 tr.load(tptr, lane, nwords);
-                for (uint j = 0u; j < 8u; ++j) {
-                    uint state = exl3_extract_state(tr, lane * 8u + j, kBitsX2, nwords);
-                    sB[(ksub * 16u + rows[j]) * 64u + tn_local * 16u + cols[j]] = exl3_decode_mul1_half(state);
+                if (kBitsX2 <= 8u) {
+                    float d0, d1, d2, d3, d4, d5, d6, d7;
+                    exl3_dq4_f32(tr, lane * 8u, kBitsX2, nwords, d0, d1, d2, d3);
+                    exl3_dq4_f32(tr, lane * 8u + 4u, kBitsX2, nwords, d4, d5, d6, d7);
+                    uint kb = ksub * 16u;
+                    uint nb = tn_local * 16u;
+                    sB[(kb + rows[0]) * 64u + nb + cols[0]] = half(d0);
+                    sB[(kb + rows[1]) * 64u + nb + cols[1]] = half(d1);
+                    sB[(kb + rows[2]) * 64u + nb + cols[2]] = half(d2);
+                    sB[(kb + rows[3]) * 64u + nb + cols[3]] = half(d3);
+                    sB[(kb + rows[4]) * 64u + nb + cols[4]] = half(d4);
+                    sB[(kb + rows[5]) * 64u + nb + cols[5]] = half(d5);
+                    sB[(kb + rows[6]) * 64u + nb + cols[6]] = half(d6);
+                    sB[(kb + rows[7]) * 64u + nb + cols[7]] = half(d7);
+                } else {
+                    for (uint j = 0u; j < 8u; ++j) {
+                        uint state = exl3_extract_state(tr, lane * 8u + j, kBitsX2, nwords);
+                        sB[(ksub * 16u + rows[j]) * 64u + tn_local * 16u + cols[j]] = exl3_decode_mul1_half(state);
+                    }
                 }
             } else {
                 for (uint j = 0u; j < 8u; ++j) {
@@ -442,16 +478,10 @@ kernel void exl3_grouped_gemv_from_xh_f16(
             float x2 = float(xm[kbase + r0 + 8u]);
             float x3 = float(xm[kbase + r0 + 9u]);
 
-            float w0 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 0u, kBitsX2, nwords)));
-            float w1 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 1u, kBitsX2, nwords)));
-            float w2 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 2u, kBitsX2, nwords)));
-            float w3 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 3u, kBitsX2, nwords)));
+            float w0, w1, w2, w3, w4, w5, w6, w7;
+            exl3_dq4_f32(tr, lane * 8u + 0u, kBitsX2, nwords, w0, w1, w2, w3);
             acc_lo = fma(x0, w0, fma(x1, w1, fma(x2, w2, fma(x3, w3, acc_lo))));
-
-            float w4 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 4u, kBitsX2, nwords)));
-            float w5 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 5u, kBitsX2, nwords)));
-            float w6 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 6u, kBitsX2, nwords)));
-            float w7 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 7u, kBitsX2, nwords)));
+            exl3_dq4_f32(tr, lane * 8u + 4u, kBitsX2, nwords, w4, w5, w6, w7);
             acc_hi = fma(x0, w4, fma(x1, w5, fma(x2, w6, fma(x3, w7, acc_hi))));
         }
     }
@@ -592,16 +622,10 @@ kernel void exl3_moe_gemv_from_xh_f16(
             float x2 = float(xm[kbase + r0 + 8u]);
             float x3 = float(xm[kbase + r0 + 9u]);
 
-            float w0 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 0u, kBitsX2, nwords)));
-            float w1 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 1u, kBitsX2, nwords)));
-            float w2 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 2u, kBitsX2, nwords)));
-            float w3 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 3u, kBitsX2, nwords)));
+            float w0, w1, w2, w3, w4, w5, w6, w7;
+            exl3_dq4_f32(tr, lane * 8u + 0u, kBitsX2, nwords, w0, w1, w2, w3);
             acc_lo = fma(x0, w0, fma(x1, w1, fma(x2, w2, fma(x3, w3, acc_lo))));
-
-            float w4 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 4u, kBitsX2, nwords)));
-            float w5 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 5u, kBitsX2, nwords)));
-            float w6 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 6u, kBitsX2, nwords)));
-            float w7 = float(exl3_decode_mul1_half(exl3_extract_state(tr, lane * 8u + 7u, kBitsX2, nwords)));
+            exl3_dq4_f32(tr, lane * 8u + 4u, kBitsX2, nwords, w4, w5, w6, w7);
             acc_hi = fma(x0, w4, fma(x1, w5, fma(x2, w6, fma(x3, w7, acc_hi))));
         }
     }
