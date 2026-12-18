@@ -5102,6 +5102,7 @@ void Qwen4Model::capture_tiered_decode_graphs(int slot_id) {
         };
         const bool zero_sync_cap = tiered_moe_q3 && moe_tier_pool.zero_sync_handoff_active();
         const bool export_cpu_cap = zero_sync_cap && moe_tier_pool.hybrid_cpu_miss_active();
+        const bool export_weights_cap = export_cpu_cap || (zero_sync_cap && spec_self_moe);
         bool any_quad_qkvi = false;
         bool any_shared_swiglu = false;
 
@@ -5324,7 +5325,7 @@ void Qwen4Model::capture_tiered_decode_graphs(int slot_id) {
                         moe_tier_pool.d_handoff_hdr(),
                         export_cpu_cap ? moe_tier_pool.d_handoff_x() : nullptr,
                         moe_tier_pool.d_handoff_gpu_seq(),
-                        E, K, D, cfg.norm_topk_prob, export_cpu_cap, stream);
+                        E, K, D, cfg.norm_topk_prob, export_weights_cap, stream);
                 } else {
                     launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, 1, E, K, cfg.norm_topk_prob, stream);
                 }

@@ -545,12 +545,24 @@ static void bench_real_wgkv_if_present() {
     }
 }
 
+static void test_ssd_compress_decompression_cap_bounds() {
+    CHECK(SsdPrefixCacheStore::max_decompressed_bytes(0u) == (512ULL << 20),
+          "max_decompressed_bytes floor at 512 MiB");
+    CHECK(SsdPrefixCacheStore::max_decompressed_bytes(1ULL << 30) == (2ULL << 30),
+          "max_decompressed_bytes scales 2x hard_cap");
+    CHECK(SsdPrefixCacheStore::max_decompressed_bytes(16ULL << 30) == (4ULL << 30),
+          "max_decompressed_bytes caps at 4 GiB");
+    CHECK(SsdPrefixCacheStore::max_decompressed_bytes(std::numeric_limits<uint64_t>::max()) == (4ULL << 30),
+          "max_decompressed_bytes avoids u64 overflow");
+}
+
 int main() {
     test_fp16_codec();
     test_byte_shuffle();
     test_lz4_block_and_adversarial();
     test_chunked_container_and_adversarial();
     test_ssd_store_compressed_and_compat();
+    test_ssd_compress_decompression_cap_bounds();
     bench_real_wgkv_if_present();
 
     std::printf("\nSPEC-24 host tests: %d passed, %d failed\n", g_pass, g_fail);

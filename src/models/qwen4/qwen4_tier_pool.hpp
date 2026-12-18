@@ -1584,6 +1584,7 @@ public:
 
         const size_t topk_count = static_cast<size_t>(T) * static_cast<size_t>(K_);
         const bool use_cpu_miss_t1 = (T == 1 && K_ == 8 && hybrid_cpu_miss_ && cpu_miss_exec_ != nullptr);
+        const bool need_topk_weights_t1 = use_cpu_miss_t1 || (T == 1 && K_ == 8 && draft_vram_only_);
         const bool use_cpu_miss_verify = (T >= 2 && T <= kMaxHybridVerifyT && K_ == 8 &&
                                           hybrid_cpu_miss_ && cpu_miss_exec_ != nullptr &&
                                           verify_cpu_miss_cap_ > 0);
@@ -1597,7 +1598,7 @@ public:
             if (!handoff_pre_exported) {
                 launch_qwen4_export_t1_handoff(
                     d_topk_ids,
-                    use_cpu_miss_t1 ? d_topk_weights : nullptr,
+                    need_topk_weights_t1 ? d_topk_weights : nullptr,
                     use_cpu_miss_t1 ? d_x : nullptr,
                     d_handoff_hdr_,
                     use_cpu_miss_t1 ? d_handoff_x_ : nullptr,
@@ -1639,7 +1640,7 @@ public:
             }
             ++telemetry_.zero_sync_handoffs;
             topk_ids = h_handoff_hdr_->topk_ids;
-            topk_w_t1 = h_handoff_hdr_->topk_weights;
+            topk_w_t1 = need_topk_weights_t1 ? h_handoff_hdr_->topk_weights : nullptr;
             h_x_u16_t1 = h_handoff_x_;
         } else {
             // Legacy pinned D2H memcpy + lightweight event sync (T > 1 or fallback when zero-sync disabled)
@@ -1651,6 +1652,9 @@ public:
                                                    static_cast<size_t>(D_) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
                 Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(h_topk_weights_pin_.data(), d_topk_weights,
                                                    static_cast<size_t>(K_) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            } else if (need_topk_weights_t1) {
+                Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(h_topk_weights_pin_.data(), d_topk_weights,
+                                                   static_cast<size_t>(K_) * sizeof(float), cudaMemcpyDeviceToHost, stream));
             } else if (use_cpu_miss_verify) {
                 // SPEC-19B: Piggyback [T, D] BF16 (<= 32 KiB) onto the exact same topk_ready_ev_ (zero extra sync)
                 Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(h_x_t1_pin_.data(), d_x,
@@ -1660,7 +1664,7 @@ public:
             Q4_TIER_CUDA_CHECK(cudaEventRecord(topk_ready_ev_, stream));
             Q4_TIER_CUDA_CHECK(cudaEventSynchronize(topk_ready_ev_));
             topk_ids = reinterpret_cast<const int32_t*>(h_topk_ids_pin_.data());
-            topk_w_t1 = reinterpret_cast<const float*>(h_topk_weights_pin_.data());
+            topk_w_t1 = need_topk_weights_t1 ? reinterpret_cast<const float*>(h_topk_weights_pin_.data()) : nullptr;
             h_x_u16_t1 = reinterpret_cast<const uint16_t*>(h_x_t1_pin_.data());
         }
 

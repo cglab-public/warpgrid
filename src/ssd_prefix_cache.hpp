@@ -860,12 +860,29 @@ public:
         return 2u;
     }
 
-    static void maybe_compress_payload(SsdKvPayload& payload) {
+    uint64_t entry_hard_cap() const noexcept {
+        return (max_bytes_ > 0) ? static_cast<uint64_t>(max_bytes_) : (16ULL << 30);
+    }
+
+    static size_t max_decompressed_bytes(uint64_t hard_cap) noexcept {
+        // Bound COMBINED decompressed output (global + local) against configured quota (max 4 GiB)
+        // so a tiny crafted stream cannot trigger multi-GiB allocations per section.
+        const uint64_t scaled = (hard_cap <= (std::numeric_limits<uint64_t>::max() / 2ULL))
+            ? (hard_cap * 2ULL)
+            : std::numeric_limits<uint64_t>::max();
+        return static_cast<size_t>(std::min<uint64_t>(
+            4ULL << 30,
+            std::max<uint64_t>(scaled, 512ULL << 20)));
+    }
+
+    static void maybe_compress_payload(SsdKvPayload& payload, uint64_t hard_cap = (16ULL << 30)) {
         if (!ssd_compress_enabled()) return;
         if ((payload.hdr.flags & kSsdKvFlagLz4Compressed) != 0u) return;
 
         const size_t raw_total = payload.global_kv_raw.size() + payload.local_snap_raw.size();
-        if (raw_total < 4096u) return;
+        // Leave payloads that exceed the loader's decompression cap uncompressed so save() never
+        // writes a compressed entry that maybe_decompress_payload() would unconditionally reject.
+        if (raw_total < 4096u || raw_total > max_decompressed_bytes(hard_cap)) return;
 
         std::vector<uint8_t> comp_g;
         std::vector<uint8_t> comp_l;
@@ -896,11 +913,7 @@ public:
 
     bool maybe_decompress_payload(SsdKvPayload& payload, uint64_t hard_cap) const {
         if ((payload.hdr.flags & kSsdKvFlagLz4Compressed) == 0u) return true;
-        // Bound COMBINED decompressed output (global + local) against configured quota (max 4 GiB)
-        // so a tiny crafted stream cannot trigger multi-GiB allocations per section.
-        const size_t max_total = static_cast<size_t>(std::min<uint64_t>(
-            4ULL << 30,
-            std::max<uint64_t>(hard_cap * 2ULL, 512ULL << 20)));
+        const size_t max_total = max_decompressed_bytes(hard_cap);
         size_t remaining = max_total;
         if (!payload.global_kv_raw.empty()) {
             std::vector<uint8_t> raw_g;
@@ -932,7 +945,7 @@ public:
         if (payload.tokens.size() != (size_t)payload.hdr.num_blocks * kKvBlockSize) return false;
         const uint64_t t0 = now_ns();
 
-        maybe_compress_payload(payload);
+        maybe_compress_payload(payload, entry_hard_cap());
         payload.hdr.version = 1;
         payload.hdr.kv_block_size = kKvBlockSize;
         payload.hdr.model_fingerprint = model_fingerprint_;
