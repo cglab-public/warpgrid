@@ -21762,7 +21762,24 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::ds_cold_moe_safe_checkpoint_layer(39u, 4u, 40u, topk_src.data(), topk_src.size()), 36u);
     });
     run_test("ds_cold_moe_graph_segment_plan_zero_overhead_and_boundaries", [] {
+        EXPECT_TRUE(!ink::ds_cold_moe_use_segmented_resume(false, false, false));
+        EXPECT_TRUE(!ink::ds_cold_moe_use_segmented_resume(false, true, false));
+        EXPECT_TRUE(!ink::ds_cold_moe_use_segmented_resume(false, false, true));
+        EXPECT_TRUE(!ink::ds_cold_moe_use_segmented_resume(true, false, false));
+        EXPECT_TRUE(ink::ds_cold_moe_use_segmented_resume(true, true, false));
+        EXPECT_TRUE(ink::ds_cold_moe_use_segmented_resume(true, false, true));
+
         const int ple[2] = {1, 14};
+        auto c1_default = ink::ds_cold_moe_build_graph_segments(
+            40, ink::ds_cold_moe_use_segmented_resume(true, false, false), true, ple, 2u, 8);
+        EXPECT_EQ(c1_default.n_segs, 3);
+        EXPECT_EQ(c1_default.seg_start[0], 0);
+        EXPECT_EQ(c1_default.seg_end[0], 1);
+        EXPECT_EQ(c1_default.seg_start[1], 1);
+        EXPECT_EQ(c1_default.seg_end[1], 14);
+        EXPECT_EQ(c1_default.seg_start[2], 14);
+        EXPECT_EQ(c1_default.seg_end[2], 40);
+
         auto off_no_engram = ink::ds_cold_moe_build_graph_segments(40, false, false, ple, 2u, 8);
         EXPECT_EQ(off_no_engram.n_segs, 1);
         EXPECT_EQ(off_no_engram.seg_start[0], 0);

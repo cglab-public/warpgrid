@@ -932,6 +932,7 @@ struct DeepSeekV41Model::Impl {
     int cold_moe_seg_layers = kDsColdMoeDefaultSegLayers;
     bool cold_moe_early_abort = false;
     int cold_moe_max_resumes = 1;
+    bool cold_moe_single_slot_resume = false;
     static int cold_moe_seg_layers_from_env() {
         const char* e = std::getenv("WARPGRID_COLD_MOE_SEG_LAYERS");
         if (!e || !*e) return kDsColdMoeDefaultSegLayers;
@@ -948,6 +949,11 @@ struct DeepSeekV41Model::Impl {
         if (!e || !*e) return 1;
         int n = std::atoi(e);
         return (n >= -1 && n <= kDsColdMoeMaxGraphSegs) ? n : 1;
+    }
+    static bool cold_moe_single_slot_resume_from_env() {
+        const char* e = std::getenv("WARPGRID_COLD_MOE_SINGLE_SLOT_RESUME");
+        if (!e || !*e) return false;
+        return std::atoi(e) != 0;
     }
     std::unordered_map<uint32_t, SegGraph> fwd_graphs;
     std::unordered_map<uint32_t, bool> fwd_graph_warmed;
@@ -5587,13 +5593,15 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     impl_->cold_moe_seg_layers = Impl::cold_moe_seg_layers_from_env();
     impl_->cold_moe_early_abort = Impl::cold_moe_early_abort_from_env();
     impl_->cold_moe_max_resumes = Impl::cold_moe_max_resumes_from_env();
+    impl_->cold_moe_single_slot_resume = Impl::cold_moe_single_slot_resume_from_env();
     if (tp_size > 1) {
-        int32_t cold_wire[5] = {
+        int32_t cold_wire[6] = {
             cold_moe.cold_pct,
             cold_moe.cache_mb,
             impl_->cold_moe_seg_layers,
             impl_->cold_moe_early_abort ? 1 : 0,
-            impl_->cold_moe_max_resumes
+            impl_->cold_moe_max_resumes,
+            impl_->cold_moe_single_slot_resume ? 1 : 0
         };
         if (tp_rank == 0) {
             impl_->comm.ctrl.broadcast_bytes(cold_wire, sizeof(cold_wire));
@@ -5604,6 +5612,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             impl_->cold_moe_seg_layers = std::clamp((int)cold_wire[2], 1, 40);
             impl_->cold_moe_early_abort = (cold_wire[3] != 0);
             impl_->cold_moe_max_resumes = std::clamp((int)cold_wire[4], -1, kDsColdMoeMaxGraphSegs);
+            impl_->cold_moe_single_slot_resume = (cold_wire[5] != 0);
         }
     }
     std::string cold_moe_path;
@@ -8674,10 +8683,12 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
             }
             impl_->collect_eager_cold_dyn_hits();
         };
+        const bool fwd_use_seg_resume = ds_cold_moe_use_segmented_resume(
+            impl_->cold_moe_plan.active(), false, impl_->cold_moe_single_slot_resume);
         auto git = impl_->fwd_graphs.find(gkey);
         if (git == impl_->fwd_graphs.end()) {
             DsColdMoeGraphSegPlan plan = ds_cold_moe_build_graph_segments(
-                cfg.num_hidden_layers, impl_->cold_moe_plan.active(), engram_overlap,
+                cfg.num_hidden_layers, fwd_use_seg_resume, engram_overlap,
                 cfg.ple_layers.data(), cfg.ple_layers.size(), impl_->cold_moe_seg_layers);
             int n_segs = plan.n_segs;
             Impl::SegGraph sg{};
@@ -8735,13 +8746,14 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                 impl_->collect_eager_cold_dyn_hits();
             }
             return finish_fwd_graph();
-        } else if (!impl_->cold_moe_plan.active()) {
+        } else if (!fwd_use_seg_resume) {
             const auto& sg = git->second;
             impl_->check_rdma_ok();
             for (int s = 0; s < sg.n_segs; ++s) {
                 if (sg.plan.engram_idx[s] >= 0) deliver_engram_layer(sg.plan.engram_idx[s]);
                 cuda_check(cudaGraphLaunch(sg.seg[s], impl_->stream), "fwd_graph_launch");
             }
+            if (impl_->cold_moe_plan.active()) replay_if_cold_miss();
             return finish_fwd_graph();
         } else {
             const auto& sg = git->second;
@@ -13251,8 +13263,10 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
                 if (!impl_->can_capture_dynamic_batch_graph(impl_->batch_graphs.size(), tp_rank, tp_size)) {
                     // TP-agreed eager fallback for rare/over-budget batch shapes (prevents OOM spikes).
                 } else {
+                const bool batch_use_seg_resume = ds_cold_moe_use_segmented_resume(
+                    impl_->cold_moe_plan.active(), true, impl_->cold_moe_single_slot_resume);
                 DsColdMoeGraphSegPlan plan = ds_cold_moe_build_graph_segments(
-                    cfg.num_hidden_layers, impl_->cold_moe_plan.active(), engram_overlap,
+                    cfg.num_hidden_layers, batch_use_seg_resume, engram_overlap,
                     cfg.ple_layers.data(), cfg.ple_layers.size(), impl_->cold_moe_seg_layers);
                 int n_segs = plan.n_segs;
                 Impl::SegGraph sg{};

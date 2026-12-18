@@ -111,6 +111,12 @@ struct DsColdMoeGraphSegPlan {
     int engram_idx[kDsColdMoeMaxGraphSegs] = {};
 };
 
+inline bool ds_cold_moe_use_segmented_resume(bool cold_moe_active,
+                                             bool is_batched,
+                                             bool allow_single_slot = false) noexcept {
+    return cold_moe_active && (is_batched || allow_single_slot);
+}
+
 inline DsColdMoeGraphSegPlan ds_cold_moe_build_graph_segments(
     int num_layers,
     bool cold_moe_active,
