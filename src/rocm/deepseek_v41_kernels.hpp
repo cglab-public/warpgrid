@@ -31,10 +31,25 @@ void launch_rope_partial(float* x, uint32_t T, uint32_t start_pos, uint32_t pos_
                          uint32_t n_heads, uint32_t head_dim, uint32_t n_nope,
                          uint32_t n_rot, uint32_t inverse, float freq_base, hipStream_t stream);
 
+void launch_rope_partial_dpos(float* x, const int32_t* d_pos, uint32_t n_heads, uint32_t head_dim,
+                              uint32_t n_nope, uint32_t n_rot, uint32_t inverse, float freq_base,
+                              hipStream_t stream);
+
 void launch_comp_group_reduce(const float* raw_kv, const float* raw_score, const float* norm_w,
                               uint16_t* comp_kv_f16, uint32_t n_blocks, uint32_t start_comp,
                               uint32_t ratio, uint32_t head_dim, float eps, hipStream_t stream,
                               uint32_t start_raw_pos = 0u, uint32_t raw_cap = 0u);
+
+void launch_comp_group_reduce_dpos(const float* raw_kv, const float* raw_score, const float* norm_w,
+                                   uint16_t* comp_kv_f16, float* comp_tmp_kv, const int32_t* d_pos,
+                                   uint32_t ratio, uint32_t head_dim, float eps, uint32_t raw_cap,
+                                   hipStream_t stream);
+
+void launch_comp_finish_dpos(float* comp_tmp_kv, float* idx_k_tmp,
+                             uint16_t* comp_kv_f16, uint16_t* comp_ik_f16,
+                             const int32_t* d_pos, uint32_t ratio,
+                             uint32_t head_dim, uint32_t idx_dim,
+                             uint32_t n_rot, float freq_base, hipStream_t stream);
 
 void launch_indexer_score_topk(const float* idx_q, const uint16_t* comp_ik, const float* idx_w,
                                float* scratch_scores, int32_t* out_topk,
@@ -42,19 +57,42 @@ void launch_indexer_score_topk(const float* idx_q, const uint16_t* comp_ik, cons
                                uint32_t n_idx_head, uint32_t idx_dim, uint32_t ratio,
                                uint32_t sliding_window, uint32_t top_k, float iw_scale, hipStream_t stream);
 
+void launch_indexer_score_topk_dpos(const float* idx_q, const uint16_t* comp_ik, const float* idx_w,
+                                    float* scratch_scores, int32_t* out_topk,
+                                    const int32_t* d_pos, uint32_t max_comp,
+                                    uint32_t n_idx_head, uint32_t idx_dim, uint32_t ratio,
+                                    uint32_t sliding_window, uint32_t top_k, float iw_scale, hipStream_t stream);
+
 void launch_kv_write_f16(const float* src, uint16_t* kv_cache_slot, uint32_t T, uint32_t start_pos,
                          uint32_t head_dim, hipStream_t stream, uint32_t ring_cap = 0u);
+
+void launch_kv_write_f16_dpos(const float* src, uint16_t* kv_cache_slot, const int32_t* d_pos,
+                              uint32_t head_dim, hipStream_t stream, uint32_t ring_cap = 0u);
 
 void launch_mqa_sink_attn(const float* q, const uint16_t* kv_cache, const float* sinks, float* out,
                           uint32_t T, uint32_t start_pos, uint32_t n_heads, uint32_t head_dim,
                           uint32_t sliding_window, float scale, hipStream_t stream,
                           uint32_t kv_ring_cap = 0u, uint32_t swa_min_pos = 0u);
 
+void launch_mqa_sink_attn_dpos(const float* q, const uint16_t* kv_cache, const float* sinks, float* out,
+                               const int32_t* d_pos, uint32_t n_heads, uint32_t head_dim,
+                               uint32_t sliding_window, float scale, hipStream_t stream,
+                               uint32_t kv_ring_cap = 0u);
+
 void launch_mqa_sink_comp_attn(const float* q, const uint16_t* kv_cache, const uint16_t* comp_kv,
                                const int32_t* topk_sel, const float* sinks, float* out,
                                uint32_t T, uint32_t start_pos, uint32_t n_heads, uint32_t head_dim,
                                uint32_t sliding_window, uint32_t n_comp_sel, float scale, hipStream_t stream,
                                uint32_t kv_ring_cap = 0u, uint32_t swa_min_pos = 0u);
+
+void launch_mqa_sink_comp_attn_dpos(const float* q, const uint16_t* kv_cache, const uint16_t* comp_kv,
+                                    const int32_t* topk_sel, const float* sinks, float* out,
+                                    const int32_t* d_pos, uint32_t n_heads, uint32_t head_dim,
+                                    uint32_t sliding_window, uint32_t n_comp_sel, float scale, hipStream_t stream,
+                                    uint32_t kv_ring_cap = 0u);
+
+void launch_copy_to_ring_f32_dpos(const float* src, float* ring_dst, const int32_t* d_pos,
+                                  uint32_t row_elems, uint32_t ring_cap, hipStream_t stream);
 
 void launch_router_sqrtsoftplus_topk(const float* logits, const float* bias,
                                      int32_t* out_ids, float* out_w,
@@ -84,8 +122,15 @@ void launch_dspark_mqa_sink_attn(const float* q, const float* kv_ring, const flo
                                  uint32_t head_dim, uint32_t anchor_pos, uint32_t n_swa,
                                  float scale, hipStream_t stream);
 
+void launch_markov_bias_add_bf16(const float* base_logits, const uint16_t* w1_bf16,
+                                 const uint16_t* w2_bf16, const int32_t* prev_tok_buf,
+                                 float* out_logits, uint32_t V, uint32_t R, uint32_t V_w1,
+                                 hipStream_t stream);
+
 void launch_add_f32(float* dst, const float* src, uint32_t n, hipStream_t stream);
 void launch_zero_f32(float* dst, uint32_t n, hipStream_t stream);
+void launch_copy_to_ring_f32(const float* src, float* ring_dst, uint32_t T, uint32_t start_pos,
+                             uint32_t row_elems, uint32_t ring_cap, hipStream_t stream);
 void launch_f32_to_bf16(const float* src, uint16_t* dst, size_t n, hipStream_t stream);
 void launch_bf16_to_f32(const uint16_t* src, float* dst, size_t n, hipStream_t stream);
 void launch_f16_to_f32(const uint16_t* src, float* dst, size_t n, hipStream_t stream);
