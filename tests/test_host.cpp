@@ -160,7 +160,9 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/generic_model.hpp"
 #include "../src/server.hpp"
 #include "../src/deepseek_config.hpp"
+#ifndef _WIN32
 #include "../src/engram.hpp"
+#endif
 #include "../src/exl3_format.hpp"
 #include "../src/deepseek_server.hpp"
 #define WARPGRID_MOBILE_API_IMPLEMENTATION
@@ -25539,6 +25541,7 @@ int main(int argc, char** argv) {
             EXPECT_EQ(plan.layers[0].n_cold, (uint32_t)((n_exp * 25) / 100));
         }
     });
+#ifndef _WIN32
     run_test("engram_honors_safetensors_index_json", []() {
         namespace fs = std::filesystem;
         fs::path tmp_dir = fs::temp_directory_path() / ("wg_engram_idx_test_" + std::to_string((long long)getpid()));
@@ -25607,6 +25610,7 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(threw_trav);
         fs::remove_all(tmp_dir, ec);
     });
+#endif
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
