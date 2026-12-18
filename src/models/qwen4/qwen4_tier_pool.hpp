@@ -636,6 +636,8 @@ private:
     // SPEC-14C: Regime-aware cache policy (dynamic prefill soft-pin <=6 layers -> flush-free TinyLFU/LFU + bypass ring)
     int max_soft_pin_layers_ = 0;
     bool has_active_soft_pins_ = false;
+    bool prefill_zipf_hot_pool_ = false;
+    int prefill_stream_cursor_ = 0;
     int decode_bypass_count_ = 0;
     int decode_bypass_cursor_ = 0;
     uint64_t decode_decay_counter_ = 0;
@@ -1099,6 +1101,8 @@ public:
         expert_freq_.clear();
         max_soft_pin_layers_ = 0;
         has_active_soft_pins_ = false;
+        prefill_zipf_hot_pool_ = false;
+        prefill_stream_cursor_ = 0;
         decode_bypass_count_ = 0;
         decode_bypass_cursor_ = 0;
         decode_decay_counter_ = 0;
@@ -1495,6 +1499,13 @@ public:
         int avail_for_pin = (num_vram_slots_ > working_reserve) ? (num_vram_slots_ - working_reserve) : 0;
         max_soft_pin_layers_ = std::min(6, ink::expert_slot_count(avail_for_pin, std::max(1, num_experts_), num_layers_));
         has_active_soft_pins_ = false;
+        {
+            const char* pz_env = std::getenv("WARPGRID_Q4_PREFILL_ZIPF");
+            const bool pz_enabled = !(pz_env && pz_env[0] == '0' && pz_env[1] == '\0');
+            prefill_zipf_hot_pool_ = pz_enabled && (num_layers_ >= 8) &&
+                                     (num_vram_slots_ >= 2 * init_wave_cap + num_layers_ * 8);
+            prefill_stream_cursor_ = 0;
+        }
 
         int desired_bypass = std::max(2 * K_, 32);
         decode_bypass_count_ = (num_vram_slots_ >= std::max(64, desired_bypass * 2)) ? desired_bypass : 0;
@@ -2244,9 +2255,18 @@ public:
                 // Skip when T < 16 so speculative verify does not double-increment TinyLFU below.
                 if (T >= 16) {
                     int e_id = layer * num_experts_ + e;
-                    uint32_t add = std::min<uint32_t>(3u, static_cast<uint32_t>(expert_to_tk[e].size()));
-                    if (expert_freq_[e_id] < 6u) {
-                        expert_freq_[e_id] = std::min<uint32_t>(6u, expert_freq_[e_id] + add);
+                    if (prefill_zipf_hot_pool_) {
+                        // Track Zipf prefill routing intensity up to 64 so hot experts outrank cold tail experts,
+                        // while decode-warmed experts (>64) stay protected across subsequent multi-turn prefills.
+                        uint32_t add = std::min<uint32_t>(16u, static_cast<uint32_t>(expert_to_tk[e].size()));
+                        if (expert_freq_[e_id] < 64u) {
+                            expert_freq_[e_id] = std::min<uint32_t>(64u, expert_freq_[e_id] + add);
+                        }
+                    } else {
+                        uint32_t add = std::min<uint32_t>(3u, static_cast<uint32_t>(expert_to_tk[e].size()));
+                        if (expert_freq_[e_id] < 6u) {
+                            expert_freq_[e_id] = std::min<uint32_t>(6u, expert_freq_[e_id] + add);
+                        }
                     }
                 }
             }
@@ -2388,8 +2408,10 @@ public:
         if (avail_ram_for_waves < eff_wave_cap) {
             eff_wave_cap = std::max(1, avail_ram_for_waves / 2);
         }
-        const bool layer_soft_pin = (!is_spec_verify) && (layer < max_soft_pin_layers_);
-        const int non_soft_pin_vram = is_spec_verify
+        const bool use_prefill_zipf = (!is_spec_verify) && prefill_zipf_hot_pool_ &&
+                                      (num_vram_slots_ >= 2 * eff_wave_cap + num_layers_ * 8);
+        const bool layer_soft_pin = (!is_spec_verify) && (!use_prefill_zipf) && (layer < max_soft_pin_layers_);
+        const int non_soft_pin_vram = (is_spec_verify || use_prefill_zipf)
             ? num_vram_slots_
             : (num_vram_slots_ - max_soft_pin_layers_ * num_experts_);
         const bool hold_prev_bank = (2 * eff_wave_cap <= non_soft_pin_vram) && (2 * eff_wave_cap <= avail_ram_for_waves);
@@ -2495,7 +2517,22 @@ public:
 
             // Pass C: Promote VRAM misses into Tier-1 VRAM on dedicated h2d_stream_
             // For speculative verify (T < 16): use TinyLFU + bypass ring so cold verify experts NEVER evict hot VRAM slots!
+            // For bulk prefill (T >= 16) with use_prefill_zipf: maintain a balanced per-layer Zipf hot pool in
+            // [0 .. main_slots_p - 1] across ALL layers and stream cold tail experts through a 2*wave_cap ring,
+            // eliminating the post-prefill cold-decode cliff where layers 6..36 started decode with 0 VRAM experts.
             const int main_slots_v = is_spec_verify ? (num_vram_slots_ - decode_bypass_count_) : num_vram_slots_;
+            const int prefill_ring_slots = use_prefill_zipf ? std::max(decode_bypass_count_, 2 * eff_wave_cap) : 0;
+            const int main_slots_p = use_prefill_zipf ? (num_vram_slots_ - prefill_ring_slots) : num_vram_slots_;
+            const int per_layer_hot_cap = use_prefill_zipf ? std::max(8, main_slots_p / std::max(1, num_layers_)) : 0;
+            std::vector<int> layer_main_counts;
+            if (use_prefill_zipf) {
+                layer_main_counts.assign(static_cast<size_t>(num_layers_), 0);
+                for (int s = 0; s < main_slots_p; ++s) {
+                    if (vram_slots_[s].owner >= 0 && vram_slots_[s].layer >= 0 && vram_slots_[s].layer < num_layers_) {
+                        ++layer_main_counts[static_cast<size_t>(vram_slots_[s].layer)];
+                    }
+                }
+            }
             for (size_t i = wave_start; i < wave_end; ++i) {
                 int e = gpu_experts[i];
                 int e_id = layer * num_experts_ + e;
@@ -2534,6 +2571,72 @@ public:
                                     ++telemetry_.bypass_inserts;
                                 }
                             }
+                        }
+                    } else if (use_prefill_zipf) {
+                        const uint32_t e_freq = expert_freq_[e_id];
+                        const int my_cnt = layer_main_counts[static_cast<size_t>(layer)];
+                        int free_slot = -1;
+                        int over_slot = -1;
+                        uint64_t over_key = UINT64_MAX;
+                        int same_slot = -1;
+                        uint32_t same_freq = UINT32_MAX;
+                        uint64_t same_key = UINT64_MAX;
+                        int glob_slot = -1;
+                        uint32_t glob_freq = UINT32_MAX;
+                        uint64_t glob_key = UINT64_MAX;
+                        for (int s = 0; s < main_slots_p; ++s) {
+                            const auto& sm = vram_slots_[s];
+                            if (sm.pin_count > 0) continue;
+                            if (sm.owner < 0) {
+                                if (free_slot < 0) free_slot = s;
+                                continue;
+                            }
+                            const uint32_t sf = expert_freq_[sm.owner];
+                            const uint64_t sk = (static_cast<uint64_t>(sf) << 32) | (sm.last_use_step & 0xFFFFFFFFULL);
+                            if (sk < glob_key) {
+                                glob_key = sk;
+                                glob_freq = sf;
+                                glob_slot = s;
+                            }
+                            if (sm.layer == layer) {
+                                if (sk < same_key) {
+                                    same_key = sk;
+                                    same_freq = sf;
+                                    same_slot = s;
+                                }
+                            } else if (sm.layer >= 0 && sm.layer < num_layers_ &&
+                                       layer_main_counts[static_cast<size_t>(sm.layer)] > per_layer_hot_cap) {
+                                if (sk < over_key) {
+                                    over_key = sk;
+                                    over_slot = s;
+                                }
+                            }
+                        }
+                        if (my_cnt < per_layer_hot_cap && free_slot >= 0) {
+                            victim = free_slot;
+                        } else if (my_cnt < per_layer_hot_cap && over_slot >= 0) {
+                            victim = over_slot;
+                        } else if (my_cnt < per_layer_hot_cap && glob_slot >= 0 && e_freq > glob_freq) {
+                            victim = glob_slot;
+                        } else if (my_cnt >= per_layer_hot_cap && same_slot >= 0 && e_freq > same_freq) {
+                            victim = same_slot;
+                        } else if (prefill_ring_slots > 0) {
+                            for (int tries = 0; tries < prefill_ring_slots; ++tries) {
+                                int cand = main_slots_p + ((prefill_stream_cursor_ + tries) % prefill_ring_slots);
+                                if (vram_slots_[cand].pin_count == 0) {
+                                    prefill_stream_cursor_ = (prefill_stream_cursor_ + tries + 1) % prefill_ring_slots;
+                                    victim = cand;
+                                    ++telemetry_.bypass_inserts;
+                                    break;
+                                }
+                            }
+                        }
+                        if (victim >= 0 && victim < main_slots_p) {
+                            if (vram_slots_[victim].owner >= 0 &&
+                                vram_slots_[victim].layer >= 0 && vram_slots_[victim].layer < num_layers_) {
+                                --layer_main_counts[static_cast<size_t>(vram_slots_[victim].layer)];
+                            }
+                            ++layer_main_counts[static_cast<size_t>(layer)];
                         }
                     } else {
                         victim = vram_belady_.select_victim(
