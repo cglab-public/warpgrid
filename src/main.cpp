@@ -2420,10 +2420,12 @@ int main(int argc, char** argv) {
 #if !defined(WARPGRID_ROCM)
             nmodel.rank_cache_dir = rank_cache_dir;
 #endif
-#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+#if defined(WARPGRID_METAL) || defined(WARPGRID_ROCM)
+            nmodel.dflash2_dir = dflash2_dir;
+#else
             nmodel.mtp_model_dir = dflash2_dir;
 #endif
-            nmodel.draft_k = draft_k;
+            nmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : 0);
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
@@ -2447,6 +2449,9 @@ int main(int argc, char** argv) {
                 nmodel.reset_cache(0);
                 auto t0 = std::chrono::steady_clock::now();
                 int32_t next_tok = nmodel.forward_and_greedy(pids.data(), (int)pids.size(), 0, 0);
+                if (nmodel.df2.loaded) {
+                    nmodel.commit_dspark_context((int)pids.size(), 0, 0);
+                }
                 auto t1 = std::chrono::steady_clock::now();
                 double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 std::vector<int32_t> gen;
@@ -2455,9 +2460,9 @@ int main(int argc, char** argv) {
                 auto d0 = std::chrono::steady_clock::now();
                 int total_spec_steps = 0;
                 int total_spec_accepted = 0;
-                if ((nmodel.mtp.loaded || nmodel.spec_ngram) && nmodel.draft_k > 0) {
+                if ((nmodel.df2.loaded || nmodel.mtp.loaded || nmodel.spec_ngram) && nmodel.draft_k > 0) {
                     int k = std::min(nmodel.draft_k, ink::NemoChonkModel::kMaxVerifyT - 1);
-                    int32_t step_out[8];
+                    int32_t step_out[ink::NemoChonkModel::kMaxVerifyT];
                     while ((int)gen.size() < bench_tokens && pos < nmodel.max_seq_len) {
                         if (tok.is_stop_token(next_tok)) break;
                         int rem_ctx = nmodel.max_seq_len - pos;
@@ -2492,9 +2497,10 @@ int main(int argc, char** argv) {
                 int dec_n = (int)gen.size() > 1 ? (int)gen.size() - 1 : 0;
                 double mean_acc = total_spec_steps > 0 ? (double)total_spec_accepted / total_spec_steps : 0.0;
                 double nc_cold_hit = ink::nemochonk_cold_moe_hit_rate(nmodel.cold_hits, nmodel.cold_misses) * 100.0;
-                fprintf(stderr, "[nemochonk bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s) [mtp=%s ngram=%d mean_a=%.2f fast_fp8=%d lm_fp8=%d cold_hit=%.1f%%]\n",
+                fprintf(stderr, "[nemochonk bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s) [df2=%s mtp=%s ngram=%d mean_a=%.2f fast_fp8=%d lm_fp8=%d cold_hit=%.1f%%]\n",
                         pids.size(), prefill_ms, prefill_ms > 0 ? pids.size() * 1000.0 / prefill_ms : 0.0,
                         dec_n, dec_s, dec_s > 0 ? dec_n / dec_s : 0.0,
+                        (nmodel.df2.loaded && nmodel.draft_k > 0) ? "on" : "off",
                         (nmodel.mtp.loaded && nmodel.draft_k > 0) ? "on" : "off",
                         nmodel.spec_ngram ? 1 : 0, mean_acc, nmodel.fast_fp8 ? 1 : 0,
                         nmodel.lm_head.is_mxfp8() ? 1 : 0,
@@ -2538,7 +2544,12 @@ int main(int argc, char** argv) {
             nmodel.tp_master = tp_master;
             nmodel.cold_moe_pct = ds_cold_moe.cold_pct;
             nmodel.moe_nvme_dir = ds_cold_moe.nvme_dir;
-            nmodel.draft_k = draft_k;
+#if defined(WARPGRID_ROCM)
+            nmodel.dflash2_dir = dflash2_dir;
+#else
+            nmodel.mtp_model_dir = dflash2_dir;
+#endif
+            nmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : 0);
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
@@ -2560,6 +2571,9 @@ int main(int argc, char** argv) {
                 nmodel.reset_cache(0);
                 auto t0 = std::chrono::steady_clock::now();
                 int32_t next_tok = nmodel.forward_and_greedy(pids.data(), (int)pids.size(), 0, 0);
+                if (nmodel.df2.loaded) {
+                    nmodel.commit_dspark_context((int)pids.size(), 0, 0);
+                }
                 auto t1 = std::chrono::steady_clock::now();
                 double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 std::vector<int32_t> gen;
@@ -2568,9 +2582,9 @@ int main(int argc, char** argv) {
                 auto d0 = std::chrono::steady_clock::now();
                 int total_spec_steps = 0;
                 int total_spec_accepted = 0;
-                if ((nmodel.mtp.loaded || nmodel.spec_ngram) && nmodel.draft_k > 0) {
+                if ((nmodel.df2.loaded || nmodel.mtp.loaded || nmodel.spec_ngram) && nmodel.draft_k > 0) {
                     int k = std::min(nmodel.draft_k, ink::NemoChonkModel::kMaxVerifyT - 1);
-                    int32_t step_out[8];
+                    int32_t step_out[ink::NemoChonkModel::kMaxVerifyT];
                     while ((int)gen.size() < bench_tokens && pos < nmodel.max_seq_len) {
                         if (tok.is_stop_token(next_tok)) break;
                         int rem_ctx = nmodel.max_seq_len - pos;
@@ -2604,9 +2618,10 @@ int main(int argc, char** argv) {
                 double dec_s = std::chrono::duration<double>(d1 - d0).count();
                 int dec_n = (int)gen.size() > 1 ? (int)gen.size() - 1 : 0;
                 double mean_acc = total_spec_steps > 0 ? (double)total_spec_accepted / total_spec_steps : 0.0;
-                fprintf(stderr, "[nemochonk bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s) [mtp=%s ngram=%d mean_a=%.2f fast_fp8=%d lm_fp8=%d cold_hit=%.1f%%]\n",
+                fprintf(stderr, "[nemochonk bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s) [df2=%s mtp=%s ngram=%d mean_a=%.2f fast_fp8=%d lm_fp8=%d cold_hit=%.1f%%]\n",
                         pids.size(), prefill_ms, prefill_ms > 0 ? pids.size() * 1000.0 / prefill_ms : 0.0,
                         dec_n, dec_s, dec_s > 0 ? dec_n / dec_s : 0.0,
+                        (nmodel.df2.loaded && nmodel.draft_k > 0) ? "on" : "off",
                         (nmodel.mtp.loaded && nmodel.draft_k > 0) ? "on" : "off",
                         nmodel.spec_ngram ? 1 : 0, mean_acc, nmodel.fast_fp8 ? 1 : 0,
                         nmodel.lm_head.is_mxfp8() ? 1 : 0,
