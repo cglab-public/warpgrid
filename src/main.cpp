@@ -2,15 +2,20 @@
 #include "models/inkling/cuda/model.hpp"
 #if defined(WARPGRID_METAL)
 #include "models/qwen4/metal/model.hpp"
+#include "models/muse_glimmer/metal/model.hpp"
+#include "models/nemochonk/metal/model.hpp"
 #include "metal/deepseek_v41_metal.hpp"
 #include "deepseek_server.hpp"
 #elif defined(WARPGRID_ROCM)
 #include "models/qwen4/rocm/model.hpp"
+#include "models/muse_glimmer/rocm/model.hpp"
+#include "models/nemochonk/rocm/model.hpp"
 #include "rocm/deepseek_v41_rocm.hpp"
 #include "deepseek_server.hpp"
 #else
 #include "models/qwen4/cuda/model.hpp"
 #include "models/ergo/cuda/model.hpp"
+#include "models/muse_glimmer/cuda/model.hpp"
 #include "models/nemochonk/cuda/model.hpp"
 #include "cuda/deepseek_v41_cuda.hpp"
 #include "deepseek_server.hpp"
@@ -196,6 +201,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         for (int p = 0; p < (int)ids.size();) {
             int n = std::min(model.max_batch_tokens, (int)ids.size() - p);
             next_tok = model.forward_and_greedy(ids.data() + p, n, p);
+            if (model.draft_k > 0) model.commit_dspark_context(n, p, 0);
             p += n;
         }
         auto t1 = std::chrono::steady_clock::now();
@@ -206,16 +212,20 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
         auto td0 = std::chrono::steady_clock::now();
         if (model.draft_k > 0) {
-            int32_t drafts[8], verify_in[8], verify_out[8];
+            int32_t drafts[32], verify_in[33], verify_out[33];
+            double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
             while ((int)gen.size() < o.bench_tokens && pos < model.max_seq_len) {
                 if (tok.is_stop_token(next_tok)) break;
-                int cur_k = std::min({model.draft_k, o.bench_tokens - (int)gen.size(), model.max_seq_len - pos - 1});
+                int cur_k = std::min({model.draft_k, 32, o.bench_tokens - (int)gen.size(), model.max_seq_len - pos - 1});
                 if (cur_k <= 0) {
                     next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
                     gen.push_back(next_tok);
                     break;
                 }
+                auto ts0 = std::chrono::steady_clock::now();
                 int n_draft = model.try_draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                auto ts1 = std::chrono::steady_clock::now();
+                draft_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
                 if (n_draft <= 0) {
                     next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
                     gen.push_back(next_tok);
@@ -223,14 +233,20 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
                 }
                 verify_in[0] = next_tok;
                 for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];
+                auto ts2 = std::chrono::steady_clock::now();
                 model.forward_verify_greedy(verify_in, n_draft + 1, pos, verify_out, 0);
+                auto ts3 = std::chrono::steady_clock::now();
+                verify_ms += std::chrono::duration<double, std::milli>(ts3 - ts2).count();
                 int acc = 0;
                 for (int j = 0; j < n_draft; ++j) {
                     if (verify_out[j] == drafts[j]) ++acc;
                     else break;
                 }
                 int emitted = acc + 1;
+                auto ts4 = std::chrono::steady_clock::now();
                 model.commit_dspark_context(emitted, pos, 0);
+                auto ts5 = std::chrono::steady_clock::now();
+                commit_ms += std::chrono::duration<double, std::milli>(ts5 - ts4).count();
                 spec_steps += 1;
                 spec_drafted += n_draft;
                 spec_accepted += acc;
@@ -246,6 +262,11 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
                 }
                 pos += emitted;
                 if (hit_eos) break;
+            }
+            if (o.profile_mode && spec_steps > 0) {
+                fprintf(stderr, "[spec-profile] rounds=%d avg: draft=%.2f ms, verify=%.2f ms, commit=%.2f ms (total=%.2f ms/round)\n",
+                        spec_steps, draft_ms / spec_steps, verify_ms / spec_steps, commit_ms / spec_steps,
+                        (draft_ms + verify_ms + commit_ms) / spec_steps);
             }
         } else {
             for (int step = 1; step < o.bench_tokens && pos < model.max_seq_len; ++step) {
@@ -2381,6 +2402,8 @@ int main(int argc, char** argv) {
             server.run();
             return 0;
         }
+#endif
+#if !defined(WARPGRID_ROCM)
         if (ink::NemoChonkConfig::is_nemochonk_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "NemoChonk";
             ink::Tokenizer tok;
@@ -2394,12 +2417,18 @@ int main(int argc, char** argv) {
             nmodel.tp_master = tp_master;
             nmodel.cold_moe_pct = ds_cold_moe.cold_pct;
             nmodel.moe_nvme_dir = ds_cold_moe.nvme_dir;
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             nmodel.rank_cache_dir = rank_cache_dir;
+#endif
             nmodel.draft_k = draft_k;
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
+#if defined(WARPGRID_METAL)
+            int nc_chunk = max_chunk_explicit ? max_chunk : 1024;
+#else
             int nc_chunk = max_chunk_explicit ? max_chunk : 512;
+#endif
             int nc_slots = (bench_mode && !max_slots_explicit) ? 1 : max_slots;
             nmodel.load(model_dir, max_seq, nc_chunk, nc_slots);
             if (tp_size > 1 && tp_rank > 0) {
@@ -2457,13 +2486,18 @@ int main(int argc, char** argv) {
                 double dec_s = std::chrono::duration<double>(d1 - d0).count();
                 int dec_n = (int)gen.size() > 1 ? (int)gen.size() - 1 : 0;
                 double mean_acc = total_spec_steps > 0 ? (double)total_spec_accepted / total_spec_steps : 0.0;
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+                double nc_cold_hit = ink::nemochonk_cold_moe_hit_rate(nmodel.cold_hits, nmodel.cold_misses) * 100.0;
+#else
+                double nc_cold_hit = 100.0;
+#endif
                 fprintf(stderr, "[nemochonk bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s) [mtp=%s ngram=%d mean_a=%.2f fast_fp8=%d lm_fp8=%d cold_hit=%.1f%%]\n",
                         pids.size(), prefill_ms, prefill_ms > 0 ? pids.size() * 1000.0 / prefill_ms : 0.0,
                         dec_n, dec_s, dec_s > 0 ? dec_n / dec_s : 0.0,
                         (nmodel.mtp.loaded && nmodel.draft_k > 0) ? "on" : "off",
                         nmodel.spec_ngram ? 1 : 0, mean_acc, nmodel.fast_fp8 ? 1 : 0,
                         nmodel.lm_head.is_mxfp8() ? 1 : 0,
-                        ink::nemochonk_cold_moe_hit_rate(nmodel.cold_hits, nmodel.cold_misses) * 100.0);
+                        nc_cold_hit);
                 fprintf(stderr, "[nemochonk bench] output: %s\n", tok.decode(gen, false).c_str());
                 nmodel.shutdown_tp_workers();
                 return 0;
@@ -2489,6 +2523,463 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
+#if !defined(WARPGRID_METAL)
+        if (ink::NemoChonkConfig::is_nemochonk_model_dir(model_dir)) {
+            if (served_name == "Inkling-2-Mini") served_name = "NemoChonk";
+            ink::Tokenizer tok;
+            std::string tok_path = model_dir + "/tekken.json";
+            tok.load_tekken(tok_path);
+            tok.set_chat_template(ink::Tokenizer::ChatTemplate::Mistral5);
+
+            ink::NemoChonkModel nmodel;
+            nmodel.tp_size = tp_size;
+            nmodel.tp_rank = tp_rank;
+            nmodel.tp_master = tp_master;
+            nmodel.cold_moe_pct = ds_cold_moe.cold_pct;
+            nmodel.moe_nvme_dir = ds_cold_moe.nvme_dir;
+            nmodel.draft_k = draft_k;
+            nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
+            nmodel.spec_ngram = spec_ngram;
+            nmodel.use_cuda_graph = !no_graph;
+#ifdef WARPGRID_ROCM
+            int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
+#else
+            int nc_chunk = max_chunk_explicit ? max_chunk : 512;
+#endif
+            nmodel.load(model_dir, max_seq, nc_chunk, max_slots);
+            if (tp_size > 1 && tp_rank > 0) {
+                nmodel.run_tp_worker_loop();
+                return 0;
+            }
+
+            if (bench_mode) {
+                std::string prompt = "<s>[INST]What is the capital of France?[/INST]";
+                auto pids = tok.encode(prompt, true);
+                nmodel.reset_cache(0);
+                auto t0 = std::chrono::steady_clock::now();
+                int32_t next_tok = nmodel.forward_and_greedy(pids.data(), (int)pids.size(), 0, 0);
+                auto t1 = std::chrono::steady_clock::now();
+                double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                std::vector<int32_t> gen;
+                gen.push_back(next_tok);
+                int pos = (int)pids.size();
+                auto d0 = std::chrono::steady_clock::now();
+                int total_spec_steps = 0;
+                int total_spec_accepted = 0;
+                if ((nmodel.mtp.loaded || nmodel.spec_ngram) && nmodel.draft_k > 0) {
+                    int k = std::min(nmodel.draft_k, ink::NemoChonkModel::kMaxVerifyT - 1);
+                    int32_t step_out[8];
+                    while ((int)gen.size() < bench_tokens && pos < nmodel.max_seq_len) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        int rem_ctx = nmodel.max_seq_len - pos;
+                        int rem_out = bench_tokens - (int)gen.size();
+                        int k_step = std::min(k, std::min(rem_ctx - 1, rem_out - 1));
+                        int produced = 0;
+                        if (k_step > 0) {
+                            produced = nmodel.forward_spec_step_greedy(next_tok, pos, k_step, step_out, 0);
+                            ++total_spec_steps;
+                            total_spec_accepted += (produced - 1);
+                        } else {
+                            step_out[0] = nmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                            produced = 1;
+                        }
+                        for (int i = 0; i < produced && (int)gen.size() < bench_tokens; ++i) {
+                            next_tok = step_out[i];
+                            gen.push_back(next_tok);
+                            ++pos;
+                            if (tok.is_stop_token(next_tok)) break;
+                        }
+                    }
+                } else {
+                    for (int step = 1; step < bench_tokens; ++step) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        next_tok = nmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                        gen.push_back(next_tok);
+                        ++pos;
+                    }
+                }
+                auto d1 = std::chrono::steady_clock::now();
+                double dec_s = std::chrono::duration<double>(d1 - d0).count();
+                int dec_n = (int)gen.size() > 1 ? (int)gen.size() - 1 : 0;
+                double mean_acc = total_spec_steps > 0 ? (double)total_spec_accepted / total_spec_steps : 0.0;
+                fprintf(stderr, "[nemochonk bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s) [mtp=%s ngram=%d mean_a=%.2f fast_fp8=%d lm_fp8=%d]\n",
+                        pids.size(), prefill_ms, prefill_ms > 0 ? pids.size() * 1000.0 / prefill_ms : 0.0,
+                        dec_n, dec_s, dec_s > 0 ? dec_n / dec_s : 0.0,
+                        (nmodel.mtp.loaded && nmodel.draft_k > 0) ? "on" : "off",
+                        nmodel.spec_ngram ? 1 : 0, mean_acc, nmodel.fast_fp8 ? 1 : 0,
+                        nmodel.lm_head.is_mxfp8() ? 1 : 0);
+                fprintf(stderr, "[nemochonk bench] output: %s\n", tok.decode(gen, false).c_str());
+                nmodel.shutdown_tp_workers();
+                return 0;
+            }
+
+            if (!default_temp_explicit) default_temp = 0.0f;
+            if (!default_top_p_explicit) default_top_p = 1.0f;
+
+            {
+                ink::OpenAIServer<ink::NemoChonkModel> server(
+                    nmodel, tok, served_name, port, otlp_endpoint, api_key,
+                    default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                    default_min_p, default_dry_multiplier, default_dry_base,
+                    default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                    dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                    default_top_k, default_reserve_answer_tokens);
+                server.set_bind_host(bind_host);
+                server.set_prefill_scout(scout_cfg);
+                ink::SignalShutdownGuard sig_guard(server);
+                server.run();
+            }
+            nmodel.shutdown_tp_workers();
+            return 0;
+        }
+#endif
+#if !defined(WARPGRID_METAL)
+        if (ink::MuseGlimmerConfig::is_muse_glimmer_model_dir(model_dir)) {
+            if (served_name == "Inkling-2-Mini") served_name = "Muse-Glimmer-1.5";
+            ink::Tokenizer tok;
+            tok.load(model_dir + "/tokenizer.json");
+            tok.set_chat_template(ink::Tokenizer::ChatTemplate::MuseGlimmer);
+
+            ink::MuseGlimmerModel mgmodel;
+#if defined(WARPGRID_ROCM)
+            mgmodel.use_hip_graph = !no_graph;
+#else
+            mgmodel.use_cuda_graph = !no_graph;
+#endif
+            mgmodel.dflash2_dir = dflash2_dir;
+            mgmodel.spec_ngram = spec_ngram;
+            mgmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : (spec_ngram ? 5 : 0));
+            int mg_chunk = max_chunk_explicit ? max_chunk : 2048;
+            mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
+
+            if (bench_prefill > 0) {
+                std::vector<int32_t> ptoks(bench_prefill);
+                const int vocab = std::max(2, mgmodel.cfg.vocab_size);
+                for (int i = 0; i < bench_prefill; ++i) ptoks[i] = (1000 + i % 5000) % vocab;
+                mgmodel.reset_cache(0);
+                if (profile_mode) {
+                    mgmodel.reset_profile();
+                    mgmodel.profile_stages = true;
+                }
+                auto t0 = std::chrono::steady_clock::now();
+                mgmodel.forward_and_greedy(ptoks.data(), bench_prefill, 0, 0);
+                auto t1 = std::chrono::steady_clock::now();
+                if (profile_mode) mgmodel.print_profile();
+                double s = std::chrono::duration<double>(t1 - t0).count();
+                printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s, KV %.1f MB\n",
+                       bench_prefill, mgmodel.max_batch_tokens, s, bench_prefill / s,
+                       mgmodel.kv_bytes_allocated() / 1e6);
+                return 0;
+            }
+
+            if (bench_mode) {
+                json::Value req;
+                req.type = json::Value::Object;
+                json::Value msgs;
+                msgs.type = json::Value::Array;
+                json::Value um;
+                um.type = json::Value::Object;
+                json::Value role_v;
+                role_v.type = json::Value::String;
+                role_v.str = "user";
+                json::Value content_v;
+                content_v.type = json::Value::String;
+                content_v.str = bench_prompt.empty() ? "What is the capital of France?" : bench_prompt;
+                um.obj["role"] = std::move(role_v);
+                um.obj["content"] = std::move(content_v);
+                msgs.arr.push_back(std::move(um));
+                req.obj["messages"] = std::move(msgs);
+                json::Value eff_v;
+                eff_v.type = json::Value::String;
+                eff_v.str = "low";
+                req.obj["reasoning_effort"] = std::move(eff_v);
+                auto prompt_ids = tok.encode_chat(req);
+                mgmodel.reset_cache(0);
+                auto tp0 = std::chrono::steady_clock::now();
+                int32_t next_tok = 0;
+                for (int p = 0; p < (int)prompt_ids.size();) {
+                    const int n = std::min(mgmodel.max_batch_tokens, (int)prompt_ids.size() - p);
+                    next_tok = mgmodel.forward_and_greedy(prompt_ids.data() + p, n, p, 0);
+                    mgmodel.commit_dspark_context(n, p, 0);
+                    p += n;
+                }
+                auto tp1 = std::chrono::steady_clock::now();
+                int pos = (int)prompt_ids.size();
+                std::vector<int32_t> gen_ids;
+                gen_ids.push_back(next_tok);
+                auto td0 = std::chrono::steady_clock::now();
+                if (profile_mode) {
+                    mgmodel.reset_profile();
+                    mgmodel.profile_stages = true;
+                }
+                int gen_steps = 0;
+                int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
+                if (mgmodel.draft_k > 0 && (!mgmodel.dflash2_dir.empty() || mgmodel.spec_ngram)) {
+                    int32_t drafts[16], verify_in[16], verify_out[16];
+                    while ((int)gen_ids.size() < bench_tokens && pos < mgmodel.max_seq_len) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        const int cur_k = std::min({mgmodel.draft_k, bench_tokens - (int)gen_ids.size(), mgmodel.max_seq_len - pos - 1, 15});
+                        if (cur_k <= 0) {
+                            next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                            mgmodel.commit_dspark_context(1, pos, 0);
+                            ++pos;
+                            gen_ids.push_back(next_tok);
+                            ++gen_steps;
+                            break;
+                        }
+                        const int n_draft = mgmodel.try_draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                        if (n_draft <= 0) {
+                            next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                            mgmodel.commit_dspark_context(1, pos, 0);
+                            ++pos;
+                            gen_ids.push_back(next_tok);
+                            ++gen_steps;
+                            continue;
+                        }
+                        verify_in[0] = next_tok;
+                        for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];
+                        mgmodel.forward_verify_greedy(verify_in, n_draft + 1, pos, verify_out, 0);
+                        int acc = 0;
+                        for (int j = 0; j < n_draft; ++j) {
+                            if (verify_out[j] == drafts[j]) ++acc;
+                            else break;
+                        }
+                        const int emitted = acc + 1;
+                        mgmodel.commit_dspark_context(emitted, pos, 0);
+                        mgmodel.rollback_conv_states(emitted, 0);
+                        spec_steps += 1;
+                        spec_drafted += n_draft;
+                        spec_accepted += acc;
+                        bool hit_eos = false;
+                        for (int j = 0; j < acc; ++j) {
+                            gen_ids.push_back(drafts[j]);
+                            ++gen_steps;
+                            if (tok.is_stop_token(drafts[j])) { hit_eos = true; break; }
+                        }
+                        if (!hit_eos && (int)gen_ids.size() < bench_tokens) {
+                            next_tok = verify_out[acc];
+                            gen_ids.push_back(next_tok);
+                            ++gen_steps;
+                            if (tok.is_stop_token(next_tok)) hit_eos = true;
+                        }
+                        pos += emitted;
+                        if (hit_eos) break;
+                    }
+                } else {
+                    for (int step = 1; step < bench_tokens; ++step) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                        gen_ids.push_back(next_tok);
+                        ++gen_steps;
+                    }
+                }
+                auto td1 = std::chrono::steady_clock::now();
+                if (profile_mode) mgmodel.print_profile();
+                double ps = std::chrono::duration<double>(tp1 - tp0).count();
+                double ds = std::chrono::duration<double>(td1 - td0).count();
+                std::string text;
+                for (int32_t id : gen_ids) {
+                    if (!tok.is_stop_token(id)) text += tok.decode_token(id, false);
+                }
+                printf("Prompt (%zu tok): %.1f ms (%.1f tok/s)\n", prompt_ids.size(), ps * 1e3, prompt_ids.size() / std::max(ps, 1e-9));
+                if (spec_steps > 0) {
+                    printf("Decode (%d tok): %.1f ms (%.1f tok/s, spec_steps=%d, mean_a=%.2f, accept=%.1f%%)\n",
+                           gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9),
+                           spec_steps, (double)(spec_accepted + spec_steps) / (double)spec_steps,
+                           spec_drafted > 0 ? 100.0 * (double)spec_accepted / (double)spec_drafted : 0.0);
+                } else {
+                    printf("Decode (%d tok): %.1f ms (%.1f tok/s)\n", gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9));
+                }
+                printf("Output: %s\n", text.c_str());
+                return 0;
+            }
+
+            if (!default_temp_explicit) default_temp = 1.0f;
+            if (!default_top_p_explicit) default_top_p = 0.95f;
+            if (!default_top_k_explicit) default_top_k = 64;
+
+            ink::OpenAIServer<ink::MuseGlimmerModel> server(
+                mgmodel, tok, served_name, port, otlp_endpoint, api_key,
+                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                default_min_p, default_dry_multiplier, default_dry_base,
+                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                default_top_k, default_reserve_answer_tokens);
+            server.set_bind_host(bind_host);
+            server.set_prefill_scout(scout_cfg);
+            ink::SignalShutdownGuard sig_guard(server);
+            server.run();
+            return 0;
+        }
+#endif
+        if (ink::MuseGlimmerConfig::is_muse_glimmer_model_dir(model_dir)) {
+            if (served_name == "Inkling-2-Mini") served_name = "Muse-Glimmer-1.5";
+            ink::Tokenizer tok;
+            tok.load(model_dir + "/tokenizer.json");
+            tok.set_chat_template(ink::Tokenizer::ChatTemplate::MuseGlimmer);
+
+            ink::MuseGlimmerModel mgmodel;
+#if defined(WARPGRID_ROCM)
+            mgmodel.use_hip_graph = !no_graph;
+#elif !defined(WARPGRID_METAL)
+            mgmodel.use_cuda_graph = !no_graph;
+#endif
+            mgmodel.dflash2_dir = dflash2_dir;
+            mgmodel.spec_ngram = spec_ngram;
+            const int default_mg_k = !dflash2_dir.empty() ? (bench_mode ? 15 : 7) : (spec_ngram ? 5 : 0);
+            mgmodel.draft_k = (draft_k > 0) ? draft_k : default_mg_k;
+            if (!bench_mode && bench_prefill == 0 && mgmodel.draft_k > 7) {
+                mgmodel.draft_k = 7;
+            }
+            int mg_chunk = max_chunk_explicit ? max_chunk : 1024;
+            mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
+
+            if (bench_prefill > 0) {
+                std::vector<int32_t> ptoks(bench_prefill);
+                const int vocab = std::max(2, mgmodel.cfg.vocab_size);
+                for (int i = 0; i < bench_prefill; ++i) ptoks[i] = (1000 + i % 5000) % vocab;
+                mgmodel.reset_cache(0);
+                if (profile_mode) {
+                    mgmodel.reset_profile();
+                    mgmodel.profile_stages = true;
+                }
+                auto t0 = std::chrono::steady_clock::now();
+                mgmodel.forward_and_greedy(ptoks.data(), bench_prefill, 0, 0);
+                auto t1 = std::chrono::steady_clock::now();
+                if (profile_mode) mgmodel.print_profile();
+                double s = std::chrono::duration<double>(t1 - t0).count();
+                printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s, KV %.1f MB\n",
+                       bench_prefill, mgmodel.max_batch_tokens, s, bench_prefill / s,
+                       mgmodel.kv_bytes_allocated() / 1e6);
+                return 0;
+            }
+
+            if (bench_mode) {
+                json::Value req;
+                req.type = json::Value::Object;
+                json::Value msgs;
+                msgs.type = json::Value::Array;
+                json::Value um;
+                um.type = json::Value::Object;
+                json::Value role_v;
+                role_v.type = json::Value::String;
+                role_v.str = "user";
+                json::Value content_v;
+                content_v.type = json::Value::String;
+                content_v.str = bench_prompt.empty() ? "What is the capital of France?" : bench_prompt;
+                um.obj["role"] = std::move(role_v);
+                um.obj["content"] = std::move(content_v);
+                msgs.arr.push_back(std::move(um));
+                req.obj["messages"] = std::move(msgs);
+                json::Value eff_v;
+                eff_v.type = json::Value::String;
+                eff_v.str = "low";
+                req.obj["reasoning_effort"] = std::move(eff_v);
+                auto prompt_ids = tok.encode_chat(req);
+                mgmodel.reset_cache(0);
+                auto tp0 = std::chrono::steady_clock::now();
+                int32_t next_tok = mgmodel.forward_and_greedy(prompt_ids.data(), (int)prompt_ids.size(), 0, 0);
+                auto tp1 = std::chrono::steady_clock::now();
+                int pos = (int)prompt_ids.size();
+                std::vector<int32_t> gen_ids;
+                gen_ids.push_back(next_tok);
+                auto td0 = std::chrono::steady_clock::now();
+                if (profile_mode) {
+                    mgmodel.reset_profile();
+                    mgmodel.profile_stages = true;
+                }
+                int gen_steps = 0;
+                int spec_rounds = 0;
+                int spec_accepted = 0;
+#if defined(WARPGRID_METAL) || defined(WARPGRID_ROCM)
+                if (mgmodel.max_dspark_slots() > 0 && mgmodel.draft_k > 0) {
+                    mgmodel.commit_dspark_context((int)prompt_ids.size(), 0, 0, 0);
+                    const int k = mgmodel.effective_batch_draft_k(1, mgmodel.draft_k);
+                    std::vector<int32_t> drafts((size_t)k);
+                    std::vector<int32_t> vin((size_t)(k + 1));
+                    std::vector<int32_t> vout((size_t)(k + 1));
+                    while (gen_steps + 1 < bench_tokens) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        int nd = mgmodel.try_draft_tokens(next_tok, pos, k, drafts.data(), 0);
+                        if (nd <= 0) {
+                            next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                            mgmodel.commit_dspark_context(1, pos, 0, 0);
+                            pos += 1;
+                            gen_ids.push_back(next_tok);
+                            ++gen_steps;
+                            continue;
+                        }
+                        vin[0] = next_tok;
+                        for (int i = 0; i < nd; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
+                        mgmodel.forward_verify_greedy(vin.data(), nd + 1, pos, vout.data(), 0);
+                        int acc = 0;
+                        while (acc < nd && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
+                        int emitted = acc + 1;
+                        mgmodel.rollback_conv_states(emitted, 0);
+                        mgmodel.commit_dspark_context(emitted, pos, 0, 0);
+                        ++spec_rounds;
+                        spec_accepted += acc;
+                        for (int i = 0; i < acc && gen_steps + 1 < bench_tokens; ++i) {
+                            int32_t dt = drafts[(size_t)i];
+                            gen_ids.push_back(dt);
+                            ++gen_steps;
+                            if (tok.is_stop_token(dt)) { next_tok = dt; break; }
+                        }
+                        if (tok.is_stop_token(next_tok)) { pos += emitted; break; }
+                        next_tok = vout[(size_t)acc];
+                        if (gen_steps + 1 < bench_tokens) {
+                            gen_ids.push_back(next_tok);
+                            ++gen_steps;
+                        }
+                        pos += emitted;
+                    }
+                } else
+#endif
+                {
+                    for (int step = 1; step < bench_tokens; ++step) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                        gen_ids.push_back(next_tok);
+                        ++gen_steps;
+                    }
+                }
+                auto td1 = std::chrono::steady_clock::now();
+                if (profile_mode) mgmodel.print_profile();
+                double ps = std::chrono::duration<double>(tp1 - tp0).count();
+                double ds = std::chrono::duration<double>(td1 - td0).count();
+                std::string text;
+                for (int32_t id : gen_ids) {
+                    if (!tok.is_stop_token(id)) text += tok.decode_token(id, false);
+                }
+                printf("Prompt (%zu tok): %.1f ms (%.1f tok/s)\n", prompt_ids.size(), ps * 1e3, prompt_ids.size() / std::max(ps, 1e-9));
+                if (spec_rounds > 0) {
+                    printf("Decode (%d tok): %.1f ms (%.1f tok/s, spec rounds=%d, mean_accepted=%.2f)\n",
+                           gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9),
+                           spec_rounds, (double)spec_accepted / (double)spec_rounds);
+                } else {
+                    printf("Decode (%d tok): %.1f ms (%.1f tok/s)\n", gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9));
+                }
+                printf("Output: %s\n", text.c_str());
+                return 0;
+            }
+
+            if (!default_temp_explicit) default_temp = 1.0f;
+            if (!default_top_p_explicit) default_top_p = 0.95f;
+            if (!default_top_k_explicit) default_top_k = 64;
+
+            ink::OpenAIServer<ink::MuseGlimmerModel> server(
+                mgmodel, tok, served_name, port, otlp_endpoint, api_key,
+                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                default_min_p, default_dry_multiplier, default_dry_base,
+                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                default_top_k, default_reserve_answer_tokens);
+            server.set_bind_host(bind_host);
+            server.set_prefill_scout(scout_cfg);
+            ink::SignalShutdownGuard sig_guard(server);
+            server.run();
+            return 0;
+        }
 #endif // !WARPGRID_NO_CUDA
         {
             const ink::ModelFamilyInfo fam = ink::detect_model_family(model_dir);
