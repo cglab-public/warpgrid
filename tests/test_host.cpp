@@ -26012,15 +26012,17 @@ int main(int argc, char** argv) {
         EXPECT_EQ(cfg.ple_layers[0], 1);
         EXPECT_EQ(cfg.ple_layers[1], 14);
         EXPECT_EQ(cfg.engram_token_map.size(), 4u);
-        EXPECT_EQ(ink::DeepSeekConfig::resolve_engram_meta_file(engram_dir.string(), model_dir.string(), "engram.json"),
-                  (model_dir / "engram.json").string());
+        EXPECT_TRUE(fs::path(ink::DeepSeekConfig::resolve_engram_meta_file(
+                        engram_dir.string(), model_dir.string(), "engram.json")).lexically_normal() ==
+                    (model_dir / "engram.json").lexically_normal());
 
         {
             std::ofstream f(engram_dir / "engram.json");
             f << R"({"layers":[2],"ngram":3,"heads":4,"pad":0,"multipliers":[[3,5,7]],"offsets":[[0,10,20,30,40,50,60,70]],"primes":[[10,10,10,10,10,10,10,10]]})";
         }
-        EXPECT_EQ(ink::DeepSeekConfig::resolve_engram_meta_file(engram_dir.string(), model_dir.string(), "engram.json"),
-                  (engram_dir / "engram.json").string());
+        EXPECT_TRUE(fs::path(ink::DeepSeekConfig::resolve_engram_meta_file(
+                        engram_dir.string(), model_dir.string(), "engram.json")).lexically_normal() ==
+                    (engram_dir / "engram.json").lexically_normal());
         ink::DeepSeekConfig cfg2;
         EXPECT_TRUE(cfg2.load_engram_meta_from_dir(engram_dir.string(), model_dir.string()));
         EXPECT_EQ(cfg2.ple_layers.size(), 1u);
