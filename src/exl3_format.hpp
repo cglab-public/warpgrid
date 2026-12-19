@@ -7,11 +7,12 @@
 
 namespace ink {
 
-inline constexpr uint32_t kExl3SupportedBitsX2[] = {3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 16u};
+inline constexpr uint32_t kExl3SupportedBitsX2[] = {
+    3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u
+};
 
 inline constexpr bool exl3_is_supported_bits_x2(uint32_t bits_x2) noexcept {
-    return bits_x2 == 3u || bits_x2 == 4u || bits_x2 == 5u || bits_x2 == 6u ||
-           bits_x2 == 7u || bits_x2 == 8u || bits_x2 == 10u || bits_x2 == 12u || bits_x2 == 16u;
+    return bits_x2 >= 3u && bits_x2 <= 16u;
 }
 
 inline uint32_t exl3_bits_x2_from_trellis_dim2(int64_t dim2, const std::string& name = "") {
