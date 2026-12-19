@@ -327,6 +327,12 @@ struct GenericConfig {
     int num_kv_heads = 0;
     int head_dim = 0;
     int intermediate_size = 0;
+    std::vector<int> layer_intermediate_size; // per-layer FFN width (e.g. Gemma 4 E2B/E4B double_wide_mlp)
+    int layer_ffn_dim(int l) const {
+        return (l >= 0 && l < (int)layer_intermediate_size.size() && layer_intermediate_size[(size_t)l] > 0)
+                   ? layer_intermediate_size[(size_t)l]
+                   : intermediate_size;
+    }
     float rms_eps = 1e-6f;
     float rope_theta = 10000.0f;
     int rope_dim = 0;
@@ -739,6 +745,13 @@ inline void configure_tokenizer_from_gguf(const gguf::GgufFile& g, const ModelFa
     }
     const std::string& arch = fam.arch;
     if (arch == "gemma4" || (tok.find_special_or_vocab("<|turn>", -1) >= 0 && tok.find_special_or_vocab("<turn|>", -1) >= 0)) {
+        const std::string tmpl = g.get_str("tokenizer.chat_template");
+        if (!tmpl.empty()) {
+            // Gemma-4 26B-A4B / 31B Jinja appends empty <|channel>thought\n<channel|> when enable_thinking=false;
+            // Gemma-4 E2B / E4B Jinja stops cleanly at <|turn>model\n. Detect directly from the checkpoint's template.
+            tok.gemma4_empty_thought_prefill = (tmpl.find("<|channel>thought\\n<channel|>") != std::string::npos ||
+                                                tmpl.find("<|channel>thought\n<channel|>") != std::string::npos);
+        }
         tok.set_chat_template(Tokenizer::ChatTemplate::Gemma4);
     } else if (fam.family == ModelFamily::DeepSeekDistill ||
         (fam.family == ModelFamily::DeepSeekV2MLA && fam.deepseek_r1_template)) {
@@ -1973,6 +1986,32 @@ private:
         int steps = 0;
     } prof_;
     double load_time_s_ = 0.0;
+    // Optional runtime active-vocab filter for LM head (WG_LM_HEAD_LATIN_ONLY=1): skips non-Latin
+    // CJK/Arabic/Cyrillic/Indic/Thai rows in huge multilingual heads (e.g. Gemma-4 262K vocab -> -191 MB/tok).
+    std::vector<int32_t> head_active_rows_;
+
+    static bool is_latin_pt_en_token(const std::string& tok) {
+        if (tok.empty()) return true;
+        if (tok.front() == '<' && tok.back() == '>') return true;
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(tok.data());
+        const size_t n = tok.size();
+        size_t i = 0;
+        while (i < n) {
+            uint32_t cp = 0;
+            uint8_t c = p[i];
+            if (c < 0x80) { cp = c; i += 1; }
+            else if ((c & 0xE0) == 0xC0 && i + 1 < n) { cp = ((uint32_t)(c & 0x1F) << 6) | (p[i + 1] & 0x3F); i += 2; }
+            else if ((c & 0xF0) == 0xE0 && i + 2 < n) { cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F); i += 3; }
+            else if ((c & 0xF8) == 0xF0 && i + 3 < n) { cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(p[i + 1] & 0x3F) << 12) | ((uint32_t)(p[i + 2] & 0x3F) << 6) | (p[i + 3] & 0x3F); i += 4; }
+            else { i += 1; continue; }
+            if (cp <= 0x024F) continue;                     // Basic Latin + Latin-1 (PT-BR accents) + Latin Ext A/B
+            if (cp == 0x2581 || cp == 0x0120 || cp == 0x010A) continue; // SPM ▁, GPT-2 Ġ, Ċ
+            if (cp >= 0x2000 && cp <= 0x206F) continue;     // General punctuation (quotes, dashes)
+            if (cp == 0x20AC || cp == 0x00A3 || cp == 0x00B0 || cp == 0x2212 || cp == 0x00D7 || cp == 0x00F7) continue;
+            return false;
+        }
+        return true;
+    }
 
     mutable std::mutex mu_; // serializes every public entry point (scratch buffers, KV, thread pool)
     CpuThreadPool pool_{1};
@@ -2196,7 +2235,26 @@ private:
             cfg.layer_is_swa.resize(swp->size());
             for (size_t i = 0; i < swp->size(); ++i) cfg.layer_is_swa[i] = ((*swp)[i] != 0.0) ? 1u : 0u;
         }
-        cfg.intermediate_size = (int)g.arch_int("feed_forward_length", 0);
+        if (const auto* ffl = g.get_arr_num(cfg.arch + ".feed_forward_length"); ffl && !ffl->empty()) {
+            if ((int)ffl->size() < cfg.num_layers) {
+                throw std::runtime_error("gguf: " + cfg.arch + ".feed_forward_length has fewer entries than block_count");
+            }
+            cfg.layer_intermediate_size.resize((size_t)cfg.num_layers);
+            int max_ffn = 0;
+            for (int i = 0; i < cfg.num_layers; ++i) {
+                const double raw = (*ffl)[(size_t)i];
+                if (!std::isfinite(raw) || raw < 1.0 || raw > (double)std::numeric_limits<int>::max() ||
+                    std::floor(raw) != raw) {
+                    throw std::runtime_error("gguf: invalid feed_forward_length entry at layer " + std::to_string(i));
+                }
+                const int v = (int)raw;
+                cfg.layer_intermediate_size[(size_t)i] = v;
+                if (v > max_ffn) max_ffn = v;
+            }
+            cfg.intermediate_size = max_ffn;
+        } else {
+            cfg.intermediate_size = (int)g.arch_int("feed_forward_length", 0);
+        }
         cfg.expert_count = (int)g.arch_int("expert_count", 0);
         cfg.expert_used_count = (int)g.arch_int("expert_used_count", 0);
         cfg.expert_ffn_length = (int)g.arch_int("expert_feed_forward_length", cfg.intermediate_size);
@@ -2284,7 +2342,10 @@ private:
         cfg.yarn_ext_factor = (float)g.arch_f("rope.scaling.yarn_ext_factor", -1.0);
         cfg.yarn_attn_factor = (float)g.arch_f("rope.scaling.attn_factor", 1.0);
         if (cfg.yarn_attn_factor <= 0.0f) cfg.yarn_attn_factor = 1.0f;
-        if (const auto* toks = g.get_arr_str("tokenizer.ggml.tokens")) cfg.n_vocab_tokens = (int)toks->size();
+        head_active_rows_.clear();
+        if (const auto* toks = g.get_arr_str("tokenizer.ggml.tokens")) {
+            cfg.n_vocab_tokens = (int)toks->size();
+        }
     }
 
     GgufMatrix mat(const std::string& name, int64_t K, int64_t N, bool required = true) const {
@@ -2355,7 +2416,7 @@ private:
     }
 
     void load_weights() {
-        const int D = cfg.hidden_size, I = cfg.intermediate_size, hd = cfg.head_dim;
+        const int D = cfg.hidden_size, hd = cfg.head_dim;
         const int qd = cfg.num_heads * hd, kvd = cfg.num_kv_heads * hd;
         const gguf::GgufTensor* te = gguf.tensor("token_embd.weight");
         if (!te) throw std::runtime_error("gguf: missing token_embd.weight");
@@ -2367,6 +2428,24 @@ private:
         cfg.unpadded_vocab_size = cfg.vocab_size;
         if (cfg.n_vocab_tokens <= 0 || cfg.n_vocab_tokens > cfg.vocab_size) cfg.n_vocab_tokens = cfg.vocab_size;
         if (tok_embd.N < cfg.n_vocab_tokens) throw std::runtime_error("gguf: token_embd has fewer rows than the vocabulary");
+        head_active_rows_.clear();
+        if (const auto* toks = gguf.get_arr_str("tokenizer.ggml.tokens")) {
+            const char* latin_env = std::getenv("WG_LM_HEAD_LATIN_ONLY");
+            const size_t eff_vocab = (size_t)std::min<int64_t>({(int64_t)toks->size(), (int64_t)cfg.n_vocab_tokens, output.N});
+            if (latin_env && std::strcmp(latin_env, "1") == 0 && eff_vocab > 65536) {
+                head_active_rows_.reserve(eff_vocab);
+                for (size_t vi = 0; vi < eff_vocab; ++vi) {
+                    if (is_latin_pt_en_token((*toks)[vi])) head_active_rows_.push_back((int32_t)vi);
+                }
+                if (head_active_rows_.size() >= eff_vocab * 95 / 100) {
+                    head_active_rows_.clear();
+                } else {
+                    fprintf(stderr, "[generic] WG_LM_HEAD_LATIN_ONLY=1: active LM head rows %zu / %zu (%.1f%% skipped)\n",
+                            head_active_rows_.size(), eff_vocab,
+                            100.0 * (1.0 - (double)head_active_rows_.size() / (double)eff_vocab));
+                }
+            }
+        }
         output_norm = vec("output_norm.weight", D);
         if (gguf.tensor("rope_freqs.weight")) rope_freq_factors_ = vec("rope_freqs.weight", cfg.rope_dim / 2);
         per_layer_tok_embd = {};
@@ -2514,9 +2593,10 @@ private:
                 }
                 L.exp_down = load_experts_3d(p + "ffn_down_exps.weight", p + "ffn_down", Ie, D, E);
                 if (cfg.is_gemma4 && gguf.tensor(p + "ffn_gate.weight")) {
-                    L.w_gate = mat(p + "ffn_gate.weight", D, I);
-                    L.w_up = mat(p + "ffn_up.weight", D, I);
-                    L.w_down = mat(p + "ffn_down.weight", I, D);
+                    const int l_I = cfg.layer_ffn_dim(l);
+                    L.w_gate = mat(p + "ffn_gate.weight", D, l_I);
+                    L.w_up = mat(p + "ffn_up.weight", D, l_I);
+                    L.w_down = mat(p + "ffn_down.weight", l_I, D);
                 } else if (const gguf::GgufTensor* shg = gguf.tensor(p + "ffn_gate_shexp.weight")) {
                     const int64_t Ish = shg->ne[1];
                     L.sh_gate = mat(p + "ffn_gate_shexp.weight", D, Ish);
@@ -2525,9 +2605,10 @@ private:
                     L.sh_gate_inp = mat(p + "ffn_gate_inp_shexp.weight", D, 1, false);
                 }
             } else {
-                L.w_gate = mat(p + "ffn_gate.weight", D, I);
-                L.w_up = mat(p + "ffn_up.weight", D, I);
-                L.w_down = mat(p + "ffn_down.weight", I, D);
+                const int l_I = cfg.layer_ffn_dim(l);
+                L.w_gate = mat(p + "ffn_gate.weight", D, l_I);
+                L.w_up = mat(p + "ffn_up.weight", D, l_I);
+                L.w_down = mat(p + "ffn_down.weight", l_I, D);
             }
             if (l == 0) {
                 cfg.qkv_bias = !L.bq.empty();
@@ -4140,7 +4221,7 @@ private:
                     rms_norm_row(mlp_out.data(), L.post_ffw_norm_1.data(), mlp_out.data(), D, cfg.rms_eps);
                 }
             } else if (L.w_gate.data) {
-                const int I = cfg.intermediate_size;
+                const int I = (int)L.w_gate.N;
                 const VkLayerIds& vid = vk_ids_[(size_t)layer_idx];
                 const VkLayerIds& pid = plugin_ids_[(size_t)layer_idx];
                 const GgufMatrix* W[2] = {&L.w_gate, &L.w_up};
@@ -4546,10 +4627,11 @@ private:
                 float* ys[2] = {gate_.data(), up_.data()};
                 const std::vector<float>* bs[2] = {nullptr, nullptr};
                 project_group(2, W, ids, xn_.data(), T, D, ys, bs, pids);
+                const int l_I = (int)L.w_gate.N;
                 if (cfg.is_gemma4) {
-                    for (size_t i = 0; i < (size_t)T * I; ++i) gate_[i] = gelu_tanh_f32(gate_[i]) * up_[i];
+                    for (size_t i = 0; i < (size_t)T * l_I; ++i) gate_[i] = gelu_tanh_f32(gate_[i]) * up_[i];
                 } else {
-                    for (size_t i = 0; i < (size_t)T * I; ++i) {
+                    for (size_t i = 0; i < (size_t)T * l_I; ++i) {
                         float gv = gate_[i];
                         gate_[i] = gv / (1.0f + std::exp(-gv)) * up_[i];
                     }
@@ -4597,10 +4679,35 @@ private:
         for (int i = 0; i < n_logits; ++i)
             rms_norm_row(x_.data() + (size_t)logit_rows[i] * D, output_norm.data(), hn.data() + (size_t)i * D, D, cfg.rms_eps);
         logits_.resize((size_t)n_logits * cfg.vocab_size);
-        project(output, vk_out_, hn.data(), n_logits, logits_.data(), nullptr, nullptr, plugin_out_);
-        for (int i = 0; i < n_logits; ++i) {
-            float* lr = logits_.data() + (size_t)i * cfg.vocab_size;
-            for (int vi = cfg.n_vocab_tokens; vi < cfg.vocab_size; ++vi) lr[vi] = -std::numeric_limits<float>::infinity();
+        if (!head_active_rows_.empty() && vk_out_ < 0 && plugin_out_ < 0 && uses_q8(output) &&
+            gguf::q8_dot_fn(output.type, 1) != nullptr) {
+            std::fill(logits_.begin(), logits_.end(), -std::numeric_limits<float>::infinity());
+            actq_.quantize(hn.data(), n_logits, D);
+            const int64_t M_act = (int64_t)head_active_rows_.size();
+            const gguf::Q8DotFn fn1 = gguf::q8_dot_fn(output.type, 1);
+            CpuThreadPool& active_pool = (n_logits == 1 && use_decode_pool_) ? decode_pool_ : pool_;
+            const int nt_pool = std::max(1, active_pool.size());
+            const int64_t chunk = (M_act + nt_pool * 4 - 1) / (nt_pool * 4);
+            const int n_tasks = (int)((M_act + chunk - 1) / std::max<int64_t>(1, chunk));
+            active_pool.run(n_tasks, [&](int task, int) {
+                const int64_t i0 = (int64_t)task * chunk, i1 = std::min(M_act, i0 + chunk);
+                for (int t = 0; t < n_logits; ++t) {
+                    const gguf::Q8ActRow xt = actq_.row(t);
+                    float* lr = logits_.data() + (size_t)t * cfg.vocab_size;
+                    for (int64_t i = i0; i < i1; ++i) {
+                        const int32_t r0 = head_active_rows_[(size_t)i];
+                        float o0 = 0.0f;
+                        fn1(output.row(r0), &xt, D, &o0);
+                        lr[r0] = o0;
+                    }
+                }
+            });
+        } else {
+            project(output, vk_out_, hn.data(), n_logits, logits_.data(), nullptr, nullptr, plugin_out_);
+            for (int i = 0; i < n_logits; ++i) {
+                float* lr = logits_.data() + (size_t)i * cfg.vocab_size;
+                for (int vi = cfg.n_vocab_tokens; vi < cfg.vocab_size; ++vi) lr[vi] = -std::numeric_limits<float>::infinity();
+            }
         }
         if (profile_stages) {
             prof_.head_ms += ms(th0, clk::now());

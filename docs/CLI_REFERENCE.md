@@ -173,7 +173,7 @@ Per-request OpenAI API parameters override these server-wide defaults.
 
 | Flag | Arg Type | Default | Description |
 |---|---|---|---|
-| `--cpu-isa` | `<isa>` | `auto` | GGUF CPU kernel ISA override: `auto`, `scalar`, `avx2`, `vnni` (`avx-vnni`, `avxvnni`), `avx512` (`avx512-vnni`, `avx512vnni`), `sdot` (`neon`, `neon-sdot`), `i8mm` (`neon-i8mm`), `sve2` (`arm-sve2`), `sme2` (`arm-sme2`), or `rvv` (`riscv-rvv`, `rvv1`). |
+| `--cpu-isa` | `<isa>` | `auto` | GGUF CPU kernel ISA override: `auto`, `scalar`, `avx2`, `vnni` (`avx-vnni`, `avxvnni`), `avx512` (`avx512-vnni`, `avx512vnni`), `neon_v8` (`neon-v8`, baseline ARMv8.0-A NEON), `sdot` (`neon`, `neon-sdot`), `i8mm` (`neon-i8mm`), `sve2` (`arm-sve2`), `sme2` (`arm-sme2`), or `rvv` (`riscv-rvv`, `rvv1`). |
 | `--cpu-threads` | `<int>` | `0` *(auto)* | CPU worker threads for prefill (GGUF engine) and hybrid CPU MoE (CUDA Inkling-2/Qwen4). |
 | `--decode-threads` | `<int>` | `0` *(auto)* | Dedicated CPU worker threads for `T=1` decode in the GGUF generic engine. |
 | `--cpu-pin` | *(bool)* | `true` | Pin GGUF CPU worker threads to P-cores and NUMA-interleaved topology. |
@@ -380,6 +380,8 @@ Invoke as `warpgrid <subcommand> [options...]`:
 | `WARPGRID_NO_AVXVNNI` | *(unset)* | Set (any value) to disable AVX-VNNI in the GGUF CPU engine (`src/gguf_loader.hpp`). |
 | `WARPGRID_NO_AVX512` | *(unset)* | Set (any value) to disable AVX-512 VNNI in the GGUF CPU engine. |
 | `WARPGRID_NO_NEON_DOT` | *(unset)* | Set (any value) to disable ARM NEON `SDOT` in the GGUF CPU engine. |
+| `WARPGRID_NO_NEON_V8` | *(unset)* | Set (any value) to disable baseline ARMv8.0-A NEON (`ARM-NEON-V8`) in the GGUF CPU engine (falls back to scalar). |
+| `WG_LM_HEAD_LATIN_ONLY` | *(unset)* | Opt-in (`1`): restrict CPU GGUF LM-head scoring on >65K-vocab models to ASCII/Latin/PT-BR/EN + control tokens (masks other scripts to `-inf`; changes output distribution for non-Latin prompts). |
 | `WARPGRID_NO_I8MM` | *(unset)* | Set (any value) to disable ARM NEON `I8MM` in the GGUF CPU engine. |
 | `WARPGRID_NO_SVE2` | *(unset)* | Set (any value) to disable ARM `SVE2` in the GGUF CPU engine. |
 | `WARPGRID_NO_SME2` | *(unset)* | Set (any value) to disable ARM `SME2` in the GGUF CPU engine. |

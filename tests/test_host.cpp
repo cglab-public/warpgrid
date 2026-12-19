@@ -43,6 +43,16 @@ inline int32x4_t vmmlaq_s32(int32x4_t acc, int8x16_t a, int8x16_t b) {
                 acc.v[2 * i + j] += (int32_t)a.v[8 * i + k] * (int32_t)b.v[8 * j + k];
     return acc;
 }
+// Baseline ARMv8.0-A widening multiplies (smull / smlal / saddlp / sadalp). int16 lanes wrap like the hardware, so an
+// overflow in the kernel shows up as a wrong sum here too.
+struct int8x8_t { int8_t v[8]; };
+struct int16x8_t { int16_t v[8]; };
+inline int8x8_t vget_low_s8(int8x16_t a) { int8x8_t r; std::memcpy(r.v, a.v, 8); return r; }
+inline int8x8_t vget_high_s8(int8x16_t a) { int8x8_t r; std::memcpy(r.v, a.v + 8, 8); return r; }
+inline int16x8_t vmull_s8(int8x8_t a, int8x8_t b) { int16x8_t r; for (int i = 0; i < 8; ++i) r.v[i] = (int16_t)(a.v[i] * b.v[i]); return r; }
+inline int16x8_t vmlal_s8(int16x8_t acc, int8x8_t a, int8x8_t b) { for (int i = 0; i < 8; ++i) acc.v[i] = (int16_t)(acc.v[i] + a.v[i] * b.v[i]); return acc; }
+inline int32x4_t vpaddlq_s16(int16x8_t a) { int32x4_t r; for (int i = 0; i < 4; ++i) r.v[i] = (int32_t)a.v[2 * i] + a.v[2 * i + 1]; return r; }
+inline int32x4_t vpadalq_s16(int32x4_t acc, int16x8_t a) { for (int i = 0; i < 4; ++i) acc.v[i] += (int32_t)a.v[2 * i] + a.v[2 * i + 1]; return acc; }
 inline int32_t vaddvq_s32(int32x4_t a) { return a.v[0] + a.v[1] + a.v[2] + a.v[3]; }
 // Emulated ARM64 FP16 / BF16 / FP32 NEON intrinsics for host x86 unit tests.
 struct uint16x8_t { uint16_t v[8]; };
@@ -10750,6 +10760,83 @@ static void test_q8_blockwise_neon_sdot_matches_scalar() {
 #endif
 }
 
+// ---- ARMv8.0-A baseline NEON (no dotprod: Cortex-A53 / A72): kernels, dispatch, F16 / F32 float paths ----
+static void test_q8_neon_v8_baseline_matches_scalar() {
+    using namespace ink::gguf;
+#if WG_GGUF_NEON_V8
+    check_q8_blockwise_policy<Q8IntNeonV8>("neon-v8");
+#elif defined(WG_GGUF_NEON_EMULATE)
+    check_q8_blockwise_policy<Q8IntNeonV8>("neon-v8-emulated");
+#endif
+    // Resolution: below sdot, above scalar, and the last stop of every ARM request; never leaks into x86.
+    Q8IsaCaps v8{}, v8_dot{}, x86{}, none{};
+    v8.neon_v8 = v8_dot.neon_v8 = v8_dot.neon_dot = true;
+    x86.avx2 = true;
+    EXPECT_EQ(q8_resolve_isa(-1, v8), Q8Isa::NeonV8);
+    EXPECT_EQ(q8_resolve_isa(-1, v8_dot), Q8Isa::NeonDot);
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonV8, v8_dot), Q8Isa::NeonV8);
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::Scalar, v8), Q8Isa::Scalar);
+    for (Q8Isa r : {Q8Isa::NeonDot, Q8Isa::NeonI8mm, Q8Isa::NeonSve2, Q8Isa::NeonSme2})
+        EXPECT_EQ(q8_resolve_isa((int)r, v8), Q8Isa::NeonV8);
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonV8, x86), Q8Isa::Scalar);
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonV8, none), Q8Isa::Scalar);
+    EXPECT_EQ(parse_cpu_isa("neon_v8"), (int)Q8Isa::NeonV8);
+    EXPECT_EQ(parse_cpu_isa("NEON-V8"), (int)Q8Isa::NeonV8);
+    EXPECT_EQ(std::string(q8_isa_name(Q8Isa::NeonV8)), std::string("ARM-NEON-V8"));
+
+    // Dispatched kernels at every tile width. Q5_* have no NEON-V8 kernel and must hand back the scalar one.
+    const int64_t K = 512;
+    std::mt19937 rng(8080);
+    std::vector<float> X = e7::randn(rng, (size_t)(kQ8MaxTile * K), 1.0f), W = e7::randn(rng, (size_t)K, 0.5f);
+    Q8ActBuffer A;
+    A.quantize(X.data(), kQ8MaxTile, K);
+    Q8ActRow xs[kQ8MaxTile];
+    for (int t = 0; t < kQ8MaxTile; ++t) xs[t] = A.row(t);
+    for (uint32_t type : {GGML_Q4_0, GGML_Q4_1, GGML_Q5_0, GGML_Q5_1, GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K}) {
+        std::vector<uint8_t> Wq(row_bytes(type, K));
+        quantize_row(type, W.data(), Wq.data(), K);
+        float out1[kQ8MaxTile] = {};
+        const Q8DotFn fn1 = q8_dot_fn(type, 1, Q8Isa::NeonV8);
+        for (int t = 0; t < kQ8MaxTile; ++t) fn1(Wq.data(), &xs[t], K, &out1[t]);
+        for (int nt = 1; nt <= kQ8MaxTile; ++nt) {
+            const Q8DotFn fn = q8_dot_fn(type, nt, Q8Isa::NeonV8);
+            const bool q5 = type == GGML_Q5_0 || type == GGML_Q5_1 || type == GGML_Q5_K;
+            EXPECT_EQ(fn != q8_dot_fn(type, nt, Q8Isa::Scalar), q8_isa_caps().neon_v8 && !q5);
+            float out[kQ8MaxTile];
+            fn(Wq.data(), xs, K, out);
+            for (int t = 0; t < nt; ++t) {
+                // Tile widths 1..4 must remain bit-identical to NT=1; 4-lane FP32 accumulation stays within 1e-4 rel of scalar.
+                EXPECT_TRUE(std::memcmp(&out1[t], &out[t], sizeof(float)) == 0);
+                const float ref = q8_dot_scalar(type, Wq.data(), xs[t], K);
+                EXPECT_TRUE(std::fabs(out[t] - ref) <= 1e-4f * (1.0f + std::fabs(ref)));
+            }
+        }
+    }
+    // rd_f16 / dequant_row(F16) use FCVTL on AArch64: every non-NaN half must match the portable conversion.
+    std::vector<uint16_t> h(65536);
+    for (size_t i = 0; i < h.size(); ++i) h[i] = (uint16_t)i;
+    std::vector<float> f(h.size());
+    dequant_row(GGML_F16, h.data(), f.data(), (int64_t)h.size());
+    int bad = 0;
+    for (size_t i = 0; i < h.size(); ++i) {
+        const float ref = fp16_to_f32(h[i]), one = rd_f16(reinterpret_cast<const uint8_t*>(&h[i]));
+        if (std::isnan(ref)) bad += !(std::isnan(f[i]) && std::isnan(one));
+        else bad += std::memcmp(&ref, &f[i], 4) != 0 || std::memcmp(&ref, &one, 4) != 0;
+    }
+    EXPECT_EQ(bad, 0);
+    for (int64_t n : {1, 7, 16, 64, 255, 259}) {
+        std::vector<uint8_t> w16((size_t)n * 2);
+        quantize_row(GGML_F16, W.data(), w16.data(), n);
+        double r32 = 0.0, r16 = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            r32 += (double)W[(size_t)i] * X[(size_t)i];
+            r16 += (double)rd_f16(w16.data() + 2 * i) * X[(size_t)i];
+        }
+        EXPECT_TRUE(std::fabs(dot_f32(W.data(), X.data(), n) - r32) < 1e-4);
+        EXPECT_TRUE(std::fabs(vec_dot_f16(w16.data(), X.data(), n) - r16) < 1e-4);
+    }
+}
+
 static void test_q8_avx512_vnni_extreme_signed_regression() {
     using namespace ink::gguf;
     const int64_t K = 512;
@@ -16990,6 +17077,7 @@ int main(int argc, char** argv) {
     run_test("test_gguf_real_qwen35_header_if_present", test_gguf_real_qwen35_header_if_present);
     run_test("test_q8_isa_avx512_dispatch_fallback_safety", test_q8_isa_avx512_dispatch_fallback_safety);
     run_test("test_q8_blockwise_neon_sdot_matches_scalar", test_q8_blockwise_neon_sdot_matches_scalar);
+    run_test("test_q8_neon_v8_baseline_matches_scalar", test_q8_neon_v8_baseline_matches_scalar);
     run_test("test_q8_avx512_vnni_extreme_signed_regression", test_q8_avx512_vnni_extreme_signed_regression);
     run_test("test_prefill_scout_disabled_and_short_prompt_gate", test_prefill_scout_disabled_and_short_prompt_gate);
     run_test("test_prefill_scout_chunking_sinks_tail_order_and_needle", test_prefill_scout_chunking_sinks_tail_order_and_needle);
@@ -25423,6 +25511,30 @@ int main(int argc, char** argv) {
             auto prompt_ids = tok.encode_chat(req_think);
             EXPECT_TRUE(!prompt_ids.empty() && prompt_ids[0] == 2);
             EXPECT_TRUE(tok.prompt_opens_thinking(prompt_ids));
+
+            // Gemma-4 enable_thinking=false: E2B/E4B stops at <|turn>model\n (no empty thought channel),
+            // while 26B-A4B/31B appends <|channel>thought\n<channel|> when gemma4_empty_thought_prefill=true.
+            auto req_nothink = json::parse(R"({
+                "chat_template_kwargs": {"enable_thinking": false},
+                "messages": [
+                    {"role": "system", "content": "Be concise."},
+                    {"role": "user", "content": "Hi"}
+                ]
+            })");
+            tok.gemma4_empty_thought_prefill = false;
+            auto nothink_e2b = tok.encode_chat(req_nothink);
+            EXPECT_TRUE(!nothink_e2b.empty() && nothink_e2b[0] == 2);
+            EXPECT_TRUE(!tok.prompt_opens_thinking(nothink_e2b));
+            for (int32_t id : nothink_e2b) {
+                EXPECT_TRUE(id != tok.thinking_id);
+                EXPECT_TRUE(id != tok.thinking_end_id);
+            }
+            tok.gemma4_empty_thought_prefill = true;
+            auto nothink_26b = tok.encode_chat(req_nothink);
+            EXPECT_TRUE(!nothink_26b.empty() && nothink_26b[0] == 2);
+            EXPECT_TRUE(!tok.prompt_opens_thinking(nothink_26b));
+            EXPECT_TRUE(nothink_26b.size() > nothink_e2b.size());
+            EXPECT_EQ(nothink_26b.back(), tok.thinking_end_id);
         }
 
         std::remove(path.c_str());
@@ -25449,6 +25561,24 @@ int main(int argc, char** argv) {
         }
         const float got = ink::gguf::vec_dot(ink::gguf::GGML_Q2_K, raw.data(), x.data(), 512);
         EXPECT_TRUE(std::fabs((double)got - ref) < 1e-3);
+
+        // Verify Q2_K INT8-activation dot matches vec_dot and quantize_row_q2_k roundtrips cleanly.
+        ink::gguf::Q8ActBuffer act;
+        act.quantize(x.data(), 1, 512);
+        const auto fn_q2 = ink::gguf::q8_dot_fn(ink::gguf::GGML_Q2_K, 1);
+        EXPECT_TRUE(fn_q2 != nullptr);
+        float got_q8 = 0.0f;
+        const ink::gguf::Q8ActRow row_x = act.row(0);
+        fn_q2(raw.data(), &row_x, 512, &got_q8);
+        EXPECT_TRUE(std::fabs((double)got_q8 - ref) < 0.08);
+
+        std::vector<uint8_t> rq(168, 0);
+        ink::gguf::quantize_row_q2_k(deq.data(), rq.data(), 512);
+        std::vector<float> deq2(512, 0.0f);
+        ink::gguf::dequant_row(ink::gguf::GGML_Q2_K, rq.data(), deq2.data(), 512);
+        double max_err = 0.0;
+        for (int i = 0; i < 512; ++i) max_err = std::max(max_err, std::fabs((double)deq[i] - (double)deq2[i]));
+        EXPECT_TRUE(max_err < 0.5);
     });
     run_test("exact_decoder_suffix_prefill_and_min_valid_swa", []() {
         constexpr int kMinSuffix = 128 + 20 * 127;

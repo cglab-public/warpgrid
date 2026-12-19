@@ -1299,7 +1299,7 @@ int main(int argc, char** argv) {
                     "                         Qwen4 Apple Metal, where --dflash2 wins if it loads). --draft-k sets the width\n"
                     "                         (default 5, max 7; 3 with concurrent requests). Not token-identical to a run without it\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
-                    "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2|rvv\n"
+                    "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|neon_v8|sdot|i8mm|sve2|sme2|rvv\n"
                     "  --cpu-threads <N>      CPU worker threads for prefill (0 = topology-aware auto)\n"
                     "  --decode-threads <N>   Dedicated CPU worker threads for T=1 decode (0 = auto; capped for <=2.5 GiB models)\n"
                     "  --cpu-pin / --no-cpu-pin Pin CPU workers to P-cores & NUMA-interleaved topology (default: on)\n"

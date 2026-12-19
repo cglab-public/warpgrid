@@ -1235,6 +1235,9 @@ public:
     // Llama3: <|start_header_id|>...<|eot_id|>.
     enum class ChatTemplate { Inkling, Qwen4, Ergo, ChatML, DeepSeekR1, Llama3, Gemma4, Mistral5 };
     ChatTemplate chat_template = ChatTemplate::Inkling;
+    // Gemma-4 26B-A4B / 31B Jinja appends empty <|channel>thought\n<channel|> when enable_thinking=false;
+    // Gemma-4 E2B / E4B Jinja stops at <|turn>model\n. Set from tokenizer.chat_template on GGUF load.
+    bool gemma4_empty_thought_prefill = true;
 
     bool is_spm_bpe() const {
         return chat_template == ChatTemplate::Ergo || chat_template == ChatTemplate::Gemma4;
@@ -2830,7 +2833,7 @@ public:
         if (prev_msg_type != "tool_response" && prev_msg_type != "tool_call") {
             sp("<|turn>");
             lit("model\n");
-            if (!enable_thinking) {
+            if (!enable_thinking && gemma4_empty_thought_prefill) {
                 sp("<|channel>");
                 lit("thought\n");
                 sp("<channel|>");
