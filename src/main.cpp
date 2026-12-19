@@ -6,6 +6,7 @@
 #include "deepseek_server.hpp"
 #elif defined(WARPGRID_ROCM)
 #include "models/qwen4/rocm/model.hpp"
+#include "models/nemochonk/rocm/model.hpp"
 #include "rocm/deepseek_v41_rocm.hpp"
 #include "deepseek_server.hpp"
 #else
@@ -2381,6 +2382,8 @@ int main(int argc, char** argv) {
             server.run();
             return 0;
         }
+#endif
+#if !defined(WARPGRID_METAL)
         if (ink::NemoChonkConfig::is_nemochonk_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "NemoChonk";
             ink::Tokenizer tok;
@@ -2398,7 +2401,11 @@ int main(int argc, char** argv) {
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
+#ifdef WARPGRID_ROCM
+            int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
+#else
             int nc_chunk = max_chunk_explicit ? max_chunk : 512;
+#endif
             nmodel.load(model_dir, max_seq, nc_chunk, max_slots);
             if (tp_size > 1 && tp_rank > 0) {
                 nmodel.run_tp_worker_loop();
