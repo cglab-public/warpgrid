@@ -2,6 +2,7 @@
 #include "json.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <random>
 #include <unordered_map>
@@ -723,66 +724,210 @@ inline std::vector<std::pair<double, int32_t>> build_filtered_distribution(
     }
 
     const float inv_t = 1.0f / temp;
-    float max_l = 0.0f;
-    if (!has_dry) {
-        float max_raw = logits[0];
-        for (int i = 1; i < vocab_size; ++i) {
-            if (logits[i] > max_raw) max_raw = logits[i];
-        }
-        max_l = apply_softcap_scalar(max_raw, softcap, inv_cap);
-        if (has_bias) {
-            float biased = apply_softcap_scalar(logits[bias_tok], softcap, inv_cap) + bias_val;
-            if (biased > max_l) max_l = biased;
-        }
-    } else {
-        size_t dp_idx = 0;
-        while (dp_idx < dp_n && dp[dp_idx].first < 0) ++dp_idx;
-        for (int i = 0; i < vocab_size; ++i) {
-            float v = apply_softcap_scalar(logits[i], softcap, inv_cap);
-            if (has_bias && i == bias_tok) v += bias_val;
-            if (dp_idx < dp_n && dp[dp_idx].first == i) {
-                v -= dp[dp_idx].second;
-                ++dp_idx;
-            }
-            if (i == 0 || v > max_l) max_l = v;
-        }
-    }
-
-    const double prune_eps = (vocab_size > 1024 && top_k <= 0 && min_p <= 0.0f) ? 1e-9 : 0.0;
-    probs.reserve(vocab_size > 1024 ? 1024 : (size_t)vocab_size);
-    double sum = 0.0;
-    size_t dp_idx = 0;
-    while (dp_idx < dp_n && dp[dp_idx].first < 0) ++dp_idx;
-    for (int i = 0; i < vocab_size; ++i) {
-        float v = apply_softcap_scalar(logits[i], softcap, inv_cap);
-        if (has_bias && i == bias_tok) v += bias_val;
-        if (dp_idx < dp_n && dp[dp_idx].first == i) {
-            v -= dp[dp_idx].second;
-            ++dp_idx;
-        }
-        double w = std::exp((double)(v - max_l) * (double)inv_t);
-        sum += w;
-        if (w > prune_eps) {
-            probs.push_back({w, i});
-        }
-    }
-    if (probs.empty() || sum <= 0.0) {
-        probs.clear();
-        probs.push_back({1.0, argmax_token(logits, vocab_size)});
-        return probs;
-    }
-
     auto cmp_desc = [](const auto& a, const auto& b) {
         if (a.first != b.first) return a.first > b.first;
         return a.second < b.second;
     };
     bool sorted = false;
-    if (top_k > 0 && top_k < (int)probs.size()) {
-        std::partial_sort(probs.begin(), probs.begin() + top_k, probs.end(), cmp_desc);
-        probs.resize((size_t)top_k);
+    double sum = 0.0;
+
+    // Fast exact logit-space Top-K path: exp((v - max_l)/T) is strictly monotonic in v,
+    // so selecting the top-K logits in float32 via a small min-heap computes std::exp()
+    // only K times instead of vocab_size times (e.g. 20 vs 248,044) with zero 4MB alloc.
+    if (top_k > 0 && top_k < vocab_size && top_k <= 1024) {
+        using HeapEntry = std::pair<float, int32_t>;
+        // Max-heap predicate inverted so index 0 holds the *worst* (smallest v, largest idx) of the top-K.
+        auto heap_worse = [](const HeapEntry& a, const HeapEntry& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        };
+        std::vector<HeapEntry> heap;
+        heap.reserve((size_t)top_k);
+        auto sift_down_root = [&]() {
+            size_t n = heap.size();
+            size_t pos = 0;
+            while (true) {
+                size_t l = (pos << 1) + 1;
+                if (l >= n) break;
+                size_t r = l + 1;
+                size_t worst = (r < n && heap_worse(heap[l], heap[r])) ? r : l;
+                if (!heap_worse(heap[pos], heap[worst])) break;
+                std::swap(heap[pos], heap[worst]);
+                pos = worst;
+            }
+        };
+        auto push_candidate = [&](float v, int32_t idx) {
+            if (!(v == v)) return; // skip NaN
+            if ((int)heap.size() < top_k) {
+                heap.push_back({v, idx});
+                if ((int)heap.size() == top_k) {
+                    std::make_heap(heap.begin(), heap.end(), heap_worse);
+                }
+            } else if (v > heap[0].first) {
+                // Note: idx is strictly increasing, so v == heap[0].first can never beat heap[0].
+                heap[0] = {v, idx};
+                sift_down_root();
+            }
+        };
+
+        if (!has_dry && !has_bias && softcap == 0.0f) {
+            int i = 0;
+            for (; i < vocab_size && (int)heap.size() < top_k; ++i) {
+                float v = logits[i];
+                if (v == v) heap.push_back({v, i});
+            }
+            if ((int)heap.size() == top_k) {
+                std::make_heap(heap.begin(), heap.end(), heap_worse);
+                float min_v = heap[0].first;
+                for (; i < vocab_size; ++i) {
+                    float v = logits[i];
+                    if (!(v > min_v)) continue;
+                    heap[0] = {v, i};
+                    sift_down_root();
+                    min_v = heap[0].first;
+                }
+            }
+        } else {
+            size_t dp_idx = 0;
+            while (dp_idx < dp_n && dp[dp_idx].first < 0) ++dp_idx;
+            for (int i = 0; i < vocab_size; ++i) {
+                float v = apply_softcap_scalar(logits[i], softcap, inv_cap);
+                if (has_bias && i == bias_tok) v += bias_val;
+                if (dp_idx < dp_n && dp[dp_idx].first == i) {
+                    v -= dp[dp_idx].second;
+                    ++dp_idx;
+                }
+                push_candidate(v, i);
+            }
+        }
+
+        if (heap.empty()) {
+            probs.push_back({1.0, argmax_token(logits, vocab_size)});
+            return probs;
+        }
+        std::sort(heap.begin(), heap.end(), [](const HeapEntry& a, const HeapEntry& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+        const float max_l = heap[0].first;
+        if (!std::isfinite(max_l)) {
+            probs.push_back({1.0, argmax_token(logits, vocab_size)});
+            return probs;
+        }
+        probs.reserve(heap.size());
+        for (const auto& kv : heap) {
+            double w = std::exp((double)(kv.first - max_l) * (double)inv_t);
+            if (w > 0.0) {
+                sum += w;
+                probs.push_back({w, kv.second});
+            }
+        }
+        if (probs.empty() || sum <= 0.0) {
+            probs.clear();
+            probs.push_back({1.0, argmax_token(logits, vocab_size)});
+            return probs;
+        }
+        // Re-sort small top-K vector by (w desc, idx asc) to preserve exact index tie-breaking
+        // even if distinct float32 logits round to identical (v - max_l).
+        if (probs.size() > 1) {
+            std::sort(probs.begin(), probs.end(), cmp_desc);
+        }
         sorted = true;
-        sum = 0.0;
-        for (const auto& kv : probs) sum += kv.first;
+    } else {
+        float max_l = 0.0f;
+        if (!has_dry) {
+            float max_raw = logits[0];
+            for (int i = 1; i < vocab_size; ++i) {
+                if (logits[i] > max_raw) max_raw = logits[i];
+            }
+            max_l = apply_softcap_scalar(max_raw, softcap, inv_cap);
+            if (has_bias) {
+                float biased = apply_softcap_scalar(logits[bias_tok], softcap, inv_cap) + bias_val;
+                if (biased > max_l) max_l = biased;
+            }
+        } else {
+            size_t dp_idx = 0;
+            while (dp_idx < dp_n && dp[dp_idx].first < 0) ++dp_idx;
+            for (int i = 0; i < vocab_size; ++i) {
+                float v = apply_softcap_scalar(logits[i], softcap, inv_cap);
+                if (has_bias && i == bias_tok) v += bias_val;
+                if (dp_idx < dp_n && dp[dp_idx].first == i) {
+                    v -= dp[dp_idx].second;
+                    ++dp_idx;
+                }
+                if (i == 0 || v > max_l) max_l = v;
+            }
+        }
+        if (!std::isfinite(max_l)) {
+            probs.push_back({1.0, argmax_token(logits, vocab_size)});
+            return probs;
+        }
+
+        const bool use_min_p_cutoff = (min_p > 0.0f && top_k <= 0 && !(has_bias && bias_val < 0.0f));
+        const double prune_eps = (vocab_size > 1024 && top_k <= 0 && min_p <= 0.0f) ? 1e-9 : 0.0;
+        // For min_p > 0 (without top_k or negative bias), sum is recomputed after filtering
+        // w >= clamped_min_p * 1.0, so any logit safely below max_l + ln(clamped_min_p)/inv_t
+        // is guaranteed to be dropped. Use double arithmetic + relative & absolute margin so
+        // float32 rounding at large |max_l| or extreme temp/min_p never drops a valid token.
+        float min_p_cutoff = -std::numeric_limits<float>::infinity();
+        if (use_min_p_cutoff) {
+            const double clamped_min_p = std::min(1.0, static_cast<double>(min_p));
+            const double delta = std::log(clamped_min_p) / static_cast<double>(inv_t);
+            const double margin = std::max(1e-3, (std::abs(static_cast<double>(max_l)) + std::abs(delta)) * 1e-4);
+            min_p_cutoff = static_cast<float>(static_cast<double>(max_l) + delta - margin);
+        }
+
+        probs.reserve(vocab_size > 1024 ? 1024 : (size_t)vocab_size);
+        if (!has_dry && !has_bias && softcap == 0.0f) {
+            if (use_min_p_cutoff) {
+                for (int i = 0; i < vocab_size; ++i) {
+                    float v = logits[i];
+                    if (!(v >= min_p_cutoff)) continue;
+                    double w = std::exp((double)(v - max_l) * (double)inv_t);
+                    sum += w;
+                    probs.push_back({w, i});
+                }
+            } else {
+                for (int i = 0; i < vocab_size; ++i) {
+                    double w = std::exp((double)(logits[i] - max_l) * (double)inv_t);
+                    sum += w;
+                    if (w > prune_eps) {
+                        probs.push_back({w, i});
+                    }
+                }
+            }
+        } else {
+            size_t dp_idx = 0;
+            while (dp_idx < dp_n && dp[dp_idx].first < 0) ++dp_idx;
+            for (int i = 0; i < vocab_size; ++i) {
+                float v = apply_softcap_scalar(logits[i], softcap, inv_cap);
+                if (has_bias && i == bias_tok) v += bias_val;
+                if (dp_idx < dp_n && dp[dp_idx].first == i) {
+                    v -= dp[dp_idx].second;
+                    ++dp_idx;
+                }
+                if (use_min_p_cutoff && !(v >= min_p_cutoff)) continue;
+                double w = std::exp((double)(v - max_l) * (double)inv_t);
+                sum += w;
+                if (w > prune_eps) {
+                    probs.push_back({w, i});
+                }
+            }
+        }
+
+        if (probs.empty() || sum <= 0.0) {
+            probs.clear();
+            probs.push_back({1.0, argmax_token(logits, vocab_size)});
+            return probs;
+        }
+
+        if (top_k > 0 && top_k < (int)probs.size()) {
+            std::partial_sort(probs.begin(), probs.begin() + top_k, probs.end(), cmp_desc);
+            probs.resize((size_t)top_k);
+            sorted = true;
+            sum = 0.0;
+            for (const auto& kv : probs) sum += kv.first;
+        }
     }
 
     if (min_p > 0.0f) {
@@ -814,20 +959,51 @@ inline std::vector<std::pair<double, int32_t>> build_filtered_distribution(
     }
 
     if (top_p < 1.0f) {
-        if (!sorted) {
-            std::sort(probs.begin(), probs.end(), cmp_desc);
-        }
         size_t cut = 1;
         if (top_p > 0.0f) {
-            double cum = 0.0;
-            cut = probs.size();
-            for (size_t i = 0; i < probs.size(); ++i) {
-                cum += probs[i].first / sum;
-                if (cum >= (double)top_p) {
-                    cut = i + 1;
-                    break;
+            if (!sorted) {
+                // Fast-path partial_sort of top-64: avoids sorting thousands of tail entries
+                // whenever nucleus mass top_p is reached within the top 64 tokens.
+                const size_t n = probs.size();
+                size_t prev = 0;
+                double cum = 0.0;
+                cut = n;
+                bool found = false;
+                if (n > 64) {
+                    std::partial_sort(probs.begin(), probs.begin() + 64, probs.end(), cmp_desc);
+                    for (size_t i = 0; i < 64; ++i) {
+                        cum += probs[i].first / sum;
+                        if (cum >= (double)top_p) {
+                            cut = i + 1;
+                            found = true;
+                            break;
+                        }
+                    }
+                    prev = 64;
+                }
+                if (!found && prev < n) {
+                    std::sort(probs.begin() + (std::ptrdiff_t)prev, probs.end(), cmp_desc);
+                    for (size_t i = prev; i < n; ++i) {
+                        cum += probs[i].first / sum;
+                        if (cum >= (double)top_p) {
+                            cut = i + 1;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                double cum = 0.0;
+                cut = probs.size();
+                for (size_t i = 0; i < probs.size(); ++i) {
+                    cum += probs[i].first / sum;
+                    if (cum >= (double)top_p) {
+                        cut = i + 1;
+                        break;
+                    }
                 }
             }
+        } else if (!sorted && probs.size() > 1) {
+            std::partial_sort(probs.begin(), probs.begin() + 1, probs.end(), cmp_desc);
         }
         probs.resize(cut);
         sum = 0.0;
@@ -933,8 +1109,9 @@ inline bool speculative_accept_or_resample(
     return false;
 }
 
-inline SpecVerifyResult speculative_block_verify_distributions(
-    const std::vector<std::vector<std::pair<double, int32_t>>>& target_dists,
+template <typename TargetDistGetter>
+inline SpecVerifyResult speculative_block_verify_impl(
+    TargetDistGetter&& get_target_dist,
     const std::vector<std::vector<std::pair<double, int32_t>>>& draft_dists,
     const int32_t* drafts,
     int num_draft,
@@ -942,7 +1119,8 @@ inline SpecVerifyResult speculative_block_verify_distributions(
     SpecVerifyResult res{};
     if (num_draft <= 0) {
         res.accepted = 0;
-        res.next_token = target_dists.empty() ? 0 : sample_from_distribution(target_dists[0], rng);
+        const auto& p0 = get_target_dist(0);
+        res.next_token = p0.empty() ? 0 : sample_from_distribution(p0, rng);
         return res;
     }
 
@@ -953,7 +1131,7 @@ inline SpecVerifyResult speculative_block_verify_distributions(
             c[(size_t)i + 1] = 0.0;
             continue;
         }
-        double p_x = lookup_prob(target_dists[(size_t)i], drafts[i]);
+        double p_x = lookup_prob(get_target_dist(i), drafts[i]);
         double q_x = lookup_prob(draft_dists[(size_t)i], drafts[i]);
         c[(size_t)i + 1] = (q_x > 0.0 && p_x > 0.0) ? std::min(1.0, c[(size_t)i] * (p_x / q_x)) : 0.0;
     }
@@ -961,7 +1139,7 @@ inline SpecVerifyResult speculative_block_verify_distributions(
     std::uniform_real_distribution<double> udist(0.0, 1.0);
     if (udist(rng) < c[(size_t)num_draft]) {
         res.accepted = num_draft;
-        res.next_token = sample_from_distribution(target_dists[(size_t)num_draft], rng);
+        res.next_token = sample_from_distribution(get_target_dist(num_draft), rng);
         return res;
     }
 
@@ -969,7 +1147,7 @@ inline SpecVerifyResult speculative_block_verify_distributions(
     for (int j = num_draft - 1; j >= 1; --j) {
         double cj = c[(size_t)j];
         if (cj <= 0.0) continue;
-        const auto& p_next = target_dists[(size_t)j];
+        const auto& p_next = get_target_dist(j);
         const auto& q_next = draft_dists[(size_t)j];
         double d_j = 0.0;
         for (const auto& kv : q_next) {
@@ -995,14 +1173,14 @@ inline SpecVerifyResult speculative_block_verify_distributions(
                 res.next_token = sample_from_distribution(residual, rng);
                 while (res.accepted < num_draft && res.next_token == drafts[res.accepted]) {
                     ++res.accepted;
-                    res.next_token = sample_from_distribution(target_dists[(size_t)res.accepted], rng);
+                    res.next_token = sample_from_distribution(get_target_dist(res.accepted), rng);
                 }
                 return res;
             }
         }
     }
 
-    const auto& p0 = target_dists[0];
+    const auto& p0 = get_target_dist(0);
     const auto& q0 = draft_dists[0];
     residual.clear();
     residual.reserve(p0.size());
@@ -1024,9 +1202,24 @@ inline SpecVerifyResult speculative_block_verify_distributions(
     }
     while (res.accepted < num_draft && res.next_token == drafts[res.accepted]) {
         ++res.accepted;
-        res.next_token = sample_from_distribution(target_dists[(size_t)res.accepted], rng);
+        res.next_token = sample_from_distribution(get_target_dist(res.accepted), rng);
     }
     return res;
+}
+
+inline SpecVerifyResult speculative_block_verify_distributions(
+    const std::vector<std::vector<std::pair<double, int32_t>>>& target_dists,
+    const std::vector<std::vector<std::pair<double, int32_t>>>& draft_dists,
+    const int32_t* drafts,
+    int num_draft,
+    std::mt19937& rng) {
+    static const std::vector<std::pair<double, int32_t>> kEmptyDist;
+    return speculative_block_verify_impl(
+        [&](int i) -> const std::vector<std::pair<double, int32_t>>& {
+            if (i < 0 || (size_t)i >= target_dists.size()) return kEmptyDist;
+            return target_dists[(size_t)i];
+        },
+        draft_dists, drafts, num_draft, rng);
 }
 
 inline uint64_t keyed_noise_hash(uint64_t seed, uint32_t pos, uint32_t token_id) {
@@ -1147,21 +1340,35 @@ inline SpecVerifyResult speculative_verify_sequence(
 
     std::vector<std::pair<int32_t, float>> dry_pens;
     if (draft_dists && (int)draft_dists->size() >= num_draft) {
-        std::vector<std::vector<std::pair<double, int32_t>>> target_dists((size_t)num_draft + 1);
-        for (int i = 0; i <= num_draft; ++i) {
-            float bval = use_think_bias ? local_think.end_message_bias() : 0.0f;
-            int32_t btok = (bval > 0.0f) ? local_think.end_message_id : -1;
-            const std::vector<std::pair<int32_t, float>>* dp = nullptr;
-            if (use_dry && i >= dry_arm_at) {
-                dry_tracker->compute_penalties(drafts, i, dry_pens, true);
-                if (!dry_pens.empty()) dp = &dry_pens;
+        // Precompute lightweight thinking-budget biases so target distributions can be
+        // materialized lazily on demand (skipping rows after c[i] drops to 0).
+        std::vector<float> bvals((size_t)num_draft + 1, 0.0f);
+        std::vector<int32_t> btoks((size_t)num_draft + 1, -1);
+        if (use_think_bias) {
+            for (int i = 0; i <= num_draft; ++i) {
+                float bv = local_think.end_message_bias();
+                bvals[(size_t)i] = bv;
+                btoks[(size_t)i] = (bv > 0.0f) ? local_think.end_message_id : -1;
+                if (i < num_draft) local_think.on_token(drafts[i]);
             }
-            target_dists[(size_t)i] = build_filtered_distribution(
-                target_logits + (size_t)i * (size_t)vocab_size, vocab_size, temp, top_p, softcap,
-                btok, bval, top_k, min_p, dp);
-            if (use_think_bias && i < num_draft) local_think.on_token(drafts[i]);
         }
-        return speculative_block_verify_distributions(target_dists, *draft_dists, drafts, num_draft, rng);
+        std::vector<std::vector<std::pair<double, int32_t>>> target_dists((size_t)num_draft + 1);
+        std::vector<uint8_t> built((size_t)num_draft + 1, 0);
+        auto get_target_dist = [&](int i) -> const std::vector<std::pair<double, int32_t>>& {
+            if (!built[(size_t)i]) {
+                const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+                if (use_dry && i >= dry_arm_at) {
+                    dry_tracker->compute_penalties(drafts, i, dry_pens, true);
+                    if (!dry_pens.empty()) dp = &dry_pens;
+                }
+                target_dists[(size_t)i] = build_filtered_distribution(
+                    target_logits + (size_t)i * (size_t)vocab_size, vocab_size, temp, top_p, softcap,
+                    btoks[(size_t)i], bvals[(size_t)i], top_k, min_p, dp);
+                built[(size_t)i] = 1;
+            }
+            return target_dists[(size_t)i];
+        };
+        return speculative_block_verify_impl(get_target_dist, *draft_dists, drafts, num_draft, rng);
     }
 
     for (int i = 0; i < num_draft; ++i) {
