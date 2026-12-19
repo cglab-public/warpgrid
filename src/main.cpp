@@ -3,6 +3,7 @@
 #if defined(WARPGRID_METAL)
 #include "models/qwen4/metal/model.hpp"
 #include "models/muse_glimmer/metal/model.hpp"
+#include "models/nemochonk/metal/model.hpp"
 #include "metal/deepseek_v41_metal.hpp"
 #include "deepseek_server.hpp"
 #elif defined(WARPGRID_ROCM)
@@ -2401,6 +2402,8 @@ int main(int argc, char** argv) {
             server.run();
             return 0;
         }
+#endif
+#if !defined(WARPGRID_ROCM)
         if (ink::NemoChonkConfig::is_nemochonk_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "NemoChonk";
             ink::Tokenizer tok;
@@ -2414,12 +2417,20 @@ int main(int argc, char** argv) {
             nmodel.tp_master = tp_master;
             nmodel.cold_moe_pct = ds_cold_moe.cold_pct;
             nmodel.moe_nvme_dir = ds_cold_moe.nvme_dir;
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             nmodel.rank_cache_dir = rank_cache_dir;
+#endif
             nmodel.draft_k = draft_k;
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
+#if defined(WARPGRID_METAL)
+            int nc_chunk = max_chunk_explicit ? max_chunk : 1024;
+#elif defined(WARPGRID_ROCM)
+            int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
+#else
             int nc_chunk = max_chunk_explicit ? max_chunk : 512;
+#endif
             int nc_slots = (bench_mode && !max_slots_explicit) ? 1 : max_slots;
             nmodel.load(model_dir, max_seq, nc_chunk, nc_slots);
             if (tp_size > 1 && tp_rank > 0) {
@@ -2477,13 +2488,18 @@ int main(int argc, char** argv) {
                 double dec_s = std::chrono::duration<double>(d1 - d0).count();
                 int dec_n = (int)gen.size() > 1 ? (int)gen.size() - 1 : 0;
                 double mean_acc = total_spec_steps > 0 ? (double)total_spec_accepted / total_spec_steps : 0.0;
+#if !defined(WARPGRID_METAL)
+                double nc_cold_hit = ink::nemochonk_cold_moe_hit_rate(nmodel.cold_hits, nmodel.cold_misses) * 100.0;
+#else
+                double nc_cold_hit = 100.0;
+#endif
                 fprintf(stderr, "[nemochonk bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s) [mtp=%s ngram=%d mean_a=%.2f fast_fp8=%d lm_fp8=%d cold_hit=%.1f%%]\n",
                         pids.size(), prefill_ms, prefill_ms > 0 ? pids.size() * 1000.0 / prefill_ms : 0.0,
                         dec_n, dec_s, dec_s > 0 ? dec_n / dec_s : 0.0,
                         (nmodel.mtp.loaded && nmodel.draft_k > 0) ? "on" : "off",
                         nmodel.spec_ngram ? 1 : 0, mean_acc, nmodel.fast_fp8 ? 1 : 0,
                         nmodel.lm_head.is_mxfp8() ? 1 : 0,
-                        ink::nemochonk_cold_moe_hit_rate(nmodel.cold_hits, nmodel.cold_misses) * 100.0);
+                        nc_cold_hit);
                 fprintf(stderr, "[nemochonk bench] output: %s\n", tok.decode(gen, false).c_str());
                 nmodel.shutdown_tp_workers();
                 return 0;
