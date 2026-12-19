@@ -230,6 +230,129 @@ static void test_gdp_kernels() {
     cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_dec); cudaFree(d_beta);
     cudaFree(d_y); cudaFree(d_gate); cudaFree(d_onorm); cudaFree(d_yn);
     cudaFree(d_A); cudaFree(d_dt); cudaFree(d_ssm);
+
+    {
+        const int Tp = 48, Hp = 4, dkp = 128, dvp = 64, Nhp = 3;
+        std::vector<__nv_bfloat16> pq(Tp * Hp * dkp), pk(Tp * Hp * Nhp * dkp), pv(Tp * Hp * Nhp * dvp);
+        std::vector<__nv_bfloat16> pdec(Tp * Hp), pbeta(Tp * Hp * Nhp);
+        std::vector<float> pA(Hp), pdt(Hp);
+        for (auto& x : pq) x = f32_to_bf16(dist(rng));
+        for (auto& x : pk) x = f32_to_bf16(dist(rng));
+        for (auto& x : pv) x = f32_to_bf16(dist(rng));
+        for (auto& x : pdec) x = f32_to_bf16(dist(rng));
+        for (auto& x : pbeta) x = f32_to_bf16(dist(rng));
+        for (auto& x : pA) x = dist(rng) * 0.5f;
+        for (auto& x : pdt) x = dist(rng) * 0.5f;
+
+        __nv_bfloat16 *dpq, *dpk, *dpv, *dpdec, *dpbeta, *dpy;
+        float *dpA, *dpdt, *dpssm;
+        CHECK_CUDA(cudaMalloc(&dpq, pq.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dpk, pk.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dpv, pv.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dpdec, pdec.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dpbeta, pbeta.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dpy, Tp * Hp * dvp * 2));
+        CHECK_CUDA(cudaMalloc(&dpA, Hp * 4));
+        CHECK_CUDA(cudaMalloc(&dpdt, Hp * 4));
+        CHECK_CUDA(cudaMalloc(&dpssm, Hp * dvp * dkp * 4));
+        CHECK_CUDA(cudaMemcpy(dpq, pq.data(), pq.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dpk, pk.data(), pk.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dpv, pv.data(), pv.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dpdec, pdec.data(), pdec.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dpbeta, pbeta.data(), pbeta.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dpA, pA.data(), Hp * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dpdt, pdt.data(), Hp * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemset(dpssm, 0, Hp * dvp * dkp * 4));
+
+        ink::launch_nemochonk_gdp_recurrence(dpq, dpk, dpv, dpdec, dpbeta, dpA, dpdt, dpssm, dpy, Tp, Hp, dkp, dvp, Nhp, true, -20.0f, 0);
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> pgot(Tp * Hp * dvp);
+        CHECK_CUDA(cudaMemcpy(pgot.data(), dpy, pgot.size() * 2, cudaMemcpyDeviceToHost));
+
+        std::vector<float> pS(Hp * dvp * dkp, 0.0f);
+        for (int t = 0; t < Tp; ++t) {
+            for (int h = 0; h < Hp; ++h) {
+                float dec = bf16_to_f32(pdec[t * Hp + h]);
+                float xsp = dec + pdt[h];
+                float sp = xsp > 20.0f ? xsp : std::log1p(std::exp(xsp));
+                float g = -std::exp(pA[h]) * sp;
+                if (g < -20.0f) g = -20.0f;
+                float dm = std::exp(g);
+                for (int i = 0; i < dvp * dkp; ++i) pS[h * dvp * dkp + i] *= dm;
+                for (int j = 0; j < Nhp; ++j) {
+                    float b = 1.0f / (1.0f + std::exp(-bf16_to_f32(pbeta[(t * Hp + h) * Nhp + j])));
+                    std::vector<float> kh(dkp);
+                    float kn = 0.0f;
+                    for (int c = 0; c < dkp; ++c) {
+                        kh[c] = bf16_to_f32(pk[((t * Hp + h) * Nhp + j) * dkp + c]);
+                        kn += kh[c] * kh[c];
+                    }
+                    kn = std::sqrt(kn) + 1e-6f;
+                    for (int c = 0; c < dkp; ++c) kh[c] /= kn;
+                    for (int r = 0; r < dvp; ++r) {
+                        float pred = 0.0f;
+                        for (int c = 0; c < dkp; ++c) pred += pS[(h * dvp + r) * dkp + c] * kh[c];
+                        float err = b * (bf16_to_f32(pv[((t * Hp + h) * Nhp + j) * dvp + r]) - pred);
+                        for (int c = 0; c < dkp; ++c) pS[(h * dvp + r) * dkp + c] += err * kh[c];
+                    }
+                }
+                std::vector<float> qh(dkp);
+                float qn = 0.0f;
+                for (int c = 0; c < dkp; ++c) {
+                    qh[c] = bf16_to_f32(pq[(t * Hp + h) * dkp + c]);
+                    qn += qh[c] * qh[c];
+                }
+                qn = std::sqrt(qn) + 1e-6f;
+                for (int c = 0; c < dkp; ++c) qh[c] /= qn;
+                for (int r = 0; r < dvp; ++r) {
+                    float dot = 0.0f;
+                    for (int c = 0; c < dkp; ++c) dot += pS[(h * dvp + r) * dkp + c] * qh[c];
+                    float ref = ink::nemochonk_round_bf16_f32(dot / std::sqrt((float)dkp));
+                    EXPECT_CLOSE(bf16_to_f32(pgot[(t * Hp + h) * dvp + r]), ref, 2e-2f, "gdp_recurrence_prefill_t48");
+                }
+            }
+        }
+        cudaFree(dpq); cudaFree(dpk); cudaFree(dpv); cudaFree(dpdec); cudaFree(dpbeta);
+        cudaFree(dpy); cudaFree(dpA); cudaFree(dpdt); cudaFree(dpssm);
+    }
+
+    {
+        const int Tc = 48, Cc = 384;
+        std::vector<__nv_bfloat16> cx(Tc * Cc), cw(Cc * 4), cst0(Cc * 3);
+        for (auto& v : cx) v = f32_to_bf16(dist(rng));
+        for (auto& v : cw) v = f32_to_bf16(dist(rng));
+        for (auto& v : cst0) v = f32_to_bf16(dist(rng));
+        __nv_bfloat16 *dcx, *dcw, *dcst_par, *dcst_ref, *dco_par, *dco_ref;
+        CHECK_CUDA(cudaMalloc(&dcx, cx.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dcw, cw.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dcst_par, cst0.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dcst_ref, cst0.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dco_par, cx.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dco_ref, cx.size() * 2));
+        CHECK_CUDA(cudaMemcpy(dcx, cx.data(), cx.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dcw, cw.data(), cw.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dcst_par, cst0.data(), cst0.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dcst_ref, cst0.data(), cst0.size() * 2, cudaMemcpyHostToDevice));
+        ink::launch_nemochonk_gdp_conv1d_silu(dcx, dcw, dcst_par, dco_par, Tc, Cc, 4, 0);
+        for (int t = 0; t < Tc; ++t) {
+            ink::launch_nemochonk_gdp_conv1d_silu(dcx + (size_t)t * Cc, dcw, dcst_ref, dco_ref + (size_t)t * Cc, 1, Cc, 4, 0);
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<__nv_bfloat16> o_par(cx.size()), o_ref(cx.size()), s_par(cst0.size()), s_ref(cst0.size());
+        CHECK_CUDA(cudaMemcpy(o_par.data(), dco_par, o_par.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(o_ref.data(), dco_ref, o_ref.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(s_par.data(), dcst_par, s_par.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(s_ref.data(), dcst_ref, s_ref.size() * 2, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < o_par.size(); ++i) {
+            EXPECT_CLOSE(bf16_to_f32(o_par[i]), bf16_to_f32(o_ref[i]), 1e-3f, "gdp_conv1d_prefill_out");
+        }
+        for (size_t i = 0; i < s_par.size(); ++i) {
+            EXPECT_CLOSE(bf16_to_f32(s_par[i]), bf16_to_f32(s_ref[i]), 1e-5f, "gdp_conv1d_prefill_state");
+        }
+        cudaFree(dcx); cudaFree(dcw); cudaFree(dcst_par); cudaFree(dcst_ref); cudaFree(dco_par); cudaFree(dco_ref);
+    }
+
     printf("[PASS] test_gdp_kernels\n");
     ++g_pass;
 }
@@ -419,6 +542,75 @@ static void test_dsa_indexer_and_sparse_mqa() {
     cudaFree(d_iq); cudaFree(d_ik); cudaFree(d_iw); cudaFree(d_knw); cudaFree(d_knb);
     cudaFree(d_iq_fp8); cudaFree(d_ik_cache); cudaFree(d_kv_cache);
     cudaFree(d_iw_sc); cudaFree(d_scores); cudaFree(d_topk);
+
+    {
+        const int Tp = 24, Hp = 16, Dp = 256, Kp = 20;
+        std::vector<__nv_bfloat16> pq(Tp * Hp * Dp), pk(Tp * Dp), pv(Tp * Dp);
+        for (auto& x : pq) x = f32_to_bf16(dist(rng));
+        for (auto& x : pk) x = f32_to_bf16(dist(rng));
+        for (auto& x : pv) x = f32_to_bf16(dist(rng));
+        std::vector<int32_t> ptopk(Tp * Kp, -1);
+        for (int t = 0; t < Tp; ++t) {
+            int n = std::min(t + 1, Kp);
+            for (int i = 0; i < n; ++i) ptopk[t * Kp + i] = t - i;
+        }
+        __nv_bfloat16 *dpq, *dpk, *dpv, *dpout, *dpref;
+        uint8_t* dpkv;
+        int32_t* dptopk;
+        CHECK_CUDA(cudaMalloc(&dpq, pq.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dpk, pk.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dpv, pv.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dpout, pq.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dpref, pq.size() * 2));
+        CHECK_CUDA(cudaMalloc(&dpkv, Tp * ink::kNemoChonkKvRowBytes));
+        CHECK_CUDA(cudaMalloc(&dptopk, ptopk.size() * 4));
+        CHECK_CUDA(cudaMemcpy(dpq, pq.data(), pq.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dpk, pk.data(), pk.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dpv, pv.data(), pv.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dptopk, ptopk.data(), ptopk.size() * 4, cudaMemcpyHostToDevice));
+        ink::launch_nemochonk_kv_fp8_cache_write(dpk, dpv, dpkv, Tp, 0, nullptr, Dp, 0.0f, 0);
+        ink::launch_nemochonk_sparse_mqa_attn(dpq, dpkv, dptopk, dpout, Tp, Hp, Dp, Kp, 1.0f / 16.0f, 0);
+        for (int t = 0; t < Tp; ++t) {
+            ink::launch_nemochonk_sparse_mqa_attn(
+                dpq + (size_t)t * Hp * Dp, dpkv, dptopk + (size_t)t * Kp,
+                dpref + (size_t)t * Hp * Dp, 1, Hp, Dp, Kp, 1.0f / 16.0f, 0);
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<__nv_bfloat16> h_got(pq.size()), h_ref(pq.size());
+        CHECK_CUDA(cudaMemcpy(h_got.data(), dpout, pq.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_ref.data(), dpref, pq.size() * 2, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < pq.size(); ++i) {
+            EXPECT_CLOSE(bf16_to_f32(h_got[i]), bf16_to_f32(h_ref[i]), 1e-2f, "dsa_sparse_mqa_prefill8h");
+        }
+        cudaFree(dpq); cudaFree(dpk); cudaFree(dpv); cudaFree(dpout); cudaFree(dpref); cudaFree(dpkv); cudaFree(dptopk);
+
+        const int Ts = 16, Hs = 4;
+        std::vector<float> h_sc(Ts * Hs * Ts);
+        for (auto& x : h_sc) x = dist(rng);
+        float* d_sc;
+        __nv_bfloat16* d_pr;
+        CHECK_CUDA(cudaMalloc(&d_sc, h_sc.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_pr, h_sc.size() * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMemcpy(d_sc, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice));
+        ink::launch_nemochonk_causal_softmax_f32_to_bf16(d_sc, d_pr, Ts, Hs, 0.25f, 0);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<__nv_bfloat16> h_pr(h_sc.size());
+        CHECK_CUDA(cudaMemcpy(h_pr.data(), d_pr, h_pr.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        for (int t = 0; t < Ts; ++t) {
+            for (int h = 0; h < Hs; ++h) {
+                float mx = -1e30f;
+                for (int j = 0; j <= t; ++j) mx = std::max(mx, h_sc[(t * Hs + h) * Ts + j] * 0.25f);
+                float sum = 0.0f;
+                for (int j = 0; j <= t; ++j) sum += std::exp(h_sc[(t * Hs + h) * Ts + j] * 0.25f - mx);
+                for (int j = 0; j < Ts; ++j) {
+                    float ref = (j <= t) ? (std::exp(h_sc[(t * Hs + h) * Ts + j] * 0.25f - mx) / sum) : 0.0f;
+                    EXPECT_CLOSE(bf16_to_f32(h_pr[(t * Hs + h) * Ts + j]), ref, 1e-2f, "dsa_causal_softmax");
+                }
+            }
+        }
+        cudaFree(d_sc); cudaFree(d_pr);
+    }
+
     printf("[PASS] test_dsa_indexer_and_sparse_mqa\n");
     ++g_pass;
 }
@@ -970,7 +1162,7 @@ static void test_exl3_dense_and_moe_clamped_relu2_parity() {
     CHECK_CUDA(cudaMemcpy(d_w2_suh, h_w2_suh.data(), h_w2_suh.size() * 2, cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(d_w2_svh, h_w2_svh.data(), h_w2_svh.size() * 2, cudaMemcpyHostToDevice));
 
-    for (int T : {1, 4, 40}) {
+    for (int T : {1, 4, 40, 130}) {
         std::vector<__nv_bfloat16> h_in(T * D_lat);
         std::vector<float> h_in_f32(T * D_lat);
         for (int i = 0; i < T * D_lat; ++i) {

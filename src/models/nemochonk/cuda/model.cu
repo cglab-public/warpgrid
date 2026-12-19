@@ -868,7 +868,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     if (cold_plan.n_cold > 0) use_cuda_graph = false;
 
     max_seq_len = max_seq;
-    max_chunk = (max_seq_len >= 131072) ? std::min(chunk, 256) : chunk;
+    max_chunk = std::max(1, chunk);
     max_batch_tokens = max_chunk;
     max_slots = std::max(1, n_slots);
     max_blocks_per_seq = (max_seq_len + 15) / 16;
@@ -2515,9 +2515,42 @@ void NemoChonkModel::run_forward_chunk(
                 d_k, d_v, sl.dsa_kv_cache[(size_t)d_idx], T, start_pos, d_pos_ptr, cfg.head_dim, 0.0f, stream);
 
             float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
-            launch_nemochonk_sparse_mqa_attn(
-                d_q, sl.dsa_kv_cache[(size_t)d_idx], d_topk_indices, d_attn_out,
-                T, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream);
+            size_t dense_mqa_elems = (size_t)T * (size_t)tp_plan.dsa_h_local * (size_t)T;
+            size_t idx_scores_bytes = (size_t)max_chunk * (size_t)max_seq_len * sizeof(float);
+            if (start_pos == 0 && d_pos_ptr == nullptr && T >= 32 && T <= cfg.dsa.topk &&
+                dense_mqa_elems * (sizeof(float) + sizeof(__nv_bfloat16)) <= idx_scores_bytes) {
+                float* s_f32 = d_idx_scores;
+                __nv_bfloat16* p_bf16 = reinterpret_cast<__nv_bfloat16*>(s_f32 + dense_mqa_elems);
+                float alpha = 1.0f, beta = 0.0f;
+                nc_cublas_check(
+                    cublasGemmEx(
+                        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                        T, T * tp_plan.dsa_h_local, cfg.head_dim,
+                        &alpha,
+                        d_k, CUDA_R_16BF, cfg.head_dim,
+                        d_q, CUDA_R_16BF, cfg.head_dim,
+                        &beta,
+                        s_f32, CUDA_R_32F, T,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                    "dsa_dense_qk");
+                launch_nemochonk_causal_softmax_f32_to_bf16(
+                    s_f32, p_bf16, T, tp_plan.dsa_h_local, attn_scale, stream);
+                nc_cublas_check(
+                    cublasGemmEx(
+                        cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                        cfg.head_dim, T * tp_plan.dsa_h_local, T,
+                        &alpha,
+                        d_v, CUDA_R_16BF, cfg.head_dim,
+                        p_bf16, CUDA_R_16BF, T,
+                        &beta,
+                        d_attn_out, CUDA_R_16BF, cfg.head_dim,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                    "dsa_dense_pv");
+            } else {
+                launch_nemochonk_sparse_mqa_attn(
+                    d_q, sl.dsa_kv_cache[(size_t)d_idx], d_topk_indices, d_attn_out,
+                    T, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream);
+            }
 
             linear_proj(T, d_attn_out, bw.wo, d_mixer_out);
             allreduce_bf16(d_mixer_out, (size_t)T * (size_t)D);
@@ -2775,6 +2808,7 @@ void NemoChonkModel::execute_draft_local(
     if (h_out_drafts && produced > 0) {
         nc_cuda_check(cudaMemcpyAsync(h_out_drafts, d_mtp_tok, (size_t)produced * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "mtp_copy_drafts");
         nc_cuda_check(cudaStreamSynchronize(stream), "mtp_draft_sync");
+        check_rdma_ok();
     }
 }
 
@@ -2851,6 +2885,7 @@ void NemoChonkModel::execute_verify_logits_local(
             cudaMemcpyDeviceToHost, stream), "mtp_vlogits_copy");
     }
     nc_cuda_check(cudaStreamSynchronize(stream), "mtp_vlogits_sync");
+    check_rdma_ok();
 }
 
 SpecVerifyResult NemoChonkModel::forward_verify_sampled(
@@ -3093,6 +3128,7 @@ int32_t NemoChonkModel::execute_forward_greedy_local(const int32_t* h_tokens, in
     int32_t out_tok = 0;
     nc_cuda_check(cudaMemcpyAsync(&out_tok, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "copy_argmax");
     nc_cuda_check(cudaStreamSynchronize(stream), "prefill_sync");
+    check_rdma_ok();
     return out_tok;
 }
 
@@ -3127,6 +3163,7 @@ void NemoChonkModel::execute_forward_logits_local(const int32_t* h_tokens, int T
         nc_cuda_check(cudaMemcpyAsync(h_logits->data(), d_logits, (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream), "copy_logits");
     }
     nc_cuda_check(cudaStreamSynchronize(stream), "logits_sync");
+    check_rdma_ok();
 }
 
 void NemoChonkModel::forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
@@ -3366,6 +3403,7 @@ void NemoChonkModel::execute_batch_decode_logits_local(
             cudaMemcpyDeviceToHost, stream), "blog_copy");
     }
     nc_cuda_check(cudaStreamSynchronize(stream), "blog_sync");
+    check_rdma_ok();
 }
 
 void NemoChonkModel::forward_batch_decode_greedy(

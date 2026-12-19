@@ -2432,7 +2432,7 @@ int main(int argc, char** argv) {
 #elif defined(WARPGRID_ROCM)
             int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
 #else
-            int nc_chunk = max_chunk_explicit ? max_chunk : 512;
+            int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
 #endif
             int nc_slots = (bench_mode && !max_slots_explicit) ? 1 : max_slots;
             nmodel.load(model_dir, max_seq, nc_chunk, nc_slots);
@@ -2545,7 +2545,7 @@ int main(int argc, char** argv) {
 #ifdef WARPGRID_ROCM
             int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
 #else
-            int nc_chunk = max_chunk_explicit ? max_chunk : 512;
+            int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
 #endif
             int nc_slots = (bench_mode && !max_slots_explicit) ? 1 : max_slots;
             nmodel.load(model_dir, max_seq, nc_chunk, nc_slots);
