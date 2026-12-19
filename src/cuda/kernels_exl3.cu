@@ -236,6 +236,24 @@ __global__ void k_hadamard128_pre_bf16_to_f16(const uint16_t* __restrict__ x_bf1
     store_f4_as_h4(xh + (size_t)m * K + k0, v0, v1, v2, v3);
 }
 
+__global__ void k_hadamard128_pre_bf16_to_f32(const uint16_t* __restrict__ x_bf16, const uint16_t* __restrict__ suh,
+                                              float* __restrict__ xh, uint32_t M, uint32_t K) {
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t m = blockIdx.x * (blockDim.x >> 5) + warp;
+    uint32_t blk = blockIdx.y;
+    uint32_t k0 = blk * 128u + lane * 4u;
+    if (m >= M || k0 >= K) return;
+    float4 xv = load_bf16_4_as_f4(x_bf16 + (size_t)m * K + k0);
+    float4 sv = load_h4_as_f4(suh + k0);
+    float v0 = xv.x * sv.x;
+    float v1 = xv.y * sv.y;
+    float v2 = xv.z * sv.z;
+    float v3 = xv.w * sv.w;
+    warp_fwht128_f4(v0, v1, v2, v3, (int)lane);
+    *reinterpret_cast<float4*>(xh + (size_t)m * K + k0) = make_float4(v0, v1, v2, v3);
+}
+
 template <bool DUAL>
 __global__ void k_rmsnorm_hadamard128_pre_f16(const float* x,
                                               const float* __restrict__ norm_w,
@@ -383,6 +401,32 @@ __global__ void k_hadamard128_pre_moe_f16(const float* __restrict__ x,
     uint32_t t = slot / top_k;
     const float* xm = x_per_slot ? (x + (size_t)slot * K + k0) : (x + (size_t)t * K + k0);
     float4 xv = *reinterpret_cast<const float4*>(xm);
+    float4 sv = load_h4_as_f4(suh + (size_t)le * K + k0);
+    float v0 = xv.x * sv.x;
+    float v1 = xv.y * sv.y;
+    float v2 = xv.z * sv.z;
+    float v3 = xv.w * sv.w;
+    warp_fwht128_f4(v0, v1, v2, v3, (int)lane);
+    store_f4_as_h4(xh + (size_t)slot * K + k0, v0, v1, v2, v3);
+}
+
+__global__ void k_hadamard128_pre_moe_bf16_to_f16(const uint16_t* __restrict__ x_bf16,
+                                                  const uint16_t* __restrict__ suh,
+                                                  const int32_t* __restrict__ topk_ids,
+                                                  __half* __restrict__ xh,
+                                                  uint32_t T, uint32_t top_k, uint32_t K,
+                                                  uint32_t e_start, uint32_t e_count) {
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t slot = blockIdx.x * (blockDim.x >> 5) + warp;
+    uint32_t blk = blockIdx.y;
+    uint32_t k0 = blk * 128u + lane * 4u;
+    if (slot >= T * top_k || k0 >= K) return;
+    int32_t e = topk_ids[slot];
+    if (e < (int32_t)e_start || e >= (int32_t)(e_start + e_count)) return;
+    uint32_t le = (uint32_t)e - e_start;
+    uint32_t t = slot / top_k;
+    float4 xv = load_bf16_4_as_f4(x_bf16 + (size_t)t * K + k0);
     float4 sv = load_h4_as_f4(suh + (size_t)le * K + k0);
     float v0 = xv.x * sv.x;
     float v1 = xv.y * sv.y;
@@ -3688,6 +3732,72 @@ void launch_exl3_gemv(const float* x, const uint8_t* trellis,
         k_hadamard128_pre_f16<<<dim3((M + wpb - 1u) / wpb, K / 128u, 1u), wpb * 32u, 0, stream>>>(x, suh_f16, reinterpret_cast<__half*>(xh_scratch), M, K);
     }
     const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
+    switch (bits) {
+        case 2: dispatch_gemv_bits<2>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
+        case 3: dispatch_gemv_bits<3>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
+        case 4: dispatch_gemv_bits<4>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
+        case 5: dispatch_gemv_bits<5>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
+        case 6: dispatch_gemv_bits<6>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
+        case 8: dispatch_gemv_bits<8>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
+        default: throw std::runtime_error("Unsupported EXL3 bitrate: " + std::to_string(bits));
+    }
+}
+
+template <int BITS>
+static void dispatch_gemv_from_bf16_m1_mma(const __half* xh_f16, const uint32_t* trellis, const uint16_t* svh,
+                                           float* y, uint32_t N, uint32_t K, cudaStream_t stream, bool n_major) {
+    uint32_t n_blocks = N / 128u;
+    uint32_t tiles_k = K / 16u;
+    uint32_t sk = (n_blocks >= 40u) ? 1u : pick_split_k(n_blocks, 1u, tiles_k);
+    if (sk > 1u) {
+        float* sk_buf = splitk_scratch(stream).ensure((size_t)sk * N);
+        k_exl3_dense_4w_ksplit<BITS, true><<<dim3(n_blocks, 1u, sk), 128, 0, stream>>>(
+            xh_f16, trellis, svh, sk_buf, 1u, N, K, sk, n_major);
+        uint32_t e4 = N >> 2;
+        k_exl3_splitk_reduce<<<(e4 + 255u) / 256u, 256, 0, stream>>>(sk_buf, y, N, sk);
+    } else {
+        k_exl3_dense_4w_ksplit<BITS, false><<<dim3(n_blocks, 1u, 1u), 128, 0, stream>>>(
+            xh_f16, trellis, svh, y, 1u, N, K, 1u, n_major);
+    }
+}
+
+void launch_exl3_gemv_from_bf16(const uint16_t* x_bf16, const uint8_t* trellis,
+                                const uint16_t* suh_f16, const uint16_t* svh_f16,
+                                float* xh_scratch, float* y,
+                                uint32_t M, uint32_t N, uint32_t K, uint32_t bits,
+                                cudaStream_t stream, bool n_major) {
+    if (M == 0u || N == 0u || K == 0u) return;
+    if ((N & 127u) != 0u || (K & 127u) != 0u) {
+        throw std::runtime_error("EXL3 GEMV requires N and K divisible by 128");
+    }
+    uint32_t wpb = hadamard_warps_per_block(M);
+    const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
+    if (M == 1u && (K / 16u) >= 16u) {
+        __half* xh_f16 = reinterpret_cast<__half*>(xh_scratch);
+        k_hadamard128_pre_bf16_to_f16<<<dim3((M + wpb - 1u) / wpb, K / 128u, 1u), wpb * 32u, 0, stream>>>(
+            x_bf16, suh_f16, xh_f16, 1u, K);
+        switch (bits) {
+            case 2: dispatch_gemv_from_bf16_m1_mma<2>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 3: dispatch_gemv_from_bf16_m1_mma<3>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 4: dispatch_gemv_from_bf16_m1_mma<4>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 5: dispatch_gemv_from_bf16_m1_mma<5>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 6: dispatch_gemv_from_bf16_m1_mma<6>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 8: dispatch_gemv_from_bf16_m1_mma<8>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            default: throw std::runtime_error("Unsupported EXL3 bitrate: " + std::to_string(bits));
+        }
+    }
+    if (M == 1u) {
+        k_hadamard128_pre_bf16_to_f32<<<dim3((M + wpb - 1u) / wpb, K / 128u, 1u), wpb * 32u, 0, stream>>>(
+            x_bf16, suh_f16, xh_scratch, M, K);
+    } else {
+        {
+            Exl3Fp8DenseState& st = exl3_fp8_dense_state();
+            std::lock_guard<std::mutex> lk(st.mu);
+            st.invalidate_pre_amax(xh_scratch);
+        }
+        k_hadamard128_pre_bf16_to_f16<<<dim3((M + wpb - 1u) / wpb, K / 128u, 1u), wpb * 32u, 0, stream>>>(
+            x_bf16, suh_f16, reinterpret_cast<__half*>(xh_scratch), M, K);
+    }
     switch (bits) {
         case 2: dispatch_gemv_bits<2>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
         case 3: dispatch_gemv_bits<3>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
@@ -8475,6 +8585,237 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
         }
     }
     throw std::runtime_error("Unsupported EXL3 MoE gate/up bitrates: " + std::to_string(gate_bits) + "/" + std::to_string(up_bits));
+}
+
+__device__ __forceinline__ float exl3_clamped_relu2_elem(float x, float clamp_scale) {
+    float c = clamp_scale * tanhf(x / clamp_scale);
+    float cb = __bfloat162float(__float2bfloat16(c));
+    float r = cb > 0.0f ? cb : 0.0f;
+    return r * r;
+}
+
+template <int BITS, bool TILED>
+__global__ __launch_bounds__(128, 4) void k_exl3_moe_w1_clamped_relu2_4w(
+    const __half* __restrict__ xh,
+    const uint8_t* __restrict__ w1_bytes,
+    const uint16_t* __restrict__ w1_svh,
+    uint32_t w1_stride,
+    const uint16_t* __restrict__ w2_suh,
+    const int32_t* __restrict__ num_items,
+    const int32_t* __restrict__ tile_a,
+    const int32_t* __restrict__ tile_m,
+    const int32_t* __restrict__ active_exps,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ sorted_slots,
+    __half* __restrict__ out_xh_f16,
+    uint32_t N, uint32_t K, float clamp_scale) {
+    uint32_t n_blk = blockIdx.x;
+    uint32_t item_id = blockIdx.y;
+    if ((int32_t)item_id >= num_items[0]) return;
+
+    uint32_t a_idx = TILED ? (uint32_t)tile_a[item_id] : item_id;
+    int32_t s_begin = exp_offsets[a_idx];
+    int32_t s_end = exp_offsets[a_idx + 1u];
+    int32_t M_e = s_end - s_begin;
+    int32_t m_start = TILED ? tile_m[item_id] : 0;
+    int32_t m_end = TILED ? min(M_e, m_start + 64) : M_e;
+    if (m_start >= m_end) return;
+
+    uint32_t le = (uint32_t)active_exps[a_idx];
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t gid = lane >> 2;
+    uint32_t tid = lane & 3u;
+    int t_off0 = (int)(lane * 8u);
+    int t_off1 = t_off0 + 4;
+
+    uint32_t tiles_n = N >> 4;
+    uint32_t tiles_k = K >> 4;
+    uint32_t w_per = (tiles_k + 3u) >> 2;
+    uint32_t w_tk0 = warp * w_per;
+    uint32_t w_tk1 = min(tiles_k, w_tk0 + w_per);
+
+    constexpr uint32_t tile_words = (uint32_t)(BITS * 8);
+    constexpr uint32_t blk_int4 = 8u * (uint32_t)(BITS * 2);
+    constexpr uint32_t N_PASS = (blk_int4 + 31u) >> 5;
+    size_t k_stride_int4 = ((size_t)tiles_n * tile_words) >> 2;
+
+    __shared__ union {
+        alignas(16) uint32_t w_smem[4][8 * BITS * 8];
+        float red_smem[4][8][128];
+    } sm;
+
+    const uint32_t* w1_ptr = reinterpret_cast<const uint32_t*>(w1_bytes + (size_t)le * w1_stride);
+    const uint16_t* svh_ptr = w1_svh + (size_t)le * N + n_blk * 128u + lane * 4u;
+    const uint16_t* dsu_ptr = w2_suh + (size_t)le * N + n_blk * 128u + lane * 4u;
+    uint32_t* my_w = sm.w_smem[warp];
+    int4* my_w4 = reinterpret_cast<int4*>(my_w);
+
+    for (int32_t m_base = m_start; m_base < m_end; m_base += 8) {
+        int32_t chunk_m = min(8, m_end - m_base);
+        int32_t sl0 = (gid < (uint32_t)chunk_m) ? sorted_slots[s_begin + m_base + (int32_t)gid] : -1;
+
+        float c0[8][2];
+        float c1[8][2];
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            c0[nt][0] = 0.0f; c0[nt][1] = 0.0f;
+            c1[nt][0] = 0.0f; c1[nt][1] = 0.0f;
+        }
+
+        if (w_tk0 < w_tk1) {
+            const int4* g_ptr = reinterpret_cast<const int4*>(w1_ptr + ((size_t)w_tk0 * tiles_n + n_blk * 8u) * tile_words);
+            int4 cur[N_PASS];
+            #pragma unroll
+            for (uint32_t p = 0; p < N_PASS; ++p) {
+                uint32_t idx4 = p * 32u + lane;
+                if (idx4 < blk_int4) cur[p] = ld_trellis_int4(g_ptr + idx4);
+            }
+            for (uint32_t tk = w_tk0; tk < w_tk1; ++tk) {
+                #pragma unroll
+                for (uint32_t p = 0; p < N_PASS; ++p) {
+                    uint32_t idx4 = p * 32u + lane;
+                    if (idx4 < blk_int4) my_w4[idx4] = cur[p];
+                }
+                __syncwarp();
+                g_ptr += k_stride_int4;
+                if (tk + 1u < w_tk1) {
+                    #pragma unroll
+                    for (uint32_t p = 0; p < N_PASS; ++p) {
+                        uint32_t idx4 = p * 32u + lane;
+                        if (idx4 < blk_int4) cur[p] = ld_trellis_int4(g_ptr + idx4);
+                    }
+                }
+                uint32_t kbase = tk << 4;
+                uint32_t a0 = 0u, a2 = 0u;
+                if (sl0 >= 0) {
+                    const __half* xp0 = xh + (size_t)sl0 * K + kbase;
+                    a0 = __ldg(reinterpret_cast<const uint32_t*>(xp0 + tid * 2u));
+                    a2 = __ldg(reinterpret_cast<const uint32_t*>(xp0 + tid * 2u + 8u));
+                }
+                #pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                    const uint32_t* tp = my_w + (uint32_t)nt * tile_words;
+                    uint32_t b00, b01, b10, b11;
+                    dq4_mul1_h2_smem<BITS>(tp, t_off0, b00, b01);
+                    dq4_mul1_h2_smem<BITS>(tp, t_off1, b10, b11);
+                    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                    mma_m16n8k16_f32_f16(c0[nt][0], c0[nt][1], d0, d1, a0, 0u, a2, 0u, b00, b01);
+                    mma_m16n8k16_f32_f16(c1[nt][0], c1[nt][1], d2, d3, a0, 0u, a2, 0u, b10, b11);
+                }
+                __syncwarp();
+            }
+        }
+
+        __syncthreads();
+        if (gid < (uint32_t)chunk_m) {
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                uint32_t n_off = (uint32_t)nt * 16u;
+                sm.red_smem[warp][gid][n_off + tid * 2u + 0u] = c0[nt][0];
+                sm.red_smem[warp][gid][n_off + tid * 2u + 1u] = c0[nt][1];
+                sm.red_smem[warp][gid][n_off + 8u + tid * 2u + 0u] = c1[nt][0];
+                sm.red_smem[warp][gid][n_off + 8u + tid * 2u + 1u] = c1[nt][1];
+            }
+        }
+        __syncthreads();
+
+        uint32_t idx = lane * 4u;
+        float4 sv = load_h4_as_f4(svh_ptr);
+        float4 dsu = load_h4_as_f4(dsu_ptr);
+        for (int32_t r = (int32_t)warp; r < chunk_m; r += 4) {
+            float v0 = (sm.red_smem[0][r][idx + 0u] + sm.red_smem[1][r][idx + 0u]) + (sm.red_smem[2][r][idx + 0u] + sm.red_smem[3][r][idx + 0u]);
+            float v1 = (sm.red_smem[0][r][idx + 1u] + sm.red_smem[1][r][idx + 1u]) + (sm.red_smem[2][r][idx + 1u] + sm.red_smem[3][r][idx + 1u]);
+            float v2 = (sm.red_smem[0][r][idx + 2u] + sm.red_smem[1][r][idx + 2u]) + (sm.red_smem[2][r][idx + 2u] + sm.red_smem[3][r][idx + 2u]);
+            float v3 = (sm.red_smem[0][r][idx + 3u] + sm.red_smem[1][r][idx + 3u]) + (sm.red_smem[2][r][idx + 3u] + sm.red_smem[3][r][idx + 3u]);
+            warp_fwht128_f4(v0, v1, v2, v3, (int)lane);
+            v0 = exl3_clamped_relu2_elem(v0 * sv.x, clamp_scale) * dsu.x;
+            v1 = exl3_clamped_relu2_elem(v1 * sv.y, clamp_scale) * dsu.y;
+            v2 = exl3_clamped_relu2_elem(v2 * sv.z, clamp_scale) * dsu.z;
+            v3 = exl3_clamped_relu2_elem(v3 * sv.w, clamp_scale) * dsu.w;
+            warp_fwht128_f4(v0, v1, v2, v3, (int)lane);
+            int32_t dst_row = TILED ? (s_begin + m_base + r) : sorted_slots[s_begin + m_base + r];
+            store_f4_as_h4(out_xh_f16 + (size_t)dst_row * N + n_blk * 128u + idx, v0, v1, v2, v3);
+        }
+        if (m_base + 8 < m_end) __syncthreads();
+    }
+}
+
+void launch_exl3_moe_w1_clamped_relu2(
+    const uint16_t* x_bf16,
+    const uint8_t* w1_trellis, const uint16_t* w1_suh, const uint16_t* w1_svh,
+    uint32_t w1_bits, uint32_t w1_stride_bytes,
+    const int32_t* topk_ids,
+    float* xh_scratch, uint16_t* out_xh_f16,
+    const uint16_t* w2_suh,
+    uint32_t T, uint32_t top_k, uint32_t N, uint32_t K,
+    uint32_t e_start, uint32_t e_count, float clamp_scale,
+    cudaStream_t stream) {
+    moe_group_scratch().last_out_act_fp8 = false;
+    if (T == 0u || top_k == 0u || N == 0u || K == 0u || e_count == 0u) return;
+    if ((N & 127u) != 0u || (K & 127u) != 0u) {
+        throw std::runtime_error("EXL3 MoE w1_clamped_relu2 requires N and K divisible by 128");
+    }
+    if (e_count > 512u) {
+        throw std::runtime_error("EXL3 MoE w1_clamped_relu2 requires e_count <= 512");
+    }
+    uint32_t slots = T * top_k;
+    uint32_t max_act = std::min<uint32_t>(slots, e_count);
+    bool want_tiles = (T > 32u);
+    uint32_t tile_m_step = 64u;
+    uint32_t max_tiles = (slots >> 6) + max_act + 1u;
+    size_t need = 1u + (size_t)e_count + ((size_t)e_count + 1u) + (size_t)slots + 1u + 2u * (size_t)max_tiles;
+    int32_t* meta = moe_group_scratch().ensure(need);
+    int32_t* d_na = meta;
+    int32_t* d_ae = d_na + 1;
+    int32_t* d_off = d_ae + e_count;
+    int32_t* d_sl = d_off + e_count + 1;
+    int32_t* d_nt = d_sl + slots;
+    int32_t* d_ta = d_nt + 1;
+    int32_t* d_tm = d_ta + max_tiles;
+    moe_group_scratch().last_tile_m_step = tile_m_step;
+    k_exl3_moe_group_slots<<<1, 256, 0, stream>>>(
+        topk_ids, slots, e_start, e_count, d_na, d_ae, d_off, d_sl,
+        want_tiles ? d_nt : nullptr, want_tiles ? d_ta : nullptr, want_tiles ? d_tm : nullptr, tile_m_step);
+
+    __half* xh_f16 = reinterpret_cast<__half*>(xh_scratch);
+    uint32_t wpb = hadamard_warps_per_block(slots);
+    k_hadamard128_pre_moe_bf16_to_f16<<<dim3((slots + wpb - 1u) / wpb, K / 128u, 1u), wpb * 32u, 0, stream>>>(
+        x_bf16, w1_suh, topk_ids, xh_f16, T, top_k, K, e_start, e_count);
+
+    __half* out_h = reinterpret_cast<__half*>(out_xh_f16);
+    if (want_tiles) {
+        dim3 grid(N / 128u, max_tiles, 1u);
+        switch (w1_bits) {
+            case 2: k_exl3_moe_w1_clamped_relu2_4w<2, true><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
+            case 3: k_exl3_moe_w1_clamped_relu2_4w<3, true><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
+            case 4: k_exl3_moe_w1_clamped_relu2_4w<4, true><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
+            case 5: k_exl3_moe_w1_clamped_relu2_4w<5, true><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
+            case 6: k_exl3_moe_w1_clamped_relu2_4w<6, true><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
+            case 8: k_exl3_moe_w1_clamped_relu2_4w<8, true><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
+            default: throw std::runtime_error("Unsupported EXL3 MoE w1 bitrate: " + std::to_string(w1_bits));
+        }
+    } else {
+        dim3 grid(N / 128u, max_act, 1u);
+        switch (w1_bits) {
+            case 2: k_exl3_moe_w1_clamped_relu2_4w<2, false><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_na, nullptr, nullptr, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
+            case 3: k_exl3_moe_w1_clamped_relu2_4w<3, false><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_na, nullptr, nullptr, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
+            case 4: k_exl3_moe_w1_clamped_relu2_4w<4, false><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_na, nullptr, nullptr, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
+            case 5: k_exl3_moe_w1_clamped_relu2_4w<5, false><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_na, nullptr, nullptr, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
+            case 6: k_exl3_moe_w1_clamped_relu2_4w<6, false><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_na, nullptr, nullptr, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
+            case 8: k_exl3_moe_w1_clamped_relu2_4w<8, false><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_na, nullptr, nullptr, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
+            default: throw std::runtime_error("Unsupported EXL3 MoE w1 bitrate: " + std::to_string(w1_bits));
+        }
+    }
+}
+
+void preallocate_exl3_scratch(size_t splitk_elems, size_t moe_meta_elems, cudaStream_t stream) {
+    if (splitk_elems > 0u) {
+        (void)splitk_scratch(stream).ensure(splitk_elems);
+    }
+    if (moe_meta_elems > 0u) {
+        (void)moe_group_scratch().ensure(moe_meta_elems);
+    }
 }
 
 void launch_exl3_moe_down_accum(const float* act,

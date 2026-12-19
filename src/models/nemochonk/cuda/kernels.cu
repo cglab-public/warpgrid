@@ -2155,4 +2155,165 @@ void launch_nemochonk_residual_add_bf16(
     nemochonk_residual_add_bf16_kernel<<<blocks, 256, 0, stream>>>(res, a, b, n_elems);
 }
 
+namespace {
+
+__device__ __forceinline__ void nc_st_release_sys_u32(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ uint32_t nc_ld_acquire_sys_u32(const uint32_t* ptr) {
+    uint32_t val;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ uint64_t nc_rdma_globaltimer_ns() {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
+__device__ __forceinline__ uint32_t nc_rdma_wait_seq_or_abort(
+    const uint32_t* __restrict__ ctrl_done,
+    uint32_t target_seq,
+    const uint32_t* __restrict__ ctrl_abort) {
+    constexpr uint64_t kTimeoutNs = 30ULL * 1000000000ULL;
+    const uint64_t t0 = nc_rdma_globaltimer_ns();
+    while ((int32_t)(nc_ld_acquire_sys_u32(ctrl_done) - target_seq) < 0) {
+        uint32_t ab = nc_ld_acquire_sys_u32(ctrl_abort);
+        if (ab != 0u) return ab;
+        if (nc_rdma_globaltimer_ns() - t0 >= kTimeoutNs) {
+            nc_st_release_sys_u32(const_cast<uint32_t*>(ctrl_abort), 2u);
+            __threadfence_system();
+            return 2u;
+        }
+        __nanosleep(64);
+    }
+    return 0u;
+}
+
+__global__ void nemochonk_rdma_send_bf16_signal_kernel(
+    const uint16_t* __restrict__ src,
+    uint16_t* __restrict__ send_arena,
+    uint32_t elems,
+    uint32_t slot_elems,
+    uint32_t slot_mask,
+    uint32_t* __restrict__ d_seq_counter,
+    uint32_t* __restrict__ ctrl_elems,
+    uint32_t* __restrict__ ctrl_doorbell) {
+    uint32_t next_seq = *d_seq_counter + 1u;
+    uint32_t slot = next_seq & slot_mask;
+    uint16_t* dst = send_arena + (size_t)slot * slot_elems;
+    uint32_t tid = threadIdx.x;
+    uint32_t gid = blockIdx.x * blockDim.x + tid;
+    uint32_t stride = gridDim.x * blockDim.x;
+    uint32_t n4 = elems >> 2;
+    const uint2* s2 = reinterpret_cast<const uint2*>(src);
+    uint2* d2 = reinterpret_cast<uint2*>(dst);
+    for (uint32_t i = gid; i < n4; i += stride) {
+        d2[i] = s2[i];
+    }
+    for (uint32_t i = (n4 << 2) + gid; i < elems; i += stride) {
+        dst[i] = src[i];
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        __threadfence_system();
+        if (gridDim.x == 1u || (atomicAdd(d_seq_counter + 1u, 1u) + 1u) == gridDim.x) {
+            if (gridDim.x > 1u) d_seq_counter[1] = 0u;
+            *d_seq_counter = next_seq;
+            *ctrl_elems = elems;
+            __threadfence_system();
+            nc_st_release_sys_u32(ctrl_doorbell, next_seq);
+        }
+    }
+}
+
+__global__ void nemochonk_rdma_wait_add_bf16_kernel(
+    const uint16_t* __restrict__ send_arena,
+    const uint16_t* __restrict__ recv_arena,
+    uint16_t* __restrict__ dst,
+    uint32_t elems,
+    uint32_t slot_elems,
+    uint32_t slot_mask,
+    const uint32_t* __restrict__ d_seq_counter,
+    const uint32_t* __restrict__ ctrl_done,
+    const uint32_t* __restrict__ ctrl_abort) {
+    uint32_t cur_seq = *d_seq_counter;
+    uint32_t tid = threadIdx.x;
+    __shared__ uint32_t s_aborted;
+    if (tid == 0u) {
+        s_aborted = nc_rdma_wait_seq_or_abort(ctrl_done, cur_seq, ctrl_abort);
+    }
+    __syncthreads();
+    if (s_aborted != 0u) return;
+    uint32_t slot = cur_seq & slot_mask;
+    const uint16_t* local_bf16 = send_arena + (size_t)slot * slot_elems;
+    const uint16_t* peer_bf16 = recv_arena + (size_t)slot * slot_elems;
+    uint32_t n4 = elems >> 2;
+    const uint2* a2 = reinterpret_cast<const uint2*>(local_bf16);
+    const uint2* b2 = reinterpret_cast<const uint2*>(peer_bf16);
+    uint2* d2 = reinterpret_cast<uint2*>(dst);
+    for (uint32_t i = tid; i < n4; i += blockDim.x) {
+        uint2 av = a2[i];
+        uint2 bv;
+        asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];" : "=r"(bv.x), "=r"(bv.y) : "l"(b2 + i));
+        __nv_bfloat162 ah0, bh0, ah1, bh1;
+        memcpy(&ah0, &av.x, 4); memcpy(&bh0, &bv.x, 4);
+        memcpy(&ah1, &av.y, 4); memcpy(&bh1, &bv.y, 4);
+        float2 af0 = __bfloat1622float2(ah0), bf0 = __bfloat1622float2(bh0);
+        float2 af1 = __bfloat1622float2(ah1), bf1 = __bfloat1622float2(bh1);
+        __nv_bfloat162 r0 = __floats2bfloat162_rn(af0.x + bf0.x, af0.y + bf0.y);
+        __nv_bfloat162 r1 = __floats2bfloat162_rn(af1.x + bf1.x, af1.y + bf1.y);
+        uint2 out;
+        memcpy(&out.x, &r0, 4); memcpy(&out.y, &r1, 4);
+        d2[i] = out;
+    }
+    for (uint32_t i = (n4 << 2) + tid; i < elems; i += blockDim.x) {
+        uint16_t pv;
+        asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(pv) : "l"(peer_bf16 + i));
+        __nv_bfloat16 la, pb;
+        memcpy(&la, &local_bf16[i], 2); memcpy(&pb, &pv, 2);
+        __nv_bfloat16 r = __float2bfloat16(__bfloat162float(la) + __bfloat162float(pb));
+        memcpy(&dst[i], &r, 2);
+    }
+}
+
+}
+
+void launch_nemochonk_rdma_send_bf16_signal(
+    const uint16_t* src,
+    uint16_t* send_arena,
+    uint32_t elems,
+    uint32_t slot_elems,
+    uint32_t slot_mask,
+    uint32_t* d_seq_counter,
+    uint32_t* ctrl_elems,
+    uint32_t* ctrl_doorbell,
+    cudaStream_t stream) {
+    if (elems == 0u) return;
+    uint32_t n4 = (elems + 3u) >> 2;
+    uint32_t pblk = (n4 + 255u) / 256u;
+    if (pblk < 1u) pblk = 1u;
+    if (pblk > 16u) pblk = 16u;
+    nemochonk_rdma_send_bf16_signal_kernel<<<pblk, 256, 0, stream>>>(
+        src, send_arena, elems, slot_elems, slot_mask, d_seq_counter, ctrl_elems, ctrl_doorbell);
+}
+
+void launch_nemochonk_rdma_wait_add_bf16(
+    const uint16_t* send_arena,
+    const uint16_t* recv_arena,
+    uint16_t* dst,
+    uint32_t elems,
+    uint32_t slot_elems,
+    uint32_t slot_mask,
+    const uint32_t* d_seq_counter,
+    const uint32_t* ctrl_done,
+    const uint32_t* ctrl_abort,
+    cudaStream_t stream) {
+    if (elems == 0u) return;
+    nemochonk_rdma_wait_add_bf16_kernel<<<1, 256, 0, stream>>>(
+        send_arena, recv_arena, dst, elems, slot_elems, slot_mask, d_seq_counter, ctrl_done, ctrl_abort);
+}
+
 }

@@ -2420,6 +2420,9 @@ int main(int argc, char** argv) {
 #if !defined(WARPGRID_ROCM)
             nmodel.rank_cache_dir = rank_cache_dir;
 #endif
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+            nmodel.mtp_model_dir = dflash2_dir;
+#endif
             nmodel.draft_k = draft_k;
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
             nmodel.spec_ngram = spec_ngram;
