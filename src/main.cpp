@@ -2,6 +2,7 @@
 #include "models/inkling/cuda/model.hpp"
 #if defined(WARPGRID_METAL)
 #include "models/qwen4/metal/model.hpp"
+#include "models/muse_glimmer/metal/model.hpp"
 #include "metal/deepseek_v41_metal.hpp"
 #include "deepseek_server.hpp"
 #elif defined(WARPGRID_ROCM)
@@ -197,6 +198,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         for (int p = 0; p < (int)ids.size();) {
             int n = std::min(model.max_batch_tokens, (int)ids.size() - p);
             next_tok = model.forward_and_greedy(ids.data() + p, n, p);
+            if (model.draft_k > 0) model.commit_dspark_context(n, p, 0);
             p += n;
         }
         auto t1 = std::chrono::steady_clock::now();
@@ -207,16 +209,20 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
         auto td0 = std::chrono::steady_clock::now();
         if (model.draft_k > 0) {
-            int32_t drafts[8], verify_in[8], verify_out[8];
+            int32_t drafts[32], verify_in[33], verify_out[33];
+            double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
             while ((int)gen.size() < o.bench_tokens && pos < model.max_seq_len) {
                 if (tok.is_stop_token(next_tok)) break;
-                int cur_k = std::min({model.draft_k, o.bench_tokens - (int)gen.size(), model.max_seq_len - pos - 1});
+                int cur_k = std::min({model.draft_k, 32, o.bench_tokens - (int)gen.size(), model.max_seq_len - pos - 1});
                 if (cur_k <= 0) {
                     next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
                     gen.push_back(next_tok);
                     break;
                 }
+                auto ts0 = std::chrono::steady_clock::now();
                 int n_draft = model.try_draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                auto ts1 = std::chrono::steady_clock::now();
+                draft_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
                 if (n_draft <= 0) {
                     next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
                     gen.push_back(next_tok);
@@ -224,14 +230,20 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
                 }
                 verify_in[0] = next_tok;
                 for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];
+                auto ts2 = std::chrono::steady_clock::now();
                 model.forward_verify_greedy(verify_in, n_draft + 1, pos, verify_out, 0);
+                auto ts3 = std::chrono::steady_clock::now();
+                verify_ms += std::chrono::duration<double, std::milli>(ts3 - ts2).count();
                 int acc = 0;
                 for (int j = 0; j < n_draft; ++j) {
                     if (verify_out[j] == drafts[j]) ++acc;
                     else break;
                 }
                 int emitted = acc + 1;
+                auto ts4 = std::chrono::steady_clock::now();
                 model.commit_dspark_context(emitted, pos, 0);
+                auto ts5 = std::chrono::steady_clock::now();
+                commit_ms += std::chrono::duration<double, std::milli>(ts5 - ts4).count();
                 spec_steps += 1;
                 spec_drafted += n_draft;
                 spec_accepted += acc;
@@ -247,6 +259,11 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
                 }
                 pos += emitted;
                 if (hit_eos) break;
+            }
+            if (o.profile_mode && spec_steps > 0) {
+                fprintf(stderr, "[spec-profile] rounds=%d avg: draft=%.2f ms, verify=%.2f ms, commit=%.2f ms (total=%.2f ms/round)\n",
+                        spec_steps, draft_ms / spec_steps, verify_ms / spec_steps, commit_ms / spec_steps,
+                        (draft_ms + verify_ms + commit_ms) / spec_steps);
             }
         } else {
             for (int step = 1; step < o.bench_tokens && pos < model.max_seq_len; ++step) {
@@ -2383,7 +2400,6 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
-#if !defined(WARPGRID_METAL)
         if (ink::MuseGlimmerConfig::is_muse_glimmer_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "Muse-Glimmer-1.5";
             ink::Tokenizer tok;
@@ -2393,11 +2409,16 @@ int main(int argc, char** argv) {
             ink::MuseGlimmerModel mgmodel;
 #if defined(WARPGRID_ROCM)
             mgmodel.use_hip_graph = !no_graph;
-#else
+#elif !defined(WARPGRID_METAL)
             mgmodel.use_cuda_graph = !no_graph;
 #endif
+            mgmodel.dflash2_dir = dflash2_dir;
             mgmodel.spec_ngram = spec_ngram;
-            mgmodel.draft_k = (draft_k > 0) ? draft_k : (spec_ngram ? 5 : 0);
+            const int default_mg_k = !dflash2_dir.empty() ? (bench_mode ? 15 : 7) : (spec_ngram ? 5 : 0);
+            mgmodel.draft_k = (draft_k > 0) ? draft_k : default_mg_k;
+            if (!bench_mode && bench_prefill == 0 && mgmodel.draft_k > 7) {
+                mgmodel.draft_k = 7;
+            }
             int mg_chunk = max_chunk_explicit ? max_chunk : 1024;
             mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
 
@@ -2456,11 +2477,59 @@ int main(int argc, char** argv) {
                     mgmodel.profile_stages = true;
                 }
                 int gen_steps = 0;
-                for (int step = 1; step < bench_tokens; ++step) {
-                    if (tok.is_stop_token(next_tok)) break;
-                    next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
-                    gen_ids.push_back(next_tok);
-                    ++gen_steps;
+                int spec_rounds = 0;
+                int spec_accepted = 0;
+#if defined(WARPGRID_METAL) || defined(WARPGRID_ROCM)
+                if (mgmodel.max_dspark_slots() > 0 && mgmodel.draft_k > 0) {
+                    mgmodel.commit_dspark_context((int)prompt_ids.size(), 0, 0, 0);
+                    const int k = mgmodel.effective_batch_draft_k(1, mgmodel.draft_k);
+                    std::vector<int32_t> drafts((size_t)k);
+                    std::vector<int32_t> vin((size_t)(k + 1));
+                    std::vector<int32_t> vout((size_t)(k + 1));
+                    while (gen_steps + 1 < bench_tokens) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        int nd = mgmodel.try_draft_tokens(next_tok, pos, k, drafts.data(), 0);
+                        if (nd <= 0) {
+                            next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                            mgmodel.commit_dspark_context(1, pos, 0, 0);
+                            pos += 1;
+                            gen_ids.push_back(next_tok);
+                            ++gen_steps;
+                            continue;
+                        }
+                        vin[0] = next_tok;
+                        for (int i = 0; i < nd; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
+                        mgmodel.forward_verify_greedy(vin.data(), nd + 1, pos, vout.data(), 0);
+                        int acc = 0;
+                        while (acc < nd && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
+                        int emitted = acc + 1;
+                        mgmodel.rollback_conv_states(emitted, 0);
+                        mgmodel.commit_dspark_context(emitted, pos, 0, 0);
+                        ++spec_rounds;
+                        spec_accepted += acc;
+                        for (int i = 0; i < acc && gen_steps + 1 < bench_tokens; ++i) {
+                            int32_t dt = drafts[(size_t)i];
+                            gen_ids.push_back(dt);
+                            ++gen_steps;
+                            if (tok.is_stop_token(dt)) { next_tok = dt; break; }
+                        }
+                        if (tok.is_stop_token(next_tok)) { pos += emitted; break; }
+                        next_tok = vout[(size_t)acc];
+                        if (gen_steps + 1 < bench_tokens) {
+                            gen_ids.push_back(next_tok);
+                            ++gen_steps;
+                        }
+                        pos += emitted;
+                    }
+                } else
+#endif
+                {
+                    for (int step = 1; step < bench_tokens; ++step) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                        gen_ids.push_back(next_tok);
+                        ++gen_steps;
+                    }
                 }
                 auto td1 = std::chrono::steady_clock::now();
                 if (profile_mode) mgmodel.print_profile();
@@ -2471,7 +2540,13 @@ int main(int argc, char** argv) {
                     if (!tok.is_stop_token(id)) text += tok.decode_token(id, false);
                 }
                 printf("Prompt (%zu tok): %.1f ms (%.1f tok/s)\n", prompt_ids.size(), ps * 1e3, prompt_ids.size() / std::max(ps, 1e-9));
-                printf("Decode (%d tok): %.1f ms (%.1f tok/s)\n", gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9));
+                if (spec_rounds > 0) {
+                    printf("Decode (%d tok): %.1f ms (%.1f tok/s, spec rounds=%d, mean_accepted=%.2f)\n",
+                           gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9),
+                           spec_rounds, (double)spec_accepted / (double)spec_rounds);
+                } else {
+                    printf("Decode (%d tok): %.1f ms (%.1f tok/s)\n", gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9));
+                }
                 printf("Output: %s\n", text.c_str());
                 return 0;
             }
@@ -2493,7 +2568,6 @@ int main(int argc, char** argv) {
             server.run();
             return 0;
         }
-#endif
 #endif // !WARPGRID_NO_CUDA
         {
             const ink::ModelFamilyInfo fam = ink::detect_model_family(model_dir);
