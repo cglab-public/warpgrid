@@ -3703,8 +3703,8 @@ void NemoChonkModel::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_dr
     if (!h_out_drafts || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return;
     @autoreleasepool {
         const auto& dc = impl->df2_cfg;
-        const uint32_t B = (uint32_t)dc.block_size;
-        const int nd = std::min(num_draft, std::min(dc.block_size - 1, kMaxVerifyT - 1));
+        const uint32_t B = (uint32_t)std::min(num_draft + 1, std::min(dc.block_size, kMaxVerifyT));
+        const int nd = (int)B - 1;
         if (nd <= 0) return;
         const uint32_t D = (uint32_t)dc.hidden_size;
         const uint32_t I = (uint32_t)dc.intermediate_size;
