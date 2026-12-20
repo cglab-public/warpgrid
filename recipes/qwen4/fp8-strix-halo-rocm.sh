@@ -37,7 +37,9 @@ ARGS=(
     --max-chunk "${MAX_CHUNK}"
 )
 
-if [[ -n "${DFLASH2_DIR}" && -d "${DFLASH2_DIR}" ]]; then
+if [[ "${DRAFT_K}" == "0" ]]; then
+    ARGS+=(--draft-k 0)
+elif [[ "${DRAFT_K}" -gt 0 && -n "${DFLASH2_DIR}" && -d "${DFLASH2_DIR}" ]]; then
     ARGS+=(--dflash2 "${DFLASH2_DIR}" --draft-k "${DRAFT_K}")
 fi
 

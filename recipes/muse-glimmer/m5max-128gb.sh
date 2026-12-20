@@ -7,9 +7,10 @@ DFLASH2_DIR="${DFLASH2_DIR:-./Muse-Glimmer-1.5-30B-NVFP4-assistant}"
 DRAFT_K="${DRAFT_K:-3}"
 PORT="${PORT:-8888}"
 MAX_SLOTS="${MAX_SLOTS:-4}"
-MAX_SEQ_LEN="${MAX_SEQ_LEN:-131072}"
-DEFAULT_TEMP="${DEFAULT_TEMP:-0.0}"
-DEFAULT_TOP_P="${DEFAULT_TOP_P:-1.0}"
+MAX_SEQ_LEN="${MAX_SEQ_LEN:-263000}"
+DEFAULT_TEMP="${DEFAULT_TEMP:-1.0}"
+DEFAULT_TOP_P="${DEFAULT_TOP_P:-0.95}"
+DEFAULT_TOP_K="${DEFAULT_TOP_K:-64}"
 DRY_MULTIPLIER="${DRY_MULTIPLIER:-0.0}"
 LOOP_ACTION="${LOOP_ACTION:-compact-hint}"
 MAX_CHUNK="${MAX_CHUNK:-2048}"
@@ -24,12 +25,15 @@ ARGS=(
     --max-seq-len "${MAX_SEQ_LEN}"
     --default-temp "${DEFAULT_TEMP}"
     --default-top-p "${DEFAULT_TOP_P}"
+    --default-top-k "${DEFAULT_TOP_K}"
     --dry-multiplier "${DRY_MULTIPLIER}"
     --loop-action "${LOOP_ACTION}"
     --max-chunk "${MAX_CHUNK}"
 )
 
-if [[ -n "${DFLASH2_DIR}" && -d "${DFLASH2_DIR}" ]]; then
+if [[ "${DRAFT_K}" == "0" ]]; then
+    ARGS+=(--draft-k 0)
+elif [[ "${DRAFT_K}" -gt 0 && -n "${DFLASH2_DIR}" && -d "${DFLASH2_DIR}" ]]; then
     ARGS+=(--dflash2 "${DFLASH2_DIR}" --draft-k "${DRAFT_K}")
 fi
 

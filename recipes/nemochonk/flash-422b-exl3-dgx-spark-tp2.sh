@@ -12,8 +12,9 @@ PORT="${PORT:-8888}"
 MAX_SLOTS="${MAX_SLOTS:-4}"
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-263000}"
 MAX_CHUNK="${MAX_CHUNK:-2048}"
-DEFAULT_TEMP="${DEFAULT_TEMP:-0.0}"
+DEFAULT_TEMP="${DEFAULT_TEMP:-1.0}"
 DEFAULT_TOP_P="${DEFAULT_TOP_P:-1.0}"
+DEFAULT_MIN_P="${DEFAULT_MIN_P:-0.005}"
 DRY_MULTIPLIER="${DRY_MULTIPLIER:-0.0}"
 LOOP_ACTION="${LOOP_ACTION:-compact-hint}"
 RANK_CACHE_DIR="${RANK_CACHE_DIR:-}"
@@ -37,6 +38,7 @@ ARGS=(
     --max-chunk "${MAX_CHUNK}"
     --default-temp "${DEFAULT_TEMP}"
     --default-top-p "${DEFAULT_TOP_P}"
+    --default-min-p "${DEFAULT_MIN_P}"
     --dry-multiplier "${DRY_MULTIPLIER}"
     --loop-action "${LOOP_ACTION}"
 )
@@ -46,7 +48,9 @@ if [[ -n "${RANK_CACHE_DIR}" ]]; then
     ARGS+=(--rank-cache "${RANK_CACHE_DIR}")
 fi
 
-if [[ -n "${DFLASH2_DIR}" && -d "${DFLASH2_DIR}" ]]; then
+if [[ "${DRAFT_K}" == "0" ]]; then
+    ARGS+=(--draft-k 0)
+elif [[ "${DRAFT_K}" -gt 0 && -n "${DFLASH2_DIR}" && -d "${DFLASH2_DIR}" ]]; then
     ARGS+=(--dflash2 "${DFLASH2_DIR}" --draft-k "${DRAFT_K}")
 fi
 
