@@ -28779,6 +28779,46 @@ int main(int argc, char** argv) {
             EXPECT_TRUE(q_ka[p].count >= 1 && q_ka[p].count <= 16);
         }
     });
+    run_test("test_vcap_cost_tracker_prior_scale_422b_no_collapse", []() {
+        ink::VcapCostTracker tracker;
+        EXPECT_TRUE(std::fabs(tracker.prior_scale() - 1.0) < 1e-9);
+        const float confs[7] = {0.86f, 0.80f, 0.74f, 0.68f, 0.62f, 0.56f, 0.50f};
+        const int k_before = ink::select_vcap_verify_k(1, 7, 512, 2048, confs, 7, 512, 2, &tracker);
+        EXPECT_TRUE(k_before >= 4);
+
+        const double raw_l8 = ink::vcap_prior_round_cost_ms(1, 8, 512, 2);
+        const double obs1 = tracker.observe(1, 8, 512, 90.0, 2);
+        EXPECT_TRUE(std::fabs(obs1 - (0.85 * raw_l8 + 0.15 * 90.0)) < 1e-9);
+        EXPECT_TRUE(tracker.prior_scale() > 1.3);
+
+        for (int step = 0; step < 30; ++step) {
+            tracker.observe(1, 8, 512, 90.0, 2);
+        }
+        EXPECT_TRUE(tracker.prior_scale() > 3.0);
+        const double unvisited_l2 = tracker.cost_ms(1, 2, 512, 2);
+        EXPECT_TRUE(unvisited_l2 > 50.0);
+        const int k_after = ink::select_vcap_verify_k(1, 7, 512, 2048, confs, 7, 512, 2, &tracker);
+        EXPECT_TRUE(k_after >= 4);
+
+        const double scale_before_bad = tracker.prior_scale();
+        tracker.observe(1, 8, 512, 0.0, 2);
+        tracker.observe(1, 8, 512, -10.0, 2);
+        tracker.observe(1, 8, 512, std::numeric_limits<double>::quiet_NaN(), 2);
+        tracker.observe(1, 8, 512, std::numeric_limits<double>::infinity(), 2);
+        EXPECT_TRUE(std::fabs(tracker.prior_scale() - scale_before_bad) < 1e-9);
+
+        tracker.reset();
+        EXPECT_TRUE(std::fabs(tracker.prior_scale() - 1.0) < 1e-9);
+
+        const float low_confs[7] = {0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
+        for (int step = 0; step < 20; ++step) {
+            int k_sel = ink::select_vcap_verify_k(1, 7, 512, 2048, low_confs, 7, 512, 2, &tracker);
+            EXPECT_EQ(k_sel, 1);
+            double fast_ms = 0.25 * ink::vcap_prior_round_cost_ms(1, k_sel + 1, 512, 2);
+            tracker.observe(1, k_sel + 1, 512, fast_ms, 2);
+        }
+        EXPECT_TRUE(tracker.prior_scale() < 0.35);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

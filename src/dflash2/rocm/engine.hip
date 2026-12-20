@@ -272,8 +272,8 @@ int DFlash2RocmEngine::draft_tokens(
     int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
     const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
     if (!loaded || !h_out_drafts || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return 0;
-    const int B = std::min(num_draft + 1, cfg.block_size);
-    const int nd = B - 1;
+    const int B = cfg.block_size;
+    const int nd = std::min(num_draft, cfg.block_size - 1);
     if (nd <= 0) return 0;
 
     const int D = cfg.hidden_size;
@@ -445,16 +445,18 @@ int DFlash2RocmEngine::draft_tokens(
         }
     };
 
-    if (use_hip_graph && slot_id >= 0 && slot_id < (int)draft_graphs.size() && B >= 2 && B <= max_graph_block) {
-        if (!draft_graphs[(size_t)slot_id][B]) {
+    const int graph_key = nd + 1;
+    if (use_hip_graph && slot_id >= 0 && slot_id < (int)draft_graphs.size() &&
+        B >= 2 && B <= max_graph_block && graph_key >= 2 && graph_key <= max_graph_block) {
+        if (!draft_graphs[(size_t)slot_id][graph_key]) {
             hipGraph_t graph = nullptr;
             DF2_CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
             run_draft_gpu();
             DF2_CHECK_HIP(hipStreamEndCapture(stream, &graph));
-            DF2_CHECK_HIP(hipGraphInstantiate(&draft_graphs[(size_t)slot_id][B], graph, nullptr, nullptr, 0));
+            DF2_CHECK_HIP(hipGraphInstantiate(&draft_graphs[(size_t)slot_id][graph_key], graph, nullptr, nullptr, 0));
             DF2_CHECK_HIP(hipGraphDestroy(graph));
         }
-        DF2_CHECK_HIP(hipGraphLaunch(draft_graphs[(size_t)slot_id][B], stream));
+        DF2_CHECK_HIP(hipGraphLaunch(draft_graphs[(size_t)slot_id][graph_key], stream));
     } else {
         run_draft_gpu();
     }
