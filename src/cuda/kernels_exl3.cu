@@ -4,6 +4,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -4741,24 +4742,29 @@ MoeGroupScratch& moe_group_scratch() {
     return s;
 }
 
+std::atomic<int> g_exl3_moe_fp8_override{-1};
+
 bool exl3_moe_fp8_enabled() {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* env = std::getenv("WARPGRID_EXL3_FP8_MOE");
-        if (env && env[0] == '0') {
-            cached = 0;
+    static int cc_ok = -1;
+    if (cc_ok < 0) {
+        int dev = 0, cc_major = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cc_major >= 9) {
+            cc_ok = 1;
         } else {
-            int dev = 0, cc_major = 0;
-            if (cudaGetDevice(&dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                cc_major >= 9) {
-                cached = 1;
-            } else {
-                cached = 0;
-            }
+            cc_ok = 0;
         }
     }
-    return cached == 1;
+    const int ov = g_exl3_moe_fp8_override.load(std::memory_order_acquire);
+    if (ov == 0) return false;
+    if (ov == 1) return cc_ok == 1;
+    static int env_ok = -1;
+    if (env_ok < 0) {
+        const char* env = std::getenv("WARPGRID_EXL3_FP8_MOE");
+        env_ok = (env && env[0] == '0') ? 0 : 1;
+    }
+    return (env_ok == 1) && (cc_ok == 1);
 }
 
 __global__ void k_exl3_moe_group_slots(const int32_t* __restrict__ topk_ids,
@@ -10364,6 +10370,10 @@ void launch_exl3_q4_128_dp4a_gemv(const int32_t* x_i8_eo, const float* x_sc, con
     if (M == 0u || N == 0u || K == 0u) return;
     dim3 grid(N >> 7, (M + 7u) / 8u, 1u);
     k_exl3_q4_128_dp4a_gemv<<<grid, 128, 0, stream>>>(x_i8_eo, x_sc, x_sum, w_q4, w_sc_f16, svh_f16, out, M, N, K);
+}
+
+int set_exl3_moe_fp8_override(int mode) {
+    return g_exl3_moe_fp8_override.exchange(mode, std::memory_order_acq_rel);
 }
 
 }
