@@ -2704,9 +2704,9 @@ void dispatch_prefill_dense_bits(const __half* xh, const uint32_t* trellis, cons
         }
     }
     uint32_t n_blocks = N >> 7;
-    if (M >= 128u) {
-        uint32_t m_blocks = (M + 127u) >> 7;
-        k_exl3_prefill_dense_mma<BITS, OUT_BF16, BETA_ADD, 8><<<m_blocks * n_blocks, 256, 0, stream>>>(
+    uint32_t m_blocks_128 = (M + 127u) >> 7;
+    if (M >= 128u && (M >= 256u || m_blocks_128 * n_blocks >= 48u)) {
+        k_exl3_prefill_dense_mma<BITS, OUT_BF16, BETA_ADD, 8><<<m_blocks_128 * n_blocks, 256, 0, stream>>>(
             xh, trellis, svh, y_f32, y_bf16, M, N, K, n_major);
     } else {
         uint32_t m_blocks = (M + 63u) >> 6;
@@ -8525,7 +8525,7 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
         uint32_t wpb = hadamard_warps_per_block(total_slots);
         uint32_t max_act = std::min<uint32_t>(slots, e_count);
         bool want_tiles = (T > 32u);
-        bool use_fp8_moe = (T >= 256u && !use_folded && gate_bits <= 8 && exl3_moe_fp8_enabled());
+        bool use_fp8_moe = (T >= 64u && !use_folded && gate_bits <= 8 && exl3_moe_fp8_enabled());
         uint32_t tile_m_step = (use_fp8_moe && T >= 2048u) ? 128u : 64u;
         uint32_t max_tiles = (tile_m_step == 128u) ? ((slots >> 7) + max_act + 1u) : ((slots >> 6) + max_act + 1u);
         uint32_t max_tiles_alloc = (slots >> 6) + max_act + 1u;
