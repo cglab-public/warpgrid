@@ -29792,6 +29792,13 @@ int main(int argc, char** argv) {
         size_t ram_capped = ink::nemochonk_rocm_uma_vram_budget_bytes(
             95u * GiB, 96u * GiB, true, 24u * GiB, 0u, nullptr, 10u * GiB);
         EXPECT_EQ(ram_capped, 95u * GiB + 8u * GiB);
+
+        EXPECT_TRUE(!ink::nemochonk_rocm_uma_should_spill_managed(false, 512u * MiB, 256u * MiB));
+        EXPECT_TRUE(!ink::nemochonk_rocm_uma_should_spill_managed(true, 4u * GiB, 2u * GiB));
+        EXPECT_TRUE(!ink::nemochonk_rocm_uma_should_spill_managed(true, 3u * GiB, 2u * GiB));
+        EXPECT_TRUE(ink::nemochonk_rocm_uma_should_spill_managed(true, 2u * GiB, 1500u * MiB));
+        EXPECT_TRUE(ink::nemochonk_rocm_uma_should_spill_managed(true, 1u * GiB, 64u * MiB));
+        EXPECT_TRUE(ink::nemochonk_rocm_uma_should_spill_managed(true, 10u * GiB, SIZE_MAX));
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

@@ -1327,4 +1327,13 @@ inline size_t nemochonk_rocm_uma_vram_budget_bytes(
     return base;
 }
 
+inline constexpr bool nemochonk_rocm_uma_should_spill_managed(
+    bool is_integrated,
+    size_t vram_free_b,
+    size_t alloc_bytes,
+    size_t vram_reserve_b = (1ull << 30)) {
+    if (!is_integrated) return false;
+    return vram_free_b < alloc_bytes || (vram_free_b - alloc_bytes) < vram_reserve_b;
+}
+
 }

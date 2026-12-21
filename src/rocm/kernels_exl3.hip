@@ -34,15 +34,24 @@ static inline void check_hipblas(hipblasStatus_t s, const char* ctx) {
 }
 
 static inline void exl3_hip_alloc(void** ptr, size_t bytes, const char* ctx) {
-    hipError_t e = hipMalloc(ptr, bytes);
-    if (e != hipSuccess) {
-        int dev = 0;
-        int integrated = 0;
-        if (hipGetDevice(&dev) == hipSuccess &&
-            hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess &&
-            integrated != 0) {
-            e = hipMallocManaged(ptr, bytes);
+    int dev = 0;
+    int integrated = 0;
+    bool is_integrated = (hipGetDevice(&dev) == hipSuccess &&
+                          hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess &&
+                          integrated != 0);
+    if (is_integrated) {
+        size_t free_b = 0u, total_b = 0u;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
+            (free_b < bytes || (free_b - bytes) < (1ull << 30))) {
+            if (hipMallocManaged(ptr, bytes) == hipSuccess) {
+                return;
+            }
+            *ptr = nullptr;
         }
+    }
+    hipError_t e = hipMalloc(ptr, bytes);
+    if (e != hipSuccess && is_integrated) {
+        e = hipMallocManaged(ptr, bytes);
     }
     check_hip(e, ctx);
 }

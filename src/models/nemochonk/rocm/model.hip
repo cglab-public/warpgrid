@@ -198,15 +198,25 @@ NemoChonkModel::~NemoChonkModel() {
 void* NemoChonkModel::gpu_alloc(size_t bytes) {
     if (bytes == 0) return nullptr;
     void* p = nullptr;
-    hipError_t err = hipMalloc(&p, bytes);
-    if (err != hipSuccess) {
-        int dev = 0;
-        int integrated = 0;
-        if (hipGetDevice(&dev) == hipSuccess &&
-            hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess &&
-            integrated != 0) {
-            err = hipMallocManaged(&p, bytes);
+    int dev = 0;
+    int integrated = 0;
+    bool is_integrated = (hipGetDevice(&dev) == hipSuccess &&
+                          hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess &&
+                          integrated != 0);
+    if (is_integrated) {
+        size_t free_b = 0u, total_b = 0u;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
+            nemochonk_rocm_uma_should_spill_managed(true, free_b, bytes)) {
+            if (hipMallocManaged(&p, bytes) == hipSuccess) {
+                owned_allocs.push_back(p);
+                return p;
+            }
+            p = nullptr;
         }
+    }
+    hipError_t err = hipMalloc(&p, bytes);
+    if (err != hipSuccess && is_integrated) {
+        err = hipMallocManaged(&p, bytes);
     }
     nc_hip_check(err, "hipMalloc");
     owned_allocs.push_back(p);
