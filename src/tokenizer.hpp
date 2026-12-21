@@ -3147,13 +3147,11 @@ public:
                 }
                 if (i == 0 && (role == "system" || role == "developer")) {
                     if (m.contains("content")) {
-                        auto replace_all = [](std::string s, const char* from, const char* to) {
-                            size_t flen = std::strlen(from);
-                            size_t tlen = std::strlen(to);
+                        auto replace_all = [](std::string s, const std::string& from, const std::string& to) {
                             size_t p = 0;
                             while ((p = s.find(from, p)) != std::string::npos) {
-                                s.replace(p, flen, to);
-                                p += tlen;
+                                s.replace(p, from.size(), to);
+                                p += to.size();
                             }
                             return s;
                         };
@@ -3235,7 +3233,9 @@ public:
             }
         }
         std::string lower_instr = instructions;
-        for (char& c : lower_instr) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        for (char& c : lower_instr) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
         if (lower_instr.find("reasoning strength:") == std::string::npos) {
             sys_body += "\n\nReasoning strength: " + std::to_string(strength) + ".";
         }
