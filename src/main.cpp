@@ -922,6 +922,7 @@ int main(int argc, char** argv) {
     bool profile_mode = false;
     bool no_gemv = false;
     bool no_graph = false;
+    [[maybe_unused]] bool no_prefix_cache = false;
     bool head_nvfp4 = false;
     [[maybe_unused]] bool head_screen = false;
     [[maybe_unused]] bool head_screen_offload = false;
@@ -1188,6 +1189,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompt" && i + 1 < argc) bench_prompt = argv[++i];
         else if (a == "--no-gemv") no_gemv = true;
         else if (a == "--no-graph") no_graph = true;
+        else if (a == "--no-prefix-cache") no_prefix_cache = true;
         else if (a == "--kv-budget-gb" && i + 1 < argc) kv_budget_gb = std::stod(argv[++i]);
         else if (a == "--dspark-conf" && i + 1 < argc) {
             std::string v = argv[++i];
@@ -1346,6 +1348,7 @@ int main(int argc, char** argv) {
                     "  --no-prewarm           GGUF engine: skip reading the model file into the page cache before loading\n"
                     "  --vk-prefill-min-t <N> Prefill minimum token threshold for Vulkan offload (0 = auto: 16 dGPU, 64 UMA iGPU)\n"
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
+                    "  --no-prefix-cache      Disable RadixPrefixCache KV block pool and boundary snapshots\n"
                     "  --hicache-ram-gb <GB>  SPEC-23 Tier-2 Host RAM HiCache budget across discrete-GPU backends (env: WARPGRID_HICACHE_RAM_GB; auto on <=16.5 GiB GPUs, bypassed on UMA, 0=off)\n"
                     "  --reserve-answer-tokens <N> Reserve N tokens inside the completion window for final content after reasoning\n"
                     "  --spec-ngram           Zero-VRAM prompt-lookup N-gram/suffix speculative decoding (GGUF, Qwen4 CUDA, and\n"
@@ -2474,6 +2477,7 @@ int main(int argc, char** argv) {
             nmodel.draft_nvfp4 = draft_nvfp4;
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
+            nmodel.disable_prefix_cache = no_prefix_cache;
             nmodel.reap_profile_enabled = reap_profile_enabled;
             nmodel.reap_profile_out = reap_profile_out;
 #if defined(WARPGRID_METAL)
@@ -2627,6 +2631,7 @@ int main(int argc, char** argv) {
             nmodel.draft_nvfp4 = draft_nvfp4;
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
+            nmodel.disable_prefix_cache = no_prefix_cache;
             nmodel.reap_profile_enabled = reap_profile_enabled;
             nmodel.reap_profile_out = reap_profile_out;
 #ifdef WARPGRID_ROCM

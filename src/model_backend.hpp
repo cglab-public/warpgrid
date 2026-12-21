@@ -33,6 +33,7 @@ public:
     int moe_group_thresh = 64;
     bool use_bf16_gemv = true;
     bool use_cuda_graph = true;
+    bool disable_prefix_cache = false;
     bool profile_stages = false;
     bool reap_profile_enabled = false;
     std::string reap_profile_out;
