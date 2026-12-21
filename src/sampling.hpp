@@ -357,6 +357,7 @@ struct DraftTokenDist {
 };
 
 static constexpr int kMaxDf2TreeNodes = 16;
+static constexpr int kMaxMtpTreeNodes = 8;
 
 struct DFlash2TreeResult {
     int32_t num_nodes = 0;

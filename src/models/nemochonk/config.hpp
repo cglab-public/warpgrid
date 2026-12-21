@@ -1,6 +1,7 @@
 #pragma once
 #include "dflash2/config.hpp"
 #include "json.hpp"
+#include "sampling.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -1299,8 +1300,6 @@ inline int nemochonk_mtp_chain_next_b(
     if (room <= 0) return 0;
     return std::min(requested_next_b, room);
 }
-
-static constexpr int kMaxMtpTreeNodes = 8;
 
 struct NemoChonkMtpTreeTopology {
     int num_nodes = 0;
