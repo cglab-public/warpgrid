@@ -1997,7 +1997,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             cfg, tp_plan, max_seq_len, max_slots, kKvBlockSize,
             kNemoChonkIndexerRowBytes, kNemoChonkKvRowBytes,
             mtp.loaded, df2_snap_bytes, plan_free_b,
-            disable_prefix_cache, env_snaps, env_prefix_gb);
+            !prefix_cache_enabled, env_snaps, env_prefix_gb);
         if (tp_size > 1) {
             int32_t synced_pc[3] = {
                 pc_plan.num_kv_blocks,
@@ -2071,7 +2071,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                         num_snapshots, (double)num_snapshots * (double)pc_plan.one_snap_bytes / kGiB,
                         pc_plan.include_dspark ? 1 : 0, tp_size);
             }
-        } else if (disable_prefix_cache && tp_rank == 0) {
+        } else if (!prefix_cache_enabled && tp_rank == 0) {
             fprintf(stderr, "[nemochonk] RadixPrefixCache disabled (--no-prefix-cache)\n");
         }
     }

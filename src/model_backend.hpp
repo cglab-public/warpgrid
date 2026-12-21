@@ -20,6 +20,7 @@ public:
     int max_blocks_per_seq = 0;
     int num_kv_blocks = 0;
     int num_snapshots = 0;
+    bool prefix_cache_enabled = true;
 
     int draft_k = 0;
     std::string draft_vocab_file;
@@ -33,7 +34,6 @@ public:
     int moe_group_thresh = 64;
     bool use_bf16_gemv = true;
     bool use_cuda_graph = true;
-    bool disable_prefix_cache = false;
     bool profile_stages = false;
     bool reap_profile_enabled = false;
     std::string reap_profile_out;
