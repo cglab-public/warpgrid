@@ -2470,9 +2470,7 @@ int main(int argc, char** argv) {
             nmodel.mtp_tree = mtp_tree;
             nmodel.mtp_tree_size = mtp_tree_size;
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
-#if !defined(WARPGRID_METAL)
             nmodel.draft_nvfp4 = draft_nvfp4;
-#endif
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
             nmodel.reap_profile_enabled = reap_profile_enabled;
@@ -2625,9 +2623,7 @@ int main(int argc, char** argv) {
             nmodel.mtp_tree = mtp_tree;
             nmodel.mtp_tree_size = mtp_tree_size;
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
-#if !defined(WARPGRID_METAL)
             nmodel.draft_nvfp4 = draft_nvfp4;
-#endif
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
             nmodel.reap_profile_enabled = reap_profile_enabled;
