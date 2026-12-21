@@ -1,0 +1,74 @@
+[defaults]
+profile = "quick"
+startup_timeout_s = 180
+pr_check = "bench/pr_check.py"
+output_dir = "bench/fleet_e2e_results"
+
+[[targets]]
+name = "m5max-metal"
+host = "127.0.0.1"
+port = 8080
+binary = "/path/to/warpgrid"
+model = "/path/to/models/qwen4"
+attach = false
+
+[[targets.configs]]
+name = "k0"
+args = ["--max-seq-len", "8192", "--draft-k", "0"]
+thinking = true
+tool_check = true
+min_decode_tps = 40.0
+
+[[targets.configs]]
+name = "mtp-k3"
+args = ["--max-seq-len", "8192", "--draft-k", "3"]
+thinking = true
+tool_check = true
+min_decode_tps = 60.0
+
+[[targets]]
+name = "spark-cuda"
+host = "<spark-host>"
+port = 8080
+ssh_host = "<spark-host>"
+ssh_user = "<ssh-user>"
+ssh_key = "/path/to/id_ed25519"
+binary = "/path/to/warpgrid"
+model = "/path/to/models/qwen4"
+attach = false
+
+[[targets.configs]]
+name = "k0"
+args = ["--max-seq-len", "8192", "--draft-k", "0"]
+min_decode_tps = 50.0
+
+[[targets.configs]]
+name = "dflash2"
+args = ["--max-seq-len", "8192", "--dflash2", "/path/to/models/dflash2-drafter"]
+thinking = true
+tool_check = true
+min_decode_tps = 80.0
+
+[[targets]]
+name = "strix-rocm"
+host = "<strix-host>"
+port = 8080
+ssh_host = "<strix-host>"
+ssh_user = "<ssh-user>"
+ssh_key = "/path/to/id_ed25519"
+binary = "/path/to/warpgrid"
+model = "/path/to/models/nemochonk"
+attach = false
+
+[[targets.configs]]
+name = "k0"
+args = ["--max-seq-len", "8192", "--draft-k", "0"]
+min_decode_tps = 35.0
+
+[[targets.configs]]
+name = "mtp-tree"
+args = ["--max-seq-len", "8192", "--mtp-tree"]
+profile = "quick"
+thinking = true
+tool_check = true
+min_decode_tps = 50.0
