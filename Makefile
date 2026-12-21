@@ -132,7 +132,7 @@ src/models/inkling/rocm/kernels.o: src/models/inkling/rocm/kernels.hip src/model
 src/models/inkling/rocm/dspark.o: src/models/inkling/rocm/dspark.hip $(COMMON_HDRS) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/inkling/rocm/dspark.hip -o src/models/inkling/rocm/dspark.o
 
-src/models/qwen4/rocm/kernels.o: src/models/qwen4/rocm/moe_decode_gfx1100.hiph src/models/qwen4/rocm/attn_decode_gfx1100.hiph
+src/models/qwen4/rocm/kernels.o: src/models/qwen4/rocm/attn_decode_gfx1100.hiph
 
 src/models/qwen4/rocm/model.o: src/models/qwen4/rocm/model.hip $(COMMON_HDRS) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/qwen4/rocm/model.hip -o src/models/qwen4/rocm/model.o

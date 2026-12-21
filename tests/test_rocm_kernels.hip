@@ -5117,7 +5117,12 @@ static void test_gfx1100_moe_decode() {
         for (auto& x : v) x = uint8_t(rng());
         return b.upload(v);
     };
-    auto* x = bf(D);
+    // Mix exponents so an accidental scalar reduction cannot pass just
+    // because all inputs are exact multiples of the same power of two.
+    std::vector<B> input(D);
+    for (B& v : input)
+        v = h_f2bf(std::ldexp(float(int(rng() % 257) - 128), -9 - int(rng() % 18)));
+    auto* x = b.upload(input);
     auto* ids = b.upload(std::vector<int32_t>{10, 2, 8, 0, 3, 6, 9, 5});
     auto* weights = b.upload(std::vector<float>{.21f, .19f, .16f, .15f, .12f, .08f, .06f, .03f});
     auto* gs = b.upload(std::vector<float>(E, 0.001f));

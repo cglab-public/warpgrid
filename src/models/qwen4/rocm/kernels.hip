@@ -5642,7 +5642,14 @@ __global__ void qwen4_moe_nvfp4_down_kernel(
     }
 }
 
-#include "moe_decode_gfx1100.hiph"
+// Keep the common V_PERM unpack and even/odd FP32 accumulators. Only
+// specialize dimensions and the number of rows assigned to a wave.
+namespace gfx1100_moe {
+constexpr int hidden = 2048;
+constexpr int intermediate = 512;
+constexpr int top_k = 8;
+constexpr int hc_count = 4;
+} // namespace gfx1100_moe
 
 template<bool Packed>
 __global__ void qwen4_moe_shared_gate_up_kernel(
@@ -5815,16 +5822,16 @@ __global__ void qwen4_moe_shared_gate_up_kernel(
             su1_pk = su1p[p];
         }
 
-        ag0 += q4_moe_dot16<Packed>(lut, bg0.x, bg0.y, q4_fp8_e4m3_to_f32(sg0_pk & 0xFFu), xv0, xv1)
-             + q4_moe_dot16<Packed>(lut, bg0.z, bg0.w, q4_fp8_e4m3_to_f32(sg0_pk >> 8), xv2, xv3);
-        au0 += q4_moe_dot16<Packed>(lut, bu0.x, bu0.y, q4_fp8_e4m3_to_f32(su0_pk & 0xFFu), xv0, xv1)
-             + q4_moe_dot16<Packed>(lut, bu0.z, bu0.w, q4_fp8_e4m3_to_f32(su0_pk >> 8), xv2, xv3);
+        ag0 += q4_dot16_e2m1_scaled(lut, bg0.x, bg0.y, q4_fp8_e4m3_to_f32(sg0_pk & 0xFFu), xv0, xv1)
+             + q4_dot16_e2m1_scaled(lut, bg0.z, bg0.w, q4_fp8_e4m3_to_f32(sg0_pk >> 8), xv2, xv3);
+        au0 += q4_dot16_e2m1_scaled(lut, bu0.x, bu0.y, q4_fp8_e4m3_to_f32(su0_pk & 0xFFu), xv0, xv1)
+             + q4_dot16_e2m1_scaled(lut, bu0.z, bu0.w, q4_fp8_e4m3_to_f32(su0_pk >> 8), xv2, xv3);
 
         if (has1) {
-            ag1 += q4_moe_dot16<Packed>(lut, bg1.x, bg1.y, q4_fp8_e4m3_to_f32(sg1_pk & 0xFFu), xv0, xv1)
-                 + q4_moe_dot16<Packed>(lut, bg1.z, bg1.w, q4_fp8_e4m3_to_f32(sg1_pk >> 8), xv2, xv3);
-            au1 += q4_moe_dot16<Packed>(lut, bu1.x, bu1.y, q4_fp8_e4m3_to_f32(su1_pk & 0xFFu), xv0, xv1)
-                 + q4_moe_dot16<Packed>(lut, bu1.z, bu1.w, q4_fp8_e4m3_to_f32(su1_pk >> 8), xv2, xv3);
+            ag1 += q4_dot16_e2m1_scaled(lut, bg1.x, bg1.y, q4_fp8_e4m3_to_f32(sg1_pk & 0xFFu), xv0, xv1)
+                 + q4_dot16_e2m1_scaled(lut, bg1.z, bg1.w, q4_fp8_e4m3_to_f32(sg1_pk >> 8), xv2, xv3);
+            au1 += q4_dot16_e2m1_scaled(lut, bu1.x, bu1.y, q4_fp8_e4m3_to_f32(su1_pk & 0xFFu), xv0, xv1)
+                 + q4_dot16_e2m1_scaled(lut, bu1.z, bu1.w, q4_fp8_e4m3_to_f32(su1_pk >> 8), xv2, xv3);
         }
     }
     ag0 = q4_warp_sum(ag0) * g_gs;
@@ -5894,8 +5901,8 @@ __global__ void qwen4_moe_shared_down_hc_inject_kernel(
             uint4 av1 = a4[p * 4 + 1];
             uint4 av2 = a4[p * 4 + 2];
             uint4 av3 = a4[p * 4 + 3];
-            local_acc += q4_moe_dot16<Packed>(lut, bd4.x, bd4.y, q4_fp8_e4m3_to_f32(sd_pk & 0xFFu), av0, av1);
-            local_acc += q4_moe_dot16<Packed>(lut, bd4.z, bd4.w, q4_fp8_e4m3_to_f32(sd_pk >> 8), av2, av3);
+            local_acc += q4_dot16_e2m1_scaled(lut, bd4.x, bd4.y, q4_fp8_e4m3_to_f32(sd_pk & 0xFFu), av0, av1);
+            local_acc += q4_dot16_e2m1_scaled(lut, bd4.z, bd4.w, q4_fp8_e4m3_to_f32(sd_pk >> 8), av2, av3);
         }
         acc = fmaf(local_acc, gs_rw, acc);
     }
