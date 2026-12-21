@@ -809,8 +809,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     }
     const char* nvme_ple_env = std::getenv("WARPGRID_Q4_NVME_PLE");
     const bool want_nvme = Qwen4ColdExpertStageLayout::resolve_nvme_ple_enabled(nvme_ple_env, init_free_vram);
-    const char* ngram_path = std::getenv("WARPGRID_Q4_NGRAM_BF16");
-    if (ngram_path && *ngram_path) {
+    std::string ngram_path;
+    if (const char* path = std::getenv("WARPGRID_Q4_NGRAM_BF16"); path && *path) {
+        ngram_path = path;
         if (!want_nvme)
             throw std::runtime_error("WARPGRID_Q4_NGRAM_BF16 requires WARPGRID_Q4_NVME_PLE=1");
         if (cfg.ple_layer_ids.empty() || cfg.split_ngram_parts <= 0 ||
@@ -818,7 +819,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             throw std::runtime_error("WARPGRID_Q4_NGRAM_BF16 requires a Qwen4 PLE table with 16 x 128 values");
         ngram_bf16 = std::make_unique<SafetensorsFile>();
         ngram_bf16->open(ngram_path);
-        fprintf(stderr, "[warpgrid-qwen4-rocm] External BF16 n-gram table: %s\n", ngram_path);
+        fprintf(stderr, "[warpgrid-qwen4-rocm] External BF16 n-gram table: %s\n", ngram_path.c_str());
     }
     cold_moe_active = Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(
         std::getenv("WARPGRID_Q4_COLD_MOE"),
@@ -1973,7 +1974,11 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 // Never reuse SSD snapshots from another embedding table.
                 constexpr char tag_bf16[] = "BF16-NGRAMS";
                 sha.update(tag_bf16, sizeof(tag_bf16) - 1);
-                hicache_hash_checkpoint_files(sha, ngram_path);
+                // The sidecar can be one file or an index with nested shards.
+                std::vector<std::string> paths;
+                for (size_t i = 0; i < ngram_bf16->num_shards(); ++i)
+                    paths.push_back(ngram_bf16->shard_path(i));
+                hicache_hash_checkpoint_shards(sha, ngram_path, std::move(paths));
             }
             uint64_t fp = sha.finalize_u64();
             ssd_cache.init(ssd_cache_dir, fp, ssd_cache_gb);

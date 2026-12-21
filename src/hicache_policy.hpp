@@ -17,6 +17,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ink {
@@ -423,7 +424,8 @@ inline bool hicache_should_use_tier3_ssd(const std::string& ssd_cache_dir,
     return !ssd_cache_dir.empty() && prefix_pool_ready && tp_size == 1;
 }
 
-inline void hicache_hash_checkpoint_files(Sha256Hasher& sha, const std::string& model_dir) {
+inline void hicache_hash_checkpoint_shards(Sha256Hasher& sha, const std::string& model_dir,
+                                           std::vector<std::string> shard_paths) {
     auto hash_file_sample = [&](const std::string& p) {
         std::ifstream sf(p, std::ios::binary);
         if (!sf) return;
@@ -471,6 +473,15 @@ inline void hicache_hash_checkpoint_files(Sha256Hasher& sha, const std::string& 
     hash_file_sample(model_dir + "/config.json");
     hash_file_sample(model_dir + "/tokenizer.json");
     hash_file_sample(model_dir + "/model.safetensors.index.json");
+    std::sort(shard_paths.begin(), shard_paths.end());
+    for (const auto& sp : shard_paths) {
+        std::string bname = std::filesystem::path(sp).filename().string();
+        sha.update(bname.data(), bname.size());
+        hash_file_sample(sp);
+    }
+}
+
+inline void hicache_hash_checkpoint_files(Sha256Hasher& sha, const std::string& model_dir) {
     std::vector<std::string> shard_paths;
     try {
         for (const auto& ent : std::filesystem::directory_iterator(model_dir)) {
@@ -481,12 +492,7 @@ inline void hicache_hash_checkpoint_files(Sha256Hasher& sha, const std::string& 
             }
         }
     } catch (...) {}
-    std::sort(shard_paths.begin(), shard_paths.end());
-    for (const auto& sp : shard_paths) {
-        std::string bname = std::filesystem::path(sp).filename().string();
-        sha.update(bname.data(), bname.size());
-        hash_file_sample(sp);
-    }
+    hicache_hash_checkpoint_shards(sha, model_dir, std::move(shard_paths));
 }
 
 inline bool hicache_checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {

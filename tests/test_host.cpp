@@ -3817,6 +3817,29 @@ static void test_safetensors_multishard_and_hardening() {
         EXPECT_EQ(slice[1], (uint8_t)30);
     }
 
+    // A BF16 sidecar may be a single file or an index with a nested shard.
+    {
+        const std::string dir = base + "/nested";
+        fs::create_directories(dir + "/sub");
+        const std::string file = dir + "/sub/part.safetensors";
+        std::ofstream(dir + "/model.safetensors.index.json")
+            << R"({"weight_map":{"w":"sub/part.safetensors"}})";
+        auto fingerprint = [](const std::string& path) {
+            SafetensorsFile st;
+            st.open(path);
+            ink::Sha256Hasher sha;
+            ink::hicache_hash_checkpoint_shards(sha, path, {st.shard_path(0)});
+            return sha.finalize_u64();
+        };
+        const char* header = R"({"w":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}})";
+        write_synthetic_safetensors(file, header, {0x80, 0x3f});
+        const auto single = fingerprint(file);
+        const auto nested = fingerprint(dir);
+        write_synthetic_safetensors(file, header, {0x00, 0x40});
+        EXPECT_TRUE(single != fingerprint(file));
+        EXPECT_TRUE(nested != fingerprint(dir));
+    }
+
     // 3. Multi-shard model.safetensors.index.json across 3 shards + move semantics
     {
         std::vector<uint8_t> p1(12), p2(8), p3(6);
