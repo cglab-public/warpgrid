@@ -12376,6 +12376,33 @@ int main() {
                     EXPECT_TRUE(std::fabs(bf16_to_f32(g_sk[i]) - bf16_to_f32(g_ref[i])) < 1e-2f);
                 }
             }
+
+            {
+                auto pm_gemv4 = g_ctx.pso_const_u32("mg_nvfp4_gemv_m4_h4", 4u);
+                const uint32_t Mo = 4u, No = 8u, Ko = 32u;
+                std::vector<uint16_t> hxo(Mo * Ko, f32_to_bf16(1024.0f));
+                std::vector<uint8_t> wfo(No * (Ko / 2u), 0x77u);
+                std::vector<uint8_t> wso(No * (Ko / 16u), 0x08u);
+                auto bxo = g_ctx.buf(hxo.size() * 2u, hxo.data());
+                auto bwfo = g_ctx.buf(wfo.size(), wfo.data());
+                auto bwso = g_ctx.buf(wso.size(), wso.data());
+                auto byo = g_ctx.buf(Mo * No * 2u);
+                MgGemvParams gpo{Mo, No, Ko, 1.0f / 64.0f};
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pm_gemv4];
+                [enc setBuffer:bxo offset:0 atIndex:0]; [enc setBuffer:bwfo offset:0 atIndex:1];
+                [enc setBuffer:bwso offset:0 atIndex:2]; [enc setBuffer:byo offset:0 atIndex:3];
+                [enc setBytes:&gpo length:sizeof(gpo) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+                const uint16_t* gyo = (const uint16_t*)byo.contents;
+                for (uint32_t i = 0; i < Mo * No; ++i) {
+                    float v = bf16_to_f32(gyo[i]);
+                    EXPECT_TRUE(std::isfinite(v) && std::fabs(v - 48.0f) < 0.5f);
+                }
+            }
         });
         run_test("muse_glimmer_metal_swa_inplace_truncation_reuse", []() {
             auto p_qk = g_ctx.pso("mg_qk_norm_rope_kv_write");

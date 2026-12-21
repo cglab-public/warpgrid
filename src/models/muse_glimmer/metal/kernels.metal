@@ -1105,11 +1105,11 @@ kernel void mg_nvfp4_gemv_m4_h4(
             ulong o = off + h * 16u;
             for (uint m = 0u; m < kMgMultiM; ++m) {
                 device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(x + ulong(m) * K_u + o);
-                half4 v0 = half4(xm[0]), v1 = half4(xm[1]), v2 = half4(xm[2]), v3 = half4(xm[3]);
-                a[m] = fma(float(dot(p0, v0) + dot(p1, v1) + dot(p2, v2) + dot(p3, v3)), f0, a[m]);
-                if (ok1) b[m] = fma(float(dot(r0, v0) + dot(r1, v1) + dot(r2, v2) + dot(r3, v3)), f1, b[m]);
-                if (ok2) c[m] = fma(float(dot(t0, v0) + dot(t1, v1) + dot(t2, v2) + dot(t3, v3)), f2, c[m]);
-                if (ok3) d[m] = fma(float(dot(u0, v0) + dot(u1, v1) + dot(u2, v2) + dot(u3, v3)), f3, d[m]);
+                float4 v0 = float4(xm[0]), v1 = float4(xm[1]), v2 = float4(xm[2]), v3 = float4(xm[3]);
+                a[m] = fma(dot(float4(p0), v0) + dot(float4(p1), v1) + dot(float4(p2), v2) + dot(float4(p3), v3), f0, a[m]);
+                if (ok1) b[m] = fma(dot(float4(r0), v0) + dot(float4(r1), v1) + dot(float4(r2), v2) + dot(float4(r3), v3), f1, b[m]);
+                if (ok2) c[m] = fma(dot(float4(t0), v0) + dot(float4(t1), v1) + dot(float4(t2), v2) + dot(float4(t3), v3), f2, c[m]);
+                if (ok3) d[m] = fma(dot(float4(u0), v0) + dot(float4(u1), v1) + dot(float4(u2), v2) + dot(float4(u3), v3), f3, d[m]);
             }
         }
     }
@@ -1194,11 +1194,11 @@ kernel void mg_nvfp4_gemv_qkvg_m4_h4(
             ulong o = off + h * 16u;
             for (uint m = 0u; m < kMgMultiM; ++m) {
                 device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(x + ulong(m) * K_u + o);
-                half4 v0 = half4(xm[0]), v1 = half4(xm[1]), v2 = half4(xm[2]), v3 = half4(xm[3]);
-                a[m] = fma(float(dot(p0, v0) + dot(p1, v1) + dot(p2, v2) + dot(p3, v3)), f0, a[m]);
-                if (ok[1]) b[m] = fma(float(dot(r0, v0) + dot(r1, v1) + dot(r2, v2) + dot(r3, v3)), f1, b[m]);
-                if (ok[2]) c[m] = fma(float(dot(t0, v0) + dot(t1, v1) + dot(t2, v2) + dot(t3, v3)), f2, c[m]);
-                if (ok[3]) d[m] = fma(float(dot(u0, v0) + dot(u1, v1) + dot(u2, v2) + dot(u3, v3)), f3, d[m]);
+                float4 v0 = float4(xm[0]), v1 = float4(xm[1]), v2 = float4(xm[2]), v3 = float4(xm[3]);
+                a[m] = fma(dot(float4(p0), v0) + dot(float4(p1), v1) + dot(float4(p2), v2) + dot(float4(p3), v3), f0, a[m]);
+                if (ok[1]) b[m] = fma(dot(float4(r0), v0) + dot(float4(r1), v1) + dot(float4(r2), v2) + dot(float4(r3), v3), f1, b[m]);
+                if (ok[2]) c[m] = fma(dot(float4(t0), v0) + dot(float4(t1), v1) + dot(float4(t2), v2) + dot(float4(t3), v3), f2, c[m]);
+                if (ok[3]) d[m] = fma(dot(float4(u0), v0) + dot(float4(u1), v1) + dot(float4(u2), v2) + dot(float4(u3), v3), f3, d[m]);
             }
         }
     }
@@ -1267,12 +1267,12 @@ kernel void mg_nvfp4_gate_up_swiglu_m4_h4(
             ulong o = off + h * 16u;
             for (uint m = 0u; m < kMgMultiM; ++m) {
                 device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(x + ulong(m) * K_u + o);
-                half4 v0 = half4(xm[0]), v1 = half4(xm[1]), v2 = half4(xm[2]), v3 = half4(xm[3]);
-                g0[m] = fma(float(dot(pg0, v0) + dot(pg1, v1) + dot(pg2, v2) + dot(pg3, v3)), fg0, g0[m]);
-                u0[m] = fma(float(dot(pu0, v0) + dot(pu1, v1) + dot(pu2, v2) + dot(pu3, v3)), fu0, u0[m]);
+                float4 v0 = float4(xm[0]), v1 = float4(xm[1]), v2 = float4(xm[2]), v3 = float4(xm[3]);
+                g0[m] = fma(dot(float4(pg0), v0) + dot(float4(pg1), v1) + dot(float4(pg2), v2) + dot(float4(pg3), v3), fg0, g0[m]);
+                u0[m] = fma(dot(float4(pu0), v0) + dot(float4(pu1), v1) + dot(float4(pu2), v2) + dot(float4(pu3), v3), fu0, u0[m]);
                 if (ok1) {
-                    g1[m] = fma(float(dot(rg0, v0) + dot(rg1, v1) + dot(rg2, v2) + dot(rg3, v3)), fg1, g1[m]);
-                    u1[m] = fma(float(dot(ru0, v0) + dot(ru1, v1) + dot(ru2, v2) + dot(ru3, v3)), fu1, u1[m]);
+                    g1[m] = fma(dot(float4(rg0), v0) + dot(float4(rg1), v1) + dot(float4(rg2), v2) + dot(float4(rg3), v3), fg1, g1[m]);
+                    u1[m] = fma(dot(float4(ru0), v0) + dot(float4(ru1), v1) + dot(float4(ru2), v2) + dot(float4(ru3), v3), fu1, u1[m]);
                 }
             }
         }
@@ -1343,11 +1343,11 @@ kernel void mg_nvfp4_lm_head_m4_h4(
             ulong o = off + h * 16u;
             for (uint m = 0u; m < kMgMultiM; ++m) {
                 device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(x + ulong(m) * K_u + o);
-                half4 v0 = half4(xm[0]), v1 = half4(xm[1]), v2 = half4(xm[2]), v3 = half4(xm[3]);
-                a[m] = fma(float(dot(p0, v0) + dot(p1, v1) + dot(p2, v2) + dot(p3, v3)), f0, a[m]);
-                if (ok1) b[m] = fma(float(dot(r0, v0) + dot(r1, v1) + dot(r2, v2) + dot(r3, v3)), f1, b[m]);
-                if (ok2) c[m] = fma(float(dot(t0, v0) + dot(t1, v1) + dot(t2, v2) + dot(t3, v3)), f2, c[m]);
-                if (ok3) d[m] = fma(float(dot(u0, v0) + dot(u1, v1) + dot(u2, v2) + dot(u3, v3)), f3, d[m]);
+                float4 v0 = float4(xm[0]), v1 = float4(xm[1]), v2 = float4(xm[2]), v3 = float4(xm[3]);
+                a[m] = fma(dot(float4(p0), v0) + dot(float4(p1), v1) + dot(float4(p2), v2) + dot(float4(p3), v3), f0, a[m]);
+                if (ok1) b[m] = fma(dot(float4(r0), v0) + dot(float4(r1), v1) + dot(float4(r2), v2) + dot(float4(r3), v3), f1, b[m]);
+                if (ok2) c[m] = fma(dot(float4(t0), v0) + dot(float4(t1), v1) + dot(float4(t2), v2) + dot(float4(t3), v3), f2, c[m]);
+                if (ok3) d[m] = fma(dot(float4(u0), v0) + dot(float4(u1), v1) + dot(float4(u2), v2) + dot(float4(u3), v3), f3, d[m]);
             }
         }
     }
