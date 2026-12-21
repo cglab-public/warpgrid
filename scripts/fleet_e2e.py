@@ -28,6 +28,15 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VALID_PROFILES = ("quick", "full", "edge")
 LOCAL_HOST_ALIASES = frozenset({"local", "localhost", "127.0.0.1", "::1"})
+ALL_CHECKS = (
+    "health_metrics",
+    "pr_check",
+    "agentic_multiturn",
+    "concurrent_mixed_load",
+    "tools_and_json",
+    "thinking_controls",
+    "cancel_recovery",
+)
 
 
 class ManifestError(ValueError):
@@ -50,6 +59,7 @@ class Defaults:
     request_timeout_s: float = 120.0
     shutdown_timeout_s: float = 15.0
     pr_check_timeout_s: float = 1800.0
+    checks: tuple[str, ...] = ALL_CHECKS
 
 
 @dataclass(frozen=True)
@@ -59,9 +69,15 @@ class RunConfig:
     name: str
     args: tuple[str, ...] = ()
     profile: str | None = None
+    checks: tuple[str, ...] | None = None
     thinking: bool = False
     tool_check: bool = False
     min_decode_tps: float | None = None
+    agentic_check: bool = False
+    agentic_prompt_tokens: int = 16384
+    max_turn2_ttft_s: float = 3.0
+    min_agentic_tps: float | None = None
+    min_spec_vs_k0_ratio: float | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +143,11 @@ class CellResult:
     command: list[str] = field(default_factory=list)
     pr_check_report: str | None = None
     cleanup_failed: bool = False
+    turn1_ttft_s: float | None = None
+    turn1_decode_tps: float | None = None
+    turn2_ttft_s: float | None = None
+    agentic_decode_tps: float | None = None
+    checks: dict[str, str] = field(default_factory=dict)
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -155,12 +176,31 @@ def _non_negative_float(value: Any, field_name: str) -> float:
     return float(value)
 
 
+def _positive_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ManifestError(f"{field_name} must be a positive integer")
+    return value
+
+
+def _parse_checks_list(raw: Any, field_name: str) -> tuple[str, ...]:
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ManifestError(f"{field_name} must be a list of check names")
+    deduped: list[str] = []
+    for item in raw:
+        if item not in ALL_CHECKS:
+            raise ManifestError(f"{field_name} contains unknown check {item!r}; valid checks: {ALL_CHECKS}")
+        if item not in deduped:
+            deduped.append(item)
+    return tuple(deduped)
+
+
 def _parse_defaults(raw: dict[str, Any]) -> Defaults:
     if not isinstance(raw, dict):
         raise ManifestError("[defaults] must be a TOML table")
     profile = _require_non_empty_str(raw.get("profile", "quick"), "defaults.profile")
     if profile not in VALID_PROFILES:
         raise ManifestError(f"defaults.profile must be one of {VALID_PROFILES}, got {profile!r}")
+    checks = _parse_checks_list(raw["checks"], "defaults.checks") if "checks" in raw else ALL_CHECKS
     return Defaults(
         profile=profile,
         startup_timeout_s=_positive_float(raw.get("startup_timeout_s", 180.0), "defaults.startup_timeout_s"),
@@ -170,6 +210,7 @@ def _parse_defaults(raw: dict[str, Any]) -> Defaults:
         request_timeout_s=_positive_float(raw.get("request_timeout_s", 120.0), "defaults.request_timeout_s"),
         shutdown_timeout_s=_positive_float(raw.get("shutdown_timeout_s", 15.0), "defaults.shutdown_timeout_s"),
         pr_check_timeout_s=_positive_float(raw.get("pr_check_timeout_s", 1800.0), "defaults.pr_check_timeout_s"),
+        checks=checks,
     )
 
 
@@ -195,13 +236,47 @@ def _parse_config(raw: Any, target_name: str) -> RunConfig:
         if raw_min_tps is not None
         else None
     )
+    agentic_check = raw.get("agentic_check", False)
+    if not isinstance(agentic_check, bool):
+        raise ManifestError(f"target {target_name!r} config {name!r}: agentic_check must be a boolean")
+    agentic_prompt_tokens = _positive_int(
+        raw.get("agentic_prompt_tokens", 16384),
+        f"target {target_name!r} config {name!r}.agentic_prompt_tokens",
+    )
+    max_turn2_ttft_s = _positive_float(
+        raw.get("max_turn2_ttft_s", 3.0),
+        f"target {target_name!r} config {name!r}.max_turn2_ttft_s",
+    )
+    raw_min_agentic_tps = raw.get("min_agentic_tps")
+    min_agentic_tps = (
+        _non_negative_float(raw_min_agentic_tps, f"target {target_name!r} config {name!r}.min_agentic_tps")
+        if raw_min_agentic_tps is not None
+        else None
+    )
+    raw_spec_ratio = raw.get("min_spec_vs_k0_ratio")
+    min_spec_vs_k0_ratio = (
+        _non_negative_float(raw_spec_ratio, f"target {target_name!r} config {name!r}.min_spec_vs_k0_ratio")
+        if raw_spec_ratio is not None
+        else None
+    )
+    checks = (
+        _parse_checks_list(raw["checks"], f"target {target_name!r} config {name!r}.checks")
+        if "checks" in raw
+        else None
+    )
     return RunConfig(
         name=name,
         args=tuple(raw_args),
         profile=profile,
+        checks=checks,
         thinking=thinking,
         tool_check=tool_check,
         min_decode_tps=min_decode_tps,
+        agentic_check=agentic_check,
+        agentic_prompt_tokens=agentic_prompt_tokens,
+        max_turn2_ttft_s=max_turn2_ttft_s,
+        min_agentic_tps=min_agentic_tps,
+        min_spec_vs_k0_ratio=min_spec_vs_k0_ratio,
     )
 
 
@@ -492,6 +567,47 @@ def stop_server(handle: ServerHandle, *, shutdown_timeout_s: float = 15.0) -> No
             )
 
 
+def _http_get_text(url: str, *, timeout_s: float) -> tuple[int, str]:
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return int(resp.status), resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), ""
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise FleetExecutionError(f"GET {url} failed: {exc}") from exc
+
+
+def parse_prometheus_metric(metrics_text: str, metric_name: str) -> float | None:
+    """Extract the numeric value of a Prometheus metric from /metrics text output."""
+    for raw_line in metrics_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith(f"{metric_name} ") or line.startswith(f"{metric_name}{{"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return float(parts[-1])
+                except ValueError:
+                    return None
+    return None
+
+
+def resolve_checks(config: RunConfig, defaults: Defaults, cli_checks: list[str] | None = None) -> tuple[str, ...]:
+    """Resolve the ordered tuple of enabled checks for a (target, config) cell."""
+    if cli_checks:
+        return _parse_checks_list(cli_checks, "--check")
+    base = list(config.checks if config.checks is not None else defaults.checks)
+    if config.thinking and "thinking_controls" not in base:
+        base.append("thinking_controls")
+    if config.tool_check and "tools_and_json" not in base:
+        base.append("tools_and_json")
+    if config.agentic_check and "agentic_multiturn" not in base:
+        base.append("agentic_multiturn")
+    return tuple(base)
+
+
 def _http_get_json(url: str, *, timeout_s: float) -> tuple[int, dict[str, Any]]:
     req = urllib.request.Request(url, method="GET")
     try:
@@ -563,9 +679,162 @@ def wait_for_ready(
             time.sleep(sleep_for)
 
 
-def run_thinking_probe(server_url: str, model_id: str, *, timeout_s: float) -> tuple[bool, str]:
-    """Verify the server emits reasoning content when thinking is enabled."""
-    payload = {
+def run_health_metrics_snapshot(server_url: str, *, timeout_s: float = 10.0) -> tuple[bool, float | None, str]:
+    """Check /health 200, /v1/models valid JSON, and /metrics warpgrid_requests_errors_total == 0."""
+    try:
+        health_code, _ = _http_get_json(f"{server_url}/health", timeout_s=timeout_s)
+        if health_code != 200:
+            return False, None, f"/health returned HTTP {health_code}"
+        models_code, models_body = _http_get_json(f"{server_url}/v1/models", timeout_s=timeout_s)
+        if models_code != 200 or not isinstance(models_body.get("data"), list):
+            return False, None, f"/v1/models returned HTTP {models_code}"
+        metrics_code, metrics_text = _http_get_text(f"{server_url}/metrics", timeout_s=timeout_s)
+        if metrics_code != 200:
+            return False, None, f"/metrics returned HTTP {metrics_code}"
+    except FleetExecutionError as exc:
+        return False, None, str(exc)
+
+    err_total = parse_prometheus_metric(metrics_text, "warpgrid_requests_errors_total")
+    if err_total is None:
+        return False, None, "missing warpgrid_requests_errors_total in /metrics"
+    if err_total != 0.0:
+        return False, err_total, f"warpgrid_requests_errors_total={err_total:g} (expected 0)"
+    return True, err_total, "ok"
+
+
+def run_tools_and_json_probe(server_url: str, model_id: str, *, timeout_s: float) -> tuple[bool, str]:
+    """Verify multi-turn native tool calling (tool_calls + role=tool follow-up) and response_format JSON schema."""
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get the current weather for a city.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"location": {"type": "string"}},
+                    "required": ["location"],
+                },
+            },
+        }
+    ]
+    turn1_payload = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": "Call get_weather for Melbourne right now."}],
+        "tools": tools,
+        "tool_choice": "auto",
+        "max_tokens": 128,
+        "temperature": 0.0,
+    }
+    try:
+        code, body = _http_post_json(f"{server_url}/v1/chat/completions", turn1_payload, timeout_s=timeout_s)
+    except FleetExecutionError as exc:
+        return False, f"tool turn1: {exc}"
+    if code != 200:
+        return False, f"tool turn1 HTTP {code}"
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return False, "tool turn1 missing choices"
+    message = choices[0].get("message") if isinstance(choices[0], dict) else None
+    if not isinstance(message, dict):
+        return False, "tool turn1 missing message"
+    tool_calls = message.get("tool_calls")
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return False, "tool turn1 missing tool_calls"
+    first = tool_calls[0]
+    fn = first.get("function") if isinstance(first, dict) else None
+    if not isinstance(fn, dict) or fn.get("name") != "get_weather":
+        return False, f"unexpected function: {fn!r}"
+    raw_args = fn.get("arguments", "")
+    try:
+        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+    except json.JSONDecodeError as exc:
+        return False, f"invalid tool arguments JSON: {exc}"
+    if not isinstance(parsed_args, dict) or not parsed_args.get("location"):
+        return False, f"missing location in tool arguments: {parsed_args!r}"
+
+    call_id = str(first.get("id") or "call_1")
+    turn2_payload = {
+        "model": model_id,
+        "messages": [
+            {"role": "user", "content": "Call get_weather for Melbourne right now."},
+            {"role": "assistant", "content": None, "tool_calls": tool_calls},
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": "get_weather",
+                "content": json.dumps({"location": "Melbourne", "temp_c": 22, "condition": "sunny"}),
+            },
+        ],
+        "tools": tools,
+        "max_tokens": 64,
+        "temperature": 0.0,
+    }
+    try:
+        code2, body2 = _http_post_json(f"{server_url}/v1/chat/completions", turn2_payload, timeout_s=timeout_s)
+    except FleetExecutionError as exc:
+        return False, f"tool turn2: {exc}"
+    if code2 != 200:
+        return False, f"tool turn2 HTTP {code2}"
+    choices2 = body2.get("choices")
+    msg2 = choices2[0].get("message") if isinstance(choices2, list) and choices2 and isinstance(choices2[0], dict) else None
+    if not isinstance(msg2, dict) or not str(msg2.get("content") or "").strip():
+        return False, "tool turn2 returned empty assistant content"
+
+    json_payload = {
+        "model": model_id,
+        "messages": [
+            {
+                "role": "user",
+                "content": "Return a JSON object with status='ok' and count=3.",
+            }
+        ],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "status_report",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "status": {"type": "string"},
+                        "count": {"type": "integer"},
+                    },
+                    "required": ["status", "count"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "max_tokens": 64,
+        "temperature": 0.0,
+    }
+    try:
+        code3, body3 = _http_post_json(f"{server_url}/v1/chat/completions", json_payload, timeout_s=timeout_s)
+    except FleetExecutionError as exc:
+        return False, f"json_schema: {exc}"
+    if code3 != 200:
+        return False, f"json_schema HTTP {code3}"
+    choices3 = body3.get("choices")
+    msg3 = choices3[0].get("message") if isinstance(choices3, list) and choices3 and isinstance(choices3[0], dict) else None
+    raw_json = str(msg3.get("content") or "").strip() if isinstance(msg3, dict) else ""
+    try:
+        parsed_obj = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        return False, f"json_schema invalid JSON output: {exc}"
+    if (
+        not isinstance(parsed_obj, dict)
+        or set(parsed_obj.keys()) != {"status", "count"}
+        or not isinstance(parsed_obj.get("status"), str)
+        or isinstance(parsed_obj.get("count"), bool)
+        or not isinstance(parsed_obj.get("count"), int)
+    ):
+        return False, f"json_schema output failed schema check: {parsed_obj!r}"
+    return True, "ok"
+
+
+def run_thinking_controls_probe(server_url: str, model_id: str, *, timeout_s: float) -> tuple[bool, str]:
+    """Verify thinking on vs off and thinking_budget/max_tokens finish_reason and visible content."""
+    on_payload = {
         "model": model_id,
         "messages": [
             {
@@ -578,84 +847,514 @@ def run_thinking_probe(server_url: str, model_id: str, *, timeout_s: float) -> t
         "chat_template_kwargs": {"enable_thinking": True},
     }
     try:
-        code, body = _http_post_json(f"{server_url}/v1/chat/completions", payload, timeout_s=timeout_s)
+        code_on, body_on = _http_post_json(f"{server_url}/v1/chat/completions", on_payload, timeout_s=timeout_s)
     except FleetExecutionError as exc:
-        return False, str(exc)
-    if code != 200:
-        return False, f"HTTP {code}"
-    choices = body.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return False, "missing choices"
-    message = choices[0].get("message") if isinstance(choices[0], dict) else None
-    if not isinstance(message, dict):
-        return False, "missing message"
-    content = str(message.get("content") or "").strip()
-    reasoning = str(message.get("reasoning_content") or "").strip()
-    has_reasoning = bool(reasoning) or ("<think>" in content and "</think>" in content)
-    if not has_reasoning:
-        return False, "no reasoning_content or <think> block returned"
-    if not content:
-        return False, "empty content"
+        return False, f"thinking_on: {exc}"
+    if code_on != 200:
+        return False, f"thinking_on HTTP {code_on}"
+    c_on = (body_on.get("choices") or [{}])[0]
+    m_on = c_on.get("message") if isinstance(c_on, dict) else None
+    if not isinstance(m_on, dict):
+        return False, "thinking_on missing message"
+    content_on = str(m_on.get("content") or "").strip()
+    reasoning_on = str(m_on.get("reasoning_content") or m_on.get("reasoning") or "").strip()
+    if not (reasoning_on or ("<think>" in content_on and "</think>" in content_on)):
+        return False, "thinking_on missing reasoning_content or <think> block"
+    if not content_on:
+        return False, "thinking_on empty visible content"
+
+    off_payload = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": "Reply with the single word: ready."}],
+        "max_tokens": 64,
+        "temperature": 0.0,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    try:
+        code_off, body_off = _http_post_json(f"{server_url}/v1/chat/completions", off_payload, timeout_s=timeout_s)
+    except FleetExecutionError as exc:
+        return False, f"thinking_off: {exc}"
+    if code_off != 200:
+        return False, f"thinking_off HTTP {code_off}"
+    c_off = (body_off.get("choices") or [{}])[0]
+    m_off = c_off.get("message") if isinstance(c_off, dict) else None
+    if not isinstance(m_off, dict):
+        return False, "thinking_off missing message"
+    content_off = str(m_off.get("content") or "").strip()
+    reasoning_off = str(m_off.get("reasoning_content") or m_off.get("reasoning") or "").strip()
+    if reasoning_off or "<think>" in content_off:
+        return False, "thinking_off unexpectedly emitted reasoning"
+    if not content_off:
+        return False, "thinking_off empty content"
+
+    budget_payload = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": "Compute 29 * 31 and state the answer briefly."}],
+        "max_tokens": 96,
+        "thinking_budget": 32,
+        "temperature": 0.0,
+        "chat_template_kwargs": {"enable_thinking": True},
+    }
+    try:
+        code_b, body_b = _http_post_json(f"{server_url}/v1/chat/completions", budget_payload, timeout_s=timeout_s)
+    except FleetExecutionError as exc:
+        return False, f"thinking_budget: {exc}"
+    if code_b != 200:
+        return False, f"thinking_budget HTTP {code_b}"
+    c_b = (body_b.get("choices") or [{}])[0]
+    m_b = c_b.get("message") if isinstance(c_b, dict) else None
+    finish_b = c_b.get("finish_reason") if isinstance(c_b, dict) else None
+    if not isinstance(m_b, dict) or not str(m_b.get("content") or "").strip():
+        return False, "thinking_budget returned empty visible content"
+    if finish_b not in ("stop", "length"):
+        return False, f"thinking_budget unexpected finish_reason={finish_b!r}"
     return True, "ok"
 
 
-def run_tool_call_probe(server_url: str, model_id: str, *, timeout_s: float) -> tuple[bool, str]:
-    """Verify the server returns a structured OpenAI tool_calls payload."""
-    payload = {
+def run_concurrent_mixed_load_probe(
+    server_url: str,
+    model_id: str,
+    *,
+    prompt_tokens: int,
+    timeout_s: float,
+) -> tuple[bool, str]:
+    """Fire one long (16K) request simultaneously with two short requests and verify zero bleed or starvation."""
+    system_prompt, long_context, _ = _build_agentic_prompts(prompt_tokens)
+    short_a = (
+        "Start your reply with the exact token MARKER_SHORT_A followed by a 5-word title: "
+        + ("Summarize this short coding task. " * 20)
+    )
+    short_b = (
+        "Start your reply with the exact token MARKER_SHORT_B followed by a concise branch name: "
+        + ("Generate a branch name for this bug fix. " * 40)
+    )
+
+    def _run_long() -> tuple[str, str]:
+        payload = {
+            "model": model_id,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": long_context},
+            ],
+            "max_tokens": 64,
+            "temperature": 1.0,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        _, _, text, _ = _stream_chat_completion(server_url, payload, timeout_s=timeout_s)
+        return "long", text
+
+    def _run_short(label: str, prompt: str) -> tuple[str, str]:
+        payload = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 32,
+            "temperature": 0.0,
+        }
+        code, body = _http_post_json(f"{server_url}/v1/chat/completions", payload, timeout_s=timeout_s)
+        if code != 200:
+            raise FleetExecutionError(f"{label} returned HTTP {code}")
+        choices = body.get("choices")
+        msg = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+        text = str(msg.get("content") or "").strip() if isinstance(msg, dict) else ""
+        if not text:
+            raise FleetExecutionError(f"{label} returned empty content")
+        return label, text
+
+    outputs: dict[str, str] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [
+            pool.submit(_run_long),
+            pool.submit(_run_short, "short_a", short_a),
+            pool.submit(_run_short, "short_b", short_b),
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            try:
+                label, text = fut.result()
+                outputs[label] = text
+            except Exception as exc:
+                return False, f"concurrent request failed: {exc}"
+
+    if not outputs.get("long", "").strip():
+        return False, "long request returned empty output"
+    out_a = outputs.get("short_a", "")
+    out_b = outputs.get("short_b", "")
+    if "MARKER_SHORT_A" not in out_a or "MARKER_SHORT_B" in out_a:
+        return False, "short_a reply missing MARKER_SHORT_A or contaminated by MARKER_SHORT_B"
+    if "MARKER_SHORT_B" not in out_b or "MARKER_SHORT_A" in out_b:
+        return False, "short_b reply missing MARKER_SHORT_B or contaminated by MARKER_SHORT_A"
+    return True, "ok"
+
+
+def run_cancel_recovery_probe(
+    server_url: str,
+    model_id: str,
+    *,
+    timeout_s: float,
+    recovery_wait_s: float = 10.0,
+) -> tuple[bool, str]:
+    """Abort an in-flight streaming request mid-generation, verify active slots drop to 0, then complete a new request."""
+    cancel_payload = {
         "model": model_id,
-        "messages": [
-            {
-                "role": "user",
-                "content": "Call get_weather for Melbourne right now.",
-            }
-        ],
-        "tools": [
-            {
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "description": "Get the current weather for a city.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "location": {"type": "string"},
-                        },
-                        "required": ["location"],
-                    },
-                },
-            }
-        ],
-        "tool_choice": "auto",
-        "max_tokens": 128,
+        "messages": [{"role": "user", "content": "Count from 1 to 200 slowly, one number per line."}],
+        "max_tokens": 512,
+        "temperature": 0.0,
+        "stream": True,
+    }
+    data = json.dumps(cancel_payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{server_url}/v1/chat/completions",
+        data=data,
+        method="POST",
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+    )
+    saw_first_chunk = False
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout_s)
+        try:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                body = line[5:].strip()
+                if not body or body == "[DONE]":
+                    break
+                try:
+                    event = json.loads(body)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(event, dict) and event.get("error"):
+                    return False, f"cancel stream emitted SSE error: {event['error']}"
+                choices = event.get("choices") if isinstance(event, dict) else None
+                delta = choices[0].get("delta") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+                if isinstance(delta, dict) and (
+                    delta.get("content")
+                    or delta.get("reasoning_content")
+                    or delta.get("reasoning")
+                    or delta.get("tool_calls")
+                ):
+                    saw_first_chunk = True
+                    break
+        finally:
+            resp.close()
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return False, f"cancel stream setup failed: {exc}"
+
+    if not saw_first_chunk:
+        return False, "cancel stream ended before first generated output delta"
+
+    deadline = time.monotonic() + recovery_wait_s
+    active_val: float | None = None
+    while time.monotonic() < deadline:
+        try:
+            code, text = _http_get_text(f"{server_url}/metrics", timeout_s=5.0)
+            if code == 200:
+                active_val = parse_prometheus_metric(text, "warpgrid_requests_active")
+                if active_val == 0.0:
+                    break
+        except FleetExecutionError:
+            pass
+        time.sleep(0.1)
+
+    if active_val != 0.0:
+        return False, f"slot did not free after cancel (warpgrid_requests_active={active_val})"
+
+    followup_payload = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": "Reply with OK."}],
+        "max_tokens": 32,
         "temperature": 0.0,
     }
     try:
-        code, body = _http_post_json(f"{server_url}/v1/chat/completions", payload, timeout_s=timeout_s)
+        code, body = _http_post_json(f"{server_url}/v1/chat/completions", followup_payload, timeout_s=timeout_s)
     except FleetExecutionError as exc:
-        return False, str(exc)
+        return False, f"post-cancel request failed: {exc}"
     if code != 200:
-        return False, f"HTTP {code}"
+        return False, f"post-cancel request HTTP {code}"
     choices = body.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return False, "missing choices"
-    message = choices[0].get("message") if isinstance(choices[0], dict) else None
-    if not isinstance(message, dict):
-        return False, "missing message"
-    tool_calls = message.get("tool_calls")
-    if not isinstance(tool_calls, list) or not tool_calls:
-        return False, "missing tool_calls"
-    first = tool_calls[0]
-    fn = first.get("function") if isinstance(first, dict) else None
-    if not isinstance(fn, dict) or fn.get("name") != "get_weather":
-        return False, f"unexpected function: {fn!r}"
-    raw_args = fn.get("arguments", "")
-    try:
-        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-    except json.JSONDecodeError as exc:
-        return False, f"invalid tool arguments JSON: {exc}"
-    if not isinstance(parsed_args, dict) or not parsed_args.get("location"):
-        return False, f"missing location in tool arguments: {parsed_args!r}"
+    msg = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+    if not isinstance(msg, dict) or not str(msg.get("content") or "").strip():
+        return False, "post-cancel request returned empty content"
     return True, "ok"
+
+
+def _build_agentic_prompts(target_prompt_tokens: int) -> tuple[str, str, str]:
+    """Construct deterministic Turn-1 context (~target_prompt_tokens) and ~200-token Turn-2 follow-up."""
+    system_prompt = (
+        "You are a senior systems engineer reviewing a C++20 GPU inference engine codebase. "
+        "Inspect the provided module snapshots carefully and answer concisely."
+    )
+    target_chars = max(256, target_prompt_tokens * 4)
+    chunks: list[str] = []
+    total_chars = len(system_prompt)
+    module_idx = 0
+    while total_chars < target_chars:
+        snippet = (
+            f"FILE: src/engine/module_{module_idx:04d}.hpp\n"
+            f"namespace warpgrid::m{module_idx:04d} {{\n"
+            f"struct BlockState_{module_idx:04d} {{\n"
+            f"  uint64_t prefix_hash = {module_idx * 2654435761 & 0xFFFFFFFF}ULL;\n"
+            f"  int32_t kv_page_id = {module_idx};\n"
+            f"  int32_t ref_count = 1;\n"
+            f"  float scale_factor = 1.0f / {module_idx + 1}.0f;\n"
+            f"}};\n"
+            f"inline int32_t compute_slot_stride_{module_idx:04d}(int32_t heads, int32_t dim) {{\n"
+            f"  return (heads * dim) + {module_idx % 64};\n"
+            f"}}\n"
+            f"}}\n\n"
+        )
+        chunks.append(snippet)
+        total_chars += len(snippet)
+        module_idx += 1
+    context_prompt = (
+        "".join(chunks)[: max(256, target_chars - len(system_prompt))]
+        + "\nSummarize the memory layout invariants across these modules in 3 bullet points."
+    )
+    followup_prompt = (
+        "Now focus specifically on prefix-cache page reuse across multi-turn coding sessions. "
+        "Given the exact module snapshots above, explain how ref_count transitions during Turn-2 "
+        "prefill when the system and repository context prefix matches byte-for-byte, what happens "
+        "if a page eviction races with an active decode slot, and list three concrete regression "
+        "checks we should assert in host unit tests to verify zero redundant KV recomputation "
+        "across concurrent requests sharing the same repository snapshot. Keep your response concise "
+        "and structured with numbered points."
+    )
+    return system_prompt, context_prompt, followup_prompt
+
+
+def _stream_chat_completion(
+    server_url: str,
+    payload: dict[str, Any],
+    *,
+    timeout_s: float,
+) -> tuple[float, float, str, int]:
+    """Stream /v1/chat/completions via SSE and return (ttft_s, decode_tps, text, completion_tokens)."""
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{server_url}/v1/chat/completions",
+        data=data,
+        method="POST",
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+    )
+    t_start = time.monotonic()
+    t_first: float | None = None
+    text_parts: list[str] = []
+    delta_chunks = 0
+    usage_completion_tokens: int | None = None
+    saw_terminal = False
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if int(resp.status) != 200:
+                raise FleetExecutionError(f"streaming POST returned HTTP {resp.status}")
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                body = line[5:].strip()
+                if body == "[DONE]":
+                    saw_terminal = True
+                    break
+                try:
+                    event = json.loads(body)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(event, dict) and event.get("error"):
+                    raise FleetExecutionError(f"streaming SSE error: {event['error']}")
+                usage = event.get("usage")
+                if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int):
+                    usage_completion_tokens = usage["completion_tokens"]
+                choices = event.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    continue
+                if isinstance(choices[0], dict) and choices[0].get("finish_reason") is not None:
+                    saw_terminal = True
+                delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                if not isinstance(delta, dict):
+                    continue
+                piece = delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning")
+                has_tool_delta = bool(delta.get("tool_calls"))
+                if piece or has_tool_delta:
+                    if t_first is None:
+                        t_first = time.monotonic()
+                    delta_chunks += 1
+                    if isinstance(delta.get("content"), str):
+                        text_parts.append(delta["content"])
+    except urllib.error.HTTPError as exc:
+        raise FleetExecutionError(f"streaming POST returned HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise FleetExecutionError(f"streaming POST failed: {exc}") from exc
+
+    t_end = time.monotonic()
+    if t_first is None:
+        raise FleetExecutionError("streaming response produced no output tokens")
+    if not saw_terminal:
+        raise FleetExecutionError("streaming response ended prematurely without completion")
+    ttft_s = max(0.0, t_first - t_start)
+    completion_tokens = usage_completion_tokens if (usage_completion_tokens and usage_completion_tokens > 0) else max(delta_chunks, 1)
+    if completion_tokens > 1:
+        decode_s = max(t_end - t_first, 1e-6)
+        decode_tps = (completion_tokens - 1) / decode_s
+    else:
+        decode_tps = completion_tokens / max(t_end - t_start, 1e-6)
+    return ttft_s, decode_tps, "".join(text_parts), completion_tokens
+
+
+def evaluate_agentic_metrics(
+    *,
+    turn1_ttft_s: float,
+    turn2_ttft_s: float,
+    turn2_decode_tps: float,
+    max_turn2_ttft_s: float,
+    min_agentic_tps: float | None,
+) -> tuple[bool, list[str]]:
+    """Evaluate Turn-2 prefix-cache TTFT and agentic decode throughput thresholds."""
+    errs: list[str] = []
+    if turn2_ttft_s > max_turn2_ttft_s:
+        errs.append(
+            f"agentic_multiturn turn2_ttft_s {turn2_ttft_s:.2f}s > max_turn2_ttft_s {max_turn2_ttft_s:.2f}s"
+        )
+    if turn1_ttft_s > 5.0 and turn2_ttft_s > turn1_ttft_s * 0.25:
+        errs.append(
+            f"agentic_multiturn turn2_ttft_s {turn2_ttft_s:.2f}s > 25% of turn1_ttft_s {turn1_ttft_s:.2f}s (prefix cache miss)"
+        )
+    if min_agentic_tps is not None and turn2_decode_tps < min_agentic_tps:
+        errs.append(
+            f"agentic_multiturn decode {turn2_decode_tps:.1f} < min_agentic_tps {min_agentic_tps:.1f} tok/s"
+        )
+    return len(errs) == 0, errs
+
+
+def run_agentic_multiturn_probe(
+    server_url: str,
+    model_id: str,
+    *,
+    prompt_tokens: int,
+    max_turn2_ttft_s: float,
+    min_agentic_tps: float | None,
+    timeout_s: float,
+) -> tuple[bool, dict[str, float], list[str]]:
+    """Execute a 2-turn agentic probe at temp=1.0 with tools to gate prefix caching and long-ctx decode."""
+    system_prompt, context_prompt, followup_prompt = _build_agentic_prompts(prompt_tokens)
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a source file from the repository.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+            },
+        }
+    ]
+    turn1_messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": context_prompt},
+    ]
+    turn1_payload = {
+        "model": model_id,
+        "messages": turn1_messages,
+        "tools": tools,
+        "tool_choice": "auto",
+        "temperature": 1.0,
+        "max_tokens": 128,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    try:
+        t1_ttft, t1_tps, t1_text, _ = _stream_chat_completion(server_url, turn1_payload, timeout_s=timeout_s)
+    except FleetExecutionError as exc:
+        return False, {}, [f"agentic_multiturn turn1 failed: {exc}"]
+
+    turn2_messages = [
+        *turn1_messages,
+        {"role": "assistant", "content": t1_text.strip() or "Reviewed the repository snapshot."},
+        {"role": "user", "content": followup_prompt},
+    ]
+    turn2_payload = {
+        "model": model_id,
+        "messages": turn2_messages,
+        "tools": tools,
+        "tool_choice": "auto",
+        "temperature": 1.0,
+        "max_tokens": 128,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    try:
+        t2_ttft, t2_tps, _, _ = _stream_chat_completion(server_url, turn2_payload, timeout_s=timeout_s)
+    except FleetExecutionError as exc:
+        return False, {"turn1_ttft_s": t1_ttft, "turn1_decode_tps": t1_tps}, [f"agentic_multiturn turn2 failed: {exc}"]
+
+    metrics = {
+        "turn1_ttft_s": round(t1_ttft, 3),
+        "turn1_decode_tps": round(t1_tps, 2),
+        "turn2_ttft_s": round(t2_ttft, 3),
+        "agentic_decode_tps": round(t2_tps, 2),
+    }
+    ok, errs = evaluate_agentic_metrics(
+        turn1_ttft_s=t1_ttft,
+        turn2_ttft_s=t2_ttft,
+        turn2_decode_tps=t2_tps,
+        max_turn2_ttft_s=max_turn2_ttft_s,
+        min_agentic_tps=min_agentic_tps,
+    )
+    return ok, metrics, errs
+
+
+def apply_spec_vs_k0_gates(cells: list[Cell], results: list[CellResult]) -> None:
+    """Compare speculative configs against the k0 baseline on the same target for agentic decode speed."""
+    cell_by_key = {(c.target.name, c.config.name): c for c in cells}
+    by_target: dict[str, list[CellResult]] = {}
+    for res in results:
+        by_target.setdefault(res.target, []).append(res)
+
+    for target_name, target_results in by_target.items():
+        k0_res = next((r for r in target_results if r.config == "k0"), None)
+        has_k0_baseline = k0_res is not None and k0_res.agentic_decode_tps is not None and k0_res.agentic_decode_tps > 0
+        for res in target_results:
+            if res.config == "k0" or res.agentic_decode_tps is None:
+                continue
+            cell = cell_by_key[(target_name, res.config)]
+            explicit_ratio = cell.config.min_spec_vs_k0_ratio
+            if not has_k0_baseline:
+                if explicit_ratio is not None and explicit_ratio > 0:
+                    res.status = "FAIL"
+                    res.errors.append(
+                        f"spec_vs_k0 gate failed: missing k0 baseline on target {target_name!r} "
+                        f"(include k0 or set min_spec_vs_k0_ratio = 0)"
+                    )
+                    res.quality_summary = (
+                        f"{res.quality_summary}, spec_vs_k0:FAIL"
+                        if res.quality_summary and res.quality_summary != "none"
+                        else "spec_vs_k0:FAIL"
+                    )
+                continue
+            k0_tps = float(k0_res.agentic_decode_tps)
+            ratio = explicit_ratio if explicit_ratio is not None else 1.0
+            if ratio <= 0:
+                continue
+            threshold = k0_tps * ratio
+            if res.agentic_decode_tps < threshold:
+                res.status = "FAIL"
+                res.errors.append(
+                    f"spec_vs_k0 gate failed: {res.config} {res.agentic_decode_tps:.1f} < "
+                    f"k0 {k0_tps:.1f} * {ratio:.2f} ({threshold:.1f} tok/s)"
+                )
+                res.quality_summary = (
+                    f"{res.quality_summary}, spec_vs_k0:FAIL"
+                    if res.quality_summary and res.quality_summary != "none"
+                    else "spec_vs_k0:FAIL"
+                )
+            else:
+                res.quality_summary = (
+                    f"{res.quality_summary}, spec_vs_k0:PASS"
+                    if res.quality_summary and res.quality_summary != "none"
+                    else "spec_vs_k0:PASS"
+                )
 
 
 def _extract_pr_metrics(report: dict[str, Any]) -> tuple[float | None, float | None, str]:
@@ -698,12 +1397,14 @@ def execute_cell(
     *,
     force_attach: bool,
     output_dir: Path,
+    cli_checks: list[str] | None = None,
 ) -> CellResult:
-    """Execute one (target, config) cell with full lifecycle cleanup."""
+    """Execute one (target, config) cell across all enabled modular checks with full lifecycle cleanup."""
     started = time.monotonic()
     target = cell.target
     config = cell.config
     effective_attach = force_attach or target.attach
+    enabled_checks = resolve_checks(config, defaults, cli_checks=cli_checks)
     server_url = base_url(target)
     endpoint_v1 = f"{server_url}/v1"
     profile = config.profile or defaults.profile
@@ -714,9 +1415,13 @@ def execute_cell(
 
     handle: ServerHandle | None = None
     errors: list[str] = []
-    quality_parts: list[str] = []
+    check_statuses: dict[str, str] = {}
     decode_c1_tps: float | None = None
     prefill_tps: float | None = None
+    turn1_ttft_s: float | None = None
+    turn1_decode_tps: float | None = None
+    turn2_ttft_s: float | None = None
+    agentic_decode_tps: float | None = None
     resolved_model = target.model_id or ""
     cleanup_failed = False
 
@@ -738,78 +1443,132 @@ def execute_cell(
         )
         resolved_model = target.model_id or discovered_model or "unknown"
 
-        pr_check_path = _resolve_pr_check_path(defaults.pr_check)
-        pr_cmd = [
-            sys.executable,
-            str(pr_check_path),
-            "--url",
-            server_url,
-            "--profile",
-            profile,
-            "--label",
-            f"{target.name}/{config.name}",
-            "--out",
-            str(pr_out_path),
-        ]
-        if resolved_model and resolved_model != "unknown":
-            pr_cmd.extend(["--model", resolved_model])
+        health_before_ok = True
+        if "health_metrics" in enabled_checks:
+            ok_pre, _, detail_pre = run_health_metrics_snapshot(server_url, timeout_s=min(defaults.request_timeout_s, 15.0))
+            if not ok_pre:
+                health_before_ok = False
+                errors.append(f"health_metrics (pre): {detail_pre}")
 
-        env = os.environ.copy()
-        existing_py = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{existing_py}" if existing_py else str(REPO_ROOT)
+        if "pr_check" in enabled_checks:
+            pr_check_path = _resolve_pr_check_path(defaults.pr_check)
+            pr_cmd = [
+                sys.executable,
+                str(pr_check_path),
+                "--url",
+                server_url,
+                "--profile",
+                profile,
+                "--label",
+                f"{target.name}/{config.name}",
+                "--out",
+                str(pr_out_path),
+            ]
+            if resolved_model and resolved_model != "unknown":
+                pr_cmd.extend(["--model", resolved_model])
 
-        try:
-            pr_proc = subprocess.run(
-                pr_cmd,
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=defaults.pr_check_timeout_s,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            errors.append(f"pr_check timed out after {defaults.pr_check_timeout_s:.0f}s")
-            pr_proc = None
+            env = os.environ.copy()
+            existing_py = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{existing_py}" if existing_py else str(REPO_ROOT)
 
-        if pr_proc is not None:
-            if pr_out_path.is_file():
-                try:
-                    pr_report = json.loads(pr_out_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as exc:
-                    errors.append(f"failed to parse pr_check JSON: {exc}")
-                    pr_report = {}
-                if pr_report:
-                    if pr_report.get("model"):
-                        resolved_model = str(pr_report["model"])
-                    decode_c1_tps, prefill_tps, pr_q = _extract_pr_metrics(pr_report)
-                    quality_parts.append(pr_q)
-                    if not pr_report.get("passed", False):
-                        errors.append("pr_check reported passed=false")
-            else:
-                errors.append(f"pr_check did not write output JSON (rc={pr_proc.returncode})")
-            if pr_proc.returncode != 0:
-                detail = pr_proc.stderr.strip() or pr_proc.stdout.strip()
-                errors.append(f"pr_check exited with code {pr_proc.returncode}" + (f": {detail[:200]}" if detail else ""))
-
-        if config.min_decode_tps is not None:
-            if decode_c1_tps is None:
-                errors.append(f"min_decode_tps gate failed: missing decode_c1_tps (required >= {config.min_decode_tps:.1f})")
-            elif decode_c1_tps < config.min_decode_tps:
-                errors.append(
-                    f"min_decode_tps gate failed: {decode_c1_tps:.1f} < {config.min_decode_tps:.1f} tok/s"
+            pr_errors: list[str] = []
+            try:
+                pr_proc = subprocess.run(
+                    pr_cmd,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=defaults.pr_check_timeout_s,
+                    check=False,
                 )
+            except subprocess.TimeoutExpired:
+                pr_errors.append(f"pr_check timed out after {defaults.pr_check_timeout_s:.0f}s")
+                pr_proc = None
 
-        if config.thinking:
-            ok, detail = run_thinking_probe(server_url, resolved_model, timeout_s=defaults.request_timeout_s)
-            quality_parts.append("thinking:PASS" if ok else "thinking:FAIL")
-            if not ok:
-                errors.append(f"thinking probe failed: {detail}")
+            if pr_proc is not None:
+                if pr_out_path.is_file():
+                    try:
+                        pr_report = json.loads(pr_out_path.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError) as exc:
+                        pr_errors.append(f"failed to parse pr_check JSON: {exc}")
+                        pr_report = {}
+                    if pr_report:
+                        if pr_report.get("model"):
+                            resolved_model = str(pr_report["model"])
+                        decode_c1_tps, prefill_tps, _ = _extract_pr_metrics(pr_report)
+                        if not pr_report.get("passed", False):
+                            pr_errors.append("pr_check reported passed=false")
+                else:
+                    pr_errors.append(f"pr_check did not write output JSON (rc={pr_proc.returncode})")
+                if pr_proc.returncode != 0:
+                    detail = pr_proc.stderr.strip() or pr_proc.stdout.strip()
+                    pr_errors.append(
+                        f"pr_check exited with code {pr_proc.returncode}" + (f": {detail[:200]}" if detail else "")
+                    )
 
-        if config.tool_check:
-            ok, detail = run_tool_call_probe(server_url, resolved_model, timeout_s=defaults.request_timeout_s)
-            quality_parts.append("tool_check:PASS" if ok else "tool_check:FAIL")
+            if config.min_decode_tps is not None:
+                if decode_c1_tps is None:
+                    pr_errors.append(
+                        f"min_decode_tps gate failed: missing decode_c1_tps (required >= {config.min_decode_tps:.1f})"
+                    )
+                elif decode_c1_tps < config.min_decode_tps:
+                    pr_errors.append(
+                        f"min_decode_tps gate failed: {decode_c1_tps:.1f} < {config.min_decode_tps:.1f} tok/s"
+                    )
+
+            check_statuses["pr_check"] = "PASS" if not pr_errors else "FAIL"
+            errors.extend(pr_errors)
+
+        if "agentic_multiturn" in enabled_checks:
+            ok, agentic_metrics, agentic_errs = run_agentic_multiturn_probe(
+                server_url,
+                resolved_model,
+                prompt_tokens=config.agentic_prompt_tokens,
+                max_turn2_ttft_s=config.max_turn2_ttft_s,
+                min_agentic_tps=config.min_agentic_tps,
+                timeout_s=max(defaults.request_timeout_s, 300.0),
+            )
+            turn1_ttft_s = agentic_metrics.get("turn1_ttft_s")
+            turn1_decode_tps = agentic_metrics.get("turn1_decode_tps")
+            turn2_ttft_s = agentic_metrics.get("turn2_ttft_s")
+            agentic_decode_tps = agentic_metrics.get("agentic_decode_tps")
+            check_statuses["agentic_multiturn"] = "PASS" if ok else "FAIL"
+            errors.extend(agentic_errs)
+
+        if "concurrent_mixed_load" in enabled_checks:
+            ok, detail = run_concurrent_mixed_load_probe(
+                server_url,
+                resolved_model,
+                prompt_tokens=config.agentic_prompt_tokens,
+                timeout_s=max(defaults.request_timeout_s, 300.0),
+            )
+            check_statuses["concurrent_mixed_load"] = "PASS" if ok else "FAIL"
             if not ok:
-                errors.append(f"tool_check probe failed: {detail}")
+                errors.append(f"concurrent_mixed_load failed: {detail}")
+
+        if "tools_and_json" in enabled_checks:
+            ok, detail = run_tools_and_json_probe(server_url, resolved_model, timeout_s=defaults.request_timeout_s)
+            check_statuses["tools_and_json"] = "PASS" if ok else "FAIL"
+            if not ok:
+                errors.append(f"tools_and_json failed: {detail}")
+
+        if "thinking_controls" in enabled_checks:
+            ok, detail = run_thinking_controls_probe(server_url, resolved_model, timeout_s=defaults.request_timeout_s)
+            check_statuses["thinking_controls"] = "PASS" if ok else "FAIL"
+            if not ok:
+                errors.append(f"thinking_controls failed: {detail}")
+
+        if "cancel_recovery" in enabled_checks:
+            ok, detail = run_cancel_recovery_probe(server_url, resolved_model, timeout_s=defaults.request_timeout_s)
+            check_statuses["cancel_recovery"] = "PASS" if ok else "FAIL"
+            if not ok:
+                errors.append(f"cancel_recovery failed: {detail}")
+
+        if "health_metrics" in enabled_checks:
+            ok_post, _, detail_post = run_health_metrics_snapshot(server_url, timeout_s=min(defaults.request_timeout_s, 15.0))
+            if not ok_post:
+                errors.append(f"health_metrics (post): {detail_post}")
+            check_statuses["health_metrics"] = "PASS" if (health_before_ok and ok_post) else "FAIL"
 
     except FleetExecutionError as exc:
         errors.append(str(exc))
@@ -821,6 +1580,8 @@ def execute_cell(
                 cleanup_failed = True
                 errors.append(str(exc))
 
+    ordered_checks = {k: check_statuses[k] for k in ALL_CHECKS if k in check_statuses}
+    quality_summary = ", ".join(f"{k}:{v}" for k, v in ordered_checks.items()) if ordered_checks else "none"
     duration_s = round(time.monotonic() - started, 3)
     return CellResult(
         target=target.name,
@@ -829,7 +1590,7 @@ def execute_cell(
         status="PASS" if not errors else "FAIL",
         decode_c1_tps=round(decode_c1_tps, 2) if decode_c1_tps is not None else None,
         prefill_tps=round(prefill_tps, 2) if prefill_tps is not None else None,
-        quality_summary=", ".join(quality_parts) if quality_parts else "none",
+        quality_summary=quality_summary,
         duration_s=duration_s,
         errors=errors,
         endpoint_url=endpoint_v1,
@@ -837,6 +1598,11 @@ def execute_cell(
         command=planned_cmd,
         pr_check_report=str(pr_out_path) if pr_out_path.is_file() else None,
         cleanup_failed=cleanup_failed,
+        turn1_ttft_s=turn1_ttft_s,
+        turn1_decode_tps=turn1_decode_tps,
+        turn2_ttft_s=turn2_ttft_s,
+        agentic_decode_tps=agentic_decode_tps,
+        checks=ordered_checks,
     )
 
 
@@ -846,6 +1612,7 @@ def run_fleet(
     *,
     force_attach: bool,
     output_dir: Path,
+    cli_checks: list[str] | None = None,
 ) -> list[CellResult]:
     """Execute cells in parallel across distinct hosts and sequentially per host."""
     groups: dict[str, list[Cell]] = {}
@@ -873,7 +1640,13 @@ def run_fleet(
                     attach=force_attach or cell.target.attach,
                 )
             else:
-                res = execute_cell(cell, defaults, force_attach=force_attach, output_dir=output_dir)
+                res = execute_cell(
+                    cell,
+                    defaults,
+                    force_attach=force_attach,
+                    output_dir=output_dir,
+                    cli_checks=cli_checks,
+                )
                 if res.cleanup_failed:
                     host_poisoned = True
             group_results.append((cell.index, res))
@@ -886,22 +1659,24 @@ def run_fleet(
             for idx, res in fut.result():
                 results_by_index[idx] = res
 
-    return [results_by_index[cell.index] for cell in cells]
+    ordered_results = [results_by_index[cell.index] for cell in cells]
+    apply_spec_vs_k0_gates(cells, ordered_results)
+    return ordered_results
 
 
-def build_dry_run_results(cells: list[Cell], *, force_attach: bool) -> list[CellResult]:
+def build_dry_run_results(
+    cells: list[Cell],
+    defaults: Defaults,
+    *,
+    force_attach: bool,
+    cli_checks: list[str] | None = None,
+) -> list[CellResult]:
     """Build deterministic dry-run results without starting servers or making network calls."""
     results: list[CellResult] = []
     for cell in cells:
         effective_attach = force_attach or cell.target.attach
         planned_cmd = [] if effective_attach else build_server_command(cell.target, cell.config)
-        probes = ["pr_check"]
-        if cell.config.thinking:
-            probes.append("thinking")
-        if cell.config.tool_check:
-            probes.append("tool_check")
-        if cell.config.min_decode_tps is not None:
-            probes.append(f"min_decode>={cell.config.min_decode_tps:g}")
+        enabled = resolve_checks(cell.config, defaults, cli_checks=cli_checks)
         results.append(
             CellResult(
                 target=cell.target.name,
@@ -910,11 +1685,12 @@ def build_dry_run_results(cells: list[Cell], *, force_attach: bool) -> list[Cell
                 status="DRY_RUN",
                 decode_c1_tps=None,
                 prefill_tps=None,
-                quality_summary=", ".join(probes),
+                quality_summary=", ".join(enabled),
                 duration_s=0.0,
                 endpoint_url=f"{base_url(cell.target)}/v1",
                 attach=effective_attach,
                 command=planned_cmd,
+                checks={name: "DRY_RUN" for name in enabled},
             )
         )
     return results
@@ -956,18 +1732,20 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         f"**Manifest:** `{report.get('manifest')}` | **Timestamp:** `{report.get('timestamp')}`",
         "",
-        "| Target | Config | Model | Status | Decode c=1 (tok/s) | Prefill (tok/s) | Quality Checks | Duration |",
-        "| --- | --- | --- | --- | ---: | ---: | --- | ---: |",
+        "| Target | Config | Model | Status | Decode c=1 (tok/s) | Prefill (tok/s) | Turn-2 TTFT | Agentic 16K tok/s | Quality Checks | Duration |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: |",
     ]
     for row in report.get("results", []):
         status = row["status"]
         badge = f"**{status}**"
         dec = f"{row['decode_c1_tps']:.1f}" if row.get("decode_c1_tps") is not None else "-"
         pref = f"{row['prefill_tps']:.1f}" if row.get("prefill_tps") is not None else "-"
+        t2_ttft = f"{row['turn2_ttft_s']:.2f}s" if row.get("turn2_ttft_s") is not None else "-"
+        ag_tps = f"{row['agentic_decode_tps']:.1f}" if row.get("agentic_decode_tps") is not None else "-"
         quality = str(row.get("quality_summary", "")).replace("|", "\\|")
         dur = f"{float(row.get('duration_s', 0.0)):.1f}s"
         lines.append(
-            f"| {row['target']} | {row['config']} | {row['model']} | {badge} | {dec} | {pref} | {quality} | {dur} |"
+            f"| {row['target']} | {row['config']} | {row['model']} | {badge} | {dec} | {pref} | {t2_ttft} | {ag_tps} | {quality} | {dur} |"
         )
 
     failures = [row for row in report.get("results", []) if row.get("errors")]
@@ -991,6 +1769,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target", action="append", default=None, help="Filter to target name (repeatable)")
     parser.add_argument("--config", action="append", default=None, help="Filter to config name (repeatable)")
     parser.add_argument(
+        "--check",
+        action="append",
+        default=None,
+        help="Override enabled check list (repeatable; valid: " + ", ".join(ALL_CHECKS) + ")",
+    )
+    parser.add_argument(
         "--attach",
         action="store_true",
         help="Attach to already-running servers instead of launching/stopping warpgrid",
@@ -1013,6 +1797,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         manifest = load_manifest(args.manifest, force_attach=args.attach)
         cells = select_cells(manifest, target_names=args.target, config_names=args.config)
+        if args.check:
+            _parse_checks_list(args.check, "--check")
     except ManifestError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -1022,9 +1808,20 @@ def main(argv: list[str] | None = None) -> int:
         output_dir = REPO_ROOT / output_dir
 
     if args.dry_run:
-        results = build_dry_run_results(cells, force_attach=args.attach)
+        results = build_dry_run_results(
+            cells,
+            manifest.defaults,
+            force_attach=args.attach,
+            cli_checks=args.check,
+        )
     else:
-        results = run_fleet(cells, manifest.defaults, force_attach=args.attach, output_dir=output_dir)
+        results = run_fleet(
+            cells,
+            manifest.defaults,
+            force_attach=args.attach,
+            output_dir=output_dir,
+            cli_checks=args.check,
+        )
 
     report = build_json_report(manifest_path=args.manifest, results=results, dry_run=args.dry_run)
     markdown = render_markdown(report)
