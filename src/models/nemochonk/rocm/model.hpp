@@ -269,6 +269,8 @@ public:
     __hip_bfloat16* d_aux_taps = nullptr;
     int df2_aux_stride = 0;
     std::vector<int> df2_precommitted_len;
+    std::vector<int> df2_committed_start;
+    std::vector<int> df2_committed_end;
     std::vector<NemoChonkSlotState> slots;
     std::vector<NgramSuffixDrafter> ngram_drafters;
     std::vector<__hip_bfloat16**> d_gdp_q_conv_ptrs;

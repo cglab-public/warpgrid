@@ -259,6 +259,8 @@ public:
     __nv_bfloat16* d_aux_taps = nullptr;
     int df2_aux_stride = 0;
     std::vector<int> df2_precommitted_len;
+    std::vector<int> df2_committed_start;
+    std::vector<int> df2_committed_end;
     std::vector<NemoChonkSlotState> slots;
     std::vector<uint8_t*> kv_pool_dsa_idx_k;
     std::vector<uint8_t*> kv_pool_dsa_kv;

@@ -1458,6 +1458,17 @@ struct NemoChonkDf2RingCopySpan {
     int count = 0;
 };
 
+inline void nemochonk_df2_record_commit(int& committed_start, int& committed_end, int start_pos, int count) {
+    if (count <= 0 || start_pos < 0) return;
+    if (committed_start < 0 || start_pos > committed_end) {
+        committed_start = start_pos;
+        committed_end = start_pos + count;
+    } else {
+        if (start_pos < committed_start) committed_start = start_pos;
+        if (start_pos + count > committed_end) committed_end = start_pos + count;
+    }
+}
+
 inline std::vector<NemoChonkDf2RingCopySpan> nemochonk_plan_df2_ring_block_copies(
     const int32_t* block_table,
     int b_start,
@@ -1467,7 +1478,9 @@ inline std::vector<NemoChonkDf2RingCopySpan> nemochonk_plan_df2_ring_block_copie
     int layer_kv_cap,
     int layer_window,
     int num_kv_blocks,
-    bool is_restore) {
+    bool is_restore,
+    int committed_start = 0,
+    int committed_end = -1) {
     std::vector<NemoChonkDf2RingCopySpan> spans;
     if (!block_table || b_start >= b_end || total_blocks <= 0 ||
         kv_block_size <= 0 || layer_kv_cap <= 0 || num_kv_blocks <= 0) {
@@ -1485,6 +1498,13 @@ inline std::vector<NemoChonkDf2RingCopySpan> nemochonk_plan_df2_ring_block_copie
             ? ((total_pos - need_toks) / kv_block_size)
             : 0;
         lo = std::max(lo, win_b_start);
+    } else {
+        const int eff_end = (committed_end < 0) ? total_pos : committed_end;
+        if (committed_start < 0 || eff_end < total_pos) {
+            return spans;
+        }
+        const int commit_b_start = (committed_start + kv_block_size - 1) / kv_block_size;
+        lo = std::max(lo, commit_b_start);
     }
     auto emit_span = [&](int ring_tok, int pool_tok, int count) {
         if (count <= 0) return;

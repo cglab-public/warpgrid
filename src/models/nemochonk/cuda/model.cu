@@ -1917,6 +1917,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         d_aux_taps = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(
             (size_t)df2.cfg.target_layer_ids.size() * (size_t)df2_aux_stride * (size_t)D * sizeof(__nv_bfloat16)));
         df2_precommitted_len.assign((size_t)max_slots, 0);
+        df2_committed_start.assign((size_t)max_slots, -1);
+        df2_committed_end.assign((size_t)max_slots, 0);
     }
     if (mtp.loaded) {
         d_mtp_e = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * (size_t)D * sizeof(__nv_bfloat16)));
@@ -2267,6 +2269,10 @@ void NemoChonkModel::execute_reset_cache_local(int slot_id) {
     if (df2.loaded) {
         df2.reset_slot(slot_id);
         if (slot_id < (int)df2_precommitted_len.size()) df2_precommitted_len[(size_t)slot_id] = 0;
+        if (slot_id < (int)df2_committed_start.size()) {
+            df2_committed_start[(size_t)slot_id] = -1;
+            df2_committed_end[(size_t)slot_id] = 0;
+        }
     }
     const int conv_state_len = cfg.gdp.conv_kernel_size - 1;
     const size_t q_bytes = (size_t)(tp_plan.gdp_h_local * cfg.gdp.qk_head_dim) * conv_state_len * sizeof(__nv_bfloat16);
@@ -2385,14 +2391,18 @@ void NemoChonkModel::execute_save_boundary_snapshot_local(int slot_id, int snap_
     } else {
         sn.mtp_valid = false;
     }
-    if (df2.loaded && !kv_pool_df2_k.empty()) {
+    const int c_start = (df2.loaded && slot_id < (int)df2_committed_start.size())
+        ? df2_committed_start[(size_t)slot_id] : -1;
+    const int c_end = (df2.loaded && slot_id < (int)df2_committed_end.size())
+        ? df2_committed_end[(size_t)slot_id] : 0;
+    if (df2.loaded && !kv_pool_df2_k.empty() && c_start >= 0 && c_end >= sn.pos) {
         const size_t df2_kv_dim = (size_t)df2.engine.tp_plan.kv_dim_local;
         for (int l = 0; l < df2.cfg.num_layers; ++l) {
             const int l_cap = df2.engine.layer_kv_cap[(size_t)l];
             const size_t slot_off = (size_t)slot_id * (size_t)l_cap * df2_kv_dim;
             const auto spans = nemochonk_plan_df2_ring_block_copies(
                 sl.block_table.data(), b_start, n_blocks, n_blocks, kKvBlockSize,
-                l_cap, df2.cfg.layer_window(l), num_kv_blocks, false);
+                l_cap, df2.cfg.layer_window(l), num_kv_blocks, false, c_start, c_end);
             for (const auto& sp : spans) {
                 const size_t copy_bytes = (size_t)sp.count * df2_kv_dim * sizeof(__nv_bfloat16);
                 nc_cuda_check(cudaMemcpyAsync(
@@ -2515,6 +2525,14 @@ void NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int sn
                     copy_bytes, cudaMemcpyDeviceToDevice, stream), "pc_rest_df2_v");
             }
         }
+        if (slot_id < (int)df2_committed_start.size()) {
+            const int swa = dspark_swa_window();
+            df2_committed_start[(size_t)slot_id] = (swa > 0) ? std::max(0, sn.pos - swa) : 0;
+            df2_committed_end[(size_t)slot_id] = sn.pos;
+        }
+    } else if (df2.loaded && slot_id < (int)df2_committed_start.size()) {
+        df2_committed_start[(size_t)slot_id] = -1;
+        df2_committed_end[(size_t)slot_id] = 0;
     }
     nc_cuda_check(cudaStreamSynchronize(stream), "pc_rest_sync");
 }
@@ -4308,6 +4326,12 @@ void NemoChonkModel::execute_df2_commit_local(int count, int start_pos, int slot
     if (aux_tok_offset < 0 || aux_tok_offset >= df2_aux_stride) return;
     count = std::min(count, df2_aux_stride - aux_tok_offset);
     if (count <= 0) return;
+    if (slot_id < (int)df2_committed_start.size()) {
+        nemochonk_df2_record_commit(
+            df2_committed_start[(size_t)slot_id],
+            df2_committed_end[(size_t)slot_id],
+            start_pos, count);
+    }
     df2.store_context_kv(d_aux_taps + (size_t)aux_tok_offset * (size_t)cfg.dim, df2_aux_stride, count, start_pos, slot_id);
 }
 

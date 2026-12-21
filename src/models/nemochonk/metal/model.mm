@@ -529,6 +529,8 @@ struct NemoChonkModel::Impl {
     int df2_max_ctx_cap = 256;
     std::vector<int> df2_layer_kv_cap;
     std::vector<int> df2_precommitted_len;
+    std::vector<int> df2_committed_start;
+    std::vector<int> df2_committed_end;
     std::vector<float> df2_sel_pv;
     MetalLinearWeight df2_fc;
     MetalLinearWeight df2_sel_hproj;
@@ -3097,6 +3099,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             impl->df2_top_v = impl->alloc_buf((size_t)blk * (size_t)dc.selector_top_k * sizeof(float));
             impl->df2_top_i = impl->alloc_buf((size_t)blk * (size_t)dc.selector_top_k * sizeof(int32_t));
             impl->df2_precommitted_len.assign((size_t)max_slots, 0);
+            impl->df2_committed_start.assign((size_t)max_slots, -1);
+            impl->df2_committed_end.assign((size_t)max_slots, 0);
 
             impl->df2_loaded = true;
             df2.loaded = true;
@@ -3854,6 +3858,8 @@ void NemoChonkModel::reset_cache(int slot_id) {
     }
     if (impl->df2_loaded && slot_id < (int)impl->df2_precommitted_len.size()) {
         impl->df2_precommitted_len[(size_t)slot_id] = 0;
+        impl->df2_committed_start[(size_t)slot_id] = -1;
+        impl->df2_committed_end[(size_t)slot_id] = 0;
         const int kv_dim = impl->df2_cfg.num_kv_heads * impl->df2_cfg.head_dim;
         for (int l = 0; l < impl->df2_cfg.num_layers; ++l) {
             const size_t slot_bytes = (size_t)impl->df2_layer_kv_cap[(size_t)l] * (size_t)kv_dim * 2u;
@@ -3953,14 +3959,18 @@ void NemoChonkModel::save_boundary_snapshot(int slot_id, int snap_id) {
         } else {
             sn.mtp_valid = false;
         }
-        if (impl->df2_loaded && !impl->kv_pool_df2_k.empty()) {
+        const int c_start = (impl->df2_loaded && slot_id < (int)impl->df2_committed_start.size())
+            ? impl->df2_committed_start[(size_t)slot_id] : -1;
+        const int c_end = (impl->df2_loaded && slot_id < (int)impl->df2_committed_end.size())
+            ? impl->df2_committed_end[(size_t)slot_id] : 0;
+        if (impl->df2_loaded && !impl->kv_pool_df2_k.empty() && c_start >= 0 && c_end >= sn.pos) {
             const size_t df2_row_bytes = (size_t)(impl->df2_cfg.num_kv_heads * impl->df2_cfg.head_dim) * 2u;
             for (int l = 0; l < impl->df2_cfg.num_layers; ++l) {
                 const int l_cap = impl->df2_layer_kv_cap[(size_t)l];
                 const size_t slot_off = (size_t)slot_id * (size_t)l_cap * df2_row_bytes;
                 const auto spans = nemochonk_plan_df2_ring_block_copies(
                     blk_tbl.data(), b_start, n_blocks, n_blocks, kKvBlockSize,
-                    l_cap, impl->df2_cfg.layer_window(l), num_kv_blocks, false);
+                    l_cap, impl->df2_cfg.layer_window(l), num_kv_blocks, false, c_start, c_end);
                 for (const auto& sp : spans) {
                     const size_t copy_bytes = (size_t)sp.count * df2_row_bytes;
                     [blit copyFromBuffer:impl->df2_k_cache[(size_t)l]
@@ -3997,6 +4007,8 @@ void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
     }
     if (impl->df2_loaded && slot_id < (int)impl->df2_precommitted_len.size()) {
         impl->df2_precommitted_len[(size_t)slot_id] = 0;
+        impl->df2_committed_start[(size_t)slot_id] = -1;
+        impl->df2_committed_end[(size_t)slot_id] = 0;
     }
 
     @autoreleasepool {
@@ -4091,6 +4103,14 @@ void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
                                     size:copy_bytes];
                 }
             }
+            if (slot_id < (int)impl->df2_committed_start.size()) {
+                const int swa = dspark_swa_window();
+                impl->df2_committed_start[(size_t)slot_id] = (swa > 0) ? std::max(0, sn.pos - swa) : 0;
+                impl->df2_committed_end[(size_t)slot_id] = sn.pos;
+            }
+        } else if (impl->df2_loaded && slot_id < (int)impl->df2_committed_start.size()) {
+            impl->df2_committed_start[(size_t)slot_id] = -1;
+            impl->df2_committed_end[(size_t)slot_id] = 0;
         }
         [blit endEncoding];
         impl->commit_and_wait(cb);
@@ -4694,6 +4714,12 @@ void NemoChonkModel::commit_dspark_context(int count, int start_pos, int slot_id
         if (aux_tok_offset < 0 || aux_tok_offset >= impl->df2_aux_stride) return;
         count = std::min(count, impl->df2_aux_stride - aux_tok_offset);
         if (count <= 0) return;
+        if (slot_id < (int)impl->df2_committed_start.size()) {
+            nemochonk_df2_record_commit(
+                impl->df2_committed_start[(size_t)slot_id],
+                impl->df2_committed_end[(size_t)slot_id],
+                start_pos, count);
+        }
 
         @autoreleasepool {
             const auto& dc = impl->df2_cfg;
@@ -4855,6 +4881,14 @@ void NemoChonkModel::commit_dspark_context_batch(
             commit_dspark_context(it.count, it.start_pos, it.slot_id, it.aux_off);
         }
         return;
+    }
+    for (const auto& it : items) {
+        if (it.slot_id < (int)impl->df2_committed_start.size()) {
+            nemochonk_df2_record_commit(
+                impl->df2_committed_start[(size_t)it.slot_id],
+                impl->df2_committed_end[(size_t)it.slot_id],
+                it.start_pos, it.count);
+        }
     }
 
     @autoreleasepool {
