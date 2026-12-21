@@ -224,8 +224,6 @@ struct NemoChonkRocmBoundarySnapshot {
     std::vector<__hip_bfloat16*> gdp_v_conv;
     std::vector<float*> gdp_ssm;
     __hip_bfloat16* mtp_last_hidden = nullptr;
-    std::vector<__hip_bfloat16*> df2_k_cache;
-    std::vector<__hip_bfloat16*> df2_v_cache;
 };
 
 class NemoChonkModel : public ModelBackend {
@@ -292,6 +290,8 @@ public:
     std::vector<uint8_t*> kv_pool_dsa_kv;
     uint8_t* kv_pool_mtp_idx_k = nullptr;
     uint8_t* kv_pool_mtp_kv = nullptr;
+    std::vector<__hip_bfloat16*> kv_pool_df2_k;
+    std::vector<__hip_bfloat16*> kv_pool_df2_v;
     std::vector<NemoChonkRocmBoundarySnapshot> snapshots;
     std::vector<std::vector<int32_t>> slot_block_table;
     std::vector<int> slot_prefilled_pos;

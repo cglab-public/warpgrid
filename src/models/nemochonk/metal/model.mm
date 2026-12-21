@@ -446,14 +446,14 @@ struct NemoChonkModel::Impl {
         std::vector<id<MTLBuffer>> gdp_qkv_conv;
         std::vector<id<MTLBuffer>> gdp_ssm;
         id<MTLBuffer> mtp_last_hidden = nil;
-        std::vector<id<MTLBuffer>> df2_k_cache;
-        std::vector<id<MTLBuffer>> df2_v_cache;
     };
 
     std::vector<id<MTLBuffer>> kv_pool_dsa_idx_k;
     std::vector<id<MTLBuffer>> kv_pool_dsa_kv;
     id<MTLBuffer> kv_pool_mtp_idx_k = nil;
     id<MTLBuffer> kv_pool_mtp_kv = nil;
+    std::vector<id<MTLBuffer>> kv_pool_df2_k;
+    std::vector<id<MTLBuffer>> kv_pool_df2_v;
     std::vector<MetalBoundarySnapshot> snapshots;
     std::vector<std::vector<int32_t>> slot_block_table;
     std::vector<int> slot_prefilled_pos;
@@ -3752,12 +3752,10 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             }
         }
         {
-            size_t df2_snap_bytes = 0;
+            size_t df2_kv_row_bytes = 0u;
             if (impl->df2_loaded) {
                 const size_t df2_kv_dim = (size_t)(impl->df2_cfg.num_kv_heads * impl->df2_cfg.head_dim);
-                for (int l = 0; l < impl->df2_cfg.num_layers; ++l) {
-                    df2_snap_bytes += 2u * (size_t)impl->df2_layer_kv_cap[(size_t)l] * df2_kv_dim * 2u;
-                }
+                df2_kv_row_bytes = (size_t)impl->df2_cfg.num_layers * 2u * df2_kv_dim * 2u;
             }
             const size_t free_budget_bytes = (safe_budget > impl->total_alloc_bytes)
                 ? (safe_budget - impl->total_alloc_bytes) : 0u;
@@ -3773,8 +3771,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             }
             const NemoChonkMetalPrefixCachePlan pc_plan = nemochonk_plan_metal_prefix_cache(
                 cfg, max_seq_len, max_slots, kKvBlockSize, kNcIndexerRowBytes, kNcKvRowBytes,
-                mtp.loaded, df2_snap_bytes, free_budget_bytes, impl->cold_plan.n_cold > 0,
-                env_snaps, env_prefix_gb);
+                mtp.loaded, 0u, free_budget_bytes, impl->cold_plan.n_cold > 0,
+                env_snaps, env_prefix_gb, df2_kv_row_bytes);
             if (pc_plan.num_snapshots > 0 && pc_plan.num_kv_blocks > 0) {
                 num_kv_blocks = pc_plan.num_kv_blocks;
                 num_snapshots = pc_plan.num_snapshots;
@@ -3792,6 +3790,16 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                     impl->kv_pool_mtp_idx_k = impl->alloc_buf((size_t)num_kv_blocks * blk_idx_bytes, false);
                     impl->kv_pool_mtp_kv = impl->alloc_buf((size_t)num_kv_blocks * blk_kv_bytes, false);
                 }
+                if (impl->df2_loaded) {
+                    const size_t df2_kv_dim = (size_t)(impl->df2_cfg.num_kv_heads * impl->df2_cfg.head_dim);
+                    const size_t blk_df2_bytes = (size_t)kKvBlockSize * df2_kv_dim * 2u;
+                    impl->kv_pool_df2_k.resize((size_t)impl->df2_cfg.num_layers);
+                    impl->kv_pool_df2_v.resize((size_t)impl->df2_cfg.num_layers);
+                    for (int l = 0; l < impl->df2_cfg.num_layers; ++l) {
+                        impl->kv_pool_df2_k[(size_t)l] = impl->alloc_buf((size_t)num_kv_blocks * blk_df2_bytes, false);
+                        impl->kv_pool_df2_v[(size_t)l] = impl->alloc_buf((size_t)num_kv_blocks * blk_df2_bytes, false);
+                    }
+                }
                 impl->snapshots.resize((size_t)num_snapshots);
                 for (int s = 0; s < num_snapshots; ++s) {
                     auto& sn = impl->snapshots[(size_t)s];
@@ -3806,16 +3814,6 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                     }
                     if (mtp.loaded) {
                         sn.mtp_last_hidden = impl->alloc_buf((size_t)D * 2u, false);
-                    }
-                    if (impl->df2_loaded) {
-                        const size_t df2_kv_dim = (size_t)(impl->df2_cfg.num_kv_heads * impl->df2_cfg.head_dim);
-                        sn.df2_k_cache.resize((size_t)impl->df2_cfg.num_layers);
-                        sn.df2_v_cache.resize((size_t)impl->df2_cfg.num_layers);
-                        for (int l = 0; l < impl->df2_cfg.num_layers; ++l) {
-                            const size_t lbytes = (size_t)impl->df2_layer_kv_cap[(size_t)l] * df2_kv_dim * 2u;
-                            sn.df2_k_cache[(size_t)l] = impl->alloc_buf(lbytes, false);
-                            sn.df2_v_cache[(size_t)l] = impl->alloc_buf(lbytes, false);
-                        }
                     }
                 }
                 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
@@ -3955,23 +3953,27 @@ void NemoChonkModel::save_boundary_snapshot(int slot_id, int snap_id) {
         } else {
             sn.mtp_valid = false;
         }
-        if (impl->df2_loaded && !sn.df2_k_cache.empty()) {
-            const size_t df2_kv_dim = (size_t)(impl->df2_cfg.num_kv_heads * impl->df2_cfg.head_dim);
+        if (impl->df2_loaded && !impl->kv_pool_df2_k.empty()) {
+            const size_t df2_row_bytes = (size_t)(impl->df2_cfg.num_kv_heads * impl->df2_cfg.head_dim) * 2u;
             for (int l = 0; l < impl->df2_cfg.num_layers; ++l) {
-                const size_t l_cap = (size_t)impl->df2_layer_kv_cap[(size_t)l];
-                const size_t slot_off = (size_t)slot_id * l_cap * df2_kv_dim * 2u;
-                const size_t copy_bytes = std::min((size_t)sn.pos, l_cap) * df2_kv_dim * 2u;
-                if (copy_bytes == 0u) continue;
-                [blit copyFromBuffer:impl->df2_k_cache[(size_t)l]
-                        sourceOffset:slot_off
-                            toBuffer:sn.df2_k_cache[(size_t)l]
-                   destinationOffset:0
-                                size:copy_bytes];
-                [blit copyFromBuffer:impl->df2_v_cache[(size_t)l]
-                        sourceOffset:slot_off
-                            toBuffer:sn.df2_v_cache[(size_t)l]
-                   destinationOffset:0
-                                size:copy_bytes];
+                const int l_cap = impl->df2_layer_kv_cap[(size_t)l];
+                const size_t slot_off = (size_t)slot_id * (size_t)l_cap * df2_row_bytes;
+                const auto spans = nemochonk_plan_df2_ring_block_copies(
+                    blk_tbl.data(), b_start, n_blocks, n_blocks, kKvBlockSize,
+                    l_cap, impl->df2_cfg.layer_window(l), num_kv_blocks, false);
+                for (const auto& sp : spans) {
+                    const size_t copy_bytes = (size_t)sp.count * df2_row_bytes;
+                    [blit copyFromBuffer:impl->df2_k_cache[(size_t)l]
+                            sourceOffset:slot_off + (size_t)sp.ring_tok * df2_row_bytes
+                                toBuffer:impl->kv_pool_df2_k[(size_t)l]
+                       destinationOffset:(size_t)sp.pool_tok * df2_row_bytes
+                                    size:copy_bytes];
+                    [blit copyFromBuffer:impl->df2_v_cache[(size_t)l]
+                            sourceOffset:slot_off + (size_t)sp.ring_tok * df2_row_bytes
+                                toBuffer:impl->kv_pool_df2_v[(size_t)l]
+                       destinationOffset:(size_t)sp.pool_tok * df2_row_bytes
+                                    size:copy_bytes];
+                }
             }
             sn.df2_valid = true;
         } else {
@@ -4067,23 +4069,27 @@ void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
         } else {
             sf.mtp_context_valid = false;
         }
-        if (impl->df2_loaded && sn.df2_valid && !sn.df2_k_cache.empty()) {
-            const size_t df2_kv_dim = (size_t)(impl->df2_cfg.num_kv_heads * impl->df2_cfg.head_dim);
+        if (impl->df2_loaded && sn.df2_valid && !impl->kv_pool_df2_k.empty()) {
+            const size_t df2_row_bytes = (size_t)(impl->df2_cfg.num_kv_heads * impl->df2_cfg.head_dim) * 2u;
             for (int l = 0; l < impl->df2_cfg.num_layers; ++l) {
-                const size_t l_cap = (size_t)impl->df2_layer_kv_cap[(size_t)l];
-                const size_t slot_off = (size_t)slot_id * l_cap * df2_kv_dim * 2u;
-                const size_t copy_bytes = std::min((size_t)sn.pos, l_cap) * df2_kv_dim * 2u;
-                if (copy_bytes == 0u) continue;
-                [blit copyFromBuffer:sn.df2_k_cache[(size_t)l]
-                        sourceOffset:0
-                            toBuffer:impl->df2_k_cache[(size_t)l]
-                   destinationOffset:slot_off
-                                size:copy_bytes];
-                [blit copyFromBuffer:sn.df2_v_cache[(size_t)l]
-                        sourceOffset:0
-                            toBuffer:impl->df2_v_cache[(size_t)l]
-                   destinationOffset:slot_off
-                                size:copy_bytes];
+                const int l_cap = impl->df2_layer_kv_cap[(size_t)l];
+                const size_t slot_off = (size_t)slot_id * (size_t)l_cap * df2_row_bytes;
+                const auto spans = nemochonk_plan_df2_ring_block_copies(
+                    blk_tbl.data(), 0, n_blocks, n_blocks, kKvBlockSize,
+                    l_cap, impl->df2_cfg.layer_window(l), num_kv_blocks, true);
+                for (const auto& sp : spans) {
+                    const size_t copy_bytes = (size_t)sp.count * df2_row_bytes;
+                    [blit copyFromBuffer:impl->kv_pool_df2_k[(size_t)l]
+                            sourceOffset:(size_t)sp.pool_tok * df2_row_bytes
+                                toBuffer:impl->df2_k_cache[(size_t)l]
+                       destinationOffset:slot_off + (size_t)sp.ring_tok * df2_row_bytes
+                                    size:copy_bytes];
+                    [blit copyFromBuffer:impl->kv_pool_df2_v[(size_t)l]
+                            sourceOffset:(size_t)sp.pool_tok * df2_row_bytes
+                                toBuffer:impl->df2_v_cache[(size_t)l]
+                       destinationOffset:slot_off + (size_t)sp.ring_tok * df2_row_bytes
+                                    size:copy_bytes];
+                }
             }
         }
         [blit endEncoding];
