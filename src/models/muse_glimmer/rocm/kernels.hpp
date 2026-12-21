@@ -58,7 +58,9 @@ void launch_mg_nvfp4_gemv(
     int M,
     int N,
     int K,
-    hipStream_t stream);
+    hipStream_t stream,
+    float* splitk_scratch = nullptr,
+    size_t splitk_scratch_floats = 0);
 
 void launch_mg_nvfp4_gemv_qkvg(
     const __hip_bfloat16* x,
