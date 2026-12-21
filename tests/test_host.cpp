@@ -27385,6 +27385,30 @@ int main(int argc, char** argv) {
         ink::nemochonk_df2_record_commit(g_s, g_e, 8192, 4096);
         EXPECT_EQ(g_s, 8192);
         EXPECT_EQ(g_e, 12288);
+
+        std::vector<int32_t> unaligned_tbl(128);
+        for (int i = 0; i < 128; ++i) unaligned_tbl[(size_t)i] = i;
+        std::vector<int32_t> unaligned_pool(128u * ink::kKvBlockSize, -1);
+        std::vector<int32_t> unaligned_ring((size_t)l_cap, -1);
+        for (int p = 4097; p < 8192; ++p) unaligned_ring[(size_t)(p % l_cap)] = p;
+        for (const auto& sp : ink::nemochonk_plan_df2_ring_block_copies(
+                 unaligned_tbl.data(), 0, 128, 128, ink::kKvBlockSize, l_cap, 4095, 128, false, 4097, 8192)) {
+            for (int k = 0; k < sp.count; ++k) {
+                unaligned_pool[(size_t)(sp.pool_tok + k)] = unaligned_ring[(size_t)(sp.ring_tok + k)];
+            }
+        }
+        EXPECT_EQ(unaligned_pool[4096], -1);
+        EXPECT_EQ(unaligned_pool[4097], 4097);
+        std::vector<int32_t> unaligned_out((size_t)l_cap, -1);
+        for (const auto& sp : ink::nemochonk_plan_df2_ring_block_copies(
+                 unaligned_tbl.data(), 0, 128, 128, ink::kKvBlockSize, l_cap, 4095, 128, true)) {
+            for (int k = 0; k < sp.count; ++k) {
+                unaligned_out[(size_t)(sp.ring_tok + k)] = unaligned_pool[(size_t)(sp.pool_tok + k)];
+            }
+        }
+        for (int p = 4097; p < 8192; ++p) {
+            EXPECT_EQ(unaligned_out[(size_t)(p % l_cap)], p);
+        }
     });
     run_test("nemochonk_radix_cross_slot_prefix_sharing", []() {
         ink::RadixPrefixCache pc;

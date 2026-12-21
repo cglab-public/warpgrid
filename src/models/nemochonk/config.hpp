@@ -1492,6 +1492,7 @@ inline std::vector<NemoChonkDf2RingCopySpan> nemochonk_plan_df2_ring_block_copie
         ? ((total_pos - layer_kv_cap + kv_block_size - 1) / kv_block_size)
         : 0;
     int lo = std::max({0, b_start, live_b_start});
+    int min_tok = 0;
     if (is_restore) {
         const int need_toks = (layer_window > 0) ? std::min(layer_kv_cap, layer_window) : layer_kv_cap;
         const int win_b_start = (total_pos > need_toks)
@@ -1503,8 +1504,8 @@ inline std::vector<NemoChonkDf2RingCopySpan> nemochonk_plan_df2_ring_block_copie
         if (committed_start < 0 || eff_end < total_pos) {
             return spans;
         }
-        const int commit_b_start = (committed_start + kv_block_size - 1) / kv_block_size;
-        lo = std::max(lo, commit_b_start);
+        min_tok = std::max(0, committed_start);
+        lo = std::max(lo, min_tok / kv_block_size);
     }
     auto emit_span = [&](int ring_tok, int pool_tok, int count) {
         if (count <= 0) return;
@@ -1521,9 +1522,12 @@ inline std::vector<NemoChonkDf2RingCopySpan> nemochonk_plan_df2_ring_block_copie
     for (int b = lo; b < clamped_end; ++b) {
         const int32_t phys = block_table[b];
         if (phys < 0 || phys >= num_kv_blocks) continue;
-        int rem = kv_block_size;
-        int cur_ring = (b * kv_block_size) % layer_kv_cap;
-        int cur_pool = phys * kv_block_size;
+        const int blk_pos0 = b * kv_block_size;
+        const int in_blk_off = (!is_restore && min_tok > blk_pos0) ? (min_tok - blk_pos0) : 0;
+        if (in_blk_off >= kv_block_size) continue;
+        int rem = kv_block_size - in_blk_off;
+        int cur_ring = (blk_pos0 + in_blk_off) % layer_kv_cap;
+        int cur_pool = phys * kv_block_size + in_blk_off;
         while (rem > 0) {
             const int take = std::min(rem, layer_kv_cap - cur_ring);
             emit_span(cur_ring, cur_pool, take);
