@@ -7965,11 +7965,11 @@ int main() {
     test_qwen4_rocm_kernels_parity();
     if (prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0) {
         test_gfx1100_moe_prefill();
-        test_gfx1100_moe_decode();
         test_gfx1100_decode_experts();
         test_gfx1100_long_qsa();
-        test_gfx1100_decode_attention();
         test_gfx1100_decode_kv();
+        test_gfx1100_moe_decode();
+        test_gfx1100_decode_attention();
     }
     test_qwen4_rocm_wave5_fused_parity();
     test_inkling_mi350x_optimizations(prop.warpSize == 64);

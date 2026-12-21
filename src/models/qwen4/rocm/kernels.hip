@@ -4120,6 +4120,8 @@ __global__ void qwen4_sparse_attn_gqa8_gfx950_kernel(
 #endif
 }
 
+#include "attn_decode_gfx1100.hiph"
+
 // One block per selected four-token group. Fetch both BF16 planes directly
 // from mapped RAM, keeping the absolute offsets expected by sparse attention.
 // The last group can include the token just written by QK prep. Never read
@@ -4139,8 +4141,6 @@ __global__ void qwen4_gather_kv_gfx1100_kernel(
     stage_k[j] = k;
     stage_v[j] = v;
 }
-
-#include "attn_decode_gfx1100.hiph"
 
 void launch_qwen4_sparse_attn(
     const __hip_bfloat16* q, const __hip_bfloat16* gate,
@@ -4197,21 +4197,17 @@ void launch_qwen4_sparse_attn(
                            reinterpret_cast<const uint4*>(history->k), reinterpret_cast<const uint4*>(history->v),
                            reinterpret_cast<uint4*>(k_cache), reinterpret_cast<uint4*>(v_cache));
     }
-    if (T == 1 && start_pos >= 31 && Hq == gfx1100_attn::heads && Hkv == gfx1100_attn::kv_heads &&
-        head_dim == gfx1100_attn::dim && compress_ratio == 4 && budget == gfx1100_attn::budget &&
-        decode_scratch.size() >= gfx1100_attn::scratch_floats &&
-        reinterpret_cast<uintptr_t>(decode_scratch.data()) % alignof(uint4) == 0 && q4_host_is_gfx1100()) {
-        const char* setting = std::getenv("WARPGRID_Q4_ATTN_DECODE");
-        if (!setting || std::atoi(setting) != 0) {
-            gfx1100_attn::launch(q, gate, k_cache, v_cache, sel_ptr, out,
-                                 start_pos + 1, decode_scratch.data(), stream);
-            return;
-        }
-    }
     if (head_dim == 256 && compress_ratio == 4 && Hq == Hkv * 8 && q4_host_is_gfx950() && T >= 16) {
         hipLaunchKernelGGL(qwen4_sparse_attn_gqa8_gfx950_kernel, dim3(T, Hkv), dim3(256), 0, stream,
                            q, gate, k_cache, v_cache, sel_ptr, out,
                            start_pos, Hq, Hkv, compress_ratio, group_budget);
+    } else if (T == 1 && start_pos >= 31 && Hq == gfx1100_attn::heads && Hkv == gfx1100_attn::kv_heads &&
+               head_dim == gfx1100_attn::dim && compress_ratio == 4 && budget == gfx1100_attn::budget &&
+               decode_scratch.size() >= gfx1100_attn::scratch_floats &&
+               reinterpret_cast<uintptr_t>(decode_scratch.data()) % alignof(uint4) == 0 &&
+               q4_host_is_gfx1100() && q4_gfx1100_enabled("WARPGRID_Q4_ATTN_DECODE")) {
+        gfx1100_attn::launch(q, gate, k_cache, v_cache, sel_ptr, out,
+                             start_pos + 1, decode_scratch.data(), stream);
     } else if (head_dim == 256 && compress_ratio == 4 && Hq == Hkv * 8) {
         hipLaunchKernelGGL(qwen4_sparse_attn_gqa8_kernel, dim3(T, Hkv), dim3(256), 0, stream,
                            q, gate, k_cache, v_cache, sel_ptr, out,
