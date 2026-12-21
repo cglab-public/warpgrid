@@ -54,12 +54,58 @@ struct SlotTelemetry {
 };
 
 inline std::string trim_utf8_tail(const std::string& s, size_t max_bytes = 256) {
-    if (s.size() <= max_bytes) return s;
-    size_t start = s.size() - max_bytes;
+    size_t start = (s.size() > max_bytes) ? (s.size() - max_bytes) : 0;
     while (start < s.size() && (static_cast<unsigned char>(s[start]) & 0xC0) == 0x80) {
         ++start;
     }
-    return s.substr(start);
+    std::string out;
+    out.reserve(s.size() - start);
+    for (size_t i = start; i < s.size(); ) {
+        unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 < 0x80) {
+            out.push_back(static_cast<char>(b0));
+            ++i;
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= s.size()) break;
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            if ((b1 & 0xC0) == 0x80) {
+                out.append(s, i, 2);
+                i += 2;
+            } else {
+                ++i;
+            }
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (i + 2 >= s.size()) break;
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            bool valid = ((b1 & 0xC0) == 0x80) && ((b2 & 0xC0) == 0x80) &&
+                         !(b0 == 0xE0 && b1 < 0xA0) &&
+                         !(b0 == 0xED && b1 >= 0xA0);
+            if (valid) {
+                out.append(s, i, 3);
+                i += 3;
+            } else {
+                ++i;
+            }
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (i + 3 >= s.size()) break;
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            bool valid = ((b1 & 0xC0) == 0x80) && ((b2 & 0xC0) == 0x80) && ((b3 & 0xC0) == 0x80) &&
+                         !(b0 == 0xF0 && b1 < 0x90) &&
+                         !(b0 == 0xF4 && b1 >= 0x90);
+            if (valid) {
+                out.append(s, i, 4);
+                i += 4;
+            } else {
+                ++i;
+            }
+        } else {
+            ++i;
+        }
+    }
+    return out;
 }
 
 inline std::string format_log_snippet(const std::string& s, size_t max_bytes = 160) {
@@ -292,6 +338,8 @@ struct ColdMoeMetrics {
     uint64_t nvme_bytes_read = 0;
     uint64_t graph_replays = 0;
     uint64_t graph_replays_suppressed = 0;
+    uint64_t graph_segments_resumed = 0;
+    uint64_t graph_replay_layers = 0;
 
     template<class Stats>
     void set_tier_stats(const Stats& stats) {
@@ -787,6 +835,8 @@ public:
             jc["nvme_bytes_read"] = json::Value{json::Value::Number, false, (double)cm.nvme_bytes_read};
             jc["graph_replays"] = json::Value{json::Value::Number, false, (double)cm.graph_replays};
             jc["graph_replays_suppressed"] = json::Value{json::Value::Number, false, (double)cm.graph_replays_suppressed};
+            jc["graph_segments_resumed"] = json::Value{json::Value::Number, false, (double)cm.graph_segments_resumed};
+            jc["graph_replay_layers"] = json::Value{json::Value::Number, false, (double)cm.graph_replay_layers};
         }
 
         {
@@ -986,6 +1036,8 @@ public:
         counter("warpgrid_cold_moe_nvme_bytes_read_total", "Cold-MoE NVMe expert bytes read from storage.", cm.nvme_bytes_read);
         counter("warpgrid_cold_moe_graph_replays_total", "Cold-MoE CUDA Graph forward replays triggered by uncached cold misses.", cm.graph_replays);
         counter("warpgrid_cold_moe_graph_replays_suppressed_total", "Cold-MoE CUDA Graph forward steps hitting dynamic VRAM cache with zero replay.", cm.graph_replays_suppressed);
+        counter("warpgrid_cold_moe_graph_segments_resumed_total", "Cold-MoE CUDA Graph segments resumed after eager replay of a missed segment.", cm.graph_segments_resumed);
+        counter("warpgrid_cold_moe_graph_replay_layers_total", "Cold-MoE transformer layers executed eagerly during segmented graph replay.", cm.graph_replay_layers);
         if (s.profile_set) {
             o << "# HELP warpgrid_runtime_info Static runtime profile (labels only).\n"
               << "# TYPE warpgrid_runtime_info gauge\n"

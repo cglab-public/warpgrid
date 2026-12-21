@@ -477,9 +477,14 @@ public:
         close_all();
         namespace fs = std::filesystem;
         const fs::path dir_path(model_dir);
-        const fs::path index_path = dir_path / "model.safetensors.index.json";
-
+        fs::path index_path = dir_path / "model.safetensors.index.json";
         std::error_code ec;
+        if (!fs::is_regular_file(index_path, ec)) {
+            fs::path consolidated = dir_path / "consolidated.safetensors.index.json";
+            if (fs::is_regular_file(consolidated, ec)) {
+                index_path = consolidated;
+            }
+        }
         if (fs::is_regular_file(index_path, ec)) {
             try {
                 std::ifstream f(index_path);
@@ -601,6 +606,18 @@ public:
     const TensorMeta& get(const std::string& name) const { return info(name); }
 
     size_t shard_count() const { return shards_.size(); }
+
+    struct TensorFileSpan {
+        size_t shard_idx = 0;
+        off_t file_offset = 0;
+        size_t nbytes = 0;
+    };
+
+    TensorFileSpan tensor_file_span(const std::string& name) const {
+        const auto& m = info(name);
+        const auto& sh = shards_.at(m.shard_idx);
+        return {m.shard_idx, static_cast<off_t>(sh.data_base + m.offset), m.nbytes};
+    }
     const std::unordered_map<std::string, TensorMeta>& tensors() const { return meta_; }
 
     size_t total_file_bytes() const {

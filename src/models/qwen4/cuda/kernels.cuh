@@ -699,6 +699,10 @@ void launch_qwen4_bf16_gemm_small_mn(
     const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
     int M, int N, int K, cudaStream_t stream);
 
+void launch_qwen4_bf16_gemm_small_m_wide(
+    const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
+    int M, int N, int K, cudaStream_t stream);
+
 // Clean, zero-spill general-purpose NVFP4 W4A16 GEMM with explicit gscale for all M >= 1
 // SPEC-15A.3: optional split_row/gscale2 supports zero-copy U8 dual-gscale stacked projections.
 void launch_qwen4_nvfp4_gs_gemm(
@@ -961,6 +965,33 @@ void launch_qwen4_moe_q2_prefill(
     __nv_bfloat16* out, int T, int E, int D, int inter, int K,
     cudaStream_t stream,
     int e_start = 0, int e_count = -1);
+
+void launch_qwen4_moe_fp8_b128(
+    const __nv_bfloat16* x,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const uint8_t* w_gate, const float* w_gate_sc,
+    const uint8_t* w_up,   const float* w_up_sc,
+    const uint8_t* w_down, const float* w_down_sc,
+    __nv_bfloat16* act_buf,
+    __nv_bfloat16* out,
+    int T, int D, int inter, int K,
+    cudaStream_t stream,
+    int e_start = 0, int e_count = -1);
+
+void launch_qwen4_moe_fp8_b128_prefill(
+    const __nv_bfloat16* x,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const uint8_t* w_gate, const float* w_gate_sc,
+    const uint8_t* w_up,   const float* w_up_sc,
+    const uint8_t* w_down, const float* w_down_sc,
+    int32_t* d_exp_counts, int32_t* d_exp_offsets, int32_t* d_exp_cursors,
+    int32_t* d_sorted_tk, int32_t* d_tk_to_sorted,
+    __nv_bfloat16* d_x_sorted, __nv_bfloat16* act_buf, __nv_bfloat16* d_down_sorted,
+    __nv_bfloat16* out, int T, int E, int D, int inter, int K,
+    cudaStream_t stream,
+    int e_start = 0, int e_count = -1, bool use_fp8_tc = false);
 
 // Tiered 3-Tier Hybrid MoE (VRAM LFU pool / PCIe-staged slots) for Q3_G32_SYM_FP8 & NVFP4
 struct Qwen4TieredOffsets {

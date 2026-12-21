@@ -3,11 +3,13 @@
 #include "auth.hpp"
 #include "dashboard_html.hpp"
 #include "json.hpp"
+#include "reap_profile.hpp"
 #include "telemetry.hpp"
 #include "tokenizer.hpp"
 #ifndef _WIN32
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -61,7 +63,7 @@ inline std::string format_health_json(bool healthy, const std::string& error = "
     return out;
 }
 
-inline constexpr int kMaxDraftTokens = 8;
+inline constexpr int kMaxDraftTokens = 16;
 
 struct RequestErrorInfo {
     std::string message;
@@ -137,6 +139,50 @@ struct RequestTelemetryInput {
 
 // Shared HTTP/SSE transport, authentication, CORS, observability routes, and
 // socket lifecycle base class for OpenAIServer<ModelT> and DeepSeekOpenAIServer.
+inline bool validate_chat_request_params(const json::Value& req, std::string& out_err, std::string& out_param) {
+    out_err.clear();
+    out_param.clear();
+    if (!req.contains("messages") || !req["messages"].is_array() || req["messages"].arr.empty()) {
+        out_err = "'messages' must be a non-empty array";
+        out_param = "messages";
+        return false;
+    }
+    for (const char* key : {"max_tokens", "max_completion_tokens"}) {
+        if (req.contains(key) && req[key].type != json::Value::Null) {
+            if (!req[key].is_number() || req[key].as_double(0.0) < 1.0) {
+                out_err = std::string("'") + key + "' must be an integer >= 1";
+                out_param = key;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline int resolve_requested_max_tokens(const json::Value& req, int max_seq_len) {
+    const int fallback = std::max(1, max_seq_len);
+    if (req.contains("max_tokens") && req["max_tokens"].is_number()) {
+        return req["max_tokens"].as_int(fallback);
+    }
+    if (req.contains("max_completion_tokens") && req["max_completion_tokens"].is_number()) {
+        return req["max_completion_tokens"].as_int(fallback);
+    }
+    return fallback;
+}
+
+inline bool parse_bind_ipv4_address(const std::string& host, uint32_t& out_addr, std::string& out_err) {
+    out_err.clear();
+    const char* candidate = host.empty() ? "0.0.0.0"
+                          : (host == "localhost" ? "127.0.0.1" : host.c_str());
+    in_addr parsed{};
+    if (::inet_pton(AF_INET, candidate, &parsed) != 1) {
+        out_err = "invalid IPv4 bind address for --host: '" + host + "'";
+        return false;
+    }
+    out_addr = parsed.s_addr;
+    return true;
+}
+
 class HttpServerBase {
 public:
     static constexpr int kDefaultMaxConcurrentConnections = 256;
@@ -159,6 +205,7 @@ protected:
 
     std::string served_name_;
     int port_;
+    std::string bind_host_ = "127.0.0.1";
     std::string api_key_;
     bool dashboard_enabled_ = false;
     std::string dashboard_cors_origin_;
@@ -168,6 +215,7 @@ protected:
 
     // Fail-closed GPU/worker health state
     std::atomic<bool> healthy_{true};
+    std::atomic<bool> draining_{false};
     mutable std::mutex health_mu_;
     std::string unhealthy_reason_;
 
@@ -249,6 +297,14 @@ public:
         join_client_threads();
     }
 
+    void set_bind_host(std::string host) {
+        bind_host_ = host.empty() ? std::string("127.0.0.1") : std::move(host);
+    }
+
+    const std::string& bind_host() const {
+        return bind_host_;
+    }
+
     void set_max_connections(int max_conn) {
         std::lock_guard<std::mutex> lk(conn_mu_);
         max_connections_ = std::clamp(max_conn, 1, kMaxConfigurableConnections);
@@ -315,6 +371,27 @@ public:
     std::string unhealthy_reason() const {
         std::lock_guard<std::mutex> lk(health_mu_);
         return unhealthy_reason_;
+    }
+
+    bool is_draining() const {
+        return draining_.load(std::memory_order_acquire);
+    }
+
+    void begin_drain(const std::string& reason = "server draining") {
+        draining_.store(true, std::memory_order_release);
+        mark_unhealthy(reason.empty() ? "server draining" : reason);
+    }
+
+    void request_graceful_shutdown(const std::string& reason = "server shutting down",
+                                   int drain_grace_ms = 5000) {
+        begin_drain(reason);
+        if (drain_grace_ms > 0) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(drain_grace_ms);
+            while (active_connections() > 0 && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }
+        request_stop();
     }
 
     void request_stop() {
@@ -502,9 +579,12 @@ public:
         choice["message"] = std::move(msg);
         choice["finish_reason"] = json::Value{json::Value::String, false, 0, finish_reason};
 
+        const auto created_sec = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
         json::Value resp;
         resp["id"] = json::Value{json::Value::String, false, 0, "chatcmpl-warpgrid"};
         resp["object"] = json::Value{json::Value::String, false, 0, "chat.completion"};
+        resp["created"] = json::Value{json::Value::Number, false, static_cast<double>(created_sec)};
         resp["model"] = json::Value{json::Value::String, false, 0, served_name};
         resp["choices"].type = json::Value::Array;
         resp["choices"].arr.push_back(std::move(choice));
@@ -536,11 +616,17 @@ public:
 #endif
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
+        uint32_t bind_addr = static_cast<uint32_t>(INADDR_ANY);
+        std::string bind_err;
+        if (!parse_bind_ipv4_address(bind_host_, bind_addr, bind_err)) {
+            close_fd(sfd);
+            throw std::runtime_error(bind_err);
+        }
+        addr.sin_addr.s_addr = bind_addr;
         addr.sin_port = htons(static_cast<uint16_t>(port_));
         if (::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
             close_fd(sfd);
-            throw std::runtime_error("bind failed on port " + std::to_string(port_));
+            throw std::runtime_error("bind failed on " + bind_host_ + ":" + std::to_string(port_));
         }
         ::listen(sfd, 128);
         {
@@ -564,6 +650,8 @@ public:
 #endif
                 continue;
             }
+            int nodelay = 1;
+            ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 #ifdef SO_NOSIGPIPE
             int nosig = 1;
             ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
@@ -793,7 +881,7 @@ protected:
         size_t header_end = std::string::npos;
         size_t content_len = 0;
         size_t expected_total = 0;
-        std::string method, path;
+        std::string method, path, query;
 
         while (true) {
             size_t to_read = sizeof(tmp);
@@ -829,6 +917,7 @@ protected:
                     std::string_view hdrs(buf.data(), header_end);
                     std::string_view req_line = hdrs.substr(0, hdrs.find("\r\n"));
                     bool valid_req_line = parse_request_line(req_line, method, path);
+                    query = valid_req_line ? parse_request_query(req_line) : std::string();
                     if (!valid_req_line) {
                         metrics_.on_request_error();
                         send_json(fd, 400,
@@ -922,6 +1011,8 @@ protected:
             send_json(fd, 200, metrics_.format_status_json(), cors);
         } else if (method == "GET" && path == "/metrics") {
             send_text(fd, 200, "text/plain; version=0.0.4; charset=utf-8", metrics_.format_prometheus(), cors);
+        } else if (method == "GET" && path == "/reap_profile") {
+            handle_reap_profile(fd, parse_reap_reset_query(query), cors);
         } else if (method == "GET" && path == "/v1/models") {
             send_json(fd, 200,
                       "{\"object\":\"list\",\"data\":[{\"id\":" + json::escape_str(served_name_) + ",\"object\":\"model\"}]}",
@@ -948,9 +1039,69 @@ protected:
     }
 
     virtual void handle_chat(socket_t fd, const json::Value& req) = 0;
+    virtual void handle_reap_profile(socket_t fd, bool reset, const std::string& cors) {
+        (void)reset;
+        send_json(fd, 404, "{\"error\":\"reap profiling not enabled\"}", cors);
+    }
     virtual void on_before_start() {}
     virtual void on_request_stop() {}
     virtual void log_listening() const = 0;
+};
+
+namespace detail {
+inline std::atomic<int>& shutdown_signal_slot() {
+    static std::atomic<int> sig{0};
+    return sig;
+}
+inline void shutdown_signal_handler(int signo) {
+    shutdown_signal_slot().store(signo != 0 ? signo : SIGTERM, std::memory_order_relaxed);
+}
+}
+
+inline int shutdown_signal_received() {
+    return detail::shutdown_signal_slot().load(std::memory_order_acquire);
+}
+
+inline void reset_shutdown_signal() {
+    detail::shutdown_signal_slot().store(0, std::memory_order_release);
+}
+
+inline void trigger_shutdown_signal_for_test(int signo) {
+    detail::shutdown_signal_slot().store(signo, std::memory_order_release);
+}
+
+inline void install_shutdown_signal_handlers() {
+    std::signal(SIGTERM, detail::shutdown_signal_handler);
+    std::signal(SIGINT, detail::shutdown_signal_handler);
+}
+
+class SignalShutdownGuard {
+    HttpServerBase& server_;
+    std::atomic<bool> done_{false};
+    std::thread watcher_;
+
+public:
+    explicit SignalShutdownGuard(HttpServerBase& server) : server_(server) {
+        install_shutdown_signal_handlers();
+        watcher_ = std::thread([this]() {
+            while (!done_.load(std::memory_order_acquire)) {
+                int sig = shutdown_signal_received();
+                if (sig != 0) {
+                    const char* name = (sig == SIGINT) ? "SIGINT" : "SIGTERM";
+                    fprintf(stderr, "[warpgrid] Received %s — draining (/health -> 503) and shutting down...\n", name);
+                    fflush(stderr);
+                    server_.request_graceful_shutdown(std::string("server draining (") + name + ")");
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        });
+    }
+
+    ~SignalShutdownGuard() {
+        done_.store(true, std::memory_order_release);
+        if (watcher_.joinable()) watcher_.join();
+    }
 };
 
 // Shared UTF-8-safe incremental SSE delta writer + keepalive tracker.

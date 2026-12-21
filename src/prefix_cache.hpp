@@ -636,12 +636,17 @@ inline double vcap_prior_round_cost_ms(int batch_size, int L, int max_seq_pos = 
 
 class VcapCostTracker {
     AdaptiveKLatencyTracker tracker_;
+    double prior_scale_ = 1.0;
 public:
     explicit VcapCostTracker(double alpha = AdaptiveKLatencyTracker::kDefaultAlpha)
         : tracker_(alpha) {}
 
     double alpha() const { return tracker_.alpha(); }
-    void reset() { tracker_.reset(); }
+    double prior_scale() const { return prior_scale_; }
+    void reset() {
+        tracker_.reset();
+        prior_scale_ = 1.0;
+    }
 
     bool has_entry(int batch_size, int L, int max_seq_pos = 0) const {
         int total_rows = std::max(1, batch_size) * std::max(1, L);
@@ -650,14 +655,21 @@ public:
 
     double cost_ms(int batch_size, int L, int max_seq_pos = 0, int tp_size = 1) const {
         int total_rows = std::max(1, batch_size) * std::max(1, L);
-        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size);
+        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size) * prior_scale_;
         return tracker_.estimate_ms(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), prior);
     }
 
     double observe(int batch_size, int L, int max_seq_pos, double measured_ms, int tp_size = 1) {
         int total_rows = std::max(1, batch_size) * std::max(1, L);
-        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size);
-        return tracker_.observe(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), measured_ms, prior);
+        double raw_prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size);
+        double prior = raw_prior * prior_scale_;
+        double est = tracker_.observe(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), measured_ms, prior);
+        if (measured_ms > 0.0 && std::isfinite(measured_ms) && raw_prior > 0.0) {
+            double ratio = std::clamp(measured_ms / raw_prior, 0.1, 20.0);
+            double a = tracker_.alpha();
+            prior_scale_ = (1.0 - a) * prior_scale_ + a * ratio;
+        }
+        return est;
     }
 };
 
@@ -1144,6 +1156,19 @@ inline int compute_common_prefix_pages(
     return (common >= 4) ? common : 0;
 }
 
+inline bool can_resume_dspark_in_place(
+    int slot_start, int slot_written, int cached_tokens, int plen, int df2_swa, int df2_cap) {
+    if (cached_tokens == 0) return true;
+    if (df2_swa > 0 && (plen - cached_tokens) >= df2_swa) return true;
+    if (slot_start < 0 || slot_written < cached_tokens) return false;
+    int need_start = (df2_swa > 0) ? std::max(0, cached_tokens - df2_swa) : 0;
+    if (slot_start > need_start) return false;
+    if (slot_written == cached_tokens) return true;
+    if (df2_swa <= 0) return true;
+    int eff_cap = std::max(df2_swa, df2_cap);
+    return slot_written <= eff_cap || (slot_written - cached_tokens) <= (eff_cap - df2_swa);
+}
+
 struct SlotPrefixSelection {
     int slot_id = -1;
     int hit_tokens = 0;
@@ -1393,6 +1418,25 @@ public:
         return victim;
     }
 
+    void set_min_valid_swa(int slot_id, int pos) {
+        if (slot_id < 0 || slot_id >= max_slots_ || pos <= 0) return;
+        if (pos > min_valid_swa_[(size_t)slot_id]) min_valid_swa_[(size_t)slot_id] = pos;
+    }
+
+    int slot_min_valid_swa(int slot_id) const {
+        if (slot_id < 0 || slot_id >= max_slots_) return 0;
+        return min_valid_swa_[(size_t)slot_id];
+    }
+
+    bool slot_swa_complete(int slot_id, int len = -1) const {
+        if (slot_id < 0 || slot_id >= max_slots_) return false;
+        int mvs = min_valid_swa_[(size_t)slot_id];
+        if (mvs <= 0) return true;
+        int valid_len = (len >= 0) ? len : (int)tokens_[(size_t)slot_id].size();
+        int earliest = (sliding_window_ > 0) ? std::max(0, valid_len - sliding_window_) : 0;
+        return earliest >= mvs;
+    }
+
     void restore_slot(int slot_id, const std::vector<int32_t>& toks) {
         if (slot_id < 0 || slot_id >= max_slots_) return;
         tokens_[(size_t)slot_id] = toks;
@@ -1403,5 +1447,49 @@ public:
         last_touch_[(size_t)slot_id] = ++clock_;
     }
 };
+
+struct ExactDecoderSuffixPlan {
+    int chunk_len = 0;
+    bool encoder_only = false;
+    int suffix_origin = 0;
+};
+
+inline int exact_decoder_suffix_min_valid_swa(int suffix_origin, int min_suffix_rows, int sliding_window) {
+    if (suffix_origin <= 0) return 0;
+    int warmup = (sliding_window > 0 && min_suffix_rows > sliding_window)
+                     ? (min_suffix_rows - sliding_window)
+                     : std::max(0, min_suffix_rows);
+    return suffix_origin + warmup;
+}
+
+inline ExactDecoderSuffixPlan plan_exact_decoder_suffix_chunk(
+    int p, int chunk, int plen, int next_cp, int min_suffix_rows,
+    int current_suffix_origin, bool allow_encoder_only, int block_align = 64) {
+    if (current_suffix_origin > p) current_suffix_origin = 0;
+    int n = std::min(chunk, plen - p);
+    if (next_cp > 0 && p < next_cp && p + n > next_cp) {
+        n = next_cp - p;
+    }
+    if (!allow_encoder_only || min_suffix_rows <= 0 || n <= 0) {
+        return {n, false, current_suffix_origin};
+    }
+    int target = (next_cp > 0 && p < next_cp && next_cp < plen) ? next_cp : plen;
+    if (target - p <= chunk) {
+        return {n, false, current_suffix_origin};
+    }
+    int align = std::max(1, block_align);
+    int max_enc_end = target - min_suffix_rows;
+    int enc_boundary = (max_enc_end > 0) ? ((max_enc_end / align) * align) : 0;
+    if (p < enc_boundary) {
+        if (p + n <= enc_boundary) {
+            return {n, true, p + n};
+        }
+        int enc_len = enc_boundary - p;
+        if (enc_len >= 512 && target - enc_boundary <= chunk) {
+            return {enc_len, true, enc_boundary};
+        }
+    }
+    return {n, false, current_suffix_origin};
+}
 
 } // namespace ink
