@@ -31652,7 +31652,13 @@ int main(int argc, char** argv) {
         in.keyed_base_pos = 42u;
         for (int i = 0; i < 16; ++i) in.u[i] = 0.05f * static_cast<float>(i + 1);
 
-        auto sp = ink::muse_glimmer_resolve_dflash2_select_params(&in, mult, softcap);
+        auto sp_default = ink::muse_glimmer_resolve_dflash2_select_params(&in, mult, softcap);
+        EXPECT_TRUE(sp_default.inv_temp == 0.0f);
+        EXPECT_TRUE(sp_default.top_p == 1.0f);
+        EXPECT_EQ(sp_default.top_k, 0);
+        EXPECT_TRUE(std::fabs(sp_default.softcap - softcap) <= 1e-5f);
+
+        auto sp = ink::muse_glimmer_resolve_dflash2_select_params(&in, mult, softcap, true);
         EXPECT_TRUE(std::fabs(sp.inv_temp - in.inv_temp * mult) <= 1e-6f);
         EXPECT_TRUE(std::fabs(sp.softcap - softcap / mult) <= 1e-4f);
         EXPECT_TRUE(std::fabs(sp.top_p - 0.95f) <= 1e-6f);

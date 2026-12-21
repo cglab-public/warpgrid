@@ -492,7 +492,7 @@ __global__ void mg_post_norm_res_pre_norm_kernel(
     }
 }
 
-static constexpr int kMgTileK = 2048;
+static constexpr int kMgTileK = 6656;
 
 __global__ void mg_nvfp4_gemv_t1_splitk_kernel(
     const __hip_bfloat16* __restrict__ x,
@@ -2230,7 +2230,7 @@ void launch_mg_nvfp4_gemv(
     size_t splitk_scratch_floats) {
     if (M <= 0 || N <= 0 || K <= 0) return;
     const int ws = mg_device_warp_size();
-    const int warps_per_block = (ws == 32) ? 8 : 4;
+    const int warps_per_block = 4;
     if (M == 1) {
         const int rows_per_block = warps_per_block * 2;
         const int blocks_n = (N + rows_per_block - 1) / rows_per_block;
@@ -2286,7 +2286,7 @@ void launch_mg_nvfp4_gemv_qkvg(
     const int total_N = Nq + Nk + Nv + Ng;
     if (M <= 0 || total_N <= 0 || K <= 0) return;
     const int ws = mg_device_warp_size();
-    const int warps_per_block = (ws == 32) ? 8 : 4;
+    const int warps_per_block = 4;
     if (M == 1) {
         const int rows_per_block = warps_per_block * 2;
         hipLaunchKernelGGL(
@@ -2337,7 +2337,7 @@ void launch_mg_nvfp4_gate_up_swiglu(
     hipStream_t stream) {
     if (M <= 0 || inter <= 0 || K <= 0) return;
     const int ws = mg_device_warp_size();
-    const int warps_per_block = (ws == 32) ? 8 : 4;
+    const int warps_per_block = 4;
     if (M == 1) {
         hipLaunchKernelGGL(
             mg_nvfp4_gate_up_swiglu_t1_lds_kernel, dim3((inter + warps_per_block - 1) / warps_per_block),
@@ -2524,7 +2524,7 @@ void launch_mg_nvfp4_lm_head_softcap(
     hipStream_t stream) {
     if (M <= 0 || V <= 0 || K <= 0) return;
     const int ws = mg_device_warp_size();
-    const int warps_per_block = (ws == 32) ? 8 : 4;
+    const int warps_per_block = 4;
     if (M == 1) {
         const int rows_per_block = warps_per_block * 2;
         hipLaunchKernelGGL(

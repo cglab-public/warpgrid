@@ -329,9 +329,10 @@ inline constexpr int muse_glimmer_dflash2_tap_layer_index(int target_layer_id) {
 }
 
 inline DFlash2SelectParams muse_glimmer_resolve_dflash2_select_params(
-    const DFlash2SelectParams* in, float target_output_mult, float target_logit_softcap) {
+    const DFlash2SelectParams* in, float target_output_mult, float target_logit_softcap,
+    bool allow_stochastic = false) {
     DFlash2SelectParams sp{};
-    if (in && in->inv_temp > 0.0f) {
+    if (allow_stochastic && in && in->inv_temp > 0.0f) {
         sp = *in;
         if (sp.softcap <= 0.0f) sp.softcap = target_logit_softcap;
         if (target_output_mult > 0.0f && target_output_mult != 1.0f) {
