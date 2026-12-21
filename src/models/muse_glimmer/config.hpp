@@ -386,4 +386,17 @@ inline size_t muse_glimmer_rocm_uma_vram_budget_bytes(
     }
     return base;
 }
+static constexpr int kMgAttnMaxSplits = 32;
+static constexpr int kMgAttnSplitkMaxT = 16;
+
+inline constexpr int muse_glimmer_rocm_attn_num_splits(
+    int T, int start_pos, int sliding_window, bool has_device_pos, bool has_scratch) {
+    if (!has_scratch || T < 1 || T > kMgAttnSplitkMaxT) return 1;
+    if (sliding_window > 0) return 1;
+    if (has_device_pos) return 16;
+    const int eff_k_len = start_pos + T;
+    if (eff_k_len < 1024) return 1;
+    if (eff_k_len >= 8192) return 32;
+    return 16;
+}
 }

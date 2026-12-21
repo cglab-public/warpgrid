@@ -96,6 +96,7 @@ public:
     __hip_bfloat16* d_dequant_scratch = nullptr;
     float* d_splitk_scratch = nullptr;
     size_t splitk_scratch_floats = 0;
+    MuseGlimmerAttnSplitkScratch attn_splitk{};
     float* d_logits_f32 = nullptr;
 
     int32_t* d_batch_positions = nullptr;

@@ -31686,6 +31686,15 @@ int main(int argc, char** argv) {
         const size_t budget_discrete = ink::muse_glimmer_rocm_uma_vram_budget_bytes(
             24 * GiB, 24 * GiB, false, 96 * GiB, 8 * GiB, nullptr, 80 * GiB);
         EXPECT_EQ(budget_discrete, 24 * GiB);
+
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(1, 4096, 0, false, false), 1);
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(1, 4096, 2048, false, true), 1);
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(1, 512, 0, false, true), 1);
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(1, 1024, 0, false, true), 16);
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(4, 35000, 0, false, true), 32);
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(1, 0, 0, true, true), 16);
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(16, 40000, 0, true, true), 16);
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(17, 40000, 0, false, true), 1);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

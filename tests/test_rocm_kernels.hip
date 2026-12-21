@@ -6083,6 +6083,67 @@ static void test_muse_glimmer_rocm_kernels_parity() {
     }
 
     {
+        const int Hq = 8, Hkv = 2, HD = 128, kv_cap = 2560, start_pos = 2048;
+        const int test_ts[3] = {1, 4, 16};
+        std::vector<__hip_bfloat16> hk((size_t)kv_cap * Hkv * HD), hv((size_t)kv_cap * Hkv * HD);
+        for (auto& v : hk) v = h_f2bf(dist(rng) * 0.5f);
+        for (auto& v : hv) v = h_f2bf(dist(rng) * 0.5f);
+        __hip_bfloat16 *dkc = nullptr, *dvc = nullptr;
+        CHECK_HIP(hipMalloc(&dkc, hk.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&dvc, hv.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMemcpy(dkc, hk.data(), hk.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dvc, hv.data(), hv.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+
+        ink::MuseGlimmerAttnSplitkScratch sk{};
+        sk.max_T = 16;
+        sk.max_Hq = Hq;
+        sk.max_splits = ink::kMgAttnMaxSplits;
+        CHECK_HIP(hipMalloc(&sk.m, (size_t)sk.max_T * sk.max_Hq * sk.max_splits * sizeof(float)));
+        CHECK_HIP(hipMalloc(&sk.l, (size_t)sk.max_T * sk.max_Hq * sk.max_splits * sizeof(float)));
+        CHECK_HIP(hipMalloc(&sk.o, (size_t)sk.max_T * sk.max_Hq * sk.max_splits * HD * sizeof(float)));
+        int32_t* d_sp = nullptr;
+        CHECK_HIP(hipMalloc(&d_sp, sizeof(int32_t)));
+        CHECK_HIP(hipMemcpy(d_sp, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice));
+
+        for (int ti = 0; ti < 3; ++ti) {
+            const int T = test_ts[ti];
+            std::vector<__hip_bfloat16> hq((size_t)T * Hq * HD), hgate((size_t)T * Hq * HD);
+            for (auto& v : hq) v = h_f2bf(dist(rng) * 0.5f);
+            for (auto& v : hgate) v = h_f2bf(dist(rng));
+            __hip_bfloat16 *dq = nullptr, *dg = nullptr, *dout_ref = nullptr, *dout_sk = nullptr, *dout_g = nullptr;
+            const size_t qbytes = hq.size() * sizeof(__hip_bfloat16);
+            CHECK_HIP(hipMalloc(&dq, qbytes));
+            CHECK_HIP(hipMalloc(&dg, qbytes));
+            CHECK_HIP(hipMalloc(&dout_ref, qbytes));
+            CHECK_HIP(hipMalloc(&dout_sk, qbytes));
+            CHECK_HIP(hipMalloc(&dout_g, qbytes));
+            CHECK_HIP(hipMemcpy(dq, hq.data(), qbytes, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(dg, hgate.data(), qbytes, hipMemcpyHostToDevice));
+
+            ink::launch_mg_attn_gated(dq, dg, dkc, dvc, dout_ref, nullptr, start_pos, T, Hq, Hkv, HD, kv_cap, 0, stream, nullptr);
+            ink::launch_mg_attn_gated(dq, dg, dkc, dvc, dout_sk, nullptr, start_pos, T, Hq, Hkv, HD, kv_cap, 0, stream, &sk);
+            ink::launch_mg_attn_gated(dq, dg, dkc, dvc, dout_g, d_sp, 0, T, Hq, Hkv, HD, kv_cap, 0, stream, &sk);
+            CHECK_HIP(hipStreamSynchronize(stream));
+
+            auto read_f = [&](__hip_bfloat16* d) {
+                std::vector<__hip_bfloat16> hb(hq.size());
+                CHECK_HIP(hipMemcpy(hb.data(), d, qbytes, hipMemcpyDeviceToHost));
+                std::vector<float> out(hq.size());
+                for (size_t i = 0; i < hq.size(); ++i) out[i] = h_bf2f(hb[i]);
+                return out;
+            };
+            auto ref_v = read_f(dout_ref);
+            check_close("mg_attn_gated_splitk_host_pos", read_f(dout_sk), ref_v, 1.5e-2f, 1.5e-2f);
+            check_close("mg_attn_gated_splitk_dev_pos", read_f(dout_g), ref_v, 1.5e-2f, 1.5e-2f);
+
+            CHECK_HIP(hipFree(dq)); CHECK_HIP(hipFree(dg));
+            CHECK_HIP(hipFree(dout_ref)); CHECK_HIP(hipFree(dout_sk)); CHECK_HIP(hipFree(dout_g));
+        }
+        CHECK_HIP(hipFree(d_sp)); CHECK_HIP(hipFree(sk.m)); CHECK_HIP(hipFree(sk.l)); CHECK_HIP(hipFree(sk.o));
+        CHECK_HIP(hipFree(dkc)); CHECK_HIP(hipFree(dvc));
+    }
+
+    {
         const int N = 4096;
         std::vector<__hip_bfloat16> ha(N), hb(N);
         std::vector<float> ref(N);

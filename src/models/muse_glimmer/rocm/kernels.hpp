@@ -124,6 +124,15 @@ void launch_mg_qk_norm_rope_kv_write_batch(
     float qk_scale_factor,
     hipStream_t stream);
 
+struct MuseGlimmerAttnSplitkScratch {
+    float* m = nullptr;
+    float* l = nullptr;
+    float* o = nullptr;
+    int max_T = 0;
+    int max_Hq = 0;
+    int max_splits = 0;
+};
+
 void launch_mg_attn_gated(
     const __hip_bfloat16* q,
     const __hip_bfloat16* gate,
@@ -138,7 +147,8 @@ void launch_mg_attn_gated(
     int HD,
     int kv_cap,
     int sliding_window,
-    hipStream_t stream);
+    hipStream_t stream,
+    const MuseGlimmerAttnSplitkScratch* splitk = nullptr);
 
 void launch_mg_attn_gated_batch(
     const __hip_bfloat16* q,

@@ -246,6 +246,13 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     d_dequant_scratch = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(max_w_elems * sizeof(__hip_bfloat16)));
     splitk_scratch_floats = 16u * (size_t)std::max(I, D);
     d_splitk_scratch = reinterpret_cast<float*>(gpu_alloc(splitk_scratch_floats * sizeof(float)));
+    attn_splitk.max_T = kMgAttnSplitkMaxT;
+    attn_splitk.max_Hq = cfg.num_attention_heads;
+    attn_splitk.max_splits = kMgAttnMaxSplits;
+    const size_t attn_ml_elems = (size_t)attn_splitk.max_T * (size_t)attn_splitk.max_Hq * (size_t)attn_splitk.max_splits;
+    attn_splitk.m = reinterpret_cast<float*>(gpu_alloc(attn_ml_elems * sizeof(float)));
+    attn_splitk.l = reinterpret_cast<float*>(gpu_alloc(attn_ml_elems * sizeof(float)));
+    attn_splitk.o = reinterpret_cast<float*>(gpu_alloc(attn_ml_elems * (size_t)cfg.head_dim * sizeof(float)));
     d_logits_f32 = reinterpret_cast<float*>(gpu_alloc((size_t)max_L * (size_t)cfg.vocab_size * sizeof(float)));
 
     d_batch_positions = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_slots * sizeof(int32_t)));
@@ -410,7 +417,7 @@ void MuseGlimmerModel::forward_tokens_gpu(int T, int start_pos, int slot_id, boo
         launch_mg_attn_gated(
             d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
             d_attn_out, pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap,
-            lw.is_sliding ? cfg.sliding_window : 0, stream);
+            lw.is_sliding ? cfg.sliding_window : 0, stream, &attn_splitk);
         prof_stop(prof.attn_ms);
 
         prof_start();
