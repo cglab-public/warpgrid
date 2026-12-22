@@ -63,6 +63,10 @@ static constexpr uint32_t kSsdKvFlagQwen4CudaBf16 = 8u;
 static constexpr uint32_t kSsdKvFlagQwen4CudaFp8 = 16u;
 static constexpr uint32_t kSsdKvFlagErgoCudaFp8 = 32u;
 static constexpr uint32_t kSsdKvFlagErgoCudaBf16 = 64u;
+// NemoChonk CUDA Tier-3 payload layout markers (first free bits: 1/2/4/8/16/32/64 are taken).
+// idx_row_bytes = 132 / kv_row_bytes = 528 per-token row widths are part of the on-disk contract.
+static constexpr uint32_t kSsdKvFlagNemoIdxRow132 = 128u;
+static constexpr uint32_t kSsdKvFlagNemoKvRow528 = 256u;
 
 struct SsdKvEntryHeader {
     char magic[8] = {'W', 'G', 'K', 'V', '0', '0', '0', '1'};

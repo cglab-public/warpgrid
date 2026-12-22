@@ -2514,6 +2514,21 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                 pc_plan.include_dspark = (synced_pc[2] != 0);
             }
         }
+        if (prefix_cache_enabled && (pc_plan.num_kv_blocks <= 0 || pc_plan.num_snapshots <= 0)) {
+            const size_t nc_bps = (size_t)((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
+            std::fprintf(stderr,
+                "[nemochonk] rank=%d/%d RadixPrefixCache DISABLED: plan_free=%.2f GiB, "
+                "min_pool=%.2f GiB (one %d-token sequence), bytes_per_block=%zu — raise "
+                "available memory or reduce --max-seq-len to fit\n",
+                tp_rank, tp_size, (double)plan_free_b / 1073741824.0,
+                (double)((size_t)(nc_bps) * pc_plan.bytes_per_kv_block) / 1073741824.0,
+                max_seq_len, pc_plan.bytes_per_kv_block);
+        }
+        // Tier-3 NVMe SSD prefix persistence (Ergo PR #135 template). Runs after weight/expert
+        // preload and after the pool plan is TP-synced: the plan (blocks/snapshots) is kept as
+        // decided — Tier-3 here means the VRAM pool stays allocated and SSD is the archive
+        // beyond it (intentional divergence from Ergo's 0 B VRAM mode; see hicache.hpp).
+        init_hicache_and_ssd(model_path, pc_plan.num_kv_blocks, pc_plan.num_snapshots);
         if (pc_plan.num_snapshots > 0 && pc_plan.num_kv_blocks > 0) {
             num_kv_blocks = pc_plan.num_kv_blocks;
             num_snapshots = pc_plan.num_snapshots;
@@ -2733,6 +2748,33 @@ void NemoChonkModel::run_tp_worker_loop() {
             execute_save_boundary_snapshot_local(cmd.slot_id, cmd.T);
         } else if (cmd.op == DsTpOp::RestoreBoundarySnapshot) {
             execute_restore_boundary_snapshot_local(cmd.slot_id, cmd.T);
+        } else if (cmd.op == DsTpOp::ExportPrefixSsd || cmd.op == DsTpOp::ImportPrefixSsd) {
+            // Packed payload after the cmd: [tok_lo,tok_hi] * (num_blocks*64) then phys_blocks[num_blocks].
+            const int n = cmd.T;
+            const int64_t ntok = (int64_t)n * kKvBlockSize;
+            const int32_t want = (int32_t)(ntok * 2 + n);
+            bool lok = false;
+            if (n > 0 && cmd.n_toks == want && (int32_t)tok_buf.size() == want) {
+                std::vector<int64_t> toks((size_t)ntok);
+                for (int64_t i = 0; i < ntok; ++i) {
+                    const uint32_t lo = (uint32_t)tok_buf[(size_t)(i * 2)];
+                    const uint32_t hi = (uint32_t)tok_buf[(size_t)(i * 2 + 1)];
+                    toks[(size_t)i] = (int64_t)(((uint64_t)hi << 32) | (uint64_t)lo);
+                }
+                std::vector<int32_t> blocks(tok_buf.begin() + (size_t)(ntok * 2),
+                                           tok_buf.begin() + (size_t)want);
+                if (cmd.op == DsTpOp::ExportPrefixSsd) {
+                    lok = export_prefix_to_ssd_local(cmd.slot_id, toks, n, blocks);
+                } else {
+                    SsdKvPayload payload;
+                    int vnb = 0; int32_t vpos = 0;
+                    lok = ssd_cache.load_exact_prefix(toks, n, payload) &&
+                          validate_ssd_payload(payload, vnb, vpos) && vnb == n &&
+                          import_ssd_payload_local(payload, blocks, cmd.slot_id);
+                }
+            }
+            bool all_ok = false;
+            tp_comm.ctrl.sync_bool_and(tp_size, tp_rank, lok, all_ok);
         } else if (cmd.op == DsTpOp::DsparkCommit) {
             if (df2.loaded) {
                 const int aux_off = (cmd.n_toks > 0) ? tok_buf[0] : 0;
@@ -3052,9 +3094,10 @@ void NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int sn
     nc_cuda_check(cudaStreamSynchronize(stream), "pc_rest_sync");
 }
 
-void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
-    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return;
-    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return;
+bool NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
+    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return false;
+    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return false;
+    if (snap_id >= (int)snapshots.size() || snapshots[(size_t)snap_id].pos <= 0) return false;
     if (tp_size > 1 && tp_rank == 0) {
         DsTpStepCmd cmd{};
         cmd.op = DsTpOp::RestoreBoundarySnapshot;
@@ -3063,6 +3106,345 @@ void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
         bcast_tp_cmd(cmd);
     }
     execute_restore_boundary_snapshot_local(slot_id, snap_id);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Tier-3 NVMe SSD prefix persistence (SPEC-23 / Ergo #135 pattern).
+// Pool blocks are uniform 506,880 B: 12 DSA indexer planes x 8,448 B + 12 DSA KV planes x
+// 33,792 B per block (kKvBlockSize=64 tokens). On-disk global_kv_raw layout is plane-major
+// (all blocks of idx plane 0, then idx plane 1, ... then kv planes) — totals equal the
+// block-major sum, so nemochonk/hicache.hpp size math applies unchanged. Snapshot state
+// (GDP conv/SSM) is NOT derivable from KV blocks and always travels in local_snap_raw.
+// v1 constraint: payload format covers mtp=0 / df2=0 configs; entries are refused otherwise.
+// ---------------------------------------------------------------------------
+
+void NemoChonkModel::init_hicache_and_ssd(const std::string& model_dir, int64_t planned_blocks, int64_t planned_snaps) {
+    NemoChonkHiCacheRequest req;
+    req.ssd_dir = ssd_cache_dir;
+    if (const char* ev = std::getenv("WARPGRID_NC_HICACHE_RAM_GB")) req.requested_ram_gb = std::atof(ev);
+    req.max_seq_len = max_seq_len;
+    req.num_slots = max_slots;
+    req.tp_size = tp_size;
+    req.tp_rank = tp_rank;
+    if (const char* ev = std::getenv("WARPGRID_NC_SNAPSHOTS")) req.snapshots_env = std::atoi(ev);
+    req.planned_kv_blocks = planned_blocks;
+    req.planned_snapshots = planned_snaps;
+    ssd_geom.num_dsa_indexers = cfg.num_dsa_indexers;
+    ssd_geom.num_dsa_kv_layers = cfg.num_dsa_blocks;
+    ssd_geom.idx_row_bytes = kNemoChonkIndexerRowBytes;
+    ssd_geom.kv_row_bytes = kNemoChonkKvRowBytes;
+    ssd_geom.kv_block_tokens = kKvBlockSize;
+    ssd_geom.num_gdp_blocks = cfg.num_gdp_blocks;
+    const size_t conv_len = (size_t)(cfg.gdp.conv_kernel_size - 1);
+    const size_t nc_sslice[4] = {
+        (size_t)(tp_plan.gdp_h_local * cfg.gdp.qk_head_dim) * conv_len * sizeof(__nv_bfloat16),
+        (size_t)(tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.qk_head_dim) * conv_len * sizeof(__nv_bfloat16),
+        (size_t)(tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.v_head_dim) * conv_len * sizeof(__nv_bfloat16),
+        (size_t)tp_plan.gdp_h_local * (size_t)cfg.gdp.v_head_dim * (size_t)cfg.gdp.qk_head_dim * sizeof(float),
+    };
+    // Geometry contract (hicache.hpp): one entry per (GDP block x slice kind), 4*num_gdp_blocks total.
+    ssd_geom.snap_slice_bytes.clear();
+    for (int g = 0; g < cfg.num_gdp_blocks; ++g)
+        for (int i = 0; i < 4; ++i)
+            ssd_geom.snap_slice_bytes.push_back(nc_sslice[i]);
+    req.geom = ssd_geom;
+    hicache_plan = resolve_nemochonk_hicache_plan(req);
+    if (hicache_plan.ssd_enabled && (mtp.loaded || df2.loaded)) {
+        hicache_plan.ssd_enabled = false;
+        hicache_plan.reason = "mtp/df2 payload format not supported by HICACHE-V1";
+    }
+    if (const char* ev = std::getenv("WARPGRID_NC_SSD_MAX_BLOCKS")) hicache_plan.ssd_max_blocks = std::atoi(ev);
+    bool local_ssd_ok = false;
+    if (hicache_plan.ssd_enabled) {
+        ssd_cache.init(hicache_plan.ssd_dir_ns, compute_ssd_fingerprint(model_dir), ssd_cache_gb);
+        local_ssd_ok = ssd_cache.enabled();
+        if (!local_ssd_ok && tp_rank == 0) {
+            std::fprintf(stderr, "[nemochonk] SSD prefix cache failed to initialize at '%s'\n",
+                         hicache_plan.ssd_dir_ns.c_str());
+        }
+    }
+    int32_t agreed_ssd = local_ssd_ok ? 1 : 0;
+    if (tp_size > 1) {
+        tp_comm.ctrl.sync_startup_int_min(tp_size, tp_rank, agreed_ssd, agreed_ssd);
+    }
+    nemochonk_apply_tp_hicache_agreement(hicache_plan, planned_blocks, (int)planned_snaps, agreed_ssd != 0);
+    ssd_max_blocks = hicache_plan.ssd_max_blocks;
+    snap_ssd_tokens.assign(std::max(0, (int)planned_snaps), {});
+    snap_ssd_blocks.assign(std::max(0, (int)planned_snaps), 0);
+    if (tp_rank == 0) {
+        if (hicache_plan.ssd_enabled) {
+            std::fprintf(stderr,
+                "[nemochonk] SSD prefix cache ON: dir=%s quota=%.1f GiB max_blocks=%d fp=%016llx (%s)\n",
+                ssd_cache_dir.c_str(), ssd_cache_gb, ssd_max_blocks,
+                (unsigned long long)ssd_cache.model_fingerprint(), hicache_plan.reason.c_str());
+        } else if (!ssd_cache_dir.empty()) {
+            std::fprintf(stderr, "[nemochonk] SSD prefix cache OFF: %s\n", hicache_plan.reason.c_str());
+        }
+    }
+}
+
+uint64_t NemoChonkModel::compute_ssd_fingerprint(const std::string& model_dir) const {
+    Sha256Hasher sha;
+    const char tag[] = "WG-NEMOCHONK-CUDA-HICACHE-V1";
+    sha.update(tag, sizeof(tag) - 1);
+    auto hash_i32 = [&](int32_t v) { sha.update(&v, sizeof(v)); };
+    hash_i32(cfg.num_gdp_blocks);
+    hash_i32(cfg.num_dsa_blocks);
+    hash_i32(cfg.num_dsa_indexers);
+    hash_i32(cfg.dim);
+    hash_i32(cfg.head_dim);
+    hash_i32((int32_t)kNemoChonkIndexerRowBytes);
+    hash_i32((int32_t)kNemoChonkKvRowBytes);
+    hash_i32(tp_plan.gdp_h_local);
+    hash_i32(tp_plan.dsa_h_local);
+    hash_i32(mtp.loaded ? 1 : 0);
+    hash_i32(df2.loaded ? 1 : 0);
+    hash_i32(tp_size);
+    hash_i32(tp_rank);
+    hash_i32(kKvBlockSize);
+    hicache_hash_checkpoint_files(sha, model_dir);
+    return sha.finalize_u64();
+}
+
+bool NemoChonkModel::validate_ssd_payload(const SsdKvPayload& payload, int& out_num_blocks, int32_t& out_pos) const {
+    const int num_blocks = (int)payload.hdr.num_blocks;
+    if (num_blocks <= 0) return false;
+    if (payload.hdr.flags != (kSsdKvFlagNemoIdxRow132 | kSsdKvFlagNemoKvRow528)) return false;
+    if ((int)payload.hdr.num_global_visits != cfg.num_dsa_indexers ||
+        payload.hdr.num_local_visits != 0u ||
+        (int)payload.hdr.kv_dim != (int)(kNemoChonkIndexerRowBytes + kNemoChonkKvRowBytes) ||
+        (int)payload.hdr.hidden_size != cfg.dim) {
+        return false;
+    }
+    const uint64_t pos_u64 = (uint64_t)num_blocks * (uint64_t)kKvBlockSize;
+    if (pos_u64 > (uint64_t)max_seq_len || payload.tokens.size() != pos_u64) return false;
+    const size_t blk_idx_b = (size_t)kKvBlockSize * kNemoChonkIndexerRowBytes;
+    const size_t blk_kv_b = (size_t)kKvBlockSize * kNemoChonkKvRowBytes;
+    const size_t want_g = (size_t)num_blocks *
+        ((size_t)cfg.num_dsa_indexers * blk_idx_b + (size_t)cfg.num_dsa_blocks * blk_kv_b);
+    if (payload.global_kv_raw.size() != want_g) return false;
+    const size_t want_l = nemochonk_snapshot_payload_bytes(ssd_geom);  // already includes the int32 prefix
+    if (payload.local_snap_raw.size() != want_l) return false;
+    int32_t hdr_pos = 0;
+    std::memcpy(&hdr_pos, payload.local_snap_raw.data(), sizeof(int32_t));
+    if (hdr_pos != (int32_t)pos_u64) return false;
+    out_num_blocks = num_blocks;
+    out_pos = (int32_t)pos_u64;
+    return true;
+}
+
+bool NemoChonkModel::export_prefix_to_ssd_local(int snap_id, const std::vector<int64_t>& tokens,
+                                                int num_blocks, const std::vector<int32_t>& phys_blocks) {
+    if (!ssd_cache_enabled() || num_blocks <= 0 || snap_id < 0 || snap_id >= (int)snapshots.size()) return false;
+    if (mtp.loaded || df2.loaded) return false;
+    if ((int)phys_blocks.size() < num_blocks) return false;
+    const int32_t pos = num_blocks * kKvBlockSize;
+    if (pos <= 0 || (size_t)pos > (size_t)max_seq_len || (int64_t)tokens.size() < (int64_t)pos) return false;
+    for (int32_t b : phys_blocks) if (b < 0 || b >= num_kv_blocks) return false;
+    nc_cuda_check(cudaStreamSynchronize(stream), "ssd_exp_sync");
+    const size_t blk_idx_b = (size_t)kKvBlockSize * kNemoChonkIndexerRowBytes;
+    const size_t blk_kv_b = (size_t)kKvBlockSize * kNemoChonkKvRowBytes;
+    const int NI = cfg.num_dsa_indexers, ND = cfg.num_dsa_blocks, NG = cfg.num_gdp_blocks;
+    SsdKvPayload payload;
+    payload.hdr.num_blocks = (uint32_t)num_blocks;
+    payload.hdr.num_global_visits = (uint32_t)NI;   // planes = 2 per visit (idx + kv)
+    payload.hdr.num_local_visits = 0u;
+    payload.hdr.kv_dim = (uint32_t)(kNemoChonkIndexerRowBytes + kNemoChonkKvRowBytes);
+    payload.hdr.num_kv_heads = 0u;
+    payload.hdr.hidden_size = (uint32_t)cfg.dim;
+    payload.hdr.local_cap = 0u;
+    payload.hdr.flags = kSsdKvFlagNemoIdxRow132 | kSsdKvFlagNemoKvRow528;
+    payload.tokens.assign(tokens.begin(), tokens.begin() + (size_t)pos);
+    payload.global_kv_raw.resize((size_t)num_blocks * ((size_t)NI * blk_idx_b + (size_t)ND * blk_kv_b));
+    size_t off = 0;
+    for (int ix = 0; ix < NI; ++ix) {
+        if (!kv_pool_dsa_idx_k[(size_t)ix]) return false;
+        for (int b = 0; b < num_blocks; ++b) {
+            cudaMemcpy(payload.global_kv_raw.data() + off,
+                       kv_pool_dsa_idx_k[(size_t)ix] + (size_t)phys_blocks[(size_t)b] * blk_idx_b,
+                       blk_idx_b, cudaMemcpyDeviceToHost);
+            off += blk_idx_b;
+        }
+    }
+    for (int d = 0; d < ND; ++d) {
+        if (!kv_pool_dsa_kv[(size_t)d]) return false;
+        for (int b = 0; b < num_blocks; ++b) {
+            cudaMemcpy(payload.global_kv_raw.data() + off,
+                       kv_pool_dsa_kv[(size_t)d] + (size_t)phys_blocks[(size_t)b] * blk_kv_b,
+                       blk_kv_b, cudaMemcpyDeviceToHost);
+            off += blk_kv_b;
+        }
+    }
+    auto& sn = snapshots[(size_t)snap_id];
+    if (sn.pos != pos) return false;   // pool must have been saved up to this exact boundary
+    payload.local_snap_raw.assign(nemochonk_snapshot_payload_bytes(ssd_geom), 0);  // includes int32 prefix
+    std::memcpy(payload.local_snap_raw.data(), &pos, sizeof(int32_t));
+    size_t s_off = sizeof(int32_t);
+    for (int g = 0; g < NG; ++g) {
+        struct { const void* src; size_t bytes; } slices[4] = {
+            { sn.gdp_q_conv[(size_t)g], ssd_geom.snap_slice_bytes[(size_t)g * 4u + 0u] },
+            { sn.gdp_k_conv[(size_t)g], ssd_geom.snap_slice_bytes[(size_t)g * 4u + 1u] },
+            { sn.gdp_v_conv[(size_t)g], ssd_geom.snap_slice_bytes[(size_t)g * 4u + 2u] },
+            { sn.gdp_ssm[(size_t)g],   ssd_geom.snap_slice_bytes[(size_t)g * 4u + 3u] },
+        };
+        for (auto& s : slices) {
+            if (!s.src) return false;
+            cudaMemcpy(payload.local_snap_raw.data() + s_off, s.src, s.bytes, cudaMemcpyDeviceToHost);
+            s_off += s.bytes;
+        }
+    }
+    const bool ok = ssd_cache.save(std::move(payload));
+    if (ok) {
+        if (snap_id < (int)snap_ssd_tokens.size()) snap_ssd_tokens[(size_t)snap_id].assign(tokens.begin(), tokens.begin() + (size_t)pos);
+        if (snap_id < (int)snap_ssd_blocks.size()) snap_ssd_blocks[(size_t)snap_id] = num_blocks;
+        ++hicache_saves;
+    }
+    return ok;
+}
+
+bool NemoChonkModel::export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens, int num_blocks,
+                                          const std::vector<int32_t>& phys_blocks, int snap_id) {
+    (void)slot_id;
+    if (!ssd_cache_enabled() || num_blocks <= 0 || snap_id < 0 || snap_id >= num_snapshots) return false;
+    if ((int)phys_blocks.size() < num_blocks || tokens.size() < (size_t)num_blocks * kKvBlockSize) return false;
+    // Reject over-long checkpoints rather than clamp: a truncated block list would pair a KV
+    // prefix ending at the clamp with GDP conv/SSM state taken at the FULL snapshot position
+    // (inconsistent resume). v1 policy: session simply not archived at this checkpoint.
+    if (ssd_max_blocks > 0 && num_blocks > ssd_max_blocks) return false;
+    const size_t ntok = (size_t)num_blocks * kKvBlockSize;
+    if (tp_size > 1 && tp_rank == 0) {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::ExportPrefixSsd;
+        cmd.T = num_blocks;
+        cmd.slot_id = snap_id;
+        std::vector<int32_t> packed(ntok * 2 + (size_t)num_blocks);
+        for (size_t i = 0; i < ntok; ++i) {
+            const uint64_t u = (uint64_t)tokens[i];
+            packed[i * 2] = (int32_t)(u & 0xFFFFFFFFu);
+            packed[i * 2 + 1] = (int32_t)((u >> 32) & 0xFFFFFFFFu);
+        }
+        for (int b = 0; b < num_blocks; ++b) packed[ntok * 2 + (size_t)b] = phys_blocks[(size_t)b];
+        bcast_tp_cmd(cmd, packed.data(), (int)packed.size());
+    }
+    std::vector<int64_t> toks(tokens.begin(), tokens.begin() + ntok);
+    std::vector<int32_t> blocks(phys_blocks.begin(), phys_blocks.begin() + num_blocks);
+    bool ok = export_prefix_to_ssd_local(snap_id, toks, num_blocks, blocks);
+    if (tp_size > 1) {
+        bool all_ok = false;
+        tp_comm.ctrl.sync_bool_and(tp_size, tp_rank, ok, all_ok);
+        ok = all_ok;
+    }
+    return ok;
+}
+
+bool NemoChonkModel::import_ssd_payload_local(const SsdKvPayload& payload,
+                                              const std::vector<int32_t>& blocks, int sid) {
+    const int num_blocks = (int)payload.hdr.num_blocks;
+    if (!ssd_cache_enabled() || num_blocks <= 0 || sid < 0 || sid >= (int)snapshots.size()) return false;
+    if ((int)blocks.size() < num_blocks) return false;
+    for (int32_t b : blocks) if (b < 0 || b >= num_kv_blocks) return false;
+    const int32_t pos = num_blocks * kKvBlockSize;
+    const size_t blk_idx_b = (size_t)kKvBlockSize * kNemoChonkIndexerRowBytes;
+    const size_t blk_kv_b = (size_t)kKvBlockSize * kNemoChonkKvRowBytes;
+    const int NI = cfg.num_dsa_indexers, ND = cfg.num_dsa_blocks, NG = cfg.num_gdp_blocks;
+    size_t off = 0;
+    for (int ix = 0; ix < NI; ++ix) {
+        if (!kv_pool_dsa_idx_k[(size_t)ix]) return false;
+        for (int b = 0; b < num_blocks; ++b) {
+            cudaMemcpy(kv_pool_dsa_idx_k[(size_t)ix] + (size_t)blocks[(size_t)b] * blk_idx_b,
+                       payload.global_kv_raw.data() + off, blk_idx_b, cudaMemcpyHostToDevice);
+            off += blk_idx_b;
+        }
+    }
+    for (int d = 0; d < ND; ++d) {
+        if (!kv_pool_dsa_kv[(size_t)d]) return false;
+        for (int b = 0; b < num_blocks; ++b) {
+            cudaMemcpy(kv_pool_dsa_kv[(size_t)d] + (size_t)blocks[(size_t)b] * blk_kv_b,
+                       payload.global_kv_raw.data() + off, blk_kv_b, cudaMemcpyHostToDevice);
+            off += blk_kv_b;
+        }
+    }
+    auto& sn = snapshots[(size_t)sid];
+    if ((size_t)NG != sn.gdp_q_conv.size() || (size_t)NG != sn.gdp_k_conv.size() ||
+        (size_t)NG != sn.gdp_v_conv.size() || (size_t)NG != sn.gdp_ssm.size()) return false;
+    size_t s_off = sizeof(int32_t);
+    for (int g = 0; g < NG; ++g) {
+        struct { void* dst; size_t bytes; } slices[4] = {
+            { sn.gdp_q_conv[(size_t)g], ssd_geom.snap_slice_bytes[(size_t)g * 4u + 0u] },
+            { sn.gdp_k_conv[(size_t)g], ssd_geom.snap_slice_bytes[(size_t)g * 4u + 1u] },
+            { sn.gdp_v_conv[(size_t)g], ssd_geom.snap_slice_bytes[(size_t)g * 4u + 2u] },
+            { sn.gdp_ssm[(size_t)g],   ssd_geom.snap_slice_bytes[(size_t)g * 4u + 3u] },
+        };
+        for (auto& s : slices) {
+            if (!s.dst) return false;
+            cudaMemcpy(s.dst, payload.local_snap_raw.data() + s_off, s.bytes, cudaMemcpyHostToDevice);
+            s_off += s.bytes;
+        }
+    }
+    sn.pos = pos;
+    sn.df2_valid = false;
+    sn.mtp_valid = false;
+    nc_cuda_check(cudaStreamSynchronize(stream), "ssd_imp_sync");
+    if (sid < (int)snap_ssd_tokens.size()) snap_ssd_tokens[(size_t)sid] = payload.tokens;
+    if (sid < (int)snap_ssd_blocks.size()) snap_ssd_blocks[(size_t)sid] = num_blocks;
+    ++hicache_loads;
+    return true;
+}
+
+bool NemoChonkModel::import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
+                                            RadixPrefixCache& pcache, PrefixMatch& out_match) {
+    if (!ssd_cache_enabled() || num_snapshots <= 0) return false;
+    SsdKvPayload payload;
+    if (!ssd_cache.load_longest_match(prompt_tokens, payload)) return false;
+    int num_blocks = 0; int32_t pos = 0;
+    if (!validate_ssd_payload(payload, num_blocks, pos)) return false;
+    std::vector<int32_t> blocks;
+    blocks.reserve((size_t)num_blocks);
+    for (int b = 0; b < num_blocks; ++b) {
+        const int32_t blk = pcache.alloc_block();
+        if (blk < 0) {
+            pcache.release_slot_blocks(blocks);
+            return false;
+        }
+        blocks.push_back(blk);
+    }
+    const int32_t sid = pcache.alloc_snapshot();
+    if (sid < 0 || sid >= (int)snapshots.size()) {
+        if (sid >= 0) pcache.recycle_unused_snapshot(sid);
+        pcache.release_slot_blocks(blocks);
+        return false;
+    }
+    if (tp_size > 1 && tp_rank == 0) {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::ImportPrefixSsd;
+        cmd.T = num_blocks;
+        cmd.slot_id = sid;
+        const size_t ntok = payload.tokens.size();
+        std::vector<int32_t> packed(ntok * 2 + (size_t)num_blocks);
+        for (size_t i = 0; i < ntok; ++i) {
+            const uint64_t u = (uint64_t)payload.tokens[i];
+            packed[i * 2] = (int32_t)(u & 0xFFFFFFFFu);
+            packed[i * 2 + 1] = (int32_t)((u >> 32) & 0xFFFFFFFFu);
+        }
+        for (int b = 0; b < num_blocks; ++b) packed[ntok * 2 + (size_t)b] = blocks[(size_t)b];
+        bcast_tp_cmd(cmd, packed.data(), (int)packed.size());
+    }
+    bool ok = import_ssd_payload_local(payload, blocks, sid);
+    if (tp_size > 1) {
+        bool all_ok = false;
+        tp_comm.ctrl.sync_bool_and(tp_size, tp_rank, ok, all_ok);
+        ok = all_ok;
+    }
+    if (!ok) {
+        pcache.recycle_unused_snapshot(sid);
+        pcache.release_slot_blocks(blocks);
+        return false;   // out_match left as the clean cold miss it came in as
+    }
+    pcache.publish_prefix(payload.tokens, num_blocks, blocks, sid);
+    pcache.release_slot_blocks(blocks);   // ownership moves to the radix trie (Ergo pattern)
+    out_match = pcache.acquire_prefix(prompt_tokens);
+    return out_match.hit_tokens > 0;
 }
 
 void NemoChonkModel::read_cold_experts_parallel(const std::vector<std::pair<off_t, uint8_t*>>& reqs) {
