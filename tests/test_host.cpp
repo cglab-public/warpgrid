@@ -32370,35 +32370,37 @@ int main(int argc, char** argv) {
             {"mtp_fc_3tap.weight", "BF16", {D, 2 * D}, mat_bad},
         });
 
-        SafetensorsFile base_st;
-        base_st.open(base_path);
-        ink::NemoChonkEagle3Overlay ov;
-        ov.open(ov_path);
-        EXPECT_TRUE(ov.active());
+        {
+            SafetensorsFile base_st;
+            base_st.open(base_path);
+            ink::NemoChonkEagle3Overlay ov;
+            ov.open(ov_path);
+            EXPECT_TRUE(ov.active());
 
-        std::string chosen;
-        const SafetensorsFile* src = ov.resolve_tensor(base_st, "mtp_norm_e.weight", "mtp.pre_fc_norm_embedding.weight", chosen);
-        EXPECT_TRUE(src == &ov.st);
-        EXPECT_EQ(chosen, std::string("mtp_norm_e.weight"));
+            std::string chosen;
+            const SafetensorsFile* src = ov.resolve_tensor(base_st, "mtp_norm_e.weight", "mtp.pre_fc_norm_embedding.weight", chosen);
+            EXPECT_TRUE(src == &ov.st);
+            EXPECT_EQ(chosen, std::string("mtp_norm_e.weight"));
 
-        src = ov.resolve_linear(base_st, "mtp_layers.0.attention.indexer.wk", "mtp.layers.0.mixer.indexer_wk", chosen);
-        EXPECT_TRUE(src == &base_st);
-        EXPECT_EQ(chosen, std::string("mtp.layers.0.mixer.indexer_wk"));
+            src = ov.resolve_linear(base_st, "mtp_layers.0.attention.indexer.wk", "mtp.layers.0.mixer.indexer_wk", chosen);
+            EXPECT_TRUE(src == &base_st);
+            EXPECT_EQ(chosen, std::string("mtp.layers.0.mixer.indexer_wk"));
 
-        const SafetensorsFile* tap_st = nullptr;
-        EXPECT_TRUE(ov.has_3tap(base_st, tap_st));
-        EXPECT_TRUE(tap_st == &ov.st);
-        ink::NemoChonkEagle3Overlay::validate_3tap_shape(*tap_st, D);
+            const SafetensorsFile* tap_st = nullptr;
+            EXPECT_TRUE(ov.has_3tap(base_st, tap_st));
+            EXPECT_TRUE(tap_st == &ov.st);
+            ink::NemoChonkEagle3Overlay::validate_3tap_shape(*tap_st, D);
 
-        ink::NemoChonkEagle3Overlay bad_ov;
-        bad_ov.open(bad_path);
-        bool threw = false;
-        try {
-            ink::NemoChonkEagle3Overlay::validate_3tap_shape(bad_ov.st, D);
-        } catch (const std::exception&) {
-            threw = true;
+            ink::NemoChonkEagle3Overlay bad_ov;
+            bad_ov.open(bad_path);
+            bool threw = false;
+            try {
+                ink::NemoChonkEagle3Overlay::validate_3tap_shape(bad_ov.st, D);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            EXPECT_TRUE(threw);
         }
-        EXPECT_TRUE(threw);
 
         std::filesystem::remove(base_path);
         std::filesystem::remove(ov_path);
