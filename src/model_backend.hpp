@@ -60,9 +60,13 @@ public:
         (void)slot_id;
         (void)snap_id;
     }
-    virtual void restore_boundary_snapshot(int slot_id, int snap_id) {
+    // Returns whether the restore actually executed. The base no-op restores nothing, so false.
+    // server.hpp duck-types the concrete model's return (bool => invalidate-on-false + cold
+    // fallback; void backends keep the legacy unconditional path).
+    virtual bool restore_boundary_snapshot(int slot_id, int snap_id) {
         (void)slot_id;
         (void)snap_id;
+        return false;
     }
     virtual void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) {
         (void)slot_id;

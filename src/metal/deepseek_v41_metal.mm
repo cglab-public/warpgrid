@@ -1906,7 +1906,7 @@ void DeepSeekV41Model::reset_cache(int slot_id) {
 
 void DeepSeekV41Model::set_slot_block_table(int, const int32_t*, int) {}
 void DeepSeekV41Model::save_boundary_snapshot(int, int) {}
-void DeepSeekV41Model::restore_boundary_snapshot(int, int) {}
+bool DeepSeekV41Model::restore_boundary_snapshot(int, int) { return false; }
 
 void DeepSeekV41Model::reset_dspark_cache(int slot_id) {
     if (slot_id >= 0 && (size_t)slot_id < impl_->dspark.slot_last_hidden.size()) {

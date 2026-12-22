@@ -5001,9 +5001,9 @@ void NemoChonkModel::save_boundary_snapshot(int slot_id, int snap_id) {
     }
 }
 
-void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
-    if (num_snapshots <= 0 || num_kv_blocks <= 0 || impl->snapshots.empty()) return;
-    if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
+bool NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
+    if (num_snapshots <= 0 || num_kv_blocks <= 0 || impl->snapshots.empty()) return false;
+    if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return false;
 
     impl->df2_pending_rollbacks.clear_slot(slot_id);
     impl->wait_async();
@@ -5127,6 +5127,7 @@ void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
         [blit endEncoding];
         impl->commit_and_wait(cb);
     }
+    return true;
 }
 
 void NemoChonkModel::spec_seed_history(int slot_id, const std::vector<int32_t>& toks) {

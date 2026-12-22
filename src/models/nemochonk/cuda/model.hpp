@@ -497,7 +497,7 @@ public:
     // Hides the ModelBackend void variant (as Ergo/generic_model do) so server.hpp duck-types a
     // real success value: false triggers the clean cold-prefill fallback instead of generating
     // from a half-restored slot.
-    bool restore_boundary_snapshot(int slot_id, int snap_id);
+    bool restore_boundary_snapshot(int slot_id, int snap_id) override;
 
     // SSD prefix-cache hooks consumed by server.hpp (export at checkpoint :822/:973, import on
     // radix miss :490). TP-coordinated via DsTpOp::ExportPrefixSsd/ImportPrefixSsd.

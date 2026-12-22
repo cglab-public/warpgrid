@@ -471,7 +471,7 @@ public:
     int inplace_prefix_max_truncate() const { return 0; }
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) override;
     void save_boundary_snapshot(int slot_id, int snap_id) override;
-    void restore_boundary_snapshot(int slot_id, int snap_id) override;
+    bool restore_boundary_snapshot(int slot_id, int snap_id) override;
     int dspark_swa_window() const { return df2.loaded ? df2.swa_window : 0; }
     int dspark_kv_capacity() const { return df2.loaded ? df2.max_kv_cap : 0; }
     int max_dspark_slots() const override { return (df2.loaded || mtp.loaded || spec_ngram) ? max_slots : 0; }

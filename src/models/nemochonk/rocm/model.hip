@@ -2190,9 +2190,9 @@ void NemoChonkModel::save_boundary_snapshot(int slot_id, int snap_id) {
     nc_hip_check(hipStreamSynchronize(stream), "pc_save_sync");
 }
 
-void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
-    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return;
-    if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
+bool NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
+    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return false;
+    if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return false;
 
     auto& sl = slots[(size_t)slot_id];
     sl.verify_pending = false;
@@ -2293,6 +2293,7 @@ void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
         df2_committed_end[(size_t)slot_id] = 0;
     }
     nc_hip_check(hipStreamSynchronize(stream), "pc_rest_sync");
+    return true;
 }
 
 bool NemoChonkModel::spec_seed_history(int slot_id, const int32_t* tokens, int n) {
