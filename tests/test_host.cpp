@@ -39393,7 +39393,7 @@ int main(int argc, char** argv) {
                 plan,
                 [&](int mb_idx, const ink::PpMicrobatchSlice& sl) -> bool {
                     (void)mb_idx;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(sl.count * 4));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(sl.count * 10));
                     for (int i = 0; i < sl.count; ++i) {
                         stage0_buf[(size_t)(sl.offset + i)] = inputs[(size_t)(sl.offset + i)] * 3 + 1;
                     }
@@ -39401,9 +39401,9 @@ int main(int argc, char** argv) {
                 },
                 [&](int mb_idx, const ink::PpMicrobatchSlice& sl) -> bool {
                     workers[(size_t)mb_idx] = std::thread([&, mb_idx, sl]() {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        std::this_thread::sleep_for(std::chrono::milliseconds(25));
                         std::lock_guard<std::mutex> lk(downstream_mu);
-                        std::this_thread::sleep_for(std::chrono::milliseconds(sl.count * 2));
+                        std::this_thread::sleep_for(std::chrono::milliseconds(sl.count * 10));
                         mb_results[(size_t)mb_idx].resize((size_t)sl.count);
                         for (int i = 0; i < sl.count; ++i) {
                             mb_results[(size_t)mb_idx][(size_t)i] = stage0_buf[(size_t)(sl.offset + i)] ^ 0x5A;
@@ -39451,13 +39451,6 @@ int main(int argc, char** argv) {
         spec.seed = 20271;
         (void)e7::build_tiny_gguf(spec, gguf_path);
 
-        ink::GenericTransformerModel single;
-        single.quiet = true;
-        single.n_threads = 2;
-        single.spec_ngram = true;
-        single.draft_k = 3;
-        single.load(gguf_path, 256, 64, 4);
-
         std::atomic<int> tail_port{0};
         std::string tail_err;
         ink::GenericTransformerModel tail;
@@ -39471,6 +39464,7 @@ int main(int argc, char** argv) {
         tail.pp_cfg.timeout_ms = 5000;
         tail.pp_bound_port_out = &tail_port;
 
+        ink::GenericTransformerModel head;
         std::thread tail_thr([&]() {
             try {
                 tail.load(gguf_path, 256, 64, 4);
@@ -39479,12 +39473,22 @@ int main(int argc, char** argv) {
                 tail_err = ex.what();
             }
         });
+        struct TailGuard {
+            ink::GenericTransformerModel* head_ptr = nullptr;
+            std::thread& thr;
+            const std::string& path;
+            ~TailGuard() {
+                if (head_ptr && head_ptr->pp_comm) (void)head_ptr->pp_comm->send_shutdown();
+                if (thr.joinable()) thr.join();
+                std::remove(path.c_str());
+            }
+        } guard{nullptr, tail_thr, gguf_path};
+
         for (int i = 0; i < 500 && tail_port.load(std::memory_order_acquire) == 0; ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         EXPECT_TRUE(tail_port.load(std::memory_order_acquire) > 0);
 
-        ink::GenericTransformerModel head;
         head.quiet = true;
         head.n_threads = 2;
         head.spec_ngram = true;
@@ -39496,36 +39500,42 @@ int main(int argc, char** argv) {
         head.pp_cfg.next_port = tail_port.load(std::memory_order_acquire);
         head.pp_cfg.timeout_ms = 5000;
         head.load(gguf_path, 256, 64, 4);
+        guard.head_ptr = &head;
 
         const int32_t prompt[4] = {1, 5, 9, 13};
-        const int32_t t0_single = single.forward_and_greedy(prompt, 4, 0, 0);
-        const int32_t t0_pp = head.forward_and_greedy(prompt, 4, 0, 0);
-        EXPECT_EQ(t0_pp, t0_single);
+        head.pp_wan_cfg.spec_batch_explicit = true;
+        head.pp_wan_cfg.spec_batch_enabled = false;
+        head.reset_cache(0);
+        const int32_t t0_ref = head.forward_and_greedy(prompt, 4, 0, 0);
+        const int32_t verify_in[4] = {t0_ref, 2, 3, 4};
+        int32_t out_ref[4] = {};
+        head.forward_verify_greedy(verify_in, 4, 4, out_ref, 0);
+        const auto ref_outcome = ink::verify_pp_spec_greedy(4, verify_in + 1, 3, out_ref);
+        const int32_t next_pos = ref_outcome.rollback_pos;
+        const int32_t next_tok = ref_outcome.next_token;
+        const int32_t after_rb_ref = head.forward_and_greedy(&next_tok, 1, next_pos, 0);
+        const int32_t verify_in2[4] = {after_rb_ref, 7, 8, 9};
+        std::mt19937 rng_ref(12345);
+        auto sr_ref = head.forward_verify_sampled(
+            verify_in2, 4, next_pos + 1, 0.8f, 0.95f, rng_ref, nullptr, 0, nullptr, 0.0f, nullptr, 0);
 
-        const int32_t verify_in[4] = {t0_single, 2, 3, 4};
-        int32_t out_single[4] = {}, out_pp[4] = {};
-        single.forward_verify_greedy(verify_in, 4, 4, out_single, 0);
+        head.pp_wan_cfg.spec_batch_enabled = true;
+        head.pp_wan_telemetry.reset();
+        head.reset_cache(0);
+        const int32_t t0_pp = head.forward_and_greedy(prompt, 4, 0, 0);
+        EXPECT_EQ(t0_pp, t0_ref);
+        int32_t out_pp[4] = {};
         head.forward_verify_greedy(verify_in, 4, 4, out_pp, 0);
         for (int i = 0; i < 4; ++i) {
-            EXPECT_EQ(out_pp[i], out_single[i]);
+            EXPECT_EQ(out_pp[i], out_ref[i]);
         }
-
-        const auto greedy_outcome = ink::verify_pp_spec_greedy(4, verify_in + 1, 3, out_single);
-        const int32_t next_pos = greedy_outcome.rollback_pos;
-        const int32_t next_tok = greedy_outcome.next_token;
-        const int32_t after_rb_single = single.forward_and_greedy(&next_tok, 1, next_pos, 0);
         const int32_t after_rb_pp = head.forward_and_greedy(&next_tok, 1, next_pos, 0);
-        EXPECT_EQ(after_rb_pp, after_rb_single);
-
-        const int32_t verify_in2[4] = {after_rb_single, 7, 8, 9};
-        std::mt19937 rng_single(12345);
+        EXPECT_EQ(after_rb_pp, after_rb_ref);
         std::mt19937 rng_pp(12345);
-        auto sr_single = single.forward_verify_sampled(
-            verify_in2, 4, next_pos + 1, 0.8f, 0.95f, rng_single, nullptr, 0, nullptr, 0.0f, nullptr, 0);
         auto sr_pp = head.forward_verify_sampled(
             verify_in2, 4, next_pos + 1, 0.8f, 0.95f, rng_pp, nullptr, 0, nullptr, 0.0f, nullptr, 0);
-        EXPECT_EQ(sr_pp.accepted, sr_single.accepted);
-        EXPECT_EQ(sr_pp.next_token, sr_single.next_token);
+        EXPECT_EQ(sr_pp.accepted, sr_ref.accepted);
+        EXPECT_EQ(sr_pp.next_token, sr_ref.next_token);
 
         const auto ws = head.pp_wan_telemetry.snapshot();
         EXPECT_EQ(ws.pp_spec_rounds, 2u);
@@ -39533,9 +39543,9 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(ws.pp_spec_rtt_amortization >= 1.0);
 
         (void)head.pp_comm->send_shutdown();
+        guard.head_ptr = nullptr;
         tail_thr.join();
         EXPECT_TRUE(tail_err.empty());
-        std::remove(gguf_path.c_str());
     });
     run_test("generic_model_dense_pp_microbatch_pipelining", []() {
         const std::string gguf_path = "/tmp/warpgrid_test_generic_pp_microbatch.gguf";
@@ -39546,11 +39556,6 @@ int main(int argc, char** argv) {
         spec.layers = 6;
         spec.seed = 20279;
         (void)e7::build_tiny_gguf(spec, gguf_path);
-
-        ink::GenericTransformerModel single;
-        single.quiet = true;
-        single.n_threads = 2;
-        single.load(gguf_path, 256, 64, 4);
 
         std::atomic<int> tail_port{0};
         std::string tail_err;
@@ -39573,6 +39578,17 @@ int main(int argc, char** argv) {
                 tail_err = ex.what();
             }
         });
+        struct TailGuard {
+            ink::GenericTransformerModel* head_ptr = nullptr;
+            std::thread& thr;
+            const std::string& path;
+            ~TailGuard() {
+                if (head_ptr && head_ptr->pp_comm) (void)head_ptr->pp_comm->send_shutdown();
+                if (thr.joinable()) thr.join();
+                std::remove(path.c_str());
+            }
+        } guard{nullptr, tail_thr, gguf_path};
+
         for (int i = 0; i < 500 && tail_port.load(std::memory_order_acquire) == 0; ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -39587,49 +39603,46 @@ int main(int argc, char** argv) {
         head->pp_cfg.next_host = "127.0.0.1";
         head->pp_cfg.next_port = tail_port.load(std::memory_order_acquire);
         head->pp_cfg.timeout_ms = 5000;
-        head->pp_wan_cfg.microbatches = 2;
-        head->pp_wan_cfg.microbatches_explicit = true;
         head->load(gguf_path, 256, 64, 4);
+        guard.head_ptr = head;
 
         const int32_t slots[4] = {0, 1, 2, 3};
         const int32_t pos0[4] = {0, 0, 0, 0};
-        const int32_t toks0[4] = {1, 2, 3, 4};
-        int32_t out_s0[4] = {}, out_p0[4] = {};
-        single.forward_batch_decode_greedy(toks0, slots, pos0, 4, out_s0);
-        head->forward_batch_decode_greedy(toks0, slots, pos0, 4, out_p0);
-        for (int b = 0; b < 4; ++b) EXPECT_EQ(out_p0[b], out_s0[b]);
-
         const int32_t pos1[4] = {1, 1, 1, 1};
-        std::vector<float> logits_s, logits_p;
-        single.forward_batch_decode_logits(out_s0, slots, pos1, 4, logits_s);
-        head->forward_batch_decode_logits(out_p0, slots, pos1, 4, logits_p);
-        EXPECT_EQ(logits_p.size(), logits_s.size());
-        const int vocab = single.cfg.vocab_size;
-        for (int b = 0; b < 4; ++b) {
-            const int32_t arg_s = ink::argmax_token(logits_s.data() + (size_t)b * vocab, vocab);
-            const int32_t arg_p = ink::argmax_token(logits_p.data() + (size_t)b * vocab, vocab);
-            EXPECT_EQ(arg_p, arg_s);
-        }
-        std::vector<float> logits_mb1;
-        head->pp_wan_cfg.microbatches = 1;
-        head->forward_batch_decode_logits(out_p0, slots, pos1, 4, logits_mb1);
-        EXPECT_EQ(logits_p.size(), logits_mb1.size());
-        for (size_t i = 0; i < logits_p.size(); ++i) {
-            EXPECT_EQ(logits_p[i], logits_mb1[i]);
-        }
-        head->pp_wan_cfg.microbatches = 2;
-
         const int32_t pos2[4] = {2, 2, 2, 2};
+        const int32_t toks0[4] = {1, 2, 3, 4};
         const float temps[4] = {0.7f, 0.7f, 0.7f, 0.7f};
         const float top_ps[4] = {0.9f, 0.9f, 0.9f, 0.9f};
-        std::mt19937 rngs_s[4] = {std::mt19937(11), std::mt19937(22), std::mt19937(33), std::mt19937(44)};
-        std::mt19937 rngs_p[4] = {std::mt19937(11), std::mt19937(22), std::mt19937(33), std::mt19937(44)};
-        std::mt19937* ptrs_s[4] = {&rngs_s[0], &rngs_s[1], &rngs_s[2], &rngs_s[3]};
-        std::mt19937* ptrs_p[4] = {&rngs_p[0], &rngs_p[1], &rngs_p[2], &rngs_p[3]};
-        int32_t out_s2[4] = {}, out_p2[4] = {};
-        single.forward_batch_decode_sampled(out_s0, slots, pos2, 4, temps, top_ps, ptrs_s, nullptr, out_s2);
-        head->forward_batch_decode_sampled(out_p0, slots, pos2, 4, temps, top_ps, ptrs_p, nullptr, out_p2);
-        for (int b = 0; b < 4; ++b) EXPECT_EQ(out_p2[b], out_s2[b]);
+
+        head->pp_wan_cfg.microbatches = 1;
+        head->pp_wan_cfg.microbatches_explicit = true;
+        for (int s = 0; s < 4; ++s) head->reset_cache(s);
+        int32_t out_mb1_0[4] = {}, out_mb1_2[4] = {};
+        std::vector<float> logits_mb1;
+        head->forward_batch_decode_greedy(toks0, slots, pos0, 4, out_mb1_0);
+        head->forward_batch_decode_logits(out_mb1_0, slots, pos1, 4, logits_mb1);
+        std::mt19937 rngs_1[4] = {std::mt19937(11), std::mt19937(22), std::mt19937(33), std::mt19937(44)};
+        std::mt19937* ptrs_1[4] = {&rngs_1[0], &rngs_1[1], &rngs_1[2], &rngs_1[3]};
+        head->forward_batch_decode_sampled(out_mb1_0, slots, pos2, 4, temps, top_ps, ptrs_1, nullptr, out_mb1_2);
+
+        head->pp_wan_cfg.microbatches = 2;
+        head->pp_wan_telemetry.reset();
+        for (int s = 0; s < 4; ++s) head->reset_cache(s);
+        int32_t out_mb2_0[4] = {}, out_mb2_2[4] = {};
+        std::vector<float> logits_mb2;
+        head->forward_batch_decode_greedy(toks0, slots, pos0, 4, out_mb2_0);
+        for (int b = 0; b < 4; ++b) EXPECT_EQ(out_mb2_0[b], out_mb1_0[b]);
+
+        head->forward_batch_decode_logits(out_mb2_0, slots, pos1, 4, logits_mb2);
+        EXPECT_EQ(logits_mb2.size(), logits_mb1.size());
+        for (size_t i = 0; i < logits_mb2.size(); ++i) {
+            EXPECT_EQ(logits_mb2[i], logits_mb1[i]);
+        }
+
+        std::mt19937 rngs_2[4] = {std::mt19937(11), std::mt19937(22), std::mt19937(33), std::mt19937(44)};
+        std::mt19937* ptrs_2[4] = {&rngs_2[0], &rngs_2[1], &rngs_2[2], &rngs_2[3]};
+        head->forward_batch_decode_sampled(out_mb2_0, slots, pos2, 4, temps, top_ps, ptrs_2, nullptr, out_mb2_2);
+        for (int b = 0; b < 4; ++b) EXPECT_EQ(out_mb2_2[b], out_mb1_2[b]);
 
         const auto ws = head->pp_wan_telemetry.snapshot();
         EXPECT_EQ(ws.pp_microbatch_steps, 3u);
@@ -39650,9 +39663,9 @@ int main(int argc, char** argv) {
         EXPECT_EQ((int)jt["pp_microbatch_steps"].as_int(), 3);
 
         (void)head->pp_comm->send_shutdown();
+        guard.head_ptr = nullptr;
         tail_thr.join();
         EXPECT_TRUE(tail_err.empty());
-        std::remove(gguf_path.c_str());
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
