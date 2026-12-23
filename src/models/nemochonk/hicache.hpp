@@ -56,11 +56,21 @@ struct NemoChonkSsdGeometry {
     uint32_t kv_block_tokens = 64;   // must equal kKvBlockSize (64); the generic packers hardcode it
     int num_gdp_blocks = 40;
     std::vector<size_t> snap_slice_bytes;
+    // V2 (MTP): when true, global_kv_raw appends one MTP indexer + one MTP
+    // KV plane per block, and local_snap_raw appends a uint8 mtp_valid flag
+    // plus mtp_hidden_bytes of mtp_last_hidden. Both are 0 when false (V1).
+    bool has_mtp = false;
+    size_t mtp_hidden_bytes = 0;
 
     size_t block_bytes() const {
         return static_cast<size_t>(kv_block_tokens) *
                (static_cast<size_t>(num_dsa_indexers) * static_cast<size_t>(idx_row_bytes) +
                 static_cast<size_t>(num_dsa_kv_layers) * static_cast<size_t>(kv_row_bytes));
+    }
+    // Per-block bytes of the appended MTP section (0 when !has_mtp).
+    size_t mtp_block_bytes() const {
+        return has_mtp ? static_cast<size_t>(kv_block_tokens) *
+               (static_cast<size_t>(idx_row_bytes) + static_cast<size_t>(kv_row_bytes)) : 0;
     }
 };
 
@@ -132,6 +142,17 @@ inline size_t nemochonk_snapshot_payload_bytes(const NemoChonkSsdGeometry& geom)
     if (!hicache_compute_snapshot_bytes(slices, bytes)) return 0;
     if (bytes > std::numeric_limits<size_t>::max()) return 0;
     return static_cast<size_t>(bytes);
+}
+
+// Full local_snap_raw size: GDP slices + V2 MTP tail (uint8 mtp_valid flag +
+// mtp_hidden_bytes) when geom.has_mtp. V1 geometries (has_mtp=false) are
+// identical to nemochonk_snapshot_payload_bytes().
+inline size_t nemochonk_local_snap_bytes(const NemoChonkSsdGeometry& geom) {
+    const size_t base = nemochonk_snapshot_payload_bytes(geom);
+    if (base == 0) return 0;
+    if (!geom.has_mtp) return base;
+    if (geom.mtp_hidden_bytes == 0) return 0;
+    return base + sizeof(uint8_t) + geom.mtp_hidden_bytes;
 }
 
 // Tier-3 auto policy resolver. Only the Tier-3 SSD route is resolved here (Tier-1/2 sizing lives in
@@ -456,15 +477,18 @@ inline bool validate_nemochonk_ssd_payload(
     if (num_blocks == 0) return false;
     if (payload.hdr.num_global_visits != static_cast<uint32_t>(geom.num_dsa_indexers)) return false;
     if (payload.hdr.num_local_visits != 0u) return false;
-    if (payload.hdr.flags != (kSsdKvFlagNemoIdxRow132 | kSsdKvFlagNemoKvRow528)) return false;
+    // V1 (no MTP) or V2 (MTP planes + hidden tail); the flag must match geom.
+    const uint32_t want_flags = (kSsdKvFlagNemoIdxRow132 | kSsdKvFlagNemoKvRow528) |
+                                (geom.has_mtp ? kSsdKvFlagNemoMtpV2 : 0u);
+    if (payload.hdr.flags != want_flags) return false;
 
     const uint64_t tokens = static_cast<uint64_t>(num_blocks) * geom.kv_block_tokens;
     if (tokens > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
-    const size_t blk_bytes = geom.block_bytes();
+    const size_t blk_bytes = geom.block_bytes() + geom.mtp_block_bytes();
     if (blk_bytes == 0) return false;
     if (static_cast<uint64_t>(payload.global_kv_raw.size()) != static_cast<uint64_t>(num_blocks) * blk_bytes) return false;
 
-    const size_t snap_bytes = nemochonk_snapshot_payload_bytes(geom);
+    const size_t snap_bytes = nemochonk_local_snap_bytes(geom);
     if (snap_bytes == 0) return false;
     if (payload.local_snap_raw.size() != snap_bytes) return false;  // already includes the int32 prefix
 

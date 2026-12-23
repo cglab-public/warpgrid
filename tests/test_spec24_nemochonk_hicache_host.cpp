@@ -242,6 +242,69 @@ static int test_nemochonk_snapshot_slices_roundtrip() {
     return 0;
 }
 
+// V2 (MTP): global payload appends one MTP indexer + one MTP KV plane per
+// block; local payload appends uint8 mtp_valid + mtp_hidden_bytes. The flag
+// must match the geometry: V2 entries validate only against has_mtp geometry
+// and V1 entries only against non-MTP geometry.
+static int test_nemochonk_mtp_v2_validation() {
+    ink::NemoChonkSsdGeometry geom;
+    geom.num_gdp_blocks = 40;
+    geom.snap_slice_bytes.resize(160);
+    for (int i = 0; i < 40; ++i) {
+        geom.snap_slice_bytes[i * 4 + 0] = 17;
+        geom.snap_slice_bytes[i * 4 + 1] = 19;
+        geom.snap_slice_bytes[i * 4 + 2] = 23;
+        geom.snap_slice_bytes[i * 4 + 3] = 29;
+    }
+    const int pool = 4;
+    const int nb = 2;
+    const std::vector<int32_t> phys = {1, 3};
+    const int snap_pos = nb * 64;
+
+    auto src = t::make_src_planes(geom, pool);
+    std::vector<std::vector<uint8_t>> snap_owner;
+    auto snap_src = t::make_snap_src(geom, snap_owner);
+    ink::SsdKvPayload v1{};
+    CHECK(ink::nemochonk_pack_prefix_payload(geom, src.idx_ptrs, src.kv_ptrs, snap_src, phys, nb,
+                                             snap_pos, v1));
+    v1.tokens.assign(static_cast<size_t>(snap_pos), 7);
+    int nb_out = 0, sp_out = 0;
+    CHECK(ink::validate_nemochonk_ssd_payload(v1, geom, 4096, &nb_out, &sp_out));
+
+    // Promote to V2: append MTP planes (idx then kv, per block) and hidden tail.
+    ink::NemoChonkSsdGeometry geom_mtp = geom;
+    geom_mtp.has_mtp = true;
+    geom_mtp.mtp_hidden_bytes = 128;
+    ink::SsdKvPayload v2 = v1;
+    v2.hdr.flags |= ink::kSsdKvFlagNemoMtpV2;
+    const size_t idx_blk = static_cast<size_t>(geom.kv_block_tokens) * geom.idx_row_bytes;
+    const size_t kv_blk = static_cast<size_t>(geom.kv_block_tokens) * geom.kv_row_bytes;
+    for (int b = 0; b < nb; ++b) {
+        v2.global_kv_raw.insert(v2.global_kv_raw.end(), idx_blk, (uint8_t)(0xA0 + b));
+        v2.global_kv_raw.insert(v2.global_kv_raw.end(), kv_blk, (uint8_t)(0xB0 + b));
+    }
+    v2.local_snap_raw.push_back((uint8_t)1);  // mtp_valid
+    v2.local_snap_raw.insert(v2.local_snap_raw.end(), geom_mtp.mtp_hidden_bytes, (uint8_t)0x5A);
+    CHECK(v2.global_kv_raw.size() == static_cast<size_t>(nb) * (geom.block_bytes() + geom_mtp.mtp_block_bytes()));
+    CHECK(v2.local_snap_raw.size() == ink::nemochonk_local_snap_bytes(geom_mtp));
+    CHECK(ink::validate_nemochonk_ssd_payload(v2, geom_mtp, 4096, &nb_out, &sp_out));
+    CHECK(nb_out == nb);
+    CHECK(sp_out == snap_pos);
+
+    // Cross-geometry: V2 payload must fail against V1 geometry, V1 against MTP.
+    CHECK(!ink::validate_nemochonk_ssd_payload(v2, geom, 4096, &nb_out, &sp_out));
+    CHECK(!ink::validate_nemochonk_ssd_payload(v1, geom_mtp, 4096, &nb_out, &sp_out));
+
+    // Wrong hidden-tail size must fail.
+    ink::SsdKvPayload bad = v2;
+    bad.local_snap_raw.pop_back();
+    CHECK(!ink::validate_nemochonk_ssd_payload(bad, geom_mtp, 4096, &nb_out, &sp_out));
+
+    ++g_pass;
+    std::printf("[PASS] test_nemochonk_mtp_v2_validation (V2 flag/geometry matching, MTP planes + hidden tail)\n");
+    return 0;
+}
+
 // (c) Rejections: negative phys block, layer-count mismatch, truncated global KV, num_blocks==0,
 // snap_pos/max_seq_len overflow, flags/geometry-field mismatch, slice size mismatch.
 static int test_nemochonk_rejections() {
@@ -490,6 +553,7 @@ static int test_nemochonk_dir_namespacing() {
 int main() {
     if (test_nemochonk_roundtrip_nonmonotonic_blocks() != 0) return 1;
     if (test_nemochonk_snapshot_slices_roundtrip() != 0) return 1;
+    if (test_nemochonk_mtp_v2_validation() != 0) return 1;
     if (test_nemochonk_rejections() != 0) return 1;
     if (test_nemochonk_geometry_identities() != 0) return 1;
     if (test_nemochonk_policy() != 0) return 1;

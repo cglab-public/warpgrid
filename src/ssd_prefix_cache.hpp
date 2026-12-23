@@ -67,6 +67,10 @@ static constexpr uint32_t kSsdKvFlagErgoCudaBf16 = 64u;
 // idx_row_bytes = 132 / kv_row_bytes = 528 per-token row widths are part of the on-disk contract.
 static constexpr uint32_t kSsdKvFlagNemoIdxRow132 = 128u;
 static constexpr uint32_t kSsdKvFlagNemoKvRow528 = 256u;
+// V2: NemoChonk MTP planes appended after the main DSA planes in
+// global_kv_raw (one indexer + one KV plane per block), and
+// mtp_last_hidden + validity appended to local_snap_raw.
+static constexpr uint32_t kSsdKvFlagNemoMtpV2 = 512u;
 
 struct SsdKvEntryHeader {
     char magic[8] = {'W', 'G', 'K', 'V', '0', '0', '0', '1'};
