@@ -412,6 +412,25 @@ class QualityCliTest(unittest.TestCase):
         self.assertIn("--seed 42", out)
         self.assertIn("--hardmode", out)
 
+    def test_dry_run_redacts_api_key(self):
+        secret = "sk-super-secret-token-98765"
+        code, out, err = self._run([
+            "--suite", str(SUITE_PATH),
+            "--base-url", "http://127.0.0.1:8080",
+            "--model", "Qwen/Qwen4-35B-A3B",
+            "--box", "big-box",
+            "--warpgrid-version", "v0.11.0",
+            "--git-sha", "8f00b16",
+            "--suites", "teb-hardmode",
+            "--api-key", secret,
+            "--dry-run",
+        ])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(secret, out)
+        self.assertNotIn(secret, err)
+        self.assertIn("--api-key", out)
+        self.assertIn("<redacted>", out)
+
     def test_missing_binaries_print_actionable_install_hints(self):
         with mock.patch("bench.run_quality.shutil.which", return_value=None):
             code, _, err = self._run([

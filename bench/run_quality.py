@@ -323,7 +323,20 @@ def build_teb_command(
 
 def _format_shell_command(cmd: list[str], env_overrides: dict[str, str] | None = None) -> str:
     prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in (env_overrides or {}).items())
-    joined = " ".join(shlex.quote(part) for part in cmd)
+    sanitized: list[str] = []
+    redact_next = False
+    for part in cmd:
+        if redact_next:
+            sanitized.append("<redacted>")
+            redact_next = False
+        elif part == "--api-key":
+            sanitized.append(part)
+            redact_next = True
+        elif part.startswith("--api-key="):
+            sanitized.append("--api-key=<redacted>")
+        else:
+            sanitized.append(part)
+    joined = " ".join(shlex.quote(part) for part in sanitized)
     return f"{prefix} {joined}".strip()
 
 
@@ -538,6 +551,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(_format_shell_command(cmd, env_overrides))
             if "teb-hardmode" in selected_suites:
                 tjson = Path(args.teb_json_out or "/tmp/warpgrid-teb.json")
+                has_api_key = bool(args.api_key)
                 cmd = build_teb_command(
                     base_url=args.base_url,
                     model=args.model,
@@ -547,7 +561,7 @@ def main(argv: list[str] | None = None) -> int:
                     tool_format=args.teb_format,
                     thinking=args.eval_thinking,
                     max_output_tokens=args.max_output_tokens,
-                    api_key=args.api_key,
+                    api_key="<redacted>" if has_api_key else None,
                     temperature=args.teb_temperature,
                     parallel=args.teb_parallel,
                     teb_bin=args.teb_bin,
