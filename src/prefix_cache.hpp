@@ -1560,7 +1560,14 @@ inline int exact_decoder_suffix_min_valid_swa(int suffix_origin, int min_suffix_
 // would poison the radix cache with an incomplete boundary). The strict
 // min_suffix_rows threshold (not exact_decoder_suffix_min_valid_swa) is
 // intentional for publishing: a checkpoint boundary must be fully
-// decoder-valid, not merely SWA-valid.
+// decoder-valid, not merely SWA-valid. The decoder-suffix term is
+// forward-looking: no current OpenAIServer model overrides
+// exact_decoder_suffix_min_rows() (only DeepSeek V4.1 does, on its own
+// server), so it is inert today and guards the day a suffix-prefill model
+// rides the generic loop. `decoder_suffix_origin` is never reset after
+// the suffix runs; the planner self-heals via
+// `if (current_suffix_origin > p) current_suffix_origin = 0`, and the
+// `pos - origin >= min_suffix_rows` predicate stays correct regardless.
 inline bool rescue_checkpoint_allowed(int pos, int cached_tokens, int prompt_len,
                                       int decoder_suffix_origin, int min_suffix_rows,
                                       bool already_published, int min_progress = 2048) {
