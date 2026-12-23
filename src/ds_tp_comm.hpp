@@ -97,6 +97,10 @@ enum class DsTpOp : int32_t {
     DumpReapProfile = 29,
     ExportPrefixSsd = 30,
     ImportPrefixSsd = 31,
+    // Keep-warm Tier-B: spec-state reset + recurrent-state restore from a boundary
+    // snapshot WITHOUT the O(cached) KV-plane pool->slot copy (slot planes already hold
+    // the identical prefix). kw_mode/kw_boundary carry the keep-warm contract.
+    RestoreStateOnly = 32,
 };
 
 struct DsTpStepCmd {
@@ -111,6 +115,10 @@ struct DsTpStepCmd {
     float temp = 0.0f;
     float top_p = 1.0f;
     int32_t top_k = 0;
+    // Keep-warm (RestoreStateOnly): kw_mode != 0 marks a keep-warm state-only restore;
+    // kw_boundary = hit boundary in tokens; every rank must hold snapshots[T].pos == kw_boundary.
+    int32_t kw_mode = 0;
+    int32_t kw_boundary = 0;
 };
 
 inline bool ds_parse_host_port(const std::string& spec, std::string& host, int& port) {

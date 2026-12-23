@@ -519,6 +519,23 @@ public:
     // from a half-restored slot.
     bool restore_boundary_snapshot(int slot_id, int snap_id) override;
 
+    // Keep-warm slot (docs/SCOPE-KEEPWARM-CHUNK.md): skip the O(cached) KV-plane
+    // pool->slot restore copy when the slot still holds this session's buffers.
+    // Tier A (append-only) resumes from the live slot state with no restore at all;
+    // Tier B (diverged) restores only the recurrent/spec state from the boundary
+    // snapshot (restore_boundary_snapshot_state_only) and keeps the slot's KV planes.
+    bool supports_keep_warm() const {
+        return num_snapshots > 0 && num_kv_blocks > 0 && !snapshots.empty();
+    }
+    // True when no speculative machinery is mid-flight on this slot: safe to keep warm.
+    bool slot_end_state_quiescent(int slot_id) const;
+    // Host-only check on rank 0: snapshot is valid and its boundary pos matches exactly.
+    bool snapshot_boundary_ok(int snap_id, int expected_pos) const;
+    // Tier-B restore: spec-state reset + GDP conv/SSM + mtp_last_hidden + df2 ring from
+    // the boundary snapshot, WITHOUT the KV-plane copies. Returns false (no side
+    // effects) when validation fails; caller then falls back to the full restore.
+    bool restore_boundary_snapshot_state_only(int slot_id, int snap_id, int boundary);
+
     // SSD prefix-cache hooks consumed by server.hpp (export at checkpoint :822/:973, import on
     // radix miss :490). TP-coordinated via DsTpOp::ExportPrefixSsd/ImportPrefixSsd.
     bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens, int num_blocks,
@@ -740,6 +757,12 @@ private:
     void execute_set_slot_block_table_local(int slot_id, const int32_t* blocks, int num_blocks);
     void execute_save_boundary_snapshot_local(int slot_id, int snap_id);
     void execute_restore_boundary_snapshot_local(int slot_id, int snap_id);
+    // Halves of execute_restore_boundary_snapshot_local (wrapper keeps today's order:
+    // spec reset -> KV planes -> recurrent state). Keep-warm Tier B runs only the
+    // spec reset + recurrent state halves.
+    void restore_boundary_spec_reset_local(int slot_id);
+    void restore_boundary_kv_planes_local(int slot_id, int snap_id);
+    void restore_boundary_recurrent_state_local(int slot_id, int snap_id);
     int32_t execute_forward_greedy_local(const int32_t* h_tokens, int T, int start_pos, int slot_id);
     void execute_forward_logits_local(const int32_t* h_tokens, int T, int start_pos, std::vector<float>* h_logits, int slot_id);
 };

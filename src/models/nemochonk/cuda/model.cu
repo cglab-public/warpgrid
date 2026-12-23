@@ -2749,6 +2749,22 @@ void NemoChonkModel::run_tp_worker_loop() {
             execute_save_boundary_snapshot_local(cmd.slot_id, cmd.T);
         } else if (cmd.op == DsTpOp::RestoreBoundarySnapshot) {
             execute_restore_boundary_snapshot_local(cmd.slot_id, cmd.T);
+        } else if (cmd.op == DsTpOp::RestoreStateOnly) {
+            // Keep-warm Tier B: rank 0 pre-validated the boundary; a mismatch here means
+            // rank state diverged — fail fast (this worker has no rank-0 abort_tp path).
+            if (cmd.kw_mode == 0 || cmd.T < 0 || cmd.T >= (int)snapshots.size() ||
+                snapshots[(size_t)cmd.T].pos != cmd.kw_boundary) {
+                throw std::runtime_error(
+                    "RestoreStateOnly: snapshot boundary mismatch (snap=" + std::to_string(cmd.T) +
+                    " kw_boundary=" + std::to_string(cmd.kw_boundary) + ")");
+            }
+            restore_boundary_spec_reset_local(cmd.slot_id);
+            // Mirror the full restore's saved_blocks rewind (its planes half does this):
+            // pool blocks above the boundary must be re-saved from the new sequence.
+            if (cmd.slot_id >= 0 && cmd.slot_id < (int)slots.size()) {
+                slots[(size_t)cmd.slot_id].saved_blocks = cmd.kw_boundary / kKvBlockSize;
+            }
+            restore_boundary_recurrent_state_local(cmd.slot_id, cmd.T);
         } else if (cmd.op == DsTpOp::ExportPrefixSsd || cmd.op == DsTpOp::ImportPrefixSsd) {
             // Packed payload after the cmd: [tok_lo,tok_hi] * (num_blocks*64) then phys_blocks[num_blocks].
             const int n = cmd.T;
@@ -2990,10 +3006,8 @@ void NemoChonkModel::save_boundary_snapshot(int slot_id, int snap_id) {
     execute_save_boundary_snapshot_local(slot_id, snap_id);
 }
 
-void NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int snap_id) {
-    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return;
-    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return;
-
+void NemoChonkModel::restore_boundary_spec_reset_local(int slot_id) {
+    if (slot_id < 0 || slot_id >= (int)slots.size()) return;
     auto& sl = slots[(size_t)slot_id];
     sl.verify_pending = false;
     sl.last_draft_skipped_mtp = false;
@@ -3004,7 +3018,13 @@ void NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int sn
     if (df2.loaded && slot_id < (int)df2_precommitted_len.size()) {
         df2_precommitted_len[(size_t)slot_id] = 0;
     }
+}
 
+void NemoChonkModel::restore_boundary_kv_planes_local(int slot_id, int snap_id) {
+    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return;
+    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return;
+
+    auto& sl = slots[(size_t)slot_id];
     const auto& sn = snapshots[(size_t)snap_id];
     const int max_seq_blocks = max_seq_len / kKvBlockSize;
     const int n_blocks = std::min({sn.pos / kKvBlockSize, (int)sl.block_table.size(), max_seq_blocks});
@@ -3040,6 +3060,16 @@ void NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int sn
     }
     sl.prefilled_pos = n_blocks * kKvBlockSize;
     sl.saved_blocks = n_blocks;
+}
+
+void NemoChonkModel::restore_boundary_recurrent_state_local(int slot_id, int snap_id) {
+    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return;
+    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return;
+
+    auto& sl = slots[(size_t)slot_id];
+    const auto& sn = snapshots[(size_t)snap_id];
+    const int max_seq_blocks = max_seq_len / kKvBlockSize;
+    const int n_blocks = std::min({sn.pos / kKvBlockSize, (int)sl.block_table.size(), max_seq_blocks});
 
     const int conv_state_len = cfg.gdp.conv_kernel_size - 1;
     const size_t q_bytes = (size_t)(tp_plan.gdp_h_local * cfg.gdp.qk_head_dim) * (size_t)conv_state_len * sizeof(__nv_bfloat16);
@@ -3094,6 +3124,15 @@ void NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int sn
     nc_cuda_check(cudaStreamSynchronize(stream), "pc_rest_sync");
 }
 
+// Wrapper keeps today's exact order and semantics: spec reset -> KV planes -> recurrent state.
+void NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int snap_id) {
+    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return;
+    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return;
+    restore_boundary_spec_reset_local(slot_id);
+    restore_boundary_kv_planes_local(slot_id, snap_id);
+    restore_boundary_recurrent_state_local(slot_id, snap_id);
+}
+
 bool NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
     if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return false;
     if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return false;
@@ -3106,6 +3145,52 @@ bool NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
         bcast_tp_cmd(cmd);
     }
     execute_restore_boundary_snapshot_local(slot_id, snap_id);
+    return true;
+}
+
+bool NemoChonkModel::slot_end_state_quiescent(int slot_id) const {
+    if (slot_id < 0 || slot_id >= (int)slots.size()) return false;
+    const auto& sl = slots[(size_t)slot_id];
+    if (sl.verify_pending || sl.chain_draft_valid) return false;
+    if (df2.loaded && slot_id < (int)df2_precommitted_len.size() &&
+        df2_precommitted_len[(size_t)slot_id] != 0) {
+        return false;
+    }
+    return true;
+}
+
+bool NemoChonkModel::snapshot_boundary_ok(int snap_id, int expected_pos) const {
+    if (num_snapshots <= 0 || snapshots.empty()) return false;
+    if (snap_id < 0 || snap_id >= num_snapshots || snap_id >= (int)snapshots.size()) return false;
+    if (expected_pos <= 0) return false;
+    return snapshots[(size_t)snap_id].pos == expected_pos;
+}
+
+// Keep-warm Tier B: the slot's KV planes already hold the identical prefix below
+// `boundary`, so only the speculative-state reset and the recurrent state (GDP conv/SSM,
+// mtp_last_hidden, df2 ring) are rewound from the boundary snapshot. Pre-validates on
+// rank 0 before any broadcast; a false return leaves every rank untouched (the caller
+// then runs the full restore_boundary_snapshot, which broadcasts its own op).
+bool NemoChonkModel::restore_boundary_snapshot_state_only(int slot_id, int snap_id, int boundary) {
+    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return false;
+    if (slot_id < 0 || slot_id >= (int)slots.size()) return false;
+    if (snap_id < 0 || snap_id >= num_snapshots || snap_id >= (int)snapshots.size()) return false;
+    if (boundary <= 0 || snapshots[(size_t)snap_id].pos != boundary) return false;
+    if (tp_size > 1 && tp_rank == 0) {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::RestoreStateOnly;
+        cmd.slot_id = slot_id;
+        cmd.T = snap_id;
+        cmd.kw_mode = 1;
+        cmd.kw_boundary = boundary;
+        bcast_tp_cmd(cmd);
+    }
+    restore_boundary_spec_reset_local(slot_id);
+    // Mirror the full restore's saved_blocks rewind (its planes half does this): pool
+    // blocks above the boundary must be re-saved from the new sequence at the next
+    // checkpoint, so saved_blocks must not stay past the boundary.
+    slots[(size_t)slot_id].saved_blocks = boundary / kKvBlockSize;
+    restore_boundary_recurrent_state_local(slot_id, snap_id);
     return true;
 }
 
