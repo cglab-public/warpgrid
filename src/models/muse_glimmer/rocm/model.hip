@@ -2945,7 +2945,7 @@ void MuseGlimmerModel::forward_batch_decode_tail_sampled_impl(
     for (int b = 0; b < B; ++b) {
         pp_record_slot_tokens(h_slots[b], h_positions[b], h_tokens + b, 1);
     }
-    const int req_mb = pp_wan_cfg.effective_microbatches(B, true, is_failed_over);
+    const int req_mb = pp_wan_cfg.effective_microbatches(B, true, now_failed_over);
     const auto mb_plan = plan_pp_microbatches(B, req_mb, tp_size == 1);
     uint8_t pp_status = 0u;
     int32_t rebal_rng[2] = {0, -1};
