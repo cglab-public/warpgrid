@@ -291,8 +291,16 @@ class OpenAIServer : public HttpServerBase {
         // snapshot + Tier-3 SSD export when enabled). Used at planned checkpoint
         // positions and, on cancel, as a rescue checkpoint for partial prefills
         // so a client retry resumes from `p` instead of the last planned boundary.
-        auto publish_checkpoint = [&](const std::shared_ptr<RequestState>& r, int p) {
-            if (p <= 0 || (p % kKvBlockSize) != 0 || r->slot_id < 0) return;
+        // Shared with the exact-decoder-suffix planner and the rescue gate so
+        // the two can never drift apart.
+        auto model_min_suffix_rows = [&]() -> int {
+            if constexpr (requires(const ModelT& m) { m.exact_decoder_suffix_min_rows(); }) {
+                return model_.exact_decoder_suffix_min_rows();
+            }
+            return 0;
+        };
+        auto publish_checkpoint = [&](const std::shared_ptr<RequestState>& r, int p) -> bool {
+            if (p <= 0 || (p % kKvBlockSize) != 0 || r->slot_id < 0) return false;
             int32_t sid = prefix_cache.alloc_snapshot();
             int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
                                                                slot_blocks[r->slot_id], sid);
@@ -326,14 +334,24 @@ class OpenAIServer : public HttpServerBase {
                     }
                 }
             }
+            return attached_sid >= 0;
         };
 
         // Rescue partial prefill progress on cancel: checkpoint the last completed
-        // chunk so a retry resumes from here. No-op when nothing new was computed.
+        // chunk so a retry resumes from here. No-op when nothing new was computed,
+        // when `pos` is already a published planned checkpoint, or when a
+        // decoder-suffix model has not yet run the decoder window (publishing
+        // there would poison the cache with incomplete decoder state).
         auto rescue_prefill_checkpoint = [&](const std::shared_ptr<RequestState>& r) {
-            if (model_.num_snapshots <= 0 || r->pos <= r->cached_tokens ||
-                (r->pos % kKvBlockSize) != 0 || r->pos >= (int)r->prompt_ids.size()) return;
-            publish_checkpoint(r, r->pos);
+            if (model_.num_snapshots <= 0) return;
+            const bool already_published =
+                r->cp_idx > 0 && r->cp_idx <= r->cp_positions.size() &&
+                r->cp_positions[r->cp_idx - 1] == r->pos;
+            if (!rescue_checkpoint_allowed(r->pos, r->cached_tokens,
+                                           (int)r->prompt_ids.size(),
+                                           r->decoder_suffix_origin, model_min_suffix_rows(),
+                                           already_published)) return;
+            if (!publish_checkpoint(r, r->pos)) return;
             fprintf(stderr, "[warpgrid] info: prefill-cancel rescue checkpoint req#%llu pos=%d cached=%d plen=%zu\n",
                     (unsigned long long)r->req_id, r->pos, r->cached_tokens, r->prompt_ids.size());
         };
@@ -597,7 +615,7 @@ class OpenAIServer : public HttpServerBase {
                 auto& r = active[idx];
                 if (r->prefill_done || r->prefill_initialized) { ++idx; continue; }
                 if (r->cancelled.load(std::memory_order_relaxed)) {
-                    rescue_prefill_checkpoint(r);
+                    // No rescue here: prefill never started, so r->pos is still 0.
                     finish_active_at(idx);
                     continue;
                 }
@@ -898,10 +916,7 @@ class OpenAIServer : public HttpServerBase {
                 }
                 int p = r->pos;
                 int next_cp = (r->cp_idx < r->cp_positions.size()) ? r->cp_positions[r->cp_idx] : 0;
-                int min_suffix_rows = 0;
-                if constexpr (requires(const ModelT& m) { m.exact_decoder_suffix_min_rows(); }) {
-                    min_suffix_rows = model_.exact_decoder_suffix_min_rows();
-                }
+                const int min_suffix_rows = model_min_suffix_rows();
                 ExactDecoderSuffixPlan splan = plan_exact_decoder_suffix_chunk(
                     p, prefill_chunk, plen, next_cp, min_suffix_rows,
                     r->decoder_suffix_origin, true, kKvBlockSize);

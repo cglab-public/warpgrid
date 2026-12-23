@@ -2283,6 +2283,34 @@ static void test_ragged_prefill_batch_planner() {
     EXPECT_EQ(capped[1], (size_t)1);
 }
 
+static void test_rescue_checkpoint_allowed() {
+    // Plain model (no decoder suffix): mid-prefill block-aligned progress is publishable.
+    EXPECT_TRUE(ink::rescue_checkpoint_allowed(4096, 0, 65536, 0, 0, false));
+    EXPECT_TRUE(ink::rescue_checkpoint_allowed(4096, 1024, 65536, 0, 0, false));
+    // No progress / unaligned / full prompt: no-op.
+    EXPECT_TRUE(!ink::rescue_checkpoint_allowed(0, 0, 65536, 0, 0, false));
+    EXPECT_TRUE(!ink::rescue_checkpoint_allowed(1024, 1024, 65536, 0, 0, false));
+    EXPECT_TRUE(!ink::rescue_checkpoint_allowed(4100, 0, 65536, 0, 0, false));
+    EXPECT_TRUE(!ink::rescue_checkpoint_allowed(65536, 0, 65536, 0, 0, false));
+    // Already published as a planned checkpoint: skip the redundant export.
+    EXPECT_TRUE(!ink::rescue_checkpoint_allowed(4096, 0, 65536, 0, 0, true));
+    // Decoder-suffix model: encoder_only chunks before the suffix have no
+    // decoder state — publishing there would poison the cache.
+    EXPECT_TRUE(!ink::rescue_checkpoint_allowed(4096, 0, 65536, 8192, 1024, false));
+    EXPECT_TRUE(!ink::rescue_checkpoint_allowed(8192, 0, 65536, 8192, 1024, false));
+    EXPECT_TRUE(!ink::rescue_checkpoint_allowed(9088, 0, 65536, 8192, 1024, false));
+    // Suffix ran for at least min_suffix_rows: publishable.
+    EXPECT_TRUE(ink::rescue_checkpoint_allowed(9216, 0, 65536, 8192, 1024, false));
+    EXPECT_TRUE(ink::rescue_checkpoint_allowed(16384, 0, 65536, 8192, 1024, false));
+    // min_suffix_rows == 0 models never enter encoder_only mode.
+    EXPECT_TRUE(ink::rescue_checkpoint_allowed(4096, 0, 65536, 0, 0, false));
+    // Progress floor: tiny progress is not worth a snapshot alloc / export.
+    EXPECT_TRUE(!ink::rescue_checkpoint_allowed(1024, 0, 65536, 0, 0, false));
+    EXPECT_TRUE(ink::rescue_checkpoint_allowed(2048, 0, 65536, 0, 0, false));
+    EXPECT_TRUE(!ink::rescue_checkpoint_allowed(3072, 2048, 65536, 0, 0, false));
+    EXPECT_TRUE(ink::rescue_checkpoint_allowed(4096, 2048, 65536, 0, 0, false));
+}
+
 static void test_repetition_loop_detector() {
     ink::RepetitionLoopDetector det_normal;
     for (int i = 0; i < 400; ++i) {
@@ -17227,6 +17255,7 @@ int main(int argc, char** argv) {
     run_test("test_speculative_rejection_sampling_exact_distribution", test_speculative_rejection_sampling_exact_distribution);
     run_test("test_slot_live_stream_telemetry_and_utf8_tail", test_slot_live_stream_telemetry_and_utf8_tail);
     run_test("test_ragged_prefill_batch_planner", test_ragged_prefill_batch_planner);
+    run_test("test_rescue_checkpoint_allowed", test_rescue_checkpoint_allowed);
     run_test("test_repetition_loop_detector", test_repetition_loop_detector);
     run_test("test_multimodal_image_hashed_prefix_cache", test_multimodal_image_hashed_prefix_cache);
     run_test("test_inkling_loop_mitigations", test_inkling_loop_mitigations);
