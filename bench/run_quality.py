@@ -276,7 +276,7 @@ def build_gbench_command(
     return cmd, env
 
 
-def build_teb_command(
+def _build_teb_base_command(
     *,
     base_url: str,
     model: str,
@@ -286,12 +286,10 @@ def build_teb_command(
     tool_format: str = "openai",
     thinking: bool = True,
     max_output_tokens: int | None = None,
-    api_key: str | None = None,
     temperature: float | None = None,
     parallel: int | None = None,
     teb_bin: str = "tool-eval-bench",
 ) -> list[str]:
-    """Construct the ``tool-eval-bench run`` command line with pinned Hard Mode defaults."""
     cmd = [
         teb_bin,
         "run",
@@ -312,12 +310,44 @@ def build_teb_command(
         cmd.append("--no-think")
     if max_output_tokens is not None:
         cmd.extend(["--backend-kwargs", json.dumps({"max_tokens": max_output_tokens})])
-    if api_key:
-        cmd.extend(["--api-key", api_key])
     if temperature is not None:
         cmd.extend(["--temperature", str(temperature)])
     if parallel is not None:
         cmd.extend(["--parallel", str(parallel)])
+    return cmd
+
+
+def build_teb_command(
+    *,
+    base_url: str,
+    model: str,
+    json_file: Path,
+    seed: int = DEFAULT_TEB_SEED,
+    hardmode: bool = True,
+    tool_format: str = "openai",
+    thinking: bool = True,
+    max_output_tokens: int | None = None,
+    api_key: str | None = None,
+    temperature: float | None = None,
+    parallel: int | None = None,
+    teb_bin: str = "tool-eval-bench",
+) -> list[str]:
+    """Construct the ``tool-eval-bench run`` command line with pinned Hard Mode defaults."""
+    cmd = _build_teb_base_command(
+        base_url=base_url,
+        model=model,
+        json_file=json_file,
+        seed=seed,
+        hardmode=hardmode,
+        tool_format=tool_format,
+        thinking=thinking,
+        max_output_tokens=max_output_tokens,
+        temperature=temperature,
+        parallel=parallel,
+        teb_bin=teb_bin,
+    )
+    if api_key:
+        cmd.extend(["--api-key", api_key])
     return cmd
 
 
@@ -551,8 +581,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(_format_shell_command(cmd, env_overrides))
             if "teb-hardmode" in selected_suites:
                 tjson = Path(args.teb_json_out or "/tmp/warpgrid-teb.json")
-                has_api_key = bool(args.api_key)
-                cmd = build_teb_command(
+                cmd = _build_teb_base_command(
                     base_url=args.base_url,
                     model=args.model,
                     json_file=tjson,
@@ -561,12 +590,13 @@ def main(argv: list[str] | None = None) -> int:
                     tool_format=args.teb_format,
                     thinking=args.eval_thinking,
                     max_output_tokens=args.max_output_tokens,
-                    api_key="<redacted>" if has_api_key else None,
                     temperature=args.teb_temperature,
                     parallel=args.teb_parallel,
                     teb_bin=args.teb_bin,
                 )
                 print(_format_shell_command(cmd))
+                if args.api_key:
+                    print("  (with --api-key <redacted>)")
             return 0
 
         suites_payload: dict[str, dict] = {}
