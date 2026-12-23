@@ -222,9 +222,8 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
 
     ink::Tokenizer tok;
     if (model.is_fitq()) {
-        const std::string tok_path = o.model_path + "/tokenizer.json";
-        std::error_code tec;
-        if (std::filesystem::is_regular_file(tok_path, tec)) {
+        std::string tok_path;
+        if (ink::detail::resolve_safe_child_path(o.model_path, "tokenizer.json", tok_path)) {
             tok.load(tok_path);
             if (tok.find_special_or_vocab("<|turn>", -1) >= 0 && tok.find_special_or_vocab("<turn|>", -1) >= 0) {
                 tok.set_chat_template(ink::Tokenizer::ChatTemplate::Gemma4);
@@ -238,7 +237,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
                 tok.set_chat_template(ink::Tokenizer::ChatTemplate::Llama3);
             }
             std::string cfg_txt;
-            if (ink::detail::read_text_file(o.model_path + "/config.json", cfg_txt)) {
+            if (ink::detail::read_safe_child_text_file(o.model_path, "config.json", cfg_txt)) {
                 auto cj = json::parse(cfg_txt);
                 const auto& tc = (cj.contains("text_config") && cj["text_config"].is_object()) ? cj["text_config"] : cj;
                 if (tc.contains("eos_token_id")) {

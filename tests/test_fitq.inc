@@ -854,6 +854,12 @@ static void test_fitq_auto_detect_and_ambiguous_dir() {
     EXPECT_TRUE(f_plain.source == ink::ModelSource::ConfigJson);
     EXPECT_TRUE(f_plain.family == ink::ModelFamily::LlamaGeneric);
 
+    std::string resolved_cfg;
+    EXPECT_TRUE(ink::detail::resolve_safe_child_path(single_dir.string(), "config.json", resolved_cfg));
+    EXPECT_TRUE(!ink::detail::resolve_safe_child_path(single_dir.string(), "../config.json", resolved_cfg));
+    EXPECT_TRUE(!ink::detail::resolve_safe_child_path(single_dir.string() + "/../single", "config.json", resolved_cfg));
+    EXPECT_TRUE(!ink::detail::resolve_safe_child_path(single_dir.string(), "sub/config.json", resolved_cfg));
+
     fs::remove_all(base, ec);
 }
 

@@ -106,6 +106,33 @@ inline bool read_text_file(const std::string& path, std::string& out, size_t max
     return (bool)f;
 }
 
+inline bool resolve_safe_child_path(const std::string& dir, const char* filename, std::string& out) {
+    if (dir.empty() || filename == nullptr || filename[0] == '\0') return false;
+    if (dir.find('\0') != std::string::npos || dir.find("..") != std::string::npos) return false;
+    const std::string fn(filename);
+    if (fn == "." || fn == ".." || fn.find('/') != std::string::npos ||
+        fn.find('\\') != std::string::npos || fn.find("..") != std::string::npos) {
+        return false;
+    }
+    std::error_code ec;
+    const std::filesystem::path base = std::filesystem::weakly_canonical(std::filesystem::path(dir), ec);
+    if (ec || base.empty() || !std::filesystem::is_directory(base, ec)) return false;
+    const std::filesystem::path candidate = base / fn;
+    if (candidate.parent_path() != base) return false;
+    const std::string base_s = base.string();
+    const std::string cand_s = candidate.string();
+    if (cand_s.size() <= base_s.size() || cand_s.compare(0, base_s.size(), base_s) != 0) return false;
+    if (!std::filesystem::is_regular_file(candidate, ec) || ec) return false;
+    out = cand_s;
+    return true;
+}
+
+inline bool read_safe_child_text_file(const std::string& dir, const char* filename, std::string& out, size_t max_bytes = (64u << 20)) {
+    std::string safe_path;
+    if (!resolve_safe_child_path(dir, filename, safe_path)) return false;
+    return read_text_file(safe_path, out, max_bytes);
+}
+
 // DeepSeek-R1 chat markers (full-width bars). Present in R1 / R1-Distill tokenizers and chat templates.
 inline bool has_deepseek_r1_markers(const std::string& s) {
     return s.find("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>") != std::string::npos ||
@@ -392,10 +419,10 @@ inline ModelFamilyInfo detect_model_family(const std::string& path) {
             }
             if (fitq_count == 1u) {
                 std::string cfg_text;
-                if (detail::read_text_file(path + "/config.json", cfg_text)) {
+                if (detail::read_safe_child_text_file(path, "config.json", cfg_text)) {
                     auto root = json::parse(cfg_text);
                     std::string tok_text;
-                    detail::read_text_file(path + "/tokenizer_config.json", tok_text, 8u << 20);
+                    detail::read_safe_child_text_file(path, "tokenizer_config.json", tok_text, 8u << 20);
                     info = detect_from_config_json(root, tok_text);
                     info.source = ModelSource::Fitq;
                     if (info.family == ModelFamily::Unknown && info.note.empty()) {

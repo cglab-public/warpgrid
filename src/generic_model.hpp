@@ -3901,7 +3901,7 @@ private:
 
     void read_config_fitq(const std::string& dir) {
         std::string cfg_text;
-        if (!detail::read_text_file(dir + "/config.json", cfg_text)) {
+        if (!detail::read_safe_child_text_file(dir, "config.json", cfg_text)) {
             throw std::runtime_error("FITQ directory missing config.json: " + dir);
         }
         fitq_config_text_ = cfg_text;
