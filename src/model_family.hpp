@@ -5,6 +5,7 @@
 // or a single-file GGUF model, without loading any weights. main.cpp uses this to route:
 //   Inkling2 -> Inkling2Model, Qwen4 -> Qwen4Model (both unchanged),
 //   QwenDense / DeepSeekDistill / LlamaGeneric / DeepSeekV2MLA -> GenericTransformerModel (portable CPU engine).
+#include "fitq_loader.hpp"
 #include "gguf_loader.hpp"
 #include "json.hpp"
 #include <filesystem>
@@ -28,7 +29,7 @@ enum class ModelFamily {
     LlamaGeneric,    // llama / mistral / smollm3 / gemma3+ (Gemma < 3 retired)
 };
 
-enum class ModelSource { None, ConfigJson, Gguf };
+enum class ModelSource { None, ConfigJson, Gguf, Fitq };
 
 inline const char* model_family_name(ModelFamily f) {
     switch (f) {
@@ -376,6 +377,40 @@ inline ModelFamilyInfo detect_model_family(const std::string& path) {
             g.open(path);
             return detect_from_gguf(g);
         }
+        std::error_code ec;
+        if (std::filesystem::is_directory(path, ec)) {
+            size_t fitq_count = 0u;
+            for (const auto& entry : std::filesystem::directory_iterator(path, ec)) {
+                if (ec) break;
+                std::error_code fec;
+                if (entry.is_regular_file(fec) && entry.path().extension() == ".fitq") {
+                    ++fitq_count;
+                }
+            }
+            if (fitq_count > 1u) {
+                (void)find_fitq_file(path);
+            }
+            if (fitq_count == 1u) {
+                std::string cfg_text;
+                if (detail::read_text_file(path + "/config.json", cfg_text)) {
+                    auto root = json::parse(cfg_text);
+                    std::string tok_text;
+                    detail::read_text_file(path + "/tokenizer_config.json", tok_text, 8u << 20);
+                    info = detect_from_config_json(root, tok_text);
+                    info.source = ModelSource::Fitq;
+                    if (info.family == ModelFamily::Unknown && info.note.empty()) {
+                        info.family = ModelFamily::LlamaGeneric;
+                        info.runnable_generic = true;
+                    }
+                    return info;
+                }
+                info.source = ModelSource::Fitq;
+                info.family = ModelFamily::Unknown;
+                info.runnable_generic = false;
+                info.note = "FITQ directory missing config.json at " + path;
+                return info;
+            }
+        }
         std::string cfg_text;
         if (detail::read_text_file(path + "/params.json", cfg_text)) {
             auto root = json::parse(cfg_text);
@@ -412,7 +447,7 @@ inline ModelFamilyInfo detect_model_family(const std::string& path) {
 
 // Should main.cpp route this model to the portable GenericTransformerModel?
 inline bool routes_to_generic(const ModelFamilyInfo& info) {
-    return info.source == ModelSource::Gguf ||
+    return info.source == ModelSource::Gguf || info.source == ModelSource::Fitq ||
            info.family == ModelFamily::QwenDense || info.family == ModelFamily::DeepSeekDistill ||
            info.family == ModelFamily::LlamaGeneric || info.family == ModelFamily::DeepSeekV2MLA;
 }
