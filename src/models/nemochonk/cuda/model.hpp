@@ -441,6 +441,10 @@ public:
     DFlash2SelectParams* d_mtp_sel_params = nullptr;
     DraftTokenDist* d_mtp_q_out = nullptr;
     float* h_verify_logits_pinned = nullptr;
+    // Pinned staging for coalesced SSD export D2H (grows to the largest prefix
+    // exported; avoids pageable-memory staging inside cudaMemcpy).
+    uint8_t* h_ssd_stage_pinned = nullptr;
+    size_t h_ssd_stage_cap = 0;
     std::vector<int> reap_layer_block_idx;
     unsigned long long* d_reap_hits = nullptr;
     double* d_reap_mass_sum = nullptr;

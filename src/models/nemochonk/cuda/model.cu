@@ -126,6 +126,7 @@ NemoChonkModel::~NemoChonkModel() {
     if (h_cold_ids_pinned) { cudaFreeHost(h_cold_ids_pinned); h_cold_ids_pinned = nullptr; }
     if (h_cold_slots_pinned) { cudaFreeHost(h_cold_slots_pinned); h_cold_slots_pinned = nullptr; }
     if (h_verify_logits_pinned) { cudaFreeHost(h_verify_logits_pinned); h_verify_logits_pinned = nullptr; }
+    if (h_ssd_stage_pinned) { cudaFreeHost(h_ssd_stage_pinned); h_ssd_stage_pinned = nullptr; }
     for (auto& sl : slots) {
         if (sl.decode_graph_exec) cudaGraphExecDestroy(sl.decode_graph_exec);
         if (sl.decode_graph) cudaGraphDestroy(sl.decode_graph);
@@ -3247,6 +3248,16 @@ bool NemoChonkModel::export_prefix_to_ssd_local(int snap_id, const std::vector<i
     if (!ssd_cache_enabled() || num_blocks <= 0 || snap_id < 0 || snap_id >= (int)snapshots.size()) return false;
     if (df2.loaded) return false;  // V2 carries MTP state; DFlash2 ring state is not pool-backed
     if (mtp.loaded && (!kv_pool_mtp_idx_k || !kv_pool_mtp_kv)) return false;
+    // Dedup: this snapshot slot already archived a prefix at least as long
+    // with identical tokens — re-exporting would re-copy/write multi-GiB
+    // for no new information.
+    if (snap_id < (int)snap_ssd_tokens.size()) {
+        const auto& prev = snap_ssd_tokens[(size_t)snap_id];
+        const size_t want = (size_t)num_blocks * kKvBlockSize;
+        if (prev.size() >= want && std::equal(prev.begin(), prev.begin() + (ptrdiff_t)want, tokens.begin())) {
+            return true;
+        }
+    }
     if ((int)phys_blocks.size() < num_blocks) return false;
     const int32_t pos = num_blocks * kKvBlockSize;
     if (pos <= 0 || (size_t)pos > (size_t)max_seq_len || (int64_t)tokens.size() < (int64_t)pos) return false;
@@ -3268,39 +3279,41 @@ bool NemoChonkModel::export_prefix_to_ssd_local(int snap_id, const std::vector<i
     payload.tokens.assign(tokens.begin(), tokens.begin() + (size_t)pos);
     payload.global_kv_raw.resize((size_t)num_blocks *
         ((size_t)NI * blk_idx_b + (size_t)ND * blk_kv_b + ssd_geom.mtp_block_bytes()));
+    // Coalesced D2H into pinned staging: one cudaMemcpy per contiguous run
+    // per plane (was one per block: ~264k launches at 650K), then a single
+    // host memcpy into the payload vector. Layout unchanged (plane-major).
+    if (payload.global_kv_raw.size() > h_ssd_stage_cap) {
+        if (h_ssd_stage_pinned) { cudaFreeHost(h_ssd_stage_pinned); h_ssd_stage_pinned = nullptr; }
+        uint8_t* stage = nullptr;
+        if (cudaMallocHost(&stage, payload.global_kv_raw.size()) != cudaSuccess) return false;
+        h_ssd_stage_pinned = stage;
+        h_ssd_stage_cap = payload.global_kv_raw.size();
+    }
     size_t off = 0;
-    for (int ix = 0; ix < NI; ++ix) {
-        if (!kv_pool_dsa_idx_k[(size_t)ix]) return false;
-        for (int b = 0; b < num_blocks; ++b) {
-            cudaMemcpy(payload.global_kv_raw.data() + off,
-                       kv_pool_dsa_idx_k[(size_t)ix] + (size_t)phys_blocks[(size_t)b] * blk_idx_b,
-                       blk_idx_b, cudaMemcpyDeviceToHost);
-            off += blk_idx_b;
+    const auto runs = nemochonk_coalesce_block_runs(phys_blocks.data(), 0, num_blocks, num_kv_blocks);
+    auto copy_plane = [&](const void* plane_base, size_t blk_bytes) -> bool {
+        for (const auto& run : runs) {
+            if (cudaMemcpy(h_ssd_stage_pinned + off,
+                           const_cast<void*>(plane_base) + (size_t)run.phys_start * blk_bytes,
+                           (size_t)run.count * blk_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            off += (size_t)run.count * blk_bytes;
         }
+        return true;
+    };
+    for (int ix = 0; ix < NI; ++ix) {
+        if ((size_t)ix >= kv_pool_dsa_idx_k.size() || !kv_pool_dsa_idx_k[(size_t)ix]) return false;
+        if (!copy_plane(kv_pool_dsa_idx_k[(size_t)ix], blk_idx_b)) return false;
     }
     for (int d = 0; d < ND; ++d) {
-        if (!kv_pool_dsa_kv[(size_t)d]) return false;
-        for (int b = 0; b < num_blocks; ++b) {
-            cudaMemcpy(payload.global_kv_raw.data() + off,
-                       kv_pool_dsa_kv[(size_t)d] + (size_t)phys_blocks[(size_t)b] * blk_kv_b,
-                       blk_kv_b, cudaMemcpyDeviceToHost);
-            off += blk_kv_b;
-        }
+        if ((size_t)d >= kv_pool_dsa_kv.size() || !kv_pool_dsa_kv[(size_t)d]) return false;
+        if (!copy_plane(kv_pool_dsa_kv[(size_t)d], blk_kv_b)) return false;
     }
     if (mtp.loaded) {
-        for (int b = 0; b < num_blocks; ++b) {
-            cudaMemcpy(payload.global_kv_raw.data() + off,
-                       kv_pool_mtp_idx_k + (size_t)phys_blocks[(size_t)b] * blk_idx_b,
-                       blk_idx_b, cudaMemcpyDeviceToHost);
-            off += blk_idx_b;
-        }
-        for (int b = 0; b < num_blocks; ++b) {
-            cudaMemcpy(payload.global_kv_raw.data() + off,
-                       kv_pool_mtp_kv + (size_t)phys_blocks[(size_t)b] * blk_kv_b,
-                       blk_kv_b, cudaMemcpyDeviceToHost);
-            off += blk_kv_b;
-        }
+        if (!copy_plane(kv_pool_mtp_idx_k, blk_idx_b)) return false;
+        if (!copy_plane(kv_pool_mtp_kv, blk_kv_b)) return false;
     }
+    if (off != payload.global_kv_raw.size()) return false;
+    std::memcpy(payload.global_kv_raw.data(), h_ssd_stage_pinned, payload.global_kv_raw.size());
     auto& sn = snapshots[(size_t)snap_id];
     if (sn.pos != pos) return false;   // pool must have been saved up to this exact boundary
     const size_t want_local = nemochonk_local_snap_bytes(ssd_geom);
@@ -3332,7 +3345,16 @@ bool NemoChonkModel::export_prefix_to_ssd_local(int snap_id, const std::vector<i
         s_off += ssd_geom.mtp_hidden_bytes;
     }
     if (s_off != payload.local_snap_raw.size()) return false;
+    const auto export_t0 = std::chrono::steady_clock::now();
+    const size_t export_bytes = payload.global_kv_raw.size() + payload.local_snap_raw.size();
     const bool ok = ssd_cache.save(std::move(payload));
+    if (tp_rank == 0) {
+        const double export_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - export_t0).count();
+        std::fprintf(stderr, "[nemochonk] ssd export r%d snap=%d blocks=%d bytes=%zu %.1f ms (%.2f GB/s)\n",
+                     tp_rank, snap_id, num_blocks, export_bytes, export_ms,
+                     export_ms > 0 ? (double)export_bytes / (1024.0 * 1024.0 * 1024.0) / (export_ms / 1000.0) : 0.0);
+    }
     if (ok) {
         if (snap_id < (int)snap_ssd_tokens.size()) snap_ssd_tokens[(size_t)snap_id].assign(tokens.begin(), tokens.begin() + (size_t)pos);
         if (snap_id < (int)snap_ssd_blocks.size()) snap_ssd_blocks[(size_t)snap_id] = num_blocks;
