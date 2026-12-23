@@ -3,7 +3,9 @@
 #include "models/nemochonk/hicache.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -550,6 +552,467 @@ static int test_nemochonk_dir_namespacing() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// SPEC-24 delta (incremental) checkpoint tests: WGKV0002 chain entries over the real
+// SsdPrefixCacheStore (single-dir), root+deltas assembly, per-hop scatter into different
+// physical blocks, eviction/GC semantics, foreign-store rejection.
+// ---------------------------------------------------------------------------
+
+static std::vector<int64_t> make_tokens(int blocks, unsigned seed) {
+    std::vector<int64_t> t((size_t)blocks * ink::kKvBlockSize);
+    for (size_t i = 0; i < t.size(); ++i) {
+        t[i] = (int64_t)((i + 1u) * 2654435761u + seed * 97u + (i >> 8) * 31u);
+    }
+    return t;
+}
+
+// Minimal payload for store-mechanics tests (no nemochonk geometry validation).
+static ink::SsdKvPayload raw_payload(int blocks, size_t global_bytes, size_t snap_bytes, uint8_t fill) {
+    ink::SsdKvPayload p;
+    p.hdr.num_blocks = (uint32_t)blocks;
+    p.hdr.num_global_visits = 1u;
+    p.hdr.num_local_visits = 0u;
+    p.hdr.flags = 1u;
+    p.global_kv_raw.assign(global_bytes, fill);
+    p.local_snap_raw.assign(snap_bytes, (uint8_t)(fill ^ 0x5A));
+    return p;
+}
+
+static std::string tmp_dir(const char* name) {
+    std::string p = std::string("/tmp/wgspec24_") + name + "_" + std::to_string((long)::getpid());
+    std::filesystem::remove_all(p);
+    std::filesystem::create_directories(p);
+    return p;
+}
+
+// GDP snapshot slice buffers (one per entry, contents seeded by the entry's FULL length).
+// Move-stable: the slice pointers reference heap buffers that survive std::move.
+struct SnapSrc {
+    std::vector<std::vector<uint8_t>> bufs;
+    std::vector<std::vector<ink::NcSnapSlice>> slices;
+};
+static SnapSrc make_snap_src(const ink::NemoChonkSsdGeometry& g, int seed) {
+    SnapSrc s;
+    s.bufs.resize(g.snap_slice_bytes.size());
+    for (size_t i = 0; i < g.snap_slice_bytes.size(); ++i) {
+        s.bufs[i].resize(g.snap_slice_bytes[i]);
+        for (size_t b = 0; b < s.bufs[i].size(); ++b) {
+            s.bufs[i][b] = (uint8_t)((b * 37u + i * 91u + (unsigned)seed * 7u + 11u) % 251u + 1u);
+        }
+    }
+    s.slices.resize((size_t)g.num_gdp_blocks);
+    for (int gdp = 0; gdp < g.num_gdp_blocks; ++gdp) {
+        for (int i = 0; i < 4; ++i) {
+            const size_t idx = (size_t)gdp * 4u + (size_t)i;
+            s.slices[(size_t)gdp].push_back(ink::NcSnapSlice{s.bufs[idx].data(), s.bufs[idx].size()});
+        }
+    }
+    return s;
+}
+struct SnapDstSet {
+    std::vector<std::vector<uint8_t>> bufs;
+    std::vector<std::vector<ink::NcSnapDst>> slices;
+};
+static SnapDstSet make_snap_dsts(const ink::NemoChonkSsdGeometry& g) {
+    SnapDstSet s;
+    s.bufs.resize(g.snap_slice_bytes.size());
+    for (size_t i = 0; i < g.snap_slice_bytes.size(); ++i) s.bufs[i].assign(g.snap_slice_bytes[i], 0);
+    s.slices.resize((size_t)g.num_gdp_blocks);
+    for (int gdp = 0; gdp < g.num_gdp_blocks; ++gdp) {
+        for (int i = 0; i < 4; ++i) {
+            const size_t idx = (size_t)gdp * 4u + (size_t)i;
+            s.slices[(size_t)gdp].push_back(ink::NcSnapDst{s.bufs[idx].data(), s.bufs[idx].size()});
+        }
+    }
+    return s;
+}
+static bool snap_dst_matches_seed(const ink::NemoChonkSsdGeometry& g, const SnapDstSet& d, int seed) {
+    const SnapSrc ref = make_snap_src(g, seed);
+    for (size_t i = 0; i < g.snap_slice_bytes.size(); ++i) {
+        if (d.bufs[i].size() != ref.bufs[i].size()) return false;
+        if (std::memcmp(d.bufs[i].data(), ref.bufs[i].data(), ref.bufs[i].size()) != 0) return false;
+    }
+    return true;
+}
+
+// Root + N deltas assembled in order == one full export, with the import scatter landing in
+// DIFFERENT physical block ids than the export used, and chain depth bookkeeping correct.
+static int test_delta_chain_assembly() {
+    const ink::NemoChonkSsdGeometry g = t::make_geom(8);
+    t::PlaneSet src = t::make_src_planes(g, 8);
+
+    const std::vector<int64_t> toks8 = make_tokens(8, 7);
+    const uint64_t h2 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks8, 2);
+    const uint64_t h5 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks8, 5);
+    const uint64_t h8 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks8, 8);
+
+    const std::string dir = tmp_dir("chain");
+    ink::SsdPrefixCacheStore st;
+    st.init(dir, 0xC0FFEEu, 0.0);
+
+    // Export phys ids for blocks [0,8) deliberately NOT identity.
+    const std::vector<int32_t> X = {6, 4, 7, 1, 3, 0, 5, 2};
+
+    // ROOT entry: full pack of blocks [0,2).
+    {
+        const SnapSrc ss = make_snap_src(g, 2);
+        ink::SsdKvPayload p;
+        CHECK(ink::nemochonk_pack_prefix_payload(g, src.idx_ptrs, src.kv_ptrs, ss.slices,
+                                                 std::vector<int32_t>(X.begin(), X.begin() + 2),
+                                                 2, 2 * ink::kKvBlockSize, p));
+        p.tokens.assign(toks8.begin(), toks8.begin() + (size_t)2 * ink::kKvBlockSize);
+        CHECK(st.save(std::move(p)));
+    }
+    // DELTA entry: blocks [2,5), base 2.
+    {
+        const SnapSrc ss = make_snap_src(g, 5);
+        ink::SsdKvPayload p;
+        CHECK(ink::nemochonk_pack_delta_payload(g, src.idx_ptrs, src.kv_ptrs, nullptr, nullptr, ss.slices,
+                                                std::vector<int32_t>(X.begin() + 2, X.begin() + 5),
+                                                5, 2, toks8, p));
+        CHECK(st.save(std::move(p), h5, 2u, h2));
+    }
+    // DELTA entry: blocks [5,8), base 5.
+    {
+        const SnapSrc ss = make_snap_src(g, 8);
+        ink::SsdKvPayload p;
+        CHECK(ink::nemochonk_pack_delta_payload(g, src.idx_ptrs, src.kv_ptrs, nullptr, nullptr, ss.slices,
+                                                std::vector<int32_t>(X.begin() + 5, X.begin() + 8),
+                                                8, 5, toks8, p));
+        CHECK(st.save(std::move(p), h8, 5u, h5));
+    }
+
+    // Chain registry + peeks.
+    ink::SsdPrefixCacheStore::EntryPeek pk{};
+    CHECK(st.peek_entry(h8, pk));
+    CHECK(pk.delta && pk.base_blocks == 5u && pk.num_blocks == 8u && pk.depth == 3);
+    CHECK(st.chain_depth(h5) == 2);
+    CHECK(st.chain_depth(h2) == 1);
+    CHECK(st.peek_entry(h8, pk, toks8));  // header + token-column peek
+
+    // Import: fresh store instance (forces disk reads + init scan of the chain), scatter into the
+    // IDENTITY physical ids D (different from X at every position).
+    ink::SsdPrefixCacheStore st2;
+    st2.init(dir, 0xC0FFEEu, 0.0);
+    CHECK(st2.chain_entry_count() == 3);
+    std::vector<int32_t> D(8);
+    for (int b = 0; b < 8; ++b) { D[b] = b; CHECK(D[b] != X[b]); }
+    t::PlaneSet dst = t::make_dst_planes(g, 8);
+    SnapDstSet dst_snaps = make_snap_dsts(g);
+
+    // Chain walk (mirrors import_prefix_chain_local): verify each hop before any body read.
+    std::vector<std::pair<uint32_t, uint32_t>> hops;  // (blocks, base)
+    uint64_t cur = h8;
+    uint32_t cur_blocks = 8;
+    for (int guard = 0; guard < 16; ++guard) {
+        ink::SsdPrefixCacheStore::EntryPeek p2{};
+        CHECK(st2.peek_entry(cur, p2, toks8));
+        CHECK(p2.depth >= 1);
+        hops.push_back({p2.num_blocks, p2.base_blocks});
+        if (p2.base_blocks == 0) break;
+        cur = p2.base_prefix_hash;
+        cur_blocks = p2.base_blocks;
+    }
+    CHECK(hops.size() == 3);
+    CHECK(cur_blocks == 2);  // walk terminated at the root
+
+    // Per-hop body load + scatter (longest hop first; snapshot only from it).
+    bool snap_seen = false;
+    for (size_t i = 0; i < hops.size(); ++i) {
+        ink::SsdKvPayload pl;
+        CHECK(st2.load_exact_prefix(toks8, (int)hops[i].first, pl));
+        const bool is_delta = hops[i].second != 0u;
+        CHECK(pl.is_delta == is_delta);
+        if (is_delta) {
+            CHECK((int)pl.delta.delta_base_blocks == (int)hops[i].second);
+            int32_t spos = 0;
+            CHECK(ink::nemochonk_unpack_delta_payload(g, pl, dst.idx_dst_ptrs, dst.kv_dst_ptrs,
+                                                      nullptr, nullptr, dst_snaps.slices,
+                                                      std::vector<int32_t>(D.begin() + hops[i].second,
+                                                                           D.begin() + hops[i].first),
+                                                      !snap_seen, &spos));
+            CHECK(spos == (int32_t)hops[i].first * ink::kKvBlockSize);
+        } else {
+            // Root hop's snapshot is redundant in a chain (the longest hop already carried it):
+            // model.cu passes want_snapshot=false to import_ssd_payload_local; the host full
+            // unpacker has no such flag, so unpack its snapshot column into a scratch set.
+            SnapDstSet scratch = make_snap_dsts(g);
+            CHECK(ink::nemochonk_unpack_prefix_payload(g, pl, dst.idx_dst_ptrs, dst.kv_dst_ptrs,
+                                                       scratch.slices,
+                                                       std::vector<int32_t>(D.begin(), D.begin() + hops[i].first),
+                                                       nullptr));
+        }
+        snap_seen = true;
+    }
+
+    // Assembled planes == the single full export source (per plane, per logical block).
+    const size_t idx_blk = 64u * 132u;
+    const size_t kv_blk = 64u * 528u;
+    for (size_t l = 0; l < src.idx.size(); ++l) {
+        for (int b = 0; b < 8; ++b) {
+            for (size_t i = 0; i < idx_blk; ++i) {
+                CHECK(src.idx[l][X[b] * idx_blk + i] == dst.idx[l][D[b] * idx_blk + i]);
+            }
+            for (size_t i = 0; i < kv_blk; ++i) {
+                CHECK(src.kv[l][X[b] * kv_blk + i] == dst.kv[l][D[b] * kv_blk + i]);
+            }
+        }
+    }
+    // Snapshot content matches the LONGEST hop (seed 8) — snapshot only from the last (longest) hop.
+    CHECK(snap_dst_matches_seed(g, dst_snaps, 8));
+
+    ++g_pass;
+    std::printf("[PASS] test_delta_chain_assembly (root@2 + delta@5 + delta@8 -> planes in D ids)\n");
+    return 0;
+}
+
+// Base evicted externally -> chain probe fails -> note_chain_broken unlinks the orphans and the
+// next probe resumes at the previous intact boundary (the root).
+static int test_delta_base_evicted_resume() {
+    const std::vector<int64_t> toks = make_tokens(8, 11);
+    const uint64_t h2 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, 2);
+    const uint64_t h4 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, 4);
+    const uint64_t h8 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, 8);
+    const std::string dir = tmp_dir("evict");
+    ink::SsdPrefixCacheStore st;
+    st.init(dir, 42u, 0.0);
+
+    { auto p = raw_payload(2, 256, 64, 0xA1); p.tokens = std::vector<int64_t>(toks.begin(), toks.begin() + 2 * 64); CHECK(st.save(std::move(p))); }
+    { auto p = raw_payload(4, 256, 64, 0xB2); p.tokens = std::vector<int64_t>(toks.begin() + 2 * 64, toks.begin() + 4 * 64); CHECK(st.save(std::move(p), h4, 2u, h2)); }
+    { auto p = raw_payload(8, 256, 64, 0xC3); p.tokens = std::vector<int64_t>(toks.begin() + 4 * 64, toks.end()); CHECK(st.save(std::move(p), h8, 4u, h4)); }
+    CHECK(st.chain_depth(h8) == 3);
+
+    // Simulate an eviction (or crash) that removed the intermediate member hash(4) — the BASE of
+    // delta@8. External delete: the model would first notice at the probe, then GC.
+    std::filesystem::remove(std::filesystem::path(dir) /
+                            ([=]{char b[32]; std::snprintf(b, sizeof b, "%016llx", (unsigned long long)h4); return std::string(b) + ".wgkv";})());
+    CHECK(!st.has_prefix_entry(h4));
+
+    // Probe walk from L=8: hop 8 peeks fine, hop 4 missing -> note_chain_broken(4) unlinks the
+    // delta@8 (its only referrer chain is broken) and re-probing resumes at the root (2 blocks).
+    ink::SsdPrefixCacheStore::EntryPeek pk{};
+    CHECK(st.peek_entry(h8, pk, toks) && pk.base_blocks == 4u);
+    CHECK(!st.has_prefix_entry(h4));
+    st.note_chain_broken(h4);
+    CHECK(!st.has_prefix_entry(h8));       // orphan unlinked
+    CHECK(st.has_prefix_entry(h2));        // root below the hole survives
+    CHECK(st.chain_entry_count() == 1);
+    ink::SsdKvPayload out;
+    CHECK(st.load_exact_prefix(toks, 2, out));  // resume at the previous boundary
+
+    ++g_pass;
+    std::printf("[PASS] test_delta_base_evicted_resume\n");
+    return 0;
+}
+
+// Corrupt one delta body byte -> checksum/token verify fails cleanly (no partial payload, no crash).
+static int test_delta_corrupt_clean_miss() {
+    const std::vector<int64_t> toks = make_tokens(6, 13);
+    const uint64_t h2 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, 2);
+    const uint64_t h6 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, 6);
+    const std::string dir = tmp_dir("corrupt");
+    ink::SsdPrefixCacheStore st;
+    st.init(dir, 7u, 0.0);
+    { auto p = raw_payload(2, 256, 64, 0xA1); p.tokens = std::vector<int64_t>(toks.begin(), toks.begin() + 2 * 64); CHECK(st.save(std::move(p))); }
+    { auto p = raw_payload(6, 512, 64, 0xB2); p.tokens = std::vector<int64_t>(toks.begin() + 2 * 64, toks.end()); CHECK(st.save(std::move(p), h6, 2u, h2)); }
+
+    const std::filesystem::path pth = std::filesystem::path(dir) /
+        ([=]{char b[32]; std::snprintf(b, sizeof b, "%016llx", (unsigned long long)h6); return std::string(b) + ".wgkv";})();
+    FILE* f = std::fopen(pth.string().c_str(), "r+b");
+    CHECK(f != nullptr);
+    std::fseek(f, (long)(sizeof(ink::SsdKvEntryHeader) + sizeof(ink::SsdKvDeltaHeader) +
+                         (size_t)4 * 64 * sizeof(int64_t) + 17), SEEK_SET);  // middle of global body
+    const int c = std::fgetc(f);
+    std::fputc(c ^ 0xFF, f);
+    std::fclose(f);
+
+    ink::SsdKvPayload out;
+    CHECK(!st.load_exact_prefix(toks, 6, out));   // clean miss
+    CHECK(out.is_delta == false);
+    CHECK(st.load_exact_prefix(toks, 2, out));    // root still fine
+    // A corrupt BODY entry fails the checksum but keeps its header valid; the model-side import
+    // treats the failed body load as a chain failure and GCs the orphan (mirrors chain_local).
+    st.note_chain_broken(h6);
+    CHECK(!st.has_prefix_entry(h6));
+
+    ++g_pass;
+    std::printf("[PASS] test_delta_corrupt_clean_miss\n");
+    return 0;
+}
+
+// Fingerprint change (model config change): the foreign store cannot use the delta (magic + fingerprint
+// rejection), so the exporter's probe rejects the base and a fresh ROOT is written instead.
+static int test_delta_fingerprint_change_root() {
+    const std::vector<int64_t> toks = make_tokens(6, 17);
+    const uint64_t h3 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, 3);
+    const uint64_t h6 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, 6);
+    const std::string dir = tmp_dir("fp");
+    {
+        ink::SsdPrefixCacheStore a;
+        a.init(dir, 100u, 0.0);
+        auto p = raw_payload(3, 256, 64, 0xA1); p.tokens = std::vector<int64_t>(toks.begin(), toks.begin() + 3 * 64); CHECK(a.save(std::move(p)));
+        auto q = raw_payload(6, 256, 64, 0xB2); q.tokens = std::vector<int64_t>(toks.begin() + 3 * 64, toks.end()); CHECK(a.save(std::move(q), h6, 3u, h3));
+    }
+    ink::SsdPrefixCacheStore b;  // "non-nemochonk" store over the same dir: different fingerprint
+    b.init(dir, 200u, 0.0);
+    CHECK(b.has_prefix_entry(h6));   // stat level: the file exists
+    ink::SsdKvPayload out;
+    CHECK(!b.load_exact_prefix(toks, 6, out));       // WGKV0002 entry: fingerprint + magic refused
+    ink::SsdPrefixCacheStore::EntryPeek pk{};
+    CHECK(!b.peek_entry(h6, pk));                    // header peek refuses it too
+    // Exporter decision: base unusable -> ROOT written fresh (overwrite of the stale delta file):
+    auto r = raw_payload(6, 512, 64, 0xC3); r.tokens = toks;
+    CHECK(b.save(std::move(r), h6, 0u, 0ull));
+    CHECK(b.load_exact_prefix(toks, 6, out));
+    CHECK(out.is_delta == false);
+
+    ++g_pass;
+    std::printf("[PASS] test_delta_fingerprint_change_root\n");
+    return 0;
+}
+
+// Depth cap + payload-ratio policy: deep chains stop extending (exporter re-roots); tiny
+// suffix-under-half rules enforced by nemochonk_delta_base_acceptable.
+static int test_delta_depth_cap_policy() {
+    const ink::NemoChonkSsdGeometry g = t::make_geom(40);  // realistic: block 506880 B >> snap 3524 B
+    CHECK(ink::nemochonk_delta_base_acceptable(g, 64, 63, 1));   // shallow base: fine
+    CHECK(!ink::nemochonk_delta_base_acceptable(g, 64, 63, 8));  // base already depth 8 -> re-root
+    CHECK(!ink::nemochonk_delta_base_acceptable(g, 2, 1, 1));    // suffix not < half of full: re-root
+    CHECK(!ink::nemochonk_delta_base_acceptable(g, 8, 4, 1));    // suffix == half: snapshot rides twice -> full wins
+    CHECK(ink::nemochonk_delta_base_acceptable(g, 9, 5, 1));     // suffix < half: delta wins
+
+    const std::vector<int64_t> toks = make_tokens(9, 23);
+    const std::string dir = tmp_dir("depth");
+    ink::SsdPrefixCacheStore st;
+    st.init(dir, 5u, 0.0);
+    // Build a chain of 8 members: root@1, deltas @2..@8 (store-level; policy applied by the exporter).
+    for (int L = 1; L <= 8; ++L) {
+        const uint64_t hL = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, L);
+        if (L == 1) {
+            auto p = raw_payload(1, 128, 32, (uint8_t)L);
+            p.tokens = std::vector<int64_t>(toks.begin(), toks.begin() + 64);
+            CHECK(st.save(std::move(p)));
+        } else {
+            const uint64_t hPrev = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, L - 1);
+            auto p = raw_payload(L, 128, 32, (uint8_t)L);
+            p.tokens = std::vector<int64_t>(toks.begin() + (L - 1) * 64, toks.begin() + L * 64);
+            CHECK(st.save(std::move(p), hL, (uint32_t)(L - 1), hPrev));
+        }
+    }
+    CHECK(st.chain_depth(ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, 8)) == 8);
+    // Export policy for L=9: the deepest candidate (8 blocks, depth 8) is rejected by the cap, so
+    // the exporter writes a ROOT at 9 (depth cap re-roots instead of extending to 9 hops).
+    ink::SsdPrefixCacheStore::EntryPeek pk{};
+    const uint64_t h8 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, 8);
+    CHECK(st.peek_entry(h8, pk, toks));
+    CHECK(pk.depth == 8);
+    CHECK(!ink::nemochonk_delta_base_acceptable(g, 9, 8, pk.depth));
+    auto root9 = raw_payload(9, 1152, 32, 0x91); root9.tokens = std::vector<int64_t>(toks.begin(), toks.begin() + 9 * 64);
+    CHECK(st.save(std::move(root9), ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, 9), 0u, 0ull));
+    CHECK(st.chain_depth(ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, 9)) == 1);
+
+    ++g_pass;
+    std::printf("[PASS] test_delta_depth_cap_policy\n");
+    return 0;
+}
+
+// Quota eviction is chain-aware: a chain leaves the store whole (never delta-without-base), and the
+// chain containing keep_hash is protected as a unit.
+static int test_delta_quota_chain_wholeness() {
+    const std::vector<int64_t> toks = make_tokens(9, 29);
+    const std::string dir = tmp_dir("quota");
+    ink::SsdPrefixCacheStore st;
+    st.init(dir, 9u, 0.0002);  // ~209 KB quota
+
+    // Chain A: root@3 + delta@6 (both ~80 KB payload).
+    const uint64_t h3 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, 3);
+    const uint64_t h6 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, 6);
+    { auto p = raw_payload(3, 80u << 10, 64, 0xA1); p.tokens = std::vector<int64_t>(toks.begin(), toks.begin() + 3 * 64); CHECK(st.save(std::move(p))); }
+    { auto p = raw_payload(6, 80u << 10, 64, 0xB2); p.tokens = std::vector<int64_t>(toks.begin() + 3 * 64, toks.begin() + 6 * 64); CHECK(st.save(std::move(p), h6, 3u, h3)); }
+    // Independent singleton ~80 KB (saved later -> newer).
+    const std::vector<int64_t> toks_other = make_tokens(4, 101);
+    { auto p = raw_payload(4, 80u << 10, 64, 0xC3); p.tokens = toks_other; CHECK(st.save(std::move(p))); }
+    // New chain B: root@5 + delta@9; its chain must survive (keep_hash protection), while the older
+    // chain A is evicted ATOMICALLY (no delta-without-base state).
+    const std::vector<int64_t> toks_c = make_tokens(9, 29);
+    const uint64_t hc4 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks_c, 4);
+    const uint64_t hc9 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks_c, 9);
+    { auto p = raw_payload(4, 40u << 10, 64, 0xD4); p.tokens = std::vector<int64_t>(toks_c.begin(), toks_c.begin() + 4 * 64); CHECK(st.save(std::move(p))); }
+    { auto p = raw_payload(9, 40u << 10, 64, 0xE5); p.tokens = std::vector<int64_t>(toks_c.begin() + 4 * 64, toks_c.end()); CHECK(st.save(std::move(p), hc9, 4u, hc4)); }
+
+    // No remaining delta may reference a missing base (chain-hole check over the whole dir).
+    ink::SsdPrefixCacheStore st2;
+    st2.init(dir, 9u, 0.0002);
+    std::error_code ec;
+    int deltas = 0, roots = 0;
+    for (const auto& de : std::filesystem::directory_iterator(dir, ec)) {
+        if (de.path().extension() != ".wgkv") continue;
+        const uint64_t h = std::strtoull(de.path().stem().string().c_str(), nullptr, 16);
+        ink::SsdPrefixCacheStore::EntryPeek pk{};
+        if (!st2.peek_entry(h, pk)) continue;
+        if (pk.delta) { ++deltas; CHECK(st2.has_prefix_entry(pk.base_prefix_hash)); }
+        else ++roots;
+    }
+    // Chain B (keep_hash chain of the newest save) must be fully present:
+    CHECK(st2.has_prefix_entry(hc9));
+    CHECK(st2.has_prefix_entry(hc4));
+    CHECK(deltas >= 1);
+    CHECK(roots >= 1);
+
+    ++g_pass;
+    std::printf("[PASS] test_delta_quota_chain_wholeness (%d deltas, %d roots after eviction)\n", deltas, roots);
+    return 0;
+}
+
+static int test_nemochonk_delta_rejects() {
+    // Store-level rejects: bad base parameters, suffix-token mismatch, suffix-only key derivation.
+    const std::vector<int64_t> toks = make_tokens(4, 31);
+    const std::string dir = tmp_dir("reject");
+    ink::SsdPrefixCacheStore st;
+    st.init(dir, 3u, 0.0);
+    const uint64_t h4 = ink::SsdPrefixCacheStore::hash_prefix_tokens(toks, 4);
+    {
+        auto p = raw_payload(4, 128, 32, 0x11);
+        p.tokens = std::vector<int64_t>(toks.begin() + 64, toks.end());
+        CHECK(!st.save(std::move(p), h4, 0u, 0ull));     // base 0 requires FULL token column
+    }
+    {
+        auto p = raw_payload(4, 128, 32, 0x11);
+        p.tokens = std::vector<int64_t>(toks.begin() + 64, toks.end());
+        CHECK(!st.save(std::move(p), h4, 4u, 1ull));     // base == num_blocks: empty suffix
+    }
+    {
+        auto p = raw_payload(4, 128, 32, 0x11);
+        p.tokens = std::vector<int64_t>(toks.begin() + 64, toks.end());
+        CHECK(!st.save(std::move(p), h4, 1u, 0ull));     // missing base hash
+    }
+    // A full save() must never accept a pre-marked delta payload (key derivation guard).
+    {
+        auto p = raw_payload(4, 128, 32, 0x11);
+        p.is_delta = true;
+        p.tokens = toks;
+        CHECK(!st.save(std::move(p)));
+    }
+    // has_prefix_entry reflects actual files (export dedup guard): false after external delete.
+    CHECK(!st.has_prefix_entry(h4));
+    {
+        auto p = raw_payload(4, 128, 32, 0x11);
+        p.tokens = toks;
+        CHECK(st.save(std::move(p), h4, 0u, 0ull));
+    }
+    CHECK(st.has_prefix_entry(h4));
+    {
+        const std::filesystem::path pth = std::filesystem::path(dir) /
+            ([=]{char b[32]; std::snprintf(b, sizeof b, "%016llx", (unsigned long long)h4); return std::string(b) + ".wgkv";})();
+        std::filesystem::remove(pth);
+    }
+    CHECK(!st.has_prefix_entry(h4));
+
+    ++g_pass;
+    std::printf("[PASS] test_nemochonk_delta_rejects\n");
+    return 0;
+}
+
 int main() {
     if (test_nemochonk_roundtrip_nonmonotonic_blocks() != 0) return 1;
     if (test_nemochonk_snapshot_slices_roundtrip() != 0) return 1;
@@ -558,6 +1021,13 @@ int main() {
     if (test_nemochonk_geometry_identities() != 0) return 1;
     if (test_nemochonk_policy() != 0) return 1;
     if (test_nemochonk_dir_namespacing() != 0) return 1;
+    if (test_delta_chain_assembly() != 0) return 1;
+    if (test_delta_base_evicted_resume() != 0) return 1;
+    if (test_delta_corrupt_clean_miss() != 0) return 1;
+    if (test_delta_fingerprint_change_root() != 0) return 1;
+    if (test_delta_depth_cap_policy() != 0) return 1;
+    if (test_delta_quota_chain_wholeness() != 0) return 1;
+    if (test_nemochonk_delta_rejects() != 0) return 1;
     std::printf("SPEC-24 NemoChonk HiCache host tests: %d passed, 0 failed\n", g_pass);
     return 0;
 }

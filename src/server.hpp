@@ -304,6 +304,62 @@ class OpenAIServer : public HttpServerBase {
             metrics_.update_slot(st);
             metrics_.update_cold_moe_metrics(collect_cold_moe_metrics(model_));
         };
+
+        // Publish a radix checkpoint at block-aligned `p` (KV blocks + boundary
+        // snapshot + Tier-3 SSD export when enabled). Used at planned checkpoint
+        // positions and, on cancel, as a rescue checkpoint for partial prefills
+        // so a client retry resumes from `p` instead of the last planned boundary.
+        auto publish_checkpoint = [&](const std::shared_ptr<RequestState>& r, int p, bool export_ssd = true) {
+            if (p <= 0 || (p % kKvBlockSize) != 0 || r->slot_id < 0) return;
+            int32_t sid = prefix_cache.alloc_snapshot();
+            int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
+                                                               slot_blocks[r->slot_id], sid);
+            metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
+                                     prefix_cache.total_blocks());
+            model_.set_slot_block_table(r->slot_id, slot_blocks[r->slot_id].data(),
+                                        (int)slot_blocks[r->slot_id].size());
+            if (sid >= 0 && attached_sid == sid) {
+                model_.save_boundary_snapshot(r->slot_id, sid);
+                bool model_snaps_dspark = true;
+                if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
+                    model_snaps_dspark = model_.snapshots_include_dspark();
+                }
+                bool df2_ok = model_snaps_dspark && !model_.dflash2_dir.empty() && r->can_commit_ds &&
+                              slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
+                if (sid < (int)snap_dspark_valid.size()) {
+                    snap_dspark_valid[sid] = df2_ok;
+                    snap_dspark_pos[sid] = df2_ok ? p : 0;
+                }
+            } else if (sid >= 0 && sid < (int)snap_dspark_valid.size()) {
+                snap_dspark_valid[sid] = false;
+                snap_dspark_pos[sid] = 0;
+            }
+            // Only the longest checkpoint per request is archived to SSD: every
+            // export re-copies the full prefix (multi-GiB D2H + write), so
+            // exporting intermediate checkpoints multiplies that pause per turn.
+            // Shorter prefixes are subsumed by the longest for resume, and RAM
+            // snapshots are still saved for every checkpoint above.
+            if (export_ssd && attached_sid >= 0 && model_.ssd_cache_enabled()) {
+                const bool exp_ok = model_.export_prefix_to_ssd(
+                    r->slot_id, r->cache_keys, p / kKvBlockSize,
+                    slot_blocks[r->slot_id], attached_sid);
+                if constexpr (requires(const ModelT& m) { m.ssd_only_snapshots(); }) {
+                    if (!exp_ok && model_.ssd_only_snapshots()) {
+                        prefix_cache.invalidate_snapshot(attached_sid);
+                    }
+                }
+            }
+        };
+
+        // Rescue partial prefill progress on cancel: checkpoint the last completed
+        // chunk so a retry resumes from here. No-op when nothing new was computed.
+        auto rescue_prefill_checkpoint = [&](const std::shared_ptr<RequestState>& r) {
+            if (model_.num_snapshots <= 0 || r->pos <= r->cached_tokens ||
+                (r->pos % kKvBlockSize) != 0 || r->pos >= (int)r->prompt_ids.size()) return;
+            publish_checkpoint(r, r->pos);
+            fprintf(stderr, "[warpgrid] info: prefill-cancel rescue checkpoint req#%llu pos=%d cached=%d plen=%zu\n",
+                    (unsigned long long)r->req_id, r->pos, r->cached_tokens, r->prompt_ids.size());
+        };
         auto release_slot = [&](int sid, bool keep_inplace = true) {
             if (!(use_inplace_cache && keep_inplace && !slot_inplace_toks[sid].empty())) {
                 prefix_cache.release_slot_blocks(slot_blocks[sid]);
@@ -814,39 +870,7 @@ class OpenAIServer : public HttpServerBase {
                         int next_cp = (r->cp_idx < r->cp_positions.size()) ? r->cp_positions[r->cp_idx] : 0;
                         if (next_cp > 0 && p == next_cp) {
                             r->cp_idx++;
-                            int32_t sid = prefix_cache.alloc_snapshot();
-                            int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
-                                                                               slot_blocks[r->slot_id], sid);
-                            metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
-                                                     prefix_cache.total_blocks());
-                            model_.set_slot_block_table(r->slot_id, slot_blocks[r->slot_id].data(),
-                                                        (int)slot_blocks[r->slot_id].size());
-                            if (sid >= 0 && attached_sid == sid) {
-                                model_.save_boundary_snapshot(r->slot_id, sid);
-                                bool model_snaps_dspark = true;
-                                if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
-                                    model_snaps_dspark = model_.snapshots_include_dspark();
-                                }
-                                bool df2_ok = model_snaps_dspark && !model_.dflash2_dir.empty() && r->can_commit_ds &&
-                                              slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
-                                if (sid < (int)snap_dspark_valid.size()) {
-                                    snap_dspark_valid[sid] = df2_ok;
-                                    snap_dspark_pos[sid] = df2_ok ? p : 0;
-                                }
-                            } else if (sid >= 0 && sid < (int)snap_dspark_valid.size()) {
-                                snap_dspark_valid[sid] = false;
-                                snap_dspark_pos[sid] = 0;
-                            }
-                            if (attached_sid >= 0 && model_.ssd_cache_enabled()) {
-                                const bool exp_ok = model_.export_prefix_to_ssd(
-                                    r->slot_id, r->cache_keys, p / kKvBlockSize,
-                                    slot_blocks[r->slot_id], attached_sid);
-                                if constexpr (requires(const ModelT& m) { m.ssd_only_snapshots(); }) {
-                                    if (!exp_ok && model_.ssd_only_snapshots()) {
-                                        prefix_cache.invalidate_snapshot(attached_sid);
-                                    }
-                                }
-                            }
+                            publish_checkpoint(r, p, r->cp_idx >= r->cp_positions.size());
                         }
                         if (last) {
                             int32_t first_tok = h_out[b];
@@ -981,39 +1005,7 @@ class OpenAIServer : public HttpServerBase {
 
                 if (next_cp > 0 && p == next_cp) {
                     r->cp_idx++;
-                    int32_t sid = prefix_cache.alloc_snapshot();
-                    int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
-                                                                       slot_blocks[r->slot_id], sid);
-                    metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
-                                             prefix_cache.total_blocks());
-                    model_.set_slot_block_table(r->slot_id, slot_blocks[r->slot_id].data(),
-                                                (int)slot_blocks[r->slot_id].size());
-                    if (sid >= 0 && attached_sid == sid) {
-                        model_.save_boundary_snapshot(r->slot_id, sid);
-                        bool model_snaps_dspark = true;
-                        if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
-                            model_snaps_dspark = model_.snapshots_include_dspark();
-                        }
-                        bool df2_ok = model_snaps_dspark && !model_.dflash2_dir.empty() && r->can_commit_ds &&
-                                      slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
-                        if (sid < (int)snap_dspark_valid.size()) {
-                            snap_dspark_valid[sid] = df2_ok;
-                            snap_dspark_pos[sid] = df2_ok ? p : 0;
-                        }
-                    } else if (sid >= 0 && sid < (int)snap_dspark_valid.size()) {
-                        snap_dspark_valid[sid] = false;
-                        snap_dspark_pos[sid] = 0;
-                    }
-                    if (attached_sid >= 0 && model_.ssd_cache_enabled()) {
-                        const bool exp_ok = model_.export_prefix_to_ssd(
-                            r->slot_id, r->cache_keys, p / kKvBlockSize,
-                            slot_blocks[r->slot_id], attached_sid);
-                        if constexpr (requires(const ModelT& m) { m.ssd_only_snapshots(); }) {
-                            if (!exp_ok && model_.ssd_only_snapshots()) {
-                                prefix_cache.invalidate_snapshot(attached_sid);
-                            }
-                        }
-                    }
+                    publish_checkpoint(r, p, r->cp_idx >= r->cp_positions.size());
                 }
                 if (!is_tiny) ++heavy_chunks_done;
 

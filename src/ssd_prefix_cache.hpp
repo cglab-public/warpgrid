@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #ifdef _WIN32
 #include "win32_compat.hpp"
 #include <fcntl.h>
@@ -91,11 +92,30 @@ struct SsdKvEntryHeader {
     uint64_t payload_checksum = 0;
 };
 
+// Delta entry marker + extension. Full prefix entries keep magic "WGKV0001" (any header version) and
+// act as chain roots; delta entries use magic "WGKV0002" with this 16-byte extension written directly
+// after SsdKvEntryHeader. Delta entries always carry header version 2 (CRC-32C payload checksum).
+struct SsdKvDeltaHeader {
+    uint32_t delta_base_blocks = 0; // B: payload covers blocks [B, num_blocks), 0 < B < num_blocks
+    uint32_t reserved = 0;
+    uint64_t base_prefix_hash = 0;  // hash_prefix_tokens(full_tokens, B) = the base entry's key
+};
+
 struct SsdKvPayload {
     SsdKvEntryHeader hdr;
     std::vector<int64_t> tokens;        // length = num_blocks * kKvBlockSize
     std::vector<uint8_t> global_kv_raw; // packed FP8 K/V + FP32 scales across all global visits & blocks
     std::vector<uint8_t> local_snap_raw; // packed local SWA BF16 K/V + sconv states across all visits
+    // Delta entry extension (SPEC-24 delta checkpoints): a stream with magic "WGKV0002" carries this
+    // 16-byte header between SsdKvEntryHeader and the token column. hdr.num_blocks stays the FULL
+    // prefix length L (so the descending hash walk in load_longest_match finds delta entries with no
+    // search changes); with delta_base_blocks = B the tokens and global_kv_raw columns cover ONLY
+    // blocks [B, L), while local_snap_raw stays full (recurrent state is not delta-able).
+    // base_prefix_hash = hash_prefix_tokens(full_tokens, B): the base entry's own key, stored as a
+    // cross-check (and the hop link for chain imports). These fields are in-memory bookkeeping only;
+    // the on-disk entry header struct layout is unchanged for full (root) entries.
+    SsdKvDeltaHeader delta;
+    bool is_delta = false;
 };
 
 inline uint64_t fnv1a_64_update(uint64_t h, const void* data, size_t nbytes) {
@@ -270,6 +290,7 @@ inline uint64_t compute_ssd_payload_checksum(const SsdKvPayload& p) {
     uint64_t h = 14695981039346656037ULL;
     // Cover all header fields prior to payload_checksum so header tampering is caught.
     h = fnv1a_64_update(h, &p.hdr, offsetof(SsdKvEntryHeader, payload_checksum));
+    if (p.is_delta) h = fnv1a_64_update(h, &p.delta, sizeof(p.delta));
     h = fnv1a_64_update(h, p.tokens.data(), p.tokens.size() * sizeof(int64_t));
     h = fnv1a_64_update(h, p.global_kv_raw.data(), p.global_kv_raw.size());
     h = fnv1a_64_update(h, p.local_snap_raw.data(), p.local_snap_raw.size());
@@ -282,6 +303,7 @@ inline uint64_t compute_ssd_payload_checksum(const SsdKvPayload& p) {
 // than the byte-at-a-time FNV loop on multi-GiB payloads.
 inline uint64_t compute_ssd_payload_checksum_crc32c(const SsdKvPayload& p) {
     uint32_t c = crc32c_update(0xFFFFFFFFu, &p.hdr, offsetof(SsdKvEntryHeader, payload_checksum));
+    if (p.is_delta) c = crc32c_update(c, &p.delta, sizeof(p.delta));
     c = crc32c_update(c, p.tokens.data(), p.tokens.size() * sizeof(int64_t));
     c = crc32c_update(c, p.global_kv_raw.data(), p.global_kv_raw.size());
     c = crc32c_update(c, p.local_snap_raw.data(), p.local_snap_raw.size());
@@ -388,6 +410,22 @@ class SsdPrefixCacheStore {
     };
     std::shared_ptr<Telemetry> tel_ = std::make_shared<Telemetry>();
 
+    // ---- delta chain registry ------------------------------------------------------------
+    // In-memory map prefix_hash -> chain membership, built by scanning the cache dirs at init()
+    // (peeking entry headers) and kept current by save()/load()/note_chain_broken(). It powers
+    // chain-aware quota eviction (a chain is evicted atomically, never leaving a delta whose base
+    // is gone), chain-depth caps for delta export, mtime touches on every hop of a chained import,
+    // and orphan GC when a chain probe fails mid-walk.
+    struct ChainMember {
+        uint32_t num_blocks = 0;  // FULL prefix length L (== hdr.num_blocks of the entry)
+        uint32_t base_blocks = 0; // 0 = root (full entry); >0 = delta covering [base_blocks, L)
+        uint64_t base_hash = 0;   // chain link: key of the base entry (delta_base_blocks > 0)
+    };
+    // shared_ptr so the store keeps its implicit copy/move operations (generic_model.hpp
+    // reassigns SsdPrefixCacheStore{} to reset a store; a bare std::mutex member would delete them).
+    mutable std::shared_ptr<std::mutex> chain_mu_{std::make_shared<std::mutex>()};
+    mutable std::map<uint64_t, ChainMember> chain_;
+
     static uint64_t now_ns() {
         return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -417,12 +455,17 @@ class SsdPrefixCacheStore {
     };
 
     static std::vector<IoSeg> payload_segments(SsdKvPayload& p) {
-        return {
+        std::vector<IoSeg> segs = {
             {reinterpret_cast<uint8_t*>(&p.hdr), (uint64_t)sizeof(SsdKvEntryHeader)},
-            {reinterpret_cast<uint8_t*>(p.tokens.data()), (uint64_t)p.tokens.size() * sizeof(int64_t)},
-            {p.global_kv_raw.data(), (uint64_t)p.global_kv_raw.size()},
-            {p.local_snap_raw.data(), (uint64_t)p.local_snap_raw.size()},
         };
+        if (p.is_delta) {
+            segs.push_back({reinterpret_cast<uint8_t*>(&p.delta), (uint64_t)sizeof(SsdKvDeltaHeader)});
+        }
+        segs.push_back({reinterpret_cast<uint8_t*>(p.tokens.data()),
+                        (uint64_t)p.tokens.size() * sizeof(int64_t)});
+        segs.push_back({p.global_kv_raw.data(), (uint64_t)p.global_kv_raw.size()});
+        segs.push_back({p.local_snap_raw.data(), (uint64_t)p.local_snap_raw.size()});
+        return segs;
     }
 
     // Visit the pieces of entry-stream range [off, off+len) as (ptr, nbytes, offset-within-range).
@@ -734,6 +777,218 @@ class SsdPrefixCacheStore {
 #endif
     }
 
+    // ---- delta chain registry helpers (all *_locked functions require chain_mu_ held) ----
+
+    // Files that account for / remove member h. Striped entries may occupy stripe indices 0..N-1;
+    // higher indices of a smaller save were already unlinked at save time, so removing a missing
+    // stripe path is a no-op.
+    void member_remove_paths_locked(uint64_t h, std::vector<std::filesystem::path>& out) const {
+        if (dirs_.size() > 1) {
+            for (size_t j = 0; j < dirs_.size(); ++j) out.push_back(stripe_path(h, j));
+        } else {
+            out.push_back(entry_path(h));
+        }
+    }
+
+    void upsert_member_locked(uint64_t h, uint32_t num_blocks, uint32_t base_blocks, uint64_t base_hash) const {
+        if (h == 0 || num_blocks == 0) return;
+        ChainMember m;
+        m.num_blocks = num_blocks;
+        m.base_blocks = base_blocks;
+        m.base_hash = (base_blocks > 0) ? base_hash : 0;
+        chain_[h] = m;
+    }
+
+    // Walk the chain up to its root. Depth = number of members (1 = root). -1 = unknown member or
+    // a chain whose base link is not registered (broken chain).
+    int chain_depth_locked(uint64_t h) const {
+        uint64_t cur = h;
+        int depth = 0;
+        for (int steps = 0; steps <= 64; ++steps) {
+            auto it = chain_.find(cur);
+            if (it == chain_.end()) return -1;
+            ++depth;
+            if (it->second.base_blocks == 0) return depth;
+            cur = it->second.base_hash;
+        }
+        return -1; // cycle guard
+    }
+
+    // Chain root key for eviction grouping. Unregistered entries are singletons; if the walk stops
+    // at a missing member, that missing key becomes the group key, which keeps every broken-upward
+    // member grouped (and evicted) together.
+    uint64_t chain_root_locked(uint64_t h) const {
+        if (h == 0) return 0;
+        uint64_t cur = h;
+        for (int steps = 0; steps <= 64; ++steps) {
+            auto it = chain_.find(cur);
+            if (it == chain_.end()) return cur;
+            if (it->second.base_blocks == 0) return cur;
+            cur = it->second.base_hash;
+        }
+        return cur;
+    }
+
+    // Orphan GC of a broken chain: unlink the entry at `hole` (the missing or corrupt hop) plus
+    // every registered member whose chain references a removed member (all transitive referrers).
+    // Members BELOW the hole are untouched: their chains never pass through it.
+    void gc_chain_broken_locked(uint64_t hole, std::vector<std::filesystem::path>& to_remove) const {
+        std::vector<uint64_t> stack{hole};
+        std::vector<uint64_t> removed;
+        while (!stack.empty()) {
+            const uint64_t h = stack.back();
+            stack.pop_back();
+            if (std::find(removed.begin(), removed.end(), h) != removed.end()) continue;
+            removed.push_back(h);
+            member_remove_paths_locked(h, to_remove);
+            chain_.erase(h);
+            for (const auto& kv : chain_) {
+                if (kv.second.base_blocks > 0 &&
+                    std::find(removed.begin(), removed.end(), kv.second.base_hash) != removed.end()) {
+                    stack.push_back(kv.first);
+                }
+            }
+        }
+    }
+
+    // Files to mtime-touch for every hop of the chain containing h (stops at the root or at the
+    // first unregistered hop). Striped entries: stripe 0 carries the group mtime used by eviction.
+    void collect_chain_touch_locked(uint64_t h, std::vector<std::filesystem::path>& out) const {
+        uint64_t cur = h;
+        for (int steps = 0; steps <= 64; ++steps) {
+            out.push_back(dirs_.size() > 1 ? stripe_path(cur, 0) : entry_path(cur));
+            auto it = chain_.find(cur);
+            if (it == chain_.end() || it->second.base_blocks == 0) break;
+            cur = it->second.base_hash;
+        }
+    }
+
+    // Read entry header (+ delta extension when magic == "WGKV0002") from a single-dir .wgkv.
+    bool read_head_single(const std::filesystem::path& path, SsdKvEntryHeader& eh,
+                          SsdKvDeltaHeader& dh, bool& is_delta) const {
+        is_delta = false;
+        dh = SsdKvDeltaHeader{};
+        const int fd = open_bin_fd(path.string(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (fd < 0) return false;
+        bool ok = pread_all(fd, reinterpret_cast<uint8_t*>(&eh), sizeof(eh), 0);
+        if (ok) {
+            if (std::memcmp(eh.magic, "WGKV0002", 8) == 0) {
+                is_delta = true;
+                ok = (eh.version == 2) &&
+                     pread_all(fd, reinterpret_cast<uint8_t*>(&dh), sizeof(dh), sizeof(eh));
+            } else {
+                ok = std::memcmp(eh.magic, "WGKV0001", 8) == 0 && (eh.version == 1 || eh.version == 2);
+            }
+        }
+        close_file_fd(fd);
+        if (!ok || eh.num_blocks == 0 || eh.model_fingerprint != model_fingerprint_) return false;
+        if (is_delta && (dh.delta_base_blocks == 0 || dh.delta_base_blocks >= eh.num_blocks ||
+                         dh.base_prefix_hash == 0)) {
+            return false;
+        }
+        return true;
+    }
+
+    // Same for a striped entry: stripe 0 carries the entry header right after the stripe header.
+    bool read_head_striped(uint64_t h, SsdKvEntryHeader& eh, SsdKvDeltaHeader& dh, bool& is_delta) const {
+        is_delta = false;
+        dh = SsdKvDeltaHeader{};
+        const int fd = open_bin_fd(stripe_path(h, 0).string(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (fd < 0) return false;
+        SsdStripeHeader sh{};
+        bool ok = pread_all(fd, reinterpret_cast<uint8_t*>(&sh), sizeof(sh), 0) &&
+                  std::memcmp(sh.magic, "WGKS0001", 8) == 0 && sh.version == 2 &&
+                  sh.stripe_index == 0 && sh.prefix_hash == h &&
+                  sh.model_fingerprint == model_fingerprint_ &&
+                  sh.header_checksum == stripe_header_only_checksum(sh) &&
+                  sh.stripe_bytes >= sizeof(SsdKvEntryHeader);
+        if (ok) {
+            ok = pread_all(fd, reinterpret_cast<uint8_t*>(&eh), sizeof(eh), sizeof(SsdStripeHeader));
+        }
+        if (ok && std::memcmp(eh.magic, "WGKV0002", 8) == 0) {
+            is_delta = true;
+            ok = (eh.version == 2) &&
+                 (sh.stripe_bytes >= sizeof(SsdKvEntryHeader) + sizeof(SsdKvDeltaHeader)) &&
+                 pread_all(fd, reinterpret_cast<uint8_t*>(&dh), sizeof(dh),
+                           sizeof(SsdStripeHeader) + sizeof(SsdKvEntryHeader));
+        } else if (ok) {
+            ok = std::memcmp(eh.magic, "WGKV0001", 8) == 0 && (eh.version == 1 || eh.version == 2);
+        }
+        close_file_fd(fd);
+        if (!ok || eh.num_blocks == 0 || eh.model_fingerprint != model_fingerprint_) return false;
+        if (is_delta && (dh.delta_base_blocks == 0 || dh.delta_base_blocks >= eh.num_blocks ||
+                         dh.base_prefix_hash == 0)) {
+            return false;
+        }
+        return true;
+    }
+
+    // (Re)build the chain registry by scanning the cache dirs and peeking entry headers; then GC
+    // any delta member whose base entry is not present on disk (chain with a hole: never loadable).
+    void register_chain_from_payload_(const SsdKvPayload& p, uint64_t h) const {
+        const uint32_t base = p.is_delta ? p.delta.delta_base_blocks : 0u;
+        const uint64_t bhash = p.is_delta ? p.delta.base_prefix_hash : 0ull;
+        {
+            std::lock_guard<std::mutex> lk(*chain_mu_);
+            upsert_member_locked(h, p.hdr.num_blocks, base, bhash);
+        }
+        if (base > 0) touch_chain(bhash);  // a delta save refreshes every base hop's LRU mtime
+    }
+
+    void scan_chain_registry() const {
+        namespace fs = std::filesystem;
+        std::lock_guard<std::mutex> lk(*chain_mu_);
+        chain_.clear();
+        std::error_code ec;
+        if (dirs_.size() == 1) {
+            for (const auto& de : fs::directory_iterator(dir_, ec)) {
+                if (ec) { ec.clear(); continue; }
+                if (!de.is_regular_file(ec) || de.path().extension() != ".wgkv") continue;
+                const uint64_t h = std::strtoull(de.path().stem().string().c_str(), nullptr, 16);
+                if (h == 0) continue;
+                SsdKvEntryHeader eh{};
+                SsdKvDeltaHeader dh{};
+                bool is_delta = false;
+                if (!read_head_single(de.path(), eh, dh, is_delta)) continue;
+                upsert_member_locked(h, eh.num_blocks, is_delta ? dh.delta_base_blocks : 0u,
+                                     is_delta ? dh.base_prefix_hash : 0u);
+            }
+        } else {
+            for (const auto& d : dirs_) {
+                for (const auto& de : fs::directory_iterator(d, ec)) {
+                    if (ec) { ec.clear(); continue; }
+                    if (!de.is_regular_file(ec) || de.path().extension() != ".wgks") continue;
+                    const std::string stem = de.path().stem().string(); // "<hash>.<i>"
+                    const size_t dot = stem.find('.');
+                    if (dot == std::string::npos) continue;
+                    if (std::strtoul(stem.c_str() + dot + 1, nullptr, 10) != 0u) continue; // stripe 0 only
+                    const uint64_t h = std::strtoull(stem.substr(0, dot).c_str(), nullptr, 16);
+                    if (h == 0) continue;
+                    SsdKvEntryHeader eh{};
+                    SsdKvDeltaHeader dh{};
+                    bool is_delta = false;
+                    if (!read_head_striped(h, eh, dh, is_delta)) continue;
+                    upsert_member_locked(h, eh.num_blocks, is_delta ? dh.delta_base_blocks : 0u,
+                                         is_delta ? dh.base_prefix_hash : 0u);
+                }
+            }
+        }
+        std::vector<uint64_t> holes;
+        for (const auto& kv : chain_) {
+            if (kv.second.base_blocks > 0 && chain_.find(kv.second.base_hash) == chain_.end()) {
+                holes.push_back(kv.second.base_hash);
+            }
+        }
+        if (!holes.empty()) {
+            std::vector<fs::path> to_remove;
+            for (const uint64_t hole : holes) gc_chain_broken_locked(hole, to_remove);
+            for (const auto& p : to_remove) {
+                std::error_code ec2;
+                fs::remove(p, ec2);
+            }
+        }
+    }
+
     void enforce_quota_striped(uint64_t keep_hash = 0) const {
         namespace fs = std::filesystem;
         struct Group {
@@ -763,24 +1018,48 @@ class SsdPrefixCacheStore {
             }
         }
         if (total <= max_bytes_) return;
-        const std::string keep_key = keep_hash ? hash_hex(keep_hash) : std::string();
-        std::vector<std::pair<const std::string*, const Group*>> order;
-        order.reserve(groups.size());
-        for (const auto& kv : groups) order.push_back({&kv.first, &kv.second});
+        // Chain-aware eviction: whole root+delta chains go together, so quota eviction never leaves
+        // a delta whose base entry was evicted (which would turn a resume into a chain-probe miss).
+        // Unregistered entries (foreign/legacy files) form singleton chains. Chains sort by their
+        // newest member mtime; the chain containing keep_hash is protected as a unit.
+        struct ChainGroup {
+            std::vector<const Group*> members;
+            uint64_t size = 0;
+            int64_t mtime = 0;
+        };
+        std::map<uint64_t, ChainGroup> chains;
+        uint64_t keep_root = 0;
+        {
+            std::lock_guard<std::mutex> lk(*chain_mu_);
+            for (const auto& kv : groups) {
+                const uint64_t stem_hash = std::strtoull(kv.first.c_str(), nullptr, 16);
+                const uint64_t root = chain_root_locked(stem_hash);
+                ChainGroup& c = chains[root];
+                c.members.push_back(&kv.second);
+                c.size += kv.second.size;
+                if (c.members.size() == 1 || kv.second.mtime > c.mtime) c.mtime = kv.second.mtime;
+            }
+            if (keep_hash) keep_root = chain_root_locked(keep_hash);
+        }
+        std::vector<std::pair<uint64_t, const ChainGroup*>> order;
+        order.reserve(chains.size());
+        for (const auto& kv : chains) order.push_back({kv.first, &kv.second});
         std::sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
-            const bool a_keep = (!keep_key.empty() && *a.first == keep_key);
-            const bool b_keep = (!keep_key.empty() && *b.first == keep_key);
+            const bool a_keep = (keep_root != 0 && a.first == keep_root);
+            const bool b_keep = (keep_root != 0 && b.first == keep_root);
             if (a_keep != b_keep) return !a_keep;
             return a.second->mtime < b.second->mtime;
         });
         for (const auto& item : order) {
-            const Group* g = item.second;
+            const ChainGroup* c = item.second;
             if (total <= max_bytes_) break;
-            for (const auto& f : g->files) {
-                std::error_code ec;
-                fs::remove(f, ec);
+            for (const Group* g : c->members) {
+                for (const auto& f : g->files) {
+                    std::error_code ec;
+                    fs::remove(f, ec);
+                }
             }
-            total = (total > g->size) ? (total - g->size) : 0;
+            total = (total > c->size) ? (total - c->size) : 0;
         }
     }
 
@@ -796,6 +1075,7 @@ class SsdPrefixCacheStore {
             fs::path path;
             size_t size;
             int64_t mtime;
+            uint64_t hash;
         };
         std::vector<FileItem> files;
         size_t total = 0;
@@ -807,22 +1087,53 @@ class SsdPrefixCacheStore {
             bool mt_ok = false;
             int64_t mt = file_mtime_key(de.path(), mt_ok);
             if (mt_ok) {
-                files.push_back({de.path(), sz, mt});
+                const std::string stem = de.path().stem().string(); // 16-hex-char entry key
+                files.push_back({de.path(), sz, mt, std::strtoull(stem.c_str(), nullptr, 16)});
                 total += sz;
             }
         }
         if (total <= max_bytes_) return;
-        const fs::path keep_path = keep_hash ? entry_path(keep_hash) : fs::path();
-        std::sort(files.begin(), files.end(), [&](const FileItem& a, const FileItem& b) {
-            const bool a_keep = (!keep_path.empty() && a.path == keep_path);
-            const bool b_keep = (!keep_path.empty() && b.path == keep_path);
+        // Chain-aware eviction (mirrors enforce_quota_striped): a root+delta chain evicts as a unit;
+        // chains sort by their newest member's mtime; the chain containing keep_hash is protected.
+        struct ChainGroup {
+            std::vector<size_t> idx;
+            size_t size = 0;
+            int64_t mtime = 0;
+        };
+        std::map<uint64_t, ChainGroup> chains;
+        uint64_t keep_root = 0;
+        {
+            std::lock_guard<std::mutex> lk(*chain_mu_);
+            for (size_t i = 0; i < files.size(); ++i) {
+                const uint64_t root = chain_root_locked(files[i].hash);
+                ChainGroup& c = chains[root];
+                c.idx.push_back(i);
+                c.size += files[i].size;
+                if (c.idx.size() == 1 || files[i].mtime > c.mtime) c.mtime = files[i].mtime;
+            }
+            if (keep_hash) keep_root = chain_root_locked(keep_hash);
+        }
+        std::vector<std::pair<uint64_t, const ChainGroup*>> order;
+        order.reserve(chains.size());
+        for (const auto& kv : chains) order.push_back({kv.first, &kv.second});
+        std::sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
+            const bool a_keep = (keep_root != 0 && a.first == keep_root);
+            const bool b_keep = (keep_root != 0 && b.first == keep_root);
             if (a_keep != b_keep) return !a_keep;
-            return a.mtime < b.mtime;
+            return a.second->mtime < b.second->mtime;
         });
-        for (const auto& f : files) {
+        for (const auto& item : order) {
+            const ChainGroup* c = item.second;
             if (total <= max_bytes_) break;
-            fs::remove(f.path, ec);
-            if (!ec) total = (total > f.size) ? (total - f.size) : 0;
+            bool removed_any = false;
+            for (size_t i : c->idx) {
+                fs::remove(files[i].path, ec);
+                if (!ec) {
+                    total = (total > files[i].size) ? (total - files[i].size) : 0;
+                    removed_any = true;
+                }
+            }
+            if (!removed_any) total = (total > c->size) ? (total - c->size) : 0;
         }
     }
 
@@ -881,6 +1192,7 @@ public:
         }
         dir_ = dirs_[0];
         enabled_ = true;
+        scan_chain_registry();
     }
 
     bool enabled() const { return enabled_; }
@@ -918,16 +1230,60 @@ public:
     // Atomic save to NVMe SSD (write tmp -> flush/fsync -> rename).
     bool save(SsdKvPayload payload) const {
         if (!enabled_ || payload.hdr.num_blocks == 0) return false;
+        if (payload.is_delta) return false;  // delta payloads must use the explicit-key overload
         if (payload.tokens.size() != (size_t)payload.hdr.num_blocks * kKvBlockSize) return false;
+        return save_impl(std::move(payload), 0, false);
+    }
+
+    // Delta save with an explicit key. A delta payload's token column covers only suffix blocks,
+    // so the store MUST NOT derive the key from it: the caller passes prefix_hash = the full-prefix
+    // key, base_blocks = B and base_hash = hash_prefix_tokens(full_tokens, B).
+    //   base_blocks == 0: full entry (root) written under the given key; tokens column must be the
+    //                     complete L*64 prefix (same as save()).
+    //   base_blocks >  0: WGKV0002 delta entry covering blocks [B, num_blocks): suffix-only tokens
+    //                     and global KV columns, full local snapshot; chained under base_hash.
+    bool save(SsdKvPayload payload, uint64_t prefix_hash, uint32_t base_blocks, uint64_t base_hash) const {
+        if (!enabled_ || payload.hdr.num_blocks == 0 || prefix_hash == 0) return false;
+        const uint32_t nb = payload.hdr.num_blocks;
+        if (base_blocks == 0) {
+            if (payload.is_delta || payload.tokens.size() != (size_t)nb * kKvBlockSize) return false;
+        } else {
+            if (base_blocks >= nb || base_hash == 0) return false;
+            if (payload.tokens.size() != (size_t)(nb - base_blocks) * kKvBlockSize) return false;
+            payload.is_delta = true;
+            payload.delta.delta_base_blocks = base_blocks;
+            payload.delta.reserved = 0;
+            payload.delta.base_prefix_hash = base_hash;
+            std::memcpy(payload.hdr.magic, "WGKV0002", sizeof(payload.hdr.magic));
+            payload.hdr.version = 2;  // delta format implies the CRC-32C checksum
+        }
+        return save_impl(std::move(payload), prefix_hash, true);
+    }
+
+    // Shared write path (see the two save() entry points).
+    bool save_impl(SsdKvPayload payload, uint64_t explicit_hash, bool explicit_key) const {
         const uint64_t t0 = now_ns();
 
         payload.hdr.version = 2;  // CRC-32C payload checksum (v1 files keep FNV-1a)
         payload.hdr.kv_block_size = kKvBlockSize;
         payload.hdr.model_fingerprint = model_fingerprint_;
-        payload.hdr.prefix_hash = hash_prefix_tokens(payload.tokens, (int)payload.hdr.num_blocks);
+        payload.hdr.prefix_hash = explicit_key
+            ? explicit_hash
+            : hash_prefix_tokens(payload.tokens, (int)payload.hdr.num_blocks);
         payload.hdr.global_kv_bytes = payload.global_kv_raw.size();
         payload.hdr.local_snap_bytes = payload.local_snap_raw.size();
-        if (dirs_.size() > 1) return save_striped(payload, t0);
+        if (dirs_.size() > 1) {
+            // Register before the save: enforce_quota() inside save_striped() must see this entry's
+            // chain so a quota pass never evicts the base of the delta being written. Roll the
+            // registration back if the write fails.
+            register_chain_from_payload_(payload, payload.hdr.prefix_hash);
+            if (!save_striped(payload, t0)) {
+                std::lock_guard<std::mutex> lk(*chain_mu_);
+                chain_.erase(payload.hdr.prefix_hash);
+                return false;
+            }
+            return true;
+        }
         payload.hdr.payload_checksum = compute_ssd_payload_checksum_crc32c(payload);
 
         namespace fs = std::filesystem;
@@ -954,6 +1310,9 @@ public:
         }
         bool ok = true;
         ok = ok && (std::fwrite(&payload.hdr, sizeof(payload.hdr), 1, fp) == 1);
+        if (ok && payload.is_delta) {
+            ok = (std::fwrite(&payload.delta, sizeof(payload.delta), 1, fp) == 1);
+        }
         if (ok && !payload.tokens.empty()) {
             ok = (std::fwrite(payload.tokens.data(), sizeof(int64_t), payload.tokens.size(), fp) == payload.tokens.size());
         }
@@ -991,8 +1350,10 @@ public:
             if (r != 0) return false;
         }
 #endif
+        register_chain_from_payload_(payload, payload.hdr.prefix_hash);
         enforce_quota(payload.hdr.prefix_hash);
-        count_io(true, 0, sizeof(payload.hdr) + payload.tokens.size() * sizeof(int64_t) +
+        count_io(true, 0, sizeof(payload.hdr) + (payload.is_delta ? sizeof(payload.delta) : 0) +
+                              payload.tokens.size() * sizeof(int64_t) +
                               payload.global_kv_raw.size() + payload.local_snap_raw.size());
         tel_->saves.fetch_add(1, std::memory_order_relaxed);
         tel_->write_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
@@ -1045,6 +1406,89 @@ public:
             return true;
         }
         return false;
+    }
+
+    // ---- delta chain public API (NemoChonk Tier-3 incremental checkpoints) --------------
+
+    // True when a cache entry (full root OR delta) for this exact prefix hash exists on disk.
+    // Cheap stat only: callers (e.g. export dedup) must not assume loadability.
+    bool has_prefix_entry(uint64_t prefix_hash) const {
+        if (!enabled_ || prefix_hash == 0) return false;
+        std::error_code ec;
+        const auto path = (dirs_.size() > 1) ? stripe_path(prefix_hash, 0) : entry_path(prefix_hash);
+        return std::filesystem::is_regular_file(path, ec);
+    }
+
+    // Header-only probe result for a chain member.
+    struct EntryPeek {
+        bool delta = false;
+        uint32_t num_blocks = 0;       // FULL prefix length L (key length, both kinds)
+        uint32_t base_blocks = 0;      // delta payload covers blocks [base_blocks, L); 0 = root
+        uint64_t base_prefix_hash = 0; // chain link (delta only)
+        uint32_t flags = 0;            // entry header flags (V1/V2/MTP dispatch without body read)
+        int depth = -1;                // members up to the root (1 = root); -1 = unknown/broken
+    };
+
+    // Peek a chain member's header (entry header + delta extension): one small pread pair, no body
+    // I/O. Registers/refreshes the chain member and reports the chain depth up to the root.
+    bool peek_entry(uint64_t prefix_hash, EntryPeek& out) const {
+        if (!enabled_ || prefix_hash == 0) return false;
+        std::lock_guard<std::mutex> lk(*chain_mu_);
+        return peek_entry_locked(prefix_hash, out);
+    }
+
+    // Header + TOKEN-column peek (still no KV body read): additionally preads the entry's token
+    // column and compares it against the caller's full token vector at [base_blocks*L, L). Chain
+    // importers run this per hop to validate every hop cheaply BEFORE committing to any body load.
+    // Single-dir mode: full column compare. Striped mode: compare while the column stays inside
+    // stripe 0, defer the rest to the checksum-verified body load.
+    bool peek_entry(uint64_t prefix_hash, EntryPeek& out,
+                    const std::vector<int64_t>& full_tokens) const {
+        if (!enabled_ || prefix_hash == 0) return false;
+        std::lock_guard<std::mutex> lk(*chain_mu_);
+        if (!peek_entry_locked(prefix_hash, out)) return false;
+        return verify_tokens_locked(prefix_hash, out, full_tokens);
+    }
+
+    // Chain depth of a registered member (1 = root, N = N-member chain). -1 = unknown or broken.
+    int chain_depth(uint64_t prefix_hash) const {
+        std::lock_guard<std::mutex> lk(*chain_mu_);
+        return chain_depth_locked(prefix_hash);
+    }
+
+    // Refresh mtime for every hop of the chain containing prefix_hash, so quota eviction is LRU
+    // across the whole chain, not FIFO per file.
+    void touch_chain(uint64_t prefix_hash) const {
+        if (!enabled_ || prefix_hash == 0) return;
+        std::vector<std::filesystem::path> paths;
+        {
+            std::lock_guard<std::mutex> lk(*chain_mu_);
+            collect_chain_touch_locked(prefix_hash, paths);
+        }
+        for (const auto& p : paths) touch_path(p.string());
+    }
+
+    // Orphan GC: a chain probe failed at `hash` (missing or corrupt hop). Unlink that entry and
+    // every member whose chain references it (they can never import); members BELOW the hole and
+    // unrelated chains are untouched. Called by importers on hop-load failure.
+    void note_chain_broken(uint64_t hash) const {
+        if (!enabled_ || hash == 0) return;
+        std::vector<std::filesystem::path> to_remove;
+        {
+            std::lock_guard<std::mutex> lk(*chain_mu_);
+            gc_chain_broken_locked(hash, to_remove);
+        }
+        std::error_code ec;
+        for (const auto& p : to_remove) {
+            ec.clear();
+            std::filesystem::remove(p, ec);
+        }
+    }
+
+    // Chain members currently registered in memory (tests / telemetry).
+    size_t chain_entry_count() const {
+        std::lock_guard<std::mutex> lk(*chain_mu_);
+        return chain_.size();
     }
 
 private:
@@ -1235,23 +1679,46 @@ private:
 
         SsdKvEntryHeader eh{};
         if (!pread_all(fds[0], reinterpret_cast<uint8_t*>(&eh), sizeof(eh), sizeof(SsdStripeHeader))) return false;
-        if (std::memcmp(eh.magic, "WGKV0001", 8) != 0 || (eh.version != 1 && eh.version != 2) ||
+        const bool is_delta = std::memcmp(eh.magic, "WGKV0002", 8) == 0;
+        if ((!is_delta && std::memcmp(eh.magic, "WGKV0001", 8) != 0) ||
+            (eh.version != 1 && eh.version != 2) || (is_delta && eh.version != 2) ||
             eh.kv_block_size != (uint32_t)kKvBlockSize || eh.model_fingerprint != model_fingerprint_ ||
             eh.prefix_hash != h || (int)eh.num_blocks != expected_blocks) {
             return false;
         }
+        // Delta extension: 16 B after the entry header (always inside stripe 0: stripe unit >= 4 KiB).
+        SsdKvDeltaHeader dh{};
+        uint32_t tok_base_blocks = 0;
+        if (is_delta) {
+            if (unit < sizeof(SsdKvEntryHeader) + sizeof(SsdKvDeltaHeader) ||
+                !pread_all(fds[0], reinterpret_cast<uint8_t*>(&dh), sizeof(dh),
+                           sizeof(SsdStripeHeader) + sizeof(SsdKvEntryHeader)) ||
+                dh.delta_base_blocks == 0 || dh.delta_base_blocks >= eh.num_blocks ||
+                dh.base_prefix_hash == 0) {
+                return false;
+            }
+            tok_base_blocks = dh.delta_base_blocks;
+            // Chain-link cross-check against the caller's full token vector (no base entry read).
+            if (prompt_tokens.size() < (size_t)eh.num_blocks * (size_t)kKvBlockSize ||
+                hash_prefix_tokens(prompt_tokens, (int)tok_base_blocks) != dh.base_prefix_hash) {
+                return false;
+            }
+        }
         // Bound entry size against configured quota (or 16 GiB safety cap if unlimited) BEFORE allocating.
         const uint64_t hard_cap = (max_bytes_ > 0) ? (uint64_t)max_bytes_ : (16ULL << 30);
-        const uint64_t ntok = (uint64_t)eh.num_blocks * (uint64_t)kKvBlockSize;
+        const uint64_t ntok = (uint64_t)(eh.num_blocks - tok_base_blocks) * (uint64_t)kKvBlockSize;
         const uint64_t tok_bytes = ntok * sizeof(int64_t);
         if (tok_bytes > total || eh.global_kv_bytes > total || eh.local_snap_bytes > total) return false;
         if (total > hard_cap ||
-            total != sizeof(SsdKvEntryHeader) + tok_bytes + eh.global_kv_bytes + eh.local_snap_bytes) {
+            total != sizeof(SsdKvEntryHeader) + (is_delta ? sizeof(SsdKvDeltaHeader) : 0) +
+                     tok_bytes + eh.global_kv_bytes + eh.local_snap_bytes) {
             return false;
         }
 
         SsdKvPayload tmp;
         tmp.hdr = eh;
+        tmp.delta = dh;
+        tmp.is_delta = is_delta;
         tmp.tokens.resize((size_t)ntok);
         tmp.global_kv_raw.resize((size_t)eh.global_kv_bytes);
         tmp.local_snap_raw.resize((size_t)eh.local_snap_bytes);
@@ -1286,8 +1753,13 @@ private:
         }
         // Stripe 0 re-read the entry header; it must match what phase 1 validated.
         if (std::memcmp(&tmp.hdr, &eh, sizeof(eh)) != 0) return false;
+        if (is_delta && std::memcmp(&tmp.delta, &dh, sizeof(dh)) != 0) return false;
         // Verify exact token identity (guards against any 64-bit hash collision).
-        if (std::memcmp(tmp.tokens.data(), prompt_tokens.data(), (size_t)tok_bytes) != 0) return false;
+        if (std::memcmp(tmp.tokens.data(),
+                        prompt_tokens.data() + (size_t)tok_base_blocks * (size_t)kKvBlockSize,
+                        (size_t)tok_bytes) != 0) {
+            return false;
+        }
         for (uint64_t i = 0; i < k; ++i) {
             count_io(false, stripe_dir_index(h, i), sizeof(SsdStripeHeader) + hdrs[i].stripe_bytes);
         }
@@ -1296,6 +1768,7 @@ private:
 #else
         touch_fd(fds[0]); // LRU touch (best effort): eviction ranks a group by its newest mtime
 #endif
+        register_chain_from_payload_(tmp, h);  // keeps the registry warm for foreign/older files
         out = std::move(tmp);
         return true;
     }
@@ -1333,21 +1806,43 @@ private:
 
         SsdKvEntryHeader hdr{};
         if (std::fread(&hdr, sizeof(hdr), 1, fp) != 1) { std::fclose(fp); return false; }
-        if (std::memcmp(hdr.magic, "WGKV0001", 8) != 0 || (hdr.version != 1 && hdr.version != 2) ||
+        const bool is_delta = std::memcmp(hdr.magic, "WGKV0002", 8) == 0;
+        if ((!is_delta && std::memcmp(hdr.magic, "WGKV0001", 8) != 0) ||
+            (hdr.version != 1 && hdr.version != 2) || (is_delta && hdr.version != 2) ||
             hdr.kv_block_size != (uint32_t)kKvBlockSize ||
             hdr.model_fingerprint != model_fingerprint_ ||
             (int)hdr.num_blocks != expected_blocks) {
             std::fclose(fp);
             return false;
         }
+        // Delta extension (between entry header and token column), validated BEFORE any body read.
+        SsdKvDeltaHeader dh{};
+        uint32_t tok_base_blocks = 0;
+        if (is_delta) {
+            if (std::fread(&dh, sizeof(dh), 1, fp) != 1 ||
+                dh.delta_base_blocks == 0 || dh.delta_base_blocks >= hdr.num_blocks ||
+                dh.base_prefix_hash == 0) {
+                std::fclose(fp);
+                return false;
+            }
+            tok_base_blocks = dh.delta_base_blocks;
+            // Chain-link cross-check against the caller's full token vector (hashing the base
+            // prefix only; no base entry I/O happens here).
+            if (prompt_tokens.size() < (size_t)hdr.num_blocks * (size_t)kKvBlockSize ||
+                hash_prefix_tokens(prompt_tokens, (int)tok_base_blocks) != dh.base_prefix_hash) {
+                std::fclose(fp);
+                return false;
+            }
+        }
 
         // Validate exact file size BEFORE allocating vectors (prevents OOM from untrusted/corrupted headers).
-        const uint64_t ntok_u64 = (uint64_t)hdr.num_blocks * (uint64_t)kKvBlockSize;
+        const uint64_t ntok_u64 = (uint64_t)(hdr.num_blocks - tok_base_blocks) * (uint64_t)kKvBlockSize;
         const uint64_t tok_bytes = ntok_u64 * sizeof(int64_t);
         if (hdr.global_kv_bytes > file_size || hdr.local_snap_bytes > file_size ||
             tok_bytes > file_size ||
-            sizeof(SsdKvEntryHeader) + tok_bytes > file_size ||
-            file_size - (sizeof(SsdKvEntryHeader) + tok_bytes) != hdr.global_kv_bytes + hdr.local_snap_bytes) {
+            sizeof(SsdKvEntryHeader) + (is_delta ? sizeof(SsdKvDeltaHeader) : 0) + tok_bytes > file_size ||
+            file_size - (sizeof(SsdKvEntryHeader) + (is_delta ? sizeof(SsdKvDeltaHeader) : 0) + tok_bytes) !=
+                hdr.global_kv_bytes + hdr.local_snap_bytes) {
             std::fclose(fp);
             return false;
         }
@@ -1355,13 +1850,17 @@ private:
         const size_t ntok = static_cast<size_t>(ntok_u64);
         SsdKvPayload tmp;
         tmp.hdr = hdr;
+        tmp.delta = dh;
+        tmp.is_delta = is_delta;
         tmp.tokens.resize(ntok);
         if (std::fread(tmp.tokens.data(), sizeof(int64_t), ntok, fp) != ntok) {
             std::fclose(fp);
             return false;
         }
         // Verify exact token identity (guards against any 64-bit hash collision).
-        if (std::memcmp(tmp.tokens.data(), prompt_tokens.data(), ntok * sizeof(int64_t)) != 0) {
+        if (std::memcmp(tmp.tokens.data(),
+                        prompt_tokens.data() + (size_t)tok_base_blocks * (size_t)kKvBlockSize,
+                        ntok * sizeof(int64_t)) != 0) {
             std::fclose(fp);
             return false;
         }
@@ -1384,8 +1883,65 @@ private:
         }
         count_io(false, 0, file_size);
         touch_path(path.string()); // LRU touch (best effort) so eviction is not FIFO
+        register_chain_from_payload_(tmp, hdr.prefix_hash);  // warm registry + touch every hop's mtime
         out = std::move(tmp);
         return true;
+    }
+
+    // Implementation behind peek_entry(); chain_mu_ held. Header-only probe + registry upsert.
+    bool peek_entry_locked(uint64_t h, EntryPeek& out) const {
+        SsdKvEntryHeader eh{};
+        SsdKvDeltaHeader dh{};
+        bool is_delta = false;
+        const bool ok = (dirs_.size() > 1) ? read_head_striped(h, eh, dh, is_delta)
+                                           : read_head_single(entry_path(h), eh, dh, is_delta);
+        if (!ok || eh.prefix_hash != h) return false;
+        upsert_member_locked(h, eh.num_blocks, is_delta ? dh.delta_base_blocks : 0u,
+                             is_delta ? dh.base_prefix_hash : 0u);
+        out.delta = is_delta;
+        out.num_blocks = eh.num_blocks;
+        out.base_blocks = is_delta ? dh.delta_base_blocks : 0u;
+        out.base_prefix_hash = is_delta ? dh.base_prefix_hash : 0u;
+        out.flags = eh.flags;
+        out.depth = chain_depth_locked(h);
+        return true;
+    }
+
+    // Token-column peek behind peek_entry(h, out, full_tokens); chain_mu_ held. Cheap header+token
+    // pread used by delta chain imports to verify every hop before any KV body is read.
+    bool verify_tokens_locked(uint64_t h, const EntryPeek& pk,
+                              const std::vector<int64_t>& full_tokens) const {
+        const uint64_t tok_count = (uint64_t)(pk.num_blocks - pk.base_blocks) * (uint64_t)kKvBlockSize;
+        const uint64_t tok_bytes = tok_count * sizeof(int64_t);
+        if (tok_bytes == 0) return false;
+        if (full_tokens.size() < (uint64_t)pk.num_blocks * (uint64_t)kKvBlockSize) return false;
+        const int64_t* expect = full_tokens.data() + (size_t)pk.base_blocks * (size_t)kKvBlockSize;
+        std::vector<int64_t> col((size_t)tok_count);
+        if (dirs_.size() == 1) {
+            const int fd = open_bin_fd(entry_path(h).string(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+            if (fd < 0) return false;
+            const uint64_t off = (uint64_t)sizeof(SsdKvEntryHeader) +
+                                 (pk.delta ? (uint64_t)sizeof(SsdKvDeltaHeader) : 0);
+            const bool ok = pread_all(fd, reinterpret_cast<uint8_t*>(col.data()), tok_bytes, off);
+            close_file_fd(fd);
+            if (!ok) return false;
+        } else {
+            // Striped: the entry header + delta extension sit at the front of stripe 0; compare the
+            // token column while it stays inside that stripe, otherwise defer to the body load.
+            const int fd = open_bin_fd(stripe_path(h, 0).string(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+            if (fd < 0) return false;
+            SsdStripeHeader sh{};
+            bool ok = pread_all(fd, reinterpret_cast<uint8_t*>(&sh), sizeof(sh), 0) &&
+                      sh.prefix_hash == h && sh.stripe_index == 0;
+            const uint64_t off = (uint64_t)sizeof(SsdStripeHeader) + (uint64_t)sizeof(SsdKvEntryHeader) +
+                                 (pk.delta ? (uint64_t)sizeof(SsdKvDeltaHeader) : 0);
+            if (ok && sh.stripe_bytes >= off + tok_bytes) {
+                ok = pread_all(fd, reinterpret_cast<uint8_t*>(col.data()), tok_bytes, off);
+            }
+            close_file_fd(fd);
+            if (!ok) return false;
+        }
+        return std::memcmp(col.data(), expect, (size_t)tok_bytes) == 0;
     }
 };
 

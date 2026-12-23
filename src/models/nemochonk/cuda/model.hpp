@@ -272,6 +272,7 @@ public:
     NemoChonkSsdGeometry ssd_geom;
     std::vector<std::vector<int64_t>> snap_ssd_tokens;  // per snap_id: token history persisted on disk
     std::vector<int> snap_ssd_blocks;                   // per snap_id: block count on disk (0 = none)
+    std::vector<uint8_t> snap_ssd_force_root;           // per snap_id: import chain failed -> next export forces ROOT
     int ssd_max_blocks = 0;                             // per-entry clamp (bounds host staging RAM)
     uint64_t hicache_saves = 0;
     uint64_t hicache_loads = 0;
@@ -467,10 +468,25 @@ public:
     void init_hicache_and_ssd(const std::string& model_dir, int64_t planned_blocks, int64_t planned_snaps);
     uint64_t compute_ssd_fingerprint(const std::string& model_dir) const;
     bool validate_ssd_payload(const SsdKvPayload& payload, int& out_num_blocks, int32_t& out_pos) const;
+    // Delta checkpoints: base_blocks == 0 writes a full ROOT entry; base_blocks > 0 writes a
+    // WGKV0002 delta covering [base_blocks, num_blocks), chained to the persisted prefix.
     bool export_prefix_to_ssd_local(int snap_id, const std::vector<int64_t>& tokens,
-                                    int num_blocks, const std::vector<int32_t>& phys_blocks);
+                                    int num_blocks, const std::vector<int32_t>& phys_blocks,
+                                    int base_blocks = 0);
+    // Per-hop scatter: payload blocks land at blocks[payload-base + i]; the snapshot + MTP hidden
+    // tail load only once (want_snapshot, from the longest hop).
     bool import_ssd_payload_local(const SsdKvPayload& payload,
-                                  const std::vector<int32_t>& blocks, int sid);
+                                  const std::vector<int32_t>& blocks, int sid,
+                                  int scatter_base_blocks, bool want_snapshot);
+    // Delta export base selection: probe the disk (never cached state) for the best base per the
+    // SPEC-24 delta policy; 0 = write a ROOT.
+    int pick_delta_base_blocks(const std::vector<int64_t>& tokens, int num_blocks, int snap_id) const;
+    // Chain import for one (already broadcast) target: header+token verify walk over hops, then
+    // per-hop body load + scatter. first_base_blocks = rank 0's first-hop base (cross-rank assert).
+    // Chain-probe failures unlink orphans (note_chain_broken) and set snap_ssd_force_root[sid].
+    bool import_prefix_chain_local(const std::vector<int64_t>& toks, int num_blocks,
+                                   const std::vector<int32_t>& blocks, int sid,
+                                   int first_base_blocks);
     void abort_tp() { if (tp_size > 1) tp_comm.abort(); }
 
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) override;

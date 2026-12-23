@@ -457,6 +457,235 @@ inline bool nemochonk_unpack_prefix_payload(
     return true;
 }
 
+// ---- SPEC-24 delta (incremental) checkpoints -------------------------------------------------
+// Delta payloads carry ONLY the suffix blocks [base_blocks, total_blocks) of the global KV, but
+// out.hdr.num_blocks stays the FULL prefix length L so SsdPrefixCacheStore's descending key walk
+// (keyed by hash_prefix_tokens(full_tokens, L)) finds them with no search changes. They are stored
+// via store.save(payload, hash_prefix_tokens(full, L), base_blocks, hash_prefix_tokens(full, base))
+// — the store must NOT derive the key from the suffix-only token column. local_snap_raw always
+// carries the FULL GDP snapshot (recurrent state is not delta-able) with its int32 pos prefix ==
+// total_blocks * kv_block_tokens.
+//
+// global_kv_raw layout mirrors the full host pack (nemochonk_pack_prefix_payload / generic packer:
+// per DSA layer, per block: idx plane then kv plane) restricted to the suffix, so a root payload
+// plus delta payloads for consecutive block ranges concatenate layer-by-layer into exactly what a
+// single full export of the same blocks would contain. With geom.has_mtp the V2 MTP section appends
+// after the DSA planes as {all suffix mtp-idx blocks, all suffix mtp-kv blocks} (the on-disk V2
+// order), which nemochonk_validate_ssd_payload accepts via the flag+byte-count geometry checks.
+
+// Delta export policy: accept base B for prefix length L only when
+//   - 0 < B < L;
+//   - the chain stays within kNcSsdMaxDeltaHops members (root counts as 1);
+//   - the delta payload (suffix KV + suffix tokens + the always-full snapshot) stays strictly
+//     below half of a full payload, so deep tiny deltas never pile up import hops for no gain.
+constexpr int kNcSsdMaxDeltaHops = 8;
+inline bool nemochonk_delta_base_acceptable(const NemoChonkSsdGeometry& geom, int total_blocks,
+                                            int base_blocks, int base_chain_depth) {
+    if (total_blocks <= 0 || base_blocks <= 0 || base_blocks >= total_blocks) return false;
+    if (base_chain_depth < 1) return false;  // unknown or broken base chain
+    if (base_chain_depth + 1 > kNcSsdMaxDeltaHops) return false;
+    const uint64_t blk = static_cast<uint64_t>(geom.block_bytes() + geom.mtp_block_bytes());
+    const uint64_t tok = static_cast<uint64_t>(geom.kv_block_tokens) * sizeof(int64_t);
+    const uint64_t snap = static_cast<uint64_t>(nemochonk_local_snap_bytes(geom));
+    if (blk == 0 || snap == 0) return false;
+    const uint64_t delta_bytes = static_cast<uint64_t>(total_blocks - base_blocks) * (blk + tok) + snap;
+    const uint64_t full_bytes = static_cast<uint64_t>(total_blocks) * (blk + tok) + snap;
+    return delta_bytes * 2 < full_bytes;
+}
+
+inline bool nemochonk_pack_delta_payload(
+    const NemoChonkSsdGeometry& geom,
+    const std::vector<const uint8_t*>& idx_plane_bases,
+    const std::vector<const uint8_t*>& kv_plane_bases,
+    const uint8_t* mtp_idx_base,
+    const uint8_t* mtp_kv_base,
+    const std::vector<std::vector<NcSnapSlice>>& snap_slices_per_gdp,
+    const std::vector<int32_t>& phys_suffix_blocks,  // physical ids of blocks [base, total)
+    int total_blocks,
+    int base_blocks,
+    const std::vector<int64_t>& full_tokens,          // full prefix vector (>= total_blocks*64)
+    ink::SsdKvPayload& out)
+{
+    using namespace ink;
+    out = SsdKvPayload{};
+    if (!nc_hicache_detail::geom_ok(geom)) return false;
+    if (total_blocks <= 0 || base_blocks <= 0 || base_blocks >= total_blocks) return false;
+    const int suffix = total_blocks - base_blocks;
+    if (static_cast<int>(phys_suffix_blocks.size()) < suffix) return false;
+    if (full_tokens.size() < static_cast<size_t>(total_blocks) * geom.kv_block_tokens) return false;
+    const int num_layers = geom.num_dsa_indexers;
+    if (static_cast<int>(idx_plane_bases.size()) != num_layers) return false;
+    if (static_cast<int>(kv_plane_bases.size()) != num_layers) return false;
+    if (geom.has_mtp && (!mtp_idx_base || !mtp_kv_base)) return false;
+    if (!nc_hicache_detail::phys_ok(geom, phys_suffix_blocks, suffix)) return false;
+    if (static_cast<int>(snap_slices_per_gdp.size()) != geom.num_gdp_blocks) return false;
+
+    const size_t idx_blk = static_cast<size_t>(geom.kv_block_tokens) * geom.idx_row_bytes;
+    const size_t kv_blk = static_cast<size_t>(geom.kv_block_tokens) * geom.kv_row_bytes;
+    const size_t blk_bytes = geom.block_bytes() + geom.mtp_block_bytes();
+    const size_t snap_bytes = nemochonk_local_snap_bytes(geom);
+    if (blk_bytes == 0 || snap_bytes == 0) return false;
+
+    SsdKvEntryHeader hdr{};
+    hdr.num_global_visits = static_cast<uint32_t>(num_layers);
+    hdr.num_local_visits = 0;
+    hdr.kv_dim = geom.kv_row_bytes;
+    hdr.num_kv_heads = static_cast<uint32_t>(num_layers);
+    hdr.flags = kSsdKvFlagNemoIdxRow132 | kSsdKvFlagNemoKvRow528 |
+                (geom.has_mtp ? kSsdKvFlagNemoMtpV2 : 0u);
+    hdr.num_blocks = static_cast<uint32_t>(total_blocks);  // FULL prefix length, not the suffix count
+    out.hdr = hdr;
+    out.is_delta = true;
+    out.delta.delta_base_blocks = static_cast<uint32_t>(base_blocks);
+    out.delta.reserved = 0;
+    out.delta.base_prefix_hash = 0;  // filled by the caller / store.save overload
+
+    // Suffix token column (store.save validates its size against (L - base) * 64).
+    out.tokens.assign(full_tokens.begin() + static_cast<size_t>(base_blocks) * geom.kv_block_tokens,
+                      full_tokens.begin() + static_cast<size_t>(total_blocks) * geom.kv_block_tokens);
+
+    out.global_kv_raw.resize(static_cast<size_t>(suffix) * blk_bytes);
+    size_t off = 0;
+    for (int l = 0; l < num_layers; ++l) {
+        if (!idx_plane_bases[l] || !kv_plane_bases[l] || idx_blk == 0 || kv_blk == 0) return false;
+        for (int b = 0; b < suffix; ++b) {
+            const size_t phys = static_cast<size_t>(phys_suffix_blocks[b]);
+            std::memcpy(out.global_kv_raw.data() + off, idx_plane_bases[l] + phys * idx_blk, idx_blk);
+            off += idx_blk;
+            std::memcpy(out.global_kv_raw.data() + off, kv_plane_bases[l] + phys * kv_blk, kv_blk);
+            off += kv_blk;
+        }
+    }
+    if (geom.has_mtp) {
+        for (int b = 0; b < suffix; ++b) {
+            const size_t phys = static_cast<size_t>(phys_suffix_blocks[b]);
+            std::memcpy(out.global_kv_raw.data() + off, mtp_idx_base + phys * idx_blk, idx_blk);
+            off += idx_blk;
+        }
+        for (int b = 0; b < suffix; ++b) {
+            const size_t phys = static_cast<size_t>(phys_suffix_blocks[b]);
+            std::memcpy(out.global_kv_raw.data() + off, mtp_kv_base + phys * kv_blk, kv_blk);
+            off += kv_blk;
+        }
+    }
+    if (off != out.global_kv_raw.size()) return false;
+
+    out.local_snap_raw.resize(snap_bytes);
+    const int32_t snap_pos = static_cast<int32_t>(static_cast<uint64_t>(total_blocks) * geom.kv_block_tokens);
+    std::memcpy(out.local_snap_raw.data(), &snap_pos, sizeof(int32_t));
+    size_t l_off = sizeof(int32_t);
+    for (int gdp = 0; gdp < geom.num_gdp_blocks; ++gdp) {
+        if (static_cast<int>(snap_slices_per_gdp[gdp].size()) != 4) return false;
+        for (int i = 0; i < 4; ++i) {
+            const NcSnapSlice& s = snap_slices_per_gdp[gdp][i];
+            const size_t want = geom.snap_slice_bytes[static_cast<size_t>(gdp) * 4u + i];
+            if (s.bytes != want) return false;
+            if (s.bytes > 0) {
+                if (!s.src) return false;
+                std::memcpy(out.local_snap_raw.data() + l_off, s.src, s.bytes);
+            }
+            l_off += s.bytes;
+        }
+    }
+    return l_off == snap_bytes;
+}
+
+// Reverse of nemochonk_pack_delta_payload: scatter the suffix planes through phys_suffix_blocks
+// (physical ids for blocks [base, L)) and load the FULL snapshot tail (same destination slices as
+// nemochonk_unpack_prefix_payload). Snapshot only when want_snapshot (the import takes it from the
+// longest/last hop exactly once).
+inline bool nemochonk_unpack_delta_payload(
+    const NemoChonkSsdGeometry& geom,
+    const ink::SsdKvPayload& payload,
+    const std::vector<uint8_t*>& idx_plane_dst,
+    const std::vector<uint8_t*>& kv_plane_dst,
+    uint8_t* mtp_idx_dst,
+    uint8_t* mtp_kv_dst,
+    const std::vector<std::vector<NcSnapDst>>& snap_dst_per_gdp,
+    const std::vector<int32_t>& phys_suffix_blocks,
+    bool want_snapshot,
+    int32_t* out_snap_pos = nullptr)
+{
+    using namespace ink;
+    if (!nc_hicache_detail::geom_ok(geom)) return false;
+    if (!payload.is_delta) return false;
+    const int total_blocks = static_cast<int>(payload.hdr.num_blocks);
+    const int base_blocks = static_cast<int>(payload.delta.delta_base_blocks);
+    const int suffix = total_blocks - base_blocks;
+    if (total_blocks <= 0 || base_blocks <= 0 || suffix <= 0) return false;
+    if (static_cast<int>(phys_suffix_blocks.size()) < suffix) return false;
+    const int num_layers = geom.num_dsa_indexers;
+    if (payload.hdr.num_global_visits != static_cast<uint32_t>(num_layers)) return false;
+    if (payload.hdr.num_local_visits != 0u) return false;
+    const uint32_t want_flags = (kSsdKvFlagNemoIdxRow132 | kSsdKvFlagNemoKvRow528) |
+                                (geom.has_mtp ? kSsdKvFlagNemoMtpV2 : 0u);
+    if (payload.hdr.flags != want_flags) return false;
+    if (static_cast<int>(idx_plane_dst.size()) != num_layers) return false;
+    if (static_cast<int>(kv_plane_dst.size()) != num_layers) return false;
+    if (geom.has_mtp && (!mtp_idx_dst || !mtp_kv_dst)) return false;
+    if (!nc_hicache_detail::phys_ok(geom, phys_suffix_blocks, suffix)) return false;
+
+    const size_t idx_blk = static_cast<size_t>(geom.kv_block_tokens) * geom.idx_row_bytes;
+    const size_t kv_blk = static_cast<size_t>(geom.kv_block_tokens) * geom.kv_row_bytes;
+    const size_t blk_bytes = geom.block_bytes() + geom.mtp_block_bytes();
+    if (blk_bytes == 0) return false;
+    if (payload.global_kv_raw.size() != static_cast<size_t>(suffix) * blk_bytes) return false;
+    const size_t snap_bytes = nemochonk_local_snap_bytes(geom);
+    if (payload.local_snap_raw.size() != snap_bytes) return false;
+
+    int32_t snap_pos = 0;
+    std::memcpy(&snap_pos, payload.local_snap_raw.data(), sizeof(int32_t));
+    if (snap_pos < 0 ||
+        static_cast<uint64_t>(snap_pos) != static_cast<uint64_t>(total_blocks) * geom.kv_block_tokens) {
+        return false;
+    }
+
+    size_t off = 0;
+    for (int l = 0; l < num_layers; ++l) {
+        if (!idx_plane_dst[l] || !kv_plane_dst[l] || idx_blk == 0 || kv_blk == 0) return false;
+        for (int b = 0; b < suffix; ++b) {
+            const size_t phys = static_cast<size_t>(phys_suffix_blocks[b]);
+            std::memcpy(idx_plane_dst[l] + phys * idx_blk, payload.global_kv_raw.data() + off, idx_blk);
+            off += idx_blk;
+            std::memcpy(kv_plane_dst[l] + phys * kv_blk, payload.global_kv_raw.data() + off, kv_blk);
+            off += kv_blk;
+        }
+    }
+    if (geom.has_mtp) {
+        for (int b = 0; b < suffix; ++b) {
+            const size_t phys = static_cast<size_t>(phys_suffix_blocks[b]);
+            std::memcpy(mtp_idx_dst + phys * idx_blk, payload.global_kv_raw.data() + off, idx_blk);
+            off += idx_blk;
+        }
+        for (int b = 0; b < suffix; ++b) {
+            const size_t phys = static_cast<size_t>(phys_suffix_blocks[b]);
+            std::memcpy(mtp_kv_dst + phys * kv_blk, payload.global_kv_raw.data() + off, kv_blk);
+            off += kv_blk;
+        }
+    }
+    if (off != payload.global_kv_raw.size()) return false;
+
+    if (want_snapshot) {
+        if (static_cast<int>(snap_dst_per_gdp.size()) != geom.num_gdp_blocks) return false;
+        size_t l_off = sizeof(int32_t);
+        for (int gdp = 0; gdp < geom.num_gdp_blocks; ++gdp) {
+            if (static_cast<int>(snap_dst_per_gdp[gdp].size()) != 4) return false;
+            for (int i = 0; i < 4; ++i) {
+                const NcSnapDst& d = snap_dst_per_gdp[gdp][i];
+                const size_t want = geom.snap_slice_bytes[static_cast<size_t>(gdp) * 4u + i];
+                if (d.bytes != want) return false;
+                if (d.bytes > 0) {
+                    if (!d.dst) return false;
+                    std::memcpy(d.dst, payload.local_snap_raw.data() + l_off, d.bytes);
+                }
+                l_off += d.bytes;
+            }
+        }
+    }
+    if (out_snap_pos) *out_snap_pos = snap_pos;
+    return true;
+}
+
 // Pure structural validation of a loaded payload against a geometry (no writes). Checks:
 //   - hdr geometry fields match geom (num_global_visits = num_dsa_indexers, num_local_visits = 0,
 //     flags == kSsdKvFlagNemoIdxRow132 | kSsdKvFlagNemoKvRow528 exactly)
@@ -464,6 +693,9 @@ inline bool nemochonk_unpack_prefix_payload(
 //   - local_snap_raw.size() == 4 + nemochonk_snapshot_payload_bytes(geom)
 //   - int32 snap_pos prefix of local_snap_raw == num_blocks * geom.kv_block_tokens
 //   - snap_pos <= max_seq_len
+// Delta payloads (payload.is_delta): global_kv_raw covers ONLY the suffix
+// (num_blocks - delta.delta_base_blocks blocks); the snapshot and the int32 pos prefix stay full
+// (== num_blocks * kv_block_tokens); 0 < delta_base_blocks < num_blocks is required.
 inline bool validate_nemochonk_ssd_payload(
     const ink::SsdKvPayload& payload,
     const NemoChonkSsdGeometry& geom,
@@ -482,11 +714,20 @@ inline bool validate_nemochonk_ssd_payload(
                                 (geom.has_mtp ? kSsdKvFlagNemoMtpV2 : 0u);
     if (payload.hdr.flags != want_flags) return false;
 
+    uint64_t covered_blocks = num_blocks;
+    if (payload.is_delta) {
+        if (payload.delta.delta_base_blocks == 0 ||
+            payload.delta.delta_base_blocks >= num_blocks ||
+            payload.delta.base_prefix_hash == 0) {
+            return false;
+        }
+        covered_blocks = static_cast<uint64_t>(num_blocks) - payload.delta.delta_base_blocks;
+    }
     const uint64_t tokens = static_cast<uint64_t>(num_blocks) * geom.kv_block_tokens;
     if (tokens > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
     const size_t blk_bytes = geom.block_bytes() + geom.mtp_block_bytes();
     if (blk_bytes == 0) return false;
-    if (static_cast<uint64_t>(payload.global_kv_raw.size()) != static_cast<uint64_t>(num_blocks) * blk_bytes) return false;
+    if (static_cast<uint64_t>(payload.global_kv_raw.size()) != covered_blocks * blk_bytes) return false;
 
     const size_t snap_bytes = nemochonk_local_snap_bytes(geom);
     if (snap_bytes == 0) return false;
