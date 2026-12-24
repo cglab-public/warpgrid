@@ -7557,8 +7557,8 @@ void DeepSeekV41Model::save_boundary_snapshot(int slot_id, int snap_id) {
     impl_->save_boundary_snapshot_local(slot_id, snap_id, pos, cfg);
 }
 
-void DeepSeekV41Model::restore_boundary_snapshot(int slot_id, int snap_id) {
-    if (!impl_ || impl_->num_swa_snaps <= 0) return;
+bool DeepSeekV41Model::restore_boundary_snapshot(int slot_id, int snap_id) {
+    if (!impl_ || impl_->num_swa_snaps <= 0) return false;
     if (tp_size > 1 && tp_rank == 0) {
         DsTpStepCmd cmd{};
         cmd.op = DsTpOp::RestoreBoundarySnapshot;
@@ -7567,6 +7567,7 @@ void DeepSeekV41Model::restore_boundary_snapshot(int slot_id, int snap_id) {
         impl_->comm.ctrl.broadcast_cmd(cmd);
     }
     impl_->restore_boundary_snapshot_local(slot_id, snap_id, cfg);
+    return true;
 }
 
 void DeepSeekV41Model::reset_dspark_cache(int slot_id) {

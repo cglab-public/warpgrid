@@ -194,6 +194,10 @@ class OpenAIServer : public HttpServerBase {
         int cached_tokens = 0;
         int32_t hit_snap_id = -1;
         bool in_place_hit = false;
+        // Keep-warm tier for this admission: 0 = cold/radix restore, 1 = warm slot,
+        // KV-plane copy skipped (state-only restore), 2 = warm slot, append-only
+        // resume (in_place_hit; no restore at all).
+        int8_t warm_tier = 0;
         int shared_checkpoint_pos = 0;
         int system_checkpoint_pos = 0;
         bool prefill_initialized = false;
@@ -260,6 +264,15 @@ class OpenAIServer : public HttpServerBase {
         run_worker_with_boundary([&]() {
         int max_slots = model_.max_slots;
         const bool use_inplace_cache = (model_.num_snapshots == 0);
+        // Keep-warm (docs/SCOPE-KEEPWARM-CHUNK.md): in radix mode retain each slot's
+        // token vector + block table after a request so a continuing session skips the
+        // O(cached) KV-plane pool->slot restore copy. Duck-typed: backends without
+        // supports_keep_warm() keep the legacy behavior (keep-warm off).
+        const bool keep_warm_enabled = [&]() {
+            if constexpr (requires { model_.supports_keep_warm(); }) return (bool)model_.supports_keep_warm();
+            return false;
+        }();
+        const bool track_warm_tokens = use_inplace_cache || keep_warm_enabled;
         int inplace_max_trunc = 0;
         if constexpr (requires(const ModelT& m) { m.inplace_prefix_max_truncate(); }) {
             inplace_max_trunc = model_.inplace_prefix_max_truncate();
@@ -274,6 +287,40 @@ class OpenAIServer : public HttpServerBase {
         std::vector<std::vector<int64_t>> slot_inplace_toks(max_slots);
         std::vector<int> slot_inplace_hwm(max_slots, 0);
         std::vector<int> slot_inplace_min_swa(max_slots, 0);
+        // True when a retained (warm) slot's live end state is safe for a Tier-A resume:
+        // set on release from the model's quiescence check, cleared on any eviction.
+        std::vector<bool> slot_warm_end_valid(max_slots, false);
+        auto slot_end_quiescent = [&](int sid) -> bool {
+            if constexpr (requires { model_.slot_end_state_quiescent(sid); }) return model_.slot_end_state_quiescent(sid);
+            return true;
+        };
+        auto model_snapshot_boundary_ok = [&](int32_t snap_id, int expected_pos) -> bool {
+            if constexpr (requires { model_.snapshot_boundary_ok(snap_id, expected_pos); })
+                return model_.snapshot_boundary_ok(snap_id, expected_pos);
+            return false;
+        };
+        // Tier-A candidate scan: free, retained, quiescent slot whose retained tokens are
+        // an exact prefix of cview (append-only continuation). Returns the match length
+        // (= retained length with trunc disabled) and the slot via out_slot.
+        auto warm_tier_a_match = [&](const std::vector<int64_t>& cview, int* out_slot) -> int {
+            int best = 0;
+            int best_s = -1;
+            for (int s = 0; s < max_slots; ++s) {
+                if (slot_used[s] || slot_inplace_toks[s].empty() || !slot_warm_end_valid[s]) continue;
+                if (!slot_end_quiescent(s)) continue;
+                int hwm = std::max(slot_inplace_hwm[s], (int)slot_inplace_toks[s].size());
+                int sh = match_inplace_slot_prefix_lcp(slot_inplace_toks[s], cview, inplace_max_trunc);
+                if (inplace_max_trunc > 0 && sh > 0 && sh < hwm - inplace_max_trunc) sh = 0;
+                if (sh > 0 && slot_inplace_min_swa[s] > 0) {
+                    int swa = model_.cfg.sliding_window_size;
+                    int need_earliest = (swa > 0) ? std::max(0, sh - swa) : 0;
+                    if (need_earliest < slot_inplace_min_swa[s]) sh = 0;
+                }
+                if (sh > best) { best = sh; best_s = s; }
+            }
+            if (out_slot) *out_slot = (best > 0) ? best_s : -1;
+            return best;
+        };
         RadixPrefixCache prefix_cache;
         prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
         metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
@@ -285,7 +332,7 @@ class OpenAIServer : public HttpServerBase {
             int needed = (end_pos + kKvBlockSize - 1) / kKvBlockSize;
             if ((int)slot_blocks[sid].size() >= needed) return true;
             auto evict_idle_inplace_slot = [&]() -> bool {
-                if (!use_inplace_cache) return false;
+                if (!track_warm_tokens) return false;
                 int victim = -1;
                 size_t victim_len = std::numeric_limits<size_t>::max();
                 for (int s = 0; s < max_slots; ++s) {
@@ -300,6 +347,7 @@ class OpenAIServer : public HttpServerBase {
                 slot_inplace_toks[victim].clear();
                 slot_inplace_hwm[victim] = 0;
                 slot_inplace_min_swa[victim] = 0;
+                slot_warm_end_valid[victim] = false;
                 slot_dspark_valid[victim] = false;
                 slot_dspark_start[victim] = -1;
                 slot_dspark_written[victim] = 0;
@@ -346,17 +394,78 @@ class OpenAIServer : public HttpServerBase {
             metrics_.update_slot(st);
             metrics_.update_cold_moe_metrics(collect_cold_moe_metrics(model_));
         };
+
+        // Publish a radix checkpoint at block-aligned `p` (KV blocks + boundary
+        // snapshot + Tier-3 SSD export when enabled). Used at planned checkpoint
+        // positions and, on cancel, as a rescue checkpoint for partial prefills
+        // so a client retry resumes from `p` instead of the last planned boundary.
+        auto publish_checkpoint = [&](const std::shared_ptr<RequestState>& r, int p, bool export_ssd = true) {
+            if (p <= 0 || (p % kKvBlockSize) != 0 || r->slot_id < 0) return;
+            int32_t sid = prefix_cache.alloc_snapshot();
+            int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
+                                                               slot_blocks[r->slot_id], sid);
+            metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
+                                     prefix_cache.total_blocks());
+            model_.set_slot_block_table(r->slot_id, slot_blocks[r->slot_id].data(),
+                                        (int)slot_blocks[r->slot_id].size());
+            if (sid >= 0 && attached_sid == sid) {
+                model_.save_boundary_snapshot(r->slot_id, sid);
+                bool model_snaps_dspark = true;
+                if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
+                    model_snaps_dspark = model_.snapshots_include_dspark();
+                }
+                bool df2_ok = model_snaps_dspark && !model_.dflash2_dir.empty() && r->can_commit_ds &&
+                              slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
+                if (sid < (int)snap_dspark_valid.size()) {
+                    snap_dspark_valid[sid] = df2_ok;
+                    snap_dspark_pos[sid] = df2_ok ? p : 0;
+                }
+            } else if (sid >= 0 && sid < (int)snap_dspark_valid.size()) {
+                snap_dspark_valid[sid] = false;
+                snap_dspark_pos[sid] = 0;
+            }
+            // Only the longest checkpoint per request is archived to SSD: every
+            // export re-copies the full prefix (multi-GiB D2H + write), so
+            // exporting intermediate checkpoints multiplies that pause per turn.
+            // Shorter prefixes are subsumed by the longest for resume, and RAM
+            // snapshots are still saved for every checkpoint above.
+            if (export_ssd && attached_sid >= 0 && model_.ssd_cache_enabled()) {
+                const bool exp_ok = model_.export_prefix_to_ssd(
+                    r->slot_id, r->cache_keys, p / kKvBlockSize,
+                    slot_blocks[r->slot_id], attached_sid);
+                if constexpr (requires(const ModelT& m) { m.ssd_only_snapshots(); }) {
+                    if (!exp_ok && model_.ssd_only_snapshots()) {
+                        prefix_cache.invalidate_snapshot(attached_sid);
+                    }
+                }
+            }
+        };
+
+        // Rescue partial prefill progress on cancel: checkpoint the last completed
+        // chunk so a retry resumes from here. No-op when nothing new was computed.
+        auto rescue_prefill_checkpoint = [&](const std::shared_ptr<RequestState>& r) {
+            if (model_.num_snapshots <= 0 || r->pos <= r->cached_tokens ||
+                (r->pos % kKvBlockSize) != 0 || r->pos >= (int)r->prompt_ids.size()) return;
+            publish_checkpoint(r, r->pos);
+            fprintf(stderr, "[warpgrid] info: prefill-cancel rescue checkpoint req#%llu pos=%d cached=%d plen=%zu\n",
+                    (unsigned long long)r->req_id, r->pos, r->cached_tokens, r->prompt_ids.size());
+        };
         auto release_slot = [&](int sid, bool keep_inplace = true) {
-            if (!(use_inplace_cache && keep_inplace && !slot_inplace_toks[sid].empty())) {
+            if (!(track_warm_tokens && keep_inplace && !slot_inplace_toks[sid].empty())) {
                 prefix_cache.release_slot_blocks(slot_blocks[sid]);
                 slot_inplace_toks[sid].clear();
                 slot_inplace_hwm[sid] = 0;
                 slot_inplace_min_swa[sid] = 0;
+                slot_warm_end_valid[sid] = false;
                 slot_dspark_valid[sid] = false;
                 slot_dspark_start[sid] = -1;
                 slot_dspark_written[sid] = 0;
             } else {
                 slot_inplace_hwm[sid] = std::max(slot_inplace_hwm[sid], (int)slot_inplace_toks[sid].size());
+                // Keep-warm: blocks stay pinned (live state, counted in blocks_used); the
+                // retained end is only resumable (Tier A) when the model end state is
+                // quiescent — no verify/chain/dspark precommit mid-flight.
+                slot_warm_end_valid[sid] = slot_end_quiescent(sid);
             }
             slot_used[sid] = false;
             metrics_.clear_slot(sid);
@@ -515,6 +624,12 @@ class OpenAIServer : public HttpServerBase {
                             hit = std::max(0, best_s_hit);
                         } else {
                             hit = prefix_cache.peek_prefix_hit(cview);
+                            // Keep-warm: a warm slot's retained length can outrank the radix
+                            // peek for admission ordering (Tier-A resume prefill is shorter).
+                            if (keep_warm_enabled) {
+                                int wh = warm_tier_a_match(cview, nullptr);
+                                if (wh > hit) hit = wh;
+                            }
                         }
                         int rem = (int)pending_[i]->prompt_ids.size() - hit;
                         if (rem < best_rem) {
@@ -570,22 +685,69 @@ class OpenAIServer : public HttpServerBase {
                             req->in_place_hit = false;
                         }
                     } else {
-                        PrefixMatch match = prefix_cache.acquire_prefix(req_cview);
-                        if (match.hit_tokens == 0 && model_.ssd_cache_enabled()) {
-                            if (model_.import_prefix_from_ssd(req_cview, prefix_cache, match) &&
-                                match.snap_id >= 0 && match.snap_id < (int)snap_dspark_valid.size()) {
-                                snap_dspark_valid[match.snap_id] = false;
-                                snap_dspark_pos[match.snap_id] = 0;
+                        // Tier A first: exact append-only extension of a retained warm
+                        // slot with a quiescent end state -> resume from live slot state.
+                        // No acquire_prefix, no SSD import, no restore of any kind.
+                        int warm_a_slot = -1;
+                        const int warm_a_len = keep_warm_enabled ? warm_tier_a_match(req_cview, &warm_a_slot) : 0;
+                        if (warm_a_slot >= 0) {
+                            slot_inplace_hwm[warm_a_slot] =
+                                std::max(slot_inplace_hwm[warm_a_slot], (int)slot_inplace_toks[warm_a_slot].size());
+                            slot_inplace_toks[warm_a_slot].resize(warm_a_len);
+                            slot_used[warm_a_slot] = true;
+                            req->slot_id = warm_a_slot;
+                            req->cached_tokens = warm_a_len;
+                            req->hit_snap_id = -1;
+                            req->in_place_hit = true;
+                            req->warm_tier = 2;
+                            req->shared_checkpoint_pos = 0;
+                        } else {
+                            PrefixMatch match = prefix_cache.acquire_prefix(req_cview);
+                            if (match.hit_tokens == 0 && model_.ssd_cache_enabled()) {
+                                if (model_.import_prefix_from_ssd(req_cview, prefix_cache, match) &&
+                                    match.snap_id >= 0 && match.snap_id < (int)snap_dspark_valid.size()) {
+                                    snap_dspark_valid[match.snap_id] = false;
+                                    snap_dspark_pos[match.snap_id] = 0;
+                                }
                             }
-                        }
-                        slot_used[first_free] = true;
-                        slot_blocks[first_free] = std::move(match.phys_blocks);
-                        req->slot_id = first_free;
-                        req->cached_tokens = match.hit_tokens;
-                        req->hit_snap_id = match.snap_id;
-                        req->in_place_hit = false;
-                        if (shared_lcp > req->shared_checkpoint_pos) {
-                            req->shared_checkpoint_pos = shared_lcp;
+                            // Tier B: a retained warm slot that still owns the exact matched
+                            // blocks can keep its KV planes; state is rewound from the boundary
+                            // snapshot at prefill init via a state-only restore.
+                            int chosen = first_free;
+                            if (keep_warm_enabled && match.hit_tokens > 0 && match.snap_id >= 0) {
+                                for (int s = 0; s < max_slots; ++s) {
+                                    if (slot_used[s] || slot_inplace_toks[s].empty()) continue;
+                                    if ((int)slot_inplace_toks[s].size() < match.hit_tokens) continue;
+                                    if (!blocks_identical(slot_blocks[s], match.phys_blocks,
+                                                          match.hit_tokens / kKvBlockSize)) continue;
+                                    if (!model_snapshot_boundary_ok(match.snap_id, match.hit_tokens)) continue;
+                                    chosen = s;
+                                    req->warm_tier = 1;
+                                    break;
+                                }
+                            }
+                            // Evict any retention on the chosen slot before adopting the
+                            // matched table (also covers a warm slot landing on first_free
+                            // when its Tier-B gate failed).
+                            if (!slot_blocks[chosen].empty() || !slot_inplace_toks[chosen].empty()) {
+                                prefix_cache.release_slot_blocks(slot_blocks[chosen]);
+                                slot_inplace_toks[chosen].clear();
+                                slot_inplace_hwm[chosen] = 0;
+                                slot_inplace_min_swa[chosen] = 0;
+                                slot_warm_end_valid[chosen] = false;
+                                slot_dspark_valid[chosen] = false;
+                                slot_dspark_start[chosen] = -1;
+                                slot_dspark_written[chosen] = 0;
+                            }
+                            slot_used[chosen] = true;
+                            slot_blocks[chosen] = std::move(match.phys_blocks);
+                            req->slot_id = chosen;
+                            req->cached_tokens = match.hit_tokens;
+                            req->hit_snap_id = match.snap_id;
+                            req->in_place_hit = false;
+                            if (shared_lcp > req->shared_checkpoint_pos) {
+                                req->shared_checkpoint_pos = shared_lcp;
+                            }
                         }
                     }
                     int admitted_slot = req->slot_id;
@@ -653,10 +815,23 @@ class OpenAIServer : public HttpServerBase {
                 } else if (r->cached_tokens > 0) {
                     int32_t hsid = r->hit_snap_id;
                     bool restore_ok = true;
-                    if constexpr (std::is_same_v<decltype(model_.restore_boundary_snapshot(r->slot_id, hsid)), bool>) {
-                        restore_ok = model_.restore_boundary_snapshot(r->slot_id, hsid);
-                    } else {
-                        model_.restore_boundary_snapshot(r->slot_id, hsid);
+                    bool state_only_done = false;
+                    // Keep-warm Tier B: KV planes in the slot are already identical below
+                    // the hit boundary; rewind only the recurrent/spec state from the
+                    // boundary snapshot. On validation failure fall through to the full
+                    // restore (which broadcasts its own op).
+                    if (r->warm_tier == 1) {
+                        if constexpr (requires { model_.restore_boundary_snapshot_state_only(r->slot_id, hsid, r->cached_tokens); }) {
+                            restore_ok = model_.restore_boundary_snapshot_state_only(r->slot_id, hsid, r->cached_tokens);
+                            if (restore_ok) state_only_done = true;
+                        }
+                    }
+                    if (!state_only_done) {
+                        if constexpr (std::is_same_v<decltype(model_.restore_boundary_snapshot(r->slot_id, hsid)), bool>) {
+                            restore_ok = model_.restore_boundary_snapshot(r->slot_id, hsid);
+                        } else {
+                            model_.restore_boundary_snapshot(r->slot_id, hsid);
+                        }
                     }
                     prefix_cache.release_snapshot_pin(hsid);
                     r->hit_snap_id = -1;
@@ -846,7 +1021,7 @@ class OpenAIServer : public HttpServerBase {
                         int p = r->pos;
                         int n = cand_lens[aidx];
                         bool last = (p + n == plen);
-                        if (use_inplace_cache) {
+                        if (track_warm_tokens) {
                             slot_inplace_toks[r->slot_id].insert(
                                 slot_inplace_toks[r->slot_id].end(),
                                 r->prompt_ids.begin() + p,
@@ -877,39 +1052,7 @@ class OpenAIServer : public HttpServerBase {
                         int next_cp = (r->cp_idx < r->cp_positions.size()) ? r->cp_positions[r->cp_idx] : 0;
                         if (next_cp > 0 && p == next_cp) {
                             r->cp_idx++;
-                            int32_t sid = prefix_cache.alloc_snapshot();
-                            int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
-                                                                               slot_blocks[r->slot_id], sid);
-                            metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
-                                                     prefix_cache.total_blocks());
-                            model_.set_slot_block_table(r->slot_id, slot_blocks[r->slot_id].data(),
-                                                        (int)slot_blocks[r->slot_id].size());
-                            if (sid >= 0 && attached_sid == sid) {
-                                model_.save_boundary_snapshot(r->slot_id, sid);
-                                bool model_snaps_dspark = true;
-                                if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
-                                    model_snaps_dspark = model_.snapshots_include_dspark();
-                                }
-                                bool df2_ok = model_snaps_dspark && !model_.dflash2_dir.empty() && r->can_commit_ds &&
-                                              slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
-                                if (sid < (int)snap_dspark_valid.size()) {
-                                    snap_dspark_valid[sid] = df2_ok;
-                                    snap_dspark_pos[sid] = df2_ok ? p : 0;
-                                }
-                            } else if (sid >= 0 && sid < (int)snap_dspark_valid.size()) {
-                                snap_dspark_valid[sid] = false;
-                                snap_dspark_pos[sid] = 0;
-                            }
-                            if (attached_sid >= 0 && model_.ssd_cache_enabled()) {
-                                const bool exp_ok = model_.export_prefix_to_ssd(
-                                    r->slot_id, r->cache_keys, p / kKvBlockSize,
-                                    slot_blocks[r->slot_id], attached_sid);
-                                if constexpr (requires(const ModelT& m) { m.ssd_only_snapshots(); }) {
-                                    if (!exp_ok && model_.ssd_only_snapshots()) {
-                                        prefix_cache.invalidate_snapshot(attached_sid);
-                                    }
-                                }
-                            }
+                            publish_checkpoint(r, p, r->cp_idx >= r->cp_positions.size());
                         }
                         if (last) {
                             int32_t first_tok = h_out[b];
@@ -998,13 +1141,13 @@ class OpenAIServer : public HttpServerBase {
                 }
                 if (encoder_only) {
                     r->decoder_suffix_origin = splan.suffix_origin;
-                    if (use_inplace_cache) {
+                    if (track_warm_tokens) {
                         int exact_swa = exact_decoder_suffix_min_valid_swa(
                             splan.suffix_origin, min_suffix_rows, model_.cfg.sliding_window_size);
                         slot_inplace_min_swa[r->slot_id] = std::max(slot_inplace_min_swa[r->slot_id], exact_swa);
                     }
                 }
-                if (use_inplace_cache) {
+                if (track_warm_tokens) {
                     const auto& cvec = r->cache_keys;
                     slot_inplace_toks[r->slot_id].insert(
                         slot_inplace_toks[r->slot_id].end(),
@@ -1036,39 +1179,7 @@ class OpenAIServer : public HttpServerBase {
 
                 if (next_cp > 0 && p == next_cp) {
                     r->cp_idx++;
-                    int32_t sid = prefix_cache.alloc_snapshot();
-                    int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
-                                                                       slot_blocks[r->slot_id], sid);
-                    metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
-                                             prefix_cache.total_blocks());
-                    model_.set_slot_block_table(r->slot_id, slot_blocks[r->slot_id].data(),
-                                                (int)slot_blocks[r->slot_id].size());
-                    if (sid >= 0 && attached_sid == sid) {
-                        model_.save_boundary_snapshot(r->slot_id, sid);
-                        bool model_snaps_dspark = true;
-                        if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
-                            model_snaps_dspark = model_.snapshots_include_dspark();
-                        }
-                        bool df2_ok = model_snaps_dspark && !model_.dflash2_dir.empty() && r->can_commit_ds &&
-                                      slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
-                        if (sid < (int)snap_dspark_valid.size()) {
-                            snap_dspark_valid[sid] = df2_ok;
-                            snap_dspark_pos[sid] = df2_ok ? p : 0;
-                        }
-                    } else if (sid >= 0 && sid < (int)snap_dspark_valid.size()) {
-                        snap_dspark_valid[sid] = false;
-                        snap_dspark_pos[sid] = 0;
-                    }
-                    if (attached_sid >= 0 && model_.ssd_cache_enabled()) {
-                        const bool exp_ok = model_.export_prefix_to_ssd(
-                            r->slot_id, r->cache_keys, p / kKvBlockSize,
-                            slot_blocks[r->slot_id], attached_sid);
-                        if constexpr (requires(const ModelT& m) { m.ssd_only_snapshots(); }) {
-                            if (!exp_ok && model_.ssd_only_snapshots()) {
-                                prefix_cache.invalidate_snapshot(attached_sid);
-                            }
-                        }
-                    }
+                    publish_checkpoint(r, p, r->cp_idx >= r->cp_positions.size());
                 }
                 if (!is_tiny) ++heavy_chunks_done;
 
@@ -1199,7 +1310,7 @@ class OpenAIServer : public HttpServerBase {
                             r->spec_accepted.fetch_add(vr.accepted, std::memory_order_relaxed);
 
                             const int emitted = std::min(vr.accepted + 1, std::max(1, rem));
-                            if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
+                            if (track_warm_tokens && (r->images.empty() || !r->cache_keys.empty())) {
                                 slot_inplace_hwm[r->slot_id] = std::max(slot_inplace_hwm[r->slot_id], r->pos + n_nodes);
                                 for (int k = 0; k < emitted; ++k) {
                                     slot_inplace_toks[r->slot_id].push_back(tree.token_id[vr.path_nodes[k]]);
@@ -1306,7 +1417,7 @@ class OpenAIServer : public HttpServerBase {
                             r->used_dflash2.store(true, std::memory_order_relaxed);
 
                             const int emitted = std::min(vr.accepted + 1, std::max(1, rem));
-                            if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
+                            if (track_warm_tokens && (r->images.empty() || !r->cache_keys.empty())) {
                                 slot_inplace_hwm[r->slot_id] = std::max(slot_inplace_hwm[r->slot_id], r->pos + n_nodes);
                                 for (int k = 0; k < emitted; ++k) {
                                     slot_inplace_toks[r->slot_id].push_back(tree.token_id[vr.path_nodes[k]]);
@@ -1523,7 +1634,7 @@ class OpenAIServer : public HttpServerBase {
                     r->dyn_k = r->elastic_ctrl.current_solo_k();
                 }
                 if (!chained && emitted < verify_k + 1) model_.rollback_conv_states(emitted);
-                if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
+                if (track_warm_tokens && (r->images.empty() || !r->cache_keys.empty())) {
                     slot_inplace_hwm[r->slot_id] = std::max(slot_inplace_hwm[r->slot_id], r->pos + verify_k + 1);
                     slot_inplace_toks[r->slot_id].insert(
                         slot_inplace_toks[r->slot_id].end(),
@@ -2146,7 +2257,7 @@ class OpenAIServer : public HttpServerBase {
                             rb_slots[rb_n] = r->slot_id;
                             ++rb_n;
                         }
-                        if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
+                        if (track_warm_tokens && (r->images.empty() || !r->cache_keys.empty())) {
                             slot_inplace_hwm[r->slot_id] = std::max(slot_inplace_hwm[r->slot_id], r->pos + L);
                             slot_inplace_toks[r->slot_id].insert(
                                 slot_inplace_toks[r->slot_id].end(),
@@ -2351,7 +2462,7 @@ class OpenAIServer : public HttpServerBase {
                 for (int b = B - 1; b >= 0; --b) {
                     size_t ai = batch_idx[b];
                     auto& r = active[ai];
-                    if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
+                    if (track_warm_tokens && (r->images.empty() || !r->cache_keys.empty())) {
                         slot_inplace_toks[r->slot_id].push_back(h_toks[b]);
                     }
                     if (r->cancelled) {

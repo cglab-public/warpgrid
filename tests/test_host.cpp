@@ -1829,6 +1829,123 @@ static void test_inplace_slot_prefix_match() {
     EXPECT_EQ(ink::match_inplace_slot_prefix(slot, empty), 0);
 }
 
+static void test_keepwarm_blocks_identical() {
+    std::vector<int32_t> slot = {5, 9, 42, 7, 100};
+    std::vector<int32_t> pre = {5, 9, 42};
+    EXPECT_TRUE(ink::blocks_identical(slot, pre, 3));
+    EXPECT_TRUE(ink::blocks_identical(slot, pre, 2));
+    // n_blocks beyond either table -> refuse
+    EXPECT_TRUE(!ink::blocks_identical(slot, pre, 4));
+    // Only the first n_blocks entries must match; a shorter full table is fine
+    // for a smaller n_blocks (the admission gate pairs this with retained >= hit).
+    EXPECT_TRUE(ink::blocks_identical(std::vector<int32_t>{5}, pre, 1));
+    EXPECT_TRUE(!ink::blocks_identical(std::vector<int32_t>{5}, pre, 2));
+    EXPECT_TRUE(!ink::blocks_identical(slot, pre, 0));
+    EXPECT_TRUE(!ink::blocks_identical(slot, pre, -1));
+    // divergence inside the boundary -> refuse
+    std::vector<int32_t> diff = {5, 0, 42};
+    EXPECT_TRUE(!ink::blocks_identical(slot, diff, 3));
+    // reallocation shows up as different block ids
+    std::vector<int32_t> realloc_pre = {42, 9, 5};
+    EXPECT_TRUE(!ink::blocks_identical(slot, realloc_pre, 3));
+    // invalid entries -> refuse
+    std::vector<int32_t> neg = {-1, 9, 42};
+    EXPECT_TRUE(!ink::blocks_identical(neg, pre, 3));
+    EXPECT_TRUE(!ink::blocks_identical(slot, neg, 3));
+}
+
+static void test_keepwarm_tier_b_admission_gate() {
+    // Mirrors the server admission Tier-B gate for a warm (retained) slot:
+    //   match.hit_tokens > 0 && match.snap_id >= 0
+    //   retained_tokens.size() >= match.hit_tokens
+    //   blocks_identical(warm slot table, match.phys_blocks, hit / kKvBlockSize)
+    //   snapshot boundary == match.hit_tokens (model-side, modeled by snap id here)
+    //   && NOT an exact append-only extension (Tier A is checked first).
+    auto tier_b_admits = [](const std::vector<int32_t>& warm_blocks,
+                            const std::vector<int64_t>& retained,
+                            const ink::PrefixMatch& m) -> bool {
+        if (m.hit_tokens <= 0 || m.snap_id < 0) return false;
+        if ((int)retained.size() < m.hit_tokens) return false;
+        return ink::blocks_identical(warm_blocks, m.phys_blocks, m.hit_tokens / ink::kKvBlockSize);
+    };
+
+    ink::RadixPrefixCache pc;
+    pc.init(64, 4);
+
+    // Session 1 prefills 4 blocks (256 tokens) on the slot that stays warm.
+    std::vector<int64_t> toks(256);
+    for (int i = 0; i < 256; ++i) toks[i] = 1000 + i;
+    std::vector<int32_t> warm_blocks;
+    for (int b = 0; b < 4; ++b) warm_blocks.push_back(pc.alloc_block());
+    int32_t snap_b = pc.alloc_snapshot();
+    EXPECT_EQ(snap_b, 0);
+    EXPECT_EQ(pc.publish_prefix(toks, 4, warm_blocks, snap_b), snap_b);
+    // Checkpoint also at depth 2 so a prompt diverging at 128 still has a boundary.
+    int32_t snap_a = pc.alloc_snapshot();
+    EXPECT_EQ(snap_a, 1);
+    EXPECT_EQ(pc.publish_prefix(toks, 2, warm_blocks, snap_a), snap_a);
+
+    // Retained = previous prompt + emitted generation (retention keeps this).
+    std::vector<int64_t> gen(32);
+    for (int i = 0; i < 32; ++i) gen[i] = 1500 + i;
+    std::vector<int64_t> retained = toks;
+    retained.insert(retained.end(), gen.begin(), gen.end());
+
+    // Continuing turn: prompt extends the retained sequence exactly -> Tier A wins
+    // before Tier B is even consulted.
+    std::vector<int64_t> cont = retained;
+    for (int i = 0; i < 64; ++i) cont.push_back(2000 + i);
+    EXPECT_EQ(ink::match_inplace_slot_prefix(retained, cont), (int)retained.size());
+
+    // Same session but re-hashed turn that diverges inside the retained prefix at 300:
+    // radix match lands on the same physical blocks, boundary 256 -> Tier B admits.
+    std::vector<int64_t> rehash = toks;
+    rehash.push_back(1500);  // matches gen[0], then diverges
+    for (int i = 1; i < 32; ++i) rehash.push_back(2500 + i);
+    for (int i = 0; i < 64; ++i) rehash.push_back(2600 + i);
+    ink::PrefixMatch m1 = pc.acquire_prefix(rehash);
+    EXPECT_EQ(m1.hit_tokens, 256);
+    EXPECT_EQ(m1.snap_id, snap_b);
+    EXPECT_TRUE(tier_b_admits(warm_blocks, retained, m1));
+    EXPECT_EQ(ink::match_inplace_slot_prefix(retained, rehash), 0);  // not append-only
+
+    // Prompt diverging at 128: shallower boundary, same blocks below it -> Tier B admits.
+    std::vector<int64_t> div(toks.begin(), toks.begin() + 128);
+    for (int i = 128; i < 320; ++i) div.push_back(3000 + i);
+    ink::PrefixMatch m2 = pc.acquire_prefix(div);
+    EXPECT_EQ(m2.hit_tokens, 128);
+    EXPECT_EQ(m2.snap_id, snap_a);
+    EXPECT_TRUE(tier_b_admits(warm_blocks, retained, m2));
+
+    // Different session with a shorter retained length than the boundary -> refuse.
+    std::vector<int64_t> short_retained(toks.begin(), toks.begin() + 200);
+    ink::PrefixMatch m3 = pc.acquire_prefix(cont);
+    EXPECT_EQ(m3.hit_tokens, 256);
+    EXPECT_EQ(m3.snap_id, snap_b);
+    EXPECT_TRUE(!tier_b_admits(warm_blocks, short_retained, m3));
+
+    // Session whose radix blocks differ (evicted + reallocated for other tokens):
+    // hit exists but not on the warm slot's blocks -> refuse.
+    std::vector<int32_t> evicted = warm_blocks;
+    pc.release_slot_blocks(evicted);  // clears evicted, drops slot refs
+    std::vector<int32_t> other_slot;
+    std::vector<int64_t> other_toks(256);
+    for (int i = 0; i < 256; ++i) other_toks[i] = 9000 + i;
+    for (int b = 0; b < 4; ++b) other_slot.push_back(pc.alloc_block());
+    int32_t snap_c = pc.alloc_snapshot();
+    EXPECT_EQ(pc.publish_prefix(other_toks, 4, other_slot, snap_c), snap_c);
+    ink::PrefixMatch m4 = pc.acquire_prefix(other_toks);
+    // prompt == published prefix: only 3 blocks are walkable (hit must strictly
+    // exceed... stay below the prompt), and no snapshot exists at depth <= 3 -> hit 0.
+    EXPECT_EQ(m4.hit_tokens, 0);
+    std::vector<int64_t> other_cont = other_toks;
+    other_cont.push_back(9999);
+    ink::PrefixMatch m5 = pc.acquire_prefix(other_cont);
+    EXPECT_TRUE(m5.hit_tokens > 0 && m5.snap_id >= 0);
+    EXPECT_TRUE(!ink::blocks_identical(warm_blocks, m5.phys_blocks, m5.hit_tokens / ink::kKvBlockSize));
+    EXPECT_TRUE(!tier_b_admits(warm_blocks, retained, m5));
+}
+
 static void test_dflash2_snapshot_resume_gate() {
     std::vector<bool> valid = {true, false};
     std::vector<int> pos = {2176, 0};
@@ -17983,6 +18100,8 @@ int main(int argc, char** argv) {
     run_test("test_clamp_max_tokens", test_clamp_max_tokens);
     run_test("test_sse_keepalive_and_disconnect", test_sse_keepalive_and_disconnect);
     run_test("test_inplace_slot_prefix_match", test_inplace_slot_prefix_match);
+    run_test("test_keepwarm_blocks_identical", test_keepwarm_blocks_identical);
+    run_test("test_keepwarm_tier_b_admission_gate", test_keepwarm_tier_b_admission_gate);
     run_test("test_dflash2_snapshot_resume_gate", test_dflash2_snapshot_resume_gate);
     run_test("test_batched_dflash2_policy", test_batched_dflash2_policy);
     run_test("test_tp_sharding_and_tcp_bootstrap", test_tp_sharding_and_tcp_bootstrap);

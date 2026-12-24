@@ -484,6 +484,24 @@ inline int match_inplace_slot_prefix(const std::vector<int32_t>& slot_toks,
     return slen;
 }
 
+// Keep-warm Tier-B validation: the warm slot's block table must still own the exact
+// physical blocks of the radix match for the first n_blocks prefix blocks (nothing was
+// evicted/reallocated since retention), so the KV planes below the hit boundary in the
+// slot buffers are bit-identical to the pool blocks and the pool->slot copy can be skipped.
+inline bool blocks_identical(const std::vector<int32_t>& slot_blocks,
+                             const std::vector<int32_t>& prefix_blocks,
+                             int n_blocks) {
+    if (n_blocks <= 0) return false;
+    if (static_cast<int>(slot_blocks.size()) < n_blocks ||
+        static_cast<int>(prefix_blocks.size()) < n_blocks) {
+        return false;
+    }
+    for (int i = 0; i < n_blocks; ++i) {
+        if (slot_blocks[i] < 0 || slot_blocks[i] != prefix_blocks[i]) return false;
+    }
+    return true;
+}
+
 inline bool can_resume_dflash2_from_snapshot(bool dflash2_enabled,
                                              int slot_id,
                                              int max_dspark_slots,
