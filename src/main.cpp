@@ -61,6 +61,7 @@ struct ExpertPoolTransportOptions {
 #include "lifecycle.hpp"
 #include "generic_model.hpp"
 #include "model_family.hpp"
+#include "model_manifest.hpp"
 #include "prefill_scout.hpp"
 #include "reap_profile.hpp"
 #include "server.hpp"
@@ -1577,7 +1578,74 @@ ExpertPoolGuard<ModelT> attach_expert_peers(
 }
 #endif
 
+inline void set_process_env_portable(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
 int main(int argc, char** argv) {
+    // Expand --recipe-file <path> (Warpfile / JSON manifest) BEFORE lifecycle subcommand dispatch
+    // so `warpgrid start --recipe-file my.warpfile --instance demo` works as a self-contained recipe
+    // while explicit CLI flags always take precedence over manifest defaults.
+    std::vector<std::string> expanded_args;
+    std::vector<char*> eff_argv;
+    {
+        bool has_recipe = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::string(argv[i]) == "--recipe-file") { has_recipe = true; break; }
+        }
+        if (has_recipe) {
+            expanded_args.reserve(static_cast<size_t>(argc) + 16);
+            expanded_args.push_back(argv[0]);
+            int start_idx = 1;
+            if (argc >= 2) {
+                std::string c = argv[1];
+                if (c == "start" || c == "stop" || c == "status" || c == "restart" ||
+                    c == "logs" || c == "list" || c == "ps") {
+                    expanded_args.push_back(c);
+                    start_idx = 2;
+                }
+            }
+            std::vector<std::string> cli_only_args;
+            for (int i = start_idx; i < argc; ++i) {
+                std::string a = argv[i];
+                if (a == "--recipe-file") {
+                    if (i + 1 >= argc) {
+                        fprintf(stderr, "Error: --recipe-file requires a path argument\n");
+                        return 1;
+                    }
+                    std::string mpath = argv[++i];
+                    if (mpath.empty() || mpath.find('\0') != std::string::npos) {
+                        fprintf(stderr, "Error: --recipe-file path must not be empty\n");
+                        return 1;
+                    }
+                    ink::ModelManifest mf;
+                    std::string merr;
+                    if (!ink::load_model_manifest_file(mpath, mf, merr)) {
+                        fprintf(stderr, "Error: failed to load --recipe-file '%s': %s\n", mpath.c_str(), merr.c_str());
+                        return 1;
+                    }
+                    for (auto& ma : mf.to_cli_args()) expanded_args.push_back(std::move(ma));
+                    if (!mf.chat_template.empty()) {
+                        set_process_env_portable("WARPGRID_JINJA_TEMPLATE", mf.chat_template.c_str());
+                    }
+                    if (!mf.system_prompt.empty()) {
+                        set_process_env_portable("WARPGRID_DEFAULT_SYSTEM_PROMPT", mf.system_prompt.c_str());
+                    }
+                } else {
+                    cli_only_args.push_back(std::move(a));
+                }
+            }
+            for (auto& ca : cli_only_args) expanded_args.push_back(std::move(ca));
+            eff_argv.reserve(expanded_args.size());
+            for (auto& s : expanded_args) eff_argv.push_back(s.data());
+            argc = static_cast<int>(eff_argv.size());
+            argv = eff_argv.data();
+        }
+    }
     if (argc >= 2) {
         std::string cmd = argv[1];
         if (cmd == "--version" || cmd == "-V") {
@@ -1588,20 +1656,20 @@ int main(int argc, char** argv) {
             return run_lifecycle(cmd, argc - 2, argv + 2);
         }
     }
-    std::vector<std::string> expanded_args;
-    std::vector<char*> expanded_argv;
+    std::vector<std::string> warpfile_expanded_args;
+    std::vector<char*> warpfile_expanded_argv;
     std::string config_file_path;
     bool print_config_only = false;
     {
         std::string cfg_err;
-        if (!ink::expand_config_argv(argc, argv, expanded_args, config_file_path, print_config_only, cfg_err)) {
+        if (!ink::expand_config_argv(argc, argv, warpfile_expanded_args, config_file_path, print_config_only, cfg_err)) {
             fprintf(stderr, "Error: %s\n", cfg_err.c_str());
             return 1;
         }
-        expanded_argv.reserve(expanded_args.size());
-        for (auto& s : expanded_args) expanded_argv.push_back(s.data());
-        argc = static_cast<int>(expanded_argv.size());
-        argv = expanded_argv.data();
+        warpfile_expanded_argv.reserve(warpfile_expanded_args.size());
+        for (auto& s : warpfile_expanded_args) warpfile_expanded_argv.push_back(s.data());
+        argc = static_cast<int>(warpfile_expanded_argv.size());
+        argv = warpfile_expanded_argv.data();
     }
     std::string model_dir;
     std::string served_name = "Inkling-2-Mini";
@@ -2466,6 +2534,7 @@ int main(int argc, char** argv) {
                     "  --plugin <lib>         Load C99 Accelerator / NPU plugin (.so / .dll) via WarpGrid Plugin ABI v1\n"
                     "  --plugin-config <str>  Optional configuration string passed to --plugin init()\n"
                     "  --version, -V          Print warpgrid version and exit\n"
+                    "  --recipe-file <path>   Load declarative Warpfile / JSON model recipe manifest\n"
                     "\nDaemon lifecycle subcommands:\n"
                     "  %s start   --model <dir> [--instance NAME] [--port N] [--start-timeout-ms MS] [server options...]\n"
                     "  %s stop    [--instance NAME]\n"

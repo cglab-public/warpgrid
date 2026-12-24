@@ -19020,6 +19020,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_main_dispatch.inc"
 #include "test_v1_server_hardening.inc"
 #include "test_openai_sampling_parity.inc"
+#include "test_jinja_warpfile.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -19238,6 +19239,8 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_vision_server_uses_the_model_image_rules", test_hy4_flash_vision_server_uses_the_model_image_rules);
     run_test("hy4_flash_metal_rejects_unsupported_sizes", test_hy4_flash_metal_rejects_unsupported_sizes);
     run_test("hy4_flash_metal_batch_draft_k_skips_multi_slot", test_hy4_flash_metal_batch_draft_k_skips_multi_slot);
+    run_test("jinja_templates_and_fallback", test_jinja_templates_and_fallback);
+    run_test("warpfile_manifest_and_path_guard", test_warpfile_manifest_and_path_guard);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);
