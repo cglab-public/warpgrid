@@ -45860,6 +45860,20 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(r.headers.find("Cache-Control: no-cache, no-transform\r\n") != std::string::npos);
         EXPECT_TRUE(r.headers.find("X-Accel-Buffering: no\r\n") != std::string::npos);
     });
+    run_test("telemetry_on_requeue_decrements_active", []() {
+        ink::ServerMetrics m("test-model", "cuda", 2, 4096, false, false, "v0.11.0");
+        m.on_enqueue();
+        m.on_dequeue(); // active=1, pending=0
+        m.on_requeue(); // active=0, pending=1
+        auto j = json::parse(m.format_status_json());
+        EXPECT_EQ(j["requests"]["active"].as_int(-1), (int64_t)0);
+        EXPECT_EQ(j["requests"]["pending"].as_int(-1), (int64_t)1);
+        // Should not underflow active below 0
+        m.on_requeue();
+        auto j2 = json::parse(m.format_status_json());
+        EXPECT_EQ(j2["requests"]["active"].as_int(-1), (int64_t)0);
+        EXPECT_EQ(j2["requests"]["pending"].as_int(-1), (int64_t)2);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
