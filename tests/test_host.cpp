@@ -11182,13 +11182,10 @@ static void test_gguf_q8_gemm_4x8_packed() {
     Q8ActBuffer A;
     A.quantize(X.data(), T, K);
     EXPECT_TRUE(A.packed() != nullptr && A.panels() == 3);
-    EXPECT_EQ(kQ8PackMinT, 4);
+    EXPECT_EQ(kQ8PackMinT, 8);
     Q8ActBuffer small;
-    small.quantize(X.data(), kQ8PackMinT - 1, K);
+    small.quantize(X.data(), 7, K);
     EXPECT_TRUE(small.packed() == nullptr);
-    Q8ActBuffer spec7;
-    spec7.quantize(X.data(), 7, K);
-    EXPECT_TRUE(spec7.packed() != nullptr && spec7.panels() == 1);
     {
         std::vector<int8_t> q_ref((size_t)K), q_got((size_t)K);
         std::vector<float> d_ref((size_t)(K / 32)), s_ref((size_t)(K / 32));

@@ -1071,7 +1071,7 @@ inline void quantize_act_row_q8(const float* x, int64_t K, int8_t* q, float* d, 
 // the 4 KiB-strided row-major token rows (K = 4096 / 14336 bytes) never alias in L1.
 // ---------------------------------------------------------------------------
 constexpr int kQ8Panel = 8;
-constexpr int kQ8PackMinT = 4;
+constexpr int kQ8PackMinT = 8;
 
 struct Q8Panel {
     const int8_t* q = nullptr;   // [K/32][8][8][4]

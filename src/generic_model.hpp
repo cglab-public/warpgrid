@@ -96,6 +96,23 @@ public:
     int size() const { return n_threads_; }
     bool pinned() const { return pin_workers_; }
 
+    std::vector<int> pinned_cpus() const {
+        std::vector<int> out;
+        if (!pin_workers_) return out;
+        for (const auto& s : worker_cpu_sets_) {
+            for (int c : s) {
+                if (std::find(out.begin(), out.end(), c) == out.end()) out.push_back(c);
+            }
+        }
+        std::sort(out.begin(), out.end());
+        const auto allowed = hw::current_allowed_cpus();
+        if (!allowed.empty()) {
+            const auto inter = hw::intersect_cpu_sets(out, allowed);
+            if (!inter.empty()) return inter;
+        }
+        return out;
+    }
+
     void resize(int n_threads, bool pin_workers = false) {
         stop();
         const auto& topo = hw::host_cpu_topology();
@@ -2303,6 +2320,9 @@ public:
         }
 #endif
     }
+    bool cpu_pool_pinned() const { return pool_.pinned(); }
+    std::vector<int> cpu_pool_cpus() const { return pool_.pinned_cpus(); }
+
     const char* backend_name() const {
 #ifdef WARPGRID_VULKAN
         if (vk_pool_) return "vulkan-tp";
