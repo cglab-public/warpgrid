@@ -1166,13 +1166,7 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
             m->quiet = true;
             m->kv_type = kv_type;
             m->n_threads = (threads > 0) ? threads : 0;
-#if defined(__ANDROID__)
-            // Android dynamically adjusts per-process cpusets (/background, /foreground, /top-app).
-            // Hard-pinning worker threads risks trapping them on LITTLE cores or stale masks.
-            m->cpu_pin = false;
-#else
             m->cpu_pin = true;
-#endif
             m->use_vulkan = enable_vk;
             m->spec_ngram = use_spec_ngram;
             {
@@ -1239,6 +1233,16 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
         lm->model_file_mb = static_cast<double>(m->gguf.file_size()) / (1024.0 * 1024.0);
         lm->vulkan_offloaded_matrices = m->vulkan_offloaded_matrices();
         lm->vulkan_resident_layers = m->vulkan_resident_layers();
+        const bool pool_pinned = m->cpu_pool_pinned();
+        std::string cpu_mask_str;
+        {
+            const auto active = pool_pinned ? m->cpu_pool_cpus() : ink::hw::current_allowed_cpus();
+            for (size_t i = 0; i < active.size(); ++i) {
+                if (i > 0) cpu_mask_str.push_back(',');
+                cpu_mask_str += std::to_string(active[i]);
+            }
+            if (cpu_mask_str.empty()) cpu_mask_str = "all";
+        }
         const double init_kv_mb = static_cast<double>(m->kv_bytes_allocated()) / (1024.0 * 1024.0);
         lm->model = std::move(m);
         lm->tok = std::move(tk);
@@ -1267,10 +1271,11 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
             eng.loaded.store(true, std::memory_order_release);
         }
         eng.set_error("");
-        WG_MOBILE_LOGI("Loaded model '%s' (%s, backend=%s, seq=%d, kv=%s) in %.1f ms",
+        WG_MOBILE_LOGI("Loaded model '%s' (%s, backend=%s, seq=%d, kv=%s, threads=%d, pin=%d, cpus=%s) in %.1f ms",
                        installed->model_name.c_str(), installed->model_arch.c_str(),
                        installed->backend.c_str(), installed->max_seq_len,
-                       installed->kv_format.c_str(), load_ms);
+                       installed->kv_format.c_str(), installed->threads,
+                       pool_pinned ? 1 : 0, cpu_mask_str.c_str(), load_ms);
         return WG_MOBILE_OK;
     } catch (const std::exception& e) {
         eng.loaded.store(false, std::memory_order_release);
@@ -1464,6 +1469,7 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
         int ext_steps = 0;
         int ext_accepted = 0;
         const bool has_ext_drafter = (ext_drafter.draft_fn != nullptr);
+        ink::DraftCostGate ext_gate;
         const int32_t vocab_limit =
             (model.cfg.n_vocab_tokens > 0) ? model.cfg.n_vocab_tokens : model.cfg.vocab_size;
         std::vector<int32_t> context_tokens;
@@ -1501,7 +1507,10 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
                     const int remaining_ctx = model.max_seq_len - pos - 1;
                     int n_draft = 0;
                     bool used_external = false;
-                    if (has_ext_drafter && remaining_gen > 0 && remaining_ctx > 0) {
+                    const bool ext_wanted = has_ext_drafter && remaining_gen > 0 && remaining_ctx > 0;
+                    const bool ext_allowed = ext_wanted && ext_gate.allow(ink::GenericTransformerModel::now_us(), pos);
+                    if (ext_allowed) {
+                        ext_gate.began_round();
                         const int ext_k = std::min({ext_drafter.draft_k, 7, remaining_gen, remaining_ctx});
                         if (ext_k > 0) {
                             int32_t raw_len = 0;
@@ -1528,10 +1537,12 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
                             }
                         }
                     }
-                    if (n_draft == 0 && model.draft_k > 0 && model.spec_ngram && remaining_gen > 0 && remaining_ctx > 0) {
+                    const bool calibrating = ext_wanted && !ext_allowed && ext_gate.calibrating();
+                    if (n_draft == 0 && !calibrating && model.draft_k > 0 && model.spec_ngram && remaining_gen > 0 && remaining_ctx > 0) {
                         const int cur_k = std::min({model.draft_k, 7, remaining_gen, remaining_ctx});
-                        n_draft = (cur_k > 0) ? model.try_draft_tokens(next_tok, pos, cur_k, drafts, 0) : 0;
+                        n_draft = (cur_k > 0) ? model.try_builtin_draft_tokens(next_tok, pos, cur_k, drafts, 0) : 0;
                     }
+                    if (n_draft == 0 && ext_wanted && !ext_allowed) ext_gate.began_plain();
                     if (n_draft > 0) {
                         verify_in[0] = next_tok;
                         for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];

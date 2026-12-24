@@ -17,6 +17,9 @@
 //     zero buffer reallocations).
 #include <algorithm>
 #include <atomic>
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -71,6 +74,43 @@ inline void cpu_pause() noexcept {
     asm volatile(".insn i 0x0F, 0, x0, x0, 0x010" ::: "memory");
 #else
     std::this_thread::yield();
+#endif
+}
+
+#if defined(__aarch64__) && defined(__linux__)
+/// Whether the kernel's timer event stream bounds how long WFE can sleep.
+inline bool wfe_is_bounded() noexcept {
+    constexpr unsigned long kHwcapEvtstrm = 1UL << 2;
+    static const bool ok = (::getauxval(AT_HWCAP) & kHwcapEvtstrm) != 0;
+    return ok;
+}
+#endif
+
+/// One low-power step of a spin-wait on `value`. AArch64 Linux parks the core in WFE until another core writes
+/// the cache line or the timer event stream fires; without that stream, or elsewhere, this is a pause hint.
+template <class T>
+inline void cpu_wait_while_equal(const std::atomic<T>& value, T seen) noexcept {
+#if defined(__aarch64__) && defined(__linux__)
+    if (!wfe_is_bounded()) {
+        cpu_pause();
+        return;
+    }
+    static_assert(sizeof(std::atomic<T>) == 4 || sizeof(std::atomic<T>) == 8);
+    if constexpr (sizeof(T) == 8) {
+        uint64_t cur;
+        asm volatile("ldaxr %x0, [%1]" : "=r"(cur) : "r"(&value) : "memory");
+        if (cur == (uint64_t)seen) asm volatile("wfe" ::: "memory");
+        else asm volatile("clrex" ::: "memory");
+    } else {
+        uint32_t cur;
+        asm volatile("ldaxr %w0, [%1]" : "=r"(cur) : "r"(&value) : "memory");
+        if (cur == (uint32_t)seen) asm volatile("wfe" ::: "memory");
+        else asm volatile("clrex" ::: "memory");
+    }
+#else
+    (void)value;
+    (void)seen;
+    cpu_pause();
 #endif
 }
 
@@ -292,22 +332,47 @@ inline CpuTopology classify_cpu_topology(std::vector<CpuCoreInfo> raw_cores) {
         if (c.smt_siblings == 1 && c.l2_cluster_cpus >= 4) has_nonsmt_l2_cluster = true;
     }
 
-    // Consistent thresholds & strict precedence:
-    //   1. ARM64 cpu_capacity (authoritative when present; never falls through to freq_hybrid so Big cores stay P-tier!)
-    //   2. Intel L2 cluster asymmetry (detects BOTH SMT Raptor Lake & non-SMT Arrow/Lunar Lake 245K regardless of turbo ratio)
-    //   3. Frequency ratio fallback when neither capacity nor L2 cluster info distinguishes tiers.
-    const bool cap_hybrid = (max_cap > 0 && min_cap < max_cap && static_cast<double>(min_cap) < 0.75 * static_cast<double>(max_cap));
+    auto select_hybrid_ref = [](std::vector<uint64_t> vals) -> uint64_t {
+        if (vals.empty()) return 0;
+        std::sort(vals.begin(), vals.end());
+        struct Cluster { uint64_t rep; int count; };
+        std::vector<Cluster> clusters;
+        for (uint64_t v : vals) {
+            if (clusters.empty() || static_cast<double>(v) > static_cast<double>(clusters.back().rep) * 1.03) {
+                clusters.push_back({v, 1});
+            } else {
+                clusters.back().rep = v;
+                clusters.back().count += 1;
+            }
+        }
+        if (clusters.size() >= 3 && clusters.back().count <= 2) {
+            return clusters[clusters.size() - 2].rep;
+        }
+        return clusters.back().rep;
+    };
+
+    std::vector<uint64_t> cap_vals, freq_vals;
+    cap_vals.reserve(raw_cores.size());
+    freq_vals.reserve(raw_cores.size());
+    for (const auto& c : raw_cores) {
+        if (c.capacity > 0) cap_vals.push_back(c.capacity);
+        if (c.max_freq_khz > 0) freq_vals.push_back(c.max_freq_khz);
+    }
+    const uint64_t ref_cap = select_hybrid_ref(std::move(cap_vals));
+    const uint64_t ref_freq = select_hybrid_ref(std::move(freq_vals));
+
+    const bool cap_hybrid = (ref_cap > 0 && min_cap < ref_cap && static_cast<double>(min_cap) < 0.75 * static_cast<double>(ref_cap));
     const bool l2_cluster_hybrid = (has_private_l2 && has_nonsmt_l2_cluster);
-    const bool freq_hybrid = (max_freq > 0 && min_freq < max_freq && static_cast<double>(min_freq) <= 0.88 * static_cast<double>(max_freq));
+    const bool freq_hybrid = (ref_freq > 0 && min_freq < ref_freq && static_cast<double>(min_freq) <= 0.88 * static_cast<double>(ref_freq));
 
     for (auto& c : raw_cores) {
         bool is_e = false;
         if (cap_hybrid) {
-            is_e = (c.capacity > 0 && static_cast<double>(c.capacity) < 0.75 * static_cast<double>(max_cap));
+            is_e = (c.capacity > 0 && static_cast<double>(c.capacity) < 0.75 * static_cast<double>(ref_cap));
         } else if (l2_cluster_hybrid) {
             is_e = (c.smt_siblings == 1 && c.l2_cluster_cpus >= 4);
         } else if (freq_hybrid) {
-            is_e = (c.max_freq_khz > 0 && static_cast<double>(c.max_freq_khz) <= 0.88 * static_cast<double>(max_freq));
+            is_e = (c.max_freq_khz > 0 && static_cast<double>(c.max_freq_khz) <= 0.88 * static_cast<double>(ref_freq));
         }
         c.tier = is_e ? CoreTier::Efficiency : CoreTier::Performance;
     }
@@ -583,6 +648,77 @@ inline bool pin_current_thread_set(const std::vector<int>& cpu_ids) {
     return false;
 #endif
 }
+
+inline std::vector<int> intersect_cpu_sets(const std::vector<int>& preferred, const std::vector<int>& allowed) {
+    std::vector<int> out;
+    if (preferred.empty() || allowed.empty()) return out;
+    for (int c : preferred) {
+        if (std::find(allowed.begin(), allowed.end(), c) != allowed.end() &&
+            std::find(out.begin(), out.end(), c) == out.end()) {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+inline std::vector<int> current_allowed_cpus() {
+    std::vector<int> out;
+#if defined(__linux__)
+    int ncpus = CPU_SETSIZE;
+    while (ncpus <= 65536) {
+        cpu_set_t* set = CPU_ALLOC(ncpus);
+        if (!set) break;
+        const size_t sz = CPU_ALLOC_SIZE(ncpus);
+        CPU_ZERO_S(sz, set);
+        if (::sched_getaffinity(0, sz, set) == 0) {
+            for (int c = 0; c < ncpus; ++c) {
+                if (CPU_ISSET_S(static_cast<size_t>(c), sz, set)) out.push_back(c);
+            }
+            CPU_FREE(set);
+            return out;
+        }
+        const int err = errno;
+        CPU_FREE(set);
+        if (err != EINVAL) break;
+        ncpus *= 2;
+    }
+#endif
+    return out;
+}
+
+inline bool pin_current_thread_set_intersected(const std::vector<int>& preferred_cpus) {
+#if defined(__linux__)
+    if (preferred_cpus.empty()) return false;
+    const auto allowed = current_allowed_cpus();
+    if (!allowed.empty()) {
+        const auto target = intersect_cpu_sets(preferred_cpus, allowed);
+        if (target.empty()) return false;
+        return pin_current_thread_set(target);
+    }
+    return pin_current_thread_set(preferred_cpus);
+#else
+    (void)preferred_cpus;
+    return false;
+#endif
+}
+
+/// Holds one thread on its core. Android rewrites the affinity of every thread when an app moves between its
+/// foreground and background cpusets, so the mask is checked again at most once per interval and restored.
+class AffinityKeeper {
+public:
+    static constexpr int64_t kCheckUs = 50000;
+
+    /// Returns true when the mask had to be set. `fallback` is used while the cpuset excludes `own`.
+    bool ensure(const std::vector<int>& own, const std::vector<int>& fallback, int64_t now_us) {
+        if (own.empty() || (last_us_ >= 0 && now_us - last_us_ < kCheckUs)) return false;
+        last_us_ = now_us;
+        if (current_allowed_cpus() == own) return false;
+        return pin_current_thread_set(own) || pin_current_thread_set(fallback);
+    }
+
+private:
+    int64_t last_us_ = -1;
+};
 
 // Query free explicit 2 MiB HugePages on Linux (per-NUMA node when numa_node >= 0, else global).
 // Disabled on Android where SELinux denies /sys/kernel/mm/hugepages and MAP_HUGETLB is unavailable to apps.
