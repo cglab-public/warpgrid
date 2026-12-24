@@ -624,6 +624,18 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
     }
     max_seq_len = max_seq;
     max_chunk = std::max(1, max_chunk_in);
+    if (draft_k > 0) {
+        dfly.cfg = Hy4FlashDFlyConfig::load(model_path, cfg);
+        if (dfly.cfg.enabled()) {
+            const int max_k = dfly.cfg.max_speculative_tokens();
+            if (draft_k > max_k) draft_k = max_k;
+            const int min_spec_rows = std::max(dfly.cfg.query_width(draft_k), draft_k + 1);
+            max_chunk = std::max(max_chunk, min_spec_rows);
+        } else {
+            fprintf(stderr, "[hy4_flash rank=%d] checkpoint has no DFly2.1 config; disabling --draft-k\n", tp_rank);
+            draft_k = 0;
+        }
+    }
     max_batch_tokens = max_chunk;
     max_slots = std::max(1, n_slots);
     num_kv_blocks = max_slots * ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
@@ -645,6 +657,11 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
 
     allocate_runtime_buffers();
     load_weights(model_path);
+
+    if (draft_k > 0 && dfly.cfg.enabled()) {
+        allocate_dfly_buffers();
+        load_dfly_weights(model_path);
+    }
 
     if (tp_size > 1) {
         (void)tp_comm.ctrl.allreduce_and_u8(1u, tp_rank);
