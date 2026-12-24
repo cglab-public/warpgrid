@@ -129,6 +129,7 @@ __global__ void hy4_dfly_prep_kv_rope_local_kernel(
     __nv_bfloat16* __restrict__ draft_kv_block,
     int Q,
     int anchor_pos,
+    const int32_t* __restrict__ d_pos_ptr,
     int kv_rank,
     int rope_dim,
     float rope_theta,
@@ -136,7 +137,8 @@ __global__ void hy4_dfly_prep_kv_rope_local_kernel(
     bool rope_interleaved) {
     const int t = blockIdx.x;
     if (t >= Q) return;
-    const int pos_i = anchor_pos + t;
+    const int ap = (d_pos_ptr != nullptr) ? d_pos_ptr[0] : anchor_pos;
+    const int pos_i = ap + t;
     const int kv_stride = kv_rank + rope_dim;
     const __nv_bfloat16* src = kv_a + static_cast<size_t>(t) * kv_stride;
     __nv_bfloat16* dst = draft_kv_block + static_cast<size_t>(t) * kv_stride;
@@ -177,6 +179,7 @@ __global__ void hy4_dfly_mla_attn_reuse_kernel(
     int Q,
     int local_heads,
     int anchor_pos,
+    const int32_t* __restrict__ d_pos_ptr,
     int kv_rank,
     int rope_dim,
     int reuse_k,
@@ -185,7 +188,8 @@ __global__ void hy4_dfly_mla_attn_reuse_kernel(
     const int h = blockIdx.x;
     if (q_idx >= Q || h >= local_heads) return;
     const int kv_stride = kv_rank + rope_dim;
-    const int cur_pos = anchor_pos + q_idx;
+    const int ap = (d_pos_ptr != nullptr) ? d_pos_ptr[0] : anchor_pos;
+    const int cur_pos = ap + q_idx;
     const __nv_bfloat16* q = q_mla + (static_cast<size_t>(q_idx) * local_heads + h) * kv_stride;
     __nv_bfloat16* out = attn_lat + (static_cast<size_t>(q_idx) * local_heads + h) * kv_rank;
 
@@ -206,9 +210,9 @@ __global__ void hy4_dfly_mla_attn_reuse_kernel(
     for (int idx = 0; idx < n_iter; ++idx) {
         const int j = use_sparse ? reuse_indices[static_cast<size_t>(q_idx) * reuse_k + idx] : idx;
         if (j < 0 || j > cur_pos) continue;
-        const __nv_bfloat16* kv = (j < anchor_pos)
+        const __nv_bfloat16* kv = (j < ap)
                                       ? (target_kv_cache + static_cast<size_t>(j) * kv_stride)
-                                      : (draft_kv_block + static_cast<size_t>(j - anchor_pos) * kv_stride);
+                                      : (draft_kv_block + static_cast<size_t>(j - ap) * kv_stride);
         float partial = 0.0f;
         for (int d = threadIdx.x; d < kv_stride; d += blockDim.x) {
             partial += __bfloat162float(q[d]) * __bfloat162float(kv[d]);
@@ -235,6 +239,107 @@ __global__ void hy4_dfly_mla_attn_reuse_kernel(
     const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
     out[d0] = __float2bfloat16(acc0 * inv_l);
     if (d1 < kv_rank) out[d1] = __float2bfloat16(acc1 * inv_l);
+}
+
+/** Multi-token (`2 <= kQ <= 8`) KV-sharing DFly2.1 MLA attention kernel (reuses target KV once across all `kQ` slots). */
+template <int kQ>
+__global__ void hy4_dfly_mla_attn_reuse_batch_kernel(
+    const __nv_bfloat16* __restrict__ q_mla,
+    const __nv_bfloat16* __restrict__ target_kv_cache,
+    const __nv_bfloat16* __restrict__ draft_kv_block,
+    const float* __restrict__ learnable_sink,
+    __nv_bfloat16* __restrict__ attn_lat,
+    int local_heads,
+    int anchor_pos,
+    const int32_t* __restrict__ d_pos_ptr,
+    int kv_rank,
+    int rope_dim,
+    float softmax_scale) {
+    const int h = blockIdx.x;
+    if (h >= local_heads) return;
+    const int kv_stride = kv_rank + rope_dim;
+    const int ap = (d_pos_ptr != nullptr) ? d_pos_ptr[0] : anchor_pos;
+    const int max_pos = ap + kQ - 1;
+
+    extern __shared__ __nv_bfloat16 s_q_all[];
+    for (int q = 0; q < kQ; ++q) {
+        const __nv_bfloat16* qq = q_mla + (static_cast<size_t>(q) * local_heads + h) * kv_stride;
+        __nv_bfloat16* dst = s_q_all + static_cast<size_t>(q) * kv_stride;
+        for (int i = threadIdx.x; i < kv_stride; i += blockDim.x) dst[i] = qq[i];
+    }
+    __syncthreads();
+
+    float m[kQ];
+    float l[kQ];
+    float acc0[kQ];
+    float acc1[kQ];
+    const float init_m = (learnable_sink != nullptr) ? learnable_sink[h] : -CUDART_INF_F;
+    const float init_l = (learnable_sink != nullptr) ? 1.0f : 0.0f;
+    #pragma unroll
+    for (int q = 0; q < kQ; ++q) {
+        m[q] = init_m;
+        l[q] = init_l;
+        acc0[q] = 0.0f;
+        acc1[q] = 0.0f;
+    }
+
+    const int d0 = threadIdx.x;
+    const int d1 = threadIdx.x + 256;
+    const int d2 = threadIdx.x + 512;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    __shared__ float s_dot[8][kQ];
+
+    for (int j = 0; j <= max_pos; ++j) {
+        const __nv_bfloat16* kv = (j < ap)
+                                      ? (target_kv_cache + static_cast<size_t>(j) * kv_stride)
+                                      : (draft_kv_block + static_cast<size_t>(j - ap) * kv_stride);
+        const float kv0 = __bfloat162float(kv[d0]);
+        const float kv1 = (d1 < kv_stride) ? __bfloat162float(kv[d1]) : 0.0f;
+        const float kv2 = (d2 < kv_stride) ? __bfloat162float(kv[d2]) : 0.0f;
+
+        #pragma unroll
+        for (int q = 0; q < kQ; ++q) {
+            const __nv_bfloat16* qq = s_q_all + static_cast<size_t>(q) * kv_stride;
+            float partial = __bfloat162float(qq[d0]) * kv0;
+            if (d1 < kv_stride) partial = fmaf(__bfloat162float(qq[d1]), kv1, partial);
+            if (d2 < kv_stride) partial = fmaf(__bfloat162float(qq[d2]), kv2, partial);
+            #pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) partial += __shfl_xor_sync(0xFFFFFFFFu, partial, mask);
+            if (lane == 0) s_dot[warp][q] = partial;
+        }
+        __syncthreads();
+        if (threadIdx.x < kQ) {
+            const int q = threadIdx.x;
+            float tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += s_dot[w][q];
+            s_dot[0][q] = tot * softmax_scale;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int q = 0; q < kQ; ++q) {
+            if (j <= ap + q) {
+                const float score = s_dot[0][q];
+                const float m_new = fmaxf(m[q], score);
+                const float scale_old = expf(m[q] - m_new);
+                const float w_new = expf(score - m_new);
+                l[q] = l[q] * scale_old + w_new;
+                acc0[q] = fmaf(acc0[q], scale_old, w_new * kv0);
+                if (d1 < kv_rank) acc1[q] = fmaf(acc1[q], scale_old, w_new * kv1);
+                m[q] = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int q = 0; q < kQ; ++q) {
+        const float inv_l = (l[q] > 0.0f) ? (1.0f / l[q]) : 0.0f;
+        __nv_bfloat16* out = attn_lat + (static_cast<size_t>(q) * local_heads + h) * kv_rank;
+        out[d0] = __float2bfloat16(acc0[q] * inv_l);
+        if (d1 < kv_rank) out[d1] = __float2bfloat16(acc1[q] * inv_l);
+    }
 }
 
 /** Warp-cooperative blockwise FP8 (`128x128`) linear projection writing FP32 logits `[T, N]`. */
@@ -276,6 +381,71 @@ __global__ void hy4_dfly_fp8_b128_linear_f32_kernel(
     }
     for (int mask = 16; mask > 0; mask >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, mask);
     if (lane == 0) y[static_cast<size_t>(t) * N + row] = acc;
+}
+
+/** Multi-token (`2 <= kT <= 8`) weight-sharing 128-bit FP8 E4M3FN `128x128` linear writing FP32 logits `[kT, N]`. */
+template <int kT>
+__global__ void hy4_dfly_fp8_b128_linear_f32_batch_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ w_fp8,
+    const __nv_bfloat16* __restrict__ w_scale,
+    float* __restrict__ y,
+    int N,
+    int K,
+    int block_r,
+    int block_c) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= N) return;
+
+    const uint8_t* wr = w_fp8 + static_cast<size_t>(row) * K;
+    const int sc_cols = (K + block_c - 1) / block_c;
+    const int sr_idx = (block_r == 128) ? (row >> 7) : (row / block_r);
+    const __nv_bfloat16* sr = w_scale + static_cast<size_t>(sr_idx) * sc_cols;
+    const bool bc128 = (block_c == 128);
+
+    float acc[kT];
+    #pragma unroll
+    for (int t = 0; t < kT; ++t) acc[t] = 0.0f;
+
+    for (int c = lane * 16; c < K; c += 512) {
+        const float sc = __bfloat162float(sr[bc128 ? (c >> 7) : (c / block_c)]);
+        const uint4 w16 = *reinterpret_cast<const uint4*>(wr + c);
+        const uint32_t words[4] = {w16.x, w16.y, w16.z, w16.w};
+        float2 wf[8];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t w4 = words[g];
+            wf[g * 2] = __half22float2(__nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w4 & 0xFFFFu), __NV_E4M3));
+            wf[g * 2 + 1] = __half22float2(__nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w4 >> 16), __NV_E4M3));
+        }
+        #pragma unroll
+        for (int t = 0; t < kT; ++t) {
+            const __nv_bfloat16* xt = x + static_cast<size_t>(t) * K + c;
+            const float4 xa = *reinterpret_cast<const float4*>(xt);
+            const float4 xb = *reinterpret_cast<const float4*>(xt + 8);
+            const __nv_bfloat162* xpa = reinterpret_cast<const __nv_bfloat162*>(&xa);
+            const __nv_bfloat162* xpb = reinterpret_cast<const __nv_bfloat162*>(&xb);
+            float sub = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 xv = __bfloat1622float2(xpa[i]);
+                sub = fmaf(wf[i].x, xv.x, fmaf(wf[i].y, xv.y, sub));
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 xv = __bfloat1622float2(xpb[i]);
+                sub = fmaf(wf[4 + i].x, xv.x, fmaf(wf[4 + i].y, xv.y, sub));
+            }
+            acc[t] = fmaf(sub, sc, acc[t]);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < kT; ++t) {
+        for (int mask = 16; mask > 0; mask >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], mask);
+        if (lane == 0) y[static_cast<size_t>(t) * N + row] = acc[t];
+    }
 }
 
 /** Prepares `combined[2*H] = concat(rmsnorm(slot_hidden), rmsnorm(embed[prev_tok]))` for logit correction. */

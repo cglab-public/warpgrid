@@ -16,6 +16,26 @@ void Hy4FlashModel::lm_head_proj_all(int T, const __nv_bfloat16* x, float* y_loc
         return;
     }
     if (lm_head_w.is_fp8_b128()) {
+        if (T >= 2 && T <= 8 && (cfg.hidden_size & 15) == 0) {
+            constexpr int kWarpsPerBlock = 4;
+            const int blocks = (vocab_count_loc + kWarpsPerBlock - 1) / kWarpsPerBlock;
+            auto launch_f32 = [&](auto tag) {
+                constexpr int kT = decltype(tag)::value;
+                hy4_cuda::hy4_dfly_fp8_b128_linear_f32_batch_kernel<kT><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+                    x, lm_head_w.fp8_w, lm_head_w.fp8_scale, y_local, vocab_count_loc, cfg.hidden_size,
+                    lm_head_w.fp8_block_r, lm_head_w.fp8_block_c);
+            };
+            switch (T) {
+                case 2: launch_f32(std::integral_constant<int, 2>{}); return;
+                case 3: launch_f32(std::integral_constant<int, 3>{}); return;
+                case 4: launch_f32(std::integral_constant<int, 4>{}); return;
+                case 5: launch_f32(std::integral_constant<int, 5>{}); return;
+                case 6: launch_f32(std::integral_constant<int, 6>{}); return;
+                case 7: launch_f32(std::integral_constant<int, 7>{}); return;
+                case 8: launch_f32(std::integral_constant<int, 8>{}); return;
+                default: break;
+            }
+        }
         constexpr int kWarpsPerBlock = 8;
         const dim3 grid((vocab_count_loc + kWarpsPerBlock - 1) / kWarpsPerBlock, T);
         hy4_cuda::hy4_dfly_fp8_b128_linear_f32_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
@@ -90,107 +110,218 @@ void Hy4FlashModel::execute_draft_tokens_local(
         cudaMemcpyAsync(dfly.d_query_tokens, q_ids.data(), static_cast<size_t>(Q) * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
         "dfly_qtok_h2d");
 
-    {
-        const dim3 egrid((H + 255) / 256, Q);
-        hy4_cuda::hy4_dfly_embed_query_kernel<<<egrid, 256, 0, stream>>>(
-            dfly.d_query_tokens, embed_w, dfly.d_h, Q, H, cfg.vocab_size);
-    }
-
-    hy4_cuda::hy4_dfly_mtp_fusion_prep_kernel<<<2, 256, 0, stream>>>(
-        dfly.d_h, slot.last_target_hidden, dfly.mtp_enorm, dfly.mtp_hnorm, dfly.d_comb, H, eps);
-    linear_proj(1, dfly.d_comb, dfly.mtp_eh_proj, dfly.d_fused);
-    hy4_cuda::hy4_dfly_mtp_fusion_add_kernel<<<(H + 255) / 256, 256, 0, stream>>>(
-        dfly.d_h, dfly.d_fused, dfly.mtp_gate, dfly.mtp_gate1, dfly.mtp_gate2, Q, H, dfly.cfg.is_fuse012());
-
-    for (int i = 0; i < dfly.cfg.num_hidden_layers; ++i) {
-        const auto& dl = dfly.layers[static_cast<size_t>(i)];
-        hy4_cuda::hy4_rmsnorm_bf16_kernel<<<Q, 256, 0, stream>>>(
-            dfly.d_h, dl.input_layernorm, dfly.d_norm, Q, H, eps);
-
-        linear_proj(Q, dfly.d_norm, dl.q_a_proj, d_q_a);
-        hy4_cuda::hy4_rmsnorm_bf16_kernel<<<Q, 256, 0, stream>>>(
-            d_q_a, dl.q_a_layernorm, d_q_a_norm, Q, cfg.q_lora_rank, eps);
-        linear_proj(Q, d_q_a_norm, dl.q_b_proj, d_q_b);
-        linear_proj(Q, dfly.d_norm, dl.kv_a_proj_with_mqa, d_kv_a);
-
-        hy4_cuda::hy4_dfly_prep_kv_rope_local_kernel<<<Q, 256, 0, stream>>>(
-            d_kv_a, dl.kv_a_layernorm, dfly.d_kv_block, Q, anchor_pos, kv_rank, rope_dim, rope_theta, eps, rope_interleaved);
-
+    auto run_dfly_backbone = [&](const int32_t* pos_dev) {
         {
-            const dim3 agrid((kv_rank + 127) / 128, dl.local_heads, Q);
-            hy4_cuda::hy4_mla_absorb_q_kernel<<<agrid, 128, 0, stream>>>(
-                d_q_b, dl.kv_b_proj, d_q_mla, Q, dl.local_heads, qk_nope, rope_dim, v_dim, kv_rank);
-            const dim3 rgrid(dl.local_heads, Q);
-            hy4_cuda::hy4_mla_q_rope_write_kernel<<<rgrid, 32, 0, stream>>>(
-                d_q_b, d_q_mla, Q, dl.local_heads, anchor_pos, nullptr, qk_nope, rope_dim, kv_rank, rope_theta, rope_interleaved);
+            const dim3 egrid((H + 255) / 256, Q);
+            hy4_cuda::hy4_dfly_embed_query_kernel<<<egrid, 256, 0, stream>>>(
+                dfly.d_query_tokens, embed_w, dfly.d_h, Q, H, cfg.vocab_size);
         }
 
-        const int32_t* reuse_ptr = nullptr;
-        int reuse_k = 0;
-        const int hist_k = slot.dfly_target_topk_len[static_cast<size_t>(i)];
-        if (hist_k > 0 && anchor_pos > dfly.cfg.target_index_topk + dfly.cfg.context_local_window) {
-            reuse_k = hist_k + dfly.cfg.context_local_window + Q;
-            const dim3 igrid((reuse_k + 255) / 256, Q);
-            hy4_cuda::hy4_dfly_build_reuse_indices_kernel<<<igrid, 256, 0, stream>>>(
-                slot.dfly_target_topk[static_cast<size_t>(i)], dfly.d_reuse_indices,
-                hist_k, dfly.cfg.context_local_window, Q, anchor_pos);
-            reuse_ptr = dfly.d_reuse_indices;
-        }
+        hy4_cuda::hy4_dfly_mtp_fusion_prep_kernel<<<2, 256, 0, stream>>>(
+            dfly.d_h, slot.last_target_hidden, dfly.mtp_enorm, dfly.mtp_hnorm, dfly.d_comb, H, eps);
+        linear_proj(1, dfly.d_comb, dfly.mtp_eh_proj, dfly.d_fused);
+        hy4_cuda::hy4_dfly_mtp_fusion_add_kernel<<<(H + 255) / 256, 256, 0, stream>>>(
+            dfly.d_h, dfly.d_fused, dfly.mtp_gate, dfly.mtp_gate1, dfly.mtp_gate2, Q, H, dfly.cfg.is_fuse012());
 
-        {
-            const dim3 atgrid(dl.local_heads, Q);
-            hy4_cuda::hy4_dfly_mla_attn_reuse_kernel<<<atgrid, 256, 0, stream>>>(
-                d_q_mla, slot.kv_cache[static_cast<size_t>(dl.target_kv_layer)], dfly.d_kv_block,
-                dl.learnable_sink, reuse_ptr, d_attn_lat, Q, dl.local_heads, anchor_pos,
-                kv_rank, rope_dim, reuse_k, softmax_scale);
-        }
-
-        if (cfg.gated_mla && dl.linear_gate.is_valid()) {
-            linear_proj(Q, dfly.d_norm, dl.linear_gate, d_attn_gate);
-        }
-        {
-            constexpr int kWarpsPerBlock = 8;
-            const dim3 ugrid((v_dim + kWarpsPerBlock - 1) / kWarpsPerBlock, dl.local_heads, Q);
-            hy4_cuda::hy4_mla_unabsorb_v_gate_kernel<<<ugrid, kWarpsPerBlock * 32, 0, stream>>>(
-                d_attn_lat, dl.kv_b_proj,
-                (cfg.gated_mla && dl.linear_gate.is_valid()) ? d_attn_gate : nullptr,
-                d_attn_v, Q, dl.local_heads, qk_nope, v_dim, kv_rank);
-        }
-
-        linear_proj(Q, d_attn_v, dl.o_proj, d_attn_out);
-        allreduce_bf16(d_attn_out, static_cast<size_t>(Q) * H);
-        if (dl.post_proj_norm != nullptr) {
+        for (int i = 0; i < dfly.cfg.num_hidden_layers; ++i) {
+            const auto& dl = dfly.layers[static_cast<size_t>(i)];
             hy4_cuda::hy4_rmsnorm_bf16_kernel<<<Q, 256, 0, stream>>>(
-                d_attn_out, dl.post_proj_norm, d_attn_out, Q, H, eps);
+                dfly.d_h, dl.input_layernorm, dfly.d_norm, Q, H, eps);
+
+            linear_proj(Q, dfly.d_norm, dl.q_a_proj, d_q_a);
+            hy4_cuda::hy4_rmsnorm_bf16_kernel<<<Q, 256, 0, stream>>>(
+                d_q_a, dl.q_a_layernorm, d_q_a_norm, Q, cfg.q_lora_rank, eps);
+            linear_proj(Q, d_q_a_norm, dl.q_b_proj, d_q_b);
+            linear_proj(Q, dfly.d_norm, dl.kv_a_proj_with_mqa, d_kv_a);
+
+            hy4_cuda::hy4_dfly_prep_kv_rope_local_kernel<<<Q, 256, 0, stream>>>(
+                d_kv_a, dl.kv_a_layernorm, dfly.d_kv_block, Q, anchor_pos, pos_dev, kv_rank, rope_dim, rope_theta, eps, rope_interleaved);
+
+            {
+                if (Q >= 2 && Q <= 8) {
+                    const dim3 agrid((kv_rank + 127) / 128, dl.local_heads, 1);
+                    const size_t smem_a = static_cast<size_t>(Q) * qk_nope * sizeof(float);
+                    auto launch_abs = [&](auto tag) {
+                        constexpr int kQ = decltype(tag)::value;
+                        hy4_cuda::hy4_mla_absorb_q_batch_kernel<kQ><<<agrid, 128, smem_a, stream>>>(
+                            d_q_b, dl.kv_b_proj, d_q_mla, dl.local_heads, qk_nope, rope_dim, v_dim, kv_rank);
+                    };
+                    switch (Q) {
+                        case 2: launch_abs(std::integral_constant<int, 2>{}); break;
+                        case 3: launch_abs(std::integral_constant<int, 3>{}); break;
+                        case 4: launch_abs(std::integral_constant<int, 4>{}); break;
+                        case 5: launch_abs(std::integral_constant<int, 5>{}); break;
+                        case 6: launch_abs(std::integral_constant<int, 6>{}); break;
+                        case 7: launch_abs(std::integral_constant<int, 7>{}); break;
+                        case 8: launch_abs(std::integral_constant<int, 8>{}); break;
+                        default: break;
+                    }
+                } else {
+                    const dim3 agrid((kv_rank + 127) / 128, dl.local_heads, Q);
+                    hy4_cuda::hy4_mla_absorb_q_kernel<<<agrid, 128, 0, stream>>>(
+                        d_q_b, dl.kv_b_proj, d_q_mla, Q, dl.local_heads, qk_nope, rope_dim, v_dim, kv_rank);
+                }
+                const dim3 rgrid(dl.local_heads, Q);
+                hy4_cuda::hy4_mla_q_rope_write_kernel<<<rgrid, 32, 0, stream>>>(
+                    d_q_b, d_q_mla, Q, dl.local_heads, anchor_pos, pos_dev, qk_nope, rope_dim, kv_rank, rope_theta, rope_interleaved);
+            }
+
+            const int32_t* reuse_ptr = nullptr;
+            int reuse_k = 0;
+            if (pos_dev == nullptr) {
+                const int hist_k = slot.dfly_target_topk_len[static_cast<size_t>(i)];
+                if (hist_k > 0 && anchor_pos > dfly.cfg.target_index_topk + dfly.cfg.context_local_window) {
+                    reuse_k = hist_k + dfly.cfg.context_local_window + Q;
+                    const dim3 igrid((reuse_k + 255) / 256, Q);
+                    hy4_cuda::hy4_dfly_build_reuse_indices_kernel<<<igrid, 256, 0, stream>>>(
+                        slot.dfly_target_topk[static_cast<size_t>(i)], dfly.d_reuse_indices,
+                        hist_k, dfly.cfg.context_local_window, Q, anchor_pos);
+                    reuse_ptr = dfly.d_reuse_indices;
+                }
+            }
+
+            {
+                if (Q >= 2 && Q <= 8 && reuse_ptr == nullptr && kv_rank <= 512 && (kv_rank + rope_dim) <= 768) {
+                    const size_t smem_q = static_cast<size_t>(Q) * (kv_rank + rope_dim) * sizeof(__nv_bfloat16);
+                    auto launch_da = [&](auto tag) {
+                        constexpr int kQ = decltype(tag)::value;
+                        hy4_cuda::hy4_dfly_mla_attn_reuse_batch_kernel<kQ><<<dl.local_heads, 256, smem_q, stream>>>(
+                            d_q_mla, slot.kv_cache[static_cast<size_t>(dl.target_kv_layer)], dfly.d_kv_block,
+                            dl.learnable_sink, d_attn_lat, dl.local_heads, anchor_pos, pos_dev,
+                            kv_rank, rope_dim, softmax_scale);
+                    };
+                    switch (Q) {
+                        case 2: launch_da(std::integral_constant<int, 2>{}); break;
+                        case 3: launch_da(std::integral_constant<int, 3>{}); break;
+                        case 4: launch_da(std::integral_constant<int, 4>{}); break;
+                        case 5: launch_da(std::integral_constant<int, 5>{}); break;
+                        case 6: launch_da(std::integral_constant<int, 6>{}); break;
+                        case 7: launch_da(std::integral_constant<int, 7>{}); break;
+                        case 8: launch_da(std::integral_constant<int, 8>{}); break;
+                        default: break;
+                    }
+                } else {
+                    const dim3 atgrid(dl.local_heads, Q);
+                    hy4_cuda::hy4_dfly_mla_attn_reuse_kernel<<<atgrid, 256, 0, stream>>>(
+                        d_q_mla, slot.kv_cache[static_cast<size_t>(dl.target_kv_layer)], dfly.d_kv_block,
+                        dl.learnable_sink, reuse_ptr, d_attn_lat, Q, dl.local_heads, anchor_pos, pos_dev,
+                        kv_rank, rope_dim, reuse_k, softmax_scale);
+                }
+            }
+
+            if (cfg.gated_mla && dl.linear_gate.is_valid()) {
+                linear_proj(Q, dfly.d_norm, dl.linear_gate, d_attn_gate);
+            }
+            {
+                constexpr int kWarpsPerBlock = 8;
+                const __nv_bfloat16* gate_ptr = (cfg.gated_mla && dl.linear_gate.is_valid()) ? d_attn_gate : nullptr;
+                if (Q >= 2 && Q <= 8 && (kv_rank & 7) == 0) {
+                    const dim3 ugrid((v_dim + kWarpsPerBlock - 1) / kWarpsPerBlock, dl.local_heads, 1);
+                    const size_t smem = static_cast<size_t>(Q) * kv_rank * sizeof(__nv_bfloat16);
+                    auto launch_unabs = [&](auto tag) {
+                        constexpr int kQ = decltype(tag)::value;
+                        hy4_cuda::hy4_mla_unabsorb_v_gate_batch_kernel<kQ><<<ugrid, kWarpsPerBlock * 32, smem, stream>>>(
+                            d_attn_lat, dl.kv_b_proj, gate_ptr, d_attn_v, dl.local_heads, qk_nope, v_dim, kv_rank);
+                    };
+                    switch (Q) {
+                        case 2: launch_unabs(std::integral_constant<int, 2>{}); break;
+                        case 3: launch_unabs(std::integral_constant<int, 3>{}); break;
+                        case 4: launch_unabs(std::integral_constant<int, 4>{}); break;
+                        case 5: launch_unabs(std::integral_constant<int, 5>{}); break;
+                        case 6: launch_unabs(std::integral_constant<int, 6>{}); break;
+                        case 7: launch_unabs(std::integral_constant<int, 7>{}); break;
+                        case 8: launch_unabs(std::integral_constant<int, 8>{}); break;
+                        default: break;
+                    }
+                } else {
+                    const dim3 ugrid((v_dim + kWarpsPerBlock - 1) / kWarpsPerBlock, dl.local_heads, Q);
+                    hy4_cuda::hy4_mla_unabsorb_v_gate_kernel<<<ugrid, kWarpsPerBlock * 32, 0, stream>>>(
+                        d_attn_lat, dl.kv_b_proj, gate_ptr, d_attn_v, Q, dl.local_heads, qk_nope, v_dim, kv_rank);
+                }
+            }
+
+            linear_proj(Q, d_attn_v, dl.o_proj, d_attn_out);
+            allreduce_bf16(d_attn_out, static_cast<size_t>(Q) * H);
+            if (dl.post_proj_norm != nullptr) {
+                hy4_cuda::hy4_rmsnorm_bf16_kernel<<<Q, 256, 0, stream>>>(
+                    d_attn_out, dl.post_proj_norm, d_attn_out, Q, H, eps);
+            }
+            const size_t n_qh = static_cast<size_t>(Q) * H;
+            hy4_cuda::hy4_add_bf16_kernel<<<(n_qh + 255) / 256, 256, 0, stream>>>(dfly.d_h, d_attn_out, n_qh);
+
+            hy4_cuda::hy4_rmsnorm_bf16_kernel<<<Q, 256, 0, stream>>>(
+                dfly.d_h, dl.post_attention_layernorm, dfly.d_norm, Q, H, eps);
+            if (Q >= 2 && Q <= 8 && dl.mlp_gate_proj.is_fp8_b128() && dl.mlp_up_proj.is_fp8_b128() && (H & 15) == 0) {
+                constexpr int kWarpsPerBlock = 4;
+                const int blocks = (inter_loc + kWarpsPerBlock - 1) / kWarpsPerBlock;
+                auto launch_gu = [&](auto tag) {
+                    constexpr int kQ = decltype(tag)::value;
+                    hy4_cuda::hy4_fp8_b128_gate_up_swiglu_batch_kernel<kQ><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+                        dfly.d_norm, dl.mlp_gate_proj.fp8_w, dl.mlp_gate_proj.fp8_scale,
+                        dl.mlp_up_proj.fp8_w, dl.mlp_up_proj.fp8_scale, d_mlp_act,
+                        inter_loc, H, dl.mlp_gate_proj.fp8_block_r, dl.mlp_gate_proj.fp8_block_c);
+                };
+                switch (Q) {
+                    case 2: launch_gu(std::integral_constant<int, 2>{}); break;
+                    case 3: launch_gu(std::integral_constant<int, 3>{}); break;
+                    case 4: launch_gu(std::integral_constant<int, 4>{}); break;
+                    case 5: launch_gu(std::integral_constant<int, 5>{}); break;
+                    case 6: launch_gu(std::integral_constant<int, 6>{}); break;
+                    case 7: launch_gu(std::integral_constant<int, 7>{}); break;
+                    case 8: launch_gu(std::integral_constant<int, 8>{}); break;
+                    default: break;
+                }
+            } else {
+                linear_proj(Q, dfly.d_norm, dl.mlp_gate_proj, d_mlp_gate);
+                linear_proj(Q, dfly.d_norm, dl.mlp_up_proj, d_mlp_up);
+                const size_t n_act = static_cast<size_t>(Q) * inter_loc;
+                hy4_cuda::hy4_swiglu_bf16_kernel<<<(n_act + 255) / 256, 256, 0, stream>>>(
+                    d_mlp_gate, d_mlp_up, d_mlp_act, n_act, 0.0f);
+            }
+            linear_proj(Q, d_mlp_act, dl.mlp_down_proj, d_mlp_out);
+            allreduce_bf16(d_mlp_out, n_qh);
+            hy4_cuda::hy4_add_bf16_kernel<<<(n_qh + 255) / 256, 256, 0, stream>>>(dfly.d_h, d_mlp_out, n_qh);
         }
-        const size_t n_qh = static_cast<size_t>(Q) * H;
-        hy4_cuda::hy4_add_bf16_kernel<<<(n_qh + 255) / 256, 256, 0, stream>>>(dfly.d_h, d_attn_out, n_qh);
 
         hy4_cuda::hy4_rmsnorm_bf16_kernel<<<Q, 256, 0, stream>>>(
-            dfly.d_h, dl.post_attention_layernorm, dfly.d_norm, Q, H, eps);
-        linear_proj(Q, dfly.d_norm, dl.mlp_gate_proj, d_mlp_gate);
-        linear_proj(Q, dfly.d_norm, dl.mlp_up_proj, d_mlp_up);
-        const size_t n_act = static_cast<size_t>(Q) * inter_loc;
-        hy4_cuda::hy4_swiglu_bf16_kernel<<<(n_act + 255) / 256, 256, 0, stream>>>(
-            d_mlp_gate, d_mlp_up, d_mlp_act, n_act, 0.0f);
-        linear_proj(Q, d_mlp_act, dl.mlp_down_proj, d_mlp_out);
-        allreduce_bf16(d_mlp_out, n_qh);
-        hy4_cuda::hy4_add_bf16_kernel<<<(n_qh + 255) / 256, 256, 0, stream>>>(dfly.d_h, d_mlp_out, n_qh);
-    }
+            dfly.d_h, dfly.final_norm, dfly.d_norm, Q, H, eps);
 
-    hy4_cuda::hy4_rmsnorm_bf16_kernel<<<Q, 256, 0, stream>>>(
-        dfly.d_h, dfly.final_norm, dfly.d_norm, Q, H, eps);
+        const __nv_bfloat16* step_h_loc = dfly.d_norm + static_cast<size_t>(dfly.cfg.slot_offset()) * H;
+        if (dfly.lm_head.is_fp8_b128()) {
+            if (k_eff >= 2 && k_eff <= 8 && (H & 15) == 0) {
+                constexpr int kWarpsPerBlock = 4;
+                const int blocks = (vocab_count_loc + kWarpsPerBlock - 1) / kWarpsPerBlock;
+                auto launch_f32 = [&](auto tag) {
+                    constexpr int kT = decltype(tag)::value;
+                    hy4_cuda::hy4_dfly_fp8_b128_linear_f32_batch_kernel<kT><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+                        step_h_loc, dfly.lm_head.fp8_w, dfly.lm_head.fp8_scale, dfly.d_logits_local,
+                        vocab_count_loc, H, dfly.lm_head.fp8_block_r, dfly.lm_head.fp8_block_c);
+                };
+                switch (k_eff) {
+                    case 2: launch_f32(std::integral_constant<int, 2>{}); break;
+                    case 3: launch_f32(std::integral_constant<int, 3>{}); break;
+                    case 4: launch_f32(std::integral_constant<int, 4>{}); break;
+                    case 5: launch_f32(std::integral_constant<int, 5>{}); break;
+                    case 6: launch_f32(std::integral_constant<int, 6>{}); break;
+                    case 7: launch_f32(std::integral_constant<int, 7>{}); break;
+                    case 8: launch_f32(std::integral_constant<int, 8>{}); break;
+                    default: break;
+                }
+            } else {
+                constexpr int kWarpsPerBlock = 8;
+                const dim3 grid((vocab_count_loc + kWarpsPerBlock - 1) / kWarpsPerBlock, k_eff);
+                hy4_cuda::hy4_dfly_fp8_b128_linear_f32_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                    step_h_loc, dfly.lm_head.fp8_w, dfly.lm_head.fp8_scale, dfly.d_logits_local,
+                    k_eff, vocab_count_loc, H, dfly.lm_head.fp8_block_r, dfly.lm_head.fp8_block_c);
+            }
+        } else if (dfly.lm_head.bf16 != nullptr) {
+            linear_bf16_to_f32(k_eff, step_h_loc, dfly.lm_head.bf16, dfly.d_logits_local, vocab_count_loc, H);
+        }
+    };
+
+    run_dfly_backbone(nullptr);
 
     const __nv_bfloat16* step_h = dfly.d_norm + static_cast<size_t>(dfly.cfg.slot_offset()) * H;
-    if (dfly.lm_head.is_fp8_b128()) {
-        constexpr int kWarpsPerBlock = 8;
-        const dim3 grid((vocab_count_loc + kWarpsPerBlock - 1) / kWarpsPerBlock, k_eff);
-        hy4_cuda::hy4_dfly_fp8_b128_linear_f32_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
-            step_h, dfly.lm_head.fp8_w, dfly.lm_head.fp8_scale, dfly.d_logits_local,
-            k_eff, vocab_count_loc, H, dfly.lm_head.fp8_block_r, dfly.lm_head.fp8_block_c);
-    } else if (dfly.lm_head.bf16 != nullptr) {
-        linear_bf16_to_f32(k_eff, step_h, dfly.lm_head.bf16, dfly.d_logits_local, vocab_count_loc, H);
-    }
 
     int32_t prev_tok = anchor_tok;
     for (int step = 0; step < k_eff; ++step) {

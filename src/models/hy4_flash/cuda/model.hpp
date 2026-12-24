@@ -303,6 +303,10 @@ public:
     std::vector<bool> decode_graph_warmed;
     __nv_bfloat16* d_hc_res = nullptr;
     float* d_hc_post = nullptr;
+    int32_t* d_moe_uniq_n = nullptr;
+    int32_t* d_moe_uniq_e = nullptr;
+    int32_t* d_moe_uniq_cnt = nullptr;
+    int32_t* d_moe_uniq_tk = nullptr;
     float* d_ihc_partial = nullptr;
     __nv_bfloat16* d_h = nullptr;
     __nv_bfloat16* d_norm = nullptr;
@@ -437,6 +441,27 @@ public:
         std::mt19937& rng, const ThinkingBudgetTracker* think_tracker,
         int top_k = 0, const std::vector<std::vector<std::pair<double, int32_t>>>* q_dists = nullptr,
         float min_p = 0.0f, const DryRepetitionTracker* dry_tracker = nullptr, int slot_id = 0);
+    void forward_batch_verify_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int L, int32_t* h_out_tokens) {
+        for (int b = 0; b < B; ++b) {
+            forward_verify_greedy(
+                h_tokens + static_cast<size_t>(b) * L, L, h_positions[b],
+                h_out_tokens + static_cast<size_t>(b) * L, h_slots[b]);
+        }
+    }
+    void forward_batch_verify_ragged_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int B, int32_t* h_out_tokens) {
+        int off = 0;
+        for (int b = 0; b < B; ++b) {
+            const int L = h_lens[b];
+            forward_verify_greedy(
+                h_tokens + off, L, h_positions[b],
+                h_out_tokens + off, h_slots[b]);
+            off += L;
+        }
+    }
     void forward_batch_verify_sampled(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int L,
@@ -460,7 +485,20 @@ public:
                 h_slots[b]);
         }
     }
-    template <typename... Args> void draft_tokens_batch(Args&&...) {}
+    void draft_tokens_batch(
+        const int32_t* h_anchors, const int32_t* h_positions, const int32_t* h_slots,
+        int B, int k, int32_t* h_out_drafts,
+        const DFlash2SelectParams* sel_params = nullptr,
+        DraftTokenDist* h_out_q = nullptr) {
+        for (int b = 0; b < B; ++b) {
+            draft_tokens(
+                h_anchors[b], h_positions[b], k,
+                h_out_drafts + static_cast<size_t>(b) * k,
+                h_slots[b],
+                sel_params != nullptr ? (sel_params + b) : nullptr,
+                h_out_q != nullptr ? (h_out_q + static_cast<size_t>(b) * k) : nullptr);
+        }
+    }
 
 private:
     void* gpu_alloc(size_t bytes);

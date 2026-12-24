@@ -411,8 +411,12 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     d_hc_res = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * hc * H * sizeof(__nv_bfloat16)));
     d_hc_post = static_cast<float*>(gpu_alloc(static_cast<size_t>(T) * hc * sizeof(float)));
     const size_t ihc_partial_blocks = std::max<size_t>(64u, static_cast<size_t>((((hc * H) >> 3) + 31) / 32));
-    d_ihc_partial = static_cast<float*>(gpu_alloc(ihc_partial_blocks * 16u * sizeof(float)));
-    hy4_cuda_check(cudaMemset(d_ihc_partial, 0, ihc_partial_blocks * 16u * sizeof(float)), "ihc_partial_zero");
+    d_ihc_partial = static_cast<float*>(gpu_alloc(8u * ihc_partial_blocks * 16u * sizeof(float)));
+    hy4_cuda_check(cudaMemset(d_ihc_partial, 0, 8u * ihc_partial_blocks * 16u * sizeof(float)), "ihc_partial_zero");
+    d_moe_uniq_n = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
+    d_moe_uniq_e = static_cast<int32_t*>(gpu_alloc(256u * sizeof(int32_t)));
+    d_moe_uniq_cnt = static_cast<int32_t*>(gpu_alloc(256u * sizeof(int32_t)));
+    d_moe_uniq_tk = static_cast<int32_t*>(gpu_alloc(256u * 8u * sizeof(int32_t)));
     d_h = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * H * sizeof(__nv_bfloat16)));
     d_norm = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * H * sizeof(__nv_bfloat16)));
     d_engram_x = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.engram_total_heads() * cfg.engram_head_dim() * sizeof(__nv_bfloat16)));
