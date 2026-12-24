@@ -99,8 +99,23 @@ public:
     void resize(int n_threads, bool pin_workers = false) {
         stop();
         const auto& topo = hw::host_cpu_topology();
+#if defined(__ANDROID__)
+        if (!topo.compute_cpus.empty()) {
+            hw::pin_current_thread_set(topo.compute_cpus);
+        }
+#endif
         if (n_threads <= 0) {
+#if defined(__ANDROID__)
+            if (topo.is_hybrid && !topo.p_primary_cpus.empty()) {
+                const auto allowed = hw::current_allowed_cpus();
+                const auto active_p = allowed.empty() ? topo.p_primary_cpus : hw::intersect_cpu_sets(topo.p_primary_cpus, allowed);
+                n_threads = !active_p.empty() ? static_cast<int>(active_p.size()) : std::max(1, topo.recommended_compute_threads());
+            } else {
+                n_threads = std::max(1, topo.recommended_compute_threads());
+            }
+#else
             n_threads = std::max(1, topo.recommended_compute_threads());
+#endif
         }
         const int max_t = std::max(256, static_cast<int>(topo.cores.size()) * 2);
         n_threads = std::clamp(n_threads, 1, max_t);
@@ -144,6 +159,7 @@ public:
         sleeping_workers_.store(0, std::memory_order_relaxed);
         main_sleeping_.store(false, std::memory_order_relaxed);
         quit_.store(false, std::memory_order_relaxed);
+        ++pin_epoch_;
         try {
             for (int i = 1; i < n_threads_; ++i) workers_.emplace_back([this, i] { worker(i); });
         } catch (...) {
@@ -156,6 +172,18 @@ public:
 
     void run(int n_tasks, const Fn& fn) {
         if (n_tasks <= 0) return;
+#if defined(__ANDROID__)
+        if (pin_workers_ && !worker_cpu_sets_.empty() && !worker_cpu_sets_[0].empty()) {
+            thread_local const CpuThreadPool* last_pinned_pool = nullptr;
+            thread_local uint64_t last_pinned_epoch = 0;
+            if (last_pinned_pool != this || last_pinned_epoch != pin_epoch_) {
+                if (hw::pin_current_thread_set_intersected(worker_cpu_sets_[0])) {
+                    last_pinned_pool = this;
+                    last_pinned_epoch = pin_epoch_;
+                }
+            }
+        }
+#endif
         if (n_threads_ == 1 || n_tasks == 1) {
             for (int t = 0; t < n_tasks; ++t) fn(t, 0);
             return;
@@ -203,6 +231,7 @@ private:
     static constexpr int64_t kMainSpinWaitUs = 30;    // short barrier spin before done_cv_
     int n_threads_ = 1;
     bool pin_workers_ = false;
+    uint64_t pin_epoch_ = 0;
     int64_t worker_spin_us_ = 0;
     int64_t main_spin_us_ = 0;
     std::vector<std::vector<int>> worker_cpu_sets_;
@@ -241,7 +270,7 @@ private:
 
     void worker(int tid) {
         if (pin_workers_ && (size_t)tid < worker_cpu_sets_.size() && !worker_cpu_sets_[(size_t)tid].empty()) {
-            hw::pin_current_thread_set(worker_cpu_sets_[(size_t)tid]);
+            hw::pin_current_thread_set_intersected(worker_cpu_sets_[(size_t)tid]);
         }
         const int want = n_threads_ - 1;
         uint64_t seen = 0;
