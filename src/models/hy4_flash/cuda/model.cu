@@ -357,8 +357,7 @@ void Hy4FlashModel::prefill_attention(int layer, int T, int start_pos, int slot_
         shared.first_position = start_pos;
         shared.first_column = shared.window > 0 ? std::max(0, start_pos + 1 - shared.window) : 0;
         const int columns = start_pos + T - shared.first_column;
-        hy4_cuda::shared_kv_rows_kernel<<<columns, 128, 0, stream>>>(
-            source, nullptr, shared.first_column, shared_buffers.kv, shared_buffers.row_scale, shape);
+        hy4_cuda::launch_shared_kv_rows(source, nullptr, shared.first_column, columns, shared_buffers, shape, stream);
         hy4_cuda::shared_attention(
             cublas, stream, d_q_mla, d_attn_lat, lw.learnable_sink, shape, shared, shared_buffers, T, columns, scale);
         return;
@@ -393,8 +392,8 @@ void Hy4FlashModel::prefill_attention(int layer, int T, int start_pos, int slot_
         hy4_cuda::SharedColumns shared;
         shared.mask = d_shared_mask + static_cast<size_t>(first) * tables.mask_words();
         shared.mask_words = tables.mask_words();
-        hy4_cuda::shared_kv_rows_kernel<<<columns, 128, 0, stream>>>(
-            source, d_shared_list + static_cast<size_t>(b) * tables.max_columns, 0, shared_buffers.kv, shared_buffers.row_scale, shape);
+        hy4_cuda::launch_shared_kv_rows(
+            source, d_shared_list + static_cast<size_t>(b) * tables.max_columns, 0, columns, shared_buffers, shape, stream);
         hy4_cuda::shared_attention(
             cublas, stream, q, out, lw.learnable_sink, shape, shared, shared_buffers, tokens, columns, scale);
     }

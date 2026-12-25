@@ -762,8 +762,8 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     }
     idx_token_k_cap = cfg.idx_token_k_capacity(max_seq_len, max_chunk);
     const hy4_cuda::SharedAttentionShape shared{max_local_heads, cfg.kv_lora_rank, cfg.qk_rope_head_dim};
-    const size_t shared_rows = static_cast<size_t>(
-        std::max({max_swa_cap, cfg.compressed_indexer_candidate_topk + max_chunk, hy4_cuda::kMaxSharedColumns}));
+    const size_t shared_rows = static_cast<size_t>(hy4_cuda::padded_columns(
+        std::max({max_swa_cap, cfg.compressed_indexer_candidate_topk + max_chunk, hy4_cuda::kMaxSharedColumns})));
     const size_t head_rows = static_cast<size_t>(hy4_cuda::kSharedAttentionRows) * static_cast<size_t>(max_local_heads);
     shared_buffers.queries = static_cast<__nv_bfloat16*>(gpu_alloc(head_rows * shared.stride() * sizeof(__nv_bfloat16)));
     shared_buffers.kv = static_cast<__nv_bfloat16*>(gpu_alloc(shared_rows * shared.stride() * sizeof(__nv_bfloat16)));

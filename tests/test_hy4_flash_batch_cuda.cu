@@ -915,7 +915,8 @@ void test_shared_attention_matches_per_token() {
         int capacity;
     };
     for (const Case& c : {Case{"window across the end of the ring", 5000, 512, 0, true, 1536}, Case{"window at the start", 0, 512, 0, true, 1536},
-                          Case{"all earlier tokens", 900, 0, 0, true, 2048}, Case{"BF16 window", 5000, 512, 0, false, 1536},
+                          Case{"all earlier tokens", 900, 0, 0, true, 2048}, Case{"1024 earlier tokens", 924, 0, 0, true, 2048},
+                          Case{"BF16 window", 5000, 512, 0, false, 1536},
                           Case{"selected tokens", 4000, 0, 3000, true, 4200}, Case{"selected BF16 tokens", 4000, 0, 3000, false, 4200}}) {
         const size_t cells = static_cast<size_t>(c.capacity) * stride;
         std::vector<uint8_t> codes(cells);
@@ -965,12 +966,13 @@ void test_shared_attention_matches_per_token() {
             columns = count.get()[0];
             shared = SharedColumns{mask.d, tables.mask_words()};
         }
+        const size_t kv_rows = static_cast<size_t>(padded_columns(columns));
         for (const int tokens_at_once : {7, kTokens}) {
             SharedAttentionBuffers b;
             b.rows = kTokens;
-            b.cells = static_cast<size_t>(tokens_at_once) * shape.heads * static_cast<size_t>(columns);
-            Buf<__nv_bfloat16> queries(head_rows * shape.stride()), kv(static_cast<size_t>(columns) * shape.stride()), high(b.cells), low(b.cells);
-            Buf<float> row_scale(static_cast<size_t>(columns)), scores(b.cells), result(head_rows * shape.rank);
+            b.cells = static_cast<size_t>(tokens_at_once) * shape.heads * kv_rows;
+            Buf<__nv_bfloat16> queries(head_rows * shape.stride()), kv(kv_rows * shape.stride()), high(b.cells), low(b.cells);
+            Buf<float> row_scale(kv_rows), scores(b.cells), result(head_rows * shape.rank);
             b.queries = queries.d;
             b.kv = kv.d;
             b.row_scale = row_scale.d;
@@ -978,7 +980,9 @@ void test_shared_attention_matches_per_token() {
             b.high = high.d;
             b.low = low.d;
             b.result = result.d;
-            shared_kv_rows_kernel<<<columns, 128>>>(source, sparse ? list.d : nullptr, shared.first_column, b.kv, b.row_scale, shape);
+            cudaMemset(b.kv, 0xFF, kv_rows * shape.stride() * sizeof(__nv_bfloat16));
+            cudaMemset(b.row_scale, 0xFF, kv_rows * sizeof(float));
+            launch_shared_kv_rows(source, sparse ? list.d : nullptr, shared.first_column, columns, b, shape, nullptr);
             shared_attention(blas, nullptr, q.d, got.d, sink.d, shape, shared, b, kTokens, columns, scale);
             const auto w = want.get();
             const auto g = got.get();
@@ -1001,6 +1005,34 @@ void test_shared_attention_matches_per_token() {
         }
     }
     cublasDestroy(blas);
+}
+
+/** Checks that the rows after the last KV row are zero with a factor of 1, whatever an earlier call left there. */
+void test_shared_kv_padding() {
+    const SharedAttentionShape shape{4, 24, 8};
+    const int kRows = 100;
+    Buf<__nv_bfloat16> kv16(rand_bf16(static_cast<size_t>(kRows) * (shape.rank + shape.rope), 1.0f));
+    const SharedKvSource source{nullptr, nullptr, kv16.d, kRows};
+    for (const int columns : {1, 31, 32, 33, 64, 95, 96}) {
+        const size_t rows = static_cast<size_t>(padded_columns(columns));
+        Buf<__nv_bfloat16> kv(rows * shape.stride());
+        Buf<float> row_scale(rows);
+        SharedAttentionBuffers b;
+        b.kv = kv.d;
+        b.row_scale = row_scale.d;
+        cudaMemset(b.kv, 0xFF, rows * shape.stride() * sizeof(__nv_bfloat16));
+        cudaMemset(b.row_scale, 0xFF, rows * sizeof(float));
+        launch_shared_kv_rows(source, nullptr, 0, columns, b, shape, nullptr);
+        const auto got = kv.get();
+        const auto scale = row_scale.get();
+        bool ok = rows % 32u == 0u && rows >= static_cast<size_t>(columns) && rows < static_cast<size_t>(columns) + 32u;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const float v = __bfloat162float(got[i]);
+            ok = ok && (i / shape.stride() < static_cast<size_t>(columns) ? std::isfinite(v) : v == 0.0f);
+        }
+        for (const float v : scale) ok = ok && v == 1.0f;
+        check(ok, ("padding after " + std::to_string(columns) + " KV rows is zero").c_str());
+    }
 }
 
 /** Checks the lists of shared KV rows and the masks for two token blocks, also when one of them selects too many rows. */
@@ -1070,6 +1102,7 @@ int main() {
     test_index_pool_selection_special_scores();
     test_index_pool_prefill_matches_decode();
     test_index_pool_selection_consumers();
+    test_shared_kv_padding();
     test_shared_row_tables();
     test_shared_attention_matches_per_token();
     printf("Hy4.1-flash batch CUDA tests: %s (%d failed)\n", g_failed == 0 ? "OK" : "FAILED", g_failed);

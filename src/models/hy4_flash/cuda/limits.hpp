@@ -33,11 +33,11 @@ inline constexpr int kSharedBlockRows = 32;
 /** Largest number of different KV rows for such a block. With more rows, the kernel that works per token is faster. */
 inline constexpr int kMaxSharedColumns = 12288;
 
-/** Attention scores that one matrix product writes. The scores then stay in the cache of the GPU. */
-inline constexpr size_t kSharedAttentionCells = size_t{4} << 20;
+/** Attention scores that one matrix product writes at most. */
+inline constexpr size_t kSharedAttentionCells = size_t{8} << 20;
 
-/** Largest number of tokens in one of these matrix products. */
-inline constexpr int kSharedAttentionRows = 128;
+/** Largest number of tokens in one of these matrix products. The scores of a sliding window then stay in the GPU cache. */
+inline constexpr int kSharedAttentionRows = 32;
 
 /** Prompt tokens of a FITQ 2.0 model between two decode steps: one box reads them in less than three seconds. */
 inline constexpr int kPrefillTokensWhileDecoding = 1024;

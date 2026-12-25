@@ -26,6 +26,11 @@ struct SharedKvSource {
     int capacity = 0;
 };
 
+/** Rounds a number of KV rows up to the step at which the matrix products of cuBLAS are fast. */
+__host__ __device__ constexpr int padded_columns(int columns) {
+    return (columns + kSharedColumnStep - 1) / kSharedColumnStep * kSharedColumnStep;
+}
+
 /** Splits `v` into two BF16 numbers whose sum is closer to `v` than one BF16 number. */
 __device__ __forceinline__ void split_bf16(float v, __nv_bfloat16& high, __nv_bfloat16& low) {
     high = __float2bfloat16(v);
@@ -35,12 +40,19 @@ __device__ __forceinline__ void split_bf16(float v, __nv_bfloat16& high, __nv_bf
 /**
  * Copies one KV row per block to `out` and its factor to `out_scale`. Row `i` is position `list[i]`, or `first + i`
  * without a list. FP8 values stay exact, because the factor is applied later in FP32. The rotary part has a factor of
- * its own; it is stored relative to the factor of the row, as a high and a low BF16 part.
+ * its own; it is stored relative to the factor of the row, as a high and a low BF16 part. Rows from `count` on are zero.
  */
 __global__ void shared_kv_rows_kernel(
-    SharedKvSource kv, const int32_t* __restrict__ list, int first, __nv_bfloat16* __restrict__ out,
+    SharedKvSource kv, const int32_t* __restrict__ list, int first, int count, __nv_bfloat16* __restrict__ out,
     float* __restrict__ out_scale, SharedAttentionShape shape) {
     const int i = blockIdx.x;
+    if (i >= count) {
+        for (int d = threadIdx.x; d < shape.stride(); d += blockDim.x) {
+            out[static_cast<size_t>(i) * shape.stride() + d] = __float2bfloat16(0.0f);
+        }
+        if (threadIdx.x == 0) out_scale[i] = 1.0f;
+        return;
+    }
     const size_t phys = static_cast<size_t>(hy4_ring_slot(list != nullptr ? list[i] : first + i, kv.capacity));
     const size_t source = phys * static_cast<size_t>(shape.rank + shape.rope);
     __nv_bfloat16* dst = out + static_cast<size_t>(i) * shape.stride();
@@ -58,6 +70,13 @@ __global__ void shared_kv_rows_kernel(
     for (int d = threadIdx.x; d < shape.rope; d += blockDim.x) {
         split_bf16(load(shape.rank + d) * ratio, dst[shape.rank + d], dst[shape.rank + shape.rope + d]);
     }
+}
+
+/** Copies `columns` KV rows and the zero rows after them to `b`. See `shared_kv_rows_kernel`. */
+inline void launch_shared_kv_rows(
+    const SharedKvSource& kv, const int32_t* list, int first, int columns, const SharedAttentionBuffers& b,
+    SharedAttentionShape shape, cudaStream_t stream) {
+    shared_kv_rows_kernel<<<padded_columns(columns), 128, 0, stream>>>(kv, list, first, columns, b.kv, b.row_scale, shape);
 }
 
 /** Copies the queries `[rows, rank + rope]` to `[rows, stride]` with the rotary part twice. */
@@ -207,14 +226,18 @@ __global__ void shared_round_kernel(const float* __restrict__ x, __nv_bfloat16* 
 
 /**
  * Attention of `tokens` rows of queries `[tokens, heads, rank + rope]` over the `columns` KV rows in `b.kv` as matrix
- * products of all heads at once. Works on blocks of tokens that fit in the buffers. Writes
+ * products of all heads at once. `launch_shared_kv_rows` fills `b.kv`. Works on blocks of tokens that fit in the buffers. Writes
  * `[tokens, heads, rank]` to `out`. Throws when the scores of one token do not fit.
  */
 inline void shared_attention(
     cublasHandle_t blas, cudaStream_t stream, const __nv_bfloat16* q, __nv_bfloat16* out, const float* sink,
     SharedAttentionShape shape, SharedColumns shared, const SharedAttentionBuffers& b, int tokens, int columns, float softmax_scale) {
-    const size_t per_token = static_cast<size_t>(shape.heads) * static_cast<size_t>(columns);
-    const int step = static_cast<int>(std::min<size_t>(static_cast<size_t>(std::min(tokens, b.rows)), b.cells / per_token));
+    const auto fits = [&](int rows) {
+        const int most = shared.window > 0 ? std::min(columns, shared.window + rows + kSharedColumnStep) : columns;
+        return static_cast<size_t>(rows) * static_cast<size_t>(shape.heads) * static_cast<size_t>(padded_columns(most)) <= b.cells;
+    };
+    int step = std::min(tokens, b.rows);
+    while (step > 0 && !fits(step)) step /= 2;
     if (step < 1) throw std::runtime_error("shared_attention: the scores of one token do not fit in the buffers");
     const auto check = [](cublasStatus_t s) {
         if (s != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("shared_attention: cuBLAS error " + std::to_string(static_cast<int>(s)));
@@ -224,8 +247,10 @@ inline void shared_attention(
     const int stride = shape.stride();
     for (int t = 0; t < tokens; t += step) {
         const int rows = std::min(step, tokens - t);
-        const int skip = shared.window > 0 ? std::max(0, shared.first_position + t + 1 - shared.window - shared.first_column) : 0;
-        const int used = shared.mask != nullptr ? columns : shared.first_position + t + rows - shared.first_column - skip;
+        const int before = shared.window > 0 ? std::max(0, shared.first_position + t + 1 - shared.window - shared.first_column) : 0;
+        const int skip = before / kSharedColumnStep * kSharedColumnStep;
+        const int used = padded_columns(
+            shared.mask != nullptr ? columns : shared.first_position + t + rows - shared.first_column - skip);
         SharedColumns part = shared;
         part.first_position += t;
         part.first_column += skip;
