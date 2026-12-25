@@ -3,6 +3,7 @@
 #include "fitq2_loader.hpp"
 #include "models/hy4_flash/dfly_reference.hpp"
 #include "models/hy4_flash/fitq2_layout.hpp"
+#include "models/hy4_flash/metal/load_checks.hpp"
 #include "models/hy4_flash/metal/model.hpp"
 #include "models/hy4_flash/reference.hpp"
 #include "models/hy4_flash/vision.hpp"
@@ -1565,7 +1566,6 @@ struct Hy4FlashModel::Impl {
         if (rows < 1 || cols < 1 || rows % m != 0 || cols % m != 0 || image.patches_f32.size() != n * P) {
             throw std::runtime_error("Hy4Flash: malformed image patches");
         }
-        if (vcfg.out_hidden != cfg.hidden_size) throw std::runtime_error("Hy4Flash: the projector does not match the text model");
         const auto temp = [&](size_t bytes) { return alloc(bytes, false, false); };
         id<MTLBuffer> patches = temp(n * P * 4u), x = temp(n * uh * 4u), normed = temp(n * uh * 4u), q = temp(n * uh * 4u);
         id<MTLBuffer> k = temp(n * uh * 4u), v = temp(n * uh * 4u), a = temp(n * uh * 4u), f = temp(n * static_cast<size_t>(F) * 4u);
@@ -1675,6 +1675,8 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
             return f ? json::parse(text.str()) : json::Value();
         };
         m.vcfg = hy4_vision::parse_config(read_json("config.json"), read_json("processor_config.json"));
+        hy4_metal::check_text_geometry(cfg, dfly_cfg);
+        hy4_metal::check_vision_geometry(m.vcfg, cfg.hidden_size);
         m.init_device();
         m.profile = profile_stages;
         const size_t scratch = m.allocate_scratch(true);

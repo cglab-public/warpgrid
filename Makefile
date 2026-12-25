@@ -76,7 +76,7 @@ src/models/qwen4/metal/model.o: src/models/qwen4/metal/model.mm src/models/qwen4
 src/models/muse_glimmer/metal/model.o: src/models/muse_glimmer/metal/model.mm src/models/muse_glimmer/metal/model.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
 	$(CXX) $(OBJCXXFLAGS) -c src/models/muse_glimmer/metal/model.mm -o src/models/muse_glimmer/metal/model.o
 
-src/models/hy4_flash/metal/model.o: src/models/hy4_flash/metal/model.mm src/models/hy4_flash/metal/model.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
+src/models/hy4_flash/metal/model.o: src/models/hy4_flash/metal/model.mm src/models/hy4_flash/metal/model.hpp src/models/hy4_flash/metal/load_checks.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
 	$(CXX) $(OBJCXXFLAGS) -c src/models/hy4_flash/metal/model.mm -o src/models/hy4_flash/metal/model.o
 
 src/models/nemochonk/metal/model.o: src/models/nemochonk/metal/model.mm src/models/nemochonk/metal/model.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
@@ -472,6 +472,8 @@ endif
 
 $(NOCUDA_TARGET): src/main.cpp $(NOCUDA_HDRS)
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) src/main.cpp -o $(NOCUDA_TARGET) $(NOCUDA_STRIP) $(NOCUDA_LDLIBS)
+
+tests/test_host tests/test_host_asan tests/test_host_cov test-nocuda: tests/test_hy4_flash_metal_load.inc src/models/hy4_flash/metal/load_checks.hpp
 
 test-nocuda: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc tests/test_fitq.inc tests/test_glm_loop.inc tests/test_hy4_flash.inc tests/hy4_engram_golden.hpp tests/hy4_indexpool_golden.hpp tests/test_hy4_flash_dfly.inc tests/test_hy4_flash_batch.inc tests/test_hy4_flash_fitq2.inc src/models/hy4_flash/cuda/limits.hpp tests/hy4_fitq2_fixture.hpp tests/test_hy4_flash_vision.inc tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/android/litert_npu_plugin.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host $(NOCUDA_LDLIBS)
