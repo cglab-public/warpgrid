@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -37,6 +38,15 @@ inline void hy4_cublas_check(cublasStatus_t st, const char* what) {
     if (st != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error(std::string("Hy4Flash cuBLAS error (") + what + "): code " + std::to_string(static_cast<int>(st)));
     }
+}
+
+/** Returns the open files of `archive`, or nothing without an archive. */
+inline std::vector<const SafetensorsFile*> hy4_archive_files(const fitq2::Fitq2ModelArchive* archive) {
+    std::set<const SafetensorsFile*> files;
+    if (archive != nullptr) {
+        for (const auto& [name, record] : archive->manifest().tensors) files.insert(&archive->shard_for(record));
+    }
+    return {files.begin(), files.end()};
 }
 
 /** Converts a BF16 bit pattern to FP32 on the host. */
@@ -871,6 +881,12 @@ void Hy4FlashModel::load_weights(const std::string& model_path) {
     st.open_dir(model_path);
     if (fitq2_archive != nullptr) check_fitq2_payloads(st);
 
+    const std::vector<const SafetensorsFile*> archive_files = hy4_archive_files(fitq2_archive);
+    const auto release_pages = [&] {
+        for (const SafetensorsFile* file : archive_files) file->evict_pages();
+        st.evict_pages();
+    };
+
     embed_w = upload_bf16(st, "model.embed_tokens.weight");
     hc_head_fn = upload_f32(st, "model.hc_head.hc_head_fn");
     hc_head_scale = upload_f32(st, "model.hc_head.hc_head_scale");
@@ -1010,11 +1026,11 @@ void Hy4FlashModel::load_weights(const std::string& model_path) {
         if (eg_idx >= 0) {
             load_engram_layer(st, l, eg_idx);
         }
+        release_pages();
         if ((l + 1) % 7 == 0 || l + 1 == cfg.num_hidden_layers) {
             fprintf(stderr, "[hy4_flash rank=%d] loaded layer %d/%d\n", tp_rank, l + 1, cfg.num_hidden_layers);
         }
     }
-    st.evict_pages();
 }
 
 void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chunk_in, int n_slots) {

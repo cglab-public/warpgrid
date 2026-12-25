@@ -902,7 +902,10 @@ void test_shared_attention_matches_per_token() {
     const int kSelected = 700;
     const int stride = shape.rank + shape.rope;
     cublasHandle_t blas = nullptr;
-    check(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS, "cublas handle");
+    if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) {
+        check(false, "cublas handle");
+        return;
+    }
     const size_t head_rows = static_cast<size_t>(kTokens) * shape.heads;
     Buf<__nv_bfloat16> q(rand_bf16(head_rows * stride, 1.0f));
     Buf<float> sink(rand_f32(static_cast<size_t>(shape.heads), 1.0f));
