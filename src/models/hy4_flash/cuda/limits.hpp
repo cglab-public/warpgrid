@@ -27,6 +27,21 @@ inline constexpr int kMaxIndexHeads = 16;
 inline constexpr int kMaxIndexHeadWidth = 128;
 inline constexpr int kMaxSelectedGroups = 512;
 
+/** Prefill tokens in one block that reads its selected KV rows as one matrix. */
+inline constexpr int kSharedBlockRows = 32;
+
+/** Largest number of different KV rows for such a block. With more rows, the kernel that works per token is faster. */
+inline constexpr int kMaxSharedColumns = 12288;
+
+/** Attention scores that one matrix product writes. The scores then stay in the cache of the GPU. */
+inline constexpr size_t kSharedAttentionCells = size_t{4} << 20;
+
+/** Largest number of tokens in one of these matrix products. */
+inline constexpr int kSharedAttentionRows = 128;
+
+/** Prefill tokens that the IndexPool search scores in one step. */
+inline constexpr int kIndexScoreRows = 128;
+
 /** Largest width of one Engram head: three warps with four values for each thread. */
 inline constexpr int kMaxEngramHeadWidth = 384;
 

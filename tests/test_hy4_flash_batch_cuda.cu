@@ -1,5 +1,6 @@
 #include "models/hy4_flash/cuda/dfly_kernels.cuh"
 #include "models/hy4_flash/cuda/kernels.cuh"
+#include "models/hy4_flash/cuda/shared_attention.cuh"
 #include "models/hy4_flash/reference.hpp"
 #include "hy4_engram_golden.hpp"
 #include <algorithm>
@@ -894,6 +895,160 @@ void test_index_pool_selection_consumers() {
 
 }
 
+/** Checks attention as matrix products over shared KV rows against the FP32 kernel that works per token and head. */
+void test_shared_attention_matches_per_token() {
+    const SharedAttentionShape shape{6, 512, 64};
+    const int kTokens = 100;
+    const int kSelected = 700;
+    const int stride = shape.rank + shape.rope;
+    cublasHandle_t blas = nullptr;
+    check(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS, "cublas handle");
+    const size_t head_rows = static_cast<size_t>(kTokens) * shape.heads;
+    Buf<__nv_bfloat16> q(rand_bf16(head_rows * stride, 1.0f));
+    Buf<float> sink(rand_f32(static_cast<size_t>(shape.heads), 1.0f));
+    struct Case {
+        const char* name;
+        int start;
+        int window;
+        int positions;
+        bool fp8;
+        int capacity;
+    };
+    for (const Case& c : {Case{"window across the end of the ring", 5000, 512, 0, true, 1536}, Case{"window at the start", 0, 512, 0, true, 1536},
+                          Case{"all earlier tokens", 900, 0, 0, true, 2048}, Case{"BF16 window", 5000, 512, 0, false, 1536},
+                          Case{"selected tokens", 4000, 0, 3000, true, 4200}, Case{"selected BF16 tokens", 4000, 0, 3000, false, 4200}}) {
+        const size_t cells = static_cast<size_t>(c.capacity) * stride;
+        std::vector<uint8_t> codes(cells);
+        for (auto& v : codes) {
+            v = static_cast<uint8_t>(g_rng() & 0xFFu);
+            if ((v & 0x7Fu) == 0x7Fu) v = 0x30u;
+        }
+        std::vector<float> scales(static_cast<size_t>(c.capacity) * 2u);
+        for (size_t i = 0; i < scales.size(); ++i) scales[i] = i % 40u == 0u ? 0.0f : 0.001f * static_cast<float>(1u + g_rng() % 1000u);
+        Buf<uint8_t> kv8(codes);
+        Buf<float> kv8_scale(scales);
+        Buf<__nv_bfloat16> kv16(rand_bf16(cells, 1.0f));
+        const bool sparse = c.positions > 0;
+        std::vector<int32_t> topk(static_cast<size_t>(kTokens) * kSelected);
+        std::vector<int32_t> all(static_cast<size_t>(std::max(1, c.positions)));
+        for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<int32_t>(i);
+        for (size_t t = 0; t < static_cast<size_t>(kTokens); ++t) {
+            std::shuffle(all.begin(), all.end(), g_rng);
+            for (size_t k = 0; k < static_cast<size_t>(kSelected); ++k) topk[t * kSelected + k] = sparse && k < 600u + t ? all[k] : -1;
+        }
+        Buf<int32_t> d_topk(topk);
+        Buf<__nv_bfloat16> want(head_rows * shape.rank), got(head_rows * shape.rank);
+        const float scale = 0.02f;
+        const Hy4RowMap rows{c.start};
+        const dim3 grid(shape.heads, kTokens);
+        if (c.fp8) {
+            hy4_mla_attn_decode_t1_fp8_kernel<<<grid, 256>>>(
+                q.d, kv8.d, nullptr, kv8_scale.d, nullptr, sink.d, sparse ? d_topk.d : nullptr, want.d, shape.heads, rows, c.capacity,
+                c.window, kSelected, scale);
+        } else {
+            hy4_mla_attn_decode_t1_kernel<<<grid, 256>>>(
+                q.d, kv16.d, nullptr, sink.d, sparse ? d_topk.d : nullptr, want.d, shape.heads, rows, c.capacity, c.window, kSelected, scale);
+        }
+        const SharedKvSource source{c.fp8 ? kv8.d : nullptr, c.fp8 ? kv8_scale.d : nullptr, c.fp8 ? nullptr : kv16.d, c.capacity};
+        const SharedRowTables tables{kTokens, (c.start + kTokens + 31) / 32, 3200};
+        Buf<uint32_t> marks(static_cast<size_t>(tables.words)), mask(static_cast<size_t>(kTokens) * tables.mask_words());
+        Buf<int32_t> before(static_cast<size_t>(tables.words)), list(static_cast<size_t>(tables.max_columns)), count(1);
+        SharedColumns shared;
+        shared.window = c.window;
+        shared.first_position = c.start;
+        shared.first_column = c.window > 0 ? std::max(0, c.start + 1 - c.window) : 0;
+        int columns = c.start + kTokens - shared.first_column;
+        if (sparse) {
+            shared_mark_kernel<<<kTokens, 256>>>(d_topk.d, marks.d, kSelected, tables);
+            shared_list_kernel<<<1, 256>>>(marks.d, before.d, list.d, count.d, tables);
+            shared_mask_kernel<<<kTokens, 256>>>(d_topk.d, marks.d, before.d, mask.d, kSelected, tables);
+            columns = count.get()[0];
+            shared = SharedColumns{mask.d, tables.mask_words()};
+        }
+        for (const int tokens_at_once : {7, kTokens}) {
+            SharedAttentionBuffers b;
+            b.rows = kTokens;
+            b.cells = static_cast<size_t>(tokens_at_once) * shape.heads * static_cast<size_t>(columns);
+            Buf<__nv_bfloat16> queries(head_rows * shape.stride()), kv(static_cast<size_t>(columns) * shape.stride()), high(b.cells), low(b.cells);
+            Buf<float> row_scale(static_cast<size_t>(columns)), scores(b.cells), result(head_rows * shape.rank);
+            b.queries = queries.d;
+            b.kv = kv.d;
+            b.row_scale = row_scale.d;
+            b.scores = scores.d;
+            b.high = high.d;
+            b.low = low.d;
+            b.result = result.d;
+            shared_kv_rows_kernel<<<columns, 128>>>(source, sparse ? list.d : nullptr, shared.first_column, b.kv, b.row_scale, shape);
+            shared_attention(blas, nullptr, q.d, got.d, sink.d, shape, shared, b, kTokens, columns, scale);
+            const auto w = want.get();
+            const auto g = got.get();
+            double error = 0.0;
+            double norm = 0.0;
+            size_t same = 0;
+            for (size_t i = 0; i < w.size(); ++i) {
+                const double x = __bfloat162float(w[i]);
+                const double d = __bfloat162float(g[i]) - x;
+                error += d * d;
+                norm += x * x;
+                same += d == 0.0;
+            }
+            const double relative = std::sqrt(error / norm);
+            const double equal = static_cast<double>(same) / static_cast<double>(w.size());
+            char what[200];
+            snprintf(what, sizeof(what), "shared attention matches the kernel per token: %s, %d tokens at once, error %.1e, %.2f%% same bits",
+                     c.name, tokens_at_once, relative, 100.0 * equal);
+            check(relative < 5e-4 && equal > 0.98, what);
+        }
+    }
+    cublasDestroy(blas);
+}
+
+/** Checks the lists of shared KV rows and the masks for two token blocks, also when one of them selects too many rows. */
+void test_shared_row_tables() {
+    const int kTokens = 5;
+    const int kSelected = 300;
+    const int kPositions = 1000;
+    const SharedRowTables tables{3, (kPositions + 31) / 32, 320};
+    std::vector<int32_t> topk(static_cast<size_t>(kTokens) * kSelected, -1);
+    for (int t = 0; t < kTokens; ++t) {
+        for (int k = 0; k < kSelected; ++k) {
+            const int p = t < 3 ? (k * 7 + t * 131) % kPositions : (k * 3) % 97 + 900;
+            if (k % 11 != 0) topk[static_cast<size_t>(t * kSelected + k)] = p;
+        }
+    }
+    Buf<int32_t> d_topk(topk), before(static_cast<size_t>(2 * tables.words)), list(static_cast<size_t>(2 * tables.max_columns)), count(2);
+    Buf<uint32_t> marks(static_cast<size_t>(2 * tables.words)), mask(static_cast<size_t>(kTokens * tables.mask_words()));
+    shared_mark_kernel<<<kTokens, 256>>>(d_topk.d, marks.d, kSelected, tables);
+    shared_list_kernel<<<2, 256>>>(marks.d, before.d, list.d, count.d, tables);
+    shared_mask_kernel<<<kTokens, 256>>>(d_topk.d, marks.d, before.d, mask.d, kSelected, tables);
+    const auto lists = list.get();
+    const auto counts = count.get();
+    const auto bits = mask.get();
+    bool ok = true;
+    for (int b = 0; b < 2; ++b) {
+        const int first = b * tables.block_rows;
+        const int last = std::min(first + tables.block_rows, kTokens);
+        std::vector<int32_t> want;
+        for (int i = first * kSelected; i < last * kSelected; ++i) {
+            if (topk[static_cast<size_t>(i)] >= 0) want.push_back(topk[static_cast<size_t>(i)]);
+        }
+        std::sort(want.begin(), want.end());
+        want.erase(std::unique(want.begin(), want.end()), want.end());
+        ok = ok && counts[static_cast<size_t>(b)] == static_cast<int32_t>(want.size());
+        const size_t listed = std::min(want.size(), static_cast<size_t>(tables.max_columns));
+        ok = ok && std::equal(want.begin(), want.begin() + static_cast<std::ptrdiff_t>(listed), lists.begin() + b * tables.max_columns);
+        for (int t = first; t < last; ++t) {
+            const auto row = topk.begin() + t * kSelected;
+            for (size_t c = 0; c < static_cast<size_t>(tables.max_columns); ++c) {
+                const bool selected = c < listed && std::find(row, row + kSelected, want[c]) != row + kSelected;
+                const uint32_t word = bits[static_cast<size_t>(t * tables.mask_words()) + c / 32u];
+                ok = ok && selected == (((word >> (c % 32u)) & 1u) != 0u);
+            }
+        }
+    }
+    check(ok && counts[0] > tables.max_columns && counts[1] < tables.max_columns, "shared rows are listed in order, counted and masked");
+}
+
 int main() {
     test_engram_gate_golden();
     test_engram_gate_edge_values();
@@ -915,6 +1070,8 @@ int main() {
     test_index_pool_selection_special_scores();
     test_index_pool_prefill_matches_decode();
     test_index_pool_selection_consumers();
+    test_shared_row_tables();
+    test_shared_attention_matches_per_token();
     printf("Hy4.1-flash batch CUDA tests: %s (%d failed)\n", g_failed == 0 ? "OK" : "FAILED", g_failed);
     return g_failed == 0 ? 0 : 1;
 }

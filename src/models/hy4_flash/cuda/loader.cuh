@@ -721,7 +721,7 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     d_idx_q = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.compressed_indexer_num_attention_heads * cfg.compressed_indexer_head_dim * sizeof(__nv_bfloat16)));
     d_idx_k = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.compressed_indexer_head_dim * sizeof(__nv_bfloat16)));
     d_idx_w = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.compressed_indexer_num_attention_heads * sizeof(__nv_bfloat16)));
-    d_idx_scores = static_cast<float*>(gpu_alloc(static_cast<size_t>(T) * std::max(1, max_groups) * sizeof(float)));
+    d_idx_scores = static_cast<float*>(gpu_alloc(static_cast<size_t>(hy4_cuda::kIndexScoreRows) * std::max(1, max_groups) * sizeof(float)));
     d_idx_topk = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(T) * cfg.compressed_indexer_candidate_topk * sizeof(int32_t)));
 
     d_mlp_gate = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * max_inter_loc * sizeof(__nv_bfloat16)));
@@ -738,8 +738,7 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     d_exp_act = is_fitq2_model ? nullptr : static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.num_experts_per_tok * cfg.moe_intermediate_size * sizeof(__nv_bfloat16)));
     d_shared_out = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * H * sizeof(__nv_bfloat16)));
     fp8_deq_elems = std::max(
-        static_cast<size_t>(max_local_heads) * std::max(cfg.v_head_dim, qk_dim) * H,
-        static_cast<size_t>(max_local_heads) * static_cast<size_t>(T) * 1024u);
+        static_cast<size_t>(max_local_heads) * std::max(cfg.v_head_dim, qk_dim) * H, 2u * hy4_cuda::kSharedAttentionCells);
     d_fp8_deq = static_cast<__nv_bfloat16*>(gpu_alloc(fp8_deq_elems * sizeof(__nv_bfloat16)));
     if (!is_fitq2_model) {
         const size_t max_pairs = static_cast<size_t>(T) * cfg.num_experts_per_tok;
@@ -750,8 +749,6 @@ void Hy4FlashModel::allocate_runtime_buffers() {
         d_moe_act_scratch = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.moe_intermediate_size * sizeof(__nv_bfloat16)));
         d_moe_y_grouped = static_cast<__nv_bfloat16*>(gpu_alloc(max_pairs * cfg.routed_expert_hidden_size * sizeof(__nv_bfloat16)));
     }
-    attn_scores_elems = static_cast<size_t>(max_local_heads) * static_cast<size_t>(T) * 1024u;
-    d_attn_scores_f32 = static_cast<float*>(gpu_alloc(attn_scores_elems * sizeof(float)));
 
     d_logits_local = static_cast<float*>(gpu_alloc(static_cast<size_t>(vocab_count_loc) * sizeof(float)));
     d_logits = static_cast<float*>(gpu_alloc(static_cast<size_t>(cfg.vocab_size) * sizeof(float)));
@@ -764,11 +761,30 @@ void Hy4FlashModel::allocate_runtime_buffers() {
         if (cfg.is_swa_layer(l)) max_swa_cap = std::max(max_swa_cap, layer_kv_cap[static_cast<size_t>(l)]);
     }
     idx_token_k_cap = cfg.idx_token_k_capacity(max_seq_len, max_chunk);
-    kv_prefill_scratch_rows = std::min(
-        max_seq_len,
-        std::max(max_swa_cap, cfg.compressed_indexer_candidate_topk + max_chunk));
-    d_kv_prefill_scratch = static_cast<__nv_bfloat16*>(
-        gpu_alloc(static_cast<size_t>(std::max(1, kv_prefill_scratch_rows)) * kv_stride * sizeof(__nv_bfloat16)));
+    const hy4_cuda::SharedAttentionShape shared{max_local_heads, cfg.kv_lora_rank, cfg.qk_rope_head_dim};
+    const size_t shared_rows = static_cast<size_t>(
+        std::max({max_swa_cap, cfg.compressed_indexer_candidate_topk + max_chunk, hy4_cuda::kMaxSharedColumns}));
+    const size_t head_rows = static_cast<size_t>(hy4_cuda::kSharedAttentionRows) * static_cast<size_t>(max_local_heads);
+    shared_buffers.queries = static_cast<__nv_bfloat16*>(gpu_alloc(head_rows * shared.stride() * sizeof(__nv_bfloat16)));
+    shared_buffers.kv = static_cast<__nv_bfloat16*>(gpu_alloc(shared_rows * shared.stride() * sizeof(__nv_bfloat16)));
+    shared_buffers.row_scale = static_cast<float*>(gpu_alloc(shared_rows * sizeof(float)));
+    shared_buffers.scores = static_cast<float*>(gpu_alloc(hy4_cuda::kSharedAttentionCells * sizeof(float)));
+    shared_buffers.high = d_fp8_deq;
+    shared_buffers.low = d_fp8_deq + hy4_cuda::kSharedAttentionCells;
+    shared_buffers.result = static_cast<float*>(gpu_alloc(head_rows * shared.rank * sizeof(float)));
+    shared_buffers.cells = hy4_cuda::kSharedAttentionCells;
+    shared_buffers.rows = hy4_cuda::kSharedAttentionRows;
+
+    if (cfg.use_compressed_indexer) {
+        const hy4_cuda::SharedRowTables tables{hy4_cuda::kSharedBlockRows, (max_seq_len + 31) / 32, hy4_cuda::kMaxSharedColumns};
+        const size_t blocks = (static_cast<size_t>(T) + tables.block_rows - 1u) / tables.block_rows;
+        d_shared_marks = static_cast<uint32_t*>(gpu_alloc(blocks * tables.words * sizeof(uint32_t)));
+        d_shared_before = static_cast<int32_t*>(gpu_alloc(blocks * tables.words * sizeof(int32_t)));
+        d_shared_list = static_cast<int32_t*>(gpu_alloc(blocks * tables.max_columns * sizeof(int32_t)));
+        d_shared_count = static_cast<int32_t*>(gpu_alloc(blocks * sizeof(int32_t)));
+        d_shared_mask = static_cast<uint32_t*>(gpu_alloc(static_cast<size_t>(T) * tables.mask_words() * sizeof(uint32_t)));
+        h_shared_count.resize(blocks);
+    }
 
     slots.resize(static_cast<size_t>(max_slots));
     for (int s = 0; s < max_slots; ++s) {
