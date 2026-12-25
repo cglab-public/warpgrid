@@ -508,6 +508,7 @@ void Hy4FlashModel::run_forward_chunk(
         if (!lw.is_swa && cfg.use_compressed_indexer && lw.idx_token_k_proj.is_valid()) {
             const int D_idx = cfg.compressed_indexer_head_dim;
             const int R = cfg.compressed_indexer_compress_ratio;
+            const hy4_cuda::Hy4IndexRope idx_rope{rope_dim, rope_theta, rope_interleaved};
             __nv_bfloat16* const* idx_token_k_by_slot = d_idx_token_k_by_slot + tbl_off;
             __nv_bfloat16* const* idx_pool_k_by_slot = d_idx_pool_k_by_slot + tbl_off;
             if (!fused_idx_k) linear_proj(T, d_norm, lw.idx_token_k_proj, d_idx_k);
@@ -520,13 +521,13 @@ void Hy4FlashModel::run_forward_chunk(
                 if (packed) {
                     hy4_cuda::hy4_indexpool_gated_pool_rows_kernel<<<T, D_idx, 0, stream>>>(
                         idx_token_k_by_slot, lw.idx_kv_proj, lw.idx_kg_proj, lw.idx_ape, lw.idx_key_norm,
-                        idx_pool_k_by_slot, rows, T, idx_token_k_cap, R, D_idx, cfg.rms_norm_eps);
+                        idx_pool_k_by_slot, rows, T, idx_token_k_cap, R, D_idx, cfg.rms_norm_eps, idx_rope);
                 } else if (g_end > g_start) {
                     hy4_cuda::hy4_indexpool_gated_pool_kernel<<<g_end - g_start, D_idx, 0, stream>>>(
                         slot.idx_token_k_cache[static_cast<size_t>(l)],
                         lw.idx_kv_proj, lw.idx_kg_proj, lw.idx_ape, lw.idx_key_norm,
                         slot.idx_pool_k_cache[static_cast<size_t>(l)],
-                        g_start, g_end - g_start, idx_token_k_cap, R, D_idx, cfg.rms_norm_eps);
+                        g_start, g_end - g_start, idx_token_k_cap, R, D_idx, cfg.rms_norm_eps, idx_rope);
                 }
                 if (end_pos > cfg.compressed_indexer_candidate_topk) {
                     linear_proj(T, d_q_a_norm, lw.idx_q_proj, d_idx_q);
@@ -536,7 +537,7 @@ void Hy4FlashModel::run_forward_chunk(
                         d_idx_q, d_idx_w, slot.idx_pool_k_cache[static_cast<size_t>(l)], idx_pool_k_by_slot,
                         d_idx_scores, d_idx_topk, T, rows,
                         cfg.compressed_indexer_num_attention_heads, D_idx, R,
-                        cfg.compressed_indexer_group_topk, cfg.compressed_indexer_candidate_topk, max_groups);
+                        cfg.compressed_indexer_group_topk, cfg.compressed_indexer_candidate_topk, max_groups, idx_rope);
                     sparse_ptr = d_idx_topk;
                     sparse_k = cfg.compressed_indexer_candidate_topk;
                 }
@@ -1123,7 +1124,8 @@ void Hy4FlashModel::run_forward_decode_m1(int32_t tok, int start_pos, int slot_i
                 slot.idx_token_k_cache[static_cast<size_t>(l)],
                 lw.idx_kv_proj, lw.idx_kg_proj, lw.idx_ape, lw.idx_key_norm,
                 slot.idx_pool_k_cache[static_cast<size_t>(l)],
-                g, 1, idx_token_k_cap, R, D_idx, cfg.rms_norm_eps);
+                g, 1, idx_token_k_cap, R, D_idx, cfg.rms_norm_eps,
+                hy4_cuda::Hy4IndexRope{cfg.qk_rope_head_dim, cfg.rope_theta_for_layer(l), cfg.mrope_interleaved});
         }
     }
 }
