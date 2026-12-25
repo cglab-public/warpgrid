@@ -268,7 +268,7 @@ CUDA_HDRS := src/dflash2/cuda/kernels.cuh src/dflash2/cuda/engine.cuh src/metal/
 DEEPSEEK_CUDA_HDRS := src/cuda/kernels_gguf.cuh src/cuda/kernels_exl3.cuh src/cuda/kernels_fitq.cuh src/cuda/deepseek_v41_cuda.hpp src/cuda/deepseek_v41_vision.cuh src/cuda/ds_slot_state_io.cuh src/deepseek_config.hpp src/deepseek_profile.hpp src/deepseek_server.hpp src/ds_tp_comm.hpp src/engram.hpp src/gguf.hpp src/gguf_iq_tables.hpp src/model_backend.hpp
 NEMOCHONK_CUDA_HDRS := src/models/nemochonk/cuda/model.hpp src/models/nemochonk/cuda/kernels.cuh src/models/nemochonk/cuda/dsa_kernels.cuh src/models/nemochonk/cuda/dflash2.cuh
 GLM_LOOP_CUDA_HDRS := src/models/glm_loop/cuda/model.hpp
-HY4_FLASH_CUDA_HDRS := src/models/hy4_flash/cuda/model.hpp src/models/hy4_flash/cuda/kernels.cuh src/models/hy4_flash/cuda/loader.cuh src/models/hy4_flash/cuda/dfly_kernels.cuh src/models/hy4_flash/cuda/dfly_loader.cuh src/models/hy4_flash/cuda/dfly.cuh src/models/hy4_flash/cuda/batch.cuh
+HY4_FLASH_CUDA_HDRS := src/models/hy4_flash/cuda/model.hpp src/models/hy4_flash/cuda/kernels.cuh src/models/hy4_flash/cuda/loader.cuh src/models/hy4_flash/cuda/dfly_kernels.cuh src/models/hy4_flash/cuda/dfly_loader.cuh src/models/hy4_flash/cuda/dfly.cuh src/models/hy4_flash/cuda/batch.cuh src/models/hy4_flash/cuda/fitq2_kernels.cuh
 CUDA_HDRS += $(DEEPSEEK_CUDA_HDRS) $(NEMOCHONK_CUDA_HDRS) $(GLM_LOOP_CUDA_HDRS) $(HY4_FLASH_CUDA_HDRS)
 
 all: $(TARGET)
@@ -300,10 +300,13 @@ tests/test_cuda_deepseek_vision: tests/test_cuda_deepseek_vision.cu src/cuda/dee
 tests/test_hy4_flash_batch_cuda: tests/test_hy4_flash_batch_cuda.cu tests/hy4_engram_golden.hpp src/models/hy4_flash/reference.hpp src/models/hy4_flash/config.hpp src/models/hy4_flash/cuda/kernels.cuh src/models/hy4_flash/cuda/dfly_kernels.cuh src/cuda/quant_skeleton.cuh
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_hy4_flash_batch_cuda.cu -o tests/test_hy4_flash_batch_cuda $(LDFLAGS)
 
+tests/test_hy4_flash_fitq2_cuda: tests/test_hy4_flash_fitq2_cuda.cu tests/hy4_fitq2_fixture.hpp src/cuda/kernels_fitq.cu src/cuda/kernels_fitq.cuh src/cuda/quant_skeleton.cuh src/models/hy4_flash/cuda/fitq2_kernels.cuh src/models/hy4_flash/fitq2_layout.hpp src/models/hy4_flash/reference.hpp src/fitq2_format.hpp src/fitq2_loader.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_hy4_flash_fitq2_cuda.cu src/cuda/kernels_fitq.cu -o tests/test_hy4_flash_fitq2_cuda $(LDFLAGS)
+
 tests/test_nemochonk_cuda: tests/test_nemochonk_cuda.cu $(DFLASH2_CUDA_SRCS) src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu src/models/nemochonk/cuda/dflash2.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/kernels.cuh src/cuda/kernels_exl3.cu src/cuda/kernels_exl3.cuh $(NEMOCHONK_CUDA_HDRS) src/dflash2/cuda/kernels.cuh src/dflash2/cuda/engine.cuh src/dflash2/config.hpp src/models/nemochonk/config.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_nemochonk_cuda.cu $(DFLASH2_CUDA_SRCS) src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu src/models/nemochonk/cuda/dflash2.cu src/models/inkling/cuda/kernels.cu src/cuda/kernels_exl3.cu -o tests/test_nemochonk_cuda $(LDFLAGS)
 
-test: tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_cuda_fitq2_kernels tests/test_nemochonk_cuda tests/test_cuda_deepseek_vision tests/test_hy4_flash_batch_cuda
+test: tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_cuda_fitq2_kernels tests/test_nemochonk_cuda tests/test_cuda_deepseek_vision tests/test_hy4_flash_batch_cuda tests/test_hy4_flash_fitq2_cuda
 	./tests/test_host
 	./tests/test_dflash2_cuda
 	./tests/test_cuda_gguf_kernels
@@ -311,6 +314,7 @@ test: tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests
 	./tests/test_nemochonk_cuda
 	./tests/test_cuda_deepseek_vision
 	./tests/test_hy4_flash_batch_cuda
+	./tests/test_hy4_flash_fitq2_cuda
 
 tests/test_spec10b_qwen4_3tier: tests/test_spec10b_qwen4_3tier.cpp src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/models/qwen4/qwen4_tier_pool.hpp src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/safetensors.hpp src/json.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) -x cu tests/test_spec10b_qwen4_3tier.cpp src/models/qwen4/cuda/kernels.cu -o tests/test_spec10b_qwen4_3tier $(LDFLAGS)
