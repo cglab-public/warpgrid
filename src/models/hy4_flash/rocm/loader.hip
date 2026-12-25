@@ -44,6 +44,7 @@ Hy4RocmImage::~Hy4RocmImage() {
 }
 
 Hy4FlashModel::~Hy4FlashModel() {
+    report_stages();
     if (stream_ != nullptr) (void)hipStreamSynchronize(stream_);
     image_cache_.clear();
     slots_.clear();
