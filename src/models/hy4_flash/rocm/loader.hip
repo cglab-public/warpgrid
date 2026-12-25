@@ -98,6 +98,7 @@ void* Hy4FlashModel::table_alloc(size_t bytes) {
         vram_bytes_ += bytes;
         return p;
     }
+    hy4_rocm::check_host_memory(bytes + kTablePiece, read_mem_available_bytes());
     fprintf(stderr, "[hy4_flash] placing a %.2f GiB Engram table in GTT\n", static_cast<double>(bytes) / kGiB);
     return gtt_alloc(bytes);
 }
@@ -523,9 +524,27 @@ void Hy4FlashModel::plan_runtime(const fitq2::Fitq2Manifest& manifest) {
     if (plan.resident > free_bytes + weights.engram_tables) {
         throw std::runtime_error("Hy4Flash: the model and its KV cache do not fit; lower --max-seq-len or --max-slots");
     }
-    const size_t vram = free_bytes > kVramReserve ? free_bytes - kVramReserve : 0u;
-    const size_t spill = plan.resident > vram ? plan.resident - vram : 0u;
-    hy4_rocm::check_host_memory(scratch_bytes_ + io.used + spill, read_mem_available_bytes());
+    std::vector<size_t> tables;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (cfg.engram_index_for_layer(l) < 0) continue;
+        const auto table = hy4_fitq2::engram_table(manifest, cfg, l);
+        tables.push_back(static_cast<size_t>(table.rows) * table.row_bytes);
+        tables.push_back(static_cast<size_t>(table.rows) * sizeof(uint16_t));
+    }
+    const size_t others = plan.resident - weights.engram_tables;
+    const size_t table_vram = free_bytes > others ? free_bytes - others : 0u;
+    std::vector<size_t> expert_bytes(static_cast<size_t>(cfg.num_hidden_layers));
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (cfg.is_dense_layer(l)) continue;
+        for (int e = 0; e < cfg.n_routed_experts; ++e) {
+            for (const auto& name : {hy4_fitq2::expert_gate_up_name(l, e), hy4_fitq2::expert_down_name(l, e)}) {
+                expert_bytes[static_cast<size_t>(l)] += hy4_fitq2::record_payload_bytes(hy4_fitq2::require_record(manifest, name));
+            }
+        }
+    }
+    const size_t weight_buffers = std::max(2u * weights.embed, *std::max_element(expert_bytes.begin(), expert_bytes.end()));
+    const size_t table_phase = hy4_rocm::host_table_bytes(tables, table_vram, kVramReserve) + kTablePiece;
+    hy4_rocm::check_host_memory(scratch_bytes_ + io.used + std::max(weight_buffers, table_phase), read_mem_available_bytes());
 }
 
 void Hy4FlashModel::allocate_runtime() {

@@ -252,6 +252,7 @@ void test_splice() {
 }
 
 int main() {
+    if (hy4_rocm_test::skip_device("Hy4Flash ROCm vision")) return 0;
     test_tiny_tower_against_upstream();
     test_real_width_block();
     test_splice();

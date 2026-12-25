@@ -975,6 +975,7 @@ void test_row_helpers() {
 }
 
 int main() {
+    if (hy4_rocm_test::skip_device("Hy4Flash ROCm kernels")) return 0;
     test_row_helpers();
     test_rmsnorm();
     test_linear();

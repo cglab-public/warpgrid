@@ -75,26 +75,41 @@ void test_rollback(size_t length) {
     std::vector<Logits> want;
     const Ids gen = decode(prefill(ids, 0), P, 12, 0, &want);
     Ids want_drafts(5);
-    if (g_model.dfly_active()) {
-        Ids kept(ids);
-        kept.insert(kept.end(), gen.begin(), gen.begin() + 3);
-        prefill(kept, 0);
-        g_model.draft_tokens(gen[3], P + 3, 5, want_drafts.data(), 0);
-    }
+    Ids kept(ids);
+    kept.insert(kept.end(), gen.begin(), gen.begin() + 3);
+    prefill(kept, 0);
+    g_model.draft_tokens(gen[3], P + 3, 5, want_drafts.data(), 0);
     prefill(ids, 0);
     Ids block(8);
     for (int i = 0; i < 8; ++i) block[static_cast<size_t>(i)] = i < 3 ? gen[static_cast<size_t>(i)] : (gen[static_cast<size_t>(i)] + 1000) % 100000;
     Ids out(8);
     g_model.forward_verify_greedy(block.data(), 8, P, out.data(), 0);
     check(("verify accepts the true prefix" + at).c_str(), out[0] == gen[1] && out[1] == gen[2] && out[2] == gen[3]);
-    if (g_model.dfly_active()) {
-        Ids drafts(5);
-        g_model.draft_tokens(gen[3], P + 3, 5, drafts.data(), 0);
-        check(("drafts after a rollback equal drafts after a prefill" + at).c_str(), drafts == want_drafts);
-    }
+    Ids drafts(5);
+    g_model.draft_tokens(gen[3], P + 3, 5, drafts.data(), 0);
+    check(("drafts after a rollback equal drafts after a prefill" + at).c_str(), drafts == want_drafts);
     bool equal = true;
     for (int i = 3; i < 12; ++i) equal = same(step(gen[static_cast<size_t>(i)], P + i, 0), want[static_cast<size_t>(i)]) && equal;
     check(("decode after a rollback equals plain decode" + at).c_str(), equal);
+}
+
+/** Checks over 24 positions that the target accepts a third of the first drafts, and more than repeating the anchor gives. */
+void test_drafts_are_accepted(size_t length) {
+    constexpr int kSteps = 24;
+    const Ids ids = text_ids(7, length);
+    Logits logits = prefill(ids, 0);
+    int accepted = 0, repeated = 0;
+    for (int i = 0; i < kSteps; ++i) {
+        const int pos = static_cast<int>(ids.size()) + i;
+        const int32_t anchor = argmax(logits);
+        int32_t draft = -1;
+        g_model.draft_tokens(anchor, pos, 1, &draft, 0);
+        logits = step(anchor, pos, 0);
+        accepted += draft == argmax(logits);
+        repeated += anchor == argmax(logits);
+    }
+    printf("first drafts at %zu tokens: %d of %d accepted, repeating the anchor gives %d\n", ids.size(), accepted, kSteps, repeated);
+    check(("the target accepts drafts at " + std::to_string(ids.size()) + " tokens").c_str(), 3 * accepted >= kSteps && accepted > repeated);
 }
 
 void test_slot_reuse_and_batches() {
@@ -122,7 +137,6 @@ void test_slot_reuse_and_batches() {
 }
 
 void test_images() {
-    if (!g_model.has_vision()) return;
     const auto solid = [](uint8_t r, uint8_t g, uint8_t b) {
         std::vector<uint8_t> rgb;
         for (int i = 0; i < 224 * 224; ++i) rgb.insert(rgb.end(), {r, g, b});
@@ -166,9 +180,13 @@ int main(int argc, char** argv) {
     g_tok.set_chat_template(ink::Tokenizer::ChatTemplate::Hy4Flash);
     g_model.draft_k = 7;
     g_model.load(argv[1], 8192, 1024, 4);
+    check("drafter and vision tower are loaded", g_model.dfly_active() && g_model.has_vision());
+    if (hy4_rocm_test::g_fail > 0) return hy4_rocm_test::summary("Hy4Flash ROCm model with real weights");
     test_prefill_matches_decode();
     test_rollback(600);
     test_rollback(3000);
+    test_drafts_are_accepted(600);
+    test_drafts_are_accepted(3000);
     test_slot_reuse_and_batches();
     test_images();
     return hy4_rocm_test::summary("Hy4Flash ROCm model with real weights");

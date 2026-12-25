@@ -1,5 +1,6 @@
 #pragma once
 #include "models/hy4_flash/rocm/kernels.hpp"
+#include "models/hy4_flash/rocm/load_checks.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -133,6 +134,21 @@ struct RowSet {
     RowSet(std::vector<int32_t> p, std::vector<int32_t> s) : pos(p), slot(s), d_pos(p), d_slot(s) {}
     ink::hy4_rocm::Hy4Rows view() const { return {d_pos.d, d_slot.d, static_cast<int>(pos.size()), nullptr}; }
 };
+
+/** Returns true and prints the reason when this GPU cannot run the Hy4.1-flash kernels. */
+inline bool skip_device(const char* suite) {
+    int device = 0;
+    hipDeviceProp_t properties{};
+    HIP_OK(hipGetDevice(&device));
+    HIP_OK(hipGetDeviceProperties(&properties, device));
+    try {
+        ink::hy4_rocm::check_device(properties.gcnArchName, properties.warpSize);
+    } catch (const std::exception& e) {
+        printf("[SKIP] %s: %s\n", suite, e.what());
+        return true;
+    }
+    return false;
+}
 
 /** Prints the totals and returns the process exit code. */
 inline int summary(const char* suite) {

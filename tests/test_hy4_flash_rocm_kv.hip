@@ -199,6 +199,7 @@ void test_indexpool_token_ring() {
 }
 
 int main() {
+    if (hy4_rocm_test::skip_device("Hy4Flash ROCm KV")) return 0;
     test_ring_prep_and_attention();
     test_fp8_prep();
     test_fp8_attention();

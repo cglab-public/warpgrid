@@ -18576,6 +18576,7 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_fitq2_moe_layer_packs_from_archive", test_hy4_flash_fitq2_moe_layer_packs_from_archive);
     run_test("hy4_flash_rocm_accepts_only_gfx11", test_hy4_flash_rocm_accepts_only_gfx11);
     run_test("hy4_flash_rocm_rejects_wrong_payload_sizes", test_hy4_flash_rocm_rejects_wrong_payload_sizes);
+    run_test("hy4_flash_rocm_places_whole_tables", test_hy4_flash_rocm_places_whole_tables);
     run_test("hy4_flash_rocm_reports_missing_system_memory", test_hy4_flash_rocm_reports_missing_system_memory);
     run_test("hy4_flash_vision_config_parses_checkpoint", test_hy4_flash_vision_config_parses_checkpoint);
     run_test("hy4_flash_vision_config_rejects_other_towers", test_hy4_flash_vision_config_rejects_other_towers);

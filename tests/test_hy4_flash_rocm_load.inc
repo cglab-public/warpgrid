@@ -35,11 +35,23 @@ static void test_hy4_flash_rocm_rejects_wrong_payload_sizes() {
     EXPECT_TRUE(error_with(words, 16, 7).find("norm.data has") != std::string::npos);
 }
 
+static void test_hy4_flash_rocm_places_whole_tables() {
+    const auto host = [](const std::vector<size_t>& tables, size_t vram) {
+        return ink::hy4_rocm::host_table_bytes(tables, vram, 10u);
+    };
+    EXPECT_EQ(host({100u, 5u}, 200u), static_cast<size_t>(0));
+    EXPECT_EQ(host({100u, 5u}, 109u), static_cast<size_t>(100));
+    EXPECT_EQ(host({100u, 5u}, 110u), static_cast<size_t>(100));
+    EXPECT_EQ(host({100u, 5u}, 111u), static_cast<size_t>(5));
+    EXPECT_EQ(host({100u, 5u, 100u}, 130u), static_cast<size_t>(100));
+    EXPECT_EQ(host({100u, 5u}, 8u), static_cast<size_t>(105));
+}
+
 static void test_hy4_flash_rocm_reports_missing_system_memory() {
     constexpr size_t kMiB = size_t{1} << 20;
     EXPECT_EQ(hy4_fitq2_error([&] { ink::hy4_rocm::check_host_memory(500u * kMiB, 500u * kMiB); }), std::string());
     EXPECT_EQ(hy4_fitq2_error([&] { ink::hy4_rocm::check_host_memory(500u * kMiB, 0u); }), std::string());
     const std::string err = hy4_fitq2_error([] { ink::hy4_rocm::check_host_memory(700u * kMiB, 300u * kMiB); });
-    EXPECT_TRUE(err.find("need 700 MiB") != std::string::npos);
+    EXPECT_TRUE(err.find("needs 700 MiB") != std::string::npos);
     EXPECT_TRUE(err.find("300 MiB are available") != std::string::npos);
 }
