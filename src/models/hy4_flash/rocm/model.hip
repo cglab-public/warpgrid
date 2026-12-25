@@ -335,24 +335,12 @@ void Hy4FlashModel::attention_block(int l, Hy4Rows rows, int max_end) {
     mark("indexpool");
     linear(a.q_b, s_.q_a, T, s_.q_b, nullptr, 0u, dims.ld_q);
     mark("attn_q_b");
-    const int dense = run_slot_ < 0 ? 0 : (sparse == nullptr ? T : std::clamp(topk - run_pos_, 0, T));
-    const int lead = dense > 16 ? dense : 0;
-    const size_t skip = static_cast<size_t>(lead);
-    const Hy4Rows rest{rows.d_pos + skip, rows.d_slot + skip, T - lead, rows.d_rope_thw + 3u * skip};
-    Bf16* const rest_q = s_.q_mla + skip * static_cast<size_t>(dims.heads * (dims.kv_rank + dims.rope_dim));
-    launch_hy4_mla_absorb_q(s_.q_b, a.kv_b, s_.q_mla, {rows.d_pos, rows.d_slot, lead, rows.d_rope_thw}, dims, stream_, true);
-    launch_hy4_mla_absorb_q(s_.q_b + skip * dims.ld_q, a.kv_b, rest_q, rest, dims, stream_);
-    mark("attn_absorb");
     const int window = w.swa ? cfg.sliding_window : 0;
     const int max_keys = std::min(max_end, w.swa ? window : (sparse != nullptr ? topk : max_end));
     const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(dims.qk_nope + dims.rope_dim));
-    launch_hy4_mla_attn_run(
-        s_.q_mla, kv_views_[static_cast<size_t>(l)] + std::max(run_slot_, 0), a.sink, s_.run_keys, s_.run_keys_bytes, s_.scores,
-        kHy4RocmScoreFloats, s_.attn_lat, run_pos_, lead, dims, window, softmax_scale, stream_, stage_hook());
-    launch_hy4_mla_attn(
-        rest_q, kv_views_[static_cast<size_t>(l)], a.sink, sparse != nullptr ? sparse + skip * static_cast<size_t>(topk) : nullptr, s_.scores,
-        kHy4RocmScoreFloats, s_.attn_lat + skip * dims.ld_lat, rest, dims, window, sparse != nullptr ? topk : 0, max_keys, softmax_scale,
-        stream_, stage_hook());
+    launch_hy4_mla_absorb_and_attn(
+        s_.q_b, a.kv_b, s_.q_mla, kv_views_[static_cast<size_t>(l)], a.sink, sparse, s_.run_keys, s_.run_keys_bytes, s_.scores,
+        kHy4RocmScoreFloats, s_.attn_lat, rows, run_slot_, run_pos_, dims, window, topk, max_keys, softmax_scale, stream_, stage_hook());
     linear_norm(a.gate, T, s_.attn_gate, dims.ld_v);
     mark("attn_gate");
     launch_hy4_mla_unabsorb_v_gate(s_.attn_lat, a.kv_b, s_.attn_gate, s_.attn_v, T, dims, stream_);

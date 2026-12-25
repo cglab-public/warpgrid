@@ -415,5 +415,33 @@ void launch_hy4_mla_attn_run(
     }
 }
 
+void launch_hy4_mla_absorb_and_attn(
+    const Bf16* q_b, const Bf16* kv_b, Bf16* q_mla, const Hy4KvView* d_views, const float* sink, const int32_t* sparse_topk,
+    void* key_scratch, size_t key_scratch_bytes, float* scores, size_t scores_floats, Bf16* attn_lat, Hy4Rows rows, int run_slot,
+    int run_pos, const Hy4MlaDims& dims, int sliding_window, int sparse_k, int max_keys, float softmax_scale, hipStream_t stream,
+    Hy4StageHook stage) {
+    const int visible = sparse_topk == nullptr ? rows.T : std::clamp(sparse_k - run_pos, 0, rows.T);
+    const int lead = run_slot >= 0 && visible > 16 ? visible : 0;
+    const size_t skip = static_cast<size_t>(lead);
+    const size_t heads = static_cast<size_t>(dims.heads);
+    const size_t ld_q = dims.ld_q > 0u ? dims.ld_q : heads * static_cast<size_t>(dims.qk_nope + dims.rope_dim);
+    const size_t ld_lat = dims.ld_lat > 0u ? dims.ld_lat : heads * static_cast<size_t>(dims.kv_rank);
+    const Hy4Rows first{rows.d_pos, rows.d_slot, lead, rows.d_rope_thw};
+    const Hy4Rows rest{
+        rows.d_pos + skip, rows.d_slot + skip, rows.T - lead, rows.d_rope_thw != nullptr ? rows.d_rope_thw + 3u * skip : nullptr};
+    Bf16* const rest_q = q_mla + skip * heads * static_cast<size_t>(dims.kv_rank + dims.rope_dim);
+    launch_hy4_mla_absorb_q(q_b, kv_b, q_mla, first, dims, stream, true);
+    launch_hy4_mla_absorb_q(q_b + skip * ld_q, kv_b, rest_q, rest, dims, stream);
+    stage("attn_absorb");
+    if (lead > 0) {
+        launch_hy4_mla_attn_run(
+            q_mla, d_views + run_slot, sink, key_scratch, key_scratch_bytes, scores, scores_floats, attn_lat, run_pos, lead, dims,
+            sliding_window, softmax_scale, stream, stage);
+    }
+    launch_hy4_mla_attn(
+        rest_q, d_views, sink, sparse_topk != nullptr ? sparse_topk + skip * static_cast<size_t>(sparse_k) : nullptr, scores, scores_floats,
+        attn_lat + skip * ld_lat, rest, dims, sliding_window, sparse_topk != nullptr ? sparse_k : 0, max_keys, softmax_scale, stream, stage);
+}
+
 }
 }

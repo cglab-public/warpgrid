@@ -158,6 +158,17 @@ void launch_hy4_mla_attn_run(
     size_t scores_floats, __hip_bfloat16* attn_lat, int run_pos, int T, const Hy4MlaDims& dims, int sliding_window,
     float softmax_scale, hipStream_t stream, Hy4StageHook stage = {});
 
+/**
+ * Absorbs the queries and runs the attention of one layer. `run_slot` is the slot whose consecutive positions from `run_pos` the rows
+ * are, or negative. The rows of such a run that see at most `sparse_k` keys, or all of them when `sparse_topk` is null, go through
+ * `launch_hy4_mla_attn_run` if there are more than 16. The others go through `launch_hy4_mla_attn`; `sparse_topk` is `[T, sparse_k]`.
+ */
+void launch_hy4_mla_absorb_and_attn(
+    const __hip_bfloat16* q_b, const __hip_bfloat16* kv_b, __hip_bfloat16* q_mla, const Hy4KvView* d_views, const float* sink, const int32_t* sparse_topk,
+    void* key_scratch, size_t key_scratch_bytes, float* scores, size_t scores_floats, __hip_bfloat16* attn_lat, Hy4Rows rows, int run_slot,
+    int run_pos, const Hy4MlaDims& dims, int sliding_window, int sparse_k, int max_keys, float softmax_scale, hipStream_t stream,
+    Hy4StageHook stage = {});
+
 /** Expands `attn_lat` through `W_UV` and multiplies by `sigmoid(gate)` when `gate` is given. */
 void launch_hy4_mla_unabsorb_v_gate(
     const __hip_bfloat16* attn_lat, const __hip_bfloat16* kv_b, const __hip_bfloat16* gate, __hip_bfloat16* attn_v,

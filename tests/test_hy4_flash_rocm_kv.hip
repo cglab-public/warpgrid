@@ -225,6 +225,88 @@ bool equal_but_for_rounding(const std::vector<Bf16>& want, const std::vector<Bf1
     return false;
 }
 
+/** A chunk that starts below the sparse limit must give what its rows give one by one, on both sides of the limit. */
+void test_chunk_over_the_sparse_limit_agrees_with_single_rows() {
+    struct Case {
+        int heads, run_pos, T, sparse_k, qk_nope, rope_dim, v_dim, kv_rank;
+        bool fp8, run;
+        uint32_t gap;
+    };
+    bool same = true;
+    for (const Case& c :
+         {Case{32, 1500, 1024, 2048, 192, 64, 256, 512, true, true, 64}, Case{5, 60, 140, 128, 48, 32, 64, 128, false, true, 24},
+          Case{5, 112, 80, 128, 48, 32, 64, 128, true, true, 0}, Case{5, 111, 80, 128, 48, 32, 64, 128, true, true, 0},
+          Case{5, 128, 70, 128, 48, 32, 64, 128, true, true, 8}, Case{5, 60, 68, 128, 48, 32, 64, 128, true, true, 8},
+          Case{5, 60, 140, 128, 48, 32, 64, 128, true, false, 24}}) {
+        Hy4MlaDims dims;
+        dims.heads = c.heads;
+        dims.qk_nope = c.qk_nope;
+        dims.rope_dim = c.rope_dim;
+        dims.v_dim = c.v_dim;
+        dims.kv_rank = c.kv_rank;
+        const int third = c.rope_dim / 6;
+        dims.rope_sections[0] = c.rope_dim / 2 - 2 * third;
+        dims.rope_sections[1] = dims.rope_sections[2] = third;
+        dims.ld_q = static_cast<uint32_t>(c.heads * (c.qk_nope + c.rope_dim)) + c.gap;
+        dims.ld_lat = static_cast<uint32_t>(c.heads * c.kv_rank) + c.gap;
+        const size_t T = static_cast<size_t>(c.T), heads = static_cast<size_t>(c.heads), rank = static_cast<size_t>(c.kv_rank);
+        const size_t topk = static_cast<size_t>(c.sparse_k), stride = static_cast<size_t>(c.kv_rank + c.rope_dim);
+        const size_t cells = static_cast<size_t>(c.run_pos + c.T);
+        std::vector<uint8_t> codes(cells * stride);
+        for (uint8_t& v : codes) {
+            v = static_cast<uint8_t>(g_rng());
+            if ((v & 0x7Fu) == 0x7Fu) v ^= 1u;
+        }
+        std::vector<float> h_scale(cells * 2u);
+        std::uniform_real_distribution<float> scale_dist(0.0005f, 0.004f);
+        for (float& v : h_scale) v = scale_dist(g_rng);
+        Buf<uint8_t> fp8(codes);
+        Buf<float> scale(h_scale), sink(normal(heads, 1.0f));
+        In bf16(normal(cells * stride, 0.2f)), q_b(normal(T * dims.ld_q, 0.7f));
+        In kv_b(normal(heads * static_cast<size_t>(c.qk_nope + c.v_dim) * rank, 0.05f));
+        const Hy4KvView view = c.fp8 ? Hy4KvView{nullptr, fp8.d, scale.d, 0} : Hy4KvView{bf16.d.d, nullptr, nullptr, 0};
+        Buf<Hy4KvView> views(std::vector<Hy4KvView>{Hy4KvView{}, view});
+        std::vector<int32_t> pos(T), h_thw(3u * T), h_topk(T * topk, -1);
+        for (size_t t = 0u; t < T; ++t) {
+            pos[t] = c.run_pos + static_cast<int>(t);
+            for (size_t axis = 0u; axis < 3u; ++axis) h_thw[3u * t + axis] = static_cast<int32_t>((g_rng() % 97u) + 7u * t);
+            std::vector<int32_t> all(static_cast<size_t>(pos[t] + 1));
+            for (size_t i = 0u; i < all.size(); ++i) all[i] = static_cast<int32_t>(i);
+            std::shuffle(all.begin(), all.end(), g_rng);
+            std::copy_n(all.begin(), std::min(all.size(), topk), h_topk.begin() + t * topk);
+        }
+        RowSet set(pos, std::vector<int32_t>(T, 1));
+        Buf<int32_t> thw(h_thw), sparse(h_topk);
+        const Hy4Rows rows{set.d_pos.d, set.d_slot.d, c.T, thw.d};
+        Buf<Bf16> q_mla(heads * T * stride);
+        const std::vector<float> zeros(T * dims.ld_lat, 0.0f);
+        In want(zeros), got(zeros);
+        Buf<char> scratch(hy4_run_scratch_bytes(c.sparse_k, dims));
+        Buf<float> scores(heads * 64u * (topk + 96u) * 3u / 2u);
+        for (size_t t = 0u; t < T; ++t) {
+            const Hy4Rows one{rows.d_pos + t, rows.d_slot + t, 1, rows.d_rope_thw + 3u * t};
+            launch_hy4_mla_absorb_q(q_b.d.d + t * dims.ld_q, kv_b.d.d, q_mla.d, one, dims, nullptr);
+            launch_hy4_mla_attn(
+                q_mla.d, views.d, sink.d, sparse.d + t * topk, scores.d, scores.n, want.d.d + t * dims.ld_lat, one, dims, 0, c.sparse_k,
+                std::min(pos[t] + 1, c.sparse_k), 1.0f / 16.0f, nullptr);
+            (void)hipDeviceSynchronize();
+        }
+        launch_hy4_mla_absorb_and_attn(
+            q_b.d.d, kv_b.d.d, q_mla.d, views.d, sink.d, sparse.d, scratch.d, scratch.n, scores.d, scores.n, got.d.d, rows,
+            c.run ? 1 : -1, c.run_pos, dims, 0, c.sparse_k, std::min(c.run_pos + c.T, c.sparse_k), 1.0f / 16.0f, nullptr);
+        const auto w = want.d.get(), g = got.d.get();
+        std::vector<Bf16> w_rows, g_rows;
+        for (size_t t = 0u; t < T; ++t) {
+            w_rows.insert(w_rows.end(), w.begin() + t * dims.ld_lat, w.begin() + t * dims.ld_lat + heads * rank);
+            g_rows.insert(g_rows.end(), g.begin() + t * dims.ld_lat, g.begin() + t * dims.ld_lat + heads * rank);
+        }
+        const bool agrees = equal_but_for_rounding(w_rows, g_rows, rank);
+        if (!agrees) printf("  %d heads, start %d, %d rows, limit %d: different values\n", c.heads, c.run_pos, c.T, c.sparse_k);
+        same = agrees && same;
+    }
+    check("hy4_mla_chunk_over_the_sparse_limit_agrees_with_single_rows", same);
+}
+
 /** A prefill chunk must give what its rows give one by one, for every window, start and cache format. */
 void test_run_attention_agrees_with_single_rows() {
     struct Case {
@@ -422,6 +504,7 @@ int main() {
     test_fp8_attention();
     test_indexpool_token_ring();
     test_run_attention_agrees_with_single_rows();
+    test_chunk_over_the_sparse_limit_agrees_with_single_rows();
     test_attention_takes_its_sizes_from_the_arguments();
     test_attention_rows_agree_across_the_key_limit();
     return hy4_rocm_test::summary("Hy4Flash ROCm KV");
