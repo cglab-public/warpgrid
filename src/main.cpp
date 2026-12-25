@@ -3693,6 +3693,7 @@ int main(int argc, char** argv) {
                 int pos = static_cast<int>(prompt_ids.size());
                 std::vector<int32_t> gen;
                 gen.push_back(next_tok);
+                hmodel.reset_profile();
                 auto td0 = std::chrono::steady_clock::now();
                 int spec_steps = 0;
                 int spec_drafted = 0;
@@ -3753,6 +3754,7 @@ int main(int argc, char** argv) {
                             static_cast<int>(gen.size()), ds, gen.size() / std::max(ds, 1e-9));
                 }
                 printf("%s\n", tok.decode(gen).c_str());
+                if (profile_mode) hmodel.print_profile();
                 hmodel.shutdown_tp_workers();
                 return 0;
             }

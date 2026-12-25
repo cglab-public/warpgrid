@@ -216,8 +216,8 @@ std::vector<int32_t> answer(ink::Hy4FlashModel& model, const ink::Tokenizer& tok
  * directory of vision reference files, `WARPGRID_HY4_CHATS` a directory of chat requests, `WARPGRID_HY4_TEXT` a text
  * file to score, `WARPGRID_HY4_ANSWERS` an output directory for token ids and top-10 logits of each answer, and
  * `WARPGRID_HY4_TRACE` an output directory for layer
- * traces of the first chat and of 3000 tokens of the text. Unset paths skip
- * their checks.
+ * traces of the first chat and of 3000 tokens of the text. `WARPGRID_HY4_KV=bf16` stores the KV cache in
+ * BF16. Unset paths skip their checks.
  */
 int main() {
     const std::string dir = env("WARPGRID_HY4_MODEL"), refs = env("WARPGRID_HY4_VIT_REF"), chats = env("WARPGRID_HY4_CHATS");
@@ -231,6 +231,7 @@ int main() {
         tok.load(dir + "/tokenizer.json");
         tok.set_chat_template(ink::Tokenizer::ChatTemplate::Hy4Flash);
         ink::Hy4FlashModel model;
+        model.kv_fp8 = env("WARPGRID_HY4_KV") != "bf16";
         model.load(dir, 16384, 1024, 2);
         if (!refs.empty()) check_vision(model, refs);
         if (!chats.empty()) {

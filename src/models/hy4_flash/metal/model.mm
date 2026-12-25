@@ -255,6 +255,7 @@ struct Hy4FlashModel::Impl {
     int max_groups = 0;
     int token_cap = 0;
     int n_slots = 0;
+    bool kv_fp8 = true;
     bool dfly_loaded = false;
     bool vit_loaded = false;
 
@@ -329,11 +330,13 @@ struct Hy4FlashModel::Impl {
                                      (err != nil ? err.localizedDescription.UTF8String : "unknown"));
         }
         serial = std::getenv("WARPGRID_HY4_SERIAL") != nullptr;
-        profile = std::getenv("WARPGRID_HY4_PROFILE") != nullptr;
     }
 
-    id<MTLComputePipelineState> pso(const char* name, int code = -1) {
-        const std::string key = code < 0 ? std::string(name) : std::string(name) + "#" + std::to_string(code);
+    /** Returns a pipeline of an attention kernel over the full-attention KV cache, for the cache's number format. */
+    id<MTLComputePipelineState> kv_pso(const char* name) { return pso(name, 0, !kv_fp8); }
+
+    id<MTLComputePipelineState> pso(const char* name, int code = -1, bool kv_bf16 = false) {
+        const std::string key = code < 0 ? std::string(name) : std::string(name) + "#" + std::to_string(code) + (kv_bf16 ? "b" : "");
         const auto it = psos.find(key);
         if (it != psos.end()) return it->second;
         NSError* err = nil;
@@ -346,6 +349,8 @@ struct Hy4FlashModel::Impl {
             const uint32_t v = static_cast<uint32_t>(code);
             [values setConstantValue:&v type:MTLDataTypeUInt atIndex:20];
             [values setConstantValue:&v type:MTLDataTypeUInt atIndex:21];
+            const uint32_t format = kv_bf16 ? 1u : 0u;
+            [values setConstantValue:&format type:MTLDataTypeUInt atIndex:22];
             fn = [lib newFunctionWithName:ns constantValues:values error:&err];
         }
         id<MTLComputePipelineState> p = fn != nil ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
@@ -747,7 +752,7 @@ struct Hy4FlashModel::Impl {
         auto weights = hy4_fitq2::count_weight_bytes(archive.manifest());
         weights.engram_tables = 0u;
         hy4_fitq2::MemoryRequest rq;
-        rq.kv_bytes_per_slot = cfg.kv_cache_bytes_per_slot(max_seq, max_rows, true);
+        rq.kv_bytes_per_slot = cfg.kv_cache_bytes_per_slot(max_seq, max_rows, kv_fp8);
         rq.slots = n_slots;
         rq.scratch_bytes = scratch;
         rq.usable_bytes = static_cast<size_t>(dev.recommendedMaxWorkingSetSize);
@@ -853,7 +858,7 @@ struct Hy4FlashModel::Impl {
         const size_t S = static_cast<size_t>(n_slots), D = static_cast<size_t>(cfg.compressed_indexer_head_dim);
         for (auto& w : layers) {
             const size_t rows = S * static_cast<size_t>(w.kv_cap);
-            w.kv = alloc(rows * kKvStride * (w.swa ? 2u : 1u));
+            w.kv = alloc(rows * kKvStride * (w.swa || !kv_fp8 ? 2u : 1u));
             if (w.swa) continue;
             w.kv_scale = alloc(rows * 2u * sizeof(float));
             w.idx_ring = alloc(S * static_cast<size_t>(token_cap) * D * 2u);
@@ -1069,12 +1074,14 @@ struct Hy4FlashModel::Impl {
         }
         stage("attn.in");
         rmsnorm(T, cfg.q_lora_rank, eps, b_qa, a.q_a_norm, b_qan);
-        if (w.swa) {
+        if (w.swa || !kv_fp8) {
             run(pso("hy4_mla_prep_kv_rope_bf16"), {b_kva, a.kv_a_norm, freq, axes, b_thw, b_pos, b_slot, w.kv},
                 kv_params(T, w.kv_cap, eps), g(T), 128);
         } else {
             run(pso("hy4_mla_prep_kv_rope_fp8"), {b_kva, a.kv_a_norm, freq, axes, b_thw, b_pos, b_slot, w.kv, w.kv_scale},
                 kv_params(T, w.kv_cap, eps), g(T), 128);
+        }
+        if (!w.swa) {
             run(pso("hy4_indexpool_gated_pool_bf16"),
                 {w.idx_ring, w.idx_value, w.idx_gate, w.idx_ape, w.idx_key_norm, freq, axes, b_group_thw, b_pos, b_slot, w.idx_pool},
                 IdxPoolParams{u(T), u(R), u(D), u(cfg.qk_rope_head_dim), u(token_cap), u(max_groups), eps}, g(T), 128);
@@ -1114,7 +1121,7 @@ struct Hy4FlashModel::Impl {
                 SwaAttnParams{u(T), u(a.heads), kKvRank, u(cfg.qk_rope_head_dim), u(w.kv_cap), u(cfg.sliding_window), scale},
                 g(a.heads, T), 256);
         } else {
-            run(pso("hy4_mla_attn_sparse_fp8"), {b_q, w.kv, w.kv_scale, a.sink, selected, b_pos, b_slot, b_lat},
+            run(kv_pso("hy4_mla_attn_sparse_fp8"), {b_q, w.kv, w.kv_scale, a.sink, selected, b_pos, b_slot, b_lat},
                 SparseAttnParams{u(T), u(a.heads), kKvRank, u(cfg.qk_rope_head_dim), u(w.kv_cap), u(topk), scale}, g(a.heads, T), 256);
         }
         stage(w.swa ? "attn.swa" : "attn.sparse");
@@ -1374,8 +1381,8 @@ struct Hy4FlashModel::Impl {
             const DraftJob& job = jobs[j];
             const size_t row = j * static_cast<size_t>(Q) * static_cast<size_t>(a.heads);
             const size_t kv = static_cast<size_t>(job.slot) * static_cast<size_t>(target.kv_cap);
-            run(pso("hy4_dfly_mla_attn_reuse_fp8"),
-                {Buf(b_q, row * kKvStride * 2u), Buf(target.kv, kv * kKvStride), Buf(target.kv_scale, kv * 8u),
+            run(kv_pso("hy4_dfly_mla_attn_reuse_fp8"),
+                {Buf(b_q, row * kKvStride * 2u), Buf(target.kv, kv * kKvStride * (kv_fp8 ? 1u : 2u)), Buf(target.kv_scale, kv * 8u),
                  Buf(d_kv, j * static_cast<size_t>(Q) * kKvStride * 2u), a.sink, Buf(d_reuse, j * static_cast<size_t>(Q) * width * 4u),
                  Buf(b_lat, row * kKvRank * 2u)},
                 ReuseAttnParams{u(Q), u(a.heads), kKvRank, u(cfg.qk_rope_head_dim), job.pos,
@@ -1574,7 +1581,6 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
     @autoreleasepool {
         const auto t0 = std::chrono::steady_clock::now();
         if (tp_size != 1) throw std::runtime_error("Hy4Flash Metal runs on a single device");
-        if (!kv_fp8) throw std::runtime_error("Hy4Flash Metal stores the full-attention KV cache in FP8 only");
         cfg = Hy4FlashConfig::load(model_path);
         dfly_cfg = Hy4FlashDFlyConfig::load(model_path, cfg);
         max_seq_len = max_seq;
@@ -1589,6 +1595,7 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
         Impl& m = *impl;
         m.cfg = cfg;
         m.dcfg = dfly_cfg;
+        m.kv_fp8 = kv_fp8;
         m.max_seq = max_seq_len;
         m.max_rows = max_chunk;
         m.n_slots = max_slots;
@@ -1604,6 +1611,7 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
         };
         m.vcfg = hy4_vision::parse_config(read_json("config.json"), read_json("processor_config.json"));
         m.init_device();
+        m.profile = profile_stages;
         const size_t scratch = m.allocate_scratch(true);
         m.check_memory(scratch, draft_k > 0);
         m.load_weights(draft_k > 0);
@@ -1616,9 +1624,9 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
         m.slots.assign(static_cast<size_t>(max_slots), {});
         m.commit_residency();
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        fprintf(stderr, "[hy4_flash metal] ready in %.1f s: %.2f GiB on the GPU, seq=%d slots=%d chunk=%d dfly_k=%d vision=on kv=%.2f GiB\n",
-                seconds, m.allocated / kGiB, max_seq_len, max_slots, max_chunk, draft_k,
-                static_cast<double>(cfg.kv_cache_bytes_per_slot(max_seq_len, max_chunk, true)) * max_slots / kGiB);
+        fprintf(stderr, "[hy4_flash metal] ready in %.1f s: %.2f GiB on the GPU, seq=%d slots=%d chunk=%d dfly_k=%d vision=on kv=%s %.2f GiB\n",
+                seconds, m.allocated / kGiB, max_seq_len, max_slots, max_chunk, draft_k, kv_fp8 ? "fp8" : "bf16",
+                static_cast<double>(cfg.kv_cache_bytes_per_slot(max_seq_len, max_chunk, kv_fp8)) * max_slots / kGiB);
     }
 }
 
@@ -1947,7 +1955,10 @@ void Hy4FlashModel::draft_tokens(
 
 void Hy4FlashModel::set_layer_sink(LayerSink sink) { impl->layer_sink = std::move(sink); }
 
-void Hy4FlashModel::reset_profile() { impl->stage_ms.clear(); }
+void Hy4FlashModel::reset_profile() {
+    impl->profile = profile_stages;
+    impl->stage_ms.clear();
+}
 
 void Hy4FlashModel::print_profile() const {
     double total = 0.0;

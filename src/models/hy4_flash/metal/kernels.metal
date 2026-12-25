@@ -3,6 +3,8 @@
 using namespace metal;
 
 constant uint kHy4Fitq2Code [[function_constant(21)]];
+constant uint kHy4KvFormat [[function_constant(22)]];
+constant bool kHy4KvBf16 = is_function_constant_defined(kHy4KvFormat) && kHy4KvFormat == 1u;
 constant constexpr uint kHy4MaxHc = 4u;
 constant constexpr uint kHy4KvRank = 512u;
 constant constexpr uint kHy4KvStride = 576u;
@@ -634,6 +636,12 @@ inline Hy4KvLane hy4_kv_lane_fp8(device const uchar* row, float2 scale, uint lan
     return k;
 }
 
+/** Loads row `at` of a full-attention cache: FP8 with two scales per row, or BF16 when function constant 22 is 1. */
+inline Hy4KvLane hy4_kv_lane_full(device const uchar* kv, device const float2* scales, ulong at, uint lane) {
+    if (kHy4KvBf16) return hy4_kv_lane_bf16(reinterpret_cast<device const bfloat*>(kv) + at * kHy4KvStride, lane);
+    return hy4_kv_lane_fp8(kv + at * kHy4KvStride, scales[at], lane);
+}
+
 /** Softmax-weighted running average over the KV rows visited by one simdgroup. */
 struct Hy4AttnState {
     float4 acc[4];
@@ -748,7 +756,7 @@ kernel void hy4_mla_attn_sparse_fp8(
         const int j = dense ? int(i) : ids[i];
         if (j < 0) continue;
         const ulong at = first + ulong(j);
-        const Hy4KvLane row = hy4_kv_lane_fp8(kv + at * kHy4KvStride, scales[at], lane);
+        const Hy4KvLane row = hy4_kv_lane_full(kv, scales, at, lane);
         hy4_attn_add(a, ql, row, p.softmax_scale);
     }
     hy4_attn_finish(a, sink[tg.x], out + th * kHy4KvRank, sa, sw, lane, sg, n_sg);
@@ -782,7 +790,7 @@ kernel void hy4_dfly_mla_attn_reuse_fp8(
         const int j = p.reuse_k > 0u ? ids[i] : int(i);
         if (j < 0 || j > cur) continue;
         Hy4KvLane row;
-        if (j < p.anchor_pos) row = hy4_kv_lane_fp8(kv + ulong(j) * kHy4KvStride, scales[j], lane);
+        if (j < p.anchor_pos) row = hy4_kv_lane_full(kv, scales, ulong(j), lane);
         else row = hy4_kv_lane_bf16(draft_kv + ulong(j - p.anchor_pos) * kHy4KvStride, lane);
         hy4_attn_add(a, ql, row, p.softmax_scale);
     }

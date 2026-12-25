@@ -596,7 +596,7 @@ static void test_mla_attn_sparse_and_dense_fp8() {
         attention_row_ref(q.f.data() + static_cast<size_t>(t) * heads * stride, logical[slot[t]], sink, visible, pos[t],
                           heads, kv_rank, rope_dim, scale, want.data() + static_cast<size_t>(t) * heads * kv_rank);
     }
-    auto pso = g_ctx.pso("hy4_mla_attn_sparse_fp8");
+    auto pso = g_ctx.pso_const_u32("hy4_mla_attn_sparse_fp8", 0u, 22);
     EXPECT_TRUE(pso != nil);
     auto out = g_ctx.buf(want.size() * sizeof(uint16_t));
     EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
@@ -607,6 +607,19 @@ static void test_mla_attn_sparse_and_dense_fp8() {
     const std::vector<float> got = read_bf16(out, want.size());
     const size_t row = static_cast<size_t>(heads) * kv_rank;
     for (int t = 0; t < T; ++t) EXPECT_TRUE(rel_l2(got.data() + t * row, want.data() + t * row, row) < kBf16Tol);
+
+    std::vector<uint16_t> kv_bf16;
+    for (const auto& rows : logical) {
+        for (const float v : rows) kv_bf16.push_back(f32_to_bf16(v));
+    }
+    auto pso_bf16 = g_ctx.pso_const_u32("hy4_mla_attn_sparse_fp8", 1u, 22);
+    EXPECT_TRUE(pso_bf16 != nil);
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode(enc, pso_bf16,
+               {q.buffer(), to_buffer(kv_bf16), to_buffer(kv_scale), to_buffer(sink), to_buffer(topk), to_buffer(pos), to_buffer(slot), out},
+               SparseAttnParams{3u, 4u, 512u, 64u, 1024u, 128u, scale}, MTLSizeMake(heads, T, 1), 256);
+    }));
+    EXPECT_TRUE(rel_l2(read_bf16(out, want.size()), want) < 0.02);
 }
 
 /** Pools a completed group and rotates the last 64 values of its key at the position of the group's first token. */
@@ -1079,7 +1092,7 @@ static void test_dfly_reuse_indices_and_attention_fp8() {
                                     want_dense.data(), Q, heads, anchor, kv_rank, rope_dim, scale);
 
     auto p_idx = g_ctx.pso("hy4_dfly_build_reuse_indices");
-    auto p_attn = g_ctx.pso("hy4_dfly_mla_attn_reuse_fp8");
+    auto p_attn = g_ctx.pso_const_u32("hy4_dfly_mla_attn_reuse_fp8", 0u, 22);
     EXPECT_TRUE(p_idx != nil && p_attn != nil);
     auto b_idx = g_ctx.buf(want_idx.size() * sizeof(int32_t));
     auto b_sparse = g_ctx.buf(want_sparse.size() * sizeof(uint16_t));
