@@ -1429,9 +1429,7 @@ static void test_server_chat_tool_choice_none_drops_tool_calls() {
     check_tool_choice_none(cov::chat_port(), open_call, static_cast<int>(open_call.size()), "length");
 
     auto* gemma = new ink::Tokenizer(*fx.tok);
-    gemma->set_chat_template(ink::Tokenizer::ChatTemplate::Gemma4);
-    gemma->invoke_tool_id = fx.tool_open;
-    gemma->tool_call_end_id = fx.tool_close;
+    gemma->chat_template = ink::Tokenizer::ChatTemplate::Gemma4;
     gemma->tool_response_id = cov::byte_ids(*fx.tok, "\x03").at(0);
     const int port = cov::start_server<cov::ScriptedModel>([&](int p) {
         return new ink::OpenAIServer<cov::ScriptedModel>(*fx.model, *gemma, "gemma-none", p);
