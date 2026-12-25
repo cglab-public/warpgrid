@@ -25,6 +25,7 @@ tests/test_metal_kernels
 tests/test_rocm_kernels
 tests/test_hy4_flash_rocm
 tests/test_hy4_flash_rocm_kv
+tests/bench_hy4_flash_rocm
 tests/test_hy4_flash_rocm_vision
 tests/test_hy4_flash_rocm_vision_weights
 tests/test_hy4_flash_rocm_model_weights

@@ -8,6 +8,16 @@ namespace ink {
 struct Qwen4FitqExpertDesc;
 namespace hy4_rocm {
 
+/** Reports the end of a stage inside a launcher. The default hook does nothing. */
+struct Hy4StageHook {
+    void (*fn)(void* self, const char* stage) = nullptr;
+    void* self = nullptr;
+
+    void operator()(const char* stage) const {
+        if (fn != nullptr) fn(self, stage);
+    }
+};
+
 /** Logical position and KV slot of each packed token row. `d_rope_thw[T, 3]` overrides the rotary position only. */
 struct Hy4Rows {
     const int32_t* d_pos = nullptr;
@@ -124,7 +134,7 @@ void launch_hy4_mla_absorb_q(
 void launch_hy4_mla_attn(
     const __hip_bfloat16* q_mla, const Hy4KvView* d_views, const float* sink, const int32_t* sparse_topk,
     float* scores, size_t scores_floats, __hip_bfloat16* attn_lat, Hy4Rows rows, const Hy4MlaDims& dims,
-    int sliding_window, int sparse_k, int max_keys, float softmax_scale, hipStream_t stream);
+    int sliding_window, int sparse_k, int max_keys, float softmax_scale, hipStream_t stream, Hy4StageHook stage = {});
 
 /** Expands `attn_lat` through `W_UV` and multiplies by `sigmoid(gate)` when `gate` is given. */
 void launch_hy4_mla_unabsorb_v_gate(
@@ -178,7 +188,7 @@ void launch_hy4_fitq2_latent_moe_bf16(
     const uint32_t* dn_streams, const uint16_t* dn_srow_f16, const uint32_t* dn_isigns,
     float* x_rot, float* gu_tilde, float* act_rot, float* dn_tilde, __hip_bfloat16* out,
     uint32_t T, uint32_t K_top, uint32_t D, uint32_t inter, uint32_t gu_rot_in, uint32_t dn_rot_in,
-    float swiglu_limit, hipStream_t stream);
+    float swiglu_limit, hipStream_t stream, Hy4StageHook stage = {});
 
 /**
  * Fuses each target hidden state `target_hidden[B, H]` into slot 0 of `blocks[B, Q, H]`, and into slots 1 and 2 in

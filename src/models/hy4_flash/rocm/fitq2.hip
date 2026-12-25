@@ -83,24 +83,44 @@ struct TileReader {
         }
     }
 
+    __device__ __forceinline__ void next_codes(uint2 (&out)[kColumns]) {
+        typename Decoder::TileRegs ahead[kColumns] = {};
+        tile += stride;
+        if (--left > 0u) load(ahead);
+#pragma unroll
+        for (uint32_t j = 0u; j < kColumns; ++j) {
+            out[j] = make_uint2(Decoder::decode4_u8_regs(cur[j], step0), Decoder::decode4_u8_regs(cur[j], step1));
+            cur[j] = ahead[j];
+        }
+    }
+
     __device__ __forceinline__ void next(float centre, Bf16x16 (&out)[kColumns]) {
         struct Row {
             uint2 v[4];
         };
-        typename Decoder::TileRegs ahead[kColumns] = {};
-        tile += stride;
-        if (--left > 0u) load(ahead);
+        uint2 codes[kColumns];
+        next_codes(codes);
         const bool upper = (threadIdx.x & 16u) != 0u;
 #pragma unroll
         for (uint32_t j = 0u; j < kColumns; ++j) {
-            const uint32_t c0 = Decoder::decode4_u8_regs(cur[j], step0);
-            const uint32_t c1 = Decoder::decode4_u8_regs(cur[j], step1);
-            const uint32_t d0 = swap_wave_halves(c0);
-            const uint32_t d1 = swap_wave_halves(c1);
-            const Row row{{codes_to_bf16(upper ? d0 : c0, centre), codes_to_bf16(upper ? d1 : c1, centre),
-                           codes_to_bf16(upper ? c0 : d0, centre), codes_to_bf16(upper ? c1 : d1, centre)}};
+            const uint2 c = codes[j];
+            const uint32_t d0 = swap_wave_halves(c.x);
+            const uint32_t d1 = swap_wave_halves(c.y);
+            const Row row{{codes_to_bf16(upper ? d0 : c.x, centre), codes_to_bf16(upper ? d1 : c.y, centre),
+                           codes_to_bf16(upper ? c.x : d0, centre), codes_to_bf16(upper ? c.y : d1, centre)}};
             out[j] = __builtin_bit_cast(Bf16x16, row);
-            cur[j] = ahead[j];
+        }
+    }
+
+    /** Like `next`, but lane `l` gets only columns `[8 * (l / 16), 8 * (l / 16) + 8)` of its row. */
+    __device__ __forceinline__ void next_half(float centre, uint4 (&out)[kColumns]) {
+        uint2 codes[kColumns];
+        next_codes(codes);
+#pragma unroll
+        for (uint32_t j = 0u; j < kColumns; ++j) {
+            const uint2 a = codes_to_bf16(codes[j].x, centre);
+            const uint2 b = codes_to_bf16(codes[j].y, centre);
+            out[j] = make_uint4(a.x, a.y, b.x, b.y);
         }
     }
 };
@@ -208,9 +228,116 @@ __global__ __launch_bounds__(kShared ? kParts * 32 : 32) void fitq2_rows_kernel(
     }
 }
 
+/**
+ * Does the work of `fitq2_rows_kernel` for `kWaves * 32` rows while decoding every tile once, and gives the same bits. Each
+ * wave decodes every `kWaves`-th step of the input channels into shared memory and multiplies its own 32 rows by all of them.
+ */
+template <typename Decoder, uint32_t kWaves, uint32_t kColumns, uint32_t kParts>
+__global__ __launch_bounds__(kWaves * 32) void fitq2_shared_rows_kernel(const RowsArgs a) {
+    struct Row {
+        uint4 v[2];
+    };
+    __shared__ uint4 s_w[2][kWaves][kColumns][16][2];
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wave = threadIdx.x >> 5u;
+    const uint32_t row = lane & 15u;
+    const uint32_t half = lane >> 4u;
+    const uint32_t tn = blockIdx.x * kColumns;
+    const uint32_t m0 = (blockIdx.y * kWaves + wave) * 32u;
+    const uint32_t tiles_k = a.K >> 4u;
+    const uint32_t range = (tiles_k + kParts - 1u) / kParts;
+    const uint32_t phases = (tiles_k + kWaves - 1u) / kWaves;
+    const size_t stride = static_cast<size_t>(a.N >> 4u) * Decoder::kTileWords;
+    TileReader<Decoder, kColumns> weights(
+        a.streams + wave * stride + static_cast<size_t>(tn) * Decoder::kTileWords, stride * kWaves,
+        tiles_k > wave ? (tiles_k - wave + kWaves - 1u) / kWaves : 0u);
+    const auto decode = [&](uint32_t phase) {
+        if (phase * kWaves + wave >= tiles_k) return;
+        uint4 w[kColumns];
+        weights.next_half(a.centre, w);
+#pragma unroll
+        for (uint32_t j = 0u; j < kColumns; ++j) s_w[phase & 1u][wave][j][row][half] = w[j];
+    };
+    const uint4* x = reinterpret_cast<const uint4*>(a.x + static_cast<size_t>(m0 + row) * a.K);
+    F32x8 sum[2][kColumns] = {};
+    F32x8 acc[2][kColumns] = {};
+    decode(0u);
+    for (uint32_t phase = 0u; phase < phases; ++phase) {
+        __syncthreads();
+        if (phase + 1u < phases) decode(phase + 1u);
+        if (m0 >= a.M) continue;
+        for (uint32_t s = 0u; s < kWaves; ++s) {
+            const uint32_t tk = phase * kWaves + s;
+            if (tk >= tiles_k) break;
+            Row xs[2][2] = {};
+#pragma unroll
+            for (uint32_t b = 0u; b < 2u; ++b) {
+                if (m0 + b * 16u + row >= a.M) continue;
+                const uint4* q = x + static_cast<size_t>(b) * 4u * a.K + static_cast<size_t>(tk) * 4u;
+                xs[b][0] = {q[0], q[1]};
+                xs[b][1] = {q[2], q[3]};
+            }
+            Bf16x16 w[kColumns];
+#pragma unroll
+            for (uint32_t j = 0u; j < kColumns; ++j) {
+                const uint4* q = s_w[phase & 1u][s][j][row];
+                w[j] = __builtin_bit_cast(Bf16x16, (Row{q[0], q[1]}));
+            }
+#pragma unroll
+            for (uint32_t b = 0u; b < 2u; ++b) {
+#pragma unroll
+                for (uint32_t j = 0u; j < kColumns; ++j) {
+                    acc[b][j] = wmma16(__builtin_bit_cast(Bf16x16, xs[b][0]), w[j], acc[b][j]);
+                    acc[b][j] = wmma16(__builtin_bit_cast(Bf16x16, xs[b][1]), w[j], acc[b][j]);
+                }
+            }
+            if (kParts > 1u && (tk + 1u) % range == 0u) {
+#pragma unroll
+                for (uint32_t b = 0u; b < 2u; ++b) {
+#pragma unroll
+                    for (uint32_t j = 0u; j < kColumns; ++j) {
+                        sum[b][j] += acc[b][j];
+                        acc[b][j] = F32x8{};
+                    }
+                }
+            }
+        }
+    }
+    if (m0 >= a.M) return;
+#pragma unroll
+    for (uint32_t j = 0u; j < kColumns; ++j) {
+        const uint32_t n = (tn + j) * 16u + row;
+        const float scale = a.unit * __half2float(*reinterpret_cast<const __half*>(a.srow + n));
+#pragma unroll
+        for (uint32_t b = 0u; b < 2u; ++b) {
+            sum[b][j] += acc[b][j];
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t m = m0 + 16u * b + 2u * e + half;
+                if (m >= a.M) continue;
+                const size_t at = static_cast<size_t>(m) * a.N + n;
+                if (a.y_bf16 != nullptr) {
+                    a.y_bf16[at] = __float2bfloat16(sum[b][j][e] * scale);
+                } else {
+                    a.y_f32[at] = sum[b][j][e] * scale;
+                }
+            }
+        }
+    }
+}
+
+template <typename Decoder, uint32_t kWaves, uint32_t kParts>
+void launch_shared_rows(const RowsArgs& a, hipStream_t stream) {
+    constexpr uint32_t kRows = kWaves * 32u;
+    hipLaunchKernelGGL(
+        (fitq2_shared_rows_kernel<Decoder, kWaves, 4u, kParts>), dim3(a.N >> 6u, (a.M + kRows - 1u) / kRows), kRows, 0, stream, a);
+}
+
 template <typename Decoder, uint32_t kParts>
 void launch_parts(const RowsArgs& a, hipStream_t stream) {
-    if (a.M > 16u && (a.N & 63u) == 0u) {
+    if (a.M > 32u && (a.N & 63u) == 0u) {
+        launch_shared_rows<Decoder, 4u, kParts>(a, stream);
+    } else if (a.M > 16u && (a.N & 63u) == 0u) {
         hipLaunchKernelGGL(
             (fitq2_rows_kernel<Decoder, 2u, 4u, kParts, false>), dim3(a.N >> 6u, (a.M + 31u) >> 5u), 32, 0, stream, a);
     } else if (a.M > 16u) {
@@ -405,7 +532,8 @@ void launch_hy4_fitq2_latent_moe_bf16(
     const Bf16* x, const int32_t* ids, const float* weights, const ink::Qwen4FitqExpertDesc* descs, const uint32_t* gu_streams,
     const uint16_t* gu_srow_f16, const uint32_t* gu_isigns, const uint32_t* dn_streams, const uint16_t* dn_srow_f16,
     const uint32_t* dn_isigns, float* x_rot, float* gu_tilde, float* act_rot, float* dn_tilde, Bf16* out, uint32_t T,
-    uint32_t K_top, uint32_t D, uint32_t inter, uint32_t gu_rot_in, uint32_t dn_rot_in, float swiglu_limit, hipStream_t stream) {
+    uint32_t K_top, uint32_t D, uint32_t inter, uint32_t gu_rot_in, uint32_t dn_rot_in, float swiglu_limit, hipStream_t stream,
+    Hy4StageHook stage) {
     const uint32_t slots = T * K_top;
     if (slots == 0u) return;
     auto& groups = rocm_quant::Fitq2MoeGroupScratch::instance();
@@ -419,6 +547,7 @@ void launch_hy4_fitq2_latent_moe_bf16(
     hipLaunchKernelGGL(
         rocm_quant::quant_moe_group_slots_kernel, dim3(1u), dim3(256u), 0, stream, ids, g->sorted_slots, g->tile_e, g->tile_off,
         g->tile_cnt, g->n_work_tiles, slots, rows);
+    stage("moe_group");
     ExpertArgs a;
     a.x = x_rot;
     a.slots = g->sorted_slots;
@@ -434,10 +563,12 @@ void launch_hy4_fitq2_latent_moe_bf16(
     a.N = 2u * inter;
     a.K = D;
     launch_expert_rows(a, max_tiles, wide, stream);
+    stage("moe_gate_up");
     hipLaunchKernelGGL(
         (rocm_quant::quant_moe_mid_fast_kernel<ink::Qwen4FitqExpertDesc>), dim3(slots), dim3(256u),
         static_cast<size_t>(inter * 2u) * sizeof(float), stream, gu_tilde, ids, descs, nullptr, dn_isigns, act_rot, slots, inter,
         1u, dn_rot_in, swiglu_limit);
+    stage("moe_act");
     a.x = act_rot;
     a.streams = dn_streams;
     a.srow = dn_srow_f16;
@@ -447,9 +578,11 @@ void launch_hy4_fitq2_latent_moe_bf16(
     a.K = inter;
     a.down = true;
     launch_expert_rows(a, max_tiles, wide, stream);
+    stage("moe_down");
     hipLaunchKernelGGL(
         rocm_quant::quant_moe_weighted_sum_bf16_kernel, dim3((D / 4u + 63u) >> 6u, T), dim3(64u), 0, stream, dn_tilde, ids,
         weights, out, T, K_top, D);
+    stage("moe_sum");
 }
 
 }

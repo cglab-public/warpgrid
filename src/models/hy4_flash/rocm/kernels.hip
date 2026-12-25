@@ -607,7 +607,8 @@ __global__ __launch_bounds__(256) void mla_value_kernel(const AttnArgs a) {
 }
 
 /** Runs the score, softmax and value passes over groups of rows that fit in `scores_floats`. */
-void launch_attention(AttnArgs a, const float* sink, size_t scores_floats, float softmax_scale, hipStream_t stream) {
+void launch_attention(
+    AttnArgs a, const float* sink, size_t scores_floats, float softmax_scale, hipStream_t stream, Hy4StageHook stage = {}) {
     const uint32_t T = static_cast<uint32_t>(a.rows.T);
     if (T == 0u) return;
     if (a.kv_rank % 128u != 0u || a.rope_dim % 16u != 0u || a.heads > 64u || a.n_keys == 0u) {
@@ -629,12 +630,15 @@ void launch_attention(AttnArgs a, const float* sink, size_t scores_floats, float
         g.rows.T = static_cast<int>(n);
         if (g.sparse != nullptr) g.sparse += static_cast<size_t>(t0) * a.sparse_k;
         hipLaunchKernelGGL(mla_score_kernel, dim3(blocks_of(a.n_keys, 32u), blocks_of(a.heads, 32u), n), 32, 0, stream, g);
+        stage("attn_score");
         hipLaunchKernelGGL(softmax_kernel, dim3(n * a.heads), 256, 0, stream, a.scores, sink, a.heads, a.n_keys, softmax_scale);
+        stage("attn_softmax");
         if (a.heads <= 32u) {
             hipLaunchKernelGGL(mla_value_kernel<2u>, dim3(a.kv_rank / 128u, n), 256, 0, stream, g);
         } else {
             hipLaunchKernelGGL(mla_value_kernel<4u>, dim3(a.kv_rank / 128u, n), 256, 0, stream, g);
         }
+        stage("attn_value");
     }
 }
 
@@ -1159,7 +1163,7 @@ void launch_hy4_mla_absorb_q(
 void launch_hy4_mla_attn(
     const Bf16* q_mla, const Hy4KvView* d_views, const float* sink, const int32_t* sparse_topk, float* scores,
     size_t scores_floats, Bf16* attn_lat, Hy4Rows rows, const Hy4MlaDims& dims, int sliding_window, int sparse_k, int max_keys,
-    float softmax_scale, hipStream_t stream) {
+    float softmax_scale, hipStream_t stream, Hy4StageHook stage) {
     AttnArgs a{};
     a.q_mla = q_mla;
     a.d_views = d_views;
@@ -1173,7 +1177,7 @@ void launch_hy4_mla_attn(
     a.sparse_k = static_cast<uint32_t>(sparse_k);
     a.n_keys = static_cast<uint32_t>(max_keys);
     a.window = sliding_window;
-    launch_attention(a, sink, scores_floats, softmax_scale, stream);
+    launch_attention(a, sink, scores_floats, softmax_scale, stream, stage);
 }
 
 void launch_hy4_mla_unabsorb_v_gate(

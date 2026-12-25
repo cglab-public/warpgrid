@@ -20,7 +20,7 @@ namespace {
 
 constexpr size_t kCachedImages = 8u;
 
-bool profile_enabled() {
+bool profile_requested() {
     static const bool on = [] {
         const char* v = std::getenv("WARPGRID_HY4_PROFILE");
         return v != nullptr && v[0] == '1';
@@ -39,20 +39,37 @@ void Hy4FlashModel::sync() {
 }
 
 void Hy4FlashModel::mark(const char* stage) {
-    if (!profile_enabled()) return;
+    if (!profile_stages && !profile_requested()) return;
     sync();
     const double t = now_ms();
-    if (stage != nullptr) stage_ms_[stage] += t - stage_mark_;
+    if (stage != nullptr) {
+        Stage& s = stages_[stage];
+        s.ms += t - stage_mark_;
+        ++s.count;
+    }
     stage_mark_ = t;
 }
 
-void Hy4FlashModel::report_stages() {
+Hy4StageHook Hy4FlashModel::stage_hook() {
+    if (!profile_stages && !profile_requested()) return {};
+    return {[](void* self, const char* stage) { static_cast<Hy4FlashModel*>(self)->mark(stage); }, this};
+}
+
+void Hy4FlashModel::reset_profile() {
+    stages_.clear();
+    profiled_rows_ = 0;
+}
+
+void Hy4FlashModel::print_profile() const {
+    std::vector<std::pair<std::string, Stage>> order(stages_.begin(), stages_.end());
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
     double total = 0.0;
-    for (const auto& [name, ms] : stage_ms_) total += ms;
-    for (const auto& [name, ms] : stage_ms_) {
-        fprintf(stderr, "[hy4_flash profile] %-12s %10.2f ms %5.1f%%\n", name.c_str(), ms, 100.0 * ms / std::max(total, 1e-9));
+    for (const auto& [name, s] : order) total += s.ms;
+    fprintf(stderr, "[hy4_flash profile] %ld rows in %.2f ms, %.1f rows/s with a wait after every stage\n", profiled_rows_, total,
+            1000.0 * static_cast<double>(profiled_rows_) / std::max(total, 1e-9));
+    for (const auto& [name, s] : order) {
+        fprintf(stderr, "[hy4_flash profile] %-14s %10.2f ms %5.1f%% (%d)\n", name.c_str(), s.ms, 100.0 * s.ms / std::max(total, 1e-9), s.count);
     }
-    stage_ms_.clear();
 }
 
 void Hy4FlashModel::check_slot(int slot_id) const {
@@ -252,7 +269,9 @@ void Hy4FlashModel::engram_block(const Hy4RocmEngram& g, int ordinal, int T) {
     launch_hy4_engram_lookup_int4(
         io_.hashes + static_cast<size_t>(ordinal) * T * heads, g.table, g.table_scale, g.head_norms, s_.engram_x, T, heads, D, g.rows,
         kHy4EngramNormEps, stream_);
+    mark("engram_lookup");
     launch_hy4_linear(s_.engram_x, g.proj, nullptr, s_.engram_proj, nullptr, T, (cfg.hc_mult + 1) * H, heads * D, stream_);
+    mark("engram_proj");
     launch_hy4_engram_gate_add(
         s_.engram_proj, g.proj_bias, g.key_norm, g.query_norm, g.pre_gamma, g.hc_scales, io_.skip, s_.hc_res, T, cfg.hc_mult, H,
         kHy4EngramNormEps, stream_);
@@ -311,18 +330,20 @@ void Hy4FlashModel::attention_block(int l, Hy4Rows rows, int max_end) {
     const int32_t* sparse = w.swa ? nullptr : index_block(l, rows, max_end);
     mark("indexpool");
     linear(a.q_b, s_.q_a, T, s_.q_b);
+    mark("attn_q_b");
     launch_hy4_mla_absorb_q(s_.q_b, a.kv_b, s_.q_mla, rows, dims, stream_);
     mark("attn_absorb");
     const int window = w.swa ? cfg.sliding_window : 0;
     const int max_keys = std::min(max_end, w.swa ? window : (sparse != nullptr ? topk : max_end));
     launch_hy4_mla_attn(
         s_.q_mla, kv_views_[static_cast<size_t>(l)], a.sink, sparse, s_.scores, kHy4RocmScoreFloats, s_.attn_lat, rows, dims,
-        window, sparse != nullptr ? topk : 0, max_keys, 1.0f / std::sqrt(static_cast<float>(dims.qk_nope + dims.rope_dim)), stream_);
-    mark(w.swa ? "attn_swa" : "attn_full");
+        window, sparse != nullptr ? topk : 0, max_keys, 1.0f / std::sqrt(static_cast<float>(dims.qk_nope + dims.rope_dim)), stream_, stage_hook());
     linear_norm(a.gate, T, s_.attn_gate);
+    mark("attn_gate");
     launch_hy4_mla_unabsorb_v_gate(s_.attn_lat, a.kv_b, s_.attn_gate, s_.attn_v, T, dims, stream_);
+    mark("attn_unabsorb");
     linear(a.o_proj, s_.attn_v, T, s_.sub_out);
-    mark("attn_out");
+    mark("attn_o_proj");
 }
 
 void Hy4FlashModel::mlp_block(const Hy4RocmMlp& mlp, int T, Bf16* out) {
@@ -337,17 +358,19 @@ void Hy4FlashModel::moe_block(const Hy4RocmMoe& m, const Hy4RocmMlp& shared, int
     const int K = cfg.num_experts_per_tok;
     const int D = cfg.routed_expert_hidden_size;
     launch_hy4_linear(s_.norm, m.router, nullptr, nullptr, s_.router, T, E, cfg.hidden_size, stream_);
+    mark("moe_router");
     launch_hy4_latent_moe_route(
         s_.router, m.router_bias, s_.moe_ids, s_.moe_weights, T, E, K, cfg.routed_scaling_factor, cfg.norm_topk_prob, stream_);
+    mark("moe_select");
     linear_norm(m.latent_down, T, s_.latent);
-    mark("moe_route");
+    mark("moe_latent");
     launch_hy4_fitq2_latent_moe_bf16(
         s_.latent, s_.moe_ids, s_.moe_weights, m.descs, m.gu_streams, m.gu_srow, m.gu_signs, m.dn_streams, m.dn_srow, m.dn_signs,
         s_.rot, s_.gu_tilde, s_.act_rot, s_.dn_tilde, s_.mlp_act, static_cast<uint32_t>(T), static_cast<uint32_t>(K),
         static_cast<uint32_t>(D), static_cast<uint32_t>(cfg.moe_intermediate_size), m.gu_rot_in, m.dn_rot_in, cfg.swiglu_limit,
-        stream_);
-    mark("moe_experts");
+        stream_, stage_hook());
     linear(m.latent_up, s_.mlp_act, T, s_.sub_out);
+    mark("moe_latent");
     mlp_block(shared, T, s_.shared_out);
     launch_hy4_add_bf16(s_.sub_out, s_.shared_out, static_cast<size_t>(T) * cfg.hidden_size, stream_);
     mark("moe_shared");
@@ -367,6 +390,8 @@ void Hy4FlashModel::forward_rows(const RowPlan& plan, int first_logit_row) {
     }
     mark(nullptr);
     write_rows(plan);
+    profiled_rows_ += T;
+    mark("host_rows");
     const int H = cfg.hidden_size;
     const int hc = cfg.hc_mult;
     const int max_end = plan.max_end();
@@ -378,18 +403,18 @@ void Hy4FlashModel::forward_rows(const RowPlan& plan, int first_logit_row) {
             s_.hc_res, w.fn, w.scale, w.base, s_.h, s_.hc_post, T, hc, H, cfg.hc_magnitude, cfg.hc_eps, cfg.rms_norm_eps, stream_);
         launch_hy4_rmsnorm_bf16(s_.h, norm, s_.norm, T, H, cfg.rms_norm_eps, stream_);
         rotated_signs_ = nullptr;
-        mark("ihc");
+        mark("ihc_pre");
     };
     const auto post = [&](const Bf16* norm) {
         launch_hy4_rmsnorm_ihc_post(s_.sub_out, norm, s_.hc_post, s_.hc_res, T, hc, H, cfg.rms_norm_eps, stream_);
-        mark("ihc");
+        mark("ihc_post");
     };
     int ordinal = 0;
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         const Hy4RocmLayer& w = layers_[static_cast<size_t>(l)];
         if (w.engram.present) {
             engram_block(w.engram, ordinal++, T);
-            mark("engram");
+            mark("engram_gate");
         }
         pre(w.hc_attn, w.attn.input_norm);
         attention_block(l, rows, max_end);
@@ -444,7 +469,6 @@ RowPlan Hy4FlashModel::prefill(const int32_t* h_tokens, int T, int start_pos, in
         if (last) commit_row(slot_id, pos + len, len - 1, len);
     }
     sync();
-    if (profile_enabled() && T > 1) report_stages();
     return plan;
 }
 

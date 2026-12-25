@@ -330,8 +330,12 @@ public:
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
 
-    /** Prints and clears the per-stage times collected while `WARPGRID_HY4_PROFILE=1` is set. */
-    void report_stages();
+    /**
+     * Clears the stage times. `profile_stages` or `WARPGRID_HY4_PROFILE=1` turns the profile on, which then waits after every
+     * stage. Times that are still there at the end are printed by the destructor.
+     */
+    void reset_profile() override;
+    void print_profile() const override;
 
 private:
     using Bf16 = __hip_bfloat16;
@@ -431,7 +435,12 @@ private:
     size_t scratch_bytes_ = 0u;
     const uint32_t* rotated_signs_ = nullptr;
 
-    std::map<std::string, double> stage_ms_;
+    struct Stage {
+        double ms = 0.0;
+        int count = 0;
+    };
+    std::map<std::string, Stage> stages_;
+    long profiled_rows_ = 0;
     double stage_mark_ = 0.0;
 
     void* vram_alloc(size_t bytes);
@@ -439,6 +448,7 @@ private:
     void* table_alloc(size_t bytes);
     void sync();
     void mark(const char* stage);
+    hy4_rocm::Hy4StageHook stage_hook();
 
     void plan_runtime(const fitq2::Fitq2Manifest& manifest);
     void allocate_runtime();
