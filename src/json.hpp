@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace json {
@@ -21,6 +23,7 @@ struct Value {
     std::string str;
     std::vector<Value> arr;
     std::map<std::string, Value> obj;
+    uint32_t member_index = 0;
 
     bool is_null() const { return type == Null; }
     bool is_bool() const { return type == Bool; }
@@ -152,7 +155,9 @@ class Parser {
                 skip_ws();
                 if (p_ >= end_ || *p_ != ':') throw std::runtime_error("JSON: expected ':'");
                 ++p_;
-                v.obj.emplace(std::move(k), parse_value(depth + 1));
+                Value member = parse_value(depth + 1);
+                member.member_index = static_cast<uint32_t>(v.obj.size());
+                v.obj.emplace(std::move(k), std::move(member));
                 skip_ws();
                 if (p_ < end_ && *p_ == ',') { ++p_; continue; }
                 if (p_ < end_ && *p_ == '}') { ++p_; return v; }
@@ -265,6 +270,48 @@ inline std::string dump(const Value& v) {
         }
     }
     return "null";
+}
+
+/** Returns the members of a parsed object in the order in which the source text listed them. */
+inline std::vector<const std::pair<const std::string, Value>*> members_in_source_order(const Value& v) {
+    std::vector<const std::pair<const std::string, Value>*> out;
+    out.reserve(v.obj.size());
+    for (const auto& kv : v.obj) out.push_back(&kv);
+    std::stable_sort(out.begin(), out.end(), [](const auto* a, const auto* b) {
+        return a->second.member_index < b->second.member_index;
+    });
+    return out;
+}
+
+/** Serializes like Python's `json.dumps(v, ensure_ascii=False)`: source member order, `", "` and `": "` separators. */
+inline std::string dump_in_source_order(const Value& v) {
+    if (v.type == Value::Number && std::isfinite(v.num) && std::floor(v.num) != v.num) {
+        char buf[64];
+        for (int digits = 15; digits <= 17; ++digits) {
+            std::snprintf(buf, sizeof(buf), "%.*g", digits, v.num);
+            if (std::strtod(buf, nullptr) == v.num) break;
+        }
+        return buf;
+    }
+    if (v.type == Value::Array) {
+        std::string out = "[";
+        for (size_t i = 0; i < v.arr.size(); ++i) {
+            if (i) out += ", ";
+            out += dump_in_source_order(v.arr[i]);
+        }
+        return out + "]";
+    }
+    if (v.type == Value::Object) {
+        std::string out = "{";
+        bool first = true;
+        for (const auto* kv : members_in_source_order(v)) {
+            if (!first) out += ", ";
+            first = false;
+            out += escape_str(kv->first) + ": " + dump_in_source_order(kv->second);
+        }
+        return out + "}";
+    }
+    return dump(v);
 }
 
 } // namespace json
