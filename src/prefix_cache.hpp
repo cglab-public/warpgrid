@@ -1212,15 +1212,13 @@ inline int max_heavy_prefill_chunks_per_iter(size_t prefilling_count, size_t dec
 /**
  * Limits the prompt tokens that the server reads between two decode steps while a slot is writing, and lets short
  * prompts go first. After `kMaxWaits` rounds in a row without a chunk, a long prompt reads one before the short ones.
- * A `limit` of 0, the value of a model that sets none, changes nothing: prompts then read `chunk` tokens, or
- * `mega_chunk` when that is larger.
+ * A `limit` of 0, the value of a model that sets none, changes nothing.
  */
 class PrefillStop {
 public:
     static constexpr int kMaxWaits = 4;
 
-    PrefillStop(int chunk, int mega_chunk, int limit, bool slot_writes)
-        : chunk_(chunk), mega_chunk_(mega_chunk), limit_(limit), writes_(slot_writes) {}
+    PrefillStop(int chunk, int limit, bool slot_writes) : chunk_(chunk), limit_(limit), writes_(slot_writes) {}
 
     /** Returns whether a long prompt that waited for `waits` rounds may go before the short ones. */
     bool long_turn_due(int waits) const noexcept { return limit_ > 0 && waits >= kMaxWaits; }
@@ -1242,8 +1240,8 @@ public:
     /** Returns the largest rest of a prompt that counts as short. */
     int short_prompt() const noexcept { return limited() ? std::min(chunk_, limit_) : chunk_; }
 
-    /** Returns the largest number of tokens of one model call. */
-    int chunk() const noexcept { return limited() ? short_prompt() : std::max(chunk_, mega_chunk_); }
+    /** Returns the largest number of tokens of the next model call. `mega_chunk` is the size that the model can take now. */
+    int chunk(int mega_chunk) const noexcept { return limited() ? short_prompt() : std::max(chunk_, mega_chunk); }
 
     /** Returns how many of `tokens` may still be read before the next decode step. */
     int left(int tokens) const noexcept { return limited() ? std::min(tokens, std::max(0, limit_ - used_)) : tokens; }
@@ -1275,7 +1273,6 @@ public:
 
 private:
     int chunk_;
-    int mega_chunk_;
     int limit_;
     int used_ = 0;
     bool writes_;

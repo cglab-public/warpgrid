@@ -657,15 +657,11 @@ class OpenAIServer : public HttpServerBase {
             }
             int max_heavy_chunks = max_heavy_prefill_chunks_per_iter(prefilling_cnt, decoding_cnt);
             int heavy_chunks_done = 0;
-            int mega_chunk = chunk;
-            if constexpr (requires(const ModelT& m) { m.prefill_mega_chunk_size(); }) {
-                if (prefilling_cnt > 0) mega_chunk = model_.prefill_mega_chunk_size();
-            }
             int stop_limit = 0;
             if constexpr (requires(const ModelT& m) { m.prefill_tokens_while_decoding(); }) {
                 stop_limit = model_.prefill_tokens_while_decoding();
             }
-            PrefillStop stop(chunk, mega_chunk, stop_limit, decoding_cnt > 0);
+            PrefillStop stop(chunk, stop_limit, decoding_cnt > 0);
 
             for (size_t idx = 0; idx < active.size(); ) {
                 auto& r = active[idx];
@@ -1014,7 +1010,11 @@ class OpenAIServer : public HttpServerBase {
                 }
                 if (!stop.allows(rem, unread_short_tokens())) { ++idx; continue; }
 
-                const int prefill_chunk = stop.chunk();
+                int mega_chunk = chunk;
+                if constexpr (requires(const ModelT& m) { m.prefill_mega_chunk_size(); }) {
+                    mega_chunk = model_.prefill_mega_chunk_size();
+                }
+                const int prefill_chunk = stop.chunk(mega_chunk);
                 int p = r->pos;
                 int next_cp = (r->cp_idx < r->cp_positions.size()) ? r->cp_positions[r->cp_idx] : 0;
                 int min_suffix_rows = 0;
