@@ -43,7 +43,7 @@ struct DeepSeekV41Model : public ModelBackend {
     void reset_cache(int slot_id = 0) override;
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) override;
     void save_boundary_snapshot(int slot_id, int snap_id) override;
-    void restore_boundary_snapshot(int slot_id, int snap_id) override;
+    bool restore_boundary_snapshot(int slot_id, int snap_id) override;
     bool has_vision() const override;
     DeepSeekVisionPreprocessSpec vision_preprocess_spec() const override;
     void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,

@@ -12,6 +12,8 @@
 #include "fitq2_format.hpp"
 #include "ngram_suffix_drafter.hpp"
 #include "prefix_cache.hpp"
+#include "ssd_prefix_cache.hpp"
+#include "models/nemochonk/hicache.hpp"
 #include "reap_profile.hpp"
 #include "safetensors.hpp"
 #include <cublas_v2.h>
@@ -283,6 +285,9 @@ public:
     }
     std::string moe_nvme_dir;
     std::string rank_cache_dir;
+    // Tier-3 NVMe SSD prefix persistence (SPEC-23 pattern, Ergo PR #135 template).
+    std::string ssd_cache_dir;   // --ssd-cache; csv stripes allowed; namespaced per TP rank at init
+    double ssd_cache_gb = 8.0;   // --ssd-cache-gb quota per rank store
     std::string mtp_model_dir;
     std::string eagle3_path;
     int mtp_draft_vocab = -1;
@@ -292,6 +297,15 @@ public:
     double model_load_s = 0.0;
     uint64_t cold_hits = 0;
     uint64_t cold_misses = 0;
+    // Tier-3 SSD state (v1: pool always allocated; SSD is the archive; no host-RAM tier).
+    SsdPrefixCacheStore ssd_cache;
+    NemoChonkHiCachePlan hicache_plan;
+    NemoChonkSsdGeometry ssd_geom;
+    std::vector<std::vector<int64_t>> snap_ssd_tokens;  // per snap_id: token history persisted on disk
+    std::vector<int> snap_ssd_blocks;                   // per snap_id: block count on disk (0 = none)
+    int ssd_max_blocks = 0;                             // per-entry clamp (bounds host staging RAM)
+    uint64_t hicache_saves = 0;
+    uint64_t hicache_loads = 0;
     static constexpr int kMaxVerifyT = 16;
     int verify_cp_width = 0;
     bool df2_cluster_enabled = false;
@@ -467,6 +481,10 @@ public:
     DFlash2SelectParams* d_mtp_sel_params = nullptr;
     DraftTokenDist* d_mtp_q_out = nullptr;
     float* h_verify_logits_pinned = nullptr;
+    // Pinned staging for coalesced SSD export D2H (grows to the largest prefix
+    // exported; avoids pageable-memory staging inside cudaMemcpy).
+    uint8_t* h_ssd_stage_pinned = nullptr;
+    size_t h_ssd_stage_cap = 0;
     std::vector<int> reap_layer_block_idx;
     unsigned long long* d_reap_hits = nullptr;
     double* d_reap_mass_sum = nullptr;
@@ -486,6 +504,13 @@ public:
     void reset_cache(int slot_id = 0) override;
     void run_tp_worker_loop();
     void shutdown_tp_workers();
+    void init_hicache_and_ssd(const std::string& model_dir, int64_t planned_blocks, int64_t planned_snaps);
+    uint64_t compute_ssd_fingerprint(const std::string& model_dir) const;
+    bool validate_ssd_payload(const SsdKvPayload& payload, int& out_num_blocks, int32_t& out_pos) const;
+    bool export_prefix_to_ssd_local(int snap_id, const std::vector<int64_t>& tokens,
+                                    int num_blocks, const std::vector<int32_t>& phys_blocks);
+    bool import_ssd_payload_local(const SsdKvPayload& payload,
+                                  const std::vector<int32_t>& blocks, int sid);
     void abort_tp() { if (tp_size > 1) tp_comm.abort(); }
 
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) override;
@@ -503,14 +528,27 @@ public:
         const int* top_ks = nullptr, const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr);
 
-    bool ssd_cache_enabled() const { return false; }
-    bool ssd_only_snapshots() const { return false; }
+    bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
+    // Our durable snapshot/KV copy is the SSD entry: pool + snapshots are rebuilt from it on
+    // import and are lost across restarts. If an SSD export fails the server must NOT keep the
+    // just-published radix snapshot (it invalidates it on false + true here).
+    bool ssd_only_snapshots() const { return ssd_cache.enabled(); }
     bool snapshots_include_dspark() const { return df2.loaded && num_snapshots > 0; }
     bool supports_ragged_prefill() const { return false; }
     int inplace_prefix_max_truncate() const { return 0; }
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) override;
     void save_boundary_snapshot(int slot_id, int snap_id) override;
-    void restore_boundary_snapshot(int slot_id, int snap_id) override;
+    // Hides the ModelBackend void variant (as Ergo/generic_model do) so server.hpp duck-types a
+    // real success value: false triggers the clean cold-prefill fallback instead of generating
+    // from a half-restored slot.
+    bool restore_boundary_snapshot(int slot_id, int snap_id) override;
+
+    // SSD prefix-cache hooks consumed by server.hpp (export at checkpoint :822/:973, import on
+    // radix miss :490). TP-coordinated via DsTpOp::ExportPrefixSsd/ImportPrefixSsd.
+    bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens, int num_blocks,
+                              const std::vector<int32_t>& phys_blocks, int snap_id);
+    bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
+                                RadixPrefixCache& pcache, PrefixMatch& out_match);
     int dspark_swa_window() const { return df2.loaded ? df2.swa_window : 0; }
     int dspark_kv_capacity() const { return df2.loaded ? df2.max_kv_cap : 0; }
     int max_dspark_slots() const override { return (df2.loaded || mtp.loaded || spec_ngram) ? max_slots : 0; }

@@ -1736,7 +1736,7 @@ void DeepSeekV41Model::reset_cache(int slot_id) {
 
 void DeepSeekV41Model::set_slot_block_table(int, const int32_t*, int) {}
 void DeepSeekV41Model::save_boundary_snapshot(int, int) {}
-void DeepSeekV41Model::restore_boundary_snapshot(int, int) {}
+bool DeepSeekV41Model::restore_boundary_snapshot(int, int) { return false; }
 bool DeepSeekV41Model::has_vision() const { return false; }
 DeepSeekVisionPreprocessSpec DeepSeekV41Model::vision_preprocess_spec() const { return {}; }
 void DeepSeekV41Model::prepare_slot_vision(int, const std::vector<PreprocessedImage>&, const std::vector<int32_t>&, int32_t) {}
