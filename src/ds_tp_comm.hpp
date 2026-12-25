@@ -95,6 +95,8 @@ enum class DsTpOp : int32_t {
     ForwardVerifyTree = 27,
     CommitTreePath = 28,
     DumpReapProfile = 29,
+    ExportPrefixSsd = 30,
+    ImportPrefixSsd = 31,
 };
 
 struct DsTpStepCmd {
@@ -380,6 +382,16 @@ public:
         }
         uint32_t clamped = (local_val > 0) ? static_cast<uint32_t>(local_val) : 0u;
         out_min = static_cast<int32_t>(allreduce_min_u32(clamped, tp_rank));
+    }
+
+    // All-ranks boolean AND: every SSD prefix-cache op must succeed on every rank or none
+    // (a half-imported pool is split-brain KV). Pairs rank0 main path with rank workers.
+    void sync_bool_and(int tp_size, int tp_rank, bool local_ok, bool& out_all) {
+        if (tp_size <= 1) {
+            out_all = local_ok;
+            return;
+        }
+        out_all = (allreduce_and_u8(local_ok ? 1u : 0u, tp_rank) != 0u);
     }
 
     void broadcast_cmd(const DsTpStepCmd& cmd, const int32_t* toks = nullptr, size_t n_toks = 0) {

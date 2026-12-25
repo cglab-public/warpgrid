@@ -602,6 +602,18 @@ test-spec23-host-asan: tests/test_spec23_hicache_host.cpp src/hicache_policy.hpp
 	$(SPEC23_CXX) -O1 -g -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_spec23_hicache_host.cpp -o tests/test_spec23_hicache_host_asan
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_spec23_hicache_host_asan
 
+SPEC24_CXX ?= $(if $(filter Darwin,$(UNAME_S)),clang++,g++)
+
+tests/test_spec24_nemochonk_hicache_host: tests/test_spec24_nemochonk_hicache_host.cpp src/models/nemochonk/hicache.hpp src/hicache_policy.hpp src/models/qwen4/hicache_policy.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp
+	$(SPEC24_CXX) -O3 -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA tests/test_spec24_nemochonk_hicache_host.cpp -o tests/test_spec24_nemochonk_hicache_host
+
+test-spec24-nemochonk-host: tests/test_spec24_nemochonk_hicache_host
+	./tests/test_spec24_nemochonk_hicache_host
+
+test-spec24-nemochonk-host-asan: tests/test_spec24_nemochonk_hicache_host.cpp src/models/nemochonk/hicache.hpp src/hicache_policy.hpp src/models/qwen4/hicache_policy.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp
+	$(SPEC24_CXX) -O1 -g -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_spec24_nemochonk_hicache_host.cpp -o tests/test_spec24_nemochonk_hicache_host_asan
+	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_spec24_nemochonk_hicache_host_asan
+
 # Opt-in Ultralight Native Dashboards (browser src/dashboard_html.hpp remains untouched):
 #   make warpgrid-tui          -> zero-dep C++20 terminal dashboard (~100 KiB, SSH/Collie/headless)
 #   make warpgrid-dash         -> optional native GTK4 window (auto-falls back to warpgrid-tui when headless)
@@ -631,4 +643,4 @@ clean-ultralight-dash:
 e2e-hardening:
 	python3 scripts/e2e_hardening_suite.py --base-url "$(or $(URL),http://127.0.0.1:8000)" $(if $(MODEL),--model "$(MODEL)",) $(if $(SKIP_VISION),--skip-vision,) $(if $(JSON_OUT),--json-out "$(JSON_OUT)",)
 
-.PHONY: bench-test bench-render bench-check ci-check test-host-filter bench-pr e2e-hardening test-spec16-host test-spec16-host-asan test-spec21-host test-spec21-host-asan test-spec23-host test-spec23-host-asan test-spec16-cuda test-spec17-cpu-miss test-spec18a test-spec18b-kv-fp8 test-spec19 test-spec20b test-ultralight-dash test-ultralight-dash-asan clean-ultralight-dash
+.PHONY: bench-test bench-render bench-check ci-check test-host-filter bench-pr e2e-hardening test-spec16-host test-spec16-host-asan test-spec21-host test-spec21-host-asan test-spec23-host test-spec23-host-asan test-spec24-nemochonk-host test-spec24-nemochonk-host-asan test-spec16-cuda test-spec17-cpu-miss test-spec18a test-spec18b-kv-fp8 test-spec19 test-spec20b test-ultralight-dash test-ultralight-dash-asan clean-ultralight-dash

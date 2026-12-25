@@ -3886,6 +3886,8 @@ int main(int argc, char** argv) {
             nmodel.prefix_cache_enabled = ink::resolve_prefix_cache_enabled(no_prefix_cache, expert_bank_serve_port);
             nmodel.reap_profile_enabled = reap_profile_enabled;
             nmodel.reap_profile_out = reap_profile_out;
+            nmodel.ssd_cache_dir = ssd_cache_dir;
+            nmodel.ssd_cache_gb = ssd_cache_gb;
 #if defined(WARPGRID_METAL)
             int nc_chunk = max_chunk_explicit ? max_chunk : 1024;
 #elif defined(WARPGRID_ROCM)
@@ -4106,6 +4108,8 @@ int main(int argc, char** argv) {
             nmodel.prefix_cache_enabled = ink::resolve_prefix_cache_enabled(no_prefix_cache, expert_bank_serve_port);
             nmodel.reap_profile_enabled = reap_profile_enabled;
             nmodel.reap_profile_out = reap_profile_out;
+            nmodel.ssd_cache_dir = ssd_cache_dir;
+            nmodel.ssd_cache_gb = ssd_cache_gb;
 #ifdef WARPGRID_ROCM
             int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
 #else

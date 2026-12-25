@@ -134,6 +134,7 @@ NemoChonkModel::~NemoChonkModel() {
     if (h_cold_ids_pinned) { cudaFreeHost(h_cold_ids_pinned); h_cold_ids_pinned = nullptr; }
     if (h_cold_slots_pinned) { cudaFreeHost(h_cold_slots_pinned); h_cold_slots_pinned = nullptr; }
     if (h_verify_logits_pinned) { cudaFreeHost(h_verify_logits_pinned); h_verify_logits_pinned = nullptr; }
+    if (h_ssd_stage_pinned) { cudaFreeHost(h_ssd_stage_pinned); h_ssd_stage_pinned = nullptr; }
     for (auto& sl : slots) {
         if (sl.decode_graph_exec) cudaGraphExecDestroy(sl.decode_graph_exec);
         if (sl.decode_graph) cudaGraphDestroy(sl.decode_graph);
@@ -3297,6 +3298,21 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                 pc_plan.include_dspark = (synced_pc[2] != 0);
             }
         }
+        if (prefix_cache_enabled && (pc_plan.num_kv_blocks <= 0 || pc_plan.num_snapshots <= 0)) {
+            const size_t nc_bps = (size_t)((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
+            std::fprintf(stderr,
+                "[nemochonk] rank=%d/%d RadixPrefixCache DISABLED: plan_free=%.2f GiB, "
+                "min_pool=%.2f GiB (one %d-token sequence), bytes_per_block=%zu — raise "
+                "available memory or reduce --max-seq-len to fit\n",
+                tp_rank, tp_size, (double)plan_free_b / 1073741824.0,
+                (double)((size_t)(nc_bps) * pc_plan.bytes_per_kv_block) / 1073741824.0,
+                max_seq_len, pc_plan.bytes_per_kv_block);
+        }
+        // Tier-3 NVMe SSD prefix persistence (Ergo PR #135 template). Runs after weight/expert
+        // preload and after the pool plan is TP-synced: the plan (blocks/snapshots) is kept as
+        // decided — Tier-3 here means the VRAM pool stays allocated and SSD is the archive
+        // beyond it (intentional divergence from Ergo's 0 B VRAM mode; see hicache.hpp).
+        init_hicache_and_ssd(model_path, pc_plan.num_kv_blocks, pc_plan.num_snapshots);
         if (pc_plan.num_snapshots > 0 && pc_plan.num_kv_blocks > 0) {
             num_kv_blocks = pc_plan.num_kv_blocks;
             num_snapshots = pc_plan.num_snapshots;
@@ -3516,6 +3532,32 @@ void NemoChonkModel::run_tp_worker_loop() {
             execute_save_boundary_snapshot_local(cmd.slot_id, cmd.T);
         } else if (cmd.op == DsTpOp::RestoreBoundarySnapshot) {
             execute_restore_boundary_snapshot_local(cmd.slot_id, cmd.T);
+        } else if (cmd.op == DsTpOp::ExportPrefixSsd || cmd.op == DsTpOp::ImportPrefixSsd) {
+            // Packed payload after the cmd: [tok_lo,tok_hi] * (num_blocks*64) then phys_blocks[num_blocks].
+            const int n = cmd.T;
+            const int64_t ntok = (int64_t)n * kKvBlockSize;
+            const int32_t want = (int32_t)(ntok * 2 + n);
+            bool lok = false;
+            if (n > 0 && cmd.n_toks == want && (int32_t)tok_buf.size() == want) {
+                std::vector<int64_t> toks((size_t)ntok);
+                for (int64_t i = 0; i < ntok; ++i) {
+                    const uint32_t lo = (uint32_t)tok_buf[(size_t)(i * 2)];
+                    const uint32_t hi = (uint32_t)tok_buf[(size_t)(i * 2 + 1)];
+                    toks[(size_t)i] = (int64_t)(((uint64_t)hi << 32) | (uint64_t)lo);
+                }
+                std::vector<int32_t> blocks(tok_buf.begin() + (size_t)(ntok * 2),
+                                           tok_buf.begin() + (size_t)want);
+                if (cmd.op == DsTpOp::ExportPrefixSsd) {
+                    // cmd.start_pos = rank 0's broadcast delta base (chain-aware export).
+                    lok = export_prefix_to_ssd_local(cmd.slot_id, toks, n, blocks, cmd.start_pos);
+                } else {
+                    // Delta chain import: verify every hop (header+token peek), then per-hop body
+                    // load + scatter. cmd.start_pos = rank 0's first-hop base (cross-rank assert).
+                    lok = import_prefix_chain_local(toks, n, blocks, cmd.slot_id, cmd.start_pos);
+                }
+            }
+            bool all_ok = false;
+            tp_comm.ctrl.sync_bool_and(tp_size, tp_rank, lok, all_ok);
         } else if (cmd.op == DsTpOp::DsparkCommit) {
             if (df2.loaded) {
                 const int aux_off = (cmd.n_toks > 0) ? tok_buf[0] : 0;
@@ -3835,9 +3877,10 @@ void NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int sn
     nc_cuda_check(cudaStreamSynchronize(stream), "pc_rest_sync");
 }
 
-void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
-    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return;
-    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return;
+bool NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
+    if (num_snapshots <= 0 || num_kv_blocks <= 0 || snapshots.empty()) return false;
+    if (slot_id < 0 || slot_id >= (int)slots.size() || snap_id < 0 || snap_id >= num_snapshots) return false;
+    if (snap_id >= (int)snapshots.size() || snapshots[(size_t)snap_id].pos <= 0) return false;
     if (tp_size > 1 && tp_rank == 0) {
         DsTpStepCmd cmd{};
         cmd.op = DsTpOp::RestoreBoundarySnapshot;
@@ -3846,6 +3889,641 @@ void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
         bcast_tp_cmd(cmd);
     }
     execute_restore_boundary_snapshot_local(slot_id, snap_id);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Tier-3 NVMe SSD prefix persistence (SPEC-23 / Ergo #135 pattern).
+// Pool blocks are uniform 506,880 B: 12 DSA indexer planes x 8,448 B + 12 DSA KV planes x
+// 33,792 B per block (kKvBlockSize=64 tokens). On-disk global_kv_raw layout is plane-major
+// (all blocks of idx plane 0, then idx plane 1, ... then kv planes) — totals equal the
+// block-major sum, so nemochonk/hicache.hpp size math applies unchanged. Snapshot state
+// (GDP conv/SSM) is NOT derivable from KV blocks and always travels in local_snap_raw.
+// v1 constraint: payload format covers mtp=0 / df2=0 configs; entries are refused otherwise.
+// ---------------------------------------------------------------------------
+
+void NemoChonkModel::init_hicache_and_ssd(const std::string& model_dir, int64_t planned_blocks, int64_t planned_snaps) {
+    NemoChonkHiCacheRequest req;
+    req.ssd_dir = ssd_cache_dir;
+    if (const char* ev = std::getenv("WARPGRID_NC_HICACHE_RAM_GB")) req.requested_ram_gb = std::atof(ev);
+    req.max_seq_len = max_seq_len;
+    req.num_slots = max_slots;
+    req.tp_size = tp_size;
+    req.tp_rank = tp_rank;
+    if (const char* ev = std::getenv("WARPGRID_NC_SNAPSHOTS")) req.snapshots_env = std::atoi(ev);
+    req.planned_kv_blocks = planned_blocks;
+    req.planned_snapshots = planned_snaps;
+    ssd_geom.num_dsa_indexers = cfg.num_dsa_indexers;
+    ssd_geom.num_dsa_kv_layers = cfg.num_dsa_blocks;
+    ssd_geom.idx_row_bytes = kNemoChonkIndexerRowBytes;
+    ssd_geom.kv_row_bytes = kNemoChonkKvRowBytes;
+    ssd_geom.kv_block_tokens = kKvBlockSize;
+    ssd_geom.num_gdp_blocks = cfg.num_gdp_blocks;
+    const size_t conv_len = (size_t)(cfg.gdp.conv_kernel_size - 1);
+    const size_t nc_sslice[4] = {
+        (size_t)(tp_plan.gdp_h_local * cfg.gdp.qk_head_dim) * conv_len * sizeof(__nv_bfloat16),
+        (size_t)(tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.qk_head_dim) * conv_len * sizeof(__nv_bfloat16),
+        (size_t)(tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.v_head_dim) * conv_len * sizeof(__nv_bfloat16),
+        (size_t)tp_plan.gdp_h_local * (size_t)cfg.gdp.v_head_dim * (size_t)cfg.gdp.qk_head_dim * sizeof(float),
+    };
+    // Geometry contract (hicache.hpp): one entry per (GDP block x slice kind), 4*num_gdp_blocks total.
+    ssd_geom.snap_slice_bytes.clear();
+    for (int g = 0; g < cfg.num_gdp_blocks; ++g)
+        for (int i = 0; i < 4; ++i)
+            ssd_geom.snap_slice_bytes.push_back(nc_sslice[i]);
+    // V2: MTP KV planes + mtp_last_hidden ride along when MTP is loaded.
+    ssd_geom.has_mtp = mtp.loaded;
+    ssd_geom.mtp_hidden_bytes = mtp.loaded ? (size_t)cfg.dim * sizeof(__nv_bfloat16) : 0;
+    req.geom = ssd_geom;
+    hicache_plan = resolve_nemochonk_hicache_plan(req);
+    if (hicache_plan.ssd_enabled && df2.loaded) {
+        hicache_plan.ssd_enabled = false;
+        hicache_plan.reason = "df2 payload format not supported by HICACHE-V2";
+    }
+    if (const char* ev = std::getenv("WARPGRID_NC_SSD_MAX_BLOCKS")) hicache_plan.ssd_max_blocks = std::atoi(ev);
+    bool local_ssd_ok = false;
+    if (hicache_plan.ssd_enabled) {
+        ssd_cache.init(hicache_plan.ssd_dir_ns, compute_ssd_fingerprint(model_dir), ssd_cache_gb);
+        local_ssd_ok = ssd_cache.enabled();
+        if (!local_ssd_ok && tp_rank == 0) {
+            std::fprintf(stderr, "[nemochonk] SSD prefix cache failed to initialize at '%s'\n",
+                         hicache_plan.ssd_dir_ns.c_str());
+        }
+    }
+    int32_t agreed_ssd = local_ssd_ok ? 1 : 0;
+    if (tp_size > 1) {
+        tp_comm.ctrl.sync_startup_int_min(tp_size, tp_rank, agreed_ssd, agreed_ssd);
+    }
+    nemochonk_apply_tp_hicache_agreement(hicache_plan, planned_blocks, (int)planned_snaps, agreed_ssd != 0);
+    ssd_max_blocks = hicache_plan.ssd_max_blocks;
+    snap_ssd_tokens.assign(std::max(0, (int)planned_snaps), {});
+    snap_ssd_blocks.assign(std::max(0, (int)planned_snaps), 0);
+    snap_ssd_force_root.assign(std::max(0, (int)planned_snaps), 0);
+    if (tp_rank == 0) {
+        if (hicache_plan.ssd_enabled) {
+            std::fprintf(stderr,
+                "[nemochonk] SSD prefix cache ON: dir=%s quota=%.1f GiB max_blocks=%d fp=%016llx (%s)\n",
+                ssd_cache_dir.c_str(), ssd_cache_gb, ssd_max_blocks,
+                (unsigned long long)ssd_cache.model_fingerprint(), hicache_plan.reason.c_str());
+        } else if (!ssd_cache_dir.empty()) {
+            std::fprintf(stderr, "[nemochonk] SSD prefix cache OFF: %s\n", hicache_plan.reason.c_str());
+        }
+    }
+}
+
+uint64_t NemoChonkModel::compute_ssd_fingerprint(const std::string& model_dir) const {
+    Sha256Hasher sha;
+    const char tag[] = "WG-NEMOCHONK-CUDA-HICACHE-V1";
+    sha.update(tag, sizeof(tag) - 1);
+    auto hash_i32 = [&](int32_t v) { sha.update(&v, sizeof(v)); };
+    hash_i32(cfg.num_gdp_blocks);
+    hash_i32(cfg.num_dsa_blocks);
+    hash_i32(cfg.num_dsa_indexers);
+    hash_i32(cfg.dim);
+    hash_i32(cfg.head_dim);
+    hash_i32((int32_t)kNemoChonkIndexerRowBytes);
+    hash_i32((int32_t)kNemoChonkKvRowBytes);
+    hash_i32(tp_plan.gdp_h_local);
+    hash_i32(tp_plan.dsa_h_local);
+    hash_i32(mtp.loaded ? 1 : 0);
+    hash_i32(df2.loaded ? 1 : 0);
+    hash_i32(tp_size);
+    hash_i32(tp_rank);
+    hash_i32(kKvBlockSize);
+    hicache_hash_checkpoint_files(sha, model_dir);
+    return sha.finalize_u64();
+}
+
+bool NemoChonkModel::validate_ssd_payload(const SsdKvPayload& payload, int& out_num_blocks, int32_t& out_pos) const {
+    const int num_blocks = (int)payload.hdr.num_blocks;
+    if (num_blocks <= 0) return false;
+    // V2 flag must match the running config: MTP runs only accept V2 entries
+    // (their MTP KV lives in the appended section), non-MTP only V1.
+    const uint32_t want_flags = (kSsdKvFlagNemoIdxRow132 | kSsdKvFlagNemoKvRow528) |
+                                (ssd_geom.has_mtp ? kSsdKvFlagNemoMtpV2 : 0u);
+    if (payload.hdr.flags != want_flags) return false;
+    if ((int)payload.hdr.num_global_visits != cfg.num_dsa_indexers ||
+        payload.hdr.num_local_visits != 0u ||
+        (int)payload.hdr.kv_dim != (int)(kNemoChonkIndexerRowBytes + kNemoChonkKvRowBytes) ||
+        (int)payload.hdr.hidden_size != cfg.dim) {
+        return false;
+    }
+    const uint64_t pos_u64 = (uint64_t)num_blocks * (uint64_t)kKvBlockSize;
+    if (pos_u64 > (uint64_t)max_seq_len) return false;
+    // Delta payloads cover only the suffix blocks [base, L): token + global columns shrink,
+    // the local snapshot (+ its int32 pos prefix == full L*64) stays full.
+    uint64_t covered = pos_u64 / (uint64_t)kKvBlockSize;
+    if (payload.is_delta) {
+        if (payload.delta.delta_base_blocks == 0 ||
+            payload.delta.delta_base_blocks >= (uint32_t)num_blocks ||
+            payload.delta.base_prefix_hash == 0) {
+            return false;
+        }
+        covered = (uint64_t)num_blocks - payload.delta.delta_base_blocks;
+    }
+    if (payload.tokens.size() != covered * (uint64_t)kKvBlockSize) return false;
+    const size_t blk_idx_b = (size_t)kKvBlockSize * kNemoChonkIndexerRowBytes;
+    const size_t blk_kv_b = (size_t)kKvBlockSize * kNemoChonkKvRowBytes;
+    const size_t want_g = (size_t)covered *
+        ((size_t)cfg.num_dsa_indexers * blk_idx_b + (size_t)cfg.num_dsa_blocks * blk_kv_b +
+         ssd_geom.mtp_block_bytes());
+    if (payload.global_kv_raw.size() != want_g) return false;
+    const size_t want_l = nemochonk_local_snap_bytes(ssd_geom);  // already includes the int32 prefix
+    if (want_l == 0 || payload.local_snap_raw.size() != want_l) return false;
+    int32_t hdr_pos = 0;
+    std::memcpy(&hdr_pos, payload.local_snap_raw.data(), sizeof(int32_t));
+    if (hdr_pos != (int32_t)pos_u64) return false;
+    out_num_blocks = num_blocks;
+    out_pos = (int32_t)pos_u64;
+    return true;
+}
+
+bool NemoChonkModel::export_prefix_to_ssd_local(int snap_id, const std::vector<int64_t>& tokens,
+                                                int num_blocks, const std::vector<int32_t>& phys_blocks,
+                                                int base_blocks) {
+    if (!ssd_cache_enabled() || num_blocks <= 0 || snap_id < 0 || snap_id >= (int)snapshots.size()) return false;
+    if (df2.loaded) return false;  // V2 carries MTP state; DFlash2 ring state is not pool-backed
+    if (mtp.loaded && (!kv_pool_mtp_idx_k || !kv_pool_mtp_kv)) return false;
+    // Dedup: this snapshot slot already archived a prefix at least as long
+    // with identical tokens AND that entry is actually on disk — quota eviction
+    // deletes files that snap_ssd_tokens still remembers, so the mirror alone
+    // must never suppress a needed export.
+    if (snap_id < (int)snap_ssd_tokens.size()) {
+        const auto& prev = snap_ssd_tokens[(size_t)snap_id];
+        const size_t want = (size_t)num_blocks * kKvBlockSize;
+        if (prev.size() >= want && std::equal(prev.begin(), prev.begin() + (ptrdiff_t)want, tokens.begin()) &&
+            ssd_cache.has_prefix_entry(SsdPrefixCacheStore::hash_prefix_tokens(tokens, num_blocks))) {
+            return true;
+        }
+    }
+    if ((int)phys_blocks.size() < num_blocks) return false;
+    const int32_t pos = num_blocks * kKvBlockSize;
+    if (pos <= 0 || (size_t)pos > (size_t)max_seq_len || (int64_t)tokens.size() < (int64_t)pos) return false;
+    for (int32_t b : phys_blocks) if (b < 0 || b >= num_kv_blocks) return false;
+    // Delta base (rank 0 disk probe, broadcast via DsTpStepCmd.start_pos): every rank asserts the
+    // base entry exists in its own namespaced store and covers exactly base_blocks with an intact
+    // chain. Failure here fails the chained export, which rank 0 retries as ROOT.
+    if (base_blocks < 0) return false;
+    if (base_blocks > 0) {
+        if (base_blocks >= num_blocks) return false;
+        const uint64_t bh = SsdPrefixCacheStore::hash_prefix_tokens(tokens, base_blocks);
+        SsdPrefixCacheStore::EntryPeek pk{};
+        if (!ssd_cache.peek_entry(bh, pk) || (int)pk.num_blocks != base_blocks || pk.depth < 1) {
+            if (tp_rank == 0) {
+                std::fprintf(stderr, "[nemochonk] ssd export r%d: delta base %d unusable, retry as ROOT\n",
+                             tp_rank, base_blocks);
+            }
+            return false;
+        }
+    }
+    nc_cuda_check(cudaStreamSynchronize(stream), "ssd_exp_sync");
+    const size_t blk_idx_b = (size_t)kKvBlockSize * kNemoChonkIndexerRowBytes;
+    const size_t blk_kv_b = (size_t)kKvBlockSize * kNemoChonkKvRowBytes;
+    const int NI = cfg.num_dsa_indexers, ND = cfg.num_dsa_blocks, NG = cfg.num_gdp_blocks;
+    const int nblk = num_blocks - base_blocks;  // suffix blocks written (== num_blocks for a ROOT)
+    SsdKvPayload payload;
+    payload.hdr.num_blocks = (uint32_t)num_blocks;
+    payload.hdr.num_global_visits = (uint32_t)NI;   // planes = 2 per visit (idx + kv)
+    payload.hdr.num_local_visits = 0u;
+    payload.hdr.kv_dim = (uint32_t)(kNemoChonkIndexerRowBytes + kNemoChonkKvRowBytes);
+    payload.hdr.num_kv_heads = 0u;
+    payload.hdr.hidden_size = (uint32_t)cfg.dim;
+    payload.hdr.local_cap = 0u;
+    payload.hdr.flags = (kSsdKvFlagNemoIdxRow132 | kSsdKvFlagNemoKvRow528) |
+                        (mtp.loaded ? kSsdKvFlagNemoMtpV2 : 0u);
+    if (base_blocks > 0) {
+        // Delta entry: suffix-only token column + KV planes; key and chain link are passed to the
+        // store explicitly (save must not derive the key from a suffix-only column).
+        payload.is_delta = true;
+        payload.delta.delta_base_blocks = (uint32_t)base_blocks;
+        payload.delta.reserved = 0;
+        payload.delta.base_prefix_hash = SsdPrefixCacheStore::hash_prefix_tokens(tokens, base_blocks);
+        payload.tokens.assign(tokens.begin() + (size_t)base_blocks * kKvBlockSize,
+                              tokens.begin() + (size_t)pos);
+    } else {
+        payload.tokens.assign(tokens.begin(), tokens.begin() + (size_t)pos);
+    }
+    payload.global_kv_raw.resize((size_t)nblk *
+        ((size_t)NI * blk_idx_b + (size_t)ND * blk_kv_b + ssd_geom.mtp_block_bytes()));
+    // Coalesced D2H into pinned staging: one cudaMemcpy per contiguous run
+    // per plane (was one per block: ~264k launches at 650K), then a single
+    // host memcpy into the payload vector. Layout unchanged (plane-major).
+    if (payload.global_kv_raw.size() > h_ssd_stage_cap) {
+        if (h_ssd_stage_pinned) { cudaFreeHost(h_ssd_stage_pinned); h_ssd_stage_pinned = nullptr; }
+        uint8_t* stage = nullptr;
+        if (cudaMallocHost(&stage, payload.global_kv_raw.size()) != cudaSuccess) return false;
+        h_ssd_stage_pinned = stage;
+        h_ssd_stage_cap = payload.global_kv_raw.size();
+    }
+    size_t off = 0;
+    const auto runs = nemochonk_coalesce_block_runs(phys_blocks.data(), base_blocks, num_blocks, num_kv_blocks);
+    auto copy_plane = [&](const void* plane_base, size_t blk_bytes) -> bool {
+        for (const auto& run : runs) {
+            if (cudaMemcpy(h_ssd_stage_pinned + off,
+                           const_cast<void*>(plane_base) + (size_t)run.phys_start * blk_bytes,
+                           (size_t)run.count * blk_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            off += (size_t)run.count * blk_bytes;
+        }
+        return true;
+    };
+    for (int ix = 0; ix < NI; ++ix) {
+        if ((size_t)ix >= kv_pool_dsa_idx_k.size() || !kv_pool_dsa_idx_k[(size_t)ix]) return false;
+        if (!copy_plane(kv_pool_dsa_idx_k[(size_t)ix], blk_idx_b)) return false;
+    }
+    for (int d = 0; d < ND; ++d) {
+        if ((size_t)d >= kv_pool_dsa_kv.size() || !kv_pool_dsa_kv[(size_t)d]) return false;
+        if (!copy_plane(kv_pool_dsa_kv[(size_t)d], blk_kv_b)) return false;
+    }
+    if (mtp.loaded) {
+        if (!copy_plane(kv_pool_mtp_idx_k, blk_idx_b)) return false;
+        if (!copy_plane(kv_pool_mtp_kv, blk_kv_b)) return false;
+    }
+    if (off != payload.global_kv_raw.size()) return false;
+    std::memcpy(payload.global_kv_raw.data(), h_ssd_stage_pinned, payload.global_kv_raw.size());
+    auto& sn = snapshots[(size_t)snap_id];
+    if (sn.pos != pos) return false;   // pool must have been saved up to this exact boundary
+    const size_t want_local = nemochonk_local_snap_bytes(ssd_geom);
+    if (want_local == 0) return false;
+    payload.local_snap_raw.assign(want_local, 0);  // includes int32 prefix
+    std::memcpy(payload.local_snap_raw.data(), &pos, sizeof(int32_t));
+    size_t s_off = sizeof(int32_t);
+    for (int g = 0; g < NG; ++g) {
+        struct { const void* src; size_t bytes; } slices[4] = {
+            { sn.gdp_q_conv[(size_t)g], ssd_geom.snap_slice_bytes[(size_t)g * 4u + 0u] },
+            { sn.gdp_k_conv[(size_t)g], ssd_geom.snap_slice_bytes[(size_t)g * 4u + 1u] },
+            { sn.gdp_v_conv[(size_t)g], ssd_geom.snap_slice_bytes[(size_t)g * 4u + 2u] },
+            { sn.gdp_ssm[(size_t)g],   ssd_geom.snap_slice_bytes[(size_t)g * 4u + 3u] },
+        };
+        for (auto& s : slices) {
+            if (!s.src) return false;
+            cudaMemcpy(payload.local_snap_raw.data() + s_off, s.src, s.bytes, cudaMemcpyDeviceToHost);
+            s_off += s.bytes;
+        }
+    }
+    if (mtp.loaded) {
+        // V2 tail: uint8 mtp_valid flag + mtp_last_hidden (zeros when the
+        // snapshot has no valid MTP context; restore then starts cold).
+        payload.local_snap_raw[s_off++] = (uint8_t)(sn.mtp_valid ? 1 : 0);
+        if (sn.mtp_valid && sn.mtp_last_hidden) {
+            cudaMemcpy(payload.local_snap_raw.data() + s_off, sn.mtp_last_hidden,
+                       ssd_geom.mtp_hidden_bytes, cudaMemcpyDeviceToHost);
+        }
+        s_off += ssd_geom.mtp_hidden_bytes;
+    }
+    if (s_off != payload.local_snap_raw.size()) return false;
+    const auto export_t0 = std::chrono::steady_clock::now();
+    const size_t export_bytes = payload.global_kv_raw.size() + payload.local_snap_raw.size();
+    const bool ok = base_blocks > 0
+        ? ssd_cache.save(std::move(payload),
+                         SsdPrefixCacheStore::hash_prefix_tokens(tokens, num_blocks),
+                         (uint32_t)base_blocks,
+                         SsdPrefixCacheStore::hash_prefix_tokens(tokens, base_blocks))
+        : ssd_cache.save(std::move(payload));
+    if (tp_rank == 0) {
+        const double export_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - export_t0).count();
+        std::fprintf(stderr, "[nemochonk] ssd %s r%d snap=%d blocks=%d base=%d bytes=%zu %.1f ms (%.2f GB/s)\n",
+                     base_blocks > 0 ? "delta-export" : "root-export",
+                     tp_rank, snap_id, num_blocks, base_blocks, export_bytes, export_ms,
+                     export_ms > 0 ? (double)export_bytes / (1024.0 * 1024.0 * 1024.0) / (export_ms / 1000.0) : 0.0);
+    }
+    if (ok) {
+        if (snap_id < (int)snap_ssd_tokens.size()) snap_ssd_tokens[(size_t)snap_id].assign(tokens.begin(), tokens.begin() + (size_t)pos);
+        if (snap_id < (int)snap_ssd_blocks.size()) snap_ssd_blocks[(size_t)snap_id] = num_blocks;
+        if (base_blocks == 0 && snap_id < (int)snap_ssd_force_root.size())
+            snap_ssd_force_root[(size_t)snap_id] = 0;  // a successful root write clears the force flag
+        ++hicache_saves;
+    }
+    return ok;
+}
+
+// Delta export base selection (SPEC-24): decide by PROBING THE DISK, never by cached state alone.
+// Candidates: (1) this snapshot slot's previously archived checkpoint when it is a strict prefix,
+// then (2) a bounded descending stat scan over hash(b) for b = L-1 .. L-window. A candidate is
+// usable only when the entry exists on this rank, its chain is intact (depth >= 1) and the
+// SPEC-24 delta policy accepts it (chain-depth cap + delta strictly below half a full payload).
+// 0 => write a ROOT. Rank 0 calls this and broadcasts the choice via DsTpStepCmd.start_pos; every
+// rank re-probes the same key in its own namespaced store (export_prefix_to_ssd_local asserts).
+int NemoChonkModel::pick_delta_base_blocks(const std::vector<int64_t>& tokens, int num_blocks,
+                                           int snap_id) const {
+    static constexpr int kNcSsdDeltaScanWindow = 512;  // bounded descending stat scan
+    if (!ssd_cache_enabled() || num_blocks <= 1) return 0;
+    if (snap_id >= 0 && snap_id < (int)snap_ssd_force_root.size() && snap_ssd_force_root[(size_t)snap_id]) {
+        return 0;  // a failed import chain forces ROOT until a root write lands
+    }
+    const auto try_base = [&](int b) -> int {
+        if (b <= 0 || b >= num_blocks) return 0;
+        const uint64_t bh = SsdPrefixCacheStore::hash_prefix_tokens(tokens, b);
+        if (!ssd_cache.has_prefix_entry(bh)) return 0;
+        SsdPrefixCacheStore::EntryPeek pk{};
+        if (!ssd_cache.peek_entry(bh, pk) || (int)pk.num_blocks != b || pk.depth < 1) return 0;
+        if (!nemochonk_delta_base_acceptable(ssd_geom, num_blocks, b, pk.depth)) return 0;
+        return b;
+    };
+    if (snap_id >= 0 && snap_id < (int)snap_ssd_blocks.size()) {
+        const int prev = snap_ssd_blocks[(size_t)snap_id];
+        if (prev > 0 && prev < num_blocks) {
+            const int b = try_base(prev);
+            if (b > 0) return b;
+        }
+    }
+    const int lo = std::max(1, num_blocks - kNcSsdDeltaScanWindow);
+    for (int b = num_blocks - 1; b >= lo; --b) {
+        const int sel = try_base(b);
+        if (sel > 0) return sel;
+    }
+    return 0;
+}
+
+bool NemoChonkModel::export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens, int num_blocks,
+                                          const std::vector<int32_t>& phys_blocks, int snap_id) {
+    (void)slot_id;
+    if (!ssd_cache_enabled() || num_blocks <= 0 || snap_id < 0 || snap_id >= num_snapshots) return false;
+    if ((int)phys_blocks.size() < num_blocks || tokens.size() < (size_t)num_blocks * kKvBlockSize) return false;
+    // Reject over-long checkpoints rather than clamp: a truncated block list would pair a KV
+    // prefix ending at the clamp with GDP conv/SSM state taken at the FULL snapshot position
+    // (inconsistent resume). v1 policy: session simply not archived at this checkpoint.
+    if (ssd_max_blocks > 0 && num_blocks > ssd_max_blocks) return false;
+    const size_t ntok = (size_t)num_blocks * kKvBlockSize;
+    std::vector<int64_t> toks(tokens.begin(), tokens.begin() + ntok);
+    std::vector<int32_t> blocks(phys_blocks.begin(), phys_blocks.begin() + num_blocks);
+    const auto bcast_export = [&](int base_blocks) {
+        if (tp_size <= 1 || tp_rank != 0) return;
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::ExportPrefixSsd;
+        cmd.T = num_blocks;
+        cmd.slot_id = snap_id;
+        cmd.start_pos = base_blocks;  // delta base broadcast (field otherwise unused by this op)
+        std::vector<int32_t> packed(ntok * 2 + (size_t)num_blocks);
+        for (size_t i = 0; i < ntok; ++i) {
+            const uint64_t u = (uint64_t)tokens[i];
+            packed[i * 2] = (int32_t)(u & 0xFFFFFFFFu);
+            packed[i * 2 + 1] = (int32_t)((u >> 32) & 0xFFFFFFFFu);
+        }
+        for (int b = 0; b < num_blocks; ++b) packed[ntok * 2 + (size_t)b] = phys_blocks[(size_t)b];
+        bcast_tp_cmd(cmd, packed.data(), (int)packed.size());
+    };
+    // TP=2: rank 0 picks the base from its own disk probe and broadcasts it; workers use
+    // cmd.start_pos and each re-assert the base exists in their own store (local export path).
+    const int base_blocks = (tp_size <= 1 || tp_rank == 0)
+        ? pick_delta_base_blocks(toks, num_blocks, snap_id)
+        : 0;
+    bcast_export(base_blocks);
+    bool ok = export_prefix_to_ssd_local(snap_id, toks, num_blocks, blocks, base_blocks);
+    if (tp_size > 1) {
+        bool all_ok = false;
+        tp_comm.ctrl.sync_bool_and(tp_size, tp_rank, ok, all_ok);
+        ok = all_ok;
+        if (!ok && base_blocks > 0) {
+            // Failed chained export retries as ROOT through the same broadcast path.
+            bcast_export(0);
+            ok = export_prefix_to_ssd_local(snap_id, toks, num_blocks, blocks, 0);
+            tp_comm.ctrl.sync_bool_and(tp_size, tp_rank, ok, all_ok);
+            ok = all_ok;
+        }
+    }
+    return ok;
+}
+
+bool NemoChonkModel::import_ssd_payload_local(const SsdKvPayload& payload,
+                                              const std::vector<int32_t>& blocks, int sid,
+                                              int scatter_base_blocks, bool want_snapshot) {
+    const int num_blocks = (int)payload.hdr.num_blocks;  // FULL prefix length (delta payloads included)
+    if (!ssd_cache_enabled() || num_blocks <= 0 || sid < 0 || sid >= (int)snapshots.size()) return false;
+    const int payload_base = payload.is_delta ? (int)payload.delta.delta_base_blocks : 0;
+    if (scatter_base_blocks != payload_base) return false;  // scatter offset must match the payload's own base
+    const int nblk = num_blocks - payload_base;             // suffix blocks carried by this payload
+    if (nblk <= 0) return false;
+    if ((int)blocks.size() < num_blocks) return false;
+    for (int32_t b : blocks) if (b < 0 || b >= num_kv_blocks) return false;
+    const int32_t pos = num_blocks * kKvBlockSize;
+    const size_t blk_idx_b = (size_t)kKvBlockSize * kNemoChonkIndexerRowBytes;
+    const size_t blk_kv_b = (size_t)kKvBlockSize * kNemoChonkKvRowBytes;
+    const int NI = cfg.num_dsa_indexers, ND = cfg.num_dsa_blocks, NG = cfg.num_gdp_blocks;
+    size_t off = 0;
+    for (int ix = 0; ix < NI; ++ix) {
+        if (!kv_pool_dsa_idx_k[(size_t)ix]) return false;
+        for (int b = 0; b < nblk; ++b) {
+            cudaMemcpy(kv_pool_dsa_idx_k[(size_t)ix] + (size_t)blocks[(size_t)(payload_base + b)] * blk_idx_b,
+                       payload.global_kv_raw.data() + off, blk_idx_b, cudaMemcpyHostToDevice);
+            off += blk_idx_b;
+        }
+    }
+    for (int d = 0; d < ND; ++d) {
+        if (!kv_pool_dsa_kv[(size_t)d]) return false;
+        for (int b = 0; b < nblk; ++b) {
+            cudaMemcpy(kv_pool_dsa_kv[(size_t)d] + (size_t)blocks[(size_t)(payload_base + b)] * blk_kv_b,
+                       payload.global_kv_raw.data() + off, blk_kv_b, cudaMemcpyHostToDevice);
+            off += blk_kv_b;
+        }
+    }
+    const bool has_mtp_section = (payload.hdr.flags & kSsdKvFlagNemoMtpV2) != 0;
+    if (has_mtp_section) {
+        if (!mtp.loaded || !kv_pool_mtp_idx_k || !kv_pool_mtp_kv) return false;
+        for (int b = 0; b < nblk; ++b) {
+            cudaMemcpy(kv_pool_mtp_idx_k + (size_t)blocks[(size_t)(payload_base + b)] * blk_idx_b,
+                       payload.global_kv_raw.data() + off, blk_idx_b, cudaMemcpyHostToDevice);
+            off += blk_idx_b;
+        }
+        for (int b = 0; b < nblk; ++b) {
+            cudaMemcpy(kv_pool_mtp_kv + (size_t)blocks[(size_t)(payload_base + b)] * blk_kv_b,
+                       payload.global_kv_raw.data() + off, blk_kv_b, cudaMemcpyHostToDevice);
+            off += blk_kv_b;
+        }
+    } else if (mtp.loaded) {
+        return false;  // V1 entry has no MTP KV; resuming it would draft from stale state
+    }
+    auto& sn = snapshots[(size_t)sid];
+    if ((size_t)NG != sn.gdp_q_conv.size() || (size_t)NG != sn.gdp_k_conv.size() ||
+        (size_t)NG != sn.gdp_v_conv.size() || (size_t)NG != sn.gdp_ssm.size()) return false;
+    size_t s_off = sizeof(int32_t);
+    // The GDP snapshot + MTP hidden tail ride full on EVERY hop (not delta-able); scatter them only
+    // once, from the longest (first-scattered) hop of the chain.
+    if (want_snapshot) {
+        for (int g = 0; g < NG; ++g) {
+            struct { void* dst; size_t bytes; } slices[4] = {
+                { sn.gdp_q_conv[(size_t)g], ssd_geom.snap_slice_bytes[(size_t)g * 4u + 0u] },
+                { sn.gdp_k_conv[(size_t)g], ssd_geom.snap_slice_bytes[(size_t)g * 4u + 1u] },
+                { sn.gdp_v_conv[(size_t)g], ssd_geom.snap_slice_bytes[(size_t)g * 4u + 2u] },
+                { sn.gdp_ssm[(size_t)g],   ssd_geom.snap_slice_bytes[(size_t)g * 4u + 3u] },
+            };
+            for (auto& s : slices) {
+                if (!s.dst) return false;
+                cudaMemcpy(s.dst, payload.local_snap_raw.data() + s_off, s.bytes, cudaMemcpyHostToDevice);
+                s_off += s.bytes;
+            }
+        }
+        sn.pos = pos;
+        sn.df2_valid = false;
+        if (has_mtp_section) {
+            const uint8_t mtp_ok = payload.local_snap_raw[s_off++];
+            sn.mtp_valid = (mtp_ok != 0) && sn.mtp_last_hidden != nullptr;
+            if (sn.mtp_valid) {
+                cudaMemcpy(sn.mtp_last_hidden, payload.local_snap_raw.data() + s_off,
+                           ssd_geom.mtp_hidden_bytes, cudaMemcpyHostToDevice);
+            }
+            s_off += ssd_geom.mtp_hidden_bytes;
+        } else {
+            sn.mtp_valid = false;
+        }
+    } else {
+        s_off = payload.local_snap_raw.size();  // the size check below still applies
+    }
+    if (s_off != payload.local_snap_raw.size()) return false;
+    nc_cuda_check(cudaStreamSynchronize(stream), "ssd_imp_sync");
+    // The per-slot token mirror is refreshed with the FULL prefix by the chain orchestrator
+    // (a delta payload's token column is suffix-only).
+    return true;
+}
+
+// Chain import (SPEC-24) for one already-resolved target: hop-walk from L down via
+// base_prefix_hash, verifying every hop with a cheap header+token peek BEFORE reading any body;
+// then per-hop body load + scatter into blocks[base + i], freeing each hop's host vectors before
+// the next. The snapshot + MTP hidden tail load only from the longest (first) hop. On a chain
+// failure the broken hop and its unreferenced referrers are unlinked (note_chain_broken) and
+// snap_ssd_force_root[sid] is set so the next export on that slot writes a ROOT.
+bool NemoChonkModel::import_prefix_chain_local(const std::vector<int64_t>& toks, int num_blocks,
+                                               const std::vector<int32_t>& blocks, int sid,
+                                               int first_base_blocks) {
+    static constexpr int kNcMaxChainWalk = 64;  // far above the kNcSsdMaxDeltaHops=8 write cap
+    if (!ssd_cache_enabled() || num_blocks <= 0 || sid < 0 || sid >= (int)snapshots.size()) return false;
+    if ((int)blocks.size() < num_blocks) return false;
+    const size_t full_tokens_needed = (size_t)num_blocks * kKvBlockSize;
+    if (toks.size() < full_tokens_needed) return false;
+    const uint32_t want_flags = (kSsdKvFlagNemoIdxRow132 | kSsdKvFlagNemoKvRow528) |
+                                (mtp.loaded ? kSsdKvFlagNemoMtpV2 : 0u);
+
+    // Pass 1: header + token-column peek per hop; no KV body read happens before every hop passed.
+    struct Hop { uint64_t hash; uint32_t blocks; uint32_t base; };
+    std::vector<Hop> hops;
+    uint64_t cur_hash = SsdPrefixCacheStore::hash_prefix_tokens(toks, num_blocks);
+    uint32_t cur_blocks = (uint32_t)num_blocks;
+    bool chain_ok = false;
+    for (int guard = 0; guard < kNcMaxChainWalk; ++guard) {
+        SsdPrefixCacheStore::EntryPeek pk{};
+        if (!ssd_cache.peek_entry(cur_hash, pk, toks) || (int)pk.num_blocks != (int)cur_blocks ||
+            pk.depth < 1 || pk.flags != want_flags) {
+            break;  // cur_hash is the broken hop (missing, corrupt header, or chain hole)
+        }
+        if (hops.empty() && (int)pk.base_blocks != first_base_blocks) {
+            break;  // cross-rank disagreement on the first-hop base: nothing above is trustworthy
+        }
+        hops.push_back(Hop{cur_hash, cur_blocks, pk.base_blocks});
+        if (pk.base_blocks == 0) { chain_ok = true; break; }
+        cur_hash = pk.base_prefix_hash;
+        cur_blocks = pk.base_blocks;
+    }
+    if (!chain_ok) {
+        ssd_cache.note_chain_broken(cur_hash);
+        if (sid < (int)snap_ssd_force_root.size()) snap_ssd_force_root[(size_t)sid] = 1;
+        return false;
+    }
+
+    // Pass 2: body load + scatter, longest hop first; each hop's host vectors are freed (payload
+    // scope ends) before the next hop loads. MTP flag equality across hops is enforced by
+    // validate_ssd_payload (flags must equal the running config on every hop).
+    for (size_t i = 0; i < hops.size(); ++i) {
+        SsdKvPayload payload;
+        if (!ssd_cache.load_exact_prefix(toks, (int)hops[i].blocks, payload)) {
+            ssd_cache.note_chain_broken(hops[i].hash);
+            if (sid < (int)snap_ssd_force_root.size()) snap_ssd_force_root[(size_t)sid] = 1;
+            return false;
+        }
+        int vnb = 0; int32_t vpos = 0;
+        if (!validate_ssd_payload(payload, vnb, vpos) || vnb != (int)hops[i].blocks) {
+            ssd_cache.note_chain_broken(hops[i].hash);
+            if (sid < (int)snap_ssd_force_root.size()) snap_ssd_force_root[(size_t)sid] = 1;
+            return false;
+        }
+        if (!import_ssd_payload_local(payload, blocks, sid, (int)hops[i].base, i == 0)) {
+            if (sid < (int)snap_ssd_force_root.size()) snap_ssd_force_root[(size_t)sid] = 1;
+            return false;
+        }
+    }
+    if (sid < (int)snap_ssd_tokens.size()) snap_ssd_tokens[(size_t)sid].assign(toks.begin(), toks.begin() + full_tokens_needed);
+    if (sid < (int)snap_ssd_blocks.size()) snap_ssd_blocks[(size_t)sid] = num_blocks;
+    ++hicache_loads;
+    return true;
+}
+
+bool NemoChonkModel::import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
+                                            RadixPrefixCache& pcache, PrefixMatch& out_match) {
+    if (!ssd_cache_enabled() || num_snapshots <= 0) return false;
+    // Delta chains: a failed hop unlinks the orphaned referrers (note_chain_broken inside the
+    // chain import), so re-probing the longest prefix resumes at the previous intact boundary.
+    // Bounded attempts: each failure removes at least one file or makes import progress.
+    static constexpr int kNcImportAttempts = 3;
+    for (int attempt = 0; attempt < kNcImportAttempts; ++attempt) {
+        // Longest-prefix probe at the stat level, then a header+token peek. An entry that peeks
+        // bad is corrupt at the header/chain level: GC it and keep descending.
+        int num_blocks = 0; int first_base = 0;
+        int max_blocks = (int)(prompt_tokens.size() / (size_t)kKvBlockSize);
+        if (ssd_max_blocks > 0 && max_blocks > ssd_max_blocks) max_blocks = ssd_max_blocks;
+        for (int b = max_blocks; b >= 1; --b) {
+            const uint64_t bh = SsdPrefixCacheStore::hash_prefix_tokens(prompt_tokens, b);
+            if (!ssd_cache.has_prefix_entry(bh)) continue;
+            SsdPrefixCacheStore::EntryPeek pk{};
+            if (!ssd_cache.peek_entry(bh, pk, prompt_tokens) || pk.depth < 1) {
+                ssd_cache.note_chain_broken(bh);
+                continue;
+            }
+            num_blocks = b;
+            first_base = (int)pk.base_blocks;
+            break;
+        }
+        if (num_blocks <= 0) return false;  // clean cold miss
+        std::vector<int32_t> blocks;
+        blocks.reserve((size_t)num_blocks);
+        for (int b = 0; b < num_blocks; ++b) {
+            const int32_t blk = pcache.alloc_block();
+            if (blk < 0) {
+                pcache.release_slot_blocks(blocks);
+                return false;
+            }
+            blocks.push_back(blk);
+        }
+        const int32_t sid = pcache.alloc_snapshot();
+        if (sid < 0 || sid >= (int)snapshots.size()) {
+            if (sid >= 0) pcache.recycle_unused_snapshot(sid);
+            pcache.release_slot_blocks(blocks);
+            return false;
+        }
+        if (tp_size > 1 && tp_rank == 0) {
+            DsTpStepCmd cmd{};
+            cmd.op = DsTpOp::ImportPrefixSsd;
+            cmd.T = num_blocks;
+            cmd.slot_id = sid;
+            cmd.start_pos = first_base;  // first-hop delta base is asserted on every rank
+            const size_t ntok = (size_t)num_blocks * kKvBlockSize;  // FULL prefix tokens (delta-aware)
+            std::vector<int32_t> packed(ntok * 2 + (size_t)num_blocks);
+            for (size_t i = 0; i < ntok; ++i) {
+                const uint64_t u = (uint64_t)prompt_tokens[i];
+                packed[i * 2] = (int32_t)(u & 0xFFFFFFFFu);
+                packed[i * 2 + 1] = (int32_t)((u >> 32) & 0xFFFFFFFFu);
+            }
+            for (int b = 0; b < num_blocks; ++b) packed[ntok * 2 + (size_t)b] = blocks[(size_t)b];
+            cmd.n_toks = (int32_t)packed.size();
+            bcast_tp_cmd(cmd, packed.data(), (int)packed.size());
+        }
+        bool ok = import_prefix_chain_local(prompt_tokens, num_blocks, blocks, sid, first_base);
+        if (tp_size > 1) {
+            bool all_ok = false;
+            tp_comm.ctrl.sync_bool_and(tp_size, tp_rank, ok, all_ok);
+            ok = all_ok;
+        }
+        if (!ok) {
+            pcache.recycle_unused_snapshot(sid);
+            pcache.release_slot_blocks(blocks);
+            continue;  // the failed attempt GC'd the broken chain: retry sees a shorter boundary
+        }
+        std::vector<int64_t> keys(prompt_tokens.begin(),
+                                  prompt_tokens.begin() + (size_t)num_blocks * kKvBlockSize);
+        pcache.publish_prefix(keys, num_blocks, blocks, sid);
+        pcache.release_slot_blocks(blocks);   // ownership moves to the radix trie (Ergo pattern)
+        out_match = pcache.acquire_prefix(prompt_tokens);
+        return out_match.hit_tokens > 0;
+    }
+    return false;  // out_match left as the clean cold miss it came in as
 }
 
 void NemoChonkModel::read_cold_experts_parallel(const std::vector<std::pair<off_t, uint8_t*>>& reqs) {
