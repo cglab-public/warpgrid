@@ -89,7 +89,7 @@ tests/test_host: CXXFLAGS += $(if $(filter arm64,$(shell uname -m)),$(ARM_HOST_S
 tests/test_host: tests/test_host.cpp tests/hy4_chat_golden.hpp tests/test_host_coverage.inc tests/test_expert_offload.inc tests/test_fitq.inc tests/test_glm_loop.inc tests/test_hy4_flash.inc tests/hy4_engram_golden.hpp tests/hy4_indexpool_golden.hpp tests/test_hy4_flash_dfly.inc tests/test_hy4_flash_batch.inc tests/test_hy4_flash_fitq2.inc src/models/hy4_flash/cuda/limits.hpp tests/hy4_fitq2_fixture.hpp tests/test_hy4_flash_vision.inc tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp $(COMMON_HDRS) src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/android/litert_npu_plugin.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
-tests/test_metal_kernels: tests/test_metal_kernels.mm src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
+tests/test_metal_kernels: tests/test_metal_kernels.mm tests/test_hy4_flash_metal.inc src/models/hy4_flash/reference.hpp src/models/hy4_flash/dfly_reference.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
 	$(CXX) $(OBJCXXFLAGS) tests/test_metal_kernels.mm -o tests/test_metal_kernels $(LDFLAGS)
 
 test: tests/test_host tests/test_metal_kernels
