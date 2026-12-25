@@ -16,6 +16,7 @@ tests/test_host
 tests/test_host_asan
 tests/test_host_cov
 tests/test_hy4_flash_fitq2_cuda
+tests/test_hy4_flash_vision_cuda
 *.profraw
 *.profdata
 *.dSYM/
