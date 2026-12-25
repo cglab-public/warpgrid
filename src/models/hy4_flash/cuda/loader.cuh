@@ -286,9 +286,7 @@ void Hy4FlashModel::load_engram_layer(const SafetensorsFile& st, int layer_idx, 
         const size_t n_tok = static_cast<size_t>(lm.nbytes / sizeof(int32_t));
         engram_token_map.resize(n_tok);
         st.pread_nocache_slice(lut_name, 0u, engram_token_map.data(), lm.nbytes);
-        if (cfg.engram_pad_id >= 0 && static_cast<size_t>(cfg.engram_pad_id) < engram_token_map.size()) {
-            engram_pad_mapped = engram_token_map[static_cast<size_t>(cfg.engram_pad_id)];
-        }
+        engram_pad_mapped = hy4_flash_ref::complete_engram_token_map(engram_token_map, cfg.engram_pad_id, cfg.vocab_size);
     }
 
     auto it = cfg.engram_layer_head_vocab_sizes.find(eg.layer_id_one_based);
@@ -308,9 +306,8 @@ void Hy4FlashModel::load_engram_layer(const SafetensorsFile& st, int layer_idx, 
     if (static_cast<int>(eg.primes.size()) != total_heads) {
         throw std::runtime_error("Hy4Flash engram prime count mismatch");
     }
-    const int64_t compressed_vocab = engram_token_map.empty() ? cfg.vocab_size : static_cast<int64_t>(engram_token_map.size());
-    eg.multipliers = hy4_flash_ref::compute_engram_multipliers(
-        cfg.engram_seed, eg.layer_id_one_based, cfg.engram_max_ngram_size, compressed_vocab);
+    eg.multipliers = hy4_flash_ref::engram_multipliers_for_map(
+        cfg.engram_seed, eg.layer_id_one_based, cfg.engram_max_ngram_size, engram_token_map, cfg.vocab_size);
 
     auto hr = hy4_flash_ref::engram_head_range(eg.primes, tp_size, tp_rank);
     eg.head_start = hr.first;
