@@ -83,6 +83,8 @@ static void test_hy4_flash_rocm_refuses_unsupported_text_sizes() {
     EXPECT_EQ(error_with([](Config& c) { c.num_experts_per_tok = 64; c.num_attention_heads = 64; c.hc_mult = 8; }), std::string());
     EXPECT_TRUE(error_with([](Config& c) { c.n_routed_experts = 513; }).find("n_routed_experts") != std::string::npos);
     EXPECT_TRUE(error_with([](Config& c) { c.num_experts_per_tok = 65; }).find("num_experts_per_tok") != std::string::npos);
+    EXPECT_EQ(error_with([](Config& c) { c.moe_intermediate_size = 8192; }), std::string());
+    EXPECT_TRUE(error_with([](Config& c) { c.moe_intermediate_size = 8208; }).find("moe_intermediate_size") != std::string::npos);
     EXPECT_TRUE(error_with([](Config& c) { c.num_attention_heads = 65; }).find("attention heads") != std::string::npos);
     EXPECT_TRUE(error_with([](Config& c) { c.swa_num_attention_heads = 65; }).find("attention heads") != std::string::npos);
     EXPECT_TRUE(error_with([](Config& c) { c.swa_v_head_dim += 16; }).find("same head sizes") != std::string::npos);

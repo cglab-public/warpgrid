@@ -29,6 +29,7 @@ inline void check_text_geometry(const Hy4FlashConfig& cfg) {
     const int topk = cfg.compressed_indexer_candidate_topk;
     require(cfg.n_routed_experts <= kMaxExperts, "n_routed_experts <= 512");
     require(cfg.num_experts_per_tok <= 64, "num_experts_per_tok <= 64");
+    require(cfg.moe_intermediate_size <= 8192, "moe_intermediate_size <= 8192, for 64 KiB of workgroup memory");
     require(cfg.num_attention_heads <= 64 && cfg.swa_num_attention_heads <= 64, "at most 64 attention heads");
     require(
         cfg.swa_qk_nope_head_dim == cfg.qk_nope_head_dim && cfg.swa_qk_rope_head_dim == cfg.qk_rope_head_dim &&
