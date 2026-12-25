@@ -623,6 +623,92 @@ static void test_mla_attn_sparse_and_dense_fp8() {
     EXPECT_TRUE(rel_l2(read_bf16(out, want.size()), want) < 0.02);
 }
 
+struct AttnTileParams { uint32_t rows; uint32_t heads; uint32_t kv_cap; uint32_t window; uint32_t first_pos; uint32_t masked; uint32_t mask_words; float softmax_scale; };
+
+/** Checks the kernels that take 32 rows at once against the kernels for single rows, and that a row's bits do not depend on its slot. */
+static void test_mla_tiles_match_single_rows() {
+    Rng rng(65);
+    const uint32_t heads = 8, stride = 576, rank = 512, nope = 192, v_dim = 256;
+    const float scale = 1.0f / 16.0f;
+    const std::vector<float> sink = {2.0f, -1.0f, 4.0f, 6.0f, 0.0f, 1.0f, -3.0f, 9.0f};
+    const std::vector<float> inv_freq = rope_inv_freq(1.0e7f, 64);
+    struct Case { uint32_t T, first; };
+    for (const Case c : {Case{45, 0}, Case{17, 1500}, Case{1024, 1100}}) {
+        const uint32_t T = c.T, end = c.first + T, ring_cap = 1536, cap = 4096, sparse_k = 1536, words = 128;
+        const size_t slot_rows = static_cast<size_t>(cap) + 64u, th = static_cast<size_t>(T) * heads;
+        std::vector<int32_t> pos(T), slot(T, 0), thw;
+        std::iota(pos.begin(), pos.end(), static_cast<int32_t>(c.first));
+        for (const int32_t p : pos) thw.insert(thw.end(), 3u, p);
+        const auto near = [&](id<MTLBuffer> a, id<MTLBuffer> b, size_t row, const char* what) {
+            const std::vector<float> want = read_bf16(a, th * row), got = read_bf16(b, th * row);
+            double worst = 0.0;
+            for (size_t i = 0; i < th; ++i) worst = std::max(worst, rel_l2(got.data() + i * row, want.data() + i * row, row));
+            printf("  %s, %u rows from %u: worst head row %.2e\n", what, T, c.first, worst);
+            return worst < 6.0e-3;
+        };
+        const auto pad = [&](size_t row) { return random_bf16(rng, (th + 32u * heads) * row, -1.0f, 1.0f); };
+        const Bf16Tensor q_b = pad(nope + 64u), lat = pad(rank), gate = pad(v_dim), q = pad(stride);
+        auto b_w = random_bf16(rng, static_cast<size_t>(heads) * (nope + v_dim) * rank, -0.1f, 0.1f).buffer();
+        auto b_freq = to_buffer(inv_freq), b_axes = to_buffer(rope_pair_axes()), b_thw = to_buffer(thw), b_pos = to_buffer(pos), b_slot = to_buffer(slot);
+        auto b_sink = to_buffer(sink), b_q = q.buffer(), b_lat = lat.buffer(), b_gate = gate.buffer();
+        const auto out = [&](size_t row) { return g_ctx.buf(th * row * 2u); };
+        auto one_q = out(stride), all_q = out(stride), one_v = out(v_dim), all_v = out(v_dim);
+        const uint32_t tiles = (T + 31u) / 32u;
+        const AbsorbParams ap{T, heads, nope, 64u, v_dim, rank, 1u};
+        const UnabsorbParams up{T, heads, nope, v_dim, rank, 1u};
+        EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+            encode(enc, g_ctx.pso("hy4_mla_absorb_q_rope_bf16"), {q_b.buffer(), b_w, b_freq, b_axes, b_thw, one_q}, ap, MTLSizeMake(heads, T, 1), 128);
+            encode(enc, g_ctx.pso("hy4_mla_absorb_tile_bf16"), {q_b.buffer(), b_w, b_freq, b_axes, b_thw, all_q}, ap, MTLSizeMake(heads, tiles, 1), 128);
+            encode(enc, g_ctx.pso("hy4_mla_unabsorb_v_gate_bf16"), {b_lat, b_w, b_gate, one_v}, up, MTLSizeMake(heads, T, 1), 256);
+            encode(enc, g_ctx.pso("hy4_mla_unabsorb_tile_bf16"), {b_lat, b_w, b_gate, all_v}, up, MTLSizeMake(heads, tiles, v_dim / 64u), 128);
+        }));
+        EXPECT_TRUE(near(one_q, all_q, stride, "absorb") && near(one_v, all_v, v_dim, "unabsorb"));
+
+        auto b_ring = random_bf16(rng, static_cast<size_t>(ring_cap) * stride, -1.0f, 1.0f).buffer();
+        auto one_swa = out(rank), all_swa = out(rank);
+        EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+            encode(enc, g_ctx.pso("hy4_mla_attn_swa_bf16"), {b_q, b_ring, b_sink, b_pos, b_slot, one_swa},
+                   SwaAttnParams{T, heads, rank, 64u, ring_cap, 512u, scale}, MTLSizeMake(heads, T, 1), 256);
+            encode(enc, g_ctx.pso("hy4_mla_attn_tile_ring_bf16"), {b_q, b_ring, b_sink, all_swa},
+                   AttnTileParams{T, heads, ring_cap, 512u, c.first, 0u, 0u, scale}, MTLSizeMake(heads, tiles, 1), 128);
+        }));
+        EXPECT_TRUE(near(one_swa, all_swa, rank, "sliding window"));
+
+        std::vector<uint8_t> kv(slot_rows * 2u * stride);
+        std::vector<float> scales(slot_rows * 4u);
+        for (size_t r = 0; r < slot_rows; ++r) {
+            const std::vector<float> row = random_f32(rng, stride, -1.0f, 1.0f);
+            std::vector<float> back(stride);
+            for (const size_t at : {r, r + slot_rows}) quantize_kv_row(row.data(), rank, 64, kv.data() + at * stride, scales.data() + at * 2u, back.data());
+        }
+        std::vector<int32_t> topk(static_cast<size_t>(T) * sparse_k, -1);
+        for (uint32_t t = 0; t < T; ++t) {
+            for (int32_t i = 0; i < static_cast<int32_t>(sparse_k) && pos[t] - i - i / 3 >= 0; ++i) topk[static_cast<size_t>(t) * sparse_k + i] = pos[t] - i - i / 3;
+        }
+        auto b_kv = to_buffer(kv), b_scale = to_buffer(scales), b_topk = to_buffer(topk), one = out(rank);
+        std::vector<int32_t> second(T, 1);
+        EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+            encode(enc, g_ctx.pso_const_u32("hy4_mla_attn_sparse_fp8", 0u, 22), {b_q, b_kv, b_scale, b_sink, b_topk, b_pos, b_slot, one},
+                   SparseAttnParams{T, heads, rank, 64u, static_cast<uint32_t>(slot_rows), sparse_k, scale}, MTLSizeMake(heads, T, 1), 256);
+        }));
+        id<MTLBuffer> all[2] = {out(rank), out(rank)};
+        for (size_t s = 0; s < 2u; ++s) {
+            const std::vector<uint8_t> kv_slot(kv.begin() + static_cast<ptrdiff_t>(s * slot_rows * stride), kv.begin() + static_cast<ptrdiff_t>((s + 1u) * slot_rows * stride));
+            const std::vector<float> scale_slot(scales.begin() + static_cast<ptrdiff_t>(s * slot_rows * 2u), scales.begin() + static_cast<ptrdiff_t>((s + 1u) * slot_rows * 2u));
+            auto b_rows = g_ctx.buf(slot_rows * stride * 2u), b_seen = g_ctx.buf(static_cast<size_t>(T) * words * 4u);
+            EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+                encode(enc, g_ctx.pso_const_u32("hy4_kv_unpack_half", 0u, 22), {to_buffer(kv_slot), to_buffer(scale_slot), b_rows}, end, MTLSizeMake(end, 1, 1), 32);
+                struct { uint32_t rows, sparse_k, words, first_pos; } mask{T, sparse_k, words, c.first};
+                encode(enc, g_ctx.pso("hy4_selected_key_mask"), {b_topk, b_seen}, mask, MTLSizeMake(T, 1, 1), 256);
+                encode(enc, g_ctx.pso("hy4_mla_attn_tile_rows_half"), {b_q, b_rows, b_sink, b_seen, all[s]},
+                       AttnTileParams{T, heads, cap, cap, c.first, 1u, words, scale}, MTLSizeMake(heads, tiles, 1), 128);
+            }));
+        }
+        EXPECT_TRUE(near(one, all[0], rank, "selected keys"));
+        EXPECT_TRUE(std::memcmp(all[0].contents, all[1].contents, th * rank * 2u) == 0);
+    }
+}
+
 /** Pools a completed group and rotates the last 64 values of its key at the position of the group's first token. */
 static void test_indexpool_token_key_and_gated_pool() {
     Rng rng(20);
@@ -1392,6 +1478,7 @@ static void run_all() {
     run_test("hy4_metal_mla_prep_kv_rope_bf16_ring", test_mla_prep_kv_rope_bf16_ring);
     run_test("hy4_metal_mla_prep_kv_rope_fp8_split_scale", test_mla_prep_kv_rope_fp8_split_scale);
     run_test("hy4_metal_mla_absorb_q_rope_and_unabsorb_gate", test_mla_absorb_q_rope_and_unabsorb_gate);
+    run_test("hy4_metal_mla_tiles_match_single_rows", test_mla_tiles_match_single_rows);
     run_test("hy4_metal_mla_attn_swa_ring_bf16", test_mla_attn_swa_ring_bf16);
     run_test("hy4_metal_mla_attn_sparse_and_dense_fp8", test_mla_attn_sparse_and_dense_fp8);
     run_test("hy4_metal_indexpool_token_key_and_gated_pool", test_indexpool_token_key_and_gated_pool);

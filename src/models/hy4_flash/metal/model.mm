@@ -42,6 +42,9 @@ constexpr int kKvStride = 576;
 constexpr int kKvRank = 512;
 constexpr int kSmallRows = 8;
 constexpr int kGroupedMinRows = 17;
+constexpr int kTileRows = 32;
+constexpr int kTileKeys = 64;
+constexpr int kTileMaxKeys = 8192;
 constexpr int kScoreRows = 128;
 constexpr size_t kHalfScratchElems = 8u << 20;
 constexpr size_t kImageCacheEntries = 32;
@@ -67,6 +70,8 @@ struct AbsorbParams { uint32_t T, heads, qk_nope, rope_dim, v_dim, kv_rank, rope
 struct UnabsorbParams { uint32_t T, heads, qk_nope, v_dim, kv_rank, gated; };
 struct SwaAttnParams { uint32_t T, heads, kv_rank, rope_dim, kv_cap, window; float softmax_scale; };
 struct SparseAttnParams { uint32_t T, heads, kv_rank, rope_dim, kv_cap, sparse_k; float softmax_scale; };
+struct AttnTileParams { uint32_t rows, heads, kv_cap, window, first_pos, masked, mask_words; float softmax_scale; };
+struct KeyMaskParams { uint32_t rows, sparse_k, words, first_pos; };
 struct IdxTokenParams { uint32_t T, D, token_cap; float eps; };
 struct IdxPoolParams { uint32_t T, R, D, rope_dim, token_cap, max_groups; float eps; };
 struct IdxRopeParams { uint32_t T, heads, D, rope_dim; };
@@ -254,6 +259,7 @@ struct Hy4FlashModel::Impl {
     hy4_vision::VisionConfig vcfg;
     int max_seq = 0;
     int max_rows = 0;
+    const std::vector<Segment>* pass = nullptr;
     int max_groups = 0;
     int token_cap = 0;
     int n_slots = 0;
@@ -278,6 +284,7 @@ struct Hy4FlashModel::Impl {
     id<MTLBuffer> b_res = nil, b_post = nil, b_norm = nil, xr = nil, xr2 = nil;
     id<MTLBuffer> b_qa = nil, b_qan = nil, b_qb = nil, b_kva = nil, b_q = nil, b_lat = nil, b_gate = nil, b_v = nil;
     id<MTLBuffer> b_expert_in = nil;
+    id<MTLBuffer> b_kv_rows = nil, b_key_mask = nil;
     id<MTLBuffer> b_out = nil, b_idx_q = nil, b_idx_w = nil, b_idx_k = nil, b_scores = nil, b_topk = nil;
     id<MTLBuffer> b_mg = nil, b_mu = nil, b_ma = nil, b_shared = nil, b_router = nil, b_ids = nil, b_wts = nil;
     id<MTLBuffer> b_lat_in = nil, b_lat_out = nil, b_act_rot = nil, b_tilde = nil, b_dn_tilde = nil;
@@ -805,10 +812,12 @@ struct Hy4FlashModel::Impl {
         make(xr2, T * v_max * 4);
         make(b_qa, T * static_cast<size_t>(cfg.q_lora_rank) * 2);
         make(b_qan, T * static_cast<size_t>(cfg.q_lora_rank) * 2);
-        make(b_qb, T * heads * static_cast<size_t>(cfg.qk_nope_head_dim + cfg.qk_rope_head_dim) * 2);
+        make(b_qb, (T + kTileRows) * heads * static_cast<size_t>(cfg.qk_nope_head_dim + cfg.qk_rope_head_dim) * 2);
         make(b_kva, T * kKvStride * 2);
-        make(b_q, T * heads * kKvStride * 2);
-        make(b_lat, T * heads * kKvRank * 2);
+        make(b_q, (T + kTileRows) * heads * kKvStride * 2);
+        make(b_lat, (T + kTileRows) * heads * kKvRank * 2);
+        make(b_kv_rows, static_cast<size_t>(tile_key_limit() + kTileKeys) * kKvStride * 2);
+        make(b_key_mask, T * static_cast<size_t>(tile_key_limit() / 32) * 4);
         make(b_gate, T * v * 2);
         make(b_v, T * v * 2);
         make(b_out, T * H * 2);
@@ -868,7 +877,7 @@ struct Hy4FlashModel::Impl {
         const size_t S = static_cast<size_t>(n_slots), D = static_cast<size_t>(cfg.compressed_indexer_head_dim);
         for (auto& w : layers) {
             const size_t rows = S * static_cast<size_t>(w.kv_cap);
-            w.kv = alloc(rows * kKvStride * (w.swa || !kv_fp8 ? 2u : 1u));
+            w.kv = alloc((rows + (w.swa ? kTileKeys : 0u)) * kKvStride * (w.swa || !kv_fp8 ? 2u : 1u));
             if (w.swa) continue;
             w.kv_scale = alloc(rows * 2u * sizeof(float));
             w.idx_ring = alloc(S * static_cast<size_t>(token_cap) * D * 2u);
@@ -1044,16 +1053,52 @@ struct Hy4FlashModel::Impl {
         run(pso("hy4_rmsnorm_ihc_post_bf16"), {out, norm, b_post, b_res}, ihc(T), g(T), 256);
     }
 
+    int tile_key_limit() const { return std::min(kTileMaxKeys, (max_seq + kTileKeys - 1) / kTileKeys * kTileKeys); }
+
+    /** Attends the rows of a pass with one segment 32 at a time. Returns false when the pass needs the kernels for single rows. */
+    bool encode_attention_tiles(const LayerWeights& w, const Segment& s, bool sparse, id<MTLBuffer> selected, float scale) {
+        const AttentionWeights& a = w.attn;
+        const int end = s.pos + s.len;
+        const size_t slot_row = static_cast<size_t>(s.slot) * static_cast<size_t>(w.kv_cap);
+        if (s.len < kGroupedMinRows) return false;
+        const MTLSize tiles = g(a.heads, (s.len + kTileRows - 1) / kTileRows);
+        if (w.swa) {
+            if (w.kv_cap % kTileKeys != 0 && w.kv_cap < max_seq) return false;
+            run(pso("hy4_mla_attn_tile_ring_bf16"), {b_q, Buf(w.kv, slot_row * kKvStride * 2u), a.sink, b_lat},
+                AttnTileParams{u(s.len), u(a.heads), u(w.kv_cap), u(cfg.sliding_window), u(s.pos), 0u, 0u, scale}, tiles, 128);
+            return true;
+        }
+        if (end > tile_key_limit()) return false;
+        const int topk = cfg.compressed_indexer_candidate_topk, words = tile_key_limit() / 32;
+        bar();
+        run(kv_pso("hy4_kv_unpack_half"), {Buf(w.kv, slot_row * kKvStride * (kv_fp8 ? 1u : 2u)), Buf(w.kv_scale, slot_row * 8u), b_kv_rows},
+            SizeParams{u(end)}, g(end), 32);
+        if (sparse) {
+            run(pso("hy4_selected_key_mask"), {selected, b_key_mask},
+                KeyMaskParams{u(s.len), u(topk), u(words), u(s.pos)}, g(s.len), 256);
+        }
+        bar();
+        run(pso("hy4_mla_attn_tile_rows_half"), {b_q, b_kv_rows, a.sink, b_key_mask, b_lat},
+            AttnTileParams{u(s.len), u(a.heads), u(tile_key_limit()), u(tile_key_limit()), u(s.pos), sparse ? 1u : 0u, u(words), scale}, tiles, 128);
+        return true;
+    }
+
     void encode_absorb(const AttentionWeights& a, int T, id<MTLBuffer> freq, id<MTLBuffer> thw) {
-        run(pso("hy4_mla_absorb_q_rope_bf16"), {b_qb, a.kv_b, freq, axes, thw, b_q},
+        const bool tiles = T >= kGroupedMinRows;
+        run(pso(tiles ? "hy4_mla_absorb_tile_bf16" : "hy4_mla_absorb_q_rope_bf16"), {b_qb, a.kv_b, freq, axes, thw, b_q},
             AbsorbParams{u(T), u(a.heads), u(cfg.qk_nope_head_dim), u(cfg.qk_rope_head_dim), u(cfg.v_head_dim), kKvRank,
                          cfg.mrope_interleaved ? 1u : 0u},
-            g(a.heads, T), 128);
+            g(a.heads, tiles ? (T + kTileRows - 1) / kTileRows : T), 128);
     }
 
     void encode_unabsorb(const AttentionWeights& a, int T) {
-        run(pso("hy4_mla_unabsorb_v_gate_bf16"), {b_lat, a.kv_b, b_gate, b_v},
-            UnabsorbParams{u(T), u(a.heads), u(cfg.qk_nope_head_dim), u(cfg.v_head_dim), kKvRank, 1u}, g(a.heads, T), 256);
+        const UnabsorbParams p{u(T), u(a.heads), u(cfg.qk_nope_head_dim), u(cfg.v_head_dim), kKvRank, 1u};
+        if (T >= kGroupedMinRows) {
+            run(pso("hy4_mla_unabsorb_tile_bf16"), {b_lat, a.kv_b, b_gate, b_v}, p,
+                MTLSizeMake(static_cast<NSUInteger>(a.heads), static_cast<NSUInteger>((T + kTileRows - 1) / kTileRows), static_cast<NSUInteger>(cfg.v_head_dim / 64)), 128);
+        } else {
+            run(pso("hy4_mla_unabsorb_v_gate_bf16"), {b_lat, a.kv_b, b_gate, b_v}, p, g(a.heads, T), 256);
+        }
     }
 
     KvPrepParams kv_params(int T, int cap, float eps) const {
@@ -1127,11 +1172,12 @@ struct Hy4FlashModel::Impl {
             stage("attn.index");
         }
         const float scale = cfg.attention_softmax_scale(0);
-        if (w.swa) {
+        const bool tiles = pass->size() == 1u && encode_attention_tiles(w, pass->front(), sparse, selected, scale);
+        if (!tiles && w.swa) {
             run(pso("hy4_mla_attn_swa_bf16"), {b_q, w.kv, a.sink, b_pos, b_slot, b_lat},
                 SwaAttnParams{u(T), u(a.heads), kKvRank, u(cfg.qk_rope_head_dim), u(w.kv_cap), u(cfg.sliding_window), scale},
                 g(a.heads, T), 256);
-        } else {
+        } else if (!tiles) {
             run(kv_pso("hy4_mla_attn_sparse_fp8"), {b_q, w.kv, w.kv_scale, a.sink, selected, b_pos, b_slot, b_lat},
                 SparseAttnParams{u(T), u(a.heads), kKvRank, u(cfg.qk_rope_head_dim), u(w.kv_cap), u(topk), scale}, g(a.heads, T), 256);
         }
@@ -1247,6 +1293,7 @@ struct Hy4FlashModel::Impl {
         std::memcpy(b_tok.contents, tokens, static_cast<size_t>(T) * sizeof(int32_t));
         const int R = cfg.compressed_indexer_compress_ratio;
         ++run_id;
+        pass = &segments;
         run_max_end = 0;
         for (const auto& s : segments) {
             SlotState& st = slots[static_cast<size_t>(s.slot)];
