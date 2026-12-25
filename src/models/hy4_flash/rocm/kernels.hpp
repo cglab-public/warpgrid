@@ -67,7 +67,7 @@ void launch_hy4_linear(
 
 /**
  * FITQ2 linear map `[T, N] = [T, K] W^T` with an unrotated output; writes `y_bf16` or, when it is null, `y_f32`. `x_rot`
- * `[T, K]` receives the rotated input. A row gets the same bits for every `T`. `reuse_rot` keeps the rotation left there by the
+ * `[T, K]` receives the rotated input as scaled FP16 rows. A row gets the same bits for every `T`. `reuse_rot` keeps the rotation left there by the
  * previous call with the same `x`, `isigns` and `T`.
  */
 void launch_hy4_fitq2_linear(

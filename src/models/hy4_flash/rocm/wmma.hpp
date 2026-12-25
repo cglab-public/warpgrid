@@ -8,12 +8,23 @@ namespace ink {
 namespace hy4_rocm {
 
 using Bf16x16 = short __attribute__((ext_vector_type(16)));
+using Fp16x16 = _Float16 __attribute__((ext_vector_type(16)));
 using F32x8 = float __attribute__((ext_vector_type(8)));
 
 /** Accumulates `a b^T`: lane `l` holds row `l % 16` of both operands and result elements `[2 * j + l / 16, l % 16]`. */
 __device__ __forceinline__ F32x8 wmma16(Bf16x16 a, Bf16x16 b, F32x8 acc) {
 #if WARPGRID_ROCM_QUANT_GFX11_WMMA
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
+#else
+    (void)a;
+    (void)b;
+    return acc;
+#endif
+}
+
+__device__ __forceinline__ F32x8 wmma16(Fp16x16 a, Fp16x16 b, F32x8 acc) {
+#if WARPGRID_ROCM_QUANT_GFX11_WMMA
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
 #else
     (void)a;
     (void)b;

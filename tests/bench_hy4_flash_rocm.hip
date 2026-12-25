@@ -13,8 +13,6 @@ namespace ink {
 namespace hy4_rocm {
 namespace {
 
-using F16x16 = _Float16 __attribute__((ext_vector_type(16)));
-
 void check(hipError_t e, const char* what) {
     if (e == hipSuccess) return;
     fprintf(stderr, "%s: %s\n", what, hipGetErrorString(e));
@@ -38,18 +36,6 @@ double median_seconds(F&& f) {
 }
 
 enum class Operands { registers, lds_weights, lds_both };
-
-__device__ __forceinline__ F32x8 multiply(Bf16x16 a, Bf16x16 b, F32x8 acc) { return wmma16(a, b, acc); }
-
-__device__ __forceinline__ F32x8 multiply(F16x16 a, F16x16 b, F32x8 acc) {
-#if WARPGRID_ROCM_QUANT_GFX11_WMMA
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
-#else
-    (void)a;
-    (void)b;
-    return acc;
-#endif
-}
 
 template <typename V>
 __device__ __forceinline__ V operand(uint32_t bits) {
@@ -103,7 +89,7 @@ __global__ __launch_bounds__(32) void gemm_rate_kernel(uint32_t steps, uint32_t 
 #pragma unroll
         for (uint32_t b = 0u; b < kBlocks; ++b) {
 #pragma unroll
-            for (uint32_t j = 0u; j < kColumns; ++j) acc[b][j] = multiply(x[b], w[j], acc[b][j]);
+            for (uint32_t j = 0u; j < kColumns; ++j) acc[b][j] = wmma16(x[b], w[j], acc[b][j]);
         }
     }
     float sum = 0.0f;
@@ -260,14 +246,17 @@ void shared_decode_rates(const uint32_t* streams, size_t bytes, float* x, float*
     check(hipMemcpy(srow, h_srow.data(), h_srow.size() * 2u, hipMemcpyHostToDevice), "row scales");
     std::mt19937 rng(2);
     std::normal_distribution<float> normal;
-    for (size_t i = 0; i < static_cast<size_t>(kT) * kK; ++i) x[i] = normal(rng);
-    hipLaunchKernelGGL(split_rows_kernel, dim3(kT * kK / 256u), 256, 0, nullptr, x, static_cast<size_t>(kT) * kK);
+    auto* packed = reinterpret_cast<_Float16*>(x);
+    float* scale = x + static_cast<size_t>(kT) * kK / 2u;
+    for (size_t i = 0; i < static_cast<size_t>(kT) * kK; ++i) packed[i] = static_cast<_Float16>(1000.0f * normal(rng));
+    std::fill_n(scale, kT, 0.001f);
     const size_t words = static_cast<size_t>(kN / 16u) * (kK / 16u) * code.words();
     const size_t copies = std::max<size_t>(bytes / 4u / words, 1u);
     std::vector<float> want, got(static_cast<size_t>(kT) * kN);
     const auto time = [&](const char* name, auto&& launch) {
         RowsArgs a;
-        a.x = x;
+        a.x = packed;
+        a.x_scale = scale;
         a.srow = srow;
         a.y_f32 = y;
         a.M = kT;
@@ -289,9 +278,13 @@ void shared_decode_rates(const uint32_t* streams, size_t bytes, float* x, float*
     time("decode per 32 rows", [](const RowsArgs& a) {
         hipLaunchKernelGGL((fitq2_rows_kernel<Decoder, 2u, 4u, 1u, false>), dim3(a.N >> 6u, a.M >> 5u), 32, 0, nullptr, a);
     });
-    time("decode per 64 rows", [](const RowsArgs& a) { launch_shared_rows<Decoder, 2u, 1u>(a, nullptr); });
-    time("decode per 128 rows", [](const RowsArgs& a) { launch_shared_rows<Decoder, 4u, 1u>(a, nullptr); });
-    time("decode per 256 rows", [](const RowsArgs& a) { launch_shared_rows<Decoder, 8u, 1u>(a, nullptr); });
+    time("4 waves of 32 x 64", [](const RowsArgs& a) { launch_shared_rows<Decoder, 4u, 2u, 4u, 1u>(a, nullptr); });
+    time("8 waves of 32 x 64", [](const RowsArgs& a) { launch_shared_rows<Decoder, 8u, 2u, 4u, 1u>(a, nullptr); });
+    time("4 waves of 32 x 128", [](const RowsArgs& a) { launch_shared_rows<Decoder, 4u, 2u, 8u, 1u>(a, nullptr); });
+    time("8 waves of 32 x 128", [](const RowsArgs& a) { launch_shared_rows<Decoder, 8u, 2u, 8u, 1u>(a, nullptr); });
+    time("2 waves of 64 x 64", [](const RowsArgs& a) { launch_shared_rows<Decoder, 2u, 4u, 4u, 1u>(a, nullptr); });
+    time("4 waves of 64 x 64", [](const RowsArgs& a) { launch_shared_rows<Decoder, 4u, 4u, 4u, 1u>(a, nullptr); });
+    time("8 waves of 64 x 64", [](const RowsArgs& a) { launch_shared_rows<Decoder, 8u, 4u, 4u, 1u>(a, nullptr); });
     check(hipFree(srow), "free");
 }
 
@@ -315,7 +308,7 @@ int run() {
     const auto* streams = static_cast<const uint32_t*>(vram);
     auto* words = static_cast<uint32_t*>(out);
     gemm_rates<Bf16x16>("BF16", 0x3C003C00u, static_cast<float*>(out));
-    gemm_rates<F16x16>("FP16", 0x20002000u, static_cast<float*>(out));
+    gemm_rates<Fp16x16>("FP16", 0x20002000u, static_cast<float*>(out));
     decode_rates<rocm_quant::Fitq2Fq2p5Decoder>("fq2.5", 10325, streams, kStreamBytes, words);
     decode_rates<rocm_quant::Fitq2Fq3Decoder>("fq3", 2030, streams, kStreamBytes, words);
     decode_rates<rocm_quant::Fitq2Fq3p5Decoder>("fq3.5", 10235, streams, kStreamBytes, words);
