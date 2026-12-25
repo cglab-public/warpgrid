@@ -29475,9 +29475,9 @@ int main(int argc, char** argv) {
             R"(,"response_format":{"type":"json_schema","json_schema":{"name":"n","schema":{"type":"object","properties":{"z":{"type":"integer"},"a":{"type":"string"}}}}})";
         const std::string object = R"(,"response_format":{"type":"json_object"})";
         const std::string schema_text =
-            "Answer only with JSON that matches this JSON schema: "
+            "nswer only with JSON that matches this JSON schema: "
             R"({"type": "object", "properties": {"z": {"type": "integer"}, "a": {"type": "string"}}})";
-        const std::string object_text = "Answer only with a JSON object.";
+        const std::string object_text = "nswer only with a JSON object.";
         const std::string mode = "<｜reasoning_mode:opensource｜>";
 
         for (const auto& [format, text] : {std::pair{schema, schema_text}, std::pair{object, object_text}}) {
@@ -29487,7 +29487,8 @@ int main(int argc, char** argv) {
                     const size_t at = plain.find(mode);
                     EXPECT_TRUE(at != std::string::npos);
                     const bool alone = t.empty() && m.rfind(system, 0) != 0;
-                    EXPECT_EQ(render(m, t + format), plain.substr(0, at) + (alone ? "" : "\n\n") + text + plain.substr(at));
+                    const std::string sentence = (t.empty() ? "A" : "When you do not call a function, a") + text;
+                    EXPECT_EQ(render(m, t + format), plain.substr(0, at) + (alone ? "" : "\n\n") + sentence + plain.substr(at));
                 }
             }
         }

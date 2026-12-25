@@ -2492,14 +2492,15 @@ public:
         return on;
     }
 
-    /** Returns the sentence that tells Hy4.1-flash which JSON the request's `response_format` allows; empty when it asks for none. */
-    static std::string hy4_flash_format_instruction(const json::Value& req) {
+    /** Returns the sentence that tells Hy4.1-flash which JSON the request's `response_format` allows, and leaves function calls free; empty when it asks for none. */
+    static std::string hy4_flash_format_instruction(const json::Value& req, bool has_tools) {
         const auto& format = req["response_format"];
         const std::string& type = format["type"].as_str();
-        if (type == "json_object") return "Answer only with a JSON object.";
+        const std::string answer = has_tools ? "When you do not call a function, answer only with " : "Answer only with ";
+        if (type == "json_object") return answer + "a JSON object.";
         const auto& schema = format["json_schema"]["schema"];
         if (type != "json_schema" || !schema.is_object()) return "";
-        return "Answer only with JSON that matches this JSON schema: " + json::dump_in_source_order(schema);
+        return answer + "JSON that matches this JSON schema: " + json::dump_in_source_order(schema);
     }
 
     /**
@@ -2567,7 +2568,7 @@ public:
             lit("\nAt the end of function call returns, you should print ");
             sp("</tool_calls:opensource>");
         };
-        const std::string format_instruction = hy4_flash_format_instruction(req);
+        const std::string format_instruction = hy4_flash_format_instruction(req, has_tools);
         const auto lead_system = [&](const std::string& content) {
             open_turn("system");
             if (has_tools) {
