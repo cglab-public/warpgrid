@@ -666,6 +666,7 @@ void test_index_pool_selection_matches_reference() {
     for (int r = 0; r < C::kRatio; ++r) run("single-token decode", {3200 + r}, {}, {});
     run("packed rows of three slots", {3003, 2047, 2048, 2501, 3595, 3596}, {2, 0, 0, 1, 1, 1}, {});
     run("slot with equal groups", {3003, 3590, 410}, {2, 2, 2}, {});
+    run("packed rows at the start of a slot", {0, 3, 5, 3003}, {0, 1, 2, 0}, {});
     run("rotary positions apart from token indices", range(3000, 8), {}, {90, 91, 92, 93, 400, 401, 402, 403});
     run("packed rows with rotary positions", {2999, 3000, 2600}, {1, 1, 2}, {12, 13, 5000});
 }
