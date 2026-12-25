@@ -455,6 +455,7 @@ public:
 
     hy4_vision::VisionConfig vision_cfg;
     bool vision_enabled = false;
+    bool load_started = false;
     std::shared_ptr<hy4_cuda::VisionTower> vision_tower;
     std::vector<std::shared_ptr<Hy4FlashImageRows>> image_cache;
     std::vector<int32_t> engram_skip_ids;

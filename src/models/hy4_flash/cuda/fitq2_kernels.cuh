@@ -29,6 +29,9 @@ inline constexpr uint32_t kFitq2MoeGemmRows = 8u;
 /** Largest number of token and expert pairs of one call, from the grid limit and the scratch index type. */
 inline constexpr uint32_t kFitq2MoeMaxPairs = 1u << 28u;
 
+/** Largest number of tokens of one pass: the reduction uses one grid row for each token. */
+inline constexpr uint32_t kFitq2MoeMaxRows = 65535u;
+
 /** Weight rows decoded per matrix product, few enough for the decoded weights to stay in the GPU's L2 cache. */
 inline constexpr uint32_t kFitq2MoeGemmChunk = 1536u;
 
@@ -464,7 +467,9 @@ inline void launch_fitq2_moe_bf16(
     float swiglu_limit,
     cudaStream_t stream) {
     if (T == 0u || K_top == 0u) return;
-    if (T > kFitq2MoeMaxPairs / K_top) throw std::invalid_argument("Hy4Flash FITQ 2.0: too many token and expert pairs");
+    if (T > kFitq2MoeMaxRows || T > kFitq2MoeMaxPairs / K_top) {
+        throw std::invalid_argument("Hy4Flash FITQ 2.0: too many token and expert pairs");
+    }
     const uint32_t slots = T * K_top;
     const uint32_t experts = banks.experts;
     const uint32_t rot = std::max(1u, banks.gu_rot_in);

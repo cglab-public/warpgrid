@@ -1,5 +1,6 @@
 #pragma once
 #include "models/hy4_flash/cuda/fitq2_kernels.cuh"
+#include "models/hy4_flash/cuda/limits.hpp"
 #include "models/hy4_flash/cuda/model.hpp"
 #include "models/hy4_flash/cuda/vision_kernels.cuh"
 #include "models/hy4_flash/fitq2_layout.hpp"
@@ -17,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace ink {
@@ -140,7 +142,8 @@ void Hy4FlashModel::release() noexcept {
 
 void Hy4FlashModel::check_fitq2_memory(bool runtime_allocated) const {
     const auto& manifest = fitq2_archive->manifest();
-    const auto weights = hy4_fitq2::count_weight_bytes(manifest, cfg.num_hidden_layers);
+    auto weights = hy4_fitq2::count_weight_bytes(manifest, cfg.num_hidden_layers);
+    if (std::getenv("WARPGRID_HY4_ENGRAM_OFF") != nullptr) weights.engram_tables = 0u;
     hy4_fitq2::MemoryRequest request;
     request.slots = max_slots;
     request.load_dfly = draft_k > 0;
@@ -208,6 +211,13 @@ void Hy4FlashModel::check_fitq2_payloads(const SafetensorsFile& st) const {
         if (engram_float && record.dtype != fitq2::Fitq2Dtype::BF16) {
             throw std::runtime_error("Hy4Flash FITQ 2.0: Engram weights must be BF16: " + spec.name);
         }
+    }
+    if (!vision_enabled) return;
+    for (const auto& [name, record] : manifest.tensors) {
+        if (name.rfind("vit.", 0u) != 0u) continue;
+        const std::string stored = hy4_resolve_name(st, name);
+        if (stored.empty()) throw std::runtime_error("Hy4Flash FITQ 2.0: missing shard data for tensor " + name);
+        hy4_fitq2::check_exact_payload(record, st.info(stored));
     }
 }
 
@@ -667,7 +677,7 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     const int max_local_heads = std::max(cfg.num_attention_heads, cfg.swa_num_attention_heads) / tp_size;
     const int qk_dim = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim;
     const int kv_stride = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
-    const int max_inter_loc = std::max(cfg.intermediate_size, cfg.moe_intermediate_size) / tp_size;
+    const int max_inter_loc = std::max({cfg.intermediate_size, cfg.moe_intermediate_size, draft_k > 0 ? dfly.cfg.intermediate_size : 0}) / tp_size;
     const int max_groups = (max_seq_len + cfg.compressed_indexer_compress_ratio - 1) / cfg.compressed_indexer_compress_ratio;
 
     d_tokens = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(T) * sizeof(int32_t)));
@@ -826,7 +836,9 @@ void Hy4FlashModel::allocate_fitq2_buffers() {
     const size_t heads = static_cast<size_t>(std::max(cfg.num_attention_heads, cfg.swa_num_attention_heads));
     const size_t mla = heads * static_cast<size_t>(std::max(cfg.v_head_dim, cfg.qk_nope_head_dim + cfg.qk_rope_head_dim));
     const size_t inner = static_cast<size_t>(std::max(cfg.intermediate_size, dfly.cfg.intermediate_size));
-    const size_t width = std::max({mla, inner, static_cast<size_t>(cfg.hidden_size)});
+    const size_t index = static_cast<size_t>(cfg.compressed_indexer_num_attention_heads) * static_cast<size_t>(cfg.compressed_indexer_head_dim);
+    const size_t width = std::max({mla, inner, index, static_cast<size_t>(cfg.hidden_size), static_cast<size_t>(cfg.q_lora_rank),
+                                   static_cast<size_t>(cfg.routed_expert_hidden_size), static_cast<size_t>(cfg.moe_intermediate_size)});
     d_fitq_x_rot = static_cast<float*>(gpu_alloc(T * width * sizeof(float)));
     d_fitq_y_tilde = static_cast<float*>(gpu_alloc(T * width * sizeof(float)));
     const size_t pairs = T * static_cast<size_t>(cfg.num_experts_per_tok);
@@ -990,6 +1002,7 @@ void Hy4FlashModel::load_weights(const std::string& model_path) {
 }
 
 void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chunk_in, int n_slots) {
+    if (std::exchange(load_started, true)) throw std::runtime_error("Hy4Flash: a model object loads only once");
     try {
         load_checkpoint(model_path, max_seq, max_chunk_in, n_slots);
     } catch (...) {
@@ -1006,9 +1019,7 @@ void Hy4FlashModel::load_checkpoint(const std::string& model_path, int max_seq, 
     if (is_fitq2_model && tp_size != 1) {
         throw std::runtime_error("Hy4Flash: FITQ 2.0 checkpoints run on one rank; tensor parallelism is not supported");
     }
-    if (cfg.routed_expert_hidden_size > 16384 || cfg.moe_intermediate_size > 16384) {
-        throw std::runtime_error("Hy4Flash: routed expert width exceeds CUDA shared-memory limit");
-    }
+    hy4_cuda::check_model_limits(cfg);
     max_seq_len = max_seq;
     max_chunk = std::max(1, max_chunk_in);
     if (draft_k > 0) {

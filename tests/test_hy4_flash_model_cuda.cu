@@ -9,6 +9,7 @@
 #include <fstream>
 #include <functional>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -267,10 +268,10 @@ void test_batch_refuses_image_rows(ink::Hy4FlashModel& m, const TextGolden& g) {
     check(error.find("image tokens") != std::string::npos, "batched decoding refuses an image position");
 }
 
-/** Makes a copy of a checkpoint directory in which the shard entry of one norm has another dtype. */
+/** Makes a copy of a checkpoint directory in which the shard entry of `tensor` has another dtype. */
 class WrongShard {
 public:
-    explicit WrongShard(const std::string& dir)
+    WrongShard(const std::string& dir, const std::string& tensor)
         : dir_(std::filesystem::temp_directory_path() / ("hy4_wrong_shard_" + std::to_string(getpid()))) {
         std::filesystem::create_directory(dir_);
         for (const auto& entry : std::filesystem::directory_iterator(dir)) {
@@ -283,7 +284,7 @@ public:
                 header.resize(size);
                 in.read(header.data(), static_cast<std::streamsize>(size));
             }
-            const size_t name = header.find("model.layers.1.input_layernorm.weight");
+            const size_t name = header.find("\"" + tensor + ".data\"");
             if (name == std::string::npos) {
                 std::filesystem::create_symlink(std::filesystem::canonical(entry.path()), target);
                 continue;
@@ -309,10 +310,12 @@ private:
     std::filesystem::path dir_;
 };
 
-/** Checks that loads which cannot work name the reason, free their memory, and leave the model usable for another load. */
+/**
+ * Checks that loads which cannot work name the reason and free their memory, so that another model can load. Unified
+ * memory is shared with other processes, so the free amount gets one minute to come back; a leak would stay.
+ */
 void test_failed_loads(const std::string& dir, const TextGolden& g) {
-    ink::Hy4FlashModel m;
-    const auto error = [&m](const std::string& path, int max_seq) -> std::string {
+    const auto error = [](ink::Hy4FlashModel& m, const std::string& path, int max_seq) -> std::string {
         try {
             m.load(path, max_seq, 512, 4);
         } catch (const std::exception& e) {
@@ -321,17 +324,25 @@ void test_failed_loads(const std::string& dir, const TextGolden& g) {
         return {};
     };
     size_t before = 0u, after = 0u, total = 0u;
-    check(error(dir, 1 << 26).find("does not fit in memory") != std::string::npos, "a KV cache that does not fit is refused");
+    ink::Hy4FlashModel large;
+    check(error(large, dir, 1 << 26).find("does not fit in memory") != std::string::npos, "a KV cache that does not fit is refused");
     cuda_ok(cudaMemGetInfo(&before, &total));
-    {
-        const WrongShard wrong(dir);
-        check(wrong.changed, "the copied shard has a wrong dtype");
-        const std::string text = error(wrong.path(), 131072);
-        check(text.find("does not match the manifest") != std::string::npos && text.find("input_layernorm") != std::string::npos,
-              "a shard that differs from the manifest is refused");
+    for (const std::string tensor : {"model.layers.1.input_layernorm.weight", "vit.perceive.norm.weight"}) {
+        const WrongShard wrong(dir, tensor);
+        check(wrong.changed, "the copied shard has a wrong dtype for " + tensor);
+        ink::Hy4FlashModel failed;
+        const std::string text = error(failed, wrong.path(), 131072);
+        check(text.find("does not match the manifest") != std::string::npos && text.find(tensor) != std::string::npos,
+              "a shard that differs from the manifest is refused: " + tensor);
+        for (int wait = 0; wait < 60; ++wait) {
+            cuda_ok(cudaMemGetInfo(&after, &total));
+            if (after + (size_t{512} << 20u) > before) break;
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+        check(failed.gpu_allocs.empty() && after + (size_t{512} << 20u) > before, "a failed load frees its device memory");
+        check(error(failed, dir, 4096).find("once") != std::string::npos, "a model object does not load twice");
     }
-    cuda_ok(cudaMemGetInfo(&after, &total));
-    check(m.gpu_allocs.empty() && after + (size_t{512} << 20u) > before, "a failed load frees its device memory");
+    ink::Hy4FlashModel m;
     m.load(dir, 4096, 512, 4);
     std::vector<float> got;
     start_slot(m, g, 0);

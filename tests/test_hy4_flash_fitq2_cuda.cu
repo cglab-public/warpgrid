@@ -273,7 +273,22 @@ void test_dfly_logit_correction_bf16() {
 
 }
 
+/** Checks that token and pair counts beyond the kernel grid and the scratch are refused before any launch. */
+void test_moe_size_limits() {
+    const auto refused = [](uint32_t rows, uint32_t top) {
+        try {
+            launch_fitq2_moe_bf16(nullptr, nullptr, nullptr, {}, {}, nullptr, rows, top, 0.0f, nullptr);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    check(refused(65536u, 1u), "a pass with more rows than one grid axis holds is refused");
+    check(refused(65535u, 8192u), "a pass with too many token and expert pairs is refused");
+}
+
 int main() {
+    run("moe_size_limits", test_moe_size_limits);
     run("moe_layer_fq3", [] { test_moe_layer("fq3"); });
     run("moe_layer_fq3p5", [] { test_moe_layer("fq3p5"); });
     run("engram_int4_lookup", test_engram_int4_lookup);

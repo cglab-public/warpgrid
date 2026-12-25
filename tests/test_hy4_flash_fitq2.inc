@@ -157,6 +157,43 @@ static void test_hy4_flash_fitq2_engram_head_width_must_be_even() {
     EXPECT_TRUE(hy4_fitq2_error([&] { ink::hy4_fitq2::engram_table(m, cfg, 1); }).find("even") != std::string::npos);
 }
 
+/** Both published checkpoints, FITQ 2.0 and INT4, have the same sizes. */
+static void test_hy4_flash_cuda_limits() {
+    auto int4 = ink::Hy4FlashConfig::parse_json(json::parse(R"({
+      "model_type": "hy_v4_flash",
+      "quantization_config": {"quant_method": "compressed-tensors", "format": "mixed-precision"},
+      "vision_config": {"hidden_size": 1152, "out_hidden_size": 3072},
+      "text_config": {
+        "model_type": "hy_v4_flash", "hidden_size": 3072, "q_lora_rank": 1024, "intermediate_size": 13824, "hc_mult": 4, "n_routed_experts": 512, "num_experts_per_tok": 16,
+        "n_shared_experts": 1, "moe_intermediate_size": 1536, "routed_expert_hidden_size": 1536, "qk_nope_head_dim": 192,
+        "qk_rope_head_dim": 64, "v_head_dim": 256, "swa_qk_nope_head_dim": 192, "swa_qk_rope_head_dim": 64,
+        "swa_v_head_dim": 256, "compressed_indexer_compress_ratio": 4, "compressed_indexer_num_attention_heads": 16,
+        "engram_n_embed_per_ngram": 768, "engram_n_head_per_ngram": 8}
+    })"));
+    EXPECT_TRUE(int4.quant_method == ink::Hy4FlashQuantMethod::CompressedTensors);
+    EXPECT_HY4_OK(ink::hy4_cuda::check_model_limits(int4));
+    EXPECT_HY4_OK(ink::hy4_cuda::check_model_limits(hy4_fitq2_test::checkpoint_config()));
+    const auto refused = [&](const std::string& name, auto&& mutate) {
+        auto cfg = int4;
+        mutate(cfg);
+        return hy4_fitq2_error([&] { ink::hy4_cuda::check_model_limits(cfg); }).find(name) != std::string::npos;
+    };
+    EXPECT_TRUE(refused("n_routed_experts", [](auto& c) { c.n_routed_experts = 1025; }));
+    EXPECT_TRUE(refused("num_experts_per_tok", [](auto& c) { c.num_experts_per_tok = 17; }));
+    EXPECT_TRUE(refused("n_shared_experts", [](auto& c) { c.n_shared_experts = 2; }));
+    EXPECT_TRUE(refused("routed_expert_hidden_size", [](auto& c) { c.routed_expert_hidden_size = 16385; }));
+    EXPECT_TRUE(refused("moe_intermediate_size", [](auto& c) { c.moe_intermediate_size = 16385; }));
+    EXPECT_TRUE(refused("qk_nope_head_dim", [](auto& c) { c.qk_nope_head_dim = c.swa_qk_nope_head_dim = 257; }));
+    EXPECT_TRUE(refused("compress_ratio", [](auto& c) { c.compressed_indexer_compress_ratio = 32; }));
+    EXPECT_TRUE(refused("hidden_size", [](auto& c) { c.hidden_size = 8200; }));
+    EXPECT_TRUE(refused("hidden_size must be a multiple of 16", [](auto& c) { c.hidden_size = 3080; }));
+    EXPECT_TRUE(refused("q_lora_rank must be a multiple of 16", [](auto& c) { c.q_lora_rank = 1032; }));
+    EXPECT_TRUE(refused("hc_mult", [](auto& c) { c.hc_mult = 8; }));
+    EXPECT_TRUE(refused("sliding-window", [](auto& c) { c.swa_qk_nope_head_dim = 128; }));
+    EXPECT_TRUE(refused("sliding-window", [](auto& c) { c.swa_v_head_dim = 128; }));
+    EXPECT_TRUE(refused("Engram head width", [](auto& c) { c.engram_n_embed_per_ngram = 8 * 385; }));
+}
+
 static void test_hy4_flash_fitq2_shard_payload_must_match_the_manifest() {
     const auto m = hy4_fitq2_test::checkpoint_manifest();
     const auto& record = m.tensors.at("model.norm.weight");
