@@ -147,6 +147,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/hy4_flash/dfly_config.hpp"
 #include "models/hy4_flash/dfly_reference.hpp"
 #include "models/hy4_flash/fitq2_layout.hpp"
+#include "models/hy4_flash/metal/load_checks.hpp"
 #include "models/hy4_flash/reference.hpp"
 #include "models/hy4_flash/rocm/load_checks.hpp"
 #include "models/hy4_flash/vision.hpp"
@@ -18423,6 +18424,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_hy4_flash_fitq2.inc"
 #include "test_hy4_flash_vision.inc"
 #include "test_hy4_flash_rocm_load.inc"
+#include "test_hy4_flash_metal_load.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -18604,6 +18606,7 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_vision_tool_result_images_follow_the_calls", test_hy4_flash_vision_tool_result_images_follow_the_calls);
     run_test("hy4_flash_vision_chat_renders_image_placeholders", test_hy4_flash_vision_chat_renders_image_placeholders);
     run_test("hy4_flash_vision_server_uses_the_model_image_rules", test_hy4_flash_vision_server_uses_the_model_image_rules);
+    run_test("hy4_flash_metal_rejects_unsupported_sizes", test_hy4_flash_metal_rejects_unsupported_sizes);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);

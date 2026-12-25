@@ -49,19 +49,22 @@ src/metal/muse_glimmer_kernels.air: src/models/muse_glimmer/metal/kernels.metal
 src/metal/nemochonk_kernels.air: src/models/nemochonk/metal/kernels.metal
 	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/models/nemochonk/metal/kernels.metal -o src/metal/nemochonk_kernels.air
 
-src/metal/kernels.metallib: src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/fitq_kernels.air src/metal/gguf_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air
-	xcrun -sdk macosx metallib src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/fitq_kernels.air src/metal/gguf_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air -o src/metal/kernels.metallib
+src/metal/hy4_flash_kernels.air: src/models/hy4_flash/metal/kernels.metal src/metal/quant_skeleton.metal
+	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -Isrc/metal -c src/models/hy4_flash/metal/kernels.metal -o src/metal/hy4_flash_kernels.air
+
+src/metal/kernels.metallib: src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/fitq_kernels.air src/metal/gguf_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air src/metal/hy4_flash_kernels.air
+	xcrun -sdk macosx metallib src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/fitq_kernels.air src/metal/gguf_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air src/metal/hy4_flash_kernels.air -o src/metal/kernels.metallib
 
 src/metal/kernels_metallib_embed.hpp: src/metal/kernels.metallib
 	xxd -i src/metal/kernels.metallib | sed -e 's/unsigned char .*=/static const unsigned char kMetalLibBytes[] =/' -e 's/unsigned int .*=/static const unsigned int kMetalLibLen =/' > src/metal/kernels_metallib_embed.hpp
 else
 METAL_EMBED_HDR := src/metal/kernels_source_embed.hpp
 
-src/metal/kernels_source_embed.hpp: src/models/inkling/metal/kernels.metal src/models/qwen4/metal/kernels.metal src/metal/quant_skeleton.metal src/metal/exl3_kernels.metal src/metal/fitq_kernels.metal src/metal/gguf_kernels.metal src/metal/deepseek_v41_kernels.metal src/models/muse_glimmer/metal/kernels.metal src/models/nemochonk/metal/kernels.metal
-	cat src/models/inkling/metal/kernels.metal src/models/qwen4/metal/kernels.metal src/metal/quant_skeleton.metal src/metal/exl3_kernels.metal src/metal/fitq_kernels.metal src/metal/gguf_kernels.metal src/metal/deepseek_v41_kernels.metal src/models/muse_glimmer/metal/kernels.metal src/models/nemochonk/metal/kernels.metal | sed '/^#include "quant_skeleton\.metal"$$/d' | xxd -i | sed -e '1s/^/static const unsigned char kMetalSourceBytes[] = {\n/' -e '$$s/$$/\n};\nstatic const unsigned int kMetalSourceLen = sizeof(kMetalSourceBytes);/' > src/metal/kernels_source_embed.hpp
+src/metal/kernels_source_embed.hpp: src/models/inkling/metal/kernels.metal src/models/qwen4/metal/kernels.metal src/metal/quant_skeleton.metal src/metal/exl3_kernels.metal src/metal/fitq_kernels.metal src/metal/gguf_kernels.metal src/metal/deepseek_v41_kernels.metal src/models/muse_glimmer/metal/kernels.metal src/models/nemochonk/metal/kernels.metal src/models/hy4_flash/metal/kernels.metal
+	cat src/models/inkling/metal/kernels.metal src/models/qwen4/metal/kernels.metal src/metal/quant_skeleton.metal src/metal/exl3_kernels.metal src/metal/fitq_kernels.metal src/metal/gguf_kernels.metal src/metal/deepseek_v41_kernels.metal src/models/muse_glimmer/metal/kernels.metal src/models/nemochonk/metal/kernels.metal src/models/hy4_flash/metal/kernels.metal | sed '/^#include "quant_skeleton\.metal"$$/d' | xxd -i | sed -e '1s/^/static const unsigned char kMetalSourceBytes[] = {\n/' -e '$$s/$$/\n};\nstatic const unsigned int kMetalSourceLen = sizeof(kMetalSourceBytes);/' > src/metal/kernels_source_embed.hpp
 endif
 
-src/main.o: src/main.cpp $(COMMON_HDRS) src/models/inkling/metal/model.hpp src/models/qwen4/metal/model.hpp src/models/muse_glimmer/metal/model.hpp src/models/nemochonk/metal/model.hpp src/metal/deepseek_v41_metal.hpp src/deepseek_server.hpp
+src/main.o: src/main.cpp $(COMMON_HDRS) src/models/inkling/metal/model.hpp src/models/qwen4/metal/model.hpp src/models/muse_glimmer/metal/model.hpp src/models/nemochonk/metal/model.hpp src/models/hy4_flash/metal/model.hpp src/metal/deepseek_v41_metal.hpp src/deepseek_server.hpp
 	$(CXX) $(CXXFLAGS) -c src/main.cpp -o src/main.o
 
 src/models/inkling/metal/model.o: src/models/inkling/metal/model.mm src/models/inkling/metal/model.hpp src/metal/metal_smallbox.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
@@ -73,6 +76,9 @@ src/models/qwen4/metal/model.o: src/models/qwen4/metal/model.mm src/models/qwen4
 src/models/muse_glimmer/metal/model.o: src/models/muse_glimmer/metal/model.mm src/models/muse_glimmer/metal/model.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
 	$(CXX) $(OBJCXXFLAGS) -c src/models/muse_glimmer/metal/model.mm -o src/models/muse_glimmer/metal/model.o
 
+src/models/hy4_flash/metal/model.o: src/models/hy4_flash/metal/model.mm src/models/hy4_flash/metal/model.hpp src/models/hy4_flash/metal/load_checks.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
+	$(CXX) $(OBJCXXFLAGS) -c src/models/hy4_flash/metal/model.mm -o src/models/hy4_flash/metal/model.o
+
 src/models/nemochonk/metal/model.o: src/models/nemochonk/metal/model.mm src/models/nemochonk/metal/model.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
 	$(CXX) $(OBJCXXFLAGS) -c src/models/nemochonk/metal/model.mm -o src/models/nemochonk/metal/model.o
 
@@ -82,22 +88,25 @@ src/metal/deepseek_v41_metal.o: src/metal/deepseek_v41_metal.mm src/metal/deepse
 src/metal/gguf_metal.o: src/metal/gguf_metal.mm src/metal/gguf_metal.hpp $(METAL_EMBED_HDR) src/gguf_loader.hpp src/gguf_arm64_tile.hpp src/gguf_sme2_stream.hpp src/simd_activation.hpp src/draft_cost_gate.hpp
 	$(CXX) $(OBJCXXFLAGS) -c src/metal/gguf_metal.mm -o src/metal/gguf_metal.o
 
-$(TARGET): src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/gguf_metal.o
-	$(CXX) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/gguf_metal.o -o $(TARGET) $(LDFLAGS)
+$(TARGET): src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/models/hy4_flash/metal/model.o src/metal/deepseek_v41_metal.o src/metal/gguf_metal.o
+	$(CXX) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/models/hy4_flash/metal/model.o src/metal/deepseek_v41_metal.o src/metal/gguf_metal.o -o $(TARGET) $(LDFLAGS)
 
 tests/test_host: CXXFLAGS += $(if $(filter arm64,$(shell uname -m)),$(ARM_HOST_SIMD))
 tests/test_host: tests/test_host.cpp tests/hy4_chat_golden.hpp tests/test_host_coverage.inc tests/test_expert_offload.inc tests/test_fitq.inc tests/test_glm_loop.inc tests/test_hy4_flash.inc tests/hy4_engram_golden.hpp tests/hy4_indexpool_golden.hpp tests/test_hy4_flash_dfly.inc tests/test_hy4_flash_batch.inc tests/test_hy4_flash_fitq2.inc src/models/hy4_flash/cuda/limits.hpp tests/hy4_fitq2_fixture.hpp tests/test_hy4_flash_vision.inc tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp $(COMMON_HDRS) src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/android/litert_npu_plugin.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
-tests/test_metal_kernels: tests/test_metal_kernels.mm src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
+tests/test_metal_kernels: tests/test_metal_kernels.mm tests/test_hy4_flash_metal.inc tests/hy4_indexpool_golden.hpp tests/test_hy4_flash_vision_metal.inc tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp src/models/hy4_flash/vision.hpp src/models/hy4_flash/fitq2_layout.hpp src/models/hy4_flash/reference.hpp src/models/hy4_flash/dfly_reference.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
 	$(CXX) $(OBJCXXFLAGS) tests/test_metal_kernels.mm -o tests/test_metal_kernels $(LDFLAGS)
+
+tests/test_hy4_flash_metal_live: tests/test_hy4_flash_metal_live.mm src/models/hy4_flash/metal/model.o $(COMMON_HDRS)
+	$(CXX) $(OBJCXXFLAGS) tests/test_hy4_flash_metal_live.mm src/models/hy4_flash/metal/model.o -o tests/test_hy4_flash_metal_live $(LDFLAGS)
 
 test: tests/test_host tests/test_metal_kernels
 	./tests/test_host
 	./tests/test_metal_kernels
 
 clean:
-	rm -rf $(TARGET) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/gguf_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/fitq_kernels.air src/metal/gguf_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
+	rm -rf $(TARGET) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/models/hy4_flash/metal/model.o src/metal/deepseek_v41_metal.o src/metal/gguf_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/fitq_kernels.air src/metal/gguf_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air src/metal/hy4_flash_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels tests/test_hy4_flash_metal_live
 
 else
 HAS_NVCC := $(shell command -v nvcc >/dev/null 2>&1 || test -x /usr/local/cuda/bin/nvcc && echo 1 || echo 0)
@@ -463,6 +472,8 @@ endif
 
 $(NOCUDA_TARGET): src/main.cpp $(NOCUDA_HDRS)
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) src/main.cpp -o $(NOCUDA_TARGET) $(NOCUDA_STRIP) $(NOCUDA_LDLIBS)
+
+tests/test_host tests/test_host_asan tests/test_host_cov test-nocuda: tests/test_hy4_flash_metal_load.inc src/models/hy4_flash/metal/load_checks.hpp
 
 test-nocuda: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc tests/test_fitq.inc tests/test_glm_loop.inc tests/test_hy4_flash.inc tests/hy4_engram_golden.hpp tests/hy4_indexpool_golden.hpp tests/test_hy4_flash_dfly.inc tests/test_hy4_flash_batch.inc tests/test_hy4_flash_fitq2.inc src/models/hy4_flash/cuda/limits.hpp tests/hy4_fitq2_fixture.hpp tests/test_hy4_flash_vision.inc tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/android/litert_npu_plugin.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host $(NOCUDA_LDLIBS)

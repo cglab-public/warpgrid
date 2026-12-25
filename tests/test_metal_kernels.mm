@@ -10315,6 +10315,9 @@ static void test_qwen4_verify_rollback_snapshots_parity() {
     }
 }
 
+#include "test_hy4_flash_metal.inc"
+#include "test_hy4_flash_vision_metal.inc"
+
 int main() {
     @autoreleasepool {
         if (!g_ctx.init()) {
@@ -19120,6 +19123,8 @@ int main() {
             }
             EXPECT_TRUE(std::sqrt(numT) / std::max(std::sqrt(denT), 1e-12) < 1e-2);
         });
+        hy4_metal_test::run_all();
+        hy4_metal_test::run_vision();
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
