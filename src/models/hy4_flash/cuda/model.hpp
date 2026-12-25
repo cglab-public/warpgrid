@@ -7,6 +7,7 @@
 #include "model_backend.hpp"
 #include "models/hy4_flash/batch_plan.hpp"
 #include "models/hy4_flash/config.hpp"
+#include "models/hy4_flash/cuda/device_arena.hpp"
 #include "models/hy4_flash/cuda/fitq2_banks.hpp"
 #include "models/hy4_flash/cuda/limits.hpp"
 #include "models/hy4_flash/cuda/shared_attention.hpp"
@@ -590,6 +591,7 @@ public:
 private:
     const fitq2::Fitq2ModelArchive* fitq2_archive = nullptr;
     std::unordered_map<std::string, uint32_t*> fitq2_sign_tables;
+    hy4_cuda::DeviceArena weight_arena;
 
     void* gpu_alloc(size_t bytes);
     void* host_pinned_alloc(size_t bytes, void** out_dev_ptr);
@@ -635,7 +637,7 @@ private:
     /** Frees every device and pinned allocation, graph and handle of the model. */
     void release() noexcept;
     /** Throws when the weights and buffers still to be allocated do not fit in the free memory. */
-    void check_fitq2_memory(bool runtime_allocated) const;
+    size_t check_fitq2_memory(bool runtime_allocated) const;
     /** Throws when the shard data of an exact tensor differs in dtype or size from the manifest. */
     void check_fitq2_payloads(const SafetensorsFile& st) const;
     void load_vision_config(const std::string& model_path);

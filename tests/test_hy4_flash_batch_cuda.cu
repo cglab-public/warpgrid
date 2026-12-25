@@ -1,3 +1,4 @@
+#include "models/hy4_flash/cuda/device_arena.hpp"
 #include "models/hy4_flash/cuda/dfly_kernels.cuh"
 #include "models/hy4_flash/cuda/kernels.cuh"
 #include "models/hy4_flash/cuda/shared_attention.cuh"
@@ -23,6 +24,7 @@ int g_failed = 0;
 
 void check(bool ok, const char* what) {
     printf("[%s] %s\n", ok ? "PASS" : "FAIL", what);
+    fflush(stdout);
     if (!ok) ++g_failed;
 }
 
@@ -1010,6 +1012,34 @@ void test_shared_attention_matches_per_token() {
     cublasDestroy(blas);
 }
 
+/** Checks the pieces of a reserved block, and the allocations of their own for requests that do not fit. */
+void test_device_arena() {
+    DeviceArena arena;
+    void* own = nullptr;
+    cuda_ok(arena.allocate(&own, 100));
+    check(own != nullptr && !arena.owns(own), "an empty arena allocates on its own");
+    arena.free(own);
+    cuda_ok(arena.reserve(4096));
+    check(arena.reserve(4096) != cudaSuccess, "an arena reserves one block only");
+    void* a = nullptr;
+    void* b = nullptr;
+    void* large = nullptr;
+    void* rest = nullptr;
+    void* full = nullptr;
+    cuda_ok(arena.allocate(&a, 1));
+    cuda_ok(arena.allocate(&b, 257));
+    cuda_ok(arena.allocate(&large, 4096));
+    cuda_ok(arena.allocate(&rest, 4096 - 768));
+    cuda_ok(arena.allocate(&full, 1));
+    const auto at = [&](const void* p) { return static_cast<const char*>(p) - static_cast<const char*>(a); };
+    check(arena.owns(a) && at(b) == 256 && at(rest) == 768 && arena.used() == arena.size(), "arena pieces follow each other at 256 bytes");
+    check(!arena.owns(large) && !arena.owns(full), "requests beyond the block get their own allocation");
+    cuda_ok(cudaMemset(rest, 7, 4096 - 768));
+    for (void* p : {a, b, large, rest, full}) arena.free(p);
+    arena.reset();
+    check(!arena.owns(a) && arena.size() == 0u && cudaPeekAtLastError() == cudaSuccess, "a reset arena is empty");
+}
+
 /** Checks that the rows after the last KV row are zero with a factor of 1, whatever an earlier call left there. */
 void test_shared_kv_padding() {
     const SharedAttentionShape shape{4, 24, 8};
@@ -1105,6 +1135,7 @@ int main() {
     test_index_pool_selection_special_scores();
     test_index_pool_prefill_matches_decode();
     test_index_pool_selection_consumers();
+    test_device_arena();
     test_shared_kv_padding();
     test_shared_row_tables();
     test_shared_attention_matches_per_token();

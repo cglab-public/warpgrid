@@ -1,4 +1,5 @@
 #pragma once
+#include "models/hy4_flash/cuda/device_arena.hpp"
 #include "models/hy4_flash/cuda/dfly_kernels.cuh"
 #include "models/hy4_flash/cuda/kernels.cuh"
 #include "models/hy4_flash/vision.hpp"
@@ -46,6 +47,7 @@ struct VisionTower {
     cublasHandle_t cublas = nullptr;
     int max_patches = 0;
     size_t device_bytes = 0u;
+    DeviceArena* arena = nullptr;
 
     float* work(int index) const noexcept { return scratch + static_cast<size_t>(index) * area; }
     float* aux_work() const noexcept { return work(6); }
@@ -115,8 +117,12 @@ inline size_t plan_vision_scratch(VisionTower& tower, int max_patches) {
 
 /** Frees the device buffers of `tower` and resets it. */
 inline void free_vision_tower(VisionTower& tower) {
-    for_each_vision_weight(tower, [](__nv_bfloat16*& w, const std::string&, size_t) { cudaFree(w); });
-    cudaFree(tower.scratch);
+    const auto release = [&tower](void* p) {
+        if (tower.arena != nullptr) tower.arena->free(p);
+        else cudaFree(p);
+    };
+    for_each_vision_weight(tower, [&](__nv_bfloat16*& w, const std::string&, size_t) { release(w); });
+    release(tower.scratch);
     if (tower.cublas != nullptr) cublasDestroy(tower.cublas);
     tower = VisionTower{};
 }
@@ -124,15 +130,16 @@ inline void free_vision_tower(VisionTower& tower) {
 /** Uploads the `vit.*` tensors and allocates scratch for `max_patches` patches. */
 inline void load_vision_tower(
     const fitq2::Fitq2ModelArchive& archive, const hy4_vision::VisionConfig& cfg, int max_patches,
-    VisionTower& out) {
+    VisionTower& out, DeviceArena* arena = nullptr) {
     free_vision_tower(out);
+    out.arena = arena;
     out.cfg = cfg;
     out.blocks.resize(static_cast<size_t>(cfg.layers));
     const size_t scratch_bytes = plan_vision_scratch(out, max_patches);
-    const auto allocate = [&out](auto*& p, size_t values) {
+    const auto allocate = [&out, arena](auto*& p, size_t values) {
         const size_t bytes = values * sizeof(*p);
         void* raw = nullptr;
-        vision_cuda_check(cudaMalloc(&raw, bytes), "allocation");
+        vision_cuda_check(arena != nullptr ? arena->allocate(&raw, bytes) : cudaMalloc(&raw, bytes), "allocation");
         p = static_cast<std::remove_reference_t<decltype(p)>>(raw);
         out.device_bytes += bytes;
     };

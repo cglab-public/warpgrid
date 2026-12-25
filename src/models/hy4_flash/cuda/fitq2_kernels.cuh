@@ -10,6 +10,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <initializer_list>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -38,13 +39,11 @@ inline void fitq2_cuda_check(cudaError_t err, const char* what) {
 
 /** Frees the device buffers of `banks` and resets it. */
 inline void free_fitq2_moe_layer(Fitq2MoeBanks& banks) {
-    cudaFree(banks.descs);
-    cudaFree(banks.gu_streams);
-    cudaFree(banks.gu_srow);
-    cudaFree(banks.gu_in_signs);
-    cudaFree(banks.dn_streams);
-    cudaFree(banks.dn_srow);
-    cudaFree(banks.dn_in_signs);
+    for (void* p : std::initializer_list<void*>{
+             banks.descs, banks.gu_streams, banks.gu_srow, banks.gu_in_signs, banks.dn_streams, banks.dn_srow, banks.dn_in_signs}) {
+        if (banks.arena != nullptr) banks.arena->free(p);
+        else cudaFree(p);
+    }
     banks = Fitq2MoeBanks{};
 }
 
@@ -70,7 +69,8 @@ inline void with_fitq2_expert_decoder(uint32_t code, F&& f) {
 
 /** Uploads all routed experts of one MoE layer. The packed host copy is released before returning. */
 inline void load_fitq2_moe_layer(
-    const fitq2::Fitq2ModelArchive& archive, const Hy4FlashConfig& cfg, int layer, Fitq2MoeBanks& out) {
+    const fitq2::Fitq2ModelArchive& archive, const Hy4FlashConfig& cfg, int layer, Fitq2MoeBanks& out,
+    DeviceArena* arena = nullptr) {
     const auto codes = hy4_fitq2::moe_layer_codes(archive.manifest(), cfg, layer);
     Qwen4FitqPackedLayerExperts host;
     hy4_fitq2::pack_moe_layer(archive, cfg, layer, host);
@@ -87,11 +87,12 @@ inline void load_fitq2_moe_layer(
                     d.dn_streams_off, d.dn_srow_off, 0u, d.dn_isigns_off, d.dn_code_id, d.dn_unit, d.dn_centre};
     }
     free_fitq2_moe_layer(out);
-    const auto upload = [&out](auto*& dst, const auto& src) {
+    out.arena = arena;
+    const auto upload = [&out, arena](auto*& dst, const auto& src) {
         const size_t bytes = src.size() * sizeof(src[0]);
         if (bytes == 0u) return;
         void* p = nullptr;
-        fitq2_cuda_check(cudaMalloc(&p, bytes), "expert bank allocation");
+        fitq2_cuda_check(arena != nullptr ? arena->allocate(&p, bytes) : cudaMalloc(&p, bytes), "expert bank allocation");
         dst = static_cast<std::remove_reference_t<decltype(dst)>>(p);
         fitq2_cuda_check(cudaMemcpy(p, src.data(), bytes, cudaMemcpyHostToDevice), "expert bank upload");
         out.device_bytes += bytes;

@@ -80,6 +80,9 @@ inline std::string hy4_resolve_name(const SafetensorsFile& st, const std::string
 /** Memory that stays free for the operating system and small allocations when a FITQ 2.0 checkpoint is loaded. */
 inline constexpr size_t kHy4LoadReserveBytes = size_t{4} << 30u;
 
+/** Bytes of the weight arena beyond the payloads, for alignment and small tables. */
+inline constexpr size_t kHy4ArenaExtraBytes = size_t{64} << 20u;
+
 /** Returns the `MemAvailable` value of /proc/meminfo in bytes, or 0 when it cannot be read. */
 inline size_t hy4_host_available_bytes() {
     std::ifstream in("/proc/meminfo");
@@ -135,6 +138,7 @@ void Hy4FlashModel::release() noexcept {
     cublas = nullptr;
     stream = nullptr;
     vision_tower.reset();
+    weight_arena.reset();
     image_cache.clear();
     decode_graphs.clear();
     decode_graph_warmed.clear();
@@ -150,7 +154,7 @@ void Hy4FlashModel::release() noexcept {
     vision_enabled = false;
 }
 
-void Hy4FlashModel::check_fitq2_memory(bool runtime_allocated) const {
+size_t Hy4FlashModel::check_fitq2_memory(bool runtime_allocated) const {
     const auto& manifest = fitq2_archive->manifest();
     auto weights = hy4_fitq2::count_weight_bytes(manifest, cfg.num_hidden_layers);
     if (std::getenv("WARPGRID_HY4_ENGRAM_OFF") != nullptr) weights.engram_tables = 0u;
@@ -205,6 +209,7 @@ void Hy4FlashModel::check_fitq2_memory(bool runtime_allocated) const {
         throw std::runtime_error(
             std::string("Hy4Flash: the checkpoint does not fit in memory; lower --max-seq, --max-slots or --max-chunk: ") + text);
     }
+    return plan.weights - device_weights.engram_tables + plan.scratch;
 }
 
 void Hy4FlashModel::check_fitq2_payloads(const SafetensorsFile& st) const {
@@ -234,8 +239,8 @@ void Hy4FlashModel::check_fitq2_payloads(const SafetensorsFile& st) const {
 void* Hy4FlashModel::gpu_alloc(size_t bytes) {
     if (bytes == 0u) return nullptr;
     void* ptr = nullptr;
-    hy4_cuda_check(cudaMalloc(&ptr, bytes), "cudaMalloc");
-    gpu_allocs.push_back(ptr);
+    hy4_cuda_check(weight_arena.allocate(&ptr, bytes), "cudaMalloc");
+    if (!weight_arena.owns(ptr)) gpu_allocs.push_back(ptr);
     return ptr;
 }
 
@@ -982,7 +987,7 @@ void Hy4FlashModel::load_weights(const std::string& model_path) {
 
             const std::string gu_p = hy4_resolve_name(st, pfx + "mlp.experts.gate_up_proj_packed");
             if (fitq2_archive != nullptr) {
-                hy4_cuda::load_fitq2_moe_layer(*fitq2_archive, cfg, l, lw.fitq2_moe);
+                hy4_cuda::load_fitq2_moe_layer(*fitq2_archive, cfg, l, lw.fitq2_moe, &weight_arena);
             } else if (!gu_p.empty()) {
                 const std::string gu_s = hy4_resolve_name(st, pfx + "mlp.experts.gate_up_proj_scale");
                 const std::string dn_p = hy4_resolve_name(st, pfx + "mlp.experts.down_proj_packed");
@@ -1100,12 +1105,14 @@ void Hy4FlashModel::load_checkpoint(const std::string& model_path, int max_seq, 
     load_vision_config(model_path);
     if (is_fitq2_model) check_fitq2_memory(false);
     allocate_runtime_buffers();
-    if (is_fitq2_model) check_fitq2_memory(true);
+    if (draft_k > 0 && dfly.cfg.enabled()) allocate_dfly_buffers();
+    if (is_fitq2_model) {
+        hy4_cuda_check(weight_arena.reserve(check_fitq2_memory(true) + kHy4ArenaExtraBytes), "weight_arena");
+    }
     load_weights(model_path);
     load_vision();
 
     if (draft_k > 0 && dfly.cfg.enabled()) {
-        allocate_dfly_buffers();
         load_dfly_weights(model_path);
     }
 
