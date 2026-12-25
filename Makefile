@@ -191,7 +191,7 @@ src/rocm/kernels_exl3.o: src/rocm/kernels_exl3.hip src/rocm/kernels_exl3.hpp src
 src/models/hy4_flash/rocm/model.o src/models/hy4_flash/rocm/loader.o: %.o: %.hip $(ROCM_HDRS) $(COMMON_HDRS) src/rocm/kernels_fitq.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c $< -o $@
 
-src/models/hy4_flash/rocm/kernels.o src/models/hy4_flash/rocm/attn_run.o src/models/hy4_flash/rocm/fitq2.o: %.o: %.hip src/models/hy4_flash/rocm/kernels.hpp src/models/hy4_flash/rocm/wmma.hpp src/rocm/kernels_fitq.hpp src/rocm/quant_skeleton.hpp
+src/models/hy4_flash/rocm/kernels.o src/models/hy4_flash/rocm/attn_run.o src/models/hy4_flash/rocm/fitq2.o: %.o: %.hip src/models/hy4_flash/rocm/kernels.hpp src/models/hy4_flash/rocm/wmma.hpp src/models/hy4_flash/rocm/fitq2_tiles.hpp src/rocm/kernels_fitq.hpp src/rocm/quant_skeleton.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c $< -o $@
 
 src/rocm/kernels_fitq.o: src/rocm/kernels_fitq.hip src/rocm/kernels_fitq.hpp src/rocm/quant_skeleton.hpp
@@ -223,7 +223,7 @@ tests/test_hy4_flash_rocm_model_weights tests/test_hy4_flash_rocm_vision_weights
 	$(HIPCC) $(HIPFLAGS) -Itests -x hip $< -x none $(filter %.o,$^) -o $@ $(LDFLAGS)
 
 # Optional probe of the WMMA, FITQ2 decode and memory rates that bound a Hy4.1-flash prefill. It needs no checkpoint.
-tests/bench_hy4_flash_rocm: tests/bench_hy4_flash_rocm.hip src/models/hy4_flash/rocm/fitq2.hip src/rocm/kernels_fitq.o src/models/hy4_flash/rocm/kernels.hpp src/models/hy4_flash/rocm/wmma.hpp src/rocm/kernels_fitq.hpp src/rocm/quant_skeleton.hpp src/fitq2_format.hpp src/models/qwen4/fitq_weights.hpp
+tests/bench_hy4_flash_rocm: tests/bench_hy4_flash_rocm.hip src/models/hy4_flash/rocm/fitq2.hip src/rocm/kernels_fitq.o src/models/hy4_flash/rocm/kernels.hpp src/models/hy4_flash/rocm/wmma.hpp src/models/hy4_flash/rocm/fitq2_tiles.hpp src/rocm/kernels_fitq.hpp src/rocm/quant_skeleton.hpp src/fitq2_format.hpp src/models/qwen4/fitq_weights.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip $< -x none src/rocm/kernels_fitq.o -o $@ $(LDFLAGS)
 
 # Optional integration test. Pass the Qwen4 NVFP4 checkpoint directory at runtime.

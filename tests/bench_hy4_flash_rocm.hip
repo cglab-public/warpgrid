@@ -110,14 +110,14 @@ __global__ __launch_bounds__(32) void decode_rate_kernel(
     const uint32_t* streams, uint32_t window, uint32_t tiles, float centre, uint32_t* out) {
     const uint32_t first = static_cast<uint32_t>(static_cast<uint64_t>(blockIdx.x) * tiles * kColumns % window);
     TileReader<Decoder, kColumns> reader(
-        streams + static_cast<size_t>(first) * Decoder::kTileWords, static_cast<size_t>(kColumns) * Decoder::kTileWords, tiles);
+        streams + static_cast<size_t>(first) * Decoder::kTileWords, static_cast<size_t>(kColumns) * Decoder::kTileWords, tiles, centre);
     struct Words {
         uint32_t v[8];
     };
     uint32_t mix = 0u;
     for (uint32_t t = 0u; t < tiles; ++t) {
-        Bf16x16 w[kColumns];
-        reader.next(centre, w);
+        Fp16x16 w[kColumns];
+        reader.next(w);
 #pragma unroll
         for (uint32_t j = 0u; j < kColumns; ++j) {
             const Words r = __builtin_bit_cast(Words, w[j]);
