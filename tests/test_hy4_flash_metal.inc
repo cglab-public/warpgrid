@@ -630,10 +630,62 @@ static void test_mla_attn_sparse_and_dense_fp8() {
     EXPECT_TRUE(rel_l2(read_bf16(out, want.size()), want) < 0.02);
 }
 
-struct AttnTileParams { uint32_t rows; uint32_t heads; uint32_t kv_cap; uint32_t window; uint32_t first_pos; uint32_t masked; uint32_t mask_words; float softmax_scale; };
+struct AttnStepParams {
+    uint32_t rows, heads, rank, stride, kv_cap, window, first_pos, masked, mask_words, group, span;
+    float softmax_scale;
+};
+
+/** Encodes the weights and the product with the values for all rows of `p` in one step. */
+static void encode_attention_step(id<MTLComputeCommandEncoder> enc, AttnStepParams p, const char* type, BufAt q, BufAt keys, BufAt sink, BufAt seen, BufAt out) {
+    const uint32_t end = p.first_pos + p.rows;
+    p.group = 128u;
+    p.span = p.window < p.kv_cap ? (p.window + p.group + 126u) / 64u * 64u : (end + 63u) / 64u * 64u;
+    const size_t rows = static_cast<size_t>(p.rows) * p.heads;
+    auto weights = g_ctx.buf((rows + 128u) * p.span * 2u), peaks = g_ctx.buf(rows * p.span / 16u), share = g_ctx.buf(rows * 4u);
+    std::memset(weights.contents, 0x7E, weights.length);
+    const std::string score = "hy4_attn_weights_" + std::to_string(p.stride) + "_" + type, sum = std::string("hy4_attn_values_") + type;
+    encode(enc, g_ctx.pso(score.c_str()), {q, keys, sink, seen, weights, peaks, share}, p, MTLSizeMake(p.heads, (p.rows + 63u) / 64u, 1), 128);
+    encode(enc, g_ctx.pso(sum.c_str()), {weights, keys, share, out}, p, MTLSizeMake(p.rank / 64u, (p.rows + 127u) / 128u, p.heads), 128);
+}
+
+/** Checks the two attention steps against FP64 for a rank, stride and head count of another model. */
+static void test_attention_steps_match_fp64() {
+    Rng rng(77);
+    const uint32_t T = 150, heads = 3, rank = 256, stride = 320, first = 700, cap = 896;
+    const float scale = 0.05f;
+    const Bf16Tensor q = random_bf16(rng, static_cast<size_t>(T + 64u) * heads * stride, -1.0f, 1.0f);
+    const std::vector<float> keys = random_f32(rng, static_cast<size_t>(cap) * stride, -1.0f, 1.0f), sink = {0.0f, 2.0f, -3.0f};
+    std::vector<__fp16> half_keys(keys.begin(), keys.end());
+    auto b_q = q.buffer(), b_keys = to_buffer(half_keys), b_sink = to_buffer(sink), seen = g_ctx.buf(4), out = g_ctx.buf(static_cast<size_t>(T) * heads * rank * 2u);
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode_attention_step(enc, AttnStepParams{T, heads, rank, stride, cap, cap, first, 0u, 0u, 0u, 0u, scale}, "half", b_q, b_keys, b_sink, seen, out);
+    }));
+    const std::vector<float> query = read_bf16(b_q, static_cast<size_t>(T) * heads * stride);
+    std::vector<float> want(static_cast<size_t>(T) * heads * rank);
+    for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t h = 0; h < heads; ++h) {
+            const size_t row = static_cast<size_t>(t) * heads + h;
+            std::vector<double> weight(first + t + 1u), sum(rank, 0.0);
+            double total = std::exp(static_cast<double>(sink[h]));
+            for (size_t k = 0; k < weight.size(); ++k) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < stride; ++d) dot += static_cast<double>(query[row * stride + d]) * static_cast<double>(half_keys[k * stride + d]);
+                weight[k] = std::exp(dot * static_cast<double>(scale));
+                total += weight[k];
+            }
+            for (size_t k = 0; k < weight.size(); ++k) {
+                for (uint32_t d = 0; d < rank; ++d) sum[d] += weight[k] / total * static_cast<double>(half_keys[k * stride + d]);
+            }
+            for (uint32_t d = 0; d < rank; ++d) want[row * rank + d] = static_cast<float>(sum[d]);
+        }
+    }
+    const double error = rel_l2(read_bf16(out, want.size()), want);
+    printf("  attention steps against FP64: %.2e\n", error);
+    EXPECT_TRUE(error < 3.0e-3);
+}
 
 /**
- * Checks the kernels that take 32 rows at once against the kernels for single rows, for both head counts of the model and
+ * Checks the kernels that take many rows at once against the kernels for single rows, for both head counts of the model and
  * up to the last position the full cache kernels serve, and that a row's bits do not depend on its slot.
  */
 static void test_mla_tiles_match_single_rows() {
@@ -657,7 +709,7 @@ static void test_mla_tiles_match_single_rows() {
             printf("  %s, %u rows from %u: worst head row %.2e\n", what, T, c.first, worst);
             return worst < 6.0e-3;
         };
-        const auto pad = [&](size_t row) { return random_bf16(rng, (th + 32u * heads) * row, -1.0f, 1.0f); };
+        const auto pad = [&](size_t row) { return random_bf16(rng, (th + 64u * heads) * row, -1.0f, 1.0f); };
         const Bf16Tensor q_b = pad(nope + 64u), lat = pad(rank), gate = pad(v_dim), q = pad(stride);
         auto b_w = random_bf16(rng, static_cast<size_t>(heads) * (nope + v_dim) * rank, -0.1f, 0.1f).buffer();
         auto b_freq = to_buffer(inv_freq), b_axes = to_buffer(rope_pair_axes()), b_thw = to_buffer(thw), b_pos = to_buffer(pos), b_slot = to_buffer(slot);
@@ -687,8 +739,8 @@ static void test_mla_tiles_match_single_rows() {
             encode(enc, g_ctx.pso("hy4_mla_attn_swa_bf16"), {b_q, b_ring, b_sink, b_pos, b_slot, one_swa},
                    SwaAttnParams{T, heads, rank, 64u, ring_cap, 512u, scale}, MTLSizeMake(heads, T, 1), 256);
             for (size_t s = 0; s < 2u; ++s) {
-                encode(enc, g_ctx.pso("hy4_mla_attn_tile_ring_bf16"), {b_q, {b_ring, s * ring_bytes}, b_sink, all_swa[s]},
-                       AttnTileParams{T, heads, ring_cap, 512u, c.first, 0u, 0u, scale}, MTLSizeMake(heads, tiles, 1), 128);
+                encode_attention_step(enc, AttnStepParams{T, heads, rank, stride, ring_cap, 512u, c.first, 0u, 0u, 0u, 0u, scale},
+                                      "bf16", b_q, {b_ring, s * ring_bytes}, b_sink, b_sink, all_swa[s]);
             }
         }));
         EXPECT_TRUE(near(one_swa, all_swa[0], rank, "sliding window"));
@@ -725,8 +777,8 @@ static void test_mla_tiles_match_single_rows() {
                            {{b_kv, s * slot_rows * row_bytes}, {b_scale, s * slot_rows * 8u}, b_rows}, end, MTLSizeMake(end, 1, 1), 32);
                     struct { uint32_t rows, sparse_k, words, first_pos; } mask{T, sparse_k, words, c.first};
                     encode(enc, g_ctx.pso("hy4_selected_key_mask"), {b_topk, b_seen}, mask, MTLSizeMake(T, 1, 1), 256);
-                    encode(enc, g_ctx.pso("hy4_mla_attn_tile_rows_half"), {b_q, b_rows, b_sink, b_seen, all[s]},
-                           AttnTileParams{T, heads, cap, cap, c.first, 1u, words, scale}, MTLSizeMake(heads, tiles, 1), 128);
+                    encode_attention_step(enc, AttnStepParams{T, heads, rank, stride, cap, cap, c.first, 1u, words, 0u, 0u, scale},
+                                          "half", b_q, b_rows, b_sink, b_seen, all[s]);
                 }));
             }
             EXPECT_TRUE(near(one, all[0], rank, bf16 != 0u ? "selected keys, BF16 cache" : "selected keys"));
@@ -1571,6 +1623,7 @@ static void run_all() {
     run_test("hy4_metal_mla_prep_kv_rope_fp8_split_scale", test_mla_prep_kv_rope_fp8_split_scale);
     run_test("hy4_metal_mla_absorb_q_rope_and_unabsorb_gate", test_mla_absorb_q_rope_and_unabsorb_gate);
     run_test("hy4_metal_mla_tiles_match_single_rows", test_mla_tiles_match_single_rows);
+    run_test("hy4_metal_attention_steps_match_fp64", test_attention_steps_match_fp64);
     run_test("hy4_metal_mla_attn_swa_ring_bf16", test_mla_attn_swa_ring_bf16);
     run_test("hy4_metal_mla_attn_sparse_and_dense_fp8", test_mla_attn_sparse_and_dense_fp8);
     run_test("hy4_metal_indexpool_token_key_and_gated_pool", test_indexpool_token_key_and_gated_pool);
