@@ -196,6 +196,14 @@ void Hy4FlashModel::linear_proj(int T, const __nv_bfloat16* x, const Hy4FlashLin
         return;
     }
     if (W.is_fitq2_packed()) {
+        const hy4_cuda::Fitq2MatrixView view{
+            W.fitq2_streams, W.fitq2_srow, W.fitq2_in_signs, static_cast<uint32_t>(W.rows), static_cast<uint32_t>(W.cols),
+            W.fitq2_code_idx, W.fitq2_rot_in, W.fitq2_unit, W.fitq2_centre};
+        if (T >= hy4_cuda::kHy4MaxShareRows &&
+            hy4_cuda::launch_fitq2_matrix_product(
+                x, view, reinterpret_cast<__nv_bfloat16*>(d_fitq_x_rot), y, static_cast<uint32_t>(T), stream)) {
+            return;
+        }
         cuda_fitq::launch_fitq2_packed_linear_bf16(
             x, W.fitq2_streams, W.fitq2_srow, W.fitq2_in_signs, W.fitq2_out_signs,
             d_fitq_x_rot, d_fitq_y_tilde, y, nullptr,

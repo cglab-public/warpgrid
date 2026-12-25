@@ -9,6 +9,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -44,6 +46,11 @@ inline void free_fitq2_moe_layer(Fitq2MoeBanks& banks) {
     cudaFree(banks.dn_srow);
     cudaFree(banks.dn_in_signs);
     banks = Fitq2MoeBanks{};
+}
+
+/** Returns whether `with_fitq2_expert_decoder` knows `code`. */
+inline constexpr bool is_fitq2_expert_code(uint32_t code) {
+    return (code >= 7u && code <= 10u) || code == 12u || code == 14u;
 }
 
 /** Calls `f` with the trellis decoder of `code`; throws for codes that routed experts do not use. */
@@ -487,6 +494,68 @@ inline void launch_fitq2_moe_bf16(
     hy4_fitq2_moe_reduce_sorted_kernel<<<dim3((banks.latent + 255u) >> 8u, T), 256, 0, stream>>>(
         scratch.down, topk_ids, topk_w, position, banks.descs, banks.dn_srow, out, K_top, banks.latent);
     fitq2_cuda_check(cudaGetLastError(), "expert kernel launch");
+}
+
+/** One FITQ 2.0 matrix of `rows` x `cols` with input signs and an input rotation, and without an output rotation. */
+struct Fitq2MatrixView {
+    const uint32_t* streams = nullptr;
+    const uint16_t* row_scales = nullptr;
+    const uint32_t* in_signs = nullptr;
+    uint32_t rows = 0u;
+    uint32_t cols = 0u;
+    uint32_t code = 0u;
+    uint32_t rot_in = 1u;
+    float unit = 1.0f;
+    float centre = 0.0f;
+};
+
+/** Weight rows decoded for one matrix product: narrow matrices then stay in the L2 cache until they are multiplied. */
+inline constexpr uint32_t fitq2_product_rows(uint32_t cols) {
+    return cols <= 4096u ? 512u : 2048u;
+}
+
+/**
+ * Computes `y = x @ W^T` for many tokens in BF16 with cuBLAS. `x_rot` holds `[tokens, cols]` BF16 values. Returns false,
+ * without any work, for a code without a decoder here and when the stream records a graph, which cuBLAS cannot do.
+ */
+inline bool launch_fitq2_matrix_product(
+    const __nv_bfloat16* x, const Fitq2MatrixView& w, __nv_bfloat16* x_rot, __nv_bfloat16* y, uint32_t tokens,
+    cudaStream_t stream) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    fitq2_cuda_check(cudaStreamIsCapturing(stream, &capture), "capture status");
+    if (capture != cudaStreamCaptureStatusNone || !is_fitq2_expert_code(w.code)) return false;
+    const uint32_t step = std::min(w.rows, fitq2_product_rows(w.cols));
+    auto& cache = cuda_quant::fitq2_prefill_cublas_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    cublasHandle_t handle = nullptr;
+    __nv_bfloat16* weights = nullptr;
+    if (!cache.acquire(static_cast<size_t>(step) * w.cols, stream, handle, weights) ||
+        cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("Hy4Flash FITQ 2.0: cannot prepare a matrix product");
+    }
+    cuda_quant::launch_fwht_rot<true, true, false>(x, w.in_signs, x_rot, tokens, w.cols, std::max(1u, w.rot_in), stream);
+    const float one = 1.0f;
+    const float zero = 0.0f;
+    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+    with_fitq2_expert_decoder(w.code, [&](auto decoder) {
+        for (uint32_t row = 0u; row < w.rows && status == CUBLAS_STATUS_SUCCESS; row += step) {
+            const uint32_t count = std::min(step, w.rows - row);
+            cuda_quant::quant_linear_im_dequant_bf16_kernel<decltype(decoder)>
+                <<<dim3(((count >> 4u) + 3u) >> 2u, w.cols >> 4u), 128, 0, stream>>>(
+                    w.streams, w.row_scales, weights, row >> 4u, count >> 4u, w.rows >> 4u, w.cols >> 4u, w.cols, w.unit,
+                    w.centre);
+            status = cublasGemmEx(
+                handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(count), static_cast<int>(tokens), static_cast<int>(w.cols),
+                &one, weights, CUDA_R_16BF, static_cast<int>(w.cols), x_rot, CUDA_R_16BF, static_cast<int>(w.cols), &zero,
+                y + row, CUDA_R_16BF, static_cast<int>(w.rows), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
+    });
+    cache.mark_done(stream);
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("Hy4Flash FITQ 2.0: matrix product failed with cuBLAS status " + std::to_string(status));
+    }
+    fitq2_cuda_check(cudaGetLastError(), "matrix product launch");
+    return true;
 }
 
 /** Decodes one INT4 Engram row per block and applies the head's RMSNorm. */
