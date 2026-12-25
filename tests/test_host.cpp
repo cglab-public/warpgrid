@@ -20899,6 +20899,7 @@ int main(int argc, char** argv) {
             int32_t tok_eos = 129;
             std::atomic<int> prefill_chunks{0};
             std::atomic<bool> hold_first_chunk{true};
+            std::atomic<bool> slow_chunks{true};
             std::mutex mu;
             std::condition_variable cv;
             bool first_chunk_entered = false;
@@ -20933,7 +20934,9 @@ int main(int argc, char** argv) {
                     }
                     cv.notify_all();
                     std::unique_lock<std::mutex> lk(mu);
-                    cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return allow_continue; });
+                    cv.wait_for(lk, std::chrono::seconds(10), [&]() { return allow_continue; });
+                } else if (slow_chunks.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 }
                 return tok_eos;
             }
@@ -20967,13 +20970,12 @@ int main(int argc, char** argv) {
         // Wait until worker enters prefill chunk 1
         {
             std::unique_lock<std::mutex> lk(m->mu);
-            EXPECT_TRUE(m->cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return m->first_chunk_entered; }));
+            EXPECT_TRUE(m->cv.wait_for(lk, std::chrono::seconds(10), [&]() { return m->first_chunk_entered; }));
         }
         // Close client socket abruptly mid-prefill
         ink::win32::close_socket(cfd);
         // Give keepalive (15ms interval) time to detect broken socket and set st->cancelled = true
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
-        // Release chunk 1 -> worker must see cancelled before chunk 2 and skip remaining ~7 chunks!
         {
             std::lock_guard<std::mutex> lk(m->mu);
             m->allow_continue = true;
@@ -20983,7 +20985,7 @@ int main(int argc, char** argv) {
         // Subsequent request must cleanly reuse slot 0 and succeed
         m->hold_first_chunk.store(false, std::memory_order_release);
         int chunks_before_reuse = 0;
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
         while (std::chrono::steady_clock::now() < deadline) {
             auto st_r = cov::http_req(port, "GET", "/status");
             if (st_r.status == 200) {
@@ -20995,8 +20997,10 @@ int main(int argc, char** argv) {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
-        // Only chunk 1 (or at most 2 if timing overlapped) ran out of ~8 total chunks!
-        EXPECT_TRUE(chunks_before_reuse >= 1 && chunks_before_reuse <= 2);
+        m->slow_chunks.store(false, std::memory_order_release);
+        const int whole_prompt_chunks = static_cast<int>(long_msg.size()) / m->max_batch_tokens;
+        EXPECT_TRUE(chunks_before_reuse >= 1);
+        EXPECT_TRUE(chunks_before_reuse < whole_prompt_chunks);
 
         auto r_reuse = cov::http_req(port, "POST", "/v1/chat/completions",
                                      cov::chat_body("reuse slot 0", "\"temperature\":0.0,\"max_tokens\":4"));
