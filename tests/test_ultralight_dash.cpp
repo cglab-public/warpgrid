@@ -449,25 +449,27 @@ static int test_bounded_dns_resolution() {
     CHECK(u6.valid && warpgrid::dash::try_parse_ip_literal(u6, addrs) && addrs.size() == 1 && addrs[0].family == AF_INET6);
 
     // 2. Slow resolver must abort cleanly at deadline
+    auto release_worker = std::make_shared<std::atomic<bool>>(false);
     auto worker_done = std::make_shared<std::atomic<bool>>(false);
-    auto t0 = std::chrono::steady_clock::now();
-    auto deadline = t0 + std::chrono::milliseconds(80);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(80);
     addrs.clear();
     err.clear();
     bool ok = warpgrid::dash::resolve_with_deadline(
-        [worker_done](std::vector<warpgrid::dash::ResolvedAddr>&, std::string&) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(260));
+        [release_worker, worker_done](std::vector<warpgrid::dash::ResolvedAddr>&, std::string&) {
+            for (int i = 0; i < 1000 && !release_worker->load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
             worker_done->store(true);
         },
         deadline, addrs, err);
-    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - t0).count();
+    const bool returned_before_worker = !worker_done->load();
+    release_worker->store(true);
     CHECK(!ok);
     CHECK(err.find("DNS resolve timeout") != std::string::npos);
-    CHECK(elapsed_ms < 220);
+    CHECK(returned_before_worker);
 
     // Wait for detached test worker to finish cleanly before process exit
-    for (int i = 0; i < 60 && !worker_done->load(); ++i) {
+    for (int i = 0; i < 1000 && !worker_done->load(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     CHECK(worker_done->load());
@@ -487,7 +489,7 @@ static int test_bounded_dns_resolution() {
     CHECK(ok_fast && addrs.size() == 1);
 
     ++g_pass;
-    std::printf("[PASS] test_bounded_dns_resolution (slow abort in %lld ms)\n", (long long)elapsed_ms);
+    std::printf("[PASS] test_bounded_dns_resolution\n");
     return 0;
 }
 

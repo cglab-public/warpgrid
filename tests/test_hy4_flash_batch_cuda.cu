@@ -1,5 +1,7 @@
 #include "models/hy4_flash/cuda/dfly_kernels.cuh"
 #include "models/hy4_flash/cuda/kernels.cuh"
+#include "models/hy4_flash/reference.hpp"
+#include "hy4_engram_golden.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -317,9 +319,147 @@ void test_index_pool_rows() {
     check(ok, "index pool updates only slots that complete a group");
 }
 
+/** Weights and rows read by the Engram gate kernels. */
+struct EngramGateCase {
+    int hc;
+    int H;
+    std::vector<__nv_bfloat16> proj, bias, key_norm, query_norm, pre_gamma, scales, res;
+};
+
+std::vector<__nv_bfloat16> to_bf16(const float* v, size_t n) {
+    std::vector<__nv_bfloat16> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = __float2bfloat16(v[i]);
+    return out;
+}
+
+std::vector<float> to_f32(const std::vector<__nv_bfloat16>& v) {
+    std::vector<float> out(v.size());
+    for (size_t i = 0; i < v.size(); ++i) out[i] = __bfloat162float(v[i]);
+    return out;
+}
+
+/** Runs the vectorized (`fast`) or general Engram gate kernel over all rows of `c`. */
+std::vector<float> run_engram_gate(const EngramGateCase& c, bool fast) {
+    const int T = static_cast<int>(c.res.size() / (static_cast<size_t>(c.hc) * c.H));
+    Buf<__nv_bfloat16> proj(c.proj), bias(c.bias), kn(c.key_norm), qn(c.query_norm), pg(c.pre_gamma), sc(c.scales), res(c.res);
+    if (fast) {
+        const int blk = (((c.H >> 3) + 31) / 32) * 32;
+        hy4_engram_gate_add_t1_kernel<<<T, blk>>>(
+            proj.d, bias.d, kn.d, qn.d, pg.d, sc.d, res.d, c.hc, c.H, ink::kHy4EngramNormEps);
+    } else {
+        hy4_engram_gate_add_kernel<<<T, 256>>>(
+            proj.d, bias.d, kn.d, qn.d, pg.d, sc.d, res.d, T, c.hc, c.H, ink::kHy4EngramNormEps);
+    }
+    return to_f32(res.get());
+}
+
+/** Compares BF16 kernel rows with FP32 references within one BF16 rounding step. */
+bool within_bf16(const std::vector<float>& got, const float* want) {
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (!(std::fabs(got[i] - want[i]) <= 0.0045f * std::fabs(want[i]) + 2e-4f)) return false;
+    }
+    return true;
+}
+
+/** Checks both Engram gate kernels against upstream outputs. */
+void test_engram_gate_golden() {
+    namespace g = hy4_engram_golden;
+    EngramGateCase c;
+    c.hc = g::kHc;
+    c.H = g::kH;
+    c.proj = to_bf16(g::kProj, std::size(g::kProj));
+    c.bias = to_bf16(g::kProjBias, std::size(g::kProjBias));
+    c.key_norm = to_bf16(g::kKeyNorm, std::size(g::kKeyNorm));
+    c.query_norm = to_bf16(g::kQueryNorm, std::size(g::kQueryNorm));
+    c.pre_gamma = to_bf16(g::kPreGamma, std::size(g::kPreGamma));
+    c.scales = to_bf16(g::kStreamScales, std::size(g::kStreamScales));
+    c.res = to_bf16(g::kResidual, std::size(g::kResidual));
+    check(within_bf16(run_engram_gate(c, true), g::kExpected), "engram gate (vectorized) matches upstream");
+    check(within_bf16(run_engram_gate(c, false), g::kExpected), "engram gate (general) matches upstream");
+}
+
+/** Checks that rows with an RMS of 1e-4 keep the FP32 epsilon in the gate's value norm, and that a NaN key reaches the residual. */
+void test_engram_gate_edge_values() {
+    EngramGateCase c;
+    c.hc = 1;
+    c.H = 256;
+    const size_t H = static_cast<size_t>(c.H);
+    const __nv_bfloat16 one = __float2bfloat16(1.0f);
+    const __nv_bfloat16 zero = __float2bfloat16(0.0f);
+    c.proj.assign(2 * H, zero);
+    std::fill(c.proj.begin() + static_cast<std::ptrdiff_t>(H), c.proj.end(), __float2bfloat16(1e-4f));
+    c.bias.assign(2 * H, zero);
+    c.key_norm.assign(H, one);
+    c.query_norm.assign(H, one);
+    c.pre_gamma.assign(H, one);
+    c.scales.assign(H, zero);
+    c.res.assign(H, zero);
+    const std::vector<float> want(H, 0.5f * 0.278197f);
+    EngramGateCase bad = c;
+    bad.key_norm[0] = __float2bfloat16(std::numeric_limits<float>::quiet_NaN());
+    for (const bool fast : {true, false}) {
+        check(within_bf16(run_engram_gate(c, fast), want.data()), "engram gate keeps the FP32 epsilon on small rows");
+        const std::vector<float> got = run_engram_gate(bad, fast);
+        check(std::all_of(got.begin(), got.end(), [](float v) { return std::isnan(v); }), "engram gate propagates NaN");
+    }
+}
+
+/** Checks the lookup RMSNorm on a small BF16 row, and that a missing row gives zeros. */
+void test_engram_lookup_epsilon() {
+    constexpr int D = 96;
+    Buf<int32_t> hashes(std::vector<int32_t>{1, -1});
+    std::vector<__nv_bfloat16> rows(2 * D, __float2bfloat16(1.0f));
+    std::fill(rows.begin() + D, rows.end(), __float2bfloat16(1e-4f));
+    Buf<__nv_bfloat16> table(rows), norms(std::vector<__nv_bfloat16>(D, __float2bfloat16(1.0f))), out(size_t{2} * D);
+    const dim3 grid(1, 2);
+    hy4_engram_lookup_norm_kernel<<<grid, D>>>(
+        hashes.d, table.d, nullptr, norms.d, out.d, 2, 1, 0, 1, int64_t{0}, int64_t{2}, D, false, ink::kHy4EngramNormEps);
+    std::vector<float> want(2 * D, 0.0f);
+    std::fill(want.begin(), want.begin() + D, 0.278197f);
+    check(within_bf16(to_f32(out.get()), want.data()), "engram lookup keeps the FP32 epsilon on small rows");
+}
+
+/** Checks both Engram gate kernels against the host reference at the model width, with checkpoint-like scales. */
+void test_engram_gate_rows(int T) {
+    EngramGateCase c;
+    c.hc = 4;
+    c.H = 3072;
+    const size_t H = static_cast<size_t>(c.H);
+    c.proj = rand_bf16(static_cast<size_t>(T) * 5 * H, 1.0f);
+    c.bias = rand_bf16(5 * H, 0.1f);
+    c.key_norm = rand_bf16(4 * H, 1.0f);
+    c.query_norm = rand_bf16(4 * H, 1.0f);
+    c.pre_gamma = rand_bf16(H, 0.5f);
+    c.scales = rand_bf16(4 * H, 0.01f);
+    c.res = rand_bf16(static_cast<size_t>(T) * 4 * H, 1.0f);
+    const float mean[4] = {-0.007f, -1.1f, -0.18f, 0.005f};
+    for (size_t s = 0; s < 4; ++s) {
+        for (size_t d = 0; d < H; ++d) {
+            auto& v = c.scales[s * H + d];
+            v = __float2bfloat16(__bfloat162float(v) + mean[s]);
+        }
+    }
+    const auto proj = to_f32(c.proj), bias = to_f32(c.bias), kn = to_f32(c.key_norm), qn = to_f32(c.query_norm);
+    const auto pg = to_f32(c.pre_gamma), sc = to_f32(c.scales);
+    std::vector<float> want = to_f32(c.res);
+    ink::hy4_flash_ref::engram_gate_add_ref(
+        proj.data(), bias.data(), kn.data(), qn.data(), pg.data(), sc.data(), T, c.hc, c.H, ink::kHy4EngramNormEps, want.data());
+    char msg[96];
+    if (T <= kHy4MaxShareRows) {
+        snprintf(msg, sizeof(msg), "engram gate (vectorized) matches reference, T=%d", T);
+        check(within_bf16(run_engram_gate(c, true), want.data()), msg);
+    }
+    snprintf(msg, sizeof(msg), "engram gate (general) matches reference, T=%d", T);
+    check(within_bf16(run_engram_gate(c, false), want.data()), msg);
+}
+
 }
 
 int main() {
+    test_engram_gate_golden();
+    test_engram_gate_edge_values();
+    test_engram_lookup_epsilon();
+    for (const int T : {1, 4, 16, 65}) test_engram_gate_rows(T);
     test_linear_rows<2>();
     test_fp8_rows_keep_summation_order<2>();
     test_linear_rows<4>();

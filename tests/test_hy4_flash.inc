@@ -1,3 +1,4 @@
+#include "hy4_engram_golden.hpp"
 static void test_hy4_flash_config_parsing_int4_and_fitq2() {
     const std::string int4_json = R"({
       "architectures": ["HYV4FlashForConditionalGeneration"],
@@ -493,4 +494,58 @@ static void test_hy4_flash_fp8_kv_quant_and_attention_parity() {
     const double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
     assert(cos_sim > 0.999);
     assert(max_err < 0.05f);
+}
+
+/** Runs the host Engram gate on the golden inputs and returns the updated residual streams. */
+static std::vector<float> hy4_flash_run_golden_engram_gate() {
+    namespace g = hy4_engram_golden;
+    std::vector<float> res(std::begin(g::kResidual), std::end(g::kResidual));
+    ink::hy4_flash_ref::engram_gate_add_ref(
+        g::kProj, g::kProjBias, g::kKeyNorm, g::kQueryNorm, g::kPreGamma, g::kStreamScales,
+        g::kT, g::kHc, g::kH, ink::kHy4EngramNormEps, res.data());
+    return res;
+}
+
+static void test_hy4_flash_engram_gate_matches_upstream() {
+    namespace g = hy4_engram_golden;
+    const std::vector<float> res = hy4_flash_run_golden_engram_gate();
+    assert(res.size() == std::size(g::kExpected));
+    float max_err = 0.0f;
+    for (size_t i = 0; i < res.size(); ++i) max_err = std::max(max_err, std::abs(res[i] - g::kExpected[i]));
+    assert(max_err < 2e-5f);
+}
+
+static void test_hy4_flash_engram_gate_value_signed_root() {
+    using ink::hy4_flash_ref::engram_gate_value;
+    assert(engram_gate_value(0.0f) == 0.5f);
+    assert(std::abs(engram_gate_value(4.0f) - 0.880797f) < 1e-5f);
+    assert(std::abs(engram_gate_value(-4.0f) - 0.119203f) < 1e-5f);
+    assert(std::abs(engram_gate_value(1e-9f) - 0.50025f) < 1e-5f);
+    assert(std::abs(engram_gate_value(-1e-9f) - 0.49975f) < 1e-5f);
+    assert(std::isnan(engram_gate_value(std::numeric_limits<float>::quiet_NaN())));
+}
+
+static void test_hy4_flash_engram_norm_epsilon() {
+    constexpr int H = 16;
+    const std::vector<float> ones(H, 1.0f);
+    const std::vector<float> zeros(2 * H, 0.0f);
+    std::vector<float> proj(2 * H, 0.0f);
+    std::fill(proj.begin() + H, proj.end(), 1e-4f);
+    std::vector<float> res(H, 0.0f);
+    ink::hy4_flash_ref::engram_gate_add_ref(
+        proj.data(), zeros.data(), ones.data(), ones.data(), ones.data(), zeros.data(),
+        1, 1, H, ink::kHy4EngramNormEps, res.data());
+    for (const float v : res) assert(std::abs(v - 0.5f * 0.278197f) < 1e-5f);
+}
+
+static void test_hy4_flash_engram_zero_scale_keeps_gated_signal() {
+    namespace g = hy4_engram_golden;
+    const std::vector<float> zero(std::size(g::kStreamScales), 0.0f);
+    std::vector<float> res(std::begin(g::kResidual), std::end(g::kResidual));
+    ink::hy4_flash_ref::engram_gate_add_ref(
+        g::kProj, g::kProjBias, g::kKeyNorm, g::kQueryNorm, g::kPreGamma, zero.data(),
+        g::kT, g::kHc, g::kH, ink::kHy4EngramNormEps, res.data());
+    float max_delta = 0.0f;
+    for (size_t i = 0; i < res.size(); ++i) max_delta = std::max(max_delta, std::abs(res[i] - g::kResidual[i]));
+    assert(max_delta > 0.1f);
 }

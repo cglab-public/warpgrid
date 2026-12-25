@@ -1,5 +1,6 @@
 #pragma once
 #include "ct_int4_format.hpp"
+#include "models/hy4_flash/config.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -627,6 +628,56 @@ inline void fp8_e4m3_quantize_token(const float* src, int n, uint8_t* out_fp8, f
 /** Dequantizes a per-token-scaled FP8 E4M3FN vector `src_fp8[0..n)` back to FP32. */
 inline void fp8_e4m3_dequantize_token(const uint8_t* src_fp8, float scale, int n, float* out_f32) {
     for (int i = 0; i < n; ++i) out_f32[i] = fp8_e4m3fn_to_f32(src_fp8[i]) * scale;
+}
+
+/** Returns the Engram gate `sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))`, where `sign(0) = 0` and NaN stays NaN. */
+inline float engram_gate_value(float s) noexcept {
+    const float root = std::sqrt(std::max(std::fabs(s), 1e-6f));
+    const float signed_root = s > 0.0f ? root : (s < 0.0f ? -root : s);
+    return 1.0f / (1.0f + std::exp(-signed_root));
+}
+
+/**
+ * Adds the gated Engram signal to every residual stream:
+ * `res[t, c] += (gate(dot(key, query) / sqrt(H)) + scales[c]) * pre_gamma * rmsnorm(value)`.
+ *
+ * `proj [T, hc + 1, H]` holds the bias-free key projections followed by the value projection.
+ */
+inline void engram_gate_add_ref(
+    const float* proj, const float* proj_b, const float* key_norm, const float* query_norm,
+    const float* pre_gamma, const float* scales, int T, int hc, int H, float eps, float* res) {
+    const size_t h = static_cast<size_t>(H);
+    const size_t streams = static_cast<size_t>(hc);
+    std::vector<double> signal(h);
+    const auto inv_rms = [&](double sum_sq) { return 1.0 / std::sqrt(sum_sq / static_cast<double>(H) + static_cast<double>(eps)); };
+    for (size_t t = 0; t < static_cast<size_t>(T); ++t) {
+        const float* row = proj + t * (streams + 1) * h;
+        double v_sq = 0.0;
+        for (size_t d = 0; d < h; ++d) {
+            signal[d] = static_cast<double>(row[streams * h + d]) + static_cast<double>(proj_b[streams * h + d]);
+            v_sq += signal[d] * signal[d];
+        }
+        const double v_inv = inv_rms(v_sq);
+        for (size_t d = 0; d < h; ++d) signal[d] *= v_inv * static_cast<double>(pre_gamma[d]);
+        for (size_t c = 0; c < streams; ++c) {
+            float* r = res + (t * streams + c) * h;
+            double k_sq = 0.0;
+            double q_sq = 0.0;
+            double dot = 0.0;
+            for (size_t d = 0; d < h; ++d) {
+                const double k = static_cast<double>(row[c * h + d]) + static_cast<double>(proj_b[c * h + d]);
+                const double q = static_cast<double>(r[d]);
+                k_sq += k * k;
+                q_sq += q * q;
+                dot += k * static_cast<double>(key_norm[c * h + d]) * q * static_cast<double>(query_norm[c * h + d]);
+            }
+            const double s = dot * inv_rms(k_sq) * inv_rms(q_sq) / std::sqrt(static_cast<double>(H));
+            const double gate = static_cast<double>(engram_gate_value(static_cast<float>(s)));
+            for (size_t d = 0; d < h; ++d) {
+                r[d] = static_cast<float>(static_cast<double>(r[d]) + (gate + static_cast<double>(scales[c * h + d])) * signal[d]);
+            }
+        }
+    }
 }
 
 }

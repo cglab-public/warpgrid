@@ -564,6 +564,13 @@ __global__ void hy4_engram_lookup_norm_kernel(
     }
 }
 
+/** Returns the Engram gate `sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))`, where `sign(0) = 0` and NaN stays NaN. */
+__device__ __forceinline__ float hy4_engram_gate(float s) {
+    const float root = sqrtf(fmaxf(fabsf(s), 1e-6f));
+    const float signed_root = s > 0.0f ? root : (s < 0.0f ? -root : s);
+    return 1.0f / (1.0f + expf(-signed_root));
+}
+
 /** Vectorized per-row Engram bias + per-stream query/key RMSNorm gating + `hc_res` add (`blockDim = H/8`, 1 `float4`/thread). */
 __global__ void hy4_engram_gate_add_t1_kernel(
     const __nv_bfloat16* __restrict__ proj,
@@ -691,7 +698,7 @@ __global__ void hy4_engram_gate_add_t1_kernel(
         if (threadIdx.x == 0) {
             float td = 0.0f;
             for (int w = 0; w < nw; ++w) td += s_buf[w];
-            s_buf[0] = 1.0f / (1.0f + expf(-td * inv_sqrt_h));
+            s_buf[0] = hy4_engram_gate(td * inv_sqrt_h);
         }
         __syncthreads();
         if (d8 < H) {
@@ -703,8 +710,8 @@ __global__ void hy4_engram_gate_add_t1_kernel(
             for (int k = 0; k < 4; ++k) {
                 const float2 sf = __bfloat1622float2(scp[k]);
                 out2[k] = __floats2bfloat162_rn(
-                    fmaf(alpha * sf.x, vv[2 * k], qv[2 * k]),
-                    fmaf(alpha * sf.y, vv[2 * k + 1], qv[2 * k + 1]));
+                    fmaf(alpha + sf.x, vv[2 * k], qv[2 * k]),
+                    fmaf(alpha + sf.y, vv[2 * k + 1], qv[2 * k + 1]));
             }
             *reinterpret_cast<float4*>(rc + d8) = *reinterpret_cast<const float4*>(out2);
         }
@@ -806,14 +813,14 @@ __global__ void hy4_engram_gate_add_kernel(
             float td = 0.0f;
             const int nwarps = (blockDim.x + 31) >> 5;
             for (int w = 0; w < nwarps; ++w) td += s_buf[w];
-            s_buf[0] = 1.0f / (1.0f + expf(-td * inv_sqrt_h));
+            s_buf[0] = hy4_engram_gate(td * inv_sqrt_h);
         }
         __syncthreads();
         const float alpha = s_buf[0];
         const __nv_bfloat16* sc_c = hc_scales + static_cast<size_t>(c) * H;
         for (int d = threadIdx.x; d < H; d += blockDim.x) {
             const float vn = (__bfloat162float(v_row[d]) + __bfloat162float(v_bias[d])) * v_inv * __bfloat162float(pre_gamma[d]);
-            const float delta = alpha * __bfloat162float(sc_c[d]) * vn;
+            const float delta = (alpha + __bfloat162float(sc_c[d])) * vn;
             rc[d] = __float2bfloat16(__bfloat162float(rc[d]) + delta);
         }
         __syncthreads();
