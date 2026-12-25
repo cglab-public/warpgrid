@@ -183,7 +183,7 @@ __device__ __forceinline__ void shared_weights_product(
     const uint32_t half = (threadIdx.x >> 4u) & 1u;
     const uint32_t wave = threadIdx.x >> 5u;
     const uint32_t phases = (steps + kWaves - 1u) / kWaves;
-    uint4 ahead[kColumns] = {};
+    uint32_t ahead[kColumns][4] = {};
     const auto fetch = [&](uint32_t phase) {
         const uint32_t step = phase * kWaves + wave;
         if (step >= steps) return;
@@ -191,7 +191,11 @@ __device__ __forceinline__ void shared_weights_product(
         for (uint32_t j = 0u; j < kColumns; ++j) {
             const size_t at = kTransposed ? static_cast<size_t>(16u * step + row) * ldw + 16u * j + 8u * half
                                           : static_cast<size_t>(min(16u * j + row, w_rows - 1u)) * ldw + 16u * step + 8u * half;
-            ahead[j] = *reinterpret_cast<const uint4*>(w + at);
+            const uint4 v = *reinterpret_cast<const uint4*>(w + at);
+            ahead[j][0] = v.x;
+            ahead[j][1] = v.y;
+            ahead[j][2] = v.z;
+            ahead[j][3] = v.w;
         }
     };
     const auto share = [&](uint32_t phase) {
@@ -199,14 +203,13 @@ __device__ __forceinline__ void shared_weights_product(
 #pragma unroll
         for (uint32_t j = 0u; j < kColumns; ++j) {
             if constexpr (kTransposed) {
-                const uint32_t v[4] = {ahead[j].x, ahead[j].y, ahead[j].z, ahead[j].w};
 #pragma unroll
                 for (uint32_t i = 0u; i < 8u; ++i) {
                     reinterpret_cast<uint16_t*>(s_w[phase & 1u][wave][j][8u * half + i])[row] =
-                        static_cast<uint16_t>(v[i >> 1u] >> (16u * (i & 1u)));
+                        static_cast<uint16_t>(ahead[j][i >> 1u] >> (16u * (i & 1u)));
                 }
             } else {
-                s_w[phase & 1u][wave][j][row][half] = ahead[j];
+                s_w[phase & 1u][wave][j][row][half] = make_uint4(ahead[j][0], ahead[j][1], ahead[j][2], ahead[j][3]);
             }
         }
     };
