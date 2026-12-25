@@ -102,30 +102,60 @@ void test_token_by_token(ink::Hy4FlashModel& m, const TextGolden& g, int tokens,
     }
 }
 
-void test_greedy_and_batch(ink::Hy4FlashModel& m, const TextGolden& g) {
-    const int L = g.text_length(m.vision_cfg.image_token_id);
-    std::vector<int32_t> alone;
-    start_slot(m, g, 0);
-    int32_t tok = m.forward_and_greedy(g.tokens.data(), L, 0, 0);
-    for (int i = 0; i < 12; ++i) {
-        alone.push_back(tok);
-        tok = m.forward_and_greedy(&tok, 1, L + i, 0);
+/** Prefills most of each long prompt, then decodes its last tokens alone and in a batch of two slots. */
+void test_decode_after_prefill(ink::Hy4FlashModel& m, const TextGolden& g, double limit) {
+    for (size_t i = 0u; i < g.lengths.size(); ++i) {
+        const int end = g.lengths[i];
+        const int start = end - 5;
+        if (start < 1) continue;
+        std::vector<float> alone, both;
+        for (int slot = 0; slot < 2; ++slot) {
+            start_slot(m, g, slot);
+            m.forward_logits(g.tokens.data(), start, 0, alone, slot);
+        }
+        for (int t = start; t < end; ++t) m.forward_logits(g.tokens.data() + t, 1, t, alone, 0);
+        const std::string at = " at " + std::to_string(end) + " tokens,";
+        compare(alone, g.row(i), limit, "single-slot decode" + at);
+        if (std::any_of(g.tokens.begin() + start, g.tokens.begin() + end, [&](int32_t id) { return id == m.vision_cfg.image_token_id; })) continue;
+        start_slot(m, g, 0);
+        m.forward_logits(g.tokens.data(), start, 0, alone, 0);
+        const std::vector<int32_t> slots = {0, 1};
+        for (int t = start; t < end; ++t) {
+            const std::vector<int32_t> tok(2u, g.tokens[static_cast<size_t>(t)]), pos(2u, t);
+            m.forward_batch_decode_logits(tok.data(), slots.data(), pos.data(), 2, both);
+        }
+        const auto middle = both.begin() + static_cast<std::ptrdiff_t>(g.vocab);
+        compare({both.begin(), middle}, g.row(i), limit, "batched decode, slot 0" + at);
+        compare({middle, both.end()}, g.row(i), limit, "batched decode, slot 1" + at);
     }
+}
+
+/** Feeds the single-slot greedy tokens to two batched slots and compares the logits of every step. */
+void test_batch_matches_single(ink::Hy4FlashModel& m, const TextGolden& g) {
+    const int L = g.text_length(m.vision_cfg.image_token_id), steps = 12;
+    std::vector<int32_t> tokens;
+    std::vector<std::vector<float>> want(1u);
     start_slot(m, g, 0);
     start_slot(m, g, 1);
-    std::vector<int32_t> last = {m.forward_and_greedy(g.tokens.data(), L, 0, 0), m.forward_and_greedy(g.tokens.data(), L, 0, 1)};
-    const std::vector<int32_t> slots = {0, 1};
-    std::vector<int32_t> a, b;
-    for (int i = 0; i < 12; ++i) {
-        a.push_back(last[0]);
-        b.push_back(last[1]);
-        const std::vector<int32_t> pos = {L + i, L + i};
-        std::vector<int32_t> out(2u);
-        m.forward_batch_decode_greedy(last.data(), slots.data(), pos.data(), 2, out.data());
-        last = out;
+    m.forward_logits(g.tokens.data(), L, 0, want[0], 0);
+    m.forward_logits(g.tokens.data(), L, 0, want[0], 1);
+    for (int i = 0; i < steps; ++i) {
+        tokens.push_back(best(want.back()));
+        want.emplace_back();
+        m.forward_logits(&tokens.back(), 1, L + i, want.back(), 0);
     }
-    check(a == b, "equal slots of a batch give equal tokens");
-    check(a == alone, "batched greedy tokens equal single-slot tokens");
+    start_slot(m, g, 0);
+    std::vector<float> both;
+    m.forward_logits(g.tokens.data(), L, 0, both, 0);
+    const std::vector<int32_t> slots = {0, 1};
+    for (int i = 0; i < steps; ++i) {
+        const std::vector<int32_t> tok(2u, tokens[static_cast<size_t>(i)]), pos(2u, L + i);
+        m.forward_batch_decode_logits(tok.data(), slots.data(), pos.data(), 2, both);
+        const auto middle = both.begin() + static_cast<std::ptrdiff_t>(g.vocab);
+        const std::vector<float> a(both.begin(), middle), b(middle, both.end());
+        check(a == b, "equal slots of a batch give equal logits");
+        compare(a, want[static_cast<size_t>(i) + 1u], 0.03, "batched step " + std::to_string(i) + " against single-slot decode,");
+    }
 }
 
 void test_draft_and_verify(ink::Hy4FlashModel& m, const TextGolden& g) {
@@ -172,6 +202,7 @@ int main() {
         load(m, false);
         test_text_logits(m, g, 0.03);
         test_token_by_token(m, g, 110, 0.03);
+        test_decode_after_prefill(m, g, 0.03);
     });
     run("FP8 KV", [&] {
         ink::Hy4FlashModel m;
@@ -179,7 +210,8 @@ int main() {
         load(m, true);
         test_text_logits(m, g, 0.08);
         test_token_by_token(m, g, 110, 0.05);
-        test_greedy_and_batch(m, g);
+        test_decode_after_prefill(m, g, 0.08);
+        test_batch_matches_single(m, g);
         if (m.draft_k > 0) test_draft_and_verify(m, g);
     });
     std::printf("Hy4.1-flash model CUDA tests: %s (%d failed)\n", g_failed == 0 ? "ok" : "FAILED", g_failed);
