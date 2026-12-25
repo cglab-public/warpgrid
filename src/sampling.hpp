@@ -257,16 +257,17 @@ public:
     }
 };
 
-// Compute the effective thinking budget when reserving tokens for the final answer
-// inside the clamped completion window (prevents long reasoning chains from exhausting
-// max_seq_len / max_tokens and returning empty content).
+/**
+ * Returns the thinking budget that aims to keep `reserve_answer_tokens` of the completion window for the final answer,
+ * so that a long reasoning chain does not leave the content empty. The limit never goes below a quarter of the window,
+ * so it does not fall when the window grows; a window below 4/3 of the reserve keeps less than the full reserve. A
+ * positive `requested_budget` below the limit applies as it is.
+ */
 inline int compute_effective_thinking_budget(int requested_budget, int clamped_max_tokens,
                                              int reserve_answer_tokens) {
     const int req = std::max(0, requested_budget);
     if (reserve_answer_tokens <= 0 || clamped_max_tokens <= 0) return req;
-    const int cap = (clamped_max_tokens > reserve_answer_tokens)
-                        ? (clamped_max_tokens - reserve_answer_tokens)
-                        : std::max(1, clamped_max_tokens / 4);
+    const int cap = std::max({1, clamped_max_tokens / 4, clamped_max_tokens - reserve_answer_tokens});
     return (req > 0) ? std::min(req, cap) : cap;
 }
 

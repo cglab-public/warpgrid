@@ -1593,6 +1593,48 @@ static void test_server_loop_stop_and_note() {
     fx.model->set_script({tok.eos_id});
 }
 
+static void test_server_hy4_short_answers_skip_thinking() {
+    auto& fx = cov::server_fixture();
+    const std::string path = e7::tmp_path("cov_hy4_short.gguf");
+    e7::build_tiny_gguf(e7::TinySpec{}, path);
+    auto* model = new cov::ScriptedModel;
+    model->quiet = true;
+    model->n_threads = 1;
+    model->load(path, 1024, 64, 2);
+    std::remove(path.c_str());
+    auto* tok = new ink::Tokenizer(*fx.tok);
+    tok->chat_template = ink::Tokenizer::ChatTemplate::Hy4Flash;
+    auto answer = cov::byte_ids(*tok, "Hi");
+    answer.push_back(tok->eos_id);
+    model->set_script(answer);
+    const int port = cov::start_server<cov::ScriptedModel>([&](int p) {
+        return new ink::OpenAIServer<cov::ScriptedModel>(*model, *tok, "hy4-short", p);
+    });
+    const auto prompt_tokens = [&](int max_tokens, const std::string& extra) {
+        const auto r = cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body(
+            "say x", "\"temperature\":0,\"max_tokens\":" + std::to_string(max_tokens) + extra));
+        if (r.status != 200) throw std::runtime_error("status " + std::to_string(r.status) + ": " + r.body);
+        return json::parse(r.body)["usage"]["prompt_tokens"].as_int(0);
+    };
+    const int direct = prompt_tokens(100, ",\"reasoning_effort\":\"none\"");
+    const int thinking = prompt_tokens(100, ",\"reasoning_effort\":\"high\"");
+    EXPECT_TRUE(direct > 0 && thinking > 0 && direct != thinking);
+    const auto thinks = [&](int max_tokens, const std::string& extra) {
+        const int tokens = prompt_tokens(max_tokens, extra);
+        if (tokens != direct && tokens != thinking) throw std::runtime_error("unexpected prompt length");
+        return tokens == thinking;
+    };
+    const std::string reserve = ",\"reserve_answer_tokens\":128";
+    const int limit = ink::Tokenizer::kHy4FlashMinThinkingMaxTokens;
+    EXPECT_TRUE(!thinks(32, reserve));
+    EXPECT_TRUE(!thinks(32, reserve + ",\"reasoning_effort\":\"low\""));
+    EXPECT_TRUE(!thinks(limit - 1, reserve));
+    EXPECT_TRUE(thinks(limit, reserve));
+    EXPECT_TRUE(thinks(32, ""));
+    EXPECT_TRUE(thinks(32, reserve + ",\"reasoning_effort\":\"high\""));
+    EXPECT_TRUE(thinks(32, reserve + ",\"chat_template_kwargs\":{\"enable_thinking\":true}"));
+}
+
 static void test_server_client_disconnect_cancels_request() {
     auto& fx = cov::server_fixture();
     const auto& tok = *fx.tok;

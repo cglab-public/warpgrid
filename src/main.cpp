@@ -2347,7 +2347,7 @@ int main(int argc, char** argv) {
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
                     "  --no-prefix-cache      Disable RadixPrefixCache KV block pool and boundary snapshots\n"
                     "  --hicache-ram-gb <GB>  SPEC-23 Tier-2 Host RAM HiCache budget across discrete-GPU backends (env: WARPGRID_HICACHE_RAM_GB; auto on <=16.5 GiB GPUs, bypassed on UMA, 0=off)\n"
-                    "  --reserve-answer-tokens <N> Reserve N tokens inside the completion window for final content after reasoning\n"
+                    "  --reserve-answer-tokens <N> Keep about N tokens of max_tokens for the answer after reasoning (less below 4/3 of N)\n"
                     "  --spec-ngram           Zero-VRAM prompt-lookup N-gram/suffix speculative decoding (GGUF, Qwen4 CUDA, and\n"
                     "                         Qwen4 Apple Metal, where --dflash2 wins if it loads). --draft-k sets the width\n"
                     "                         (default 5, max 7; 3 with concurrent requests). Not token-identical to a run without it\n"

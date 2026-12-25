@@ -16398,6 +16398,18 @@ static void test_reserve_answer_tokens_and_truncated_in_reasoning() {
     // Tight window: never returns 0 (which would disable ThinkingBudgetTracker!)
     EXPECT_EQ(ink::compute_effective_thinking_budget(0, 1000, 2048), 250);
     EXPECT_EQ(ink::compute_effective_thinking_budget(0, 3, 2048), 1);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 128, 128), 32);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 129, 128), 32);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 144, 128), 36);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 171, 128), 43);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 256, 128), 128);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(8, 129, 128), 8);
+    for (const int reserve : {1, 128, 2048}) {
+        for (int window = 2; window <= 4096; ++window) {
+            EXPECT_TRUE(ink::compute_effective_thinking_budget(0, window, reserve) >=
+                        ink::compute_effective_thinking_budget(0, window - 1, reserve));
+        }
+    }
 
     // 2) JSON request parsing
     auto req_default = json::parse(R"({"messages":[]})");
@@ -18771,6 +18783,7 @@ int main(int argc, char** argv) {
     run_test("test_server_chat_stream_parser_think_tools_utf8", test_server_chat_stream_parser_think_tools_utf8);
     run_test("test_server_chat_length_utf8_flush_and_unterminated_tool", test_server_chat_length_utf8_flush_and_unterminated_tool);
     run_test("test_server_chat_tool_choice_none_drops_tool_calls", test_server_chat_tool_choice_none_drops_tool_calls);
+    run_test("test_server_hy4_short_answers_skip_thinking", test_server_hy4_short_answers_skip_thinking);
     run_test("test_server_chat_request_errors", test_server_chat_request_errors);
     run_test("test_server_loop_stop_and_note", test_server_loop_stop_and_note);
     run_test("test_server_client_disconnect_cancels_request", test_server_client_disconnect_cancels_request);
@@ -29464,6 +29477,28 @@ int main(int argc, char** argv) {
         }
         EXPECT_TRUE(user_literal);
         EXPECT_TRUE(schema_literal);
+    });
+    run_test("hy4_flash_short_answers_skip_thinking_unless_asked", []() {
+        using Tok = ink::Tokenizer;
+        const int limit = Tok::kHy4FlashMinThinkingMaxTokens;
+        const auto skips = [](const std::string& fields, int max_tokens, int reserve) {
+            return Tok::hy4_flash_skips_short_thinking(json::parse("{" + fields + "}"), max_tokens, reserve);
+        };
+        for (const char* open : {"", R"("reasoning_effort":null)", R"("reasoning_effort":"low")", R"("reasoning_effort":"minimal")",
+                                 R"("chat_template_kwargs":{"reasoning_effort":"low"})"}) {
+            EXPECT_TRUE(skips(open, 1, 128));
+            EXPECT_TRUE(skips(open, limit - 1, 128));
+            EXPECT_TRUE(!skips(open, limit, 128));
+            EXPECT_TRUE(!skips(open, limit - 1, 0));
+        }
+        for (const char* asked : {R"("reasoning_effort":"medium")", R"("reasoning_effort":"high")",
+                                  R"("chat_template_kwargs":{"enable_thinking":true})",
+                                  R"("reasoning_effort":"low","chat_template_kwargs":{"enable_thinking":true})",
+                                  R"("chat_template_kwargs":{"reasoning_effort":"high"})"}) {
+            EXPECT_TRUE(!skips(asked, 1, 128));
+        }
+        EXPECT_TRUE(skips(R"("reasoning_effort":"low","chat_template_kwargs":{"reasoning_effort":"high"})", 1, 128));
+        EXPECT_TRUE(!skips(R"("reasoning_effort":"none")", 1, 128));
     });
     run_test("hy4_flash_chat_prompt_hides_tools_for_tool_choice_none", []() {
         const auto render = [](const std::string& messages, const std::string& extra) {
