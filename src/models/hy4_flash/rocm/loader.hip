@@ -465,9 +465,9 @@ void Hy4FlashModel::layout_text(Bump& io, Bump& b) {
     s_.moe_ids = b.take<int32_t>(T * top_e);
     s_.moe_weights = b.take<float>(T * top_e);
     s_.latent = b.take<Bf16>(T * latent);
-    s_.gu_tilde = b.take<float>(T * top_e * 2u * inner);
-    s_.act_rot = b.take<float>(T * top_e * inner);
-    s_.dn_tilde = b.take<float>(T * top_e * latent);
+    s_.expert_act = b.take<Bf16>(T * top_e * inner);
+    s_.act_rot = b.take<float>(T * top_e * (inner / 2u + 1u));
+    s_.expert_out = b.take<Bf16>(T * top_e * latent);
     s_.engram_x = b.take<Bf16>(T * eg_heads * static_cast<size_t>(cfg.engram_head_dim()));
     s_.engram_proj = b.take<Bf16>(T * (hc + 1u) * H);
     if (draft_k <= 0) return;

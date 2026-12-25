@@ -195,13 +195,14 @@ bool hy4_fitq2_expert_code(uint32_t code_id);
 /**
  * Runs routed FITQ2 experts with fused `gate_up_proj` and clamped SwiGLU over latent rows `[T, D]`. A row gets the same
  * bits for every `T`.
- * `x_rot[T, D]` and `act_rot[T * K_top, inter]` receive scaled FP16 rows and their scales.
+ * `act[T * K_top, inter]` and `routed[T * K_top, D]` receive the outputs of the two projections; `x_rot` and `act_rot` receive scaled
+ * FP16 rows and their scales, `K / 2 + 1` floats for a row of `K` channels.
  */
 void launch_hy4_fitq2_latent_moe_bf16(
     const __hip_bfloat16* x, const int32_t* ids, const float* weights, const ink::Qwen4FitqExpertDesc* descs,
     const uint32_t* gu_streams, const uint16_t* gu_srow_f16, const uint32_t* gu_isigns,
     const uint32_t* dn_streams, const uint16_t* dn_srow_f16, const uint32_t* dn_isigns,
-    float* x_rot, float* gu_tilde, float* act_rot, float* dn_tilde, __hip_bfloat16* out,
+    float* x_rot, __hip_bfloat16* act, float* act_rot, __hip_bfloat16* routed, __hip_bfloat16* out,
     uint32_t T, uint32_t K_top, uint32_t D, uint32_t inter, uint32_t gu_rot_in, uint32_t dn_rot_in,
     float swiglu_limit, hipStream_t stream, Hy4StageHook stage = {});
 

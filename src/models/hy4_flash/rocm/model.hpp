@@ -410,9 +410,9 @@ private:
         int32_t* moe_ids = nullptr;
         float* moe_weights = nullptr;
         Bf16* latent = nullptr;
-        float* gu_tilde = nullptr;
+        __hip_bfloat16* expert_act = nullptr;
         float* act_rot = nullptr;
-        float* dn_tilde = nullptr;
+        __hip_bfloat16* expert_out = nullptr;
         Bf16* engram_x = nullptr;
         Bf16* engram_proj = nullptr;
         int32_t* captured_topk = nullptr;

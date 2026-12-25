@@ -374,7 +374,7 @@ void Hy4FlashModel::moe_block(const Hy4RocmMoe& m, const Hy4RocmMlp& shared, int
     mark("moe_latent");
     launch_hy4_fitq2_latent_moe_bf16(
         s_.latent, s_.moe_ids, s_.moe_weights, m.descs, m.gu_streams, m.gu_srow, m.gu_signs, m.dn_streams, m.dn_srow, m.dn_signs,
-        s_.rot, s_.gu_tilde, s_.act_rot, s_.dn_tilde, s_.mlp_act, static_cast<uint32_t>(T), static_cast<uint32_t>(K),
+        s_.rot, s_.expert_act, s_.act_rot, s_.expert_out, s_.mlp_act, static_cast<uint32_t>(T), static_cast<uint32_t>(K),
         static_cast<uint32_t>(D), static_cast<uint32_t>(cfg.moe_intermediate_size), m.gu_rot_in, m.dn_rot_in, cfg.swiglu_limit,
         stream_, stage_hook());
     linear(m.latent_up, s_.mlp_act, T, s_.sub_out);

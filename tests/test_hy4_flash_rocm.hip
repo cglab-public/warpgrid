@@ -802,15 +802,15 @@ void test_fitq2_latent_moe() {
             }
         }
         Buf<int32_t> d_ids(ids);
-        Buf<float> d_w(wts), xr(x.h.size()), gt(static_cast<size_t>(slots) * 2u * inter);
-        Buf<float> ar(static_cast<size_t>(slots) * inter), dt(static_cast<size_t>(slots) * s.D);
+        Buf<float> d_w(wts), xr(x.h.size()), ar(static_cast<size_t>(slots) * (inter / 2u + 1u));
+        Buf<Bf16> at(static_cast<size_t>(slots) * inter), dt(static_cast<size_t>(slots) * s.D);
         Buf<ink::Qwen4FitqExpertDesc> d_descs(descs);
         Buf<uint32_t> d_gst(gst), d_dst(dst), d_gs(gsign), d_ds(dsign);
         Buf<uint16_t> d_gsr(gsr), d_dsr(dsr);
         Buf<Bf16> out(r.size());
         launch_hy4_fitq2_latent_moe_bf16(
             x.d.d, d_ids.d, d_w.d, d_descs.d, d_gst.d, d_gsr.d, d_gs.d, d_dst.d, d_dsr.d, d_ds.d,
-            xr.d, gt.d, ar.d, dt.d, out.d, s.T, K_top, s.D, inter, 128u, 128u, limit, nullptr);
+            xr.d, at.d, ar.d, dt.d, out.d, s.T, K_top, s.D, inter, 128u, 128u, limit, nullptr);
         const size_t total = static_cast<size_t>(slots) * inter;
         const bool exercised = clamped > total / 100u && clamped < total;
         if (!exercised) printf("  clamp engaged on %zu of %zu activations\n", clamped, total);
@@ -824,7 +824,7 @@ void test_fitq2_latent_moe() {
                 Buf<Bf16> part(static_cast<size_t>(n) * s.D);
                 launch_hy4_fitq2_latent_moe_bf16(
                     x.d.d + static_cast<size_t>(t0) * s.D, d_ids.d + t0 * K_top, d_w.d + t0 * K_top, d_descs.d, d_gst.d, d_gsr.d,
-                    d_gs.d, d_dst.d, d_dsr.d, d_ds.d, xr.d, gt.d, ar.d, dt.d, part.d, n, K_top, s.D, inter, 128u, 128u, limit, nullptr);
+                    d_gs.d, d_dst.d, d_dsr.d, d_ds.d, xr.d, at.d, ar.d, dt.d, part.d, n, K_top, s.D, inter, 128u, 128u, limit, nullptr);
                 const std::vector<float> got = In::widen(part.get());
                 same = same && std::equal(got.begin(), got.end(), want.begin() + static_cast<size_t>(t0) * s.D);
             }

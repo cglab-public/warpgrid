@@ -72,7 +72,8 @@ struct TrellisCodes<rocm_quant::Fitq2TrellisDecoder<kFamily, kV, kL, kKs, kFineB
 
 /**
  * Decodes `kColumns` neighbouring FITQ2 tiles per wave in registers. Lane `l` gets row `l % 16` of each tile as FP16 codes minus the
- * centre, in the channel order of `packed_channel`. Each lane loads only the words that hold its own codes.
+ * centre, in the channel order of `packed_channel`. Each lane loads only the words that hold its own codes. `jump` moves the second half
+ * of the columns this many words further.
  */
 template <typename Decoder, uint32_t kColumns>
 struct TileReader {
@@ -88,14 +89,16 @@ struct TileReader {
     Words cur[kColumns] = {};
     const uint32_t* tile = nullptr;
     size_t stride = 0;
+    size_t jump = 0;
     uint32_t left = 0;
     Half2 shift;
     bool same_word, split;
 
-    __device__ __forceinline__ TileReader(const uint32_t* first, size_t words, uint32_t tiles, float centre)
+    __device__ __forceinline__ TileReader(
+        const uint32_t* first, size_t words, uint32_t tiles, float centre, size_t second_half = 0)
         : step0(Decoder::prepare((threadIdx.x & 15u) * 4u + ((threadIdx.x >> 4u) & 1u) * 2u)),
           step1(Decoder::prepare((threadIdx.x & 15u) * 4u + ((threadIdx.x >> 4u) & 1u) * 2u + 1u)), tile(first), stride(words),
-          left(tiles) {
+          jump(second_half), left(tiles) {
         const _Float16 s = static_cast<_Float16>(-512.0f - centre);
         shift = Half2{s, s};
         same_word = step0.w_cur == step1.w_cur;
@@ -114,8 +117,9 @@ struct TileReader {
     __device__ __forceinline__ void load(Words (&words)[kColumns]) const {
 #pragma unroll
         for (uint32_t j = 0u; j < kColumns; ++j) {
+            const uint32_t* first = tile + j * Decoder::kTileWords + (2u * j >= kColumns ? jump : 0u);
 #pragma unroll
-            for (uint32_t i = 0u; i < 3u + kFineWords; ++i) words[j].v[i] = read_at<uint32_t>(tile + j * Decoder::kTileWords, at[i]);
+            for (uint32_t i = 0u; i < 3u + kFineWords; ++i) words[j].v[i] = read_at<uint32_t>(first, at[i]);
         }
     }
 
