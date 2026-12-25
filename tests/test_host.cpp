@@ -6705,6 +6705,26 @@ static void test_prefill_stop_reads_short_prompt_before_long_one() {
     }
 }
 
+static void test_prefill_stop_long_turn_keeps_short_prompts_going() {
+    ink::PrefillStop writing(2048, 1024, true);
+    writing.give_long_turn();
+    EXPECT_TRUE(!writing.allows(38, 38));
+    EXPECT_TRUE(writing.allows(1500, 38));
+    writing.read(1024, true);
+    EXPECT_TRUE(!writing.long_first() && !writing.allows(38, 38));
+
+    ink::PrefillStop idle(2048, 1024, false);
+    idle.give_long_turn();
+    EXPECT_TRUE(idle.allows(1500, 1538));
+    idle.read(1500);
+    idle.slot_writes();
+    EXPECT_TRUE(!idle.allows(38, 38));
+    EXPECT_TRUE(idle.long_first() && idle.allows(2100, 38));
+    EXPECT_EQ(idle.chunk(2048), 1024);
+    idle.read(1024, true);
+    EXPECT_EQ(idle.waits_after_round(4, true), 0);
+}
+
 static void test_prefill_stop_gives_long_prompts_a_turn() {
     constexpr int kLimit = 1024, kLong = 6000, kSlots = 4;
     struct Prompt { int rest, max_tokens, generated = 0, long_chunks_waited = 0; bool is_long = false; };
@@ -6764,7 +6784,7 @@ static void test_prefill_stop_gives_long_prompts_a_turn() {
                 Prompt& p = active[i];
                 most_waited = std::max(most_waited, p.is_long ? 0 : p.long_chunks_waited);
                 if (p.rest > 0) continue;
-                if (p.generated < p.max_tokens) { ++p.generated; continue; }
+                if (p.generated < p.max_tokens && ++p.generated < p.max_tokens) continue;
                 (p.is_long ? longs_left : shorts_done) += p.is_long ? -1 : 1;
                 active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
             }
@@ -18856,6 +18876,7 @@ int main(int argc, char** argv) {
     run_test("test_prefill_stop_limits_all_chunks_between_decode_steps", test_prefill_stop_limits_all_chunks_between_decode_steps);
     run_test("test_prefill_stop_reads_every_waiting_prompt", test_prefill_stop_reads_every_waiting_prompt);
     run_test("test_prefill_stop_reads_short_prompt_before_long_one", test_prefill_stop_reads_short_prompt_before_long_one);
+    run_test("test_prefill_stop_long_turn_keeps_short_prompts_going", test_prefill_stop_long_turn_keeps_short_prompts_going);
     run_test("test_prefill_stop_gives_long_prompts_a_turn", test_prefill_stop_gives_long_prompts_a_turn);
     run_test("test_compute_common_prefix_pages", test_compute_common_prefix_pages);
     run_test("test_qwen4_config_and_chatml", test_qwen4_config_and_chatml);
