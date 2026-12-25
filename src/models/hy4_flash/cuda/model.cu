@@ -549,11 +549,11 @@ void Hy4FlashModel::run_forward_chunk(
                     linear_proj(T, d_q_a_norm, lw.idx_q_proj, d_idx_q);
                     linear_proj(T, d_norm, lw.idx_head_w_proj, d_idx_w);
                     const int max_groups = (max_seq_len + R - 1) / R;
-                    hy4_cuda::hy4_indexpool_score_topk_kernel<<<T, 256, 0, stream>>>(
+                    hy4_cuda::launch_hy4_indexpool_topk(
                         d_idx_q, d_idx_w, slot.idx_pool_k_cache[static_cast<size_t>(l)], idx_pool_k_by_slot,
-                        d_idx_scores, d_idx_topk, T, rows,
+                        d_idx_scores, d_idx_topk, T, end_pos, rows,
                         cfg.compressed_indexer_num_attention_heads, D_idx, R,
-                        cfg.compressed_indexer_group_topk, cfg.compressed_indexer_candidate_topk, max_groups, idx_rope);
+                        cfg.compressed_indexer_candidate_topk, max_groups, idx_rope, stream);
                     sparse_ptr = d_idx_topk;
                     sparse_k = cfg.compressed_indexer_candidate_topk;
                 }
