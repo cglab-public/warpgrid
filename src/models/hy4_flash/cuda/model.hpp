@@ -3,22 +3,34 @@
 #include "ds_tp_comm.hpp"
 #include "elastic_decode.hpp"
 #include "fitq2_format.hpp"
+#include "fitq2_loader.hpp"
 #include "model_backend.hpp"
 #include "models/hy4_flash/batch_plan.hpp"
 #include "models/hy4_flash/config.hpp"
+#include "models/hy4_flash/cuda/fitq2_banks.hpp"
 #include "models/hy4_flash/dfly_config.hpp"
 #include "models/hy4_flash/dfly_reference.hpp"
 #include "models/hy4_flash/reference.hpp"
+#include "models/hy4_flash/vision.hpp"
 #include "safetensors.hpp"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <memory>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ink {
+
+namespace hy4_cuda {
+struct VisionTower;
+}
+
+/** Encoded images kept for later requests that send the same image again. */
+inline constexpr size_t kHy4CachedImages = 16u;
 
 /** Largest number of `(row, expert)` pairs the MoE dedup tables hold. */
 inline constexpr int kHy4MoeDedupPairs = 256;
@@ -78,6 +90,8 @@ struct Hy4FlashEngramLayerWeights {
     void* table_dev_ptr = nullptr;
     __nv_bfloat16* table_scale_dev = nullptr;
     void* table_scale_host = nullptr;
+    const uint8_t* int4_rows = nullptr;
+    const uint16_t* int4_scales = nullptr;
 
     __nv_bfloat16* lookup_norm_w = nullptr;
     __nv_bfloat16* proj_w = nullptr;
@@ -153,6 +167,7 @@ struct Hy4FlashLayerWeights {
     __nv_bfloat16* ct_gate_up_scale = nullptr;
     uint32_t* ct_down_packed = nullptr;
     __nv_bfloat16* ct_down_scale = nullptr;
+    hy4_cuda::Fitq2MoeBanks fitq2_moe;
 
     std::vector<Hy4FlashExpertWeights> local_experts;
 };
@@ -221,6 +236,10 @@ struct Hy4FlashDFlyState {
     Hy4FlashCtInt4Linear lc_up_proj;
     Hy4FlashCtInt4Linear lc_down_proj;
     Hy4FlashCtInt4Linear lc_out_proj;
+    Hy4FlashLinearWeight lc_gate_bf16;
+    Hy4FlashLinearWeight lc_up_bf16;
+    Hy4FlashLinearWeight lc_down_bf16;
+    Hy4FlashLinearWeight lc_out_bf16;
 
     __nv_bfloat16* conf_proj_w = nullptr;
     float* conf_proj_b = nullptr;
@@ -236,6 +255,12 @@ struct Hy4FlashDFlyState {
     __nv_bfloat16* d_lc_low = nullptr;
     float* d_logits_local = nullptr;
     float* d_conf_prob = nullptr;
+
+    /** Returns true when the logit correction uses BF16 weights instead of INT4. */
+    bool lc_is_bf16() const noexcept { return lc_gate_bf16.bf16 != nullptr; }
+
+    /** Returns true when the logit-correction weights are loaded in either format. */
+    bool lc_loaded() const noexcept { return lc_is_bf16() || lc_gate_proj.is_valid(); }
 };
 
 /** Sampling parameters of one slot in a packed speculative verify. */
@@ -250,7 +275,22 @@ struct Hy4FlashRowSampler {
     const DryRepetitionTracker* dry_tracker = nullptr;
 };
 
-/** Per-sequence KV, IndexPool, and token-history state for one slot. */
+/** Device embeddings `[tokens, hidden]` of one encoded image. */
+struct Hy4FlashImageRows {
+    uint64_t hash = 0u;
+    int tokens = 0;
+    __nv_bfloat16* rows = nullptr;
+
+    Hy4FlashImageRows() = default;
+    Hy4FlashImageRows(const Hy4FlashImageRows&) = delete;
+    Hy4FlashImageRows& operator=(const Hy4FlashImageRows&) = delete;
+    ~Hy4FlashImageRows();
+};
+
+/**
+ * Per-sequence KV, IndexPool, token history, and image state for one slot. `rope_thw` holds the time, height and width
+ * positions of a prompt with images; every other token uses its index plus `rope_delta` on all three axes.
+ */
 struct Hy4FlashSlotState {
     std::vector<__nv_bfloat16*> kv_cache;
     std::vector<uint8_t*> kv_cache_fp8;
@@ -262,6 +302,10 @@ struct Hy4FlashSlotState {
     std::vector<int32_t*> dfly_target_topk;
     std::vector<int32_t*> dfly_verify_topk_scratch;
     std::vector<int> dfly_target_topk_len;
+    std::vector<int32_t> rope_thw;
+    int rope_delta = 0;
+    std::vector<hy4_vision::ImageSpan> image_spans;
+    std::vector<std::shared_ptr<Hy4FlashImageRows>> images;
     int seq_len = 0;
 };
 
@@ -317,6 +361,11 @@ public:
     int32_t* h_pinned_argmax_idx = nullptr;
     uint32_t* h_pinned_rdma_abort = nullptr;
     std::vector<int32_t> h_eg_win_scratch;
+    std::vector<int32_t> h_chunk_tokens;
+    std::vector<int32_t> h_chunk_eg_hashes;
+    std::vector<int32_t> h_chunk_rope;
+    std::vector<int32_t> h_chunk_group_rope;
+    std::vector<int32_t> h_chunk_image_rows;
     std::vector<cudaGraphExec_t> decode_graphs;
     std::vector<bool> decode_graph_warmed;
     std::vector<cudaGraphExec_t> row_graphs;
@@ -401,8 +450,19 @@ public:
     size_t tp_buf_elems = 0;
 
     bool is_fitq2_model = false;
-    fitq2::Fitq2Manifest fitq2_manifest;
+    hy4_cuda::Fitq2MoeScratch fitq2_moe_scratch;
     Hy4FlashDFlyState dfly;
+
+    hy4_vision::VisionConfig vision_cfg;
+    bool vision_enabled = false;
+    bool load_started = false;
+    std::shared_ptr<hy4_cuda::VisionTower> vision_tower;
+    std::vector<std::shared_ptr<Hy4FlashImageRows>> image_cache;
+    std::vector<int32_t> engram_skip_ids;
+    int32_t* d_rope_thw = nullptr;
+    int32_t* d_group_rope_thw = nullptr;
+    int32_t* h_pinned_rope = nullptr;
+    int32_t* d_image_rows = nullptr;
 
     /** Returns true when decoder layer `l` stores its MLA KV cache in per-token-scaled FP8 E4M3. */
     bool layer_uses_fp8_kv(int l) const noexcept { return kv_fp8 && !cfg.is_swa_layer(l); }
@@ -444,8 +504,22 @@ public:
     int dspark_swa_window() const noexcept { return 0; }
     int dspark_kv_capacity() const noexcept { return 0; }
     int prefill_mega_chunk_size() const noexcept { return max_chunk; }
-    int vision_patch_size() const noexcept { return 14; }
-    int vision_merge_size() const noexcept { return 2; }
+    bool has_vision() const override { return vision_tower != nullptr; }
+    int vision_patch_size() const noexcept { return vision_cfg.patch; }
+    int vision_merge_size() const noexcept { return vision_cfg.merge; }
+
+    /**
+     * Decodes and preprocesses the images of a chat request with the rules of the model's own processor. A request
+     * without images is valid on every checkpoint; the caller refuses `images` when `has_vision()` is false.
+     */
+    bool preprocess_images(const json::Value& req, std::vector<PreprocessedImage>& images) const;
+    void prepare_slot_vision(
+        int slot_id, const std::vector<PreprocessedImage>& images, const std::vector<int32_t>& prompt_ids,
+        int32_t image_token_id) override;
+    void prepare_slot_mrope(
+        int slot_id, const std::vector<PreprocessedImage>& images, const std::vector<int32_t>& prompt_ids,
+        int32_t image_token_id);
+    void clear_slot_vision(int slot_id) override;
     void set_common_prefix_pages(int) {}
     void set_next_forward_is_prefill(bool) {}
     void set_prefill_tail_remaining(int) {}
@@ -458,7 +532,6 @@ public:
     ElasticDecodePolicy elastic_decode_policy() const {
         return elastic_policy_for(ElasticModelFamily::GenericGguf, false, false);
     }
-    template <typename... Args> void prepare_slot_mrope(Args&&...) {}
     template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
     template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
@@ -506,9 +579,13 @@ public:
         DraftTokenDist* h_out_q = nullptr);
 
 private:
+    const fitq2::Fitq2ModelArchive* fitq2_archive = nullptr;
+    std::unordered_map<std::string, uint32_t*> fitq2_sign_tables;
+
     void* gpu_alloc(size_t bytes);
     void* host_pinned_alloc(size_t bytes, void** out_dev_ptr);
     void allocate_runtime_buffers();
+    void allocate_fitq2_buffers();
     void load_weights(const std::string& model_path);
 
     Hy4FlashLinearWeight upload_linear(
@@ -531,7 +608,9 @@ private:
         const std::string& name,
         int row_start = 0,
         int row_count = -1);
+    Hy4FlashLinearWeight upload_fitq2_linear(const std::string& name, int rows, int cols);
     void load_engram_layer(const SafetensorsFile& st, int layer_idx, int engram_idx);
+    void load_engram_int4_table(const SafetensorsFile& st, int layer_idx);
     Hy4FlashCtInt4Linear upload_ct_int4_linear(
         const SafetensorsFile& st,
         const std::string& base_name,
@@ -542,6 +621,23 @@ private:
         int col_start,
         int local_cols,
         int group_size);
+    /** Loads the checkpoint into this empty model. `load` calls it and frees everything when it throws. */
+    void load_checkpoint(const std::string& model_path, int max_seq, int max_chunk_in, int n_slots);
+    /** Frees every device and pinned allocation, graph and handle of the model. */
+    void release() noexcept;
+    /** Throws when the weights and buffers still to be allocated do not fit in the free memory. */
+    void check_fitq2_memory(bool runtime_allocated) const;
+    /** Throws when the shard data of an exact tensor differs in dtype or size from the manifest. */
+    void check_fitq2_payloads(const SafetensorsFile& st) const;
+    void load_vision_config(const std::string& model_path);
+    void load_vision();
+    std::shared_ptr<Hy4FlashImageRows> encode_image(const PreprocessedImage& image);
+    void write_rope_position(int slot_id, int pos, int32_t* thw) const;
+    void upload_rope_rows(const int32_t* row_slots, const int32_t* row_positions, int n);
+    void upload_rope_chunk(int slot_id, int start_pos, int T);
+    bool chunk_has_image(int slot_id, int start_pos, int T) const;
+    void splice_images(int slot_id, int start_pos, int T);
+    void skip_engram_rows(const int32_t* tokens, int n, int32_t* hashes) const;
     void allocate_dfly_buffers();
     void load_dfly_weights(const std::string& model_path);
 

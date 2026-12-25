@@ -27,7 +27,9 @@ __device__ __forceinline__ float hy4_dfly_block_reduce_sum(float v) {
         s_sum[0] = tot;
     }
     __syncthreads();
-    return s_sum[0];
+    const float total = s_sum[0];
+    __syncthreads();
+    return total;
 }
 
 /** Embeds `Q` DFly2.1 query tokens `[bonus, mask, ...]` into `out[Q, H]`. */
@@ -134,7 +136,8 @@ __global__ void hy4_dfly_prep_kv_rope_local_kernel(
     int rope_dim,
     float rope_theta,
     float eps,
-    bool rope_interleaved) {
+    bool rope_interleaved,
+    Hy4RopeRows rope = {}) {
     const int t = blockIdx.x;
     if (t >= Q) return;
     const int ap = (d_pos_ptr != nullptr) ? d_pos_ptr[0] : anchor_pos;
@@ -156,7 +159,7 @@ __global__ void hy4_dfly_prep_kv_rope_local_kernel(
     const float pos = static_cast<float>(pos_i);
     for (int i = threadIdx.x; i < half_r; i += blockDim.x) {
         const float freq = powf(rope_theta, -static_cast<float>(2 * i) / static_cast<float>(rope_dim));
-        const float ang = pos * freq;
+        const float ang = rope.pos(t, i, pos) * freq;
         const float c = cosf(ang);
         const float s = sinf(ang);
         const int i0 = rope_interleaved ? (2 * i) : i;

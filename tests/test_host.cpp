@@ -143,6 +143,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/glm_loop/reference.hpp"
 #include "models/hy4_flash/batch_plan.hpp"
 #include "models/hy4_flash/config.hpp"
+#include "models/hy4_flash/cuda/limits.hpp"
 #include "models/hy4_flash/dfly_config.hpp"
 #include "models/hy4_flash/dfly_reference.hpp"
 #include "models/hy4_flash/fitq2_layout.hpp"
@@ -18569,6 +18570,9 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_fitq2_engram_table_geometry", test_hy4_flash_fitq2_engram_table_geometry);
     run_test("hy4_flash_fitq2_engram_row_decode_matches_checkpoint", test_hy4_flash_fitq2_engram_row_decode_matches_checkpoint);
     run_test("hy4_flash_fitq2_weight_bytes_match_checkpoint", test_hy4_flash_fitq2_weight_bytes_match_checkpoint);
+    run_test("hy4_flash_fitq2_engram_head_width_must_be_even", test_hy4_flash_fitq2_engram_head_width_must_be_even);
+    run_test("hy4_flash_cuda_limits", test_hy4_flash_cuda_limits);
+    run_test("hy4_flash_fitq2_shard_payload_must_match_the_manifest", test_hy4_flash_fitq2_shard_payload_must_match_the_manifest);
     run_test("hy4_flash_fitq2_memory_plan_four_slots_256k", test_hy4_flash_fitq2_memory_plan_four_slots_256k);
     run_test("hy4_flash_fitq2_packed_tensor_reads_as_f32", test_hy4_flash_fitq2_packed_tensor_reads_as_f32);
     run_test("hy4_flash_fitq2_partial_sign_words_are_required", test_hy4_flash_fitq2_partial_sign_words_are_required);

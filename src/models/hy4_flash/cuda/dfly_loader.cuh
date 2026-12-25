@@ -224,14 +224,22 @@ void Hy4FlashModel::load_dfly_weights(const std::string& model_path) {
         if (dfly.cfg.logit_correction_num_slots > 0 && !hy4_resolve_name(st, lc + "slot_scale").empty()) {
             dfly.lc_slot_scale = upload_f32(st, lc + "slot_scale");
         }
-        dfly.lc_gate_proj = upload_ct_int4_linear(
-            st, lc + "gate_proj", lc_inter, 2 * H, lc_inter_start, lc_inter_loc, 0, 2 * H, gs);
-        dfly.lc_up_proj = upload_ct_int4_linear(
-            st, lc + "up_proj", lc_inter, 2 * H, lc_inter_start, lc_inter_loc, 0, 2 * H, gs);
-        dfly.lc_down_proj = upload_ct_int4_linear(
-            st, lc + "down_proj", lc_rank, lc_inter, 0, lc_rank, lc_inter_start, lc_inter_loc, gs);
-        dfly.lc_out_proj = upload_ct_int4_linear(
-            st, lc + "out_proj", cfg.vocab_size, lc_rank, vocab_start_loc, vocab_count_loc, 0, lc_rank, gs);
+        if (!hy4_resolve_name(st, lc + "gate_proj.weight").empty()) {
+            dfly.lc_gate_bf16 = upload_linear(st, lc + "gate_proj", lc_inter, 2 * H, lc_inter_start, lc_inter_loc, 0, 2 * H);
+            dfly.lc_up_bf16 = upload_linear(st, lc + "up_proj", lc_inter, 2 * H, lc_inter_start, lc_inter_loc, 0, 2 * H);
+            dfly.lc_down_bf16 = upload_linear(st, lc + "down_proj", lc_rank, lc_inter, 0, lc_rank, lc_inter_start, lc_inter_loc);
+            dfly.lc_out_bf16 = upload_linear(
+                st, lc + "out_proj", cfg.vocab_size, lc_rank, vocab_start_loc, vocab_count_loc, 0, lc_rank);
+        } else {
+            dfly.lc_gate_proj = upload_ct_int4_linear(
+                st, lc + "gate_proj", lc_inter, 2 * H, lc_inter_start, lc_inter_loc, 0, 2 * H, gs);
+            dfly.lc_up_proj = upload_ct_int4_linear(
+                st, lc + "up_proj", lc_inter, 2 * H, lc_inter_start, lc_inter_loc, 0, 2 * H, gs);
+            dfly.lc_down_proj = upload_ct_int4_linear(
+                st, lc + "down_proj", lc_rank, lc_inter, 0, lc_rank, lc_inter_start, lc_inter_loc, gs);
+            dfly.lc_out_proj = upload_ct_int4_linear(
+                st, lc + "out_proj", cfg.vocab_size, lc_rank, vocab_start_loc, vocab_count_loc, 0, lc_rank, gs);
+        }
     }
 
     if (dfly.cfg.enable_confidence_head && !hy4_resolve_name(st, base + "confidence_head.proj.weight").empty()) {
@@ -246,7 +254,7 @@ void Hy4FlashModel::load_dfly_weights(const std::string& model_path) {
     fprintf(stderr,
             "[hy4_flash rank=%d/%d] DFly2.1 ready: layers=%d draft_k=%d fusion=%s lc=%s conf=%s\n",
             tp_rank, tp_size, n_layers, draft_k, dfly.cfg.mtp_fusion.c_str(),
-            dfly.cfg.enable_logit_correction ? "int4" : "off",
+            !dfly.lc_loaded() ? "off" : (dfly.lc_is_bf16() ? "bf16" : "int4"),
             dfly.conf_proj_w != nullptr ? "on" : "off");
 }
 

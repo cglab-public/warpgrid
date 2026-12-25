@@ -1,0 +1,62 @@
+#pragma once
+#include "models/hy4_flash/config.hpp"
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace ink {
+namespace hy4_cuda {
+
+/** Largest number of routed experts of one layer: size of the router's shared-memory score table. */
+inline constexpr int kMaxRoutedExperts = 1024;
+
+/** Largest number of experts for one token: 16 batched rows share a table of 256 pairs. */
+inline constexpr int kMaxExpertsPerToken = 16;
+
+/** Largest input and inner width of a routed expert: one BF16 row must fit in shared memory. */
+inline constexpr int kMaxExpertWidth = 16384;
+
+/** Largest query width without its rotary part: size of the shared-memory query row. */
+inline constexpr int kMaxQueryNopeWidth = 256;
+
+/** Largest group size of the IndexPool pooling kernel. */
+inline constexpr int kMaxIndexRatio = 16;
+
+/** Largest width of one Engram head: three warps with four values for each thread. */
+inline constexpr int kMaxEngramHeadWidth = 384;
+
+/** Largest hidden size: the vectorised kernels use one thread for eight values. */
+inline constexpr int kMaxHiddenSize = 8192;
+
+/** Throws unless every size of `cfg` fits the fixed tables and buffers of the CUDA kernels. */
+inline void check_model_limits(const Hy4FlashConfig& cfg) {
+    const auto require = [](bool ok, const std::string& what) {
+        if (!ok) throw std::runtime_error("Hy4Flash: this checkpoint does not fit the CUDA kernels: " + what);
+    };
+    const auto at_most = [&require](const char* name, int value, int limit) {
+        require(value >= 1 && value <= limit,
+                std::string(name) + " is " + std::to_string(value) + ", supported are 1 to " + std::to_string(limit));
+    };
+    at_most("n_routed_experts", cfg.n_routed_experts, kMaxRoutedExperts);
+    at_most("num_experts_per_tok", cfg.num_experts_per_tok, kMaxExpertsPerToken);
+    at_most("n_shared_experts", cfg.n_shared_experts, 1);
+    at_most("routed_expert_hidden_size", cfg.routed_expert_hidden_size, kMaxExpertWidth);
+    at_most("moe_intermediate_size", cfg.moe_intermediate_size, kMaxExpertWidth);
+    at_most("qk_nope_head_dim", cfg.qk_nope_head_dim, kMaxQueryNopeWidth);
+    at_most("compressed_indexer_compress_ratio", cfg.compressed_indexer_compress_ratio, kMaxIndexRatio);
+    at_most("hidden_size", cfg.hidden_size, kMaxHiddenSize);
+    for (const auto& [name, width] : {std::pair{"hidden_size", cfg.hidden_size}, std::pair{"q_lora_rank", cfg.q_lora_rank},
+                                      std::pair{"intermediate_size", cfg.intermediate_size},
+                                      std::pair{"moe_intermediate_size", cfg.moe_intermediate_size},
+                                      std::pair{"routed_expert_hidden_size", cfg.routed_expert_hidden_size}}) {
+        require(width >= 16 && width % 16 == 0, std::string(name) + " must be a multiple of 16");
+    }
+    require(cfg.hc_mult == 4, "hc_mult is " + std::to_string(cfg.hc_mult) + ", supported is 4");
+    require(cfg.swa_qk_nope_head_dim == cfg.qk_nope_head_dim && cfg.swa_qk_rope_head_dim == cfg.qk_rope_head_dim &&
+                cfg.swa_v_head_dim == cfg.v_head_dim,
+            "sliding-window layers must have the head sizes of the other layers");
+    if (!cfg.engram_layer_ids.empty()) at_most("Engram head width", cfg.engram_head_dim(), kMaxEngramHeadWidth);
+}
+
+}
+}

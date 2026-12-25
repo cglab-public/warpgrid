@@ -416,10 +416,41 @@ inline size_t record_payload_bytes(const fitq2::Fitq2TensorRecord& r) {
     throw std::runtime_error("Hy4Flash FITQ 2.0: unsupported storage for tensor " + r.name);
 }
 
-/** Sums the payload bytes of every manifest tensor from its shape, code and dtype. */
-inline WeightBytes count_weight_bytes(const fitq2::Fitq2Manifest& manifest) {
+/** Returns the safetensors name of an exact tensor dtype, or an empty string when the runtime does not read it. */
+inline std::string exact_dtype_name(fitq2::Fitq2Dtype dtype) {
+    switch (dtype) {
+        case fitq2::Fitq2Dtype::U8: return "U8";
+        case fitq2::Fitq2Dtype::F16: return "F16";
+        case fitq2::Fitq2Dtype::BF16: return "BF16";
+        case fitq2::Fitq2Dtype::I32: return "I32";
+        case fitq2::Fitq2Dtype::F32: return "F32";
+        default: return {};
+    }
+}
+
+/** Throws unless the shard entry of an exact tensor has the dtype, element count and byte size of its manifest record. */
+inline void check_exact_payload(const fitq2::Fitq2TensorRecord& r, const TensorMeta& stored) {
+    const auto elements = [](const std::vector<int64_t>& shape) {
+        size_t n = 1u;
+        for (const int64_t d : shape) n = fitq2::checked_mul(n, static_cast<size_t>(d), "payload size");
+        return n;
+    };
+    if (r.kind != fitq2::Fitq2Kind::Exact || stored.dtype != exact_dtype_name(r.dtype) ||
+        elements(stored.shape) != elements(r.shape) || stored.nbytes != record_payload_bytes(r)) {
+        throw std::runtime_error("Hy4Flash FITQ 2.0: the shard does not match the manifest for tensor " + r.name);
+    }
+}
+
+/**
+ * Sums the payload bytes of the manifest tensors from their shape, code and dtype. Decoder layers from `layers` on are
+ * left out, because a config with fewer layers does not load them.
+ */
+inline WeightBytes count_weight_bytes(
+    const fitq2::Fitq2Manifest& manifest, int layers = std::numeric_limits<int>::max()) {
     WeightBytes b;
+    const std::string prefix = "model.layers.";
     for (const auto& [name, r] : manifest.tensors) {
+        if (name.rfind(prefix, 0u) == 0u && std::stoi(name.substr(prefix.size())) >= layers) continue;
         const size_t bytes = record_payload_bytes(r);
         const auto starts = [&tensor = name](const char* prefix) { return tensor.rfind(prefix, 0u) == 0u; };
         if (name.find(".mlp.experts.") != std::string::npos) {
