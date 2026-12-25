@@ -1551,6 +1551,33 @@ inline int exact_decoder_suffix_min_valid_swa(int suffix_origin, int min_suffix_
     return suffix_origin + warmup;
 }
 
+// Rescue-checkpoint gate for a cancelled prefill at position `pos`:
+// publishable only when enough progress was made, `pos` is block-aligned
+// and not the full prompt, the position was not already published as a
+// planned checkpoint, and — for models with an exact-decoder suffix — the
+// decoder suffix has run for at least min_suffix_rows (encoder_only chunks
+// before the suffix have no decoder KV/recurrent state; publishing there
+// would poison the radix cache with an incomplete boundary). The strict
+// min_suffix_rows threshold (not exact_decoder_suffix_min_valid_swa) is
+// intentional for publishing: a checkpoint boundary must be fully
+// decoder-valid, not merely SWA-valid. The decoder-suffix term is
+// forward-looking: no current OpenAIServer model overrides
+// exact_decoder_suffix_min_rows() (only DeepSeek V4.1 does, on its own
+// server), so it is inert today and guards the day a suffix-prefill model
+// rides the generic loop. `decoder_suffix_origin` is never reset after
+// the suffix runs; the planner self-heals via
+// `if (current_suffix_origin > p) current_suffix_origin = 0`, and the
+// `pos - origin >= min_suffix_rows` predicate stays correct regardless.
+inline bool rescue_checkpoint_allowed(int pos, int cached_tokens, int prompt_len,
+                                      int decoder_suffix_origin, int min_suffix_rows,
+                                      bool already_published, int min_progress = 2048) {
+    if (already_published) return false;
+    if (pos <= cached_tokens || pos <= 0 || (pos % kKvBlockSize) != 0 || pos >= prompt_len) return false;
+    if (pos - cached_tokens < min_progress) return false;
+    if (decoder_suffix_origin > 0 && pos - decoder_suffix_origin < min_suffix_rows) return false;
+    return true;
+}
+
 inline ExactDecoderSuffixPlan plan_exact_decoder_suffix_chunk(
     int p, int chunk, int plen, int next_cp, int min_suffix_rows,
     int current_suffix_origin, bool allow_encoder_only, int block_align = 64) {
