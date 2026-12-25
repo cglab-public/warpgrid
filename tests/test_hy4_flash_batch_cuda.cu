@@ -456,6 +456,13 @@ void test_engram_gate_rows(int T) {
     check(within_bf16(run_engram_gate(c, false), want.data()), msg);
 }
 
+/** Repeats each rotary position for the time, height and width axes. */
+std::vector<int32_t> same_on_all_axes(const std::vector<int32_t>& positions) {
+    std::vector<int32_t> thw;
+    for (const int32_t p : positions) thw.insert(thw.end(), 3u, p);
+    return thw;
+}
+
 /** IndexPool weights and FP32 references, with BF16 rounding at the same places as the upstream BF16 chain. */
 struct IndexPoolCase {
     static constexpr int kDim = 128;
@@ -561,10 +568,10 @@ void test_index_pool_keys_match_reference() {
         row_pos[i] = (first + i) * C::kRatio + C::kRatio - 1;
     }
     Buf<__nv_bfloat16> tok(ring), unused(1);
-    Buf<int32_t> d_shift(shifted), d_pos(row_pos), d_slot(row_slot);
+    Buf<int32_t> d_shift(same_on_all_axes(shifted)), d_pos(row_pos), d_slot(row_slot);
     const size_t pool_n = static_cast<size_t>(first + groups) * C::kDim;
     for (const bool separate : {false, true}) {
-        const Hy4IndexRope rope{C::kRope, C::kTheta, true, separate ? d_shift.d : nullptr};
+        const Hy4IndexRope rope{C::kRope, C::kTheta, true, Hy4RopeRows{separate ? d_shift.d : nullptr}};
         Buf<__nv_bfloat16> range(pool_n), by_row(pool_n);
         hy4_indexpool_gated_pool_kernel<<<groups, C::kDim>>>(
             tok.d, c.d_value.d, c.d_gate.d, c.d_ape.d, c.d_key_norm.d, range.d, first, groups, cap, C::kRatio, C::kDim, C::kEps, rope);
@@ -617,14 +624,14 @@ void test_index_pool_selection_matches_reference() {
         Buf<__nv_bfloat16> dq(q), dw(w);
         Buf<float> scores(static_cast<size_t>(T) * kGroups);
         Buf<int32_t> out(static_cast<size_t>(T) * C::kBudget), d_pos(pos), d_slot(slot.empty() ? std::vector<int32_t>(1) : slot);
-        Buf<int32_t> d_rope(rope_pos.empty() ? std::vector<int32_t>(1) : rope_pos);
+        Buf<int32_t> d_rope(rope_pos.empty() ? std::vector<int32_t>(1) : same_on_all_axes(rope_pos));
         Hy4RowMap rows;
         rows.start_pos = pos[0];
         if (!slot.empty()) {
             rows.d_pos = d_pos.d;
             rows.d_row_slot = d_slot.d;
         }
-        const Hy4IndexRope rope{C::kRope, C::kTheta, true, rope_pos.empty() ? nullptr : d_rope.d};
+        const Hy4IndexRope rope{C::kRope, C::kTheta, true, Hy4RopeRows{rope_pos.empty() ? nullptr : d_rope.d}};
         hy4_indexpool_score_topk_kernel<<<T, 256>>>(
             dq.d, dw.d, d_keys[0]->d, d_table.d, scores.d, out.d, T, rows, C::kHeads, C::kDim, C::kRatio,
             C::kBudget / C::kRatio, C::kBudget, kGroups, rope);

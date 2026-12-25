@@ -453,6 +453,7 @@ public:
     std::vector<std::shared_ptr<Hy4FlashImageRows>> image_cache;
     std::vector<int32_t> engram_skip_ids;
     int32_t* d_rope_thw = nullptr;
+    int32_t* d_group_rope_thw = nullptr;
     int32_t* h_pinned_rope = nullptr;
     int32_t* d_image_rows = nullptr;
 

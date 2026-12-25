@@ -51,9 +51,10 @@ void Hy4FlashModel::load_vision(const std::string& model_path) {
     hy4_cuda::load_vision_tower(*fitq2_archive, vision_cfg, max_patches, *tower);
     const size_t rows = static_cast<size_t>(std::max(max_chunk, hy4_flash_batch::kMaxRows));
     d_rope_thw = static_cast<int32_t*>(gpu_alloc(rows * 3u * sizeof(int32_t)));
+    d_group_rope_thw = static_cast<int32_t*>(gpu_alloc(rows * 3u * sizeof(int32_t)));
     d_image_rows = static_cast<int32_t*>(gpu_alloc(rows * sizeof(int32_t)));
     h_pinned_rope = static_cast<int32_t*>(
-        host_pinned_alloc(static_cast<size_t>(hy4_flash_batch::kMaxRows) * 3u * sizeof(int32_t), nullptr));
+        host_pinned_alloc(static_cast<size_t>(hy4_flash_batch::kMaxRows) * 6u * sizeof(int32_t), nullptr));
     vision_tower = std::move(tower);
     fprintf(stderr, "[hy4_flash rank=%d] vision tower: %.2f GiB for images of up to %d patches\n",
             tp_rank, static_cast<double>(vision_tower->device_bytes) / (1024.0 * 1024.0 * 1024.0), max_patches);
@@ -136,11 +137,20 @@ void Hy4FlashModel::write_rope_position(int slot_id, int pos, int32_t* thw) cons
 
 void Hy4FlashModel::upload_rope_rows(const int32_t* row_slots, const int32_t* row_positions, int n) {
     if (!has_vision()) return;
-    for (int t = 0; t < n; ++t) write_rope_position(row_slots[t], row_positions[t], h_pinned_rope + 3 * t);
+    const int R = cfg.compressed_indexer_compress_ratio;
+    int32_t* h_group = h_pinned_rope + 3 * hy4_flash_batch::kMaxRows;
+    for (int t = 0; t < n; ++t) {
+        write_rope_position(row_slots[t], row_positions[t], h_pinned_rope + 3 * t);
+        write_rope_position(row_slots[t], row_positions[t] / R * R, h_group + 3 * t);
+    }
     hy4_cuda_check(
         cudaMemcpyAsync(
             d_rope_thw, h_pinned_rope, static_cast<size_t>(n) * 3u * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
         "rope_rows_h2d");
+    hy4_cuda_check(
+        cudaMemcpyAsync(
+            d_group_rope_thw, h_group, static_cast<size_t>(n) * 3u * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
+        "group_rope_rows_h2d");
 }
 
 void Hy4FlashModel::upload_rope_chunk(int slot_id, int start_pos, int T) {
@@ -150,6 +160,16 @@ void Hy4FlashModel::upload_rope_chunk(int slot_id, int start_pos, int T) {
     hy4_cuda_check(
         cudaMemcpyAsync(d_rope_thw, thw.data(), thw.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
         "rope_chunk_h2d");
+    const int R = cfg.compressed_indexer_compress_ratio;
+    const int g_start = start_pos / R;
+    const int groups = (start_pos + T) / R - g_start;
+    if (groups <= 0) return;
+    std::vector<int32_t> group_thw(static_cast<size_t>(groups) * 3u);
+    for (int g = 0; g < groups; ++g) write_rope_position(slot_id, (g_start + g) * R, group_thw.data() + 3 * g);
+    hy4_cuda_check(
+        cudaMemcpyAsync(
+            d_group_rope_thw, group_thw.data(), group_thw.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
+        "group_rope_chunk_h2d");
 }
 
 bool Hy4FlashModel::chunk_has_image(int slot_id, int start_pos, int T) const {

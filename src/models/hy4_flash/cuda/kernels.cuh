@@ -2049,20 +2049,22 @@ __global__ void hy4_mla_unabsorb_v_gate_batch_kernel(
 }
 
 /**
- * Rotary embedding of the trailing `dim` channels of IndexPool queries and group keys. `pos` holds one rotary
- * position per launched block and defaults to the token index. A group uses the position of its first token.
+ * Rotary embedding of the trailing `dim` channels of IndexPool queries and group keys. `rows` holds the rotary
+ * positions of each launched block and defaults to the token index. A group uses the positions of its first token.
  */
 struct Hy4IndexRope {
     int dim = 0;
     float theta = 1.0f;
     bool interleaved = true;
-    const int32_t* pos = nullptr;
+    Hy4RopeRows rows;
 
-    __device__ __forceinline__ int position(int block, int token) const { return (pos != nullptr) ? pos[block] : token; }
+    __device__ __forceinline__ float position(int block, int pair, int token) const {
+        return rows.pos(block, pair, static_cast<float>(token));
+    }
     __device__ __forceinline__ int first(int pair) const { return interleaved ? (2 * pair) : pair; }
     __device__ __forceinline__ int second(int pair) const { return interleaved ? (2 * pair + 1) : (dim / 2 + pair); }
-    __device__ __forceinline__ float2 rotate(float x0, float x1, int pair, int position) const {
-        const float ang = static_cast<float>(position) * powf(theta, -static_cast<float>(2 * pair) / static_cast<float>(dim));
+    __device__ __forceinline__ float2 rotate(float x0, float x1, int pair, float position) const {
+        const float ang = position * powf(theta, -static_cast<float>(2 * pair) / static_cast<float>(dim));
         const float c = cosf(ang);
         const float sn = sinf(ang);
         return make_float2(x0 * c - x1 * sn, x1 * c + x0 * sn);
@@ -2175,7 +2177,7 @@ __device__ __forceinline__ void hy4_indexpool_pool_group(
     if (d < rope.dim / 2) {
         const int i0 = plain + rope.first(d);
         const int i1 = plain + rope.second(d);
-        const float2 v = rope.rotate(s_key[i0], s_key[i1], d, rope.position(blockIdx.x, g * R));
+        const float2 v = rope.rotate(s_key[i0], s_key[i1], d, rope.position(blockIdx.x, d, g * R));
         dst[i0] = __float2bfloat16(v.x);
         dst[i1] = __float2bfloat16(v.y);
     }
@@ -2260,7 +2262,7 @@ __global__ void hy4_indexpool_score_topk_kernel(
         __nv_bfloat16* tail = qt + static_cast<size_t>(i / half_r) * D + (D - rope.dim);
         __nv_bfloat16& q0 = tail[rope.first(pair)];
         __nv_bfloat16& q1 = tail[rope.second(pair)];
-        const float2 v = rope.rotate(__bfloat162float(q0), __bfloat162float(q1), pair, rope.position(t, cur_pos));
+        const float2 v = rope.rotate(__bfloat162float(q0), __bfloat162float(q1), pair, rope.position(t, pair, cur_pos));
         q0 = __float2bfloat16(v.x);
         q1 = __float2bfloat16(v.y);
     }
