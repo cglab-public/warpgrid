@@ -1,8 +1,8 @@
 # `warpgrid` Platform & Model Recipes
 
-Ready-to-run launch recipes for **`NemoChonk` (`Nano-95B` & `Flash-422B`)**, **`Muse-Glimmer-1.5-30B-NVFP4`**, **`Qwen4-35B-A3B` (`NVFP4` & native `FP8`)**, **`DeepSeek-V4.1-Flash`** (`cglab-org/DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw`), and **`Inkling-2-Mini`** (`thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2`) across all 6 supported platforms.
+Ready-to-run launch recipes for **`Hy4.1-flash-INT4`** (`tencent/Hy4.1-flash-INT4` with built-in DFly2.1), **`GLM-5.4`** (`EXL3-2.25bpw`), **`NemoChonk` (`Nano-95B` & `Flash-422B` `EXL3` / `FITQ2`)**, **`Muse-Glimmer-1.5-30B-NVFP4`**, **`Qwen4-35B-A3B` (`NVFP4`, native `FP8` & `FITQ2`)**, **`DeepSeek-V4.1-Flash`** (`cglab-org/DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw`), and **`Inkling-2-Mini`** (`thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2`) across all 6 supported platforms.
 
-Every script in [`recipes/`](recipes/) is executable, defaults to **lossless checkpoint weights** and **safe sampling defaults**, and accepts environment overrides (`WARPGRID_BIN`, `MODEL_DIR`, `DFLASH2_DIR`, `PORT`, `MAX_SLOTS`, `MAX_SEQ_LEN`, `MAX_CHUNK`, `MODE`, plus extra CLI args via `"$@"`).
+Every script in [`recipes/`](recipes/) is executable, defaults to **lossless checkpoint weights** and **safe sampling defaults**, and accepts environment overrides (`WARPGRID_BIN`, `MODEL_DIR`, `DFLASH2_DIR`, `PORT`, `MAX_SLOTS`, `MAX_SEQ` / `MAX_SEQ_LEN`, `MAX_CHUNK`, `MODE`, plus extra CLI args via `"$@"`).
 
 ---
 
@@ -15,11 +15,15 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
   - [Single DGX Spark (`TP=1`, 128 GB Unified Memory)](#single-dgx-spark-tp1-128-gb-unified-memory)
     - [`Qwen4-35B-A3B` (`1× DGX Spark`)](#qwen4-35b-a3b-1-dgx-spark)
     - [`Qwen4-35B-A3B-FP8` (`1× DGX Spark`)](#qwen4-35b-a3b-fp8-1-dgx-spark)
+    - [`Qwen4-35B-A3B-FITQ2` (`1× DGX Spark`)](#qwen4-35b-a3b-fitq2-1-dgx-spark)
     - [`NemoChonk-Nano-95B` (`1× DGX Spark`)](#nemochonk-nano-95b-1-dgx-spark)
     - [`Muse-Glimmer-1.5-30B-NVFP4` (`1× DGX Spark`)](#muse-glimmer-15-30b-nvfp4-1-dgx-spark)
     - [`Inkling-2-Mini` (`1× DGX Spark`)](#inkling-2-mini-1-dgx-spark)
   - [2× DGX Spark (`TP=2` over 200GbE / Dual-Rail RoCE RDMA)](#2-dgx-spark-tp2-over-200gbe--dual-rail-roce-rdma)
+    - [`Hy4.1-flash-INT4` (`2× DGX Spark`, DFly2.1 `k=5`, `262K`)](#hy41-flash-int4-2-dgx-spark-dfly21-k5-262k)
+    - [`GLM-5.4` EXL3 2.25 bpw (`2× DGX Spark`, `262K`)](#glm-54-exl3-225-bpw-2-dgx-spark-262k)
     - [`NemoChonk-Flash-422B` EXL3 3.0 bpw (`2× DGX Spark`, 100% Resident)](#nemochonk-flash-422b-exl3-30-bpw-2-dgx-spark-100-resident)
+    - [`NemoChonk-Flash-422B` FITQ2 3.5 bpw (`2× DGX Spark`, `262K`)](#nemochonk-flash-422b-fitq2-35-bpw-2-dgx-spark-262k)
     - [`DeepSeek-V4.1-Flash` (`2× DGX Spark`)](#deepseek-v41-flash-2-dgx-spark)
     - [`Qwen4-35B-A3B` (`2× DGX Spark`)](#qwen4-35b-a3b-2-dgx-spark)
     - [`Inkling-2-Mini` (`2× DGX Spark`)](#inkling-2-mini-2-dgx-spark)
@@ -28,6 +32,7 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
   - [`Inkling-2-Mini` (`RTX PRO 6000`)](#inkling-2-mini-rtx-pro-6000)
 - [3. ROCm — AMD Strix Halo (`gfx1151`, ROCm 7.2, 96–128 GB Unified Memory)](#3-rocm--amd-strix-halo-gfx1151-rocm-72-96128-gb-unified-memory)
   - [`Qwen4-35B-A3B-FP8` (`Strix Halo`)](#qwen4-35b-a3b-fp8-strix-halo)
+  - [`Qwen4-35B-A3B-FITQ2` (`Strix Halo`)](#qwen4-35b-a3b-fitq2-strix-halo)
   - [`NemoChonk-Nano-95B` (`Strix Halo` — MXFP4 + DFlash2 & EXL3 3.12 bpw)](#nemochonk-nano-95b-strix-halo--mxfp4--dflash2--exl3-312-bpw)
   - [`NemoChonk-Flash-422B` (`Strix Halo`, Zero-Spill `io_uring` Cold-MoE)](#nemochonk-flash-422b-strix-halo-zero-spill-io_uring-cold-moe)
   - [`Muse-Glimmer-1.5-30B-NVFP4` (`Strix Halo`)](#muse-glimmer-15-30b-nvfp4-strix-halo)
@@ -37,6 +42,7 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
 - [5. Metal — Apple M5 Max 128 GB (Metal 4.0)](#5-metal--apple-m5-max-128-gb-metal-40)
   - [`Qwen4-35B-A3B` (`M5 Max 128 GB`)](#qwen4-35b-a3b-m5-max-128-gb)
   - [`Qwen4-35B-A3B-FP8` (`M5 Max 128 GB`)](#qwen4-35b-a3b-fp8-m5-max-128-gb)
+  - [`Qwen4-35B-A3B-FITQ2` (`M5 Max 128 GB`)](#qwen4-35b-a3b-fitq2-m5-max-128-gb)
   - [`NemoChonk-Nano-95B` (`M5 Max 128 GB`)](#nemochonk-nano-95b-m5-max-128-gb)
   - [`NemoChonk-Flash-422B` (`M5 Max 128 GB`, Zero-Spill Cold-MoE)](#nemochonk-flash-422b-m5-max-128-gb-zero-spill-cold-moe)
   - [`Muse-Glimmer-1.5-30B-NVFP4` (`M5 Max 128 GB`)](#muse-glimmer-15-30b-nvfp4-m5-max-128-gb)
@@ -58,15 +64,15 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
 
 ## Quick Matrix
 
-| Platform | Backend / Build | `Qwen4-35B-A3B` (`NVFP4` / `FP8`) | `NemoChonk` (`Nano 95B` / `Flash 422B`) | `Muse-Glimmer-1.5` | `Inkling-2-Mini` | `DeepSeek-V4.1-Flash` |
-|---|---|---|---|---|---|---|
-| **1× NVIDIA DGX Spark (`TP=1`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark.sh`](recipes/qwen4/dgx-spark.sh) (`NVFP4`)<br>[`recipes/qwen4/fp8-dgx-spark.sh`](recipes/qwen4/fp8-dgx-spark.sh) (`FP8`) | [`recipes/nemochonk/nano-dgx-spark.sh`](recipes/nemochonk/nano-dgx-spark.sh) (`Nano 95B`) | [`recipes/muse-glimmer/dgx-spark.sh`](recipes/muse-glimmer/dgx-spark.sh) | [`recipes/inkling/dgx-spark.sh`](recipes/inkling/dgx-spark.sh) | — |
-| **2× NVIDIA DGX Spark (`TP=2`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) | [`recipes/nemochonk/flash-422b-exl3-dgx-spark-tp2.sh`](recipes/nemochonk/flash-422b-exl3-dgx-spark-tp2.sh) (`Flash 422B EXL3`, 100% resident) | — | [`recipes/inkling/dgx-spark-tp2.sh`](recipes/inkling/dgx-spark-tp2.sh) | [`recipes/deepseek/dgx-spark-tp2.sh`](recipes/deepseek/dgx-spark-tp2.sh) (`1017`)<br>[`recipes/deepseek/dgx-spark-1214-tp2.sh`](recipes/deepseek/dgx-spark-1214-tp2.sh) (`1214`, `COLD_MOE_PCT=0` + Paged CSA2 `8×262K`) |
-| **NVIDIA RTX PRO 6000 Blackwell** | CUDA `sm_120a` (`make -j ARCH=sm_120a`) | [`recipes/qwen4/rtx-pro-6000.sh`](recipes/qwen4/rtx-pro-6000.sh) | — | — | [`recipes/inkling/rtx-pro-6000.sh`](recipes/inkling/rtx-pro-6000.sh) | — |
-| **AMD Strix Halo (`gfx1151`)** | ROCm 7.2 (`make -j ROCM=1 ROCM_ARCH=gfx1151`) | [`recipes/qwen4/fp8-strix-halo-rocm.sh`](recipes/qwen4/fp8-strix-halo-rocm.sh) (`FP8`) | [`recipes/nemochonk/nano-strix-halo-rocm.sh`](recipes/nemochonk/nano-strix-halo-rocm.sh) (`Nano 95B` / `EXL3`)<br>[`recipes/nemochonk/flash-422b-strix-halo-cold-moe.sh`](recipes/nemochonk/flash-422b-strix-halo-cold-moe.sh) (`Flash 422B` Cold-MoE) | [`recipes/muse-glimmer/strix-halo-rocm.sh`](recipes/muse-glimmer/strix-halo-rocm.sh) | — | — |
-| **AMD Instinct MI350X** | ROCm/HIP (`make -j ROCM=1 ROCM_ARCH=gfx950`) | [`recipes/qwen4/mi350x-rocm.sh`](recipes/qwen4/mi350x-rocm.sh) | — | — | [`recipes/inkling/mi350x-rocm.sh`](recipes/inkling/mi350x-rocm.sh) | — |
-| **Apple M5 Max 128 GB** | Metal 4 (`make -j`) | [`recipes/qwen4/m5max-128gb.sh`](recipes/qwen4/m5max-128gb.sh) (`NVFP4`)<br>[`recipes/qwen4/fp8-m5max-128gb.sh`](recipes/qwen4/fp8-m5max-128gb.sh) (`FP8`) | [`recipes/nemochonk/nano-m5max-128gb.sh`](recipes/nemochonk/nano-m5max-128gb.sh) (`Nano 95B`)<br>[`recipes/nemochonk/flash-422b-m5max-cold-moe.sh`](recipes/nemochonk/flash-422b-m5max-cold-moe.sh) (`Flash 422B` Cold-MoE) | [`recipes/muse-glimmer/m5max-128gb.sh`](recipes/muse-glimmer/m5max-128gb.sh) | [`recipes/inkling/m5max-128gb.sh`](recipes/inkling/m5max-128gb.sh) | — |
-| **Apple M4 Mac mini 16 GB** | Metal (`make -j`) | [`recipes/qwen4/macmini-16gb-q3.sh`](recipes/qwen4/macmini-16gb-q3.sh) (**recommended `Q3_G32`**)<br>[`recipes/qwen4/macmini-16gb-native.sh`](recipes/qwen4/macmini-16gb-native.sh) (native NVFP4)<br>[`recipes/qwen4/macmini-16gb-q2.sh`](recipes/qwen4/macmini-16gb-q2.sh) (100% RAM Q2) | — | — | [`recipes/inkling/macmini-16gb-q3.sh`](recipes/inkling/macmini-16gb-q3.sh) (`Q3` + `--kv-int4`) | — |
+| Platform | Backend / Build | `Qwen4-35B-A3B` (`NVFP4` / `FP8` / `FITQ2`) | `NemoChonk` (`Nano 95B` / `Flash 422B`) | `Muse-Glimmer-1.5` | `Inkling-2-Mini` | `DeepSeek-V4.1-Flash` | `Hy4.1-flash` / `GLM-5.4` |
+|---|---|---|---|---|---|---|---|
+| **1× NVIDIA DGX Spark (`TP=1`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark.sh`](recipes/qwen4/dgx-spark.sh) (`NVFP4`)<br>[`recipes/qwen4/fp8-dgx-spark.sh`](recipes/qwen4/fp8-dgx-spark.sh) (`FP8`)<br>[`recipes/qwen4/fitq2-dgx-spark.sh`](recipes/qwen4/fitq2-dgx-spark.sh) (`FITQ2-2.75bpw`, `262K`) | [`recipes/nemochonk/nano-dgx-spark.sh`](recipes/nemochonk/nano-dgx-spark.sh) (`Nano 95B`) | [`recipes/muse-glimmer/dgx-spark.sh`](recipes/muse-glimmer/dgx-spark.sh) | [`recipes/inkling/dgx-spark.sh`](recipes/inkling/dgx-spark.sh) | — | — |
+| **2× NVIDIA DGX Spark (`TP=2`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) | [`recipes/nemochonk/flash-422b-exl3-dgx-spark-tp2.sh`](recipes/nemochonk/flash-422b-exl3-dgx-spark-tp2.sh) (`Flash 422B EXL3`, 100% resident)<br>[`recipes/nemochonk/flash-422b-fitq2-dgx-spark-tp2.sh`](recipes/nemochonk/flash-422b-fitq2-dgx-spark-tp2.sh) (`Flash 422B FITQ2-3.5bpw`, `262K`) | — | [`recipes/inkling/dgx-spark-tp2.sh`](recipes/inkling/dgx-spark-tp2.sh) | [`recipes/deepseek/dgx-spark-tp2.sh`](recipes/deepseek/dgx-spark-tp2.sh) (`1017`)<br>[`recipes/deepseek/dgx-spark-1214-tp2.sh`](recipes/deepseek/dgx-spark-1214-tp2.sh) (`1214`, `COLD_MOE_PCT=0` + Paged CSA2 `8×262K`) | [`recipes/hy41-flash/dgx-spark-tp2.sh`](recipes/hy41-flash/dgx-spark-tp2.sh) (`Hy4.1-flash-INT4`, `DFly2.1 k=5`, `262K`)<br>[`recipes/glm54/dgx-spark-tp2.sh`](recipes/glm54/dgx-spark-tp2.sh) (`GLM-5.4 EXL3-2.25bpw`, `262K`) |
+| **NVIDIA RTX PRO 6000 Blackwell** | CUDA `sm_120a` (`make -j ARCH=sm_120a`) | [`recipes/qwen4/rtx-pro-6000.sh`](recipes/qwen4/rtx-pro-6000.sh) | — | — | [`recipes/inkling/rtx-pro-6000.sh`](recipes/inkling/rtx-pro-6000.sh) | — | — |
+| **AMD Strix Halo (`gfx1151`)** | ROCm 7.2 (`make -j ROCM=1 ROCM_ARCH=gfx1151`) | [`recipes/qwen4/fp8-strix-halo-rocm.sh`](recipes/qwen4/fp8-strix-halo-rocm.sh) (`FP8`)<br>[`recipes/qwen4/fitq2-strix-halo-rocm.sh`](recipes/qwen4/fitq2-strix-halo-rocm.sh) (`FITQ2-3bpw`, `262K`) | [`recipes/nemochonk/nano-strix-halo-rocm.sh`](recipes/nemochonk/nano-strix-halo-rocm.sh) (`Nano 95B` / `EXL3`)<br>[`recipes/nemochonk/flash-422b-strix-halo-cold-moe.sh`](recipes/nemochonk/flash-422b-strix-halo-cold-moe.sh) (`Flash 422B` Cold-MoE) | [`recipes/muse-glimmer/strix-halo-rocm.sh`](recipes/muse-glimmer/strix-halo-rocm.sh) | — | — | — |
+| **AMD Instinct MI350X** | ROCm/HIP (`make -j ROCM=1 ROCM_ARCH=gfx950`) | [`recipes/qwen4/mi350x-rocm.sh`](recipes/qwen4/mi350x-rocm.sh) | — | — | [`recipes/inkling/mi350x-rocm.sh`](recipes/inkling/mi350x-rocm.sh) | — | — |
+| **Apple M5 Max 128 GB** | Metal 4 (`make -j`) | [`recipes/qwen4/m5max-128gb.sh`](recipes/qwen4/m5max-128gb.sh) (`NVFP4`)<br>[`recipes/qwen4/fp8-m5max-128gb.sh`](recipes/qwen4/fp8-m5max-128gb.sh) (`FP8`)<br>[`recipes/qwen4/fitq2-m5max-128gb.sh`](recipes/qwen4/fitq2-m5max-128gb.sh) (`FITQ2-3bpw`, `262K`) | [`recipes/nemochonk/nano-m5max-128gb.sh`](recipes/nemochonk/nano-m5max-128gb.sh) (`Nano 95B`)<br>[`recipes/nemochonk/flash-422b-m5max-cold-moe.sh`](recipes/nemochonk/flash-422b-m5max-cold-moe.sh) (`Flash 422B` Cold-MoE) | [`recipes/muse-glimmer/m5max-128gb.sh`](recipes/muse-glimmer/m5max-128gb.sh) | [`recipes/inkling/m5max-128gb.sh`](recipes/inkling/m5max-128gb.sh) | — | — |
+| **Apple M4 Mac mini 16 GB** | Metal (`make -j`) | [`recipes/qwen4/macmini-16gb-q3.sh`](recipes/qwen4/macmini-16gb-q3.sh) (**recommended `Q3_G32`**)<br>[`recipes/qwen4/macmini-16gb-native.sh`](recipes/qwen4/macmini-16gb-native.sh) (native NVFP4)<br>[`recipes/qwen4/macmini-16gb-q2.sh`](recipes/qwen4/macmini-16gb-q2.sh) (100% RAM Q2) | — | — | [`recipes/inkling/macmini-16gb-q3.sh`](recipes/inkling/macmini-16gb-q3.sh) (`Q3` + `--kv-int4`) | — | — |
 
 To benchmark a recipe with the standard suite (it launches these scripts with `MODE`, `PORT`, `MAX_SLOTS` and `MAX_SEQ_LEN` set per run), see [bench/README.md](bench/README.md).
 
@@ -164,6 +170,15 @@ MODE=fast-fp8 ./recipes/qwen4/fp8-dgx-spark.sh
 | **Lossless `--dflash2`** | **`72.73 tok/s`** code · **`104.54 tok/s`** math | Live `21K` ctx **`64–69 tok/s`** (`3,706 tok/s` 17K prefill) | `2,458.2 tok/s` |
 | **Opt-in `--fast-fp8`** *(lossy)* | **`83.39 tok/s`** (`k=0`) / **`85.96 tok/s`** (`--dflash2`) | `c=4` **`159.06 tok/s`** | **`2,556.0 tok/s`** |
 
+#### `Qwen4-35B-A3B-FITQ2` (`1× DGX Spark`)
+
+```bash
+# FITQ2-2.75bpw, 262K context default (--max-seq 262144); opt-in MODE=draft-nvfp4 or MODE=fast-fp8
+./recipes/qwen4/fitq2-dgx-spark.sh
+```
+
+**Measured (`1× DGX Spark`, `sm_121a`, `FITQ2-2.75bpw`, `--max-seq 262144`):** **`53.71 tok/s`** decode.
+
 #### `NemoChonk-Nano-95B` (`1× DGX Spark`)
 
 ```bash
@@ -203,6 +218,43 @@ MODE=fast-fp8 ./recipes/inkling/dgx-spark.sh
 
 Set your RoCE interface and HCA names (`ip -br a`, `ibv_devinfo`). Always start **Rank 0 first** so it binds `TP_MASTER` before Rank 1 connects. If `libnccl.so.2` is not in the default dynamic linker path, set `WARPGRID_NCCL_LIB=/path/to/libnccl.so.2`.
 
+#### `Hy4.1-flash-INT4` (`2× DGX Spark`, DFly2.1 `k=5`, `262K`)
+
+Serves `tencent/Hy4.1-flash-INT4` across `2× DGX Spark TP=2` over Dual-Rail 200GbE ibverbs RDMA with the built-in 5-layer **DFly2.1** speculative drafter (`--draft-k 5`, `--max-seq 262144`, `--max-slots 4`; set `DRAFT_K=0` for pure `k=0`, or `MAX_SLOTS=8 MAX_SEQ=65536` for 8-way concurrency):
+
+```bash
+# 1. Master (Rank 0, serves OpenAI API + /dashboard on :8888):
+TP_RANK=0 TP_MASTER=192.168.100.10:29500 \
+  MODEL_DIR=./Hy4.1-flash-INT4 \
+  ./recipes/hy41-flash/dgx-spark-tp2.sh
+
+# 2. Worker (Rank 1):
+TP_RANK=1 TP_MASTER=192.168.100.10:29500 \
+  MODEL_DIR=./Hy4.1-flash-INT4 \
+  ./recipes/hy41-flash/dgx-spark-tp2.sh
+```
+
+| Mode (`2× DGX Spark`, `sm_121a`, `TP=2`, `--max-seq 262144`) | `c=1` | `c=2` | `c=4` | `c=8` | Prefill |
+|---|---:|---:|---:|---:|---|
+| **Lossless `k=0` (`DRAFT_K=0`)** | **`31.40 tok/s`** | **`52.95 tok/s`** | **`83.55 tok/s`** | **`124.89 tok/s`** | **`739.4 tok/s`** (`618` tok) · **`363.9 tok/s`** (`4K` tok) |
+| **Built-in DFly2.1 (`--draft-k 5`)** | **`53.1–59.9 tok/s`** | **`84.56 tok/s`** | **`100.56 tok/s`** | **`134.29 tok/s`** | — |
+
+#### `GLM-5.4` EXL3 2.25 bpw (`2× DGX Spark`, `262K`)
+
+```bash
+# 1. Master (Rank 0):
+TP_RANK=0 TP_MASTER=192.168.100.10:29500 \
+  MODEL_DIR=./GLM-5.4-EXL3-2.25bpw \
+  ./recipes/glm54/dgx-spark-tp2.sh
+
+# 2. Worker (Rank 1):
+TP_RANK=1 TP_MASTER=192.168.100.10:29500 \
+  MODEL_DIR=./GLM-5.4-EXL3-2.25bpw \
+  ./recipes/glm54/dgx-spark-tp2.sh
+```
+
+**Measured (`2× DGX Spark`, `sm_121a`, `TP=2`, `--max-seq 262144`):** **`12.98 tok/s`** decode / **`332.0 tok/s`** prefill (`112/111 GiB` per node).
+
 #### `NemoChonk-Flash-422B` EXL3 3.0 bpw (`2× DGX Spark`, 100% Resident)
 
 Serves `Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw` (`155 GiB`) **100% resident across `2× DGX Spark TP=2` (`0%` Cold-MoE spill)** over Dual-Rail RoCE RDMA (`NCCL_IB_HCA=rocep1s0f0,rocep1s0f1`), with optional external MTP or DFlash2 speculative sidecar via `DFLASH2_DIR`:
@@ -231,6 +283,22 @@ TP_RANK=1 TP_MASTER=192.168.100.1:29500 \
 | **Lossless + MTP sidecar** (`--dflash2 <MTP-sidecar> --draft-k 3`) | `c=1`, 192 tok, `temp=0.0` | **`34.12`** prose / **`34.17`** code / **`44.78 tok/s`** QA |
 | **Prefill (`k=0`, grouped FP8 MoE)** | `519` / `1,025` / `2,045` / `4,085` tok | **`939.9`** / **`1,293.4`** / **`1,505.4`** / **`1,320.0 tok/s`** |
 | **Live multi-turn session** | Configured `263K`, active `16.7K–20.2K` | `922.5 tok/s` 16.7K prefill · **`29.9–30.3 tok/s`** sustained (`MTP k=3`) |
+
+#### `NemoChonk-Flash-422B` FITQ2 3.5 bpw (`2× DGX Spark`, `262K`)
+
+```bash
+# 1. Master (Rank 0):
+TP_RANK=0 TP_MASTER=192.168.100.10:29500 \
+  MODEL_DIR=./NemoChonk-Flash-422B-FITQ2-3.5bpw \
+  ./recipes/nemochonk/flash-422b-fitq2-dgx-spark-tp2.sh
+
+# 2. Worker (Rank 1):
+TP_RANK=1 TP_MASTER=192.168.100.10:29500 \
+  MODEL_DIR=./NemoChonk-Flash-422B-FITQ2-3.5bpw \
+  ./recipes/nemochonk/flash-422b-fitq2-dgx-spark-tp2.sh
+```
+
+**Measured (`2× DGX Spark`, `sm_121a`, `TP=2`, `FITQ2-3.5bpw`, `--max-seq 262144`):** **`22.34 tok/s`** decode (`287.1 GB/s`, **`-9.16 GB`** VRAM/Spark vs EXL3).
 
 #### `DeepSeek-V4.1-Flash` (`2× DGX Spark`)
 
@@ -349,6 +417,15 @@ MODE=fast-fp8 ./recipes/qwen4/fp8-strix-halo-rocm.sh
 | **Lossless `--dflash2 --draft-k 3`** | **`60.44–76.99 tok/s`** (`mean_a=3.04–3.66`) | **`42.16–44.48 tok/s`** (`1,121 tok/s` 17K prefill) | `1,356.5 tok/s` |
 | **Opt-in `--fast-fp8`** *(lossy)* | **`55.00 tok/s`** (`k=0`) / **`69.4–88.9 tok/s`** (`--dflash2`) | — | — |
 
+### `Qwen4-35B-A3B-FITQ2` (`Strix Halo`)
+
+```bash
+# FITQ2-3bpw, 262K context default (--max-seq 262144); opt-in MODE=fast-fp8
+./recipes/qwen4/fitq2-strix-halo-rocm.sh
+```
+
+**Measured (`AMD Strix Halo 128 GB`, ROCm `gfx1151`, `FITQ2-3bpw`, `--max-seq 262144`):** **`45.10 tok/s`** decode / **`1,166 tok/s`** prefill.
+
 ### `NemoChonk-Nano-95B` (`Strix Halo` — MXFP4 + DFlash2 & EXL3 3.12 bpw)
 
 ```bash
@@ -445,6 +522,15 @@ MODE=fast-fp8 ./recipes/qwen4/fp8-m5max-128gb.sh
 ```
 
 **Measured (`M5 Max 128 GB`, Metal 4.0, `--max-seq-len 263000`):** **`70.8 tok/s`** lossless `k=0`, **`182.0 tok/s`** lossless `--dflash2` (code), **`98.8 tok/s`** opt-in `--fast-fp8` (`c=1` no-spec), **`200+ tok/s`** (`c=4`), **`1,735.8 tok/s`** prefill.
+
+### `Qwen4-35B-A3B-FITQ2` (`M5 Max 128 GB`)
+
+```bash
+# FITQ2-3bpw, 262K context default (--max-seq 262144); opt-in MODE=fast-fp8
+./recipes/qwen4/fitq2-m5max-128gb.sh
+```
+
+**Measured (`Apple M5 Max 128 GB`, Metal 4.0, `FITQ2-3bpw`, `--max-seq 262144`):** **`76.57–85.18 tok/s`** decode / **`1,367–1,536 tok/s`** prefill.
 
 ### `NemoChonk-Nano-95B` (`M5 Max 128 GB`)
 
