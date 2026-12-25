@@ -1226,7 +1226,7 @@ public:
     /** Lets a long prompt read one chunk first. The caller makes sure that one can read in this round. */
     void give_long_turn() noexcept { long_first_ = true; }
 
-    /** Returns whether short prompts still wait for the turn of a long one. */
+    /** Returns whether a long prompt still has its turn. Short prompts wait for it while a slot writes. */
     bool long_first() const noexcept { return long_first_; }
 
     /** Returns the new count of waiting rounds at the end of a round. `long_waits` tells whether a long prompt is unread. */
@@ -1252,7 +1252,7 @@ public:
      */
     bool allows(int rest, int short_tokens) const noexcept {
         const bool is_long = rest > short_prompt();
-        if (long_first_ && !is_long) return false;
+        if (long_first_ && !is_long && limited()) return false;
         const int reserved = is_long && !long_first_ ? short_tokens : 0;
         if (!limited()) return limit_ <= 0 || reserved == 0;
         const int next = std::min(rest, short_prompt());
