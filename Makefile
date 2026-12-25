@@ -125,8 +125,8 @@ CXXFLAGS := -O3 -std=c++20 -Isrc -I$(ROCM_PATH)/include -DWARPGRID_ROCM -DHIPBLA
 HIPFLAGS := $(CXXFLAGS) $(ROCM_OFFLOAD_FLAGS)
 LDFLAGS := -L$(ROCM_PATH)/lib -Wl,-rpath,$(ROCM_PATH)/lib -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl $(URING_LDFLAGS)
 
-ROCM_HDRS := src/dflash2/rocm/kernels.hpp src/dflash2/rocm/engine.hpp src/models/inkling/rocm/model.hpp src/models/inkling/rocm/kernels.hpp src/models/inkling/rocm/dspark.hpp src/models/qwen4/rocm/model.hpp src/models/qwen4/rocm/kernels.hpp src/models/qwen4/rocm/cold_moe_offload.hpp src/models/muse_glimmer/rocm/model.hpp src/models/muse_glimmer/rocm/kernels.hpp src/models/muse_glimmer/rocm/dflash2.hpp src/models/nemochonk/rocm/model.hpp src/models/nemochonk/rocm/kernels.hpp src/models/nemochonk/rocm/dsa_kernels.hpp src/models/nemochonk/rocm/dflash2.hpp src/rocm/kernels_exl3.hpp src/rocm/kernels_fitq.hpp src/rocm/deepseek_v41_kernels.hpp src/rocm/deepseek_v41_rocm.hpp src/deepseek_config.hpp src/deepseek_server.hpp src/engram.hpp src/gguf.hpp src/model_backend.hpp
-ROCM_OBJS := src/main_rocm.o src/dflash2/rocm/kernels.o src/dflash2/rocm/engine.o src/models/inkling/rocm/model.o src/models/inkling/rocm/kernels.o src/models/inkling/rocm/dspark.o src/models/qwen4/rocm/model.o src/models/qwen4/rocm/kernels.o src/models/muse_glimmer/rocm/model.o src/models/muse_glimmer/rocm/kernels.o src/models/muse_glimmer/rocm/dflash2.o src/models/nemochonk/rocm/model.o src/models/nemochonk/rocm/kernels.o src/models/nemochonk/rocm/dsa_kernels.o src/models/nemochonk/rocm/dflash2.o src/rocm/kernels_exl3.o src/rocm/kernels_fitq.o src/rocm/deepseek_v41_kernels.o src/rocm/deepseek_v41_rocm.o
+ROCM_HDRS := src/models/hy4_flash/rocm/load_checks.hpp src/models/hy4_flash/rocm/kernels.hpp src/models/hy4_flash/rocm/model.hpp src/dflash2/rocm/kernels.hpp src/dflash2/rocm/engine.hpp src/models/inkling/rocm/model.hpp src/models/inkling/rocm/kernels.hpp src/models/inkling/rocm/dspark.hpp src/models/qwen4/rocm/model.hpp src/models/qwen4/rocm/kernels.hpp src/models/qwen4/rocm/cold_moe_offload.hpp src/models/muse_glimmer/rocm/model.hpp src/models/muse_glimmer/rocm/kernels.hpp src/models/muse_glimmer/rocm/dflash2.hpp src/models/nemochonk/rocm/model.hpp src/models/nemochonk/rocm/kernels.hpp src/models/nemochonk/rocm/dsa_kernels.hpp src/models/nemochonk/rocm/dflash2.hpp src/rocm/kernels_exl3.hpp src/rocm/kernels_fitq.hpp src/rocm/deepseek_v41_kernels.hpp src/rocm/deepseek_v41_rocm.hpp src/deepseek_config.hpp src/deepseek_server.hpp src/engram.hpp src/gguf.hpp src/model_backend.hpp
+ROCM_OBJS := src/main_rocm.o src/dflash2/rocm/kernels.o src/dflash2/rocm/engine.o src/models/inkling/rocm/model.o src/models/inkling/rocm/kernels.o src/models/inkling/rocm/dspark.o src/models/qwen4/rocm/model.o src/models/qwen4/rocm/kernels.o src/models/muse_glimmer/rocm/model.o src/models/muse_glimmer/rocm/kernels.o src/models/muse_glimmer/rocm/dflash2.o src/models/nemochonk/rocm/model.o src/models/nemochonk/rocm/kernels.o src/models/nemochonk/rocm/dsa_kernels.o src/models/nemochonk/rocm/dflash2.o src/models/hy4_flash/rocm/kernels.o src/rocm/kernels_exl3.o src/rocm/kernels_fitq.o src/rocm/deepseek_v41_kernels.o src/rocm/deepseek_v41_rocm.o src/models/hy4_flash/rocm/fitq2.o src/models/hy4_flash/rocm/model.o src/models/hy4_flash/rocm/loader.o
 
 all: $(TARGET)
 
@@ -179,6 +179,12 @@ src/models/nemochonk/rocm/dflash2.o: src/models/nemochonk/rocm/dflash2.hip src/m
 src/rocm/kernels_exl3.o: src/rocm/kernels_exl3.hip src/rocm/kernels_exl3.hpp src/rocm/quant_skeleton.hpp src/exl3_math.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/kernels_exl3.hip -o src/rocm/kernels_exl3.o
 
+src/models/hy4_flash/rocm/model.o src/models/hy4_flash/rocm/loader.o: %.o: %.hip $(ROCM_HDRS) $(COMMON_HDRS) src/rocm/kernels_fitq.hpp
+	$(HIPCC) $(HIPFLAGS) -x hip -c $< -o $@
+
+src/models/hy4_flash/rocm/kernels.o src/models/hy4_flash/rocm/fitq2.o: %.o: %.hip src/models/hy4_flash/rocm/kernels.hpp src/models/hy4_flash/rocm/wmma.hpp src/rocm/kernels_fitq.hpp src/rocm/quant_skeleton.hpp
+	$(HIPCC) $(HIPFLAGS) -x hip -c $< -o $@
+
 src/rocm/kernels_fitq.o: src/rocm/kernels_fitq.hip src/rocm/kernels_fitq.hpp src/rocm/quant_skeleton.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/kernels_fitq.hip -o src/rocm/kernels_fitq.o
 
@@ -191,8 +197,8 @@ src/rocm/deepseek_v41_rocm.o: src/rocm/deepseek_v41_rocm.hip $(COMMON_HDRS) $(RO
 $(TARGET): $(ROCM_OBJS)
 	$(HIPCC) $(HIPFLAGS) $(ROCM_OBJS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp tests/hy4_chat_golden.hpp tests/test_host_coverage.inc tests/test_expert_offload.inc tests/test_fitq.inc tests/test_glm_loop.inc tests/test_hy4_flash.inc tests/hy4_engram_golden.hpp tests/hy4_indexpool_golden.hpp tests/test_hy4_flash_dfly.inc tests/test_hy4_flash_batch.inc tests/test_hy4_flash_fitq2.inc tests/hy4_fitq2_fixture.hpp tests/test_hy4_flash_vision.inc tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp $(COMMON_HDRS) src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/android/litert_npu_plugin.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
-	g++ -O3 -std=c++20 -Isrc -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host -ldl
+tests/test_host: tests/test_host.cpp tests/hy4_chat_golden.hpp tests/test_host_coverage.inc tests/test_expert_offload.inc tests/test_fitq.inc tests/test_glm_loop.inc tests/test_hy4_flash.inc tests/hy4_engram_golden.hpp tests/hy4_indexpool_golden.hpp tests/test_hy4_flash_dfly.inc tests/test_hy4_flash_batch.inc $(COMMON_HDRS) src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/android/litert_npu_plugin.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp tests/test_hy4_flash_fitq2.inc tests/hy4_fitq2_fixture.hpp tests/test_hy4_flash_vision.inc tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp
+	g++ -O3 -std=c++20 -Isrc -pthread -Wall $(if $(filter x86_64,$(shell uname -m)),-mavx2 -mfma -mf16c,) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host -ldl
 
 tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/dflash2/rocm/kernels.o src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o src/models/muse_glimmer/rocm/kernels.o src/models/nemochonk/rocm/kernels.o src/models/nemochonk/rocm/dsa_kernels.o src/rocm/kernels_exl3.o src/rocm/deepseek_v41_kernels.o src/dflash2/rocm/kernels.hpp src/models/inkling/rocm/kernels.hpp src/models/qwen4/rocm/kernels.hpp src/models/muse_glimmer/rocm/kernels.hpp src/models/muse_glimmer/config.hpp src/models/glm_loop/config.hpp src/models/glm_loop/reference.hpp src/models/hy4_flash/config.hpp src/models/hy4_flash/dfly_config.hpp src/models/hy4_flash/dfly_reference.hpp src/models/hy4_flash/reference.hpp src/models/nemochonk/rocm/kernels.hpp src/models/nemochonk/rocm/dsa_kernels.hpp src/rocm/kernels_exl3.hpp src/rocm/deepseek_v41_kernels.hpp src/exl3_math.hpp src/sampling.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_kernels.hip -x none src/dflash2/rocm/kernels.o src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o src/models/muse_glimmer/rocm/kernels.o src/models/nemochonk/rocm/kernels.o src/models/nemochonk/rocm/dsa_kernels.o src/rocm/kernels_exl3.o src/rocm/deepseek_v41_kernels.o -o tests/test_rocm_kernels $(LDFLAGS)
@@ -200,17 +206,27 @@ tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/dflash2/rocm/kernels.o 
 tests/test_rocm_quant_skeleton: tests/test_rocm_quant_skeleton.hip src/rocm/kernels_fitq.o src/rocm/kernels_fitq.hpp src/rocm/kernels_exl3.hpp src/rocm/quant_skeleton.hpp src/exl3_math.hpp src/fitq_format.hpp src/models/qwen4/fitq_weights.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_quant_skeleton.hip -x none src/rocm/kernels_fitq.o -o tests/test_rocm_quant_skeleton $(LDFLAGS)
 
+tests/test_hy4_flash_rocm tests/test_hy4_flash_rocm_kv tests/test_hy4_flash_rocm_vision: %: %.hip tests/test_hy4_flash_rocm_common.hpp src/models/hy4_flash/rocm/kernels.o src/models/hy4_flash/rocm/fitq2.o src/rocm/kernels_fitq.o src/models/hy4_flash/rocm/kernels.hpp src/models/hy4_flash/rocm/load_checks.hpp src/models/hy4_flash/config.hpp src/models/hy4_flash/dfly_config.hpp src/models/hy4_flash/dfly_reference.hpp src/models/hy4_flash/reference.hpp src/models/hy4_flash/fitq2_layout.hpp src/models/hy4_flash/vision.hpp tests/hy4_engram_golden.hpp tests/hy4_indexpool_golden.hpp tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp src/fitq2_format.hpp src/models/qwen4/fitq_weights.hpp
+	$(HIPCC) $(HIPFLAGS) -Itests -x hip $< -x none $(filter %.o,$^) -o $@ $(LDFLAGS)
+
+# Optional integration tests. Pass the Hy4.1-flash FITQ2 checkpoint at runtime; the vision test also needs a directory of upstream tower outputs.
+tests/test_hy4_flash_rocm_model_weights tests/test_hy4_flash_rocm_vision_weights: %: %.hip $(filter-out src/main_rocm.o,$(ROCM_OBJS)) $(ROCM_HDRS) tests/test_hy4_flash_rocm_common.hpp
+	$(HIPCC) $(HIPFLAGS) -Itests -x hip $< -x none $(filter %.o,$^) -o $@ $(LDFLAGS)
+
 # Optional integration test. Pass the Qwen4 NVFP4 checkpoint directory at runtime.
 tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode: %: %.hip $(filter-out src/main_rocm.o,$(ROCM_OBJS)) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip $< -x none $(filter %.o,$^) -o $@ $(LDFLAGS)
 
-test: tests/test_host tests/test_rocm_kernels tests/test_rocm_quant_skeleton
+test: tests/test_host tests/test_rocm_kernels tests/test_rocm_quant_skeleton tests/test_hy4_flash_rocm tests/test_hy4_flash_rocm_kv tests/test_hy4_flash_rocm_vision
 	./tests/test_host
 	./tests/test_rocm_kernels
 	./tests/test_rocm_quant_skeleton
+	./tests/test_hy4_flash_rocm
+	./tests/test_hy4_flash_rocm_kv
+	./tests/test_hy4_flash_rocm_vision
 
 clean:
-	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_rocm_kernels tests/test_rocm_quant_skeleton tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode
+	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_rocm_kernels tests/test_rocm_quant_skeleton tests/test_hy4_flash_rocm tests/test_hy4_flash_rocm_kv tests/test_hy4_flash_rocm_vision tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode
 else
 UNAME_M := $(shell uname -m)
 NVCC ?= /usr/local/cuda/bin/nvcc
@@ -503,6 +519,8 @@ clean-android:
 
 .PHONY: android-all clean-android
 endif
+
+tests/test_host tests/test_host_asan tests/test_host_cov test-nocuda: tests/test_hy4_flash_rocm_load.inc src/models/hy4_flash/rocm/load_checks.hpp
 
 test-host: tests/test_host
 	./tests/test_host

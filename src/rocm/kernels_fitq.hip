@@ -584,6 +584,40 @@ struct Fitq2MoeDispatcher {
     }
 };
 
+/** Decodes 16 rows by 128 columns and applies the inverse sign-Hadamard rotation to each row. */
+__global__ __launch_bounds__(256) void fitq2_unrotate_bf16_kernel(
+    const uint32_t* __restrict__ streams,
+    const uint16_t* __restrict__ s_row_f16,
+    const uint32_t* __restrict__ sign_in_bits,
+    __hip_bfloat16* __restrict__ out,
+    uint32_t N,
+    uint32_t K,
+    uint32_t code_id,
+    float unit,
+    float centre) {
+    __shared__ uint16_t s_w[8][16][16];
+    const uint32_t sw = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t ti = blockIdx.y;
+    Fitq2MoeDispatcher::dispatch_decode_bf16_lds(
+        code_id, streams, ti, (blockIdx.x << 3u) + sw, K >> 4u, N >> 4u, lane, centre, &s_w[sw][0][0]);
+    __syncthreads();
+    const uint32_t c0 = lane << 2u;
+    for (uint32_t r = sw; r < 16u; r += 8u) {
+        const uint32_t row = (ti << 4u) + r;
+        const float4 w = rocm_quant::load_bf16x4_as_f32x4(&s_w[c0 >> 4u][r][c0 & 15u]);
+        float v[4] = {w.x, w.y, w.z, w.w};
+        rocm_quant::fwht_wave32_4x(v[0], v[1], v[2], v[3]);
+        const float scale = unit * __half2float(*reinterpret_cast<const __half*>(&s_row_f16[row])) * rocm_quant::kInvSqrt128;
+        const uint32_t col = (blockIdx.x << 7u) + c0;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const float x = v[i] * scale;
+            out[static_cast<size_t>(row) * K + col + i] =
+                __float2bfloat16(rocm_quant::read_sign_bit(sign_in_bits, col + i) ? -x : x);
+        }
+    }
+}
+
 void dispatch_fitq2_packed_linear(
     const float* x_rot,
     const uint32_t* streams,
@@ -1066,6 +1100,23 @@ void launch_fitq2_nemochonk_moe_bf16(
         w2_streams, w2_srow_f16, w2_osigns, w2_isigns,
         x_rot_scratch, w1_tilde_scratch, act_rot_scratch, w2_tilde_scratch, out_bf16,
         T, K_top, D, inter, w1_rot_in, w1_rot_out, w2_rot_in, w2_rot_out, clamp_scale, stream);
+}
+
+void launch_fitq2_unrotate_bf16(
+    const uint32_t* streams,
+    const uint16_t* s_row_f16,
+    const uint32_t* sign_in_bits,
+    __hip_bfloat16* out_bf16,
+    uint32_t N,
+    uint32_t K,
+    uint32_t code_id,
+    float unit,
+    float centre,
+    hipStream_t stream) {
+    if ((N & 15u) != 0u || (K & 127u) != 0u) throw std::invalid_argument("FITQ 2.0 unrotation needs rows of 16 and columns of 128");
+    hipLaunchKernelGGL(
+        fitq2_unrotate_bf16_kernel, dim3(K >> 7u, N >> 4u), dim3(256u), 0, stream,
+        streams, s_row_f16, sign_in_bits, out_bf16, N, K, code_id, unit, centre);
 }
 
 }

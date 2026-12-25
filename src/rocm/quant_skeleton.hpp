@@ -2292,7 +2292,8 @@ __global__ void quant_moe_mid_fast_kernel(
     uint32_t slots,
     uint32_t inter,
     uint32_t gu_rot_out,
-    uint32_t dn_rot_in) {
+    uint32_t dn_rot_in,
+    float swiglu_limit) {
     extern __shared__ float sbuf[];
     const uint32_t slot = blockIdx.x;
     if (slot >= slots) return;
@@ -2357,6 +2358,10 @@ __global__ void quant_moe_mid_fast_kernel(
     for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) {
         float g = sbuf[i];
         float u = sbuf[inter + i];
+        if (swiglu_limit > 0.0f) {
+            g = fminf(g, swiglu_limit);
+            u = fminf(fmaxf(u, -swiglu_limit), swiglu_limit);
+        }
         float a = (g / (1.0f + expf(-g))) * u;
         if (dn_rot_in > 1u && read_sign_bit(is, i)) a = -a;
         sbuf[i] = a;
@@ -2621,7 +2626,7 @@ inline void launch_quant_moe_bf16(
                         (quant_moe_mid_fast_kernel<ExpertDesc>), dim3(slots), dim3(256u),
                         static_cast<size_t>(inter * 2u) * sizeof(float), stream,
                         gu_tilde_scratch, topk_ids, descs, gu_osigns, dn_isigns, act_rot_scratch,
-                        slots, inter, gu_rot_out, dn_rot_in);
+                        slots, inter, gu_rot_out, dn_rot_in, 0.0f);
                     hipLaunchKernelGGL(
                         (quant_moe_grouped_wmma_gfx11_kernel<DecoderDispatcher, ExpertDesc, true>),
                         dim3(D >> 7u, max_wt, 1u), dim3(256u), 0, stream,
@@ -2638,7 +2643,7 @@ inline void launch_quant_moe_bf16(
                         (quant_moe_mid_fast_kernel<ExpertDesc>), dim3(slots), dim3(256u),
                         static_cast<size_t>(inter * 2u) * sizeof(float), stream,
                         gu_tilde_scratch, topk_ids, descs, gu_osigns, dn_isigns, act_rot_scratch,
-                        slots, inter, gu_rot_out, dn_rot_in);
+                        slots, inter, gu_rot_out, dn_rot_in, 0.0f);
                     hipLaunchKernelGGL(
                         (quant_moe_down_grouped_m8_rot128_kernel<DecoderDispatcher, ExpertDesc>),
                         dim3(D >> 7u, max_wt, 1u), dim3(256u), 0, stream,
@@ -2682,7 +2687,7 @@ inline void launch_quant_moe_bf16(
             (quant_moe_mid_fast_kernel<ExpertDesc>), dim3(slots), dim3(256u),
             static_cast<size_t>(inter * 2u) * sizeof(float), stream,
             gu_tilde_scratch, topk_ids, descs, gu_osigns, dn_isigns, act_rot_scratch,
-            slots, inter, gu_rot_out, dn_rot_in);
+            slots, inter, gu_rot_out, dn_rot_in, 0.0f);
     }
     if (dn_rot_out == 128u && (D & 127u) == 0u) {
         dim3 grid(D >> 7u, slots, 1u);

@@ -226,5 +226,18 @@ void launch_fitq2_nemochonk_moe_bf16(
     float clamp_scale,
     hipStream_t stream);
 
+/** Decodes an input-major FITQ 2.0 matrix `[N, K]` and undoes its input rotation of block 128 into BF16. */
+void launch_fitq2_unrotate_bf16(
+    const uint32_t* streams,
+    const uint16_t* s_row_f16,
+    const uint32_t* sign_in_bits,
+    __hip_bfloat16* out_bf16,
+    uint32_t N,
+    uint32_t K,
+    uint32_t code_id,
+    float unit,
+    float centre,
+    hipStream_t stream);
+
 }
 }
