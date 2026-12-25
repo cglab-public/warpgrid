@@ -251,6 +251,7 @@ void test_fitq2_unrotate() {
 
 void test_fitq2_linear_rows() {
     const uint32_t max_rows = 129u;
+    const uint32_t guard_rows = 128u;
     bool matches_reference = true;
     bool matches_one_row = true;
     bool reuses_rotation = true;
@@ -293,19 +294,22 @@ void test_fitq2_linear_rows() {
             const size_t n = static_cast<size_t>(rows) * N;
             const float guard = -12345.0f;
             const float bf16_guard = __bfloat162float(__float2bfloat16(guard));
-            Buf<float> y(std::vector<float>(static_cast<size_t>(max_rows + 1u) * N, guard));
-            run(x.d.d, rows, nullptr, y.d, false);
-            std::vector<float> got = y.get();
-            for (size_t i = n; i < got.size(); ++i) stays_in_bounds = stays_in_bounds && got[i] == guard;
-            got.resize(n);
+            const size_t lead = static_cast<size_t>(guard_rows) * N;
+            const auto inner = [&](const std::vector<float>& all, float outside) {
+                const auto is_guard = [&](float v) { return v == outside; };
+                stays_in_bounds = stays_in_bounds && std::all_of(all.begin(), all.begin() + lead, is_guard) &&
+                                  std::all_of(all.begin() + lead + n, all.end(), is_guard);
+                return std::vector<float>(all.begin() + lead, all.begin() + lead + n);
+            };
+            Buf<float> y(std::vector<float>(2u * lead + n, guard));
+            run(x.d.d, rows, nullptr, y.d + lead, false);
+            const std::vector<float> got = inner(y.get(), guard);
             const std::string what = std::string(m.code.name) + " N=" + std::to_string(N) + " K=" + std::to_string(K) + " rows=" + std::to_string(rows);
             matches_reference = near_ref(what.c_str(), got, std::vector<float>(want.begin(), want.begin() + n), 1e-3f) && matches_reference;
             matches_one_row = matches_one_row && std::equal(got.begin(), got.end(), one.begin());
-            Buf<Bf16> again(std::vector<Bf16>(static_cast<size_t>(max_rows + 1u) * N, __float2bfloat16(guard)));
-            run(x.d.d, rows, again.d, nullptr, true);
-            std::vector<float> narrow = In::widen(again.get());
-            for (size_t i = n; i < narrow.size(); ++i) stays_in_bounds = stays_in_bounds && narrow[i] == bf16_guard;
-            narrow.resize(n);
+            Buf<Bf16> again(std::vector<Bf16>(2u * lead + n, __float2bfloat16(guard)));
+            run(x.d.d, rows, again.d + lead, nullptr, true);
+            const std::vector<float> narrow = inner(In::widen(again.get()), bf16_guard);
             reuses_rotation = near_ref(what.c_str(), narrow, got, kBf16Tol) && reuses_rotation;
         }
     }
