@@ -405,7 +405,8 @@ void launch_hy4_fitq2_latent_moe_bf16(
     const Bf16* x, const int32_t* ids, const float* weights, const ink::Qwen4FitqExpertDesc* descs, const uint32_t* gu_streams,
     const uint16_t* gu_srow_f16, const uint32_t* gu_isigns, const uint32_t* dn_streams, const uint16_t* dn_srow_f16,
     const uint32_t* dn_isigns, float* x_rot, float* gu_tilde, float* act_rot, float* dn_tilde, Bf16* out, uint32_t T,
-    uint32_t K_top, uint32_t D, uint32_t inter, uint32_t gu_rot_in, uint32_t dn_rot_in, float swiglu_limit, hipStream_t stream) {
+    uint32_t K_top, uint32_t D, uint32_t inter, uint32_t gu_rot_in, uint32_t dn_rot_in, float swiglu_limit, hipStream_t stream,
+    Hy4StageHook stage) {
     const uint32_t slots = T * K_top;
     if (slots == 0u) return;
     auto& groups = rocm_quant::Fitq2MoeGroupScratch::instance();
@@ -419,6 +420,7 @@ void launch_hy4_fitq2_latent_moe_bf16(
     hipLaunchKernelGGL(
         rocm_quant::quant_moe_group_slots_kernel, dim3(1u), dim3(256u), 0, stream, ids, g->sorted_slots, g->tile_e, g->tile_off,
         g->tile_cnt, g->n_work_tiles, slots, rows);
+    stage("moe_group");
     ExpertArgs a;
     a.x = x_rot;
     a.slots = g->sorted_slots;
@@ -434,10 +436,12 @@ void launch_hy4_fitq2_latent_moe_bf16(
     a.N = 2u * inter;
     a.K = D;
     launch_expert_rows(a, max_tiles, wide, stream);
+    stage("moe_gate_up");
     hipLaunchKernelGGL(
         (rocm_quant::quant_moe_mid_fast_kernel<ink::Qwen4FitqExpertDesc>), dim3(slots), dim3(256u),
         static_cast<size_t>(inter * 2u) * sizeof(float), stream, gu_tilde, ids, descs, nullptr, dn_isigns, act_rot, slots, inter,
         1u, dn_rot_in, swiglu_limit);
+    stage("moe_act");
     a.x = act_rot;
     a.streams = dn_streams;
     a.srow = dn_srow_f16;
@@ -447,9 +451,11 @@ void launch_hy4_fitq2_latent_moe_bf16(
     a.K = inter;
     a.down = true;
     launch_expert_rows(a, max_tiles, wide, stream);
+    stage("moe_down");
     hipLaunchKernelGGL(
         rocm_quant::quant_moe_weighted_sum_bf16_kernel, dim3((D / 4u + 63u) >> 6u, T), dim3(64u), 0, stream, dn_tilde, ids,
         weights, out, T, K_top, D);
+    stage("moe_sum");
 }
 
 }

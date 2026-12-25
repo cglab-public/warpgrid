@@ -213,6 +213,10 @@ tests/test_hy4_flash_rocm tests/test_hy4_flash_rocm_kv tests/test_hy4_flash_rocm
 tests/test_hy4_flash_rocm_model_weights tests/test_hy4_flash_rocm_vision_weights: %: %.hip $(filter-out src/main_rocm.o,$(ROCM_OBJS)) $(ROCM_HDRS) tests/test_hy4_flash_rocm_common.hpp
 	$(HIPCC) $(HIPFLAGS) -Itests -x hip $< -x none $(filter %.o,$^) -o $@ $(LDFLAGS)
 
+# Optional probe of the WMMA, FITQ2 decode and memory rates that bound a Hy4.1-flash prefill. It needs no checkpoint.
+tests/bench_hy4_flash_rocm: tests/bench_hy4_flash_rocm.hip src/models/hy4_flash/rocm/fitq2.hip src/rocm/kernels_fitq.o src/models/hy4_flash/rocm/kernels.hpp src/models/hy4_flash/rocm/wmma.hpp src/rocm/kernels_fitq.hpp src/rocm/quant_skeleton.hpp src/fitq2_format.hpp src/models/qwen4/fitq_weights.hpp
+	$(HIPCC) $(HIPFLAGS) -x hip $< -x none src/rocm/kernels_fitq.o -o $@ $(LDFLAGS)
+
 # Optional integration test. Pass the Qwen4 NVFP4 checkpoint directory at runtime.
 tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode: %: %.hip $(filter-out src/main_rocm.o,$(ROCM_OBJS)) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip $< -x none $(filter %.o,$^) -o $@ $(LDFLAGS)
@@ -226,7 +230,7 @@ test: tests/test_host tests/test_rocm_kernels tests/test_rocm_quant_skeleton tes
 	./tests/test_hy4_flash_rocm_vision
 
 clean:
-	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_rocm_kernels tests/test_rocm_quant_skeleton tests/test_hy4_flash_rocm tests/test_hy4_flash_rocm_kv tests/test_hy4_flash_rocm_vision tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode
+	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_rocm_kernels tests/test_rocm_quant_skeleton tests/test_hy4_flash_rocm tests/test_hy4_flash_rocm_kv tests/test_hy4_flash_rocm_vision tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode tests/bench_hy4_flash_rocm
 else
 UNAME_M := $(shell uname -m)
 NVCC ?= /usr/local/cuda/bin/nvcc

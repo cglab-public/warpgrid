@@ -3660,17 +3660,20 @@ int main(int argc, char** argv) {
                 hmodel.run_tp_worker_loop();
                 return 0;
             }
+            hmodel.profile_stages = profile_mode;
             if (bench_prefill > 0) {
                 std::vector<int32_t> ptoks(static_cast<size_t>(bench_prefill));
                 const int vocab = std::max(2, hmodel.cfg.vocab_size);
                 for (int i = 0; i < bench_prefill; ++i) ptoks[static_cast<size_t>(i)] = (1000 + i % 5000) % vocab;
                 hmodel.reset_cache(0);
+                hmodel.reset_profile();
                 auto t0 = std::chrono::steady_clock::now();
                 (void)hmodel.forward_and_greedy(ptoks.data(), bench_prefill, 0, 0);
                 auto t1 = std::chrono::steady_clock::now();
                 double s = std::chrono::duration<double>(t1 - t0).count();
                 printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
                        bench_prefill, hmodel.max_chunk, s, bench_prefill / std::max(s, 1e-9));
+                if (profile_mode) hmodel.print_profile();
                 hmodel.shutdown_tp_workers();
                 return 0;
             }
