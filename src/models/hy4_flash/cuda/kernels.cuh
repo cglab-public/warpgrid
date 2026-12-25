@@ -2333,18 +2333,40 @@ __global__ void hy4_indexpool_score_kernel(
     if (static_cast<int>(blockIdx.x * blockDim.x) >= own_group) return;
     const __nv_bfloat16* qt = idx_q + static_cast<size_t>(t) * n_idx_heads * D;
     const __nv_bfloat16* wt = idx_w + static_cast<size_t>(t) * n_idx_heads;
-    __shared__ float s_q[kMaxIndexHeads * kMaxIndexHeadWidth];
-    for (int i = threadIdx.x; i < n_idx_heads * D; i += blockDim.x) s_q[i] = __bfloat162float(qt[i]);
+    constexpr int kQuads = kMaxIndexHeads / 4;
+    __shared__ float4 s_q[kMaxIndexHeadWidth * kQuads];
+    float* by_channel = reinterpret_cast<float*>(s_q);
+    for (int i = threadIdx.x; i < kMaxIndexHeads * D; i += blockDim.x) {
+        const int h = i % kMaxIndexHeads;
+        by_channel[i] = h < n_idx_heads ? __bfloat162float(qt[h * D + i / kMaxIndexHeads]) : 0.0f;
+    }
     __syncthreads();
     if (g >= own_group) return;
     const __nv_bfloat16* pk = rows.cache(pool_k_cache, pool_k_by_slot, t) + static_cast<size_t>(g) * D;
-    float dot[kMaxIndexHeads] = {};
-    for (int d = 0; d < D; ++d) {
-        const float p = __bfloat162float(pk[d]);
-        for (int h = 0; h < n_idx_heads; ++h) dot[h] += s_q[h * D + d] * p;
+    float4 dot[kQuads] = {};
+    for (int d = 0; d < D; d += 8) {
+        const uint4 packed = *reinterpret_cast<const uint4*>(pk + d);
+        const uint32_t pairs[4] = {packed.x, packed.y, packed.z, packed.w};
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float p = __uint_as_float((i & 1) != 0 ? pairs[i >> 1] & 0xFFFF0000u : pairs[i >> 1] << 16);
+            #pragma unroll
+            for (int j = 0; j < kQuads; ++j) {
+                const float4 v = s_q[(d + i) * kQuads + j];
+                dot[j].x = fmaf(v.x, p, dot[j].x);
+                dot[j].y = fmaf(v.y, p, dot[j].y);
+                dot[j].z = fmaf(v.z, p, dot[j].z);
+                dot[j].w = fmaf(v.w, p, dot[j].w);
+            }
+        }
     }
     float total = 0.0f;
-    for (int h = 0; h < n_idx_heads; ++h) total += __bfloat162float(wt[h]) * fmaxf(dot[h], 0.0f);
+    #pragma unroll
+    for (int h = 0; h < kMaxIndexHeads; ++h) {
+        const float4 v = dot[h / 4];
+        const float value = h % 4 == 0 ? v.x : h % 4 == 1 ? v.y : h % 4 == 2 ? v.z : v.w;
+        if (h < n_idx_heads) total = fmaf(__bfloat162float(wt[h]), fmaxf(value, 0.0f), total);
+    }
     scores[static_cast<size_t>(t) * max_groups + g] = total;
 }
 

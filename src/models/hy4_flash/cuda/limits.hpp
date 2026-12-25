@@ -67,6 +67,7 @@ inline void check_model_limits(const Hy4FlashConfig& cfg) {
     if (cfg.use_compressed_indexer) {
         at_most("compressed_indexer_num_attention_heads", cfg.compressed_indexer_num_attention_heads, kMaxIndexHeads);
         at_most("compressed_indexer_head_dim", cfg.compressed_indexer_head_dim, kMaxIndexHeadWidth);
+        require(cfg.compressed_indexer_head_dim % 8 == 0, "compressed_indexer_head_dim must be a multiple of 8");
         at_most("compressed_indexer_candidate_topk", cfg.compressed_indexer_candidate_topk,
                 kMaxSelectedGroups * cfg.compressed_indexer_compress_ratio);
     }
