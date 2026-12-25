@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <fstream>
 #include <initializer_list>
+#include <numeric>
 #include <queue>
 #include <sstream>
 #include <string>
@@ -2476,96 +2477,206 @@ public:
         return on;
     }
 
-    // Qwen2/2.5/3/3.5 ChatML. think_mode: 0 none, 1 Qwen3 (empty think block when disabled),
-    // 2 Qwen3.5 (prompt opens "<think>\n" when enabled).
+    /** Returns whether a Hy4.1-flash request asks for reasoning (`reasoning_effort` high) or not (`no_think`). */
+    static bool hy4_flash_thinking_enabled(const json::Value& req) {
+        bool on = true;
+        const auto apply_effort = [&](const json::Value& v) {
+            if (!v.is_string()) return;
+            const std::string& effort = v.as_str();
+            on = !(effort == "none" || effort == "off" || effort == "no_think");
+        };
+        const auto& kwargs = req["chat_template_kwargs"];
+        if (kwargs["enable_thinking"].is_bool()) on = kwargs["enable_thinking"].as_bool(true);
+        apply_effort(kwargs["reasoning_effort"]);
+        apply_effort(req["reasoning_effort"]);
+        return on;
+    }
+
+    /** Renders a request like Tencent's published Hy4.1-flash chat template; text from the request never becomes special tokens. */
     static std::vector<ChatSegment> render_hy4_flash_segments(const json::Value& req) {
         std::vector<ChatSegment> segs;
-        auto sp = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, true}); };
-        auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
-        const std::string hy_s = "<\xEF\xBD\x9Chy_start:opensource\xEF\xBD\x9C>";
-        const std::string hy_m = "<\xEF\xBD\x9Chy_middle:opensource\xEF\xBD\x9C>";
-        const std::string hy_e = "<\xEF\xBD\x9Chy_end:opensource\xEF\xBD\x9C>";
-        bool enable_thinking = true;
-        if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
-            const auto& ctk = req["chat_template_kwargs"];
-            if (ctk.contains("enable_thinking") && ctk["enable_thinking"].is_bool()) {
-                enable_thinking = ctk["enable_thinking"].as_bool(true);
-            }
-        }
-        if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
-            const std::string re = req["reasoning_effort"].as_str();
-            if (re == "none" || re == "no_think") enable_thinking = false;
-        }
-        const bool has_tools = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
-        const auto& msgs = req["messages"];
-        size_t first = 0;
-        std::string sys;
-        if (!msgs.arr.empty() && msgs.arr[0]["role"].is_string() &&
-            (msgs.arr[0]["role"].as_str() == "system" || msgs.arr[0]["role"].as_str() == "developer")) {
-            sys = chat_extract_text(msgs.arr[0]["content"]);
-            first = 1;
-        }
-        if (!sys.empty() || has_tools) {
-            sp(hy_s);
-            lit("system");
-            sp(hy_m);
-            lit(sys);
-            if (has_tools) {
-                lit(std::string(sys.empty() ? "" : "\n\n") + "# Tools\n");
-                for (const auto& t : req["tools"].arr) lit(json::dump(t) + "\n");
-            }
-            sp(hy_e);
-        }
-        for (size_t mi = first; mi < msgs.arr.size(); ++mi) {
-            const auto& m = msgs.arr[mi];
-            std::string role = m["role"].as_str();
-            if (role == "developer") role = "system";
-            std::string content = m.contains("content") ? chat_extract_text(m["content"]) : "";
-            sp(hy_s);
+        const auto sp = [&](const char* s) { segs.push_back({s, true}); };
+        const auto lit = [&](const std::string& s) {
+            if (s.empty()) return;
+            if (!segs.empty() && !segs.back().allow_special) segs.back().text += s;
+            else segs.push_back({s, false});
+        };
+        const auto open_turn = [&](const std::string& role) {
+            sp("<\xEF\xBD\x9Chy_start:opensource\xEF\xBD\x9C>");
             lit(role);
-            sp(hy_m);
+            sp("<\xEF\xBD\x9Chy_middle:opensource\xEF\xBD\x9C>");
+        };
+        const auto close_turn = [&]() { sp("<\xEF\xBD\x9Chy_end:opensource\xEF\xBD\x9C>"); };
+        const auto argument = [&](const std::string& key, const std::string& value) {
+            sp("<arg_key:opensource>");
+            lit(key);
+            sp("</arg_key:opensource>");
+            sp("<arg_value:opensource>");
+            lit(value);
+            sp("</arg_value:opensource>");
+        };
+
+        const bool thinking = hy4_flash_thinking_enabled(req);
+        const bool has_tools = req["tools"].is_array() && !req["tools"].arr.empty();
+        const auto& preserve = req["chat_template_kwargs"]["preserved_thinking"];
+        const bool preserve_reasoning = preserve.is_bool() ? preserve.as_bool() : has_tools;
+        const auto& msgs = req["messages"].arr;
+        const auto role_of = [&](size_t i) {
+            const std::string& role = msgs[i]["role"].as_str();
+            return role == "developer" ? std::string("system") : role;
+        };
+
+        const auto tools_prompt = [&]() {
+            lit("# Tools\n\nYou may call one or more functions to assist with the user query."
+                "\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+            bool first = true;
+            for (const auto& tool : req["tools"].arr) {
+                const auto& fn = tool.contains("function") ? tool["function"] : tool;
+                if (fn["defer_loading"].as_bool(false)) continue;
+                if (!first) lit("\n");
+                first = false;
+                std::string schema;
+                for (const auto* member : json::members_in_source_order(fn)) {
+                    if (member->first == "defer_loading" || member->first == "strict") continue;
+                    schema += (schema.empty() ? "" : ", ") + json::escape_str(member->first) + ": " + json::dump_in_source_order(member->second);
+                }
+                lit("{" + schema + "}");
+            }
+            lit("\n</tools>\n\nFor function call returns, you should first print ");
+            sp("<tool_calls:opensource>");
+            lit("\nFor each function call, you should return object like:\n");
+            sp("<tool_call:opensource>");
+            lit("{function-name}");
+            argument("{arg-key-1}", "{arg-value-1}");
+            argument("{arg-key-2}", "{arg-value-2}");
+            lit("...");
+            sp("</tool_call:opensource>");
+            lit("\nAt the end of function call returns, you should print ");
+            sp("</tool_calls:opensource>");
+        };
+        const auto lead_system = [&](const std::string& content) {
+            open_turn("system");
+            if (has_tools) {
+                tools_prompt();
+                if (!content.empty()) lit("\n\n");
+            }
             lit(content);
-            if (role == "assistant" && m.contains("tool_calls") && m["tool_calls"].is_array() && !m["tool_calls"].arr.empty()) {
+            sp("<\xEF\xBD\x9Creasoning_mode:opensource\xEF\xBD\x9C>");
+            lit(thinking ? "reasoning_effort:high" : "reasoning_effort:no_think");
+            close_turn();
+        };
+
+        size_t last_user = msgs.size();
+        for (size_t i = 0; i < msgs.size(); ++i) {
+            if (role_of(i) == "user") last_user = i;
+        }
+        const auto after_last_user = [&](size_t i) { return last_user == msgs.size() || i > last_user; };
+
+        if (msgs.empty() || role_of(0) != "system") lead_system("");
+        std::vector<std::string> call_ids;
+        for (size_t i = 0; i < msgs.size(); ++i) {
+            const auto& m = msgs[i];
+            const std::string role = role_of(i);
+            if (role == "tool") {
+                size_t end = i;
+                while (end < msgs.size() && role_of(end) == "tool") ++end;
+                open_turn("tool");
+                for (const size_t k : hy4_flash_tool_result_order(msgs, i, end, call_ids)) {
+                    sp("<tool_response:opensource>");
+                    lit(hy4_flash_tool_result_text(msgs[k]["content"]));
+                    sp("</tool_response:opensource>");
+                }
+                close_turn();
+                call_ids.clear();
+                i = end - 1;
+                continue;
+            }
+            call_ids.clear();
+            const std::string content = chat_extract_text(m["content"]);
+            if (role == "system" && i == 0) {
+                lead_system(content);
+                continue;
+            }
+            open_turn(role);
+            if (role == "assistant") {
+                sp("<think:opensource>");
+                if (thinking && (preserve_reasoning || after_last_user(i))) {
+                    const std::string& reasoning = m["reasoning"].as_str();
+                    lit(reasoning.empty() ? m["reasoning_content"].as_str() : reasoning);
+                }
+                sp("</think:opensource>");
+            }
+            lit(content);
+            if (role == "assistant" && m["tool_calls"].is_array() && !m["tool_calls"].arr.empty()) {
                 sp("<tool_calls:opensource>");
+                bool ids_complete = true;
                 for (const auto& tc : m["tool_calls"].arr) {
-                    const auto& fn = (tc.contains("function") && tc["function"].is_object()) ? tc["function"] : tc;
-                    if (!fn.contains("name") || !fn["name"].is_string()) continue;
+                    const std::string& id = tc["id"].as_str().empty() ? tc["tool_call_id"].as_str() : tc["id"].as_str();
+                    ids_complete = ids_complete && !id.empty();
+                    call_ids.push_back(id);
+                    const auto& fn = tc["function"].is_object() ? tc["function"] : tc;
+                    if (!fn["name"].is_string()) continue;
                     sp("<tool_call:opensource>");
                     lit(fn["name"].as_str());
-                    if (fn.contains("arguments")) {
-                        json::Value args_obj;
-                        if (fn["arguments"].is_object()) {
-                            args_obj = fn["arguments"];
-                        } else if (fn["arguments"].is_string()) {
-                            try {
-                                args_obj = json::parse(fn["arguments"].as_str());
-                            } catch (...) {}
+                    json::Value args = fn["arguments"];
+                    if (args.is_string()) {
+                        try {
+                            args = json::parse(args.as_str());
+                        } catch (const std::exception&) {
+                            args = json::Value{};
                         }
-                        if (args_obj.is_object()) {
-                            for (const auto& kv : args_obj.obj) {
-                                sp("<arg_key:opensource>");
-                                lit(kv.first);
-                                sp("</arg_key:opensource>");
-                                sp("<arg_value:opensource>");
-                                lit(kv.second.is_string() ? kv.second.as_str() : json::dump(kv.second));
-                                sp("</arg_value:opensource>");
-                            }
-                        }
+                    }
+                    for (const auto* kv : json::members_in_source_order(args)) {
+                        argument(kv->first, kv->second.is_string() ? kv->second.as_str() : json::dump_in_source_order(kv->second));
                     }
                     sp("</tool_call:opensource>");
                 }
                 sp("</tool_calls:opensource>");
+                if (!ids_complete) call_ids.clear();
             }
-            sp(hy_e);
+            close_turn();
         }
-        sp(hy_s);
-        lit("assistant");
-        sp(hy_m);
+        open_turn("assistant");
         sp("<think:opensource>");
-        if (!enable_thinking) sp("</think:opensource>");
+        if (!thinking) sp("</think:opensource>");
         return segs;
     }
 
+    /** Orders the tool results `[begin, end)` by `call_ids`; keeps the message order unless every id matches exactly one result. */
+    static std::vector<size_t> hy4_flash_tool_result_order(
+        const std::vector<json::Value>& msgs, size_t begin, size_t end, const std::vector<std::string>& call_ids) {
+        std::vector<size_t> sent(end - begin);
+        std::iota(sent.begin(), sent.end(), begin);
+        if (call_ids.size() != sent.size()) return sent;
+        std::unordered_map<std::string, size_t> by_id;
+        for (const size_t k : sent) {
+            const auto& key = msgs[k].contains("tool_call_id") ? msgs[k]["tool_call_id"] : msgs[k]["id"];
+            if (!by_id.emplace(key.as_str(), k).second) return sent;
+        }
+        std::vector<size_t> ordered;
+        ordered.reserve(sent.size());
+        for (const auto& id : call_ids) {
+            const auto it = by_id.find(id);
+            if (it == by_id.end()) return sent;
+            ordered.push_back(it->second);
+            by_id.erase(it);
+        }
+        return ordered;
+    }
+
+    /** Returns the text of a Hy4.1-flash tool result, including parts that carry it in an `output` member. */
+    static std::string hy4_flash_tool_result_text(const json::Value& content) {
+        if (!content.is_array()) return chat_extract_text(content);
+        std::string out;
+        for (const auto& part : content.arr) {
+            if (part.is_string()) out += part.as_str();
+            else out += chat_extract_text(part.contains("output") ? part["output"] : part["text"]);
+        }
+        return out;
+    }
+
+    // Qwen2/2.5/3/3.5 ChatML. think_mode: 0 none, 1 Qwen3 (empty think block when disabled),
+    // 2 Qwen3.5 (prompt opens "<think>\n" when enabled).
     static std::vector<ChatSegment> render_chatml_segments(const json::Value& req, int think_mode) {
         std::vector<ChatSegment> segs;
         auto sp = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, true}); };
