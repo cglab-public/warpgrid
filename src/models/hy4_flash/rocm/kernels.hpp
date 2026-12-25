@@ -1,17 +1,19 @@
 #pragma once
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
+#include <cstddef>
 #include <cstdint>
 
 namespace ink {
 struct Qwen4FitqExpertDesc;
 namespace hy4_rocm {
 
-/** Device arrays giving the logical position and KV slot of each packed token row. */
+/** Logical position and KV slot of each packed token row. `d_rope_thw[T, 3]` overrides the rotary position only. */
 struct Hy4Rows {
     const int32_t* d_pos = nullptr;
     const int32_t* d_slot = nullptr;
     int T = 0;
+    const int32_t* d_rope_thw = nullptr;
 };
 
 /** One slot's MLA KV cache: BF16 rows, or FP8 E4M3 rows with `[latent, rope]` scales; `cap > 0` makes it a ring. */
@@ -39,6 +41,7 @@ struct Hy4MlaDims {
     float rope_theta = 1e7f;
     float eps = 1e-5f;
     bool rope_interleaved = true;
+    int rope_sections[3] = {12, 10, 10};
 };
 
 /** RMSNorms rows `[T, H]` with BF16 weight `w`. */
@@ -66,11 +69,11 @@ void launch_hy4_engram_lookup_int4(
     const int32_t* hashes, const uint8_t* qweight, const uint16_t* scale_f16, const __hip_bfloat16* head_norms,
     __hip_bfloat16* out, int T, int heads, int D, int64_t n_rows, float eps, hipStream_t stream);
 
-/** Adds the gated Engram value of `proj[T, hc + 1, H]` into each stream of `hc_res[T, hc, H]`. */
+/** Adds the gated Engram value of `proj[T, hc + 1, H]` into each stream of `hc_res[T, hc, H]`, except where `skip[t]` is set. */
 void launch_hy4_engram_gate_add(
     const __hip_bfloat16* proj, const __hip_bfloat16* proj_b, const __hip_bfloat16* key_norm,
     const __hip_bfloat16* query_norm, const __hip_bfloat16* pre_gamma, const __hip_bfloat16* hc_scales,
-    __hip_bfloat16* hc_res, int T, int hc, int H, float eps, hipStream_t stream);
+    const uint8_t* skip, __hip_bfloat16* hc_res, int T, int hc, int H, float eps, hipStream_t stream);
 
 /** Decodes an input-major FITQ2 matrix `[N, K]` and undoes its input rotation into BF16. */
 void launch_hy4_fitq2_unrotate_bf16(
@@ -158,6 +161,45 @@ void launch_hy4_dfly_logit_correction(
 void launch_hy4_dfly_confidence(
     const __hip_bfloat16* slot_hidden, const __hip_bfloat16* low, const __hip_bfloat16* proj_w,
     const float* proj_bias, float* prob, int H, int rank, hipStream_t stream);
+
+/** BF16 weights of one vision encoder block, matrices in `[out, in]` row-major order. */
+struct Hy4VitBlock {
+    const __hip_bfloat16 *norm1_w, *norm1_b;
+    const __hip_bfloat16 *q_w, *q_b, *k_w, *k_b, *v_w, *v_b, *o_w, *o_b;
+    const __hip_bfloat16 *norm2_w, *norm2_b;
+    const __hip_bfloat16 *fc1_w, *fc1_b, *fc2_w, *fc2_b;
+};
+
+/** Returns the FP32 elements of scratch that one encoder block needs when attention runs `tile_rows` queries at a time. */
+constexpr size_t hy4_vit_scratch_floats(int patches, int hidden, int heads, int intermediate, int tile_rows) {
+    const size_t n = static_cast<size_t>(patches);
+    return n * (4u * static_cast<size_t>(hidden) + static_cast<size_t>(intermediate)) +
+           n * static_cast<size_t>(heads) * static_cast<size_t>(tile_rows);
+}
+
+/** Bilinearly resamples the learned `[edge * edge + 1, H]` grid, without its class row, to `[rows * cols, H]`. */
+void launch_hy4_vit_positions(
+    const __hip_bfloat16* position, float* out, int edge, int rows, int cols, int H, hipStream_t stream);
+
+/** Projects `[N, patch_dim]` patches to `[N, H]` and adds the resampled positions. */
+void launch_hy4_vit_embed(
+    const float* patches, const __hip_bfloat16* w, const __hip_bfloat16* b, const float* positions, float* x,
+    int N, int patch_dim, int H, hipStream_t stream);
+
+/** Applies one pre-norm encoder block to `x[N, H]` in place, with full-image attention in `tile_rows` query tiles. */
+void launch_hy4_vit_block(
+    const Hy4VitBlock& w, float* x, float* scratch, int N, int H, int heads, int intermediate, int tile_rows,
+    float eps, hipStream_t stream);
+
+/** Normalizes, merges 2 by 2 patches, projects to the text width and ends every merged row with `newline`. */
+void launch_hy4_vit_merge(
+    const float* x, const __hip_bfloat16* norm_w, const __hip_bfloat16* proj0_w, const __hip_bfloat16* proj0_b,
+    const __hip_bfloat16* proj2_w, const __hip_bfloat16* proj2_b, const __hip_bfloat16* newline, float* scratch,
+    __hip_bfloat16* out, int patch_rows, int patch_cols, int H, int out_H, float eps, hipStream_t stream);
+
+/** Replaces token embedding `h[t]` with image embedding `image_rows[t]` where that index is not negative. */
+void launch_hy4_image_splice(
+    __hip_bfloat16* h, const int32_t* image_rows, const __hip_bfloat16* image_emb, int T, int H, hipStream_t stream);
 
 }
 }

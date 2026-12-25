@@ -107,15 +107,21 @@ inline bool near_ref(const char* what, const Buf<Bf16>& got, const std::vector<f
     return near_ref(what, In::widen(got.get()), ref, rel);
 }
 
-/** Applies RoPE at `pos` to `x[dim]` in the checkpoint's interleaved pair layout. */
-inline void rope(const float* x, float* y, int dim, int pos, float theta) {
+/** Applies RoPE to `x[64]` in interleaved pair layout, with `thw` axes interleaved over sections 12, 10, 10. */
+inline void rope(const float* x, float* y, int dim, const int32_t* thw, float theta) {
     for (int i = 0; i < dim / 2; ++i) {
-        const double ang = pos * std::pow(static_cast<double>(theta), -2.0 * i / dim);
+        const double ang = thw[i < 30 ? i % 3 : 0] * std::pow(static_cast<double>(theta), -2.0 * i / dim);
         const double c = std::cos(ang);
         const double s = std::sin(ang);
         y[2 * i] = static_cast<float>(x[2 * i] * c - x[2 * i + 1] * s);
         y[2 * i + 1] = static_cast<float>(x[2 * i + 1] * c + x[2 * i] * s);
     }
+}
+
+/** Applies RoPE at the text position `pos`, the same on every axis. */
+inline void rope(const float* x, float* y, int dim, int pos, float theta) {
+    const int32_t thw[3] = {pos, pos, pos};
+    rope(x, y, dim, thw, theta);
 }
 
 /** Device copies of the packed row map. */
@@ -125,7 +131,7 @@ struct RowSet {
     Buf<int32_t> d_pos;
     Buf<int32_t> d_slot;
     RowSet(std::vector<int32_t> p, std::vector<int32_t> s) : pos(p), slot(s), d_pos(p), d_slot(s) {}
-    ink::hy4_rocm::Hy4Rows view() const { return {d_pos.d, d_slot.d, static_cast<int>(pos.size())}; }
+    ink::hy4_rocm::Hy4Rows view() const { return {d_pos.d, d_slot.d, static_cast<int>(pos.size()), nullptr}; }
 };
 
 /** Prints the totals and returns the process exit code. */

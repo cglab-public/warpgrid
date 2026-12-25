@@ -150,8 +150,17 @@ void test_engram_gate_add() {
         }
     }
     launch_hy4_engram_gate_add(
-        proj.d.d, bias.d.d, kn.d.d, qn.d.d, gamma.d.d, scales.d.d, res.d.d, T, hc, H, kEps, nullptr);
+        proj.d.d, bias.d.d, kn.d.d, qn.d.d, gamma.d.d, scales.d.d, nullptr, res.d.d, T, hc, H, kEps, nullptr);
     check("hy4_engram_gate_add_matches_formula", near_ref("engram gate", res.d, r, kBf16Tol));
+
+    In masked(res.h);
+    Buf<uint8_t> skip(std::vector<uint8_t>{1, 0});
+    launch_hy4_engram_gate_add(
+        proj.d.d, bias.d.d, kn.d.d, qn.d.d, gamma.d.d, scales.d.d, skip.d, masked.d.d, T, hc, H, kEps, nullptr);
+    std::copy(res.h.begin(), res.h.begin() + static_cast<long>(hc * sH), r.begin());
+    const auto got = In::widen(masked.d.get());
+    const bool untouched = std::equal(res.h.begin(), res.h.begin() + static_cast<long>(hc * sH), got.begin());
+    check("hy4_engram_gate_skips_image_placeholder_rows", near_ref("engram skip", got, r, kBf16Tol) && untouched);
 }
 
 /** Random FITQ2 streams, scales, and input signs. */
@@ -270,6 +279,45 @@ void test_mla_prep_absorb_unabsorb() {
         ok = near_ref(gated ? "unabsorb gated" : "unabsorb", v, rv, kBf16Tol) && ok;
     }
     check("hy4_mla_unabsorb_v_gate_matches_formula", ok);
+}
+
+void test_mla_three_axis_rope() {
+    Hy4MlaDims dims;
+    dims.heads = 2;
+    dims.rope_theta = 1e4f;
+    const int stride = dims.kv_rank + dims.rope_dim;
+    const int qk = dims.qk_nope + dims.rope_dim;
+    const int T = 4;
+    RowSet rows({20, 21, 22, 23}, {0, 0, 0, 0});
+    const std::vector<int32_t> thw = {15, 16, 15, 15, 16, 19, 15, 17, 18, 25, 25, 25};
+    Buf<int32_t> d_thw(thw);
+    Hy4Rows view = rows.view();
+    view.d_rope_thw = d_thw.d;
+    In kv_a(normal(static_cast<size_t>(T) * stride, 2.0f)), norm(normal(dims.kv_rank, 0.2f, 1.0f));
+    Buf<Bf16> kv(static_cast<size_t>(32) * stride);
+    Buf<Hy4KvView> views(std::vector<Hy4KvView>{{kv.d, nullptr, nullptr, 0}});
+    launch_hy4_mla_prep_kv(kv_a.d.d, norm.d.d, views.d, view, dims, nullptr);
+    std::vector<float> r(kv.n, 0.0f);
+    In q_b(normal(static_cast<size_t>(T) * dims.heads * qk, 1.0f));
+    In kv_b(normal(static_cast<size_t>(dims.heads) * (dims.qk_nope + dims.v_dim) * dims.kv_rank, 0.05f));
+    Buf<Bf16> q_mla(static_cast<size_t>(T) * dims.heads * stride);
+    launch_hy4_mla_absorb_q(q_b.d.d, kv_b.d.d, q_mla.d, view, dims, nullptr);
+    const auto got_q = In::widen(q_mla.get());
+    std::vector<float> rq(static_cast<size_t>(T) * dims.heads * dims.rope_dim), gq(rq.size());
+    for (int t = 0; t < T; ++t) {
+        const float* src = kv_a.h.data() + static_cast<size_t>(t) * stride;
+        float* dst = r.data() + static_cast<size_t>(rows.pos[t]) * stride;
+        dref::rmsnorm_f32(src, norm.h.data(), dst, dims.kv_rank, dims.eps);
+        rope(src + dims.kv_rank, dst + dims.kv_rank, dims.rope_dim, thw.data() + 3 * t, dims.rope_theta);
+        for (int h = 0; h < dims.heads; ++h) {
+            const size_t i = static_cast<size_t>(t) * dims.heads + h;
+            rope(q_b.h.data() + i * qk + dims.qk_nope, rq.data() + i * dims.rope_dim, dims.rope_dim, thw.data() + 3 * t, dims.rope_theta);
+            std::copy_n(got_q.data() + i * stride + dims.kv_rank, dims.rope_dim, gq.data() + i * dims.rope_dim);
+        }
+    }
+    const bool k = near_ref("thw key", kv, r, kBf16Tol);
+    const bool q = near_ref("thw query", gq, rq, kBf16Tol);
+    check("hy4_mla_three_axis_rope_keeps_kv_index", k && q);
 }
 
 void test_mla_attention_modes() {
@@ -645,6 +693,7 @@ int main() {
     test_engram_gate_add();
     test_fitq2_unrotate();
     test_mla_prep_absorb_unabsorb();
+    test_mla_three_axis_rope();
     test_mla_attention_modes();
     test_indexpool();
     test_latent_moe_route();
