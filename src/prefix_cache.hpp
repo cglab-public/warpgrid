@@ -1209,6 +1209,54 @@ inline int max_heavy_prefill_chunks_per_iter(size_t prefilling_count, size_t dec
     return 1;
 }
 
+/**
+ * Limits the prompt tokens that the server reads between two decode steps while a slot is writing. A `limit` of 0, the
+ * value of a model that sets none, changes nothing: prompts then read `chunk` tokens, or `mega_chunk` when that is larger.
+ */
+class PrefillStop {
+public:
+    PrefillStop(int chunk, int mega_chunk, int limit, bool slot_writes)
+        : chunk_(chunk), mega_chunk_(mega_chunk), limit_(limit), writes_(slot_writes) {}
+
+    /** Returns whether a limit applies now. */
+    bool limited() const noexcept { return limit_ > 0 && writes_; }
+
+    /** Returns the largest rest of a prompt that counts as short. */
+    int short_prompt() const noexcept { return limited() ? std::min(chunk_, limit_) : chunk_; }
+
+    /** Returns the largest number of tokens of one model call. */
+    int chunk() const noexcept { return limited() ? short_prompt() : std::max(chunk_, mega_chunk_); }
+
+    /** Returns how many of `tokens` may still be read before the next decode step. */
+    int left(int tokens) const noexcept { return limited() ? std::min(tokens, std::max(0, limit_ - used_)) : tokens; }
+
+    /**
+     * Returns whether a prompt with `rest` unread tokens may read its next chunk now. A long prompt waits for the
+     * `short_tokens` that short prompts still have to read.
+     */
+    bool allows(int rest, int short_tokens) const noexcept {
+        if (!limited()) return true;
+        const int next = std::min(rest, short_prompt());
+        const int reserved = rest > short_prompt() ? short_tokens : 0;
+        return left(next) == next && (reserved == 0 || left(next + reserved) == next + reserved);
+    }
+
+    /** Counts `tokens` that a model call has read. */
+    void read(int tokens) noexcept {
+        if (limited()) used_ += tokens;
+    }
+
+    /** Applies the limit from now on, because a prompt is complete and its slot starts to write. */
+    void slot_writes() noexcept { writes_ = true; }
+
+private:
+    int chunk_;
+    int mega_chunk_;
+    int limit_;
+    int used_ = 0;
+    bool writes_;
+};
+
 inline int compute_common_prefix_pages(
     const std::vector<std::vector<int32_t>>& slot_blocks,
     const int32_t* slots,

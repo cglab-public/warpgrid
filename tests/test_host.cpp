@@ -6607,6 +6607,78 @@ static void test_max_heavy_prefill_chunks_per_iter() {
     EXPECT_EQ(ink::max_heavy_prefill_chunks_per_iter(2, 6), 2);
 }
 
+static void test_prefill_stop_without_limit() {
+    for (bool writes : {false, true}) {
+        ink::PrefillStop stop(2048, 4096, 0, writes);
+        stop.slot_writes();
+        stop.read(1 << 20);
+        EXPECT_TRUE(!stop.limited());
+        EXPECT_EQ(stop.short_prompt(), 2048);
+        EXPECT_EQ(stop.chunk(), 4096);
+        EXPECT_EQ(stop.left(2048), 2048);
+        EXPECT_TRUE(stop.allows(100000, 100000));
+        EXPECT_EQ(ink::PrefillStop(2048, 512, 0, writes).chunk(), 2048);
+    }
+}
+
+static void test_prefill_stop_limits_all_chunks_between_decode_steps() {
+    ink::PrefillStop idle(2048, 2048, 1024, false);
+    EXPECT_TRUE(!idle.limited());
+    EXPECT_EQ(idle.chunk(), 2048);
+    EXPECT_TRUE(idle.allows(6000, 500));
+    idle.read(2048);
+    idle.slot_writes();
+    EXPECT_TRUE(idle.limited());
+    EXPECT_EQ(idle.chunk(), 1024);
+    EXPECT_EQ(idle.left(4096), 1024);
+
+    ink::PrefillStop stop(2048, 4096, 1024, true);
+    EXPECT_EQ(stop.short_prompt(), 1024);
+    EXPECT_EQ(stop.chunk(), 1024);
+    EXPECT_TRUE(!stop.allows(6000, 1));
+    EXPECT_TRUE(stop.allows(300, 300));
+    stop.read(300);
+    EXPECT_EQ(stop.left(2048), 724);
+    EXPECT_TRUE(!stop.allows(6000, 0));
+    EXPECT_TRUE(!stop.allows(725, 725));
+    EXPECT_TRUE(stop.allows(724, 724));
+    stop.read(724);
+    EXPECT_EQ(stop.left(1), 0);
+    EXPECT_TRUE(!stop.allows(1, 1));
+
+    EXPECT_EQ(ink::PrefillStop(2048, 2048, 4096, true).chunk(), 2048);
+    ink::PrefillStop two(2048, 2048, 4096, true);
+    EXPECT_TRUE(two.allows(6000, 0));
+    two.read(2048);
+    EXPECT_TRUE(two.allows(6000, 0));
+    EXPECT_TRUE(!two.allows(6000, 1));
+    two.read(2048);
+    EXPECT_TRUE(!two.allows(6000, 0));
+}
+
+static void test_prefill_stop_reads_every_waiting_prompt() {
+    constexpr int kLimit = 1024;
+    std::vector<int> rest = {9000, 700, 5000, 700, 1024, 1};
+    int rounds = 0;
+    while (std::any_of(rest.begin(), rest.end(), [](int r) { return r > 0; })) {
+        ink::PrefillStop stop(2048, 4096, kLimit, true);
+        int read = 0;
+        for (int& r : rest) {
+            int short_tokens = 0;
+            for (int other : rest) short_tokens += other <= stop.short_prompt() ? other : 0;
+            if (r == 0 || !stop.allows(r, short_tokens)) continue;
+            const int n = std::min(r, stop.chunk());
+            stop.read(n);
+            read += n;
+            r -= n;
+        }
+        EXPECT_TRUE(read > 0 && read <= kLimit);
+        if (++rounds == 4) EXPECT_TRUE(rest[1] + rest[3] + rest[4] + rest[5] == 0);
+        if (read == 0 || rounds > 100) break;
+    }
+    EXPECT_TRUE(rounds <= 20);
+}
+
 static void test_compute_common_prefix_pages() {
     std::vector<std::vector<int32_t>> slot_blocks(4);
     for (int p = 0; p < 12; ++p) {
@@ -18684,6 +18756,9 @@ int main(int argc, char** argv) {
     run_test("test_dashboard_html_shell_and_zero_cdn", test_dashboard_html_shell_and_zero_cdn);
     run_test("test_dashboard_public_endpoint_policy", test_dashboard_public_endpoint_policy);
     run_test("test_max_heavy_prefill_chunks_per_iter", test_max_heavy_prefill_chunks_per_iter);
+    run_test("test_prefill_stop_without_limit", test_prefill_stop_without_limit);
+    run_test("test_prefill_stop_limits_all_chunks_between_decode_steps", test_prefill_stop_limits_all_chunks_between_decode_steps);
+    run_test("test_prefill_stop_reads_every_waiting_prompt", test_prefill_stop_reads_every_waiting_prompt);
     run_test("test_compute_common_prefix_pages", test_compute_common_prefix_pages);
     run_test("test_qwen4_config_and_chatml", test_qwen4_config_and_chatml);
     run_test("test_qwen4_added_controls_and_thinking_switch", test_qwen4_added_controls_and_thinking_switch);
