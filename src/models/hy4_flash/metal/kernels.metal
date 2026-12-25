@@ -1,0 +1,1518 @@
+#include <metal_stdlib>
+#include "quant_skeleton.metal"
+using namespace metal;
+
+constant uint kHy4Fitq2Code [[function_constant(21)]];
+constant constexpr uint kHy4MaxHc = 4u;
+constant constexpr uint kHy4KvRank = 512u;
+constant constexpr uint kHy4KvStride = 576u;
+constant constexpr uint kHy4IdxDim = 128u;
+
+struct Hy4IhcParams { uint T; uint hc; uint H; float magnitude; float hc_eps; float norm_eps; };
+struct Hy4EmbedParams { uint T; uint hc; uint H; uint vocab; };
+struct Hy4EngramNormParams { uint T; uint heads; uint D; float eps; };
+struct Hy4EngramGateParams { uint T; uint hc; uint H; uint heads; float eps; };
+struct Hy4KvPrepParams { uint T; uint kv_rank; uint rope_dim; uint kv_cap; uint rope_interleaved; float eps; };
+struct Hy4AbsorbParams { uint T; uint heads; uint qk_nope; uint rope_dim; uint v_dim; uint kv_rank; uint rope_interleaved; };
+struct Hy4SwaAttnParams { uint T; uint heads; uint kv_rank; uint rope_dim; uint kv_cap; uint window; float softmax_scale; };
+struct Hy4SparseAttnParams { uint T; uint heads; uint kv_rank; uint rope_dim; uint kv_cap; uint sparse_k; float softmax_scale; };
+struct Hy4UnabsorbParams { uint T; uint heads; uint qk_nope; uint v_dim; uint kv_rank; uint gated; };
+struct Hy4IdxTokenParams { uint T; uint D; uint token_cap; float eps; };
+struct Hy4IdxPoolParams { uint T; uint R; uint D; uint rope_dim; uint token_cap; uint max_groups; float eps; };
+struct Hy4IdxScoreParams { uint T; uint heads; uint D; uint R; uint max_groups; };
+struct Hy4IdxRopeParams { uint T; uint heads; uint D; uint rope_dim; };
+struct Hy4IdxTopkParams { uint T; uint R; uint candidate_topk; uint max_groups; };
+struct Hy4RouteParams { uint T; uint E; uint K; uint norm_topk; float scale; };
+struct Hy4MoeGuParams { uint T; uint K_top; uint D; uint inter; uint dn_rot_in; float swiglu_limit; };
+struct Hy4MoeMidParams { uint slots; uint inter; uint dn_rot_in; float swiglu_limit; };
+struct Hy4MoeReduceParams { uint T; uint K_top; uint D; };
+struct Hy4SwigluParams { uint n; float limit; };
+struct Hy4FusionPrepParams { uint G; uint Q; uint H; float eps; };
+struct Hy4FusionAddParams { uint G; uint Q; uint H; uint fuse012; };
+struct Hy4ReuseIndexParams { uint Q; uint topk_len; uint local_window; int anchor_pos; };
+struct Hy4ReuseAttnParams { uint Q; uint heads; uint kv_rank; uint rope_dim; int anchor_pos; uint reuse_k; float softmax_scale; };
+struct Hy4LcPrepParams { uint G; uint H; uint vocab; float eps; };
+struct Hy4LcOutParams { uint G; uint rank; uint vocab; float lc_scale; };
+struct Hy4ConfidenceParams { uint G; uint H; uint rank; uint with_lc; float bias; float lc_scale; };
+struct Hy4VitEmbedParams { uint rows; uint cols; uint patch_dim; uint H; uint edge; };
+struct Hy4VitNormParams { uint n; uint H; float eps; };
+struct Hy4VitLinearParams { uint n; uint in; uint out; };
+struct Hy4VitAttnParams { uint n; uint heads; uint head_dim; uint first_query; };
+struct Hy4VitSizeParams { uint n; };
+struct Hy4VitGatherParams { uint rows; uint cols; uint H; uint merge; float eps; };
+struct Hy4VitRowsParams { uint rows; uint cols; uint H; };
+struct Hy4SpliceParams { uint T; uint hc; uint H; };
+struct Hy4LinearParams { uint M; uint N; uint K; float unit; float centre; uint out_fp32; };
+struct Hy4NormParams { uint T; uint H; float eps; };
+
+/** Descriptor of one routed expert, laid out as `ink::Qwen4FitqExpertDesc`. */
+struct Hy4ExpertDesc {
+    ulong gu_streams_off;
+    ulong gu_srow_off;
+    ulong gu_osigns_off;
+    uint gu_code_id;
+    uint gu_W;
+    float gu_unit;
+    float gu_centre;
+    ulong dn_streams_off;
+    ulong dn_srow_off;
+    ulong dn_osigns_off;
+    ulong dn_isigns_off;
+    uint dn_code_id;
+    uint dn_W;
+    float dn_unit;
+    float dn_centre;
+};
+
+inline float4 hy4_load4(device const bfloat* p, uint i4) {
+    return float4(reinterpret_cast<device const bfloat4*>(p)[i4]);
+}
+
+inline void hy4_store4(device bfloat* p, uint i4, float4 v) {
+    reinterpret_cast<device bfloat4*>(p)[i4] = bfloat4(v);
+}
+
+/** Sums one value per thread over the threadgroup. `s` needs one slot per simdgroup and is free to reuse afterwards. */
+inline float hy4_tg_sum(float v, threadgroup float* s, uint sg, uint n_sg) {
+    s[sg] = simd_sum(v);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint i = 0u; i < n_sg; ++i) total += s[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
+
+inline float hy4_tg_max(float v, threadgroup float* s, uint sg, uint n_sg) {
+    s[sg] = simd_max(v);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float top = s[0];
+    for (uint i = 1u; i < n_sg; ++i) top = max(top, s[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return top;
+}
+
+/** Sum of squares of `n` BF16 values, shared by all threads of the group. `n` is a multiple of 4. */
+inline float hy4_sq_sum(device const bfloat* x, uint n, uint tid, uint tpg, threadgroup float* s, uint sg, uint n_sg) {
+    float sq = 0.0f;
+    for (uint i = tid; i < (n >> 2u); i += tpg) {
+        const float4 v = hy4_load4(x, i);
+        sq += dot(v, v);
+    }
+    return hy4_tg_sum(sq, s, sg, n_sg);
+}
+
+inline float hy4_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
+inline float4 hy4_silu(float4 x) { return x / (1.0f + exp(-x)); }
+
+inline float4 hy4_clamped_swiglu(float4 g, float4 u, float limit) {
+    if (limit > 0.0f) {
+        g = min(g, limit);
+        u = clamp(u, -limit, limit);
+    }
+    return hy4_silu(g) * u;
+}
+
+/** Rotates one pair by the angle of its axis. */
+inline float2 hy4_rope_pair(float2 v, uint i, device const float* inv_freq, device const uchar* axes, device const int* thw) {
+    const float ang = float(thw[axes[i]]) * inv_freq[i];
+    float c;
+    const float s = sincos(ang, c);
+    return float2(v.x * c - v.y * s, v.y * c + v.x * s);
+}
+
+/** Decodes FP8 E4M3 bytes to values that are 256 times too small, which the caller folds into the scale. */
+inline float4 hy4_e4m3_div256(uchar4 b) {
+    const ushort4 w = ushort4(b);
+    return float4(as_type<half4>(ushort4(((w & 0x80u) << 8u) | ((w & 0x7Fu) << 7u))));
+}
+
+/** Encodes finite values to the nearest FP8 E4M3 bytes, ties to even, saturating at 448. */
+inline uchar4 hy4_to_e4m3(float4 v) {
+    const float4 a = min(fabs(v), 448.0f);
+    const uint4 bits = as_type<uint4>(a);
+    const uint4 normal = ((bits + 0x7FFFFu + ((bits >> 20u) & 1u)) >> 20u) - 960u;
+    const uint4 tiny = uint4(rint(a * 512.0f));
+    const uint4 sign = select(uint4(0u), uint4(0x80u), v < 0.0f);
+    return uchar4(sign | select(normal, tiny, a < 0.015625f));
+}
+
+/** Repeats each token embedding over the hyper-connection lanes. */
+kernel void hy4_embed_ihc_bf16(
+    device const int* tokens [[buffer(0)]],
+    device const bfloat* embed [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant Hy4EmbedParams& p [[buffer(3)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    if (t >= p.T) return;
+    const uint id = min(uint(max(tokens[t], 0)), p.vocab - 1u);
+    device const bfloat* src = embed + ulong(id) * p.H;
+    device bfloat* dst = out + ulong(t) * p.hc * p.H;
+    for (uint i = tid; i < (p.H >> 2u); i += tpg) {
+        const bfloat4 v = reinterpret_cast<device const bfloat4*>(src)[i];
+        for (uint c = 0u; c < p.hc; ++c) reinterpret_cast<device bfloat4*>(dst + c * p.H)[i] = v;
+    }
+}
+
+/** Overwrites all lanes of image rows with their projected image embedding. Rows with a negative index are kept. */
+kernel void hy4_splice_image_rows_bf16(
+    device const int* image_rows [[buffer(0)]],
+    device const bfloat* embeds [[buffer(1)]],
+    device bfloat* residual [[buffer(2)]],
+    constant Hy4SpliceParams& p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tptg [[threads_per_threadgroup]])
+{
+    if (tg.y >= p.T || tg.x >= p.hc || image_rows[tg.y] < 0) return;
+    const uint tpg = tptg.x * tptg.y;
+    device const bfloat4* src = reinterpret_cast<device const bfloat4*>(embeds + ulong(image_rows[tg.y]) * p.H);
+    device bfloat4* dst = reinterpret_cast<device bfloat4*>(residual + (ulong(tg.y) * p.hc + tg.x) * p.H);
+    for (uint i = tid; i < (p.H >> 2u); i += tpg) dst[i] = src[i];
+}
+
+/** Scales `sum(gates[c] * x[c])` to unit RMS times `norm` and writes BF16. */
+inline void hy4_ihc_merge_norm(
+    device const bfloat* x, thread const float* gates, device const bfloat* norm, device bfloat* out, uint hc, uint H, float eps,
+    threadgroup float4* merged, threadgroup float* s, uint tid, uint tpg, uint sg, uint n_sg)
+{
+    float sq = 0.0f;
+    for (uint i = tid; i < (H >> 2u); i += tpg) {
+        float4 y = float4(0.0f);
+        for (uint c = 0u; c < hc; ++c) y += gates[c] * hy4_load4(x + c * H, i);
+        merged[i] = y;
+        sq += dot(y, y);
+    }
+    const float inv = rsqrt(hy4_tg_sum(sq, s, sg, n_sg) / float(H) + eps);
+    for (uint i = tid; i < (H >> 2u); i += tpg) hy4_store4(out, i, merged[i] * inv * hy4_load4(norm, i));
+}
+
+/** Projects the unit-RMS lanes of one row on `rows` FP32 mixing vectors. */
+inline void hy4_ihc_mix(
+    device const bfloat* x, device const float* fn, uint rows, uint flat, float eps, thread float* mixed,
+    threadgroup float* s, uint tid, uint tpg, uint sg, uint n_sg)
+{
+    float sq = 0.0f;
+    float acc[2u * kHy4MaxHc] = {0.0f};
+    for (uint i = tid; i < (flat >> 2u); i += tpg) {
+        const float4 v = hy4_load4(x, i);
+        sq += dot(v, v);
+        for (uint m = 0u; m < rows; ++m) acc[m] += dot(v, reinterpret_cast<device const float4*>(fn + ulong(m) * flat)[i]);
+    }
+    const float inv = rsqrt(hy4_tg_sum(sq, s, sg, n_sg) / float(flat) + eps);
+    for (uint m = 0u; m < rows; ++m) s[m * n_sg + sg] = simd_sum(acc[m]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint m = 0u; m < rows; ++m) {
+        float total = 0.0f;
+        for (uint i = 0u; i < n_sg; ++i) total += s[m * n_sg + i];
+        mixed[m] = total * inv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+/** Merges the lanes of each row into the normalized sublayer input and stores the gates for the sublayer output. */
+kernel void hy4_ihc_pre_norm_bf16(
+    device const bfloat* residual [[buffer(0)]],
+    device const float* hc_fn [[buffer(1)]],
+    device const float* hc_scale [[buffer(2)]],
+    device const float* hc_base [[buffer(3)]],
+    device const bfloat* norm [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    device float* post [[buffer(6)]],
+    constant Hy4IhcParams& p [[buffer(7)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[2u * kHy4MaxHc * 32u];
+    threadgroup float4 merged[1024];
+    if (t >= p.T || p.hc > kHy4MaxHc) return;
+    const uint flat = p.hc * p.H;
+    device const bfloat* x = residual + ulong(t) * flat;
+    float mixed[2u * kHy4MaxHc];
+    hy4_ihc_mix(x, hc_fn, 2u * p.hc, flat, p.norm_eps, mixed, s, tid, tpg, sg, n_sg);
+    float pre[kHy4MaxHc];
+    for (uint c = 0u; c < p.hc; ++c) pre[c] = hy4_sigmoid(mixed[c] * hc_scale[0] + hc_base[c]) + p.hc_eps;
+    if (tid < p.hc) post[t * p.hc + tid] = p.magnitude * hy4_sigmoid(mixed[p.hc + tid] * hc_scale[1] + hc_base[p.hc + tid]) + p.hc_eps;
+    hy4_ihc_merge_norm(x, pre, norm, out + ulong(t) * p.H, p.hc, p.H, p.norm_eps, merged, s, tid, tpg, sg, n_sg);
+}
+
+/** Merges the lanes of each row with the head gates and applies the final norm. */
+kernel void hy4_ihc_head_norm_bf16(
+    device const bfloat* residual [[buffer(0)]],
+    device const float* fn [[buffer(1)]],
+    device const float* scale [[buffer(2)]],
+    device const float* base [[buffer(3)]],
+    device const bfloat* norm [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    constant Hy4IhcParams& p [[buffer(6)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[2u * kHy4MaxHc * 32u];
+    threadgroup float4 merged[1024];
+    if (t >= p.T || p.hc > kHy4MaxHc) return;
+    const uint flat = p.hc * p.H;
+    device const bfloat* x = residual + ulong(t) * flat;
+    float mixed[2u * kHy4MaxHc];
+    hy4_ihc_mix(x, fn, p.hc, flat, p.norm_eps, mixed, s, tid, tpg, sg, n_sg);
+    float pre[kHy4MaxHc];
+    for (uint c = 0u; c < p.hc; ++c) pre[c] = hy4_sigmoid(mixed[c] * scale[0] + base[c]) + p.hc_eps;
+    hy4_ihc_merge_norm(x, pre, norm, out + ulong(t) * p.H, p.hc, p.H, p.norm_eps, merged, s, tid, tpg, sg, n_sg);
+}
+
+/** Normalizes a sublayer output and adds it to every lane with the stored gates. */
+kernel void hy4_rmsnorm_ihc_post_bf16(
+    device const bfloat* sub_out [[buffer(0)]],
+    device const bfloat* norm [[buffer(1)]],
+    device const float* post [[buffer(2)]],
+    device bfloat* residual [[buffer(3)]],
+    constant Hy4IhcParams& p [[buffer(4)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[32];
+    if (t >= p.T) return;
+    device const bfloat* x = sub_out + ulong(t) * p.H;
+    const float inv = rsqrt(hy4_sq_sum(x, p.H, tid, tpg, s, sg, n_sg) / float(p.H) + p.norm_eps);
+    for (uint i = tid; i < (p.H >> 2u); i += tpg) {
+        const float4 y = hy4_load4(x, i) * inv * hy4_load4(norm, i);
+        for (uint c = 0u; c < p.hc; ++c) {
+            device bfloat* r = residual + (ulong(t) * p.hc + c) * p.H;
+            hy4_store4(r, i, hy4_load4(r, i) + post[t * p.hc + c] * y);
+        }
+    }
+}
+
+/** Applies RMSNorm with a weight to each BF16 row. Input and output may be the same buffer. */
+kernel void hy4_rmsnorm_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* norm [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant Hy4NormParams& p [[buffer(3)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[32];
+    if (t >= p.T) return;
+    device const bfloat* row = x + ulong(t) * p.H;
+    const float inv = rsqrt(hy4_sq_sum(row, p.H, tid, tpg, s, sg, n_sg) / float(p.H) + p.eps);
+    for (uint i = tid; i < (p.H >> 2u); i += tpg) hy4_store4(out + ulong(t) * p.H, i, hy4_load4(row, i) * inv * hy4_load4(norm, i));
+}
+
+/** Applies RMSNorm with a weight to each BF16 row and adds the result to `residual`. */
+kernel void hy4_rmsnorm_add_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* norm [[buffer(1)]],
+    device bfloat* residual [[buffer(2)]],
+    constant Hy4NormParams& p [[buffer(3)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[32];
+    if (t >= p.T) return;
+    device const bfloat* row = x + ulong(t) * p.H;
+    device bfloat* r = residual + ulong(t) * p.H;
+    const float inv = rsqrt(hy4_sq_sum(row, p.H, tid, tpg, s, sg, n_sg) / float(p.H) + p.eps);
+    for (uint i = tid; i < (p.H >> 2u); i += tpg) hy4_store4(r, i, hy4_load4(r, i) + hy4_load4(row, i) * inv * hy4_load4(norm, i));
+}
+
+/** Adds two BF16 vectors element by element into the first. */
+kernel void hy4_add_bf16(
+    device bfloat4* x [[buffer(0)]],
+    device const bfloat4* y [[buffer(1)]],
+    constant Hy4VitSizeParams& p [[buffer(2)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i < (p.n >> 2u)) x[i] = bfloat4(float4(x[i]) + float4(y[i]));
+}
+
+/** Rounds FP32 values to BF16. */
+kernel void hy4_f32_to_bf16(
+    device const float4* x [[buffer(0)]],
+    device bfloat4* y [[buffer(1)]],
+    constant Hy4VitSizeParams& p [[buffer(2)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i < (p.n >> 2u)) y[i] = bfloat4(x[i]);
+}
+
+/** Copies BF16 rows selected by `rows` into consecutive output rows. Negative rows are skipped. */
+kernel void hy4_gather_rows_bf16(
+    device const int* rows [[buffer(0)]],
+    device const bfloat* x [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant Hy4NormParams& p [[buffer(3)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    if (t >= p.T || rows[t] < 0) return;
+    device const bfloat4* src = reinterpret_cast<device const bfloat4*>(x + ulong(rows[t]) * p.H);
+    device bfloat4* dst = reinterpret_cast<device bfloat4*>(out + ulong(t) * p.H);
+    for (uint i = tid; i < (p.H >> 2u); i += tpg) dst[i] = src[i];
+}
+
+/** Applies each hash head's RMSNorm to its embedding row. */
+kernel void hy4_engram_norm_rows_bf16(
+    device const bfloat* rows [[buffer(0)]],
+    device const bfloat* norms [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant Hy4EngramNormParams& p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tptg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[32];
+    if (tg.x >= p.heads || tg.y >= p.T) return;
+    const uint tpg = tptg.x * tptg.y;
+    const ulong off = (ulong(tg.y) * p.heads + tg.x) * p.D;
+    const float inv = rsqrt(hy4_sq_sum(rows + off, p.D, tid, tpg, s, sg, n_sg) / float(p.D) + p.eps);
+    for (uint i = tid; i < (p.D >> 2u); i += tpg) hy4_store4(out + off, i, hy4_load4(rows + off, i) * inv * hy4_load4(norms + tg.x * p.D, i));
+}
+
+/**
+ * Adds the gated Engram value to every lane. `proj` holds the lane keys followed by the value of each row.
+ * Rows without any hash bucket keep their residual.
+ */
+kernel void hy4_engram_gate_add_bf16(
+    device const bfloat* proj [[buffer(0)]],
+    device const bfloat* bias [[buffer(1)]],
+    device const bfloat* key_norm [[buffer(2)]],
+    device const bfloat* query_norm [[buffer(3)]],
+    device const bfloat* pre_gamma [[buffer(4)]],
+    device const bfloat* hc_scales [[buffer(5)]],
+    device const int* hashes [[buffer(6)]],
+    device bfloat* residual [[buffer(7)]],
+    constant Hy4EngramGateParams& p [[buffer(8)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[32];
+    if (t >= p.T) return;
+    bool live = false;
+    for (uint h = 0u; h < p.heads; ++h) live = live || hashes[ulong(t) * p.heads + h] >= 0;
+    if (!live) return;
+    const uint H4 = p.H >> 2u;
+    const float inv_h = 1.0f / float(p.H);
+    device const bfloat* row = proj + ulong(t) * (p.hc + 1u) * p.H;
+    device const bfloat* value = row + p.hc * p.H;
+    device const bfloat* value_bias = bias + p.hc * p.H;
+    float vv = 0.0f;
+    for (uint i = tid; i < H4; i += tpg) {
+        const float4 v = hy4_load4(value, i) + hy4_load4(value_bias, i);
+        vv += dot(v, v);
+    }
+    const float v_inv = rsqrt(hy4_tg_sum(vv, s, sg, n_sg) * inv_h + p.eps);
+    for (uint c = 0u; c < p.hc; ++c) {
+        const uint o = c * p.H;
+        device bfloat* r = residual + ulong(t) * p.hc * p.H + o;
+        float kk = 0.0f, qq = 0.0f, kq = 0.0f;
+        for (uint i = tid; i < H4; i += tpg) {
+            const float4 k = hy4_load4(row + o, i) + hy4_load4(bias + o, i);
+            const float4 q = hy4_load4(r, i);
+            kk += dot(k, k);
+            qq += dot(q, q);
+            kq += dot(k * hy4_load4(key_norm + o, i), q * hy4_load4(query_norm + o, i));
+        }
+        kk = hy4_tg_sum(kk, s, sg, n_sg);
+        qq = hy4_tg_sum(qq, s, sg, n_sg);
+        kq = hy4_tg_sum(kq, s, sg, n_sg);
+        const float score = kq * rsqrt(kk * inv_h + p.eps) * rsqrt(qq * inv_h + p.eps) * sqrt(inv_h);
+        const float gate = hy4_sigmoid(copysign(sqrt(max(fabs(score), 1e-6f)), score));
+        for (uint i = tid; i < H4; i += tpg) {
+            const float4 v = (hy4_load4(value, i) + hy4_load4(value_bias, i)) * v_inv * hy4_load4(pre_gamma, i);
+            hy4_store4(r, i, hy4_load4(r, i) + (gate + hy4_load4(hc_scales + o, i)) * v);
+        }
+    }
+}
+
+/** Normalizes the latent part of one KV row and rotates its positional part into `y`, one `float4` per slot. */
+inline void hy4_kv_row(
+    device const bfloat* x, device const bfloat* norm, device const float* inv_freq, device const uchar* axes, device const int* thw,
+    constant Hy4KvPrepParams& p, threadgroup float4* y, threadgroup float* s, uint tid, uint tpg, uint sg, uint n_sg)
+{
+    const uint r4 = p.kv_rank >> 2u;
+    const float inv = rsqrt(hy4_sq_sum(x, p.kv_rank, tid, tpg, s, sg, n_sg) / float(p.kv_rank) + p.eps);
+    for (uint i = tid; i < r4; i += tpg) y[i] = hy4_load4(x, i) * inv * hy4_load4(norm, i);
+    device const bfloat* pe = x + p.kv_rank;
+    if (p.rope_interleaved != 0u) {
+        for (uint i = tid; i < (p.rope_dim >> 2u); i += tpg) {
+            const float4 v = hy4_load4(pe, i);
+            y[r4 + i] = float4(hy4_rope_pair(v.xy, 2u * i, inv_freq, axes, thw), hy4_rope_pair(v.zw, 2u * i + 1u, inv_freq, axes, thw));
+        }
+    } else {
+        threadgroup float* yf = reinterpret_cast<threadgroup float*>(y + r4);
+        const uint half_dim = p.rope_dim >> 1u;
+        for (uint i = tid; i < half_dim; i += tpg) {
+            const float2 v = hy4_rope_pair(float2(float(pe[i]), float(pe[half_dim + i])), i, inv_freq, axes, thw);
+            yf[i] = v.x;
+            yf[half_dim + i] = v.y;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+/** Writes BF16 KV rows at `pos % kv_cap` of their slot. */
+kernel void hy4_mla_prep_kv_rope_bf16(
+    device const bfloat* kv_a [[buffer(0)]],
+    device const bfloat* norm [[buffer(1)]],
+    device const float* inv_freq [[buffer(2)]],
+    device const uchar* axes [[buffer(3)]],
+    device const int* thw [[buffer(4)]],
+    device const int* pos [[buffer(5)]],
+    device const int* slot [[buffer(6)]],
+    device bfloat* kv [[buffer(7)]],
+    constant Hy4KvPrepParams& p [[buffer(8)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[32];
+    threadgroup float4 y[kHy4KvStride / 4u];
+    const uint stride = p.kv_rank + p.rope_dim;
+    if (t >= p.T || stride > kHy4KvStride) return;
+    hy4_kv_row(kv_a + ulong(t) * stride, norm, inv_freq, axes, thw + 3u * t, p, y, s, tid, tpg, sg, n_sg);
+    device bfloat* dst = kv + (ulong(slot[t]) * p.kv_cap + uint(pos[t]) % p.kv_cap) * stride;
+    for (uint i = tid; i < (stride >> 2u); i += tpg) hy4_store4(dst, i, y[i]);
+}
+
+/** Writes FP8 KV rows with one scale for the latent part and one for the positional part. */
+kernel void hy4_mla_prep_kv_rope_fp8(
+    device const bfloat* kv_a [[buffer(0)]],
+    device const bfloat* norm [[buffer(1)]],
+    device const float* inv_freq [[buffer(2)]],
+    device const uchar* axes [[buffer(3)]],
+    device const int* thw [[buffer(4)]],
+    device const int* pos [[buffer(5)]],
+    device const int* slot [[buffer(6)]],
+    device uchar4* kv [[buffer(7)]],
+    device float* scales [[buffer(8)]],
+    constant Hy4KvPrepParams& p [[buffer(9)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[32];
+    threadgroup float4 y[kHy4KvStride / 4u];
+    const uint stride4 = (p.kv_rank + p.rope_dim) >> 2u;
+    if (t >= p.T || stride4 > kHy4KvStride / 4u) return;
+    const uint r4 = p.kv_rank >> 2u;
+    hy4_kv_row(kv_a + ulong(t) * stride4 * 4u, norm, inv_freq, axes, thw + 3u * t, p, y, s, tid, tpg, sg, n_sg);
+    float top_c = 0.0f, top_pe = 0.0f;
+    for (uint i = tid; i < stride4; i += tpg) {
+        const float4 a = fabs(y[i]);
+        const float m = max(max(a.x, a.y), max(a.z, a.w));
+        if (i < r4) top_c = max(top_c, m);
+        else top_pe = max(top_pe, m);
+    }
+    const float sc = hy4_tg_max(top_c, s, sg, n_sg) / 448.0f;
+    const float sp = hy4_tg_max(top_pe, s, sg, n_sg) / 448.0f;
+    const ulong row = ulong(slot[t]) * p.kv_cap + uint(pos[t]) % p.kv_cap;
+    if (tid == 0u) {
+        scales[row * 2u] = sc;
+        scales[row * 2u + 1u] = sp;
+    }
+    const float inv_c = sc > 0.0f ? 1.0f / sc : 0.0f;
+    const float inv_p = sp > 0.0f ? 1.0f / sp : 0.0f;
+    for (uint i = tid; i < stride4; i += tpg) kv[row * stride4 + i] = hy4_to_e4m3(y[i] * (i < r4 ? inv_c : inv_p));
+}
+
+/** Maps query heads into the KV latent space with the key half of `kv_b_proj` and rotates their positional part. */
+kernel void hy4_mla_absorb_q_rope_bf16(
+    device const bfloat* q_b [[buffer(0)]],
+    device const bfloat* kv_b [[buffer(1)]],
+    device const float* inv_freq [[buffer(2)]],
+    device const uchar* axes [[buffer(3)]],
+    device const int* thw [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    constant Hy4AbsorbParams& p [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tptg [[threads_per_threadgroup]])
+{
+    if (tg.x >= p.heads || tg.y >= p.T) return;
+    const uint tpg = tptg.x * tptg.y;
+    const ulong th = ulong(tg.y) * p.heads + tg.x;
+    device const bfloat* q = q_b + th * (p.qk_nope + p.rope_dim);
+    device const bfloat* w = kv_b + ulong(tg.x) * (p.qk_nope + p.v_dim) * p.kv_rank;
+    device bfloat* dst = out + th * (p.kv_rank + p.rope_dim);
+    for (uint r = tid; r < (p.kv_rank >> 2u); r += tpg) {
+        float4 acc = float4(0.0f);
+        for (uint d = 0u; d < p.qk_nope; d += 4u) {
+            const float4 qv = hy4_load4(q, d >> 2u);
+            device const bfloat* wd = w + ulong(d) * p.kv_rank;
+            acc += qv.x * hy4_load4(wd, r) + qv.y * hy4_load4(wd + p.kv_rank, r) + qv.z * hy4_load4(wd + 2u * p.kv_rank, r) +
+                   qv.w * hy4_load4(wd + 3u * p.kv_rank, r);
+        }
+        hy4_store4(dst, r, acc);
+    }
+    const uint half_dim = p.rope_dim >> 1u;
+    device const bfloat* pe = q + p.qk_nope;
+    device bfloat* dst_pe = dst + p.kv_rank;
+    for (uint i = tid; i < half_dim; i += tpg) {
+        const uint a = p.rope_interleaved != 0u ? 2u * i : i;
+        const uint b = p.rope_interleaved != 0u ? 2u * i + 1u : half_dim + i;
+        const float2 v = hy4_rope_pair(float2(float(pe[a]), float(pe[b])), i, inv_freq, axes, thw + 3u * tg.y);
+        dst_pe[a] = bfloat(v.x);
+        dst_pe[b] = bfloat(v.y);
+    }
+}
+
+/** Maps attention latents to value heads with the value half of `kv_b_proj` and applies the output gate. */
+kernel void hy4_mla_unabsorb_v_gate_bf16(
+    device const bfloat* lat [[buffer(0)]],
+    device const bfloat* kv_b [[buffer(1)]],
+    device const bfloat* gate [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    constant Hy4UnabsorbParams& p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    if (tg.x >= p.heads || tg.y >= p.T || p.kv_rank != kHy4KvRank) return;
+    const ulong th = ulong(tg.y) * p.heads + tg.x;
+    device const bfloat* w = kv_b + (ulong(tg.x) * (p.qk_nope + p.v_dim) + p.qk_nope) * p.kv_rank;
+    float4 x[4];
+    for (uint i = 0u; i < 4u; ++i) x[i] = hy4_load4(lat + th * p.kv_rank, i * 32u + lane);
+    for (uint v = sg; v < p.v_dim; v += n_sg) {
+        float acc = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) acc += dot(x[i], hy4_load4(w + ulong(v) * p.kv_rank, i * 32u + lane));
+        acc = simd_sum(acc);
+        if (lane == 0u) {
+            if (p.gated != 0u) acc *= hy4_sigmoid(float(gate[th * p.v_dim + v]));
+            out[th * p.v_dim + v] = bfloat(acc);
+        }
+    }
+}
+
+/** One lane's share of a 576-wide KV row or query: sixteen latent values and two positional ones. */
+struct Hy4KvLane {
+    float4 c[4];
+    float2 pe;
+};
+
+inline Hy4KvLane hy4_kv_lane_bf16(device const bfloat* row, uint lane) {
+    Hy4KvLane k;
+    for (uint i = 0u; i < 4u; ++i) k.c[i] = hy4_load4(row, i * 32u + lane);
+    k.pe = float2(reinterpret_cast<device const bfloat2*>(row + kHy4KvRank)[lane]);
+    return k;
+}
+
+inline Hy4KvLane hy4_kv_lane_fp8(device const uchar* row, float2 scale, uint lane) {
+    Hy4KvLane k;
+    const float2 sc = scale * 256.0f;
+    for (uint i = 0u; i < 4u; ++i) k.c[i] = hy4_e4m3_div256(reinterpret_cast<device const uchar4*>(row)[i * 32u + lane]) * sc.x;
+    const uchar2 pe = reinterpret_cast<device const uchar2*>(row + kHy4KvRank)[lane];
+    k.pe = hy4_e4m3_div256(uchar4(pe, 0u, 0u)).xy * sc.y;
+    return k;
+}
+
+/** Softmax-weighted running average over the KV rows visited by one simdgroup. */
+struct Hy4AttnState {
+    float4 acc[4];
+    float top;
+    float sum;
+};
+
+inline Hy4AttnState hy4_attn_start() {
+    Hy4AttnState a;
+    for (uint i = 0u; i < 4u; ++i) a.acc[i] = float4(0.0f);
+    a.top = -INFINITY;
+    a.sum = 0.0f;
+    return a;
+}
+
+inline void hy4_attn_add(thread Hy4AttnState& a, thread const Hy4KvLane& q, thread const Hy4KvLane& kv, float scale) {
+    float d = dot(q.pe, kv.pe);
+    for (uint i = 0u; i < 4u; ++i) d += dot(q.c[i], kv.c[i]);
+    d = simd_sum(d) * scale;
+    float w = 1.0f;
+    if (d > a.top) {
+        const float keep = a.sum > 0.0f ? exp(a.top - d) : 0.0f;
+        for (uint i = 0u; i < 4u; ++i) a.acc[i] *= keep;
+        a.sum *= keep;
+        a.top = d;
+    } else {
+        w = exp(d - a.top);
+    }
+    for (uint i = 0u; i < 4u; ++i) a.acc[i] += w * kv.c[i];
+    a.sum += w;
+}
+
+/** Combines the simdgroup averages with the sink, which takes weight but adds no value, and writes the latent. */
+inline void hy4_attn_finish(
+    thread const Hy4AttnState& a, float sink, device bfloat* out, threadgroup float4* sa, threadgroup float2* sw,
+    uint lane, uint sg, uint n_sg)
+{
+    for (uint i = 0u; i < 4u; ++i) sa[sg * 128u + i * 32u + lane] = a.acc[i];
+    if (lane == 0u) sw[sg] = float2(a.top, a.sum);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m = sink;
+    for (uint g = 0u; g < n_sg; ++g) m = max(m, sw[g].x);
+    float z = exp(sink - m);
+    for (uint g = 0u; g < n_sg; ++g) z += sw[g].y > 0.0f ? sw[g].y * exp(sw[g].x - m) : 0.0f;
+    for (uint j = sg; j < 4u; j += n_sg) {
+        float4 v = float4(0.0f);
+        for (uint g = 0u; g < n_sg; ++g) {
+            if (sw[g].y > 0.0f) v += exp(sw[g].x - m) * sa[g * 128u + j * 32u + lane];
+        }
+        hy4_store4(out, j * 32u + lane, v / z);
+    }
+}
+
+/** Sliding-window attention of one head over a BF16 ring of KV rows. */
+kernel void hy4_mla_attn_swa_bf16(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* ring [[buffer(1)]],
+    device const float* sink [[buffer(2)]],
+    device const int* pos [[buffer(3)]],
+    device const int* slot [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    constant Hy4SwaAttnParams& p [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float4 sa[8u * 128u];
+    threadgroup float2 sw[8];
+    if (tg.x >= p.heads || tg.y >= p.T || n_sg > 8u) return;
+    const ulong th = ulong(tg.y) * p.heads + tg.x;
+    const Hy4KvLane ql = hy4_kv_lane_bf16(q + th * kHy4KvStride, lane);
+    device const bfloat* base = ring + ulong(slot[tg.y]) * p.kv_cap * kHy4KvStride;
+    const uint end = uint(pos[tg.y]) + 1u;
+    const uint begin = end > p.window ? end - p.window : 0u;
+    Hy4AttnState a = hy4_attn_start();
+    for (uint j = begin + sg; j < end; j += n_sg) {
+        const Hy4KvLane row = hy4_kv_lane_bf16(base + ulong(j % p.kv_cap) * kHy4KvStride, lane);
+        hy4_attn_add(a, ql, row, p.softmax_scale);
+    }
+    hy4_attn_finish(a, sink[tg.x], out + th * kHy4KvRank, sa, sw, lane, sg, n_sg);
+}
+
+/** Attention of one head over FP8 KV rows: the listed rows, or all rows while the history fits in `sparse_k`. */
+kernel void hy4_mla_attn_sparse_fp8(
+    device const bfloat* q [[buffer(0)]],
+    device const uchar* kv [[buffer(1)]],
+    device const float2* scales [[buffer(2)]],
+    device const float* sink [[buffer(3)]],
+    device const int* topk [[buffer(4)]],
+    device const int* pos [[buffer(5)]],
+    device const int* slot [[buffer(6)]],
+    device bfloat* out [[buffer(7)]],
+    constant Hy4SparseAttnParams& p [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float4 sa[8u * 128u];
+    threadgroup float2 sw[8];
+    if (tg.x >= p.heads || tg.y >= p.T || n_sg > 8u) return;
+    const ulong th = ulong(tg.y) * p.heads + tg.x;
+    const Hy4KvLane ql = hy4_kv_lane_bf16(q + th * kHy4KvStride, lane);
+    const ulong first = ulong(slot[tg.y]) * p.kv_cap;
+    const uint len = uint(pos[tg.y]) + 1u;
+    const bool dense = len <= p.sparse_k;
+    const uint n = dense ? len : p.sparse_k;
+    device const int* ids = topk + ulong(tg.y) * p.sparse_k;
+    Hy4AttnState a = hy4_attn_start();
+    for (uint i = sg; i < n; i += n_sg) {
+        const int j = dense ? int(i) : ids[i];
+        if (j < 0) continue;
+        const ulong at = first + ulong(j);
+        const Hy4KvLane row = hy4_kv_lane_fp8(kv + at * kHy4KvStride, scales[at], lane);
+        hy4_attn_add(a, ql, row, p.softmax_scale);
+    }
+    hy4_attn_finish(a, sink[tg.x], out + th * kHy4KvRank, sa, sw, lane, sg, n_sg);
+}
+
+/** Draft attention over the target's FP8 rows before the anchor and the BF16 rows of the draft block from it on. */
+kernel void hy4_dfly_mla_attn_reuse_fp8(
+    device const bfloat* q [[buffer(0)]],
+    device const uchar* kv [[buffer(1)]],
+    device const float2* scales [[buffer(2)]],
+    device const bfloat* draft_kv [[buffer(3)]],
+    device const float* sink [[buffer(4)]],
+    device const int* reuse [[buffer(5)]],
+    device bfloat* out [[buffer(6)]],
+    constant Hy4ReuseAttnParams& p [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float4 sa[8u * 128u];
+    threadgroup float2 sw[8];
+    if (tg.x >= p.heads || tg.y >= p.Q || n_sg > 8u) return;
+    const ulong th = ulong(tg.y) * p.heads + tg.x;
+    const Hy4KvLane ql = hy4_kv_lane_bf16(q + th * kHy4KvStride, lane);
+    const int cur = p.anchor_pos + int(tg.y);
+    const uint n = p.reuse_k > 0u ? p.reuse_k : uint(cur) + 1u;
+    device const int* ids = reuse + ulong(tg.y) * p.reuse_k;
+    Hy4AttnState a = hy4_attn_start();
+    for (uint i = sg; i < n; i += n_sg) {
+        const int j = p.reuse_k > 0u ? ids[i] : int(i);
+        if (j < 0 || j > cur) continue;
+        Hy4KvLane row;
+        if (j < p.anchor_pos) row = hy4_kv_lane_fp8(kv + ulong(j) * kHy4KvStride, scales[j], lane);
+        else row = hy4_kv_lane_bf16(draft_kv + ulong(j - p.anchor_pos) * kHy4KvStride, lane);
+        hy4_attn_add(a, ql, row, p.softmax_scale);
+    }
+    hy4_attn_finish(a, sink[tg.x], out + th * kHy4KvRank, sa, sw, lane, sg, n_sg);
+}
+
+/** Writes normalized token keys into the IndexPool ring. */
+kernel void hy4_indexpool_token_k_bf16(
+    device const bfloat* raw [[buffer(0)]],
+    device const bfloat* norm [[buffer(1)]],
+    device const int* pos [[buffer(2)]],
+    device const int* slot [[buffer(3)]],
+    device bfloat* ring [[buffer(4)]],
+    constant Hy4IdxTokenParams& p [[buffer(5)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[32];
+    if (t >= p.T) return;
+    device const bfloat* x = raw + ulong(t) * p.D;
+    device bfloat* dst = ring + (ulong(slot[t]) * p.token_cap + uint(pos[t]) % p.token_cap) * p.D;
+    const float inv = rsqrt(hy4_sq_sum(x, p.D, tid, tpg, s, sg, n_sg) / float(p.D) + p.eps);
+    for (uint i = tid; i < (p.D >> 2u); i += tpg) hy4_store4(dst, i, hy4_load4(x, i) * inv * hy4_load4(norm, i));
+}
+
+/** Pools the group completed by a row into one key and rotates its last values at the position of the group's first token. */
+kernel void hy4_indexpool_gated_pool_bf16(
+    device const bfloat* ring [[buffer(0)]],
+    device const float* value_w [[buffer(1)]],
+    device const float* gate_w [[buffer(2)]],
+    device const float* ape [[buffer(3)]],
+    device const float* key_norm [[buffer(4)]],
+    device const float* inv_freq [[buffer(5)]],
+    device const uchar* axes [[buffer(6)]],
+    device const int* group_thw [[buffer(7)]],
+    device const int* pos [[buffer(8)]],
+    device const int* slot [[buffer(9)]],
+    device bfloat* pool [[buffer(10)]],
+    constant Hy4IdxPoolParams& p [[buffer(11)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[32];
+    threadgroup float key[kHy4IdxDim];
+    if (t >= p.T || (uint(pos[t]) + 1u) % p.R != 0u || p.R > 16u || p.D > kHy4IdxDim) return;
+    const uint group = uint(pos[t]) / p.R;
+    device const bfloat* tokens = ring + ulong(slot[t]) * p.token_cap * p.D;
+    float sq = 0.0f;
+    for (uint d = tid; d < p.D; d += tpg) {
+        float value[16];
+        float gate[16];
+        float top = -INFINITY;
+        for (uint r = 0u; r < p.R; ++r) {
+            device const bfloat* tk = tokens + ulong((group * p.R + r) % p.token_cap) * p.D;
+            float v = 0.0f, g = 0.0f;
+            for (uint j = 0u; j < (p.D >> 2u); ++j) {
+                const float4 x = hy4_load4(tk, j);
+                v += dot(x, reinterpret_cast<device const float4*>(value_w + d * p.D)[j]);
+                g += dot(x, reinterpret_cast<device const float4*>(gate_w + d * p.D)[j]);
+            }
+            value[r] = v;
+            gate[r] = g + ape[r * p.D + d];
+            top = max(top, gate[r]);
+        }
+        float total = 0.0f, acc = 0.0f;
+        for (uint r = 0u; r < p.R; ++r) {
+            const float w = exp(gate[r] - top);
+            total += w;
+            acc += w * value[r];
+        }
+        const float k = acc / total;
+        key[d] = k;
+        sq += k * k;
+    }
+    const float inv = rsqrt(hy4_tg_sum(sq, s, sg, n_sg) / float(p.D) + p.eps);
+    device bfloat* dst = pool + (ulong(slot[t]) * p.max_groups + group) * p.D;
+    const uint nope = p.D - p.rope_dim;
+    for (uint d = tid; d < nope; d += tpg) dst[d] = bfloat(key[d] * inv * key_norm[d]);
+    for (uint i = tid; i < (p.rope_dim >> 1u); i += tpg) {
+        const uint a = nope + 2u * i;
+        const float2 v = float2(key[a] * key_norm[a], key[a + 1u] * key_norm[a + 1u]) * inv;
+        const float2 r = hy4_rope_pair(v, i, inv_freq, axes, group_thw + 3u * t);
+        dst[a] = bfloat(r.x);
+        dst[a + 1u] = bfloat(r.y);
+    }
+}
+
+/** Rotates the last values of each IndexPool query head in place. */
+kernel void hy4_indexpool_q_rope_bf16(
+    device bfloat* q [[buffer(0)]],
+    device const float* inv_freq [[buffer(1)]],
+    device const uchar* axes [[buffer(2)]],
+    device const int* thw [[buffer(3)]],
+    constant Hy4IdxRopeParams& p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tptg [[threads_per_threadgroup]])
+{
+    if (tg.x >= p.heads || tg.y >= p.T) return;
+    const uint tpg = tptg.x * tptg.y;
+    device bfloat2* pe = reinterpret_cast<device bfloat2*>(q + (ulong(tg.y) * p.heads + tg.x) * p.D + p.D - p.rope_dim);
+    for (uint i = tid; i < (p.rope_dim >> 1u); i += tpg) pe[i] = bfloat2(hy4_rope_pair(float2(pe[i]), i, inv_freq, axes, thw + 3u * tg.y));
+}
+
+/** Scores every complete group before the query's own group: `sum_h weight_h * relu(q_h . key)`. */
+kernel void hy4_indexpool_score_f32(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* head_w [[buffer(1)]],
+    device const bfloat* pool [[buffer(2)]],
+    device const int* pos [[buffer(3)]],
+    device const int* slot [[buffer(4)]],
+    device float* scores [[buffer(5)]],
+    constant Hy4IdxScoreParams& p [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tptg [[threads_per_threadgroup]])
+{
+    threadgroup float4 sq[16u * kHy4IdxDim / 4u];
+    threadgroup float sw[16];
+    if (tg.y >= p.T || p.heads > 16u || p.D > kHy4IdxDim) return;
+    const uint tpg = tptg.x * tptg.y;
+    const uint n_groups = uint(pos[tg.y]) / p.R;
+    const uint first = tg.x * tpg;
+    if (first >= n_groups) return;
+    const uint d4 = p.D >> 2u;
+    for (uint i = tid; i < p.heads * d4; i += tpg) sq[i] = hy4_load4(q + ulong(tg.y) * p.heads * p.D, i);
+    if (tid < p.heads) sw[tid] = float(head_w[tg.y * p.heads + tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint g = first + tid;
+    if (g >= n_groups) return;
+    device const bfloat* key = pool + (ulong(slot[tg.y]) * p.max_groups + g) * p.D;
+    float acc[16] = {0.0f};
+    for (uint i = 0u; i < d4; ++i) {
+        const float4 k = hy4_load4(key, i);
+        for (uint h = 0u; h < p.heads; ++h) acc[h] += dot(k, sq[h * d4 + i]);
+    }
+    float total = 0.0f;
+    for (uint h = 0u; h < p.heads; ++h) total += sw[h] * max(acc[h], 0.0f);
+    scores[ulong(tg.y) * p.max_groups + g] = total;
+}
+
+/** Maps a score to an unsigned key with the same order, so that both zeros are equal. */
+inline uint hy4_order_key(float v) {
+    const uint b = as_type<uint>(v == 0.0f ? 0.0f : v);
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+
+/**
+ * Lists the candidate rows of each query: its own group up to the query, then the best earlier groups, ties to the
+ * lowest index. A radix search finds the lowest selected score, and each thread then emits a contiguous index range.
+ */
+kernel void hy4_indexpool_topk_select(
+    device const float* scores [[buffer(0)]],
+    device const int* pos [[buffer(1)]],
+    device int* out [[buffer(2)]],
+    constant Hy4IdxTopkParams& p [[buffer(3)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    threadgroup atomic_uint bins[256];
+    threadgroup uint above[1024];
+    threadgroup uint equal[1024];
+    threadgroup uint found[2];
+    if (t >= p.T || tpg > 1024u) return;
+    device const float* s = scores + ulong(t) * p.max_groups;
+    device int* dst = out + ulong(t) * p.candidate_topk;
+    const uint n = uint(pos[t]) / p.R;
+    const uint want = min(n, p.candidate_topk / p.R - 1u);
+    const uint own = uint(pos[t]) - n * p.R + 1u;
+    const uint span = (n + tpg - 1u) / tpg;
+    const uint begin = min(tid * span, n);
+    const uint end = min(begin + span, n);
+    const bool all = want == n;
+
+    uint prefix = 0u;
+    uint need = want;
+    for (uint pass = 0u; pass < 4u && !all; ++pass) {
+        const uint shift = 24u - 8u * pass;
+        for (uint b = tid; b < 256u; b += tpg) atomic_store_explicit(&bins[b], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint g = begin; g < end; ++g) {
+            const uint key = hy4_order_key(s[g]);
+            if (pass != 0u && (key >> (shift + 8u)) != prefix) continue;
+            atomic_fetch_add_explicit(&bins[(key >> shift) & 255u], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint left = need;
+            uint b = 255u;
+            for (;; --b) {
+                const uint c = atomic_load_explicit(&bins[b], memory_order_relaxed);
+                if (c >= left || b == 0u) break;
+                left -= c;
+            }
+            found[0] = b;
+            found[1] = left;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = (prefix << 8u) | found[0];
+        need = found[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint n_above = 0u, n_equal = 0u;
+    for (uint g = begin; g < end; ++g) {
+        const uint key = hy4_order_key(s[g]);
+        n_above += uint(all || key > prefix);
+        n_equal += uint(!all && key == prefix);
+    }
+    above[tid] = n_above;
+    equal[tid] = n_equal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint a = 0u, e = 0u;
+        for (uint i = 0u; i < tpg; ++i) {
+            const uint ca = above[i];
+            const uint ce = equal[i];
+            above[i] = a;
+            equal[i] = e;
+            a += ca;
+            e += ce;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint at_above = above[tid];
+    uint at_equal = equal[tid];
+    const uint equal_base = want - need;
+    for (uint g = begin; g < end; ++g) {
+        const uint key = hy4_order_key(s[g]);
+        uint k = want;
+        if (all || key > prefix) k = at_above++;
+        else if (key == prefix && at_equal < need) k = equal_base + at_equal++;
+        if (k >= want) continue;
+        for (uint r = 0u; r < p.R; ++r) dst[own + k * p.R + r] = int(g * p.R + r);
+    }
+    for (uint i = tid; i < own; i += tpg) dst[i] = int(n * p.R + i);
+    for (uint i = own + want * p.R + tid; i < p.candidate_topk; i += tpg) dst[i] = -1;
+}
+
+/** Selects the experts of each row by `sigmoid(logit) + bias`, ties to the lowest index, and scales their weights. */
+kernel void hy4_latent_moe_route_f32(
+    device const float* logits [[buffer(0)]],
+    device const float* bias [[buffer(1)]],
+    device int* ids [[buffer(2)]],
+    device float* weights [[buffer(3)]],
+    constant Hy4RouteParams& p [[buffer(4)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (t >= p.T || sg != 0u || p.E > 1024u || p.K > 32u) return;
+    const uint n = (p.E + 31u) >> 5u;
+    float prob[32];
+    float score[32];
+    for (uint i = 0u; i < n; ++i) {
+        const uint e = i * 32u + lane;
+        prob[i] = e < p.E ? hy4_sigmoid(logits[ulong(t) * p.E + e]) : 0.0f;
+        score[i] = e < p.E ? prob[i] + bias[e] : -INFINITY;
+    }
+    float picked = 0.0f;
+    float total = 0.0f;
+    for (uint k = 0u; k < p.K; ++k) {
+        uint best = 0u;
+        for (uint i = 1u; i < n; ++i) best = score[i] > score[best] ? i : best;
+        const float top = simd_max(score[best]);
+        const uint own = score[best] == top ? best * 32u + lane : 0xFFFFFFFFu;
+        const uint e = simd_min(own);
+        const float w = simd_max(own == e ? prob[best] : 0.0f);
+        if (own == e) score[best] = -INFINITY;
+        if (lane == k) picked = w;
+        if (lane == 0u) ids[t * p.K + k] = int(e);
+        total += w;
+    }
+    const float denom = p.norm_topk != 0u && total > 1e-20f ? total : 1.0f;
+    if (lane < p.K) weights[t * p.K + lane] = picked / denom * p.scale;
+}
+
+/** Rotates one signed block of 128 values, four per lane, and stores it. */
+inline void hy4_rot_store(float4 a, device const uint* signs, device float* dst, uint at, uint lane) {
+    a = qs_apply_sign4(a, signs, at);
+    float v0 = a.x, v1 = a.y, v2 = a.z, v3 = a.w;
+    qs_fwht128_f4(v0, v1, v2, v3, lane);
+    *reinterpret_cast<device float4*>(dst + at) = float4(v0, v1, v2, v3);
+}
+
+/** Gate and up projection of one expert, clamped SwiGLU, and the input rotation of its down projection. */
+kernel void hy4_fitq2_moe_fused_gu_clamped_swiglu_rot_f32(
+    device const float* x_rot [[buffer(0)]],
+    device const int* ids [[buffer(1)]],
+    device const Hy4ExpertDesc* descs [[buffer(2)]],
+    device const uint* streams [[buffer(3)]],
+    device const half* srow [[buffer(4)]],
+    device const uint* dn_signs [[buffer(5)]],
+    device float* act_rot [[buffer(6)]],
+    constant Hy4MoeGuParams& p [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float4 y[64];
+    if (tg.y >= p.T * p.K_top || tg.x * 128u >= p.inter || p.dn_rot_in != 128u || ids[tg.y] < 0) return;
+    const Hy4ExpertDesc d = descs[ids[tg.y]];
+    device const float* x = x_rot + ulong(tg.y / p.K_top) * p.D;
+    const uint nt_n = p.inter >> 3u;
+    threadgroup float* yf = reinterpret_cast<threadgroup float*>(y);
+    for (uint part = 0u; part < 2u; ++part) {
+        const uint ti = (part * p.inter + tg.x * 128u) / 16u + sg;
+        const float acc = Fitq2DynamicTrellisDecoder::gemv_tile16_acc_ti_dyn(
+            x, streams + d.gu_streams_off, ti, nt_n, p.D >> 4u, d.gu_code_id, d.gu_centre, lane);
+        if ((lane & 1u) == 0u) {
+            const uint row = ti * 16u + (lane >> 1u);
+            yf[part * 128u + sg * 16u + (lane >> 1u)] = acc * d.gu_unit * float(srow[d.gu_srow_off + row]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0u) return;
+    hy4_rot_store(hy4_clamped_swiglu(y[lane], y[32u + lane], p.swiglu_limit), dn_signs + d.dn_isigns_off,
+                  act_rot + ulong(tg.y) * p.inter, tg.x * 128u + lane * 4u, lane);
+}
+
+/** Clamped SwiGLU of stored gate and up rows, and the input rotation of the down projection. */
+kernel void hy4_moe_mid_clamped_swiglu_rot_f32(
+    device const float* gate_up [[buffer(0)]],
+    device const uint* dn_signs [[buffer(1)]],
+    device float* act_rot [[buffer(2)]],
+    constant Hy4MoeMidParams& p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (tg.y >= p.slots || tg.x * 128u >= p.inter || p.dn_rot_in != 128u || sg != 0u) return;
+    const uint at = tg.x * 128u + lane * 4u;
+    device const float* row = gate_up + ulong(tg.y) * 2u * p.inter + at;
+    const float4 g = *reinterpret_cast<device const float4*>(row);
+    const float4 u = *reinterpret_cast<device const float4*>(row + p.inter);
+    hy4_rot_store(hy4_clamped_swiglu(g, u, p.swiglu_limit), dn_signs, act_rot + ulong(tg.y) * p.inter, at, lane);
+}
+
+/** Sums the weighted expert outputs of each row. */
+kernel void hy4_moe_reduce_bf16(
+    device const float* expert_out [[buffer(0)]],
+    device const float* weights [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant Hy4MoeReduceParams& p [[buffer(3)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    if (t >= p.T) return;
+    for (uint i = tid; i < (p.D >> 2u); i += tpg) {
+        float4 acc = float4(0.0f);
+        for (uint k = 0u; k < p.K_top; ++k) {
+            const ulong slot = ulong(t) * p.K_top + k;
+            acc += weights[slot] * reinterpret_cast<device const float4*>(expert_out + slot * p.D)[i];
+        }
+        hy4_store4(out + ulong(t) * p.D, i, acc);
+    }
+}
+
+/** SwiGLU of BF16 gate and up vectors. A positive limit clamps the gate from above and the up part on both sides. */
+kernel void hy4_swiglu_bf16(
+    device const bfloat* gate [[buffer(0)]],
+    device const bfloat* up [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant Hy4SwigluParams& p [[buffer(3)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i < p.n) out[i] = bfloat(hy4_clamped_swiglu(float4(float(gate[i])), float4(float(up[i])), p.limit).x);
+}
+
+/** Normalizes one row of `H` values. */
+inline void hy4_norm_row(
+    device const bfloat* x, device const bfloat* norm, device bfloat* out, uint H, float eps, threadgroup float* s,
+    uint tid, uint tpg, uint sg, uint n_sg)
+{
+    const float inv = rsqrt(hy4_sq_sum(x, H, tid, tpg, s, sg, n_sg) / float(H) + eps);
+    for (uint i = tid; i < (H >> 2u); i += tpg) hy4_store4(out, i, hy4_load4(x, i) * inv * hy4_load4(norm, i));
+}
+
+/** Concatenates the normalized anchor embedding and target hidden state of each draft block. */
+kernel void hy4_dfly_mtp_fusion_prep_bf16(
+    device const bfloat* blocks [[buffer(0)]],
+    device const bfloat* hidden [[buffer(1)]],
+    device const bfloat* embed_norm [[buffer(2)]],
+    device const bfloat* hidden_norm [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant Hy4FusionPrepParams& p [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tptg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[32];
+    if (tg.x >= 2u || tg.y >= p.G) return;
+    device const bfloat* x = tg.x == 0u ? blocks + ulong(tg.y) * p.Q * p.H : hidden + ulong(tg.y) * p.H;
+    hy4_norm_row(x, tg.x == 0u ? embed_norm : hidden_norm, out + (ulong(tg.y) * 2u + tg.x) * p.H, p.H, p.eps, s,
+                 tid, tptg.x * tptg.y, sg, n_sg);
+}
+
+/** Adds the gated fused state to the first row of each draft block, or to its first three rows. */
+kernel void hy4_dfly_mtp_fusion_add_bf16(
+    device bfloat* blocks [[buffer(0)]],
+    device const bfloat* fused [[buffer(1)]],
+    device const bfloat* gate0 [[buffer(2)]],
+    device const bfloat* gate1 [[buffer(3)]],
+    device const bfloat* gate2 [[buffer(4)]],
+    constant Hy4FusionAddParams& p [[buffer(5)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    if (g >= p.G) return;
+    device bfloat* b = blocks + ulong(g) * p.Q * p.H;
+    const uint rows = min(p.fuse012 != 0u ? 3u : 1u, p.Q);
+    for (uint i = tid; i < (p.H >> 2u); i += tpg) {
+        const float4 f = hy4_load4(fused + ulong(g) * p.H, i);
+        for (uint r = 0u; r < rows; ++r) {
+            device const bfloat* gate = r == 0u ? gate0 : (r == 1u ? gate1 : gate2);
+            hy4_store4(b + r * p.H, i, hy4_load4(b + r * p.H, i) + hy4_load4(gate, i) * f);
+        }
+    }
+}
+
+/** Lists the KV rows visible to each draft query: target top-k before the local window, the window, and the block. */
+kernel void hy4_dfly_build_reuse_indices(
+    device const int* topk [[buffer(0)]],
+    device int* out [[buffer(1)]],
+    constant Hy4ReuseIndexParams& p [[buffer(2)]],
+    uint q [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    if (q >= p.Q) return;
+    const uint width = p.topk_len + p.local_window + p.Q;
+    const int window_start = p.anchor_pos - int(p.local_window);
+    device int* dst = out + ulong(q) * width;
+    for (uint i = tid; i < width; i += tpg) {
+        int v;
+        if (i < p.topk_len) v = topk[i] < window_start ? topk[i] : -1;
+        else if (i < p.topk_len + p.local_window) v = max(window_start + int(i - p.topk_len), -1);
+        else v = i - p.topk_len - p.local_window <= q ? p.anchor_pos + int(i - p.topk_len - p.local_window) : -1;
+        dst[i] = v;
+    }
+}
+
+/** Concatenates the normalized draft hidden state and the embedding of the previous token. */
+kernel void hy4_dfly_lc_prep_bf16(
+    device const bfloat* hidden [[buffer(0)]],
+    device const bfloat* embed [[buffer(1)]],
+    device const int* prev [[buffer(2)]],
+    device const bfloat* hidden_norm [[buffer(3)]],
+    device const bfloat* embed_norm [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    constant Hy4LcPrepParams& p [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tptg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[32];
+    if (tg.x >= 2u || tg.y >= p.G) return;
+    const uint id = min(uint(max(prev[tg.y], 0)), p.vocab - 1u);
+    device const bfloat* x = tg.x == 0u ? hidden + ulong(tg.y) * p.H : embed + ulong(id) * p.H;
+    hy4_norm_row(x, tg.x == 0u ? hidden_norm : embed_norm, out + (ulong(tg.y) * 2u + tg.x) * p.H, p.H, p.eps, s,
+                 tid, tptg.x * tptg.y, sg, n_sg);
+}
+
+/** Adds the scaled low-rank logit correction to each row of draft logits. */
+kernel void hy4_dfly_lc_out_add_f32(
+    device const bfloat* low [[buffer(0)]],
+    device const bfloat* out_w [[buffer(1)]],
+    device float* logits [[buffer(2)]],
+    constant Hy4LcOutParams& p [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint v = tg * n_sg + sg;
+    if (v >= p.vocab) return;
+    for (uint g = 0u; g < p.G; ++g) {
+        float acc = 0.0f;
+        for (uint i = lane; i < (p.rank >> 2u); i += 32u) acc += dot(hy4_load4(out_w + ulong(v) * p.rank, i), hy4_load4(low + g * p.rank, i));
+        acc = simd_sum(acc) * p.lc_scale;
+        if (lane == 0u) logits[ulong(g) * p.vocab + v] += acc;
+    }
+}
+
+/** Probability that a draft token is accepted, from its hidden state and optionally the logit-correction state. */
+kernel void hy4_dfly_confidence_head_f32(
+    device const bfloat* hidden [[buffer(0)]],
+    device const bfloat* low [[buffer(1)]],
+    device const bfloat* w [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant Hy4ConfidenceParams& p [[buffer(4)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[32];
+    if (g >= p.G) return;
+    float acc = 0.0f;
+    for (uint i = tid; i < (p.H >> 2u); i += tpg) acc += dot(hy4_load4(hidden + ulong(g) * p.H, i), hy4_load4(w, i));
+    if (p.with_lc != 0u) {
+        for (uint i = tid; i < (p.rank >> 2u); i += tpg) acc += p.lc_scale * dot(hy4_load4(low + g * p.rank, i), hy4_load4(w + p.H, i));
+    }
+    const float total = hy4_tg_sum(acc, s, sg, n_sg) + p.bias;
+    if (tid == 0u) out[g] = hy4_sigmoid(total);
+}
+
+/** Coordinate of a patch in the position table: the two cells around it and the weight of the second. */
+struct Hy4GridSample {
+    uint lo;
+    uint hi;
+    float w;
+};
+
+inline Hy4GridSample hy4_grid_sample(uint i, uint size, uint edge, bool stored) {
+    Hy4GridSample g;
+    g.lo = i;
+    g.hi = i;
+    g.w = 0.0f;
+    if (stored) return g;
+    const float at = clamp((float(i) + 0.5f) * (float(edge) / (float(size) + 0.1f)) - 0.5f, 0.0f, float(edge - 1u));
+    g.lo = uint(at);
+    g.hi = min(g.lo + 1u, edge - 1u);
+    g.w = at - float(g.lo);
+    return g;
+}
+
+/** Projects image patches and adds the resampled position table, whose first row is unused. */
+kernel void hy4_vit_embed_f32(
+    device const float* patches [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device const bfloat* b [[buffer(2)]],
+    device const bfloat* table [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant Hy4VitEmbedParams& p [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tptg [[threads_per_threadgroup]])
+{
+    const uint d = tg.x * tptg.x * tptg.y + tid;
+    if (d >= p.H || tg.y >= p.rows * p.cols) return;
+    device const float* x = patches + ulong(tg.y) * p.patch_dim;
+    device const bfloat* wd = w + ulong(d) * p.patch_dim;
+    float acc = float(b[d]);
+    for (uint k = 0u; k < p.patch_dim; ++k) acc = fma(float(wd[k]), x[k], acc);
+    const bool stored = p.rows == p.edge && p.cols == p.edge;
+    const Hy4GridSample r = hy4_grid_sample(tg.y / p.cols, p.rows, p.edge, stored);
+    const Hy4GridSample c = hy4_grid_sample(tg.y % p.cols, p.cols, p.edge, stored);
+    device const bfloat* cells = table + p.H + d;
+    const float top = mix(float(cells[ulong(r.lo * p.edge + c.lo) * p.H]), float(cells[ulong(r.lo * p.edge + c.hi) * p.H]), c.w);
+    const float low = mix(float(cells[ulong(r.hi * p.edge + c.lo) * p.H]), float(cells[ulong(r.hi * p.edge + c.hi) * p.H]), c.w);
+    out[ulong(tg.y) * p.H + d] = acc + mix(top, low, r.w);
+}
+
+/** LayerNorm with weight and bias. */
+kernel void hy4_vit_layernorm_f32(
+    device const float* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device const bfloat* b [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant Hy4VitNormParams& p [[buffer(4)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[32];
+    if (t >= p.n) return;
+    device const float* row = x + ulong(t) * p.H;
+    float mean = 0.0f, var = 0.0f;
+    for (uint d = tid; d < p.H; d += tpg) mean += row[d];
+    mean = hy4_tg_sum(mean, s, sg, n_sg) / float(p.H);
+    for (uint d = tid; d < p.H; d += tpg) var += (row[d] - mean) * (row[d] - mean);
+    const float inv = rsqrt(hy4_tg_sum(var, s, sg, n_sg) / float(p.H) + p.eps);
+    for (uint d = tid; d < p.H; d += tpg) out[ulong(t) * p.H + d] = fma((row[d] - mean) * inv, float(w[d]), float(b[d]));
+}
+
+/** Linear layer with bias. Each threadgroup computes 8 rows of 32 outputs, one value per thread. */
+kernel void hy4_vit_linear_f32(
+    device const float* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device const bfloat* b [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant Hy4VitLinearParams& p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint o = tg.x * 32u + (tid & 31u);
+    const uint r = tg.y * 8u + (tid >> 5u);
+    if (o >= p.out || r >= p.n) return;
+    device const float* xr = x + ulong(r) * p.in;
+    device const bfloat* wo = w + ulong(o) * p.in;
+    float4 acc = float4(0.0f);
+    const uint in4 = p.in >> 2u;
+    for (uint k = 0u; k < in4; ++k) acc = fma(hy4_load4(wo, k), reinterpret_cast<device const float4*>(xr)[k], acc);
+    float v = float(b[o]) + acc.x + acc.y + acc.z + acc.w;
+    for (uint k = in4 << 2u; k < p.in; ++k) v = fma(float(wo[k]), xr[k], v);
+    y[ulong(r) * p.out + o] = v;
+}
+
+/** Full attention of one query and head. Every lane visits its own keys and keeps its own softmax average. */
+kernel void hy4_vit_attn_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant Hy4VitAttnParams& p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = p.first_query + tg.y;
+    const uint d4 = p.head_dim >> 2u;
+    if (tg.x >= p.heads || row >= p.n || d4 > 18u || sg != 0u) return;
+    const uint H = p.heads * p.head_dim;
+    const uint o = tg.x * p.head_dim;
+    const float scale = rsqrt(float(p.head_dim));
+    float4 ql[18];
+    float4 acc[18];
+    device const float4* q4 = reinterpret_cast<device const float4*>(q + ulong(row) * H + o);
+    for (uint d = 0u; d < d4; ++d) {
+        ql[d] = q4[d] * scale;
+        acc[d] = float4(0.0f);
+    }
+    float top = -INFINITY;
+    float sum = 0.0f;
+    for (uint j = lane; j < p.n; j += 32u) {
+        device const float4* kj = reinterpret_cast<device const float4*>(k + ulong(j) * H + o);
+        device const float4* vj = reinterpret_cast<device const float4*>(v + ulong(j) * H + o);
+        float s = 0.0f;
+        for (uint d = 0u; d < d4; ++d) s += dot(ql[d], kj[d]);
+        const float next = max(top, s);
+        const float keep = sum > 0.0f ? exp(top - next) : 0.0f;
+        const float weight = exp(s - next);
+        for (uint d = 0u; d < d4; ++d) acc[d] = acc[d] * keep + weight * vj[d];
+        sum = sum * keep + weight;
+        top = next;
+    }
+    const float best = simd_max(top);
+    const float share = sum > 0.0f ? exp(top - best) : 0.0f;
+    const float inv = 1.0f / simd_sum(sum * share);
+    device float4* dst = reinterpret_cast<device float4*>(out + ulong(row) * H + o);
+    for (uint d = 0u; d < d4; ++d) {
+        const float4 total = simd_sum(acc[d] * share) * inv;
+        if (lane == 0u) dst[d] = total;
+    }
+}
+
+/** Complementary error function with a relative error below 1.2e-7. */
+inline float hy4_erfc(float x) {
+    const float z = fabs(x);
+    const float t = 1.0f / (1.0f + 0.5f * z);
+    const float poly = t * (1.00002368f + t * (0.37409196f + t * (0.09678418f + t * (-0.18628806f + t * (0.27886807f +
+                       t * (-1.13520398f + t * (1.48851587f + t * (-0.82215223f + t * 0.17087277f))))))));
+    const float r = t * exp(-z * z - 1.26551223f + poly);
+    return x >= 0.0f ? r : 2.0f - r;
+}
+
+/** GELU without the tanh approximation, in place. */
+kernel void hy4_vit_gelu_f32(
+    device float* x [[buffer(0)]],
+    constant Hy4VitSizeParams& p [[buffer(1)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i < p.n) x[i] = 0.5f * x[i] * hy4_erfc(-x[i] * M_SQRT1_2_F);
+}
+
+/** Adds `y` to `x` in place. */
+kernel void hy4_vit_add_f32(
+    device float* x [[buffer(0)]],
+    device const float* y [[buffer(1)]],
+    constant Hy4VitSizeParams& p [[buffer(2)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i < p.n) x[i] += y[i];
+}
+
+/** RMSNorms each patch and stores every `merge x merge` cell as `[H, merge, merge]`. */
+kernel void hy4_vit_merge_gather_f32(
+    device const float* x [[buffer(0)]],
+    device const bfloat* norm [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant Hy4VitGatherParams& p [[buffer(3)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[32];
+    if (t >= p.rows * p.cols) return;
+    device const float* row = x + ulong(t) * p.H;
+    float sq = 0.0f;
+    for (uint d = tid; d < p.H; d += tpg) sq += row[d] * row[d];
+    const float inv = rsqrt(hy4_tg_sum(sq, s, sg, n_sg) / float(p.H) + p.eps);
+    const uint r = t / p.cols;
+    const uint c = t % p.cols;
+    const uint area = p.merge * p.merge;
+    device float* cell = out + ulong(r / p.merge * (p.cols / p.merge) + c / p.merge) * p.H * area + (r % p.merge) * p.merge + c % p.merge;
+    for (uint d = tid; d < p.H; d += tpg) cell[d * area] = row[d] * inv * float(norm[d]);
+}
+
+/** Writes merged cells as BF16 and ends every row of cells with the newline embedding. */
+kernel void hy4_vit_write_rows_bf16(
+    device const float* x [[buffer(0)]],
+    device const bfloat* newline [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant Hy4VitRowsParams& p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tptg [[threads_per_threadgroup]])
+{
+    if (tg.x > p.cols || tg.y >= p.rows) return;
+    device bfloat* dst = out + (ulong(tg.y) * (p.cols + 1u) + tg.x) * p.H;
+    device const float* src = x + (ulong(tg.y) * p.cols + tg.x) * p.H;
+    for (uint d = tid; d < p.H; d += tptg.x * tptg.y) dst[d] = tg.x == p.cols ? newline[d] : bfloat(src[d]);
+}
