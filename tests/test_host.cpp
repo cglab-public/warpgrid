@@ -145,7 +145,9 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/hy4_flash/config.hpp"
 #include "models/hy4_flash/dfly_config.hpp"
 #include "models/hy4_flash/dfly_reference.hpp"
+#include "models/hy4_flash/fitq2_layout.hpp"
 #include "models/hy4_flash/reference.hpp"
+#include "models/hy4_flash/vision.hpp"
 #include "models/nemochonk/mtp_shortlist.hpp"
 #include "models/ergo/hicache.hpp"
 #include "models/ergo/hot_experts.hpp"
@@ -18404,6 +18406,8 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_hy4_flash.inc"
 #include "test_hy4_flash_dfly.inc"
 #include "test_hy4_flash_batch.inc"
+#include "test_hy4_flash_fitq2.inc"
+#include "test_hy4_flash_vision.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -18543,6 +18547,37 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_batch_accepted_prefix", test_hy4_flash_batch_accepted_prefix);
     run_test("hy4_flash_batch_packed_draft_k_fits_one_pass", test_hy4_flash_batch_packed_draft_k_fits_one_pass);
     run_test("hy4_flash_batch_server_drafts_all_slots_in_one_call", test_hy4_flash_batch_server_drafts_all_slots_in_one_call);
+    run_test("hy4_flash_fitq2_config_accepts_fitq2_quant_method", test_hy4_flash_fitq2_config_accepts_fitq2_quant_method);
+    run_test("hy4_flash_fitq2_manifest_accepts_engram_group_fields", test_hy4_flash_fitq2_manifest_accepts_engram_group_fields);
+    run_test("hy4_flash_fitq2_required_tensors_match_checkpoint", test_hy4_flash_fitq2_required_tensors_match_checkpoint);
+    run_test("hy4_flash_fitq2_layout_rejects_wrong_geometry", test_hy4_flash_fitq2_layout_rejects_wrong_geometry);
+    run_test("hy4_flash_fitq2_moe_layer_codes_per_layer", test_hy4_flash_fitq2_moe_layer_codes_per_layer);
+    run_test("hy4_flash_fitq2_engram_table_geometry", test_hy4_flash_fitq2_engram_table_geometry);
+    run_test("hy4_flash_fitq2_engram_row_decode_matches_checkpoint", test_hy4_flash_fitq2_engram_row_decode_matches_checkpoint);
+    run_test("hy4_flash_fitq2_weight_bytes_match_checkpoint", test_hy4_flash_fitq2_weight_bytes_match_checkpoint);
+    run_test("hy4_flash_fitq2_memory_plan_four_slots_256k", test_hy4_flash_fitq2_memory_plan_four_slots_256k);
+    run_test("hy4_flash_fitq2_packed_tensor_reads_as_f32", test_hy4_flash_fitq2_packed_tensor_reads_as_f32);
+    run_test("hy4_flash_fitq2_partial_sign_words_are_required", test_hy4_flash_fitq2_partial_sign_words_are_required);
+    run_test("hy4_flash_fitq2_tensors_read_as_bf16", test_hy4_flash_fitq2_tensors_read_as_bf16);
+    run_test("hy4_flash_fitq2_moe_layer_packs_from_archive", test_hy4_flash_fitq2_moe_layer_packs_from_archive);
+    run_test("hy4_flash_vision_config_parses_checkpoint", test_hy4_flash_vision_config_parses_checkpoint);
+    run_test("hy4_flash_vision_config_rejects_other_towers", test_hy4_flash_vision_config_rejects_other_towers);
+    run_test("hy4_flash_vision_required_tensors_match_checkpoint", test_hy4_flash_vision_required_tensors_match_checkpoint);
+    run_test("hy4_flash_vision_grid_matches_upstream_resize", test_hy4_flash_vision_grid_matches_upstream_resize);
+    run_test("hy4_flash_vision_max_tokens_per_image", test_hy4_flash_vision_max_tokens_per_image);
+    run_test("hy4_flash_vision_alpha_composites_on_white", test_hy4_flash_vision_alpha_composites_on_white);
+    run_test("hy4_flash_vision_resize_matches_pillow_bicubic", test_hy4_flash_vision_resize_matches_pillow_bicubic);
+    run_test("hy4_flash_vision_preprocess_matches_upstream_patches", test_hy4_flash_vision_preprocess_matches_upstream_patches);
+    run_test("hy4_flash_vision_request_decodes_images_in_order", test_hy4_flash_vision_request_decodes_images_in_order);
+    run_test("hy4_flash_vision_placeholders_expand_and_locate", test_hy4_flash_vision_placeholders_expand_and_locate);
+    run_test("hy4_flash_vision_rope_positions_match_upstream", test_hy4_flash_vision_rope_positions_match_upstream);
+    run_test("hy4_flash_vision_rope_axes_interleave", test_hy4_flash_vision_rope_axes_interleave);
+    run_test("hy4_flash_vision_chunk_rows_cover_split_images", test_hy4_flash_vision_chunk_rows_cover_split_images);
+    run_test("hy4_flash_vision_engram_skips_only_placeholders", test_hy4_flash_vision_engram_skips_only_placeholders);
+    run_test("hy4_flash_vision_tower_matches_upstream", test_hy4_flash_vision_tower_matches_upstream);
+    run_test("hy4_flash_vision_tool_result_images_follow_the_calls", test_hy4_flash_vision_tool_result_images_follow_the_calls);
+    run_test("hy4_flash_vision_chat_renders_image_placeholders", test_hy4_flash_vision_chat_renders_image_placeholders);
+    run_test("hy4_flash_vision_server_uses_the_model_image_rules", test_hy4_flash_vision_server_uses_the_model_image_rules);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);
