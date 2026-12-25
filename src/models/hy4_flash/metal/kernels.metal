@@ -3,6 +3,8 @@
 using namespace metal;
 
 constant uint kHy4Fitq2Code [[function_constant(21)]];
+constant uint kHy4AnyCode = 0xFFFFFFFFu;
+constant uint kHy4GroupCode = is_function_constant_defined(kHy4Fitq2Code) ? kHy4Fitq2Code : kHy4AnyCode;
 constant uint kHy4RowsSet [[function_constant(23)]];
 constant uint kHy4Rows = is_function_constant_defined(kHy4RowsSet) ? kHy4RowsSet : 0u;
 constant uint kHy4KvFormat [[function_constant(22)]];
@@ -1712,7 +1714,10 @@ inline void hy4_moe_grouped_block(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-/** Runs one expert matrix over all rows that chose the expert, in blocks of 128 rows and a smaller last block. */
+/**
+ * Runs one expert matrix over all rows that chose the expert, in blocks of 128 rows and a smaller last block. The trellis
+ * code comes from the pipeline when all experts of the layer share it, and from the expert otherwise.
+ */
 template <bool GateUp>
 inline void hy4_moe_grouped(
     device const half* x, device const uint* offsets, device const uint* counts, device const int* sorted,
@@ -1723,7 +1728,7 @@ inline void hy4_moe_grouped(
     const uint count = counts[tg.x];
     if (count == 0u) return;
     const Hy4ExpertDesc d = descs[tg.x];
-    const uint code = GateUp ? d.gu_code_id : d.dn_code_id;
+    const uint code = kHy4GroupCode != kHy4AnyCode ? kHy4GroupCode : (GateUp ? d.gu_code_id : d.dn_code_id);
     const half centre = half(GateUp ? d.gu_centre : d.dn_centre);
     const float unit = GateUp ? d.gu_unit : d.dn_unit;
     device const uint* tiles = streams + (GateUp ? d.gu_streams_off : d.dn_streams_off);
@@ -1738,9 +1743,12 @@ inline void hy4_moe_grouped(
         } else if (left > 32u) {
             hy4_moe_grouped_block<64u>(rows + ulong(at) * p.K_in, slots + at, tiles, scale, out, p, left, tg.y * 64u, code, centre, unit, sg, lane, b);
             at += 64u;
-        } else {
+        } else if (left > 16u) {
             hy4_moe_grouped_block<32u>(rows + ulong(at) * p.K_in, slots + at, tiles, scale, out, p, left, tg.y * 64u, code, centre, unit, sg, lane, b);
             at += 32u;
+        } else {
+            hy4_moe_grouped_block<16u>(rows + ulong(at) * p.K_in, slots + at, tiles, scale, out, p, left, tg.y * 64u, code, centre, unit, sg, lane, b);
+            at += 16u;
         }
     }
 }

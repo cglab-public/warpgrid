@@ -182,6 +182,7 @@ struct LayerWeights {
     PackedLinear routed_down, routed_up;
     id<MTLBuffer> expert_signs = nil, expert_descs = nil;
     id<MTLBuffer> gu_streams = nil, gu_srow = nil, dn_streams = nil, dn_srow = nil, dn_signs = nil;
+    int gu_code = -1, dn_code = -1;
     id<MTLBuffer> kv = nil, kv_scale = nil, idx_ring = nil, idx_pool = nil;
 };
 
@@ -352,19 +353,16 @@ struct Hy4FlashModel::Impl {
         const auto it = psos.find(key);
         if (it != psos.end()) return it->second;
         NSError* err = nil;
-        id<MTLFunction> fn = nil;
         NSString* ns = [NSString stringWithUTF8String:name];
-        if (code < 0) {
-            fn = [lib newFunctionWithName:ns];
-        } else {
-            MTLFunctionConstantValues* values = [[MTLFunctionConstantValues alloc] init];
+        MTLFunctionConstantValues* values = [[MTLFunctionConstantValues alloc] init];
+        if (code >= 0) {
             const uint32_t v = static_cast<uint32_t>(code);
             [values setConstantValue:&v type:MTLDataTypeUInt atIndex:20];
             [values setConstantValue:&v type:MTLDataTypeUInt atIndex:21];
             [values setConstantValue:&option type:MTLDataTypeUInt atIndex:22];
             [values setConstantValue:&option type:MTLDataTypeUInt atIndex:23];
-            fn = [lib newFunctionWithName:ns constantValues:values error:&err];
         }
+        id<MTLFunction> fn = [lib newFunctionWithName:ns constantValues:values error:&err];
         id<MTLComputePipelineState> p = fn != nil ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
         if (p == nil) {
             throw std::runtime_error("Hy4Flash: cannot build Metal kernel " + key + ": " +
@@ -656,12 +654,22 @@ struct Hy4FlashModel::Impl {
             cfg.engram_seed, layer + 1, cfg.engram_max_ngram_size, token_map, cfg.vocab_size);
     }
 
+    /** Returns the trellis code that all experts share, or -1. */
+    static int common_code(const std::vector<Qwen4FitqExpertDesc>& descs, uint32_t Qwen4FitqExpertDesc::*code) {
+        for (const auto& d : descs) {
+            if (d.*code != descs.front().*code) return -1;
+        }
+        return descs.empty() ? -1 : static_cast<int>(descs.front().*code);
+    }
+
     void load_experts(int layer, LayerWeights& w) {
         Qwen4FitqPackedLayerExperts x;
         hy4_fitq2::pack_moe_layer(archive, cfg, layer, x);
         if (x.gu_rot_in != 128u || x.dn_rot_in != 128u) throw std::runtime_error("Hy4Flash: unsupported expert rotation");
         w.expert_signs = upload(x.gu_in_signs);
         w.expert_descs = upload(x.descs);
+        w.gu_code = common_code(x.descs, &Qwen4FitqExpertDesc::gu_code_id);
+        w.dn_code = common_code(x.descs, &Qwen4FitqExpertDesc::dn_code_id);
         w.gu_streams = upload(x.gu_streams);
         w.gu_srow = upload(x.gu_srow);
         w.dn_streams = upload(x.dn_streams);
@@ -1233,7 +1241,7 @@ struct Hy4FlashModel::Impl {
         bar();
         run(pso("hy4_moe_gather_rows_half"), {xr2, b_sorted, b_expert_in}, GatherParams{u(D), u(K)}, g(T * K), 128);
         bar();
-        run(pso("hy4_moe_grouped_gu_f32"),
+        run(pso("hy4_moe_grouped_gu_f32", w.gu_code),
             {b_expert_in, b_off, b_cnt, b_sorted, w.expert_descs, w.gu_streams, w.gu_srow, b_tilde},
             MoeGroupedParams{u(T), u(K), u(E), u(D), u(2 * inter)}, g(E, (2 * inter + 63) / 64), 128);
         bar();
@@ -1254,7 +1262,7 @@ struct Hy4FlashModel::Impl {
         }
         run(pso("hy4_moe_gather_rows_half"), {b_act_rot, b_sorted, b_expert_in}, GatherParams{u(inter), 1u}, g(T * K), 128);
         bar();
-        run(pso("hy4_moe_grouped_dn_f32"),
+        run(pso("hy4_moe_grouped_dn_f32", w.dn_code),
             {b_expert_in, b_off, b_cnt, b_sorted, w.expert_descs, w.dn_streams, w.dn_srow, b_dn_tilde},
             MoeGroupedParams{u(T), u(K), u(E), u(inter), u(D)}, g(E, (D + 63) / 64), 128);
         bar();
