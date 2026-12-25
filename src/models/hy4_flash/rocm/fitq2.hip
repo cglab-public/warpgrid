@@ -379,23 +379,47 @@ void dispatch_rows(uint32_t code_id, const RowsArgs& a, hipStream_t stream) {
     }
 }
 
+/**
+ * Arguments of one grouped expert projection of `N` output channels; every work tile holds up to `kBlocks * 16` slots of one expert.
+ * The first projection has `2 * N` rows of weights, gates first, and stores their clamped SwiGLU.
+ */
+struct ExpertArgs {
+    const _Float16* x = nullptr;
+    const float* x_scale = nullptr;
+    const int32_t* slots = nullptr;
+    const int32_t* tile_expert = nullptr;
+    const uint32_t* tile_first = nullptr;
+    const uint32_t* tile_count = nullptr;
+    const uint32_t* tiles = nullptr;
+    const ink::Qwen4FitqExpertDesc* descs = nullptr;
+    const uint32_t* streams = nullptr;
+    const uint16_t* srow = nullptr;
+    Bf16* y = nullptr;
+    uint32_t slots_per_x = 1, N = 0, K = 0, ldx = 0;
+    float limit = 0.0f;
+};
+
 /** Largest expert width, in channels, that one group of `expert_rotate_kernel` covers. */
 constexpr uint32_t kExpertChannels = 2048u;
 
 /**
- * Rotates the activations of one slot for the down projection of its expert and stores them as FP16 values times the gain of the slot in
- * the channel order of `packed_channel`; `scale[slot]` undoes the gain. One group covers the whole slot.
+ * Rotates one row of activations for the down projection of its expert and stores it as FP16 values times a gain in the channel order
+ * of `packed_channel`; `scale` undoes the gain. Rows are in the order of `a.slots`. One group covers the whole row.
  */
 __global__ __launch_bounds__(kExpertChannels / 4u) void expert_rotate_kernel(
-    const Bf16* act, const int32_t* ids, const ink::Qwen4FitqExpertDesc* descs, const uint32_t* signs, _Float16* y, float* scale,
-    uint32_t inter, uint32_t ldy, bool rotate) {
+    const ExpertArgs a, const Bf16* act, const int32_t* ids, const ink::Qwen4FitqExpertDesc* descs, const uint32_t* signs, _Float16* y,
+    float* scale, uint32_t inter, uint32_t ldy, bool rotate) {
     __shared__ uint32_t s_max[kExpertChannels / 128u];
-    const uint32_t slot = blockIdx.x;
+    if (*a.tiles == 0u) return;
+    const uint32_t last = *a.tiles - 1u;
+    const uint32_t at = blockIdx.x;
+    if (at >= a.tile_first[last] + a.tile_count[last]) return;
+    const uint32_t slot = static_cast<uint32_t>(a.slots[at]);
     const uint32_t k = threadIdx.x * 4u;
     float v[4] = {};
     if (ids[slot] >= 0 && k < inter) {
         const uint32_t* sign = rotate && signs != nullptr ? signs + descs[ids[slot]].dn_isigns_off : nullptr;
-        const uint2 raw = *reinterpret_cast<const uint2*>(act + static_cast<size_t>(slot) * inter + k);
+        const uint2 raw = *reinterpret_cast<const uint2*>(act + static_cast<size_t>(at) * inter + k);
         const uint32_t bits[4] = {raw.x << 16, raw.x & 0xFFFF0000u, raw.y << 16, raw.y & 0xFFFF0000u};
 #pragma unroll
         for (uint32_t i = 0u; i < 4u; ++i) {
@@ -412,7 +436,7 @@ __global__ __launch_bounds__(kExpertChannels / 4u) void expert_rotate_kernel(
     __syncthreads();
     for (uint32_t w = 0u; w < blockDim.x >> 5u; ++w) top = max(top, s_max[w]);
     const int up = gain_exponent(top >> 23u);
-    if (threadIdx.x == 0u) scale[slot] = power_of_two(-up);
+    if (threadIdx.x == 0u) scale[at] = power_of_two(-up);
     float norm = power_of_two(up);
     if (rotate) {
         rocm_quant::fwht_wave32_4x(v[0], v[1], v[2], v[3]);
@@ -424,7 +448,7 @@ __global__ __launch_bounds__(kExpertChannels / 4u) void expert_rotate_kernel(
     } out;
 #pragma unroll
     for (uint32_t i = 0u; i < 4u; ++i) out.v[packed_channel(i)] = static_cast<_Float16>(v[i] * norm);
-    *reinterpret_cast<uint2*>(y + static_cast<size_t>(slot) * ldy + k) = __builtin_bit_cast(uint2, out);
+    *reinterpret_cast<uint2*>(y + static_cast<size_t>(at) * ldy + k) = __builtin_bit_cast(uint2, out);
 }
 
 /** Adds up the weighted expert outputs of row `t` in the order of its slots and rounds the sums to BF16. */
@@ -446,26 +470,6 @@ __global__ __launch_bounds__(128) void expert_sum_kernel(
     *reinterpret_cast<uint2*>(out + static_cast<size_t>(t) * D + d) =
         make_uint2(bf16_bits(sum[0]) | (bf16_bits(sum[1]) << 16), bf16_bits(sum[2]) | (bf16_bits(sum[3]) << 16));
 }
-
-/**
- * Arguments of one grouped expert projection of `N` output channels; every work tile holds up to `kBlocks * 16` slots of one expert.
- * The first projection has `2 * N` rows of weights, gates first, and stores their clamped SwiGLU.
- */
-struct ExpertArgs {
-    const _Float16* x = nullptr;
-    const float* x_scale = nullptr;
-    const int32_t* slots = nullptr;
-    const int32_t* tile_expert = nullptr;
-    const uint32_t* tile_first = nullptr;
-    const uint32_t* tile_count = nullptr;
-    const uint32_t* tiles = nullptr;
-    const ink::Qwen4FitqExpertDesc* descs = nullptr;
-    const uint32_t* streams = nullptr;
-    const uint16_t* srow = nullptr;
-    Bf16* y = nullptr;
-    uint32_t slots_per_x = 1, N = 0, K = 0, ldx = 0;
-    float limit = 0.0f;
-};
 
 template <typename Decoder, bool kDown, uint32_t kBlocks, uint32_t kColumns>
 __device__ __forceinline__ void expert_rows(
@@ -510,7 +514,8 @@ __global__ __launch_bounds__(32) void fitq2_expert_kernel(const ExpertArgs a) {
     const uint32_t row = threadIdx.x & 15u;
     const uint32_t half = threadIdx.x >> 4u;
     const uint32_t count = a.tile_count[wt];
-    const int32_t* slots = a.slots + a.tile_first[wt];
+    const uint32_t first = a.tile_first[wt];
+    const int32_t* slots = a.slots + first;
     const ink::Qwen4FitqExpertDesc& d = a.descs[a.tile_expert[wt]];
     const uint32_t code = kDown ? d.dn_code_id : d.gu_code_id;
     const float centre = kDown ? d.dn_centre : d.gu_centre;
@@ -518,7 +523,8 @@ __global__ __launch_bounds__(32) void fitq2_expert_kernel(const ExpertArgs a) {
     uint32_t row_at[kBlocks];
 #pragma unroll
     for (uint32_t b = 0u; b < kBlocks; ++b) {
-        row_at[b] = static_cast<uint32_t>(slots[min(16u * b + row, count - 1u)]) / a.slots_per_x * a.ldx * 2u;
+        const uint32_t m = min(16u * b + row, count - 1u);
+        row_at[b] = (kDown ? first + m : static_cast<uint32_t>(slots[m]) / a.slots_per_x) * a.ldx * 2u;
     }
     const uint32_t blocks = (count + 15u) >> 4u;
     F32x8 acc[kBlocks][kColumns] = {};
@@ -544,8 +550,8 @@ __global__ __launch_bounds__(32) void fitq2_expert_kernel(const ExpertArgs a) {
             const uint32_t m = 16u * b + 2u * e + half;
             if (m >= count) break;
             const uint32_t slot = static_cast<uint32_t>(slots[m]);
-            const float gain = a.x_scale[slot / a.slots_per_x];
-            Bf16* y = a.y + static_cast<size_t>(slot) * a.N + n;
+            const float gain = a.x_scale[kDown ? first + m : slot / a.slots_per_x];
+            Bf16* y = a.y + static_cast<size_t>(kDown ? slot : first + m) * a.N + n;
 #pragma unroll
             for (uint32_t j = 0u; j < kOut; ++j) {
                 float v = acc[b][j][e] * (scale[j] * gain);
@@ -654,7 +660,7 @@ void launch_hy4_fitq2_latent_moe_bf16(
     launch_expert_rows<false>(a, max_tiles, rows, stream);
     stage("moe_gate_up");
     hipLaunchKernelGGL(
-        expert_rotate_kernel, dim3(slots), ((inter + 127u) >> 7u) * 32u, 0, stream, act, ids, descs, dn_isigns, act_rows.rows,
+        expert_rotate_kernel, dim3(slots), ((inter + 127u) >> 7u) * 32u, 0, stream, a, act, ids, descs, dn_isigns, act_rows.rows,
         act_rows.scale, inter, act_rows.ld, dn_rot_in == 128u);
     stage("moe_act");
     a.x = act_rows.rows;
@@ -663,7 +669,6 @@ void launch_hy4_fitq2_latent_moe_bf16(
     a.streams = dn_streams;
     a.srow = dn_srow_f16;
     a.y = routed;
-    a.slots_per_x = 1u;
     a.N = D;
     a.K = inter;
     launch_expert_rows<true>(a, max_tiles, rows, stream);
