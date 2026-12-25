@@ -43,7 +43,10 @@ struct DeviceBlock {
     }
 };
 
-double gelu(double x) { return 0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0))); }
+double gelu(double x, bool tanh_form) {
+    if (tanh_form) return 0.5 * x * (1.0 + std::tanh(std::sqrt(2.0 / M_PI) * (x + 0.044715 * x * x * x)));
+    return 0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0)));
+}
 
 /** Computes `x W^T + b` for `[n, in]` rows. */
 std::vector<double> linear(const std::vector<double>& x, const std::vector<float>& w, const std::vector<float>& b, size_t in) {
@@ -74,7 +77,7 @@ std::vector<double> layer_norm(const std::vector<double>& x, const std::vector<f
 }
 
 /** Double-precision encoder block, checked against the upstream golden values before it is used as a reference. */
-std::vector<float> block_ref(const BlockWeights& w, const std::vector<float>& x0, int heads, double eps) {
+std::vector<float> block_ref(const BlockWeights& w, const std::vector<float>& x0, int heads, double eps, bool tanh_form = false) {
     const size_t H = w.norm1_w.size();
     const size_t N = x0.size() / H;
     const size_t hd = H / static_cast<size_t>(heads);
@@ -103,10 +106,39 @@ std::vector<float> block_ref(const BlockWeights& w, const std::vector<float>& x0
     const auto o = linear(mix, w.o_w, w.o_b, H);
     for (size_t i = 0; i < x.size(); ++i) x[i] += o[i];
     auto f = linear(layer_norm(x, w.norm2_w, w.norm2_b, eps), w.fc1_w, w.fc1_b, H);
-    for (double& e : f) e = gelu(e);
+    for (double& e : f) e = gelu(e, tanh_form);
     const auto m = linear(f, w.fc2_w, w.fc2_b, w.fc1_b.size());
     std::vector<float> out(x.size());
     for (size_t i = 0; i < x.size(); ++i) out[i] = static_cast<float>(x[i] + m[i]);
+    return out;
+}
+
+/** Samples both axes of the position grid, whatever their size, with the scale `(size + 0.1) / edge`. */
+std::vector<float> positions_ref(const std::vector<float>& position, int edge, int rows, int cols, int H) {
+    struct Tap {
+        int lo, hi;
+        double w;
+    };
+    const auto tap = [&](int i, int size) {
+        const double at = (i + 0.5) * edge / (size + 0.1) - 0.5;
+        const int lo = static_cast<int>(std::floor(at));
+        return Tap{std::clamp(lo, 0, edge - 1), std::clamp(lo + 1, 0, edge - 1), at - lo};
+    };
+    std::vector<float> out;
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+            const Tap y = tap(r, rows);
+            const Tap x = tap(c, cols);
+            for (int d = 0; d < H; ++d) {
+                const auto at = [&](int gy, int gx) {
+                    return static_cast<double>(position[(static_cast<size_t>(gy) * edge + gx + 1) * H + d]);
+                };
+                out.push_back(static_cast<float>(
+                    (1.0 - y.w) * ((1.0 - x.w) * at(y.lo, x.lo) + x.w * at(y.lo, x.hi)) +
+                    y.w * ((1.0 - x.w) * at(y.hi, x.lo) + x.w * at(y.hi, x.hi))));
+            }
+        }
+    }
     return out;
 }
 
@@ -119,6 +151,17 @@ void test_tiny_tower_against_upstream() {
     Buf<float> grid(static_cast<size_t>(N) * c.hidden), d_patches(patches), x(static_cast<size_t>(N) * c.hidden);
     launch_hy4_vit_positions(pos.d.d, grid.d, c.position_edge, 4, 6, c.hidden, nullptr);
     check("hy4_vit_positions_match_upstream", near_ref("positions", grid.get(), golden::positions, kTol));
+    const int edge = c.position_edge;
+    Buf<float> full(static_cast<size_t>(edge) * edge * c.hidden);
+    launch_hy4_vit_positions(pos.d.d, full.d, edge, edge, edge, c.hidden, nullptr);
+    check("hy4_vit_positions_copy_the_full_grid", full.get() == std::vector<float>(pos.h.begin() + c.hidden, pos.h.end()));
+    bool sampled = near_ref("position reference", positions_ref(w.position, edge, 4, 6, c.hidden), golden::positions, 1e-5f);
+    for (const auto& [rows, cols] : {std::pair<int, int>{edge, 3}, std::pair<int, int>{7, edge}}) {
+        Buf<float> g(static_cast<size_t>(rows) * cols * c.hidden);
+        launch_hy4_vit_positions(pos.d.d, g.d, edge, rows, cols, c.hidden, nullptr);
+        sampled = near_ref("one full axis", g.get(), positions_ref(pos.h, edge, rows, cols, c.hidden), 1e-4f) && sampled;
+    }
+    check("hy4_vit_positions_sample_an_axis_equal_to_the_edge", sampled);
     Buf<float> d_golden_pos(golden::positions);
     launch_hy4_vit_embed(d_patches.d, pw.d.d, pb.d.d, d_golden_pos.d, x.d, N, c.patch_dim(), c.hidden, nullptr);
     check("hy4_vit_patch_embed_matches_upstream", near_ref("embedded", x.get(), golden::embedded, kTol));
@@ -131,6 +174,17 @@ void test_tiny_tower_against_upstream() {
     const bool ref_ok = near_ref("block reference", block_ref(w.blocks[0], golden::embedded, c.heads, c.norm_eps), golden::block0, 2e-5f);
     const bool block_ok = near_ref("block0", bx.get(), golden::block0, 0.02f);
     check("hy4_vit_block_matches_upstream", ref_ok && block_ok);
+    const auto exact = block_ref(blocks[0]->rounded, golden::embedded, c.heads, c.norm_eps);
+    const auto approx = block_ref(blocks[0]->rounded, golden::embedded, c.heads, c.norm_eps, true);
+    const auto got = bx.get();
+    float err = 0.0f;
+    float gap = 0.0f;
+    for (size_t i = 0; i < exact.size(); ++i) {
+        err = std::max(err, std::fabs(got[i] - exact[i]));
+        gap = std::max(gap, std::fabs(approx[i] - exact[i]));
+    }
+    printf("  gelu: max_err=%g, distance between the two forms=%g\n", err, gap);
+    check("hy4_vit_block_uses_exact_gelu", gap > 1e-3f && err < 0.25f * gap);
 
     In mn(w.merger_norm), p0(w.proj0_w), b0(w.proj0_b), p2(w.proj2_w), b2(w.proj2_b), nl(w.newline);
     Buf<float> ex(golden::embedded);

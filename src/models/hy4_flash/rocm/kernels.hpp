@@ -69,7 +69,11 @@ void launch_hy4_engram_lookup_int4(
     const int32_t* hashes, const uint8_t* qweight, const uint16_t* scale_f16, const __hip_bfloat16* head_norms,
     __hip_bfloat16* out, int T, int heads, int D, int64_t n_rows, float eps, hipStream_t stream);
 
-/** Adds the gated Engram value of `proj[T, hc + 1, H]` into each stream of `hc_res[T, hc, H]`, except where `skip[t]` is set. */
+/**
+ * Adds `(g + hc_scales[c]) * pre_gamma * rmsnorm(value)` into each stream `c` of `hc_res[T, hc, H]`, where
+ * `g = sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))` and `s = dot(key, query) / sqrt(H)`. The keys and the value are rows of
+ * `proj[T, hc + 1, H]` plus `proj_b`. Rows with `skip[t]` set stay unchanged; a null `skip` processes every row.
+ */
 void launch_hy4_engram_gate_add(
     const __hip_bfloat16* proj, const __hip_bfloat16* proj_b, const __hip_bfloat16* key_norm,
     const __hip_bfloat16* query_norm, const __hip_bfloat16* pre_gamma, const __hip_bfloat16* hc_scales,
@@ -177,7 +181,10 @@ constexpr size_t hy4_vit_scratch_floats(int patches, int hidden, int heads, int 
            n * static_cast<size_t>(heads) * static_cast<size_t>(tile_rows);
 }
 
-/** Bilinearly resamples the learned `[edge * edge + 1, H]` grid, without its class row, to `[rows * cols, H]`. */
+/**
+ * Bilinearly resamples the learned `[edge * edge + 1, H]` grid, without its class row, to `[rows * cols, H]`. Both
+ * axes use the scale `(size + 0.1) / edge`; only an output of exactly `edge` by `edge` is copied unchanged.
+ */
 void launch_hy4_vit_positions(
     const __hip_bfloat16* position, float* out, int edge, int rows, int cols, int H, hipStream_t stream);
 

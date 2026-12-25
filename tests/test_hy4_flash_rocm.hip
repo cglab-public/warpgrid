@@ -14,6 +14,7 @@ namespace ref = ink::hy4_flash_ref;
 namespace dref = ink::hy4_flash_dfly_ref;
 
 constexpr float kEps = 1e-5f;
+constexpr float kEngramEps = 1e-5f;
 constexpr float kBf16Tol = 0.01f;
 
 void test_rmsnorm() {
@@ -104,14 +105,14 @@ void test_engram_lookup() {
             }
             dref::rmsnorm_f32(
                 v.data(), norms.h.data() + static_cast<size_t>(h) * D,
-                r.data() + (static_cast<size_t>(t) * heads + h) * D, D, kEps);
+                r.data() + (static_cast<size_t>(t) * heads + h) * D, D, kEngramEps);
         }
     }
     Buf<int32_t> d_h(hashes);
     Buf<uint8_t> d_q(q);
     Buf<uint16_t> d_s(sc);
     Buf<Bf16> out(std::vector<Bf16>(r.size(), __float2bfloat16(7.0f)));
-    launch_hy4_engram_lookup_int4(d_h.d, d_q.d, d_s.d, norms.d.d, out.d, T, heads, D, n_rows, kEps, nullptr);
+    launch_hy4_engram_lookup_int4(d_h.d, d_q.d, d_s.d, norms.d.d, out.d, T, heads, D, n_rows, kEngramEps, nullptr);
     const auto got = In::widen(out.get());
     bool skipped_zero = true;
     for (int i = 0; i < heads * D; ++i) skipped_zero = skipped_zero && got[static_cast<size_t>(2) * heads * D + i] == 0.0f;
@@ -138,25 +139,27 @@ void test_engram_gate_add() {
             return v;
         };
         std::vector<float> vn(sH), k(sH), q(sH);
-        dref::rmsnorm_f32(biased(hc).data(), gamma.h.data(), vn.data(), H, kEps);
+        dref::rmsnorm_f32(biased(hc).data(), gamma.h.data(), vn.data(), H, kEngramEps);
         for (int c = 0; c < hc; ++c) {
             float* rc = r.data() + (t * hc + c) * sH;
-            dref::rmsnorm_f32(biased(c).data(), kn.h.data() + c * sH, k.data(), H, kEps);
-            dref::rmsnorm_f32(rc, qn.h.data() + c * sH, q.data(), H, kEps);
+            dref::rmsnorm_f32(biased(c).data(), kn.h.data() + c * sH, k.data(), H, kEngramEps);
+            dref::rmsnorm_f32(rc, qn.h.data() + c * sH, q.data(), H, kEngramEps);
             double dot = 0.0;
             for (size_t d = 0; d < sH; ++d) dot += static_cast<double>(q[d]) * k[d];
-            const double alpha = 1.0 / (1.0 + std::exp(-dot / std::sqrt(static_cast<double>(H))));
-            for (size_t d = 0; d < sH; ++d) rc[d] += static_cast<float>(alpha * scales.h[c * sH + d] * vn[d]);
+            const double score = dot / std::sqrt(static_cast<double>(H));
+            const double root = std::copysign(std::sqrt(std::max(std::fabs(score), 1e-6)), score);
+            const double g = 1.0 / (1.0 + std::exp(-root));
+            for (size_t d = 0; d < sH; ++d) rc[d] += static_cast<float>((g + scales.h[c * sH + d]) * vn[d]);
         }
     }
     launch_hy4_engram_gate_add(
-        proj.d.d, bias.d.d, kn.d.d, qn.d.d, gamma.d.d, scales.d.d, nullptr, res.d.d, T, hc, H, kEps, nullptr);
+        proj.d.d, bias.d.d, kn.d.d, qn.d.d, gamma.d.d, scales.d.d, nullptr, res.d.d, T, hc, H, kEngramEps, nullptr);
     check("hy4_engram_gate_add_matches_formula", near_ref("engram gate", res.d, r, kBf16Tol));
 
     In masked(res.h);
     Buf<uint8_t> skip(std::vector<uint8_t>{1, 0});
     launch_hy4_engram_gate_add(
-        proj.d.d, bias.d.d, kn.d.d, qn.d.d, gamma.d.d, scales.d.d, skip.d, masked.d.d, T, hc, H, kEps, nullptr);
+        proj.d.d, bias.d.d, kn.d.d, qn.d.d, gamma.d.d, scales.d.d, skip.d, masked.d.d, T, hc, H, kEngramEps, nullptr);
     std::copy(res.h.begin(), res.h.begin() + static_cast<long>(hc * sH), r.begin());
     const auto got = In::widen(masked.d.get());
     const bool untouched = std::equal(res.h.begin(), res.h.begin() + static_cast<long>(hc * sH), got.begin());
