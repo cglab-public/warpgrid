@@ -2499,6 +2499,22 @@ public:
         return on;
     }
 
+    /** Smallest `max_tokens` for which Hy4.1-flash thinks when the server keeps an answer reserve. */
+    static constexpr int kHy4FlashMinThinkingMaxTokens = 64;
+
+    /**
+     * Returns whether a Hy4.1-flash request with an answer reserve is too short to think: its few thinking tokens would
+     * end in the middle of a thought, which then continues in the answer. A request that asks for thinking, with
+     * `enable_thinking` or an effort other than low or minimal, always keeps it.
+     */
+    static bool hy4_flash_skips_short_thinking(const json::Value& req, int max_tokens, int reserve_answer_tokens) {
+        if (reserve_answer_tokens <= 0 || max_tokens >= kHy4FlashMinThinkingMaxTokens) return false;
+        const auto& kwargs = req["chat_template_kwargs"];
+        if (!hy4_flash_thinking_enabled(req) || kwargs["enable_thinking"].as_bool(false)) return false;
+        const auto& effort = req["reasoning_effort"].is_string() ? req["reasoning_effort"] : kwargs["reasoning_effort"];
+        return !effort.is_string() || effort.as_str() == "low" || effort.as_str() == "minimal";
+    }
+
     /** Returns the sentence that tells Hy4.1-flash which JSON the request's `response_format` allows, and leaves function calls free; empty when it asks for none. */
     static std::string hy4_flash_format_instruction(const json::Value& req, bool has_tools) {
         const auto& format = req["response_format"];
