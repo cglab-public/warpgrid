@@ -2658,8 +2658,7 @@ class OpenAIServer : public HttpServerBase {
         st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
         st->max_tokens = clamped_max_tokens;
         const int reserve_ans = parse_reserve_answer_tokens(req, default_reserve_answer_tokens_);
-        st->think_tracker.budget = compute_effective_thinking_budget(
-            sp.thinking_budget, clamped_max_tokens, reserve_ans);
+        st->think_tracker.set_budget(sp.thinking_budget, clamped_max_tokens, reserve_ans);
 
         bool loop_nudge_applied = false;
         SessionLoopResult session_loop_res;

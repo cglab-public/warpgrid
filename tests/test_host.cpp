@@ -16459,6 +16459,148 @@ static void test_reserve_answer_tokens_and_truncated_in_reasoning() {
     fx.model->set_script({tok.eos_id});
 }
 
+/** Counts the tokens past the budget until the bias of a thinking tracker reaches its maximum of 30; -1 without a budget, -2 for an early bias. */
+static int tokens_until_full_think_bias(int requested, int max_tokens, int reserve) {
+    ink::ThinkingBudgetTracker t;
+    t.thinking_id = 10;
+    t.end_message_id = 11;
+    t.set_budget(requested, max_tokens, reserve);
+    if (t.budget <= 0) return -1;
+    t.on_token(10);
+    for (int n = 1; n <= t.budget + 1000; ++n) {
+        t.on_token(5);
+        if (n < t.budget && t.end_message_bias() != 0.0f) return -2;
+        if (t.end_message_bias() >= 30.0f) return n - t.budget;
+    }
+    return -1;
+}
+
+static void test_reserve_answer_tokens_bias_fits_answer_room() {
+    EXPECT_EQ(tokens_until_full_think_bias(0, 32, 128), 5);
+    EXPECT_EQ(tokens_until_full_think_bias(0, 64, 128), 11);
+    EXPECT_EQ(tokens_until_full_think_bias(0, 384, 128), 31);
+    EXPECT_EQ(tokens_until_full_think_bias(0, 8000, 2048), 59);
+    EXPECT_EQ(tokens_until_full_think_bias(100, 8000, 2048), 59);
+    EXPECT_EQ(tokens_until_full_think_bias(8, 32, 0), 59);
+    EXPECT_EQ(tokens_until_full_think_bias(0, 32, 0), -1);
+    for (int max_tokens = 1; max_tokens <= 1024; ++max_tokens) {
+        for (int reserve : {1, 16, 128, 2048}) {
+            ink::ThinkingBudgetTracker t;
+            t.set_budget(0, max_tokens, reserve);
+            EXPECT_EQ(t.budget, ink::compute_effective_thinking_budget(0, max_tokens, reserve));
+            const int room = max_tokens - t.budget;
+            const int past = tokens_until_full_think_bias(0, max_tokens, reserve);
+            EXPECT_TRUE(past >= 0 && past <= std::max(0, room / 4));
+        }
+    }
+
+    ink::ThinkingBudgetTracker reused;
+    reused.set_budget(0, 32, 128);
+    EXPECT_TRUE(reused.bias_step > 0.5f);
+    reused.set_budget(8, 32, 0);
+    EXPECT_TRUE(reused.bias_step == 0.5f);
+}
+
+/** Sends the short requests that a model which never stops thinking by itself must still answer. */
+static void check_short_requests_get_an_answer(int port) {
+    EXPECT_TRUE(port > 0);
+    const auto ask = [&](const std::string& extra) {
+        const auto r = cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body("hi", "\"temperature\":0," + extra));
+        return json::parse(r.body)["choices"].arr.at(0);
+    };
+    for (const char* limit : {"32", "64", "128"}) {
+        const auto c = ask(std::string("\"reserve_answer_tokens\":128,\"max_tokens\":") + limit);
+        EXPECT_EQ(c["message"]["content"].as_str(), std::string("K"));
+        EXPECT_EQ(c["finish_reason"].as_str(), std::string("stop"));
+    }
+    const auto off = ask("\"max_tokens\":32");
+    EXPECT_EQ(off["message"]["content"].as_str(), std::string(""));
+    EXPECT_EQ(off["finish_reason"].as_str(), std::string("length"));
+}
+
+/** Token choice of a model that prefers to go on thinking by 20 logits and answers "K" once its thinking has ended. */
+struct StubbornThinker {
+    int32_t think_start = -1, think_end = -1, think = -1, answer = -1, eos = -1;
+    int32_t after(int32_t last) const { return last == think_end ? answer : last == answer ? eos : think; }
+    void row(int32_t last, float* logits) const { logits[after(last)] = 20.0f; }
+};
+
+static void test_reserve_answer_tokens_short_requests_openai_server() {
+    struct StubbornModel : cov::ScriptedModel {
+        StubbornThinker brain;
+        int32_t forward_and_greedy(const int32_t*, int, int, int = 0) { return brain.think_start; }
+        void forward_logits(const int32_t*, int, int, std::vector<float>& out, int = 0) {
+            out.assign(static_cast<size_t>(cfg.vocab_size), 0.0f);
+            out[static_cast<size_t>(brain.think_start)] = 20.0f;
+        }
+        void forward_batch_decode_greedy(const int32_t* toks, const int32_t*, const int32_t*, int B, int32_t* out) {
+            for (int b = 0; b < B; ++b) out[b] = brain.after(toks[b]);
+        }
+        void forward_batch_decode_logits(const int32_t* toks, const int32_t*, const int32_t*, int B, std::vector<float>& flat) {
+            const size_t V = static_cast<size_t>(cfg.vocab_size);
+            flat.assign(static_cast<size_t>(B) * V, 0.0f);
+            for (int b = 0; b < B; ++b) brain.row(toks[b], flat.data() + static_cast<size_t>(b) * V);
+        }
+    };
+    auto& fx = cov::server_fixture();
+    auto* m = new StubbornModel();
+    m->quiet = true;
+    m->n_threads = 1;
+    const std::string path = e7::tmp_path("cov_stubborn.gguf");
+    e7::TinySpec spec;
+    e7::build_tiny_gguf(spec, path);
+    m->load(path, 256, 64, 2);
+    std::remove(path.c_str());
+    m->brain = {fx.tok->thinking_id, fx.tok->thinking_end_id, cov::byte_ids(*fx.tok, "x").at(0),
+                cov::byte_ids(*fx.tok, "K").at(0), fx.tok->eos_id};
+    check_short_requests_get_an_answer(cov::start_server<StubbornModel>([&](int p) {
+        return new ink::OpenAIServer<StubbornModel>(*m, *fx.tok, "stubborn", p);
+    }));
+}
+
+static void test_reserve_answer_tokens_short_requests_deepseek_server() {
+    struct StubbornBackend : public ink::ModelBackend {
+        StubbornThinker brain;
+        StubbornBackend() {
+            max_slots = 2;
+            max_seq_len = 2048;
+            max_batch_tokens = 256;
+            num_kv_blocks = 64;
+            num_snapshots = 0;
+        }
+        std::string arch_name() const override { return "deepseek41"; }
+        void load(const std::string&, int, int, int) override {}
+        void reset_cache(int) override {}
+        int32_t forward_and_greedy(const int32_t* toks, int T, int, int) override { return brain.after(toks[T - 1]); }
+        void forward_batch_decode_greedy(const int32_t* toks, const int32_t*, const int32_t*, int B, int32_t* out) override {
+            for (int b = 0; b < B; ++b) out[b] = brain.after(toks[b]);
+        }
+        void forward_logits(const int32_t* toks, int T, int, std::vector<float>& out, int) override {
+            out.assign(256, 0.0f);
+            brain.row(toks[T - 1], out.data());
+        }
+    };
+    auto* tok = new ink::Tokenizer();
+    std::vector<std::string> vocab;
+    std::vector<int32_t> types;
+    for (int c = 0; c < 128; ++c) {
+        vocab.push_back(std::string(1, static_cast<char>(c)));
+        types.push_back(1);
+    }
+    for (const char* t : {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜System｜>", "<｜User｜>", "<｜Assistant｜>", "<think>", "</think>"}) {
+        vocab.push_back(t);
+        types.push_back(3);
+    }
+    tok->load_from_vectors(vocab, {}, types, 128, 129, ink::ChatFormat::DeepSeek);
+    tok->think_start_id = 133;
+    tok->think_end_id = 134;
+    auto* m = new StubbornBackend();
+    m->brain = {133, 134, static_cast<int32_t>('x'), static_cast<int32_t>('K'), 129};
+    check_short_requests_get_an_answer(cov::start_server<StubbornBackend>([&](int p) {
+        return new ink::DeepSeekOpenAIServer(*m, *tok, "stubborn-ds", p);
+    }));
+}
+
 static void test_storage_preflight_nvme_hmb_and_slave_chains() {
     namespace fs = std::filesystem;
     // 1) Controller name parsing
@@ -18665,6 +18807,9 @@ int main(int argc, char** argv) {
     run_test("test_exl3_1bpw_and_per_expert_mixed_bit_layout", test_exl3_1bpw_and_per_expert_mixed_bit_layout);
     run_test("test_ergo_cold_tail_router_pruning", test_ergo_cold_tail_router_pruning);
     run_test("test_reserve_answer_tokens_and_truncated_in_reasoning", test_reserve_answer_tokens_and_truncated_in_reasoning);
+    run_test("reserve_answer_tokens_bias_fits_answer_room", test_reserve_answer_tokens_bias_fits_answer_room);
+    run_test("reserve_answer_tokens_short_requests_openai_server", test_reserve_answer_tokens_short_requests_openai_server);
+    run_test("reserve_answer_tokens_short_requests_deepseek_server", test_reserve_answer_tokens_short_requests_deepseek_server);
     run_test("test_storage_preflight_nvme_hmb_and_slave_chains", test_storage_preflight_nvme_hmb_and_slave_chains);
     run_test("test_portable_snapdragon_arm_riscv_rvv_and_topology", test_portable_snapdragon_arm_riscv_rvv_and_topology);
     run_test("test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke", test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke);
