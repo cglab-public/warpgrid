@@ -342,48 +342,7 @@ __global__ void hy4_dfly_mla_attn_reuse_batch_kernel(
     }
 }
 
-/** Warp-cooperative blockwise FP8 (`128x128`) linear projection writing FP32 logits `[T, N]`. */
-__global__ void hy4_dfly_fp8_b128_linear_f32_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const uint8_t* __restrict__ w_fp8,
-    const __nv_bfloat16* __restrict__ w_scale,
-    float* __restrict__ y,
-    int T,
-    int N,
-    int K,
-    int block_r,
-    int block_c) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
-    const int t = blockIdx.y;
-    if (row >= N || t >= T) return;
-
-    const __nv_bfloat16* xr = x + static_cast<size_t>(t) * K;
-    const uint8_t* wr = w_fp8 + static_cast<size_t>(row) * K;
-    const int sc_cols = (K + block_c - 1) / block_c;
-    const __nv_bfloat16* sr = w_scale + static_cast<size_t>(row / block_r) * sc_cols;
-
-    float acc = 0.0f;
-    for (int c = lane * 4; c < K; c += 128) {
-        const float sc = __bfloat162float(sr[c / block_c]);
-        const uint32_t w4 = *reinterpret_cast<const uint32_t*>(wr + c);
-        const uint2 x4 = *reinterpret_cast<const uint2*>(xr + c);
-        const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(&x4);
-        float sub = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint8_t b = static_cast<uint8_t>((w4 >> (8 * i)) & 0xFFu);
-            const __nv_fp8_e4m3 f8 = *reinterpret_cast<const __nv_fp8_e4m3*>(&b);
-            sub += static_cast<float>(f8) * __bfloat162float(xp[i]);
-        }
-        acc += sub * sc;
-    }
-    for (int mask = 16; mask > 0; mask >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, mask);
-    if (lane == 0) y[static_cast<size_t>(t) * N + row] = acc;
-}
-
-/** Multi-token (`2 <= kT <= 8`) weight-sharing 128-bit FP8 E4M3FN `128x128` linear writing FP32 logits `[kT, N]`. */
+/** Weight-sharing 128-bit FP8 E4M3FN `128x128` linear over `1 <= kT <= 16` rows writing FP32 logits `[kT, N]`. */
 template <int kT>
 __global__ void hy4_dfly_fp8_b128_linear_f32_batch_kernel(
     const __nv_bfloat16* __restrict__ x,

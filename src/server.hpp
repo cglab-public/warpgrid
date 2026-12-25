@@ -65,6 +65,18 @@ inline int apply_pp_spec_gate_compat(M& model, int slot_id, int requested_k) {
     return requested_k;
 }
 
+/** Drafts `k` tokens for all `B` slots in one model call when the model opts in; returns false when it does not. */
+template <typename M>
+inline bool try_draft_tokens_batch_compat(
+    M& model, const int32_t* anchors, const int32_t* positions, const int32_t* slots, int B, int k, int32_t* out_flat) {
+    if constexpr (requires { { model.drafts_all_slots_together() } -> std::convertible_to<bool>; }) {
+        if (k <= 0 || !model.drafts_all_slots_together()) return false;
+        model.draft_tokens_batch(anchors, positions, slots, B, k, out_flat, nullptr, nullptr);
+        return true;
+    }
+    return false;
+}
+
 template <typename M>
 inline int try_draft_tokens_compat(M& model, int32_t anchor, int pos, int k, int32_t* out_drafts, int slot_id) {
     if constexpr (requires { model.try_draft_tokens(anchor, pos, k, out_drafts, slot_id); }) {
@@ -2032,6 +2044,8 @@ class OpenAIServer : public HttpServerBase {
                         }
                         if (!skip_b1_pre_draft) {
                         int max_non_df2_k = 0;
+                        const bool drafted_together = !is_df2 && try_draft_tokens_batch_compat(
+                            model_, h_anchors, h_pos, h_slots, B, draft_k_batch, flat_drafts);
                         for (int b = 0; b < B; ++b) {
                             auto& r = active[dec_indices[b]];
                             if (is_df2 && r->temperature > 0.0f) {
@@ -2040,6 +2054,9 @@ class OpenAIServer : public HttpServerBase {
                             } else if (is_df2) {
                                 model_.draft_tokens(r->last_tok, r->pos, draft_k_batch, drafts[b], r->slot_id,
                                                     nullptr, h_batch_q + (size_t)b * draft_k_batch);
+                            } else if (drafted_together) {
+                                std::copy_n(flat_drafts + (size_t)b * draft_k_batch, draft_k_batch, drafts[b]);
+                                max_non_df2_k = draft_k_batch;
                             } else {
                                 int got = try_draft_tokens_compat(model_, r->last_tok, r->pos, draft_k_batch, drafts[b], r->slot_id);
                                 if (got < 0) got = 0;

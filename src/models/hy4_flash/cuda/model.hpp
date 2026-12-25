@@ -4,6 +4,7 @@
 #include "elastic_decode.hpp"
 #include "fitq2_format.hpp"
 #include "model_backend.hpp"
+#include "models/hy4_flash/batch_plan.hpp"
 #include "models/hy4_flash/config.hpp"
 #include "models/hy4_flash/dfly_config.hpp"
 #include "models/hy4_flash/dfly_reference.hpp"
@@ -18,6 +19,9 @@
 #include <vector>
 
 namespace ink {
+
+/** Largest number of `(row, expert)` pairs the MoE dedup tables hold. */
+inline constexpr int kHy4MoeDedupPairs = 256;
 
 /** Unified linear weight supporting BF16, compressed-tensors FP8_B128, and FITQ 2.0. */
 struct Hy4FlashLinearWeight {
@@ -231,10 +235,19 @@ struct Hy4FlashDFlyState {
     __nv_bfloat16* d_lc_act = nullptr;
     __nv_bfloat16* d_lc_low = nullptr;
     float* d_logits_local = nullptr;
-    float* d_verify_logits_local = nullptr;
-    float* d_verify_max_vals = nullptr;
-    int32_t* d_verify_argmax = nullptr;
     float* d_conf_prob = nullptr;
+};
+
+/** Sampling parameters of one slot in a packed speculative verify. */
+struct Hy4FlashRowSampler {
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    int top_k = 0;
+    float min_p = 0.0f;
+    std::mt19937* rng = nullptr;
+    const std::vector<std::vector<std::pair<double, int32_t>>>* q_dists = nullptr;
+    const ThinkingBudgetTracker* think_tracker = nullptr;
+    const DryRepetitionTracker* dry_tracker = nullptr;
 };
 
 /** Per-sequence KV, IndexPool, and token-history state for one slot. */
@@ -301,6 +314,21 @@ public:
     std::vector<int32_t> h_eg_win_scratch;
     std::vector<cudaGraphExec_t> decode_graphs;
     std::vector<bool> decode_graph_warmed;
+    std::vector<cudaGraphExec_t> row_graphs;
+    std::vector<bool> row_graph_warmed;
+    int32_t* d_row_pos = nullptr;
+    int32_t* d_row_slot = nullptr;
+    __nv_bfloat16** d_kv_by_slot = nullptr;
+    __nv_bfloat16** d_idx_token_k_by_slot = nullptr;
+    __nv_bfloat16** d_idx_pool_k_by_slot = nullptr;
+    float* d_row_logits_local = nullptr;
+    float* d_row_logits_all = nullptr;
+    float* d_row_max_vals = nullptr;
+    int32_t* d_row_argmax = nullptr;
+    int32_t* h_pinned_rows = nullptr;
+    float* h_pinned_row_vals = nullptr;
+    int32_t* h_pinned_row_idxs = nullptr;
+    std::vector<float> h_row_logits;
     __nv_bfloat16* d_hc_res = nullptr;
     float* d_hc_post = nullptr;
     int32_t* d_moe_uniq_n = nullptr;
@@ -337,7 +365,7 @@ public:
     int32_t* d_moe_ids = nullptr;
     float* d_moe_wts = nullptr;
     __nv_bfloat16* d_lat_in = nullptr;
-    float* d_lat_accum = nullptr;
+    long long* d_lat_accum = nullptr;
     __nv_bfloat16* d_lat_out = nullptr;
     __nv_bfloat16* d_exp_gate_up = nullptr;
     __nv_bfloat16* d_exp_act = nullptr;
@@ -411,7 +439,10 @@ public:
     void set_prefill_tail_remaining(int) {}
     bool spec_seed_history(int, const int32_t*, int) { return false; }
     void spec_seed_history(int, const std::vector<int32_t>&) {}
-    int effective_batch_draft_k(int, int, bool = false) const noexcept { return dfly_active() ? draft_k : 0; }
+    int effective_batch_draft_k(int B, int k, bool = false) const noexcept {
+        return dfly_active() ? hy4_flash_batch::packed_draft_k(B, std::min(k, draft_k)) : 0;
+    }
+    bool drafts_all_slots_together() const noexcept { return dfly_active(); }
     ElasticDecodePolicy elastic_decode_policy() const {
         return elastic_policy_for(ElasticModelFamily::GenericGguf, false, false);
     }
@@ -443,25 +474,10 @@ public:
         float min_p = 0.0f, const DryRepetitionTracker* dry_tracker = nullptr, int slot_id = 0);
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
-        int B, int L, int32_t* h_out_tokens) {
-        for (int b = 0; b < B; ++b) {
-            forward_verify_greedy(
-                h_tokens + static_cast<size_t>(b) * L, L, h_positions[b],
-                h_out_tokens + static_cast<size_t>(b) * L, h_slots[b]);
-        }
-    }
+        int B, int L, int32_t* h_out_tokens);
     void forward_batch_verify_ragged_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
-        const int32_t* h_lens, int B, int32_t* h_out_tokens) {
-        int off = 0;
-        for (int b = 0; b < B; ++b) {
-            const int L = h_lens[b];
-            forward_verify_greedy(
-                h_tokens + off, L, h_positions[b],
-                h_out_tokens + off, h_slots[b]);
-            off += L;
-        }
-    }
+        const int32_t* h_lens, int B, int32_t* h_out_tokens);
     void forward_batch_verify_sampled(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int L,
@@ -470,35 +486,12 @@ public:
         const int* top_ks = nullptr,
         const std::vector<std::vector<std::pair<double, int32_t>>>* const* q_dists = nullptr,
         const float* min_ps = nullptr,
-        const DryRepetitionTracker* const* dry_trackers = nullptr) {
-        for (int b = 0; b < B; ++b) {
-            h_out_results[b] = forward_verify_sampled(
-                h_tokens + static_cast<size_t>(b) * L, L, h_positions[b],
-                temps != nullptr ? temps[b] : 0.0f,
-                top_ps != nullptr ? top_ps[b] : 1.0f,
-                *rngs[b],
-                think_trackers != nullptr ? think_trackers[b] : nullptr,
-                top_ks != nullptr ? top_ks[b] : 0,
-                q_dists != nullptr ? q_dists[b] : nullptr,
-                min_ps != nullptr ? min_ps[b] : 0.0f,
-                dry_trackers != nullptr ? dry_trackers[b] : nullptr,
-                h_slots[b]);
-        }
-    }
+        const DryRepetitionTracker* const* dry_trackers = nullptr);
     void draft_tokens_batch(
         const int32_t* h_anchors, const int32_t* h_positions, const int32_t* h_slots,
         int B, int k, int32_t* h_out_drafts,
         const DFlash2SelectParams* sel_params = nullptr,
-        DraftTokenDist* h_out_q = nullptr) {
-        for (int b = 0; b < B; ++b) {
-            draft_tokens(
-                h_anchors[b], h_positions[b], k,
-                h_out_drafts + static_cast<size_t>(b) * k,
-                h_slots[b],
-                sel_params != nullptr ? (sel_params + b) : nullptr,
-                h_out_q != nullptr ? (h_out_q + static_cast<size_t>(b) * k) : nullptr);
-        }
-    }
+        DraftTokenDist* h_out_q = nullptr);
 
 private:
     void* gpu_alloc(size_t bytes);
@@ -545,26 +538,57 @@ private:
     void allreduce_bf16(__nv_bfloat16* dev_buf, size_t count);
     void check_rdma_ok() const;
     void lm_head_proj(int T, const __nv_bfloat16* x, float* y_local);
-    void lm_head_proj_all(int T, const __nv_bfloat16* x, float* y_local);
+    void linear_f32_rows(int T, const __nv_bfloat16* x, const Hy4FlashLinearWeight& W, float* y_local);
+    void launch_fp8_swiglu_batch(
+        int T, const __nv_bfloat16* x, const Hy4FlashLinearWeight& gate, const Hy4FlashLinearWeight& up, __nv_bfloat16* out);
+    template <bool OutF32>
+    void launch_bf16_batch(int T, const __nv_bfloat16* x, const __nv_bfloat16* w, void* y, int N, int K);
     void run_forward_chunk(
         const int32_t* h_tokens, int T, int start_pos, int slot_id,
-        bool need_full_logits, const int32_t* d_pos_ptr = nullptr, bool all_pos_logits = false);
+        bool need_full_logits, const int32_t* d_pos_ptr = nullptr,
+        const hy4_flash_batch::RowPlan* plan = nullptr);
     void run_forward_decode_m1(int32_t tok, int start_pos, int slot_id, bool need_full_logits);
     void execute_reset_cache_local(int slot_id);
     int32_t execute_forward_greedy_local(const int32_t* h_tokens, int T, int start_pos, int slot_id);
     void execute_forward_logits_local(const int32_t* h_tokens, int T, int start_pos, std::vector<float>* h_logits, int slot_id);
-    void execute_draft_tokens_local(
-        int32_t anchor_tok, int anchor_pos, int k, int32_t* h_out_drafts, int slot_id,
-        DraftTokenDist* h_out_q = nullptr);
-    void execute_verify_greedy_local(
-        const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id);
-    SpecVerifyResult execute_verify_sampled_local(
-        const int32_t* h_tokens, int T, int start_pos, float temperature, float top_p,
-        std::mt19937* rng, const ThinkingBudgetTracker* think_tracker,
-        int top_k, const std::vector<std::vector<std::pair<double, int32_t>>>* q_dists,
-        float min_p, const DryRepetitionTracker* dry_tracker, int slot_id,
-        bool force_sampled = false);
-    void execute_rollback_local(int committed_seq_len, int accepted_idx, int slot_id);
+    void execute_draft_batch_local(
+        const int32_t* h_anchors, const int32_t* h_positions, const int32_t* h_slots,
+        int B, int k, int32_t* h_out_drafts, DraftTokenDist* h_out_q);
+    void draft_group(
+        const std::vector<int>& group, const int32_t* h_anchors, const int32_t* h_positions, const int32_t* h_slots,
+        int k, int k_eff, int32_t* h_out_drafts, DraftTokenDist* h_out_q);
+    void execute_rollback_local(int committed_seq_len, int accepted_idx, int slot_id, int row_base);
+
+    hy4_flash_batch::EngramHashSpec engram_hash_spec(const Hy4FlashEngramLayerWeights& eg) const;
+    void upload_engram_rows(const hy4_flash_batch::RowPlan& plan);
+    void capture_dfly_topk(
+        int layer, int T, int slot_id, int end_pos, const int32_t* sparse_ptr, int sparse_k,
+        const hy4_flash_batch::RowPlan* plan);
+    void run_forward_rows(const hy4_flash_batch::RowPlan& plan);
+    std::vector<int32_t> reduce_row_argmax(
+        const float* d_vals, const int32_t* d_idxs, int n, bool share_with_workers);
+    void gather_row_logits(int n, float* h_out);
+    void commit_rows(const hy4_flash_batch::RowPlan& plan, const int32_t* accepted);
+    template <typename F>
+    void for_each_row_group(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int B, F&& f);
+    void check_batch_args(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int B) const;
+    void bcast_rows_cmd(
+        DsTpStepCmd cmd, const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int B);
+    void execute_batch_decode_greedy_local(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, int32_t* h_out_tokens);
+    void execute_batch_decode_logits_local(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, float* h_logits);
+    void execute_batch_verify_greedy_local(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int B, int32_t* h_out_tokens);
+    void execute_batch_verify_sampled_local(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int B, const Hy4FlashRowSampler* samplers, SpecVerifyResult* h_out_results);
     void bcast_tp_cmd(const DsTpStepCmd& cmd, const int32_t* tokens = nullptr, int n_toks = 0);
 };
 

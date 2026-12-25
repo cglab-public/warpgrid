@@ -94,26 +94,24 @@ void Hy4FlashModel::allocate_dfly_buffers() {
     const int kv_stride = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
     const int max_k = dfly.cfg.max_speculative_tokens();
     dfly.max_q = std::max(1, dfly.cfg.query_width(max_k));
+    const size_t R = static_cast<size_t>(hy4_flash_batch::kMaxRows);
     dfly.max_verify_l = max_k + 1;
     dfly.max_reuse_k = dfly.cfg.target_index_topk + dfly.cfg.context_local_window + dfly.max_q;
 
-    dfly.d_query_tokens = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(dfly.max_q) * sizeof(int32_t)));
-    dfly.d_h = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(dfly.max_q) * H * sizeof(__nv_bfloat16)));
-    dfly.d_norm = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(dfly.max_q) * H * sizeof(__nv_bfloat16)));
-    dfly.d_comb = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(2 * H) * sizeof(__nv_bfloat16)));
-    dfly.d_fused = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(H) * sizeof(__nv_bfloat16)));
+    dfly.d_query_tokens = static_cast<int32_t*>(gpu_alloc(R * sizeof(int32_t)));
+    dfly.d_h = static_cast<__nv_bfloat16*>(gpu_alloc(R * H * sizeof(__nv_bfloat16)));
+    dfly.d_norm = static_cast<__nv_bfloat16*>(gpu_alloc(R * H * sizeof(__nv_bfloat16)));
+    dfly.d_comb = static_cast<__nv_bfloat16*>(gpu_alloc(R * static_cast<size_t>(2 * H) * sizeof(__nv_bfloat16)));
+    dfly.d_fused = static_cast<__nv_bfloat16*>(gpu_alloc(R * static_cast<size_t>(H) * sizeof(__nv_bfloat16)));
     dfly.d_kv_block = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(dfly.max_q) * kv_stride * sizeof(__nv_bfloat16)));
     dfly.d_reuse_indices = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(dfly.max_q) * dfly.max_reuse_k * sizeof(int32_t)));
 
     const int lc_inter_loc = std::max(1, dfly.cfg.logit_correction_intermediate_size / tp_size);
     const int lc_rank = std::max(1, dfly.cfg.logit_correction_rank);
     dfly.d_lc_act = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(lc_inter_loc) * sizeof(__nv_bfloat16)));
-    dfly.d_lc_low = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(lc_rank) * sizeof(__nv_bfloat16)));
-    dfly.d_logits_local = static_cast<float*>(gpu_alloc(static_cast<size_t>(max_k) * vocab_count_loc * sizeof(float)));
-    dfly.d_verify_logits_local = static_cast<float*>(gpu_alloc(static_cast<size_t>(dfly.max_verify_l) * vocab_count_loc * sizeof(float)));
-    dfly.d_verify_max_vals = static_cast<float*>(gpu_alloc(static_cast<size_t>(dfly.max_verify_l) * sizeof(float)));
-    dfly.d_verify_argmax = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(dfly.max_verify_l) * sizeof(int32_t)));
-    dfly.d_conf_prob = static_cast<float*>(gpu_alloc(sizeof(float)));
+    dfly.d_lc_low = static_cast<__nv_bfloat16*>(gpu_alloc(R * static_cast<size_t>(lc_rank) * sizeof(__nv_bfloat16)));
+    dfly.d_logits_local = static_cast<float*>(gpu_alloc(R * static_cast<size_t>(vocab_count_loc) * sizeof(float)));
+    dfly.d_conf_prob = static_cast<float*>(gpu_alloc(R * sizeof(float)));
 
     const int n_dfly = dfly.cfg.num_hidden_layers;
     for (int s = 0; s < max_slots; ++s) {
