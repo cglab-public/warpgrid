@@ -209,15 +209,50 @@ std::vector<int32_t> answer(ink::Hy4FlashModel& model, const ink::Tokenizer& tok
     return ids;
 }
 
+/**
+ * Repeats a greedy answer with drafting, checks that the tokens are the same and returns the mean accepted drafts per
+ * step. With `fresh`, every step drafts from a new prefill of the committed tokens instead of the running state.
+ */
+double check_drafting(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, int prompt, bool fresh) {
+    const int n = static_cast<int>(ids.size()), k = model.draft_k;
+    std::string counts;
+    int accepted = 0, steps = 0;
+    bool same = true;
+    model.reset_cache(0);
+    int32_t next = model.forward_and_greedy(ids.data(), prompt, 0, 0);
+    for (int pos = prompt; pos + 1 < n && same; ++steps) {
+        same = next == ids[static_cast<size_t>(pos)];
+        if (fresh) {
+            model.reset_cache(0);
+            model.forward_and_greedy(ids.data(), pos, 0, 0);
+        }
+        std::vector<int32_t> block(static_cast<size_t>(k) + 1u, next), out(static_cast<size_t>(k) + 1u);
+        model.draft_tokens(next, pos, k, block.data() + 1, 0);
+        model.forward_verify_greedy(block.data(), k + 1, pos, out.data(), 0);
+        int a = 0;
+        while (a < k && out[static_cast<size_t>(a)] == block[static_cast<size_t>(a) + 1u]) ++a;
+        for (int i = 1; i <= a && pos + i < n; ++i) same = same && block[static_cast<size_t>(i)] == ids[static_cast<size_t>(pos + i)];
+        next = out[static_cast<size_t>(a)];
+        pos += a + 1;
+        accepted += a;
+        counts += std::to_string(a);
+    }
+    const double mean = static_cast<double>(accepted) / std::max(steps, 1);
+    char line[160];
+    snprintf(line, sizeof(line), "drafting (%s state) repeats the answer: %.2f of %d accepted in %d steps: ", fresh ? "fresh" : "running", mean, k, steps);
+    check(same, line + counts);
+    return mean;
+}
+
 }
 
 /**
  * Opt-in checks with the real checkpoint. `WARPGRID_HY4_MODEL` names the model directory, `WARPGRID_HY4_VIT_REF` a
  * directory of vision reference files, `WARPGRID_HY4_CHATS` a directory of chat requests, `WARPGRID_HY4_TEXT` a text
  * file to score, `WARPGRID_HY4_ANSWERS` an output directory for token ids and top-10 logits of each answer, and
- * `WARPGRID_HY4_TRACE` an output directory for layer
- * traces of the first chat and of 3000 tokens of the text. `WARPGRID_HY4_KV=bf16` stores the KV cache in
- * BF16. Unset paths skip their checks.
+ * `WARPGRID_HY4_TRACE` an output directory for layer traces of the first chat and of 3000 tokens of the text.
+ * `WARPGRID_HY4_KV=bf16` stores the KV cache in BF16 and `WARPGRID_HY4_DRAFT` repeats each answer with drafting. Unset
+ * paths skip their checks.
  */
 int main() {
     const std::string dir = env("WARPGRID_HY4_MODEL"), refs = env("WARPGRID_HY4_VIT_REF"), chats = env("WARPGRID_HY4_CHATS");
@@ -232,12 +267,18 @@ int main() {
         tok.set_chat_template(ink::Tokenizer::ChatTemplate::Hy4Flash);
         ink::Hy4FlashModel model;
         model.kv_fp8 = env("WARPGRID_HY4_KV") != "bf16";
+        const bool drafting = !env("WARPGRID_HY4_DRAFT").empty();
+        model.draft_k = drafting ? 7 : 0;
         model.load(dir, 16384, 1024, 2);
         if (!refs.empty()) check_vision(model, refs);
         if (!chats.empty()) {
             bool first = true;
             for (const auto& path : files(chats, ".json")) {
                 const auto ids = answer(model, tok, path, 400, env("WARPGRID_HY4_ANSWERS"));
+                if (drafting) {
+                    const int prompt = static_cast<int>(tok.encode_chat(json::parse(read_file(path))).size());
+                    for (const bool fresh : {false, true}) check_drafting(model, ids, prompt, fresh);
+                }
                 if (first) check_prefill(model, ids, static_cast<int>(ids.size()) / 2);
                 if (first && !trace_dir.empty()) trace(model, ids, fs::path(trace_dir) / "chat");
                 first = false;
