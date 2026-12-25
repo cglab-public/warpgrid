@@ -2227,55 +2227,58 @@ __global__ void hy4_indexpool_gated_pool_rows_kernel(
         token_k_by_slot[slot], kv_proj, kg_proj, ape, key_norm, pool_k_by_slot[slot], pos / R, idx_tok_cap, R, D, eps, rope);
 }
 
-/** Maps a score to an integer with the same order. NaN and negative infinity give 0. */
-__device__ __forceinline__ uint32_t hy4_score_key(float score) {
-    if (!(score > -CUDART_INF_F)) return 0u;
+/** Maps a score and its index to an integer that is larger for a better score and, among equal scores, a lower index. */
+__device__ __forceinline__ uint64_t hy4_score_entry(float score, int index) {
+    if (!(score > -CUDART_INF_F)) return 0ull;
     const uint32_t bits = __float_as_uint(score + 0.0f);
-    return (bits & 0x80000000u) != 0u ? ~bits : (bits | 0x80000000u);
-}
-
-/** Returns the block-wide sum of `v` for a block of 256 threads. */
-__device__ __forceinline__ int hy4_block_count(int v) {
-    __shared__ int s_count[8];
-    for (int mask = 16; mask > 0; mask >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, mask);
-    if ((threadIdx.x & 31) == 0) s_count[threadIdx.x >> 5] = v;
-    __syncthreads();
-    int total = 0;
-    for (int w = 0; w < 8; ++w) total += s_count[w];
-    __syncthreads();
-    return total;
+    const uint32_t key = (bits & 0x80000000u) != 0u ? ~bits : (bits | 0x80000000u);
+    return (static_cast<uint64_t>(key) << 32) | static_cast<uint32_t>(~index);
 }
 
 /**
  * Writes the `want` best of `groups` scores to `order`, best first and the lower index first among equal scores. The
- * high half of an entry is the score key and the low half the complement of the group index. Returns the number of
- * entries, which is lower than `want` when fewer scores are above negative infinity. Needs a block of 256 threads.
+ * low half of an entry is the complement of the group index. Returns the number of entries, which is lower than `want`
+ * when fewer scores are above negative infinity. Finds the last entry to keep byte by byte from the counts of each byte
+ * value. Needs a block of 256 threads.
  */
 __device__ __forceinline__ int hy4_select_groups(const float* scores, int groups, int want, uint64_t* order) {
-    const auto count_at_least = [&](uint64_t bound) {
-        int n = 0;
+    __shared__ int s_bins[256];
+    __shared__ int s_rank;
+    __shared__ int s_found;
+    __shared__ uint64_t s_bound;
+    if (threadIdx.x == 0) s_bound = 0ull;
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        s_bins[threadIdx.x] = 0;
+        __syncthreads();
+        const uint64_t bound = s_bound;
         for (int g = threadIdx.x; g < groups; g += blockDim.x) {
-            const uint32_t key = hy4_score_key(scores[g]);
-            n += key != 0u && ((static_cast<uint64_t>(key) << 32) | static_cast<uint32_t>(~g)) >= bound;
+            const uint64_t entry = hy4_score_entry(scores[g], g);
+            const bool prefix = shift == 56 || (entry >> (shift + 8)) == (bound >> (shift + 8));
+            if (entry != 0ull && prefix) atomicAdd(&s_bins[(entry >> shift) & 0xFFull], 1);
         }
-        return hy4_block_count(n);
-    };
-    want = min(want, count_at_least(0ull));
-    if (want <= 0) return 0;
-    uint64_t bound = 0ull;
-    for (int bit = 63; bit >= 0; --bit) {
-        const uint64_t next = bound | (1ull << bit);
-        if (count_at_least(next) >= want) bound = next;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            if (shift == 56) {
+                int total = 0;
+                for (int d = 0; d < 256; ++d) total += s_bins[d];
+                s_found = s_rank = min(want, total);
+            }
+            int digit = 255;
+            while (digit > 0 && s_bins[digit] < s_rank) s_rank -= s_bins[digit--];
+            s_bound = bound | (static_cast<uint64_t>(digit) << shift);
+        }
+        __syncthreads();
     }
-    __shared__ int s_next;
-    if (threadIdx.x < kMaxSelectedGroups) order[threadIdx.x] = 0ull;
-    if (threadIdx.x + 256 < kMaxSelectedGroups) order[threadIdx.x + 256] = 0ull;
-    if (threadIdx.x == 0) s_next = 0;
+    const int found = s_found;
+    const uint64_t bound = s_bound;
+    if (found <= 0) return 0;
+    order[threadIdx.x] = 0ull;
+    order[threadIdx.x + 256] = 0ull;
+    if (threadIdx.x == 0) s_rank = 0;
     __syncthreads();
     for (int g = threadIdx.x; g < groups; g += blockDim.x) {
-        const uint32_t key = hy4_score_key(scores[g]);
-        const uint64_t entry = (static_cast<uint64_t>(key) << 32) | static_cast<uint32_t>(~g);
-        if (key != 0u && entry >= bound) order[atomicAdd(&s_next, 1)] = entry;
+        const uint64_t entry = hy4_score_entry(scores[g], g);
+        if (entry != 0ull && entry >= bound) order[atomicAdd(&s_rank, 1)] = entry;
     }
     __syncthreads();
     for (int size = 2; size <= kMaxSelectedGroups; size <<= 1) {
@@ -2283,7 +2286,8 @@ __device__ __forceinline__ int hy4_select_groups(const float* scores, int groups
             const int i = threadIdx.x;
             const int low = (i / half) * 2 * half + i % half;
             const bool descending = ((low / size) & 1) == 0;
-            const uint64_t a = order[low], b = order[low + half];
+            const uint64_t a = order[low];
+            const uint64_t b = order[low + half];
             if ((a < b) == descending) {
                 order[low] = b;
                 order[low + half] = a;
@@ -2291,70 +2295,71 @@ __device__ __forceinline__ int hy4_select_groups(const float* scores, int groups
             __syncthreads();
         }
     }
-    return want;
+    return found;
 }
 
-/**
- * Rotates the IndexPool queries `idx_q` in place, scores the groups before each token's own group and writes
- * `candidate_topk` token indices per token. The causal tokens of the own group always come first, then the
- * best-scoring earlier groups that fit in `candidate_topk - R` tokens, then -1.
- */
-__global__ void hy4_indexpool_score_topk_kernel(
-    __nv_bfloat16* __restrict__ idx_q,
+/** Rotates the IndexPool queries `idx_q` of each token in place. */
+__global__ void hy4_indexpool_rotate_kernel(
+    __nv_bfloat16* __restrict__ idx_q, Hy4RowMap rows, int n_idx_heads, int D, Hy4IndexRope rope) {
+    const int t = blockIdx.x;
+    const int half = rope.dim / 2;
+    __nv_bfloat16* qt = idx_q + static_cast<size_t>(t) * n_idx_heads * D;
+    for (int i = threadIdx.x; i < n_idx_heads * half; i += blockDim.x) {
+        const int pair = i % half;
+        __nv_bfloat16* tail = qt + static_cast<size_t>(i / half) * D + (D - rope.dim);
+        __nv_bfloat16& q0 = tail[rope.first(pair)];
+        __nv_bfloat16& q1 = tail[rope.second(pair)];
+        const float2 v = rope.rotate(__bfloat162float(q0), __bfloat162float(q1), pair, rope.position(t, pair, rows.pos(t)));
+        q0 = __float2bfloat16(v.x);
+        q1 = __float2bfloat16(v.y);
+    }
+}
+
+/** Scores the groups before the own group of token `blockIdx.y`, one group for each thread. */
+__global__ void hy4_indexpool_score_kernel(
+    const __nv_bfloat16* __restrict__ idx_q,
     const __nv_bfloat16* __restrict__ idx_w,
     __nv_bfloat16* pool_k_cache,
     __nv_bfloat16* const* pool_k_by_slot,
-    float* __restrict__ scores_buf,
-    int32_t* __restrict__ out_topk,
-    int T,
+    float* __restrict__ scores,
     Hy4RowMap rows,
     int n_idx_heads,
     int D,
     int R,
-    int group_topk,
-    int candidate_topk,
-    int max_groups,
-    Hy4IndexRope rope) {
-    const int t = blockIdx.x;
-    if (t >= T) return;
-    const int cur_pos = rows.pos(t);
-    pool_k_cache = rows.cache(pool_k_cache, pool_k_by_slot, t);
-    const int own_group = cur_pos / R;
-    float* sc = scores_buf + static_cast<size_t>(t) * max_groups;
-    __nv_bfloat16* qt = idx_q + static_cast<size_t>(t) * n_idx_heads * D;
+    int max_groups) {
+    const int t = blockIdx.y;
+    const int g = blockIdx.x * blockDim.x + threadIdx.x;
+    const int own_group = rows.pos(t) / R;
+    if (static_cast<int>(blockIdx.x * blockDim.x) >= own_group) return;
+    const __nv_bfloat16* qt = idx_q + static_cast<size_t>(t) * n_idx_heads * D;
     const __nv_bfloat16* wt = idx_w + static_cast<size_t>(t) * n_idx_heads;
-
-    const int half_r = rope.dim / 2;
-    for (int i = threadIdx.x; i < n_idx_heads * half_r; i += blockDim.x) {
-        const int pair = i % half_r;
-        __nv_bfloat16* tail = qt + static_cast<size_t>(i / half_r) * D + (D - rope.dim);
-        __nv_bfloat16& q0 = tail[rope.first(pair)];
-        __nv_bfloat16& q1 = tail[rope.second(pair)];
-        const float2 v = rope.rotate(__bfloat162float(q0), __bfloat162float(q1), pair, rope.position(t, pair, cur_pos));
-        q0 = __float2bfloat16(v.x);
-        q1 = __float2bfloat16(v.y);
-    }
-    __syncthreads();
-
     __shared__ float s_q[kMaxIndexHeads * kMaxIndexHeadWidth];
-    const int q_values = n_idx_heads * D;
-    for (int i = threadIdx.x; i < q_values; i += blockDim.x) s_q[i] = __bfloat162float(qt[i]);
+    for (int i = threadIdx.x; i < n_idx_heads * D; i += blockDim.x) s_q[i] = __bfloat162float(qt[i]);
     __syncthreads();
-    for (int g = threadIdx.x; g < own_group; g += blockDim.x) {
-        const __nv_bfloat16* pk = pool_k_cache + static_cast<size_t>(g) * D;
-        float dot[kMaxIndexHeads] = {};
-        for (int d = 0; d < D; ++d) {
-            const float p = __bfloat162float(pk[d]);
-            for (int h = 0; h < n_idx_heads; ++h) dot[h] += s_q[h * D + d] * p;
-        }
-        float tot = 0.0f;
-        for (int h = 0; h < n_idx_heads; ++h) tot += __bfloat162float(wt[h]) * fmaxf(dot[h], 0.0f);
-        sc[g] = tot;
+    if (g >= own_group) return;
+    const __nv_bfloat16* pk = rows.cache(pool_k_cache, pool_k_by_slot, t) + static_cast<size_t>(g) * D;
+    float dot[kMaxIndexHeads] = {};
+    for (int d = 0; d < D; ++d) {
+        const float p = __bfloat162float(pk[d]);
+        for (int h = 0; h < n_idx_heads; ++h) dot[h] += s_q[h * D + d] * p;
     }
-    __syncthreads();
+    float total = 0.0f;
+    for (int h = 0; h < n_idx_heads; ++h) total += __bfloat162float(wt[h]) * fmaxf(dot[h], 0.0f);
+    scores[static_cast<size_t>(t) * max_groups + g] = total;
+}
+
+/**
+ * Writes `candidate_topk` token indices per token: first the causal tokens of the own group, then the groups with the
+ * best scores that fit in `candidate_topk - R` tokens, then -1.
+ */
+__global__ void hy4_indexpool_topk_kernel(
+    const float* __restrict__ scores, int32_t* __restrict__ out_topk, Hy4RowMap rows, int R, int candidate_topk, int max_groups) {
+    const int t = blockIdx.x;
+    const int cur_pos = rows.pos(t);
+    const int own_group = cur_pos / R;
     __shared__ uint64_t s_order[kMaxSelectedGroups];
-    const int want_groups = min(min(own_group, (candidate_topk - R) / R), kMaxSelectedGroups);
-    const int found = hy4_select_groups(sc, own_group, want_groups, s_order);
+    const int want = min(min(own_group, (candidate_topk - R) / R), kMaxSelectedGroups);
+    const int found = hy4_select_groups(scores + static_cast<size_t>(t) * max_groups, own_group, want, s_order);
     int32_t* dst = out_topk + static_cast<size_t>(t) * candidate_topk;
     const int own_tokens = min(cur_pos - own_group * R + 1, candidate_topk);
     for (int i = threadIdx.x; i < candidate_topk; i += blockDim.x) {
@@ -2367,6 +2372,33 @@ __global__ void hy4_indexpool_score_topk_kernel(
             dst[i] = -1;
         }
     }
+}
+
+/**
+ * Rotates the IndexPool queries of `T` tokens in place, scores the groups before each token's own group and selects
+ * `candidate_topk` token indices per token. `end_pos` is one more than the largest position of the tokens.
+ */
+inline void launch_hy4_indexpool_topk(
+    __nv_bfloat16* idx_q,
+    const __nv_bfloat16* idx_w,
+    __nv_bfloat16* pool_k_cache,
+    __nv_bfloat16* const* pool_k_by_slot,
+    float* scores,
+    int32_t* out_topk,
+    int T,
+    int end_pos,
+    Hy4RowMap rows,
+    int n_idx_heads,
+    int D,
+    int R,
+    int candidate_topk,
+    int max_groups,
+    Hy4IndexRope rope,
+    cudaStream_t stream) {
+    hy4_indexpool_rotate_kernel<<<T, 256, 0, stream>>>(idx_q, rows, n_idx_heads, D, rope);
+    hy4_indexpool_score_kernel<<<dim3(max(1, (end_pos / R + 255) / 256), T), 256, 0, stream>>>(
+        idx_q, idx_w, pool_k_cache, pool_k_by_slot, scores, rows, n_idx_heads, D, R, max_groups);
+    hy4_indexpool_topk_kernel<<<T, 256, 0, stream>>>(scores, out_topk, rows, R, candidate_topk, max_groups);
 }
 
 /** Vectorized 128-bit FP8 E4M3FN `128x128` block-scaled dequantization to BF16 for Tensor Core GEMM. */

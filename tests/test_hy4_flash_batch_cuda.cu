@@ -633,9 +633,9 @@ void test_index_pool_selection_matches_reference() {
             rows.d_row_slot = d_slot.d;
         }
         const Hy4IndexRope rope{C::kRope, C::kTheta, true, Hy4RopeRows{rope_pos.empty() ? nullptr : d_rope.d}};
-        hy4_indexpool_score_topk_kernel<<<T, 256>>>(
-            dq.d, dw.d, d_keys[0]->d, d_table.d, scores.d, out.d, T, rows, C::kHeads, C::kDim, C::kRatio,
-            C::kBudget / C::kRatio, C::kBudget, kGroups, rope);
+        launch_hy4_indexpool_topk(
+            dq.d, dw.d, d_keys[0]->d, d_table.d, scores.d, out.d, T, *std::max_element(pos.begin(), pos.end()) + 1, rows,
+            C::kHeads, C::kDim, C::kRatio, C::kBudget, kGroups, rope, nullptr);
         const auto got = out.get();
         const auto device_scores = scores.get();
         int bad = 0;
@@ -718,9 +718,9 @@ void test_index_pool_prefill_matches_decode() {
             }
             if (!prompt) {
                 const size_t row = static_cast<size_t>(at - kPrompt);
-                hy4_indexpool_score_topk_kernel<<<T, 256>>>(
-                    dq.d + row * C::kHeads * C::kDim, w.d + row * C::kHeads, pool.d, pool_t.d, scores.d, topk.d + row * C::kBudget, T, rows,
-                    C::kHeads, C::kDim, C::kRatio, C::kBudget / C::kRatio, C::kBudget, kGroups, rope);
+                launch_hy4_indexpool_topk(
+                    dq.d + row * C::kHeads * C::kDim, w.d + row * C::kHeads, pool.d, pool_t.d, scores.d, topk.d + row * C::kBudget, T,
+                    at + T, rows, C::kHeads, C::kDim, C::kRatio, C::kBudget, kGroups, rope, nullptr);
             }
             cuda_ok(cudaDeviceSynchronize());
             at += T;
@@ -749,9 +749,9 @@ void test_index_pool_selection_consumers() {
     Buf<int32_t> topk(C::kBudget);
     Hy4RowMap rows;
     rows.start_pos = pos;
-    hy4_indexpool_score_topk_kernel<<<1, 256>>>(
-        dq.d, dw.d, keys.d, nullptr, scores.d, topk.d, 1, rows, C::kHeads, C::kDim, C::kRatio, C::kBudget / C::kRatio, C::kBudget,
-        kGroups, Hy4IndexRope{C::kRope, C::kTheta, true});
+    launch_hy4_indexpool_topk(
+        dq.d, dw.d, keys.d, nullptr, scores.d, topk.d, 1, pos + 1, rows, C::kHeads, C::kDim, C::kRatio, C::kBudget, kGroups,
+        Hy4IndexRope{C::kRope, C::kTheta, true}, nullptr);
     const auto sel = topk.get();
     std::vector<char> live(static_cast<size_t>(pos) + 1u, 0);
     for (const int32_t p : sel) {
