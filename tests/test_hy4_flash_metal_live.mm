@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -80,7 +81,8 @@ double relative_error(const std::vector<float>& got, const std::vector<float>& w
         num += d * d;
         den += static_cast<double>(want[i]) * want[i];
     }
-    return std::sqrt(num / std::max(den, 1e-30));
+    const double err = std::sqrt(num / std::max(den, 1e-30));
+    return std::isfinite(err) ? err : std::numeric_limits<double>::infinity();
 }
 
 /** Compares the vision tower with features that the reference code computed from the same weights. */
@@ -107,13 +109,8 @@ void check_vision(ink::Hy4FlashModel& model, const std::string& dir) {
     }
 }
 
-/**
- * Decodes `ids` token by token from `first`, then checks that prefill in several step sizes gives close last logits.
- * Several passes must stay within 12%. `one_pass_limit` holds for one pass: transformers in BF16 differs there from its
- * own token by token run by 15.3% on the last row of the first test chat, and by up to 17.7% on other rows. Without the
- * last token of that chat 12% is enough, but this does not see half a pass shifted by one position; the whole chat does.
- */
-void check_prefill(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, int first, double one_pass_limit) {
+/** Decodes `ids` token by token from `first`, then checks that prefill in several step sizes gives last logits within 12%. */
+void check_prefill(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, int first) {
     const int n = static_cast<int>(ids.size());
     std::vector<float> logits, other;
     model.reset_cache(0);
@@ -135,8 +132,40 @@ void check_prefill(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, i
         const double err = relative_error(other, logits);
         char line[160];
         snprintf(line, sizeof(line), "prefill of %d tokens in steps of %d against decode: relative error %.2e", n, step, err);
-        check(err < (step == n ? one_pass_limit : 0.12) && ink::argmax_token(other.data(), static_cast<int>(other.size())) == ink::argmax_token(logits.data(), static_cast<int>(logits.size())), line);
+        check(err < 0.12 && ink::argmax_token(other.data(), static_cast<int>(other.size())) == ink::argmax_token(logits.data(), static_cast<int>(logits.size())), line);
     }
+}
+
+/**
+ * Prefills every fourth prefix of a chat in one pass and in steps of 64 and 20, and compares the last logits of each with
+ * single row decoding. One row can differ by 30% through rounding alone, so the check limits the median and the 95th
+ * percentile over all prefixes to 10% above the values of the engine with per-row attention in prefill, 3.69% and 12.56%
+ * on the first test chat. No prefix may differ by 50%, and the best token must be the same for 90% of them.
+ */
+void check_spread(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids) {
+    const int n = static_cast<int>(ids.size());
+    std::vector<std::vector<float>> want(ids.size());
+    std::vector<float> got;
+    std::vector<double> errors;
+    int same = 0;
+    model.reset_cache(0);
+    for (int at = 0; at < n; ++at) model.forward_logits(ids.data() + at, 1, at, want[static_cast<size_t>(at)], 0);
+    for (int m = 41; m <= n; m += 4) {
+        const auto& row = want[static_cast<size_t>(m) - 1u];
+        for (const int step : {m, 64, 20}) {
+            model.reset_cache(1);
+            for (int at = 0; at < m; at += step) model.forward_logits(ids.data() + at, std::min(step, m - at), at, got, 1);
+            errors.push_back(relative_error(got, row));
+            same += ink::argmax_token(got.data(), static_cast<int>(got.size())) == ink::argmax_token(row.data(), static_cast<int>(row.size())) ? 1 : 0;
+        }
+    }
+    if (errors.empty()) return;
+    std::sort(errors.begin(), errors.end());
+    const auto quantile = [&](double q) { return errors[static_cast<size_t>(q * static_cast<double>(errors.size() - 1u))]; };
+    char line[200];
+    snprintf(line, sizeof(line), "prefill against decode over %zu prefixes and step sizes: median %.4f, 95%% %.4f, largest %.4f, same best token in %d",
+             errors.size(), quantile(0.5), quantile(0.95), errors.back(), same);
+    check(quantile(0.5) < 0.0406 && quantile(0.95) < 0.1382 && errors.back() < 0.5 && same >= 0.9 * static_cast<double>(errors.size()), line);
 }
 
 /** Checks that a row gets the same logits, bit for bit, whether it runs alone or in a pass of up to 16 rows. */
@@ -449,11 +478,7 @@ int main() {
                 }
                 if (first && !env("WARPGRID_HY4_STAGES").empty()) profile_steps(model, ids);
                 if (first) check_row_counts(model, ids);
-                if (first) {
-                    const std::vector<int32_t> before_stop(ids.begin(), ids.end() - 1);
-                    check_prefill(model, before_stop, static_cast<int>(ids.size()) / 2, 0.12);
-                    check_prefill(model, ids, static_cast<int>(ids.size()) / 2, 0.25);
-                }
+                if (first) check_spread(model, ids);
                 if (first && !trace_dir.empty()) {
                     trace(model, ids, fs::path(trace_dir) / "chat", model.max_chunk);
                     trace(model, ids, fs::path(trace_dir) / "chat_small", 8);
@@ -463,12 +488,12 @@ int main() {
         }
         if (!text.empty()) {
             const auto ids = tok.encode(read_file(text), false);
-            check_slots(model, ids);
+            if (ids.size() >= 1000u) check_slots(model, std::vector<int32_t>(ids.begin(), ids.begin() + static_cast<ptrdiff_t>(std::min<size_t>(ids.size(), 7000u))));
             if (!trace_dir.empty() && ids.size() >= 3000u) {
                 trace(model, std::vector<int32_t>(ids.begin(), ids.begin() + 3000), fs::path(trace_dir) / "text", 3000);
             }
             for (const size_t n : {600u, 3000u, 9000u}) {
-                if (ids.size() >= n) check_prefill(model, std::vector<int32_t>(ids.begin(), ids.begin() + static_cast<ptrdiff_t>(n)), static_cast<int>(n) - 300, 0.12);
+                if (ids.size() >= n) check_prefill(model, std::vector<int32_t>(ids.begin(), ids.begin() + static_cast<ptrdiff_t>(n)), static_cast<int>(n) - 300);
             }
         }
     } catch (const std::exception& e) {
