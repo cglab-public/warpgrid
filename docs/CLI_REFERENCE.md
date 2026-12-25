@@ -50,7 +50,7 @@ Per-request OpenAI API parameters override these server-wide defaults.
 | `--dry-allowed-length` | `<int>` | `3` | Minimum repeated n-gram length before DRY triggers (use `8` for prose). |
 | `--dry-penalty-last-n` | `<int>` | `1024` | Trailing token window scanned by the DRY repetition penalty. |
 | `--default-thinking-budget` | `<int>` | `0` | Soft token cap on `<think>` / reasoning blocks (`0` = unlimited). |
-| `--reserve-answer-tokens` | `<int>` | `0` | Reserve `N` tokens inside the completion window for final answer content after reasoning (clamped `>= 0`). |
+| `--reserve-answer-tokens` | `<int>` | `0` | Keep about `N` tokens of `max_tokens` for the final answer after reasoning (clamped `>= 0`). Reasoning always gets up to a quarter of `max_tokens`, so requests below 4/3 of `N` keep less. Hy4.1-flash answers requests below 96 `max_tokens` without reasoning, unless the client asks for it with `enable_thinking: true` or a `medium` or `high` effort. |
 
 ### 2-Tier Loop Defense
 

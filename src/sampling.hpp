@@ -258,9 +258,10 @@ public:
 };
 
 /**
- * Returns the thinking budget that keeps `reserve_answer_tokens` of the completion window for the final answer, so that
- * a long reasoning chain cannot leave the content empty. Thinking always gets at least a quarter of the window, so the
- * budget never falls when the window grows; a window below 4/3 of the reserve keeps less than the full reserve.
+ * Returns the thinking budget that aims to keep `reserve_answer_tokens` of the completion window for the final answer,
+ * so that a long reasoning chain does not leave the content empty. The limit never goes below a quarter of the window,
+ * so it does not fall when the window grows; a window below 4/3 of the reserve keeps less than the full reserve. A
+ * positive `requested_budget` below the limit applies as it is.
  */
 inline int compute_effective_thinking_budget(int requested_budget, int clamped_max_tokens,
                                              int reserve_answer_tokens) {
