@@ -10,7 +10,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -312,37 +311,31 @@ private:
 };
 
 /**
- * Returns the memory that a model can use. An integrated GPU shares the memory of the host, and there the CUDA value
- * also falls when the system caches file pages.
+ * Returns the GPU memory of this process in MiB, as nvidia-smi reports it, or -1 without a value. The free memory of
+ * the device is no substitute: on unified memory it also changes with the file cache and with other processes.
  */
-size_t usable_memory() {
-    size_t free_bytes = 0u, total = 0u;
-    int device = 0;
-    cudaDeviceProp prop{};
-    cuda_ok(cudaMemGetInfo(&free_bytes, &total));
-    cuda_ok(cudaGetDevice(&device));
-    cuda_ok(cudaGetDeviceProperties(&prop, device));
-    if (prop.integrated == 0) return free_bytes;
-    std::ifstream in("/proc/meminfo");
-    std::string key;
-    while (in >> key && key != "MemAvailable:") in.ignore(256, '\n');
-    size_t kib = 0u;
-    check(static_cast<bool>(in >> kib), "/proc/meminfo has the available memory");
-    return kib * 1024u;
+long process_gpu_mib() {
+    std::FILE* p = popen("nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits", "r");
+    if (p == nullptr) return -1;
+    long pid = 0, mib = 0, sum = -1;
+    char line[128];
+    while (std::fgets(line, sizeof(line), p) != nullptr) {
+        if (std::sscanf(line, "%ld, %ld", &pid, &mib) == 2 && pid == static_cast<long>(getpid())) sum = std::max(sum, 0L) + mib;
+    }
+    pclose(p);
+    return sum;
 }
 
 /**
  * Checks that loads which cannot work name the reason and free their memory, so that another model can load.
  *
- * The first failed load fills the file cache and starts CUDA. Then the same load fails eight more times, and the
- * memory must not shrink by more than 384 MiB in total. This finds a leak of 64 MiB or more per load, with 128 MiB left
- * for other changes in the system. The failed objects stay alive until then. The memory gets one minute to come back,
- * because other processes share it. The loads fail after the runtime buffers are allocated and before the weights are
- * uploaded.
+ * After a first failed load the same load fails eight more times, and the GPU memory of the process must not grow by
+ * 64 MiB in total. This finds a leak of 8 MiB or more per load. The failed objects stay alive until then. The loads fail
+ * after the runtime buffers are allocated and before the weights are uploaded.
  */
 void test_failed_loads(const std::string& dir, const TextGolden& g) {
     constexpr int kLoads = 8;
-    constexpr size_t kMaxLoss = size_t{384} << 20u;
+    constexpr long kMaxGrowthMib = 64;
     const auto error = [](ink::Hy4FlashModel& m, const std::string& path, int max_seq) -> std::string {
         try {
             m.load(path, max_seq, 512, 4);
@@ -364,17 +357,14 @@ void test_failed_loads(const std::string& dir, const TextGolden& g) {
             return named && failed.gpu_allocs.empty() && error(failed, dir, 4096).find("once") != std::string::npos;
         };
         check(fail_once(), "a shard that differs from the manifest is refused, and the object does not load twice: " + tensor);
-        const size_t before = usable_memory();
+        const long before = process_gpu_mib();
         bool refused = true;
         for (int i = 0; i < kLoads; ++i) refused = fail_once() && refused;
-        size_t after = usable_memory();
-        for (int wait = 0; wait < 60 && after + kMaxLoss < before; ++wait) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-            after = usable_memory();
-        }
-        check(refused && after + kMaxLoss >= before,
-              std::to_string(kLoads) + " more failed loads free their memory, MiB before " + std::to_string(before >> 20u) +
-                  ", after " + std::to_string(after >> 20u));
+        const long after = process_gpu_mib();
+        check(before >= 0 && after >= 0, "nvidia-smi reports the GPU memory of this process");
+        check(refused && after - before < kMaxGrowthMib,
+              std::to_string(kLoads) + " more failed loads free their GPU memory, MiB before " + std::to_string(before) +
+                  ", after " + std::to_string(after));
     }
     ink::Hy4FlashModel m;
     m.load(dir, 4096, 512, 4);
