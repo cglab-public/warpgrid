@@ -249,7 +249,7 @@ void test_fitq2_unrotate() {
 
 void test_fitq2_linear_rows() {
     const uint32_t K = 256u;
-    const uint32_t max_rows = 33u;
+    const uint32_t max_rows = 129u;
     bool matches_reference = true;
     bool matches_one_row = true;
     bool reuses_rotation = true;
@@ -283,7 +283,7 @@ void test_fitq2_linear_rows() {
         Buf<float> single(static_cast<size_t>(max_rows) * N);
         for (uint32_t t = 0; t < max_rows; ++t) run(x.d.d + static_cast<size_t>(t) * K, 1u, nullptr, single.d + static_cast<size_t>(t) * N, false);
         const std::vector<float> one = single.get();
-        for (const uint32_t rows : {1u, 2u, 5u, 8u, 9u, 16u, 17u, 33u}) {
+        for (const uint32_t rows : {1u, 2u, 5u, 8u, 9u, 16u, 17u, 32u, 33u, 64u, 65u, 128u, 129u}) {
             const size_t n = static_cast<size_t>(rows) * N;
             const float guard = -12345.0f;
             Buf<float> y(std::vector<float>(static_cast<size_t>(max_rows + 1u) * N, guard));

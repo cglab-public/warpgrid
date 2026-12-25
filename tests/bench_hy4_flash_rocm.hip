@@ -249,6 +249,52 @@ void linear_rates(const uint32_t* streams, size_t bytes, float* x, float* y) {
     check(hipFree(srow), "free");
 }
 
+/** Times one gate-sized FQ5 product per kernel shape and compares the results bit for bit. */
+void shared_decode_rates(const uint32_t* streams, size_t bytes, float* x, float* y) {
+    using Decoder = rocm_quant::Fitq2Fq5Decoder;
+    constexpr uint32_t kN = 16384u, kK = 3072u, kT = 1024u;
+    const auto code = ink::fitq2::lookup(1035);
+    const std::vector<uint16_t> h_srow(kN, ink::fitq2::f32_to_f16(0.01f));
+    uint16_t* srow = nullptr;
+    check(hipMalloc(&srow, h_srow.size() * 2u), "row scales");
+    check(hipMemcpy(srow, h_srow.data(), h_srow.size() * 2u, hipMemcpyHostToDevice), "row scales");
+    std::mt19937 rng(2);
+    std::normal_distribution<float> normal;
+    for (size_t i = 0; i < static_cast<size_t>(kT) * kK; ++i) x[i] = normal(rng);
+    hipLaunchKernelGGL(split_rows_kernel, dim3(kT * kK / 256u), 256, 0, nullptr, x, static_cast<size_t>(kT) * kK);
+    const size_t words = static_cast<size_t>(kN / 16u) * (kK / 16u) * code.words();
+    const size_t copies = std::max<size_t>(bytes / 4u / words, 1u);
+    std::vector<float> want, got(static_cast<size_t>(kT) * kN);
+    const auto time = [&](const char* name, auto&& launch) {
+        RowsArgs a;
+        a.x = x;
+        a.srow = srow;
+        a.y_f32 = y;
+        a.M = kT;
+        a.N = kN;
+        a.K = kK;
+        a.unit = code.unit_f32();
+        a.centre = code.centre;
+        const double t = median_seconds([&] {
+            for (size_t c = 0; c < copies; ++c) {
+                a.streams = streams + words * c;
+                launch(a);
+            }
+        }) / static_cast<double>(copies);
+        check(hipMemcpy(got.data(), y, got.size() * 4u, hipMemcpyDeviceToHost), "result");
+        if (want.empty()) want = got;
+        printf("rows   %-24s %8.1f us  %6.2f TFLOP/s  %s\n", name, t * 1e6, 2.0 * kT * kN * kK / t / 1e12,
+               std::memcmp(want.data(), got.data(), got.size() * 4u) == 0 ? "same bits" : "DIFFERENT BITS");
+    };
+    time("decode per 32 rows", [](const RowsArgs& a) {
+        hipLaunchKernelGGL((fitq2_rows_kernel<Decoder, 2u, 4u, 1u, false>), dim3(a.N >> 6u, a.M >> 5u), 32, 0, nullptr, a);
+    });
+    time("decode per 64 rows", [](const RowsArgs& a) { launch_shared_rows<Decoder, 2u, 1u>(a, nullptr); });
+    time("decode per 128 rows", [](const RowsArgs& a) { launch_shared_rows<Decoder, 4u, 1u>(a, nullptr); });
+    time("decode per 256 rows", [](const RowsArgs& a) { launch_shared_rows<Decoder, 8u, 1u>(a, nullptr); });
+    check(hipFree(srow), "free");
+}
+
 int run() {
     if (!rocm_quant::rocm_quant_is_gfx11_wmma()) {
         fprintf(stderr, "this probe needs a gfx11 GPU with WMMA\n");
@@ -279,6 +325,7 @@ int run() {
     read_rates("GTT", gtt, kReadBytes, words);
     std::memset(gtt, 0, size_t{128} << 20);
     linear_rates(streams, kStreamBytes, static_cast<float*>(gtt), static_cast<float*>(out));
+    shared_decode_rates(streams, kStreamBytes, static_cast<float*>(gtt), static_cast<float*>(out));
     check(hipHostFree(gtt), "free");
     check(hipFree(vram), "free");
     check(hipFree(out), "free");
