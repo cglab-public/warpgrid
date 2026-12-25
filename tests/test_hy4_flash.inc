@@ -182,7 +182,7 @@ static void test_hy4_flash_indexpool_matches_upstream() {
         }
         return y;
     };
-    const auto near = [](const float* got, const float* want, int n) {
+    const auto all_close = [](const float* got, const float* want, int n) {
         for (int i = 0; i < n; ++i) {
             if (!(std::fabs(got[i] - want[i]) < 2e-3f)) return false;
         }
@@ -227,13 +227,13 @@ static void test_hy4_flash_indexpool_matches_upstream() {
                 &val_gate[static_cast<size_t>(n * R * 2 * D)], ape.data(), pool_norm.data(), key, R, D, g::kEps);
             ink::hy4_flash_ref::indexpool_rope(key, D, g::kRopeDim, rope_pos(n * R), g::kTheta);
         }
-        for (int i = 0; i < 3; ++i) EXPECT_TRUE(near(&keys[static_cast<size_t>(g::kGroups[i] * D)], want_keys + i * D, D));
+        for (int i = 0; i < 3; ++i) EXPECT_TRUE(all_close(&keys[static_cast<size_t>(g::kGroups[i] * D)], want_keys + i * D, D));
         for (int t = 0; t < g::kTokens; ++t) {
             auto q = matmul(wq, &q_lora[static_cast<size_t>(t * g::kWidth)], g::kHeads * D, g::kWidth);
             for (int h = 0; h < g::kHeads; ++h) {
                 ink::hy4_flash_ref::indexpool_rope(&q[static_cast<size_t>(h * D)], D, g::kRopeDim, rope_pos(t), g::kTheta);
             }
-            if (t == g::kTokens - 1) EXPECT_TRUE(near(q.data(), want_query, D));
+            if (t == g::kTokens - 1) EXPECT_TRUE(all_close(q.data(), want_query, D));
             const auto w = matmul(head_w, &hidden[static_cast<size_t>(t * g::kWidth)], g::kHeads, g::kWidth);
             const auto scores = ink::hy4_flash_ref::indexpool_scores(q.data(), w.data(), keys.data(), t / R, g::kHeads, D);
             auto got = ink::hy4_flash_ref::indexpool_select(scores, t, R, g::kBudget);
