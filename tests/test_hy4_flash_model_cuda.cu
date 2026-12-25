@@ -194,6 +194,23 @@ void test_draft_and_verify(ink::Hy4FlashModel& m, const TextGolden& g) {
     check(verified == serial, "speculative verification equals serial decoding");
 }
 
+/** Compares the logits of an INT4 checkpoint with its Engram table converted to FP8, kept in BF16, and left out. */
+void test_engram_table_types(const std::string& dir, const TextGolden& g) {
+    const auto logits = [&](const char* variable) {
+        if (variable != nullptr) setenv(variable, "1", 1);
+        ink::Hy4FlashModel m;
+        m.load(dir, 4096, 512, 1);
+        if (variable != nullptr) unsetenv(variable);
+        std::vector<float> out;
+        m.forward_logits(g.tokens.data(), g.text_length(-1), 0, out, 0);
+        return out;
+    };
+    const auto bf16 = logits("WARPGRID_HY4_ENGRAM_BF16");
+    compare(logits(nullptr), bf16, 0.02, "INT4 checkpoint, FP8 Engram table against BF16,");
+    const double without = relative_error(logits("WARPGRID_HY4_ENGRAM_OFF"), bf16);
+    check(without > 0.05, "INT4 checkpoint, the Engram layer changes the logits, rel_err=" + std::to_string(without));
+}
+
 }
 
 int main() {
@@ -227,6 +244,9 @@ int main() {
         test_batch_matches_single(m, g);
         if (m.draft_k > 0) test_draft_and_verify(m, g);
     });
+    if (const char* int4 = std::getenv("HY4_TEST_INT4_DIR"); int4 != nullptr) {
+        run("INT4 Engram table", [&] { test_engram_table_types(int4, g); });
+    }
     std::printf("Hy4.1-flash model CUDA tests: %s (%d failed)\n", g_failed == 0 ? "ok" : "FAILED", g_failed);
     return g_failed == 0 ? 0 : 1;
 }
