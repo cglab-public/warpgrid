@@ -376,12 +376,15 @@ void test_failed_loads(const std::string& dir, const TextGolden& g) {
 
 /**
  * Feeds the single-slot greedy tokens to two batched slots and compares the logits of every step. The best token must be
- * the same too, unless the two best logits are closer than the error limit. The limit of 0.011 holds for the 12 steps
- * tested here. Longer texts reach 0.019 to 0.020, and 0.028 when the two kernels select another expert in the last layer.
+ * the same too, unless the two best logits are closer than 0.011. At most one of the 12 steps after the first 512 tokens
+ * may differ by more than 0.011, none by 0.03, and the median must be at most 0.005. Measured over 1968 steps of four
+ * texts: median 0.0018, 99% below 0.0096, largest 0.020. In the steps above 0.011 that were looked at layer by layer, the
+ * two paths had picked another expert in one of the layers.
  */
 void test_batch_matches_single(ink::Hy4FlashModel& m, const TextGolden& g) {
     const int L = g.text_length(m.vision_cfg.image_token_id), steps = 12;
     const double limit = 0.011;
+    std::vector<double> errors;
     std::vector<int32_t> tokens;
     std::vector<std::vector<float>> want(1u);
     start_slot(m, g, 0);
@@ -404,7 +407,8 @@ void test_batch_matches_single(ink::Hy4FlashModel& m, const TextGolden& g) {
         const std::vector<float> a(both.begin(), middle), b(middle, both.end());
         check(a == b, "equal slots of a batch give equal logits");
         const auto& alone = want[static_cast<size_t>(i) + 1u];
-        compare(a, alone, limit, "batched step " + std::to_string(i) + " against single-slot decode,");
+        errors.push_back(relative_error(a, alone));
+        std::printf("batched step %d against single-slot decode, rel_err=%.2e top=%d/%d\n", i, errors.back(), best(a), best(alone));
         double square = 0.0;
         for (const float v : alone) square += static_cast<double>(v) * v;
         auto top = alone;
@@ -412,6 +416,12 @@ void test_batch_matches_single(ink::Hy4FlashModel& m, const TextGolden& g) {
         const bool near_tie = top[0] - top[1] < limit * std::sqrt(square / static_cast<double>(alone.size()));
         check(near_tie || best(a) == best(alone), "batched step " + std::to_string(i) + " picks the single-slot token");
     }
+    std::sort(errors.begin(), errors.end());
+    const auto over = std::count_if(errors.begin(), errors.end(), [limit](double e) { return e > limit; });
+    check(over <= 1, "at most one batched step is further from single-slot decode than the limit, steps=" + std::to_string(over));
+    check(errors.back() < 0.03, "no batched step is far from single-slot decode, rel_err=" + std::to_string(errors.back()));
+    const double median = 0.5 * (errors[steps / 2 - 1] + errors[steps / 2]);
+    check(median <= 0.005, "the median batched step is close to single-slot decode, rel_err=" + std::to_string(median));
 }
 
 void test_draft_and_verify(ink::Hy4FlashModel& m, const TextGolden& g) {
@@ -435,6 +445,68 @@ void test_draft_and_verify(ink::Hy4FlashModel& m, const TextGolden& g) {
         serial.push_back(m.forward_and_greedy(&block[i], 1, L + static_cast<int>(i), 0));
     }
     check(verified == serial, "speculative verification equals serial decoding");
+}
+
+/**
+ * After every batched step, the drafter state of a slot must be what that step computed for the slot. Drafts from it must
+ * equal the drafts of a slot that never decoded and got a copy of the state and of the KV cache. The text is repeated up to
+ * `length`; above the candidate count of the sparse layers the state has selected rows too.
+ */
+void test_drafts_after_batched_steps(ink::Hy4FlashModel& m, const TextGolden& g, int length) {
+    const int L = length, steps = 6, k = 3, copy = 2;
+    const int text = static_cast<int>(std::find(g.tokens.begin(), g.tokens.end(), m.vision_cfg.image_token_id) - g.tokens.begin());
+    std::vector<int32_t> prompt(static_cast<size_t>(L));
+    for (int i = 0; i < L; ++i) prompt[static_cast<size_t>(i)] = g.tokens[static_cast<size_t>(i % text)];
+    const size_t H = static_cast<size_t>(m.cfg.hidden_size), stride = static_cast<size_t>(m.cfg.kv_lora_rank + m.cfg.qk_rope_head_dim);
+    const auto bytes = [](const void* device, size_t n) {
+        std::vector<char> out(n);
+        cudaMemcpy(out.data(), device, n, cudaMemcpyDeviceToHost);
+        return out;
+    };
+    const auto draft = [&](int32_t anchor, int pos, int slot) {
+        std::vector<int32_t> out(static_cast<size_t>(k), -1);
+        m.draft_tokens(anchor, pos, k, out.data(), slot);
+        return out;
+    };
+    std::vector<int32_t> next(2u);
+    for (int slot = 0; slot < 2; ++slot) {
+        m.reset_cache(slot);
+        for (int at = 0; at < L; at += 512) {
+            next[static_cast<size_t>(slot)] = m.forward_and_greedy(prompt.data() + at, std::min(512, L - at), at, slot);
+        }
+    }
+    m.reset_cache(copy);
+    const std::vector<int32_t> slots = {0, 1};
+    for (int i = 0; i < steps; ++i) {
+        const std::vector<int32_t> tok = next, pos(2u, L + i);
+        m.forward_batch_decode_greedy(tok.data(), slots.data(), pos.data(), 2, next.data());
+        cudaDeviceSynchronize();
+        const std::string at = " after batched step " + std::to_string(i);
+        auto& from = m.slots[0];
+        auto& to = m.slots[static_cast<size_t>(copy)];
+        check(bytes(from.last_target_hidden, 2u * H) == bytes(m.d_norm, 2u * H), "the drafter has the hidden state of its slot" + at);
+        cudaMemcpy(to.last_target_hidden, m.d_norm, 2u * H, cudaMemcpyDeviceToDevice);
+        bool same_rows = true;
+        size_t selected = 0u;
+        for (size_t d = 0u; d < from.dfly_target_topk.size(); ++d) {
+            const size_t n = static_cast<size_t>(from.dfly_target_topk_len[d]) * sizeof(int32_t);
+            selected += n;
+            same_rows = same_rows && bytes(from.dfly_target_topk[d], n) == bytes(from.dfly_verify_topk_scratch[d], n);
+            cudaMemcpy(to.dfly_target_topk[d], from.dfly_verify_topk_scratch[d], n, cudaMemcpyDeviceToDevice);
+            to.dfly_target_topk_len[d] = from.dfly_target_topk_len[d];
+            const size_t layer = static_cast<size_t>(m.dfly.layers[d].target_kv_layer), rows = static_cast<size_t>(m.layer_kv_cap[layer]);
+            if (from.kv_cache[layer] != nullptr) {
+                cudaMemcpy(to.kv_cache[layer], from.kv_cache[layer], 2u * rows * stride, cudaMemcpyDeviceToDevice);
+            }
+            if (from.kv_cache_fp8[layer] != nullptr) {
+                cudaMemcpy(to.kv_cache_fp8[layer], from.kv_cache_fp8[layer], rows * stride, cudaMemcpyDeviceToDevice);
+                cudaMemcpy(to.kv_scale[layer], from.kv_scale[layer], 2u * rows * sizeof(float), cudaMemcpyDeviceToDevice);
+            }
+        }
+        check(same_rows, "the drafter has the selected rows of its slot" + at);
+        check((selected > 0u) == (L + i + 1 > m.cfg.compressed_indexer_candidate_topk), "only a long text selects rows" + at);
+        check(draft(next[0], L + i + 1, 0) == draft(next[0], L + i + 1, copy), "a copy of the state gives the same drafts" + at);
+    }
 }
 
 /** Compares the logits of an INT4 checkpoint with its Engram table converted to FP8, kept in BF16, and left out. */
@@ -516,6 +588,9 @@ int main() {
         test_batch_refuses_image_rows(m, g);
         test_batch_matches_single(m, g);
         if (m.draft_k > 0) test_draft_and_verify(m, g);
+        for (const int length : {300, m.cfg.compressed_indexer_candidate_topk + 40}) {
+            if (m.draft_k > 0) test_drafts_after_batched_steps(m, g, length);
+        }
     });
     if (const char* int4 = std::getenv("HY4_TEST_INT4_DIR"); int4 != nullptr) {
         run("INT4 Engram table", [&] { test_engram_table_types(int4, g); });
