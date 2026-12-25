@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -311,10 +312,37 @@ private:
 };
 
 /**
- * Checks that loads which cannot work name the reason and free their memory, so that another model can load. Unified
- * memory is shared with other processes, so the free amount gets one minute to come back; a leak would stay.
+ * Returns the memory that a model can use. An integrated GPU shares the memory of the host, and there the CUDA value
+ * also falls when the system caches file pages.
+ */
+size_t usable_memory() {
+    size_t free_bytes = 0u, total = 0u;
+    int device = 0;
+    cudaDeviceProp prop{};
+    cuda_ok(cudaMemGetInfo(&free_bytes, &total));
+    cuda_ok(cudaGetDevice(&device));
+    cuda_ok(cudaGetDeviceProperties(&prop, device));
+    if (prop.integrated == 0) return free_bytes;
+    std::ifstream in("/proc/meminfo");
+    std::string key;
+    while (in >> key && key != "MemAvailable:") in.ignore(256, '\n');
+    size_t kib = 0u;
+    check(static_cast<bool>(in >> kib), "/proc/meminfo has the available memory");
+    return kib * 1024u;
+}
+
+/**
+ * Checks that loads which cannot work name the reason and free their memory, so that another model can load.
+ *
+ * The first failed load fills the file cache and starts CUDA. Then the same load fails eight more times, and the
+ * memory must not shrink by more than 384 MiB in total. This finds a leak of 64 MiB or more per load, with 128 MiB left
+ * for other changes in the system. The failed objects stay alive until then. The memory gets one minute to come back,
+ * because other processes share it. The loads fail after the runtime buffers are allocated and before the weights are
+ * uploaded.
  */
 void test_failed_loads(const std::string& dir, const TextGolden& g) {
+    constexpr int kLoads = 8;
+    constexpr size_t kMaxLoss = size_t{384} << 20u;
     const auto error = [](ink::Hy4FlashModel& m, const std::string& path, int max_seq) -> std::string {
         try {
             m.load(path, max_seq, 512, 4);
@@ -323,24 +351,30 @@ void test_failed_loads(const std::string& dir, const TextGolden& g) {
         }
         return {};
     };
-    size_t before = 0u, after = 0u, total = 0u;
     ink::Hy4FlashModel large;
     check(error(large, dir, 1 << 26).find("does not fit in memory") != std::string::npos, "a KV cache that does not fit is refused");
-    cuda_ok(cudaMemGetInfo(&before, &total));
     for (const std::string tensor : {"model.layers.1.input_layernorm.weight", "vit.perceive.norm.weight"}) {
         const WrongShard wrong(dir, tensor);
         check(wrong.changed, "the copied shard has a wrong dtype for " + tensor);
-        ink::Hy4FlashModel failed;
-        const std::string text = error(failed, wrong.path(), 131072);
-        check(text.find("does not match the manifest") != std::string::npos && text.find(tensor) != std::string::npos,
-              "a shard that differs from the manifest is refused: " + tensor);
-        for (int wait = 0; wait < 60; ++wait) {
-            cuda_ok(cudaMemGetInfo(&after, &total));
-            if (after + (size_t{512} << 20u) > before) break;
+        std::vector<std::unique_ptr<ink::Hy4FlashModel>> objects;
+        const auto fail_once = [&] {
+            ink::Hy4FlashModel& failed = *objects.emplace_back(std::make_unique<ink::Hy4FlashModel>());
+            const std::string text = error(failed, wrong.path(), 131072);
+            const bool named = text.find("does not match the manifest") != std::string::npos && text.find(tensor) != std::string::npos;
+            return named && failed.gpu_allocs.empty() && error(failed, dir, 4096).find("once") != std::string::npos;
+        };
+        check(fail_once(), "a shard that differs from the manifest is refused, and the object does not load twice: " + tensor);
+        const size_t before = usable_memory();
+        bool refused = true;
+        for (int i = 0; i < kLoads; ++i) refused = fail_once() && refused;
+        size_t after = usable_memory();
+        for (int wait = 0; wait < 60 && after + kMaxLoss < before; ++wait) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
+            after = usable_memory();
         }
-        check(failed.gpu_allocs.empty() && after + (size_t{512} << 20u) > before, "a failed load frees its device memory");
-        check(error(failed, dir, 4096).find("once") != std::string::npos, "a model object does not load twice");
+        check(refused && after + kMaxLoss >= before,
+              std::to_string(kLoads) + " more failed loads free their memory, MiB before " + std::to_string(before >> 20u) +
+                  ", after " + std::to_string(after >> 20u));
     }
     ink::Hy4FlashModel m;
     m.load(dir, 4096, 512, 4);
