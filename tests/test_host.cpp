@@ -35606,7 +35606,10 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(slow_seq != 0u);
         std::vector<uint16_t> sentinel_out((size_t)D, 0x5A5Au);
         EXPECT_TRUE(!client.await_or_fallback(slow_seq, sentinel_out.data(), 10));
-        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        const auto late_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (client.stats().late_replies_dropped < 1u && std::chrono::steady_clock::now() < late_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
         for (uint16_t v : sentinel_out) EXPECT_EQ(v, 0x5A5Au);
         auto st1 = client.stats();
         EXPECT_TRUE(st1.timeouts >= 1u);
@@ -42885,7 +42888,10 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(head_comm.recv_token_return(tr));
         EXPECT_EQ(tr.token_id, 77);
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const auto dedup_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (tail_comm.snapshot_telemetry().totals.hedge_dedup_drops < 1u && std::chrono::steady_clock::now() < dedup_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
 
         std::vector<uint16_t> tx2(64, 0x4000u);
         EXPECT_TRUE(head_comm.send_activations(556ull, 0, 1, 1, 0u, tx2.data()));
