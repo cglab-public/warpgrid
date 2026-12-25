@@ -1,5 +1,6 @@
 #pragma once
 #include "models/hy4_flash/fitq2_layout.hpp"
+#include "models/hy4_flash/vision.hpp"
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -13,6 +14,20 @@ inline void check_device(const std::string& arch, int wave_size) {
     throw std::runtime_error(
         "Hy4Flash ROCm: found GPU " + arch + " with wave size " + std::to_string(wave_size) +
         "; a gfx11 GPU with wave size 32 is needed");
+}
+
+/** Throws unless the rows of the vision tower are as wide as the text embeddings that they replace. */
+inline void check_vision_width(int out_hidden, int hidden) {
+    if (out_hidden == hidden) return;
+    throw std::runtime_error(
+        "Hy4Flash ROCm: vision rows of width " + std::to_string(out_hidden) + " do not fit a text model of width " +
+        std::to_string(hidden));
+}
+
+/** Preprocesses the images of a chat request. Without a vision tower, only requests that contain no image are accepted. */
+inline bool preprocess_images(
+    const json::Value& request, const hy4_vision::VisionConfig& cfg, bool has_tower, std::vector<PreprocessedImage>& images) {
+    return hy4_vision::preprocess_request(request, cfg, images) && (has_tower || images.empty());
 }
 
 /** Throws unless every tensor in the shards has the byte count that its manifest shape and code need. */

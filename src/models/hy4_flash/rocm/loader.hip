@@ -639,6 +639,7 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
     vision.cfg.layers = 0;
     if (root.contains("vision_config") && root["vision_config"].is_object()) {
         vision.cfg = hy4_vision::parse_config(root, read_json(std::filesystem::path(model_path) / "processor_config.json"));
+        hy4_rocm::check_vision_width(vision.cfg.out_hidden, cfg.hidden_size);
     }
 
     hy4_hip_check(hipStreamCreate(&stream_), "hipStreamCreate");

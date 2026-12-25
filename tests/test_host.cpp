@@ -18578,6 +18578,8 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_rocm_rejects_wrong_payload_sizes", test_hy4_flash_rocm_rejects_wrong_payload_sizes);
     run_test("hy4_flash_rocm_places_whole_tables", test_hy4_flash_rocm_places_whole_tables);
     run_test("hy4_flash_rocm_reports_missing_system_memory", test_hy4_flash_rocm_reports_missing_system_memory);
+    run_test("hy4_flash_rocm_checks_vision_width", test_hy4_flash_rocm_checks_vision_width);
+    run_test("hy4_flash_rocm_serves_text_without_a_vision_tower", test_hy4_flash_rocm_serves_text_without_a_vision_tower);
     run_test("hy4_flash_vision_config_parses_checkpoint", test_hy4_flash_vision_config_parses_checkpoint);
     run_test("hy4_flash_vision_config_rejects_other_towers", test_hy4_flash_vision_config_rejects_other_towers);
     run_test("hy4_flash_vision_required_tensors_match_checkpoint", test_hy4_flash_vision_required_tensors_match_checkpoint);

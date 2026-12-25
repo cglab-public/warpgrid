@@ -55,3 +55,25 @@ static void test_hy4_flash_rocm_reports_missing_system_memory() {
     EXPECT_TRUE(err.find("needs 700 MiB") != std::string::npos);
     EXPECT_TRUE(err.find("300 MiB are available") != std::string::npos);
 }
+
+static void test_hy4_flash_rocm_checks_vision_width() {
+    EXPECT_EQ(hy4_fitq2_error([] { ink::hy4_rocm::check_vision_width(3072, 3072); }), std::string());
+    const std::string err = hy4_fitq2_error([] { ink::hy4_rocm::check_vision_width(2048, 3072); });
+    EXPECT_TRUE(err.find("2048") != std::string::npos && err.find("3072") != std::string::npos);
+}
+
+static void test_hy4_flash_rocm_serves_text_without_a_vision_tower() {
+    const json::Value text = json::parse(R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":null},
+        {"role":"user","content":[{"type":"text","text":"Hi"}]}]})");
+    const json::Value image = json::parse(
+        R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,)"
+        R"(iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAJ0lEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAIB3A0BAAAGveg7oAAAAAElFTkSuQmCC"}}]}]})");
+    const ink::hy4_vision::VisionConfig cfg;
+    std::vector<ink::PreprocessedImage> images;
+    for (const bool has_tower : {false, true}) {
+        EXPECT_TRUE(ink::hy4_rocm::preprocess_images(text, cfg, has_tower, images));
+        EXPECT_TRUE(images.empty());
+        EXPECT_EQ(ink::hy4_rocm::preprocess_images(image, cfg, has_tower, images), has_tower);
+    }
+    EXPECT_EQ(images.size(), static_cast<size_t>(1));
+}

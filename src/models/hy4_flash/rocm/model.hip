@@ -1,5 +1,6 @@
 #include "models/hy4_flash/rocm/model.hpp"
 #include "models/hy4_flash/dfly_reference.hpp"
+#include "models/hy4_flash/rocm/load_checks.hpp"
 #include "rocm/kernels_fitq.hpp"
 #include "sampling.hpp"
 #include <algorithm>
@@ -76,7 +77,7 @@ void Hy4FlashModel::clear_slot_vision(int slot_id) {
 }
 
 bool Hy4FlashModel::preprocess_images(const json::Value& req, std::vector<PreprocessedImage>& images) const {
-    return vision.loaded && hy4_vision::preprocess_request(req, vision.cfg, images);
+    return hy4_rocm::preprocess_images(req, vision.cfg, vision.loaded, images);
 }
 
 void Hy4FlashModel::prepare_slot_mrope(
