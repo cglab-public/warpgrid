@@ -2019,6 +2019,27 @@ __global__ void hy4_mla_unabsorb_v_gate_batch_kernel(
     }
 }
 
+/**
+ * Rotary embedding of the trailing `dim` channels of IndexPool queries and group keys. `pos` holds one rotary
+ * position per launched block and defaults to the token index. A group uses the position of its first token.
+ */
+struct Hy4IndexRope {
+    int dim = 0;
+    float theta = 1.0f;
+    bool interleaved = true;
+    const int32_t* pos = nullptr;
+
+    __device__ __forceinline__ int position(int block, int token) const { return (pos != nullptr) ? pos[block] : token; }
+    __device__ __forceinline__ int first(int pair) const { return interleaved ? (2 * pair) : pair; }
+    __device__ __forceinline__ int second(int pair) const { return interleaved ? (2 * pair + 1) : (dim / 2 + pair); }
+    __device__ __forceinline__ float2 rotate(float x0, float x1, int pair, int position) const {
+        const float ang = static_cast<float>(position) * powf(theta, -static_cast<float>(2 * pair) / static_cast<float>(dim));
+        const float c = cosf(ang);
+        const float sn = sinf(ang);
+        return make_float2(x0 * c - x1 * sn, x1 * c + x0 * sn);
+    }
+};
+
 /** RMSNorms IndexPool token keys `[T, D]` and writes into `idx_token_k_cache[pos % idx_tok_cap]`. */
 __global__ void hy4_indexpool_token_k_kernel(
     const __nv_bfloat16* __restrict__ raw_k,
@@ -2060,7 +2081,7 @@ __global__ void hy4_indexpool_token_k_kernel(
     }
 }
 
-/** Pools one IndexPool group `g` of `R` token keys into `pool_k_cache[g]` (one thread per key dimension). */
+/** Pools one IndexPool group `g` of `R` token keys and writes the rotated key to `pool_k_cache[g]` (one thread per key dimension). */
 __device__ __forceinline__ void hy4_indexpool_pool_group(
     const __nv_bfloat16* token_k_cache,
     const float* __restrict__ kv_proj,
@@ -2072,7 +2093,8 @@ __device__ __forceinline__ void hy4_indexpool_pool_group(
     int idx_tok_cap,
     int R,
     int D,
-    float eps) {
+    float eps,
+    Hy4IndexRope rope) {
     const int d = threadIdx.x;
     if (d >= D) return;
 
@@ -2115,7 +2137,19 @@ __device__ __forceinline__ void hy4_indexpool_pool_group(
         s_sq[0] = rsqrtf(tot / static_cast<float>(D) + eps);
     }
     __syncthreads();
-    pool_k_cache[static_cast<size_t>(g) * D + d] = __float2bfloat16(pooled * s_sq[0] * key_norm[d]);
+    __shared__ float s_key[128];
+    s_key[d] = __bfloat162float(__float2bfloat16(pooled * s_sq[0] * key_norm[d]));
+    __syncthreads();
+    __nv_bfloat16* dst = pool_k_cache + static_cast<size_t>(g) * D;
+    const int plain = D - rope.dim;
+    if (d < plain) dst[d] = __float2bfloat16(s_key[d]);
+    if (d < rope.dim / 2) {
+        const int i0 = plain + rope.first(d);
+        const int i1 = plain + rope.second(d);
+        const float2 v = rope.rotate(s_key[i0], s_key[i1], d, rope.position(blockIdx.x, g * R));
+        dst[i0] = __float2bfloat16(v.x);
+        dst[i1] = __float2bfloat16(v.y);
+    }
 }
 
 /** Gated key pooling for IndexPool groups `[g_start .. g_end)` of size `R` into `idx_pool_k_cache`. */
@@ -2131,9 +2165,10 @@ __global__ void hy4_indexpool_gated_pool_kernel(
     int idx_tok_cap,
     int R,
     int D,
-    float eps) {
+    float eps,
+    Hy4IndexRope rope) {
     if (blockIdx.x >= n_groups) return;
-    hy4_indexpool_pool_group(token_k_cache, kv_proj, kg_proj, ape, key_norm, pool_k_cache, g_start + blockIdx.x, idx_tok_cap, R, D, eps);
+    hy4_indexpool_pool_group(token_k_cache, kv_proj, kg_proj, ape, key_norm, pool_k_cache, g_start + blockIdx.x, idx_tok_cap, R, D, eps, rope);
 }
 
 /** Pools the IndexPool group each row completes (`(pos + 1) % R == 0`) into that row's slot cache; other rows do nothing. */
@@ -2149,19 +2184,24 @@ __global__ void hy4_indexpool_gated_pool_rows_kernel(
     int idx_tok_cap,
     int R,
     int D,
-    float eps) {
+    float eps,
+    Hy4IndexRope rope) {
     const int t = blockIdx.x;
     if (t >= T) return;
     const int pos = rows.pos(t);
     if ((pos + 1) % R != 0) return;
     const int slot = rows.d_row_slot[t];
     hy4_indexpool_pool_group(
-        token_k_by_slot[slot], kv_proj, kg_proj, ape, key_norm, pool_k_by_slot[slot], pos / R, idx_tok_cap, R, D, eps);
+        token_k_by_slot[slot], kv_proj, kg_proj, ape, key_norm, pool_k_by_slot[slot], pos / R, idx_tok_cap, R, D, eps, rope);
 }
 
-/** Scores IndexPool groups for each token `t` and selects top-`group_topk` groups expanded to `candidate_topk` token indices. */
+/**
+ * Rotates the IndexPool queries `idx_q` in place, scores the groups before each token's own group and writes
+ * `candidate_topk` token indices per token. The causal tokens of the own group always come first, then the
+ * best-scoring earlier groups that fit in `candidate_topk - R` tokens, then -1.
+ */
 __global__ void hy4_indexpool_score_topk_kernel(
-    const __nv_bfloat16* __restrict__ idx_q,
+    __nv_bfloat16* __restrict__ idx_q,
     const __nv_bfloat16* __restrict__ idx_w,
     __nv_bfloat16* pool_k_cache,
     __nv_bfloat16* const* pool_k_by_slot,
@@ -2174,17 +2214,30 @@ __global__ void hy4_indexpool_score_topk_kernel(
     int R,
     int group_topk,
     int candidate_topk,
-    int max_groups) {
+    int max_groups,
+    Hy4IndexRope rope) {
     const int t = blockIdx.x;
     if (t >= T) return;
     const int cur_pos = rows.pos(t);
     pool_k_cache = rows.cache(pool_k_cache, pool_k_by_slot, t);
-    const int n_full_groups = (cur_pos + 1) / R;
+    const int own_group = cur_pos / R;
     float* sc = scores_buf + static_cast<size_t>(t) * max_groups;
-    const __nv_bfloat16* qt = idx_q + static_cast<size_t>(t) * n_idx_heads * D;
+    __nv_bfloat16* qt = idx_q + static_cast<size_t>(t) * n_idx_heads * D;
     const __nv_bfloat16* wt = idx_w + static_cast<size_t>(t) * n_idx_heads;
 
-    for (int g = threadIdx.x; g < n_full_groups; g += blockDim.x) {
+    const int half_r = rope.dim / 2;
+    for (int i = threadIdx.x; i < n_idx_heads * half_r; i += blockDim.x) {
+        const int pair = i % half_r;
+        __nv_bfloat16* tail = qt + static_cast<size_t>(i / half_r) * D + (D - rope.dim);
+        __nv_bfloat16& q0 = tail[rope.first(pair)];
+        __nv_bfloat16& q1 = tail[rope.second(pair)];
+        const float2 v = rope.rotate(__bfloat162float(q0), __bfloat162float(q1), pair, rope.position(t, cur_pos));
+        q0 = __float2bfloat16(v.x);
+        q1 = __float2bfloat16(v.y);
+    }
+    __syncthreads();
+
+    for (int g = threadIdx.x; g < own_group; g += blockDim.x) {
         const __nv_bfloat16* pk = pool_k_cache + static_cast<size_t>(g) * D;
         float tot = 0.0f;
         for (int h = 0; h < n_idx_heads; ++h) {
@@ -2199,15 +2252,14 @@ __global__ void hy4_indexpool_score_topk_kernel(
     if (threadIdx.x == 0) {
         int32_t* dst = out_topk + static_cast<size_t>(t) * candidate_topk;
         int written = 0;
-        const int tail_start = n_full_groups * R;
-        for (int p = tail_start; p <= cur_pos && written < candidate_topk; ++p) {
+        for (int p = own_group * R; p <= cur_pos && written < candidate_topk; ++p) {
             dst[written++] = p;
         }
-        const int want_groups = min(n_full_groups, (candidate_topk - written) / R);
+        const int want_groups = min(own_group, (candidate_topk - R) / R);
         for (int k = 0; k < want_groups; ++k) {
             int best_g = -1;
             float best_s = -CUDART_INF_F;
-            for (int g = 0; g < n_full_groups; ++g) {
+            for (int g = 0; g < own_group; ++g) {
                 if (sc[g] > best_s) {
                     best_s = sc[g];
                     best_g = g;

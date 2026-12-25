@@ -10,6 +10,8 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -305,14 +307,15 @@ void test_index_pool_rows() {
     Hy4RowMap rows;
     rows.d_pos = d_pos.d;
     rows.d_row_slot = d_slot.d;
+    const Hy4IndexRope rope{64, 1e7f, true};
     hy4_indexpool_gated_pool_rows_kernel<<<T, D>>>(
-        d_tok.d, kvp.d, kgp.d, ape.d, key_norm.d, d_pool.d, rows, T, kMaxPos, R, D, 1e-6f);
+        d_tok.d, kvp.d, kgp.d, ape.d, key_norm.d, d_pool.d, rows, T, kMaxPos, R, D, 1e-6f, rope);
     for (int t = 0; t < T; ++t) {
         const int p = pos[static_cast<size_t>(t)];
         const size_t s = static_cast<size_t>(slot[static_cast<size_t>(t)]);
         if ((p + 1) % R != 0) continue;
         hy4_indexpool_gated_pool_kernel<<<1, D>>>(
-            tok[s]->d, kvp.d, kgp.d, ape.d, key_norm.d, ref[s]->d, p / R, 1, kMaxPos, R, D, 1e-6f);
+            tok[s]->d, kvp.d, kgp.d, ape.d, key_norm.d, ref[s]->d, p / R, 1, kMaxPos, R, D, 1e-6f, rope);
     }
     bool ok = true;
     for (size_t s = 0; s < kSlots; ++s) ok = ok && same_bits(ref[s]->get(), pool[s]->get());
@@ -453,6 +456,362 @@ void test_engram_gate_rows(int T) {
     check(within_bf16(run_engram_gate(c, false), want.data()), msg);
 }
 
+/** IndexPool weights and FP32 references, with BF16 rounding at the same places as the upstream BF16 chain. */
+struct IndexPoolCase {
+    static constexpr int kDim = 128;
+    static constexpr int kRope = 64;
+    static constexpr int kHeads = 16;
+    static constexpr int kRatio = 4;
+    static constexpr int kBudget = 2048;
+    static constexpr float kTheta = 1e7f;
+    static constexpr float kEps = 1e-5f;
+    std::vector<float> value_w = rand_f32(kDim * kDim, 0.1f);
+    std::vector<float> gate_w = rand_f32(kDim * kDim, 0.1f);
+    std::vector<float> ape = rand_f32(kRatio * kDim, 0.3f);
+    std::vector<float> key_norm = rand_f32(kDim, 1.0f);
+    Buf<float> d_value{value_w}, d_gate{gate_w}, d_ape{ape}, d_key_norm{key_norm};
+
+    static float round_bf16(float v) { return __bfloat162float(__float2bfloat16(v)); }
+
+    /** Returns the rotated key of one group from its `[R, D]` token keys. */
+    std::vector<float> key(const __nv_bfloat16* tokens, int rope_pos) const {
+        std::vector<float> vg(kRatio * 2 * kDim);
+        for (int r = 0; r < kRatio; ++r) {
+            for (int d = 0; d < kDim; ++d) {
+                double v = 0.0;
+                double z = 0.0;
+                for (int j = 0; j < kDim; ++j) {
+                    const float x = __bfloat162float(tokens[r * kDim + j]);
+                    v += static_cast<double>(x) * value_w[d * kDim + j];
+                    z += static_cast<double>(x) * gate_w[d * kDim + j];
+                }
+                vg[r * 2 * kDim + d] = static_cast<float>(v);
+                vg[r * 2 * kDim + kDim + d] = static_cast<float>(z);
+            }
+        }
+        std::vector<float> out(kDim);
+        ink::hy4_flash_ref::indexpool_gated_pool(vg.data(), ape.data(), key_norm.data(), out.data(), kRatio, kDim, kEps);
+        for (auto& x : out) x = round_bf16(x);
+        ink::hy4_flash_ref::indexpool_rope(out.data(), kDim, kRope, rope_pos, kTheta);
+        for (auto& x : out) x = round_bf16(x);
+        return out;
+    }
+
+    /** Returns the reference scores of the groups before the token at index `pos`. */
+    static std::vector<float> scores(
+        const __nv_bfloat16* query, const __nv_bfloat16* weight, const std::vector<__nv_bfloat16>& keys, int pos, int rope_pos) {
+        std::vector<float> q(kHeads * kDim);
+        for (size_t i = 0; i < q.size(); ++i) q[i] = __bfloat162float(query[i]);
+        for (int h = 0; h < kHeads; ++h) ink::hy4_flash_ref::indexpool_rope(&q[h * kDim], kDim, kRope, rope_pos, kTheta);
+        for (auto& x : q) x = round_bf16(x);
+        std::vector<float> w(kHeads);
+        for (int h = 0; h < kHeads; ++h) w[h] = __bfloat162float(weight[h]);
+        std::vector<float> k(static_cast<size_t>(pos / kRatio) * kDim);
+        for (size_t i = 0; i < k.size(); ++i) k[i] = __bfloat162float(keys[i]);
+        return ink::hy4_flash_ref::indexpool_scores(q.data(), w.data(), k.data(), pos / kRatio, kHeads, kDim);
+    }
+
+    /** Checks one selected row: own causal tokens, whole earlier groups, full width, -1 only at the end, and best scores. */
+    static bool selection_ok(const int32_t* row, const std::vector<float>& ref, int pos) {
+        const int own = pos / kRatio;
+        const int own_len = pos - own * kRatio + 1;
+        const int prior = std::min(own, (kBudget - kRatio) / kRatio);
+        std::vector<int32_t> got(row, row + kBudget);
+        for (int i = own_len + prior * kRatio; i < kBudget; ++i) {
+            if (got[static_cast<size_t>(i)] != -1) return false;
+        }
+        got.resize(static_cast<size_t>(own_len + prior * kRatio));
+        std::sort(got.begin(), got.end());
+        for (int r = 0; r < own_len; ++r) {
+            if (got[got.size() - 1u - static_cast<size_t>(r)] != pos - r) return false;
+        }
+        std::vector<char> chosen(static_cast<size_t>(own), 0);
+        for (int i = 0; i < prior; ++i) {
+            const int g = got[static_cast<size_t>(i * kRatio)] / kRatio;
+            if (g < 0 || g >= own || chosen[static_cast<size_t>(g)] != 0) return false;
+            for (int r = 0; r < kRatio; ++r) {
+                if (got[static_cast<size_t>(i * kRatio + r)] != g * kRatio + r) return false;
+            }
+            chosen[static_cast<size_t>(g)] = 1;
+        }
+        float low = std::numeric_limits<float>::infinity();
+        float high = -low;
+        float peak = 0.0f;
+        for (int g = 0; g < own; ++g) {
+            const float v = ref[static_cast<size_t>(g)];
+            peak = std::max(peak, std::fabs(v));
+            if (chosen[static_cast<size_t>(g)] != 0) low = std::min(low, v);
+            else high = std::max(high, v);
+        }
+        return low >= high - 1e-4f * peak;
+    }
+};
+
+/** Checks both pooling kernels against the reference, with a wrapped token-key ring and with separate rotary positions. */
+void test_index_pool_keys_match_reference() {
+    using C = IndexPoolCase;
+    const C c;
+    const int cap = 64;
+    const int first = 510;
+    const int groups = 12;
+    const auto ring = rand_bf16(static_cast<size_t>(cap) * C::kDim, 1.0f);
+    std::vector<int32_t> shifted(groups), row_pos(groups), row_slot(groups, 1);
+    for (int i = 0; i < groups; ++i) {
+        shifted[i] = 77 + 5 * i;
+        row_pos[i] = (first + i) * C::kRatio + C::kRatio - 1;
+    }
+    Buf<__nv_bfloat16> tok(ring), unused(1);
+    Buf<int32_t> d_shift(shifted), d_pos(row_pos), d_slot(row_slot);
+    const size_t pool_n = static_cast<size_t>(first + groups) * C::kDim;
+    for (const bool separate : {false, true}) {
+        const Hy4IndexRope rope{C::kRope, C::kTheta, true, separate ? d_shift.d : nullptr};
+        Buf<__nv_bfloat16> range(pool_n), by_row(pool_n);
+        hy4_indexpool_gated_pool_kernel<<<groups, C::kDim>>>(
+            tok.d, c.d_value.d, c.d_gate.d, c.d_ape.d, c.d_key_norm.d, range.d, first, groups, cap, C::kRatio, C::kDim, C::kEps, rope);
+        Buf<__nv_bfloat16*> tok_table(std::vector<__nv_bfloat16*>{unused.d, tok.d});
+        Buf<__nv_bfloat16*> pool_table(std::vector<__nv_bfloat16*>{unused.d, by_row.d});
+        Hy4RowMap rows;
+        rows.d_pos = d_pos.d;
+        rows.d_row_slot = d_slot.d;
+        hy4_indexpool_gated_pool_rows_kernel<<<groups, C::kDim>>>(
+            tok_table.d, c.d_value.d, c.d_gate.d, c.d_ape.d, c.d_key_norm.d, pool_table.d, rows, groups, cap, C::kRatio, C::kDim, C::kEps, rope);
+        const auto got = range.get();
+        double worst = 0.0;
+        for (int i = 0; i < groups; ++i) {
+            const int g = first + i;
+            const auto want = c.key(&ring[static_cast<size_t>((g * C::kRatio) % cap) * C::kDim], separate ? shifted[i] : g * C::kRatio);
+            double diff = 0.0;
+            double norm = 0.0;
+            for (int d = 0; d < C::kDim; ++d) {
+                const double e = __bfloat162float(got[static_cast<size_t>(g) * C::kDim + d]) - want[d];
+                diff += e * e;
+                norm += static_cast<double>(want[d]) * want[d];
+            }
+            const double err = std::sqrt(diff / norm);
+            worst = std::isfinite(err) ? std::max(worst, err) : std::numeric_limits<double>::infinity();
+        }
+        char what[128];
+        snprintf(what, sizeof(what), "index pool keys match reference, %s positions, err=%.2e", separate ? "rotary" : "token", worst);
+        check(worst < 1e-2, what);
+        check(same_bits(got, by_row.get()), "row-wise index pool keys match the range kernel");
+    }
+}
+
+/** Checks the selection for prefill chunks, single-token decode and packed rows of several slots. */
+void test_index_pool_selection_matches_reference() {
+    using C = IndexPoolCase;
+    const int kGroups = 900;
+    std::vector<std::vector<__nv_bfloat16>> keys;
+    std::vector<std::unique_ptr<Buf<__nv_bfloat16>>> d_keys;
+    std::vector<__nv_bfloat16*> table;
+    for (int s = 0; s < 3; ++s) {
+        keys.push_back(rand_bf16(static_cast<size_t>(kGroups) * C::kDim, 1.0f));
+        d_keys.push_back(std::make_unique<Buf<__nv_bfloat16>>(keys.back()));
+        table.push_back(d_keys.back()->d);
+    }
+    Buf<__nv_bfloat16*> d_table(table);
+    const auto run = [&](const char* name, std::vector<int32_t> pos, std::vector<int32_t> slot, std::vector<int32_t> rope_pos) {
+        const int T = static_cast<int>(pos.size());
+        const auto q = rand_bf16(static_cast<size_t>(T) * C::kHeads * C::kDim, 1.0f);
+        const auto w = rand_bf16(static_cast<size_t>(T) * C::kHeads, 1.0f);
+        Buf<__nv_bfloat16> dq(q), dw(w);
+        Buf<float> scores(static_cast<size_t>(T) * kGroups);
+        Buf<int32_t> out(static_cast<size_t>(T) * C::kBudget), d_pos(pos), d_slot(slot.empty() ? std::vector<int32_t>(1) : slot);
+        Buf<int32_t> d_rope(rope_pos.empty() ? std::vector<int32_t>(1) : rope_pos);
+        Hy4RowMap rows;
+        rows.start_pos = pos[0];
+        if (!slot.empty()) {
+            rows.d_pos = d_pos.d;
+            rows.d_row_slot = d_slot.d;
+        }
+        const Hy4IndexRope rope{C::kRope, C::kTheta, true, rope_pos.empty() ? nullptr : d_rope.d};
+        hy4_indexpool_score_topk_kernel<<<T, 256>>>(
+            dq.d, dw.d, d_keys[0]->d, d_table.d, scores.d, out.d, T, rows, C::kHeads, C::kDim, C::kRatio,
+            C::kBudget / C::kRatio, C::kBudget, kGroups, rope);
+        const auto got = out.get();
+        int bad = 0;
+        for (int t = 0; t < T; ++t) {
+            const size_t ti = static_cast<size_t>(t);
+            const auto ref = C::scores(
+                &q[ti * C::kHeads * C::kDim], &w[ti * C::kHeads], keys[slot.empty() ? 0u : static_cast<size_t>(slot[ti])], pos[ti],
+                rope_pos.empty() ? pos[ti] : rope_pos[ti]);
+            if (!C::selection_ok(&got[ti * C::kBudget], ref, pos[ti])) ++bad;
+        }
+        char what[160];
+        snprintf(what, sizeof(what), "index pool selection matches reference: %s (%d of %d rows wrong)", name, bad, T);
+        check(bad == 0, what);
+    };
+    const auto range = [](int start, int T) {
+        std::vector<int32_t> v(static_cast<size_t>(T));
+        for (int t = 0; t < T; ++t) v[static_cast<size_t>(t)] = start + t;
+        return v;
+    };
+    run("prefill chunk across the budget", range(2030, 40), {}, {});
+    run("prefill chunk", range(3000, 64), {}, {});
+    for (int r = 0; r < C::kRatio; ++r) run("single-token decode", {3200 + r}, {}, {});
+    run("packed rows of three slots", {3003, 2047, 2048, 2501, 3595, 3596}, {2, 0, 0, 1, 1, 1}, {});
+    run("rotary positions apart from token indices", range(3000, 8), {}, {90, 91, 92, 93, 400, 401, 402, 403});
+    run("packed rows with rotary positions", {2999, 3000, 2600}, {1, 1, 2}, {12, 13, 5000});
+}
+
+/** Checks that chunked prefill, decode steps and packed rows build the same keys and selections across a wrapped ring. */
+void test_index_pool_prefill_matches_decode() {
+    using C = IndexPoolCase;
+    const C c;
+    const int cap = 256;
+    const int kPrompt = 2300;
+    const int kEnd = 2324;
+    const int kGroups = kEnd / C::kRatio;
+    const Hy4IndexRope rope{C::kRope, C::kTheta, true};
+    Buf<__nv_bfloat16> raw(rand_bf16(static_cast<size_t>(kEnd) * C::kDim, 1.0f)), norm(rand_bf16(C::kDim, 1.0f));
+    const auto q = rand_bf16(static_cast<size_t>(kEnd - kPrompt) * C::kHeads * C::kDim, 1.0f);
+    Buf<__nv_bfloat16> w(rand_bf16(static_cast<size_t>(kEnd - kPrompt) * C::kHeads, 1.0f));
+    const size_t pool_n = static_cast<size_t>(kGroups) * C::kDim;
+    struct Out {
+        std::vector<__nv_bfloat16> keys;
+        std::vector<int32_t> topk;
+    };
+    const auto run = [&](int step, bool packed) {
+        Buf<__nv_bfloat16> ring(static_cast<size_t>(cap) * C::kDim), pool(pool_n), dq(q);
+        Buf<__nv_bfloat16*> ring_t(std::vector<__nv_bfloat16*>{ring.d}), pool_t(std::vector<__nv_bfloat16*>{pool.d});
+        Buf<float> scores(static_cast<size_t>(kEnd - kPrompt) * kGroups);
+        Buf<int32_t> topk(static_cast<size_t>(kEnd - kPrompt) * C::kBudget);
+        for (int at = 0; at < kEnd;) {
+            const bool prompt = at < kPrompt;
+            const int T = prompt ? std::min(100, kPrompt - at) : std::min(step, kEnd - at);
+            std::vector<int32_t> pos(static_cast<size_t>(T));
+            for (int t = 0; t < T; ++t) pos[static_cast<size_t>(t)] = at + t;
+            Buf<int32_t> d_pos(pos), d_slot(static_cast<size_t>(T));
+            Hy4RowMap rows;
+            rows.start_pos = at;
+            const bool by_row = packed && !prompt;
+            if (by_row) {
+                rows.d_pos = d_pos.d;
+                rows.d_row_slot = d_slot.d;
+            }
+            hy4_indexpool_token_k_kernel<<<T, 128>>>(
+                raw.d + static_cast<size_t>(at) * C::kDim, norm.d, ring.d, ring_t.d, T, rows, cap, C::kDim, C::kEps);
+            const int g0 = at / C::kRatio;
+            const int g1 = (at + T) / C::kRatio;
+            if (by_row) {
+                hy4_indexpool_gated_pool_rows_kernel<<<T, C::kDim>>>(
+                    ring_t.d, c.d_value.d, c.d_gate.d, c.d_ape.d, c.d_key_norm.d, pool_t.d, rows, T, cap, C::kRatio, C::kDim, C::kEps, rope);
+            } else if (g1 > g0) {
+                hy4_indexpool_gated_pool_kernel<<<g1 - g0, C::kDim>>>(
+                    ring.d, c.d_value.d, c.d_gate.d, c.d_ape.d, c.d_key_norm.d, pool.d, g0, g1 - g0, cap, C::kRatio, C::kDim, C::kEps, rope);
+            }
+            if (!prompt) {
+                const size_t row = static_cast<size_t>(at - kPrompt);
+                hy4_indexpool_score_topk_kernel<<<T, 256>>>(
+                    dq.d + row * C::kHeads * C::kDim, w.d + row * C::kHeads, pool.d, pool_t.d, scores.d, topk.d + row * C::kBudget, T, rows,
+                    C::kHeads, C::kDim, C::kRatio, C::kBudget / C::kRatio, C::kBudget, kGroups, rope);
+            }
+            cuda_ok(cudaDeviceSynchronize());
+            at += T;
+        }
+        return Out{pool.get(), topk.get()};
+    };
+    const Out chunk = run(kEnd - kPrompt, false);
+    for (const auto& [step, packed, name] : {std::tuple{1, false, "single-token decode"}, std::tuple{5, true, "packed rows"}}) {
+        const Out other = run(step, packed);
+        check(same_bits(chunk.keys, other.keys), (std::string("index pool keys of a prefill chunk match ") + name).c_str());
+        check(same_bits(chunk.topk, other.topk), (std::string("index pool selection of a prefill chunk matches ") + name).c_str());
+    }
+}
+
+/** Checks that BF16 and FP8 attention and the drafter's reuse list read exactly the selected tokens. */
+void test_index_pool_selection_consumers() {
+    using C = IndexPoolCase;
+    const int kRank = 512;
+    const int kStride = 576;
+    const int kHeads = 3;
+    const int pos = 3003;
+    const int kGroups = pos / C::kRatio + 1;
+    Buf<__nv_bfloat16> dq(rand_bf16(C::kHeads * C::kDim, 1.0f)), dw(rand_bf16(C::kHeads, 1.0f));
+    Buf<__nv_bfloat16> keys(rand_bf16(static_cast<size_t>(kGroups) * C::kDim, 1.0f));
+    Buf<float> scores(kGroups);
+    Buf<int32_t> topk(C::kBudget);
+    Hy4RowMap rows;
+    rows.start_pos = pos;
+    hy4_indexpool_score_topk_kernel<<<1, 256>>>(
+        dq.d, dw.d, keys.d, nullptr, scores.d, topk.d, 1, rows, C::kHeads, C::kDim, C::kRatio, C::kBudget / C::kRatio, C::kBudget,
+        kGroups, Hy4IndexRope{C::kRope, C::kTheta, true});
+    const auto sel = topk.get();
+    std::vector<char> live(static_cast<size_t>(pos) + 1u, 0);
+    for (const int32_t p : sel) {
+        if (p >= 0 && p <= pos) live[static_cast<size_t>(p)] = 1;
+    }
+    Buf<__nv_bfloat16> q(rand_bf16(static_cast<size_t>(kHeads) * kStride, 0.2f));
+    Buf<float> sink(rand_f32(kHeads, 1.0f));
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const auto finite = [&](int poisoned) {
+        std::vector<__nv_bfloat16> kv = rand_bf16(static_cast<size_t>(pos + 1) * kStride, 0.2f);
+        std::vector<uint8_t> kv8(static_cast<size_t>(pos + 1) * kStride, 0x38u);
+        std::vector<float> scale(static_cast<size_t>(pos + 1) * 2u, 0.1f);
+        for (int p = 0; p <= pos; ++p) {
+            if (live[static_cast<size_t>(p)] != 0 && p != poisoned) continue;
+            std::fill_n(kv.begin() + static_cast<std::ptrdiff_t>(p) * kStride, kStride, __float2bfloat16(nan));
+            scale[static_cast<size_t>(p) * 2u] = scale[static_cast<size_t>(p) * 2u + 1u] = nan;
+        }
+        Buf<__nv_bfloat16> d_kv(kv);
+        Buf<uint8_t> d_kv8(kv8);
+        Buf<float> d_scale(scale);
+        std::vector<bool> ok;
+        for (int path = 0; path < 4; ++path) {
+            Buf<__nv_bfloat16> lat(static_cast<size_t>(kHeads) * kRank);
+            const dim3 grid(kHeads, 1);
+            if (path == 0) {
+                hy4_mla_attn_decode_t1_kernel<<<grid, 256>>>(
+                    q.d, d_kv.d, nullptr, sink.d, topk.d, lat.d, kHeads, rows, pos + 1, 0, C::kBudget, 0.06f);
+            } else if (path == 1) {
+                hy4_mla_attn_decode_t1_fp8_kernel<<<grid, 256>>>(
+                    q.d, d_kv8.d, nullptr, d_scale.d, nullptr, sink.d, topk.d, lat.d, kHeads, rows, pos + 1, 0, C::kBudget, 0.06f);
+            } else if (path == 2) {
+                hy4_mla_attn_kernel<<<grid, 256>>>(
+                    q.d, d_kv.d, nullptr, sink.d, topk.d, lat.d, 1, kHeads, rows, pos + 1, kRank, 64, 0, C::kBudget, 0.06f);
+            } else {
+                hy4_mla_attn_fp8_kernel<<<grid, 256>>>(
+                    q.d, d_kv8.d, nullptr, d_scale.d, nullptr, sink.d, topk.d, lat.d, 1, kHeads, rows, pos + 1, kRank, 64, 0, C::kBudget, 0.06f);
+            }
+            bool all = true;
+            for (const auto& v : lat.get()) all = all && std::isfinite(__bfloat162float(v));
+            ok.push_back(all);
+        }
+        return ok;
+    };
+    const auto clean = finite(-1);
+    const auto poisoned = finite(pos - 3);
+    const char* names[] = {"bf16 decode", "fp8 decode", "bf16 multi-token", "fp8 multi-token"};
+    for (size_t i = 0; i < clean.size(); ++i) {
+        check(clean[i], (std::string("attention reads only selected tokens: ") + names[i]).c_str());
+        check(!poisoned[i], (std::string("attention reads the query's own group: ") + names[i]).c_str());
+    }
+
+    const int kLocal = 512;
+    const int kQ = 4;
+    const int anchor = pos + 1;
+    const int width = C::kBudget + kLocal + kQ;
+    Buf<int32_t> reuse(static_cast<size_t>(kQ) * width);
+    hy4_dfly_build_reuse_indices_kernel<<<dim3((width + 255) / 256, kQ), 256>>>(topk.d, reuse.d, C::kBudget, kLocal, kQ, anchor);
+    const auto got = reuse.get();
+    bool ok = true;
+    for (int t = 0; t < kQ; ++t) {
+        std::vector<int32_t> row;
+        for (int i = 0; i < width; ++i) {
+            const int32_t p = got[static_cast<size_t>(t) * width + i];
+            if (p >= 0) row.push_back(p);
+        }
+        std::sort(row.begin(), row.end());
+        std::vector<int32_t> want;
+        for (int p = 0; p < anchor - kLocal; ++p) {
+            if (live[static_cast<size_t>(p)] != 0) want.push_back(p);
+        }
+        for (int p = anchor - kLocal; p <= anchor + t; ++p) want.push_back(p);
+        ok = ok && row == want;
+    }
+    check(ok, "drafter reuse list holds each selected token once plus the local window");
+}
+
 }
 
 int main() {
@@ -471,6 +830,10 @@ int main() {
     for (const int T : {2, 4, 8, 16}) test_moe_rows(T);
     test_slot_isolation();
     test_index_pool_rows();
+    test_index_pool_keys_match_reference();
+    test_index_pool_selection_matches_reference();
+    test_index_pool_prefill_matches_decode();
+    test_index_pool_selection_consumers();
     printf("Hy4.1-flash batch CUDA tests: %s (%d failed)\n", g_failed == 0 ? "OK" : "FAILED", g_failed);
     return g_failed == 0 ? 0 : 1;
 }
