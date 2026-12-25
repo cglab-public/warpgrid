@@ -56,12 +56,6 @@ static void test_hy4_flash_rocm_reports_missing_system_memory() {
     EXPECT_TRUE(err.find("300 MiB are available") != std::string::npos);
 }
 
-static void test_hy4_flash_rocm_checks_vision_width() {
-    EXPECT_EQ(hy4_fitq2_error([] { ink::hy4_rocm::check_vision_width(3072, 3072); }), std::string());
-    const std::string err = hy4_fitq2_error([] { ink::hy4_rocm::check_vision_width(2048, 3072); });
-    EXPECT_TRUE(err.find("2048") != std::string::npos && err.find("3072") != std::string::npos);
-}
-
 static void test_hy4_flash_rocm_serves_text_without_a_vision_tower() {
     const json::Value text = json::parse(R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":null},
         {"role":"user","content":[{"type":"text","text":"Hi"}]}]})");
@@ -78,7 +72,48 @@ static void test_hy4_flash_rocm_serves_text_without_a_vision_tower() {
     EXPECT_EQ(images.size(), static_cast<size_t>(1));
 }
 
-static void test_hy4_flash_rocm_limits_the_experts() {
-    EXPECT_EQ(hy4_fitq2_error([] { ink::hy4_rocm::check_experts(512); }), std::string());
-    EXPECT_TRUE(hy4_fitq2_error([] { ink::hy4_rocm::check_experts(513); }).find("513 experts") != std::string::npos);
+static void test_hy4_flash_rocm_refuses_unsupported_text_sizes() {
+    using Config = ink::Hy4FlashConfig;
+    const auto error_with = [](auto change) {
+        Config cfg;
+        change(cfg);
+        return hy4_fitq2_error([&] { ink::hy4_rocm::check_text_geometry(cfg); });
+    };
+    EXPECT_EQ(error_with([](Config&) {}), std::string());
+    EXPECT_EQ(error_with([](Config& c) { c.num_experts_per_tok = 64; c.num_attention_heads = 64; c.hc_mult = 8; }), std::string());
+    EXPECT_TRUE(error_with([](Config& c) { c.n_routed_experts = 513; }).find("n_routed_experts") != std::string::npos);
+    EXPECT_TRUE(error_with([](Config& c) { c.num_experts_per_tok = 65; }).find("num_experts_per_tok") != std::string::npos);
+    EXPECT_TRUE(error_with([](Config& c) { c.num_attention_heads = 65; }).find("attention heads") != std::string::npos);
+    EXPECT_TRUE(error_with([](Config& c) { c.swa_num_attention_heads = 65; }).find("attention heads") != std::string::npos);
+    EXPECT_TRUE(error_with([](Config& c) { c.swa_v_head_dim += 16; }).find("same head sizes") != std::string::npos);
+    EXPECT_TRUE(error_with([](Config& c) { c.swa_qk_nope_head_dim += 16; }).find("same head sizes") != std::string::npos);
+    EXPECT_TRUE(error_with([](Config& c) { c.compressed_indexer_compress_ratio = 16; }).find("compress_ratio") != std::string::npos);
+    EXPECT_TRUE(error_with([](Config& c) { c.compressed_indexer_num_attention_heads = 17; }).find("indexer_num") != std::string::npos);
+    EXPECT_TRUE(error_with([](Config& c) { c.compressed_indexer_candidate_topk = 2046; }).find("whole groups") != std::string::npos);
+    EXPECT_TRUE(error_with([](Config& c) { c.hc_mult = 9; }).find("residual streams") != std::string::npos);
+}
+
+static void test_hy4_flash_rocm_refuses_unsupported_vision_sizes() {
+    const auto error_with = [](int hidden, int out_hidden, int merge, int text) {
+        ink::hy4_vision::VisionConfig cfg;
+        cfg.hidden = hidden;
+        cfg.out_hidden = out_hidden;
+        cfg.merge = merge;
+        return hy4_fitq2_error([&] { ink::hy4_rocm::check_vision_geometry(cfg, text); });
+    };
+    EXPECT_EQ(error_with(1152, 3072, 2, 3072), std::string());
+    EXPECT_EQ(error_with(768, 3072, 2, 3072), std::string());
+    EXPECT_TRUE(error_with(1152, 2048, 2, 3072).find("output width 2048") != std::string::npos);
+    EXPECT_TRUE(error_with(764, 3072, 2, 3072).find("width 764") != std::string::npos);
+    EXPECT_TRUE(error_with(1152, 3072, 4, 3072).find("merge size 4") != std::string::npos);
+}
+
+static void test_hy4_flash_rocm_mlp_buffers_hold_every_mlp() {
+    ink::Hy4FlashConfig cfg;
+    EXPECT_EQ(ink::hy4_rocm::widest_mlp_row(cfg, 9216), 13824);
+    EXPECT_EQ(ink::hy4_rocm::widest_mlp_row(cfg, 16384), 16384);
+    cfg.n_shared_experts = 10;
+    EXPECT_EQ(ink::hy4_rocm::widest_mlp_row(cfg, 9216), 15360);
+    cfg.routed_expert_hidden_size = 20480;
+    EXPECT_EQ(ink::hy4_rocm::widest_mlp_row(cfg, 9216), 20480);
 }

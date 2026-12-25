@@ -415,7 +415,7 @@ void Hy4FlashModel::layout_text(Bump& io, Bump& b) {
     const size_t inner = static_cast<size_t>(cfg.moe_intermediate_size);
     const size_t latent = static_cast<size_t>(cfg.routed_expert_hidden_size);
     const size_t top_e = static_cast<size_t>(cfg.num_experts_per_tok);
-    const size_t dense = static_cast<size_t>(std::max({cfg.intermediate_size, dfly.cfg.intermediate_size, cfg.moe_intermediate_size}));
+    const size_t dense = static_cast<size_t>(hy4_rocm::widest_mlp_row(cfg, dfly.cfg.intermediate_size));
     const size_t eg_heads = static_cast<size_t>(cfg.engram_total_heads());
     const size_t topk = static_cast<size_t>(cfg.compressed_indexer_candidate_topk);
     const size_t idx_dim = static_cast<size_t>(cfg.compressed_indexer_head_dim);
@@ -617,7 +617,7 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
     if (cfg.quant_method != Hy4FlashQuantMethod::Fitq2) {
         throw std::runtime_error("Hy4Flash ROCm: only FITQ 2.0 checkpoints are supported");
     }
-    hy4_rocm::check_experts(cfg.n_routed_experts);
+    hy4_rocm::check_text_geometry(cfg);
     max_seq_len = max_seq;
     max_slots = std::max(1, n_slots);
     max_chunk = std::max(kHy4RocmPackedRows, max_chunk_in);
@@ -640,7 +640,7 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
     vision.cfg.layers = 0;
     if (root.contains("vision_config") && root["vision_config"].is_object()) {
         vision.cfg = hy4_vision::parse_config(root, read_json(std::filesystem::path(model_path) / "processor_config.json"));
-        hy4_rocm::check_vision_width(vision.cfg.out_hidden, cfg.hidden_size);
+        hy4_rocm::check_vision_geometry(vision.cfg, cfg.hidden_size);
     }
 
     hy4_hip_check(hipStreamCreate(&stream_), "hipStreamCreate");

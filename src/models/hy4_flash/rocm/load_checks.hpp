@@ -1,6 +1,7 @@
 #pragma once
 #include "models/hy4_flash/fitq2_layout.hpp"
 #include "models/hy4_flash/vision.hpp"
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -19,20 +20,41 @@ inline void check_device(const std::string& arch, int wave_size) {
         "; a gfx11 GPU with wave size 32 is needed");
 }
 
-/** Throws when a layer has more experts than the grouping kernel can count. */
-inline void check_experts(int experts) {
-    if (experts <= kMaxExperts) return;
-    throw std::runtime_error(
-        "Hy4Flash ROCm: " + std::to_string(experts) + " experts per layer are not supported; the limit is " +
-        std::to_string(kMaxExperts));
+/** Throws when a size of the text model exceeds what the kernels and scratch buffers of the engine support. */
+inline void check_text_geometry(const Hy4FlashConfig& cfg) {
+    const auto require = [](bool ok, const char* rule) {
+        if (!ok) throw std::runtime_error(std::string("Hy4Flash ROCm: unsupported model size; needed: ") + rule);
+    };
+    const int ratio = cfg.compressed_indexer_compress_ratio;
+    const int topk = cfg.compressed_indexer_candidate_topk;
+    require(cfg.n_routed_experts <= kMaxExperts, "n_routed_experts <= 512");
+    require(cfg.num_experts_per_tok <= 64, "num_experts_per_tok <= 64");
+    require(cfg.num_attention_heads <= 64 && cfg.swa_num_attention_heads <= 64, "at most 64 attention heads");
+    require(
+        cfg.swa_qk_nope_head_dim == cfg.qk_nope_head_dim && cfg.swa_qk_rope_head_dim == cfg.qk_rope_head_dim &&
+            cfg.swa_v_head_dim == cfg.v_head_dim,
+        "the same head sizes in sliding-window and full attention");
+    require(ratio >= 1 && ratio <= 8, "compressed_indexer_compress_ratio <= 8");
+    require(cfg.compressed_indexer_num_attention_heads >= 1 && cfg.compressed_indexer_num_attention_heads <= 16,
+            "1 to 16 compressed_indexer_num_attention_heads");
+    require(topk >= 2 * ratio && topk % ratio == 0, "compressed_indexer_candidate_topk of at least two groups, in whole groups");
+    require(cfg.hc_mult >= 1 && cfg.hc_mult <= 8 && cfg.hc_mult * cfg.hidden_size % 4 == 0, "1 to 8 residual streams");
 }
 
-/** Throws unless the rows of the vision tower are as wide as the text embeddings that they replace. */
-inline void check_vision_width(int out_hidden, int hidden) {
-    if (out_hidden == hidden) return;
+/** Throws when the vision tower does not fit the merger, its scratch, or the text embeddings of width `hidden`. */
+inline void check_vision_geometry(const hy4_vision::VisionConfig& cfg, int hidden) {
+    if (cfg.out_hidden == hidden && cfg.merge == 2 && cfg.out_hidden <= 4 * cfg.hidden) return;
     throw std::runtime_error(
-        "Hy4Flash ROCm: vision rows of width " + std::to_string(out_hidden) + " do not fit a text model of width " +
+        "Hy4Flash ROCm: unsupported vision tower with width " + std::to_string(cfg.hidden) + ", output width " +
+        std::to_string(cfg.out_hidden) + " and merge size " + std::to_string(cfg.merge) + " for a text model of width " +
         std::to_string(hidden));
+}
+
+/** Returns the widest row that the buffers of the dense, shared, latent and draft MLPs hold. */
+inline int widest_mlp_row(const Hy4FlashConfig& cfg, int draft_intermediate) {
+    return std::max(
+        {cfg.intermediate_size, draft_intermediate, cfg.moe_intermediate_size * std::max(1, cfg.n_shared_experts),
+         cfg.routed_expert_hidden_size});
 }
 
 /** Preprocesses the images of a chat request. Without a vision tower, only requests that contain no image are accepted. */
