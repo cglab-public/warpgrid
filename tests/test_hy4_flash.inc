@@ -181,11 +181,11 @@ static void test_hy4_flash_latent_moe_routing_and_clamped_swiglu() {
 }
 
 static void test_hy4_flash_engram_hash_and_tp_partition() {
-    auto mults = ink::hy4_flash_ref::compute_engram_multipliers(0, 2, 3, 120818);
+    auto mults = ink::hy4_flash_ref::compute_engram_multipliers(0, 2, 3, 92620);
     assert(mults.size() == 3);
-    assert(mults[0] == 62749575316035LL);
-    assert(mults[1] == 30426722171175LL);
-    assert(mults[2] == 18574837598557LL);
+    assert(mults[0] == 81853575799317LL);
+    assert(mults[1] == 39690085502883LL);
+    assert(mults[2] == 24229915018165LL);
 
     const std::vector<int32_t> token_map = {10, 20, 30, 40, 50};
     const std::vector<int32_t> input_ids = {1, 2, 4, 3};
@@ -205,6 +205,50 @@ static void test_hy4_flash_engram_hash_and_tp_partition() {
     auto r1 = ink::hy4_flash_ref::engram_head_range(primes, 2, 1);
     assert(r0.first == 0 && r0.second == 2);
     assert(r1.first == 2 && r1.second == 4);
+}
+
+/** Checks that the multiplier bound comes from the highest compressed id and not from the length of the token map. */
+static void test_hy4_flash_engram_multipliers_use_compressed_vocab() {
+    std::vector<int32_t> checkpoint_map(120818);
+    for (size_t i = 0; i < checkpoint_map.size(); ++i) checkpoint_map[i] = static_cast<int32_t>(i % 92620u);
+    const std::vector<std::pair<int, std::vector<int64_t>>> upstream = {
+        {2, {81853575799317LL, 39690085502883LL, 24229915018165LL}},
+        {12, {19457948045719LL, 44729556510419LL, 84779352922315LL}},
+        {22, {72974230057307LL, 21530602121221LL, 55998057243097LL}},
+        {32, {29128509562787LL, 16745155128523LL, 22474588302733LL}},
+    };
+    for (const auto& [layer, want] : upstream) {
+        EXPECT_TRUE(ink::hy4_flash_ref::engram_multipliers_for_map(0, layer, 3, checkpoint_map, 120832) == want);
+    }
+    EXPECT_TRUE(
+        ink::hy4_flash_ref::engram_multipliers_for_map(0, 2, 3, {}, 120832) ==
+        ink::hy4_flash_ref::compute_engram_multipliers(0, 2, 3, 120832));
+}
+
+/** Compares Engram buckets with the upstream layer on a token map that is longer than its highest id. */
+static void test_hy4_flash_engram_buckets_match_upstream() {
+    std::vector<int32_t> token_map(40);
+    for (int i = 0; i < 40; ++i) token_map[static_cast<size_t>(i)] = (i * 7) % 23;
+    const std::vector<int32_t> ids = {1, 2, 39, 3, 4, 17, 30, 30, 0, 38};
+    const std::vector<int64_t> primes = {97, 101, 103, 107};
+    const std::vector<int64_t> offsets = {0, 97, 198, 301};
+    const std::vector<int32_t> want = {
+        68, 197, 269, 367,
+        43, 146, 237, 334,
+        25, 168, 299, 312,
+        31, 140, 271, 396,
+        -1, -1, -1, -1,
+        21, 108, 282, 357,
+        49, 122, 228, 306,
+        1, 178, 254, 339,
+        36, 125, 273, 325,
+        0, 193, 223, 375};
+    const auto mults = ink::hy4_flash_ref::engram_multipliers_for_map(0, 2, 3, token_map, 48);
+    std::vector<int32_t> got(want.size(), 0);
+    ink::hy4_flash_ref::compute_engram_hashes_seq(
+        ids.data(), static_cast<int>(ids.size()), token_map.data(), 40, token_map[4], 4,
+        mults.data(), primes.data(), offsets.data(), 3, 2, got.data());
+    EXPECT_TRUE(got == want);
 }
 
 static void test_hy4_flash_compressed_tensors_dequant() {
