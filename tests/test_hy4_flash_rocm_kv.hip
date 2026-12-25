@@ -217,6 +217,7 @@ bool equal_but_for_rounding(const std::vector<Bf16>& want, const std::vector<Bf1
         for (size_t i = row; i < row + rank; ++i) {
             const int distance = std::abs(step(want[i]) - step(got[i]));
             differ += distance > 0;
+            wrong += !std::isfinite(wide_want[i]) || !std::isfinite(wide_got[i]);
             wrong += distance > 1 && !(std::fabs(wide_want[i] - wide_got[i]) <= peak * 0x1p-24f);
         }
     }

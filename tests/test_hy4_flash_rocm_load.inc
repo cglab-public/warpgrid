@@ -10,11 +10,12 @@ static void test_hy4_flash_rocm_accepts_only_gfx11() {
 }
 
 static void test_hy4_flash_rocm_rejects_wrong_payload_sizes() {
-    const auto error_with = [](size_t stream_words, size_t sign_words, size_t values, int block = 128) {
+    const auto error_with = [](size_t stream_words, size_t sign_words, size_t values, int block = 128, const std::string& name = "w",
+                               bool drafter = true) {
         hy4_fitq2_test::TinyArchive a("rocm_payloads");
         a.part("w.streams", "U32", std::to_string(stream_words), std::vector<uint32_t>(stream_words));
         a.part("w.s_row", "F16", "448", std::vector<uint16_t>(448));
-        a.record("w", "\"kind\":\"packed\",\"shape\":[448,512],\"parts\":{\"streams\":\"w.streams\",\"s_row\":\"w.s_row\"},"
+        a.record(name, "\"kind\":\"packed\",\"shape\":[448,512],\"parts\":{\"streams\":\"w.streams\",\"s_row\":\"w.s_row\"},"
                       "\"code\":\"fq4\",\"unit\":" + std::to_string(ink::fitq2::lookup("fq4").unit_f32()) +
                       ",\"effort\":\"balanced\",\"tile_order\":\"input_major\",\"rot_in\":" + std::to_string(block) +
                       ",\"rot_out\":1,\"sign_in\":\"signs\"");
@@ -26,7 +27,7 @@ static void test_hy4_flash_rocm_rejects_wrong_payload_sizes() {
         return hy4_fitq2_error([&] {
             ink::fitq2::Fitq2ModelArchive archive;
             archive.open(a.path());
-            ink::hy4_rocm::check_payloads(archive);
+            ink::hy4_rocm::check_payloads(archive, drafter);
         });
     };
     const size_t words = ink::fitq2::packed_stream_bytes(ink::fitq2::lookup("fq4"), 448, 512) / 4u;
@@ -35,6 +36,9 @@ static void test_hy4_flash_rocm_rejects_wrong_payload_sizes() {
     EXPECT_TRUE(error_with(words, 15, 8).find("signs.bits has") != std::string::npos);
     EXPECT_TRUE(error_with(words, 16, 7).find("norm.data has") != std::string::npos);
     EXPECT_TRUE(error_with(words, 16, 8, 64).find("w rotates its input in blocks of 64") != std::string::npos);
+    EXPECT_TRUE(!error_with(words, 16, 8, 64, "w", false).empty());
+    EXPECT_TRUE(!error_with(words, 16, 8, 64, "model.dfly_layers.0.w", true).empty());
+    EXPECT_EQ(error_with(words, 16, 8, 64, "model.dfly_layers.0.w", false), std::string());
 }
 
 static void test_hy4_flash_rocm_places_whole_tables() {

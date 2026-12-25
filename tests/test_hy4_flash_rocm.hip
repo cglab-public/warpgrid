@@ -839,7 +839,8 @@ void test_fitq2_latent_moe() {
     const uint32_t K_top = 16u;
     for (const Shape& s : {Shape{"hy4_fitq2_latent_moe_decode_clamped_swiglu_parity", 1u, 1536u, 16u},
                            Shape{"hy4_fitq2_latent_moe_prefill_clamped_swiglu_parity", 20u, 512u, 24u},
-                           Shape{"hy4_fitq2_latent_moe_chunk_clamped_swiglu_parity", 150u, 512u, 19u}}) {
+                           Shape{"hy4_fitq2_latent_moe_chunk_clamped_swiglu_parity", 150u, 512u, 19u},
+                           Shape{"hy4_fitq2_latent_moe_tiles_of_64_rows_clamped_swiglu_parity", 300u, 512u, 19u}}) {
         const uint32_t inter = s.D;
         std::vector<ink::Qwen4FitqExpertDesc> descs(s.E);
         std::vector<uint32_t> gst, dst, gsign, dsign;

@@ -67,8 +67,11 @@ inline bool preprocess_images(
     return hy4_vision::preprocess_request(request, cfg, images) && (has_tower || images.empty());
 }
 
-/** Throws unless every packed matrix has the input rotation of the kernels and every tensor the bytes that its shape and code need. */
-inline void check_payloads(const fitq2::Fitq2ModelArchive& archive) {
+/**
+ * Throws unless every packed matrix that the engine loads has the input rotation of the kernels and every tensor the bytes that its
+ * shape and code need. The matrices of the drafter are loaded only with `drafter`.
+ */
+inline void check_payloads(const fitq2::Fitq2ModelArchive& archive, bool drafter) {
     const auto expect = [&](const std::string& name, const char* part, size_t bytes) {
         const size_t found = archive.part_bytes(name, part);
         if (found != bytes) {
@@ -79,7 +82,8 @@ inline void check_payloads(const fitq2::Fitq2ModelArchive& archive) {
     };
     for (const auto& [name, r] : archive.manifest().tensors) {
         if (r.kind == fitq2::Fitq2Kind::Packed) {
-            if (r.rot_in > 1u && r.rot_in != kRotation) {
+            const bool loaded = drafter || name.rfind("model.dfly_layers.", 0) != 0;
+            if (loaded && r.rot_in > 1u && r.rot_in != kRotation) {
                 throw std::runtime_error(
                     "Hy4Flash ROCm: " + name + " rotates its input in blocks of " + std::to_string(r.rot_in) + "; blocks of " +
                     std::to_string(kRotation) + " are supported");

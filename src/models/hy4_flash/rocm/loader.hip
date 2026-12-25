@@ -639,7 +639,7 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
     fitq2::Fitq2ModelArchive ar;
     ar.open(model_path);
     hy4_fitq2::validate_layout(ar.manifest(), cfg, draft_k > 0 ? dfly.cfg : Hy4FlashDFlyConfig{});
-    hy4_rocm::check_payloads(ar);
+    hy4_rocm::check_payloads(ar, draft_k > 0);
     const json::Value root = read_json(std::filesystem::path(model_path) / "config.json");
     vision.cfg.layers = 0;
     if (root.contains("vision_config") && root["vision_config"].is_object()) {
