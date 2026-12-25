@@ -180,8 +180,9 @@ struct SwaAttnParams { uint32_t T; uint32_t heads; uint32_t kv_rank; uint32_t ro
 struct SparseAttnParams { uint32_t T; uint32_t heads; uint32_t kv_rank; uint32_t rope_dim; uint32_t kv_cap; uint32_t sparse_k; float softmax_scale; };
 struct UnabsorbParams { uint32_t T; uint32_t heads; uint32_t qk_nope; uint32_t v_dim; uint32_t kv_rank; uint32_t gated; };
 struct IdxTokenParams { uint32_t T; uint32_t D; uint32_t token_cap; float eps; };
-struct IdxPoolParams { uint32_t T; uint32_t R; uint32_t D; uint32_t token_cap; uint32_t max_groups; float eps; };
+struct IdxPoolParams { uint32_t T; uint32_t R; uint32_t D; uint32_t rope_dim; uint32_t token_cap; uint32_t max_groups; float eps; };
 struct IdxScoreParams { uint32_t T; uint32_t heads; uint32_t D; uint32_t R; uint32_t max_groups; };
+struct IdxRopeParams { uint32_t T; uint32_t heads; uint32_t D; uint32_t rope_dim; };
 struct IdxTopkParams { uint32_t T; uint32_t R; uint32_t candidate_topk; uint32_t max_groups; };
 struct RouteParams { uint32_t T; uint32_t E; uint32_t K; uint32_t norm_topk; float scale; };
 struct RotInParams { uint32_t M; uint32_t D; uint32_t block; uint32_t has_signs; uint32_t is_inv; };
@@ -608,11 +609,14 @@ static void test_mla_attn_sparse_and_dense_fp8() {
     for (int t = 0; t < T; ++t) EXPECT_TRUE(rel_l2(got.data() + t * row, want.data() + t * row, row) < kBf16Tol);
 }
 
+/** Pools a completed group and rotates the last 64 values of its key at the position of the group's first token. */
 static void test_indexpool_token_key_and_gated_pool() {
     Rng rng(20);
     const int T = 5, R = 4, D = 128, token_cap = 16, max_groups = 64, n_slots = 2;
     const std::vector<int32_t> slot = {0, 0, 1, 1, 1};
     const std::vector<int32_t> pos = {38, 39, 16, 17, 18};
+    const std::vector<int32_t> group_thw = {30, 32, 35, 30, 32, 35, 16, 16, 16, 16, 16, 16, 16, 16, 16};
+    const std::vector<float> inv_freq = rope_inv_freq(1.0e7f, 64);
     const Bf16Tensor raw_k = random_bf16(rng, static_cast<size_t>(T) * D, -2.0f, 2.0f);
     const Bf16Tensor token_norm = random_bf16(rng, D, 0.5f, 1.5f);
     Bf16Tensor ring = random_bf16(rng, static_cast<size_t>(n_slots) * token_cap * D, -1.0f, 1.0f);
@@ -640,6 +644,8 @@ static void test_indexpool_token_key_and_gated_pool() {
         }
     }
     ref::indexpool_gated_pool(val_gate.data(), ape.data(), key_norm.data(), want_key.data(), R, D, kNormEps);
+    const std::vector<float> unrotated = want_key;
+    rope_ref(unrotated.data() + 64, inv_freq, group_thw.data() + 3, true, want_key.data() + 64);
 
     auto p_token = g_ctx.pso("hy4_indexpool_token_k_bf16");
     auto p_pool = g_ctx.pso("hy4_indexpool_gated_pool_bf16");
@@ -652,8 +658,9 @@ static void test_indexpool_token_key_and_gated_pool() {
     EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
         encode(enc, p_token, {raw_k.buffer(), token_norm.buffer(), b_pos, b_slot, b_ring},
                IdxTokenParams{5u, 128u, 16u, kNormEps}, MTLSizeMake(T, 1, 1), 32);
-        encode(enc, p_pool, {b_ring, to_buffer(wv), to_buffer(wg), to_buffer(ape), to_buffer(key_norm), b_pos, b_slot, b_pool},
-               IdxPoolParams{5u, 4u, 128u, 16u, 64u, kNormEps}, MTLSizeMake(T, 1, 1), 128);
+        encode(enc, p_pool, {b_ring, to_buffer(wv), to_buffer(wg), to_buffer(ape), to_buffer(key_norm), to_buffer(inv_freq),
+                             to_buffer(rope_pair_axes()), to_buffer(group_thw), b_pos, b_slot, b_pool},
+               IdxPoolParams{5u, 4u, 128u, 64u, 16u, 64u, kNormEps}, MTLSizeMake(T, 1, 1), 128);
     }));
     EXPECT_TRUE(rel_l2(read_bf16(b_ring, want_ring.size()), want_ring) < kBf16Tol);
     const std::vector<float> got_pool = read_bf16(b_pool, pool_elems);
@@ -664,12 +671,37 @@ static void test_indexpool_token_key_and_gated_pool() {
     }
 }
 
-/** Selects IndexPool candidates: trailing partial group first, then best groups with ties to the lowest index. */
+static void test_indexpool_query_rope() {
+    Rng rng(46);
+    const int T = 2, heads = 16, D = 128;
+    const std::vector<int32_t> thw = {262143, 262143, 262143, 40, 43, 51};
+    const std::vector<float> inv_freq = rope_inv_freq(1.0e7f, 64);
+    const Bf16Tensor q = random_bf16(rng, static_cast<size_t>(T) * heads * D, -1.0f, 1.0f);
+    std::vector<float> want = q.f;
+    for (int row = 0; row < T * heads; ++row) {
+        const size_t o = static_cast<size_t>(row) * D + 64;
+        rope_ref(q.f.data() + o, inv_freq, thw.data() + 3 * (row / heads), true, want.data() + o);
+    }
+    auto pso = g_ctx.pso("hy4_indexpool_q_rope_bf16");
+    EXPECT_TRUE(pso != nil);
+    auto out = q.buffer();
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode(enc, pso, {out, to_buffer(inv_freq), to_buffer(rope_pair_axes()), to_buffer(thw)}, IdxRopeParams{2u, 16u, 128u, 64u},
+               MTLSizeMake(heads, T, 1), 32);
+    }));
+    const std::vector<float> got = read_bf16(out, want.size());
+    for (int t = 0; t < T; ++t) {
+        const size_t o = static_cast<size_t>(t) * heads * D;
+        EXPECT_TRUE(rel_l2(got.data() + o, want.data() + o, static_cast<size_t>(heads) * D) < kBf16Tol);
+    }
+}
+
+/** Selects IndexPool candidates: the query's own group up to the query, then the best earlier groups, ties to the lowest index. */
 static std::vector<int32_t> candidate_ref(const float* scores, int cur_pos, int R, int candidate_topk) {
-    const int full = (cur_pos + 1) / R;
+    const int full = cur_pos / R;
     std::vector<int32_t> out;
     for (int p = full * R; p <= cur_pos; ++p) out.push_back(p);
-    const int want = std::min(full, (candidate_topk - static_cast<int>(out.size())) / R);
+    const int want = std::min(full, candidate_topk / R - 1);
     std::vector<int> order(static_cast<size_t>(full));
     std::iota(order.begin(), order.end(), 0);
     std::partial_sort(order.begin(), order.begin() + want, order.end(), [&](int a, int b) {
@@ -700,7 +732,7 @@ static void test_indexpool_score() {
     }));
     const std::vector<float> got = read_f32(out, static_cast<size_t>(T) * max_groups);
     for (int t = 0; t < T; ++t) {
-        const int full = (pos[t] + 1) / R;
+        const int full = pos[t] / R;
         std::vector<float> want(static_cast<size_t>(full));
         for (int g = 0; g < full; ++g) {
             const float* key = pool.f.data() + (static_cast<size_t>(slot[t]) * max_groups + g) * D;
@@ -720,13 +752,14 @@ static void test_indexpool_score() {
 static void test_indexpool_topk_select_full_context() {
     Rng rng(22);
     const int T = 5, R = 4, candidate_topk = 2048, max_groups = 65536;
-    const std::vector<int32_t> pos = {262143, 262141, 200000, 9000, 2050};
+    const std::vector<int32_t> pos = {262143, 262141, 200000, 9000, 2051};
     std::vector<float> scores = random_f32(rng, static_cast<size_t>(T) * max_groups, -5.0f, 5.0f);
     std::fill(scores.begin() + 2 * static_cast<size_t>(max_groups), scores.begin() + 3 * static_cast<size_t>(max_groups), 0.0f);
     for (int g = 0; g < max_groups; ++g) {
         float& s = scores[3 * static_cast<size_t>(max_groups) + g];
         s = std::floor(s);
     }
+    scores[65535] = -100.0f;
     const std::vector<float> input = scores;
     auto pso = g_ctx.pso("hy4_indexpool_topk_select");
     EXPECT_TRUE(pso != nil);
@@ -1060,6 +1093,7 @@ static void run_all() {
     run_test("hy4_metal_mla_attn_swa_ring_bf16", test_mla_attn_swa_ring_bf16);
     run_test("hy4_metal_mla_attn_sparse_and_dense_fp8", test_mla_attn_sparse_and_dense_fp8);
     run_test("hy4_metal_indexpool_token_key_and_gated_pool", test_indexpool_token_key_and_gated_pool);
+    run_test("hy4_metal_indexpool_query_rope", test_indexpool_query_rope);
     run_test("hy4_metal_indexpool_score", test_indexpool_score);
     run_test("hy4_metal_indexpool_topk_select_full_context", test_indexpool_topk_select_full_context);
     run_test("hy4_metal_latent_moe_route", test_latent_moe_route);
