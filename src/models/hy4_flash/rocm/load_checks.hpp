@@ -8,12 +8,23 @@
 namespace ink {
 namespace hy4_rocm {
 
+/** Experts per layer that the grouping kernel `quant_moe_group_slots_kernel` can count. */
+inline constexpr int kMaxExperts = 512;
+
 /** Throws unless `arch` with this wave size is a gfx11 GPU, whose matrix instructions every kernel of the engine needs. */
 inline void check_device(const std::string& arch, int wave_size) {
     if (arch.rfind("gfx11", 0) == 0 && wave_size == 32) return;
     throw std::runtime_error(
         "Hy4Flash ROCm: found GPU " + arch + " with wave size " + std::to_string(wave_size) +
         "; a gfx11 GPU with wave size 32 is needed");
+}
+
+/** Throws when a layer has more experts than the grouping kernel can count. */
+inline void check_experts(int experts) {
+    if (experts <= kMaxExperts) return;
+    throw std::runtime_error(
+        "Hy4Flash ROCm: " + std::to_string(experts) + " experts per layer are not supported; the limit is " +
+        std::to_string(kMaxExperts));
 }
 
 /** Throws unless the rows of the vision tower are as wide as the text embeddings that they replace. */

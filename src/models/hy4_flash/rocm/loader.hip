@@ -617,6 +617,7 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
     if (cfg.quant_method != Hy4FlashQuantMethod::Fitq2) {
         throw std::runtime_error("Hy4Flash ROCm: only FITQ 2.0 checkpoints are supported");
     }
+    hy4_rocm::check_experts(cfg.n_routed_experts);
     max_seq_len = max_seq;
     max_slots = std::max(1, n_slots);
     max_chunk = std::max(kHy4RocmPackedRows, max_chunk_in);

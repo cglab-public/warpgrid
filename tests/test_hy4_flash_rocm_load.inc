@@ -77,3 +77,8 @@ static void test_hy4_flash_rocm_serves_text_without_a_vision_tower() {
     }
     EXPECT_EQ(images.size(), static_cast<size_t>(1));
 }
+
+static void test_hy4_flash_rocm_limits_the_experts() {
+    EXPECT_EQ(hy4_fitq2_error([] { ink::hy4_rocm::check_experts(512); }), std::string());
+    EXPECT_TRUE(hy4_fitq2_error([] { ink::hy4_rocm::check_experts(513); }).find("513 experts") != std::string::npos);
+}
