@@ -64,6 +64,18 @@ __device__ __forceinline__ Bf16x16 load_bf16x16(const __hip_bfloat16* p, uint32_
     return r;
 }
 
+/** The 16 values of one row in channel order. Both lanes that hold a row must use this order, or its sums round differently. */
+struct RowWords {
+    uint4 v[2];
+};
+
+/** Reads the 16 values of 2 bytes that start `bytes` after `base`, with one base for the wave and a 32-bit offset for each lane. */
+template <typename V>
+__device__ __forceinline__ V load_row16(const void* base, uint32_t bytes) {
+    asm("" : "+v"(bytes));
+    return __builtin_bit_cast(V, *reinterpret_cast<const RowWords*>(static_cast<const char*>(base) + static_cast<size_t>(bytes)));
+}
+
 /** A 16-value operand; `lo` holds the residue of FP32 inputs so that `hi + lo` keeps 16 significant bits. */
 struct Split16 {
     Bf16x16 hi, lo;

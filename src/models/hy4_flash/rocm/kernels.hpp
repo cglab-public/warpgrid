@@ -51,6 +51,8 @@ struct Hy4MlaDims {
     float rope_theta = 1e7f;
     float eps = 1e-5f;
     int rope_sections[3] = {12, 10, 10};
+    /** Channels between the tokens of `q_b`, of `attn_lat`, and of `attn_v` and its gate; 0 leaves no gap. */
+    uint32_t ld_q = 0, ld_lat = 0, ld_v = 0;
 };
 
 /** Rotary parameters of the trailing channels of IndexPool queries and pooled keys. */
@@ -66,6 +68,12 @@ void launch_hy4_linear(
     int T, int N, int K, hipStream_t stream);
 
 /**
+ * Channels between rows of `n` 16-bit values. Kernels read one column of many rows at once; rows a power of two apart would all
+ * compete for the same cache sets and memory channels.
+ */
+constexpr size_t hy4_padded_row(size_t n) { return n >= 2048u && n % 1024u == 0u ? n + 64u : n; }
+
+/**
  * FITQ2 linear map `[T, N] = [T, K] W^T` with an unrotated output; writes `y_bf16` or, when it is null, `y_f32`. `x_rot`
  * `[T, K]` receives the rotated input as scaled FP16 rows. A row gets the same bits for every `T`. `reuse_rot` keeps the rotation left there by the
  * previous call with the same `x`, `isigns` and `T`.
@@ -73,7 +81,7 @@ void launch_hy4_linear(
 void launch_hy4_fitq2_linear(
     const __hip_bfloat16* x, const uint32_t* streams, const uint16_t* srow_f16, const uint32_t* isigns, float* x_rot,
     __hip_bfloat16* y_bf16, float* y_f32, uint32_t T, uint32_t N, uint32_t K, uint32_t code_id, float unit, float centre,
-    uint32_t rot_in, bool reuse_rot, hipStream_t stream);
+    uint32_t rot_in, bool reuse_rot, hipStream_t stream, uint32_t ldx = 0, uint32_t ldy = 0);
 
 /** RMSNorms rows `[T, H]` with BF16 weight `w`. */
 void launch_hy4_rmsnorm_bf16(
@@ -142,18 +150,18 @@ size_t hy4_run_scratch_bytes(int max_keys, const Hy4MlaDims& dims);
 
 /**
  * `launch_hy4_mla_attn` without sparse keys for `T` rows at consecutive positions from `run_pos` of the slot at `d_view`. It
- * unpacks the shared keys once; a value differs from the single-row result by at most one rounding step. `q_mla` is `[heads, T, kv_rank + rope_dim]` and `attn_lat`
- * `[heads, T, kv_rank]`.
+ * unpacks the shared keys once; a value differs from the single-row result by at most one rounding step. `q_mla` is
+ * `[heads, T, kv_rank + rope_dim]`.
  */
 void launch_hy4_mla_attn_run(
     const __hip_bfloat16* q_mla, const Hy4KvView* d_view, const float* sink, void* scratch, size_t scratch_bytes, float* scores,
     size_t scores_floats, __hip_bfloat16* attn_lat, int run_pos, int T, const Hy4MlaDims& dims, int sliding_window,
     float softmax_scale, hipStream_t stream, Hy4StageHook stage = {});
 
-/** Expands `attn_lat` through `W_UV` and multiplies by `sigmoid(gate)` when `gate` is given. `by_head` selects `attn_lat[heads, T, kv_rank]`. */
+/** Expands `attn_lat` through `W_UV` and multiplies by `sigmoid(gate)` when `gate` is given. */
 void launch_hy4_mla_unabsorb_v_gate(
     const __hip_bfloat16* attn_lat, const __hip_bfloat16* kv_b, const __hip_bfloat16* gate, __hip_bfloat16* attn_v,
-    int T, const Hy4MlaDims& dims, hipStream_t stream, bool by_head = false);
+    int T, const Hy4MlaDims& dims, hipStream_t stream);
 
 /** RMSNorms IndexPool token keys and stores each row in its slot's token-key cache. */
 void launch_hy4_indexpool_token_k(

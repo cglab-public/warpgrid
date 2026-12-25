@@ -23,17 +23,6 @@ __device__ __forceinline__ T read_at(const void* base, uint32_t bytes) {
     return *reinterpret_cast<const T*>(static_cast<const char*>(base) + static_cast<size_t>(bytes));
 }
 
-/** The 16 FP16 values of one row in channel order. Both lanes that hold a row must use this order, or its sums round differently. */
-struct RowWords {
-    uint4 v[2];
-};
-
-/** Reads the row of 16 FP16 channels that starts `bytes` after `base`. */
-__device__ __forceinline__ Fp16x16 load_fp16_row(const _Float16* base, uint32_t bytes) {
-    asm("" : "+v"(bytes));
-    return __builtin_bit_cast(Fp16x16, *reinterpret_cast<const RowWords*>(reinterpret_cast<const char*>(base) + static_cast<size_t>(bytes)));
-}
-
 /** Position of input channel `k` in a row of an FP16 product: FITQ2 tiles decode the channels of each 4 in the order 0, 2, 1, 3. */
 __host__ __device__ constexpr uint32_t packed_channel(uint32_t k) { return (k & ~3u) | ((k & 1u) << 1u) | ((k >> 1u) & 1u); }
 

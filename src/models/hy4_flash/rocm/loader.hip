@@ -442,12 +442,12 @@ void Hy4FlashModel::layout_text(Bump& io, Bump& b) {
     s_.rot_h = b.take<float>(T * H);
     s_.rot = b.take<float>(T * std::max({v_all, dense, H}));
     s_.q_a = b.take<Bf16>(T * static_cast<size_t>(cfg.q_lora_rank));
-    s_.q_b = b.take<Bf16>(T * heads * qk);
+    s_.q_b = b.take<Bf16>(T * hy4_rocm::hy4_padded_row(heads * qk));
     s_.kv_a = b.take<Bf16>(T * stride);
     s_.q_mla = b.take<Bf16>(T * heads * stride);
-    s_.attn_lat = b.take<Bf16>(T * heads * rank);
-    s_.attn_v = b.take<Bf16>(T * v_all);
-    s_.attn_gate = b.take<Bf16>(T * v_all);
+    s_.attn_lat = b.take<Bf16>(T * hy4_rocm::hy4_padded_row(heads * rank));
+    s_.attn_v = b.take<Bf16>(T * hy4_rocm::hy4_padded_row(v_all));
+    s_.attn_gate = b.take<Bf16>(T * hy4_rocm::hy4_padded_row(v_all));
     s_.sub_out = b.take<Bf16>(T * H);
     s_.idx_q = b.take<Bf16>(T * idx_heads * idx_dim);
     s_.idx_w = b.take<Bf16>(T * idx_heads);

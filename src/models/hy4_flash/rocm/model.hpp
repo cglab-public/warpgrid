@@ -474,8 +474,8 @@ private:
 
     bool fp8_layer(int layer) const noexcept { return kv_fp8 && !cfg.is_swa_layer(layer); }
     hy4_rocm::Hy4MlaDims mla_dims(int heads, float theta) const;
-    void linear(const Hy4RocmLinear& w, const Bf16* x, int T, Bf16* y_bf16, float* y_f32 = nullptr);
-    void linear_norm(const Hy4RocmLinear& w, int T, Bf16* y);
+    void linear(const Hy4RocmLinear& w, const Bf16* x, int T, Bf16* y_bf16, float* y_f32 = nullptr, uint32_t ldx = 0u, uint32_t ldy = 0u);
+    void linear_norm(const Hy4RocmLinear& w, int T, Bf16* y, uint32_t ldy = 0u);
     void write_rope(int slot_id, int pos, int32_t* thw) const;
     void write_rows(const hy4_flash_batch::RowPlan& plan);
     void embed_rows(const hy4_flash_batch::RowPlan& plan);

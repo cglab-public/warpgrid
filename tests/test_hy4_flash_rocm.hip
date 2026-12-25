@@ -393,6 +393,73 @@ void test_mla_prep_absorb_unabsorb() {
     check("hy4_mla_unabsorb_v_gate_matches_formula", ok);
 }
 
+/** Rows with gaps between them, in a shape unlike Hy4.1's, get the bits of single rows without gaps and leave the gaps alone. */
+void test_products_with_gaps_between_rows() {
+    Hy4MlaDims dims;
+    dims.heads = 5;
+    dims.qk_nope = 48;
+    dims.rope_dim = 32;
+    dims.v_dim = 64;
+    dims.kv_rank = 128;
+    constexpr int T = 70;
+    constexpr size_t gap = 24u;
+    const size_t heads = 5u, qk = 80u, rank = 128u, stride = 160u, v_dim = 64u, up = 112u;
+    const Bf16 mark = __float2bfloat16(-12345.0f);
+    const auto spread = [&](const std::vector<float>& dense, size_t row) {
+        std::vector<float> out((row + gap) * T, -12345.0f);
+        for (size_t t = 0u; t < T; ++t) std::copy_n(dense.begin() + t * row, row, out.begin() + t * (row + gap));
+        return out;
+    };
+    const auto same = [&](Buf<Bf16>& spread_out, Buf<Bf16>& dense, size_t row) {
+        const std::vector<Bf16> a = spread_out.get(), b = dense.get();
+        bool ok = true;
+        for (size_t t = 0u; t < T; ++t) {
+            ok = ok && std::memcmp(a.data() + t * (row + gap), b.data() + t * row, row * sizeof(Bf16)) == 0;
+            for (size_t g = 0u; g < gap; ++g) ok = ok && std::memcmp(&a[t * (row + gap) + row + g], &mark, sizeof(Bf16)) == 0;
+        }
+        return ok;
+    };
+    std::vector<int> pos(T), slot(T, 0);
+    for (int t = 0; t < T; ++t) pos[static_cast<size_t>(t)] = 3 * t;
+    RowSet rows(pos, slot);
+    const std::vector<float> h_q = normal(T * heads * qk, 1.0f), h_lat = normal(T * heads * rank, 1.0f), h_gate = normal(T * heads * v_dim, 2.0f);
+    In kv_b(normal(heads * up * rank, 0.05f)), q(h_q), q_gap(spread(h_q, heads * qk)), lat(h_lat), lat_gap(spread(h_lat, heads * rank));
+    In gate(h_gate), gate_gap(spread(h_gate, heads * v_dim));
+    Buf<Bf16> mla(T * heads * stride), mla_one(T * heads * stride), v(std::vector<Bf16>(T * (heads * v_dim + gap), mark)), v_one(T * heads * v_dim);
+    Hy4MlaDims wide = dims;
+    wide.ld_q = static_cast<uint32_t>(heads * qk + gap);
+    wide.ld_lat = static_cast<uint32_t>(heads * rank + gap);
+    wide.ld_v = static_cast<uint32_t>(heads * v_dim + gap);
+    launch_hy4_mla_absorb_q(q_gap.d.d, kv_b.d.d, mla.d, rows.view(), wide, nullptr);
+    launch_hy4_mla_unabsorb_v_gate(lat_gap.d.d, kv_b.d.d, gate_gap.d.d, v.d, T, wide, nullptr);
+    for (size_t t = 0u; t < T; ++t) {
+        RowSet one({pos[t]}, {0});
+        launch_hy4_mla_absorb_q(q.d.d + t * heads * qk, kv_b.d.d, mla_one.d + t * heads * stride, one.view(), dims, nullptr);
+        launch_hy4_mla_unabsorb_v_gate(
+            lat.d.d + t * heads * rank, kv_b.d.d, gate.d.d + t * heads * v_dim, v_one.d + t * heads * v_dim, 1, dims, nullptr);
+        (void)hipDeviceSynchronize();
+    }
+    const std::vector<Bf16> a = mla.get(), b = mla_one.get();
+    check("hy4_mla_absorb_q_rows_with_gaps_have_the_bits_of_single_rows", std::memcmp(a.data(), b.data(), a.size() * sizeof(Bf16)) == 0);
+    check("hy4_mla_unabsorb_rows_with_gaps_have_the_bits_of_single_rows", same(v, v_one, heads * v_dim));
+
+    const uint32_t N = 576u, K = 240u;
+    FitqMatrix m(2030, N, K, 0.01f, 0.05f);
+    const std::vector<float> h_x = normal(static_cast<size_t>(T) * K, 1.0f);
+    In x(h_x), x_gap(spread(h_x, K));
+    Buf<uint32_t> streams(m.streams);
+    Buf<uint16_t> srow(m.srow);
+    Buf<float> rot(static_cast<size_t>(T) * K);
+    Buf<Bf16> y(static_cast<size_t>(T) * N), y_gap(std::vector<Bf16>(static_cast<size_t>(T) * (N + gap), mark));
+    const auto run = [&](const Bf16* in, Bf16* out, uint32_t ldx, uint32_t ldy) {
+        launch_hy4_fitq2_linear(
+            in, streams.d, srow.d, nullptr, rot.d, out, nullptr, T, N, K, 2030u, m.code.unit_f32(), m.code.centre, 1u, false, nullptr, ldx, ldy);
+    };
+    run(x.d.d, y.d, 0u, 0u);
+    run(x_gap.d.d, y_gap.d, K + static_cast<uint32_t>(gap), N + static_cast<uint32_t>(gap));
+    check("hy4_fitq2_linear_rows_with_gaps_have_the_bits_of_dense_rows", same(y_gap, y, N));
+}
+
 void test_mla_three_axis_rope() {
     Hy4MlaDims dims;
     dims.heads = 2;
@@ -1000,6 +1067,7 @@ int main() {
     test_engram_gate_golden_and_nan();
     test_fitq2_unrotate();
     test_fitq2_linear_rows();
+    test_products_with_gaps_between_rows();
     test_mla_prep_absorb_unabsorb();
     test_mla_three_axis_rope();
     test_mla_attention_modes();

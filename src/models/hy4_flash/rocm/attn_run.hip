@@ -63,7 +63,7 @@ struct RunArgs {
     Bf16* weights;
     Bf16* out;
     const float* sink;
-    uint32_t T, heads, kv_rank, rope_dim, first_row, rows, first_key, n_keys;
+    uint32_t T, heads, kv_rank, rope_dim, ld_out, first_row, rows, first_key, n_keys;
     int32_t run_pos, key_pos, window;
     float softmax_scale;
 };
@@ -183,7 +183,7 @@ __global__ __launch_bounds__(32) void run_value_kernel(const RunArgs a) {
 #pragma unroll
             for (uint32_t e = 0u; e < 8u; ++e) {
                 const uint32_t r = r0 + 16u * i + 2u * e + half;
-                if (r < a.rows) store_bf16(a.out + (static_cast<size_t>(h) * a.T + a.first_row + r) * a.kv_rank + d, acc[i][j][e]);
+                if (r < a.rows) store_bf16(a.out + static_cast<size_t>(a.first_row + r) * a.ld_out + h * a.kv_rank + d, acc[i][j][e]);
             }
         }
     }
@@ -230,6 +230,7 @@ void launch_hy4_mla_attn_run(
     a.heads = static_cast<uint32_t>(dims.heads);
     a.kv_rank = static_cast<uint32_t>(dims.kv_rank);
     a.rope_dim = static_cast<uint32_t>(dims.rope_dim);
+    a.ld_out = dims.ld_lat > 0u ? dims.ld_lat : a.heads * a.kv_rank;
     a.run_pos = run_pos;
     a.window = sliding_window;
     a.softmax_scale = softmax_scale;

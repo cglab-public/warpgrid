@@ -285,14 +285,7 @@ void test_run_attention_agrees_with_single_rows() {
             by_head.d.d, views.d, sink.d, scratch.d, scratch.n, scores.d, scores.n, run_out.d, c.run_pos, c.T, dims, c.window,
             1.0f / 16.0f, nullptr);
         const size_t rank = static_cast<size_t>(dims.kv_rank);
-        const std::vector<Bf16> got = run_out.get();
-        std::vector<Bf16> by_row(lat);
-        for (int t = 0; t < c.T; ++t) {
-            for (int h = 0; h < c.heads; ++h) {
-                std::copy_n(got.begin() + (static_cast<size_t>(h) * c.T + t) * rank, rank, by_row.begin() + (static_cast<size_t>(t) * c.heads + h) * rank);
-            }
-        }
-        same = equal_but_for_rounding(rows_out.get(), by_row, rank) && same;
+        same = equal_but_for_rounding(rows_out.get(), run_out.get(), rank) && same;
     }
     check("hy4_mla_attn_run_agrees_with_single_rows", same);
 }
