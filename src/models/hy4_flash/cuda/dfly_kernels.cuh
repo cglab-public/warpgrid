@@ -27,7 +27,9 @@ __device__ __forceinline__ float hy4_dfly_block_reduce_sum(float v) {
         s_sum[0] = tot;
     }
     __syncthreads();
-    return s_sum[0];
+    const float total = s_sum[0];
+    __syncthreads();
+    return total;
 }
 
 /** Embeds `Q` DFly2.1 query tokens `[bonus, mask, ...]` into `out[Q, H]`. */

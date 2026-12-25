@@ -95,6 +95,24 @@ inline void for_each_vision_weight(VisionTower& tower, F&& visit) {
     visit(tower.newline, "vit.perceive.image_newline", out);
 }
 
+/** Sets the scratch sizes of `tower` for `max_patches` patches and returns the scratch bytes. */
+inline size_t plan_vision_scratch(VisionTower& tower, int max_patches) {
+    const auto& cfg = tower.cfg;
+    if (max_patches < cfg.merge * cfg.merge) throw std::invalid_argument("Hy4Flash vision: patch limit is too small");
+    size_t largest = 0u;
+    for_each_vision_weight(tower, [&](__nv_bfloat16*& w, const std::string&, size_t values) {
+        if (&w != &tower.position) largest = std::max(largest, values);
+    });
+    constexpr size_t kScoreRows = 128u;
+    const size_t patches = static_cast<size_t>(max_patches);
+    const size_t per_cell = static_cast<size_t>(cfg.merge * cfg.merge);
+    tower.area = std::max(
+        {patches * static_cast<size_t>(std::max(cfg.hidden, cfg.patch_dim())),
+         (patches / per_cell + 1u) * static_cast<size_t>(cfg.out_hidden), static_cast<size_t>(cfg.intermediate)});
+    tower.aux = std::max(largest, static_cast<size_t>(cfg.heads) * patches * std::min(patches, kScoreRows));
+    return (6u * tower.area + tower.aux) * sizeof(float);
+}
+
 /** Frees the device buffers of `tower` and resets it. */
 inline void free_vision_tower(VisionTower& tower) {
     for_each_vision_weight(tower, [](__nv_bfloat16*& w, const std::string&, size_t) { cudaFree(w); });
@@ -107,10 +125,10 @@ inline void free_vision_tower(VisionTower& tower) {
 inline void load_vision_tower(
     const fitq2::Fitq2ModelArchive& archive, const hy4_vision::VisionConfig& cfg, int max_patches,
     VisionTower& out) {
-    if (max_patches < cfg.merge * cfg.merge) throw std::invalid_argument("Hy4Flash vision: patch limit is too small");
     free_vision_tower(out);
     out.cfg = cfg;
     out.blocks.resize(static_cast<size_t>(cfg.layers));
+    const size_t scratch_bytes = plan_vision_scratch(out, max_patches);
     const auto allocate = [&out](auto*& p, size_t values) {
         const size_t bytes = values * sizeof(*p);
         void* raw = nullptr;
@@ -120,23 +138,13 @@ inline void load_vision_tower(
     };
     try {
         std::vector<uint16_t> host;
-        size_t largest = 0u;
         for_each_vision_weight(out, [&](__nv_bfloat16*& w, const std::string& name, size_t values) {
             hy4_fitq2::read_tensor_as_bf16(archive, name, host);
             if (host.size() != values) throw std::runtime_error("Hy4Flash vision: unexpected size of tensor " + name);
             allocate(w, values);
             vision_cuda_check(cudaMemcpy(w, host.data(), values * sizeof(uint16_t), cudaMemcpyHostToDevice), "upload");
-            if (&w != &out.position) largest = std::max(largest, values);
         });
-        const size_t patches = static_cast<size_t>(max_patches);
-        const size_t per_cell = static_cast<size_t>(cfg.merge * cfg.merge);
-        out.area = std::max(
-            {patches * static_cast<size_t>(std::max(cfg.hidden, cfg.patch_dim())),
-             (patches / per_cell + 1u) * static_cast<size_t>(cfg.out_hidden), static_cast<size_t>(cfg.intermediate)});
-        constexpr size_t kScoreRows = 128u;
-        const size_t score_rows = std::min(patches, kScoreRows);
-        out.aux = std::max(largest, static_cast<size_t>(cfg.heads) * patches * score_rows);
-        allocate(out.scratch, 6u * out.area + out.aux);
+        allocate(out.scratch, scratch_bytes / sizeof(float));
         vision_cublas_check(cublasCreate(&out.cublas), "handle");
         out.max_patches = max_patches;
     } catch (...) {
@@ -309,6 +317,7 @@ inline void launch_vision_embed(
     vision_cuda_check(
         cudaMemcpyAsync(device, samples.data(), samples.size() * sizeof(samples[0]), cudaMemcpyHostToDevice, stream),
         "position samples");
+    vision_cuda_check(cudaStreamSynchronize(stream), "position samples");
     hy4_vision_position_kernel<<<count, 256, 0, stream>>>(
         tower.position + cfg.hidden, device, device + patch_rows, x, patch_cols, edge, cfg.hidden);
 }
@@ -406,6 +415,7 @@ inline void launch_vision_encode(
     launch_vision_embed(tower, tower.work(1), rows, cols, x, stream);
     for (int layer = 0; layer < cfg.layers; ++layer) launch_vision_block(tower, layer, patches, x, stream);
     launch_vision_merge(tower, rows, cols, x, out, stream);
+    vision_cuda_check(cudaGetLastError(), "kernel launch");
 }
 
 /** Applies the exact GELU `x * Phi(x)` used by the encoder blocks and the projector. */

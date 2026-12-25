@@ -18569,6 +18569,8 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_fitq2_engram_table_geometry", test_hy4_flash_fitq2_engram_table_geometry);
     run_test("hy4_flash_fitq2_engram_row_decode_matches_checkpoint", test_hy4_flash_fitq2_engram_row_decode_matches_checkpoint);
     run_test("hy4_flash_fitq2_weight_bytes_match_checkpoint", test_hy4_flash_fitq2_weight_bytes_match_checkpoint);
+    run_test("hy4_flash_fitq2_engram_head_width_must_be_even", test_hy4_flash_fitq2_engram_head_width_must_be_even);
+    run_test("hy4_flash_fitq2_shard_payload_must_match_the_manifest", test_hy4_flash_fitq2_shard_payload_must_match_the_manifest);
     run_test("hy4_flash_fitq2_memory_plan_four_slots_256k", test_hy4_flash_fitq2_memory_plan_four_slots_256k);
     run_test("hy4_flash_fitq2_packed_tensor_reads_as_f32", test_hy4_flash_fitq2_packed_tensor_reads_as_f32);
     run_test("hy4_flash_fitq2_partial_sign_words_are_required", test_hy4_flash_fitq2_partial_sign_words_are_required);

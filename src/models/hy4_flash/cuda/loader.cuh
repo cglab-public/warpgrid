@@ -1,6 +1,7 @@
 #pragma once
 #include "models/hy4_flash/cuda/fitq2_kernels.cuh"
 #include "models/hy4_flash/cuda/model.hpp"
+#include "models/hy4_flash/cuda/vision_kernels.cuh"
 #include "models/hy4_flash/fitq2_layout.hpp"
 #include "ct_int4_format.hpp"
 #include "fitq2_loader.hpp"
@@ -11,6 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -62,9 +65,46 @@ inline std::string hy4_resolve_name(const SafetensorsFile& st, const std::string
     return std::string();
 }
 
+/** Memory that stays free for the operating system and small allocations when a FITQ 2.0 checkpoint is loaded. */
+inline constexpr size_t kHy4LoadReserveBytes = size_t{4} << 30u;
+
+/** Returns the `MemAvailable` value of /proc/meminfo in bytes, or 0 when it cannot be read. */
+inline size_t hy4_host_available_bytes() {
+    std::ifstream in("/proc/meminfo");
+    std::string key;
+    size_t kib = 0u;
+    while (in >> key >> kib) {
+        if (key == "MemAvailable:") return kib * 1024u;
+        in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    }
+    return 0u;
 }
 
-Hy4FlashModel::~Hy4FlashModel() {
+/** Returns the largest number of patches of one image. */
+inline int hy4_vision_max_patches(const hy4_vision::VisionConfig& cfg) {
+    return static_cast<int>(cfg.max_pixels / (static_cast<int64_t>(cfg.patch) * cfg.patch));
+}
+
+/** Throws unless the current device can run the kernels of this build. */
+inline void hy4_check_device() {
+    int device = 0;
+    cudaDeviceProp prop{};
+    hy4_cuda_check(cudaGetDevice(&device), "device");
+    hy4_cuda_check(cudaGetDeviceProperties(&prop, device), "device_properties");
+    cudaFuncAttributes attributes{};
+    const cudaError_t err = cudaFuncGetAttributes(&attributes, hy4_cuda::hy4_embed_ihc_kernel);
+    if (err != cudaSuccess) {
+        throw std::runtime_error(
+            std::string("Hy4Flash: this build has no kernels for ") + prop.name + " (compute capability " +
+            std::to_string(prop.major) + "." + std::to_string(prop.minor) + "): " + cudaGetErrorString(err));
+    }
+}
+
+}
+
+Hy4FlashModel::~Hy4FlashModel() { release(); }
+
+void Hy4FlashModel::release() noexcept {
     for (cudaGraphExec_t g : decode_graphs) {
         if (g != nullptr) cudaGraphExecDestroy(g);
     }
@@ -79,6 +119,95 @@ Hy4FlashModel::~Hy4FlashModel() {
     }
     for (void* p : host_pinned_allocs) {
         if (p != nullptr) cudaFreeHost(p);
+    }
+    cublas = nullptr;
+    stream = nullptr;
+    vision_tower.reset();
+    image_cache.clear();
+    decode_graphs.clear();
+    decode_graph_warmed.clear();
+    row_graphs.clear();
+    row_graph_warmed.clear();
+    layers.clear();
+    slots.clear();
+    fitq2_sign_tables.clear();
+    engram_token_map.clear();
+    gpu_allocs.clear();
+    host_pinned_allocs.clear();
+    dfly.loaded = false;
+    vision_enabled = false;
+}
+
+void Hy4FlashModel::check_fitq2_memory(bool runtime_allocated) const {
+    const auto& manifest = fitq2_archive->manifest();
+    const auto weights = hy4_fitq2::count_weight_bytes(manifest, cfg.num_hidden_layers);
+    hy4_fitq2::MemoryRequest request;
+    request.slots = max_slots;
+    request.load_dfly = draft_k > 0;
+    request.load_vision = vision_enabled;
+    if (!runtime_allocated) request.kv_bytes_per_slot = cfg.kv_cache_bytes_per_slot(max_seq_len, max_chunk, kv_fp8);
+    for (const auto& [name, record] : manifest.tensors) {
+        if (record.kind != fitq2::Fitq2Kind::Packed || name.find(".self_attn.kv_b_proj.") == std::string::npos) continue;
+        const bool draft = name.rfind("model.dfly_layers.", 0u) == 0u;
+        if (draft ? !request.load_dfly : record.layer >= cfg.num_hidden_layers) continue;
+        const size_t wide = static_cast<size_t>(record.shape.at(0)) * static_cast<size_t>(record.shape.at(1)) * sizeof(uint16_t);
+        request.widened_bytes += wide - std::min(wide, hy4_fitq2::record_payload_bytes(record));
+    }
+    if (request.load_vision) {
+        hy4_cuda::VisionTower tower;
+        tower.cfg = vision_cfg;
+        tower.blocks.resize(static_cast<size_t>(vision_cfg.layers));
+        request.scratch_bytes = hy4_cuda::plan_vision_scratch(tower, hy4_vision_max_patches(vision_cfg));
+    }
+    request.load_staging_bytes = weights.experts / static_cast<size_t>(std::max(1, cfg.num_hidden_layers - cfg.first_k_dense_replace));
+    int device = 0;
+    cudaDeviceProp prop{};
+    size_t free_bytes = 0u, total = 0u;
+    hy4_cuda_check(cudaGetDevice(&device), "device");
+    hy4_cuda_check(cudaGetDeviceProperties(&prop, device), "device_properties");
+    hy4_cuda_check(cudaMemGetInfo(&free_bytes, &total), "memory_info");
+    const size_t host_bytes = hy4_host_available_bytes();
+    auto device_weights = weights;
+    if (prop.integrated == 0) {
+        if (weights.engram_tables + request.load_staging_bytes + kHy4LoadReserveBytes > host_bytes) {
+            throw std::runtime_error("Hy4Flash: not enough free host memory for the Engram tables");
+        }
+        device_weights.engram_tables = 0u;
+        request.load_staging_bytes = 0u;
+    } else if (host_bytes > 0u) {
+        free_bytes = host_bytes;
+    }
+    request.usable_bytes = free_bytes - std::min(free_bytes, kHy4LoadReserveBytes);
+    const auto plan = hy4_fitq2::plan_memory(device_weights, request);
+    char text[320];
+    const auto gib = [](size_t bytes) { return static_cast<double>(bytes) / static_cast<double>(size_t{1} << 30u); };
+    std::snprintf(
+        text, sizeof(text),
+        "weights %.2f + KV %.2f (%d slots of %d tokens%s) + vision scratch %.2f + load copy %.2f = %.2f GiB, "
+        "free %.2f GiB, of which %.0f GiB stay reserved",
+        gib(plan.weights), gib(plan.kv), max_slots, max_seq_len, runtime_allocated ? ", already allocated" : "",
+        gib(plan.scratch), gib(request.load_staging_bytes), gib(plan.load_peak), gib(free_bytes), gib(kHy4LoadReserveBytes));
+    fprintf(stderr, "[hy4_flash rank=%d] memory plan: %s\n", tp_rank, text);
+    if (!plan.fits()) {
+        throw std::runtime_error(
+            std::string("Hy4Flash: the checkpoint does not fit in memory; lower --max-seq, --max-slots or --max-chunk: ") + text);
+    }
+}
+
+void Hy4FlashModel::check_fitq2_payloads(const SafetensorsFile& st) const {
+    const auto& manifest = fitq2_archive->manifest();
+    for (const auto& spec : hy4_fitq2::required_tensors(cfg, draft_k > 0 ? dfly.cfg : Hy4FlashDFlyConfig{})) {
+        if (spec.form == hy4_fitq2::TensorForm::Packed) continue;
+        const auto& record = hy4_fitq2::require_record(manifest, spec.name);
+        const std::string stored = hy4_resolve_name(st, spec.name);
+        if (stored.empty()) throw std::runtime_error("Hy4Flash FITQ 2.0: missing shard data for tensor " + spec.name);
+        hy4_fitq2::check_exact_payload(record, st.info(stored));
+        const bool engram_float = spec.form == hy4_fitq2::TensorForm::ExactFloat &&
+                                  spec.name.find(".engram_layer.") != std::string::npos &&
+                                  spec.name.find(".multi_head_embedding.") == std::string::npos;
+        if (engram_float && record.dtype != fitq2::Fitq2Dtype::BF16) {
+            throw std::runtime_error("Hy4Flash FITQ 2.0: Engram weights must be BF16: " + spec.name);
+        }
     }
 }
 
@@ -712,6 +841,7 @@ void Hy4FlashModel::allocate_fitq2_buffers() {
 void Hy4FlashModel::load_weights(const std::string& model_path) {
     SafetensorsFile st;
     st.open_dir(model_path);
+    if (fitq2_archive != nullptr) check_fitq2_payloads(st);
 
     embed_w = upload_bf16(st, "model.embed_tokens.weight");
     hc_head_fn = upload_f32(st, "model.hc_head.hc_head_fn");
@@ -860,6 +990,16 @@ void Hy4FlashModel::load_weights(const std::string& model_path) {
 }
 
 void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chunk_in, int n_slots) {
+    try {
+        load_checkpoint(model_path, max_seq, max_chunk_in, n_slots);
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+
+void Hy4FlashModel::load_checkpoint(const std::string& model_path, int max_seq, int max_chunk_in, int n_slots) {
+    hy4_check_device();
     model_dir = model_path;
     cfg = Hy4FlashConfig::load(model_path);
     is_fitq2_model = cfg.quant_method == Hy4FlashQuantMethod::Fitq2;
@@ -914,9 +1054,12 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
         ~ArchiveScope() { ref = nullptr; }
     } archive_scope{fitq2_archive};
 
+    load_vision_config(model_path);
+    if (is_fitq2_model) check_fitq2_memory(false);
     allocate_runtime_buffers();
+    if (is_fitq2_model) check_fitq2_memory(true);
     load_weights(model_path);
-    load_vision(model_path);
+    load_vision();
 
     if (draft_k > 0 && dfly.cfg.enabled()) {
         allocate_dfly_buffers();

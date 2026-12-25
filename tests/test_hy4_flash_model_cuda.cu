@@ -5,8 +5,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace hy4_cuda_test;
@@ -187,9 +190,159 @@ void test_decode_after_prefill(ink::Hy4FlashModel& m, const TextGolden& g, doubl
     }
 }
 
+/** Checks that a slot gives the same bits as a fresh one after a longer prompt, a stopped prefill, and images. */
+void test_slot_reuse(ink::Hy4FlashModel& m, const TextGolden& g) {
+    const int L = g.text_length(m.vision_cfg.image_token_id);
+    std::vector<int32_t> text(g.tokens.rbegin(), g.tokens.rbegin() + L);
+    std::replace(text.begin(), text.end(), m.vision_cfg.image_token_id, text.front());
+    std::vector<float> fresh, got, ignored;
+    const auto answer = [&](int slot, std::vector<float>& out) {
+        m.forward_logits(text.data(), 200, 0, out, slot);
+        for (int i = 0; i < 3; ++i) {
+            const int32_t next = best(out);
+            m.forward_logits(&next, 1, 200 + i, out, slot);
+        }
+    };
+    m.reset_cache(3);
+    answer(3, fresh);
+    const auto reuse = [&](const char* what, int used) {
+        start_slot(m, g, 2);
+        m.forward_logits(g.tokens.data(), used, 0, ignored, 2);
+        m.reset_cache(2);
+        answer(2, got);
+        check(got == fresh, std::string("a reused slot equals a fresh slot after ") + what);
+    };
+    reuse("a longer prompt", L);
+    reuse("a prefill that stopped after 65 tokens", 65);
+}
+
+/** Rejects wrong drafts, rolls back, and compares the next steps with decoding that never drafted. */
+void test_rollback(ink::Hy4FlashModel& m, const TextGolden& g) {
+    const int L = g.text_length(m.vision_cfg.image_token_id), k = 7;
+    std::vector<std::vector<float>> want(1u);
+    std::vector<int32_t> tokens;
+    start_slot(m, g, 1);
+    m.forward_logits(g.tokens.data(), L, 0, want[0], 1);
+    for (int i = 0; i < 10; ++i) {
+        tokens.push_back(best(want.back()));
+        want.emplace_back();
+        m.forward_logits(&tokens.back(), 1, L + i, want.back(), 1);
+    }
+    for (const int accepted : {0, 2}) {
+        std::vector<float> got;
+        start_slot(m, g, 0);
+        m.forward_logits(g.tokens.data(), L, 0, got, 0);
+        std::vector<int32_t> block(tokens.begin(), tokens.begin() + accepted + 1);
+        while (static_cast<int>(block.size()) <= k) {
+            block.push_back((tokens[block.size()] + 1000 + static_cast<int32_t>(block.size())) % 100000);
+        }
+        std::vector<int32_t> verified(block.size());
+        m.forward_verify_greedy(block.data(), k + 1, L, verified.data(), 0);
+        m.rollback_kv_cache(L + accepted + 1, accepted, 0);
+        double worst = 0.0;
+        for (int i = accepted + 1; i < 10; ++i) {
+            m.forward_logits(&tokens[static_cast<size_t>(i)], 1, L + i, got, 0);
+            worst = std::max(worst, relative_error(got, want[static_cast<size_t>(i) + 1u]));
+        }
+        check(worst < 0.02, "decoding after a rollback to " + std::to_string(accepted) + " accepted drafts, rel_err=" + std::to_string(worst));
+    }
+}
+
+/** Checks that batched decoding refuses a position inside an image instead of using the placeholder embedding. */
+void test_batch_refuses_image_rows(ink::Hy4FlashModel& m, const TextGolden& g) {
+    const auto at = std::find(g.tokens.begin(), g.tokens.end(), m.vision_cfg.image_token_id);
+    if (g.images.empty() || at == g.tokens.end()) return;
+    const int32_t pos = static_cast<int32_t>(at - g.tokens.begin());
+    const std::vector<int32_t> tok = {*at, g.tokens[0]}, slots = {0, 1}, positions = {pos, 0};
+    std::vector<float> out;
+    start_slot(m, g, 0);
+    m.reset_cache(1);
+    m.forward_logits(g.tokens.data(), pos, 0, out, 0);
+    std::string error;
+    try {
+        m.forward_batch_decode_logits(tok.data(), slots.data(), positions.data(), 2, out);
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    check(error.find("image tokens") != std::string::npos, "batched decoding refuses an image position");
+}
+
+/** Makes a copy of a checkpoint directory in which the shard entry of one norm has another dtype. */
+class WrongShard {
+public:
+    explicit WrongShard(const std::string& dir)
+        : dir_(std::filesystem::temp_directory_path() / ("hy4_wrong_shard_" + std::to_string(getpid()))) {
+        std::filesystem::create_directory(dir_);
+        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+            const auto target = dir_ / entry.path().filename();
+            uint64_t size = 0u;
+            std::string header;
+            if (entry.path().extension() == ".safetensors") {
+                std::ifstream in(entry.path(), std::ios::binary);
+                in.read(reinterpret_cast<char*>(&size), sizeof(size));
+                header.resize(size);
+                in.read(header.data(), static_cast<std::streamsize>(size));
+            }
+            const size_t name = header.find("model.layers.1.input_layernorm.weight");
+            if (name == std::string::npos) {
+                std::filesystem::create_symlink(std::filesystem::canonical(entry.path()), target);
+                continue;
+            }
+            std::filesystem::copy_file(std::filesystem::canonical(entry.path()), target);
+            std::fstream out(target, std::ios::binary | std::ios::in | std::ios::out);
+            out.seekp(static_cast<std::streamoff>(sizeof(size) + header.find("\"BF16\"", name)));
+            out << "\"F16\" ";
+            changed = true;
+        }
+    }
+    ~WrongShard() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir_, ec);
+    }
+    WrongShard(const WrongShard&) = delete;
+    WrongShard& operator=(const WrongShard&) = delete;
+
+    std::string path() const { return dir_.string(); }
+    bool changed = false;
+
+private:
+    std::filesystem::path dir_;
+};
+
+/** Checks that loads which cannot work name the reason, free their memory, and leave the model usable for another load. */
+void test_failed_loads(const std::string& dir, const TextGolden& g) {
+    ink::Hy4FlashModel m;
+    const auto error = [&m](const std::string& path, int max_seq) -> std::string {
+        try {
+            m.load(path, max_seq, 512, 4);
+        } catch (const std::exception& e) {
+            return e.what();
+        }
+        return {};
+    };
+    size_t before = 0u, after = 0u, total = 0u;
+    check(error(dir, 1 << 26).find("does not fit in memory") != std::string::npos, "a KV cache that does not fit is refused");
+    cuda_ok(cudaMemGetInfo(&before, &total));
+    {
+        const WrongShard wrong(dir);
+        check(wrong.changed, "the copied shard has a wrong dtype");
+        const std::string text = error(wrong.path(), 131072);
+        check(text.find("does not match the manifest") != std::string::npos && text.find("input_layernorm") != std::string::npos,
+              "a shard that differs from the manifest is refused");
+    }
+    cuda_ok(cudaMemGetInfo(&after, &total));
+    check(m.gpu_allocs.empty() && after + (size_t{512} << 20u) > before, "a failed load frees its device memory");
+    m.load(dir, 4096, 512, 4);
+    std::vector<float> got;
+    start_slot(m, g, 0);
+    m.forward_logits(g.tokens.data(), g.lengths[0], 0, got, 0);
+    compare(got, g.row(0u), 0.08, "load after failed loads,");
+}
+
 /**
  * Feeds the single-slot greedy tokens to two batched slots and compares the logits of every step. The best token must be
- * the same too, unless the two best logits are closer than the error limit.
+ * the same too, unless the two best logits are closer than the error limit. The limit of 0.011 holds for the 12 steps
+ * tested here. Longer texts reach 0.019 to 0.020, and 0.028 when the two kernels select another expert in the last layer.
  */
 void test_batch_matches_single(ink::Hy4FlashModel& m, const TextGolden& g) {
     const int L = g.text_length(m.vision_cfg.image_token_id), steps = 12;
@@ -282,6 +435,7 @@ int main() {
         m.load(dir, 4096, 512, 4);
         std::printf("loaded in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     };
+    run("failed loads", [&] { test_failed_loads(dir, g); });
     run("BF16 KV", [&] {
         ink::Hy4FlashModel m;
         load(m, false);
@@ -298,6 +452,9 @@ int main() {
         test_decode_after_prefill(m, g, 0.08);
         test_prefill_repeats(m, g);
         test_mixed_batch_slots(m, g);
+        test_slot_reuse(m, g);
+        test_rollback(m, g);
+        test_batch_refuses_image_rows(m, g);
         test_batch_matches_single(m, g);
         if (m.draft_k > 0) test_draft_and_verify(m, g);
     });

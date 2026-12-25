@@ -103,7 +103,7 @@ void test_moe_layer(const char* down_code) {
             check(err < 4e-3, what);
         }
     }
-    for (const uint32_t T : {11u, 1024u}) {
+    for (const uint32_t T : {11u, 1024u, 65536u / static_cast<uint32_t>(kTop) + 1u}) {
         std::vector<int32_t> many(T * kTop);
         for (auto& id : many) id = static_cast<int32_t>(g_rng() % kExperts);
         Buf<__nv_bfloat16> in(rand_bf16(T * kWidth, 8.0f)), out(T * kWidth);

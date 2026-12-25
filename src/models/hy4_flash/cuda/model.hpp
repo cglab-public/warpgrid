@@ -361,6 +361,11 @@ public:
     int32_t* h_pinned_argmax_idx = nullptr;
     uint32_t* h_pinned_rdma_abort = nullptr;
     std::vector<int32_t> h_eg_win_scratch;
+    std::vector<int32_t> h_chunk_tokens;
+    std::vector<int32_t> h_chunk_eg_hashes;
+    std::vector<int32_t> h_chunk_rope;
+    std::vector<int32_t> h_chunk_group_rope;
+    std::vector<int32_t> h_chunk_image_rows;
     std::vector<cudaGraphExec_t> decode_graphs;
     std::vector<bool> decode_graph_warmed;
     std::vector<cudaGraphExec_t> row_graphs;
@@ -449,6 +454,7 @@ public:
     Hy4FlashDFlyState dfly;
 
     hy4_vision::VisionConfig vision_cfg;
+    bool vision_enabled = false;
     std::shared_ptr<hy4_cuda::VisionTower> vision_tower;
     std::vector<std::shared_ptr<Hy4FlashImageRows>> image_cache;
     std::vector<int32_t> engram_skip_ids;
@@ -611,7 +617,16 @@ private:
         int col_start,
         int local_cols,
         int group_size);
-    void load_vision(const std::string& model_path);
+    /** Loads the checkpoint into this empty model. `load` calls it and frees everything when it throws. */
+    void load_checkpoint(const std::string& model_path, int max_seq, int max_chunk_in, int n_slots);
+    /** Frees every device and pinned allocation, graph and handle of the model. */
+    void release() noexcept;
+    /** Throws when the weights and buffers still to be allocated do not fit in the free memory. */
+    void check_fitq2_memory(bool runtime_allocated) const;
+    /** Throws when the shard data of an exact tensor differs in dtype or size from the manifest. */
+    void check_fitq2_payloads(const SafetensorsFile& st) const;
+    void load_vision_config(const std::string& model_path);
+    void load_vision();
     std::shared_ptr<Hy4FlashImageRows> encode_image(const PreprocessedImage& image);
     void write_rope_position(int slot_id, int pos, int32_t* thw) const;
     void upload_rope_rows(const int32_t* row_slots, const int32_t* row_positions, int n);

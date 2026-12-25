@@ -146,6 +146,35 @@ static void test_hy4_flash_fitq2_engram_table_geometry() {
     }
 }
 
+static void test_hy4_flash_fitq2_engram_head_width_must_be_even() {
+    auto cfg = hy4_fitq2_test::checkpoint_config();
+    auto m = hy4_fitq2_test::checkpoint_manifest();
+    const std::string q = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight.qweight";
+    const int odd = cfg.engram_head_dim() + 1;
+    cfg.engram_n_embed_per_ngram += cfg.engram_n_embed_per_ngram / cfg.engram_head_dim();
+    EXPECT_EQ(cfg.engram_head_dim(), odd);
+    m.tensors.at(q).engram_group_size = static_cast<uint32_t>(odd);
+    EXPECT_TRUE(hy4_fitq2_error([&] { ink::hy4_fitq2::engram_table(m, cfg, 1); }).find("even") != std::string::npos);
+}
+
+static void test_hy4_flash_fitq2_shard_payload_must_match_the_manifest() {
+    const auto m = hy4_fitq2_test::checkpoint_manifest();
+    const auto& record = m.tensors.at("model.norm.weight");
+    TensorMeta good;
+    good.dtype = ink::hy4_fitq2::exact_dtype_name(record.dtype);
+    good.shape = record.shape;
+    good.nbytes = ink::hy4_fitq2::record_payload_bytes(record);
+    EXPECT_HY4_OK(ink::hy4_fitq2::check_exact_payload(record, good));
+    const auto rejected = [&](auto&& mutate) {
+        TensorMeta bad = good;
+        mutate(bad);
+        return hy4_fitq2_error([&] { ink::hy4_fitq2::check_exact_payload(record, bad); }).find("model.norm.weight") != std::string::npos;
+    };
+    EXPECT_TRUE(rejected([](auto& t) { t.shape = {1}; }));
+    EXPECT_TRUE(rejected([](auto& t) { t.nbytes = 2u; }));
+    EXPECT_TRUE(rejected([](auto& t) { t.dtype = "F16"; }));
+}
+
 static void test_hy4_flash_fitq2_engram_row_decode_matches_checkpoint() {
     const uint8_t q[48] = {
         0x92, 0xA6, 0x43, 0x1C, 0x76, 0xB1, 0x87, 0x84, 0x88, 0x59, 0x5B, 0x86, 0x65, 0xA3, 0x5B, 0x53,
@@ -182,6 +211,15 @@ static void test_hy4_flash_fitq2_weight_bytes_match_checkpoint() {
     EXPECT_EQ(b.dfly, static_cast<size_t>(535473360ull));
     EXPECT_EQ(b.vision, static_cast<size_t>(933258720ull));
     EXPECT_EQ(b.total(), static_cast<size_t>(89734883684ull));
+    const auto manifest = hy4_fitq2_test::checkpoint_manifest();
+    size_t two_layers = 0u;
+    for (const auto& [name, record] : manifest.tensors) {
+        if (name.rfind("model.layers.40.", 0u) == 0u || name.rfind("model.layers.41.", 0u) == 0u) {
+            two_layers += ink::hy4_fitq2::record_payload_bytes(record);
+        }
+    }
+    EXPECT_TRUE(two_layers > 0u);
+    EXPECT_EQ(ink::hy4_fitq2::count_weight_bytes(manifest, 40).total(), b.total() - two_layers);
 }
 
 static void test_hy4_flash_fitq2_memory_plan_four_slots_256k() {

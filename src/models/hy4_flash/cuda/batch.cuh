@@ -87,6 +87,9 @@ void Hy4FlashModel::run_forward_rows(const hy4_flash_batch::RowPlan& plan) {
         if (dfly_active() && plan.seq_len[si] > dfly.max_verify_l) {
             throw std::runtime_error("Hy4Flash batch: verify length exceeds DFly block size");
         }
+        if (chunk_has_image(plan.seq_slot[si], plan.seq_pos[si], plan.seq_len[si])) {
+            throw std::runtime_error("Hy4Flash batch: image tokens must be prefilled, not decoded");
+        }
         hy4_flash_batch::record_tokens(
             slots[static_cast<size_t>(plan.seq_slot[si])].token_history,
             plan.tokens.data() + plan.seq_off[si], plan.seq_len[si], plan.seq_pos[si], cfg.engram_pad_id);

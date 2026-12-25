@@ -333,7 +333,9 @@ void Hy4FlashModel::run_forward_chunk(
     g_hy4_prof.begin(prof_on, stream);
 
     if (!preloaded) {
-        hy4_cuda_check(cudaMemcpyAsync(d_tokens, h_tokens, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "toks_h2d");
+        hy4_cuda_check(cudaStreamSynchronize(stream), "chunk_buffers");
+        h_chunk_tokens.assign(h_tokens, h_tokens + T);
+        hy4_cuda_check(cudaMemcpyAsync(d_tokens, h_chunk_tokens.data(), static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "toks_h2d");
         upload_rope_chunk(slot_id, start_pos, T);
     }
     {
@@ -343,7 +345,8 @@ void Hy4FlashModel::run_forward_chunk(
     if (!preloaded) splice_images(slot_id, start_pos, T);
     g_hy4_prof.mark(kProfEmbed);
 
-    std::vector<int32_t> h_eg_hashes;
+    const size_t eg_chunk = static_cast<size_t>(T) * total_eg_heads;
+    if (!preloaded) h_chunk_eg_hashes.resize(eg_chunk * cfg.engram_layer_ids.size());
     int eg_ord = 0;
 
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -355,12 +358,12 @@ void Hy4FlashModel::run_forward_chunk(
             if (preloaded) {
                 hashes_dev = d_engram_hashes_all + static_cast<size_t>(eg_ord) * static_cast<size_t>(T) * total_eg_heads;
             } else {
-                h_eg_hashes.resize(static_cast<size_t>(T) * total_eg_heads);
+                int32_t* h_eg_hashes = h_chunk_eg_hashes.data() + static_cast<size_t>(eg_ord) * eg_chunk;
                 hy4_flash_batch::engram_row_hashes(
-                    slot.token_history, start_pos, T, engram_hash_spec(eg), h_eg_win_scratch, h_eg_hashes.data());
-                skip_engram_rows(h_tokens, T, h_eg_hashes.data());
+                    slot.token_history, start_pos, T, engram_hash_spec(eg), h_eg_win_scratch, h_eg_hashes);
+                skip_engram_rows(h_tokens, T, h_eg_hashes);
                 hy4_cuda_check(
-                    cudaMemcpyAsync(d_engram_hashes, h_eg_hashes.data(), h_eg_hashes.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
+                    cudaMemcpyAsync(d_engram_hashes, h_eg_hashes, eg_chunk * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
                     "eg_hash_h2d");
             }
             ++eg_ord;
@@ -1057,6 +1060,7 @@ void Hy4FlashModel::run_forward_chunk(
     }
     g_hy4_prof.mark(kProfLmHead);
     g_hy4_prof.finish(T, start_pos);
+    hy4_cuda_check(cudaGetLastError(), "kernel launch");
     if (!packed) slot.seq_len = std::max(slot.seq_len, start_pos + T);
 }
 
@@ -1152,6 +1156,7 @@ void Hy4FlashModel::run_forward_decode_m1(int32_t tok, int start_pos, int slot_i
                                        hy4_rope_rows(d_group_rope_thw, cfg)});
         }
     }
+    hy4_cuda_check(cudaGetLastError(), "decode kernel launch");
 }
 
 int32_t Hy4FlashModel::execute_forward_greedy_local(const int32_t* h_tokens, int T, int start_pos, int slot_id) {

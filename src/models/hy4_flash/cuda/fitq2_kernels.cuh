@@ -26,6 +26,9 @@ inline constexpr uint32_t kFitq2MoeGroupedRows = 8u;
 /** Smallest mean number of rows per expert for which the weights are decoded to BF16 for a matrix product. */
 inline constexpr uint32_t kFitq2MoeGemmRows = 8u;
 
+/** Largest number of token and expert pairs of one call, from the grid limit and the scratch index type. */
+inline constexpr uint32_t kFitq2MoeMaxPairs = 1u << 28u;
+
 /** Weight rows decoded per matrix product, few enough for the decoded weights to stay in the GPU's L2 cache. */
 inline constexpr uint32_t kFitq2MoeGemmChunk = 1536u;
 
@@ -131,8 +134,8 @@ __global__ void hy4_fitq2_moe_swiglu_h128_kernel(
     uint32_t experts,
     float swiglu_limit) {
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t blk = blockIdx.x * (blockDim.x >> 5u) + (threadIdx.x >> 5u);
-    const uint32_t row = blockIdx.y;
+    const uint32_t blk = blockIdx.y * (blockDim.x >> 5u) + (threadIdx.x >> 5u);
+    const uint32_t row = blockIdx.x;
     if (blk >= (inter >> 7u) || row >= slots) return;
     const uint32_t n0 = (blk << 7u) + (lane << 2u);
     auto* dst = act_rot + static_cast<size_t>(row) * inter + n0;
@@ -461,10 +464,11 @@ inline void launch_fitq2_moe_bf16(
     float swiglu_limit,
     cudaStream_t stream) {
     if (T == 0u || K_top == 0u) return;
+    if (T > kFitq2MoeMaxPairs / K_top) throw std::invalid_argument("Hy4Flash FITQ 2.0: too many token and expert pairs");
     const uint32_t slots = T * K_top;
     const uint32_t experts = banks.experts;
     const uint32_t rot = std::max(1u, banks.gu_rot_in);
-    const dim3 swiglu_grid(((banks.inter >> 7u) + 3u) >> 2u, slots);
+    const dim3 swiglu_grid(slots, ((banks.inter >> 7u) + 3u) >> 2u);
     const size_t index_words = 3u * static_cast<size_t>(experts) + 1u + 3u * static_cast<size_t>(slots);
     if (T < kFitq2MoeGroupedRows || 2u * index_words > static_cast<size_t>(slots) * banks.inter) {
         cuda_quant::launch_fwht_rot<true, false, false>(
@@ -477,6 +481,7 @@ inline void launch_fitq2_moe_bf16(
         cuda_quant::quant_nemochonk_moe_reduce_kernel<cuda_fitq::Fitq2NemoChonkExpertDesc>
             <<<dim3((banks.latent + 255u) >> 8u, T), 256, 0, stream>>>(
                 scratch.down, topk_ids, topk_w, banks.descs, nullptr, out, nullptr, T, K_top, banks.latent, 0u, experts, 1u);
+        fitq2_cuda_check(cudaGetLastError(), "expert kernel launch");
         return;
     }
 
@@ -522,6 +527,7 @@ inline void launch_fitq2_moe_bf16(
     }
     hy4_fitq2_moe_reduce_sorted_kernel<<<dim3((banks.latent + 255u) >> 8u, T), 256, 0, stream>>>(
         scratch.down, topk_ids, topk_w, position, banks.descs, banks.dn_srow, out, K_top, banks.latent);
+    fitq2_cuda_check(cudaGetLastError(), "expert kernel launch");
 }
 
 /** Decodes one INT4 Engram row per block and applies the head's RMSNorm. */

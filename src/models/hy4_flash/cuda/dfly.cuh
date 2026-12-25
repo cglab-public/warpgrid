@@ -357,6 +357,7 @@ void Hy4FlashModel::draft_group(
                 cudaMemcpyAsync(conf.data(), dfly.d_conf_prob, conf.size() * sizeof(float), cudaMemcpyDeviceToHost, stream),
                 "dfly_cf_d2h");
         }
+        hy4_cuda_check(cudaGetLastError(), "draft kernel launch");
         prev = reduce_row_argmax(d_row_max_vals, d_row_argmax, G, true);
         for (int g = 0; g < G; ++g) {
             const size_t gi = static_cast<size_t>(g);
