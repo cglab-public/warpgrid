@@ -155,16 +155,16 @@ Hy4MlaDims Hy4FlashModel::mla_dims(int heads, float theta) const {
 }
 
 void Hy4FlashModel::linear(const Hy4RocmLinear& w, const Bf16* x, int T, Bf16* y_bf16, float* y_f32) {
-    rocm_fitq::launch_fitq2_packed_linear_bf16(
-        x, w.streams, w.srow, w.signs, nullptr, s_.rot, nullptr, y_bf16, y_f32, static_cast<uint32_t>(T),
-        static_cast<uint32_t>(w.rows), static_cast<uint32_t>(w.cols), w.code_id, w.unit, w.centre, w.rot_in, 1u, stream_);
+    launch_hy4_fitq2_linear(
+        x, w.streams, w.srow, w.signs, s_.rot, y_bf16, y_f32, static_cast<uint32_t>(T), static_cast<uint32_t>(w.rows),
+        static_cast<uint32_t>(w.cols), w.code_id, w.unit, w.centre, w.rot_in, false, stream_);
 }
 
 void Hy4FlashModel::linear_norm(const Hy4RocmLinear& w, int T, Bf16* y) {
-    rocm_fitq::launch_fitq2_packed_linear_bf16(
-        s_.norm, w.streams, w.srow, w.signs, nullptr, s_.rot_h, nullptr, y, nullptr, static_cast<uint32_t>(T),
-        static_cast<uint32_t>(w.rows), static_cast<uint32_t>(w.cols), w.code_id, w.unit, w.centre, w.rot_in, 1u, stream_,
-        w.signs != nullptr && rotated_signs_ == w.signs);
+    launch_hy4_fitq2_linear(
+        s_.norm, w.streams, w.srow, w.signs, s_.rot_h, y, nullptr, static_cast<uint32_t>(T), static_cast<uint32_t>(w.rows),
+        static_cast<uint32_t>(w.cols), w.code_id, w.unit, w.centre, w.rot_in,
+        w.signs != nullptr && rotated_signs_ == w.signs, stream_);
     rotated_signs_ = w.signs;
 }
 

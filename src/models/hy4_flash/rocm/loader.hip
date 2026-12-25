@@ -241,6 +241,9 @@ void Hy4FlashModel::load_layer(const fitq2::Fitq2ModelArchive& ar, int l) {
         for (auto& d : packed.descs) {
             d.gu_code_id = static_cast<uint32_t>(fitq2::FITQ2_CODE_TABLE[d.gu_code_id].code_id);
             d.dn_code_id = static_cast<uint32_t>(fitq2::FITQ2_CODE_TABLE[d.dn_code_id].code_id);
+            if (!hy4_rocm::hy4_fitq2_expert_code(d.gu_code_id) || !hy4_rocm::hy4_fitq2_expert_code(d.dn_code_id)) {
+                throw std::runtime_error("Hy4Flash ROCm: unsupported FITQ2 expert code in layer " + std::to_string(l));
+            }
         }
         m.descs = upload(packed.descs.data(), packed.descs.size());
         m.gu_streams = upload(packed.gu_streams.data(), packed.gu_streams.size());

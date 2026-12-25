@@ -55,6 +55,16 @@ void launch_hy4_linear(
     const __hip_bfloat16* x, const __hip_bfloat16* w, const __hip_bfloat16* bias, __hip_bfloat16* y_bf16, float* y_f32,
     int T, int N, int K, hipStream_t stream);
 
+/**
+ * FITQ2 linear map `[T, N] = [T, K] W^T` with an unrotated output; writes `y_bf16` or, when it is null, `y_f32`. `x_rot`
+ * `[T, K]` receives the rotated input. A row gets the same bits for every `T`. `reuse_rot` keeps the rotation left there by the
+ * previous call with the same `x`, `isigns` and `T`.
+ */
+void launch_hy4_fitq2_linear(
+    const __hip_bfloat16* x, const uint32_t* streams, const uint16_t* srow_f16, const uint32_t* isigns, float* x_rot,
+    __hip_bfloat16* y_bf16, float* y_f32, uint32_t T, uint32_t N, uint32_t K, uint32_t code_id, float unit, float centre,
+    uint32_t rot_in, bool reuse_rot, hipStream_t stream);
+
 /** RMSNorms rows `[T, H]` with BF16 weight `w`. */
 void launch_hy4_rmsnorm_bf16(
     const __hip_bfloat16* x, const __hip_bfloat16* w, __hip_bfloat16* y, int T, int H, float eps, hipStream_t stream);
@@ -155,7 +165,13 @@ void launch_hy4_latent_moe_route(
     const float* logits, const float* bias, int32_t* ids, float* weights, int T, int E, int K,
     float routed_scaling_factor, bool norm_topk_prob, hipStream_t stream);
 
-/** Runs routed FITQ2 experts with fused `gate_up_proj` and clamped SwiGLU over latent rows `[T, D]`. */
+/** Returns true when `launch_hy4_fitq2_latent_moe_bf16` decodes experts of this FITQ2 code. */
+bool hy4_fitq2_expert_code(uint32_t code_id);
+
+/**
+ * Runs routed FITQ2 experts with fused `gate_up_proj` and clamped SwiGLU over latent rows `[T, D]`. A row gets the same
+ * bits for every `T`.
+ */
 void launch_hy4_fitq2_latent_moe_bf16(
     const __hip_bfloat16* x, const int32_t* ids, const float* weights, const ink::Qwen4FitqExpertDesc* descs,
     const uint32_t* gu_streams, const uint16_t* gu_srow_f16, const uint32_t* gu_isigns,

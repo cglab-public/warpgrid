@@ -1247,16 +1247,6 @@ void launch_hy4_latent_moe_route(
         static_cast<uint32_t>(E), static_cast<uint32_t>(K), routed_scaling_factor, norm_topk_prob);
 }
 
-void launch_hy4_fitq2_latent_moe_bf16(
-    const Bf16* x, const int32_t* ids, const float* weights, const ink::Qwen4FitqExpertDesc* descs, const uint32_t* gu_streams,
-    const uint16_t* gu_srow_f16, const uint32_t* gu_isigns, const uint32_t* dn_streams, const uint16_t* dn_srow_f16,
-    const uint32_t* dn_isigns, float* x_rot, float* gu_tilde, float* act_rot, float* dn_tilde, Bf16* out, uint32_t T,
-    uint32_t K_top, uint32_t D, uint32_t inter, uint32_t gu_rot_in, uint32_t dn_rot_in, float swiglu_limit, hipStream_t stream) {
-    rocm_fitq::launch_fitq2_clamped_moe_bf16(
-        x, ids, weights, descs, gu_streams, gu_srow_f16, gu_isigns, dn_streams, dn_srow_f16, dn_isigns, x_rot, gu_tilde, act_rot,
-        dn_tilde, out, T, K_top, D, inter, gu_rot_in, dn_rot_in, swiglu_limit, stream);
-}
-
 void launch_hy4_dfly_mtp_fusion(
     Bf16* blocks, const Bf16* target_hidden, const Bf16* enorm, const Bf16* hnorm, const Bf16* eh_proj, const Bf16* gate,
     const Bf16* gate1, const Bf16* gate2, Bf16* combined, Bf16* fused, int B, int Q, int H, float eps, bool fuse012,

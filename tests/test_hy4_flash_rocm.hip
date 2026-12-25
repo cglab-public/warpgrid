@@ -246,6 +246,64 @@ void test_fitq2_unrotate() {
     check("hy4_fitq2_kv_b_unrotate_matches_reference", ok);
 }
 
+void test_fitq2_linear_rows() {
+    const uint32_t K = 256u;
+    const uint32_t max_rows = 33u;
+    bool matches_reference = true;
+    bool matches_one_row = true;
+    bool reuses_rotation = true;
+    bool stays_in_bounds = true;
+    struct Shape {
+        int code_id;
+        uint32_t N;
+    };
+    for (const Shape& shape : {Shape{1035, 12288u}, Shape{1035, 6144u}, Shape{1035, 3072u}, Shape{4, 576u}, Shape{1046, 4096u},
+                               Shape{2030, 512u}, Shape{10235, 512u}, Shape{10325, 512u}, Shape{2020, 512u}}) {
+        const uint32_t N = shape.N;
+        FitqMatrix m(shape.code_id, N, K, 0.01f, 0.05f);
+        const std::vector<float> dense = m.dense(m.signs);
+        In x(normal(static_cast<size_t>(max_rows) * K, 1.0f));
+        std::vector<float> want(static_cast<size_t>(max_rows) * N);
+        for (uint32_t t = 0; t < max_rows; ++t) {
+            for (uint32_t n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (uint32_t k = 0; k < K; ++k) acc += static_cast<double>(dense[static_cast<size_t>(n) * K + k]) * x.h[static_cast<size_t>(t) * K + k];
+                want[static_cast<size_t>(t) * N + n] = static_cast<float>(acc);
+            }
+        }
+        Buf<uint32_t> st(m.streams), sg(m.signs);
+        Buf<uint16_t> sr(m.srow);
+        Buf<float> rot(static_cast<size_t>(max_rows) * K);
+        const auto run = [&](const Bf16* in, uint32_t rows, Bf16* bf16, float* f32, bool reuse) {
+            launch_hy4_fitq2_linear(
+                in, st.d, sr.d, sg.d, rot.d, bf16, f32, rows, N, K, static_cast<uint32_t>(shape.code_id), m.code.unit_f32(),
+                m.code.centre, 128u, reuse, nullptr);
+        };
+        Buf<float> single(static_cast<size_t>(max_rows) * N);
+        for (uint32_t t = 0; t < max_rows; ++t) run(x.d.d + static_cast<size_t>(t) * K, 1u, nullptr, single.d + static_cast<size_t>(t) * N, false);
+        const std::vector<float> one = single.get();
+        for (const uint32_t rows : {1u, 2u, 5u, 8u, 9u, 16u, 17u, 33u}) {
+            const size_t n = static_cast<size_t>(rows) * N;
+            const float guard = -12345.0f;
+            Buf<float> y(std::vector<float>(static_cast<size_t>(max_rows + 1u) * N, guard));
+            run(x.d.d, rows, nullptr, y.d, false);
+            std::vector<float> got = y.get();
+            for (size_t i = n; i < got.size(); ++i) stays_in_bounds = stays_in_bounds && got[i] == guard;
+            got.resize(n);
+            const std::string what = std::string(m.code.name) + " N=" + std::to_string(N) + " rows=" + std::to_string(rows);
+            matches_reference = near_ref(what.c_str(), got, std::vector<float>(want.begin(), want.begin() + n), 1e-3f) && matches_reference;
+            matches_one_row = matches_one_row && std::equal(got.begin(), got.end(), one.begin());
+            Buf<Bf16> again(n);
+            run(x.d.d, rows, again.d, nullptr, true);
+            reuses_rotation = near_ref(what.c_str(), again, got, kBf16Tol) && reuses_rotation;
+        }
+    }
+    check("hy4_fitq2_linear_rows_match_reference", matches_reference);
+    check("hy4_fitq2_linear_rows_have_the_same_bits_for_every_batch_size", matches_one_row);
+    check("hy4_fitq2_linear_reuses_rotated_input", reuses_rotation);
+    check("hy4_fitq2_linear_writes_only_its_rows", stays_in_bounds);
+}
+
 void test_mla_prep_absorb_unabsorb() {
     Hy4MlaDims dims;
     dims.heads = 3;
@@ -637,6 +695,21 @@ void test_fitq2_latent_moe() {
         const bool exercised = clamped > total / 100u && clamped < total;
         if (!exercised) printf("  clamp engaged on %zu of %zu activations\n", clamped, total);
         check(s.test, near_ref(s.test, out, r, 0.02f) && exercised);
+        if (s.T < 16u) continue;
+        const std::vector<float> want = In::widen(out.get());
+        bool same = true;
+        for (const uint32_t rows : {1u, 2u, 5u, 8u, 9u, 16u}) {
+            for (uint32_t t0 = 0; t0 < s.T; t0 += rows) {
+                const uint32_t n = std::min(rows, s.T - t0);
+                Buf<Bf16> part(static_cast<size_t>(n) * s.D);
+                launch_hy4_fitq2_latent_moe_bf16(
+                    x.d.d + static_cast<size_t>(t0) * s.D, d_ids.d + t0 * K_top, d_w.d + t0 * K_top, d_descs.d, d_gst.d, d_gsr.d,
+                    d_gs.d, d_dst.d, d_dsr.d, d_ds.d, xr.d, gt.d, ar.d, dt.d, part.d, n, K_top, s.D, inter, 128u, 128u, limit, nullptr);
+                const std::vector<float> got = In::widen(part.get());
+                same = same && std::equal(got.begin(), got.end(), want.begin() + static_cast<size_t>(t0) * s.D);
+            }
+        }
+        check("hy4_fitq2_latent_moe_rows_have_the_same_bits_for_every_batch_size", same);
     }
 }
 
@@ -805,6 +878,7 @@ int main() {
     test_engram_gate_add();
     test_engram_gate_golden_and_nan();
     test_fitq2_unrotate();
+    test_fitq2_linear_rows();
     test_mla_prep_absorb_unabsorb();
     test_mla_three_axis_rope();
     test_mla_attention_modes();
