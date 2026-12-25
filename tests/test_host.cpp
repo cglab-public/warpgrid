@@ -18372,6 +18372,7 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_config_parsing_int4_and_fitq2", test_hy4_flash_config_parsing_int4_and_fitq2);
     run_test("hy4_flash_ihc_pre_post_head", test_hy4_flash_ihc_pre_post_head);
     run_test("hy4_flash_indexpool_gated_pooling", test_hy4_flash_indexpool_gated_pooling);
+    run_test("hy4_flash_indexpool_matches_upstream", test_hy4_flash_indexpool_matches_upstream);
     run_test("hy4_flash_latent_moe_routing_and_clamped_swiglu", test_hy4_flash_latent_moe_routing_and_clamped_swiglu);
     run_test("hy4_flash_engram_hash_and_tp_partition", test_hy4_flash_engram_hash_and_tp_partition);
     run_test("hy4_flash_compressed_tensors_dequant", test_hy4_flash_compressed_tensors_dequant);

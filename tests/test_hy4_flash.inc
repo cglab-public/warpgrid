@@ -1,4 +1,5 @@
 #include "hy4_engram_golden.hpp"
+#include "hy4_indexpool_golden.hpp"
 static void test_hy4_flash_config_parsing_int4_and_fitq2() {
     const std::string int4_json = R"({
       "architectures": ["HYV4FlashForConditionalGeneration"],
@@ -158,6 +159,88 @@ static void test_hy4_flash_indexpool_gated_pooling() {
     ink::hy4_flash_ref::indexpool_gated_pool(vg.data(), ape.data(), norm_w.data(), out.data(), R, D, 1e-5f);
     for (int d = 0; d < D; ++d) {
         assert(std::abs(out[d] - 1.0f) < 1e-4f);
+    }
+}
+
+/** Runs the IndexPool references on the inputs of the upstream golden run and compares keys, query and selection. */
+static void test_hy4_flash_indexpool_matches_upstream() {
+    namespace g = hy4_indexpool_golden;
+    const auto random = [](uint64_t seed, int n) {
+        std::vector<float> v(static_cast<size_t>(n));
+        for (auto& x : v) {
+            seed = seed * 48271u % 2147483647u;
+            x = static_cast<float>((static_cast<int>(seed % 2001u) - 1000) / 1000.0);
+        }
+        return v;
+    };
+    const auto matmul = [](const std::vector<float>& w, const float* x, int rows, int cols) {
+        std::vector<float> y(static_cast<size_t>(rows));
+        for (int r = 0; r < rows; ++r) {
+            double acc = 0.0;
+            for (int c = 0; c < cols; ++c) acc += static_cast<double>(w[static_cast<size_t>(r * cols + c)]) * x[c];
+            y[static_cast<size_t>(r)] = static_cast<float>(acc);
+        }
+        return y;
+    };
+    const auto near = [](const float* got, const float* want, int n) {
+        for (int i = 0; i < n; ++i) {
+            if (!(std::fabs(got[i] - want[i]) < 2e-3f)) return false;
+        }
+        return true;
+    };
+    constexpr int D = g::kDim;
+    constexpr int R = g::kRatio;
+    const auto wq = random(1, g::kHeads * D * g::kWidth);
+    const auto wk = random(2, D * g::kWidth);
+    const auto k_norm = random(3, D);
+    auto head_w = random(4, g::kHeads * g::kWidth);
+    const auto value_w = random(5, D * D);
+    auto gate_w = random(6, D * D);
+    const auto ape = random(7, R * D);
+    const auto pool_norm = random(8, D);
+    auto hidden = random(9, g::kTokens * g::kWidth);
+    const auto q_lora = random(10, g::kTokens * g::kWidth);
+    for (auto& x : head_w) x = std::fabs(x);
+    for (auto& x : hidden) x = std::fabs(x);
+    for (auto& x : gate_w) x *= 0.1f;
+
+    std::vector<float> val_gate(static_cast<size_t>(g::kTokens * 2 * D));
+    for (int t = 0; t < g::kTokens; ++t) {
+        auto k = matmul(wk, &hidden[static_cast<size_t>(t * g::kWidth)], D, g::kWidth);
+        double sq = 0.0;
+        for (const float x : k) sq += static_cast<double>(x) * x;
+        for (int d = 0; d < D; ++d) k[static_cast<size_t>(d)] *= static_cast<float>(k_norm[static_cast<size_t>(d)] / std::sqrt(sq / D + g::kEps));
+        const auto v = matmul(value_w, k.data(), D, D);
+        const auto z = matmul(gate_w, k.data(), D, D);
+        std::copy(v.begin(), v.end(), val_gate.begin() + t * 2 * D);
+        std::copy(z.begin(), z.end(), val_gate.begin() + t * 2 * D + D);
+    }
+    for (const bool shifted : {false, true}) {
+        const auto rope_pos = [shifted](int t) { return (shifted && t >= 21) ? t + 3001 : t; };
+        const auto& want_idx = shifted ? g::kShiftedIndices : g::kTextIndices;
+        const float* want_keys = shifted ? g::kShiftedKeys : g::kTextKeys;
+        const float* want_query = shifted ? g::kShiftedQuery : g::kTextQuery;
+        std::vector<float> keys(static_cast<size_t>(g::kTokens / R * D));
+        for (int n = 0; n < g::kTokens / R; ++n) {
+            float* key = &keys[static_cast<size_t>(n * D)];
+            ink::hy4_flash_ref::indexpool_gated_pool(
+                &val_gate[static_cast<size_t>(n * R * 2 * D)], ape.data(), pool_norm.data(), key, R, D, g::kEps);
+            ink::hy4_flash_ref::indexpool_rope(key, D, g::kRopeDim, rope_pos(n * R), g::kTheta);
+        }
+        for (int i = 0; i < 3; ++i) EXPECT_TRUE(near(&keys[static_cast<size_t>(g::kGroups[i] * D)], want_keys + i * D, D));
+        for (int t = 0; t < g::kTokens; ++t) {
+            auto q = matmul(wq, &q_lora[static_cast<size_t>(t * g::kWidth)], g::kHeads * D, g::kWidth);
+            for (int h = 0; h < g::kHeads; ++h) {
+                ink::hy4_flash_ref::indexpool_rope(&q[static_cast<size_t>(h * D)], D, g::kRopeDim, rope_pos(t), g::kTheta);
+            }
+            if (t == g::kTokens - 1) EXPECT_TRUE(near(q.data(), want_query, D));
+            const auto w = matmul(head_w, &hidden[static_cast<size_t>(t * g::kWidth)], g::kHeads, g::kWidth);
+            const auto scores = ink::hy4_flash_ref::indexpool_scores(q.data(), w.data(), keys.data(), t / R, g::kHeads, D);
+            auto got = ink::hy4_flash_ref::indexpool_select(scores, t, R, g::kBudget);
+            const auto end = std::find(got.begin(), got.end(), -1);
+            std::sort(got.begin(), end);
+            EXPECT_TRUE(std::equal(got.begin(), got.end(), want_idx[t]));
+        }
     }
 }
 

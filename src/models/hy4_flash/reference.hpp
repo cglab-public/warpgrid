@@ -383,6 +383,56 @@ inline void indexpool_gated_pool(
     }
 }
 
+/** Applies interleaved RoPE at `position` to the trailing `rope_dim` channels of an IndexPool query or group key `[D]`. */
+inline void indexpool_rope(float* x, int D, int rope_dim, int position, float theta) {
+    float* tail = x + (D - rope_dim);
+    for (int i = 0; i < rope_dim / 2; ++i) {
+        const float ang = static_cast<float>(position) * std::pow(theta, -static_cast<float>(2 * i) / static_cast<float>(rope_dim));
+        const float c = std::cos(ang);
+        const float s = std::sin(ang);
+        const float x0 = tail[2 * i];
+        const float x1 = tail[2 * i + 1];
+        tail[2 * i] = x0 * c - x1 * s;
+        tail[2 * i + 1] = x1 * c + x0 * s;
+    }
+}
+
+/** Scores rotated group keys `[groups, D]` as `sum_h weight[h] * relu(dot(query[h], key))` for one token. */
+inline std::vector<float> indexpool_scores(const float* query, const float* weight, const float* keys, int groups, int heads, int D) {
+    std::vector<float> out(static_cast<size_t>(groups), 0.0f);
+    for (int g = 0; g < groups; ++g) {
+        double total = 0.0;
+        for (int h = 0; h < heads; ++h) {
+            double dot = 0.0;
+            for (int d = 0; d < D; ++d) {
+                dot += static_cast<double>(query[static_cast<size_t>(h) * D + d]) * keys[static_cast<size_t>(g) * D + d];
+            }
+            total += weight[h] * std::max(dot, 0.0);
+        }
+        out[static_cast<size_t>(g)] = static_cast<float>(total);
+    }
+    return out;
+}
+
+/**
+ * Selects the token indices that the token at index `pos` may attend to: the causal tokens of its own group, the
+ * best-scoring strictly earlier groups that fit in `budget - R` tokens, then -1. `scores` covers groups `[0, pos / R)`.
+ */
+inline std::vector<int32_t> indexpool_select(const std::vector<float>& scores, int pos, int R, int budget) {
+    const int own = pos / R;
+    std::vector<int> order(static_cast<size_t>(own));
+    for (int g = 0; g < own; ++g) order[static_cast<size_t>(g)] = g;
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return scores[static_cast<size_t>(a)] > scores[static_cast<size_t>(b)]; });
+    order.resize(static_cast<size_t>(std::min(own, (budget - R) / R)));
+    std::vector<int32_t> out;
+    for (int p = own * R; p <= pos; ++p) out.push_back(p);
+    for (const int g : order) {
+        for (int r = 0; r < R; ++r) out.push_back(g * R + r);
+    }
+    out.resize(static_cast<size_t>(budget), -1);
+    return out;
+}
+
 /**
  * Reference FP32 LatentMoE routing (sigmoid + bias selection + top-k normalization + scaling).
  */
