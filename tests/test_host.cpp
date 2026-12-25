@@ -41620,7 +41620,7 @@ int main(int argc, char** argv) {
         if (sp != std::string::npos) {
             auto sj = json::parse(status_resp.substr(sp + 4));
             EXPECT_EQ(sj["spliced_streams"].as_i64(), 1);
-            EXPECT_TRUE(sj["failover_count"].as_i64() >= 1);
+            EXPECT_EQ(sj["failover_count"].as_i64(), 1);
             EXPECT_EQ(sj["active_leader_idx"].as_int(), 1);
         }
 
@@ -41764,6 +41764,136 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(health_down.find("HTTP/1.1 503") == 0);
 
         proxy.stop();
+    });
+    run_test("ha_proxy_counts_every_leader_change", []() {
+#ifdef _WIN32
+        ink::win32::ensure_winsock();
+#endif
+        struct MockHead {
+            ink::socket_t listener = ink::kInvalidSocket;
+            int port = 0;
+            std::atomic<bool> up{true};
+            std::atomic<bool> stop{false};
+            std::thread worker;
+
+            MockHead() {
+                listener = ::socket(AF_INET, SOCK_STREAM, 0);
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                socklen_t len = sizeof(addr);
+                if (::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(listener, 16) != 0 ||
+                    ::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+                    return;
+                }
+                port = ntohs(addr.sin_port);
+                worker = std::thread([this]() { serve(); });
+            }
+
+            ~MockHead() {
+                stop.store(true);
+                if (worker.joinable()) worker.join();
+                ink::ha_proxy_detail::close_socket_fd(listener);
+            }
+
+            void serve() {
+                while (!stop.load()) {
+                    timeval tv{0, 20000};
+                    fd_set rfds;
+                    FD_ZERO(&rfds);
+                    FD_SET(listener, &rfds);
+                    if (::select(static_cast<int>(listener) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                    ink::socket_t fd = ::accept(listener, nullptr, nullptr);
+                    if (fd == ink::kInvalidSocket) continue;
+                    char buf[2048];
+                    if (::recv(fd, buf, sizeof(buf), 0) > 0) {
+                        ink::ha_proxy_detail::send_all(
+                            fd, up.load() ? "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                                          : "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    ink::ha_proxy_detail::close_socket_fd(fd);
+                }
+            }
+        };
+
+        const auto http_get = [](int port, const std::string& path) {
+            std::string resp;
+            ink::socket_t fd = ink::ha_proxy_detail::connect_with_timeout("127.0.0.1", port, 2000);
+            if (fd == ink::kInvalidSocket) return resp;
+            ink::ha_proxy_detail::send_all(fd, "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            char buf[4096];
+            for (auto n = ::recv(fd, buf, sizeof(buf), 0); n > 0; n = ::recv(fd, buf, sizeof(buf), 0)) {
+                resp.append(buf, static_cast<size_t>(n));
+            }
+            ink::ha_proxy_detail::close_socket_fd(fd);
+            return resp;
+        };
+        const auto read_status = [&](int port) {
+            const std::string resp = http_get(port, "/proxy/status");
+            const size_t body = resp.find("\r\n\r\n");
+            if (body == std::string::npos) return std::string("no status");
+            const auto j = json::parse(resp.substr(body + 4));
+            std::string out = "leader " + std::to_string(j["active_leader_idx"].as_int()) + ", healthy";
+            for (const auto& b : j["backends"].arr) out += b["healthy"].as_bool() ? " yes" : " no";
+            return out + ", failovers " + std::to_string(j["failover_count"].as_i64());
+        };
+        const auto wait_for = [&](int port, const std::string& state) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            std::string status = read_status(port);
+            while (status.rfind(state + ",", 0) != 0 && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                status = read_status(port);
+            }
+            return status;
+        };
+        const auto config = [](const MockHead& a, const MockHead& b, int health_interval_ms) {
+            ink::HaProxyConfig cfg;
+            cfg.bind_host = "127.0.0.1";
+            cfg.port = 0;
+            cfg.backends = {{"127.0.0.1", a.port}, {"127.0.0.1", b.port}};
+            cfg.health_interval_ms = health_interval_ms;
+            return cfg;
+        };
+
+        {
+            MockHead head0, head1;
+            ink::HaProxyServer proxy(config(head0, head1, 10));
+            EXPECT_TRUE(proxy.start());
+            const int port = proxy.bound_port();
+            EXPECT_EQ(wait_for(port, "leader 0, healthy yes yes"), std::string("leader 0, healthy yes yes, failovers 0"));
+
+            head1.up.store(false);
+            EXPECT_EQ(wait_for(port, "leader 0, healthy yes no"), std::string("leader 0, healthy yes no, failovers 0"));
+            head0.up.store(false);
+            EXPECT_EQ(wait_for(port, "leader -1, healthy no no"), std::string("leader -1, healthy no no, failovers 0"));
+            head0.up.store(true);
+            EXPECT_EQ(wait_for(port, "leader 0, healthy yes no"), std::string("leader 0, healthy yes no, failovers 0"));
+
+            head0.up.store(false);
+            EXPECT_EQ(wait_for(port, "leader -1, healthy no no"), std::string("leader -1, healthy no no, failovers 0"));
+            head1.up.store(true);
+            EXPECT_EQ(wait_for(port, "leader 1, healthy no yes"), std::string("leader 1, healthy no yes, failovers 1"));
+
+            head0.up.store(true);
+            EXPECT_EQ(wait_for(port, "leader 1, healthy yes yes"), std::string("leader 1, healthy yes yes, failovers 1"));
+            head1.up.store(false);
+            EXPECT_EQ(wait_for(port, "leader 0, healthy yes no"), std::string("leader 0, healthy yes no, failovers 2"));
+            proxy.stop();
+        }
+        {
+            MockHead head0, head1;
+            ink::HaProxyServer proxy(config(head0, head1, 600000));
+            EXPECT_TRUE(proxy.start());
+            const int port = proxy.bound_port();
+            EXPECT_EQ(wait_for(port, "leader 0, healthy yes yes"), std::string("leader 0, healthy yes yes, failovers 0"));
+
+            head0.up.store(false);
+            EXPECT_TRUE(http_get(port, "/v1/models").rfind("HTTP/1.1 200 OK", 0) == 0);
+            EXPECT_EQ(wait_for(port, "leader 1, healthy no yes"), std::string("leader 1, healthy no yes, failovers 1"));
+            EXPECT_TRUE(http_get(port, "/v1/models").rfind("HTTP/1.1 200 OK", 0) == 0);
+            EXPECT_EQ(wait_for(port, "leader 1, healthy no yes"), std::string("leader 1, healthy no yes, failovers 1"));
+            proxy.stop();
+        }
     });
     run_test("prefix_cache_disabled_for_expert_bank_and_flag", []() {
         EXPECT_TRUE(ink::resolve_prefix_cache_enabled(false, 0));
