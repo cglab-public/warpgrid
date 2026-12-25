@@ -808,12 +808,19 @@ struct Hy4FlashModel::Impl {
         if (!plan.fits()) throw std::runtime_error("Hy4Flash: this configuration does not fit in the GPU working set; lower --max-seq or --max-slots");
     }
 
-    /** Allocates every scratch buffer, or with `dry` only returns their total size. */
+    /**
+     * Allocates every scratch buffer, or with `dry` only returns their total size. Attention and the feed-forward part of a
+     * layer never run at the same time, so their large buffers share memory in pairs.
+     */
     size_t allocate_scratch(bool dry) {
         size_t total = 0;
         const auto make = [&](id<MTLBuffer> __strong & b, size_t bytes) {
             total += bytes;
             if (!dry) b = alloc(bytes);
+        };
+        const auto make_shared = [&](id<MTLBuffer> __strong & a, id<MTLBuffer> __strong & b, size_t a_bytes, size_t b_bytes) {
+            make(a, std::max(a_bytes, b_bytes));
+            b = a;
         };
         const size_t T = static_cast<size_t>(max_rows), H = static_cast<size_t>(cfg.hidden_size), hc = static_cast<size_t>(cfg.hc_mult);
         const size_t heads = static_cast<size_t>(std::max(cfg.num_attention_heads, cfg.swa_num_attention_heads));
@@ -843,10 +850,7 @@ struct Hy4FlashModel::Impl {
         make(xr2, rotated);
         make(b_qa, T * static_cast<size_t>(cfg.q_lora_rank) * 2);
         make(b_qan, T * static_cast<size_t>(cfg.q_lora_rank) * 2);
-        make(b_qb, (T + kTileRows) * heads * static_cast<size_t>(cfg.qk_nope_head_dim + cfg.qk_rope_head_dim) * 2);
         make(b_kva, T * kKvStride * 2);
-        make(b_q, (T + kAttnRows) * heads * kKvStride * 2);
-        make(b_lat, (T + kTileRows) * heads * kKvRank * 2);
         const bool lists = large && max_seq > kTileMaxKeys;
         const size_t row_groups = lists ? (T + kGemmRows - 1) / kGemmRows + static_cast<size_t>(n_slots) : 0u;
         make(b_kv_rows, static_cast<size_t>((lists ? kListGroups * kListKeys : tile_key_limit()) + kTileKeys) * kKvStride * 2);
@@ -856,31 +860,28 @@ struct Hy4FlashModel::Impl {
         make(b_key_list, row_groups * static_cast<size_t>(kListKeys) * 4);
         make(b_key_found, row_groups * 4);
         make(b_key_single, row_groups * 12);
-        make(b_gate, T * v * 2);
-        make(b_v, T * v * 2);
         make(b_out, T * H * 2);
         make(b_idx_q, T * idx * 2);
         make(b_idx_w, T * static_cast<size_t>(cfg.compressed_indexer_num_attention_heads) * 2);
         make(b_idx_k, T * static_cast<size_t>(cfg.compressed_indexer_head_dim) * 2);
         make(b_scores, std::min<size_t>(T, kScoreRows) * static_cast<size_t>(max_groups) * 4);
         make(b_topk, T * topk * 4);
-        make(b_mg, T * inter * 2);
-        make(b_mu, T * inter * 2);
-        make(b_ma, T * inter * 2);
         make(b_shared, T * H * 2);
         make(b_router, T * static_cast<size_t>(cfg.n_routed_experts) * 4);
         make(b_ids, T * K * 4);
         make(b_wts, T * K * 4);
         make(b_lat_in, T * latent * 2);
         make(b_lat_out, T * latent * 2);
-        make(b_expert_in, (T * K + 128) * std::max(latent, moe) * 2);
-        make(b_act_rot, T * K * moe * 4);
         const int step = static_cast<int>(std::min<size_t>(T, kGemmRows));
         const size_t weights = large ? std::max(attn_scratch_bytes(cfg.swa_num_attention_heads, step, attn_window_span(cfg.sliding_window)),
                                                 attn_scratch_bytes(cfg.num_attention_heads, lists ? kListGroups * step : step,
                                                                    lists ? kListKeys : tile_key_limit())) : 0u;
-        make(b_tilde, std::max(T * std::max(K * 2 * moe, v_max) * 4, weights));
-        make(b_dn_tilde, T * K * latent * 4);
+        make_shared(b_tilde, b_dn_tilde, std::max(T * std::max(K * 2 * moe, v_max) * 4, weights), T * K * latent * 4);
+        make_shared(b_q, b_act_rot, (T + kAttnRows) * heads * kKvStride * 2, T * K * moe * 4);
+        make_shared(b_lat, b_expert_in, (T + kTileRows) * heads * kKvRank * 2, (T * K + 128) * std::max(latent, moe) * 2);
+        make_shared(b_qb, b_mg, (T + kTileRows) * heads * static_cast<size_t>(cfg.qk_nope_head_dim + cfg.qk_rope_head_dim) * 2, T * inter * 2);
+        make_shared(b_v, b_mu, T * v * 2, T * inter * 2);
+        make_shared(b_gate, b_ma, T * v * 2, T * inter * 2);
         make(b_off, static_cast<size_t>(cfg.n_routed_experts) * 4);
         make(b_cnt, static_cast<size_t>(cfg.n_routed_experts) * 4);
         make(b_sorted, T * K * 4);
