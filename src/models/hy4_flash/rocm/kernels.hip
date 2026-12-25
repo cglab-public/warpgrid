@@ -87,7 +87,7 @@ struct GemmArgs {
     float scale = 1.0f;
 };
 
-template <typename XT, typename WT, uint32_t kBlocks>
+template <typename XT, typename WT, uint32_t kRows, uint32_t kColumns>
 __global__ __launch_bounds__(32) void gemm_kernel(const GemmArgs a) {
     constexpr bool kSplitX = std::is_same_v<XT, float>;
     constexpr bool kSplitW = std::is_same_v<WT, float>;
@@ -96,23 +96,23 @@ __global__ __launch_bounds__(32) void gemm_kernel(const GemmArgs a) {
     const uint32_t half = lane >> 4u;
     const XT* x = static_cast<const XT*>(a.x) + a.batch_x * blockIdx.z;
     const WT* w = static_cast<const WT*>(a.w) + a.batch_w * blockIdx.z;
-    const uint32_t m0 = blockIdx.y * 16u * kBlocks;
-    const uint32_t n0 = blockIdx.x * 16u * kBlocks;
-    F32x8 acc[kBlocks][kBlocks] = {};
+    const uint32_t m0 = blockIdx.y * 16u * kRows;
+    const uint32_t n0 = blockIdx.x * 16u * kColumns;
+    F32x8 acc[kRows][kColumns] = {};
     for (uint32_t k = 0u; k < a.K; k += 16u) {
         const uint32_t left = min(a.K - k, 16u);
-        Split16 xs[kBlocks];
+        Split16 xs[kRows];
 #pragma unroll
-        for (uint32_t i = 0u; i < kBlocks; ++i) {
+        for (uint32_t i = 0u; i < kRows; ++i) {
             const uint32_t m = m0 + 16u * i + row;
             xs[i] = load_split16(x + static_cast<size_t>(m) * a.ldx + k, m < a.M ? left : 0u);
         }
 #pragma unroll
-        for (uint32_t j = 0u; j < kBlocks; ++j) {
+        for (uint32_t j = 0u; j < kColumns; ++j) {
             const uint32_t n = n0 + 16u * j + row;
             const Split16 ws = load_split16(w + static_cast<size_t>(n) * a.ldw + k, n < a.N ? left : 0u);
 #pragma unroll
-            for (uint32_t i = 0u; i < kBlocks; ++i) {
+            for (uint32_t i = 0u; i < kRows; ++i) {
                 acc[i][j] = wmma16(xs[i].hi, ws.hi, acc[i][j]);
                 if constexpr (kSplitX) acc[i][j] = wmma16(xs[i].lo, ws.hi, acc[i][j]);
                 if constexpr (kSplitW) acc[i][j] = wmma16(xs[i].hi, ws.lo, acc[i][j]);
@@ -120,12 +120,12 @@ __global__ __launch_bounds__(32) void gemm_kernel(const GemmArgs a) {
         }
     }
 #pragma unroll
-    for (uint32_t j = 0u; j < kBlocks; ++j) {
+    for (uint32_t j = 0u; j < kColumns; ++j) {
         const uint32_t n = n0 + 16u * j + row;
         if (n >= a.N) continue;
         const float bias = a.bias != nullptr ? bf16_at(a.bias + n) : 0.0f;
 #pragma unroll
-        for (uint32_t i = 0u; i < kBlocks; ++i) {
+        for (uint32_t i = 0u; i < kRows; ++i) {
 #pragma unroll
             for (uint32_t e = 0u; e < 8u; ++e) {
                 const uint32_t m = m0 + 16u * i + 2u * e + half;
@@ -148,10 +148,13 @@ template <typename XT, typename WT>
 void launch_gemm(const GemmArgs& a, hipStream_t stream) {
     if (a.M == 0u || a.N == 0u || a.K == 0u) return;
     if (a.M <= 16u) {
-        hipLaunchKernelGGL((gemm_kernel<XT, WT, 1u>), dim3(blocks_of(a.N, 16u), 1u, a.batch), 32, 0, stream, a);
+        hipLaunchKernelGGL((gemm_kernel<XT, WT, 1u, 1u>), dim3(blocks_of(a.N, 16u), 1u, a.batch), 32, 0, stream, a);
+    } else if (a.batch > 1u && a.N >= 128u) {
+        hipLaunchKernelGGL(
+            (gemm_kernel<XT, WT, 2u, 8u>), dim3(blocks_of(a.N, 128u), blocks_of(a.M, 32u), a.batch), 32, 0, stream, a);
     } else {
         hipLaunchKernelGGL(
-            (gemm_kernel<XT, WT, 2u>), dim3(blocks_of(a.N, 32u), blocks_of(a.M, 32u), a.batch), 32, 0, stream, a);
+            (gemm_kernel<XT, WT, 2u, 2u>), dim3(blocks_of(a.N, 32u), blocks_of(a.M, 32u), a.batch), 32, 0, stream, a);
     }
 }
 

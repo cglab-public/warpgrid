@@ -57,11 +57,14 @@ __device__ __forceinline__ uint2 codes_to_bf16(uint32_t c, float centre) {
     return make_uint2((v0 >> 16) | (v1 & 0xFFFF0000u), (v2 >> 16) | (v3 & 0xFFFF0000u));
 }
 
-/** Decodes one FITQ2 tile per wave in registers; lane `l` returns row `l % 16` as BF16 codes minus the centre. */
-template <typename Decoder>
+/**
+ * Decodes `kColumns` neighbouring FITQ2 tiles per wave in registers; lane `l` gets row `l % 16` of each as BF16 codes
+ * minus the centre.
+ */
+template <typename Decoder, uint32_t kColumns>
 struct TileReader {
     typename Decoder::StepState step0, step1;
-    typename Decoder::TileRegs cur{};
+    typename Decoder::TileRegs cur[kColumns] = {};
     const uint32_t* tile = nullptr;
     size_t stride = 0;
     uint32_t left = 0;
@@ -70,44 +73,55 @@ struct TileReader {
         : step0(Decoder::prepare((threadIdx.x & 15u) * 4u + ((threadIdx.x >> 4u) & 1u) * 2u)),
           step1(Decoder::prepare((threadIdx.x & 15u) * 4u + ((threadIdx.x >> 4u) & 1u) * 2u + 1u)), tile(first), stride(words),
           left(tiles) {
-        if (left > 0u) Decoder::load_tile_regs(cur, tile, threadIdx.x & 31u);
+        if (left > 0u) load(cur);
     }
 
-    __device__ __forceinline__ Bf16x16 next(float centre) {
+    __device__ __forceinline__ void load(typename Decoder::TileRegs (&regs)[kColumns]) const {
+#pragma unroll
+        for (uint32_t j = 0u; j < kColumns; ++j) {
+            Decoder::load_tile_regs(regs[j], tile + static_cast<size_t>(j) * Decoder::kTileWords, threadIdx.x & 31u);
+        }
+    }
+
+    __device__ __forceinline__ void next(float centre, Bf16x16 (&out)[kColumns]) {
         struct Row {
             uint2 v[4];
         };
-        typename Decoder::TileRegs ahead{};
+        typename Decoder::TileRegs ahead[kColumns] = {};
         tile += stride;
-        if (--left > 0u) Decoder::load_tile_regs(ahead, tile, threadIdx.x & 31u);
-        const uint32_t c0 = Decoder::decode4_u8_regs(cur, step0);
-        const uint32_t c1 = Decoder::decode4_u8_regs(cur, step1);
-        const uint32_t d0 = swap_wave_halves(c0);
-        const uint32_t d1 = swap_wave_halves(c1);
+        if (--left > 0u) load(ahead);
         const bool upper = (threadIdx.x & 16u) != 0u;
-        const Row row{{codes_to_bf16(upper ? d0 : c0, centre), codes_to_bf16(upper ? d1 : c1, centre),
-                       codes_to_bf16(upper ? c0 : d0, centre), codes_to_bf16(upper ? c1 : d1, centre)}};
-        cur = ahead;
-        return __builtin_bit_cast(Bf16x16, row);
+#pragma unroll
+        for (uint32_t j = 0u; j < kColumns; ++j) {
+            const uint32_t c0 = Decoder::decode4_u8_regs(cur[j], step0);
+            const uint32_t c1 = Decoder::decode4_u8_regs(cur[j], step1);
+            const uint32_t d0 = swap_wave_halves(c0);
+            const uint32_t d1 = swap_wave_halves(c1);
+            const Row row{{codes_to_bf16(upper ? d0 : c0, centre), codes_to_bf16(upper ? d1 : c1, centre),
+                           codes_to_bf16(upper ? c0 : d0, centre), codes_to_bf16(upper ? c1 : d1, centre)}};
+            out[j] = __builtin_bit_cast(Bf16x16, row);
+            cur[j] = ahead[j];
+        }
     }
 };
 
 /**
- * Multiplies `kBlocks * 16` input rows by 16 output rows of a FITQ2 matrix, decoding every tile once. The input channels
+ * Multiplies `kBlocks * 16` input rows by `kColumns * 16` output rows of a FITQ2 matrix, decoding every tile once. The input channels
  * are summed in `kParts` ranges, by one wave each when `kShared` and one after the other when not, so that a row gets
  * the same bits whatever the number of rows.
  */
-template <typename Decoder, uint32_t kBlocks, uint32_t kParts, bool kShared>
+template <typename Decoder, uint32_t kBlocks, uint32_t kColumns, uint32_t kParts, bool kShared>
 __global__ __launch_bounds__(kShared ? kParts * 32 : 32) void fitq2_rows_kernel(const RowsArgs a) {
     struct RowX {
         uint4 lo, hi;
     };
+    static_assert(!kShared || kColumns == 1u);
     __shared__ float part[kShared ? kParts : 1u][kShared ? 16u * kBlocks : 1u][16];
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5u;
     const uint32_t row = lane & 15u;
     const uint32_t half = lane >> 4u;
-    const uint32_t tn = blockIdx.x;
+    const uint32_t tn = blockIdx.x * kColumns;
     const uint32_t m0 = blockIdx.y * 16u * kBlocks;
     const uint32_t tiles_n = a.N >> 4u;
     const uint32_t tiles_k = a.K >> 4u;
@@ -115,10 +129,11 @@ __global__ __launch_bounds__(kShared ? kParts * 32 : 32) void fitq2_rows_kernel(
     const uint32_t k0 = kShared ? min(wave * range, tiles_k) : 0u;
     const uint32_t k1 = kShared ? min(k0 + range, tiles_k) : tiles_k;
     const size_t stride = static_cast<size_t>(tiles_n) * Decoder::kTileWords;
-    TileReader<Decoder> weights(a.streams + k0 * stride + static_cast<size_t>(tn) * Decoder::kTileWords, stride, k1 - k0);
+    TileReader<Decoder, kColumns> weights(
+        a.streams + k0 * stride + static_cast<size_t>(tn) * Decoder::kTileWords, stride, k1 - k0);
     const uint4* x = reinterpret_cast<const uint4*>(a.x + static_cast<size_t>(m0 + row) * a.K);
-    F32x8 sum[kBlocks] = {};
-    F32x8 acc[kBlocks] = {};
+    F32x8 sum[kBlocks][kColumns] = {};
+    F32x8 acc[kBlocks][kColumns] = {};
     for (uint32_t tk = k0; tk < k1; ++tk) {
         RowX xs[kBlocks][2] = {};
 #pragma unroll
@@ -128,17 +143,24 @@ __global__ __launch_bounds__(kShared ? kParts * 32 : 32) void fitq2_rows_kernel(
             xs[b][0] = {q[0], q[1]};
             xs[b][1] = {q[2], q[3]};
         }
-        const Bf16x16 w = weights.next(a.centre);
+        Bf16x16 w[kColumns];
+        weights.next(a.centre, w);
 #pragma unroll
         for (uint32_t b = 0u; b < kBlocks; ++b) {
-            acc[b] = wmma16(__builtin_bit_cast(Bf16x16, xs[b][0]), w, acc[b]);
-            acc[b] = wmma16(__builtin_bit_cast(Bf16x16, xs[b][1]), w, acc[b]);
+#pragma unroll
+            for (uint32_t j = 0u; j < kColumns; ++j) {
+                acc[b][j] = wmma16(__builtin_bit_cast(Bf16x16, xs[b][0]), w[j], acc[b][j]);
+                acc[b][j] = wmma16(__builtin_bit_cast(Bf16x16, xs[b][1]), w[j], acc[b][j]);
+            }
         }
         if (!kShared && kParts > 1u && (tk + 1u) % range == 0u) {
 #pragma unroll
             for (uint32_t b = 0u; b < kBlocks; ++b) {
-                sum[b] += acc[b];
-                acc[b] = F32x8{};
+#pragma unroll
+                for (uint32_t j = 0u; j < kColumns; ++j) {
+                    sum[b][j] += acc[b][j];
+                    acc[b][j] = F32x8{};
+                }
             }
         }
     }
@@ -146,7 +168,7 @@ __global__ __launch_bounds__(kShared ? kParts * 32 : 32) void fitq2_rows_kernel(
 #pragma unroll
         for (uint32_t b = 0u; b < kBlocks; ++b) {
 #pragma unroll
-            for (uint32_t e = 0u; e < 8u; ++e) part[wave][16u * b + 2u * e + half][row] = acc[b][e];
+            for (uint32_t e = 0u; e < 8u; ++e) part[wave][16u * b + 2u * e + half][row] = acc[b][0][e];
         }
         __syncthreads();
         if (wave != 0u) return;
@@ -155,26 +177,32 @@ __global__ __launch_bounds__(kShared ? kParts * 32 : 32) void fitq2_rows_kernel(
 #pragma unroll
             for (uint32_t e = 0u; e < 8u; ++e) {
 #pragma unroll
-                for (uint32_t s = 0u; s < kParts; ++s) sum[b][e] += part[s][16u * b + 2u * e + half][row];
+                for (uint32_t s = 0u; s < kParts; ++s) sum[b][0][e] += part[s][16u * b + 2u * e + half][row];
             }
         }
     } else {
 #pragma unroll
-        for (uint32_t b = 0u; b < kBlocks; ++b) sum[b] += acc[b];
+        for (uint32_t b = 0u; b < kBlocks; ++b) {
+#pragma unroll
+            for (uint32_t j = 0u; j < kColumns; ++j) sum[b][j] += acc[b][j];
+        }
     }
-    const uint32_t n = tn * 16u + row;
-    const float scale = a.unit * __half2float(*reinterpret_cast<const __half*>(a.srow + n));
 #pragma unroll
-    for (uint32_t b = 0u; b < kBlocks; ++b) {
+    for (uint32_t j = 0u; j < kColumns; ++j) {
+        const uint32_t n = (tn + j) * 16u + row;
+        const float scale = a.unit * __half2float(*reinterpret_cast<const __half*>(a.srow + n));
 #pragma unroll
-        for (uint32_t e = 0u; e < 8u; ++e) {
-            const uint32_t m = m0 + 16u * b + 2u * e + half;
-            if (m >= a.M) continue;
-            const size_t at = static_cast<size_t>(m) * a.N + n;
-            if (a.y_bf16 != nullptr) {
-                a.y_bf16[at] = __float2bfloat16(sum[b][e] * scale);
-            } else {
-                a.y_f32[at] = sum[b][e] * scale;
+        for (uint32_t b = 0u; b < kBlocks; ++b) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t m = m0 + 16u * b + 2u * e + half;
+                if (m >= a.M) continue;
+                const size_t at = static_cast<size_t>(m) * a.N + n;
+                if (a.y_bf16 != nullptr) {
+                    a.y_bf16[at] = __float2bfloat16(sum[b][j][e] * scale);
+                } else {
+                    a.y_f32[at] = sum[b][j][e] * scale;
+                }
             }
         }
     }
@@ -182,11 +210,14 @@ __global__ __launch_bounds__(kShared ? kParts * 32 : 32) void fitq2_rows_kernel(
 
 template <typename Decoder, uint32_t kParts>
 void launch_parts(const RowsArgs& a, hipStream_t stream) {
-    if (a.M > 16u) {
+    if (a.M > 16u && (a.N & 63u) == 0u) {
         hipLaunchKernelGGL(
-            (fitq2_rows_kernel<Decoder, 2u, kParts, false>), dim3(a.N >> 4u, (a.M + 31u) >> 5u), 32, 0, stream, a);
+            (fitq2_rows_kernel<Decoder, 2u, 4u, kParts, false>), dim3(a.N >> 6u, (a.M + 31u) >> 5u), 32, 0, stream, a);
+    } else if (a.M > 16u) {
+        hipLaunchKernelGGL(
+            (fitq2_rows_kernel<Decoder, 2u, 1u, kParts, false>), dim3(a.N >> 4u, (a.M + 31u) >> 5u), 32, 0, stream, a);
     } else {
-        hipLaunchKernelGGL((fitq2_rows_kernel<Decoder, 1u, kParts, true>), dim3(a.N >> 4u), kParts * 32u, 0, stream, a);
+        hipLaunchKernelGGL((fitq2_rows_kernel<Decoder, 1u, 1u, kParts, true>), dim3(a.N >> 4u), kParts * 32u, 0, stream, a);
     }
 }
 
@@ -255,26 +286,32 @@ __device__ __forceinline__ Bf16x16 load_rounded16(const float* p) {
     return __builtin_bit_cast(Bf16x16, r);
 }
 
-template <typename Decoder, uint32_t kBlocks>
+template <typename Decoder, uint32_t kBlocks, uint32_t kColumns>
 __device__ __forceinline__ void expert_rows(
-    const ExpertArgs& a, const uint32_t* streams, float centre, const float* const (&x)[kBlocks], F32x8 (&acc)[kBlocks]) {
+    const ExpertArgs& a, const uint32_t* streams, float centre, const float* const (&x)[kBlocks],
+    uint32_t blocks, F32x8 (&acc)[kBlocks][kColumns]) {
     const uint32_t tiles_n = a.N >> 4u;
     const uint32_t tiles_k = a.K >> 4u;
-    TileReader<Decoder> weights(
-        streams + static_cast<size_t>(blockIdx.x) * Decoder::kTileWords, static_cast<size_t>(tiles_n) * Decoder::kTileWords, tiles_k);
+    TileReader<Decoder, kColumns> weights(
+        streams + static_cast<size_t>(blockIdx.x * kColumns) * Decoder::kTileWords, static_cast<size_t>(tiles_n) * Decoder::kTileWords, tiles_k);
     for (uint32_t tk = 0u; tk < tiles_k; ++tk) {
         Bf16x16 xs[kBlocks] = {};
 #pragma unroll
         for (uint32_t b = 0u; b < kBlocks; ++b) {
             if (x[b] != nullptr) xs[b] = load_rounded16(x[b] + static_cast<size_t>(tk) * 16u);
         }
-        const Bf16x16 w = weights.next(centre);
+        Bf16x16 w[kColumns];
+        weights.next(centre, w);
 #pragma unroll
-        for (uint32_t b = 0u; b < kBlocks; ++b) acc[b] = wmma16(xs[b], w, acc[b]);
+        for (uint32_t b = 0u; b < kBlocks; ++b) {
+            if (b >= blocks) break;
+#pragma unroll
+            for (uint32_t j = 0u; j < kColumns; ++j) acc[b][j] = wmma16(xs[b], w[j], acc[b][j]);
+        }
     }
 }
 
-template <uint32_t kBlocks>
+template <uint32_t kBlocks, uint32_t kColumns>
 __global__ __launch_bounds__(32) void fitq2_expert_kernel(const ExpertArgs a) {
     const uint32_t wt = blockIdx.y;
     if (wt >= *a.tiles) return;
@@ -293,31 +330,45 @@ __global__ __launch_bounds__(32) void fitq2_expert_kernel(const ExpertArgs a) {
         const uint32_t m = 16u * b + row;
         x[b] = m < count ? a.x + static_cast<size_t>(static_cast<uint32_t>(slots[m]) / a.slots_per_x) * a.K : nullptr;
     }
-    F32x8 acc[kBlocks] = {};
+    const uint32_t blocks = (count + 15u) >> 4u;
+    F32x8 acc[kBlocks][kColumns] = {};
     switch (code) {
-        case 10325u: expert_rows<rocm_quant::Fitq2Fq2p5Decoder>(a, streams, centre, x, acc); break;
-        case 2030u: expert_rows<rocm_quant::Fitq2Fq3Decoder>(a, streams, centre, x, acc); break;
-        case 10235u: expert_rows<rocm_quant::Fitq2Fq3p5Decoder>(a, streams, centre, x, acc); break;
+        case 10325u: expert_rows<rocm_quant::Fitq2Fq2p5Decoder>(a, streams, centre, x, blocks, acc); break;
+        case 2030u: expert_rows<rocm_quant::Fitq2Fq3Decoder>(a, streams, centre, x, blocks, acc); break;
+        case 10235u: expert_rows<rocm_quant::Fitq2Fq3p5Decoder>(a, streams, centre, x, blocks, acc); break;
         default: return;
     }
-    const uint32_t n = blockIdx.x * 16u + row;
     const uint16_t* srow = a.srow + (a.down ? d.dn_srow_off : d.gu_srow_off);
-    const float scale = (a.down ? d.dn_unit : d.gu_unit) * __half2float(*reinterpret_cast<const __half*>(srow + n));
 #pragma unroll
-    for (uint32_t b = 0u; b < kBlocks; ++b) {
+    for (uint32_t j = 0u; j < kColumns; ++j) {
+        const uint32_t n = (blockIdx.x * kColumns + j) * 16u + row;
+        const float scale = (a.down ? d.dn_unit : d.gu_unit) * __half2float(*reinterpret_cast<const __half*>(srow + n));
 #pragma unroll
-        for (uint32_t e = 0u; e < 8u; ++e) {
-            const uint32_t m = 16u * b + 2u * e + half;
-            if (m < count) a.y[static_cast<size_t>(slots[m]) * a.N + n] = acc[b][e] * scale;
+        for (uint32_t b = 0u; b < kBlocks; ++b) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t m = 16u * b + 2u * e + half;
+                if (m < count) a.y[static_cast<size_t>(slots[m]) * a.N + n] = acc[b][j][e] * scale;
+            }
         }
     }
 }
 
-void launch_expert_rows(const ExpertArgs& a, uint32_t max_tiles, bool wide, hipStream_t stream) {
+template <uint32_t kColumns>
+void launch_expert_columns(const ExpertArgs& a, uint32_t max_tiles, bool wide, hipStream_t stream) {
+    const dim3 grid(a.N / (16u * kColumns), max_tiles);
     if (wide) {
-        hipLaunchKernelGGL(fitq2_expert_kernel<2u>, dim3(a.N >> 4u, max_tiles), 32, 0, stream, a);
+        hipLaunchKernelGGL((fitq2_expert_kernel<2u, kColumns>), grid, 32, 0, stream, a);
     } else {
-        hipLaunchKernelGGL(fitq2_expert_kernel<1u>, dim3(a.N >> 4u, max_tiles), 32, 0, stream, a);
+        hipLaunchKernelGGL((fitq2_expert_kernel<1u, kColumns>), grid, 32, 0, stream, a);
+    }
+}
+
+void launch_expert_rows(const ExpertArgs& a, uint32_t max_tiles, bool wide, hipStream_t stream) {
+    if ((a.N & 127u) == 0u) {
+        launch_expert_columns<8u>(a, max_tiles, wide, stream);
+    } else {
+        launch_expert_columns<1u>(a, max_tiles, wide, stream);
     }
 }
 
