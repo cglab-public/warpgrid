@@ -2833,8 +2833,16 @@ class OpenAIServer : public HttpServerBase {
             return ok;
         };
 
+        const bool tool_choice_none = req["tool_choice"].as_str() == "none";
+        bool dropped_tool_call = false;
         auto finish_tool_buf = [&]() {
             if (tool_buf.empty()) return;
+            if (tool_choice_none) {
+                fprintf(stderr, "[warpgrid] warn: dropped a tool_call because tool_choice is none (%zu bytes)\n", tool_buf.size());
+                tool_buf.clear();
+                dropped_tool_call = true;
+                return;
+            }
             try {
                 size_t first_nw = tool_buf.find_first_not_of(" \t\r\n");
                 if (first_nw != std::string::npos && tool_buf[first_nw] == '<' &&
@@ -3007,11 +3015,11 @@ class OpenAIServer : public HttpServerBase {
                     set_mode(ParseMode::Content);
                     continue;
                 } else if (tok_.chat_template == Tokenizer::ChatTemplate::Gemma4 &&
-                           mode != ParseMode::Thinking && !tool_calls.empty() &&
+                           mode != ParseMode::Thinking && (!tool_calls.empty() || dropped_tool_call) &&
                            tok_.tool_response_id >= 0 && tid == tok_.tool_response_id) {
                     client_ok = flush_pending_utf8();
                     finish_tool_buf();
-                    finish_reason = "tool_calls";
+                    finish_reason = tool_calls.empty() ? "stop" : "tool_calls";
                     st->cancelled.store(true, std::memory_order_relaxed);
                     break;
                 }

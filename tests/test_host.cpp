@@ -18735,6 +18735,7 @@ int main(int argc, char** argv) {
     run_test("test_server_dashboard_off_and_cors_header_injection", test_server_dashboard_off_and_cors_header_injection);
     run_test("test_server_chat_stream_parser_think_tools_utf8", test_server_chat_stream_parser_think_tools_utf8);
     run_test("test_server_chat_length_utf8_flush_and_unterminated_tool", test_server_chat_length_utf8_flush_and_unterminated_tool);
+    run_test("test_server_chat_tool_choice_none_drops_tool_calls", test_server_chat_tool_choice_none_drops_tool_calls);
     run_test("test_server_chat_request_errors", test_server_chat_request_errors);
     run_test("test_server_loop_stop_and_note", test_server_loop_stop_and_note);
     run_test("test_server_client_disconnect_cancels_request", test_server_client_disconnect_cancels_request);
@@ -29428,6 +29429,30 @@ int main(int argc, char** argv) {
         }
         EXPECT_TRUE(user_literal);
         EXPECT_TRUE(schema_literal);
+    });
+    run_test("hy4_flash_chat_prompt_hides_tools_for_tool_choice_none", []() {
+        const auto render = [](const std::string& messages, const std::string& extra) {
+            std::string out;
+            const std::string req = R"({"messages":[)" + messages + "]" + extra + "}";
+            for (const auto& seg : ink::Tokenizer::render_hy4_flash_segments(json::parse(req))) out += seg.text;
+            return out;
+        };
+        const std::string user = R"({"role":"system","content":"Be kind."},{"role":"user","content":"Call get_weather for Paris."})";
+        const std::string history = user +
+            R"(,{"role":"assistant","reasoning":"earlier thought","tool_calls":[{"id":"c1","function":{"name":"get_weather","arguments":{"city":"Paris"}}}]})"
+            R"(,{"role":"tool","tool_call_id":"c1","content":"18 degrees"},{"role":"user","content":"Thanks. And now?"})";
+        const std::string tools = R"(,"tools":[{"type":"function","function":{"name":"get_weather"}}])";
+        for (const std::string& m : {user, history}) {
+            const std::string offered = render(m, tools);
+            EXPECT_TRUE(offered.find("<tools>") != std::string::npos);
+            EXPECT_EQ(render(m, tools + R"(,"tool_choice":"none")"), render(m, ""));
+            for (const char* choice : {R"("auto")", R"("required")", "null", R"({"type":"function","function":{"name":"get_weather"}})"}) {
+                EXPECT_EQ(render(m, tools + R"(,"tool_choice":)" + choice), offered);
+            }
+        }
+        const std::string none = render(history, tools + R"(,"tool_choice":"none")");
+        EXPECT_TRUE(none.find("<tool_call:opensource>get_weather") != std::string::npos);
+        EXPECT_TRUE(none.find("18 degrees") != std::string::npos);
     });
     run_test("hy4_flash_chat_prompt_orders_many_tool_results", []() {
         constexpr size_t kCalls = 20000;
