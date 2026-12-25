@@ -52,6 +52,47 @@ void test_linear() {
     check("hy4_linear_matches_formula", ok);
 }
 
+/** Mixing 37 rows of another shape must match the formula and give each row the bits it gets alone. */
+void test_ihc_pre_batches() {
+    const int T = 37, hc = 3, H = 208;
+    const size_t flat = static_cast<size_t>(hc) * H;
+    In x(normal(T * flat, 1.0f));
+    const auto fn = normal(2 * hc * flat, 0.05f);
+    const std::vector<float> scale = {0.7f, -0.4f};
+    const auto base = normal(2 * hc, 0.8f);
+    Buf<float> d_fn(fn), d_scale(scale), d_base(base);
+    Buf<Bf16> y(static_cast<size_t>(T) * H), one_y(static_cast<size_t>(T) * H);
+    Buf<float> post(static_cast<size_t>(T) * hc), one_post(static_cast<size_t>(T) * hc);
+    launch_hy4_ihc_pre(x.d.d, d_fn.d, d_scale.d, d_base.d, y.d, post.d, T, hc, H, 2.0f, 1e-6f, kEps, nullptr);
+    for (int t = 0; t < T; ++t) {
+        launch_hy4_ihc_pre(
+            x.d.d + t * flat, d_fn.d, d_scale.d, d_base.d, one_y.d + static_cast<size_t>(t) * H, one_post.d + static_cast<size_t>(t) * hc, 1, hc,
+            H, 2.0f, 1e-6f, kEps, nullptr);
+    }
+    std::vector<float> ry(static_cast<size_t>(T) * H), rp(static_cast<size_t>(T) * hc);
+    ref::ihc_pre(x.h.data(), fn.data(), scale.data(), base.data(), ry.data(), rp.data(), T, hc, H);
+    const bool near = near_ref("ihc_pre rows y", y, ry, kBf16Tol) && near_ref("ihc_pre rows post", post.get(), rp, 1e-4f);
+    check("hy4_ihc_pre_of_many_rows_matches_reference", near);
+    const auto all = y.get(), single = one_y.get();
+    const auto all_post = post.get(), single_post = one_post.get();
+    check("hy4_ihc_pre_rows_have_the_bits_of_single_rows",
+          std::memcmp(all.data(), single.data(), all.size() * sizeof(all[0])) == 0 && all_post == single_post);
+    const uint32_t ld = static_cast<uint32_t>(flat) + 24u;
+    std::vector<float> spread(static_cast<size_t>(T) * ld, 7.0f);
+    for (int t = 0; t < T; ++t) std::copy_n(x.h.begin() + t * flat, flat, spread.begin() + static_cast<size_t>(t) * ld);
+    In wide(spread);
+    launch_hy4_ihc_pre(wide.d.d, d_fn.d, d_scale.d, d_base.d, one_y.d, one_post.d, T, hc, H, 2.0f, 1e-6f, kEps, nullptr, ld);
+    const auto gap_y = one_y.get();
+    bool same = std::memcmp(all.data(), gap_y.data(), all.size() * sizeof(all[0])) == 0 && one_post.get() == all_post;
+    launch_hy4_rmsnorm_ihc_post(y.d, nullptr, post.d, x.d.d, T, hc, H, kEps, nullptr);
+    launch_hy4_rmsnorm_ihc_post(y.d, nullptr, post.d, wide.d.d, T, hc, H, kEps, nullptr, ld);
+    const auto dense = x.d.get(), apart = wide.d.get();
+    for (int t = 0; t < T; ++t) {
+        same = std::memcmp(dense.data() + t * flat, apart.data() + static_cast<size_t>(t) * ld, flat * sizeof(dense[0])) == 0 && same;
+    }
+    check("hy4_ihc_rows_with_gaps_have_the_bits_of_dense_rows", same);
+}
+
 void test_ihc_pre_post_head() {
     const int T = 3, hc = 4, H = 3072;
     const size_t flat = static_cast<size_t>(hc) * H;
@@ -68,6 +109,7 @@ void test_ihc_pre_post_head() {
     const bool pre_y = near_ref("ihc_pre y", y, ry, kBf16Tol);
     const bool pre_post = near_ref("ihc_pre post", post.get(), rp, 1e-4f);
     check("hy4_ihc_pre_matches_reference", pre_y && pre_post);
+    test_ihc_pre_batches();
 
     In sub(normal(static_cast<size_t>(T) * H, 3.0f));
     In norm(normal(H, 0.2f, 1.0f));

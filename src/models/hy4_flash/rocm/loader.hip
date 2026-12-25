@@ -435,7 +435,8 @@ void Hy4FlashModel::layout_text(Bump& io, Bump& b) {
     io_.conf = io.take<float>(8u * R);
     io_.logits = io.take<float>(R * V);
 
-    s_.hc_res = b.take<Bf16>(T * hc * H);
+    s_.ld_res = static_cast<uint32_t>(hy4_rocm::hy4_padded_row(hc * H));
+    s_.hc_res = b.take<Bf16>(T * s_.ld_res);
     s_.hc_post = b.take<float>(T * hc);
     s_.h = b.take<Bf16>(T * H);
     s_.norm = b.take<Bf16>(T * H);

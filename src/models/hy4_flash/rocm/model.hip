@@ -255,7 +255,7 @@ void Hy4FlashModel::embed_rows(const RowPlan& plan) {
     };
     for_spans([&](const Hy4RocmImage&, const hy4_vision::ImageSpan&, int, int, int) { image = true; });
     if (!image) {
-        launch_hy4_take_rows(embed_, io_.tokens, s_.hc_res, T, cfg.vocab_size, cfg.hc_mult, H, stream_);
+        launch_hy4_take_rows(embed_, io_.tokens, s_.hc_res, T, cfg.vocab_size, cfg.hc_mult, H, stream_, s_.ld_res);
         return;
     }
     launch_hy4_take_rows(embed_, io_.tokens, s_.h, T, cfg.vocab_size, 1, H, stream_);
@@ -263,7 +263,7 @@ void Hy4FlashModel::embed_rows(const RowPlan& plan) {
         launch_hy4_image_splice(
             s_.h + static_cast<size_t>(row) * H, io_.iota, rows.rows + static_cast<size_t>(first - span.token_start) * H, n, H, stream_);
     });
-    launch_hy4_take_rows(s_.h, io_.iota, s_.hc_res, T, T, cfg.hc_mult, H, stream_);
+    launch_hy4_take_rows(s_.h, io_.iota, s_.hc_res, T, T, cfg.hc_mult, H, stream_, s_.ld_res);
 }
 
 void Hy4FlashModel::engram_block(const Hy4RocmEngram& g, int ordinal, int T) {
@@ -278,7 +278,7 @@ void Hy4FlashModel::engram_block(const Hy4RocmEngram& g, int ordinal, int T) {
     mark("engram_proj");
     launch_hy4_engram_gate_add(
         s_.engram_proj, g.proj_bias, g.key_norm, g.query_norm, g.pre_gamma, g.hc_scales, io_.skip, s_.hc_res, T, cfg.hc_mult, H,
-        kHy4EngramNormEps, stream_);
+        kHy4EngramNormEps, stream_, s_.ld_res);
 }
 
 const int32_t* Hy4FlashModel::index_block(int layer, Hy4Rows rows, int max_end) {
@@ -414,13 +414,14 @@ void Hy4FlashModel::forward_rows(const RowPlan& plan, int first_logit_row) {
     mark("embed");
     const auto pre = [&](const Hy4RocmHcWeights& w, const Bf16* norm) {
         launch_hy4_ihc_pre(
-            s_.hc_res, w.fn, w.scale, w.base, s_.h, s_.hc_post, T, hc, H, cfg.hc_magnitude, cfg.hc_eps, cfg.rms_norm_eps, stream_);
+            s_.hc_res, w.fn, w.scale, w.base, s_.h, s_.hc_post, T, hc, H, cfg.hc_magnitude, cfg.hc_eps, cfg.rms_norm_eps, stream_,
+            s_.ld_res);
         launch_hy4_rmsnorm_bf16(s_.h, norm, s_.norm, T, H, cfg.rms_norm_eps, stream_);
         rotated_signs_ = nullptr;
         mark("ihc_pre");
     };
     const auto post = [&](const Bf16* norm) {
-        launch_hy4_rmsnorm_ihc_post(s_.sub_out, norm, s_.hc_post, s_.hc_res, T, hc, H, cfg.rms_norm_eps, stream_);
+        launch_hy4_rmsnorm_ihc_post(s_.sub_out, norm, s_.hc_post, s_.hc_res, T, hc, H, cfg.rms_norm_eps, stream_, s_.ld_res);
         mark("ihc_post");
     };
     int ordinal = 0;
@@ -446,8 +447,8 @@ void Hy4FlashModel::forward_rows(const RowPlan& plan, int first_logit_row) {
     if (n <= 0) return;
     const size_t off = static_cast<size_t>(first_logit_row) * static_cast<size_t>(H);
     launch_hy4_ihc_head(
-        s_.hc_res + off * static_cast<size_t>(hc), hc_head_.fn, hc_head_.scale, hc_head_.base, s_.h, n, hc, H, cfg.hc_eps,
-        cfg.rms_norm_eps, stream_);
+        s_.hc_res + static_cast<size_t>(first_logit_row) * s_.ld_res, hc_head_.fn, hc_head_.scale, hc_head_.base, s_.h, n, hc, H, cfg.hc_eps,
+        cfg.rms_norm_eps, stream_, s_.ld_res);
     launch_hy4_rmsnorm_bf16(s_.h, final_norm_, s_.norm + off, n, H, cfg.rms_norm_eps, stream_);
     linear(lm_head_, s_.norm + off, n, nullptr, io_.logits);
     launch_hy4_argmax(io_.logits, io_.argmax, n, cfg.vocab_size, stream_);

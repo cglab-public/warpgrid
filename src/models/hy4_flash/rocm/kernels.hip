@@ -241,58 +241,92 @@ void launch_rmsnorm(const Bf16* x, const Bf16* w, Bf16* y, uint32_t rows, uint32
     hipLaunchKernelGGL(rmsnorm_kernel, dim3(rows), 256, 0, stream, x, w, y, H, ldx, ldy, eps);
 }
 
-/** Mixes the `hc` streams of one row with `sigmoid(rmsnorm(x) . fn * scale + base) + eps`; `post` is null for the head. */
-__global__ __launch_bounds__(256) void ihc_mix_kernel(
+/** Rows that one group of `ihc_mix_kernel` mixes, and the waves that share their channels. */
+constexpr uint32_t kIhcRows = 16u;
+constexpr uint32_t kIhcWaves = 8u;
+
+/** Rows per launch of `ihc_mix_kernel`, which reads each row twice; more rows leave the last-level cache in between. */
+constexpr int kIhcLaunchRows = 512;
+
+/**
+ * Mixes the `hc` streams of up to 16 rows with `sigmoid(rmsnorm(x) . fn * scale + base) + eps`; `post` is null for the head. `H` is a
+ * multiple of 16 and there are at most 16 mixes. Each wave sums its own range of channels, so a row gets the same bits in any batch.
+ */
+__global__ __launch_bounds__(kIhcWaves * 32) void ihc_mix_kernel(
     const Bf16* __restrict__ x, const float* __restrict__ fn, const float* __restrict__ scale, const float* __restrict__ base,
-    Bf16* __restrict__ y, float* __restrict__ post, uint32_t hc, uint32_t H, float magnitude, float hc_eps, float norm_eps) {
-    constexpr uint32_t kMax = 16u;
-    __shared__ float s_sum[8][kMax + 1u];
-    const uint32_t tid = threadIdx.x;
-    const uint32_t sw = tid >> 5u;
+    Bf16* __restrict__ y, float* __restrict__ post, uint32_t rows, uint32_t hc, uint32_t H, uint32_t ldx, float magnitude, float hc_eps,
+    float norm_eps) {
+    __shared__ float s_dot[kIhcWaves][kIhcRows][16];
+    __shared__ float s_square[kIhcWaves][kIhcRows][2];
+    const uint32_t row = threadIdx.x & 15u;
+    const uint32_t half = (threadIdx.x >> 4u) & 1u;
+    const uint32_t wave = threadIdx.x >> 5u;
     const uint32_t flat = hc * H;
     const uint32_t mixes = post != nullptr ? 2u * hc : hc;
-    const Bf16* xr = x + static_cast<size_t>(blockIdx.x) * flat;
-    float dot[kMax + 1u] = {};
-    for (uint32_t i = tid * 4u; i < flat; i += 1024u) {
-        const float4 v = rocm_quant::load_bf16x4_as_f32x4(reinterpret_cast<const uint16_t*>(xr + i));
-        for (uint32_t m = 0u; m < mixes; ++m) {
-            const float4 f = *reinterpret_cast<const float4*>(fn + static_cast<size_t>(m) * flat + i);
-            dot[m] = fmaf(v.x, f.x, fmaf(v.y, f.y, fmaf(v.z, f.z, fmaf(v.w, f.w, dot[m]))));
+    const uint32_t first = blockIdx.x * kIhcRows;
+    const uint32_t r = first + row;
+    const uint32_t steps = flat / 16u;
+    const uint32_t range = (steps + kIhcWaves - 1u) / kIhcWaves;
+    const Bf16* xs = x + static_cast<size_t>(first) * ldx;
+    const uint32_t row_at = (min(r, rows - 1u) - first) * ldx * 2u;
+    F32x8 acc = {};
+    float square = 0.0f;
+    for (uint32_t step = wave * range; step < min((wave + 1u) * range, steps); ++step) {
+        const Bf16x16 v = load_row16<Bf16x16>(xs + 16u * step, row_at);
+        const Split16 f = load_split16(fn + static_cast<size_t>(row) * flat + 16u * step, row < mixes ? 16u : 0u);
+        acc = wmma16(v, f.hi, acc);
+        acc = wmma16(v, f.lo, acc);
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const float c = bf16_value(static_cast<uint16_t>(v[8u * half + i]));
+            square = fmaf(c, c, square);
         }
-        dot[kMax] = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, dot[kMax]))));
     }
-    for (uint32_t m = 0u; m <= kMax; ++m) {
-        if (m >= mixes && m != kMax) continue;
-        const float w = wave_sum(dot[m]);
-        if ((tid & 31u) == 0u) s_sum[sw][m] = w;
-    }
+#pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) s_dot[wave][2u * e + half][row] = acc[e];
+    s_square[wave][row][half] = square;
     __syncthreads();
-    const auto total = [&](uint32_t m) {
-        float acc = 0.0f;
-        for (uint32_t i = 0u; i < 8u; ++i) acc += s_sum[i][m];
-        return acc;
+    if (r >= rows) return;
+    float squares = 0.0f;
+#pragma unroll
+    for (uint32_t w = 0u; w < kIhcWaves; ++w) squares += s_square[w][row][0] + s_square[w][row][1];
+    const float inv = rsqrtf(squares / static_cast<float>(flat) + norm_eps);
+    const auto mix = [&](uint32_t m, float by) {
+        float dot = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0u; w < kIhcWaves; ++w) dot += s_dot[w][row][m];
+        return sigmoid(dot * inv * by + base[m]);
     };
-    const float inv = rsqrtf(total(kMax) / static_cast<float>(flat) + norm_eps);
-    float pre[kMax];
-    for (uint32_t c = 0u; c < hc; ++c) pre[c] = sigmoid(total(c) * inv * scale[0] + base[c]) + hc_eps;
-    if (post != nullptr && tid < hc) {
-        post[static_cast<size_t>(blockIdx.x) * hc + tid] =
-            magnitude * sigmoid(total(hc + tid) * inv * scale[1] + base[hc + tid]) + hc_eps;
+    float pre[16];
+    for (uint32_t c = 0u; c < hc; ++c) pre[c] = mix(c, scale[0]) + hc_eps;
+    if (post != nullptr && threadIdx.x < kIhcRows) {
+        for (uint32_t c = 0u; c < hc; ++c) post[static_cast<size_t>(r) * hc + c] = magnitude * mix(hc + c, scale[1]) + hc_eps;
     }
-    Bf16* yr = y + static_cast<size_t>(blockIdx.x) * H;
-    for (uint32_t d = tid; d < H; d += 256u) {
-        float acc = 0.0f;
-        for (uint32_t c = 0u; c < hc; ++c) acc = fmaf(pre[c], bf16_at(xr + c * H + d), acc);
-        yr[d] = __float2bfloat16(acc);
+    const Bf16* xr = x + static_cast<size_t>(r) * ldx;
+    for (uint32_t d = 8u * (2u * wave + half); d < H; d += 16u * kIhcWaves) {
+        float sum[8] = {};
+        for (uint32_t c = 0u; c < hc; ++c) {
+            const uint4 v = *reinterpret_cast<const uint4*>(xr + c * H + d);
+            const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                sum[2u * i] = fmaf(pre[c], __uint_as_float(w[i] << 16u), sum[2u * i]);
+                sum[2u * i + 1u] = fmaf(pre[c], __uint_as_float(w[i] & 0xFFFF0000u), sum[2u * i + 1u]);
+            }
+        }
+        uint32_t out[4];
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) out[i] = bf16_bits(sum[2u * i]) | (bf16_bits(sum[2u * i + 1u]) << 16u);
+        *reinterpret_cast<uint4*>(y + static_cast<size_t>(r) * H + d) = make_uint4(out[0], out[1], out[2], out[3]);
     }
 }
 
 __global__ __launch_bounds__(256) void rmsnorm_ihc_post_kernel(
     const Bf16* __restrict__ sub, const Bf16* __restrict__ norm_w, const float* __restrict__ post, Bf16* __restrict__ residual,
-    uint32_t hc, uint32_t H, float eps) {
+    uint32_t hc, uint32_t H, uint32_t ldr, float eps) {
     __shared__ float s[8];
     const Bf16* xr = sub + static_cast<size_t>(blockIdx.x) * H;
-    Bf16* rr = residual + static_cast<size_t>(blockIdx.x) * hc * H;
+    Bf16* rr = residual + static_cast<size_t>(blockIdx.x) * ldr;
     float inv = 1.0f;
     if (norm_w != nullptr) {
         float ss = 0.0f;
@@ -339,7 +373,7 @@ __global__ __launch_bounds__(32) void engram_lookup_int4_kernel(
 __global__ __launch_bounds__(256) void engram_gate_add_kernel(
     const Bf16* __restrict__ proj, const Bf16* __restrict__ proj_b, const Bf16* __restrict__ key_norm,
     const Bf16* __restrict__ query_norm, const Bf16* __restrict__ pre_gamma, const Bf16* __restrict__ hc_scales,
-    const uint8_t* __restrict__ skip, Bf16* __restrict__ hc_res, uint32_t hc, uint32_t H, float eps) {
+    const uint8_t* __restrict__ skip, Bf16* __restrict__ hc_res, uint32_t hc, uint32_t H, uint32_t ldr, float eps) {
     __shared__ float s[8];
     const size_t t = blockIdx.x;
     if (skip != nullptr && skip[t] != 0u) return;
@@ -354,7 +388,7 @@ __global__ __launch_bounds__(256) void engram_gate_add_kernel(
     const float v_inv = rsqrtf(group_sum(ss, s) / width + eps);
     for (uint32_t c = 0u; c < hc; ++c) {
         const size_t off = static_cast<size_t>(c) * H;
-        Bf16* res = hc_res + (t * hc + c) * H;
+        Bf16* res = hc_res + t * ldr + off;
         float kk = 0.0f;
         float qq = 0.0f;
         float kq = 0.0f;
@@ -1402,12 +1436,12 @@ __global__ void vit_newline_kernel(
 
 __global__ void take_rows_kernel(
     const Bf16* __restrict__ table, const int32_t* __restrict__ ids, Bf16* __restrict__ out, uint32_t n_rows, uint32_t copies,
-    uint32_t H) {
+    uint32_t H, uint32_t ld) {
     const int32_t id = ids[blockIdx.x];
     const bool valid = id >= 0 && static_cast<uint32_t>(id) < n_rows;
     for (uint32_t i = threadIdx.x; i < H; i += blockDim.x) {
         const Bf16 v = valid ? table[static_cast<size_t>(id) * H + i] : __float2bfloat16(0.0f);
-        for (uint32_t c = 0u; c < copies; ++c) out[(static_cast<size_t>(blockIdx.x) * copies + c) * H + i] = v;
+        for (uint32_t c = 0u; c < copies; ++c) out[static_cast<size_t>(blockIdx.x) * ld + static_cast<size_t>(c) * H + i] = v;
     }
 }
 
@@ -1479,26 +1513,33 @@ void launch_hy4_rmsnorm_bf16(const Bf16* x, const Bf16* w, Bf16* y, int T, int H
 
 void launch_hy4_ihc_pre(
     const Bf16* x, const float* hc_fn, const float* hc_scale, const float* hc_base, Bf16* y, float* post, int T, int hc, int H,
-    float magnitude, float hc_eps, float norm_eps, hipStream_t stream) {
+    float magnitude, float hc_eps, float norm_eps, hipStream_t stream, uint32_t ldx) {
     if (T == 0) return;
-    if (hc > 8 || (hc * H) % 4 != 0) throw std::invalid_argument("Hy4Flash ROCm: unsupported iHC shape");
-    hipLaunchKernelGGL(
-        ihc_mix_kernel, dim3(static_cast<uint32_t>(T)), 256, 0, stream, x, hc_fn, hc_scale, hc_base, y, post,
-        static_cast<uint32_t>(hc), static_cast<uint32_t>(H), magnitude, hc_eps, norm_eps);
+    if (hc > 8 || H % 16 != 0) throw std::invalid_argument("Hy4Flash ROCm: unsupported iHC shape");
+    const uint32_t ld = ldx > 0u ? ldx : static_cast<uint32_t>(hc * H);
+    for (int t = 0; t < T; t += kIhcLaunchRows) {
+        const size_t at = static_cast<size_t>(t);
+        const uint32_t rows = static_cast<uint32_t>(std::min(kIhcLaunchRows, T - t));
+        hipLaunchKernelGGL(
+            ihc_mix_kernel, dim3(blocks_of(rows, kIhcRows)), kIhcWaves * 32u, 0, stream, x + at * ld, hc_fn, hc_scale, hc_base,
+            y + at * static_cast<size_t>(H), post != nullptr ? post + at * static_cast<size_t>(hc) : nullptr, rows, static_cast<uint32_t>(hc),
+            static_cast<uint32_t>(H), ld, magnitude, hc_eps, norm_eps);
+    }
 }
 
 void launch_hy4_rmsnorm_ihc_post(
-    const Bf16* sub_out, const Bf16* norm_w, const float* post, Bf16* residual, int T, int hc, int H, float eps, hipStream_t stream) {
+    const Bf16* sub_out, const Bf16* norm_w, const float* post, Bf16* residual, int T, int hc, int H, float eps, hipStream_t stream,
+    uint32_t ldr) {
     if (T == 0) return;
     hipLaunchKernelGGL(
         rmsnorm_ihc_post_kernel, dim3(static_cast<uint32_t>(T)), 256, 0, stream, sub_out, norm_w, post, residual,
-        static_cast<uint32_t>(hc), static_cast<uint32_t>(H), eps);
+        static_cast<uint32_t>(hc), static_cast<uint32_t>(H), ldr > 0u ? ldr : static_cast<uint32_t>(hc * H), eps);
 }
 
 void launch_hy4_ihc_head(
     const Bf16* x, const float* fn, const float* scale, const float* base, Bf16* y, int T, int hc, int H, float hc_eps,
-    float norm_eps, hipStream_t stream) {
-    launch_hy4_ihc_pre(x, fn, scale, base, y, nullptr, T, hc, H, 1.0f, hc_eps, norm_eps, stream);
+    float norm_eps, hipStream_t stream, uint32_t ldx) {
+    launch_hy4_ihc_pre(x, fn, scale, base, y, nullptr, T, hc, H, 1.0f, hc_eps, norm_eps, stream, ldx);
 }
 
 void launch_hy4_engram_lookup_int4(
@@ -1512,11 +1553,12 @@ void launch_hy4_engram_lookup_int4(
 
 void launch_hy4_engram_gate_add(
     const Bf16* proj, const Bf16* proj_b, const Bf16* key_norm, const Bf16* query_norm, const Bf16* pre_gamma,
-    const Bf16* hc_scales, const uint8_t* skip, Bf16* hc_res, int T, int hc, int H, float eps, hipStream_t stream) {
+    const Bf16* hc_scales, const uint8_t* skip, Bf16* hc_res, int T, int hc, int H, float eps, hipStream_t stream,
+    uint32_t ldr) {
     if (T == 0) return;
     hipLaunchKernelGGL(
         engram_gate_add_kernel, dim3(static_cast<uint32_t>(T)), 256, 0, stream, proj, proj_b, key_norm, query_norm, pre_gamma,
-        hc_scales, skip, hc_res, static_cast<uint32_t>(hc), static_cast<uint32_t>(H), eps);
+        hc_scales, skip, hc_res, static_cast<uint32_t>(hc), static_cast<uint32_t>(H), ldr > 0u ? ldr : static_cast<uint32_t>(hc * H), eps);
 }
 
 void launch_hy4_fitq2_unrotate_bf16(
@@ -1867,11 +1909,11 @@ void launch_hy4_image_splice(
 }
 
 void launch_hy4_take_rows(
-    const Bf16* table, const int32_t* ids, Bf16* out, int T, int n_rows, int copies, int H, hipStream_t stream) {
+    const Bf16* table, const int32_t* ids, Bf16* out, int T, int n_rows, int copies, int H, hipStream_t stream, uint32_t ld) {
     if (T == 0) return;
     hipLaunchKernelGGL(
         take_rows_kernel, dim3(static_cast<uint32_t>(T)), 256, 0, stream, table, ids, out, static_cast<uint32_t>(n_rows),
-        static_cast<uint32_t>(copies), static_cast<uint32_t>(H));
+        static_cast<uint32_t>(copies), static_cast<uint32_t>(H), ld > 0u ? ld : static_cast<uint32_t>(copies * H));
 }
 
 void launch_hy4_swiglu_bf16(const Bf16* gate, const Bf16* up, Bf16* out, size_t n, hipStream_t stream) {

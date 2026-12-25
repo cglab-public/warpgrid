@@ -87,21 +87,21 @@ void launch_hy4_fitq2_linear(
 void launch_hy4_rmsnorm_bf16(
     const __hip_bfloat16* x, const __hip_bfloat16* w, __hip_bfloat16* y, int T, int H, float eps, hipStream_t stream);
 
-/** Reduces `[T, hc, H]` into `y[T, H]` and `post[T, hc]`. */
+/** Reduces `[T, hc, H]` into `y[T, H]` and `post[T, hc]`. Here and below, rows of residuals are `ldx` or `ldr` channels apart, 0 for `hc * H`. */
 void launch_hy4_ihc_pre(
     const __hip_bfloat16* x, const float* hc_fn, const float* hc_scale, const float* hc_base,
     __hip_bfloat16* y, float* post, int T, int hc, int H, float magnitude, float hc_eps, float norm_eps,
-    hipStream_t stream);
+    hipStream_t stream, uint32_t ldx = 0);
 
 /** Adds `post[t, c] * rmsnorm(sub_out[t])` into `residual[T, hc, H]`; a null `norm_w` skips the norm. */
 void launch_hy4_rmsnorm_ihc_post(
     const __hip_bfloat16* sub_out, const __hip_bfloat16* norm_w, const float* post, __hip_bfloat16* residual,
-    int T, int hc, int H, float eps, hipStream_t stream);
+    int T, int hc, int H, float eps, hipStream_t stream, uint32_t ldr = 0);
 
 /** Merges `[T, hc, H]` into `[T, H]` with the iHC head weights. */
 void launch_hy4_ihc_head(
     const __hip_bfloat16* x, const float* fn, const float* scale, const float* base, __hip_bfloat16* y,
-    int T, int hc, int H, float hc_eps, float norm_eps, hipStream_t stream);
+    int T, int hc, int H, float hc_eps, float norm_eps, hipStream_t stream, uint32_t ldx = 0);
 
 /** Decodes INT4 zero-point-8 Engram rows (one F16 scale per row) and RMSNorms each head; negative buckets give zeros. */
 void launch_hy4_engram_lookup_int4(
@@ -117,7 +117,7 @@ void launch_hy4_engram_lookup_int4(
 void launch_hy4_engram_gate_add(
     const __hip_bfloat16* proj, const __hip_bfloat16* proj_b, const __hip_bfloat16* key_norm,
     const __hip_bfloat16* query_norm, const __hip_bfloat16* pre_gamma, const __hip_bfloat16* hc_scales,
-    const uint8_t* skip, __hip_bfloat16* hc_res, int T, int hc, int H, float eps, hipStream_t stream);
+    const uint8_t* skip, __hip_bfloat16* hc_res, int T, int hc, int H, float eps, hipStream_t stream, uint32_t ldr = 0);
 
 /** Decodes an input-major FITQ2 matrix `[N, K]` and undoes its input rotation into BF16. */
 void launch_hy4_fitq2_unrotate_bf16(
@@ -300,7 +300,7 @@ void launch_hy4_image_splice(
 /** Writes row `ids[t]` of `table[n_rows, H]` to `out[t, 0 .. copies)`; an id outside the table gives zeros. */
 void launch_hy4_take_rows(
     const __hip_bfloat16* table, const int32_t* ids, __hip_bfloat16* out, int T, int n_rows, int copies, int H,
-    hipStream_t stream);
+    hipStream_t stream, uint32_t ld = 0);
 
 /** Computes `out = silu(gate) * up` over `n` elements. */
 void launch_hy4_swiglu_bf16(

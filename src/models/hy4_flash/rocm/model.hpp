@@ -382,6 +382,7 @@ private:
 
     struct Scratch {
         Bf16* hc_res = nullptr;
+        uint32_t ld_res = 0;
         float* hc_post = nullptr;
         Bf16* h = nullptr;
         Bf16* norm = nullptr;
