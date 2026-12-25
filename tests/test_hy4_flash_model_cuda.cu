@@ -2,8 +2,10 @@
 #include "models/hy4_flash/cuda/model.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -130,9 +132,13 @@ void test_decode_after_prefill(ink::Hy4FlashModel& m, const TextGolden& g, doubl
     }
 }
 
-/** Feeds the single-slot greedy tokens to two batched slots and compares the logits of every step. */
+/**
+ * Feeds the single-slot greedy tokens to two batched slots and compares the logits of every step. The best token must be
+ * the same too, unless the two best logits are closer than the error limit.
+ */
 void test_batch_matches_single(ink::Hy4FlashModel& m, const TextGolden& g) {
     const int L = g.text_length(m.vision_cfg.image_token_id), steps = 12;
+    const double limit = 0.011;
     std::vector<int32_t> tokens;
     std::vector<std::vector<float>> want(1u);
     start_slot(m, g, 0);
@@ -154,7 +160,14 @@ void test_batch_matches_single(ink::Hy4FlashModel& m, const TextGolden& g) {
         const auto middle = both.begin() + static_cast<std::ptrdiff_t>(g.vocab);
         const std::vector<float> a(both.begin(), middle), b(middle, both.end());
         check(a == b, "equal slots of a batch give equal logits");
-        compare(a, want[static_cast<size_t>(i) + 1u], 0.03, "batched step " + std::to_string(i) + " against single-slot decode,");
+        const auto& alone = want[static_cast<size_t>(i) + 1u];
+        compare(a, alone, limit, "batched step " + std::to_string(i) + " against single-slot decode,");
+        double square = 0.0;
+        for (const float v : alone) square += static_cast<double>(v) * v;
+        auto top = alone;
+        std::partial_sort(top.begin(), top.begin() + 2, top.end(), std::greater<float>());
+        const bool near_tie = top[0] - top[1] < limit * std::sqrt(square / static_cast<double>(alone.size()));
+        check(near_tie || best(a) == best(alone), "batched step " + std::to_string(i) + " picks the single-slot token");
     }
 }
 
