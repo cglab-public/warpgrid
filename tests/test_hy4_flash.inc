@@ -251,6 +251,47 @@ static void test_hy4_flash_engram_buckets_match_upstream() {
     EXPECT_TRUE(got == want);
 }
 
+/** Checks that ids past the end of the token map hash like padding, as upstream does, and that bad maps are refused. */
+static void test_hy4_flash_engram_token_map_is_completed_and_validated() {
+    std::vector<int32_t> token_map(40);
+    for (int i = 0; i < 40; ++i) token_map[static_cast<size_t>(i)] = (i * 7) % 23;
+    const int32_t pad = ink::hy4_flash_ref::complete_engram_token_map(token_map, 4, 48);
+    EXPECT_EQ(pad, 5);
+    EXPECT_EQ(token_map.size(), 48u);
+    const std::vector<int32_t> ids = {1, 2, 43, 3, 47, 17};
+    const std::vector<int64_t> primes = {97, 101, 103, 107};
+    const std::vector<int64_t> offsets = {0, 97, 198, 301};
+    const std::vector<int32_t> want = {
+        68, 197, 269, 367,
+        43, 146, 237, 334,
+        48, 126, 221, 347,
+        4, 98, 292, 347,
+        56, 101, 278, 348,
+        21, 108, 282, 357};
+    const auto mults = ink::hy4_flash_ref::engram_multipliers_for_map(0, 2, 3, token_map, 48);
+    std::vector<int32_t> got(want.size(), 0);
+    ink::hy4_flash_ref::compute_engram_hashes_seq(
+        ids.data(), static_cast<int>(ids.size()), token_map.data(), 48, pad, 4,
+        mults.data(), primes.data(), offsets.data(), 3, 2, got.data());
+    EXPECT_TRUE(got == want);
+
+    const auto refused = [](std::vector<int32_t> map, int pad_id, int vocab) {
+        try {
+            ink::hy4_flash_ref::complete_engram_token_map(map, pad_id, vocab);
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    EXPECT_TRUE(refused({}, 0, 8));
+    EXPECT_TRUE(refused({0, 1, 2}, 0, 2));
+    EXPECT_TRUE(refused({0, 1, 2}, 3, 8));
+    EXPECT_TRUE(refused({0, 1, 2}, -1, 8));
+    EXPECT_TRUE(refused({-1, -1}, 0, 8));
+    EXPECT_TRUE(refused({0, std::numeric_limits<int32_t>::max()}, 0, 8));
+    EXPECT_TRUE(!refused({0, 7}, 1, 8));
+}
+
 static void test_hy4_flash_compressed_tensors_dequant() {
     const int N = 2, K = 128;
     std::vector<uint32_t> packed(N * (K / 8), 0u);

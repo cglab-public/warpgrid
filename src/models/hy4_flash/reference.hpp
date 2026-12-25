@@ -2,6 +2,7 @@
 #include "ct_int4_format.hpp"
 #include "models/hy4_flash/config.hpp"
 #include <algorithm>
+#include <stdexcept>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -157,6 +158,25 @@ inline std::vector<int64_t> engram_multipliers_for_map(
     const int64_t compressed =
         token_map.empty() ? vocab_size : static_cast<int64_t>(*std::max_element(token_map.begin(), token_map.end())) + 1;
     return compute_engram_multipliers(seed, layer_id_one_based, max_ngram_size, compressed);
+}
+
+/**
+ * Validates a checkpoint's token map and extends it to `vocab_size` with the compressed pad id, so that vocabulary rows
+ * past the end of the map hash like padding. Returns the compressed pad id.
+ */
+inline int32_t complete_engram_token_map(std::vector<int32_t>& token_map, int pad_token_id, int vocab_size) {
+    if (vocab_size <= 0 || token_map.empty() || token_map.size() > static_cast<size_t>(vocab_size)) {
+        throw std::runtime_error("Hy4Flash Engram token map does not fit the vocabulary");
+    }
+    if (pad_token_id < 0 || static_cast<size_t>(pad_token_id) >= token_map.size()) {
+        throw std::runtime_error("Hy4Flash engram_pad_id is outside the Engram token map");
+    }
+    for (const int32_t id : token_map) {
+        if (id < 0 || id >= vocab_size) throw std::runtime_error("Hy4Flash Engram token map has an invalid id");
+    }
+    const int32_t pad_mapped = token_map[static_cast<size_t>(pad_token_id)];
+    token_map.resize(static_cast<size_t>(vocab_size), pad_mapped);
+    return pad_mapped;
 }
 
 /**

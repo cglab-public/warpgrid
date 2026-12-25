@@ -286,9 +286,7 @@ void Hy4FlashModel::load_engram_layer(const SafetensorsFile& st, int layer_idx, 
         const size_t n_tok = static_cast<size_t>(lm.nbytes / sizeof(int32_t));
         engram_token_map.resize(n_tok);
         st.pread_nocache_slice(lut_name, 0u, engram_token_map.data(), lm.nbytes);
-        if (cfg.engram_pad_id >= 0 && static_cast<size_t>(cfg.engram_pad_id) < engram_token_map.size()) {
-            engram_pad_mapped = engram_token_map[static_cast<size_t>(cfg.engram_pad_id)];
-        }
+        engram_pad_mapped = hy4_flash_ref::complete_engram_token_map(engram_token_map, cfg.engram_pad_id, cfg.vocab_size);
     }
 
     auto it = cfg.engram_layer_head_vocab_sizes.find(eg.layer_id_one_based);

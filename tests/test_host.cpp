@@ -18376,6 +18376,7 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_engram_hash_and_tp_partition", test_hy4_flash_engram_hash_and_tp_partition);
     run_test("hy4_flash_engram_multipliers_use_compressed_vocab", test_hy4_flash_engram_multipliers_use_compressed_vocab);
     run_test("hy4_flash_engram_buckets_match_upstream", test_hy4_flash_engram_buckets_match_upstream);
+    run_test("hy4_flash_engram_token_map_is_completed_and_validated", test_hy4_flash_engram_token_map_is_completed_and_validated);
     run_test("hy4_flash_compressed_tensors_dequant", test_hy4_flash_compressed_tensors_dequant);
     run_test("hy4_flash_swa_ring_capacity_and_memory_budget", test_hy4_flash_swa_ring_capacity_and_memory_budget);
     run_test("hy4_flash_swa_ring_indexing_and_rollback_parity", test_hy4_flash_swa_ring_indexing_and_rollback_parity);
