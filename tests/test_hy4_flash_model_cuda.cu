@@ -104,6 +104,31 @@ void test_token_by_token(ink::Hy4FlashModel& m, const TextGolden& g, int tokens,
     }
 }
 
+/** Checks that a prompt gives the same bits in the first and last slot, alone and after other prompts were prefilled. */
+void test_prefill_repeats(ink::Hy4FlashModel& m, const TextGolden& g) {
+    const int length = *std::max_element(g.lengths.begin(), g.lengths.end());
+    std::vector<int32_t> other(g.tokens.rbegin(), g.tokens.rend());
+    std::replace(other.begin(), other.end(), m.vision_cfg.image_token_id, other.front());
+    std::vector<float> first, again, ignored;
+    const auto prefill = [&](int slot, std::vector<float>& out) {
+        start_slot(m, g, slot);
+        m.forward_logits(g.tokens.data(), length, 0, out, slot);
+        const int32_t next = best(out);
+        m.forward_logits(&next, 1, length, out, slot);
+    };
+    prefill(0, first);
+    for (const int slot : {0, m.max_slots - 1}) {
+        for (int round = 0; round < 3; ++round) {
+            for (int s = 0; round > 0 && s < m.max_slots; ++s) {
+                m.reset_cache(s);
+                m.forward_logits(other.data(), length - 7 * s, 0, ignored, s);
+            }
+            prefill(slot, again);
+            check(again == first, "prefill repeats bit for bit in slot " + std::to_string(slot) + ", round " + std::to_string(round));
+        }
+    }
+}
+
 /** Prefills most of each long prompt, then decodes its last tokens alone and in a batch of two slots. */
 void test_decode_after_prefill(ink::Hy4FlashModel& m, const TextGolden& g, double limit) {
     for (size_t i = 0u; i < g.lengths.size(); ++i) {
@@ -224,7 +249,7 @@ int main() {
     const auto load = [&](ink::Hy4FlashModel& m, bool kv_fp8) {
         const auto t0 = std::chrono::steady_clock::now();
         m.kv_fp8 = kv_fp8;
-        m.load(dir, 4096, 512, 2);
+        m.load(dir, 4096, 512, 4);
         std::printf("loaded in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     };
     run("BF16 KV", [&] {
@@ -241,6 +266,7 @@ int main() {
         test_text_logits(m, g, 0.08);
         test_token_by_token(m, g, 110, 0.05);
         test_decode_after_prefill(m, g, 0.08);
+        test_prefill_repeats(m, g);
         test_batch_matches_single(m, g);
         if (m.draft_k > 0) test_draft_and_verify(m, g);
     });

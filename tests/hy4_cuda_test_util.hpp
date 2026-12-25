@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <functional>
@@ -22,6 +23,11 @@ inline void check(bool ok, const std::string& what) {
 
 inline void cuda_ok(cudaError_t e) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("CUDA error: ") + cudaGetErrorString(e));
+}
+
+/** Returns whether two BF16 arrays are equal bit for bit. */
+inline bool same_bits(const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bfloat16>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(__nv_bfloat16)) == 0;
 }
 
 /** Device buffer with host round-trip helpers. */

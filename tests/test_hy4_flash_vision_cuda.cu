@@ -25,10 +25,6 @@ using ink::hy4_vision::BlockWeights;
 using ink::hy4_vision::TowerWeights;
 using ink::hy4_vision::VisionConfig;
 
-bool same_bits(const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bfloat16>& b) {
-    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(__nv_bfloat16)) == 0;
-}
-
 /** Returns the largest element difference, or infinity on a size mismatch or a non-finite value. */
 double max_error(const std::vector<float>& a, const std::vector<float>& b) {
     if (a.size() != b.size()) return INFINITY;

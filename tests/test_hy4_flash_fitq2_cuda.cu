@@ -26,7 +26,7 @@ std::vector<float> mat_vec(const std::vector<float>& w, const float* x, size_t r
     return y;
 }
 
-/** Host reference of the routed latent MoE for rows of `x`. */
+/** Host reference of the routed latent MoE for rows of `x`. Pairs with an id outside the experts add nothing. */
 std::vector<float> reference_moe(
     const std::vector<std::vector<float>>& gate_up, const std::vector<std::vector<float>>& down,
     const std::vector<float>& x, const std::vector<int32_t>& ids, const std::vector<float>& weights,
@@ -35,6 +35,7 @@ std::vector<float> reference_moe(
     for (size_t t = 0; t < T; ++t) {
         for (size_t k = 0; k < K_top; ++k) {
             const size_t e = static_cast<size_t>(ids[t * K_top + k]);
+            if (e >= gate_up.size()) continue;
             const auto gu = mat_vec(gate_up[e], &x[t * width], 2u * width, width);
             std::vector<float> act(width);
             for (size_t i = 0; i < width; ++i) act[i] = ink::hy4_flash_ref::clamped_swiglu(gu[i], gu[width + i], limit);
@@ -72,6 +73,8 @@ void test_moe_layer(const char* down_code) {
             weights[t * kTop + k] = 0.25f + 0.5f * static_cast<float>(k);
         }
     }
+    ids[3u * kTop + 1u] = -1;
+    ids[6u * kTop] = static_cast<int32_t>(kExperts);
     const auto clamped = reference_moe(gate_up, down, xf, ids, weights, kMaxRows, kTop, kWidth, 10.0f);
     const auto open = reference_moe(gate_up, down, xf, ids, weights, kMaxRows, kTop, kWidth, 0.0f);
     check(relative_error(open, clamped) > 0.1, std::string("moe inputs reach the swiglu limit, down ") + down_code);
@@ -87,7 +90,7 @@ void test_moe_layer(const char* down_code) {
     Buf<float> act(kMaxRows * kTop * kWidth);
     Buf<float> dn(kMaxRows * kTop * kWidth);
     const Fitq2MoeScratch scratch{x_rot.d, gu.d, act.d, dn.d};
-    for (const size_t T : {size_t{1}, size_t{5}, kMaxRows}) {
+    for (const size_t T : {size_t{1}, size_t{5}, size_t{11}, kMaxRows}) {
         for (const float limit : {10.0f, 0.0f}) {
             Buf<__nv_bfloat16> out(T * kWidth);
             launch_fitq2_moe_bf16(
@@ -100,6 +103,22 @@ void test_moe_layer(const char* down_code) {
             check(err < 4e-3, what);
         }
     }
+    for (const uint32_t T : {11u, 1024u}) {
+        std::vector<int32_t> many(T * kTop);
+        for (auto& id : many) id = static_cast<int32_t>(g_rng() % kExperts);
+        Buf<__nv_bfloat16> in(rand_bf16(T * kWidth, 8.0f)), out(T * kWidth);
+        Buf<int32_t> d_many(many);
+        Buf<float> w(std::vector<float>(many.size(), 0.5f)), rot(T * kWidth), a(many.size() * 2u * kWidth);
+        Buf<float> b(many.size() * kWidth), c(many.size() * kWidth);
+        const auto run_once = [&] {
+            launch_fitq2_moe_bf16(in.d, d_many.d, w.d, banks, {rot.d, a.d, b.d, c.d}, out.d, T, kTop, 10.0f, nullptr);
+            return out.get();
+        };
+        const auto first = run_once();
+        bool repeats = true;
+        for (int i = 0; i < 10; ++i) repeats = same_bits(run_once(), first) && repeats;
+        check(repeats, "moe output repeats bit for bit, T=" + std::to_string(T));
+    }
     free_fitq2_moe_layer(banks);
     check(banks.descs == nullptr && banks.device_bytes == 0u, "moe banks released");
 }
@@ -107,8 +126,8 @@ void test_moe_layer(const char* down_code) {
 /** Compares routed experts of one checkpoint layer with their dequantized matrices, and times the kernels. */
 void test_checkpoint_moe_layer(const std::string& model_dir, int layer) {
     constexpr size_t kWidth = 1536u;
-    constexpr size_t kTop = 8u;
-    constexpr size_t kMaxRows = 512u;
+    constexpr size_t kTop = 16u;
+    constexpr size_t kMaxRows = 2048u;
     const std::vector<int32_t> picked = {0, 1, 77, 255, 256, 300, 510, 511};
     ink::fitq2::Fitq2ModelArchive archive;
     archive.open(model_dir);
@@ -141,7 +160,7 @@ void test_checkpoint_moe_layer(const std::string& model_dir, int layer) {
     Buf<float> dweights(weights), x_rot(kMaxRows * kWidth), gu(kMaxRows * kTop * 2u * kWidth);
     Buf<float> act(kMaxRows * kTop * kWidth), dn(kMaxRows * kTop * kWidth);
     const Fitq2MoeScratch scratch{x_rot.d, gu.d, act.d, dn.d};
-    for (const size_t T : {size_t{1}, size_t{4}, kChecked, size_t{128}, kMaxRows}) {
+    for (const size_t T : {size_t{1}, size_t{4}, kChecked, size_t{64}, size_t{128}, size_t{256}, size_t{512}, kMaxRows}) {
         const auto launch = [&] {
             launch_fitq2_moe_bf16(
                 dx.d, dids.d, dweights.d, banks, scratch, out.d, static_cast<uint32_t>(T), kTop, 10.0f, nullptr);
@@ -149,9 +168,9 @@ void test_checkpoint_moe_layer(const std::string& model_dir, int layer) {
         launch();
         cuda_ok(cudaDeviceSynchronize());
         const auto start = std::chrono::steady_clock::now();
-        for (int i = 0; i < 20; ++i) launch();
+        for (int i = 0; i < 10; ++i) launch();
         cuda_ok(cudaDeviceSynchronize());
-        const double ms = seconds(start) * 50.0;
+        const double ms = seconds(start) * 100.0;
         const size_t n = std::min(T, kChecked) * kWidth;
         auto got = to_f32(out.get());
         got.resize(n);

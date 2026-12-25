@@ -9,9 +9,12 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace ink {
@@ -19,6 +22,12 @@ namespace hy4_cuda {
 
 /** Smallest token count for which rows routed to the same expert share one decode of its weights. */
 inline constexpr uint32_t kFitq2MoeGroupedRows = 8u;
+
+/** Smallest mean number of rows per expert for which the weights are decoded to BF16 for a matrix product. */
+inline constexpr uint32_t kFitq2MoeGemmRows = 8u;
+
+/** Weight rows decoded per matrix product, few enough for the decoded weights to stay in the GPU's L2 cache. */
+inline constexpr uint32_t kFitq2MoeGemmChunk = 1536u;
 
 /** Throws a runtime error naming `what` when a CUDA call failed. */
 inline void fitq2_cuda_check(cudaError_t err, const char* what) {
@@ -39,16 +48,33 @@ inline void free_fitq2_moe_layer(Fitq2MoeBanks& banks) {
     banks = Fitq2MoeBanks{};
 }
 
-/** Uploads all routed experts of one MoE layer. The host copy is released before returning. */
+/** Calls `f` with the trellis decoder of `code`; throws for codes that routed experts do not use. */
+template <typename F>
+inline void with_fitq2_expert_decoder(uint32_t code, F&& f) {
+    using cuda_quant::Fitq2TrellisDecoder;
+    switch (code) {
+        case 7u: f(Fitq2TrellisDecoder<7u>{}); break;
+        case 8u: f(Fitq2TrellisDecoder<8u>{}); break;
+        case 9u: f(Fitq2TrellisDecoder<9u>{}); break;
+        case 10u: f(Fitq2TrellisDecoder<10u>{}); break;
+        case 12u: f(Fitq2TrellisDecoder<12u>{}); break;
+        case 14u: f(Fitq2TrellisDecoder<14u>{}); break;
+        default: throw std::runtime_error("Hy4Flash FITQ 2.0: unsupported expert code " + std::to_string(code));
+    }
+}
+
+/** Uploads all routed experts of one MoE layer. The packed host copy is released before returning. */
 inline void load_fitq2_moe_layer(
     const fitq2::Fitq2ModelArchive& archive, const Hy4FlashConfig& cfg, int layer, Fitq2MoeBanks& out) {
     const auto codes = hy4_fitq2::moe_layer_codes(archive.manifest(), cfg, layer);
     Qwen4FitqPackedLayerExperts host;
     hy4_fitq2::pack_moe_layer(archive, cfg, layer, host);
     if (host.gu_rot_out > 1u || host.dn_rot_out > 1u || host.dn_rot_in != 128u || !host.dn_has_in_signs ||
-        host.moe_inter % 128u != 0u) {
+        host.moe_inter % 128u != 0u || host.hidden_size % 32u != 0u) {
         throw std::runtime_error("Hy4Flash FITQ 2.0: unsupported expert rotation in layer " + std::to_string(layer));
     }
+    with_fitq2_expert_decoder(codes.gate_up, [](auto) {});
+    with_fitq2_expert_decoder(codes.down, [](auto) {});
     std::vector<cuda_fitq::Fitq2NemoChonkExpertDesc> descs(host.descs.size());
     for (size_t e = 0u; e < descs.size(); ++e) {
         const auto& d = host.descs[e];
@@ -77,6 +103,7 @@ inline void load_fitq2_moe_layer(
         free_fitq2_moe_layer(out);
         throw;
     }
+    out.host_descs = std::move(descs);
     out.experts = host.num_experts;
     out.latent = host.hidden_size;
     out.inter = host.moe_inter;
@@ -86,95 +113,341 @@ inline void load_fitq2_moe_layer(
     out.dn_code = codes.down;
 }
 
-/** Applies the clamped SwiGLU to `[gate, up]` rows, then the input signs and Hadamard-128 of `down_proj`. */
+/**
+ * Applies the clamped SwiGLU to `[gate, up]` rows, then the input signs and Hadamard-128 of `down_proj`. With `Sorted`,
+ * row `i` belongs to pair `sorted[i]`, the row scales of `gate_up_proj` are still to be applied, and the output is BF16.
+ */
+template <bool Sorted>
 __global__ void hy4_fitq2_moe_swiglu_h128_kernel(
     const float* __restrict__ gate_up,
     const int32_t* __restrict__ topk_ids,
+    const uint32_t* __restrict__ sorted,
     const cuda_fitq::Fitq2NemoChonkExpertDesc* __restrict__ descs,
+    const uint16_t* __restrict__ gu_srow,
     const uint32_t* __restrict__ dn_in_signs,
-    float* __restrict__ act_rot,
+    std::conditional_t<Sorted, __nv_bfloat16, float>* __restrict__ act_rot,
     uint32_t slots,
     uint32_t inter,
     uint32_t experts,
     float swiglu_limit) {
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t blk = blockIdx.x * (blockDim.x >> 5u) + (threadIdx.x >> 5u);
-    const uint32_t slot = blockIdx.y;
-    if (blk >= (inter >> 7u) || slot >= slots) return;
+    const uint32_t row = blockIdx.y;
+    if (blk >= (inter >> 7u) || row >= slots) return;
     const uint32_t n0 = (blk << 7u) + (lane << 2u);
-    float4* dst = reinterpret_cast<float4*>(act_rot + static_cast<size_t>(slot) * inter + n0);
-    const int32_t eid = topk_ids[slot];
+    auto* dst = act_rot + static_cast<size_t>(row) * inter + n0;
+    const auto store = [dst](float v0, float v1, float v2, float v3) {
+        if constexpr (Sorted) {
+            dst[0] = __float2bfloat16(v0);
+            dst[1] = __float2bfloat16(v1);
+            dst[2] = __float2bfloat16(v2);
+            dst[3] = __float2bfloat16(v3);
+        } else {
+            *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
+        }
+    };
+    uint32_t slot = row;
+    if constexpr (Sorted) slot = sorted[row];
+    const int32_t eid = slot < slots ? topk_ids[slot] : -1;
     if (eid < 0 || eid >= static_cast<int32_t>(experts)) {
-        *dst = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        store(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
-    const float* src = gate_up + static_cast<size_t>(slot) * inter * 2u + n0;
+    const cuda_fitq::Fitq2NemoChonkExpertDesc& desc = descs[eid];
+    const float* src = gate_up + static_cast<size_t>(row) * inter * 2u + n0;
     const float4 g4 = *reinterpret_cast<const float4*>(src);
     const float4 u4 = *reinterpret_cast<const float4*>(src + inter);
-    const uint32_t signs = __ldg(dn_in_signs + descs[eid].w2_isigns_off + (n0 >> 5u)) >> (n0 & 31u);
-    const auto act = [swiglu_limit, signs](float g, float u, uint32_t bit) {
+    const uint32_t signs = __ldg(dn_in_signs + desc.w2_isigns_off + (n0 >> 5u)) >> (n0 & 31u);
+    const uint16_t* scale = gu_srow + desc.w1_srow_off + n0;
+    const float unit = desc.w1_unit;
+    const auto act = [=](float g, float u, uint32_t i) {
+        if constexpr (Sorted) {
+            g *= unit * __half2float(__ushort_as_half(scale[i]));
+            u *= unit * __half2float(__ushort_as_half(scale[inter + i]));
+        }
         if (swiglu_limit > 0.0f) {
             g = fminf(g, swiglu_limit);
             u = fmaxf(fminf(u, swiglu_limit), -swiglu_limit);
         }
         const float a = (g / (1.0f + expf(-g))) * u;
-        return ((signs >> bit) & 1u) != 0u ? -a : a;
+        return ((signs >> i) & 1u) != 0u ? -a : a;
     };
     float v0 = act(g4.x, u4.x, 0u);
     float v1 = act(g4.y, u4.y, 1u);
     float v2 = act(g4.z, u4.z, 2u);
     float v3 = act(g4.w, u4.w, 3u);
     cuda_quant::quant_fwht_warp_128_f4(v0, v1, v2, v3, lane);
-    *dst = make_float4(v0, v1, v2, v3);
+    store(v0, v1, v2, v3);
+}
+
+/** Loads four BF16 values as FP32. */
+__device__ __forceinline__ float4 hy4_load_bf16x4(const __nv_bfloat16* p) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    return make_float4(
+        __uint_as_float(u.x << 16u), __uint_as_float(u.x & 0xFFFF0000u), __uint_as_float(u.y << 16u),
+        __uint_as_float(u.y & 0xFFFF0000u));
 }
 
 /**
- * Projects each `(token, expert)` pair through `gate_up_proj` (`GateUp`) or `down_proj`. `group_offsets` and
- * `group_slots` list the pairs by expert, or are null to decode the weights once per pair.
+ * Projects the rows of one expert per block, `kRows` at a time, through 32 rows of its weights without unit and row
+ * scales. `GateUp` reads the input of the pair's token, `down_proj` reads the row at the pair's sorted position.
  */
-template <typename Dispatcher, bool GateUp>
-inline void launch_fitq2_moe_proj(
+template <typename Decoder, bool GateUp>
+__global__ void hy4_fitq2_moe_proj_grouped_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint32_t* __restrict__ offsets,
+    const uint32_t* __restrict__ sorted,
+    const cuda_fitq::Fitq2NemoChonkExpertDesc* __restrict__ descs,
+    const uint32_t* __restrict__ streams,
+    float* __restrict__ y,
+    uint32_t K_top,
+    uint32_t rows,
+    uint32_t cols) {
+    constexpr uint32_t kRows = 4u;
+    constexpr uint32_t kTiles = 2u;
+    constexpr uint32_t kWarps = 4u;
+    __shared__ float partial[kWarps][kRows * kTiles * 16u];
+    const uint32_t first_tile = blockIdx.x * kTiles;
+    const uint32_t begin = offsets[blockIdx.y];
+    const uint32_t end = offsets[blockIdx.y + 1u];
+    const cuda_fitq::Fitq2NemoChonkExpertDesc& desc = descs[blockIdx.y];
+    const uint32_t* base = streams + (GateUp ? desc.w1_streams_off : desc.w2_streams_off);
+    const float centre = GateUp ? desc.w1_centre : desc.w2_centre;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    for (uint32_t at = begin; at < end; at += kRows) {
+        const uint32_t count = min(kRows, end - at);
+        const __nv_bfloat16* in[kRows];
+        float acc[kTiles * 2u][kRows];
+        #pragma unroll
+        for (uint32_t m = 0u; m < kRows; ++m) {
+            const uint32_t pos = at + (m < count ? m : 0u);
+            in[m] = x + static_cast<size_t>(GateUp ? sorted[pos] / K_top : pos) * cols + ((lane & 3u) << 2u);
+            #pragma unroll
+            for (uint32_t r = 0u; r < kTiles * 2u; ++r) acc[r][m] = 0.0f;
+        }
+        for (uint32_t tj = warp; tj < (cols >> 4u); tj += kWarps) {
+            float4 w[kTiles * 2u];
+            #pragma unroll
+            for (uint32_t s = 0u; s < kTiles; ++s) {
+                typename Decoder::TileRegs tile;
+                const size_t index = static_cast<size_t>(tj) * (rows >> 4u) + first_tile + s;
+                Decoder::load_tile(tile, base + index * Decoder::kWordsPerTile, lane);
+                #pragma unroll
+                for (uint32_t h = 0u; h < 2u; ++h) {
+                    const uint32_t q = Decoder::decode_step(tile, lane + 32u * h);
+                    w[s * 2u + h] = make_float4(
+                        static_cast<float>(q & 0xFFu) - centre, static_cast<float>((q >> 8u) & 0xFFu) - centre,
+                        static_cast<float>((q >> 16u) & 0xFFu) - centre, static_cast<float>(q >> 24u) - centre);
+                }
+            }
+            #pragma unroll
+            for (uint32_t m = 0u; m < kRows; ++m) {
+                const float4 v = hy4_load_bf16x4(in[m] + (tj << 4u));
+                #pragma unroll
+                for (uint32_t r = 0u; r < kTiles * 2u; ++r) {
+                    acc[r][m] = fmaf(w[r].x, v.x, fmaf(w[r].y, v.y, fmaf(w[r].z, v.z, fmaf(w[r].w, v.w, acc[r][m]))));
+                }
+            }
+        }
+        #pragma unroll
+        for (uint32_t m = 0u; m < kRows; ++m) {
+            #pragma unroll
+            for (uint32_t r = 0u; r < kTiles * 2u; ++r) {
+                float a = acc[r][m];
+                a += __shfl_xor_sync(0xFFFFFFFFu, a, 1);
+                a += __shfl_xor_sync(0xFFFFFFFFu, a, 2);
+                if ((lane & 3u) == 0u) partial[warp][(m * kTiles * 2u + r) * 8u + (lane >> 2u)] = a;
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x < count * kTiles * 16u) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint32_t i = 0u; i < kWarps; ++i) sum += partial[i][threadIdx.x];
+            const uint32_t m = threadIdx.x / (kTiles * 16u);
+            y[static_cast<size_t>(at + m) * rows + (first_tile << 4u) + threadIdx.x % (kTiles * 16u)] = sum;
+        }
+        __syncthreads();
+    }
+}
+
+/** Decodes `chunk >> 4` tile rows from `first_tile` to a row-major BF16 matrix without unit and row scales. */
+template <typename Decoder>
+__global__ void hy4_fitq2_decode_bf16_kernel(
+    const uint32_t* __restrict__ streams,
+    __nv_bfloat16* __restrict__ out,
+    uint32_t first_tile,
+    uint32_t chunk,
+    uint32_t rows,
+    uint32_t cols,
+    float centre) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t ti = blockIdx.x * (blockDim.x >> 5u) + (threadIdx.x >> 5u);
+    const uint32_t tj = blockIdx.y;
+    if (ti >= (chunk >> 4u)) return;
+    typename Decoder::TileRegs tile;
+    const size_t index = static_cast<size_t>(tj) * (rows >> 4u) + first_tile + ti;
+    Decoder::load_tile(tile, streams + index * Decoder::kWordsPerTile, lane);
+    #pragma unroll
+    for (uint32_t h = 0u; h < 2u; ++h) {
+        const uint32_t q = Decoder::decode_step(tile, lane + 32u * h);
+        const auto pair = [q, centre](uint32_t shift) {
+            const __nv_bfloat162 v = __floats2bfloat162_rn(
+                static_cast<float>((q >> shift) & 0xFFu) - centre, static_cast<float>((q >> (shift + 8u)) & 0xFFu) - centre);
+            return *reinterpret_cast<const uint32_t*>(&v);
+        };
+        const size_t row = static_cast<size_t>(ti << 4u) + (lane >> 2u) + 8u * h;
+        *reinterpret_cast<uint2*>(out + row * cols + (tj << 4u) + ((lane & 3u) << 2u)) = make_uint2(pair(0u), pair(16u));
+    }
+}
+
+/** Writes the pairs of one expert per block in ascending order, so that equal inputs always give equal products. */
+__global__ void hy4_fitq2_moe_order_kernel(
+    const uint32_t* __restrict__ offsets, const uint32_t* __restrict__ grouped, uint32_t* __restrict__ sorted) {
+    const uint32_t begin = offsets[blockIdx.x];
+    const uint32_t end = offsets[blockIdx.x + 1u];
+    for (uint32_t i = begin + threadIdx.x; i < end; i += blockDim.x) {
+        uint32_t rank = 0u;
+        for (uint32_t j = begin; j < end; ++j) rank += grouped[j] < grouped[i] ? 1u : 0u;
+        sorted[begin + rank] = grouped[i];
+    }
+}
+
+/** Copies the token input of each sorted pair and stores the sorted position of every pair in `position`. */
+__global__ void hy4_fitq2_moe_gather_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint32_t* __restrict__ offsets,
+    const uint32_t* __restrict__ sorted,
+    __nv_bfloat16* __restrict__ x_pairs,
+    uint32_t* __restrict__ position,
+    uint32_t experts,
+    uint32_t K_top,
+    uint32_t cols) {
+    const uint32_t row = blockIdx.x;
+    if (row >= offsets[experts]) return;
+    const uint32_t slot = sorted[row];
+    if (threadIdx.x == 0u) position[slot] = row;
+    if (x_pairs == nullptr) return;
+    const uint2* src = reinterpret_cast<const uint2*>(x + static_cast<size_t>(slot / K_top) * cols);
+    uint2* dst = reinterpret_cast<uint2*>(x_pairs + static_cast<size_t>(row) * cols);
+    for (uint32_t c = threadIdx.x; c < (cols >> 2u); c += blockDim.x) dst[c] = src[c];
+}
+
+/** Sums the expert outputs of each token by weight, applying the unit and row scales of `down_proj`. */
+__global__ void hy4_fitq2_moe_reduce_sorted_kernel(
+    const float* __restrict__ down,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_w,
+    const uint32_t* __restrict__ position,
+    const cuda_fitq::Fitq2NemoChonkExpertDesc* __restrict__ descs,
+    const uint16_t* __restrict__ dn_srow,
+    __nv_bfloat16* __restrict__ out,
+    uint32_t K_top,
+    uint32_t latent) {
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (d >= latent) return;
+    float acc = 0.0f;
+    for (uint32_t slot = t * K_top; slot < (t + 1u) * K_top; ++slot) {
+        const uint32_t row = position[slot];
+        if (row == 0xFFFFFFFFu) continue;
+        const cuda_fitq::Fitq2NemoChonkExpertDesc& desc = descs[topk_ids[slot]];
+        const float scale = desc.w2_unit * __half2float(__ushort_as_half(dn_srow[desc.w2_srow_off + d]));
+        acc = fmaf(topk_w[slot] * scale, down[static_cast<size_t>(row) * latent + d], acc);
+    }
+    out[static_cast<size_t>(t) * latent + d] = __float2bfloat16(acc);
+}
+
+/** Computes `x_pairs @ W_e^T` for the sorted pairs of every expert `e`, decoding each `W_e` to BF16 first. */
+template <bool GateUp>
+inline void launch_fitq2_moe_gemm(
+    const __nv_bfloat16* x_pairs,
+    const Fitq2MoeBanks& banks,
+    const std::vector<uint32_t>& offsets,
+    float* y,
+    cudaStream_t stream) {
+    const uint32_t rows = GateUp ? 2u * banks.inter : banks.latent;
+    const uint32_t cols = GateUp ? banks.latent : banks.inter;
+    auto& cache = cuda_quant::fitq2_prefill_cublas_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    cublasHandle_t handle = nullptr;
+    __nv_bfloat16* weights = nullptr;
+    if (!cache.acquire(static_cast<size_t>(std::min(rows, kFitq2MoeGemmChunk)) * cols, stream, handle, weights) ||
+        cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("Hy4Flash FITQ 2.0: cannot prepare the expert matrix products");
+    }
+    const float one = 1.0f;
+    const float zero = 0.0f;
+    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+    with_fitq2_expert_decoder(GateUp ? banks.gu_code : banks.dn_code, [&](auto decoder) {
+        for (uint32_t e = 0u; e < banks.experts; ++e) {
+            const uint32_t count = offsets[e + 1u] - offsets[e];
+            if (count == 0u) continue;
+            const auto& desc = banks.host_descs[e];
+            const uint32_t* streams = GateUp ? banks.gu_streams + desc.w1_streams_off : banks.dn_streams + desc.w2_streams_off;
+            for (uint32_t row = 0u; row < rows && status == CUBLAS_STATUS_SUCCESS; row += kFitq2MoeGemmChunk) {
+                const uint32_t chunk = std::min(rows - row, kFitq2MoeGemmChunk);
+                hy4_fitq2_decode_bf16_kernel<decltype(decoder)><<<dim3(((chunk >> 4u) + 3u) >> 2u, cols >> 4u), 128, 0, stream>>>(
+                    streams, weights, row >> 4u, chunk, rows, cols, GateUp ? desc.w1_centre : desc.w2_centre);
+                status = cublasGemmEx(
+                    handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(chunk), static_cast<int>(count), static_cast<int>(cols),
+                    &one, weights, CUDA_R_16BF, static_cast<int>(cols),
+                    x_pairs + static_cast<size_t>(offsets[e]) * cols, CUDA_R_16BF, static_cast<int>(cols),
+                    &zero, y + static_cast<size_t>(offsets[e]) * rows + row, CUDA_R_32F, static_cast<int>(rows),
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            }
+        }
+    });
+    cache.mark_done(stream);
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("Hy4Flash FITQ 2.0: expert matrix product failed with cuBLAS status " + std::to_string(status));
+    }
+}
+
+/** Projects each `(token, expert)` pair through `gate_up_proj` (`GateUp`) or `down_proj`, decoding once per pair. */
+template <bool GateUp>
+inline void launch_fitq2_moe_proj_tiled(
     const float* x,
     const int32_t* topk_ids,
     const Fitq2MoeBanks& banks,
-    const uint32_t* group_offsets,
-    const uint32_t* group_slots,
     float* y,
-    uint32_t T,
+    uint32_t slots,
     uint32_t K_top,
     cudaStream_t stream) {
-    using Desc = cuda_fitq::Fitq2NemoChonkExpertDesc;
     const uint32_t rows = GateUp ? 2u * banks.inter : banks.latent;
     const uint32_t cols = GateUp ? banks.latent : banks.inter;
-    const uint32_t* streams = GateUp ? banks.gu_streams : banks.dn_streams;
-    const uint16_t* srow = GateUp ? banks.gu_srow : banks.dn_srow;
-    if (group_offsets != nullptr) {
-        cuda_quant::quant_nemochonk_moe_proj_grouped_wk_kernel<Dispatcher, Desc, 4u, 8u, GateUp>
-            <<<dim3(rows >> 4u, banks.experts), 128, 0, stream>>>(
-                x, group_offsets, group_slots, banks.descs, streams, srow, y, K_top, rows, cols, banks.experts);
-        return;
-    }
-    cuda_quant::quant_nemochonk_moe_proj_tiled_kernel<Dispatcher, Desc, 4u, GateUp>
-        <<<dim3(rows >> 4u, T * K_top), 128, 0, stream>>>(
-            x, topk_ids, banks.descs, streams, srow, y, T * K_top, K_top, rows, cols, 0u, banks.experts);
+    with_fitq2_expert_decoder(GateUp ? banks.gu_code : banks.dn_code, [&](auto decoder) {
+        using Dispatcher = cuda_quant::Fitq2SingleCodeDispatcher<decltype(decoder)>;
+        cuda_quant::quant_nemochonk_moe_proj_tiled_kernel<Dispatcher, cuda_fitq::Fitq2NemoChonkExpertDesc, 4u, GateUp>
+            <<<dim3(rows >> 4u, slots), 128, 0, stream>>>(
+                x, topk_ids, banks.descs, GateUp ? banks.gu_streams : banks.dn_streams,
+                GateUp ? banks.gu_srow : banks.dn_srow, y, slots, K_top, rows, cols, 0u, banks.experts);
+    });
 }
 
-/** Picks the single-code decoder of a routed expert matrix and forwards to `launch_fitq2_moe_proj`. */
-template <bool GateUp, typename... Args>
-inline void launch_fitq2_moe_proj_code(uint32_t code, Args&&... args) {
-    using cuda_quant::Fitq2SingleCodeDispatcher;
-    using cuda_quant::Fitq2TrellisDecoder;
-    switch (code) {
-        case 7u: launch_fitq2_moe_proj<Fitq2SingleCodeDispatcher<Fitq2TrellisDecoder<7u>>, GateUp>(args...); break;
-        case 8u: launch_fitq2_moe_proj<Fitq2SingleCodeDispatcher<Fitq2TrellisDecoder<8u>>, GateUp>(args...); break;
-        case 9u: launch_fitq2_moe_proj<Fitq2SingleCodeDispatcher<Fitq2TrellisDecoder<9u>>, GateUp>(args...); break;
-        default: launch_fitq2_moe_proj<cuda_quant::Fitq2MoeDecoderDispatcher, GateUp>(args...); break;
-    }
+/** Projects the pairs through `gate_up_proj` (`GateUp`) or `down_proj`, decoding once per `kRows` pairs of an expert. */
+template <bool GateUp>
+inline void launch_fitq2_moe_proj_grouped(
+    const __nv_bfloat16* x,
+    const uint32_t* offsets,
+    const uint32_t* sorted,
+    const Fitq2MoeBanks& banks,
+    float* y,
+    uint32_t K_top,
+    cudaStream_t stream) {
+    const uint32_t rows = GateUp ? 2u * banks.inter : banks.latent;
+    const uint32_t cols = GateUp ? banks.latent : banks.inter;
+    with_fitq2_expert_decoder(GateUp ? banks.gu_code : banks.dn_code, [&](auto decoder) {
+        hy4_fitq2_moe_proj_grouped_kernel<decltype(decoder), GateUp><<<dim3(rows >> 5u, banks.experts), 128, 0, stream>>>(
+            x, offsets, sorted, banks.descs, GateUp ? banks.gu_streams : banks.dn_streams, y, K_top, rows, cols);
+    });
 }
 
 /**
  * Computes `out[t] = sum_k w[t, k] * down_e(swiglu(gate_e(x[t]), up_e(x[t])))` in the latent space with FITQ 2.0
- * experts. With `swiglu_limit > 0` the gate is clamped from above and the up branch on both sides.
+ * experts. With `swiglu_limit > 0` the gate is clamped from above and the up branch on both sides. From
+ * `kFitq2MoeGroupedRows` tokens on, the pairs are sorted by expert so that each expert is decoded once for several rows.
  */
 inline void launch_fitq2_moe_bf16(
     const __nv_bfloat16* x,
@@ -189,42 +462,66 @@ inline void launch_fitq2_moe_bf16(
     cudaStream_t stream) {
     if (T == 0u || K_top == 0u) return;
     const uint32_t slots = T * K_top;
-    cuda_quant::launch_fwht_rot<true, false, false>(
-        x, banks.gu_in_signs, scratch.x_rot, T, banks.latent, std::max(1u, banks.gu_rot_in), stream);
-
-    const size_t meta_words = 3u * static_cast<size_t>(banks.experts) + 1u + slots;
-    const bool grouped = T >= kFitq2MoeGroupedRows && meta_words <= static_cast<size_t>(slots) * banks.latent;
-    const auto offsets_of = [&](float* buf) {
-        return grouped ? reinterpret_cast<uint32_t*>(buf) + banks.experts : nullptr;
-    };
-    const auto slots_of = [&](float* buf) {
-        return grouped ? reinterpret_cast<uint32_t*>(buf) + 3u * banks.experts + 1u : nullptr;
-    };
-    if (grouped) {
-        auto* counts = reinterpret_cast<uint32_t*>(scratch.down);
-        cuda_quant::quant_moe_group_slots_kernel<<<1, 256, 0, stream>>>(
-            topk_ids, counts, counts + banks.experts, counts + 2u * banks.experts + 1u,
-            counts + 3u * banks.experts + 1u, slots, 0u, banks.experts);
+    const uint32_t experts = banks.experts;
+    const uint32_t rot = std::max(1u, banks.gu_rot_in);
+    const dim3 swiglu_grid(((banks.inter >> 7u) + 3u) >> 2u, slots);
+    const size_t index_words = 3u * static_cast<size_t>(experts) + 1u + 3u * static_cast<size_t>(slots);
+    if (T < kFitq2MoeGroupedRows || 2u * index_words > static_cast<size_t>(slots) * banks.inter) {
+        cuda_quant::launch_fwht_rot<true, false, false>(
+            x, banks.gu_in_signs, scratch.x_rot, T, banks.latent, rot, stream);
+        launch_fitq2_moe_proj_tiled<true>(scratch.x_rot, topk_ids, banks, scratch.gate_up, slots, K_top, stream);
+        hy4_fitq2_moe_swiglu_h128_kernel<false><<<swiglu_grid, 128, 0, stream>>>(
+            scratch.gate_up, topk_ids, nullptr, banks.descs, banks.gu_srow, banks.dn_in_signs, scratch.act_rot, slots,
+            banks.inter, experts, swiglu_limit);
+        launch_fitq2_moe_proj_tiled<false>(scratch.act_rot, topk_ids, banks, scratch.down, slots, K_top, stream);
+        cuda_quant::quant_nemochonk_moe_reduce_kernel<cuda_fitq::Fitq2NemoChonkExpertDesc>
+            <<<dim3((banks.latent + 255u) >> 8u, T), 256, 0, stream>>>(
+                scratch.down, topk_ids, topk_w, banks.descs, nullptr, out, nullptr, T, K_top, banks.latent, 0u, experts, 1u);
+        return;
     }
-    launch_fitq2_moe_proj_code<true>(
-        banks.gu_code, scratch.x_rot, topk_ids, banks, offsets_of(scratch.down), slots_of(scratch.down),
-        scratch.gate_up, T, K_top, stream);
-    hy4_fitq2_moe_swiglu_h128_kernel<<<dim3(((banks.inter >> 7u) + 3u) >> 2u, slots), 128, 0, stream>>>(
-        scratch.gate_up, topk_ids, banks.descs, banks.dn_in_signs, scratch.act_rot, slots, banks.inter,
-        banks.experts, swiglu_limit);
-    if (grouped) {
+
+    auto* x_rot = reinterpret_cast<__nv_bfloat16*>(scratch.x_rot);
+    auto* act_rot = reinterpret_cast<__nv_bfloat16*>(scratch.act_rot);
+    auto* counts = reinterpret_cast<uint32_t*>(act_rot + static_cast<size_t>(slots) * banks.inter);
+    uint32_t* offsets = counts + experts;
+    uint32_t* cursor = offsets + experts + 1u;
+    uint32_t* sorted = cursor + experts;
+    uint32_t* position = sorted + slots;
+    uint32_t* grouped = position + slots;
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    fitq2_cuda_check(cudaStreamIsCapturing(stream, &capture), "capture status");
+    const bool gemm = capture == cudaStreamCaptureStatusNone && slots >= kFitq2MoeGemmRows * experts;
+    auto* x_pairs = gemm ? reinterpret_cast<__nv_bfloat16*>(scratch.down) : nullptr;
+
+    cuda_quant::launch_fwht_rot<true, true, false>(x, banks.gu_in_signs, x_rot, T, banks.latent, rot, stream);
+    fitq2_cuda_check(cudaMemsetAsync(sorted, 0xFF, 2u * static_cast<size_t>(slots) * sizeof(uint32_t), stream), "expert groups");
+    cuda_quant::quant_moe_group_slots_kernel<<<1, 256, 0, stream>>>(
+        topk_ids, counts, offsets, cursor, grouped, slots, 0u, experts);
+    hy4_fitq2_moe_order_kernel<<<experts, 128, 0, stream>>>(offsets, grouped, sorted);
+    hy4_fitq2_moe_gather_kernel<<<slots, gemm ? 256 : 32, 0, stream>>>(
+        x_rot, offsets, sorted, x_pairs, position, experts, K_top, banks.latent);
+    std::vector<uint32_t> host_offsets;
+    if (gemm) {
+        host_offsets.resize(experts + 1u);
         fitq2_cuda_check(
             cudaMemcpyAsync(
-                scratch.gate_up, scratch.down, meta_words * sizeof(uint32_t), cudaMemcpyDeviceToDevice, stream),
+                host_offsets.data(), offsets, host_offsets.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
             "expert groups");
+        fitq2_cuda_check(cudaStreamSynchronize(stream), "expert groups");
+        launch_fitq2_moe_gemm<true>(x_pairs, banks, host_offsets, scratch.gate_up, stream);
+    } else {
+        launch_fitq2_moe_proj_grouped<true>(x_rot, offsets, sorted, banks, scratch.gate_up, K_top, stream);
     }
-    launch_fitq2_moe_proj_code<false>(
-        banks.dn_code, scratch.act_rot, topk_ids, banks, offsets_of(scratch.gate_up), slots_of(scratch.gate_up),
-        scratch.down, T, K_top, stream);
-    cuda_quant::quant_nemochonk_moe_reduce_kernel<cuda_fitq::Fitq2NemoChonkExpertDesc>
-        <<<dim3((banks.latent + 255u) >> 8u, T), 256, 0, stream>>>(
-            scratch.down, topk_ids, topk_w, banks.descs, nullptr, out, nullptr, T, K_top, banks.latent, 0u,
-            banks.experts, 1u);
+    hy4_fitq2_moe_swiglu_h128_kernel<true><<<swiglu_grid, 128, 0, stream>>>(
+        scratch.gate_up, topk_ids, sorted, banks.descs, banks.gu_srow, banks.dn_in_signs, act_rot, slots, banks.inter,
+        experts, swiglu_limit);
+    if (gemm) {
+        launch_fitq2_moe_gemm<false>(act_rot, banks, host_offsets, scratch.down, stream);
+    } else {
+        launch_fitq2_moe_proj_grouped<false>(act_rot, offsets, sorted, banks, scratch.down, K_top, stream);
+    }
+    hy4_fitq2_moe_reduce_sorted_kernel<<<dim3((banks.latent + 255u) >> 8u, T), 256, 0, stream>>>(
+        scratch.down, topk_ids, topk_w, position, banks.descs, banks.dn_srow, out, K_top, banks.latent);
 }
 
 /** Decodes one INT4 Engram row per block and applies the head's RMSNorm. */

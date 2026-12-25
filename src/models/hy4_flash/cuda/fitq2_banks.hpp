@@ -2,12 +2,14 @@
 #include "cuda/kernels_fitq.cuh"
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace ink {
 namespace hy4_cuda {
 
 /** Device-resident FITQ 2.0 streams, row scales, input signs and descriptors of one routed MoE layer. */
 struct Fitq2MoeBanks {
+    std::vector<cuda_fitq::Fitq2NemoChonkExpertDesc> host_descs;
     cuda_fitq::Fitq2NemoChonkExpertDesc* descs = nullptr;
     uint32_t* gu_streams = nullptr;
     uint16_t* gu_srow = nullptr;
@@ -25,7 +27,10 @@ struct Fitq2MoeBanks {
     size_t device_bytes = 0u;
 };
 
-/** Scratch for up to `T * K_top` token and expert pairs. `x_rot` is `[T, latent]`, the others are per pair. */
+/**
+ * Scratch for up to `T * K_top` token and expert pairs. `x_rot` is `[T, latent]`, the others are per pair with
+ * `2 * inter`, `inter` and `latent` values.
+ */
 struct Fitq2MoeScratch {
     float* x_rot = nullptr;
     float* gate_up = nullptr;
