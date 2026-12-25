@@ -47,15 +47,15 @@ constexpr int kTileRows = 32;
 constexpr int kTileKeys = 64;
 constexpr int kTileMaxKeys = 8192;
 constexpr int kScoreRows = 128;
-constexpr size_t kHalfScratchElems = 8u << 20;
+constexpr int kGemmRows = 128;
+constexpr size_t kHalfScratchElems = 32u << 20;
 constexpr size_t kImageCacheEntries = 32;
 constexpr float kEngramNormEps = 1.1920928955078125e-7f;
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 
 struct RotParams { uint32_t M, D, block, has_signs, is_inv; };
-struct PackedParams { uint32_t M, N, K, code_id, W; float unit, centre; };
 struct DequantParams { uint32_t n0, chunk_n, N, K, code_id; float unit, centre; };
-struct GemmHalfParams { uint32_t M, N, K, n0, chunk_n; float unit; };
+struct PackedGemmParams { uint32_t M, N, K, n0, n; float unit; uint32_t out_fp32; };
 struct SmallLinearParams { uint32_t M, N, K; float unit, centre; uint32_t out_fp32; };
 struct NcLinearParams { uint32_t M, N, K, out_fp32, use_f32_scale; float clamp_relu2_scale; };
 struct NcArgmaxParams { uint32_t T, V; };
@@ -474,7 +474,13 @@ struct Hy4FlashModel::Impl {
     static MTLSize g(size_t x, size_t y = 1) { return MTLSizeMake(x, y, 1); }
     static uint32_t u(int v) { return static_cast<uint32_t>(v); }
 
+    /** Rotates the input of a packed matrix. The output is FP32 for up to `kMaxRows` rows and FP16 for more. */
     void rotate(id<MTLBuffer> signs, int M, int K, Buf x, id<MTLBuffer> out) {
+        if (M > kMaxRows) {
+            struct { uint32_t M, K; } size{u(M), u(K)};
+            run(pso("hy4_rotate_half"), {x, signs, out}, size, g(K / 128, M), 32);
+            return;
+        }
         run(pso("fitq_fwht_rot_bf16_to_f32"), {x, signs, out}, RotParams{u(M), u(K), 128u, 1u, 0u}, g(K / 128, M), 32);
     }
 
@@ -493,30 +499,17 @@ struct Hy4FlashModel::Impl {
             }
             return;
         }
-        const Buf wide = f32 ? y : Buf(b_tilde);
-        const size_t row_tiles = (static_cast<size_t>(M) + 31u) / 32u;
-        if (M < 32) {
+        const size_t step = std::min(N, std::max<size_t>(64u, (kHalfScratchElems / K) & ~static_cast<size_t>(63u)));
+        for (size_t n0 = 0; n0 < N; n0 += step) {
+            const uint32_t n = static_cast<uint32_t>(std::min(step, N - n0));
             bar();
-            run(pso("fitq2_packed_gemm_mpp_sc", code), {x, w.streams, w.srow, wide},
-                PackedParams{u(M), u(w.N), u(w.K), w.code, 0u, w.unit, w.centre}, g((N + 63u) / 64u, row_tiles), 128);
-        } else {
-            const size_t step = std::max<size_t>(64u, (kHalfScratchElems / K) & ~static_cast<size_t>(63u));
-            for (size_t n0 = 0; n0 < N; n0 += step) {
-                const size_t n = std::min(step, N - n0);
-                bar();
-                run(pso("fitq2_dequant_half_sc", code), {w.streams, w.srow, b_half},
-                    DequantParams{static_cast<uint32_t>(n0), static_cast<uint32_t>(n), u(w.N), u(w.K), w.code, w.unit, w.centre},
-                    g(n / 16u, K / 16u), 32);
-                bar();
-                run(pso("fitq2_gemm_f32_half_mpp"), {x, b_half, w.srow, wide},
-                    GemmHalfParams{u(M), u(w.N), u(w.K), static_cast<uint32_t>(n0), static_cast<uint32_t>(n), w.unit},
-                    g((n + 63u) / 64u, row_tiles), 128);
-            }
+            run(pso("fitq2_dequant_half_sc", code), {w.streams, w.srow, b_half},
+                DequantParams{static_cast<uint32_t>(n0), n, u(w.N), u(w.K), w.code, w.unit, w.centre}, g(n / 16u, K / 16u), 32);
+            bar();
+            run(pso("hy4_packed_gemm_half"), {x, b_half, w.srow, y, y},
+                PackedGemmParams{u(M), u(w.N), u(w.K), static_cast<uint32_t>(n0), n, w.unit, f32 ? 1u : 0u},
+                g((n + 63u) / 64u, static_cast<size_t>((M + kGemmRows - 1) / kGemmRows)), 128);
         }
-        if (f32) return;
-        bar();
-        const size_t values = static_cast<size_t>(M) * N;
-        run(pso("hy4_f32_to_bf16"), {b_tilde, y}, SizeParams{static_cast<uint32_t>(values)}, g((values / 4u + 255u) / 256u), 256);
     }
 
     /** Multiplies `M` BF16 rows by a BF16 matrix `[N, K]`. Up to `kMaxRows` rows, a row gets the same bits for every `M`. */
@@ -573,6 +566,7 @@ struct Hy4FlashModel::Impl {
         w.N = static_cast<int>(r.shape.at(0));
         w.K = static_cast<int>(r.shape.at(1));
         if (r.rot_in != 128u) throw std::runtime_error("Hy4Flash: unsupported input rotation for tensor " + name);
+        if (w.N % 16 != 0 || w.K % 128 != 0) throw std::runtime_error("Hy4Flash: unsupported shape of packed tensor " + name);
         w.code = fitq2::code_idx_from_id(r.code_id);
         const auto& code = fitq2::FITQ2_CODE_TABLE[w.code];
         w.unit = fitq2::effective_unit(r, code);
@@ -826,8 +820,10 @@ struct Hy4FlashModel::Impl {
         make(b_res, T * hc * H * 2);
         make(b_post, T * hc * 4);
         make(b_norm, T * H * 2);
-        make(xr, T * v_max * 4);
-        make(xr2, T * v_max * 4);
+        const bool large = max_rows > kMaxRows;
+        const size_t rotated = std::max(large ? (T + kGemmRows - 1) / kGemmRows * kGemmRows * 2u : 0u, std::min(T, R) * 4u) * v_max;
+        make(xr, rotated);
+        make(xr2, rotated);
         make(b_qa, T * static_cast<size_t>(cfg.q_lora_rank) * 2);
         make(b_qan, T * static_cast<size_t>(cfg.q_lora_rank) * 2);
         make(b_qb, (T + kTileRows) * heads * static_cast<size_t>(cfg.qk_nope_head_dim + cfg.qk_rope_head_dim) * 2);
@@ -860,7 +856,7 @@ struct Hy4FlashModel::Impl {
         make(b_off, static_cast<size_t>(cfg.n_routed_experts) * 4);
         make(b_cnt, static_cast<size_t>(cfg.n_routed_experts) * 4);
         make(b_sorted, T * K * 4);
-        make(b_half, kHalfScratchElems * 2);
+        make(b_half, large ? kHalfScratchElems * 2 : 0);
         make(b_final, R * H * 2);
         make(b_logits, R * V * 4);
         make(b_argmax, R * 4);
@@ -1239,7 +1235,7 @@ struct Hy4FlashModel::Impl {
         }
         run(pso("hy4_moe_group_sort"), {b_ids, b_off, b_cnt, b_sorted}, GroupSortParams{u(T), u(K), u(E)}, g(1), 256);
         bar();
-        run(pso("hy4_moe_gather_rows_half"), {xr2, b_sorted, b_expert_in}, GatherParams{u(D), u(K)}, g(T * K), 128);
+        run(pso("hy4_moe_gather_half_rows"), {xr2, b_sorted, b_expert_in}, GatherParams{u(D), u(K)}, g(T * K), 128);
         bar();
         run(pso("hy4_moe_grouped_gu_f32", w.gu_code),
             {b_expert_in, b_off, b_cnt, b_sorted, w.expert_descs, w.gu_streams, w.gu_srow, b_tilde},

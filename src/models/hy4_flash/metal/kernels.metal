@@ -1661,9 +1661,82 @@ inline void hy4_clear(thread C& c) {
 
 struct Hy4GroupedParams { uint T; uint K_top; uint E; uint K_in; uint N_out; };
 
+/** Rotates every block of 128 values of BF16 rows and stores FP16. */
+kernel void hy4_rotate_half(
+    device const bfloat* x [[buffer(0)]],
+    device const uint* signs [[buffer(1)]],
+    device half* out [[buffer(2)]],
+    constant uint2& p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint at = tg.x * 128u + lane * 4u;
+    if (tg.y >= p.x || at >= p.y) return;
+    const ulong row = ulong(tg.y) * p.y + at;
+    float4 v = qs_apply_sign4(float4(*reinterpret_cast<device const bfloat4*>(x + row)), signs, at);
+    float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
+    qs_fwht128_unscaled_f4(v0, v1, v2, v3, lane);
+    *reinterpret_cast<device half4*>(out + row) = half4(float4(v0, v1, v2, v3) * rsqrt(128.0f));
+}
+
+struct Hy4PackedGemmParams { uint M; uint N; uint K; uint n0; uint n; float unit; uint out_fp32; };
+
+/** Multiplies up to `Rows` FP16 rows by 64 rows of a decoded matrix, `Depth` columns per step, and scales the result. */
+template <int Rows, int Depth>
+inline void hy4_packed_gemm(
+    device const half* x, device const half* w, device const half* srow, device bfloat* out, device float* wide,
+    constant Hy4PackedGemmParams& p, uint m0, uint at_n)
+{
+    constexpr auto shape = matmul2d_descriptor(Rows, 64, Depth, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<shape, execution_simdgroups<4>> op;
+    auto c = op.template get_destination_cooperative_tensor<
+        tensor<device half, extents<int32_t, Depth, Rows>, tensor_inline>, tensor<device half, extents<int32_t, Depth, 64>, tensor_inline>, float>();
+    hy4_clear(c);
+    for (uint k = 0u; k < p.K; k += uint(Depth)) {
+        auto a = hy4_rows<half, Depth, Rows>(x + ulong(m0) * p.K + k, p.K);
+        auto b = hy4_rows<half, Depth, 64>(w + ulong(at_n) * p.K + k, p.K);
+        op.run(a, b, c);
+    }
+    for (uint i = 0u; i < c.get_capacity(); ++i) {
+        if (!c.is_valid_element(i)) continue;
+        const auto at = c.get_multidimensional_index(i);
+        const uint n = p.n0 + at_n + uint(at[0]), m = m0 + uint(at[1]);
+        if (m >= p.M || n >= p.N) continue;
+        const float v = c[i] * p.unit * float(srow[n]);
+        if (p.out_fp32 != 0u) wide[ulong(m) * p.N + n] = v;
+        else out[ulong(m) * p.N + n] = bfloat(v);
+    }
+}
+
+/**
+ * Multiplies rotated FP16 rows by decoded rows `n0` to `n0 + n` of a packed matrix. `K` is a multiple of 64. The input
+ * and the decoded rows must be readable up to the next multiple of 128 and 64 rows.
+ */
+kernel void hy4_packed_gemm_half(
+    device const half* x [[buffer(0)]],
+    device const half* w [[buffer(1)]],
+    device const half* srow [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    device float* wide [[buffer(4)]],
+    constant Hy4PackedGemmParams& p [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]])
+{
+    const uint m0 = tg.y * 128u, n0 = tg.x * 64u;
+    if (m0 >= p.M || n0 >= p.n) return;
+    const bool deep = (p.K & 511u) == 0u;
+    if (p.M - m0 > 64u) {
+        if (deep) hy4_packed_gemm<128, 512>(x, w, srow, out, wide, p, m0, n0);
+        else hy4_packed_gemm<128, 64>(x, w, srow, out, wide, p, m0, n0);
+    } else {
+        if (deep) hy4_packed_gemm<64, 512>(x, w, srow, out, wide, p, m0, n0);
+        else hy4_packed_gemm<64, 64>(x, w, srow, out, wide, p, m0, n0);
+    }
+}
+
 /** Copies the input rows of every expert into one contiguous FP16 range per expert. `per_row` slots share one input row. */
-kernel void hy4_moe_gather_rows_half(
-    device const float* x [[buffer(0)]],
+template <typename V>
+kernel void hy4_moe_gather_rows(
+    device const V* x [[buffer(0)]],
     device const int* sorted [[buffer(1)]],
     device half* out [[buffer(2)]],
     constant uint2& p [[buffer(3)]],
@@ -1672,10 +1745,15 @@ kernel void hy4_moe_gather_rows_half(
     uint tpg [[threads_per_threadgroup]])
 {
     const uint width = p.x, per_row = p.y;
-    device const float4* from = reinterpret_cast<device const float4*>(x + ulong(uint(sorted[i]) / per_row) * width);
+    device const vec<V, 4>* from = reinterpret_cast<device const vec<V, 4>*>(x + ulong(uint(sorted[i]) / per_row) * width);
     device half4* to = reinterpret_cast<device half4*>(out + ulong(i) * width);
     for (uint d = tid; d < (width >> 2u); d += tpg) to[d] = half4(from[d]);
 }
+
+template [[host_name("hy4_moe_gather_rows_half")]] kernel void hy4_moe_gather_rows<float>(
+    device const float*, device const int*, device half*, constant uint2&, uint, uint, uint);
+template [[host_name("hy4_moe_gather_half_rows")]] kernel void hy4_moe_gather_rows<half>(
+    device const half*, device const int*, device half*, constant uint2&, uint, uint, uint);
 
 /** Multiplies up to `Rows` rows of one expert by 64 of its output rows, and decodes that strip of the matrix once. */
 template <uint Rows>
