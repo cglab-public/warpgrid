@@ -1210,7 +1210,8 @@ inline int max_heavy_prefill_chunks_per_iter(size_t prefilling_count, size_t dec
 }
 
 /**
- * Limits the prompt tokens that the server reads between two decode steps while a slot is writing. A `limit` of 0, the
+ * Limits the prompt tokens that the server reads between two decode steps while a slot is writing, and lets short
+ * prompts go first. A `limit` of 0, the
  * value of a model that sets none, changes nothing: prompts then read `chunk` tokens, or `mega_chunk` when that is larger.
  */
 class PrefillStop {
@@ -1232,10 +1233,10 @@ public:
 
     /**
      * Returns whether a prompt with `rest` unread tokens may read its next chunk now. A long prompt waits for the
-     * `short_tokens` that short prompts still have to read.
+     * `short_tokens` that short prompts still have to read, also when no slot writes yet.
      */
     bool allows(int rest, int short_tokens) const noexcept {
-        if (!limited()) return true;
+        if (!limited()) return limit_ <= 0 || rest <= short_prompt() || short_tokens == 0;
         const int next = std::min(rest, short_prompt());
         const int reserved = rest > short_prompt() ? short_tokens : 0;
         return left(next) == next && (reserved == 0 || left(next + reserved) == next + reserved);

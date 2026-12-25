@@ -657,7 +657,9 @@ class OpenAIServer : public HttpServerBase {
             int max_heavy_chunks = max_heavy_prefill_chunks_per_iter(prefilling_cnt, decoding_cnt);
             int heavy_chunks_done = 0;
             int mega_chunk = chunk;
-            if constexpr (requires(const ModelT& m) { m.prefill_mega_chunk_size(); }) mega_chunk = model_.prefill_mega_chunk_size();
+            if constexpr (requires(const ModelT& m) { m.prefill_mega_chunk_size(); }) {
+                if (prefilling_cnt > 0) mega_chunk = model_.prefill_mega_chunk_size();
+            }
             int stop_limit = 0;
             if constexpr (requires(const ModelT& m) { m.prefill_tokens_while_decoding(); }) {
                 stop_limit = model_.prefill_tokens_while_decoding();
