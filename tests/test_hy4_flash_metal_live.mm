@@ -396,7 +396,10 @@ int main() {
                 }
                 if (first && !env("WARPGRID_HY4_STAGES").empty()) profile_steps(model, ids);
                 if (first) check_row_counts(model, ids);
-                if (first) check_prefill(model, ids, static_cast<int>(ids.size()) / 2);
+                if (first) {
+                    const std::vector<int32_t> before_stop(ids.begin(), ids.end() - 1);
+                    check_prefill(model, before_stop, static_cast<int>(ids.size()) / 2);
+                }
                 if (first && !trace_dir.empty()) {
                     trace(model, ids, fs::path(trace_dir) / "chat", model.max_chunk);
                     trace(model, ids, fs::path(trace_dir) / "chat_small", 8);

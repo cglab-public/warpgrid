@@ -12,6 +12,7 @@ KV_DTYPE="${KV_DTYPE:-fp8}"
 DRAFT_K="${DRAFT_K:-3}"
 DRY_MULTIPLIER="${DRY_MULTIPLIER:-0.0}"
 LOOP_ACTION="${LOOP_ACTION:-compact-hint}"
+RESERVE_ANSWER_TOKENS="${RESERVE_ANSWER_TOKENS:-128}"
 
 ARGS=(
     --model "${MODEL_DIR}"
@@ -26,6 +27,7 @@ ARGS=(
     --draft-k "${DRAFT_K}"
     --dry-multiplier "${DRY_MULTIPLIER}"
     --loop-action "${LOOP_ACTION}"
+    --reserve-answer-tokens "${RESERVE_ANSWER_TOKENS}"
 )
 
 exec "${WARPGRID_BIN}" "${ARGS[@]}" "$@"
