@@ -247,5 +247,20 @@ void launch_hy4_vit_merge(
 void launch_hy4_image_splice(
     __hip_bfloat16* h, const int32_t* image_rows, const __hip_bfloat16* image_emb, int T, int H, hipStream_t stream);
 
+/** Writes row `ids[t]` of `table[n_rows, H]` to `out[t, 0 .. copies)`; an id outside the table gives zeros. */
+void launch_hy4_take_rows(
+    const __hip_bfloat16* table, const int32_t* ids, __hip_bfloat16* out, int T, int n_rows, int copies, int H,
+    hipStream_t stream);
+
+/** Computes `out = silu(gate) * up` over `n` elements. */
+void launch_hy4_swiglu_bf16(
+    const __hip_bfloat16* gate, const __hip_bfloat16* up, __hip_bfloat16* out, size_t n, hipStream_t stream);
+
+/** Adds `x` to `y` over `n` elements. */
+void launch_hy4_add_bf16(__hip_bfloat16* y, const __hip_bfloat16* x, size_t n, hipStream_t stream);
+
+/** Writes the index of the largest value of each row of `logits[T, V]`; ties give the lowest index. */
+void launch_hy4_argmax(const float* logits, int32_t* ids, int T, int V, hipStream_t stream);
+
 }
 }

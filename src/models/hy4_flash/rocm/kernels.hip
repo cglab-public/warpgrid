@@ -993,6 +993,58 @@ __global__ void vit_newline_kernel(
     for (uint32_t i = threadIdx.x; i < H; i += blockDim.x) dst[i] = c == cols ? newline[i] : __float2bfloat16(src[i]);
 }
 
+__global__ void take_rows_kernel(
+    const Bf16* __restrict__ table, const int32_t* __restrict__ ids, Bf16* __restrict__ out, uint32_t n_rows, uint32_t copies,
+    uint32_t H) {
+    const int32_t id = ids[blockIdx.x];
+    const bool valid = id >= 0 && static_cast<uint32_t>(id) < n_rows;
+    for (uint32_t i = threadIdx.x; i < H; i += blockDim.x) {
+        const Bf16 v = valid ? table[static_cast<size_t>(id) * H + i] : __float2bfloat16(0.0f);
+        for (uint32_t c = 0u; c < copies; ++c) out[(static_cast<size_t>(blockIdx.x) * copies + c) * H + i] = v;
+    }
+}
+
+__global__ void swiglu_kernel(const Bf16* __restrict__ gate, const Bf16* __restrict__ up, Bf16* __restrict__ out, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = __bfloat162float(gate[i]);
+    out[i] = __float2bfloat16(g / (1.0f + expf(-g)) * __bfloat162float(up[i]));
+}
+
+__global__ void add_kernel(Bf16* __restrict__ y, const Bf16* __restrict__ x, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2bfloat16(__bfloat162float(y[i]) + __bfloat162float(x[i]));
+}
+
+__global__ void argmax_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, uint32_t V) {
+    __shared__ float best_v[256];
+    __shared__ uint32_t best_i[256];
+    const float* row = logits + static_cast<size_t>(blockIdx.x) * V;
+    float v = -INFINITY;
+    uint32_t at = 0u;
+    for (uint32_t i = threadIdx.x; i < V; i += 256u) {
+        if (row[i] > v) {
+            v = row[i];
+            at = i;
+        }
+    }
+    best_v[threadIdx.x] = v;
+    best_i[threadIdx.x] = at;
+    __syncthreads();
+    for (uint32_t half = 128u; half > 0u; half >>= 1u) {
+        if (threadIdx.x < half) {
+            const float ov = best_v[threadIdx.x + half];
+            const uint32_t oi = best_i[threadIdx.x + half];
+            if (ov > best_v[threadIdx.x] || (ov == best_v[threadIdx.x] && oi < best_i[threadIdx.x])) {
+                best_v[threadIdx.x] = ov;
+                best_i[threadIdx.x] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) ids[blockIdx.x] = static_cast<int32_t>(best_i[0]);
+}
+
 __global__ void image_splice_kernel(
     Bf16* __restrict__ h, const int32_t* __restrict__ image_rows, const Bf16* __restrict__ image_emb, uint32_t H) {
     const int32_t r = image_rows[blockIdx.x];
@@ -1398,6 +1450,29 @@ void launch_hy4_image_splice(
     Bf16* h, const int32_t* image_rows, const Bf16* image_emb, int T, int H, hipStream_t stream) {
     if (T == 0) return;
     hipLaunchKernelGGL(image_splice_kernel, dim3(static_cast<uint32_t>(T)), 256, 0, stream, h, image_rows, image_emb, static_cast<uint32_t>(H));
+}
+
+void launch_hy4_take_rows(
+    const Bf16* table, const int32_t* ids, Bf16* out, int T, int n_rows, int copies, int H, hipStream_t stream) {
+    if (T == 0) return;
+    hipLaunchKernelGGL(
+        take_rows_kernel, dim3(static_cast<uint32_t>(T)), 256, 0, stream, table, ids, out, static_cast<uint32_t>(n_rows),
+        static_cast<uint32_t>(copies), static_cast<uint32_t>(H));
+}
+
+void launch_hy4_swiglu_bf16(const Bf16* gate, const Bf16* up, Bf16* out, size_t n, hipStream_t stream) {
+    if (n == 0u) return;
+    hipLaunchKernelGGL(swiglu_kernel, dim3(static_cast<uint32_t>((n + 255u) / 256u)), 256, 0, stream, gate, up, out, n);
+}
+
+void launch_hy4_add_bf16(Bf16* y, const Bf16* x, size_t n, hipStream_t stream) {
+    if (n == 0u) return;
+    hipLaunchKernelGGL(add_kernel, dim3(static_cast<uint32_t>((n + 255u) / 256u)), 256, 0, stream, y, x, n);
+}
+
+void launch_hy4_argmax(const float* logits, int32_t* ids, int T, int V, hipStream_t stream) {
+    if (T == 0) return;
+    hipLaunchKernelGGL(argmax_kernel, dim3(static_cast<uint32_t>(T)), 256, 0, stream, logits, ids, static_cast<uint32_t>(V));
 }
 
 }

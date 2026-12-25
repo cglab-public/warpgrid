@@ -740,9 +740,50 @@ void test_dfly_logit_correction_and_confidence() {
     check("hy4_dfly_confidence_matches_reference", ok);
 }
 
+void test_row_helpers() {
+    const int rows = 5, H = 300, copies = 4;
+    In table(normal(static_cast<size_t>(rows) * H, 1.0f));
+    const std::vector<int32_t> ids = {3, -1, 0, 5, 4};
+    Buf<int32_t> d_ids(ids);
+    Buf<Bf16> out(ids.size() * copies * H);
+    launch_hy4_take_rows(table.d.d, d_ids.d, out.d, static_cast<int>(ids.size()), rows, copies, H, nullptr);
+    const auto got = In::widen(out.get());
+    bool ok = true;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const int32_t id = ids[i / (static_cast<size_t>(copies) * H)];
+        const float want = id >= 0 && id < rows ? table.h[static_cast<size_t>(id) * H + i % H] : 0.0f;
+        ok = ok && got[i] == want;
+    }
+    check("hy4_take_rows_copies_rows_and_zeroes_ids_outside_the_table", ok);
+
+    const size_t n = 1031;
+    In gate(normal(n, 6.0f)), up(normal(n, 20.0f));
+    Buf<Bf16> act(n);
+    launch_hy4_swiglu_bf16(gate.d.d, up.d.d, act.d, n, nullptr);
+    std::vector<float> want(n), sum(n);
+    for (size_t i = 0; i < n; ++i) {
+        want[i] = gate.h[i] / (1.0f + std::exp(-gate.h[i])) * up.h[i];
+        sum[i] = gate.h[i] + up.h[i];
+    }
+    const bool swiglu = near_ref("swiglu", act, want, 0.01f);
+    launch_hy4_add_bf16(up.d.d, gate.d.d, n, nullptr);
+    check("hy4_swiglu_and_add_match_reference", swiglu && near_ref("add", up.d, sum, 0.01f));
+
+    const int T = 6, V = 1003;
+    auto logits = normal(static_cast<size_t>(T) * V, 1.0f, -20.0f);
+    const std::vector<int32_t> at = {0, 1002, 255, 256, 700, 511};
+    for (int t = 0; t < T; ++t) logits[static_cast<size_t>(t) * V + at[static_cast<size_t>(t)]] = -1.0f;
+    logits[3u * V + 900u] = -1.0f;
+    Buf<float> d_logits(logits);
+    Buf<int32_t> best(T);
+    launch_hy4_argmax(d_logits.d, best.d, T, V, nullptr);
+    check("hy4_argmax_returns_the_lowest_index_of_the_maximum", best.get() == at);
+}
+
 }
 
 int main() {
+    test_row_helpers();
     test_rmsnorm();
     test_linear();
     test_ihc_pre_post_head();
