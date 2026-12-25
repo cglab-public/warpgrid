@@ -11,6 +11,7 @@
 #include "models/qwen4/fitq_weights.hpp"
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -318,6 +319,8 @@ public:
     int dspark_swa_window() const noexcept { return 0; }
     int dspark_kv_capacity() const noexcept { return 0; }
     int prefill_mega_chunk_size() const noexcept { return max_chunk; }
+    /** Most prompt tokens that the server reads between two decode steps while a slot writes; reading them takes less than 3 s. */
+    int prefill_tokens_while_decoding() const noexcept { return std::min(max_chunk, 1024); }
     void set_common_prefix_pages(int) {}
     void set_next_forward_is_prefill(bool) {}
     void set_prefill_tail_remaining(int) {}
