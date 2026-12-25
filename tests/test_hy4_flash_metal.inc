@@ -636,16 +636,78 @@ struct AttnStepParams {
 };
 
 /** Encodes the weights and the product with the values for all rows of `p` in one step. */
-static void encode_attention_step(id<MTLComputeCommandEncoder> enc, AttnStepParams p, const char* type, BufAt q, BufAt keys, BufAt sink, BufAt seen, BufAt out) {
+static void encode_attention_step(id<MTLComputeCommandEncoder> enc, AttnStepParams p, const char* type, BufAt q, BufAt keys, BufAt sink, BufAt seen, BufAt out, id<MTLBuffer> listed = nil) {
     const uint32_t end = p.first_pos + p.rows;
     p.group = 128u;
-    p.span = p.window < p.kv_cap ? (p.window + p.group + 126u) / 64u * 64u : (end + 63u) / 64u * 64u;
+    if (listed == nil) p.span = p.window < p.kv_cap ? (p.window + p.group + 126u) / 64u * 64u : (end + 63u) / 64u * 64u;
     const size_t rows = static_cast<size_t>(p.rows) * p.heads;
     auto weights = g_ctx.buf((rows + 128u) * p.span * 2u), peaks = g_ctx.buf(rows * p.span / 16u), share = g_ctx.buf(rows * 4u);
     std::memset(weights.contents, 0x7E, weights.length);
     const std::string score = "hy4_attn_weights_" + std::to_string(p.stride) + "_" + type, sum = std::string("hy4_attn_values_") + type;
-    encode(enc, g_ctx.pso(score.c_str()), {q, keys, sink, seen, weights, peaks, share}, p, MTLSizeMake(p.heads, (p.rows + 63u) / 64u, 1), 128);
-    encode(enc, g_ctx.pso(sum.c_str()), {weights, keys, share, out}, p, MTLSizeMake(p.rank / 64u, (p.rows + 127u) / 128u, p.heads), 128);
+    encode(enc, g_ctx.pso(score.c_str()), {q, keys, sink, seen, weights, peaks, share, listed != nil ? listed : share}, p, MTLSizeMake(p.heads, (p.rows + 63u) / 64u, 1), 128);
+    encode(enc, g_ctx.pso(sum.c_str()), {weights, keys, share, out, listed != nil ? listed : share}, p, MTLSizeMake(p.rank / 64u, (p.rows + 127u) / 128u, p.heads), 128);
+}
+
+/**
+ * Checks attention over the listed keys of row groups against the kernel for single rows. The second group selects more
+ * keys than a list holds: the steps must leave its rows alone and hand it to the kernel for single rows.
+ */
+static void test_listed_keys_match_single_rows() {
+    Rng rng(91);
+    const uint32_t T = 300, heads = 5, rank = 512, stride = 576, first = 3000, sparse_k = 192, cap = 3328, limit = 1024, words = (first + T + 31u) / 32u;
+    const float scale = 1.0f / 16.0f;
+    std::vector<uint8_t> kv(static_cast<size_t>(cap) * stride);
+    std::vector<float> scales(static_cast<size_t>(cap) * 2u), back(stride);
+    for (size_t r = 0; r < cap; ++r) quantize_kv_row(random_f32(rng, stride, -1.0f, 1.0f).data(), rank, 64, kv.data() + r * stride, scales.data() + r * 2u, back.data());
+    std::vector<int32_t> pos(T), slot(T, 0), topk(static_cast<size_t>(T) * sparse_k, -1);
+    std::iota(pos.begin(), pos.end(), static_cast<int32_t>(first));
+    for (uint32_t t = 0; t < T; ++t) {
+        const uint32_t step = t / 128u == 1u ? 13u : 2u, count = sparse_k - t % 7u;
+        for (uint32_t i = 0; i < count; ++i) topk[static_cast<size_t>(t) * sparse_k + i] = static_cast<int32_t>(first + t - i * step);
+    }
+    const size_t th = static_cast<size_t>(T) * heads, groups = 3;
+    auto b_q = random_bf16(rng, static_cast<size_t>(T + 64u) * heads * stride, -1.0f, 1.0f).buffer();
+    auto b_kv = to_buffer(kv), b_scale = to_buffer(scales), b_topk = to_buffer(topk), b_pos = to_buffer(pos), b_slot = to_buffer(slot);
+    auto b_sink = to_buffer(std::vector<float>{2.0f, -1.0f, 4.0f, 0.0f, 9.0f}), one = g_ctx.buf(th * rank * 2u), all = g_ctx.buf(th * rank * 2u);
+    auto bits = g_ctx.buf(groups * words * 4u), rank_of = g_ctx.buf(groups * words * 4u), list = g_ctx.buf(groups * limit * 4u), found = g_ctx.buf(groups * 4u);
+    auto single = g_ctx.buf(groups * 12u), seen = g_ctx.buf(static_cast<size_t>(T) * (limit / 32u) * 4u), rows = g_ctx.buf(groups * limit * stride * 2u);
+    std::memset(rows.contents, 0x7E, rows.length);
+    std::memset(all.contents, 0x55, all.length);
+    const struct { uint32_t rows, group, sparse_k, words, limit, heads, mask_words; } lp{T, 128u, sparse_k, words, limit, heads, limit / 32u};
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode(enc, g_ctx.pso_const_u32("hy4_mla_attn_sparse_fp8", 0u, 22), {b_q, b_kv, b_scale, b_sink, b_topk, b_pos, b_slot, one},
+               SparseAttnParams{T, heads, rank, 64u, cap, sparse_k, scale}, MTLSizeMake(heads, T, 1), 256);
+        encode(enc, g_ctx.pso("hy4_key_lists"), {b_topk, bits, rank_of, list, found, single}, lp, MTLSizeMake(groups, 1, 1), 256);
+        encode(enc, g_ctx.pso("hy4_listed_key_mask"), {b_topk, bits, rank_of, seen}, lp, MTLSizeMake(T, 1, 1), 256);
+        encode(enc, g_ctx.pso_const_u32("hy4_kv_unpack_listed", 0u, 22), {b_kv, b_scale, list, found, rows}, lp, MTLSizeMake(limit, groups, 1), 32);
+        encode_attention_step(enc, AttnStepParams{T, heads, rank, stride, 0u, 0u, 0u, 2u, limit / 32u, 0u, limit, scale}, "half", b_q, rows, b_sink, seen, all, found);
+    }));
+    const uint32_t* counts = static_cast<const uint32_t*>(found.contents);
+    const uint32_t* direct = static_cast<const uint32_t*>(single.contents);
+    const int32_t* listed = static_cast<const int32_t*>(list.contents);
+    for (uint32_t g = 0; g < groups; ++g) {
+        std::vector<int32_t> want;
+        for (size_t i = static_cast<size_t>(g) * 128u * sparse_k; i < std::min<size_t>(T, (g + 1u) * 128u) * sparse_k; ++i) {
+            if (topk[i] >= 0) want.push_back(topk[i]);
+        }
+        std::sort(want.begin(), want.end());
+        want.erase(std::unique(want.begin(), want.end()), want.end());
+        EXPECT_TRUE(counts[g] == want.size());
+        EXPECT_TRUE((want.size() > limit) == (g == 1u));
+        EXPECT_TRUE(std::equal(want.begin(), want.begin() + static_cast<long>(std::min<size_t>(want.size(), limit)), listed + g * limit));
+        EXPECT_TRUE(direct[g * 3u] == (g == 1u ? heads : 0u) && direct[g * 3u + 1u] == std::min(128u, T - g * 128u) && direct[g * 3u + 2u] == 1u);
+    }
+    const std::vector<float> want = read_bf16(one, th * rank), got = read_bf16(all, th * rank);
+    const uint16_t* raw = static_cast<const uint16_t*>(all.contents);
+    double worst = 0.0;
+    bool untouched = true;
+    for (size_t i = 0; i < th; ++i) {
+        if (i / heads / 128u == 1u) untouched = untouched && std::all_of(raw + i * rank, raw + (i + 1u) * rank, [](uint16_t v) { return v == 0x5555u; });
+        else worst = std::max(worst, rel_l2(got.data() + i * rank, want.data() + i * rank, rank));
+    }
+    printf("  listed keys: worst head row %.2e\n", worst);
+    EXPECT_TRUE(untouched);
+    EXPECT_TRUE(worst < 6.0e-3);
 }
 
 /** Checks the two attention steps against FP64 for a rank, stride and head count of another model. */
@@ -1624,6 +1686,7 @@ static void run_all() {
     run_test("hy4_metal_mla_absorb_q_rope_and_unabsorb_gate", test_mla_absorb_q_rope_and_unabsorb_gate);
     run_test("hy4_metal_mla_tiles_match_single_rows", test_mla_tiles_match_single_rows);
     run_test("hy4_metal_attention_steps_match_fp64", test_attention_steps_match_fp64);
+    run_test("hy4_metal_listed_keys_match_single_rows", test_listed_keys_match_single_rows);
     run_test("hy4_metal_mla_attn_swa_ring_bf16", test_mla_attn_swa_ring_bf16);
     run_test("hy4_metal_mla_attn_sparse_and_dense_fp8", test_mla_attn_sparse_and_dense_fp8);
     run_test("hy4_metal_indexpool_token_key_and_gated_pool", test_indexpool_token_key_and_gated_pool);
