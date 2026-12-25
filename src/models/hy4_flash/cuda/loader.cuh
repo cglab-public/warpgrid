@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ink {
@@ -317,18 +318,75 @@ void Hy4FlashModel::load_engram_layer(const SafetensorsFile& st, int layer_idx, 
     eg.vocab_end = (eg.head_end < total_heads) ? eg.offsets[static_cast<size_t>(eg.head_end)] : running_off;
 
     const TensorMeta& em = st.info(emb_name);
-    eg.fp8_table = (em.dtype == "F8_E4M3");
-    const size_t elem_bytes = eg.fp8_table ? 1u : 2u;
+    const char* env_bf16 = std::getenv("WARPGRID_HY4_ENGRAM_BF16");
+    const bool keep_bf16 = (env_bf16 != nullptr && std::strcmp(env_bf16, "1") == 0);
+    const bool quantize_bf16_to_fp8 = (em.dtype == "BF16") && !keep_bf16;
     const size_t local_rows = static_cast<size_t>(eg.vocab_end - eg.vocab_start);
-    const size_t local_bytes = local_rows * static_cast<size_t>(eg.head_dim) * elem_bytes;
     eg.host_mapped = true;
-    eg.table_ptr = host_pinned_alloc(local_bytes, &eg.table_dev_ptr);
 
-    const size_t base_byte_off = static_cast<size_t>(eg.vocab_start) * static_cast<size_t>(eg.head_dim) * elem_bytes;
-    const size_t chunk_bytes = 64ULL << 20;
-    for (size_t done = 0; done < local_bytes; done += chunk_bytes) {
-        const size_t cur = std::min(chunk_bytes, local_bytes - done);
-        st.pread_nocache_slice(emb_name, base_byte_off + done, static_cast<uint8_t*>(eg.table_ptr) + done, cur);
+    if (quantize_bf16_to_fp8) {
+        eg.fp8_table = true;
+        const size_t fp8_bytes = local_rows * static_cast<size_t>(eg.head_dim);
+        const size_t scale_bytes = local_rows * sizeof(uint16_t);
+        eg.table_ptr = host_pinned_alloc(fp8_bytes, &eg.table_dev_ptr);
+        void* scale_dev_raw = nullptr;
+        eg.table_scale_host = host_pinned_alloc(scale_bytes, &scale_dev_raw);
+        eg.table_scale_dev = static_cast<__nv_bfloat16*>(scale_dev_raw);
+
+        const size_t row_bf16_bytes = static_cast<size_t>(eg.head_dim) * sizeof(uint16_t);
+        const size_t target_chunk_bytes = 64ULL << 20;
+        const size_t chunk_rows = std::max<size_t>(1u, target_chunk_bytes / row_bf16_bytes);
+        const size_t buf_rows = std::min(local_rows, chunk_rows);
+        std::vector<uint16_t> h_bf16_chunk(buf_rows * static_cast<size_t>(eg.head_dim));
+
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t n_threads = std::min<size_t>(8u, std::max<size_t>(1u, hw > 0u ? hw : 4u));
+        const size_t base_byte_off = static_cast<size_t>(eg.vocab_start) * row_bf16_bytes;
+        auto* dst_fp8_base = static_cast<uint8_t*>(eg.table_ptr);
+        auto* dst_scale_base = static_cast<uint16_t*>(eg.table_scale_host);
+
+        for (size_t row_done = 0u; row_done < local_rows; row_done += buf_rows) {
+            const size_t cur_rows = std::min(buf_rows, local_rows - row_done);
+            st.pread_nocache_slice(
+                emb_name, base_byte_off + row_done * row_bf16_bytes,
+                h_bf16_chunk.data(), cur_rows * row_bf16_bytes);
+            uint8_t* chunk_fp8 = dst_fp8_base + row_done * static_cast<size_t>(eg.head_dim);
+            uint16_t* chunk_sc = dst_scale_base + row_done;
+            if (n_threads <= 1u || cur_rows < 4096u) {
+                hy4_flash_ref::engram_quantize_bf16_rows_to_fp8(
+                    h_bf16_chunk.data(), cur_rows, eg.head_dim, chunk_fp8, chunk_sc);
+            } else {
+                const size_t workers = std::min(n_threads, cur_rows);
+                std::vector<std::thread> pool;
+                pool.reserve(workers - 1u);
+                auto run_slice = [&](size_t t) {
+                    const size_t r0 = (cur_rows * t) / workers;
+                    const size_t r1 = (cur_rows * (t + 1u)) / workers;
+                    hy4_flash_ref::engram_quantize_bf16_rows_to_fp8(
+                        h_bf16_chunk.data() + r0 * static_cast<size_t>(eg.head_dim),
+                        r1 - r0, eg.head_dim,
+                        chunk_fp8 + r0 * static_cast<size_t>(eg.head_dim),
+                        chunk_sc + r0);
+                };
+                for (size_t t = 1u; t < workers; ++t) pool.emplace_back(run_slice, t);
+                run_slice(0u);
+                for (auto& th : pool) th.join();
+            }
+        }
+    } else {
+        eg.fp8_table = (em.dtype == "F8_E4M3");
+        eg.table_scale_host = nullptr;
+        eg.table_scale_dev = nullptr;
+        const size_t elem_bytes = eg.fp8_table ? 1u : 2u;
+        const size_t local_bytes = local_rows * static_cast<size_t>(eg.head_dim) * elem_bytes;
+        eg.table_ptr = host_pinned_alloc(local_bytes, &eg.table_dev_ptr);
+
+        const size_t base_byte_off = static_cast<size_t>(eg.vocab_start) * static_cast<size_t>(eg.head_dim) * elem_bytes;
+        const size_t chunk_bytes = 64ULL << 20;
+        for (size_t done = 0u; done < local_bytes; done += chunk_bytes) {
+            const size_t cur = std::min(chunk_bytes, local_bytes - done);
+            st.pread_nocache_slice(emb_name, base_byte_off + done, static_cast<uint8_t*>(eg.table_ptr) + done, cur);
+        }
     }
 
     const int local_cols = eg.local_heads * eg.head_dim;

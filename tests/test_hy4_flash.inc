@@ -717,3 +717,150 @@ static void test_hy4_flash_engram_zero_scale_keeps_gated_signal() {
     for (size_t i = 0; i < res.size(); ++i) max_delta = std::max(max_delta, std::abs(res[i] - g::kResidual[i]));
     assert(max_delta > 0.1f);
 }
+
+static void test_hy4_flash_engram_fp8_onload_edge_cases() {
+    namespace ref = ink::hy4_flash_ref;
+    constexpr int D = 96;
+
+    for (uint32_t b = 0u; b <= 0xFFFFu; ++b) {
+        const float f = ref::bf16_bits_to_f32(static_cast<uint16_t>(b));
+        if (!std::isfinite(f)) continue;
+        const uint8_t fast_code = ref::f32_to_fp8_e4m3fn_fast(f);
+        assert((fast_code & 0x7Fu) != 0x7Fu);
+        const float fast_dec = ref::fp8_e4m3fn_to_f32(fast_code);
+        const uint8_t ref_code = ref::f32_to_fp8_e4m3fn(f);
+        const float ref_dec = ref::fp8_e4m3fn_to_f32(ref_code);
+        const float clamped = std::max(-448.0f, std::min(448.0f, f));
+        assert(std::fabs(std::fabs(clamped - fast_dec) - std::fabs(clamped - ref_dec)) <= 1e-6f);
+    }
+
+    assert(ref::f32_to_fp8_e4m3fn_fast(1.0625f) == 0x38u);
+    assert(ref::f32_to_fp8_e4m3fn_fast(1.1875f) == 0x3Au);
+
+    std::vector<uint16_t> rows(5u * D, 0u);
+    for (int d = 0; d < D; ++d) {
+        rows[1u * D + d] = ref::f32_to_bf16_bits((d % 2 == 0 ? 1.0f : -1.0f) * 1e-6f * static_cast<float>(d + 1));
+        rows[2u * D + d] = ref::f32_to_bf16_bits((d % 2 == 0 ? 1.0f : -1.0f) * 1e-15f * static_cast<float>(d + 1));
+        rows[3u * D + d] = ref::f32_to_bf16_bits((d % 2 == 0 ? 1.0f : -1.0f) * 1e2f * static_cast<float>(d + 1) / static_cast<float>(D));
+        rows[4u * D + d] = ref::f32_to_bf16_bits(static_cast<float>(d - 48) * 0.05f);
+    }
+    rows[4u * D + 0] = 0x7FC0u;
+    rows[4u * D + 1] = 0x7F80u;
+    rows[4u * D + 2] = 0xFF80u;
+
+    std::vector<uint8_t> codes(5u * D, 0xFFu);
+    std::vector<uint16_t> scales(5u, 0xFFFFu);
+    ref::engram_quantize_bf16_rows_to_fp8(rows.data(), 5u, D, codes.data(), scales.data());
+
+    assert(scales[0] == 0u);
+    std::vector<float> deq(D, 1.0f);
+    ref::engram_dequantize_fp8_row(codes.data(), scales[0], D, deq.data());
+    for (int d = 0; d < D; ++d) {
+        assert(codes[d] == 0u);
+        assert(deq[d] == 0.0f);
+    }
+
+    for (size_t r = 1u; r < 5u; ++r) {
+        assert(scales[r] != 0u);
+        const float sc = ref::bf16_bits_to_f32(scales[r]);
+        assert(std::isfinite(sc) && sc > 0.0f);
+        ref::engram_dequantize_fp8_row(codes.data() + r * D, scales[r], D, deq.data());
+        for (int d = 0; d < D; ++d) {
+            assert(std::isfinite(deq[d]));
+        }
+    }
+    assert(codes[4u * D + 0] == 0u);
+    assert(codes[4u * D + 1] == 0u);
+    assert(codes[4u * D + 2] == 0u);
+
+    ref::engram_dequantize_fp8_row(codes.data() + 3u * D, scales[3], D, deq.data());
+    const float peak_src = ref::bf16_bits_to_f32(rows[3u * D + (D - 1)]);
+    assert(std::fabs(deq[D - 1] - peak_src) / std::fabs(peak_src) < 0.02f);
+}
+
+static void test_hy4_flash_engram_fp8_onload_qat_parity_and_memory() {
+    namespace ref = ink::hy4_flash_ref;
+    constexpr int D = 96;
+    constexpr size_t kTotalRows = 128u;
+    constexpr size_t kVocabStart = 37u;
+    constexpr size_t kLocalRows = kTotalRows - kVocabStart;
+
+    std::vector<uint16_t> full_bf16(kTotalRows * D);
+    uint64_t seed = 0x5EED1234ULL;
+    for (size_t r = 0; r < kTotalRows; ++r) {
+        const float row_mag = 0.02f * static_cast<float>((r % 9u) + 1u);
+        for (int d = 0; d < D; ++d) {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            const float u = static_cast<float>(static_cast<int32_t>((seed >> 33u) % 2001u) - 1000) / 1000.0f;
+            full_bf16[r * D + d] = ref::f32_to_bf16_bits(u * row_mag);
+        }
+    }
+
+    std::vector<uint8_t> codes(kLocalRows * D, 0u);
+    std::vector<uint16_t> scales(kLocalRows, 0u);
+    constexpr size_t kChunkRows = 19u;
+    for (size_t done = 0u; done < kLocalRows; done += kChunkRows) {
+        const size_t cur = std::min(kChunkRows, kLocalRows - done);
+        ref::engram_quantize_bf16_rows_to_fp8(
+            full_bf16.data() + (kVocabStart + done) * D, cur, D,
+            codes.data() + done * D, scales.data() + done);
+    }
+
+    std::vector<float> norm_w(D, 1.0f);
+    for (int d = 0; d < D; ++d) norm_w[d] = 0.8f + 0.4f * static_cast<float>(d % 5) / 4.0f;
+
+    auto rmsnorm = [&](const std::vector<float>& x, std::vector<float>& y) {
+        double sq = 0.0;
+        for (int d = 0; d < D; ++d) sq += static_cast<double>(x[d]) * static_cast<double>(x[d]);
+        const float inv = 1.0f / std::sqrt(static_cast<float>(sq / static_cast<double>(D)) + ink::kHy4EngramNormEps);
+        for (int d = 0; d < D; ++d) y[d] = x[d] * inv * norm_w[d];
+    };
+
+    double min_cos = 1.0;
+    float worst_abs_err = 0.0f;
+    float worst_qat_err = 0.0f;
+    std::vector<float> src_f32(D), deq_f32(D), qat_f32(D), norm_src(D), norm_deq(D);
+
+    for (size_t r = 0; r < kLocalRows; ++r) {
+        const uint16_t* row_bf16 = full_bf16.data() + (kVocabStart + r) * D;
+        float amax = 0.0f;
+        for (int d = 0; d < D; ++d) {
+            src_f32[d] = ref::bf16_bits_to_f32(row_bf16[d]);
+            amax = std::max(amax, std::fabs(src_f32[d]));
+        }
+        const float qat_sc_f32 = std::max(amax, 1e-12f) / 448.0f;
+        const uint16_t qat_sc_bits = ref::f32_to_bf16_bits(qat_sc_f32);
+        const float qat_sc = ref::bf16_bits_to_f32(qat_sc_bits);
+        for (int d = 0; d < D; ++d) {
+            qat_f32[d] = ref::fp8_e4m3fn_to_f32(ref::f32_to_fp8_e4m3fn_fast(src_f32[d] / qat_sc_f32)) * qat_sc;
+        }
+        ref::engram_dequantize_fp8_row(codes.data() + r * D, scales[r], D, deq_f32.data());
+        for (int d = 0; d < D; ++d) {
+            worst_qat_err = std::max(worst_qat_err, std::fabs(deq_f32[d] - qat_f32[d]));
+        }
+
+        rmsnorm(src_f32, norm_src);
+        rmsnorm(deq_f32, norm_deq);
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int d = 0; d < D; ++d) {
+            dot += static_cast<double>(norm_src[d]) * static_cast<double>(norm_deq[d]);
+            na += static_cast<double>(norm_src[d]) * static_cast<double>(norm_src[d]);
+            nb += static_cast<double>(norm_deq[d]) * static_cast<double>(norm_deq[d]);
+            worst_abs_err = std::max(worst_abs_err, std::fabs(norm_src[d] - norm_deq[d]));
+        }
+        const double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+        min_cos = std::min(min_cos, cos_sim);
+    }
+
+    assert(worst_qat_err == 0.0f);
+    assert(min_cos > 0.997);
+    assert(worst_abs_err < 0.15f);
+
+    const size_t sample_rows = 330'000'000ULL;
+    const size_t bf16_bytes = ref::engram_table_bytes(sample_rows, D, false);
+    const size_t fp8_bytes = ref::engram_table_bytes(sample_rows, D, true);
+    assert(bf16_bytes == sample_rows * static_cast<size_t>(D) * 2u);
+    assert(fp8_bytes == sample_rows * (static_cast<size_t>(D) + 2u));
+    const double reduction = 1.0 - static_cast<double>(fp8_bytes) / static_cast<double>(bf16_bytes);
+    assert(reduction > 0.48 && reduction < 0.50);
+}

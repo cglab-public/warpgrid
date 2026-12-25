@@ -18391,6 +18391,8 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_engram_gate_value_signed_root", test_hy4_flash_engram_gate_value_signed_root);
     run_test("hy4_flash_engram_norm_epsilon", test_hy4_flash_engram_norm_epsilon);
     run_test("hy4_flash_engram_zero_scale_keeps_gated_signal", test_hy4_flash_engram_zero_scale_keeps_gated_signal);
+    run_test("hy4_flash_engram_fp8_onload_edge_cases", test_hy4_flash_engram_fp8_onload_edge_cases);
+    run_test("hy4_flash_engram_fp8_onload_qat_parity_and_memory", test_hy4_flash_engram_fp8_onload_qat_parity_and_memory);
     run_test("hy4_flash_batch_row_plan_maps_each_row_to_its_slot", test_hy4_flash_batch_row_plan_maps_each_row_to_its_slot);
     run_test("hy4_flash_batch_row_plan_rejects_aliased_and_out_of_range_rows", test_hy4_flash_batch_row_plan_rejects_aliased_and_out_of_range_rows);
     run_test("hy4_flash_batch_partition_respects_row_budget", test_hy4_flash_batch_partition_respects_row_budget);
