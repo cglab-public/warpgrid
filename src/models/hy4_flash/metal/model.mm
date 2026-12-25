@@ -437,6 +437,15 @@ struct Hy4FlashModel::Impl {
         if (!error.empty()) throw std::runtime_error("Hy4Flash: Metal command buffer failed: " + error);
     }
 
+    /** Drops commands that were not committed and waits for the others, so that a failed pass leaves no work behind. */
+    void abandon() {
+        if (enc != nil) [enc endEncoding];
+        enc = nil;
+        cb = nil;
+        for (id<MTLCommandBuffer> c : in_flight) [c waitUntilCompleted];
+        in_flight.clear();
+    }
+
     void bar() {
         if (!serial) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
@@ -974,11 +983,9 @@ struct Hy4FlashModel::Impl {
         return {p, p, p};
     }
 
-    /** Hashes the n-grams of every row and decodes the addressed table rows to BF16. Image rows get no buckets. */
-    void lookup_engrams(const std::vector<Segment>& segments, int T) {
-        if (engram_layers == 0) return;
-        const int heads = cfg.engram_total_heads(), dim = cfg.engram_head_dim();
-        std::vector<const EngramWeights*> tables;
+    /** Hashes the n-grams of every row for all Engram tables. Image rows get no buckets. */
+    void hash_engrams(const std::vector<Segment>& segments, int T) {
+        const int heads = cfg.engram_total_heads();
         int32_t* hashes = static_cast<int32_t*>(b_hash.contents);
         const int32_t* tokens = static_cast<const int32_t*>(b_tok.contents);
         for (const auto& w : layers) {
@@ -1001,28 +1008,33 @@ struct Hy4FlashModel::Impl {
                     dst + static_cast<ptrdiff_t>(s.row) * heads);
             }
             hy4_vision::mask_engram_buckets(tokens, T, heads, vcfg, dst);
-            tables.push_back(&e);
         }
-        const size_t per_table = static_cast<size_t>(T) * static_cast<size_t>(heads);
-        const size_t total = per_table * tables.size(), block = 32u;
+    }
+
+    /** Decodes the hashed rows of Engram tables to BF16. Rows that are not in memory are read from the checkpoint. */
+    void read_engram_rows(const std::vector<const EngramWeights*>& tables, int T) {
+        const size_t dim = static_cast<size_t>(cfg.engram_head_dim()), block = 32u;
+        const size_t per_table = static_cast<size_t>(T) * static_cast<size_t>(cfg.engram_total_heads()), total = per_table * tables.size();
+        const int32_t* hashes = static_cast<const int32_t*>(b_hash.contents);
         uint16_t* out = static_cast<uint16_t*>(b_eg_rows.contents);
         const EngramWeights* const* table = tables.data();
         dispatch_apply((total + block - 1u) / block, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t b) {
             for (size_t i = b * block; i < std::min(total, (b + 1u) * block); ++i) {
-                uint16_t* row = out + i * static_cast<size_t>(dim);
-                const int32_t h = hashes[i];
+                const EngramWeights& e = *table[i / per_table];
+                const size_t at = static_cast<size_t>(e.order) * per_table + i % per_table;
+                uint16_t* row = out + at * dim;
+                const int32_t h = hashes[at];
                 if (h < 0) {
-                    std::memset(row, 0, static_cast<size_t>(dim) * sizeof(uint16_t));
+                    std::memset(row, 0, dim * sizeof(uint16_t));
                     continue;
                 }
-                const EngramWeights& e = *table[i / per_table];
                 const float scale = fitq2::f16_to_f32(fitq2::load_u16_unaligned(e.scales, static_cast<size_t>(h)));
                 uint16_t values[16];
                 for (int v = 0; v < 16; ++v) values[v] = fitq2::f32_to_bf16_rn(static_cast<float>(v - 8) * scale);
-                const uint8_t* q = e.rows + static_cast<size_t>(h) * static_cast<size_t>(dim / 2);
-                for (int d = 0; d < dim / 2; ++d) {
-                    row[2 * d] = values[q[d] & 15u];
-                    row[2 * d + 1] = values[q[d] >> 4u];
+                const uint8_t* q = e.rows + static_cast<size_t>(h) * (dim / 2u);
+                for (size_t d = 0; d < dim / 2u; ++d) {
+                    row[2u * d] = values[q[d] & 15u];
+                    row[2u * d + 1u] = values[q[d] >> 4u];
                 }
             }
         });
@@ -1315,8 +1327,23 @@ struct Hy4FlashModel::Impl {
             st.run_len = s.len;
             st.run_pos = s.pos;
         }
-        lookup_engrams(segments, T);
+        hash_engrams(segments, T);
+        const bool ahead = T > kMaxRows;
+        if (!ahead) {
+            std::vector<const EngramWeights*> tables;
+            for (const auto& w : layers) {
+                if (w.engram.present) tables.push_back(&w.engram);
+            }
+            read_engram_rows(tables, T);
+        }
 
+        struct Unwind {
+            Impl& m;
+            bool done = false;
+            ~Unwind() {
+                if (!done) m.abandon();
+            }
+        } unwind{*this};
         const int H = cfg.hidden_size, hc = cfg.hc_mult;
         begin();
         run(pso("hy4_embed_ihc_bf16"), {b_tok, embed, b_res}, EmbedParams{u(T), u(hc), u(H), u(cfg.vocab_size)}, g(T), 256);
@@ -1334,6 +1361,11 @@ struct Hy4FlashModel::Impl {
         stage("embed");
         for (size_t l = 0; l < layers.size(); ++l) {
             const LayerWeights& w = layers[l];
+            if (w.engram.present && ahead) {
+                commit();
+                read_engram_rows({&w.engram}, T);
+                begin();
+            }
             if (w.engram.present) encode_engram(w.engram, T);
             encode_ihc_pre(w.hc_attn, w.attn.input_norm, T);
             bar();
@@ -1378,6 +1410,7 @@ struct Hy4FlashModel::Impl {
             stage("head");
         }
         finish();
+        unwind.done = true;
     }
 
     /** Keeps `accepted + 1` rows of the last pass over a slot and saves the draft context of its last kept row. */
