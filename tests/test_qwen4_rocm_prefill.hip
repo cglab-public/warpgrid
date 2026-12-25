@@ -1,11 +1,41 @@
 // Model-level regression for the single-slot gfx1100 streaming prefill path.
 #include "models/qwen4/rocm/model.hpp"
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+
+// The last forward is a one-token continuation. Check all 16 head rows
+// against the external file, including the history across the chunk boundary.
+static bool check_bf16_rows(const ink::Qwen4Model& model, const std::vector<int32_t>& tokens) {
+    if (!model.ngram_bf16 || !model.ple_nvme_enabled || model.ngram_row_bytes() != 256) return false;
+    const auto& ple = model.layers.at(model.cfg.ple_layer_ids.back() - 1).ple;
+    if (!ple.present || ple.d_staged) return false;
+    std::array<uint16_t, 16 * 128> actual;
+    if (hipMemcpy(actual.data(), model.d_ple_emb, sizeof(actual), hipMemcpyDeviceToHost) != hipSuccess)
+        return false;
+    // The test prompt never contains EOS. Each head uses a bigram or trigram.
+    for (int h = 0; h < 16; ++h) {
+        uint64_t hash = 0;
+        for (int j = 0; j < (h < 8 ? 2 : 3); ++j)
+            hash ^= uint64_t(tokens[tokens.size() - 1 - j]) * uint64_t(ple.h_mult[j]);
+        const auto vocab = ple.h_head_vs[h];
+        const auto row = ple.h_head_off[h] + (std::bit_cast<int64_t>(hash) % vocab + vocab) % vocab;
+        std::array<uint16_t, 128> expected;
+        model.ngram_bf16->pread_slice(ple.shard_names.at(row / ple.rows_per_shard),
+                                      (row % ple.rows_per_shard) * sizeof(expected),
+                                      expected.data(), sizeof(expected));
+        if (!std::equal(expected.begin(), expected.end(), actual.begin() + h * 128)) {
+            std::fprintf(stderr, "FAIL BF16 n-gram head %d\n", h);
+            return false;
+        }
+    }
+    return true;
+}
 
 int main(int argc, char** argv) {
     // Capture the logits of a short prompt for byte comparisons between
@@ -100,6 +130,12 @@ int main(int argc, char** argv) {
                          i / model.cfg.vocab_size, i % model.cfg.vocab_size, ref[i], got[i]);
             return 1;
         }
+    }
+    if (const char* path = std::getenv("WARPGRID_Q4_NGRAM_BF16"); path && *path) {
+        if (!check_bf16_rows(model, tokens)) return 1;
+        std::printf("PASS BF16 n-grams, 2048 device values match the original table bit for bit\n");
+    } else if (model.ngram_bf16 || model.ngram_row_bytes() != 128) {
+        return 1;
     }
     std::printf("PASS gfx1100 streamed prefill, %zu finite bit-exact logits\n", got.size());
     if (!prefix) return 0;
