@@ -13,6 +13,9 @@ using Bf16 = __hip_bfloat16;
 /** Rows of one head that one score or value group handles. */
 constexpr uint32_t kRunRows = 64u;
 
+/** Heads that read one tile of keys or values together, one wave each. */
+constexpr uint32_t kRunHeads = 4u;
+
 /** Keys of a run, unpacked without their scales: `keys[n, stride]`, `values[d, n]`, the latent scales, and the factors that finish a score. */
 struct RunKeys {
     Bf16* keys;
@@ -55,7 +58,7 @@ __global__ __launch_bounds__(32) void run_unpack_kernel(
     }
 }
 
-/** Arguments of one group of rows `[first_row, first_row + rows)` of a run of `T` rows, for all heads. */
+/** Arguments of one group of rows `[first_row, first_row + rows)` of a run of `T` rows; its scores and weights are `[heads, rows, ld_keys]`. */
 struct RunArgs {
     const Bf16* q;
     RunKeys k;
@@ -63,48 +66,39 @@ struct RunArgs {
     Bf16* weights;
     Bf16* out;
     const float* sink;
-    uint32_t T, heads, kv_rank, rope_dim, ld_out, first_row, rows, first_key, n_keys;
+    uint32_t T, heads, kv_rank, rope_dim, ld_out, first_row, rows, first_key, n_keys, ld_keys;
     int32_t run_pos, key_pos, window;
     float softmax_scale;
 };
 
-__device__ __forceinline__ Bf16x16 load_row16(const Bf16* p) { return load_bf16x16(p, 16u); }
-
-/** Scores 64 rows of one head against 64 keys. */
-__global__ __launch_bounds__(32) void run_score_kernel(const RunArgs a) {
+/** Scores up to 64 rows of `kRunHeads` heads against 64 keys. */
+__global__ __launch_bounds__(kRunHeads * 32) void run_score_kernel(const RunArgs a) {
     constexpr uint32_t kBlocks = kRunRows / 16u;
     constexpr uint32_t kColumns = 4u;
+    __shared__ uint4 s_w[2][kRunHeads][kColumns][16][2];
     const uint32_t row = threadIdx.x & 15u;
-    const uint32_t half = threadIdx.x >> 4u;
+    const uint32_t half = (threadIdx.x >> 4u) & 1u;
     const uint32_t stride = a.kv_rank + a.rope_dim;
-    const uint32_t h = blockIdx.y;
-    const uint32_t r0 = blockIdx.z * kRunRows;
+    const uint32_t h = blockIdx.y * kRunHeads + (threadIdx.x >> 5u);
     const uint32_t n0 = blockIdx.x * 16u * kColumns;
-    const Bf16* q = a.q + (static_cast<size_t>(h) * a.T + a.first_row + r0 + row) * stride;
-    const Bf16* keys = a.k.keys + static_cast<size_t>(a.first_key + n0 + row) * stride;
+    const bool active = h < a.heads;
+    const Bf16* q = a.q + (static_cast<size_t>(h) * a.T + a.first_row) * stride;
+    const Bf16* keys = a.k.keys + static_cast<size_t>(a.first_key + n0) * stride;
+    uint32_t row_at[kBlocks];
+#pragma unroll
+    for (uint32_t i = 0u; i < kBlocks; ++i) row_at[i] = min(16u * i + row, a.rows - 1u) * stride * 2u;
     F32x8 acc[kBlocks][kColumns] = {};
-    for (uint32_t d = 0u; d < stride; d += 16u) {
-        if (d == a.kv_rank) {
-#pragma unroll
-            for (uint32_t j = 0u; j < kColumns; ++j) {
-                const uint32_t n = n0 + 16u * j + row;
-                const float ratio = n < a.n_keys ? a.k.ratio[a.first_key + n] : 0.0f;
-#pragma unroll
-                for (uint32_t i = 0u; i < kBlocks; ++i) acc[i][j] *= ratio;
-            }
-        }
-        Bf16x16 x[kBlocks];
-#pragma unroll
-        for (uint32_t i = 0u; i < kBlocks; ++i) {
-            x[i] = r0 + 16u * i + row < a.rows ? load_row16(q + static_cast<size_t>(16u * i) * stride + d) : Bf16x16{};
-        }
+    shared_weights_product<false>(s_w, keys, stride, a.n_keys - n0, stride / 16u, q, row_at, acc, active, [&](uint32_t step) {
+        if (16u * step != a.kv_rank) return;
 #pragma unroll
         for (uint32_t j = 0u; j < kColumns; ++j) {
-            const Bf16x16 w = n0 + 16u * j + row < a.n_keys ? load_row16(keys + static_cast<size_t>(16u * j) * stride + d) : Bf16x16{};
+            const uint32_t n = n0 + 16u * j + row;
+            const float ratio = n < a.n_keys ? a.k.ratio[a.first_key + n] : 0.0f;
 #pragma unroll
-            for (uint32_t i = 0u; i < kBlocks; ++i) acc[i][j] = wmma16(x[i], w, acc[i][j]);
+            for (uint32_t i = 0u; i < kBlocks; ++i) acc[i][j] *= ratio;
         }
-    }
+    });
+    if (!active) return;
 #pragma unroll
     for (uint32_t j = 0u; j < kColumns; ++j) {
         const uint32_t n = n0 + 16u * j + row;
@@ -114,8 +108,8 @@ __global__ __launch_bounds__(32) void run_score_kernel(const RunArgs a) {
         for (uint32_t i = 0u; i < kBlocks; ++i) {
 #pragma unroll
             for (uint32_t e = 0u; e < 8u; ++e) {
-                const uint32_t r = r0 + 16u * i + 2u * e + half;
-                if (r < a.rows) a.scores[(static_cast<size_t>(h) * a.rows + r) * a.n_keys + n] = acc[i][j][e] * scale;
+                const uint32_t r = 16u * i + 2u * e + half;
+                if (r < a.rows) a.scores[(static_cast<size_t>(h) * a.rows + r) * a.ld_keys + n] = acc[i][j][e] * scale;
             }
         }
     }
@@ -129,7 +123,7 @@ __global__ __launch_bounds__(32) void run_softmax_kernel(const RunArgs a) {
     const int32_t pos = a.run_pos + static_cast<int32_t>(a.first_row + r);
     const uint32_t end = static_cast<uint32_t>(pos + 1 - a.key_pos);
     const uint32_t begin = static_cast<uint32_t>(max(a.window > 0 ? pos + 1 - a.window : 0, 0) - a.key_pos);
-    const size_t at = (static_cast<size_t>(h) * a.rows + r) * a.n_keys;
+    const size_t at = (static_cast<size_t>(h) * a.rows + r) * a.ld_keys;
     const float* p = a.scores + at;
     uint16_t* w = reinterpret_cast<uint16_t*>(a.weights + at);
     const float base = a.sink != nullptr ? a.sink[h] : -INFINITY;
@@ -150,41 +144,33 @@ __global__ __launch_bounds__(32) void run_softmax_kernel(const RunArgs a) {
     }
 }
 
-/** Sums 64 latent channels of the values for 64 rows of one head. */
-__global__ __launch_bounds__(32) void run_value_kernel(const RunArgs a) {
+/** Sums 64 latent channels of the values for up to 64 rows of `kRunHeads` heads. */
+__global__ __launch_bounds__(kRunHeads * 32) void run_value_kernel(const RunArgs a) {
     constexpr uint32_t kBlocks = kRunRows / 16u;
     constexpr uint32_t kColumns = 4u;
+    __shared__ uint4 s_w[2][kRunHeads][kColumns][16][2];
     const uint32_t row = threadIdx.x & 15u;
-    const uint32_t half = threadIdx.x >> 4u;
-    const uint32_t h = blockIdx.y;
-    const uint32_t r0 = blockIdx.z * kRunRows;
+    const uint32_t half = (threadIdx.x >> 4u) & 1u;
+    const uint32_t h = blockIdx.y * kRunHeads + (threadIdx.x >> 5u);
     const uint32_t d0 = blockIdx.x * 16u * kColumns;
-    const Bf16* weights = a.weights + (static_cast<size_t>(h) * a.rows + r0 + row) * a.n_keys;
-    const Bf16* values = a.k.values + static_cast<size_t>(d0 + row) * a.k.n + a.first_key;
+    const bool active = h < a.heads;
+    const Bf16* weights = a.weights + static_cast<size_t>(h) * a.rows * a.ld_keys;
+    const Bf16* values = a.k.values + static_cast<size_t>(d0) * a.k.n + a.first_key;
+    uint32_t row_at[kBlocks];
+#pragma unroll
+    for (uint32_t i = 0u; i < kBlocks; ++i) row_at[i] = min(16u * i + row, a.rows - 1u) * a.ld_keys * 2u;
     F32x8 acc[kBlocks][kColumns] = {};
-    for (uint32_t n = 0u; n < a.n_keys; n += 16u) {
-        Bf16x16 x[kBlocks];
+    shared_weights_product<false>(s_w, values, a.k.n, a.kv_rank - d0, a.n_keys / 16u, weights, row_at, acc, active, [](uint32_t) {});
+    if (!active) return;
 #pragma unroll
-        for (uint32_t i = 0u; i < kBlocks; ++i) {
-            x[i] = r0 + 16u * i + row < a.rows ? load_row16(weights + static_cast<size_t>(16u * i) * a.n_keys + n) : Bf16x16{};
-        }
+    for (uint32_t i = 0u; i < kBlocks; ++i) {
 #pragma unroll
-        for (uint32_t j = 0u; j < kColumns; ++j) {
-            const Bf16x16 w = load_row16(values + static_cast<size_t>(16u * j) * a.k.n + n);
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t r = 16u * i + 2u * e + half;
+            if (r >= a.rows) break;
+            Bf16* y = a.out + static_cast<size_t>(a.first_row + r) * a.ld_out + h * a.kv_rank + d0 + row;
 #pragma unroll
-            for (uint32_t i = 0u; i < kBlocks; ++i) acc[i][j] = wmma16(x[i], w, acc[i][j]);
-        }
-    }
-#pragma unroll
-    for (uint32_t j = 0u; j < kColumns; ++j) {
-        const uint32_t d = d0 + 16u * j + row;
-#pragma unroll
-        for (uint32_t i = 0u; i < kBlocks; ++i) {
-#pragma unroll
-            for (uint32_t e = 0u; e < 8u; ++e) {
-                const uint32_t r = r0 + 16u * i + 2u * e + half;
-                if (r < a.rows) store_bf16(a.out + static_cast<size_t>(a.first_row + r) * a.ld_out + h * a.kv_rank + d, acc[i][j][e]);
-            }
+            for (uint32_t j = 0u; j < kColumns; ++j) store_bf16(y + 16u * j, acc[i][j][e]);
         }
     }
 }
@@ -245,17 +231,18 @@ void launch_hy4_mla_attn_run(
         size_t floats = 0u;
         for (a.rows = std::min(kRunRows, a.T - r); a.rows > 0u; a.rows /= 2u) {
             a.n_keys = (static_cast<uint32_t>(run_pos + static_cast<int>(r + a.rows) - a.key_pos) + 15u) & ~15u;
-            floats = static_cast<size_t>(a.heads) * a.rows * a.n_keys;
+            a.ld_keys = a.n_keys % 64u == 0u ? a.n_keys + 16u : a.n_keys;
+            floats = static_cast<size_t>(a.heads) * a.rows * a.ld_keys;
             if (floats + floats / 2u <= scores_floats) break;
         }
         if (a.rows == 0u) throw std::invalid_argument("Hy4Flash ROCm: attention score scratch is too small");
         a.weights = reinterpret_cast<Bf16*>(scores + floats);
-        const uint32_t blocks = (a.rows + kRunRows - 1u) / kRunRows;
-        hipLaunchKernelGGL(run_score_kernel, dim3((a.n_keys + 63u) / 64u, a.heads, blocks), 32, 0, stream, a);
+        const uint32_t groups = (a.heads + kRunHeads - 1u) / kRunHeads;
+        hipLaunchKernelGGL(run_score_kernel, dim3((a.n_keys + 63u) / 64u, groups), kRunHeads * 32u, 0, stream, a);
         stage("run_score");
         hipLaunchKernelGGL(run_softmax_kernel, dim3(a.rows, a.heads), 32, 0, stream, a);
         stage("run_softmax");
-        hipLaunchKernelGGL(run_value_kernel, dim3(a.kv_rank / 64u, a.heads, blocks), 32, 0, stream, a);
+        hipLaunchKernelGGL(run_value_kernel, dim3(a.kv_rank / 64u, groups), kRunHeads * 32u, 0, stream, a);
         stage("run_value");
     }
 }

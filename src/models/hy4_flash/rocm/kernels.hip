@@ -149,51 +149,18 @@ __global__ __launch_bounds__(32) void gemm_kernel(const GemmArgs a) {
 }
 
 /**
- * Does the work of `gemm_kernel` for `kWaves * kBlocks * 16` BF16 rows while reading the weights once, and gives the same bits. Each wave
- * loads every `kWaves`-th block of 16 input channels into shared memory and multiplies its own rows by all of them. `kTransposed`
- * weights are stored as `[K, N]`. `K` is a multiple of 16 and `N` one of `16 * kColumns`.
+ * Does the work of `gemm_kernel` for `kWaves * kBlocks * 16` BF16 rows while reading the weights once, and gives the same bits.
+ * `kTransposed` weights are stored as `[K, N]`. `K` is a multiple of 16 and `N` one of `16 * kColumns`.
  */
 template <uint32_t kWaves, uint32_t kBlocks, uint32_t kColumns, bool kTransposed>
 __global__ __launch_bounds__(kWaves * 32) void gemm_shared_kernel(const GemmArgs a) {
     __shared__ uint4 s_w[2][kWaves][kColumns][16][2];
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t wave = threadIdx.x >> 5u;
-    const uint32_t row = lane & 15u;
-    const uint32_t half = lane >> 4u;
+    const uint32_t row = threadIdx.x & 15u;
+    const uint32_t half = (threadIdx.x >> 4u) & 1u;
     const uint32_t n0 = blockIdx.x * 16u * kColumns;
     const uint32_t group_m0 = blockIdx.y * kWaves * 16u * kBlocks;
-    const uint32_t m0 = group_m0 + wave * 16u * kBlocks;
-    const uint32_t steps = a.K / 16u;
-    const uint32_t phases = (steps + kWaves - 1u) / kWaves;
-    const Bf16* w = static_cast<const Bf16*>(a.w) + a.batch_w * blockIdx.z;
-    uint4 ahead[kColumns] = {};
-    const auto fetch = [&](uint32_t phase) {
-        const uint32_t k = (phase * kWaves + wave) * 16u;
-        if (k >= a.K) return;
-#pragma unroll
-        for (uint32_t j = 0u; j < kColumns; ++j) {
-            const uint32_t n = n0 + 16u * j;
-            const size_t at = kTransposed ? static_cast<size_t>(k + row) * a.ldw + n + 8u * half
-                                          : static_cast<size_t>(n + row) * a.ldw + k + 8u * half;
-            ahead[j] = *reinterpret_cast<const uint4*>(w + at);
-        }
-    };
-    const auto share = [&](uint32_t phase) {
-        if (phase * kWaves + wave >= steps) return;
-#pragma unroll
-        for (uint32_t j = 0u; j < kColumns; ++j) {
-            if constexpr (kTransposed) {
-                const uint32_t v[4] = {ahead[j].x, ahead[j].y, ahead[j].z, ahead[j].w};
-#pragma unroll
-                for (uint32_t i = 0u; i < 8u; ++i) {
-                    reinterpret_cast<uint16_t*>(s_w[phase & 1u][wave][j][8u * half + i])[row] =
-                        static_cast<uint16_t>(v[i >> 1u] >> (16u * (i & 1u)));
-                }
-            } else {
-                s_w[phase & 1u][wave][j][row][half] = ahead[j];
-            }
-        }
-    };
+    const uint32_t m0 = group_m0 + (threadIdx.x >> 5u) * 16u * kBlocks;
+    const Bf16* w = static_cast<const Bf16*>(a.w) + a.batch_w * blockIdx.z + static_cast<size_t>(n0) * (kTransposed ? 1u : a.ldw);
     const Bf16* x = static_cast<const Bf16*>(a.x) + a.batch_x * blockIdx.z + static_cast<size_t>(group_m0) * a.ldx;
     uint32_t row_at[kBlocks];
 #pragma unroll
@@ -201,31 +168,7 @@ __global__ __launch_bounds__(kWaves * 32) void gemm_shared_kernel(const GemmArgs
         row_at[i] = (min(m0 + 16u * i + row, a.M - 1u) - group_m0) * static_cast<uint32_t>(a.ldx) * 2u;
     }
     F32x8 acc[kBlocks][kColumns] = {};
-    fetch(0u);
-    share(0u);
-    fetch(1u);
-    for (uint32_t phase = 0u; phase < phases; ++phase) {
-        __syncthreads();
-        if (phase + 1u < phases) {
-            share(phase + 1u);
-            fetch(phase + 2u);
-        }
-        if (m0 >= a.M) continue;
-        for (uint32_t s = 0u; s < kWaves; ++s) {
-            const uint32_t step = phase * kWaves + s;
-            if (step >= steps) break;
-            Bf16x16 xs[kBlocks];
-#pragma unroll
-            for (uint32_t i = 0u; i < kBlocks; ++i) xs[i] = load_row16<Bf16x16>(x + 16u * step, row_at[i]);
-#pragma unroll
-            for (uint32_t j = 0u; j < kColumns; ++j) {
-                const uint4* q = s_w[phase & 1u][s][j][row];
-                const Bf16x16 ws = __builtin_bit_cast(Bf16x16, (RowWords{q[0], q[1]}));
-#pragma unroll
-                for (uint32_t i = 0u; i < kBlocks; ++i) acc[i][j] = wmma16(xs[i], ws, acc[i][j]);
-            }
-        }
-    }
+    shared_weights_product<kTransposed>(s_w, w, a.ldw, a.N - n0, a.K / 16u, x, row_at, acc, m0 < a.M, [](uint32_t) {});
     if (m0 >= a.M) return;
 #pragma unroll
     for (uint32_t i = 0u; i < kBlocks; ++i) {
