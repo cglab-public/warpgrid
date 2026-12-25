@@ -134,8 +134,8 @@ void check_prefill(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, i
     }
 }
 
-/** Writes the ids, the streams after every layer and the last logits of one pass for the reference script. */
-void trace(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, const fs::path& dir) {
+/** Writes the ids, the streams after every layer and the last logits of passes of `step` tokens for the reference script. */
+void trace(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, const fs::path& dir, int step) {
     fs::remove_all(dir);
     fs::create_directories(dir);
     write_file(dir / "ids.i32", ids.data(), ids.size());
@@ -146,7 +146,8 @@ void trace(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, const fs:
     });
     std::vector<float> logits;
     model.reset_cache(0);
-    model.forward_logits(ids.data(), static_cast<int>(ids.size()), 0, logits, 0);
+    const int n = static_cast<int>(ids.size());
+    for (int at = 0; at < n; at += step) model.forward_logits(ids.data() + at, std::min(step, n - at), at, logits, 0);
     model.set_layer_sink({});
     write_file(dir / "logits.f32", logits.data(), logits.size());
 }
@@ -210,8 +211,33 @@ std::vector<int32_t> answer(ink::Hy4FlashModel& model, const ink::Tokenizer& tok
 }
 
 /**
+ * Logs the two candidate logits at token `at` after decoding one by one and after a prefill of `split` tokens plus one
+ * block. Returns true for a near tie: logits within 12% and both gaps below the largest logit difference and 0.5.
+ */
+bool near_tie(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, int prompt, int split, int at, int32_t other) {
+    std::vector<float> one, block;
+    model.reset_cache(1);
+    model.forward_logits(ids.data(), prompt, 0, one, 1);
+    for (int32_t pos = prompt; pos < at; ++pos) {
+        const int32_t slot = 1;
+        model.forward_batch_decode_logits(&ids[static_cast<size_t>(pos)], &slot, &pos, 1, one);
+    }
+    model.reset_cache(1);
+    model.forward_logits(ids.data(), split, 0, block, 1);
+    if (at > split) model.forward_logits(ids.data() + split, at - split, split, block, 1);
+    double worst = 0.0;
+    for (size_t i = 0; i < one.size(); ++i) worst = std::max(worst, std::fabs(static_cast<double>(one[i]) - block[i]));
+    const size_t a = static_cast<size_t>(ids[static_cast<size_t>(at)]), b = static_cast<size_t>(other);
+    printf("  token %d: %zu or %zu; decode %.4f / %.4f (gap %.4f), prefill %.4f / %.4f (gap %.4f); logits differ by %.4f relative, %.4f at most\n",
+           at, a, b, one[a], one[b], one[a] - one[b], block[a], block[b], block[a] - block[b], relative_error(block, one), worst);
+    const double limit = std::min(worst, 0.5);
+    return relative_error(block, one) < 0.12 && std::fabs(one[a] - one[b]) < limit && std::fabs(block[a] - block[b]) < limit;
+}
+
+/**
  * Repeats a greedy answer with drafting, checks that the tokens are the same and returns the mean accepted drafts per
- * step. With `fresh`, every step drafts from a new prefill of the committed tokens instead of the running state.
+ * step. With `fresh`, every step drafts from a new prefill of the committed tokens instead of the running state, and a
+ * near tie between prefill and decode may change a token; the step then ends before it.
  */
 double check_drafting(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, int prompt, bool fresh) {
     const int n = static_cast<int>(ids.size()), k = model.draft_k;
@@ -231,7 +257,13 @@ double check_drafting(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids
         model.forward_verify_greedy(block.data(), k + 1, pos, out.data(), 0);
         int a = 0;
         while (a < k && out[static_cast<size_t>(a)] == block[static_cast<size_t>(a) + 1u]) ++a;
-        for (int i = 1; i <= a && pos + i < n; ++i) same = same && block[static_cast<size_t>(i)] == ids[static_cast<size_t>(pos + i)];
+        for (int i = 1; i <= a + 1 && pos + i < n && same; ++i) {
+            const int32_t token = out[static_cast<size_t>(i) - 1u];
+            if (token == ids[static_cast<size_t>(pos + i)]) continue;
+            same = near_tie(model, ids, prompt, pos, pos + i, token) && fresh;
+            out[static_cast<size_t>(i) - 1u] = ids[static_cast<size_t>(pos + i)];
+            a = i - 1;
+        }
         next = out[static_cast<size_t>(a)];
         pos += a + 1;
         accepted += a;
@@ -244,15 +276,34 @@ double check_drafting(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids
     return mean;
 }
 
+/** Prints the GPU time per stage of passes over one and over eight tokens. */
+void profile_steps(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids) {
+    const int first = static_cast<int>(ids.size()) / 2;
+    for (const int T : {1, 8}) {
+        for (int run = 0; run < 3; ++run) {
+            std::vector<int32_t> out(static_cast<size_t>(T));
+            model.reset_cache(0);
+            model.forward_and_greedy(ids.data(), first, 0, 0);
+            model.profile_stages = true;
+            model.reset_profile();
+            for (int i = 0; i < 8; ++i) model.forward_verify_greedy(ids.data() + first + i, T, first + i, out.data(), 0);
+            fprintf(stderr, "stage times of 8 passes over %d tokens, run %d\n", T, run);
+            model.print_profile();
+            model.profile_stages = false;
+            model.reset_profile();
+        }
+    }
+}
+
 }
 
 /**
  * Opt-in checks with the real checkpoint. `WARPGRID_HY4_MODEL` names the model directory, `WARPGRID_HY4_VIT_REF` a
  * directory of vision reference files, `WARPGRID_HY4_CHATS` a directory of chat requests, `WARPGRID_HY4_TEXT` a text
  * file to score, `WARPGRID_HY4_ANSWERS` an output directory for token ids and top-10 logits of each answer, and
- * `WARPGRID_HY4_TRACE` an output directory for layer traces of the first chat and of 3000 tokens of the text.
- * `WARPGRID_HY4_KV=bf16` stores the KV cache in BF16 and `WARPGRID_HY4_DRAFT` repeats each answer with drafting. Unset
- * paths skip their checks.
+ * `WARPGRID_HY4_TRACE` an output directory for layer traces of the first chat, in one pass and in passes of 8 tokens, and of 3000 tokens of the text.
+ * `WARPGRID_HY4_KV=bf16` stores the KV cache in BF16 and `WARPGRID_HY4_DRAFT` repeats each answer with drafting.
+ * `WARPGRID_HY4_STAGES` prints GPU stage times. Unset paths skip their checks.
  */
 int main() {
     const std::string dir = env("WARPGRID_HY4_MODEL"), refs = env("WARPGRID_HY4_VIT_REF"), chats = env("WARPGRID_HY4_CHATS");
@@ -279,15 +330,19 @@ int main() {
                     const int prompt = static_cast<int>(tok.encode_chat(json::parse(read_file(path))).size());
                     for (const bool fresh : {false, true}) check_drafting(model, ids, prompt, fresh);
                 }
+                if (first && !env("WARPGRID_HY4_STAGES").empty()) profile_steps(model, ids);
                 if (first) check_prefill(model, ids, static_cast<int>(ids.size()) / 2);
-                if (first && !trace_dir.empty()) trace(model, ids, fs::path(trace_dir) / "chat");
+                if (first && !trace_dir.empty()) {
+                    trace(model, ids, fs::path(trace_dir) / "chat", model.max_chunk);
+                    trace(model, ids, fs::path(trace_dir) / "chat_small", 8);
+                }
                 first = false;
             }
         }
         if (!text.empty()) {
             const auto ids = tok.encode(read_file(text), false);
             if (!trace_dir.empty() && ids.size() >= 3000u) {
-                trace(model, std::vector<int32_t>(ids.begin(), ids.begin() + 3000), fs::path(trace_dir) / "text");
+                trace(model, std::vector<int32_t>(ids.begin(), ids.begin() + 3000), fs::path(trace_dir) / "text", 3000);
             }
             for (const size_t n : {600u, 3000u, 9000u}) {
                 if (ids.size() >= n) check_prefill(model, std::vector<int32_t>(ids.begin(), ids.begin() + static_cast<ptrdiff_t>(n)), static_cast<int>(n) - 300);

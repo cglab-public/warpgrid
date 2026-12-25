@@ -940,6 +940,70 @@ static void test_fitq2_moe_clamped_swiglu_parity() {
     }));
     EXPECT_TRUE(rel_l2(read_bf16(out[0], want.size()), want) < 1e-2);
     EXPECT_TRUE(rel_l2(read_bf16(out[1], want.size()), want) < 1e-2);
+
+    auto p_each = g_ctx.pso("fitq2_qwen4_moe_dn_unrot128_weighted_f32");
+    auto p_sum = g_ctx.pso("fitq_qwen4_moe_reduce_only_bf16");
+    auto b_each = g_ctx.buf(static_cast<size_t>(T) * K_top * D * sizeof(float)), b_sum = g_ctx.buf(want.size() * sizeof(uint16_t));
+    struct { uint32_t T; uint32_t K_top; uint32_t D; uint32_t dn_rot_out; } sum{T, K_top, D, 0u};
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode(enc, p_each,
+               {act[0], b_ids, to_buffer(weights), b_descs, to_buffer(ex.dn_streams), to_buffer(ex.dn_srow), b_dn_signs, b_each},
+               MoeDnParams{T, K_top, D, inter, 1u}, MTLSizeMake(D / 128u, T * K_top, 1), 256);
+        encode(enc, p_sum, {b_each, b_sum}, sum, MTLSizeMake(1, T, 1), 128);
+    }));
+    EXPECT_TRUE(rel_l2(read_bf16(b_sum, want.size()), want) < 1e-2);
+}
+
+/**
+ * Compares the down projection that sums experts inside one threadgroup with the one that runs each expert on its own.
+ * Rows use an odd number of experts, one expert in every row, experts in a single row, and slots without an expert.
+ */
+static void test_fitq2_moe_down_per_expert_matches_fused() {
+    Rng rng(63);
+    auto p_fused = g_ctx.pso("fitq2_qwen4_moe_fused_dn_unrot_reduce_bf16");
+    auto p_each = g_ctx.pso("fitq2_qwen4_moe_dn_unrot128_weighted_f32");
+    auto p_sum = g_ctx.pso("fitq_qwen4_moe_reduce_only_bf16");
+    EXPECT_TRUE(p_fused != nil && p_each != nil && p_sum != nil);
+    struct Case { uint32_t T, K_top, D, inter; int runs; std::vector<int32_t> ids; };
+    std::vector<Case> cases = {{5, 3, 384, 256, 1, {0, 1, 2, 0, 2, 3, 0, 4, -1, 0, -1, -1, 5, 0, 2}}, {8, 16, 1536, 1536, 80, {}}};
+    for (uint32_t i = 0; i < 8u * 16u; ++i) cases[1].ids.push_back(static_cast<int32_t>(rng.bits() % 6u));
+    for (const Case& c : cases) {
+        const uint32_t T = c.T, K_top = c.K_top, D = c.D, inter = c.inter;
+        const Fitq2Experts ex = make_experts(rng, D, inter, {"fq3p5", "fq3", "fq2p5", "fq3", "fq3p5", "fq3"});
+        const size_t slots = c.ids.size(), n = static_cast<size_t>(T) * D;
+        const std::vector<float> stale(slots * D, 1.0e6f);
+        auto b_each = to_buffer(stale), b_fused = g_ctx.buf(n * sizeof(uint16_t)), b_sum = g_ctx.buf(n * sizeof(uint16_t));
+        const MoeDnParams params{T, K_top, D, inter, 1u};
+        struct { uint32_t T; uint32_t K_top; uint32_t D; uint32_t dn_rot_out; } sum{T, K_top, D, 0u};
+        auto b_ids = to_buffer(c.ids), b_descs = to_buffer(ex.descs), b_st = to_buffer(ex.dn_streams);
+        auto b_sr = to_buffer(ex.dn_srow), b_sg = to_buffer(ex.dn_signs);
+        size_t changed = 0, beyond = 0;
+        double cancelled = 0.0;
+        for (int run = 0; run < c.runs; ++run) {
+            auto b_act = to_buffer(random_f32(rng, slots * inter, -40.0f, 40.0f)), b_w = to_buffer(random_f32(rng, slots, 0.01f, 4.0f));
+            EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+                encode(enc, p_fused, {b_act, b_ids, b_w, b_descs, b_st, b_sr, b_sg, b_fused}, params, MTLSizeMake(D / 128u, T, 1), 256);
+                encode(enc, p_each, {b_act, b_ids, b_w, b_descs, b_st, b_sr, b_sg, b_each}, params, MTLSizeMake(D / 128u, slots, 1), 256);
+                encode(enc, p_sum, {b_each, b_sum}, sum, MTLSizeMake((D / 4u + 127u) / 128u, T, 1), 128);
+            }));
+            const std::vector<float> a = read_bf16(b_fused, n), b = read_bf16(b_sum, n);
+            for (size_t i = 0; i < n; ++i) {
+                if (a[i] == b[i]) continue;
+                ++changed;
+                const double d = std::fabs(static_cast<double>(a[i]) - b[i]);
+                const double step = std::ldexp(1.0, std::ilogb(std::max(std::fabs(a[i]), std::fabs(b[i]))) - 7);
+                if (d <= step) continue;
+                const float* row = a.data() + i / D * D;
+                const double top = std::fabs(*std::max_element(row, row + D, [](float x, float y) { return std::fabs(x) < std::fabs(y); }));
+                ++beyond;
+                cancelled = std::max(cancelled, d / top);
+            }
+        }
+        const size_t total = n * static_cast<size_t>(c.runs);
+        printf("  down projection %ux%u: %zu of %zu BF16 values differ, %zu by more than one step, those by %.2e of the row maximum at most\n",
+               D, inter, changed, total, beyond, cancelled);
+        EXPECT_TRUE(changed * 1000u <= total && cancelled <= 1.0e-6);
+    }
 }
 
 /** Multiplies one to eight rows by packed matrices of every code that the text model uses, with both output types. */
@@ -951,9 +1015,14 @@ static void test_fitq2_linear_small_parity() {
     for (const char* code : {"fq2p5", "fq3", "fq3p5", "fq4", "fq5", "fq6"}) {
         const Fitq2Experts ex = make_experts(rng, N, K, {code});
         const auto& d = ex.descs.front();
-        auto pso = g_ctx.pso_const_u32("hy4_fitq2_linear_small_sc", d.dn_code_id, 21);
-        EXPECT_TRUE(pso != nil);
         for (const uint32_t M : {1u, 3u, 8u}) {
+            MTLFunctionConstantValues* constants = [[MTLFunctionConstantValues alloc] init];
+            [constants setConstantValue:&d.dn_code_id type:MTLDataTypeUInt atIndex:21];
+            [constants setConstantValue:&M type:MTLDataTypeUInt atIndex:23];
+            id<MTLFunction> fn = [g_ctx.lib newFunctionWithName:@"hy4_fitq2_linear_small_sc" constantValues:constants error:nil];
+            auto pso_rows = [g_ctx.dev newComputePipelineStateWithFunction:fn error:nil];
+            auto pso_any = g_ctx.pso_const_u32("hy4_fitq2_linear_small_sc", d.dn_code_id, 21);
+            EXPECT_TRUE(pso_rows != nil && pso_any != nil);
             const Bf16Tensor x = random_bf16(rng, static_cast<size_t>(M) * K, -3.0f, 3.0f);
             std::vector<float> want(static_cast<size_t>(M) * N);
             for (uint32_t m = 0; m < M; ++m) {
@@ -970,7 +1039,7 @@ static void test_fitq2_linear_small_parity() {
                 [enc setThreadgroupMemoryLength:128u * sizeof(float) atIndex:0];
                 encode(enc, p_rot, {x.buffer(), to_buffer(ex.dn_signs), b_x}, RotInParams{M, K, 128u, 1u, 0u}, MTLSizeMake(K / 128u, M, 1), 32);
                 for (const uint32_t f32 : {0u, 1u}) {
-                    encode(enc, pso, {b_x, to_buffer(ex.dn_streams), to_buffer(ex.dn_srow), b_bf, b_f32},
+                    encode(enc, f32 != 0u ? pso_any : pso_rows, {b_x, to_buffer(ex.dn_streams), to_buffer(ex.dn_srow), b_bf, b_f32},
                            SmallParams{M, N, K, d.dn_unit, d.dn_centre, f32}, MTLSizeMake(N / 16u, 1, 1), f32 != 0u ? 256 : 128);
                 }
             }));
@@ -1182,6 +1251,7 @@ static void run_all() {
     run_test("hy4_metal_indexpool_topk_select_full_context", test_indexpool_topk_select_full_context);
     run_test("hy4_metal_latent_moe_route", test_latent_moe_route);
     run_test("hy4_metal_fitq2_moe_clamped_swiglu_parity", test_fitq2_moe_clamped_swiglu_parity);
+    run_test("hy4_metal_fitq2_moe_down_per_expert_matches_fused", test_fitq2_moe_down_per_expert_matches_fused);
     run_test("hy4_metal_fitq2_linear_small_parity", test_fitq2_linear_small_parity);
     run_test("hy4_metal_moe_group_sort_512", test_moe_group_sort_512);
     run_test("hy4_metal_swiglu_bf16", test_swiglu_bf16);

@@ -79,6 +79,7 @@ struct MoeMidParams { uint32_t slots, inter, dn_rot_in; float limit; };
 struct MoeFusedDnParams { uint32_t T, K_top, D, inter, dn_rot_out; };
 struct MoeGroupedParams { uint32_t T, K_top, E, K_in, N_out; };
 struct MoeReduceParams { uint32_t T, K_top, D; };
+struct MoeSumParams { uint32_t T, K_top, D, dn_rot_out; };
 struct SwigluParams { uint32_t n; float limit; };
 struct FusionPrepParams { uint32_t G, Q, H; float eps; };
 struct FusionAddParams { uint32_t G, Q, H, fuse012; };
@@ -333,10 +334,11 @@ struct Hy4FlashModel::Impl {
     }
 
     /** Returns a pipeline of an attention kernel over the full-attention KV cache, for the cache's number format. */
-    id<MTLComputePipelineState> kv_pso(const char* name) { return pso(name, 0, !kv_fp8); }
+    id<MTLComputePipelineState> kv_pso(const char* name) { return pso(name, 0, kv_fp8 ? 0u : 1u); }
 
-    id<MTLComputePipelineState> pso(const char* name, int code = -1, bool kv_bf16 = false) {
-        const std::string key = code < 0 ? std::string(name) : std::string(name) + "#" + std::to_string(code) + (kv_bf16 ? "b" : "");
+    /** Returns a pipeline. `code` selects a trellis code and `option` a KV format or a row count, as function constants. */
+    id<MTLComputePipelineState> pso(const char* name, int code = -1, uint32_t option = 0) {
+        const std::string key = code < 0 ? std::string(name) : std::string(name) + "#" + std::to_string(code) + "#" + std::to_string(option);
         const auto it = psos.find(key);
         if (it != psos.end()) return it->second;
         NSError* err = nil;
@@ -349,8 +351,8 @@ struct Hy4FlashModel::Impl {
             const uint32_t v = static_cast<uint32_t>(code);
             [values setConstantValue:&v type:MTLDataTypeUInt atIndex:20];
             [values setConstantValue:&v type:MTLDataTypeUInt atIndex:21];
-            const uint32_t format = kv_bf16 ? 1u : 0u;
-            [values setConstantValue:&format type:MTLDataTypeUInt atIndex:22];
+            [values setConstantValue:&option type:MTLDataTypeUInt atIndex:22];
+            [values setConstantValue:&option type:MTLDataTypeUInt atIndex:23];
             fn = [lib newFunctionWithName:ns constantValues:values error:&err];
         }
         id<MTLComputePipelineState> p = fn != nil ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
@@ -468,7 +470,7 @@ struct Hy4FlashModel::Impl {
             for (int m = 0; m < M; m += kSmallRows) {
                 const int rows = std::min(kSmallRows, M - m);
                 const Buf out(y.b, y.off + static_cast<size_t>(m) * N * elem);
-                run(pso("hy4_fitq2_linear_small_sc", code),
+                run(pso("hy4_fitq2_linear_small_sc", code, u(rows)),
                     {Buf(x.b, x.off + static_cast<size_t>(m) * K * sizeof(float)), w.streams, w.srow, out, out},
                     SmallLinearParams{u(rows), u(w.N), u(w.K), w.unit, w.centre, f32 ? 1u : 0u}, g(N / 16), 128);
             }
@@ -1096,8 +1098,9 @@ struct Hy4FlashModel::Impl {
                 IdxRopeParams{u(T), u(idx_heads), u(D), u(cfg.qk_rope_head_dim)}, g(idx_heads, T), 32);
         }
         bar();
-        encode_absorb(a, T, freq, b_thw);
         stage("attn.q");
+        encode_absorb(a, T, freq, b_thw);
+        stage("attn.absorb");
         if (sparse) {
             const size_t groups = static_cast<size_t>(max_end / R + 1);
             auto select = pso("hy4_indexpool_topk_select");
@@ -1131,7 +1134,7 @@ struct Hy4FlashModel::Impl {
     /** Projects attention latents to the hidden size. The output is in `b_out`. */
     void encode_attention_out(const AttentionWeights& a, int T) {
         encode_unabsorb(a, T);
-        bar();
+        stage("attn.unabsorb");
         rotate(a.o.signs, T, a.o.K, b_v, xr2);
         bar();
         packed(a.o, T, xr2, b_out);
@@ -1172,9 +1175,12 @@ struct Hy4FlashModel::Impl {
     void encode_expert_down(const LayerWeights& w, int T) {
         const int K = cfg.num_experts_per_tok, D = cfg.routed_expert_hidden_size, inter = cfg.moe_intermediate_size, E = cfg.n_routed_experts;
         if (T < kGroupedMoeMinRows) {
-            run(pso("fitq2_qwen4_moe_fused_dn_unrot_reduce_bf16"),
-                {b_act_rot, b_ids, b_wts, w.expert_descs, w.dn_streams, w.dn_srow, w.dn_signs, b_lat_out},
-                MoeFusedDnParams{u(T), u(K), u(D), u(inter), 1u}, g(D / 128, T), 256);
+            run(pso("fitq2_qwen4_moe_dn_unrot128_weighted_f32"),
+                {b_act_rot, b_ids, b_wts, w.expert_descs, w.dn_streams, w.dn_srow, w.dn_signs, b_dn_tilde},
+                MoeFusedDnParams{u(T), u(K), u(D), u(inter), 1u}, g(D / 128, T * K), 256);
+            bar();
+            run(pso("fitq_qwen4_moe_reduce_only_bf16"), {b_dn_tilde, b_lat_out}, MoeSumParams{u(T), u(K), u(D), 0u},
+                g((D / 4 + 127) / 128, T), 128);
             return;
         }
         run(pso("fitq2_qwen4_moe_grouped_dn_mpp64_f32"),

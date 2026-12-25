@@ -3,6 +3,8 @@
 using namespace metal;
 
 constant uint kHy4Fitq2Code [[function_constant(21)]];
+constant uint kHy4RowsSet [[function_constant(23)]];
+constant uint kHy4Rows = is_function_constant_defined(kHy4RowsSet) ? kHy4RowsSet : 0u;
 constant uint kHy4KvFormat [[function_constant(22)]];
 constant bool kHy4KvBf16 = is_function_constant_defined(kHy4KvFormat) && kHy4KvFormat == 1u;
 constant constexpr uint kHy4MaxHc = 4u;
@@ -1571,6 +1573,7 @@ inline void hy4_linear_small_acc(
     device const float* x, device const uint* streams, constant Hy4LinearParams& p, uint ti, uint sg, uint n_sg, uint lane,
     thread float* acc)
 {
+    const uint rows = kHy4Rows != 0u ? kHy4Rows : p.M;
     const uint nt_n = p.N >> 4u;
     const uint nt_k = p.K >> 4u;
     const uint at = (lane & 1u) * 8u;
@@ -1580,14 +1583,15 @@ inline void hy4_linear_small_acc(
         Fitq2DynamicTrellisDecoder::decode_pair_tile_impl<Code>(streams, ulong(tj) * nt_n + ti, lane, r0, r1);
         const float4 w0 = float4(as_type<uchar4>(r0)) - centre;
         const float4 w1 = float4(as_type<uchar4>(r1)) - centre;
-        for (uint m = 0u; m < p.M; ++m) {
+        for (uint m = 0u; m < rows; ++m) {
             device const float4* v = reinterpret_cast<device const float4*>(x + ulong(m) * p.K + tj * 16u + at);
             acc[m] += dot(v[0], w0) + dot(v[1], w1);
         }
     }
 }
 
-/** Multiplies up to eight rotated rows by a packed matrix, decoding every tile once. Writes BF16 or FP32 rows. */
+/** Multiplies up to eight rotated rows by a packed matrix, decoding every tile once. Writes BF16 or FP32
+ * rows. Function constant 23 fixes the row count. */
 kernel void hy4_fitq2_linear_small_sc(
     device const float* x_rot [[buffer(0)]],
     device const uint* streams [[buffer(1)]],
@@ -1601,7 +1605,8 @@ kernel void hy4_fitq2_linear_small_sc(
     uint lane [[thread_index_in_simdgroup]])
 {
     threadgroup float part[8u * 8u * 16u];
-    if (ti * 16u >= p.N || p.M > 8u || n_sg > 8u) return;
+    const uint rows = kHy4Rows != 0u ? kHy4Rows : p.M;
+    if (ti * 16u >= p.N || rows > 8u || n_sg > 8u) return;
     float acc[8] = {0.0f};
     switch (kHy4Fitq2Code) {
         case 0u: hy4_linear_small_acc<0u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
@@ -1621,7 +1626,7 @@ kernel void hy4_fitq2_linear_small_sc(
         default: hy4_linear_small_acc<14u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
     }
     const uint r = lane >> 1u;
-    for (uint m = 0u; m < p.M; ++m) {
+    for (uint m = 0u; m < rows; ++m) {
         const float v = acc[m] + simd_shuffle_xor(acc[m], ushort(1));
         if ((lane & 1u) == 0u) part[(m * 8u + sg) * 16u + r] = v;
     }
@@ -1629,7 +1634,7 @@ kernel void hy4_fitq2_linear_small_sc(
     if (sg != 0u || lane >= 16u) return;
     const uint row = ti * 16u + lane;
     const float scale = p.unit * float(srow[row]);
-    for (uint m = 0u; m < p.M; ++m) {
+    for (uint m = 0u; m < rows; ++m) {
         float total = 0.0f;
         for (uint i = 0u; i < n_sg; ++i) total += part[(m * 8u + i) * 16u + lane];
         if (p.out_fp32 != 0u) y_f32[ulong(m) * p.N + row] = total * scale;
