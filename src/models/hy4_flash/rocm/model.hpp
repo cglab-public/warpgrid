@@ -330,7 +330,10 @@ public:
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
 
-    /** Clears the stage times. `profile_stages` or `WARPGRID_HY4_PROFILE=1` turns the profile on; it then waits after every stage. */
+    /**
+     * Clears the stage times. `profile_stages` or `WARPGRID_HY4_PROFILE=1` turns the profile on, which then waits after every
+     * stage. Times that are still there at the end are printed by the destructor.
+     */
     void reset_profile() override;
     void print_profile() const override;
 

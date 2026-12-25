@@ -3673,7 +3673,10 @@ int main(int argc, char** argv) {
                 double s = std::chrono::duration<double>(t1 - t0).count();
                 printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
                        bench_prefill, hmodel.max_chunk, s, bench_prefill / std::max(s, 1e-9));
-                if (profile_mode) hmodel.print_profile();
+                if (profile_mode) {
+                    hmodel.print_profile();
+                    hmodel.reset_profile();
+                }
                 hmodel.shutdown_tp_workers();
                 return 0;
             }

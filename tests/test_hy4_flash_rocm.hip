@@ -217,11 +217,13 @@ struct FitqMatrix {
         for (uint32_t& w : signs) w = g_rng();
         for (uint16_t& s : srow) s = ink::fitq2::f32_to_f16(dist(g_rng));
     }
-    std::vector<float> dense(const std::vector<uint32_t>& in_signs) const {
+    /** The matrix as it applies to unrotated inputs; with `rotated` false the inputs have no rotation. */
+    std::vector<float> dense(const std::vector<uint32_t>& in_signs, bool rotated = true) const {
         std::vector<float> out(static_cast<size_t>(N) * K);
         ink::fitq2::reconstruct_rotated_f32(
             code, reinterpret_cast<const uint8_t*>(streams.data()), streams.size() * sizeof(uint32_t),
             srow.data(), srow.size(), N, K, out.data(), out.size(), code.unit_f32());
+        if (!rotated) return out;
         std::vector<double> row(K);
         for (uint32_t r = 0; r < N; ++r) {
             float* p = out.data() + static_cast<size_t>(r) * K;
@@ -248,7 +250,6 @@ void test_fitq2_unrotate() {
 }
 
 void test_fitq2_linear_rows() {
-    const uint32_t K = 256u;
     const uint32_t max_rows = 129u;
     bool matches_reference = true;
     bool matches_one_row = true;
@@ -257,12 +258,17 @@ void test_fitq2_linear_rows() {
     struct Shape {
         int code_id;
         uint32_t N;
+        uint32_t K = 256u;
+        uint32_t rot = 128u;
     };
     for (const Shape& shape : {Shape{1035, 12288u}, Shape{1035, 6144u}, Shape{1035, 3072u}, Shape{4, 576u}, Shape{1046, 4096u},
-                               Shape{2030, 512u}, Shape{10235, 512u}, Shape{10325, 512u}, Shape{2020, 512u}}) {
+                               Shape{2030, 512u}, Shape{10235, 512u}, Shape{10325, 512u}, Shape{2020, 512u},
+                               Shape{1035, 12288u, 80u, 1u}, Shape{1035, 6144u, 48u, 1u}, Shape{4, 3072u, 240u, 1u},
+                               Shape{4, 576u, 16u, 1u}, Shape{4, 576u, 208u, 1u}}) {
         const uint32_t N = shape.N;
+        const uint32_t K = shape.K;
         FitqMatrix m(shape.code_id, N, K, 0.01f, 0.05f);
-        const std::vector<float> dense = m.dense(m.signs);
+        const std::vector<float> dense = m.dense(m.signs, shape.rot > 1u);
         In x(normal(static_cast<size_t>(max_rows) * K, 1.0f));
         std::vector<float> want(static_cast<size_t>(max_rows) * N);
         for (uint32_t t = 0; t < max_rows; ++t) {
@@ -277,8 +283,8 @@ void test_fitq2_linear_rows() {
         Buf<float> rot(static_cast<size_t>(max_rows) * K);
         const auto run = [&](const Bf16* in, uint32_t rows, Bf16* bf16, float* f32, bool reuse) {
             launch_hy4_fitq2_linear(
-                in, st.d, sr.d, sg.d, rot.d, bf16, f32, rows, N, K, static_cast<uint32_t>(shape.code_id), m.code.unit_f32(),
-                m.code.centre, 128u, reuse, nullptr);
+                in, st.d, sr.d, shape.rot > 1u ? sg.d : nullptr, rot.d, bf16, f32, rows, N, K, static_cast<uint32_t>(shape.code_id), m.code.unit_f32(),
+                m.code.centre, shape.rot, reuse, nullptr);
         };
         Buf<float> single(static_cast<size_t>(max_rows) * N);
         for (uint32_t t = 0; t < max_rows; ++t) run(x.d.d + static_cast<size_t>(t) * K, 1u, nullptr, single.d + static_cast<size_t>(t) * N, false);
@@ -286,17 +292,21 @@ void test_fitq2_linear_rows() {
         for (const uint32_t rows : {1u, 2u, 5u, 8u, 9u, 16u, 17u, 32u, 33u, 64u, 65u, 128u, 129u}) {
             const size_t n = static_cast<size_t>(rows) * N;
             const float guard = -12345.0f;
+            const float bf16_guard = __bfloat162float(__float2bfloat16(guard));
             Buf<float> y(std::vector<float>(static_cast<size_t>(max_rows + 1u) * N, guard));
             run(x.d.d, rows, nullptr, y.d, false);
             std::vector<float> got = y.get();
             for (size_t i = n; i < got.size(); ++i) stays_in_bounds = stays_in_bounds && got[i] == guard;
             got.resize(n);
-            const std::string what = std::string(m.code.name) + " N=" + std::to_string(N) + " rows=" + std::to_string(rows);
+            const std::string what = std::string(m.code.name) + " N=" + std::to_string(N) + " K=" + std::to_string(K) + " rows=" + std::to_string(rows);
             matches_reference = near_ref(what.c_str(), got, std::vector<float>(want.begin(), want.begin() + n), 1e-3f) && matches_reference;
             matches_one_row = matches_one_row && std::equal(got.begin(), got.end(), one.begin());
-            Buf<Bf16> again(n);
+            Buf<Bf16> again(std::vector<Bf16>(static_cast<size_t>(max_rows + 1u) * N, __float2bfloat16(guard)));
             run(x.d.d, rows, again.d, nullptr, true);
-            reuses_rotation = near_ref(what.c_str(), again, got, kBf16Tol) && reuses_rotation;
+            std::vector<float> narrow = In::widen(again.get());
+            for (size_t i = n; i < narrow.size(); ++i) stays_in_bounds = stays_in_bounds && narrow[i] == bf16_guard;
+            narrow.resize(n);
+            reuses_rotation = near_ref(what.c_str(), narrow, got, kBf16Tol) && reuses_rotation;
         }
     }
     check("hy4_fitq2_linear_rows_match_reference", matches_reference);
