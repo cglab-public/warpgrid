@@ -364,7 +364,7 @@ void Hy4FlashModel::run_forward_chunk(
             hy4_cuda::hy4_engram_lookup_norm_kernel<<<lgrid, 96, 0, stream>>>(
                 hashes_dev, eg.table_dev_ptr, eg.table_scale_dev, eg.lookup_norm_w, d_engram_x,
                 T, total_eg_heads, eg.head_start, eg.local_heads, eg.vocab_start, eg.vocab_end,
-                eg.head_dim, eg.fp8_table, cfg.rms_norm_eps);
+                eg.head_dim, eg.fp8_table, kHy4EngramNormEps);
             g_hy4_prof.mark(kProfEngramLookup);
 
             const int local_cols = eg.local_heads * eg.head_dim;
@@ -398,11 +398,11 @@ void Hy4FlashModel::run_forward_chunk(
                 const int blk = (((H >> 3) + 31) / 32) * 32;
                 hy4_cuda::hy4_engram_gate_add_t1_kernel<<<T, blk, 0, stream>>>(
                     d_engram_proj, eg.proj_b, eg.key_norm_w, eg.query_norm_w, eg.unified_pre_gamma,
-                    eg.hc_scales, d_hc_res, hc, H, cfg.rms_norm_eps);
+                    eg.hc_scales, d_hc_res, hc, H, kHy4EngramNormEps);
             } else {
                 hy4_cuda::hy4_engram_gate_add_kernel<<<T, 256, 0, stream>>>(
                     d_engram_proj, eg.proj_b, eg.key_norm_w, eg.query_norm_w, eg.unified_pre_gamma,
-                    eg.hc_scales, d_hc_res, T, hc, H, cfg.rms_norm_eps);
+                    eg.hc_scales, d_hc_res, T, hc, H, kHy4EngramNormEps);
             }
             g_hy4_prof.mark(kProfEngramGate);
         }

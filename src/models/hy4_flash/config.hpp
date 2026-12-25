@@ -12,6 +12,9 @@
 
 namespace ink {
 
+/** Epsilon of every RMSNorm inside the Engram layer (FP32 machine epsilon, unlike `rms_norm_eps`). */
+inline constexpr float kHy4EngramNormEps = 1.1920929e-7f;
+
 static constexpr int kHy4FlashDefaultIndexDim = 128;
 
 /** Quantization format detected from Hy4.1-flash `config.json`. */
