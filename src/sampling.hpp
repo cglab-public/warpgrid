@@ -257,8 +257,23 @@ public:
     }
 };
 
+// Compute the effective thinking budget when reserving tokens for the final answer
+// inside the clamped completion window (prevents long reasoning chains from exhausting
+// max_seq_len / max_tokens and returning empty content).
+inline int compute_effective_thinking_budget(int requested_budget, int clamped_max_tokens,
+                                             int reserve_answer_tokens) {
+    const int req = std::max(0, requested_budget);
+    if (reserve_answer_tokens <= 0 || clamped_max_tokens <= 0) return req;
+    const int cap = (clamped_max_tokens > reserve_answer_tokens)
+                        ? (clamped_max_tokens - reserve_answer_tokens)
+                        : std::max(1, clamped_max_tokens / 4);
+    return (req > 0) ? std::min(req, cap) : cap;
+}
+
 struct ThinkingBudgetTracker {
+    static constexpr float kMaxEndBias = 30.0f;
     int budget = 0;
+    float bias_step = 0.5f;
     int32_t thinking_id = -1;
     int32_t end_message_id = -1;
     bool in_thinking = false;
@@ -332,10 +347,22 @@ struct ThinkingBudgetTracker {
         }
     }
 
+    /**
+     * Sets the thinking budget of a request. With an answer reserve, the end-of-thinking bias also grows fast enough
+     * to reach its maximum within a quarter of the tokens left after the budget.
+     */
+    void set_budget(int requested_budget, int max_tokens, int reserve_answer_tokens) {
+        budget = compute_effective_thinking_budget(requested_budget, max_tokens, reserve_answer_tokens);
+        bias_step = 0.5f;
+        if (reserve_answer_tokens <= 0 || max_tokens <= 0) return;
+        const int ramp_tokens = std::max(1, (max_tokens - budget) / 4);
+        bias_step = std::max(bias_step, kMaxEndBias / static_cast<float>(ramp_tokens));
+    }
+
     float end_message_bias() const {
         if (budget <= 0 || !in_thinking || thinking_tokens < budget) return 0.0f;
         int past = thinking_tokens - budget;
-        return std::min(static_cast<float>(past + 1) * 0.5f, 30.0f);
+        return std::min(static_cast<float>(past + 1) * bias_step, kMaxEndBias);
     }
 
     bool may_trigger_within(int block_len) const {
@@ -845,19 +872,6 @@ inline SamplingParams parse_sampling_params(
         p.dry_multiplier = 0.0f;
     }
     return p;
-}
-
-// Compute the effective thinking budget when reserving tokens for the final answer
-// inside the clamped completion window (prevents long reasoning chains from exhausting
-// max_seq_len / max_tokens and returning empty content).
-inline int compute_effective_thinking_budget(int requested_budget, int clamped_max_tokens,
-                                             int reserve_answer_tokens) {
-    const int req = std::max(0, requested_budget);
-    if (reserve_answer_tokens <= 0 || clamped_max_tokens <= 0) return req;
-    const int cap = (clamped_max_tokens > reserve_answer_tokens)
-                        ? (clamped_max_tokens - reserve_answer_tokens)
-                        : std::max(1, clamped_max_tokens / 4);
-    return (req > 0) ? std::min(req, cap) : cap;
 }
 
 inline int parse_reserve_answer_tokens(const json::Value& req, int default_reserve = 0) {
