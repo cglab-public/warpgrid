@@ -44,6 +44,12 @@ struct EngramTable {
     size_t row_bytes = 0u;
 };
 
+/** Adds two byte counts and throws `std::overflow_error` when the sum does not fit. */
+inline size_t checked_add(size_t a, size_t b) {
+    if (b > std::numeric_limits<size_t>::max() - a) throw std::overflow_error("Hy4Flash FITQ 2.0: byte count overflow");
+    return a + b;
+}
+
 /** Checkpoint payload bytes by component. `other` holds attention, iHC, norms, routers, dense and shared MLPs, and sign tables. */
 struct WeightBytes {
     size_t experts = 0u;
@@ -54,8 +60,12 @@ struct WeightBytes {
     size_t vision = 0u;
     size_t other = 0u;
 
-    /** Returns the payload bytes of the whole checkpoint. */
-    size_t total() const noexcept { return experts + engram_tables + embed + lm_head + dfly + vision + other; }
+    /** Returns the payload bytes of the whole checkpoint. Throws `std::overflow_error` when the sum does not fit. */
+    size_t total() const {
+        size_t sum = 0u;
+        for (const size_t part : {experts, engram_tables, embed, lm_head, dfly, vision, other}) sum = checked_add(sum, part);
+        return sum;
+    }
 };
 
 /** Serving configuration whose memory is planned. `widened_bytes` is the extra size of tensors held wider than stored. */
@@ -101,7 +111,7 @@ inline std::string expert_down_name(int layer, int expert) {
     return "model.layers." + std::to_string(layer) + ".mlp.experts." + std::to_string(expert) + ".down_proj.weight";
 }
 
-/** Returns the row count of the Engram table of 0-based `layer`, or throws when the config has no hash head sizes for it. */
+/** Returns the row count of the Engram table of 0-based `layer`. Throws when the hash head sizes are missing or invalid. */
 inline int64_t engram_rows(const Hy4FlashConfig& cfg, int layer) {
     const auto it = cfg.engram_layer_head_vocab_sizes.find(layer + 1);
     if (cfg.engram_index_for_layer(layer) < 0 || it == cfg.engram_layer_head_vocab_sizes.end()) {
@@ -111,6 +121,9 @@ inline int64_t engram_rows(const Hy4FlashConfig& cfg, int layer) {
     int heads = 0;
     for (const auto& order : it->second) {
         for (const int64_t size : order) {
+            if (size < 1 || size > std::numeric_limits<int64_t>::max() - rows) {
+                throw std::runtime_error("Hy4Flash FITQ 2.0: invalid Engram hash head size for layer " + std::to_string(layer));
+            }
             rows += size;
             ++heads;
         }
@@ -308,6 +321,9 @@ inline EngramTable engram_table(
     t.token_map = p + "lookup_table";
     t.rows = rows;
     t.head_dim = cfg.engram_head_dim();
+    if (t.head_dim < 2 || t.head_dim % 2 != 0) {
+        throw std::runtime_error("Hy4Flash FITQ 2.0: INT4 Engram heads need an even width for tensor " + t.qweight);
+    }
     t.row_bytes = static_cast<size_t>(t.head_dim) / 2u;
     const auto& q = require_record(manifest, t.qweight);
     const auto& s = require_record(manifest, t.scales);
@@ -407,19 +423,19 @@ inline WeightBytes count_weight_bytes(const fitq2::Fitq2Manifest& manifest) {
         const size_t bytes = record_payload_bytes(r);
         const auto starts = [&tensor = name](const char* prefix) { return tensor.rfind(prefix, 0u) == 0u; };
         if (name.find(".mlp.experts.") != std::string::npos) {
-            b.experts += bytes;
+            b.experts = checked_add(b.experts, bytes);
         } else if (name.find(".multi_head_embedding.") != std::string::npos) {
-            b.engram_tables += bytes;
+            b.engram_tables = checked_add(b.engram_tables, bytes);
         } else if (name == "model.embed_tokens.weight") {
-            b.embed += bytes;
+            b.embed = checked_add(b.embed, bytes);
         } else if (name == "lm_head.weight") {
-            b.lm_head += bytes;
+            b.lm_head = checked_add(b.lm_head, bytes);
         } else if (starts("model.dfly_layers.")) {
-            b.dfly += bytes;
+            b.dfly = checked_add(b.dfly, bytes);
         } else if (starts("vit.")) {
-            b.vision += bytes;
+            b.vision = checked_add(b.vision, bytes);
         } else {
-            b.other += bytes;
+            b.other = checked_add(b.other, bytes);
         }
     }
     return b;
@@ -428,21 +444,15 @@ inline WeightBytes count_weight_bytes(const fitq2::Fitq2Manifest& manifest) {
 /** Plans resident and load-time memory for one serving configuration. */
 inline MemoryPlan plan_memory(const WeightBytes& weights, const MemoryRequest& request) {
     if (request.slots < 1) throw std::invalid_argument("Hy4Flash FITQ 2.0: slots must be positive");
-    const auto add = [](size_t a, size_t b) {
-        if (b > std::numeric_limits<size_t>::max() - a) {
-            throw std::overflow_error("Hy4Flash FITQ 2.0: memory plan overflow");
-        }
-        return a + b;
-    };
     MemoryPlan p;
     p.weights = weights.total();
     if (!request.load_dfly) p.weights -= weights.dfly;
     if (!request.load_vision) p.weights -= weights.vision;
-    p.weights = add(p.weights, request.widened_bytes);
+    p.weights = checked_add(p.weights, request.widened_bytes);
     p.kv = fitq2::checked_mul(request.kv_bytes_per_slot, static_cast<size_t>(request.slots), "KV cache size");
     p.scratch = request.scratch_bytes;
-    p.resident = add(add(p.weights, p.kv), p.scratch);
-    p.load_peak = add(p.resident, request.load_staging_bytes);
+    p.resident = checked_add(checked_add(p.weights, p.kv), p.scratch);
+    p.load_peak = checked_add(p.resident, request.load_staging_bytes);
     p.usable = request.usable_bytes;
     return p;
 }
@@ -457,10 +467,11 @@ inline void read_packed_as_f32(
     const fitq2::Fitq2CodeDesc code = fitq2::lookup(r.code_id);
     const auto rows = static_cast<size_t>(r.shape[0]);
     const auto cols = static_cast<size_t>(r.shape[1]);
-    std::vector<uint8_t> streams(fitq2::packed_stream_bytes(code, rows, cols));
-    if (archive.part_bytes(name, "streams") != streams.size()) {
+    const size_t stream_bytes = fitq2::packed_stream_bytes(code, rows, cols);
+    if (archive.part_bytes(name, "streams") != stream_bytes) {
         throw std::runtime_error("Hy4Flash FITQ 2.0: unexpected stream size for tensor " + name);
     }
+    std::vector<uint8_t> streams(stream_bytes);
     archive.read_part(name, "streams", streams.data(), streams.size());
     std::vector<uint16_t> scale_bits(rows);
     archive.read_srow_as_f16(name, scale_bits.data(), rows);
@@ -468,7 +479,7 @@ inline void read_packed_as_f32(
     for (size_t i = 0u; i < rows; ++i) scales[i] = fitq2::f16_to_f32(scale_bits[i]);
     std::vector<uint32_t> signs;
     if (r.rot_in > 1u) {
-        signs.resize(cols / 32u);
+        signs.resize((cols + 31u) / 32u);
         archive.read_part(r.sign_in, "bits", signs.data(), signs.size() * sizeof(uint32_t));
     }
     out.resize(rows * cols);

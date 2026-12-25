@@ -18557,6 +18557,7 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_fitq2_weight_bytes_match_checkpoint", test_hy4_flash_fitq2_weight_bytes_match_checkpoint);
     run_test("hy4_flash_fitq2_memory_plan_four_slots_256k", test_hy4_flash_fitq2_memory_plan_four_slots_256k);
     run_test("hy4_flash_fitq2_packed_tensor_reads_as_f32", test_hy4_flash_fitq2_packed_tensor_reads_as_f32);
+    run_test("hy4_flash_fitq2_partial_sign_words_are_required", test_hy4_flash_fitq2_partial_sign_words_are_required);
     run_test("hy4_flash_fitq2_tensors_read_as_bf16", test_hy4_flash_fitq2_tensors_read_as_bf16);
     run_test("hy4_flash_fitq2_moe_layer_packs_from_archive", test_hy4_flash_fitq2_moe_layer_packs_from_archive);
     run_test("hy4_flash_vision_config_parses_checkpoint", test_hy4_flash_vision_config_parses_checkpoint);

@@ -86,6 +86,22 @@ static void test_hy4_flash_vision_config_rejects_other_towers() {
         text.replace(at, std::string(e.first).size(), e.second);
         EXPECT_TRUE(hy4_vision_rejects([&] { ink::hy4_vision::parse_config(json::parse(text)); }));
     }
+    const std::pair<const char*, const char*> sizes[] = {
+        {"\"hidden_size\": 1152", "\"hidden_size\": 4294968448"},
+        {"\"patch_size\": 16", "\"patch_size\": 65536"},
+        {"\"spatial_merge_size\": 2", "\"spatial_merge_size\": 65536"},
+        {"\"num_hidden_layers\": 27", "\"num_hidden_layers\": 0"},
+        {"\"max_image_size\": 2048", "\"max_image_size\": 4294969344"},
+    };
+    for (const auto& e : sizes) {
+        std::string text = hy4_vision_config_json();
+        const size_t at = text.find(e.first);
+        EXPECT_TRUE(at != std::string::npos);
+        text.replace(at, std::string(e.first).size(), e.second);
+        EXPECT_TRUE(hy4_vision_rejects([&] { ink::hy4_vision::parse_config(json::parse(text)); }));
+    }
+    const auto processor = json::parse(R"({"image_processor": {"min_pixels": 4096, "max_pixels": 9007199254740992}})");
+    EXPECT_TRUE(hy4_vision_rejects([&] { ink::hy4_vision::parse_config(json::parse(hy4_vision_config_json()), processor); }));
 }
 
 static void test_hy4_flash_vision_required_tensors_match_checkpoint() {
@@ -207,6 +223,11 @@ static void test_hy4_flash_vision_request_decodes_images_in_order() {
     }
     EXPECT_TRUE(images[0].content_hash != 0u);
     EXPECT_TRUE(images[0].content_hash != images[1].content_hash);
+    ink::hy4_vision::VisionConfig limited;
+    limited.max_request_tokens = 14;
+    EXPECT_TRUE(ink::hy4_vision::preprocess_request(request({rgba, red}), limited, images));
+    limited.max_request_tokens = 13;
+    EXPECT_TRUE(!ink::hy4_vision::preprocess_request(request({rgba, red}), limited, images));
     for (const std::string& bad : {thin, std::string("data:image/png;base64,iVBORw0KGgo="),
                                    std::string("data:image/png;base64,!!!NOT_B64!!!")}) {
         EXPECT_HY4V_OK(ok = ink::hy4_vision::preprocess_request(request({red, bad}), cfg, images));

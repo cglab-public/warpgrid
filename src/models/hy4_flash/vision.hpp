@@ -20,7 +20,8 @@ namespace hy4_vision {
 /**
  * Vision tower, projector and image processor settings. Geometry comes from `vision_config` in `config.json`.
  * The pixel limits, mean and std come from `image_processor` in `processor_config.json`; the defaults are the
- * published values and apply when a checkpoint does not carry that file.
+ * published values and apply when a checkpoint does not carry that file. `max_request_tokens` limits the image tokens
+ * of one request, and with them the host memory that its decoded patches take.
  */
 struct VisionConfig {
     int layers = 27;
@@ -37,6 +38,7 @@ struct VisionConfig {
     int64_t max_pixels = 4194304;
     std::array<float, 3> mean{0.5f, 0.5f, 0.5f};
     std::array<float, 3> std_dev{0.5f, 0.5f, 0.5f};
+    int max_request_tokens = 65536;
     int32_t image_token_id = 120120;
     int32_t image_start_token_id = 120118;
     int32_t image_end_token_id = 120119;
@@ -121,20 +123,24 @@ inline VisionConfig parse_config(const json::Value& root, const json::Value& pro
     if (integer(vision, "temporal_patch_size", 1) != 1)
         throw std::runtime_error("Hy4Flash vision: unsupported temporal_patch_size");
 
+    const auto dimension = [&](const char* key, int fallback, int64_t limit) {
+        const int64_t value = integer(vision, key, fallback);
+        if (value < 1 || value > limit) throw std::runtime_error(std::string("Hy4Flash vision: invalid ") + key);
+        return static_cast<int>(value);
+    };
+
     VisionConfig cfg;
-    cfg.layers = static_cast<int>(integer(vision, "num_hidden_layers", cfg.layers));
-    cfg.hidden = static_cast<int>(integer(vision, "hidden_size", cfg.hidden));
-    cfg.heads = static_cast<int>(integer(vision, "num_attention_heads", cfg.heads));
-    cfg.intermediate = static_cast<int>(integer(vision, "intermediate_size", cfg.intermediate));
-    cfg.channels = static_cast<int>(integer(vision, "num_channels", cfg.channels));
-    cfg.patch = static_cast<int>(integer(vision, "patch_size", cfg.patch));
-    cfg.merge = static_cast<int>(integer(vision, "spatial_merge_size", cfg.merge));
-    cfg.out_hidden = static_cast<int>(integer(vision, "out_hidden_size", cfg.out_hidden));
-    if (cfg.layers < 1 || cfg.hidden < 1 || cfg.heads < 1 || cfg.hidden % cfg.heads != 0 ||
-        cfg.intermediate < 1 || cfg.channels != 3 || cfg.patch < 1 || cfg.merge < 1 || cfg.out_hidden < 1)
+    cfg.layers = dimension("num_hidden_layers", cfg.layers, 1024);
+    cfg.hidden = dimension("hidden_size", cfg.hidden, 65536);
+    cfg.heads = dimension("num_attention_heads", cfg.heads, 65536);
+    cfg.intermediate = dimension("intermediate_size", cfg.intermediate, 1 << 20);
+    cfg.channels = dimension("num_channels", cfg.channels, 3);
+    cfg.patch = dimension("patch_size", cfg.patch, 1024);
+    cfg.merge = dimension("spatial_merge_size", cfg.merge, 64);
+    cfg.out_hidden = dimension("out_hidden_size", cfg.out_hidden, 1 << 20);
+    if (cfg.hidden % cfg.heads != 0 || cfg.channels != 3)
         throw std::runtime_error("Hy4Flash vision: invalid tower geometry");
-    cfg.position_edge = static_cast<int>(
-        integer(vision, "max_image_size", static_cast<int64_t>(cfg.position_edge) * cfg.patch) / cfg.patch);
+    cfg.position_edge = dimension("max_image_size", cfg.position_edge * cfg.patch, 1 << 24) / cfg.patch;
     if (cfg.position_edge < 1) throw std::runtime_error("Hy4Flash vision: invalid max_image_size");
 
     if (processor.is_object() && processor.contains("image_processor")) {
@@ -152,6 +158,7 @@ inline VisionConfig parse_config(const json::Value& root, const json::Value& pro
     }
     const int64_t cell_pixels = static_cast<int64_t>(cfg.cell()) * cfg.cell();
     if (cfg.min_pixels < 1 || cfg.max_pixels < cell_pixels || cfg.max_pixels < cfg.min_pixels ||
+        cfg.max_pixels > 64LL * 1024LL * 1024LL ||
         cfg.std_dev[0] <= 0.0f || cfg.std_dev[1] <= 0.0f || cfg.std_dev[2] <= 0.0f)
         throw std::runtime_error("Hy4Flash vision: invalid image processor limits");
     return cfg;
@@ -371,7 +378,8 @@ inline bool decode_image_rgb(
 
 /**
  * Decodes and preprocesses every image of a chat request, in the order of the rendered prompt. Returns false when one
- * cannot be used; like the official template, it does not accept images in system messages.
+ * cannot be used or when all together need more than `max_request_tokens`; like the official template, it does not
+ * accept images in system messages.
  */
 inline bool preprocess_request(
     const json::Value& request, const VisionConfig& cfg, std::vector<PreprocessedImage>& images) {
@@ -381,17 +389,21 @@ inline bool preprocess_request(
     for (const size_t i : Tokenizer::hy4_flash_message_order(messages)) {
         const auto& content = messages[i]["content"];
         const std::string& role = messages[i]["role"].as_str();
-        if ((role == "system" || role == "developer") && content.is_array() &&
-            std::any_of(content.arr.begin(), content.arr.end(), Tokenizer::is_chat_image_part)) return false;
+        if (!content.is_array() ||
+            std::none_of(content.arr.begin(), content.arr.end(), Tokenizer::is_chat_image_part)) continue;
+        if (role == "system" || role == "developer") return false;
         ordered["messages"].arr.push_back(messages[i]);
     }
     std::vector<std::string> urls;
     if (!extract_openai_image_urls(ordered, urls)) return false;
+    int64_t tokens = 0;
     for (const auto& url : urls) {
         std::vector<uint8_t> encoded, rgb;
         int width = 0, height = 0;
         if (!parse_data_url(url, encoded) || !decode_image_rgb(encoded, rgb, width, height)) return false;
         try {
+            tokens += plan_grid(width, height, cfg).tokens();
+            if (tokens > cfg.max_request_tokens) return false;
             images.push_back(preprocess_rgb(rgb.data(), width, height, cfg));
         } catch (const std::invalid_argument&) {
             return false;

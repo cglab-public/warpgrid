@@ -750,10 +750,10 @@ inline void reconstruct_unrotated_f32(
     float unit_override = 0.0f) {
     validate_rotation(rot_in, K, sign_in != nullptr);
     validate_rotation(rot_out, N, out_signs != nullptr);
-    if (rot_in > 1u && sign_in_words < K / 32u) {
+    if (rot_in > 1u && sign_in_words < (K + 31u) / 32u) {
         throw std::out_of_range("FITQ 2.0 sign_in buffer too small");
     }
-    if (rot_out > 1u && out_signs_words < N / 32u) {
+    if (rot_out > 1u && out_signs_words < (N + 31u) / 32u) {
         throw std::out_of_range("FITQ 2.0 out_signs buffer too small");
     }
     const size_t total = checked_mul(N, K, "unrotated matrix element count");

@@ -133,6 +133,17 @@ static void test_hy4_flash_fitq2_engram_table_geometry() {
     m.tensors.at(q).engram_group_size = 96u;
     m.tensors.at(q).shape[0] -= 1;
     EXPECT_TRUE(hy4_fitq2_error([&] { ink::hy4_fitq2::engram_table(m, cfg, 1); }).find(q) != std::string::npos);
+    m.tensors.at(q).shape = {164994380, 47};
+    m.tensors.at(q).engram_group_size = 95u;
+    auto odd = cfg;
+    odd.engram_n_embed_per_ngram = 95 * odd.engram_n_head_per_ngram;
+    EXPECT_EQ(odd.engram_head_dim(), 95);
+    EXPECT_TRUE(hy4_fitq2_error([&] { ink::hy4_fitq2::engram_table(m, odd, 1); }).find(q) != std::string::npos);
+    for (const int64_t bad : {int64_t{0}, int64_t{-5}, std::numeric_limits<int64_t>::max()}) {
+        auto broken = cfg;
+        broken.engram_layer_head_vocab_sizes.at(2).back().back() = bad;
+        EXPECT_TRUE(!hy4_fitq2_error([&] { ink::hy4_fitq2::engram_rows(broken, 1); }).empty());
+    }
 }
 
 static void test_hy4_flash_fitq2_engram_row_decode_matches_checkpoint() {
@@ -210,6 +221,9 @@ static void test_hy4_flash_fitq2_memory_plan_four_slots_256k() {
     EXPECT_EQ(ink::hy4_fitq2::plan_memory(w, rq).headroom(), static_cast<size_t>(0));
     rq.kv_bytes_per_slot = std::numeric_limits<size_t>::max() / 2u;
     EXPECT_TRUE(!hy4_fitq2_error([&] { ink::hy4_fitq2::plan_memory(w, rq); }).empty());
+    rq.kv_bytes_per_slot = 0u;
+    w.experts = std::numeric_limits<size_t>::max() - 1000u;
+    EXPECT_TRUE(!hy4_fitq2_error([&] { ink::hy4_fitq2::plan_memory(w, rq); }).empty());
 }
 
 static void test_hy4_flash_fitq2_packed_tensor_reads_as_f32() {
@@ -223,6 +237,26 @@ static void test_hy4_flash_fitq2_packed_tensor_reads_as_f32() {
     EXPECT_HY4_OK(ink::hy4_fitq2::read_packed_as_f32(archive, "w", got));
     EXPECT_EQ(got.size(), expected.size());
     for (size_t i = 0; i < got.size(); ++i) EXPECT_TRUE(std::fabs(got[i] - expected[i]) <= 1e-6f);
+}
+
+static void test_hy4_flash_fitq2_partial_sign_words_are_required() {
+    const auto code = ink::fitq2::lookup("fq4");
+    const std::vector<uint8_t> streams(ink::fitq2::packed_stream_bytes(code, 16u, 48u), 0x5au);
+    const std::vector<float> scales(16u, 1.0f);
+    const std::vector<uint32_t> signs = {0u, 0xffffu};
+    std::vector<float> plain(16u * 48u), flipped(16u * 48u);
+    const auto read = [&](const uint32_t* words, size_t count, std::vector<float>& out) {
+        ink::fitq2::reconstruct_unrotated_f32(
+            code, streams.data(), streams.size(), scales.data(), 16u, 16u, 48u, 16u, words, count, 1u, nullptr, 0u,
+            out.data(), out.size(), code.unit_f32());
+    };
+    const std::vector<uint32_t> none = {0u, 0u};
+    EXPECT_HY4_OK(read(none.data(), 2u, plain));
+    EXPECT_HY4_OK(read(signs.data(), 2u, flipped));
+    for (size_t i = 0; i < plain.size(); ++i) {
+        EXPECT_EQ(flipped[i], i % 48u >= 32u ? -plain[i] : plain[i]);
+    }
+    EXPECT_TRUE(!hy4_fitq2_error([&] { read(signs.data(), 1u, flipped); }).empty());
 }
 
 static void test_hy4_flash_fitq2_tensors_read_as_bf16() {
