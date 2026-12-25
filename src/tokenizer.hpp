@@ -2590,12 +2590,23 @@ public:
         const auto tools_prompt = [&]() {
             lit("# Tools\n\nYou may call one or more functions to assist with the user query."
                 "\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+            const auto& tc = req["tool_choice"];
+            const bool tc_required = tc.is_string() && tc.as_str() == "required";
+            const std::string forced_name =
+                (tc.is_object() && tc["type"].as_str() == "function" && tc["function"].is_object() &&
+                 tc["function"]["name"].is_string())
+                    ? tc["function"]["name"].as_str()
+                    : std::string{};
             bool first = true;
+            bool forced_matched = false;
             for (const auto& tool : req["tools"].arr) {
                 const auto& fn = tool.contains("function") ? tool["function"] : tool;
                 if (fn["defer_loading"].as_bool(false)) continue;
                 if (!first) lit("\n");
                 first = false;
+                if (!forced_name.empty() && fn["name"].is_string() && fn["name"].as_str() == forced_name) {
+                    forced_matched = true;
+                }
                 std::string schema;
                 for (const auto* member : json::members_in_source_order(fn)) {
                     if (member->first == "defer_loading" || member->first == "strict") continue;
@@ -2614,6 +2625,17 @@ public:
             sp("</tool_call:opensource>");
             lit("\nAt the end of function call returns, you should print ");
             sp("</tool_calls:opensource>");
+            if (!first && tc_required) {
+                lit("\n\nYou MUST call at least one of the available tools above in your response using ");
+                sp("<tool_calls:opensource>");
+                lit(". Do not respond with plain text alone.");
+            } else if (forced_matched) {
+                lit("\n\nYou MUST call the function ");
+                lit(forced_name);
+                lit(" in your response using ");
+                sp("<tool_calls:opensource>");
+                lit(". Do not respond with plain text alone.");
+            }
         };
         const std::string format_instruction = hy4_flash_format_instruction(req, has_tools);
         const auto lead_system = [&](const std::string& content) {
