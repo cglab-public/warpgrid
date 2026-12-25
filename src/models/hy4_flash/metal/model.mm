@@ -627,9 +627,8 @@ struct Hy4FlashModel::Impl {
                 at += size;
             }
         }
-        const int64_t mapped_vocab = static_cast<int64_t>(*std::max_element(token_map.begin(), token_map.end())) + 1;
-        e.multipliers = hy4_flash_ref::compute_engram_multipliers(
-            cfg.engram_seed, layer + 1, cfg.engram_max_ngram_size, mapped_vocab);
+        e.multipliers = hy4_flash_ref::engram_multipliers_for_map(
+            cfg.engram_seed, layer + 1, cfg.engram_max_ngram_size, token_map, cfg.vocab_size);
     }
 
     void load_experts(int layer, LayerWeights& w) {
@@ -914,7 +913,7 @@ struct Hy4FlashModel::Impl {
                     const std::string name = hy4_fitq2::engram_table(archive.manifest(), cfg, l).token_map;
                     token_map.resize(archive.part_bytes(name, "data") / sizeof(int32_t));
                     archive.read_part(name, "data", token_map.data(), token_map.size() * sizeof(int32_t));
-                    pad_mapped = token_map.at(static_cast<size_t>(cfg.engram_pad_id));
+                    pad_mapped = hy4_flash_ref::complete_engram_token_map(token_map, cfg.engram_pad_id, cfg.vocab_size);
                 }
             }
             for (int i = 0; with_dfly && i < dcfg.num_hidden_layers; ++i) {
