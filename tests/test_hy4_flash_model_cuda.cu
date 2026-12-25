@@ -419,6 +419,30 @@ void test_engram_table_types(const std::string& dir, const TextGolden& g) {
     check(without > 0.05, "INT4 checkpoint, the Engram layer changes the logits, rel_err=" + std::to_string(without));
 }
 
+/** Checks the request hook and the prompt hooks of the server on a checkpoint that is loaded without a vision tower. */
+void test_requests_without_tower(const std::string& dir) {
+    ink::Hy4FlashModel m;
+    m.load(dir, 4096, 512, 1);
+    check(!m.has_vision(), "INT4 checkpoint, no vision tower is loaded");
+    std::vector<ink::PreprocessedImage> images;
+    const auto accepts = [&](const std::string& content) {
+        return m.preprocess_images(json::parse(R"({"messages":[{"role":"user","content":)" + content + "}]}"), images);
+    };
+    check(accepts(R"("Hello")") && images.empty(), "INT4 checkpoint, a text request is accepted");
+    check(accepts(R"([{"type":"text","text":"Hello"}])") && images.empty(), "INT4 checkpoint, a text part is accepted");
+    m.prepare_slot_vision(0, images, {1, 2, 3}, m.vision_cfg.image_token_id);
+    const bool readable = accepts(
+        R"([{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAJ0lEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAIB3A0BAAAGveg7oAAAAAElFTkSuQmCC"}}])");
+    check(readable && images.size() == 1u, "INT4 checkpoint, an image request reports its image to the server");
+    std::string error;
+    try {
+        m.prepare_slot_vision(0, images, {1, m.vision_cfg.image_token_id, 3}, m.vision_cfg.image_token_id);
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    check(error.find("no vision tower") != std::string::npos, "INT4 checkpoint, an image prompt is refused");
+}
+
 }
 
 int main() {
@@ -460,6 +484,7 @@ int main() {
     });
     if (const char* int4 = std::getenv("HY4_TEST_INT4_DIR"); int4 != nullptr) {
         run("INT4 Engram table", [&] { test_engram_table_types(int4, g); });
+        run("INT4 requests", [&] { test_requests_without_tower(int4); });
     }
     std::printf("Hy4.1-flash model CUDA tests: %s (%d failed)\n", g_failed == 0 ? "ok" : "FAILED", g_failed);
     return g_failed == 0 ? 0 : 1;

@@ -507,7 +507,10 @@ public:
     int vision_patch_size() const noexcept { return vision_cfg.patch; }
     int vision_merge_size() const noexcept { return vision_cfg.merge; }
 
-    /** Decodes and preprocesses the images of a chat request with the rules of the model's own processor. */
+    /**
+     * Decodes and preprocesses the images of a chat request with the rules of the model's own processor. A request
+     * without images is valid on every checkpoint; the caller refuses `images` when `has_vision()` is false.
+     */
     bool preprocess_images(const json::Value& req, std::vector<PreprocessedImage>& images) const;
     void prepare_slot_vision(
         int slot_id, const std::vector<PreprocessedImage>& images, const std::vector<int32_t>& prompt_ids,
