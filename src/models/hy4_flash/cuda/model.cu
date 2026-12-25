@@ -339,7 +339,7 @@ void Hy4FlashModel::attention_per_token(
 
 /**
  * Attention of `T` consecutive tokens of one slot as matrix products over the KV rows that the tokens share: all rows of
- * their window or, with `topk`, the rows that a block of tokens selected. A block with too many different rows uses the
+ * their window or, with `topk`, the rows that a block of tokens selected. Tokens with too many different rows use the
  * kernel that works per token.
  */
 void Hy4FlashModel::prefill_attention(int layer, int T, int start_pos, int slot_id, const int32_t* topk, int sparse_k) {
@@ -357,6 +357,10 @@ void Hy4FlashModel::prefill_attention(int layer, int T, int start_pos, int slot_
         shared.first_position = start_pos;
         shared.first_column = shared.window > 0 ? std::max(0, start_pos + 1 - shared.window) : 0;
         const int columns = start_pos + T - shared.first_column;
+        if (columns > shared_buffers.kv_rows) {
+            attention_per_token(layer, T, slot_id, d_q_mla, d_attn_lat, nullptr, nullptr, start_pos, nullptr, 0);
+            return;
+        }
         hy4_cuda::launch_shared_kv_rows(source, nullptr, shared.first_column, columns, shared_buffers, shape, stream);
         hy4_cuda::shared_attention(
             cublas, stream, d_q_mla, d_attn_lat, lw.learnable_sink, shape, shared, shared_buffers, T, columns, scale);

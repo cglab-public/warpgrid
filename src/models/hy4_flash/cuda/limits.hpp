@@ -73,6 +73,8 @@ inline void check_model_limits(const Hy4FlashConfig& cfg) {
         require(cfg.compressed_indexer_head_dim % 8 == 0, "compressed_indexer_head_dim must be a multiple of 8");
         at_most("compressed_indexer_candidate_topk", cfg.compressed_indexer_candidate_topk,
                 kMaxSelectedGroups * cfg.compressed_indexer_compress_ratio);
+        require(cfg.compressed_indexer_candidate_topk % cfg.compressed_indexer_compress_ratio == 0,
+                "compressed_indexer_candidate_topk must be a multiple of compressed_indexer_compress_ratio");
     }
     at_most("hidden_size", cfg.hidden_size, kMaxHiddenSize);
     for (const auto& [name, width] : {std::pair{"hidden_size", cfg.hidden_size}, std::pair{"q_lora_rank", cfg.q_lora_rank},

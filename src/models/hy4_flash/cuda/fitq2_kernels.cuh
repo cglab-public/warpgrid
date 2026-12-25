@@ -75,8 +75,8 @@ inline void load_fitq2_moe_layer(
     Qwen4FitqPackedLayerExperts host;
     hy4_fitq2::pack_moe_layer(archive, cfg, layer, host);
     if (host.gu_rot_out > 1u || host.dn_rot_out > 1u || host.dn_rot_in != 128u || !host.dn_has_in_signs ||
-        host.moe_inter % 128u != 0u || host.hidden_size % 32u != 0u) {
-        throw std::runtime_error("Hy4Flash FITQ 2.0: unsupported expert rotation in layer " + std::to_string(layer));
+        host.moe_inter % 128u != 0u || host.hidden_size % 64u != 0u) {
+        throw std::runtime_error("Hy4Flash FITQ 2.0: unsupported expert rotation or width in layer " + std::to_string(layer));
     }
     with_fitq2_expert_decoder(codes.gate_up, [](auto) {});
     with_fitq2_expert_decoder(codes.down, [](auto) {});
@@ -519,7 +519,18 @@ inline void launch_fitq2_moe_bf16(
     const uint32_t max_groups = std::min(slots, experts + slots / kFitq2MmaRows);
     const size_t index_words =
         3u * static_cast<size_t>(experts) + 2u + 3u * static_cast<size_t>(slots) + 2u * static_cast<size_t>(max_groups);
-    if (T < kFitq2MoeGroupedRows || 2u * index_words > static_cast<size_t>(slots) * banks.inter) {
+    const bool tables_fit = 2u * index_words <= static_cast<size_t>(slots) * banks.inter;
+    if (T >= kFitq2MoeGroupedRows && !tables_fit) {
+        for (uint32_t t = 0u; t < T; t += kFitq2MoeGroupedRows - 1u) {
+            const size_t row = static_cast<size_t>(t) * banks.latent;
+            const size_t pair = static_cast<size_t>(t) * K_top;
+            launch_fitq2_moe_bf16(
+                x + row, topk_ids + pair, topk_w + pair, banks, scratch, out + row, std::min(T - t, kFitq2MoeGroupedRows - 1u),
+                K_top, swiglu_limit, stream);
+        }
+        return;
+    }
+    if (T < kFitq2MoeGroupedRows) {
         cuda_quant::launch_fwht_rot<true, false, false>(
             x, banks.gu_in_signs, scratch.x_rot, T, banks.latent, rot, stream);
         launch_fitq2_moe_proj_tiled<true>(scratch.x_rot, topk_ids, banks, scratch.gate_up, slots, K_top, stream);

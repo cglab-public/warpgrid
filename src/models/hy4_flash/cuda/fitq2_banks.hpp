@@ -30,8 +30,8 @@ struct Fitq2MoeBanks {
 };
 
 /**
- * Scratch for up to `T * K_top` token and expert pairs. `x_rot` is `[T, latent]`, the others are per pair with
- * `2 * inter`, `inter` and `latent` values.
+ * Scratch for up to `T * K_top` token and expert pairs. `x_rot` is `[T, latent]`, `act_rot` and `down` are per pair with
+ * `inter` and `latent` values. `gate_up` has `2 * inter` values for the pairs of up to `kFitq2MoeGroupedRows` tokens.
  */
 struct Fitq2MoeScratch {
     float* x_rot = nullptr;

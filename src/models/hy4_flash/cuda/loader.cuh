@@ -789,6 +789,7 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     shared_buffers.result = static_cast<float*>(gpu_alloc(head_rows * shared.rank * sizeof(float)));
     shared_buffers.cells = hy4_cuda::kSharedAttentionCells;
     shared_buffers.rows = hy4_cuda::kSharedAttentionRows;
+    shared_buffers.kv_rows = static_cast<int>(shared_rows);
 
     if (cfg.use_compressed_indexer) {
         const hy4_cuda::SharedRowTables tables{hy4_cuda::kSharedBlockRows, (max_seq_len + 31) / 32, hy4_cuda::kMaxSharedColumns};
@@ -876,7 +877,8 @@ void Hy4FlashModel::allocate_fitq2_buffers() {
     const size_t latent = static_cast<size_t>(cfg.routed_expert_hidden_size);
     const size_t inter = static_cast<size_t>(cfg.moe_intermediate_size);
     fitq2_moe_scratch.x_rot = static_cast<float*>(gpu_alloc(T * latent * sizeof(float)));
-    fitq2_moe_scratch.gate_up = static_cast<float*>(gpu_alloc(pairs * 2u * inter * sizeof(float)));
+    const size_t tiled_pairs = std::min<size_t>(T, hy4_cuda::kFitq2MoeGroupedRows) * static_cast<size_t>(cfg.num_experts_per_tok);
+    fitq2_moe_scratch.gate_up = static_cast<float*>(gpu_alloc(tiled_pairs * 2u * inter * sizeof(float)));
     fitq2_moe_scratch.act_rot = static_cast<float*>(gpu_alloc(pairs * inter * sizeof(float)));
     fitq2_moe_scratch.down = static_cast<float*>(gpu_alloc(pairs * latent * sizeof(float)));
 }
