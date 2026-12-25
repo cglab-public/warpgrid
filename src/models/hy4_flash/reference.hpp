@@ -145,6 +145,21 @@ inline std::vector<int64_t> compute_engram_multipliers(
 }
 
 /**
+ * Computes the multipliers for a checkpoint's token map. The compressed vocabulary is the highest mapped id plus one,
+ * which is smaller than the map because several tokens share an id. An empty map falls back to `vocab_size`.
+ */
+inline std::vector<int64_t> engram_multipliers_for_map(
+    int seed,
+    int layer_id_one_based,
+    int max_ngram_size,
+    const std::vector<int32_t>& token_map,
+    int64_t vocab_size) {
+    const int64_t compressed =
+        token_map.empty() ? vocab_size : static_cast<int64_t>(*std::max_element(token_map.begin(), token_map.end())) + 1;
+    return compute_engram_multipliers(seed, layer_id_one_based, max_ngram_size, compressed);
+}
+
+/**
  * Computes Engram global hash buckets for a single sequence `input_ids[0..T-1]` on one Engram layer.
  * Output has shape `[T, (max_ngram_size - 1) * n_heads]` with `-1` for skipped tokens.
  */
