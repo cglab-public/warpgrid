@@ -20,7 +20,7 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
     - [`Muse-Glimmer-1.5-30B-NVFP4` (`1× DGX Spark`)](#muse-glimmer-15-30b-nvfp4-1-dgx-spark)
     - [`Inkling-2-Mini` (`1× DGX Spark`)](#inkling-2-mini-1-dgx-spark)
   - [2× DGX Spark (`TP=2` over 200GbE / Dual-Rail RoCE RDMA)](#2-dgx-spark-tp2-over-200gbe--dual-rail-roce-rdma)
-    - [`Hy4.1-flash-INT4` (`2× DGX Spark`, DFly2.1 `k=5`, `262K`)](#hy41-flash-int4-2-dgx-spark-dfly21-k5-262k)
+    - [`Hy4.1-flash-INT4` (`2× DGX Spark`, DFly2.1 `k=5`)](#hy41-flash-int4-2-dgx-spark-dfly21-k5)
     - [`GLM-5.4` EXL3 2.25 bpw (`2× DGX Spark`, `262K`)](#glm-54-exl3-225-bpw-2-dgx-spark-262k)
     - [`NemoChonk-Flash-422B` EXL3 3.0 bpw (`2× DGX Spark`, 100% Resident)](#nemochonk-flash-422b-exl3-30-bpw-2-dgx-spark-100-resident)
     - [`NemoChonk-Flash-422B` FITQ2 3.5 bpw (`2× DGX Spark`, `262K`)](#nemochonk-flash-422b-fitq2-35-bpw-2-dgx-spark-262k)
@@ -67,7 +67,7 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
 | Platform | Backend / Build | `Qwen4-35B-A3B` (`NVFP4` / `FP8` / `FITQ2`) | `NemoChonk` (`Nano 95B` / `Flash 422B`) | `Muse-Glimmer-1.5` | `Inkling-2-Mini` | `DeepSeek-V4.1-Flash` | `Hy4.1-flash` / `GLM-5.4` |
 |---|---|---|---|---|---|---|---|
 | **1× NVIDIA DGX Spark (`TP=1`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark.sh`](recipes/qwen4/dgx-spark.sh) (`NVFP4`)<br>[`recipes/qwen4/fp8-dgx-spark.sh`](recipes/qwen4/fp8-dgx-spark.sh) (`FP8`)<br>[`recipes/qwen4/fitq2-dgx-spark.sh`](recipes/qwen4/fitq2-dgx-spark.sh) (`FITQ2-2.75bpw`, `262K`) | [`recipes/nemochonk/nano-dgx-spark.sh`](recipes/nemochonk/nano-dgx-spark.sh) (`Nano 95B`) | [`recipes/muse-glimmer/dgx-spark.sh`](recipes/muse-glimmer/dgx-spark.sh) | [`recipes/inkling/dgx-spark.sh`](recipes/inkling/dgx-spark.sh) | — | — |
-| **2× NVIDIA DGX Spark (`TP=2`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) | [`recipes/nemochonk/flash-422b-exl3-dgx-spark-tp2.sh`](recipes/nemochonk/flash-422b-exl3-dgx-spark-tp2.sh) (`Flash 422B EXL3`, 100% resident)<br>[`recipes/nemochonk/flash-422b-fitq2-dgx-spark-tp2.sh`](recipes/nemochonk/flash-422b-fitq2-dgx-spark-tp2.sh) (`Flash 422B FITQ2-3.5bpw`, `262K`) | — | [`recipes/inkling/dgx-spark-tp2.sh`](recipes/inkling/dgx-spark-tp2.sh) | [`recipes/deepseek/dgx-spark-tp2.sh`](recipes/deepseek/dgx-spark-tp2.sh) (`1017`)<br>[`recipes/deepseek/dgx-spark-1214-tp2.sh`](recipes/deepseek/dgx-spark-1214-tp2.sh) (`1214`, `COLD_MOE_PCT=0` + Paged CSA2 `8×262K`) | [`recipes/hy41-flash/dgx-spark-tp2.sh`](recipes/hy41-flash/dgx-spark-tp2.sh) (`Hy4.1-flash-INT4`, `DFly2.1 k=5`, `262K`)<br>[`recipes/glm54/dgx-spark-tp2.sh`](recipes/glm54/dgx-spark-tp2.sh) (`GLM-5.4 EXL3-2.25bpw`, `262K`) |
+| **2× NVIDIA DGX Spark (`TP=2`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) | [`recipes/nemochonk/flash-422b-exl3-dgx-spark-tp2.sh`](recipes/nemochonk/flash-422b-exl3-dgx-spark-tp2.sh) (`Flash 422B EXL3`, 100% resident)<br>[`recipes/nemochonk/flash-422b-fitq2-dgx-spark-tp2.sh`](recipes/nemochonk/flash-422b-fitq2-dgx-spark-tp2.sh) (`Flash 422B FITQ2-3.5bpw`, `262K`) | — | [`recipes/inkling/dgx-spark-tp2.sh`](recipes/inkling/dgx-spark-tp2.sh) | [`recipes/deepseek/dgx-spark-tp2.sh`](recipes/deepseek/dgx-spark-tp2.sh) (`1017`)<br>[`recipes/deepseek/dgx-spark-1214-tp2.sh`](recipes/deepseek/dgx-spark-1214-tp2.sh) (`1214`, `COLD_MOE_PCT=0` + Paged CSA2 `8×262K`) | [`recipes/hy41-flash/dgx-spark-tp2.sh`](recipes/hy41-flash/dgx-spark-tp2.sh) (`Hy4.1-flash-INT4`, `DFly2.1 k=5`, `4×16K`)<br>[`recipes/glm54/dgx-spark-tp2.sh`](recipes/glm54/dgx-spark-tp2.sh) (`GLM-5.4 EXL3-2.25bpw`, `262K`) |
 | **NVIDIA RTX PRO 6000 Blackwell** | CUDA `sm_120a` (`make -j ARCH=sm_120a`) | [`recipes/qwen4/rtx-pro-6000.sh`](recipes/qwen4/rtx-pro-6000.sh) | — | — | [`recipes/inkling/rtx-pro-6000.sh`](recipes/inkling/rtx-pro-6000.sh) | — | — |
 | **AMD Strix Halo (`gfx1151`)** | ROCm 7.2 (`make -j ROCM=1 ROCM_ARCH=gfx1151`) | [`recipes/qwen4/fp8-strix-halo-rocm.sh`](recipes/qwen4/fp8-strix-halo-rocm.sh) (`FP8`)<br>[`recipes/qwen4/fitq2-strix-halo-rocm.sh`](recipes/qwen4/fitq2-strix-halo-rocm.sh) (`FITQ2-3bpw`, `262K`) | [`recipes/nemochonk/nano-strix-halo-rocm.sh`](recipes/nemochonk/nano-strix-halo-rocm.sh) (`Nano 95B` / `EXL3`)<br>[`recipes/nemochonk/flash-422b-strix-halo-cold-moe.sh`](recipes/nemochonk/flash-422b-strix-halo-cold-moe.sh) (`Flash 422B` Cold-MoE) | [`recipes/muse-glimmer/strix-halo-rocm.sh`](recipes/muse-glimmer/strix-halo-rocm.sh) | — | — | — |
 | **AMD Instinct MI350X** | ROCm/HIP (`make -j ROCM=1 ROCM_ARCH=gfx950`) | [`recipes/qwen4/mi350x-rocm.sh`](recipes/qwen4/mi350x-rocm.sh) | — | — | [`recipes/inkling/mi350x-rocm.sh`](recipes/inkling/mi350x-rocm.sh) | — | — |
@@ -218,9 +218,9 @@ MODE=fast-fp8 ./recipes/inkling/dgx-spark.sh
 
 Set your RoCE interface and HCA names (`ip -br a`, `ibv_devinfo`). Always start **Rank 0 first** so it binds `TP_MASTER` before Rank 1 connects. If `libnccl.so.2` is not in the default dynamic linker path, set `WARPGRID_NCCL_LIB=/path/to/libnccl.so.2`.
 
-#### `Hy4.1-flash-INT4` (`2× DGX Spark`, DFly2.1 `k=5`, `262K`)
+#### `Hy4.1-flash-INT4` (`2× DGX Spark`, DFly2.1 `k=5`)
 
-Serves `tencent/Hy4.1-flash-INT4` across `2× DGX Spark TP=2` over Dual-Rail 200GbE ibverbs RDMA with the built-in 5-layer **DFly2.1** speculative drafter (`--draft-k 5`, `--max-seq 262144`, `--max-slots 4`; set `DRAFT_K=0` for pure `k=0`, or `MAX_SLOTS=8 MAX_SEQ=65536` for 8-way concurrency):
+Serves `tencent/Hy4.1-flash-INT4` across `2× DGX Spark TP=2` over Dual-Rail 200GbE ibverbs RDMA with the built-in 5-layer **DFly2.1** speculative drafter (`--draft-k 5`, `--max-seq 16384`, `--max-slots 4`, `--max-chunk 1024` — live-verified at `116/121 GiB`, `0` swap on 128 GB Sparks; use `DRAFT_K=0` for pure `k=0`, `MAX_SLOTS=1 MAX_SEQ=65536` for 65K single-slot, `MAX_SLOTS=8 MAX_SEQ=8192` for 8-way concurrency, or `MAX_SEQ=262144` on higher-VRAM clusters):
 
 ```bash
 # 1. Master (Rank 0, serves OpenAI API + /dashboard on :8888):
@@ -234,7 +234,7 @@ TP_RANK=1 TP_MASTER=192.168.100.10:29500 \
   ./recipes/hy41-flash/dgx-spark-tp2.sh
 ```
 
-| Mode (`2× DGX Spark`, `sm_121a`, `TP=2`, `--max-seq 262144`) | `c=1` | `c=2` | `c=4` | `c=8` | Prefill |
+| Mode (`2× DGX Spark`, `sm_121a`, `TP=2`, live-verified) | `c=1` | `c=2` | `c=4` | `c=8` | Prefill |
 |---|---:|---:|---:|---:|---|
 | **Lossless `k=0` (`DRAFT_K=0`)** | **`31.40 tok/s`** | **`52.95 tok/s`** | **`83.55 tok/s`** | **`124.89 tok/s`** | **`739.4 tok/s`** (`618` tok) · **`363.9 tok/s`** (`4K` tok) |
 | **Built-in DFly2.1 (`--draft-k 5`)** | **`53.1–59.9 tok/s`** | **`84.56 tok/s`** | **`100.56 tok/s`** | **`134.29 tok/s`** | — |
