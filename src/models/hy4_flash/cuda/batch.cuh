@@ -35,6 +35,7 @@ void Hy4FlashModel::upload_engram_rows(const hy4_flash_batch::RowPlan& plan) {
             hy4_flash_batch::engram_row_hashes(
                 slots[static_cast<size_t>(plan.seq_slot[si])].token_history, plan.seq_pos[si], plan.seq_len[si],
                 spec, h_eg_win_scratch, dst);
+            skip_engram_rows(plan.tokens.data() + plan.seq_off[si], plan.seq_len[si], dst);
             dst += static_cast<size_t>(plan.seq_len[si]) * heads;
         }
     }
@@ -102,6 +103,7 @@ void Hy4FlashModel::run_forward_rows(const hy4_flash_batch::RowPlan& plan) {
     hy4_cuda_check(cudaMemcpyAsync(d_tokens, h_tok, bytes, cudaMemcpyHostToDevice, stream), "rows_tok_h2d");
     hy4_cuda_check(cudaMemcpyAsync(d_row_pos, h_pos, bytes, cudaMemcpyHostToDevice, stream), "rows_pos_h2d");
     hy4_cuda_check(cudaMemcpyAsync(d_row_slot, h_slot, bytes, cudaMemcpyHostToDevice, stream), "rows_slot_h2d");
+    upload_rope_rows(plan.row_slot.data(), plan.row_pos.data(), N);
 
     bool collectives_graph_safe = (tp_size == 1);
 #ifdef WARPGRID_USE_IBVERBS

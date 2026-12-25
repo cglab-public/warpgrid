@@ -16,6 +16,7 @@ struct TextGolden {
     std::vector<int32_t> tokens;
     std::vector<int32_t> lengths;
     std::vector<float> logits;
+    std::vector<ink::PreprocessedImage> images;
     size_t vocab = 0u;
 
     explicit TextGolden(const std::string& path) {
@@ -29,12 +30,43 @@ struct TextGolden {
         read("lengths", lengths);
         read("logits", logits);
         vocab = logits.size() / lengths.size();
+        if (!f.has("image_grids")) return;
+        std::vector<int32_t> grids;
+        std::vector<float> pixels;
+        read("image_grids", grids);
+        read("image_pixels", pixels);
+        auto next = pixels.begin();
+        for (size_t i = 0u; i + 1u < grids.size(); i += 2u) {
+            ink::PreprocessedImage image;
+            image.vit_grid_h = grids[i];
+            image.vit_grid_w = grids[i + 1u];
+            image.grid_h = image.vit_grid_h / 2;
+            image.grid_w = image.vit_grid_w / 2;
+            image.total_tokens = image.grid_h * (image.grid_w + 1);
+            const auto end = next + static_cast<std::ptrdiff_t>(image.vit_grid_h) * image.vit_grid_w * 768;
+            image.patches_f32.assign(next, end);
+            next = end;
+            images.push_back(std::move(image));
+        }
+    }
+
+    /** Returns a prompt length near 512 whose next token is not part of an image. */
+    int text_length(int32_t image_token) const {
+        size_t n = std::min<size_t>(512u, tokens.size());
+        while (n < tokens.size() && tokens[n] == image_token) ++n;
+        return static_cast<int>(n);
     }
 
     std::vector<float> row(size_t i) const {
         return {logits.begin() + static_cast<std::ptrdiff_t>(i * vocab), logits.begin() + static_cast<std::ptrdiff_t>((i + 1u) * vocab)};
     }
 };
+
+/** Clears a slot and gives it the images of the golden prompt. */
+void start_slot(ink::Hy4FlashModel& m, const TextGolden& g, int slot) {
+    m.reset_cache(slot);
+    if (!g.images.empty()) m.prepare_slot_vision(slot, g.images, g.tokens, m.vision_cfg.image_token_id);
+}
 
 int32_t best(const std::vector<float>& v) {
     return static_cast<int32_t>(std::max_element(v.begin(), v.end()) - v.begin());
@@ -47,40 +79,40 @@ void compare(const std::vector<float>& got, const std::vector<float>& want, doub
     check(err < limit, what + text);
 }
 
-void test_text_logits(ink::Hy4FlashModel& m, const TextGolden& g) {
+void test_text_logits(ink::Hy4FlashModel& m, const TextGolden& g, double limit) {
     std::vector<float> got;
     for (size_t i = 0u; i < g.lengths.size(); ++i) {
-        m.reset_cache(0);
+        start_slot(m, g, 0);
         const auto t0 = std::chrono::steady_clock::now();
         m.forward_logits(g.tokens.data(), g.lengths[i], 0, got, 0);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        compare(got, g.row(i), 0.05, "prompt of " + std::to_string(g.lengths[i]) + " tokens, " + std::to_string(ms) + " ms,");
+        compare(got, g.row(i), limit, "prompt of " + std::to_string(g.lengths[i]) + " tokens, " + std::to_string(ms) + " ms,");
     }
 }
 
-void test_token_by_token(ink::Hy4FlashModel& m, const TextGolden& g, int limit) {
+void test_token_by_token(ink::Hy4FlashModel& m, const TextGolden& g, int tokens, double limit) {
     std::vector<float> got;
-    m.reset_cache(1);
+    start_slot(m, g, 1);
     size_t next = 0u;
-    for (int t = 0; t < limit; ++t) {
+    for (int t = 0; t < tokens; ++t) {
         m.forward_logits(g.tokens.data() + t, 1, t, got, 1);
         if (next < g.lengths.size() && g.lengths[next] == t + 1) {
-            compare(got, g.row(next++), 0.05, "one token at a time up to " + std::to_string(t + 1));
+            compare(got, g.row(next++), limit, "one token at a time up to " + std::to_string(t + 1));
         }
     }
 }
 
 void test_greedy_and_batch(ink::Hy4FlashModel& m, const TextGolden& g) {
-    const int L = 64;
+    const int L = g.text_length(m.vision_cfg.image_token_id);
     std::vector<int32_t> alone;
-    m.reset_cache(0);
+    start_slot(m, g, 0);
     int32_t tok = m.forward_and_greedy(g.tokens.data(), L, 0, 0);
     for (int i = 0; i < 12; ++i) {
         alone.push_back(tok);
         tok = m.forward_and_greedy(&tok, 1, L + i, 0);
     }
-    m.reset_cache(0);
-    m.reset_cache(1);
+    start_slot(m, g, 0);
+    start_slot(m, g, 1);
     std::vector<int32_t> last = {m.forward_and_greedy(g.tokens.data(), L, 0, 0), m.forward_and_greedy(g.tokens.data(), L, 0, 1)};
     const std::vector<int32_t> slots = {0, 1};
     std::vector<int32_t> a, b;
@@ -98,8 +130,8 @@ void test_greedy_and_batch(ink::Hy4FlashModel& m, const TextGolden& g) {
 
 void test_draft_and_verify(ink::Hy4FlashModel& m, const TextGolden& g) {
     check(m.dfly_active(), "DFly2.1 drafter loaded");
-    const int L = 64, k = 7;
-    m.reset_cache(0);
+    const int L = g.text_length(m.vision_cfg.image_token_id), k = 7;
+    start_slot(m, g, 0);
     const int32_t anchor = m.forward_and_greedy(g.tokens.data(), L, 0, 0);
     std::vector<int32_t> drafts(static_cast<size_t>(k), -1);
     m.draft_tokens(anchor, L, k, drafts.data(), 0);
@@ -110,7 +142,7 @@ void test_draft_and_verify(ink::Hy4FlashModel& m, const TextGolden& g) {
     block.insert(block.end(), drafts.begin(), drafts.end());
     std::vector<int32_t> verified(block.size());
     m.forward_verify_greedy(block.data(), static_cast<int>(block.size()), L, verified.data(), 0);
-    m.reset_cache(0);
+    start_slot(m, g, 0);
     m.forward_and_greedy(g.tokens.data(), L, 0, 0);
     std::vector<int32_t> serial;
     for (size_t i = 0u; i < block.size(); ++i) {
@@ -128,17 +160,27 @@ int main() {
         std::printf("Hy4.1-flash model CUDA tests: skipped, set HY4_TEST_TRUNCATED_DIR and HY4_TEST_TEXT_GOLDEN\n");
         return 0;
     }
-    run("model", [&] {
-        const TextGolden g(golden);
-        ink::Hy4FlashModel m;
-        m.draft_k = std::getenv("HY4_TEST_DRAFT") != nullptr ? 7 : 0;
+    const TextGolden g(golden);
+    const auto load = [&](ink::Hy4FlashModel& m, bool kv_fp8) {
         const auto t0 = std::chrono::steady_clock::now();
+        m.kv_fp8 = kv_fp8;
         m.load(dir, 4096, 512, 2);
         std::printf("loaded in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-        run("text logits", [&] { test_text_logits(m, g); });
-        run("token by token", [&] { test_token_by_token(m, g, 65); });
-        run("greedy and batch", [&] { test_greedy_and_batch(m, g); });
-        if (m.draft_k > 0) run("draft and verify", [&] { test_draft_and_verify(m, g); });
+    };
+    run("BF16 KV", [&] {
+        ink::Hy4FlashModel m;
+        load(m, false);
+        test_text_logits(m, g, 0.03);
+        test_token_by_token(m, g, 110, 0.03);
+    });
+    run("FP8 KV", [&] {
+        ink::Hy4FlashModel m;
+        m.draft_k = std::getenv("HY4_TEST_DRAFT") != nullptr ? 7 : 0;
+        load(m, true);
+        test_text_logits(m, g, 0.08);
+        test_token_by_token(m, g, 110, 0.05);
+        test_greedy_and_batch(m, g);
+        if (m.draft_k > 0) test_draft_and_verify(m, g);
     });
     std::printf("Hy4.1-flash model CUDA tests: %s (%d failed)\n", g_failed == 0 ? "ok" : "FAILED", g_failed);
     return g_failed == 0 ? 0 : 1;

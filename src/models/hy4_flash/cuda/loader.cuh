@@ -916,6 +916,7 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
 
     allocate_runtime_buffers();
     load_weights(model_path);
+    load_vision(model_path);
 
     if (draft_k > 0 && dfly.cfg.enabled()) {
         allocate_dfly_buffers();

@@ -2,6 +2,7 @@
 #include "models/hy4_flash/cuda/dfly_kernels.cuh"
 #include "models/hy4_flash/batch_plan.hpp"
 #include "models/hy4_flash/cuda/dfly_loader.cuh"
+#include "models/hy4_flash/cuda/vision.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -137,6 +138,9 @@ void Hy4FlashModel::draft_group(
     hy4_cuda::Hy4RowMap rows;
     rows.d_pos = d_row_pos;
     rows.d_row_slot = d_row_slot;
+    std::vector<int32_t> row_slots;
+    for (const int b : group) row_slots.insert(row_slots.end(), static_cast<size_t>(Q), h_slots[b]);
+    upload_rope_rows(row_slots.data(), h_pos, N);
 
     {
         const dim3 egrid((H + 255) / 256, N);
@@ -179,7 +183,7 @@ void Hy4FlashModel::draft_group(
                 d_q_b, dl.kv_b_proj, d_q_mla, 1, dl.local_heads, qk_nope, rope_dim, v_dim, kv_rank);
         }
         hy4_cuda::hy4_mla_q_rope_write_kernel<<<dim3(dl.local_heads, N), 32, 0, stream>>>(
-            d_q_b, d_q_mla, N, dl.local_heads, rows, qk_nope, rope_dim, kv_rank, rope_theta, rope_interleaved);
+            d_q_b, d_q_mla, N, dl.local_heads, rows, qk_nope, rope_dim, kv_rank, rope_theta, rope_interleaved, hy4_rope_rows(d_rope_thw, cfg));
 
         for (int g = 0; g < G; ++g) {
             const int b = group[static_cast<size_t>(g)];
@@ -188,7 +192,7 @@ void Hy4FlashModel::draft_group(
             const size_t row0 = static_cast<size_t>(g) * Q;
             hy4_cuda::hy4_dfly_prep_kv_rope_local_kernel<<<Q, 256, 0, stream>>>(
                 d_kv_a + row0 * kv_stride, dl.kv_a_layernorm, dfly.d_kv_block, Q, anchor_pos, nullptr,
-                kv_rank, rope_dim, rope_theta, eps, rope_interleaved);
+                kv_rank, rope_dim, rope_theta, eps, rope_interleaved, hy4_rope_rows(d_rope_thw, cfg, row0));
             const __nv_bfloat16* q_mla = d_q_mla + row0 * dl.local_heads * kv_stride;
             __nv_bfloat16* lat = d_attn_lat + row0 * dl.local_heads * kv_rank;
             const int tl = dl.target_kv_layer;
