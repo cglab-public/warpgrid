@@ -117,11 +117,19 @@ static std::vector<float> rope_inv_freq(float theta, int dim) {
     return f;
 }
 
-/** Rotates `x[0..dim)` at `pos` with interleaved `(2i, 2i+1)` or split-half `(i, dim/2+i)` pairs. */
-static void rope_ref(const float* x, const std::vector<float>& inv_freq, int pos, bool interleaved, float* out) {
+/** Returns the axis of each rotary pair for the sections 12, 10, 10: `i % 3` for the first 30 pairs, then time. */
+static std::vector<uint8_t> rope_pair_axes() {
+    std::vector<uint8_t> axes(32, 0u);
+    for (size_t i = 0; i < 30u; ++i) axes[i] = static_cast<uint8_t>(i % 3u);
+    return axes;
+}
+
+/** Rotates `x[0..dim)` at `thw` with interleaved `(2i, 2i+1)` or split-half `(i, dim/2+i)` pairs. */
+static void rope_ref(const float* x, const std::vector<float>& inv_freq, const int32_t* thw, bool interleaved, float* out) {
+    const std::vector<uint8_t> axes = rope_pair_axes();
     const int half = static_cast<int>(inv_freq.size());
     for (int i = 0; i < half; ++i) {
-        const float ang = static_cast<float>(pos) * inv_freq[static_cast<size_t>(i)];
+        const float ang = static_cast<float>(thw[axes[static_cast<size_t>(i)]]) * inv_freq[static_cast<size_t>(i)];
         const double c = std::cos(static_cast<double>(ang));
         const double s = std::sin(static_cast<double>(ang));
         const int i0 = interleaved ? 2 * i : i;
@@ -165,7 +173,7 @@ static void quantize_kv_row(const float* row, int kv_rank, int rope_dim, uint8_t
 struct IhcParams { uint32_t T; uint32_t hc; uint32_t H; float magnitude; float hc_eps; float norm_eps; };
 struct EmbedParams { uint32_t T; uint32_t hc; uint32_t H; uint32_t vocab; };
 struct EngramNormParams { uint32_t T; uint32_t heads; uint32_t D; float eps; };
-struct EngramGateParams { uint32_t T; uint32_t hc; uint32_t H; float eps; };
+struct EngramGateParams { uint32_t T; uint32_t hc; uint32_t H; uint32_t heads; float eps; };
 struct KvPrepParams { uint32_t T; uint32_t kv_rank; uint32_t rope_dim; uint32_t kv_cap; uint32_t rope_interleaved; float eps; };
 struct AbsorbParams { uint32_t T; uint32_t heads; uint32_t qk_nope; uint32_t rope_dim; uint32_t v_dim; uint32_t kv_rank; uint32_t rope_interleaved; };
 struct SwaAttnParams { uint32_t T; uint32_t heads; uint32_t kv_rank; uint32_t rope_dim; uint32_t kv_cap; uint32_t window; float softmax_scale; };
@@ -191,6 +199,7 @@ struct ConfidenceParams { uint32_t G; uint32_t H; uint32_t rank; uint32_t with_l
 struct LinearParams { uint32_t M; uint32_t N; uint32_t K; uint32_t out_fp32; uint32_t use_f32_scale; float clamp_relu2_scale; };
 
 static constexpr float kNormEps = 1e-5f;
+static constexpr float kEngramEps = std::numeric_limits<float>::epsilon();
 static constexpr float kHcEps = 1e-6f;
 static constexpr double kBf16Tol = 5e-3;
 
@@ -275,70 +284,102 @@ static void test_ihc_head_norm() {
     EXPECT_TRUE(rel_l2(read_bf16(out, want.size()), want) < kBf16Tol);
 }
 
-static void test_engram_norm_and_gate_add() {
+static void test_engram_norm_rows() {
     Rng rng(14);
-    const int T = 2, heads = 16, D = 96, hc = 4, H = 3072;
+    const int T = 2, heads = 16, D = 96;
     Bf16Tensor rows = random_bf16(rng, static_cast<size_t>(T) * heads * D, -0.3f, 0.3f);
     for (int d = 0; d < D; ++d) rows.set(static_cast<size_t>(5) * D + d, 0.0f);
     const Bf16Tensor head_norm = random_bf16(rng, static_cast<size_t>(heads) * D, 0.5f, 1.5f);
-    std::vector<float> want_x(rows.size());
+    std::vector<float> want(rows.size());
     for (int t = 0; t < T; ++t) {
         for (int h = 0; h < heads; ++h) {
             const size_t o = (static_cast<size_t>(t) * heads + h) * D;
-            dref::rmsnorm_f32(rows.f.data() + o, head_norm.f.data() + static_cast<size_t>(h) * D, want_x.data() + o, D, kNormEps);
+            dref::rmsnorm_f32(rows.f.data() + o, head_norm.f.data() + static_cast<size_t>(h) * D, want.data() + o, D, kEngramEps);
         }
     }
-
-    const size_t n_proj = static_cast<size_t>(hc + 1) * H;
-    const Bf16Tensor proj = random_bf16(rng, static_cast<size_t>(T) * n_proj, -1.0f, 1.0f);
-    const Bf16Tensor bias = random_bf16(rng, n_proj, -0.2f, 0.2f);
-    const Bf16Tensor key_norm = random_bf16(rng, static_cast<size_t>(hc) * H, 0.5f, 1.5f);
-    const Bf16Tensor query_norm = random_bf16(rng, static_cast<size_t>(hc) * H, 0.5f, 1.5f);
-    const Bf16Tensor gamma = random_bf16(rng, H, 0.5f, 1.5f);
-    const Bf16Tensor hc_scales = random_bf16(rng, static_cast<size_t>(hc) * H, 0.5f, 2.0f);
-    Bf16Tensor residual = random_bf16(rng, static_cast<size_t>(T) * hc * H, -1.0f, 1.0f);
-    for (int d = 0; d < H; ++d) residual.set(static_cast<size_t>(d), 0.05f * proj.f[static_cast<size_t>(d)] + residual.f[static_cast<size_t>(d)]);
-
-    std::vector<float> want_res = residual.f;
-    std::vector<float> key(H), query(H), value(H), biased(H);
-    for (int t = 0; t < T; ++t) {
-        const float* pt = proj.f.data() + static_cast<size_t>(t) * n_proj;
-        for (int d = 0; d < H; ++d) biased[d] = pt[static_cast<size_t>(hc) * H + d] + bias.f[static_cast<size_t>(hc) * H + d];
-        dref::rmsnorm_f32(biased.data(), gamma.f.data(), value.data(), H, kNormEps);
-        for (int c = 0; c < hc; ++c) {
-            const size_t o = static_cast<size_t>(c) * H;
-            float* rc = want_res.data() + (static_cast<size_t>(t) * hc + c) * H;
-            for (int d = 0; d < H; ++d) biased[d] = pt[o + d] + bias.f[o + d];
-            dref::rmsnorm_f32(biased.data(), key_norm.f.data() + o, key.data(), H, kNormEps);
-            dref::rmsnorm_f32(rc, query_norm.f.data() + o, query.data(), H, kNormEps);
-            double dot = 0.0;
-            for (int d = 0; d < H; ++d) dot += static_cast<double>(key[d]) * static_cast<double>(query[d]);
-            const double alpha = 1.0 / (1.0 + std::exp(-dot / std::sqrt(static_cast<double>(H))));
-            for (int d = 0; d < H; ++d) rc[d] += static_cast<float>(alpha * hc_scales.f[o + d] * value[d]);
-        }
-    }
-
-    auto p_norm = g_ctx.pso("hy4_engram_norm_rows_bf16");
-    auto p_gate = g_ctx.pso("hy4_engram_gate_add_bf16");
-    EXPECT_TRUE(p_norm != nil && p_gate != nil);
-    auto b_x = g_ctx.buf(want_x.size() * sizeof(uint16_t));
-    auto b_res = residual.buffer();
+    auto pso = g_ctx.pso("hy4_engram_norm_rows_bf16");
+    EXPECT_TRUE(pso != nil);
+    auto out = g_ctx.buf(want.size() * sizeof(uint16_t));
     EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
-        encode(enc, p_norm, {rows.buffer(), head_norm.buffer(), b_x}, EngramNormParams{2u, 16u, 96u, kNormEps},
+        encode(enc, pso, {rows.buffer(), head_norm.buffer(), out}, EngramNormParams{2u, 16u, 96u, kEngramEps},
                MTLSizeMake(heads, T, 1), 32);
-        encode(enc, p_gate,
-               {proj.buffer(), bias.buffer(), key_norm.buffer(), query_norm.buffer(), gamma.buffer(), hc_scales.buffer(), b_res},
-               EngramGateParams{2u, 4u, 3072u, kNormEps}, MTLSizeMake(T, 1, 1), 256);
     }));
-    EXPECT_TRUE(rel_l2(read_bf16(b_x, want_x.size()), want_x) < kBf16Tol);
-    EXPECT_TRUE(rel_l2(read_bf16(b_res, want_res.size()), want_res) < kBf16Tol);
+    EXPECT_TRUE(rel_l2(read_bf16(out, want.size()), want) < kBf16Tol);
 }
 
-/** Checks BF16 ring and split-scaled FP8 KV writes, including RoPE at the last position of a 262144 context. */
+/**
+ * Checks the Engram residual `(gate + scale) * pre_gamma * rmsnorm(value)` with
+ * `gate = sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))`, and that a row without any hash bucket keeps its bits.
+ */
+static void test_engram_gate_add_and_placeholder_skip() {
+    Rng rng(41);
+    const int T = 4, heads = 16, hc = 4, H = 3072;
+    std::vector<int32_t> hashes(static_cast<size_t>(T) * heads, 17);
+    for (const int t : {1, 2}) std::fill_n(hashes.begin() + t * heads, heads, -1);
+    const size_t n_proj = static_cast<size_t>(hc + 1) * H, n_row = static_cast<size_t>(hc) * H;
+    Bf16Tensor proj = random_bf16(rng, static_cast<size_t>(T) * n_proj, -1.0f, 1.0f);
+    std::fill_n(proj.bf.begin() + static_cast<std::ptrdiff_t>(2 * n_proj), n_proj, static_cast<uint16_t>(0));
+    std::fill_n(proj.f.begin() + static_cast<std::ptrdiff_t>(2 * n_proj), n_proj, 0.0f);
+    const Bf16Tensor bias = random_bf16(rng, n_proj, -0.2f, 0.2f);
+    const Bf16Tensor key_norm = random_bf16(rng, n_row, 0.5f, 1.5f);
+    const Bf16Tensor query_norm = random_bf16(rng, n_row, 0.5f, 1.5f);
+    const Bf16Tensor gamma = random_bf16(rng, H, 0.5f, 1.5f);
+    const Bf16Tensor hc_scales = random_bf16(rng, n_row, -1.1f, 0.1f);
+    Bf16Tensor residual = random_bf16(rng, static_cast<size_t>(T) * n_row, -1.0f, 1.0f);
+    for (int d = 0; d < H; ++d) {
+        residual.set(static_cast<size_t>(d), 0.2f * proj.f[static_cast<size_t>(d)] + residual.f[static_cast<size_t>(d)]);
+        residual.set(static_cast<size_t>(H + d), -0.2f * proj.f[static_cast<size_t>(H + d)] + residual.f[static_cast<size_t>(H + d)]);
+    }
+
+    std::vector<float> want = residual.f;
+    std::vector<float> key(H), query(H), value(H), biased(H);
+    for (const int t : {0, 3}) {
+        const float* pt = proj.f.data() + static_cast<size_t>(t) * n_proj;
+        for (int d = 0; d < H; ++d) biased[d] = pt[n_row + d] + bias.f[n_row + d];
+        dref::rmsnorm_f32(biased.data(), gamma.f.data(), value.data(), H, kEngramEps);
+        for (int c = 0; c < hc; ++c) {
+            const size_t o = static_cast<size_t>(c) * H;
+            float* rc = want.data() + static_cast<size_t>(t) * n_row + o;
+            for (int d = 0; d < H; ++d) biased[d] = pt[o + d] + bias.f[o + d];
+            dref::rmsnorm_f32(biased.data(), key_norm.f.data() + o, key.data(), H, kEngramEps);
+            dref::rmsnorm_f32(rc, query_norm.f.data() + o, query.data(), H, kEngramEps);
+            double s = 0.0;
+            for (int d = 0; d < H; ++d) s += static_cast<double>(key[d]) * static_cast<double>(query[d]);
+            s /= std::sqrt(static_cast<double>(H));
+            const double gate = 1.0 / (1.0 + std::exp(-std::copysign(std::sqrt(std::max(std::fabs(s), 1e-6)), s)));
+            for (int d = 0; d < H; ++d) rc[d] += static_cast<float>((gate + hc_scales.f[o + d]) * value[d]);
+        }
+    }
+
+    auto pso = g_ctx.pso("hy4_engram_gate_add_bf16");
+    EXPECT_TRUE(pso != nil);
+    auto out = residual.buffer();
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode(enc, pso,
+               {proj.buffer(), bias.buffer(), key_norm.buffer(), query_norm.buffer(), gamma.buffer(), hc_scales.buffer(),
+                to_buffer(hashes), out},
+               EngramGateParams{4u, 4u, 3072u, 16u, kEngramEps}, MTLSizeMake(T, 1, 1), 256);
+    }));
+    const std::vector<float> got = read_bf16(out, want.size());
+    for (const int t : {0, 3}) {
+        for (int c = 0; c < hc; ++c) {
+            const size_t o = static_cast<size_t>(t) * n_row + static_cast<size_t>(c) * H;
+            EXPECT_TRUE(rel_l2(got.data() + o, want.data() + o, H) < kBf16Tol);
+        }
+    }
+    EXPECT_TRUE(std::memcmp(static_cast<const uint16_t*>(out.contents) + n_row, residual.bf.data() + n_row, 2u * n_row * sizeof(uint16_t)) == 0);
+}
+
+/**
+ * Checks BF16 ring and split-scaled FP8 KV writes, including RoPE at the last position of a 262144 context. Rows are
+ * stored at their token index and rotated by separate three-axis positions, which differ inside an image. A text row
+ * must have the same bits alone and next to image rows.
+ */
 static void check_kv_prep(bool fp8) {
     Rng rng(fp8 ? 16u : 15u);
     const int T = 3, kv_rank = 512, rope_dim = 64, stride = kv_rank + rope_dim, cap = 1536, n_slots = 3;
     const std::vector<int32_t> pos = {262143, 5, 1600};
+    const std::vector<int32_t> thw = {262143, 262143, 262143, 3, 5, 9, 1210, 1204, 1200};
     const std::vector<int32_t> slot = {2, 0, 1};
     const std::vector<float> inv_freq = rope_inv_freq(fp8 ? 1.0e7f : 1.0e4f, rope_dim);
     const Bf16Tensor kv_a = random_bf16(rng, static_cast<size_t>(T) * stride, -2.0f, 2.0f);
@@ -347,7 +388,7 @@ static void check_kv_prep(bool fp8) {
     for (int t = 0; t < T; ++t) {
         const size_t o = static_cast<size_t>(t) * stride;
         dref::rmsnorm_f32(kv_a.f.data() + o, norm.f.data(), want.data() + o, kv_rank, kNormEps);
-        rope_ref(kv_a.f.data() + o + kv_rank, inv_freq, pos[t], true, want.data() + o + kv_rank);
+        rope_ref(kv_a.f.data() + o + kv_rank, inv_freq, thw.data() + 3 * t, true, want.data() + o + kv_rank);
     }
     auto pso = g_ctx.pso(fp8 ? "hy4_mla_prep_kv_rope_fp8" : "hy4_mla_prep_kv_rope_bf16");
     EXPECT_TRUE(pso != nil);
@@ -357,11 +398,21 @@ static void check_kv_prep(bool fp8) {
     auto b_kv = g_ctx.buf(n_rows * stride * elem);
     std::memset(b_kv.contents, 0x5A, n_rows * stride * elem);
     auto b_scale = to_buffer(std::vector<float>(n_rows * 2u, -7.0f));
-    std::vector<id<MTLBuffer>> bufs = {kv_a.buffer(), norm.buffer(), to_buffer(inv_freq), to_buffer(pos), to_buffer(slot), b_kv};
+    std::vector<id<MTLBuffer>> bufs = {kv_a.buffer(), norm.buffer(), to_buffer(inv_freq), to_buffer(rope_pair_axes()), to_buffer(thw),
+                                       to_buffer(pos), to_buffer(slot), b_kv};
     if (fp8) bufs.push_back(b_scale);
     EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
         encode(enc, pso, bufs, KvPrepParams{3u, 512u, 64u, 1536u, 1u, kNormEps}, MTLSizeMake(T, 1, 1), 128);
     }));
+    auto b_alone = g_ctx.buf(n_rows * stride * elem);
+    bufs[7] = b_alone;
+    if (fp8) bufs[8] = g_ctx.buf(n_rows * 2u * sizeof(float));
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode(enc, pso, bufs, KvPrepParams{1u, 512u, 64u, 1536u, 1u, kNormEps}, MTLSizeMake(1, 1, 1), 128);
+    }));
+    const size_t text_at = (static_cast<size_t>(slot[0]) * cap + static_cast<size_t>(pos[0] % cap)) * stride * elem;
+    EXPECT_TRUE(std::memcmp(static_cast<const uint8_t*>(b_kv.contents) + text_at,
+                            static_cast<const uint8_t*>(b_alone.contents) + text_at, stride * elem) == 0);
 
     std::set<size_t> written;
     const float* scales = static_cast<const float*>(b_scale.contents);
@@ -408,7 +459,7 @@ static void test_mla_absorb_q_rope_and_unabsorb_gate() {
     Rng rng(17);
     const int T = 2, heads = 3, nope = 192, rope_dim = 64, v_dim = 256, kv_rank = 512;
     const int qk_dim = nope + rope_dim, stride = kv_rank + rope_dim;
-    const std::vector<int32_t> pos = {262143, 17};
+    const std::vector<int32_t> thw = {262143, 262143, 262143, 17, 21, 30};
     const std::vector<float> inv_freq = rope_inv_freq(1.0e7f, rope_dim);
     const Bf16Tensor q_b = random_bf16(rng, static_cast<size_t>(T) * heads * qk_dim, -1.0f, 1.0f);
     const Bf16Tensor kv_b = random_bf16(rng, static_cast<size_t>(heads) * (nope + v_dim) * kv_rank, -0.1f, 0.1f);
@@ -425,7 +476,7 @@ static void test_mla_absorb_q_rope_and_unabsorb_gate() {
                 for (int d = 0; d < nope; ++d) acc += static_cast<double>(qn[d]) * w[static_cast<size_t>(d) * kv_rank + r];
                 want_q[th * stride + r] = static_cast<float>(acc);
             }
-            rope_ref(qn + nope, inv_freq, pos[t], true, want_q.data() + th * stride + kv_rank);
+            rope_ref(qn + nope, inv_freq, thw.data() + 3 * t, true, want_q.data() + th * stride + kv_rank);
             for (int v = 0; v < v_dim; ++v) {
                 double acc = 0.0;
                 for (int r = 0; r < kv_rank; ++r) acc += static_cast<double>(lat.f[th * kv_rank + r]) * w[static_cast<size_t>(nope + v) * kv_rank + r];
@@ -442,7 +493,7 @@ static void test_mla_absorb_q_rope_and_unabsorb_gate() {
     auto b_v_open = g_ctx.buf(want_v.size() * sizeof(uint16_t));
     auto b_w = kv_b.buffer();
     EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
-        encode(enc, p_absorb, {q_b.buffer(), b_w, to_buffer(inv_freq), to_buffer(pos), b_q},
+        encode(enc, p_absorb, {q_b.buffer(), b_w, to_buffer(inv_freq), to_buffer(rope_pair_axes()), to_buffer(thw), b_q},
                AbsorbParams{2u, 3u, 192u, 64u, 256u, 512u, 1u}, MTLSizeMake(heads, T, 1), 128);
         encode(enc, p_unabsorb, {lat.buffer(), b_w, gate.buffer(), b_v},
                UnabsorbParams{2u, 3u, 192u, 256u, 512u, 1u}, MTLSizeMake(heads, T, 1), 256);
@@ -1001,7 +1052,8 @@ static void run_all() {
     run_test("hy4_metal_embed_ihc", test_embed_ihc);
     run_test("hy4_metal_ihc_pre_norm_and_norm_post", test_ihc_pre_norm_and_norm_post);
     run_test("hy4_metal_ihc_head_norm", test_ihc_head_norm);
-    run_test("hy4_metal_engram_norm_and_gate_add", test_engram_norm_and_gate_add);
+    run_test("hy4_metal_engram_norm_rows", test_engram_norm_rows);
+    run_test("hy4_metal_engram_gate_add_and_placeholder_skip", test_engram_gate_add_and_placeholder_skip);
     run_test("hy4_metal_mla_prep_kv_rope_bf16_ring", test_mla_prep_kv_rope_bf16_ring);
     run_test("hy4_metal_mla_prep_kv_rope_fp8_split_scale", test_mla_prep_kv_rope_fp8_split_scale);
     run_test("hy4_metal_mla_absorb_q_rope_and_unabsorb_gate", test_mla_absorb_q_rope_and_unabsorb_gate);
