@@ -29274,6 +29274,23 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(user_literal);
         EXPECT_TRUE(schema_literal);
     });
+    run_test("hy4_flash_chat_prompt_orders_many_tool_results", []() {
+        constexpr size_t kCalls = 20000;
+        std::vector<json::Value> msgs(kCalls);
+        std::vector<std::string> ids(kCalls);
+        for (size_t i = 0; i < kCalls; ++i) {
+            ids[i] = "call-with-a-long-shared-prefix-" + std::to_string(i);
+            json::Value id;
+            id.type = json::Value::String;
+            id.str = "call-with-a-long-shared-prefix-" + std::to_string(kCalls - 1 - i);
+            msgs[i]["tool_call_id"] = id;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto order = ink::Tokenizer::hy4_flash_tool_result_order(msgs, 0, kCalls, ids);
+        EXPECT_TRUE(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+        EXPECT_EQ(order.size(), kCalls);
+        for (size_t i = 0; i < kCalls; ++i) EXPECT_EQ(order[i], kCalls - 1 - i);
+    });
     run_test("hy4_flash_chat_prompt_reasoning_switches", []() {
         const auto text = [](const char* extra) {
             std::string out;

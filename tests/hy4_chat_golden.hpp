@@ -122,6 +122,36 @@ For function call returns, you should first print <tool_calls:opensource>
 For each function call, you should return object like:
 <tool_call:opensource>{function-name}<arg_key:opensource>{arg-key-1}</arg_key:opensource><arg_value:opensource>{arg-value-1}</arg_value:opensource><arg_key:opensource>{arg-key-2}</arg_key:opensource><arg_value:opensource>{arg-value-2}</arg_value:opensource>...</tool_call:opensource>
 At the end of function call returns, you should print </tool_calls:opensource><｜reasoning_mode:opensource｜>reasoning_effort:no_think<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>1<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource>one<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>2<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource>)HY4"},
+    {"tool_output_parts",
+     R"HY4({"messages": [{"role": "user", "content": "Go"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "a1", "type": "function", "function": {"name": "get_weather", "arguments": {"unit": "c", "city": "São Paulo", "radius": 0.1}}}]}, {"role": "tool", "tool_call_id": "a1", "content": [{"output": "ANSWER"}, {"type": "text", "text": " and "}, {"output": [{"type": "text", "text": "more"}]}]}], "tools": [{"type": "function", "function": {"name": "clock", "parameters": {"type": "object", "properties": {}}}}]})HY4",
+     R"HY4(<｜hy_start:opensource｜>system<｜hy_middle:opensource｜># Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"name": "clock", "parameters": {"type": "object", "properties": {}}}
+</tools>
+
+For function call returns, you should first print <tool_calls:opensource>
+For each function call, you should return object like:
+<tool_call:opensource>{function-name}<arg_key:opensource>{arg-key-1}</arg_key:opensource><arg_value:opensource>{arg-value-1}</arg_value:opensource><arg_key:opensource>{arg-key-2}</arg_key:opensource><arg_value:opensource>{arg-value-2}</arg_value:opensource>...</tool_call:opensource>
+At the end of function call returns, you should print </tool_calls:opensource><｜reasoning_mode:opensource｜>reasoning_effort:high<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>Go<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource><tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>unit</arg_key:opensource><arg_value:opensource>c</arg_value:opensource><arg_key:opensource>city</arg_key:opensource><arg_value:opensource>São Paulo</arg_value:opensource><arg_key:opensource>radius</arg_key:opensource><arg_value:opensource>0.1</arg_value:opensource></tool_call:opensource></tool_calls:opensource><｜hy_end:opensource｜><｜hy_start:opensource｜>tool<｜hy_middle:opensource｜><tool_response:opensource>ANSWER and more</tool_response:opensource><｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>)HY4"},
+    {"tool_results_with_repeated_id",
+     R"HY4({"messages": [{"role": "user", "content": "Go"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "a1", "type": "function", "function": {"name": "get_weather", "arguments": {"unit": "c", "city": "São Paulo", "radius": 0.1}}}, {"id": "b2", "type": "function", "function": {"name": "clock", "arguments": {}}}]}, {"role": "tool", "tool_call_id": "a1", "content": "first"}, {"role": "tool", "tool_call_id": "a1", "content": "second"}], "tools": [{"type": "function", "function": {"name": "clock", "parameters": {"type": "object", "properties": {}}}}]})HY4",
+     R"HY4(<｜hy_start:opensource｜>system<｜hy_middle:opensource｜># Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"name": "clock", "parameters": {"type": "object", "properties": {}}}
+</tools>
+
+For function call returns, you should first print <tool_calls:opensource>
+For each function call, you should return object like:
+<tool_call:opensource>{function-name}<arg_key:opensource>{arg-key-1}</arg_key:opensource><arg_value:opensource>{arg-value-1}</arg_value:opensource><arg_key:opensource>{arg-key-2}</arg_key:opensource><arg_value:opensource>{arg-value-2}</arg_value:opensource>...</tool_call:opensource>
+At the end of function call returns, you should print </tool_calls:opensource><｜reasoning_mode:opensource｜>reasoning_effort:high<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>Go<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource><tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>unit</arg_key:opensource><arg_value:opensource>c</arg_value:opensource><arg_key:opensource>city</arg_key:opensource><arg_value:opensource>São Paulo</arg_value:opensource><arg_key:opensource>radius</arg_key:opensource><arg_value:opensource>0.1</arg_value:opensource></tool_call:opensource><tool_call:opensource>clock</tool_call:opensource></tool_calls:opensource><｜hy_end:opensource｜><｜hy_start:opensource｜>tool<｜hy_middle:opensource｜><tool_response:opensource>first</tool_response:opensource><tool_response:opensource>second</tool_response:opensource><｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>)HY4"},
     {"late_system_parts_and_nested_args",
      R"HY4({"messages": [{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}, {"role": "assistant", "content": "ok", "tool_calls": [{"id": "c", "type": "function", "function": {"name": "clock", "arguments": {"z": [1, {"y": null, "b": true}], "a": -3, "s": "line\nquote\""}}}]}, {"role": "tool", "tool_call_id": "c", "content": [{"type": "text", "text": "p"}, {"type": "text", "text": "q"}]}, {"role": "system", "content": "Later rule."}, {"role": "user", "content": "end"}], "tools": [{"type": "function", "function": {"name": "clock", "parameters": {"type": "object", "properties": {}}}}]})HY4",
      R"HY4(<｜hy_start:opensource｜>system<｜hy_middle:opensource｜># Tools

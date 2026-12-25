@@ -2583,7 +2583,7 @@ public:
                 open_turn("tool");
                 for (const size_t k : hy4_flash_tool_result_order(msgs, i, end, call_ids)) {
                     sp("<tool_response:opensource>");
-                    lit(chat_extract_text(msgs[k]["content"]));
+                    lit(hy4_flash_tool_result_text(msgs[k]["content"]));
                     sp("</tool_response:opensource>");
                 }
                 close_turn();
@@ -2648,17 +2648,31 @@ public:
         std::vector<size_t> sent(end - begin);
         std::iota(sent.begin(), sent.end(), begin);
         if (call_ids.size() != sent.size()) return sent;
+        std::unordered_map<std::string, size_t> by_id;
+        for (const size_t k : sent) {
+            const auto& key = msgs[k].contains("tool_call_id") ? msgs[k]["tool_call_id"] : msgs[k]["id"];
+            if (!by_id.emplace(key.as_str(), k).second) return sent;
+        }
         std::vector<size_t> ordered;
+        ordered.reserve(sent.size());
         for (const auto& id : call_ids) {
-            size_t matches = 0;
-            for (size_t k = begin; k < end; ++k) {
-                const auto& key = msgs[k].contains("tool_call_id") ? msgs[k]["tool_call_id"] : msgs[k]["id"];
-                if (key.as_str() != id) continue;
-                if (++matches == 1) ordered.push_back(k);
-            }
-            if (matches != 1) return sent;
+            const auto it = by_id.find(id);
+            if (it == by_id.end()) return sent;
+            ordered.push_back(it->second);
+            by_id.erase(it);
         }
         return ordered;
+    }
+
+    /** Returns the text of a Hy4.1-flash tool result, including parts that carry it in an `output` member. */
+    static std::string hy4_flash_tool_result_text(const json::Value& content) {
+        if (!content.is_array()) return chat_extract_text(content);
+        std::string out;
+        for (const auto& part : content.arr) {
+            if (part.is_string()) out += part.as_str();
+            else out += chat_extract_text(part.contains("output") ? part["output"] : part["text"]);
+        }
+        return out;
     }
 
     // Qwen2/2.5/3/3.5 ChatML. think_mode: 0 none, 1 Qwen3 (empty think block when disabled),
