@@ -16,6 +16,14 @@ void Hy4FlashModel::linear_f32_rows(int T, const __nv_bfloat16* x, const Hy4Flas
         linear_bf16_to_f32(T, x, W.bf16, y_local, vocab_count_loc, cfg.hidden_size);
         return;
     }
+    if (W.is_fitq2_packed() && T <= hy4_flash_batch::kMaxRows) {
+        cuda_fitq::launch_fitq2_packed_linear_bf16(
+            x, W.fitq2_streams, W.fitq2_srow, W.fitq2_in_signs, W.fitq2_out_signs,
+            d_fitq_x_rot, d_fitq_y_tilde, nullptr, y_local,
+            static_cast<uint32_t>(T), static_cast<uint32_t>(W.rows), static_cast<uint32_t>(W.cols),
+            W.fitq2_code_idx, W.fitq2_unit, W.fitq2_centre, W.fitq2_rot_in, W.fitq2_rot_out, stream);
+        return;
+    }
     if (W.is_fp8_b128() && T <= hy4_cuda::kHy4MaxShareRows && (cfg.hidden_size & 15) == 0) {
         constexpr int kWarpsPerBlock = 4;
         const int blocks = (vocab_count_loc + kWarpsPerBlock - 1) / kWarpsPerBlock;
@@ -285,7 +293,7 @@ void Hy4FlashModel::draft_group(
     }
     linear_f32_rows(G * k_eff, step_h, dfly.lm_head, dfly.d_logits_local);
 
-    const bool correct = dfly.cfg.enable_logit_correction && dfly.lc_gate_proj.is_valid();
+    const bool correct = dfly.cfg.enable_logit_correction && dfly.lc_loaded();
     const bool want_conf = h_out_q != nullptr && dfly.conf_proj_w != nullptr;
     const int lc_rank = dfly.cfg.logit_correction_rank;
     for (int step = 0; step < k_eff; ++step) {
@@ -293,13 +301,19 @@ void Hy4FlashModel::draft_group(
         auto logits_at = [&](int g) { return dfly.d_logits_local + (static_cast<size_t>(g) * k_eff + step) * vocab_count_loc; };
         auto low_at = [&](int g) { return dfly.d_lc_low + static_cast<size_t>(g) * lc_rank; };
         if (correct) {
-            const int lc_inter_loc = dfly.lc_gate_proj.rows;
+            const int lc_inter_loc = dfly.lc_is_bf16() ? dfly.lc_gate_bf16.rows : dfly.lc_gate_proj.rows;
             const int gs = dfly.cfg.lc_int4_group_size;
             constexpr int kWarps = 8;
             for (int g = 0; g < G; ++g) {
                 hy4_cuda::hy4_dfly_lc_prep_kernel<<<2, 256, 0, stream>>>(
                     hidden_at(g), embed_w, prev[static_cast<size_t>(g)], cfg.vocab_size,
                     dfly.lc_hidden_norm, dfly.lc_embed_norm, dfly.d_comb, H, eps);
+                if (dfly.lc_is_bf16()) {
+                    hy4_cuda::launch_dfly_lc_low_bf16(
+                        dfly.d_comb, dfly.lc_gate_bf16.bf16, dfly.lc_up_bf16.bf16, dfly.lc_down_bf16.bf16,
+                        dfly.d_lc_act, low_at(g), lc_inter_loc, 2 * H, lc_rank, stream);
+                    continue;
+                }
                 hy4_cuda::hy4_dfly_lc_gate_up_swiglu_int4_kernel<<<
                     (lc_inter_loc + kWarps - 1) / kWarps, kWarps * 32, static_cast<size_t>(2 * H) * sizeof(__nv_bfloat16), stream>>>(
                     dfly.d_comb, dfly.lc_gate_proj.packed, dfly.lc_gate_proj.scale,
@@ -313,6 +327,11 @@ void Hy4FlashModel::draft_group(
                 if (dfly.lc_slot_scale != nullptr) {
                     hy4_cuda::hy4_dfly_scale_bf16_kernel<<<(lc_rank + 127) / 128, 128, 0, stream>>>(
                         low_at(g), dfly.lc_slot_scale, step, lc_rank);
+                }
+                if (dfly.lc_is_bf16()) {
+                    hy4_cuda::launch_dfly_lc_out_add_bf16(
+                        low_at(g), dfly.lc_out_bf16.bf16, logits_at(g), vocab_count_loc, lc_rank, stream);
+                    continue;
                 }
                 hy4_cuda::hy4_dfly_lc_out_add_int4_kernel<<<
                     (vocab_count_loc + kWarps - 1) / kWarps, kWarps * 32, static_cast<size_t>(lc_rank) * sizeof(__nv_bfloat16), stream>>>(

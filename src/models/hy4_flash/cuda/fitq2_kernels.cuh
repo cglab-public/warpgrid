@@ -1,6 +1,7 @@
 #pragma once
 #include "cuda/kernels_fitq.cuh"
 #include "cuda/quant_skeleton.cuh"
+#include "models/hy4_flash/cuda/fitq2_banks.hpp"
 #include "models/hy4_flash/cuda/kernels.cuh"
 #include "models/hy4_flash/fitq2_layout.hpp"
 #include <algorithm>
@@ -15,33 +16,6 @@
 
 namespace ink {
 namespace hy4_cuda {
-
-/** Device-resident FITQ 2.0 streams, row scales, input signs and descriptors of one routed MoE layer. */
-struct Fitq2MoeBanks {
-    cuda_fitq::Fitq2NemoChonkExpertDesc* descs = nullptr;
-    uint32_t* gu_streams = nullptr;
-    uint16_t* gu_srow = nullptr;
-    uint32_t* gu_in_signs = nullptr;
-    uint32_t* dn_streams = nullptr;
-    uint16_t* dn_srow = nullptr;
-    uint32_t* dn_in_signs = nullptr;
-    uint32_t experts = 0u;
-    uint32_t latent = 0u;
-    uint32_t inter = 0u;
-    uint32_t gu_rot_in = 1u;
-    uint32_t dn_rot_in = 1u;
-    uint32_t gu_code = 0u;
-    uint32_t dn_code = 0u;
-    size_t device_bytes = 0u;
-};
-
-/** Scratch for up to `T * K_top` token and expert pairs. `x_rot` is `[T, latent]`, the others are per pair. */
-struct Fitq2MoeScratch {
-    float* x_rot = nullptr;
-    float* gate_up = nullptr;
-    float* act_rot = nullptr;
-    float* down = nullptr;
-};
 
 /** Smallest token count for which rows routed to the same expert share one decode of its weights. */
 inline constexpr uint32_t kFitq2MoeGroupedRows = 8u;

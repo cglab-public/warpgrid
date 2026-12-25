@@ -360,11 +360,17 @@ void Hy4FlashModel::run_forward_chunk(
             }
             ++eg_ord;
 
-            const dim3 lgrid(eg.local_heads, T);
-            hy4_cuda::hy4_engram_lookup_norm_kernel<<<lgrid, 96, 0, stream>>>(
-                hashes_dev, eg.table_dev_ptr, eg.table_scale_dev, eg.lookup_norm_w, d_engram_x,
-                T, total_eg_heads, eg.head_start, eg.local_heads, eg.vocab_start, eg.vocab_end,
-                eg.head_dim, eg.fp8_table, kHy4EngramNormEps);
+            if (eg.int4_rows != nullptr) {
+                hy4_cuda::launch_engram_lookup_norm_int4(
+                    hashes_dev, eg.int4_rows, eg.int4_scales, eg.lookup_norm_w, d_engram_x,
+                    T, total_eg_heads, eg.vocab_end, eg.head_dim, kHy4EngramNormEps, stream);
+            } else {
+                const dim3 lgrid(eg.local_heads, T);
+                hy4_cuda::hy4_engram_lookup_norm_kernel<<<lgrid, 96, 0, stream>>>(
+                    hashes_dev, eg.table_dev_ptr, eg.table_scale_dev, eg.lookup_norm_w, d_engram_x,
+                    T, total_eg_heads, eg.head_start, eg.local_heads, eg.vocab_start, eg.vocab_end,
+                    eg.head_dim, eg.fp8_table, kHy4EngramNormEps);
+            }
             g_hy4_prof.mark(kProfEngramLookup);
 
             const int local_cols = eg.local_heads * eg.head_dim;
@@ -801,7 +807,12 @@ void Hy4FlashModel::run_forward_chunk(
             }
             g_hy4_prof.mark(kProfMoeRouterDown);
 
-            if (lw.has_packed_ct_int4_experts) {
+            if (lw.fitq2_moe.experts > 0u) {
+                hy4_cuda::launch_fitq2_moe_bf16(
+                    d_lat_in, d_moe_ids, d_moe_wts, lw.fitq2_moe, fitq2_moe_scratch, d_lat_out,
+                    static_cast<uint32_t>(T), static_cast<uint32_t>(cfg.num_experts_per_tok), cfg.swiglu_limit, stream);
+                g_hy4_prof.mark(kProfMoeCtGu);
+            } else if (lw.has_packed_ct_int4_experts) {
                 if (T > 16 && d_fp8_deq != nullptr &&
                     static_cast<size_t>(2 * d_inter) * static_cast<size_t>(d_lat) <= fp8_deq_elems &&
                     (d_lat & 31) == 0 && (d_inter & 31) == 0) {
@@ -939,13 +950,15 @@ void Hy4FlashModel::run_forward_chunk(
                 }
             }
 
-            if (T == 1 && lw.routed_up_proj.bf16 != nullptr && (d_lat & 7) == 0) {
+            if (T == 1 && lw.fitq2_moe.experts == 0u && lw.routed_up_proj.bf16 != nullptr && (d_lat & 7) == 0) {
                 constexpr int kWarpsPerBlock = 8;
                 hy4_cuda::hy4_bf16_gemv_latin_t1_kernel<<<(lw.routed_up_proj.rows + kWarpsPerBlock - 1) / kWarpsPerBlock, kWarpsPerBlock * 32, 0, stream>>>(
                     d_lat_accum, lw.routed_up_proj.bf16, d_mlp_out, lw.routed_up_proj.rows, d_lat);
             } else {
-                const size_t n_lat = static_cast<size_t>(T) * d_lat;
-                hy4_cuda::hy4_lat_to_bf16_kernel<<<(n_lat + 255) / 256, 256, 0, stream>>>(d_lat_accum, d_lat_out, n_lat);
+                if (lw.fitq2_moe.experts == 0u) {
+                    const size_t n_lat = static_cast<size_t>(T) * d_lat;
+                    hy4_cuda::hy4_lat_to_bf16_kernel<<<(n_lat + 255) / 256, 256, 0, stream>>>(d_lat_accum, d_lat_out, n_lat);
+                }
                 linear_proj(T, d_lat_out, lw.routed_up_proj, d_mlp_out);
             }
             g_hy4_prof.mark(kProfMoeLatUp);

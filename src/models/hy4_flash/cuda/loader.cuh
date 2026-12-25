@@ -1,5 +1,7 @@
 #pragma once
+#include "models/hy4_flash/cuda/fitq2_kernels.cuh"
 #include "models/hy4_flash/cuda/model.hpp"
+#include "models/hy4_flash/fitq2_layout.hpp"
 #include "ct_int4_format.hpp"
 #include "fitq2_loader.hpp"
 #include "prefix_cache.hpp"
@@ -47,9 +49,10 @@ inline uint16_t hy4_f32_to_bf16_bits(float f) {
     return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
 }
 
-/** Resolves a tensor name trying `canonical` and `language_model.` prefix variants. */
+/** Resolves a tensor name trying `canonical`, its FITQ 2.0 `.data` part and the `language_model.` prefix variants. */
 inline std::string hy4_resolve_name(const SafetensorsFile& st, const std::string& canonical) {
     if (st.has(canonical)) return canonical;
+    if (st.has(canonical + ".data")) return canonical + ".data";
     const std::string alt = "language_model." + canonical;
     if (st.has(alt)) return alt;
     if (canonical.rfind("model.", 0u) == 0u) {
@@ -68,6 +71,7 @@ Hy4FlashModel::~Hy4FlashModel() {
     for (cudaGraphExec_t g : row_graphs) {
         if (g != nullptr) cudaGraphExecDestroy(g);
     }
+    for (auto& lw : layers) hy4_cuda::free_fitq2_moe_layer(lw.fitq2_moe);
     if (cublas != nullptr) cublasDestroy(cublas);
     if (stream != nullptr) cudaStreamDestroy(stream);
     for (void* p : gpu_allocs) {
@@ -106,6 +110,16 @@ __nv_bfloat16* Hy4FlashModel::upload_bf16(
     int row_start,
     int row_count,
     int row_cols) {
+    if (fitq2_archive != nullptr && hy4_fitq2::require_record(fitq2_archive->manifest(), name).kind == fitq2::Fitq2Kind::Packed) {
+        std::vector<uint16_t> values;
+        hy4_fitq2::read_tensor_as_bf16(*fitq2_archive, name, values);
+        if (row_count >= 0 && static_cast<size_t>(row_count) * static_cast<size_t>(row_cols) != values.size()) {
+            throw std::runtime_error("Hy4Flash: FITQ 2.0 tensors cannot be split across ranks: " + name);
+        }
+        auto* dst = static_cast<__nv_bfloat16*>(gpu_alloc(values.size() * sizeof(uint16_t)));
+        hy4_cuda_check(cudaMemcpy(dst, values.data(), values.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "upload_fitq2_bf16");
+        return dst;
+    }
     const std::string resolved = hy4_resolve_name(st, name);
     if (resolved.empty()) {
         throw std::runtime_error("Hy4Flash missing BF16 tensor: " + name);
@@ -170,6 +184,48 @@ float* Hy4FlashModel::upload_f32(
     return d_ptr;
 }
 
+Hy4FlashLinearWeight Hy4FlashModel::upload_fitq2_linear(const std::string& name, int rows, int cols) {
+    const auto& rec = hy4_fitq2::require_record(fitq2_archive->manifest(), name);
+    const std::vector<int64_t> shape = {rows, cols};
+    if (rec.shape != shape || rec.rot_out != 1u) {
+        throw std::runtime_error("Hy4Flash FITQ 2.0: unexpected geometry for tensor " + name);
+    }
+    const uint32_t code = fitq2::code_idx_from_id(rec.code_id);
+    const auto& desc = fitq2::FITQ2_CODE_TABLE[code];
+    std::vector<uint32_t> streams(fitq2::packed_stream_bytes(desc, static_cast<size_t>(rows), static_cast<size_t>(cols)) / 4u);
+    if (fitq2_archive->part_bytes(name, "streams") != streams.size() * 4u) {
+        throw std::runtime_error("Hy4Flash FITQ 2.0: unexpected stream size for tensor " + name);
+    }
+    fitq2_archive->read_part(name, "streams", streams.data(), streams.size() * 4u);
+    std::vector<uint16_t> scales(static_cast<size_t>(rows));
+    fitq2_archive->read_srow_as_f16(name, scales.data(), scales.size());
+    const auto upload = [this](const auto& src) {
+        const size_t bytes = src.size() * sizeof(src[0]);
+        void* dst = gpu_alloc(bytes);
+        hy4_cuda_check(cudaMemcpy(dst, src.data(), bytes, cudaMemcpyHostToDevice), "upload_fitq2_linear");
+        return dst;
+    };
+    Hy4FlashLinearWeight out;
+    out.rows = rows;
+    out.cols = cols;
+    out.fitq2_streams = static_cast<uint32_t*>(upload(streams));
+    out.fitq2_srow = static_cast<uint16_t*>(upload(scales));
+    out.fitq2_code_idx = code;
+    out.fitq2_rot_in = rec.rot_in;
+    out.fitq2_unit = fitq2::effective_unit(rec, desc);
+    out.fitq2_centre = desc.centre;
+    if (rec.rot_in > 1u) {
+        uint32_t*& table = fitq2_sign_tables[rec.sign_in];
+        if (table == nullptr) {
+            std::vector<uint32_t> bits(static_cast<size_t>(cols) / 32u);
+            fitq2_archive->read_part(rec.sign_in, "bits", bits.data(), bits.size() * 4u);
+            table = static_cast<uint32_t*>(upload(bits));
+        }
+        out.fitq2_in_signs = table;
+    }
+    return out;
+}
+
 Hy4FlashLinearWeight Hy4FlashModel::upload_linear(
     const SafetensorsFile& st,
     const std::string& base_name,
@@ -179,6 +235,13 @@ Hy4FlashLinearWeight Hy4FlashModel::upload_linear(
     int local_rows,
     int col_start,
     int local_cols) {
+    if (fitq2_archive != nullptr &&
+        hy4_fitq2::require_record(fitq2_archive->manifest(), base_name + ".weight").kind == fitq2::Fitq2Kind::Packed) {
+        if (local_rows != total_rows || local_cols != total_cols) {
+            throw std::runtime_error("Hy4Flash: FITQ 2.0 tensors cannot be split across ranks: " + base_name);
+        }
+        return upload_fitq2_linear(base_name + ".weight", total_rows, total_cols);
+    }
     Hy4FlashLinearWeight out;
     out.rows = local_rows;
     out.cols = local_cols;
@@ -266,12 +329,34 @@ Hy4FlashLinearWeight Hy4FlashModel::upload_linear(
     return out;
 }
 
+void Hy4FlashModel::load_engram_int4_table(const SafetensorsFile& st, int layer_idx) {
+    auto& eg = layers[static_cast<size_t>(layer_idx)].engram;
+    const auto table = hy4_fitq2::engram_table(fitq2_archive->manifest(), cfg, layer_idx);
+    const auto map_part = [&](const std::string& name, size_t bytes) {
+        const std::string part = hy4_resolve_name(st, name);
+        if (part.empty() || st.info(part).nbytes != bytes) {
+            throw std::runtime_error("Hy4Flash FITQ 2.0: unexpected payload size for tensor " + name);
+        }
+        void* device = nullptr;
+        auto* host = static_cast<uint8_t*>(host_pinned_alloc(bytes, &device));
+        const size_t chunk = 64ULL << 20;
+        for (size_t done = 0; done < bytes; done += chunk) {
+            st.pread_nocache_slice(part, done, host + done, std::min(chunk, bytes - done));
+        }
+        return device;
+    };
+    const size_t rows = static_cast<size_t>(table.rows);
+    eg.host_mapped = true;
+    eg.int4_rows = static_cast<const uint8_t*>(map_part(table.qweight, rows * table.row_bytes));
+    eg.int4_scales = static_cast<const uint16_t*>(map_part(table.scales, rows * sizeof(uint16_t)));
+}
+
 void Hy4FlashModel::load_engram_layer(const SafetensorsFile& st, int layer_idx, int engram_idx) {
     (void)engram_idx;
     if (std::getenv("WARPGRID_HY4_ENGRAM_OFF") != nullptr) return;
     const std::string pfx = "model.layers." + std::to_string(layer_idx) + ".engram_layer.";
     const std::string emb_name = hy4_resolve_name(st, pfx + "multi_head_embedding.embedding.weight");
-    if (emb_name.empty()) return;
+    if (emb_name.empty() && fitq2_archive == nullptr) return;
 
     auto& eg = layers[static_cast<size_t>(layer_idx)].engram;
     eg.present = true;
@@ -317,14 +402,17 @@ void Hy4FlashModel::load_engram_layer(const SafetensorsFile& st, int layer_idx, 
     eg.vocab_start = eg.offsets[static_cast<size_t>(eg.head_start)];
     eg.vocab_end = (eg.head_end < total_heads) ? eg.offsets[static_cast<size_t>(eg.head_end)] : running_off;
 
-    const TensorMeta& em = st.info(emb_name);
+    const bool int4_rows = fitq2_archive != nullptr;
+    const std::string emb_dtype = int4_rows ? "I4" : st.info(emb_name).dtype;
     const char* env_bf16 = std::getenv("WARPGRID_HY4_ENGRAM_BF16");
     const bool keep_bf16 = (env_bf16 != nullptr && std::strcmp(env_bf16, "1") == 0);
-    const bool quantize_bf16_to_fp8 = (em.dtype == "BF16") && !keep_bf16;
+    const bool quantize_bf16_to_fp8 = (emb_dtype == "BF16") && !keep_bf16;
     const size_t local_rows = static_cast<size_t>(eg.vocab_end - eg.vocab_start);
     eg.host_mapped = true;
 
-    if (quantize_bf16_to_fp8) {
+    if (int4_rows) {
+        load_engram_int4_table(st, layer_idx);
+    } else if (quantize_bf16_to_fp8) {
         eg.fp8_table = true;
         const size_t fp8_bytes = local_rows * static_cast<size_t>(eg.head_dim);
         const size_t scale_bytes = local_rows * sizeof(uint16_t);
@@ -374,7 +462,7 @@ void Hy4FlashModel::load_engram_layer(const SafetensorsFile& st, int layer_idx, 
             }
         }
     } else {
-        eg.fp8_table = (em.dtype == "F8_E4M3");
+        eg.fp8_table = (emb_dtype == "F8_E4M3");
         eg.table_scale_host = nullptr;
         eg.table_scale_dev = nullptr;
         const size_t elem_bytes = eg.fp8_table ? 1u : 2u;
@@ -507,19 +595,22 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     d_lat_in = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.routed_expert_hidden_size * sizeof(__nv_bfloat16)));
     d_lat_accum = static_cast<long long*>(gpu_alloc(static_cast<size_t>(T) * cfg.routed_expert_hidden_size * sizeof(long long)));
     d_lat_out = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.routed_expert_hidden_size * sizeof(__nv_bfloat16)));
-    d_exp_act = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.num_experts_per_tok * cfg.moe_intermediate_size * sizeof(__nv_bfloat16)));
+    if (is_fitq2_model) allocate_fitq2_buffers();
+    d_exp_act = is_fitq2_model ? nullptr : static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.num_experts_per_tok * cfg.moe_intermediate_size * sizeof(__nv_bfloat16)));
     d_shared_out = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * H * sizeof(__nv_bfloat16)));
     fp8_deq_elems = std::max(
         static_cast<size_t>(max_local_heads) * std::max(cfg.v_head_dim, qk_dim) * H,
         static_cast<size_t>(max_local_heads) * static_cast<size_t>(T) * 1024u);
     d_fp8_deq = static_cast<__nv_bfloat16*>(gpu_alloc(fp8_deq_elems * sizeof(__nv_bfloat16)));
-    const size_t max_pairs = static_cast<size_t>(T) * cfg.num_experts_per_tok;
-    d_moe_perm_tok = static_cast<int32_t*>(gpu_alloc(max_pairs * sizeof(int32_t)));
-    d_moe_perm_wt = static_cast<float*>(gpu_alloc(max_pairs * sizeof(float)));
-    d_moe_x_grouped = static_cast<__nv_bfloat16*>(gpu_alloc(max_pairs * cfg.routed_expert_hidden_size * sizeof(__nv_bfloat16)));
-    d_moe_gu_scratch = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * 2 * cfg.moe_intermediate_size * sizeof(__nv_bfloat16)));
-    d_moe_act_scratch = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.moe_intermediate_size * sizeof(__nv_bfloat16)));
-    d_moe_y_grouped = static_cast<__nv_bfloat16*>(gpu_alloc(max_pairs * cfg.routed_expert_hidden_size * sizeof(__nv_bfloat16)));
+    if (!is_fitq2_model) {
+        const size_t max_pairs = static_cast<size_t>(T) * cfg.num_experts_per_tok;
+        d_moe_perm_tok = static_cast<int32_t*>(gpu_alloc(max_pairs * sizeof(int32_t)));
+        d_moe_perm_wt = static_cast<float*>(gpu_alloc(max_pairs * sizeof(float)));
+        d_moe_x_grouped = static_cast<__nv_bfloat16*>(gpu_alloc(max_pairs * cfg.routed_expert_hidden_size * sizeof(__nv_bfloat16)));
+        d_moe_gu_scratch = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * 2 * cfg.moe_intermediate_size * sizeof(__nv_bfloat16)));
+        d_moe_act_scratch = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.moe_intermediate_size * sizeof(__nv_bfloat16)));
+        d_moe_y_grouped = static_cast<__nv_bfloat16*>(gpu_alloc(max_pairs * cfg.routed_expert_hidden_size * sizeof(__nv_bfloat16)));
+    }
     attn_scores_elems = static_cast<size_t>(max_local_heads) * static_cast<size_t>(T) * 1024u;
     d_attn_scores_f32 = static_cast<float*>(gpu_alloc(attn_scores_elems * sizeof(float)));
 
@@ -599,6 +690,23 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     h_pinned_row_idxs = static_cast<int32_t*>(host_pinned_alloc(R * sizeof(int32_t), nullptr));
     row_graphs.assign(R + 1u, nullptr);
     row_graph_warmed.assign(R + 1u, false);
+}
+
+void Hy4FlashModel::allocate_fitq2_buffers() {
+    const size_t T = static_cast<size_t>(std::max(max_chunk, hy4_flash_batch::kMaxRows));
+    const size_t heads = static_cast<size_t>(std::max(cfg.num_attention_heads, cfg.swa_num_attention_heads));
+    const size_t mla = heads * static_cast<size_t>(std::max(cfg.v_head_dim, cfg.qk_nope_head_dim + cfg.qk_rope_head_dim));
+    const size_t inner = static_cast<size_t>(std::max(cfg.intermediate_size, dfly.cfg.intermediate_size));
+    const size_t width = std::max({mla, inner, static_cast<size_t>(cfg.hidden_size)});
+    d_fitq_x_rot = static_cast<float*>(gpu_alloc(T * width * sizeof(float)));
+    d_fitq_y_tilde = static_cast<float*>(gpu_alloc(T * width * sizeof(float)));
+    const size_t pairs = T * static_cast<size_t>(cfg.num_experts_per_tok);
+    const size_t latent = static_cast<size_t>(cfg.routed_expert_hidden_size);
+    const size_t inter = static_cast<size_t>(cfg.moe_intermediate_size);
+    fitq2_moe_scratch.x_rot = static_cast<float*>(gpu_alloc(T * latent * sizeof(float)));
+    fitq2_moe_scratch.gate_up = static_cast<float*>(gpu_alloc(pairs * 2u * inter * sizeof(float)));
+    fitq2_moe_scratch.act_rot = static_cast<float*>(gpu_alloc(pairs * inter * sizeof(float)));
+    fitq2_moe_scratch.down = static_cast<float*>(gpu_alloc(pairs * latent * sizeof(float)));
 }
 
 void Hy4FlashModel::load_weights(const std::string& model_path) {
@@ -699,7 +807,9 @@ void Hy4FlashModel::load_weights(const std::string& model_path) {
             lw.combine_output_norm = upload_bf16(st, pfx + "mlp.combine_output_norm.weight");
 
             const std::string gu_p = hy4_resolve_name(st, pfx + "mlp.experts.gate_up_proj_packed");
-            if (!gu_p.empty()) {
+            if (fitq2_archive != nullptr) {
+                hy4_cuda::load_fitq2_moe_layer(*fitq2_archive, cfg, l, lw.fitq2_moe);
+            } else if (!gu_p.empty()) {
                 const std::string gu_s = hy4_resolve_name(st, pfx + "mlp.experts.gate_up_proj_scale");
                 const std::string dn_p = hy4_resolve_name(st, pfx + "mlp.experts.down_proj_packed");
                 const std::string dn_s = hy4_resolve_name(st, pfx + "mlp.experts.down_proj_scale");
@@ -752,8 +862,9 @@ void Hy4FlashModel::load_weights(const std::string& model_path) {
 void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chunk_in, int n_slots) {
     model_dir = model_path;
     cfg = Hy4FlashConfig::load(model_path);
-    if (cfg.quant_method == Hy4FlashQuantMethod::Fitq2) {
-        throw std::runtime_error("Hy4Flash: FITQ 2.0 checkpoint loading is not yet supported in Hy4FlashModel");
+    is_fitq2_model = cfg.quant_method == Hy4FlashQuantMethod::Fitq2;
+    if (is_fitq2_model && tp_size != 1) {
+        throw std::runtime_error("Hy4Flash: FITQ 2.0 checkpoints run on one rank; tensor parallelism is not supported");
     }
     if (cfg.routed_expert_hidden_size > 16384 || cfg.moe_intermediate_size > 16384) {
         throw std::runtime_error("Hy4Flash: routed expert width exceeds CUDA shared-memory limit");
@@ -790,6 +901,18 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
     hy4_cuda_check(cudaStreamCreate(&stream), "stream_create");
     hy4_cublas_check(cublasCreate(&cublas), "cublas_create");
     hy4_cublas_check(cublasSetStream(cublas, stream), "cublas_set_stream");
+
+    fitq2::Fitq2ModelArchive archive;
+    if (is_fitq2_model) {
+        archive.open(model_path);
+        hy4_fitq2::validate_layout(archive.manifest(), cfg, draft_k > 0 ? dfly.cfg : Hy4FlashDFlyConfig{});
+        fitq2_archive = &archive;
+        quant_format = "fitq2";
+    }
+    struct ArchiveScope {
+        const fitq2::Fitq2ModelArchive*& ref;
+        ~ArchiveScope() { ref = nullptr; }
+    } archive_scope{fitq2_archive};
 
     allocate_runtime_buffers();
     load_weights(model_path);
