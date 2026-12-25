@@ -109,10 +109,11 @@ void check_vision(ink::Hy4FlashModel& model, const std::string& dir) {
 
 /**
  * Decodes `ids` token by token from `first`, then checks that prefill in several step sizes gives close last logits.
- * The default `limit` comes from transformers in BF16 on the first test chat of 373 tokens: one pass against token by
- * token differs by 15.3% on the last row and by up to 17.7% on others, with the same token on top.
+ * Several passes must stay within 12%. `one_pass_limit` holds for one pass: transformers in BF16 differs there from its
+ * own token by token run by 15.3% on the last row of the first test chat, and by up to 17.7% on other rows. Without the
+ * last token of that chat 12% is enough, but this does not see half a pass shifted by one position; the whole chat does.
  */
-void check_prefill(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, int first, double limit = 0.25) {
+void check_prefill(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, int first, double one_pass_limit) {
     const int n = static_cast<int>(ids.size());
     std::vector<float> logits, other;
     model.reset_cache(0);
@@ -134,7 +135,7 @@ void check_prefill(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, i
         const double err = relative_error(other, logits);
         char line[160];
         snprintf(line, sizeof(line), "prefill of %d tokens in steps of %d against decode: relative error %.2e", n, step, err);
-        check(err < limit && ink::argmax_token(other.data(), static_cast<int>(other.size())) == ink::argmax_token(logits.data(), static_cast<int>(logits.size())), line);
+        check(err < (step == n ? one_pass_limit : 0.12) && ink::argmax_token(other.data(), static_cast<int>(other.size())) == ink::argmax_token(logits.data(), static_cast<int>(logits.size())), line);
     }
 }
 
@@ -149,6 +150,54 @@ void check_row_counts(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids
         for (int at = 0; at < n; at += step) model.forward_logits(ids.data() + at, std::min(step, n - at), at, got, 1);
         char line[160];
         snprintf(line, sizeof(line), "%d tokens in passes of %d rows against single rows: relative error %.2e", n, step, relative_error(got, want));
+        check(got == want, line);
+    }
+}
+
+/**
+ * Prefills a prompt in slot 0 and in the last slot: alone, between the passes of other prompts, over the rows of a longer
+ * prompt, and once more. All must give the same logits, bit for bit, after the prefill and in decode steps that read the caches.
+ */
+void check_slots(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids) {
+    const int n = static_cast<int>(ids.size()) / 2, step = 700, steps = 4, last = model.max_slots - 1;
+    const std::vector<int32_t> other(ids.rbegin(), ids.rend());
+    const auto run = [&](int slot, bool company, bool over) {
+        std::vector<float> all, one;
+        if (over) {
+            model.forward_logits(other.data(), static_cast<int>(other.size()), 0, one, slot);
+            model.reset_cache(slot);
+        } else {
+            for (int s = 0; s <= last; ++s) model.reset_cache(s);
+        }
+        for (int at = 0; at < n; at += step) {
+            model.forward_logits(ids.data() + at, std::min(step, n - at), at, one, slot);
+            for (int s = 0; company && s <= last; ++s) {
+                if (s != slot) model.forward_logits(other.data() + at + s, std::min(step, n - at), at, all, s);
+            }
+        }
+        all = one;
+        for (int i = 0; i < steps; ++i) {
+            std::vector<int32_t> tokens, slots, positions;
+            for (int s = 0; s <= last; ++s) {
+                if (s != slot && !company) continue;
+                tokens.push_back(s == slot ? ids[static_cast<size_t>(n + i)] : other[static_cast<size_t>(n + i + s)]);
+                slots.push_back(s);
+                positions.push_back(n + i);
+            }
+            model.forward_batch_decode_logits(tokens.data(), slots.data(), positions.data(), static_cast<int>(tokens.size()), one);
+            const size_t vocab = static_cast<size_t>(model.cfg.vocab_size), row = company ? static_cast<size_t>(slot) : 0u;
+            all.insert(all.end(), one.begin() + static_cast<ptrdiff_t>(row * vocab), one.begin() + static_cast<ptrdiff_t>((row + 1u) * vocab));
+        }
+        return all;
+    };
+    const std::vector<float> want = run(0, false, false);
+    struct Case { int slot; bool company, over; const char* what; };
+    for (const Case& c : {Case{0, false, false, "again"}, Case{last, false, false, "alone"}, Case{0, true, false, "between other prompts"},
+                          Case{last, true, false, "between other prompts"}, Case{0, false, true, "after another prompt"},
+                          Case{last, false, true, "after another prompt"}}) {
+        const std::vector<float> got = run(c.slot, c.company, c.over);
+        char line[160];
+        snprintf(line, sizeof(line), "%d tokens in slot %d %s against slot 0: relative error %.2e", n, c.slot, c.what, relative_error(got, want));
         check(got == want, line);
     }
 }
@@ -386,7 +435,7 @@ int main() {
         model.kv_fp8 = env("WARPGRID_HY4_KV") != "bf16";
         const bool drafting = !env("WARPGRID_HY4_DRAFT").empty();
         model.draft_k = drafting ? 7 : 0;
-        model.load(dir, 16384, 1024, 2);
+        model.load(dir, 16384, 1024, 4);
         if (!refs.empty()) check_vision(model, refs);
         if (!chats.empty()) {
             bool first = true;
@@ -403,7 +452,7 @@ int main() {
                 if (first) {
                     const std::vector<int32_t> before_stop(ids.begin(), ids.end() - 1);
                     check_prefill(model, before_stop, static_cast<int>(ids.size()) / 2, 0.12);
-                    check_prefill(model, ids, static_cast<int>(ids.size()) / 2);
+                    check_prefill(model, ids, static_cast<int>(ids.size()) / 2, 0.25);
                 }
                 if (first && !trace_dir.empty()) {
                     trace(model, ids, fs::path(trace_dir) / "chat", model.max_chunk);
@@ -414,6 +463,7 @@ int main() {
         }
         if (!text.empty()) {
             const auto ids = tok.encode(read_file(text), false);
+            check_slots(model, ids);
             if (!trace_dir.empty() && ids.size() >= 3000u) {
                 trace(model, std::vector<int32_t>(ids.begin(), ids.begin() + 3000), fs::path(trace_dir) / "text", 3000);
             }
