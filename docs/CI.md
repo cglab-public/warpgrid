@@ -4,8 +4,9 @@
 only the jobs those paths affect. Push to `main` and `workflow_dispatch` always
 run the full matrix.
 
-The classifier is `scripts/ci_paths.py`. Its `classify()` function is a pure
-function of the changed paths, so the matrix below is unit-tested by
+The classifier is `scripts/ci_paths.py`. Its `classify()` function depends
+only on the changed paths and on the `#include` lines of the host test, so the
+matrix below is unit-tested by
 `tests/test_ci_paths.py` (`make ci-check`).
 
 ## Categories
@@ -13,7 +14,7 @@ function of the changed paths, so the matrix below is unit-tested by
 | Category | Paths |
 |---|---|
 | `docs_only` | Every changed file is Markdown (`**/*.md`), under `docs/`, `assets/`, `recipes/`, `.github/ISSUE_TEMPLATE/`, or is `LICENSE`. |
-| `host` | Shared host code: `src/**` outside the platform directories below, plus the platform headers the host test binary includes (`src/metal/metal_smallbox.hpp`, `src/models/inkling/cuda/model.hpp`, `src/models/ergo/cuda/cpu_expert.hpp`, `src/models/qwen4/rocm/nvfp4_gfx11.hpp`, `src/models/qwen4/rocm/cold_moe_offload.hpp`, `src/vulkan/spv_builder.hpp`, `src/vulkan/vulkan_mobile_plan.hpp`). Also `tests/test_host.cpp`, `tests/test_host_coverage.inc`, `tests/test_expert_offload.inc`, `tests/test_spec*.cpp`, `tests/test_ultralight_dash.cpp`, `tools/**`, `third_party/**`, `Makefile`, and `bench/**`. |
+| `host` | Shared host code: `src/**` outside the platform directories below, `src/models/inkling/cuda/model.hpp`, `tools/**`, `third_party/**` and `Makefile`. Also `tests/test_host.cpp` and every file that it includes, directly or through another file, plus `tests/test_spec*.cpp` and `tests/test_ultralight_dash.cpp`. The classifier reads the `#include` lines, so a new test file needs no entry here. |
 | `metal` | `src/metal/**`, `src/models/*/metal/**`, `tests/test_metal_kernels.mm`. |
 | `cuda` | `src/cuda/**`, `src/*.cu`, `src/*.cuh`, `src/models/*/cuda/**`, `tests/*.cu`. |
 | `rocm` | `src/rocm/**`, `src/models/*/rocm/**`, `tests/*.hip`. |

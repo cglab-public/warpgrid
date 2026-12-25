@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -121,6 +122,60 @@ class CiPathsClassificationTest(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 self.assertTrue(self.classify(path)["host"])
+
+    def test_files_that_the_host_tests_include(self):
+        for path in (
+            "tests/test_hy4_flash_fitq2.inc",
+            "tests/hy4_vision_golden.hpp",
+            "src/models/hy4_flash/cuda/limits.hpp",
+            "src/models/hy4_flash/metal/load_checks.hpp",
+            "src/models/hy4_flash/rocm/load_checks.hpp",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(self.classify(path)["host"])
+
+    def test_platform_change_with_a_host_test_runs_the_host_jobs(self):
+        result = self.classify(
+            "src/models/hy4_flash/cuda/kernels.cuh",
+            "src/models/hy4_flash/cuda/limits.hpp",
+            "src/models/hy4_flash/cuda/model.cu",
+            "tests/test_hy4_flash_batch_cuda.cu",
+            "tests/test_hy4_flash_fitq2.inc",
+        )
+        self.assertTrue(result["host"])
+        self.assertTrue(result["cuda"])
+
+    def test_deleted_file_that_the_host_tests_include(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests/test_host.cpp").write_text('#include "gone.inc"\n#include "models/m/cuda/gone.hpp"\n')
+            found = self.ci_paths.included_files(root, ("tests/test_host.cpp",))
+        self.assertIn("tests/gone.inc", found)
+        self.assertIn("src/models/m/cuda/gone.hpp", found)
+
+    def test_cuda_only_spec_tests_do_not_add_host_files(self):
+        self.assertFalse(self.classify("src/models/qwen4/cuda/kernels.cuh")["host"])
+        self.assertTrue(self.classify("tests/test_spec14_unlocked_tc_moe.cpp")["host"])
+
+    def test_included_files_follows_nested_includes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                "tests/test_host.cpp": '#include "a.inc"\n#  include "models/m/cuda/limits.hpp"\n#include <vector>\n#include "missing.hpp"\n',
+                "tests/a.inc": '#include"golden.hpp"\n',
+                "tests/golden.hpp": '#include "a.inc"\n',
+                "tests/other.inc": "",
+                "src/models/m/cuda/limits.hpp": '#include "../config.hpp"\n',
+                "src/models/m/config.hpp": "",
+            }
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            self.assertEqual(
+                self.ci_paths.included_files(root, ("tests/test_host.cpp",)),
+                set(files) - {"tests/other.inc"} | {"src/missing.hpp", "tests/missing.hpp"},
+            )
 
     def test_platform_paths(self):
         cases = {

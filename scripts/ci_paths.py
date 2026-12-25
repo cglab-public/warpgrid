@@ -2,12 +2,13 @@
 """Classify changed files for affected-path CI filtering.
 
 The `changes` job in .github/workflows/ci.yml runs this script to decide which
-CI jobs a PR needs. `classify()` is a pure function of the changed paths so it
-can be unit-tested without git or GitHub.
+CI jobs a PR needs. `classify()` depends only on the changed paths and on the
+`#include` lines of the host tests, so it can be unit-tested without git or GitHub.
 """
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import re
 import subprocess
@@ -52,15 +53,11 @@ PYTHON_PATTERNS = (
     "configs/**",
 )
 
-HOST_PLATFORM_DEPS = (
-    "src/metal/metal_smallbox.hpp",
-    "src/models/inkling/cuda/model.hpp",
-    "src/models/ergo/cuda/cpu_expert.hpp",
-    "src/models/qwen4/rocm/nvfp4_gfx11.hpp",
-    "src/models/qwen4/rocm/cold_moe_offload.hpp",
-    "src/vulkan/spv_builder.hpp",
-    "src/vulkan/vulkan_mobile_plan.hpp",
-)
+HOST_TEST_SOURCES = ("tests/test_host.cpp",)
+
+INCLUDE_DIRS = ("src", "tests")
+
+HOST_PLATFORM_DEPS = ("src/models/inkling/cuda/model.hpp",)
 
 PLATFORM_DIRS = (
     "src/metal/**",
@@ -110,6 +107,10 @@ WORKFLOWS_PATTERNS = (
     "tests/test_ci_paths.py",
 )
 
+ROOT = Path(__file__).resolve().parents[1]
+
+_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
+
 _REGEX_CACHE: dict[str, re.Pattern[str]] = {}
 
 
@@ -144,8 +145,34 @@ def _matches_any(path: str, patterns: tuple[str, ...]) -> bool:
     return any(_glob_regex(p).match(path) for p in patterns)
 
 
+def included_files(root: Path, sources: tuple[str, ...]) -> set[str]:
+    """Return `sources` and all files below `root` that they include, directly or not.
+
+    For an include without a file, such as a deleted one, the result has every path where the file could be.
+    """
+    root = root.resolve()
+    todo = [root / source for source in sources]
+    found = set(todo)
+    while todo:
+        path = todo.pop()
+        if not path.is_file():
+            continue
+        for name in _INCLUDE.findall(path.read_text(encoding="utf-8", errors="replace")):
+            targets = [(base / name).resolve() for base in (path.parent, *(root / d for d in INCLUDE_DIRS))]
+            targets = [target for target in targets if target.is_relative_to(root)]
+            new = set([target for target in targets if target.is_file()][:1] or targets) - found
+            found |= new
+            todo += new
+    return {path.relative_to(root).as_posix() for path in found}
+
+
+@functools.cache
+def _host_test_files() -> set[str]:
+    return included_files(ROOT, HOST_TEST_SOURCES)
+
+
 def _is_host(path: str) -> bool:
-    if _matches_any(path, HOST_PLATFORM_DEPS):
+    if path in _host_test_files() or _matches_any(path, HOST_PLATFORM_DEPS):
         return True
     if _matches_any(path, ("src/**",)):
         return not _matches_any(path, PLATFORM_DIRS)
