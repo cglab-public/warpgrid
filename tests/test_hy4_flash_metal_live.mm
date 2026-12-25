@@ -107,8 +107,12 @@ void check_vision(ink::Hy4FlashModel& model, const std::string& dir) {
     }
 }
 
-/** Decodes `ids` token by token from `first`, then checks that prefill in several step sizes gives close last logits. */
-void check_prefill(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, int first) {
+/**
+ * Decodes `ids` token by token from `first`, then checks that prefill in several step sizes gives close last logits.
+ * The default `limit` comes from transformers in BF16 on the first test chat of 373 tokens: one pass against token by
+ * token differs by 15.3% on the last row and by up to 17.7% on others, with the same token on top.
+ */
+void check_prefill(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, int first, double limit = 0.25) {
     const int n = static_cast<int>(ids.size());
     std::vector<float> logits, other;
     model.reset_cache(0);
@@ -130,7 +134,7 @@ void check_prefill(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, i
         const double err = relative_error(other, logits);
         char line[160];
         snprintf(line, sizeof(line), "prefill of %d tokens in steps of %d against decode: relative error %.2e", n, step, err);
-        check(err < 0.12 && ink::argmax_token(other.data(), static_cast<int>(other.size())) == ink::argmax_token(logits.data(), static_cast<int>(logits.size())), line);
+        check(err < limit && ink::argmax_token(other.data(), static_cast<int>(other.size())) == ink::argmax_token(logits.data(), static_cast<int>(logits.size())), line);
     }
 }
 
@@ -398,7 +402,8 @@ int main() {
                 if (first) check_row_counts(model, ids);
                 if (first) {
                     const std::vector<int32_t> before_stop(ids.begin(), ids.end() - 1);
-                    check_prefill(model, before_stop, static_cast<int>(ids.size()) / 2);
+                    check_prefill(model, before_stop, static_cast<int>(ids.size()) / 2, 0.12);
+                    check_prefill(model, ids, static_cast<int>(ids.size()) / 2);
                 }
                 if (first && !trace_dir.empty()) {
                     trace(model, ids, fs::path(trace_dir) / "chat", model.max_chunk);
@@ -413,7 +418,7 @@ int main() {
                 trace(model, std::vector<int32_t>(ids.begin(), ids.begin() + 3000), fs::path(trace_dir) / "text", 3000);
             }
             for (const size_t n : {600u, 3000u, 9000u}) {
-                if (ids.size() >= n) check_prefill(model, std::vector<int32_t>(ids.begin(), ids.begin() + static_cast<ptrdiff_t>(n)), static_cast<int>(n) - 300);
+                if (ids.size() >= n) check_prefill(model, std::vector<int32_t>(ids.begin(), ids.begin() + static_cast<ptrdiff_t>(n)), static_cast<int>(n) - 300, 0.12);
             }
         }
     } catch (const std::exception& e) {
