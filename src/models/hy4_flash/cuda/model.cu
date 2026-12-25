@@ -199,16 +199,21 @@ void Hy4FlashModel::linear_proj(int T, const __nv_bfloat16* x, const Hy4FlashLin
         const hy4_cuda::Fitq2MatrixView view{
             W.fitq2_streams, W.fitq2_srow, W.fitq2_in_signs, static_cast<uint32_t>(W.rows), static_cast<uint32_t>(W.cols),
             W.fitq2_code_idx, W.fitq2_rot_in, W.fitq2_unit, W.fitq2_centre};
-        if (T >= hy4_cuda::kHy4MaxShareRows &&
-            hy4_cuda::launch_fitq2_matrix_product(
-                x, view, reinterpret_cast<__nv_bfloat16*>(d_fitq_x_rot), y, static_cast<uint32_t>(T), stream)) {
-            return;
+        const uint32_t tokens = static_cast<uint32_t>(T);
+        uint32_t step = tokens;
+        if (T >= hy4_cuda::kHy4MaxShareRows) {
+            const auto product = hy4_cuda::launch_fitq2_matrix_product(
+                x, view, reinterpret_cast<__nv_bfloat16*>(d_fitq_x_rot), y, tokens, stream);
+            if (product == hy4_cuda::Fitq2Product::kDone) return;
+            if (product == hy4_cuda::Fitq2Product::kFailed) step = hy4_cuda::kFitq2TiledRows;
         }
-        cuda_fitq::launch_fitq2_packed_linear_bf16(
-            x, W.fitq2_streams, W.fitq2_srow, W.fitq2_in_signs, W.fitq2_out_signs,
-            d_fitq_x_rot, d_fitq_y_tilde, y, nullptr,
-            static_cast<uint32_t>(T), static_cast<uint32_t>(W.rows), static_cast<uint32_t>(W.cols),
-            W.fitq2_code_idx, W.fitq2_unit, W.fitq2_centre, W.fitq2_rot_in, W.fitq2_rot_out, stream);
+        for (uint32_t t = 0u; t < tokens; t += step) {
+            cuda_fitq::launch_fitq2_packed_linear_bf16(
+                x + static_cast<size_t>(t) * W.cols, W.fitq2_streams, W.fitq2_srow, W.fitq2_in_signs, W.fitq2_out_signs,
+                d_fitq_x_rot, d_fitq_y_tilde, y + static_cast<size_t>(t) * W.rows, nullptr,
+                std::min(step, tokens - t), static_cast<uint32_t>(W.rows), static_cast<uint32_t>(W.cols),
+                W.fitq2_code_idx, W.fitq2_unit, W.fitq2_centre, W.fitq2_rot_in, W.fitq2_rot_out, stream);
+        }
         return;
     }
     if (W.is_fitq2_plain8()) {
@@ -387,7 +392,8 @@ void Hy4FlashModel::prefill_attention(int layer, int T, int start_pos, int slot_
         const size_t head_rows = static_cast<size_t>(first) * shape.heads;
         const __nv_bfloat16* q = d_q_mla + head_rows * (shape.rank + shape.rope);
         __nv_bfloat16* out = d_attn_lat + head_rows * shape.rank;
-        if (columns > tables.max_columns) {
+        if (columns > tables.max_columns ||
+            hy4_cuda::shared_attention_rows(shared_buffers, shape, 0, tokens, columns) < 1) {
             attention_per_token(
                 layer, tokens, slot_id, q, out, nullptr, nullptr, start_pos + first,
                 topk + static_cast<size_t>(first) * sparse_k, sparse_k);

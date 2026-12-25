@@ -596,17 +596,22 @@ inline void report_fitq2_product_fallback(const char* reason) {
     });
 }
 
+/** Largest token count of one call for which `QuantLinear` uses its tiled kernel and never cuBLAS. */
+inline constexpr uint32_t kFitq2TiledRows = 15u;
+
+/** Result of `launch_fitq2_matrix_product`. `kFailed` means that cuBLAS or its memory is not available. */
+enum class Fitq2Product { kDone, kUnsupported, kFailed };
+
 /**
- * Computes `y = x @ W^T` for many tokens in BF16 with cuBLAS. `x_rot` holds `[tokens, cols]` BF16 values. Returns false
- * when the caller has to use its own kernel: for a code without a decoder here, while the stream records a graph, which
- * cuBLAS cannot do, and when cuBLAS or its memory is not available.
+ * Computes `y = x @ W^T` for many tokens in BF16 with cuBLAS. `x_rot` holds `[tokens, cols]` BF16 values. Does nothing for
+ * a code without a decoder here and while the stream records a graph, which cuBLAS cannot do.
  */
-inline bool launch_fitq2_matrix_product(
+inline Fitq2Product launch_fitq2_matrix_product(
     const __nv_bfloat16* x, const Fitq2MatrixView& w, __nv_bfloat16* x_rot, __nv_bfloat16* y, uint32_t tokens,
     cudaStream_t stream) {
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     fitq2_cuda_check(cudaStreamIsCapturing(stream, &capture), "capture status");
-    if (capture != cudaStreamCaptureStatusNone || !is_fitq2_expert_code(w.code)) return false;
+    if (capture != cudaStreamCaptureStatusNone || !is_fitq2_expert_code(w.code)) return Fitq2Product::kUnsupported;
     const uint32_t step = std::min(w.rows, fitq2_product_rows(w.cols));
     auto& cache = cuda_quant::fitq2_prefill_cublas_cache();
     std::lock_guard<std::mutex> lock(cache.mu);
@@ -615,7 +620,8 @@ inline bool launch_fitq2_matrix_product(
     if (!cache.acquire(static_cast<size_t>(step) * w.cols, stream, handle, weights) ||
         cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS) {
         report_fitq2_product_fallback("cuBLAS or the memory for a FITQ 2.0 matrix product is not available");
-        return false;
+        cudaGetLastError();
+        return Fitq2Product::kFailed;
     }
     cuda_quant::launch_fwht_rot<true, true, false>(x, w.in_signs, x_rot, tokens, w.cols, std::max(1u, w.rot_in), stream);
     const float one = 1.0f;
@@ -637,10 +643,10 @@ inline bool launch_fitq2_matrix_product(
     cache.mark_done(stream);
     if (status != CUBLAS_STATUS_SUCCESS) {
         report_fitq2_product_fallback("a FITQ 2.0 matrix product failed in cuBLAS");
-        return false;
+        return Fitq2Product::kFailed;
     }
     fitq2_cuda_check(cudaGetLastError(), "matrix product launch");
-    return true;
+    return Fitq2Product::kDone;
 }
 
 /** Decodes one INT4 Engram row per block and applies the head's RMSNorm. */

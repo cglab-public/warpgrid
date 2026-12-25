@@ -991,8 +991,8 @@ void test_shared_attention_matches_per_token() {
             b.high = high.d;
             b.low = low.d;
             b.result = result.d;
-            cudaMemset(b.kv, 0xFF, kv_rows * shape.stride() * sizeof(__nv_bfloat16));
-            cudaMemset(b.row_scale, 0xFF, kv_rows * sizeof(float));
+            cuda_ok(cudaMemset(b.kv, 0xFF, kv_rows * shape.stride() * sizeof(__nv_bfloat16)));
+            cuda_ok(cudaMemset(b.row_scale, 0xFF, kv_rows * sizeof(float)));
             launch_shared_kv_rows(source, sparse ? list.d : nullptr, shared.first_column, columns, b, shape, nullptr);
             shared_attention(blas, nullptr, q.d, got.d, sink.d, shape, shared, b, kTokens, columns, scale);
             const auto w = want.get();
@@ -1074,8 +1074,8 @@ void test_shared_kv_padding() {
         SharedAttentionBuffers b;
         b.kv = kv.d;
         b.row_scale = row_scale.d;
-        cudaMemset(b.kv, 0xFF, rows * shape.stride() * sizeof(__nv_bfloat16));
-        cudaMemset(b.row_scale, 0xFF, rows * sizeof(float));
+        cuda_ok(cudaMemset(b.kv, 0xFF, rows * shape.stride() * sizeof(__nv_bfloat16)));
+        cuda_ok(cudaMemset(b.row_scale, 0xFF, rows * sizeof(float)));
         launch_shared_kv_rows(source, nullptr, 0, columns, b, shape, nullptr);
         const auto got = kv.get();
         const auto scale = row_scale.get();
