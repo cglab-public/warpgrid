@@ -6618,6 +6618,8 @@ static void test_prefill_stop_without_limit() {
         EXPECT_EQ(stop.left(2048), 2048);
         EXPECT_TRUE(stop.allows(100000, 100000));
         EXPECT_EQ(ink::PrefillStop(2048, 512, 0, writes).chunk(), 2048);
+        EXPECT_TRUE(!stop.long_turn_due(1 << 20) && !stop.long_first());
+        EXPECT_EQ(stop.waits_after_round(3, true), 0);
     }
 }
 
@@ -6697,6 +6699,76 @@ static void test_prefill_stop_reads_short_prompt_before_long_one() {
         EXPECT_EQ(first.chunk(), limit == 0 ? 2048 : 1024);
         ink::PrefillStop next(2048, 2048, limit, true);
         EXPECT_TRUE(next.allows(long_rest, short_rest));
+    }
+}
+
+static void test_prefill_stop_gives_long_prompts_a_turn() {
+    constexpr int kLimit = 1024, kLong = 6000, kSlots = 4;
+    struct Prompt { int rest, max_tokens, generated = 0, long_chunks_waited = 0; bool is_long = false; };
+    struct Case { bool writer; int short_len, short_tokens, longs; bool long_last; };
+    std::vector<Case> cases;
+    for (const bool writer : {false, true}) {
+        for (const int short_len : {38, 700}) {
+            for (const int short_tokens : {1, 8}) {
+                for (const int longs : {1, 2}) {
+                    for (const bool long_last : {false, true}) cases.push_back({writer, short_len, short_tokens, longs, long_last});
+                }
+            }
+        }
+    }
+    for (const Case& c : cases) {
+        const int rounds_per_long = (ink::PrefillStop::kMaxWaits + 1) * ((kLong + kLimit - 1) / kLimit);
+        std::vector<Prompt> active;
+        if (c.writer) active.push_back({0, 1 << 30, 100});
+        const auto add_short = [&] { active.push_back({c.short_len, c.short_tokens}); };
+        if (c.long_last) add_short();
+        for (int i = 0; i < c.longs; ++i) active.push_back({kLong, 1, 0, 0, true});
+        int waits = 0, rounds = 0, longs_left = c.longs, shorts_done = 0, most_waited = 0;
+        while (longs_left > 0 && rounds < 1000) {
+            ++rounds;
+            while (active.size() < kSlots) add_short();
+            const auto writes = [](const Prompt& p) { return p.rest == 0; };
+            ink::PrefillStop stop(2048, 2048, kLimit, std::any_of(active.begin(), active.end(), writes));
+            bool fresh = std::any_of(active.begin(), active.end(), [](const Prompt& p) { return p.rest == 0 && p.generated < 4; });
+            const auto is_long = [&](const Prompt& p) { return p.rest > stop.short_prompt(); };
+            if (stop.long_turn_due(waits) && std::any_of(active.begin(), active.end(), is_long)) stop.give_long_turn();
+            int read = 0, long_chunks = 0;
+            for (Prompt& p : active) {
+                if (p.rest == 0) continue;
+                const bool long_now = is_long(p);
+                int short_rest = 0;
+                for (const Prompt& q : active) short_rest += is_long(q) ? 0 : q.rest;
+                if (long_now && (long_chunks > 0 || (fresh && !stop.long_first()))) continue;
+                if (!stop.allows(p.rest, short_rest)) continue;
+                const int n = std::min(p.rest, stop.chunk());
+                if (long_now) {
+                    ++long_chunks;
+                    for (Prompt& q : active) q.long_chunks_waited += !q.is_long && q.rest > 0 ? 1 : 0;
+                }
+                stop.read(n, long_now);
+                read += n;
+                p.rest -= n;
+                if (p.rest == 0) {
+                    p.generated = 1;
+                    fresh = true;
+                    stop.slot_writes();
+                }
+            }
+            waits = stop.waits_after_round(waits, std::any_of(active.begin(), active.end(), is_long));
+            EXPECT_TRUE(waits <= ink::PrefillStop::kMaxWaits);
+            if (c.writer) EXPECT_TRUE(read <= kLimit);
+            for (size_t i = active.size(); i-- > 0;) {
+                Prompt& p = active[i];
+                most_waited = std::max(most_waited, p.is_long ? 0 : p.long_chunks_waited);
+                if (p.rest > 0) continue;
+                if (p.generated < p.max_tokens) { ++p.generated; continue; }
+                (p.is_long ? longs_left : shorts_done) += p.is_long ? -1 : 1;
+                active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+            }
+        }
+        EXPECT_EQ(longs_left, 0);
+        EXPECT_TRUE(rounds <= c.longs * rounds_per_long);
+        EXPECT_TRUE(shorts_done > 0 && most_waited <= 1);
     }
 }
 
@@ -18781,6 +18853,7 @@ int main(int argc, char** argv) {
     run_test("test_prefill_stop_limits_all_chunks_between_decode_steps", test_prefill_stop_limits_all_chunks_between_decode_steps);
     run_test("test_prefill_stop_reads_every_waiting_prompt", test_prefill_stop_reads_every_waiting_prompt);
     run_test("test_prefill_stop_reads_short_prompt_before_long_one", test_prefill_stop_reads_short_prompt_before_long_one);
+    run_test("test_prefill_stop_gives_long_prompts_a_turn", test_prefill_stop_gives_long_prompts_a_turn);
     run_test("test_compute_common_prefix_pages", test_compute_common_prefix_pages);
     run_test("test_qwen4_config_and_chatml", test_qwen4_config_and_chatml);
     run_test("test_qwen4_added_controls_and_thinking_switch", test_qwen4_added_controls_and_thinking_switch);

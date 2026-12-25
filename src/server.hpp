@@ -446,6 +446,7 @@ class OpenAIServer : public HttpServerBase {
         };
 
         VcapCostTracker vcap_cost_tracker;
+        int long_prompt_waits = 0;
 
         while (!stop_worker_) {
             {
@@ -805,7 +806,18 @@ class OpenAIServer : public HttpServerBase {
                 ++idx;
             }
 
-            if (model_.supports_ragged_prefill()) {
+            const auto is_long_prompt = [&](const auto& r) {
+                return !r->prefill_done && static_cast<int>(r->prompt_ids.size()) - r->pos > stop.short_prompt();
+            };
+            if (stop.long_turn_due(long_prompt_waits)) {
+                const bool leader_active = has_active_leader();
+                for (const auto& r : active) {
+                    const bool can_read = !leader_active || (r->cp_shared > 0 && r->pos < r->cp_shared);
+                    if (can_read && is_long_prompt(r) && !r->cancelled.load(std::memory_order_relaxed)) stop.give_long_turn();
+                }
+            }
+
+            if (model_.supports_ragged_prefill() && !stop.long_first()) {
                 while (true) {
                     std::vector<RaggedPrefillCandidate> cands;
                     std::vector<int> cand_lens(active.size(), 0);
@@ -997,7 +1009,7 @@ class OpenAIServer : public HttpServerBase {
                 bool is_tiny = (rem <= stop.short_prompt());
                 bool is_leader = (r->cp_shared > 0 && r->pos < r->cp_shared);
                 if (!is_tiny) {
-                    if (heavy_chunks_done >= max_heavy_chunks || defer_heavy_for_ttft) { ++idx; continue; }
+                    if (heavy_chunks_done >= max_heavy_chunks || (defer_heavy_for_ttft && !stop.long_first())) { ++idx; continue; }
                     if (has_active_leader() && !is_leader) { ++idx; continue; }
                 }
                 if (!stop.allows(rem, unread_short_tokens())) { ++idx; continue; }
@@ -1077,7 +1089,7 @@ class OpenAIServer : public HttpServerBase {
                         r->dspark_ready = slot_dspark_valid[r->slot_id];
                     }
                 }
-                stop.read(n);
+                stop.read(n, !is_tiny);
                 p += n;
                 r->pos = p;
                 publish_slot(r);
@@ -1143,6 +1155,7 @@ class OpenAIServer : public HttpServerBase {
                 }
                 ++idx;
             }
+            long_prompt_waits = stop.waits_after_round(long_prompt_waits, std::any_of(active.begin(), active.end(), is_long_prompt));
 
             if (active.empty()) continue;
 
