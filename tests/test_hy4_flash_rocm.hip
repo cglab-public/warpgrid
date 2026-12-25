@@ -1,5 +1,6 @@
 #include "fitq2_format.hpp"
 #include "hy4_engram_golden.hpp"
+#include "hy4_indexpool_golden.hpp"
 #include "models/hy4_flash/dfly_reference.hpp"
 #include "models/hy4_flash/reference.hpp"
 #include "models/qwen4/fitq_weights.hpp"
@@ -589,6 +590,110 @@ void test_indexpool() {
     check("hy4_indexpool_topk_keeps_own_group_and_best_earlier_groups", topk_ok);
 }
 
+void test_indexpool_golden() {
+    namespace g = hy4_indexpool_golden;
+    constexpr int D = g::kDim;
+    constexpr int R = g::kRatio;
+    constexpr int T = g::kTokens;
+    const auto random = [](uint64_t seed, int n) {
+        std::vector<float> v(static_cast<size_t>(n));
+        for (auto& x : v) {
+            seed = seed * 48271u % 2147483647u;
+            x = static_cast<float>((static_cast<int>(seed % 2001u) - 1000) / 1000.0);
+        }
+        return v;
+    };
+    In wq(random(1, g::kHeads * D * g::kWidth)), wk(random(2, D * g::kWidth)), k_norm(random(3, D));
+    auto head = random(4, g::kHeads * g::kWidth), gate = random(6, D * D), hidden = random(9, T * g::kWidth);
+    for (auto& x : head) x = std::fabs(x);
+    for (auto& x : hidden) x = std::fabs(x);
+    for (auto& x : gate) x *= 0.1f;
+    In head_w(head), h(hidden), q_lora(random(10, T * g::kWidth));
+    Buf<float> value_w(random(5, D * D)), gate_w(gate), ape(random(7, R * D)), pool_norm(random(8, D));
+    Hy4IndexRope rotary;
+    rotary.dim = g::kRopeDim;
+    rotary.theta = g::kTheta;
+    for (const bool shifted : {false, true}) {
+        const auto rope_pos = [shifted](int t) { return (shifted && t >= 21) ? t + 3001 : t; };
+        std::vector<int> pos(T), slot(T, 0);
+        std::vector<int32_t> thw, group_thw;
+        for (int t = 0; t < T; ++t) {
+            pos[static_cast<size_t>(t)] = t;
+            for (int axis = 0; axis < 3; ++axis) {
+                thw.push_back(rope_pos(t));
+                group_thw.push_back(rope_pos(t / R * R));
+            }
+        }
+        RowSet rows(pos, slot);
+        Buf<int32_t> d_thw(thw), d_group_thw(group_thw);
+        Hy4Rows view = rows.view();
+        view.d_rope_thw = d_thw.d;
+        Buf<Bf16> tokens(static_cast<size_t>(T) * D), pooled(static_cast<size_t>(T / R) * D), raw(static_cast<size_t>(T) * D);
+        Buf<Bf16> q(static_cast<size_t>(T) * g::kHeads * D), w(static_cast<size_t>(T) * g::kHeads);
+        Buf<Hy4IndexView> views(std::vector<Hy4IndexView>{{tokens.d, pooled.d, 0}});
+        launch_hy4_linear(h.d.d, wk.d.d, nullptr, raw.d, nullptr, T, D, g::kWidth, nullptr);
+        launch_hy4_indexpool_token_k(raw.d, k_norm.d.d, views.d, view, D, g::kEps, nullptr);
+        launch_hy4_indexpool_pool(
+            value_w.d, gate_w.d, ape.d, pool_norm.d, views.d, view, d_group_thw.d, R, D, rotary, g::kEps, nullptr);
+        launch_hy4_linear(q_lora.d.d, wq.d.d, nullptr, q.d, nullptr, T, g::kHeads * D, g::kWidth, nullptr);
+        launch_hy4_linear(h.d.d, head_w.d.d, nullptr, w.d, nullptr, T, g::kHeads, g::kWidth, nullptr);
+        launch_hy4_indexpool_query_rope(q.d, view, g::kHeads, D, rotary, nullptr);
+        const int groups = (T - 1) / R;
+        Buf<float> scores(static_cast<size_t>(T) * groups);
+        Buf<int32_t> topk(static_cast<size_t>(T) * g::kBudget);
+        launch_hy4_indexpool_topk(q.d, w.d, views.d, scores.d, topk.d, view, g::kHeads, D, R, g::kBudget, groups, nullptr);
+
+        const std::vector<float> keys = In::widen(pooled.get());
+        const float* want_keys = shifted ? g::kShiftedKeys : g::kTextKeys;
+        bool keys_ok = true;
+        for (int i = 0; i < 3; ++i) {
+            const auto at = keys.begin() + static_cast<ptrdiff_t>(g::kGroups[i]) * D;
+            keys_ok = near_ref("pooled key", std::vector<float>(at, at + D), std::vector<float>(want_keys + i * D, want_keys + (i + 1) * D), 0.01f) && keys_ok;
+        }
+        check(shifted ? "hy4_indexpool_golden_keys_at_shifted_positions" : "hy4_indexpool_golden_keys_at_text_positions", keys_ok);
+        const std::vector<float> queries = In::widen(q.get());
+        const auto last = queries.begin() + static_cast<ptrdiff_t>(T - 1) * g::kHeads * D;
+        const float* want_q = shifted ? g::kShiftedQuery : g::kTextQuery;
+        check(
+            shifted ? "hy4_indexpool_golden_query_at_shifted_positions" : "hy4_indexpool_golden_query_at_text_positions",
+            near_ref("index query", std::vector<float>(last, last + D), std::vector<float>(want_q, want_q + D), 0.01f));
+        const std::vector<int32_t> got = topk.get();
+        const std::vector<float> weights = In::widen(w.get());
+        const float bf16_tie = 2.0f * 0x1p-8f;
+        bool best = true;
+        bool golden_ok = true;
+        for (int t = 0; t < T; ++t) {
+            const auto score = ref::indexpool_scores(
+                queries.data() + static_cast<size_t>(t) * g::kHeads * D, weights.data() + static_cast<size_t>(t) * g::kHeads, keys.data(),
+                t / R, g::kHeads, D);
+            const auto sorted = [](std::vector<int32_t> v) {
+                std::sort(v.begin(), v.end());
+                return v;
+            };
+            const auto have = sorted(std::vector<int32_t>(got.begin() + t * g::kBudget, got.begin() + (t + 1) * g::kBudget));
+            best = best && have == sorted(ref::indexpool_select(score, t, R, g::kBudget));
+            const int32_t* want = shifted ? g::kShiftedIndices[t] : g::kTextIndices[t];
+            const auto golden = sorted(std::vector<int32_t>(want, want + g::kBudget));
+            std::vector<int32_t> extra, missing;
+            std::set_difference(have.begin(), have.end(), golden.begin(), golden.end(), std::back_inserter(extra));
+            std::set_difference(golden.begin(), golden.end(), have.begin(), have.end(), std::back_inserter(missing));
+            if (extra.empty() && missing.empty()) continue;
+            const bool one_group = extra.size() == static_cast<size_t>(R) && missing.size() == static_cast<size_t>(R) && missing[0] >= 0;
+            const float a = one_group ? score[static_cast<size_t>(extra[0] / R)] : 0.0f;
+            const float b = one_group ? score[static_cast<size_t>(missing[0] / R)] : 1.0f;
+            const float gap = std::fabs(a - b) / std::max(a, b);
+            printf("  row %d swaps one group for another whose score differs by %.4f%%\n", t, 100.0f * gap);
+            golden_ok = golden_ok && one_group && gap <= bf16_tie;
+        }
+        check(
+            shifted ? "hy4_indexpool_selects_the_best_groups_at_shifted_positions" : "hy4_indexpool_selects_the_best_groups_at_text_positions",
+            best);
+        check(
+            shifted ? "hy4_indexpool_golden_selection_up_to_bf16_ties_at_shifted_positions" : "hy4_indexpool_golden_selection_up_to_bf16_ties_at_text_positions",
+            golden_ok);
+    }
+}
+
 void test_latent_moe_route() {
     const int T = 6, E = 512, K = 16;
     const auto lg = normal(static_cast<size_t>(T) * E, 1.5f), bias = normal(E, 0.1f);
@@ -883,6 +988,7 @@ int main() {
     test_mla_three_axis_rope();
     test_mla_attention_modes();
     test_indexpool();
+    test_indexpool_golden();
     test_latent_moe_route();
     test_fitq2_latent_moe();
     test_dfly_fusion_and_indices();

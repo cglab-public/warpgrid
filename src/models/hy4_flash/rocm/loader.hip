@@ -286,9 +286,12 @@ void Hy4FlashModel::load_layer(const fitq2::Fitq2ModelArchive& ar, int l) {
     const auto table = hy4_fitq2::engram_table(ar.manifest(), cfg, l);
     std::vector<int32_t> map(ar.part_bytes(table.token_map, "data") / sizeof(int32_t));
     ar.read_part(table.token_map, "data", map.data(), map.size() * sizeof(int32_t));
+    const int32_t pad_mapped = hy4_flash_ref::complete_engram_token_map(map, cfg.engram_pad_id, cfg.vocab_size);
+    g.multipliers =
+        hy4_flash_ref::engram_multipliers_for_map(cfg.engram_seed, l + 1, cfg.engram_max_ngram_size, map, cfg.vocab_size);
     if (engram_map_.empty()) {
         engram_map_ = std::move(map);
-        engram_pad_mapped_ = engram_map_.at(static_cast<size_t>(cfg.engram_pad_id));
+        engram_pad_mapped_ = pad_mapped;
     } else if (engram_map_ != map) {
         throw std::runtime_error("Hy4Flash: Engram layers use different token maps");
     }
@@ -300,8 +303,6 @@ void Hy4FlashModel::load_layer(const fitq2::Fitq2ModelArchive& ar, int l) {
             offset += size;
         }
     }
-    g.multipliers = hy4_flash_ref::compute_engram_multipliers(
-        cfg.engram_seed, l + 1, cfg.engram_max_ngram_size, static_cast<int64_t>(engram_map_.size()));
 }
 
 void Hy4FlashModel::load_engram_table(const fitq2::Fitq2ModelArchive& ar, int l) {
