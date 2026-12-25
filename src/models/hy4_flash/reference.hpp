@@ -715,6 +715,107 @@ inline void fp8_e4m3_dequantize_token(const uint8_t* src_fp8, float scale, int n
     for (int i = 0; i < n; ++i) out_f32[i] = fp8_e4m3fn_to_f32(src_fp8[i]) * scale;
 }
 
+/** Converts a BF16 bit pattern to FP32. */
+inline float bf16_bits_to_f32(uint16_t b) noexcept {
+    const uint32_t u = static_cast<uint32_t>(b) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+/** Converts an FP32 value to a round-to-nearest-even BF16 bit pattern. */
+inline uint16_t f32_to_bf16_bits(float f) noexcept {
+    uint32_t u = 0u;
+    std::memcpy(&u, &f, sizeof(float));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+/** Encodes an FP32 value to IEEE FP8 E4M3FN using O(1) round-to-nearest-even, clamped to `[-448, 448]`. */
+inline uint8_t f32_to_fp8_e4m3fn_fast(float v) noexcept {
+    uint32_t u = 0u;
+    std::memcpy(&u, &v, sizeof(float));
+    const uint8_t sign = static_cast<uint8_t>((u >> 24u) & 0x80u);
+    const uint32_t abs_u = u & 0x7FFFFFFFu;
+    if (abs_u > 0x7F800000u) return 0x7Fu;
+    if (abs_u >= 0x43E00000u) return static_cast<uint8_t>(sign | 0x7Eu);
+    if (abs_u <= 0x3A800000u) return sign;
+    if (abs_u < 0x3C800000u) {
+        const uint32_t exp_f32 = abs_u >> 23u;
+        const uint32_t mant_full = (1u << 23u) | (abs_u & 0x7FFFFFu);
+        const uint32_t shift = 141u - exp_f32;
+        uint32_t code = mant_full >> shift;
+        const uint32_t half = 1u << (shift - 1u);
+        const uint32_t rem = mant_full & ((1u << shift) - 1u);
+        if (rem > half || (rem == half && (code & 1u) != 0u)) ++code;
+        return static_cast<uint8_t>(sign | static_cast<uint8_t>(code));
+    }
+    const uint32_t exp_fp8 = (abs_u >> 23u) - 120u;
+    const uint32_t mant23 = abs_u & 0x7FFFFFu;
+    uint32_t code = (exp_fp8 << 3u) | (mant23 >> 20u);
+    const uint32_t rem = mant23 & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (code & 1u) != 0u)) ++code;
+    if (code > 0x7Eu) code = 0x7Eu;
+    return static_cast<uint8_t>(sign | static_cast<uint8_t>(code));
+}
+
+/**
+ * Quantizes `num_rows` contiguous BF16 Engram rows `[num_rows, D]` into per-row scaled FP8 E4M3FN
+ * codes `[num_rows, D]` and BF16 per-row scales `[num_rows]`.
+ */
+inline void engram_quantize_bf16_rows_to_fp8(
+    const uint16_t* src_bf16,
+    size_t num_rows,
+    int D,
+    uint8_t* dst_fp8,
+    uint16_t* dst_scale_bf16) noexcept {
+    if (D <= 0 || num_rows == 0u) return;
+    const size_t stride = static_cast<size_t>(D);
+    for (size_t r = 0u; r < num_rows; ++r) {
+        const uint16_t* row = src_bf16 + r * stride;
+        uint8_t* out_row = dst_fp8 + r * stride;
+        float amax = 0.0f;
+        for (int d = 0; d < D; ++d) {
+            const float v = bf16_bits_to_f32(row[d]);
+            if (std::isfinite(v)) {
+                const float av = std::fabs(v);
+                if (av > amax) amax = av;
+            }
+        }
+        if (amax == 0.0f) {
+            dst_scale_bf16[r] = 0u;
+            std::memset(out_row, 0, stride);
+            continue;
+        }
+        const float scale = std::max(amax, 1e-12f) / 448.0f;
+        dst_scale_bf16[r] = f32_to_bf16_bits(scale);
+        for (int d = 0; d < D; ++d) {
+            const float v = bf16_bits_to_f32(row[d]);
+            out_row[d] = std::isfinite(v) ? f32_to_fp8_e4m3fn_fast(v / scale) : static_cast<uint8_t>(0u);
+        }
+    }
+}
+
+/** Dequantizes one per-row scaled FP8 E4M3FN Engram row `[D]` with BF16 scale to FP32. */
+inline void engram_dequantize_fp8_row(
+    const uint8_t* src_fp8,
+    uint16_t scale_bf16,
+    int D,
+    float* dst_f32) noexcept {
+    const float sc = bf16_bits_to_f32(scale_bf16);
+    for (int d = 0; d < D; ++d) {
+        dst_f32[d] = fp8_e4m3fn_to_f32(src_fp8[d]) * sc;
+    }
+}
+
+/** Returns the byte size of `local_rows` Engram rows of width `D` in BF16 or per-row scaled FP8 E4M3FN. */
+inline size_t engram_table_bytes(size_t local_rows, int D, bool fp8_scaled) noexcept {
+    if (fp8_scaled) {
+        return local_rows * static_cast<size_t>(D) * sizeof(uint8_t) + local_rows * sizeof(uint16_t);
+    }
+    return local_rows * static_cast<size_t>(D) * sizeof(uint16_t);
+}
+
 /** Returns the Engram gate `sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))`, where `sign(0) = 0` and NaN stays NaN. */
 inline float engram_gate_value(float s) noexcept {
     const float root = std::sqrt(std::max(std::fabs(s), 1e-6f));
