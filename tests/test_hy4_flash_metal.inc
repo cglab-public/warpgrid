@@ -84,17 +84,24 @@ static double rel_l2(const std::vector<float>& got, const std::vector<float>& wa
     return rel_l2(got.data(), want.data(), got.size());
 }
 
+/** A buffer with a byte offset. */
+struct BufAt {
+    id<MTLBuffer> b;
+    size_t off;
+    BufAt(id<MTLBuffer> buffer, size_t offset = 0) : b(buffer), off(offset) {}
+};
+
 /** Encodes one dispatch with `bufs` at indices `0..n-1` and `params` at index `n`. */
 template <typename Params>
 static void encode(
     id<MTLComputeCommandEncoder> enc,
     id<MTLComputePipelineState> pso,
-    const std::vector<id<MTLBuffer>>& bufs,
+    const std::vector<BufAt>& bufs,
     const Params& params,
     MTLSize groups,
     NSUInteger threads) {
     [enc setComputePipelineState:pso];
-    for (size_t i = 0; i < bufs.size(); ++i) [enc setBuffer:bufs[i] offset:0 atIndex:i];
+    for (size_t i = 0; i < bufs.size(); ++i) [enc setBuffer:bufs[i].b offset:bufs[i].off atIndex:i];
     [enc setBytes:&params length:sizeof(Params) atIndex:bufs.size()];
     [enc dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
 }
@@ -400,7 +407,7 @@ static void check_kv_prep(bool fp8) {
     auto b_kv = g_ctx.buf(n_rows * stride * elem);
     std::memset(b_kv.contents, 0x5A, n_rows * stride * elem);
     auto b_scale = to_buffer(std::vector<float>(n_rows * 2u, -7.0f));
-    std::vector<id<MTLBuffer>> bufs = {kv_a.buffer(), norm.buffer(), to_buffer(inv_freq), to_buffer(rope_pair_axes()), to_buffer(thw),
+    std::vector<BufAt> bufs = {kv_a.buffer(), norm.buffer(), to_buffer(inv_freq), to_buffer(rope_pair_axes()), to_buffer(thw),
                                        to_buffer(pos), to_buffer(slot), b_kv};
     if (fp8) bufs.push_back(b_scale);
     EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
@@ -625,16 +632,20 @@ static void test_mla_attn_sparse_and_dense_fp8() {
 
 struct AttnTileParams { uint32_t rows; uint32_t heads; uint32_t kv_cap; uint32_t window; uint32_t first_pos; uint32_t masked; uint32_t mask_words; float softmax_scale; };
 
-/** Checks the kernels that take 32 rows at once against the kernels for single rows, and that a row's bits do not depend on its slot. */
+/**
+ * Checks the kernels that take 32 rows at once against the kernels for single rows, for both head counts of the model and
+ * up to the last position the full cache kernels serve, and that a row's bits do not depend on its slot.
+ */
 static void test_mla_tiles_match_single_rows() {
     Rng rng(65);
-    const uint32_t heads = 8, stride = 576, rank = 512, nope = 192, v_dim = 256;
+    const uint32_t stride = 576, rank = 512, nope = 192, v_dim = 256;
     const float scale = 1.0f / 16.0f;
-    const std::vector<float> sink = {2.0f, -1.0f, 4.0f, 6.0f, 0.0f, 1.0f, -3.0f, 9.0f};
     const std::vector<float> inv_freq = rope_inv_freq(1.0e7f, 64);
-    struct Case { uint32_t T, first; };
-    for (const Case c : {Case{45, 0}, Case{17, 1500}, Case{1024, 1100}}) {
-        const uint32_t T = c.T, end = c.first + T, ring_cap = 1536, cap = 4096, sparse_k = 1536, words = 128;
+    struct Case { uint32_t T, first, heads; };
+    for (const Case c : {Case{45, 0, 8}, Case{17, 1500, 64}, Case{1024, 1100, 8}, Case{1000, 7192, 32}, Case{33, 8159, 64}}) {
+        const uint32_t T = c.T, heads = c.heads, end = c.first + T, ring_cap = 1536, cap = 8192, sparse_k = 1536, words = 256;
+        std::vector<float> sink;
+        for (uint32_t h = 0; h < heads; ++h) sink.push_back(std::vector<float>{2.0f, -1.0f, 4.0f, 6.0f, 0.0f, 1.0f, -3.0f, 9.0f}[h % 8u]);
         const size_t slot_rows = static_cast<size_t>(cap) + 64u, th = static_cast<size_t>(T) * heads;
         std::vector<int32_t> pos(T), slot(T, 0), thw;
         std::iota(pos.begin(), pos.end(), static_cast<int32_t>(c.first));
@@ -664,48 +675,63 @@ static void test_mla_tiles_match_single_rows() {
         }));
         EXPECT_TRUE(near(one_q, all_q, stride, "absorb") && near(one_v, all_v, v_dim, "unabsorb"));
 
-        auto b_ring = random_bf16(rng, static_cast<size_t>(ring_cap) * stride, -1.0f, 1.0f).buffer();
-        auto one_swa = out(rank), all_swa = out(rank);
+        const size_t ring_bytes = static_cast<size_t>(ring_cap) * stride * 2u;
+        const Bf16Tensor ring_rows = random_bf16(rng, static_cast<size_t>(ring_cap) * stride, -1.0f, 1.0f);
+        std::vector<uint16_t> ring(ring_rows.bf);
+        ring.insert(ring.end(), ring_rows.bf.begin(), ring_rows.bf.end());
+        ring.insert(ring.end(), 64u * stride, 0x7FC0u);
+        auto b_ring = to_buffer(ring);
+        id<MTLBuffer> all_swa[2] = {out(rank), out(rank)};
+        auto one_swa = out(rank);
         EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
             encode(enc, g_ctx.pso("hy4_mla_attn_swa_bf16"), {b_q, b_ring, b_sink, b_pos, b_slot, one_swa},
                    SwaAttnParams{T, heads, rank, 64u, ring_cap, 512u, scale}, MTLSizeMake(heads, T, 1), 256);
-            encode(enc, g_ctx.pso("hy4_mla_attn_tile_ring_bf16"), {b_q, b_ring, b_sink, all_swa},
-                   AttnTileParams{T, heads, ring_cap, 512u, c.first, 0u, 0u, scale}, MTLSizeMake(heads, tiles, 1), 128);
+            for (size_t s = 0; s < 2u; ++s) {
+                encode(enc, g_ctx.pso("hy4_mla_attn_tile_ring_bf16"), {b_q, {b_ring, s * ring_bytes}, b_sink, all_swa[s]},
+                       AttnTileParams{T, heads, ring_cap, 512u, c.first, 0u, 0u, scale}, MTLSizeMake(heads, tiles, 1), 128);
+            }
         }));
-        EXPECT_TRUE(near(one_swa, all_swa, rank, "sliding window"));
+        EXPECT_TRUE(near(one_swa, all_swa[0], rank, "sliding window"));
+        EXPECT_TRUE(std::memcmp(all_swa[0].contents, all_swa[1].contents, th * rank * 2u) == 0);
 
         std::vector<uint8_t> kv(slot_rows * 2u * stride);
         std::vector<float> scales(slot_rows * 4u);
+        std::vector<uint16_t> kv_bf16(slot_rows * 2u * stride);
         for (size_t r = 0; r < slot_rows; ++r) {
             const std::vector<float> row = random_f32(rng, stride, -1.0f, 1.0f);
             std::vector<float> back(stride);
-            for (const size_t at : {r, r + slot_rows}) quantize_kv_row(row.data(), rank, 64, kv.data() + at * stride, scales.data() + at * 2u, back.data());
+            for (const size_t at : {r, r + slot_rows}) {
+                quantize_kv_row(row.data(), rank, 64, kv.data() + at * stride, scales.data() + at * 2u, back.data());
+                for (size_t d = 0; d < stride; ++d) kv_bf16[at * stride + d] = f32_to_bf16(row[d]);
+            }
         }
         std::vector<int32_t> topk(static_cast<size_t>(T) * sparse_k, -1);
         for (uint32_t t = 0; t < T; ++t) {
             for (int32_t i = 0; i < static_cast<int32_t>(sparse_k) && pos[t] - i - i / 3 >= 0; ++i) topk[static_cast<size_t>(t) * sparse_k + i] = pos[t] - i - i / 3;
         }
-        auto b_kv = to_buffer(kv), b_scale = to_buffer(scales), b_topk = to_buffer(topk), one = out(rank);
-        std::vector<int32_t> second(T, 1);
-        EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
-            encode(enc, g_ctx.pso_const_u32("hy4_mla_attn_sparse_fp8", 0u, 22), {b_q, b_kv, b_scale, b_sink, b_topk, b_pos, b_slot, one},
-                   SparseAttnParams{T, heads, rank, 64u, static_cast<uint32_t>(slot_rows), sparse_k, scale}, MTLSizeMake(heads, T, 1), 256);
-        }));
-        id<MTLBuffer> all[2] = {out(rank), out(rank)};
-        for (size_t s = 0; s < 2u; ++s) {
-            const std::vector<uint8_t> kv_slot(kv.begin() + static_cast<ptrdiff_t>(s * slot_rows * stride), kv.begin() + static_cast<ptrdiff_t>((s + 1u) * slot_rows * stride));
-            const std::vector<float> scale_slot(scales.begin() + static_cast<ptrdiff_t>(s * slot_rows * 2u), scales.begin() + static_cast<ptrdiff_t>((s + 1u) * slot_rows * 2u));
-            auto b_rows = g_ctx.buf(slot_rows * stride * 2u), b_seen = g_ctx.buf(static_cast<size_t>(T) * words * 4u);
+        auto b_scale = to_buffer(scales), b_topk = to_buffer(topk);
+        for (const uint32_t bf16 : {0u, 1u}) {
+            const size_t row_bytes = stride * (bf16 != 0u ? 2u : 1u);
+            auto b_kv = bf16 != 0u ? to_buffer(kv_bf16) : to_buffer(kv), one = out(rank);
+            id<MTLBuffer> all[2] = {out(rank), out(rank)};
             EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
-                encode(enc, g_ctx.pso_const_u32("hy4_kv_unpack_half", 0u, 22), {to_buffer(kv_slot), to_buffer(scale_slot), b_rows}, end, MTLSizeMake(end, 1, 1), 32);
-                struct { uint32_t rows, sparse_k, words, first_pos; } mask{T, sparse_k, words, c.first};
-                encode(enc, g_ctx.pso("hy4_selected_key_mask"), {b_topk, b_seen}, mask, MTLSizeMake(T, 1, 1), 256);
-                encode(enc, g_ctx.pso("hy4_mla_attn_tile_rows_half"), {b_q, b_rows, b_sink, b_seen, all[s]},
-                       AttnTileParams{T, heads, cap, cap, c.first, 1u, words, scale}, MTLSizeMake(heads, tiles, 1), 128);
+                encode(enc, g_ctx.pso_const_u32("hy4_mla_attn_sparse_fp8", bf16, 22), {b_q, b_kv, b_scale, b_sink, b_topk, b_pos, b_slot, one},
+                       SparseAttnParams{T, heads, rank, 64u, static_cast<uint32_t>(slot_rows), sparse_k, scale}, MTLSizeMake(heads, T, 1), 256);
             }));
+            for (size_t s = 0; s < 2u; ++s) {
+                auto b_rows = g_ctx.buf(slot_rows * stride * 2u), b_seen = g_ctx.buf(static_cast<size_t>(T) * words * 4u);
+                EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+                    encode(enc, g_ctx.pso_const_u32("hy4_kv_unpack_half", bf16, 22),
+                           {{b_kv, s * slot_rows * row_bytes}, {b_scale, s * slot_rows * 8u}, b_rows}, end, MTLSizeMake(end, 1, 1), 32);
+                    struct { uint32_t rows, sparse_k, words, first_pos; } mask{T, sparse_k, words, c.first};
+                    encode(enc, g_ctx.pso("hy4_selected_key_mask"), {b_topk, b_seen}, mask, MTLSizeMake(T, 1, 1), 256);
+                    encode(enc, g_ctx.pso("hy4_mla_attn_tile_rows_half"), {b_q, b_rows, b_sink, b_seen, all[s]},
+                           AttnTileParams{T, heads, cap, cap, c.first, 1u, words, scale}, MTLSizeMake(heads, tiles, 1), 128);
+                }));
+            }
+            EXPECT_TRUE(near(one, all[0], rank, bf16 != 0u ? "selected keys, BF16 cache" : "selected keys"));
+            EXPECT_TRUE(std::memcmp(all[0].contents, all[1].contents, th * rank * 2u) == 0);
         }
-        EXPECT_TRUE(near(one, all[0], rank, "selected keys"));
-        EXPECT_TRUE(std::memcmp(all[0].contents, all[1].contents, th * rank * 2u) == 0);
     }
 }
 
@@ -1102,10 +1128,10 @@ static void test_fitq2_moe_clamped_swiglu_parity() {
     auto b_gu = to_buffer(ex.gu_streams);
     auto b_gu_s = to_buffer(ex.gu_srow);
     auto b_dn_signs = to_buffer(ex.dn_signs);
-    const std::vector<id<MTLBuffer>> act = {
+    const std::vector<BufAt> act = {
         g_ctx.buf(static_cast<size_t>(T) * K_top * inter * sizeof(float)),
         g_ctx.buf(static_cast<size_t>(T) * K_top * inter * sizeof(float))};
-    const std::vector<id<MTLBuffer>> out = {
+    const std::vector<BufAt> out = {
         g_ctx.buf(want.size() * sizeof(uint16_t)), g_ctx.buf(want.size() * sizeof(uint16_t))};
     auto b_tilde = g_ctx.buf(static_cast<size_t>(T) * K_top * 2u * inter * sizeof(float));
     struct { uint32_t T; uint32_t K_top; uint32_t D; uint32_t inter2; } gate_up{T, K_top, D, 2u * inter};
@@ -1123,8 +1149,8 @@ static void test_fitq2_moe_clamped_swiglu_parity() {
                    MoeDnParams{T, K_top, D, inter, 1u}, MTLSizeMake(D / 128u, T, 1), 256);
         }
     }));
-    EXPECT_TRUE(rel_l2(read_bf16(out[0], want.size()), want) < 1e-2);
-    EXPECT_TRUE(rel_l2(read_bf16(out[1], want.size()), want) < 1e-2);
+    EXPECT_TRUE(rel_l2(read_bf16(out[0].b, want.size()), want) < 1e-2);
+    EXPECT_TRUE(rel_l2(read_bf16(out[1].b, want.size()), want) < 1e-2);
 
     auto p_each = g_ctx.pso("fitq2_qwen4_moe_dn_unrot128_weighted_f32");
     auto p_sum = g_ctx.pso("fitq_qwen4_moe_reduce_only_bf16");
@@ -1401,11 +1427,11 @@ static void test_dfly_reuse_indices_and_attention_fp8() {
     auto b_idx = g_ctx.buf(want_idx.size() * sizeof(int32_t));
     auto b_sparse = g_ctx.buf(want_sparse.size() * sizeof(uint16_t));
     auto b_dense = g_ctx.buf(want_dense.size() * sizeof(uint16_t));
-    const std::vector<id<MTLBuffer>> in = {
+    const std::vector<BufAt> in = {
         q_mla.buffer(), to_buffer(kv_fp8), to_buffer(kv_scale), draft.buffer(), to_buffer(sink), b_idx};
     EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
         encode(enc, p_idx, {to_buffer(topk), b_idx}, ReuseIndexParams{7u, 96u, 5u, 600}, MTLSizeMake(Q, 1, 1), 64);
-        std::vector<id<MTLBuffer>> bufs = in;
+        std::vector<BufAt> bufs = in;
         bufs.push_back(b_sparse);
         encode(enc, p_attn, bufs, ReuseAttnParams{7u, 4u, 512u, 64u, 600, static_cast<uint32_t>(reuse_k), scale}, MTLSizeMake(heads, Q, 1), 256);
         bufs.back() = b_dense;

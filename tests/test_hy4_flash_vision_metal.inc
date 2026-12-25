@@ -191,7 +191,7 @@ static void encode_linear(
 
 /** Encodes attention in chunks of `chunk` query rows, so that no command holds the GPU for a whole large image. */
 static void encode_attention(
-    id<MTLComputeCommandEncoder> enc, const VitKernels& k, const std::vector<id<MTLBuffer>>& qkvo, uint32_t n, uint32_t heads,
+    id<MTLComputeCommandEncoder> enc, const VitKernels& k, const std::vector<BufAt>& qkvo, uint32_t n, uint32_t heads,
     uint32_t head_dim, uint32_t chunk) {
     for (uint32_t at = 0; at < n; at += chunk) {
         encode(enc, k.attn, qkvo, VitAttnParams{n, heads, head_dim, at}, MTLSizeMake(heads, std::min(chunk, n - at), 1), 32);
