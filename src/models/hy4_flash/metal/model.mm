@@ -41,7 +41,7 @@ using hy4_flash_batch::kMaxRows;
 constexpr int kKvStride = 576;
 constexpr int kKvRank = 512;
 constexpr int kSmallRows = 8;
-constexpr int kGroupedMoeMinRows = 17;
+constexpr int kGroupedMinRows = 17;
 constexpr int kScoreRows = 128;
 constexpr size_t kHalfScratchElems = 8u << 20;
 constexpr size_t kImageCacheEntries = 32;
@@ -77,6 +77,7 @@ struct GroupSortParams { uint32_t T, K, E; };
 struct MoeGuParams { uint32_t T, K_top, D, inter, dn_rot_in; float limit; };
 struct MoeMidParams { uint32_t slots, inter, dn_rot_in; float limit; };
 struct MoeFusedDnParams { uint32_t T, K_top, D, inter, dn_rot_out; };
+struct GatherParams { uint32_t width, per_row; };
 struct MoeGroupedParams { uint32_t T, K_top, E, K_in, N_out; };
 struct MoeReduceParams { uint32_t T, K_top, D; };
 struct MoeSumParams { uint32_t T, K_top, D, dn_rot_out; };
@@ -276,6 +277,7 @@ struct Hy4FlashModel::Impl {
     id<MTLBuffer> b_hash = nil, b_eg_rows = nil, b_eg_norm = nil, b_eg_proj = nil;
     id<MTLBuffer> b_res = nil, b_post = nil, b_norm = nil, xr = nil, xr2 = nil;
     id<MTLBuffer> b_qa = nil, b_qan = nil, b_qb = nil, b_kva = nil, b_q = nil, b_lat = nil, b_gate = nil, b_v = nil;
+    id<MTLBuffer> b_expert_in = nil;
     id<MTLBuffer> b_out = nil, b_idx_q = nil, b_idx_w = nil, b_idx_k = nil, b_scores = nil, b_topk = nil;
     id<MTLBuffer> b_mg = nil, b_mu = nil, b_ma = nil, b_shared = nil, b_router = nil, b_ids = nil, b_wts = nil;
     id<MTLBuffer> b_lat_in = nil, b_lat_out = nil, b_act_rot = nil, b_tilde = nil, b_dn_tilde = nil;
@@ -824,6 +826,7 @@ struct Hy4FlashModel::Impl {
         make(b_wts, T * K * 4);
         make(b_lat_in, T * latent * 2);
         make(b_lat_out, T * latent * 2);
+        make(b_expert_in, (T * K + 128) * std::max(latent, moe) * 2);
         make(b_act_rot, T * K * moe * 4);
         make(b_tilde, T * std::max(K * 2 * moe, v_max) * 4);
         make(b_dn_tilde, T * K * latent * 4);
@@ -1161,7 +1164,7 @@ struct Hy4FlashModel::Impl {
     void encode_experts(const LayerWeights& w, int T) {
         const int K = cfg.num_experts_per_tok, D = cfg.routed_expert_hidden_size, inter = cfg.moe_intermediate_size, E = cfg.n_routed_experts;
         const float limit = cfg.swiglu_limit;
-        if (T < kGroupedMoeMinRows) {
+        if (T < kGroupedMinRows) {
             run(pso("hy4_fitq2_moe_fused_gu_clamped_swiglu_rot_f32"),
                 {xr2, b_ids, w.expert_descs, w.gu_streams, w.gu_srow, w.dn_signs, b_act_rot},
                 MoeGuParams{u(T), u(K), u(D), u(inter), 128u, limit}, g(inter / 128, T * K), 256);
@@ -1169,8 +1172,10 @@ struct Hy4FlashModel::Impl {
         }
         run(pso("hy4_moe_group_sort"), {b_ids, b_off, b_cnt, b_sorted}, GroupSortParams{u(T), u(K), u(E)}, g(1), 256);
         bar();
-        run(pso("fitq2_qwen4_moe_grouped_gu_mpp64_f32"),
-            {xr2, b_off, b_cnt, b_sorted, w.expert_descs, w.gu_streams, w.gu_srow, b_tilde},
+        run(pso("hy4_moe_gather_rows_half"), {xr2, b_sorted, b_expert_in}, GatherParams{u(D), u(K)}, g(T * K), 128);
+        bar();
+        run(pso("hy4_moe_grouped_gu_f32"),
+            {b_expert_in, b_off, b_cnt, b_sorted, w.expert_descs, w.gu_streams, w.gu_srow, b_tilde},
             MoeGroupedParams{u(T), u(K), u(E), u(D), u(2 * inter)}, g(E, (2 * inter + 63) / 64), 128);
         bar();
         run(pso("hy4_moe_mid_clamped_swiglu_rot_f32"), {b_tilde, w.dn_signs, b_act_rot},
@@ -1179,7 +1184,7 @@ struct Hy4FlashModel::Impl {
 
     void encode_expert_down(const LayerWeights& w, int T) {
         const int K = cfg.num_experts_per_tok, D = cfg.routed_expert_hidden_size, inter = cfg.moe_intermediate_size, E = cfg.n_routed_experts;
-        if (T < kGroupedMoeMinRows) {
+        if (T < kGroupedMinRows) {
             run(pso("fitq2_qwen4_moe_dn_unrot128_weighted_f32"),
                 {b_act_rot, b_ids, b_wts, w.expert_descs, w.dn_streams, w.dn_srow, w.dn_signs, b_dn_tilde},
                 MoeFusedDnParams{u(T), u(K), u(D), u(inter), 1u}, g(D / 128, T * K), 256);
@@ -1188,8 +1193,10 @@ struct Hy4FlashModel::Impl {
                 g((D / 4 + 127) / 128, T), 128);
             return;
         }
-        run(pso("fitq2_qwen4_moe_grouped_dn_mpp64_f32"),
-            {b_act_rot, b_off, b_cnt, b_sorted, w.expert_descs, w.dn_streams, w.dn_srow, b_dn_tilde},
+        run(pso("hy4_moe_gather_rows_half"), {b_act_rot, b_sorted, b_expert_in}, GatherParams{u(inter), 1u}, g(T * K), 128);
+        bar();
+        run(pso("hy4_moe_grouped_dn_f32"),
+            {b_expert_in, b_off, b_cnt, b_sorted, w.expert_descs, w.dn_streams, w.dn_srow, b_dn_tilde},
             MoeGroupedParams{u(T), u(K), u(E), u(inter), u(D)}, g(E, (D + 63) / 64), 128);
         bar();
         run(pso("hy4_moe_reduce_bf16"), {b_dn_tilde, b_wts, b_lat_out}, MoeReduceParams{u(T), u(K), u(D)}, g(T), 256);

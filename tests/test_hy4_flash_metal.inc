@@ -1105,6 +1105,56 @@ static void test_fitq2_moe_down_per_expert_matches_fused() {
     }
 }
 
+/** Checks that the block kernels for many rows give the bits of the kernels with 32 rows per decode, for any row order. */
+static void test_moe_grouped_blocks_match() {
+    Rng rng(64);
+    const uint32_t T = 1024, K_top = 16, D = 1536, inter = 1536, E = 24;
+    const Fitq2Experts ex = make_experts(rng, D, inter, std::vector<const char*>(E, "fq3p5"));
+    std::vector<int32_t> order(static_cast<size_t>(T) * K_top), shuffled;
+    std::vector<uint32_t> offsets(E), counts(E);
+    std::iota(order.begin(), order.end(), 0);
+    for (size_t i = order.size(); i > 1; --i) std::swap(order[i - 1], order[rng.bits() % i]);
+    uint32_t at = 0;
+    for (uint32_t e = 0; e < E; ++e) {
+        offsets[e] = at;
+        counts[e] = e + 1 == E ? T * K_top - at : std::vector<uint32_t>{0, 1, 32, 33, 64, 65, 128, 129, 200, 257, 700, 1024}[e % 12];
+        at += counts[e];
+    }
+    shuffled = order;
+    for (uint32_t e = 0; e < E; ++e) {
+        for (uint32_t i = counts[e]; i > 1; --i) std::swap(shuffled[offsets[e] + i - 1], shuffled[offsets[e] + rng.bits() % i]);
+    }
+    struct { uint32_t T, K_top, E, K_in, N_out; } gu{T, K_top, E, D, 2u * inter}, dn{T, K_top, E, inter, D};
+    auto b_off = to_buffer(offsets), b_cnt = to_buffer(counts), b_descs = to_buffer(ex.descs), b_order = to_buffer(order), b_other = to_buffer(shuffled);
+    for (const bool up : {true, false}) {
+        const auto& p = up ? gu : dn;
+        auto p_old = g_ctx.pso(up ? "fitq2_qwen4_moe_grouped_gu_mpp64_f32" : "fitq2_qwen4_moe_grouped_dn_mpp64_f32");
+        auto p_new = g_ctx.pso(up ? "hy4_moe_grouped_gu_f32" : "hy4_moe_grouped_dn_f32");
+        EXPECT_TRUE(p_old != nil && p_new != nil && p_new.maxTotalThreadsPerThreadgroup >= 128u);
+        auto b_x = to_buffer(random_f32(rng, static_cast<size_t>(up ? T : T * K_top) * p.K_in, -4.0f, 4.0f));
+        auto b_st = up ? to_buffer(ex.gu_streams) : to_buffer(ex.dn_streams), b_sr = up ? to_buffer(ex.gu_srow) : to_buffer(ex.dn_srow);
+        const size_t bytes = static_cast<size_t>(T) * K_top * p.N_out * sizeof(float);
+        auto b_want = g_ctx.buf(bytes), b_got = g_ctx.buf(bytes), b_again = g_ctx.buf(bytes);
+        auto b_half = g_ctx.buf((static_cast<size_t>(T) * K_top + 128u) * p.K_in * 2u);
+        const auto timed = [&](id<MTLComputePipelineState> pso, id<MTLBuffer> rows, id<MTLBuffer> out) -> double {
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool done = run_pass([&](id<MTLComputeCommandEncoder> enc) {
+                struct { uint32_t width, per_row; } gather{p.K_in, up ? K_top : 1u};
+                if (pso == p_new) encode(enc, g_ctx.pso("hy4_moe_gather_rows_half"), {b_x, rows, b_half}, gather, MTLSizeMake(T * K_top, 1, 1), 128);
+                encode(enc, pso, {pso == p_new ? b_half : b_x, b_off, b_cnt, rows, b_descs, b_st, b_sr, out}, p, MTLSizeMake(E, (p.N_out + 63u) / 64u, 1), 128);
+            });
+            if (!done) return -1.0;
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+        timed(p_old, b_order, b_want);
+        const double before = timed(p_old, b_order, b_want), after = timed(p_new, b_order, b_got);
+        EXPECT_TRUE(before > 0.0 && after > 0.0 && timed(p_new, b_other, b_again) > 0.0);
+        EXPECT_TRUE(std::memcmp(b_want.contents, b_got.contents, bytes) == 0);
+        EXPECT_TRUE(std::memcmp(b_got.contents, b_again.contents, bytes) == 0);
+        printf("  grouped %s, %u rows of %u experts: %.1f ms with 32 rows per decode, %.1f ms with blocks\n", up ? "gate/up" : "down", T * K_top, E, before, after);
+    }
+}
+
 /** Multiplies one to eight rows by packed matrices of every code that the text model uses, with both output types. */
 static void test_fitq2_linear_small_parity() {
     Rng rng(61);
@@ -1352,6 +1402,7 @@ static void run_all() {
     run_test("hy4_metal_latent_moe_route", test_latent_moe_route);
     run_test("hy4_metal_fitq2_moe_clamped_swiglu_parity", test_fitq2_moe_clamped_swiglu_parity);
     run_test("hy4_metal_fitq2_moe_down_per_expert_matches_fused", test_fitq2_moe_down_per_expert_matches_fused);
+    run_test("hy4_metal_moe_grouped_blocks_match", test_moe_grouped_blocks_match);
     run_test("hy4_metal_fitq2_linear_small_parity", test_fitq2_linear_small_parity);
     run_test("hy4_metal_moe_group_sort_512", test_moe_group_sort_512);
     run_test("hy4_metal_swiglu_bf16", test_swiglu_bf16);

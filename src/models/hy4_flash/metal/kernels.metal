@@ -1641,3 +1641,139 @@ kernel void hy4_fitq2_linear_small_sc(
         else y_bf[ulong(m) * p.N + row] = bfloat(total * scale);
     }
 }
+
+#if __METAL_VERSION__ >= 400
+/** Views `rows` strided rows of `Width` values as a matrix. */
+template <typename V, int Width, int Rows>
+inline tensor<device V, extents<int32_t, Width, Rows>, tensor_inline> hy4_rows(device const V* x, uint stride) {
+    const array<int32_t, 2> strides = {1, int32_t(stride)};
+    return tensor<device V, extents<int32_t, Width, Rows>, tensor_inline>(const_cast<device V*>(x), extents<int32_t, Width, Rows>(), strides);
+}
+
+struct Hy4GroupedParams { uint T; uint K_top; uint E; uint K_in; uint N_out; };
+
+/** Copies the input rows of every expert into one contiguous FP16 range per expert. `per_row` slots share one input row. */
+kernel void hy4_moe_gather_rows_half(
+    device const float* x [[buffer(0)]],
+    device const int* sorted [[buffer(1)]],
+    device half* out [[buffer(2)]],
+    constant uint2& p [[buffer(3)]],
+    uint i [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    const uint width = p.x, per_row = p.y;
+    device const float4* from = reinterpret_cast<device const float4*>(x + ulong(uint(sorted[i]) / per_row) * width);
+    device half4* to = reinterpret_cast<device half4*>(out + ulong(i) * width);
+    for (uint d = tid; d < (width >> 2u); d += tpg) to[d] = half4(from[d]);
+}
+
+/** Multiplies up to `Rows` rows of one expert by 64 of its output rows, and decodes that strip of the matrix once. */
+template <uint Rows>
+inline void hy4_moe_grouped_block(
+    device const half* x, device const int* slots, device const uint* streams, device const half* srow, device float* out,
+    constant Hy4GroupedParams& p, uint count, uint n0, uint code, half centre, float unit, uint sg, uint lane, threadgroup half* b)
+{
+    auto tb = tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline>(b, extents<int32_t, 64, 64>());
+    constexpr auto shape = matmul2d_descriptor(Rows, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<shape, execution_simdgroups<4>> op;
+    auto c = op.template get_destination_cooperative_tensor<tensor<device half, extents<int32_t, 64, Rows>, tensor_inline>, decltype(tb), float>();
+    for (uint i = 0u; i < c.get_capacity(); ++i) {
+        if (c.is_valid_element(i)) c[i] = 0.0f;
+    }
+    const uint nt_n = p.N_out >> 4u;
+    const uint ti = (n0 >> 4u) + sg;
+    for (uint k0 = 0u; k0 < p.K_in; k0 += 64u) {
+        for (uint i = 0u; i < 4u; ++i) {
+            uint r0, r1;
+            Fitq2DynamicTrellisDecoder::decode_pair_tile_dyn(streams, ulong((k0 >> 4u) + i) * nt_n + ti, code, lane, r0, r1);
+            threadgroup half4* to = reinterpret_cast<threadgroup half4*>(b + (sg * 16u + (lane >> 1u)) * 64u + i * 16u + (lane & 1u) * 8u);
+            to[0] = half4(as_type<uchar4>(r0)) - centre;
+            to[1] = half4(as_type<uchar4>(r1)) - centre;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto ta = hy4_rows<half, 64, Rows>(x + k0, p.K_in);
+        op.run(ta, tb, c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0u; i < c.get_capacity(); ++i) {
+        if (!c.is_valid_element(i)) continue;
+        const auto at = c.get_multidimensional_index(i);
+        const uint n = n0 + uint(at[0]), r = uint(at[1]);
+        if (r < count) out[ulong(slots[r]) * p.N_out + n] = c[i] * unit * float(srow[n]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+/** Runs one expert matrix over all rows that chose the expert, in blocks of 128 rows and a smaller last block. */
+template <bool GateUp>
+inline void hy4_moe_grouped(
+    device const half* x, device const uint* offsets, device const uint* counts, device const int* sorted,
+    device const Hy4ExpertDesc* descs, device const uint* streams, device const half* srow, device float* out,
+    constant Hy4GroupedParams& p, uint2 tg, uint sg, uint lane, threadgroup half* b)
+{
+    if (tg.x >= p.E || tg.y * 64u >= p.N_out) return;
+    const uint count = counts[tg.x];
+    if (count == 0u) return;
+    const Hy4ExpertDesc d = descs[tg.x];
+    const uint code = GateUp ? d.gu_code_id : d.dn_code_id;
+    const half centre = half(GateUp ? d.gu_centre : d.dn_centre);
+    const float unit = GateUp ? d.gu_unit : d.dn_unit;
+    device const uint* tiles = streams + (GateUp ? d.gu_streams_off : d.dn_streams_off);
+    device const half* scale = srow + (GateUp ? d.gu_srow_off : d.dn_srow_off);
+    device const int* slots = sorted + offsets[tg.x];
+    device const half* rows = x + ulong(offsets[tg.x]) * p.K_in;
+    for (uint at = 0u; at < count;) {
+        const uint left = count - at;
+        if (left > 64u) {
+            hy4_moe_grouped_block<128u>(rows + ulong(at) * p.K_in, slots + at, tiles, scale, out, p, min(left, 128u), tg.y * 64u, code, centre, unit, sg, lane, b);
+            at += 128u;
+        } else if (left > 32u) {
+            hy4_moe_grouped_block<64u>(rows + ulong(at) * p.K_in, slots + at, tiles, scale, out, p, left, tg.y * 64u, code, centre, unit, sg, lane, b);
+            at += 64u;
+        } else {
+            hy4_moe_grouped_block<32u>(rows + ulong(at) * p.K_in, slots + at, tiles, scale, out, p, left, tg.y * 64u, code, centre, unit, sg, lane, b);
+            at += 32u;
+        }
+    }
+}
+
+/** Gate and up projections of the routed experts for passes of many rows. */
+kernel void hy4_moe_grouped_gu_f32(
+    device const half* x [[buffer(0)]],
+    device const uint* offsets [[buffer(1)]],
+    device const uint* counts [[buffer(2)]],
+    device const int* sorted [[buffer(3)]],
+    device const Hy4ExpertDesc* descs [[buffer(4)]],
+    device const uint* streams [[buffer(5)]],
+    device const half* srow [[buffer(6)]],
+    device float* out [[buffer(7)]],
+    constant Hy4GroupedParams& p [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half b[64 * 64];
+    hy4_moe_grouped<true>(x, offsets, counts, sorted, descs, streams, srow, out, p, tg, sg, lane, b);
+}
+
+/** Down projection of the routed experts for passes of many rows. */
+kernel void hy4_moe_grouped_dn_f32(
+    device const half* x [[buffer(0)]],
+    device const uint* offsets [[buffer(1)]],
+    device const uint* counts [[buffer(2)]],
+    device const int* sorted [[buffer(3)]],
+    device const Hy4ExpertDesc* descs [[buffer(4)]],
+    device const uint* streams [[buffer(5)]],
+    device const half* srow [[buffer(6)]],
+    device float* out [[buffer(7)]],
+    constant Hy4GroupedParams& p [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half b[64 * 64];
+    hy4_moe_grouped<false>(x, offsets, counts, sorted, descs, streams, srow, out, p, tg, sg, lane, b);
+}
+
+#endif
