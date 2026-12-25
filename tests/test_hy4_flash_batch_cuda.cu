@@ -638,11 +638,27 @@ void test_index_pool_selection_matches_reference() {
             C::kHeads, C::kDim, C::kRatio, C::kBudget, kGroups, rope, nullptr);
         const auto got = out.get();
         const auto device_scores = scores.get();
+        const auto rotated = dq.get();
+        bool same_scores = true;
         int bad = 0;
         bool ordered = true;
         for (int t = 0; t < T; ++t) {
             const size_t ti = static_cast<size_t>(t);
             const auto row = device_scores.begin() + static_cast<std::ptrdiff_t>(ti) * kGroups;
+            const auto& slot_keys = keys[slot.empty() ? 0u : static_cast<size_t>(slot[ti])];
+            for (int g = 0; g < pos[ti] / C::kRatio; ++g) {
+                float total = 0.0f;
+                for (int h = 0; h < C::kHeads; ++h) {
+                    float dot = 0.0f;
+                    for (int d = 0; d < C::kDim; ++d) {
+                        dot = std::fma(
+                            __bfloat162float(rotated[(ti * C::kHeads + static_cast<size_t>(h)) * C::kDim + static_cast<size_t>(d)]),
+                            __bfloat162float(slot_keys[static_cast<size_t>(g) * C::kDim + static_cast<size_t>(d)]), dot);
+                    }
+                    total = std::fma(__bfloat162float(w[ti * C::kHeads + static_cast<size_t>(h)]), std::fmax(dot, 0.0f), total);
+                }
+                same_scores = same_scores && std::memcmp(&total, &row[g], sizeof(float)) == 0;
+            }
             const auto want = ink::hy4_flash_ref::indexpool_select(
                 {row, row + pos[ti] / C::kRatio}, pos[ti], C::kRatio, C::kBudget);
             ordered = ordered && std::equal(want.begin(), want.end(), got.begin() + static_cast<std::ptrdiff_t>(ti) * C::kBudget);
@@ -654,6 +670,7 @@ void test_index_pool_selection_matches_reference() {
         char what[160];
         snprintf(what, sizeof(what), "index pool selection matches reference: %s (%d of %d rows wrong)", name, bad, T);
         check(bad == 0, what);
+        check(same_scores, (std::string("index pool scores have the bits of one ordered sum per head: ") + name).c_str());
         check(ordered, (std::string("index pool selection is in score order, the lower group first among equals: ") + name).c_str());
     };
     const auto range = [](int start, int T) {
@@ -669,6 +686,52 @@ void test_index_pool_selection_matches_reference() {
     run("packed rows at the start of a slot", {0, 3, 5, 3003}, {0, 1, 2, 0}, {});
     run("rotary positions apart from token indices", range(3000, 8), {}, {90, 91, 92, 93, 400, 401, 402, 403});
     run("packed rows with rotary positions", {2999, 3000, 2600}, {1, 1, 2}, {12, 13, 5000});
+}
+
+/** Checks the selection on scores that a model should not produce: ties, signed zeros, infinities and NaN. */
+void test_index_pool_selection_special_scores() {
+    using C = IndexPoolCase;
+    const int kGroups = 900;
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    std::mt19937 gen(5);
+    const auto fill = [&](std::vector<float> values) {
+        std::vector<float> row(static_cast<size_t>(kGroups));
+        for (float& v : row) v = values[gen() % values.size()];
+        return row;
+    };
+    std::vector<float> few = fill({-inf, nan});
+    for (const size_t g : {3u, 77u, 255u, 256u, 640u, 899u}) few[g] = static_cast<float>(g % 5u) - 2.0f;
+    for (const auto& [name, row] : {
+             std::pair{"signed zeros and infinities", fill({0.0f, -0.0f, 1.0f, -1.0f, inf, -inf, nan})},
+             std::pair{"one value", fill({2.5f})},
+             std::pair{"no usable score", fill({-inf, nan})},
+             std::pair{"fewer usable scores than wanted", few}}) {
+        const int pos = kGroups * C::kRatio + 2;
+        std::vector<int32_t> want;
+        for (int p = kGroups * C::kRatio; p <= pos; ++p) want.push_back(p);
+        std::vector<bool> used(row.size());
+        for (int k = 0; k < (C::kBudget - C::kRatio) / C::kRatio; ++k) {
+            int best = -1;
+            float best_score = -inf;
+            for (int g = 0; g < kGroups; ++g) {
+                if (!used[static_cast<size_t>(g)] && row[static_cast<size_t>(g)] > best_score) {
+                    best = g;
+                    best_score = row[static_cast<size_t>(g)];
+                }
+            }
+            if (best < 0) break;
+            used[static_cast<size_t>(best)] = true;
+            for (int r = 0; r < C::kRatio; ++r) want.push_back(best * C::kRatio + r);
+        }
+        want.resize(static_cast<size_t>(C::kBudget), -1);
+        Buf<float> scores(row);
+        Buf<int32_t> out(static_cast<size_t>(C::kBudget));
+        Hy4RowMap rows;
+        rows.start_pos = pos;
+        hy4_indexpool_topk_kernel<<<1, 256>>>(scores.d, out.d, rows, C::kRatio, C::kBudget, kGroups);
+        check(out.get() == want, (std::string("index pool selection: ") + name).c_str());
+    }
 }
 
 /** Checks that chunked prefill, decode steps and packed rows build the same keys and selections across a wrapped ring. */
@@ -849,6 +912,7 @@ int main() {
     test_index_pool_rows();
     test_index_pool_keys_match_reference();
     test_index_pool_selection_matches_reference();
+    test_index_pool_selection_special_scores();
     test_index_pool_prefill_matches_decode();
     test_index_pool_selection_consumers();
     printf("Hy4.1-flash batch CUDA tests: %s (%d failed)\n", g_failed == 0 ? "OK" : "FAILED", g_failed);
