@@ -6,6 +6,7 @@
 #include "models/hy4_flash/dfly_config.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <random>
 #include <string>
@@ -147,6 +148,10 @@ public:
         const std::vector<std::vector<std::pair<double, int32_t>>>* const* q_dists = nullptr,
         const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr);
+
+    /** Receives the BF16 hyper-connection streams `[rows, hc, hidden]` after each decoder layer of every pass. */
+    using LayerSink = std::function<void(int layer, int rows, const uint16_t* streams)>;
+    void set_layer_sink(LayerSink sink);
 
     void reset_profile() override;
     void print_profile() const override;

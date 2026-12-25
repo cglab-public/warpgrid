@@ -98,12 +98,15 @@ tests/test_host: tests/test_host.cpp tests/hy4_chat_golden.hpp tests/test_host_c
 tests/test_metal_kernels: tests/test_metal_kernels.mm tests/test_hy4_flash_metal.inc tests/test_hy4_flash_vision_metal.inc tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp src/models/hy4_flash/vision.hpp src/models/hy4_flash/fitq2_layout.hpp src/models/hy4_flash/reference.hpp src/models/hy4_flash/dfly_reference.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
 	$(CXX) $(OBJCXXFLAGS) tests/test_metal_kernels.mm -o tests/test_metal_kernels $(LDFLAGS)
 
+tests/test_hy4_flash_metal_live: tests/test_hy4_flash_metal_live.mm src/models/hy4_flash/metal/model.o $(COMMON_HDRS)
+	$(CXX) $(OBJCXXFLAGS) tests/test_hy4_flash_metal_live.mm src/models/hy4_flash/metal/model.o -o tests/test_hy4_flash_metal_live $(LDFLAGS)
+
 test: tests/test_host tests/test_metal_kernels
 	./tests/test_host
 	./tests/test_metal_kernels
 
 clean:
-	rm -rf $(TARGET) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/models/hy4_flash/metal/model.o src/metal/deepseek_v41_metal.o src/metal/gguf_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/fitq_kernels.air src/metal/gguf_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air src/metal/hy4_flash_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
+	rm -rf $(TARGET) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/models/hy4_flash/metal/model.o src/metal/deepseek_v41_metal.o src/metal/gguf_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/fitq_kernels.air src/metal/gguf_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air src/metal/hy4_flash_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels tests/test_hy4_flash_metal_live
 
 else
 HAS_NVCC := $(shell command -v nvcc >/dev/null 2>&1 || test -x /usr/local/cuda/bin/nvcc && echo 1 || echo 0)

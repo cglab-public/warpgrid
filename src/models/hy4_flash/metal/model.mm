@@ -286,6 +286,7 @@ struct Hy4FlashModel::Impl {
     uint64_t run_id = 0;
     int run_max_end = 0;
     std::vector<int32_t> hash_scratch;
+    LayerSink layer_sink;
 
     ~Impl() {
         try {
@@ -619,8 +620,9 @@ struct Hy4FlashModel::Impl {
                 at += size;
             }
         }
+        const int64_t mapped_vocab = static_cast<int64_t>(*std::max_element(token_map.begin(), token_map.end())) + 1;
         e.multipliers = hy4_flash_ref::compute_engram_multipliers(
-            cfg.engram_seed, layer + 1, cfg.engram_max_ngram_size, static_cast<int64_t>(token_map.size()));
+            cfg.engram_seed, layer + 1, cfg.engram_max_ngram_size, mapped_vocab);
     }
 
     void load_experts(int layer, LayerWeights& w) {
@@ -1277,6 +1279,11 @@ struct Hy4FlashModel::Impl {
             }
             encode_ihc_post(b_out, w.mlp_out_norm, T);
             stage("mlp.out");
+            if (layer_sink) {
+                finish();
+                layer_sink(static_cast<int>(l), T, static_cast<const uint16_t*>(b_res.contents));
+                begin();
+            }
             if (T > kMaxRows && l % 4u == 3u) {
                 commit();
                 begin();
@@ -1937,6 +1944,8 @@ void Hy4FlashModel::draft_tokens(
     const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
     draft_tokens_batch(&anchor_tok, &anchor_pos, &slot_id, 1, k, h_out_drafts, sel_params, h_out_q);
 }
+
+void Hy4FlashModel::set_layer_sink(LayerSink sink) { impl->layer_sink = std::move(sink); }
 
 void Hy4FlashModel::reset_profile() { impl->stage_ms.clear(); }
 

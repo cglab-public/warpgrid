@@ -57,3 +57,4 @@ mobile/android/app/.cxx/
 mobile/android/build/
 configs/fleet_e2e.local.toml
 bench/fleet_e2e_results/
+tests/test_hy4_flash_metal_live

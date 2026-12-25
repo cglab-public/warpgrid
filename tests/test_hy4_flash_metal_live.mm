@@ -1,0 +1,258 @@
+#import <Foundation/Foundation.h>
+#include "fitq2_loader.hpp"
+#include "models/hy4_flash/metal/model.hpp"
+#include "models/hy4_flash/vision.hpp"
+#include "safetensors.hpp"
+#include "tokenizer.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace fs = std::filesystem;
+
+int g_failed = 0;
+
+void check(bool ok, const std::string& what) {
+    printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
+    fflush(stdout);
+    g_failed += ok ? 0 : 1;
+}
+
+std::string env(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr ? v : "";
+}
+
+std::string read_file(const fs::path& path) {
+    std::ifstream f(path, std::ios::binary);
+    std::ostringstream s;
+    s << f.rdbuf();
+    return s.str();
+}
+
+std::vector<fs::path> files(const std::string& dir, const char* extension) {
+    std::vector<fs::path> out;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (entry.path().extension() == extension) out.push_back(entry.path());
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+template <typename T>
+void write_file(const fs::path& path, const T* data, size_t count) {
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(count * sizeof(T)));
+}
+
+/** Probability and rank (0 is the best) of one token. */
+struct TokenScore {
+    double probability = 0.0;
+    int rank = 0;
+};
+
+TokenScore score(const std::vector<float>& logits, int32_t token) {
+    const double top = *std::max_element(logits.begin(), logits.end());
+    double sum = 0.0;
+    TokenScore s;
+    for (const float l : logits) {
+        sum += std::exp(l - top);
+        s.rank += l > logits[static_cast<size_t>(token)] ? 1 : 0;
+    }
+    s.probability = std::exp(logits[static_cast<size_t>(token)] - top) / sum;
+    return s;
+}
+
+double relative_error(const std::vector<float>& got, const std::vector<float>& want) {
+    if (got.size() != want.size()) return 1.0;
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < want.size(); ++i) {
+        const double d = static_cast<double>(got[i]) - want[i];
+        num += d * d;
+        den += static_cast<double>(want[i]) * want[i];
+    }
+    return std::sqrt(num / std::max(den, 1e-30));
+}
+
+/** Compares the vision tower with features that the reference code computed from the same weights. */
+void check_vision(ink::Hy4FlashModel& model, const std::string& dir) {
+    for (const auto& path : files(dir, ".safetensors")) {
+        SafetensorsFile f;
+        f.open(path.string());
+        const auto& shape = f.info("rgb").shape;
+        std::vector<uint8_t> rgb(static_cast<size_t>(shape[0] * shape[1] * shape[2]));
+        f.read_into("rgb", rgb.data(), rgb.size());
+        const auto& out = f.info("features").shape;
+        std::vector<float> want(static_cast<size_t>(out[0] * out[1]));
+        f.read_into("features", want.data(), want.size() * sizeof(float));
+        const auto image = ink::hy4_vision::preprocess_rgb(rgb.data(), static_cast<int>(shape[1]), static_cast<int>(shape[0]), {});
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto rows = model.encode_image(image);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::vector<float> got(rows.size());
+        std::transform(rows.begin(), rows.end(), got.begin(), [](uint16_t v) { return ink::fitq2::bf16_to_f32(v); });
+        const double err = relative_error(got, want);
+        char line[256];
+        snprintf(line, sizeof(line), "vision %s: %d tokens, relative error %.5f, %.0f ms", path.stem().c_str(), image.num_tokens(), err, ms);
+        check(err < 0.02, line);
+    }
+}
+
+/** Decodes `ids` token by token from `first`, then checks that prefill in several step sizes gives the same last logits. */
+void check_prefill(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, int first) {
+    const int n = static_cast<int>(ids.size());
+    std::vector<float> logits, other;
+    model.reset_cache(0);
+    model.forward_logits(ids.data(), first, 0, logits, 0);
+    double nll = 0.0;
+    int top1 = 0;
+    for (int i = first; i < n; ++i) {
+        const TokenScore s = score(logits, ids[static_cast<size_t>(i)]);
+        nll -= std::log(std::max(s.probability, 1e-30));
+        top1 += s.rank == 0 ? 1 : 0;
+        const int32_t slot = 0, pos = i;
+        model.forward_batch_decode_logits(&ids[static_cast<size_t>(i)], &slot, &pos, 1, logits);
+    }
+    printf("scored %d of %d tokens: mean NLL %.4f, top-1 %.1f%%\n", n - first, n, nll / (n - first), 100.0 * top1 / (n - first));
+    for (const int step : {n, 700, 20}) {
+        if (step != n && step >= n) continue;
+        model.reset_cache(1);
+        for (int at = 0; at < n; at += step) model.forward_logits(ids.data() + at, std::min(step, n - at), at, other, 1);
+        const double err = relative_error(other, logits);
+        char line[160];
+        snprintf(line, sizeof(line), "prefill of %d tokens in steps of %d against decode: relative error %.4f", n, step, err);
+        check(err < 0.12 && ink::argmax_token(other.data(), static_cast<int>(other.size())) == ink::argmax_token(logits.data(), static_cast<int>(logits.size())), line);
+    }
+}
+
+/** Writes the ids, the streams after every layer and the last logits of one pass for the reference script. */
+void trace(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, const fs::path& dir) {
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    write_file(dir / "ids.i32", ids.data(), ids.size());
+    model.set_layer_sink([&](int layer, int rows, const uint16_t* streams) {
+        const size_t count = static_cast<size_t>(rows) * static_cast<size_t>(model.cfg.hc_mult * model.cfg.hidden_size);
+        std::ofstream(dir / ("layer" + std::to_string(layer) + ".bf16"), std::ios::binary | std::ios::app)
+            .write(reinterpret_cast<const char*>(streams), static_cast<std::streamsize>(count * sizeof(uint16_t)));
+    });
+    std::vector<float> logits;
+    model.reset_cache(0);
+    model.forward_logits(ids.data(), static_cast<int>(ids.size()), 0, logits, 0);
+    model.set_layer_sink({});
+    write_file(dir / "logits.f32", logits.data(), logits.size());
+}
+
+/** Returns the ten best tokens of a step as a JSON list of `[id, logit]`. */
+std::string top_ten(const std::vector<float>& logits) {
+    std::vector<int32_t> ids(logits.size());
+    std::iota(ids.begin(), ids.end(), 0);
+    std::partial_sort(ids.begin(), ids.begin() + 10, ids.end(), [&](int32_t a, int32_t b) {
+        return logits[static_cast<size_t>(a)] > logits[static_cast<size_t>(b)];
+    });
+    std::string out;
+    for (int i = 0; i < 10; ++i) {
+        const int32_t id = ids[static_cast<size_t>(i)];
+        out += (i == 0 ? "[" : ", ") + ("[" + std::to_string(id) + ", " + std::to_string(logits[static_cast<size_t>(id)]) + "]");
+    }
+    return out + "]";
+}
+
+std::string id_list(const std::vector<int32_t>& ids, size_t first, size_t last) {
+    std::string out = "[";
+    for (size_t i = first; i < last; ++i) out += (i == first ? "" : ", ") + std::to_string(ids[i]);
+    return out + "]";
+}
+
+/** Answers one chat request greedily and logs how close the stop token was at every line end and at the last token. */
+std::vector<int32_t> answer(ink::Hy4FlashModel& model, const ink::Tokenizer& tok, const fs::path& path, int max_tokens, const std::string& save_dir) {
+    std::vector<int32_t> ids = tok.encode_chat(json::parse(read_file(path)));
+    const size_t prompt = ids.size();
+    const int32_t eos = model.cfg.eos_token_id;
+    std::vector<float> logits;
+    std::vector<int32_t> out;
+    std::string notes, steps;
+    model.reset_cache(0);
+    model.forward_logits(ids.data(), static_cast<int>(ids.size()), 0, logits, 0);
+    while (static_cast<int>(out.size()) < max_tokens) {
+        const int32_t next = ink::argmax_token(logits.data(), static_cast<int>(logits.size()));
+        const TokenScore stop = score(logits, eos), best = score(logits, next);
+        if (stop.rank < 5 && stop.probability > 0.01) {
+            char note[160];
+            snprintf(note, sizeof(note), "  at %zu: stop rank %d p=%.3f, chosen %d p=%.3f\n", out.size(), stop.rank, stop.probability, next, best.probability);
+            notes += note;
+        }
+        steps += (steps.empty() ? "" : ",\n") + top_ten(logits);
+        ids.push_back(next);
+        out.push_back(next);
+        if (next == eos) break;
+        const int32_t slot = 0, pos = static_cast<int32_t>(ids.size()) - 1;
+        model.forward_batch_decode_logits(&next, &slot, &pos, 1, logits);
+    }
+    printf("=== %s: prompt %zu, answer %zu, %s\n%s\n%s\n", path.stem().c_str(), prompt, out.size(),
+           out.back() == eos ? "stopped" : "NOT STOPPED", tok.decode(out).c_str(), notes.c_str());
+    fflush(stdout);
+    if (!save_dir.empty()) {
+        fs::create_directories(save_dir);
+        std::ofstream(fs::path(save_dir) / path.filename())
+            << "{\"prompt_ids\": " << id_list(ids, 0, prompt) << ",\n\"generated_ids\": " << id_list(ids, prompt, ids.size())
+            << ",\n\"top10_logits\": [\n" << steps << "\n]}\n";
+    }
+    return ids;
+}
+
+}
+
+/**
+ * Opt-in checks with the real checkpoint. `WARPGRID_HY4_MODEL` names the model directory, `WARPGRID_HY4_VIT_REF` a
+ * directory of vision reference files, `WARPGRID_HY4_CHATS` a directory of chat requests, `WARPGRID_HY4_TEXT` a text
+ * file to score, `WARPGRID_HY4_ANSWERS` an output directory for token ids and top-10 logits of each answer, and
+ * `WARPGRID_HY4_TRACE` an output directory for layer
+ * traces of the first chat and of 3000 tokens of the text. Unset paths skip
+ * their checks.
+ */
+int main() {
+    const std::string dir = env("WARPGRID_HY4_MODEL"), refs = env("WARPGRID_HY4_VIT_REF"), chats = env("WARPGRID_HY4_CHATS");
+    const std::string text = env("WARPGRID_HY4_TEXT"), trace_dir = env("WARPGRID_HY4_TRACE");
+    if (dir.empty()) {
+        printf("WARPGRID_HY4_MODEL is not set; nothing to check\n");
+        return 0;
+    }
+    try {
+        ink::Tokenizer tok;
+        tok.load(dir + "/tokenizer.json");
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::Hy4Flash);
+        ink::Hy4FlashModel model;
+        model.load(dir, 16384, 1024, 2);
+        if (!refs.empty()) check_vision(model, refs);
+        if (!chats.empty()) {
+            bool first = true;
+            for (const auto& path : files(chats, ".json")) {
+                const auto ids = answer(model, tok, path, 400, env("WARPGRID_HY4_ANSWERS"));
+                if (first) check_prefill(model, ids, static_cast<int>(ids.size()) / 2);
+                if (first && !trace_dir.empty()) trace(model, ids, fs::path(trace_dir) / "chat");
+                first = false;
+            }
+        }
+        if (!text.empty()) {
+            const auto ids = tok.encode(read_file(text), false);
+            if (!trace_dir.empty() && ids.size() >= 3000u) {
+                trace(model, std::vector<int32_t>(ids.begin(), ids.begin() + 3000), fs::path(trace_dir) / "text");
+            }
+            for (const size_t n : {600u, 3000u, 9000u}) {
+                if (ids.size() >= n) check_prefill(model, std::vector<int32_t>(ids.begin(), ids.begin() + static_cast<ptrdiff_t>(n)), static_cast<int>(n) - 300);
+            }
+        }
+    } catch (const std::exception& e) {
+        check(false, e.what());
+    }
+    return g_failed == 0 ? 0 : 1;
+}
