@@ -22,6 +22,11 @@ inline constexpr int kMaxQueryNopeWidth = 256;
 /** Largest group size of the IndexPool pooling kernel. */
 inline constexpr int kMaxIndexRatio = 16;
 
+/** Largest number of IndexPool heads, their largest width, and the most groups that one token can select. */
+inline constexpr int kMaxIndexHeads = 16;
+inline constexpr int kMaxIndexHeadWidth = 128;
+inline constexpr int kMaxSelectedGroups = 512;
+
 /** Largest width of one Engram head: three warps with four values for each thread. */
 inline constexpr int kMaxEngramHeadWidth = 384;
 
@@ -44,6 +49,12 @@ inline void check_model_limits(const Hy4FlashConfig& cfg) {
     at_most("moe_intermediate_size", cfg.moe_intermediate_size, kMaxExpertWidth);
     at_most("qk_nope_head_dim", cfg.qk_nope_head_dim, kMaxQueryNopeWidth);
     at_most("compressed_indexer_compress_ratio", cfg.compressed_indexer_compress_ratio, kMaxIndexRatio);
+    if (cfg.use_compressed_indexer) {
+        at_most("compressed_indexer_num_attention_heads", cfg.compressed_indexer_num_attention_heads, kMaxIndexHeads);
+        at_most("compressed_indexer_head_dim", cfg.compressed_indexer_head_dim, kMaxIndexHeadWidth);
+        at_most("compressed_indexer_candidate_topk", cfg.compressed_indexer_candidate_topk,
+                kMaxSelectedGroups * cfg.compressed_indexer_compress_ratio);
+    }
     at_most("hidden_size", cfg.hidden_size, kMaxHiddenSize);
     for (const auto& [name, width] : {std::pair{"hidden_size", cfg.hidden_size}, std::pair{"q_lora_rank", cfg.q_lora_rank},
                                       std::pair{"intermediate_size", cfg.intermediate_size},

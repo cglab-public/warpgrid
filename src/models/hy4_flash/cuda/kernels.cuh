@@ -1,5 +1,6 @@
 #pragma once
 #include "cuda/quant_skeleton.cuh"
+#include "models/hy4_flash/cuda/limits.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -2226,6 +2227,73 @@ __global__ void hy4_indexpool_gated_pool_rows_kernel(
         token_k_by_slot[slot], kv_proj, kg_proj, ape, key_norm, pool_k_by_slot[slot], pos / R, idx_tok_cap, R, D, eps, rope);
 }
 
+/** Maps a score to an integer with the same order. NaN and negative infinity give 0. */
+__device__ __forceinline__ uint32_t hy4_score_key(float score) {
+    if (!(score > -CUDART_INF_F)) return 0u;
+    const uint32_t bits = __float_as_uint(score + 0.0f);
+    return (bits & 0x80000000u) != 0u ? ~bits : (bits | 0x80000000u);
+}
+
+/** Returns the block-wide sum of `v` for a block of 256 threads. */
+__device__ __forceinline__ int hy4_block_count(int v) {
+    __shared__ int s_count[8];
+    for (int mask = 16; mask > 0; mask >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, mask);
+    if ((threadIdx.x & 31) == 0) s_count[threadIdx.x >> 5] = v;
+    __syncthreads();
+    int total = 0;
+    for (int w = 0; w < 8; ++w) total += s_count[w];
+    __syncthreads();
+    return total;
+}
+
+/**
+ * Writes the `want` best of `groups` scores to `order`, best first and the lower index first among equal scores. The
+ * high half of an entry is the score key and the low half the complement of the group index. Returns the number of
+ * entries, which is lower than `want` when fewer scores are above negative infinity. Needs a block of 256 threads.
+ */
+__device__ __forceinline__ int hy4_select_groups(const float* scores, int groups, int want, uint64_t* order) {
+    const auto count_at_least = [&](uint64_t bound) {
+        int n = 0;
+        for (int g = threadIdx.x; g < groups; g += blockDim.x) {
+            const uint32_t key = hy4_score_key(scores[g]);
+            n += key != 0u && ((static_cast<uint64_t>(key) << 32) | static_cast<uint32_t>(~g)) >= bound;
+        }
+        return hy4_block_count(n);
+    };
+    want = min(want, count_at_least(0ull));
+    if (want <= 0) return 0;
+    uint64_t bound = 0ull;
+    for (int bit = 63; bit >= 0; --bit) {
+        const uint64_t next = bound | (1ull << bit);
+        if (count_at_least(next) >= want) bound = next;
+    }
+    __shared__ int s_next;
+    if (threadIdx.x < kMaxSelectedGroups) order[threadIdx.x] = 0ull;
+    if (threadIdx.x + 256 < kMaxSelectedGroups) order[threadIdx.x + 256] = 0ull;
+    if (threadIdx.x == 0) s_next = 0;
+    __syncthreads();
+    for (int g = threadIdx.x; g < groups; g += blockDim.x) {
+        const uint32_t key = hy4_score_key(scores[g]);
+        const uint64_t entry = (static_cast<uint64_t>(key) << 32) | static_cast<uint32_t>(~g);
+        if (key != 0u && entry >= bound) order[atomicAdd(&s_next, 1)] = entry;
+    }
+    __syncthreads();
+    for (int size = 2; size <= kMaxSelectedGroups; size <<= 1) {
+        for (int half = size >> 1; half > 0; half >>= 1) {
+            const int i = threadIdx.x;
+            const int low = (i / half) * 2 * half + i % half;
+            const bool descending = ((low / size) & 1) == 0;
+            const uint64_t a = order[low], b = order[low + half];
+            if ((a < b) == descending) {
+                order[low] = b;
+                order[low + half] = a;
+            }
+            __syncthreads();
+        }
+    }
+    return want;
+}
+
 /**
  * Rotates the IndexPool queries `idx_q` in place, scores the groups before each token's own group and writes
  * `candidate_topk` token indices per token. The causal tokens of the own group always come first, then the
@@ -2268,41 +2336,36 @@ __global__ void hy4_indexpool_score_topk_kernel(
     }
     __syncthreads();
 
+    __shared__ float s_q[kMaxIndexHeads * kMaxIndexHeadWidth];
+    const int q_values = n_idx_heads * D;
+    for (int i = threadIdx.x; i < q_values; i += blockDim.x) s_q[i] = __bfloat162float(qt[i]);
+    __syncthreads();
     for (int g = threadIdx.x; g < own_group; g += blockDim.x) {
         const __nv_bfloat16* pk = pool_k_cache + static_cast<size_t>(g) * D;
-        float tot = 0.0f;
-        for (int h = 0; h < n_idx_heads; ++h) {
-            float dot = 0.0f;
-            const __nv_bfloat16* qh = qt + static_cast<size_t>(h) * D;
-            for (int d = 0; d < D; ++d) dot += __bfloat162float(qh[d]) * __bfloat162float(pk[d]);
-            tot += __bfloat162float(wt[h]) * fmaxf(dot, 0.0f);
+        float dot[kMaxIndexHeads] = {};
+        for (int d = 0; d < D; ++d) {
+            const float p = __bfloat162float(pk[d]);
+            for (int h = 0; h < n_idx_heads; ++h) dot[h] += s_q[h * D + d] * p;
         }
+        float tot = 0.0f;
+        for (int h = 0; h < n_idx_heads; ++h) tot += __bfloat162float(wt[h]) * fmaxf(dot[h], 0.0f);
         sc[g] = tot;
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        int32_t* dst = out_topk + static_cast<size_t>(t) * candidate_topk;
-        int written = 0;
-        for (int p = own_group * R; p <= cur_pos && written < candidate_topk; ++p) {
-            dst[written++] = p;
+    __shared__ uint64_t s_order[kMaxSelectedGroups];
+    const int want_groups = min(min(own_group, (candidate_topk - R) / R), kMaxSelectedGroups);
+    const int found = hy4_select_groups(sc, own_group, want_groups, s_order);
+    int32_t* dst = out_topk + static_cast<size_t>(t) * candidate_topk;
+    const int own_tokens = min(cur_pos - own_group * R + 1, candidate_topk);
+    for (int i = threadIdx.x; i < candidate_topk; i += blockDim.x) {
+        const int k = i - own_tokens;
+        if (k < 0) {
+            dst[i] = own_group * R + i;
+        } else if (k / R < found) {
+            dst[i] = static_cast<int32_t>(~static_cast<uint32_t>(s_order[k / R])) * R + k % R;
+        } else {
+            dst[i] = -1;
         }
-        const int want_groups = min(own_group, (candidate_topk - R) / R);
-        for (int k = 0; k < want_groups; ++k) {
-            int best_g = -1;
-            float best_s = -CUDART_INF_F;
-            for (int g = 0; g < own_group; ++g) {
-                if (sc[g] > best_s) {
-                    best_s = sc[g];
-                    best_g = g;
-                }
-            }
-            if (best_g < 0) break;
-            sc[best_g] = -CUDART_INF_F;
-            for (int r = 0; r < R && written < candidate_topk; ++r) {
-                dst[written++] = best_g * R + r;
-            }
-        }
-        while (written < candidate_topk) dst[written++] = -1;
     }
 }
 

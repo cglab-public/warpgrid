@@ -613,6 +613,7 @@ void test_index_pool_selection_matches_reference() {
     std::vector<__nv_bfloat16*> table;
     for (int s = 0; s < 3; ++s) {
         keys.push_back(rand_bf16(static_cast<size_t>(kGroups) * C::kDim, 1.0f));
+        for (size_t i = 100u * C::kDim; s == 2 && i < keys.back().size(); ++i) keys.back()[i] = keys.back()[i - 100u * C::kDim];
         d_keys.push_back(std::make_unique<Buf<__nv_bfloat16>>(keys.back()));
         table.push_back(d_keys.back()->d);
     }
@@ -636,9 +637,15 @@ void test_index_pool_selection_matches_reference() {
             dq.d, dw.d, d_keys[0]->d, d_table.d, scores.d, out.d, T, rows, C::kHeads, C::kDim, C::kRatio,
             C::kBudget / C::kRatio, C::kBudget, kGroups, rope);
         const auto got = out.get();
+        const auto device_scores = scores.get();
         int bad = 0;
+        bool ordered = true;
         for (int t = 0; t < T; ++t) {
             const size_t ti = static_cast<size_t>(t);
+            const auto row = device_scores.begin() + static_cast<std::ptrdiff_t>(ti) * kGroups;
+            const auto want = ink::hy4_flash_ref::indexpool_select(
+                {row, row + pos[ti] / C::kRatio}, pos[ti], C::kRatio, C::kBudget);
+            ordered = ordered && std::equal(want.begin(), want.end(), got.begin() + static_cast<std::ptrdiff_t>(ti) * C::kBudget);
             const auto ref = C::scores(
                 &q[ti * C::kHeads * C::kDim], &w[ti * C::kHeads], keys[slot.empty() ? 0u : static_cast<size_t>(slot[ti])], pos[ti],
                 rope_pos.empty() ? pos[ti] : rope_pos[ti]);
@@ -647,6 +654,7 @@ void test_index_pool_selection_matches_reference() {
         char what[160];
         snprintf(what, sizeof(what), "index pool selection matches reference: %s (%d of %d rows wrong)", name, bad, T);
         check(bad == 0, what);
+        check(ordered, (std::string("index pool selection is in score order, the lower group first among equals: ") + name).c_str());
     };
     const auto range = [](int start, int T) {
         std::vector<int32_t> v(static_cast<size_t>(T));
@@ -657,6 +665,7 @@ void test_index_pool_selection_matches_reference() {
     run("prefill chunk", range(3000, 64), {}, {});
     for (int r = 0; r < C::kRatio; ++r) run("single-token decode", {3200 + r}, {}, {});
     run("packed rows of three slots", {3003, 2047, 2048, 2501, 3595, 3596}, {2, 0, 0, 1, 1, 1}, {});
+    run("slot with equal groups", {3003, 3590, 410}, {2, 2, 2}, {});
     run("rotary positions apart from token indices", range(3000, 8), {}, {90, 91, 92, 93, 400, 401, 402, 403});
     run("packed rows with rotary positions", {2999, 3000, 2600}, {1, 1, 2}, {12, 13, 5000});
 }
