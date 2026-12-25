@@ -1380,6 +1380,45 @@ static void test_server_chat_stream_parser_think_tools_utf8() {
     EXPECT_EQ(finish, std::string("tool_calls"));
 }
 
+static void test_server_chat_tool_choice_none_drops_tool_calls() {
+    auto& fx = cov::server_fixture();
+    const auto& tok = *fx.tok;
+    const int port = cov::chat_port();
+    std::vector<int32_t> open_call = cov::byte_ids(tok, "Hi");
+    open_call.push_back(fx.tool_open);
+    const auto call = cov::byte_ids(tok, R"({"name":"f","arguments":{"x":1}})");
+    open_call.insert(open_call.end(), call.begin(), call.end());
+    std::vector<int32_t> closed_call = open_call;
+    closed_call.push_back(fx.tool_close);
+    closed_call.push_back(tok.eos_id);
+    const std::string tools = R"(,"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":)";
+
+    for (const bool closed : {true, false}) {
+        fx.model->set_script(closed ? closed_call : open_call);
+        const std::string limit = "\"temperature\":0,\"max_tokens\":" + std::to_string(closed ? 200 : open_call.size());
+        for (const bool none : {true, false}) {
+            const std::string extra = limit + tools + (none ? R"("none")" : R"("auto")");
+            const auto r = cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body("call f", extra));
+            EXPECT_EQ(r.status, 200);
+            const auto c = json::parse(r.body)["choices"].arr.at(0);
+            EXPECT_EQ(c["message"]["content"].as_str(), std::string("Hi"));
+            EXPECT_EQ(c["message"]["tool_calls"].arr.size(), none ? size_t{0} : size_t{1});
+            EXPECT_EQ(c["finish_reason"].as_str(), std::string(!closed ? "length" : none ? "stop" : "tool_calls"));
+
+            const auto rs = cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body("call f", extra + ",\"stream\":true"));
+            bool done = false;
+            size_t deltas = 0;
+            const auto frames = cov::sse_frames(rs.body, &done);
+            for (const auto& f : frames) {
+                if (!f["choices"].arr.empty()) deltas += f["choices"].arr.at(0)["delta"]["tool_calls"].arr.size();
+            }
+            EXPECT_TRUE(done);
+            EXPECT_EQ(deltas > 0, !none);
+        }
+    }
+    fx.model->set_script({tok.eos_id});
+}
+
 static void test_server_chat_length_utf8_flush_and_unterminated_tool() {
     auto& fx = cov::server_fixture();
     const auto& tok = *fx.tok;

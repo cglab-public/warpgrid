@@ -2517,7 +2517,7 @@ public:
         };
 
         const bool thinking = hy4_flash_thinking_enabled(req);
-        const bool has_tools = req["tools"].is_array() && !req["tools"].arr.empty();
+        const bool has_tools = req["tool_choice"].as_str() != "none" && req["tools"].is_array() && !req["tools"].arr.empty();
         const auto& preserve = req["chat_template_kwargs"]["preserved_thinking"];
         const bool preserve_reasoning = preserve.is_bool() ? preserve.as_bool() : has_tools;
         const auto& msgs = req["messages"].arr;

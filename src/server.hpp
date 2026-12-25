@@ -2834,8 +2834,14 @@ class OpenAIServer : public HttpServerBase {
             return ok;
         };
 
+        const bool tool_choice_none = req["tool_choice"].as_str() == "none";
         auto finish_tool_buf = [&]() {
             if (tool_buf.empty()) return;
+            if (tool_choice_none) {
+                fprintf(stderr, "[warpgrid] warn: dropped a tool_call because tool_choice is none (%zu bytes)\n", tool_buf.size());
+                tool_buf.clear();
+                return;
+            }
             try {
                 size_t first_nw = tool_buf.find_first_not_of(" \t\r\n");
                 if (first_nw != std::string::npos && tool_buf[first_nw] == '<' &&
