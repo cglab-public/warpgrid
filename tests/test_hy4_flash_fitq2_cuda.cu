@@ -3,7 +3,9 @@
 #include "hy4_fitq2_fixture.hpp"
 #include "models/hy4_flash/reference.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <random>
 #include <string>
 #include <vector>
@@ -102,6 +104,65 @@ void test_moe_layer(const char* down_code) {
     check(banks.descs == nullptr && banks.device_bytes == 0u, "moe banks released");
 }
 
+/** Compares routed experts of one checkpoint layer with their dequantized matrices, and times the kernels. */
+void test_checkpoint_moe_layer(const std::string& model_dir, int layer) {
+    constexpr size_t kWidth = 1536u;
+    constexpr size_t kTop = 8u;
+    constexpr size_t kMaxRows = 512u;
+    const std::vector<int32_t> picked = {0, 1, 77, 255, 256, 300, 510, 511};
+    ink::fitq2::Fitq2ModelArchive archive;
+    archive.open(model_dir);
+    const auto cfg = ink::Hy4FlashConfig::load(model_dir);
+    Fitq2MoeBanks banks;
+    const auto begin = std::chrono::steady_clock::now();
+    load_fitq2_moe_layer(archive, cfg, layer, banks);
+    const auto seconds = [](auto since) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count();
+    };
+    printf("layer %d: %zu bytes, codes %u/%u, loaded in %.2f s\n", layer, banks.device_bytes, banks.gu_code, banks.dn_code, seconds(begin));
+    std::vector<std::vector<float>> gate_up;
+    std::vector<std::vector<float>> down;
+    for (const int32_t e : picked) {
+        gate_up.push_back(hy4_fitq2_test::reference_weight(archive, ink::hy4_fitq2::expert_gate_up_name(layer, e)));
+        down.push_back(hy4_fitq2_test::reference_weight(archive, ink::hy4_fitq2::expert_down_name(layer, e)));
+    }
+    constexpr size_t kChecked = 16u;
+    const auto x = rand_bf16(kMaxRows * kWidth, 1.0f);
+    std::vector<int32_t> ids(kMaxRows * kTop), local(kMaxRows * kTop);
+    std::vector<float> weights(ids.size(), 0.25f);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const size_t t = i / kTop;
+        local[i] = static_cast<int32_t>((i * 3u + t) % picked.size());
+        ids[i] = t < kChecked ? picked[static_cast<size_t>(local[i])] : static_cast<int32_t>(g_rng() % banks.experts);
+    }
+    const auto expected = reference_moe(gate_up, down, to_f32(x), local, weights, kChecked, kTop, kWidth, 10.0f);
+    Buf<__nv_bfloat16> dx(x), out(kMaxRows * kWidth);
+    Buf<int32_t> dids(ids);
+    Buf<float> dweights(weights), x_rot(kMaxRows * kWidth), gu(kMaxRows * kTop * 2u * kWidth);
+    Buf<float> act(kMaxRows * kTop * kWidth), dn(kMaxRows * kTop * kWidth);
+    const Fitq2MoeScratch scratch{x_rot.d, gu.d, act.d, dn.d};
+    for (const size_t T : {size_t{1}, size_t{4}, kChecked, size_t{128}, kMaxRows}) {
+        const auto launch = [&] {
+            launch_fitq2_moe_bf16(
+                dx.d, dids.d, dweights.d, banks, scratch, out.d, static_cast<uint32_t>(T), kTop, 10.0f, nullptr);
+        };
+        launch();
+        cuda_ok(cudaDeviceSynchronize());
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 20; ++i) launch();
+        cuda_ok(cudaDeviceSynchronize());
+        const double ms = seconds(start) * 50.0;
+        const size_t n = std::min(T, kChecked) * kWidth;
+        auto got = to_f32(out.get());
+        got.resize(n);
+        const double err = relative_error(got, std::vector<float>(expected.begin(), expected.begin() + static_cast<std::ptrdiff_t>(n)));
+        char what[160];
+        snprintf(what, sizeof(what), "checkpoint moe layer %d T=%zu rel_err=%.2e (%.3f ms)", layer, T, err, ms);
+        check(err < 4e-3, what);
+    }
+    free_fitq2_moe_layer(banks);
+}
+
 /** Checks INT4 rows, per-head norms, invalid buckets and bucket offsets whose byte address needs 64 bits. */
 void test_engram_int4_lookup() {
     constexpr int T = 5;
@@ -198,6 +259,11 @@ int main() {
     run("moe_layer_fq3p5", [] { test_moe_layer("fq3p5"); });
     run("engram_int4_lookup", test_engram_int4_lookup);
     run("dfly_logit_correction_bf16", test_dfly_logit_correction_bf16);
+    if (const char* model_dir = std::getenv("HY4_TEST_MODEL_DIR")) {
+        for (const int layer : {1, 2, 41}) {
+            run("checkpoint_moe_layer", [=] { test_checkpoint_moe_layer(model_dir, layer); });
+        }
+    }
     printf("Hy4.1-flash FITQ 2.0 CUDA tests: %s (%d failed)\n", g_failed == 0 ? "OK" : "FAILED", g_failed);
     return g_failed == 0 ? 0 : 1;
 }

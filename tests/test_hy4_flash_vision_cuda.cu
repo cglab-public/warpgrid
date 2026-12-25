@@ -4,10 +4,14 @@
 #include "hy4_vision_fixture.hpp"
 #include "hy4_vision_golden.hpp"
 #include "models/hy4_flash/reference.hpp"
+#include "safetensors.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <utility>
@@ -283,6 +287,73 @@ void test_gelu_is_exact() {
     check(max_error(dy.get(), expected) < 2e-6, "vision activation is the exact gelu");
 }
 
+/** Reads one FP32 tensor of a safetensors file. */
+std::vector<float> read_f32(const SafetensorsFile& file, const std::string& name) {
+    const auto& meta = file.info(name);
+    if (meta.dtype != "F32") throw std::runtime_error("expected FP32 values in " + name);
+    std::vector<float> v(meta.nbytes / sizeof(float));
+    file.pread_nocache_slice(name, 0u, v.data(), meta.nbytes);
+    return v;
+}
+
+/** Runs the checkpoint's vision tower on saved upstream images and compares every saved stage. */
+void test_checkpoint_tower(const std::string& model_dir, const std::string& golden_dir) {
+    ink::fitq2::Fitq2ModelArchive archive;
+    archive.open(model_dir);
+    const VisionConfig cfg;
+    constexpr int kMaxPatches = 16384;
+    VisionTower tower;
+    load_vision_tower(archive, cfg, kMaxPatches, tower);
+    printf("vision tower device bytes %zu\n", tower.device_bytes);
+    int images = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(golden_dir)) {
+        if (entry.path().extension() != ".safetensors") continue;
+        ++images;
+        const std::string tag = " " + entry.path().stem().string();
+        SafetensorsFile golden;
+        golden.open(entry.path().string());
+        const auto stage = [&](const Buf<float>& x, const std::string& name, double limit) {
+            const double err = relative_error(x.get(), read_f32(golden, name));
+            char what[160];
+            snprintf(what, sizeof(what), "checkpoint vision %s%s rel_err=%.2e", name.c_str(), tag.c_str(), err);
+            check(err < limit, what);
+        };
+        std::vector<int64_t> grid(3);
+        golden.pread_nocache_slice("grid_thw", 0u, grid.data(), 24u);
+        const auto& shape = golden.info("rgb").shape;
+        std::vector<uint8_t> rgb(golden.info("rgb").nbytes);
+        golden.pread_nocache_slice("rgb", 0u, rgb.data(), rgb.size());
+        const auto image = ink::hy4_vision::preprocess_rgb(
+            rgb.data(), static_cast<int>(shape[1]), static_cast<int>(shape[0]), cfg);
+        check(image.vit_grid_h == grid[1] && image.vit_grid_w == grid[2], "checkpoint vision grid" + tag);
+        check(max_error(image.patches_f32, read_f32(golden, "pixel_values")) < 2.0 / 255.0 + 1e-6,
+              "checkpoint vision pixels within one 8-bit level" + tag);
+        const int patches = image.vit_grid_h * image.vit_grid_w;
+        Buf<float> pixels(image.patches_f32);
+        Buf<float> x(static_cast<size_t>(patches) * static_cast<size_t>(cfg.hidden));
+        launch_vision_embed(tower, pixels.d, image.vit_grid_h, image.vit_grid_w, x.d, nullptr);
+        stage(x, "embeddings", 1e-3);
+        for (int layer = 0; layer < cfg.layers; ++layer) {
+            launch_vision_block(tower, layer, patches, x.d, nullptr);
+            if (layer == 0) stage(x, "block0", 1e-3);
+            if (layer == 13) stage(x, "block13", 1e-2);
+        }
+        stage(x, "last_hidden", 2e-2);
+        Buf<__nv_bfloat16> out(static_cast<size_t>(image.total_tokens) * static_cast<size_t>(cfg.out_hidden));
+        cuda_ok(cudaDeviceSynchronize());
+        const auto start = std::chrono::steady_clock::now();
+        launch_vision_encode(tower, image, out.d, nullptr);
+        cuda_ok(cudaDeviceSynchronize());
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        const double err = relative_error(to_f32(out.get()), read_f32(golden, "features"));
+        char what[160];
+        snprintf(what, sizeof(what), "checkpoint vision features%s rel_err=%.2e (%d patches, %.1f ms)", tag.c_str(), err, patches, ms);
+        check(err < 2e-2, what);
+    }
+    check(images > 0, "saved upstream images found");
+    free_vision_tower(tower);
+}
+
 /** Checks that image rows replace every residual stream and text rows keep their bits. */
 void test_splice_image_rows() {
     constexpr size_t T = 7u;
@@ -524,6 +595,11 @@ int main() {
         run("mla_queries_use_three_axes", [theta] { test_mla_queries_use_three_axes(theta); });
     }
     run("dfly_keys_use_three_axes", [] { test_dfly_keys_use_three_axes(10000000.0f); });
+    const char* model_dir = std::getenv("HY4_TEST_MODEL_DIR");
+    const char* golden_dir = std::getenv("HY4_TEST_VISION_GOLDEN_DIR");
+    if (model_dir != nullptr && golden_dir != nullptr) {
+        run("checkpoint_tower", [=] { test_checkpoint_tower(model_dir, golden_dir); });
+    }
     printf("Hy4.1-flash vision CUDA tests: %s (%d failed)\n", g_failed == 0 ? "OK" : "FAILED", g_failed);
     return g_failed == 0 ? 0 : 1;
 }
