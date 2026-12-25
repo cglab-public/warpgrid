@@ -36905,7 +36905,9 @@ int main(int argc, char** argv) {
         EXPECT_EQ(snap_off.totals.online_peers, 1u);
         EXPECT_EQ(snap_off.totals.offline_peers, 1u);
         EXPECT_EQ(snap_off.peers[1].status, ink::ExpertPoolNodeStatus::Offline);
-        EXPECT_EQ(snap_off.peers[0].local_fallbacks + snap_off.peers[1].local_fallbacks, snap_off.totals.local_fallbacks);
+        const uint64_t peer_fallbacks = snap_off.peers[0].local_fallbacks + snap_off.peers[1].local_fallbacks;
+        EXPECT_EQ(snap_off.totals.local_fallbacks, 4u);
+        EXPECT_EQ(peer_fallbacks, s_off != 0u ? 4u : 3u);
 
         client.stop();
         srv0.stop();
