@@ -39,6 +39,9 @@ inline constexpr size_t kSharedAttentionCells = size_t{4} << 20;
 /** Largest number of tokens in one of these matrix products. */
 inline constexpr int kSharedAttentionRows = 128;
 
+/** Prompt tokens of a FITQ 2.0 model between two decode steps: one box reads them in less than three seconds. */
+inline constexpr int kPrefillTokensWhileDecoding = 1024;
+
 /** Prefill tokens that the IndexPool search scores in one step. */
 inline constexpr int kIndexScoreRows = 128;
 

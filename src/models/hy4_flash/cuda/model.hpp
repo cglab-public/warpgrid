@@ -8,6 +8,7 @@
 #include "models/hy4_flash/batch_plan.hpp"
 #include "models/hy4_flash/config.hpp"
 #include "models/hy4_flash/cuda/fitq2_banks.hpp"
+#include "models/hy4_flash/cuda/limits.hpp"
 #include "models/hy4_flash/cuda/shared_attention.hpp"
 #include "models/hy4_flash/dfly_config.hpp"
 #include "models/hy4_flash/dfly_reference.hpp"
@@ -508,6 +509,10 @@ public:
     int dspark_swa_window() const noexcept { return 0; }
     int dspark_kv_capacity() const noexcept { return 0; }
     int prefill_mega_chunk_size() const noexcept { return max_chunk; }
+
+    /** Returns how many prompt tokens the server may read between two decode steps, or 0 for no limit of its own. */
+    int prefill_tokens_while_decoding() const noexcept { return is_fitq2_model ? hy4_cuda::kPrefillTokensWhileDecoding : 0; }
+
     bool has_vision() const override { return vision_tower != nullptr; }
     int vision_patch_size() const noexcept { return vision_cfg.patch; }
     int vision_merge_size() const noexcept { return vision_cfg.merge; }
