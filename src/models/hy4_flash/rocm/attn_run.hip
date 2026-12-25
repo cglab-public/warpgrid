@@ -13,10 +13,11 @@ using Bf16 = __hip_bfloat16;
 /** Rows of one head that one score or value group handles. */
 constexpr uint32_t kRunRows = 64u;
 
-/** Keys of a run, unpacked: `keys[n, stride]` exact, `values[d, n]` scaled, and the scales that finish a score. */
+/** Keys of a run, unpacked without their scales: `keys[n, stride]`, `values[d, n]`, the latent scales, and the factors that finish a score. */
 struct RunKeys {
     Bf16* keys;
     Bf16* values;
+    float* latent;
     float* ratio;
     float* scale;
     uint32_t n;
@@ -42,6 +43,7 @@ __global__ __launch_bounds__(32) void run_unpack_kernel(
     if (lane == 0u) {
         out.scale[n] = finish;
         out.ratio[n] = latent / finish;
+        out.latent[n] = latent;
     }
     uint16_t* keys = reinterpret_cast<uint16_t*>(out.keys) + static_cast<size_t>(n) * stride;
     uint16_t* values = reinterpret_cast<uint16_t*>(out.values) + n;
@@ -49,7 +51,7 @@ __global__ __launch_bounds__(32) void run_unpack_kernel(
         float v = 0.0f;
         if (present) v = view.fp8 != nullptr ? fp8_e4m3_value(view.fp8[at * stride + d]) : bf16_at(view.bf16 + at * stride + d);
         keys[d] = static_cast<uint16_t>(bf16_bits(v));
-        if (d < kv_rank) values[static_cast<size_t>(d) * out.n] = static_cast<uint16_t>(bf16_bits(v * latent));
+        if (d < kv_rank) values[static_cast<size_t>(d) * out.n] = keys[d];
     }
 }
 
@@ -119,7 +121,7 @@ __global__ __launch_bounds__(32) void run_score_kernel(const RunArgs a) {
     }
 }
 
-/** Turns the scores of the keys that a row may see into BF16 softmax weights and zeroes the others. */
+/** Turns the scores of the keys that a row may see into BF16 softmax weights times the latent scale and zeroes the others. */
 __global__ __launch_bounds__(32) void run_softmax_kernel(const RunArgs a) {
     const uint32_t lane = threadIdx.x;
     const uint32_t h = blockIdx.y;
@@ -137,13 +139,14 @@ __global__ __launch_bounds__(32) void run_softmax_kernel(const RunArgs a) {
         if (i >= begin) peak = fmaxf(peak, p[i] * a.softmax_scale);
     }
     peak = wave_max(peak);
-    float sum = 0.0f;
+    uint64_t sum = 0u;
     for (uint32_t i = first; i < end; i += 32u) {
-        if (i >= begin) sum += softmax_term(p[i], a.softmax_scale, peak);
+        if (i >= begin) sum += softmax_fixed(softmax_term(p[i], a.softmax_scale, peak));
     }
-    const float inv = 1.0f / (wave_sum(sum) + (a.sink != nullptr ? expf(base - peak) : 0.0f));
+    const float inv = 1.0f / softmax_total(wave_sum_fixed<16>(sum), a.sink != nullptr ? expf(base - peak) : 0.0f);
+    const float* latent = a.k.latent + a.first_key;
     for (uint32_t i = first; i < a.n_keys; i += 32u) {
-        w[i] = i >= begin && i < end ? static_cast<uint16_t>(bf16_bits(softmax_term(p[i], a.softmax_scale, peak) * inv)) : uint16_t{0};
+        w[i] = i >= begin && i < end ? static_cast<uint16_t>(bf16_bits(softmax_term(p[i], a.softmax_scale, peak) * inv * latent[i])) : uint16_t{0};
     }
 }
 
@@ -188,9 +191,16 @@ __global__ __launch_bounds__(32) void run_value_kernel(const RunArgs a) {
 
 }
 
+namespace {
+
+size_t run_key_bytes(size_t columns, const Hy4MlaDims& dims) {
+    return columns * (static_cast<size_t>(2 * dims.kv_rank + dims.rope_dim) * sizeof(Bf16) + 3u * sizeof(float));
+}
+
+}
+
 size_t hy4_run_scratch_bytes(int max_keys, const Hy4MlaDims& dims) {
-    const size_t n = (static_cast<size_t>(max_keys) + 31u) & ~size_t{15};
-    return n * static_cast<size_t>(2 * dims.kv_rank + dims.rope_dim) * sizeof(Bf16) + 2u * n * sizeof(float);
+    return run_key_bytes((static_cast<size_t>(max_keys) + 30u) & ~size_t{15}, dims);
 }
 
 void launch_hy4_mla_attn_run(
@@ -202,11 +212,13 @@ void launch_hy4_mla_attn_run(
     const auto first_key_of = [&](int pos) { return (sliding_window > 0 ? std::max(0, pos + 1 - sliding_window) : 0) & ~15; };
     const int key0 = first_key_of(run_pos);
     const int count = run_pos + T - key0;
-    if (hy4_run_scratch_bytes(count, dims) > scratch_bytes) throw std::invalid_argument("Hy4Flash ROCm: attention key scratch is too small");
+    const size_t columns = (static_cast<size_t>(count) + 15u) & ~size_t{15};
+    if (run_key_bytes(columns, dims) > scratch_bytes) throw std::invalid_argument("Hy4Flash ROCm: attention key scratch is too small");
     const uint32_t stride = static_cast<uint32_t>(dims.kv_rank + dims.rope_dim);
     RunArgs a{};
-    a.k.n = (static_cast<uint32_t>(count) + 15u) & ~15u;
-    a.k.ratio = static_cast<float*>(scratch);
+    a.k.n = static_cast<uint32_t>(columns);
+    a.k.latent = static_cast<float*>(scratch);
+    a.k.ratio = a.k.latent + a.k.n;
     a.k.scale = a.k.ratio + a.k.n;
     a.k.keys = reinterpret_cast<Bf16*>(a.k.scale + a.k.n);
     a.k.values = a.k.keys + static_cast<size_t>(a.k.n) * stride;
@@ -227,12 +239,15 @@ void launch_hy4_mla_attn_run(
     stage("attn_unpack");
     for (uint32_t r = 0u; r < a.T; r += a.rows) {
         a.first_row = r;
-        a.rows = std::min(kRunRows, a.T - r);
         a.key_pos = first_key_of(run_pos + static_cast<int>(r));
         a.first_key = static_cast<uint32_t>(a.key_pos - key0);
-        a.n_keys = (static_cast<uint32_t>(run_pos + static_cast<int>(r + a.rows) - a.key_pos) + 15u) & ~15u;
-        const size_t floats = static_cast<size_t>(a.heads) * a.rows * a.n_keys;
-        if (floats + floats / 2u > scores_floats) throw std::invalid_argument("Hy4Flash ROCm: attention score scratch is too small");
+        size_t floats = 0u;
+        for (a.rows = std::min(kRunRows, a.T - r); a.rows > 0u; a.rows /= 2u) {
+            a.n_keys = (static_cast<uint32_t>(run_pos + static_cast<int>(r + a.rows) - a.key_pos) + 15u) & ~15u;
+            floats = static_cast<size_t>(a.heads) * a.rows * a.n_keys;
+            if (floats + floats / 2u <= scores_floats) break;
+        }
+        if (a.rows == 0u) throw std::invalid_argument("Hy4Flash ROCm: attention score scratch is too small");
         a.weights = reinterpret_cast<Bf16*>(scores + floats);
         const uint32_t blocks = (a.rows + kRunRows - 1u) / kRunRows;
         hipLaunchKernelGGL(run_score_kernel, dim3((a.n_keys + 63u) / 64u, a.heads, blocks), 32, 0, stream, a);

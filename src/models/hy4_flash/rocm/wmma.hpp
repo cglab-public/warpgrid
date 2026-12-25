@@ -115,6 +115,24 @@ __device__ __forceinline__ float wave_sum(float v) {
 /** One softmax term `exp(score * scale - peak)` with a single rounding of the exponent, so every kernel gets the same bits. */
 __device__ __forceinline__ float softmax_term(float score, float scale, float peak) { return expf(fmaf(score, scale, -peak)); }
 
+/** A softmax term as a 31-bit fixed-point number; sums of them do not depend on the order of the keys. */
+__device__ __forceinline__ uint32_t softmax_fixed(float term) { return static_cast<uint32_t>(term * 0x1p31f); }
+
+/** The softmax denominator from a fixed-point sum and the sink's term. */
+__device__ __forceinline__ float softmax_total(uint64_t sum, float sink) { return static_cast<float>(sum) * 0x1p-31f + sink; }
+
+/** Sums `v` over the lanes that differ in the bits below `2 * kFrom`. */
+template <int kFrom>
+__device__ __forceinline__ uint64_t wave_sum_fixed(uint64_t v) {
+#pragma unroll
+    for (int d = kFrom; d > 0; d >>= 1) {
+        const uint32_t lo = __shfl_xor(static_cast<uint32_t>(v), d, 32);
+        const uint32_t hi = __shfl_xor(static_cast<uint32_t>(v >> 32), d, 32);
+        v += (static_cast<uint64_t>(hi) << 32) | lo;
+    }
+    return v;
+}
+
 __device__ __forceinline__ float wave_max(float v) {
 #pragma unroll
     for (int d = 16; d > 0; d >>= 1) v = fmaxf(v, __shfl_xor(v, d, 32));

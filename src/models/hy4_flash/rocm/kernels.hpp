@@ -130,7 +130,7 @@ void launch_hy4_mla_absorb_q(
  * Sink-softmax MLA attention over the full history, a sliding window, or `sparse_topk[T, sparse_k]` once a row's history
  * exceeds `sparse_k`. `max_keys` bounds the keys any row attends. Rows run in groups of
  * `scores_floats / (heads * columns)`, so `scores` needs at least `heads * columns` floats, where `columns` is `max_keys`, plus 15
- * for a sliding window.
+ * for a sliding window, rounded up to a multiple of 16.
  */
 void launch_hy4_mla_attn(
     const __hip_bfloat16* q_mla, const Hy4KvView* d_views, const float* sink, const int32_t* sparse_topk,
@@ -142,7 +142,7 @@ size_t hy4_run_scratch_bytes(int max_keys, const Hy4MlaDims& dims);
 
 /**
  * `launch_hy4_mla_attn` without sparse keys for `T` rows at consecutive positions from `run_pos` of the slot at `d_view`. It
- * unpacks the shared keys once and gives the same bits. `q_mla` is `[heads, T, kv_rank + rope_dim]` and `attn_lat`
+ * unpacks the shared keys once; a value differs from the single-row result by at most one rounding step. `q_mla` is `[heads, T, kv_rank + rope_dim]` and `attn_lat`
  * `[heads, T, kv_rank]`.
  */
 void launch_hy4_mla_attn_run(

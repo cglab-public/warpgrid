@@ -199,21 +199,48 @@ void test_indexpool_token_ring() {
 }
 
 /**
- * A prefill chunk must give what its rows give one by one, for every window, start and cache format. Few values may differ, by one
- * BF16 step: WMMA can round an exact negative sum one FP32 step down when zero weights meet nonzero values in the same tile, and
- * a chunk has such keys where a single row has none. That shows only where the exact sum lies between two BF16 values, or where
- * a sum cancels to almost nothing; then the limit is `2^-24` of the row's largest value.
+ * Compares rows of `rank` values. At most 1 of 400 values may differ, by one BF16 step: WMMA can round an exact negative sum one
+ * FP32 step down when zeros meet nonzero values in the same tile, and launches that group keys differently have other zeros.
+ * That shows only where the exact sum lies between two BF16 values, or where a sum cancels to almost nothing; then the limit is
+ * `2^-24` of the row's largest value.
  */
+bool equal_but_for_rounding(const std::vector<Bf16>& want, const std::vector<Bf16>& got, size_t rank) {
+    const auto step = [](Bf16 v) {
+        const int bits = static_cast<uint16_t>(__bfloat16_as_short(v));
+        return bits & 0x8000 ? -(bits & 0x7FFF) : bits;
+    };
+    const std::vector<float> wide_want = In::widen(want), wide_got = In::widen(got);
+    size_t differ = 0, wrong = 0;
+    for (size_t row = 0; row < want.size(); row += rank) {
+        float peak = 0.0f;
+        for (size_t i = row; i < row + rank; ++i) peak = std::max(peak, std::fabs(wide_want[i]));
+        for (size_t i = row; i < row + rank; ++i) {
+            const int distance = std::abs(step(want[i]) - step(got[i]));
+            differ += distance > 0;
+            wrong += distance > 1 && !(std::fabs(wide_want[i] - wide_got[i]) <= peak * 0x1p-24f);
+        }
+    }
+    if (wrong == 0 && differ * 400u <= want.size()) return true;
+    printf("  %zu of %zu values differ, %zu by too much\n", differ, want.size(), wrong);
+    return false;
+}
+
+/** A prefill chunk must give what its rows give one by one, for every window, start and cache format. */
 void test_run_attention_agrees_with_single_rows() {
     struct Case {
         int heads, run_pos, T, window, cap;
         bool fp8;
+        int kv_rank = 512, rope_dim = 64;
     };
     bool same = true;
-    for (const Case& c : {Case{64, 0, 100, 512, 0, true}, Case{64, 1024, 130, 512, 1200, true}, Case{3, 700, 65, 512, 0, false},
-                          Case{5, 37, 33, 20, 64, true}, Case{32, 0, 129, 0, 0, true}, Case{32, 200, 70, 0, 0, false}}) {
+    for (const Case& c : {Case{40, 90, 77, 0, 0, true, 256, 32}, Case{24, 300, 90, 100, 200, false, 128, 16},
+                          Case{64, 0, 100, 512, 0, true}, Case{64, 1024, 130, 512, 1200, true},
+                          Case{3, 700, 65, 512, 0, false}, Case{5, 37, 33, 20, 64, true}, Case{32, 0, 129, 0, 0, true},
+                          Case{32, 200, 70, 0, 0, false}}) {
         Hy4MlaDims dims;
         dims.heads = c.heads;
+        dims.kv_rank = c.kv_rank;
+        dims.rope_dim = c.rope_dim;
         const size_t stride = static_cast<size_t>(dims.kv_rank + dims.rope_dim);
         const size_t cells = static_cast<size_t>(c.cap > 0 ? c.cap : c.run_pos + c.T);
         std::vector<uint8_t> codes(cells * stride);
@@ -239,7 +266,8 @@ void test_run_attention_agrees_with_single_rows() {
         In q(h_q), by_head(h_by_head);
         Buf<float> sink(normal(c.heads, 1.0f));
         const size_t columns = static_cast<size_t>(c.window > 0 ? c.window + 15 : c.run_pos + c.T);
-        Buf<float> scores(std::max(columns * c.heads, static_cast<size_t>(c.heads) * 64u * (columns + 96u) * 3u / 2u));
+        const size_t group_rows = c.heads == 24 ? 16u : 64u;
+        Buf<float> scores(static_cast<size_t>(c.heads) * group_rows * (columns + 96u) * 3u / 2u);
         const size_t lat = static_cast<size_t>(c.T) * c.heads * dims.kv_rank;
         Buf<Bf16> rows_out(lat), run_out(lat);
         std::vector<int> pos(static_cast<size_t>(c.T)), slot(static_cast<size_t>(c.T), 0);
@@ -252,35 +280,146 @@ void test_run_attention_agrees_with_single_rows() {
                 c.window > 0 ? std::min(c.window, c.run_pos + t + 1) : c.run_pos + t + 1, 1.0f / 16.0f, nullptr);
             (void)hipDeviceSynchronize();
         }
-        Buf<char> scratch(hy4_run_scratch_bytes((c.window > 0 ? c.window + 15 : c.run_pos) + c.T, dims));
+        Buf<char> scratch(hy4_run_scratch_bytes(std::min(c.window > 0 ? c.window - 1 : c.run_pos, c.run_pos) + c.T, dims));
         launch_hy4_mla_attn_run(
             by_head.d.d, views.d, sink.d, scratch.d, scratch.n, scores.d, scores.n, run_out.d, c.run_pos, c.T, dims, c.window,
             1.0f / 16.0f, nullptr);
-        const std::vector<Bf16> want = rows_out.get(), got = run_out.get();
-        const auto step = [](Bf16 v) {
-            const int bits = static_cast<uint16_t>(__bfloat16_as_short(v));
-            return bits & 0x8000 ? -(bits & 0x7FFF) : bits;
-        };
-        const std::vector<float> wide_want = In::widen(want), wide_got = In::widen(got);
-        size_t differ = 0, wrong = 0;
+        const size_t rank = static_cast<size_t>(dims.kv_rank);
+        const std::vector<Bf16> got = run_out.get();
+        std::vector<Bf16> by_row(lat);
         for (int t = 0; t < c.T; ++t) {
             for (int h = 0; h < c.heads; ++h) {
-                const size_t w = (static_cast<size_t>(t) * c.heads + h) * dims.kv_rank;
-                const size_t g = (static_cast<size_t>(h) * c.T + t) * dims.kv_rank;
-                float peak = 0.0f;
-                for (int d = 0; d < dims.kv_rank; ++d) peak = std::max(peak, std::fabs(wide_want[w + d]));
-                for (int d = 0; d < dims.kv_rank; ++d) {
-                    const int distance = std::abs(step(want[w + d]) - step(got[g + d]));
-                    differ += distance > 0;
-                    wrong += distance > 1 && !(std::fabs(wide_want[w + d] - wide_got[g + d]) <= peak * 0x1p-24f);
+                std::copy_n(got.begin() + (static_cast<size_t>(h) * c.T + t) * rank, rank, by_row.begin() + (static_cast<size_t>(t) * c.heads + h) * rank);
+            }
+        }
+        same = equal_but_for_rounding(rows_out.get(), by_row, rank) && same;
+    }
+    check("hy4_mla_attn_run_agrees_with_single_rows", same);
+}
+
+/**
+ * A shape unlike Hy4.1's: 40 heads, rank 256, rotary width 32, 48 selected keys. Rows match the reference, and a row keeps its
+ * bits when longer rows share its launch or when it runs alone.
+ */
+void test_attention_takes_its_sizes_from_the_arguments() {
+    Hy4MlaDims dims;
+    dims.heads = 40;
+    dims.kv_rank = 256;
+    dims.rope_dim = 32;
+    const size_t stride = 288u, rank = 256u, heads = 40u;
+    const int len = 300, sparse_k = 48;
+    const float scale = 1.0f / 16.0f;
+    const std::vector<int> pos = {299, 20, 47, 48, 150};
+    const size_t T = pos.size();
+    std::vector<uint8_t> h_codes(static_cast<size_t>(len) * stride);
+    for (uint8_t& v : h_codes) {
+        v = static_cast<uint8_t>(g_rng());
+        if ((v & 0x7Fu) == 0x7Fu) v ^= 1u;
+    }
+    std::vector<float> h_scale(static_cast<size_t>(len) * 2u);
+    std::uniform_real_distribution<float> scale_dist(0.0005f, 0.004f);
+    for (float& v : h_scale) v = scale_dist(g_rng);
+    std::vector<float> decoded(h_codes.size());
+    for (size_t i = 0u; i < decoded.size(); ++i) {
+        decoded[i] = ref::fp8_e4m3fn_to_f32(h_codes[i]) * h_scale[i / stride * 2u + (i % stride >= rank ? 1u : 0u)];
+    }
+    Buf<uint8_t> codes(h_codes);
+    Buf<float> scales(h_scale);
+    In wide(decoded);
+    const std::vector<float> h_sink = normal(heads, 1.0f, 2.0f);
+    Buf<float> sink(h_sink);
+    In q(normal(T * heads * stride, 0.5f));
+    std::vector<int32_t> h_sparse;
+    for (int p : pos) {
+        for (int i = 0; i < sparse_k; ++i) h_sparse.push_back(i % 12 == 11 ? -1 : (i * 7) % (p + 1));
+    }
+    Buf<int32_t> sparse(h_sparse);
+    Buf<float> scores(T * heads * 320u * 2u);
+    bool close = true, same = true;
+    for (bool fp8 : {true, false}) {
+        Buf<Hy4KvView> views(std::vector<Hy4KvView>{fp8 ? Hy4KvView{nullptr, codes.d, scales.d, 0} : Hy4KvView{wide.d.d, nullptr, nullptr, 0}});
+        const std::vector<float>& keys = fp8 ? decoded : wide.h;
+        std::vector<float> want(T * heads * rank, 0.0f);
+        for (size_t t = 0u; t < T; ++t) {
+            for (size_t h = 0u; h < heads; ++h) {
+                const float* query = q.h.data() + (t * heads + h) * stride;
+                std::vector<int> row;
+                std::vector<double> weight;
+                double total = std::exp(static_cast<double>(h_sink[h]));
+                const bool selected = pos[t] + 1 > sparse_k;
+                for (int i = 0; i < (selected ? sparse_k : pos[t] + 1); ++i) {
+                    const int j = selected ? h_sparse[t * sparse_k + static_cast<size_t>(i)] : i;
+                    if (j < 0) continue;
+                    double dot = 0.0;
+                    for (size_t d = 0u; d < stride; ++d) dot += static_cast<double>(query[d]) * keys[static_cast<size_t>(j) * stride + d];
+                    row.push_back(j);
+                    weight.push_back(std::exp(dot * scale));
+                    total += weight.back();
+                }
+                float* y = want.data() + (t * heads + h) * rank;
+                for (size_t d = 0u; d < rank; ++d) {
+                    double v = 0.0;
+                    for (size_t i = 0u; i < row.size(); ++i) v += weight[i] / total * keys[static_cast<size_t>(row[i]) * stride + d];
+                    y[d] = static_cast<float>(v);
                 }
             }
         }
-        const bool ok = wrong == 0 && differ * 400u <= lat;
-        if (!ok) printf("  heads=%d pos=%d T=%d window=%d: %zu of %zu values differ, %zu by too much\n", c.heads, c.run_pos, c.T, c.window, differ, lat, wrong);
-        same = same && ok;
+        RowSet rows(pos, std::vector<int32_t>(T, 0));
+        Buf<Bf16> out(want.size());
+        launch_hy4_mla_attn(
+            q.d.d, views.d, sink.d, sparse.d, scores.d, scores.n, out.d, rows.view(), dims, 0, sparse_k, sparse_k, scale, nullptr);
+        close = near_ref(fp8 ? "other shape fp8" : "other shape bf16", out, want, 0.01f) && close;
+        const std::vector<Bf16> together = out.get();
+        for (size_t t = 0u; t < T; ++t) {
+            RowSet one({pos[t]}, {0});
+            Buf<Bf16> alone(heads * rank);
+            const bool selected = pos[t] + 1 > sparse_k;
+            launch_hy4_mla_attn(
+                q.d.d + t * heads * stride, views.d, sink.d, selected ? sparse.d + t * sparse_k : nullptr, scores.d, scores.n, alone.d,
+                one.view(), dims, 0, selected ? sparse_k : 0, selected ? sparse_k : pos[t] + 1, scale, nullptr);
+            const std::vector<Bf16> got = alone.get();
+            same = same && std::memcmp(got.data(), together.data() + t * heads * rank, got.size() * sizeof(Bf16)) == 0;
+        }
     }
-    check("hy4_mla_attn_run_agrees_with_single_rows", same);
+    check("hy4_mla_attn_matches_reference_for_another_shape", close);
+    check("hy4_mla_attn_rows_have_the_same_bits_alone_and_together", same);
+}
+
+/** A row at position 30 or 2000 must not change when a row with more keys than the fused kernels take joins its launch. */
+void test_attention_rows_agree_across_the_key_limit() {
+    Hy4MlaDims dims;
+    dims.heads = 2;
+    dims.kv_rank = 128;
+    dims.rope_dim = 16;
+    const size_t stride = 144u, row = 2u * 128u;
+    const std::vector<int> pos = {4400, 30, 2000};
+    std::vector<uint8_t> h_codes(4401u * stride);
+    for (uint8_t& v : h_codes) {
+        v = static_cast<uint8_t>(g_rng());
+        if ((v & 0x7Fu) == 0x7Fu) v ^= 1u;
+    }
+    std::vector<float> h_scale(4401u * 2u);
+    std::uniform_real_distribution<float> scale_dist(0.0005f, 0.004f);
+    for (float& v : h_scale) v = scale_dist(g_rng);
+    Buf<uint8_t> codes(h_codes);
+    Buf<float> scales(h_scale), sink(normal(2, 1.0f)), scores(size_t{3} * 2u * 4416u);
+    Buf<Hy4KvView> views(std::vector<Hy4KvView>{{nullptr, codes.d, scales.d, 0}});
+    In q(normal(3u * 2u * stride, 0.5f));
+    RowSet rows(pos, {0, 0, 0});
+    Buf<Bf16> out(3u * row);
+    launch_hy4_mla_attn(q.d.d, views.d, sink.d, nullptr, scores.d, scores.n, out.d, rows.view(), dims, 0, 0, 4401, 1.0f / 16.0f, nullptr);
+    const std::vector<Bf16> together = out.get();
+    std::vector<Bf16> shorter(together.begin() + static_cast<long>(row), together.end()), alone;
+    for (size_t t = 1u; t < 3u; ++t) {
+        RowSet one({pos[t]}, {0});
+        Buf<Bf16> y(row);
+        launch_hy4_mla_attn(
+            q.d.d + t * 2u * stride, views.d, sink.d, nullptr, scores.d, scores.n, y.d, one.view(), dims, 0, 0, pos[t] + 1,
+            1.0f / 16.0f, nullptr);
+        const std::vector<Bf16> v = y.get();
+        alone.insert(alone.end(), v.begin(), v.end());
+    }
+    check("hy4_mla_attn_rows_agree_across_the_fused_key_limit", equal_but_for_rounding(alone, shorter, 128u));
 }
 
 int main() {
@@ -290,5 +429,7 @@ int main() {
     test_fp8_attention();
     test_indexpool_token_ring();
     test_run_attention_agrees_with_single_rows();
+    test_attention_takes_its_sizes_from_the_arguments();
+    test_attention_rows_agree_across_the_key_limit();
     return hy4_rocm_test::summary("Hy4Flash ROCm KV");
 }

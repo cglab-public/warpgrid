@@ -10,15 +10,16 @@ static void test_hy4_flash_rocm_accepts_only_gfx11() {
 }
 
 static void test_hy4_flash_rocm_rejects_wrong_payload_sizes() {
-    const auto error_with = [](size_t stream_words, size_t sign_words, size_t values) {
+    const auto error_with = [](size_t stream_words, size_t sign_words, size_t values, int block = 128) {
         hy4_fitq2_test::TinyArchive a("rocm_payloads");
         a.part("w.streams", "U32", std::to_string(stream_words), std::vector<uint32_t>(stream_words));
         a.part("w.s_row", "F16", "448", std::vector<uint16_t>(448));
         a.record("w", "\"kind\":\"packed\",\"shape\":[448,512],\"parts\":{\"streams\":\"w.streams\",\"s_row\":\"w.s_row\"},"
                       "\"code\":\"fq4\",\"unit\":" + std::to_string(ink::fitq2::lookup("fq4").unit_f32()) +
-                      ",\"effort\":\"balanced\",\"tile_order\":\"input_major\",\"rot_in\":128,\"rot_out\":1,\"sign_in\":\"signs\"");
+                      ",\"effort\":\"balanced\",\"tile_order\":\"input_major\",\"rot_in\":" + std::to_string(block) +
+                      ",\"rot_out\":1,\"sign_in\":\"signs\"");
         a.part("signs.bits", "U32", std::to_string(sign_words), std::vector<uint32_t>(sign_words));
-        a.record("signs", "\"kind\":\"signs\",\"shape\":[512],\"parts\":{\"bits\":\"signs.bits\"},\"n\":512,\"block\":128");
+        a.record("signs", "\"kind\":\"signs\",\"shape\":[512],\"parts\":{\"bits\":\"signs.bits\"},\"n\":512,\"block\":" + std::to_string(block));
         a.part("norm.data", "BF16", std::to_string(values), std::vector<uint16_t>(values));
         a.record("norm", "\"kind\":\"exact\",\"shape\":[8],\"parts\":{\"data\":\"norm.data\"},\"dtype\":\"BF16\"");
         a.write();
@@ -33,6 +34,7 @@ static void test_hy4_flash_rocm_rejects_wrong_payload_sizes() {
     EXPECT_TRUE(error_with(words - 1u, 16, 8).find("w.streams has") != std::string::npos);
     EXPECT_TRUE(error_with(words, 15, 8).find("signs.bits has") != std::string::npos);
     EXPECT_TRUE(error_with(words, 16, 7).find("norm.data has") != std::string::npos);
+    EXPECT_TRUE(error_with(words, 16, 8, 64).find("w rotates its input in blocks of 64") != std::string::npos);
 }
 
 static void test_hy4_flash_rocm_places_whole_tables() {

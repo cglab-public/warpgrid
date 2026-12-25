@@ -561,31 +561,31 @@ __global__ __launch_bounds__(256) void softmax_kernel(
 }
 
 /**
- * Softmaxes `scale` times the scores of one row and head over its keys in place; `sink[head]` joins the denominator when given.
- * Lane `l` sums the keys at positions `l` modulo 32, so the result does not depend on where a window's columns start.
+ * Turns the scores of one row and head into softmax weights times the latent scale of their keys, in place; `sink[head]` joins
+ * the denominator when given. The fixed-point sum does not depend on the order of the keys.
  */
 __global__ __launch_bounds__(32) void attn_softmax_kernel(const AttnArgs a, const float* sink, float scale) {
     const uint32_t n = a.n_keys;
     const uint32_t h = blockIdx.x;
     const uint32_t t = blockIdx.y;
     float* p = a.scores + (static_cast<size_t>(t) * a.heads + h) * n;
-    const uint32_t start = a.window > 0 ? static_cast<uint32_t>(max(0, a.rows.d_pos[t] + 1 - a.window) & ~15) : 0u;
-    const uint32_t first = (threadIdx.x - start) & 31u;
+    const uint32_t first = threadIdx.x;
+    const Hy4KvView view = a.d_views[a.rows.d_slot[t]];
     const float base = sink != nullptr ? sink[h] : -INFINITY;
     float peak = base;
     for (uint32_t i = first; i < n; i += 32u) peak = fmaxf(peak, p[i] * scale);
     peak = wave_max(peak);
-    float sum = 0.0f;
+    uint64_t sum = 0u;
     for (uint32_t i = first; i < n; i += 32u) {
         const float e = softmax_term(p[i], scale, peak);
         p[i] = e;
-        sum += e;
+        sum += softmax_fixed(e);
     }
-    const float inv = 1.0f / (wave_sum(sum) + (sink != nullptr ? expf(base - peak) : 0.0f));
-    for (uint32_t i = first; i < n; i += 32u) p[i] *= inv;
+    const float inv = 1.0f / softmax_total(wave_sum_fixed<16>(sum), sink != nullptr ? expf(base - peak) : 0.0f);
+    for (uint32_t i = first; i < n; i += 32u) p[i] = p[i] * inv * attn_key(a, view, t, i).latent_scale;
 }
 
-/** Accumulates 128 latent channels of one row for up to `16 * kBlocks` heads from softmax weights. */
+/** Accumulates 128 latent channels of one row for up to `16 * kBlocks` heads from `attn_softmax_kernel` weights. */
 template <uint32_t kBlocks>
 __global__ __launch_bounds__(256) void mla_value_kernel(const AttnArgs a) {
     __shared__ short s_k[2][128][16];
@@ -608,7 +608,7 @@ __global__ __launch_bounds__(256) void mla_value_kernel(const AttnArgs a) {
 #pragma unroll
             for (uint32_t i = 0u; i < 8u; ++i) {
                 const uint32_t code = (i < 4u ? raw.x : raw.y) >> ((i & 3u) * 8u);
-                s_k[buf][stage_col + i][stage_key] = static_cast<short>(bf16_bits(fp8_e4m3_value(code & 0xFFu) * r.latent_scale));
+                s_k[buf][stage_col + i][stage_key] = static_cast<short>(bf16_bits(fp8_e4m3_value(code & 0xFFu)));
             }
         } else {
             const short* src = reinterpret_cast<const short*>(r.bf16 + at);
@@ -640,6 +640,328 @@ __global__ __launch_bounds__(256) void mla_value_kernel(const AttnArgs a) {
     }
 }
 
+/** Exponent shift of the queries and weights in the fused kernels, and the factors that undo it for FP8 and BF16 key rows. */
+constexpr uint32_t kRaiseBits = 60u;
+constexpr float kRaise = 0x1p60f;
+constexpr float kLowerFp8 = 0x1p52f;
+constexpr float kLowerBf16 = 0x1p-60f;
+constexpr uint32_t kAbsentKey = 0xFFFFFFFFu;
+
+/** Waves in a full work group of the kernel that scores one row. */
+constexpr uint32_t kMaxWaves = 32u;
+
+/** Decodes the FP8 E4M3 bytes in the low halves of two 16-bit words to BF16 values times `2^-112`. */
+__device__ __forceinline__ uint32_t fp8_pair_scaled(uint32_t codes) {
+    using Half2 = _Float16 __attribute__((ext_vector_type(2)));
+    using Short2 = unsigned short __attribute__((ext_vector_type(2)));
+    const Half2 raw = __builtin_bit_cast(Half2, (codes & 0x007F007Fu) << 7u);
+    const Short2 magnitude = __builtin_bit_cast(Short2, raw * Half2{256.0f16, 256.0f16}) >> 3u;
+    return __builtin_bit_cast(uint32_t, magnitude) | ((codes << 8u) & 0x80008000u);
+}
+
+struct Words8 {
+    uint32_t v[8];
+};
+
+__device__ __forceinline__ Bf16x16 load_fp8x16_scaled(const uint8_t* p) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(p);
+    const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+    Words8 r;
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        r.v[2u * i] = fp8_pair_scaled((w[i] & 0xFFu) | ((w[i] & 0xFF00u) << 8u));
+        r.v[2u * i + 1u] = fp8_pair_scaled(((w[i] >> 16u) & 0xFFu) | ((w[i] >> 8u) & 0xFF0000u));
+    }
+    return __builtin_bit_cast(Bf16x16, r);
+}
+
+/** Multiplies BF16 values by `kRaise`; a zero becomes `2^-67`, too small to change a sum. */
+__device__ __forceinline__ Bf16x16 raise_bf16(Bf16x16 x) {
+    Words8 r = __builtin_bit_cast(Words8, x);
+#pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) r.v[i] += (kRaiseBits << 23u) | (kRaiseBits << 7u);
+    return __builtin_bit_cast(Bf16x16, r);
+}
+
+__device__ __forceinline__ float half_wave_max(float v) {
+#pragma unroll
+    for (int d = 8; d > 0; d >>= 1) v = fmaxf(v, __shfl_xor(v, d, 32));
+    return v;
+}
+
+/** Storage row of the `i`-th key that row `t` at position `pos` attends, or `kAbsentKey`. */
+__device__ __forceinline__ uint32_t key_index(const AttnArgs& a, int32_t cap, int32_t pos, uint32_t t, uint32_t i) {
+    int32_t j = static_cast<int32_t>(i);
+    if (a.sparse != nullptr && pos + 1 > static_cast<int32_t>(a.sparse_k)) {
+        if (i >= a.sparse_k) return kAbsentKey;
+        j = a.sparse[static_cast<size_t>(t) * a.sparse_k + i];
+    } else if (a.window > 0) {
+        const int32_t first = max(0, pos + 1 - a.window);
+        j += first & ~15;
+        if (j < first) return kAbsentKey;
+    }
+    if (j < 0 || j > pos) return kAbsentKey;
+    return static_cast<uint32_t>(cap > 0 ? j % cap : j);
+}
+
+/**
+ * Writes the softmax weight times the latent scale of every key of one row for up to 32 heads, times `kRaise`. Each wave
+ * scores `16 * kKeyTiles` keys. The denominator is a fixed-point sum, so it does not depend on the order of the keys.
+ */
+template <uint32_t kKeyTiles>
+__global__ __launch_bounds__(1024) void fused_weights_kernel(const AttnArgs a, Bf16* weights, const float* sink, float scale) {
+    constexpr uint32_t kHeadTiles = 2u;
+    constexpr uint32_t kHeads = 16u * kHeadTiles;
+    __shared__ uint64_t s_sum[kMaxWaves][kHeads];
+    float (*s_peak)[kHeads] = reinterpret_cast<float (*)[kHeads]>(s_sum);
+    const uint32_t wave = threadIdx.x >> 5u;
+    const uint32_t waves = blockDim.x >> 5u;
+    const uint32_t row = threadIdx.x & 15u;
+    const uint32_t half = (threadIdx.x >> 4u) & 1u;
+    const uint32_t h0 = blockIdx.x * kHeads;
+    const uint32_t t = blockIdx.y;
+    const uint32_t k0 = wave * 16u * kKeyTiles;
+    const uint32_t stride = a.kv_rank + a.rope_dim;
+    const Hy4KvView view = a.d_views[a.rows.d_slot[t]];
+    const bool fp8 = view.fp8 != nullptr;
+    const int32_t pos = a.rows.d_pos[t];
+    const Bf16* q0 = a.q_mla + (static_cast<size_t>(t) * a.heads + h0 + row) * stride;
+    uint32_t at[kKeyTiles];
+#pragma unroll
+    for (uint32_t j = 0u; j < kKeyTiles; ++j) at[j] = key_index(a, view.cap, pos, t, k0 + 16u * j + row);
+    F32x8 acc[kHeadTiles][kKeyTiles] = {};
+    const auto accumulate = [&](uint32_t d) {
+        Bf16x16 q[kHeadTiles];
+#pragma unroll
+        for (uint32_t i = 0u; i < kHeadTiles; ++i) {
+            q[i] = raise_bf16(load_bf16x16(q0 + static_cast<size_t>(16u * i) * stride + d, h0 + 16u * i + row < a.heads ? 16u : 0u));
+        }
+#pragma unroll
+        for (uint32_t j = 0u; j < kKeyTiles; ++j) {
+            const size_t from = static_cast<size_t>(at[j] == kAbsentKey ? 0u : at[j]) * stride + d;
+            const Bf16x16 k = fp8 ? load_fp8x16_scaled(view.fp8 + from) : load_bf16x16(view.bf16 + from, 16u);
+#pragma unroll
+            for (uint32_t i = 0u; i < kHeadTiles; ++i) acc[i][j] = wmma16(q[i], k, acc[i][j]);
+        }
+    };
+    for (uint32_t d = 0u; d < a.kv_rank; d += 16u) accumulate(d);
+#pragma unroll
+    for (uint32_t j = 0u; j < kKeyTiles; ++j) {
+        if (at[j] == kAbsentKey || !fp8) continue;
+        const float rope = view.scale[2u * at[j] + 1u];
+        const float ratio = view.scale[2u * at[j]] / (rope > 0.0f ? rope : 1.0f);
+#pragma unroll
+        for (uint32_t i = 0u; i < kHeadTiles; ++i) acc[i][j] *= ratio;
+    }
+    for (uint32_t d = a.kv_rank; d < stride; d += 16u) accumulate(d);
+    float peak[kHeadTiles][8];
+#pragma unroll
+    for (uint32_t j = 0u; j < kKeyTiles; ++j) {
+        const bool absent = at[j] == kAbsentKey;
+        const float rope = !absent && fp8 ? view.scale[2u * at[j] + 1u] : 1.0f;
+        const float finish = (rope > 0.0f ? rope : 1.0f) * (fp8 ? kLowerFp8 : kLowerBf16);
+#pragma unroll
+        for (uint32_t i = 0u; i < kHeadTiles; ++i) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) acc[i][j][e] = absent ? -INFINITY : acc[i][j][e] * finish;
+        }
+    }
+#pragma unroll
+    for (uint32_t i = 0u; i < kHeadTiles; ++i) {
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            float m = -INFINITY;
+#pragma unroll
+            for (uint32_t j = 0u; j < kKeyTiles; ++j) m = fmaxf(m, acc[i][j][e] * scale);
+            m = half_wave_max(m);
+            if (row == 0u) s_peak[wave][16u * i + 2u * e + half] = m;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (uint32_t i = 0u; i < kHeadTiles; ++i) {
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t h = 16u * i + 2u * e + half;
+            float m = row < waves ? s_peak[row][h] : -INFINITY;
+            if (row + 16u < waves) m = fmaxf(m, s_peak[row + 16u][h]);
+            m = half_wave_max(m);
+            peak[i][e] = sink != nullptr && h0 + h < a.heads ? fmaxf(m, sink[h0 + h]) : m;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (uint32_t i = 0u; i < kHeadTiles; ++i) {
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            uint64_t sum = 0u;
+#pragma unroll
+            for (uint32_t j = 0u; j < kKeyTiles; ++j) {
+                acc[i][j][e] = softmax_term(acc[i][j][e], scale, peak[i][e]);
+                sum += softmax_fixed(acc[i][j][e]);
+            }
+            sum = wave_sum_fixed<8>(sum);
+            if (row == 0u) s_sum[wave][16u * i + 2u * e + half] = sum;
+        }
+    }
+    __syncthreads();
+    float inv[kHeadTiles][8];
+#pragma unroll
+    for (uint32_t i = 0u; i < kHeadTiles; ++i) {
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t h = 16u * i + 2u * e + half;
+            uint64_t sum = row < waves ? s_sum[row][h] : uint64_t{0};
+            if (row + 16u < waves) sum += s_sum[row + 16u][h];
+            sum = wave_sum_fixed<8>(sum);
+            const float rest = sink != nullptr && h0 + h < a.heads ? expf(sink[h0 + h] - peak[i][e]) : 0.0f;
+            inv[i][e] = kRaise / softmax_total(sum, rest);
+        }
+    }
+#pragma unroll
+    for (uint32_t j = 0u; j < kKeyTiles; ++j) {
+        const uint32_t k = k0 + 16u * j + row;
+        if (k >= a.n_keys) continue;
+        const float latent = at[j] == kAbsentKey ? 0.0f : (fp8 ? view.scale[2u * at[j]] : 1.0f);
+#pragma unroll
+        for (uint32_t i = 0u; i < kHeadTiles; ++i) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t h = h0 + 16u * i + 2u * e + half;
+                if (h < a.heads) store_bf16(weights + (static_cast<size_t>(t) * a.heads + h) * a.n_keys + k, acc[i][j][e] * inv[i][e] * latent);
+            }
+        }
+    }
+}
+
+/** Sums `16 * kChannelTiles` latent channels of one row's keys for up to 32 heads from `fused_weights_kernel` weights. */
+template <uint32_t kChannelTiles>
+__global__ __launch_bounds__(32) void fused_value_kernel(const AttnArgs a, const Bf16* weights) {
+    constexpr uint32_t kHeadTiles = 2u;
+    constexpr uint32_t kSpan = 2u * kChannelTiles;
+    __shared__ uint32_t s_v[16u * kChannelTiles][8];
+    const uint32_t row = threadIdx.x & 15u;
+    const uint32_t half = threadIdx.x >> 4u;
+    const uint32_t t = blockIdx.y;
+    const uint32_t h0 = blockIdx.z * 16u * kHeadTiles;
+    const uint32_t c0 = blockIdx.x * 16u * kChannelTiles;
+    const uint32_t quad = threadIdx.x & 3u;
+    const uint32_t first = (threadIdx.x >> 2u) * kSpan;
+    const uint32_t stride = a.kv_rank + a.rope_dim;
+    const Hy4KvView view = a.d_views[a.rows.d_slot[t]];
+    const bool fp8 = view.fp8 != nullptr;
+    const int32_t pos = a.rows.d_pos[t];
+    const Bf16* w0 = weights + (static_cast<size_t>(t) * a.heads + h0 + row) * a.n_keys;
+    F32x8 acc[kHeadTiles][kChannelTiles] = {};
+    for (uint32_t k = 0u; k < a.n_keys; k += 16u) {
+        size_t from[4];
+        uint32_t keep[4];
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t at = key_index(a, view.cap, pos, t, k + 4u * quad + i);
+            from[i] = static_cast<size_t>(at == kAbsentKey ? 0u : at) * stride + c0 + first;
+            keep[i] = at == kAbsentKey ? 0u : 0xFFFFFFFFu;
+        }
+        if (fp8) {
+            uint32_t r[4][kSpan / 4u];
+#pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+#pragma unroll
+                for (uint32_t c = 0u; c < kSpan / 4u; ++c) r[i][c] = reinterpret_cast<const uint32_t*>(view.fp8 + from[i])[c] & keep[i];
+            }
+#pragma unroll
+            for (uint32_t c = 0u; c < kSpan / 4u; ++c) {
+#pragma unroll
+                for (uint32_t i = 0u; i < 2u; ++i) {
+                    const uint32_t x = r[2u * i][c];
+                    const uint32_t y = r[2u * i + 1u][c];
+                    uint32_t (*out)[8] = s_v + first + 4u * c;
+                    const uint32_t g = 2u * quad + i;
+                    out[0][g] = fp8_pair_scaled((x & 0xFFu) | ((y & 0xFFu) << 16u));
+                    out[1][g] = fp8_pair_scaled(((x >> 8u) & 0xFFu) | ((y << 8u) & 0xFF0000u));
+                    out[2][g] = fp8_pair_scaled(((x >> 16u) & 0xFFu) | (y & 0xFF0000u));
+                    out[3][g] = fp8_pair_scaled((x >> 24u) | ((y >> 8u) & 0xFF0000u));
+                }
+            }
+        } else {
+            for (uint32_t c = 0u; c < kSpan; ++c) {
+#pragma unroll
+                for (uint32_t i = 0u; i < 2u; ++i) {
+                    const uint16_t* bits = reinterpret_cast<const uint16_t*>(view.bf16);
+                    const uint32_t lo = bits[from[2u * i] + c] & keep[2u * i];
+                    const uint32_t hi = bits[from[2u * i + 1u] + c] & keep[2u * i + 1u];
+                    s_v[first + c][2u * quad + i] = lo | (hi << 16u);
+                }
+            }
+        }
+        __syncthreads();
+        Bf16x16 w[kHeadTiles];
+#pragma unroll
+        for (uint32_t i = 0u; i < kHeadTiles; ++i) {
+            w[i] = load_bf16x16(w0 + static_cast<size_t>(16u * i) * a.n_keys + k, h0 + 16u * i + row < a.heads ? 16u : 0u);
+        }
+#pragma unroll
+        for (uint32_t j = 0u; j < kChannelTiles; ++j) {
+            const Bf16x16 v = load_bf16x16(reinterpret_cast<const Bf16*>(&s_v[16u * j + row][0]), 16u);
+#pragma unroll
+            for (uint32_t i = 0u; i < kHeadTiles; ++i) acc[i][j] = wmma16(w[i], v, acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (uint32_t j = 0u; j < kChannelTiles; ++j) {
+#pragma unroll
+        for (uint32_t i = 0u; i < kHeadTiles; ++i) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t h = h0 + 16u * i + 2u * e + half;
+                if (h >= a.heads) continue;
+                Bf16* y = a.out + (static_cast<size_t>(t) * a.heads + h) * a.kv_rank + c0 + 16u * j + row;
+                store_bf16(y, acc[i][j][e] * (fp8 ? kLowerFp8 : kLowerBf16));
+            }
+        }
+    }
+}
+
+/** Arguments of the rows from `t0` of `a`. */
+AttnArgs rows_from(const AttnArgs& a, uint32_t t0, uint32_t n) {
+    AttnArgs g = a;
+    g.first_row = t0;
+    g.q_mla += static_cast<size_t>(t0) * a.heads * (a.kv_rank + a.rope_dim);
+    g.out += static_cast<size_t>(t0) * a.heads * a.kv_rank;
+    g.rows.d_pos += t0;
+    g.rows.d_slot += t0;
+    g.rows.T = static_cast<int>(n);
+    if (g.sparse != nullptr) g.sparse += static_cast<size_t>(t0) * a.sparse_k;
+    return g;
+}
+
+/**
+ * Runs attention without draft blocks with BF16 weights in `scores`, in groups of rows that fit in `scores_floats`. The tile
+ * counts trade waves per row for work per wave and do not change the result.
+ */
+template <uint32_t kKeyTiles, uint32_t kChannelTiles>
+void launch_fused_attention(
+    AttnArgs a, const float* sink, size_t scores_floats, float softmax_scale, hipStream_t stream, Hy4StageHook stage) {
+    const uint32_t T = static_cast<uint32_t>(a.rows.T);
+    a.n_keys = (a.n_keys + 15u) & ~15u;
+    const uint32_t waves = blocks_of(a.n_keys, 16u * kKeyTiles);
+    const uint32_t head_blocks = blocks_of(a.heads, 32u);
+    const uint32_t group = static_cast<uint32_t>(std::min<size_t>(2u * scores_floats / (static_cast<size_t>(a.heads) * a.n_keys), T));
+    if (group == 0u) throw std::invalid_argument("Hy4Flash ROCm: attention score scratch is too small");
+    Bf16* weights = reinterpret_cast<Bf16*>(a.scores);
+    for (uint32_t t0 = 0u; t0 < T; t0 += group) {
+        const uint32_t n = std::min(group, T - t0);
+        const AttnArgs g = rows_from(a, t0, n);
+        hipLaunchKernelGGL(
+            (fused_weights_kernel<kKeyTiles>), dim3(head_blocks, n), 32u * waves, 0, stream, g, weights, sink, softmax_scale);
+        stage("fused_weights");
+        hipLaunchKernelGGL(
+            (fused_value_kernel<kChannelTiles>), dim3(a.kv_rank / (16u * kChannelTiles), n, head_blocks), 32, 0, stream, g, weights);
+        stage("fused_value");
+    }
+}
+
 /** Runs the score, softmax and value passes over groups of rows that fit in `scores_floats`. */
 void launch_attention(
     AttnArgs a, const float* sink, size_t scores_floats, float softmax_scale, hipStream_t stream, Hy4StageHook stage = {}) {
@@ -648,21 +970,21 @@ void launch_attention(
     if (a.kv_rank % 128u != 0u || a.rope_dim % 16u != 0u || a.heads > 64u || a.n_keys == 0u) {
         throw std::invalid_argument("Hy4Flash ROCm: unsupported MLA attention shape");
     }
+    if (a.Q == 0u && T <= 16u && a.n_keys <= kMaxWaves * 64u) {
+        launch_fused_attention<4u, 2u>(a, sink, scores_floats, softmax_scale, stream, stage);
+        return;
+    }
+    if (a.Q == 0u && a.n_keys <= kMaxWaves * 128u) {
+        launch_fused_attention<8u, 8u>(a, sink, scores_floats, softmax_scale, stream, stage);
+        return;
+    }
     const uint32_t unit = std::max(a.Q, 1u);
     const size_t fit = scores_floats / (static_cast<size_t>(a.heads) * a.n_keys);
     const uint32_t group = static_cast<uint32_t>(std::min<size_t>(fit, T)) / unit * unit;
     if (group == 0u) throw std::invalid_argument("Hy4Flash ROCm: attention score scratch is too small");
-    const size_t stride = a.kv_rank + a.rope_dim;
     for (uint32_t t0 = 0u; t0 < T; t0 += group) {
         const uint32_t n = std::min(group, T - t0);
-        AttnArgs g = a;
-        g.first_row = t0;
-        g.q_mla += static_cast<size_t>(t0) * a.heads * stride;
-        g.out += static_cast<size_t>(t0) * a.heads * a.kv_rank;
-        g.rows.d_pos += t0;
-        g.rows.d_slot += t0;
-        g.rows.T = static_cast<int>(n);
-        if (g.sparse != nullptr) g.sparse += static_cast<size_t>(t0) * a.sparse_k;
+        const AttnArgs g = rows_from(a, t0, n);
         hipLaunchKernelGGL(mla_score_kernel, dim3(blocks_of(a.n_keys, 32u), blocks_of(a.heads, 32u), n), 32, 0, stream, g);
         stage("attn_score");
         hipLaunchKernelGGL(attn_softmax_kernel, dim3(a.heads, n), 32, 0, stream, g, sink, softmax_scale);
