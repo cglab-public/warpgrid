@@ -444,7 +444,7 @@ public:
     int dspark_swa_window() const noexcept { return 0; }
     int dspark_kv_capacity() const noexcept { return 0; }
     int prefill_mega_chunk_size() const noexcept { return max_chunk; }
-    int vision_patch_size() const noexcept { return 14; }
+    int vision_patch_size() const noexcept { return 16; }
     int vision_merge_size() const noexcept { return 2; }
     void set_common_prefix_pages(int) {}
     void set_next_forward_is_prefill(bool) {}

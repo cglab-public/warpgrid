@@ -52,6 +52,25 @@ struct Hy4RowMap {
     }
 };
 
+/**
+ * Rotary positions per row, `[T, 3]` in time, height, width order. They are separate from the token index that
+ * addresses the KV cache. A null `d_thw` rotates by the token index, which is the text-only path. The interleaved
+ * sections give rotary pair `i` the axis `i % 3` while that axis has pairs left, and time otherwise.
+ */
+struct Hy4RopeRows {
+    const int32_t* d_thw = nullptr;
+    int height_pairs = 10;
+    int width_pairs = 10;
+
+    __device__ __forceinline__ float pos(int t, int pair, float token_pos) const {
+        if (d_thw == nullptr) return token_pos;
+        const int axis = pair % 3;
+        const int pairs = axis == 1 ? height_pairs : width_pairs;
+        const int used = (axis != 0 && pair / 3 < pairs) ? axis : 0;
+        return static_cast<float>(d_thw[static_cast<size_t>(t) * 3 + used]);
+    }
+};
+
 /** Embeds token ids from BF16 table `[V, H]` and replicates across `hc` residual streams `[T, hc, H]`. */
 __global__ void hy4_embed_ihc_kernel(
     const int32_t* __restrict__ tokens,
@@ -582,8 +601,11 @@ __global__ void hy4_engram_gate_add_t1_kernel(
     __nv_bfloat16* __restrict__ hc_res,
     int hc,
     int H,
-    float eps) {
+    float eps,
+    const int32_t* hashes = nullptr,
+    int heads = 0) {
     const int t = blockIdx.x;
+    if (hashes != nullptr && hashes[static_cast<size_t>(t) * heads] < 0) return;
     proj += static_cast<size_t>(t) * (hc + 1) * H;
     hc_res += static_cast<size_t>(t) * hc * H;
     const int d8 = threadIdx.x * 8;
@@ -731,8 +753,11 @@ __global__ void hy4_engram_gate_add_kernel(
     int T,
     int hc,
     int H,
-    float eps) {
+    float eps,
+    const int32_t* hashes = nullptr,
+    int heads = 0) {
     const int t = blockIdx.x;
+    if (hashes != nullptr && hashes[static_cast<size_t>(t) * heads] < 0) return;
     if (t >= T) return;
     const int n_proj = hc + 1;
     const __nv_bfloat16* pt = proj + static_cast<size_t>(t) * n_proj * H;
@@ -870,7 +895,8 @@ __global__ void hy4_mla_prep_kv_rope_kernel(
     int rope_dim,
     float rope_theta,
     float eps,
-    bool rope_interleaved) {
+    bool rope_interleaved,
+    Hy4RopeRows rope = {}) {
     const int t = blockIdx.x;
     if (t >= T) return;
     const int pos_i = rows.pos(t);
@@ -905,7 +931,7 @@ __global__ void hy4_mla_prep_kv_rope_kernel(
     const float pos = static_cast<float>(pos_i);
     for (int i = threadIdx.x; i < half_r; i += blockDim.x) {
         const float freq = powf(rope_theta, -static_cast<float>(2 * i) / static_cast<float>(rope_dim));
-        const float ang = pos * freq;
+        const float ang = rope.pos(t, i, pos) * freq;
         const float c = cosf(ang);
         const float s = sinf(ang);
         const int i0 = rope_interleaved ? (2 * i) : i;
@@ -932,7 +958,8 @@ __global__ void hy4_mla_prep_kv_rope_fp8_kernel(
     int rope_dim,
     float rope_theta,
     float eps,
-    bool rope_interleaved) {
+    bool rope_interleaved,
+    Hy4RopeRows rope = {}) {
     const int t = blockIdx.x;
     if (t >= T) return;
     const int pos_i = rows.pos(t);
@@ -994,7 +1021,7 @@ __global__ void hy4_mla_prep_kv_rope_fp8_kernel(
     float max_pe = 0.0f;
     for (int i = threadIdx.x; i < half_r; i += blockDim.x) {
         const float freq = powf(rope_theta, -static_cast<float>(2 * i) / static_cast<float>(rope_dim));
-        const float ang = pos * freq;
+        const float ang = rope.pos(t, i, pos) * freq;
         const float c = cosf(ang);
         const float s = sinf(ang);
         const int i0 = rope_interleaved ? (2 * i) : i;
@@ -1035,7 +1062,8 @@ __global__ void hy4_mla_q_rope_write_kernel(
     int rope_dim,
     int kv_rank,
     float rope_theta,
-    bool rope_interleaved) {
+    bool rope_interleaved,
+    Hy4RopeRows rope = {}) {
     const int t = blockIdx.y;
     const int h = blockIdx.x;
     if (t >= T || h >= local_heads) return;
@@ -1047,7 +1075,7 @@ __global__ void hy4_mla_q_rope_write_kernel(
     const float pos = static_cast<float>(rows.pos(t));
     for (int i = threadIdx.x; i < half_r; i += blockDim.x) {
         const float freq = powf(rope_theta, -static_cast<float>(2 * i) / static_cast<float>(rope_dim));
-        const float ang = pos * freq;
+        const float ang = rope.pos(t, i, pos) * freq;
         const float c = cosf(ang);
         const float s = sinf(ang);
         const int i0 = rope_interleaved ? (2 * i) : i;
@@ -1071,7 +1099,8 @@ __global__ void hy4_mla_absorb_q_rope_t1_kernel(
     int v_dim,
     int kv_rank,
     float rope_theta,
-    bool rope_interleaved) {
+    bool rope_interleaved,
+    Hy4RopeRows rope = {}) {
     const int tile = blockIdx.x;
     const int t = blockIdx.y;
     const int h = blockIdx.z;
@@ -1132,7 +1161,7 @@ __global__ void hy4_mla_absorb_q_rope_t1_kernel(
         const int i = lane;
         const float pos = static_cast<float>(rows.pos(t));
         const float freq = powf(rope_theta, -static_cast<float>(2 * i) / static_cast<float>(rope_dim));
-        const float ang = pos * freq;
+        const float ang = rope.pos(t, i, pos) * freq;
         const float c = cosf(ang);
         const float s = sinf(ang);
         const int i0 = rope_interleaved ? (2 * i) : i;
