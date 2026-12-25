@@ -357,7 +357,7 @@ void Hy4FlashModel::prefill_attention(int layer, int T, int start_pos, int slot_
         shared.first_position = start_pos;
         shared.first_column = shared.window > 0 ? std::max(0, start_pos + 1 - shared.window) : 0;
         const int columns = start_pos + T - shared.first_column;
-        if (columns > shared_buffers.kv_rows) {
+        if (hy4_cuda::shared_attention_rows(shared_buffers, shape, shared.window, T, columns) < 1) {
             attention_per_token(layer, T, slot_id, d_q_mla, d_attn_lat, nullptr, nullptr, start_pos, nullptr, 0);
             return;
         }

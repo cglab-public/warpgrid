@@ -743,7 +743,7 @@ void test_index_pool_prefill_matches_decode() {
     const C c;
     const int cap = 256;
     const int kPrompt = 2300;
-    const int kEnd = 2324;
+    const int kEnd = kPrompt + kIndexScoreRows + 8;
     const int kGroups = kEnd / C::kRatio;
     const Hy4IndexRope rope{C::kRope, C::kTheta, true};
     Buf<__nv_bfloat16> raw(rand_bf16(static_cast<size_t>(kEnd) * C::kDim, 1.0f)), norm(rand_bf16(C::kDim, 1.0f));
@@ -754,7 +754,7 @@ void test_index_pool_prefill_matches_decode() {
         std::vector<__nv_bfloat16> keys;
         std::vector<int32_t> topk;
     };
-    const auto run = [&](int step, bool packed) {
+    const auto run = [&](int step, bool packed, bool device_pos = false) {
         Buf<__nv_bfloat16> ring(static_cast<size_t>(cap) * C::kDim), pool(pool_n), dq(q);
         Buf<__nv_bfloat16*> ring_t(std::vector<__nv_bfloat16*>{ring.d}), pool_t(std::vector<__nv_bfloat16*>{pool.d});
         Buf<float> scores(static_cast<size_t>(kEnd - kPrompt) * kGroups);
@@ -771,6 +771,9 @@ void test_index_pool_prefill_matches_decode() {
             if (by_row) {
                 rows.d_pos = d_pos.d;
                 rows.d_row_slot = d_slot.d;
+            } else if (device_pos) {
+                rows.start_pos = 0;
+                rows.d_pos = d_pos.d;
             }
             hy4_indexpool_token_k_kernel<<<T, 128>>>(
                 raw.d + static_cast<size_t>(at) * C::kDim, norm.d, ring.d, ring_t.d, T, rows, cap, C::kDim, C::kEps);
@@ -795,6 +798,8 @@ void test_index_pool_prefill_matches_decode() {
         return Out{pool.get(), topk.get()};
     };
     const Out chunk = run(kEnd - kPrompt, false);
+    const Out device = run(kEnd - kPrompt, false, true);
+    check(same_bits(chunk.keys, device.keys) && same_bits(chunk.topk, device.topk), "a position on the GPU selects like one on the host");
     for (const auto& [step, packed, name] : {std::tuple{1, false, "single-token decode"}, std::tuple{5, true, "packed rows"}}) {
         const Out other = run(step, packed);
         check(same_bits(chunk.keys, other.keys), (std::string("index pool keys of a prefill chunk match ") + name).c_str());
@@ -976,6 +981,7 @@ void test_shared_attention_matches_per_token() {
             SharedAttentionBuffers b;
             b.rows = kTokens;
             b.cells = static_cast<size_t>(tokens_at_once) * shape.heads * kv_rows;
+            b.kv_rows = static_cast<int>(kv_rows);
             Buf<__nv_bfloat16> queries(head_rows * shape.stride()), kv(kv_rows * shape.stride()), high(b.cells), low(b.cells);
             Buf<float> row_scale(kv_rows), scores(b.cells), result(head_rows * shape.rank);
             b.queries = queries.d;
@@ -1038,6 +1044,21 @@ void test_device_arena() {
     for (void* p : {a, b, large, rest, full}) arena.free(p);
     arena.reset();
     check(!arena.owns(a) && arena.size() == 0u && cudaPeekAtLastError() == cudaSuccess, "a reset arena is empty");
+}
+
+/** Checks how many rows fit for a window, for a long context and for a buffer that is too small. */
+void test_shared_attention_rows() {
+    const SharedAttentionShape shape{64, 24, 8};
+    SharedAttentionBuffers b;
+    b.cells = size_t{8} << 20u;
+    b.rows = 32;
+    b.kv_rows = 262144;
+    check(shared_attention_rows(b, shape, 512, 2048, 2560) == 32, "a window fits all rows at once");
+    check(shared_attention_rows(b, shape, 0, 2048, 65536) == 2, "a long context fits two rows at once");
+    check(shared_attention_rows(b, shape, 0, 2048, 131072) == 1, "the scores of one row fill the buffer");
+    check(shared_attention_rows(b, shape, 0, 2048, 131073) == 0, "the scores of one row do not fit");
+    b.kv_rows = 2559;
+    check(shared_attention_rows(b, shape, 512, 2048, 2560) == 0, "the KV rows do not fit");
 }
 
 /** Checks that the rows after the last KV row are zero with a factor of 1, whatever an earlier call left there. */
@@ -1136,6 +1157,7 @@ int main() {
     test_index_pool_prefill_matches_decode();
     test_index_pool_selection_consumers();
     test_device_arena();
+    test_shared_attention_rows();
     test_shared_kv_padding();
     test_shared_row_tables();
     test_shared_attention_matches_per_token();

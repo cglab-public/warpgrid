@@ -224,21 +224,29 @@ __global__ void shared_round_kernel(const float* __restrict__ x, __nv_bfloat16* 
     }
 }
 
+/** Returns how many of `tokens` rows the buffers can hold at once for `columns` KV rows, or 0 if not even one fits. */
+inline int shared_attention_rows(
+    const SharedAttentionBuffers& b, SharedAttentionShape shape, int window, int tokens, int columns) {
+    const auto fits = [&](int rows) {
+        const int most = window > 0 ? std::min(columns, window + rows + kSharedColumnStep) : columns;
+        return static_cast<size_t>(rows) * static_cast<size_t>(shape.heads) * static_cast<size_t>(padded_columns(most)) <= b.cells;
+    };
+    if (columns > b.kv_rows) return 0;
+    int rows = std::min(tokens, b.rows);
+    while (rows > 0 && !fits(rows)) rows /= 2;
+    return rows;
+}
+
 /**
  * Attention of `tokens` rows of queries `[tokens, heads, rank + rope]` over the `columns` KV rows in `b.kv` as matrix
  * products of all heads at once. `launch_shared_kv_rows` fills `b.kv`. Works on blocks of tokens that fit in the buffers. Writes
- * `[tokens, heads, rank]` to `out`. Throws when the scores of one token do not fit.
+ * `[tokens, heads, rank]` to `out`. Throws when one token does not fit.
  */
 inline void shared_attention(
     cublasHandle_t blas, cudaStream_t stream, const __nv_bfloat16* q, __nv_bfloat16* out, const float* sink,
     SharedAttentionShape shape, SharedColumns shared, const SharedAttentionBuffers& b, int tokens, int columns, float softmax_scale) {
-    const auto fits = [&](int rows) {
-        const int most = shared.window > 0 ? std::min(columns, shared.window + rows + kSharedColumnStep) : columns;
-        return static_cast<size_t>(rows) * static_cast<size_t>(shape.heads) * static_cast<size_t>(padded_columns(most)) <= b.cells;
-    };
-    int step = std::min(tokens, b.rows);
-    while (step > 0 && !fits(step)) step /= 2;
-    if (step < 1) throw std::runtime_error("shared_attention: the scores of one token do not fit in the buffers");
+    const int step = shared_attention_rows(b, shape, shared.window, tokens, columns);
+    if (step < 1) throw std::runtime_error("shared_attention: one token does not fit in the buffers");
     const auto check = [](cublasStatus_t s) {
         if (s != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("shared_attention: cuBLAS error " + std::to_string(static_cast<int>(s)));
     };

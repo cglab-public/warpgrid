@@ -42,10 +42,11 @@ struct Hy4RowMap {
     int start_pos = 0;
     const int32_t* d_pos = nullptr;
     const int32_t* d_row_slot = nullptr;
+    int first_row = 0;
 
     __device__ __forceinline__ int pos(int t) const {
         if (d_row_slot != nullptr) return d_pos[t];
-        return (d_pos != nullptr ? d_pos[0] : start_pos) + t;
+        return (d_pos != nullptr ? d_pos[0] : start_pos) + first_row + t;
     }
     template <typename P>
     __device__ __forceinline__ P* cache(P* single, P* const* by_slot, int t) const {
@@ -2328,7 +2329,7 @@ inline void launch_hy4_indexpool_topk(
             part.d_pos += t;
             part.d_row_slot += t;
         } else {
-            part.start_pos += t;
+            part.first_row += t;
         }
         const size_t heads = static_cast<size_t>(t) * n_idx_heads;
         hy4_indexpool_score_kernel<<<dim3(max(1, (end_pos / R + 255) / 256), n), 256, 0, stream>>>(

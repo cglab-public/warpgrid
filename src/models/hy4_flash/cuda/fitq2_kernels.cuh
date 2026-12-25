@@ -6,6 +6,7 @@
 #include "models/hy4_flash/fitq2_layout.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -587,9 +588,18 @@ inline constexpr uint32_t fitq2_product_rows(uint32_t cols) {
     return cols <= 4096u ? 512u : 2048u;
 }
 
+/** Reports once per process that prompt projections use the slower tiled kernel, and why. */
+inline void report_fitq2_product_fallback(const char* reason) {
+    static std::once_flag reported;
+    std::call_once(reported, [reason] {
+        std::fprintf(stderr, "[hy4_flash] warning: %s, prompts are read with a slower kernel\n", reason);
+    });
+}
+
 /**
- * Computes `y = x @ W^T` for many tokens in BF16 with cuBLAS. `x_rot` holds `[tokens, cols]` BF16 values. Returns false,
- * without any work, for a code without a decoder here and when the stream records a graph, which cuBLAS cannot do.
+ * Computes `y = x @ W^T` for many tokens in BF16 with cuBLAS. `x_rot` holds `[tokens, cols]` BF16 values. Returns false
+ * when the caller has to use its own kernel: for a code without a decoder here, while the stream records a graph, which
+ * cuBLAS cannot do, and when cuBLAS or its memory is not available.
  */
 inline bool launch_fitq2_matrix_product(
     const __nv_bfloat16* x, const Fitq2MatrixView& w, __nv_bfloat16* x_rot, __nv_bfloat16* y, uint32_t tokens,
@@ -604,7 +614,8 @@ inline bool launch_fitq2_matrix_product(
     __nv_bfloat16* weights = nullptr;
     if (!cache.acquire(static_cast<size_t>(step) * w.cols, stream, handle, weights) ||
         cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS) {
-        throw std::runtime_error("Hy4Flash FITQ 2.0: cannot prepare a matrix product");
+        report_fitq2_product_fallback("cuBLAS or the memory for a FITQ 2.0 matrix product is not available");
+        return false;
     }
     cuda_quant::launch_fwht_rot<true, true, false>(x, w.in_signs, x_rot, tokens, w.cols, std::max(1u, w.rot_in), stream);
     const float one = 1.0f;
@@ -625,7 +636,8 @@ inline bool launch_fitq2_matrix_product(
     });
     cache.mark_done(stream);
     if (status != CUBLAS_STATUS_SUCCESS) {
-        throw std::runtime_error("Hy4Flash FITQ 2.0: matrix product failed with cuBLAS status " + std::to_string(status));
+        report_fitq2_product_fallback("a FITQ 2.0 matrix product failed in cuBLAS");
+        return false;
     }
     fitq2_cuda_check(cudaGetLastError(), "matrix product launch");
     return true;
