@@ -152,6 +152,8 @@ public:
     /** Receives the BF16 hyper-connection streams `[rows, hc, hidden]` after each decoder layer of every pass. */
     using LayerSink = std::function<void(int layer, int rows, const uint16_t* streams)>;
     void set_layer_sink(LayerSink sink);
+    /** Returns the `[rows, experts per token]` expert ids that the last MoE layer to run chose. Valid inside a layer sink. */
+    std::vector<int32_t> routed_experts(int rows) const;
 
     void reset_profile() override;
     void print_profile() const override;

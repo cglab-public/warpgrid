@@ -1,5 +1,6 @@
 #include "models/hy4_flash/dfly_reference.hpp"
 #include "models/hy4_flash/reference.hpp"
+#include "hy4_indexpool_golden.hpp"
 #include <functional>
 #include <limits>
 #include <set>
@@ -789,6 +790,104 @@ static void test_indexpool_topk_select_full_context() {
     }
 }
 
+/** Runs the IndexPool kernels on the inputs of the upstream golden run and compares keys, query and selection. */
+static void test_indexpool_matches_upstream() {
+    namespace gold = hy4_indexpool_golden;
+    const int T = gold::kTokens, W = gold::kWidth, H = gold::kHeads, D = gold::kDim, R = gold::kRatio, groups = T / R;
+    const auto random = [](uint64_t seed, int n) {
+        std::vector<float> v(static_cast<size_t>(n));
+        for (auto& x : v) {
+            seed = seed * 48271u % 2147483647u;
+            x = static_cast<float>((static_cast<int>(seed % 2001u) - 1000) / 1000.0);
+        }
+        return v;
+    };
+    const auto project = [&](const std::vector<float>& w, const std::vector<float>& x, int rows) {
+        Bf16Tensor y;
+        for (int t = 0; t < T; ++t) {
+            for (int r = 0; r < rows; ++r) {
+                double acc = 0.0;
+                for (int c = 0; c < W; ++c) acc += static_cast<double>(w[static_cast<size_t>(r * W + c)]) * x[static_cast<size_t>(t * W + c)];
+                y.bf.push_back(f32_to_bf16(static_cast<float>(acc)));
+                y.f.push_back(bf16_to_f32(y.bf.back()));
+            }
+        }
+        return y;
+    };
+    const auto rounded = [](const std::vector<float>& v) {
+        std::vector<uint16_t> out;
+        for (const float x : v) out.push_back(f32_to_bf16(x));
+        return out;
+    };
+    auto head_w = random(4, H * W), gate_w = random(6, D * D), hidden = random(9, T * W);
+    for (auto& x : head_w) x = std::fabs(x);
+    for (auto& x : hidden) x = std::fabs(x);
+    for (auto& x : gate_w) x *= 0.1f;
+    const Bf16Tensor raw_k = project(random(2, D * W), hidden, D), raw_q = project(random(1, H * D * W), random(10, T * W), H * D);
+    const Bf16Tensor weights = project(head_w, hidden, H);
+    auto p_token = g_ctx.pso("hy4_indexpool_token_k_bf16"), p_pool = g_ctx.pso("hy4_indexpool_gated_pool_bf16");
+    auto p_rope = g_ctx.pso("hy4_indexpool_q_rope_bf16"), p_score = g_ctx.pso("hy4_indexpool_score_f32");
+    auto p_select = g_ctx.pso("hy4_indexpool_topk_select");
+    EXPECT_TRUE(p_token != nil && p_pool != nil && p_rope != nil && p_score != nil && p_select != nil);
+    const uint32_t ut = static_cast<uint32_t>(T), uh = static_cast<uint32_t>(H), ud = static_cast<uint32_t>(D), ur = static_cast<uint32_t>(R);
+    const uint32_t ug = static_cast<uint32_t>(groups), rope_dim = static_cast<uint32_t>(gold::kRopeDim), budget = static_cast<uint32_t>(gold::kBudget);
+    int swapped = 0;
+    for (const bool shifted : {false, true}) {
+        std::vector<int32_t> pos(static_cast<size_t>(T)), slot(static_cast<size_t>(T), 0), thw, group_thw;
+        std::iota(pos.begin(), pos.end(), 0);
+        const auto rope_pos = [shifted](int t) { return shifted && t >= 21 ? t + 3001 : t; };
+        for (int t = 0; t < T; ++t) {
+            thw.insert(thw.end(), 3u, rope_pos(t));
+            group_thw.insert(group_thw.end(), 3u, rope_pos(t / R * R));
+        }
+        auto b_pos = to_buffer(pos), b_slot = to_buffer(slot), b_freq = to_buffer(rope_inv_freq(gold::kTheta, gold::kRopeDim));
+        auto b_axes = to_buffer(rope_pair_axes()), b_q = raw_q.buffer();
+        auto b_ring = g_ctx.buf(static_cast<size_t>(T * D) * 2u), b_pool = g_ctx.buf(static_cast<size_t>(groups * D) * 2u);
+        auto b_scores = g_ctx.buf(static_cast<size_t>(T * groups) * 4u), b_out = g_ctx.buf(static_cast<size_t>(T) * budget * 4u);
+        EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+            encode(enc, p_token, {raw_k.buffer(), to_buffer(rounded(random(3, D))), b_pos, b_slot, b_ring},
+                   IdxTokenParams{ut, ud, ut, gold::kEps}, MTLSizeMake(ut, 1, 1), 32);
+            encode(enc, p_pool, {b_ring, to_buffer(random(5, D * D)), to_buffer(gate_w), to_buffer(random(7, R * D)), to_buffer(random(8, D)),
+                                 b_freq, b_axes, to_buffer(group_thw), b_pos, b_slot, b_pool},
+                   IdxPoolParams{ut, ur, ud, rope_dim, ut, ug, gold::kEps}, MTLSizeMake(ut, 1, 1), 128);
+            encode(enc, p_rope, {b_q, b_freq, b_axes, to_buffer(thw)}, IdxRopeParams{ut, uh, ud, rope_dim}, MTLSizeMake(uh, ut, 1), 32);
+            encode(enc, p_score, {b_q, weights.buffer(), b_pool, b_pos, b_slot, b_scores}, IdxScoreParams{ut, uh, ud, ur, ug}, MTLSizeMake(1, ut, 1), 256);
+        }));
+        const std::vector<float> scores = read_f32(b_scores, static_cast<size_t>(T * groups));
+        EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+            encode(enc, p_select, {b_scores, b_pos, b_out}, IdxTopkParams{ut, ur, budget, ug}, MTLSizeMake(ut, 1, 1),
+                   p_select.maxTotalThreadsPerThreadgroup);
+        }));
+        const std::vector<float> keys = read_bf16(b_pool, static_cast<size_t>(groups * D)), q = read_bf16(b_q, static_cast<size_t>(T * H * D));
+        for (int i = 0; i < 3; ++i) {
+            EXPECT_TRUE(rel_l2(&keys[static_cast<size_t>(gold::kGroups[i] * D)], (shifted ? gold::kShiftedKeys : gold::kTextKeys) + i * D, static_cast<size_t>(D)) < 2.0 * kBf16Tol);
+        }
+        EXPECT_TRUE(rel_l2(&q[static_cast<size_t>((T - 1) * H * D)], shifted ? gold::kShiftedQuery : gold::kTextQuery, static_cast<size_t>(D)) < kBf16Tol);
+        const int32_t* ids = static_cast<const int32_t*>(b_out.contents);
+        for (int t = 0; t < T; ++t) {
+            const auto set_of = [&](const int32_t* row) {
+                std::vector<int32_t> v(row, row + budget);
+                v.erase(std::remove(v.begin(), v.end(), -1), v.end());
+                std::sort(v.begin(), v.end());
+                return v;
+            };
+            const auto got = set_of(ids + static_cast<size_t>(t) * budget), want = set_of((shifted ? gold::kShiftedIndices : gold::kTextIndices)[t]);
+            if (got == want) continue;
+            std::vector<int32_t> added, missed;
+            std::set_difference(got.begin(), got.end(), want.begin(), want.end(), std::back_inserter(added));
+            std::set_difference(want.begin(), want.end(), got.begin(), got.end(), std::back_inserter(missed));
+            EXPECT_TRUE(added.size() == static_cast<size_t>(R) && missed.size() == added.size());
+            if (added.empty() || missed.empty()) continue;
+            const float* row = &scores[static_cast<size_t>(t * groups)];
+            const float a = row[added.front() / R], b = row[missed.front() / R];
+            EXPECT_TRUE(added.front() / R != t / R && missed.front() / R != t / R && std::fabs(a - b) <= std::max(std::fabs(a), std::fabs(b)) / 128.0f);
+            ++swapped;
+        }
+    }
+    printf("  IndexPool: %d of %d selections swap two groups within two BF16 roundings\n", swapped, 2 * T);
+    EXPECT_TRUE(swapped <= 3);
+}
+
 static void test_latent_moe_route() {
     Rng rng(23);
     const int T = 3, E = 512, K = 16;
@@ -1249,6 +1348,7 @@ static void run_all() {
     run_test("hy4_metal_indexpool_query_rope", test_indexpool_query_rope);
     run_test("hy4_metal_indexpool_score", test_indexpool_score);
     run_test("hy4_metal_indexpool_topk_select_full_context", test_indexpool_topk_select_full_context);
+    run_test("hy4_metal_indexpool_matches_upstream", test_indexpool_matches_upstream);
     run_test("hy4_metal_latent_moe_route", test_latent_moe_route);
     run_test("hy4_metal_fitq2_moe_clamped_swiglu_parity", test_fitq2_moe_clamped_swiglu_parity);
     run_test("hy4_metal_fitq2_moe_down_per_expert_matches_fused", test_fitq2_moe_down_per_expert_matches_fused);

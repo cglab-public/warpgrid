@@ -502,11 +502,17 @@ struct Hy4FlashModel::Impl {
         run(pso("hy4_f32_to_bf16"), {b_tilde, y}, SizeParams{static_cast<uint32_t>(values)}, g((values / 4u + 255u) / 256u), 256);
     }
 
-    /** Multiplies `M` BF16 rows by a BF16 matrix `[N, K]`. */
+    /** Multiplies `M` BF16 rows by a BF16 matrix `[N, K]`. Up to `kMaxRows` rows, a row gets the same bits for every `M`. */
     void dense(id<MTLBuffer> w, int M, int N, int K, Buf x, Buf y, bool f32 = false) {
         const NcLinearParams p{u(M), u(N), u(K), f32 ? 1u : 0u, 0u, 0.0f};
-        if (M <= kSmallRows) {
-            run(pso("nc_bf16_linear_small_t"), {x, w, y, y}, p, g((static_cast<size_t>(N) + 3u) / 4u), 128);
+        if (M <= kMaxRows) {
+            const size_t elem = f32 ? sizeof(float) : sizeof(uint16_t);
+            for (int m = 0; m < M; m += kSmallRows) {
+                const Buf in(x.b, x.off + static_cast<size_t>(m) * static_cast<size_t>(K) * 2u);
+                const Buf out(y.b, y.off + static_cast<size_t>(m) * static_cast<size_t>(N) * elem);
+                run(pso("nc_bf16_linear_small_t"), {in, w, out, out},
+                    NcLinearParams{u(std::min(kSmallRows, M - m)), u(N), u(K), f32 ? 1u : 0u, 0u, 0.0f}, g((static_cast<size_t>(N) + 3u) / 4u), 128);
+            }
         } else {
             run(pso("nc_bf16_gemm_mpp64"), {x, w, y, y}, p,
                 g((static_cast<size_t>(N) + 63u) / 64u, (static_cast<size_t>(M) + 31u) / 32u), 128);
@@ -1956,6 +1962,11 @@ void Hy4FlashModel::draft_tokens(
     int32_t anchor_tok, int anchor_pos, int k, int32_t* h_out_drafts, int slot_id,
     const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
     draft_tokens_batch(&anchor_tok, &anchor_pos, &slot_id, 1, k, h_out_drafts, sel_params, h_out_q);
+}
+
+std::vector<int32_t> Hy4FlashModel::routed_experts(int rows) const {
+    const int32_t* ids = static_cast<const int32_t*>(impl->b_ids.contents);
+    return {ids, ids + static_cast<ptrdiff_t>(rows) * cfg.num_experts_per_tok};
 }
 
 void Hy4FlashModel::set_layer_sink(LayerSink sink) { impl->layer_sink = std::move(sink); }

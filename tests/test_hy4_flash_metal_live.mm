@@ -107,7 +107,7 @@ void check_vision(ink::Hy4FlashModel& model, const std::string& dir) {
     }
 }
 
-/** Decodes `ids` token by token from `first`, then checks that prefill in several step sizes gives the same last logits. */
+/** Decodes `ids` token by token from `first`, then checks that prefill in several step sizes gives close last logits. */
 void check_prefill(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, int first) {
     const int n = static_cast<int>(ids.size());
     std::vector<float> logits, other;
@@ -129,8 +129,23 @@ void check_prefill(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, i
         for (int at = 0; at < n; at += step) model.forward_logits(ids.data() + at, std::min(step, n - at), at, other, 1);
         const double err = relative_error(other, logits);
         char line[160];
-        snprintf(line, sizeof(line), "prefill of %d tokens in steps of %d against decode: relative error %.4f", n, step, err);
+        snprintf(line, sizeof(line), "prefill of %d tokens in steps of %d against decode: relative error %.2e", n, step, err);
         check(err < 0.12 && ink::argmax_token(other.data(), static_cast<int>(other.size())) == ink::argmax_token(logits.data(), static_cast<int>(logits.size())), line);
+    }
+}
+
+/** Checks that a row gets the same logits, bit for bit, whether it runs alone or in a pass of up to 16 rows. */
+void check_row_counts(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids) {
+    const int n = static_cast<int>(ids.size());
+    std::vector<float> want, got;
+    model.reset_cache(0);
+    for (int at = 0; at < n; ++at) model.forward_logits(ids.data() + at, 1, at, want, 0);
+    for (const int step : {2, 5, 8, 9, 16}) {
+        model.reset_cache(1);
+        for (int at = 0; at < n; at += step) model.forward_logits(ids.data() + at, std::min(step, n - at), at, got, 1);
+        char line[160];
+        snprintf(line, sizeof(line), "%d tokens in passes of %d rows against single rows: relative error %.2e", n, step, relative_error(got, want));
+        check(got == want, line);
     }
 }
 
@@ -276,6 +291,52 @@ double check_drafting(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids
     return mean;
 }
 
+/** Prints how many distinct experts eight consecutive tokens use per MoE layer, and the wall time of draft and verify steps. */
+void measure_steps(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids, int prompt) {
+    const int n = static_cast<int>(ids.size()), T = 8;
+    if (n < prompt + 3 * T) return;
+    std::vector<double> distinct(static_cast<size_t>(model.cfg.num_hidden_layers), 0.0);
+    std::vector<int32_t> out(static_cast<size_t>(T));
+    int passes = 0;
+    model.reset_cache(0);
+    model.forward_and_greedy(ids.data(), prompt, 0, 0);
+    model.set_layer_sink([&](int layer, int rows, const uint16_t*) {
+        if (model.cfg.is_dense_layer(layer)) return;
+        std::vector<int32_t> used = model.routed_experts(rows);
+        std::sort(used.begin(), used.end());
+        distinct[static_cast<size_t>(layer)] += static_cast<double>(std::unique(used.begin(), used.end()) - used.begin());
+    });
+    for (int at = prompt; at + T <= n; at += T, ++passes) model.forward_verify_greedy(ids.data() + at, T, at, out.data(), 0);
+    model.set_layer_sink({});
+    std::string line;
+    double sum = 0.0;
+    int layers = 0;
+    for (size_t l = 0; l < distinct.size(); ++l) {
+        if (model.cfg.is_dense_layer(static_cast<int>(l))) continue;
+        char item[32];
+        snprintf(item, sizeof(item), " %.0f", distinct[l] / passes);
+        line += item;
+        sum += distinct[l] / passes;
+        ++layers;
+    }
+    printf("distinct experts of %d in %d passes of %d tokens: mean %.1f; by layer:%s\n", T * model.cfg.num_experts_per_tok, passes, T, sum / layers, line.c_str());
+    const auto median_ms = [&](const auto& step) {
+        std::vector<double> ms;
+        for (int i = 0; i < 15; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            step(prompt + i);
+            ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        std::sort(ms.begin(), ms.end());
+        return ms[ms.size() / 2];
+    };
+    for (int t = 1; t <= T; ++t) {
+        const double verify = median_ms([&](int at) { model.forward_verify_greedy(ids.data() + at, t, at, out.data(), 0); });
+        const double draft = t == 1 ? 0.0 : median_ms([&](int at) { model.draft_tokens(ids[static_cast<size_t>(at)], at, t - 1, out.data(), 0); });
+        printf("step time: verify of %d tokens %.1f ms, draft of %d tokens %.1f ms\n", t, verify, t - 1, draft);
+    }
+}
+
 /** Prints the GPU time per stage of passes over one and over eight tokens. */
 void profile_steps(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids) {
     const int first = static_cast<int>(ids.size()) / 2;
@@ -302,8 +363,9 @@ void profile_steps(ink::Hy4FlashModel& model, const std::vector<int32_t>& ids) {
  * directory of vision reference files, `WARPGRID_HY4_CHATS` a directory of chat requests, `WARPGRID_HY4_TEXT` a text
  * file to score, `WARPGRID_HY4_ANSWERS` an output directory for token ids and top-10 logits of each answer, and
  * `WARPGRID_HY4_TRACE` an output directory for layer traces of the first chat, in one pass and in passes of 8 tokens, and of 3000 tokens of the text.
- * `WARPGRID_HY4_KV=bf16` stores the KV cache in BF16 and `WARPGRID_HY4_DRAFT` repeats each answer with drafting.
- * `WARPGRID_HY4_STAGES` prints GPU stage times. Unset paths skip their checks.
+ * `WARPGRID_HY4_KV=bf16` stores the KV cache in BF16 and `WARPGRID_HY4_DRAFT` repeats each answer with drafting
+ * (`fresh`: also from a new prefill at every step).
+ * `WARPGRID_HY4_STAGES` prints GPU stage times, step times and expert counts. Unset paths skip their checks.
  */
 int main() {
     const std::string dir = env("WARPGRID_HY4_MODEL"), refs = env("WARPGRID_HY4_VIT_REF"), chats = env("WARPGRID_HY4_CHATS");
@@ -328,9 +390,12 @@ int main() {
                 const auto ids = answer(model, tok, path, 400, env("WARPGRID_HY4_ANSWERS"));
                 if (drafting) {
                     const int prompt = static_cast<int>(tok.encode_chat(json::parse(read_file(path))).size());
-                    for (const bool fresh : {false, true}) check_drafting(model, ids, prompt, fresh);
+                    check_drafting(model, ids, prompt, false);
+                    if (env("WARPGRID_HY4_DRAFT") == "fresh") check_drafting(model, ids, prompt, true);
+                    if (!env("WARPGRID_HY4_STAGES").empty()) measure_steps(model, ids, prompt);
                 }
                 if (first && !env("WARPGRID_HY4_STAGES").empty()) profile_steps(model, ids);
+                if (first) check_row_counts(model, ids);
                 if (first) check_prefill(model, ids, static_cast<int>(ids.size()) / 2);
                 if (first && !trace_dir.empty()) {
                     trace(model, ids, fs::path(trace_dir) / "chat", model.max_chunk);
