@@ -449,11 +449,23 @@ void Hy4FlashModel::run_forward_chunk(
 
         const size_t tbl_off = static_cast<size_t>(l) * static_cast<size_t>(max_slots);
         __nv_bfloat16* const* kv_by_slot = d_kv_by_slot + tbl_off;
+        uint8_t* const* kv_fp8_by_slot = d_kv_fp8_by_slot + tbl_off;
+        float* const* kv_scale_by_slot = d_kv_scale_by_slot + tbl_off;
+        const int kv_cap = layer_kv_cap[static_cast<size_t>(l)];
+        const bool use_fp8_kv = layer_uses_fp8_kv(l);
         const float rope_theta = cfg.rope_theta_for_layer(l);
         const bool rope_interleaved = cfg.mrope_interleaved;
-        hy4_cuda::hy4_mla_prep_kv_rope_kernel<<<T, 256, 0, stream>>>(
-            d_kv_a, lw.kv_a_layernorm, slot.kv_cache[static_cast<size_t>(l)], kv_by_slot,
-            T, rows, kv_rank, rope_dim, rope_theta, cfg.rms_norm_eps, rope_interleaved);
+        if (use_fp8_kv) {
+            hy4_cuda::hy4_mla_prep_kv_rope_fp8_kernel<<<T, 256, 0, stream>>>(
+                d_kv_a, lw.kv_a_layernorm,
+                slot.kv_cache_fp8[static_cast<size_t>(l)], kv_fp8_by_slot,
+                slot.kv_scale[static_cast<size_t>(l)], kv_scale_by_slot,
+                T, rows, kv_cap, kv_rank, rope_dim, rope_theta, cfg.rms_norm_eps, rope_interleaved);
+        } else {
+            hy4_cuda::hy4_mla_prep_kv_rope_kernel<<<T, 256, 0, stream>>>(
+                d_kv_a, lw.kv_a_layernorm, slot.kv_cache[static_cast<size_t>(l)], kv_by_slot,
+                T, rows, kv_cap, kv_rank, rope_dim, rope_theta, cfg.rms_norm_eps, rope_interleaved);
+        }
 
         if ((T == 1 || packed) && kv_rank == 512 && rope_dim == 64) {
             const dim3 agrid(2, T, lw.local_heads);
@@ -501,20 +513,20 @@ void Hy4FlashModel::run_forward_chunk(
             if (!fused_idx_k) linear_proj(T, d_norm, lw.idx_token_k_proj, d_idx_k);
             hy4_cuda::hy4_indexpool_token_k_kernel<<<T, 128, 0, stream>>>(
                 d_idx_k, lw.idx_token_k_norm, slot.idx_token_k_cache[static_cast<size_t>(l)], idx_token_k_by_slot,
-                T, rows, D_idx, cfg.rms_norm_eps);
+                T, rows, idx_token_k_cap, D_idx, cfg.rms_norm_eps);
             if (d_pos_ptr == nullptr) {
                 const int g_start = start_pos / R;
                 const int g_end = (start_pos + T) / R;
                 if (packed) {
                     hy4_cuda::hy4_indexpool_gated_pool_rows_kernel<<<T, D_idx, 0, stream>>>(
                         idx_token_k_by_slot, lw.idx_kv_proj, lw.idx_kg_proj, lw.idx_ape, lw.idx_key_norm,
-                        idx_pool_k_by_slot, rows, T, R, D_idx, cfg.rms_norm_eps);
+                        idx_pool_k_by_slot, rows, T, idx_token_k_cap, R, D_idx, cfg.rms_norm_eps);
                 } else if (g_end > g_start) {
                     hy4_cuda::hy4_indexpool_gated_pool_kernel<<<g_end - g_start, D_idx, 0, stream>>>(
                         slot.idx_token_k_cache[static_cast<size_t>(l)],
                         lw.idx_kv_proj, lw.idx_kg_proj, lw.idx_ape, lw.idx_key_norm,
                         slot.idx_pool_k_cache[static_cast<size_t>(l)],
-                        g_start, g_end - g_start, R, D_idx, cfg.rms_norm_eps);
+                        g_start, g_end - g_start, idx_token_k_cap, R, D_idx, cfg.rms_norm_eps);
                 }
                 if (end_pos > cfg.compressed_indexer_candidate_topk) {
                     linear_proj(T, d_q_a_norm, lw.idx_q_proj, d_idx_q);
@@ -538,62 +550,104 @@ void Hy4FlashModel::run_forward_chunk(
 
         {
             const int sw = lw.is_swa ? cfg.sliding_window : 0;
-            const int kv_len = start_pos + T;
-            const size_t score_elems = static_cast<size_t>(lw.local_heads) * static_cast<size_t>(T) * static_cast<size_t>(kv_len);
+            const int kv_stride = kv_rank + rope_dim;
+            const int win_start = (sw > 0 && start_pos + 1 > sw) ? (start_pos + 1 - sw) : 0;
+            const int win_len = (start_pos + T) - win_start;
+            const size_t score_elems = static_cast<size_t>(lw.local_heads) * static_cast<size_t>(T) * static_cast<size_t>(win_len);
+            const bool ring_wraps = (!use_fp8_kv && kv_cap < max_seq_len && ((win_start % kv_cap) + win_len > kv_cap));
+            const bool needs_scratch = use_fp8_kv || ring_wraps;
             if ((T == 1 || packed) && kv_rank == 512 && rope_dim == 64) {
-                hy4_cuda::hy4_mla_attn_decode_t1_kernel<<<dim3(lw.local_heads, T), 256, 0, stream>>>(
-                    d_q_mla, slot.kv_cache[static_cast<size_t>(l)], kv_by_slot, lw.learnable_sink,
-                    sparse_ptr, d_attn_lat, lw.local_heads, rows,
-                    sw, sparse_k, cfg.attention_softmax_scale(l));
+                if (use_fp8_kv) {
+                    hy4_cuda::hy4_mla_attn_decode_t1_fp8_kernel<<<dim3(lw.local_heads, T), 256, 0, stream>>>(
+                        d_q_mla, slot.kv_cache_fp8[static_cast<size_t>(l)], kv_fp8_by_slot,
+                        slot.kv_scale[static_cast<size_t>(l)], kv_scale_by_slot,
+                        lw.learnable_sink, sparse_ptr, d_attn_lat, lw.local_heads, rows,
+                        kv_cap, sw, sparse_k, cfg.attention_softmax_scale(l));
+                } else {
+                    hy4_cuda::hy4_mla_attn_decode_t1_kernel<<<dim3(lw.local_heads, T), 256, 0, stream>>>(
+                        d_q_mla, slot.kv_cache[static_cast<size_t>(l)], kv_by_slot, lw.learnable_sink,
+                        sparse_ptr, d_attn_lat, lw.local_heads, rows,
+                        kv_cap, sw, sparse_k, cfg.attention_softmax_scale(l));
+                }
             } else if (T > 1 && !packed && sparse_ptr == nullptr && d_pos_ptr == nullptr &&
-                       score_elems <= attn_scores_elems && score_elems <= fp8_deq_elems) {
+                       score_elems <= attn_scores_elems && score_elems <= fp8_deq_elems &&
+                       (!needs_scratch || win_len <= kv_prefill_scratch_rows)) {
                 const float alpha = 1.0f;
                 const float beta = 0.0f;
-                const int kv_stride = kv_rank + rope_dim;
+                const __nv_bfloat16* kv_mat = nullptr;
+                if (use_fp8_kv) {
+                    hy4_cuda::hy4_mla_dequant_kv_fp8_to_bf16_kernel<<<win_len, 256, 0, stream>>>(
+                        slot.kv_cache_fp8[static_cast<size_t>(l)], slot.kv_scale[static_cast<size_t>(l)],
+                        d_kv_prefill_scratch, win_start, win_len, kv_cap, kv_rank, rope_dim);
+                    kv_mat = d_kv_prefill_scratch;
+                } else if (ring_wraps) {
+                    hy4_cuda::hy4_mla_gather_ring_bf16_kernel<<<win_len, 256, 0, stream>>>(
+                        slot.kv_cache[static_cast<size_t>(l)], d_kv_prefill_scratch,
+                        win_start, win_len, kv_cap, kv_stride);
+                    kv_mat = d_kv_prefill_scratch;
+                } else {
+                    const int phys_start = (kv_cap > 0) ? (win_start % kv_cap) : win_start;
+                    kv_mat = slot.kv_cache[static_cast<size_t>(l)] + static_cast<size_t>(phys_start) * kv_stride;
+                }
                 hy4_cublas_check(
                     cublasGemmStridedBatchedEx(
                         cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                        kv_len, T, kv_stride,
+                        win_len, T, kv_stride,
                         &alpha,
-                        slot.kv_cache[static_cast<size_t>(l)], CUDA_R_16BF, kv_stride, 0,
+                        kv_mat, CUDA_R_16BF, kv_stride, 0,
                         d_q_mla, CUDA_R_16BF, lw.local_heads * kv_stride, static_cast<long long>(kv_stride),
                         &beta,
-                        d_attn_scores_f32, CUDA_R_32F, kv_len, static_cast<long long>(T) * kv_len,
+                        d_attn_scores_f32, CUDA_R_32F, win_len, static_cast<long long>(T) * win_len,
                         lw.local_heads,
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                     "mla_prefill_qk");
                 const dim3 smgrid(T, lw.local_heads);
                 hy4_cuda::hy4_mla_prefill_softmax_kernel<<<smgrid, 256, 0, stream>>>(
                     d_attn_scores_f32, lw.learnable_sink, d_fp8_deq,
-                    lw.local_heads, T, start_pos, kv_len, sw, cfg.attention_softmax_scale(l));
+                    lw.local_heads, T, start_pos, win_start, win_len, sw, cfg.attention_softmax_scale(l));
                 hy4_cublas_check(
                     cublasGemmStridedBatchedEx(
                         cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                        kv_rank, T, kv_len,
+                        kv_rank, T, win_len,
                         &alpha,
-                        slot.kv_cache[static_cast<size_t>(l)], CUDA_R_16BF, kv_stride, 0,
-                        d_fp8_deq, CUDA_R_16BF, kv_len, static_cast<long long>(T) * kv_len,
+                        kv_mat, CUDA_R_16BF, kv_stride, 0,
+                        d_fp8_deq, CUDA_R_16BF, win_len, static_cast<long long>(T) * win_len,
                         &beta,
                         d_attn_lat, CUDA_R_16BF, lw.local_heads * kv_rank, static_cast<long long>(kv_rank),
                         lw.local_heads,
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                     "mla_prefill_pv");
-            } else if (T >= 2 && T <= 8 && !packed && sparse_ptr == nullptr && kv_rank <= 512 && (kv_rank + rope_dim) <= 768) {
-                const size_t smem_q = static_cast<size_t>(T) * (kv_rank + rope_dim) * sizeof(__nv_bfloat16);
+            } else if (T >= 2 && T <= 8 && !packed && sparse_ptr == nullptr && kv_rank <= 512 && kv_stride <= 768) {
+                const size_t smem_q = static_cast<size_t>(T) * kv_stride * sizeof(__nv_bfloat16);
                 auto launch_attn = [&](auto tag) {
                     constexpr int kT = decltype(tag)::value;
-                    hy4_cuda::hy4_mla_attn_batch_kernel<kT><<<lw.local_heads, 256, smem_q, stream>>>(
-                        d_q_mla, slot.kv_cache[static_cast<size_t>(l)], lw.learnable_sink,
-                        d_attn_lat, lw.local_heads, start_pos, d_pos_ptr,
-                        kv_rank, rope_dim, sw, cfg.attention_softmax_scale(l));
+                    if (use_fp8_kv) {
+                        hy4_cuda::hy4_mla_attn_batch_fp8_kernel<kT><<<lw.local_heads, 256, smem_q, stream>>>(
+                            d_q_mla, slot.kv_cache_fp8[static_cast<size_t>(l)], slot.kv_scale[static_cast<size_t>(l)],
+                            lw.learnable_sink, d_attn_lat, lw.local_heads, start_pos, d_pos_ptr,
+                            kv_cap, kv_rank, rope_dim, sw, cfg.attention_softmax_scale(l));
+                    } else {
+                        hy4_cuda::hy4_mla_attn_batch_kernel<kT><<<lw.local_heads, 256, smem_q, stream>>>(
+                            d_q_mla, slot.kv_cache[static_cast<size_t>(l)], lw.learnable_sink,
+                            d_attn_lat, lw.local_heads, start_pos, d_pos_ptr,
+                            kv_cap, kv_rank, rope_dim, sw, cfg.attention_softmax_scale(l));
+                    }
                 };
                 hy4_cuda::hy4_dispatch_rows(T, launch_attn);
             } else {
                 const dim3 atgrid(lw.local_heads, T);
-                hy4_cuda::hy4_mla_attn_kernel<<<atgrid, 256, 0, stream>>>(
-                    d_q_mla, slot.kv_cache[static_cast<size_t>(l)], kv_by_slot, lw.learnable_sink,
-                    sparse_ptr, d_attn_lat, T, lw.local_heads, rows,
-                    kv_rank, rope_dim, sw, sparse_k, cfg.attention_softmax_scale(l));
+                if (use_fp8_kv) {
+                    hy4_cuda::hy4_mla_attn_fp8_kernel<<<atgrid, 256, 0, stream>>>(
+                        d_q_mla, slot.kv_cache_fp8[static_cast<size_t>(l)], kv_fp8_by_slot,
+                        slot.kv_scale[static_cast<size_t>(l)], kv_scale_by_slot, lw.learnable_sink,
+                        sparse_ptr, d_attn_lat, T, lw.local_heads, rows,
+                        kv_cap, kv_rank, rope_dim, sw, sparse_k, cfg.attention_softmax_scale(l));
+                } else {
+                    hy4_cuda::hy4_mla_attn_kernel<<<atgrid, 256, 0, stream>>>(
+                        d_q_mla, slot.kv_cache[static_cast<size_t>(l)], kv_by_slot, lw.learnable_sink,
+                        sparse_ptr, d_attn_lat, T, lw.local_heads, rows,
+                        kv_cap, kv_rank, rope_dim, sw, sparse_k, cfg.attention_softmax_scale(l));
+                }
             }
         }
         g_hy4_prof.mark(kProfAttnCore);
@@ -1069,7 +1123,7 @@ void Hy4FlashModel::run_forward_decode_m1(int32_t tok, int start_pos, int slot_i
                 slot.idx_token_k_cache[static_cast<size_t>(l)],
                 lw.idx_kv_proj, lw.idx_kg_proj, lw.idx_ape, lw.idx_key_norm,
                 slot.idx_pool_k_cache[static_cast<size_t>(l)],
-                g, 1, R, D_idx, cfg.rms_norm_eps);
+                g, 1, idx_token_k_cap, R, D_idx, cfg.rms_norm_eps);
         }
     }
 }

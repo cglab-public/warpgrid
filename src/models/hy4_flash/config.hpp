@@ -179,6 +179,50 @@ struct Hy4FlashConfig {
         return engram_n_head_per_ngram > 0 ? (engram_n_embed_per_ngram / engram_n_head_per_ngram) : 0;
     }
 
+    /** Returns the physical KV cache row capacity for decoder layer `layer_idx` (ring-buffered for SWA layers). */
+    int kv_cache_capacity(int layer_idx, int max_seq_len, int max_chunk) const noexcept {
+        if (max_seq_len <= 0) return 0;
+        if (!is_swa_layer(layer_idx) || sliding_window <= 0) return max_seq_len;
+        const int margin = (max_chunk > 1024) ? max_chunk : 1024;
+        const int ring_cap = sliding_window + margin;
+        return (ring_cap < max_seq_len) ? ring_cap : max_seq_len;
+    }
+
+    /** Returns the ring-buffer row capacity for IndexPool `idx_token_k_cache`, aligned to `compressed_indexer_compress_ratio`. */
+    int idx_token_k_capacity(int max_seq_len, int max_chunk) const noexcept {
+        if (max_seq_len <= 0) return 0;
+        const int ratio = (compressed_indexer_compress_ratio > 0) ? compressed_indexer_compress_ratio : 4;
+        const int raw = ((max_chunk > 1024) ? max_chunk : 1024) + 64;
+        const int aligned = ((raw + ratio - 1) / ratio) * ratio;
+        return (aligned < max_seq_len) ? aligned : max_seq_len;
+    }
+
+    /** Returns total KV + IndexPool cache bytes allocated per slot across all layers. */
+    size_t kv_cache_bytes_per_slot(int max_seq_len, int max_chunk, bool fp8_full_kv) const noexcept {
+        if (max_seq_len <= 0) return 0u;
+        const size_t kv_stride = static_cast<size_t>(kv_lora_rank + qk_rope_head_dim);
+        const int ratio = (compressed_indexer_compress_ratio > 0) ? compressed_indexer_compress_ratio : 4;
+        const size_t max_groups = static_cast<size_t>((max_seq_len + ratio - 1) / ratio);
+        const size_t idx_tok_cap = static_cast<size_t>(idx_token_k_capacity(max_seq_len, max_chunk));
+        const size_t idx_dim = static_cast<size_t>(compressed_indexer_head_dim);
+        size_t total = 0u;
+        for (int l = 0; l < num_hidden_layers; ++l) {
+            const size_t cap = static_cast<size_t>(kv_cache_capacity(l, max_seq_len, max_chunk));
+            if (is_swa_layer(l)) {
+                total += cap * kv_stride * 2u;
+            } else {
+                if (fp8_full_kv) {
+                    total += cap * kv_stride * 1u + cap * 2u * sizeof(float);
+                } else {
+                    total += cap * kv_stride * 2u;
+                }
+                total += idx_tok_cap * idx_dim * 2u;
+                total += ((max_groups > 0u) ? max_groups : 1u) * idx_dim * 2u;
+            }
+        }
+        return total;
+    }
+
     /** Validates structural invariants of the Hy4.1-flash configuration. */
     void validate() const {
         if (num_hidden_layers <= 0) throw std::invalid_argument("Hy4Flash: num_hidden_layers must be > 0");

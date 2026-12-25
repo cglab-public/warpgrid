@@ -18374,6 +18374,9 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_latent_moe_routing_and_clamped_swiglu", test_hy4_flash_latent_moe_routing_and_clamped_swiglu);
     run_test("hy4_flash_engram_hash_and_tp_partition", test_hy4_flash_engram_hash_and_tp_partition);
     run_test("hy4_flash_compressed_tensors_dequant", test_hy4_flash_compressed_tensors_dequant);
+    run_test("hy4_flash_swa_ring_capacity_and_memory_budget", test_hy4_flash_swa_ring_capacity_and_memory_budget);
+    run_test("hy4_flash_swa_ring_indexing_and_rollback_parity", test_hy4_flash_swa_ring_indexing_and_rollback_parity);
+    run_test("hy4_flash_fp8_kv_quant_and_attention_parity", test_hy4_flash_fp8_kv_quant_and_attention_parity);
     run_test("hy4_flash_dfly_config_parse_and_validate", test_hy4_flash_dfly_config_parse_and_validate);
     run_test("hy4_flash_dfly_mtp_fusion_and_query_block", test_hy4_flash_dfly_mtp_fusion_and_query_block);
     run_test("hy4_flash_dfly_mla_reuse_and_sparse_indices", test_hy4_flash_dfly_mla_reuse_and_sparse_indices);

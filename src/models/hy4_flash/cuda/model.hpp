@@ -253,6 +253,8 @@ struct Hy4FlashRowSampler {
 /** Per-sequence KV, IndexPool, and token-history state for one slot. */
 struct Hy4FlashSlotState {
     std::vector<__nv_bfloat16*> kv_cache;
+    std::vector<uint8_t*> kv_cache_fp8;
+    std::vector<float*> kv_scale;
     std::vector<__nv_bfloat16*> idx_token_k_cache;
     std::vector<__nv_bfloat16*> idx_pool_k_cache;
     std::vector<int32_t> token_history;
@@ -281,6 +283,9 @@ public:
     int vocab_start_loc = 0;
     int vocab_count_loc = 120832;
     int max_chunk = 512;
+    bool kv_fp8 = true;
+    std::vector<int> layer_kv_cap;
+    int idx_token_k_cap = 0;
 
     DsTpNcclComm tp_comm;
     cudaStream_t stream = nullptr;
@@ -319,8 +324,12 @@ public:
     int32_t* d_row_pos = nullptr;
     int32_t* d_row_slot = nullptr;
     __nv_bfloat16** d_kv_by_slot = nullptr;
+    uint8_t** d_kv_fp8_by_slot = nullptr;
+    float** d_kv_scale_by_slot = nullptr;
     __nv_bfloat16** d_idx_token_k_by_slot = nullptr;
     __nv_bfloat16** d_idx_pool_k_by_slot = nullptr;
+    __nv_bfloat16* d_kv_prefill_scratch = nullptr;
+    int kv_prefill_scratch_rows = 0;
     float* d_row_logits_local = nullptr;
     float* d_row_logits_all = nullptr;
     float* d_row_max_vals = nullptr;
@@ -394,6 +403,9 @@ public:
     bool is_fitq2_model = false;
     fitq2::Fitq2Manifest fitq2_manifest;
     Hy4FlashDFlyState dfly;
+
+    /** Returns true when decoder layer `l` stores its MLA KV cache in per-token-scaled FP8 E4M3. */
+    bool layer_uses_fp8_kv(int l) const noexcept { return kv_fp8 && !cfg.is_swa_layer(l); }
 
     /** Returns true when DFly2.1 speculative drafting is enabled and loaded. */
     bool dfly_active() const noexcept { return draft_k > 0 && dfly.loaded; }

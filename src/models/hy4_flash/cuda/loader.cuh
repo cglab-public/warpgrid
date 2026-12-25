@@ -472,18 +472,41 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     d_logits = static_cast<float*>(gpu_alloc(static_cast<size_t>(cfg.vocab_size) * sizeof(float)));
     d_argmax = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
 
+    layer_kv_cap.resize(static_cast<size_t>(cfg.num_hidden_layers), max_seq_len);
+    int max_swa_cap = 0;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        layer_kv_cap[static_cast<size_t>(l)] = cfg.kv_cache_capacity(l, max_seq_len, max_chunk);
+        if (cfg.is_swa_layer(l)) max_swa_cap = std::max(max_swa_cap, layer_kv_cap[static_cast<size_t>(l)]);
+    }
+    idx_token_k_cap = cfg.idx_token_k_capacity(max_seq_len, max_chunk);
+    kv_prefill_scratch_rows = std::min(
+        max_seq_len,
+        std::max(max_swa_cap, cfg.compressed_indexer_candidate_topk + max_chunk));
+    d_kv_prefill_scratch = static_cast<__nv_bfloat16*>(
+        gpu_alloc(static_cast<size_t>(std::max(1, kv_prefill_scratch_rows)) * kv_stride * sizeof(__nv_bfloat16)));
+
     slots.resize(static_cast<size_t>(max_slots));
     for (int s = 0; s < max_slots; ++s) {
         auto& sl = slots[static_cast<size_t>(s)];
         sl.kv_cache.resize(static_cast<size_t>(cfg.num_hidden_layers), nullptr);
+        sl.kv_cache_fp8.resize(static_cast<size_t>(cfg.num_hidden_layers), nullptr);
+        sl.kv_scale.resize(static_cast<size_t>(cfg.num_hidden_layers), nullptr);
         sl.idx_token_k_cache.resize(static_cast<size_t>(cfg.num_hidden_layers), nullptr);
         sl.idx_pool_k_cache.resize(static_cast<size_t>(cfg.num_hidden_layers), nullptr);
         for (int l = 0; l < cfg.num_hidden_layers; ++l) {
-            sl.kv_cache[static_cast<size_t>(l)] = static_cast<__nv_bfloat16*>(
-                gpu_alloc(static_cast<size_t>(max_seq_len) * kv_stride * sizeof(__nv_bfloat16)));
+            const size_t cap = static_cast<size_t>(layer_kv_cap[static_cast<size_t>(l)]);
+            if (layer_uses_fp8_kv(l)) {
+                sl.kv_cache_fp8[static_cast<size_t>(l)] = static_cast<uint8_t*>(
+                    gpu_alloc(cap * kv_stride * sizeof(uint8_t)));
+                sl.kv_scale[static_cast<size_t>(l)] = static_cast<float*>(
+                    gpu_alloc(cap * 2u * sizeof(float)));
+            } else {
+                sl.kv_cache[static_cast<size_t>(l)] = static_cast<__nv_bfloat16*>(
+                    gpu_alloc(cap * kv_stride * sizeof(__nv_bfloat16)));
+            }
             if (!cfg.is_swa_layer(l)) {
                 sl.idx_token_k_cache[static_cast<size_t>(l)] = static_cast<__nv_bfloat16*>(
-                    gpu_alloc(static_cast<size_t>(max_seq_len) * cfg.compressed_indexer_head_dim * sizeof(__nv_bfloat16)));
+                    gpu_alloc(static_cast<size_t>(idx_token_k_cap) * cfg.compressed_indexer_head_dim * sizeof(__nv_bfloat16)));
                 sl.idx_pool_k_cache[static_cast<size_t>(l)] = static_cast<__nv_bfloat16*>(
                     gpu_alloc(static_cast<size_t>(std::max(1, max_groups)) * cfg.compressed_indexer_head_dim * sizeof(__nv_bfloat16)));
             }
@@ -494,16 +517,20 @@ void Hy4FlashModel::allocate_runtime_buffers() {
 
     static_assert(hy4_flash_batch::kMaxRows == hy4_cuda::kHy4MaxShareRows);
     auto upload_table = [&](auto member) {
-        std::vector<__nv_bfloat16*> table;
+        using VecT = std::remove_reference_t<decltype(slots[0].*member)>;
+        using PtrT = typename VecT::value_type;
+        std::vector<PtrT> table;
         for (int l = 0; l < cfg.num_hidden_layers; ++l) {
             for (const auto& sl : slots) table.push_back((sl.*member)[static_cast<size_t>(l)]);
         }
-        const size_t bytes = table.size() * sizeof(__nv_bfloat16*);
-        auto** dev = static_cast<__nv_bfloat16**>(gpu_alloc(bytes));
+        const size_t bytes = table.size() * sizeof(PtrT);
+        auto* dev = static_cast<PtrT*>(gpu_alloc(bytes));
         hy4_cuda_check(cudaMemcpy(dev, table.data(), bytes, cudaMemcpyHostToDevice), "slot_table_h2d");
         return dev;
     };
     d_kv_by_slot = upload_table(&Hy4FlashSlotState::kv_cache);
+    d_kv_fp8_by_slot = upload_table(&Hy4FlashSlotState::kv_cache_fp8);
+    d_kv_scale_by_slot = upload_table(&Hy4FlashSlotState::kv_scale);
     d_idx_token_k_by_slot = upload_table(&Hy4FlashSlotState::idx_token_k_cache);
     d_idx_pool_k_by_slot = upload_table(&Hy4FlashSlotState::idx_pool_k_cache);
     d_row_pos = static_cast<int32_t*>(gpu_alloc(R * sizeof(int32_t)));
@@ -720,9 +747,21 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
     if (tp_size > 1) {
         (void)tp_comm.ctrl.allreduce_and_u8(1u, tp_rank);
     }
-    fprintf(stderr, "[hy4_flash rank=%d/%d] ready: layers=%d hidden=%d experts=%d(local=%d) engram=%s\n",
+    const double kv_total_gib =
+        static_cast<double>(cfg.kv_cache_bytes_per_slot(max_seq_len, max_chunk, kv_fp8) * static_cast<size_t>(max_slots)) /
+        (1024.0 * 1024.0 * 1024.0);
+    int swa_cap = max_seq_len;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (cfg.is_swa_layer(l)) {
+            swa_cap = layer_kv_cap[static_cast<size_t>(l)];
+            break;
+        }
+    }
+    fprintf(stderr,
+            "[hy4_flash rank=%d/%d] ready: layers=%d hidden=%d experts=%d(local=%d) engram=%s kv=%s(swa_ring=%d idx_ring=%d slots=%d seq=%d total=%.2fGiB)\n",
             tp_rank, tp_size, cfg.num_hidden_layers, cfg.hidden_size, cfg.n_routed_experts, e_count,
-            engram_enabled ? "on" : "off");
+            engram_enabled ? "on" : "off", kv_fp8 ? "fp8" : "bf16", swa_cap, idx_token_k_cap,
+            max_slots, max_seq_len, kv_total_gib);
 }
 
 }
