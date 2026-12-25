@@ -21865,9 +21865,10 @@ int main(int argc, char** argv) {
 
         // Verify DsTpControlLink::allreduce_and_u8 / allreduce_or_u8 consensus over loopback TCP.
         {
-            int port = 39500 + (static_cast<int>(::getpid()) % 10000);
-            ink::DsTpControlLink master, worker;
-            master.listen_on("127.0.0.1", port);
+            ink::DsTpControlLink master, worker, other;
+            const int port = master.listen_ephemeral("127.0.0.1");
+            const int other_port = other.listen_ephemeral("127.0.0.1");
+            EXPECT_TRUE(port > 0 && other_port > 0 && port != other_port);
             uint8_t w_and1 = 0, w_and2 = 0, w_or1 = 0, w_or2 = 0;
             std::thread wt([&]() {
                 worker.connect_to("127.0.0.1", port, 1, 5);
