@@ -130,8 +130,8 @@ __global__ void hy4_rmsnorm_bf16_kernel(
     }
 }
 
-/** Multi-block 4-warp vectorized `T<=16` iHC pre-reduction accumulating `sq` and `dots[0..7]` into `d_partial`. */
-__global__ void hy4_ihc_pre_reduce_t1_kernel(
+/** Multi-block 4-warp vectorized iHC pre-reduction accumulating `sq` and `dots[0..7]` into `d_partial`. */
+__global__ void hy4_ihc_pre_reduce_kernel(
     const __nv_bfloat16* __restrict__ x,
     const float* __restrict__ hc_fn,
     float* __restrict__ d_partial,
@@ -189,8 +189,8 @@ __global__ void hy4_ihc_pre_reduce_t1_kernel(
     }
 }
 
-/** Zero-spill register-resident `T<=16` RMSNorm + iHC post residual update (`blockDim = H/8`, 1 `float4` per thread). */
-__global__ void hy4_rmsnorm_ihc_post_t1_kernel(
+/** Zero-spill register-resident RMSNorm + iHC post residual update (`blockDim = H/8`, 1 `float4` per thread). */
+__global__ void hy4_rmsnorm_ihc_post_kernel(
     const __nv_bfloat16* __restrict__ sub_out,
     const __nv_bfloat16* __restrict__ norm_w,
     const float* __restrict__ post,
@@ -260,8 +260,8 @@ __global__ void hy4_rmsnorm_ihc_post_t1_kernel(
     }
 }
 
-/** Finalizes lock-free `T<=16` iHC pre-layer across `n_blocks` partials and fuses zero-spill RMSNorm (`blockDim = H/8`). */
-__global__ void hy4_ihc_pre_apply_norm_t1_kernel(
+/** Finalizes lock-free iHC pre-layer across `n_blocks` partials and fuses zero-spill RMSNorm (`blockDim = H/8`). */
+__global__ void hy4_ihc_pre_apply_norm_kernel(
     const __nv_bfloat16* __restrict__ x,
     const float* __restrict__ d_partial,
     int n_blocks,
@@ -351,104 +351,6 @@ __global__ void hy4_ihc_pre_apply_norm_t1_kernel(
         out2[k] = __floats2bfloat162_rn(h_reg[2 * k] * h_inv * nf.x, h_reg[2 * k + 1] * h_inv * nf.y);
     }
     *reinterpret_cast<float4*>(out_norm + d8) = *reinterpret_cast<const float4*>(out2);
-}
-
-/** iHC pre-layer reducing `[T, hc, H]` into `[T, H]` and emitting `post[T, hc]`. */
-__global__ void hy4_ihc_pre_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const float* __restrict__ hc_fn,
-    const float* __restrict__ hc_scale,
-    const float* __restrict__ hc_base,
-    __nv_bfloat16* __restrict__ out_y,
-    float* __restrict__ out_post,
-    int T,
-    int hc,
-    int H,
-    float magnitude,
-    float hc_eps,
-    float norm_eps) {
-    const int t = blockIdx.x;
-    if (t >= T) return;
-    const int flat = hc * H;
-    const __nv_bfloat16* xt = x + static_cast<size_t>(t) * flat;
-
-    float sq = 0.0f;
-    float dots[16];
-    const int mix_dim = 2 * hc;
-    for (int m = 0; m < mix_dim; ++m) dots[m] = 0.0f;
-
-    for (int i = threadIdx.x; i < flat; i += blockDim.x) {
-        const float xv = __bfloat162float(xt[i]);
-        sq += xv * xv;
-        for (int m = 0; m < mix_dim; ++m) {
-            dots[m] += xv * hc_fn[static_cast<size_t>(m) * flat + i];
-        }
-    }
-    for (int mask = 16; mask > 0; mask >>= 1) {
-        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, mask);
-        for (int m = 0; m < mix_dim; ++m) {
-            dots[m] += __shfl_xor_sync(0xFFFFFFFFu, dots[m], mask);
-        }
-    }
-    __shared__ float s_sq[32];
-    __shared__ float s_dots[16][32];
-    __shared__ float s_pre[8];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    if (lane == 0) {
-        s_sq[warp] = sq;
-        for (int m = 0; m < mix_dim; ++m) s_dots[m][warp] = dots[m];
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        const int nwarps = (blockDim.x + 31) >> 5;
-        float tot_sq = 0.0f;
-        for (int w = 0; w < nwarps; ++w) tot_sq += s_sq[w];
-        const float inv = rsqrtf(tot_sq / static_cast<float>(flat) + norm_eps);
-        const float sc_pre = hc_scale[0];
-        const float sc_post = hc_scale[1];
-        for (int m = 0; m < mix_dim; ++m) {
-            float tot_d = 0.0f;
-            for (int w = 0; w < nwarps; ++w) tot_d += s_dots[m][w];
-            const float mv = tot_d * inv;
-            if (m < hc) {
-                const float lg = mv * sc_pre + hc_base[m];
-                s_pre[m] = 1.0f / (1.0f + expf(-lg)) + hc_eps;
-            } else {
-                const int c = m - hc;
-                const float lg = mv * sc_post + hc_base[m];
-                out_post[static_cast<size_t>(t) * hc + c] = magnitude / (1.0f + expf(-lg)) + hc_eps;
-            }
-        }
-    }
-    __syncthreads();
-    __nv_bfloat16* yt = out_y + static_cast<size_t>(t) * H;
-    for (int d = threadIdx.x; d < H; d += blockDim.x) {
-        float acc = 0.0f;
-        for (int c = 0; c < hc; ++c) {
-            acc += s_pre[c] * __bfloat162float(xt[static_cast<size_t>(c) * H + d]);
-        }
-        yt[d] = __float2bfloat16(acc);
-    }
-}
-
-/** iHC post-layer updating `residual[t, c, d] += post[t, c] * sub_out[t, d]`. */
-__global__ void hy4_ihc_post_kernel(
-    const __nv_bfloat16* __restrict__ sub_out,
-    const float* __restrict__ post,
-    __nv_bfloat16* __restrict__ residual,
-    int T,
-    int hc,
-    int H) {
-    const int t = blockIdx.y;
-    const int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= T || d >= H) return;
-    const float sv = __bfloat162float(sub_out[static_cast<size_t>(t) * H + d]);
-    for (int c = 0; c < hc; ++c) {
-        const float p = post[static_cast<size_t>(t) * hc + c];
-        const size_t idx = (static_cast<size_t>(t) * hc + c) * H + d;
-        residual[idx] = __float2bfloat16(__bfloat162float(residual[idx]) + p * sv);
-    }
 }
 
 /** iHC head layer merging `[T, hc, H]` into `[T, H]`. */

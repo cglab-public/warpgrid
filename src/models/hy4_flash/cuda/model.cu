@@ -437,6 +437,18 @@ void Hy4FlashModel::run_forward_chunk(
 
     const size_t eg_chunk = static_cast<size_t>(T) * total_eg_heads;
     if (!preloaded) h_chunk_eg_hashes.resize(eg_chunk * cfg.engram_layer_ids.size());
+    const int stream_threads = (H / 8 + 31) / 32 * 32;
+    const auto ihc_pre = [&](const auto& site, const __nv_bfloat16* norm) {
+        const int parts = (hc * H / 8 + 31) / 32;
+        hy4_cuda::hy4_ihc_pre_reduce_kernel<<<dim3(parts, T), 128, 0, stream>>>(d_hc_res, site.hc_fn, d_ihc_partial, hc, H);
+        hy4_cuda::hy4_ihc_pre_apply_norm_kernel<<<T, stream_threads, 0, stream>>>(
+            d_hc_res, d_ihc_partial, parts, site.hc_scale, site.hc_base, norm, d_norm, d_hc_post, hc, H, cfg.hc_magnitude,
+            cfg.hc_eps, cfg.rms_norm_eps);
+    };
+    const auto ihc_post = [&](const __nv_bfloat16* out, const __nv_bfloat16* norm) {
+        hy4_cuda::hy4_rmsnorm_ihc_post_kernel<<<T, stream_threads, 0, stream>>>(
+            out, norm, d_hc_post, d_hc_res, hc, H, cfg.rms_norm_eps);
+    };
     int eg_ord = 0;
 
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -511,21 +523,7 @@ void Hy4FlashModel::run_forward_chunk(
             g_hy4_prof.mark(kProfEngramGate);
         }
 
-        if (T <= hy4_cuda::kHy4MaxShareRows && hc == 4 && (H & 7) == 0 && (H >> 3) <= 1024) {
-            const int n_blk = (((hc * H) >> 3) + 31) / 32;
-            const int blk = (((H >> 3) + 31) / 32) * 32;
-            hy4_cuda::hy4_ihc_pre_reduce_t1_kernel<<<dim3(n_blk, T), 128, 0, stream>>>(
-                d_hc_res, lw.hc_attn.hc_fn, d_ihc_partial, hc, H);
-            hy4_cuda::hy4_ihc_pre_apply_norm_t1_kernel<<<T, blk, 0, stream>>>(
-                d_hc_res, d_ihc_partial, n_blk, lw.hc_attn.hc_scale, lw.hc_attn.hc_base,
-                lw.input_layernorm, d_norm, d_hc_post, hc, H, cfg.hc_magnitude, cfg.hc_eps, cfg.rms_norm_eps);
-        } else {
-            hy4_cuda::hy4_ihc_pre_kernel<<<T, 256, 0, stream>>>(
-                d_hc_res, lw.hc_attn.hc_fn, lw.hc_attn.hc_scale, lw.hc_attn.hc_base,
-                d_h, d_hc_post, T, hc, H, cfg.hc_magnitude, cfg.hc_eps, cfg.rms_norm_eps);
-            hy4_cuda::hy4_rmsnorm_bf16_kernel<<<T, 256, 0, stream>>>(
-                d_h, lw.input_layernorm, d_norm, T, H, cfg.rms_norm_eps);
-        }
+        ihc_pre(lw.hc_attn, lw.input_layernorm);
         g_hy4_prof.mark(kProfIhcNorm);
 
         bool fused_idx_k = false;
@@ -749,34 +747,9 @@ void Hy4FlashModel::run_forward_chunk(
         g_hy4_prof.mark(kProfAttnOProj);
         allreduce_bf16(d_attn_out, static_cast<size_t>(T) * H);
         g_hy4_prof.mark(kProfAttnRdma);
-        if (T <= hy4_cuda::kHy4MaxShareRows && (H & 7) == 0 && (H >> 3) <= 1024) {
-            const int blk = (((H >> 3) + 31) / 32) * 32;
-            hy4_cuda::hy4_rmsnorm_ihc_post_t1_kernel<<<T, blk, 0, stream>>>(
-                d_attn_out, lw.post_proj_norm, d_hc_post, d_hc_res, hc, H, cfg.rms_norm_eps);
-        } else {
-            if (lw.post_proj_norm != nullptr) {
-                hy4_cuda::hy4_rmsnorm_bf16_kernel<<<T, 256, 0, stream>>>(
-                    d_attn_out, lw.post_proj_norm, d_attn_out, T, H, cfg.rms_norm_eps);
-            }
-            const dim3 pgrid((H + 255) / 256, T);
-            hy4_cuda::hy4_ihc_post_kernel<<<pgrid, 256, 0, stream>>>(d_attn_out, d_hc_post, d_hc_res, T, hc, H);
-        }
+        ihc_post(d_attn_out, lw.post_proj_norm);
 
-        if (T <= hy4_cuda::kHy4MaxShareRows && hc == 4 && (H & 7) == 0 && (H >> 3) <= 1024) {
-            const int n_blk = (((hc * H) >> 3) + 31) / 32;
-            const int blk = (((H >> 3) + 31) / 32) * 32;
-            hy4_cuda::hy4_ihc_pre_reduce_t1_kernel<<<dim3(n_blk, T), 128, 0, stream>>>(
-                d_hc_res, lw.hc_mlp.hc_fn, d_ihc_partial, hc, H);
-            hy4_cuda::hy4_ihc_pre_apply_norm_t1_kernel<<<T, blk, 0, stream>>>(
-                d_hc_res, d_ihc_partial, n_blk, lw.hc_mlp.hc_scale, lw.hc_mlp.hc_base,
-                lw.post_attention_layernorm, d_norm, d_hc_post, hc, H, cfg.hc_magnitude, cfg.hc_eps, cfg.rms_norm_eps);
-        } else {
-            hy4_cuda::hy4_ihc_pre_kernel<<<T, 256, 0, stream>>>(
-                d_hc_res, lw.hc_mlp.hc_fn, lw.hc_mlp.hc_scale, lw.hc_mlp.hc_base,
-                d_h, d_hc_post, T, hc, H, cfg.hc_magnitude, cfg.hc_eps, cfg.rms_norm_eps);
-            hy4_cuda::hy4_rmsnorm_bf16_kernel<<<T, 256, 0, stream>>>(
-                d_h, lw.post_attention_layernorm, d_norm, T, H, cfg.rms_norm_eps);
-        }
+        ihc_pre(lw.hc_mlp, lw.post_attention_layernorm);
         g_hy4_prof.mark(kProfIhcNorm);
 
         if (lw.is_dense) {
@@ -798,10 +771,6 @@ void Hy4FlashModel::run_forward_chunk(
             }
             linear_proj(T, d_mlp_act, lw.dense_down_proj, d_mlp_out);
             allreduce_bf16(d_mlp_out, static_cast<size_t>(T) * H);
-            if (lw.post_fc2_norm != nullptr) {
-                hy4_cuda::hy4_rmsnorm_bf16_kernel<<<T, 256, 0, stream>>>(
-                    d_mlp_out, lw.post_fc2_norm, d_mlp_out, T, H, cfg.rms_norm_eps);
-            }
             g_hy4_prof.mark(kProfDenseMlp);
         } else {
             const int d_lat = cfg.routed_expert_hidden_size;
@@ -1045,23 +1014,8 @@ void Hy4FlashModel::run_forward_chunk(
             g_hy4_prof.mark(kProfMoeShared);
             allreduce_bf16(d_mlp_out, n_th);
             g_hy4_prof.mark(kProfMoeRdma);
-            if (T <= hy4_cuda::kHy4MaxShareRows && (H & 7) == 0 && (H >> 3) <= 1024) {
-                const int blk = (((H >> 3) + 31) / 32) * 32;
-                hy4_cuda::hy4_rmsnorm_ihc_post_t1_kernel<<<T, blk, 0, stream>>>(
-                    d_mlp_out, lw.combine_output_norm, d_hc_post, d_hc_res, hc, H, cfg.rms_norm_eps);
-                g_hy4_prof.mark(kProfIhcNorm);
-                continue;
-            }
-            if (lw.combine_output_norm != nullptr) {
-                hy4_cuda::hy4_rmsnorm_bf16_kernel<<<T, 256, 0, stream>>>(
-                    d_mlp_out, lw.combine_output_norm, d_mlp_out, T, H, cfg.rms_norm_eps);
-            }
         }
-
-        {
-            const dim3 pgrid((H + 255) / 256, T);
-            hy4_cuda::hy4_ihc_post_kernel<<<pgrid, 256, 0, stream>>>(d_mlp_out, d_hc_post, d_hc_res, T, hc, H);
-        }
+        ihc_post(d_mlp_out, lw.is_dense ? lw.post_fc2_norm : lw.combine_output_norm);
         g_hy4_prof.mark(kProfIhcNorm);
     }
 
