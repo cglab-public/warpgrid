@@ -57,7 +57,9 @@ void test_ring_prep_and_attention() {
     const auto sink = normal(dims.heads, 1.0f, 2.0f);
     Buf<float> d_sink(sink);
     Buf<Bf16> out(static_cast<size_t>(T) * dims.heads * kRank);
-    launch_hy4_mla_attn(q.d.d, full_views.d, d_sink.d, nullptr, out.d, rows.view(), dims, window, 0, scale, nullptr);
+    Buf<float> scores(static_cast<size_t>(T) * dims.heads * window);
+    launch_hy4_mla_attn(
+        q.d.d, full_views.d, d_sink.d, nullptr, scores.d, scores.n, out.d, rows.view(), dims, window, 0, window, scale, nullptr);
     std::vector<float> ra(out.n);
     for (int t = 0; t < T; ++t) {
         for (int h = 0; h < dims.heads; ++h) {
@@ -133,6 +135,7 @@ void test_fp8_attention() {
     }
     Buf<int32_t> d_sparse(sparse);
     bool ok = true;
+    Buf<float> scores(static_cast<size_t>(8) * dims.heads * len);
     for (bool use_sparse : {false, true}) {
         Buf<Bf16> out(static_cast<size_t>(2) * dims.heads * kRank);
         std::vector<float> r(out.n);
@@ -144,21 +147,22 @@ void test_fp8_attention() {
                 r.data() + static_cast<size_t>(t) * dims.heads * kRank, 1, dims.heads, rows.pos[t], kRank, kRope, scale);
         }
         launch_hy4_mla_attn(
-            q.d.d, views.d, d_sink.d, use_sparse ? d_sparse.d : nullptr, out.d, rows.view(), dims, 0,
-            use_sparse ? sparse_k : 0, scale, nullptr);
+            q.d.d, views.d, d_sink.d, use_sparse ? d_sparse.d : nullptr, scores.d, scores.n, out.d, rows.view(), dims, 0,
+            use_sparse ? sparse_k : 0, use_sparse ? sparse_k : 91, scale, nullptr);
         ok = near_ref(use_sparse ? "fp8 sparse" : "fp8 full", out, r, 0.015f) && ok;
     }
     check("hy4_fp8_kv_attention_matches_reference", ok);
 
     const int Q = 8, anchor = 70;
     In draft(normal(static_cast<size_t>(Q) * kStride, 1.0f)), dq(normal(static_cast<size_t>(Q) * dims.heads * kStride, 0.5f));
+    const RowSet draft_rows({70, 71, 72, 73, 74, 75, 76, 77}, std::vector<int32_t>(Q, 0));
     std::vector<float> r(static_cast<size_t>(Q) * dims.heads * kRank);
     dref::mla_draft_attention_reuse(
         dq.h.data(), kv.decoded.data(), draft.h.data(), sink.data(), nullptr, 0, r.data(), Q, dims.heads, anchor, kRank, kRope, scale);
     Buf<Bf16> out(r.size());
     launch_hy4_dfly_attn_reuse(
-        dq.d.d, Hy4KvView{nullptr, codes.d, scales.d, 0}, draft.d.d, d_sink.d, nullptr, out.d, Q, dims.heads, anchor,
-        kRank, kRope, 0, scale, nullptr);
+        dq.d.d, views.d, draft.d.d, d_sink.d, nullptr, scores.d, scores.n, out.d, draft_rows.view(), Q, dims, 0, anchor + Q,
+        scale, nullptr);
     check("hy4_dfly_attn_reuse_reads_fp8_target_kv", near_ref("dfly fp8", out, r, 0.015f));
 }
 
@@ -179,13 +183,16 @@ void test_indexpool_token_ring() {
     for (int d = 0; d < D; ++d) eye[static_cast<size_t>(d) * D + d] = 1.0f;
     const auto ape = normal(static_cast<size_t>(R) * D, 0.5f), kn = normal(D, 0.2f, 1.0f);
     Buf<float> wv(eye), wg(zero), d_ape(ape), d_kn(kn);
-    launch_hy4_indexpool_pool(wv.d, wg.d, d_ape.d, d_kn.d, views.d, rows.view(), R, D, 1e-5f, nullptr);
+    launch_hy4_indexpool_pool(wv.d, wg.d, d_ape.d, d_kn.d, views.d, rows.view(), nullptr, R, D, Hy4IndexRope{}, 1e-5f, nullptr);
     std::vector<float> vg(static_cast<size_t>(R) * 2 * D, 0.0f), rp(static_cast<size_t>(32) * D, 0.0f);
     for (int m = 0; m < R; ++m) {
         const float* row = rt.data() + static_cast<size_t>(ref::swa_ring_index(100 + m, cap)) * D;
         std::copy(row, row + D, vg.begin() + static_cast<long>(m) * 2 * D);
     }
-    ref::indexpool_gated_pool(vg.data(), ape.data(), kn.data(), rp.data() + static_cast<size_t>(25) * D, R, D, 1e-5f);
+    std::vector<float> pooled(D);
+    ref::indexpool_gated_pool(vg.data(), ape.data(), kn.data(), pooled.data(), R, D, 1e-5f);
+    std::copy(pooled.begin(), pooled.end(), rp.begin() + 25L * D);
+    rope(pooled.data() + 64, rp.data() + static_cast<size_t>(25) * D + 64, 64, 100, 1e7f);
     check("hy4_indexpool_token_ring_pools_linear_group", near_ref("ring pool", pool, rp, 0.02f) && stored);
 }
 

@@ -3,6 +3,7 @@
 #include "models/hy4_flash/reference.hpp"
 #include "models/qwen4/fitq_weights.hpp"
 #include "test_hy4_flash_rocm_common.hpp"
+#include <array>
 #include <memory>
 #include <set>
 
@@ -14,7 +15,7 @@ namespace ref = ink::hy4_flash_ref;
 namespace dref = ink::hy4_flash_dfly_ref;
 
 constexpr float kEps = 1e-5f;
-constexpr float kEngramEps = 1e-5f;
+constexpr float kEngramEps = 1.1920929e-7f;
 constexpr float kBf16Tol = 0.01f;
 
 void test_rmsnorm() {
@@ -27,6 +28,28 @@ void test_rmsnorm() {
     check("hy4_rmsnorm_matches_reference", near_ref("rmsnorm", y, r, kBf16Tol));
 }
 
+void test_linear() {
+    bool ok = true;
+    for (const auto& [T, N, K] : {std::array<int, 3>{1, 512, 3072}, std::array<int, 3>{35, 200, 88}}) {
+        In x(normal(static_cast<size_t>(T) * K, 1.0f)), w(normal(static_cast<size_t>(N) * K, 0.05f)), b(normal(N, 1.0f));
+        Buf<Bf16> narrow(static_cast<size_t>(T) * N);
+        Buf<float> wide(narrow.n);
+        launch_hy4_linear(x.d.d, w.d.d, b.d.d, narrow.d, nullptr, T, N, K, nullptr);
+        launch_hy4_linear(x.d.d, w.d.d, nullptr, nullptr, wide.d, T, N, K, nullptr);
+        std::vector<float> r(narrow.n), rb(narrow.n);
+        for (int t = 0; t < T; ++t) {
+            for (int n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) acc += static_cast<double>(x.h[static_cast<size_t>(t) * K + k]) * w.h[static_cast<size_t>(n) * K + k];
+                r[static_cast<size_t>(t) * N + n] = static_cast<float>(acc);
+                rb[static_cast<size_t>(t) * N + n] = static_cast<float>(acc + b.h[static_cast<size_t>(n)]);
+            }
+        }
+        ok = near_ref("linear bf16", narrow, rb, kBf16Tol) && near_ref("linear f32", wide.get(), r, 1e-5f) && ok;
+    }
+    check("hy4_linear_matches_formula", ok);
+}
+
 void test_ihc_pre_post_head() {
     const int T = 3, hc = 4, H = 3072;
     const size_t flat = static_cast<size_t>(hc) * H;
@@ -35,10 +58,9 @@ void test_ihc_pre_post_head() {
     const std::vector<float> scale = {0.7f, -0.4f};
     const auto base = normal(2 * hc, 0.8f);
     Buf<float> d_fn(fn), d_scale(scale), d_base(base);
-    Buf<float> partial(static_cast<size_t>(T) * ((flat + 255) / 256) * 16);
     Buf<Bf16> y(static_cast<size_t>(T) * H);
     Buf<float> post(static_cast<size_t>(T) * hc);
-    launch_hy4_ihc_pre(x.d.d, d_fn.d, d_scale.d, d_base.d, partial.d, y.d, post.d, T, hc, H, 2.0f, 1e-6f, kEps, nullptr);
+    launch_hy4_ihc_pre(x.d.d, d_fn.d, d_scale.d, d_base.d, y.d, post.d, T, hc, H, 2.0f, 1e-6f, kEps, nullptr);
     std::vector<float> ry(static_cast<size_t>(T) * H), rp(static_cast<size_t>(T) * hc);
     ref::ihc_pre(x.h.data(), fn.data(), scale.data(), base.data(), ry.data(), rp.data(), T, hc, H);
     const bool pre_y = near_ref("ihc_pre y", y, ry, kBf16Tol);
@@ -369,8 +391,11 @@ void test_mla_attention_modes() {
                 r.data() + static_cast<size_t>(t) * dims.heads * dims.kv_rank, 1, dims.heads, pos, dims.kv_rank, dims.rope_dim, scale);
         }
         Buf<Bf16> out(r.size());
+        const int max_keys = m.sparse_k > 0 ? m.sparse_k : (m.window > 0 ? m.window : 92);
+        Buf<float> scores(static_cast<size_t>(2) * dims.heads * max_keys);
         launch_hy4_mla_attn(
-            q.d.d, views.d, d_sink.d, m.sparse_k > 0 ? d_sparse.d : nullptr, out.d, rows.view(), dims, m.window, m.sparse_k, scale, nullptr);
+            q.d.d, views.d, d_sink.d, m.sparse_k > 0 ? d_sparse.d : nullptr, scores.d, scores.n, out.d, rows.view(), dims,
+            m.window, m.sparse_k, max_keys, scale, nullptr);
         check(m.test, near_ref(m.test, out, r, 0.015f));
     }
 }
@@ -380,6 +405,8 @@ void test_indexpool() {
     const int max_groups = max_pos / R;
     RowSet rows({299, 201, 7}, {0, 1, 2});
     const int T = 3;
+    const std::vector<int32_t> group_thw = {250, 252, 255, 9, 9, 9, 4, 4, 4};
+    const Hy4IndexRope rotary;
     In raw(normal(static_cast<size_t>(T) * D, 2.0f)), tnorm(normal(D, 0.2f, 1.0f));
     std::vector<std::unique_ptr<In>> tok, pool;
     std::vector<Hy4IndexView> h_views;
@@ -416,13 +443,31 @@ void test_indexpool() {
                 vg[static_cast<size_t>(m) * 2 * D + D + d] = static_cast<float>(g);
             }
         }
-        ref::indexpool_gated_pool(vg.data(), ape.data(), kn.data(), r_pool[static_cast<size_t>(s)].data() + static_cast<size_t>(pos / R) * D, R, D, kEps);
+        std::vector<float> pooled(D);
+        ref::indexpool_gated_pool(vg.data(), ape.data(), kn.data(), pooled.data(), R, D, kEps);
+        float* dst = r_pool[static_cast<size_t>(s)].data() + static_cast<size_t>(pos / R) * D;
+        std::copy(pooled.begin(), pooled.end(), dst);
+        rope(pooled.data() + D - rotary.dim, dst + D - rotary.dim, rotary.dim, group_thw.data() + 3 * s, rotary.theta);
     }
     Buf<float> d_wv(wv), d_wg(wg), d_ape(ape), d_kn(kn);
-    launch_hy4_indexpool_pool(d_wv.d, d_wg.d, d_ape.d, d_kn.d, views.d, rows.view(), R, D, kEps, nullptr);
+    Buf<int32_t> d_group_thw(group_thw);
+    launch_hy4_indexpool_pool(d_wv.d, d_wg.d, d_ape.d, d_kn.d, views.d, rows.view(), d_group_thw.d, R, D, rotary, kEps, nullptr);
     bool pool_ok = true;
     for (size_t s = 0; s < 3; ++s) pool_ok = near_ref("pool_k", pool[s]->d, r_pool[s], 0.02f) && pool_ok;
-    check("hy4_indexpool_gated_pool_only_on_completed_groups", pool_ok);
+    check("hy4_indexpool_pools_and_rotates_completed_groups", pool_ok);
+
+    In rq(normal(static_cast<size_t>(T) * heads * D, 1.0f));
+    const std::vector<int32_t> query_thw = {299, 299, 299, 180, 187, 190, 7, 7, 7};
+    Buf<int32_t> d_query_thw(query_thw);
+    std::vector<float> want_q = rq.h;
+    for (int i = 0; i < T * heads; ++i) {
+        const size_t o = static_cast<size_t>(i) * D + D - rotary.dim;
+        rope(rq.h.data() + o, want_q.data() + o, rotary.dim, query_thw.data() + 3 * (i / heads), rotary.theta);
+    }
+    Hy4Rows thw_rows = rows.view();
+    thw_rows.d_rope_thw = d_query_thw.d;
+    launch_hy4_indexpool_query_rope(rq.d.d, thw_rows, heads, D, rotary, nullptr);
+    check("hy4_indexpool_query_rope_rotates_trailing_channels", near_ref("index query rope", rq.d, want_q, kBf16Tol));
 
     In iq(normal(static_cast<size_t>(T) * heads * D, 1.0f)), iw(normal(static_cast<size_t>(T) * heads, 0.5f, 0.6f));
     std::vector<std::unique_ptr<In>> keys;
@@ -439,7 +484,7 @@ void test_indexpool() {
     bool topk_ok = true;
     for (int t = 0; t < T; ++t) {
         const int pos = rows.pos[t];
-        const int groups = (pos + 1) / R;
+        const int groups = pos / R;
         const auto& key = keys[static_cast<size_t>(t)]->h;
         std::multiset<int32_t> want;
         for (int p = groups * R; p <= pos; ++p) want.insert(p);
@@ -454,7 +499,7 @@ void test_indexpool() {
             sc.push_back({-tot, g});
         }
         std::sort(sc.begin(), sc.end());
-        const int take = std::min<int>(groups, (cand - static_cast<int>(want.size())) / R);
+        const int take = std::min(groups, cand / R - 1);
         if (take < groups && sc[static_cast<size_t>(take)].first - sc[static_cast<size_t>(take - 1)].first < 0.01) {
             printf("  topk row %d: reference cutoff is a near tie\n", t);
             topk_ok = false;
@@ -469,7 +514,7 @@ void test_indexpool() {
             topk_ok = false;
         }
     }
-    check("hy4_indexpool_topk_selects_reference_positions", topk_ok);
+    check("hy4_indexpool_topk_keeps_own_group_and_best_earlier_groups", topk_ok);
 }
 
 void test_latent_moe_route() {
@@ -591,7 +636,7 @@ void test_dfly_fusion_and_indices() {
         In b(blocks.h);
         Buf<Bf16> comb(2 * sH), fused(sH);
         launch_hy4_dfly_mtp_fusion(
-            b.d.d, hidden.d.d, en.d.d, hn.d.d, eh.d.d, g0.d.d, g1.d.d, g2.d.d, comb.d, fused.d, Q, H, kEps, fuse012, nullptr);
+            b.d.d, hidden.d.d, en.d.d, hn.d.d, eh.d.d, g0.d.d, g1.d.d, g2.d.d, comb.d, fused.d, 1, Q, H, kEps, fuse012, nullptr);
         std::vector<float> r = blocks.h;
         dref::mtp_fusion(
             r.data(), hidden.h.data(), en.h.data(), hn.h.data(), eh.h.data(), g0.h.data(), g1.h.data(), g2.h.data(), Q, H, kEps, fuse012);
@@ -635,6 +680,12 @@ void test_dfly_attention() {
         idx.insert(idx.end(), row.begin(), row.end());
     }
     Buf<int32_t> d_idx(idx);
+    Hy4MlaDims dims;
+    dims.heads = heads;
+    std::vector<int32_t> pos(Q);
+    for (int s = 0; s < Q; ++s) pos[static_cast<size_t>(s)] = anchor + s;
+    const RowSet rows(pos, std::vector<int32_t>(Q, 0));
+    Buf<Hy4KvView> views(std::vector<Hy4KvView>{{target.d.d, nullptr, nullptr, 0}});
     bool ok = true;
     for (bool sparse : {true, false}) {
         std::vector<float> r(static_cast<size_t>(Q) * heads * rank);
@@ -642,9 +693,11 @@ void test_dfly_attention() {
             q.h.data(), target.h.data(), draft.h.data(), sink.data(), sparse ? idx.data() : nullptr, sparse ? w : 0,
             r.data(), Q, heads, anchor, rank, rdim, 1.0f / 16.0f);
         Buf<Bf16> out(r.size());
+        const int max_keys = sparse ? w : anchor + Q;
+        Buf<float> scores(static_cast<size_t>(Q) * heads * max_keys);
         launch_hy4_dfly_attn_reuse(
-            q.d.d, Hy4KvView{target.d.d, nullptr, nullptr, 0}, draft.d.d, d_sink.d, sparse ? d_idx.d : nullptr, out.d,
-            Q, heads, anchor, rank, rdim, sparse ? w : 0, 1.0f / 16.0f, nullptr);
+            q.d.d, views.d, draft.d.d, d_sink.d, sparse ? d_idx.d : nullptr, scores.d, scores.n, out.d, rows.view(), Q, dims,
+            sparse ? w : 0, max_keys, 1.0f / 16.0f, nullptr);
         ok = near_ref(sparse ? "dfly sparse" : "dfly full", out, r, 0.015f) && ok;
     }
     check("hy4_dfly_attn_reuse_bf16_matches_reference", ok);
@@ -661,11 +714,11 @@ void test_dfly_logit_correction_and_confidence() {
     dref::logit_correction_step(
         r.data(), hidden.h.data(), prev.h.data(), hn.h.data(), en.h.data(), gate.h.data(), up.h.data(), down.h.data(),
         outw.h.data(), 0.6f, low.data(), H, inter, rank, V, kEps);
-    Buf<Bf16> comb(2 * sH), act(inter), d_low(rank);
+    Buf<Bf16> comb(2 * sH), act(2 * inter), d_low(rank);
     Buf<float> d_logits(logits);
     launch_hy4_dfly_logit_correction(
         hidden.d.d, prev.d.d, hn.d.d, en.d.d, gate.d.d, up.d.d, down.d.d, outw.d.d, 0.6f, comb.d, act.d, d_low.d,
-        d_logits.d, H, inter, rank, V, kEps, nullptr);
+        d_logits.d, 1, H, inter, rank, V, kEps, nullptr);
     const bool l = near_ref("lc logits", d_logits.get(), r, 0.02f);
     const bool lo = near_ref("lc low", d_low, low, 0.02f);
     check("hy4_dfly_bf16_logit_correction_matches_reference", l && lo);
@@ -691,6 +744,7 @@ void test_dfly_logit_correction_and_confidence() {
 
 int main() {
     test_rmsnorm();
+    test_linear();
     test_ihc_pre_post_head();
     test_engram_lookup();
     test_engram_gate_add();

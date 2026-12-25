@@ -40,17 +40,28 @@ struct Hy4MlaDims {
     int kv_rank = 512;
     float rope_theta = 1e7f;
     float eps = 1e-5f;
-    bool rope_interleaved = true;
     int rope_sections[3] = {12, 10, 10};
 };
+
+/** Rotary parameters of the trailing channels of IndexPool queries and pooled keys. */
+struct Hy4IndexRope {
+    int dim = 64;
+    float theta = 1e7f;
+    int sections[3] = {12, 10, 10};
+};
+
+/** Linear map `y[T, N] = x[T, K] W^T + bias` with row-major BF16 `W[N, K]`; writes `y_bf16` or, when it is null, `y_f32`. */
+void launch_hy4_linear(
+    const __hip_bfloat16* x, const __hip_bfloat16* w, const __hip_bfloat16* bias, __hip_bfloat16* y_bf16, float* y_f32,
+    int T, int N, int K, hipStream_t stream);
 
 /** RMSNorms rows `[T, H]` with BF16 weight `w`. */
 void launch_hy4_rmsnorm_bf16(
     const __hip_bfloat16* x, const __hip_bfloat16* w, __hip_bfloat16* y, int T, int H, float eps, hipStream_t stream);
 
-/** Reduces `[T, hc, H]` into `y[T, H]` and `post[T, hc]`; `partial` holds `T * ceil(hc * H / 256) * 16` floats. */
+/** Reduces `[T, hc, H]` into `y[T, H]` and `post[T, hc]`. */
 void launch_hy4_ihc_pre(
-    const __hip_bfloat16* x, const float* hc_fn, const float* hc_scale, const float* hc_base, float* partial,
+    const __hip_bfloat16* x, const float* hc_fn, const float* hc_scale, const float* hc_base,
     __hip_bfloat16* y, float* post, int T, int hc, int H, float magnitude, float hc_eps, float norm_eps,
     hipStream_t stream);
 
@@ -72,7 +83,8 @@ void launch_hy4_engram_lookup_int4(
 /**
  * Adds `(g + hc_scales[c]) * pre_gamma * rmsnorm(value)` into each stream `c` of `hc_res[T, hc, H]`, where
  * `g = sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))` and `s = dot(key, query) / sqrt(H)`. The keys and the value are rows of
- * `proj[T, hc + 1, H]` plus `proj_b`. Rows with `skip[t]` set stay unchanged; a null `skip` processes every row.
+ * `proj[T, hc + 1, H]` plus `proj_b`. A NaN score stays NaN. Rows with `skip[t]` set stay unchanged; a null `skip` processes
+ * every row.
  */
 void launch_hy4_engram_gate_add(
     const __hip_bfloat16* proj, const __hip_bfloat16* proj_b, const __hip_bfloat16* key_norm,
@@ -94,11 +106,15 @@ void launch_hy4_mla_absorb_q(
     const __hip_bfloat16* q_b, const __hip_bfloat16* kv_b, __hip_bfloat16* q_mla, Hy4Rows rows,
     const Hy4MlaDims& dims, hipStream_t stream);
 
-/** Sink-softmax MLA attention over the full history, a sliding window, or `sparse_topk[T, sparse_k]` once the history exceeds it. */
+/**
+ * Sink-softmax MLA attention over the full history, a sliding window, or `sparse_topk[T, sparse_k]` once a row's history
+ * exceeds `sparse_k`. `max_keys` bounds the keys any row attends. Rows run in groups of
+ * `scores_floats / (heads * max_keys)`, so `scores` needs at least `heads * max_keys` floats.
+ */
 void launch_hy4_mla_attn(
     const __hip_bfloat16* q_mla, const Hy4KvView* d_views, const float* sink, const int32_t* sparse_topk,
-    __hip_bfloat16* attn_lat, Hy4Rows rows, const Hy4MlaDims& dims, int sliding_window, int sparse_k,
-    float softmax_scale, hipStream_t stream);
+    float* scores, size_t scores_floats, __hip_bfloat16* attn_lat, Hy4Rows rows, const Hy4MlaDims& dims,
+    int sliding_window, int sparse_k, int max_keys, float softmax_scale, hipStream_t stream);
 
 /** Expands `attn_lat` through `W_UV` and multiplies by `sigmoid(gate)` when `gate` is given. */
 void launch_hy4_mla_unabsorb_v_gate(
@@ -110,12 +126,25 @@ void launch_hy4_indexpool_token_k(
     const __hip_bfloat16* raw_k, const __hip_bfloat16* norm_w, const Hy4IndexView* d_views, Hy4Rows rows,
     int D, float eps, hipStream_t stream);
 
-/** Pools the group each row completes into its slot's pooled keys; other rows do nothing. */
+/**
+ * Pools the group each row completes into its slot's pooled keys and rotates the trailing `rope.dim` channels at the
+ * position of the group's first token, `d_group_thw[t]` or, when that is null, the first token's index. Rows that
+ * complete no group do nothing.
+ */
 void launch_hy4_indexpool_pool(
     const float* kv_proj, const float* kg_proj, const float* ape, const float* key_norm,
-    const Hy4IndexView* d_views, Hy4Rows rows, int R, int D, float eps, hipStream_t stream);
+    const Hy4IndexView* d_views, Hy4Rows rows, const int32_t* d_group_thw, int R, int D, const Hy4IndexRope& rope,
+    float eps, hipStream_t stream);
 
-/** Writes each row's unpooled tail and best groups as token positions `[T, candidate_topk]`, padded with `-1`. */
+/** Rotates the trailing `rope.dim` channels of the index queries `[T, heads, D]` in place at each row's rotary position. */
+void launch_hy4_indexpool_query_rope(
+    __hip_bfloat16* idx_q, Hy4Rows rows, int heads, int D, const Hy4IndexRope& rope, hipStream_t stream);
+
+/**
+ * Writes token positions `[T, candidate_topk]`: the row's own group up to the row, then the best
+ * `candidate_topk / R - 1` strictly earlier groups, padded with `-1`. `scores` holds `T * max_groups` floats and
+ * `max_groups` bounds the earlier groups of any row.
+ */
 void launch_hy4_indexpool_topk(
     const __hip_bfloat16* idx_q, const __hip_bfloat16* idx_w, const Hy4IndexView* d_views, float* scores,
     int32_t* out_topk, Hy4Rows rows, int heads, int D, int R, int candidate_topk, int max_groups,
@@ -135,30 +164,40 @@ void launch_hy4_fitq2_latent_moe_bf16(
     uint32_t T, uint32_t K_top, uint32_t D, uint32_t inter, uint32_t gu_rot_in, uint32_t dn_rot_in,
     float swiglu_limit, hipStream_t stream);
 
-/** Fuses the target hidden state into draft slot 0, and slots 1 and 2 in `fuse012` mode. */
+/**
+ * Fuses each target hidden state `target_hidden[B, H]` into slot 0 of `blocks[B, Q, H]`, and into slots 1 and 2 in
+ * `fuse012` mode. `combined` holds `B * 2 * H` values and `fused` `B * H`.
+ */
 void launch_hy4_dfly_mtp_fusion(
     __hip_bfloat16* blocks, const __hip_bfloat16* target_hidden, const __hip_bfloat16* enorm,
     const __hip_bfloat16* hnorm, const __hip_bfloat16* eh_proj, const __hip_bfloat16* gate,
     const __hip_bfloat16* gate1, const __hip_bfloat16* gate2, __hip_bfloat16* combined, __hip_bfloat16* fused,
-    int Q, int H, float eps, bool fuse012, hipStream_t stream);
+    int B, int Q, int H, float eps, bool fuse012, hipStream_t stream);
 
 /** Builds `[Q, topk_len + local_window + Q]` draft attention positions from the target's top-k history. */
 void launch_hy4_dfly_reuse_indices(
     const int32_t* target_topk, int32_t* out, int topk_len, int local_window, int Q, int anchor_pos,
     hipStream_t stream);
 
-/** Draft MLA attention over target KV before `anchor_pos` and the BF16 draft block from it on. */
+/**
+ * Draft MLA attention. Row `t` is draft slot `t % Q` of draft block `t / Q`; it reads its slot's target KV before the
+ * block's anchor `d_pos[t] - t % Q` and the BF16 block rows `draft_kv[t / Q]` from the anchor on. A null
+ * `reuse_indices[T, reuse_k]` attends the full history. `max_keys` and `scores` follow `launch_hy4_mla_attn`.
+ */
 void launch_hy4_dfly_attn_reuse(
-    const __hip_bfloat16* q_mla, const Hy4KvView& target, const __hip_bfloat16* draft_kv, const float* sink,
-    const int32_t* reuse_indices, __hip_bfloat16* attn_lat, int Q, int heads, int anchor_pos, int kv_rank,
-    int rope_dim, int reuse_k, float softmax_scale, hipStream_t stream);
+    const __hip_bfloat16* q_mla, const Hy4KvView* d_views, const __hip_bfloat16* draft_kv, const float* sink,
+    const int32_t* reuse_indices, float* scores, size_t scores_floats, __hip_bfloat16* attn_lat, Hy4Rows rows, int Q,
+    const Hy4MlaDims& dims, int reuse_k, int max_keys, float softmax_scale, hipStream_t stream);
 
-/** Adds one BF16 low-rank logit-correction step into `logits[V]` and leaves the scaled low vector in `low`. */
+/**
+ * Adds one BF16 low-rank logit-correction step into `logits[B, V]` and leaves the scaled low vectors in `low[B, rank]`.
+ * `combined` holds `B * 2 * H` values and `act` `B * 2 * inter`.
+ */
 void launch_hy4_dfly_logit_correction(
     const __hip_bfloat16* slot_hidden, const __hip_bfloat16* prev_embed, const __hip_bfloat16* hidden_norm,
     const __hip_bfloat16* embed_norm, const __hip_bfloat16* gate_w, const __hip_bfloat16* up_w,
     const __hip_bfloat16* down_w, const __hip_bfloat16* out_w, float slot_scale, __hip_bfloat16* combined,
-    __hip_bfloat16* act, __hip_bfloat16* low, float* logits, int H, int inter, int rank, int V, float eps,
+    __hip_bfloat16* act, __hip_bfloat16* low, float* logits, int B, int H, int inter, int rank, int V, float eps,
     hipStream_t stream);
 
 /** Writes `sigmoid(proj(concat(slot_hidden, low)))`; a null `low` drops the logit-correction input. */

@@ -1755,7 +1755,7 @@ union Fitq2MoeWmmaSmem {
     float s_y[32][128];
 };
 
-template <typename DecoderDispatcher, typename ExpertDesc, bool kDownRot128>
+template <typename DecoderDispatcher, typename ExpertDesc, bool kDown, bool kRot128 = kDown>
 __global__ __launch_bounds__(256) void quant_moe_grouped_wmma_gfx11_kernel(
     const float* __restrict__ x_rot,
     const int32_t* __restrict__ sorted_slots,
@@ -1798,16 +1798,16 @@ __global__ __launch_bounds__(256) void quant_moe_grouped_wmma_gfx11_kernel(
     if (tid < 32u) {
         const uint32_t s = (tid < cnt) ? static_cast<uint32_t>(sorted_slots[off + tid]) : 0u;
         s_sl[tid] = s;
-        s_xrow[tid] = kDownRot128 ? s : (s / K_top);
+        s_xrow[tid] = kDown ? s : (s / K_top);
     }
     __syncthreads();
 
     const ExpertDesc d = descs[static_cast<uint32_t>(eid)];
-    const uint32_t code_id = kDownRot128 ? d.dn_code_id : d.gu_code_id;
-    const float centre = kDownRot128 ? d.dn_centre : d.gu_centre;
-    const float unit = kDownRot128 ? d.dn_unit : d.gu_unit;
-    const uint32_t* base_st = streams + (kDownRot128 ? d.dn_streams_off : d.gu_streams_off);
-    const uint16_t* base_sr = srow + (kDownRot128 ? d.dn_srow_off : d.gu_srow_off);
+    const uint32_t code_id = kDown ? d.dn_code_id : d.gu_code_id;
+    const float centre = kDown ? d.dn_centre : d.gu_centre;
+    const float unit = kDown ? d.dn_unit : d.gu_unit;
+    const uint32_t* base_st = streams + (kDown ? d.dn_streams_off : d.gu_streams_off);
+    const uint16_t* base_sr = srow + (kDown ? d.dn_srow_off : d.gu_srow_off);
 
     F32x8 acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     F32x8 acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -1856,7 +1856,7 @@ __global__ __launch_bounds__(256) void quant_moe_grouped_wmma_gfx11_kernel(
         }
     }
 
-    if constexpr (!kDownRot128) {
+    if constexpr (!kRot128) {
         if (valid_ti) {
             const uint32_t row = (ti << 4u) + ml;
             __half hs = *reinterpret_cast<const __half*>(&base_sr[row]);
@@ -2292,7 +2292,8 @@ __global__ void quant_moe_mid_fast_kernel(
     uint32_t slots,
     uint32_t inter,
     uint32_t gu_rot_out,
-    uint32_t dn_rot_in) {
+    uint32_t dn_rot_in,
+    float swiglu_limit) {
     extern __shared__ float sbuf[];
     const uint32_t slot = blockIdx.x;
     if (slot >= slots) return;
@@ -2357,6 +2358,10 @@ __global__ void quant_moe_mid_fast_kernel(
     for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) {
         float g = sbuf[i];
         float u = sbuf[inter + i];
+        if (swiglu_limit > 0.0f) {
+            g = fminf(g, swiglu_limit);
+            u = fminf(fmaxf(u, -swiglu_limit), swiglu_limit);
+        }
         float a = (g / (1.0f + expf(-g))) * u;
         if (dn_rot_in > 1u && read_sign_bit(is, i)) a = -a;
         sbuf[i] = a;
@@ -2592,7 +2597,8 @@ inline void launch_quant_moe_bf16(
     uint32_t gu_rot_out,
     uint32_t dn_rot_in,
     uint32_t dn_rot_out,
-    hipStream_t stream) {
+    hipStream_t stream,
+    float swiglu_limit = 0.0f) {
     if (T == 0u || K_top == 0u) return;
     const uint32_t slots = T * K_top;
     launch_fwht_rot_bf16_to_f32(x_bf16, gu_isigns, x_rot_scratch, T, D, gu_rot_in, stream);
@@ -2601,7 +2607,8 @@ inline void launch_quant_moe_bf16(
         hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
         const bool is_capturing =
             (hipStreamIsCapturing(stream, &cap_status) == hipSuccess && cap_status != hipStreamCaptureStatusNone);
-        if (!is_capturing && T >= 8u && slots >= 32u && dn_rot_out == 128u && (D & 127u) == 0u) {
+        if (!is_capturing && T >= 8u && slots >= 32u && (D & 127u) == 0u &&
+            (dn_rot_out == 128u || (dn_rot_out <= 1u && rocm_quant_is_gfx11_wmma() && (inter & 63u) == 0u))) {
             auto& gs = Fitq2MoeGroupScratch::instance();
             std::lock_guard<std::mutex> lock(gs.mu);
             if (auto* entry = gs.ensure(stream, slots)) {
@@ -2621,12 +2628,18 @@ inline void launch_quant_moe_bf16(
                         (quant_moe_mid_fast_kernel<ExpertDesc>), dim3(slots), dim3(256u),
                         static_cast<size_t>(inter * 2u) * sizeof(float), stream,
                         gu_tilde_scratch, topk_ids, descs, gu_osigns, dn_isigns, act_rot_scratch,
-                        slots, inter, gu_rot_out, dn_rot_in);
-                    hipLaunchKernelGGL(
-                        (quant_moe_grouped_wmma_gfx11_kernel<DecoderDispatcher, ExpertDesc, true>),
-                        dim3(D >> 7u, max_wt, 1u), dim3(256u), 0, stream,
-                        act_rot_scratch, entry->sorted_slots, entry->tile_e, entry->tile_off, entry->tile_cnt, entry->n_work_tiles,
-                        descs, dn_streams, dn_srow_f16, dn_osigns, dn_tilde_scratch, K_top, D, inter);
+                        slots, inter, gu_rot_out, dn_rot_in, swiglu_limit);
+                    const auto launch_down = [&](auto kernel) {
+                        hipLaunchKernelGGL(
+                            kernel, dim3(D >> 7u, max_wt, 1u), dim3(256u), 0, stream,
+                            act_rot_scratch, entry->sorted_slots, entry->tile_e, entry->tile_off, entry->tile_cnt, entry->n_work_tiles,
+                            descs, dn_streams, dn_srow_f16, dn_osigns, dn_tilde_scratch, K_top, D, inter);
+                    };
+                    if (dn_rot_out == 128u) {
+                        launch_down(quant_moe_grouped_wmma_gfx11_kernel<DecoderDispatcher, ExpertDesc, true>);
+                    } else {
+                        launch_down(quant_moe_grouped_wmma_gfx11_kernel<DecoderDispatcher, ExpertDesc, true, false>);
+                    }
                 } else {
                     const uint32_t nt_n = (inter * 2u) >> 4u;
                     hipLaunchKernelGGL(
@@ -2638,7 +2651,7 @@ inline void launch_quant_moe_bf16(
                         (quant_moe_mid_fast_kernel<ExpertDesc>), dim3(slots), dim3(256u),
                         static_cast<size_t>(inter * 2u) * sizeof(float), stream,
                         gu_tilde_scratch, topk_ids, descs, gu_osigns, dn_isigns, act_rot_scratch,
-                        slots, inter, gu_rot_out, dn_rot_in);
+                        slots, inter, gu_rot_out, dn_rot_in, swiglu_limit);
                     hipLaunchKernelGGL(
                         (quant_moe_down_grouped_m8_rot128_kernel<DecoderDispatcher, ExpertDesc>),
                         dim3(D >> 7u, max_wt, 1u), dim3(256u), 0, stream,
@@ -2682,7 +2695,7 @@ inline void launch_quant_moe_bf16(
             (quant_moe_mid_fast_kernel<ExpertDesc>), dim3(slots), dim3(256u),
             static_cast<size_t>(inter * 2u) * sizeof(float), stream,
             gu_tilde_scratch, topk_ids, descs, gu_osigns, dn_isigns, act_rot_scratch,
-            slots, inter, gu_rot_out, dn_rot_in);
+            slots, inter, gu_rot_out, dn_rot_in, swiglu_limit);
     }
     if (dn_rot_out == 128u && (D & 127u) == 0u) {
         dim3 grid(D >> 7u, slots, 1u);
@@ -2701,6 +2714,12 @@ inline void launch_quant_moe_bf16(
             (quant_moe_down_tile16_kernel<DecoderDispatcher, ExpertDesc>), grid, dim3(64u), 0, stream,
             act_rot_scratch, topk_ids, descs, dn_streams, dn_srow_f16, dn_tilde_scratch, slots, D, inter);
         const uint32_t drout = std::max(1u, dn_rot_out);
+        if (drout == 1u && (D & 3u) == 0u) {
+            hipLaunchKernelGGL(
+                quant_moe_weighted_sum_bf16_kernel, dim3(((D >> 2u) + 63u) >> 6u, T, 1u), dim3(64u), 0, stream,
+                dn_tilde_scratch, topk_ids, topk_w, out_bf16, T, K_top, D);
+            return;
+        }
         dim3 rgrid(D / drout, T, 1u);
         uint32_t threads = (drout >= 128u) ? std::min<uint32_t>(drout >> 2u, 256u) : std::min<uint32_t>(drout, 256u);
         if (drout >= 128u) threads = (threads < 32u) ? 32u : (threads & ~31u);
