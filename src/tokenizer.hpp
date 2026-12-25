@@ -2500,7 +2500,7 @@ public:
     }
 
     /** Smallest `max_tokens` for which Hy4.1-flash thinks when the server keeps an answer reserve. */
-    static constexpr int kHy4FlashMinThinkingMaxTokens = 64;
+    static constexpr int kHy4FlashMinThinkingMaxTokens = 96;
 
     /**
      * Returns whether a Hy4.1-flash request with an answer reserve is too short to think: its few thinking tokens would

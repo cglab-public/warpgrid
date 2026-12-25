@@ -16398,6 +16398,18 @@ static void test_reserve_answer_tokens_and_truncated_in_reasoning() {
     // Tight window: never returns 0 (which would disable ThinkingBudgetTracker!)
     EXPECT_EQ(ink::compute_effective_thinking_budget(0, 1000, 2048), 250);
     EXPECT_EQ(ink::compute_effective_thinking_budget(0, 3, 2048), 1);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 128, 128), 32);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 129, 128), 32);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 144, 128), 36);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 171, 128), 43);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 256, 128), 128);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(8, 129, 128), 8);
+    for (const int reserve : {1, 128, 2048}) {
+        for (int window = 2; window <= 4096; ++window) {
+            EXPECT_TRUE(ink::compute_effective_thinking_budget(0, window, reserve) >=
+                        ink::compute_effective_thinking_budget(0, window - 1, reserve));
+        }
+    }
 
     // 2) JSON request parsing
     auto req_default = json::parse(R"({"messages":[]})");
