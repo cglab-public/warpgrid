@@ -1,0 +1,45 @@
+static void test_hy4_flash_rocm_accepts_only_gfx11() {
+    EXPECT_EQ(hy4_fitq2_error([&] { ink::hy4_rocm::check_device("gfx1151", 32); }), std::string());
+    EXPECT_EQ(hy4_fitq2_error([&] { ink::hy4_rocm::check_device("gfx1100", 32); }), std::string());
+    for (const char* arch : {"gfx1030", "gfx1201", "gfx90a", ""}) {
+        const std::string err = hy4_fitq2_error([&] { ink::hy4_rocm::check_device(arch, 32); });
+        EXPECT_TRUE(err.find(std::string("found GPU ") + arch) != std::string::npos);
+        EXPECT_TRUE(err.find("a gfx11 GPU") != std::string::npos);
+    }
+    EXPECT_TRUE(!hy4_fitq2_error([] { ink::hy4_rocm::check_device("gfx1100", 64); }).empty());
+}
+
+static void test_hy4_flash_rocm_rejects_wrong_payload_sizes() {
+    const auto error_with = [](size_t stream_words, size_t sign_words, size_t values) {
+        hy4_fitq2_test::TinyArchive a("rocm_payloads");
+        a.part("w.streams", "U32", std::to_string(stream_words), std::vector<uint32_t>(stream_words));
+        a.part("w.s_row", "F16", "448", std::vector<uint16_t>(448));
+        a.record("w", "\"kind\":\"packed\",\"shape\":[448,512],\"parts\":{\"streams\":\"w.streams\",\"s_row\":\"w.s_row\"},"
+                      "\"code\":\"fq4\",\"unit\":" + std::to_string(ink::fitq2::lookup("fq4").unit_f32()) +
+                      ",\"effort\":\"balanced\",\"tile_order\":\"input_major\",\"rot_in\":128,\"rot_out\":1,\"sign_in\":\"signs\"");
+        a.part("signs.bits", "U32", std::to_string(sign_words), std::vector<uint32_t>(sign_words));
+        a.record("signs", "\"kind\":\"signs\",\"shape\":[512],\"parts\":{\"bits\":\"signs.bits\"},\"n\":512,\"block\":128");
+        a.part("norm.data", "BF16", std::to_string(values), std::vector<uint16_t>(values));
+        a.record("norm", "\"kind\":\"exact\",\"shape\":[8],\"parts\":{\"data\":\"norm.data\"},\"dtype\":\"BF16\"");
+        a.write();
+        return hy4_fitq2_error([&] {
+            ink::fitq2::Fitq2ModelArchive archive;
+            archive.open(a.path());
+            ink::hy4_rocm::check_payloads(archive);
+        });
+    };
+    const size_t words = ink::fitq2::packed_stream_bytes(ink::fitq2::lookup("fq4"), 448, 512) / 4u;
+    EXPECT_EQ(error_with(words, 16, 8), std::string());
+    EXPECT_TRUE(error_with(words - 1u, 16, 8).find("w.streams has") != std::string::npos);
+    EXPECT_TRUE(error_with(words, 15, 8).find("signs.bits has") != std::string::npos);
+    EXPECT_TRUE(error_with(words, 16, 7).find("norm.data has") != std::string::npos);
+}
+
+static void test_hy4_flash_rocm_reports_missing_system_memory() {
+    constexpr size_t kMiB = size_t{1} << 20;
+    EXPECT_EQ(hy4_fitq2_error([&] { ink::hy4_rocm::check_host_memory(500u * kMiB, 500u * kMiB); }), std::string());
+    EXPECT_EQ(hy4_fitq2_error([&] { ink::hy4_rocm::check_host_memory(500u * kMiB, 0u); }), std::string());
+    const std::string err = hy4_fitq2_error([] { ink::hy4_rocm::check_host_memory(700u * kMiB, 300u * kMiB); });
+    EXPECT_TRUE(err.find("need 700 MiB") != std::string::npos);
+    EXPECT_TRUE(err.find("300 MiB are available") != std::string::npos);
+}

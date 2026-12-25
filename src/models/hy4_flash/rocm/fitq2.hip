@@ -379,12 +379,6 @@ void launch_hy4_fitq2_linear(
     float* y_f32, uint32_t T, uint32_t N, uint32_t K, uint32_t code_id, float unit, float centre, uint32_t rot_in,
     bool reuse_rot, hipStream_t stream) {
     if (T == 0u) return;
-    if (!rocm_quant::rocm_quant_is_gfx11_wmma()) {
-        rocm_fitq::launch_fitq2_packed_linear_bf16(
-            x, streams, srow_f16, isigns, nullptr, x_rot, nullptr, y_bf16, y_f32, T, N, K, code_id, unit, centre, rot_in, 1u,
-            stream, reuse_rot);
-        return;
-    }
     if ((N & 15u) != 0u || (K & 15u) != 0u) throw std::invalid_argument("Hy4Flash ROCm: FITQ2 matrices are tiled by 16");
     if (!reuse_rot) {
         rocm_quant::launch_fwht_rot_bf16_to_f32(x, isigns, x_rot, T, K, rot_in, stream);
@@ -416,13 +410,8 @@ void launch_hy4_fitq2_latent_moe_bf16(
     if (slots == 0u) return;
     auto& groups = rocm_quant::Fitq2MoeGroupScratch::instance();
     std::lock_guard<std::mutex> lock(groups.mu);
-    auto* g = rocm_quant::rocm_quant_is_gfx11_wmma() ? groups.ensure(stream, slots) : nullptr;
-    if (g == nullptr) {
-        rocm_fitq::launch_fitq2_clamped_moe_bf16(
-            x, ids, weights, descs, gu_streams, gu_srow_f16, gu_isigns, dn_streams, dn_srow_f16, dn_isigns, x_rot, gu_tilde,
-            act_rot, dn_tilde, out, T, K_top, D, inter, gu_rot_in, dn_rot_in, swiglu_limit, stream);
-        return;
-    }
+    auto* g = groups.ensure(stream, slots);
+    if (g == nullptr) throw std::runtime_error("Hy4Flash ROCm: out of memory for the expert groups");
     const bool wide = T > 16u;
     const uint32_t rows = wide ? 32u : 16u;
     const uint32_t max_tiles = std::min(slots, slots / rows + 512u);

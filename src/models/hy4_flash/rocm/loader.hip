@@ -1,5 +1,7 @@
 #include "models/hy4_flash/rocm/model.hpp"
+#include "memory_budget.hpp"
 #include "models/hy4_flash/reference.hpp"
+#include "models/hy4_flash/rocm/load_checks.hpp"
 #include "prefix_cache.hpp"
 #include <algorithm>
 #include <chrono>
@@ -18,6 +20,7 @@ namespace {
 constexpr size_t kSmallBlock = size_t{32} << 20;
 constexpr size_t kSmallLimit = size_t{4} << 20;
 constexpr size_t kTablePiece = size_t{256} << 20;
+constexpr size_t kVramReserve = size_t{1} << 30;
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 
 json::Value read_json(const std::filesystem::path& path) {
@@ -90,7 +93,7 @@ void* Hy4FlashModel::table_alloc(size_t bytes) {
     size_t total = 0u;
     hy4_hip_check(hipMemGetInfo(&free_bytes, &total), "hipMemGetInfo");
     void* p = nullptr;
-    if (free_bytes > bytes + (size_t{1} << 30) && hipMalloc(&p, bytes) == hipSuccess) {
+    if (free_bytes > bytes + kVramReserve && hipMalloc(&p, bytes) == hipSuccess) {
         vram_allocs_.push_back(p);
         vram_bytes_ += bytes;
         return p;
@@ -520,6 +523,9 @@ void Hy4FlashModel::plan_runtime(const fitq2::Fitq2Manifest& manifest) {
     if (plan.resident > free_bytes + weights.engram_tables) {
         throw std::runtime_error("Hy4Flash: the model and its KV cache do not fit; lower --max-seq-len or --max-slots");
     }
+    const size_t vram = free_bytes > kVramReserve ? free_bytes - kVramReserve : 0u;
+    const size_t spill = plan.resident > vram ? plan.resident - vram : 0u;
+    hy4_rocm::check_host_memory(scratch_bytes_ + io.used + spill, read_mem_available_bytes());
 }
 
 void Hy4FlashModel::allocate_runtime() {
@@ -583,6 +589,11 @@ void Hy4FlashModel::allocate_runtime() {
 void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chunk_in, int n_slots) {
     const auto t0 = std::chrono::steady_clock::now();
     if (tp_size > 1) throw std::runtime_error("Hy4Flash ROCm: tensor parallelism is not supported");
+    int device = 0;
+    hipDeviceProp_t properties{};
+    hy4_hip_check(hipGetDevice(&device), "hipGetDevice");
+    hy4_hip_check(hipGetDeviceProperties(&properties, device), "hipGetDeviceProperties");
+    hy4_rocm::check_device(properties.gcnArchName, properties.warpSize);
     cfg = Hy4FlashConfig::load(model_path);
     if (cfg.quant_method != Hy4FlashQuantMethod::Fitq2) {
         throw std::runtime_error("Hy4Flash ROCm: only FITQ 2.0 checkpoints are supported");
@@ -604,6 +615,7 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
     fitq2::Fitq2ModelArchive ar;
     ar.open(model_path);
     hy4_fitq2::validate_layout(ar.manifest(), cfg, draft_k > 0 ? dfly.cfg : Hy4FlashDFlyConfig{});
+    hy4_rocm::check_payloads(ar);
     const json::Value root = read_json(std::filesystem::path(model_path) / "config.json");
     vision.cfg.layers = 0;
     if (root.contains("vision_config") && root["vision_config"].is_object()) {

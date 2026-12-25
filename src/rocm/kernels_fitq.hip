@@ -1102,38 +1102,6 @@ void launch_fitq2_nemochonk_moe_bf16(
         T, K_top, D, inter, w1_rot_in, w1_rot_out, w2_rot_in, w2_rot_out, clamp_scale, stream);
 }
 
-void launch_fitq2_clamped_moe_bf16(
-    const __hip_bfloat16* x_bf16,
-    const int32_t* topk_ids,
-    const float* topk_w,
-    const ink::Qwen4FitqExpertDesc* descs,
-    const uint32_t* gu_streams,
-    const uint16_t* gu_srow_f16,
-    const uint32_t* gu_isigns,
-    const uint32_t* dn_streams,
-    const uint16_t* dn_srow_f16,
-    const uint32_t* dn_isigns,
-    float* x_rot_scratch,
-    float* gu_tilde_scratch,
-    float* act_rot_scratch,
-    float* dn_tilde_scratch,
-    __hip_bfloat16* out_bf16,
-    uint32_t T,
-    uint32_t K_top,
-    uint32_t D,
-    uint32_t inter,
-    uint32_t gu_rot_in,
-    uint32_t dn_rot_in,
-    float swiglu_limit,
-    hipStream_t stream) {
-    rocm_quant::launch_quant_moe_bf16<Fitq2MoeDispatcher, ink::Qwen4FitqExpertDesc>(
-        x_bf16, topk_ids, topk_w, descs,
-        gu_streams, gu_srow_f16, nullptr, gu_isigns,
-        dn_streams, dn_srow_f16, nullptr, dn_isigns,
-        x_rot_scratch, gu_tilde_scratch, act_rot_scratch, dn_tilde_scratch, out_bf16,
-        T, K_top, D, inter, gu_rot_in, 1u, dn_rot_in, 1u, stream, swiglu_limit);
-}
-
 void launch_fitq2_unrotate_bf16(
     const uint32_t* streams,
     const uint16_t* s_row_f16,

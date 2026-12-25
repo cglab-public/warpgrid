@@ -147,6 +147,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/hy4_flash/dfly_reference.hpp"
 #include "models/hy4_flash/fitq2_layout.hpp"
 #include "models/hy4_flash/reference.hpp"
+#include "models/hy4_flash/rocm/load_checks.hpp"
 #include "models/hy4_flash/vision.hpp"
 #include "models/nemochonk/mtp_shortlist.hpp"
 #include "models/ergo/hicache.hpp"
@@ -18420,6 +18421,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_hy4_flash_batch.inc"
 #include "test_hy4_flash_fitq2.inc"
 #include "test_hy4_flash_vision.inc"
+#include "test_hy4_flash_rocm_load.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -18572,6 +18574,9 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_fitq2_partial_sign_words_are_required", test_hy4_flash_fitq2_partial_sign_words_are_required);
     run_test("hy4_flash_fitq2_tensors_read_as_bf16", test_hy4_flash_fitq2_tensors_read_as_bf16);
     run_test("hy4_flash_fitq2_moe_layer_packs_from_archive", test_hy4_flash_fitq2_moe_layer_packs_from_archive);
+    run_test("hy4_flash_rocm_accepts_only_gfx11", test_hy4_flash_rocm_accepts_only_gfx11);
+    run_test("hy4_flash_rocm_rejects_wrong_payload_sizes", test_hy4_flash_rocm_rejects_wrong_payload_sizes);
+    run_test("hy4_flash_rocm_reports_missing_system_memory", test_hy4_flash_rocm_reports_missing_system_memory);
     run_test("hy4_flash_vision_config_parses_checkpoint", test_hy4_flash_vision_config_parses_checkpoint);
     run_test("hy4_flash_vision_config_rejects_other_towers", test_hy4_flash_vision_config_rejects_other_towers);
     run_test("hy4_flash_vision_required_tensors_match_checkpoint", test_hy4_flash_vision_required_tensors_match_checkpoint);

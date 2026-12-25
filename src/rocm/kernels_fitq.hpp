@@ -226,32 +226,6 @@ void launch_fitq2_nemochonk_moe_bf16(
     float clamp_scale,
     hipStream_t stream);
 
-/** Runs routed FITQ 2.0 experts without output rotation; the activation is `silu(min(gate, limit)) * clamp(up, -limit, limit)`. */
-void launch_fitq2_clamped_moe_bf16(
-    const __hip_bfloat16* x_bf16,
-    const int32_t* topk_ids,
-    const float* topk_w,
-    const ink::Qwen4FitqExpertDesc* descs,
-    const uint32_t* gu_streams,
-    const uint16_t* gu_srow_f16,
-    const uint32_t* gu_isigns,
-    const uint32_t* dn_streams,
-    const uint16_t* dn_srow_f16,
-    const uint32_t* dn_isigns,
-    float* x_rot_scratch,
-    float* gu_tilde_scratch,
-    float* act_rot_scratch,
-    float* dn_tilde_scratch,
-    __hip_bfloat16* out_bf16,
-    uint32_t T,
-    uint32_t K_top,
-    uint32_t D,
-    uint32_t inter,
-    uint32_t gu_rot_in,
-    uint32_t dn_rot_in,
-    float swiglu_limit,
-    hipStream_t stream);
-
 /** Decodes an input-major FITQ 2.0 matrix `[N, K]` and undoes its input rotation of block 128 into BF16. */
 void launch_fitq2_unrotate_bf16(
     const uint32_t* streams,
