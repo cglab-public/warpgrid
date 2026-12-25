@@ -7,6 +7,7 @@
 #include "models/qwen4/metal/model.hpp"
 #include "models/muse_glimmer/metal/model.hpp"
 #include "models/nemochonk/metal/model.hpp"
+#include "models/hy4_flash/metal/model.hpp"
 #include "metal/deepseek_v41_metal.hpp"
 #include "deepseek_server.hpp"
 #elif defined(WARPGRID_ROCM)
@@ -3639,7 +3640,6 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
-#if !defined(WARPGRID_METAL)
         if (ink::Hy4FlashConfig::is_hy4_flash_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "Hy4.1-flash";
             ink::Tokenizer tok;
@@ -3752,6 +3752,7 @@ int main(int argc, char** argv) {
                             prompt_ids.size(), ps * 1e3, prompt_ids.size() / std::max(ps, 1e-9),
                             static_cast<int>(gen.size()), ds, gen.size() / std::max(ds, 1e-9));
                 }
+                printf("%s\n", tok.decode(gen).c_str());
                 hmodel.shutdown_tp_workers();
                 return 0;
             }
@@ -3772,7 +3773,6 @@ int main(int argc, char** argv) {
             hmodel.shutdown_tp_workers();
             return 0;
         }
-#endif
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
         if (ink::GlmLoopConfig::is_glm_loop_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "GLM-5.4";
