@@ -228,6 +228,11 @@ static void test_hy4_flash_vision_request_decodes_images_in_order() {
     EXPECT_TRUE(ink::hy4_vision::preprocess_request(request({rgba, red}), limited, images));
     limited.max_request_tokens = 13;
     EXPECT_TRUE(!ink::hy4_vision::preprocess_request(request({rgba, red}), limited, images));
+    limited = {};
+    limited.max_request_patch_bytes = (64 * 64 + 96 * 64) * 3 * 4;
+    EXPECT_TRUE(ink::hy4_vision::preprocess_request(request({rgba, red}), limited, images));
+    limited.max_request_patch_bytes -= 1;
+    EXPECT_TRUE(!ink::hy4_vision::preprocess_request(request({rgba, red}), limited, images));
     for (const std::string& bad : {thin, std::string("data:image/png;base64,iVBORw0KGgo="),
                                    std::string("data:image/png;base64,!!!NOT_B64!!!")}) {
         EXPECT_HY4V_OK(ok = ink::hy4_vision::preprocess_request(request({red, bad}), cfg, images));

@@ -20,8 +20,8 @@ namespace hy4_vision {
 /**
  * Vision tower, projector and image processor settings. Geometry comes from `vision_config` in `config.json`.
  * The pixel limits, mean and std come from `image_processor` in `processor_config.json`; the defaults are the
- * published values and apply when a checkpoint does not carry that file. `max_request_tokens` limits the image tokens
- * of one request, and with them the host memory that its decoded patches take.
+ * published values and apply when a checkpoint does not carry that file. `max_request_tokens` and
+ * `max_request_patch_bytes` limit the image tokens of one request and the host memory of its FP32 patches.
  */
 struct VisionConfig {
     int layers = 27;
@@ -39,6 +39,7 @@ struct VisionConfig {
     std::array<float, 3> mean{0.5f, 0.5f, 0.5f};
     std::array<float, 3> std_dev{0.5f, 0.5f, 0.5f};
     int max_request_tokens = 65536;
+    int64_t max_request_patch_bytes = 1LL << 30;
     int32_t image_token_id = 120120;
     int32_t image_start_token_id = 120118;
     int32_t image_end_token_id = 120119;
@@ -378,8 +379,8 @@ inline bool decode_image_rgb(
 
 /**
  * Decodes and preprocesses every image of a chat request, in the order of the rendered prompt. Returns false when one
- * cannot be used or when all together need more than `max_request_tokens`; like the official template, it does not
- * accept images in system messages.
+ * cannot be used or when all together go over a limit of `cfg`; like the official template, it does not accept
+ * images in system messages.
  */
 inline bool preprocess_request(
     const json::Value& request, const VisionConfig& cfg, std::vector<PreprocessedImage>& images) {
@@ -396,14 +397,16 @@ inline bool preprocess_request(
     }
     std::vector<std::string> urls;
     if (!extract_openai_image_urls(ordered, urls)) return false;
-    int64_t tokens = 0;
+    int64_t tokens = 0, patch_bytes = 0;
     for (const auto& url : urls) {
         std::vector<uint8_t> encoded, rgb;
         int width = 0, height = 0;
         if (!parse_data_url(url, encoded) || !decode_image_rgb(encoded, rgb, width, height)) return false;
         try {
-            tokens += plan_grid(width, height, cfg).tokens();
-            if (tokens > cfg.max_request_tokens) return false;
+            const ImageGrid grid = plan_grid(width, height, cfg);
+            tokens += grid.tokens();
+            patch_bytes += static_cast<int64_t>(grid.patches()) * cfg.patch_dim() * static_cast<int64_t>(sizeof(float));
+            if (tokens > cfg.max_request_tokens || patch_bytes > cfg.max_request_patch_bytes) return false;
             images.push_back(preprocess_rgb(rgb.data(), width, height, cfg));
         } catch (const std::invalid_argument&) {
             return false;
