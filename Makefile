@@ -209,6 +209,10 @@ tests/test_rocm_quant_skeleton: tests/test_rocm_quant_skeleton.hip src/rocm/kern
 tests/test_hy4_flash_rocm tests/test_hy4_flash_rocm_kv tests/test_hy4_flash_rocm_vision: %: %.hip tests/test_hy4_flash_rocm_common.hpp src/models/hy4_flash/rocm/kernels.o src/models/hy4_flash/rocm/fitq2.o src/rocm/kernels_fitq.o src/models/hy4_flash/rocm/kernels.hpp src/models/hy4_flash/config.hpp src/models/hy4_flash/dfly_config.hpp src/models/hy4_flash/dfly_reference.hpp src/models/hy4_flash/reference.hpp src/models/hy4_flash/fitq2_layout.hpp src/models/hy4_flash/vision.hpp tests/hy4_engram_golden.hpp tests/hy4_indexpool_golden.hpp tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp src/fitq2_format.hpp src/models/qwen4/fitq_weights.hpp
 	$(HIPCC) $(HIPFLAGS) -Itests -x hip $< -x none $(filter %.o,$^) -o $@ $(LDFLAGS)
 
+# Optional integration test. Pass the Hy4.1-flash FITQ2 checkpoint and a directory of upstream tower outputs at runtime.
+tests/test_hy4_flash_rocm_vision_weights: %: %.hip $(filter-out src/main_rocm.o,$(ROCM_OBJS)) $(ROCM_HDRS) tests/test_hy4_flash_rocm_common.hpp
+	$(HIPCC) $(HIPFLAGS) -Itests -x hip $< -x none $(filter %.o,$^) -o $@ $(LDFLAGS)
+
 # Optional integration test. Pass the Qwen4 NVFP4 checkpoint directory at runtime.
 tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode: %: %.hip $(filter-out src/main_rocm.o,$(ROCM_OBJS)) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip $< -x none $(filter %.o,$^) -o $@ $(LDFLAGS)

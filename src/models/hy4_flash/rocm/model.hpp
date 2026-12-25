@@ -254,6 +254,8 @@ public:
         int slot_id, const std::vector<PreprocessedImage>& images, const std::vector<int32_t>& prompt_ids,
         int32_t image_token_id);
     void clear_slot_vision(int slot_id) override;
+    /** Runs the vision tower, or returns the cached rows of an image with the same content hash. */
+    std::shared_ptr<Hy4RocmImage> encode_image(const PreprocessedImage& image);
 
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) override;
     void forward_logits(
@@ -482,8 +484,6 @@ private:
     void draft_attention(
         int layer, const std::vector<int>& group, const int32_t* h_positions, const int32_t* h_slots, int Q,
         hy4_rocm::Hy4Rows rows, hy4_rocm::Hy4Rows block_rows);
-
-    std::shared_ptr<Hy4RocmImage> encode_image(const PreprocessedImage& image);
 };
 
 /** Hands out aligned sub-buffers of one allocation. With a null base it only counts bytes. */
