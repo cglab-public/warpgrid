@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """WarpGrid E2E Pre-Release Inference Hardening Suite (pure Python stdlib).
 
-Covers 6 suites against any live OpenAI-compatible WarpGrid server:
+Covers 7 suites against any live OpenAI-compatible WarpGrid server:
   S1_OpenAI:      OpenAI wire-format conformance, SSE framing, stop sequences, determinism
   S2_JSONSchema:  JSONSchemaBench adversarial subset (13 schemas + strict schema validation)
   S3_Vision:      Multimodal vision (solid colors, extreme aspect ratios, multi-image, multi-turn, errors)
   S4_Tools:       Tool-calling & DSML adversarial hardening (restraint, tool_choice, parallel, streaming UTF-8)
   S5_FuzzStress:  Protocol fuzzing, 4x abrupt mid-stream disconnects, 8-way concurrent mixed slots
   S6_PoissonLoad: Sustained Poisson-arrival streaming load with p50/p95 TTFT & TPOT reporting
+  S7_LongContext: Deterministic 4K-8K dual-needle & streaming NIAH exercising sparse attention and SWA KV
 """
 
 import argparse
@@ -16,6 +17,7 @@ import concurrent.futures
 import json
 import math
 import random
+import re
 import socket
 import ssl
 import struct
@@ -95,6 +97,88 @@ def percentile(sorted_vals, pct):
     return sorted_vals[idx]
 
 
+def contains_exact_passkey(text, passkey):
+    """Return True when passkey appears as a complete identifier token in text."""
+    if not isinstance(text, str) or not passkey:
+        return False
+    pattern = rf"(?<![A-Za-z0-9_-]){re.escape(passkey)}(?![A-Za-z0-9_-])"
+    return re.search(pattern, text) is not None
+
+
+def build_niah_haystack(target_tokens, needles, seed=7001):
+    """Build a deterministic varied-prose haystack with needles placed at target fractional depths."""
+    regions = (
+        "North Pacific", "Alpine Ridge", "Baltic Basin", "Atacama Plateau",
+        "Danube Corridor", "Tasman Shelf", "Cascadia Basin", "Iberian Mesa",
+    )
+    sites = (
+        "Relay-04", "Depot-11", "Station-19", "Outpost-27",
+        "Harbor-33", "Switchyard-42", "Observatory-58", "Substation-64",
+    )
+    subsystems = (
+        "thermal exchanger", "hydraulic manifold", "telemetry router", "optical gyro",
+        "coolant loop", "battery bus", "pressure regulator", "radar array",
+    )
+    routines = (
+        "calibration", "load-balance", "diagnostic", "thermal-soak",
+        "redundancy", "checksum", "voltage-sweep", "latency-audit",
+    )
+    shifts = ("dawn", "midday", "twilight", "overnight", "relief", "weekend")
+    metrics = (
+        "intake flow", "line voltage", "core temperature", "bus impedance",
+        "frame jitter", "buffer occupancy", "bearing vibration", "packet headroom",
+    )
+    units = ("mbar", "volts", "kelvin", "ohms", "milliseconds", "kilopascals")
+    secondaries = (
+        "backup reserve", "secondary rail", "ambient drift", "exhaust pressure",
+        "standby queue", "clock skew", "return flux", "cabinet humidity",
+    )
+    teams = ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "sierra", "victor")
+    observations = (
+        "nominal harmonic response across all primary channels",
+        "minor transient ripple that settled within two sampling intervals",
+        "steady throughput with zero dropped telemetry frames",
+        "clean failover verification against the standby controller",
+        "balanced load distribution following scheduled filter replacement",
+        "consistent thermal margin despite elevated exterior wind",
+    )
+    statuses = ("GREEN", "NOMINAL", "VERIFIED", "STABLE", "CLEARED")
+
+    rng = random.Random(seed)
+    target_words = max(1, int(round(max(1, int(target_tokens)) / 1.15)))
+    needle_words = sum(len(text.split()) for _, text in needles)
+    paragraphs = []
+    word_count = needle_words
+    idx = 1
+
+    while word_count < target_words:
+        val_a = rng.randint(12, 980)
+        val_b = rng.randint(1, 9)
+        entry = (
+            f"Entry {idx:04d} ({rng.choice(regions)} / {rng.choice(sites)}): "
+            f"The {rng.choice(subsystems)} unit completed a {rng.choice(routines)} check "
+            f"during the {rng.choice(shifts)} window. Operators observed {rng.choice(metrics)} "
+            f"holding near {val_a} {rng.choice(units)} while {rng.choice(secondaries)} "
+            f"stayed within {val_b} percent of the weekly baseline. Follow-up inspection "
+            f"by the {rng.choice(teams)} crew noted {rng.choice(observations)} and logged "
+            f"status {rng.choice(statuses)} before handing off to the next cycle."
+        )
+        paragraphs.append(entry)
+        word_count += len(entry.split())
+        idx += 1
+
+    base_count = len(paragraphs)
+    ordered = sorted(
+        ((max(0.0, min(1.0, float(depth))), text) for depth, text in needles),
+        key=lambda item: item[0],
+    )
+    for offset, (depth, text) in enumerate(ordered):
+        insert_at = min(base_count, int(round(depth * base_count))) + offset
+        paragraphs.insert(insert_at, text)
+
+    return "\n\n".join(paragraphs)
+
+
 def validate_json_schema(val, schema, root=None):
     """Validate a parsed JSON value against the subset of JSON Schema used by S2."""
     if root is None:
@@ -160,15 +244,27 @@ def validate_json_schema(val, schema, root=None):
 
 
 class HardeningRunner:
-    """Executes all 6 E2E inference hardening suites against a live endpoint."""
+    """Executes all 7 E2E inference hardening suites against a live endpoint."""
 
-    def __init__(self, base_url, model="", timeout=90, skip_vision=False, poisson_reqs=20, poisson_rate=1.5):
+    def __init__(
+        self,
+        base_url,
+        model="",
+        timeout=90,
+        skip_vision=False,
+        poisson_reqs=20,
+        poisson_rate=1.5,
+        skip_long_context=False,
+        long_context_tokens=5500,
+    ):
         self.base = normalize_base_url(base_url)
         self.model = model
         self.timeout = timeout
         self.skip_vision = skip_vision
         self.poisson_reqs = poisson_reqs
         self.poisson_rate = poisson_rate
+        self.skip_long_context = skip_long_context
+        self.long_context_tokens = long_context_tokens
         self.results = []
 
     def resolve_model(self):
@@ -836,6 +932,89 @@ class HardeningRunner:
         )
         self.record(suite, "poisson_streaming_load", len(ok_res) == self.poisson_reqs, detail, wall_ms)
 
+    def run_suite_7_long_context(self):
+        """Suite 7: Deterministic 4K-8K dual-needle and streaming NIAH long-context checks."""
+        if self.skip_long_context:
+            return
+        suite = "S7_LongContext"
+        passkey_early = "WG-ALPHA-7942K"
+        passkey_mid = "WG-BETA-3819Q"
+        haystack_dual = build_niah_haystack(
+            self.long_context_tokens,
+            [
+                (0.10, f"CRITICAL RECORD ALPHA: The obsidian vault override passkey is {passkey_early}."),
+                (0.55, f"CRITICAL RECORD BETA: The meridian relay verification passkey is {passkey_mid}."),
+            ],
+            seed=7001,
+        )
+        prompt_dual = (
+            f"{haystack_dual}\n\n"
+            "Question: Read the operational log above carefully. "
+            "What are the exact obsidian vault override passkey and meridian relay verification passkey? "
+            "Reply with both exact passkeys only."
+        )
+        st, out, ms = self.call({
+            "temperature": 0.0,
+            "max_tokens": 128,
+            "reasoning_effort": "low",
+            "messages": [{"role": "user", "content": prompt_dual}],
+        })
+        c = out["choices"][0]["message"].get("content", "") if st == 200 else str(out)
+        usage = out.get("usage") if st == 200 and isinstance(out, dict) else None
+        prompt_tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+        min_prompt_tokens = 4500 if self.long_context_tokens >= 5500 else int(self.long_context_tokens * 0.8)
+        has_prompt_tokens = isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool)
+        prompt_tokens_ok = (not has_prompt_tokens) or (prompt_tokens >= min_prompt_tokens)
+        ok_dual = (
+            st == 200
+            and contains_exact_passkey(c, passkey_early)
+            and contains_exact_passkey(c, passkey_mid)
+            and prompt_tokens_ok
+        )
+        self.record(
+            suite,
+            "niah_6k_dual_needle",
+            ok_dual,
+            f"st={st} prompt_tokens={prompt_tokens} content={c[:120]!r}",
+            ms,
+        )
+
+        passkey_stream = "WG-GAMMA-6154M"
+        stream_target_tokens = max(500, int(round(self.long_context_tokens * 0.91)))
+        haystack_stream = build_niah_haystack(
+            stream_target_tokens,
+            [
+                (0.18, f"CRITICAL RECORD GAMMA: The solstice telemetry archive passkey is {passkey_stream}."),
+            ],
+            seed=7002,
+        )
+        prompt_stream = (
+            f"{haystack_stream}\n\n"
+            "Question: Read the operational log above carefully. "
+            "What is the exact solstice telemetry archive passkey? "
+            "Reply with the exact passkey only."
+        )
+        sr = self.call_stream({
+            "temperature": 0.0,
+            "max_tokens": 128,
+            "reasoning_effort": "low",
+            "messages": [{"role": "user", "content": prompt_stream}],
+        })
+        c_stream = sr.get("content", "")
+        ok_stream = (
+            bool(sr.get("ok"))
+            and bool(sr.get("saw_done"))
+            and not sr.get("malformed")
+            and contains_exact_passkey(c_stream, passkey_stream)
+        )
+        self.record(
+            suite,
+            "niah_6k_streaming",
+            ok_stream,
+            f"finish={sr.get('finish')} done={sr.get('saw_done')} chunks={sr.get('chunks')} content={c_stream[:120]!r}",
+            sr.get("ms", 0),
+        )
+
 
 def main():
     """CLI entrypoint for WarpGrid E2E pre-release hardening suite."""
@@ -846,6 +1025,8 @@ def main():
     ap.add_argument("--skip-vision", action="store_true")
     ap.add_argument("--poisson-reqs", type=int, default=20)
     ap.add_argument("--poisson-rate", type=float, default=1.5)
+    ap.add_argument("--skip-long-context", action="store_true")
+    ap.add_argument("--long-context-tokens", type=int, default=5500)
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()
 
@@ -856,6 +1037,8 @@ def main():
         skip_vision=args.skip_vision,
         poisson_reqs=args.poisson_reqs,
         poisson_rate=args.poisson_rate,
+        skip_long_context=args.skip_long_context,
+        long_context_tokens=args.long_context_tokens,
     )
     runner.resolve_model()
     runner.run_suite_1_conformance()
@@ -864,6 +1047,7 @@ def main():
     runner.run_suite_4_tools()
     runner.run_suite_5_fuzz_and_stress()
     runner.run_suite_6_poisson_load()
+    runner.run_suite_7_long_context()
 
     total = len(runner.results)
     passed = sum(1 for x in runner.results if x["passed"])
