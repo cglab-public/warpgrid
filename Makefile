@@ -268,7 +268,7 @@ CUDA_HDRS := src/dflash2/cuda/kernels.cuh src/dflash2/cuda/engine.cuh src/metal/
 DEEPSEEK_CUDA_HDRS := src/cuda/kernels_gguf.cuh src/cuda/kernels_exl3.cuh src/cuda/kernels_fitq.cuh src/cuda/deepseek_v41_cuda.hpp src/cuda/deepseek_v41_vision.cuh src/cuda/ds_slot_state_io.cuh src/deepseek_config.hpp src/deepseek_profile.hpp src/deepseek_server.hpp src/ds_tp_comm.hpp src/engram.hpp src/gguf.hpp src/gguf_iq_tables.hpp src/model_backend.hpp
 NEMOCHONK_CUDA_HDRS := src/models/nemochonk/cuda/model.hpp src/models/nemochonk/cuda/kernels.cuh src/models/nemochonk/cuda/dsa_kernels.cuh src/models/nemochonk/cuda/dflash2.cuh
 GLM_LOOP_CUDA_HDRS := src/models/glm_loop/cuda/model.hpp
-HY4_FLASH_CUDA_HDRS := src/models/hy4_flash/cuda/model.hpp src/models/hy4_flash/cuda/kernels.cuh src/models/hy4_flash/cuda/loader.cuh src/models/hy4_flash/cuda/dfly_kernels.cuh src/models/hy4_flash/cuda/dfly_loader.cuh src/models/hy4_flash/cuda/dfly.cuh src/models/hy4_flash/cuda/batch.cuh src/models/hy4_flash/cuda/fitq2_kernels.cuh src/models/hy4_flash/cuda/fitq2_banks.hpp src/models/hy4_flash/cuda/vision_kernels.cuh
+HY4_FLASH_CUDA_HDRS := src/models/hy4_flash/cuda/model.hpp src/models/hy4_flash/cuda/kernels.cuh src/models/hy4_flash/cuda/loader.cuh src/models/hy4_flash/cuda/dfly_kernels.cuh src/models/hy4_flash/cuda/dfly_loader.cuh src/models/hy4_flash/cuda/dfly.cuh src/models/hy4_flash/cuda/batch.cuh src/models/hy4_flash/cuda/fitq2_kernels.cuh src/models/hy4_flash/cuda/fitq2_banks.hpp src/models/hy4_flash/cuda/vision_kernels.cuh src/models/hy4_flash/cuda/vision.cuh src/models/hy4_flash/vision.hpp
 CUDA_HDRS += $(DEEPSEEK_CUDA_HDRS) $(NEMOCHONK_CUDA_HDRS) $(GLM_LOOP_CUDA_HDRS) $(HY4_FLASH_CUDA_HDRS)
 
 all: $(TARGET)
