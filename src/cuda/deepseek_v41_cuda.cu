@@ -3061,8 +3061,12 @@ struct DeepSeekV41Model::Impl {
         uint32_t N = hdr[0], K = hdr[1], bits = hdr[2];
         if (hdr[3] != 0u) {
             if (replicate_tp && comm.tp_size > 1) {
-                if (comm.tp_rank != 0) bits_arr.resize(total_groups);
-                comm.ctrl.broadcast_bytes(bits_arr.data(), total_groups);
+                if (comm.tp_rank == 0) {
+                    comm.ctrl.broadcast_bytes(bits_arr.data(), total_groups);
+                } else {
+                    bits_arr.resize(total_groups);
+                    comm.ctrl.recv_bytes(bits_arr.data(), total_groups);
+                }
             }
             if (shard_tp && replicate_tp && comm.tp_size > 1) {
                 throw std::runtime_error("Mixed-bit EXL3 EP sharding not supported via load_st_exl3_groups");
@@ -9123,7 +9127,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                                 moe_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
                                 (uint32_t)T, top_k_u, lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
                                 lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
-                                lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
+                                (lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) || lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
                                 fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr,
                                 false, lw.ffn_down_exps.exl3_exp_bits_x2, lw.ffn_down_exps.exl3_exp_offsets);
                             if (cold_dyn_layer) {
@@ -10874,7 +10878,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                         moe_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, ffn_ar_bf16,
                         (uint32_t)T, top_k_u, lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
                         lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
-                        lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
+                        (lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) || lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
                         has_parity ? &parity_split : nullptr);
                     moe_accum_in_ar_bf16 = true;
                 } else {
@@ -10885,7 +10889,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                         moe_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
                         (uint32_t)T, top_k_u, lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
                         lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
-                        lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
+                        (lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) || lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
                         nullptr, has_parity ? &parity_split : nullptr,
                         false, lw.ffn_down_exps.exl3_exp_bits_x2, lw.ffn_down_exps.exl3_exp_offsets);
                 }
@@ -14283,7 +14287,7 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
                         moe_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
                         (uint32_t)B, top_k_u, lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
                         lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
-                        lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
+                        (lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) || lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
                         fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr,
                         false, lw.ffn_down_exps.exl3_exp_bits_x2, lw.ffn_down_exps.exl3_exp_offsets);
                     if (cold_batch_dyn) {
@@ -14790,7 +14794,7 @@ bool DeepSeekV41Model::eval_routed_experts(
         impl_->b_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
         static_cast<uint32_t>(T), static_cast<uint32_t>(K), lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
         lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
-        lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
+        (lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) || lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
         nullptr, has_parity ? &parity_split : nullptr,
         false, lw.ffn_down_exps.exl3_exp_bits_x2, lw.ffn_down_exps.exl3_exp_offsets);
     cuda_check(cudaMemcpyAsync(impl_->h_pool_f32.data(), impl_->b_sub_out, act_elems * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream), "ep_eval_d2h_sub");
