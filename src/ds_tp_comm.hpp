@@ -231,7 +231,8 @@ public:
         return addr;
     }
 
-    void listen_on(const std::string& bind_host, int port) {
+    /** Listens on `port`, or on a free port that the system chooses when it is 0. Returns the port in use. */
+    int listen_on(const std::string& bind_host, int port) {
         sockaddr_in addr = resolve_ipv4(bind_host, port);
         listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
         if (listen_fd_ == kInvalidSocket) throw std::runtime_error("DsTpControlLink socket failed");
@@ -247,7 +248,15 @@ public:
             close_all();
             throw std::runtime_error("DsTpControlLink listen failed: " + msg);
         }
+        socklen_t len = sizeof(addr);
+        if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+            close_all();
+            throw std::runtime_error("DsTpControlLink getsockname failed");
+        }
+        return ntohs(addr.sin_port);
     }
+
+    int listen_ephemeral(const std::string& host) { return listen_on(host, 0); }
 
     void accept_workers(int tp_size) {
         peer_fds_.assign((size_t)(tp_size - 1), kInvalidSocket);
