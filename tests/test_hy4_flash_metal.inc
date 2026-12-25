@@ -1470,6 +1470,9 @@ static void test_packed_gemm_half_matches() {
             encode(enc, p_old, {b_f32, b_w, b_sr, b_wide}, old, MTLSizeMake((c.N + 63u) / 64u, (c.M + 31u) / 32u, 1), 128);
             encode(enc, p_cast, {b_wide, b_want}, static_cast<uint32_t>(values), MTLSizeMake((values / 4u + 255u) / 256u, 1, 1), 256);
         }));
+        std::memset(b_got.contents, 0x7E, b_got.length);
+        std::memset(b_got_wide.contents, 0x7E, b_got_wide.length);
+        size_t outside = 0;
         for (uint32_t n0 = 0; n0 < c.N; n0 += c.step) {
             decode.n0 = n0;
             decode.n = std::min(c.step, c.N - n0);
@@ -1480,7 +1483,13 @@ static void test_packed_gemm_half_matches() {
                     encode(enc, p_new, {b_f16, b_w, b_sr, b_got, b_got_wide}, now, MTLSizeMake((decode.n + 63u) / 64u, (c.M + 127u) / 128u, 1), 128);
                 }
             }));
+            const auto* narrow = static_cast<const uint16_t*>(b_got.contents);
+            const auto* wide = static_cast<const uint32_t*>(b_got_wide.contents);
+            for (size_t m = 0; m < c.M; ++m) {
+                for (size_t n = n0 + decode.n; n < c.N; ++n) outside += narrow[m * c.N + n] != 0x7E7Eu || wide[m * c.N + n] != 0x7E7E7E7Eu ? 1u : 0u;
+            }
         }
+        EXPECT_TRUE(outside == 0u);
         const std::vector<float> want = read_f32(b_wide, values), got = read_f32(b_got_wide, values);
         size_t changed = 0;
         for (size_t i = 0; i < values; ++i) changed += want[i] != got[i] ? 1u : 0u;

@@ -1700,8 +1700,8 @@ inline void hy4_packed_gemm(
     for (uint i = 0u; i < c.get_capacity(); ++i) {
         if (!c.is_valid_element(i)) continue;
         const auto at = c.get_multidimensional_index(i);
-        const uint n = p.n0 + at_n + uint(at[0]), m = m0 + uint(at[1]);
-        if (m >= p.M || n >= p.N) continue;
+        const uint part = at_n + uint(at[0]), n = p.n0 + part, m = m0 + uint(at[1]);
+        if (m >= p.M || part >= p.n || n >= p.N) continue;
         const float v = c[i] * p.unit * float(srow[n]);
         if (p.out_fp32 != 0u) wide[ulong(m) * p.N + n] = v;
         else out[ulong(m) * p.N + n] = bfloat(v);
