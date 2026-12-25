@@ -1,0 +1,656 @@
+#include "fitq2_format.hpp"
+#include "models/hy4_flash/dfly_reference.hpp"
+#include "models/hy4_flash/reference.hpp"
+#include "models/qwen4/fitq_weights.hpp"
+#include "test_hy4_flash_rocm_common.hpp"
+#include <memory>
+#include <set>
+
+namespace {
+
+using namespace hy4_rocm_test;
+using namespace ink::hy4_rocm;
+namespace ref = ink::hy4_flash_ref;
+namespace dref = ink::hy4_flash_dfly_ref;
+
+constexpr float kEps = 1e-5f;
+constexpr float kBf16Tol = 0.01f;
+
+void test_rmsnorm() {
+    const int T = 5, H = 1024;
+    In x(normal(static_cast<size_t>(T) * H, 4.0f)), w(normal(H, 0.3f, 1.0f));
+    Buf<Bf16> y(static_cast<size_t>(T) * H);
+    launch_hy4_rmsnorm_bf16(x.d.d, w.d.d, y.d, T, H, kEps, nullptr);
+    std::vector<float> r(x.h.size());
+    for (int t = 0; t < T; ++t) dref::rmsnorm_f32(x.h.data() + t * H, w.h.data(), r.data() + t * H, H, kEps);
+    check("hy4_rmsnorm_matches_reference", near_ref("rmsnorm", y, r, kBf16Tol));
+}
+
+void test_ihc_pre_post_head() {
+    const int T = 3, hc = 4, H = 3072;
+    const size_t flat = static_cast<size_t>(hc) * H;
+    In x(normal(T * flat, 1.0f));
+    const auto fn = normal(2 * hc * flat, 0.02f);
+    const std::vector<float> scale = {0.7f, -0.4f};
+    const auto base = normal(2 * hc, 0.8f);
+    Buf<float> d_fn(fn), d_scale(scale), d_base(base);
+    Buf<float> partial(static_cast<size_t>(T) * ((flat + 255) / 256) * 16);
+    Buf<Bf16> y(static_cast<size_t>(T) * H);
+    Buf<float> post(static_cast<size_t>(T) * hc);
+    launch_hy4_ihc_pre(x.d.d, d_fn.d, d_scale.d, d_base.d, partial.d, y.d, post.d, T, hc, H, 2.0f, 1e-6f, kEps, nullptr);
+    std::vector<float> ry(static_cast<size_t>(T) * H), rp(static_cast<size_t>(T) * hc);
+    ref::ihc_pre(x.h.data(), fn.data(), scale.data(), base.data(), ry.data(), rp.data(), T, hc, H);
+    const bool pre_y = near_ref("ihc_pre y", y, ry, kBf16Tol);
+    const bool pre_post = near_ref("ihc_pre post", post.get(), rp, 1e-4f);
+    check("hy4_ihc_pre_matches_reference", pre_y && pre_post);
+
+    In sub(normal(static_cast<size_t>(T) * H, 3.0f));
+    In norm(normal(H, 0.2f, 1.0f));
+    Buf<float> d_post(rp);
+    bool post_ok = true;
+    for (bool with_norm : {true, false}) {
+        In residual(x.h);
+        launch_hy4_rmsnorm_ihc_post(
+            sub.d.d, with_norm ? norm.d.d : nullptr, d_post.d, residual.d.d, T, hc, H, kEps, nullptr);
+        std::vector<float> s = sub.h;
+        if (with_norm) {
+            for (int t = 0; t < T; ++t) {
+                const size_t off = static_cast<size_t>(t) * H;
+                dref::rmsnorm_f32(sub.h.data() + off, norm.h.data(), s.data() + off, H, kEps);
+            }
+        }
+        std::vector<float> rr = x.h;
+        ref::ihc_post(s.data(), rp.data(), rr.data(), T, hc, H);
+        post_ok = near_ref(with_norm ? "ihc_post normed" : "ihc_post raw", residual.d, rr, kBf16Tol) && post_ok;
+    }
+    check("hy4_rmsnorm_ihc_post_matches_reference", post_ok);
+
+    const auto head_fn = normal(hc * flat, 0.02f);
+    const std::vector<float> head_scale = {0.9f};
+    const auto head_base = normal(hc, 0.8f);
+    Buf<float> d_hfn(head_fn), d_hs(head_scale), d_hb(head_base);
+    Buf<Bf16> hy(static_cast<size_t>(T) * H);
+    launch_hy4_ihc_head(x.d.d, d_hfn.d, d_hs.d, d_hb.d, hy.d, T, hc, H, 1e-6f, kEps, nullptr);
+    std::vector<float> rh(static_cast<size_t>(T) * H);
+    ref::ihc_head(x.h.data(), head_fn.data(), head_scale[0], head_base.data(), rh.data(), T, hc, H);
+    check("hy4_ihc_head_matches_reference", near_ref("ihc_head", hy, rh, kBf16Tol));
+}
+
+void test_engram_lookup() {
+    const int T = 4, heads = 16, D = 96;
+    const int64_t n_rows = 1000;
+    std::vector<uint8_t> q(static_cast<size_t>(n_rows) * D / 2);
+    for (uint8_t& b : q) b = static_cast<uint8_t>((1u + g_rng() % 15u) | ((1u + g_rng() % 15u) << 4u));
+    std::vector<uint16_t> sc(static_cast<size_t>(n_rows));
+    std::uniform_real_distribution<float> ds(1e-3f, 4e-2f);
+    for (uint16_t& s : sc) s = ink::fitq2::f32_to_f16(ds(g_rng));
+    std::vector<int32_t> hashes(static_cast<size_t>(T) * heads);
+    for (int32_t& h : hashes) h = static_cast<int32_t>(g_rng() % n_rows);
+    hashes[0] = static_cast<int32_t>(n_rows - 1);
+    hashes[1] = 0;
+    for (int h = 0; h < heads; ++h) hashes[static_cast<size_t>(2) * heads + h] = -1;
+    In norms(normal(static_cast<size_t>(heads) * D, 0.2f, 1.0f));
+
+    std::vector<float> r(static_cast<size_t>(T) * heads * D, 0.0f);
+    for (int t = 0; t < T; ++t) {
+        for (int h = 0; h < heads; ++h) {
+            const int32_t row = hashes[static_cast<size_t>(t) * heads + h];
+            if (row < 0) continue;
+            std::vector<float> v(D);
+            for (int d = 0; d < D; ++d) {
+                const uint8_t byte = q[static_cast<size_t>(row) * (D / 2) + d / 2];
+                const int code = (d & 1) ? (byte >> 4) : (byte & 15);
+                v[static_cast<size_t>(d)] = static_cast<float>(code - 8) * ink::fitq2::f16_to_f32(sc[static_cast<size_t>(row)]);
+            }
+            dref::rmsnorm_f32(
+                v.data(), norms.h.data() + static_cast<size_t>(h) * D,
+                r.data() + (static_cast<size_t>(t) * heads + h) * D, D, kEps);
+        }
+    }
+    Buf<int32_t> d_h(hashes);
+    Buf<uint8_t> d_q(q);
+    Buf<uint16_t> d_s(sc);
+    Buf<Bf16> out(std::vector<Bf16>(r.size(), __float2bfloat16(7.0f)));
+    launch_hy4_engram_lookup_int4(d_h.d, d_q.d, d_s.d, norms.d.d, out.d, T, heads, D, n_rows, kEps, nullptr);
+    const auto got = In::widen(out.get());
+    bool skipped_zero = true;
+    for (int i = 0; i < heads * D; ++i) skipped_zero = skipped_zero && got[static_cast<size_t>(2) * heads * D + i] == 0.0f;
+    check("hy4_engram_int4_group96_lookup_matches_reference", near_ref("engram", got, r, kBf16Tol) && skipped_zero);
+}
+
+void test_engram_gate_add() {
+    const int T = 2, hc = 4, H = 3072;
+    const size_t sH = H;
+    In bias(normal((hc + 1) * sH, 0.2f)), kn(normal(hc * sH, 0.2f, 1.0f)), qn(normal(hc * sH, 0.2f, 1.0f));
+    In gamma(normal(sH, 0.5f)), scales(normal(hc * sH, 0.3f, 1.0f)), res(normal(T * hc * sH, 1.0f));
+    auto correlated = normal(T * (hc + 1) * sH, 0.8f);
+    for (int t = 0; t < T; ++t) {
+        for (int c = 0; c < hc; ++c) {
+            for (size_t d = 0; d < sH; ++d) correlated[(t * (hc + 1) + c) * sH + d] += 0.02f * (c + 1) * res.h[(t * hc + c) * sH + d];
+        }
+    }
+    In proj(correlated);
+    std::vector<float> r = res.h;
+    for (int t = 0; t < T; ++t) {
+        auto biased = [&](int row) {
+            std::vector<float> v(sH);
+            for (size_t d = 0; d < sH; ++d) v[d] = proj.h[(t * (hc + 1) + row) * sH + d] + bias.h[row * sH + d];
+            return v;
+        };
+        std::vector<float> vn(sH), k(sH), q(sH);
+        dref::rmsnorm_f32(biased(hc).data(), gamma.h.data(), vn.data(), H, kEps);
+        for (int c = 0; c < hc; ++c) {
+            float* rc = r.data() + (t * hc + c) * sH;
+            dref::rmsnorm_f32(biased(c).data(), kn.h.data() + c * sH, k.data(), H, kEps);
+            dref::rmsnorm_f32(rc, qn.h.data() + c * sH, q.data(), H, kEps);
+            double dot = 0.0;
+            for (size_t d = 0; d < sH; ++d) dot += static_cast<double>(q[d]) * k[d];
+            const double alpha = 1.0 / (1.0 + std::exp(-dot / std::sqrt(static_cast<double>(H))));
+            for (size_t d = 0; d < sH; ++d) rc[d] += static_cast<float>(alpha * scales.h[c * sH + d] * vn[d]);
+        }
+    }
+    launch_hy4_engram_gate_add(
+        proj.d.d, bias.d.d, kn.d.d, qn.d.d, gamma.d.d, scales.d.d, res.d.d, T, hc, H, kEps, nullptr);
+    check("hy4_engram_gate_add_matches_formula", near_ref("engram gate", res.d, r, kBf16Tol));
+}
+
+/** Random FITQ2 streams, scales, and input signs. */
+struct FitqMatrix {
+    ink::fitq2::Fitq2CodeDesc code;
+    uint32_t N, K;
+    std::vector<uint32_t> streams, signs;
+    std::vector<uint16_t> srow;
+    FitqMatrix(int code_id, uint32_t n, uint32_t k, float lo, float hi)
+        : code(ink::fitq2::lookup(code_id)), N(n), K(k),
+          streams(static_cast<size_t>(n >> 4u) * (k >> 4u) * static_cast<size_t>(code.words())), signs((k + 31u) / 32u), srow(n) {
+        std::uniform_real_distribution<float> dist(lo, hi);
+        for (uint32_t& w : streams) w = g_rng();
+        for (uint32_t& w : signs) w = g_rng();
+        for (uint16_t& s : srow) s = ink::fitq2::f32_to_f16(dist(g_rng));
+    }
+    std::vector<float> dense(const std::vector<uint32_t>& in_signs) const {
+        std::vector<float> out(static_cast<size_t>(N) * K);
+        ink::fitq2::reconstruct_rotated_f32(
+            code, reinterpret_cast<const uint8_t*>(streams.data()), streams.size() * sizeof(uint32_t),
+            srow.data(), srow.size(), N, K, out.data(), out.size(), code.unit_f32());
+        std::vector<double> row(K);
+        for (uint32_t r = 0; r < N; ++r) {
+            float* p = out.data() + static_cast<size_t>(r) * K;
+            std::copy(p, p + K, row.begin());
+            ink::fitq2::apply_rot_inv_f64(row.data(), K, 128u, in_signs.data());
+            for (uint32_t c = 0; c < K; ++c) p[c] = static_cast<float>(row[c]);
+        }
+        return out;
+    }
+};
+
+void test_fitq2_unrotate() {
+    bool ok = true;
+    for (int code_id : {1035, 4}) {
+        FitqMatrix m(code_id, 896u, 512u, 0.01f, 0.05f);
+        Buf<uint32_t> st(m.streams), sg(m.signs);
+        Buf<uint16_t> sr(m.srow);
+        Buf<Bf16> out(static_cast<size_t>(m.N) * m.K);
+        launch_hy4_fitq2_unrotate_bf16(
+            st.d, sr.d, sg.d, out.d, m.N, m.K, static_cast<uint32_t>(code_id), m.code.unit_f32(), m.code.centre, 128u, nullptr);
+        ok = near_ref(m.code.name, out, m.dense(m.signs), kBf16Tol) && ok;
+    }
+    check("hy4_fitq2_kv_b_unrotate_matches_reference", ok);
+}
+
+void test_mla_prep_absorb_unabsorb() {
+    Hy4MlaDims dims;
+    dims.heads = 3;
+    const int stride = dims.kv_rank + dims.rope_dim;
+    const int max_len = 64;
+    RowSet rows({40, 17, 41}, {0, 1, 0});
+    const int T = 3;
+    In kv_a(normal(static_cast<size_t>(T) * stride, 2.0f)), norm(normal(dims.kv_rank, 0.2f, 1.0f));
+    Buf<Bf16> kv0(static_cast<size_t>(max_len) * stride), kv1(static_cast<size_t>(max_len) * stride);
+    Buf<Hy4KvView> views(std::vector<Hy4KvView>{{kv0.d, nullptr, nullptr, 0}, {kv1.d, nullptr, nullptr, 0}});
+    launch_hy4_mla_prep_kv(kv_a.d.d, norm.d.d, views.d, rows.view(), dims, nullptr);
+    std::vector<float> r0(kv0.n, 0.0f), r1(kv1.n, 0.0f);
+    for (int t = 0; t < T; ++t) {
+        float* dst = (rows.slot[t] ? r1 : r0).data() + static_cast<size_t>(rows.pos[t]) * stride;
+        const float* src = kv_a.h.data() + static_cast<size_t>(t) * stride;
+        dref::rmsnorm_f32(src, norm.h.data(), dst, dims.kv_rank, dims.eps);
+        rope(src + dims.kv_rank, dst + dims.kv_rank, dims.rope_dim, rows.pos[t], dims.rope_theta);
+    }
+    const bool s0 = near_ref("kv slot0", kv0, r0, kBf16Tol);
+    const bool s1 = near_ref("kv slot1", kv1, r1, kBf16Tol);
+    check("hy4_mla_prep_kv_rope_writes_only_its_slot_rows", s0 && s1);
+
+    const int qk = dims.qk_nope + dims.rope_dim;
+    const int up = dims.qk_nope + dims.v_dim;
+    In q_b(normal(static_cast<size_t>(T) * dims.heads * qk, 1.0f));
+    In kv_b(normal(static_cast<size_t>(dims.heads) * up * dims.kv_rank, 0.05f));
+    Buf<Bf16> q_mla(static_cast<size_t>(T) * dims.heads * stride);
+    launch_hy4_mla_absorb_q(q_b.d.d, kv_b.d.d, q_mla.d, rows.view(), dims, nullptr);
+    std::vector<float> rc(static_cast<size_t>(T) * dims.heads * dims.kv_rank), rr(static_cast<size_t>(T) * dims.heads * dims.rope_dim);
+    std::vector<float> gc(rc.size()), gr(rr.size());
+    const auto got_q = In::widen(q_mla.get());
+    for (int t = 0; t < T; ++t) {
+        for (int h = 0; h < dims.heads; ++h) {
+            const size_t i = static_cast<size_t>(t) * dims.heads + h;
+            const float* q = q_b.h.data() + i * qk;
+            for (int k = 0; k < dims.kv_rank; ++k) {
+                double acc = 0.0;
+                for (int d = 0; d < dims.qk_nope; ++d) acc += static_cast<double>(q[d]) * kv_b.h[(static_cast<size_t>(h) * up + d) * dims.kv_rank + k];
+                rc[i * dims.kv_rank + k] = static_cast<float>(acc);
+                gc[i * dims.kv_rank + k] = got_q[i * stride + k];
+            }
+            rope(q + dims.qk_nope, rr.data() + i * dims.rope_dim, dims.rope_dim, rows.pos[t], dims.rope_theta);
+            for (int d = 0; d < dims.rope_dim; ++d) gr[i * dims.rope_dim + d] = got_q[i * stride + dims.kv_rank + d];
+        }
+    }
+    const bool content = near_ref("absorb content", gc, rc, kBf16Tol);
+    const bool rotary = near_ref("absorb rope", gr, rr, kBf16Tol);
+    check("hy4_mla_absorb_q_rope_matches_formula", content && rotary);
+
+    In lat(normal(static_cast<size_t>(T) * dims.heads * dims.kv_rank, 1.0f));
+    In gate(normal(static_cast<size_t>(T) * dims.heads * dims.v_dim, 2.0f));
+    bool ok = true;
+    for (bool gated : {true, false}) {
+        Buf<Bf16> v(gate.h.size());
+        launch_hy4_mla_unabsorb_v_gate(lat.d.d, kv_b.d.d, gated ? gate.d.d : nullptr, v.d, T, dims, nullptr);
+        std::vector<float> rv(gate.h.size());
+        for (int t = 0; t < T; ++t) {
+            for (int h = 0; h < dims.heads; ++h) {
+                const size_t i = static_cast<size_t>(t) * dims.heads + h;
+                for (int d = 0; d < dims.v_dim; ++d) {
+                    double acc = 0.0;
+                    for (int k = 0; k < dims.kv_rank; ++k) {
+                        acc += static_cast<double>(lat.h[i * dims.kv_rank + k]) * kv_b.h[(static_cast<size_t>(h) * up + dims.qk_nope + d) * dims.kv_rank + k];
+                    }
+                    const double g = gated ? 1.0 / (1.0 + std::exp(-static_cast<double>(gate.h[i * dims.v_dim + d]))) : 1.0;
+                    rv[i * dims.v_dim + d] = static_cast<float>(acc * g);
+                }
+            }
+        }
+        ok = near_ref(gated ? "unabsorb gated" : "unabsorb", v, rv, kBf16Tol) && ok;
+    }
+    check("hy4_mla_unabsorb_v_gate_matches_formula", ok);
+}
+
+void test_mla_attention_modes() {
+    Hy4MlaDims dims;
+    dims.heads = 3;
+    const int stride = dims.kv_rank + dims.rope_dim;
+    const int len = 96;
+    const int sparse_k = 24;
+    const float scale = 1.0f / 16.0f;
+    RowSet rows({90, 50, 91}, {0, 1, 0});
+    const int T = 3;
+    In kv0(normal(static_cast<size_t>(len) * stride, 1.0f)), kv1(normal(static_cast<size_t>(len) * stride, 1.0f));
+    Buf<Hy4KvView> views(std::vector<Hy4KvView>{{kv0.d.d, nullptr, nullptr, 0}, {kv1.d.d, nullptr, nullptr, 0}});
+    In q(normal(static_cast<size_t>(T) * dims.heads * stride, 1.0f));
+    const auto sink = normal(dims.heads, 1.0f, 2.0f);
+    Buf<float> d_sink(sink);
+    std::vector<int32_t> sparse(static_cast<size_t>(T) * sparse_k, -1);
+    for (int t = 0; t < T; ++t) {
+        std::vector<int32_t> all(static_cast<size_t>(rows.pos[t] + 1));
+        for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<int32_t>(i);
+        std::shuffle(all.begin(), all.end(), g_rng);
+        std::copy(all.begin(), all.begin() + sparse_k - 2, sparse.begin() + t * sparse_k);
+    }
+    Buf<int32_t> d_sparse(sparse);
+    struct Mode {
+        const char* test;
+        int window;
+        int sparse_k;
+    };
+    for (const Mode& m : {Mode{"hy4_mla_attn_full_history_matches_reference", 0, 0},
+                          Mode{"hy4_mla_attn_sliding_window_matches_reference", 20, 0},
+                          Mode{"hy4_mla_attn_sparse_topk_matches_reference", 0, sparse_k}}) {
+        std::vector<float> r(static_cast<size_t>(T) * dims.heads * dims.kv_rank);
+        for (int t = 0; t < T; ++t) {
+            const int pos = rows.pos[t];
+            std::vector<int32_t> idx;
+            if (m.sparse_k > 0) {
+                idx.assign(sparse.begin() + t * sparse_k, sparse.begin() + (t + 1) * sparse_k);
+            } else {
+                for (int j = m.window > 0 ? pos + 1 - m.window : 0; j <= pos; ++j) idx.push_back(j);
+            }
+            const float* kv = (rows.slot[t] ? kv1 : kv0).h.data();
+            dref::mla_draft_attention_reuse(
+                q.h.data() + static_cast<size_t>(t) * dims.heads * stride, kv, kv + static_cast<size_t>(pos) * stride,
+                sink.data(), idx.data(), static_cast<int>(idx.size()),
+                r.data() + static_cast<size_t>(t) * dims.heads * dims.kv_rank, 1, dims.heads, pos, dims.kv_rank, dims.rope_dim, scale);
+        }
+        Buf<Bf16> out(r.size());
+        launch_hy4_mla_attn(
+            q.d.d, views.d, d_sink.d, m.sparse_k > 0 ? d_sparse.d : nullptr, out.d, rows.view(), dims, m.window, m.sparse_k, scale, nullptr);
+        check(m.test, near_ref(m.test, out, r, 0.015f));
+    }
+}
+
+void test_indexpool() {
+    const int D = 128, R = 4, heads = 16, max_pos = 400, cand = 64;
+    const int max_groups = max_pos / R;
+    RowSet rows({299, 201, 7}, {0, 1, 2});
+    const int T = 3;
+    In raw(normal(static_cast<size_t>(T) * D, 2.0f)), tnorm(normal(D, 0.2f, 1.0f));
+    std::vector<std::unique_ptr<In>> tok, pool;
+    std::vector<Hy4IndexView> h_views;
+    std::vector<std::vector<float>> r_tok, r_pool;
+    for (int s = 0; s < T; ++s) {
+        tok.push_back(std::make_unique<In>(normal(static_cast<size_t>(max_pos) * D, 1.0f)));
+        pool.push_back(std::make_unique<In>(normal(static_cast<size_t>(max_groups) * D, 1.0f)));
+        h_views.push_back({tok.back()->d.d, pool.back()->d.d, 0});
+        r_tok.push_back(tok.back()->h);
+        r_pool.push_back(pool.back()->h);
+        dref::rmsnorm_f32(raw.h.data() + s * D, tnorm.h.data(), r_tok.back().data() + static_cast<size_t>(rows.pos[s]) * D, D, kEps);
+    }
+    Buf<Hy4IndexView> views(h_views);
+    launch_hy4_indexpool_token_k(raw.d.d, tnorm.d.d, views.d, rows.view(), D, kEps, nullptr);
+    bool tok_ok = true;
+    for (size_t s = 0; s < 3; ++s) tok_ok = near_ref("token_k", tok[s]->d, r_tok[s], kBf16Tol) && tok_ok;
+    check("hy4_indexpool_token_key_norm_writes_only_its_row", tok_ok);
+
+    const auto wv = normal(static_cast<size_t>(D) * D, 0.09f), wg = normal(static_cast<size_t>(D) * D, 0.09f);
+    const auto ape = normal(static_cast<size_t>(R) * D, 0.5f), kn = normal(D, 0.2f, 1.0f);
+    for (int s = 0; s < T; ++s) {
+        const int pos = rows.pos[s];
+        if ((pos + 1) % R != 0) continue;
+        std::vector<float> vg(static_cast<size_t>(R) * 2 * D);
+        for (int m = 0; m < R; ++m) {
+            const float* k = r_tok[static_cast<size_t>(s)].data() + static_cast<size_t>(pos / R * R + m) * D;
+            for (int d = 0; d < D; ++d) {
+                double v = 0.0, g = 0.0;
+                for (int j = 0; j < D; ++j) {
+                    v += static_cast<double>(k[j]) * wv[static_cast<size_t>(d) * D + j];
+                    g += static_cast<double>(k[j]) * wg[static_cast<size_t>(d) * D + j];
+                }
+                vg[static_cast<size_t>(m) * 2 * D + d] = static_cast<float>(v);
+                vg[static_cast<size_t>(m) * 2 * D + D + d] = static_cast<float>(g);
+            }
+        }
+        ref::indexpool_gated_pool(vg.data(), ape.data(), kn.data(), r_pool[static_cast<size_t>(s)].data() + static_cast<size_t>(pos / R) * D, R, D, kEps);
+    }
+    Buf<float> d_wv(wv), d_wg(wg), d_ape(ape), d_kn(kn);
+    launch_hy4_indexpool_pool(d_wv.d, d_wg.d, d_ape.d, d_kn.d, views.d, rows.view(), R, D, kEps, nullptr);
+    bool pool_ok = true;
+    for (size_t s = 0; s < 3; ++s) pool_ok = near_ref("pool_k", pool[s]->d, r_pool[s], 0.02f) && pool_ok;
+    check("hy4_indexpool_gated_pool_only_on_completed_groups", pool_ok);
+
+    In iq(normal(static_cast<size_t>(T) * heads * D, 1.0f)), iw(normal(static_cast<size_t>(T) * heads, 0.5f, 0.6f));
+    std::vector<std::unique_ptr<In>> keys;
+    std::vector<Hy4IndexView> key_views;
+    for (size_t s = 0; s < 3; ++s) {
+        keys.push_back(std::make_unique<In>(r_pool[s]));
+        key_views.push_back({nullptr, keys[s]->d.d, 0});
+    }
+    Buf<Hy4IndexView> d_key_views(key_views);
+    Buf<float> scores(static_cast<size_t>(T) * max_groups);
+    Buf<int32_t> topk(static_cast<size_t>(T) * cand);
+    launch_hy4_indexpool_topk(iq.d.d, iw.d.d, d_key_views.d, scores.d, topk.d, rows.view(), heads, D, R, cand, max_groups, nullptr);
+    const auto got = topk.get();
+    bool topk_ok = true;
+    for (int t = 0; t < T; ++t) {
+        const int pos = rows.pos[t];
+        const int groups = (pos + 1) / R;
+        const auto& key = keys[static_cast<size_t>(t)]->h;
+        std::multiset<int32_t> want;
+        for (int p = groups * R; p <= pos; ++p) want.insert(p);
+        std::vector<std::pair<double, int>> sc;
+        for (int g = 0; g < groups; ++g) {
+            double tot = 0.0;
+            for (int h = 0; h < heads; ++h) {
+                double dot = 0.0;
+                for (int d = 0; d < D; ++d) dot += static_cast<double>(iq.h[(static_cast<size_t>(t) * heads + h) * D + d]) * key[static_cast<size_t>(g) * D + d];
+                tot += iw.h[static_cast<size_t>(t) * heads + h] * std::max(dot, 0.0);
+            }
+            sc.push_back({-tot, g});
+        }
+        std::sort(sc.begin(), sc.end());
+        const int take = std::min<int>(groups, (cand - static_cast<int>(want.size())) / R);
+        if (take < groups && sc[static_cast<size_t>(take)].first - sc[static_cast<size_t>(take - 1)].first < 0.01) {
+            printf("  topk row %d: reference cutoff is a near tie\n", t);
+            topk_ok = false;
+        }
+        for (int k = 0; k < take; ++k) {
+            for (int m = 0; m < R; ++m) want.insert(sc[static_cast<size_t>(k)].second * R + m);
+        }
+        while (static_cast<int>(want.size()) < cand) want.insert(-1);
+        const std::multiset<int32_t> have(got.begin() + t * cand, got.begin() + (t + 1) * cand);
+        if (have != want) {
+            printf("  topk row %d differs from the reference selection\n", t);
+            topk_ok = false;
+        }
+    }
+    check("hy4_indexpool_topk_selects_reference_positions", topk_ok);
+}
+
+void test_latent_moe_route() {
+    const int T = 6, E = 512, K = 16;
+    const auto lg = normal(static_cast<size_t>(T) * E, 1.5f), bias = normal(E, 0.1f);
+    std::vector<int32_t> ri(static_cast<size_t>(T) * K);
+    std::vector<float> rw(ri.size());
+    ref::latent_moe_route(lg.data(), bias.data(), ri.data(), rw.data(), T, E, K, 3.998f);
+    Buf<float> d_l(lg), d_b(bias), w(rw.size());
+    Buf<int32_t> ids(ri.size());
+    launch_hy4_latent_moe_route(d_l.d, d_b.d, ids.d, w.d, T, E, K, 3.998f, true, nullptr);
+    const bool same = ids.get() == ri;
+    check("hy4_latent_moe_route_matches_reference", near_ref("route weights", w.get(), rw, 1e-4f) && same);
+}
+
+void test_fitq2_latent_moe() {
+    struct Shape {
+        const char* test;
+        uint32_t T, D, E;
+    };
+    const float limit = 10.0f;
+    const uint32_t K_top = 16u;
+    for (const Shape& s : {Shape{"hy4_fitq2_latent_moe_decode_clamped_swiglu_parity", 1u, 1536u, 16u},
+                           Shape{"hy4_fitq2_latent_moe_prefill_clamped_swiglu_parity", 20u, 512u, 24u}}) {
+        const uint32_t inter = s.D;
+        std::vector<ink::Qwen4FitqExpertDesc> descs(s.E);
+        std::vector<uint32_t> gst, dst, gsign, dsign;
+        std::vector<uint16_t> gsr, dsr;
+        std::vector<std::vector<float>> gu_w, dn_w;
+        for (uint32_t e = 0; e < s.E; ++e) {
+            FitqMatrix gu(10325, 2u * inter, s.D, 0.1f, 0.3f);
+            FitqMatrix dn((e % 3u) ? 2030 : 10235, s.D, inter, 0.01f, 0.05f);
+            if (e == 0u) {
+                gsign = gu.signs;
+                dsign = dn.signs;
+            }
+            auto& d = descs[e];
+            d = ink::Qwen4FitqExpertDesc{};
+            d.gu_streams_off = gst.size();
+            d.gu_srow_off = gsr.size();
+            d.gu_code_id = static_cast<uint32_t>(gu.code.code_id);
+            d.gu_W = static_cast<uint32_t>(gu.code.words());
+            d.gu_unit = gu.code.unit_f32();
+            d.gu_centre = gu.code.centre;
+            d.dn_streams_off = dst.size();
+            d.dn_srow_off = dsr.size();
+            d.dn_code_id = static_cast<uint32_t>(dn.code.code_id);
+            d.dn_W = static_cast<uint32_t>(dn.code.words());
+            d.dn_unit = dn.code.unit_f32();
+            d.dn_centre = dn.code.centre;
+            gst.insert(gst.end(), gu.streams.begin(), gu.streams.end());
+            gsr.insert(gsr.end(), gu.srow.begin(), gu.srow.end());
+            dst.insert(dst.end(), dn.streams.begin(), dn.streams.end());
+            dsr.insert(dsr.end(), dn.srow.begin(), dn.srow.end());
+            gu_w.push_back(gu.dense(gsign));
+            dn_w.push_back(dn.dense(dsign));
+        }
+        const uint32_t slots = s.T * K_top;
+        In x(normal(static_cast<size_t>(s.T) * s.D, 1.0f));
+        std::vector<int32_t> ids(slots);
+        std::vector<float> wts(slots);
+        std::uniform_real_distribution<float> dw(0.05f, 0.5f);
+        for (uint32_t t = 0; t < s.T; ++t) {
+            std::vector<int32_t> all(s.E);
+            for (uint32_t e = 0; e < s.E; ++e) all[e] = static_cast<int32_t>(e);
+            std::shuffle(all.begin(), all.end(), g_rng);
+            for (uint32_t k = 0; k < K_top; ++k) {
+                ids[t * K_top + k] = all[k];
+                wts[t * K_top + k] = dw(g_rng);
+            }
+        }
+        std::vector<float> r(static_cast<size_t>(s.T) * s.D, 0.0f);
+        size_t clamped = 0;
+        for (uint32_t t = 0; t < s.T; ++t) {
+            const float* xt = x.h.data() + static_cast<size_t>(t) * s.D;
+            for (uint32_t k = 0; k < K_top; ++k) {
+                const size_t e = static_cast<size_t>(ids[t * K_top + k]);
+                std::vector<float> gu(2u * inter), act(inter);
+                for (uint32_t i = 0; i < 2u * inter; ++i) {
+                    float acc = 0.0f;
+                    for (uint32_t c = 0; c < s.D; ++c) acc += gu_w[e][static_cast<size_t>(i) * s.D + c] * xt[c];
+                    gu[i] = acc;
+                }
+                for (uint32_t i = 0; i < inter; ++i) {
+                    clamped += gu[i] > limit || std::fabs(gu[inter + i]) > limit;
+                    act[i] = ref::clamped_swiglu(gu[i], gu[inter + i], limit);
+                }
+                for (uint32_t i = 0; i < s.D; ++i) {
+                    float acc = 0.0f;
+                    for (uint32_t c = 0; c < inter; ++c) acc += dn_w[e][static_cast<size_t>(i) * inter + c] * act[c];
+                    r[static_cast<size_t>(t) * s.D + i] += wts[t * K_top + k] * acc;
+                }
+            }
+        }
+        Buf<int32_t> d_ids(ids);
+        Buf<float> d_w(wts), xr(x.h.size()), gt(static_cast<size_t>(slots) * 2u * inter);
+        Buf<float> ar(static_cast<size_t>(slots) * inter), dt(static_cast<size_t>(slots) * s.D);
+        Buf<ink::Qwen4FitqExpertDesc> d_descs(descs);
+        Buf<uint32_t> d_gst(gst), d_dst(dst), d_gs(gsign), d_ds(dsign);
+        Buf<uint16_t> d_gsr(gsr), d_dsr(dsr);
+        Buf<Bf16> out(r.size());
+        launch_hy4_fitq2_latent_moe_bf16(
+            x.d.d, d_ids.d, d_w.d, d_descs.d, d_gst.d, d_gsr.d, d_gs.d, d_dst.d, d_dsr.d, d_ds.d,
+            xr.d, gt.d, ar.d, dt.d, out.d, s.T, K_top, s.D, inter, 128u, 128u, limit, nullptr);
+        const size_t total = static_cast<size_t>(slots) * inter;
+        const bool exercised = clamped > total / 100u && clamped < total;
+        if (!exercised) printf("  clamp engaged on %zu of %zu activations\n", clamped, total);
+        check(s.test, near_ref(s.test, out, r, 0.02f) && exercised);
+    }
+}
+
+void test_dfly_fusion_and_indices() {
+    const int Q = 8, H = 1024;
+    const size_t sH = H;
+    In blocks(normal(Q * sH, 1.0f)), hidden(normal(sH, 2.0f)), en(normal(sH, 0.2f, 1.0f)), hn(normal(sH, 0.2f, 1.0f));
+    In eh(normal(2 * sH * sH, 0.02f)), g0(normal(sH, 0.7f)), g1(normal(sH, 0.7f)), g2(normal(sH, 0.7f));
+    bool ok = true;
+    for (bool fuse012 : {true, false}) {
+        In b(blocks.h);
+        Buf<Bf16> comb(2 * sH), fused(sH);
+        launch_hy4_dfly_mtp_fusion(
+            b.d.d, hidden.d.d, en.d.d, hn.d.d, eh.d.d, g0.d.d, g1.d.d, g2.d.d, comb.d, fused.d, Q, H, kEps, fuse012, nullptr);
+        std::vector<float> r = blocks.h;
+        dref::mtp_fusion(
+            r.data(), hidden.h.data(), en.h.data(), hn.h.data(), eh.h.data(), g0.h.data(), g1.h.data(), g2.h.data(), Q, H, kEps, fuse012);
+        ok = near_ref(fuse012 ? "fuse012" : "slot0", b.d, r, kBf16Tol) && ok;
+    }
+    check("hy4_dfly_mtp_fusion_matches_reference", ok);
+
+    const int len = 40, window = 16;
+    std::vector<int32_t> hist(len);
+    for (int i = 0; i < len; ++i) hist[static_cast<size_t>(i)] = (i % 9 == 0) ? -1 : 3 * i;
+    Buf<int32_t> d_hist(hist);
+    bool idx_ok = true;
+    for (int anchor : {100, 5}) {
+        std::vector<int32_t> r;
+        for (int q = 0; q < Q; ++q) {
+            std::vector<int32_t> row;
+            dref::build_reuse_sparse_indices(hist.data(), len, anchor, window, Q, q, row);
+            r.insert(r.end(), row.begin(), row.end());
+        }
+        Buf<int32_t> out(r.size());
+        launch_hy4_dfly_reuse_indices(d_hist.d, out.d, len, window, Q, anchor, nullptr);
+        idx_ok = out.get() == r && idx_ok;
+    }
+    check("hy4_dfly_reuse_indices_match_reference", idx_ok);
+}
+
+void test_dfly_attention() {
+    const int Q = 8, heads = 3, rank = 512, rdim = 64, anchor = 70, topk = 24;
+    const int stride = rank + rdim;
+    In target(normal(static_cast<size_t>(anchor) * stride, 1.0f)), draft(normal(static_cast<size_t>(Q) * stride, 1.0f));
+    In q(normal(static_cast<size_t>(Q) * heads * stride, 1.0f));
+    const auto sink = normal(heads, 1.0f, 2.0f);
+    Buf<float> d_sink(sink);
+    std::vector<int32_t> hist(topk);
+    for (int i = 0; i < topk; ++i) hist[static_cast<size_t>(i)] = (i * 7) % anchor;
+    const int w = topk + 16 + Q;
+    std::vector<int32_t> idx;
+    for (int s = 0; s < Q; ++s) {
+        std::vector<int32_t> row;
+        dref::build_reuse_sparse_indices(hist.data(), topk, anchor, 16, Q, s, row);
+        idx.insert(idx.end(), row.begin(), row.end());
+    }
+    Buf<int32_t> d_idx(idx);
+    bool ok = true;
+    for (bool sparse : {true, false}) {
+        std::vector<float> r(static_cast<size_t>(Q) * heads * rank);
+        dref::mla_draft_attention_reuse(
+            q.h.data(), target.h.data(), draft.h.data(), sink.data(), sparse ? idx.data() : nullptr, sparse ? w : 0,
+            r.data(), Q, heads, anchor, rank, rdim, 1.0f / 16.0f);
+        Buf<Bf16> out(r.size());
+        launch_hy4_dfly_attn_reuse(
+            q.d.d, Hy4KvView{target.d.d, nullptr, nullptr, 0}, draft.d.d, d_sink.d, sparse ? d_idx.d : nullptr, out.d,
+            Q, heads, anchor, rank, rdim, sparse ? w : 0, 1.0f / 16.0f, nullptr);
+        ok = near_ref(sparse ? "dfly sparse" : "dfly full", out, r, 0.015f) && ok;
+    }
+    check("hy4_dfly_attn_reuse_bf16_matches_reference", ok);
+}
+
+void test_dfly_logit_correction_and_confidence() {
+    const int H = 1024, inter = 1024, rank = 128, V = 5000;
+    const size_t sH = H;
+    In hidden(normal(sH, 2.0f)), prev(normal(sH, 0.5f)), hn(normal(sH, 0.2f, 1.0f)), en(normal(sH, 0.2f, 1.0f));
+    In gate(normal(2 * sH * inter, 0.03f)), up(normal(2 * sH * inter, 0.03f));
+    In down(normal(static_cast<size_t>(rank) * inter, 0.05f)), outw(normal(static_cast<size_t>(V) * rank, 0.1f));
+    const auto logits = normal(V, 0.5f);
+    std::vector<float> r = logits, low(rank);
+    dref::logit_correction_step(
+        r.data(), hidden.h.data(), prev.h.data(), hn.h.data(), en.h.data(), gate.h.data(), up.h.data(), down.h.data(),
+        outw.h.data(), 0.6f, low.data(), H, inter, rank, V, kEps);
+    Buf<Bf16> comb(2 * sH), act(inter), d_low(rank);
+    Buf<float> d_logits(logits);
+    launch_hy4_dfly_logit_correction(
+        hidden.d.d, prev.d.d, hn.d.d, en.d.d, gate.d.d, up.d.d, down.d.d, outw.d.d, 0.6f, comb.d, act.d, d_low.d,
+        d_logits.d, H, inter, rank, V, kEps, nullptr);
+    const bool l = near_ref("lc logits", d_logits.get(), r, 0.02f);
+    const bool lo = near_ref("lc low", d_low, low, 0.02f);
+    check("hy4_dfly_bf16_logit_correction_matches_reference", l && lo);
+
+    In lc(normal(rank, 1.0f)), proj(normal(H + rank, 0.03f));
+    const std::vector<float> bias = {0.3f};
+    Buf<float> d_bias(bias);
+    bool ok = true;
+    for (bool with_lc : {true, false}) {
+        Buf<float> prob(1);
+        launch_hy4_dfly_confidence(hidden.d.d, with_lc ? lc.d.d : nullptr, proj.d.d, d_bias.d, prob.d, H, rank, nullptr);
+        const float want = dref::confidence_head_prob(hidden.h.data(), lc.h.data(), proj.h.data(), bias[0], H, rank, with_lc);
+        const float got = prob.get()[0];
+        if (!(std::fabs(got - want) < 1e-3f)) {
+            printf("  confidence with_lc=%d got=%g want=%g\n", with_lc, got, want);
+            ok = false;
+        }
+    }
+    check("hy4_dfly_confidence_matches_reference", ok);
+}
+
+}
+
+int main() {
+    test_rmsnorm();
+    test_ihc_pre_post_head();
+    test_engram_lookup();
+    test_engram_gate_add();
+    test_fitq2_unrotate();
+    test_mla_prep_absorb_unabsorb();
+    test_mla_attention_modes();
+    test_indexpool();
+    test_latent_moe_route();
+    test_fitq2_latent_moe();
+    test_dfly_fusion_and_indices();
+    test_dfly_attention();
+    test_dfly_logit_correction_and_confidence();
+    return hy4_rocm_test::summary("Hy4Flash ROCm kernels");
+}

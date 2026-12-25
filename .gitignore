@@ -20,6 +20,8 @@ tests/test_host_cov
 *.dSYM/
 tests/test_metal_kernels
 tests/test_rocm_kernels
+tests/test_hy4_flash_rocm
+tests/test_hy4_flash_rocm_kv
 tests/test_qwen4_rocm_prefill
 tests/test_qwen4_rocm_decode
 .agenfk/
