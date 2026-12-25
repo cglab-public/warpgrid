@@ -911,7 +911,7 @@ void test_fitq2_latent_moe() {
             }
         }
         Buf<int32_t> d_ids(ids);
-        Buf<float> d_w(wts), xr(x.h.size()), ar(static_cast<size_t>(slots) * (inter / 2u + 1u));
+        Buf<float> d_w(wts), xr(x.h.size()), ar(static_cast<size_t>(slots) * (hy4_padded_row(inter) / 2u + 1u));
         Buf<Bf16> at(static_cast<size_t>(slots) * inter), dt(static_cast<size_t>(slots) * s.D);
         Buf<ink::Qwen4FitqExpertDesc> d_descs(descs);
         Buf<uint32_t> d_gst(gst), d_dst(dst), d_gs(gsign), d_ds(dsign);

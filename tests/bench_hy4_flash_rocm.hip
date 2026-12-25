@@ -262,6 +262,8 @@ void shared_decode_rates(const uint32_t* streams, size_t bytes, float* x, float*
         a.M = kT;
         a.N = kN;
         a.K = kK;
+        a.ldx = kK;
+        a.ldy = kN;
         a.unit = code.unit_f32();
         a.centre = code.centre;
         const double t = median_seconds([&] {

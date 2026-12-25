@@ -473,7 +473,7 @@ __global__ __launch_bounds__(128) void expert_sum_kernel(
 
 template <typename Decoder, bool kDown, uint32_t kBlocks, uint32_t kColumns>
 __device__ __forceinline__ void expert_rows(
-    const ExpertArgs& a, const uint32_t* streams, float centre, const uint32_t (&row_at)[kBlocks], uint32_t blocks,
+    const ExpertArgs& a, const _Float16* x, const uint32_t* streams, float centre, const uint32_t (&row_at)[kBlocks], uint32_t blocks,
     F32x8 (&acc)[kBlocks][kColumns]) {
     constexpr uint32_t kOut = kDown ? kColumns : kColumns / 2u;
     const uint32_t tiles_n = a.N >> 4u;
@@ -482,7 +482,6 @@ __device__ __forceinline__ void expert_rows(
         streams + static_cast<size_t>(blockIdx.x * kOut) * Decoder::kTileWords,
         static_cast<size_t>(kDown ? tiles_n : 2u * tiles_n) * Decoder::kTileWords, tiles_k, centre,
         kDown ? 0u : static_cast<size_t>(tiles_n - kOut) * Decoder::kTileWords);
-    const _Float16* x = a.x;
     for (uint32_t tk = 0u; tk < tiles_k; ++tk, x += 16) {
         Fp16x16 xs[kBlocks];
 #pragma unroll
@@ -520,18 +519,19 @@ __global__ __launch_bounds__(32) void fitq2_expert_kernel(const ExpertArgs a) {
     const uint32_t code = kDown ? d.dn_code_id : d.gu_code_id;
     const float centre = kDown ? d.dn_centre : d.gu_centre;
     const uint32_t* streams = a.streams + (kDown ? d.dn_streams_off : d.gu_streams_off);
+    const _Float16* x = a.x + (kDown ? static_cast<size_t>(first) * a.ldx : 0u);
     uint32_t row_at[kBlocks];
 #pragma unroll
     for (uint32_t b = 0u; b < kBlocks; ++b) {
         const uint32_t m = min(16u * b + row, count - 1u);
-        row_at[b] = (kDown ? first + m : static_cast<uint32_t>(slots[m]) / a.slots_per_x) * a.ldx * 2u;
+        row_at[b] = (kDown ? m : static_cast<uint32_t>(slots[m]) / a.slots_per_x) * a.ldx * 2u;
     }
     const uint32_t blocks = (count + 15u) >> 4u;
     F32x8 acc[kBlocks][kColumns] = {};
     switch (code) {
-        case 10325u: expert_rows<rocm_quant::Fitq2Fq2p5Decoder, kDown>(a, streams, centre, row_at, blocks, acc); break;
-        case 2030u: expert_rows<rocm_quant::Fitq2Fq3Decoder, kDown>(a, streams, centre, row_at, blocks, acc); break;
-        case 10235u: expert_rows<rocm_quant::Fitq2Fq3p5Decoder, kDown>(a, streams, centre, row_at, blocks, acc); break;
+        case 10325u: expert_rows<rocm_quant::Fitq2Fq2p5Decoder, kDown>(a, x, streams, centre, row_at, blocks, acc); break;
+        case 2030u: expert_rows<rocm_quant::Fitq2Fq3Decoder, kDown>(a, x, streams, centre, row_at, blocks, acc); break;
+        case 10235u: expert_rows<rocm_quant::Fitq2Fq3p5Decoder, kDown>(a, x, streams, centre, row_at, blocks, acc); break;
         default: return;
     }
     const uint32_t n = blockIdx.x * kOut * 16u + row;
