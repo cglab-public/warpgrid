@@ -118,12 +118,23 @@ inline void launch_engram_gate_add(
     hy4_vision::not_implemented("launch_engram_gate_add");
 }
 
-/** Normalizes and rotates `[T, 576]` MLA keys. Rows are written at their token index in the KV cache. */
+/**
+ * Normalizes and rotates `[T, 576]` MLA keys into a BF16 cache. Rows are written at their token index modulo
+ * `kv_cap`, whatever their rotary position is.
+ */
 inline void launch_mla_kv_rope(
     const __nv_bfloat16* /*kv_a*/, const __nv_bfloat16* /*kv_norm_w*/, __nv_bfloat16* /*kv_cache*/,
-    __nv_bfloat16* const* /*kv_by_slot*/, int /*T*/, Hy4RowMap /*rows*/, Hy4RopeRows /*rope*/, float /*theta*/,
-    float /*eps*/, cudaStream_t /*stream*/) {
+    __nv_bfloat16* const* /*kv_by_slot*/, int /*T*/, Hy4RowMap /*rows*/, int /*kv_cap*/, Hy4RopeRows /*rope*/,
+    float /*theta*/, float /*eps*/, cudaStream_t /*stream*/) {
     hy4_vision::not_implemented("launch_mla_kv_rope");
+}
+
+/** FP8 form of `launch_mla_kv_rope`, with separate latent and rotary scales `[kv_cap, 2]`. */
+inline void launch_mla_kv_rope_fp8(
+    const __nv_bfloat16* /*kv_a*/, const __nv_bfloat16* /*kv_norm_w*/, uint8_t* /*kv_cache*/,
+    uint8_t* const* /*kv_by_slot*/, float* /*kv_scale*/, float* const* /*kv_scale_by_slot*/, int /*T*/,
+    Hy4RowMap /*rows*/, int /*kv_cap*/, Hy4RopeRows /*rope*/, float /*theta*/, float /*eps*/, cudaStream_t /*stream*/) {
+    hy4_vision::not_implemented("launch_mla_kv_rope_fp8");
 }
 
 /** Rotates the positional part of `[T, heads, 256]` queries into columns 512 to 575 of `q_mla`. */

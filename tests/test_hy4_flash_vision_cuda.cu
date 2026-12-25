@@ -3,12 +3,14 @@
 #include "hy4_fitq2_fixture.hpp"
 #include "hy4_vision_fixture.hpp"
 #include "hy4_vision_golden.hpp"
+#include "models/hy4_flash/reference.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -152,33 +154,62 @@ void write_tower(hy4_fitq2_test::TinyArchive& a, const VisionConfig& c, const To
     a.write();
 }
 
-/** Compares each stage and the whole tower with upstream outputs. The tolerance covers BF16 weight rounding. */
-void test_tower_matches_upstream() {
-    constexpr double kTol = 3e-3;
+/** Rounds every weight to BF16, the precision the device tower holds. */
+TowerWeights rounded(TowerWeights w) {
+    const auto round = [](std::vector<float>& v) {
+        for (auto& x : v) x = ink::fitq2::bf16_to_f32(ink::fitq2::f32_to_bf16_rn(x));
+    };
+    for (auto* v : {&w.patch_w, &w.patch_b, &w.position, &w.merger_norm, &w.proj0_w, &w.proj0_b, &w.proj2_w, &w.proj2_b, &w.newline}) round(*v);
+    for (auto& b : w.blocks) {
+        for (auto* v : {&b.norm1_w, &b.norm1_b, &b.q_w, &b.q_b, &b.k_w, &b.k_b, &b.v_w, &b.v_b, &b.o_w, &b.o_b,
+                        &b.norm2_w, &b.norm2_b, &b.fc1_w, &b.fc1_b, &b.fc2_w, &b.fc2_b}) round(*v);
+    }
+    return w;
+}
+
+/** Compares each stage with the host reference, which is itself pinned to upstream, on the same BF16 weights. */
+void test_tower_matches_host_reference() {
+    constexpr double kTol = 4e-3;
     const auto cfg = hy4_vision_test::tiny_config();
-    const auto weights = hy4_vision_test::pattern_weights(cfg);
+    const auto weights = rounded(hy4_vision_test::pattern_weights(cfg));
     const auto image = hy4_vision_test::image_of(cfg, 2, 3, hy4_vision_test::pattern(24u * 12u, 99));
+    const size_t hidden = static_cast<size_t>(cfg.hidden);
     const size_t text_dim = static_cast<size_t>(cfg.out_hidden);
     hy4_fitq2_test::TinyArchive files("cuda_vision_tiny");
     write_tower(files, cfg, weights);
     ink::fitq2::Fitq2ModelArchive archive;
     archive.open(files.path());
     VisionTower tower;
-    load_vision_tower(archive, cfg, 24, tower);
-    Buf<float> patches(image.patches_f32);
-    Buf<float> x(24u * static_cast<size_t>(cfg.hidden));
-    launch_vision_embed(tower, patches.d, 4, 6, x.d, nullptr);
-    check(max_error(x.get(), hy4_vision_golden::embedded) < kTol, "vision patch and position embedding");
+    load_vision_tower(archive, cfg, 30, tower);
+    std::vector<float> expected;
+    const std::array<std::array<int, 2>, 3> grids{{{4, 6}, {5, 6}, {5, 5}}};
+    for (const auto& [rows, cols] : grids) {
+        const size_t n = static_cast<size_t>(rows * cols);
+        auto grid = image;
+        grid.vit_grid_h = rows;
+        grid.vit_grid_w = cols;
+        grid.patches_f32 = hy4_vision_test::pattern(n * 12u, 99);
+        ink::hy4_vision::embed_patches(weights, cfg, grid, expected);
+        Buf<float> patches(grid.patches_f32);
+        Buf<float> x(n * hidden);
+        launch_vision_embed(tower, patches.d, rows, cols, x.d, nullptr);
+        check(relative_error(x.get(), expected) < 1e-5,
+              "vision patch and position embedding " + std::to_string(rows) + "x" + std::to_string(cols));
+    }
     Buf<float> y(hy4_vision_golden::embedded);
     launch_vision_block(tower, 0, 24, y.d, nullptr);
-    check(max_error(y.get(), hy4_vision_golden::block0) < kTol, "vision encoder block");
+    expected = hy4_vision_golden::embedded;
+    ink::hy4_vision::encoder_block(weights.blocks[0], cfg, 24, expected);
+    check(relative_error(y.get(), expected) < 1e-4, "vision encoder block");
     Buf<float> z(hy4_vision_golden::embedded);
     Buf<__nv_bfloat16> merged(8u * text_dim);
     launch_vision_merge(tower, 4, 6, z.d, merged.d, nullptr);
-    check(max_error(to_f32(merged.get()), hy4_vision_golden::merged_embedded) < kTol, "vision projector and newline rows");
+    ink::hy4_vision::merge_patches(weights, cfg, 4, 6, hy4_vision_golden::embedded, expected);
+    check(relative_error(to_f32(merged.get()), expected) < kTol, "vision projector and newline rows");
     Buf<__nv_bfloat16> encoded(8u * text_dim);
     launch_vision_encode(tower, image, encoded.d, nullptr);
-    check(max_error(to_f32(encoded.get()), hy4_vision_golden::encoded) < kTol, "vision tower output");
+    ink::hy4_vision::encode_image(weights, cfg, image, expected);
+    check(relative_error(to_f32(encoded.get()), expected) < kTol, "vision tower output");
     bool rejected = false;
     try {
         launch_vision_encode(tower, hy4_vision_test::image_of(cfg, 3, 3, std::vector<float>(36u * 12u)), encoded.d, nullptr);
@@ -357,30 +388,65 @@ std::vector<int32_t> text_thw() {
     return v;
 }
 
-/** Checks 3-axis rotation of the target keys, which stay at their token index in the KV cache. */
-void test_mla_keys_use_three_axes(float theta) {
+/** Checks 3-axis rotation of BF16 and FP8 target keys, which stay at their token index in the ring buffer. */
+void test_mla_keys_use_three_axes(float theta, int kv_cap) {
+    const size_t n = static_cast<size_t>(kv_cap) * kStride;
+    const size_t scales = static_cast<size_t>(kv_cap) * 2u;
+    const std::string tag = kv_cap < kStart + kRows ? " in a wrapped ring" : "";
     const auto kv_a = rand_bf16(static_cast<size_t>(kRows) * kStride, 1.0f);
     const auto norm = rand_bf16(kRank, 1.0f);
-    Buf<__nv_bfloat16> da(kv_a), dn(norm), cache(64u * kStride), cache_text(64u * kStride), cache_same(64u * kStride), old(64u * kStride);
+    Buf<__nv_bfloat16> da(kv_a), dn(norm), cache(n), old(n);
+    Buf<uint8_t> cache8(n), old8(n);
+    Buf<float> scale(scales), old_scale(scales);
     Buf<int32_t> thw(kImageThw), same(text_thw());
     Hy4RowMap rows;
     rows.start_pos = kStart;
-    launch_mla_kv_rope(da.d, dn.d, cache.d, nullptr, kRows, rows, Hy4RopeRows{thw.d}, theta, kNormEps, nullptr);
-    std::vector<float> expected(64u * kStride, 0.0f);
     const auto keys = reference_keys(to_f32(kv_a), to_f32(norm), kImageThw, theta);
-    std::copy(keys.begin(), keys.end(), expected.begin() + kStart * kStride);
-    const auto got = to_f32(cache.get());
-    check(relative_error(got, expected) < 4e-3, "target keys rotate by three axes");
-    bool untouched = true;
-    for (size_t i = 0; i < got.size(); ++i) {
-        const int row = static_cast<int>(i) / kStride;
-        if (row < kStart || row >= kStart + kRows) untouched = untouched && got[i] == 0.0f;
+    std::vector<float> expected(n, 0.0f);
+    std::vector<float> expected8(n, 0.0f);
+    std::vector<bool> written(static_cast<size_t>(kv_cap), false);
+    for (int t = 0; t < kRows; ++t) {
+        const size_t at = static_cast<size_t>((kStart + t) % kv_cap);
+        written[at] = true;
+        const float* key = &keys[static_cast<size_t>(t) * kStride];
+        std::copy_n(key, kStride, &expected[at * kStride]);
+        for (const auto& [from, count] : {std::pair<int, int>{0, kRank}, std::pair<int, int>{kRank, kRope}}) {
+            std::vector<uint8_t> codes(static_cast<size_t>(count));
+            float s = 0.0f;
+            ink::hy4_flash_ref::fp8_e4m3_quantize_token(key + from, count, codes.data(), s);
+            ink::hy4_flash_ref::fp8_e4m3_dequantize_token(codes.data(), s, count, &expected8[at * kStride + static_cast<size_t>(from)]);
+        }
     }
-    check(untouched, "target keys stay at their token index");
-    launch_mla_kv_rope(da.d, dn.d, cache_text.d, nullptr, kRows, rows, Hy4RopeRows{}, theta, kNormEps, nullptr);
-    launch_mla_kv_rope(da.d, dn.d, cache_same.d, nullptr, kRows, rows, Hy4RopeRows{same.d}, theta, kNormEps, nullptr);
-    hy4_mla_prep_kv_rope_kernel<<<kRows, 256>>>(da.d, dn.d, old.d, nullptr, kRows, rows, kRank, kRope, theta, kNormEps, true);
-    check(same_bits(cache_text.get(), old.get()) && same_bits(cache_same.get(), old.get()), "text-only target keys are unchanged");
+    launch_mla_kv_rope(da.d, dn.d, cache.d, nullptr, kRows, rows, kv_cap, Hy4RopeRows{thw.d}, theta, kNormEps, nullptr);
+    launch_mla_kv_rope_fp8(
+        da.d, dn.d, cache8.d, nullptr, scale.d, nullptr, kRows, rows, kv_cap, Hy4RopeRows{thw.d}, theta, kNormEps, nullptr);
+    const auto got = to_f32(cache.get());
+    const auto codes = cache8.get();
+    const auto got_scale = scale.get();
+    std::vector<float> got8(n);
+    bool untouched = true;
+    for (size_t at = 0; at < static_cast<size_t>(kv_cap); ++at) {
+        for (int d = 0; d < kStride; ++d) {
+            const size_t i = at * kStride + static_cast<size_t>(d);
+            got8[i] = ink::hy4_flash_ref::fp8_e4m3fn_to_f32(codes[i]) * got_scale[at * 2u + (d < kRank ? 0u : 1u)];
+            if (!written[at]) untouched = untouched && got[i] == 0.0f && codes[i] == 0u;
+        }
+    }
+    check(relative_error(got, expected) < 4e-3, "target keys rotate by three axes" + tag);
+    check(relative_error(got8, expected8) < 1e-2, "fp8 target keys rotate by three axes" + tag);
+    check(untouched, "target keys stay at their token index" + tag);
+
+    hy4_mla_prep_kv_rope_kernel<<<kRows, 256>>>(da.d, dn.d, old.d, nullptr, kRows, rows, kv_cap, kRank, kRope, theta, kNormEps, true);
+    hy4_mla_prep_kv_rope_fp8_kernel<<<kRows, 256>>>(da.d, dn.d, old8.d, nullptr, old_scale.d, nullptr, kRows, rows, kv_cap, kRank, kRope, theta, kNormEps, true);
+    for (const int32_t* axes : {static_cast<const int32_t*>(nullptr), static_cast<const int32_t*>(same.d)}) {
+        Buf<__nv_bfloat16> a(n);
+        Buf<uint8_t> b(n);
+        Buf<float> c(scales);
+        launch_mla_kv_rope(da.d, dn.d, a.d, nullptr, kRows, rows, kv_cap, Hy4RopeRows{axes}, theta, kNormEps, nullptr);
+        launch_mla_kv_rope_fp8(da.d, dn.d, b.d, nullptr, c.d, nullptr, kRows, rows, kv_cap, Hy4RopeRows{axes}, theta, kNormEps, nullptr);
+        check(same_bits(a.get(), old.get()) && b.get() == old8.get() && c.get() == old_scale.get(),
+              (axes == nullptr ? "text-only target keys are unchanged" : "equal axes give the text-only target keys") + tag);
+    }
 }
 
 /** Checks 3-axis rotation of the queries in the prefill and decode paths. */
@@ -446,13 +512,15 @@ void test_dfly_keys_use_three_axes(float theta) {
 }
 
 int main() {
-    run("vision_tower_matches_upstream", test_tower_matches_upstream);
+    run("vision_tower_matches_host_reference", test_tower_matches_host_reference);
     run("vision_block_at_checkpoint_width", test_block_at_checkpoint_width);
     run("vision_gelu_is_exact", test_gelu_is_exact);
     run("splice_image_rows", test_splice_image_rows);
     run("engram_gate_skips_placeholders", test_engram_gate_skips_placeholders);
     for (const float theta : {10000.0f, 10000000.0f}) {
-        run("mla_keys_use_three_axes", [theta] { test_mla_keys_use_three_axes(theta); });
+        for (const int kv_cap : {64, 43}) {
+            run("mla_keys_use_three_axes", [theta, kv_cap] { test_mla_keys_use_three_axes(theta, kv_cap); });
+        }
         run("mla_queries_use_three_axes", [theta] { test_mla_queries_use_three_axes(theta); });
     }
     run("dfly_keys_use_three_axes", [] { test_dfly_keys_use_three_axes(10000000.0f); });
