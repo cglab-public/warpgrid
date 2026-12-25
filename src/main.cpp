@@ -13,6 +13,7 @@
 #include "models/qwen4/rocm/model.hpp"
 #include "models/muse_glimmer/rocm/model.hpp"
 #include "models/nemochonk/rocm/model.hpp"
+#include "models/hy4_flash/rocm/model.hpp"
 #include "rocm/deepseek_v41_rocm.hpp"
 #include "deepseek_server.hpp"
 #else
@@ -3638,7 +3639,7 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
-#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+#if !defined(WARPGRID_METAL)
         if (ink::Hy4FlashConfig::is_hy4_flash_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "Hy4.1-flash";
             ink::Tokenizer tok;
@@ -3765,6 +3766,8 @@ int main(int argc, char** argv) {
             hmodel.shutdown_tp_workers();
             return 0;
         }
+#endif
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
         if (ink::GlmLoopConfig::is_glm_loop_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "GLM-5.4";
             ink::Tokenizer tok;

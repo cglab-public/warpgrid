@@ -1,4 +1,5 @@
 #include "fitq2_format.hpp"
+#include "hy4_engram_golden.hpp"
 #include "models/hy4_flash/dfly_reference.hpp"
 #include "models/hy4_flash/reference.hpp"
 #include "models/qwen4/fitq_weights.hpp"
@@ -15,7 +16,7 @@ namespace ref = ink::hy4_flash_ref;
 namespace dref = ink::hy4_flash_dfly_ref;
 
 constexpr float kEps = 1e-5f;
-constexpr float kEngramEps = 1.1920929e-7f;
+constexpr float kEngramEps = ink::kHy4EngramNormEps;
 constexpr float kBf16Tol = 0.01f;
 
 void test_rmsnorm() {
@@ -154,26 +155,8 @@ void test_engram_gate_add() {
     }
     In proj(correlated);
     std::vector<float> r = res.h;
-    for (int t = 0; t < T; ++t) {
-        auto biased = [&](int row) {
-            std::vector<float> v(sH);
-            for (size_t d = 0; d < sH; ++d) v[d] = proj.h[(t * (hc + 1) + row) * sH + d] + bias.h[row * sH + d];
-            return v;
-        };
-        std::vector<float> vn(sH), k(sH), q(sH);
-        dref::rmsnorm_f32(biased(hc).data(), gamma.h.data(), vn.data(), H, kEngramEps);
-        for (int c = 0; c < hc; ++c) {
-            float* rc = r.data() + (t * hc + c) * sH;
-            dref::rmsnorm_f32(biased(c).data(), kn.h.data() + c * sH, k.data(), H, kEngramEps);
-            dref::rmsnorm_f32(rc, qn.h.data() + c * sH, q.data(), H, kEngramEps);
-            double dot = 0.0;
-            for (size_t d = 0; d < sH; ++d) dot += static_cast<double>(q[d]) * k[d];
-            const double score = dot / std::sqrt(static_cast<double>(H));
-            const double root = std::copysign(std::sqrt(std::max(std::fabs(score), 1e-6)), score);
-            const double g = 1.0 / (1.0 + std::exp(-root));
-            for (size_t d = 0; d < sH; ++d) rc[d] += static_cast<float>((g + scales.h[c * sH + d]) * vn[d]);
-        }
-    }
+    ref::engram_gate_add_ref(
+        proj.h.data(), bias.h.data(), kn.h.data(), qn.h.data(), gamma.h.data(), scales.h.data(), T, hc, H, kEngramEps, r.data());
     launch_hy4_engram_gate_add(
         proj.d.d, bias.d.d, kn.d.d, qn.d.d, gamma.d.d, scales.d.d, nullptr, res.d.d, T, hc, H, kEngramEps, nullptr);
     check("hy4_engram_gate_add_matches_formula", near_ref("engram gate", res.d, r, kBf16Tol));
@@ -186,6 +169,37 @@ void test_engram_gate_add() {
     const auto got = In::widen(masked.d.get());
     const bool untouched = std::equal(res.h.begin(), res.h.begin() + static_cast<long>(hc * sH), got.begin());
     check("hy4_engram_gate_skips_image_placeholder_rows", near_ref("engram skip", got, r, kBf16Tol) && untouched);
+}
+
+void test_engram_gate_golden_and_nan() {
+    namespace g = hy4_engram_golden;
+    const auto run = [](std::vector<float> key_norm) {
+        In proj(std::vector<float>(std::begin(g::kProj), std::end(g::kProj)));
+        In bias(std::vector<float>(std::begin(g::kProjBias), std::end(g::kProjBias)));
+        In kn(key_norm), qn(std::vector<float>(std::begin(g::kQueryNorm), std::end(g::kQueryNorm)));
+        In gamma(std::vector<float>(std::begin(g::kPreGamma), std::end(g::kPreGamma)));
+        In scales(std::vector<float>(std::begin(g::kStreamScales), std::end(g::kStreamScales)));
+        In res(std::vector<float>(std::begin(g::kResidual), std::end(g::kResidual)));
+        launch_hy4_engram_gate_add(
+            proj.d.d, bias.d.d, kn.d.d, qn.d.d, gamma.d.d, scales.d.d, nullptr, res.d.d, g::kT, g::kHc, g::kH, kEngramEps, nullptr);
+        return In::widen(res.d.get());
+    };
+    std::vector<float> key_norm(std::begin(g::kKeyNorm), std::end(g::kKeyNorm));
+    const auto got = run(key_norm);
+    bool close = true;
+    for (size_t i = 0; i < got.size(); ++i) {
+        close = close && std::fabs(got[i] - g::kExpected[i]) <= 0.0045f * std::fabs(g::kExpected[i]) + 2e-4f;
+    }
+    check("hy4_engram_gate_matches_upstream_golden", close);
+
+    key_norm[0] = std::numeric_limits<float>::quiet_NaN();
+    const auto bad = run(key_norm);
+    bool nan_stream = true, others = true;
+    for (size_t i = 0; i < bad.size(); ++i) {
+        if ((i / g::kH) % g::kHc == 0) nan_stream = nan_stream && std::isnan(bad[i]);
+        else others = others && bad[i] == got[i];
+    }
+    check("hy4_engram_gate_keeps_a_nan_score", nan_stream && others);
 }
 
 /** Random FITQ2 streams, scales, and input signs. */
@@ -789,6 +803,7 @@ int main() {
     test_ihc_pre_post_head();
     test_engram_lookup();
     test_engram_gate_add();
+    test_engram_gate_golden_and_nan();
     test_fitq2_unrotate();
     test_mla_prep_absorb_unabsorb();
     test_mla_three_axis_rope();
