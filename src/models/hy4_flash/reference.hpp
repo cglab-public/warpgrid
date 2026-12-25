@@ -488,5 +488,146 @@ inline void dequant_ct_int4_group(
     ink::ct_int4::dequant_matrix_f32(packed, scales, out_f32, N, K, group_size);
 }
 
+/** Maps logical token position `pos` into physical ring-buffer slot `[0, kv_cap)` when `kv_cap > 0`. */
+inline int swa_ring_index(int pos, int kv_cap) noexcept {
+    if (kv_cap <= 0) return pos;
+    const int r = pos % kv_cap;
+    return (r < 0) ? (r + kv_cap) : r;
+}
+
+/** Gathers `win_len` logical KV rows starting at `win_start` from a ring buffer into contiguous `out_rows`. */
+inline void swa_ring_gather_window(
+    const float* ring_kv,
+    int kv_cap,
+    int win_start,
+    int win_len,
+    int kv_stride,
+    float* out_rows) {
+    for (int i = 0; i < win_len; ++i) {
+        const int phys = swa_ring_index(win_start + i, kv_cap);
+        const float* src = ring_kv + static_cast<size_t>(phys) * static_cast<size_t>(kv_stride);
+        float* dst = out_rows + static_cast<size_t>(i) * static_cast<size_t>(kv_stride);
+        std::copy(src, src + kv_stride, dst);
+    }
+}
+
+/** Reference online-softmax MLA attention over linear (`kv_cap == 0`) or ring-buffered (`kv_cap > 0`) KV rows. */
+inline void swa_mla_attention_ref(
+    const float* q,
+    const float* kv_cache,
+    int kv_cap,
+    int cur_pos,
+    int sliding_window,
+    int kv_rank,
+    int rope_dim,
+    float softmax_scale,
+    float sink_logit,
+    float* out_lat) {
+    const int kv_stride = kv_rank + rope_dim;
+    const int j_start = (sliding_window > 0 && cur_pos + 1 > sliding_window) ? (cur_pos + 1 - sliding_window) : 0;
+    double m = static_cast<double>(sink_logit);
+    std::vector<double> scores(static_cast<size_t>(cur_pos - j_start + 1), 0.0);
+    for (int j = j_start; j <= cur_pos; ++j) {
+        const int phys = swa_ring_index(j, kv_cap);
+        const float* kv = kv_cache + static_cast<size_t>(phys) * static_cast<size_t>(kv_stride);
+        double dot = 0.0;
+        for (int d = 0; d < kv_stride; ++d) dot += static_cast<double>(q[d]) * static_cast<double>(kv[d]);
+        const double sc = dot * static_cast<double>(softmax_scale);
+        scores[static_cast<size_t>(j - j_start)] = sc;
+        if (sc > m) m = sc;
+    }
+    double denom = std::exp(static_cast<double>(sink_logit) - m);
+    std::vector<double> acc(static_cast<size_t>(kv_rank), 0.0);
+    for (int j = j_start; j <= cur_pos; ++j) {
+        const double w = std::exp(scores[static_cast<size_t>(j - j_start)] - m);
+        denom += w;
+        const int phys = swa_ring_index(j, kv_cap);
+        const float* kv = kv_cache + static_cast<size_t>(phys) * static_cast<size_t>(kv_stride);
+        for (int d = 0; d < kv_rank; ++d) acc[static_cast<size_t>(d)] += w * static_cast<double>(kv[d]);
+    }
+    const double inv = (denom > 0.0) ? (1.0 / denom) : 0.0;
+    for (int d = 0; d < kv_rank; ++d) out_lat[d] = static_cast<float>(acc[static_cast<size_t>(d)] * inv);
+}
+
+/** Reference MLA attention over a contiguous window `[win_start, win_start + win_len)` gathered from a ring buffer. */
+inline void swa_mla_attention_window_ref(
+    const float* q,
+    const float* win_kv,
+    int win_start,
+    int win_len,
+    int cur_pos,
+    int sliding_window,
+    int kv_rank,
+    int rope_dim,
+    float softmax_scale,
+    float sink_logit,
+    float* out_lat) {
+    const int kv_stride = kv_rank + rope_dim;
+    const int j_start = (sliding_window > 0 && cur_pos + 1 > sliding_window) ? (cur_pos + 1 - sliding_window) : 0;
+    double m = static_cast<double>(sink_logit);
+    std::vector<double> scores(static_cast<size_t>(win_len), -std::numeric_limits<double>::infinity());
+    for (int c = 0; c < win_len; ++c) {
+        const int j = win_start + c;
+        if (j < j_start || j > cur_pos) continue;
+        const float* kv = win_kv + static_cast<size_t>(c) * static_cast<size_t>(kv_stride);
+        double dot = 0.0;
+        for (int d = 0; d < kv_stride; ++d) dot += static_cast<double>(q[d]) * static_cast<double>(kv[d]);
+        const double sc = dot * static_cast<double>(softmax_scale);
+        scores[static_cast<size_t>(c)] = sc;
+        if (sc > m) m = sc;
+    }
+    double denom = std::exp(static_cast<double>(sink_logit) - m);
+    std::vector<double> acc(static_cast<size_t>(kv_rank), 0.0);
+    for (int c = 0; c < win_len; ++c) {
+        const int j = win_start + c;
+        if (j < j_start || j > cur_pos) continue;
+        const double w = std::exp(scores[static_cast<size_t>(c)] - m);
+        denom += w;
+        const float* kv = win_kv + static_cast<size_t>(c) * static_cast<size_t>(kv_stride);
+        for (int d = 0; d < kv_rank; ++d) acc[static_cast<size_t>(d)] += w * static_cast<double>(kv[d]);
+    }
+    const double inv = (denom > 0.0) ? (1.0 / denom) : 0.0;
+    for (int d = 0; d < kv_rank; ++d) out_lat[d] = static_cast<float>(acc[static_cast<size_t>(d)] * inv);
+}
+
+/** Encodes a finite FP32 value to the nearest FP8 E4M3FN byte (clamped to `[-448, 448]`). */
+inline uint8_t f32_to_fp8_e4m3fn(float v) noexcept {
+    if (std::isnan(v)) return 0x7Fu;
+    const uint8_t sign = (v < 0.0f) ? 0x80u : 0x00u;
+    float a = std::fabs(v);
+    if (a >= 448.0f) return static_cast<uint8_t>(sign | 0x7Eu);
+    if (a == 0.0f) return sign;
+    uint8_t best_code = 0u;
+    float best_err = a;
+    for (uint8_t code = 1u; code <= 0x7Eu; ++code) {
+        const float cand = fp8_e4m3fn_to_f32(code);
+        const float err = std::fabs(a - cand);
+        if (err < best_err) {
+            best_err = err;
+            best_code = code;
+        }
+    }
+    return static_cast<uint8_t>(sign | best_code);
+}
+
+/** Quantizes a vector `src[0..n)` to per-token-scaled FP8 E4M3FN (`scale = max(|src|) / 448`). */
+inline void fp8_e4m3_quantize_token(const float* src, int n, uint8_t* out_fp8, float& out_scale) {
+    float max_abs = 0.0f;
+    for (int i = 0; i < n; ++i) max_abs = std::max(max_abs, std::fabs(src[i]));
+    if (max_abs == 0.0f) {
+        out_scale = 0.0f;
+        std::fill(out_fp8, out_fp8 + n, static_cast<uint8_t>(0u));
+        return;
+    }
+    out_scale = max_abs / 448.0f;
+    const float inv = 1.0f / out_scale;
+    for (int i = 0; i < n; ++i) out_fp8[i] = f32_to_fp8_e4m3fn(src[i] * inv);
+}
+
+/** Dequantizes a per-token-scaled FP8 E4M3FN vector `src_fp8[0..n)` back to FP32. */
+inline void fp8_e4m3_dequantize_token(const uint8_t* src_fp8, float scale, int n, float* out_f32) {
+    for (int i = 0; i < n; ++i) out_f32[i] = fp8_e4m3fn_to_f32(src_fp8[i]) * scale;
+}
+
 }
 }

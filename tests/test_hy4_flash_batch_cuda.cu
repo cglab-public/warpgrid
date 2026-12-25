@@ -230,7 +230,7 @@ void test_slot_isolation() {
     std::vector<std::vector<__nv_bfloat16>> before;
     for (const auto& b : kv) before.push_back(b->get());
     hy4_mla_prep_kv_rope_kernel<<<T, 256>>>(
-        kv_a.d, norm.d, nullptr, d_table.d, T, rows, kRank, kRope, 10000.0f, 1e-6f, true);
+        kv_a.d, norm.d, nullptr, d_table.d, T, rows, kMaxPos, kRank, kRope, 10000.0f, 1e-6f, true);
     bool writes_ok = true;
     for (int s = 0; s < kSlots; ++s) {
         auto expect = before[static_cast<size_t>(s)];
@@ -240,7 +240,7 @@ void test_slot_isolation() {
             Hy4RowMap one;
             one.start_pos = pos[static_cast<size_t>(t)];
             hy4_mla_prep_kv_rope_kernel<<<1, 256>>>(
-                kv_a.d + t * kStride, norm.d, solo.d, nullptr, 1, one, kRank, kRope, 10000.0f, 1e-6f, true);
+                kv_a.d + t * kStride, norm.d, solo.d, nullptr, 1, one, kMaxPos, kRank, kRope, 10000.0f, 1e-6f, true);
             expect = solo.get();
         }
         writes_ok = writes_ok && same_bits(expect, kv[static_cast<size_t>(s)]->get());
@@ -261,14 +261,14 @@ void test_slot_isolation() {
         const int sparse_k = window == 0 ? kSparse : 0;
         Buf<__nv_bfloat16> many(T * lat_row), one(T * lat_row);
         hy4_mla_attn_decode_t1_kernel<<<dim3(kHeads, T), 256>>>(
-            q.d, nullptr, d_table.d, sink.d, sparse, many.d, kHeads, rows, window, sparse_k, 0.06f);
+            q.d, nullptr, d_table.d, sink.d, sparse, many.d, kHeads, rows, kMaxPos, window, sparse_k, 0.06f);
         for (int t = 0; t < T; ++t) {
             Hy4RowMap solo;
             solo.start_pos = pos[static_cast<size_t>(t)];
             hy4_mla_attn_decode_t1_kernel<<<dim3(kHeads, 1), 256>>>(
                 q.d + static_cast<size_t>(t) * kHeads * kStride, table[static_cast<size_t>(slot[static_cast<size_t>(t)])], nullptr,
                 sink.d, sparse != nullptr ? sparse + static_cast<size_t>(t) * kSparse : nullptr,
-                one.d + t * lat_row, kHeads, solo, window, sparse_k, 0.06f);
+                one.d + t * lat_row, kHeads, solo, kMaxPos, window, sparse_k, 0.06f);
         }
         const auto m = many.get();
         bool finite = true;
@@ -304,13 +304,13 @@ void test_index_pool_rows() {
     rows.d_pos = d_pos.d;
     rows.d_row_slot = d_slot.d;
     hy4_indexpool_gated_pool_rows_kernel<<<T, D>>>(
-        d_tok.d, kvp.d, kgp.d, ape.d, key_norm.d, d_pool.d, rows, T, R, D, 1e-6f);
+        d_tok.d, kvp.d, kgp.d, ape.d, key_norm.d, d_pool.d, rows, T, kMaxPos, R, D, 1e-6f);
     for (int t = 0; t < T; ++t) {
         const int p = pos[static_cast<size_t>(t)];
         const size_t s = static_cast<size_t>(slot[static_cast<size_t>(t)]);
         if ((p + 1) % R != 0) continue;
         hy4_indexpool_gated_pool_kernel<<<1, D>>>(
-            tok[s]->d, kvp.d, kgp.d, ape.d, key_norm.d, ref[s]->d, p / R, 1, R, D, 1e-6f);
+            tok[s]->d, kvp.d, kgp.d, ape.d, key_norm.d, ref[s]->d, p / R, 1, kMaxPos, R, D, 1e-6f);
     }
     bool ok = true;
     for (size_t s = 0; s < kSlots; ++s) ok = ok && same_bits(ref[s]->get(), pool[s]->get());

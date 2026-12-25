@@ -183,7 +183,12 @@ void Hy4FlashModel::draft_group(
                 kv_rank, rope_dim, rope_theta, eps, rope_interleaved);
             const __nv_bfloat16* q_mla = d_q_mla + row0 * dl.local_heads * kv_stride;
             __nv_bfloat16* lat = d_attn_lat + row0 * dl.local_heads * kv_rank;
-            const __nv_bfloat16* target_kv = slot.kv_cache[static_cast<size_t>(dl.target_kv_layer)];
+            const int tl = dl.target_kv_layer;
+            const int tl_cap = layer_kv_cap[static_cast<size_t>(tl)];
+            const bool tl_fp8 = layer_uses_fp8_kv(tl);
+            const __nv_bfloat16* target_kv = slot.kv_cache[static_cast<size_t>(tl)];
+            const uint8_t* target_kv_fp8 = slot.kv_cache_fp8[static_cast<size_t>(tl)];
+            const float* target_kv_sc = slot.kv_scale[static_cast<size_t>(tl)];
             const int hist_k = slot.dfly_target_topk_len[static_cast<size_t>(i)];
             const int local_window = dfly.cfg.context_local_window;
             const bool reuse = hist_k > 0 && anchor_pos > dfly.cfg.target_index_topk + local_window;
@@ -192,9 +197,15 @@ void Hy4FlashModel::draft_group(
                 hy4_cuda::hy4_dispatch_rows(Q, [&](auto tag) {
                     constexpr int kQ = decltype(tag)::value;
                     if constexpr (kQ <= 8) {
-                        hy4_cuda::hy4_dfly_mla_attn_reuse_batch_kernel<kQ><<<dl.local_heads, 256, smem_q, stream>>>(
-                            q_mla, target_kv, dfly.d_kv_block, dl.learnable_sink, lat, dl.local_heads, anchor_pos, nullptr,
-                            kv_rank, rope_dim, softmax_scale);
+                        if (tl_fp8) {
+                            hy4_cuda::hy4_dfly_mla_attn_reuse_batch_fp8_kernel<kQ><<<dl.local_heads, 256, smem_q, stream>>>(
+                                q_mla, target_kv_fp8, target_kv_sc, dfly.d_kv_block, dl.learnable_sink, lat,
+                                dl.local_heads, anchor_pos, nullptr, tl_cap, kv_rank, rope_dim, softmax_scale);
+                        } else {
+                            hy4_cuda::hy4_dfly_mla_attn_reuse_batch_kernel<kQ><<<dl.local_heads, 256, smem_q, stream>>>(
+                                q_mla, target_kv, dfly.d_kv_block, dl.learnable_sink, lat,
+                                dl.local_heads, anchor_pos, nullptr, tl_cap, kv_rank, rope_dim, softmax_scale);
+                        }
                     }
                 });
                 continue;
@@ -204,9 +215,16 @@ void Hy4FlashModel::draft_group(
                 hy4_cuda::hy4_dfly_build_reuse_indices_kernel<<<dim3((reuse_k + 255) / 256, Q), 256, 0, stream>>>(
                     slot.dfly_target_topk[static_cast<size_t>(i)], dfly.d_reuse_indices, hist_k, local_window, Q, anchor_pos);
             }
-            hy4_cuda::hy4_dfly_mla_attn_reuse_kernel<<<dim3(dl.local_heads, Q), 256, 0, stream>>>(
-                q_mla, target_kv, dfly.d_kv_block, dl.learnable_sink, reuse ? dfly.d_reuse_indices : nullptr, lat,
-                Q, dl.local_heads, anchor_pos, nullptr, kv_rank, rope_dim, reuse_k, softmax_scale);
+            if (tl_fp8) {
+                hy4_cuda::hy4_dfly_mla_attn_reuse_fp8_kernel<<<dim3(dl.local_heads, Q), 256, 0, stream>>>(
+                    q_mla, target_kv_fp8, target_kv_sc, dfly.d_kv_block, dl.learnable_sink,
+                    reuse ? dfly.d_reuse_indices : nullptr, lat,
+                    Q, dl.local_heads, anchor_pos, nullptr, tl_cap, kv_rank, rope_dim, reuse_k, softmax_scale);
+            } else {
+                hy4_cuda::hy4_dfly_mla_attn_reuse_kernel<<<dim3(dl.local_heads, Q), 256, 0, stream>>>(
+                    q_mla, target_kv, dfly.d_kv_block, dl.learnable_sink, reuse ? dfly.d_reuse_indices : nullptr, lat,
+                    Q, dl.local_heads, anchor_pos, nullptr, tl_cap, kv_rank, rope_dim, reuse_k, softmax_scale);
+            }
         }
 
         const bool gated = cfg.gated_mla && dl.linear_gate.is_valid();

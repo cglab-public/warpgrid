@@ -820,7 +820,37 @@ __global__ void hy4_engram_gate_add_kernel(
     }
 }
 
-/** RMSNorms `c_kv[512]` and applies RoPE to `k_pe[64]`, writing `[576]` into `kv_cache[pos]`. */
+/** Maps logical position `pos` into physical ring-buffer slot `[0, cap)` when `cap > 0`. */
+__device__ __forceinline__ int hy4_ring_slot(int pos, int cap) {
+    return (cap > 0) ? (pos % cap) : pos;
+}
+
+/** Converts an FP32 value to FP8 E4M3FN byte with finite saturation to `[-448, 448]`. */
+__device__ __forceinline__ uint8_t hy4_f32_to_fp8_e4m3(float v) {
+    const float clamped = fminf(fmaxf(v, -448.0f), 448.0f);
+    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(clamped, __NV_SATFINITE, __NV_E4M3));
+}
+
+/** Converts an FP8 E4M3FN byte to FP32. */
+__device__ __forceinline__ float hy4_fp8_e4m3_to_f32(uint8_t b) {
+    const __nv_fp8_e4m3 f8 = *reinterpret_cast<const __nv_fp8_e4m3*>(&b);
+    return static_cast<float>(f8);
+}
+
+/** Vectorized 64-bit load of 8 FP8 E4M3FN bytes scaled by `sc` into `out[0..7]`. */
+__device__ __forceinline__ void hy4_load_fp8x8_scaled(const uint8_t* ptr, float sc, float out[8]) {
+    const uint2 raw = *reinterpret_cast<const uint2*>(ptr);
+    const float2 p0 = __half22float2(__nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(raw.x & 0xFFFFu), __NV_E4M3));
+    const float2 p1 = __half22float2(__nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(raw.x >> 16), __NV_E4M3));
+    const float2 p2 = __half22float2(__nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(raw.y & 0xFFFFu), __NV_E4M3));
+    const float2 p3 = __half22float2(__nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(raw.y >> 16), __NV_E4M3));
+    out[0] = p0.x * sc; out[1] = p0.y * sc;
+    out[2] = p1.x * sc; out[3] = p1.y * sc;
+    out[4] = p2.x * sc; out[5] = p2.y * sc;
+    out[6] = p3.x * sc; out[7] = p3.y * sc;
+}
+
+/** RMSNorms `c_kv[512]` and applies RoPE to `k_pe[64]`, writing `[576]` into `kv_cache[pos % kv_cap]`. */
 __global__ void hy4_mla_prep_kv_rope_kernel(
     const __nv_bfloat16* __restrict__ kv_a,
     const __nv_bfloat16* __restrict__ kv_norm_w,
@@ -828,6 +858,7 @@ __global__ void hy4_mla_prep_kv_rope_kernel(
     __nv_bfloat16* const* kv_by_slot,
     int T,
     Hy4RowMap rows,
+    int kv_cap,
     int kv_rank,
     int rope_dim,
     float rope_theta,
@@ -836,9 +867,10 @@ __global__ void hy4_mla_prep_kv_rope_kernel(
     const int t = blockIdx.x;
     if (t >= T) return;
     const int pos_i = rows.pos(t);
+    const int slot_pos = hy4_ring_slot(pos_i, kv_cap);
     const int kv_stride = kv_rank + rope_dim;
     const __nv_bfloat16* src = kv_a + static_cast<size_t>(t) * kv_stride;
-    __nv_bfloat16* dst = rows.cache(kv_cache, kv_by_slot, t) + static_cast<size_t>(pos_i) * kv_stride;
+    __nv_bfloat16* dst = rows.cache(kv_cache, kv_by_slot, t) + static_cast<size_t>(slot_pos) * kv_stride;
 
     float sq = 0.0f;
     for (int d = threadIdx.x; d < kv_rank; d += blockDim.x) {
@@ -875,6 +907,113 @@ __global__ void hy4_mla_prep_kv_rope_kernel(
         const float x1 = __bfloat162float(src[kv_rank + i1]);
         dst[kv_rank + i0] = __float2bfloat16(x0 * c - x1 * s);
         dst[kv_rank + i1] = __float2bfloat16(x1 * c + x0 * s);
+    }
+}
+
+/** RMSNorms `c_kv[512]` and applies RoPE to `k_pe[64]`, quantizing with split per-token scales to FP8 E4M3FN. */
+__global__ void hy4_mla_prep_kv_rope_fp8_kernel(
+    const __nv_bfloat16* __restrict__ kv_a,
+    const __nv_bfloat16* __restrict__ kv_norm_w,
+    uint8_t* kv_cache_fp8,
+    uint8_t* const* kv_fp8_by_slot,
+    float* kv_scale,
+    float* const* kv_scale_by_slot,
+    int T,
+    Hy4RowMap rows,
+    int kv_cap,
+    int kv_rank,
+    int rope_dim,
+    float rope_theta,
+    float eps,
+    bool rope_interleaved) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int pos_i = rows.pos(t);
+    const int slot_pos = hy4_ring_slot(pos_i, kv_cap);
+    const int kv_stride = kv_rank + rope_dim;
+    const __nv_bfloat16* src = kv_a + static_cast<size_t>(t) * kv_stride;
+    uint8_t* dst_fp8 = rows.cache(kv_cache_fp8, kv_fp8_by_slot, t) + static_cast<size_t>(slot_pos) * kv_stride;
+    float* dst_sc = rows.cache(kv_scale, kv_scale_by_slot, t) + static_cast<size_t>(slot_pos) * 2u;
+
+    __shared__ float s_vals[640];
+    __shared__ float s_red[32];
+    __shared__ float s_inv;
+    __shared__ float s_inv_c;
+    __shared__ float s_inv_pe;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = (blockDim.x + 31) >> 5;
+
+    float sq = 0.0f;
+    for (int d = threadIdx.x; d < kv_rank; d += blockDim.x) {
+        const float v = __bfloat162float(src[d]);
+        sq += v * v;
+    }
+    for (int mask = 16; mask > 0; mask >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, mask);
+    if (lane == 0) s_red[warp] = sq;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < nwarps; ++w) tot += s_red[w];
+        s_inv = rsqrtf(tot / static_cast<float>(kv_rank) + eps);
+    }
+    __syncthreads();
+    const float inv = s_inv;
+
+    float max_c = 0.0f;
+    for (int d = threadIdx.x; d < kv_rank; d += blockDim.x) {
+        const float val = __bfloat162float(src[d]) * inv * __bfloat162float(kv_norm_w[d]);
+        s_vals[d] = val;
+        max_c = fmaxf(max_c, fabsf(val));
+    }
+    for (int mask = 16; mask > 0; mask >>= 1) max_c = fmaxf(max_c, __shfl_xor_sync(0xFFFFFFFFu, max_c, mask));
+    if (lane == 0) s_red[warp] = max_c;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float mc = 0.0f;
+        for (int w = 0; w < nwarps; ++w) mc = fmaxf(mc, s_red[w]);
+        const float sc = (mc > 0.0f) ? (mc / 448.0f) : 0.0f;
+        dst_sc[0] = sc;
+        s_inv_c = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    }
+    __syncthreads();
+    const float inv_sc_c = s_inv_c;
+    for (int d = threadIdx.x; d < kv_rank; d += blockDim.x) {
+        dst_fp8[d] = (inv_sc_c > 0.0f) ? hy4_f32_to_fp8_e4m3(s_vals[d] * inv_sc_c) : 0u;
+    }
+
+    const int half_r = rope_dim / 2;
+    const float pos = static_cast<float>(pos_i);
+    float max_pe = 0.0f;
+    for (int i = threadIdx.x; i < half_r; i += blockDim.x) {
+        const float freq = powf(rope_theta, -static_cast<float>(2 * i) / static_cast<float>(rope_dim));
+        const float ang = pos * freq;
+        const float c = cosf(ang);
+        const float s = sinf(ang);
+        const int i0 = rope_interleaved ? (2 * i) : i;
+        const int i1 = rope_interleaved ? (2 * i + 1) : (half_r + i);
+        const float x0 = __bfloat162float(src[kv_rank + i0]);
+        const float x1 = __bfloat162float(src[kv_rank + i1]);
+        const float r0 = x0 * c - x1 * s;
+        const float r1 = x1 * c + x0 * s;
+        s_vals[kv_rank + i0] = r0;
+        s_vals[kv_rank + i1] = r1;
+        max_pe = fmaxf(max_pe, fmaxf(fabsf(r0), fabsf(r1)));
+    }
+    for (int mask = 16; mask > 0; mask >>= 1) max_pe = fmaxf(max_pe, __shfl_xor_sync(0xFFFFFFFFu, max_pe, mask));
+    if (lane == 0) s_red[warp] = max_pe;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float mp = 0.0f;
+        for (int w = 0; w < nwarps; ++w) mp = fmaxf(mp, s_red[w]);
+        const float sc = (mp > 0.0f) ? (mp / 448.0f) : 0.0f;
+        dst_sc[1] = sc;
+        s_inv_pe = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    }
+    __syncthreads();
+    const float inv_sc_pe = s_inv_pe;
+    for (int d = threadIdx.x; d < rope_dim; d += blockDim.x) {
+        dst_fp8[kv_rank + d] = (inv_sc_pe > 0.0f) ? hy4_f32_to_fp8_e4m3(s_vals[kv_rank + d] * inv_sc_pe) : 0u;
     }
 }
 
@@ -1008,6 +1147,7 @@ __global__ void hy4_mla_attn_decode_t1_kernel(
     __nv_bfloat16* __restrict__ attn_lat,
     int local_heads,
     Hy4RowMap rows,
+    int kv_cap,
     int sliding_window,
     int sparse_k,
     float softmax_scale) {
@@ -1067,7 +1207,8 @@ __global__ void hy4_mla_attn_decode_t1_kernel(
     for (int idx = warp; idx < n_iter; idx += 8) {
         const int j = use_sparse ? sparse_topk[idx] : (j_start + idx);
         if (j < 0 || j > cur_pos) continue;
-        const __nv_bfloat16* kv = kv_cache + static_cast<size_t>(j) * kKvStride;
+        const int phys_j = hy4_ring_slot(j, kv_cap);
+        const __nv_bfloat16* kv = kv_cache + static_cast<size_t>(phys_j) * kKvStride;
         const float4 kv_v0 = *reinterpret_cast<const float4*>(kv + lane * 8);
         const float4 kv_v1 = *reinterpret_cast<const float4*>(kv + 256 + lane * 8);
         const __nv_bfloat162* kp0 = reinterpret_cast<const __nv_bfloat162*>(&kv_v0);
@@ -1091,6 +1232,154 @@ __global__ void hy4_mla_attn_decode_t1_kernel(
                 const float2 fr = __bfloat1622float2(kpr[k]);
                 dot = fmaf(qr[2 * k], fr.x, fmaf(qr[2 * k + 1], fr.y, dot));
             }
+        }
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, mask);
+        const float score = dot * softmax_scale;
+        const float m_new = fmaxf(m_w, score);
+        const float so = (m_w > -1e30f) ? expf(m_w - m_new) : 0.0f;
+        const float wn = expf(score - m_new);
+        l_w = l_w * so + wn;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc0[i] = fmaf(acc0[i], so, wn * k0[i]);
+            acc1[i] = fmaf(acc1[i], so, wn * k1[i]);
+        }
+        m_w = m_new;
+    }
+
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_acc[8][kKvRank];
+    if (lane == 0) {
+        s_m[warp] = m_w;
+        s_l[warp] = l_w;
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        s_acc[warp][lane * 8 + i] = acc0[i];
+        s_acc[warp][256 + lane * 8 + i] = acc1[i];
+    }
+    __syncthreads();
+
+    float m_max = s_m[0];
+    #pragma unroll
+    for (int w = 1; w < 8; ++w) m_max = fmaxf(m_max, s_m[w]);
+    float l_tot = 0.0f;
+    float w_sc[8];
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        const float sc = (s_m[w] > -1e30f) ? expf(s_m[w] - m_max) : 0.0f;
+        w_sc[w] = sc;
+        l_tot += s_l[w] * sc;
+    }
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    const int d0 = threadIdx.x;
+    const int d1 = threadIdx.x + 256;
+    float out0 = 0.0f;
+    float out1 = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        out0 = fmaf(w_sc[w], s_acc[w][d0], out0);
+        out1 = fmaf(w_sc[w], s_acc[w][d1], out1);
+    }
+    out[d0] = __float2bfloat16(out0 * inv_l);
+    out[d1] = __float2bfloat16(out1 * inv_l);
+}
+
+/** Zero-barrier warp-parallel Flash-Decoding MLA attention reading split-scaled FP8 E4M3FN KV rows. */
+__global__ void hy4_mla_attn_decode_t1_fp8_kernel(
+    const __nv_bfloat16* __restrict__ q_mla,
+    const uint8_t* kv_cache_fp8,
+    uint8_t* const* kv_fp8_by_slot,
+    const float* kv_scale,
+    float* const* kv_scale_by_slot,
+    const float* __restrict__ learnable_sink,
+    const int32_t* sparse_topk,
+    __nv_bfloat16* __restrict__ attn_lat,
+    int local_heads,
+    Hy4RowMap rows,
+    int kv_cap,
+    int sliding_window,
+    int sparse_k,
+    float softmax_scale) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    if (h >= local_heads) return;
+    constexpr int kKvRank = 512;
+    constexpr int kRopeDim = 64;
+    constexpr int kKvStride = kKvRank + kRopeDim;
+    const int cur_pos = rows.pos(t);
+    const __nv_bfloat16* q = q_mla + (static_cast<size_t>(t) * local_heads + h) * kKvStride;
+    __nv_bfloat16* out = attn_lat + (static_cast<size_t>(t) * local_heads + h) * kKvRank;
+    if (rows.d_row_slot != nullptr) {
+        const int s = rows.d_row_slot[t];
+        kv_cache_fp8 = kv_fp8_by_slot[s];
+        kv_scale = kv_scale_by_slot[s];
+    }
+    if (sparse_topk != nullptr) sparse_topk += static_cast<size_t>(t) * sparse_k;
+
+    int j_start = 0;
+    int j_count = cur_pos + 1;
+    const bool use_sparse = (sparse_topk != nullptr && sparse_k > 0 && cur_pos + 1 > sparse_k);
+    if (!use_sparse && sliding_window > 0 && cur_pos + 1 > sliding_window) {
+        j_start = cur_pos + 1 - sliding_window;
+        j_count = sliding_window;
+    }
+    const int n_iter = use_sparse ? sparse_k : j_count;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    float q0[8], q1[8], qr[8];
+    {
+        const float4 v0 = *reinterpret_cast<const float4*>(q + lane * 8);
+        const float4 v1 = *reinterpret_cast<const float4*>(q + 256 + lane * 8);
+        const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
+        const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 f0 = __bfloat1622float2(p0[k]);
+            const float2 f1 = __bfloat1622float2(p1[k]);
+            q0[2 * k] = f0.x; q0[2 * k + 1] = f0.y;
+            q1[2 * k] = f1.x; q1[2 * k + 1] = f1.y;
+        }
+        if (lane < 8) {
+            const float4 vr = *reinterpret_cast<const float4*>(q + kKvRank + lane * 8);
+            const __nv_bfloat162* pr = reinterpret_cast<const __nv_bfloat162*>(&vr);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 fr = __bfloat1622float2(pr[k]);
+                qr[2 * k] = fr.x; qr[2 * k + 1] = fr.y;
+            }
+        }
+    }
+
+    float m_w = (warp == 0 && learnable_sink != nullptr) ? learnable_sink[h] : -CUDART_INF_F;
+    float l_w = (warp == 0 && learnable_sink != nullptr) ? 1.0f : 0.0f;
+    float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int idx = warp; idx < n_iter; idx += 8) {
+        const int j = use_sparse ? sparse_topk[idx] : (j_start + idx);
+        if (j < 0 || j > cur_pos) continue;
+        const int phys_j = hy4_ring_slot(j, kv_cap);
+        const uint8_t* kv = kv_cache_fp8 + static_cast<size_t>(phys_j) * kKvStride;
+        const float sc_c = kv_scale[static_cast<size_t>(phys_j) * 2u];
+        const float sc_pe = kv_scale[static_cast<size_t>(phys_j) * 2u + 1u];
+        float k0[8], k1[8];
+        hy4_load_fp8x8_scaled(kv + lane * 8, sc_c, k0);
+        hy4_load_fp8x8_scaled(kv + 256 + lane * 8, sc_c, k1);
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            dot = fmaf(q0[i], k0[i], fmaf(q1[i], k1[i], dot));
+        }
+        if (lane < 8) {
+            float kr[8];
+            hy4_load_fp8x8_scaled(kv + kKvRank + lane * 8, sc_pe, kr);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) dot = fmaf(qr[i], kr[i], dot);
         }
         #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, mask);
@@ -1236,6 +1525,7 @@ __global__ void hy4_mla_attn_kernel(
     int T,
     int local_heads,
     Hy4RowMap rows,
+    int kv_cap,
     int kv_rank,
     int rope_dim,
     int sliding_window,
@@ -1273,7 +1563,8 @@ __global__ void hy4_mla_attn_kernel(
     for (int idx = 0; idx < n_iter; ++idx) {
         const int j = use_sparse ? sparse_topk[static_cast<size_t>(t) * sparse_k + idx] : (j_start + idx);
         if (j < 0 || j > cur_pos) continue;
-        const __nv_bfloat16* kv = kv_cache + static_cast<size_t>(j) * kv_stride;
+        const int phys_j = hy4_ring_slot(j, kv_cap);
+        const __nv_bfloat16* kv = kv_cache + static_cast<size_t>(phys_j) * kv_stride;
         float partial = 0.0f;
         for (int d = threadIdx.x; d < kv_stride; d += blockDim.x) {
             partial += __bfloat162float(q[d]) * __bfloat162float(kv[d]);
@@ -1302,6 +1593,94 @@ __global__ void hy4_mla_attn_kernel(
     if (d1 < kv_rank) out[d1] = __float2bfloat16(acc1 * inv_l);
 }
 
+/** Online-softmax MLA attention reading split-scaled FP8 E4M3FN KV rows. */
+__global__ void hy4_mla_attn_fp8_kernel(
+    const __nv_bfloat16* __restrict__ q_mla,
+    const uint8_t* kv_cache_fp8,
+    uint8_t* const* kv_fp8_by_slot,
+    const float* kv_scale,
+    float* const* kv_scale_by_slot,
+    const float* __restrict__ learnable_sink,
+    const int32_t* __restrict__ sparse_topk,
+    __nv_bfloat16* __restrict__ attn_lat,
+    int T,
+    int local_heads,
+    Hy4RowMap rows,
+    int kv_cap,
+    int kv_rank,
+    int rope_dim,
+    int sliding_window,
+    int sparse_k,
+    float softmax_scale) {
+    const int t = blockIdx.y;
+    const int h = blockIdx.x;
+    if (t >= T || h >= local_heads) return;
+    const int kv_stride = kv_rank + rope_dim;
+    const int cur_pos = rows.pos(t);
+    if (rows.d_row_slot != nullptr) {
+        const int s = rows.d_row_slot[t];
+        kv_cache_fp8 = kv_fp8_by_slot[s];
+        kv_scale = kv_scale_by_slot[s];
+    }
+    const __nv_bfloat16* q = q_mla + (static_cast<size_t>(t) * local_heads + h) * kv_stride;
+    __nv_bfloat16* out = attn_lat + (static_cast<size_t>(t) * local_heads + h) * kv_rank;
+
+    int j_start = 0;
+    int j_count = cur_pos + 1;
+    const bool use_sparse = (sparse_topk != nullptr && sparse_k > 0 && cur_pos + 1 > sparse_k);
+    if (!use_sparse && sliding_window > 0 && cur_pos + 1 > sliding_window) {
+        j_start = cur_pos + 1 - sliding_window;
+        j_count = sliding_window;
+    }
+    const int n_iter = use_sparse ? sparse_k : j_count;
+
+    float m = learnable_sink ? learnable_sink[h] : -CUDART_INF_F;
+    float l = learnable_sink ? 1.0f : 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    const int d0 = threadIdx.x;
+    const int d1 = threadIdx.x + 256;
+
+    __shared__ float s_dot[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+
+    for (int idx = 0; idx < n_iter; ++idx) {
+        const int j = use_sparse ? sparse_topk[static_cast<size_t>(t) * sparse_k + idx] : (j_start + idx);
+        if (j < 0 || j > cur_pos) continue;
+        const int phys_j = hy4_ring_slot(j, kv_cap);
+        const uint8_t* kv = kv_cache_fp8 + static_cast<size_t>(phys_j) * kv_stride;
+        const float sc_c = kv_scale[static_cast<size_t>(phys_j) * 2u];
+        const float sc_pe = kv_scale[static_cast<size_t>(phys_j) * 2u + 1u];
+        float partial = 0.0f;
+        for (int d = threadIdx.x; d < kv_stride; d += blockDim.x) {
+            const float sc = (d < kv_rank) ? sc_c : sc_pe;
+            partial += __bfloat162float(q[d]) * (hy4_fp8_e4m3_to_f32(kv[d]) * sc);
+        }
+        for (int mask = 16; mask > 0; mask >>= 1) partial += __shfl_xor_sync(0xFFFFFFFFu, partial, mask);
+        if (lane == 0) s_dot[warp] = partial;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float tot = 0.0f;
+            for (int w = 0; w < 8; ++w) tot += s_dot[w];
+            s_dot[0] = tot * softmax_scale;
+        }
+        __syncthreads();
+        const float score = s_dot[0];
+        const float m_new = fmaxf(m, score);
+        const float scale_old = expf(m - m_new);
+        const float w_new = expf(score - m_new);
+        l = l * scale_old + w_new;
+        acc0 = acc0 * scale_old + w_new * (hy4_fp8_e4m3_to_f32(kv[d0]) * sc_c);
+        if (d1 < kv_rank) acc1 = acc1 * scale_old + w_new * (hy4_fp8_e4m3_to_f32(kv[d1]) * sc_c);
+        m = m_new;
+        __syncthreads();
+    }
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    out[d0] = __float2bfloat16(acc0 * inv_l);
+    if (d1 < kv_rank) out[d1] = __float2bfloat16(acc1 * inv_l);
+}
+
 /** Multi-token (`2 <= kT <= 16`) KV-sharing online-softmax MLA attention kernel (100% graph-safe). */
 template <int kT>
 __global__ void hy4_mla_attn_batch_kernel(
@@ -1312,6 +1691,7 @@ __global__ void hy4_mla_attn_batch_kernel(
     int local_heads,
     int start_pos,
     const int32_t* __restrict__ d_pos,
+    int kv_cap,
     int kv_rank,
     int rope_dim,
     int sliding_window,
@@ -1356,10 +1736,121 @@ __global__ void hy4_mla_attn_batch_kernel(
     __shared__ float s_dot[8][kT];
 
     for (int j = j_start; j <= max_pos; ++j) {
-        const __nv_bfloat16* kv = kv_cache + static_cast<size_t>(j) * kv_stride;
+        const int phys_j = hy4_ring_slot(j, kv_cap);
+        const __nv_bfloat16* kv = kv_cache + static_cast<size_t>(phys_j) * kv_stride;
         const float kv0 = __bfloat162float(kv[d0]);
         const float kv1 = (d1 < kv_stride) ? __bfloat162float(kv[d1]) : 0.0f;
         const float kv2 = (d2 < kv_stride) ? __bfloat162float(kv[d2]) : 0.0f;
+
+        #pragma unroll
+        for (int t = 0; t < kT; ++t) {
+            const __nv_bfloat16* qt = s_q_all + static_cast<size_t>(t) * kv_stride;
+            float partial = __bfloat162float(qt[d0]) * kv0;
+            if (d1 < kv_stride) partial = fmaf(__bfloat162float(qt[d1]), kv1, partial);
+            if (d2 < kv_stride) partial = fmaf(__bfloat162float(qt[d2]), kv2, partial);
+            #pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) partial += __shfl_xor_sync(0xFFFFFFFFu, partial, mask);
+            if (lane == 0) s_dot[warp][t] = partial;
+        }
+        __syncthreads();
+        if (threadIdx.x < kT) {
+            const int t = threadIdx.x;
+            float tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += s_dot[w][t];
+            s_dot[0][t] = tot * softmax_scale;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int t = 0; t < kT; ++t) {
+            const int cur_pos = sp + t;
+            const int t_start = (sliding_window > 0 && cur_pos + 1 > sliding_window) ? (cur_pos + 1 - sliding_window) : 0;
+            if (j >= t_start && j <= cur_pos) {
+                const float score = s_dot[0][t];
+                const float m_new = fmaxf(m[t], score);
+                const float scale_old = expf(m[t] - m_new);
+                const float w_new = expf(score - m_new);
+                l[t] = l[t] * scale_old + w_new;
+                acc0[t] = fmaf(acc0[t], scale_old, w_new * kv0);
+                if (d1 < kv_rank) acc1[t] = fmaf(acc1[t], scale_old, w_new * kv1);
+                m[t] = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int t = 0; t < kT; ++t) {
+        const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
+        __nv_bfloat16* out = attn_lat + (static_cast<size_t>(t) * local_heads + h) * kv_rank;
+        out[d0] = __float2bfloat16(acc0[t] * inv_l);
+        if (d1 < kv_rank) out[d1] = __float2bfloat16(acc1[t] * inv_l);
+    }
+}
+
+/** Multi-token (`2 <= kT <= 16`) KV-sharing online-softmax MLA attention reading split-scaled FP8 E4M3FN KV rows. */
+template <int kT>
+__global__ void hy4_mla_attn_batch_fp8_kernel(
+    const __nv_bfloat16* __restrict__ q_mla,
+    const uint8_t* __restrict__ kv_cache_fp8,
+    const float* __restrict__ kv_scale,
+    const float* __restrict__ learnable_sink,
+    __nv_bfloat16* __restrict__ attn_lat,
+    int local_heads,
+    int start_pos,
+    const int32_t* __restrict__ d_pos,
+    int kv_cap,
+    int kv_rank,
+    int rope_dim,
+    int sliding_window,
+    float softmax_scale) {
+    const int h = blockIdx.x;
+    if (h >= local_heads) return;
+    const int kv_stride = kv_rank + rope_dim;
+    const int sp = (d_pos != nullptr) ? d_pos[0] : start_pos;
+    const int max_pos = sp + kT - 1;
+    int j_start = 0;
+    if (sliding_window > 0 && sp + 1 > sliding_window) {
+        j_start = sp + 1 - sliding_window;
+    }
+
+    extern __shared__ __nv_bfloat16 s_q_all[];
+    for (int t = 0; t < kT; ++t) {
+        const __nv_bfloat16* qt = q_mla + (static_cast<size_t>(t) * local_heads + h) * kv_stride;
+        __nv_bfloat16* dst = s_q_all + static_cast<size_t>(t) * kv_stride;
+        for (int i = threadIdx.x; i < kv_stride; i += blockDim.x) dst[i] = qt[i];
+    }
+    __syncthreads();
+
+    float m[kT];
+    float l[kT];
+    float acc0[kT];
+    float acc1[kT];
+    const float init_m = (learnable_sink != nullptr) ? learnable_sink[h] : -CUDART_INF_F;
+    const float init_l = (learnable_sink != nullptr) ? 1.0f : 0.0f;
+    #pragma unroll
+    for (int t = 0; t < kT; ++t) {
+        m[t] = init_m;
+        l[t] = init_l;
+        acc0[t] = 0.0f;
+        acc1[t] = 0.0f;
+    }
+
+    const int d0 = threadIdx.x;
+    const int d1 = threadIdx.x + 256;
+    const int d2 = threadIdx.x + 512;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    __shared__ float s_dot[8][kT];
+
+    for (int j = j_start; j <= max_pos; ++j) {
+        const int phys_j = hy4_ring_slot(j, kv_cap);
+        const uint8_t* kv = kv_cache_fp8 + static_cast<size_t>(phys_j) * kv_stride;
+        const float sc_c = kv_scale[static_cast<size_t>(phys_j) * 2u];
+        const float sc_pe = kv_scale[static_cast<size_t>(phys_j) * 2u + 1u];
+        const float kv0 = hy4_fp8_e4m3_to_f32(kv[d0]) * ((d0 < kv_rank) ? sc_c : sc_pe);
+        const float kv1 = (d1 < kv_stride) ? (hy4_fp8_e4m3_to_f32(kv[d1]) * ((d1 < kv_rank) ? sc_c : sc_pe)) : 0.0f;
+        const float kv2 = (d2 < kv_stride) ? (hy4_fp8_e4m3_to_f32(kv[d2]) * ((d2 < kv_rank) ? sc_c : sc_pe)) : 0.0f;
 
         #pragma unroll
         for (int t = 0; t < kT; ++t) {
@@ -1521,7 +2012,7 @@ __global__ void hy4_mla_unabsorb_v_gate_batch_kernel(
     }
 }
 
-/** RMSNorms IndexPool token keys `[T, D]` and writes into `idx_token_k_cache[start_pos .. start_pos+T)`. */
+/** RMSNorms IndexPool token keys `[T, D]` and writes into `idx_token_k_cache[pos % idx_tok_cap]`. */
 __global__ void hy4_indexpool_token_k_kernel(
     const __nv_bfloat16* __restrict__ raw_k,
     const __nv_bfloat16* __restrict__ norm_w,
@@ -1529,13 +2020,15 @@ __global__ void hy4_indexpool_token_k_kernel(
     __nv_bfloat16* const* k_by_slot,
     int T,
     Hy4RowMap rows,
+    int idx_tok_cap,
     int D,
     float eps) {
     const int t = blockIdx.x;
     if (t >= T) return;
     const int pos_i = rows.pos(t);
+    const int slot_pos = hy4_ring_slot(pos_i, idx_tok_cap);
     const __nv_bfloat16* src = raw_k + static_cast<size_t>(t) * D;
-    __nv_bfloat16* dst = rows.cache(k_cache, k_by_slot, t) + static_cast<size_t>(pos_i) * D;
+    __nv_bfloat16* dst = rows.cache(k_cache, k_by_slot, t) + static_cast<size_t>(slot_pos) * D;
     float sq = 0.0f;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         const float v = __bfloat162float(src[d]);
@@ -1569,6 +2062,7 @@ __device__ __forceinline__ void hy4_indexpool_pool_group(
     const float* __restrict__ key_norm,
     __nv_bfloat16* pool_k_cache,
     int g,
+    int idx_tok_cap,
     int R,
     int D,
     float eps) {
@@ -1579,7 +2073,8 @@ __device__ __forceinline__ void hy4_indexpool_pool_group(
     float gates[16];
     float peak = -CUDART_INF_F;
     for (int r = 0; r < R; ++r) {
-        const __nv_bfloat16* tk = token_k_cache + static_cast<size_t>(g * R + r) * D;
+        const int phys = hy4_ring_slot(g * R + r, idx_tok_cap);
+        const __nv_bfloat16* tk = token_k_cache + static_cast<size_t>(phys) * D;
         float v_acc = 0.0f;
         float g_acc = 0.0f;
         const float* wv = kv_proj + static_cast<size_t>(d) * D;
@@ -1626,11 +2121,12 @@ __global__ void hy4_indexpool_gated_pool_kernel(
     __nv_bfloat16* __restrict__ pool_k_cache,
     int g_start,
     int n_groups,
+    int idx_tok_cap,
     int R,
     int D,
     float eps) {
     if (blockIdx.x >= n_groups) return;
-    hy4_indexpool_pool_group(token_k_cache, kv_proj, kg_proj, ape, key_norm, pool_k_cache, g_start + blockIdx.x, R, D, eps);
+    hy4_indexpool_pool_group(token_k_cache, kv_proj, kg_proj, ape, key_norm, pool_k_cache, g_start + blockIdx.x, idx_tok_cap, R, D, eps);
 }
 
 /** Pools the IndexPool group each row completes (`(pos + 1) % R == 0`) into that row's slot cache; other rows do nothing. */
@@ -1643,6 +2139,7 @@ __global__ void hy4_indexpool_gated_pool_rows_kernel(
     __nv_bfloat16* const* pool_k_by_slot,
     Hy4RowMap rows,
     int T,
+    int idx_tok_cap,
     int R,
     int D,
     float eps) {
@@ -1652,7 +2149,7 @@ __global__ void hy4_indexpool_gated_pool_rows_kernel(
     if ((pos + 1) % R != 0) return;
     const int slot = rows.d_row_slot[t];
     hy4_indexpool_pool_group(
-        token_k_by_slot[slot], kv_proj, kg_proj, ape, key_norm, pool_k_by_slot[slot], pos / R, R, D, eps);
+        token_k_by_slot[slot], kv_proj, kg_proj, ape, key_norm, pool_k_by_slot[slot], pos / R, idx_tok_cap, R, D, eps);
 }
 
 /** Scores IndexPool groups for each token `t` and selects top-`group_topk` groups expanded to `candidate_topk` token indices. */
@@ -2695,7 +3192,47 @@ __global__ void hy4_mul_sigmoid_inplace_bf16_kernel(
     attn_v[i] = __float2bfloat16(v / (1.0f + expf(-g)));
 }
 
-/** Causal/SWA/sink FP32 softmax over `[local_heads, T, kv_len]` scores writing BF16 probabilities `probs`. */
+/** Gathers `win_len` logical KV rows from a BF16 ring buffer `[kv_cap, kv_stride]` into contiguous `out_bf16`. */
+__global__ void hy4_mla_gather_ring_bf16_kernel(
+    const __nv_bfloat16* __restrict__ ring_kv,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int win_start,
+    int win_len,
+    int kv_cap,
+    int kv_stride) {
+    const int i = blockIdx.x;
+    if (i >= win_len) return;
+    const int phys = hy4_ring_slot(win_start + i, kv_cap);
+    const __nv_bfloat16* src = ring_kv + static_cast<size_t>(phys) * kv_stride;
+    __nv_bfloat16* dst = out_bf16 + static_cast<size_t>(i) * kv_stride;
+    for (int d = threadIdx.x; d < kv_stride; d += blockDim.x) dst[d] = src[d];
+}
+
+/** Dequantizes `win_len` logical KV rows from split-scaled FP8 E4M3FN KV cache into contiguous BF16 `out_bf16`. */
+__global__ void hy4_mla_dequant_kv_fp8_to_bf16_kernel(
+    const uint8_t* __restrict__ kv_fp8,
+    const float* __restrict__ kv_scale,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int win_start,
+    int win_len,
+    int kv_cap,
+    int kv_rank,
+    int rope_dim) {
+    const int i = blockIdx.x;
+    if (i >= win_len) return;
+    const int kv_stride = kv_rank + rope_dim;
+    const int phys = hy4_ring_slot(win_start + i, kv_cap);
+    const uint8_t* src = kv_fp8 + static_cast<size_t>(phys) * kv_stride;
+    const float sc_c = kv_scale[static_cast<size_t>(phys) * 2u];
+    const float sc_pe = kv_scale[static_cast<size_t>(phys) * 2u + 1u];
+    __nv_bfloat16* dst = out_bf16 + static_cast<size_t>(i) * kv_stride;
+    for (int d = threadIdx.x; d < kv_stride; d += blockDim.x) {
+        const float sc = (d < kv_rank) ? sc_c : sc_pe;
+        dst[d] = __float2bfloat16(hy4_fp8_e4m3_to_f32(src[d]) * sc);
+    }
+}
+
+/** Causal/SWA/sink FP32 softmax over `[local_heads, T, kv_len]` scores covering logical `[kv_base_pos .. kv_base_pos + kv_len)`. */
 __global__ void hy4_mla_prefill_softmax_kernel(
     const float* __restrict__ scores_f32,
     const float* __restrict__ learnable_sink,
@@ -2703,6 +3240,7 @@ __global__ void hy4_mla_prefill_softmax_kernel(
     int local_heads,
     int T,
     int start_pos,
+    int kv_base_pos,
     int kv_len,
     int sliding_window,
     float softmax_scale) {
@@ -2719,9 +3257,10 @@ __global__ void hy4_mla_prefill_softmax_kernel(
     __nv_bfloat16* p_row = probs_bf16 + row_off;
 
     float m_local = (threadIdx.x == 0 && learnable_sink != nullptr) ? learnable_sink[h] : -CUDART_INF_F;
-    for (int j = threadIdx.x; j < kv_len; j += blockDim.x) {
+    for (int c = threadIdx.x; c < kv_len; c += blockDim.x) {
+        const int j = kv_base_pos + c;
         if (j >= j_start && j <= cur_pos) {
-            m_local = fmaxf(m_local, s_row[j] * softmax_scale);
+            m_local = fmaxf(m_local, s_row[c] * softmax_scale);
         }
     }
     #pragma unroll
@@ -2741,9 +3280,10 @@ __global__ void hy4_mla_prefill_softmax_kernel(
     const float m_max = s_buf[0];
 
     float l_local = (threadIdx.x == 0 && learnable_sink != nullptr) ? expf(learnable_sink[h] - m_max) : 0.0f;
-    for (int j = threadIdx.x; j < kv_len; j += blockDim.x) {
+    for (int c = threadIdx.x; c < kv_len; c += blockDim.x) {
+        const int j = kv_base_pos + c;
         if (j >= j_start && j <= cur_pos) {
-            l_local += expf(s_row[j] * softmax_scale - m_max);
+            l_local += expf(s_row[c] * softmax_scale - m_max);
         }
     }
     #pragma unroll
@@ -2759,11 +3299,12 @@ __global__ void hy4_mla_prefill_softmax_kernel(
     __syncthreads();
     const float inv_l = s_buf[0];
 
-    for (int j = threadIdx.x; j < kv_len; j += blockDim.x) {
+    for (int c = threadIdx.x; c < kv_len; c += blockDim.x) {
+        const int j = kv_base_pos + c;
         if (j >= j_start && j <= cur_pos) {
-            p_row[j] = __float2bfloat16(expf(s_row[j] * softmax_scale - m_max) * inv_l);
+            p_row[c] = __float2bfloat16(expf(s_row[c] * softmax_scale - m_max) * inv_l);
         } else {
-            p_row[j] = __float2bfloat16(0.0f);
+            p_row[c] = __float2bfloat16(0.0f);
         }
     }
 }

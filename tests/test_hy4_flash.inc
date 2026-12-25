@@ -265,3 +265,232 @@ static void test_hy4_flash_compressed_tensors_dequant() {
     }
     assert(threw);
 }
+
+static void test_hy4_flash_swa_ring_capacity_and_memory_budget() {
+    ink::Hy4FlashConfig cfg;
+    cfg.num_hidden_layers = 42;
+    cfg.sliding_window = 512;
+    cfg.sliding_window_size = 512;
+    cfg.kv_lora_rank = 512;
+    cfg.qk_rope_head_dim = 64;
+    cfg.compressed_indexer_compress_ratio = 4;
+    cfg.compressed_indexer_head_dim = 128;
+
+    const int max_seq = 262144;
+    const int max_chunk = 1024;
+    const int max_slots = 4;
+
+    int n_swa = 0;
+    int n_full = 0;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        const int cap = cfg.kv_cache_capacity(l, max_seq, max_chunk);
+        if (cfg.is_swa_layer(l)) {
+            ++n_swa;
+            assert(cap == 512 + 1024);
+        } else {
+            ++n_full;
+            assert(cap == max_seq);
+        }
+    }
+    assert(n_swa == 30 && n_full == 12);
+
+    assert(cfg.kv_cache_capacity(2, 1024, 1024) == 1024);
+    assert(cfg.kv_cache_capacity(2, 262144, 512) == 512 + 1024);
+
+    const int idx_tok_cap = cfg.idx_token_k_capacity(max_seq, max_chunk);
+    assert(idx_tok_cap > max_chunk);
+    assert((idx_tok_cap % cfg.compressed_indexer_compress_ratio) == 0);
+    assert(idx_tok_cap < max_seq);
+    assert(cfg.idx_token_k_capacity(512, 1024) == 512);
+
+    const size_t kv_stride = static_cast<size_t>(cfg.kv_lora_rank + cfg.qk_rope_head_dim);
+    const size_t unopt_per_slot =
+        static_cast<size_t>(cfg.num_hidden_layers) * static_cast<size_t>(max_seq) * kv_stride * 2u +
+        static_cast<size_t>(n_full) * static_cast<size_t>(max_seq) * static_cast<size_t>(cfg.compressed_indexer_head_dim) * 2u +
+        static_cast<size_t>(n_full) * static_cast<size_t>(max_seq / cfg.compressed_indexer_compress_ratio) *
+            static_cast<size_t>(cfg.compressed_indexer_head_dim) * 2u;
+
+    const size_t ring_bf16_per_slot = cfg.kv_cache_bytes_per_slot(max_seq, max_chunk, false);
+    const size_t ring_fp8_per_slot = cfg.kv_cache_bytes_per_slot(max_seq, max_chunk, true);
+    const double unopt_4_gib = static_cast<double>(unopt_per_slot * max_slots) / (1024.0 * 1024.0 * 1024.0);
+    const double bf16_4_gib = static_cast<double>(ring_bf16_per_slot * max_slots) / (1024.0 * 1024.0 * 1024.0);
+    const double fp8_4_gib = static_cast<double>(ring_fp8_per_slot * max_slots) / (1024.0 * 1024.0 * 1024.0);
+
+    assert(unopt_4_gib > 50.0);
+    assert(unopt_4_gib / bf16_4_gib > 3.1);
+    assert(fp8_4_gib < 8.0);
+
+    cfg.sliding_window = 4096;
+    cfg.sliding_window_size = 4096;
+    assert(cfg.kv_cache_capacity(2, max_seq, max_chunk) == 5120);
+    const double bf16_4k_4_gib =
+        static_cast<double>(cfg.kv_cache_bytes_per_slot(max_seq, max_chunk, false) * max_slots) /
+        (1024.0 * 1024.0 * 1024.0);
+    const double fp8_4k_4_gib =
+        static_cast<double>(cfg.kv_cache_bytes_per_slot(max_seq, max_chunk, true) * max_slots) /
+        (1024.0 * 1024.0 * 1024.0);
+    assert(unopt_4_gib / bf16_4k_4_gib > 3.1);
+    assert(fp8_4k_4_gib < 8.5);
+}
+
+static void test_hy4_flash_swa_ring_indexing_and_rollback_parity() {
+    const int sw = 4096;
+    const int max_chunk = 1024;
+    const int kv_cap = sw + max_chunk;
+    const int total_pos = 12000;
+    const int kv_rank = 16;
+    const int rope_dim = 4;
+    const int kv_stride = kv_rank + rope_dim;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(kv_stride));
+    const float sink = 0.25f;
+
+    auto make_kv_row = [&](int pos, int tag, std::vector<float>& dst) {
+        dst.resize(static_cast<size_t>(kv_stride));
+        for (int d = 0; d < kv_stride; ++d) {
+            const float x = static_cast<float>(((pos * 31 + d * 17 + tag * 97) % 101) - 50) * 0.02f;
+            dst[static_cast<size_t>(d)] = x;
+        }
+    };
+    auto make_q = [&](int pos, std::vector<float>& dst) {
+        dst.resize(static_cast<size_t>(kv_stride));
+        for (int d = 0; d < kv_stride; ++d) {
+            dst[static_cast<size_t>(d)] = static_cast<float>(((pos * 13 + d * 29) % 73) - 36) * 0.03f;
+        }
+    };
+
+    std::vector<float> linear_kv(static_cast<size_t>(total_pos + 64) * kv_stride, 0.0f);
+    std::vector<float> ring_kv(static_cast<size_t>(kv_cap) * kv_stride, 0.0f);
+
+    auto write_range = [&](int start_p, int len, int tag) {
+        std::vector<float> row;
+        for (int i = 0; i < len; ++i) {
+            const int p = start_p + i;
+            make_kv_row(p, tag, row);
+            std::copy(row.begin(), row.end(), linear_kv.begin() + static_cast<size_t>(p) * kv_stride);
+            const int slot = ink::hy4_flash_ref::swa_ring_index(p, kv_cap);
+            std::copy(row.begin(), row.end(), ring_kv.begin() + static_cast<size_t>(slot) * kv_stride);
+        }
+    };
+
+    auto verify_pos = [&](int cur_pos) {
+        std::vector<float> q;
+        make_q(cur_pos, q);
+        std::vector<float> out_lin(static_cast<size_t>(kv_rank), 0.0f);
+        std::vector<float> out_ring(static_cast<size_t>(kv_rank), 0.0f);
+        ink::hy4_flash_ref::swa_mla_attention_ref(
+            q.data(), linear_kv.data(), 0, cur_pos, sw, kv_rank, rope_dim, scale, sink, out_lin.data());
+        ink::hy4_flash_ref::swa_mla_attention_ref(
+            q.data(), ring_kv.data(), kv_cap, cur_pos, sw, kv_rank, rope_dim, scale, sink, out_ring.data());
+        for (int d = 0; d < kv_rank; ++d) {
+            assert(std::abs(out_lin[static_cast<size_t>(d)] - out_ring[static_cast<size_t>(d)]) < 1e-6f);
+        }
+    };
+
+    auto verify_prefill_window = [&](int start_pos, int T) {
+        const int win_start = (start_pos + 1 > sw) ? (start_pos + 1 - sw) : 0;
+        const int win_len = (start_pos + T) - win_start;
+        assert(win_len <= kv_cap);
+        std::vector<float> gathered(static_cast<size_t>(win_len) * kv_stride, 0.0f);
+        ink::hy4_flash_ref::swa_ring_gather_window(
+            ring_kv.data(), kv_cap, win_start, win_len, kv_stride, gathered.data());
+        for (int t = 0; t < T; t += std::max(1, T / 7)) {
+            const int cur_pos = start_pos + t;
+            std::vector<float> q;
+            make_q(cur_pos, q);
+            std::vector<float> out_lin(static_cast<size_t>(kv_rank), 0.0f);
+            std::vector<float> out_gath(static_cast<size_t>(kv_rank), 0.0f);
+            ink::hy4_flash_ref::swa_mla_attention_ref(
+                q.data(), linear_kv.data(), 0, cur_pos, sw, kv_rank, rope_dim, scale, sink, out_lin.data());
+            ink::hy4_flash_ref::swa_mla_attention_window_ref(
+                q.data(), gathered.data(), win_start, win_len, cur_pos, sw, kv_rank, rope_dim, scale, sink, out_gath.data());
+            for (int d = 0; d < kv_rank; ++d) {
+                assert(std::abs(out_lin[static_cast<size_t>(d)] - out_gath[static_cast<size_t>(d)]) < 1e-6f);
+            }
+        }
+    };
+
+    int pos = 0;
+    const int chunks[] = {512, 1024, 1024, 1024, 700, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 548};
+    for (int len : chunks) {
+        write_range(pos, len, 0);
+        verify_prefill_window(pos, len);
+        verify_pos(pos);
+        verify_pos(pos + len - 1);
+        pos += len;
+    }
+    assert(pos == total_pos);
+
+    const int anchor = pos;
+    write_range(anchor, 8, 1);
+    const int accepted = 2;
+    const int committed = anchor + accepted + 1;
+    write_range(committed, 1, 2);
+    verify_pos(committed);
+
+    write_range(committed + 1, 8, 3);
+    const int committed2 = committed + 1 + 1;
+    write_range(committed2, 1, 4);
+    verify_pos(committed2);
+}
+
+static void test_hy4_flash_fp8_kv_quant_and_attention_parity() {
+    const int kv_rank = 512;
+    const int rope_dim = 64;
+    const int kv_stride = kv_rank + rope_dim;
+    const int seq_len = 256;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(kv_stride));
+    const float sink = -0.1f;
+
+    std::vector<float> kv_f32(static_cast<size_t>(seq_len) * kv_stride, 0.0f);
+    std::vector<uint8_t> kv_fp8(static_cast<size_t>(seq_len) * kv_stride, 0u);
+    std::vector<float> kv_scales(static_cast<size_t>(seq_len) * 2u, 0.0f);
+    std::vector<float> kv_deq(static_cast<size_t>(seq_len) * kv_stride, 0.0f);
+
+    for (int p = 0; p < seq_len; ++p) {
+        float* row = kv_f32.data() + static_cast<size_t>(p) * kv_stride;
+        for (int d = 0; d < kv_rank; ++d) {
+            row[d] = (p == 0) ? 0.0f : std::sin(static_cast<float>(p * 7 + d * 3) * 0.13f) * 2.5f;
+        }
+        for (int d = 0; d < rope_dim; ++d) {
+            row[kv_rank + d] = (p == 0) ? 0.0f : std::cos(static_cast<float>(p * 11 + d * 5) * 0.17f) * 18.0f;
+        }
+        uint8_t* dst_fp8 = kv_fp8.data() + static_cast<size_t>(p) * kv_stride;
+        float* dst_sc = kv_scales.data() + static_cast<size_t>(p) * 2u;
+        ink::hy4_flash_ref::fp8_e4m3_quantize_token(row, kv_rank, dst_fp8, dst_sc[0]);
+        ink::hy4_flash_ref::fp8_e4m3_quantize_token(row + kv_rank, rope_dim, dst_fp8 + kv_rank, dst_sc[1]);
+        float* deq_row = kv_deq.data() + static_cast<size_t>(p) * kv_stride;
+        ink::hy4_flash_ref::fp8_e4m3_dequantize_token(dst_fp8, dst_sc[0], kv_rank, deq_row);
+        ink::hy4_flash_ref::fp8_e4m3_dequantize_token(dst_fp8 + kv_rank, dst_sc[1], rope_dim, deq_row + kv_rank);
+    }
+
+    for (int d = 0; d < kv_stride; ++d) {
+        assert(kv_deq[static_cast<size_t>(d)] == 0.0f);
+    }
+
+    std::vector<float> q(static_cast<size_t>(kv_stride));
+    for (int d = 0; d < kv_stride; ++d) {
+        q[static_cast<size_t>(d)] = std::sin(static_cast<float>(d * 19 + 5) * 0.07f) * 0.8f;
+    }
+    std::vector<float> out_ref(static_cast<size_t>(kv_rank), 0.0f);
+    std::vector<float> out_fp8(static_cast<size_t>(kv_rank), 0.0f);
+    ink::hy4_flash_ref::swa_mla_attention_ref(
+        q.data(), kv_f32.data(), 0, seq_len - 1, 0, kv_rank, rope_dim, scale, sink, out_ref.data());
+    ink::hy4_flash_ref::swa_mla_attention_ref(
+        q.data(), kv_deq.data(), 0, seq_len - 1, 0, kv_rank, rope_dim, scale, sink, out_fp8.data());
+
+    double dot = 0.0;
+    double na = 0.0;
+    double nb = 0.0;
+    float max_err = 0.0f;
+    for (int d = 0; d < kv_rank; ++d) {
+        const float a = out_ref[static_cast<size_t>(d)];
+        const float b = out_fp8[static_cast<size_t>(d)];
+        dot += static_cast<double>(a) * static_cast<double>(b);
+        na += static_cast<double>(a) * static_cast<double>(a);
+        nb += static_cast<double>(b) * static_cast<double>(b);
+        max_err = std::max(max_err, std::abs(a - b));
+    }
+    const double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+    assert(cos_sim > 0.999);
+    assert(max_err < 0.05f);
+}

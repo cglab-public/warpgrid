@@ -1683,6 +1683,7 @@ int main(int argc, char** argv) {
     std::string prefill_mode = "exact";
     [[maybe_unused]] std::string tc_dtype_str = "bf16";
     [[maybe_unused]] std::string kv_dtype_str = "bf16";
+    [[maybe_unused]] bool kv_dtype_explicit = false;
     [[maybe_unused]] std::string moe_tc_dtype_str = "fp16";
     [[maybe_unused]] int moe_tc_thresh = 8;
     if (const char* mt = std::getenv("WARPGRID_Q4_MOE_TC_THRESH")) {
@@ -2231,6 +2232,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             kv_dtype_str = argv[++i];
+            kv_dtype_explicit = true;
             if (kv_dtype_str != "bf16" && kv_dtype_str != "fp8") {
                 fprintf(stderr, "Error: invalid --kv-dtype '%s' (expected: bf16 or fp8)\n", kv_dtype_str.c_str());
                 return 1;
@@ -3648,6 +3650,7 @@ int main(int argc, char** argv) {
             hmodel.tp_rank = tp_rank;
             hmodel.tp_master = tp_master;
             hmodel.draft_k = draft_k;
+            hmodel.kv_fp8 = kv_dtype_explicit ? (kv_dtype_str == "fp8") : true;
             int hy_chunk = max_chunk_explicit ? max_chunk : 1024;
             hmodel.load(model_dir, max_seq, hy_chunk, max_slots);
             tok.eos_id = hmodel.cfg.eos_token_id;
