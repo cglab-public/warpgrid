@@ -64,6 +64,9 @@ Hy4FlashModel::~Hy4FlashModel() {
     for (cudaGraphExec_t g : decode_graphs) {
         if (g != nullptr) cudaGraphExecDestroy(g);
     }
+    for (cudaGraphExec_t g : row_graphs) {
+        if (g != nullptr) cudaGraphExecDestroy(g);
+    }
     if (cublas != nullptr) cublasDestroy(cublas);
     if (stream != nullptr) cudaStreamDestroy(stream);
     for (void* p : gpu_allocs) {
@@ -386,7 +389,7 @@ void Hy4FlashModel::load_engram_layer(const SafetensorsFile& st, int layer_idx, 
 }
 
 void Hy4FlashModel::allocate_runtime_buffers() {
-    const int T = max_chunk;
+    const int T = std::max(max_chunk, hy4_flash_batch::kMaxRows);
     const int H = cfg.hidden_size;
     const int hc = cfg.hc_mult;
     const int max_local_heads = std::max(cfg.num_attention_heads, cfg.swa_num_attention_heads) / tp_size;
@@ -398,10 +401,11 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     d_tokens = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(T) * sizeof(int32_t)));
     d_pos = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
     d_engram_hashes = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(T) * cfg.engram_total_heads() * sizeof(int32_t)));
+    const size_t R = static_cast<size_t>(hy4_flash_batch::kMaxRows);
     const size_t n_eg_layers = std::max<size_t>(1u, cfg.engram_layer_ids.size());
-    d_engram_hashes_all = static_cast<int32_t*>(gpu_alloc(n_eg_layers * cfg.engram_total_heads() * sizeof(int32_t)));
+    d_engram_hashes_all = static_cast<int32_t*>(gpu_alloc(n_eg_layers * R * cfg.engram_total_heads() * sizeof(int32_t)));
     h_pinned_tok_pos = static_cast<int32_t*>(host_pinned_alloc(4u * sizeof(int32_t), nullptr));
-    h_pinned_eg_hashes = static_cast<int32_t*>(host_pinned_alloc(n_eg_layers * cfg.engram_total_heads() * sizeof(int32_t), nullptr));
+    h_pinned_eg_hashes = static_cast<int32_t*>(host_pinned_alloc(n_eg_layers * R * cfg.engram_total_heads() * sizeof(int32_t), nullptr));
     h_pinned_argmax_val = static_cast<float*>(host_pinned_alloc(sizeof(float), nullptr));
     h_pinned_argmax_idx = static_cast<int32_t*>(host_pinned_alloc(sizeof(int32_t), nullptr));
     h_pinned_rdma_abort = static_cast<uint32_t*>(host_pinned_alloc(sizeof(uint32_t), nullptr));
@@ -411,12 +415,12 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     d_hc_res = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * hc * H * sizeof(__nv_bfloat16)));
     d_hc_post = static_cast<float*>(gpu_alloc(static_cast<size_t>(T) * hc * sizeof(float)));
     const size_t ihc_partial_blocks = std::max<size_t>(64u, static_cast<size_t>((((hc * H) >> 3) + 31) / 32));
-    d_ihc_partial = static_cast<float*>(gpu_alloc(8u * ihc_partial_blocks * 16u * sizeof(float)));
-    hy4_cuda_check(cudaMemset(d_ihc_partial, 0, 8u * ihc_partial_blocks * 16u * sizeof(float)), "ihc_partial_zero");
+    d_ihc_partial = static_cast<float*>(gpu_alloc(R * ihc_partial_blocks * 16u * sizeof(float)));
+    hy4_cuda_check(cudaMemset(d_ihc_partial, 0, R * ihc_partial_blocks * 16u * sizeof(float)), "ihc_partial_zero");
     d_moe_uniq_n = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
-    d_moe_uniq_e = static_cast<int32_t*>(gpu_alloc(256u * sizeof(int32_t)));
-    d_moe_uniq_cnt = static_cast<int32_t*>(gpu_alloc(256u * sizeof(int32_t)));
-    d_moe_uniq_tk = static_cast<int32_t*>(gpu_alloc(256u * 8u * sizeof(int32_t)));
+    d_moe_uniq_e = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(kHy4MoeDedupPairs) * sizeof(int32_t)));
+    d_moe_uniq_cnt = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(kHy4MoeDedupPairs) * sizeof(int32_t)));
+    d_moe_uniq_tk = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(kHy4MoeDedupPairs) * hy4_cuda::kHy4MaxShareRows * sizeof(int32_t)));
     d_h = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * H * sizeof(__nv_bfloat16)));
     d_norm = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * H * sizeof(__nv_bfloat16)));
     d_engram_x = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.engram_total_heads() * cfg.engram_head_dim() * sizeof(__nv_bfloat16)));
@@ -446,7 +450,7 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     d_moe_ids = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(T) * cfg.num_experts_per_tok * sizeof(int32_t)));
     d_moe_wts = static_cast<float*>(gpu_alloc(static_cast<size_t>(T) * cfg.num_experts_per_tok * sizeof(float)));
     d_lat_in = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.routed_expert_hidden_size * sizeof(__nv_bfloat16)));
-    d_lat_accum = static_cast<float*>(gpu_alloc(static_cast<size_t>(T) * cfg.routed_expert_hidden_size * sizeof(float)));
+    d_lat_accum = static_cast<long long*>(gpu_alloc(static_cast<size_t>(T) * cfg.routed_expert_hidden_size * sizeof(long long)));
     d_lat_out = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.routed_expert_hidden_size * sizeof(__nv_bfloat16)));
     d_exp_act = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.num_experts_per_tok * cfg.moe_intermediate_size * sizeof(__nv_bfloat16)));
     d_shared_out = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * H * sizeof(__nv_bfloat16)));
@@ -487,6 +491,32 @@ void Hy4FlashModel::allocate_runtime_buffers() {
         sl.token_history.clear();
         sl.seq_len = 0;
     }
+
+    static_assert(hy4_flash_batch::kMaxRows == hy4_cuda::kHy4MaxShareRows);
+    auto upload_table = [&](auto member) {
+        std::vector<__nv_bfloat16*> table;
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            for (const auto& sl : slots) table.push_back((sl.*member)[static_cast<size_t>(l)]);
+        }
+        const size_t bytes = table.size() * sizeof(__nv_bfloat16*);
+        auto** dev = static_cast<__nv_bfloat16**>(gpu_alloc(bytes));
+        hy4_cuda_check(cudaMemcpy(dev, table.data(), bytes, cudaMemcpyHostToDevice), "slot_table_h2d");
+        return dev;
+    };
+    d_kv_by_slot = upload_table(&Hy4FlashSlotState::kv_cache);
+    d_idx_token_k_by_slot = upload_table(&Hy4FlashSlotState::idx_token_k_cache);
+    d_idx_pool_k_by_slot = upload_table(&Hy4FlashSlotState::idx_pool_k_cache);
+    d_row_pos = static_cast<int32_t*>(gpu_alloc(R * sizeof(int32_t)));
+    d_row_slot = static_cast<int32_t*>(gpu_alloc(R * sizeof(int32_t)));
+    d_row_logits_local = static_cast<float*>(gpu_alloc(R * static_cast<size_t>(vocab_count_loc) * sizeof(float)));
+    if (tp_size > 1) d_row_logits_all = static_cast<float*>(gpu_alloc(R * static_cast<size_t>(cfg.vocab_size) * sizeof(float)));
+    d_row_max_vals = static_cast<float*>(gpu_alloc(R * sizeof(float)));
+    d_row_argmax = static_cast<int32_t*>(gpu_alloc(R * sizeof(int32_t)));
+    h_pinned_rows = static_cast<int32_t*>(host_pinned_alloc(3u * R * sizeof(int32_t), nullptr));
+    h_pinned_row_vals = static_cast<float*>(host_pinned_alloc(R * sizeof(float), nullptr));
+    h_pinned_row_idxs = static_cast<int32_t*>(host_pinned_alloc(R * sizeof(int32_t), nullptr));
+    row_graphs.assign(R + 1u, nullptr);
+    row_graph_warmed.assign(R + 1u, false);
 }
 
 void Hy4FlashModel::load_weights(const std::string& model_path) {

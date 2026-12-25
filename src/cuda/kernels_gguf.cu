@@ -4651,19 +4651,22 @@ struct DsIndexerMctaScratch {
 
     void ensure(uint32_t T) {
         if (T <= cap_t) return;
+        cudaStreamCaptureMode capture_mode = cudaStreamCaptureModeRelaxed;
+        cudaThreadExchangeStreamCaptureMode(&capture_mode);
         if (hist) cudaFree(hist);
         if (meta) cudaFree(meta);
         if (top_u) cudaFree(top_u);
         if (top_i) cudaFree(top_i);
         if (cand_u) cudaFree(cand_u);
         if (cand_i) cudaFree(cand_i);
-        uint32_t nt = (T < 8u) ? 8u : T;
+        uint32_t nt = (T < 32u) ? 32u : T;
         cudaMalloc(&hist, (size_t)nt * 4096u * sizeof(uint32_t));
         cudaMalloc(&meta, (size_t)nt * 8u * sizeof(uint32_t));
         cudaMalloc(&top_u, (size_t)nt * 512u * sizeof(uint32_t));
         cudaMalloc(&top_i, (size_t)nt * 512u * sizeof(int32_t));
         cudaMalloc(&cand_u, (size_t)nt * 2048u * sizeof(uint32_t));
         cudaMalloc(&cand_i, (size_t)nt * 2048u * sizeof(int32_t));
+        cudaThreadExchangeStreamCaptureMode(&capture_mode);
         cap_t = nt;
     }
 };
