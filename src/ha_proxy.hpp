@@ -1118,7 +1118,6 @@ private:
         }
         std::lock_guard<std::mutex> lk(state_mu_);
         healthy_ = results;
-        const int prev = active_leader_idx_;
         if (active_leader_idx_ >= 0 &&
             static_cast<size_t>(active_leader_idx_) < n &&
             healthy_[static_cast<size_t>(active_leader_idx_)]) {
@@ -1131,10 +1130,7 @@ private:
                 break;
             }
         }
-        active_leader_idx_ = next_leader;
-        if (prev >= 0 && next_leader >= 0 && next_leader != prev) {
-            failover_count_.fetch_add(1, std::memory_order_relaxed);
-        }
+        set_leader_locked(next_leader);
     }
 
     void health_loop() {
@@ -1156,25 +1152,34 @@ private:
         if (idx >= 0 && static_cast<size_t>(idx) < healthy_.size()) {
             healthy_[static_cast<size_t>(idx)] = false;
             if (active_leader_idx_ == idx) {
-                active_leader_idx_ = -1;
+                int next_leader = -1;
                 for (size_t i = 0; i < healthy_.size(); ++i) {
                     if (healthy_[i]) {
-                        active_leader_idx_ = static_cast<int>(i);
+                        next_leader = static_cast<int>(i);
                         break;
                     }
                 }
+                set_leader_locked(next_leader);
             }
         }
     }
 
-    void set_active_leader(int idx, bool count_failover) {
+    /**
+     * Makes backend `idx` the leader, or leaves the proxy without one when `idx` is -1. Counts a failover when `idx`
+     * differs from the last backend that led. The caller holds `state_mu_`.
+     */
+    void set_leader_locked(int idx) {
+        active_leader_idx_ = idx;
+        if (idx < 0 || idx == last_leader_idx_) return;
+        if (last_leader_idx_ >= 0) failover_count_.fetch_add(1, std::memory_order_relaxed);
+        last_leader_idx_ = idx;
+    }
+
+    void set_active_leader(int idx) {
         std::lock_guard<std::mutex> lk(state_mu_);
         if (idx >= 0 && static_cast<size_t>(idx) < healthy_.size()) {
             healthy_[static_cast<size_t>(idx)] = true;
-            if (count_failover && active_leader_idx_ != idx) {
-                failover_count_.fetch_add(1, std::memory_order_relaxed);
-            }
-            active_leader_idx_ = idx;
+            set_leader_locked(idx);
         }
     }
 
@@ -1208,7 +1213,7 @@ private:
                     if (pass == 0 && i == failed_idx) continue;
                     if (pass == 1 && i != failed_idx) continue;
                     if (probe_backend_health(static_cast<size_t>(i))) {
-                        set_active_leader(i, true);
+                        set_active_leader(i);
                         return i;
                     }
                 }
@@ -1311,12 +1316,10 @@ private:
         std::vector<int> candidates = ordered_candidate_backends();
         int attempts = 0;
         const int max_attempts = std::min(static_cast<int>(candidates.size()), 2);
-        int first_tried = -1;
 
         for (int idx : candidates) {
             if (attempts >= max_attempts) break;
             ++attempts;
-            if (first_tried < 0) first_tried = idx;
 
             const auto& b = cfg_.backends[static_cast<size_t>(idx)];
             socket_t ufd = ha_proxy_detail::connect_with_timeout(b.host, b.port, cfg_.probe_timeout_ms);
@@ -1358,7 +1361,7 @@ private:
             }
 
             if (!ha_proxy_detail::is_transient_upstream_status(head.status_code)) {
-                set_active_leader(idx, idx != first_tried);
+                set_active_leader(idx);
             } else {
                 mark_backend_unhealthy(idx);
             }
@@ -1412,9 +1415,7 @@ private:
             return fd;
         };
 
-        int first_tried = -1;
         for (int idx : initial_candidates) {
-            if (first_tried < 0) first_tried = idx;
             ha_proxy_detail::ParsedHttpResponseHead try_head;
             socket_t try_fd = open_upstream(idx, current_body, try_head);
             if (try_fd != kInvalidSocket) {
@@ -1426,7 +1427,7 @@ private:
                 ufd = try_fd;
                 head = std::move(try_head);
                 backend_idx = idx;
-                set_active_leader(idx, idx != first_tried);
+                set_active_leader(idx);
                 break;
             }
             mark_backend_unhealthy(idx);
@@ -1663,6 +1664,7 @@ private:
     mutable std::mutex state_mu_;
     std::vector<bool> healthy_;
     int active_leader_idx_ = -1;
+    int last_leader_idx_ = -1;
     std::atomic<uint64_t> failover_count_{0};
     std::atomic<uint64_t> spliced_streams_{0};
     std::atomic<uint64_t> active_streams_{0};
