@@ -121,25 +121,39 @@ void launch_hy4_mla_prep_kv(
     const __hip_bfloat16* kv_a, const __hip_bfloat16* kv_norm, const Hy4KvView* d_views, Hy4Rows rows,
     const Hy4MlaDims& dims, hipStream_t stream);
 
-/** Absorbs `W_UK` into the content query and applies RoPE, giving `q_mla[T, heads, kv_rank + rope_dim]`. */
+/** Absorbs `W_UK` into the content query and applies RoPE, giving `q_mla[T, heads, kv_rank + rope_dim]`, or `[heads, T, ..]` when `by_head`. */
 void launch_hy4_mla_absorb_q(
     const __hip_bfloat16* q_b, const __hip_bfloat16* kv_b, __hip_bfloat16* q_mla, Hy4Rows rows,
-    const Hy4MlaDims& dims, hipStream_t stream);
+    const Hy4MlaDims& dims, hipStream_t stream, bool by_head = false);
 
 /**
  * Sink-softmax MLA attention over the full history, a sliding window, or `sparse_topk[T, sparse_k]` once a row's history
  * exceeds `sparse_k`. `max_keys` bounds the keys any row attends. Rows run in groups of
- * `scores_floats / (heads * max_keys)`, so `scores` needs at least `heads * max_keys` floats.
+ * `scores_floats / (heads * columns)`, so `scores` needs at least `heads * columns` floats, where `columns` is `max_keys`, plus 15
+ * for a sliding window.
  */
 void launch_hy4_mla_attn(
     const __hip_bfloat16* q_mla, const Hy4KvView* d_views, const float* sink, const int32_t* sparse_topk,
     float* scores, size_t scores_floats, __hip_bfloat16* attn_lat, Hy4Rows rows, const Hy4MlaDims& dims,
     int sliding_window, int sparse_k, int max_keys, float softmax_scale, hipStream_t stream, Hy4StageHook stage = {});
 
-/** Expands `attn_lat` through `W_UV` and multiplies by `sigmoid(gate)` when `gate` is given. */
+/** Bytes of key scratch that `launch_hy4_mla_attn_run` needs for a run whose rows see `max_keys` keys together. */
+size_t hy4_run_scratch_bytes(int max_keys, const Hy4MlaDims& dims);
+
+/**
+ * `launch_hy4_mla_attn` without sparse keys for `T` rows at consecutive positions from `run_pos` of the slot at `d_view`. It
+ * unpacks the shared keys once and gives the same bits. `q_mla` is `[heads, T, kv_rank + rope_dim]` and `attn_lat`
+ * `[heads, T, kv_rank]`.
+ */
+void launch_hy4_mla_attn_run(
+    const __hip_bfloat16* q_mla, const Hy4KvView* d_view, const float* sink, void* scratch, size_t scratch_bytes, float* scores,
+    size_t scores_floats, __hip_bfloat16* attn_lat, int run_pos, int T, const Hy4MlaDims& dims, int sliding_window,
+    float softmax_scale, hipStream_t stream, Hy4StageHook stage = {});
+
+/** Expands `attn_lat` through `W_UV` and multiplies by `sigmoid(gate)` when `gate` is given. `by_head` selects `attn_lat[heads, T, kv_rank]`. */
 void launch_hy4_mla_unabsorb_v_gate(
     const __hip_bfloat16* attn_lat, const __hip_bfloat16* kv_b, const __hip_bfloat16* gate, __hip_bfloat16* attn_v,
-    int T, const Hy4MlaDims& dims, hipStream_t stream);
+    int T, const Hy4MlaDims& dims, hipStream_t stream, bool by_head = false);
 
 /** RMSNorms IndexPool token keys and stores each row in its slot's token-key cache. */
 void launch_hy4_indexpool_token_k(

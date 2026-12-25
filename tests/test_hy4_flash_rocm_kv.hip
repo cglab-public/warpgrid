@@ -57,7 +57,7 @@ void test_ring_prep_and_attention() {
     const auto sink = normal(dims.heads, 1.0f, 2.0f);
     Buf<float> d_sink(sink);
     Buf<Bf16> out(static_cast<size_t>(T) * dims.heads * kRank);
-    Buf<float> scores(static_cast<size_t>(T) * dims.heads * window);
+    Buf<float> scores(static_cast<size_t>(T) * dims.heads * (window + 15));
     launch_hy4_mla_attn(
         q.d.d, full_views.d, d_sink.d, nullptr, scores.d, scores.n, out.d, rows.view(), dims, window, 0, window, scale, nullptr);
     std::vector<float> ra(out.n);
@@ -198,11 +198,97 @@ void test_indexpool_token_ring() {
 
 }
 
+/**
+ * A prefill chunk must give what its rows give one by one, for every window, start and cache format. Few values may differ, by one
+ * BF16 step: WMMA can round an exact negative sum one FP32 step down when zero weights meet nonzero values in the same tile, and
+ * a chunk has such keys where a single row has none. That shows only where the exact sum lies between two BF16 values, or where
+ * a sum cancels to almost nothing; then the limit is `2^-24` of the row's largest value.
+ */
+void test_run_attention_agrees_with_single_rows() {
+    struct Case {
+        int heads, run_pos, T, window, cap;
+        bool fp8;
+    };
+    bool same = true;
+    for (const Case& c : {Case{64, 0, 100, 512, 0, true}, Case{64, 1024, 130, 512, 1200, true}, Case{3, 700, 65, 512, 0, false},
+                          Case{5, 37, 33, 20, 64, true}, Case{32, 0, 129, 0, 0, true}, Case{32, 200, 70, 0, 0, false}}) {
+        Hy4MlaDims dims;
+        dims.heads = c.heads;
+        const size_t stride = static_cast<size_t>(dims.kv_rank + dims.rope_dim);
+        const size_t cells = static_cast<size_t>(c.cap > 0 ? c.cap : c.run_pos + c.T);
+        std::vector<uint8_t> codes(cells * stride);
+        for (uint8_t& v : codes) {
+            v = static_cast<uint8_t>(g_rng());
+            if ((v & 0x7Fu) == 0x7Fu) v ^= 1u;
+        }
+        Buf<uint8_t> fp8(codes);
+        std::vector<float> h_scale(cells * 2u);
+        std::uniform_real_distribution<float> scale_dist(0.0005f, 0.004f);
+        for (float& v : h_scale) v = scale_dist(g_rng);
+        Buf<float> scale(h_scale);
+        In bf16(normal(cells * stride, 0.2f));
+        Buf<Hy4KvView> views(std::vector<Hy4KvView>{c.fp8 ? Hy4KvView{nullptr, fp8.d, scale.d, c.cap} : Hy4KvView{bf16.d.d, nullptr, nullptr, c.cap}});
+        const std::vector<float> h_q = normal(static_cast<size_t>(c.T) * c.heads * stride, 0.5f);
+        std::vector<float> h_by_head(h_q.size());
+        for (int t = 0; t < c.T; ++t) {
+            for (int h = 0; h < c.heads; ++h) {
+                std::copy_n(h_q.begin() + (static_cast<size_t>(t) * c.heads + h) * stride, stride,
+                            h_by_head.begin() + (static_cast<size_t>(h) * c.T + t) * stride);
+            }
+        }
+        In q(h_q), by_head(h_by_head);
+        Buf<float> sink(normal(c.heads, 1.0f));
+        const size_t columns = static_cast<size_t>(c.window > 0 ? c.window + 15 : c.run_pos + c.T);
+        Buf<float> scores(std::max(columns * c.heads, static_cast<size_t>(c.heads) * 64u * (columns + 96u) * 3u / 2u));
+        const size_t lat = static_cast<size_t>(c.T) * c.heads * dims.kv_rank;
+        Buf<Bf16> rows_out(lat), run_out(lat);
+        std::vector<int> pos(static_cast<size_t>(c.T)), slot(static_cast<size_t>(c.T), 0);
+        for (int t = 0; t < c.T; ++t) pos[static_cast<size_t>(t)] = c.run_pos + t;
+        for (int t = 0; t < c.T; ++t) {
+            RowSet one({c.run_pos + t}, {0});
+            launch_hy4_mla_attn(
+                q.d.d + static_cast<size_t>(t) * c.heads * stride, views.d, sink.d, nullptr, scores.d, scores.n,
+                rows_out.d + static_cast<size_t>(t) * c.heads * dims.kv_rank, one.view(), dims, c.window, 0,
+                c.window > 0 ? std::min(c.window, c.run_pos + t + 1) : c.run_pos + t + 1, 1.0f / 16.0f, nullptr);
+            (void)hipDeviceSynchronize();
+        }
+        Buf<char> scratch(hy4_run_scratch_bytes((c.window > 0 ? c.window + 15 : c.run_pos) + c.T, dims));
+        launch_hy4_mla_attn_run(
+            by_head.d.d, views.d, sink.d, scratch.d, scratch.n, scores.d, scores.n, run_out.d, c.run_pos, c.T, dims, c.window,
+            1.0f / 16.0f, nullptr);
+        const std::vector<Bf16> want = rows_out.get(), got = run_out.get();
+        const auto step = [](Bf16 v) {
+            const int bits = static_cast<uint16_t>(__bfloat16_as_short(v));
+            return bits & 0x8000 ? -(bits & 0x7FFF) : bits;
+        };
+        const std::vector<float> wide_want = In::widen(want), wide_got = In::widen(got);
+        size_t differ = 0, wrong = 0;
+        for (int t = 0; t < c.T; ++t) {
+            for (int h = 0; h < c.heads; ++h) {
+                const size_t w = (static_cast<size_t>(t) * c.heads + h) * dims.kv_rank;
+                const size_t g = (static_cast<size_t>(h) * c.T + t) * dims.kv_rank;
+                float peak = 0.0f;
+                for (int d = 0; d < dims.kv_rank; ++d) peak = std::max(peak, std::fabs(wide_want[w + d]));
+                for (int d = 0; d < dims.kv_rank; ++d) {
+                    const int distance = std::abs(step(want[w + d]) - step(got[g + d]));
+                    differ += distance > 0;
+                    wrong += distance > 1 && !(std::fabs(wide_want[w + d] - wide_got[g + d]) <= peak * 0x1p-24f);
+                }
+            }
+        }
+        const bool ok = wrong == 0 && differ * 400u <= lat;
+        if (!ok) printf("  heads=%d pos=%d T=%d window=%d: %zu of %zu values differ, %zu by too much\n", c.heads, c.run_pos, c.T, c.window, differ, lat, wrong);
+        same = same && ok;
+    }
+    check("hy4_mla_attn_run_agrees_with_single_rows", same);
+}
+
 int main() {
     if (hy4_rocm_test::skip_device("Hy4Flash ROCm KV")) return 0;
     test_ring_prep_and_attention();
     test_fp8_prep();
     test_fp8_attention();
     test_indexpool_token_ring();
+    test_run_attention_agrees_with_single_rows();
     return hy4_rocm_test::summary("Hy4Flash ROCm KV");
 }

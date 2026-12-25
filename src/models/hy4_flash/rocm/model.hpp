@@ -400,6 +400,8 @@ private:
         Bf16* idx_k = nullptr;
         int32_t* topk = nullptr;
         float* scores = nullptr;
+        void* run_keys = nullptr;
+        size_t run_keys_bytes = 0u;
         Bf16* mlp_gate = nullptr;
         Bf16* mlp_up = nullptr;
         Bf16* mlp_act = nullptr;
@@ -441,6 +443,8 @@ private:
     };
     std::map<std::string, Stage> stages_;
     long profiled_rows_ = 0;
+    int run_slot_ = -1;
+    int run_pos_ = 0;
     double stage_mark_ = 0.0;
 
     void* vram_alloc(size_t bytes);

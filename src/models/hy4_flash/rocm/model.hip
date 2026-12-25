@@ -331,16 +331,24 @@ void Hy4FlashModel::attention_block(int l, Hy4Rows rows, int max_end) {
     mark("indexpool");
     linear(a.q_b, s_.q_a, T, s_.q_b);
     mark("attn_q_b");
-    launch_hy4_mla_absorb_q(s_.q_b, a.kv_b, s_.q_mla, rows, dims, stream_);
+    const bool run = run_slot_ >= 0 && sparse == nullptr;
+    launch_hy4_mla_absorb_q(s_.q_b, a.kv_b, s_.q_mla, rows, dims, stream_, run);
     mark("attn_absorb");
     const int window = w.swa ? cfg.sliding_window : 0;
     const int max_keys = std::min(max_end, w.swa ? window : (sparse != nullptr ? topk : max_end));
-    launch_hy4_mla_attn(
-        s_.q_mla, kv_views_[static_cast<size_t>(l)], a.sink, sparse, s_.scores, kHy4RocmScoreFloats, s_.attn_lat, rows, dims,
-        window, sparse != nullptr ? topk : 0, max_keys, 1.0f / std::sqrt(static_cast<float>(dims.qk_nope + dims.rope_dim)), stream_, stage_hook());
+    const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(dims.qk_nope + dims.rope_dim));
+    if (run) {
+        launch_hy4_mla_attn_run(
+            s_.q_mla, kv_views_[static_cast<size_t>(l)] + run_slot_, a.sink, s_.run_keys, s_.run_keys_bytes, s_.scores,
+            kHy4RocmScoreFloats, s_.attn_lat, run_pos_, T, dims, window, softmax_scale, stream_, stage_hook());
+    } else {
+        launch_hy4_mla_attn(
+            s_.q_mla, kv_views_[static_cast<size_t>(l)], a.sink, sparse, s_.scores, kHy4RocmScoreFloats, s_.attn_lat, rows, dims,
+            window, sparse != nullptr ? topk : 0, max_keys, softmax_scale, stream_, stage_hook());
+    }
     linear_norm(a.gate, T, s_.attn_gate);
     mark("attn_gate");
-    launch_hy4_mla_unabsorb_v_gate(s_.attn_lat, a.kv_b, s_.attn_gate, s_.attn_v, T, dims, stream_);
+    launch_hy4_mla_unabsorb_v_gate(s_.attn_lat, a.kv_b, s_.attn_gate, s_.attn_v, T, dims, stream_, run);
     mark("attn_unabsorb");
     linear(a.o_proj, s_.attn_v, T, s_.sub_out);
     mark("attn_o_proj");
@@ -395,6 +403,8 @@ void Hy4FlashModel::forward_rows(const RowPlan& plan, int first_logit_row) {
     const int H = cfg.hidden_size;
     const int hc = cfg.hc_mult;
     const int max_end = plan.max_end();
+    run_slot_ = plan.n_seqs == 1 && T > 16 ? plan.seq_slot[0] : -1;
+    run_pos_ = plan.seq_pos[0];
     const Hy4Rows rows{io_.pos, io_.slot, T, io_.thw};
     embed_rows(plan);
     mark("embed");

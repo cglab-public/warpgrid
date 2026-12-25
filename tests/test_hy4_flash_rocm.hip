@@ -479,7 +479,7 @@ void test_mla_attention_modes() {
         }
         Buf<Bf16> out(r.size());
         const int max_keys = m.sparse_k > 0 ? m.sparse_k : (m.window > 0 ? m.window : 92);
-        Buf<float> scores(static_cast<size_t>(2) * dims.heads * max_keys);
+        Buf<float> scores(static_cast<size_t>(2) * dims.heads * (max_keys + 15));
         launch_hy4_mla_attn(
             q.d.d, views.d, d_sink.d, m.sparse_k > 0 ? d_sparse.d : nullptr, scores.d, scores.n, out.d, rows.view(), dims,
             m.window, m.sparse_k, max_keys, scale, nullptr);

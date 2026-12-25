@@ -454,6 +454,9 @@ void Hy4FlashModel::layout_text(Bump& io, Bump& b) {
     s_.idx_k = b.take<Bf16>(T * idx_dim);
     s_.topk = b.take<int32_t>(T * topk);
     s_.scores = b.take<float>(kHy4RocmScoreFloats);
+    s_.run_keys_bytes = hy4_run_scratch_bytes(
+        std::max(cfg.sliding_window + max_chunk + 15, cfg.compressed_indexer_candidate_topk), mla_dims(cfg.num_attention_heads, 1.0f));
+    s_.run_keys = b.take<char>(s_.run_keys_bytes);
     s_.mlp_gate = b.take<Bf16>(T * dense);
     s_.mlp_up = b.take<Bf16>(T * dense);
     s_.mlp_act = b.take<Bf16>(T * dense);

@@ -33,6 +33,10 @@ __device__ __forceinline__ float bf16_at(const __hip_bfloat16* p) {
     return bf16_value(*reinterpret_cast<const uint16_t*>(p));
 }
 
+__device__ __forceinline__ void store_bf16(__hip_bfloat16* p, float v) {
+    *reinterpret_cast<uint16_t*>(p) = static_cast<uint16_t>(bf16_bits(v));
+}
+
 /** Loads `n` leading values (16 at most) of a BF16 row and zero-fills the rest. */
 __device__ __forceinline__ Bf16x16 load_bf16x16(const __hip_bfloat16* p, uint32_t n) {
     struct Row {
@@ -107,6 +111,9 @@ __device__ __forceinline__ float wave_sum(float v) {
     for (int d = 16; d > 0; d >>= 1) v += __shfl_xor(v, d, 32);
     return v;
 }
+
+/** One softmax term `exp(score * scale - peak)` with a single rounding of the exponent, so every kernel gets the same bits. */
+__device__ __forceinline__ float softmax_term(float score, float scale, float peak) { return expf(fmaf(score, scale, -peak)); }
 
 __device__ __forceinline__ float wave_max(float v) {
 #pragma unroll
