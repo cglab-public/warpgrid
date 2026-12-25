@@ -6625,7 +6625,9 @@ static void test_prefill_stop_limits_all_chunks_between_decode_steps() {
     ink::PrefillStop idle(2048, 2048, 1024, false);
     EXPECT_TRUE(!idle.limited());
     EXPECT_EQ(idle.chunk(), 2048);
-    EXPECT_TRUE(idle.allows(6000, 500));
+    EXPECT_TRUE(idle.allows(6000, 0));
+    EXPECT_TRUE(!idle.allows(6000, 1));
+    EXPECT_TRUE(idle.allows(2048, 4096));
     idle.read(2048);
     idle.slot_writes();
     EXPECT_TRUE(idle.limited());
@@ -6658,25 +6660,44 @@ static void test_prefill_stop_limits_all_chunks_between_decode_steps() {
 
 static void test_prefill_stop_reads_every_waiting_prompt() {
     constexpr int kLimit = 1024;
-    std::vector<int> rest = {9000, 700, 5000, 700, 1024, 1};
-    int rounds = 0;
-    while (std::any_of(rest.begin(), rest.end(), [](int r) { return r > 0; })) {
-        ink::PrefillStop stop(2048, 4096, kLimit, true);
-        int read = 0;
-        for (int& r : rest) {
-            int short_tokens = 0;
-            for (int other : rest) short_tokens += other <= stop.short_prompt() ? other : 0;
-            if (r == 0 || !stop.allows(r, short_tokens)) continue;
-            const int n = std::min(r, stop.chunk());
-            stop.read(n);
-            read += n;
-            r -= n;
+    for (const bool writes : {true, false}) {
+        std::vector<int> rest = {9000, 700, 5000, 700, 1024, 1};
+        int rounds = 0;
+        while (std::any_of(rest.begin(), rest.end(), [](int r) { return r > 0; })) {
+            ink::PrefillStop stop(2048, 4096, kLimit, writes);
+            int read = 0;
+            for (int& r : rest) {
+                int short_tokens = 0;
+                for (int other : rest) short_tokens += other <= stop.short_prompt() ? other : 0;
+                if (r == 0 || !stop.allows(r, short_tokens)) continue;
+                const int n = std::min(r, stop.chunk());
+                stop.read(n);
+                read += n;
+                r -= n;
+            }
+            EXPECT_TRUE(read > 0 && (!writes || read <= kLimit));
+            if (++rounds == (writes ? 4 : 1)) EXPECT_TRUE(rest[1] + rest[3] + rest[4] + rest[5] == 0);
+            if (read == 0 || rounds > 100) break;
         }
-        EXPECT_TRUE(read > 0 && read <= kLimit);
-        if (++rounds == 4) EXPECT_TRUE(rest[1] + rest[3] + rest[4] + rest[5] == 0);
-        if (read == 0 || rounds > 100) break;
+        EXPECT_TRUE(rounds <= 20);
     }
-    EXPECT_TRUE(rounds <= 20);
+}
+
+static void test_prefill_stop_reads_short_prompt_before_long_one() {
+    for (const int limit : {1024, 0}) {
+        int long_rest = 6000, short_rest = 38;
+        ink::PrefillStop first(2048, 2048, limit, false);
+        const bool long_reads = first.allows(long_rest, short_rest);
+        EXPECT_EQ(long_reads, limit == 0);
+        if (long_reads) first.read(first.chunk());
+        EXPECT_TRUE(first.allows(short_rest, short_rest));
+        first.read(short_rest);
+        short_rest = 0;
+        first.slot_writes();
+        EXPECT_EQ(first.chunk(), limit == 0 ? 2048 : 1024);
+        ink::PrefillStop next(2048, 2048, limit, true);
+        EXPECT_TRUE(next.allows(long_rest, short_rest));
+    }
 }
 
 static void test_compute_common_prefix_pages() {
@@ -18759,6 +18780,7 @@ int main(int argc, char** argv) {
     run_test("test_prefill_stop_without_limit", test_prefill_stop_without_limit);
     run_test("test_prefill_stop_limits_all_chunks_between_decode_steps", test_prefill_stop_limits_all_chunks_between_decode_steps);
     run_test("test_prefill_stop_reads_every_waiting_prompt", test_prefill_stop_reads_every_waiting_prompt);
+    run_test("test_prefill_stop_reads_short_prompt_before_long_one", test_prefill_stop_reads_short_prompt_before_long_one);
     run_test("test_compute_common_prefix_pages", test_compute_common_prefix_pages);
     run_test("test_qwen4_config_and_chatml", test_qwen4_config_and_chatml);
     run_test("test_qwen4_added_controls_and_thinking_switch", test_qwen4_added_controls_and_thinking_switch);
