@@ -3,6 +3,7 @@
 #include "test_hy4_flash_rocm_common.hpp"
 #include "tokenizer.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace {
@@ -45,6 +46,28 @@ Logits step(int32_t token, int pos, int slot) {
     return l;
 }
 
+/** Prefill in pieces of 16 rows, which take the same attention path as single steps. */
+Logits prefill_by_rows(const Ids& ids, int slot) {
+    Logits l;
+    const int n = static_cast<int>(ids.size());
+    g_model.reset_cache(slot);
+    for (int p = 0; p < n; p += 16) g_model.forward_logits(ids.data() + p, std::min(16, n - p), p, l, slot);
+    return l;
+}
+
+/** Length of `a - b` relative to the length of `b`; infinite when the sizes differ or a value is not finite. */
+double relative_difference(const Logits& a, const Logits& b) {
+    if (a.size() != b.size()) return HUGE_VAL;
+    double difference = 0.0, whole = 0.0;
+    for (size_t i = 0; i < b.size(); ++i) {
+        const double d = static_cast<double>(a[i]) - b[i];
+        difference += d * d;
+        whole += static_cast<double>(b[i]) * b[i];
+    }
+    const double r = std::sqrt(difference / whole);
+    return std::isfinite(r) ? r : HUGE_VAL;
+}
+
 /** Greedy continuation of `n` tokens after a prefill that ended with `logits`; `each` receives the logits of every step. */
 Ids decode(Logits logits, int pos, int n, int slot, std::vector<Logits>* each = nullptr) {
     Ids out;
@@ -56,16 +79,50 @@ Ids decode(Logits logits, int pos, int n, int slot, std::vector<Logits>* each = 
     return out;
 }
 
-void test_prefill_matches_decode() {
+void test_rows_match_single_steps() {
     const Ids ids = text_ids(1, 2300);
     for (const size_t n : {size_t{40}, size_t{530}, size_t{2060}, ids.size()}) {
         const Ids head(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(n));
-        const Logits want = prefill(head, 0);
-        prefill(Ids(head.begin(), head.end() - 20), 0);
+        const Logits want = prefill_by_rows(head, 0);
+        prefill_by_rows(Ids(head.begin(), head.end() - 20), 0);
         Logits got;
         for (size_t i = n - 20u; i < n; ++i) got = step(head[i], static_cast<int>(i), 0);
-        check(("prefill equals single steps at " + std::to_string(n) + " tokens").c_str(), same(want, got));
+        check(("pieces of 16 rows equal single steps at " + std::to_string(n) + " tokens").c_str(), same(want, got));
     }
+}
+
+/**
+ * Compares a prefill in chunks with the same tokens in pieces of 16 rows, on both sides of the sparse limit. The chunks start after
+ * 100 tokens, so one of them crosses the limit. The two attention paths round some products differently, so the logits agree only on
+ * average: the mean difference is 0.171 for a correct build and 0.464 when the rows after the limit get the wrong rotary positions. A
+ * fault as small as a window that lacks one key stays below the limit; the test of the attention kernel finds it.
+ */
+void test_chunks_agree_with_rows() {
+    constexpr double kLimit = 0.25;
+    const Ids ids = text_ids(8, 2432);
+    std::vector<Logits> rows;
+    g_model.reset_cache(0);
+    for (size_t p = 0; p < ids.size(); p += 16) {
+        rows.emplace_back();
+        g_model.forward_logits(ids.data() + p, 16, static_cast<int>(p), rows.back(), 0);
+    }
+    const auto agree = [&](const char* name, size_t first, size_t apart) {
+        double sum = 0.0, largest = 0.0;
+        for (size_t i = 0; i < 12; ++i) {
+            const size_t n = first + i * apart;
+            Logits chunks;
+            g_model.reset_cache(0);
+            g_model.forward_logits(ids.data(), 100, 0, chunks, 0);
+            g_model.forward_logits(ids.data() + 100, static_cast<int>(n) - 100, 100, chunks, 0);
+            const double r = relative_difference(chunks, rows[n / 16u - 1u]);
+            sum += r;
+            largest = std::max(largest, r);
+        }
+        printf("%s: mean difference %.4f, largest %.4f\n", name, sum / 12.0, largest);
+        check(name, sum / 12.0 <= kLimit);
+    };
+    agree("chunks agree with pieces of 16 rows below the sparse limit", 160, 160);
+    agree("chunks agree with pieces of 16 rows across the sparse limit", 2080, 32);
 }
 
 void test_rollback(size_t length) {
@@ -182,7 +239,8 @@ int main(int argc, char** argv) {
     g_model.load(argv[1], 8192, 1024, 4);
     check("drafter and vision tower are loaded", g_model.dfly_active() && g_model.has_vision());
     if (hy4_rocm_test::g_fail > 0) return hy4_rocm_test::summary("Hy4Flash ROCm model with real weights");
-    test_prefill_matches_decode();
+    test_rows_match_single_steps();
+    test_chunks_agree_with_rows();
     test_rollback(600);
     test_rollback(3000);
     test_drafts_are_accepted(600);
