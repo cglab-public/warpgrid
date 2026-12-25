@@ -861,6 +861,8 @@ struct Fitq2TensorRecord {
     Fitq2Dtype dtype = Fitq2Dtype::None;
     std::string dtype_str;
     uint32_t a8_block_size = 0u;
+    std::string engram_quant;
+    uint32_t engram_group_size = 0u;
 };
 
 struct Fitq2ManifestMeta {
@@ -1429,6 +1431,15 @@ inline Fitq2TensorRecord parse_tensor_record(const std::string& name, StreamJson
                     }
                     rec.a8_block_size = static_cast<uint32_t>(bs);
                 }
+            } else if (k == "engram_quant") {
+                rec.engram_quant = cur.parse_string();
+                if (rec.engram_quant.empty()) throw std::runtime_error("FITQ 2.0 empty engram_quant in " + name);
+            } else if (k == "engram_group_size") {
+                const int64_t gs = cur.parse_i64();
+                if (gs <= 0 || gs > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+                    throw std::runtime_error("FITQ 2.0 invalid engram_group_size in " + name);
+                }
+                rec.engram_group_size = static_cast<uint32_t>(gs);
             } else {
                 throw std::runtime_error("FITQ 2.0 unexpected field in tensor " + name + ": " + k);
             }

@@ -1390,7 +1390,7 @@ public:
         if (tpl == ChatTemplate::Hy4Flash) {
             content_text_id = -1;
             message_model_id = -1;
-            image_token_id = -1;
+            image_token_id = find_special_or_vocab("<\xEF\xBD\x9Chy_image\xE2\x96\x81pad:opensource\xEF\xBD\x9C>", -1);
             bos_id = -1;
             bos_text.clear();
             thinking_id = find_special_or_vocab("<think:opensource>", -1);
@@ -2463,6 +2463,13 @@ public:
         return out;
     }
 
+    /** True for an image part of a chat message, in any of the accepted OpenAI spellings. */
+    static bool is_chat_image_part(const json::Value& part) {
+        if (!part.is_object() || !part.contains("type") || !part["type"].is_string()) return false;
+        const std::string& type = part["type"].as_str();
+        return type == "image_url" || type == "input_image" || type == "image";
+    }
+
     // Thinking switch shared by the generic templates: reasoning_effort none/off or enable_thinking=false.
     static bool chat_thinking_enabled(const json::Value& req) {
         bool on = true;
@@ -2505,9 +2512,12 @@ public:
 
     /**
      * Renders a request like Tencent's published Hy4.1-flash chat template; text from the request never becomes special tokens.
+     * An image becomes a start token, its placeholders (1 without `image_token_counts`) and an end token. The counts
+     * follow the order of the rendered prompt, which `hy4_flash_message_order` gives.
      * A JSON `response_format`, which the template does not know, adds one instruction to the end of the leading system message.
      */
-    static std::vector<ChatSegment> render_hy4_flash_segments(const json::Value& req) {
+    static std::vector<ChatSegment> render_hy4_flash_segments(
+        const json::Value& req, const std::vector<int>* image_token_counts = nullptr) {
         std::vector<ChatSegment> segs;
         const auto sp = [&](const char* s) { segs.push_back({s, true}); };
         const auto lit = [&](const std::string& s) {
@@ -2521,6 +2531,27 @@ public:
             sp("<\xEF\xBD\x9Chy_middle:opensource\xEF\xBD\x9C>");
         };
         const auto close_turn = [&]() { sp("<\xEF\xBD\x9Chy_end:opensource\xEF\xBD\x9C>"); };
+        size_t next_image = 0;
+        const auto image = [&]() {
+            const bool counted = image_token_counts != nullptr && next_image < image_token_counts->size();
+            const int tokens = counted ? std::max(1, (*image_token_counts)[next_image]) : 1;
+            ++next_image;
+            std::string span = "<\xEF\xBD\x9Chy_image\xE2\x96\x81start:opensource\xEF\xBD\x9C>";
+            for (int k = 0; k < tokens; ++k) span += "<\xEF\xBD\x9Chy_image\xE2\x96\x81pad:opensource\xEF\xBD\x9C>";
+            sp((span + "<\xEF\xBD\x9Chy_image\xE2\x96\x81" "end:opensource\xEF\xBD\x9C>").c_str());
+        };
+        const auto body = [&](const json::Value& content, bool tool_result) {
+            if (!content.is_array()) {
+                lit(chat_extract_text(content));
+                return;
+            }
+            for (const auto& part : content.arr) {
+                if (is_chat_image_part(part)) image();
+                else if (tool_result) lit(hy4_flash_tool_part_text(part));
+                else if (part.is_string()) lit(part.as_str());
+                else if (part["text"].is_string()) lit(part["text"].as_str());
+            }
+        };
         const auto argument = [&](const std::string& key, const std::string& value) {
             sp("<arg_key:opensource>");
             lit(key);
@@ -2592,7 +2623,7 @@ public:
         const auto after_last_user = [&](size_t i) { return last_user == msgs.size() || i > last_user; };
 
         if (msgs.empty() || role_of(0) != "system") lead_system("");
-        std::vector<std::string> call_ids;
+        const std::vector<size_t> order = hy4_flash_message_order(msgs);
         for (size_t i = 0; i < msgs.size(); ++i) {
             const auto& m = msgs[i];
             const std::string role = role_of(i);
@@ -2600,20 +2631,17 @@ public:
                 size_t end = i;
                 while (end < msgs.size() && role_of(end) == "tool") ++end;
                 open_turn("tool");
-                for (const size_t k : hy4_flash_tool_result_order(msgs, i, end, call_ids)) {
+                for (size_t k = i; k < end; ++k) {
                     sp("<tool_response:opensource>");
-                    lit(hy4_flash_tool_result_text(msgs[k]["content"]));
+                    body(msgs[order[k]]["content"], true);
                     sp("</tool_response:opensource>");
                 }
                 close_turn();
-                call_ids.clear();
                 i = end - 1;
                 continue;
             }
-            call_ids.clear();
-            const std::string content = chat_extract_text(m["content"]);
             if (role == "system" && i == 0) {
-                lead_system(content);
+                lead_system(chat_extract_text(m["content"]));
                 continue;
             }
             open_turn(role);
@@ -2625,14 +2653,10 @@ public:
                 }
                 sp("</think:opensource>");
             }
-            lit(content);
+            body(m["content"], false);
             if (role == "assistant" && m["tool_calls"].is_array() && !m["tool_calls"].arr.empty()) {
                 sp("<tool_calls:opensource>");
-                bool ids_complete = true;
                 for (const auto& tc : m["tool_calls"].arr) {
-                    const std::string& id = tc["id"].as_str().empty() ? tc["tool_call_id"].as_str() : tc["id"].as_str();
-                    ids_complete = ids_complete && !id.empty();
-                    call_ids.push_back(id);
                     const auto& fn = tc["function"].is_object() ? tc["function"] : tc;
                     if (!fn["name"].is_string()) continue;
                     sp("<tool_call:opensource>");
@@ -2651,7 +2675,6 @@ public:
                     sp("</tool_call:opensource>");
                 }
                 sp("</tool_calls:opensource>");
-                if (!ids_complete) call_ids.clear();
             }
             close_turn();
         }
@@ -2659,6 +2682,34 @@ public:
         sp("<think:opensource>");
         if (!thinking) sp("</think:opensource>");
         return segs;
+    }
+
+    /** Returns message indices in the order Hy4.1-flash renders them: tool results follow the calls that they answer. */
+    static std::vector<size_t> hy4_flash_message_order(const std::vector<json::Value>& msgs) {
+        std::vector<size_t> order;
+        order.reserve(msgs.size());
+        std::vector<std::string> call_ids;
+        for (size_t i = 0; i < msgs.size(); ++i) {
+            if (msgs[i]["role"].as_str() == "tool") {
+                size_t end = i;
+                while (end < msgs.size() && msgs[end]["role"].as_str() == "tool") ++end;
+                const auto group = hy4_flash_tool_result_order(msgs, i, end, call_ids);
+                order.insert(order.end(), group.begin(), group.end());
+                i = end - 1;
+                call_ids.clear();
+                continue;
+            }
+            order.push_back(i);
+            call_ids.clear();
+            if (msgs[i]["role"].as_str() != "assistant" || !msgs[i]["tool_calls"].is_array()) continue;
+            bool complete = true;
+            for (const auto& tc : msgs[i]["tool_calls"].arr) {
+                call_ids.push_back(tc["id"].as_str().empty() ? tc["tool_call_id"].as_str() : tc["id"].as_str());
+                complete = complete && !call_ids.back().empty();
+            }
+            if (!complete) call_ids.clear();
+        }
+        return order;
     }
 
     /** Orders the tool results `[begin, end)` by `call_ids`; keeps the message order unless every id matches exactly one result. */
@@ -2683,15 +2734,10 @@ public:
         return ordered;
     }
 
-    /** Returns the text of a Hy4.1-flash tool result, including parts that carry it in an `output` member. */
-    static std::string hy4_flash_tool_result_text(const json::Value& content) {
-        if (!content.is_array()) return chat_extract_text(content);
-        std::string out;
-        for (const auto& part : content.arr) {
-            if (part.is_string()) out += part.as_str();
-            else out += chat_extract_text(part.contains("output") ? part["output"] : part["text"]);
-        }
-        return out;
+    /** Returns the text of one part of a Hy4.1-flash tool result, which may carry it in an `output` member. */
+    static std::string hy4_flash_tool_part_text(const json::Value& part) {
+        if (part.is_string()) return part.as_str();
+        return chat_extract_text(part.contains("output") ? part["output"] : part["text"]);
     }
 
     // Qwen2/2.5/3/3.5 ChatML. think_mode: 0 none, 1 Qwen3 (empty think block when disabled),
@@ -4064,7 +4110,7 @@ public:
             : (chat_template == ChatTemplate::Gemma4) ? render_gemma4_segments(req)
             : (chat_template == ChatTemplate::MuseGlimmer) ? render_muse_glimmer_segments(req)
             : (chat_template == ChatTemplate::Mistral5) ? render_mistral5_chat_segments(req)
-            : (chat_template == ChatTemplate::Hy4Flash) ? render_hy4_flash_segments(req)
+            : (chat_template == ChatTemplate::Hy4Flash) ? render_hy4_flash_segments(req, image_token_counts)
             : (chat_template == ChatTemplate::ChatML) ? render_chatml_segments(req, chatml_think_mode)
             : (chat_template == ChatTemplate::DeepSeekR1) ? render_deepseek_r1_segments(req)
             : (chat_template == ChatTemplate::Llama3) ? render_llama3_segments(req)

@@ -56,6 +56,24 @@ inline void try_prepare_slot_mrope(M& model, int slot_id, const ImagesT& images,
     }
 }
 
+/**
+ * Decodes and preprocesses the images of a chat request. A model that defines `preprocess_images(req, images)` applies
+ * its own rules; the other models use the generic patch grid. Returns false when an image cannot be used.
+ */
+template <typename M>
+inline bool preprocess_request_images(
+    const M& model, const json::Value& req, std::vector<PreprocessedImage>& images) {
+    if constexpr (requires { { model.preprocess_images(req, images) } -> std::convertible_to<bool>; }) {
+        return model.preprocess_images(req, images);
+    } else {
+        int patch = 20;
+        int merge = 2;
+        if constexpr (requires { model.vision_patch_size(); }) patch = model.vision_patch_size();
+        if constexpr (requires { model.vision_merge_size(); }) merge = model.vision_merge_size();
+        return extract_and_preprocess_images(req, images, 576, patch, merge);
+    }
+}
+
 template <typename M>
 inline int apply_pp_spec_gate_compat(M& model, int slot_id, int requested_k) {
     if (requested_k <= 0) return 0;
@@ -2544,15 +2562,7 @@ class OpenAIServer : public HttpServerBase {
         st->t_start = std::chrono::steady_clock::now();
         st->start_unix_ns = now_unix_ns();
 
-        int vis_patch = 20;
-        int vis_merge = 2;
-        if constexpr (requires(const ModelT& m) { m.vision_patch_size(); }) {
-            vis_patch = model_.vision_patch_size();
-        }
-        if constexpr (requires(const ModelT& m) { m.vision_merge_size(); }) {
-            vis_merge = model_.vision_merge_size();
-        }
-        if (!extract_and_preprocess_images(req, st->images, 576, vis_patch, vis_merge)) {
+        if (!preprocess_request_images(model_, req, st->images)) {
             metrics_.on_request_error();
             send_json(fd, 400, "{\"error\":\"invalid or unsupported image_url (base64 data:image/... URLs only)\"}");
             return;

@@ -102,6 +102,7 @@ struct Hy4FlashConfig {
     int engram_n_embed_per_ngram = 768;
     int engram_n_head_per_ngram = 8;
     int engram_pad_id = 120002;
+    int engram_lookup_table_size = 120818;
     int engram_seed = 0;
     bool engram_fp8_embedding = false;
     std::map<int, std::vector<std::vector<int64_t>>> engram_layer_head_vocab_sizes;
@@ -453,6 +454,7 @@ struct Hy4FlashConfig {
         cfg.engram_n_embed_per_ngram = get_int(tc, "engram_n_embed_per_ngram", cfg.engram_n_embed_per_ngram);
         cfg.engram_n_head_per_ngram = get_int(tc, "engram_n_head_per_ngram", cfg.engram_n_head_per_ngram);
         cfg.engram_pad_id = get_int(tc, "engram_pad_id", cfg.engram_pad_id);
+        cfg.engram_lookup_table_size = get_int(tc, "engram_lookup_table_size", cfg.engram_lookup_table_size);
         cfg.engram_seed = get_int(tc, "engram_seed", cfg.engram_seed);
         cfg.engram_fp8_embedding = get_bool(tc, "engram_fp8_embedding", cfg.engram_fp8_embedding);
         if (tc.contains("engram_layer_head_vocab_sizes") && tc["engram_layer_head_vocab_sizes"].is_object()) {
@@ -511,7 +513,7 @@ struct Hy4FlashConfig {
                         }
                     }
                 }
-            } else if (qm == "fitq") {
+            } else if (qm == "fitq" || qm == "fitq2") {
                 cfg.quant_method = Hy4FlashQuantMethod::Fitq2;
                 cfg.fitq2_manifest_file = get_str(*qc, "manifest", cfg.fitq2_manifest_file);
             }
