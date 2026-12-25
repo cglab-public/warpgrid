@@ -1516,3 +1516,115 @@ kernel void hy4_vit_write_rows_bf16(
     device const float* src = x + (ulong(tg.y) * p.cols + tg.x) * p.H;
     for (uint d = tid; d < p.H; d += tptg.x * tptg.y) dst[d] = tg.x == p.cols ? newline[d] : bfloat(src[d]);
 }
+
+struct Hy4GroupSortParams { uint T; uint K; uint E; };
+
+/** Lists the `(row, rank)` slots of each expert as a contiguous range. Handles up to 1024 experts with 1024 threads. */
+kernel void hy4_moe_group_sort(
+    device const int* ids [[buffer(0)]],
+    device uint* offsets [[buffer(1)]],
+    device uint* counts [[buffer(2)]],
+    device int* sorted [[buffer(3)]],
+    constant Hy4GroupSortParams& p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    threadgroup atomic_uint bins[1024];
+    threadgroup uint start[1024];
+    if (p.E > 1024u) return;
+    for (uint e = tid; e < p.E; e += tpg) atomic_store_explicit(&bins[e], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint n = p.T * p.K;
+    for (uint i = tid; i < n; i += tpg) {
+        if (ids[i] >= 0) atomic_fetch_add_explicit(&bins[ids[i]], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint at = 0u;
+        for (uint e = 0u; e < p.E; ++e) {
+            const uint c = atomic_load_explicit(&bins[e], memory_order_relaxed);
+            start[e] = at;
+            offsets[e] = at;
+            counts[e] = c;
+            at += c;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < p.E; e += tpg) atomic_store_explicit(&bins[e], start[e], memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < n; i += tpg) {
+        if (ids[i] >= 0) sorted[atomic_fetch_add_explicit(&bins[ids[i]], 1u, memory_order_relaxed)] = int(i);
+    }
+}
+
+/** Accumulates one tile row range for `M` input rows. Each lane decodes eight weights of its output row per tile. */
+template <uint Code>
+inline void hy4_linear_small_acc(
+    device const float* x, device const uint* streams, constant Hy4LinearParams& p, uint ti, uint sg, uint n_sg, uint lane,
+    thread float* acc)
+{
+    const uint nt_n = p.N >> 4u;
+    const uint nt_k = p.K >> 4u;
+    const uint at = (lane & 1u) * 8u;
+    const float4 centre = float4(p.centre);
+    for (uint tj = sg; tj < nt_k; tj += n_sg) {
+        uint r0, r1;
+        Fitq2DynamicTrellisDecoder::decode_pair_tile_impl<Code>(streams, ulong(tj) * nt_n + ti, lane, r0, r1);
+        const float4 w0 = float4(as_type<uchar4>(r0)) - centre;
+        const float4 w1 = float4(as_type<uchar4>(r1)) - centre;
+        for (uint m = 0u; m < p.M; ++m) {
+            device const float4* v = reinterpret_cast<device const float4*>(x + ulong(m) * p.K + tj * 16u + at);
+            acc[m] += dot(v[0], w0) + dot(v[1], w1);
+        }
+    }
+}
+
+/** Multiplies up to eight rotated rows by a packed matrix, decoding every tile once. Writes BF16 or FP32 rows. */
+kernel void hy4_fitq2_linear_small_sc(
+    device const float* x_rot [[buffer(0)]],
+    device const uint* streams [[buffer(1)]],
+    device const half* srow [[buffer(2)]],
+    device bfloat* y_bf [[buffer(3)]],
+    device float* y_f32 [[buffer(4)]],
+    constant Hy4LinearParams& p [[buffer(5)]],
+    uint ti [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[8u * 8u * 16u];
+    if (ti * 16u >= p.N || p.M > 8u || n_sg > 8u) return;
+    float acc[8] = {0.0f};
+    switch (kHy4Fitq2Code) {
+        case 0u: hy4_linear_small_acc<0u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
+        case 1u: hy4_linear_small_acc<1u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
+        case 2u: hy4_linear_small_acc<2u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
+        case 3u: hy4_linear_small_acc<3u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
+        case 4u: hy4_linear_small_acc<4u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
+        case 5u: hy4_linear_small_acc<5u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
+        case 6u: hy4_linear_small_acc<6u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
+        case 7u: hy4_linear_small_acc<7u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
+        case 8u: hy4_linear_small_acc<8u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
+        case 9u: hy4_linear_small_acc<9u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
+        case 10u: hy4_linear_small_acc<10u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
+        case 11u: hy4_linear_small_acc<11u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
+        case 12u: hy4_linear_small_acc<12u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
+        case 13u: hy4_linear_small_acc<13u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
+        default: hy4_linear_small_acc<14u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
+    }
+    const uint r = lane >> 1u;
+    for (uint m = 0u; m < p.M; ++m) {
+        const float v = acc[m] + simd_shuffle_xor(acc[m], ushort(1));
+        if ((lane & 1u) == 0u) part[(m * 8u + sg) * 16u + r] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0u || lane >= 16u) return;
+    const uint row = ti * 16u + lane;
+    const float scale = p.unit * float(srow[row]);
+    for (uint m = 0u; m < p.M; ++m) {
+        float total = 0.0f;
+        for (uint i = 0u; i < n_sg; ++i) total += part[(m * 8u + i) * 16u + lane];
+        if (p.out_fp32 != 0u) y_f32[ulong(m) * p.N + row] = total * scale;
+        else y_bf[ulong(m) * p.N + row] = bfloat(total * scale);
+    }
+}

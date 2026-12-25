@@ -929,6 +929,77 @@ static void test_fitq2_moe_clamped_swiglu_parity() {
     EXPECT_TRUE(rel_l2(read_bf16(out[1], want.size()), want) < 1e-2);
 }
 
+/** Multiplies one to eight rows by packed matrices of every code that the text model uses, with both output types. */
+static void test_fitq2_linear_small_parity() {
+    Rng rng(61);
+    const uint32_t N = 256, K = 384;
+    auto p_rot = g_ctx.pso("fitq_fwht_rot_bf16_to_f32");
+    EXPECT_TRUE(p_rot != nil);
+    for (const char* code : {"fq2p5", "fq3", "fq3p5", "fq4", "fq5", "fq6"}) {
+        const Fitq2Experts ex = make_experts(rng, N, K, {code});
+        const auto& d = ex.descs.front();
+        auto pso = g_ctx.pso_const_u32("hy4_fitq2_linear_small_sc", d.dn_code_id, 21);
+        EXPECT_TRUE(pso != nil);
+        for (const uint32_t M : {1u, 3u, 8u}) {
+            const Bf16Tensor x = random_bf16(rng, static_cast<size_t>(M) * K, -3.0f, 3.0f);
+            std::vector<float> want(static_cast<size_t>(M) * N);
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t r = 0; r < N; ++r) {
+                    double acc = 0.0;
+                    for (uint32_t c = 0; c < K; ++c) acc += static_cast<double>(x.f[m * K + c]) * ex.dn_w[0][static_cast<size_t>(r) * K + c];
+                    want[m * N + r] = static_cast<float>(acc);
+                }
+            }
+            auto b_x = g_ctx.buf(x.size() * sizeof(float));
+            auto b_bf = g_ctx.buf(want.size() * sizeof(uint16_t)), b_f32 = g_ctx.buf(want.size() * sizeof(float));
+            struct SmallParams { uint32_t M, N, K; float unit, centre; uint32_t out_fp32; };
+            EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+                [enc setThreadgroupMemoryLength:128u * sizeof(float) atIndex:0];
+                encode(enc, p_rot, {x.buffer(), to_buffer(ex.dn_signs), b_x}, RotInParams{M, K, 128u, 1u, 0u}, MTLSizeMake(K / 128u, M, 1), 32);
+                for (const uint32_t f32 : {0u, 1u}) {
+                    encode(enc, pso, {b_x, to_buffer(ex.dn_streams), to_buffer(ex.dn_srow), b_bf, b_f32},
+                           SmallParams{M, N, K, d.dn_unit, d.dn_centre, f32}, MTLSizeMake(N / 16u, 1, 1), f32 != 0u ? 256 : 128);
+                }
+            }));
+            EXPECT_TRUE(rel_l2(read_bf16(b_bf, want.size()), want) < 1e-2);
+            EXPECT_TRUE(rel_l2(read_f32(b_f32, want.size()), want) < 1e-3);
+        }
+    }
+}
+
+/** Groups the slots of 512 experts, with experts 0 and 511 in use and slots that name no expert left out. */
+static void test_moe_group_sort_512() {
+    Rng rng(62);
+    const uint32_t T = 300, K = 16, E = 512;
+    std::vector<int32_t> ids(static_cast<size_t>(T) * K);
+    for (int32_t& e : ids) e = static_cast<int32_t>(rng.bits() % E);
+    ids[0] = 511;
+    ids[1] = 0;
+    ids[7] = -1;
+    auto pso = g_ctx.pso("hy4_moe_group_sort");
+    EXPECT_TRUE(pso != nil);
+    auto off = g_ctx.buf(E * sizeof(uint32_t)), cnt = g_ctx.buf(E * sizeof(uint32_t)), sorted = g_ctx.buf(ids.size() * sizeof(int32_t));
+    struct SortParams { uint32_t T, K, E; };
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode(enc, pso, {to_buffer(ids), off, cnt, sorted}, SortParams{T, K, E}, MTLSizeMake(1, 1, 1), 256);
+    }));
+    const uint32_t* o = static_cast<const uint32_t*>(off.contents);
+    const uint32_t* c = static_cast<const uint32_t*>(cnt.contents);
+    const int32_t* s = static_cast<const int32_t*>(sorted.contents);
+    std::set<int32_t> seen;
+    uint32_t at = 0;
+    for (uint32_t e = 0; e < E; ++e) {
+        EXPECT_TRUE(o[e] == at && c[e] == static_cast<uint32_t>(std::count(ids.begin(), ids.end(), static_cast<int32_t>(e))));
+        for (uint32_t i = 0; i < c[e] && at + i < ids.size(); ++i) {
+            const int32_t slot = s[at + i];
+            EXPECT_TRUE(slot >= 0 && slot < static_cast<int32_t>(ids.size()) && ids[static_cast<size_t>(slot)] == static_cast<int32_t>(e));
+            seen.insert(slot);
+        }
+        at += c[e];
+    }
+    EXPECT_TRUE(at == ids.size() - 1 && seen.size() == at && seen.count(7) == 0);
+}
+
 static void test_swiglu_bf16() {
     Rng rng(25);
     const uint32_t n = 4099;
@@ -1098,6 +1169,8 @@ static void run_all() {
     run_test("hy4_metal_indexpool_topk_select_full_context", test_indexpool_topk_select_full_context);
     run_test("hy4_metal_latent_moe_route", test_latent_moe_route);
     run_test("hy4_metal_fitq2_moe_clamped_swiglu_parity", test_fitq2_moe_clamped_swiglu_parity);
+    run_test("hy4_metal_fitq2_linear_small_parity", test_fitq2_linear_small_parity);
+    run_test("hy4_metal_moe_group_sort_512", test_moe_group_sort_512);
     run_test("hy4_metal_swiglu_bf16", test_swiglu_bf16);
     run_test("hy4_metal_dfly_mtp_fusion", test_dfly_mtp_fusion);
     run_test("hy4_metal_dfly_reuse_indices_and_attention_fp8", test_dfly_reuse_indices_and_attention_fp8);
