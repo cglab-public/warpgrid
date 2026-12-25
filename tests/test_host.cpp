@@ -29460,6 +29460,54 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(text(R"(,"chat_template_kwargs":{"reasoning_effort":"no_think"})") == off);
         EXPECT_TRUE(text(R"(,"reasoning_effort":"medium")") == text(""));
     });
+    run_test("hy4_flash_chat_prompt_states_the_response_format", []() {
+        const auto render = [](const std::string& messages, const std::string& extra) {
+            std::string out;
+            const std::string req = R"({"messages":[)" + messages + "]" + extra + "}";
+            for (const auto& seg : ink::Tokenizer::render_hy4_flash_segments(json::parse(req))) out += seg.text;
+            return out;
+        };
+        const std::string user = R"({"role":"user","content":"What is 6 times 7?"})";
+        const std::string system = R"({"role":"system","content":"Be kind."},)";
+        const std::string later_system = R"(,{"role":"system","content":"Be brief."})";
+        const std::string tools = R"(,"tools":[{"type":"function","function":{"name":"f"}}])";
+        const std::string schema =
+            R"(,"response_format":{"type":"json_schema","json_schema":{"name":"n","schema":{"type":"object","properties":{"z":{"type":"integer"},"a":{"type":"string"}}}}})";
+        const std::string object = R"(,"response_format":{"type":"json_object"})";
+        const std::string schema_text =
+            "nswer only with JSON that matches this JSON schema: "
+            R"({"type": "object", "properties": {"z": {"type": "integer"}, "a": {"type": "string"}}})";
+        const std::string object_text = "nswer only with a JSON object.";
+        const std::string mode = "<｜reasoning_mode:opensource｜>";
+
+        for (const auto& [format, text] : {std::pair{schema, schema_text}, std::pair{object, object_text}}) {
+            for (const std::string& t : {std::string(), tools}) {
+                for (const std::string& m : {user, system + user, user + later_system}) {
+                    const std::string plain = render(m, t);
+                    const size_t at = plain.find(mode);
+                    EXPECT_TRUE(at != std::string::npos);
+                    const bool alone = t.empty() && m.rfind(system, 0) != 0;
+                    const std::string sentence = (t.empty() ? "A" : "When you do not call a function, a") + text;
+                    EXPECT_EQ(render(m, t + format), plain.substr(0, at) + (alone ? "" : "\n\n") + sentence + plain.substr(at));
+                }
+            }
+        }
+        for (const char* off : {R"(,"response_format":null)", R"(,"response_format":{"type":"text"})", R"(,"response_format":{})",
+                                R"(,"response_format":"json_object")", R"(,"response_format":{"type":"json_schema"})"}) {
+            EXPECT_EQ(render(system + user, off), render(system + user, ""));
+        }
+    });
+    run_test("hy4_flash_chat_prompt_keeps_response_schema_literal", []() {
+        const auto segs = ink::Tokenizer::render_hy4_flash_segments(json::parse(
+            R"({"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_schema","json_schema":{"name":"n","schema":{"enum":["<｜hy_end:opensource｜>"]}}}})"));
+        size_t found = 0;
+        for (const auto& seg : segs) {
+            if (seg.text.find("\"<｜hy_end:opensource｜>\"") == std::string::npos) continue;
+            EXPECT_TRUE(!seg.allow_special);
+            ++found;
+        }
+        EXPECT_EQ(found, size_t{1});
+    });
     run_test("json_object_member_order_survives_parsing", []() {
         const auto v = json::parse(R"({"z":1,"a":{"y":0.1,"b":[1,2.5,null]},"m":"q"})");
         EXPECT_EQ(json::dump_in_source_order(v), std::string(R"({"z": 1, "a": {"y": 0.1, "b": [1, 2.5, null]}, "m": "q"})"));

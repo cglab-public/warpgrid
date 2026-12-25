@@ -2492,7 +2492,21 @@ public:
         return on;
     }
 
-    /** Renders a request like Tencent's published Hy4.1-flash chat template; text from the request never becomes special tokens. */
+    /** Returns the sentence that tells Hy4.1-flash which JSON the request's `response_format` allows, and leaves function calls free; empty when it asks for none. */
+    static std::string hy4_flash_format_instruction(const json::Value& req, bool has_tools) {
+        const auto& format = req["response_format"];
+        const std::string& type = format["type"].as_str();
+        const std::string answer = has_tools ? "When you do not call a function, answer only with " : "Answer only with ";
+        if (type == "json_object") return answer + "a JSON object.";
+        const auto& schema = format["json_schema"]["schema"];
+        if (type != "json_schema" || !schema.is_object()) return "";
+        return answer + "JSON that matches this JSON schema: " + json::dump_in_source_order(schema);
+    }
+
+    /**
+     * Renders a request like Tencent's published Hy4.1-flash chat template; text from the request never becomes special tokens.
+     * A JSON `response_format`, which the template does not know, adds one instruction to the end of the leading system message.
+     */
     static std::vector<ChatSegment> render_hy4_flash_segments(const json::Value& req) {
         std::vector<ChatSegment> segs;
         const auto sp = [&](const char* s) { segs.push_back({s, true}); };
@@ -2554,6 +2568,7 @@ public:
             lit("\nAt the end of function call returns, you should print ");
             sp("</tool_calls:opensource>");
         };
+        const std::string format_instruction = hy4_flash_format_instruction(req, has_tools);
         const auto lead_system = [&](const std::string& content) {
             open_turn("system");
             if (has_tools) {
@@ -2561,6 +2576,10 @@ public:
                 if (!content.empty()) lit("\n\n");
             }
             lit(content);
+            if (!format_instruction.empty()) {
+                if (has_tools || !content.empty()) lit("\n\n");
+                lit(format_instruction);
+            }
             sp("<\xEF\xBD\x9Creasoning_mode:opensource\xEF\xBD\x9C>");
             lit(thinking ? "reasoning_effort:high" : "reasoning_effort:no_think");
             close_turn();
