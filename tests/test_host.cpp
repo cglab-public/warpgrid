@@ -29245,6 +29245,226 @@ int main(int argc, char** argv) {
         EXPECT_EQ(fa, "{\"city\":\"Paris\"}");
         fs::remove_all(tmp);
     });
+    run_test("hy4_flash_tool_call_parser", []() {
+        ink::Tokenizer tok;
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::Hy4Flash);
+
+        std::string fn, fa;
+        EXPECT_TRUE(tok.parse_tool_call("get_time", fn, fa));
+        EXPECT_EQ(fn, std::string("get_time"));
+        EXPECT_EQ(fa, std::string("{}"));
+
+        EXPECT_TRUE(tok.parse_tool_call("\n  get_time \n", fn, fa));
+        EXPECT_EQ(fn, std::string("get_time"));
+        EXPECT_EQ(fa, std::string("{}"));
+
+        EXPECT_TRUE(tok.parse_tool_call(
+            "read_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>/tmp/a.txt</arg_value:opensource>",
+            fn, fa));
+        EXPECT_EQ(fn, std::string("read_file"));
+        auto a1 = json::parse(fa);
+        EXPECT_EQ(a1["path"].as_str(), std::string("/tmp/a.txt"));
+
+        EXPECT_TRUE(tok.parse_tool_call(
+            "\nrun_query\n"
+            "<arg_key:opensource>limit</arg_key:opensource><arg_value:opensource>42</arg_value:opensource>"
+            "<arg_key:opensource>dry_run</arg_key:opensource><arg_value:opensource>true</arg_value:opensource>"
+            "<arg_key:opensource>filter</arg_key:opensource><arg_value:opensource>{\"env\":\"prod\",\"tags\":[\"a\",\"b\"]}</arg_value:opensource>"
+            "<arg_key:opensource>note</arg_key:opensource><arg_value:opensource>hello world</arg_value:opensource>",
+            fn, fa));
+        EXPECT_EQ(fn, std::string("run_query"));
+        auto a2 = json::parse(fa);
+        EXPECT_TRUE(a2["limit"].is_number());
+        EXPECT_EQ((int)a2["limit"].num, 42);
+        EXPECT_TRUE(a2["dry_run"].is_bool());
+        EXPECT_TRUE(a2["dry_run"].as_bool());
+        EXPECT_EQ(a2["filter"]["env"].as_str(), std::string("prod"));
+        EXPECT_EQ(a2["filter"]["tags"].arr.size(), (size_t)2);
+        EXPECT_EQ(a2["filter"]["tags"].arr[0].as_str(), std::string("a"));
+        EXPECT_EQ(a2["note"].as_str(), std::string("hello world"));
+
+        const auto tools_schema = json::parse(R"([
+            {"type":"function","function":{
+                "name":"write_file",
+                "parameters":{"type":"object","properties":{
+                    "code":{"type":"string"},
+                    "line":{"type":"integer"}
+                }}
+            }}
+        ])");
+        EXPECT_TRUE(tok.parse_tool_call(
+            "write_file<arg_key:opensource>code</arg_key:opensource><arg_value:opensource>12345</arg_value:opensource>"
+            "<arg_key:opensource>line</arg_key:opensource><arg_value:opensource>7</arg_value:opensource>",
+            fn, fa, &tools_schema));
+        EXPECT_EQ(fn, std::string("write_file"));
+        auto a3 = json::parse(fa);
+        EXPECT_TRUE(a3["code"].is_string());
+        EXPECT_EQ(a3["code"].as_str(), std::string("12345"));
+        EXPECT_TRUE(a3["line"].is_number());
+        EXPECT_EQ((int)a3["line"].num, 7);
+
+        EXPECT_TRUE(tok.parse_tool_call(
+            "edit<arg_key:opensource>text</arg_key:opensource><arg_value:opensource>before </arg_value:opensource> after</arg_value:opensource>"
+            "<arg_key:opensource>ok</arg_key:opensource><arg_value:opensource>false</arg_value:opensource>",
+            fn, fa));
+        EXPECT_EQ(fn, std::string("edit"));
+        auto a4 = json::parse(fa);
+        EXPECT_EQ(a4["text"].as_str(), std::string("before </arg_value:opensource> after"));
+        EXPECT_TRUE(a4["ok"].is_bool());
+        EXPECT_TRUE(!a4["ok"].as_bool());
+
+        EXPECT_TRUE(!tok.parse_tool_call("", fn, fa));
+        EXPECT_TRUE(!tok.parse_tool_call("   \n ", fn, fa));
+        EXPECT_TRUE(!tok.parse_tool_call("bad<arg_key:opensource>k</arg_key:opensource>", fn, fa));
+        EXPECT_TRUE(!tok.parse_tool_call("bad<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v", fn, fa));
+        EXPECT_TRUE(!tok.parse_tool_call("<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource>", fn, fa));
+    });
+    run_test("hy4_flash_server_tool_calls_e2e", []() {
+        ink::Tokenizer tok;
+        std::vector<std::string> vocab;
+        std::vector<double> ttypes;
+        auto add_tok = [&](const std::string& s, double t) -> int32_t {
+            int32_t id = (int32_t)vocab.size();
+            vocab.push_back(s);
+            ttypes.push_back(t);
+            return id;
+        };
+        const int32_t id_hy_s = add_tok("<\xEF\xBD\x9Chy_start:opensource\xEF\xBD\x9C>", 3.0);
+        const int32_t id_hy_m = add_tok("<\xEF\xBD\x9Chy_middle:opensource\xEF\xBD\x9C>", 3.0);
+        const int32_t id_hy_e = add_tok("<\xEF\xBD\x9Chy_end:opensource\xEF\xBD\x9C>", 3.0);
+        const int32_t id_think_s = add_tok("<think:opensource>", 3.0);
+        const int32_t id_think_e = add_tok("</think:opensource>", 3.0);
+        const int32_t id_tcs_s = add_tok("<tool_calls:opensource>", 1.0);
+        const int32_t id_tcs_e = add_tok("</tool_calls:opensource>", 1.0);
+        const int32_t id_tc_s = add_tok("<tool_call:opensource>", 1.0);
+        const int32_t id_tc_e = add_tok("</tool_call:opensource>", 1.0);
+        const int32_t id_ak_s = add_tok("<arg_key:opensource>", 1.0);
+        const int32_t id_ak_e = add_tok("</arg_key:opensource>", 1.0);
+        const int32_t id_av_s = add_tok("<arg_value:opensource>", 1.0);
+        const int32_t id_av_e = add_tok("</arg_value:opensource>", 1.0);
+        (void)id_hy_s; (void)id_hy_m; (void)id_think_s;
+        const int32_t byte_base = (int32_t)vocab.size();
+        for (int b = 0; b < 256; ++b) {
+            char buf[8];
+            snprintf(buf, sizeof(buf), "<0x%02X>", b);
+            add_tok(buf, 6.0);
+        }
+        add_tok("\xE2\x96\x81", 1.0);
+        static const std::vector<std::string> kNoMerges;
+        tok.load_from_vocab(vocab, &ttypes, kNoMerges, true, nullptr, true);
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::Hy4Flash);
+
+        const std::string path = e7::tmp_path("hy4_tool_scripted.gguf");
+        e7::TinySpec spec;
+        e7::build_tiny_gguf(spec, path);
+        cov::ScriptedModel model;
+        model.quiet = true;
+        model.n_threads = 1;
+        model.load(path, 1024, 64, 2);
+        std::remove(path.c_str());
+
+        const int port = e7::free_tcp_port();
+        ink::OpenAIServer<cov::ScriptedModel> srv(model, tok, "hy4-flash", port, "", "", 0.0f, 1.0f,
+                                                  false, false);
+        std::thread srv_thread([&] { srv.run(); });
+        struct StopGuard {
+            ink::OpenAIServer<cov::ScriptedModel>& s;
+            std::thread& t;
+            ~StopGuard() { s.request_stop(); if (t.joinable()) t.join(); }
+        } guard{srv, srv_thread};
+
+        auto build_script = [&](bool multi) {
+            std::vector<int32_t> sc;
+            auto add_bytes = [&](const std::string& s) {
+                for (unsigned char c : s) sc.push_back(byte_base + (int32_t)c);
+            };
+            add_bytes("Checking directory.");
+            sc.push_back(id_think_e);
+            add_bytes("I'll take a look at the current directory.");
+            sc.push_back(id_tcs_s);
+            sc.push_back(id_tc_s);
+            add_bytes("bash");
+            sc.push_back(id_ak_s);
+            add_bytes("command");
+            sc.push_back(id_ak_e);
+            sc.push_back(id_av_s);
+            add_bytes("ls -la");
+            sc.push_back(id_av_e);
+            sc.push_back(id_tc_e);
+            if (multi) {
+                sc.push_back(id_tc_s);
+                add_bytes("pwd");
+                sc.push_back(id_tc_e);
+            }
+            sc.push_back(id_tcs_e);
+            sc.push_back(id_hy_e);
+            return sc;
+        };
+
+        model.set_script(build_script(false));
+        const std::string body_sync = R"({
+            "model": "hy4-flash",
+            "temperature": 0,
+            "max_tokens": 256,
+            "tools": [{"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}}],
+            "messages": [{"role":"user","content":"list files"}]
+        })";
+        auto r = cov::http_req(port, "POST", "/v1/chat/completions", body_sync);
+        EXPECT_EQ(r.status, 200);
+        auto j = json::parse(r.body);
+        const auto& c0 = j["choices"].arr.at(0);
+        EXPECT_EQ(c0["finish_reason"].as_str(), std::string("tool_calls"));
+        EXPECT_EQ(c0["message"]["content"].as_str(), std::string("I'll take a look at the current directory."));
+        EXPECT_TRUE(c0["message"]["content"].as_str().find("<tool_calls:opensource>") == std::string::npos);
+        EXPECT_TRUE(c0["message"]["content"].as_str().find("</tool_calls:opensource>") == std::string::npos);
+        EXPECT_EQ(c0["message"]["tool_calls"].arr.size(), (size_t)1);
+        EXPECT_EQ(c0["message"]["tool_calls"].arr[0]["function"]["name"].as_str(), std::string("bash"));
+        EXPECT_EQ(json::parse(c0["message"]["tool_calls"].arr[0]["function"]["arguments"].as_str())["command"].as_str(),
+                  std::string("ls -la"));
+
+        model.set_script(build_script(true));
+        const std::string body_stream = R"({
+            "model": "hy4-flash",
+            "stream": true,
+            "temperature": 0,
+            "max_tokens": 256,
+            "tools": [
+                {"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}},
+                {"type":"function","function":{"name":"pwd","parameters":{"type":"object"}}}
+            ],
+            "messages": [{"role":"user","content":"list files and pwd"}]
+        })";
+        auto s = cov::http_req(port, "POST", "/v1/chat/completions", body_stream);
+        EXPECT_EQ(s.status, 200);
+        bool done = false;
+        auto frames = cov::sse_frames(s.body, &done);
+        EXPECT_TRUE(done);
+        std::string s_content, s_finish;
+        std::vector<std::string> s_names, s_args;
+        for (const auto& f : frames) {
+            const auto& fc = f["choices"].arr.at(0);
+            const auto& d = fc["delta"];
+            if (d.contains("content") && d["content"].is_string()) s_content += d["content"].as_str();
+            if (d.contains("tool_calls") && d["tool_calls"].is_array()) {
+                for (const auto& tc : d["tool_calls"].arr) {
+                    s_names.push_back(tc["function"]["name"].as_str());
+                    s_args.push_back(tc["function"]["arguments"].as_str());
+                }
+            }
+            if (fc.contains("finish_reason") && fc["finish_reason"].is_string()) {
+                s_finish = fc["finish_reason"].as_str();
+            }
+        }
+        EXPECT_EQ(s_content, std::string("I'll take a look at the current directory."));
+        EXPECT_TRUE(s_content.find("<tool_calls:opensource>") == std::string::npos);
+        EXPECT_TRUE(s_content.find("</tool_calls:opensource>") == std::string::npos);
+        EXPECT_EQ(s_finish, std::string("tool_calls"));
+        EXPECT_EQ(s_names.size(), (size_t)2);
+        EXPECT_EQ(s_names[0], std::string("bash"));
+        EXPECT_EQ(json::parse(s_args[0])["command"].as_str(), std::string("ls -la"));
+        EXPECT_EQ(s_names[1], std::string("pwd"));
+        EXPECT_EQ(s_args[1], std::string("{}"));
+    });
     run_test("nemochonk_math_wide_residual_clamped_relu2_router_mxfp4", []() {
         EXPECT_TRUE(std::fabs(ink::nemochonk_clamped_relu2(-2.0f, 16.0f) - 0.0f) < 1e-6f);
         EXPECT_TRUE(std::fabs(ink::nemochonk_clamped_relu2(0.0f, 16.0f) - 0.0f) < 1e-6f);

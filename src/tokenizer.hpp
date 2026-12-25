@@ -1297,6 +1297,8 @@ public:
     int32_t invoke_tool_id = 200012; // <|content_invoke_tool_json|>
     int32_t message_model_id = 200001;// <|message_model|>
     int32_t tool_call_end_id = -1;    // </tool_call> (Qwen4)
+    int32_t tool_calls_start_id = -1;
+    int32_t tool_calls_end_id = -1;
     int32_t tool_response_id = -1;
     int32_t image_token_id = 200054;
     int32_t muse_start_id = -1;
@@ -1382,6 +1384,8 @@ public:
 
     void set_chat_template(ChatTemplate tpl) {
         chat_template = tpl;
+        tool_calls_start_id = -1;
+        tool_calls_end_id = -1;
         if (tpl == ChatTemplate::Hy4Flash) {
             content_text_id = -1;
             message_model_id = -1;
@@ -1392,6 +1396,8 @@ public:
             thinking_end_id = find_special_or_vocab("</think:opensource>", -1);
             invoke_tool_id = find_special_or_vocab("<tool_call:opensource>", -1);
             tool_call_end_id = find_special_or_vocab("</tool_call:opensource>", -1);
+            tool_calls_start_id = find_special_or_vocab("<tool_calls:opensource>", -1);
+            tool_calls_end_id = find_special_or_vocab("</tool_calls:opensource>", -1);
             eos_id = find_special_or_vocab("<\xEF\xBD\x9Chy_end:opensource\xEF\xBD\x9C>", eos_id);
             eos_alt_id = -1;
             end_message_id = eos_id;
@@ -4271,67 +4277,240 @@ inline std::string extract_complete_utf8_prefix(std::string& pending) {
     return out;
 }
 
+inline std::string tool_call_trim_ws(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+inline bool tool_call_is_strict_json_number(const std::string& s) {
+    if (s.empty()) return false;
+    size_t i = 0, n = s.size();
+    if (s[i] == '-') {
+        ++i;
+        if (i == n) return false;
+    }
+    if (s[i] == '0') {
+        ++i;
+        if (i < n && s[i] >= '0' && s[i] <= '9') return false;
+    } else if (s[i] >= '1' && s[i] <= '9') {
+        while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
+    } else {
+        return false;
+    }
+    if (i < n && s[i] == '.') {
+        ++i;
+        if (i == n || s[i] < '0' || s[i] > '9') return false;
+        while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
+    }
+    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        ++i;
+        if (i < n && (s[i] == '+' || s[i] == '-')) ++i;
+        if (i == n || s[i] < '0' || s[i] > '9') return false;
+        while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
+    }
+    return i == n;
+}
+
+inline void tool_call_lookup_schema(const json::Value* tools, const std::string& fname,
+                                    const json::Value*& params_root, const json::Value*& props) {
+    params_root = nullptr;
+    props = nullptr;
+    if (!tools || !tools->is_array()) return;
+    for (const auto& t : tools->arr) {
+        if (!t.is_object()) continue;
+        const json::Value* fn = t.contains("function") && t["function"].is_object() ? &t["function"] : &t;
+        if (fn->contains("name") && (*fn)["name"].is_string() && (*fn)["name"].as_str() == fname) {
+            if (fn->contains("parameters") && (*fn)["parameters"].is_object()) {
+                params_root = &(*fn)["parameters"];
+                if (params_root->contains("properties") && (*params_root)["properties"].is_object()) {
+                    props = &(*params_root)["properties"];
+                }
+            }
+            break;
+        }
+    }
+}
+
+inline json::Value tool_call_parse_typed_value(const std::string& pkey, const std::string& pval,
+                                               const json::Value* params_root, const json::Value* props) {
+    bool schema_string = false;
+    bool schema_nullable = false;
+    if (props && props->contains(pkey) && (*props)[pkey].is_object()) {
+        auto resolve_ref = [&](const std::string& ref) -> const json::Value* {
+            if (!params_root || ref.size() < 2 || ref[0] != '#' || ref[1] != '/') return nullptr;
+            const json::Value* cur_v = params_root;
+            size_t pos = 2;
+            while (pos < ref.size()) {
+                size_t slash = ref.find('/', pos);
+                std::string seg = (slash == std::string::npos) ? ref.substr(pos) : ref.substr(pos, slash - pos);
+                if (!cur_v->is_object() || !cur_v->contains(seg)) return nullptr;
+                cur_v = &(*cur_v)[seg];
+                if (slash == std::string::npos) break;
+                pos = slash + 1;
+            }
+            return cur_v;
+        };
+        auto inspect_schema = [&](auto& self, const json::Value& sch, bool& has_str, bool& has_null, int depth) -> bool {
+            if (!sch.is_object() || depth > 8) return false;
+            if (sch.contains("$ref") && sch["$ref"].is_string()) {
+                const json::Value* target = resolve_ref(sch["$ref"].as_str());
+                return target ? self(self, *target, has_str, has_null, depth + 1) : false;
+            }
+            if (sch.contains("type")) {
+                const auto& pt = sch["type"];
+                if (pt.is_string()) {
+                    if (pt.as_str() == "string") { has_str = true; return true; }
+                    if (pt.as_str() == "null") { has_null = true; return true; }
+                    return false;
+                }
+                if (pt.is_array() && !pt.arr.empty()) {
+                    for (const auto& item : pt.arr) {
+                        if (!item.is_string()) return false;
+                        if (item.as_str() == "string") has_str = true;
+                        else if (item.as_str() == "null") has_null = true;
+                        else return false;
+                    }
+                    return true;
+                }
+                return false;
+            }
+            const json::Value* branches = nullptr;
+            if (sch.contains("anyOf") && sch["anyOf"].is_array()) branches = &sch["anyOf"];
+            else if (sch.contains("oneOf") && sch["oneOf"].is_array()) branches = &sch["oneOf"];
+            if (branches && !branches->arr.empty()) {
+                for (const auto& br : branches->arr) {
+                    if (!self(self, br, has_str, has_null, depth + 1)) return false;
+                }
+                return true;
+            }
+            return false;
+        };
+        bool has_str = false, has_null = false;
+        if (inspect_schema(inspect_schema, (*props)[pkey], has_str, has_null, 0) && has_str) {
+            schema_string = true;
+            schema_nullable = has_null;
+        }
+    }
+    json::Value jv;
+    bool parsed_json = false;
+    std::string trimmed = tool_call_trim_ws(pval);
+    if (schema_string) {
+        if (schema_nullable && trimmed == "null") {
+            jv = json::Value{json::Value::Null, false, 0, ""};
+            parsed_json = true;
+        }
+    } else {
+        if (trimmed == "true" || trimmed == "True" || trimmed == "TRUE") {
+            jv = json::Value{json::Value::Bool, true, 0, ""};
+            parsed_json = true;
+        } else if (trimmed == "false" || trimmed == "False" || trimmed == "FALSE") {
+            jv = json::Value{json::Value::Bool, false, 0, ""};
+            parsed_json = true;
+        } else if (trimmed == "null") {
+            jv = json::Value{json::Value::Null, false, 0, ""};
+            parsed_json = true;
+        } else if (!trimmed.empty() && (trimmed[0] == '{' || trimmed[0] == '[')) {
+            try {
+                jv = json::parse(trimmed);
+                parsed_json = true;
+            } catch (...) {}
+        } else if (tool_call_is_strict_json_number(trimmed)) {
+            try {
+                jv = json::parse(trimmed);
+                if (jv.is_number()) parsed_json = true;
+            } catch (...) {}
+        }
+    }
+    if (!parsed_json) {
+        jv = json::Value{json::Value::String, false, 0, pval};
+    }
+    return jv;
+}
+
+inline bool parse_hy4_flash_tool_call(const std::string& raw, std::string& fname, std::string& fargs,
+                                      const json::Value* tools = nullptr) {
+    static constexpr std::string_view kKeyOpen = "<arg_key:opensource>";
+    static constexpr std::string_view kKeyClose = "</arg_key:opensource>";
+    static constexpr std::string_view kValOpen = "<arg_value:opensource>";
+    static constexpr std::string_view kValClose = "</arg_value:opensource>";
+
+    size_t first_non_ws = raw.find_first_not_of(" \t\r\n");
+    if (first_non_ws == std::string::npos) return false;
+
+    size_t first_key = raw.find(kKeyOpen, first_non_ws);
+    if (first_key == std::string::npos) {
+        fname = tool_call_trim_ws(raw.substr(first_non_ws));
+        if (fname.empty() || fname.find_first_of(" \t\r\n<>") != std::string::npos) return false;
+        fargs = "{}";
+        return true;
+    }
+
+    fname = tool_call_trim_ws(raw.substr(first_non_ws, first_key - first_non_ws));
+    if (fname.empty() || fname.find_first_of(" \t\r\n<>") != std::string::npos) return false;
+
+    const json::Value* params_root = nullptr;
+    const json::Value* props = nullptr;
+    tool_call_lookup_schema(tools, fname, params_root, props);
+
+    json::Value args_obj;
+    args_obj.type = json::Value::Object;
+    size_t cur = first_key;
+    while (cur < raw.size()) {
+        while (cur < raw.size() && (raw[cur] == ' ' || raw[cur] == '\t' || raw[cur] == '\r' || raw[cur] == '\n')) {
+            ++cur;
+        }
+        if (cur >= raw.size()) break;
+        if (raw.compare(cur, kKeyOpen.size(), kKeyOpen) != 0) return false;
+        cur += kKeyOpen.size();
+        size_t kend = raw.find(kKeyClose, cur);
+        if (kend == std::string::npos) return false;
+        std::string pkey = tool_call_trim_ws(raw.substr(cur, kend - cur));
+        cur = kend + kKeyClose.size();
+        while (cur < raw.size() && (raw[cur] == ' ' || raw[cur] == '\t' || raw[cur] == '\r' || raw[cur] == '\n')) {
+            ++cur;
+        }
+        if (raw.compare(cur, kValOpen.size(), kValOpen) != 0) return false;
+        cur += kValOpen.size();
+        size_t vclose = std::string::npos;
+        size_t search_pos = cur;
+        while (true) {
+            size_t cand = raw.find(kValClose, search_pos);
+            if (cand == std::string::npos) break;
+            size_t after = cand + kValClose.size();
+            while (after < raw.size() && (raw[after] == ' ' || raw[after] == '\t' || raw[after] == '\r' || raw[after] == '\n')) {
+                ++after;
+            }
+            if (after == raw.size() || raw.compare(after, kKeyOpen.size(), kKeyOpen) == 0) {
+                vclose = cand;
+                break;
+            }
+            search_pos = cand + kValClose.size();
+        }
+        if (vclose == std::string::npos) return false;
+        std::string pval = raw.substr(cur, vclose - cur);
+        if (!pkey.empty()) {
+            args_obj.obj[pkey] = tool_call_parse_typed_value(pkey, pval, params_root, props);
+        }
+        cur = vclose + kValClose.size();
+    }
+    fargs = json::dump(args_obj);
+    return true;
+}
+
 inline bool parse_qwen4_xml_tool(const std::string& raw, std::string& fname, std::string& fargs,
                                  const json::Value* tools = nullptr) {
-    auto trim_ws = [](std::string s) -> std::string {
-        size_t a = s.find_first_not_of(" \t\r\n");
-        if (a == std::string::npos) return "";
-        size_t b = s.find_last_not_of(" \t\r\n");
-        return s.substr(a, b - a + 1);
-    };
     size_t fpos = raw.find("<function=");
     if (fpos == std::string::npos) return false;
     size_t fend = raw.find('>', fpos + 10);
     if (fend == std::string::npos) return false;
-    fname = trim_ws(raw.substr(fpos + 10, fend - (fpos + 10)));
+    fname = tool_call_trim_ws(raw.substr(fpos + 10, fend - (fpos + 10)));
     if (fname.empty()) return false;
 
     const json::Value* params_root = nullptr;
     const json::Value* props = nullptr;
-    if (tools && tools->is_array()) {
-        for (const auto& t : tools->arr) {
-            if (!t.is_object()) continue;
-            const json::Value* fn = t.contains("function") && t["function"].is_object() ? &t["function"] : &t;
-            if (fn->contains("name") && (*fn)["name"].is_string() && (*fn)["name"].as_str() == fname) {
-                if (fn->contains("parameters") && (*fn)["parameters"].is_object()) {
-                    params_root = &(*fn)["parameters"];
-                    if (params_root->contains("properties") && (*params_root)["properties"].is_object()) {
-                        props = &(*params_root)["properties"];
-                    }
-                }
-                break;
-            }
-        }
-    }
-
-    auto is_strict_json_number = [](const std::string& s) -> bool {
-        if (s.empty()) return false;
-        size_t i = 0, n = s.size();
-        if (s[i] == '-') {
-            ++i;
-            if (i == n) return false;
-        }
-        if (s[i] == '0') {
-            ++i;
-            if (i < n && s[i] >= '0' && s[i] <= '9') return false;
-        } else if (s[i] >= '1' && s[i] <= '9') {
-            while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
-        } else {
-            return false;
-        }
-        if (i < n && s[i] == '.') {
-            ++i;
-            if (i == n || s[i] < '0' || s[i] > '9') return false;
-            while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
-        }
-        if (i < n && (s[i] == 'e' || s[i] == 'E')) {
-            ++i;
-            if (i < n && (s[i] == '+' || s[i] == '-')) ++i;
-            if (i == n || s[i] < '0' || s[i] > '9') return false;
-            while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
-        }
-        return i == n;
-    };
+    tool_call_lookup_schema(tools, fname, params_root, props);
 
     json::Value args_obj;
     args_obj.type = json::Value::Object;
@@ -4356,7 +4535,7 @@ inline bool parse_qwen4_xml_tool(const std::string& raw, std::string& fname, std
         }
         size_t pend = raw.find('>', cur + 11);
         if (pend == std::string::npos) return false;
-        std::string pkey = trim_ws(raw.substr(cur + 11, pend - (cur + 11)));
+        std::string pkey = tool_call_trim_ws(raw.substr(cur + 11, pend - (cur + 11)));
         size_t vstart = pend + 1;
         size_t pclose = std::string::npos;
         size_t search_pos = vstart;
@@ -4393,98 +4572,7 @@ inline bool parse_qwen4_xml_tool(const std::string& raw, std::string& fname, std
         else if (!pval.empty() && pval.back() == '\n') pval.pop_back();
 
         if (!pkey.empty()) {
-            bool schema_string = false;
-            bool schema_nullable = false;
-            if (props && props->contains(pkey) && (*props)[pkey].is_object()) {
-                auto resolve_ref = [&](const std::string& ref) -> const json::Value* {
-                    if (!params_root || ref.size() < 2 || ref[0] != '#' || ref[1] != '/') return nullptr;
-                    const json::Value* cur_v = params_root;
-                    size_t pos = 2;
-                    while (pos < ref.size()) {
-                        size_t slash = ref.find('/', pos);
-                        std::string seg = (slash == std::string::npos) ? ref.substr(pos) : ref.substr(pos, slash - pos);
-                        if (!cur_v->is_object() || !cur_v->contains(seg)) return nullptr;
-                        cur_v = &(*cur_v)[seg];
-                        if (slash == std::string::npos) break;
-                        pos = slash + 1;
-                    }
-                    return cur_v;
-                };
-                auto inspect_schema = [&](auto& self, const json::Value& sch, bool& has_str, bool& has_null, int depth) -> bool {
-                    if (!sch.is_object() || depth > 8) return false;
-                    if (sch.contains("$ref") && sch["$ref"].is_string()) {
-                        const json::Value* target = resolve_ref(sch["$ref"].as_str());
-                        return target ? self(self, *target, has_str, has_null, depth + 1) : false;
-                    }
-                    if (sch.contains("type")) {
-                        const auto& pt = sch["type"];
-                        if (pt.is_string()) {
-                            if (pt.as_str() == "string") { has_str = true; return true; }
-                            if (pt.as_str() == "null") { has_null = true; return true; }
-                            return false;
-                        }
-                        if (pt.is_array() && !pt.arr.empty()) {
-                            for (const auto& item : pt.arr) {
-                                if (!item.is_string()) return false;
-                                if (item.as_str() == "string") has_str = true;
-                                else if (item.as_str() == "null") has_null = true;
-                                else return false;
-                            }
-                            return true;
-                        }
-                        return false;
-                    }
-                    const json::Value* branches = nullptr;
-                    if (sch.contains("anyOf") && sch["anyOf"].is_array()) branches = &sch["anyOf"];
-                    else if (sch.contains("oneOf") && sch["oneOf"].is_array()) branches = &sch["oneOf"];
-                    if (branches && !branches->arr.empty()) {
-                        for (const auto& br : branches->arr) {
-                            if (!self(self, br, has_str, has_null, depth + 1)) return false;
-                        }
-                        return true;
-                    }
-                    return false;
-                };
-                bool has_str = false, has_null = false;
-                if (inspect_schema(inspect_schema, (*props)[pkey], has_str, has_null, 0) && has_str) {
-                    schema_string = true;
-                    schema_nullable = has_null;
-                }
-            }
-            json::Value jv;
-            bool parsed_json = false;
-            std::string trimmed = trim_ws(pval);
-            if (schema_string) {
-                if (schema_nullable && trimmed == "null") {
-                    jv = json::Value{json::Value::Null, false, 0, ""};
-                    parsed_json = true;
-                }
-            } else {
-                if (trimmed == "true" || trimmed == "True" || trimmed == "TRUE") {
-                    jv = json::Value{json::Value::Bool, true, 0, ""};
-                    parsed_json = true;
-                } else if (trimmed == "false" || trimmed == "False" || trimmed == "FALSE") {
-                    jv = json::Value{json::Value::Bool, false, 0, ""};
-                    parsed_json = true;
-                } else if (trimmed == "null") {
-                    jv = json::Value{json::Value::Null, false, 0, ""};
-                    parsed_json = true;
-                } else if (!trimmed.empty() && (trimmed[0] == '{' || trimmed[0] == '[')) {
-                    try {
-                        jv = json::parse(trimmed);
-                        parsed_json = true;
-                    } catch (...) {}
-                } else if (is_strict_json_number(trimmed)) {
-                    try {
-                        jv = json::parse(trimmed);
-                        if (jv.is_number()) parsed_json = true;
-                    } catch (...) {}
-                }
-            }
-            if (!parsed_json) {
-                jv = json::Value{json::Value::String, false, 0, pval};
-            }
-            args_obj.obj[pkey] = std::move(jv);
+            args_obj.obj[pkey] = tool_call_parse_typed_value(pkey, pval, params_root, props);
         }
         cur = pclose + 12;
     }
@@ -4624,6 +4712,9 @@ inline bool Tokenizer::parse_tool_call(const std::string& raw, std::string& fnam
                                        const json::Value* req_tools) const {
     size_t first_non_ws = raw.find_first_not_of(" \t\r\n");
     if (first_non_ws == std::string::npos) return false;
+    if (chat_template == ChatTemplate::Hy4Flash && raw[first_non_ws] != '{') {
+        return parse_hy4_flash_tool_call(raw, fname, fargs, req_tools);
+    }
     if (chat_template == ChatTemplate::Gemma4 && raw[first_non_ws] != '{') {
         return parse_gemma4_tool_call(raw, fname, fargs);
     }
