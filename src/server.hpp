@@ -656,6 +656,13 @@ class OpenAIServer : public HttpServerBase {
             }
             int max_heavy_chunks = max_heavy_prefill_chunks_per_iter(prefilling_cnt, decoding_cnt);
             int heavy_chunks_done = 0;
+            int mega_chunk = chunk;
+            if constexpr (requires(const ModelT& m) { m.prefill_mega_chunk_size(); }) mega_chunk = model_.prefill_mega_chunk_size();
+            int stop_limit = 0;
+            if constexpr (requires(const ModelT& m) { m.prefill_tokens_while_decoding(); }) {
+                stop_limit = model_.prefill_tokens_while_decoding();
+            }
+            PrefillStop stop(chunk, mega_chunk, stop_limit, decoding_cnt > 0);
 
             for (size_t idx = 0; idx < active.size(); ) {
                 auto& r = active[idx];
@@ -807,9 +814,9 @@ class OpenAIServer : public HttpServerBase {
                         int plen = (int)r->prompt_ids.size();
                         int p = r->pos;
                         int rem = plen - p;
-                        bool is_tiny = (rem <= chunk);
+                        bool is_tiny = (rem <= stop.short_prompt());
                         bool is_leader = (r->cp_shared > 0 && p < r->cp_shared);
-                        int n = std::min(chunk, rem);
+                        int n = std::min(stop.short_prompt(), rem);
                         int next_cp = (r->cp_idx < r->cp_positions.size()) ? r->cp_positions[r->cp_idx] : 0;
                         if (next_cp > 0 && p < next_cp && p + n > next_cp) {
                             n = next_cp - p;
@@ -818,7 +825,7 @@ class OpenAIServer : public HttpServerBase {
                         bool eligible = is_tiny && (!leader_active || is_leader);
                         cands.push_back({idx, n, !r->images.empty(), false, eligible});
                     }
-                    auto sel = plan_ragged_prefill_batch(cands, chunk, model_.cfg.sliding_window_size, max_slots);
+                    auto sel = plan_ragged_prefill_batch(cands, stop.left(stop.short_prompt()), model_.cfg.sliding_window_size, max_slots);
                     if (sel.empty()) break;
 
                     int B = (int)sel.size();
@@ -868,6 +875,7 @@ class OpenAIServer : public HttpServerBase {
                         any_stoch ? b_rngs.data() : nullptr,
                         any_stoch ? b_min_ps.data() : nullptr);
 
+                    stop.read(h_offsets[B]);
                     std::vector<size_t> finished_indices;
                     for (int b = 0; b < B; ++b) {
                         size_t aidx = sel[b];
@@ -951,6 +959,7 @@ class OpenAIServer : public HttpServerBase {
                             r->push_token(first_tok);
                             publish_slot(r);
                             defer_heavy_for_ttft = true;
+                            stop.slot_writes();
                             if (tok_.is_stop_token(first_tok) || r->generated >= r->max_tokens) {
                                 finished_indices.push_back(aidx);
                             }
@@ -965,6 +974,14 @@ class OpenAIServer : public HttpServerBase {
                 }
             }
 
+            const auto unread_short_tokens = [&] {
+                int tokens = 0;
+                for (const auto& r : active) {
+                    const int rest = r->prefill_done ? 0 : static_cast<int>(r->prompt_ids.size()) - r->pos;
+                    if (rest <= stop.short_prompt()) tokens += rest;
+                }
+                return tokens;
+            };
             for (size_t idx = 0; idx < active.size(); ) {
                 auto& r = active[idx];
                 if (r->prefill_done) { ++idx; continue; }
@@ -975,17 +992,15 @@ class OpenAIServer : public HttpServerBase {
                 int plen = (int)r->prompt_ids.size();
 
                 int rem = plen - r->pos;
-                bool is_tiny = (rem <= chunk);
+                bool is_tiny = (rem <= stop.short_prompt());
                 bool is_leader = (r->cp_shared > 0 && r->pos < r->cp_shared);
                 if (!is_tiny) {
                     if (heavy_chunks_done >= max_heavy_chunks || defer_heavy_for_ttft) { ++idx; continue; }
                     if (has_active_leader() && !is_leader) { ++idx; continue; }
                 }
+                if (!stop.allows(rem, unread_short_tokens())) { ++idx; continue; }
 
-                int prefill_chunk = chunk;
-                if constexpr (requires(const ModelT& m) { m.prefill_mega_chunk_size(); }) {
-                    prefill_chunk = std::max(chunk, model_.prefill_mega_chunk_size());
-                }
+                const int prefill_chunk = stop.chunk();
                 int p = r->pos;
                 int next_cp = (r->cp_idx < r->cp_positions.size()) ? r->cp_positions[r->cp_idx] : 0;
                 int min_suffix_rows = 0;
@@ -1060,6 +1075,7 @@ class OpenAIServer : public HttpServerBase {
                         r->dspark_ready = slot_dspark_valid[r->slot_id];
                     }
                 }
+                stop.read(n);
                 p += n;
                 r->pos = p;
                 publish_slot(r);
@@ -1112,6 +1128,7 @@ class OpenAIServer : public HttpServerBase {
                     r->push_token(first_tok);
                     publish_slot(r);
                     defer_heavy_for_ttft = true;
+                    stop.slot_writes();
                     if (tok_.is_stop_token(first_tok) || r->generated >= r->max_tokens) {
                         r->mark_done();
                         release_slot(r->slot_id);
@@ -1143,7 +1160,7 @@ class OpenAIServer : public HttpServerBase {
                 has_pending = !pending_.empty();
             }
             if (dec_indices.empty()) continue;
-            if (has_pending && (int)active.size() < max_slots && !has_active_leader() && !defer_heavy_for_ttft) {
+            if (has_pending && (int)active.size() < max_slots && !has_active_leader() && !defer_heavy_for_ttft && !stop.limited()) {
                 continue;
             }
 
