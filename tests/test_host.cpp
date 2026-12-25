@@ -34452,7 +34452,7 @@ int main(int argc, char** argv) {
         slow_m->draft_k = 4;
         slow_m->dflash2_dir = "mock_df2";
         slow_m->accept_depth = 0;
-        slow_m->tree_sleep_ms = 25;
+        slow_m->tree_sleep_ms = 150;
         slow_m->t1_sleep_ms = 3;
 
         const int slow_port = cov::start_server<TreeDf2GuardServerModel>([&](int p) {
@@ -37803,7 +37803,13 @@ int main(int argc, char** argv) {
             EXPECT_TRUE(client.await_or_fallback(seq, out.data(), 500));
             EXPECT_EQ(out[0], static_cast<uint16_t>(0x3F85u));
 
-            std::this_thread::sleep_for(std::chrono::milliseconds(130));
+            const auto wait_for_drops = [&](uint64_t want) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (client.snapshot_telemetry().totals.hedge_dedup_drops < want && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            };
+            wait_for_drops(1u);
             const auto snap = client.snapshot_telemetry();
             EXPECT_EQ(snap.totals.hedge_sends, 1u);
             EXPECT_EQ(snap.totals.hedge_wins, 1u);
@@ -37813,7 +37819,7 @@ int main(int argc, char** argv) {
 
             std::fill(out.begin(), out.end(), 0u);
             uint64_t seq_pre = client.submit_async(3, T, K, act.data(), ids.data(), wts.data());
-            std::this_thread::sleep_for(std::chrono::milliseconds(140));
+            wait_for_drops(2u);
             EXPECT_TRUE(client.await_or_fallback(seq_pre, out.data(), 500));
             EXPECT_EQ(out[0], static_cast<uint16_t>(0x3F85u));
 
@@ -41995,7 +42001,8 @@ int main(int argc, char** argv) {
         std::vector<int32_t> inputs(B);
         for (int i = 0; i < B; ++i) inputs[(size_t)i] = 100 + i * 7;
 
-        auto run_sim = [&](int req_mb, std::vector<int32_t>& out_tokens, ink::PpWanTelemetry* telem, double& elapsed_ms) {
+        auto run_sim = [&](int req_mb, std::vector<int32_t>& out_tokens, ink::PpWanTelemetry* telem, bool& overlapped) {
+            std::array<std::chrono::steady_clock::time_point, 2> upstream_start{}, downstream_end{};
             out_tokens.assign(B, -1);
             auto plan = ink::plan_pp_microbatches(B, req_mb, true);
             std::vector<int32_t> stage0_buf(B, 0);
@@ -42003,11 +42010,10 @@ int main(int argc, char** argv) {
             std::vector<std::vector<int32_t>> mb_results(2);
             std::mutex downstream_mu;
 
-            auto t0 = std::chrono::steady_clock::now();
             bool ok = ink::execute_pp_microbatch_pipeline(
                 plan,
                 [&](int mb_idx, const ink::PpMicrobatchSlice& sl) -> bool {
-                    (void)mb_idx;
+                    upstream_start[(size_t)mb_idx] = std::chrono::steady_clock::now();
                     std::this_thread::sleep_for(std::chrono::milliseconds(sl.count * 10));
                     for (int i = 0; i < sl.count; ++i) {
                         stage0_buf[(size_t)(sl.offset + i)] = inputs[(size_t)(sl.offset + i)] * 3 + 1;
@@ -42023,6 +42029,7 @@ int main(int argc, char** argv) {
                         for (int i = 0; i < sl.count; ++i) {
                             mb_results[(size_t)mb_idx][(size_t)i] = stage0_buf[(size_t)(sl.offset + i)] ^ 0x5A;
                         }
+                        downstream_end[(size_t)mb_idx] = std::chrono::steady_clock::now();
                     });
                     return true;
                 },
@@ -42037,21 +42044,22 @@ int main(int argc, char** argv) {
             for (auto& w : workers) {
                 if (w.joinable()) w.join();
             }
-            elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            overlapped = plan.num_microbatches == 2 && upstream_start[1] < downstream_end[0];
             return ok;
         };
 
         std::vector<int32_t> out_seq, out_pipe;
-        double ms_seq = 0.0, ms_pipe = 0.0;
+        bool overlap_seq = false, overlap_pipe = false;
         ink::PpWanTelemetry telem;
-        EXPECT_TRUE(run_sim(1, out_seq, nullptr, ms_seq));
-        EXPECT_TRUE(run_sim(2, out_pipe, &telem, ms_pipe));
+        EXPECT_TRUE(run_sim(1, out_seq, nullptr, overlap_seq));
+        EXPECT_TRUE(run_sim(2, out_pipe, &telem, overlap_pipe));
         EXPECT_EQ((int)out_seq.size(), B);
         EXPECT_EQ((int)out_pipe.size(), B);
         for (int i = 0; i < B; ++i) {
             EXPECT_EQ(out_pipe[(size_t)i], out_seq[(size_t)i]);
         }
-        EXPECT_TRUE(ms_pipe < ms_seq);
+        EXPECT_TRUE(!overlap_seq);
+        EXPECT_TRUE(overlap_pipe);
         auto snap = telem.snapshot();
         EXPECT_EQ(snap.pp_microbatch_steps, 1u);
         EXPECT_TRUE(snap.pp_microbatch_overlap_ms > 5.0);
