@@ -2576,14 +2576,15 @@ class OpenAIServer : public HttpServerBase {
         img_counts.reserve(st->images.size());
         for (const auto& img : st->images) img_counts.push_back(img.num_tokens());
         const int reserve_ans = parse_reserve_answer_tokens(req, default_reserve_answer_tokens_);
-        json::Value direct_req;
-        const bool direct = tok_.chat_template == Tokenizer::ChatTemplate::Hy4Flash &&
-            Tokenizer::hy4_flash_skips_short_thinking(req, st->max_tokens, reserve_ans);
-        if (direct) {
-            direct_req = req;
+        const std::vector<int>* counts = img_counts.empty() ? nullptr : &img_counts;
+        if (tok_.chat_template == Tokenizer::ChatTemplate::Hy4Flash &&
+            Tokenizer::hy4_flash_skips_short_thinking(req, st->max_tokens, reserve_ans)) {
+            json::Value direct_req = req;
             direct_req.obj["reasoning_effort"] = json::parse("\"no_think\"");
+            st->prompt_ids = tok_.encode_chat(direct_req, counts);
+        } else {
+            st->prompt_ids = tok_.encode_chat(req, counts);
         }
-        st->prompt_ids = tok_.encode_chat(direct ? direct_req : req, img_counts.empty() ? nullptr : &img_counts);
         st->think_tracker.configure(
             tok_.thinking_id, tok_.thinking_end_id, tok_.end_message_id,
             tok_.prompt_opens_thinking(st->prompt_ids));
