@@ -729,7 +729,8 @@ void test_fitq2_latent_moe() {
     const float limit = 10.0f;
     const uint32_t K_top = 16u;
     for (const Shape& s : {Shape{"hy4_fitq2_latent_moe_decode_clamped_swiglu_parity", 1u, 1536u, 16u},
-                           Shape{"hy4_fitq2_latent_moe_prefill_clamped_swiglu_parity", 20u, 512u, 24u}}) {
+                           Shape{"hy4_fitq2_latent_moe_prefill_clamped_swiglu_parity", 20u, 512u, 24u},
+                           Shape{"hy4_fitq2_latent_moe_chunk_clamped_swiglu_parity", 150u, 512u, 19u}}) {
         const uint32_t inter = s.D;
         std::vector<ink::Qwen4FitqExpertDesc> descs(s.E);
         std::vector<uint32_t> gst, dst, gsign, dsign;
@@ -817,7 +818,7 @@ void test_fitq2_latent_moe() {
         if (s.T < 16u) continue;
         const std::vector<float> want = In::widen(out.get());
         bool same = true;
-        for (const uint32_t rows : {1u, 2u, 5u, 8u, 9u, 16u}) {
+        for (const uint32_t rows : {1u, 2u, 5u, 8u, 9u, 16u, 32u, 33u, 64u}) {
             for (uint32_t t0 = 0; t0 < s.T; t0 += rows) {
                 const uint32_t n = std::min(rows, s.T - t0);
                 Buf<Bf16> part(static_cast<size_t>(n) * s.D);
@@ -828,7 +829,7 @@ void test_fitq2_latent_moe() {
                 same = same && std::equal(got.begin(), got.end(), want.begin() + static_cast<size_t>(t0) * s.D);
             }
         }
-        check("hy4_fitq2_latent_moe_rows_have_the_same_bits_for_every_batch_size", same);
+        check(s.T > 32u ? "hy4_fitq2_latent_moe_chunk_has_the_bits_of_smaller_batches" : "hy4_fitq2_latent_moe_rows_have_the_same_bits_for_every_batch_size", same);
     }
 }
 

@@ -382,9 +382,65 @@ void dispatch_rows(uint32_t code_id, const RowsArgs& a, hipStream_t stream) {
     }
 }
 
+/** Rotates BF16 rows in blocks of 128 channels, or copies them when `rotate` is false, and rounds the result to BF16. */
+__global__ __launch_bounds__(32) void rotate_rows_bf16_kernel(const Bf16* x, const uint32_t* signs, Bf16* y, uint32_t K, bool rotate) {
+    const uint32_t k = blockIdx.x * 128u + threadIdx.x * 4u;
+    if (k >= K) return;
+    const size_t at = static_cast<size_t>(blockIdx.y) * K + k;
+    float v[4];
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        v[i] = bf16_at(x + at + i);
+        if (rocm_quant::read_sign_bit(signs, k + i)) v[i] = -v[i];
+    }
+    if (rotate) {
+        rocm_quant::fwht_wave32_4x(v[0], v[1], v[2], v[3]);
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) v[i] *= rocm_quant::kInvSqrt128;
+    }
+    *reinterpret_cast<uint2*>(y + at) = make_uint2(bf16_bits(v[0]) | (bf16_bits(v[1]) << 16), bf16_bits(v[2]) | (bf16_bits(v[3]) << 16));
+}
+
+/** Clamped SwiGLU of one slot's gate and up halves, rotated for the expert's down projection and rounded to BF16. */
+__global__ __launch_bounds__(32) void expert_act_kernel(
+    const float* gu, const int32_t* ids, const ink::Qwen4FitqExpertDesc* descs, const uint32_t* signs, Bf16* act, uint32_t inter,
+    bool rotate, float limit) {
+    const uint32_t k = blockIdx.x * 128u + threadIdx.x * 4u;
+    const uint32_t slot = blockIdx.y;
+    if (k >= inter) return;
+    uint2* out = reinterpret_cast<uint2*>(act + static_cast<size_t>(slot) * inter + k);
+    if (ids[slot] < 0) {
+        *out = make_uint2(0u, 0u);
+        return;
+    }
+    const uint32_t* sign = rotate && signs != nullptr ? signs + descs[ids[slot]].dn_isigns_off : nullptr;
+    const float* row = gu + static_cast<size_t>(slot) * 2u * inter + k;
+    const float4 gate = *reinterpret_cast<const float4*>(row);
+    const float4 up = *reinterpret_cast<const float4*>(row + inter);
+    float v[4] = {gate.x, gate.y, gate.z, gate.w};
+    const float u[4] = {up.x, up.y, up.z, up.w};
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        float g = v[i];
+        float w = u[i];
+        if (limit > 0.0f) {
+            g = fminf(g, limit);
+            w = fminf(fmaxf(w, -limit), limit);
+        }
+        v[i] = (g / (1.0f + expf(-g))) * w;
+        if (rocm_quant::read_sign_bit(sign, k + i)) v[i] = -v[i];
+    }
+    if (rotate) {
+        rocm_quant::fwht_wave32_4x(v[0], v[1], v[2], v[3]);
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) v[i] *= rocm_quant::kInvSqrt128;
+    }
+    *out = make_uint2(bf16_bits(v[0]) | (bf16_bits(v[1]) << 16), bf16_bits(v[2]) | (bf16_bits(v[3]) << 16));
+}
+
 /** Arguments of one grouped expert projection; every work tile holds up to `kBlocks * 16` slots of one expert. */
 struct ExpertArgs {
-    const float* x = nullptr;
+    const Bf16* x = nullptr;
     const int32_t* slots = nullptr;
     const int32_t* tile_expert = nullptr;
     const uint32_t* tile_first = nullptr;
@@ -398,24 +454,9 @@ struct ExpertArgs {
     bool down = false;
 };
 
-/** Loads 16 floats rounded to BF16. */
-__device__ __forceinline__ Bf16x16 load_rounded16(const float* p) {
-    const uint4* q = reinterpret_cast<const uint4*>(p);
-    struct Row {
-        uint32_t v[8];
-    } r;
-#pragma unroll
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        const uint4 u = q[i];
-        r.v[2u * i] = bf16_bits(__uint_as_float(u.x)) | (bf16_bits(__uint_as_float(u.y)) << 16);
-        r.v[2u * i + 1u] = bf16_bits(__uint_as_float(u.z)) | (bf16_bits(__uint_as_float(u.w)) << 16);
-    }
-    return __builtin_bit_cast(Bf16x16, r);
-}
-
 template <typename Decoder, uint32_t kBlocks, uint32_t kColumns>
 __device__ __forceinline__ void expert_rows(
-    const ExpertArgs& a, const uint32_t* streams, float centre, const float* const (&x)[kBlocks],
+    const ExpertArgs& a, const uint32_t* streams, float centre, const Bf16* const (&x)[kBlocks],
     uint32_t blocks, F32x8 (&acc)[kBlocks][kColumns]) {
     const uint32_t tiles_n = a.N >> 4u;
     const uint32_t tiles_k = a.K >> 4u;
@@ -425,7 +466,7 @@ __device__ __forceinline__ void expert_rows(
         Bf16x16 xs[kBlocks] = {};
 #pragma unroll
         for (uint32_t b = 0u; b < kBlocks; ++b) {
-            if (x[b] != nullptr) xs[b] = load_rounded16(x[b] + static_cast<size_t>(tk) * 16u);
+            if (x[b] != nullptr) xs[b] = load_bf16x16(x[b] + static_cast<size_t>(tk) * 16u, 16u);
         }
         Bf16x16 w[kColumns];
         weights.next(centre, w);
@@ -451,7 +492,7 @@ __global__ __launch_bounds__(32) void fitq2_expert_kernel(const ExpertArgs a) {
     const uint32_t code = a.down ? d.dn_code_id : d.gu_code_id;
     const float centre = a.down ? d.dn_centre : d.gu_centre;
     const uint32_t* streams = a.streams + (a.down ? d.dn_streams_off : d.gu_streams_off);
-    const float* x[kBlocks];
+    const Bf16* x[kBlocks];
 #pragma unroll
     for (uint32_t b = 0u; b < kBlocks; ++b) {
         const uint32_t m = 16u * b + row;
@@ -543,13 +584,18 @@ void launch_hy4_fitq2_latent_moe_bf16(
     const bool wide = T > 16u;
     const uint32_t rows = wide ? 32u : 16u;
     const uint32_t max_tiles = std::min(slots, slots / rows + 512u);
-    rocm_quant::launch_fwht_rot_bf16_to_f32(x, gu_isigns, x_rot, T, D, gu_rot_in, stream);
+    if ((gu_rot_in != 128u && gu_rot_in > 1u) || (dn_rot_in != 128u && dn_rot_in > 1u) || (inter & 3u) != 0u || (D & 3u) != 0u) {
+        throw std::invalid_argument("Hy4Flash ROCm: unsupported expert shape");
+    }
+    auto* x_rows = reinterpret_cast<Bf16*>(x_rot);
+    auto* act_rows = reinterpret_cast<Bf16*>(act_rot);
+    hipLaunchKernelGGL(rotate_rows_bf16_kernel, dim3((D + 127u) >> 7u, T), 32, 0, stream, x, gu_isigns, x_rows, D, gu_rot_in == 128u);
     hipLaunchKernelGGL(
         rocm_quant::quant_moe_group_slots_kernel, dim3(1u), dim3(256u), 0, stream, ids, g->sorted_slots, g->tile_e, g->tile_off,
         g->tile_cnt, g->n_work_tiles, slots, rows);
     stage("moe_group");
     ExpertArgs a;
-    a.x = x_rot;
+    a.x = x_rows;
     a.slots = g->sorted_slots;
     a.tile_expert = g->tile_e;
     a.tile_first = g->tile_off;
@@ -565,11 +611,10 @@ void launch_hy4_fitq2_latent_moe_bf16(
     launch_expert_rows(a, max_tiles, wide, stream);
     stage("moe_gate_up");
     hipLaunchKernelGGL(
-        (rocm_quant::quant_moe_mid_fast_kernel<ink::Qwen4FitqExpertDesc>), dim3(slots), dim3(256u),
-        static_cast<size_t>(inter * 2u) * sizeof(float), stream, gu_tilde, ids, descs, nullptr, dn_isigns, act_rot, slots, inter,
-        1u, dn_rot_in, swiglu_limit);
+        expert_act_kernel, dim3((inter + 127u) >> 7u, slots), 32, 0, stream, gu_tilde, ids, descs, dn_isigns, act_rows, inter,
+        dn_rot_in == 128u, swiglu_limit);
     stage("moe_act");
-    a.x = act_rot;
+    a.x = act_rows;
     a.streams = dn_streams;
     a.srow = dn_srow_f16;
     a.y = dn_tilde;

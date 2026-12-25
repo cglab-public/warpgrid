@@ -195,6 +195,7 @@ bool hy4_fitq2_expert_code(uint32_t code_id);
 /**
  * Runs routed FITQ2 experts with fused `gate_up_proj` and clamped SwiGLU over latent rows `[T, D]`. A row gets the same
  * bits for every `T`.
+ * `x_rot[T, D]` and `act_rot[T * K_top, inter]` hold BF16 rows; the float pointers only fix their capacity.
  */
 void launch_hy4_fitq2_latent_moe_bf16(
     const __hip_bfloat16* x, const int32_t* ids, const float* weights, const ink::Qwen4FitqExpertDesc* descs,
