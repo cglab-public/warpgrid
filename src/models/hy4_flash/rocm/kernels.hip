@@ -1052,6 +1052,10 @@ void launch_attention(
         launch_fused_attention<4u, 2u>(a, sink, scores_floats, softmax_scale, stream, stage);
         return;
     }
+    if (a.Q == 0u && a.n_keys <= kMaxWaves * 64u) {
+        launch_fused_attention<4u, 8u>(a, sink, scores_floats, softmax_scale, stream, stage);
+        return;
+    }
     if (a.Q == 0u && a.n_keys <= kMaxWaves * 128u) {
         launch_fused_attention<8u, 8u>(a, sink, scores_floats, softmax_scale, stream, stage);
         return;
