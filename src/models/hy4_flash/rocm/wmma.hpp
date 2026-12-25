@@ -162,6 +162,12 @@ __device__ __forceinline__ float wave_max(float v) {
     return v;
 }
 
+__device__ __forceinline__ float half_wave_max(float v) {
+#pragma unroll
+    for (int d = 8; d > 0; d >>= 1) v = fmaxf(v, __shfl_xor(v, d, 32));
+    return v;
+}
+
 /**
  * Multiplies the rows of `kWaves` waves by one tile of `kColumns * 16` weight rows that is read from memory once. Each wave loads every
  * `kWaves`-th block of 16 input channels into `s_w` and multiplies its own rows by all of them; the sums have the bits of separate waves.

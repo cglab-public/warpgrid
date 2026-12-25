@@ -330,7 +330,9 @@ void launch_shared_rows(const RowsArgs& a, hipStream_t stream) {
 
 template <typename Decoder, uint32_t kParts>
 void launch_parts(const RowsArgs& a, hipStream_t stream) {
-    if (a.M > 32u && (a.N & 63u) == 0u) {
+    if (a.M > 128u && (a.N & 63u) == 0u) {
+        launch_shared_rows<Decoder, 8u, 2u, 4u, kParts>(a, stream);
+    } else if (a.M > 32u && (a.N & 63u) == 0u) {
         launch_shared_rows<Decoder, 4u, 2u, 4u, kParts>(a, stream);
     } else if (a.M > 16u && (a.N & 63u) == 0u) {
         hipLaunchKernelGGL(

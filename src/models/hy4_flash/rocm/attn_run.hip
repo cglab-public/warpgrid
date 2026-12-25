@@ -175,6 +175,167 @@ __global__ __launch_bounds__(kRunHeads * 32) void run_value_kernel(const RunArgs
     }
 }
 
+/** Rows, waves and tiles of 16 keys per wave of `run_window_kernel`, and the most keys and value channels that fit in one group. */
+constexpr uint32_t kWindowRows = 32u;
+constexpr uint32_t kWindowWaves = 8u;
+constexpr uint32_t kWindowKeyTiles = 5u;
+constexpr uint32_t kWindowKeys = 16u * kWindowKeyTiles * kWindowWaves;
+constexpr uint32_t kWindowChannels = 64u * kWindowWaves;
+
+/**
+ * Does the work of the three kernels above for up to 32 rows of one head and gives the same bits. The scores stay in registers and the
+ * weights in shared memory, so the rows of a group may see at most `kWindowKeys` keys together.
+ */
+__global__ __launch_bounds__(kWindowWaves * 32) void run_window_kernel(const RunArgs a) {
+    constexpr uint32_t kBlocks = kWindowRows / 16u;
+    constexpr uint32_t kColumns = 4u;
+    __shared__ uint4 s_weights[kWindowRows][kWindowKeys / 8u];
+    __shared__ uint64_t s_sum[kWindowWaves][kWindowRows];
+    float (*s_peak)[kWindowRows] = reinterpret_cast<float (*)[kWindowRows]>(s_sum);
+    const uint32_t row = threadIdx.x & 15u;
+    const uint32_t half = (threadIdx.x >> 4u) & 1u;
+    const uint32_t wave = threadIdx.x >> 5u;
+    const uint32_t h = blockIdx.x;
+    const uint32_t r0 = blockIdx.y * kWindowRows;
+    const uint32_t rows = min(kWindowRows, a.T - r0);
+    const uint32_t stride = a.kv_rank + a.rope_dim;
+    const int32_t pos = a.run_pos + static_cast<int32_t>(r0);
+    const int32_t key_pos = max(0, pos + 1 - a.window) & ~15;
+    const uint32_t first_key = static_cast<uint32_t>(key_pos - a.key_pos);
+    const uint32_t n_keys = (static_cast<uint32_t>(pos - key_pos) + rows + 15u) & ~15u;
+    const uint32_t n0 = wave * 16u * kWindowKeyTiles;
+    const auto visible = [&](uint32_t r, uint32_t n) {
+        const int32_t at = key_pos + static_cast<int32_t>(n);
+        return r < rows && at <= pos + static_cast<int32_t>(r) && at > pos + static_cast<int32_t>(r) - a.window;
+    };
+    const Bf16* q = a.q + (static_cast<size_t>(h) * a.T + r0) * stride;
+    const Bf16* keys = a.k.keys + static_cast<size_t>(first_key) * stride;
+    uint32_t row_at[kBlocks];
+#pragma unroll
+    for (uint32_t i = 0u; i < kBlocks; ++i) row_at[i] = min(16u * i + row, rows - 1u) * stride * 2u;
+    F32x8 score[kBlocks][kWindowKeyTiles] = {};
+    for (uint32_t d = 0u; d < stride; d += 16u) {
+        if (d == a.kv_rank) {
+#pragma unroll
+            for (uint32_t j = 0u; j < kWindowKeyTiles; ++j) {
+                const uint32_t n = n0 + 16u * j + row;
+                const float ratio = n < n_keys ? a.k.ratio[first_key + n] : 0.0f;
+#pragma unroll
+                for (uint32_t i = 0u; i < kBlocks; ++i) score[i][j] *= ratio;
+            }
+        }
+        Bf16x16 x[kBlocks];
+#pragma unroll
+        for (uint32_t i = 0u; i < kBlocks; ++i) x[i] = load_row16<Bf16x16>(q + d, row_at[i]);
+#pragma unroll
+        for (uint32_t j = 0u; j < kWindowKeyTiles; ++j) {
+            const uint32_t n = n0 + 16u * j;
+            if (n >= n_keys) break;
+            const Bf16x16 w = load_row16<Bf16x16>(keys + d, (n + row) * stride * 2u);
+#pragma unroll
+            for (uint32_t i = 0u; i < kBlocks; ++i) score[i][j] = wmma16(x[i], w, score[i][j]);
+        }
+    }
+#pragma unroll
+    for (uint32_t j = 0u; j < kWindowKeyTiles; ++j) {
+        const uint32_t n = n0 + 16u * j + row;
+        const float scale = n < n_keys ? a.k.scale[first_key + n] : 0.0f;
+#pragma unroll
+        for (uint32_t i = 0u; i < kBlocks; ++i) score[i][j] *= scale;
+    }
+#pragma unroll
+    for (uint32_t i = 0u; i < kBlocks; ++i) {
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t r = 16u * i + 2u * e + half;
+            float peak = -INFINITY;
+#pragma unroll
+            for (uint32_t j = 0u; j < kWindowKeyTiles; ++j) {
+                if (visible(r, n0 + 16u * j + row)) peak = fmaxf(peak, score[i][j][e] * a.softmax_scale);
+            }
+            peak = half_wave_max(peak);
+            if (row == 0u) s_peak[wave][r] = peak;
+        }
+    }
+    __syncthreads();
+    const float base = a.sink != nullptr ? a.sink[h] : -INFINITY;
+    float peak[kBlocks][8];
+#pragma unroll
+    for (uint32_t i = 0u; i < kBlocks; ++i) {
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            peak[i][e] = fmaxf(base, half_wave_max(row < kWindowWaves ? s_peak[row][16u * i + 2u * e + half] : -INFINITY));
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (uint32_t i = 0u; i < kBlocks; ++i) {
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t r = 16u * i + 2u * e + half;
+            uint64_t sum = 0u;
+#pragma unroll
+            for (uint32_t j = 0u; j < kWindowKeyTiles; ++j) {
+                score[i][j][e] = visible(r, n0 + 16u * j + row) ? softmax_term(score[i][j][e], a.softmax_scale, peak[i][e]) : 0.0f;
+                sum += softmax_fixed(score[i][j][e]);
+            }
+            sum = wave_sum_fixed<8>(sum);
+            if (row == 0u) s_sum[wave][r] = sum;
+        }
+    }
+    __syncthreads();
+    float latent[kWindowKeyTiles];
+#pragma unroll
+    for (uint32_t j = 0u; j < kWindowKeyTiles; ++j) {
+        const uint32_t n = n0 + 16u * j + row;
+        latent[j] = n < n_keys ? a.k.latent[first_key + n] : 0.0f;
+    }
+#pragma unroll
+    for (uint32_t i = 0u; i < kBlocks; ++i) {
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t r = 16u * i + 2u * e + half;
+            const uint64_t sum = wave_sum_fixed<8>(row < kWindowWaves ? s_sum[row][r] : uint64_t{0});
+            const float inv = 1.0f / softmax_total(sum, a.sink != nullptr ? expf(base - peak[i][e]) : 0.0f);
+            uint16_t* weights = reinterpret_cast<uint16_t*>(s_weights[r]);
+#pragma unroll
+            for (uint32_t j = 0u; j < kWindowKeyTiles; ++j) {
+                weights[n0 + 16u * j + row] = static_cast<uint16_t>(bf16_bits(score[i][j][e] * inv * latent[j]));
+            }
+        }
+    }
+    __syncthreads();
+    const uint32_t d0 = wave * 16u * kColumns;
+    if (d0 >= a.kv_rank) return;
+    const Bf16* values = a.k.values + static_cast<size_t>(d0) * a.k.n + first_key;
+    F32x8 acc[kBlocks][kColumns] = {};
+    for (uint32_t n = 0u; n < n_keys; n += 16u) {
+        Bf16x16 x[kBlocks];
+#pragma unroll
+        for (uint32_t i = 0u; i < kBlocks; ++i) {
+            const uint4* from = s_weights[16u * i + row] + n / 8u;
+            x[i] = __builtin_bit_cast(Bf16x16, (RowWords{from[0], from[1]}));
+        }
+#pragma unroll
+        for (uint32_t j = 0u; j < kColumns; ++j) {
+            const Bf16x16 w = load_row16<Bf16x16>(values + n, (16u * j + row) * a.k.n * 2u);
+#pragma unroll
+            for (uint32_t i = 0u; i < kBlocks; ++i) acc[i][j] = wmma16(x[i], w, acc[i][j]);
+        }
+    }
+#pragma unroll
+    for (uint32_t i = 0u; i < kBlocks; ++i) {
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t r = 16u * i + 2u * e + half;
+            if (r >= rows) break;
+            Bf16* y = a.out + static_cast<size_t>(r0 + r) * a.ld_out + h * a.kv_rank + d0 + row;
+#pragma unroll
+            for (uint32_t j = 0u; j < kColumns; ++j) store_bf16(y + 16u * j, acc[i][j][e]);
+        }
+    }
+}
+
 }
 
 namespace {
@@ -224,6 +385,13 @@ void launch_hy4_mla_attn_run(
         run_unpack_kernel, dim3(a.k.n), 32, 0, stream, d_view, a.k, static_cast<uint32_t>(key0), static_cast<uint32_t>(count),
         a.kv_rank, a.rope_dim);
     stage("attn_unpack");
+    if (sliding_window > 0 && static_cast<uint32_t>(sliding_window) + kWindowRows + 14u <= kWindowKeys && a.kv_rank <= kWindowChannels) {
+        a.key_pos = key0;
+        hipLaunchKernelGGL(
+            run_window_kernel, dim3(a.heads, (a.T + kWindowRows - 1u) / kWindowRows), kWindowWaves * 32u, 0, stream, a);
+        stage("run_window");
+        return;
+    }
     for (uint32_t r = 0u; r < a.T; r += a.rows) {
         a.first_row = r;
         a.key_pos = first_key_of(run_pos + static_cast<int>(r));

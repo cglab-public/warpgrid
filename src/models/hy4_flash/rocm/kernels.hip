@@ -193,7 +193,9 @@ template <typename XT, typename WT>
 void launch_gemm(const GemmArgs& a, hipStream_t stream) {
     if (a.M == 0u || a.N == 0u || a.K == 0u) return;
     if constexpr (std::is_same_v<XT, Bf16> && std::is_same_v<WT, Bf16>) {
-        if (a.M > 32u && a.K % 16u == 0u && a.N % 64u == 0u) return launch_shared_gemm<4u, 2u, 4u, false>(a, stream);
+        const bool shared = a.K % 16u == 0u && a.N % 64u == 0u;
+        if (shared && a.M > 128u) return launch_shared_gemm<8u, 2u, 4u, false>(a, stream);
+        if (shared && a.M > 32u) return launch_shared_gemm<4u, 2u, 4u, false>(a, stream);
     }
     if (a.M <= 16u) {
         hipLaunchKernelGGL((gemm_kernel<XT, WT, 1u, 1u>), dim3(blocks_of(a.N, 16u), 1u, a.batch), 32, 0, stream, a);
@@ -729,12 +731,6 @@ __device__ __forceinline__ Bf16x16 raise_bf16(Bf16x16 x) {
 #pragma unroll
     for (uint32_t i = 0u; i < 8u; ++i) r.v[i] += (kRaiseBits << 23u) | (kRaiseBits << 7u);
     return __builtin_bit_cast(Bf16x16, r);
-}
-
-__device__ __forceinline__ float half_wave_max(float v) {
-#pragma unroll
-    for (int d = 8; d > 0; d >>= 1) v = fmaxf(v, __shfl_xor(v, d, 32));
-    return v;
 }
 
 /** Storage row of the `i`-th key that row `t` at position `pos` attends, or `kAbsentKey`. */
