@@ -4,6 +4,7 @@
 #include "models/hy4_flash/batch_plan.hpp"
 #include "models/hy4_flash/config.hpp"
 #include "models/hy4_flash/dfly_config.hpp"
+#include "models/hy4_flash/metal/load_checks.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <functional>
@@ -99,7 +100,7 @@ public:
     bool spec_seed_history(int, const int32_t*, int) { return false; }
     void spec_seed_history(int, const std::vector<int32_t>&) {}
     int effective_batch_draft_k(int B, int k, bool = false) const noexcept {
-        return dfly_active() ? hy4_flash_batch::packed_draft_k(B, std::min(k, draft_k)) : 0;
+        return dfly_active() ? hy4_metal::batch_draft_k(B, std::min(k, draft_k)) : 0;
     }
     bool drafts_all_slots_together() const noexcept { return dfly_active(); }
     ElasticDecodePolicy elastic_decode_policy() const {

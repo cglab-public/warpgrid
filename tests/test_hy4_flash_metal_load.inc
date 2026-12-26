@@ -54,3 +54,20 @@ static void test_hy4_flash_metal_rejects_unsupported_sizes() {
     EXPECT_TRUE(refused(vision([](Vision& c) { c.hidden = 512; c.heads = 8; }), "merged tower width"));
     EXPECT_TRUE(refused(vision([](Vision& c) { c.heads = 8; }), "vision heads"));
 }
+
+/** Metal drafting runs only for a single active slot and cleanly transitions across concurrency changes. */
+static void test_hy4_flash_metal_batch_draft_k_skips_multi_slot() {
+    EXPECT_EQ(ink::hy4_metal::batch_draft_k(1, 3), 3);
+    EXPECT_EQ(ink::hy4_metal::batch_draft_k(1, 5), 5);
+    EXPECT_EQ(ink::hy4_metal::batch_draft_k(1, 32), ink::hy4_flash_batch::kMaxRows - 1);
+    EXPECT_EQ(ink::hy4_metal::batch_draft_k(2, 3), 0);
+    EXPECT_EQ(ink::hy4_metal::batch_draft_k(4, 3), 0);
+    EXPECT_EQ(ink::hy4_metal::batch_draft_k(8, 3), 0);
+    EXPECT_EQ(ink::hy4_metal::batch_draft_k(0, 3), 0);
+    EXPECT_EQ(ink::hy4_metal::batch_draft_k(1, 0), 0);
+    const std::vector<int> seq_b = {1, 2, 4, 2, 1, 3, 1};
+    const std::vector<int> want = {3, 0, 0, 0, 3, 0, 3};
+    for (size_t i = 0; i < seq_b.size(); ++i) {
+        EXPECT_EQ(ink::hy4_metal::batch_draft_k(seq_b[i], 3), want[i]);
+    }
+}
