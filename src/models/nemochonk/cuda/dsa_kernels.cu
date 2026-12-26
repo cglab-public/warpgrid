@@ -173,7 +173,7 @@ __global__ void nemochonk_indexer_k_norm_cache_write_kernel(
     int block_table_stride) {
     int t = blockIdx.x;
     int lane = threadIdx.x;
-    int pos = d_slots ? d_pos[t] : ((d_pos ? d_pos[0] : start_pos) + t);
+    int pos = (d_slots && d_pos) ? d_pos[t] : ((d_pos ? d_pos[0] : start_pos) + t);
     const int32_t* bt = nc_block_table_for(block_tables, block_table_stride, d_slots, t);
     uint8_t* base_cache = (block_tables || !d_slots) ? k_cache : k_cache_ptrs[d_slots[t]];
 
@@ -248,7 +248,7 @@ __global__ void nemochonk_indexer_score_warp_kernel(
     int block_table_stride) {
     int t = blockIdx.y;
     int base_pos = d_pos ? d_pos[0] : start_pos;
-    int pos = d_slots ? d_pos[t] : (base_pos + t);
+    int pos = (d_slots && d_pos) ? d_pos[t] : (base_pos + t);
     int scan_len = pos + 1;
     uint32_t amask = 0u;
     int vis_len = scan_len;
@@ -329,7 +329,7 @@ __global__ void nemochonk_indexer_score_kernel(
     int block_table_stride) {
     int t = blockIdx.y;
     int base_pos = d_pos ? d_pos[0] : start_pos;
-    int pos = d_slots ? d_pos[t] : (base_pos + t);
+    int pos = (d_slots && d_pos) ? d_pos[t] : (base_pos + t);
     int scan_len = pos + 1;
     uint32_t amask = 0u;
     int vis_len = scan_len;
@@ -378,7 +378,7 @@ __global__ void nemochonk_indexer_select_topk_kernel(
     const uint32_t* __restrict__ d_tree_ancestor_mask) {
     int t = blockIdx.x;
     int base_pos = d_pos ? d_pos[0] : start_pos;
-    int pos = d_slots ? d_pos[t] : (base_pos + t);
+    int pos = (d_slots && d_pos) ? d_pos[t] : (base_pos + t);
     int scan_len = pos + 1;
     int32_t* out = topk_indices + (int64_t)t * topk;
 
@@ -545,7 +545,7 @@ __global__ void nemochonk_kv_fp8_cache_write_kernel(
     int block_table_stride) {
     int t = blockIdx.x;
     int lane = threadIdx.x;
-    int pos = d_slots ? d_pos[t] : ((d_pos ? d_pos[0] : start_pos) + t);
+    int pos = (d_slots && d_pos) ? d_pos[t] : ((d_pos ? d_pos[0] : start_pos) + t);
     const int32_t* bt = nc_block_table_for(block_tables, block_table_stride, d_slots, t);
     uint8_t* base_cache = (block_tables || !d_slots) ? kv_cache : kv_cache_ptrs[d_slots[t]];
 
