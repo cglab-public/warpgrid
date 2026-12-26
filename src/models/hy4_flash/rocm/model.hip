@@ -2,6 +2,7 @@
 #include "models/hy4_flash/dfly_reference.hpp"
 #include "models/hy4_flash/rocm/load_checks.hpp"
 #include "rocm/kernels_fitq.hpp"
+#include "rocm/quant_skeleton.hpp"
 #include "sampling.hpp"
 #include <algorithm>
 #include <chrono>
@@ -28,10 +29,35 @@ bool profile_requested() {
     return on;
 }
 
+bool graph_disabled() {
+    static const bool off = [] {
+        const char* v = std::getenv("WARPGRID_HY4_NO_GRAPH");
+        return v != nullptr && v[0] == '1';
+    }();
+    return off;
+}
+
+int bucket_keys(int n, int limit) {
+    int b = 128;
+    while (b < n && b < limit) b <<= 1;
+    return std::min(b, limit);
+}
+
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+}
+
+void Hy4FlashModel::destroy_graphs() {
+    for (auto& [_, g] : forward_graphs_) {
+        if (g != nullptr) (void)hipGraphExecDestroy(g);
+    }
+    forward_graphs_.clear();
+    for (auto& [_, g] : draft_graphs_) {
+        if (g != nullptr) (void)hipGraphExecDestroy(g);
+    }
+    draft_graphs_.clear();
 }
 
 void Hy4FlashModel::sync() {
@@ -327,6 +353,16 @@ void Hy4FlashModel::attention_block(int l, Hy4Rows rows, int max_end) {
     const Hy4MlaDims dims = mla_dims(a.heads, cfg.rope_theta_for_layer(l));
     const int topk = cfg.compressed_indexer_candidate_topk;
     linear_norm(a.q_a, T, s_.q_a);
+    const bool fork_gate = capturing_graph_ && a.gate.signs != nullptr && rotated_signs_ == a.gate.signs && a.kv_a.signs == a.gate.signs;
+    if (fork_gate) {
+        hy4_hip_check(hipEventRecord(fork_ev_, stream_), "fork gate");
+        hy4_hip_check(hipStreamWaitEvent(aux_stream_, fork_ev_, 0), "wait fork gate");
+        launch_hy4_fitq2_linear(
+            s_.norm, a.gate.streams, a.gate.srow, a.gate.signs, s_.rot_h, s_.attn_gate, nullptr, static_cast<uint32_t>(T),
+            static_cast<uint32_t>(a.gate.rows), static_cast<uint32_t>(a.gate.cols), a.gate.code_id, a.gate.unit, a.gate.centre,
+            a.gate.rot_in, true, aux_stream_, 0u, dims.ld_v);
+        hy4_hip_check(hipEventRecord(join_ev_, aux_stream_), "join gate");
+    }
     launch_hy4_rmsnorm_bf16(s_.q_a, a.q_a_norm, s_.q_a, T, cfg.q_lora_rank, cfg.rms_norm_eps, stream_);
     linear_norm(a.kv_a, T, s_.kv_a);
     launch_hy4_mla_prep_kv(s_.kv_a, a.kv_a_norm, kv_views_[static_cast<size_t>(l)], rows, dims, stream_);
@@ -341,7 +377,11 @@ void Hy4FlashModel::attention_block(int l, Hy4Rows rows, int max_end) {
     launch_hy4_mla_absorb_and_attn(
         s_.q_b, a.kv_b, s_.q_mla, kv_views_[static_cast<size_t>(l)], a.sink, sparse, s_.run_keys, s_.run_keys_bytes, s_.scores,
         kHy4RocmScoreFloats, s_.attn_lat, rows, run_slot_, run_pos_, dims, window, topk, max_keys, softmax_scale, stream_, stage_hook());
-    linear_norm(a.gate, T, s_.attn_gate, dims.ld_v);
+    if (fork_gate) {
+        hy4_hip_check(hipStreamWaitEvent(stream_, join_ev_, 0), "wait join gate");
+    } else {
+        linear_norm(a.gate, T, s_.attn_gate, dims.ld_v);
+    }
     mark("attn_gate");
     launch_hy4_mla_unabsorb_v_gate(s_.attn_lat, a.kv_b, s_.attn_gate, s_.attn_v, T, dims, stream_);
     mark("attn_unabsorb");
@@ -349,17 +389,53 @@ void Hy4FlashModel::attention_block(int l, Hy4Rows rows, int max_end) {
     mark("attn_o_proj");
 }
 
-void Hy4FlashModel::mlp_block(const Hy4RocmMlp& mlp, int T, Bf16* out) {
+void Hy4FlashModel::mlp_block(const Hy4RocmMlp& mlp, int T, Bf16* out, bool add_to_out) {
     linear_norm(mlp.gate, T, s_.mlp_gate);
     linear_norm(mlp.up, T, s_.mlp_up);
+    if (T <= kHy4RocmPackedRows && mlp.gate.rows <= 9216) {
+        launch_hy4_fitq2_swiglu_down(
+            s_.mlp_gate, s_.mlp_up, mlp.down.streams, mlp.down.srow, mlp.down.signs, s_.rot, out, static_cast<uint32_t>(T),
+            static_cast<uint32_t>(mlp.down.rows), static_cast<uint32_t>(mlp.down.cols), mlp.down.code_id, mlp.down.unit,
+            mlp.down.centre, mlp.down.rot_in, stream_, add_to_out);
+        return;
+    }
     launch_hy4_swiglu_bf16(s_.mlp_gate, s_.mlp_up, s_.mlp_act, static_cast<size_t>(T) * mlp.gate.rows, stream_);
-    linear(mlp.down, s_.mlp_act, T, out);
+    launch_hy4_fitq2_linear(
+        s_.mlp_act, mlp.down.streams, mlp.down.srow, mlp.down.signs, s_.rot, out, nullptr, static_cast<uint32_t>(T),
+        static_cast<uint32_t>(mlp.down.rows), static_cast<uint32_t>(mlp.down.cols), mlp.down.code_id, mlp.down.unit,
+        mlp.down.centre, mlp.down.rot_in, false, stream_, 0u, 0u, add_to_out);
 }
 
 void Hy4FlashModel::moe_block(const Hy4RocmMoe& m, const Hy4RocmMlp& shared, int T) {
     const int E = cfg.n_routed_experts;
     const int K = cfg.num_experts_per_tok;
     const int D = cfg.routed_expert_hidden_size;
+    if (capturing_graph_ && T <= kHy4RocmPackedRows && shared.gate.rows <= 9216) {
+        hy4_hip_check(hipEventRecord(fork_ev_, stream_), "fork moe");
+        hy4_hip_check(hipStreamWaitEvent(aux_stream_, fork_ev_, 0), "wait fork moe");
+        launch_hy4_linear(s_.norm, m.router, nullptr, nullptr, s_.router, T, E, cfg.hidden_size, aux_stream_);
+        launch_hy4_latent_moe_route(
+            s_.router, m.router_bias, s_.moe_ids, s_.moe_weights, T, E, K, cfg.routed_scaling_factor, cfg.norm_topk_prob, aux_stream_);
+        hy4_hip_check(hipEventRecord(join_ev_, aux_stream_), "join moe");
+        linear_norm(m.latent_down, T, s_.latent);
+        linear_norm(shared.gate, T, s_.mlp_gate);
+        linear_norm(shared.up, T, s_.mlp_up);
+        hy4_hip_check(hipStreamWaitEvent(stream_, join_ev_, 0), "wait join moe");
+        launch_hy4_fitq2_latent_moe_bf16(
+            s_.latent, s_.moe_ids, s_.moe_weights, m.descs, m.gu_streams, m.gu_srow, m.gu_signs, m.dn_streams, m.dn_srow, m.dn_signs,
+            s_.rot, s_.expert_act, s_.act_rot, s_.expert_out, s_.mlp_act, static_cast<uint32_t>(T), static_cast<uint32_t>(K),
+            static_cast<uint32_t>(D), static_cast<uint32_t>(cfg.moe_intermediate_size), m.gu_rot_in, m.dn_rot_in, cfg.swiglu_limit,
+            stream_, stage_hook(), m.latent_up.signs, s_.rot, m.latent_up.rot_in);
+        launch_hy4_fitq2_linear(
+            s_.mlp_act, m.latent_up.streams, m.latent_up.srow, m.latent_up.signs, s_.rot, s_.sub_out, nullptr,
+            static_cast<uint32_t>(T), static_cast<uint32_t>(m.latent_up.rows), static_cast<uint32_t>(m.latent_up.cols),
+            m.latent_up.code_id, m.latent_up.unit, m.latent_up.centre, m.latent_up.rot_in, true, stream_);
+        launch_hy4_fitq2_swiglu_down(
+            s_.mlp_gate, s_.mlp_up, shared.down.streams, shared.down.srow, shared.down.signs, s_.rot, s_.sub_out,
+            static_cast<uint32_t>(T), static_cast<uint32_t>(shared.down.rows), static_cast<uint32_t>(shared.down.cols),
+            shared.down.code_id, shared.down.unit, shared.down.centre, shared.down.rot_in, stream_, true);
+        return;
+    }
     launch_hy4_linear(s_.norm, m.router, nullptr, nullptr, s_.router, T, E, cfg.hidden_size, stream_);
     mark("moe_router");
     launch_hy4_latent_moe_route(
@@ -374,8 +450,7 @@ void Hy4FlashModel::moe_block(const Hy4RocmMoe& m, const Hy4RocmMlp& shared, int
         stream_, stage_hook());
     linear(m.latent_up, s_.mlp_act, T, s_.sub_out);
     mark("moe_latent");
-    mlp_block(shared, T, s_.shared_out);
-    launch_hy4_add_bf16(s_.sub_out, s_.shared_out, static_cast<size_t>(T) * cfg.hidden_size, stream_);
+    mlp_block(shared, T, s_.sub_out, true);
     mark("moe_shared");
 }
 
@@ -400,50 +475,106 @@ void Hy4FlashModel::forward_rows(const RowPlan& plan, int first_logit_row) {
     const int max_end = plan.max_end();
     run_slot_ = plan.n_seqs == 1 && T > 16 ? plan.seq_slot[0] : -1;
     run_pos_ = plan.seq_pos[0];
-    const Hy4Rows rows{io_.pos, io_.slot, T, io_.thw};
-    embed_rows(plan);
-    mark("embed");
-    const auto pre = [&](const Hy4RocmHcWeights& w, const Bf16* norm) {
-        launch_hy4_ihc_pre(
-            s_.hc_res, w.fn, w.scale, w.base, s_.h, s_.hc_post, T, hc, H, cfg.hc_magnitude, cfg.hc_eps, cfg.rms_norm_eps, stream_,
-            s_.ld_res);
-        launch_hy4_rmsnorm_bf16(s_.h, norm, s_.norm, T, H, cfg.rms_norm_eps, stream_);
-        rotated_signs_ = nullptr;
-        mark("ihc_pre");
-    };
-    const auto post = [&](const Bf16* norm) {
-        launch_hy4_rmsnorm_ihc_post(s_.sub_out, norm, s_.hc_post, s_.hc_res, T, hc, H, cfg.rms_norm_eps, stream_, s_.ld_res);
-        mark("ihc_post");
-    };
-    int ordinal = 0;
-    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
-        const Hy4RocmLayer& w = layers_[static_cast<size_t>(l)];
-        if (w.engram.present) {
-            engram_block(w.engram, ordinal++, T);
-            mark("engram_gate");
+    bool has_image = false;
+    for (int s = 0; s < plan.n_seqs && !has_image; ++s) {
+        const size_t i = static_cast<size_t>(s);
+        const Hy4RocmSlot& slot = slots_[static_cast<size_t>(plan.seq_slot[i])];
+        for (const auto& span : slot.spans) {
+            if (std::max(plan.seq_pos[i], span.token_start) < std::min(plan.seq_pos[i] + plan.seq_len[i], span.token_start + span.tokens)) {
+                has_image = true;
+                break;
+            }
         }
-        pre(w.hc_attn, w.attn.input_norm);
-        attention_block(l, rows, max_end);
-        post(w.attn.post_proj_norm);
-        pre(w.hc_mlp, w.attn.post_norm);
-        if (w.dense) {
-            mlp_block(w.mlp, T, s_.sub_out);
-            mark("dense_mlp");
-        } else {
-            moe_block(w.moe, w.mlp, T);
-        }
-        post(w.mlp_norm);
     }
-    const int n = T - first_logit_row;
-    if (n <= 0) return;
-    const size_t off = static_cast<size_t>(first_logit_row) * static_cast<size_t>(H);
-    launch_hy4_ihc_head(
-        s_.hc_res + static_cast<size_t>(first_logit_row) * s_.ld_res, hc_head_.fn, hc_head_.scale, hc_head_.base, s_.h, n, hc, H, cfg.hc_eps,
-        cfg.rms_norm_eps, stream_, s_.ld_res);
-    launch_hy4_rmsnorm_bf16(s_.h, final_norm_, s_.norm + off, n, H, cfg.rms_norm_eps, stream_);
-    linear(lm_head_, s_.norm + off, n, nullptr, io_.logits);
-    launch_hy4_argmax(io_.logits, io_.argmax, n, cfg.vocab_size, stream_);
-    mark("head");
+    const bool can_graph =
+        use_hip_graph_ && !graph_disabled() && !profile_stages && !profile_requested() && T <= kHy4RocmPackedRows && first_logit_row == 0 && !has_image;
+    const int topk = cfg.compressed_indexer_candidate_topk;
+    const int R = cfg.compressed_indexer_compress_ratio;
+    int eff_max_end = max_end;
+    if (can_graph) {
+        if (max_end <= topk) {
+            eff_max_end = bucket_keys(max_end, topk);
+        } else {
+            const int g = (max_end - 1) / R;
+            const int gb = std::min(((g + 511) / 512) * 512, (max_seq_len - 1) / R);
+            eff_max_end = std::max(topk + 1, gb * R + 1);
+        }
+    }
+    const Hy4Rows rows{io_.pos, io_.slot, T, io_.thw};
+    const auto run_body = [&](int body_max_end) {
+        embed_rows(plan);
+        mark("embed");
+        const auto pre = [&](const Hy4RocmHcWeights& w, const Bf16* norm) {
+            launch_hy4_ihc_pre(
+                s_.hc_res, w.fn, w.scale, w.base, s_.norm, s_.hc_post, T, hc, H, cfg.hc_magnitude, cfg.hc_eps, cfg.rms_norm_eps, stream_,
+                s_.ld_res, norm);
+            rotated_signs_ = nullptr;
+            mark("ihc_pre");
+        };
+        const auto post = [&](const Bf16* norm) {
+            launch_hy4_rmsnorm_ihc_post(s_.sub_out, norm, s_.hc_post, s_.hc_res, T, hc, H, cfg.rms_norm_eps, stream_, s_.ld_res);
+            mark("ihc_post");
+        };
+        int ordinal = 0;
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            const Hy4RocmLayer& w = layers_[static_cast<size_t>(l)];
+            if (w.engram.present) {
+                engram_block(w.engram, ordinal++, T);
+                mark("engram_gate");
+            }
+            pre(w.hc_attn, w.attn.input_norm);
+            attention_block(l, rows, body_max_end);
+            post(w.attn.post_proj_norm);
+            pre(w.hc_mlp, w.attn.post_norm);
+            if (w.dense) {
+                mlp_block(w.mlp, T, s_.sub_out);
+                mark("dense_mlp");
+            } else {
+                moe_block(w.moe, w.mlp, T);
+            }
+            post(w.mlp_norm);
+        }
+        const int n = T - first_logit_row;
+        if (n <= 0) return;
+        const size_t off = static_cast<size_t>(first_logit_row) * static_cast<size_t>(H);
+        launch_hy4_ihc_head(
+            s_.hc_res + static_cast<size_t>(first_logit_row) * s_.ld_res, hc_head_.fn, hc_head_.scale, hc_head_.base, s_.h, n, hc, H, cfg.hc_eps,
+            cfg.rms_norm_eps, stream_, s_.ld_res);
+        launch_hy4_rmsnorm_bf16(s_.h, final_norm_, s_.norm + off, n, H, cfg.rms_norm_eps, stream_);
+        linear(lm_head_, s_.norm + off, n, nullptr, io_.logits);
+        launch_hy4_argmax(io_.logits, io_.argmax, n, cfg.vocab_size, stream_);
+        mark("head");
+    };
+    if (can_graph) {
+        {
+            auto& groups = rocm_quant::Fitq2MoeGroupScratch::instance();
+            std::lock_guard<std::mutex> lock(groups.mu);
+            const uint32_t need = static_cast<uint32_t>(std::max(T, max_chunk) * cfg.num_experts_per_tok);
+            auto* entry = groups.ensure(stream_, need);
+            const void* cur_ptr = entry != nullptr ? static_cast<const void*>(entry->sorted_slots) : nullptr;
+            if (moe_group_counts_ptr_ != nullptr && cur_ptr != moe_group_counts_ptr_) destroy_graphs();
+            moe_group_counts_ptr_ = cur_ptr;
+        }
+        const uint64_t key =
+            (static_cast<uint64_t>(T) << 32) | (static_cast<uint64_t>(eff_max_end) << 1) | (dfly_active() ? 1ull : 0ull);
+        auto it = forward_graphs_.find(key);
+        if (it == forward_graphs_.end()) {
+            if (forward_graphs_.size() >= 64u) destroy_graphs();
+            hipGraph_t graph = nullptr;
+            hy4_hip_check(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "forward graph begin");
+            capturing_graph_ = true;
+            run_body(eff_max_end);
+            capturing_graph_ = false;
+            hy4_hip_check(hipStreamEndCapture(stream_, &graph), "forward graph end");
+            hipGraphExec_t exec = nullptr;
+            hy4_hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "forward graph instantiate");
+            (void)hipGraphDestroy(graph);
+            it = forward_graphs_.emplace(key, exec).first;
+        }
+        hy4_hip_check(hipGraphLaunch(it->second, stream_), "forward graph launch");
+    } else {
+        run_body(max_end);
+    }
 }
 
 void Hy4FlashModel::commit_row(int slot_id, int committed_len, int row, int n_rows) {
@@ -535,12 +666,30 @@ void Hy4FlashModel::forward_batch_decode_sampled(
     const auto dry = [&](int b) {
         return dry_trackers != nullptr && dry_trackers[b] != nullptr && dry_trackers[b]->enabled() ? dry_trackers[b] : nullptr;
     };
-    bool greedy = true;
+    bool greedy_fast = true;
     for (int b = 0; b < B; ++b) {
-        greedy = greedy && !(temps != nullptr && temps[b] > 0.0f) && !(budget(b) != nullptr && budget(b)->budget > 0) && dry(b) == nullptr;
+        greedy_fast = greedy_fast && !(temps != nullptr && temps[b] > 0.0f) && dry(b) == nullptr;
     }
-    if (greedy) {
-        forward_batch_decode_greedy(h_tokens, h_slots, h_positions, B, h_out_tokens);
+    if (greedy_fast) {
+        const size_t V = static_cast<size_t>(cfg.vocab_size);
+        for_each_group(h_tokens, h_slots, h_positions, nullptr, B, [&](const RowPlan& plan, int first, int) {
+            for (int s = 0; s < plan.n_seqs; ++s) {
+                int32_t tok = io_.argmax[s];
+                const ThinkingBudgetTracker* think = budget(first + s);
+                if (think != nullptr && think->budget > 0 && think->end_message_id >= 0 &&
+                    static_cast<size_t>(think->end_message_id) < V) {
+                    const float bias = think->end_message_bias();
+                    if (bias > 0.0f) {
+                        const float* row = io_.logits + static_cast<size_t>(s) * V;
+                        const float best_v = row[tok];
+                        const float end_v = row[think->end_message_id] + bias;
+                        if (end_v > best_v || (end_v == best_v && think->end_message_id < tok)) tok = think->end_message_id;
+                    }
+                }
+                h_out_tokens[first + s] = tok;
+                commit_row(plan.seq_slot[static_cast<size_t>(s)], plan.seq_pos[static_cast<size_t>(s)] + 1, s, plan.n_rows);
+            }
+        });
         return;
     }
     std::vector<float> logits;
@@ -586,7 +735,7 @@ void Hy4FlashModel::forward_batch_verify_sampled(
     const DryRepetitionTracker* const* dry_trackers) {
     if (B <= 0 || L <= 0) return;
     std::vector<Hy4RocmRowSampler> samplers(static_cast<size_t>(B));
-    bool greedy = true;
+    bool greedy_fast = true;
     for (int b = 0; b < B; ++b) {
         Hy4RocmRowSampler& p = samplers[static_cast<size_t>(b)];
         if (temps != nullptr) p.temperature = temps[b];
@@ -597,17 +746,43 @@ void Hy4FlashModel::forward_batch_verify_sampled(
         if (think_trackers != nullptr) p.think_tracker = think_trackers[b];
         if (dry_trackers != nullptr) p.dry_tracker = dry_trackers[b];
         p.rng = rngs[b];
-        greedy = greedy && p.temperature <= 0.0f && p.think_tracker == nullptr && p.dry_tracker == nullptr;
+        greedy_fast = greedy_fast && p.temperature <= 0.0f && (p.dry_tracker == nullptr || !p.dry_tracker->enabled());
     }
-    if (greedy) {
-        std::vector<int32_t> out(static_cast<size_t>(B) * static_cast<size_t>(L));
-        forward_batch_verify_greedy(h_tokens, h_slots, h_positions, B, L, out.data());
-        for (int b = 0; b < B; ++b) {
-            const size_t o = static_cast<size_t>(b) * static_cast<size_t>(L);
-            h_out_results[b] = SpecVerifyResult{};
-            h_out_results[b].accepted = hy4_flash_batch::accepted_prefix(h_tokens + o, out.data() + o, L);
-            h_out_results[b].next_token = out[o + static_cast<size_t>(h_out_results[b].accepted)];
-        }
+    if (greedy_fast) {
+        const size_t V = static_cast<size_t>(cfg.vocab_size);
+        const std::vector<int32_t> lens(static_cast<size_t>(B), L);
+        for_each_group(h_tokens, h_slots, h_positions, lens.data(), B, [&](const RowPlan& plan, int first, int) {
+            for (int s = 0; s < plan.n_seqs; ++s) {
+                const size_t i = static_cast<size_t>(s);
+                const Hy4RocmRowSampler& p = samplers[static_cast<size_t>(first + s)];
+                const int32_t o = plan.seq_off[i];
+                const int seq_len = plan.seq_len[i];
+                ThinkingBudgetTracker tb = p.think_tracker != nullptr ? *p.think_tracker : ThinkingBudgetTracker{};
+                int accepted = 0;
+                int32_t next_tok = io_.argmax[o];
+                for (int j = 0; j < seq_len; ++j) {
+                    int32_t tok = io_.argmax[o + j];
+                    if (tb.budget > 0 && tb.end_message_id >= 0 && static_cast<size_t>(tb.end_message_id) < V) {
+                        const float bias = tb.end_message_bias();
+                        if (bias > 0.0f) {
+                            const float* row = io_.logits + static_cast<size_t>(o + j) * V;
+                            const float best_v = row[tok];
+                            const float end_v = row[tb.end_message_id] + bias;
+                            if (end_v > best_v || (end_v == best_v && tb.end_message_id < tok)) tok = tb.end_message_id;
+                        }
+                    }
+                    if (j < seq_len - 1 && tok == plan.tokens[static_cast<size_t>(o + 1 + j)]) {
+                        ++accepted;
+                        tb.on_token(tok);
+                    } else {
+                        next_tok = tok;
+                        break;
+                    }
+                }
+                h_out_results[first + s] = SpecVerifyResult{accepted, next_tok};
+                commit_row(plan.seq_slot[i], plan.seq_pos[i] + accepted + 1, o + accepted, plan.n_rows);
+            }
+        });
         return;
     }
     const std::vector<int32_t> lens(static_cast<size_t>(B), L);
@@ -691,6 +866,16 @@ void Hy4FlashModel::draft_attention(
     const Hy4MlaDims dims = mla_dims(a.heads, cfg.rope_theta_sparse);
     const size_t stride = static_cast<size_t>(dims.kv_rank + dims.rope_dim);
     linear_norm(a.q_a, N, s_.q_a);
+    const bool fork_gate = capturing_graph_ && a.gate.signs != nullptr && rotated_signs_ == a.gate.signs && a.kv_a.signs == a.gate.signs;
+    if (fork_gate) {
+        hy4_hip_check(hipEventRecord(fork_ev_, stream_), "fork draft gate");
+        hy4_hip_check(hipStreamWaitEvent(aux_stream_, fork_ev_, 0), "wait fork draft gate");
+        launch_hy4_fitq2_linear(
+            s_.norm, a.gate.streams, a.gate.srow, a.gate.signs, s_.rot_h, s_.attn_gate, nullptr, static_cast<uint32_t>(N),
+            static_cast<uint32_t>(a.gate.rows), static_cast<uint32_t>(a.gate.cols), a.gate.code_id, a.gate.unit, a.gate.centre,
+            a.gate.rot_in, true, aux_stream_, 0u, dims.ld_v);
+        hy4_hip_check(hipEventRecord(join_ev_, aux_stream_), "join draft gate");
+    }
     launch_hy4_rmsnorm_bf16(s_.q_a, a.q_a_norm, s_.q_a, N, cfg.q_lora_rank, dfly.cfg.rms_norm_eps, stream_);
     linear(a.q_b, s_.q_a, N, s_.q_b, nullptr, 0u, dims.ld_q);
     linear_norm(a.kv_a, N, s_.kv_a);
@@ -703,7 +888,7 @@ void Hy4FlashModel::draft_attention(
         const size_t row = g * static_cast<size_t>(Q);
         const bool reuse = slot.target_topk_len > 0 && anchor > topk + local;
         const int reuse_k = reuse ? topk + local + Q : 0;
-        if (reuse) launch_hy4_dfly_reuse_indices(slot.target_topk[li], s_.reuse, topk, local, Q, anchor, stream_);
+        if (reuse) launch_hy4_dfly_reuse_indices(slot.target_topk[li], s_.reuse, topk, local, Q, anchor, stream_, rows.d_pos + row);
         const Hy4Rows part{rows.d_pos + row, rows.d_slot + row, Q, rows.d_rope_thw + 3u * row};
         launch_hy4_dfly_attn_reuse(
             s_.q_mla + row * static_cast<size_t>(a.heads) * stride, kv_views_[static_cast<size_t>(dfly.cfg.target_kv_layers[li])],
@@ -711,7 +896,11 @@ void Hy4FlashModel::draft_attention(
             s_.attn_lat + row * dims.ld_lat, part, Q, dims, reuse_k, reuse ? reuse_k : anchor + Q,
             1.0f / std::sqrt(static_cast<float>(dims.qk_nope + dims.rope_dim)), stream_);
     }
-    linear_norm(a.gate, N, s_.attn_gate, dims.ld_v);
+    if (fork_gate) {
+        hy4_hip_check(hipStreamWaitEvent(stream_, join_ev_, 0), "wait join draft gate");
+    } else {
+        linear_norm(a.gate, N, s_.attn_gate, dims.ld_v);
+    }
     launch_hy4_mla_unabsorb_v_gate(s_.attn_lat, a.kv_b, s_.attn_gate, s_.attn_v, N, dims, stream_);
     linear(a.o_proj, s_.attn_v, N, s_.sub_out, nullptr, dims.ld_v);
     launch_hy4_rmsnorm_bf16(s_.sub_out, a.post_proj_norm, s_.sub_out, N, cfg.hidden_size, dfly.cfg.rms_norm_eps, stream_);
@@ -732,8 +921,17 @@ void Hy4FlashModel::draft_group(
     std::vector<int32_t> ids;
     std::vector<int> positions;
     int32_t* anchors = io_.order + kHy4RocmPackedRows;
+    uint64_t reuse_mask = 0ull;
+    int max_draft_keys = 0;
+    std::array<int32_t, 4> key_slots = {-1, -1, -1, -1};
     for (int g = 0; g < G; ++g) {
         const int b = group[static_cast<size_t>(g)];
+        const Hy4RocmSlot& slot = slots_[static_cast<size_t>(h_slots[b])];
+        if (slot.target_topk_len > 0 && h_positions[b] > dfly.cfg.target_index_topk + dfly.cfg.context_local_window) {
+            reuse_mask |= (1ull << g);
+        }
+        max_draft_keys = std::max(max_draft_keys, h_positions[b] + Q);
+        if (g < 4) key_slots[static_cast<size_t>(g)] = h_slots[b];
         hy4_flash_dfly_ref::build_query_block(h_anchors[b], h_positions[b], k_eff, dfly.cfg, ids, positions);
         for (int q = 0; q < Q; ++q) {
             const int row = g * Q + q;
@@ -744,52 +942,90 @@ void Hy4FlashModel::draft_group(
         }
         anchors[g] = h_anchors[b];
         for (int step = 0; step < k_eff; ++step) io_.order[step * G + g] = g * Q + dfly.cfg.slot_offset() + step;
-        launch_hy4_take_rows(
-            slots_[static_cast<size_t>(h_slots[b])].target_hidden, io_.zeros, s_.target + static_cast<size_t>(g) * H, 1, 1, 1, H, stream_);
     }
-    const Hy4Rows rows{io_.pos, io_.slot, N, io_.thw};
-    const Hy4Rows block_rows{io_.iota, io_.zeros, N, io_.thw};
-    launch_hy4_take_rows(embed_, io_.tokens, s_.h, N, V, 1, H, stream_);
-    launch_hy4_dfly_mtp_fusion(
-        s_.h, s_.target, dfly.enorm, dfly.hnorm, dfly.eh_proj, dfly.gate, dfly.gate1, dfly.gate2, s_.combined, s_.fused, G, Q, H, eps,
-        dfly.cfg.is_fuse012(), stream_);
-    for (int i = 0; i < dfly.cfg.num_hidden_layers; ++i) {
-        const Hy4RocmAttention& a = dfly.attn[static_cast<size_t>(i)];
-        launch_hy4_rmsnorm_bf16(s_.h, a.input_norm, s_.norm, N, H, eps, stream_);
-        rotated_signs_ = nullptr;
-        draft_attention(i, group, h_positions, h_slots, Q, rows, block_rows);
-        launch_hy4_add_bf16(s_.h, s_.sub_out, n, stream_);
-        launch_hy4_rmsnorm_bf16(s_.h, a.post_norm, s_.norm, N, H, eps, stream_);
-        rotated_signs_ = nullptr;
-        mlp_block(dfly.mlp[static_cast<size_t>(i)], N, s_.sub_out);
-        launch_hy4_add_bf16(s_.h, s_.sub_out, n, stream_);
-    }
-    launch_hy4_rmsnorm_bf16(s_.h, dfly.final_norm, s_.norm, N, H, eps, stream_);
-    mark("draft_body");
-    const int steps = k_eff * G;
-    launch_hy4_take_rows(s_.norm, io_.order, s_.h, steps, N, 1, H, stream_);
-    linear(lm_head_, s_.h, steps, nullptr, io_.logits);
     const bool correct = dfly.cfg.enable_logit_correction;
     const bool confidence = h_out_q != nullptr && dfly.conf_w != nullptr;
     const int rank = dfly.cfg.logit_correction_rank;
-    for (int step = 0; step < k_eff; ++step) {
-        const size_t row = static_cast<size_t>(step) * static_cast<size_t>(G);
-        const Bf16* hidden = s_.h + row * static_cast<size_t>(H);
-        float* logits = io_.logits + row * static_cast<size_t>(V);
-        if (correct) {
-            launch_hy4_take_rows(embed_, step == 0 ? anchors : io_.argmax + row - G, s_.prev_embed, G, V, 1, H, stream_);
-            launch_hy4_dfly_logit_correction(
-                hidden, s_.prev_embed, dfly.lc_hidden_norm, dfly.lc_embed_norm, dfly.lc_gate, dfly.lc_up, dfly.lc_down, dfly.lc_out,
-                dfly.lc_slot_scale[std::min(static_cast<size_t>(step), dfly.lc_slot_scale.size() - 1u)], s_.combined, s_.lc_act,
-                s_.lc_low, logits, G, H, dfly.cfg.logit_correction_intermediate_size, rank, V, eps, stream_);
+    const bool can_graph =
+        use_hip_graph_ && !graph_disabled() && !profile_stages && !profile_requested() && G >= 1 && G <= 4 && k_eff >= 1 && k_eff <= 7;
+    const int reuse_thresh = dfly.cfg.target_index_topk + dfly.cfg.context_local_window;
+    const int key_bucket = can_graph ? (reuse_mask == 0ull ? bucket_keys(max_draft_keys, reuse_thresh + Q) : reuse_thresh + Q) : 0;
+    std::vector<int32_t> bucket_pos;
+    const int32_t* pos_for_attn = h_positions;
+    if (can_graph) {
+        bucket_pos.assign(h_positions, h_positions + *std::max_element(group.begin(), group.end()) + 1);
+        for (int g = 0; g < G; ++g) {
+            const size_t b = static_cast<size_t>(group[static_cast<size_t>(g)]);
+            bucket_pos[b] = ((reuse_mask >> g) & 1ull) ? (reuse_thresh + 1) : (key_bucket - Q);
         }
-        launch_hy4_argmax(logits, io_.argmax + row, G, V, stream_);
-        for (int g = 0; confidence && g < G; ++g) {
-            const bool with_low = correct && dfly.cfg.confidence_head_with_lc;
-            launch_hy4_dfly_confidence(
-                hidden + static_cast<size_t>(g) * H, with_low ? s_.lc_low + static_cast<size_t>(g) * rank : nullptr, dfly.conf_w,
-                dfly.conf_b, io_.conf + row + g, H, rank, stream_);
+        pos_for_attn = bucket_pos.data();
+    }
+    const Hy4Rows rows{io_.pos, io_.slot, N, io_.thw};
+    const Hy4Rows block_rows{io_.iota, io_.zeros, N, io_.thw};
+    const auto run_draft = [&] {
+        for (int g = 0; g < G; ++g) {
+            const int b = group[static_cast<size_t>(g)];
+            launch_hy4_take_rows(
+                slots_[static_cast<size_t>(h_slots[b])].target_hidden, io_.zeros, s_.target + static_cast<size_t>(g) * H, 1, 1, 1, H, stream_);
         }
+        launch_hy4_take_rows(embed_, io_.tokens, s_.h, N, V, 1, H, stream_);
+        launch_hy4_dfly_mtp_fusion(
+            s_.h, s_.target, dfly.enorm, dfly.hnorm, dfly.eh_proj, dfly.gate, dfly.gate1, dfly.gate2, s_.combined, s_.fused, G, Q, H, eps,
+            dfly.cfg.is_fuse012(), stream_);
+        for (int i = 0; i < dfly.cfg.num_hidden_layers; ++i) {
+            const Hy4RocmAttention& a = dfly.attn[static_cast<size_t>(i)];
+            launch_hy4_rmsnorm_bf16(s_.h, a.input_norm, s_.norm, N, H, eps, stream_);
+            rotated_signs_ = nullptr;
+            draft_attention(i, group, pos_for_attn, h_slots, Q, rows, block_rows);
+            launch_hy4_add_bf16(s_.h, s_.sub_out, n, stream_);
+            launch_hy4_rmsnorm_bf16(s_.h, a.post_norm, s_.norm, N, H, eps, stream_);
+            rotated_signs_ = nullptr;
+            mlp_block(dfly.mlp[static_cast<size_t>(i)], N, s_.h, true);
+        }
+        launch_hy4_rmsnorm_bf16(s_.h, dfly.final_norm, s_.norm, N, H, eps, stream_);
+        mark("draft_body");
+        const int steps = k_eff * G;
+        launch_hy4_take_rows(s_.norm, io_.order, s_.h, steps, N, 1, H, stream_);
+        linear(lm_head_, s_.h, steps, nullptr, io_.logits);
+        for (int step = 0; step < k_eff; ++step) {
+            const size_t row = static_cast<size_t>(step) * static_cast<size_t>(G);
+            const Bf16* hidden = s_.h + row * static_cast<size_t>(H);
+            float* logits = io_.logits + row * static_cast<size_t>(V);
+            if (correct) {
+                launch_hy4_take_rows(embed_, step == 0 ? anchors : io_.argmax + row - G, s_.prev_embed, G, V, 1, H, stream_);
+                launch_hy4_dfly_logit_correction(
+                    hidden, s_.prev_embed, dfly.lc_hidden_norm, dfly.lc_embed_norm, dfly.lc_gate, dfly.lc_up, dfly.lc_down, dfly.lc_out,
+                    dfly.lc_slot_scale[std::min(static_cast<size_t>(step), dfly.lc_slot_scale.size() - 1u)], s_.combined, s_.lc_act,
+                    s_.lc_low, logits, G, H, dfly.cfg.logit_correction_intermediate_size, rank, V, eps, stream_);
+            }
+            launch_hy4_argmax(logits, io_.argmax + row, G, V, stream_);
+            for (int g = 0; confidence && g < G; ++g) {
+                const bool with_low = correct && dfly.cfg.confidence_head_with_lc;
+                launch_hy4_dfly_confidence(
+                    hidden + static_cast<size_t>(g) * H, with_low ? s_.lc_low + static_cast<size_t>(g) * rank : nullptr, dfly.conf_w,
+                    dfly.conf_b, io_.conf + row + g, H, rank, stream_);
+            }
+        }
+    };
+    if (can_graph) {
+        const DraftGraphKey key{G, k_eff, key_bucket, reuse_mask, confidence, key_slots};
+        auto it = draft_graphs_.find(key);
+        if (it == draft_graphs_.end()) {
+            if (draft_graphs_.size() >= 64u) destroy_graphs();
+            hipGraph_t graph = nullptr;
+            hy4_hip_check(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "draft graph begin");
+            capturing_graph_ = true;
+            run_draft();
+            capturing_graph_ = false;
+            hy4_hip_check(hipStreamEndCapture(stream_, &graph), "draft graph end");
+            hipGraphExec_t exec = nullptr;
+            hy4_hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "draft graph instantiate");
+            (void)hipGraphDestroy(graph);
+            it = draft_graphs_.emplace(key, exec).first;
+        }
+        hy4_hip_check(hipGraphLaunch(it->second, stream_), "draft graph launch");
+    } else {
+        run_draft();
     }
     sync();
     mark("draft_head");

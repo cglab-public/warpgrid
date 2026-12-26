@@ -1097,6 +1097,80 @@ void test_row_helpers() {
     check("hy4_argmax_returns_the_lowest_index_of_the_maximum", best.get() == at);
 }
 
+void test_decode_non_hy4_shapes_bit_parity() {
+    {
+        const int max_t = 16, N = 192, K = 640;
+        In x(normal(static_cast<size_t>(max_t) * K, 1.0f)), w(normal(static_cast<size_t>(N) * K, 0.2f));
+        Buf<float> one(static_cast<size_t>(max_t) * N);
+        for (int t = 0; t < max_t; ++t) {
+            launch_hy4_linear(x.d.d + static_cast<size_t>(t) * K, w.d.d, nullptr, nullptr, one.d + static_cast<size_t>(t) * N, 1, N, K, nullptr);
+        }
+        const std::vector<float> ref_one = one.get();
+        bool same = true;
+        for (int T : {1, 2, 4, 5, 8, 16}) {
+            Buf<float> y(static_cast<size_t>(T) * N);
+            launch_hy4_linear(x.d.d, w.d.d, nullptr, nullptr, y.d, T, N, K, nullptr);
+            const std::vector<float> got = y.get();
+            same = same && std::equal(got.begin(), got.end(), ref_one.begin());
+        }
+        check("hy4_linear_decode_rows_have_same_bits_non_hy4_shape", same);
+    }
+    {
+        const int max_t = 16, hc = 3, H = 768;
+        In x(normal(static_cast<size_t>(max_t) * hc * H, 1.0f)), nw(normal(H, 0.2f, 1.0f));
+        const std::vector<float> fn = normal(static_cast<size_t>(2 * hc) * hc * H, 0.05f);
+        const std::vector<float> sc = {0.4f, 0.6f};
+        const std::vector<float> bs = normal(static_cast<size_t>(2 * hc), 0.3f);
+        Buf<float> d_fn(fn), d_sc(sc), d_bs(bs);
+        Buf<Bf16> one_y(static_cast<size_t>(max_t) * H);
+        Buf<float> one_p(static_cast<size_t>(max_t) * hc);
+        for (int t = 0; t < max_t; ++t) {
+            launch_hy4_ihc_pre(
+                x.d.d + static_cast<size_t>(t) * hc * H, d_fn.d, d_sc.d, d_bs.d, one_y.d + static_cast<size_t>(t) * H,
+                one_p.d + static_cast<size_t>(t) * hc, 1, hc, H, 2.0f, 1e-6f, kEps, nullptr);
+        }
+        const std::vector<float> ref_y = In::widen(one_y.get()), ref_p = one_p.get();
+        bool same = true;
+        for (int T : {1, 4, 5, 16}) {
+            Buf<Bf16> y(static_cast<size_t>(T) * H);
+            Buf<float> p(static_cast<size_t>(T) * hc);
+            launch_hy4_ihc_pre(x.d.d, d_fn.d, d_sc.d, d_bs.d, y.d, p.d, T, hc, H, 2.0f, 1e-6f, kEps, nullptr);
+            const std::vector<float> gy = In::widen(y.get()), gp = p.get();
+            same = same && std::equal(gy.begin(), gy.end(), ref_y.begin()) && std::equal(gp.begin(), gp.end(), ref_p.begin());
+        }
+        check("hy4_ihc_pre_decode_rows_have_same_bits_non_hy4_shape", same);
+    }
+    {
+        Hy4MlaDims dims;
+        dims.heads = 6;
+        dims.qk_nope = 96;
+        dims.rope_dim = 32;
+        dims.v_dim = 128;
+        dims.kv_rank = 256;
+        const int max_t = 16;
+        const size_t lat_row = static_cast<size_t>(dims.heads) * dims.kv_rank;
+        const size_t v_row = static_cast<size_t>(dims.heads) * dims.v_dim;
+        In lat(normal(static_cast<size_t>(max_t) * lat_row, 1.0f));
+        In kv_b(normal(static_cast<size_t>(dims.heads) * (dims.qk_nope + dims.v_dim) * dims.kv_rank, 0.2f));
+        In gate(normal(static_cast<size_t>(max_t) * v_row, 1.0f));
+        Buf<Bf16> one(static_cast<size_t>(max_t) * v_row);
+        for (int t = 0; t < max_t; ++t) {
+            launch_hy4_mla_unabsorb_v_gate(
+                lat.d.d + static_cast<size_t>(t) * lat_row, kv_b.d.d, gate.d.d + static_cast<size_t>(t) * v_row,
+                one.d + static_cast<size_t>(t) * v_row, 1, dims, nullptr);
+        }
+        const std::vector<float> ref_one = In::widen(one.get());
+        bool same = true;
+        for (int T : {1, 4, 5, 16}) {
+            Buf<Bf16> y(static_cast<size_t>(T) * v_row);
+            launch_hy4_mla_unabsorb_v_gate(lat.d.d, kv_b.d.d, gate.d.d, y.d, T, dims, nullptr);
+            const std::vector<float> got = In::widen(y.get());
+            same = same && std::equal(got.begin(), got.end(), ref_one.begin());
+        }
+        check("hy4_mla_unabsorb_decode_rows_have_same_bits_non_hy4_shape", same);
+    }
+}
+
 }
 
 int main() {
@@ -1105,6 +1179,7 @@ int main() {
     test_rmsnorm();
     test_linear();
     test_ihc_pre_post_head();
+    test_decode_non_hy4_shapes_bit_parity();
     test_engram_lookup();
     test_engram_gate_add();
     test_engram_gate_golden_and_nan();

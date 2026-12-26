@@ -49,10 +49,15 @@ Hy4RocmImage::~Hy4RocmImage() {
 Hy4FlashModel::~Hy4FlashModel() {
     if (!stages_.empty()) print_profile();
     if (stream_ != nullptr) (void)hipStreamSynchronize(stream_);
+    if (aux_stream_ != nullptr) (void)hipStreamSynchronize(aux_stream_);
+    destroy_graphs();
     image_cache_.clear();
     slots_.clear();
     for (void* p : vram_allocs_) (void)hipFree(p);
     for (void* p : gtt_allocs_) (void)hipHostFree(p);
+    if (fork_ev_ != nullptr) (void)hipEventDestroy(fork_ev_);
+    if (join_ev_ != nullptr) (void)hipEventDestroy(join_ev_);
+    if (aux_stream_ != nullptr) (void)hipStreamDestroy(aux_stream_);
     if (stream_ != nullptr) (void)hipStreamDestroy(stream_);
 }
 
@@ -648,6 +653,9 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
     }
 
     hy4_hip_check(hipStreamCreate(&stream_), "hipStreamCreate");
+    hy4_hip_check(hipStreamCreateWithFlags(&aux_stream_, hipStreamNonBlocking), "hipStreamCreateWithFlags");
+    hy4_hip_check(hipEventCreateWithFlags(&fork_ev_, hipEventDisableTiming), "hipEventCreateWithFlags");
+    hy4_hip_check(hipEventCreateWithFlags(&join_ev_, hipEventDisableTiming), "hipEventCreateWithFlags");
     plan_runtime(ar.manifest());
     allocate_runtime();
     embed_ = load_bf16(ar, "model.embed_tokens.weight");
