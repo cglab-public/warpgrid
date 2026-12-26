@@ -348,6 +348,7 @@ public:
             ? d_block_tables + (size_t)slot_id * (size_t)d_block_tables_stride
             : nullptr;
     }
+    void clear_slot_block_table(int slot_id) { set_slot_block_table(slot_id, nullptr, 0); }
     std::vector<NemoChonkCudaBoundarySnapshot> snapshots;
     std::vector<NgramSuffixDrafter> ngram_drafters;
     std::vector<__nv_bfloat16**> d_gdp_q_conv_ptrs;

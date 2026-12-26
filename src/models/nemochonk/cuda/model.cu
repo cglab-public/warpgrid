@@ -3374,6 +3374,17 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     // Paged KV: when a prefix-cache pool exists, slots address their KV through block tables
     // directly in the shared pool; no per-slot full-length caches are allocated. Without a pool
     // (prefix cache disabled or does not fit), keep the legacy contiguous per-slot caches.
+    // MTP KV always stays in a private per-slot linear buffer: its token positions are shifted
+    // by one relative to the main cache, so mapping it through the shared prefix block table
+    // would overwrite the last published prefix block on every commit.
+    if (mtp.loaded) {
+        for (auto& sl : slots) {
+            sl.mtp_idx_k_cache = reinterpret_cast<uint8_t*>(
+                gpu_alloc((size_t)max_seq_len * kNemoChonkIndexerRowBytes));
+            sl.mtp_kv_cache = reinterpret_cast<uint8_t*>(
+                gpu_alloc((size_t)max_seq_len * kNemoChonkKvRowBytes));
+        }
+    }
     paged_kv = (num_kv_blocks > 0 && num_snapshots > 0);
     if (paged_kv) {
         d_block_tables_stride = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize + 1;
@@ -3394,12 +3405,6 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             sl.dsa_kv_cache.resize((size_t)cfg.num_dsa_blocks, nullptr);
             for (int d = 0; d < cfg.num_dsa_blocks; ++d) {
                 sl.dsa_kv_cache[(size_t)d] = reinterpret_cast<uint8_t*>(
-                    gpu_alloc((size_t)max_seq_len * kNemoChonkKvRowBytes));
-            }
-            if (mtp.loaded) {
-                sl.mtp_idx_k_cache = reinterpret_cast<uint8_t*>(
-                    gpu_alloc((size_t)max_seq_len * kNemoChonkIndexerRowBytes));
-                sl.mtp_kv_cache = reinterpret_cast<uint8_t*>(
                     gpu_alloc((size_t)max_seq_len * kNemoChonkKvRowBytes));
             }
         }
@@ -3644,6 +3649,7 @@ void NemoChonkModel::execute_reset_cache_local(int slot_id) {
     }
     sl.prefilled_pos = 0;
     sl.saved_blocks = 0;
+    if (paged_kv) execute_set_slot_block_table_local(slot_id, nullptr, 0);
     nc_cuda_check(cudaStreamSynchronize(stream), "reset_cache_sync");
 }
 
@@ -3752,6 +3758,9 @@ void NemoChonkModel::execute_set_slot_block_table_local(int slot_id, const int32
                       "slot_block_table_clear");
         if (blocks && num_blocks > 0) {
             const int n = std::min(num_blocks, d_block_tables_stride);
+            if (num_blocks > d_block_tables_stride) {
+                throw std::runtime_error("NemoChonk slot block table exceeds device table stride");
+            }
             nc_cuda_check(cudaMemcpyAsync(dst, blocks, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
                           "slot_block_table_h2d");
         }
@@ -3806,7 +3815,7 @@ void NemoChonkModel::execute_save_boundary_snapshot_local(int slot_id, int snap_
                 kv_bytes, cudaMemcpyDeviceToDevice, stream), "pc_save_kv");
         }
     }
-    if (!paged_kv && mtp.loaded && kv_pool_mtp_idx_k && kv_pool_mtp_kv && n_blocks > 0) {
+    if (mtp.loaded && kv_pool_mtp_idx_k && kv_pool_mtp_kv && n_blocks > 0) {
         const int mtp_b_start = std::max(0, b_start - 1);
         const auto mtp_runs = nemochonk_coalesce_block_runs(sl.block_table.data(), mtp_b_start, n_blocks, num_kv_blocks);
         for (const auto& run : mtp_runs) {
@@ -3919,7 +3928,14 @@ void NemoChonkModel::execute_restore_boundary_snapshot_local(int slot_id, int sn
                 kv_pool_dsa_kv[(size_t)d] + (size_t)run.phys_start * blk_kv_bytes,
                 kv_bytes, cudaMemcpyDeviceToDevice, stream), "pc_rest_kv");
         }
-        if (!paged_kv && mtp.loaded && kv_pool_mtp_idx_k && kv_pool_mtp_kv) {
+    }
+    if (mtp.loaded && kv_pool_mtp_idx_k && kv_pool_mtp_kv && n_blocks > 0) {
+        // MTP KV is a private linear buffer; restore it from the pool in both modes so a
+        // prefix hit does not leave the drafter without its committed context.
+        const auto mtp_runs = nemochonk_coalesce_block_runs(sl.block_table.data(), 0, n_blocks, num_kv_blocks);
+        for (const auto& run : mtp_runs) {
+            const size_t idx_bytes = (size_t)run.count * blk_idx_bytes;
+            const size_t kv_bytes = (size_t)run.count * blk_kv_bytes;
             nc_cuda_check(cudaMemcpyAsync(
                 sl.mtp_idx_k_cache + (size_t)run.logical_start * blk_idx_bytes,
                 kv_pool_mtp_idx_k + (size_t)run.phys_start * blk_idx_bytes,
@@ -5329,8 +5345,8 @@ void NemoChonkModel::run_mtp_kv_commit(
     if (!mtp.loaded || T <= 0) return;
     auto& sl = slots[(size_t)slot_id];
     auto& ml = mtp.layer;
-    uint8_t* mtp_idx_base = paged_kv ? kv_pool_mtp_idx_k : sl.mtp_idx_k_cache;
-    uint8_t* mtp_kv_base = paged_kv ? kv_pool_mtp_kv : sl.mtp_kv_cache;
+    uint8_t* mtp_idx_base = sl.mtp_idx_k_cache;
+    uint8_t* mtp_kv_base = sl.mtp_kv_cache;
     const int D = cfg.dim;
     const float eps = cfg.norm_eps;
 
@@ -5345,13 +5361,13 @@ void NemoChonkModel::run_mtp_kv_commit(
     launch_nemochonk_indexer_k_norm_cache_write(
         d_idx_k, ml.idx_k_norm_w, ml.idx_k_norm_b, mtp_idx_base,
         T, mtp_pos, d_mtp_pos_ptr, cfg.mtp.dsa_head_dim, cfg.mtp.dsa_norm_eps, 1e-10f, stream,
-        nullptr, nullptr, slot_block_table_dev(slot_id), 0);
+        nullptr, nullptr, nullptr, 0);
 
     linear_proj(T, d_norm, ml.wk, d_k);
     linear_proj(T, d_norm, ml.wv, d_v);
     launch_nemochonk_kv_fp8_cache_write(
         d_k, d_v, mtp_kv_base, T, mtp_pos, d_mtp_pos_ptr, cfg.head_dim, 0.0f, stream,
-        nullptr, nullptr, slot_block_table_dev(slot_id), 0);
+        nullptr, nullptr, nullptr, 0);
 }
 
 void NemoChonkModel::run_mtp_step(
@@ -5367,8 +5383,8 @@ void NemoChonkModel::run_mtp_step(
     if (!mtp.loaded || T <= 0) return;
     auto& sl = slots[(size_t)slot_id];
     auto& ml = mtp.layer;
-    uint8_t* mtp_idx_base = paged_kv ? kv_pool_mtp_idx_k : sl.mtp_idx_k_cache;
-    uint8_t* mtp_kv_base = paged_kv ? kv_pool_mtp_kv : sl.mtp_kv_cache;
+    uint8_t* mtp_idx_base = sl.mtp_idx_k_cache;
+    uint8_t* mtp_kv_base = sl.mtp_kv_cache;
     const int D = cfg.dim;
     const float eps = cfg.norm_eps;
 
@@ -5395,12 +5411,12 @@ void NemoChonkModel::run_mtp_step(
     launch_nemochonk_indexer_k_norm_cache_write(
         d_idx_k, ml.idx_k_norm_w, ml.idx_k_norm_b, mtp_idx_base,
         T, mtp_pos, d_mtp_pos_ptr, cfg.mtp.dsa_head_dim, cfg.mtp.dsa_norm_eps, 1e-10f, stream,
-        nullptr, nullptr, slot_block_table_dev(slot_id), 0);
+        nullptr, nullptr, nullptr, 0);
     launch_nemochonk_indexer_score_topk(
         d_idx_q_fp8, d_idx_w_scaled, mtp_idx_base,
         d_idx_scores, d_topk_indices,
         T, mtp_pos, d_mtp_pos_ptr, cfg.mtp.dsa_n_heads, cfg.mtp.dsa_head_dim, cfg.mtp.dsa_topk, max_seq_len, stream,
-        nullptr, nullptr, d_tree_ancestor_mask_ptr, slot_block_table_dev(slot_id), 0);
+        nullptr, nullptr, d_tree_ancestor_mask_ptr, nullptr, 0);
 
     linear_proj(T, d_norm, ml.wq, d_q);
     linear_proj(T, d_norm, ml.wk, d_k);
@@ -5408,14 +5424,14 @@ void NemoChonkModel::run_mtp_step(
 
     launch_nemochonk_kv_fp8_cache_write(
         d_k, d_v, mtp_kv_base, T, mtp_pos, d_mtp_pos_ptr, cfg.head_dim, 0.0f, stream,
-        nullptr, nullptr, slot_block_table_dev(slot_id), 0);
+        nullptr, nullptr, nullptr, 0);
 
     float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
     launch_nemochonk_sparse_mqa_attn(
         d_q, mtp_kv_base, d_topk_indices, d_attn_out,
         T, tp_plan.dsa_h_local, cfg.head_dim, cfg.mtp.dsa_topk, attn_scale, stream,
         nullptr, nullptr, d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT,
-        slot_block_table_dev(slot_id), 0);
+        nullptr, 0);
 
     linear_proj(T, d_attn_out, ml.wo, d_mixer_out);
     allreduce_bf16(d_mixer_out, (size_t)T * (size_t)D);
