@@ -691,7 +691,7 @@ void Hy4FlashModel::load_engram_layer(const SafetensorsFile& st, int layer_idx, 
 }
 
 void Hy4FlashModel::allocate_runtime_buffers() {
-    const int T = std::max(max_chunk, hy4_flash_batch::kMaxRows);
+    const int T = std::max(max_chunk, hy4_cuda::kHy4CudaPackedRows);
     const int H = cfg.hidden_size;
     const int hc = cfg.hc_mult;
     const int max_local_heads = std::max(cfg.num_attention_heads, cfg.swa_num_attention_heads) / tp_size;
@@ -703,7 +703,7 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     d_tokens = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(T) * sizeof(int32_t)));
     d_pos = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
     d_engram_hashes = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(T) * cfg.engram_total_heads() * sizeof(int32_t)));
-    const size_t R = static_cast<size_t>(hy4_flash_batch::kMaxRows);
+    const size_t R = static_cast<size_t>(hy4_cuda::kHy4CudaPackedRows);
     const size_t n_eg_layers = std::max<size_t>(1u, cfg.engram_layer_ids.size());
     d_engram_hashes_all = static_cast<int32_t*>(gpu_alloc(n_eg_layers * R * cfg.engram_total_heads() * sizeof(int32_t)));
     h_pinned_tok_pos = static_cast<int32_t*>(host_pinned_alloc(4u * sizeof(int32_t), nullptr));
@@ -866,13 +866,13 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     h_pinned_row_idxs = static_cast<int32_t*>(host_pinned_alloc(R * sizeof(int32_t), nullptr));
     row_graphs.assign(R + 1u, nullptr);
     row_graph_warmed.assign(R + 1u, false);
-    const size_t draft_graph_count = static_cast<size_t>(max_slots) * 16u;
+    const size_t draft_graph_count = static_cast<size_t>(max_slots + 1) * 16u;
     draft_graphs.assign(draft_graph_count, nullptr);
     draft_graph_warmed.assign(draft_graph_count, false);
 }
 
 void Hy4FlashModel::allocate_fitq2_buffers() {
-    const size_t T = static_cast<size_t>(std::max(max_chunk, hy4_flash_batch::kMaxRows));
+    const size_t T = static_cast<size_t>(std::max(max_chunk, hy4_cuda::kHy4CudaPackedRows));
     const size_t heads = static_cast<size_t>(std::max(cfg.num_attention_heads, cfg.swa_num_attention_heads));
     const size_t mla = heads * static_cast<size_t>(std::max(cfg.v_head_dim, cfg.qk_nope_head_dim + cfg.qk_rope_head_dim));
     const size_t inner = static_cast<size_t>(std::max(cfg.intermediate_size, dfly.cfg.intermediate_size));

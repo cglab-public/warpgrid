@@ -198,9 +198,13 @@ static void test_hy4_flash_cuda_limits() {
     EXPECT_TRUE(refused("sliding-window", [](auto& c) { c.swa_v_head_dim = 128; }));
     EXPECT_TRUE(refused("Engram head width", [](auto& c) { c.engram_n_embed_per_ngram = 8 * 385; }));
     EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(1, 3), 3);
-    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(2, 3), 3);
-    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(3, 3), 0);
-    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(4, 3), 0);
+    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(1, 5), 5);
+    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(2, 5), 5);
+    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(3, 5), 5);
+    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(4, 4), 4);
+    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(4, 5), 5);
+    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(4, 8), 7);
+    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(8, 5), 3);
     EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(1, 0), 0);
     EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(0, 3), 0);
 }

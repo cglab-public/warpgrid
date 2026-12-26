@@ -570,8 +570,8 @@ __device__ __forceinline__ uint32_t quant_f32_to_tf32(float v) {
     return r;
 }
 
-/** Multi-token tiled MMA kernel reusing decoded weights across up to 8 tokens on TF32 tensor cores. */
-template <typename Decoder, uint32_t WARPS_K, bool OutBf16>
+/** Multi-token tiled MMA kernel reusing decoded weights across up to `8 * TM_BLOCKS` tokens on TF32 tensor cores. */
+template <typename Decoder, uint32_t WARPS_K, uint32_t TM_BLOCKS, bool OutBf16>
 __global__ void quant_linear_tiled_mma_kernel(
     const float* __restrict__ x_rot,
     const uint32_t* __restrict__ streams,
@@ -584,13 +584,14 @@ __global__ void quant_linear_tiled_mma_kernel(
     float unit,
     float centre) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    __shared__ float smem[WARPS_K][8][16];
+    constexpr uint32_t TM = TM_BLOCKS * 8u;
+    __shared__ float smem[WARPS_K][TM][16];
     const uint32_t ti = blockIdx.x;
-    const uint32_t m0 = blockIdx.y * 8u;
+    const uint32_t m0 = blockIdx.y * TM;
     const uint32_t nt_n = N >> 4u;
     const uint32_t nt_k = K >> 4u;
     if (ti >= nt_n || m0 >= M) return;
-    const uint32_t m_cnt = (m0 + 8u <= M) ? 8u : (M - m0);
+    const uint32_t m_cnt = (m0 + TM <= M) ? TM : (M - m0);
     const uint32_t warp_id = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t b_vec = lane >> 2u;
@@ -598,7 +599,14 @@ __global__ void quant_linear_tiled_mma_kernel(
     const uint32_t base_l = lane & ~3u;
     const uint32_t sh = b_k << 3u;
 
-    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float c[TM_BLOCKS][4];
+    #pragma unroll
+    for (uint32_t tb = 0u; tb < TM_BLOCKS; ++tb) {
+        c[tb][0] = 0.0f;
+        c[tb][1] = 0.0f;
+        c[tb][2] = 0.0f;
+        c[tb][3] = 0.0f;
+    }
     if (warp_id < nt_k) {
         typename Decoder::TileRegs tr_cur;
         Decoder::load_tile(tr_cur, streams + (static_cast<size_t>(warp_id) * nt_n + ti) * Decoder::kWordsPerTile, lane);
@@ -608,15 +616,6 @@ __global__ void quant_linear_tiled_mma_kernel(
             if (tj_next < nt_k) {
                 Decoder::load_tile(tr_next, streams + (static_cast<size_t>(tj_next) * nt_n + ti) * Decoder::kWordsPerTile, lane);
             }
-            uint2 b0 = make_uint2(0u, 0u);
-            uint2 b1 = make_uint2(0u, 0u);
-            if (b_vec < m_cnt) {
-                const float* xp = x_rot + static_cast<size_t>(m0 + b_vec) * K + (tj << 4u);
-                b0.x = quant_f32_to_tf32(xp[b_k]);
-                b0.y = quant_f32_to_tf32(xp[b_k + 4u]);
-                b1.x = quant_f32_to_tf32(xp[b_k + 8u]);
-                b1.y = quant_f32_to_tf32(xp[b_k + 12u]);
-            }
             const uint32_t q0 = Decoder::decode_step(tr_cur, lane);
             const uint32_t q1 = Decoder::decode_step(tr_cur, lane + 32u);
             uint32_t a0[4];
@@ -624,33 +623,50 @@ __global__ void quant_linear_tiled_mma_kernel(
             a0[1] = quant_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q1, base_l + 0u) >> sh) & 0xFFu) - centre);
             a0[2] = quant_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q0, base_l + 1u) >> sh) & 0xFFu) - centre);
             a0[3] = quant_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q1, base_l + 1u) >> sh) & 0xFFu) - centre);
-            asm volatile(
-                "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                : "r"(a0[0]), "r"(a0[1]), "r"(a0[2]), "r"(a0[3]), "r"(b0.x), "r"(b0.y));
             uint32_t a1[4];
             a1[0] = quant_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q0, base_l + 2u) >> sh) & 0xFFu) - centre);
             a1[1] = quant_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q1, base_l + 2u) >> sh) & 0xFFu) - centre);
             a1[2] = quant_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q0, base_l + 3u) >> sh) & 0xFFu) - centre);
             a1[3] = quant_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q1, base_l + 3u) >> sh) & 0xFFu) - centre);
-            asm volatile(
-                "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                : "r"(a1[0]), "r"(a1[1]), "r"(a1[2]), "r"(a1[3]), "r"(b1.x), "r"(b1.y));
+            #pragma unroll
+            for (uint32_t tb = 0u; tb < TM_BLOCKS; ++tb) {
+                uint2 b0 = make_uint2(0u, 0u);
+                uint2 b1 = make_uint2(0u, 0u);
+                const uint32_t m_local = tb * 8u + b_vec;
+                if (m_local < m_cnt) {
+                    const float* xp = x_rot + static_cast<size_t>(m0 + m_local) * K + (tj << 4u);
+                    b0.x = quant_f32_to_tf32(xp[b_k]);
+                    b0.y = quant_f32_to_tf32(xp[b_k + 4u]);
+                    b1.x = quant_f32_to_tf32(xp[b_k + 8u]);
+                    b1.y = quant_f32_to_tf32(xp[b_k + 12u]);
+                }
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(c[tb][0]), "+f"(c[tb][1]), "+f"(c[tb][2]), "+f"(c[tb][3])
+                    : "r"(a0[0]), "r"(a0[1]), "r"(a0[2]), "r"(a0[3]), "r"(b0.x), "r"(b0.y));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(c[tb][0]), "+f"(c[tb][1]), "+f"(c[tb][2]), "+f"(c[tb][3])
+                    : "r"(a1[0]), "r"(a1[1]), "r"(a1[2]), "r"(a1[3]), "r"(b1.x), "r"(b1.y));
+            }
             tr_cur = tr_next;
         }
     }
     const uint32_t r0 = lane >> 2u;
     const uint32_t c0 = (lane & 3u) << 1u;
-    smem[warp_id][c0][r0] = c[0];
-    smem[warp_id][c0 + 1u][r0] = c[1];
-    smem[warp_id][c0][r0 + 8u] = c[2];
-    smem[warp_id][c0 + 1u][r0 + 8u] = c[3];
+    #pragma unroll
+    for (uint32_t tb = 0u; tb < TM_BLOCKS; ++tb) {
+        const uint32_t tc = tb * 8u + c0;
+        smem[warp_id][tc][r0] = c[tb][0];
+        smem[warp_id][tc + 1u][r0] = c[tb][1];
+        smem[warp_id][tc][r0 + 8u] = c[tb][2];
+        smem[warp_id][tc + 1u][r0 + 8u] = c[tb][3];
+    }
     __syncthreads();
 
-    if (threadIdx.x < 16u * m_cnt) {
-        const uint32_t tm = threadIdx.x >> 4u;
-        const uint32_t r = threadIdx.x & 15u;
+    for (uint32_t idx = threadIdx.x; idx < 16u * m_cnt; idx += WARPS_K * 32u) {
+        const uint32_t tm = idx >> 4u;
+        const uint32_t r = idx & 15u;
         float sum = 0.0f;
         #pragma unroll
         for (uint32_t w = 0u; w < WARPS_K; ++w) sum += smem[w][tm][r];
@@ -1064,7 +1080,7 @@ struct QuantLinear {
         const bool direct_out = (rot_out <= 1u);
         const bool out_bf16 = (y_f32 == nullptr);
         if constexpr (InputMajor) {
-            if (M >= 16u) {
+            if (M > 32u) {
                 float* y_buf = (!out_bf16 && direct_out && sign_out_bits == nullptr) ? y_f32 : y_tilde_scratch;
                 if (try_quant_linear_im_cublas_prefill<Decoder, true>(
                         x, streams, s_row_f16, sign_in_bits, x_rot_scratch, y_buf,
@@ -1082,28 +1098,32 @@ struct QuantLinear {
             }
         }
         if constexpr (InputMajor) {
-            if (M >= 1u && M <= 15u && direct_out) {
+            if (M >= 1u && M <= 32u && direct_out) {
                 launch_fwht_rot<true, false, false>(x, sign_in_bits, x_rot_scratch, M, K, std::max(1u, rot_in), stream);
                 void* y_direct = out_bf16 ? static_cast<void*>(y_bf16) : static_cast<void*>(y_f32);
                 const uint32_t nt_n = N >> 4u;
                 const uint32_t nt_k = K >> 4u;
-                const dim3 grid(nt_n, (M + 7u) >> 3u, 1u);
+                const dim3 grid(nt_n, 1u, 1u);
+                const bool use_8w = (nt_n <= 512u && nt_k >= 64u);
+                auto launch_mma = [&]<uint32_t TM_BLOCKS, bool OutB>() {
+                    if (use_8w) {
+                        quant_linear_tiled_mma_kernel<Decoder, 8u, TM_BLOCKS, OutB><<<grid, 256u, 0, stream>>>(
+                            x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
+                    } else {
+                        quant_linear_tiled_mma_kernel<Decoder, 4u, TM_BLOCKS, OutB><<<grid, 128u, 0, stream>>>(
+                            x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
+                    }
+                };
                 if (out_bf16) {
-                    if (nt_n <= 512u && nt_k >= 64u) {
-                        quant_linear_tiled_mma_kernel<Decoder, 8u, true><<<grid, 256u, 0, stream>>>(
-                            x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
-                    } else {
-                        quant_linear_tiled_mma_kernel<Decoder, 4u, true><<<grid, 128u, 0, stream>>>(
-                            x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
-                    }
+                    if (M <= 8u) launch_mma.template operator()<1u, true>();
+                    else if (M <= 16u) launch_mma.template operator()<2u, true>();
+                    else if (M <= 24u) launch_mma.template operator()<3u, true>();
+                    else launch_mma.template operator()<4u, true>();
                 } else {
-                    if (nt_n <= 512u && nt_k >= 64u) {
-                        quant_linear_tiled_mma_kernel<Decoder, 8u, false><<<grid, 256u, 0, stream>>>(
-                            x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
-                    } else {
-                        quant_linear_tiled_mma_kernel<Decoder, 4u, false><<<grid, 128u, 0, stream>>>(
-                            x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
-                    }
+                    if (M <= 8u) launch_mma.template operator()<1u, false>();
+                    else if (M <= 16u) launch_mma.template operator()<2u, false>();
+                    else if (M <= 24u) launch_mma.template operator()<3u, false>();
+                    else launch_mma.template operator()<4u, false>();
                 }
                 return;
             }

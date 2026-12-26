@@ -807,7 +807,8 @@ inline void launch_fitq2_moe_bf16(
         fitq2_cuda_check(cudaGetLastError(), "expert kernel launch");
         return;
     }
-    const uint32_t max_groups = std::min(slots, experts + slots / kFitq2MmaRows);
+    const uint32_t mma_rows = (T <= 32u) ? 16u : kFitq2MmaRows;
+    const uint32_t max_groups = std::min(slots, experts + slots / mma_rows);
     const size_t index_words =
         3u * static_cast<size_t>(experts) + 2u + 3u * static_cast<size_t>(slots) + 2u * static_cast<size_t>(max_groups);
     const bool tables_fit = 2u * index_words <= static_cast<size_t>(slots) * banks.inter;
@@ -852,9 +853,14 @@ inline void launch_fitq2_moe_bf16(
         topk_ids, counts, offsets, cursor, grouped, slots, 0u, experts);
     hy4_fitq2_moe_order_kernel<<<experts, 128, 0, stream>>>(offsets, grouped, sorted);
     hy4_fitq2_moe_position_kernel<<<(slots + 255u) >> 8u, 256, 0, stream>>>(offsets, sorted, position, experts, slots);
-    fitq2_expert_groups_kernel<<<1, 1, 0, stream>>>(offsets, groups, experts, kFitq2MmaRows, max_groups);
-    launch_fitq2_experts(
-        x_rot, groups, max_groups, offsets, sorted, banks, act_rot, scratch.down, K_top, swiglu_limit, stream);
+    fitq2_expert_groups_kernel<<<1, 1, 0, stream>>>(offsets, groups, experts, mma_rows, max_groups);
+    if (mma_rows == 16u) {
+        launch_fitq2_experts<16u>(
+            x_rot, groups, max_groups, offsets, sorted, banks, act_rot, scratch.down, K_top, swiglu_limit, stream);
+    } else {
+        launch_fitq2_experts<kFitq2MmaRows>(
+            x_rot, groups, max_groups, offsets, sorted, banks, act_rot, scratch.down, K_top, swiglu_limit, stream);
+    }
     hy4_fitq2_moe_reduce_sorted_kernel<<<dim3((banks.latent + 255u) >> 8u, T), 256, 0, stream>>>(
         scratch.down, topk_ids, topk_w, position, banks.descs, banks.dn_srow, out, K_top, banks.latent);
     fitq2_cuda_check(cudaGetLastError(), "expert kernel launch");
@@ -887,7 +893,7 @@ inline void report_fitq2_product_fallback(const char* reason) {
 }
 
 /** Largest token count of one call for which `QuantLinear` uses its tiled kernel and never cuBLAS. */
-inline constexpr uint32_t kFitq2TiledRows = 15u;
+inline constexpr uint32_t kFitq2TiledRows = 32u;
 
 /** Result of `launch_fitq2_matrix_product`. `kFailed` means that cuBLAS or its memory is not available. */
 enum class Fitq2Product { kDone, kUnsupported, kFailed };
@@ -1036,6 +1042,354 @@ inline void launch_dfly_lc_out_add_bf16(
     int rank,
     cudaStream_t stream) {
     hy4_dfly_lc_out_add_bf16_kernel<<<(vocab + 7) / 8, 256, 0, stream>>>(low, out_w, logits, vocab, rank);
+}
+
+/** Precomputes `gate_h` and `up_h` for up to 8 rows per block from the hidden-state half of BF16 logit correction. */
+__global__ void hy4_dfly_lc_prep_hidden_bf16_kernel(
+    const __nv_bfloat16* __restrict__ normed_h,
+    const __nv_bfloat16* __restrict__ gate_w,
+    const __nv_bfloat16* __restrict__ up_w,
+    __nv_bfloat16* __restrict__ gate_h,
+    __nv_bfloat16* __restrict__ up_h,
+    int N,
+    int H,
+    int inter) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * (blockDim.x >> 5) + warp;
+    const int m0 = blockIdx.y * 8;
+    if (r >= inter || m0 >= N) return;
+    const int cnt = min(8, N - m0);
+    const size_t w_off = static_cast<size_t>(r) * static_cast<size_t>(2 * H);
+    const __nv_bfloat16* gw = gate_w + w_off;
+    const __nv_bfloat16* uw = up_w + w_off;
+
+    float g_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float u_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if ((H & 7) == 0) {
+        for (int c = lane * 8; c < H; c += 256) {
+            const uint4 gv = *reinterpret_cast<const uint4*>(gw + c);
+            const uint4 uv = *reinterpret_cast<const uint4*>(uw + c);
+            const __nv_bfloat162* gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
+            const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(&uv);
+            float2 gf[4], uf[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                gf[i] = __bfloat1622float2(gp[i]);
+                uf[i] = __bfloat1622float2(up[i]);
+            }
+            for (int m = 0; m < cnt; ++m) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(normed_h + static_cast<size_t>(m0 + m) * H + c);
+                const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 xf = __bfloat1622float2(xp[i]);
+                    g_acc[m] = fmaf(gf[i].x, xf.x, fmaf(gf[i].y, xf.y, g_acc[m]));
+                    u_acc[m] = fmaf(uf[i].x, xf.x, fmaf(uf[i].y, xf.y, u_acc[m]));
+                }
+            }
+        }
+    } else {
+        for (int c = lane; c < H; c += 32) {
+            const float gf = __bfloat162float(gw[c]);
+            const float uf = __bfloat162float(uw[c]);
+            for (int m = 0; m < cnt; ++m) {
+                const float xf = __bfloat162float(normed_h[static_cast<size_t>(m0 + m) * H + c]);
+                g_acc[m] = fmaf(gf, xf, g_acc[m]);
+                u_acc[m] = fmaf(uf, xf, u_acc[m]);
+            }
+        }
+    }
+    for (int m = 0; m < cnt; ++m) {
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            g_acc[m] += __shfl_xor_sync(0xFFFFFFFFu, g_acc[m], mask);
+            u_acc[m] += __shfl_xor_sync(0xFFFFFFFFu, u_acc[m], mask);
+        }
+        if (lane == 0) {
+            const size_t out_off = static_cast<size_t>(m0 + m) * inter + r;
+            gate_h[out_off] = __float2bfloat16(g_acc[m]);
+            up_h[out_off] = __float2bfloat16(u_acc[m]);
+        }
+    }
+}
+
+/** Precomputes the hidden-state half of BF16 DFly2.1 logit correction across `N` rows into `gate_h` and `up_h`. */
+inline void launch_dfly_lc_prep_hidden_bf16(
+    const __nv_bfloat16* normed_h,
+    const __nv_bfloat16* gate_w,
+    const __nv_bfloat16* up_w,
+    __nv_bfloat16* gate_h,
+    __nv_bfloat16* up_h,
+    int N,
+    int H,
+    int inter,
+    cudaStream_t stream,
+    cublasHandle_t cublas = nullptr) {
+    if (N <= 0 || H <= 0 || inter <= 0) return;
+    if (cublas != nullptr && N > 8) {
+        const float one = 1.0f;
+        const float zero = 0.0f;
+        if (cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N, inter, N, H, &one,
+                gate_w, CUDA_R_16BF, 2 * H, normed_h, CUDA_R_16BF, H, &zero,
+                gate_h, CUDA_R_16BF, inter, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS &&
+            cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N, inter, N, H, &one,
+                up_w, CUDA_R_16BF, 2 * H, normed_h, CUDA_R_16BF, H, &zero,
+                up_h, CUDA_R_16BF, inter, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS) {
+            return;
+        }
+    }
+    hy4_dfly_lc_prep_hidden_bf16_kernel<<<dim3((inter + 7) / 8, (N + 7) / 8), 256, 0, stream>>>(
+        normed_h, gate_w, up_w, gate_h, up_h, N, H, inter);
+}
+
+/** Fuses the embedding half of BF16 `gate`/`up` with precomputed `gate_h`/`up_h` and SwiGLU across `kG` rows. */
+template <int kG>
+__global__ void hy4_dfly_lc_gate_up_swiglu_add_bf16_batch_kernel(
+    const __nv_bfloat16* __restrict__ normed_e,
+    const __nv_bfloat16* __restrict__ gate_w,
+    const __nv_bfloat16* __restrict__ up_w,
+    const __nv_bfloat16* __restrict__ gate_h,
+    const __nv_bfloat16* __restrict__ up_h,
+    __nv_bfloat16* __restrict__ act,
+    int H,
+    int inter) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= inter) return;
+    const size_t w_off = static_cast<size_t>(r) * static_cast<size_t>(2 * H) + H;
+    const __nv_bfloat16* gw = gate_w + w_off;
+    const __nv_bfloat16* uw = up_w + w_off;
+
+    float g_acc[kG];
+    float u_acc[kG];
+    #pragma unroll
+    for (int g = 0; g < kG; ++g) {
+        g_acc[g] = 0.0f;
+        u_acc[g] = 0.0f;
+    }
+    if ((H & 7) == 0) {
+        for (int c = lane * 8; c < H; c += 256) {
+            const uint4 gv = *reinterpret_cast<const uint4*>(gw + c);
+            const uint4 uv = *reinterpret_cast<const uint4*>(uw + c);
+            const __nv_bfloat162* gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
+            const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(&uv);
+            float2 gf[4], uf[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                gf[i] = __bfloat1622float2(gp[i]);
+                uf[i] = __bfloat1622float2(up[i]);
+            }
+            #pragma unroll
+            for (int g = 0; g < kG; ++g) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(normed_e + static_cast<size_t>(g) * H + c);
+                const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 xf = __bfloat1622float2(xp[i]);
+                    g_acc[g] = fmaf(gf[i].x, xf.x, fmaf(gf[i].y, xf.y, g_acc[g]));
+                    u_acc[g] = fmaf(uf[i].x, xf.x, fmaf(uf[i].y, xf.y, u_acc[g]));
+                }
+            }
+        }
+    } else {
+        for (int c = lane; c < H; c += 32) {
+            const float gf = __bfloat162float(gw[c]);
+            const float uf = __bfloat162float(uw[c]);
+            #pragma unroll
+            for (int g = 0; g < kG; ++g) {
+                const float xf = __bfloat162float(normed_e[static_cast<size_t>(g) * H + c]);
+                g_acc[g] = fmaf(gf, xf, g_acc[g]);
+                u_acc[g] = fmaf(uf, xf, u_acc[g]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int g = 0; g < kG; ++g) {
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            g_acc[g] += __shfl_xor_sync(0xFFFFFFFFu, g_acc[g], mask);
+            u_acc[g] += __shfl_xor_sync(0xFFFFFFFFu, u_acc[g], mask);
+        }
+        if (lane == 0) {
+            const size_t off = static_cast<size_t>(g) * inter + r;
+            const float gv = g_acc[g] + __bfloat162float(gate_h[off]);
+            const float uv = u_acc[g] + __bfloat162float(up_h[off]);
+            act[off] = __float2bfloat16((gv / (1.0f + expf(-gv))) * uv);
+        }
+    }
+}
+
+/** Projects `act[kG, inter]` through `down_w[rank, inter]` and applies `slot_scale[step]` across `kG` rows. */
+template <int kG>
+__global__ void hy4_dfly_lc_down_scale_bf16_batch_kernel(
+    const __nv_bfloat16* __restrict__ act,
+    const __nv_bfloat16* __restrict__ down_w,
+    const float* __restrict__ slot_scale,
+    int step,
+    __nv_bfloat16* __restrict__ low,
+    int inter,
+    int rank) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= rank) return;
+    const __nv_bfloat16* dw = down_w + static_cast<size_t>(r) * inter;
+    const float sc = (slot_scale != nullptr) ? slot_scale[step] : 1.0f;
+
+    float acc[kG];
+    #pragma unroll
+    for (int g = 0; g < kG; ++g) acc[g] = 0.0f;
+    if ((inter & 7) == 0) {
+        for (int c = lane * 8; c < inter; c += 256) {
+            const uint4 wv = *reinterpret_cast<const uint4*>(dw + c);
+            const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            float2 wf[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) wf[i] = __bfloat1622float2(wp[i]);
+            #pragma unroll
+            for (int g = 0; g < kG; ++g) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(act + static_cast<size_t>(g) * inter + c);
+                const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 xf = __bfloat1622float2(xp[i]);
+                    acc[g] = fmaf(wf[i].x, xf.x, fmaf(wf[i].y, xf.y, acc[g]));
+                }
+            }
+        }
+    } else {
+        for (int c = lane; c < inter; c += 32) {
+            const float wf = __bfloat162float(dw[c]);
+            #pragma unroll
+            for (int g = 0; g < kG; ++g) {
+                acc[g] = fmaf(wf, __bfloat162float(act[static_cast<size_t>(g) * inter + c]), acc[g]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int g = 0; g < kG; ++g) {
+        for (int mask = 16; mask > 0; mask >>= 1) acc[g] += __shfl_xor_sync(0xFFFFFFFFu, acc[g], mask);
+        if (lane == 0) low[static_cast<size_t>(g) * rank + r] = __float2bfloat16(acc[g] * sc);
+    }
+}
+
+/** Dispatches `f(std::integral_constant<int, kG>{})` for `1 <= G <= 8`. */
+template <int kG = 1, typename F>
+inline void dfly_lc_dispatch_g(int G, F&& f) {
+    if constexpr (kG <= 8) {
+        if (G == kG) f(std::integral_constant<int, kG>{});
+        else dfly_lc_dispatch_g<kG + 1>(G, f);
+    }
+}
+
+/** Computes scaled DFly2.1 logit-correction bottleneck `low[G, rank]` using precomputed `gate_h` and `up_h`. */
+inline void launch_dfly_lc_step_bf16(
+    const __nv_bfloat16* normed_e,
+    const __nv_bfloat16* gate_w,
+    const __nv_bfloat16* up_w,
+    const __nv_bfloat16* down_w,
+    const __nv_bfloat16* gate_h,
+    const __nv_bfloat16* up_h,
+    const float* slot_scale,
+    int step,
+    __nv_bfloat16* act,
+    __nv_bfloat16* low,
+    int G,
+    int H,
+    int inter,
+    int rank,
+    cudaStream_t stream) {
+    for (int off = 0; off < G; off += 8) {
+        const int chunk = std::min(8, G - off);
+        dfly_lc_dispatch_g(chunk, [&](auto tag) {
+            constexpr int kG = decltype(tag)::value;
+            hy4_dfly_lc_gate_up_swiglu_add_bf16_batch_kernel<kG><<<(inter + 7) / 8, 256, 0, stream>>>(
+                normed_e + static_cast<size_t>(off) * H, gate_w, up_w,
+                gate_h + static_cast<size_t>(off) * inter, up_h + static_cast<size_t>(off) * inter,
+                act + static_cast<size_t>(off) * inter, H, inter);
+            hy4_dfly_lc_down_scale_bf16_batch_kernel<kG><<<(rank + 7) / 8, 256, 0, stream>>>(
+                act + static_cast<size_t>(off) * inter, down_w, slot_scale, step,
+                low + static_cast<size_t>(off) * rank, inter, rank);
+        });
+    }
+}
+
+/** Adds `low[kG, rank] @ out_w^T` into `logits[kG, vocab]`, reading `out_w` once across all `kG` rows. */
+template <int kG>
+__global__ void hy4_dfly_lc_out_add_bf16_batch_kernel(
+    const __nv_bfloat16* __restrict__ low,
+    const __nv_bfloat16* __restrict__ out_w,
+    float* __restrict__ logits,
+    int vocab,
+    int rank) {
+    extern __shared__ __nv_bfloat16 s_low[];
+    const int tot = kG * rank;
+    for (int i = threadIdx.x; i < tot; i += blockDim.x) s_low[i] = low[i];
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int v = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (v >= vocab) return;
+    const __nv_bfloat16* w = out_w + static_cast<size_t>(v) * rank;
+
+    float acc[kG];
+    #pragma unroll
+    for (int g = 0; g < kG; ++g) acc[g] = 0.0f;
+    if ((rank & 7) == 0) {
+        for (int c = lane * 8; c < rank; c += 256) {
+            const uint4 wv = *reinterpret_cast<const uint4*>(w + c);
+            const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            float2 wf[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) wf[i] = __bfloat1622float2(wp[i]);
+            #pragma unroll
+            for (int g = 0; g < kG; ++g) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(s_low + static_cast<size_t>(g) * rank + c);
+                const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 xf = __bfloat1622float2(xp[i]);
+                    acc[g] = fmaf(wf[i].x, xf.x, fmaf(wf[i].y, xf.y, acc[g]));
+                }
+            }
+        }
+    } else {
+        for (int c = lane; c < rank; c += 32) {
+            const float wf = __bfloat162float(w[c]);
+            #pragma unroll
+            for (int g = 0; g < kG; ++g) {
+                acc[g] = fmaf(wf, __bfloat162float(s_low[static_cast<size_t>(g) * rank + c]), acc[g]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int g = 0; g < kG; ++g) {
+        for (int mask = 16; mask > 0; mask >>= 1) acc[g] += __shfl_xor_sync(0xFFFFFFFFu, acc[g], mask);
+        if (lane == 0) logits[static_cast<size_t>(g) * vocab + v] += acc[g];
+    }
+}
+
+/** Adds `low[G, rank] @ out_w^T` into `logits[G, vocab]` in BF16, sharing `out_w` reads across `G` rows. */
+inline void launch_dfly_lc_out_add_batch_bf16(
+    const __nv_bfloat16* low,
+    const __nv_bfloat16* out_w,
+    float* logits,
+    int G,
+    int vocab,
+    int rank,
+    cudaStream_t stream) {
+    for (int off = 0; off < G; off += 8) {
+        const int chunk = std::min(8, G - off);
+        dfly_lc_dispatch_g(chunk, [&](auto tag) {
+            constexpr int kG = decltype(tag)::value;
+            const size_t smem = static_cast<size_t>(kG) * static_cast<size_t>(rank) * sizeof(__nv_bfloat16);
+            hy4_dfly_lc_out_add_bf16_batch_kernel<kG><<<(vocab + 7) / 8, 256, smem, stream>>>(
+                low + static_cast<size_t>(off) * rank, out_w, logits + static_cast<size_t>(off) * vocab, vocab, rank);
+        });
+    }
 }
 
 }

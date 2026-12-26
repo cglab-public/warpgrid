@@ -256,6 +256,9 @@ struct Hy4FlashDFlyState {
     int32_t* d_reuse_indices = nullptr;
     __nv_bfloat16* d_lc_act = nullptr;
     __nv_bfloat16* d_lc_low = nullptr;
+    __nv_bfloat16* d_lc_gate_h = nullptr;
+    __nv_bfloat16* d_lc_up_h = nullptr;
+    __nv_bfloat16** d_last_hidden_by_slot = nullptr;
     float* d_logits_local = nullptr;
     float* d_conf_prob = nullptr;
 
@@ -546,6 +549,15 @@ public:
     }
     bool drafts_all_slots_together() const noexcept { return dfly_active(); }
     ElasticDecodePolicy elastic_decode_policy() const {
+        if (is_fitq2_model && dfly_active()) {
+            ElasticDecodePolicy p = elastic_policy_for(ElasticModelFamily::DeepSeekV41, false, false);
+            p.max_solo_k = std::max(p.max_solo_k, draft_k);
+            p.initial_solo_k = std::max(1, draft_k);
+            p.max_batch_k_c2 = std::max(p.max_batch_k_c2, draft_k);
+            p.max_batch_k_c4 = std::max(p.max_batch_k_c4, draft_k);
+            p.allow_pause_to_zero = false;
+            return p;
+        }
         return elastic_policy_for(ElasticModelFamily::GenericGguf, false, false);
     }
     template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }

@@ -43,12 +43,13 @@ inline constexpr int kSharedAttentionRows = 32;
 /** Prompt tokens of a FITQ 2.0 model between two decode steps: one box reads them in less than three seconds. */
 inline constexpr int kPrefillTokensWhileDecoding = 1024;
 
-/** Largest number of writing slots for which a FITQ 2.0 model writes faster with drafts than without. */
-inline constexpr int kFitq2DraftSlots = 2;
+/** Largest number of packed decode or verify rows handled in one pass by the CUDA backend. */
+inline constexpr int kHy4CudaPackedRows = 32;
 
 /** Returns the draft width of `slots` writing slots of a FITQ 2.0 model when `k` drafts are asked for. */
 inline int fitq2_draft_k(int slots, int k) noexcept {
-    return slots <= kFitq2DraftSlots ? hy4_flash_batch::packed_draft_k(slots, k) : 0;
+    if (slots <= 0 || k <= 0) return 0;
+    return std::max(0, std::min(k, kHy4CudaPackedRows / slots - 1));
 }
 
 /** Prefill tokens that the IndexPool search scores in one step. */

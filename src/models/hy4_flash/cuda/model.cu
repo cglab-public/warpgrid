@@ -201,7 +201,7 @@ void Hy4FlashModel::linear_proj(int T, const __nv_bfloat16* x, const Hy4FlashLin
             W.fitq2_code_idx, W.fitq2_rot_in, W.fitq2_unit, W.fitq2_centre};
         const uint32_t tokens = static_cast<uint32_t>(T);
         uint32_t step = tokens;
-        if (T >= hy4_cuda::kHy4MaxShareRows) {
+        if (T > hy4_cuda::kHy4CudaPackedRows) {
             const auto product = hy4_cuda::launch_fitq2_matrix_product(
                 x, view, reinterpret_cast<__nv_bfloat16*>(d_fitq_x_rot), y, tokens, stream);
             if (product == hy4_cuda::Fitq2Product::kDone) return;
@@ -586,11 +586,22 @@ void Hy4FlashModel::run_forward_chunk(
                 T, rows, kv_cap, kv_rank, rope_dim, rope_theta, cfg.rms_norm_eps, rope_interleaved, rope);
         }
 
-        if ((T == 1 || packed) && kv_rank == 512 && rope_dim == 64) {
+        if ((T == 1 || (!packed && T <= hy4_cuda::kHy4CudaPackedRows)) && kv_rank == 512 && rope_dim == 64) {
             const dim3 agrid(2, T, lw.local_heads);
             hy4_cuda::hy4_mla_absorb_q_rope_t1_kernel<<<agrid, 128, 0, stream>>>(
                 d_q_b, lw.kv_b_proj, d_q_mla, lw.local_heads, rows,
                 qk_nope, rope_dim, v_dim, kv_rank, rope_theta, rope_interleaved, rope);
+        } else if (T >= 2 && T <= 8 && packed) {
+            const dim3 agrid((kv_rank + 127) / 128, lw.local_heads, 1);
+            const size_t smem_a = static_cast<size_t>(T) * qk_nope * sizeof(float);
+            hy4_cuda::hy4_dispatch_rows(T, [&](auto tag) {
+                constexpr int kT = decltype(tag)::value;
+                hy4_cuda::hy4_mla_absorb_q_batch_kernel<kT><<<agrid, 128, smem_a, stream>>>(
+                    d_q_b, lw.kv_b_proj, d_q_mla, lw.local_heads, qk_nope, rope_dim, v_dim, kv_rank);
+            });
+            const dim3 rgrid(lw.local_heads, T);
+            hy4_cuda::hy4_mla_q_rope_write_kernel<<<rgrid, 32, 0, stream>>>(
+                d_q_b, d_q_mla, T, lw.local_heads, rows, qk_nope, rope_dim, kv_rank, rope_theta, rope_interleaved, rope);
         } else if (T > 1) {
             const float alpha = 1.0f;
             const float beta = 0.0f;
@@ -673,11 +684,11 @@ void Hy4FlashModel::run_forward_chunk(
         {
             const int sw = lw.is_swa ? cfg.sliding_window : 0;
             const int kv_stride = kv_rank + rope_dim;
-            const bool shared = T > (sparse_ptr != nullptr ? hy4_cuda::kHy4MaxShareRows : 1) && !packed && d_pos_ptr == nullptr;
+            const bool shared = T > hy4_cuda::kHy4CudaPackedRows && !packed && d_pos_ptr == nullptr;
             const bool per_token = kv_rank == 512 && rope_dim == 64;
             if (shared && (sparse_ptr == nullptr || per_token)) {
                 prefill_attention(l, T, start_pos, slot_id, sparse_ptr, sparse_k);
-            } else if ((T == 1 || packed || sparse_ptr != nullptr) && per_token) {
+            } else if ((T == 1 || packed || T <= hy4_cuda::kHy4CudaPackedRows || sparse_ptr != nullptr) && per_token) {
                 attention_per_token(
                     l, T, slot_id, d_q_mla, d_attn_lat, rows.d_pos, rows.d_row_slot, start_pos, sparse_ptr, sparse_k);
             } else if (T >= 2 && T <= 8 && !packed && sparse_ptr == nullptr && kv_rank <= 512 && kv_stride <= 768) {
@@ -718,7 +729,7 @@ void Hy4FlashModel::run_forward_chunk(
         if (cfg.gated_mla && lw.linear_gate.is_valid()) {
             linear_proj(T, d_norm, lw.linear_gate, d_attn_gate);
         }
-        if (T >= 2 && T <= hy4_cuda::kHy4MaxShareRows && (kv_rank & 7) == 0) {
+        if (T >= 2 && T <= 8 && packed && (kv_rank & 7) == 0) {
             constexpr int kWarpsPerBlock = 8;
             const dim3 ugrid((v_dim + kWarpsPerBlock - 1) / kWarpsPerBlock, lw.local_heads, 1);
             const size_t smem = static_cast<size_t>(T) * kv_rank * sizeof(__nv_bfloat16);
@@ -729,7 +740,7 @@ void Hy4FlashModel::run_forward_chunk(
                     d_attn_lat, lw.kv_b_proj, gate_ptr, d_attn_v, lw.local_heads, qk_nope, v_dim, kv_rank);
             };
             hy4_cuda::hy4_dispatch_rows(T, launch_unabs);
-        } else if (T > hy4_cuda::kHy4MaxShareRows) {
+        } else if ((packed && T > 8) || (!packed && T > hy4_cuda::kHy4CudaPackedRows)) {
             const float alpha = 1.0f;
             const float beta = 0.0f;
             const long long stride_a = static_cast<long long>(qk_nope + v_dim) * kv_rank;
@@ -835,9 +846,22 @@ void Hy4FlashModel::run_forward_chunk(
             g_hy4_prof.mark(kProfMoeRouterDown);
 
             if (lw.fitq2_moe.experts > 0u) {
-                hy4_cuda::launch_fitq2_moe_bf16(
-                    d_lat_in, d_moe_ids, d_moe_wts, lw.fitq2_moe, fitq2_moe_scratch, d_lat_out,
-                    static_cast<uint32_t>(T), static_cast<uint32_t>(cfg.num_experts_per_tok), cfg.swiglu_limit, stream);
+                if (!packed && T >= static_cast<int>(hy4_cuda::kFitq2MoeSmallRows) && T <= hy4_cuda::kHy4CudaPackedRows) {
+                    const int step = static_cast<int>(hy4_cuda::kFitq2MoeSmallRows - 1u);
+                    for (int t0 = 0; t0 < T; t0 += step) {
+                        const int cnt = std::min(step, T - t0);
+                        hy4_cuda::launch_fitq2_moe_bf16(
+                            d_lat_in + static_cast<size_t>(t0) * d_lat,
+                            d_moe_ids + static_cast<size_t>(t0) * cfg.num_experts_per_tok,
+                            d_moe_wts + static_cast<size_t>(t0) * cfg.num_experts_per_tok,
+                            lw.fitq2_moe, fitq2_moe_scratch, d_lat_out + static_cast<size_t>(t0) * d_lat,
+                            static_cast<uint32_t>(cnt), static_cast<uint32_t>(cfg.num_experts_per_tok), cfg.swiglu_limit, stream);
+                    }
+                } else {
+                    hy4_cuda::launch_fitq2_moe_bf16(
+                        d_lat_in, d_moe_ids, d_moe_wts, lw.fitq2_moe, fitq2_moe_scratch, d_lat_out,
+                        static_cast<uint32_t>(T), static_cast<uint32_t>(cfg.num_experts_per_tok), cfg.swiglu_limit, stream);
+                }
                 g_hy4_prof.mark(kProfMoeCtGu);
             } else if (lw.has_packed_ct_int4_experts) {
                 if (T > 16 && d_fp8_deq != nullptr &&

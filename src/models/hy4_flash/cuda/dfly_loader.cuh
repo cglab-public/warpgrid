@@ -94,7 +94,7 @@ void Hy4FlashModel::allocate_dfly_buffers() {
     const int kv_stride = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
     const int max_k = dfly.cfg.max_speculative_tokens();
     dfly.max_q = std::max(1, dfly.cfg.query_width(max_k));
-    const size_t R = static_cast<size_t>(hy4_flash_batch::kMaxRows);
+    const size_t R = static_cast<size_t>(hy4_cuda::kHy4CudaPackedRows);
     dfly.max_verify_l = max_k + 1;
     dfly.max_reuse_k = dfly.cfg.target_index_topk + dfly.cfg.context_local_window + dfly.max_q;
 
@@ -103,21 +103,25 @@ void Hy4FlashModel::allocate_dfly_buffers() {
     dfly.d_norm = static_cast<__nv_bfloat16*>(gpu_alloc(R * H * sizeof(__nv_bfloat16)));
     dfly.d_comb = static_cast<__nv_bfloat16*>(gpu_alloc(R * static_cast<size_t>(2 * H) * sizeof(__nv_bfloat16)));
     dfly.d_fused = static_cast<__nv_bfloat16*>(gpu_alloc(R * static_cast<size_t>(H) * sizeof(__nv_bfloat16)));
-    dfly.d_kv_block = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(dfly.max_q) * kv_stride * sizeof(__nv_bfloat16)));
+    dfly.d_kv_block = static_cast<__nv_bfloat16*>(gpu_alloc(R * kv_stride * sizeof(__nv_bfloat16)));
     dfly.d_reuse_indices = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(dfly.max_q) * dfly.max_reuse_k * sizeof(int32_t)));
 
     const int lc_inter_loc = std::max(1, dfly.cfg.logit_correction_intermediate_size / tp_size);
     const int lc_rank = std::max(1, dfly.cfg.logit_correction_rank);
-    dfly.d_lc_act = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(lc_inter_loc) * sizeof(__nv_bfloat16)));
+    dfly.d_lc_act = static_cast<__nv_bfloat16*>(gpu_alloc(R * static_cast<size_t>(lc_inter_loc) * sizeof(__nv_bfloat16)));
+    dfly.d_lc_gate_h = static_cast<__nv_bfloat16*>(gpu_alloc(R * static_cast<size_t>(lc_inter_loc) * sizeof(__nv_bfloat16)));
+    dfly.d_lc_up_h = static_cast<__nv_bfloat16*>(gpu_alloc(R * static_cast<size_t>(lc_inter_loc) * sizeof(__nv_bfloat16)));
     dfly.d_lc_low = static_cast<__nv_bfloat16*>(gpu_alloc(R * static_cast<size_t>(lc_rank) * sizeof(__nv_bfloat16)));
     dfly.d_logits_local = static_cast<float*>(gpu_alloc(R * static_cast<size_t>(vocab_count_loc) * sizeof(float)));
     dfly.d_conf_prob = static_cast<float*>(gpu_alloc(R * sizeof(float)));
 
     const int n_dfly = dfly.cfg.num_hidden_layers;
+    std::vector<__nv_bfloat16*> h_last_hidden(static_cast<size_t>(max_slots), nullptr);
     for (int s = 0; s < max_slots; ++s) {
         auto& sl = slots[static_cast<size_t>(s)];
         sl.last_target_hidden = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(H) * sizeof(__nv_bfloat16)));
         hy4_cuda_check(cudaMemset(sl.last_target_hidden, 0, static_cast<size_t>(H) * sizeof(__nv_bfloat16)), "dfly_h_zero");
+        h_last_hidden[static_cast<size_t>(s)] = sl.last_target_hidden;
         sl.dfly_target_topk.resize(static_cast<size_t>(n_dfly), nullptr);
         sl.dfly_verify_topk_scratch.resize(static_cast<size_t>(n_dfly), nullptr);
         sl.dfly_target_topk_len.assign(static_cast<size_t>(n_dfly), 0);
@@ -128,6 +132,13 @@ void Hy4FlashModel::allocate_dfly_buffers() {
                 gpu_alloc(static_cast<size_t>(dfly.max_verify_l) * dfly.cfg.target_index_topk * sizeof(int32_t)));
         }
     }
+    dfly.d_last_hidden_by_slot = static_cast<__nv_bfloat16**>(
+        gpu_alloc(static_cast<size_t>(max_slots) * sizeof(__nv_bfloat16*)));
+    hy4_cuda_check(
+        cudaMemcpy(
+            dfly.d_last_hidden_by_slot, h_last_hidden.data(),
+            static_cast<size_t>(max_slots) * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice),
+        "dfly_last_hidden_tbl");
 }
 
 void Hy4FlashModel::load_dfly_weights(const std::string& model_path) {

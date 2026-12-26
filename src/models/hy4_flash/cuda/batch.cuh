@@ -81,7 +81,7 @@ void Hy4FlashModel::capture_dfly_topk(
 
 void Hy4FlashModel::run_forward_rows(const hy4_flash_batch::RowPlan& plan) {
     const int N = plan.n_rows;
-    if (N <= 0 || N > hy4_flash_batch::kMaxRows) throw std::runtime_error("Hy4Flash batch: row count out of range");
+    if (N <= 0 || N > hy4_cuda::kHy4CudaPackedRows) throw std::runtime_error("Hy4Flash batch: row count out of range");
     for (int s = 0; s < plan.n_seqs; ++s) {
         const size_t si = static_cast<size_t>(s);
         if (dfly_active() && plan.seq_len[si] > dfly.max_verify_l) {
@@ -98,8 +98,8 @@ void Hy4FlashModel::run_forward_rows(const hy4_flash_batch::RowPlan& plan) {
 
     const size_t bytes = static_cast<size_t>(N) * sizeof(int32_t);
     int32_t* h_tok = h_pinned_rows;
-    int32_t* h_pos = h_pinned_rows + hy4_flash_batch::kMaxRows;
-    int32_t* h_slot = h_pinned_rows + 2 * hy4_flash_batch::kMaxRows;
+    int32_t* h_pos = h_pinned_rows + hy4_cuda::kHy4CudaPackedRows;
+    int32_t* h_slot = h_pinned_rows + 2 * hy4_cuda::kHy4CudaPackedRows;
     std::memcpy(h_tok, plan.tokens.data(), bytes);
     std::memcpy(h_pos, plan.row_pos.data(), bytes);
     std::memcpy(h_slot, plan.row_slot.data(), bytes);
@@ -206,7 +206,8 @@ template <typename F>
 void Hy4FlashModel::for_each_row_group(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, const int32_t* h_lens, int B, F&& f) {
     int off = 0;
-    for (const auto& [first, last] : hy4_flash_batch::partition_rows(h_lens, B, hy4_flash_batch::kMaxRows)) {
+    const int row_budget = is_fitq2_model ? hy4_cuda::kHy4CudaPackedRows : hy4_flash_batch::kMaxRows;
+    for (const auto& [first, last] : hy4_flash_batch::partition_rows(h_lens, B, row_budget)) {
         const hy4_flash_batch::RowPlan plan = hy4_flash_batch::make_row_plan(
             h_tokens + off, h_slots + first, h_positions + first,
             h_lens != nullptr ? h_lens + first : nullptr, last - first, max_slots, max_seq_len);
@@ -228,7 +229,7 @@ void Hy4FlashModel::bcast_rows_cmd(
 void Hy4FlashModel::check_batch_args(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, const int32_t* h_lens, int B) const {
     const auto plan = hy4_flash_batch::make_row_plan(h_tokens, h_slots, h_positions, h_lens, B, max_slots, max_seq_len);
-    const int cap = dfly_active() ? dfly.max_verify_l : hy4_flash_batch::kMaxRows;
+    const int cap = dfly_active() ? dfly.max_verify_l : hy4_cuda::kHy4CudaPackedRows;
     for (const int32_t len : plan.seq_len) {
         if (len > cap) throw std::runtime_error("Hy4Flash batch: verify length exceeds the packed row limit");
     }

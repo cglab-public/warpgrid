@@ -90,7 +90,7 @@ void test_moe_layer(const char* down_code) {
     Buf<float> act(kMaxRows * kTop * kWidth);
     Buf<float> dn(kMaxRows * kTop * kWidth);
     const Fitq2MoeScratch scratch{x_rot.d, gu.d, act.d, dn.d};
-    for (const size_t T : {size_t{1}, size_t{2}, size_t{4}, size_t{5}, size_t{7}, size_t{11}, kMaxRows}) {
+    for (const size_t T : {size_t{1}, size_t{2}, size_t{4}, size_t{5}, size_t{7}, size_t{11}, size_t{17}, size_t{20}, size_t{24}, kMaxRows}) {
         for (const float limit : {10.0f, 0.0f}) {
             Buf<__nv_bfloat16> out(T * kWidth);
             launch_fitq2_moe_bf16(
@@ -271,6 +271,120 @@ void test_dfly_logit_correction_bf16() {
     check(relative_error(got, delta) < 1e-2, "dfly bf16 logit correction added to logits");
 }
 
+/** Checks that FITQ 2.0 packed linear for T in {17, 20, 24, 32} matches T=1 bit for bit. */
+void test_fitq2_linear_packed_rows_bit_parity() {
+    constexpr uint32_t kMaxT = 32u;
+    constexpr uint32_t kN = 512u;
+    constexpr uint32_t kK = 512u;
+    hy4_fitq2_test::TinyArchive files("cuda_linear_parity");
+    hy4_fitq2_test::write_moe_layer(files, 1u, kN, "fq3", 0.02f, 0.05f);
+    ink::fitq2::Fitq2ModelArchive archive;
+    archive.open(files.path());
+    const std::string name = "model.layers.1.mlp.experts.0.down_proj.weight";
+    const auto& r = archive.manifest().tensors.at(name);
+    const uint32_t code_idx = ink::fitq2::code_idx_from_id(r.code_id);
+    const auto& code = ink::fitq2::FITQ2_CODE_TABLE[code_idx];
+    std::vector<uint32_t> h_streams(archive.part_bytes(name, "streams") / sizeof(uint32_t));
+    archive.read_part(name, "streams", h_streams.data(), h_streams.size() * sizeof(uint32_t));
+    std::vector<uint16_t> h_srow(kN);
+    archive.read_srow_as_f16(name, h_srow.data(), kN);
+    std::vector<uint32_t> h_signs(kK / 32u);
+    archive.read_part(r.sign_in, "bits", h_signs.data(), h_signs.size() * sizeof(uint32_t));
+
+    const auto x = rand_bf16(kMaxT * kK, 1.0f);
+    Buf<__nv_bfloat16> dx(x);
+    Buf<uint32_t> d_streams(h_streams), d_signs(h_signs);
+    Buf<uint16_t> d_srow(h_srow);
+    Buf<float> x_rot(kMaxT * kK), y_tilde(kMaxT * kN);
+    Buf<__nv_bfloat16> ref_bf16(kMaxT * kN);
+    Buf<float> ref_f32(kMaxT * kN);
+    for (uint32_t t = 0u; t < kMaxT; ++t) {
+        ink::cuda_fitq::launch_fitq2_packed_linear_bf16(
+            dx.d + static_cast<size_t>(t) * kK, d_streams.d, d_srow.d, d_signs.d, nullptr,
+            x_rot.d, y_tilde.d, ref_bf16.d + static_cast<size_t>(t) * kN, nullptr,
+            1u, kN, kK, code_idx, code.unit_f32(), code.centre, 128u, 1u, nullptr);
+        ink::cuda_fitq::launch_fitq2_packed_linear_bf16(
+            dx.d + static_cast<size_t>(t) * kK, d_streams.d, d_srow.d, d_signs.d, nullptr,
+            x_rot.d, y_tilde.d, nullptr, ref_f32.d + static_cast<size_t>(t) * kN,
+            1u, kN, kK, code_idx, code.unit_f32(), code.centre, 128u, 1u, nullptr);
+    }
+    const auto h_ref_bf16 = ref_bf16.get();
+    const auto h_ref_f32 = ref_f32.get();
+    for (const uint32_t T : {17u, 20u, 24u, 32u}) {
+        Buf<__nv_bfloat16> y_bf16(T * kN);
+        Buf<float> y_f32(T * kN);
+        ink::cuda_fitq::launch_fitq2_packed_linear_bf16(
+            dx.d, d_streams.d, d_srow.d, d_signs.d, nullptr,
+            x_rot.d, y_tilde.d, y_bf16.d, nullptr,
+            T, kN, kK, code_idx, code.unit_f32(), code.centre, 128u, 1u, nullptr);
+        ink::cuda_fitq::launch_fitq2_packed_linear_bf16(
+            dx.d, d_streams.d, d_srow.d, d_signs.d, nullptr,
+            x_rot.d, y_tilde.d, nullptr, y_f32.d,
+            T, kN, kK, code_idx, code.unit_f32(), code.centre, 128u, 1u, nullptr);
+        const auto got_bf16 = y_bf16.get();
+        const auto got_f32 = y_f32.get();
+        const std::vector<__nv_bfloat16> exp_bf16(h_ref_bf16.begin(), h_ref_bf16.begin() + static_cast<std::ptrdiff_t>(T * kN));
+        const std::vector<float> exp_f32(h_ref_f32.begin(), h_ref_f32.begin() + static_cast<std::ptrdiff_t>(T * kN));
+        check(same_bits(got_bf16, exp_bf16), "fitq2 packed linear bf16 bit parity T=" + std::to_string(T));
+        check(std::memcmp(got_f32.data(), exp_f32.data(), got_f32.size() * sizeof(float)) == 0,
+              "fitq2 packed linear f32 bit parity T=" + std::to_string(T));
+    }
+}
+
+/** Checks precomputed hidden-half and batched G-slot BF16 logit correction against the host reference. */
+void test_dfly_logit_correction_prep_step_bf16() {
+    constexpr size_t kH = 512u;
+    constexpr size_t kInter = 256u;
+    constexpr size_t kRank = 256u;
+    constexpr size_t kVocab = 1024u;
+    constexpr size_t kG = 4u;
+    constexpr size_t kSteps = 3u;
+    constexpr size_t kN = kG * kSteps;
+    const auto h_in = rand_bf16(kN * kH, 1.0f);
+    const auto e_in = rand_bf16(kN * kH, 1.0f);
+    const auto gate = rand_bf16(kInter * 2u * kH, 0.05f);
+    const auto up = rand_bf16(kInter * 2u * kH, 0.05f);
+    const auto down = rand_bf16(kRank * kInter, 0.05f);
+    const auto out_w = rand_bf16(kVocab * kRank, 0.1f);
+    const std::vector<float> scales = {0.75f, 1.25f, 0.5f};
+    std::vector<float> base(kN * kVocab);
+    for (size_t i = 0; i < base.size(); ++i) base[i] = static_cast<float>(i % 11u) - 5.0f;
+
+    const auto hf = to_f32(h_in), ef = to_f32(e_in);
+    const auto gf = to_f32(gate), uf = to_f32(up), df = to_f32(down), of = to_f32(out_w);
+    std::vector<float> expected = base;
+    for (size_t s = 0; s < kSteps; ++s) {
+        for (size_t g = 0; g < kG; ++g) {
+            const size_t row = s * kG + g;
+            std::vector<float> comb(2u * kH);
+            std::copy(hf.begin() + row * kH, hf.begin() + (row + 1u) * kH, comb.begin());
+            std::copy(ef.begin() + row * kH, ef.begin() + (row + 1u) * kH, comb.begin() + kH);
+            const auto gv = mat_vec(gf, comb.data(), kInter, 2u * kH);
+            const auto uv = mat_vec(uf, comb.data(), kInter, 2u * kH);
+            std::vector<float> act(kInter);
+            for (size_t i = 0; i < kInter; ++i) act[i] = ink::hy4_flash_ref::clamped_swiglu(gv[i], uv[i], 0.0f);
+            auto low = mat_vec(df, act.data(), kRank, kInter);
+            for (float& v : low) v *= scales[s];
+            const auto delta = mat_vec(of, low.data(), kVocab, kRank);
+            for (size_t v = 0; v < kVocab; ++v) expected[row * kVocab + v] += delta[v];
+        }
+    }
+
+    Buf<__nv_bfloat16> dh(h_in), de(e_in), dg(gate), du(up), dd(down), dout(out_w);
+    Buf<__nv_bfloat16> d_gh(kN * kInter), d_uh(kN * kInter), d_act(kG * kInter), d_low(kG * kRank);
+    Buf<float> d_scales(scales), d_logits(base);
+    launch_dfly_lc_prep_hidden_bf16(dh.d, dg.d, du.d, d_gh.d, d_uh.d, kN, kH, kInter, nullptr);
+    for (size_t s = 0; s < kSteps; ++s) {
+        const size_t row0 = s * kG;
+        launch_dfly_lc_step_bf16(
+            de.d + row0 * kH, dg.d, du.d, dd.d, d_gh.d + row0 * kInter, d_uh.d + row0 * kInter,
+            d_scales.d, static_cast<int>(s), d_act.d, d_low.d, kG, kH, kInter, kRank, nullptr);
+        launch_dfly_lc_out_add_batch_bf16(
+            d_low.d, dout.d, d_logits.d + row0 * kVocab, kG, kVocab, kRank, nullptr);
+    }
+    check(relative_error(d_logits.get(), expected) < 1e-2, "dfly bf16 precomputed hidden and batched step");
+}
+
 }
 
 /** Checks that token and pair counts beyond the kernel grid and the scratch are refused before any launch. */
@@ -293,6 +407,8 @@ int main() {
     run("moe_layer_fq3p5", [] { test_moe_layer("fq3p5"); });
     run("engram_int4_lookup", test_engram_int4_lookup);
     run("dfly_logit_correction_bf16", test_dfly_logit_correction_bf16);
+    run("fitq2_linear_packed_rows_bit_parity", test_fitq2_linear_packed_rows_bit_parity);
+    run("dfly_logit_correction_prep_step_bf16", test_dfly_logit_correction_prep_step_bf16);
     if (const char* model_dir = std::getenv("HY4_TEST_MODEL_DIR")) {
         for (const int layer : {1, 2, 41}) {
             run("checkpoint_moe_layer", [=] { test_checkpoint_moe_layer(model_dir, layer); });

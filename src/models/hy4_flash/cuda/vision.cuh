@@ -54,12 +54,12 @@ void Hy4FlashModel::load_vision() {
         delete t;
     });
     hy4_cuda::load_vision_tower(*fitq2_archive, vision_cfg, max_patches, *tower, &weight_arena);
-    const size_t rows = static_cast<size_t>(std::max(max_chunk, hy4_flash_batch::kMaxRows));
+    const size_t rows = static_cast<size_t>(std::max(max_chunk, hy4_cuda::kHy4CudaPackedRows));
     d_rope_thw = static_cast<int32_t*>(gpu_alloc(rows * 3u * sizeof(int32_t)));
     d_group_rope_thw = static_cast<int32_t*>(gpu_alloc(rows * 3u * sizeof(int32_t)));
     d_image_rows = static_cast<int32_t*>(gpu_alloc(rows * sizeof(int32_t)));
     h_pinned_rope = static_cast<int32_t*>(
-        host_pinned_alloc(static_cast<size_t>(hy4_flash_batch::kMaxRows) * 6u * sizeof(int32_t), nullptr));
+        host_pinned_alloc(static_cast<size_t>(hy4_cuda::kHy4CudaPackedRows) * 6u * sizeof(int32_t), nullptr));
     vision_tower = std::move(tower);
     fprintf(stderr, "[hy4_flash rank=%d] vision tower: %.2f GiB for images of up to %d patches\n",
             tp_rank, static_cast<double>(vision_tower->device_bytes) / (1024.0 * 1024.0 * 1024.0), max_patches);
@@ -143,7 +143,7 @@ void Hy4FlashModel::write_rope_position(int slot_id, int pos, int32_t* thw) cons
 void Hy4FlashModel::upload_rope_rows(const int32_t* row_slots, const int32_t* row_positions, int n) {
     if (!has_vision()) return;
     const int R = cfg.compressed_indexer_compress_ratio;
-    int32_t* h_group = h_pinned_rope + 3 * hy4_flash_batch::kMaxRows;
+    int32_t* h_group = h_pinned_rope + 3 * hy4_cuda::kHy4CudaPackedRows;
     for (int t = 0; t < n; ++t) {
         write_rope_position(row_slots[t], row_positions[t], h_pinned_rope + 3 * t);
         write_rope_position(row_slots[t], row_positions[t] / R * R, h_group + 3 * t);
