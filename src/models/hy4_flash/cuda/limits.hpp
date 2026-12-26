@@ -27,6 +27,24 @@ inline constexpr int kMaxIndexHeads = 16;
 inline constexpr int kMaxIndexHeadWidth = 128;
 inline constexpr int kMaxSelectedGroups = 512;
 
+/** Prefill tokens in one block that reads its selected KV rows as one matrix. */
+inline constexpr int kSharedBlockRows = 32;
+
+/** Largest number of different KV rows for such a block. With more rows, the kernel that works per token is faster. */
+inline constexpr int kMaxSharedColumns = 12288;
+
+/** Attention scores that one matrix product writes at most. */
+inline constexpr size_t kSharedAttentionCells = size_t{8} << 20;
+
+/** Largest number of tokens in one of these matrix products. The scores of a sliding window then stay in the GPU cache. */
+inline constexpr int kSharedAttentionRows = 32;
+
+/** Prompt tokens of a FITQ 2.0 model between two decode steps: one box reads them in less than three seconds. */
+inline constexpr int kPrefillTokensWhileDecoding = 1024;
+
+/** Prefill tokens that the IndexPool search scores in one step. */
+inline constexpr int kIndexScoreRows = 128;
+
 /** Largest width of one Engram head: three warps with four values for each thread. */
 inline constexpr int kMaxEngramHeadWidth = 384;
 
@@ -52,8 +70,11 @@ inline void check_model_limits(const Hy4FlashConfig& cfg) {
     if (cfg.use_compressed_indexer) {
         at_most("compressed_indexer_num_attention_heads", cfg.compressed_indexer_num_attention_heads, kMaxIndexHeads);
         at_most("compressed_indexer_head_dim", cfg.compressed_indexer_head_dim, kMaxIndexHeadWidth);
+        require(cfg.compressed_indexer_head_dim % 8 == 0, "compressed_indexer_head_dim must be a multiple of 8");
         at_most("compressed_indexer_candidate_topk", cfg.compressed_indexer_candidate_topk,
                 kMaxSelectedGroups * cfg.compressed_indexer_compress_ratio);
+        require(cfg.compressed_indexer_candidate_topk % cfg.compressed_indexer_compress_ratio == 0,
+                "compressed_indexer_candidate_topk must be a multiple of compressed_indexer_compress_ratio");
     }
     at_most("hidden_size", cfg.hidden_size, kMaxHiddenSize);
     for (const auto& [name, width] : {std::pair{"hidden_size", cfg.hidden_size}, std::pair{"q_lora_rank", cfg.q_lora_rank},

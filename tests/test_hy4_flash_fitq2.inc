@@ -187,7 +187,9 @@ static void test_hy4_flash_cuda_limits() {
     EXPECT_TRUE(refused("compress_ratio", [](auto& c) { c.compressed_indexer_compress_ratio = 32; }));
     EXPECT_TRUE(refused("indexer_num_attention_heads", [](auto& c) { c.compressed_indexer_num_attention_heads = 17; }));
     EXPECT_TRUE(refused("indexer_head_dim", [](auto& c) { c.compressed_indexer_head_dim = 129; }));
+    EXPECT_TRUE(refused("indexer_head_dim must be a multiple of 8", [](auto& c) { c.compressed_indexer_head_dim = 124; }));
     EXPECT_TRUE(refused("indexer_candidate_topk", [](auto& c) { c.compressed_indexer_candidate_topk = 2049; }));
+    EXPECT_TRUE(refused("candidate_topk must be a multiple", [](auto& c) { c.compressed_indexer_candidate_topk = 2046; }));
     EXPECT_TRUE(refused("hidden_size", [](auto& c) { c.hidden_size = 8200; }));
     EXPECT_TRUE(refused("hidden_size must be a multiple of 16", [](auto& c) { c.hidden_size = 3080; }));
     EXPECT_TRUE(refused("q_lora_rank must be a multiple of 16", [](auto& c) { c.q_lora_rank = 1032; }));

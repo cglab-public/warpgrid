@@ -53,7 +53,7 @@ void Hy4FlashModel::load_vision() {
         hy4_cuda::free_vision_tower(*t);
         delete t;
     });
-    hy4_cuda::load_vision_tower(*fitq2_archive, vision_cfg, max_patches, *tower);
+    hy4_cuda::load_vision_tower(*fitq2_archive, vision_cfg, max_patches, *tower, &weight_arena);
     const size_t rows = static_cast<size_t>(std::max(max_chunk, hy4_flash_batch::kMaxRows));
     d_rope_thw = static_cast<int32_t*>(gpu_alloc(rows * 3u * sizeof(int32_t)));
     d_group_rope_thw = static_cast<int32_t*>(gpu_alloc(rows * 3u * sizeof(int32_t)));

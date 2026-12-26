@@ -7,7 +7,10 @@
 #include "model_backend.hpp"
 #include "models/hy4_flash/batch_plan.hpp"
 #include "models/hy4_flash/config.hpp"
+#include "models/hy4_flash/cuda/device_arena.hpp"
 #include "models/hy4_flash/cuda/fitq2_banks.hpp"
+#include "models/hy4_flash/cuda/limits.hpp"
+#include "models/hy4_flash/cuda/shared_attention.hpp"
 #include "models/hy4_flash/dfly_config.hpp"
 #include "models/hy4_flash/dfly_reference.hpp"
 #include "models/hy4_flash/reference.hpp"
@@ -377,8 +380,13 @@ public:
     float** d_kv_scale_by_slot = nullptr;
     __nv_bfloat16** d_idx_token_k_by_slot = nullptr;
     __nv_bfloat16** d_idx_pool_k_by_slot = nullptr;
-    __nv_bfloat16* d_kv_prefill_scratch = nullptr;
-    int kv_prefill_scratch_rows = 0;
+    hy4_cuda::SharedAttentionBuffers shared_buffers;
+    uint32_t* d_shared_marks = nullptr;
+    int32_t* d_shared_before = nullptr;
+    int32_t* d_shared_list = nullptr;
+    int32_t* d_shared_count = nullptr;
+    uint32_t* d_shared_mask = nullptr;
+    std::vector<int32_t> h_shared_count;
     float* d_row_logits_local = nullptr;
     float* d_row_logits_all = nullptr;
     float* d_row_max_vals = nullptr;
@@ -437,8 +445,6 @@ public:
     __nv_bfloat16* d_moe_gu_scratch = nullptr;
     __nv_bfloat16* d_moe_act_scratch = nullptr;
     __nv_bfloat16* d_moe_y_grouped = nullptr;
-    float* d_attn_scores_f32 = nullptr;
-    size_t attn_scores_elems = 0;
 
     float* d_logits_local = nullptr;
     float* d_logits = nullptr;
@@ -504,6 +510,10 @@ public:
     int dspark_swa_window() const noexcept { return 0; }
     int dspark_kv_capacity() const noexcept { return 0; }
     int prefill_mega_chunk_size() const noexcept { return max_chunk; }
+
+    /** Returns how many prompt tokens the server may read between two decode steps, or 0 for no limit of its own. */
+    int prefill_tokens_while_decoding() const noexcept { return is_fitq2_model ? hy4_cuda::kPrefillTokensWhileDecoding : 0; }
+
     bool has_vision() const override { return vision_tower != nullptr; }
     int vision_patch_size() const noexcept { return vision_cfg.patch; }
     int vision_merge_size() const noexcept { return vision_cfg.merge; }
@@ -581,6 +591,7 @@ public:
 private:
     const fitq2::Fitq2ModelArchive* fitq2_archive = nullptr;
     std::unordered_map<std::string, uint32_t*> fitq2_sign_tables;
+    hy4_cuda::DeviceArena weight_arena;
 
     void* gpu_alloc(size_t bytes);
     void* host_pinned_alloc(size_t bytes, void** out_dev_ptr);
@@ -626,7 +637,7 @@ private:
     /** Frees every device and pinned allocation, graph and handle of the model. */
     void release() noexcept;
     /** Throws when the weights and buffers still to be allocated do not fit in the free memory. */
-    void check_fitq2_memory(bool runtime_allocated) const;
+    size_t check_fitq2_memory(bool runtime_allocated) const;
     /** Throws when the shard data of an exact tensor differs in dtype or size from the manifest. */
     void check_fitq2_payloads(const SafetensorsFile& st) const;
     void load_vision_config(const std::string& model_path);
@@ -655,6 +666,10 @@ private:
         const int32_t* h_tokens, int T, int start_pos, int slot_id,
         bool need_full_logits, const int32_t* d_pos_ptr = nullptr,
         const hy4_flash_batch::RowPlan* plan = nullptr);
+    void prefill_attention(int layer, int T, int start_pos, int slot_id, const int32_t* topk, int sparse_k);
+    void attention_per_token(
+        int layer, int T, int slot_id, const __nv_bfloat16* q, __nv_bfloat16* out, const int32_t* d_pos, const int32_t* d_row_slots,
+        int start_pos, const int32_t* topk, int sparse_k);
     void run_forward_decode_m1(int32_t tok, int start_pos, int slot_id, bool need_full_logits);
     void execute_reset_cache_local(int slot_id);
     int32_t execute_forward_greedy_local(const int32_t* h_tokens, int T, int start_pos, int slot_id);

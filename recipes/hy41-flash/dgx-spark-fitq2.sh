@@ -11,7 +11,7 @@ exec "${WARPGRID_BIN}" \
     --port "${PORT:-8888}" \
     --max-slots "${MAX_SLOTS:-4}" \
     --max-seq "${MAX_SEQ:-262144}" \
-    --max-chunk "${MAX_CHUNK:-512}" \
+    --max-chunk "${MAX_CHUNK:-2048}" \
     --kv-dtype "${KV_DTYPE:-fp8}" \
     --draft-k "${DRAFT_K:-0}" \
     --reserve-answer-tokens "${RESERVE_ANSWER_TOKENS:-128}" \
