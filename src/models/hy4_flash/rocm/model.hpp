@@ -19,6 +19,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace ink {
@@ -345,6 +346,10 @@ private:
     struct Bump;
 
     hipStream_t stream_ = nullptr;
+    hipStream_t aux_stream_ = nullptr;
+    hipEvent_t fork_ev_ = nullptr;
+    hipEvent_t join_ev_ = nullptr;
+    bool capturing_graph_ = false;
     std::vector<void*> vram_allocs_;
     std::vector<void*> gtt_allocs_;
     size_t vram_bytes_ = 0u;
@@ -446,10 +451,28 @@ private:
         int count = 0;
     };
     std::map<std::string, Stage> stages_;
+    struct DraftGraphKey {
+        int G = 0;
+        int k_eff = 0;
+        int key_bucket = 0;
+        uint64_t reuse_mask = 0ull;
+        bool confidence = false;
+        std::array<int32_t, 4> slots = {-1, -1, -1, -1};
+        bool operator<(const DraftGraphKey& o) const noexcept {
+            return std::tie(G, k_eff, key_bucket, reuse_mask, confidence, slots) <
+                   std::tie(o.G, o.k_eff, o.key_bucket, o.reuse_mask, o.confidence, o.slots);
+        }
+    };
+    std::map<uint64_t, hipGraphExec_t> forward_graphs_;
+    std::map<DraftGraphKey, hipGraphExec_t> draft_graphs_;
+    const void* moe_group_counts_ptr_ = nullptr;
+    bool use_hip_graph_ = true;
     long profiled_rows_ = 0;
     int run_slot_ = -1;
     int run_pos_ = 0;
     double stage_mark_ = 0.0;
+
+    void destroy_graphs();
 
     void* vram_alloc(size_t bytes);
     void* gtt_alloc(size_t bytes);
@@ -487,7 +510,7 @@ private:
     void engram_block(const Hy4RocmEngram& eg, int ordinal, int T);
     void attention_block(int layer, hy4_rocm::Hy4Rows rows, int max_end);
     const int32_t* index_block(int layer, hy4_rocm::Hy4Rows rows, int max_end);
-    void mlp_block(const Hy4RocmMlp& mlp, int T, Bf16* out);
+    void mlp_block(const Hy4RocmMlp& mlp, int T, Bf16* out, bool add_to_out = false);
     void moe_block(const Hy4RocmMoe& moe, const Hy4RocmMlp& shared, int T);
     void commit_row(int slot_id, int committed_len, int row, int n_rows);
     hy4_flash_batch::RowPlan prefill(const int32_t* h_tokens, int T, int start_pos, int slot_id);

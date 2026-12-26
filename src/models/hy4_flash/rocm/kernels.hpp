@@ -81,7 +81,12 @@ constexpr size_t hy4_padded_row(size_t n) { return n >= 2048u && n % 1024u == 0u
 void launch_hy4_fitq2_linear(
     const __hip_bfloat16* x, const uint32_t* streams, const uint16_t* srow_f16, const uint32_t* isigns, float* x_rot,
     __hip_bfloat16* y_bf16, float* y_f32, uint32_t T, uint32_t N, uint32_t K, uint32_t code_id, float unit, float centre,
-    uint32_t rot_in, bool reuse_rot, hipStream_t stream, uint32_t ldx = 0, uint32_t ldy = 0);
+    uint32_t rot_in, bool reuse_rot, hipStream_t stream, uint32_t ldx = 0, uint32_t ldy = 0, bool add_to_y = false);
+
+void launch_hy4_fitq2_swiglu_down(
+    const __hip_bfloat16* gate, const __hip_bfloat16* up, const uint32_t* streams, const uint16_t* srow_f16,
+    const uint32_t* isigns, float* x_rot, __hip_bfloat16* y_bf16, uint32_t T, uint32_t N, uint32_t K, uint32_t code_id,
+    float unit, float centre, uint32_t rot_in, hipStream_t stream, bool add_to_y = false);
 
 /** RMSNorms rows `[T, H]` with BF16 weight `w`. */
 void launch_hy4_rmsnorm_bf16(
@@ -91,7 +96,7 @@ void launch_hy4_rmsnorm_bf16(
 void launch_hy4_ihc_pre(
     const __hip_bfloat16* x, const float* hc_fn, const float* hc_scale, const float* hc_base,
     __hip_bfloat16* y, float* post, int T, int hc, int H, float magnitude, float hc_eps, float norm_eps,
-    hipStream_t stream, uint32_t ldx = 0);
+    hipStream_t stream, uint32_t ldx = 0, const __hip_bfloat16* norm_w = nullptr);
 
 /** Adds `post[t, c] * rmsnorm(sub_out[t])` into `residual[T, hc, H]`; a null `norm_w` skips the norm. */
 void launch_hy4_rmsnorm_ihc_post(
@@ -223,7 +228,8 @@ void launch_hy4_fitq2_latent_moe_bf16(
     const uint32_t* dn_streams, const uint16_t* dn_srow_f16, const uint32_t* dn_isigns,
     float* x_rot, __hip_bfloat16* act, float* act_rot, __hip_bfloat16* routed, __hip_bfloat16* out,
     uint32_t T, uint32_t K_top, uint32_t D, uint32_t inter, uint32_t gu_rot_in, uint32_t dn_rot_in,
-    float swiglu_limit, hipStream_t stream, Hy4StageHook stage = {});
+    float swiglu_limit, hipStream_t stream, Hy4StageHook stage = {}, const uint32_t* out_isigns = nullptr,
+    float* out_rot = nullptr, uint32_t out_rot_in = 1u);
 
 /**
  * Fuses each target hidden state `target_hidden[B, H]` into slot 0 of `blocks[B, Q, H]`, and into slots 1 and 2 in
@@ -238,7 +244,7 @@ void launch_hy4_dfly_mtp_fusion(
 /** Builds `[Q, topk_len + local_window + Q]` draft attention positions from the target's top-k history. */
 void launch_hy4_dfly_reuse_indices(
     const int32_t* target_topk, int32_t* out, int topk_len, int local_window, int Q, int anchor_pos,
-    hipStream_t stream);
+    hipStream_t stream, const int32_t* d_anchor_pos = nullptr);
 
 /**
  * Draft MLA attention. Row `t` is draft slot `t % Q` of draft block `t / Q`; it reads its slot's target KV before the
