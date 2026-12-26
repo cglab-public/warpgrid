@@ -1329,6 +1329,8 @@ NemoChonkLinearWeight NemoChonkModel::upload_linear_cols(
 }
 
 void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk, int n_slots) {
+    static_assert(kKvBlockSize == kNemoChonkKvBlockSize,
+                  "prefix-cache block size must match paged KV block size");
     auto t0 = std::chrono::steady_clock::now();
     cfg = NemoChonkConfig::load_from_dir(model_path);
     tp_plan = NemoChonkTpPlan::make(cfg, tp_size, tp_rank);
@@ -3378,7 +3380,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         d_block_tables = reinterpret_cast<int32_t*>(
             gpu_alloc((size_t)max_slots * (size_t)d_block_tables_stride * sizeof(int32_t)));
         nc_cuda_check(cudaMemsetAsync(
-            d_block_tables, 0,
+            d_block_tables, 0xFF,
             (size_t)max_slots * (size_t)d_block_tables_stride * sizeof(int32_t), stream),
             "block_tables_zero");
         nc_cuda_check(cudaStreamSynchronize(stream), "block_tables_zero_sync");
@@ -3744,11 +3746,15 @@ void NemoChonkModel::execute_set_slot_block_table_local(int slot_id, const int32
     } else {
         sl.block_table.clear();
     }
-    if (paged_kv && d_block_tables && blocks && num_blocks > 0) {
-        const int n = std::min(num_blocks, d_block_tables_stride);
+    if (paged_kv && d_block_tables) {
         int32_t* dst = d_block_tables + (size_t)slot_id * (size_t)d_block_tables_stride;
-        nc_cuda_check(cudaMemcpyAsync(dst, blocks, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
-                      "slot_block_table_h2d");
+        nc_cuda_check(cudaMemsetAsync(dst, 0xFF, (size_t)d_block_tables_stride * sizeof(int32_t), stream),
+                      "slot_block_table_clear");
+        if (blocks && num_blocks > 0) {
+            const int n = std::min(num_blocks, d_block_tables_stride);
+            nc_cuda_check(cudaMemcpyAsync(dst, blocks, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
+                          "slot_block_table_h2d");
+        }
         nc_cuda_check(cudaStreamSynchronize(stream), "slot_block_table_sync");
     }
 }
@@ -6322,6 +6328,15 @@ void NemoChonkModel::execute_tree_commit_local(const int32_t* path_nodes, int em
     if (last_node < 0 || last_node >= verify_cp_width) return;
     execute_rollback_local(last_node + 1, slot_id);
 
+    auto paged_row_ptr = [&](uint8_t* base, size_t pos, size_t row_bytes) -> uint8_t* {
+        const size_t blk = pos / kKvBlockSize;
+        if (blk >= sl.block_table.size()) {
+            throw std::runtime_error("NemoChonk tree_compact block table is too short for position");
+        }
+        const int32_t phys = sl.block_table[blk];
+        if (phys < 0) throw std::runtime_error("NemoChonk tree_compact block table has an unassigned block");
+        return base + ((size_t)phys * kKvBlockSize + pos % kKvBlockSize) * row_bytes;
+    };
     for (int k = 1; k < emitted; ++k) {
         const int src_node = path_nodes[k];
         if (src_node == k) continue;
@@ -6329,13 +6344,9 @@ void NemoChonkModel::execute_tree_commit_local(const int32_t* path_nodes, int em
         const size_t src_pos = (size_t)(anchor_pos + src_node);
         for (int ix = 0; ix < cfg.num_dsa_indexers; ++ix) {
             if (paged_kv) {
-                if (dst_pos / kKvBlockSize >= sl.block_table.size() ||
-                    src_pos / kKvBlockSize >= sl.block_table.size()) continue;
                 uint8_t* base = kv_pool_dsa_idx_k[(size_t)ix];
-                uint8_t* dst_row = base + ((size_t)sl.block_table[dst_pos / kKvBlockSize] * kKvBlockSize +
-                                           dst_pos % kKvBlockSize) * kNemoChonkIndexerRowBytes;
-                const uint8_t* src_row = base + ((size_t)sl.block_table[src_pos / kKvBlockSize] * kKvBlockSize +
-                                                 src_pos % kKvBlockSize) * kNemoChonkIndexerRowBytes;
+                uint8_t* dst_row = paged_row_ptr(base, dst_pos, kNemoChonkIndexerRowBytes);
+                const uint8_t* src_row = paged_row_ptr(base, src_pos, kNemoChonkIndexerRowBytes);
                 nc_cuda_check(cudaMemcpyAsync(
                     dst_row, src_row, kNemoChonkIndexerRowBytes, cudaMemcpyDeviceToDevice, stream),
                     "tree_compact_idx_k");
@@ -6348,13 +6359,9 @@ void NemoChonkModel::execute_tree_commit_local(const int32_t* path_nodes, int em
         }
         for (int d = 0; d < cfg.num_dsa_blocks; ++d) {
             if (paged_kv) {
-                if (dst_pos / kKvBlockSize >= sl.block_table.size() ||
-                    src_pos / kKvBlockSize >= sl.block_table.size()) continue;
                 uint8_t* base = kv_pool_dsa_kv[(size_t)d];
-                uint8_t* dst_row = base + ((size_t)sl.block_table[dst_pos / kKvBlockSize] * kKvBlockSize +
-                                           dst_pos % kKvBlockSize) * kNemoChonkKvRowBytes;
-                const uint8_t* src_row = base + ((size_t)sl.block_table[src_pos / kKvBlockSize] * kKvBlockSize +
-                                                 src_pos % kKvBlockSize) * kNemoChonkKvRowBytes;
+                uint8_t* dst_row = paged_row_ptr(base, dst_pos, kNemoChonkKvRowBytes);
+                const uint8_t* src_row = paged_row_ptr(base, src_pos, kNemoChonkKvRowBytes);
                 nc_cuda_check(cudaMemcpyAsync(
                     dst_row, src_row, kNemoChonkKvRowBytes, cudaMemcpyDeviceToDevice, stream),
                     "tree_compact_kv");
