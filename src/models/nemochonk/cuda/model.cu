@@ -1333,6 +1333,20 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                   "prefix-cache block size must match paged KV block size");
     auto t0 = std::chrono::steady_clock::now();
     cfg = NemoChonkConfig::load_from_dir(model_path);
+    // Fixed-layout CUDA kernels assume these dimensions; reject mismatches at load instead of
+    // risking out-of-bounds accesses in the kernels.
+    if (cfg.head_dim != 256) {
+        throw std::runtime_error("NemoChonk CUDA: unsupported head_dim " + std::to_string(cfg.head_dim) + " (expected 256)");
+    }
+    if (cfg.dsa.head_dim != 128) {
+        throw std::runtime_error("NemoChonk CUDA: unsupported indexer head_dim " + std::to_string(cfg.dsa.head_dim) + " (expected 128)");
+    }
+    if (cfg.num_residuals > 8) {
+        throw std::runtime_error("NemoChonk CUDA: num_residuals > 8 is unsupported");
+    }
+    if (cfg.moe.num_experts > 1024 || cfg.moe.num_experts_per_tok > 32) {
+        throw std::runtime_error("NemoChonk CUDA: MoE experts/top-k exceed supported shared-memory limits");
+    }
     tp_plan = NemoChonkTpPlan::make(cfg, tp_size, tp_rank);
     NemoChonkTpPlan tp_plan_r1 = (tp_size > 1) ? NemoChonkTpPlan::make(cfg, tp_size, 1) : tp_plan;
 
