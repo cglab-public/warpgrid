@@ -742,6 +742,7 @@ __device__ __forceinline__ void df2_warp_offer(
             df2_minheap_push(hv, hi, K_eff, cv, ci);
         }
     }
+    __syncwarp(0xFFFFFFFFu);
     min_v = __shfl_sync(0xFFFFFFFFu, hv[0], 0);
     min_i = __shfl_sync(0xFFFFFFFFu, hi[0], 0);
 }
