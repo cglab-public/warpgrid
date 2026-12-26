@@ -544,6 +544,7 @@ public:
             return (B == 1) ? std::min(requested_k, draft_k) : 0;
         }
         if (mtp.loaded && tp_size == 1 && B <= max_slots) {
+            if (B > 1 && !supports_heterogeneous_batch_verify()) return 0;
             return (B == 1) ? std::min(requested_k, draft_k)
                             : std::min(requested_k, std::min(draft_k, kElasticMaxDraftK));
         }
@@ -602,6 +603,7 @@ public:
     int vision_merge_size() const { return cfg.vision.spatial_merge_size; }
     void clear_slot_vision(int slot_id);
     void clear_slot_vision_local(int slot_id);
+    void invalidate_slot_graphs_local(int slot_id);
     void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
                              const std::vector<int32_t>& prompt_ids, int32_t image_token_id);
     void prepare_slot_vision_local(int slot_id, const std::vector<PreprocessedImage>& images,
