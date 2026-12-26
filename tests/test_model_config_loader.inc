@@ -184,6 +184,8 @@ static void test_model_config_loader_file_io_and_identity() {
     EXPECT_TRUE(!ink::cfg::try_parse_json_file((base / "missing.json").string(), out));
     EXPECT_TRUE(!ink::cfg::try_parse_json_file(base.string(), out));
     EXPECT_TRUE(!ink::cfg::try_parse_dir_config_json(base.string(), out));
+    EXPECT_TRUE(!ink::cfg::try_parse_json_file((base / ".." / "config.json").string(), out));
+    EXPECT_TRUE(!ink::cfg::try_parse_dir_config_json((base / "..").string(), out));
 
     bool threw_missing = false;
     std::string err_msg;
@@ -219,6 +221,15 @@ static void test_model_config_loader_file_io_and_identity() {
     EXPECT_TRUE(ink::cfg::is_model_dir_matching(base.string(), {}, {"CustomArch"}, {}, false));
     EXPECT_TRUE(ink::cfg::is_model_dir_matching(base.string(), {}, {}, {"Custom"}, false));
     EXPECT_TRUE(!ink::cfg::is_model_dir_matching(base.string(), {"qwen4_moe"}, {"OtherArch"}, {"Other"}, true));
+
+    const fs::path dotdot_name = base / "model..backup";
+    fs::create_directories(dotdot_name, ec);
+    {
+        std::ofstream f(dotdot_name / "config.json");
+        f << R"({"model_type":"ergo","vocab_size":4096})";
+    }
+    EXPECT_TRUE(ink::cfg::try_parse_dir_config_json(dotdot_name.string(), out));
+    EXPECT_EQ(ink::cfg::get_int(out, "vocab_size", 0), 4096);
 
     fs::remove_all(base, ec);
 }

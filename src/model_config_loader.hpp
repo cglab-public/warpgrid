@@ -13,10 +13,58 @@
 
 namespace ink::cfg {
 
-inline bool try_parse_json_file(const std::string& path, json::Value& out) {
+inline bool resolve_safe_json_file_path(const std::string& path, std::filesystem::path& out) {
+    if (path.empty() || path.find('\0') != std::string::npos) {
+        return false;
+    }
+    const std::filesystem::path raw(path);
+    for (const auto& part : raw) {
+        if (part == "..") return false;
+    }
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
-    std::ifstream f(path, std::ios::binary);
+    const std::filesystem::path canon = std::filesystem::canonical(raw, ec);
+    if (ec || canon.empty()) return false;
+    for (const auto& part : canon) {
+        if (part == "..") return false;
+    }
+    if (!std::filesystem::is_regular_file(canon, ec) || ec) return false;
+    out = canon;
+    return true;
+}
+
+inline bool resolve_safe_child_json_path(
+    const std::string& model_dir, const char* filename, std::filesystem::path& out) {
+    if (model_dir.empty() || filename == nullptr || filename[0] == '\0') return false;
+    if (model_dir.find('\0') != std::string::npos) {
+        return false;
+    }
+    const std::filesystem::path raw_dir(model_dir);
+    for (const auto& part : raw_dir) {
+        if (part == "..") return false;
+    }
+    const std::string fn(filename);
+    if (fn == "." || fn == ".." || fn.find('/') != std::string::npos ||
+        fn.find('\\') != std::string::npos || fn.find('\0') != std::string::npos) {
+        return false;
+    }
+    std::error_code ec;
+    const std::filesystem::path base = std::filesystem::weakly_canonical(raw_dir, ec);
+    if (ec || base.empty() || !std::filesystem::is_directory(base, ec) || ec) return false;
+    const std::filesystem::path candidate = base / fn;
+    if (candidate.parent_path() != base) return false;
+    const std::string base_s = base.string();
+    const std::string cand_s = candidate.string();
+    if (cand_s.size() <= base_s.size() || cand_s.compare(0, base_s.size(), base_s) != 0) return false;
+    const std::filesystem::path canon = std::filesystem::canonical(candidate, ec);
+    if (ec || canon.empty() || !std::filesystem::is_regular_file(canon, ec) || ec) return false;
+    out = canon;
+    return true;
+}
+
+inline bool try_parse_json_file(const std::string& path, json::Value& out) {
+    std::filesystem::path safe_path;
+    if (!resolve_safe_json_file_path(path, safe_path)) return false;
+    std::ifstream f(safe_path, std::ios::binary);
     if (!f) return false;
     std::ostringstream ss;
     ss << f.rdbuf();
@@ -29,12 +77,26 @@ inline bool try_parse_json_file(const std::string& path, json::Value& out) {
 }
 
 inline bool try_parse_dir_config_json(const std::string& model_dir, json::Value& out) {
-    const std::filesystem::path p = std::filesystem::path(model_dir) / "config.json";
-    return try_parse_json_file(p.string(), out);
+    std::filesystem::path safe_path;
+    if (!resolve_safe_child_json_path(model_dir, "config.json", safe_path)) return false;
+    std::ifstream f(safe_path, std::ios::binary);
+    if (!f) return false;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    try {
+        out = json::parse(ss.str());
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 inline json::Value load_json_file(const std::string& path, const std::string& open_error_prefix) {
-    std::ifstream f(path, std::ios::binary);
+    std::filesystem::path safe_path;
+    if (!resolve_safe_json_file_path(path, safe_path)) {
+        throw std::runtime_error(open_error_prefix + path);
+    }
+    std::ifstream f(safe_path, std::ios::binary);
     if (!f) throw std::runtime_error(open_error_prefix + path);
     std::ostringstream ss;
     ss << f.rdbuf();
@@ -42,8 +104,16 @@ inline json::Value load_json_file(const std::string& path, const std::string& op
 }
 
 inline json::Value load_dir_config_json(const std::string& model_dir, const std::string& open_error_prefix) {
-    const std::filesystem::path p = std::filesystem::path(model_dir) / "config.json";
-    return load_json_file(p.string(), open_error_prefix);
+    const std::filesystem::path raw_p = std::filesystem::path(model_dir) / "config.json";
+    std::filesystem::path safe_path;
+    if (!resolve_safe_child_json_path(model_dir, "config.json", safe_path)) {
+        throw std::runtime_error(open_error_prefix + raw_p.string());
+    }
+    std::ifstream f(safe_path, std::ios::binary);
+    if (!f) throw std::runtime_error(open_error_prefix + raw_p.string());
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return json::parse(ss.str());
 }
 
 inline const json::Value& unwrap_text_config(const json::Value& root) {
