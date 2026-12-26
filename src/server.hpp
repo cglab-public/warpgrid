@@ -1959,7 +1959,11 @@ class OpenAIServer : public HttpServerBase {
                     min_ctx_rem = std::min(min_ctx_rem, std::max(0, model_.max_seq_len - r->pos - 1));
                 }
                 int eff_rem = std::min((B > 1 && min_rem >= 1) ? model_.draft_k : min_rem, min_ctx_rem);
-                int batch_k = select_batch_verify_k(!model_.dflash2_dir.empty(), B, model_.draft_k, eff_rem, model_.max_batch_tokens);
+                bool is_df_batch = !model_.dflash2_dir.empty();
+                if constexpr (requires(const ModelT& m) { m.drafts_all_slots_together(); }) {
+                    is_df_batch = is_df_batch || model_.drafts_all_slots_together();
+                }
+                int batch_k = select_batch_verify_k(is_df_batch, B, model_.draft_k, eff_rem, model_.max_batch_tokens);
                 if constexpr (requires(const ModelT& m) { m.effective_batch_draft_k(B, batch_k, any_stochastic); }) {
                     batch_k = model_.effective_batch_draft_k(B, batch_k, any_stochastic);
                 } else if constexpr (requires(const ModelT& m) { m.effective_batch_draft_k(B, batch_k); }) {

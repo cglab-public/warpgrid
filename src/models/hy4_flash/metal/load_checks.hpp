@@ -10,9 +10,13 @@
 namespace ink {
 namespace hy4_metal {
 
-/** Returns the Metal speculative draft width for `B` active slots; disables drafting when `B >= 2`. */
+/** Largest number of packed decode or verify rows accepted in one Metal forward pass. */
+inline constexpr int kMaxPackedRows = 32;
+
+/** Returns the Metal speculative draft width for `B` active slots within one packed forward pass. */
 inline int batch_draft_k(int B, int k) noexcept {
-    return B == 1 ? hy4_flash_batch::packed_draft_k(1, k) : 0;
+    if (B <= 0 || k <= 0) return 0;
+    return std::max(0, std::min(k, kMaxPackedRows / B - 1));
 }
 
 /** Throws an error that names `rule` when `ok` is false. */

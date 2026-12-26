@@ -106,7 +106,13 @@ public:
     }
     bool drafts_all_slots_together() const noexcept { return dfly_active(); }
     ElasticDecodePolicy elastic_decode_policy() const {
-        return elastic_policy_for(ElasticModelFamily::GenericGguf, false, false);
+        ElasticDecodePolicy p = elastic_policy_for(ElasticModelFamily::DeepSeekV41, false, false);
+        p.max_solo_k = std::max(p.max_solo_k, draft_k);
+        p.initial_solo_k = std::max(1, draft_k);
+        p.max_batch_k_c2 = std::max(p.max_batch_k_c2, draft_k);
+        p.max_batch_k_c4 = std::max(p.max_batch_k_c4, draft_k);
+        p.allow_pause_to_zero = false;
+        return p;
     }
     template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
     template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }

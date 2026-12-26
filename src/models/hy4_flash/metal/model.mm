@@ -37,12 +37,12 @@ namespace ink {
 
 namespace {
 
-using hy4_flash_batch::kMaxRows;
+constexpr int kMaxRows = hy4_metal::kMaxPackedRows;
 
 constexpr int kKvStride = 576;
 constexpr int kKvRank = 512;
 constexpr int kSmallRows = 8;
-constexpr int kGroupedMinRows = 17;
+constexpr int kGroupedMinRows = kMaxRows + 1;
 constexpr int kTileRows = 32;
 constexpr int kTileKeys = 64;
 constexpr int kAttnRows = 64;
@@ -271,6 +271,7 @@ struct Hy4FlashModel::Impl {
     int token_cap = 0;
     int n_slots = 0;
     bool kv_fp8 = true;
+    bool in_draft = false;
     bool dfly_loaded = false;
     bool vit_loaded = false;
 
@@ -301,7 +302,7 @@ struct Hy4FlashModel::Impl {
     std::vector<id<MTLBuffer>> b_dfly_topk, b_slot_topk;
     id<MTLBuffer> b_slot_hidden = nil;
     id<MTLBuffer> d_tok = nil, d_pos = nil, d_slot = nil, d_thw = nil, d_rows = nil, d_h = nil, d_norm = nil, d_comb = nil;
-    id<MTLBuffer> d_fused = nil, d_kv = nil, d_reuse = nil, d_step = nil, d_prev = nil, d_low = nil, d_conf = nil;
+    id<MTLBuffer> d_fused = nil, d_kv = nil, d_reuse = nil, d_step = nil, d_prev = nil, d_low = nil, d_conf = nil, d_lc_gate_h = nil, d_lc_up_h = nil;
     uint64_t run_id = 0;
     int run_max_end = 0;
     std::vector<int32_t> hash_scratch;
@@ -492,9 +493,13 @@ struct Hy4FlashModel::Impl {
     static MTLSize g(size_t x, size_t y = 1) { return MTLSizeMake(x, y, 1); }
     static uint32_t u(int v) { return static_cast<uint32_t>(v); }
 
-    /** Rotates the input of a packed matrix. The output is FP32 for up to `kMaxRows` rows and FP16 for more. */
-    void rotate(id<MTLBuffer> signs, int M, int K, Buf x, id<MTLBuffer> out) {
-        if (M > kMaxRows) {
+    bool use_mpp_packed(int M) const noexcept {
+        return in_draft && M > kSmallRows;
+    }
+
+    /** Rotates the input of a packed matrix to FP16 for prefill and matmul2d paths, or FP32 for small/MoE decode paths. */
+    void rotate(id<MTLBuffer> signs, int M, int K, Buf x, id<MTLBuffer> out, bool force_f32 = false) {
+        if (M > kMaxRows || (!force_f32 && use_mpp_packed(M))) {
             struct { uint32_t M, K; } size{u(M), u(K)};
             run(pso("hy4_rotate_half"), {x, signs, out}, size, g(K / 128, M), 32);
             return;
@@ -507,14 +512,31 @@ struct Hy4FlashModel::Impl {
         const int code = static_cast<int>(w.code);
         const size_t N = static_cast<size_t>(w.N), K = static_cast<size_t>(w.K);
         if (M <= kMaxRows) {
+            if (use_mpp_packed(M)) {
+                const uint32_t S = (w.N <= 3072 && w.K >= 8192) ? 4u : 1u;
+                if (S > 1u) {
+                    const size_t slice = static_cast<size_t>(kMaxRows) * 8u * 3072u * sizeof(float);
+                    const Buf part(b_sk_part, (sk_slot++ & 3u) * slice);
+                    struct { uint32_t M, N, K, S; float unit, centre; uint32_t out_fp32; } sp{
+                        u(M), u(w.N), u(w.K), S, w.unit, w.centre, f32 ? 1u : 0u};
+                    run(pso("hy4_fitq2_linear_mpp_splitk_sc", code), {x, w.streams, part}, sp, g((N + 31u) / 32u, S), 128);
+                    bar();
+                    bind(pso("hy4_fitq2_linear_splitk_reduce"), {part, w.srow, y, y}, sp);
+                    [enc dispatchThreads:MTLSizeMake(N, static_cast<size_t>(M), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    return;
+                }
+                run(pso("hy4_fitq2_linear_mpp_sc", code), {x, w.streams, w.srow, y, y},
+                    SmallLinearParams{u(M), u(w.N), u(w.K), w.unit, w.centre, f32 ? 1u : 0u}, g((N + 31u) / 32u), 128);
+                return;
+            }
             const size_t elem = f32 ? sizeof(float) : sizeof(uint16_t);
             const bool use_sk = w.N % 64 == 0 && w.K >= 8192 && w.K > w.N * 2 && w.N <= 3072;
             for (int m = 0; m < M; m += kSmallRows) {
                 const int rows = std::min(kSmallRows, M - m);
                 const Buf out(y.b, y.off + static_cast<size_t>(m) * N * elem);
-                if (use_sk && rows <= kSmallRows) {
+                if (use_sk) {
                     const uint32_t S = 8u;
-                    const size_t slice = static_cast<size_t>(kSmallRows) * S * 3072u * sizeof(float);
+                    const size_t slice = static_cast<size_t>(kMaxRows) * S * 3072u * sizeof(float);
                     const Buf part(b_sk_part, (sk_slot++ & 3u) * slice);
                     struct { uint32_t M, N, K, S; float unit, centre; uint32_t out_fp32; } sp{
                         u(rows), u(w.N), u(w.K), S, w.unit, w.centre, f32 ? 1u : 0u};
@@ -903,7 +925,7 @@ struct Hy4FlashModel::Impl {
         make(b_sorted, T * K * 4);
         make(b_active, static_cast<size_t>(cfg.n_routed_experts) * 4);
         make(b_moe_grids, 6u * 4u);
-        make(b_sk_part, 4u * static_cast<size_t>(kSmallRows) * 8u * 3072u * sizeof(float));
+        make(b_sk_part, 4u * static_cast<size_t>(kMaxRows) * 8u * 3072u * sizeof(float));
         make(b_half, large ? kHalfScratchElems * 2 : 0);
         make(b_final, R * H * 2);
         make(b_logits, R * V * 4);
@@ -932,6 +954,8 @@ struct Hy4FlashModel::Impl {
         make(d_prev, (R + 1) * R * 4);
         make(d_low, R * static_cast<size_t>(std::max(1, dcfg.logit_correction_rank)) * 2);
         make(d_conf, R * R * 4);
+        make(d_lc_gate_h, R * static_cast<size_t>(std::max(1, dcfg.logit_correction_intermediate_size)) * 2);
+        make(d_lc_up_h, R * static_cast<size_t>(std::max(1, dcfg.logit_correction_intermediate_size)) * 2);
         return total;
     }
 
@@ -1462,7 +1486,7 @@ struct Hy4FlashModel::Impl {
         packed(w.mlp.gate, T, xr, b_mg);
         packed(w.mlp.up, T, xr, b_mu);
         bar();
-        rotate(w.expert_signs, T, cfg.routed_expert_hidden_size, b_lat_in, xr2);
+        rotate(w.expert_signs, T, cfg.routed_expert_hidden_size, b_lat_in, xr2, true);
         swiglu(shared, b_mg, b_mu, b_ma);
         stage("moe.in");
         encode_experts(w, T);
@@ -1731,6 +1755,11 @@ struct Hy4FlashModel::Impl {
                         static_cast<const uint16_t*>(b_slot_hidden.contents) + static_cast<ptrdiff_t>(job.slot) * H,
                         static_cast<size_t>(H) * 2u);
         }
+        struct DraftScope {
+            bool& flag;
+            DraftScope(bool& f) : flag(f) { flag = true; }
+            ~DraftScope() { flag = false; }
+        } draft_scope{in_draft};
         begin();
         run(pso("hy4_embed_ihc_bf16"), {d_tok, embed, d_h}, EmbedParams{u(N), 1u, u(H), u(V)}, g(N), 256);
         bar();
@@ -1753,18 +1782,34 @@ struct Hy4FlashModel::Impl {
         stage("draft.head");
         const int inter = dcfg.logit_correction_intermediate_size, rank = dcfg.logit_correction_rank;
         const bool correct = dcfg.enable_logit_correction;
+        struct StridedParams { uint32_t M, N, K, ldw, w_off; };
+        if (correct) {
+            const int total_steps = k * G;
+            rmsnorm(total_steps, H, eps, d_step, dfly.lc_hidden_norm, d_norm);
+            bar();
+            run(pso("hy4_bf16_linear_strided_t"), {d_norm, dfly.lc_gate, d_lc_gate_h},
+                StridedParams{u(total_steps), u(inter), u(H), u(2 * H), 0u}, g((static_cast<size_t>(inter) + 3u) / 4u), 128);
+            run(pso("hy4_bf16_linear_strided_t"), {d_norm, dfly.lc_up, d_lc_up_h},
+                StridedParams{u(total_steps), u(inter), u(H), u(2 * H), 0u}, g((static_cast<size_t>(inter) + 3u) / 4u), 128);
+            bar();
+        }
         for (int step = 0; step < k; ++step) {
             const size_t at = static_cast<size_t>(step) * static_cast<size_t>(G);
             const Buf hidden_rows(d_step, at * static_cast<size_t>(H) * 2u), logits(b_logits, at * static_cast<size_t>(V) * 4u);
             const float scale = correct && !dfly.lc_scale.empty() ? dfly.lc_scale.at(static_cast<size_t>(step)) : 1.0f;
             if (correct) {
-                run(pso("hy4_dfly_lc_prep_bf16"), {hidden_rows, embed, Buf(d_prev, at * 4u), dfly.lc_hidden_norm, dfly.lc_embed_norm, d_comb},
-                    LcPrepParams{u(G), u(H), u(V), eps}, g(2, G), 128);
+                run(pso("hy4_dfly_lc_embed_norm_bf16"), {embed, Buf(d_prev, at * 4u), dfly.lc_embed_norm, d_comb},
+                    LcPrepParams{u(G), u(H), u(V), eps}, g(G), 128);
                 bar();
-                dense(dfly.lc_gate, G, inter, 2 * H, d_comb, b_mg);
-                dense(dfly.lc_up, G, inter, 2 * H, d_comb, b_mu);
+                run(pso("hy4_bf16_linear_strided_t"), {d_comb, dfly.lc_gate, b_mg},
+                    StridedParams{u(G), u(inter), u(H), u(2 * H), u(H)}, g((static_cast<size_t>(inter) + 3u) / 4u), 128);
+                run(pso("hy4_bf16_linear_strided_t"), {d_comb, dfly.lc_up, b_mu},
+                    StridedParams{u(G), u(inter), u(H), u(2 * H), u(H)}, g((static_cast<size_t>(inter) + 3u) / 4u), 128);
                 bar();
-                swiglu(static_cast<size_t>(G) * static_cast<size_t>(inter), b_mg, b_mu, b_ma);
+                const size_t n_lc = static_cast<size_t>(G) * static_cast<size_t>(inter);
+                run(pso("hy4_dfly_swiglu_add_bf16"),
+                    {b_mg, b_mu, Buf(d_lc_gate_h, at * static_cast<size_t>(inter) * 2u), Buf(d_lc_up_h, at * static_cast<size_t>(inter) * 2u), b_ma},
+                    SwigluParams{static_cast<uint32_t>(n_lc), 0.0f}, g((n_lc + 255u) / 256u), 256);
                 bar();
                 dense(dfly.lc_down, G, rank, inter, b_ma, d_low);
                 bar();

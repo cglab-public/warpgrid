@@ -1444,6 +1444,85 @@ kernel void hy4_dfly_build_reuse_indices(
     }
 }
 
+/** Normalizes the previous-token embeddings for DFly2.1 logit correction. */
+kernel void hy4_dfly_lc_embed_norm_bf16(
+    device const bfloat* embed [[buffer(0)]],
+    device const int* prev [[buffer(1)]],
+    device const bfloat* embed_norm [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    constant Hy4LcPrepParams& p [[buffer(4)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s[32];
+    if (g >= p.G) return;
+    const uint id = min(uint(max(prev[g], 0)), p.vocab - 1u);
+    hy4_norm_row(embed + ulong(id) * p.H, embed_norm, out + ulong(g) * p.H, p.H, p.eps, s, tid, tpg, sg, n_sg);
+}
+
+struct Hy4StridedLinearParams { uint M; uint N; uint K; uint ldw; uint w_off; };
+
+/** Multiplies `M` BF16 rows by a strided slice `[N, K]` starting at column `w_off` of a `[N, ldw]` BF16 matrix. */
+kernel void hy4_bf16_linear_strided_t(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device bfloat* y [[buffer(2)]],
+    constant Hy4StridedLinearParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint n = tgid * 4u + sg;
+    if (n >= p.N) return;
+    device const bfloat* w_row = w + ulong(n) * p.ldw + p.w_off;
+    device const bfloat4* w4 = reinterpret_cast<device const bfloat4*>(w_row);
+    const uint k4 = p.K >> 2u;
+    for (uint m0 = 0u; m0 < p.M; m0 += 4u) {
+        const uint rem = min(4u, p.M - m0);
+        device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(x + ulong(m0) * p.K);
+        device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(x + ulong(m0 + (rem > 1u ? 1u : 0u)) * p.K);
+        device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(x + ulong(m0 + (rem > 2u ? 2u : 0u)) * p.K);
+        device const bfloat4* x3 = reinterpret_cast<device const bfloat4*>(x + ulong(m0 + (rem > 3u ? 3u : 0u)) * p.K);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint i = lane; i < k4; i += 32u) {
+            const float4 wv = float4(w4[i]);
+            a0 += dot(float4(x0[i]), wv);
+            if (rem > 1u) a1 += dot(float4(x1[i]), wv);
+            if (rem > 2u) a2 += dot(float4(x2[i]), wv);
+            if (rem > 3u) a3 += dot(float4(x3[i]), wv);
+        }
+        a0 = simd_sum(a0);
+        if (rem > 1u) a1 = simd_sum(a1);
+        if (rem > 2u) a2 = simd_sum(a2);
+        if (rem > 3u) a3 = simd_sum(a3);
+        if (lane == 0u) {
+            y[ulong(m0) * p.N + n] = bfloat(a0);
+            if (rem > 1u) y[ulong(m0 + 1u) * p.N + n] = bfloat(a1);
+            if (rem > 2u) y[ulong(m0 + 2u) * p.N + n] = bfloat(a2);
+            if (rem > 3u) y[ulong(m0 + 3u) * p.N + n] = bfloat(a3);
+        }
+    }
+}
+
+/** Computes `silu(gate_e + gate_h) * (up_e + up_h)` in BF16 for split DFly2.1 logit correction. */
+kernel void hy4_dfly_swiglu_add_bf16(
+    device const bfloat* gate_e [[buffer(0)]],
+    device const bfloat* up_e [[buffer(1)]],
+    device const bfloat* gate_h [[buffer(2)]],
+    device const bfloat* up_h [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant Hy4SwigluParams& p [[buffer(5)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= p.n) return;
+    const float g = float(gate_e[i]) + float(gate_h[i]);
+    const float u = float(up_e[i]) + float(up_h[i]);
+    out[i] = bfloat((g / (1.0f + exp(-g))) * u);
+}
+
 /** Concatenates the normalized draft hidden state and the embedding of the previous token. */
 kernel void hy4_dfly_lc_prep_bf16(
     device const bfloat* hidden [[buffer(0)]],
@@ -1816,8 +1895,8 @@ kernel void hy4_moe_group_sort_active(
 
 struct Hy4SplitKLinearParams { uint M; uint N; uint K; uint S; float unit; float centre; uint out_fp32; };
 
-/** Accumulates one 16-row tile with software-pipelined strided Split-K and scalar M=1 fast path. */
-template <uint Code>
+/** Accumulates one 16-row tile with software-pipelined strided Split-K and compile-time row specialization. */
+template <uint Code, uint MaxR>
 inline void hy4_linear_4ti_sk_acc(
     device const float* x, device const uint* streams, constant Hy4SplitKLinearParams& p,
     uint ti, uint ks, uint stride_k, uint lane, uint rows, thread float* acc)
@@ -1881,7 +1960,54 @@ inline void hy4_linear_4ti_sk_acc(
     }
 }
 
-/** Grid Split-K packed linear processing four contiguous 16-row tiles per threadgroup for coalesced cache-line reads. */
+template <uint MaxR>
+inline void hy4_linear_splitk_dispatch(
+    device const float* x_rot, device const uint* streams, device float* partial,
+    constant Hy4SplitKLinearParams& p, uint2 tg, uint sg, uint lane, uint rows, threadgroup float* buf)
+{
+    const uint ti_loc = sg & 3u;
+    const uint ks_loc = sg >> 2u;
+    const uint ti = tg.x * 4u + ti_loc;
+    const uint ks = tg.y * 2u + ks_loc;
+    const uint stride_k = p.S * 2u;
+    float acc[MaxR] = {0.0f};
+    switch (kHy4Fitq2Code) {
+        case 0u: hy4_linear_4ti_sk_acc<0u, MaxR>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
+        case 1u: hy4_linear_4ti_sk_acc<1u, MaxR>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
+        case 2u: hy4_linear_4ti_sk_acc<2u, MaxR>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
+        case 3u: hy4_linear_4ti_sk_acc<3u, MaxR>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
+        case 4u: hy4_linear_4ti_sk_acc<4u, MaxR>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
+        case 5u: hy4_linear_4ti_sk_acc<5u, MaxR>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
+        case 6u: hy4_linear_4ti_sk_acc<6u, MaxR>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
+        case 7u: hy4_linear_4ti_sk_acc<7u, MaxR>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
+        case 8u: hy4_linear_4ti_sk_acc<8u, MaxR>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
+        case 9u: hy4_linear_4ti_sk_acc<9u, MaxR>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
+        case 10u: hy4_linear_4ti_sk_acc<10u, MaxR>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
+        case 11u: hy4_linear_4ti_sk_acc<11u, MaxR>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
+        case 12u: hy4_linear_4ti_sk_acc<12u, MaxR>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
+        case 13u: hy4_linear_4ti_sk_acc<13u, MaxR>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
+        default: hy4_linear_4ti_sk_acc<14u, MaxR>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
+    }
+    const uint r = lane >> 1u;
+    const uint row = ti * 16u + r;
+    for (uint m0 = 0u; m0 < rows; m0 += 8u) {
+        const uint cm = min(8u, rows - m0);
+        for (uint j = 0u; j < cm; ++j) {
+            const float v = acc[m0 + j] + simd_shuffle_xor(acc[m0 + j], ushort(1));
+            if ((lane & 1u) == 0u && ks_loc == 1u) buf[(j * 4u + ti_loc) * 16u + r] = v;
+            acc[m0 + j] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ks_loc == 0u && (lane & 1u) == 0u) {
+            for (uint j = 0u; j < cm; ++j) {
+                partial[(ulong(m0 + j) * p.S + tg.y) * p.N + row] = acc[m0 + j] + buf[(j * 4u + ti_loc) * 16u + r];
+            }
+        }
+        if (m0 + 8u < rows) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+/** Grid Split-K packed linear processing four contiguous 16-row tiles per threadgroup for up to 32 rows. */
 kernel void hy4_fitq2_linear_small_splitk_sc(
     device const float* x_rot [[buffer(0)]],
     device const uint* streams [[buffer(1)]],
@@ -1893,43 +2019,12 @@ kernel void hy4_fitq2_linear_small_splitk_sc(
 {
     threadgroup float buf[8u * 4u * 16u];
     const uint rows = kHy4Rows != 0u ? kHy4Rows : p.M;
-    const uint ti_loc = sg & 3u;
-    const uint ks_loc = sg >> 2u;
-    const uint ti = tg.x * 4u + ti_loc;
-    if (ti * 16u >= p.N || rows > 8u) return;
-    const uint ks = tg.y * 2u + ks_loc;
-    const uint stride_k = p.S * 2u;
-    float acc[8] = {0.0f};
-    switch (kHy4Fitq2Code) {
-        case 0u: hy4_linear_4ti_sk_acc<0u>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
-        case 1u: hy4_linear_4ti_sk_acc<1u>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
-        case 2u: hy4_linear_4ti_sk_acc<2u>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
-        case 3u: hy4_linear_4ti_sk_acc<3u>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
-        case 4u: hy4_linear_4ti_sk_acc<4u>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
-        case 5u: hy4_linear_4ti_sk_acc<5u>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
-        case 6u: hy4_linear_4ti_sk_acc<6u>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
-        case 7u: hy4_linear_4ti_sk_acc<7u>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
-        case 8u: hy4_linear_4ti_sk_acc<8u>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
-        case 9u: hy4_linear_4ti_sk_acc<9u>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
-        case 10u: hy4_linear_4ti_sk_acc<10u>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
-        case 11u: hy4_linear_4ti_sk_acc<11u>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
-        case 12u: hy4_linear_4ti_sk_acc<12u>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
-        case 13u: hy4_linear_4ti_sk_acc<13u>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
-        default: hy4_linear_4ti_sk_acc<14u>(x_rot, streams, p, ti, ks, stride_k, lane, rows, acc); break;
-    }
-    const uint r = lane >> 1u;
-    for (uint m = 0u; m < rows; ++m) {
-        const float v = acc[m] + simd_shuffle_xor(acc[m], ushort(1));
-        if ((lane & 1u) == 0u && ks_loc == 1u) buf[(m * 4u + ti_loc) * 16u + r] = v;
-        acc[m] = v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (ks_loc == 0u && (lane & 1u) == 0u) {
-        const uint row = ti * 16u + r;
-        for (uint m = 0u; m < rows; ++m) {
-            partial[(ulong(m) * p.S + tg.y) * p.N + row] = acc[m] + buf[(m * 4u + ti_loc) * 16u + r];
-        }
-    }
+    const uint ti = tg.x * 4u + (sg & 3u);
+    if (ti * 16u >= p.N || rows > 32u) return;
+    if (rows <= 8u) hy4_linear_splitk_dispatch<8u>(x_rot, streams, partial, p, tg, sg, lane, rows, buf);
+    else if (rows <= 16u) hy4_linear_splitk_dispatch<16u>(x_rot, streams, partial, p, tg, sg, lane, rows, buf);
+    else if (rows <= 24u) hy4_linear_splitk_dispatch<24u>(x_rot, streams, partial, p, tg, sg, lane, rows, buf);
+    else hy4_linear_splitk_dispatch<32u>(x_rot, streams, partial, p, tg, sg, lane, rows, buf);
 }
 
 /** Reduces Split-K partial sums, applies row scale, and writes BF16 or FP32 outputs. */
@@ -1951,7 +2046,7 @@ kernel void hy4_fitq2_linear_splitk_reduce(
     else y_bf[ulong(m) * p.N + row] = bfloat(v);
 }
 
-/** Accumulates one tile row range for `M` input rows with software-pipelined tile loads and hoisted decoder context. */
+/** Accumulates one tile row range for `M` input rows with software-pipelined tile loads, hoisted decoder context, and scalar M=1 fast path. */
 template <uint Code>
 inline void hy4_linear_small_acc(
     device const float* x, device const uint* streams, constant Hy4LinearParams& p, uint ti, uint sg, uint n_sg, uint lane,
@@ -1968,6 +2063,30 @@ inline void hy4_linear_small_acc(
     device const uint* tw = streams + (ulong(sg) * ulong(nt_n) + ulong(ti)) * ulong(Fitq2TrellisDecoder<Code>::kTileWords);
     typename Fitq2TrellisDecoder<Code>::Regs cur_regs;
     Fitq2TrellisDecoder<Code>::load_regs(tw, lane, cur_regs);
+    if (rows == 1u) {
+        float a = 0.0f;
+        for (uint tj = sg; tj + n_sg < nt_k; tj += n_sg) {
+            tw += wstride;
+            typename Fitq2TrellisDecoder<Code>::Regs next_regs;
+            Fitq2TrellisDecoder<Code>::load_regs(tw, lane, next_regs);
+            uint r0, r1;
+            Fitq2TrellisDecoder<Code>::decode_pair(cur_regs, ctx, r0, r1);
+            const float4 w0 = float4(as_type<uchar4>(r0)) - centre;
+            const float4 w1 = float4(as_type<uchar4>(r1)) - centre;
+            device const float4* v = reinterpret_cast<device const float4*>(x + tj * 16u + at);
+            a += dot(v[0], w0) + dot(v[1], w1);
+            cur_regs = next_regs;
+        }
+        const uint last_tj = sg + ((nt_k - 1u - sg) / n_sg) * n_sg;
+        uint r0, r1;
+        Fitq2TrellisDecoder<Code>::decode_pair(cur_regs, ctx, r0, r1);
+        const float4 w0 = float4(as_type<uchar4>(r0)) - centre;
+        const float4 w1 = float4(as_type<uchar4>(r1)) - centre;
+        device const float4* v = reinterpret_cast<device const float4*>(x + last_tj * 16u + at);
+        a += dot(v[0], w0) + dot(v[1], w1);
+        acc[0] = a;
+        return;
+    }
     for (uint tj = sg; tj + n_sg < nt_k; tj += n_sg) {
         tw += wstride;
         typename Fitq2TrellisDecoder<Code>::Regs next_regs;
@@ -1976,8 +2095,9 @@ inline void hy4_linear_small_acc(
         Fitq2TrellisDecoder<Code>::decode_pair(cur_regs, ctx, r0, r1);
         const float4 w0 = float4(as_type<uchar4>(r0)) - centre;
         const float4 w1 = float4(as_type<uchar4>(r1)) - centre;
+        const uint off = tj * 16u + at;
         for (uint m = 0u; m < rows; ++m) {
-            device const float4* v = reinterpret_cast<device const float4*>(x + ulong(m) * p.K + tj * 16u + at);
+            device const float4* v = reinterpret_cast<device const float4*>(x + ulong(m) * p.K + off);
             acc[m] += dot(v[0], w0) + dot(v[1], w1);
         }
         cur_regs = next_regs;
@@ -1987,8 +2107,9 @@ inline void hy4_linear_small_acc(
     Fitq2TrellisDecoder<Code>::decode_pair(cur_regs, ctx, r0, r1);
     const float4 w0 = float4(as_type<uchar4>(r0)) - centre;
     const float4 w1 = float4(as_type<uchar4>(r1)) - centre;
+    const uint off = last_tj * 16u + at;
     for (uint m = 0u; m < rows; ++m) {
-        device const float4* v = reinterpret_cast<device const float4*>(x + ulong(m) * p.K + last_tj * 16u + at);
+        device const float4* v = reinterpret_cast<device const float4*>(x + ulong(m) * p.K + off);
         acc[m] += dot(v[0], w0) + dot(v[1], w1);
     }
 }
@@ -2092,6 +2213,76 @@ kernel void hy4_fitq2_moe_gu_grouped_sc(
                           act_rot + ulong(slot_idx[sg]) * p.inter, blk128 + lane * 4u, lane);
         }
         if (c0 + 8u < n) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+/** Software-pipelined Split-K accumulation with compile-time row count `Cm` to keep accumulators in scalar registers. */
+template <uint Code, uint Cm>
+inline void hy4_moe_dn_grouped_acc_cm(
+    device const float* act_rot, device const uint* streams, uint ti, uint nt_n, uint nt_k, uint inter, float centre_s,
+    const thread uint* slot_idx, uint sg, uint n_sg, uint lane, thread float* acc)
+{
+    if (sg >= nt_k) return;
+    const uint at = (lane & 1u) * 8u;
+    const float4 centre = float4(centre_s);
+    const typename Fitq2TrellisDecoder<Code>::LaneCtx ctx = Fitq2TrellisDecoder<Code>::make_ctx(lane);
+    const ulong wstride = ulong(n_sg) * ulong(nt_n) * ulong(Fitq2TrellisDecoder<Code>::kTileWords);
+    device const uint* tw = streams + (ulong(sg) * ulong(nt_n) + ulong(ti)) * ulong(Fitq2TrellisDecoder<Code>::kTileWords);
+    typename Fitq2TrellisDecoder<Code>::Regs cur_regs;
+    Fitq2TrellisDecoder<Code>::load_regs(tw, lane, cur_regs);
+    float a[Cm];
+    for (uint m = 0u; m < Cm; ++m) a[m] = 0.0f;
+    device const float* base[Cm];
+    for (uint m = 0u; m < Cm; ++m) base[m] = act_rot + ulong(slot_idx[m]) * inter + at;
+    for (uint tj = sg; tj + n_sg < nt_k; tj += n_sg) {
+        tw += wstride;
+        typename Fitq2TrellisDecoder<Code>::Regs next_regs;
+        Fitq2TrellisDecoder<Code>::load_regs(tw, lane, next_regs);
+        uint r0, r1;
+        Fitq2TrellisDecoder<Code>::decode_pair(cur_regs, ctx, r0, r1);
+        const float4 w0 = float4(as_type<uchar4>(r0)) - centre;
+        const float4 w1 = float4(as_type<uchar4>(r1)) - centre;
+        const uint off = tj * 16u;
+        for (uint m = 0u; m < Cm; ++m) {
+            device const float4* v = reinterpret_cast<device const float4*>(base[m] + off);
+            a[m] += dot(v[0], w0) + dot(v[1], w1);
+        }
+        cur_regs = next_regs;
+    }
+    const uint last_tj = sg + ((nt_k - 1u - sg) / n_sg) * n_sg;
+    uint r0, r1;
+    Fitq2TrellisDecoder<Code>::decode_pair(cur_regs, ctx, r0, r1);
+    const float4 w0 = float4(as_type<uchar4>(r0)) - centre;
+    const float4 w1 = float4(as_type<uchar4>(r1)) - centre;
+    const uint off = last_tj * 16u;
+    for (uint m = 0u; m < Cm; ++m) {
+        device const float4* v = reinterpret_cast<device const float4*>(base[m] + off);
+        a[m] += dot(v[0], w0) + dot(v[1], w1);
+    }
+    for (uint m = 0u; m < Cm; ++m) acc[m] = a[m];
+}
+
+template <uint Cm>
+inline void hy4_moe_dn_grouped_code_dispatch(
+    device const float* act_rot, device const uint* streams, uint ti, uint nt_n, uint nt_k, uint inter, float centre_s,
+    const thread uint* slot_idx, uint sg, uint n_sg, uint lane, thread float* acc)
+{
+    switch (kHy4Fitq2Code) {
+        case 0u: hy4_moe_dn_grouped_acc_cm<0u, Cm>(act_rot, streams, ti, nt_n, nt_k, inter, centre_s, slot_idx, sg, n_sg, lane, acc); break;
+        case 1u: hy4_moe_dn_grouped_acc_cm<1u, Cm>(act_rot, streams, ti, nt_n, nt_k, inter, centre_s, slot_idx, sg, n_sg, lane, acc); break;
+        case 2u: hy4_moe_dn_grouped_acc_cm<2u, Cm>(act_rot, streams, ti, nt_n, nt_k, inter, centre_s, slot_idx, sg, n_sg, lane, acc); break;
+        case 3u: hy4_moe_dn_grouped_acc_cm<3u, Cm>(act_rot, streams, ti, nt_n, nt_k, inter, centre_s, slot_idx, sg, n_sg, lane, acc); break;
+        case 4u: hy4_moe_dn_grouped_acc_cm<4u, Cm>(act_rot, streams, ti, nt_n, nt_k, inter, centre_s, slot_idx, sg, n_sg, lane, acc); break;
+        case 5u: hy4_moe_dn_grouped_acc_cm<5u, Cm>(act_rot, streams, ti, nt_n, nt_k, inter, centre_s, slot_idx, sg, n_sg, lane, acc); break;
+        case 6u: hy4_moe_dn_grouped_acc_cm<6u, Cm>(act_rot, streams, ti, nt_n, nt_k, inter, centre_s, slot_idx, sg, n_sg, lane, acc); break;
+        case 7u: hy4_moe_dn_grouped_acc_cm<7u, Cm>(act_rot, streams, ti, nt_n, nt_k, inter, centre_s, slot_idx, sg, n_sg, lane, acc); break;
+        case 8u: hy4_moe_dn_grouped_acc_cm<8u, Cm>(act_rot, streams, ti, nt_n, nt_k, inter, centre_s, slot_idx, sg, n_sg, lane, acc); break;
+        case 9u: hy4_moe_dn_grouped_acc_cm<9u, Cm>(act_rot, streams, ti, nt_n, nt_k, inter, centre_s, slot_idx, sg, n_sg, lane, acc); break;
+        case 10u: hy4_moe_dn_grouped_acc_cm<10u, Cm>(act_rot, streams, ti, nt_n, nt_k, inter, centre_s, slot_idx, sg, n_sg, lane, acc); break;
+        case 11u: hy4_moe_dn_grouped_acc_cm<11u, Cm>(act_rot, streams, ti, nt_n, nt_k, inter, centre_s, slot_idx, sg, n_sg, lane, acc); break;
+        case 12u: hy4_moe_dn_grouped_acc_cm<12u, Cm>(act_rot, streams, ti, nt_n, nt_k, inter, centre_s, slot_idx, sg, n_sg, lane, acc); break;
+        case 13u: hy4_moe_dn_grouped_acc_cm<13u, Cm>(act_rot, streams, ti, nt_n, nt_k, inter, centre_s, slot_idx, sg, n_sg, lane, acc); break;
+        default: hy4_moe_dn_grouped_acc_cm<14u, Cm>(act_rot, streams, ti, nt_n, nt_k, inter, centre_s, slot_idx, sg, n_sg, lane, acc); break;
     }
 }
 
@@ -2358,48 +2549,43 @@ kernel void hy4_fitq2_moe_gu_sk_active_sc(
         }
         return;
     }
-    for (uint c0 = 0u; c0 < n; c0 += 4u) {
-        const uint cm = min(4u, n - c0);
-        uint slot_idx[4];
-        uint tok_idx[4];
+    for (uint c0 = 0u; c0 < n; c0 += 8u) {
+        const uint cm = min(8u, n - c0);
+        uint slot_idx[8];
+        uint tok_idx[8];
         for (uint m = 0u; m < cm; ++m) {
             const uint s = uint(sorted[base + c0 + m]);
             slot_idx[m] = s;
             tok_idx[m] = s / p.K_top;
         }
-        float acc[4] = {0.0f};
-        switch (kHy4Fitq2Code) {
-            case 0u: hy4_moe_dn_grouped_acc<0u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, cm, sg, n_sg, lane, acc); break;
-            case 1u: hy4_moe_dn_grouped_acc<1u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, cm, sg, n_sg, lane, acc); break;
-            case 2u: hy4_moe_dn_grouped_acc<2u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, cm, sg, n_sg, lane, acc); break;
-            case 3u: hy4_moe_dn_grouped_acc<3u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, cm, sg, n_sg, lane, acc); break;
-            case 4u: hy4_moe_dn_grouped_acc<4u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, cm, sg, n_sg, lane, acc); break;
-            case 5u: hy4_moe_dn_grouped_acc<5u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, cm, sg, n_sg, lane, acc); break;
-            case 6u: hy4_moe_dn_grouped_acc<6u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, cm, sg, n_sg, lane, acc); break;
-            case 7u: hy4_moe_dn_grouped_acc<7u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, cm, sg, n_sg, lane, acc); break;
-            case 8u: hy4_moe_dn_grouped_acc<8u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, cm, sg, n_sg, lane, acc); break;
-            case 9u: hy4_moe_dn_grouped_acc<9u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, cm, sg, n_sg, lane, acc); break;
-            case 10u: hy4_moe_dn_grouped_acc<10u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, cm, sg, n_sg, lane, acc); break;
-            case 11u: hy4_moe_dn_grouped_acc<11u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, cm, sg, n_sg, lane, acc); break;
-            case 12u: hy4_moe_dn_grouped_acc<12u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, cm, sg, n_sg, lane, acc); break;
-            case 13u: hy4_moe_dn_grouped_acc<13u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, cm, sg, n_sg, lane, acc); break;
-            default: hy4_moe_dn_grouped_acc<14u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, cm, sg, n_sg, lane, acc); break;
+        for (uint m = cm; m < 8u; ++m) {
+            slot_idx[m] = slot_idx[0];
+            tok_idx[m] = tok_idx[0];
         }
-        for (uint m = 0u; m < cm; ++m) {
-            const float v = acc[m] + simd_shuffle_xor(acc[m], ushort(1));
-            if ((lane & 1u) == 0u) part[(m * 8u + sg) * 16u + r] = v;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u && lane < 16u) {
-            const uint row = ti * 16u + lane;
-            const float sr = float(srow[d.gu_srow_off + row]);
-            for (uint m = 0u; m < cm; ++m) {
-                float total = 0.0f;
-                for (uint i = 0u; i < n_sg; ++i) total += part[(m * 8u + i) * 16u + lane];
-                y_tilde[ulong(slot_idx[m]) * p.inter2 + row] = total * d.gu_unit * sr;
+        float acc[8] = {0.0f};
+        if (cm == 1u) hy4_moe_dn_grouped_code_dispatch<1u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, sg, n_sg, lane, acc);
+        else if (cm == 2u) hy4_moe_dn_grouped_code_dispatch<2u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, sg, n_sg, lane, acc);
+        else if (cm == 3u) hy4_moe_dn_grouped_code_dispatch<3u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, sg, n_sg, lane, acc);
+        else if (cm == 4u) hy4_moe_dn_grouped_code_dispatch<4u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, sg, n_sg, lane, acc);
+        else hy4_moe_dn_grouped_code_dispatch<8u>(x_rot, estreams, ti, nt_n, nt_k, p.D, d.gu_centre, tok_idx, sg, n_sg, lane, acc);
+        for (uint m0 = 0u; m0 < cm; m0 += 4u) {
+            const uint sub = min(4u, cm - m0);
+            for (uint j = 0u; j < sub; ++j) {
+                const float v = acc[m0 + j] + simd_shuffle_xor(acc[m0 + j], ushort(1));
+                if ((lane & 1u) == 0u) part[(j * 8u + sg) * 16u + r] = v;
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u && lane < 16u) {
+                const uint row = ti * 16u + lane;
+                const float sr = float(srow[d.gu_srow_off + row]);
+                for (uint j = 0u; j < sub; ++j) {
+                    float total = 0.0f;
+                    for (uint i = 0u; i < n_sg; ++i) total += part[(j * 8u + i) * 16u + lane];
+                    y_tilde[ulong(slot_idx[m0 + j]) * p.inter2 + row] = total * d.gu_unit * sr;
+                }
+            }
+            if (m0 + 4u < cm || c0 + 8u < n) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (c0 + 4u < n) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -2520,64 +2706,45 @@ kernel void hy4_fitq2_moe_dn_active_sc(
         }
         return;
     }
-    for (uint c0 = 0u; c0 < n; c0 += 4u) {
-        const uint cm = min(4u, n - c0);
-        uint slot_idx[4];
+    for (uint c0 = 0u; c0 < n; c0 += 8u) {
+        const uint cm = min(8u, n - c0);
+        uint slot_idx[8];
         for (uint m = 0u; m < cm; ++m) slot_idx[m] = uint(sorted[base + c0 + m]);
-        float acc[4] = {0.0f};
-        switch (kHy4Fitq2Code) {
-            case 0u: hy4_moe_dn_grouped_acc<0u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, cm, ks_loc, 2u, lane, acc); break;
-            case 1u: hy4_moe_dn_grouped_acc<1u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, cm, ks_loc, 2u, lane, acc); break;
-            case 2u: hy4_moe_dn_grouped_acc<2u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, cm, ks_loc, 2u, lane, acc); break;
-            case 3u: hy4_moe_dn_grouped_acc<3u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, cm, ks_loc, 2u, lane, acc); break;
-            case 4u: hy4_moe_dn_grouped_acc<4u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, cm, ks_loc, 2u, lane, acc); break;
-            case 5u: hy4_moe_dn_grouped_acc<5u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, cm, ks_loc, 2u, lane, acc); break;
-            case 6u: hy4_moe_dn_grouped_acc<6u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, cm, ks_loc, 2u, lane, acc); break;
-            case 7u: hy4_moe_dn_grouped_acc<7u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, cm, ks_loc, 2u, lane, acc); break;
-            case 8u: hy4_moe_dn_grouped_acc<8u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, cm, ks_loc, 2u, lane, acc); break;
-            case 9u: hy4_moe_dn_grouped_acc<9u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, cm, ks_loc, 2u, lane, acc); break;
-            case 10u: hy4_moe_dn_grouped_acc<10u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, cm, ks_loc, 2u, lane, acc); break;
-            case 11u: hy4_moe_dn_grouped_acc<11u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, cm, ks_loc, 2u, lane, acc); break;
-            case 12u: hy4_moe_dn_grouped_acc<12u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, cm, ks_loc, 2u, lane, acc); break;
-            case 13u: hy4_moe_dn_grouped_acc<13u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, cm, ks_loc, 2u, lane, acc); break;
-            default: hy4_moe_dn_grouped_acc<14u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, cm, ks_loc, 2u, lane, acc); break;
-        }
-        for (uint m = 0u; m < cm; ++m) {
-            const float v = acc[m] + simd_shuffle_xor(acc[m], ushort(1));
-            if ((lane & 1u) == 0u && ks_loc == 1u) buf[(m * 4u + ti_loc) * 16u + r] = v;
-            acc[m] = v;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (ks_loc == 0u && (lane & 1u) == 0u) {
-            const uint row = ti * 16u + r;
-            const float sr = float(srow[d.dn_srow_off + row]);
-            for (uint m = 0u; m < cm; ++m) {
-                const uint s = slot_idx[m];
-                dn_out[ulong(s) * p.D + row] = (acc[m] + buf[(m * 4u + ti_loc) * 16u + r]) * d.dn_unit * sr * weights[s];
+        for (uint m = cm; m < 8u; ++m) slot_idx[m] = slot_idx[0];
+        float acc[8] = {0.0f};
+        if (cm == 1u) hy4_moe_dn_grouped_code_dispatch<1u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, ks_loc, 2u, lane, acc);
+        else if (cm == 2u) hy4_moe_dn_grouped_code_dispatch<2u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, ks_loc, 2u, lane, acc);
+        else if (cm == 3u) hy4_moe_dn_grouped_code_dispatch<3u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, ks_loc, 2u, lane, acc);
+        else if (cm == 4u) hy4_moe_dn_grouped_code_dispatch<4u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, ks_loc, 2u, lane, acc);
+        else hy4_moe_dn_grouped_code_dispatch<8u>(act_rot, estreams, ti, nt_n, nt_k, p.inter, d.dn_centre, slot_idx, ks_loc, 2u, lane, acc);
+        for (uint m0 = 0u; m0 < cm; m0 += 4u) {
+            const uint sub = min(4u, cm - m0);
+            for (uint j = 0u; j < sub; ++j) {
+                const float v = acc[m0 + j] + simd_shuffle_xor(acc[m0 + j], ushort(1));
+                if ((lane & 1u) == 0u && ks_loc == 1u) buf[(j * 4u + ti_loc) * 16u + r] = v;
+                acc[m0 + j] = v;
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (ks_loc == 0u && (lane & 1u) == 0u) {
+                const uint row = ti * 16u + r;
+                const float sr = float(srow[d.dn_srow_off + row]);
+                for (uint j = 0u; j < sub; ++j) {
+                    const uint s = slot_idx[m0 + j];
+                    dn_out[ulong(s) * p.D + row] = (acc[m0 + j] + buf[(j * 4u + ti_loc) * 16u + r]) * d.dn_unit * sr * weights[s];
+                }
+            }
+            if (m0 + 4u < cm || c0 + 8u < n) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (c0 + 4u < n) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
-/** Multiplies up to eight rotated rows by a packed matrix, decoding every tile once. Writes BF16 or FP32
- * rows. Function constant 23 fixes the row count. */
-kernel void hy4_fitq2_linear_small_sc(
-    device const float* x_rot [[buffer(0)]],
-    device const uint* streams [[buffer(1)]],
-    device const half* srow [[buffer(2)]],
-    device bfloat* y_bf [[buffer(3)]],
-    device float* y_f32 [[buffer(4)]],
-    constant Hy4LinearParams& p [[buffer(5)]],
-    uint ti [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint n_sg [[simdgroups_per_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]])
+template <uint MaxR>
+inline void hy4_linear_small_dispatch(
+    device const float* x_rot, device const uint* streams, device const half* srow,
+    device bfloat* y_bf, device float* y_f32, constant Hy4LinearParams& p,
+    uint ti, uint sg, uint n_sg, uint lane, uint rows, threadgroup float* part)
 {
-    threadgroup float part[8u * 8u * 16u];
-    const uint rows = kHy4Rows != 0u ? kHy4Rows : p.M;
-    if (ti * 16u >= p.N || rows > 8u || n_sg > 8u) return;
-    float acc[8] = {0.0f};
+    float acc[MaxR] = {0.0f};
     switch (kHy4Fitq2Code) {
         case 0u: hy4_linear_small_acc<0u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
         case 1u: hy4_linear_small_acc<1u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
@@ -2596,20 +2763,48 @@ kernel void hy4_fitq2_linear_small_sc(
         default: hy4_linear_small_acc<14u>(x_rot, streams, p, ti, sg, n_sg, lane, acc); break;
     }
     const uint r = lane >> 1u;
-    for (uint m = 0u; m < rows; ++m) {
-        const float v = acc[m] + simd_shuffle_xor(acc[m], ushort(1));
-        if ((lane & 1u) == 0u) part[(m * 8u + sg) * 16u + r] = v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg != 0u || lane >= 16u) return;
     const uint row = ti * 16u + lane;
-    const float scale = p.unit * float(srow[row]);
-    for (uint m = 0u; m < rows; ++m) {
-        float total = 0.0f;
-        for (uint i = 0u; i < n_sg; ++i) total += part[(m * 8u + i) * 16u + lane];
-        if (p.out_fp32 != 0u) y_f32[ulong(m) * p.N + row] = total * scale;
-        else y_bf[ulong(m) * p.N + row] = bfloat(total * scale);
+    const float scale = (sg == 0u && lane < 16u) ? p.unit * float(srow[row]) : 0.0f;
+    for (uint m0 = 0u; m0 < rows; m0 += 8u) {
+        const uint cm = min(8u, rows - m0);
+        for (uint j = 0u; j < cm; ++j) {
+            const float v = acc[m0 + j] + simd_shuffle_xor(acc[m0 + j], ushort(1));
+            if ((lane & 1u) == 0u) part[(j * 8u + sg) * 16u + r] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && lane < 16u) {
+            for (uint j = 0u; j < cm; ++j) {
+                float total = 0.0f;
+                for (uint i = 0u; i < n_sg; ++i) total += part[(j * 8u + i) * 16u + lane];
+                if (p.out_fp32 != 0u) y_f32[ulong(m0 + j) * p.N + row] = total * scale;
+                else y_bf[ulong(m0 + j) * p.N + row] = bfloat(total * scale);
+            }
+        }
+        if (m0 + 8u < rows) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+/** Multiplies up to 32 rotated rows by a packed matrix, decoding every tile once. Writes BF16 or FP32
+ * rows. Function constant 23 fixes the row count. */
+kernel void hy4_fitq2_linear_small_sc(
+    device const float* x_rot [[buffer(0)]],
+    device const uint* streams [[buffer(1)]],
+    device const half* srow [[buffer(2)]],
+    device bfloat* y_bf [[buffer(3)]],
+    device float* y_f32 [[buffer(4)]],
+    constant Hy4LinearParams& p [[buffer(5)]],
+    uint ti [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[8u * 8u * 16u];
+    const uint rows = kHy4Rows != 0u ? kHy4Rows : p.M;
+    if (ti * 16u >= p.N || rows > 32u || n_sg > 8u) return;
+    if (rows <= 8u) hy4_linear_small_dispatch<8u>(x_rot, streams, srow, y_bf, y_f32, p, ti, sg, n_sg, lane, rows, part);
+    else if (rows <= 16u) hy4_linear_small_dispatch<16u>(x_rot, streams, srow, y_bf, y_f32, p, ti, sg, n_sg, lane, rows, part);
+    else if (rows <= 24u) hy4_linear_small_dispatch<24u>(x_rot, streams, srow, y_bf, y_f32, p, ti, sg, n_sg, lane, rows, part);
+    else hy4_linear_small_dispatch<32u>(x_rot, streams, srow, y_bf, y_f32, p, ti, sg, n_sg, lane, rows, part);
 }
 
 #if __METAL_VERSION__ >= 400
@@ -2648,6 +2843,173 @@ kernel void hy4_rotate_half(
 }
 
 struct Hy4PackedGemmParams { uint M; uint N; uint K; uint n0; uint n; float unit; uint out_fp32; };
+
+/** Decodes one 32x128 FITQ2 strip into threadgroup FP16 memory with batched register loads. */
+template <uint Code>
+inline void hy4_decode_strip32x128(
+    device const uint* streams, uint nt_n, uint ti, uint k0, half centre, uint n_loc, uint k_loc, uint lane, threadgroup half* b)
+{
+    const typename Fitq2TrellisDecoder<Code>::LaneCtx ctx = Fitq2TrellisDecoder<Code>::make_ctx(lane);
+    const ulong base_tile = ulong((k0 >> 4u) + k_loc * 4u) * ulong(nt_n) + ulong(ti);
+    const ulong tile_words = ulong(Fitq2TrellisDecoder<Code>::kTileWords);
+    const ulong step_words = ulong(nt_n) * tile_words;
+    device const uint* tw0 = streams + base_tile * tile_words;
+    typename Fitq2TrellisDecoder<Code>::Regs reg0, reg1, reg2, reg3;
+    Fitq2TrellisDecoder<Code>::load_regs(tw0, lane, reg0);
+    Fitq2TrellisDecoder<Code>::load_regs(tw0 + step_words, lane, reg1);
+    Fitq2TrellisDecoder<Code>::load_regs(tw0 + 2u * step_words, lane, reg2);
+    Fitq2TrellisDecoder<Code>::load_regs(tw0 + 3u * step_words, lane, reg3);
+    threadgroup half* dst = b + (n_loc * 16u + (lane >> 1u)) * 128u + k_loc * 64u + (lane & 1u) * 8u;
+    uint r0, r1;
+    Fitq2TrellisDecoder<Code>::decode_pair(reg0, ctx, r0, r1);
+    reinterpret_cast<threadgroup half4*>(dst)[0] = half4(as_type<uchar4>(r0)) - centre;
+    reinterpret_cast<threadgroup half4*>(dst)[1] = half4(as_type<uchar4>(r1)) - centre;
+    Fitq2TrellisDecoder<Code>::decode_pair(reg1, ctx, r0, r1);
+    reinterpret_cast<threadgroup half4*>(dst + 16u)[0] = half4(as_type<uchar4>(r0)) - centre;
+    reinterpret_cast<threadgroup half4*>(dst + 16u)[1] = half4(as_type<uchar4>(r1)) - centre;
+    Fitq2TrellisDecoder<Code>::decode_pair(reg2, ctx, r0, r1);
+    reinterpret_cast<threadgroup half4*>(dst + 32u)[0] = half4(as_type<uchar4>(r0)) - centre;
+    reinterpret_cast<threadgroup half4*>(dst + 32u)[1] = half4(as_type<uchar4>(r1)) - centre;
+    Fitq2TrellisDecoder<Code>::decode_pair(reg3, ctx, r0, r1);
+    reinterpret_cast<threadgroup half4*>(dst + 48u)[0] = half4(as_type<uchar4>(r0)) - centre;
+    reinterpret_cast<threadgroup half4*>(dst + 48u)[1] = half4(as_type<uchar4>(r1)) - centre;
+}
+
+inline void hy4_decode_strip32x128_code(
+    device const uint* streams, uint nt_n, uint ti, uint k0, half centre, uint n_loc, uint k_loc, uint lane, threadgroup half* b)
+{
+    if (ti >= nt_n) {
+        threadgroup half* dst = b + (n_loc * 16u + (lane >> 1u)) * 128u + k_loc * 64u + (lane & 1u) * 8u;
+        for (uint i = 0u; i < 4u; ++i) {
+            reinterpret_cast<threadgroup half4*>(dst + i * 16u)[0] = half4(0.0h);
+            reinterpret_cast<threadgroup half4*>(dst + i * 16u)[1] = half4(0.0h);
+        }
+        return;
+    }
+    switch (kHy4Fitq2Code) {
+        case 0u: hy4_decode_strip32x128<0u>(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b); break;
+        case 1u: hy4_decode_strip32x128<1u>(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b); break;
+        case 2u: hy4_decode_strip32x128<2u>(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b); break;
+        case 3u: hy4_decode_strip32x128<3u>(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b); break;
+        case 4u: hy4_decode_strip32x128<4u>(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b); break;
+        case 5u: hy4_decode_strip32x128<5u>(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b); break;
+        case 6u: hy4_decode_strip32x128<6u>(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b); break;
+        case 7u: hy4_decode_strip32x128<7u>(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b); break;
+        case 8u: hy4_decode_strip32x128<8u>(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b); break;
+        case 9u: hy4_decode_strip32x128<9u>(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b); break;
+        case 10u: hy4_decode_strip32x128<10u>(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b); break;
+        case 11u: hy4_decode_strip32x128<11u>(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b); break;
+        case 12u: hy4_decode_strip32x128<12u>(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b); break;
+        case 13u: hy4_decode_strip32x128<13u>(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b); break;
+        default: hy4_decode_strip32x128<14u>(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b); break;
+    }
+}
+
+template <int Rows>
+inline void hy4_fitq2_linear_mpp_run(
+    device const half* x, device const uint* streams, device const half* srow,
+    device bfloat* y_bf, device float* y_f32, constant Hy4LinearParams& p,
+    uint n0, uint sg, uint lane, threadgroup half* b)
+{
+    auto tb = tensor<threadgroup half, extents<int32_t, 128, 32>, tensor_inline>(b, extents<int32_t, 128, 32>());
+    constexpr auto shape = matmul2d_descriptor(Rows, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<shape, execution_simdgroups<4>> op;
+    auto c = op.template get_destination_cooperative_tensor<
+        tensor<device half, extents<int32_t, 128, Rows>, tensor_inline>, decltype(tb), float>();
+    hy4_clear(c);
+    const uint nt_n = p.N >> 4u;
+    const uint n_loc = sg & 1u;
+    const uint k_loc = sg >> 1u;
+    const uint ti = (n0 >> 4u) + n_loc;
+    const half centre = half(p.centre);
+    for (uint k0 = 0u; k0 < p.K; k0 += 128u) {
+        hy4_decode_strip32x128_code(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto ta = hy4_rows<half, 128, Rows>(x + k0, p.K);
+        op.run(ta, tb, c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0u; i < c.get_capacity(); ++i) {
+        if (!c.is_valid_element(i)) continue;
+        const auto at = c.get_multidimensional_index(i);
+        const uint n = n0 + uint(at[0]), m = uint(at[1]);
+        if (m >= p.M || n >= p.N) continue;
+        const float v = c[i] * p.unit * float(srow[n]);
+        if (p.out_fp32 != 0u) y_f32[ulong(m) * p.N + n] = v;
+        else y_bf[ulong(m) * p.N + n] = bfloat(v);
+    }
+}
+
+/** Fused FITQ2 trellis decode into threadgroup FP16 and Metal 4 matmul2d for up to 32 rows. */
+kernel void hy4_fitq2_linear_mpp_sc(
+    device const half* x [[buffer(0)]],
+    device const uint* streams [[buffer(1)]],
+    device const half* srow [[buffer(2)]],
+    device bfloat* y_bf [[buffer(3)]],
+    device float* y_f32 [[buffer(4)]],
+    constant Hy4LinearParams& p [[buffer(5)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half b[32 * 128];
+    const uint n0 = tg * 32u;
+    if (n0 >= p.N) return;
+    if (p.M <= 8u) hy4_fitq2_linear_mpp_run<8>(x, streams, srow, y_bf, y_f32, p, n0, sg, lane, b);
+    else if (p.M <= 16u) hy4_fitq2_linear_mpp_run<16>(x, streams, srow, y_bf, y_f32, p, n0, sg, lane, b);
+    else hy4_fitq2_linear_mpp_run<32>(x, streams, srow, y_bf, y_f32, p, n0, sg, lane, b);
+}
+
+template <int Rows>
+inline void hy4_fitq2_linear_mpp_splitk_run(
+    device const half* x, device const uint* streams, device float* partial,
+    constant Hy4SplitKLinearParams& p, uint2 tg, uint sg, uint lane, threadgroup half* b)
+{
+    const uint n0 = tg.x * 32u;
+    auto tb = tensor<threadgroup half, extents<int32_t, 128, 32>, tensor_inline>(b, extents<int32_t, 128, 32>());
+    constexpr auto shape = matmul2d_descriptor(Rows, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<shape, execution_simdgroups<4>> op;
+    auto c = op.template get_destination_cooperative_tensor<
+        tensor<device half, extents<int32_t, 128, Rows>, tensor_inline>, decltype(tb), float>();
+    hy4_clear(c);
+    const uint nt_n = p.N >> 4u;
+    const uint n_loc = sg & 1u;
+    const uint k_loc = sg >> 1u;
+    const uint ti = (n0 >> 4u) + n_loc;
+    const half centre = half(p.centre);
+    const uint stride_k = p.S * 128u;
+    for (uint k0 = tg.y * 128u; k0 < p.K; k0 += stride_k) {
+        hy4_decode_strip32x128_code(streams, nt_n, ti, k0, centre, n_loc, k_loc, lane, b);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto ta = hy4_rows<half, 128, Rows>(x + k0, p.K);
+        op.run(ta, tb, c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0u; i < c.get_capacity(); ++i) {
+        if (!c.is_valid_element(i)) continue;
+        const auto at = c.get_multidimensional_index(i);
+        const uint n = n0 + uint(at[0]), m = uint(at[1]);
+        if (m >= p.M || n >= p.N) continue;
+        partial[(ulong(m) * p.S + tg.y) * p.N + n] = c[i];
+    }
+}
+
+/** Grid Split-K fused FITQ2 trellis decode and Metal 4 matmul2d for up to 32 rows. */
+kernel void hy4_fitq2_linear_mpp_splitk_sc(
+    device const half* x [[buffer(0)]],
+    device const uint* streams [[buffer(1)]],
+    device float* partial [[buffer(2)]],
+    constant Hy4SplitKLinearParams& p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half b[32 * 128];
+    if (tg.x * 32u >= p.N) return;
+    if (p.M <= 8u) hy4_fitq2_linear_mpp_splitk_run<8>(x, streams, partial, p, tg, sg, lane, b);
+    else if (p.M <= 16u) hy4_fitq2_linear_mpp_splitk_run<16>(x, streams, partial, p, tg, sg, lane, b);
+    else hy4_fitq2_linear_mpp_splitk_run<32>(x, streams, partial, p, tg, sg, lane, b);
+}
 
 /** Multiplies up to `Rows` FP16 rows by 64 rows of a decoded matrix, `Depth` columns per step, and scales the result. */
 template <int Rows, int Depth>
