@@ -3715,6 +3715,20 @@ void NemoChonkModel::prepare_slot_vision(
     const std::vector<int32_t>& prompt_ids,
     int32_t image_token_id)
 {
+    // Validate before broadcasting: a throw after the broadcast would leave worker ranks
+    // throwing inside the TP command loop (std::terminate).
+    if (slot_id < 0 || slot_id >= (int)slots.size()) {
+        throw std::runtime_error("prepare_slot_vision: invalid slot_id");
+    }
+    if (!images.empty() && vision.loaded) {
+        int total_vis = 0;
+        for (const auto& img : images) total_vis += img.num_tokens();
+        int image_tokens = 0;
+        for (int32_t id : prompt_ids) image_tokens += (id == image_token_id);
+        if (image_tokens != total_vis) {
+            throw std::runtime_error("prepare_slot_vision: image token count mismatch");
+        }
+    }
     if (tp_size > 1 && tp_rank == 0) {
         DsTpStepCmd cmd{};
         cmd.op = DsTpOp::PrepareSlotVision;
