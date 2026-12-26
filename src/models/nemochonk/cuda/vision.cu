@@ -294,6 +294,18 @@ void NemoChonkVisionCuda::encode_image(
     __nv_bfloat16 *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_attn = nullptr, *d_proj = nullptr;
     __nv_bfloat16 *d_gate = nullptr, *d_up = nullptr, *d_mlp = nullptr;
     __nv_bfloat16 *d_merged = nullptr, *d_proj_h = nullptr;
+    cublasHandle_t local_cublas = nullptr;
+    auto cleanup = [&]() {
+        cudaFree(d_patches_f32); cudaFree(d_patches); cudaFree(d_patch_out);
+        cudaFree(d_hidden); cudaFree(d_norm); cudaFree(d_q); cudaFree(d_k); cudaFree(d_v);
+        cudaFree(d_attn); cudaFree(d_proj); cudaFree(d_gate); cudaFree(d_up); cudaFree(d_mlp);
+        cudaFree(d_merged); cudaFree(d_proj_h);
+        if (local_cublas) { cublasDestroy(local_cublas); local_cublas = nullptr; }
+    };
+    struct VisionCleanup {
+        decltype(cleanup)& f;
+        ~VisionCleanup() { f(); }
+    } cleanup_guard{cleanup};
 
     CHECK_CUDA_V(cudaMalloc(&d_patches_f32, img.patches_f32.size() * sizeof(float)));
     CHECK_CUDA_V(cudaMalloc(&d_patches, (size_t)N * feat * sizeof(__nv_bfloat16)));
@@ -311,7 +323,6 @@ void NemoChonkVisionCuda::encode_image(
     CHECK_CUDA_V(cudaMalloc(&d_merged, (size_t)M_tok * M_D * sizeof(__nv_bfloat16)));
     CHECK_CUDA_V(cudaMalloc(&d_proj_h, (size_t)M_tok * M_D * sizeof(__nv_bfloat16)));
 
-    cublasHandle_t local_cublas = nullptr;
     CHECK_CUBLAS_V(cublasCreate(&local_cublas));
     CHECK_CUBLAS_V(cublasSetStream(local_cublas, stream));
     auto gemm = [&](const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y, int M, int N_out, int K,
@@ -379,11 +390,6 @@ void NemoChonkVisionCuda::encode_image(
         d_proj_h, (size_t)M_tok * text_hidden);
     gemm(d_proj_h, adapter_out_w, d_out_embeds, M_tok, text_hidden, text_hidden, "adapter_out");
     CHECK_CUDA_V(cudaStreamSynchronize(stream));
-    cudaFree(d_patches_f32); cudaFree(d_patches); cudaFree(d_patch_out);
-    cudaFree(d_hidden); cudaFree(d_norm); cudaFree(d_q); cudaFree(d_k); cudaFree(d_v);
-    cudaFree(d_attn); cudaFree(d_proj); cudaFree(d_gate); cudaFree(d_up); cudaFree(d_mlp);
-    cudaFree(d_merged); cudaFree(d_proj_h);
-    cublasDestroy(local_cublas);
 }
 
 }
