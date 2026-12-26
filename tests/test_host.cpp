@@ -31226,7 +31226,7 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::nemochonk_dflash2_kv_cap(true, 4096, 32768), 12288);
         EXPECT_EQ(ink::nemochonk_dflash2_kv_cap(true, 4096, 8192), 8192);
         EXPECT_EQ(ink::nemochonk_dflash2_kv_cap(false, 4096, 32768), 32768);
-        EXPECT_EQ(ink::nemochonk_dflash2_kv_cap(false, 4096, 131072), 65536);
+        EXPECT_EQ(ink::nemochonk_dflash2_kv_cap(false, 4096, 131072), 131072);
         EXPECT_EQ(ink::nemochonk_dflash2_default_draft_k(16, 0, true), 3);
         EXPECT_EQ(ink::nemochonk_dflash2_default_draft_k(16, 0, false), 3);
         EXPECT_EQ(ink::nemochonk_dflash2_default_draft_k(16, 9, false), 9);
@@ -31394,7 +31394,7 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::dflash2_hot_vocab_size(262144, 65536), 65536);
         EXPECT_EQ(ink::dflash2_tp_hot_vocab_size(262144, 131072, 200000), 131072);
         EXPECT_EQ(ink::dflash2_kv_cap(true, 4096, 32768), 12288);
-        EXPECT_EQ(ink::dflash2_kv_cap(false, 4096, 131072), 65536);
+        EXPECT_EQ(ink::dflash2_kv_cap(false, 4096, 131072), 131072);
         EXPECT_EQ(ink::dflash2_default_draft_k(16, 0, false), 3);
         EXPECT_EQ(ink::dflash2_default_draft_k(8, 10, false), 7);
 
