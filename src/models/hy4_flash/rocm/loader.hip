@@ -435,25 +435,29 @@ void Hy4FlashModel::layout_text(Bump& io, Bump& b) {
     io_.conf = io.take<float>(8u * R);
     io_.logits = io.take<float>(R * V);
 
-    s_.hc_res = b.take<Bf16>(T * hc * H);
+    s_.ld_res = static_cast<uint32_t>(hy4_rocm::hy4_padded_row(hc * H));
+    s_.hc_res = b.take<Bf16>(T * s_.ld_res);
     s_.hc_post = b.take<float>(T * hc);
     s_.h = b.take<Bf16>(T * H);
     s_.norm = b.take<Bf16>(T * H);
     s_.rot_h = b.take<float>(T * H);
     s_.rot = b.take<float>(T * std::max({v_all, dense, H}));
     s_.q_a = b.take<Bf16>(T * static_cast<size_t>(cfg.q_lora_rank));
-    s_.q_b = b.take<Bf16>(T * heads * qk);
+    s_.q_b = b.take<Bf16>(T * hy4_rocm::hy4_padded_row(heads * qk));
     s_.kv_a = b.take<Bf16>(T * stride);
     s_.q_mla = b.take<Bf16>(T * heads * stride);
-    s_.attn_lat = b.take<Bf16>(T * heads * rank);
-    s_.attn_v = b.take<Bf16>(T * v_all);
-    s_.attn_gate = b.take<Bf16>(T * v_all);
+    s_.attn_lat = b.take<Bf16>(T * hy4_rocm::hy4_padded_row(heads * rank));
+    s_.attn_v = b.take<Bf16>(T * hy4_rocm::hy4_padded_row(v_all));
+    s_.attn_gate = b.take<Bf16>(T * hy4_rocm::hy4_padded_row(v_all));
     s_.sub_out = b.take<Bf16>(T * H);
     s_.idx_q = b.take<Bf16>(T * idx_heads * idx_dim);
     s_.idx_w = b.take<Bf16>(T * idx_heads);
     s_.idx_k = b.take<Bf16>(T * idx_dim);
     s_.topk = b.take<int32_t>(T * topk);
     s_.scores = b.take<float>(kHy4RocmScoreFloats);
+    s_.run_keys_bytes = hy4_run_scratch_bytes(
+        std::max(cfg.sliding_window + max_chunk + 15, cfg.compressed_indexer_candidate_topk), mla_dims(cfg.num_attention_heads, 1.0f));
+    s_.run_keys = b.take<char>(s_.run_keys_bytes);
     s_.mlp_gate = b.take<Bf16>(T * dense);
     s_.mlp_up = b.take<Bf16>(T * dense);
     s_.mlp_act = b.take<Bf16>(T * dense);
@@ -462,9 +466,9 @@ void Hy4FlashModel::layout_text(Bump& io, Bump& b) {
     s_.moe_ids = b.take<int32_t>(T * top_e);
     s_.moe_weights = b.take<float>(T * top_e);
     s_.latent = b.take<Bf16>(T * latent);
-    s_.gu_tilde = b.take<float>(T * top_e * 2u * inner);
-    s_.act_rot = b.take<float>(T * top_e * inner);
-    s_.dn_tilde = b.take<float>(T * top_e * latent);
+    s_.expert_act = b.take<Bf16>(T * top_e * inner);
+    s_.act_rot = b.take<float>(T * top_e * (hy4_rocm::hy4_padded_row(inner) / 2u + 1u));
+    s_.expert_out = b.take<Bf16>(T * top_e * latent);
     s_.engram_x = b.take<Bf16>(T * eg_heads * static_cast<size_t>(cfg.engram_head_dim()));
     s_.engram_proj = b.take<Bf16>(T * (hc + 1u) * H);
     if (draft_k <= 0) return;
@@ -635,7 +639,7 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
     fitq2::Fitq2ModelArchive ar;
     ar.open(model_path);
     hy4_fitq2::validate_layout(ar.manifest(), cfg, draft_k > 0 ? dfly.cfg : Hy4FlashDFlyConfig{});
-    hy4_rocm::check_payloads(ar);
+    hy4_rocm::check_payloads(ar, draft_k > 0);
     const json::Value root = read_json(std::filesystem::path(model_path) / "config.json");
     vision.cfg.layers = 0;
     if (root.contains("vision_config") && root["vision_config"].is_object()) {

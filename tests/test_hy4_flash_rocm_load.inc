@@ -10,22 +10,24 @@ static void test_hy4_flash_rocm_accepts_only_gfx11() {
 }
 
 static void test_hy4_flash_rocm_rejects_wrong_payload_sizes() {
-    const auto error_with = [](size_t stream_words, size_t sign_words, size_t values) {
+    const auto error_with = [](size_t stream_words, size_t sign_words, size_t values, int block = 128, const std::string& name = "w",
+                               bool drafter = true) {
         hy4_fitq2_test::TinyArchive a("rocm_payloads");
         a.part("w.streams", "U32", std::to_string(stream_words), std::vector<uint32_t>(stream_words));
         a.part("w.s_row", "F16", "448", std::vector<uint16_t>(448));
-        a.record("w", "\"kind\":\"packed\",\"shape\":[448,512],\"parts\":{\"streams\":\"w.streams\",\"s_row\":\"w.s_row\"},"
+        a.record(name, "\"kind\":\"packed\",\"shape\":[448,512],\"parts\":{\"streams\":\"w.streams\",\"s_row\":\"w.s_row\"},"
                       "\"code\":\"fq4\",\"unit\":" + std::to_string(ink::fitq2::lookup("fq4").unit_f32()) +
-                      ",\"effort\":\"balanced\",\"tile_order\":\"input_major\",\"rot_in\":128,\"rot_out\":1,\"sign_in\":\"signs\"");
+                      ",\"effort\":\"balanced\",\"tile_order\":\"input_major\",\"rot_in\":" + std::to_string(block) +
+                      ",\"rot_out\":1,\"sign_in\":\"signs\"");
         a.part("signs.bits", "U32", std::to_string(sign_words), std::vector<uint32_t>(sign_words));
-        a.record("signs", "\"kind\":\"signs\",\"shape\":[512],\"parts\":{\"bits\":\"signs.bits\"},\"n\":512,\"block\":128");
+        a.record("signs", "\"kind\":\"signs\",\"shape\":[512],\"parts\":{\"bits\":\"signs.bits\"},\"n\":512,\"block\":" + std::to_string(block));
         a.part("norm.data", "BF16", std::to_string(values), std::vector<uint16_t>(values));
         a.record("norm", "\"kind\":\"exact\",\"shape\":[8],\"parts\":{\"data\":\"norm.data\"},\"dtype\":\"BF16\"");
         a.write();
         return hy4_fitq2_error([&] {
             ink::fitq2::Fitq2ModelArchive archive;
             archive.open(a.path());
-            ink::hy4_rocm::check_payloads(archive);
+            ink::hy4_rocm::check_payloads(archive, drafter);
         });
     };
     const size_t words = ink::fitq2::packed_stream_bytes(ink::fitq2::lookup("fq4"), 448, 512) / 4u;
@@ -33,6 +35,10 @@ static void test_hy4_flash_rocm_rejects_wrong_payload_sizes() {
     EXPECT_TRUE(error_with(words - 1u, 16, 8).find("w.streams has") != std::string::npos);
     EXPECT_TRUE(error_with(words, 15, 8).find("signs.bits has") != std::string::npos);
     EXPECT_TRUE(error_with(words, 16, 7).find("norm.data has") != std::string::npos);
+    EXPECT_TRUE(error_with(words, 16, 8, 64).find("w rotates its input in blocks of 64") != std::string::npos);
+    EXPECT_TRUE(!error_with(words, 16, 8, 64, "w", false).empty());
+    EXPECT_TRUE(!error_with(words, 16, 8, 64, "model.dfly_layers.0.w", true).empty());
+    EXPECT_EQ(error_with(words, 16, 8, 64, "model.dfly_layers.0.w", false), std::string());
 }
 
 static void test_hy4_flash_rocm_places_whole_tables() {
@@ -83,8 +89,8 @@ static void test_hy4_flash_rocm_refuses_unsupported_text_sizes() {
     EXPECT_EQ(error_with([](Config& c) { c.num_experts_per_tok = 64; c.num_attention_heads = 64; c.hc_mult = 8; }), std::string());
     EXPECT_TRUE(error_with([](Config& c) { c.n_routed_experts = 513; }).find("n_routed_experts") != std::string::npos);
     EXPECT_TRUE(error_with([](Config& c) { c.num_experts_per_tok = 65; }).find("num_experts_per_tok") != std::string::npos);
-    EXPECT_EQ(error_with([](Config& c) { c.moe_intermediate_size = 8192; }), std::string());
-    EXPECT_TRUE(error_with([](Config& c) { c.moe_intermediate_size = 8208; }).find("moe_intermediate_size") != std::string::npos);
+    EXPECT_EQ(error_with([](Config& c) { c.moe_intermediate_size = 2048; }), std::string());
+    EXPECT_TRUE(error_with([](Config& c) { c.moe_intermediate_size = 2064; }).find("moe_intermediate_size") != std::string::npos);
     EXPECT_TRUE(error_with([](Config& c) { c.num_attention_heads = 65; }).find("attention heads") != std::string::npos);
     EXPECT_TRUE(error_with([](Config& c) { c.swa_num_attention_heads = 65; }).find("attention heads") != std::string::npos);
     EXPECT_TRUE(error_with([](Config& c) { c.swa_v_head_dim += 16; }).find("same head sizes") != std::string::npos);

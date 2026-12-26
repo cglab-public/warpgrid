@@ -52,6 +52,47 @@ void test_linear() {
     check("hy4_linear_matches_formula", ok);
 }
 
+/** Mixing 37 rows of another shape must match the formula and give each row the bits it gets alone. */
+void test_ihc_pre_batches() {
+    const int T = 37, hc = 3, H = 208;
+    const size_t flat = static_cast<size_t>(hc) * H;
+    In x(normal(T * flat, 1.0f));
+    const auto fn = normal(2 * hc * flat, 0.05f);
+    const std::vector<float> scale = {0.7f, -0.4f};
+    const auto base = normal(2 * hc, 0.8f);
+    Buf<float> d_fn(fn), d_scale(scale), d_base(base);
+    Buf<Bf16> y(static_cast<size_t>(T) * H), one_y(static_cast<size_t>(T) * H);
+    Buf<float> post(static_cast<size_t>(T) * hc), one_post(static_cast<size_t>(T) * hc);
+    launch_hy4_ihc_pre(x.d.d, d_fn.d, d_scale.d, d_base.d, y.d, post.d, T, hc, H, 2.0f, 1e-6f, kEps, nullptr);
+    for (int t = 0; t < T; ++t) {
+        launch_hy4_ihc_pre(
+            x.d.d + t * flat, d_fn.d, d_scale.d, d_base.d, one_y.d + static_cast<size_t>(t) * H, one_post.d + static_cast<size_t>(t) * hc, 1, hc,
+            H, 2.0f, 1e-6f, kEps, nullptr);
+    }
+    std::vector<float> ry(static_cast<size_t>(T) * H), rp(static_cast<size_t>(T) * hc);
+    ref::ihc_pre(x.h.data(), fn.data(), scale.data(), base.data(), ry.data(), rp.data(), T, hc, H);
+    const bool near = near_ref("ihc_pre rows y", y, ry, kBf16Tol) && near_ref("ihc_pre rows post", post.get(), rp, 1e-4f);
+    check("hy4_ihc_pre_of_many_rows_matches_reference", near);
+    const auto all = y.get(), single = one_y.get();
+    const auto all_post = post.get(), single_post = one_post.get();
+    check("hy4_ihc_pre_rows_have_the_bits_of_single_rows",
+          std::memcmp(all.data(), single.data(), all.size() * sizeof(all[0])) == 0 && all_post == single_post);
+    const uint32_t ld = static_cast<uint32_t>(flat) + 24u;
+    std::vector<float> spread(static_cast<size_t>(T) * ld, 7.0f);
+    for (int t = 0; t < T; ++t) std::copy_n(x.h.begin() + t * flat, flat, spread.begin() + static_cast<size_t>(t) * ld);
+    In wide(spread);
+    launch_hy4_ihc_pre(wide.d.d, d_fn.d, d_scale.d, d_base.d, one_y.d, one_post.d, T, hc, H, 2.0f, 1e-6f, kEps, nullptr, ld);
+    const auto gap_y = one_y.get();
+    bool same = std::memcmp(all.data(), gap_y.data(), all.size() * sizeof(all[0])) == 0 && one_post.get() == all_post;
+    launch_hy4_rmsnorm_ihc_post(y.d, nullptr, post.d, x.d.d, T, hc, H, kEps, nullptr);
+    launch_hy4_rmsnorm_ihc_post(y.d, nullptr, post.d, wide.d.d, T, hc, H, kEps, nullptr, ld);
+    const auto dense = x.d.get(), apart = wide.d.get();
+    for (int t = 0; t < T; ++t) {
+        same = std::memcmp(dense.data() + t * flat, apart.data() + static_cast<size_t>(t) * ld, flat * sizeof(dense[0])) == 0 && same;
+    }
+    check("hy4_ihc_rows_with_gaps_have_the_bits_of_dense_rows", same);
+}
+
 void test_ihc_pre_post_head() {
     const int T = 3, hc = 4, H = 3072;
     const size_t flat = static_cast<size_t>(hc) * H;
@@ -68,6 +109,7 @@ void test_ihc_pre_post_head() {
     const bool pre_y = near_ref("ihc_pre y", y, ry, kBf16Tol);
     const bool pre_post = near_ref("ihc_pre post", post.get(), rp, 1e-4f);
     check("hy4_ihc_pre_matches_reference", pre_y && pre_post);
+    test_ihc_pre_batches();
 
     In sub(normal(static_cast<size_t>(T) * H, 3.0f));
     In norm(normal(H, 0.2f, 1.0f));
@@ -393,6 +435,73 @@ void test_mla_prep_absorb_unabsorb() {
     check("hy4_mla_unabsorb_v_gate_matches_formula", ok);
 }
 
+/** Rows with gaps between them, in a shape unlike Hy4.1's, get the bits of single rows without gaps and leave the gaps alone. */
+void test_products_with_gaps_between_rows() {
+    Hy4MlaDims dims;
+    dims.heads = 5;
+    dims.qk_nope = 48;
+    dims.rope_dim = 32;
+    dims.v_dim = 64;
+    dims.kv_rank = 128;
+    constexpr int T = 70;
+    constexpr size_t gap = 24u;
+    const size_t heads = 5u, qk = 80u, rank = 128u, stride = 160u, v_dim = 64u, up = 112u;
+    const Bf16 mark = __float2bfloat16(-12345.0f);
+    const auto spread = [&](const std::vector<float>& dense, size_t row) {
+        std::vector<float> out((row + gap) * T, -12345.0f);
+        for (size_t t = 0u; t < T; ++t) std::copy_n(dense.begin() + t * row, row, out.begin() + t * (row + gap));
+        return out;
+    };
+    const auto same = [&](Buf<Bf16>& spread_out, Buf<Bf16>& dense, size_t row) {
+        const std::vector<Bf16> a = spread_out.get(), b = dense.get();
+        bool ok = true;
+        for (size_t t = 0u; t < T; ++t) {
+            ok = ok && std::memcmp(a.data() + t * (row + gap), b.data() + t * row, row * sizeof(Bf16)) == 0;
+            for (size_t g = 0u; g < gap; ++g) ok = ok && std::memcmp(&a[t * (row + gap) + row + g], &mark, sizeof(Bf16)) == 0;
+        }
+        return ok;
+    };
+    std::vector<int> pos(T), slot(T, 0);
+    for (int t = 0; t < T; ++t) pos[static_cast<size_t>(t)] = 3 * t;
+    RowSet rows(pos, slot);
+    const std::vector<float> h_q = normal(T * heads * qk, 1.0f), h_lat = normal(T * heads * rank, 1.0f), h_gate = normal(T * heads * v_dim, 2.0f);
+    In kv_b(normal(heads * up * rank, 0.05f)), q(h_q), q_gap(spread(h_q, heads * qk)), lat(h_lat), lat_gap(spread(h_lat, heads * rank));
+    In gate(h_gate), gate_gap(spread(h_gate, heads * v_dim));
+    Buf<Bf16> mla(T * heads * stride), mla_one(T * heads * stride), v(std::vector<Bf16>(T * (heads * v_dim + gap), mark)), v_one(T * heads * v_dim);
+    Hy4MlaDims wide = dims;
+    wide.ld_q = static_cast<uint32_t>(heads * qk + gap);
+    wide.ld_lat = static_cast<uint32_t>(heads * rank + gap);
+    wide.ld_v = static_cast<uint32_t>(heads * v_dim + gap);
+    launch_hy4_mla_absorb_q(q_gap.d.d, kv_b.d.d, mla.d, rows.view(), wide, nullptr);
+    launch_hy4_mla_unabsorb_v_gate(lat_gap.d.d, kv_b.d.d, gate_gap.d.d, v.d, T, wide, nullptr);
+    for (size_t t = 0u; t < T; ++t) {
+        RowSet one({pos[t]}, {0});
+        launch_hy4_mla_absorb_q(q.d.d + t * heads * qk, kv_b.d.d, mla_one.d + t * heads * stride, one.view(), dims, nullptr);
+        launch_hy4_mla_unabsorb_v_gate(
+            lat.d.d + t * heads * rank, kv_b.d.d, gate.d.d + t * heads * v_dim, v_one.d + t * heads * v_dim, 1, dims, nullptr);
+        (void)hipDeviceSynchronize();
+    }
+    const std::vector<Bf16> a = mla.get(), b = mla_one.get();
+    check("hy4_mla_absorb_q_rows_with_gaps_have_the_bits_of_single_rows", std::memcmp(a.data(), b.data(), a.size() * sizeof(Bf16)) == 0);
+    check("hy4_mla_unabsorb_rows_with_gaps_have_the_bits_of_single_rows", same(v, v_one, heads * v_dim));
+
+    const uint32_t N = 576u, K = 240u;
+    FitqMatrix m(2030, N, K, 0.01f, 0.05f);
+    const std::vector<float> h_x = normal(static_cast<size_t>(T) * K, 1.0f);
+    In x(h_x), x_gap(spread(h_x, K));
+    Buf<uint32_t> streams(m.streams);
+    Buf<uint16_t> srow(m.srow);
+    Buf<float> rot(static_cast<size_t>(T) * K);
+    Buf<Bf16> y(static_cast<size_t>(T) * N), y_gap(std::vector<Bf16>(static_cast<size_t>(T) * (N + gap), mark));
+    const auto run = [&](const Bf16* in, Bf16* out, uint32_t ldx, uint32_t ldy) {
+        launch_hy4_fitq2_linear(
+            in, streams.d, srow.d, nullptr, rot.d, out, nullptr, T, N, K, 2030u, m.code.unit_f32(), m.code.centre, 1u, false, nullptr, ldx, ldy);
+    };
+    run(x.d.d, y.d, 0u, 0u);
+    run(x_gap.d.d, y_gap.d, K + static_cast<uint32_t>(gap), N + static_cast<uint32_t>(gap));
+    check("hy4_fitq2_linear_rows_with_gaps_have_the_bits_of_dense_rows", same(y_gap, y, N));
+}
+
 void test_mla_three_axis_rope() {
     Hy4MlaDims dims;
     dims.heads = 2;
@@ -479,7 +588,7 @@ void test_mla_attention_modes() {
         }
         Buf<Bf16> out(r.size());
         const int max_keys = m.sparse_k > 0 ? m.sparse_k : (m.window > 0 ? m.window : 92);
-        Buf<float> scores(static_cast<size_t>(2) * dims.heads * max_keys);
+        Buf<float> scores(static_cast<size_t>(2) * dims.heads * (max_keys + 15));
         launch_hy4_mla_attn(
             q.d.d, views.d, d_sink.d, m.sparse_k > 0 ? d_sparse.d : nullptr, scores.d, scores.n, out.d, rows.view(), dims,
             m.window, m.sparse_k, max_keys, scale, nullptr);
@@ -729,7 +838,9 @@ void test_fitq2_latent_moe() {
     const float limit = 10.0f;
     const uint32_t K_top = 16u;
     for (const Shape& s : {Shape{"hy4_fitq2_latent_moe_decode_clamped_swiglu_parity", 1u, 1536u, 16u},
-                           Shape{"hy4_fitq2_latent_moe_prefill_clamped_swiglu_parity", 20u, 512u, 24u}}) {
+                           Shape{"hy4_fitq2_latent_moe_prefill_clamped_swiglu_parity", 20u, 512u, 24u},
+                           Shape{"hy4_fitq2_latent_moe_chunk_clamped_swiglu_parity", 150u, 512u, 19u},
+                           Shape{"hy4_fitq2_latent_moe_tiles_of_64_rows_clamped_swiglu_parity", 300u, 512u, 19u}}) {
         const uint32_t inter = s.D;
         std::vector<ink::Qwen4FitqExpertDesc> descs(s.E);
         std::vector<uint32_t> gst, dst, gsign, dsign;
@@ -801,15 +912,15 @@ void test_fitq2_latent_moe() {
             }
         }
         Buf<int32_t> d_ids(ids);
-        Buf<float> d_w(wts), xr(x.h.size()), gt(static_cast<size_t>(slots) * 2u * inter);
-        Buf<float> ar(static_cast<size_t>(slots) * inter), dt(static_cast<size_t>(slots) * s.D);
+        Buf<float> d_w(wts), xr(x.h.size()), ar(static_cast<size_t>(slots) * (hy4_padded_row(inter) / 2u + 1u));
+        Buf<Bf16> at(static_cast<size_t>(slots) * inter), dt(static_cast<size_t>(slots) * s.D);
         Buf<ink::Qwen4FitqExpertDesc> d_descs(descs);
         Buf<uint32_t> d_gst(gst), d_dst(dst), d_gs(gsign), d_ds(dsign);
         Buf<uint16_t> d_gsr(gsr), d_dsr(dsr);
         Buf<Bf16> out(r.size());
         launch_hy4_fitq2_latent_moe_bf16(
             x.d.d, d_ids.d, d_w.d, d_descs.d, d_gst.d, d_gsr.d, d_gs.d, d_dst.d, d_dsr.d, d_ds.d,
-            xr.d, gt.d, ar.d, dt.d, out.d, s.T, K_top, s.D, inter, 128u, 128u, limit, nullptr);
+            xr.d, at.d, ar.d, dt.d, out.d, s.T, K_top, s.D, inter, 128u, 128u, limit, nullptr);
         const size_t total = static_cast<size_t>(slots) * inter;
         const bool exercised = clamped > total / 100u && clamped < total;
         if (!exercised) printf("  clamp engaged on %zu of %zu activations\n", clamped, total);
@@ -817,18 +928,18 @@ void test_fitq2_latent_moe() {
         if (s.T < 16u) continue;
         const std::vector<float> want = In::widen(out.get());
         bool same = true;
-        for (const uint32_t rows : {1u, 2u, 5u, 8u, 9u, 16u}) {
+        for (const uint32_t rows : {1u, 2u, 5u, 8u, 9u, 16u, 32u, 33u, 64u}) {
             for (uint32_t t0 = 0; t0 < s.T; t0 += rows) {
                 const uint32_t n = std::min(rows, s.T - t0);
                 Buf<Bf16> part(static_cast<size_t>(n) * s.D);
                 launch_hy4_fitq2_latent_moe_bf16(
                     x.d.d + static_cast<size_t>(t0) * s.D, d_ids.d + t0 * K_top, d_w.d + t0 * K_top, d_descs.d, d_gst.d, d_gsr.d,
-                    d_gs.d, d_dst.d, d_dsr.d, d_ds.d, xr.d, gt.d, ar.d, dt.d, part.d, n, K_top, s.D, inter, 128u, 128u, limit, nullptr);
+                    d_gs.d, d_dst.d, d_dsr.d, d_ds.d, xr.d, at.d, ar.d, dt.d, part.d, n, K_top, s.D, inter, 128u, 128u, limit, nullptr);
                 const std::vector<float> got = In::widen(part.get());
                 same = same && std::equal(got.begin(), got.end(), want.begin() + static_cast<size_t>(t0) * s.D);
             }
         }
-        check("hy4_fitq2_latent_moe_rows_have_the_same_bits_for_every_batch_size", same);
+        check(s.T > 32u ? "hy4_fitq2_latent_moe_chunk_has_the_bits_of_smaller_batches" : "hy4_fitq2_latent_moe_rows_have_the_same_bits_for_every_batch_size", same);
     }
 }
 
@@ -999,6 +1110,7 @@ int main() {
     test_engram_gate_golden_and_nan();
     test_fitq2_unrotate();
     test_fitq2_linear_rows();
+    test_products_with_gaps_between_rows();
     test_mla_prep_absorb_unabsorb();
     test_mla_three_axis_rope();
     test_mla_attention_modes();

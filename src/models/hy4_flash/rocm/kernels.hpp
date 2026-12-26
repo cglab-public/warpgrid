@@ -51,6 +51,8 @@ struct Hy4MlaDims {
     float rope_theta = 1e7f;
     float eps = 1e-5f;
     int rope_sections[3] = {12, 10, 10};
+    /** Channels between the tokens of `q_b`, of `attn_lat`, and of `attn_v` and its gate; 0 leaves no gap. */
+    uint32_t ld_q = 0, ld_lat = 0, ld_v = 0;
 };
 
 /** Rotary parameters of the trailing channels of IndexPool queries and pooled keys. */
@@ -66,34 +68,40 @@ void launch_hy4_linear(
     int T, int N, int K, hipStream_t stream);
 
 /**
+ * Channels between rows of `n` 16-bit values. Kernels read one column of many rows at once; rows a power of two apart would all
+ * compete for the same cache sets and memory channels.
+ */
+constexpr size_t hy4_padded_row(size_t n) { return n >= 2048u && n % 1024u == 0u ? n + 64u : n; }
+
+/**
  * FITQ2 linear map `[T, N] = [T, K] W^T` with an unrotated output; writes `y_bf16` or, when it is null, `y_f32`. `x_rot`
- * `[T, K]` receives the rotated input. A row gets the same bits for every `T`. `reuse_rot` keeps the rotation left there by the
+ * `[T, K]` receives the rotated input as scaled FP16 rows. A row gets the same bits for every `T`. `reuse_rot` keeps the rotation left there by the
  * previous call with the same `x`, `isigns` and `T`.
  */
 void launch_hy4_fitq2_linear(
     const __hip_bfloat16* x, const uint32_t* streams, const uint16_t* srow_f16, const uint32_t* isigns, float* x_rot,
     __hip_bfloat16* y_bf16, float* y_f32, uint32_t T, uint32_t N, uint32_t K, uint32_t code_id, float unit, float centre,
-    uint32_t rot_in, bool reuse_rot, hipStream_t stream);
+    uint32_t rot_in, bool reuse_rot, hipStream_t stream, uint32_t ldx = 0, uint32_t ldy = 0);
 
 /** RMSNorms rows `[T, H]` with BF16 weight `w`. */
 void launch_hy4_rmsnorm_bf16(
     const __hip_bfloat16* x, const __hip_bfloat16* w, __hip_bfloat16* y, int T, int H, float eps, hipStream_t stream);
 
-/** Reduces `[T, hc, H]` into `y[T, H]` and `post[T, hc]`. */
+/** Reduces `[T, hc, H]` into `y[T, H]` and `post[T, hc]`. Here and below, rows of residuals are `ldx` or `ldr` channels apart, 0 for `hc * H`. */
 void launch_hy4_ihc_pre(
     const __hip_bfloat16* x, const float* hc_fn, const float* hc_scale, const float* hc_base,
     __hip_bfloat16* y, float* post, int T, int hc, int H, float magnitude, float hc_eps, float norm_eps,
-    hipStream_t stream);
+    hipStream_t stream, uint32_t ldx = 0);
 
 /** Adds `post[t, c] * rmsnorm(sub_out[t])` into `residual[T, hc, H]`; a null `norm_w` skips the norm. */
 void launch_hy4_rmsnorm_ihc_post(
     const __hip_bfloat16* sub_out, const __hip_bfloat16* norm_w, const float* post, __hip_bfloat16* residual,
-    int T, int hc, int H, float eps, hipStream_t stream);
+    int T, int hc, int H, float eps, hipStream_t stream, uint32_t ldr = 0);
 
 /** Merges `[T, hc, H]` into `[T, H]` with the iHC head weights. */
 void launch_hy4_ihc_head(
     const __hip_bfloat16* x, const float* fn, const float* scale, const float* base, __hip_bfloat16* y,
-    int T, int hc, int H, float hc_eps, float norm_eps, hipStream_t stream);
+    int T, int hc, int H, float hc_eps, float norm_eps, hipStream_t stream, uint32_t ldx = 0);
 
 /** Decodes INT4 zero-point-8 Engram rows (one F16 scale per row) and RMSNorms each head; negative buckets give zeros. */
 void launch_hy4_engram_lookup_int4(
@@ -109,7 +117,7 @@ void launch_hy4_engram_lookup_int4(
 void launch_hy4_engram_gate_add(
     const __hip_bfloat16* proj, const __hip_bfloat16* proj_b, const __hip_bfloat16* key_norm,
     const __hip_bfloat16* query_norm, const __hip_bfloat16* pre_gamma, const __hip_bfloat16* hc_scales,
-    const uint8_t* skip, __hip_bfloat16* hc_res, int T, int hc, int H, float eps, hipStream_t stream);
+    const uint8_t* skip, __hip_bfloat16* hc_res, int T, int hc, int H, float eps, hipStream_t stream, uint32_t ldr = 0);
 
 /** Decodes an input-major FITQ2 matrix `[N, K]` and undoes its input rotation into BF16. */
 void launch_hy4_fitq2_unrotate_bf16(
@@ -121,20 +129,45 @@ void launch_hy4_mla_prep_kv(
     const __hip_bfloat16* kv_a, const __hip_bfloat16* kv_norm, const Hy4KvView* d_views, Hy4Rows rows,
     const Hy4MlaDims& dims, hipStream_t stream);
 
-/** Absorbs `W_UK` into the content query and applies RoPE, giving `q_mla[T, heads, kv_rank + rope_dim]`. */
+/** Absorbs `W_UK` into the content query and applies RoPE, giving `q_mla[T, heads, kv_rank + rope_dim]`, or `[heads, T, ..]` when `by_head`. */
 void launch_hy4_mla_absorb_q(
     const __hip_bfloat16* q_b, const __hip_bfloat16* kv_b, __hip_bfloat16* q_mla, Hy4Rows rows,
-    const Hy4MlaDims& dims, hipStream_t stream);
+    const Hy4MlaDims& dims, hipStream_t stream, bool by_head = false);
 
 /**
  * Sink-softmax MLA attention over the full history, a sliding window, or `sparse_topk[T, sparse_k]` once a row's history
  * exceeds `sparse_k`. `max_keys` bounds the keys any row attends. Rows run in groups of
- * `scores_floats / (heads * max_keys)`, so `scores` needs at least `heads * max_keys` floats.
+ * `scores_floats / (heads * columns)`, so `scores` needs at least `heads * columns` floats, where `columns` is `max_keys`, plus 15
+ * for a sliding window, rounded up to a multiple of 16.
  */
 void launch_hy4_mla_attn(
     const __hip_bfloat16* q_mla, const Hy4KvView* d_views, const float* sink, const int32_t* sparse_topk,
     float* scores, size_t scores_floats, __hip_bfloat16* attn_lat, Hy4Rows rows, const Hy4MlaDims& dims,
     int sliding_window, int sparse_k, int max_keys, float softmax_scale, hipStream_t stream, Hy4StageHook stage = {});
+
+/** Bytes of key scratch that `launch_hy4_mla_attn_run` needs for a run whose rows see `max_keys` keys together. */
+size_t hy4_run_scratch_bytes(int max_keys, const Hy4MlaDims& dims);
+
+/**
+ * `launch_hy4_mla_attn` without sparse keys for `T` rows at consecutive positions from `run_pos` of the slot at `d_view`. It
+ * unpacks the shared keys once; a value differs from the single-row result by at most one rounding step. `q_mla` is
+ * `[heads, T, kv_rank + rope_dim]`.
+ */
+void launch_hy4_mla_attn_run(
+    const __hip_bfloat16* q_mla, const Hy4KvView* d_view, const float* sink, void* scratch, size_t scratch_bytes, float* scores,
+    size_t scores_floats, __hip_bfloat16* attn_lat, int run_pos, int T, const Hy4MlaDims& dims, int sliding_window,
+    float softmax_scale, hipStream_t stream, Hy4StageHook stage = {});
+
+/**
+ * Absorbs the queries and runs the attention of one layer. `run_slot` is the slot whose consecutive positions from `run_pos` the rows
+ * are, or negative. The rows of such a run that see at most `sparse_k` keys, or all of them when `sparse_topk` is null, go through
+ * `launch_hy4_mla_attn_run` if there are more than 16. The others go through `launch_hy4_mla_attn`; `sparse_topk` is `[T, sparse_k]`.
+ */
+void launch_hy4_mla_absorb_and_attn(
+    const __hip_bfloat16* q_b, const __hip_bfloat16* kv_b, __hip_bfloat16* q_mla, const Hy4KvView* d_views, const float* sink, const int32_t* sparse_topk,
+    void* key_scratch, size_t key_scratch_bytes, float* scores, size_t scores_floats, __hip_bfloat16* attn_lat, Hy4Rows rows, int run_slot,
+    int run_pos, const Hy4MlaDims& dims, int sliding_window, int sparse_k, int max_keys, float softmax_scale, hipStream_t stream,
+    Hy4StageHook stage = {});
 
 /** Expands `attn_lat` through `W_UV` and multiplies by `sigmoid(gate)` when `gate` is given. */
 void launch_hy4_mla_unabsorb_v_gate(
@@ -181,12 +214,14 @@ bool hy4_fitq2_expert_code(uint32_t code_id);
 /**
  * Runs routed FITQ2 experts with fused `gate_up_proj` and clamped SwiGLU over latent rows `[T, D]`. A row gets the same
  * bits for every `T`.
+ * `act[T * K_top, inter]` receives the activations in the order of the experts and `routed[T * K_top, D]` the outputs by slot; `x_rot`
+ * and `act_rot` receive scaled FP16 rows and their scales, `hy4_padded_row(K) / 2 + 1` floats for a row of `K` channels.
  */
 void launch_hy4_fitq2_latent_moe_bf16(
     const __hip_bfloat16* x, const int32_t* ids, const float* weights, const ink::Qwen4FitqExpertDesc* descs,
     const uint32_t* gu_streams, const uint16_t* gu_srow_f16, const uint32_t* gu_isigns,
     const uint32_t* dn_streams, const uint16_t* dn_srow_f16, const uint32_t* dn_isigns,
-    float* x_rot, float* gu_tilde, float* act_rot, float* dn_tilde, __hip_bfloat16* out,
+    float* x_rot, __hip_bfloat16* act, float* act_rot, __hip_bfloat16* routed, __hip_bfloat16* out,
     uint32_t T, uint32_t K_top, uint32_t D, uint32_t inter, uint32_t gu_rot_in, uint32_t dn_rot_in,
     float swiglu_limit, hipStream_t stream, Hy4StageHook stage = {});
 
@@ -276,7 +311,7 @@ void launch_hy4_image_splice(
 /** Writes row `ids[t]` of `table[n_rows, H]` to `out[t, 0 .. copies)`; an id outside the table gives zeros. */
 void launch_hy4_take_rows(
     const __hip_bfloat16* table, const int32_t* ids, __hip_bfloat16* out, int T, int n_rows, int copies, int H,
-    hipStream_t stream);
+    hipStream_t stream, uint32_t ld = 0);
 
 /** Computes `out = silu(gate) * up` over `n` elements. */
 void launch_hy4_swiglu_bf16(

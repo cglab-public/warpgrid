@@ -11,6 +11,7 @@
 #include "models/qwen4/fitq_weights.hpp"
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -318,6 +319,8 @@ public:
     int dspark_swa_window() const noexcept { return 0; }
     int dspark_kv_capacity() const noexcept { return 0; }
     int prefill_mega_chunk_size() const noexcept { return max_chunk; }
+    /** Most prompt tokens that the server reads between two decode steps while a slot writes; reading them takes less than 3 s. */
+    int prefill_tokens_while_decoding() const noexcept { return std::min(max_chunk, 1024); }
     void set_common_prefix_pages(int) {}
     void set_next_forward_is_prefill(bool) {}
     void set_prefill_tail_remaining(int) {}
@@ -382,6 +385,7 @@ private:
 
     struct Scratch {
         Bf16* hc_res = nullptr;
+        uint32_t ld_res = 0;
         float* hc_post = nullptr;
         Bf16* h = nullptr;
         Bf16* norm = nullptr;
@@ -400,6 +404,8 @@ private:
         Bf16* idx_k = nullptr;
         int32_t* topk = nullptr;
         float* scores = nullptr;
+        void* run_keys = nullptr;
+        size_t run_keys_bytes = 0u;
         Bf16* mlp_gate = nullptr;
         Bf16* mlp_up = nullptr;
         Bf16* mlp_act = nullptr;
@@ -408,9 +414,9 @@ private:
         int32_t* moe_ids = nullptr;
         float* moe_weights = nullptr;
         Bf16* latent = nullptr;
-        float* gu_tilde = nullptr;
+        __hip_bfloat16* expert_act = nullptr;
         float* act_rot = nullptr;
-        float* dn_tilde = nullptr;
+        __hip_bfloat16* expert_out = nullptr;
         Bf16* engram_x = nullptr;
         Bf16* engram_proj = nullptr;
         int32_t* captured_topk = nullptr;
@@ -441,6 +447,8 @@ private:
     };
     std::map<std::string, Stage> stages_;
     long profiled_rows_ = 0;
+    int run_slot_ = -1;
+    int run_pos_ = 0;
     double stage_mark_ = 0.0;
 
     void* vram_alloc(size_t bytes);
@@ -470,8 +478,8 @@ private:
 
     bool fp8_layer(int layer) const noexcept { return kv_fp8 && !cfg.is_swa_layer(layer); }
     hy4_rocm::Hy4MlaDims mla_dims(int heads, float theta) const;
-    void linear(const Hy4RocmLinear& w, const Bf16* x, int T, Bf16* y_bf16, float* y_f32 = nullptr);
-    void linear_norm(const Hy4RocmLinear& w, int T, Bf16* y);
+    void linear(const Hy4RocmLinear& w, const Bf16* x, int T, Bf16* y_bf16, float* y_f32 = nullptr, uint32_t ldx = 0u, uint32_t ldy = 0u);
+    void linear_norm(const Hy4RocmLinear& w, int T, Bf16* y, uint32_t ldy = 0u);
     void write_rope(int slot_id, int pos, int32_t* thw) const;
     void write_rows(const hy4_flash_batch::RowPlan& plan);
     void embed_rows(const hy4_flash_batch::RowPlan& plan);
