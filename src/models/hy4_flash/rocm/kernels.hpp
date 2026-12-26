@@ -256,6 +256,19 @@ void launch_hy4_dfly_attn_reuse(
     const int32_t* reuse_indices, float* scores, size_t scores_floats, __hip_bfloat16* attn_lat, Hy4Rows rows, int Q,
     const Hy4MlaDims& dims, int reuse_k, int max_keys, float softmax_scale, hipStream_t stream);
 
+/** Precomputes the hidden-state half of DFly2.1 logit correction across `N` rows into `gate_h` and `up_h`. */
+void launch_hy4_dfly_logit_correction_prep(
+    const __hip_bfloat16* slot_hidden, const __hip_bfloat16* hidden_norm, const __hip_bfloat16* gate_w,
+    const __hip_bfloat16* up_w, __hip_bfloat16* normed, __hip_bfloat16* gate_h, __hip_bfloat16* up_h, int N, int H, int inter,
+    float eps, hipStream_t stream);
+
+/** Finishes DFly2.1 logit correction for `B` rows using precomputed hidden projections `gate_h` and `up_h`. */
+void launch_hy4_dfly_logit_correction_step(
+    const __hip_bfloat16* prev_embed, const __hip_bfloat16* embed_norm, const __hip_bfloat16* gate_w, const __hip_bfloat16* up_w,
+    const __hip_bfloat16* down_w, const __hip_bfloat16* out_w, const __hip_bfloat16* gate_h, const __hip_bfloat16* up_h,
+    float slot_scale, __hip_bfloat16* normed, __hip_bfloat16* act, __hip_bfloat16* low, float* logits, int B, int H, int inter,
+    int rank, int V, float eps, hipStream_t stream);
+
 /**
  * Adds one BF16 low-rank logit-correction step into `logits[B, V]` and leaves the scaled low vectors in `low[B, rank]`.
  * `combined` holds `B * 2 * H` values and `act` `B * 2 * inter`.

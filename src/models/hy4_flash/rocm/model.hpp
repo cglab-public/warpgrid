@@ -30,7 +30,7 @@ inline void hy4_hip_check(hipError_t err, const char* what) {
 }
 
 /** Largest number of packed decode or verify rows, and of rows whose draft context is kept after a forward pass. */
-inline constexpr int kHy4RocmPackedRows = hy4_flash_batch::kMaxRows;
+inline constexpr int kHy4RocmPackedRows = 32;
 
 /** FP32 score elements shared by attention and IndexPool selection. */
 inline constexpr size_t kHy4RocmScoreFloats = size_t{64} << 20;
@@ -306,11 +306,18 @@ public:
         const DryRepetitionTracker* const* dry_trackers = nullptr);
 
     int effective_batch_draft_k(int B, int k, bool = false) const noexcept {
-        return dfly_active() ? hy4_flash_batch::packed_draft_k(B, std::min(k, draft_k)) : 0;
+        if (!dfly_active() || B <= 0 || k <= 0) return 0;
+        return std::max(0, std::min({k, draft_k, kHy4RocmPackedRows / B - 1}));
     }
     bool drafts_all_slots_together() const noexcept { return dfly_active(); }
     ElasticDecodePolicy elastic_decode_policy() const {
-        return elastic_policy_for(ElasticModelFamily::GenericGguf, false, false);
+        ElasticDecodePolicy p = elastic_policy_for(ElasticModelFamily::DeepSeekV41, false, false);
+        p.max_solo_k = std::max(p.max_solo_k, draft_k);
+        p.initial_solo_k = std::max(1, draft_k);
+        p.max_batch_k_c2 = std::max(p.max_batch_k_c2, draft_k);
+        p.max_batch_k_c4 = std::max(p.max_batch_k_c4, draft_k);
+        p.allow_pause_to_zero = false;
+        return p;
     }
     bool ssd_cache_enabled() const noexcept { return false; }
     bool ssd_only_snapshots() const noexcept { return false; }
@@ -436,6 +443,7 @@ private:
         Bf16* prev_embed = nullptr;
         Bf16* lc_act = nullptr;
         Bf16* lc_low = nullptr;
+        float* draft_logits = nullptr;
     } s_;
     struct VitScratch {
         float* patches = nullptr;
@@ -446,6 +454,7 @@ private:
     int vit_tile_rows_ = 256;
     char* scratch_base_ = nullptr;
     size_t scratch_bytes_ = 0u;
+    bool scratch_in_vram_ = false;
     const uint32_t* rotated_signs_ = nullptr;
 
     struct Stage {

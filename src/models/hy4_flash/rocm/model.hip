@@ -170,7 +170,9 @@ std::shared_ptr<Hy4RocmImage> Hy4FlashModel::encode_image(const PreprocessedImag
     const size_t bytes = static_cast<size_t>(out->tokens) * static_cast<size_t>(v.out_hidden) * sizeof(Bf16);
     hy4_hip_check(hipHostMalloc(&p, bytes, hipHostMallocMapped | hipHostMallocNonCoherent), "image rows");
     out->rows = static_cast<Bf16*>(p);
-    std::memcpy(vit_.patches, image.patches_f32.data(), image.patches_f32.size() * sizeof(float));
+    hy4_hip_check(
+        hipMemcpyAsync(vit_.patches, image.patches_f32.data(), image.patches_f32.size() * sizeof(float), hipMemcpyHostToDevice, stream_),
+        "image patches");
     launch_hy4_vit_positions(vision.position, vit_.positions, v.position_edge, rows, cols, v.hidden, stream_);
     launch_hy4_vit_embed(vit_.patches, vision.patch_w, vision.patch_b, vit_.positions, vit_.x, N, v.patch_dim(), v.hidden, stream_);
     for (const auto& block : vision.blocks) {
@@ -473,7 +475,7 @@ void Hy4FlashModel::forward_rows(const RowPlan& plan, int first_logit_row) {
     const int H = cfg.hidden_size;
     const int hc = cfg.hc_mult;
     const int max_end = plan.max_end();
-    run_slot_ = plan.n_seqs == 1 && T > 16 ? plan.seq_slot[0] : -1;
+    run_slot_ = plan.n_seqs == 1 && T > kHy4RocmPackedRows ? plan.seq_slot[0] : -1;
     run_pos_ = plan.seq_pos[0];
     bool has_image = false;
     for (int s = 0; s < plan.n_seqs && !has_image; ++s) {
@@ -985,18 +987,24 @@ void Hy4FlashModel::draft_group(
         launch_hy4_rmsnorm_bf16(s_.h, dfly.final_norm, s_.norm, N, H, eps, stream_);
         mark("draft_body");
         const int steps = k_eff * G;
+        const int lc_inter = dfly.cfg.logit_correction_intermediate_size;
         launch_hy4_take_rows(s_.norm, io_.order, s_.h, steps, N, 1, H, stream_);
-        linear(lm_head_, s_.h, steps, nullptr, io_.logits);
+        linear(lm_head_, s_.h, steps, nullptr, s_.draft_logits);
+        if (correct) {
+            launch_hy4_dfly_logit_correction_prep(
+                s_.h, dfly.lc_hidden_norm, dfly.lc_gate, dfly.lc_up, s_.combined, s_.mlp_gate, s_.mlp_up, steps, H, lc_inter, eps, stream_);
+        }
         for (int step = 0; step < k_eff; ++step) {
             const size_t row = static_cast<size_t>(step) * static_cast<size_t>(G);
             const Bf16* hidden = s_.h + row * static_cast<size_t>(H);
-            float* logits = io_.logits + row * static_cast<size_t>(V);
+            float* logits = s_.draft_logits + row * static_cast<size_t>(V);
             if (correct) {
                 launch_hy4_take_rows(embed_, step == 0 ? anchors : io_.argmax + row - G, s_.prev_embed, G, V, 1, H, stream_);
-                launch_hy4_dfly_logit_correction(
-                    hidden, s_.prev_embed, dfly.lc_hidden_norm, dfly.lc_embed_norm, dfly.lc_gate, dfly.lc_up, dfly.lc_down, dfly.lc_out,
+                launch_hy4_dfly_logit_correction_step(
+                    s_.prev_embed, dfly.lc_embed_norm, dfly.lc_gate, dfly.lc_up, dfly.lc_down, dfly.lc_out,
+                    s_.mlp_gate + row * static_cast<size_t>(lc_inter), s_.mlp_up + row * static_cast<size_t>(lc_inter),
                     dfly.lc_slot_scale[std::min(static_cast<size_t>(step), dfly.lc_slot_scale.size() - 1u)], s_.combined, s_.lc_act,
-                    s_.lc_low, logits, G, H, dfly.cfg.logit_correction_intermediate_size, rank, V, eps, stream_);
+                    s_.lc_low, logits, G, H, lc_inter, rank, V, eps, stream_);
             }
             launch_hy4_argmax(logits, io_.argmax + row, G, V, stream_);
             for (int g = 0; confidence && g < G; ++g) {

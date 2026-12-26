@@ -175,8 +175,17 @@ Hy4FlashModel::Bf16* Hy4FlashModel::load_unrotated(const fitq2::Fitq2ModelArchiv
     auto* streams = staging.take<uint32_t>(stream_bytes / sizeof(uint32_t));
     auto* srow = staging.take<uint16_t>(rows);
     if (staging.used > scratch_bytes_) throw std::runtime_error("Hy4Flash: scratch is too small to unrotate " + name);
-    ar.read_part(name, "streams", streams, stream_bytes);
-    ar.read_srow_as_f16(name, srow, rows);
+    if (scratch_in_vram_) {
+        std::vector<uint32_t> h_streams(stream_bytes / sizeof(uint32_t));
+        std::vector<uint16_t> h_srow(rows);
+        ar.read_part(name, "streams", h_streams.data(), stream_bytes);
+        ar.read_srow_as_f16(name, h_srow.data(), rows);
+        hy4_hip_check(hipMemcpy(streams, h_streams.data(), stream_bytes, hipMemcpyHostToDevice), "unrotate streams");
+        hy4_hip_check(hipMemcpy(srow, h_srow.data(), static_cast<size_t>(rows) * sizeof(uint16_t), hipMemcpyHostToDevice), "unrotate srow");
+    } else {
+        ar.read_part(name, "streams", streams, stream_bytes);
+        ar.read_srow_as_f16(name, srow, rows);
+    }
     auto* out = static_cast<Bf16*>(vram_alloc(static_cast<size_t>(rows) * cols * sizeof(Bf16)));
     hy4_rocm::launch_hy4_fitq2_unrotate_bf16(
         streams, srow, load_signs(ar, r.sign_in), out, rows, cols, static_cast<uint32_t>(r.code_id),
@@ -463,8 +472,10 @@ void Hy4FlashModel::layout_text(Bump& io, Bump& b) {
     s_.run_keys_bytes = hy4_run_scratch_bytes(
         std::max(cfg.sliding_window + max_chunk + 15, cfg.compressed_indexer_candidate_topk), mla_dims(cfg.num_attention_heads, 1.0f));
     s_.run_keys = b.take<char>(s_.run_keys_bytes);
-    s_.mlp_gate = b.take<Bf16>(T * dense);
-    s_.mlp_up = b.take<Bf16>(T * dense);
+    const size_t lc_inter = static_cast<size_t>(dfly.cfg.logit_correction_intermediate_size);
+    const size_t mlp_buf = std::max(T * dense, R * lc_inter);
+    s_.mlp_gate = b.take<Bf16>(mlp_buf);
+    s_.mlp_up = b.take<Bf16>(mlp_buf);
     s_.mlp_act = b.take<Bf16>(T * dense);
     s_.shared_out = b.take<Bf16>(T * H);
     s_.router = b.take<float>(T * static_cast<size_t>(cfg.n_routed_experts));
@@ -488,6 +499,7 @@ void Hy4FlashModel::layout_text(Bump& io, Bump& b) {
     s_.prev_embed = b.take<Bf16>(R * H);
     s_.lc_act = b.take<Bf16>(R * 2u * static_cast<size_t>(dfly.cfg.logit_correction_intermediate_size));
     s_.lc_low = b.take<Bf16>(R * static_cast<size_t>(dfly.cfg.logit_correction_rank));
+    s_.draft_logits = b.take<float>(R * V);
 }
 
 void Hy4FlashModel::layout_vision(Bump& b) {
@@ -533,6 +545,7 @@ void Hy4FlashModel::plan_runtime(const fitq2::Fitq2Manifest& manifest) {
     if (plan.resident > free_bytes + weights.engram_tables) {
         throw std::runtime_error("Hy4Flash: the model and its KV cache do not fit; lower --max-seq-len or --max-slots");
     }
+    scratch_in_vram_ = free_bytes > plan.resident + scratch_bytes_ + kVramReserve;
     std::vector<size_t> tables;
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         if (cfg.engram_index_for_layer(l) < 0) continue;
@@ -560,7 +573,7 @@ void Hy4FlashModel::allocate_runtime() {
     Bump io, scratch;
     layout_text(io, scratch);
     io = Bump{static_cast<char*>(gtt_alloc(io.used))};
-    scratch_base_ = static_cast<char*>(gtt_alloc(scratch_bytes_));
+    scratch_base_ = static_cast<char*>(scratch_in_vram_ ? vram_alloc(scratch_bytes_) : gtt_alloc(scratch_bytes_));
     scratch = Bump{scratch_base_};
     layout_text(io, scratch);
     if (vision.cfg.layers > 0) {
@@ -611,7 +624,8 @@ void Hy4FlashModel::allocate_runtime() {
                 vram_alloc(static_cast<size_t>(cfg.compressed_indexer_candidate_topk) * sizeof(int32_t))));
         }
     }
-    *s_.draft_view = hy4_rocm::Hy4KvView{s_.draft_kv, nullptr, nullptr, 0};
+    const hy4_rocm::Hy4KvView dv{s_.draft_kv, nullptr, nullptr, 0};
+    hy4_hip_check(hipMemcpy(s_.draft_view, &dv, sizeof(dv), hipMemcpyHostToDevice), "draft view");
 }
 
 void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chunk_in, int n_slots) {
