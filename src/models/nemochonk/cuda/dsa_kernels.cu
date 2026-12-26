@@ -1017,6 +1017,7 @@ __global__ void nemochonk_causal_softmax_f32_to_bf16_kernel(
     }
     __syncthreads();
     float m_max = smem[0];
+    __syncthreads();
 
     float local_l = 0.0f;
     for (int j = tid; j < valid; j += blockDim.x) {
