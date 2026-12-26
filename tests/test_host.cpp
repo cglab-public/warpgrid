@@ -18615,6 +18615,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_hy4_flash_rocm_load.inc"
 #include "test_hy4_flash_metal_load.inc"
 #include "test_chat_template_registry.inc"
+#include "test_speculative_driver.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -18760,6 +18761,14 @@ int main(int argc, char** argv) {
     run_test("chat_template_registry_tool_call_roundtrip", test_chat_template_registry_tool_call_roundtrip);
     run_test("chat_template_registry_short_think_and_response_format", test_chat_template_registry_short_think_and_response_format);
     run_test("hy4_flash_batch_server_drafts_all_slots_in_one_call", test_hy4_flash_batch_server_drafts_all_slots_in_one_call);
+    run_test("speculative_capabilities_external_dflash2", test_speculative_capabilities_external_dflash2);
+    run_test("speculative_capabilities_builtin_mtp_and_defaults", test_speculative_capabilities_builtin_mtp_and_defaults);
+    run_test("speculative_capabilities_in_checkpoint_all_slots_no_c4_regression", test_speculative_capabilities_in_checkpoint_all_slots_no_c4_regression);
+    run_test("plan_batch_spec_step_hy41_dfly_b1_b2_b4_k3_k4_k5", test_plan_batch_spec_step_hy41_dfly_b1_b2_b4_k3_k4_k5);
+    run_test("plan_batch_spec_step_external_dflash2_and_slot_sync", test_plan_batch_spec_step_external_dflash2_and_slot_sync);
+    run_test("plan_batch_spec_step_stochastic_grammar_thinking_fallback", test_plan_batch_spec_step_stochastic_grammar_thinking_fallback);
+    run_test("commit_dspark_context_compat_dispatch", test_commit_dspark_context_compat_dispatch);
+    run_test("spec_accept_grammar_trigger_and_prefill_commit_helpers", test_spec_accept_grammar_trigger_and_prefill_commit_helpers);
     run_test("hy4_flash_fitq2_config_accepts_fitq2_quant_method", test_hy4_flash_fitq2_config_accepts_fitq2_quant_method);
     run_test("hy4_flash_fitq2_manifest_accepts_engram_group_fields", test_hy4_flash_fitq2_manifest_accepts_engram_group_fields);
     run_test("hy4_flash_fitq2_required_tensors_match_checkpoint", test_hy4_flash_fitq2_required_tensors_match_checkpoint);

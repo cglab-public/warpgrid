@@ -7,6 +7,7 @@
 #include "prefix_cache.hpp"
 #include "models/ergo/hicache.hpp"
 #include "sampling.hpp"
+#include "speculative_driver.hpp"
 #include "vision_preprocess.hpp"
 #include <atomic>
 #include <chrono>
@@ -22,10 +23,6 @@
 #include <vector>
 
 namespace ink {
-
-template <typename> struct member_fn_owner;
-template <typename C, typename R, typename... A>
-struct member_fn_owner<R (C::*)(A...)> { using type = C; };
 
 template <typename M>
 inline bool try_forward_and_sample_tail_compat(M& model, const int32_t* toks, int len, int pos,
@@ -71,105 +68,6 @@ inline bool preprocess_request_images(
         if constexpr (requires { model.vision_patch_size(); }) patch = model.vision_patch_size();
         if constexpr (requires { model.vision_merge_size(); }) merge = model.vision_merge_size();
         return extract_and_preprocess_images(req, images, 576, patch, merge);
-    }
-}
-
-template <typename M>
-inline int apply_pp_spec_gate_compat(M& model, int slot_id, int requested_k) {
-    if (requested_k <= 0) return 0;
-    if constexpr (requires { model.effective_pp_spec_draft_k(slot_id, requested_k); }) {
-        return model.effective_pp_spec_draft_k(slot_id, requested_k);
-    }
-    return requested_k;
-}
-
-/** Drafts `k` tokens for all `B` slots in one model call when the model opts in; returns false when it does not. */
-template <typename M>
-inline bool try_draft_tokens_batch_compat(
-    M& model, const int32_t* anchors, const int32_t* positions, const int32_t* slots, int B, int k, int32_t* out_flat) {
-    if constexpr (requires { { model.drafts_all_slots_together() } -> std::convertible_to<bool>; }) {
-        if (k <= 0 || !model.drafts_all_slots_together()) return false;
-        model.draft_tokens_batch(anchors, positions, slots, B, k, out_flat, nullptr, nullptr);
-        return true;
-    }
-    return false;
-}
-
-template <typename M>
-inline int try_draft_tokens_compat(M& model, int32_t anchor, int pos, int k, int32_t* out_drafts, int slot_id) {
-    if constexpr (requires { model.try_draft_tokens(anchor, pos, k, out_drafts, slot_id); }) {
-        // If a subclass (e.g. a test double inheriting GenericTransformerModel) shadows draft_tokens()
-        // without shadowing try_draft_tokens(), respect its draft_tokens() override.
-        if constexpr (requires { &M::draft_tokens; &M::try_draft_tokens; }) {
-            if constexpr (std::is_same_v<typename member_fn_owner<decltype(&M::draft_tokens)>::type,
-                                         typename member_fn_owner<decltype(&M::try_draft_tokens)>::type>) {
-                return model.try_draft_tokens(anchor, pos, k, out_drafts, slot_id);
-            } else {
-                model.draft_tokens(anchor, pos, k, out_drafts, slot_id);
-                return k;
-            }
-        } else {
-            return model.try_draft_tokens(anchor, pos, k, out_drafts, slot_id);
-        }
-    } else {
-        model.draft_tokens(anchor, pos, k, out_drafts, slot_id);
-        return k;
-    }
-}
-
-template <typename M>
-inline bool try_forward_verify_commit_draft_compat(
-    M& model, const int32_t* h_verify_in, int T, int start_pos, int next_B,
-    int32_t* h_verify_out, int32_t* h_next_drafts, float* h_next_probs, int slot_id) {
-    if constexpr (requires {
-        model.forward_verify_commit_draft(
-            h_verify_in, T, start_pos, next_B, h_verify_out, h_next_drafts, h_next_probs, slot_id);
-    }) {
-        return model.forward_verify_commit_draft(
-            h_verify_in, T, start_pos, next_B, h_verify_out, h_next_drafts, h_next_probs, slot_id);
-    } else {
-        (void)model; (void)h_verify_in; (void)T; (void)start_pos; (void)next_B;
-        (void)h_verify_out; (void)h_next_drafts; (void)h_next_probs; (void)slot_id;
-        return false;
-    }
-}
-
-template <typename M>
-inline bool supports_mtp_tap_ring_compat(const M& model) {
-    if constexpr (requires { { model.supports_mtp_tap_ring() } -> std::convertible_to<bool>; }) {
-        return model.supports_mtp_tap_ring();
-    } else {
-        (void)model;
-        return false;
-    }
-}
-
-template <typename M>
-inline bool supports_heterogeneous_batch_verify_compat(const M& model) {
-    if constexpr (requires { { model.supports_heterogeneous_batch_verify() } -> std::convertible_to<bool>; }) {
-        return model.supports_heterogeneous_batch_verify();
-    } else {
-        (void)model;
-        return false;
-    }
-}
-
-template <typename M>
-inline int max_packed_verify_tokens_compat(const M& model) {
-    if constexpr (requires { { model.max_packed_verify_tokens() } -> std::convertible_to<int>; }) {
-        return model.max_packed_verify_tokens();
-    } else {
-        (void)model;
-        return kSampledVerifyMaxRows;
-    }
-}
-
-template <typename M>
-inline ElasticDecodePolicy elastic_decode_policy_compat(const M& model) {
-    if constexpr (requires { { model.elastic_decode_policy() } -> std::convertible_to<ElasticDecodePolicy>; }) {
-        return model.elastic_decode_policy();
-    } else {
-        return elastic_policy_for(ElasticModelFamily::GenericGguf, !model.dflash2_dir.empty());
     }
 }
 
@@ -719,19 +617,20 @@ class OpenAIServer : public HttpServerBase {
                         if constexpr (requires(const ModelT& m) { m.spec_ngram; }) {
                             is_ngram_spec = model_.spec_ngram && model_.dflash2_dir.empty();
                         }
+                        const auto restore_spec_caps = speculative_capabilities(model_);
                         restored_df2 = is_ngram_spec
-                            ? (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0)
+                            ? (r->slot_id < restore_spec_caps.max_dspark_slots && restore_spec_caps.draft_k > 0)
                             : can_resume_dflash2_from_snapshot(
-                                  !model_.dflash2_dir.empty(),
+                                  restore_spec_caps.has_external_dflash2,
                                   r->slot_id,
-                                  model_.max_dspark_slots(),
-                                  model_.draft_k,
+                                  restore_spec_caps.max_dspark_slots,
+                                  restore_spec_caps.draft_k,
                                   hsid,
                                   r->cached_tokens,
                                   snap_dspark_valid,
                                   snap_dspark_pos);
                         slot_dspark_valid[r->slot_id] = restored_df2;
-                        const int swa_r = model_.dspark_swa_window();
+                        const int swa_r = restore_spec_caps.dspark_swa_window;
                         slot_dspark_start[r->slot_id] = restored_df2 ? ((swa_r > 0) ? std::max(0, r->cached_tokens - swa_r) : 0) : -1;
                         slot_dspark_written[r->slot_id] = restored_df2 ? r->cached_tokens : 0;
                         r->pos = r->cached_tokens;
@@ -740,12 +639,13 @@ class OpenAIServer : public HttpServerBase {
                     model_.reset_cache(r->slot_id);
                     r->pos = 0;
                 }
+                const auto prefill_spec_caps = speculative_capabilities(model_);
                 if constexpr (requires(ModelT& m, int slot, const int32_t* p, int n) { m.spec_seed_history(slot, p, n); }) {
                     if (r->cached_tokens > 0 &&
                         model_.spec_seed_history(r->slot_id, r->prompt_ids.data(), r->cached_tokens)) {
                         restored_df2 = true;
                         slot_dspark_valid[r->slot_id] = true;
-                        const int swa_s = model_.dspark_swa_window();
+                        const int swa_s = prefill_spec_caps.dspark_swa_window;
                         slot_dspark_start[r->slot_id] = (swa_s > 0) ? std::max(0, r->cached_tokens - swa_s) : 0;
                         slot_dspark_written[r->slot_id] = r->cached_tokens;
                     }
@@ -764,12 +664,9 @@ class OpenAIServer : public HttpServerBase {
                     }
                 }
                 r->can_commit_ds = false;
-                if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0) {
-                    int df2_swa = model_.dspark_swa_window();
-                    int df2_cap = df2_swa;
-                    if constexpr (requires(const ModelT& m) { m.dspark_kv_cap(); }) {
-                        df2_cap = std::max(df2_cap, model_.dspark_kv_cap());
-                    }
+                if (r->slot_id < prefill_spec_caps.max_dspark_slots && prefill_spec_caps.draft_k > 0) {
+                    int df2_swa = prefill_spec_caps.dspark_swa_window;
+                    int df2_cap = std::max(df2_swa, prefill_spec_caps.dspark_kv_cap);
                     if (r->cached_tokens == 0) {
                         slot_dspark_valid[r->slot_id] = true;
                         slot_dspark_start[r->slot_id] = -1;
@@ -901,16 +798,14 @@ class OpenAIServer : public HttpServerBase {
                                 r->prompt_ids.begin() + p + n);
                         }
                         if (r->can_commit_ds) {
-                            // Pure sliding-window drafters (DFlash2) only attend to the last df2_swa
-                            // tokens; skip earlier rows unless needed for an upcoming prefix checkpoint.
-                            int df2_swa = model_.dspark_swa_window();
+                            const auto batch_pf_caps = speculative_capabilities(model_);
+                            int df2_swa = batch_pf_caps.dspark_swa_window;
                             int next_cp_target = (r->cp_idx < r->cp_positions.size() && r->cp_positions[r->cp_idx] > 0)
                                                  ? std::min(plen, r->cp_positions[r->cp_idx]) : plen;
-                            int tail_start = (df2_swa > 0) ? std::max(0, next_cp_target - df2_swa) : 0;
-                            if (p + n > tail_start) {
-                                int skip = std::max(0, tail_start - p);
-                                model_.commit_dspark_context(n - skip, p + skip, r->slot_id, h_offsets[b] + skip);
-                                if (slot_dspark_start[r->slot_id] < 0) slot_dspark_start[r->slot_id] = p + skip;
+                            const auto cw = plan_dspark_prefill_commit(p, n, next_cp_target, df2_swa);
+                            if (cw.should_commit) {
+                                commit_dspark_context_compat(model_, cw.commit_count, cw.commit_start_pos, r->slot_id, h_offsets[b] + cw.skip);
+                                if (slot_dspark_start[r->slot_id] < 0) slot_dspark_start[r->slot_id] = cw.commit_start_pos;
                                 slot_dspark_written[r->slot_id] = p + n;
                                 if (!slot_dspark_valid[r->slot_id] && df2_swa > 0 &&
                                     (p + n - slot_dspark_start[r->slot_id]) >= std::min(p + n, df2_swa)) {
@@ -934,11 +829,8 @@ class OpenAIServer : public HttpServerBase {
                                                         (int)slot_blocks[r->slot_id].size());
                             if (sid >= 0 && attached_sid == sid) {
                                 model_.save_boundary_snapshot(r->slot_id, sid);
-                                bool model_snaps_dspark = true;
-                                if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
-                                    model_snaps_dspark = model_.snapshots_include_dspark();
-                                }
-                                bool df2_ok = model_snaps_dspark && !model_.dflash2_dir.empty() && r->can_commit_ds &&
+                                const auto snap_caps = speculative_capabilities(model_);
+                                bool df2_ok = snap_caps.snapshots_include_dspark && snap_caps.has_external_dflash2 && r->can_commit_ds &&
                                               slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
                                 if (sid < (int)snap_dspark_valid.size()) {
                                     snap_dspark_valid[sid] = df2_ok;
@@ -1071,16 +963,14 @@ class OpenAIServer : public HttpServerBase {
                         cvec.begin() + p + n);
                 }
                 if (r->can_commit_ds && !encoder_only) {
-                    // Pure sliding-window drafters (DFlash2) only attend to the last df2_swa
-                    // tokens; skip earlier rows unless needed for an upcoming prefix checkpoint.
-                    int df2_swa = model_.dspark_swa_window();
+                    const auto pf_caps = speculative_capabilities(model_);
+                    int df2_swa = pf_caps.dspark_swa_window;
                     int next_cp_target = (r->cp_idx < r->cp_positions.size() && r->cp_positions[r->cp_idx] > 0)
                                          ? std::min(plen, r->cp_positions[r->cp_idx]) : plen;
-                    int tail_start = (df2_swa > 0) ? std::max(0, next_cp_target - df2_swa) : 0;
-                    if (p + n > tail_start) {
-                        int skip = std::max(0, tail_start - p);
-                        model_.commit_dspark_context(n - skip, p + skip, r->slot_id, skip);
-                        if (slot_dspark_start[r->slot_id] < 0) slot_dspark_start[r->slot_id] = p + skip;
+                    const auto cw = plan_dspark_prefill_commit(p, n, next_cp_target, df2_swa);
+                    if (cw.should_commit) {
+                        commit_dspark_context_compat(model_, cw.commit_count, cw.commit_start_pos, r->slot_id, cw.skip);
+                        if (slot_dspark_start[r->slot_id] < 0) slot_dspark_start[r->slot_id] = cw.commit_start_pos;
                         slot_dspark_written[r->slot_id] = p + n;
                         if (!slot_dspark_valid[r->slot_id] && df2_swa > 0 &&
                             (p + n - slot_dspark_start[r->slot_id]) >= std::min(p + n, df2_swa)) {
@@ -1105,11 +995,8 @@ class OpenAIServer : public HttpServerBase {
                                                 (int)slot_blocks[r->slot_id].size());
                     if (sid >= 0 && attached_sid == sid) {
                         model_.save_boundary_snapshot(r->slot_id, sid);
-                        bool model_snaps_dspark = true;
-                        if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
-                            model_snaps_dspark = model_.snapshots_include_dspark();
-                        }
-                        bool df2_ok = model_snaps_dspark && !model_.dflash2_dir.empty() && r->can_commit_ds &&
+                        const auto snap_caps = speculative_capabilities(model_);
+                        bool df2_ok = snap_caps.snapshots_include_dspark && snap_caps.has_external_dflash2 && r->can_commit_ds &&
                                       slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
                         if (sid < (int)snap_dspark_valid.size()) {
                             snap_dspark_valid[sid] = df2_ok;
@@ -1525,16 +1412,8 @@ class OpenAIServer : public HttpServerBase {
                     }
                 }
                 if (r->grammar_active() && verify_k > 0) {
-                    int32_t trig = r->grammar->trigger_token_id();
-                    if (r->last_tok == trig) {
+                    if (drafts_hit_grammar_trigger(r->last_tok, drafts, verify_k, r->grammar->trigger_token_id(), true)) {
                         verify_k = 0;
-                    } else {
-                        for (int j = 0; j < verify_k; ++j) {
-                            if (drafts[j] == trig) {
-                                verify_k = 0;
-                                break;
-                            }
-                        }
                     }
                 }
                 if (verify_k <= 0) {
@@ -1563,17 +1442,11 @@ class OpenAIServer : public HttpServerBase {
                         if (chained) chained_next_b = want_next_b;
                     }
                     if (!chained) {
-                        if constexpr (requires { model_.forward_verify_greedy(verify_in, verify_k + 1, r->pos, verify_out, r->slot_id); }) {
-                            model_.forward_verify_greedy(verify_in, verify_k + 1, r->pos, verify_out, r->slot_id);
-                        } else {
-                            model_.forward_verify_greedy(verify_in, verify_k + 1, r->pos, verify_out);
-                        }
+                        forward_verify_greedy_compat(model_, verify_in, verify_k + 1, r->pos, verify_out, r->slot_id);
                     }
-                    for (int j = 0; j < verify_k; ++j) {
-                        if (verify_out[j] == drafts[j]) ++acc;
-                        else break;
-                    }
-                    next_tok = verify_out[acc];
+                    const auto acc_out = evaluate_greedy_spec_accept(drafts, verify_out, verify_k, rem);
+                    acc = acc_out.accepted;
+                    next_tok = acc_out.next_token;
                 } else {
                     auto sr = [&]() {
                         if constexpr (requires {
@@ -1605,11 +1478,7 @@ class OpenAIServer : public HttpServerBase {
                     r->dyn_k = r->elastic_ctrl.current_solo_k();
                 }
                 if (!chained && emitted < verify_k + 1) {
-                    if constexpr (requires { model_.rollback_conv_states(emitted, r->slot_id); }) {
-                        model_.rollback_conv_states(emitted, r->slot_id);
-                    } else {
-                        model_.rollback_conv_states(emitted);
-                    }
+                    rollback_conv_states_compat(model_, emitted, r->slot_id);
                 }
                 if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
                     slot_inplace_hwm[r->slot_id] = std::max(slot_inplace_hwm[r->slot_id], r->pos + verify_k + 1);
@@ -1619,11 +1488,7 @@ class OpenAIServer : public HttpServerBase {
                         verify_in + emitted);
                 }
                 if (!chained) {
-                    if constexpr (requires { model_.commit_dspark_context(emitted, r->pos, r->slot_id); }) {
-                        model_.commit_dspark_context(emitted, r->pos, r->slot_id);
-                    } else {
-                        model_.commit_dspark_context(emitted, r->pos);
-                    }
+                    commit_dspark_context_compat(model_, emitted, r->pos, r->slot_id, 0);
                 }
                 if (chained && chained_next_b > 0 && emitted == acc + 1) {
                     r->chain_draft_valid = true;
@@ -1716,8 +1581,9 @@ class OpenAIServer : public HttpServerBase {
                             any_stochastic = true;
                         }
                     }
-                    int max_k_slot = model_.effective_batch_draft_k(B, model_.draft_k, any_stochastic);
-                    int max_rows = std::min(kSampledVerifyMaxRows, max_packed_verify_tokens_compat(model_));
+                    const auto het_caps = speculative_capabilities(model_);
+                    int max_k_slot = effective_batch_draft_k_compat(model_, B, het_caps.draft_k, any_stochastic);
+                    int max_rows = std::min(kSampledVerifyMaxRows, het_caps.max_packed_verify_tokens);
                     for (int b = 0; b < B; ++b) {
                         auto& r = active[dec_indices[b]];
                         auto ep = r->elastic_ctrl.plan_width(
@@ -1776,12 +1642,8 @@ class OpenAIServer : public HttpServerBase {
                                 if (got < 0) got = 0;
                                 if (got > kb) got = kb;
                                 if (r->grammar_active() && got > 0) {
-                                    int32_t trig = r->grammar->trigger_token_id();
-                                    for (int j = 0; j < got; ++j) {
-                                        if (drafts[b][j] == trig) {
-                                            got = 0;
-                                            break;
-                                        }
+                                    if (drafts_hit_grammar_trigger(r->last_tok, drafts[b], got, r->grammar->trigger_token_id(), false)) {
+                                        got = 0;
                                     }
                                 }
                                 plan.slot_k[(size_t)b] = got;
@@ -1835,14 +1697,15 @@ class OpenAIServer : public HttpServerBase {
                                     const int kb = plan.slot_k[(size_t)b];
                                     const int Lb = plan.slot_lens[(size_t)b];
                                     const int off = plan.slot_offsets[(size_t)b];
+                                    int rem_b = r->max_tokens - r->generated;
                                     int acc = 0;
                                     int32_t next_tok = 0;
+                                    int emitted = 1;
                                     if (!use_logits_path) {
-                                        for (int j = 0; j < kb; ++j) {
-                                            if (verify_out[off + j] == drafts[b][j]) ++acc;
-                                            else break;
-                                        }
-                                        next_tok = verify_out[off + acc];
+                                        const auto outcome = evaluate_greedy_spec_accept(drafts[b], verify_out + off, kb, rem_b);
+                                        acc = outcome.accepted;
+                                        next_tok = outcome.next_token;
+                                        emitted = outcome.emitted;
                                     } else if (kb == 0) {
                                         float* row_logits = verify_logits.data() + (size_t)off * V;
                                         if (r->grammar_constraining()) {
@@ -1867,11 +1730,11 @@ class OpenAIServer : public HttpServerBase {
                                             r->temperature, r->top_p, r->rng,
                                             model_.cfg.final_logit_softcapping,
                                             b_q_ptrs[b], &r->think_tracker, r->top_k, r->min_p, &r->dry_tracker);
-                                        acc = sr.accepted;
-                                        next_tok = sr.next_token;
+                                        const auto outcome = evaluate_sampled_spec_accept(sr, kb, rem_b);
+                                        acc = outcome.accepted;
+                                        next_tok = outcome.next_token;
+                                        emitted = outcome.emitted;
                                     }
-                                    int rem_b = r->max_tokens - r->generated;
-                                    int emitted = std::min(acc + 1, std::max(1, rem_b));
                                     if (kb > 0) {
                                         r->spec_steps.fetch_add(1, std::memory_order_relaxed);
                                         r->spec_drafted.fetch_add(kb, std::memory_order_relaxed);
@@ -1940,49 +1803,34 @@ class OpenAIServer : public HttpServerBase {
                 }
                 }
                 if (!skip_batched_spec) {
-                bool all_ds = true;
-                bool any_stochastic = false;
-                int min_rem = 1000000;
-                int min_ctx_rem = 1000000;
-                for (int b = 0; b < B; ++b) {
+                const auto batch_caps = speculative_capabilities(model_);
+                BatchSpecSlotInput slot_inputs[kMaxDFlash2Slots];
+                const int plan_b = std::min(B, kMaxDFlash2Slots);
+                for (int b = 0; b < plan_b; ++b) {
                     auto& r = active[dec_indices[b]];
-                    if (r->grammar_constraining() ||
-                        (!model_.dflash2_dir.empty() &&
-                         (!slot_dspark_valid[r->slot_id] || slot_dspark_written[r->slot_id] != r->pos)) ||
-                        !can_use_speculative_slot(r->dspark_ready, model_.draft_k, r->slot_id,
-                                                  model_.max_dspark_slots(), r->cancelled, r->temperature)) {
-                        all_ds = false;
-                        break;
-                    }
-                    if (r->temperature > 0.0f || r->think_tracker.may_trigger_within(model_.draft_k + 1)) any_stochastic = true;
-                    min_rem = std::min(min_rem, r->max_tokens - r->generated);
-                    min_ctx_rem = std::min(min_ctx_rem, std::max(0, model_.max_seq_len - r->pos - 1));
+                    ensure_elastic_ctrl(r);
+                    auto& si = slot_inputs[b];
+                    si.slot_id = r->slot_id;
+                    si.pos = r->pos;
+                    si.max_tokens = r->max_tokens;
+                    si.generated = r->generated;
+                    si.max_seq_len = model_.max_seq_len;
+                    si.temperature = r->temperature;
+                    si.dspark_ready = r->dspark_ready;
+                    si.cancelled = r->cancelled.load(std::memory_order_relaxed);
+                    si.grammar_constraining = r->grammar_constraining();
+                    si.dspark_slot_valid = slot_dspark_valid[r->slot_id];
+                    si.dspark_slot_written = slot_dspark_written[r->slot_id];
+                    si.think_may_trigger = r->think_tracker.may_trigger_within(batch_caps.draft_k + 1);
+                    si.elastic_ctrl = &r->elastic_ctrl;
                 }
-                int eff_rem = std::min((B > 1 && min_rem >= 1) ? model_.draft_k : min_rem, min_ctx_rem);
-                bool is_df_batch = !model_.dflash2_dir.empty();
-                if constexpr (requires(const ModelT& m) { m.drafts_all_slots_together(); }) {
-                    is_df_batch = is_df_batch || model_.drafts_all_slots_together();
-                }
-                int batch_k = select_batch_verify_k(is_df_batch, B, model_.draft_k, eff_rem, model_.max_batch_tokens);
-                if constexpr (requires(const ModelT& m) { m.effective_batch_draft_k(B, batch_k, any_stochastic); }) {
-                    batch_k = model_.effective_batch_draft_k(B, batch_k, any_stochastic);
-                } else if constexpr (requires(const ModelT& m) { m.effective_batch_draft_k(B, batch_k); }) {
-                    batch_k = model_.effective_batch_draft_k(B, batch_k);
-                }
-                if (all_ds && batch_k >= 1) {
-                    int elastic_batch_k = batch_k;
-                    for (int b = 0; b < B; ++b) {
-                        auto& r = active[dec_indices[b]];
-                        ensure_elastic_ctrl(r);
-                        int rem_b = std::max(1, r->max_tokens - r->generated);
-                        int ctx_b = std::max(0, model_.max_seq_len - r->pos - 1);
-                        auto ep = r->elastic_ctrl.plan_width(
-                            B, batch_k, rem_b, ctx_b, any_stochastic, model_.max_batch_tokens);
-                        elastic_batch_k = std::min(elastic_batch_k, ep.width);
-                    }
-                    batch_k = elastic_batch_k;
-                }
-                if (all_ds && batch_k >= 1 && B <= kMaxDFlash2Slots && B * (batch_k + 1) <= kSampledVerifyMaxRows) {
+                const auto bplan = (B <= kMaxDFlash2Slots)
+                    ? plan_batch_spec_step(model_, batch_caps, slot_inputs, B, kMaxDFlash2Slots, kSampledVerifyMaxRows)
+                    : BatchSpecStepPlan{};
+                bool any_stochastic = bplan.any_stochastic;
+                int eff_rem = bplan.eff_rem;
+                int batch_k = bplan.batch_k;
+                if (bplan.eligible) {
                     int L = batch_k + 1;
                     int32_t drafts[kMaxDFlash2Slots][kMaxDraftTokens];
                     int32_t verify_in[kSampledVerifyMaxRows], verify_out[kSampledVerifyMaxRows];
@@ -2157,18 +2005,10 @@ class OpenAIServer : public HttpServerBase {
                     if (batch_k > 0) {
                         for (int b = 0; b < B && batch_k > 0; ++b) {
                             auto& rb = active[dec_indices[b]];
-                            if (rb->grammar_active()) {
-                                int32_t trig = rb->grammar->trigger_token_id();
-                                if (rb->last_tok == trig) {
-                                    batch_k = 0;
-                                    break;
-                                }
-                                for (int j = 0; j < batch_k; ++j) {
-                                    if (drafts[b][j] == trig) {
-                                        batch_k = 0;
-                                        break;
-                                    }
-                                }
+                            if (rb->grammar_active() &&
+                                drafts_hit_grammar_trigger(rb->last_tok, drafts[b], batch_k, rb->grammar->trigger_token_id(), true)) {
+                                batch_k = 0;
+                                break;
                             }
                         }
                     }
@@ -2221,20 +2061,13 @@ class OpenAIServer : public HttpServerBase {
                     int b0_emitted = 0;
                     for (int b = B - 1; b >= 0; --b) {
                         auto& r = active[dec_indices[b]];
-                        int acc = 0;
-                        int32_t next_tok = 0;
-                        if (!any_stochastic) {
-                            for (int j = 0; j < batch_k; ++j) {
-                                if (verify_out[b * L + j] == drafts[b][j]) ++acc;
-                                else break;
-                            }
-                            next_tok = verify_out[b * L + acc];
-                        } else {
-                            acc = batch_sr[b].accepted;
-                            next_tok = batch_sr[b].next_token;
-                        }
                         int rem_b = r->max_tokens - r->generated;
-                        int emitted = std::min(acc + 1, std::max(1, rem_b));
+                        const auto outcome = !any_stochastic
+                            ? evaluate_greedy_spec_accept(drafts[b], verify_out + b * L, batch_k, rem_b)
+                            : evaluate_sampled_spec_accept(batch_sr[b], batch_k, rem_b);
+                        int acc = outcome.accepted;
+                        int32_t next_tok = outcome.next_token;
+                        int emitted = outcome.emitted;
                         if (b == 0) b0_emitted = emitted;
                         r->spec_steps.fetch_add(1, std::memory_order_relaxed);
                         r->spec_drafted.fetch_add(batch_k, std::memory_order_relaxed);
@@ -2427,7 +2260,7 @@ class OpenAIServer : public HttpServerBase {
                 }
                 for (int b = 0; b < B; ++b) {
                     if (keep_ds[b]) {
-                        model_.commit_dspark_context(1, h_pos[b], h_slots[b], b);
+                        commit_dspark_context_compat(model_, 1, h_pos[b], h_slots[b], b);
                         slot_dspark_written[h_slots[b]] = h_pos[b] + 1;
                     } else if (has_mtp_tap_ring) {
                         slot_dspark_written[h_slots[b]] = h_pos[b] + 1;
