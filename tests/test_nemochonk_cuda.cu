@@ -2259,7 +2259,6 @@ static void test_nemochonk_paged_kv_block_tables() {
     ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_lin_idx, T, 0, nullptr, idx_dim, 1e-6f, 1e-10f, 0);
     ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_lin_idx, d_scores, d_topk_lin, T, 0, nullptr, idx_heads, idx_dim, topk, max_seq, 0);
     ink::launch_nemochonk_kv_fp8_cache_write(d_k, d_v, d_lin_kv, T, 0, nullptr, head_dim, 0.0f, 0);
-    ink::launch_nemochonk_sparse_mqa_attn(d_q, d_lin_kv, d_topk_lin, d_out_lin, T, 4, head_dim, topk, 1.0f / 16.0f, 0);
     // Paged path through a permuted block table.
     ink::launch_nemochonk_indexer_q_quant_scale(d_iq, d_iw, d_iq_fp8, d_iw_sc, T, idx_heads, idx_dim, w_sc, 1e-10f, 0);
     ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_pg_idx, T, 0, nullptr, idx_dim, 1e-6f, 1e-10f, 0,
@@ -2268,6 +2267,21 @@ static void test_nemochonk_paged_kv_block_tables() {
                                              topk, max_seq, 0, nullptr, nullptr, nullptr, d_bt, 0);
     ink::launch_nemochonk_kv_fp8_cache_write(d_k, d_v, d_pg_kv, T, 0, nullptr, head_dim, 0.0f, 0,
                                              nullptr, nullptr, d_bt, 0);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    // Top-k output order is nondeterministic (atomic writes); sort both index arrays before the
+    // attention calls so the two paths sum in the same order and can be compared bit for bit.
+    {
+        std::vector<int32_t> t_lin((size_t)T * topk), t_pg((size_t)T * topk);
+        CHECK_CUDA(cudaMemcpy(t_lin.data(), d_topk_lin, t_lin.size() * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(t_pg.data(), d_topk_pg, t_pg.size() * 4, cudaMemcpyDeviceToHost));
+        for (int ti = 0; ti < T; ++ti) {
+            std::sort(t_lin.begin() + (size_t)ti * topk, t_lin.begin() + (size_t)(ti + 1) * topk);
+            std::sort(t_pg.begin() + (size_t)ti * topk, t_pg.begin() + (size_t)(ti + 1) * topk);
+        }
+        CHECK_CUDA(cudaMemcpy(d_topk_lin, t_lin.data(), t_lin.size() * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_topk_pg, t_pg.data(), t_pg.size() * 4, cudaMemcpyHostToDevice));
+    }
+    ink::launch_nemochonk_sparse_mqa_attn(d_q, d_lin_kv, d_topk_lin, d_out_lin, T, 4, head_dim, topk, 1.0f / 16.0f, 0);
     ink::launch_nemochonk_sparse_mqa_attn(d_q, d_pg_kv, d_topk_pg, d_out_pg, T, 4, head_dim, topk, 1.0f / 16.0f, 0,
                                           nullptr, nullptr, nullptr, nullptr, 0, d_bt, 0);
     CHECK_CUDA(cudaDeviceSynchronize());
@@ -2300,8 +2314,10 @@ static void test_nemochonk_paged_kv_block_tables() {
     for (size_t i = 0; i < h_out_lin.size(); ++i) {
         if (std::memcmp(&h_out_lin[i], &h_out_pg[i], sizeof(__nv_bfloat16)) != 0) { out_ok = false; break; }
     }
-    auto sorted_idx = [](std::vector<int32_t> v) {
-        std::sort(v.begin(), v.end());
+    auto sorted_idx = [&](std::vector<int32_t> v) {
+        for (int ti = 0; ti < T; ++ti) {
+            std::sort(v.begin() + (size_t)ti * topk, v.begin() + (size_t)(ti + 1) * topk);
+        }
         return v;
     };
     bool topk_ok = (sorted_idx(h_topk_lin) == sorted_idx(h_topk_pg));
