@@ -335,6 +335,14 @@ void NemoChonkDFlash2Cuda::load(
     engine.use_cuda_graph = use_cuda_graph;
     engine.load(opts, std::move(hooks));
     cfg = engine.cfg;
+    for (int l = 0; l < engine.cfg.num_layers; ++l) {
+        const int cap = engine.layer_kv_cap[(size_t)l];
+        if (engine.cfg.layer_window(l) <= 0 && cap < max_seq_len) {
+            throw std::runtime_error("NemoChonk DFlash2: full-attention drafter layer " + std::to_string(l) +
+                                     " has KV cap " + std::to_string(cap) + " below max_seq_len " +
+                                     std::to_string(max_seq_len) + "; refusing truncated context");
+        }
+    }
     swa_window = engine.swa_window;
     max_kv_cap = engine.max_kv_cap;
     use_cuda_graph = engine.use_cuda_graph;
