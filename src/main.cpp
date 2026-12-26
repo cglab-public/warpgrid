@@ -3977,6 +3977,12 @@ int main(int argc, char** argv) {
                 std::string prompt = "<s>[INST]What is the capital of France?[/INST]";
                 auto pids = tok.encode(prompt, true);
                 nmodel.reset_cache(0);
+                if (nmodel.paged_kv) {
+                    const int bench_nblocks = (nmodel.max_seq_len + 63) / 64;
+                    std::vector<int32_t> bench_blocks((size_t)bench_nblocks);
+                    for (int bi = 0; bi < bench_nblocks; ++bi) bench_blocks[(size_t)bi] = bi;
+                    nmodel.set_slot_block_table(0, bench_blocks.data(), bench_nblocks);
+                }
                 auto t0 = std::chrono::steady_clock::now();
                 int32_t next_tok = nmodel.forward_and_greedy(pids.data(), (int)pids.size(), 0, 0);
                 if (nmodel.df2.loaded) {
@@ -4196,6 +4202,12 @@ int main(int argc, char** argv) {
                 std::string prompt = "<s>[INST]What is the capital of France?[/INST]";
                 auto pids = tok.encode(prompt, true);
                 nmodel.reset_cache(0);
+                if (nmodel.paged_kv) {
+                    const int bench_nblocks = (nmodel.max_seq_len + 63) / 64;
+                    std::vector<int32_t> bench_blocks((size_t)bench_nblocks);
+                    for (int bi = 0; bi < bench_nblocks; ++bi) bench_blocks[(size_t)bi] = bi;
+                    nmodel.set_slot_block_table(0, bench_blocks.data(), bench_nblocks);
+                }
                 auto t0 = std::chrono::steady_clock::now();
                 int32_t next_tok = nmodel.forward_and_greedy(pids.data(), (int)pids.size(), 0, 0);
                 if (nmodel.df2.loaded) {
