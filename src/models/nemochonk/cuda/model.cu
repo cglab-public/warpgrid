@@ -4899,7 +4899,7 @@ void NemoChonkModel::run_forward_chunk(
     const int k_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.qk_head_dim;
     const int v_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.v_head_dim;
 
-    launch_nemochonk_embed_broadcast(d_tok_ids, d_tok_embeddings, d_streams, T, D, R, stream);
+    launch_nemochonk_embed_broadcast(d_tok_ids, d_tok_embeddings, d_streams, T, D, R, stream, cfg.vocab_size);
     if (sl.vis_count > 0 && sl.d_vis_embeds && sl.d_vis_pos) {
         launch_nemochonk_vision_scatter(
             d_streams, sl.d_vis_embeds, sl.d_vis_pos, sl.vis_count,
@@ -5352,7 +5352,7 @@ void NemoChonkModel::run_mtp_kv_commit(
     const int D = cfg.dim;
     const float eps = cfg.norm_eps;
 
-    launch_nemochonk_embed_rows(d_toks, d_tok_embeddings, d_mtp_e, T, D, stream);
+    launch_nemochonk_embed_rows(d_toks, d_tok_embeddings, d_mtp_e, T, D, stream, cfg.vocab_size);
     launch_nemochonk_rmsnorm_bf16(d_mtp_e, mtp.norm_e, d_sc_norm, T, D, eps, stream);
     launch_nemochonk_rmsnorm_bf16(d_prev_h, mtp.norm_h, d_norm, T, D, eps, stream);
     launch_nemochonk_concat_2d_bf16(d_sc_norm, d_norm, d_mtp_eh, T, D, stream);
@@ -5390,7 +5390,7 @@ void NemoChonkModel::run_mtp_step(
     const int D = cfg.dim;
     const float eps = cfg.norm_eps;
 
-    launch_nemochonk_embed_rows(d_toks, d_tok_embeddings, d_mtp_e, T, D, stream);
+    launch_nemochonk_embed_rows(d_toks, d_tok_embeddings, d_mtp_e, T, D, stream, cfg.vocab_size);
     launch_nemochonk_rmsnorm_bf16(d_mtp_e, mtp.norm_e, d_sc_norm, T, D, eps, stream);
     launch_nemochonk_rmsnorm_bf16(d_prev_h, mtp.norm_h, d_norm, T, D, eps, stream);
     launch_nemochonk_concat_2d_bf16(d_sc_norm, d_norm, d_mtp_eh, T, D, stream);
@@ -6836,7 +6836,7 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
     const int k_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.qk_head_dim;
     const int v_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.v_head_dim;
 
-    launch_nemochonk_embed_broadcast(d_tok_ids, d_tok_embeddings, d_streams, B, D, R, stream);
+    launch_nemochonk_embed_broadcast(d_tok_ids, d_tok_embeddings, d_streams, B, D, R, stream, cfg.vocab_size);
 
     struct PoolBatchChunkReq {
         uint64_t seq = 0u;
@@ -7318,7 +7318,7 @@ void NemoChonkModel::run_batch_verify_ragged_step(int B, int total_rows, bool ne
     const int k_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.qk_head_dim;
     const int v_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.v_head_dim;
 
-    launch_nemochonk_embed_broadcast(d_tok_ids, d_tok_embeddings, d_streams, total_rows, D, R, stream);
+    launch_nemochonk_embed_broadcast(d_tok_ids, d_tok_embeddings, d_streams, total_rows, D, R, stream, cfg.vocab_size);
 
     for (size_t b = 0; b < blocks.size(); ++b) {
         auto& bw = blocks[b];
