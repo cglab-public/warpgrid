@@ -264,6 +264,8 @@ struct NemoChonkCudaBoundarySnapshot {
     std::vector<__nv_bfloat16*> gdp_k_conv;
     std::vector<__nv_bfloat16*> gdp_v_conv;
     std::vector<float*> gdp_ssm;
+    std::vector<__nv_bfloat16*> df2_k_cache;
+    std::vector<__nv_bfloat16*> df2_v_cache;
     __nv_bfloat16* mtp_last_hidden = nullptr;
 };
 
@@ -338,8 +340,6 @@ public:
     std::vector<uint8_t*> kv_pool_dsa_kv;
     uint8_t* kv_pool_mtp_idx_k = nullptr;
     uint8_t* kv_pool_mtp_kv = nullptr;
-    std::vector<__nv_bfloat16*> kv_pool_df2_k;
-    std::vector<__nv_bfloat16*> kv_pool_df2_v;
     std::vector<NemoChonkCudaBoundarySnapshot> snapshots;
     std::vector<NgramSuffixDrafter> ngram_drafters;
     std::vector<__nv_bfloat16**> d_gdp_q_conv_ptrs;
