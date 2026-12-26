@@ -2332,9 +2332,44 @@ static void test_nemochonk_paged_kv_block_tables() {
     cudaFree(d_bt_flat);
     cudaFree(d_slots_one);
 
-    if (!idx_ok || !kv_ok || !out_ok || !topk_ok || !prefill_ok || !slot_stride_ok) {
-        fprintf(stderr, "[FAIL] test_nemochonk_paged_kv_block_tables idx=%d kv=%d out=%d topk=%d prefill=%d stride=%d\n",
-                (int)idx_ok, (int)kv_ok, (int)out_ok, (int)topk_ok, (int)prefill_ok, (int)slot_stride_ok);
+    // Scalar indexer score kernel path (head_dim != 128).
+    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_lin_idx, d_scores, d_topk_lin, T, 0, nullptr,
+                                             idx_heads, 64, topk, max_seq, 0);
+    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_pg_idx, d_scores, d_topk_pg, T, 0, nullptr,
+                                             idx_heads, 64, topk, max_seq, 0, nullptr, nullptr, nullptr, d_bt, 0);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaMemcpy(h_topk_lin.data(), d_topk_lin, h_topk_lin.size() * 4, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_topk_pg.data(), d_topk_pg, h_topk_pg.size() * 4, cudaMemcpyDeviceToHost));
+    bool scalar_ok = (h_topk_lin == h_topk_pg);
+
+    // Split-K attention path (T < 8, topk >= 256, 8 heads).
+    std::vector<int32_t> h_topk256(256);
+    for (int i = 0; i < 256; ++i) h_topk256[(size_t)i] = i % T;
+    int32_t* d_topk256 = nullptr;
+    float* d_sk_out = nullptr;
+    float* d_sk_ml = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_topk256, 256 * 4));
+    CHECK_CUDA(cudaMalloc(&d_sk_out, (size_t)1 * 8 * 8 * 256 * 4));
+    CHECK_CUDA(cudaMalloc(&d_sk_ml, (size_t)1 * 8 * 8 * 2 * 4));
+    CHECK_CUDA(cudaMemcpy(d_topk256, h_topk256.data(), 256 * 4, cudaMemcpyHostToDevice));
+    ink::launch_nemochonk_sparse_mqa_attn(d_q, d_lin_kv, d_topk256, d_out_lin, 1, 8, head_dim, 256, attn_scale, 0,
+                                          nullptr, nullptr, d_sk_out, d_sk_ml, 4);
+    ink::launch_nemochonk_sparse_mqa_attn(d_q, d_pg_kv, d_topk256, d_out_pg, 1, 8, head_dim, 256, attn_scale, 0,
+                                          nullptr, nullptr, d_sk_out, d_sk_ml, 4, d_bt, 0);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    std::vector<__nv_bfloat16> h_sk_lin((size_t)8 * head_dim), h_sk_pg((size_t)8 * head_dim);
+    CHECK_CUDA(cudaMemcpy(h_sk_lin.data(), d_out_lin, h_sk_lin.size() * 2, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_sk_pg.data(), d_out_pg, h_sk_pg.size() * 2, cudaMemcpyDeviceToHost));
+    bool splitk_ok = (std::memcmp(h_sk_lin.data(), h_sk_pg.data(), h_sk_lin.size() * 2) == 0);
+    cudaFree(d_topk256);
+    cudaFree(d_sk_out);
+    cudaFree(d_sk_ml);
+
+    if (!idx_ok || !kv_ok || !out_ok || !topk_ok || !prefill_ok || !slot_stride_ok ||
+        !scalar_ok || !splitk_ok) {
+        fprintf(stderr, "[FAIL] test_nemochonk_paged_kv_block_tables idx=%d kv=%d out=%d topk=%d prefill=%d stride=%d scalar=%d splitk=%d\n",
+                (int)idx_ok, (int)kv_ok, (int)out_ok, (int)topk_ok, (int)prefill_ok, (int)slot_stride_ok,
+                (int)scalar_ok, (int)splitk_ok);
         ++g_fail;
     } else {
         printf("[PASS] test_nemochonk_paged_kv_block_tables\n");
