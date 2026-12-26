@@ -2316,13 +2316,18 @@ static void test_nemochonk_paged_kv_block_tables() {
     std::vector<int32_t> h_bt_flat = {0, 0, 1, 0};  // slot 0 placeholder, slot 1 = {1, 0}
     int32_t* d_bt_flat = nullptr;
     int32_t* d_slots_one = nullptr;
+    int32_t* d_tpos = nullptr;
     int32_t h_slot_one = 1;
     CHECK_CUDA(cudaMalloc(&d_bt_flat, h_bt_flat.size() * 4));
     CHECK_CUDA(cudaMalloc(&d_slots_one, 4));
+    CHECK_CUDA(cudaMalloc(&d_tpos, (size_t)T * 4));
+    std::vector<int32_t> h_tpos((size_t)T);
+    for (int ti = 0; ti < T; ++ti) h_tpos[(size_t)ti] = ti;
     CHECK_CUDA(cudaMemcpy(d_bt_flat, h_bt_flat.data(), h_bt_flat.size() * 4, cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(d_slots_one, &h_slot_one, 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_tpos, h_tpos.data(), (size_t)T * 4, cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemset(d_pg_kv, 0, kv_bytes));
-    ink::launch_nemochonk_kv_fp8_cache_write(d_k, d_v, d_pg_kv, T, 0, nullptr, head_dim, 0.0f, 0,
+    ink::launch_nemochonk_kv_fp8_cache_write(d_k, d_v, d_pg_kv, T, 0, d_tpos, head_dim, 0.0f, 0,
                                              nullptr, d_slots_one, d_bt_flat, 2);
     ink::launch_nemochonk_sparse_mqa_attn(d_q, d_pg_kv, d_topk_pg, d_out_pg, T, 4, head_dim, topk, attn_scale, 0,
                                           nullptr, d_slots_one, nullptr, nullptr, 0, d_bt_flat, 2);
@@ -2331,8 +2336,17 @@ static void test_nemochonk_paged_kv_block_tables() {
     bool slot_stride_ok = (std::memcmp(h_out_lin.data(), h_out_pg.data(), h_out_lin.size() * 2) == 0);
     cudaFree(d_bt_flat);
     cudaFree(d_slots_one);
+    cudaFree(d_tpos);
 
-    // Scalar indexer score kernel path (head_dim != 128).
+    // Scalar indexer score kernel path: rebuild indexer rows at the 64-wide layout
+    // (head_dim != 128 selects the scalar score kernel) for both caches.
+    CHECK_CUDA(cudaMemset(d_lin_idx, 0, idx_bytes));
+    CHECK_CUDA(cudaMemset(d_pg_idx, 0, idx_bytes));
+    const float w_sc64 = 1.0f / std::sqrt(64.0f * (float)idx_heads);
+    ink::launch_nemochonk_indexer_q_quant_scale(d_iq, d_iw, d_iq_fp8, d_iw_sc, T, idx_heads, 64, w_sc64, 1e-10f, 0);
+    ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_lin_idx, T, 0, nullptr, 64, 1e-6f, 1e-10f, 0);
+    ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_pg_idx, T, 0, nullptr, 64, 1e-6f, 1e-10f, 0,
+                                                     nullptr, nullptr, d_bt, 0);
     ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_lin_idx, d_scores, d_topk_lin, T, 0, nullptr,
                                              idx_heads, 64, topk, max_seq, 0);
     ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_pg_idx, d_scores, d_topk_pg, T, 0, nullptr,
