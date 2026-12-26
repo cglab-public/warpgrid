@@ -864,3 +864,38 @@ static void test_hy4_flash_engram_fp8_onload_qat_parity_and_memory() {
     const double reduction = 1.0 - static_cast<double>(fp8_bytes) / static_cast<double>(bf16_bytes);
     assert(reduction > 0.48 && reduction < 0.50);
 }
+
+static void test_hy4_flash_inplace_prefix_max_truncate_bounds() {
+    ink::Hy4FlashConfig cfg;
+    cfg.num_hidden_layers = 42;
+    cfg.sliding_window = 512;
+    cfg.sliding_window_size = 512;
+    cfg.use_compressed_indexer = true;
+    cfg.compressed_indexer_compress_ratio = 4;
+
+    assert(cfg.inplace_max_truncate_for(0, 1024) == 0);
+    assert(cfg.inplace_max_truncate_for(-1, 1024) == 0);
+
+    const int swa_cap_1k = cfg.kv_cache_capacity(2, 262144, 1024);
+    const int idx_cap_1k = cfg.idx_token_k_capacity(262144, 1024);
+    const int trunc_1k = cfg.inplace_max_truncate_for(262144, 1024);
+    assert(trunc_1k == 1024);
+    assert(trunc_1k <= swa_cap_1k - cfg.sliding_window);
+    assert(trunc_1k <= idx_cap_1k - (cfg.compressed_indexer_compress_ratio - 1));
+
+    assert(cfg.inplace_max_truncate_for(262144, 512) == 1024);
+    assert(cfg.inplace_max_truncate_for(262144, 2048) == 2048);
+    assert(cfg.inplace_max_truncate_for(1024, 1024) == 1024);
+
+    cfg.compressed_indexer_compress_ratio = 16;
+    const int idx_cap_r16 = cfg.idx_token_k_capacity(262144, 1024);
+    assert(cfg.inplace_max_truncate_for(262144, 1024) == 1024);
+    assert(cfg.inplace_max_truncate_for(262144, 1024) <= idx_cap_r16 - 15);
+
+    cfg.compressed_indexer_compress_ratio = 4;
+    cfg.layer_types.assign(static_cast<size_t>(cfg.num_hidden_layers), "full_attention");
+    assert(cfg.inplace_max_truncate_for(262144, 1024) == idx_cap_1k - 3);
+
+    cfg.use_compressed_indexer = false;
+    assert(cfg.inplace_max_truncate_for(262144, 1024) == 262144);
+}
