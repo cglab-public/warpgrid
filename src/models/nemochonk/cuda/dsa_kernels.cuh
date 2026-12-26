@@ -7,6 +7,8 @@ namespace ink {
 
 static constexpr int kNemoChonkIndexerRowBytes = 132;
 static constexpr int kNemoChonkKvRowBytes = 528;
+// Logical token block size of the paged KV cache (must match kKvBlockSize in prefix_cache.hpp).
+static constexpr int kNemoChonkKvBlockSize = 64;
 
 void launch_nemochonk_layernorm_bf16(
     const __nv_bfloat16* x,
@@ -43,7 +45,9 @@ void launch_nemochonk_indexer_k_norm_cache_write(
     float amax_floor,
     cudaStream_t stream,
     uint8_t* const* k_cache_ptrs = nullptr,
-    const int32_t* d_slots = nullptr);
+    const int32_t* d_slots = nullptr,
+    const int32_t* block_tables = nullptr,
+    int block_table_stride = 0);
 
 void launch_nemochonk_indexer_score_topk(
     const uint8_t* q_fp8,
@@ -61,7 +65,9 @@ void launch_nemochonk_indexer_score_topk(
     cudaStream_t stream,
     uint8_t* const* k_cache_ptrs = nullptr,
     const int32_t* d_slots = nullptr,
-    const uint32_t* d_tree_ancestor_mask = nullptr);
+    const uint32_t* d_tree_ancestor_mask = nullptr,
+    const int32_t* block_tables = nullptr,
+    int block_table_stride = 0);
 
 void launch_nemochonk_kv_fp8_cache_write(
     const __nv_bfloat16* k,
@@ -74,7 +80,9 @@ void launch_nemochonk_kv_fp8_cache_write(
     float amax_floor,
     cudaStream_t stream,
     uint8_t* const* kv_cache_ptrs = nullptr,
-    const int32_t* d_slots = nullptr);
+    const int32_t* d_slots = nullptr,
+    const int32_t* block_tables = nullptr,
+    int block_table_stride = 0);
 
 void launch_nemochonk_sparse_mqa_attn(
     const __nv_bfloat16* q,
@@ -91,7 +99,9 @@ void launch_nemochonk_sparse_mqa_attn(
     const int32_t* d_slots = nullptr,
     float* d_splitk_out = nullptr,
     float* d_splitk_ml = nullptr,
-    int max_splitk_t = 0);
+    int max_splitk_t = 0,
+    const int32_t* block_tables = nullptr,
+    int block_table_stride = 0);
 
 void launch_nemochonk_causal_softmax_f32_to_bf16(
     const float* scores,
