@@ -144,6 +144,9 @@ void DFlash2CudaEngine::load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTarg
     if (cfg.head_dim > 256) {
         throw std::runtime_error("DFlash2 unsupported head_dim > 256: " + std::to_string(cfg.head_dim));
     }
+    if (cfg.head_dim <= 0 || (cfg.head_dim % 32) != 0) {
+        throw std::runtime_error("DFlash2 head_dim must be a positive multiple of 32: " + std::to_string(cfg.head_dim));
+    }
     if (cfg.selector_rank > 1024) {
         throw std::runtime_error("DFlash2 unsupported selector_rank > 1024: " + std::to_string(cfg.selector_rank));
     }

@@ -359,7 +359,8 @@ __global__ void store_ring_kv_batch_kernel(
     const int t = idx / kv_dim;
     const int d = idx % kv_dim;
     const int slot = d_slot_arr[t];
-    const int pos = d_pos_arr[t] % cap;
+    if (slot < 0) return;
+    const int pos = ((d_pos_arr[t] % cap) + cap) % cap;
     const size_t dst = ((size_t)slot * (size_t)cap + (size_t)pos) * (size_t)kv_dim + (size_t)d;
     k_cache_base[dst] = k_in[idx];
     v_cache_base[dst] = v_in[idx];
