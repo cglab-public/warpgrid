@@ -3650,7 +3650,6 @@ void NemoChonkModel::execute_reset_cache_local(int slot_id) {
     }
     sl.prefilled_pos = 0;
     sl.saved_blocks = 0;
-    if (paged_kv) execute_set_slot_block_table_local(slot_id, nullptr, 0);
     nc_cuda_check(cudaStreamSynchronize(stream), "reset_cache_sync");
 }
 
@@ -3748,15 +3747,15 @@ void NemoChonkModel::reset_cache(int slot_id) {
 void NemoChonkModel::execute_set_slot_block_table_local(int slot_id, const int32_t* blocks, int num_blocks) {
     if (slot_id < 0 || slot_id >= (int)slots.size()) return;
     auto& sl = slots[(size_t)slot_id];
+    if (paged_kv && d_block_tables && blocks && num_blocks > d_block_tables_stride) {
+        throw std::runtime_error("NemoChonk slot block table exceeds device table stride");
+    }
     if (blocks && num_blocks > 0) {
         sl.block_table.assign(blocks, blocks + num_blocks);
     } else {
         sl.block_table.clear();
     }
     if (paged_kv && d_block_tables) {
-        if (blocks && num_blocks > d_block_tables_stride) {
-            throw std::runtime_error("NemoChonk slot block table exceeds device table stride");
-        }
         int32_t* dst = d_block_tables + (size_t)slot_id * (size_t)d_block_tables_stride;
         nc_cuda_check(cudaMemsetAsync(dst, 0xFF, (size_t)d_block_tables_stride * sizeof(int32_t), stream),
                       "slot_block_table_clear");
@@ -5030,12 +5029,12 @@ void NemoChonkModel::run_forward_chunk(
                 launch_nemochonk_indexer_k_norm_cache_write(
                     d_idx_k, bw.idx_k_norm_w, bw.idx_k_norm_b, idx_cache_base,
                     T, start_pos, d_pos_ptr, cfg.dsa.head_dim, cfg.dsa.norm_eps, 1e-10f, stream,
-                    nullptr, nullptr, slot_block_table_dev(slot_id), 0);
+                    nullptr, nullptr, slot_block_table_dev(slot_id), d_block_tables_stride);
                 launch_nemochonk_indexer_score_topk(
                     d_idx_q_fp8, d_idx_w_scaled, idx_cache_base,
                     d_idx_scores, d_topk_indices,
                     T, start_pos, d_pos_ptr, cfg.dsa.n_heads, cfg.dsa.head_dim, cfg.dsa.topk, max_seq_len, stream,
-                    nullptr, nullptr, d_tree_ancestor_mask_ptr, slot_block_table_dev(slot_id), 0);
+                    nullptr, nullptr, d_tree_ancestor_mask_ptr, slot_block_table_dev(slot_id), d_block_tables_stride);
             }
 
             linear_proj(T, d_norm, bw.wq, d_q);
@@ -5044,7 +5043,7 @@ void NemoChonkModel::run_forward_chunk(
 
             launch_nemochonk_kv_fp8_cache_write(
                 d_k, d_v, kv_cache_base, T, start_pos, d_pos_ptr, cfg.head_dim, 0.0f, stream,
-                nullptr, nullptr, slot_block_table_dev(slot_id), 0);
+                nullptr, nullptr, slot_block_table_dev(slot_id), d_block_tables_stride);
 
             float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
             size_t dense_mqa_elems = (size_t)T * (size_t)tp_plan.dsa_h_local * (size_t)T;
@@ -5083,7 +5082,7 @@ void NemoChonkModel::run_forward_chunk(
                     d_q, kv_cache_base, d_topk_indices, d_attn_out,
                     T, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream,
                     nullptr, nullptr, d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT,
-                    slot_block_table_dev(slot_id), 0);
+                    slot_block_table_dev(slot_id), d_block_tables_stride);
             }
 
             linear_proj(T, d_attn_out, bw.wo, d_mixer_out);
