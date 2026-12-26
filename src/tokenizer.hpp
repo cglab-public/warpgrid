@@ -3516,11 +3516,6 @@ public:
         if (prev_msg_type != "tool_response" && prev_msg_type != "tool_call") {
             sp("<|turn>");
             lit("model\n");
-            if (!enable_thinking) {
-                sp("<|channel>");
-                lit("thought\n");
-                sp("<channel|>");
-            }
         } else if (prev_msg_type == "tool_response" && enable_thinking) {
             sp("<|channel>");
             lit("thought\n");
