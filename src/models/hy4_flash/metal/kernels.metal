@@ -3,6 +3,8 @@
 using namespace metal;
 
 constant uint kHy4Fitq2Code [[function_constant(21)]];
+constant uint kHy4AnyCode = 0xFFFFFFFFu;
+constant uint kHy4GroupCode = is_function_constant_defined(kHy4Fitq2Code) ? kHy4Fitq2Code : kHy4AnyCode;
 constant uint kHy4RowsSet [[function_constant(23)]];
 constant uint kHy4Rows = is_function_constant_defined(kHy4RowsSet) ? kHy4RowsSet : 0u;
 constant uint kHy4KvFormat [[function_constant(22)]];
@@ -1659,9 +1661,82 @@ inline void hy4_clear(thread C& c) {
 
 struct Hy4GroupedParams { uint T; uint K_top; uint E; uint K_in; uint N_out; };
 
+/** Rotates every block of 128 values of BF16 rows and stores FP16. */
+kernel void hy4_rotate_half(
+    device const bfloat* x [[buffer(0)]],
+    device const uint* signs [[buffer(1)]],
+    device half* out [[buffer(2)]],
+    constant uint2& p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint at = tg.x * 128u + lane * 4u;
+    if (tg.y >= p.x || at >= p.y) return;
+    const ulong row = ulong(tg.y) * p.y + at;
+    float4 v = qs_apply_sign4(float4(*reinterpret_cast<device const bfloat4*>(x + row)), signs, at);
+    float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
+    qs_fwht128_unscaled_f4(v0, v1, v2, v3, lane);
+    *reinterpret_cast<device half4*>(out + row) = half4(float4(v0, v1, v2, v3) * rsqrt(128.0f));
+}
+
+struct Hy4PackedGemmParams { uint M; uint N; uint K; uint n0; uint n; float unit; uint out_fp32; };
+
+/** Multiplies up to `Rows` FP16 rows by 64 rows of a decoded matrix, `Depth` columns per step, and scales the result. */
+template <int Rows, int Depth>
+inline void hy4_packed_gemm(
+    device const half* x, device const half* w, device const half* srow, device bfloat* out, device float* wide,
+    constant Hy4PackedGemmParams& p, uint m0, uint at_n)
+{
+    constexpr auto shape = matmul2d_descriptor(Rows, 64, Depth, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<shape, execution_simdgroups<4>> op;
+    auto c = op.template get_destination_cooperative_tensor<
+        tensor<device half, extents<int32_t, Depth, Rows>, tensor_inline>, tensor<device half, extents<int32_t, Depth, 64>, tensor_inline>, float>();
+    hy4_clear(c);
+    for (uint k = 0u; k < p.K; k += uint(Depth)) {
+        auto a = hy4_rows<half, Depth, Rows>(x + ulong(m0) * p.K + k, p.K);
+        auto b = hy4_rows<half, Depth, 64>(w + ulong(at_n) * p.K + k, p.K);
+        op.run(a, b, c);
+    }
+    for (uint i = 0u; i < c.get_capacity(); ++i) {
+        if (!c.is_valid_element(i)) continue;
+        const auto at = c.get_multidimensional_index(i);
+        const uint part = at_n + uint(at[0]), n = p.n0 + part, m = m0 + uint(at[1]);
+        if (m >= p.M || part >= p.n || n >= p.N) continue;
+        const float v = c[i] * p.unit * float(srow[n]);
+        if (p.out_fp32 != 0u) wide[ulong(m) * p.N + n] = v;
+        else out[ulong(m) * p.N + n] = bfloat(v);
+    }
+}
+
+/**
+ * Multiplies rotated FP16 rows by decoded rows `n0` to `n0 + n` of a packed matrix. `K` is a multiple of 64. The input
+ * and the decoded rows must be readable up to the next multiple of 128 and 64 rows.
+ */
+kernel void hy4_packed_gemm_half(
+    device const half* x [[buffer(0)]],
+    device const half* w [[buffer(1)]],
+    device const half* srow [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    device float* wide [[buffer(4)]],
+    constant Hy4PackedGemmParams& p [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]])
+{
+    const uint m0 = tg.y * 128u, n0 = tg.x * 64u;
+    if (m0 >= p.M || n0 >= p.n) return;
+    const bool deep = (p.K & 511u) == 0u;
+    if (p.M - m0 > 64u) {
+        if (deep) hy4_packed_gemm<128, 512>(x, w, srow, out, wide, p, m0, n0);
+        else hy4_packed_gemm<128, 64>(x, w, srow, out, wide, p, m0, n0);
+    } else {
+        if (deep) hy4_packed_gemm<64, 512>(x, w, srow, out, wide, p, m0, n0);
+        else hy4_packed_gemm<64, 64>(x, w, srow, out, wide, p, m0, n0);
+    }
+}
+
 /** Copies the input rows of every expert into one contiguous FP16 range per expert. `per_row` slots share one input row. */
-kernel void hy4_moe_gather_rows_half(
-    device const float* x [[buffer(0)]],
+template <typename V>
+kernel void hy4_moe_gather_rows(
+    device const V* x [[buffer(0)]],
     device const int* sorted [[buffer(1)]],
     device half* out [[buffer(2)]],
     constant uint2& p [[buffer(3)]],
@@ -1670,10 +1745,15 @@ kernel void hy4_moe_gather_rows_half(
     uint tpg [[threads_per_threadgroup]])
 {
     const uint width = p.x, per_row = p.y;
-    device const float4* from = reinterpret_cast<device const float4*>(x + ulong(uint(sorted[i]) / per_row) * width);
+    device const vec<V, 4>* from = reinterpret_cast<device const vec<V, 4>*>(x + ulong(uint(sorted[i]) / per_row) * width);
     device half4* to = reinterpret_cast<device half4*>(out + ulong(i) * width);
     for (uint d = tid; d < (width >> 2u); d += tpg) to[d] = half4(from[d]);
 }
+
+template [[host_name("hy4_moe_gather_rows_half")]] kernel void hy4_moe_gather_rows<float>(
+    device const float*, device const int*, device half*, constant uint2&, uint, uint, uint);
+template [[host_name("hy4_moe_gather_half_rows")]] kernel void hy4_moe_gather_rows<half>(
+    device const half*, device const int*, device half*, constant uint2&, uint, uint, uint);
 
 /** Multiplies up to `Rows` rows of one expert by 64 of its output rows, and decodes that strip of the matrix once. */
 template <uint Rows>
@@ -1712,7 +1792,10 @@ inline void hy4_moe_grouped_block(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-/** Runs one expert matrix over all rows that chose the expert, in blocks of 128 rows and a smaller last block. */
+/**
+ * Runs one expert matrix over all rows that chose the expert, in blocks of 128 rows and a smaller last block. The trellis
+ * code comes from the pipeline when all experts of the layer share it, and from the expert otherwise.
+ */
 template <bool GateUp>
 inline void hy4_moe_grouped(
     device const half* x, device const uint* offsets, device const uint* counts, device const int* sorted,
@@ -1723,7 +1806,7 @@ inline void hy4_moe_grouped(
     const uint count = counts[tg.x];
     if (count == 0u) return;
     const Hy4ExpertDesc d = descs[tg.x];
-    const uint code = GateUp ? d.gu_code_id : d.dn_code_id;
+    const uint code = kHy4GroupCode != kHy4AnyCode ? kHy4GroupCode : (GateUp ? d.gu_code_id : d.dn_code_id);
     const half centre = half(GateUp ? d.gu_centre : d.dn_centre);
     const float unit = GateUp ? d.gu_unit : d.dn_unit;
     device const uint* tiles = streams + (GateUp ? d.gu_streams_off : d.dn_streams_off);
@@ -1738,9 +1821,12 @@ inline void hy4_moe_grouped(
         } else if (left > 32u) {
             hy4_moe_grouped_block<64u>(rows + ulong(at) * p.K_in, slots + at, tiles, scale, out, p, left, tg.y * 64u, code, centre, unit, sg, lane, b);
             at += 64u;
-        } else {
+        } else if (left > 16u) {
             hy4_moe_grouped_block<32u>(rows + ulong(at) * p.K_in, slots + at, tiles, scale, out, p, left, tg.y * 64u, code, centre, unit, sg, lane, b);
             at += 32u;
+        } else {
+            hy4_moe_grouped_block<16u>(rows + ulong(at) * p.K_in, slots + at, tiles, scale, out, p, left, tg.y * 64u, code, centre, unit, sg, lane, b);
+            at += 16u;
         }
     }
 }
@@ -1783,56 +1869,68 @@ kernel void hy4_moe_grouped_dn_f32(
     hy4_moe_grouped<false>(x, offsets, counts, sorted, descs, streams, srow, out, p, tg, sg, lane, b);
 }
 
-struct Hy4AttnTileParams { uint rows; uint heads; uint kv_cap; uint window; uint first_pos; uint masked; uint mask_words; float softmax_scale; };
+struct Hy4AttnParams {
+    uint rows; uint heads; uint rank; uint stride; uint kv_cap; uint window; uint first_pos; uint masked; uint mask_words; uint group; uint span;
+    float softmax_scale;
+};
 constant constexpr uint kHy4TileRows = 32u;
-constant constexpr uint kHy4TileKeys = 64u;
 constant constexpr float kHy4NoScore = -1.0e30f;
 
+/** First key of the weights that a group of rows stores, a multiple of 64. */
+inline uint hy4_attn_first_key(constant Hy4AttnParams& p, uint row) {
+    const uint first = p.first_pos + row / p.group * p.group;
+    return (first + 1u > p.window ? first + 1u - p.window : 0u) & ~63u;
+}
+
+/** `masked` of rows that attend to a list of keys per group instead of consecutive keys. */
+constant constexpr uint kHy4KeyLists = 2u;
+
 /**
- * Attention of one head for up to 32 consecutive rows of one slot. Scores and weights every block of 64 keys at once and
- * keeps a running softmax per row. `seen` limits the keys of each row when `masked` is set.
+ * Attention weights of one head for up to `Rows` consecutive rows of one slot. Row `r` stores `span` FP16 weights from
+ * the first key of its group, scaled so that the largest one is 1, and `share` holds the factor that turns them into the
+ * softmax with the sink. `peaks` is scratch: the running maximum after every block of 64 keys. `seen` limits the keys of
+ * each row when `masked` is set. With `kHy4KeyLists`, group `g` attends to the `listed[g]` rows of `keys` from `g * span`
+ * on, and is skipped when that is more than `span`.
  */
-template <typename V>
-inline void hy4_attn_tile(
-    device const bfloat* q, device const V* keys, device const float* sink, device const uint* seen, device bfloat* out,
-    constant Hy4AttnTileParams& p, uint2 tg, uint lane, uint sg, threadgroup float* score, threadgroup half* weight,
-    threadgroup float* factor)
+template <uint Rows, uint Stride, typename V>
+inline void hy4_attn_weights(
+    device const bfloat* q, device const V* keys, device const float* sink, device const uint* seen, device half* weights,
+    device float* peaks, device float* share, device const uint* listed, constant Hy4AttnParams& p, uint2 tg, uint lane, uint sg, threadgroup float* score)
 {
-    const uint r0 = tg.y * kHy4TileRows;
+    constexpr uint Own = Rows / 4u;
+    const uint r0 = tg.y * Rows;
     if (tg.x >= p.heads || r0 >= p.rows) return;
-    const uint count = min(kHy4TileRows, p.rows - r0);
-    const uint first = p.first_pos + r0, last = first + count - 1u;
-    const uint begin = first + 1u > p.window ? first + 1u - p.window : 0u;
-    auto queries = hy4_rows<bfloat, 576, 32>(q + (ulong(r0) * p.heads + tg.x) * kHy4KvStride, p.heads * kHy4KvStride);
-    auto weights = tensor<threadgroup half, extents<int32_t, 64, 32>, tensor_inline>(weight, extents<int32_t, 64, 32>());
-    constexpr auto score_shape = matmul2d_descriptor(32, 64, 576, false, true, false, matmul2d_descriptor::mode::multiply);
-    constexpr auto value_shape = matmul2d_descriptor(32, 512, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<score_shape, execution_simdgroups<4>> score_op;
-    matmul2d<value_shape, execution_simdgroups<4>> value_op;
-    auto acc = value_op.template get_destination_cooperative_tensor<decltype(weights), tensor<device V, extents<int32_t, 512, 64>, tensor_inline>, float>();
-    hy4_clear(acc);
-    float top[8], sum[8];
-    for (uint i = 0u; i < 8u; ++i) {
+    const bool lists = p.masked == kHy4KeyLists;
+    const uint group = r0 / p.group, found = lists ? listed[group] : 0u;
+    if (found > p.span) return;
+    const uint count = min(Rows, p.rows - r0), first = p.first_pos + r0, base = lists ? 0u : hy4_attn_first_key(p, r0);
+    const uint blocks = lists ? (found + 63u) / 64u : min(p.span, first + count - base + 63u) / 64u, stored = p.span / 64u;
+    const uint filled = lists ? blocks : stored;
+    auto queries = hy4_rows<bfloat, int(Stride), int(Rows)>(q + (ulong(r0) * p.heads + tg.x) * Stride, p.heads * Stride);
+    constexpr auto shape = matmul2d_descriptor(int(Rows), 64, int(Stride), false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<shape, execution_simdgroups<4>> op;
+    float top[Own], sum[Own];
+    for (uint i = 0u; i < Own; ++i) {
         top[i] = kHy4NoScore;
         sum[i] = 0.0f;
     }
-    for (uint k0 = begin & ~(kHy4TileKeys - 1u); k0 <= last; k0 += kHy4TileKeys) {
-        device const V* block = keys + ulong(k0 % p.kv_cap) * kHy4KvStride;
-        auto keyed = hy4_rows<V, 576, 64>(block, kHy4KvStride);
-        auto values = hy4_rows<V, 512, 64>(block, kHy4KvStride);
-        auto scores = score_op.template get_destination_cooperative_tensor<decltype(queries), decltype(keyed), float>();
-        score_op.run(queries, keyed, scores);
-        for (uint i = 0u; i < scores.get_capacity(); ++i) {
-            if (!scores.is_valid_element(i)) continue;
-            const auto at = scores.get_multidimensional_index(i);
-            score[uint(at[1]) * 64u + uint(at[0])] = scores[i];
+    const ulong row0 = ulong(tg.x) * p.rows + r0 + sg * Own;
+    for (uint b = 0u; b < blocks; ++b) {
+        const uint k0 = base + b * 64u;
+        auto keyed = hy4_rows<V, int(Stride), 64>(keys + (lists ? ulong(group) * p.span + k0 : ulong(k0 % p.kv_cap)) * Stride, Stride);
+        auto c = op.template get_destination_cooperative_tensor<decltype(queries), decltype(keyed), float>();
+        op.run(queries, keyed, c);
+        for (uint i = 0u; i < c.get_capacity(); ++i) {
+            if (!c.is_valid_element(i)) continue;
+            const auto at = c.get_multidimensional_index(i);
+            score[uint(at[1]) * 64u + uint(at[0])] = c[i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint2 key = uint2(k0 + lane, k0 + 32u + lane);
-        for (uint i = 0u; i < 8u; ++i) {
-            const uint r = sg * 8u + i, at = first + r;
-            bool2 visible = r < count && key <= at && key + p.window > at;
-            if (p.masked != 0u && r < count) {
+        for (uint i = 0u; i < Own && sg * Own + i < count; ++i) {
+            const uint r = sg * Own + i, at = first + r;
+            bool2 visible = lists || (key <= at && key + p.window > at);
+            if (p.masked != 0u) {
                 device const uint* bits = seen + ulong(r0 + r) * p.mask_words + (k0 >> 5u);
                 visible = visible && bool2((bits[0] >> lane) & 1u, (bits[1] >> lane) & 1u);
             }
@@ -1842,67 +1940,97 @@ inline void hy4_attn_tile(
             const float2 w = select(float2(0.0f), exp(d - best), visible);
             sum[i] = sum[i] * keep + simd_sum(w.x + w.y);
             top[i] = best;
-            weight[r * 64u + lane] = half(w.x);
-            weight[r * 64u + 32u + lane] = half(w.y);
-            if (lane == 0u) factor[r] = keep;
+            device half* to = weights + (row0 + i) * p.span + b * 64u + lane;
+            to[0] = half(w.x);
+            to[32] = half(w.y);
+            if (lane == 0u) peaks[(row0 + i) * stored + b] = best;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = 0u; i < acc.get_capacity(); ++i) {
-            if (acc.is_valid_element(i)) acc[i] *= factor[acc.get_multidimensional_index(i)[1]];
-        }
-        value_op.run(weights, values, acc);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (lane == 0u) {
-        for (uint i = 0u; i < 8u; ++i) {
-            const float m = max(sink[tg.x], top[i]);
-            const float share = sum[i] > 0.0f ? exp(top[i] - m) : 0.0f;
-            factor[sg * 8u + i] = share / (exp(sink[tg.x] - m) + sum[i] * share);
+    simdgroup_barrier(mem_flags::mem_device);
+    for (uint i = 0u; i < Own && sg * Own + i < count; ++i) {
+        device half2* row = reinterpret_cast<device half2*>(weights + (row0 + i) * p.span);
+        for (uint b = 0u; b < filled; ++b) {
+            const float peak = b < blocks ? peaks[(row0 + i) * stored + b] : kHy4NoScore;
+            if (b < blocks && peak == top[i]) continue;
+            row[b * 32u + lane] = b < blocks ? half2(float2(row[b * 32u + lane]) * exp(peak - top[i])) : half2(0.0h);
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = 0u; i < acc.get_capacity(); ++i) {
-        if (!acc.is_valid_element(i)) continue;
-        const auto at = acc.get_multidimensional_index(i);
-        const uint r = uint(at[1]);
-        if (r < count) out[(ulong(r0 + r) * p.heads + tg.x) * kHy4KvRank + uint(at[0])] = bfloat(acc[i] * factor[r]);
+        if (lane != 0u) continue;
+        const float m = max(sink[tg.x], top[i]), part = sum[i] > 0.0f ? exp(top[i] - m) : 0.0f;
+        share[row0 + i] = part / (exp(sink[tg.x] - m) + sum[i] * part);
     }
 }
 
-/** Sliding-window attention over a BF16 ring whose capacity is a multiple of 64 rows or never wraps. */
-kernel void hy4_mla_attn_tile_ring_bf16(
+template <uint Stride, typename V>
+kernel void hy4_attn_weights_tile(
     device const bfloat* q [[buffer(0)]],
-    device const bfloat* ring [[buffer(1)]],
-    device const float* sink [[buffer(2)]],
-    device bfloat* out [[buffer(3)]],
-    constant Hy4AttnTileParams& p [[buffer(4)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]])
-{
-    threadgroup float score[32 * 64];
-    threadgroup half weight[32 * 64];
-    threadgroup float factor[32];
-    hy4_attn_tile<bfloat>(q, ring, sink, nullptr, out, p, tg, lane, sg, score, weight, factor);
-}
-
-/** Attention over unpacked rows of a full cache, limited to the selected keys when `masked` is set. */
-kernel void hy4_mla_attn_tile_rows_half(
-    device const bfloat* q [[buffer(0)]],
-    device const half* keys [[buffer(1)]],
+    device const V* keys [[buffer(1)]],
     device const float* sink [[buffer(2)]],
     device const uint* seen [[buffer(3)]],
-    device bfloat* out [[buffer(4)]],
-    constant Hy4AttnTileParams& p [[buffer(5)]],
+    device half* weights [[buffer(4)]],
+    device float* peaks [[buffer(5)]],
+    device float* share [[buffer(6)]],
+    device const uint* listed [[buffer(7)]],
+    constant Hy4AttnParams& p [[buffer(8)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float score[32 * 64];
-    threadgroup half weight[32 * 64];
-    threadgroup float factor[32];
-    hy4_attn_tile<half>(q, keys, sink, seen, out, p, tg, lane, sg, score, weight, factor);
+    threadgroup float score[64 * 64];
+    if (p.stride == Stride) hy4_attn_weights<64u, Stride, V>(q, keys, sink, seen, weights, peaks, share, listed, p, tg, lane, sg, score);
 }
+
+template [[host_name("hy4_attn_weights_576_bf16")]] kernel void hy4_attn_weights_tile<576u, bfloat>(
+    device const bfloat*, device const bfloat*, device const float*, device const uint*, device half*, device float*, device float*,
+    device const uint*, constant Hy4AttnParams&, uint2, uint, uint);
+template [[host_name("hy4_attn_weights_576_half")]] kernel void hy4_attn_weights_tile<576u, half>(
+    device const bfloat*, device const half*, device const float*, device const uint*, device half*, device float*, device float*,
+    device const uint*, constant Hy4AttnParams&, uint2, uint, uint);
+
+template [[host_name("hy4_attn_weights_320_half")]] kernel void hy4_attn_weights_tile<320u, half>(
+    device const bfloat*, device const half*, device const float*, device const uint*, device half*, device float*, device float*,
+    device const uint*, constant Hy4AttnParams&, uint2, uint, uint);
+
+/** Sums the values of one head under stored weights: 128 rows by 64 channels per threadgroup, with `rank` a multiple of 64. */
+template <typename V>
+kernel void hy4_attn_values(
+    device const half* weights [[buffer(0)]],
+    device const V* keys [[buffer(1)]],
+    device const float* share [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    device const uint* listed [[buffer(4)]],
+    constant Hy4AttnParams& p [[buffer(5)]],
+    uint3 tg [[threadgroup_position_in_grid]])
+{
+    const uint n0 = tg.x * 64u, r0 = tg.y * 128u;
+    if (n0 >= p.rank || r0 >= p.rows || tg.z >= p.heads) return;
+    const bool lists = p.masked == kHy4KeyLists;
+    const uint group = r0 / p.group, found = lists ? listed[group] : 0u;
+    if (found > p.span) return;
+    const uint base = lists ? 0u : hy4_attn_first_key(p, r0), end = lists ? found : p.first_pos + min(p.rows, r0 + 128u);
+    constexpr auto shape = matmul2d_descriptor(128, 64, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<shape, execution_simdgroups<4>> op;
+    auto c = op.template get_destination_cooperative_tensor<
+        tensor<device half, extents<int32_t, 64, 128>, tensor_inline>, tensor<device V, extents<int32_t, 64, 64>, tensor_inline>, float>();
+    hy4_clear(c);
+    const ulong row0 = ulong(tg.z) * p.rows + r0;
+    for (uint k = 0u; k < p.span && base + k < end; k += 64u) {
+        auto w = hy4_rows<half, 64, 128>(weights + row0 * p.span + k, p.span);
+        auto v = hy4_rows<V, 64, 64>(keys + (lists ? ulong(group) * p.span + k : ulong((base + k) % p.kv_cap)) * p.stride + n0, p.stride);
+        op.run(w, v, c);
+    }
+    for (uint i = 0u; i < c.get_capacity(); ++i) {
+        if (!c.is_valid_element(i)) continue;
+        const auto at = c.get_multidimensional_index(i);
+        const uint r = uint(at[1]);
+        if (r0 + r < p.rows) out[(ulong(r0 + r) * p.heads + tg.z) * p.rank + n0 + uint(at[0])] = bfloat(c[i] * share[row0 + r]);
+    }
+}
+
+template [[host_name("hy4_attn_values_bf16")]] kernel void hy4_attn_values<bfloat>(
+    device const half*, device const bfloat*, device const float*, device bfloat*, device const uint*, constant Hy4AttnParams&, uint3);
+template [[host_name("hy4_attn_values_half")]] kernel void hy4_attn_values<half>(
+    device const half*, device const half*, device const float*, device bfloat*, device const uint*, constant Hy4AttnParams&, uint3);
 
 struct Hy4KvUnpackParams { uint rows; };
 
@@ -1943,6 +2071,107 @@ kernel void hy4_selected_key_mask(
         const int j = topk[ulong(t) * p.sparse_k + i];
         if (j >= 0 && uint(j) < p.words * 32u) atomic_fetch_or_explicit(bits + (uint(j) >> 5u), 1u << (uint(j) & 31u), memory_order_relaxed);
     }
+}
+
+struct Hy4KeyListParams { uint rows; uint group; uint sparse_k; uint words; uint limit; uint heads; uint mask_words; };
+
+/**
+ * Lists the keys that the rows of a group selected, in order of position, without repeats. `bits` and `before` hold one
+ * word per 32 positions: the selected keys and how many of them come earlier. `found` is the full count, also when it is
+ * more than the `limit` entries of a list; `single` then holds the threadgroups that attend the rows one by one.
+ */
+kernel void hy4_key_lists(
+    device const int* topk [[buffer(0)]],
+    device atomic_uint* bits [[buffer(1)]],
+    device uint* before [[buffer(2)]],
+    device uint* list [[buffer(3)]],
+    device uint* found [[buffer(4)]],
+    device packed_uint3* single [[buffer(5)]],
+    constant Hy4KeyListParams& p [[buffer(6)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    threadgroup uint part[256];
+    const uint r0 = g * p.group;
+    if (r0 >= p.rows || tpg > 256u) return;
+    const uint rows = min(p.group, p.rows - r0);
+    device atomic_uint* own = bits + ulong(g) * p.words;
+    device uint* rank = before + ulong(g) * p.words;
+    device uint* out = list + ulong(g) * p.limit;
+    for (uint i = tid; i < p.words; i += tpg) atomic_store_explicit(own + i, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_device);
+    device const int* chosen = topk + ulong(r0) * p.sparse_k;
+    for (uint i = tid; i < rows * p.sparse_k; i += tpg) {
+        const int j = chosen[i];
+        if (j >= 0 && uint(j) < p.words * 32u) atomic_fetch_or_explicit(own + (uint(j) >> 5u), 1u << (uint(j) & 31u), memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    const uint width = (p.words + tpg - 1u) / tpg, first = min(tid * width, p.words), last = min(first + width, p.words);
+    uint n = 0u;
+    for (uint i = first; i < last; ++i) n += popcount(atomic_load_explicit(own + i, memory_order_relaxed));
+    part[tid] = n;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint at = 0u;
+    for (uint i = 0u; i < tid; ++i) at += part[i];
+    for (uint i = first; i < last; ++i) {
+        rank[i] = at;
+        for (uint v = atomic_load_explicit(own + i, memory_order_relaxed); v != 0u; v &= v - 1u, ++at) {
+            if (at < p.limit) out[at] = i * 32u + ctz(v);
+        }
+    }
+    if (tid != tpg - 1u) return;
+    found[g] = at;
+    single[g] = packed_uint3(at > p.limit ? p.heads : 0u, rows, 1u);
+}
+
+/** Marks the entries of its group's key list that each row selected. */
+kernel void hy4_listed_key_mask(
+    device const int* topk [[buffer(0)]],
+    device const uint* bits [[buffer(1)]],
+    device const uint* before [[buffer(2)]],
+    device atomic_uint* seen [[buffer(3)]],
+    constant Hy4KeyListParams& p [[buffer(4)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    if (t >= p.rows) return;
+    device atomic_uint* own = seen + ulong(t) * p.mask_words;
+    for (uint i = tid; i < p.mask_words; i += tpg) atomic_store_explicit(own + i, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_device);
+    const ulong words = ulong(t / p.group) * p.words;
+    for (uint i = tid; i < p.sparse_k; i += tpg) {
+        const int j = topk[ulong(t) * p.sparse_k + i];
+        if (j < 0 || uint(j) >= p.words * 32u) continue;
+        const ulong word = words + (uint(j) >> 5u);
+        const uint at = before[word] + popcount(bits[word] & ((1u << (uint(j) & 31u)) - 1u));
+        if (at < p.limit) atomic_fetch_or_explicit(own + (at >> 5u), 1u << (at & 31u), memory_order_relaxed);
+    }
+}
+
+/** Unpacks the listed rows of one slot of a full cache to FP16 and clears the rest of the last block of 64. */
+kernel void hy4_kv_unpack_listed(
+    device const uchar* kv [[buffer(0)]],
+    device const float2* scales [[buffer(1)]],
+    device const uint* list [[buffer(2)]],
+    device const uint* found [[buffer(3)]],
+    device half* out [[buffer(4)]],
+    constant Hy4KeyListParams& p [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint n = found[tg.y];
+    if (n > p.limit || tg.x >= ((n + 63u) & ~63u)) return;
+    const ulong at = ulong(tg.y) * p.limit + tg.x;
+    device half* dst = out + at * kHy4KvStride;
+    if (tg.x >= n) {
+        for (uint i = lane; i < kHy4KvStride; i += 32u) dst[i] = 0.0h;
+        return;
+    }
+    const Hy4KvLane row = hy4_kv_lane_full(kv, scales, list[at], lane);
+    for (uint i = 0u; i < 4u; ++i) reinterpret_cast<device half4*>(dst)[i * 32u + lane] = half4(row.c[i]);
+    reinterpret_cast<device half2*>(dst + kHy4KvRank)[lane] = half2(row.pe);
 }
 
 /** Maps 32 rows of one query head into the KV latent space at once and rotates their positional part. */
