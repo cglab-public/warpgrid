@@ -218,10 +218,10 @@ void launch_shared_gemm(const GemmArgs& a, hipStream_t stream, uint32_t split_st
         dim3(a.N / (16u * kColumns), blocks_of(a.M, kWaves * kBlocks * 16u), a.batch), kWaves * 32u, 0, stream, a, split_steps);
 }
 
-template <uint32_t kParts>
+template <uint32_t kParts, uint32_t kBlocks = 1u>
 __global__ __launch_bounds__(kParts * 32) void bf16_gemv_coalesced_kernel(const GemmArgs a) {
     __shared__ uint4 s_w[kParts][16][8];
-    __shared__ float s_part[kParts > 1u ? kParts : 1u][16][16];
+    __shared__ float s_part[kParts > 1u ? kParts : 1u][16u * kBlocks][16];
     const uint32_t wave = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t row = lane & 15u;
@@ -229,14 +229,16 @@ __global__ __launch_bounds__(kParts * 32) void bf16_gemv_coalesced_kernel(const 
     const uint32_t n0 = blockIdx.x * 16u;
     const Bf16* xb = static_cast<const Bf16*>(a.x) + a.batch_x * blockIdx.z;
     const Bf16* wb = static_cast<const Bf16*>(a.w) + a.batch_w * blockIdx.z;
-    const uint32_t x_off = min(row, a.M - 1u) * a.ldx * 2u;
+    uint32_t x_off[kBlocks];
+#pragma unroll
+    for (uint32_t b = 0u; b < kBlocks; ++b) x_off[b] = min(16u * b + row, a.M - 1u) * a.ldx * 2u;
     const uint32_t ld_r = lane >> 3u;
     const uint32_t ld_c = lane & 7u;
     const uint32_t blocks_k = a.K >> 6u;
     const uint32_t range = (blocks_k + kParts - 1u) / kParts;
     const uint32_t b0 = min(wave * range, blocks_k);
     const uint32_t b1 = min(b0 + range, blocks_k);
-    F32x8 acc = {};
+    F32x8 acc[kBlocks] = {};
     for (uint32_t bk = b0; bk < b1; ++bk) {
         const uint32_t k0 = bk << 6u;
 #pragma unroll
@@ -247,31 +249,43 @@ __global__ __launch_bounds__(kParts * 32) void bf16_gemv_coalesced_kernel(const 
         __builtin_amdgcn_wave_barrier();
 #pragma unroll
         for (uint32_t s = 0u; s < 4u; ++s) {
-            const Bf16x16 xv = load_row16<Bf16x16>(xb + k0 + s * 16u, x_off);
             const uint4* q = &s_w[wave][row][s * 2u];
             const Bf16x16 wv = __builtin_bit_cast(Bf16x16, (RowWords{q[0], q[1]}));
-            acc = wmma16(xv, wv, acc);
+#pragma unroll
+            for (uint32_t b = 0u; b < kBlocks; ++b) {
+                const Bf16x16 xv = load_row16<Bf16x16>(xb + k0 + s * 16u, x_off[b]);
+                acc[b] = wmma16(xv, wv, acc[b]);
+            }
         }
     }
     if constexpr (kParts > 1u) {
 #pragma unroll
-        for (uint32_t e = 0u; e < 8u; ++e) s_part[wave][2u * e + half][row] = acc[e];
+        for (uint32_t b = 0u; b < kBlocks; ++b) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) s_part[wave][16u * b + 2u * e + half][row] = acc[b][e];
+        }
         __syncthreads();
         if (wave != 0u) return;
-        acc = F32x8{};
 #pragma unroll
-        for (uint32_t e = 0u; e < 8u; ++e) {
+        for (uint32_t b = 0u; b < kBlocks; ++b) {
+            acc[b] = F32x8{};
 #pragma unroll
-            for (uint32_t s = 0u; s < kParts; ++s) acc[e] += s_part[s][2u * e + half][row];
+            for (uint32_t e = 0u; e < 8u; ++e) {
+#pragma unroll
+                for (uint32_t s = 0u; s < kParts; ++s) acc[b][e] += s_part[s][16u * b + 2u * e + half][row];
+            }
         }
     }
     const uint32_t n = n0 + row;
     if (n >= a.N) return;
 #pragma unroll
-    for (uint32_t e = 0u; e < 8u; ++e) {
-        const uint32_t m = 2u * e + half;
-        if (m >= a.M) continue;
-        store_product(a, m, n, acc[e]);
+    for (uint32_t b = 0u; b < kBlocks; ++b) {
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t m = 16u * b + 2u * e + half;
+            if (m >= a.M) continue;
+            store_product(a, m, n, acc[b][e]);
+        }
     }
 }
 
@@ -291,9 +305,17 @@ void launch_gemm(const GemmArgs& a, hipStream_t stream) {
         if (shared && a.M > 32u) return launch_shared_gemm<4u, 2u, 4u, false>(a, stream, split_steps);
         if (a.M <= 16u && coalesced_ok) {
             if (parts == 4u) {
-                hipLaunchKernelGGL(bf16_gemv_coalesced_kernel<4u>, dim3(n_blocks, 1u, a.batch), 128, 0, stream, a);
+                hipLaunchKernelGGL((bf16_gemv_coalesced_kernel<4u, 1u>), dim3(n_blocks, 1u, a.batch), 128, 0, stream, a);
             } else {
-                hipLaunchKernelGGL(bf16_gemv_coalesced_kernel<1u>, dim3(n_blocks, 1u, a.batch), 32, 0, stream, a);
+                hipLaunchKernelGGL((bf16_gemv_coalesced_kernel<1u, 1u>), dim3(n_blocks, 1u, a.batch), 32, 0, stream, a);
+            }
+            return;
+        }
+        if (a.M <= 32u && coalesced_ok) {
+            if (parts == 4u) {
+                hipLaunchKernelGGL((bf16_gemv_coalesced_kernel<4u, 2u>), dim3(n_blocks, 1u, a.batch), 128, 0, stream, a);
+            } else {
+                hipLaunchKernelGGL((bf16_gemv_coalesced_kernel<1u, 2u>), dim3(n_blocks, 1u, a.batch), 32, 0, stream, a);
             }
             return;
         }
@@ -1850,6 +1872,17 @@ __global__ void dfly_reuse_indices_kernel(
     out[static_cast<size_t>(q) * width + i] = p >= 0 ? p : -1;
 }
 
+/** Writes `silu(gate + gate_h) * (up + up_h)` over the gate half of each `[gate, up]` row. */
+__global__ void dfly_swiglu_add_kernel(Bf16* act, const Bf16* gate_h, const Bf16* up_h, uint32_t inter) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= inter) return;
+    const size_t b = static_cast<size_t>(blockIdx.y);
+    Bf16* row = act + b * 2u * inter;
+    const float g = bf16_at(row + i) + bf16_at(gate_h + b * inter + i);
+    const float u = bf16_at(row + inter + i) + bf16_at(up_h + b * inter + i);
+    row[i] = __float2bfloat16(g * sigmoid(g) * u);
+}
+
 /** Writes `silu(gate) * up` over the gate half of each `[gate, up]` row. */
 __global__ void dfly_swiglu_kernel(Bf16* act, uint32_t inter) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2149,6 +2182,8 @@ void launch_hy4_mla_absorb_q(
             row_stride, head_stride, kv_rank);
     } else if (T <= 16u) {
         absorb(mla_absorb_kernel<1u>, 16u);
+    } else if (T <= 32u) {
+        absorb(mla_absorb_kernel<2u>, 32u);
     } else {
         absorb(mla_absorb_kernel<4u>, 64u);
     }
@@ -2298,6 +2333,52 @@ void launch_hy4_dfly_attn_reuse(
     a.n_keys = static_cast<uint32_t>(max_keys);
     a.Q = static_cast<uint32_t>(Q);
     launch_attention(a, sink, scores_floats, softmax_scale, stream);
+}
+
+void launch_hy4_dfly_logit_correction_prep(
+    const Bf16* slot_hidden, const Bf16* hidden_norm, const Bf16* gate_w, const Bf16* up_w, Bf16* normed, Bf16* gate_h, Bf16* up_h,
+    int N, int H, int inter, float eps, hipStream_t stream) {
+    if (N == 0) return;
+    const uint32_t n = static_cast<uint32_t>(N);
+    const uint32_t h = static_cast<uint32_t>(H);
+    const uint32_t width = static_cast<uint32_t>(inter);
+    launch_rmsnorm(slot_hidden, hidden_norm, normed, n, h, h, h, eps, stream);
+    GemmArgs a = gemm_args(normed, gate_w, n, width, h);
+    a.ldw = 2u * h;
+    a.y_bf16 = gate_h;
+    launch_gemm<Bf16, Bf16>(a, stream);
+    a.w = up_w;
+    a.y_bf16 = up_h;
+    launch_gemm<Bf16, Bf16>(a, stream);
+}
+
+void launch_hy4_dfly_logit_correction_step(
+    const Bf16* prev_embed, const Bf16* embed_norm, const Bf16* gate_w, const Bf16* up_w, const Bf16* down_w, const Bf16* out_w,
+    const Bf16* gate_h, const Bf16* up_h, float slot_scale, Bf16* normed, Bf16* act, Bf16* low, float* logits, int B, int H,
+    int inter, int rank, int V, float eps, hipStream_t stream) {
+    if (B == 0) return;
+    const uint32_t b = static_cast<uint32_t>(B);
+    const uint32_t h = static_cast<uint32_t>(H);
+    const uint32_t width = static_cast<uint32_t>(inter);
+    launch_rmsnorm(prev_embed, embed_norm, normed, b, h, h, h, eps, stream);
+    GemmArgs a = gemm_args(normed, gate_w + h, b, width, h);
+    a.ldw = 2u * h;
+    a.ldy = 2u * width;
+    a.y_bf16 = act;
+    launch_gemm<Bf16, Bf16>(a, stream);
+    a.w = up_w + h;
+    a.y_bf16 = act + width;
+    launch_gemm<Bf16, Bf16>(a, stream);
+    hipLaunchKernelGGL(dfly_swiglu_add_kernel, dim3(blocks_of(width, 256u), b), 256, 0, stream, act, gate_h, up_h, width);
+    GemmArgs down = gemm_args(act, down_w, b, static_cast<uint32_t>(rank), width);
+    down.ldx = 2u * width;
+    down.scale = slot_scale;
+    down.y_bf16 = low;
+    launch_gemm<Bf16, Bf16>(down, stream);
+    GemmArgs out = gemm_args(low, out_w, b, static_cast<uint32_t>(V), static_cast<uint32_t>(rank));
+    out.add = logits;
+    out.y_f32 = logits;
+    launch_gemm<Bf16, Bf16>(out, stream);
 }
 
 void launch_hy4_dfly_logit_correction(

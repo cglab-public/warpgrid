@@ -1171,6 +1171,89 @@ void test_decode_non_hy4_shapes_bit_parity() {
     }
 }
 
+void test_packed_verify_rows_20_24_bit_parity() {
+    {
+        const int max_t = 24, N = 512, K = 640;
+        In x(normal(static_cast<size_t>(max_t) * K, 1.0f)), w(normal(static_cast<size_t>(N) * K, 0.2f));
+        Buf<float> one(static_cast<size_t>(max_t) * N);
+        for (int t = 0; t < max_t; ++t) {
+            launch_hy4_linear(x.d.d + static_cast<size_t>(t) * K, w.d.d, nullptr, nullptr, one.d + static_cast<size_t>(t) * N, 1, N, K, nullptr);
+        }
+        const std::vector<float> ref_one = one.get();
+        bool same = true;
+        for (int T : {17, 20, 24}) {
+            Buf<float> y(static_cast<size_t>(T) * N);
+            launch_hy4_linear(x.d.d, w.d.d, nullptr, nullptr, y.d, T, N, K, nullptr);
+            const std::vector<float> got = y.get();
+            same = same && std::equal(got.begin(), got.end(), ref_one.begin());
+        }
+        check("hy4_linear_rows_20_24_have_same_bits_as_single_row", same);
+    }
+    {
+        const uint32_t max_t = 24u, N = 3072u, K = 512u;
+        FitqMatrix m(1035u, N, K, 0.01f, 0.05f);
+        In x(normal(static_cast<size_t>(max_t) * K, 1.0f));
+        Buf<uint32_t> streams(m.streams);
+        Buf<uint16_t> srow(m.srow);
+        Buf<float> rot(static_cast<size_t>(max_t) * hy4_padded_row(K));
+        Buf<Bf16> one(static_cast<size_t>(max_t) * N);
+        for (uint32_t t = 0u; t < max_t; ++t) {
+            launch_hy4_fitq2_linear(
+                x.d.d + static_cast<size_t>(t) * K, streams.d, srow.d, nullptr, rot.d, one.d + static_cast<size_t>(t) * N, nullptr, 1u, N, K,
+                1035u, m.code.unit_f32(), m.code.centre, 128u, false, nullptr);
+        }
+        const std::vector<Bf16> ref_one = one.get();
+        bool same = true;
+        for (uint32_t T : {17u, 20u, 24u}) {
+            Buf<Bf16> y(static_cast<size_t>(T) * N);
+            launch_hy4_fitq2_linear(
+                x.d.d, streams.d, srow.d, nullptr, rot.d, y.d, nullptr, T, N, K, 1035u, m.code.unit_f32(), m.code.centre, 128u, false, nullptr);
+            const std::vector<Bf16> got = y.get();
+            same = same && std::memcmp(got.data(), ref_one.data(), got.size() * sizeof(Bf16)) == 0;
+        }
+        check("hy4_fitq2_linear_rows_20_24_have_same_bits_as_single_row", same);
+    }
+    {
+        Hy4MlaDims dims;
+        dims.heads = 4;
+        dims.qk_nope = 192;
+        dims.rope_dim = 64;
+        dims.v_dim = 256;
+        dims.kv_rank = 512;
+        const int max_t = 20;
+        const size_t qk = static_cast<size_t>(dims.qk_nope + dims.rope_dim);
+        const size_t stride = static_cast<size_t>(dims.kv_rank + dims.rope_dim);
+        const size_t lat_row = static_cast<size_t>(dims.heads) * dims.kv_rank;
+        const size_t v_row = static_cast<size_t>(dims.heads) * dims.v_dim;
+        In q_b(normal(static_cast<size_t>(max_t) * dims.heads * qk, 1.0f));
+        In kv_b(normal(static_cast<size_t>(dims.heads) * (dims.qk_nope + dims.v_dim) * dims.kv_rank, 0.05f));
+        In lat(normal(static_cast<size_t>(max_t) * lat_row, 1.0f));
+        In gate(normal(static_cast<size_t>(max_t) * v_row, 1.0f));
+        std::vector<int32_t> pos(max_t), slot(max_t, 0);
+        for (int t = 0; t < max_t; ++t) pos[t] = 10 + t;
+        RowSet rows(pos, slot);
+        Buf<Bf16> q_one(static_cast<size_t>(max_t) * dims.heads * stride);
+        Buf<Bf16> v_one(static_cast<size_t>(max_t) * v_row);
+        for (int t = 0; t < max_t; ++t) {
+            RowSet one_row({pos[t]}, {0});
+            launch_hy4_mla_absorb_q(
+                q_b.d.d + static_cast<size_t>(t) * dims.heads * qk, kv_b.d.d, q_one.d + static_cast<size_t>(t) * dims.heads * stride,
+                one_row.view(), dims, nullptr);
+            launch_hy4_mla_unabsorb_v_gate(
+                lat.d.d + static_cast<size_t>(t) * lat_row, kv_b.d.d, gate.d.d + static_cast<size_t>(t) * v_row,
+                v_one.d + static_cast<size_t>(t) * v_row, 1, dims, nullptr);
+        }
+        Buf<Bf16> q_batch(q_one.n), v_batch(v_one.n);
+        launch_hy4_mla_absorb_q(q_b.d.d, kv_b.d.d, q_batch.d, rows.view(), dims, nullptr);
+        launch_hy4_mla_unabsorb_v_gate(lat.d.d, kv_b.d.d, gate.d.d, v_batch.d, max_t, dims, nullptr);
+        const auto q1 = q_one.get(), qb = q_batch.get();
+        const auto v1 = v_one.get(), vb = v_batch.get();
+        check("hy4_mla_rows_20_have_same_bits_as_single_row",
+              std::memcmp(q1.data(), qb.data(), q1.size() * sizeof(Bf16)) == 0 &&
+              std::memcmp(v1.data(), vb.data(), v1.size() * sizeof(Bf16)) == 0);
+    }
+}
+
 }
 
 int main() {
@@ -1180,6 +1263,7 @@ int main() {
     test_linear();
     test_ihc_pre_post_head();
     test_decode_non_hy4_shapes_bit_parity();
+    test_packed_verify_rows_20_24_bit_parity();
     test_engram_lookup();
     test_engram_gate_add();
     test_engram_gate_golden_and_nan();

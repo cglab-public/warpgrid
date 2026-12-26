@@ -110,8 +110,7 @@ __global__ __launch_bounds__(256) void rotate_rows_fp16_kernel(
  */
 template <typename Decoder, uint32_t kBlocks, uint32_t kColumns, uint32_t kParts, bool kShared>
 __global__ __launch_bounds__(kShared ? kParts * 32 : 32) void fitq2_rows_kernel(const RowsArgs a) {
-    static_assert(!kShared || kColumns == 1u);
-    __shared__ float part[kShared ? kParts : 1u][kShared ? 16u * kBlocks : 1u][16];
+    __shared__ float part[kShared ? kParts : 1u][kShared ? kColumns : 1u][kShared ? 16u * kBlocks : 1u][16];
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5u;
     const uint32_t row = lane & 15u;
@@ -158,18 +157,24 @@ __global__ __launch_bounds__(kShared ? kParts * 32 : 32) void fitq2_rows_kernel(
     }
     if constexpr (kShared) {
 #pragma unroll
-        for (uint32_t b = 0u; b < kBlocks; ++b) {
+        for (uint32_t j = 0u; j < kColumns; ++j) {
 #pragma unroll
-            for (uint32_t e = 0u; e < 8u; ++e) part[wave][16u * b + 2u * e + half][row] = acc[b][0][e];
+            for (uint32_t b = 0u; b < kBlocks; ++b) {
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) part[wave][j][16u * b + 2u * e + half][row] = acc[b][j][e];
+            }
         }
         __syncthreads();
         if (wave != 0u) return;
 #pragma unroll
-        for (uint32_t b = 0u; b < kBlocks; ++b) {
+        for (uint32_t j = 0u; j < kColumns; ++j) {
 #pragma unroll
-            for (uint32_t e = 0u; e < 8u; ++e) {
+            for (uint32_t b = 0u; b < kBlocks; ++b) {
 #pragma unroll
-                for (uint32_t s = 0u; s < kParts; ++s) sum[b][0][e] += part[s][16u * b + 2u * e + half][row];
+                for (uint32_t e = 0u; e < 8u; ++e) {
+#pragma unroll
+                    for (uint32_t s = 0u; s < kParts; ++s) sum[b][j][e] += part[s][j][16u * b + 2u * e + half][row];
+                }
             }
         }
     } else {
@@ -358,7 +363,7 @@ void launch_fp16_rows(
     if (groups == 1u) {
         hipLaunchKernelGGL(
             rotate_rows_fp16_kernel<false>, dim3(1u, T), 256, 0, stream, x, signs, y.rows, y.scale, K, ldx, y.ld, rotate);
-    } else if (T <= 16u && K <= 16384u) {
+    } else if (T <= 32u && K <= 16384u) {
         hipLaunchKernelGGL(
             rotate_rows_fp16_fused_kernel, dim3(T), 256, 0, stream, x, signs, y.rows, y.scale, K, ldx, y.ld, rotate);
     } else {
@@ -378,18 +383,26 @@ void launch_shared_rows(const RowsArgs& a, hipStream_t stream) {
 
 template <typename Decoder, uint32_t kParts>
 void launch_parts(const RowsArgs& a, hipStream_t stream) {
+    constexpr bool kSplit = kParts > 1u;
     if (a.M > 128u && (a.N & 63u) == 0u) {
         launch_shared_rows<Decoder, 8u, 2u, 4u, kParts>(a, stream);
     } else if (a.M > 32u && (a.N & 63u) == 0u) {
         launch_shared_rows<Decoder, 4u, 2u, 4u, kParts>(a, stream);
-    } else if (a.M > 16u && (a.N & 63u) == 0u) {
-        hipLaunchKernelGGL(
-            (fitq2_rows_kernel<Decoder, 2u, 4u, kParts, false>), dim3(a.N >> 6u, (a.M + 31u) >> 5u), 32, 0, stream, a);
-    } else if (a.M > 16u) {
+    } else if (a.M > 32u) {
         hipLaunchKernelGGL(
             (fitq2_rows_kernel<Decoder, 2u, 1u, kParts, false>), dim3(a.N >> 4u, (a.M + 31u) >> 5u), 32, 0, stream, a);
+    } else if (a.M > 16u) {
+        if constexpr (kParts <= 4u) {
+            if ((a.N & 31u) == 0u) {
+                hipLaunchKernelGGL((fitq2_rows_kernel<Decoder, 2u, 2u, kParts, kSplit>), dim3(a.N >> 5u), kParts * 32u, 0, stream, a);
+                return;
+            }
+        }
+        hipLaunchKernelGGL((fitq2_rows_kernel<Decoder, 2u, 1u, kParts, kSplit>), dim3(a.N >> 4u), kParts * 32u, 0, stream, a);
+    } else if ((a.N & 31u) == 0u) {
+        hipLaunchKernelGGL((fitq2_rows_kernel<Decoder, 1u, 2u, kParts, kSplit>), dim3(a.N >> 5u), kParts * 32u, 0, stream, a);
     } else {
-        hipLaunchKernelGGL((fitq2_rows_kernel<Decoder, 1u, 1u, kParts, true>), dim3(a.N >> 4u), kParts * 32u, 0, stream, a);
+        hipLaunchKernelGGL((fitq2_rows_kernel<Decoder, 1u, 1u, kParts, kSplit>), dim3(a.N >> 4u), kParts * 32u, 0, stream, a);
     }
 }
 
@@ -399,7 +412,7 @@ void launch_rows(const RowsArgs& a, hipStream_t stream) {
         launch_parts<Decoder, 1u>(a, stream);
     } else if (a.N >= 6144u) {
         launch_parts<Decoder, 2u>(a, stream);
-    } else if (a.N >= 2560u) {
+    } else if (a.N >= 2560u && a.K < 8192u) {
         launch_parts<Decoder, 4u>(a, stream);
     } else {
         launch_parts<Decoder, 8u>(a, stream);
@@ -696,7 +709,7 @@ __global__ __launch_bounds__(32) void fitq2_expert_kernel(const ExpertArgs a) {
     }
 }
 
-uint32_t expert_tile_rows(uint32_t T) { return T > 256u ? 64u : (T > 16u ? 32u : 16u); }
+uint32_t expert_tile_rows(uint32_t T) { return T > 256u ? 64u : (T > 32u ? 32u : 16u); }
 
 template <bool kDown, uint32_t kBlocks, uint32_t kColumns>
 void launch_expert_tiles(const ExpertArgs& a, uint32_t max_tiles, hipStream_t stream) {
@@ -712,8 +725,18 @@ void launch_expert_rows(const ExpertArgs& a, uint32_t max_tiles, uint32_t tile_r
         launch_expert_tiles<kDown, 4u, 4u>(a, max_tiles, stream);
     } else if (tile_rows == 32u) {
         launch_expert_tiles<kDown, 2u, 8u>(a, max_tiles, stream);
+    } else if constexpr (kDown) {
+        if (max_tiles >= 32u) {
+            launch_expert_tiles<true, 1u, 4u>(a, max_tiles, stream);
+        } else {
+            launch_expert_tiles<true, 1u, 2u>(a, max_tiles, stream);
+        }
     } else {
-        launch_expert_tiles<kDown, 1u, kDown ? 2u : 4u>(a, max_tiles, stream);
+        if (max_tiles >= 32u && (a.N % 48u) == 0u) {
+            launch_expert_tiles<false, 1u, 6u>(a, max_tiles, stream);
+        } else {
+            launch_expert_tiles<false, 1u, 4u>(a, max_tiles, stream);
+        }
     }
 }
 
@@ -896,7 +919,7 @@ void launch_hy4_fitq2_latent_moe_bf16(
     a.K = inter;
     launch_expert_rows<true>(a, max_tiles, rows, stream);
     stage("moe_down");
-    if (out_rot != nullptr && T <= 16u) {
+    if (out_rot != nullptr && T <= 32u) {
         const PackedRows out_rows = packed_rows(out_rot, T, D);
         hipLaunchKernelGGL(
             expert_sum_rotate_fp16_kernel, dim3(T), 256, 0, stream, routed, ids, weights, out_isigns, out_rows.rows, out_rows.scale,
