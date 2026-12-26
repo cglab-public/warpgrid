@@ -3859,6 +3859,26 @@ void NemoChonkModel::execute_set_slot_block_table_local(int slot_id, const int32
         throw std::runtime_error("NemoChonk slot block table exceeds device table stride");
     }
     if (blocks && num_blocks > 0) {
+        const int max_blocks_per_seq = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
+        if (num_blocks > max_blocks_per_seq) {
+            throw std::runtime_error("NemoChonk slot block table exceeds max_seq_len");
+        }
+        if (num_kv_blocks > 0) {
+            for (int i = 0; i < num_blocks; ++i) {
+                if (blocks[i] < 0 || blocks[i] >= num_kv_blocks) {
+                    throw std::runtime_error("NemoChonk slot block table entry " + std::to_string(blocks[i]) +
+                                             " outside the KV pool of " + std::to_string(num_kv_blocks));
+                }
+            }
+            std::vector<int32_t> sorted(blocks, blocks + num_blocks);
+            std::sort(sorted.begin(), sorted.end());
+            const auto dup = std::adjacent_find(sorted.begin(), sorted.end());
+            if (dup != sorted.end()) {
+                throw std::runtime_error("NemoChonk slot block table repeats pool block " + std::to_string(*dup));
+            }
+        }
+    }
+    if (blocks && num_blocks > 0) {
         sl.block_table.assign(blocks, blocks + num_blocks);
     } else {
         sl.block_table.clear();
