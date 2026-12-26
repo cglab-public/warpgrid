@@ -584,6 +584,7 @@ public:
     bool dense_nvfp4_prequant = false;
     bool any_custom_gs_dense = false;
     bool tiered_moe_q3 = false;
+    bool has_expert_offload() const noexcept { return tiered_moe_q3 || stream_experts || tier_mgr.active(); }
     bool nvme_embed_active = false;
     bool nvme_ple_active = false;
     const uint8_t* embed_mmap_ptr = nullptr;

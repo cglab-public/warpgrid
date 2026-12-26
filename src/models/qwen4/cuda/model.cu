@@ -4,6 +4,7 @@
 #include "models/qwen4/cuda/model.hpp"
 #include "runtime_profile.hpp"
 #include "memory_budget.hpp"
+#include "storage_preflight.hpp"
 #include "metal/metal_smallbox.hpp"
 #include <algorithm>
 #include <atomic>
@@ -1011,7 +1012,11 @@ void Qwen4Model::run_ple_ngram_lookup_single(const Qwen4PLEWeights& ple, const i
         return;
     }
     if (ple.offload) {
-        if (!ple.offload->lookup_and_dequant_to_bf16(
+        if (ple.offload->has_async_stage_for(slot_id, T)) {
+            if (!ple.offload->finish_async_stage_and_upload(slot_id, 0, d_ple_emb, stream)) {
+                throw std::runtime_error("run_ple_ngram_lookup_single: PLE async finish failed");
+            }
+        } else if (!ple.offload->lookup_and_dequant_to_bf16(
                 h_tokens, T, cfg.eos_token_id, hist.data(), slot_id, 0, d_ple_emb, stream)) {
             throw std::runtime_error("run_ple_ngram_lookup_single: PLE offload lookup failed");
         }
@@ -2243,7 +2248,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                         vram_total_gib, max_slots);
                 max_slots = 1;
             }
-            const int default_chunk_cap = tiered_moe_q3 ? 1024 : 256;
+            const int default_chunk_cap = (tiered_moe_q3 && vram_total_gib >= 5.5 &&
+                                           (kv_dtype == KvDtype::FP8 || head_screen_offload))
+                                              ? 2048
+                                              : (tiered_moe_q3 ? 1024 : 256);
             if (!max_chunk_explicit && max_batch_tokens > default_chunk_cap) {
                 fprintf(stderr, "[warpgrid-qwen4-tier] Small GPU (%.1f GiB VRAM): clamping default --max-chunk %d -> %d (pass --max-chunk to override)\n",
                         vram_total_gib, max_batch_tokens, default_chunk_cap);
@@ -3288,59 +3296,103 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     d_mixed        = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * D));
     d_sub_out      = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * D));
 
-    d_ple_emb      = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * cfg.ple_embed_dim));
-    d_ple_key      = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * hc_D));
-    d_ple_val      = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * D));
-    d_ple_qnorm    = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * hc_D));
-    d_ple_gv       = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * hc_D));
-    d_ple_gv_norm  = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * hc_D));
-
-    d_lin_qkvz     = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * (lin_conv_dim + cfg.linear_num_value_heads * cfg.linear_value_head_dim)));
-    d_lin_qkv      = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * lin_conv_dim));
-    d_lin_qkv_conv = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * lin_conv_dim));
-    d_lin_z        = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * cfg.linear_num_value_heads * cfg.linear_value_head_dim));
-    d_lin_ab       = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * 2 * cfg.linear_num_value_heads));
-    d_lin_a        = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * cfg.linear_num_value_heads));
-    d_lin_b        = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * cfg.linear_num_value_heads));
-    d_lin_out      = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * cfg.linear_num_value_heads * cfg.linear_value_head_dim));
-    {
-        size_t dn_chunks = std::max<size_t>(1, T / 64);
-        size_t dn_TD = (size_t)lin_vh_loc * T * cfg.linear_value_head_dim;
-        size_t dn_CC = (size_t)lin_vh_loc * dn_chunks * 64 * 64;
-        d_dn_Q      = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * dn_TD));
-        d_dn_K      = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * dn_TD));
-        d_dn_Qs     = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * dn_TD));
-        d_dn_Ks     = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * dn_TD));
-        d_dn_Kbg    = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * dn_TD));
-        d_dn_Vb     = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * dn_TD));
-        d_dn_S_bf16 = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)lin_vh_loc * 128 * 128));
-        d_dn_A      = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * dn_CC));
-        d_dn_M      = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * dn_CC));
-        d_dn_Twy    = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * dn_CC));
-        d_dn_M_bf16 = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * dn_CC));
-        d_dn_G      = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * (size_t)lin_vh_loc * T));
-        d_dn_Glast  = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * (size_t)lin_vh_loc * dn_chunks));
-        d_dn_beta   = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * (size_t)lin_vh_loc * T));
-    }
-
+    // Mutually exclusive stage scratch arena: PLE, Linear/DeltaNet, and FullAttn/QSA never overlap
+    // in time on `stream`. Aliasing them onto one 256B-aligned VRAM arena reclaims ~256 MiB at chunk=2048
+    // (plus 128 MiB by skipping unused MoE sort buffers in 3-tier mode) for resident MoE expert slots.
+    auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+    size_t dn_chunks = std::max<size_t>(1, (size_t)T / 64);
+    size_t dn_TD = (size_t)lin_vh_loc * (size_t)T * (size_t)cfg.linear_value_head_dim;
+    size_t dn_CC = (size_t)lin_vh_loc * dn_chunks * 64 * 64;
     int q_dim = cfg.num_attention_heads * cfg.head_dim;
     int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
     int idx_qk_dim = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
     int idx_q_dim = cfg.indexer_n_heads * cfg.indexer_head_dim;
     int grp_budget = std::min(max_groups, cfg.indexer_budget / cfg.indexer_compress_ratio);
 
-    d_attn_qproj   = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * q_dim * 2));
-    d_attn_q       = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * q_dim));
-    d_attn_gate    = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * q_dim));
-    d_attn_k       = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * kv_dim));
-    d_attn_v       = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * kv_dim));
+    const size_t ple_arena_bytes =
+        align256(sizeof(__nv_bfloat16) * (size_t)T * cfg.ple_embed_dim) +
+        align256(sizeof(__nv_bfloat16) * (size_t)T * hc_D) * 4ULL +
+        align256(sizeof(__nv_bfloat16) * (size_t)T * D);
+
+    const size_t lin_arena_bytes =
+        align256(sizeof(__nv_bfloat16) * (size_t)T * (lin_conv_dim + cfg.linear_num_value_heads * cfg.linear_value_head_dim)) +
+        align256(sizeof(__nv_bfloat16) * (size_t)T * lin_conv_dim) * 2ULL +
+        align256(sizeof(__nv_bfloat16) * (size_t)T * cfg.linear_num_value_heads * cfg.linear_value_head_dim) * 2ULL +
+        align256(sizeof(__nv_bfloat16) * (size_t)T * 2 * cfg.linear_num_value_heads) +
+        align256(sizeof(__nv_bfloat16) * (size_t)T * cfg.linear_num_value_heads) * 2ULL +
+        align256(sizeof(__nv_bfloat16) * dn_TD) * 6ULL +
+        align256(sizeof(__nv_bfloat16) * (size_t)lin_vh_loc * 128 * 128) +
+        align256(sizeof(float) * dn_CC) * 2ULL +
+        align256(sizeof(__nv_bfloat16) * dn_CC) * 2ULL +
+        align256(sizeof(float) * (size_t)lin_vh_loc * (size_t)T) * 2ULL +
+        align256(sizeof(float) * (size_t)lin_vh_loc * dn_chunks);
+
+    const size_t full_arena_bytes =
+        align256(sizeof(__nv_bfloat16) * (size_t)T * q_dim * 2) +
+        align256(sizeof(__nv_bfloat16) * (size_t)T * q_dim) * 3ULL +
+        align256(sizeof(__nv_bfloat16) * (size_t)T * kv_dim) * 2ULL +
+        align256(sizeof(__nv_bfloat16) * (size_t)T * idx_qk_dim) +
+        align256(sizeof(__nv_bfloat16) * (size_t)T * idx_q_dim) +
+        align256(sizeof(float) * (size_t)T * max_groups) +
+        align256(sizeof(int32_t) * (size_t)T * grp_budget);
+
+    const size_t stage_arena_bytes = std::max({ple_arena_bytes, lin_arena_bytes, full_arena_bytes});
+    uint8_t* stage_arena = reinterpret_cast<uint8_t*>(gpu_alloc(stage_arena_bytes));
+    auto carve = [&](size_t& off, size_t bytes) -> void* {
+        void* p = stage_arena + off;
+        off += align256(bytes);
+        return p;
+    };
+
+    {
+        size_t off = 0;
+        d_ple_emb      = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * cfg.ple_embed_dim));
+        d_ple_key      = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * hc_D));
+        d_ple_val      = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * D));
+        d_ple_qnorm    = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * hc_D));
+        d_ple_gv       = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * hc_D));
+        d_ple_gv_norm  = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * hc_D));
+    }
+    {
+        size_t off = 0;
+        d_lin_qkvz     = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * (lin_conv_dim + cfg.linear_num_value_heads * cfg.linear_value_head_dim)));
+        d_lin_qkv      = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * lin_conv_dim));
+        d_lin_qkv_conv = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * lin_conv_dim));
+        d_lin_z        = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * cfg.linear_num_value_heads * cfg.linear_value_head_dim));
+        d_lin_ab       = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * 2 * cfg.linear_num_value_heads));
+        d_lin_a        = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * cfg.linear_num_value_heads));
+        d_lin_b        = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * cfg.linear_num_value_heads));
+        d_lin_out      = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * cfg.linear_num_value_heads * cfg.linear_value_head_dim));
+        d_dn_Q         = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * dn_TD));
+        d_dn_K         = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * dn_TD));
+        d_dn_Qs        = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * dn_TD));
+        d_dn_Ks        = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * dn_TD));
+        d_dn_Kbg       = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * dn_TD));
+        d_dn_Vb        = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * dn_TD));
+        d_dn_S_bf16    = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)lin_vh_loc * 128 * 128));
+        d_dn_A         = reinterpret_cast<float*>(carve(off, sizeof(float) * dn_CC));
+        d_dn_M         = reinterpret_cast<float*>(carve(off, sizeof(float) * dn_CC));
+        d_dn_Twy       = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * dn_CC));
+        d_dn_M_bf16    = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * dn_CC));
+        d_dn_G         = reinterpret_cast<float*>(carve(off, sizeof(float) * (size_t)lin_vh_loc * (size_t)T));
+        d_dn_Glast     = reinterpret_cast<float*>(carve(off, sizeof(float) * (size_t)lin_vh_loc * dn_chunks));
+        d_dn_beta      = reinterpret_cast<float*>(carve(off, sizeof(float) * (size_t)lin_vh_loc * (size_t)T));
+    }
+    {
+        size_t off = 0;
+        d_attn_qproj   = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * q_dim * 2));
+        d_attn_q       = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * q_dim));
+        d_attn_gate    = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * q_dim));
+        d_attn_k       = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * kv_dim));
+        d_attn_v       = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * kv_dim));
+        d_attn_out     = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * q_dim));
+        d_idx_qk       = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * idx_qk_dim));
+        d_idx_q        = reinterpret_cast<__nv_bfloat16*>(carve(off, sizeof(__nv_bfloat16) * (size_t)T * idx_q_dim));
+        d_qsa_scores   = reinterpret_cast<float*>(carve(off, sizeof(float) * (size_t)T * max_groups));
+        d_qsa_sel      = reinterpret_cast<int32_t*>(carve(off, sizeof(int32_t) * (size_t)T * grp_budget));
+    }
     d_attn_kv      = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * 2 * kv_dim));
     d_attn_qkvi    = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (q_dim * 2 + 2 * kv_dim + idx_qk_dim)));
-    d_attn_out     = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * q_dim));
-    d_idx_qk       = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * idx_qk_dim));
-    d_idx_q        = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * idx_q_dim));
-    d_qsa_scores   = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * T * max_groups));
-    d_qsa_sel      = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * T * grp_budget));
     max_batch_logits = std::max(8, max_slots * 8);
     d_attn_part_o  = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * (size_t)max_batch_logits * cfg.num_attention_heads * 8 * cfg.head_dim));
     d_attn_part_ml = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * (size_t)max_batch_logits * cfg.num_attention_heads * 8 * 2));
@@ -3353,8 +3405,17 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     d_moe_exp_cursors = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * E));
     d_moe_sorted_tk   = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * T * cfg.num_experts_per_tok));
     d_moe_tk_to_sorted= reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * T * cfg.num_experts_per_tok));
-    d_moe_x_sorted    = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)T * cfg.num_experts_per_tok * D));
-    d_moe_down_sorted = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)T * cfg.num_experts_per_tok * D));
+    const size_t moe_sort_bytes = sizeof(__nv_bfloat16) * (size_t)T * cfg.num_experts_per_tok * D;
+    const bool need_moe_sort_bufs = (!tiered_moe_q3 || stream_experts);
+    d_moe_x_sorted    = need_moe_sort_bufs ? reinterpret_cast<__nv_bfloat16*>(gpu_alloc(moe_sort_bytes)) : nullptr;
+    d_moe_down_sorted = need_moe_sort_bufs ? reinterpret_cast<__nv_bfloat16*>(gpu_alloc(moe_sort_bytes)) : nullptr;
+    {
+        const size_t saved_bytes = (ple_arena_bytes + lin_arena_bytes + full_arena_bytes - stage_arena_bytes) +
+                                   (need_moe_sort_bufs ? 0ULL : (2ULL * moe_sort_bytes));
+        fprintf(stderr, "[warpgrid-qwen4] Stage scratch arena: %.1f MiB (reclaimed %.1f MiB VRAM for MoE slots at max_chunk=%zu)\n",
+                (double)stage_arena_bytes / (1024.0 * 1024.0),
+                (double)saved_bytes / (1024.0 * 1024.0), T);
+    }
     d_verify_argmax = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * max_batch_logits));
     d_moe_act       = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * cfg.num_experts_per_tok * inter));
     d_shared_gate_up= reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * 2 * cfg.shared_expert_intermediate_size));
@@ -3833,8 +3894,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                                          std::to_string(min_slots) + " slots");
             }
         } else {
-            size_t avail_usable = (mem_avail > 8ULL * 1024 * 1024 * 1024)
-                ? (mem_avail - 8ULL * 1024 * 1024 * 1024) : 0;
+            const size_t auto_ram_headroom = static_cast<size_t>(
+                std::max(4.0, hicache_headroom_gb) * 1024.0 * 1024.0 * 1024.0);
+            size_t avail_usable = (mem_avail > auto_ram_headroom)
+                ? (mem_avail - auto_ram_headroom) : 0;
             num_ram_slots = ink::expert_slot_count(avail_usable, layout.slot_stride, total_experts);
             if (num_ram_slots < min_slots) {
                 if (ink::expert_slot_count(mem_avail, layout.slot_stride, min_slots) < min_slots) {
@@ -3877,11 +3940,12 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         fprintf(stderr,
                 "[warpgrid-qwen4] 3-Tier Q3 MoE pool ready (GPU-direct L2-hot TC + 2-bank async H2D): "
                 "VRAM=%d slots (%.2f GiB, soft_pin=%dL, bypass=%d), "
-                "RAM=%d slots (%.2f GiB, preload=%s, mem_avail=%.2f GiB), NVMe=%d experts (%.2f GiB), "
+                "RAM=%d slots (%.2f GiB, preload=%s, dma=%s, mem_avail=%.2f GiB), NVMe=%d experts (%.2f GiB), "
                 "max_chunk=%d, moe_tc=%s(thresh=%d), cpu_miss=%s\n",
                 num_vram_slots, vram_gib, moe_tier_pool.telemetry().soft_pin_layers,
                 moe_tier_pool.telemetry().decode_bypass_slots,
                 num_ram_slots, ram_gib, preload_all_ram ? "on" : "off",
+                moe_tier_pool.ram_pool_pinned() ? "direct" : "staged",
                 (double)mem_avail / (1024.0 * 1024.0 * 1024.0),
                 total_experts, nvme_gib, max_batch_tokens, moe_tc_name, moe_tc_thresh,
                 hybrid_cpu_miss ? "on" : "off");
@@ -3920,6 +3984,11 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         hc_req.prefix_cache_env = prefix_cache_env;
         hc_req.prefix_gb_env_set = prefix_gb_env_set;
         hc_req.prefix_gb_env = prefix_gb_env;
+        if (nvme_ple_active) {
+            hc_req.nvme_offload_gib = 19.3;
+            auto st_info = ink::storage::probe_storage_volume(model_dir);
+            hc_req.nvme_hmb_suspected = st_info.dram_less_suspected;
+        }
         HiCachePlan hc_plan = compute_hicache_plan(hc_req);
         if (hc_plan.enabled) {
             allocate_prefix_cache_pools(hc_plan);
@@ -6148,6 +6217,21 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
         launch_vision_scatter_embeds(d_embed, sl.d_vis_embeds, sl.d_vis_pos, sl.vis_count, start_pos, T, D, stream);
     }
     launch_qwen4_repeat_hc(d_embed, d_hyper, T, hc, D, stream);
+
+    // Overlap Layer 1 NVMe PLE n-gram lookup with Layer 0 GPU compute (100% lossless; worker touches host RAM only).
+    struct PleAsyncJoinGuard {
+        Qwen4PleOffload* offload = nullptr;
+        ~PleAsyncJoinGuard() {
+            if (offload) offload->cancel_async_stage();
+        }
+    } ple_async_guard{};
+    if (T >= 16 && !stream_experts && layers.size() > 1 &&
+        layers[1].ple.present && layers[1].ple.offload &&
+        slot_id >= 0 && slot_id < (int)h_ple_tok_hist.size()) {
+        layers[1].ple.offload->start_async_stage(
+            h_tokens, T, cfg.eos_token_id, h_ple_tok_hist[slot_id].data(), slot_id, 0);
+        ple_async_guard.offload = layers[1].ple.offload.get();
+    }
 
     auto sync_mark = [&](double& accum, cudaEvent_t ev0, cudaEvent_t ev1) {
         if (!profile_stages) return;

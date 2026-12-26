@@ -18613,6 +18613,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_hy4_flash_vision.inc"
 #include "test_hy4_flash_rocm_load.inc"
 #include "test_hy4_flash_metal_load.inc"
+#include "test_deterministic_perf.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -18796,6 +18797,9 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_vision_server_uses_the_model_image_rules", test_hy4_flash_vision_server_uses_the_model_image_rules);
     run_test("hy4_flash_metal_rejects_unsupported_sizes", test_hy4_flash_metal_rejects_unsupported_sizes);
     run_test("hy4_flash_metal_batch_draft_k_skips_multi_slot", test_hy4_flash_metal_batch_draft_k_skips_multi_slot);
+    run_test("hicache_page_cache_reserve_for_nvme_ple", test_hicache_page_cache_reserve_for_nvme_ple);
+    run_test("offload_prefill_checkpoints_and_reuse_tracker", test_offload_prefill_checkpoints_and_reuse_tracker);
+    run_test("auto_opt_rtx4050_smallbox_qwen4", test_auto_opt_rtx4050_smallbox_qwen4);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);

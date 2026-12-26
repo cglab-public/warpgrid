@@ -305,6 +305,11 @@ class OpenAIServer : public HttpServerBase {
         std::vector<int> slot_inplace_hwm(max_slots, 0);
         std::vector<int> slot_inplace_min_swa(max_slots, 0);
         RadixPrefixCache prefix_cache;
+        PrefixReuseTracker prefix_reuse_tracker;
+        bool offload_moe_mode = false;
+        if constexpr (requires(const ModelT& m) { m.has_expert_offload(); }) {
+            offload_moe_mode = model_.has_expert_offload();
+        }
         prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
         metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
                                  prefix_cache.total_blocks());
@@ -793,9 +798,14 @@ class OpenAIServer : public HttpServerBase {
                 r->cp_shared = (!use_inplace_cache && r->shared_checkpoint_pos > r->pos &&
                                 r->shared_checkpoint_pos <= cache_lim && r->shared_checkpoint_pos < plen)
                     ? r->shared_checkpoint_pos : 0;
+                const bool has_explicit_boundary = (r->cp_shared > 0) || (r->system_checkpoint_pos > r->pos);
+                const bool reuse_active = !offload_moe_mode ||
+                    prefix_reuse_tracker.observe_and_check_reuse(
+                        r->cache_keys, has_explicit_boundary, r->cached_tokens);
+                const int eff_num_snapshots = reuse_active ? model_.num_snapshots : 0;
                 r->cp_positions = !use_inplace_cache
                     ? plan_prefill_checkpoints(plen, cache_lim, r->pos, r->cp_shared, unhashed_images,
-                                               model_.num_snapshots, r->system_checkpoint_pos)
+                                               eff_num_snapshots, r->system_checkpoint_pos, offload_moe_mode)
                     : std::vector<int>{};
                 r->cp_idx = 0;
                 r->prefill_initialized = true;

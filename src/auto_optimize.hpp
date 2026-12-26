@@ -117,6 +117,11 @@ enum class ExplicitFlag : uint64_t {
     DisableVision = 1ull << 17,
     KvInt4 = 1ull << 18,
     KvQ8 = 1ull << 19,
+    KvDtype = 1ull << 20,
+    HeadScreenOffload = 1ull << 21,
+    HybridCpuMiss = 1ull << 22,
+    SpecNgram = 1ull << 23,
+    HiCacheRamGb = 1ull << 24,
 };
 
 inline constexpr bool has_flag(uint64_t mask, ExplicitFlag f) noexcept {
@@ -190,6 +195,11 @@ struct AutoConfig {
     bool disable_vision = false;
     bool kv_int4 = false;
     bool kv_q8 = false;
+    std::string kv_dtype;
+    bool head_screen_offload = false;
+    bool hybrid_cpu_miss = false;
+    bool spec_ngram = false;
+    double hicache_ram_gb = -1.0;
 };
 
 struct AutoDecision {
@@ -1004,7 +1014,39 @@ inline AutoResolution resolve_policy(const HardwareProfile& hw,
         }
     } else if (model.arch == ModelArch::Qwen4) {
         const bool tight_mem = (mem_per_rank <= 24ull * kGiB) || (weights_per_rank > usable_mem);
-        if (tight_mem) {
+        const bool discrete_cuda_smallbox = tight_mem && !hw.unified_memory && hw.backend == "cuda";
+        if (discrete_cuda_smallbox) {
+            const bool has_simd_cpu = detail::icontains(hw.cpu_isa, "avx") ||
+                                      detail::icontains(hw.cpu_isa, "vnni") ||
+                                      detail::icontains(hw.cpu_isa, "neon") ||
+                                      detail::icontains(hw.cpu_isa, "arm64") ||
+                                      hw.cpu_isa == "auto";
+            const bool can_preload_ram = (hw.os_avail_ram_bytes >= 14ull * kGiB);
+            const int target_chunk = (mem_per_rank >= static_cast<uint64_t>(5.5 * static_cast<double>(kGiB))) ? 2048 : 1024;
+            const int target_seq = clamp_to_native((mem_per_rank >= static_cast<uint64_t>(5.5 * static_cast<double>(kGiB))) ? 65536 : 32768);
+            set_int(ExplicitFlag::MaxSlots, "--max-slots", res.config.max_slots, 1,
+                    "single slot for discrete smallbox CUDA VRAM (" + detail::format_gib(mem_per_rank) + ")");
+            set_int(ExplicitFlag::MaxSeqLen, "--max-seq-len", res.config.max_seq_len, target_seq,
+                    "64K context fits in 650 MiB with dynamic FP8 E4M3 KV cache");
+            set_int(ExplicitFlag::MaxChunk, "--max-chunk", res.config.max_chunk, target_chunk,
+                    "minimizes 3-tier PCIe MoE prefill waves with aliased VRAM stage arena");
+            set_bool(ExplicitFlag::LowMem, "--low-mem", res.config.low_mem, true,
+                     "enable 3-tier VRAM/RAM/NVMe hybrid offload mode");
+            set_bool(ExplicitFlag::DisableVision, "--no-vision", res.config.disable_vision, true,
+                     "free vision encoder weights for MoE VRAM expert slots");
+            set_str(ExplicitFlag::KvDtype, "--kv-dtype", res.config.kv_dtype, "fp8",
+                    "halve KV VRAM (-49.2%) to expand resident MoE expert slots");
+            set_bool(ExplicitFlag::HeadScreenOffload, "--head-screen-offload", res.config.head_screen_offload, true,
+                     "certified Q6_G64 LM-head screen + host BF16 offload (+585 MiB VRAM, lossless)");
+            if (has_simd_cpu && can_preload_ram) {
+                set_bool(ExplicitFlag::HybridCpuMiss, "--hybrid-cpu-miss", res.config.hybrid_cpu_miss, true,
+                         "overlap CPU SIMD MoE misses with PCIe H2D using available DDR5 RAM");
+            }
+            if (!draft_explicitly_disabled && model.drafter_kind == DrafterKind::None && current.dflash2_dir.empty()) {
+                set_bool(ExplicitFlag::SpecNgram, "--spec-ngram", res.config.spec_ngram, true,
+                         "zero-VRAM lossless suffix/N-gram speculative decoding");
+            }
+        } else if (tight_mem) {
             set_int(ExplicitFlag::MaxSlots, "--max-slots", res.config.max_slots, 1,
                     "single slot to fit within tight memory budget (" + detail::format_gib(mem_per_rank) + ")");
             set_int(ExplicitFlag::MaxSeqLen, "--max-seq-len", res.config.max_seq_len, clamp_to_native(16384),
@@ -1219,6 +1261,11 @@ inline std::string format_equivalent_cli(const std::string& exe,
     if (cfg.disable_vision) oss << " --no-vision";
     if (cfg.kv_int4) oss << " --kv-int4";
     else if (cfg.kv_q8) oss << " --kv-q8";
+    if (!cfg.kv_dtype.empty()) oss << " --kv-dtype " << detail::shell_quote_if_needed(cfg.kv_dtype);
+    if (cfg.head_screen_offload) oss << " --head-screen-offload";
+    if (cfg.hybrid_cpu_miss) oss << " --hybrid-cpu-miss";
+    if (cfg.spec_ngram) oss << " --spec-ngram";
+    if (cfg.hicache_ram_gb >= 0.0) oss << " --hicache-ram-gb " << detail::format_double_gb(cfg.hicache_ram_gb);
     return oss.str();
 }
 

@@ -517,6 +517,8 @@ struct HiCacheBudgetRequest {
     int prefix_cache_env = -1;
     bool prefix_gb_env_set = false;
     double prefix_gb_env = 0.0;
+    double nvme_offload_gib = 0.0;
+    bool nvme_hmb_suspected = false;
 };
 
 struct HiCachePlan {
@@ -527,6 +529,7 @@ struct HiCachePlan {
     double budget_gib = 0.0;
     double kv_pool_gib = 0.0;
     double snap_pool_gib = 0.0;
+    double page_cache_reserve_gib = 0.0;
     std::string reason;
 };
 
@@ -611,10 +614,17 @@ inline HiCachePlan compute_hicache_plan(const HiCacheBudgetRequest& req) {
         : 4.0;
     double budget_gib = 0.0;
     const double safe_avail = std::max(0.0, req.host_mem_avail_gib - headroom);
+    double page_cache_reserve = 0.0;
+    if (eff_req_ram < 0.0 && std::isfinite(req.nvme_offload_gib) && req.nvme_offload_gib > 0.0) {
+        const double reserve_frac = req.nvme_hmb_suspected ? 0.30 : 0.15;
+        page_cache_reserve = std::min(req.nvme_offload_gib * reserve_frac, safe_avail * 0.45);
+    }
+    const double eff_safe_avail = std::max(0.0, safe_avail - page_cache_reserve);
+    plan.page_cache_reserve_gib = page_cache_reserve;
     if (eff_req_ram > 0.0) {
         budget_gib = std::min(std::min(eff_req_ram, kMaxCapGiB), safe_avail);
     } else {
-        budget_gib = std::min(safe_avail * 0.5, 4.0);
+        budget_gib = std::min(eff_safe_avail * 0.5, 4.0);
     }
 
     uint64_t min_blocks_bytes = 0;
