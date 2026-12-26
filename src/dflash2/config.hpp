@@ -247,7 +247,10 @@ inline int dflash2_kv_cap(bool is_sliding, int sliding_window, int max_seq_len) 
     if (is_sliding && sliding_window > 0) {
         return std::min(seq_cap, sliding_window + 8192);
     }
-    return std::min(seq_cap, 65536);
+    // A full-attention drafter layer must be able to cover the configured
+    // context. Capping it at 64K silently truncated long-context drafting
+    // while the server still advertised the full context window.
+    return seq_cap;
 }
 
 inline int dflash2_server_swa_window(const DFlash2Config& cfg) {
