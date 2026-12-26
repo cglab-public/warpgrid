@@ -2716,6 +2716,12 @@ struct Fitq2TrellisDecoder {
     }
 
     static inline void load_regs(device const uint* tw, uint lane, thread Regs& r) {
+        if (kTileWords == 40u && kCoarseWords == 16u && kFineBits == 3u) {
+            r.w0 = (lane < 16u) ? tw[lane] : 0u;
+            const uint sub = lane & 3u;
+            r.w1 = tw[16u + 3u * (lane >> 2u) + (sub < 3u ? sub : 0u)];
+            return;
+        }
         r.w0 = (kTileWords >= 32u || lane < kTileWords) ? tw[lane] : 0u;
         if (kTileWords == 48u && kCoarseWords == 16u && kFineBits == 4u) {
             r.w1 = (lane >= 16u) ? tw[16u + lane] : 0u;
@@ -2809,7 +2815,9 @@ struct Fitq2TrellisDecoder {
         } else if (kFineBits == 3u) {
             uint base = uint(c.fw_idx);
             uint sub = uint(c.sub);
-            uint u0 = get_word(r, base + (sub < 3u ? sub : 0u));
+            uint u0 = (kTileWords == 40u && kCoarseWords == 16u)
+                ? r.w1
+                : get_word(r, base + (sub < 3u ? sub : 0u));
             uint u1 = simd_shuffle(u0, ushort((uint(c.lane) - 2u) & 31u));
             uint u2 = simd_shuffle(u0, ushort((uint(c.lane) - 1u) & 31u));
             fv0 = (sub == 3u)

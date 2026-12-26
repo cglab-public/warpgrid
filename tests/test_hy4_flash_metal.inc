@@ -1683,6 +1683,287 @@ static void test_dfly_logit_correction_and_confidence_bf16() {
     EXPECT_TRUE(rel_l2(read_f32(b_conf, want_conf.size()), want_conf) < 1e-2);
 }
 
+/** Checks specialized expert-grouped decode MoE kernels against per-slot kernels and T=1 bit-invariance on non-Hy4.1 shapes. */
+static void test_moe_decode_grouped_sc_parity_and_row_invariance() {
+    Rng rng(91);
+    const uint32_t T = 5, K_top = 3, E = 7, D = 384, inter = 256;
+    const float limit = 10.0f;
+    const std::vector<const char*> dn_codes(E, "fq3");
+    const Fitq2Experts ex = make_experts(rng, D, inter, dn_codes);
+    const std::vector<int32_t> ids = {2, 0, 5, 0, 2, 1, 2, 5, -1, 0, 2, 5, 1, -1, 0};
+    const std::vector<float> weights = random_f32(rng, static_cast<size_t>(T) * K_top, 0.1f, 3.0f);
+    const std::vector<float> x_rot = random_f32(rng, static_cast<size_t>(T) * D, -3.0f, 3.0f);
+
+    const uint32_t gu_code = ex.descs[0].gu_code_id;
+    const uint32_t dn_code = ex.descs[0].dn_code_id;
+    auto p_sort = g_ctx.pso("hy4_moe_group_sort");
+    auto p_gu_ref = g_ctx.pso("hy4_fitq2_moe_fused_gu_clamped_swiglu_rot_f32");
+    auto p_dn_ref = g_ctx.pso("fitq2_qwen4_moe_dn_unrot128_weighted_f32");
+    auto p_gu_new = g_ctx.pso_const_u32("hy4_fitq2_moe_gu_grouped_sc", gu_code, 21);
+    auto p_dn_new = g_ctx.pso_const_u32("hy4_fitq2_moe_dn_grouped_sc", dn_code, 21);
+    EXPECT_TRUE(p_sort != nil && p_gu_ref != nil && p_dn_ref != nil);
+    EXPECT_TRUE(p_gu_new != nil && p_dn_new != nil);
+    if (p_gu_new == nil || p_dn_new == nil) return;
+
+    struct GroupSortParams { uint32_t T, K_top, E; };
+    struct MoeGroupedDecodeGuParams { uint32_t T, K_top, E, D, inter, dn_rot_in; float swiglu_limit; };
+    struct MoeGroupedDecodeDnParams { uint32_t T, K_top, E, D, inter; };
+
+    const size_t slots = static_cast<size_t>(T) * K_top;
+    auto b_x = to_buffer(x_rot), b_ids = to_buffer(ids), b_wts = to_buffer(weights);
+    auto b_descs = to_buffer(ex.descs), b_gu = to_buffer(ex.gu_streams), b_gu_s = to_buffer(ex.gu_srow);
+    auto b_dn = to_buffer(ex.dn_streams), b_dn_s = to_buffer(ex.dn_srow), b_dn_sg = to_buffer(ex.dn_signs);
+    auto b_off = g_ctx.buf(E * sizeof(uint32_t)), b_cnt = g_ctx.buf(E * sizeof(uint32_t)), b_sorted = g_ctx.buf(slots * sizeof(uint32_t));
+    auto b_act_ref = g_ctx.buf(slots * inter * sizeof(float)), b_act_new = g_ctx.buf(slots * inter * sizeof(float));
+    auto b_dn_ref = g_ctx.buf(slots * D * sizeof(float)), b_dn_new = g_ctx.buf(slots * D * sizeof(float));
+
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode(enc, p_gu_ref, {b_x, b_ids, b_descs, b_gu, b_gu_s, b_dn_sg, b_act_ref},
+               MoeGuParams{T, K_top, D, inter, 128u, limit}, MTLSizeMake(inter / 128u, slots, 1), 256);
+        encode(enc, p_dn_ref, {b_act_ref, b_ids, b_wts, b_descs, b_dn, b_dn_s, b_dn_sg, b_dn_ref},
+               MoeDnParams{T, K_top, D, inter, 1u}, MTLSizeMake(D / 128u, slots, 1), 256);
+        encode(enc, p_sort, {b_ids, b_off, b_cnt, b_sorted}, GroupSortParams{T, K_top, E}, MTLSizeMake(1, 1, 1), 256);
+        encode(enc, p_gu_new, {b_x, b_off, b_cnt, b_sorted, b_descs, b_gu, b_gu_s, b_dn_sg, b_act_new},
+               MoeGroupedDecodeGuParams{T, K_top, E, D, inter, 128u, limit}, MTLSizeMake(inter / 128u, E, 1), 256);
+        encode(enc, p_dn_new, {b_act_new, b_wts, b_ids, b_off, b_cnt, b_sorted, b_descs, b_dn, b_dn_s, b_dn_new},
+               MoeGroupedDecodeDnParams{T, K_top, E, D, inter}, MTLSizeMake(D / 16u, E, 1), 256);
+    }));
+    const std::vector<float> act_ref = read_f32(b_act_ref, slots * inter);
+    const std::vector<float> act_new = read_f32(b_act_new, slots * inter);
+    const std::vector<float> dn_ref = read_f32(b_dn_ref, slots * D);
+    const std::vector<float> dn_new = read_f32(b_dn_new, slots * D);
+    for (size_t s = 0; s < slots; ++s) {
+        if (ids[s] < 0) continue;
+        std::vector<float> ar(act_ref.begin() + s * inter, act_ref.begin() + (s + 1) * inter);
+        std::vector<float> an(act_new.begin() + s * inter, act_new.begin() + (s + 1) * inter);
+        std::vector<float> dr(dn_ref.begin() + s * D, dn_ref.begin() + (s + 1) * D);
+        std::vector<float> dn(dn_new.begin() + s * D, dn_new.begin() + (s + 1) * D);
+        EXPECT_TRUE(rel_l2(an, ar) < 1e-5);
+        EXPECT_TRUE(rel_l2(dn, dr) < 1e-5);
+    }
+
+    for (uint32_t row = 0; row < T; ++row) {
+        const std::vector<int32_t> r_ids(ids.begin() + row * K_top, ids.begin() + (row + 1) * K_top);
+        const std::vector<float> r_wts(weights.begin() + row * K_top, weights.begin() + (row + 1) * K_top);
+        const std::vector<float> r_x(x_rot.begin() + row * D, x_rot.begin() + (row + 1) * D);
+        auto b_rx = to_buffer(r_x), b_rids = to_buffer(r_ids), b_rwts = to_buffer(r_wts);
+        auto b_ract = g_ctx.buf(K_top * inter * sizeof(float)), b_rdn = g_ctx.buf(K_top * D * sizeof(float));
+        EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+            encode(enc, p_sort, {b_rids, b_off, b_cnt, b_sorted}, GroupSortParams{1u, K_top, E}, MTLSizeMake(1, 1, 1), 256);
+            encode(enc, p_gu_new, {b_rx, b_off, b_cnt, b_sorted, b_descs, b_gu, b_gu_s, b_dn_sg, b_ract},
+                   MoeGroupedDecodeGuParams{1u, K_top, E, D, inter, 128u, limit}, MTLSizeMake(inter / 128u, E, 1), 256);
+            encode(enc, p_dn_new, {b_ract, b_rwts, b_rids, b_off, b_cnt, b_sorted, b_descs, b_dn, b_dn_s, b_rdn},
+                   MoeGroupedDecodeDnParams{1u, K_top, E, D, inter}, MTLSizeMake(D / 16u, E, 1), 256);
+        }));
+        const std::vector<float> ract = read_f32(b_ract, K_top * inter);
+        const std::vector<float> rdn = read_f32(b_rdn, K_top * D);
+        for (uint32_t k = 0; k < K_top; ++k) {
+            if (r_ids[k] < 0) continue;
+            const size_t s = static_cast<size_t>(row) * K_top + k;
+            EXPECT_TRUE(std::memcmp(ract.data() + k * inter, act_new.data() + s * inter, inter * sizeof(float)) == 0);
+            EXPECT_TRUE(std::memcmp(rdn.data() + k * D, dn_new.data() + s * D, D * sizeof(float)) == 0);
+        }
+    }
+}
+
+/** Checks shared-KV multi-head MLA decode parity on non-Hy4.1 head counts for SWA BF16 and Sparse FP8. */
+static void test_mla_shared_kv_decode_parity() {
+    Rng rng(92);
+    const uint32_t T = 3, heads = 16, kv_rank = 512, rope_dim = 64, stride = kv_rank + rope_dim;
+    const uint32_t kv_cap = 128, window = 64, sparse_k = 48;
+    const float scale = 1.0f / 16.0f;
+    const Bf16Tensor q = random_bf16(rng, static_cast<size_t>(T) * heads * stride, -1.0f, 1.0f);
+    const Bf16Tensor swa_kv = random_bf16(rng, static_cast<size_t>(2) * kv_cap * stride, -1.0f, 1.0f);
+    const std::vector<float> sink = random_f32(rng, heads, -2.0f, 3.0f);
+    const std::vector<int32_t> pos = {20, 95, 160};
+    const std::vector<int32_t> slot = {0, 1, 0};
+
+    std::vector<uint8_t> sp_kv(static_cast<size_t>(2) * kv_cap * stride);
+    std::vector<float> sp_sc(static_cast<size_t>(2) * kv_cap * 2u), sp_f(sp_kv.size());
+    for (uint32_t j = 0; j < 2u * kv_cap; ++j) {
+        const std::vector<float> row = random_f32(rng, stride, -1.0f, 1.0f);
+        quantize_kv_row(row.data(), kv_rank, rope_dim, sp_kv.data() + j * stride, sp_sc.data() + j * 2u, sp_f.data() + j * stride);
+    }
+    const std::vector<int32_t> sp_pos = {30, 80, 110};
+    std::vector<int32_t> topk(static_cast<size_t>(T) * sparse_k, -1);
+    for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t i = 0; i < sparse_k - 2u; ++i) topk[t * sparse_k + i] = static_cast<int32_t>((i * 2u + t) % (sp_pos[t] + 1));
+    }
+
+    auto p_swa_ref = g_ctx.pso("hy4_mla_attn_swa_bf16");
+    auto p_sp_ref = g_ctx.pso_const_u32("hy4_mla_attn_sparse_fp8", 0u, 22);
+    auto p_swa_new = g_ctx.pso("hy4_mla_attn_swa_shared_bf16");
+    auto p_sp_new = g_ctx.pso_const_u32("hy4_mla_attn_sparse_shared_fp8", 0u, 22);
+    EXPECT_TRUE(p_swa_ref != nil && p_sp_ref != nil);
+    EXPECT_TRUE(p_swa_new != nil && p_sp_new != nil);
+    if (p_swa_new == nil || p_sp_new == nil) return;
+
+    const size_t out_n = static_cast<size_t>(T) * heads * kv_rank;
+    auto b_swa_ref = g_ctx.buf(out_n * sizeof(uint16_t)), b_swa_new = g_ctx.buf(out_n * sizeof(uint16_t));
+    auto b_sp_ref = g_ctx.buf(out_n * sizeof(uint16_t)), b_sp_new = g_ctx.buf(out_n * sizeof(uint16_t));
+    auto b_q = q.buffer(), b_sink = to_buffer(sink), b_slot = to_buffer(slot);
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode(enc, p_swa_ref, {b_q, swa_kv.buffer(), b_sink, to_buffer(pos), b_slot, b_swa_ref},
+               SwaAttnParams{T, heads, kv_rank, rope_dim, kv_cap, window, scale}, MTLSizeMake(heads, T, 1), 256);
+        encode(enc, p_swa_new, {b_q, swa_kv.buffer(), b_sink, to_buffer(pos), b_slot, b_swa_new},
+               SwaAttnParams{T, heads, kv_rank, rope_dim, kv_cap, window, scale}, MTLSizeMake(heads / 8u, T, 1), 256);
+        encode(enc, p_sp_ref, {b_q, to_buffer(sp_kv), to_buffer(sp_sc), b_sink, to_buffer(topk), to_buffer(sp_pos), b_slot, b_sp_ref},
+               SparseAttnParams{T, heads, kv_rank, rope_dim, kv_cap, sparse_k, scale}, MTLSizeMake(heads, T, 1), 256);
+        encode(enc, p_sp_new, {b_q, to_buffer(sp_kv), to_buffer(sp_sc), b_sink, to_buffer(topk), to_buffer(sp_pos), b_slot, b_sp_new},
+               SparseAttnParams{T, heads, kv_rank, rope_dim, kv_cap, sparse_k, scale}, MTLSizeMake(heads / 8u, T, 1), 256);
+    }));
+    EXPECT_TRUE(rel_l2(read_bf16(b_swa_new, out_n), read_bf16(b_swa_ref, out_n)) < 1e-3);
+    EXPECT_TRUE(rel_l2(read_bf16(b_sp_new, out_n), read_bf16(b_sp_ref, out_n)) < 1e-3);
+}
+
+/** Checks fused IHC post+pre norm is bit-exact with separate post and pre kernels on a non-Hy4.1 shape. */
+static void test_ihc_post_pre_fused_bit_exact() {
+    Rng rng(93);
+    const uint32_t T = 3, hc = 4, H = 256;
+    const Bf16Tensor sub = random_bf16(rng, static_cast<size_t>(T) * H, -2.0f, 2.0f);
+    const Bf16Tensor post_norm = random_bf16(rng, H, 0.5f, 1.5f);
+    const Bf16Tensor pre_norm = random_bf16(rng, H, 0.5f, 1.5f);
+    const Bf16Tensor res_init = random_bf16(rng, static_cast<size_t>(T) * hc * H, -1.0f, 1.0f);
+    const std::vector<float> post_init = random_f32(rng, static_cast<size_t>(T) * hc, 0.1f, 2.0f);
+    const std::vector<float> hc_fn = random_f32(rng, static_cast<size_t>(2u * hc) * hc * H, -0.05f, 0.05f);
+    const std::vector<float> hc_scale = {0.7f, 1.3f};
+    const std::vector<float> hc_base = random_f32(rng, 2u * hc, -0.5f, 0.5f);
+
+    auto p_post = g_ctx.pso("hy4_rmsnorm_ihc_post_bf16");
+    auto p_pre = g_ctx.pso("hy4_ihc_pre_norm_bf16");
+    auto p_fused = g_ctx.pso("hy4_ihc_post_pre_norm_bf16");
+    EXPECT_TRUE(p_post != nil && p_pre != nil && p_fused != nil);
+
+    auto b_res_a = to_buffer(res_init.bf), b_res_b = to_buffer(res_init.bf);
+    auto b_post_a = to_buffer(post_init), b_post_b = to_buffer(post_init);
+    auto b_out_a = g_ctx.buf(static_cast<size_t>(T) * H * sizeof(uint16_t));
+    auto b_out_b = g_ctx.buf(static_cast<size_t>(T) * H * sizeof(uint16_t));
+    const IhcParams p{T, hc, H, 2.0f, 1e-6f, kNormEps};
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode(enc, p_post, {sub.buffer(), post_norm.buffer(), b_post_a, b_res_a}, p, MTLSizeMake(T, 1, 1), 256);
+        encode(enc, p_pre, {b_res_a, to_buffer(hc_fn), to_buffer(hc_scale), to_buffer(hc_base), pre_norm.buffer(), b_out_a, b_post_a},
+               p, MTLSizeMake(T, 1, 1), 256);
+        encode(enc, p_fused, {sub.buffer(), post_norm.buffer(), b_post_b, b_res_b, to_buffer(hc_fn), to_buffer(hc_scale), to_buffer(hc_base), pre_norm.buffer(), b_out_b},
+               p, MTLSizeMake(T, 1, 1), 256);
+    }));
+    EXPECT_TRUE(std::memcmp(b_res_a.contents, b_res_b.contents, res_init.bf.size() * sizeof(uint16_t)) == 0);
+    EXPECT_TRUE(std::memcmp(b_post_a.contents, b_post_b.contents, post_init.size() * sizeof(float)) == 0);
+    EXPECT_TRUE(std::memcmp(b_out_a.contents, b_out_b.contents, static_cast<size_t>(T) * H * sizeof(uint16_t)) == 0);
+}
+
+/** Checks 4-contiguous-tile Split-K linear and active-expert Split-K MoE kernels on non-Hy4.1 shapes. */
+static void test_splitk_linear_and_active_moe_parity() {
+    Rng rng(94);
+    const uint32_t M = 4, N = 256, K = 384, S = 4;
+    const Fitq2Experts ex = make_experts(rng, N, K, {"fq5"});
+    const auto& d = ex.descs.front();
+    const std::vector<float> x_rot = random_f32(rng, static_cast<size_t>(M) * K, -2.0f, 2.0f);
+
+    auto p_ref = g_ctx.pso_const_u32("hy4_fitq2_linear_small_sc", d.dn_code_id, 21);
+    auto p_sk = g_ctx.pso_const_u32("hy4_fitq2_linear_small_splitk_sc", d.dn_code_id, 21);
+    auto p_red = g_ctx.pso("hy4_fitq2_linear_splitk_reduce");
+    EXPECT_TRUE(p_ref != nil && p_sk != nil && p_red != nil);
+
+    struct LinearSmallP { uint32_t M, N, K; float unit, centre; uint32_t out_fp32; };
+    struct SplitKP { uint32_t M, N, K, S; float unit, centre; uint32_t out_fp32; };
+    auto bx = to_buffer(x_rot), bs = to_buffer(ex.dn_streams), br = to_buffer(ex.dn_srow);
+    auto b_ref = g_ctx.buf(static_cast<size_t>(M) * N * sizeof(float));
+    auto b_part = g_ctx.buf(static_cast<size_t>(M) * S * N * sizeof(float));
+    auto b_sk = g_ctx.buf(static_cast<size_t>(M) * N * sizeof(float));
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode(enc, p_ref, {bx, bs, br, b_ref, b_ref}, LinearSmallP{M, N, K, d.dn_unit, d.dn_centre, 1u}, MTLSizeMake(N / 16u, 1, 1), 256);
+        encode(enc, p_sk, {bx, bs, b_part}, SplitKP{M, N, K, S, d.dn_unit, d.dn_centre, 1u}, MTLSizeMake(N / 64u, S, 1), 256);
+        [enc setComputePipelineState:p_red];
+        [enc setBuffer:b_part offset:0 atIndex:0];
+        [enc setBuffer:br offset:0 atIndex:1];
+        [enc setBuffer:b_sk offset:0 atIndex:2];
+        [enc setBuffer:b_sk offset:0 atIndex:3];
+        SplitKP sp{M, N, K, S, d.dn_unit, d.dn_centre, 1u};
+        [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(N, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }));
+    EXPECT_TRUE(rel_l2(read_f32(b_sk, static_cast<size_t>(M) * N), read_f32(b_ref, static_cast<size_t>(M) * N)) < 1e-5);
+
+    auto p_sk1 = g_ctx.pso_const_u32("hy4_fitq2_linear_small_splitk_sc", d.dn_code_id, 21);
+    auto b_sk1 = g_ctx.buf(N * sizeof(float));
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode(enc, p_sk1, {bx, bs, b_part}, SplitKP{1u, N, K, S, d.dn_unit, d.dn_centre, 1u}, MTLSizeMake(N / 64u, S, 1), 256);
+        [enc setComputePipelineState:p_red];
+        [enc setBuffer:b_part offset:0 atIndex:0];
+        [enc setBuffer:br offset:0 atIndex:1];
+        [enc setBuffer:b_sk1 offset:0 atIndex:2];
+        [enc setBuffer:b_sk1 offset:0 atIndex:3];
+        SplitKP sp{1u, N, K, S, d.dn_unit, d.dn_centre, 1u};
+        [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(N, 1u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }));
+    const std::vector<float> sk_m = read_f32(b_sk, static_cast<size_t>(M) * N);
+    const std::vector<float> sk_1 = read_f32(b_sk1, N);
+    EXPECT_TRUE(std::memcmp(sk_m.data(), sk_1.data(), N * sizeof(float)) == 0);
+
+    const uint32_t T = 3, K_top = 3, E = 5, D = 256, inter = 256;
+    const Fitq2Experts mx = make_experts(rng, D, inter, std::vector<const char*>(E, "fq3"));
+    const std::vector<int32_t> ids = {0, 2, 4, 2, 0, 1, 4, 2, 0};
+    const std::vector<float> wts = random_f32(rng, T * K_top, 0.1f, 2.0f);
+    const std::vector<float> x_m = random_f32(rng, T * D, -2.0f, 2.0f);
+    auto p_sort = g_ctx.pso("hy4_moe_group_sort_active");
+    auto p_gu_t1 = g_ctx.pso_const_u32("hy4_fitq2_moe_gu_sk_t1_sc", mx.descs[0].gu_code_id, 21);
+    auto p_gu_act = g_ctx.pso_const_u32("hy4_fitq2_moe_gu_sk_active_sc", mx.descs[0].gu_code_id, 21);
+    auto p_dn_t1 = g_ctx.pso_const_u32("hy4_fitq2_moe_dn_t1_sc", mx.descs[0].dn_code_id, 21);
+    auto p_dn_act = g_ctx.pso_const_u32("hy4_fitq2_moe_dn_active_sc", mx.descs[0].dn_code_id, 21);
+    EXPECT_TRUE(p_sort != nil && p_gu_t1 != nil && p_gu_act != nil && p_dn_t1 != nil && p_dn_act != nil);
+    struct SortActP { uint32_t T, K, E, gu_bx, dn_bx; };
+    struct GuSkP { uint32_t T, K_top, E, D, inter2; };
+    struct DnP { uint32_t T, K_top, E, D, inter; };
+    auto b_xm = to_buffer(x_m), b_ids = to_buffer(ids), b_wts = to_buffer(wts), b_desc = to_buffer(mx.descs);
+    auto b_gu = to_buffer(mx.gu_streams), b_gus = to_buffer(mx.gu_srow), b_dn = to_buffer(mx.dn_streams), b_dns = to_buffer(mx.dn_srow);
+    auto b_off = g_ctx.buf(E * 4u), b_cnt = g_ctx.buf(E * 4u), b_sorted = g_ctx.buf(T * K_top * 4u);
+    auto b_act_e = g_ctx.buf(E * 4u), b_grids = g_ctx.buf(6u * 4u);
+    auto b_yt_m = g_ctx.buf(T * K_top * 2u * inter * 4u), b_yt_1 = g_ctx.buf(K_top * 2u * inter * 4u);
+    auto b_act_in = to_buffer(random_f32(rng, T * K_top * inter, -2.0f, 2.0f));
+    auto b_do_m = g_ctx.buf(T * K_top * D * 4u), b_do_1 = g_ctx.buf(K_top * D * 4u);
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode(enc, p_sort, {b_ids, b_off, b_cnt, b_sorted, b_act_e, b_grids}, SortActP{T, K_top, E, 2u * inter / 16u, D / 64u}, MTLSizeMake(1, 1, 1), 256);
+        [enc setComputePipelineState:p_gu_act];
+        std::vector<BufAt> gb = {b_xm, b_off, b_cnt, b_sorted, b_act_e, b_desc, b_gu, b_gus, b_yt_m};
+        for (size_t i = 0; i < gb.size(); ++i) [enc setBuffer:gb[i].b offset:gb[i].off atIndex:i];
+        GuSkP gp{T, K_top, E, D, 2u * inter};
+        [enc setBytes:&gp length:sizeof(gp) atIndex:gb.size()];
+        [enc dispatchThreadgroupsWithIndirectBuffer:b_grids indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc setComputePipelineState:p_dn_act];
+        std::vector<BufAt> db = {b_act_in, b_wts, b_off, b_cnt, b_sorted, b_act_e, b_desc, b_dn, b_dns, b_do_m};
+        for (size_t i = 0; i < db.size(); ++i) [enc setBuffer:db[i].b offset:db[i].off atIndex:i];
+        DnP dp{T, K_top, E, D, inter};
+        [enc setBytes:&dp length:sizeof(dp) atIndex:db.size()];
+        [enc dispatchThreadgroupsWithIndirectBuffer:b_grids indirectBufferOffset:12 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        encode(enc, p_gu_t1, {b_xm, b_ids, b_desc, b_gu, b_gus, b_yt_1}, GuSkP{1u, K_top, E, D, 2u * inter}, MTLSizeMake(2u * inter / 16u, K_top, 1), 256);
+        encode(enc, p_dn_t1, {b_act_in, b_ids, b_wts, b_desc, b_dn, b_dns, b_do_1}, DnP{1u, K_top, E, D, inter}, MTLSizeMake(D / 64u, K_top, 1), 256);
+    }));
+    EXPECT_TRUE(std::memcmp(b_yt_m.contents, b_yt_1.contents, K_top * 2u * inter * sizeof(float)) == 0);
+    EXPECT_TRUE(std::memcmp(b_do_m.contents, b_do_1.contents, K_top * D * sizeof(float)) == 0);
+
+    auto p_mid_desc = g_ctx.pso("hy4_moe_mid_clamped_swiglu_rot_desc_f32");
+    auto p_gu_fused = g_ctx.pso("hy4_fitq2_moe_fused_gu_clamped_swiglu_rot_f32");
+    EXPECT_TRUE(p_mid_desc != nil && p_gu_fused != nil);
+    auto b_act_desc = g_ctx.buf(T * K_top * inter * sizeof(float));
+    auto b_act_fused = g_ctx.buf(T * K_top * inter * sizeof(float));
+    const size_t sign_words = inter / 32u;
+    std::vector<uint32_t> multi_signs(E * sign_words);
+    for (size_t i = 0; i < multi_signs.size(); ++i) multi_signs[i] = static_cast<uint32_t>(rng.bits());
+    auto multi_descs = mx.descs;
+    for (uint32_t e = 0; e < E; ++e) multi_descs[e].dn_isigns_off = e * sign_words;
+    auto b_mdescs = to_buffer(multi_descs);
+    auto b_dnsg = to_buffer(multi_signs);
+    EXPECT_TRUE(multi_descs[2].dn_isigns_off > 0u);
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode(enc, p_mid_desc, {b_yt_m, b_ids, b_mdescs, b_dnsg, b_act_desc},
+               MoeMidParams{T * K_top, inter, 128u, 10.0f}, MTLSizeMake(inter / 128u, T * K_top, 1), 32);
+        encode(enc, p_gu_fused, {b_xm, b_ids, b_mdescs, b_gu, b_gus, b_dnsg, b_act_fused},
+               MoeGuParams{T, K_top, D, inter, 128u, 10.0f}, MTLSizeMake(inter / 128u, T * K_top, 1), 256);
+    }));
+    EXPECT_TRUE(rel_l2(read_f32(b_act_desc, T * K_top * inter), read_f32(b_act_fused, T * K_top * inter)) < 1e-5);
+}
+
 /** Runs every Hy4.1-flash Metal parity test. */
 static void run_all() {
     run_test("hy4_metal_embed_ihc", test_embed_ihc);
@@ -1714,6 +1995,10 @@ static void run_all() {
     run_test("hy4_metal_dfly_mtp_fusion", test_dfly_mtp_fusion);
     run_test("hy4_metal_dfly_reuse_indices_and_attention_fp8", test_dfly_reuse_indices_and_attention_fp8);
     run_test("hy4_metal_dfly_logit_correction_and_confidence_bf16", test_dfly_logit_correction_and_confidence_bf16);
+    run_test("hy4_metal_moe_decode_grouped_sc_parity_and_row_invariance", test_moe_decode_grouped_sc_parity_and_row_invariance);
+    run_test("hy4_metal_mla_shared_kv_decode_parity", test_mla_shared_kv_decode_parity);
+    run_test("hy4_metal_ihc_post_pre_fused_bit_exact", test_ihc_post_pre_fused_bit_exact);
+    run_test("hy4_metal_splitk_linear_and_active_moe_parity", test_splitk_linear_and_active_moe_parity);
 }
 
 }

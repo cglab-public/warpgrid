@@ -1,4 +1,5 @@
 #pragma once
+#include "models/hy4_flash/batch_plan.hpp"
 #include "models/hy4_flash/config.hpp"
 #include "models/hy4_flash/dfly_config.hpp"
 #include "models/hy4_flash/vision.hpp"
@@ -8,6 +9,11 @@
 
 namespace ink {
 namespace hy4_metal {
+
+/** Returns the Metal speculative draft width for `B` active slots; disables drafting when `B >= 2`. */
+inline int batch_draft_k(int B, int k) noexcept {
+    return B == 1 ? hy4_flash_batch::packed_draft_k(1, k) : 0;
+}
 
 /** Throws an error that names `rule` when `ok` is false. */
 inline void require_size(bool ok, const char* rule) {

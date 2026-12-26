@@ -295,7 +295,8 @@ struct Hy4FlashModel::Impl {
     id<MTLBuffer> b_out = nil, b_idx_q = nil, b_idx_w = nil, b_idx_k = nil, b_scores = nil, b_topk = nil;
     id<MTLBuffer> b_mg = nil, b_mu = nil, b_ma = nil, b_shared = nil, b_router = nil, b_ids = nil, b_wts = nil;
     id<MTLBuffer> b_lat_in = nil, b_lat_out = nil, b_act_rot = nil, b_tilde = nil, b_dn_tilde = nil;
-    id<MTLBuffer> b_off = nil, b_cnt = nil, b_sorted = nil, b_half = nil;
+    id<MTLBuffer> b_off = nil, b_cnt = nil, b_sorted = nil, b_active = nil, b_moe_grids = nil, b_sk_part = nil, b_half = nil;
+    size_t sk_slot = 0;
     id<MTLBuffer> b_final = nil, b_logits = nil, b_argmax = nil;
     std::vector<id<MTLBuffer>> b_dfly_topk, b_slot_topk;
     id<MTLBuffer> b_slot_hidden = nil;
@@ -507,12 +508,27 @@ struct Hy4FlashModel::Impl {
         const size_t N = static_cast<size_t>(w.N), K = static_cast<size_t>(w.K);
         if (M <= kMaxRows) {
             const size_t elem = f32 ? sizeof(float) : sizeof(uint16_t);
+            const bool use_sk = w.N % 64 == 0 && w.K >= 8192 && w.K > w.N * 2 && w.N <= 3072;
             for (int m = 0; m < M; m += kSmallRows) {
                 const int rows = std::min(kSmallRows, M - m);
                 const Buf out(y.b, y.off + static_cast<size_t>(m) * N * elem);
+                if (use_sk && rows <= kSmallRows) {
+                    const uint32_t S = 8u;
+                    const size_t slice = static_cast<size_t>(kSmallRows) * S * 3072u * sizeof(float);
+                    const Buf part(b_sk_part, (sk_slot++ & 3u) * slice);
+                    struct { uint32_t M, N, K, S; float unit, centre; uint32_t out_fp32; } sp{
+                        u(rows), u(w.N), u(w.K), S, w.unit, w.centre, f32 ? 1u : 0u};
+                    run(pso("hy4_fitq2_linear_small_splitk_sc", code, u(rows)),
+                        {Buf(x.b, x.off + static_cast<size_t>(m) * K * sizeof(float)), w.streams, part}, sp,
+                        g(N / 64u, S), 256);
+                    bar();
+                    bind(pso("hy4_fitq2_linear_splitk_reduce"), {part, w.srow, out, out}, sp);
+                    [enc dispatchThreads:MTLSizeMake(N, static_cast<size_t>(rows), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    continue;
+                }
                 run(pso("hy4_fitq2_linear_small_sc", code, u(rows)),
                     {Buf(x.b, x.off + static_cast<size_t>(m) * K * sizeof(float)), w.streams, w.srow, out, out},
-                    SmallLinearParams{u(rows), u(w.N), u(w.K), w.unit, w.centre, f32 ? 1u : 0u}, g(N / 16), 128);
+                    SmallLinearParams{u(rows), u(w.N), u(w.K), w.unit, w.centre, f32 ? 1u : 0u}, g(N / 16), 256);
             }
             return;
         }
@@ -885,6 +901,9 @@ struct Hy4FlashModel::Impl {
         make(b_off, static_cast<size_t>(cfg.n_routed_experts) * 4);
         make(b_cnt, static_cast<size_t>(cfg.n_routed_experts) * 4);
         make(b_sorted, T * K * 4);
+        make(b_active, static_cast<size_t>(cfg.n_routed_experts) * 4);
+        make(b_moe_grids, 6u * 4u);
+        make(b_sk_part, 4u * static_cast<size_t>(kSmallRows) * 8u * 3072u * sizeof(float));
         make(b_half, large ? kHalfScratchElems * 2 : 0);
         make(b_final, R * H * 2);
         make(b_logits, R * V * 4);
@@ -1099,6 +1118,10 @@ struct Hy4FlashModel::Impl {
         run(pso("hy4_rmsnorm_ihc_post_bf16"), {out, norm, b_post, b_res}, ihc(T), g(T), 256);
     }
 
+    void encode_ihc_post_pre(id<MTLBuffer> out, id<MTLBuffer> post_norm, const HcWeights& h, id<MTLBuffer> pre_norm, int T) {
+        run(pso("hy4_ihc_post_pre_norm_bf16"), {out, post_norm, b_post, b_res, h.fn, h.scale, h.base, pre_norm, b_norm}, ihc(T), g(T), 256);
+    }
+
     int tile_key_limit() const { return std::min(kTileMaxKeys, (max_seq + kTileKeys - 1) / kTileKeys * kTileKeys); }
 
     /** Keys that the weights of a group of rows span in a sliding window, a multiple of 64. */
@@ -1231,8 +1254,10 @@ struct Hy4FlashModel::Impl {
             return;
         }
         const int topk = cfg.compressed_indexer_candidate_topk;
-        run(kv_pso("hy4_mla_attn_sparse_fp8"), {q, w.kv, w.kv_scale, a.sink, Buf(selected, first * static_cast<size_t>(topk) * 4u), pos, slot, out},
-            SparseAttnParams{u(n), u(a.heads), kKvRank, u(cfg.qk_rope_head_dim), u(w.kv_cap), u(topk), scale}, g(a.heads, n), 256);
+        run(kv_pso("hy4_mla_attn_sparse_fp8"),
+            {q, w.kv, w.kv_scale, a.sink, Buf(selected, first * static_cast<size_t>(topk) * 4u), pos, slot, out},
+            SparseAttnParams{u(n), u(a.heads), kKvRank, u(cfg.qk_rope_head_dim), u(w.kv_cap), u(topk), scale},
+            g(a.heads, n), 256);
     }
 
     void encode_absorb(const AttentionWeights& a, int T, id<MTLBuffer> freq, id<MTLBuffer> thw) {
@@ -1358,10 +1383,27 @@ struct Hy4FlashModel::Impl {
     void encode_experts(const LayerWeights& w, int T) {
         const int K = cfg.num_experts_per_tok, D = cfg.routed_expert_hidden_size, inter = cfg.moe_intermediate_size, E = cfg.n_routed_experts;
         const float limit = cfg.swiglu_limit;
+        if (T == 1) {
+            struct { uint32_t T, K_top, E, D, inter2; } gp{1u, u(K), u(E), u(D), u(2 * inter)};
+            run(pso("hy4_fitq2_moe_gu_sk_t1_sc", w.gu_code),
+                {xr2, b_ids, w.expert_descs, w.gu_streams, w.gu_srow, b_tilde},
+                gp, g(2 * inter / 16, K), 256);
+            bar();
+            run(pso("hy4_moe_mid_clamped_swiglu_rot_desc_f32"), {b_tilde, b_ids, w.expert_descs, w.dn_signs, b_act_rot},
+                MoeMidParams{u(K), u(inter), 128u, limit}, g(inter / 128, K), 32);
+            return;
+        }
         if (T < kGroupedMinRows) {
-            run(pso("hy4_fitq2_moe_fused_gu_clamped_swiglu_rot_f32"),
-                {xr2, b_ids, w.expert_descs, w.gu_streams, w.gu_srow, w.dn_signs, b_act_rot},
-                MoeGuParams{u(T), u(K), u(D), u(inter), 128u, limit}, g(inter / 128, T * K), 256);
+            struct { uint32_t T, K, E, gu_bx, dn_bx; } sp{u(T), u(K), u(E), u(2 * inter / 16), u(D / 64)};
+            run(pso("hy4_moe_group_sort_active"), {b_ids, b_off, b_cnt, b_sorted, b_active, b_moe_grids}, sp, g(1), 256);
+            bar();
+            struct { uint32_t T, K_top, E, D, inter2; } gp{u(T), u(K), u(E), u(D), u(2 * inter)};
+            run_indirect(pso("hy4_fitq2_moe_gu_sk_active_sc", w.gu_code),
+                         {xr2, b_off, b_cnt, b_sorted, b_active, w.expert_descs, w.gu_streams, w.gu_srow, b_tilde},
+                         gp, Buf(b_moe_grids, 0u), 256);
+            bar();
+            run(pso("hy4_moe_mid_clamped_swiglu_rot_desc_f32"), {b_tilde, b_ids, w.expert_descs, w.dn_signs, b_act_rot},
+                MoeMidParams{u(T * K), u(inter), 128u, limit}, g(inter / 128, T * K), 32);
             return;
         }
         run(pso("hy4_moe_group_sort"), {b_ids, b_off, b_cnt, b_sorted}, GroupSortParams{u(T), u(K), u(E)}, g(1), 256);
@@ -1378,10 +1420,21 @@ struct Hy4FlashModel::Impl {
 
     void encode_expert_down(const LayerWeights& w, int T) {
         const int K = cfg.num_experts_per_tok, D = cfg.routed_expert_hidden_size, inter = cfg.moe_intermediate_size, E = cfg.n_routed_experts;
+        if (T == 1) {
+            struct { uint32_t T, K_top, E, D, inter; } dp{1u, u(K), u(E), u(D), u(inter)};
+            run(pso("hy4_fitq2_moe_dn_t1_sc", w.dn_code),
+                {b_act_rot, b_ids, b_wts, w.expert_descs, w.dn_streams, w.dn_srow, b_dn_tilde},
+                dp, g(D / 64, K), 256);
+            bar();
+            run(pso("fitq_qwen4_moe_reduce_only_bf16"), {b_dn_tilde, b_lat_out}, MoeSumParams{1u, u(K), u(D), 0u},
+                g((D / 4 + 127) / 128, 1), 128);
+            return;
+        }
         if (T < kGroupedMinRows) {
-            run(pso("fitq2_qwen4_moe_dn_unrot128_weighted_f32"),
-                {b_act_rot, b_ids, b_wts, w.expert_descs, w.dn_streams, w.dn_srow, w.dn_signs, b_dn_tilde},
-                MoeFusedDnParams{u(T), u(K), u(D), u(inter), 1u}, g(D / 128, T * K), 256);
+            struct { uint32_t T, K_top, E, D, inter; } dp{u(T), u(K), u(E), u(D), u(inter)};
+            run_indirect(pso("hy4_fitq2_moe_dn_active_sc", w.dn_code),
+                         {b_act_rot, b_wts, b_off, b_cnt, b_sorted, b_active, w.expert_descs, w.dn_streams, w.dn_srow, b_dn_tilde},
+                         dp, Buf(b_moe_grids, 12u), 256);
             bar();
             run(pso("fitq_qwen4_moe_reduce_only_bf16"), {b_dn_tilde, b_lat_out}, MoeSumParams{u(T), u(K), u(D), 0u},
                 g((D / 4 + 127) / 128, T), 128);
@@ -1494,6 +1547,7 @@ struct Hy4FlashModel::Impl {
                 SpliceParams{u(s.len), u(hc), u(H)}, g(hc, s.len), 128);
         }
         stage("embed");
+        bool pre_done = false;
         for (size_t l = 0; l < layers.size(); ++l) {
             const LayerWeights& w = layers[l];
             if (w.engram.present && ahead) {
@@ -1502,12 +1556,13 @@ struct Hy4FlashModel::Impl {
                 begin();
             }
             if (w.engram.present) encode_engram(w.engram, T);
-            encode_ihc_pre(w.hc_attn, w.attn.input_norm, T);
-            bar();
+            if (!pre_done) {
+                encode_ihc_pre(w.hc_attn, w.attn.input_norm, T);
+                bar();
+            }
+            pre_done = false;
             encode_attention(w, T, run_max_end);
-            encode_ihc_post(b_out, w.attn.post_norm, T);
-            bar();
-            encode_ihc_pre(w.hc_mlp, w.attn.mlp_norm, T);
+            encode_ihc_post_pre(b_out, w.attn.post_norm, w.hc_mlp, w.attn.mlp_norm, T);
             stage("ihc");
             if (w.dense) {
                 rotate(w.mlp.gate.signs, T, H, b_norm, xr);
@@ -1517,7 +1572,15 @@ struct Hy4FlashModel::Impl {
             } else {
                 encode_moe(w, T);
             }
-            encode_ihc_post(b_out, w.mlp_out_norm, T);
+            const bool fuse_next = !layer_sink && l + 1u < layers.size() && !layers[l + 1u].engram.present &&
+                                   !(T > kMaxRows && l % 4u == 3u);
+            if (fuse_next) {
+                const LayerWeights& next = layers[l + 1u];
+                encode_ihc_post_pre(b_out, w.mlp_out_norm, next.hc_attn, next.attn.input_norm, T);
+                pre_done = true;
+            } else {
+                encode_ihc_post(b_out, w.mlp_out_norm, T);
+            }
             stage("mlp.out");
             if (layer_sink) {
                 finish();

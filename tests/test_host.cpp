@@ -18795,6 +18795,7 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_vision_chat_renders_image_placeholders", test_hy4_flash_vision_chat_renders_image_placeholders);
     run_test("hy4_flash_vision_server_uses_the_model_image_rules", test_hy4_flash_vision_server_uses_the_model_image_rules);
     run_test("hy4_flash_metal_rejects_unsupported_sizes", test_hy4_flash_metal_rejects_unsupported_sizes);
+    run_test("hy4_flash_metal_batch_draft_k_skips_multi_slot", test_hy4_flash_metal_batch_draft_k_skips_multi_slot);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);
