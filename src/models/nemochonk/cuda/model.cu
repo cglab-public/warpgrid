@@ -3481,6 +3481,7 @@ void NemoChonkModel::run_tp_worker_loop() {
             break;
         }
         if (cmd.op == DsTpOp::Shutdown) break;
+        try {
         if (cmd.n_toks > 0) {
             tok_buf.resize((size_t)cmd.n_toks);
             tp_comm.ctrl.recv_bytes(tok_buf.data(), (size_t)cmd.n_toks * sizeof(int32_t));
@@ -3623,6 +3624,17 @@ void NemoChonkModel::run_tp_worker_loop() {
                         cudaMemcpyDeviceToDevice, stream), "mtp_commit_h_w");
                 }
             }
+        }
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[nemochonk] rank=%d TP worker op=%d failed: %s; aborting\n",
+                    tp_rank, (int)cmd.op, e.what());
+            tp_comm.signal_abort();
+            break;
+        } catch (...) {
+            fprintf(stderr, "[nemochonk] rank=%d TP worker op=%d failed with unknown exception; aborting\n",
+                    tp_rank, (int)cmd.op);
+            tp_comm.signal_abort();
+            break;
         }
     }
 }
