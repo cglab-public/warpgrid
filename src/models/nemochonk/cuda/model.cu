@@ -3477,7 +3477,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     if (df2.loaded) {
         if (paged_kv) {
             df2.bind_paged_full_attention(kv_pool_df2_k, kv_pool_df2_v, d_block_tables,
-                                          d_block_tables_stride, kKvBlockSize);
+                                          d_block_tables_stride, kKvBlockSize, num_kv_blocks);
         } else {
             df2.allocate_full_attention_caches();
         }

@@ -118,6 +118,7 @@ public:
     const int32_t* paged_block_tables = nullptr;
     int paged_block_table_stride = 0;
     int paged_kv_block_size = 64;
+    int paged_num_kv_blocks = 0;
     bool deferred_full_caches = false;
 
     __nv_bfloat16* d_ctx_cat = nullptr;
@@ -175,7 +176,8 @@ public:
                                    const std::vector<__nv_bfloat16*>& v_pool,
                                    const int32_t* block_tables,
                                    int block_table_stride,
-                                   int kv_block_size);
+                                   int kv_block_size,
+                                   int num_kv_blocks);
     void allocate_deferred_full_attention_caches();
     void reset_slot(int slot_id);
     void store_context_kv(const __nv_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);

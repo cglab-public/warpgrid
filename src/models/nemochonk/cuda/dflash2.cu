@@ -382,8 +382,9 @@ void NemoChonkDFlash2Cuda::bind_paged_full_attention(
     const std::vector<__nv_bfloat16*>& v_pool,
     const int32_t* block_tables,
     int block_table_stride,
-    int kv_block_size) {
-    engine.bind_paged_full_attention(k_pool, v_pool, block_tables, block_table_stride, kv_block_size);
+    int kv_block_size,
+    int num_kv_blocks) {
+    engine.bind_paged_full_attention(k_pool, v_pool, block_tables, block_table_stride, kv_block_size, num_kv_blocks);
 }
 
 bool NemoChonkDFlash2Cuda::has_paged_full_attention() const {

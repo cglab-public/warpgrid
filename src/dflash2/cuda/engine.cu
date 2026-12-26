@@ -327,12 +327,13 @@ void DFlash2CudaEngine::bind_paged_full_attention(
     const std::vector<__nv_bfloat16*>& v_pool,
     const int32_t* block_tables,
     int block_table_stride,
-    int kv_block_size) {
+    int kv_block_size,
+    int num_kv_blocks) {
     if (!loaded) throw std::runtime_error("DFlash2CudaEngine: bind_paged_full_attention before load");
     if ((int)k_pool.size() != cfg.num_layers || (int)v_pool.size() != cfg.num_layers) {
         throw std::runtime_error("DFlash2CudaEngine: paged KV pool table size mismatch");
     }
-    if (!block_tables || block_table_stride <= 0 || kv_block_size <= 0) {
+    if (!block_tables || block_table_stride <= 0 || kv_block_size <= 0 || num_kv_blocks <= 0) {
         throw std::runtime_error("DFlash2CudaEngine: invalid paged KV binding");
     }
     paged_k_pool = k_pool;
@@ -340,6 +341,7 @@ void DFlash2CudaEngine::bind_paged_full_attention(
     paged_block_tables = block_tables;
     paged_block_table_stride = block_table_stride;
     paged_kv_block_size = kv_block_size;
+    paged_num_kv_blocks = num_kv_blocks;
     for (int l = 0; l < cfg.num_layers; ++l) {
         if (cfg.layer_window(l) <= 0 && paged_k_pool[(size_t)l] && paged_v_pool[(size_t)l]) {
             if (k_cache[(size_t)l] != nullptr || v_cache[(size_t)l] != nullptr) {
@@ -352,6 +354,21 @@ void DFlash2CudaEngine::bind_paged_full_attention(
 void DFlash2CudaEngine::allocate_deferred_full_attention_caches() {
     if (!loaded) return;
     const int kv_dim = tp_plan.kv_dim_local;
+    size_t needed = 0;
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        if (cfg.layer_window(l) > 0) continue;
+        if (k_cache[(size_t)l] != nullptr || v_cache[(size_t)l] != nullptr) continue;
+        if (is_paged_layer(l)) continue;
+        needed += 2u * sizeof(__nv_bfloat16) * (size_t)max_slots * (size_t)layer_kv_cap[(size_t)l] * (size_t)kv_dim;
+    }
+    size_t free_bytes = 0, total_bytes = 0;
+    DF2_CHECK_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
+    if (needed > free_bytes) {
+        throw std::runtime_error(
+            "DFlash2CudaEngine: full-attention drafter caches need " + std::to_string(needed) +
+            " bytes but only " + std::to_string(free_bytes) +
+            " bytes are free; enable prefix caching (paged KV) or reduce context");
+    }
     for (int l = 0; l < cfg.num_layers; ++l) {
         if (cfg.layer_window(l) > 0) continue;
         if (k_cache[(size_t)l] != nullptr || v_cache[(size_t)l] != nullptr) continue;
@@ -415,7 +432,8 @@ void DFlash2CudaEngine::store_context_kv(
                 const int32_t* bt = paged_block_tables + (int64_t)slot_id * (int64_t)paged_block_table_stride;
                 dflash2_cuda::launch_store_paged_kv(
                     d_ctx_k, d_ctx_v, paged_k_pool[(size_t)l], paged_v_pool[(size_t)l],
-                    bt, cur_T, cur_start, paged_kv_block_size, kv_dim, stream);
+                    bt, cur_T, cur_start, paged_kv_block_size, kv_dim,
+                    paged_block_table_stride, paged_num_kv_blocks, stream);
                 continue;
             }
             __nv_bfloat16* kc = k_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
@@ -492,7 +510,8 @@ void DFlash2CudaEngine::store_context_kv_batch(
             dflash2_cuda::launch_store_paged_kv_batch(
                 d_ctx_k, d_ctx_v, paged_k_pool[(size_t)l], paged_v_pool[(size_t)l],
                 paged_block_tables, paged_block_table_stride, d_ctx_pos, d_ctx_slot,
-                total, paged_kv_block_size, kv_dim, stream);
+                total, paged_kv_block_size, kv_dim, paged_block_table_stride,
+                paged_num_kv_blocks, max_slots, stream);
             continue;
         }
         dflash2_cuda::launch_store_ring_kv_batch(
@@ -564,9 +583,11 @@ void DFlash2CudaEngine::run_draft_backbone(int B, int nd, int slot_id, const int
         dflash2_cuda::launch_head_norm_rope(
             d_k, lw.k_norm, B, n_kv_heads_local, cfg.head_dim, 0, d_ap, cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream);
 
-        const __nv_bfloat16* kc = k_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
-        const __nv_bfloat16* vc = v_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
         const bool paged_layer = is_paged_layer(l);
+        const __nv_bfloat16* kc = paged_layer
+            ? nullptr : k_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
+        const __nv_bfloat16* vc = paged_layer
+            ? nullptr : v_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
         const __nv_bfloat16* k_base = paged_layer ? paged_k_pool[(size_t)l] : kc;
         const __nv_bfloat16* v_base = paged_layer ? paged_v_pool[(size_t)l] : vc;
         const int32_t* paged_bt = paged_layer
@@ -579,12 +600,12 @@ void DFlash2CudaEngine::run_draft_backbone(int B, int nd, int slot_id, const int
                 dflash2_cuda::launch_block_attn_splitk(
                     d_q, d_k, d_v, k_base, v_base, d_attn_part_o, d_attn_part_ml, d_attn_out, d_ap, B, cap, win,
                     n_q_heads_local, n_kv_heads_local, cfg.head_dim, n_splits, stream,
-                    paged_bt, paged_kv_block_size);
+                    paged_bt, paged_kv_block_size, paged_block_table_stride, paged_num_kv_blocks);
             } else {
                 dflash2_cuda::launch_block_attn(
                     d_q, d_k, d_v, k_base, v_base, d_attn_out, d_ap, B, cap, win,
                     n_q_heads_local, n_kv_heads_local, cfg.head_dim, stream,
-                    paged_bt, paged_kv_block_size);
+                    paged_bt, paged_kv_block_size, paged_block_table_stride, paged_num_kv_blocks);
             }
         }
 

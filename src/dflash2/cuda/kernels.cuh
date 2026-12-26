@@ -126,6 +126,8 @@ void launch_store_paged_kv(
     int start_pos,
     int block_size,
     int kv_dim,
+    int table_len,
+    int num_kv_blocks,
     cudaStream_t stream);
 
 void launch_store_paged_kv_batch(
@@ -140,6 +142,9 @@ void launch_store_paged_kv_batch(
     int T,
     int block_size,
     int kv_dim,
+    int table_len,
+    int num_kv_blocks,
+    int max_slots,
     cudaStream_t stream);
 
 void launch_grouped_dyn_conv(
@@ -170,7 +175,9 @@ void launch_block_attn(
     int head_dim,
     cudaStream_t stream,
     const int32_t* block_table = nullptr,
-    int kv_block_size = 64);
+    int kv_block_size = 64,
+    int block_table_len = 0,
+    int num_kv_blocks = 0);
 
 inline int select_block_attn_splits(int cap, int window_size, int head_dim) {
     if (head_dim != 128) return 1;
@@ -198,7 +205,9 @@ void launch_block_attn_splitk(
     int num_splits,
     cudaStream_t stream,
     const int32_t* block_table = nullptr,
-    int kv_block_size = 64);
+    int kv_block_size = 64,
+    int block_table_len = 0,
+    int num_kv_blocks = 0);
 
 void launch_swiglu_inplace(
     __nv_bfloat16* gate_out,

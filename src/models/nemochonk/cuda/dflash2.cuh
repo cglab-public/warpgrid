@@ -173,7 +173,8 @@ public:
                                    const std::vector<__nv_bfloat16*>& v_pool,
                                    const int32_t* block_tables,
                                    int block_table_stride,
-                                   int kv_block_size);
+                                   int kv_block_size,
+                                   int num_kv_blocks);
     bool has_paged_full_attention() const;
     void store_context_kv(const __nv_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
     int draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
