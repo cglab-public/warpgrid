@@ -1,8 +1,7 @@
 #pragma once
 #include "json.hpp"
-#include <fstream>
+#include "model_config_loader.hpp"
 #include <set>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -61,65 +60,55 @@ struct InklingConfig {
     }
 
     static InklingConfig load(const std::string& path) {
-        std::ifstream f(path);
-        if (!f) throw std::runtime_error("Cannot open config.json: " + path);
-        std::stringstream ss;
-        ss << f.rdbuf();
-        auto root = json::parse(ss.str());
-        const auto& tc = root.contains("text_config") ? root["text_config"] : root;
+        auto root = ink::cfg::load_json_file(path, "Cannot open config.json: ");
+        const auto& tc = ink::cfg::unwrap_text_config(root);
 
         InklingConfig c;
-        if (root.contains("eos_token_id")) c.eos_token_id = root["eos_token_id"].as_int(c.eos_token_id);
-        c.vocab_size = tc["vocab_size"].as_int(c.vocab_size);
-        c.unpadded_vocab_size = tc["unpadded_vocab_size"].as_int(c.unpadded_vocab_size);
-        c.hidden_size = tc["hidden_size"].as_int(c.hidden_size);
-        c.num_hidden_layers = tc["num_hidden_layers"].as_int(c.num_hidden_layers);
-        c.num_attention_heads = tc["num_attention_heads"].as_int(c.num_attention_heads);
-        c.num_key_value_heads = tc["num_key_value_heads"].as_int(c.num_key_value_heads);
-        c.head_dim = tc["head_dim"].as_int(c.head_dim);
-        c.d_rel = tc["d_rel"].as_int(c.d_rel);
-        c.rel_extent = tc["rel_extent"].as_int(c.rel_extent);
-        c.sliding_window_size = tc["sliding_window_size"].as_int(c.sliding_window_size);
-        c.sconv_kernel_size = tc["sconv_kernel_size"].as_int(c.sconv_kernel_size);
-        c.rms_norm_eps = (float)tc["rms_norm_eps"].as_double(c.rms_norm_eps);
-        c.qk_l2_clip_threshold = (float)tc["qk_l2_clip_threshold"].as_double(c.qk_l2_clip_threshold);
-        c.rel_l2_clip_threshold = (float)tc["rel_l2_clip_threshold"].as_double(c.rel_l2_clip_threshold);
-        c.log_scaling_n_floor = (float)tc["log_scaling_n_floor"].as_double(c.log_scaling_n_floor);
-        c.log_scaling_alpha = (float)tc["log_scaling_alpha"].as_double(c.log_scaling_alpha);
-        c.final_logit_softcapping = (float)tc["final_logit_softcapping"].as_double(c.final_logit_softcapping);
-        c.n_layers_per_attn_res_block = tc["n_layers_per_attn_res_block"].as_int(c.n_layers_per_attn_res_block);
-        c.n_routed_experts = tc["n_routed_experts"].as_int(c.n_routed_experts);
-        c.num_experts_per_tok = tc["num_experts_per_tok"].as_int(c.num_experts_per_tok);
-        c.intermediate_size = tc["intermediate_size"].as_int(c.intermediate_size);
-        c.mlp_gate_softcap = (float)tc["mlp_gate_softcap"].as_double(c.mlp_gate_softcap);
-        c.mlp_up_softcap = (float)tc["mlp_up_softcap"].as_double(c.mlp_up_softcap);
-        c.route_scale = (float)tc["route_scale"].as_double(c.route_scale);
+        c.eos_token_id = ink::cfg::get_eos_token_id(root, "eos_token_id", c.eos_token_id);
+        c.vocab_size = ink::cfg::get_int(tc, "vocab_size", c.vocab_size);
+        c.unpadded_vocab_size = ink::cfg::get_int(tc, "unpadded_vocab_size", c.unpadded_vocab_size);
+        c.hidden_size = ink::cfg::get_int(tc, "hidden_size", c.hidden_size);
+        c.num_hidden_layers = ink::cfg::get_int(tc, "num_hidden_layers", c.num_hidden_layers);
+        c.num_attention_heads = ink::cfg::get_int(tc, "num_attention_heads", c.num_attention_heads);
+        c.num_key_value_heads = ink::cfg::get_int(tc, "num_key_value_heads", c.num_key_value_heads);
+        c.head_dim = ink::cfg::get_int(tc, "head_dim", c.head_dim);
+        c.d_rel = ink::cfg::get_int(tc, "d_rel", c.d_rel);
+        c.rel_extent = ink::cfg::get_int(tc, "rel_extent", c.rel_extent);
+        c.sliding_window_size = ink::cfg::get_int(tc, "sliding_window_size", c.sliding_window_size);
+        c.sconv_kernel_size = ink::cfg::get_int(tc, "sconv_kernel_size", c.sconv_kernel_size);
+        c.rms_norm_eps = ink::cfg::get_float(tc, "rms_norm_eps", c.rms_norm_eps);
+        c.qk_l2_clip_threshold = ink::cfg::get_float(tc, "qk_l2_clip_threshold", c.qk_l2_clip_threshold);
+        c.rel_l2_clip_threshold = ink::cfg::get_float(tc, "rel_l2_clip_threshold", c.rel_l2_clip_threshold);
+        c.log_scaling_n_floor = ink::cfg::get_float(tc, "log_scaling_n_floor", c.log_scaling_n_floor);
+        c.log_scaling_alpha = ink::cfg::get_float(tc, "log_scaling_alpha", c.log_scaling_alpha);
+        c.final_logit_softcapping = ink::cfg::get_float(tc, "final_logit_softcapping", c.final_logit_softcapping);
+        c.n_layers_per_attn_res_block = ink::cfg::get_int(tc, "n_layers_per_attn_res_block", c.n_layers_per_attn_res_block);
+        c.n_routed_experts = ink::cfg::get_int(tc, "n_routed_experts", c.n_routed_experts);
+        c.num_experts_per_tok = ink::cfg::get_int(tc, "num_experts_per_tok", c.num_experts_per_tok);
+        c.intermediate_size = ink::cfg::get_int(tc, "intermediate_size", c.intermediate_size);
+        c.mlp_gate_softcap = ink::cfg::get_float(tc, "mlp_gate_softcap", c.mlp_gate_softcap);
+        c.mlp_up_softcap = ink::cfg::get_float(tc, "mlp_up_softcap", c.mlp_up_softcap);
+        c.route_scale = ink::cfg::get_float(tc, "route_scale", c.route_scale);
 
-        if (tc.contains("local_layer_ids") && tc["local_layer_ids"].is_array()) {
-            for (const auto& x : tc["local_layer_ids"].arr) {
-                c.local_layer_ids.insert(x.as_int());
-            }
+        ink::cfg::read_int_set(tc, "local_layer_ids", c.local_layer_ids);
+        if (const auto* lc = ink::cfg::get_object(tc, "loop_config")) {
+            c.loop_core_start = ink::cfg::get_int(*lc, "core_start", 6);
+            c.loop_core_end = ink::cfg::get_int(*lc, "core_end", 18);
+            c.loop_num_passes = ink::cfg::get_int(*lc, "num_passes", 3);
+            c.loop_gate_rank = ink::cfg::get_int(*lc, "gate_rank", 64);
         }
-        if (tc.contains("loop_config") && tc["loop_config"].is_object()) {
-            const auto& lc = tc["loop_config"];
-            c.loop_core_start = lc["core_start"].as_int(6);
-            c.loop_core_end = lc["core_end"].as_int(18);
-            c.loop_num_passes = lc["num_passes"].as_int(3);
-            c.loop_gate_rank = lc["gate_rank"].as_int(64);
-        }
-        if (root.contains("vision_config") && root["vision_config"].is_object()) {
-            const auto& vc = root["vision_config"];
+        if (const auto* vc = ink::cfg::get_object(root, "vision_config")) {
             c.has_vision = true;
-            c.vision_hidden_size = vc["hidden_size"].as_int(1024);
-            c.vision_num_hidden_layers = vc["num_hidden_layers"].as_int(23);
-            c.vision_num_attention_heads = vc["num_attention_heads"].as_int(16);
-            double mlp_ratio = vc.contains("mlp_ratio") ? vc["mlp_ratio"].as_double(4.0) : 4.0;
+            c.vision_hidden_size = ink::cfg::get_int(*vc, "hidden_size", 1024);
+            c.vision_num_hidden_layers = ink::cfg::get_int(*vc, "num_hidden_layers", 23);
+            c.vision_num_attention_heads = ink::cfg::get_int(*vc, "num_attention_heads", 16);
+            double mlp_ratio = ink::cfg::get_double(*vc, "mlp_ratio", 4.0);
             c.vision_intermediate_size = static_cast<int>(c.vision_hidden_size * mlp_ratio);
-            c.vision_native_patch_size = vc["native_patch_size"].as_int(20);
-            c.vision_adapter_merge_size = vc["adapter_merge_size"].as_int(2);
-            c.vision_projection_hidden_dim = vc["projection_hidden_dim"].as_int(4096);
-            c.vision_posemb_grid_size = vc["posemb_grid_size"].as_int(32);
-            c.vision_layer_norm_eps = (float)vc["layer_norm_eps"].as_double(1e-5);
+            c.vision_native_patch_size = ink::cfg::get_int(*vc, "native_patch_size", 20);
+            c.vision_adapter_merge_size = ink::cfg::get_int(*vc, "adapter_merge_size", 2);
+            c.vision_projection_hidden_dim = ink::cfg::get_int(*vc, "projection_hidden_dim", 4096);
+            c.vision_posemb_grid_size = ink::cfg::get_int(*vc, "posemb_grid_size", 32);
+            c.vision_layer_norm_eps = ink::cfg::get_float(*vc, "layer_norm_eps", 1e-5f);
         }
         return c;
     }

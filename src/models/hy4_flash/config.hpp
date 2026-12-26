@@ -1,11 +1,9 @@
 #pragma once
 #include "json.hpp"
+#include "model_config_loader.hpp"
 #include <cmath>
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
 #include <map>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -307,189 +305,122 @@ struct Hy4FlashConfig {
 
     /** Returns true if a parsed JSON root describes a `hy_v4_flash` checkpoint. */
     static bool is_hy4_flash_json(const json::Value& root) {
-        if (!root.is_object()) return false;
-        auto check_mt = [](const json::Value& obj) -> bool {
-            if (!obj.is_object()) return false;
-            if (obj.contains("model_type") && obj["model_type"].is_string()) {
-                const std::string mt = obj["model_type"].as_str();
-                if (mt == "hy_v4_flash" || mt == "hy_v4_flash_vl") return true;
-            }
-            if (obj.contains("architectures") && obj["architectures"].is_array()) {
-                for (const auto& a : obj["architectures"].arr) {
-                    if (a.is_string()) {
-                        const std::string s = a.as_str();
-                        if (s == "HYV4FlashForConditionalGeneration" ||
-                            s == "HYV4FlashVLForConditionalGeneration" ||
-                            s == "HYV4FlashForCausalLM") {
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
-        };
-        if (check_mt(root)) return true;
-        if (root.contains("text_config") && check_mt(root["text_config"])) return true;
-        return false;
+        return cfg::matches_config_identity(
+            root,
+            {"hy_v4_flash", "hy_v4_flash_vl"},
+            {"HYV4FlashForConditionalGeneration", "HYV4FlashVLForConditionalGeneration", "HYV4FlashForCausalLM"},
+            {},
+            true);
     }
 
     /** Returns true if `model_dir/config.json` describes a `hy_v4_flash` checkpoint. */
     static bool is_hy4_flash_model_dir(const std::string& model_dir) {
-        const std::filesystem::path cfg_path = std::filesystem::path(model_dir) / "config.json";
-        std::error_code ec;
-        if (!std::filesystem::is_regular_file(cfg_path, ec) || ec) return false;
-        std::ifstream f(cfg_path, std::ios::binary);
-        if (!f) return false;
-        std::ostringstream ss;
-        ss << f.rdbuf();
-        try {
-            return is_hy4_flash_json(json::parse(ss.str()));
-        } catch (...) {
-            return false;
-        }
+        json::Value root;
+        return cfg::try_parse_dir_config_json(model_dir, root) && is_hy4_flash_json(root);
     }
 
     /** Parses a `Hy4FlashConfig` from a HuggingFace `config.json` root object. */
     static Hy4FlashConfig parse_json(const json::Value& root) {
-        Hy4FlashConfig cfg;
-        const json::Value& tc = (root.contains("text_config") && root["text_config"].is_object())
-                                    ? root["text_config"]
-                                    : root;
+        Hy4FlashConfig c;
+        const json::Value& tc = cfg::unwrap_text_config(root);
 
-        auto get_int = [](const json::Value& o, const char* k, int def) -> int {
-            return (o.contains(k) && o[k].is_number()) ? static_cast<int>(o[k].as_int()) : def;
-        };
-        auto get_float = [](const json::Value& o, const char* k, float def) -> float {
-            return (o.contains(k) && o[k].is_number()) ? static_cast<float>(o[k].as_double()) : def;
-        };
-        auto get_bool = [](const json::Value& o, const char* k, bool def) -> bool {
-            return (o.contains(k) && o[k].is_bool()) ? o[k].as_bool() : def;
-        };
-        auto get_str = [](const json::Value& o, const char* k, const std::string& def) -> std::string {
-            return (o.contains(k) && o[k].is_string()) ? o[k].as_str() : def;
-        };
+        c.vocab_size = cfg::get_int(tc, "vocab_size", c.vocab_size);
+        c.unpadded_vocab_size = c.vocab_size;
+        c.hidden_size = cfg::get_int(tc, "hidden_size", c.hidden_size);
+        c.num_hidden_layers = cfg::get_int(tc, "num_hidden_layers", c.num_hidden_layers);
+        c.rms_norm_eps = cfg::get_float(tc, "rms_norm_eps", c.rms_norm_eps);
+        c.max_position_embeddings = cfg::get_int(tc, "max_position_embeddings", c.max_position_embeddings);
+        c.tie_word_embeddings = cfg::get_bool(tc, "tie_word_embeddings", c.tie_word_embeddings);
+        c.enable_lm_head_fp32 = cfg::get_bool(tc, "enable_lm_head_fp32", c.enable_lm_head_fp32);
 
-        cfg.vocab_size = get_int(tc, "vocab_size", cfg.vocab_size);
-        cfg.unpadded_vocab_size = cfg.vocab_size;
-        cfg.hidden_size = get_int(tc, "hidden_size", cfg.hidden_size);
-        cfg.num_hidden_layers = get_int(tc, "num_hidden_layers", cfg.num_hidden_layers);
-        cfg.rms_norm_eps = get_float(tc, "rms_norm_eps", cfg.rms_norm_eps);
-        cfg.max_position_embeddings = get_int(tc, "max_position_embeddings", cfg.max_position_embeddings);
-        cfg.tie_word_embeddings = get_bool(tc, "tie_word_embeddings", cfg.tie_word_embeddings);
-        cfg.enable_lm_head_fp32 = get_bool(tc, "enable_lm_head_fp32", cfg.enable_lm_head_fp32);
+        c.enable_ihc = cfg::get_bool(tc, "enable_ihc", c.enable_ihc);
+        c.hc_mult = cfg::get_int(tc, "hc_mult", c.hc_mult);
+        c.hc_magnitude = cfg::get_float(tc, "hc_magnitude", c.hc_magnitude);
+        c.hc_eps = cfg::get_float(tc, "hc_eps", c.hc_eps);
 
-        cfg.enable_ihc = get_bool(tc, "enable_ihc", cfg.enable_ihc);
-        cfg.hc_mult = get_int(tc, "hc_mult", cfg.hc_mult);
-        cfg.hc_magnitude = get_float(tc, "hc_magnitude", cfg.hc_magnitude);
-        cfg.hc_eps = get_float(tc, "hc_eps", cfg.hc_eps);
+        c.num_attention_heads = cfg::get_int(tc, "num_attention_heads", c.num_attention_heads);
+        c.num_key_value_heads = cfg::get_int(tc, "num_key_value_heads", c.num_attention_heads);
+        c.swa_num_attention_heads = cfg::get_int(tc, "swa_num_attention_heads", c.num_attention_heads);
+        c.q_lora_rank = cfg::get_int(tc, "q_lora_rank", c.q_lora_rank);
+        c.kv_lora_rank = cfg::get_int(tc, "kv_lora_rank", c.kv_lora_rank);
+        c.qk_nope_head_dim = cfg::get_int(tc, "qk_nope_head_dim", c.qk_nope_head_dim);
+        c.qk_rope_head_dim = cfg::get_int(tc, "qk_rope_head_dim", c.qk_rope_head_dim);
+        c.qk_head_dim = cfg::get_int(tc, "qk_head_dim", c.qk_nope_head_dim + c.qk_rope_head_dim);
+        c.v_head_dim = cfg::get_int(tc, "v_head_dim", c.v_head_dim);
+        c.swa_qk_nope_head_dim = cfg::get_int(tc, "swa_qk_nope_head_dim", c.qk_nope_head_dim);
+        c.swa_qk_rope_head_dim = cfg::get_int(tc, "swa_qk_rope_head_dim", c.qk_rope_head_dim);
+        c.swa_v_head_dim = cfg::get_int(tc, "swa_v_head_dim", c.v_head_dim);
+        c.attention_bias = cfg::get_bool(tc, "attention_bias", c.attention_bias);
+        c.gated_mla = cfg::get_bool(tc, "gated_mla", c.gated_mla);
+        c.gating_type = cfg::get_str(tc, "gating_type", c.gating_type);
+        c.learnable_sink = cfg::get_bool(tc, "learnable_sink", c.learnable_sink);
+        c.sandwich_norm = cfg::get_bool(tc, "sandwich_norm", c.sandwich_norm);
+        c.dsa_skip_attn_post_norm = cfg::get_bool(tc, "dsa_skip_attn_post_norm", c.dsa_skip_attn_post_norm);
+        c.qk_norm = cfg::get_bool(tc, "qk_norm", c.qk_norm);
+        c.sliding_window = cfg::get_int(tc, "sliding_window", c.sliding_window);
+        c.sliding_window_size = c.sliding_window;
 
-        cfg.num_attention_heads = get_int(tc, "num_attention_heads", cfg.num_attention_heads);
-        cfg.num_key_value_heads = get_int(tc, "num_key_value_heads", cfg.num_attention_heads);
-        cfg.swa_num_attention_heads = get_int(tc, "swa_num_attention_heads", cfg.num_attention_heads);
-        cfg.q_lora_rank = get_int(tc, "q_lora_rank", cfg.q_lora_rank);
-        cfg.kv_lora_rank = get_int(tc, "kv_lora_rank", cfg.kv_lora_rank);
-        cfg.qk_nope_head_dim = get_int(tc, "qk_nope_head_dim", cfg.qk_nope_head_dim);
-        cfg.qk_rope_head_dim = get_int(tc, "qk_rope_head_dim", cfg.qk_rope_head_dim);
-        cfg.qk_head_dim = get_int(tc, "qk_head_dim", cfg.qk_nope_head_dim + cfg.qk_rope_head_dim);
-        cfg.v_head_dim = get_int(tc, "v_head_dim", cfg.v_head_dim);
-        cfg.swa_qk_nope_head_dim = get_int(tc, "swa_qk_nope_head_dim", cfg.qk_nope_head_dim);
-        cfg.swa_qk_rope_head_dim = get_int(tc, "swa_qk_rope_head_dim", cfg.qk_rope_head_dim);
-        cfg.swa_v_head_dim = get_int(tc, "swa_v_head_dim", cfg.v_head_dim);
-        cfg.attention_bias = get_bool(tc, "attention_bias", cfg.attention_bias);
-        cfg.gated_mla = get_bool(tc, "gated_mla", cfg.gated_mla);
-        cfg.gating_type = get_str(tc, "gating_type", cfg.gating_type);
-        cfg.learnable_sink = get_bool(tc, "learnable_sink", cfg.learnable_sink);
-        cfg.sandwich_norm = get_bool(tc, "sandwich_norm", cfg.sandwich_norm);
-        cfg.dsa_skip_attn_post_norm = get_bool(tc, "dsa_skip_attn_post_norm", cfg.dsa_skip_attn_post_norm);
-        cfg.qk_norm = get_bool(tc, "qk_norm", cfg.qk_norm);
-        cfg.sliding_window = get_int(tc, "sliding_window", cfg.sliding_window);
-        cfg.sliding_window_size = cfg.sliding_window;
-
-        if (tc.contains("rope_parameters") && tc["rope_parameters"].is_object()) {
-            const auto& rp = tc["rope_parameters"];
-            auto parse_rope_sub = [&](const json::Value& sub, float& theta_out) {
-                if (!sub.is_object()) return;
-                if (sub.contains("rope_theta") && sub["rope_theta"].is_number()) {
-                    theta_out = static_cast<float>(sub["rope_theta"].as_double());
-                }
-                if (sub.contains("mrope_interleaved") && sub["mrope_interleaved"].is_bool()) {
-                    cfg.mrope_interleaved = sub["mrope_interleaved"].as_bool();
-                }
-                if (sub.contains("mrope_section") && sub["mrope_section"].is_array()) {
-                    cfg.mrope_section.clear();
-                    for (const auto& v : sub["mrope_section"].arr) {
-                        if (v.is_number()) cfg.mrope_section.push_back(static_cast<int>(v.as_int()));
-                    }
-                }
+        if (const auto* rp = cfg::get_object(tc, "rope_parameters")) {
+            auto parse_rope_sub = [&](const json::Value* sub, float& theta_out) {
+                if (sub == nullptr) return;
+                theta_out = cfg::get_float(*sub, "rope_theta", theta_out);
+                c.mrope_interleaved = cfg::get_bool(*sub, "mrope_interleaved", c.mrope_interleaved);
+                cfg::read_int_array(*sub, "mrope_section", c.mrope_section);
             };
-            if (rp.contains("sliding_attention")) parse_rope_sub(rp["sliding_attention"], cfg.rope_theta_swa);
-            if (rp.contains("deepseek_sparse_attention")) parse_rope_sub(rp["deepseek_sparse_attention"], cfg.rope_theta_sparse);
-            if (rp.contains("indexed_attention")) parse_rope_sub(rp["indexed_attention"], cfg.rope_theta_sparse);
-            if (rp.contains("sparse_attention")) parse_rope_sub(rp["sparse_attention"], cfg.rope_theta_sparse);
-            if (rp.contains("rope_theta") && rp["rope_theta"].is_number()) {
-                cfg.rope_theta_sparse = static_cast<float>(rp["rope_theta"].as_double());
-                cfg.rope_theta_swa = cfg.rope_theta_sparse;
+            parse_rope_sub(cfg::get_object(*rp, "sliding_attention"), c.rope_theta_swa);
+            parse_rope_sub(cfg::get_object(*rp, "deepseek_sparse_attention"), c.rope_theta_sparse);
+            parse_rope_sub(cfg::get_object(*rp, "indexed_attention"), c.rope_theta_sparse);
+            parse_rope_sub(cfg::get_object(*rp, "sparse_attention"), c.rope_theta_sparse);
+            if (rp->contains("rope_theta") && (*rp)["rope_theta"].is_number()) {
+                c.rope_theta_sparse = cfg::get_float(*rp, "rope_theta", c.rope_theta_sparse);
+                c.rope_theta_swa = c.rope_theta_sparse;
             }
         }
 
-        cfg.use_compressed_indexer = get_bool(tc, "use_compressed_indexer", cfg.use_compressed_indexer);
-        cfg.compressed_indexer_compress_ratio = get_int(tc, "compressed_indexer_compress_ratio", cfg.compressed_indexer_compress_ratio);
-        cfg.compressed_indexer_num_attention_heads = get_int(tc, "compressed_indexer_num_attention_heads",
-            get_int(tc, "index_n_heads", cfg.compressed_indexer_num_attention_heads));
-        cfg.compressed_indexer_head_dim = get_int(tc, "compressed_indexer_head_dim",
-            get_int(tc, "index_head_dim", cfg.compressed_indexer_head_dim));
-        cfg.compressed_indexer_group_topk = get_int(tc, "compressed_indexer_group_topk", cfg.compressed_indexer_group_topk);
-        cfg.compressed_indexer_candidate_topk = get_int(tc, "compressed_indexer_candidate_topk", cfg.compressed_indexer_candidate_topk);
-        cfg.compressed_indexer_skip_fine_select = get_bool(tc, "compressed_indexer_skip_fine_select", cfg.compressed_indexer_skip_fine_select);
-        cfg.compressed_indexer_key_pooling = get_str(tc, "compressed_indexer_key_pooling", cfg.compressed_indexer_key_pooling);
-        cfg.index_topk = get_int(tc, "index_topk", cfg.compressed_indexer_candidate_topk);
+        c.use_compressed_indexer = cfg::get_bool(tc, "use_compressed_indexer", c.use_compressed_indexer);
+        c.compressed_indexer_compress_ratio = cfg::get_int(tc, "compressed_indexer_compress_ratio", c.compressed_indexer_compress_ratio);
+        c.compressed_indexer_num_attention_heads = cfg::get_int_any(
+            tc, {"compressed_indexer_num_attention_heads", "index_n_heads"}, c.compressed_indexer_num_attention_heads);
+        c.compressed_indexer_head_dim = cfg::get_int_any(
+            tc, {"compressed_indexer_head_dim", "index_head_dim"}, c.compressed_indexer_head_dim);
+        c.compressed_indexer_group_topk = cfg::get_int(tc, "compressed_indexer_group_topk", c.compressed_indexer_group_topk);
+        c.compressed_indexer_candidate_topk = cfg::get_int(tc, "compressed_indexer_candidate_topk", c.compressed_indexer_candidate_topk);
+        c.compressed_indexer_skip_fine_select = cfg::get_bool(tc, "compressed_indexer_skip_fine_select", c.compressed_indexer_skip_fine_select);
+        c.compressed_indexer_key_pooling = cfg::get_str(tc, "compressed_indexer_key_pooling", c.compressed_indexer_key_pooling);
+        c.index_topk = cfg::get_int(tc, "index_topk", c.compressed_indexer_candidate_topk);
 
-        cfg.first_k_dense_replace = get_int(tc, "first_k_dense_replace", cfg.first_k_dense_replace);
-        cfg.intermediate_size = get_int(tc, "intermediate_size", cfg.intermediate_size);
-        cfg.moe_intermediate_size = get_int(tc, "moe_intermediate_size", cfg.moe_intermediate_size);
-        cfg.routed_expert_hidden_size = get_int(tc, "routed_expert_hidden_size", cfg.hidden_size);
-        cfg.n_routed_experts = get_int(tc, "n_routed_experts", cfg.n_routed_experts);
-        cfg.n_shared_experts = get_int(tc, "n_shared_experts", cfg.n_shared_experts);
-        cfg.num_experts_per_tok = get_int(tc, "num_experts_per_tok", cfg.num_experts_per_tok);
-        cfg.n_group = get_int(tc, "n_group", cfg.n_group);
-        cfg.topk_group = get_int(tc, "topk_group", cfg.topk_group);
-        cfg.norm_topk_prob = get_bool(tc, "norm_topk_prob", cfg.norm_topk_prob);
-        cfg.moe_router_use_sigmoid = get_bool(tc, "moe_router_use_sigmoid", cfg.moe_router_use_sigmoid);
-        cfg.moe_router_enable_expert_bias = get_bool(tc, "moe_router_enable_expert_bias", cfg.moe_router_enable_expert_bias);
-        cfg.routed_scaling_factor = get_float(tc, "routed_scaling_factor", cfg.routed_scaling_factor);
-        cfg.swiglu_limit = get_float(tc, "swiglu_limit", cfg.swiglu_limit);
+        c.first_k_dense_replace = cfg::get_int(tc, "first_k_dense_replace", c.first_k_dense_replace);
+        c.intermediate_size = cfg::get_int(tc, "intermediate_size", c.intermediate_size);
+        c.moe_intermediate_size = cfg::get_int(tc, "moe_intermediate_size", c.moe_intermediate_size);
+        c.routed_expert_hidden_size = cfg::get_int(tc, "routed_expert_hidden_size", c.hidden_size);
+        c.n_routed_experts = cfg::get_int(tc, "n_routed_experts", c.n_routed_experts);
+        c.n_shared_experts = cfg::get_int(tc, "n_shared_experts", c.n_shared_experts);
+        c.num_experts_per_tok = cfg::get_int(tc, "num_experts_per_tok", c.num_experts_per_tok);
+        c.n_group = cfg::get_int(tc, "n_group", c.n_group);
+        c.topk_group = cfg::get_int(tc, "topk_group", c.topk_group);
+        c.norm_topk_prob = cfg::get_bool(tc, "norm_topk_prob", c.norm_topk_prob);
+        c.moe_router_use_sigmoid = cfg::get_bool(tc, "moe_router_use_sigmoid", c.moe_router_use_sigmoid);
+        c.moe_router_enable_expert_bias = cfg::get_bool(tc, "moe_router_enable_expert_bias", c.moe_router_enable_expert_bias);
+        c.routed_scaling_factor = cfg::get_float(tc, "routed_scaling_factor", c.routed_scaling_factor);
+        c.swiglu_limit = cfg::get_float(tc, "swiglu_limit", c.swiglu_limit);
 
-        if (tc.contains("layer_types") && tc["layer_types"].is_array()) {
-            cfg.layer_types.clear();
-            for (const auto& v : tc["layer_types"].arr) {
-                if (v.is_string()) cfg.layer_types.push_back(v.as_str());
-            }
-        }
-        if (tc.contains("mlp_layer_types") && tc["mlp_layer_types"].is_array()) {
-            cfg.mlp_layer_types.clear();
-            for (const auto& v : tc["mlp_layer_types"].arr) {
-                if (v.is_string()) cfg.mlp_layer_types.push_back(v.as_str());
-            }
-        }
+        cfg::read_str_array(tc, "layer_types", c.layer_types);
+        cfg::read_str_array(tc, "mlp_layer_types", c.mlp_layer_types);
 
         if (tc.contains("engram_layer_ids")) {
-            cfg.engram_layer_ids.clear();
-            if (tc["engram_layer_ids"].is_array()) {
-                for (const auto& v : tc["engram_layer_ids"].arr) {
-                    if (v.is_number()) cfg.engram_layer_ids.push_back(static_cast<int>(v.as_int()));
-                }
-            }
+            c.engram_layer_ids.clear();
+            cfg::read_int_array(tc, "engram_layer_ids", c.engram_layer_ids);
         }
-        cfg.engram_max_ngram_size = get_int(tc, "engram_max_ngram_size", cfg.engram_max_ngram_size);
-        cfg.engram_n_embed_per_ngram = get_int(tc, "engram_n_embed_per_ngram", cfg.engram_n_embed_per_ngram);
-        cfg.engram_n_head_per_ngram = get_int(tc, "engram_n_head_per_ngram", cfg.engram_n_head_per_ngram);
-        cfg.engram_pad_id = get_int(tc, "engram_pad_id", cfg.engram_pad_id);
-        cfg.engram_lookup_table_size = get_int(tc, "engram_lookup_table_size", cfg.engram_lookup_table_size);
-        cfg.engram_seed = get_int(tc, "engram_seed", cfg.engram_seed);
-        cfg.engram_fp8_embedding = get_bool(tc, "engram_fp8_embedding", cfg.engram_fp8_embedding);
-        if (tc.contains("engram_layer_head_vocab_sizes") && tc["engram_layer_head_vocab_sizes"].is_object()) {
-            cfg.engram_layer_head_vocab_sizes.clear();
-            for (const auto& kv : tc["engram_layer_head_vocab_sizes"].obj) {
+        c.engram_max_ngram_size = cfg::get_int(tc, "engram_max_ngram_size", c.engram_max_ngram_size);
+        c.engram_n_embed_per_ngram = cfg::get_int(tc, "engram_n_embed_per_ngram", c.engram_n_embed_per_ngram);
+        c.engram_n_head_per_ngram = cfg::get_int(tc, "engram_n_head_per_ngram", c.engram_n_head_per_ngram);
+        c.engram_pad_id = cfg::get_int(tc, "engram_pad_id", c.engram_pad_id);
+        c.engram_lookup_table_size = cfg::get_int(tc, "engram_lookup_table_size", c.engram_lookup_table_size);
+        c.engram_seed = cfg::get_int(tc, "engram_seed", c.engram_seed);
+        c.engram_fp8_embedding = cfg::get_bool(tc, "engram_fp8_embedding", c.engram_fp8_embedding);
+        if (const auto* ev = cfg::get_object(tc, "engram_layer_head_vocab_sizes")) {
+            c.engram_layer_head_vocab_sizes.clear();
+            for (const auto& kv : ev->obj) {
                 int lid = std::stoi(kv.first);
                 std::vector<std::vector<int64_t>> orders;
                 if (kv.second.is_array()) {
@@ -503,81 +434,61 @@ struct Hy4FlashConfig {
                         orders.push_back(std::move(primes));
                     }
                 }
-                cfg.engram_layer_head_vocab_sizes[lid] = std::move(orders);
+                c.engram_layer_head_vocab_sizes[lid] = std::move(orders);
             }
         }
 
-        cfg.bos_token_id = get_int(tc, "bos_token_id", cfg.bos_token_id);
-        cfg.pad_token_id = get_int(tc, "pad_token_id", cfg.pad_token_id);
-        cfg.eos_token_id = get_int(tc, "eos_token_id", cfg.eos_token_id);
-        cfg.image_token_id = get_int(root, "image_token_id", cfg.image_token_id);
-        cfg.video_token_id = get_int(root, "video_token_id", cfg.video_token_id);
+        c.bos_token_id = cfg::get_int(tc, "bos_token_id", c.bos_token_id);
+        c.pad_token_id = cfg::get_int(tc, "pad_token_id", c.pad_token_id);
+        c.eos_token_id = cfg::get_int(tc, "eos_token_id", c.eos_token_id);
+        c.image_token_id = cfg::get_int(root, "image_token_id", c.image_token_id);
+        c.video_token_id = cfg::get_int(root, "video_token_id", c.video_token_id);
 
-        const json::Value* qc = nullptr;
-        if (root.contains("quantization_config") && root["quantization_config"].is_object()) {
-            qc = &root["quantization_config"];
-        } else if (tc.contains("quantization_config") && tc["quantization_config"].is_object()) {
-            qc = &tc["quantization_config"];
-        }
-        if (qc != nullptr) {
-            const std::string qm = get_str(*qc, "quant_method", "");
+        if (const auto* qc = cfg::get_object_fallback(root, tc, "quantization_config")) {
+            const std::string qm = cfg::get_str(*qc, "quant_method", "");
             if (qm == "compressed-tensors") {
-                cfg.quant_method = Hy4FlashQuantMethod::CompressedTensors;
-                if (qc->contains("config_groups") && (*qc)["config_groups"].is_object()) {
-                    const auto& cg = (*qc)["config_groups"];
-                    if (cg.contains("linear_fp8") && cg["linear_fp8"].is_object()) {
-                        const auto& lf = cg["linear_fp8"];
-                        if (lf.contains("weights") && lf["weights"].is_object() &&
-                            lf["weights"].contains("block_structure") && lf["weights"]["block_structure"].is_array()) {
-                            const auto& bs = lf["weights"]["block_structure"].arr;
-                            if (bs.size() >= 2 && bs[0].is_number() && bs[1].is_number()) {
-                                cfg.ct_fp8_block_rows = static_cast<int>(bs[0].as_int());
-                                cfg.ct_fp8_block_cols = static_cast<int>(bs[1].as_int());
+                c.quant_method = Hy4FlashQuantMethod::CompressedTensors;
+                if (const auto* cg = cfg::get_object(*qc, "config_groups")) {
+                    if (const auto* lf = cfg::get_object(*cg, "linear_fp8")) {
+                        if (const auto* w = cfg::get_object(*lf, "weights")) {
+                            std::vector<int> bs;
+                            if (cfg::read_int_array(*w, "block_structure", bs) && bs.size() >= 2) {
+                                c.ct_fp8_block_rows = bs[0];
+                                c.ct_fp8_block_cols = bs[1];
                             }
                         }
                     }
-                    if (cg.contains("moe_int4") && cg["moe_int4"].is_object()) {
-                        const auto& mi = cg["moe_int4"];
-                        if (mi.contains("weights") && mi["weights"].is_object()) {
-                            cfg.ct_int4_group_size = get_int(mi["weights"], "group_size", cfg.ct_int4_group_size);
+                    if (const auto* mi = cfg::get_object(*cg, "moe_int4")) {
+                        if (const auto* w = cfg::get_object(*mi, "weights")) {
+                            c.ct_int4_group_size = cfg::get_int(*w, "group_size", c.ct_int4_group_size);
                         }
                     }
                 }
             } else if (qm == "fitq" || qm == "fitq2") {
-                cfg.quant_method = Hy4FlashQuantMethod::Fitq2;
-                cfg.fitq2_manifest_file = get_str(*qc, "manifest", cfg.fitq2_manifest_file);
+                c.quant_method = Hy4FlashQuantMethod::Fitq2;
+                c.fitq2_manifest_file = cfg::get_str(*qc, "manifest", c.fitq2_manifest_file);
             }
         }
 
-        cfg.dfly_num_hidden_layers = get_int(root, "dfly_num_hidden_layers", cfg.dfly_num_hidden_layers);
-        cfg.dfly_block_size = get_int(root, "dfly_block_size", cfg.dfly_block_size);
-        cfg.dfly_context_local_window = get_int(root, "dfly_context_local_window", cfg.dfly_context_local_window);
-        cfg.dfly_mask_token_id = get_int(root, "dfly_mask_token_id", cfg.dfly_mask_token_id);
-        cfg.dfly_target_index_layer = get_int(root, "dfly_target_index_layer", cfg.dfly_target_index_layer);
-        cfg.dfly_target_index_topk = get_int(root, "dfly_target_index_topk", cfg.dfly_target_index_topk);
-        cfg.dfly_enable_logit_correction = get_bool(root, "dfly_enable_logit_correction", cfg.dfly_enable_logit_correction);
-        cfg.dfly_enable_confidence_head = get_bool(root, "dfly_enable_confidence_head", cfg.dfly_enable_confidence_head);
-        cfg.dfly_has_own_lm_head = get_bool(root, "dfly_has_own_lm_head", cfg.dfly_has_own_lm_head);
-        if (root.contains("dfly_target_kv_layers") && root["dfly_target_kv_layers"].is_array()) {
-            cfg.dfly_target_kv_layers.clear();
-            for (const auto& v : root["dfly_target_kv_layers"].arr) {
-                if (v.is_number()) cfg.dfly_target_kv_layers.push_back(static_cast<int>(v.as_int()));
-            }
-        }
+        c.dfly_num_hidden_layers = cfg::get_int(root, "dfly_num_hidden_layers", c.dfly_num_hidden_layers);
+        c.dfly_block_size = cfg::get_int(root, "dfly_block_size", c.dfly_block_size);
+        c.dfly_context_local_window = cfg::get_int(root, "dfly_context_local_window", c.dfly_context_local_window);
+        c.dfly_mask_token_id = cfg::get_int(root, "dfly_mask_token_id", c.dfly_mask_token_id);
+        c.dfly_target_index_layer = cfg::get_int(root, "dfly_target_index_layer", c.dfly_target_index_layer);
+        c.dfly_target_index_topk = cfg::get_int(root, "dfly_target_index_topk", c.dfly_target_index_topk);
+        c.dfly_enable_logit_correction = cfg::get_bool(root, "dfly_enable_logit_correction", c.dfly_enable_logit_correction);
+        c.dfly_enable_confidence_head = cfg::get_bool(root, "dfly_enable_confidence_head", c.dfly_enable_confidence_head);
+        c.dfly_has_own_lm_head = cfg::get_bool(root, "dfly_has_own_lm_head", c.dfly_has_own_lm_head);
+        cfg::read_int_array(root, "dfly_target_kv_layers", c.dfly_target_kv_layers);
 
-        return cfg;
+        return c;
     }
 
     /** Loads and validates `Hy4FlashConfig` from `model_dir/config.json`. */
     static Hy4FlashConfig load(const std::string& model_dir) {
-        const std::filesystem::path cfg_path = std::filesystem::path(model_dir) / "config.json";
-        std::ifstream f(cfg_path, std::ios::binary);
-        if (!f) throw std::runtime_error("Hy4Flash: cannot open " + cfg_path.string());
-        std::ostringstream ss;
-        ss << f.rdbuf();
-        Hy4FlashConfig cfg = parse_json(json::parse(ss.str()));
-        cfg.validate();
-        return cfg;
+        Hy4FlashConfig c = parse_json(cfg::load_dir_config_json(model_dir, "Hy4Flash: cannot open "));
+        c.validate();
+        return c;
     }
 };
 

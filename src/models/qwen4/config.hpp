@@ -1,9 +1,8 @@
 #pragma once
 #include "json.hpp"
+#include "model_config_loader.hpp"
 #include <cmath>
 #include <cstdint>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -135,135 +134,88 @@ struct Qwen4Config {
     }
 
     static bool is_qwen4_model_dir(const std::string& model_dir) {
-        std::ifstream f(model_dir + "/config.json");
-        if (!f) return false;
-        std::stringstream ss;
-        ss << f.rdbuf();
-        try {
-            auto root = json::parse(ss.str());
-            if (root.contains("model_type") && root["model_type"].is_string()) {
-                const std::string& mt = root["model_type"].as_str();
-                if (mt == "qwen4_moe" || mt == "qwen4_moe_text") return true;
-            }
-            if (root.contains("architectures") && root["architectures"].is_array()) {
-                for (const auto& a : root["architectures"].arr) {
-                    if (a.is_string() && a.as_str().find("Qwen4Moe") != std::string::npos) return true;
-                }
-            }
-        } catch (...) {}
-        return false;
+        return cfg::is_model_dir_matching(
+            model_dir, {"qwen4_moe", "qwen4_moe_text"}, {}, {"Qwen4Moe"}, false);
     }
 
     static Qwen4Config load(const std::string& path) {
-        std::ifstream f(path);
-        if (!f) throw std::runtime_error("Cannot open Qwen4 config.json: " + path);
-        std::stringstream ss;
-        ss << f.rdbuf();
-        auto root = json::parse(ss.str());
-        const auto& tc = root.contains("text_config") ? root["text_config"] : root;
+        auto root = cfg::load_json_file(path, "Cannot open Qwen4 config.json: ");
+        const auto& tc = cfg::unwrap_text_config(root);
 
         Qwen4Config c;
-        c.vocab_size = tc["vocab_size"].as_int(c.vocab_size);
+        c.vocab_size = cfg::get_int(tc, "vocab_size", c.vocab_size);
         c.unpadded_vocab_size = c.vocab_size;
-        c.hidden_size = tc["hidden_size"].as_int(c.hidden_size);
-        c.num_hidden_layers = tc["num_hidden_layers"].as_int(c.num_hidden_layers);
-        c.rms_norm_eps = (float)tc["rms_norm_eps"].as_double(c.rms_norm_eps);
-        c.max_position_embeddings = tc["max_position_embeddings"].as_int(c.max_position_embeddings);
-        if (tc.contains("tie_word_embeddings")) c.tie_word_embeddings = tc["tie_word_embeddings"].as_bool(false);
-        if (tc.contains("bos_token_id")) c.bos_token_id = tc["bos_token_id"].as_int(c.bos_token_id);
-        if (tc.contains("eos_token_id")) {
-            if (tc["eos_token_id"].is_array() && !tc["eos_token_id"].arr.empty())
-                c.eos_token_id = tc["eos_token_id"].arr[0].as_int(c.eos_token_id);
-            else
-                c.eos_token_id = tc["eos_token_id"].as_int(c.eos_token_id);
-        }
+        c.hidden_size = cfg::get_int(tc, "hidden_size", c.hidden_size);
+        c.num_hidden_layers = cfg::get_int(tc, "num_hidden_layers", c.num_hidden_layers);
+        c.rms_norm_eps = cfg::get_float(tc, "rms_norm_eps", c.rms_norm_eps);
+        c.max_position_embeddings = cfg::get_int(tc, "max_position_embeddings", c.max_position_embeddings);
+        c.tie_word_embeddings = cfg::get_bool(tc, "tie_word_embeddings", false);
+        c.bos_token_id = cfg::get_int(tc, "bos_token_id", c.bos_token_id);
+        c.eos_token_id = cfg::get_eos_token_id(tc, "eos_token_id", c.eos_token_id);
 
-        c.hc_count = tc["hc_count"].as_int(c.hc_count);
-        c.hc_lowrank = tc["hc_lowrank"].as_int(c.hc_lowrank);
+        c.hc_count = cfg::get_int(tc, "hc_count", c.hc_count);
+        c.hc_lowrank = cfg::get_int(tc, "hc_lowrank", c.hc_lowrank);
 
-        c.is_linear_layer.assign(c.num_hidden_layers, false);
-        if (tc.contains("layer_types") && tc["layer_types"].is_array()) {
-            for (int i = 0; i < c.num_hidden_layers && i < (int)tc["layer_types"].arr.size(); ++i) {
-                c.is_linear_layer[i] = (tc["layer_types"].arr[i].as_str() == "linear_attention");
-            }
-        } else {
-            int interval = tc.contains("full_attention_interval") ? tc["full_attention_interval"].as_int(4) : 4;
-            for (int i = 0; i < c.num_hidden_layers; ++i) {
-                c.is_linear_layer[i] = ((i + 1) % interval != 0);
-            }
-        }
+        int interval = cfg::get_int(tc, "full_attention_interval", 4);
+        c.is_linear_layer = cfg::parse_layer_type_mask(
+            tc, "layer_types", c.num_hidden_layers, "linear_attention",
+            [interval](int i) { return ((i + 1) % interval != 0); });
 
-        c.linear_conv_kernel_dim = tc["linear_conv_kernel_dim"].as_int(c.linear_conv_kernel_dim);
-        c.linear_num_key_heads = tc["linear_num_key_heads"].as_int(c.linear_num_key_heads);
-        c.linear_key_head_dim = tc["linear_key_head_dim"].as_int(c.linear_key_head_dim);
-        c.linear_num_value_heads = tc["linear_num_value_heads"].as_int(c.linear_num_value_heads);
-        c.linear_value_head_dim = tc["linear_value_head_dim"].as_int(c.linear_value_head_dim);
-        if (tc.contains("output_gate_type") && tc["output_gate_type"].is_string()) {
-            c.output_gate_type = tc["output_gate_type"].as_str();
-        }
+        c.linear_conv_kernel_dim = cfg::get_int(tc, "linear_conv_kernel_dim", c.linear_conv_kernel_dim);
+        c.linear_num_key_heads = cfg::get_int(tc, "linear_num_key_heads", c.linear_num_key_heads);
+        c.linear_key_head_dim = cfg::get_int(tc, "linear_key_head_dim", c.linear_key_head_dim);
+        c.linear_num_value_heads = cfg::get_int(tc, "linear_num_value_heads", c.linear_num_value_heads);
+        c.linear_value_head_dim = cfg::get_int(tc, "linear_value_head_dim", c.linear_value_head_dim);
+        c.output_gate_type = cfg::get_str(tc, "output_gate_type", c.output_gate_type);
 
-        c.num_attention_heads = tc["num_attention_heads"].as_int(c.num_attention_heads);
-        c.num_key_value_heads = tc["num_key_value_heads"].as_int(c.num_key_value_heads);
-        c.head_dim = tc["head_dim"].as_int(c.head_dim);
-        c.partial_rotary_factor = (float)tc["partial_rotary_factor"].as_double(c.partial_rotary_factor);
-        if (tc.contains("rope_parameters") && tc["rope_parameters"].is_object()) {
-            const auto& rp = tc["rope_parameters"];
-            c.rope_theta = (float)rp["rope_theta"].as_double(c.rope_theta);
-            c.partial_rotary_factor = (float)rp["partial_rotary_factor"].as_double(c.partial_rotary_factor);
-        } else if (tc.contains("rope_theta")) {
-            c.rope_theta = (float)tc["rope_theta"].as_double(c.rope_theta);
-        }
+        c.num_attention_heads = cfg::get_int(tc, "num_attention_heads", c.num_attention_heads);
+        c.num_key_value_heads = cfg::get_int(tc, "num_key_value_heads", c.num_key_value_heads);
+        c.head_dim = cfg::get_int(tc, "head_dim", c.head_dim);
+        cfg::read_rope_params(tc, c.rope_theta, &c.partial_rotary_factor);
         c.rotary_dim = (int)std::round((double)c.head_dim * (double)c.partial_rotary_factor);
 
-        c.indexer_budget = tc["indexer_budget"].as_int(c.indexer_budget);
-        c.indexer_compress_ratio = tc["indexer_compress_ratio"].as_int(c.indexer_compress_ratio);
-        c.indexer_head_dim = tc["indexer_head_dim"].as_int(c.indexer_head_dim);
-        c.indexer_kv_heads = tc["indexer_kv_heads"].as_int(c.indexer_kv_heads);
-        c.indexer_n_heads = tc["indexer_n_heads"].as_int(c.indexer_n_heads);
+        c.indexer_budget = cfg::get_int(tc, "indexer_budget", c.indexer_budget);
+        c.indexer_compress_ratio = cfg::get_int(tc, "indexer_compress_ratio", c.indexer_compress_ratio);
+        c.indexer_head_dim = cfg::get_int(tc, "indexer_head_dim", c.indexer_head_dim);
+        c.indexer_kv_heads = cfg::get_int(tc, "indexer_kv_heads", c.indexer_kv_heads);
+        c.indexer_n_heads = cfg::get_int(tc, "indexer_n_heads", c.indexer_n_heads);
 
-        c.num_experts = tc["num_experts"].as_int(c.num_experts);
-        c.num_experts_per_tok = tc["num_experts_per_tok"].as_int(c.num_experts_per_tok);
-        c.moe_intermediate_size = tc["moe_intermediate_size"].as_int(c.moe_intermediate_size);
-        c.shared_expert_intermediate_size = tc["shared_expert_intermediate_size"].as_int(c.shared_expert_intermediate_size);
-        if (tc.contains("norm_topk_prob")) c.norm_topk_prob = tc["norm_topk_prob"].as_bool(true);
+        c.num_experts = cfg::get_int(tc, "num_experts", c.num_experts);
+        c.num_experts_per_tok = cfg::get_int(tc, "num_experts_per_tok", c.num_experts_per_tok);
+        c.moe_intermediate_size = cfg::get_int(tc, "moe_intermediate_size", c.moe_intermediate_size);
+        c.shared_expert_intermediate_size = cfg::get_int(tc, "shared_expert_intermediate_size", c.shared_expert_intermediate_size);
+        c.norm_topk_prob = cfg::get_bool(tc, "norm_topk_prob", true);
 
-        if (tc.contains("ple_layer_ids") && tc["ple_layer_ids"].is_array()) {
-            for (const auto& x : tc["ple_layer_ids"].arr) {
-                c.ple_layer_ids.push_back(x.as_int());
-            }
-        }
-        c.ple_embed_dim = tc["ple_embed_dim"].as_int(c.ple_embed_dim);
-        c.ple_conv_kernel_size = tc["ple_conv_kernel_size"].as_int(c.ple_conv_kernel_size);
-        c.ngram_size = tc["ngram_size"].as_int(c.ngram_size);
-        c.heads_per_ngram = tc["heads_per_ngram"].as_int(c.heads_per_ngram);
-        if (tc.contains("ngram_vocab_size_base")) {
-            c.ngram_vocab_size_base = tc["ngram_vocab_size_base"].as_i64(c.ngram_vocab_size_base);
-        }
-        c.make_ngram_vocab_size_divisible_by = tc["make_ngram_vocab_size_divisible_by"].as_int(c.make_ngram_vocab_size_divisible_by);
-        c.split_ngram_parts = tc["split_ngram_parts"].as_int(c.split_ngram_parts);
-        if (tc.contains("seed")) c.seed = tc["seed"].as_int(c.seed);
+        cfg::read_int_array(tc, "ple_layer_ids", c.ple_layer_ids);
+        c.ple_embed_dim = cfg::get_int(tc, "ple_embed_dim", c.ple_embed_dim);
+        c.ple_conv_kernel_size = cfg::get_int(tc, "ple_conv_kernel_size", c.ple_conv_kernel_size);
+        c.ngram_size = cfg::get_int(tc, "ngram_size", c.ngram_size);
+        c.heads_per_ngram = cfg::get_int(tc, "heads_per_ngram", c.heads_per_ngram);
+        c.ngram_vocab_size_base = cfg::get_i64(tc, "ngram_vocab_size_base", c.ngram_vocab_size_base);
+        c.make_ngram_vocab_size_divisible_by = cfg::get_int(tc, "make_ngram_vocab_size_divisible_by", c.make_ngram_vocab_size_divisible_by);
+        c.split_ngram_parts = cfg::get_int(tc, "split_ngram_parts", c.split_ngram_parts);
+        c.seed = cfg::get_int(tc, "seed", c.seed);
 
-        c.mtp_num_hidden_layers = tc["mtp_num_hidden_layers"].as_int(c.mtp_num_hidden_layers);
+        c.mtp_num_hidden_layers = cfg::get_int(tc, "mtp_num_hidden_layers", c.mtp_num_hidden_layers);
 
-        if (root.contains("image_token_id")) c.image_token_id = root["image_token_id"].as_int(c.image_token_id);
-        if (root.contains("vision_start_token_id")) c.vision_start_token_id = root["vision_start_token_id"].as_int(c.vision_start_token_id);
-        if (root.contains("vision_end_token_id")) c.vision_end_token_id = root["vision_end_token_id"].as_int(c.vision_end_token_id);
-        bool lm_only = root.contains("language_model_only") && root["language_model_only"].as_bool(false);
-        if (!lm_only && root.contains("vision_config") && root["vision_config"].is_object()) {
-            const auto& vc = root["vision_config"];
-            c.has_vision = true;
-            c.vision_depth = vc["depth"].as_int(c.vision_depth);
-            c.vision_hidden_size = vc["hidden_size"].as_int(c.vision_hidden_size);
-            c.vision_intermediate_size = vc["intermediate_size"].as_int(c.vision_intermediate_size);
-            c.vision_num_heads = vc["num_heads"].as_int(c.vision_num_heads);
-            c.vision_in_channels = vc["in_channels"].as_int(c.vision_in_channels);
-            c.vision_patch_size = vc["patch_size"].as_int(c.vision_patch_size);
-            c.vision_spatial_merge_size = vc["spatial_merge_size"].as_int(c.vision_spatial_merge_size);
-            c.vision_temporal_patch_size = vc["temporal_patch_size"].as_int(c.vision_temporal_patch_size);
-            c.vision_num_position_embeddings = vc["num_position_embeddings"].as_int(c.vision_num_position_embeddings);
-            c.vision_out_hidden_size = vc["out_hidden_size"].as_int(c.vision_out_hidden_size);
-            if (vc.contains("layer_norm_eps")) {
-                c.vision_layer_norm_eps = (float)vc["layer_norm_eps"].as_double(c.vision_layer_norm_eps);
+        c.image_token_id = cfg::get_int(root, "image_token_id", c.image_token_id);
+        c.vision_start_token_id = cfg::get_int(root, "vision_start_token_id", c.vision_start_token_id);
+        c.vision_end_token_id = cfg::get_int(root, "vision_end_token_id", c.vision_end_token_id);
+        bool lm_only = cfg::get_bool(root, "language_model_only", false);
+        if (!lm_only) {
+            if (const auto* vc = cfg::get_object(root, "vision_config")) {
+                c.has_vision = true;
+                c.vision_depth = cfg::get_int(*vc, "depth", c.vision_depth);
+                c.vision_hidden_size = cfg::get_int(*vc, "hidden_size", c.vision_hidden_size);
+                c.vision_intermediate_size = cfg::get_int(*vc, "intermediate_size", c.vision_intermediate_size);
+                c.vision_num_heads = cfg::get_int(*vc, "num_heads", c.vision_num_heads);
+                c.vision_in_channels = cfg::get_int(*vc, "in_channels", c.vision_in_channels);
+                c.vision_patch_size = cfg::get_int(*vc, "patch_size", c.vision_patch_size);
+                c.vision_spatial_merge_size = cfg::get_int(*vc, "spatial_merge_size", c.vision_spatial_merge_size);
+                c.vision_temporal_patch_size = cfg::get_int(*vc, "temporal_patch_size", c.vision_temporal_patch_size);
+                c.vision_num_position_embeddings = cfg::get_int(*vc, "num_position_embeddings", c.vision_num_position_embeddings);
+                c.vision_out_hidden_size = cfg::get_int(*vc, "out_hidden_size", c.vision_out_hidden_size);
+                c.vision_layer_norm_eps = cfg::get_float(*vc, "layer_norm_eps", c.vision_layer_norm_eps);
             }
         }
         return c;

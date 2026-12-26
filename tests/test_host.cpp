@@ -126,6 +126,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/csa2_indexer_tile.hpp"
 #include "../src/expert_pool.hpp"
 #include "../src/cluster_discovery.hpp"
+#include "../src/model_config_loader.hpp"
 #include "models/inkling/config.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/rocm/cold_moe_offload.hpp"
@@ -18616,6 +18617,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_hy4_flash_metal_load.inc"
 #include "test_chat_template_registry.inc"
 #include "test_speculative_driver.inc"
+#include "test_model_config_loader.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -18715,6 +18717,11 @@ int main(int argc, char** argv) {
     run_test("test_fitq2_store_srow_f32_and_bf16_conversion", test_fitq2_store_srow_f32_and_bf16_conversion);
     run_test("test_fitq2_split_expert_packing_and_fp8_ple", test_fitq2_split_expert_packing_and_fp8_ple);
     run_test("glm_loop_config_defaults_and_layout", test_glm_loop_config_defaults_and_layout);
+    run_test("model_config_loader_unwrap_text_config", test_model_config_loader_unwrap_text_config);
+    run_test("model_config_loader_typed_scalars_and_aliases", test_model_config_loader_typed_scalars_and_aliases);
+    run_test("model_config_loader_arrays_eos_rope_and_layer_mask", test_model_config_loader_arrays_eos_rope_and_layer_mask);
+    run_test("model_config_loader_file_io_and_identity", test_model_config_loader_file_io_and_identity);
+    run_test("model_config_loader_model_configs_parity", test_model_config_loader_model_configs_parity);
     run_test("glm_loop_config_validation_errors", test_glm_loop_config_validation_errors);
     run_test("glm_loop_config_parse_real_glm54_json", test_glm_loop_config_parse_real_glm54_json);
     run_test("glm_loop_weight_name_remapping", test_glm_loop_weight_name_remapping);

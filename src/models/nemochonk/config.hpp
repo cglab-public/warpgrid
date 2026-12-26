@@ -1,6 +1,7 @@
 #pragma once
 #include "dflash2/config.hpp"
 #include "json.hpp"
+#include "model_config_loader.hpp"
 #include "sampling.hpp"
 #include <algorithm>
 #include <cmath>
@@ -142,290 +143,213 @@ struct NemoChonkConfig {
     int num_dense_ffn_blocks = 0;
 
     static bool is_nemochonk_model_dir(const std::string& model_dir) {
-        std::error_code ec;
-        std::string path = model_dir + "/params.json";
-        if (std::filesystem::is_regular_file(path, ec)) {
-            std::ifstream f(path, std::ios::binary);
-            if (f) {
-                std::stringstream ss;
-                ss << f.rdbuf();
-                try {
-                    auto root = json::parse(ss.str());
-                    if (root.is_object() &&
-                        root.contains("hybrid_layer_pattern") && root["hybrid_layer_pattern"].is_string() &&
-                        root.contains("gdp") && root["gdp"].is_object()) {
-                        return true;
-                    }
-                } catch (...) {
-                }
+        json::Value root;
+        if (cfg::try_parse_json_file(model_dir + "/params.json", root) &&
+            root.is_object() &&
+            root.contains("hybrid_layer_pattern") && root["hybrid_layer_pattern"].is_string() &&
+            cfg::get_object(root, "gdp") != nullptr) {
+            return true;
+        }
+        if (!cfg::try_parse_dir_config_json(model_dir, root) || !root.is_object()) return false;
+        if (cfg::matches_model_type(root, {"nemochonk", "nemochonk_text", "mistral_large5"})) {
+            return true;
+        }
+        if (const auto* tc = cfg::get_object(root, "text_config")) {
+            if (cfg::matches_model_type(*tc, {"nemochonk_text", "mistral_large5"}) &&
+                tc->contains("hybrid_layer_pattern") && (*tc)["hybrid_layer_pattern"].is_string()) {
+                return true;
             }
         }
-        std::string cfg_path = model_dir + "/config.json";
-        if (!std::filesystem::is_regular_file(cfg_path, ec)) return false;
-        std::ifstream cf(cfg_path, std::ios::binary);
-        if (!cf) return false;
-        std::stringstream css;
-        css << cf.rdbuf();
-        try {
-            auto root = json::parse(css.str());
-            if (!root.is_object()) return false;
-            std::string mt = root["model_type"].as_str();
-            if (mt == "nemochonk" || mt == "nemochonk_text" || mt == "mistral_large5") return true;
-            if (root.contains("text_config") && root["text_config"].is_object()) {
-                const auto& tc = root["text_config"];
-                std::string tmt = tc["model_type"].as_str();
-                if ((tmt == "nemochonk_text" || tmt == "mistral_large5") &&
-                    tc.contains("hybrid_layer_pattern") && tc["hybrid_layer_pattern"].is_string()) {
-                    return true;
-                }
-            }
-            return false;
-        } catch (...) {
-            return false;
-        }
+        return false;
     }
 
     static NemoChonkConfig from_json(const json::Value& root) {
         if (!root.is_object()) throw std::runtime_error("NemoChonk params.json root is not an object");
-        NemoChonkConfig cfg;
-        cfg.dim = root["dim"].as_int(cfg.dim);
-        cfg.n_layers = root["n_layers"].as_int(cfg.n_layers);
-        cfg.head_dim = root["head_dim"].as_int(cfg.head_dim);
-        cfg.hidden_dim = root["hidden_dim"].as_int(cfg.hidden_dim);
-        cfg.n_heads = root["n_heads"].as_int(cfg.n_heads);
-        cfg.n_kv_heads = root["n_kv_heads"].as_int(cfg.n_kv_heads);
-        cfg.norm_eps = (float)root["norm_eps"].as_double(cfg.norm_eps);
-        cfg.vocab_size = root["vocab_size"].as_int(cfg.vocab_size);
-        cfg.unpadded_vocab_size = cfg.vocab_size;
-        if (root.contains("max_position_embeddings")) {
-            cfg.max_position_embeddings = root["max_position_embeddings"].as_i64(cfg.max_position_embeddings);
-        }
-        if (root.contains("hybrid_layer_pattern") && root["hybrid_layer_pattern"].is_string()) {
-            cfg.hybrid_layer_pattern = root["hybrid_layer_pattern"].as_str();
-        }
-        if (root.contains("squared_relu_tanh_clamp_scale") && !root["squared_relu_tanh_clamp_scale"].is_null()) {
-            cfg.clamped_relu2_scale = (float)root["squared_relu_tanh_clamp_scale"].as_double(cfg.clamped_relu2_scale);
-        }
-        if (root.contains("unemb_logits_in_fp32") && root["unemb_logits_in_fp32"].is_bool()) {
-            cfg.unemb_logits_in_fp32 = root["unemb_logits_in_fp32"].as_bool();
-        }
+        NemoChonkConfig c;
+        c.dim = cfg::get_int(root, "dim", c.dim);
+        c.n_layers = cfg::get_int(root, "n_layers", c.n_layers);
+        c.head_dim = cfg::get_int(root, "head_dim", c.head_dim);
+        c.hidden_dim = cfg::get_int(root, "hidden_dim", c.hidden_dim);
+        c.n_heads = cfg::get_int(root, "n_heads", c.n_heads);
+        c.n_kv_heads = cfg::get_int(root, "n_kv_heads", c.n_kv_heads);
+        c.norm_eps = cfg::get_float(root, "norm_eps", c.norm_eps);
+        c.vocab_size = cfg::get_int(root, "vocab_size", c.vocab_size);
+        c.unpadded_vocab_size = c.vocab_size;
+        c.max_position_embeddings = cfg::get_i64(root, "max_position_embeddings", c.max_position_embeddings);
+        c.hybrid_layer_pattern = cfg::get_str(root, "hybrid_layer_pattern", c.hybrid_layer_pattern);
+        c.clamped_relu2_scale = cfg::get_float(root, "squared_relu_tanh_clamp_scale", c.clamped_relu2_scale);
+        c.unemb_logits_in_fp32 = cfg::get_bool(root, "unemb_logits_in_fp32", c.unemb_logits_in_fp32);
 
-        if (root.contains("residual") && root["residual"].is_object()) {
-            const auto& res = root["residual"];
-            if (res.contains("wide_residual") && res["wide_residual"].is_object()) {
-                const auto& wr = res["wide_residual"];
-                cfg.num_residuals = wr["num_residuals"].as_int(cfg.num_residuals);
-                if (wr.contains("retention") && wr["retention"].is_object()) {
-                    cfg.max_forget = (float)wr["retention"]["max_forget"].as_double(cfg.max_forget);
+        if (const auto* res = cfg::get_object(root, "residual")) {
+            if (const auto* wr = cfg::get_object(*res, "wide_residual")) {
+                c.num_residuals = cfg::get_int(*wr, "num_residuals", c.num_residuals);
+                if (const auto* ret = cfg::get_object(*wr, "retention")) {
+                    c.max_forget = cfg::get_float(*ret, "max_forget", c.max_forget);
                 }
             }
         }
 
-        if (root.contains("gdp") && root["gdp"].is_object()) {
-            const auto& g = root["gdp"];
-            cfg.gdp.n_qk_heads = g["n_qk_heads"].as_int(cfg.gdp.n_qk_heads);
-            cfg.gdp.n_v_heads = g["n_v_heads"].as_int(cfg.gdp.n_v_heads);
-            cfg.gdp.qk_head_dim = g["qk_head_dim"].as_int(cfg.gdp.qk_head_dim);
-            cfg.gdp.v_head_dim = g["v_head_dim"].as_int(cfg.gdp.v_head_dim);
-            cfg.gdp.conv_kernel_size = g["conv_kernel_size"].as_int(cfg.gdp.conv_kernel_size);
-            cfg.gdp.num_householder = g["num_householder"].as_int(cfg.gdp.num_householder);
-            if (g.contains("output_gate") && g["output_gate"].is_string()) {
-                cfg.gdp.output_gate = g["output_gate"].as_str();
-            }
-            if (g.contains("decay") && g["decay"].is_object()) {
-                const auto& dec = g["decay"];
-                if (dec.contains("activation") && dec["activation"].is_string()) {
-                    cfg.gdp.decay_activation = dec["activation"].as_str();
-                }
-                if (dec.contains("lower_bound") && !dec["lower_bound"].is_null()) {
-                    cfg.gdp.has_decay_lower_bound = true;
-                    cfg.gdp.decay_lower_bound = (float)dec["lower_bound"].as_double(0.0);
+        if (const auto* g = cfg::get_object(root, "gdp")) {
+            c.gdp.n_qk_heads = cfg::get_int(*g, "n_qk_heads", c.gdp.n_qk_heads);
+            c.gdp.n_v_heads = cfg::get_int(*g, "n_v_heads", c.gdp.n_v_heads);
+            c.gdp.qk_head_dim = cfg::get_int(*g, "qk_head_dim", c.gdp.qk_head_dim);
+            c.gdp.v_head_dim = cfg::get_int(*g, "v_head_dim", c.gdp.v_head_dim);
+            c.gdp.conv_kernel_size = cfg::get_int(*g, "conv_kernel_size", c.gdp.conv_kernel_size);
+            c.gdp.num_householder = cfg::get_int(*g, "num_householder", c.gdp.num_householder);
+            c.gdp.output_gate = cfg::get_str(*g, "output_gate", c.gdp.output_gate);
+            if (const auto* dec = cfg::get_object(*g, "decay")) {
+                c.gdp.decay_activation = cfg::get_str(*dec, "activation", c.gdp.decay_activation);
+                if (dec->contains("lower_bound") && !(*dec)["lower_bound"].is_null()) {
+                    c.gdp.has_decay_lower_bound = true;
+                    c.gdp.decay_lower_bound = cfg::get_float(*dec, "lower_bound", 0.0f);
                 }
             }
         }
 
-        if (root.contains("dsa") && root["dsa"].is_object()) {
-            const auto& d = root["dsa"];
-            cfg.dsa.topk = d["topk"].as_int(cfg.dsa.topk);
-            cfg.dsa.n_heads = d["n_heads"].as_int(cfg.dsa.n_heads);
-            cfg.dsa.head_dim = d["head_dim"].as_int(cfg.dsa.head_dim);
-            cfg.dsa.norm_eps = (float)d["norm_eps"].as_double(cfg.dsa.norm_eps);
-            if (d.contains("fp8_indexer") && d["fp8_indexer"].is_bool()) {
-                cfg.dsa.fp8_indexer = d["fp8_indexer"].as_bool();
-            }
-            if (d.contains("fp8_kv_cache") && d["fp8_kv_cache"].is_bool()) {
-                cfg.dsa.fp8_kv_cache = d["fp8_kv_cache"].as_bool();
-            }
-            if (d.contains("sharing") && d["sharing"].is_string()) {
-                std::stringstream ss(d["sharing"].as_str());
+        if (const auto* d = cfg::get_object(root, "dsa")) {
+            c.dsa.topk = cfg::get_int(*d, "topk", c.dsa.topk);
+            c.dsa.n_heads = cfg::get_int(*d, "n_heads", c.dsa.n_heads);
+            c.dsa.head_dim = cfg::get_int(*d, "head_dim", c.dsa.head_dim);
+            c.dsa.norm_eps = cfg::get_float(*d, "norm_eps", c.dsa.norm_eps);
+            c.dsa.fp8_indexer = cfg::get_bool(*d, "fp8_indexer", c.dsa.fp8_indexer);
+            c.dsa.fp8_kv_cache = cfg::get_bool(*d, "fp8_kv_cache", c.dsa.fp8_kv_cache);
+            if (d->contains("sharing") && (*d)["sharing"].is_string()) {
+                std::stringstream ss((*d)["sharing"].as_str());
                 std::string tok;
                 while (std::getline(ss, tok, ',')) {
-                    if (tok == "full") cfg.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Full);
-                    else if (tok == "shared") cfg.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Shared);
-                    else cfg.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Off);
+                    if (tok == "full") c.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Full);
+                    else if (tok == "shared") c.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Shared);
+                    else c.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Off);
                 }
             }
         }
 
-        if (root.contains("moe") && root["moe"].is_object()) {
-            const auto& m = root["moe"];
-            cfg.moe.num_experts = m["num_experts"].as_int(cfg.moe.num_experts);
-            cfg.moe.num_experts_per_tok = m["num_experts_per_tok"].as_int(cfg.moe.num_experts_per_tok);
-            cfg.moe.routed_scale = (float)m["routed_scale"].as_double(cfg.moe.routed_scale);
-            cfg.moe.expert_hidden_dim = m["expert_hidden_dim"].as_int(cfg.moe.expert_hidden_dim);
-            cfg.moe.expert_latent_dim = m["expert_latent_dim"].as_int(cfg.moe.expert_latent_dim);
-            cfg.moe.num_shared_experts = m["num_shared_experts"].as_int(cfg.moe.num_shared_experts);
-            if (m.contains("expert_latent_rms_norm") && m["expert_latent_rms_norm"].is_bool()) {
-                cfg.moe.expert_latent_rms_norm = m["expert_latent_rms_norm"].as_bool();
-            }
-            if (m.contains("shortcut_moe_pos1") && m["shortcut_moe_pos1"].is_bool()) {
-                cfg.moe.shortcut_moe_pos1 = m["shortcut_moe_pos1"].as_bool();
-            }
-            if (m.contains("use_load_balancing_bias") && m["use_load_balancing_bias"].is_bool()) {
-                cfg.moe.use_load_balancing_bias = m["use_load_balancing_bias"].as_bool();
-            }
-            if (m.contains("router_bias_space") && m["router_bias_space"].is_string()) {
-                const std::string& bs = m["router_bias_space"].as_str();
-                if (bs == "logit") cfg.moe.router_bias_space = NemoChonkRouterBiasSpace::Logit;
-                else cfg.moe.router_bias_space = NemoChonkRouterBiasSpace::Score;
+        if (const auto* m = cfg::get_object(root, "moe")) {
+            c.moe.num_experts = cfg::get_int(*m, "num_experts", c.moe.num_experts);
+            c.moe.num_experts_per_tok = cfg::get_int(*m, "num_experts_per_tok", c.moe.num_experts_per_tok);
+            c.moe.routed_scale = cfg::get_float(*m, "routed_scale", c.moe.routed_scale);
+            c.moe.expert_hidden_dim = cfg::get_int(*m, "expert_hidden_dim", c.moe.expert_hidden_dim);
+            c.moe.expert_latent_dim = cfg::get_int(*m, "expert_latent_dim", c.moe.expert_latent_dim);
+            c.moe.num_shared_experts = cfg::get_int(*m, "num_shared_experts", c.moe.num_shared_experts);
+            c.moe.expert_latent_rms_norm = cfg::get_bool(*m, "expert_latent_rms_norm", c.moe.expert_latent_rms_norm);
+            c.moe.shortcut_moe_pos1 = cfg::get_bool(*m, "shortcut_moe_pos1", c.moe.shortcut_moe_pos1);
+            c.moe.use_load_balancing_bias = cfg::get_bool(*m, "use_load_balancing_bias", c.moe.use_load_balancing_bias);
+            if (m->contains("router_bias_space") && (*m)["router_bias_space"].is_string()) {
+                c.moe.router_bias_space = ((*m)["router_bias_space"].as_str() == "logit")
+                    ? NemoChonkRouterBiasSpace::Logit
+                    : NemoChonkRouterBiasSpace::Score;
             }
         }
 
-        if (root.contains("mtp") && root["mtp"].is_object()) {
-            const auto& mp = root["mtp"];
-            cfg.mtp.enabled = true;
-            cfg.mtp.n_layers = mp["n_layers"].as_int(cfg.mtp.n_layers);
-            cfg.mtp.depth = mp["depth"].as_int(cfg.mtp.depth);
-            if (mp.contains("norm_strategy") && mp["norm_strategy"].is_string()) {
-                cfg.mtp.norm_strategy = mp["norm_strategy"].as_str();
-            }
-            if (mp.contains("is_moe") && mp["is_moe"].is_bool()) cfg.mtp.is_moe = mp["is_moe"].as_bool();
-            if (mp.contains("shortcut_moe") && mp["shortcut_moe"].is_bool()) cfg.mtp.shortcut_moe = mp["shortcut_moe"].as_bool();
-            if (mp.contains("dsa") && mp["dsa"].is_object()) {
-                const auto& md = mp["dsa"];
-                cfg.mtp.dsa_topk = md["topk"].as_int(cfg.dsa.topk);
-                cfg.mtp.dsa_n_heads = md["n_heads"].as_int(cfg.dsa.n_heads);
-                cfg.mtp.dsa_head_dim = md["head_dim"].as_int(cfg.dsa.head_dim);
-                cfg.mtp.dsa_norm_eps = (float)md["norm_eps"].as_double(cfg.dsa.norm_eps);
-                if (md.contains("fp8_indexer") && md["fp8_indexer"].is_bool()) cfg.mtp.dsa_fp8_indexer = md["fp8_indexer"].as_bool();
+        if (const auto* mp = cfg::get_object(root, "mtp")) {
+            c.mtp.enabled = true;
+            c.mtp.n_layers = cfg::get_int(*mp, "n_layers", c.mtp.n_layers);
+            c.mtp.depth = cfg::get_int(*mp, "depth", c.mtp.depth);
+            c.mtp.norm_strategy = cfg::get_str(*mp, "norm_strategy", c.mtp.norm_strategy);
+            c.mtp.is_moe = cfg::get_bool(*mp, "is_moe", c.mtp.is_moe);
+            c.mtp.shortcut_moe = cfg::get_bool(*mp, "shortcut_moe", c.mtp.shortcut_moe);
+            if (const auto* md = cfg::get_object(*mp, "dsa")) {
+                c.mtp.dsa_topk = cfg::get_int(*md, "topk", c.dsa.topk);
+                c.mtp.dsa_n_heads = cfg::get_int(*md, "n_heads", c.dsa.n_heads);
+                c.mtp.dsa_head_dim = cfg::get_int(*md, "head_dim", c.dsa.head_dim);
+                c.mtp.dsa_norm_eps = cfg::get_float(*md, "norm_eps", c.dsa.norm_eps);
+                c.mtp.dsa_fp8_indexer = cfg::get_bool(*md, "fp8_indexer", c.mtp.dsa_fp8_indexer);
             } else {
-                cfg.mtp.dsa_topk = cfg.dsa.topk;
-                cfg.mtp.dsa_n_heads = cfg.dsa.n_heads;
-                cfg.mtp.dsa_head_dim = cfg.dsa.head_dim;
-                cfg.mtp.dsa_norm_eps = cfg.dsa.norm_eps;
+                c.mtp.dsa_topk = c.dsa.topk;
+                c.mtp.dsa_n_heads = c.dsa.n_heads;
+                c.mtp.dsa_head_dim = c.dsa.head_dim;
+                c.mtp.dsa_norm_eps = c.dsa.norm_eps;
             }
         }
 
-        cfg.build_block_layout();
-        return cfg;
+        c.build_block_layout();
+        return c;
     }
 
     static NemoChonkConfig from_hf_json(const json::Value& root) {
         if (!root.is_object()) throw std::runtime_error("NemoChonk config.json root is not an object");
-        const json::Value& tc = (root.contains("text_config") && root["text_config"].is_object()) ? root["text_config"] : root;
-        NemoChonkConfig cfg;
-        cfg.dim = tc["hidden_size"].as_int(cfg.dim);
-        cfg.n_layers = tc["num_hidden_layers"].as_int(cfg.n_layers);
-        cfg.head_dim = tc["head_dim"].as_int(cfg.head_dim);
-        cfg.hidden_dim = tc["intermediate_size"].as_int(cfg.hidden_dim);
-        cfg.n_heads = tc["num_attention_heads"].as_int(cfg.n_heads);
-        cfg.n_kv_heads = tc["num_key_value_heads"].as_int(cfg.n_kv_heads);
-        cfg.norm_eps = (float)tc["rms_norm_eps"].as_double(cfg.norm_eps);
-        cfg.vocab_size = tc["vocab_size"].as_int(cfg.vocab_size);
-        cfg.unpadded_vocab_size = cfg.vocab_size;
-        if (tc.contains("max_position_embeddings")) {
-            cfg.max_position_embeddings = tc["max_position_embeddings"].as_i64(cfg.max_position_embeddings);
-        }
-        if (tc.contains("hybrid_layer_pattern") && tc["hybrid_layer_pattern"].is_string()) {
-            cfg.hybrid_layer_pattern = tc["hybrid_layer_pattern"].as_str();
-        }
-        if (tc.contains("squared_relu_tanh_clamp_scale") && !tc["squared_relu_tanh_clamp_scale"].is_null()) {
-            cfg.clamped_relu2_scale = (float)tc["squared_relu_tanh_clamp_scale"].as_double(cfg.clamped_relu2_scale);
-        } else if (tc.contains("activation_tanh_clamp_scale") && !tc["activation_tanh_clamp_scale"].is_null()) {
-            cfg.clamped_relu2_scale = (float)tc["activation_tanh_clamp_scale"].as_double(cfg.clamped_relu2_scale);
-        }
-        if (tc.contains("unemb_logits_in_fp32") && tc["unemb_logits_in_fp32"].is_bool()) {
-            cfg.unemb_logits_in_fp32 = tc["unemb_logits_in_fp32"].as_bool();
-        }
-        cfg.num_residuals = tc.contains("wide_residual_num_streams")
-            ? tc["wide_residual_num_streams"].as_int(cfg.num_residuals)
-            : tc["num_residual_streams"].as_int(cfg.num_residuals);
-        cfg.max_forget = (float)tc["wide_residual_max_forget"].as_double(cfg.max_forget);
+        const json::Value& tc = cfg::unwrap_text_config(root);
+        NemoChonkConfig c;
+        c.dim = cfg::get_int(tc, "hidden_size", c.dim);
+        c.n_layers = cfg::get_int(tc, "num_hidden_layers", c.n_layers);
+        c.head_dim = cfg::get_int(tc, "head_dim", c.head_dim);
+        c.hidden_dim = cfg::get_int(tc, "intermediate_size", c.hidden_dim);
+        c.n_heads = cfg::get_int(tc, "num_attention_heads", c.n_heads);
+        c.n_kv_heads = cfg::get_int(tc, "num_key_value_heads", c.n_kv_heads);
+        c.norm_eps = cfg::get_float(tc, "rms_norm_eps", c.norm_eps);
+        c.vocab_size = cfg::get_int(tc, "vocab_size", c.vocab_size);
+        c.unpadded_vocab_size = c.vocab_size;
+        c.max_position_embeddings = cfg::get_i64(tc, "max_position_embeddings", c.max_position_embeddings);
+        c.hybrid_layer_pattern = cfg::get_str(tc, "hybrid_layer_pattern", c.hybrid_layer_pattern);
+        c.clamped_relu2_scale = cfg::get_float_any(
+            tc, {"squared_relu_tanh_clamp_scale", "activation_tanh_clamp_scale"}, c.clamped_relu2_scale);
+        c.unemb_logits_in_fp32 = cfg::get_bool(tc, "unemb_logits_in_fp32", c.unemb_logits_in_fp32);
+        c.num_residuals = cfg::get_int_any(tc, {"wide_residual_num_streams", "num_residual_streams"}, c.num_residuals);
+        c.max_forget = cfg::get_float(tc, "wide_residual_max_forget", c.max_forget);
 
-        cfg.gdp.n_qk_heads = tc.contains("gdp_n_qk_heads") ? tc["gdp_n_qk_heads"].as_int(cfg.gdp.n_qk_heads) : tc["linear_num_key_heads"].as_int(cfg.gdp.n_qk_heads);
-        cfg.gdp.n_v_heads = tc.contains("gdp_n_v_heads") ? tc["gdp_n_v_heads"].as_int(cfg.gdp.n_v_heads) : tc["linear_num_value_heads"].as_int(cfg.gdp.n_v_heads);
-        cfg.gdp.qk_head_dim = tc.contains("gdp_qk_head_dim") ? tc["gdp_qk_head_dim"].as_int(cfg.gdp.qk_head_dim) : tc["linear_key_head_dim"].as_int(cfg.gdp.qk_head_dim);
-        cfg.gdp.v_head_dim = tc.contains("gdp_v_head_dim") ? tc["gdp_v_head_dim"].as_int(cfg.gdp.v_head_dim) : tc["linear_value_head_dim"].as_int(cfg.gdp.v_head_dim);
-        cfg.gdp.conv_kernel_size = tc.contains("gdp_conv_kernel_size") ? tc["gdp_conv_kernel_size"].as_int(cfg.gdp.conv_kernel_size) : tc["linear_conv_kernel_dim"].as_int(cfg.gdp.conv_kernel_size);
-        cfg.gdp.num_householder = tc.contains("gdp_num_householder") ? tc["gdp_num_householder"].as_int(cfg.gdp.num_householder) : tc["linear_num_householder"].as_int(cfg.gdp.num_householder);
+        c.gdp.n_qk_heads = cfg::get_int_any(tc, {"gdp_n_qk_heads", "linear_num_key_heads"}, c.gdp.n_qk_heads);
+        c.gdp.n_v_heads = cfg::get_int_any(tc, {"gdp_n_v_heads", "linear_num_value_heads"}, c.gdp.n_v_heads);
+        c.gdp.qk_head_dim = cfg::get_int_any(tc, {"gdp_qk_head_dim", "linear_key_head_dim"}, c.gdp.qk_head_dim);
+        c.gdp.v_head_dim = cfg::get_int_any(tc, {"gdp_v_head_dim", "linear_value_head_dim"}, c.gdp.v_head_dim);
+        c.gdp.conv_kernel_size = cfg::get_int_any(tc, {"gdp_conv_kernel_size", "linear_conv_kernel_dim"}, c.gdp.conv_kernel_size);
+        c.gdp.num_householder = cfg::get_int_any(tc, {"gdp_num_householder", "linear_num_householder"}, c.gdp.num_householder);
         if (tc.contains("gdp_decay_lower_bound") && !tc["gdp_decay_lower_bound"].is_null()) {
-            cfg.gdp.has_decay_lower_bound = true;
-            cfg.gdp.decay_lower_bound = (float)tc["gdp_decay_lower_bound"].as_double(0.0);
+            c.gdp.has_decay_lower_bound = true;
+            c.gdp.decay_lower_bound = cfg::get_float(tc, "gdp_decay_lower_bound", 0.0f);
         } else if (tc.contains("linear_decay_lower_bound") && !tc["linear_decay_lower_bound"].is_null()) {
-            cfg.gdp.has_decay_lower_bound = true;
-            cfg.gdp.decay_lower_bound = (float)tc["linear_decay_lower_bound"].as_double(0.0);
+            c.gdp.has_decay_lower_bound = true;
+            c.gdp.decay_lower_bound = cfg::get_float(tc, "linear_decay_lower_bound", 0.0f);
         }
 
-        cfg.dsa.topk = tc.contains("dsa_topk") ? tc["dsa_topk"].as_int(cfg.dsa.topk) : tc["index_topk"].as_int(cfg.dsa.topk);
-        cfg.dsa.n_heads = tc.contains("dsa_n_heads") ? tc["dsa_n_heads"].as_int(cfg.dsa.n_heads) : tc["index_n_heads"].as_int(cfg.dsa.n_heads);
-        cfg.dsa.head_dim = tc.contains("dsa_head_dim") ? tc["dsa_head_dim"].as_int(cfg.dsa.head_dim) : tc["index_head_dim"].as_int(cfg.dsa.head_dim);
-        cfg.dsa.norm_eps = tc.contains("dsa_norm_eps") ? (float)tc["dsa_norm_eps"].as_double(cfg.dsa.norm_eps) : (float)tc["indexer_norm_eps"].as_double(cfg.dsa.norm_eps);
+        c.dsa.topk = cfg::get_int_any(tc, {"dsa_topk", "index_topk"}, c.dsa.topk);
+        c.dsa.n_heads = cfg::get_int_any(tc, {"dsa_n_heads", "index_n_heads"}, c.dsa.n_heads);
+        c.dsa.head_dim = cfg::get_int_any(tc, {"dsa_head_dim", "index_head_dim"}, c.dsa.head_dim);
+        c.dsa.norm_eps = cfg::get_float_any(tc, {"dsa_norm_eps", "indexer_norm_eps"}, c.dsa.norm_eps);
         if (tc.contains("dsa_sharing") && tc["dsa_sharing"].is_string()) {
             std::stringstream ss(tc["dsa_sharing"].as_str());
             std::string tok;
             while (std::getline(ss, tok, ',')) {
-                if (tok == "full") cfg.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Full);
-                else if (tok == "shared") cfg.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Shared);
-                else cfg.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Off);
+                if (tok == "full") c.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Full);
+                else if (tok == "shared") c.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Shared);
+                else c.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Off);
             }
         } else if (tc.contains("dsa_sharing") && tc["dsa_sharing"].is_array()) {
             for (const auto& el : tc["dsa_sharing"].arr) {
                 const std::string& tok = el.as_str();
-                if (tok == "full") cfg.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Full);
-                else if (tok == "shared") cfg.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Shared);
-                else cfg.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Off);
+                if (tok == "full") c.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Full);
+                else if (tok == "shared") c.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Shared);
+                else c.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Off);
             }
         }
 
-        cfg.moe.num_experts = tc.contains("moe_num_experts") ? tc["moe_num_experts"].as_int(cfg.moe.num_experts) : tc["n_routed_experts"].as_int(cfg.moe.num_experts);
-        cfg.moe.num_experts_per_tok = tc.contains("moe_num_experts_per_tok") ? tc["moe_num_experts_per_tok"].as_int(cfg.moe.num_experts_per_tok) : tc["num_experts_per_tok"].as_int(cfg.moe.num_experts_per_tok);
-        cfg.moe.routed_scale = tc.contains("moe_routed_scale") ? (float)tc["moe_routed_scale"].as_double(cfg.moe.routed_scale) : (float)tc["routed_scaling_factor"].as_double(cfg.moe.routed_scale);
-        cfg.moe.expert_hidden_dim = tc.contains("moe_expert_hidden_dim") ? tc["moe_expert_hidden_dim"].as_int(cfg.moe.expert_hidden_dim) : tc["moe_intermediate_size"].as_int(cfg.moe.expert_hidden_dim);
-        cfg.moe.expert_latent_dim = tc.contains("moe_expert_latent_dim") ? tc["moe_expert_latent_dim"].as_int(cfg.moe.expert_latent_dim) : tc["moe_latent_size"].as_int(cfg.moe.expert_latent_dim);
-        cfg.moe.num_shared_experts = tc.contains("moe_num_shared_experts") ? tc["moe_num_shared_experts"].as_int(cfg.moe.num_shared_experts) : tc["n_shared_experts"].as_int(cfg.moe.num_shared_experts);
-        if (tc.contains("moe_expert_latent_rms_norm") && tc["moe_expert_latent_rms_norm"].is_bool()) {
-            cfg.moe.expert_latent_rms_norm = tc["moe_expert_latent_rms_norm"].as_bool();
-        }
-        if (tc.contains("moe_shortcut_pos1") && tc["moe_shortcut_pos1"].is_bool()) {
-            cfg.moe.shortcut_moe_pos1 = tc["moe_shortcut_pos1"].as_bool();
-        } else if (tc.contains("shortcut_moe_pos1") && tc["shortcut_moe_pos1"].is_bool()) {
-            cfg.moe.shortcut_moe_pos1 = tc["shortcut_moe_pos1"].as_bool();
-        }
-        if (tc.contains("moe_router_bias_space") && tc["moe_router_bias_space"].is_string()) {
-            const std::string& bs = tc["moe_router_bias_space"].as_str();
-            cfg.moe.router_bias_space = (bs == "logit") ? NemoChonkRouterBiasSpace::Logit : NemoChonkRouterBiasSpace::Score;
-        } else if (tc.contains("router_bias_space") && tc["router_bias_space"].is_string()) {
-            const std::string& bs = tc["router_bias_space"].as_str();
-            cfg.moe.router_bias_space = (bs == "logit") ? NemoChonkRouterBiasSpace::Logit : NemoChonkRouterBiasSpace::Score;
+        c.moe.num_experts = cfg::get_int_any(tc, {"moe_num_experts", "n_routed_experts"}, c.moe.num_experts);
+        c.moe.num_experts_per_tok = cfg::get_int_any(tc, {"moe_num_experts_per_tok", "num_experts_per_tok"}, c.moe.num_experts_per_tok);
+        c.moe.routed_scale = cfg::get_float_any(tc, {"moe_routed_scale", "routed_scaling_factor"}, c.moe.routed_scale);
+        c.moe.expert_hidden_dim = cfg::get_int_any(tc, {"moe_expert_hidden_dim", "moe_intermediate_size"}, c.moe.expert_hidden_dim);
+        c.moe.expert_latent_dim = cfg::get_int_any(tc, {"moe_expert_latent_dim", "moe_latent_size"}, c.moe.expert_latent_dim);
+        c.moe.num_shared_experts = cfg::get_int_any(tc, {"moe_num_shared_experts", "n_shared_experts"}, c.moe.num_shared_experts);
+        c.moe.expert_latent_rms_norm = cfg::get_bool(tc, "moe_expert_latent_rms_norm", c.moe.expert_latent_rms_norm);
+        c.moe.shortcut_moe_pos1 = cfg::get_bool_any(tc, {"moe_shortcut_pos1", "shortcut_moe_pos1"}, c.moe.shortcut_moe_pos1);
+        const std::string bs = cfg::get_str_any(tc, {"moe_router_bias_space", "router_bias_space"}, "");
+        if (!bs.empty()) {
+            c.moe.router_bias_space = (bs == "logit") ? NemoChonkRouterBiasSpace::Logit : NemoChonkRouterBiasSpace::Score;
         }
 
-        if (tc.contains("mtp_num_hidden_layers") && tc["mtp_num_hidden_layers"].as_int(0) > 0) {
-            cfg.mtp.enabled = true;
-            cfg.mtp.n_layers = tc["mtp_num_hidden_layers"].as_int(1);
-            cfg.mtp.depth = tc["mtp_depth"].as_int(cfg.mtp.depth);
-            if (tc.contains("mtp_norm_strategy") && tc["mtp_norm_strategy"].is_string()) {
-                cfg.mtp.norm_strategy = tc["mtp_norm_strategy"].as_str();
-            }
-            if (tc.contains("mtp_is_moe") && tc["mtp_is_moe"].is_bool()) cfg.mtp.is_moe = tc["mtp_is_moe"].as_bool();
-            if (tc.contains("mtp_shortcut_moe") && tc["mtp_shortcut_moe"].is_bool()) cfg.mtp.shortcut_moe = tc["mtp_shortcut_moe"].as_bool();
-            cfg.mtp.dsa_topk = tc["mtp_dsa_topk"].as_int(cfg.dsa.topk);
-            cfg.mtp.dsa_n_heads = tc["mtp_dsa_n_heads"].as_int(cfg.dsa.n_heads);
-            cfg.mtp.dsa_head_dim = tc["mtp_dsa_head_dim"].as_int(cfg.dsa.head_dim);
-            cfg.mtp.dsa_norm_eps = (float)tc["mtp_dsa_norm_eps"].as_double(cfg.dsa.norm_eps);
+        if (cfg::get_int(tc, "mtp_num_hidden_layers", 0) > 0) {
+            c.mtp.enabled = true;
+            c.mtp.n_layers = cfg::get_int(tc, "mtp_num_hidden_layers", 1);
+            c.mtp.depth = cfg::get_int(tc, "mtp_depth", c.mtp.depth);
+            c.mtp.norm_strategy = cfg::get_str(tc, "mtp_norm_strategy", c.mtp.norm_strategy);
+            c.mtp.is_moe = cfg::get_bool(tc, "mtp_is_moe", c.mtp.is_moe);
+            c.mtp.shortcut_moe = cfg::get_bool(tc, "mtp_shortcut_moe", c.mtp.shortcut_moe);
+            c.mtp.dsa_topk = cfg::get_int(tc, "mtp_dsa_topk", c.dsa.topk);
+            c.mtp.dsa_n_heads = cfg::get_int(tc, "mtp_dsa_n_heads", c.dsa.n_heads);
+            c.mtp.dsa_head_dim = cfg::get_int(tc, "mtp_dsa_head_dim", c.dsa.head_dim);
+            c.mtp.dsa_norm_eps = cfg::get_float(tc, "mtp_dsa_norm_eps", c.dsa.norm_eps);
         }
 
-        cfg.build_block_layout();
-        return cfg;
+        c.build_block_layout();
+        return c;
     }
 
     static NemoChonkConfig from_json_str(const std::string& s) {
@@ -438,17 +362,13 @@ struct NemoChonkConfig {
         if (std::filesystem::is_regular_file(path, ec)) {
             std::ifstream f(path, std::ios::binary);
             if (f) {
-                std::stringstream ss;
+                std::ostringstream ss;
                 ss << f.rdbuf();
                 return from_json_str(ss.str());
             }
         }
         std::string cfg_path = model_dir + "/config.json";
-        std::ifstream cf(cfg_path, std::ios::binary);
-        if (!cf) throw std::runtime_error("Cannot open " + path + " or " + cfg_path);
-        std::stringstream css;
-        css << cf.rdbuf();
-        return from_hf_json(json::parse(css.str()));
+        return from_hf_json(cfg::load_json_file(cfg_path, "Cannot open " + path + " or "));
     }
 
     void build_block_layout() {

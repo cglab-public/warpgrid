@@ -1,6 +1,7 @@
 #pragma once
 #include "expert_offload.hpp"
 #include "json.hpp"
+#include "model_config_loader.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -571,137 +572,80 @@ struct ErgoConfig {
     }
 
     static bool is_ergo_model_dir(const std::string& model_dir) {
-        std::ifstream f(model_dir + "/config.json");
-        if (!f) return false;
-        std::stringstream ss;
-        ss << f.rdbuf();
-        try {
-            auto root = json::parse(ss.str());
-            if (root.contains("model_type") && root["model_type"].is_string()) {
-                if (root["model_type"].as_str() == "ergo") return true;
-            }
-            if (root.contains("architectures") && root["architectures"].is_array()) {
-                for (const auto& a : root["architectures"].arr) {
-                    if (a.is_string() && a.as_str().find("ErgoForCausalLM") != std::string::npos) {
-                        return true;
-                    }
-                }
-            }
-        } catch (...) {}
-        return false;
+        return cfg::is_model_dir_matching(model_dir, {"ergo"}, {}, {"ErgoForCausalLM"}, false);
     }
 
     static ErgoConfig load(const std::string& path) {
-        std::ifstream f(path);
-        if (!f) throw std::runtime_error("Cannot open Ergo config.json: " + path);
-        std::stringstream ss;
-        ss << f.rdbuf();
-        auto root = json::parse(ss.str());
+        auto root = cfg::load_json_file(path, "Cannot open Ergo config.json: ");
 
         ErgoConfig c;
-        c.vocab_size = root["vocab_size"].as_int(c.vocab_size);
+        c.vocab_size = cfg::get_int(root, "vocab_size", c.vocab_size);
         c.unpadded_vocab_size = c.vocab_size;
-        c.hidden_size = root["hidden_size"].as_int(c.hidden_size);
-        c.num_hidden_layers = root["num_hidden_layers"].as_int(c.num_hidden_layers);
-        c.num_dense_blocks = root["num_dense_blocks"].as_int(c.num_dense_blocks);
-        c.first_dense_intermediate_size = root["first_dense_intermediate_size"].as_int(c.first_dense_intermediate_size);
-        c.intermediate_size = root["intermediate_size"].as_int(c.intermediate_size);
-        c.moe_intermediate_size = root["moe_intermediate_size"].as_int(c.moe_intermediate_size);
-        c.shared_intermediate_size = root["shared_intermediate_size"].as_int(c.shared_intermediate_size);
+        c.hidden_size = cfg::get_int(root, "hidden_size", c.hidden_size);
+        c.num_hidden_layers = cfg::get_int(root, "num_hidden_layers", c.num_hidden_layers);
+        c.num_dense_blocks = cfg::get_int(root, "num_dense_blocks", c.num_dense_blocks);
+        c.first_dense_intermediate_size = cfg::get_int(root, "first_dense_intermediate_size", c.first_dense_intermediate_size);
+        c.intermediate_size = cfg::get_int(root, "intermediate_size", c.intermediate_size);
+        c.moe_intermediate_size = cfg::get_int(root, "moe_intermediate_size", c.moe_intermediate_size);
+        c.shared_intermediate_size = cfg::get_int(root, "shared_intermediate_size", c.shared_intermediate_size);
 
-        c.num_attention_heads = root["num_attention_heads"].as_int(c.num_attention_heads);
-        c.num_key_value_heads = root["num_key_value_heads"].as_int(c.num_key_value_heads);
-        c.head_dim = root["head_dim"].as_int(c.head_dim);
-        c.global_attention_every_n_layers = root["global_attention_every_n_layers"].as_int(c.global_attention_every_n_layers);
-        c.local_attention_window = root["local_attention_window"].as_int(c.local_attention_window);
+        c.num_attention_heads = cfg::get_int(root, "num_attention_heads", c.num_attention_heads);
+        c.num_key_value_heads = cfg::get_int(root, "num_key_value_heads", c.num_key_value_heads);
+        c.head_dim = cfg::get_int(root, "head_dim", c.head_dim);
+        c.global_attention_every_n_layers = cfg::get_int(root, "global_attention_every_n_layers", c.global_attention_every_n_layers);
+        c.local_attention_window = cfg::get_int(root, "local_attention_window", c.local_attention_window);
         c.sliding_window_size = c.local_attention_window;
-        if (root.contains("global_attention_scale") && root["global_attention_scale"].is_number()) {
-            c.global_attention_scale = (float)root["global_attention_scale"].as_double(0.0);
-        }
-        c.rope_theta = (float)root["rope_theta"].as_double(c.rope_theta);
+        c.global_attention_scale = cfg::get_float(root, "global_attention_scale", c.global_attention_scale);
+        c.rope_theta = cfg::get_float(root, "rope_theta", c.rope_theta);
 
-        c.num_experts = root["num_experts"].as_int(c.num_experts);
-        c.num_experts_per_tok = root["num_experts_per_tok"].as_int(c.num_experts_per_tok);
-        c.moe_routed_scaling_factor = (float)root["moe_routed_scaling_factor"].as_double(c.moe_routed_scaling_factor);
-        if (root.contains("moe_expert_output_rms_norm")) {
-            c.moe_expert_output_rms_norm = root["moe_expert_output_rms_norm"].as_bool(true);
-        }
-        c.moe_latent_size = root["moe_latent_size"].as_int(c.moe_latent_size);
-        if (root.contains("moe_routing_method") && root["moe_routing_method"].is_string()) {
-            c.moe_routing_method = root["moe_routing_method"].as_str();
-        }
-        if (root.contains("moe_load_balance_strategy") && root["moe_load_balance_strategy"].is_string()) {
-            c.moe_load_balance_strategy = root["moe_load_balance_strategy"].as_str();
-        }
+        c.num_experts = cfg::get_int(root, "num_experts", c.num_experts);
+        c.num_experts_per_tok = cfg::get_int(root, "num_experts_per_tok", c.num_experts_per_tok);
+        c.moe_routed_scaling_factor = cfg::get_float(root, "moe_routed_scaling_factor", c.moe_routed_scaling_factor);
+        c.moe_expert_output_rms_norm = cfg::get_bool(root, "moe_expert_output_rms_norm", true);
+        c.moe_latent_size = cfg::get_int(root, "moe_latent_size", c.moe_latent_size);
+        c.moe_routing_method = cfg::get_str(root, "moe_routing_method", c.moe_routing_method);
+        c.moe_load_balance_strategy = cfg::get_str(root, "moe_load_balance_strategy", c.moe_load_balance_strategy);
 
-        c.rms_norm_eps = (float)root["rms_norm_eps"].as_double(c.rms_norm_eps);
-        c.max_position_embeddings = root["max_position_embeddings"].as_int(c.max_position_embeddings);
-        if (root.contains("tie_word_embeddings")) {
-            c.tie_word_embeddings = root["tie_word_embeddings"].as_bool(false);
-        }
-        if (root.contains("bos_token_id")) c.bos_token_id = root["bos_token_id"].as_int(c.bos_token_id);
-        if (root.contains("pad_token_id")) c.pad_token_id = root["pad_token_id"].as_int(c.pad_token_id);
-        if (root.contains("eos_token_id")) {
-            if (root["eos_token_id"].is_array() && !root["eos_token_id"].arr.empty()) {
-                c.eos_token_id = root["eos_token_id"].arr[0].as_int(c.eos_token_id);
-                if (root["eos_token_id"].arr.size() > 1) {
-                    c.ctrl100_token_id = root["eos_token_id"].arr[1].as_int(c.ctrl100_token_id);
-                }
-            } else {
-                c.eos_token_id = root["eos_token_id"].as_int(c.eos_token_id);
+        c.rms_norm_eps = cfg::get_float(root, "rms_norm_eps", c.rms_norm_eps);
+        c.max_position_embeddings = cfg::get_int(root, "max_position_embeddings", c.max_position_embeddings);
+        c.tie_word_embeddings = cfg::get_bool(root, "tie_word_embeddings", false);
+        c.bos_token_id = cfg::get_int(root, "bos_token_id", c.bos_token_id);
+        c.pad_token_id = cfg::get_int(root, "pad_token_id", c.pad_token_id);
+        std::vector<int> eos_ids;
+        if (cfg::read_eos_token_ids(root, "eos_token_id", eos_ids)) {
+            c.eos_token_id = eos_ids[0];
+            if (eos_ids.size() > 1) {
+                c.ctrl100_token_id = eos_ids[1];
             }
         }
 
-        if (root.contains("model_flavor") && root["model_flavor"].is_string()) {
-            c.model_flavor = root["model_flavor"].as_str();
-        }
-        if (root.contains("quantization_config") && root["quantization_config"].is_object()) {
-            const auto& qc = root["quantization_config"];
-            if (qc.contains("quant_method") && qc["quant_method"].is_string()) {
-                c.quant_method = qc["quant_method"].as_str();
-            }
-            if (qc.contains("codebook") && qc["codebook"].is_string()) {
-                c.exl3_codebook = qc["codebook"].as_str();
-            }
+        c.model_flavor = cfg::get_str(root, "model_flavor", c.model_flavor);
+        if (const auto* qc = cfg::get_object(root, "quantization_config")) {
+            c.quant_method = cfg::get_str(*qc, "quant_method", c.quant_method);
+            c.exl3_codebook = cfg::get_str(*qc, "codebook", c.exl3_codebook);
             if (c.is_exl3() && c.exl3_codebook != "mul1") {
                 throw std::runtime_error("Unsupported EXL3 codebook '" + c.exl3_codebook +
                                          "' in Ergo config.json (only 'mul1' is supported)");
             }
-            if (qc.contains("out_scales") && qc["out_scales"].is_string()) {
-                c.exl3_out_scales = qc["out_scales"].as_str();
-            }
-            if (qc.contains("dense_bits") && qc["dense_bits"].is_number()) {
-                c.exl3_dense_bits = qc["dense_bits"].as_double(c.exl3_dense_bits);
-            }
-            if (qc.contains("head_bits") && qc["head_bits"].is_number()) {
-                c.exl3_head_bits = qc["head_bits"].as_double(c.exl3_head_bits);
-            }
-            if (qc.contains("bits_per_projection") && qc["bits_per_projection"].is_object()) {
-                const auto& bpp = qc["bits_per_projection"];
-                if (bpp.contains("up_proj") && bpp["up_proj"].is_number()) {
-                    c.exl3_up_bits = bpp["up_proj"].as_double(c.exl3_up_bits);
-                }
-                if (bpp.contains("down_proj") && bpp["down_proj"].is_number()) {
-                    c.exl3_down_bits = bpp["down_proj"].as_double(c.exl3_down_bits);
-                }
+            c.exl3_out_scales = cfg::get_str(*qc, "out_scales", c.exl3_out_scales);
+            c.exl3_dense_bits = cfg::get_double(*qc, "dense_bits", c.exl3_dense_bits);
+            c.exl3_head_bits = cfg::get_double(*qc, "head_bits", c.exl3_head_bits);
+            if (const auto* bpp = cfg::get_object(*qc, "bits_per_projection")) {
+                c.exl3_up_bits = cfg::get_double(*bpp, "up_proj", c.exl3_up_bits);
+                c.exl3_down_bits = cfg::get_double(*bpp, "down_proj", c.exl3_down_bits);
             }
         }
-        if (root.contains("warpgrid_smart_quant") && root["warpgrid_smart_quant"].is_object()) {
-            const auto& wq = root["warpgrid_smart_quant"];
+        if (const auto* wq = cfg::get_object(root, "warpgrid_smart_quant")) {
             c.warpgrid_smart_quant = true;
-            c.smart_quant_version = wq["format_version"].as_int(1);
-            if (wq.contains("dense_quant") && wq["dense_quant"].is_string()) {
-                c.dense_quant = wq["dense_quant"].as_str();
+            c.smart_quant_version = cfg::get_int(*wq, "format_version", 1);
+            c.dense_quant = cfg::get_str(*wq, "dense_quant", c.dense_quant);
+            if (wq->contains("hot_expert_quant") && (*wq)["hot_expert_quant"].is_string()) {
+                c.hot_expert_quant = parse_ergo_expert_quant((*wq)["hot_expert_quant"].as_str());
             }
-            if (wq.contains("hot_expert_quant") && wq["hot_expert_quant"].is_string()) {
-                c.hot_expert_quant = parse_ergo_expert_quant(wq["hot_expert_quant"].as_str());
+            if (wq->contains("cold_expert_quant") && (*wq)["cold_expert_quant"].is_string()) {
+                c.cold_expert_quant = parse_ergo_expert_quant((*wq)["cold_expert_quant"].as_str());
             }
-            if (wq.contains("cold_expert_quant") && wq["cold_expert_quant"].is_string()) {
-                c.cold_expert_quant = parse_ergo_expert_quant(wq["cold_expert_quant"].as_str());
-            }
-            if (wq.contains("hot_expert_ratio") && wq["hot_expert_ratio"].is_number()) {
-                c.hot_expert_ratio = (float)wq["hot_expert_ratio"].as_double(c.hot_expert_ratio);
-            }
+            c.hot_expert_ratio = cfg::get_float(*wq, "hot_expert_ratio", c.hot_expert_ratio);
         }
         return c;
     }

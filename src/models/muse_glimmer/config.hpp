@@ -1,13 +1,12 @@
 #pragma once
 #include "json.hpp"
+#include "model_config_loader.hpp"
 #include "sampling.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -87,75 +86,38 @@ struct MuseGlimmerConfig {
     }
 
     static bool is_muse_glimmer_model_dir(const std::string& model_dir) {
-        std::ifstream f(model_dir + "/config.json");
-        if (!f) return false;
-        std::stringstream ss;
-        ss << f.rdbuf();
-        try {
-            auto root = json::parse(ss.str());
-            if (root.contains("model_type") && root["model_type"].is_string()) {
-                const std::string& mt = root["model_type"].as_str();
-                if (mt == "muse_glimmer" || mt == "muse_glimmer_text") return true;
-            }
-            if (root.contains("text_config") && root["text_config"].is_object() &&
-                root["text_config"].contains("model_type") && root["text_config"]["model_type"].is_string()) {
-                const std::string& mt = root["text_config"]["model_type"].as_str();
-                if (mt == "muse_glimmer" || mt == "muse_glimmer_text") return true;
-            }
-            if (root.contains("architectures") && root["architectures"].is_array()) {
-                for (const auto& a : root["architectures"].arr) {
-                    if (a.is_string() && a.as_str().find("MuseGlimmer") != std::string::npos) return true;
-                }
-            }
-        } catch (...) {
-        }
-        return false;
+        return cfg::is_model_dir_matching(
+            model_dir, {"muse_glimmer", "muse_glimmer_text"}, {}, {"MuseGlimmer"}, true);
     }
 
     static MuseGlimmerConfig parse(const json::Value& root) {
-        const auto& tc = (root.contains("text_config") && root["text_config"].is_object())
-                             ? root["text_config"]
-                             : root;
+        const auto& tc = cfg::unwrap_text_config(root);
         MuseGlimmerConfig c;
-        c.vocab_size = tc["vocab_size"].as_int(c.vocab_size);
+        c.vocab_size = cfg::get_int(tc, "vocab_size", c.vocab_size);
         c.unpadded_vocab_size = c.vocab_size;
-        c.hidden_size = tc["hidden_size"].as_int(c.hidden_size);
-        c.intermediate_size = tc["intermediate_size"].as_int(c.intermediate_size);
-        c.num_hidden_layers = tc["num_hidden_layers"].as_int(c.num_hidden_layers);
-        c.num_attention_heads = tc["num_attention_heads"].as_int(c.num_attention_heads);
-        c.num_key_value_heads = tc["num_key_value_heads"].as_int(c.num_key_value_heads);
-        c.head_dim = tc["head_dim"].as_int(c.hidden_size / std::max(1, c.num_attention_heads));
-        c.sliding_window = tc["sliding_window"].as_int(c.sliding_window);
+        c.hidden_size = cfg::get_int(tc, "hidden_size", c.hidden_size);
+        c.intermediate_size = cfg::get_int(tc, "intermediate_size", c.intermediate_size);
+        c.num_hidden_layers = cfg::get_int(tc, "num_hidden_layers", c.num_hidden_layers);
+        c.num_attention_heads = cfg::get_int(tc, "num_attention_heads", c.num_attention_heads);
+        c.num_key_value_heads = cfg::get_int(tc, "num_key_value_heads", c.num_key_value_heads);
+        c.head_dim = cfg::get_int(tc, "head_dim", c.hidden_size / std::max(1, c.num_attention_heads));
+        c.sliding_window = cfg::get_int(tc, "sliding_window", c.sliding_window);
         c.sliding_window_size = c.sliding_window;
-        c.max_position_embeddings = tc["max_position_embeddings"].as_int(c.max_position_embeddings);
-        c.rms_norm_eps = (float)tc["rms_norm_eps"].as_double(c.rms_norm_eps);
-        c.post_norm_eps = (float)tc["post_norm_eps"].as_double(c.post_norm_eps);
-        c.qk_scale_factor = (float)tc["qk_scale_factor"].as_double(c.qk_scale_factor);
-        c.output_multiplier = (float)tc["output_multiplier"].as_double(c.output_multiplier);
-        c.final_logit_softcapping = (float)tc["final_logit_softcapping"].as_double(c.final_logit_softcapping);
-        c.bos_token_id = tc["bos_token_id"].as_int(c.bos_token_id);
-        c.eos_token_id = tc["eos_token_id"].as_int(c.eos_token_id);
-        c.pad_token_id = tc["pad_token_id"].as_int(c.pad_token_id);
-        if (tc.contains("tie_word_embeddings") && tc["tie_word_embeddings"].is_bool()) {
-            c.tie_word_embeddings = tc["tie_word_embeddings"].as_bool(false);
-        }
-        if (tc.contains("rope_parameters") && tc["rope_parameters"].is_object()) {
-            c.rope_theta = (float)tc["rope_parameters"]["rope_theta"].as_double(c.rope_theta);
-        } else if (tc.contains("rope_theta")) {
-            c.rope_theta = (float)tc["rope_theta"].as_double(c.rope_theta);
-        }
+        c.max_position_embeddings = cfg::get_int(tc, "max_position_embeddings", c.max_position_embeddings);
+        c.rms_norm_eps = cfg::get_float(tc, "rms_norm_eps", c.rms_norm_eps);
+        c.post_norm_eps = cfg::get_float(tc, "post_norm_eps", c.post_norm_eps);
+        c.qk_scale_factor = cfg::get_float(tc, "qk_scale_factor", c.qk_scale_factor);
+        c.output_multiplier = cfg::get_float(tc, "output_multiplier", c.output_multiplier);
+        c.final_logit_softcapping = cfg::get_float(tc, "final_logit_softcapping", c.final_logit_softcapping);
+        c.bos_token_id = cfg::get_int(tc, "bos_token_id", c.bos_token_id);
+        c.eos_token_id = cfg::get_int(tc, "eos_token_id", c.eos_token_id);
+        c.pad_token_id = cfg::get_int(tc, "pad_token_id", c.pad_token_id);
+        c.tie_word_embeddings = cfg::get_bool(tc, "tie_word_embeddings", false);
+        cfg::read_rope_params(tc, c.rope_theta);
 
-        c.is_sliding_layer.assign(c.num_hidden_layers, false);
-        if (tc.contains("layer_types") && tc["layer_types"].is_array()) {
-            const auto& arr = tc["layer_types"].arr;
-            for (int i = 0; i < c.num_hidden_layers && i < (int)arr.size(); ++i) {
-                c.is_sliding_layer[i] = (arr[i].as_str() == "sliding_attention");
-            }
-        } else {
-            for (int i = 0; i < c.num_hidden_layers; ++i) {
-                c.is_sliding_layer[i] = ((i % 4) != 3);
-            }
-        }
+        c.is_sliding_layer = cfg::parse_layer_type_mask(
+            tc, "layer_types", c.num_hidden_layers, "sliding_attention",
+            [](int i) { return ((i % 4) != 3); });
 
         c.layer_rope_theta.assign(c.num_hidden_layers, 0.0f);
         if (tc.contains("layer_rope_theta") && tc["layer_rope_theta"].is_array()) {
@@ -172,11 +134,7 @@ struct MuseGlimmerConfig {
     }
 
     static MuseGlimmerConfig load(const std::string& path) {
-        std::ifstream f(path);
-        if (!f) throw std::runtime_error("Cannot open MuseGlimmer config.json: " + path);
-        std::stringstream ss;
-        ss << f.rdbuf();
-        return parse(json::parse(ss.str()));
+        return parse(cfg::load_json_file(path, "Cannot open MuseGlimmer config.json: "));
     }
 };
 

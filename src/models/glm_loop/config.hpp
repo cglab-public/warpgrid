@@ -1,10 +1,8 @@
 #pragma once
 #include "json.hpp"
+#include "model_config_loader.hpp"
 #include <cmath>
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -274,181 +272,81 @@ struct GlmLoopConfig {
 
     /** Returns true if the parsed HuggingFace config JSON describes a GLM LoopLM model. */
     static bool is_glm_loop_json(const json::Value& root) {
-        if (!root.is_object()) return false;
-        if (root.contains("model_type") && root["model_type"].is_string()) {
-            const std::string mt = root["model_type"].as_str();
-            if (mt == "glm_loop" || mt == "glm_loop_text") return true;
-        }
-        if (root.contains("text_config") && root["text_config"].is_object()) {
-            const auto& tc = root["text_config"];
-            if (tc.contains("model_type") && tc["model_type"].is_string()) {
-                const std::string mt = tc["model_type"].as_str();
-                if (mt == "glm_loop_text" || mt == "glm_loop") return true;
-            }
-        }
-        if (root.contains("architectures") && root["architectures"].is_array()) {
-            for (const auto& a : root["architectures"].arr) {
-                if (a.is_string()) {
-                    const std::string s = a.as_str();
-                    if (s == "GlmLoopForConditionalGeneration" || s == "GlmLoopForCausalLM") {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
+        return cfg::matches_config_identity(
+            root,
+            {"glm_loop", "glm_loop_text"},
+            {"GlmLoopForConditionalGeneration", "GlmLoopForCausalLM"},
+            {},
+            true);
     }
 
     /** Returns true if `model_dir/config.json` describes a GLM LoopLM model. */
     static bool is_glm_loop_model_dir(const std::string& model_dir) {
-        std::filesystem::path p = std::filesystem::path(model_dir) / "config.json";
-        std::ifstream f(p);
-        if (!f.good()) return false;
-        std::ostringstream ss;
-        ss << f.rdbuf();
-        try {
-            return is_glm_loop_json(json::parse(ss.str()));
-        } catch (...) {
-            return false;
-        }
+        json::Value root;
+        return cfg::try_parse_dir_config_json(model_dir, root) && is_glm_loop_json(root);
     }
 
     /** Parses a `GlmLoopConfig` from a HuggingFace `config.json` object (root or nested `text_config`). */
     static GlmLoopConfig from_json(const json::Value& root) {
         GlmLoopConfig cfg;
-        const json::Value& tc =
-            (root.contains("text_config") && root["text_config"].is_object())
-                ? root["text_config"]
-                : root;
+        const json::Value& tc = cfg::unwrap_text_config(root);
 
-        auto read_int = [&](const char* key, int& dst) {
-            if (tc.contains(key) && tc[key].is_number()) {
-                dst = static_cast<int>(tc[key].as_int());
-            } else if (root.contains(key) && root[key].is_number()) {
-                dst = static_cast<int>(root[key].as_int());
-            }
-        };
-        auto read_float = [&](const char* key, float& dst) {
-            if (tc.contains(key) && tc[key].is_number()) {
-                dst = static_cast<float>(tc[key].as_double());
-            } else if (root.contains(key) && root[key].is_number()) {
-                dst = static_cast<float>(root[key].as_double());
-            }
-        };
-        auto read_bool = [&](const char* key, bool& dst) {
-            if (tc.contains(key) && tc[key].is_bool()) {
-                dst = tc[key].as_bool();
-            } else if (root.contains(key) && root[key].is_bool()) {
-                dst = root[key].as_bool();
-            }
-        };
-        auto read_str = [&](const char* key, std::string& dst) {
-            if (tc.contains(key) && tc[key].is_string()) {
-                dst = tc[key].as_str();
-            } else if (root.contains(key) && root[key].is_string()) {
-                dst = root[key].as_str();
-            }
-        };
-
-        read_int("vocab_size", cfg.vocab_size);
+        cfg::read_int(tc, root, "vocab_size", cfg.vocab_size);
         cfg.unpadded_vocab_size = cfg.vocab_size;
-        read_int("hidden_size", cfg.hidden_size);
-        read_int("num_hidden_layers", cfg.num_hidden_layers);
-        read_float("rms_norm_eps", cfg.rms_norm_eps);
-        read_int("max_position_embeddings", cfg.max_position_embeddings);
-        read_bool("tie_word_embeddings", cfg.tie_word_embeddings);
+        cfg::read_int(tc, root, "hidden_size", cfg.hidden_size);
+        cfg::read_int(tc, root, "num_hidden_layers", cfg.num_hidden_layers);
+        cfg::read_float(tc, root, "rms_norm_eps", cfg.rms_norm_eps);
+        cfg::read_int(tc, root, "max_position_embeddings", cfg.max_position_embeddings);
+        cfg::read_bool(tc, root, "tie_word_embeddings", cfg.tie_word_embeddings);
 
-        read_int("loop_prelude_layers", cfg.loop_prelude_layers);
-        read_int("loop_layers", cfg.loop_layers);
-        read_int("loop_cycles", cfg.loop_cycles);
-        read_int("loop_coda_layers", cfg.loop_coda_layers);
-        read_int("loop_swa_window", cfg.loop_swa_window);
+        cfg::read_int(tc, root, "loop_prelude_layers", cfg.loop_prelude_layers);
+        cfg::read_int(tc, root, "loop_layers", cfg.loop_layers);
+        cfg::read_int(tc, root, "loop_cycles", cfg.loop_cycles);
+        cfg::read_int(tc, root, "loop_coda_layers", cfg.loop_coda_layers);
+        cfg::read_int(tc, root, "loop_swa_window", cfg.loop_swa_window);
         cfg.sliding_window_size = cfg.loop_swa_window;
 
-        read_int("num_attention_heads", cfg.num_attention_heads);
-        read_int("num_key_value_heads", cfg.num_key_value_heads);
-        read_int("q_lora_rank", cfg.q_lora_rank);
-        read_int("kv_lora_rank", cfg.kv_lora_rank);
-        read_int("qk_nope_head_dim", cfg.qk_nope_head_dim);
-        read_int("qk_rope_head_dim", cfg.qk_rope_head_dim);
-        read_int("qk_head_dim", cfg.qk_head_dim);
+        cfg::read_int(tc, root, "num_attention_heads", cfg.num_attention_heads);
+        cfg::read_int(tc, root, "num_key_value_heads", cfg.num_key_value_heads);
+        cfg::read_int(tc, root, "q_lora_rank", cfg.q_lora_rank);
+        cfg::read_int(tc, root, "kv_lora_rank", cfg.kv_lora_rank);
+        cfg::read_int(tc, root, "qk_nope_head_dim", cfg.qk_nope_head_dim);
+        cfg::read_int(tc, root, "qk_rope_head_dim", cfg.qk_rope_head_dim);
+        cfg::read_int(tc, root, "qk_head_dim", cfg.qk_head_dim);
         if (!tc.contains("qk_head_dim")) {
             cfg.qk_head_dim = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim;
         }
-        read_int("v_head_dim", cfg.v_head_dim);
-        read_bool("attention_bias", cfg.attention_bias);
-        read_bool("rope_interleave", cfg.rope_interleave);
-        read_float("rope_theta", cfg.rope_theta);
+        cfg::read_int(tc, root, "v_head_dim", cfg.v_head_dim);
+        cfg::read_bool(tc, root, "attention_bias", cfg.attention_bias);
+        cfg::read_bool(tc, root, "rope_interleave", cfg.rope_interleave);
+        cfg::read_float(tc, root, "rope_theta", cfg.rope_theta);
+        cfg::read_rope_params(tc, cfg.rope_theta, &cfg.partial_rotary_factor, &cfg.mrope_section);
 
-        if (tc.contains("rope_parameters") && tc["rope_parameters"].is_object()) {
-            const auto& rp = tc["rope_parameters"];
-            if (rp.contains("rope_theta") && rp["rope_theta"].is_number()) {
-                cfg.rope_theta = static_cast<float>(rp["rope_theta"].as_double());
-            }
-            if (rp.contains("partial_rotary_factor") && rp["partial_rotary_factor"].is_number()) {
-                cfg.partial_rotary_factor = static_cast<float>(rp["partial_rotary_factor"].as_double());
-            }
-            if (rp.contains("mrope_section") && rp["mrope_section"].is_array()) {
-                cfg.mrope_section.clear();
-                for (const auto& v : rp["mrope_section"].arr) {
-                    if (v.is_number()) cfg.mrope_section.push_back(static_cast<int>(v.as_int()));
-                }
-            }
-        }
+        cfg::read_int(tc, root, "index_n_heads", cfg.index_n_heads);
+        cfg::read_int(tc, root, "index_head_dim", cfg.index_head_dim);
+        cfg::read_int(tc, root, "index_topk", cfg.index_topk);
+        cfg::read_bool(tc, root, "indexer_rope_interleave", cfg.indexer_rope_interleave);
+        cfg::read_str_array(tc, "indexer_types", cfg.indexer_types);
 
-        read_int("index_n_heads", cfg.index_n_heads);
-        read_int("index_head_dim", cfg.index_head_dim);
-        read_int("index_topk", cfg.index_topk);
-        read_bool("indexer_rope_interleave", cfg.indexer_rope_interleave);
+        cfg::read_int(tc, root, "first_k_dense_replace", cfg.first_k_dense_replace);
+        cfg::read_int(tc, root, "intermediate_size", cfg.intermediate_size);
+        cfg::read_int(tc, root, "moe_intermediate_size", cfg.moe_intermediate_size);
+        cfg::read_int(tc, root, "n_routed_experts", cfg.n_routed_experts);
+        cfg::read_int(tc, root, "n_shared_experts", cfg.n_shared_experts);
+        cfg::read_int(tc, root, "num_experts_per_tok", cfg.num_experts_per_tok);
+        cfg::read_int(tc, root, "n_group", cfg.n_group);
+        cfg::read_int(tc, root, "topk_group", cfg.topk_group);
+        cfg::read_bool(tc, root, "norm_topk_prob", cfg.norm_topk_prob);
+        cfg::read_float(tc, root, "routed_scaling_factor", cfg.routed_scaling_factor);
+        cfg::read_str(tc, root, "scoring_func", cfg.scoring_func);
+        cfg::read_str(tc, root, "topk_method", cfg.topk_method);
+        cfg::read_str_array(tc, "mlp_layer_types", cfg.mlp_layer_types);
 
-        if (tc.contains("indexer_types") && tc["indexer_types"].is_array()) {
-            cfg.indexer_types.clear();
-            for (const auto& v : tc["indexer_types"].arr) {
-                if (v.is_string()) cfg.indexer_types.push_back(v.as_str());
-            }
-        }
+        cfg::read_int(tc, root, "num_nextn_predict_layers", cfg.num_nextn_predict_layers);
+        cfg::read_int(tc, root, "pad_token_id", cfg.pad_token_id);
 
-        read_int("first_k_dense_replace", cfg.first_k_dense_replace);
-        read_int("intermediate_size", cfg.intermediate_size);
-        read_int("moe_intermediate_size", cfg.moe_intermediate_size);
-        read_int("n_routed_experts", cfg.n_routed_experts);
-        read_int("n_shared_experts", cfg.n_shared_experts);
-        read_int("num_experts_per_tok", cfg.num_experts_per_tok);
-        read_int("n_group", cfg.n_group);
-        read_int("topk_group", cfg.topk_group);
-        read_bool("norm_topk_prob", cfg.norm_topk_prob);
-        read_float("routed_scaling_factor", cfg.routed_scaling_factor);
-        read_str("scoring_func", cfg.scoring_func);
-        read_str("topk_method", cfg.topk_method);
-
-        if (tc.contains("mlp_layer_types") && tc["mlp_layer_types"].is_array()) {
-            cfg.mlp_layer_types.clear();
-            for (const auto& v : tc["mlp_layer_types"].arr) {
-                if (v.is_string()) cfg.mlp_layer_types.push_back(v.as_str());
-            }
-        }
-
-        read_int("num_nextn_predict_layers", cfg.num_nextn_predict_layers);
-        read_int("pad_token_id", cfg.pad_token_id);
-
-        const json::Value* eos_src = nullptr;
-        if (tc.contains("eos_token_id")) {
-            eos_src = &tc["eos_token_id"];
-        } else if (root.contains("eos_token_id")) {
-            eos_src = &root["eos_token_id"];
-        }
-        if (eos_src != nullptr) {
-            cfg.eos_token_ids.clear();
-            if (eos_src->is_array()) {
-                for (const auto& v : eos_src->arr) {
-                    if (v.is_number()) cfg.eos_token_ids.push_back(static_cast<int>(v.as_int()));
-                }
-            } else if (eos_src->is_number()) {
-                cfg.eos_token_ids.push_back(static_cast<int>(eos_src->as_int()));
-            }
-            if (!cfg.eos_token_ids.empty()) {
-                cfg.eos_token_id = cfg.eos_token_ids[0];
-            }
+        if (cfg::read_eos_token_ids_fallback(tc, root, "eos_token_id", cfg.eos_token_ids)) {
+            cfg.eos_token_id = cfg.eos_token_ids[0];
         }
 
         return cfg;
@@ -456,14 +354,7 @@ struct GlmLoopConfig {
 
     /** Loads and parses `model_dir/config.json` into a `GlmLoopConfig`. */
     static GlmLoopConfig load_from_dir(const std::string& model_dir) {
-        std::filesystem::path p = std::filesystem::path(model_dir) / "config.json";
-        std::ifstream f(p);
-        if (!f.good()) {
-            throw std::runtime_error("Cannot open GLM-5.4 config.json: " + p.string());
-        }
-        std::ostringstream ss;
-        ss << f.rdbuf();
-        return from_json(json::parse(ss.str()));
+        return from_json(cfg::load_dir_config_json(model_dir, "Cannot open GLM-5.4 config.json: "));
     }
 };
 
