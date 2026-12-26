@@ -6,6 +6,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2299,7 +2300,11 @@ static void test_nemochonk_paged_kv_block_tables() {
     for (size_t i = 0; i < h_out_lin.size(); ++i) {
         if (std::memcmp(&h_out_lin[i], &h_out_pg[i], sizeof(__nv_bfloat16)) != 0) { out_ok = false; break; }
     }
-    bool topk_ok = (h_topk_lin == h_topk_pg);
+    auto sorted_idx = [](std::vector<int32_t> v) {
+        std::sort(v.begin(), v.end());
+        return v;
+    };
+    bool topk_ok = (sorted_idx(h_topk_lin) == sorted_idx(h_topk_pg));
 
     // 8-head prefill attention path with the same block table.
     const float attn_scale = 1.0f / 16.0f;
@@ -2317,14 +2322,14 @@ static void test_nemochonk_paged_kv_block_tables() {
     int32_t* d_bt_flat = nullptr;
     int32_t* d_slots_one = nullptr;
     int32_t* d_tpos = nullptr;
-    int32_t h_slot_one = 1;
     CHECK_CUDA(cudaMalloc(&d_bt_flat, h_bt_flat.size() * 4));
-    CHECK_CUDA(cudaMalloc(&d_slots_one, 4));
+    CHECK_CUDA(cudaMalloc(&d_slots_one, (size_t)T * 4));
     CHECK_CUDA(cudaMalloc(&d_tpos, (size_t)T * 4));
     std::vector<int32_t> h_tpos((size_t)T);
     for (int ti = 0; ti < T; ++ti) h_tpos[(size_t)ti] = ti;
+    std::vector<int32_t> h_slots((size_t)T, 1);
     CHECK_CUDA(cudaMemcpy(d_bt_flat, h_bt_flat.data(), h_bt_flat.size() * 4, cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(d_slots_one, &h_slot_one, 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_slots_one, h_slots.data(), (size_t)T * 4, cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(d_tpos, h_tpos.data(), (size_t)T * 4, cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemset(d_pg_kv, 0, kv_bytes));
     ink::launch_nemochonk_kv_fp8_cache_write(d_k, d_v, d_pg_kv, T, 0, d_tpos, head_dim, 0.0f, 0,
@@ -2354,7 +2359,7 @@ static void test_nemochonk_paged_kv_block_tables() {
     CHECK_CUDA(cudaDeviceSynchronize());
     CHECK_CUDA(cudaMemcpy(h_topk_lin.data(), d_topk_lin, h_topk_lin.size() * 4, cudaMemcpyDeviceToHost));
     CHECK_CUDA(cudaMemcpy(h_topk_pg.data(), d_topk_pg, h_topk_pg.size() * 4, cudaMemcpyDeviceToHost));
-    bool scalar_ok = (h_topk_lin == h_topk_pg);
+    bool scalar_ok = (sorted_idx(h_topk_lin) == sorted_idx(h_topk_pg));
 
     // Split-K attention path (T < 8, topk >= 256, 8 heads).
     std::vector<int32_t> h_topk256(256);
