@@ -338,6 +338,8 @@ public:
     bool disable_vision = false;
     std::vector<uint8_t*> kv_pool_dsa_idx_k;
     std::vector<uint8_t*> kv_pool_dsa_kv;
+    std::vector<__nv_bfloat16*> kv_pool_df2_k;
+    std::vector<__nv_bfloat16*> kv_pool_df2_v;
     uint8_t* kv_pool_mtp_idx_k = nullptr;
     uint8_t* kv_pool_mtp_kv = nullptr;
     bool paged_kv = false;
