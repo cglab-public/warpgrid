@@ -743,8 +743,12 @@ __device__ __forceinline__ void df2_warp_offer(
         }
     }
     __syncwarp(0xFFFFFFFFu);
-    min_v = __shfl_sync(0xFFFFFFFFu, hv[0], 0);
-    min_i = __shfl_sync(0xFFFFFFFFu, hi[0], 0);
+    // Only lane 0 reads the heap head; broadcast from lane 0 so other lanes never touch the
+    // heap slots written by df2_minheap_push.
+    const float hv0 = (lane == 0) ? hv[0] : 0.0f;
+    const int32_t hi0 = (lane == 0) ? hi[0] : 0;
+    min_v = __shfl_sync(0xFFFFFFFFu, hv0, 0);
+    min_i = __shfl_sync(0xFFFFFFFFu, hi0, 0);
 }
 
 __device__ __forceinline__ float df2_load_logit_val(const float* p, int idx) {
