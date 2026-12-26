@@ -18614,6 +18614,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_hy4_flash_vision.inc"
 #include "test_hy4_flash_rocm_load.inc"
 #include "test_hy4_flash_metal_load.inc"
+#include "test_chat_template_registry.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -18753,6 +18754,11 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_batch_engram_hashes_use_only_own_slot_history", test_hy4_flash_batch_engram_hashes_use_only_own_slot_history);
     run_test("hy4_flash_batch_accepted_prefix", test_hy4_flash_batch_accepted_prefix);
     run_test("hy4_flash_batch_packed_draft_k_fits_one_pass", test_hy4_flash_batch_packed_draft_k_fits_one_pass);
+    run_test("chat_template_registry_completeness", test_chat_template_registry_completeness);
+    run_test("chat_template_registry_family_flags", test_chat_template_registry_family_flags);
+    run_test("chat_template_registry_set_template_and_predicates", test_chat_template_registry_set_template_and_predicates);
+    run_test("chat_template_registry_tool_call_roundtrip", test_chat_template_registry_tool_call_roundtrip);
+    run_test("chat_template_registry_short_think_and_response_format", test_chat_template_registry_short_think_and_response_format);
     run_test("hy4_flash_batch_server_drafts_all_slots_in_one_call", test_hy4_flash_batch_server_drafts_all_slots_in_one_call);
     run_test("hy4_flash_fitq2_config_accepts_fitq2_quant_method", test_hy4_flash_fitq2_config_accepts_fitq2_quant_method);
     run_test("hy4_flash_fitq2_manifest_accepts_engram_group_fields", test_hy4_flash_fitq2_manifest_accepts_engram_group_fields);
