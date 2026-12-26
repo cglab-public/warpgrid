@@ -23,7 +23,13 @@ namespace ink {
 namespace hy4_cuda {
 
 /** Smallest token count for which rows routed to the same expert share one decode of its weights. */
-inline constexpr uint32_t kFitq2MoeGroupedRows = 8u;
+inline constexpr uint32_t kFitq2MoeGroupedRows = 1u;
+
+/** Token threshold below which grouped experts use the small 8-row MMA tile and single-block sorter. */
+inline constexpr uint32_t kFitq2MoeSmallRows = 8u;
+
+/** Maximum `(token, expert)` pairs handled by `fitq2_moe_group_small_kernel`. */
+inline constexpr uint32_t kFitq2MoeSmallMaxPairs = 256u;
 
 /** Largest number of token and expert pairs of one call, from the grid limit and the scratch index type. */
 inline constexpr uint32_t kFitq2MoeMaxPairs = 1u << 28u;
@@ -288,6 +294,201 @@ __device__ __forceinline__ void fitq2_each_product(const float (&acc)[Rows / 8u]
     }
 }
 
+/** Converts an FP32 value to TF32 bits using round-to-nearest-away. */
+__device__ __forceinline__ uint32_t fitq2_f32_to_tf32(float v) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(v));
+    return r;
+}
+
+/** Adds the product of a 16 x 8 TF32 tile and 8 values of 8 vectors to 16 x 8 FP32 sums with the tensor cores. */
+__device__ __forceinline__ void mma_16x8x8_tf32(float (&c)[4], const uint32_t (&a)[4], const uint2& b) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
+}
+
+/**
+ * Adds `x @ W^T` for up to 8 pairs in FP32 and 16 weight rows using TF32 tensor cores. Every tile is decoded once and
+ * multiplied with all active pairs while preserving FP32 input precision for small-batch decode parity.
+ */
+template <typename Decoder, uint32_t Warps, typename Input>
+__device__ __forceinline__ void fitq2_accumulate_products_tf32(
+    float (&acc)[1][4], float (&shared)[kFitq2MmaColumns][8][16], Input&& input, const uint32_t* base, float centre,
+    uint32_t count, uint32_t tile_row, uint32_t rows, uint32_t cols, bool active) {
+    constexpr uint32_t kThreads = Warps * 32u;
+    constexpr uint32_t kSplit = 4u * kFitq2MmaColumns;
+    constexpr uint32_t kItems = 8u * kSplit;
+    constexpr uint32_t kLoads = (kItems + kThreads - 1u) / kThreads;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t b_vec = lane >> 2u;
+    const uint32_t b_k = lane & 3u;
+    const uint32_t base_l = lane & ~3u;
+    const uint32_t sh = b_k << 3u;
+    const float4* in[kLoads];
+    float4 next[kLoads];
+    typename Decoder::TileRegs tiles[kFitq2MmaColumns];
+    const auto load = [&](uint32_t first) {
+        #pragma unroll
+        for (uint32_t i = 0u; i < kLoads; ++i) {
+            if (in[i] != nullptr) next[i] = in[i][first >> 2u];
+        }
+    };
+    #pragma unroll
+    for (uint32_t i = 0u; i < kLoads; ++i) {
+        const uint32_t item = threadIdx.x + i * kThreads;
+        const uint32_t p = item / kSplit;
+        in[i] = p >= count ? nullptr : reinterpret_cast<const float4*>(input(p)) + (item % kSplit);
+        next[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) acc[0][i] = 0.0f;
+    load(0u);
+    for (uint32_t first = 0u; first < cols; first += 16u * kFitq2MmaColumns) {
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t i = 0u; i < kLoads; ++i) {
+            const uint32_t item = threadIdx.x + i * kThreads;
+            if (item < kItems) {
+                const uint32_t p = item / kSplit;
+                const uint32_t sub = item % kSplit;
+                *reinterpret_cast<float4*>(&shared[sub >> 2u][p][(sub & 3u) << 2u]) = next[i];
+            }
+        }
+        __syncthreads();
+        if (first + 16u * kFitq2MmaColumns < cols) load(first + 16u * kFitq2MmaColumns);
+        if (!active) continue;
+        #pragma unroll
+        for (uint32_t c = 0u; c < kFitq2MmaColumns; ++c) {
+            const size_t tile = static_cast<size_t>((first >> 4u) + c) * (rows >> 4u) + tile_row;
+            Decoder::load_tile(tiles[c], base + tile * Decoder::kWordsPerTile, lane);
+        }
+        #pragma unroll
+        for (uint32_t c = 0u; c < kFitq2MmaColumns; ++c) {
+            uint2 b0 = make_uint2(0u, 0u);
+            uint2 b1 = make_uint2(0u, 0u);
+            if (b_vec < count) {
+                b0.x = fitq2_f32_to_tf32(shared[c][b_vec][b_k]);
+                b0.y = fitq2_f32_to_tf32(shared[c][b_vec][b_k + 4u]);
+                b1.x = fitq2_f32_to_tf32(shared[c][b_vec][b_k + 8u]);
+                b1.y = fitq2_f32_to_tf32(shared[c][b_vec][b_k + 12u]);
+            }
+            const uint32_t q0 = Decoder::decode_step(tiles[c], lane);
+            const uint32_t q1 = Decoder::decode_step(tiles[c], lane + 32u);
+            uint32_t a0[4];
+            a0[0] = fitq2_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q0, base_l + 0u) >> sh) & 0xFFu) - centre);
+            a0[1] = fitq2_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q1, base_l + 0u) >> sh) & 0xFFu) - centre);
+            a0[2] = fitq2_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q0, base_l + 1u) >> sh) & 0xFFu) - centre);
+            a0[3] = fitq2_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q1, base_l + 1u) >> sh) & 0xFFu) - centre);
+            mma_16x8x8_tf32(acc[0], a0, b0);
+            uint32_t a1[4];
+            a1[0] = fitq2_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q0, base_l + 2u) >> sh) & 0xFFu) - centre);
+            a1[1] = fitq2_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q1, base_l + 2u) >> sh) & 0xFFu) - centre);
+            a1[2] = fitq2_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q0, base_l + 3u) >> sh) & 0xFFu) - centre);
+            a1[3] = fitq2_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q1, base_l + 3u) >> sh) & 0xFFu) - centre);
+            mma_16x8x8_tf32(acc[0], a1, b1);
+        }
+    }
+}
+
+/** Small-batch TF32 MMA `down_proj` kernel for up to 8 sorted pairs per expert group. */
+template <typename Decoder>
+__global__ void fitq2_expert_mma_tf32_kernel(
+    const float* __restrict__ x,
+    const uint2* __restrict__ groups,
+    const uint32_t* __restrict__ offsets,
+    const cuda_fitq::Fitq2NemoChonkExpertDesc* __restrict__ descs,
+    const uint32_t* __restrict__ streams,
+    float* __restrict__ y,
+    uint32_t experts,
+    uint32_t rows,
+    uint32_t cols) {
+    __shared__ float shared[kFitq2MmaColumns][8][16];
+    const uint2 group = groups[blockIdx.y];
+    if (group.x >= experts) return;
+    const uint32_t tile_row = blockIdx.x * kFitq2MmaWarps + (threadIdx.x >> 5u);
+    const bool active = tile_row < (rows >> 4u);
+    const uint32_t count = min(8u, offsets[group.x + 1u] - group.y);
+    const cuda_fitq::Fitq2NemoChonkExpertDesc& desc = descs[group.x];
+    float acc[1][4];
+    fitq2_accumulate_products_tf32<Decoder, kFitq2MmaWarps>(
+        acc, shared, [&](uint32_t i) { return x + static_cast<size_t>(group.y + i) * cols; }, streams + desc.w2_streams_off,
+        desc.w2_centre, count, tile_row, rows, cols, active);
+    if (!active) return;
+    fitq2_each_product<8u>(acc, count, [&](uint32_t pair, uint32_t row, float value) {
+        y[static_cast<size_t>(group.y + pair) * rows + (tile_row << 4u) + row] = value;
+    });
+}
+
+/** Small-batch TF32 MMA fused `gate_up` + clamped SwiGLU + Hadamard-128 kernel for up to 8 sorted pairs per group. */
+template <typename Decoder>
+__global__ void fitq2_expert_swiglu_tf32_kernel(
+    const float* __restrict__ x,
+    const uint2* __restrict__ groups,
+    const uint32_t* __restrict__ offsets,
+    const uint32_t* __restrict__ sorted,
+    const cuda_fitq::Fitq2NemoChonkExpertDesc* __restrict__ descs,
+    const uint32_t* __restrict__ streams,
+    const uint16_t* __restrict__ row_scales,
+    const uint32_t* __restrict__ act_signs,
+    float* __restrict__ act,
+    uint32_t pairs_per_token,
+    uint32_t experts,
+    uint32_t inter,
+    uint32_t cols,
+    float swiglu_limit) {
+    __shared__ float shared[kFitq2MmaColumns][8][16];
+    __shared__ float values[8][128];
+    const uint2 group = groups[blockIdx.y];
+    if (group.x >= experts) return;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const bool up = warp >= 8u;
+    const uint32_t first = blockIdx.x * 128u;
+    const uint32_t local = (warp & 7u) << 4u;
+    const uint32_t count = min(8u, offsets[group.x + 1u] - group.y);
+    const cuda_fitq::Fitq2NemoChonkExpertDesc& desc = descs[group.x];
+    float acc[1][4];
+    fitq2_accumulate_products_tf32<Decoder, 16u>(
+        acc, shared,
+        [&](uint32_t i) { return x + static_cast<size_t>(sorted[group.y + i] / pairs_per_token) * cols; },
+        streams + desc.w1_streams_off, desc.w1_centre, count, (first + local + (up ? inter : 0u)) >> 4u, 2u * inter, cols,
+        true);
+    const uint16_t* scales = row_scales + desc.w1_srow_off + (up ? inter : 0u) + first + local;
+    const float scale[2] = {
+        desc.w1_unit * __half2float(__ushort_as_half(scales[lane >> 2u])),
+        desc.w1_unit * __half2float(__ushort_as_half(scales[(lane >> 2u) + 8u]))};
+    if (!up) {
+        fitq2_each_product<8u>(acc, count, [&](uint32_t pair, uint32_t row, float value) {
+            float g = value * scale[row >> 3u];
+            if (swiglu_limit > 0.0f) g = fminf(g, swiglu_limit);
+            values[pair][local + row] = g / (1.0f + expf(-g));
+        });
+    }
+    __syncthreads();
+    if (up) {
+        fitq2_each_product<8u>(acc, count, [&](uint32_t pair, uint32_t row, float value) {
+            float u = value * scale[row >> 3u];
+            if (swiglu_limit > 0.0f) u = fmaxf(fminf(u, swiglu_limit), -swiglu_limit);
+            values[pair][local + row] *= u;
+        });
+    }
+    __syncthreads();
+    const uint32_t signs = act_signs[desc.w2_isigns_off + ((first + (lane << 2u)) >> 5u)] >> ((lane << 2u) & 31u);
+    const auto flip = [signs](float v, uint32_t i) { return ((signs >> i) & 1u) != 0u ? -v : v; };
+    for (uint32_t pair = warp; pair < count; pair += 16u) {
+        const float* v = values[pair] + (lane << 2u);
+        float v0 = flip(v[0], 0u);
+        float v1 = flip(v[1], 1u);
+        float v2 = flip(v[2], 2u);
+        float v3 = flip(v[3], 3u);
+        cuda_quant::quant_fwht_warp_128_f4(v0, v1, v2, v3, lane);
+        *reinterpret_cast<float4*>(act + static_cast<size_t>(group.y + pair) * inter + first + (lane << 2u)) =
+            make_float4(v0, v1, v2, v3);
+    }
+}
+
 /**
  * Computes `y = x @ W_e^T` for the pairs of one entry of `groups` per block, 16 rows of the second matrix of expert `e`
  * per warp, without unit and row scales. Row `i` of `x` and `y` belongs to sorted pair `i`.
@@ -460,10 +661,64 @@ inline void launch_fitq2_moe_proj_tiled(
     });
 }
 
+/** Sorts up to `kFitq2MoeSmallMaxPairs` `(token, expert)` pairs in one block and builds expert group descriptors. */
+__global__ void fitq2_moe_group_small_kernel(
+    const int32_t* __restrict__ topk_ids,
+    uint32_t* __restrict__ offsets,
+    uint32_t* __restrict__ sorted,
+    uint32_t* __restrict__ position,
+    uint2* __restrict__ groups,
+    uint32_t slots,
+    uint32_t experts,
+    uint32_t block_rows) {
+    __shared__ int32_t s_eid[kFitq2MoeSmallMaxPairs];
+    __shared__ uint32_t s_ord[kFitq2MoeSmallMaxPairs];
+    __shared__ uint32_t s_valid;
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) s_valid = 0u;
+    if (tid < slots) {
+        const int32_t e = topk_ids[tid];
+        s_eid[tid] = (e >= 0 && e < static_cast<int32_t>(experts)) ? e : static_cast<int32_t>(experts);
+        position[tid] = 0xFFFFFFFFu;
+    }
+    __syncthreads();
+    if (tid < slots) {
+        const int32_t my_e = s_eid[tid];
+        if (my_e < static_cast<int32_t>(experts)) {
+            uint32_t rank = 0u;
+            for (uint32_t j = 0u; j < slots; ++j) {
+                const int32_t ej = s_eid[j];
+                if (ej < my_e || (ej == my_e && j < tid)) ++rank;
+            }
+            sorted[rank] = tid;
+            position[tid] = rank;
+            s_ord[rank] = static_cast<uint32_t>(my_e);
+            atomicAdd(&s_valid, 1u);
+        }
+    }
+    __syncthreads();
+    const uint32_t valid = s_valid;
+    if (tid == 0u) {
+        uint32_t g = 0u;
+        uint32_t i = 0u;
+        while (i < valid) {
+            const uint32_t e = s_ord[i];
+            const uint32_t start = i;
+            while (i < valid && s_ord[i] == e) ++i;
+            offsets[e + 1u] = i;
+            for (uint32_t at = start; at < i; at += block_rows) {
+                groups[g++] = make_uint2(e, at);
+            }
+        }
+        for (; g < slots; ++g) groups[g] = make_uint2(experts, 0u);
+    }
+}
+
 /**
  * Applies the experts to the sorted pairs in two launches, decoding each expert once per entry of `groups`. `x` has one
  * rotated row per token; `act` and `down` have one row per sorted pair.
  */
+template <uint32_t Rows = kFitq2MmaRows>
 inline void launch_fitq2_experts(
     const __nv_bfloat16* x,
     const uint2* groups,
@@ -481,14 +736,14 @@ inline void launch_fitq2_experts(
         throw std::invalid_argument("Hy4Flash FITQ 2.0: the expert widths must be multiples of " + std::to_string(step));
     }
     with_fitq2_expert_decoder(banks.gu_code, [&](auto decoder) {
-        fitq2_expert_swiglu_kernel<decltype(decoder), kFitq2MmaRows>
+        fitq2_expert_swiglu_kernel<decltype(decoder), Rows>
             <<<dim3(banks.inter >> 7u, max_groups), 512, 0, stream>>>(
                 x, groups, offsets, sorted, banks.descs, banks.gu_streams, banks.gu_srow, banks.dn_in_signs, act, K_top,
                 banks.experts, banks.inter, banks.latent, swiglu_limit);
     });
     const dim3 grid(((banks.latent >> 4u) + kFitq2MmaWarps - 1u) / kFitq2MmaWarps, max_groups);
     with_fitq2_expert_decoder(banks.dn_code, [&](auto decoder) {
-        fitq2_expert_mma_kernel<decltype(decoder), kFitq2MmaRows><<<grid, kFitq2MmaWarps * 32u, 0, stream>>>(
+        fitq2_expert_mma_kernel<decltype(decoder), Rows><<<grid, kFitq2MmaWarps * 32u, 0, stream>>>(
             act, groups, offsets, banks.descs, banks.dn_streams, down, banks.experts, banks.latent, banks.inter);
     });
 }
@@ -517,21 +772,56 @@ inline void launch_fitq2_moe_bf16(
     const uint32_t experts = banks.experts;
     const uint32_t rot = std::max(1u, banks.gu_rot_in);
     const dim3 swiglu_grid(slots, ((banks.inter >> 7u) + 3u) >> 2u);
+    const bool use_small_grouped = T >= kFitq2MoeGroupedRows && T < kFitq2MoeSmallRows && slots <= kFitq2MoeSmallMaxPairs;
+    const size_t small_index_words =
+        static_cast<size_t>(experts) + 2u + 4u * static_cast<size_t>(slots);
+    const bool small_tables_fit = small_index_words <= static_cast<size_t>(slots) * 2u * banks.inter;
+    if (use_small_grouped && small_tables_fit) {
+        auto* offsets = reinterpret_cast<uint32_t*>(scratch.gate_up);
+        uint32_t* sorted = offsets + experts + 1u;
+        uint32_t* position = sorted + slots;
+        auto* groups = reinterpret_cast<uint2*>(
+            offsets + ((small_index_words - 2u * static_cast<size_t>(slots)) & ~size_t{1}));
+
+        cuda_quant::launch_fwht_rot<true, false, false>(x, banks.gu_in_signs, scratch.x_rot, T, banks.latent, rot, stream);
+        fitq2_moe_group_small_kernel<<<1, kFitq2MoeSmallMaxPairs, 0, stream>>>(
+            topk_ids, offsets, sorted, position, groups, slots, experts, kFitq2MoeSmallRows);
+        const uint32_t step = 16u * kFitq2MmaColumns;
+        if (banks.latent % step != 0u || banks.inter % step != 0u) {
+            throw std::invalid_argument("Hy4Flash FITQ 2.0: the expert widths must be multiples of " + std::to_string(step));
+        }
+        with_fitq2_expert_decoder(banks.gu_code, [&](auto decoder) {
+            fitq2_expert_swiglu_tf32_kernel<decltype(decoder)>
+                <<<dim3(banks.inter >> 7u, slots), 512, 0, stream>>>(
+                    scratch.x_rot, groups, offsets, sorted, banks.descs, banks.gu_streams, banks.gu_srow, banks.dn_in_signs,
+                    scratch.act_rot, K_top, banks.experts, banks.inter, banks.latent, swiglu_limit);
+        });
+        const dim3 grid(((banks.latent >> 4u) + kFitq2MmaWarps - 1u) / kFitq2MmaWarps, slots);
+        with_fitq2_expert_decoder(banks.dn_code, [&](auto decoder) {
+            fitq2_expert_mma_tf32_kernel<decltype(decoder)><<<grid, kFitq2MmaWarps * 32u, 0, stream>>>(
+                scratch.act_rot, groups, offsets, banks.descs, banks.dn_streams, scratch.down,
+                banks.experts, banks.latent, banks.inter);
+        });
+        hy4_fitq2_moe_reduce_sorted_kernel<<<dim3((banks.latent + 255u) >> 8u, T), 256, 0, stream>>>(
+            scratch.down, topk_ids, topk_w, position, banks.descs, banks.dn_srow, out, K_top, banks.latent);
+        fitq2_cuda_check(cudaGetLastError(), "expert kernel launch");
+        return;
+    }
     const uint32_t max_groups = std::min(slots, experts + slots / kFitq2MmaRows);
     const size_t index_words =
         3u * static_cast<size_t>(experts) + 2u + 3u * static_cast<size_t>(slots) + 2u * static_cast<size_t>(max_groups);
     const bool tables_fit = 2u * index_words <= static_cast<size_t>(slots) * banks.inter;
-    if (T >= kFitq2MoeGroupedRows && !tables_fit) {
-        for (uint32_t t = 0u; t < T; t += kFitq2MoeGroupedRows - 1u) {
+    if (T >= kFitq2MoeSmallRows && !tables_fit) {
+        for (uint32_t t = 0u; t < T; t += kFitq2MoeSmallRows - 1u) {
             const size_t row = static_cast<size_t>(t) * banks.latent;
             const size_t pair = static_cast<size_t>(t) * K_top;
             launch_fitq2_moe_bf16(
-                x + row, topk_ids + pair, topk_w + pair, banks, scratch, out + row, std::min(T - t, kFitq2MoeGroupedRows - 1u),
+                x + row, topk_ids + pair, topk_w + pair, banks, scratch, out + row, std::min(T - t, kFitq2MoeSmallRows - 1u),
                 K_top, swiglu_limit, stream);
         }
         return;
     }
-    if (T < kFitq2MoeGroupedRows) {
+    if (T < kFitq2MoeSmallRows) {
         cuda_quant::launch_fwht_rot<true, false, false>(
             x, banks.gu_in_signs, scratch.x_rot, T, banks.latent, rot, stream);
         launch_fitq2_moe_proj_tiled<true>(scratch.x_rot, topk_ids, banks, scratch.gate_up, slots, K_top, stream);

@@ -1,4 +1,5 @@
 #pragma once
+#include "models/hy4_flash/batch_plan.hpp"
 #include "models/hy4_flash/config.hpp"
 #include <stdexcept>
 #include <string>
@@ -41,6 +42,14 @@ inline constexpr int kSharedAttentionRows = 32;
 
 /** Prompt tokens of a FITQ 2.0 model between two decode steps: one box reads them in less than three seconds. */
 inline constexpr int kPrefillTokensWhileDecoding = 1024;
+
+/** Largest number of writing slots for which a FITQ 2.0 model writes faster with drafts than without. */
+inline constexpr int kFitq2DraftSlots = 2;
+
+/** Returns the draft width of `slots` writing slots of a FITQ 2.0 model when `k` drafts are asked for. */
+inline int fitq2_draft_k(int slots, int k) noexcept {
+    return slots <= kFitq2DraftSlots ? hy4_flash_batch::packed_draft_k(slots, k) : 0;
+}
 
 /** Prefill tokens that the IndexPool search scores in one step. */
 inline constexpr int kIndexScoreRows = 128;

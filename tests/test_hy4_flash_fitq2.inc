@@ -157,7 +157,7 @@ static void test_hy4_flash_fitq2_engram_head_width_must_be_even() {
     EXPECT_TRUE(hy4_fitq2_error([&] { ink::hy4_fitq2::engram_table(m, cfg, 1); }).find("even") != std::string::npos);
 }
 
-/** Both published checkpoints, FITQ 2.0 and INT4, have the same sizes. */
+/** Both published checkpoints, FITQ 2.0 and INT4, have the same sizes. Only few writing slots of a FITQ 2.0 model draft. */
 static void test_hy4_flash_cuda_limits() {
     auto int4 = ink::Hy4FlashConfig::parse_json(json::parse(R"({
       "model_type": "hy_v4_flash",
@@ -197,6 +197,12 @@ static void test_hy4_flash_cuda_limits() {
     EXPECT_TRUE(refused("sliding-window", [](auto& c) { c.swa_qk_nope_head_dim = 128; }));
     EXPECT_TRUE(refused("sliding-window", [](auto& c) { c.swa_v_head_dim = 128; }));
     EXPECT_TRUE(refused("Engram head width", [](auto& c) { c.engram_n_embed_per_ngram = 8 * 385; }));
+    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(1, 3), 3);
+    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(2, 3), 3);
+    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(3, 3), 0);
+    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(4, 3), 0);
+    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(1, 0), 0);
+    EXPECT_EQ(ink::hy4_cuda::fitq2_draft_k(0, 3), 0);
 }
 
 static void test_hy4_flash_fitq2_shard_payload_must_match_the_manifest() {

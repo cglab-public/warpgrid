@@ -90,7 +90,7 @@ void test_moe_layer(const char* down_code) {
     Buf<float> act(kMaxRows * kTop * kWidth);
     Buf<float> dn(kMaxRows * kTop * kWidth);
     const Fitq2MoeScratch scratch{x_rot.d, gu.d, act.d, dn.d};
-    for (const size_t T : {size_t{1}, size_t{5}, size_t{11}, kMaxRows}) {
+    for (const size_t T : {size_t{1}, size_t{2}, size_t{4}, size_t{5}, size_t{7}, size_t{11}, kMaxRows}) {
         for (const float limit : {10.0f, 0.0f}) {
             Buf<__nv_bfloat16> out(T * kWidth);
             launch_fitq2_moe_bf16(
@@ -103,7 +103,7 @@ void test_moe_layer(const char* down_code) {
             check(err < 4e-3, what);
         }
     }
-    for (const uint32_t T : {11u, 1024u, 65536u / static_cast<uint32_t>(kTop) + 1u}) {
+    for (const uint32_t T : {4u, 11u, 1024u, 65536u / static_cast<uint32_t>(kTop) + 1u}) {
         std::vector<int32_t> many(T * kTop);
         for (auto& id : many) id = static_cast<int32_t>(g_rng() % kExperts);
         Buf<__nv_bfloat16> in(rand_bf16(T * kWidth, 8.0f)), out(T * kWidth);

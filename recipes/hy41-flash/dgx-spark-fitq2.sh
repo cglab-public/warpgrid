@@ -13,6 +13,6 @@ exec "${WARPGRID_BIN}" \
     --max-seq "${MAX_SEQ:-262144}" \
     --max-chunk "${MAX_CHUNK:-2048}" \
     --kv-dtype "${KV_DTYPE:-fp8}" \
-    --draft-k "${DRAFT_K:-0}" \
+    --draft-k "${DRAFT_K:-3}" \
     --reserve-answer-tokens "${RESERVE_ANSWER_TOKENS:-128}" \
     "$@"

@@ -563,6 +563,112 @@ __global__ void quant_linear_tiled_gemv_sk_kernel(
     }
 }
 
+/** Converts an FP32 value to TF32 bits using round-to-nearest-away. */
+__device__ __forceinline__ uint32_t quant_f32_to_tf32(float v) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(v));
+    return r;
+}
+
+/** Multi-token tiled MMA kernel reusing decoded weights across up to 8 tokens on TF32 tensor cores. */
+template <typename Decoder, uint32_t WARPS_K, bool OutBf16>
+__global__ void quant_linear_tiled_mma_kernel(
+    const float* __restrict__ x_rot,
+    const uint32_t* __restrict__ streams,
+    const uint16_t* __restrict__ s_row_f16,
+    const uint32_t* __restrict__ sign_out_bits,
+    void* __restrict__ y_out,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    float unit,
+    float centre) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ float smem[WARPS_K][8][16];
+    const uint32_t ti = blockIdx.x;
+    const uint32_t m0 = blockIdx.y * 8u;
+    const uint32_t nt_n = N >> 4u;
+    const uint32_t nt_k = K >> 4u;
+    if (ti >= nt_n || m0 >= M) return;
+    const uint32_t m_cnt = (m0 + 8u <= M) ? 8u : (M - m0);
+    const uint32_t warp_id = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t b_vec = lane >> 2u;
+    const uint32_t b_k = lane & 3u;
+    const uint32_t base_l = lane & ~3u;
+    const uint32_t sh = b_k << 3u;
+
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (warp_id < nt_k) {
+        typename Decoder::TileRegs tr_cur;
+        Decoder::load_tile(tr_cur, streams + (static_cast<size_t>(warp_id) * nt_n + ti) * Decoder::kWordsPerTile, lane);
+        for (uint32_t tj = warp_id; tj < nt_k; tj += WARPS_K) {
+            typename Decoder::TileRegs tr_next;
+            const uint32_t tj_next = tj + WARPS_K;
+            if (tj_next < nt_k) {
+                Decoder::load_tile(tr_next, streams + (static_cast<size_t>(tj_next) * nt_n + ti) * Decoder::kWordsPerTile, lane);
+            }
+            uint2 b0 = make_uint2(0u, 0u);
+            uint2 b1 = make_uint2(0u, 0u);
+            if (b_vec < m_cnt) {
+                const float* xp = x_rot + static_cast<size_t>(m0 + b_vec) * K + (tj << 4u);
+                b0.x = quant_f32_to_tf32(xp[b_k]);
+                b0.y = quant_f32_to_tf32(xp[b_k + 4u]);
+                b1.x = quant_f32_to_tf32(xp[b_k + 8u]);
+                b1.y = quant_f32_to_tf32(xp[b_k + 12u]);
+            }
+            const uint32_t q0 = Decoder::decode_step(tr_cur, lane);
+            const uint32_t q1 = Decoder::decode_step(tr_cur, lane + 32u);
+            uint32_t a0[4];
+            a0[0] = quant_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q0, base_l + 0u) >> sh) & 0xFFu) - centre);
+            a0[1] = quant_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q1, base_l + 0u) >> sh) & 0xFFu) - centre);
+            a0[2] = quant_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q0, base_l + 1u) >> sh) & 0xFFu) - centre);
+            a0[3] = quant_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q1, base_l + 1u) >> sh) & 0xFFu) - centre);
+            asm volatile(
+                "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                : "r"(a0[0]), "r"(a0[1]), "r"(a0[2]), "r"(a0[3]), "r"(b0.x), "r"(b0.y));
+            uint32_t a1[4];
+            a1[0] = quant_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q0, base_l + 2u) >> sh) & 0xFFu) - centre);
+            a1[1] = quant_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q1, base_l + 2u) >> sh) & 0xFFu) - centre);
+            a1[2] = quant_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q0, base_l + 3u) >> sh) & 0xFFu) - centre);
+            a1[3] = quant_f32_to_tf32(static_cast<float>((__shfl_sync(0xFFFFFFFFu, q1, base_l + 3u) >> sh) & 0xFFu) - centre);
+            asm volatile(
+                "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                : "r"(a1[0]), "r"(a1[1]), "r"(a1[2]), "r"(a1[3]), "r"(b1.x), "r"(b1.y));
+            tr_cur = tr_next;
+        }
+    }
+    const uint32_t r0 = lane >> 2u;
+    const uint32_t c0 = (lane & 3u) << 1u;
+    smem[warp_id][c0][r0] = c[0];
+    smem[warp_id][c0 + 1u][r0] = c[1];
+    smem[warp_id][c0][r0 + 8u] = c[2];
+    smem[warp_id][c0 + 1u][r0 + 8u] = c[3];
+    __syncthreads();
+
+    if (threadIdx.x < 16u * m_cnt) {
+        const uint32_t tm = threadIdx.x >> 4u;
+        const uint32_t r = threadIdx.x & 15u;
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < WARPS_K; ++w) sum += smem[w][tm][r];
+        const uint32_t row = (ti << 4u) + r;
+        float val = sum * unit * __half2float(__ushort_as_half(__ldg(s_row_f16 + row)));
+        if (sign_out_bits != nullptr) {
+            if (((__ldg(sign_out_bits + (row >> 5u)) >> (row & 31u)) & 1u) != 0u) val = -val;
+        }
+        const size_t out_off = static_cast<size_t>(m0 + tm) * N + row;
+        if constexpr (OutBf16) {
+            reinterpret_cast<__nv_bfloat16*>(y_out)[out_off] = __float2bfloat16(val);
+        } else {
+            reinterpret_cast<float*>(y_out)[out_off] = val;
+        }
+    }
+#endif
+}
+
 /** Multi-token tiled GEMM kernel reusing decoded weights across up to TM tokens. */
 template <typename Decoder, uint32_t WARPS_K, uint32_t TM, bool DirectOut, bool OutBf16, bool InputMajor = false>
 __global__ void quant_linear_tiled_gemm_kernel(
@@ -975,6 +1081,33 @@ struct QuantLinear {
                 }
             }
         }
+        if constexpr (InputMajor) {
+            if (M >= 1u && M <= 15u && direct_out) {
+                launch_fwht_rot<true, false, false>(x, sign_in_bits, x_rot_scratch, M, K, std::max(1u, rot_in), stream);
+                void* y_direct = out_bf16 ? static_cast<void*>(y_bf16) : static_cast<void*>(y_f32);
+                const uint32_t nt_n = N >> 4u;
+                const uint32_t nt_k = K >> 4u;
+                const dim3 grid(nt_n, (M + 7u) >> 3u, 1u);
+                if (out_bf16) {
+                    if (nt_n <= 512u && nt_k >= 64u) {
+                        quant_linear_tiled_mma_kernel<Decoder, 8u, true><<<grid, 256u, 0, stream>>>(
+                            x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
+                    } else {
+                        quant_linear_tiled_mma_kernel<Decoder, 4u, true><<<grid, 128u, 0, stream>>>(
+                            x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
+                    }
+                } else {
+                    if (nt_n <= 512u && nt_k >= 64u) {
+                        quant_linear_tiled_mma_kernel<Decoder, 8u, false><<<grid, 256u, 0, stream>>>(
+                            x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
+                    } else {
+                        quant_linear_tiled_mma_kernel<Decoder, 4u, false><<<grid, 128u, 0, stream>>>(
+                            x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
+                    }
+                }
+                return;
+            }
+        }
         launch_fwht_rot<true, false, false>(x, sign_in_bits, x_rot_scratch, M, K, std::max(1u, rot_in), stream);
         void* y_direct = out_bf16 ? static_cast<void*>(y_bf16) : static_cast<void*>(y_f32);
         const uint32_t nt_n = N >> 4u;
@@ -982,7 +1115,7 @@ struct QuantLinear {
         if (M == 1u) {
             if (direct_out) {
                 if (out_bf16) {
-                    if (nt_n <= 48u && nt_k >= 64u) {
+                    if (nt_n <= 192u && nt_k >= 64u) {
                         quant_linear_tiled_gemv_kernel<Decoder, 8u, true, true, InputMajor><<<nt_n, 256u, 0, stream>>>(
                             x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, N, K, unit, centre);
                     } else {

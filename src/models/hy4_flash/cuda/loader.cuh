@@ -126,6 +126,9 @@ void Hy4FlashModel::release() noexcept {
     for (cudaGraphExec_t g : row_graphs) {
         if (g != nullptr) cudaGraphExecDestroy(g);
     }
+    for (cudaGraphExec_t g : draft_graphs) {
+        if (g != nullptr) cudaGraphExecDestroy(g);
+    }
     for (auto& lw : layers) hy4_cuda::free_fitq2_moe_layer(lw.fitq2_moe);
     if (cublas != nullptr) cublasDestroy(cublas);
     if (stream != nullptr) cudaStreamDestroy(stream);
@@ -144,6 +147,8 @@ void Hy4FlashModel::release() noexcept {
     decode_graph_warmed.clear();
     row_graphs.clear();
     row_graph_warmed.clear();
+    draft_graphs.clear();
+    draft_graph_warmed.clear();
     layers.clear();
     slots.clear();
     fitq2_sign_tables.clear();
@@ -861,6 +866,9 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     h_pinned_row_idxs = static_cast<int32_t*>(host_pinned_alloc(R * sizeof(int32_t), nullptr));
     row_graphs.assign(R + 1u, nullptr);
     row_graph_warmed.assign(R + 1u, false);
+    const size_t draft_graph_count = static_cast<size_t>(max_slots) * 16u;
+    draft_graphs.assign(draft_graph_count, nullptr);
+    draft_graph_warmed.assign(draft_graph_count, false);
 }
 
 void Hy4FlashModel::allocate_fitq2_buffers() {
@@ -877,7 +885,7 @@ void Hy4FlashModel::allocate_fitq2_buffers() {
     const size_t latent = static_cast<size_t>(cfg.routed_expert_hidden_size);
     const size_t inter = static_cast<size_t>(cfg.moe_intermediate_size);
     fitq2_moe_scratch.x_rot = static_cast<float*>(gpu_alloc(T * latent * sizeof(float)));
-    const size_t tiled_pairs = std::min<size_t>(T, hy4_cuda::kFitq2MoeGroupedRows) * static_cast<size_t>(cfg.num_experts_per_tok);
+    const size_t tiled_pairs = std::min<size_t>(T, hy4_cuda::kFitq2MoeSmallRows) * static_cast<size_t>(cfg.num_experts_per_tok);
     fitq2_moe_scratch.gate_up = static_cast<float*>(gpu_alloc(tiled_pairs * 2u * inter * sizeof(float)));
     fitq2_moe_scratch.act_rot = static_cast<float*>(gpu_alloc(pairs * inter * sizeof(float)));
     fitq2_moe_scratch.down = static_cast<float*>(gpu_alloc(pairs * latent * sizeof(float)));

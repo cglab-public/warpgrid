@@ -621,6 +621,7 @@ __global__ void hy4_dfly_lc_prep_kernel(
     const __nv_bfloat16* __restrict__ slot_hidden,
     const __nv_bfloat16* __restrict__ embed_w,
     int32_t prev_tok,
+    const int32_t* __restrict__ prev_tok_ptr,
     int vocab_size,
     const __nv_bfloat16* __restrict__ hidden_norm_w,
     const __nv_bfloat16* __restrict__ embed_norm_w,
@@ -628,6 +629,7 @@ __global__ void hy4_dfly_lc_prep_kernel(
     int H,
     float eps) {
     const int side = blockIdx.x;
+    if (prev_tok_ptr != nullptr) prev_tok = prev_tok_ptr[0];
     if (prev_tok < 0 || prev_tok >= vocab_size) prev_tok = 0;
     const __nv_bfloat16* src = (side == 0) ? slot_hidden : (embed_w + static_cast<size_t>(prev_tok) * H);
     const __nv_bfloat16* w = (side == 0) ? hidden_norm_w : embed_norm_w;
