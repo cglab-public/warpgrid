@@ -1209,6 +1209,77 @@ inline int max_heavy_prefill_chunks_per_iter(size_t prefilling_count, size_t dec
     return 1;
 }
 
+/**
+ * Limits the prompt tokens that the server reads between two decode steps while a slot is writing, and lets short
+ * prompts go first. After `kMaxWaits` rounds in a row without a chunk, a long prompt reads one before the short ones.
+ * A `limit` of 0, the value of a model that sets none, changes nothing.
+ */
+class PrefillStop {
+public:
+    static constexpr int kMaxWaits = 4;
+
+    PrefillStop(int chunk, int limit, bool slot_writes) : chunk_(chunk), limit_(limit), writes_(slot_writes) {}
+
+    /** Returns whether a long prompt that waited for `waits` rounds may go before the short ones. */
+    bool long_turn_due(int waits) const noexcept { return limit_ > 0 && waits >= kMaxWaits; }
+
+    /** Lets a long prompt read one chunk first. The caller makes sure that one can read in this round. */
+    void give_long_turn() noexcept { long_first_ = true; }
+
+    /** Returns whether a long prompt still has its turn. Short prompts wait for it while a slot writes. */
+    bool long_first() const noexcept { return long_first_; }
+
+    /** Returns the new count of waiting rounds at the end of a round. `long_waits` tells whether a long prompt is unread. */
+    int waits_after_round(int waits, bool long_waits) const noexcept {
+        return limit_ > 0 && long_waits && !long_read_ ? waits + 1 : 0;
+    }
+
+    /** Returns whether a limit applies now. */
+    bool limited() const noexcept { return limit_ > 0 && writes_; }
+
+    /** Returns the largest rest of a prompt that counts as short. */
+    int short_prompt() const noexcept { return limited() ? std::min(chunk_, limit_) : chunk_; }
+
+    /** Returns the largest number of tokens of the next model call. `mega_chunk` is the size that the model can take now. */
+    int chunk(int mega_chunk) const noexcept { return limited() ? short_prompt() : std::max(chunk_, mega_chunk); }
+
+    /** Returns how many of `tokens` may still be read before the next decode step. */
+    int left(int tokens) const noexcept { return limited() ? std::min(tokens, std::max(0, limit_ - used_)) : tokens; }
+
+    /**
+     * Returns whether a prompt with `rest` unread tokens may read its next chunk now. A long prompt waits for the
+     * `short_tokens` that short prompts still have to read, also when no slot writes yet.
+     */
+    bool allows(int rest, int short_tokens) const noexcept {
+        const bool is_long = rest > short_prompt();
+        if (long_first_ && !is_long && limited()) return false;
+        const int reserved = is_long && !long_first_ ? short_tokens : 0;
+        if (!limited()) return limit_ <= 0 || reserved == 0;
+        const int next = std::min(rest, short_prompt());
+        return left(next) == next && (reserved == 0 || left(next + reserved) == next + reserved);
+    }
+
+    /** Counts `tokens` that a model call has read. */
+    void read(int tokens, bool is_long = false) noexcept {
+        if (limited()) used_ += tokens;
+        if (is_long) {
+            long_read_ = true;
+            long_first_ = false;
+        }
+    }
+
+    /** Applies the limit from now on, because a prompt is complete and its slot starts to write. */
+    void slot_writes() noexcept { writes_ = true; }
+
+private:
+    int chunk_;
+    int limit_;
+    int used_ = 0;
+    bool writes_;
+    bool long_first_ = false;
+    bool long_read_ = false;
+};
+
 inline int compute_common_prefix_pages(
     const std::vector<std::vector<int32_t>>& slot_blocks,
     const int32_t* slots,

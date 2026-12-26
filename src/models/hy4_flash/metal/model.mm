@@ -45,17 +45,21 @@ constexpr int kSmallRows = 8;
 constexpr int kGroupedMinRows = 17;
 constexpr int kTileRows = 32;
 constexpr int kTileKeys = 64;
+constexpr int kAttnRows = 64;
 constexpr int kTileMaxKeys = 8192;
+constexpr int kListKeys = 16384;
+constexpr int kListGroups = 2;
+constexpr uint32_t kKeyLists = 2;
 constexpr int kScoreRows = 128;
-constexpr size_t kHalfScratchElems = 8u << 20;
+constexpr int kGemmRows = 128;
+constexpr size_t kHalfScratchElems = 32u << 20;
 constexpr size_t kImageCacheEntries = 32;
 constexpr float kEngramNormEps = 1.1920928955078125e-7f;
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 
 struct RotParams { uint32_t M, D, block, has_signs, is_inv; };
-struct PackedParams { uint32_t M, N, K, code_id, W; float unit, centre; };
 struct DequantParams { uint32_t n0, chunk_n, N, K, code_id; float unit, centre; };
-struct GemmHalfParams { uint32_t M, N, K, n0, chunk_n; float unit; };
+struct PackedGemmParams { uint32_t M, N, K, n0, n; float unit; uint32_t out_fp32; };
 struct SmallLinearParams { uint32_t M, N, K; float unit, centre; uint32_t out_fp32; };
 struct NcLinearParams { uint32_t M, N, K, out_fp32, use_f32_scale; float clamp_relu2_scale; };
 struct NcArgmaxParams { uint32_t T, V; };
@@ -71,8 +75,9 @@ struct AbsorbParams { uint32_t T, heads, qk_nope, rope_dim, v_dim, kv_rank, rope
 struct UnabsorbParams { uint32_t T, heads, qk_nope, v_dim, kv_rank, gated; };
 struct SwaAttnParams { uint32_t T, heads, kv_rank, rope_dim, kv_cap, window; float softmax_scale; };
 struct SparseAttnParams { uint32_t T, heads, kv_rank, rope_dim, kv_cap, sparse_k; float softmax_scale; };
-struct AttnTileParams { uint32_t rows, heads, kv_cap, window, first_pos, masked, mask_words; float softmax_scale; };
+struct AttnParams { uint32_t rows, heads, rank, stride, kv_cap, window, first_pos, masked, mask_words, group, span; float softmax_scale; };
 struct KeyMaskParams { uint32_t rows, sparse_k, words, first_pos; };
+struct KeyListParams { uint32_t rows, group, sparse_k, words, limit, heads, mask_words; };
 struct IdxTokenParams { uint32_t T, D, token_cap; float eps; };
 struct IdxPoolParams { uint32_t T, R, D, rope_dim, token_cap, max_groups; float eps; };
 struct IdxRopeParams { uint32_t T, heads, D, rope_dim; };
@@ -182,6 +187,7 @@ struct LayerWeights {
     PackedLinear routed_down, routed_up;
     id<MTLBuffer> expert_signs = nil, expert_descs = nil;
     id<MTLBuffer> gu_streams = nil, gu_srow = nil, dn_streams = nil, dn_srow = nil, dn_signs = nil;
+    int gu_code = -1, dn_code = -1;
     id<MTLBuffer> kv = nil, kv_scale = nil, idx_ring = nil, idx_pool = nil;
 };
 
@@ -285,7 +291,7 @@ struct Hy4FlashModel::Impl {
     id<MTLBuffer> b_res = nil, b_post = nil, b_norm = nil, xr = nil, xr2 = nil;
     id<MTLBuffer> b_qa = nil, b_qan = nil, b_qb = nil, b_kva = nil, b_q = nil, b_lat = nil, b_gate = nil, b_v = nil;
     id<MTLBuffer> b_expert_in = nil;
-    id<MTLBuffer> b_kv_rows = nil, b_key_mask = nil;
+    id<MTLBuffer> b_kv_rows = nil, b_key_mask = nil, b_key_bits = nil, b_key_rank = nil, b_key_list = nil, b_key_found = nil, b_key_single = nil;
     id<MTLBuffer> b_out = nil, b_idx_q = nil, b_idx_w = nil, b_idx_k = nil, b_scores = nil, b_topk = nil;
     id<MTLBuffer> b_mg = nil, b_mu = nil, b_ma = nil, b_shared = nil, b_router = nil, b_ids = nil, b_wts = nil;
     id<MTLBuffer> b_lat_in = nil, b_lat_out = nil, b_act_rot = nil, b_tilde = nil, b_dn_tilde = nil;
@@ -352,19 +358,16 @@ struct Hy4FlashModel::Impl {
         const auto it = psos.find(key);
         if (it != psos.end()) return it->second;
         NSError* err = nil;
-        id<MTLFunction> fn = nil;
         NSString* ns = [NSString stringWithUTF8String:name];
-        if (code < 0) {
-            fn = [lib newFunctionWithName:ns];
-        } else {
-            MTLFunctionConstantValues* values = [[MTLFunctionConstantValues alloc] init];
+        MTLFunctionConstantValues* values = [[MTLFunctionConstantValues alloc] init];
+        if (code >= 0) {
             const uint32_t v = static_cast<uint32_t>(code);
             [values setConstantValue:&v type:MTLDataTypeUInt atIndex:20];
             [values setConstantValue:&v type:MTLDataTypeUInt atIndex:21];
             [values setConstantValue:&option type:MTLDataTypeUInt atIndex:22];
             [values setConstantValue:&option type:MTLDataTypeUInt atIndex:23];
-            fn = [lib newFunctionWithName:ns constantValues:values error:&err];
         }
+        id<MTLFunction> fn = [lib newFunctionWithName:ns constantValues:values error:&err];
         id<MTLComputePipelineState> p = fn != nil ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
         if (p == nil) {
             throw std::runtime_error("Hy4Flash: cannot build Metal kernel " + key + ": " +
@@ -437,6 +440,15 @@ struct Hy4FlashModel::Impl {
         if (!error.empty()) throw std::runtime_error("Hy4Flash: Metal command buffer failed: " + error);
     }
 
+    /** Drops commands that were not committed and waits for the others, so that a failed pass leaves no work behind. */
+    void abandon() {
+        if (enc != nil) [enc endEncoding];
+        enc = nil;
+        cb = nil;
+        for (id<MTLCommandBuffer> c : in_flight) [c waitUntilCompleted];
+        in_flight.clear();
+    }
+
     void bar() {
         if (!serial) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
@@ -457,17 +469,35 @@ struct Hy4FlashModel::Impl {
 
     template <typename P>
     void run(id<MTLComputePipelineState> p, std::initializer_list<Buf> bufs, const P& params, MTLSize groups, size_t threads) {
+        bind(p, bufs, params);
+        [enc dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    }
+
+    /** Runs a kernel over the threadgroup counts that the GPU wrote to `groups`. */
+    template <typename P>
+    void run_indirect(id<MTLComputePipelineState> p, std::initializer_list<Buf> bufs, const P& params, Buf groups, size_t threads) {
+        bind(p, bufs, params);
+        [enc dispatchThreadgroupsWithIndirectBuffer:groups.b indirectBufferOffset:groups.off threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    }
+
+    template <typename P>
+    void bind(id<MTLComputePipelineState> p, std::initializer_list<Buf> bufs, const P& params) {
         [enc setComputePipelineState:p];
         NSUInteger i = 0;
         for (const Buf& b : bufs) [enc setBuffer:b.b offset:b.off atIndex:i++];
         [enc setBytes:&params length:sizeof(P) atIndex:i];
-        [enc dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
     }
 
     static MTLSize g(size_t x, size_t y = 1) { return MTLSizeMake(x, y, 1); }
     static uint32_t u(int v) { return static_cast<uint32_t>(v); }
 
+    /** Rotates the input of a packed matrix. The output is FP32 for up to `kMaxRows` rows and FP16 for more. */
     void rotate(id<MTLBuffer> signs, int M, int K, Buf x, id<MTLBuffer> out) {
+        if (M > kMaxRows) {
+            struct { uint32_t M, K; } size{u(M), u(K)};
+            run(pso("hy4_rotate_half"), {x, signs, out}, size, g(K / 128, M), 32);
+            return;
+        }
         run(pso("fitq_fwht_rot_bf16_to_f32"), {x, signs, out}, RotParams{u(M), u(K), 128u, 1u, 0u}, g(K / 128, M), 32);
     }
 
@@ -486,30 +516,17 @@ struct Hy4FlashModel::Impl {
             }
             return;
         }
-        const Buf wide = f32 ? y : Buf(b_tilde);
-        const size_t row_tiles = (static_cast<size_t>(M) + 31u) / 32u;
-        if (M < 32) {
+        const size_t step = std::min(N, std::max<size_t>(64u, (kHalfScratchElems / K) & ~static_cast<size_t>(63u)));
+        for (size_t n0 = 0; n0 < N; n0 += step) {
+            const uint32_t n = static_cast<uint32_t>(std::min(step, N - n0));
             bar();
-            run(pso("fitq2_packed_gemm_mpp_sc", code), {x, w.streams, w.srow, wide},
-                PackedParams{u(M), u(w.N), u(w.K), w.code, 0u, w.unit, w.centre}, g((N + 63u) / 64u, row_tiles), 128);
-        } else {
-            const size_t step = std::max<size_t>(64u, (kHalfScratchElems / K) & ~static_cast<size_t>(63u));
-            for (size_t n0 = 0; n0 < N; n0 += step) {
-                const size_t n = std::min(step, N - n0);
-                bar();
-                run(pso("fitq2_dequant_half_sc", code), {w.streams, w.srow, b_half},
-                    DequantParams{static_cast<uint32_t>(n0), static_cast<uint32_t>(n), u(w.N), u(w.K), w.code, w.unit, w.centre},
-                    g(n / 16u, K / 16u), 32);
-                bar();
-                run(pso("fitq2_gemm_f32_half_mpp"), {x, b_half, w.srow, wide},
-                    GemmHalfParams{u(M), u(w.N), u(w.K), static_cast<uint32_t>(n0), static_cast<uint32_t>(n), w.unit},
-                    g((n + 63u) / 64u, row_tiles), 128);
-            }
+            run(pso("fitq2_dequant_half_sc", code), {w.streams, w.srow, b_half},
+                DequantParams{static_cast<uint32_t>(n0), n, u(w.N), u(w.K), w.code, w.unit, w.centre}, g(n / 16u, K / 16u), 32);
+            bar();
+            run(pso("hy4_packed_gemm_half"), {x, b_half, w.srow, y, y},
+                PackedGemmParams{u(M), u(w.N), u(w.K), static_cast<uint32_t>(n0), n, w.unit, f32 ? 1u : 0u},
+                g((n + 63u) / 64u, static_cast<size_t>((M + kGemmRows - 1) / kGemmRows)), 128);
         }
-        if (f32) return;
-        bar();
-        const size_t values = static_cast<size_t>(M) * N;
-        run(pso("hy4_f32_to_bf16"), {b_tilde, y}, SizeParams{static_cast<uint32_t>(values)}, g((values / 4u + 255u) / 256u), 256);
     }
 
     /** Multiplies `M` BF16 rows by a BF16 matrix `[N, K]`. Up to `kMaxRows` rows, a row gets the same bits for every `M`. */
@@ -566,6 +583,7 @@ struct Hy4FlashModel::Impl {
         w.N = static_cast<int>(r.shape.at(0));
         w.K = static_cast<int>(r.shape.at(1));
         if (r.rot_in != 128u) throw std::runtime_error("Hy4Flash: unsupported input rotation for tensor " + name);
+        if (w.N % 16 != 0 || w.K % 128 != 0) throw std::runtime_error("Hy4Flash: unsupported shape of packed tensor " + name);
         w.code = fitq2::code_idx_from_id(r.code_id);
         const auto& code = fitq2::FITQ2_CODE_TABLE[w.code];
         w.unit = fitq2::effective_unit(r, code);
@@ -647,12 +665,22 @@ struct Hy4FlashModel::Impl {
             cfg.engram_seed, layer + 1, cfg.engram_max_ngram_size, token_map, cfg.vocab_size);
     }
 
+    /** Returns the trellis code that all experts share, or -1. */
+    static int common_code(const std::vector<Qwen4FitqExpertDesc>& descs, uint32_t Qwen4FitqExpertDesc::*code) {
+        for (const auto& d : descs) {
+            if (d.*code != descs.front().*code) return -1;
+        }
+        return descs.empty() ? -1 : static_cast<int>(descs.front().*code);
+    }
+
     void load_experts(int layer, LayerWeights& w) {
         Qwen4FitqPackedLayerExperts x;
         hy4_fitq2::pack_moe_layer(archive, cfg, layer, x);
         if (x.gu_rot_in != 128u || x.dn_rot_in != 128u) throw std::runtime_error("Hy4Flash: unsupported expert rotation");
         w.expert_signs = upload(x.gu_in_signs);
         w.expert_descs = upload(x.descs);
+        w.gu_code = common_code(x.descs, &Qwen4FitqExpertDesc::gu_code_id);
+        w.dn_code = common_code(x.descs, &Qwen4FitqExpertDesc::dn_code_id);
         w.gu_streams = upload(x.gu_streams);
         w.gu_srow = upload(x.gu_srow);
         w.dn_streams = upload(x.dn_streams);
@@ -780,12 +808,19 @@ struct Hy4FlashModel::Impl {
         if (!plan.fits()) throw std::runtime_error("Hy4Flash: this configuration does not fit in the GPU working set; lower --max-seq or --max-slots");
     }
 
-    /** Allocates every scratch buffer, or with `dry` only returns their total size. */
+    /**
+     * Allocates every scratch buffer, or with `dry` only returns their total size. Attention and the feed-forward part of a
+     * layer never run at the same time, so their large buffers share memory in pairs.
+     */
     size_t allocate_scratch(bool dry) {
         size_t total = 0;
         const auto make = [&](id<MTLBuffer> __strong & b, size_t bytes) {
             total += bytes;
             if (!dry) b = alloc(bytes);
+        };
+        const auto make_shared = [&](id<MTLBuffer> __strong & a, id<MTLBuffer> __strong & b, size_t a_bytes, size_t b_bytes) {
+            make(a, std::max(a_bytes, b_bytes));
+            b = a;
         };
         const size_t T = static_cast<size_t>(max_rows), H = static_cast<size_t>(cfg.hidden_size), hc = static_cast<size_t>(cfg.hc_mult);
         const size_t heads = static_cast<size_t>(std::max(cfg.num_attention_heads, cfg.swa_num_attention_heads));
@@ -809,41 +844,48 @@ struct Hy4FlashModel::Impl {
         make(b_res, T * hc * H * 2);
         make(b_post, T * hc * 4);
         make(b_norm, T * H * 2);
-        make(xr, T * v_max * 4);
-        make(xr2, T * v_max * 4);
+        const bool large = max_rows > kMaxRows;
+        const size_t rotated = std::max(large ? (T + kGemmRows - 1) / kGemmRows * kGemmRows * 2u : 0u, std::min(T, R) * 4u) * v_max;
+        make(xr, rotated);
+        make(xr2, rotated);
         make(b_qa, T * static_cast<size_t>(cfg.q_lora_rank) * 2);
         make(b_qan, T * static_cast<size_t>(cfg.q_lora_rank) * 2);
-        make(b_qb, (T + kTileRows) * heads * static_cast<size_t>(cfg.qk_nope_head_dim + cfg.qk_rope_head_dim) * 2);
         make(b_kva, T * kKvStride * 2);
-        make(b_q, (T + kTileRows) * heads * kKvStride * 2);
-        make(b_lat, (T + kTileRows) * heads * kKvRank * 2);
-        make(b_kv_rows, static_cast<size_t>(tile_key_limit() + kTileKeys) * kKvStride * 2);
-        make(b_key_mask, T * static_cast<size_t>(tile_key_limit() / 32) * 4);
-        make(b_gate, T * v * 2);
-        make(b_v, T * v * 2);
+        const bool lists = large && max_seq > kTileMaxKeys;
+        const size_t row_groups = lists ? (T + kGemmRows - 1) / kGemmRows + static_cast<size_t>(n_slots) : 0u;
+        make(b_kv_rows, static_cast<size_t>((lists ? kListGroups * kListKeys : tile_key_limit()) + kTileKeys) * kKvStride * 2);
+        make(b_key_mask, T * static_cast<size_t>((lists ? kListKeys : tile_key_limit()) / 32) * 4);
+        make(b_key_bits, row_groups * static_cast<size_t>((max_seq + 31) / 32) * 4);
+        make(b_key_rank, row_groups * static_cast<size_t>((max_seq + 31) / 32) * 4);
+        make(b_key_list, row_groups * static_cast<size_t>(kListKeys) * 4);
+        make(b_key_found, row_groups * 4);
+        make(b_key_single, row_groups * 12);
         make(b_out, T * H * 2);
         make(b_idx_q, T * idx * 2);
         make(b_idx_w, T * static_cast<size_t>(cfg.compressed_indexer_num_attention_heads) * 2);
         make(b_idx_k, T * static_cast<size_t>(cfg.compressed_indexer_head_dim) * 2);
         make(b_scores, std::min<size_t>(T, kScoreRows) * static_cast<size_t>(max_groups) * 4);
         make(b_topk, T * topk * 4);
-        make(b_mg, T * inter * 2);
-        make(b_mu, T * inter * 2);
-        make(b_ma, T * inter * 2);
         make(b_shared, T * H * 2);
         make(b_router, T * static_cast<size_t>(cfg.n_routed_experts) * 4);
         make(b_ids, T * K * 4);
         make(b_wts, T * K * 4);
         make(b_lat_in, T * latent * 2);
         make(b_lat_out, T * latent * 2);
-        make(b_expert_in, (T * K + 128) * std::max(latent, moe) * 2);
-        make(b_act_rot, T * K * moe * 4);
-        make(b_tilde, T * std::max(K * 2 * moe, v_max) * 4);
-        make(b_dn_tilde, T * K * latent * 4);
+        const int step = static_cast<int>(std::min<size_t>(T, kGemmRows));
+        const size_t weights = large ? std::max(attn_scratch_bytes(cfg.swa_num_attention_heads, step, attn_window_span(cfg.sliding_window)),
+                                                attn_scratch_bytes(cfg.num_attention_heads, lists ? kListGroups * step : step,
+                                                                   lists ? kListKeys : tile_key_limit())) : 0u;
+        make_shared(b_tilde, b_dn_tilde, std::max(T * std::max(K * 2 * moe, v_max) * 4, weights), T * K * latent * 4);
+        make_shared(b_q, b_act_rot, (T + kAttnRows) * heads * kKvStride * 2, T * K * moe * 4);
+        make_shared(b_lat, b_expert_in, (T + kTileRows) * heads * kKvRank * 2, (T * K + 128) * std::max(latent, moe) * 2);
+        make_shared(b_qb, b_mg, (T + kTileRows) * heads * static_cast<size_t>(cfg.qk_nope_head_dim + cfg.qk_rope_head_dim) * 2, T * inter * 2);
+        make_shared(b_v, b_mu, T * v * 2, T * inter * 2);
+        make_shared(b_gate, b_ma, T * v * 2, T * inter * 2);
         make(b_off, static_cast<size_t>(cfg.n_routed_experts) * 4);
         make(b_cnt, static_cast<size_t>(cfg.n_routed_experts) * 4);
         make(b_sorted, T * K * 4);
-        make(b_half, kHalfScratchElems * 2);
+        make(b_half, large ? kHalfScratchElems * 2 : 0);
         make(b_final, R * H * 2);
         make(b_logits, R * V * 4);
         make(b_argmax, R * 4);
@@ -974,11 +1016,9 @@ struct Hy4FlashModel::Impl {
         return {p, p, p};
     }
 
-    /** Hashes the n-grams of every row and decodes the addressed table rows to BF16. Image rows get no buckets. */
-    void lookup_engrams(const std::vector<Segment>& segments, int T) {
-        if (engram_layers == 0) return;
-        const int heads = cfg.engram_total_heads(), dim = cfg.engram_head_dim();
-        std::vector<const EngramWeights*> tables;
+    /** Hashes the n-grams of every row for all Engram tables. Image rows get no buckets. */
+    void hash_engrams(const std::vector<Segment>& segments, int T) {
+        const int heads = cfg.engram_total_heads();
         int32_t* hashes = static_cast<int32_t*>(b_hash.contents);
         const int32_t* tokens = static_cast<const int32_t*>(b_tok.contents);
         for (const auto& w : layers) {
@@ -1001,28 +1041,33 @@ struct Hy4FlashModel::Impl {
                     dst + static_cast<ptrdiff_t>(s.row) * heads);
             }
             hy4_vision::mask_engram_buckets(tokens, T, heads, vcfg, dst);
-            tables.push_back(&e);
         }
-        const size_t per_table = static_cast<size_t>(T) * static_cast<size_t>(heads);
-        const size_t total = per_table * tables.size(), block = 32u;
+    }
+
+    /** Decodes the hashed rows of Engram tables to BF16. Rows that are not in memory are read from the checkpoint. */
+    void read_engram_rows(const std::vector<const EngramWeights*>& tables, int T) {
+        const size_t dim = static_cast<size_t>(cfg.engram_head_dim()), block = 32u;
+        const size_t per_table = static_cast<size_t>(T) * static_cast<size_t>(cfg.engram_total_heads()), total = per_table * tables.size();
+        const int32_t* hashes = static_cast<const int32_t*>(b_hash.contents);
         uint16_t* out = static_cast<uint16_t*>(b_eg_rows.contents);
         const EngramWeights* const* table = tables.data();
         dispatch_apply((total + block - 1u) / block, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t b) {
             for (size_t i = b * block; i < std::min(total, (b + 1u) * block); ++i) {
-                uint16_t* row = out + i * static_cast<size_t>(dim);
-                const int32_t h = hashes[i];
+                const EngramWeights& e = *table[i / per_table];
+                const size_t at = static_cast<size_t>(e.order) * per_table + i % per_table;
+                uint16_t* row = out + at * dim;
+                const int32_t h = hashes[at];
                 if (h < 0) {
-                    std::memset(row, 0, static_cast<size_t>(dim) * sizeof(uint16_t));
+                    std::memset(row, 0, dim * sizeof(uint16_t));
                     continue;
                 }
-                const EngramWeights& e = *table[i / per_table];
                 const float scale = fitq2::f16_to_f32(fitq2::load_u16_unaligned(e.scales, static_cast<size_t>(h)));
                 uint16_t values[16];
                 for (int v = 0; v < 16; ++v) values[v] = fitq2::f32_to_bf16_rn(static_cast<float>(v - 8) * scale);
-                const uint8_t* q = e.rows + static_cast<size_t>(h) * static_cast<size_t>(dim / 2);
-                for (int d = 0; d < dim / 2; ++d) {
-                    row[2 * d] = values[q[d] & 15u];
-                    row[2 * d + 1] = values[q[d] >> 4u];
+                const uint8_t* q = e.rows + static_cast<size_t>(h) * (dim / 2u);
+                for (size_t d = 0; d < dim / 2u; ++d) {
+                    row[2u * d] = values[q[d] & 15u];
+                    row[2u * d + 1u] = values[q[d] >> 4u];
                 }
             }
         });
@@ -1056,32 +1101,138 @@ struct Hy4FlashModel::Impl {
 
     int tile_key_limit() const { return std::min(kTileMaxKeys, (max_seq + kTileKeys - 1) / kTileKeys * kTileKeys); }
 
-    /** Attends the rows of a pass with one segment 32 at a time. Returns false when the pass needs the kernels for single rows. */
+    /** Keys that the weights of a group of rows span in a sliding window, a multiple of 64. */
+    static int attn_window_span(int window) { return (window + kGemmRows + 2 * kTileKeys - 2) / kTileKeys * kTileKeys; }
+
+    /** Bytes of the weights, running maxima and row factors of one attention step, with room for a full group of rows. */
+    static size_t attn_scratch_bytes(int heads, int rows, int span) {
+        const size_t n = static_cast<size_t>(heads) * static_cast<size_t>(rows), keys = static_cast<size_t>(span);
+        return (n + static_cast<size_t>(kGemmRows)) * keys * 2u + n * (keys / 16u + 4u) + 512u;
+    }
+
+    /**
+     * Attends consecutive rows of one slot in two steps, softmax weights and then their product with the values. The weights
+     * live in `b_tilde`, which sets how many rows go into one step. `p` holds everything but the rows of a step.
+     */
+    void encode_attention_steps(AttnParams p, size_t first_row, Buf keys, id<MTLBuffer> sink, id<MTLBuffer> seen, bool half_keys) {
+        const int total = static_cast<int>(p.rows), first_pos = static_cast<int>(p.first_pos);
+        const size_t heads = p.heads, scratch = b_tilde.length;
+        const bool window = p.window < p.kv_cap;
+        for (int at = 0, n = 0; at < total; at += n) {
+            const auto span = [&](int rows) {
+                return window ? attn_window_span(static_cast<int>(p.window)) : (first_pos + at + rows + kTileKeys - 1) / kTileKeys * kTileKeys;
+            };
+            const auto bytes = [&](int rows) { return attn_scratch_bytes(static_cast<int>(heads), rows, span(rows)); };
+            for (n = total - at; n > kGemmRows && bytes(n) > scratch;) n = (n - 1) / kGemmRows * kGemmRows;
+            if (bytes(n) > scratch) throw std::runtime_error("Hy4Flash: attention weights do not fit in the scratch buffer");
+            p.rows = u(n);
+            p.first_pos = u(first_pos + at);
+            p.span = static_cast<uint32_t>(span(n));
+            encode_attention_step(p, first_row + static_cast<size_t>(at), keys, sink, seen, b_key_found, half_keys);
+        }
+    }
+
+    /** Encodes the weights and the values of the `p.rows` rows from pass row `row` on. */
+    void encode_attention_step(const AttnParams& p, size_t row, Buf keys, id<MTLBuffer> sink, id<MTLBuffer> seen, Buf listed, bool half_keys) {
+        const std::string weights = "hy4_attn_weights_" + std::to_string(p.stride) + (half_keys ? "_half" : "_bf16");
+        const size_t heads = p.heads, rows = heads * p.rows;
+        const Buf peaks(b_tilde, ((rows + kGemmRows) * p.span * 2u + 255u) / 256u * 256u), share(b_tilde, (peaks.off + rows * p.span / 16u + 255u) / 256u * 256u);
+        bar();
+        run(pso(weights.c_str()),
+            {Buf(b_q, row * heads * p.stride * 2u), keys, sink, Buf(seen, row * p.mask_words * 4u), b_tilde, peaks, share, listed}, p,
+            g(heads, (p.rows + kAttnRows - 1u) / kAttnRows), 128);
+        bar();
+        run(pso(half_keys ? "hy4_attn_values_half" : "hy4_attn_values_bf16"), {b_tilde, keys, share, Buf(b_lat, row * heads * p.rank * 2u), listed}, p,
+            MTLSizeMake(p.rank / 64u, (p.rows + kGemmRows - 1u) / kGemmRows, heads), 128);
+    }
+
+    /**
+     * Attends the rows of a segment to the keys that groups of rows selected. A group that selected more than `kListKeys`
+     * different keys is attended row by row, so the result of a row depends on its own group alone.
+     */
+    void encode_listed_attention(const LayerWeights& w, const Segment& s, id<MTLBuffer> selected, float scale, AttnParams p) {
+        const size_t slot_row = static_cast<size_t>(s.slot) * static_cast<size_t>(w.kv_cap), row = static_cast<size_t>(s.row), heads = p.heads;
+        const int topk = cfg.compressed_indexer_candidate_topk, groups = (s.len + kGemmRows - 1) / kGemmRows;
+        const int limit = std::min(kListKeys, (s.pos + s.len + kTileKeys - 1) / kTileKeys * kTileKeys);
+        const KeyListParams lp{u(s.len), kGemmRows, u(topk), u((s.pos + s.len + 31) / 32), u(limit), p.heads, u(limit / 32)};
+        const Buf own(selected, row * static_cast<size_t>(topk) * 4u), kv(w.kv, slot_row * kKvStride * (kv_fp8 ? 1u : 2u)), scales(w.kv_scale, slot_row * 8u);
+        bar();
+        run(pso("hy4_key_lists"), {own, b_key_bits, b_key_rank, b_key_list, b_key_found, b_key_single}, lp, g(static_cast<size_t>(groups)), 256);
+        bar();
+        run(pso("hy4_listed_key_mask"), {own, b_key_bits, b_key_rank, Buf(b_key_mask, row * lp.mask_words * 4u)}, lp, g(static_cast<size_t>(s.len)), 256);
+        for (int i = 0; i < groups; ++i) {
+            const size_t at = row + static_cast<size_t>(i) * kGemmRows;
+            run_indirect(kv_pso("hy4_mla_attn_sparse_fp8"),
+                         {Buf(b_q, at * heads * kKvStride * 2u), w.kv, w.kv_scale, w.attn.sink, Buf(selected, at * static_cast<size_t>(topk) * 4u),
+                          Buf(b_pos, at * 4u), Buf(b_slot, at * 4u), Buf(b_lat, at * heads * kKvRank * 2u)},
+                         SparseAttnParams{kGemmRows, p.heads, kKvRank, u(cfg.qk_rope_head_dim), u(w.kv_cap), u(topk), scale},
+                         Buf(b_key_single, static_cast<size_t>(i) * 12u), 256);
+        }
+        p.masked = kKeyLists;
+        p.mask_words = lp.mask_words;
+        p.span = u(limit);
+        const int per_step = kListGroups * kListKeys / limit;
+        for (int first = 0, n = 0; first < groups; first += n) {
+            const auto rows = [&](int count) { return std::min(count * kGemmRows, s.len - first * kGemmRows); };
+            n = std::min(per_step, groups - first);
+            while (n > 1 && attn_scratch_bytes(static_cast<int>(heads), rows(n), limit) > b_tilde.length) --n;
+            if (attn_scratch_bytes(static_cast<int>(heads), rows(n), limit) > b_tilde.length) throw std::runtime_error("Hy4Flash: attention weights do not fit in the scratch buffer");
+            const size_t group = static_cast<size_t>(first);
+            const Buf listed(b_key_found, group * 4u);
+            p.rows = u(rows(n));
+            bar();
+            run(kv_pso("hy4_kv_unpack_listed"), {kv, scales, Buf(b_key_list, group * lp.limit * 4u), listed, b_kv_rows}, lp,
+                g(static_cast<size_t>(limit), static_cast<size_t>(n)), 32);
+            encode_attention_step(p, row + group * kGemmRows, b_kv_rows, w.attn.sink, b_key_mask, listed, true);
+        }
+    }
+
+    /** Attends the rows of one segment in blocks. Returns false when it needs the kernels for single rows. */
     bool encode_attention_tiles(const LayerWeights& w, const Segment& s, bool sparse, id<MTLBuffer> selected, float scale) {
         const AttentionWeights& a = w.attn;
         const int end = s.pos + s.len;
-        const size_t slot_row = static_cast<size_t>(s.slot) * static_cast<size_t>(w.kv_cap);
+        const size_t slot_row = static_cast<size_t>(s.slot) * static_cast<size_t>(w.kv_cap), row = static_cast<size_t>(s.row);
         if (s.len < kGroupedMinRows) return false;
-        const MTLSize tiles = g(a.heads, (s.len + kTileRows - 1) / kTileRows);
+        AttnParams p{u(s.len), u(a.heads), kKvRank, kKvStride, u(w.kv_cap), u(cfg.sliding_window), u(s.pos), 0u, 0u, kGemmRows, 0u, scale};
         if (w.swa) {
             if (w.kv_cap % kTileKeys != 0 && w.kv_cap < max_seq) return false;
-            run(pso("hy4_mla_attn_tile_ring_bf16"), {b_q, Buf(w.kv, slot_row * kKvStride * 2u), a.sink, b_lat},
-                AttnTileParams{u(s.len), u(a.heads), u(w.kv_cap), u(cfg.sliding_window), u(s.pos), 0u, 0u, scale}, tiles, 128);
+            encode_attention_steps(p, row, Buf(w.kv, slot_row * kKvStride * 2u), a.sink, b_key_mask, false);
             return true;
         }
-        if (end > tile_key_limit()) return false;
         const int topk = cfg.compressed_indexer_candidate_topk, words = tile_key_limit() / 32;
+        if (end > tile_key_limit()) {
+            if (s.pos < topk) return false;
+            encode_listed_attention(w, s, selected, scale, p);
+            return true;
+        }
         bar();
         run(kv_pso("hy4_kv_unpack_half"), {Buf(w.kv, slot_row * kKvStride * (kv_fp8 ? 1u : 2u)), Buf(w.kv_scale, slot_row * 8u), b_kv_rows},
             SizeParams{u(end)}, g(end), 32);
         if (sparse) {
-            run(pso("hy4_selected_key_mask"), {selected, b_key_mask},
+            run(pso("hy4_selected_key_mask"), {Buf(selected, row * static_cast<size_t>(topk) * 4u), Buf(b_key_mask, row * static_cast<size_t>(words) * 4u)},
                 KeyMaskParams{u(s.len), u(topk), u(words), u(s.pos)}, g(s.len), 256);
         }
-        bar();
-        run(pso("hy4_mla_attn_tile_rows_half"), {b_q, b_kv_rows, a.sink, b_key_mask, b_lat},
-            AttnTileParams{u(s.len), u(a.heads), u(tile_key_limit()), u(tile_key_limit()), u(s.pos), sparse ? 1u : 0u, u(words), scale}, tiles, 128);
+        p.kv_cap = p.window = u(tile_key_limit());
+        p.masked = sparse ? 1u : 0u;
+        p.mask_words = u(words);
+        encode_attention_steps(p, row, b_kv_rows, a.sink, b_key_mask, true);
         return true;
+    }
+
+    /** Attends the `n` rows from pass row `first` on one by one. */
+    void encode_attention_rows(const LayerWeights& w, size_t first, int n, id<MTLBuffer> selected, float scale) {
+        const AttentionWeights& a = w.attn;
+        const size_t th = first * static_cast<size_t>(a.heads);
+        const Buf q(b_q, th * kKvStride * 2u), pos(b_pos, first * 4u), slot(b_slot, first * 4u), out(b_lat, th * kKvRank * 2u);
+        if (w.swa) {
+            run(pso("hy4_mla_attn_swa_bf16"), {q, w.kv, a.sink, pos, slot, out},
+                SwaAttnParams{u(n), u(a.heads), kKvRank, u(cfg.qk_rope_head_dim), u(w.kv_cap), u(cfg.sliding_window), scale},
+                g(a.heads, n), 256);
+            return;
+        }
+        const int topk = cfg.compressed_indexer_candidate_topk;
+        run(kv_pso("hy4_mla_attn_sparse_fp8"), {q, w.kv, w.kv_scale, a.sink, Buf(selected, first * static_cast<size_t>(topk) * 4u), pos, slot, out},
+            SparseAttnParams{u(n), u(a.heads), kKvRank, u(cfg.qk_rope_head_dim), u(w.kv_cap), u(topk), scale}, g(a.heads, n), 256);
     }
 
     void encode_absorb(const AttentionWeights& a, int T, id<MTLBuffer> freq, id<MTLBuffer> thw) {
@@ -1173,14 +1324,10 @@ struct Hy4FlashModel::Impl {
             stage("attn.index");
         }
         const float scale = cfg.attention_softmax_scale(0);
-        const bool tiles = pass->size() == 1u && encode_attention_tiles(w, pass->front(), sparse, selected, scale);
-        if (!tiles && w.swa) {
-            run(pso("hy4_mla_attn_swa_bf16"), {b_q, w.kv, a.sink, b_pos, b_slot, b_lat},
-                SwaAttnParams{u(T), u(a.heads), kKvRank, u(cfg.qk_rope_head_dim), u(w.kv_cap), u(cfg.sliding_window), scale},
-                g(a.heads, T), 256);
-        } else if (!tiles) {
-            run(kv_pso("hy4_mla_attn_sparse_fp8"), {b_q, w.kv, w.kv_scale, a.sink, selected, b_pos, b_slot, b_lat},
-                SparseAttnParams{u(T), u(a.heads), kKvRank, u(cfg.qk_rope_head_dim), u(w.kv_cap), u(topk), scale}, g(a.heads, T), 256);
+        const bool blocks = std::any_of(pass->begin(), pass->end(), [](const Segment& s) { return s.len >= kGroupedMinRows; });
+        if (!blocks) encode_attention_rows(w, 0u, T, selected, scale);
+        for (const Segment& s : *pass) {
+            if (blocks && !encode_attention_tiles(w, s, sparse, selected, scale)) encode_attention_rows(w, static_cast<size_t>(s.row), s.len, selected, scale);
         }
         stage(w.swa ? "attn.swa" : "attn.sparse");
         encode_attention_out(a, T);
@@ -1219,9 +1366,9 @@ struct Hy4FlashModel::Impl {
         }
         run(pso("hy4_moe_group_sort"), {b_ids, b_off, b_cnt, b_sorted}, GroupSortParams{u(T), u(K), u(E)}, g(1), 256);
         bar();
-        run(pso("hy4_moe_gather_rows_half"), {xr2, b_sorted, b_expert_in}, GatherParams{u(D), u(K)}, g(T * K), 128);
+        run(pso("hy4_moe_gather_half_rows"), {xr2, b_sorted, b_expert_in}, GatherParams{u(D), u(K)}, g(T * K), 128);
         bar();
-        run(pso("hy4_moe_grouped_gu_f32"),
+        run(pso("hy4_moe_grouped_gu_f32", w.gu_code),
             {b_expert_in, b_off, b_cnt, b_sorted, w.expert_descs, w.gu_streams, w.gu_srow, b_tilde},
             MoeGroupedParams{u(T), u(K), u(E), u(D), u(2 * inter)}, g(E, (2 * inter + 63) / 64), 128);
         bar();
@@ -1242,7 +1389,7 @@ struct Hy4FlashModel::Impl {
         }
         run(pso("hy4_moe_gather_rows_half"), {b_act_rot, b_sorted, b_expert_in}, GatherParams{u(inter), 1u}, g(T * K), 128);
         bar();
-        run(pso("hy4_moe_grouped_dn_f32"),
+        run(pso("hy4_moe_grouped_dn_f32", w.dn_code),
             {b_expert_in, b_off, b_cnt, b_sorted, w.expert_descs, w.dn_streams, w.dn_srow, b_dn_tilde},
             MoeGroupedParams{u(T), u(K), u(E), u(inter), u(D)}, g(E, (D + 63) / 64), 128);
         bar();
@@ -1315,8 +1462,23 @@ struct Hy4FlashModel::Impl {
             st.run_len = s.len;
             st.run_pos = s.pos;
         }
-        lookup_engrams(segments, T);
+        hash_engrams(segments, T);
+        const bool ahead = T > kMaxRows;
+        if (!ahead) {
+            std::vector<const EngramWeights*> tables;
+            for (const auto& w : layers) {
+                if (w.engram.present) tables.push_back(&w.engram);
+            }
+            read_engram_rows(tables, T);
+        }
 
+        struct Unwind {
+            Impl& m;
+            bool done = false;
+            ~Unwind() {
+                if (!done) m.abandon();
+            }
+        } unwind{*this};
         const int H = cfg.hidden_size, hc = cfg.hc_mult;
         begin();
         run(pso("hy4_embed_ihc_bf16"), {b_tok, embed, b_res}, EmbedParams{u(T), u(hc), u(H), u(cfg.vocab_size)}, g(T), 256);
@@ -1334,6 +1496,11 @@ struct Hy4FlashModel::Impl {
         stage("embed");
         for (size_t l = 0; l < layers.size(); ++l) {
             const LayerWeights& w = layers[l];
+            if (w.engram.present && ahead) {
+                commit();
+                read_engram_rows({&w.engram}, T);
+                begin();
+            }
             if (w.engram.present) encode_engram(w.engram, T);
             encode_ihc_pre(w.hc_attn, w.attn.input_norm, T);
             bar();
@@ -1378,6 +1545,7 @@ struct Hy4FlashModel::Impl {
             stage("head");
         }
         finish();
+        unwind.done = true;
     }
 
     /** Keeps `accepted + 1` rows of the last pass over a slot and saves the draft context of its last kept row. */
