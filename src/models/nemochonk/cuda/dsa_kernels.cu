@@ -69,6 +69,7 @@ __device__ __forceinline__ const int32_t* nc_block_table_for(
 __device__ __forceinline__ uint8_t* nc_cache_row(
     uint8_t* base, const int32_t* block_table, int pos, int row_bytes) {
     if (!block_table) return base + (int64_t)pos * row_bytes;
+    if (pos < 0) __trap();
     const int32_t phys = block_table[pos >> 6];
     if (phys < 0) __trap();
     return base + ((int64_t)phys * kNemoChonkKvBlockSize + (pos & 63)) * row_bytes;
@@ -77,6 +78,7 @@ __device__ __forceinline__ uint8_t* nc_cache_row(
 __device__ __forceinline__ const uint8_t* nc_cache_row(
     const uint8_t* base, const int32_t* block_table, int pos, int row_bytes) {
     if (!block_table) return base + (int64_t)pos * row_bytes;
+    if (pos < 0) __trap();
     const int32_t phys = block_table[pos >> 6];
     if (phys < 0) __trap();
     return base + ((int64_t)phys * kNemoChonkKvBlockSize + (pos & 63)) * row_bytes;
