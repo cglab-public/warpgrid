@@ -962,7 +962,7 @@ __global__ void merge_topk_f32_kernel(
     const int total_cand = tp_size * K;
     if (total_cand <= 0 || total_cand > kMaxCand) {
         for (int k = tid; k < K; k += blockDim.x) {
-            out_vals[(size_t)m * (size_t)K + (size_t)k] = kNegInf;
+            out_vals[(size_t)m * (size_t)K + (size_t)k] = -1e30f;
             out_ids[(size_t)m * (size_t)K + (size_t)k] = 0;
         }
         return;

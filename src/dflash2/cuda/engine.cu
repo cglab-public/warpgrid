@@ -165,6 +165,9 @@ void DFlash2CudaEngine::load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTarg
     if (tp_plan.tp_size > 1 && !hooks.allreduce_bf16) {
         throw std::runtime_error("DFlash2CudaEngine: tp_size > 1 requires hooks.allreduce_bf16");
     }
+    if ((long long)tp_plan.tp_size * (long long)cfg.selector_top_k > 512LL) {
+        throw std::runtime_error("DFlash2CudaEngine: tp_size * selector_top_k exceeds 512 top-k candidates");
+    }
 
     const int n_taps = (int)cfg.target_layer_ids.size();
     const int D = cfg.hidden_size;
