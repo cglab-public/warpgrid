@@ -1,5 +1,6 @@
 #include "dflash2/cuda/kernels.cuh"
 #include <cmath>
+#include <stdexcept>
 
 namespace ink::dflash2_cuda {
 namespace {
@@ -959,7 +960,13 @@ __global__ void merge_topk_f32_kernel(
     const int lane = tid & 31;
     const int wid = tid >> 5;
     const int total_cand = tp_size * K;
-    if (total_cand <= 0 || total_cand > kMaxCand) return;
+    if (total_cand <= 0 || total_cand > kMaxCand) {
+        for (int k = tid; k < K; k += blockDim.x) {
+            out_vals[(size_t)m * (size_t)K + (size_t)k] = kNegInf;
+            out_ids[(size_t)m * (size_t)K + (size_t)k] = 0;
+        }
+        return;
+    }
 
     __shared__ float s_v[kMaxCand];
     __shared__ int32_t s_i[kMaxCand];
@@ -1841,6 +1848,9 @@ void launch_merge_topk_f32(
     int tp_size,
     cudaStream_t stream) {
     if (M <= 0 || K <= 0 || tp_size <= 0) return;
+    if ((long long)tp_size * (long long)K > 512LL) {
+        throw std::invalid_argument("launch_merge_topk_f32: tp_size*K exceeds 512 candidates");
+    }
     merge_topk_f32_kernel<<<M, 256, 0, stream>>>(all_packed, out_vals, out_ids, M, K, tp_size);
 }
 
