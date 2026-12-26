@@ -630,10 +630,124 @@ static void test_mla_attn_sparse_and_dense_fp8() {
     EXPECT_TRUE(rel_l2(read_bf16(out, want.size()), want) < 0.02);
 }
 
-struct AttnTileParams { uint32_t rows; uint32_t heads; uint32_t kv_cap; uint32_t window; uint32_t first_pos; uint32_t masked; uint32_t mask_words; float softmax_scale; };
+struct AttnStepParams {
+    uint32_t rows, heads, rank, stride, kv_cap, window, first_pos, masked, mask_words, group, span;
+    float softmax_scale;
+};
+
+/** Encodes the weights and the product with the values for all rows of `p` in one step. */
+static void encode_attention_step(id<MTLComputeCommandEncoder> enc, AttnStepParams p, const char* type, BufAt q, BufAt keys, BufAt sink, BufAt seen, BufAt out, id<MTLBuffer> listed = nil) {
+    const uint32_t end = p.first_pos + p.rows;
+    p.group = 128u;
+    if (listed == nil) p.span = p.window < p.kv_cap ? (p.window + p.group + 126u) / 64u * 64u : (end + 63u) / 64u * 64u;
+    const size_t rows = static_cast<size_t>(p.rows) * p.heads;
+    auto weights = g_ctx.buf((rows + 128u) * p.span * 2u), peaks = g_ctx.buf(rows * p.span / 16u), share = g_ctx.buf(rows * 4u);
+    std::memset(weights.contents, 0x7E, weights.length);
+    const std::string score = "hy4_attn_weights_" + std::to_string(p.stride) + "_" + type, sum = std::string("hy4_attn_values_") + type;
+    encode(enc, g_ctx.pso(score.c_str()), {q, keys, sink, seen, weights, peaks, share, listed != nil ? listed : share}, p, MTLSizeMake(p.heads, (p.rows + 63u) / 64u, 1), 128);
+    encode(enc, g_ctx.pso(sum.c_str()), {weights, keys, share, out, listed != nil ? listed : share}, p, MTLSizeMake(p.rank / 64u, (p.rows + 127u) / 128u, p.heads), 128);
+}
 
 /**
- * Checks the kernels that take 32 rows at once against the kernels for single rows, for both head counts of the model and
+ * Checks attention over the listed keys of row groups against the kernel for single rows. The second group selects more
+ * keys than a list holds: the steps must leave its rows alone and hand it to the kernel for single rows.
+ */
+static void test_listed_keys_match_single_rows() {
+    Rng rng(91);
+    const uint32_t T = 300, heads = 5, rank = 512, stride = 576, first = 3000, sparse_k = 192, cap = 3328, limit = 1024, words = (first + T + 31u) / 32u;
+    const float scale = 1.0f / 16.0f;
+    std::vector<uint8_t> kv(static_cast<size_t>(cap) * stride);
+    std::vector<float> scales(static_cast<size_t>(cap) * 2u), back(stride);
+    for (size_t r = 0; r < cap; ++r) quantize_kv_row(random_f32(rng, stride, -1.0f, 1.0f).data(), rank, 64, kv.data() + r * stride, scales.data() + r * 2u, back.data());
+    std::vector<int32_t> pos(T), slot(T, 0), topk(static_cast<size_t>(T) * sparse_k, -1);
+    std::iota(pos.begin(), pos.end(), static_cast<int32_t>(first));
+    for (uint32_t t = 0; t < T; ++t) {
+        const uint32_t step = t / 128u == 1u ? 13u : 2u, count = sparse_k - t % 7u;
+        for (uint32_t i = 0; i < count; ++i) topk[static_cast<size_t>(t) * sparse_k + i] = static_cast<int32_t>(first + t - i * step);
+    }
+    const size_t th = static_cast<size_t>(T) * heads, groups = 3;
+    auto b_q = random_bf16(rng, static_cast<size_t>(T + 64u) * heads * stride, -1.0f, 1.0f).buffer();
+    auto b_kv = to_buffer(kv), b_scale = to_buffer(scales), b_topk = to_buffer(topk), b_pos = to_buffer(pos), b_slot = to_buffer(slot);
+    auto b_sink = to_buffer(std::vector<float>{2.0f, -1.0f, 4.0f, 0.0f, 9.0f}), one = g_ctx.buf(th * rank * 2u), all = g_ctx.buf(th * rank * 2u);
+    auto bits = g_ctx.buf(groups * words * 4u), rank_of = g_ctx.buf(groups * words * 4u), list = g_ctx.buf(groups * limit * 4u), found = g_ctx.buf(groups * 4u);
+    auto single = g_ctx.buf(groups * 12u), seen = g_ctx.buf(static_cast<size_t>(T) * (limit / 32u) * 4u), rows = g_ctx.buf(groups * limit * stride * 2u);
+    std::memset(rows.contents, 0x7E, rows.length);
+    std::memset(all.contents, 0x55, all.length);
+    const struct { uint32_t rows, group, sparse_k, words, limit, heads, mask_words; } lp{T, 128u, sparse_k, words, limit, heads, limit / 32u};
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode(enc, g_ctx.pso_const_u32("hy4_mla_attn_sparse_fp8", 0u, 22), {b_q, b_kv, b_scale, b_sink, b_topk, b_pos, b_slot, one},
+               SparseAttnParams{T, heads, rank, 64u, cap, sparse_k, scale}, MTLSizeMake(heads, T, 1), 256);
+        encode(enc, g_ctx.pso("hy4_key_lists"), {b_topk, bits, rank_of, list, found, single}, lp, MTLSizeMake(groups, 1, 1), 256);
+        encode(enc, g_ctx.pso("hy4_listed_key_mask"), {b_topk, bits, rank_of, seen}, lp, MTLSizeMake(T, 1, 1), 256);
+        encode(enc, g_ctx.pso_const_u32("hy4_kv_unpack_listed", 0u, 22), {b_kv, b_scale, list, found, rows}, lp, MTLSizeMake(limit, groups, 1), 32);
+        encode_attention_step(enc, AttnStepParams{T, heads, rank, stride, 0u, 0u, 0u, 2u, limit / 32u, 0u, limit, scale}, "half", b_q, rows, b_sink, seen, all, found);
+    }));
+    const uint32_t* counts = static_cast<const uint32_t*>(found.contents);
+    const uint32_t* direct = static_cast<const uint32_t*>(single.contents);
+    const int32_t* listed = static_cast<const int32_t*>(list.contents);
+    for (uint32_t g = 0; g < groups; ++g) {
+        std::vector<int32_t> want;
+        for (size_t i = static_cast<size_t>(g) * 128u * sparse_k; i < std::min<size_t>(T, (g + 1u) * 128u) * sparse_k; ++i) {
+            if (topk[i] >= 0) want.push_back(topk[i]);
+        }
+        std::sort(want.begin(), want.end());
+        want.erase(std::unique(want.begin(), want.end()), want.end());
+        EXPECT_TRUE(counts[g] == want.size());
+        EXPECT_TRUE((want.size() > limit) == (g == 1u));
+        EXPECT_TRUE(std::equal(want.begin(), want.begin() + static_cast<long>(std::min<size_t>(want.size(), limit)), listed + g * limit));
+        EXPECT_TRUE(direct[g * 3u] == (g == 1u ? heads : 0u) && direct[g * 3u + 1u] == std::min(128u, T - g * 128u) && direct[g * 3u + 2u] == 1u);
+    }
+    const std::vector<float> want = read_bf16(one, th * rank), got = read_bf16(all, th * rank);
+    const uint16_t* raw = static_cast<const uint16_t*>(all.contents);
+    double worst = 0.0;
+    bool untouched = true;
+    for (size_t i = 0; i < th; ++i) {
+        if (i / heads / 128u == 1u) untouched = untouched && std::all_of(raw + i * rank, raw + (i + 1u) * rank, [](uint16_t v) { return v == 0x5555u; });
+        else worst = std::max(worst, rel_l2(got.data() + i * rank, want.data() + i * rank, rank));
+    }
+    printf("  listed keys: worst head row %.2e\n", worst);
+    EXPECT_TRUE(untouched);
+    EXPECT_TRUE(worst < 6.0e-3);
+}
+
+/** Checks the two attention steps against FP64 for a rank, stride and head count of another model. */
+static void test_attention_steps_match_fp64() {
+    Rng rng(77);
+    const uint32_t T = 150, heads = 3, rank = 256, stride = 320, first = 700, cap = 896;
+    const float scale = 0.05f;
+    const Bf16Tensor q = random_bf16(rng, static_cast<size_t>(T + 64u) * heads * stride, -1.0f, 1.0f);
+    const std::vector<float> keys = random_f32(rng, static_cast<size_t>(cap) * stride, -1.0f, 1.0f), sink = {0.0f, 2.0f, -3.0f};
+    std::vector<__fp16> half_keys(keys.begin(), keys.end());
+    auto b_q = q.buffer(), b_keys = to_buffer(half_keys), b_sink = to_buffer(sink), seen = g_ctx.buf(4), out = g_ctx.buf(static_cast<size_t>(T) * heads * rank * 2u);
+    EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+        encode_attention_step(enc, AttnStepParams{T, heads, rank, stride, cap, cap, first, 0u, 0u, 0u, 0u, scale}, "half", b_q, b_keys, b_sink, seen, out);
+    }));
+    const std::vector<float> query = read_bf16(b_q, static_cast<size_t>(T) * heads * stride);
+    std::vector<float> want(static_cast<size_t>(T) * heads * rank);
+    for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t h = 0; h < heads; ++h) {
+            const size_t row = static_cast<size_t>(t) * heads + h;
+            std::vector<double> weight(first + t + 1u), sum(rank, 0.0);
+            double total = std::exp(static_cast<double>(sink[h]));
+            for (size_t k = 0; k < weight.size(); ++k) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < stride; ++d) dot += static_cast<double>(query[row * stride + d]) * static_cast<double>(half_keys[k * stride + d]);
+                weight[k] = std::exp(dot * static_cast<double>(scale));
+                total += weight[k];
+            }
+            for (size_t k = 0; k < weight.size(); ++k) {
+                for (uint32_t d = 0; d < rank; ++d) sum[d] += weight[k] / total * static_cast<double>(half_keys[k * stride + d]);
+            }
+            for (uint32_t d = 0; d < rank; ++d) want[row * rank + d] = static_cast<float>(sum[d]);
+        }
+    }
+    const double error = rel_l2(read_bf16(out, want.size()), want);
+    printf("  attention steps against FP64: %.2e\n", error);
+    EXPECT_TRUE(error < 3.0e-3);
+}
+
+/**
+ * Checks the kernels that take many rows at once against the kernels for single rows, for both head counts of the model and
  * up to the last position the full cache kernels serve, and that a row's bits do not depend on its slot.
  */
 static void test_mla_tiles_match_single_rows() {
@@ -657,7 +771,7 @@ static void test_mla_tiles_match_single_rows() {
             printf("  %s, %u rows from %u: worst head row %.2e\n", what, T, c.first, worst);
             return worst < 6.0e-3;
         };
-        const auto pad = [&](size_t row) { return random_bf16(rng, (th + 32u * heads) * row, -1.0f, 1.0f); };
+        const auto pad = [&](size_t row) { return random_bf16(rng, (th + 64u * heads) * row, -1.0f, 1.0f); };
         const Bf16Tensor q_b = pad(nope + 64u), lat = pad(rank), gate = pad(v_dim), q = pad(stride);
         auto b_w = random_bf16(rng, static_cast<size_t>(heads) * (nope + v_dim) * rank, -0.1f, 0.1f).buffer();
         auto b_freq = to_buffer(inv_freq), b_axes = to_buffer(rope_pair_axes()), b_thw = to_buffer(thw), b_pos = to_buffer(pos), b_slot = to_buffer(slot);
@@ -687,8 +801,8 @@ static void test_mla_tiles_match_single_rows() {
             encode(enc, g_ctx.pso("hy4_mla_attn_swa_bf16"), {b_q, b_ring, b_sink, b_pos, b_slot, one_swa},
                    SwaAttnParams{T, heads, rank, 64u, ring_cap, 512u, scale}, MTLSizeMake(heads, T, 1), 256);
             for (size_t s = 0; s < 2u; ++s) {
-                encode(enc, g_ctx.pso("hy4_mla_attn_tile_ring_bf16"), {b_q, {b_ring, s * ring_bytes}, b_sink, all_swa[s]},
-                       AttnTileParams{T, heads, ring_cap, 512u, c.first, 0u, 0u, scale}, MTLSizeMake(heads, tiles, 1), 128);
+                encode_attention_step(enc, AttnStepParams{T, heads, rank, stride, ring_cap, 512u, c.first, 0u, 0u, 0u, 0u, scale},
+                                      "bf16", b_q, {b_ring, s * ring_bytes}, b_sink, b_sink, all_swa[s]);
             }
         }));
         EXPECT_TRUE(near(one_swa, all_swa[0], rank, "sliding window"));
@@ -725,8 +839,8 @@ static void test_mla_tiles_match_single_rows() {
                            {{b_kv, s * slot_rows * row_bytes}, {b_scale, s * slot_rows * 8u}, b_rows}, end, MTLSizeMake(end, 1, 1), 32);
                     struct { uint32_t rows, sparse_k, words, first_pos; } mask{T, sparse_k, words, c.first};
                     encode(enc, g_ctx.pso("hy4_selected_key_mask"), {b_topk, b_seen}, mask, MTLSizeMake(T, 1, 1), 256);
-                    encode(enc, g_ctx.pso("hy4_mla_attn_tile_rows_half"), {b_q, b_rows, b_sink, b_seen, all[s]},
-                           AttnTileParams{T, heads, cap, cap, c.first, 1u, words, scale}, MTLSizeMake(heads, tiles, 1), 128);
+                    encode_attention_step(enc, AttnStepParams{T, heads, rank, stride, cap, cap, c.first, 1u, words, 0u, 0u, scale},
+                                          "half", b_q, b_rows, b_sink, b_seen, all[s]);
                 }));
             }
             EXPECT_TRUE(near(one, all[0], rank, bf16 != 0u ? "selected keys, BF16 cache" : "selected keys"));
@@ -1220,50 +1334,64 @@ static void test_fitq2_moe_down_per_expert_matches_fused() {
 /** Checks that the block kernels for many rows give the bits of the kernels with 32 rows per decode, for any row order. */
 static void test_moe_grouped_blocks_match() {
     Rng rng(64);
-    const uint32_t T = 1024, K_top = 16, D = 1536, inter = 1536, E = 24;
-    const Fitq2Experts ex = make_experts(rng, D, inter, std::vector<const char*>(E, "fq3p5"));
-    std::vector<int32_t> order(static_cast<size_t>(T) * K_top), shuffled;
-    std::vector<uint32_t> offsets(E), counts(E);
-    std::iota(order.begin(), order.end(), 0);
-    for (size_t i = order.size(); i > 1; --i) std::swap(order[i - 1], order[rng.bits() % i]);
-    uint32_t at = 0;
-    for (uint32_t e = 0; e < E; ++e) {
-        offsets[e] = at;
-        counts[e] = e + 1 == E ? T * K_top - at : std::vector<uint32_t>{0, 1, 32, 33, 64, 65, 128, 129, 200, 257, 700, 1024}[e % 12];
-        at += counts[e];
-    }
-    shuffled = order;
-    for (uint32_t e = 0; e < E; ++e) {
-        for (uint32_t i = counts[e]; i > 1; --i) std::swap(shuffled[offsets[e] + i - 1], shuffled[offsets[e] + rng.bits() % i]);
-    }
-    struct { uint32_t T, K_top, E, K_in, N_out; } gu{T, K_top, E, D, 2u * inter}, dn{T, K_top, E, inter, D};
-    auto b_off = to_buffer(offsets), b_cnt = to_buffer(counts), b_descs = to_buffer(ex.descs), b_order = to_buffer(order), b_other = to_buffer(shuffled);
-    for (const bool up : {true, false}) {
-        const auto& p = up ? gu : dn;
-        auto p_old = g_ctx.pso(up ? "fitq2_qwen4_moe_grouped_gu_mpp64_f32" : "fitq2_qwen4_moe_grouped_dn_mpp64_f32");
-        auto p_new = g_ctx.pso(up ? "hy4_moe_grouped_gu_f32" : "hy4_moe_grouped_dn_f32");
-        EXPECT_TRUE(p_old != nil && p_new != nil && p_new.maxTotalThreadsPerThreadgroup >= 128u);
-        auto b_x = to_buffer(random_f32(rng, static_cast<size_t>(up ? T : T * K_top) * p.K_in, -4.0f, 4.0f));
-        auto b_st = up ? to_buffer(ex.gu_streams) : to_buffer(ex.dn_streams), b_sr = up ? to_buffer(ex.gu_srow) : to_buffer(ex.dn_srow);
-        const size_t bytes = static_cast<size_t>(T) * K_top * p.N_out * sizeof(float);
-        auto b_want = g_ctx.buf(bytes), b_got = g_ctx.buf(bytes), b_again = g_ctx.buf(bytes);
-        auto b_half = g_ctx.buf((static_cast<size_t>(T) * K_top + 128u) * p.K_in * 2u);
-        const auto timed = [&](id<MTLComputePipelineState> pso, id<MTLBuffer> rows, id<MTLBuffer> out) -> double {
-            const auto t0 = std::chrono::steady_clock::now();
-            const bool done = run_pass([&](id<MTLComputeCommandEncoder> enc) {
-                struct { uint32_t width, per_row; } gather{p.K_in, up ? K_top : 1u};
-                if (pso == p_new) encode(enc, g_ctx.pso("hy4_moe_gather_rows_half"), {b_x, rows, b_half}, gather, MTLSizeMake(T * K_top, 1, 1), 128);
-                encode(enc, pso, {pso == p_new ? b_half : b_x, b_off, b_cnt, rows, b_descs, b_st, b_sr, out}, p, MTLSizeMake(E, (p.N_out + 63u) / 64u, 1), 128);
-            });
-            if (!done) return -1.0;
-            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        };
-        timed(p_old, b_order, b_want);
-        const double before = timed(p_old, b_order, b_want), after = timed(p_new, b_order, b_got);
-        EXPECT_TRUE(before > 0.0 && after > 0.0 && timed(p_new, b_other, b_again) > 0.0);
-        EXPECT_TRUE(std::memcmp(b_want.contents, b_got.contents, bytes) == 0);
-        EXPECT_TRUE(std::memcmp(b_got.contents, b_again.contents, bytes) == 0);
-        printf("  grouped %s, %u rows of %u experts: %.1f ms with 32 rows per decode, %.1f ms with blocks\n", up ? "gate/up" : "down", T * K_top, E, before, after);
+    struct Case { uint32_t T, K_top, D, inter; std::vector<const char*> down; };
+    const uint32_t E = 24;
+    std::vector<const char*> mixed;
+    for (uint32_t e = 0; e < E; ++e) mixed.push_back(e % 2u ? "fq3" : "fq3p5");
+    const std::vector<Case> cases = {{1024, 16, 1536, 1536, std::vector<const char*>(E, "fq3p5")}, {1024, 8, 640, 384, mixed}};
+    for (const Case& c : cases) {
+        const uint32_t T = c.T, K_top = c.K_top, D = c.D, inter = c.inter;
+        const Fitq2Experts ex = make_experts(rng, D, inter, c.down);
+        std::vector<int32_t> order(static_cast<size_t>(T) * K_top), shuffled;
+        std::vector<uint32_t> offsets(E), counts(E);
+        std::iota(order.begin(), order.end(), 0);
+        for (size_t i = order.size(); i > 1; --i) std::swap(order[i - 1], order[rng.bits() % i]);
+        uint32_t at = 0;
+        for (uint32_t e = 0; e < E; ++e) {
+            offsets[e] = at;
+            counts[e] = e + 1 == E ? T * K_top - at : std::vector<uint32_t>{0, 1, 16, 17, 32, 33, 64, 65, 129, 145, 257, 700}[e % 12];
+            at += counts[e];
+        }
+        shuffled = order;
+        for (uint32_t e = 0; e < E; ++e) {
+            for (uint32_t i = counts[e]; i > 1; --i) std::swap(shuffled[offsets[e] + i - 1], shuffled[offsets[e] + rng.bits() % i]);
+        }
+        struct { uint32_t T, K_top, E, K_in, N_out; } gu{T, K_top, E, D, 2u * inter}, dn{T, K_top, E, inter, D};
+        auto b_off = to_buffer(offsets), b_cnt = to_buffer(counts), b_descs = to_buffer(ex.descs), b_order = to_buffer(order), b_other = to_buffer(shuffled);
+        for (const bool up : {true, false}) {
+            const auto& p = up ? gu : dn;
+            auto p_old = g_ctx.pso(up ? "fitq2_qwen4_moe_grouped_gu_mpp64_f32" : "fitq2_qwen4_moe_grouped_dn_mpp64_f32");
+            const char* name = up ? "hy4_moe_grouped_gu_f32" : "hy4_moe_grouped_dn_f32";
+            const bool shared = up || c.down[0] == c.down[1];
+            const uint32_t code = up ? ex.descs[0].gu_code_id : ex.descs[0].dn_code_id;
+            auto p_any = g_ctx.pso_const_u32(name, 0xFFFFFFFFu, 21), p_new = shared ? g_ctx.pso_const_u32(name, code, 21) : p_any;
+            EXPECT_TRUE(p_old != nil && p_any != nil && p_new != nil && p_new.maxTotalThreadsPerThreadgroup >= 128u);
+            const std::vector<float> x = random_f32(rng, static_cast<size_t>(up ? T : T * K_top) * p.K_in, -4.0f, 4.0f);
+            std::vector<uint16_t> x_half(x.size());
+            std::transform(x.begin(), x.end(), x_half.begin(), [](float v) { return ink::fitq2::f32_to_f16(v); });
+            auto b_x = to_buffer(x), b_x_half = to_buffer(x_half);
+            auto p_gather = g_ctx.pso(up ? "hy4_moe_gather_half_rows" : "hy4_moe_gather_rows_half");
+            auto b_st = up ? to_buffer(ex.gu_streams) : to_buffer(ex.dn_streams), b_sr = up ? to_buffer(ex.gu_srow) : to_buffer(ex.dn_srow);
+            const size_t bytes = static_cast<size_t>(T) * K_top * p.N_out * sizeof(float);
+            auto b_want = g_ctx.buf(bytes), b_got = g_ctx.buf(bytes), b_again = g_ctx.buf(bytes);
+            auto b_half = g_ctx.buf((static_cast<size_t>(T) * K_top + 128u) * p.K_in * 2u);
+            const auto timed = [&](id<MTLComputePipelineState> pso, id<MTLBuffer> rows, id<MTLBuffer> out) -> double {
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool done = run_pass([&](id<MTLComputeCommandEncoder> enc) {
+                    struct { uint32_t width, per_row; } gather{p.K_in, up ? K_top : 1u};
+                    if (pso != p_old) encode(enc, p_gather, {up ? b_x_half : b_x, rows, b_half}, gather, MTLSizeMake(T * K_top, 1, 1), 128);
+                    encode(enc, pso, {pso != p_old ? b_half : b_x, b_off, b_cnt, rows, b_descs, b_st, b_sr, out}, p, MTLSizeMake(E, (p.N_out + 63u) / 64u, 1), 128);
+                });
+                if (!done) return -1.0;
+                return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            };
+            timed(p_old, b_order, b_want);
+            const double before = timed(p_old, b_order, b_want), after = timed(p_new, b_order, b_got);
+            EXPECT_TRUE(before > 0.0 && after > 0.0 && timed(p_any, b_other, b_again) > 0.0);
+            EXPECT_TRUE(std::memcmp(b_want.contents, b_got.contents, bytes) == 0);
+            EXPECT_TRUE(std::memcmp(b_got.contents, b_again.contents, bytes) == 0);
+            printf("  grouped %s, %u rows of %u experts: %.1f ms with 32 rows per decode, %.1f ms with blocks\n", up ? "gate/up" : "down", T * K_top, E, before, after);
+        }
     }
 }
 
@@ -1307,6 +1435,67 @@ static void test_fitq2_linear_small_parity() {
             EXPECT_TRUE(rel_l2(read_bf16(b_bf, want.size()), want) < 1e-2);
             EXPECT_TRUE(rel_l2(read_f32(b_f32, want.size()), want) < 1e-3);
         }
+    }
+}
+
+/** Checks that FP16 rotation and large blocks of decoded weights give the bits of FP32 rotation and 32-row blocks. */
+static void test_packed_gemm_half_matches() {
+    Rng rng(65);
+    auto p_rot = g_ctx.pso("fitq_fwht_rot_bf16_to_f32"), p_old = g_ctx.pso("fitq2_gemm_f32_half_mpp"), p_cast = g_ctx.pso("hy4_f32_to_bf16");
+    auto p_rot_half = g_ctx.pso("hy4_rotate_half"), p_new = g_ctx.pso("hy4_packed_gemm_half");
+    EXPECT_TRUE(p_rot != nil && p_old != nil && p_cast != nil && p_rot_half != nil && p_new != nil);
+    EXPECT_TRUE(p_new.maxTotalThreadsPerThreadgroup >= 128u);
+    struct Case { const char* code; uint32_t M, N, K, step; };
+    const std::vector<Case> cases = {
+        {"fq5", 1024, 3072, 8192, 3072}, {"fq5", 300, 8192, 1024, 4096}, {"fq4", 64, 1536, 3072, 1536},
+        {"fq4", 17, 256, 640, 256}, {"fq3", 65, 384, 384, 208}, {"fq6", 200, 384, 1536, 192}};
+    for (const Case& c : cases) {
+        const Fitq2Experts ex = make_experts(rng, c.N, c.K, {c.code});
+        const auto& d = ex.descs.front();
+        const size_t values = static_cast<size_t>(c.M) * c.N, rows = (c.M + 127u) / 128u * 128u;
+        const Bf16Tensor x = random_bf16(rng, static_cast<size_t>(c.M) * c.K, -3.0f, 3.0f);
+        auto b_x = x.buffer(), b_signs = to_buffer(ex.dn_signs), b_st = to_buffer(ex.dn_streams), b_sr = to_buffer(ex.dn_srow);
+        auto b_f32 = g_ctx.buf(rows * c.K * 4u), b_f16 = g_ctx.buf(rows * c.K * 2u), b_w = g_ctx.buf(static_cast<size_t>(c.N + 64u) * c.K * 2u);
+        auto b_wide = g_ctx.buf(values * 4u), b_want = g_ctx.buf(values * 2u), b_got = g_ctx.buf(values * 2u), b_got_wide = g_ctx.buf(values * 4u);
+        std::memset(b_f16.contents, 0x7E, b_f16.length);
+        struct { uint32_t n0, n, N, K, code; float unit, centre; } decode{0u, c.N, c.N, c.K, d.dn_code_id, d.dn_unit, d.dn_centre};
+        struct { uint32_t M, N, K, n0, n; float unit; } old{c.M, c.N, c.K, 0u, c.N, d.dn_unit};
+        struct { uint32_t M, K; } size{c.M, c.K};
+        auto p_decode = g_ctx.pso_const_u32("fitq2_dequant_half_sc", d.dn_code_id, 20);
+        EXPECT_TRUE(p_decode != nil && run_pass([&](id<MTLComputeCommandEncoder> enc) {
+            [enc setThreadgroupMemoryLength:128u * sizeof(float) atIndex:0];
+            encode(enc, p_rot, {b_x, b_signs, b_f32}, RotInParams{c.M, c.K, 128u, 1u, 0u}, MTLSizeMake(c.K / 128u, c.M, 1), 32);
+            encode(enc, p_rot_half, {b_x, b_signs, b_f16}, size, MTLSizeMake(c.K / 128u, c.M, 1), 32);
+            encode(enc, p_decode, {b_st, b_sr, b_w}, decode, MTLSizeMake(c.N / 16u, c.K / 16u, 1), 32);
+            encode(enc, p_old, {b_f32, b_w, b_sr, b_wide}, old, MTLSizeMake((c.N + 63u) / 64u, (c.M + 31u) / 32u, 1), 128);
+            encode(enc, p_cast, {b_wide, b_want}, static_cast<uint32_t>(values), MTLSizeMake((values / 4u + 255u) / 256u, 1, 1), 256);
+        }));
+        std::memset(b_got.contents, 0x7E, b_got.length);
+        std::memset(b_got_wide.contents, 0x7E, b_got_wide.length);
+        size_t outside = 0;
+        for (uint32_t n0 = 0; n0 < c.N; n0 += c.step) {
+            decode.n0 = n0;
+            decode.n = std::min(c.step, c.N - n0);
+            EXPECT_TRUE(run_pass([&](id<MTLComputeCommandEncoder> enc) {
+                encode(enc, p_decode, {b_st, b_sr, b_w}, decode, MTLSizeMake(decode.n / 16u, c.K / 16u, 1), 32);
+                for (const uint32_t f32 : {0u, 1u}) {
+                    struct { uint32_t M, N, K, n0, n; float unit; uint32_t f32; } now{c.M, c.N, c.K, n0, decode.n, d.dn_unit, f32};
+                    encode(enc, p_new, {b_f16, b_w, b_sr, b_got, b_got_wide}, now, MTLSizeMake((decode.n + 63u) / 64u, (c.M + 127u) / 128u, 1), 128);
+                }
+            }));
+            const auto* narrow = static_cast<const uint16_t*>(b_got.contents);
+            const auto* wide = static_cast<const uint32_t*>(b_got_wide.contents);
+            for (size_t m = 0; m < c.M; ++m) {
+                for (size_t n = n0 + decode.n; n < c.N; ++n) outside += narrow[m * c.N + n] != 0x7E7Eu || wide[m * c.N + n] != 0x7E7E7E7Eu ? 1u : 0u;
+            }
+        }
+        EXPECT_TRUE(outside == 0u);
+        const std::vector<float> want = read_f32(b_wide, values), got = read_f32(b_got_wide, values);
+        size_t changed = 0;
+        for (size_t i = 0; i < values; ++i) changed += want[i] != got[i] ? 1u : 0u;
+        printf("  packed product %s %u rows, %ux%u: %zu of %zu FP32 values differ, relative difference %.1e\n",
+               c.code, c.M, c.N, c.K, changed, values, rel_l2(got, want));
+        EXPECT_TRUE(changed == 0u && std::memcmp(b_want.contents, b_got.contents, values * 2u) == 0);
     }
 }
 
@@ -1505,6 +1694,8 @@ static void run_all() {
     run_test("hy4_metal_mla_prep_kv_rope_fp8_split_scale", test_mla_prep_kv_rope_fp8_split_scale);
     run_test("hy4_metal_mla_absorb_q_rope_and_unabsorb_gate", test_mla_absorb_q_rope_and_unabsorb_gate);
     run_test("hy4_metal_mla_tiles_match_single_rows", test_mla_tiles_match_single_rows);
+    run_test("hy4_metal_attention_steps_match_fp64", test_attention_steps_match_fp64);
+    run_test("hy4_metal_listed_keys_match_single_rows", test_listed_keys_match_single_rows);
     run_test("hy4_metal_mla_attn_swa_ring_bf16", test_mla_attn_swa_ring_bf16);
     run_test("hy4_metal_mla_attn_sparse_and_dense_fp8", test_mla_attn_sparse_and_dense_fp8);
     run_test("hy4_metal_indexpool_token_key_and_gated_pool", test_indexpool_token_key_and_gated_pool);
@@ -1516,6 +1707,7 @@ static void run_all() {
     run_test("hy4_metal_fitq2_moe_clamped_swiglu_parity", test_fitq2_moe_clamped_swiglu_parity);
     run_test("hy4_metal_fitq2_moe_down_per_expert_matches_fused", test_fitq2_moe_down_per_expert_matches_fused);
     run_test("hy4_metal_moe_grouped_blocks_match", test_moe_grouped_blocks_match);
+    run_test("hy4_metal_packed_gemm_half_matches", test_packed_gemm_half_matches);
     run_test("hy4_metal_fitq2_linear_small_parity", test_fitq2_linear_small_parity);
     run_test("hy4_metal_moe_group_sort_512", test_moe_group_sort_512);
     run_test("hy4_metal_swiglu_bf16", test_swiglu_bf16);
