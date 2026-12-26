@@ -1731,7 +1731,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::stoi(argv[++i]);
         else if (a == "--draft-k" && i + 1 < argc) { draft_k = std::stoi(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DraftK); }
         else if (a == "--draft-model" && i + 1 < argc) draft_model_path = argv[++i];
-        else if (a == "--spec-ngram") spec_ngram = true;
+        else if (a == "--spec-ngram") { spec_ngram = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::SpecNgram); }
         else if (a == "--draft-vocab-file" && i + 1 < argc) draft_vocab_file = argv[++i];
         else if (a == "--dflash2" && i + 1 < argc) { dflash2_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DFlash2); }
         else if (a == "--eagle3" && i + 1 < argc) eagle3_path = argv[++i];
@@ -2161,7 +2161,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--head-nvfp4") head_nvfp4 = true;
         else if (a == "--head-screen") head_screen = true;
-        else if (a == "--head-screen-offload") { head_screen = true; head_screen_offload = true; }
+        else if (a == "--head-screen-offload") { head_screen = true; head_screen_offload = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::HeadScreenOffload); }
         else if (a == "--head-screen-bits") {
             if (i + 1 >= argc) {
                 fprintf(stderr, "Error: --head-screen-bits requires a value (6 or 8)\n");
@@ -2177,7 +2177,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        else if (a == "--hybrid-cpu-miss") hybrid_cpu_miss = true;
+        else if (a == "--hybrid-cpu-miss") { hybrid_cpu_miss = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::HybridCpuMiss); }
         else if (a == "--draft-nvfp4") draft_nvfp4 = true;
         else if (a == "--dense-nvfp4") dense_nvfp4 = true;
         else if (a == "--moe-nvfp4") moe_nvfp4 = true;
@@ -2221,6 +2221,7 @@ int main(int argc, char** argv) {
         else if (a == "--ssd-cache-gb" && i + 1 < argc) { ssd_cache_gb = std::stod(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::SsdCacheGb); }
         else if (a == "--hicache-ram-gb" && i + 1 < argc) {
             hicache_ram_gb = std::stod(argv[++i]);
+            ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::HiCacheRamGb);
             if (!std::isfinite(hicache_ram_gb) || hicache_ram_gb < 0.0) {
                 fprintf(stderr, "Error: --hicache-ram-gb must be a finite number >= 0 (0 disables host RAM HiCache)\n");
                 return 1;
@@ -2235,6 +2236,7 @@ int main(int argc, char** argv) {
             }
             kv_dtype_str = argv[++i];
             kv_dtype_explicit = true;
+            ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::KvDtype);
             if (kv_dtype_str != "bf16" && kv_dtype_str != "fp8") {
                 fprintf(stderr, "Error: invalid --kv-dtype '%s' (expected: bf16 or fp8)\n", kv_dtype_str.c_str());
                 return 1;
@@ -2575,6 +2577,11 @@ int main(int argc, char** argv) {
         cur.disable_vision = disable_vision;
         cur.kv_int4 = kv_int4;
         cur.kv_q8 = kv_q8;
+        cur.kv_dtype = kv_dtype_str;
+        cur.head_screen_offload = head_screen_offload;
+        cur.hybrid_cpu_miss = hybrid_cpu_miss;
+        cur.spec_ngram = spec_ngram;
+        cur.hicache_ram_gb = hicache_ram_gb;
 
         auto res = ink::auto_opt::resolve_policy(hw, mp, auto_explicit_flags, cur);
         if (res.config.max_slots != max_slots) max_slots_explicit = true;
@@ -2599,6 +2606,11 @@ int main(int argc, char** argv) {
         disable_vision = res.config.disable_vision;
         kv_int4 = res.config.kv_int4;
         kv_q8 = res.config.kv_q8;
+        if (!res.config.kv_dtype.empty()) kv_dtype_str = res.config.kv_dtype;
+        if (res.config.head_screen_offload) { head_screen = true; head_screen_offload = true; }
+        hybrid_cpu_miss = res.config.hybrid_cpu_miss;
+        spec_ngram = res.config.spec_ngram;
+        hicache_ram_gb = res.config.hicache_ram_gb;
 
         std::string summary = ink::auto_opt::format_summary(hw, mp, res);
         if (auto_dry_run) {

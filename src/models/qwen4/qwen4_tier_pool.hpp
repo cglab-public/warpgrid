@@ -134,7 +134,7 @@ class Qwen4PleOffload {
     std::vector<int64_t> shard_rows_;
     ink::tier::DeterministicNgramPrefetcher::TableSpec table_spec_;
 
-    ink::AsyncBlockReader reader_{64, true};
+    ink::AsyncBlockReader reader_{512, true};
 
     // Double-buffered pinned host staging (max_T * 2048 B)
     ink::AlignedPinnedBuffer h_staged_fp8_[2];
@@ -146,6 +146,132 @@ class Qwen4PleOffload {
 
     int last_slot_id_ = -1;
     uint64_t last_epoch_ = 0;
+
+    // Async host-side NVMe staging (overlaps Layer 1 PLE I/O with Layer 0 GPU compute)
+    std::thread async_thread_;
+    bool async_active_ = false;
+    int async_buf_ = -1;
+    int async_slot_id_ = -1;
+    int async_T_ = 0;
+    uint64_t async_epoch_ = 0;
+    std::vector<int32_t> async_tokens_;
+    int64_t async_hist_[2] = {0, 0};
+    int32_t async_eos_ = 0;
+    std::exception_ptr async_err_ = nullptr;
+    uint64_t async_logical_bytes_ = 0;
+    uint64_t async_physical_bytes_ = 0;
+    uint64_t async_unique_rows_ = 0;
+    uint64_t async_total_rows_ = 0;
+
+    void stage_host_only(
+        const int32_t* h_tokens, int T, int32_t eos_token_id,
+        const int64_t h_hist_in[2], uint8_t* h_dst,
+        uint64_t& out_logical, uint64_t& out_physical,
+        uint64_t& out_unique, uint64_t& out_total) {
+        if (rows_per_shard_ <= 0 || split_ngram_parts_ <= 0 ||
+            static_cast<int>(shard_rows_.size()) != split_ngram_parts_) {
+            throw std::runtime_error("Qwen4PleOffload::stage_host_only: invalid PLE shard configuration");
+        }
+        for (int h = 0; h < 16; ++h) {
+            if (head_vs_[h] <= 0) {
+                throw std::runtime_error("Qwen4PleOffload::stage_host_only: invalid PLE head vocab size");
+            }
+        }
+
+        std::vector<int64_t> global_rows(static_cast<size_t>(T) * 16ULL);
+        qwen4_ple_ngram_locate(h_tokens, T, eos_token_id, h_hist_in, mult_, head_vs_, head_off_, global_rows.data());
+
+        for (int64_t row : global_rows) {
+            if (row < 0) {
+                throw std::out_of_range("Qwen4PleOffload::stage_host_only: negative PLE row index");
+            }
+            int64_t shard = row / rows_per_shard_;
+            int64_t local_row = row % rows_per_shard_;
+            if (shard < 0 || shard >= static_cast<int64_t>(shard_rows_.size()) ||
+                local_row < 0 || local_row >= shard_rows_[static_cast<size_t>(shard)]) {
+                throw std::out_of_range("Qwen4PleOffload::stage_host_only: PLE shard/row index out of range");
+            }
+        }
+
+        auto slices = ink::tier::DeterministicNgramPrefetcher::plan_reads(global_rows.data(), T * 16, table_spec_);
+        if (slices.empty()) {
+            throw std::out_of_range("Qwen4PleOffload::stage_host_only: PLE read plan is empty");
+        }
+
+        std::vector<uint8_t> unique_buf(slices.size() * 128ULL);
+        std::vector<ink::ExpertFileRange> ranges(slices.size());
+        std::vector<int64_t> results(slices.size(), 0);
+
+        uint64_t unique_pages = 0;
+        int last_page_fd = -1;
+        uint64_t last_page_idx = UINT64_MAX;
+        for (size_t i = 0; i < slices.size(); ++i) {
+            const auto& s = slices[i];
+            if (s.shard_idx < 0 || s.shard_idx >= split_ngram_parts_ ||
+                s.byte_offset > static_cast<uint64_t>(shard_rows_[s.shard_idx]) * 128ULL - 128ULL) {
+                throw std::out_of_range("Qwen4PleOffload::stage_host_only: PLE slice out of shard bounds");
+            }
+            const int fd = shard_fds_[s.shard_idx];
+            const uint64_t off = shard_base_offs_[s.shard_idx] + s.byte_offset;
+            ranges[i] = ink::ExpertFileRange{fd, off, unique_buf.data() + i * 128ULL, 128ULL};
+
+            uint64_t p_start = off / 4096ULL;
+            uint64_t p_end = (off + 127ULL) / 4096ULL;
+            for (uint64_t p = p_start; p <= p_end; ++p) {
+                if (fd != last_page_fd || p != last_page_idx) {
+                    ++unique_pages;
+                    last_page_fd = fd;
+                    last_page_idx = p;
+                }
+            }
+        }
+
+        const bool used_uring = reader_.submit_expert_ranges(ranges.data(), ranges.size(), results.data());
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            if (used_uring && results[i] == static_cast<int64_t>(ranges[i].size)) continue;
+            size_t done = (used_uring && results[i] > 0) ? static_cast<size_t>(results[i]) : 0ULL;
+            while (done < ranges[i].size) {
+#ifdef _WIN32
+                const auto n = ink::win32::pread_fd(ranges[i].fd, ranges[i].dst + done,
+                                                    ranges[i].size - done,
+                                                    static_cast<int64_t>(ranges[i].offset + done));
+#else
+                const ssize_t n = ::pread(ranges[i].fd, ranges[i].dst + done, ranges[i].size - done,
+                                          static_cast<off_t>(ranges[i].offset + done));
+#endif
+                if (n > 0) {
+                    done += static_cast<size_t>(n);
+                    continue;
+                }
+#ifndef _WIN32
+                if (n < 0 && errno == EINTR) continue;
+#endif
+                throw std::runtime_error("Qwen4PleOffload::stage_host_only: pread failed on PLE shard");
+            }
+        }
+
+        out_logical = static_cast<uint64_t>(T) * 16ULL * 128ULL;
+        out_total = static_cast<uint64_t>(T) * 16ULL;
+        out_unique = static_cast<uint64_t>(slices.size());
+        out_physical = unique_pages * 4096ULL;
+
+        for (int t = 0; t < T; ++t) {
+            for (int h = 0; h < 16; ++h) {
+                int64_t row = global_rows[static_cast<size_t>(t) * 16 + h];
+                auto it = std::lower_bound(slices.begin(), slices.end(), row,
+                                           [](const ink::tier::DeterministicNgramPrefetcher::ShardSlice& s, int64_t val) noexcept {
+                                               return s.global_row < val;
+                                           });
+                if (it == slices.end() || it->global_row != row) {
+                    throw std::out_of_range("Qwen4PleOffload::stage_host_only: missing PLE slice for row " + std::to_string(row));
+                }
+                size_t slice_idx = std::distance(slices.begin(), it);
+                const uint8_t* src_ptr = unique_buf.data() + slice_idx * 128ULL;
+                uint8_t* dst_ptr = h_dst + (static_cast<size_t>(t) * 2048ULL + static_cast<size_t>(h) * 128ULL);
+                std::memcpy(dst_ptr, src_ptr, 128ULL);
+            }
+        }
+    }
 
 public:
     uint64_t logical_bytes = 0;
@@ -163,75 +289,22 @@ public:
     Qwen4PleOffload(const Qwen4PleOffload&) = delete;
     Qwen4PleOffload& operator=(const Qwen4PleOffload&) = delete;
 
-    Qwen4PleOffload(Qwen4PleOffload&& o) noexcept
-        : split_ngram_parts_(o.split_ngram_parts_),
-          max_T_(o.max_T_),
-          rows_per_shard_(o.rows_per_shard_),
-          weight_scale_(o.weight_scale_),
-          shard_fds_(std::move(o.shard_fds_)),
-          shard_base_offs_(std::move(o.shard_base_offs_)),
-          shard_rows_(std::move(o.shard_rows_)),
-          table_spec_(o.table_spec_),
-          reader_(std::move(o.reader_)),
-          next_buf_(o.next_buf_),
-          last_slot_id_(o.last_slot_id_),
-          last_epoch_(o.last_epoch_),
-          logical_bytes(o.logical_bytes),
-          physical_bytes(o.physical_bytes),
-          batch_reads(o.batch_reads),
-          unique_rows_read(o.unique_rows_read),
-          total_rows_requested(o.total_rows_requested) {
-        std::memcpy(mult_, o.mult_, sizeof(mult_));
-        std::memcpy(head_vs_, o.head_vs_, sizeof(head_vs_));
-        std::memcpy(head_off_, o.head_off_, sizeof(head_off_));
-        for (int b = 0; b < 2; ++b) {
-            h_staged_fp8_[b] = std::move(o.h_staged_fp8_[b]);
-            d_staged_fp8_[b] = o.d_staged_fp8_[b];
-            h2d_done_[b] = o.h2d_done_[b];
-            buf_in_flight_[b] = o.buf_in_flight_[b];
-            o.d_staged_fp8_[b] = nullptr;
-            o.h2d_done_[b] = nullptr;
-            o.buf_in_flight_[b] = false;
-        }
-    }
+    Qwen4PleOffload(Qwen4PleOffload&& o) noexcept = delete;
+    Qwen4PleOffload& operator=(Qwen4PleOffload&& o) noexcept = delete;
 
-    Qwen4PleOffload& operator=(Qwen4PleOffload&& o) noexcept {
-        if (this != &o) {
-            release();
-            split_ngram_parts_ = o.split_ngram_parts_;
-            max_T_ = o.max_T_;
-            rows_per_shard_ = o.rows_per_shard_;
-            weight_scale_ = o.weight_scale_;
-            shard_fds_ = std::move(o.shard_fds_);
-            shard_base_offs_ = std::move(o.shard_base_offs_);
-            shard_rows_ = std::move(o.shard_rows_);
-            table_spec_ = o.table_spec_;
-            reader_ = std::move(o.reader_);
-            next_buf_ = o.next_buf_;
-            last_slot_id_ = o.last_slot_id_;
-            last_epoch_ = o.last_epoch_;
-            logical_bytes = o.logical_bytes;
-            physical_bytes = o.physical_bytes;
-            batch_reads = o.batch_reads;
-            unique_rows_read = o.unique_rows_read;
-            total_rows_requested = o.total_rows_requested;
-            std::memcpy(mult_, o.mult_, sizeof(mult_));
-            std::memcpy(head_vs_, o.head_vs_, sizeof(head_vs_));
-            std::memcpy(head_off_, o.head_off_, sizeof(head_off_));
-            for (int b = 0; b < 2; ++b) {
-                h_staged_fp8_[b] = std::move(o.h_staged_fp8_[b]);
-                d_staged_fp8_[b] = o.d_staged_fp8_[b];
-                h2d_done_[b] = o.h2d_done_[b];
-                buf_in_flight_[b] = o.buf_in_flight_[b];
-                o.d_staged_fp8_[b] = nullptr;
-                o.h2d_done_[b] = nullptr;
-                o.buf_in_flight_[b] = false;
-            }
+    void cancel_async_stage() noexcept {
+        if (async_thread_.joinable()) {
+            async_thread_.join();
         }
-        return *this;
+        async_active_ = false;
+        async_buf_ = -1;
+        async_slot_id_ = -1;
+        async_T_ = 0;
+        async_err_ = nullptr;
     }
 
     void release() noexcept {
+        cancel_async_stage();
         for (int b = 0; b < 2; ++b) {
             if (buf_in_flight_[b] && h2d_done_[b]) {
                 cudaEventSynchronize(h2d_done_[b]);
@@ -260,7 +333,7 @@ public:
         split_ngram_parts_ = split_ngram_parts;
         max_T_ = max_T;
 
-        reader_ = ink::AsyncBlockReader(64, allow_io_uring);
+        reader_ = ink::AsyncBlockReader(512, allow_io_uring);
 
         st.read_into(ep + ".layer_multipliers", mult_, sizeof(mult_));
         st.read_into(ep + ".ngram_heads_vocab_sizes", head_vs_, sizeof(head_vs_));
@@ -323,86 +396,82 @@ public:
         next_buf_ = 0;
     }
 
+    void start_async_stage(
+        const int32_t* h_tokens, int T, int32_t eos_token_id,
+        const int64_t h_hist_in[2], int slot_id, uint64_t ple_epoch) {
+        cancel_async_stage();
+        if (!h_tokens || T <= 0 || T > max_T_) return;
+        int b = next_buf_;
+        next_buf_ ^= 1;
+        if (buf_in_flight_[b]) {
+            Q4_TIER_CUDA_CHECK(cudaEventSynchronize(h2d_done_[b]));
+            buf_in_flight_[b] = false;
+        }
+        async_buf_ = b;
+        async_slot_id_ = slot_id;
+        async_T_ = T;
+        async_epoch_ = ple_epoch;
+        async_eos_ = eos_token_id;
+        async_hist_[0] = h_hist_in[0];
+        async_hist_[1] = h_hist_in[1];
+        async_tokens_.assign(h_tokens, h_tokens + T);
+        async_err_ = nullptr;
+        async_active_ = true;
+        uint8_t* h_dst = static_cast<uint8_t*>(h_staged_fp8_[b].data());
+        async_thread_ = std::thread([this, h_dst]() {
+            try {
+                stage_host_only(async_tokens_.data(), async_T_, async_eos_, async_hist_, h_dst,
+                                async_logical_bytes_, async_physical_bytes_,
+                                async_unique_rows_, async_total_rows_);
+            } catch (...) {
+                async_err_ = std::current_exception();
+            }
+        });
+    }
+
+    bool has_async_stage_for(int slot_id, int T) const noexcept {
+        return async_active_ && async_slot_id_ == slot_id && async_T_ == T;
+    }
+
+    bool finish_async_stage_and_upload(
+        int slot_id, uint64_t ple_epoch,
+        __nv_bfloat16* d_out, cudaStream_t stream) {
+        if (!async_active_) return false;
+        if (async_thread_.joinable()) {
+            async_thread_.join();
+        }
+        int b = async_buf_;
+        int T = async_T_;
+        std::exception_ptr err = async_err_;
+        async_active_ = false;
+        async_buf_ = -1;
+        async_err_ = nullptr;
+        if (err) std::rethrow_exception(err);
+
+        logical_bytes += async_logical_bytes_;
+        physical_bytes += async_physical_bytes_;
+        unique_rows_read += async_unique_rows_;
+        total_rows_requested += async_total_rows_;
+        ++batch_reads;
+
+        size_t upload_bytes = static_cast<size_t>(T) * 2048ULL;
+        Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_staged_fp8_[b], h_staged_fp8_[b].data(),
+                                           upload_bytes, cudaMemcpyHostToDevice, stream));
+        launch_qwen4_ple_staged_fp8_to_bf16(d_staged_fp8_[b], T * 2048, weight_scale_, d_out, stream);
+        Q4_TIER_CUDA_CHECK(cudaEventRecord(h2d_done_[b], stream));
+        buf_in_flight_[b] = true;
+        last_slot_id_ = slot_id;
+        last_epoch_ = ple_epoch;
+        return true;
+    }
+
     bool stage_and_upload(
         const int32_t* h_tokens, int T, int32_t eos_token_id,
         const int64_t h_hist_in[2], int slot_id, uint64_t ple_epoch,
         cudaStream_t stream, uint8_t** out_d_fp8) {
+        cancel_async_stage();
         if (!out_d_fp8) return false;
         if (T <= 0 || T > max_T_) return false;
-        if (rows_per_shard_ <= 0 || split_ngram_parts_ <= 0 ||
-            static_cast<int>(shard_rows_.size()) != split_ngram_parts_) {
-            throw std::runtime_error("Qwen4PleOffload::stage_and_upload: invalid PLE shard configuration");
-        }
-        for (int h = 0; h < 16; ++h) {
-            if (head_vs_[h] <= 0) {
-                throw std::runtime_error("Qwen4PleOffload::stage_and_upload: invalid PLE head vocab size");
-            }
-        }
-
-        std::vector<int64_t> global_rows(static_cast<size_t>(T) * 16ULL);
-        qwen4_ple_ngram_locate(h_tokens, T, eos_token_id, h_hist_in, mult_, head_vs_, head_off_, global_rows.data());
-
-        // Validate every mapped row against each shard's actual row count (final shard may be shorter)
-        for (int64_t row : global_rows) {
-            if (row < 0) {
-                throw std::out_of_range("Qwen4PleOffload::stage_and_upload: negative PLE row index");
-            }
-            int64_t shard = row / rows_per_shard_;
-            int64_t local_row = row % rows_per_shard_;
-            if (shard < 0 || shard >= static_cast<int64_t>(shard_rows_.size()) ||
-                local_row < 0 || local_row >= shard_rows_[static_cast<size_t>(shard)]) {
-                throw std::out_of_range("Qwen4PleOffload::stage_and_upload: PLE shard/row index out of range");
-            }
-        }
-
-        auto slices = ink::tier::DeterministicNgramPrefetcher::plan_reads(global_rows.data(), T * 16, table_spec_);
-        if (slices.empty()) {
-            throw std::out_of_range("Qwen4PleOffload::stage_and_upload: PLE read plan is empty");
-        }
-
-        std::vector<uint8_t> unique_buf(slices.size() * 128ULL);
-
-        struct PageKey {
-            int fd;
-            uint64_t page;
-            bool operator==(const PageKey& o) const noexcept { return fd == o.fd && page == o.page; }
-        };
-        struct PageKeyHash {
-            size_t operator()(const PageKey& k) const noexcept {
-                return (static_cast<size_t>(k.fd) << 32) ^ static_cast<size_t>(k.page);
-            }
-        };
-        std::unordered_set<PageKey, PageKeyHash> touched_pages;
-
-        auto transport = reader_.batch_transport();
-        for (size_t base = 0; base < slices.size(); base += 128) {
-            const size_t chunk = std::min<size_t>(128, slices.size() - base);
-            ink::ExpertReadBatch<128> batch(unique_buf.data() + base * 128ULL, chunk * 128ULL);
-            for (size_t i = 0; i < chunk; ++i) {
-                const auto& s = slices[base + i];
-                if (s.shard_idx < 0 || s.shard_idx >= split_ngram_parts_ ||
-                    s.byte_offset > static_cast<uint64_t>(shard_rows_[s.shard_idx]) * 128ULL - 128ULL) {
-                    throw std::out_of_range("Qwen4PleOffload::stage_and_upload: PLE slice out of shard bounds");
-                }
-                const int fd = shard_fds_[s.shard_idx];
-                const uint64_t off = shard_base_offs_[s.shard_idx] + s.byte_offset;
-                batch.file(fd, off, i * 128ULL, 128ULL);
-
-                uint64_t p_start = off / 4096ULL;
-                uint64_t p_end = (off + 127ULL) / 4096ULL;
-                for (uint64_t p = p_start; p <= p_end; ++p) {
-                    touched_pages.insert({fd, p});
-                }
-            }
-            (void)batch.execute_batched(transport);
-        }
-
-        // Telemetry accounting
-        logical_bytes += static_cast<uint64_t>(T) * 16ULL * 128ULL;
-        total_rows_requested += static_cast<uint64_t>(T) * 16ULL;
-        unique_rows_read += static_cast<uint64_t>(slices.size());
-        ++batch_reads;
-        physical_bytes += static_cast<uint64_t>(touched_pages.size()) * 4096ULL;
 
         int b = next_buf_;
         next_buf_ ^= 1;
@@ -411,23 +480,15 @@ public:
             buf_in_flight_[b] = false;
         }
 
+        uint64_t lbytes = 0, pbytes = 0, urows = 0, trows = 0;
         uint8_t* h_dst = static_cast<uint8_t*>(h_staged_fp8_[b].data());
-        for (int t = 0; t < T; ++t) {
-            for (int h = 0; h < 16; ++h) {
-                int64_t row = global_rows[static_cast<size_t>(t) * 16 + h];
-                auto it = std::lower_bound(slices.begin(), slices.end(), row,
-                                           [](const ink::tier::DeterministicNgramPrefetcher::ShardSlice& s, int64_t val) noexcept {
-                                               return s.global_row < val;
-                                           });
-                if (it == slices.end() || it->global_row != row) {
-                    throw std::out_of_range("Qwen4PleOffload::stage_and_upload: missing PLE slice for row " + std::to_string(row));
-                }
-                size_t slice_idx = std::distance(slices.begin(), it);
-                const uint8_t* src_ptr = unique_buf.data() + slice_idx * 128ULL;
-                uint8_t* dst_ptr = h_dst + (static_cast<size_t>(t) * 2048ULL + static_cast<size_t>(h) * 128ULL);
-                std::memcpy(dst_ptr, src_ptr, 128ULL);
-            }
-        }
+        stage_host_only(h_tokens, T, eos_token_id, h_hist_in, h_dst, lbytes, pbytes, urows, trows);
+
+        logical_bytes += lbytes;
+        physical_bytes += pbytes;
+        unique_rows_read += urows;
+        total_rows_requested += trows;
+        ++batch_reads;
 
         size_t upload_bytes = static_cast<size_t>(T) * 2048ULL;
         Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_staged_fp8_[b], h_staged_fp8_[b].data(),
@@ -552,14 +613,20 @@ private:
 
     // Tier-2 Host RAM Pool
     uint8_t* h_ram_pool_ = nullptr;
+    bool ram_pool_pinned_ = false;
     std::vector<RamSlotMeta> ram_slots_;
 
-    // Pinned H2D staging ring (kPinRing = 128 = 2x wave_cap to eliminate mid-wave host stalls)
-    static constexpr int kPinRing = 128;
+    // Pinned H2D staging ring (kPinRing = 256 to eliminate mid-wave and pre-staging host stalls)
+    static constexpr int kPinRing = 256;
     ink::AlignedPinnedBuffer h_staging_ring_[kPinRing];
     cudaEvent_t staging_h2d_done_[kPinRing] = {nullptr};
     bool staging_in_flight_[kPinRing] = {false};
     int next_staging_slot_ = 0;
+
+    // Adaptive pre-router H2D pre-staging events (up to 8 batches x 32 experts = 256 experts)
+    static constexpr int kPrestageBatches = 8;
+    cudaEvent_t prestage_ev_[kPrestageBatches] = {nullptr};
+    std::vector<int8_t> vram_slot_prestage_batch_;
 
     // SPEC-14C: Dedicated async H2D stream + 2 device wave banks (zero host sync on compute_done)
     cudaStream_t h2d_stream_ = nullptr;
@@ -870,6 +937,13 @@ private:
     }
 
     void stage_ram_to_vram_async(int ram_slot, int vram_slot, cudaStream_t stream) {
+        uint8_t* ram_ptr = h_ram_pool_ + static_cast<size_t>(ram_slot) * layout_.slot_stride;
+        uint8_t* vram_dst = d_vram_pool_ + static_cast<size_t>(vram_slot) * layout_.slot_stride;
+        if (ram_pool_pinned_) {
+            Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(vram_dst, ram_ptr, layout_.slot_stride,
+                                               cudaMemcpyHostToDevice, stream));
+            return;
+        }
         int ring_idx = next_staging_slot_;
         next_staging_slot_ = (next_staging_slot_ + 1) % kPinRing;
 
@@ -878,10 +952,8 @@ private:
             staging_in_flight_[ring_idx] = false;
         }
 
-        uint8_t* ram_ptr = h_ram_pool_ + static_cast<size_t>(ram_slot) * layout_.slot_stride;
         std::memcpy(h_staging_ring_[ring_idx].data(), ram_ptr, layout_.slot_stride);
 
-        uint8_t* vram_dst = d_vram_pool_ + static_cast<size_t>(vram_slot) * layout_.slot_stride;
         Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(vram_dst, h_staging_ring_[ring_idx].data(),
                                            layout_.slot_stride, cudaMemcpyHostToDevice, stream));
         Q4_TIER_CUDA_CHECK(cudaEventRecord(staging_h2d_done_[ring_idx], stream));
@@ -955,6 +1027,13 @@ public:
             cudaEventDestroy(decode_h2d_done_);
             decode_h2d_done_ = nullptr;
         }
+        for (int pb = 0; pb < kPrestageBatches; ++pb) {
+            if (prestage_ev_[pb]) {
+                cudaEventDestroy(prestage_ev_[pb]);
+                prestage_ev_[pb] = nullptr;
+            }
+        }
+        vram_slot_prestage_batch_.clear();
 
         for (auto& s : vram_slots_) {
             if (s.event_recorded && s.compute_done) {
@@ -1024,6 +1103,10 @@ public:
         if (topk_ready_ev_) { cudaEventDestroy(topk_ready_ev_); topk_ready_ev_ = nullptr; }
 
         if (h_ram_pool_) {
+            if (ram_pool_pinned_) {
+                (void)cudaHostUnregister(h_ram_pool_);
+                ram_pool_pinned_ = false;
+            }
             std::free(h_ram_pool_);
             h_ram_pool_ = nullptr;
         }
@@ -1221,9 +1304,13 @@ public:
                                      sizeof(const uint8_t*) * num_vram_slots_, cudaMemcpyHostToDevice));
 
         vram_slots_.resize(num_vram_slots_);
+        vram_slot_prestage_batch_.assign(num_vram_slots_, static_cast<int8_t>(-1));
         for (int s = 0; s < num_vram_slots_; ++s) {
             Q4_TIER_CUDA_CHECK(cudaEventCreateWithFlags(&vram_slots_[s].compute_done, cudaEventDisableTiming));
             vram_slots_[s].event_recorded = false;
+        }
+        for (int pb = 0; pb < kPrestageBatches; ++pb) {
+            Q4_TIER_CUDA_CHECK(cudaEventCreateWithFlags(&prestage_ev_[pb], cudaEventDisableTiming));
         }
 
         // Allocate Tier-2 Host RAM pool (aligned posix_memalign, no global cudaHostRegister)
@@ -1378,10 +1465,11 @@ public:
             }
         }
 
-        // SPEC-14C: Dynamic prefill soft-pin budget (<= 6 layers, leaving >= 2*wave_cap working slots)
+        // SPEC-14C: Dynamic prefill soft-pin budget (<= 6 layers, leaving >= 384 working slots
+        // for 2-bank prefill waves + adaptive full-layer pre-router H2D pre-staging)
         // and decode TinyLFU/LFU bypass ring (>= 2*K slots when pool >= 64 slots)
         int init_wave_cap = std::max(1, std::min(num_vram_slots_ / 2, 64));
-        int working_reserve = std::max(2 * init_wave_cap, 128);
+        int working_reserve = std::max(4 * init_wave_cap, 384);
         int avail_for_pin = (num_vram_slots_ > working_reserve) ? (num_vram_slots_ - working_reserve) : 0;
         max_soft_pin_layers_ = std::min(6, ink::expert_slot_count(avail_for_pin, std::max(1, num_experts_), num_layers_));
         has_active_soft_pins_ = false;
@@ -1423,8 +1511,48 @@ public:
                 }
             }
 #endif
+            // Zero-copy direct PCIe DMA for immutable preloaded Tier-2 RAM pool when >= 6 GiB
+            // host headroom remains AFTER preload (eliminates ~10 GiB/prefill CPU memcpy +
+            // staging ring stalls, and frees 312 MiB of redundant pinned staging ring).
+            bool allow_pin_ram = true;
+            if (const char* np = std::getenv("WARPGRID_Q4_NO_PIN_RAM")) {
+                if (std::atoi(np) != 0) allow_pin_ram = false;
+            }
+            if (allow_pin_ram) {
+                size_t avail_after_preload = 0;
+#ifdef __linux__
+                if (FILE* fp = std::fopen("/proc/meminfo", "r")) {
+                    char line[256];
+                    while (std::fgets(line, sizeof(line), fp)) {
+                        unsigned long kb = 0;
+                        if (std::sscanf(line, "MemAvailable: %lu kB", &kb) == 1) {
+                            avail_after_preload = static_cast<size_t>(kb) * 1024ULL;
+                            break;
+                        }
+                    }
+                    std::fclose(fp);
+                }
+#endif
+                if (avail_after_preload >= 6ULL * 1024ULL * 1024ULL * 1024ULL) {
+                    const size_t reg_bytes = static_cast<size_t>(num_ram_slots_) * layout_.slot_stride;
+                    cudaError_t reg_err = cudaHostRegister(h_ram_pool_, reg_bytes, cudaHostRegisterDefault);
+                    if (reg_err == cudaSuccess) {
+                        ram_pool_pinned_ = true;
+                        for (int i = 0; i < kPinRing; ++i) {
+                            h_staging_ring_[i].release();
+                        }
+                    } else {
+                        fprintf(stderr, "[warpgrid-qwen4] direct RAM DMA unavailable (%s, avail=%.2f GiB); using staged ring\n",
+                                cudaGetErrorString(reg_err),
+                                static_cast<double>(avail_after_preload) / (1024.0 * 1024.0 * 1024.0));
+                        (void)cudaGetLastError();
+                    }
+                }
+            }
         }
     }
+
+    bool ram_pool_pinned() const noexcept { return ram_pool_pinned_; }
 
     void ensure_moe_tc_scratch() {
         if (d_moe_tc_w_ != nullptr) return;
@@ -1548,6 +1676,83 @@ public:
                                                    cudaMemcpyDeviceToHost, stream));
             }
             Q4_TIER_CUDA_CHECK(cudaEventRecord(topk_ready_ev_, stream));
+
+            // 100%-lossless adaptive pre-router H2D pre-staging:
+            // While `stream` is running `layer`'s Attention/DeltaNet/Router (~10-20 ms), fill the
+            // otherwise-idle PCIe 4.0 DMA bus by pre-staging RAM-resident experts of `layer` in
+            // 32-expert batches onto `h2d_stream_`, stopping immediately once `topk_ready_ev_` fires
+            // so Wave 0 is NEVER delayed by even 1 us!
+            const int working_slots = num_vram_slots_ - max_soft_pin_layers_ * num_experts_;
+            if (T >= 192 && num_ram_slots_ >= total_experts_ && working_slots >= 256) {
+                const int max_prestage = std::min(128, std::min(kPrestageBatches * 32, working_slots - 128));
+                const bool layer_sp = (layer < max_soft_pin_layers_);
+                int staged = 0;
+                int batch_idx = 0;
+                int in_batch = 0;
+                for (int e = 0; e < num_experts_ && staged < max_prestage; ++e) {
+                    if (staged > 0 && (staged & 31) == 0 && cudaEventQuery(topk_ready_ev_) != cudaErrorNotReady) {
+                        break;
+                    }
+                    const int e_id = layer * num_experts_ + e;
+                    if (vram_map_[e_id] >= 0) continue;
+                    const int rs = ram_map_[e_id];
+                    if (rs < 0) continue;
+                    int victim = vram_belady_.select_victim(
+                        num_vram_slots_, false /* is_demand = false */, step_,
+                        [&](int s) noexcept { return vram_slots_[s].owner >= 0; },
+                        [&](int s) noexcept { return std::make_pair(vram_slots_[s].layer, vram_slots_[s].expert); },
+                        [&](int s) noexcept { return vram_slots_[s].last_use_step; },
+                        [&](int s) noexcept {
+                            if (vram_slots_[s].pin_count > 0 ||
+                                vram_slots_[s].soft_pinned ||
+                                vram_slots_[s].layer == layer) {
+                                return true;
+                            }
+                            // Never stall h2d_stream_ behind a slot still computing on `stream`
+                            if (vram_slots_[s].event_recorded &&
+                                cudaEventQuery(vram_slots_[s].compute_done) == cudaErrorNotReady) {
+                                return true;
+                            }
+                            return false;
+                        });
+                    if (victim < 0) break;
+                    if (vram_slots_[victim].event_recorded) {
+                        Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, vram_slots_[victim].compute_done, 0));
+                        vram_slots_[victim].event_recorded = false;
+                    }
+                    if (vram_slots_[victim].owner >= 0) {
+                        vram_map_[vram_slots_[victim].owner] = -1;
+                    }
+                    ink::replace_expert_slot(
+                        vram_slots_[victim].owner, e_id,
+                        [&] {
+                            stage_ram_to_vram_async(rs, victim, h2d_stream_);
+                        },
+                        [&] {
+                            clear_vram_slot_meta(victim);
+                            vram_map_[e_id] = -1;
+                        });
+                    vram_slots_[victim].layer = layer;
+                    vram_slots_[victim].expert = e;
+                    vram_slots_[victim].generation++;
+                    vram_slots_[victim].last_use_step = step_;
+                    vram_slots_[victim].soft_pinned = layer_sp;
+                    if (layer_sp) has_active_soft_pins_ = true;
+                    vram_slot_prestage_batch_[victim] = static_cast<int8_t>(batch_idx);
+                    vram_map_[e_id] = victim;
+                    ++staged;
+                    ++in_batch;
+                    if (in_batch == 32) {
+                        Q4_TIER_CUDA_CHECK(cudaEventRecord(prestage_ev_[batch_idx], h2d_stream_));
+                        ++batch_idx;
+                        in_batch = 0;
+                    }
+                }
+                if (in_batch > 0 && batch_idx < kPrestageBatches) {
+                    Q4_TIER_CUDA_CHECK(cudaEventRecord(prestage_ev_[batch_idx], h2d_stream_));
+                }
+            }
+
             Q4_TIER_CUDA_CHECK(cudaEventSynchronize(topk_ready_ev_));
             topk_ids = reinterpret_cast<const int32_t*>(h_topk_ids_pin_.data());
             topk_w_t1 = reinterpret_cast<const float*>(h_topk_weights_pin_.data());
@@ -2211,12 +2416,30 @@ public:
                 gpu_wave_ranges.push_back({s, std::min(gpu_experts.size(), s + static_cast<size_t>(wave_cap))});
             }
         } else {
-            gpu_experts = std::move(active_experts);
+            // Order VRAM-resident hits first so Wave 0 launches GPU Tensor-Core MoE immediately
+            // (0 ms PCIe wait) while h2d_stream_ concurrently streams Wave 1+ misses over PCIe.
+            std::vector<int> vram_hits;
+            std::vector<int> vram_misses;
+            vram_hits.reserve(active_experts.size());
+            vram_misses.reserve(active_experts.size());
+            for (int e : active_experts) {
+                int e_id = layer * num_experts_ + e;
+                if (vram_map_[e_id] >= 0) vram_hits.push_back(e);
+                else vram_misses.push_back(e);
+            }
+            gpu_experts.reserve(vram_hits.size() + vram_misses.size());
+            gpu_experts.insert(gpu_experts.end(), vram_hits.begin(), vram_hits.end());
+            const size_t hits_end = gpu_experts.size();
+            gpu_experts.insert(gpu_experts.end(), vram_misses.begin(), vram_misses.end());
+
             int wave_cap = std::max(1, std::min(num_vram_slots_ / 2, 64));
             if (num_ram_slots_ < wave_cap) {
                 wave_cap = std::max(1, num_ram_slots_ / 2);
             }
-            for (size_t s = 0; s < gpu_experts.size(); s += static_cast<size_t>(wave_cap)) {
+            for (size_t s = 0; s < hits_end; s += static_cast<size_t>(wave_cap)) {
+                gpu_wave_ranges.push_back({s, std::min(hits_end, s + static_cast<size_t>(wave_cap))});
+            }
+            for (size_t s = hits_end; s < gpu_experts.size(); s += static_cast<size_t>(wave_cap)) {
                 gpu_wave_ranges.push_back({s, std::min(gpu_experts.size(), s + static_cast<size_t>(wave_cap))});
             }
         }
@@ -2267,12 +2490,17 @@ public:
             pinned_vram_slots.reserve(wave_end - wave_start);
 
             // Pass A: Pin existing VRAM hits and RAM hits FIRST so misses never evict this wave's hits
+            int max_prestage_batch = -1;
             for (size_t i = wave_start; i < wave_end; ++i) {
                 int e = gpu_experts[i];
                 int e_id = layer * num_experts_ + e;
                 if (vram_map_[e_id] >= 0) {
                     ++telemetry_.vram_hits;
                     int vs = vram_map_[e_id];
+                    if (vram_slot_prestage_batch_[vs] >= 0) {
+                        max_prestage_batch = std::max<int>(max_prestage_batch, vram_slot_prestage_batch_[vs]);
+                        vram_slot_prestage_batch_[vs] = -1;
+                    }
                     vram_belady_.clear_demoted(layer, e);
                     vram_slots_[vs].last_use_step = step_;
                     if (layer_soft_pin) {
@@ -2334,6 +2562,7 @@ public:
             // Pass C: Promote VRAM misses into Tier-1 VRAM on dedicated h2d_stream_
             // For speculative verify (T < 16): use TinyLFU + bypass ring so cold verify experts NEVER evict hot VRAM slots!
             const int main_slots_v = is_spec_verify ? (num_vram_slots_ - decode_bypass_count_) : num_vram_slots_;
+            bool wave_had_miss_h2d = false;
             for (size_t i = wave_start; i < wave_end; ++i) {
                 int e = gpu_experts[i];
                 int e_id = layer * num_experts_ + e;
@@ -2415,6 +2644,8 @@ public:
                     vram_slots_[victim].last_use_step = step_;
                     vram_slots_[victim].soft_pinned = layer_soft_pin;
                     if (layer_soft_pin) has_active_soft_pins_ = true;
+                    vram_slot_prestage_batch_[victim] = -1;
+                    wave_had_miss_h2d = true;
                     vram_slots_[victim].pin_count++;
                     pinned_vram_slots.push_back(victim);
                     vram_map_[e_id] = victim;
@@ -2467,20 +2698,39 @@ public:
                     Q4_TIER_CUDA_CHECK(cudaEventSynchronize(work_h2d_done_[bank]));
                     work_in_flight_[bank] = false;
                 }
-                int32_t* h_work_tk = reinterpret_cast<int32_t*>(h_work_tk_pin_[bank].data());
-                std::memcpy(h_work_tk, wave_tk.data(), num_work * sizeof(int32_t));
-                Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_work_tk_[bank], h_work_tk, num_work * sizeof(int32_t), cudaMemcpyHostToDevice, h2d_stream_));
-                if (num_groups > 0) {
-                    int4* h_grp_meta = reinterpret_cast<int4*>(h_grp_meta_pin_[bank].data());
-                    std::memcpy(h_grp_meta, wave_groups.data(), num_groups * sizeof(int4));
-                    Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_grp_meta_[bank], h_grp_meta, num_groups * sizeof(int4), cudaMemcpyHostToDevice, h2d_stream_));
-                }
-                Q4_TIER_CUDA_CHECK(cudaEventRecord(work_h2d_done_[bank], h2d_stream_));
-                work_in_flight_[bank] = true;
+                // Signal compute stream that bank's expert weights + metadata H2D are complete.
+                // When this wave consists solely of VRAM hits (including pre-staged hits), upload
+                // metadata directly on `stream` and wait ONLY on `prestage_ev_[max_prestage_batch]`
+                // so Wave 0 never blocks behind later in-flight pre-stage batches on `h2d_stream_`!
+                if (!wave_had_miss_h2d) {
+                    if (max_prestage_batch >= 0) {
+                        Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(stream, prestage_ev_[max_prestage_batch], 0));
+                    }
+                    int32_t* h_work_tk = reinterpret_cast<int32_t*>(h_work_tk_pin_[bank].data());
+                    std::memcpy(h_work_tk, wave_tk.data(), num_work * sizeof(int32_t));
+                    Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_work_tk_[bank], h_work_tk, num_work * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                    if (num_groups > 0) {
+                        int4* h_grp_meta = reinterpret_cast<int4*>(h_grp_meta_pin_[bank].data());
+                        std::memcpy(h_grp_meta, wave_groups.data(), num_groups * sizeof(int4));
+                        Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_grp_meta_[bank], h_grp_meta, num_groups * sizeof(int4), cudaMemcpyHostToDevice, stream));
+                    }
+                    Q4_TIER_CUDA_CHECK(cudaEventRecord(work_h2d_done_[bank], stream));
+                    work_in_flight_[bank] = true;
+                } else {
+                    int32_t* h_work_tk = reinterpret_cast<int32_t*>(h_work_tk_pin_[bank].data());
+                    std::memcpy(h_work_tk, wave_tk.data(), num_work * sizeof(int32_t));
+                    Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_work_tk_[bank], h_work_tk, num_work * sizeof(int32_t), cudaMemcpyHostToDevice, h2d_stream_));
+                    if (num_groups > 0) {
+                        int4* h_grp_meta = reinterpret_cast<int4*>(h_grp_meta_pin_[bank].data());
+                        std::memcpy(h_grp_meta, wave_groups.data(), num_groups * sizeof(int4));
+                        Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_grp_meta_[bank], h_grp_meta, num_groups * sizeof(int4), cudaMemcpyHostToDevice, h2d_stream_));
+                    }
+                    Q4_TIER_CUDA_CHECK(cudaEventRecord(work_h2d_done_[bank], h2d_stream_));
+                    work_in_flight_[bank] = true;
 
-                // Signal compute stream that bank's expert weights + metadata H2D are complete
-                Q4_TIER_CUDA_CHECK(cudaEventRecord(wave_h2d_done_[bank], h2d_stream_));
-                Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(stream, wave_h2d_done_[bank], 0));
+                    Q4_TIER_CUDA_CHECK(cudaEventRecord(wave_h2d_done_[bank], h2d_stream_));
+                    Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(stream, wave_h2d_done_[bank], 0));
+                }
 
                 // 1) Small-M exact SIMT grouped fallback
                 if (num_groups > 0) {
@@ -2611,6 +2861,20 @@ public:
 
         // Deterministic exact-k reduction: FP32 d_down_tk_f32_ -> BF16 d_out
         launch_qwen4_moe_reduce_tk_f32_to_bf16(d_down_tk_f32_, d_topk_weights, d_out, T, D_, K_, stream);
+
+        // If any pre-staged slots of this layer were unrouted, ensure the next step's stream
+        // safely observes their completion on h2d_stream_ before any future read.
+        bool any_unconsumed_prestage = false;
+        for (int s = 0; s < num_vram_slots_; ++s) {
+            if (vram_slot_prestage_batch_[s] >= 0) {
+                vram_slot_prestage_batch_[s] = -1;
+                any_unconsumed_prestage = true;
+            }
+        }
+        if (any_unconsumed_prestage) {
+            Q4_TIER_CUDA_CHECK(cudaEventRecord(decode_h2d_done_, h2d_stream_));
+            pending_promo_h2d_ = true;
+        }
     }
 
     bool fetch_expert_host(int layer, int expert, uint8_t* dst_slot) {

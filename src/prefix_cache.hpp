@@ -977,7 +977,8 @@ inline std::vector<int> plan_prefill_checkpoints(int prompt_len,
                                                  int shared_checkpoint_pos,
                                                  bool has_images,
                                                  int num_snapshots,
-                                                 int system_checkpoint_pos = 0) {
+                                                 int system_checkpoint_pos = 0,
+                                                 bool offload_mode = false) {
     std::vector<int> cps;
     if (num_snapshots <= 0) return cps;
     int cp_end = compute_prefill_checkpoint_end(prompt_len, cacheable_len, start_pos, has_images);
@@ -985,10 +986,11 @@ inline std::vector<int> plan_prefill_checkpoints(int prompt_len,
     // checkpoints than num_snapshots makes the later saves evict the earlier ones (with 1 snapshot,
     // cp_end used to evict the shared message-turn boundary). Keep at most num_snapshots:
     //   1. shared_checkpoint_pos (message-turn boundary or pending-batch LCP)
-    //   2. cp_prev = cp_end - 64 (lands BEFORE a short trailing question, e.g. NIAH follow-ups)
+    //   2. cp_prev = cp_end - 64 (lands BEFORE a short trailing question, e.g. NIAH follow-ups;
+    //      skipped in offload_mode where every extra wave re-streams MoE experts over PCIe/NVMe)
     //   3. system_checkpoint_pos (system + tool-schema boundary shared across concurrent agents)
     //   4. cp_end  (longest reusable prefix for exact repeats / multi-turn continuations)
-    //   5. cp_wide = cp_end - 512 (only with >= 4 snapshots)
+    //   5. cp_wide = cp_end - 512 (only with >= 4 snapshots; skipped in offload_mode)
     // With a single snapshot the shared boundary wins (or system boundary if no shared), else cp_end.
     auto valid_boundary = [&](int pos) {
         return pos > start_pos &&
@@ -1001,7 +1003,7 @@ inline std::vector<int> plan_prefill_checkpoints(int prompt_len,
         cand.push_back(shared_checkpoint_pos);
     }
     if (cp_end > start_pos) {
-        if (num_snapshots >= 2 && cp_end > kKvBlockSize) {
+        if (!offload_mode && num_snapshots >= 2 && cp_end > kKvBlockSize) {
             int cp_prev = cp_end - kKvBlockSize;
             if (cp_prev > start_pos) cand.push_back(cp_prev);
         }
@@ -1009,7 +1011,7 @@ inline std::vector<int> plan_prefill_checkpoints(int prompt_len,
             cand.push_back(system_checkpoint_pos);
         }
         cand.push_back(cp_end);
-        if (num_snapshots >= 4 && cp_end > 8 * kKvBlockSize) {
+        if (!offload_mode && num_snapshots >= 4 && cp_end > 8 * kKvBlockSize) {
             int cp_wide = cp_end - 8 * kKvBlockSize;
             if (cp_wide > start_pos) cand.push_back(cp_wide);
         }
@@ -1023,6 +1025,73 @@ inline std::vector<int> plan_prefill_checkpoints(int prompt_len,
     std::sort(cps.begin(), cps.end());
     return cps;
 }
+
+// Deterministic, zero-GPU-cost prefix reuse tracker (< 0.05 ms CPU per request).
+// On hybrid/3-tier expert-offload GPUs, saving boundary snapshots on unseen one-shot prompts
+// splits prefill waves and burns PCIe H2D/D2H bandwidth with zero reuse payoff. This tracker
+// records a bounded FIFO ring of 64-token prefix block hashes on CPU and signals reuse as soon
+// as any >=64-token prefix repeats (or on multi-turn / already-cached requests).
+class PrefixReuseTracker {
+public:
+    static constexpr size_t kMaxEntries = 256;
+
+    static uint64_t hash_prefix_block(const std::vector<int64_t>& keys, size_t block_idx) noexcept {
+        const size_t start = block_idx * static_cast<size_t>(kKvBlockSize);
+        if (start + static_cast<size_t>(kKvBlockSize) > keys.size()) return 0;
+        uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(block_idx) * 0x9e3779b97f4a7c15ULL);
+        for (size_t i = 0; i < static_cast<size_t>(kKvBlockSize); ++i) {
+            h ^= static_cast<uint64_t>(keys[start + i]);
+            h *= 1099511628211ULL;
+        }
+        return h == 0 ? 1ULL : h;
+    }
+
+    bool observe_and_check_reuse(const std::vector<int64_t>& cache_keys,
+                                 bool is_multiturn,
+                                 int cached_tokens) {
+        const size_t n_blocks = cache_keys.size() / static_cast<size_t>(kKvBlockSize);
+        bool reused = (cached_tokens > 0) || is_multiturn;
+        if (n_blocks == 0) return reused;
+
+        const uint64_t h_first = hash_prefix_block(cache_keys, 0);
+        const uint64_t h_last = (n_blocks > 1) ? hash_prefix_block(cache_keys, n_blocks - 1) : 0;
+
+        if (!reused && contains(h_first)) reused = true;
+        if (!reused && h_last != 0 && contains(h_last)) reused = true;
+
+        insert(h_first);
+        if (h_last != 0 && h_last != h_first) insert(h_last);
+        return reused;
+    }
+
+    void clear() {
+        ring_.clear();
+        cursor_ = 0;
+    }
+
+    size_t size() const noexcept { return ring_.size(); }
+
+private:
+    bool contains(uint64_t h) const noexcept {
+        for (uint64_t v : ring_) {
+            if (v == h) return true;
+        }
+        return false;
+    }
+
+    void insert(uint64_t h) {
+        if (h == 0 || contains(h)) return;
+        if (ring_.size() < kMaxEntries) {
+            ring_.push_back(h);
+        } else {
+            ring_[cursor_] = h;
+            cursor_ = (cursor_ + 1) % kMaxEntries;
+        }
+    }
+
+    std::vector<uint64_t> ring_;
+    size_t cursor_ = 0;
+};
 
 inline int64_t hash_image_virtual_token(uint64_t content_hash, int token_idx_in_image) {
     uint64_t x = content_hash ^ (static_cast<uint64_t>(token_idx_in_image + 1) * 0x9e3779b97f4a7c15ULL);

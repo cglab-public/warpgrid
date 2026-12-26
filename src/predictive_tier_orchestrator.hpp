@@ -180,6 +180,23 @@ public:
         if (out_was_demoted) *out_was_demoted = false;
         if (num_slots <= 0) return -1;
 
+        // Fast path: when no lookahead pins or demoted entries exist (e.g. prefetch_depth == 0),
+        // perform a single O(num_slots) pass with zero hash lookups.
+        if (pins_.empty() && demoted_.empty()) {
+            int best = -1;
+            uint64_t best_rank = std::numeric_limits<uint64_t>::max();
+            for (int i = 0; i < num_slots; ++i) {
+                if (is_ineligible(i)) continue;
+                if (!is_occupied(i)) return i;
+                const uint64_t r = rank_of_slot(i);
+                if (best < 0 || r < best_rank) {
+                    best = i;
+                    best_rank = r;
+                }
+            }
+            return best;
+        }
+
         auto slot_is_pinned = [&](int i) noexcept -> bool {
             auto [l, e] = key_of_slot(i);
             return (l >= 0 && e >= 0) && is_pinned(l, e, current_step);
