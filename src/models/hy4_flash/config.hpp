@@ -201,6 +201,36 @@ struct Hy4FlashConfig {
         return (aligned < max_seq_len) ? aligned : max_seq_len;
     }
 
+    /** Returns the maximum trailing cached tokens that can be truncated in place without reading overwritten ring slots. */
+    int inplace_max_truncate_for(int max_seq_len, int max_chunk) const noexcept {
+        if (max_seq_len <= 0) return 0;
+        int limit = max_seq_len;
+        bool has_swa = false;
+        for (int l = 0; l < num_hidden_layers; ++l) {
+            if (is_swa_layer(l)) {
+                has_swa = true;
+                break;
+            }
+        }
+        if (has_swa && sliding_window > 0) {
+            const int margin = (max_chunk > 1024) ? max_chunk : 1024;
+            const int ring_cap = sliding_window + margin;
+            if (ring_cap < max_seq_len) {
+                const int swa_slack = ring_cap - sliding_window;
+                if (swa_slack < limit) limit = swa_slack;
+            }
+        }
+        if (use_compressed_indexer) {
+            const int ratio = (compressed_indexer_compress_ratio > 0) ? compressed_indexer_compress_ratio : 4;
+            const int idx_cap = idx_token_k_capacity(max_seq_len, max_chunk);
+            if (idx_cap < max_seq_len) {
+                const int idx_slack = (idx_cap > ratio - 1) ? (idx_cap - (ratio - 1)) : 0;
+                if (idx_slack < limit) limit = idx_slack;
+            }
+        }
+        return limit;
+    }
+
     /** Returns total KV + IndexPool cache bytes allocated per slot across all layers. */
     size_t kv_cache_bytes_per_slot(int max_seq_len, int max_chunk, bool fp8_full_kv) const noexcept {
         if (max_seq_len <= 0) return 0u;

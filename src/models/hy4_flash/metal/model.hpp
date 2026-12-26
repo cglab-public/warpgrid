@@ -88,7 +88,9 @@ public:
     bool ssd_only_snapshots() const noexcept { return false; }
     bool snapshots_include_dspark() const noexcept { return false; }
     bool supports_ragged_prefill() const noexcept { return false; }
-    int inplace_prefix_max_truncate() const noexcept { return 0; }
+    int inplace_prefix_max_truncate() const noexcept {
+        return cfg.inplace_max_truncate_for(max_seq_len, max_chunk);
+    }
     int dspark_swa_window() const noexcept { return 0; }
     int dspark_kv_capacity() const noexcept { return 0; }
     int prefill_mega_chunk_size() const noexcept { return max_chunk; }

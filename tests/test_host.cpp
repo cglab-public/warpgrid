@@ -136,6 +136,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/muse_glimmer/sampled_dispatch_policy.hpp"
 #if defined(WARPGRID_METAL)
 #include "models/muse_glimmer/metal/model.hpp"
+#include "models/hy4_flash/metal/model.hpp"
 #endif
 #include "dflash2/config.hpp"
 #include "models/nemochonk/config.hpp"
@@ -18732,6 +18733,7 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_compressed_tensors_dequant", test_hy4_flash_compressed_tensors_dequant);
     run_test("hy4_flash_swa_ring_capacity_and_memory_budget", test_hy4_flash_swa_ring_capacity_and_memory_budget);
     run_test("hy4_flash_swa_ring_indexing_and_rollback_parity", test_hy4_flash_swa_ring_indexing_and_rollback_parity);
+    run_test("hy4_flash_inplace_prefix_max_truncate_bounds", test_hy4_flash_inplace_prefix_max_truncate_bounds);
     run_test("hy4_flash_fp8_kv_quant_and_attention_parity", test_hy4_flash_fp8_kv_quant_and_attention_parity);
     run_test("hy4_flash_dfly_config_parse_and_validate", test_hy4_flash_dfly_config_parse_and_validate);
     run_test("hy4_flash_dfly_mtp_fusion_and_query_block", test_hy4_flash_dfly_mtp_fusion_and_query_block);
@@ -34751,6 +34753,142 @@ int main(int argc, char** argv) {
         EXPECT_EQ(mg_cfg.sliding_kv_cap_for(32768, 16384), 18432);
         EXPECT_EQ(mg_cfg.inplace_max_truncate_for(32768, 16384), 16384);
         EXPECT_EQ(ink::MuseGlimmerConfig::dflash2_kv_cap_for(2048), 10240);
+    });
+    run_test("hy4_flash_inplace_prefix_rollback_server_and_state_contract", []() {
+#if defined(WARPGRID_METAL)
+        auto check_traits = []<typename M>() {
+            constexpr bool has_inplace_trunc = requires(const M& m) {
+                { m.inplace_prefix_max_truncate() } -> std::convertible_to<int>;
+            };
+            EXPECT_TRUE(has_inplace_trunc);
+        };
+        check_traits.template operator()<ink::Hy4FlashModel>();
+#endif
+        struct Hy4InplaceServerModel : cov::ScriptedModel {
+            ink::Hy4FlashConfig hy4_cfg;
+            std::vector<int> first_prefill_starts;
+            std::vector<int32_t> slot_history;
+            std::vector<bool> dspark_committed;
+            int max_chunk = 1024;
+            bool next_req_new = true;
+            bool saw_commit = false;
+
+            int inplace_prefix_max_truncate() const {
+                return hy4_cfg.inplace_max_truncate_for(max_seq_len, max_chunk);
+            }
+            int max_dspark_slots() const { return max_slots; }
+            int dspark_swa_window() const { return 0; }
+            int dspark_kv_capacity() const { return 0; }
+            void set_slot_block_table(int, const int32_t*, int) {}
+            void commit_dspark_context(int, int, int = 0, int = 0) { saw_commit = true; }
+            void reset_cache(int = 0) { slot_history.clear(); }
+
+            int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int = 0) {
+                if (next_req_new) {
+                    first_prefill_starts.push_back(start_pos);
+                    next_req_new = false;
+                }
+                ink::hy4_flash_batch::record_tokens(slot_history, h_tokens, T, start_pos, hy4_cfg.engram_pad_id);
+                return 7;
+            }
+
+            void draft_tokens(int32_t, int, int k, int32_t* h_out_drafts, int = 0,
+                              const ink::DFlash2SelectParams* = nullptr, ink::DraftTokenDist* = nullptr) {
+                for (int i = 0; i < k; ++i) h_out_drafts[i] = 7;
+            }
+
+            void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int = 0) {
+                ink::hy4_flash_batch::record_tokens(slot_history, h_tokens, T, start_pos, hy4_cfg.engram_pad_id);
+                for (int i = 0; i < T; ++i) h_out_tokens[i] = (i == T - 1) ? 2 : 7;
+                dspark_committed.push_back(saw_commit);
+                saw_commit = false;
+                next_req_new = true;
+            }
+        };
+
+        auto& fx = cov::server_fixture();
+        auto* hm = new Hy4InplaceServerModel();
+        hm->cfg = fx.model->cfg;
+        hm->cfg.sliding_window_size = 512;
+        hm->hy4_cfg.sliding_window = 512;
+        hm->hy4_cfg.sliding_window_size = 512;
+        hm->max_slots = 1;
+        hm->num_snapshots = 0;
+        hm->max_seq_len = 262144;
+        hm->num_kv_blocks = std::max(1, ((hm->max_seq_len + ink::kKvBlockSize - 1) / ink::kKvBlockSize) * hm->max_slots);
+        hm->max_batch_tokens = 1024;
+        hm->draft_k = 4;
+
+        const int port = cov::start_server<Hy4InplaceServerModel>([&](int p) {
+            return new ink::OpenAIServer<Hy4InplaceServerModel>(*hm, *fx.tok, "hy4-inplace-test", p);
+        });
+        EXPECT_TRUE(port > 0);
+
+        std::string shared_doc(1300, 'a');
+        std::string body1 = R"({"model":"hy4-inplace-test","max_tokens":6,"temperature":0,"messages":[{"role":"user","content":")" + shared_doc + R"( <think>reasoning tail</think> answer1"}]})";
+        std::string body2 = R"({"model":"hy4-inplace-test","max_tokens":6,"temperature":0,"messages":[{"role":"user","content":")" + shared_doc + R"( answer1"},{"role":"user","content":"turn2"}]})";
+        std::string body3 = R"({"model":"hy4-inplace-test","max_tokens":6,"temperature":0,"messages":[{"role":"user","content":"completely different prefix without shared doc"}]})";
+
+        auto r1 = cov::http_req(port, "POST", "/v1/chat/completions", body1);
+        EXPECT_EQ(r1.status, 200);
+        auto r2 = cov::http_req(port, "POST", "/v1/chat/completions", body2);
+        EXPECT_EQ(r2.status, 200);
+        auto r3 = cov::http_req(port, "POST", "/v1/chat/completions", body3);
+        EXPECT_EQ(r3.status, 200);
+
+        EXPECT_EQ((int)hm->first_prefill_starts.size(), 3);
+        EXPECT_EQ(hm->first_prefill_starts[0], 0);
+        EXPECT_TRUE(hm->first_prefill_starts[1] > 1200);
+        EXPECT_EQ(hm->first_prefill_starts[2], 0);
+        EXPECT_EQ((int)hm->dspark_committed.size(), 3);
+        EXPECT_TRUE(hm->dspark_committed[0]);
+        EXPECT_TRUE(hm->dspark_committed[1]);
+        EXPECT_TRUE(hm->dspark_committed[2]);
+
+        std::vector<int64_t> cached_toks(3000);
+        for (int i = 0; i < 3000; ++i) cached_toks[i] = 100 + i;
+        std::vector<int64_t> rolled_within = cached_toks;
+        rolled_within.resize(2950);
+        for (int i = 0; i < 80; ++i) rolled_within.push_back(9000 + i);
+        EXPECT_EQ(ink::match_inplace_slot_prefix_lcp(cached_toks, rolled_within, 1024), 2950);
+
+        std::vector<int64_t> rolled_beyond = cached_toks;
+        rolled_beyond.resize(1900);
+        for (int i = 0; i < 80; ++i) rolled_beyond.push_back(9000 + i);
+        EXPECT_EQ(ink::match_inplace_slot_prefix_lcp(cached_toks, rolled_beyond, 1024), 0);
+
+        std::vector<int32_t> tok_map(64);
+        for (int i = 0; i < 64; ++i) tok_map[i] = i;
+        const int64_t mults[3] = {1, 3, 5};
+        const int64_t primes[2] = {97, 101};
+        const int64_t offsets[2] = {0, 97};
+        ink::hy4_flash_batch::EngramHashSpec spec{tok_map.data(), 64, 0, 0, mults, primes, offsets, 3, 1};
+        std::vector<int32_t> full_hist = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        std::vector<int32_t> new_tail = {20, 21, 22};
+        std::vector<int32_t> rolled_hist = full_hist;
+        ink::hy4_flash_batch::record_tokens(rolled_hist, new_tail.data(), 3, 5, 0);
+        std::vector<int32_t> cold_hist = {1, 2, 3, 4, 5, 20, 21, 22};
+        std::vector<int32_t> scratch_a, scratch_b;
+        std::vector<int32_t> h_rolled(3 * spec.heads()), h_cold(3 * spec.heads());
+        ink::hy4_flash_batch::engram_row_hashes(rolled_hist, 5, 3, spec, scratch_a, h_rolled.data());
+        ink::hy4_flash_batch::engram_row_hashes(cold_hist, 5, 3, spec, scratch_b, h_cold.data());
+        EXPECT_TRUE(h_rolled == h_cold);
+
+        const int R = 4;
+        const int idx_cap = hm->hy4_cfg.idx_token_k_capacity(262144, 1024);
+        const int hwm = 3000;
+        const int lcp = 2997;
+        const int group_first = (lcp / R) * R;
+        EXPECT_TRUE(hwm - lcp <= hm->hy4_cfg.inplace_max_truncate_for(262144, 1024));
+        EXPECT_TRUE(hwm - group_first <= idx_cap);
+        std::vector<int> ring(static_cast<size_t>(idx_cap), -1);
+        for (int p = 0; p < hwm; ++p) ring[static_cast<size_t>(p % idx_cap)] = p;
+        EXPECT_EQ(ring[static_cast<size_t>(group_first % idx_cap)], group_first);
+        for (int p = lcp; p < group_first + R; ++p) ring[static_cast<size_t>(p % idx_cap)] = 10000 + p;
+        EXPECT_EQ(ring[static_cast<size_t>(group_first % idx_cap)], group_first);
+        for (int p = lcp; p < group_first + R; ++p) {
+            EXPECT_EQ(ring[static_cast<size_t>(p % idx_cap)], 10000 + p);
+        }
     });
     run_test("dflash2_select_path_hot_host_remaps_and_samples", []() {
         auto f32_to_bf16 = [](float f) -> uint16_t {
