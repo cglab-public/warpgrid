@@ -3387,6 +3387,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     }
     paged_kv = (num_kv_blocks > 0 && num_snapshots > 0);
     if (paged_kv) {
+        // One extra entry per slot so the last block never needs an in-range sentinel.
         d_block_tables_stride = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize + 1;
         d_block_tables = reinterpret_cast<int32_t*>(
             gpu_alloc((size_t)max_slots * (size_t)d_block_tables_stride * sizeof(int32_t)));
@@ -3753,17 +3754,19 @@ void NemoChonkModel::execute_set_slot_block_table_local(int slot_id, const int32
         sl.block_table.clear();
     }
     if (paged_kv && d_block_tables) {
+        if (blocks && num_blocks > d_block_tables_stride) {
+            throw std::runtime_error("NemoChonk slot block table exceeds device table stride");
+        }
         int32_t* dst = d_block_tables + (size_t)slot_id * (size_t)d_block_tables_stride;
         nc_cuda_check(cudaMemsetAsync(dst, 0xFF, (size_t)d_block_tables_stride * sizeof(int32_t), stream),
                       "slot_block_table_clear");
         if (blocks && num_blocks > 0) {
             const int n = std::min(num_blocks, d_block_tables_stride);
-            if (num_blocks > d_block_tables_stride) {
-                throw std::runtime_error("NemoChonk slot block table exceeds device table stride");
-            }
             nc_cuda_check(cudaMemcpyAsync(dst, blocks, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
                           "slot_block_table_h2d");
         }
+        // blocks is caller-owned host memory and may be reused right after this call, so the
+        // H2D copy has to complete before returning; tables only change on growth/reset.
         nc_cuda_check(cudaStreamSynchronize(stream), "slot_block_table_sync");
     }
 }
