@@ -367,6 +367,61 @@ __global__ void store_ring_kv_batch_kernel(
     v_cache_base[dst] = v_in[idx];
 }
 
+__device__ __forceinline__ int64_t df2_paged_row_offset(
+    const int32_t* block_table, int pos, int block_size, int kv_stride) {
+    if (!block_table || pos < 0 || block_size <= 0) __trap();
+    const int phys = block_table[pos / block_size];
+    if (phys < 0) __trap();
+    return (((int64_t)phys * (int64_t)block_size) + (int64_t)(pos % block_size)) * (int64_t)kv_stride;
+}
+
+__global__ void store_paged_kv_kernel(
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    __nv_bfloat16* __restrict__ k_pool,
+    __nv_bfloat16* __restrict__ v_pool,
+    const int32_t* __restrict__ block_table,
+    int T,
+    int start_pos,
+    int block_size,
+    int kv_dim) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * kv_dim) return;
+    const int t = idx / kv_dim;
+    const int d = idx % kv_dim;
+    const int64_t row = df2_paged_row_offset(block_table, start_pos + t, block_size, kv_dim);
+    k_pool[row + d] = k_in[idx];
+    v_pool[row + d] = v_in[idx];
+}
+
+__global__ void store_paged_kv_batch_kernel(
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    __nv_bfloat16* __restrict__ k_pool_base,
+    __nv_bfloat16* __restrict__ v_pool_base,
+    const int32_t* __restrict__ block_tables,
+    int block_table_stride,
+    const int32_t* __restrict__ d_pos_arr,
+    const int32_t* __restrict__ d_slot_arr,
+    int T,
+    int block_size,
+    int kv_dim) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * kv_dim) return;
+    const int t = idx / kv_dim;
+    const int d = idx % kv_dim;
+    const int slot = d_slot_arr[t];
+    if (slot < 0) return;
+    const int32_t* bt = block_tables + (int64_t)slot * (int64_t)block_table_stride;
+    const int pos = d_pos_arr[t];
+    if (pos < 0 || block_size <= 0) __trap();
+    const int phys = bt[pos / block_size];
+    if (phys < 0) __trap();
+    const int64_t row = (((int64_t)phys * (int64_t)block_size) + (int64_t)(pos % block_size)) * (int64_t)kv_dim;
+    k_pool_base[row + d] = k_in[idx];
+    v_pool_base[row + d] = v_in[idx];
+}
+
 __global__ void grouped_dyn_conv_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ base_k,
@@ -407,7 +462,9 @@ __global__ void block_attn_kernel(
     int window_size,
     int n_heads,
     int n_kv_heads,
-    int head_dim) {
+    int head_dim,
+    const int32_t* __restrict__ block_table,
+    int kv_block_size) {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     if (h >= n_heads || t >= blk) return;
@@ -415,7 +472,7 @@ __global__ void block_attn_kernel(
     const int apos = *d_anchor_pos;
     const int q_pos = apos + t;
     int c_start = (window_size > 0 && q_pos + 1 > window_size) ? (q_pos + 1 - window_size) : 0;
-    if (apos > cap && apos - cap > c_start) c_start = apos - cap;
+    if (!block_table && apos > cap && apos - cap > c_start) c_start = apos - cap;
     const int c_end = apos;
     const float inv_sqrt_d = rsqrtf((float)head_dim);
     const int d = threadIdx.x;
@@ -429,9 +486,11 @@ __global__ void block_attn_kernel(
     const int kv_stride = n_kv_heads * head_dim;
 
     for (int kp = c_start; kp < c_end; ++kp) {
-        const int slot = kp % cap;
-        const __nv_bfloat16* kp_ptr = k_cache + (int64_t)slot * kv_stride + kv_h * head_dim;
-        const __nv_bfloat16* vp_ptr = v_cache + (int64_t)slot * kv_stride + kv_h * head_dim;
+        const int64_t row = block_table
+            ? df2_paged_row_offset(block_table, kp, kv_block_size, kv_stride)
+            : (int64_t)(kp % cap) * kv_stride;
+        const __nv_bfloat16* kp_ptr = k_cache + row + kv_h * head_dim;
+        const __nv_bfloat16* vp_ptr = v_cache + row + kv_h * head_dim;
         const float kv = (d < head_dim) ? __bfloat162float(kp_ptr[d]) : 0.0f;
         const float vv = (d < head_dim) ? __bfloat162float(vp_ptr[d]) : 0.0f;
         const float dot = df2_block_sum(qv * kv, smem) * inv_sqrt_d;
@@ -476,7 +535,9 @@ __global__ void block_attn_splitk_kernel(
     int n_heads,
     int n_kv_heads,
     int head_dim,
-    int num_splits) {
+    int num_splits,
+    const int32_t* __restrict__ block_table,
+    int kv_block_size) {
     const int kv_h = blockIdx.x;
     const int sp = blockIdx.y;
     const int t_base = blockIdx.z * 4;
@@ -492,7 +553,7 @@ __global__ void block_attn_splitk_kernel(
     const int apos = *d_anchor_pos;
     const int q_pos_min = apos + t_base;
     int c_min = (window_size > 0 && q_pos_min + 1 > window_size) ? (q_pos_min + 1 - window_size) : 0;
-    if (apos > cap && apos - cap > c_min) c_min = apos - cap;
+    if (!block_table && apos > cap && apos - cap > c_min) c_min = apos - cap;
     const int c_end = apos;
     const int total_ctx = (c_end > c_min) ? (c_end - c_min) : 0;
     const int chunk = (total_ctx + num_splits - 1) / num_splits;
@@ -503,7 +564,7 @@ __global__ void block_attn_splitk_kernel(
     if (t < blk) {
         const int q_pos_t = apos + t;
         c_start_t = (window_size > 0 && q_pos_t + 1 > window_size) ? (q_pos_t + 1 - window_size) : 0;
-        if (apos > cap && apos - cap > c_start_t) c_start_t = apos - cap;
+        if (!block_table && apos > cap && apos - cap > c_start_t) c_start_t = apos - cap;
     }
 
     __shared__ __nv_bfloat16 s_k[4 * 128];
@@ -531,14 +592,15 @@ __global__ void block_attn_splitk_kernel(
             }
         }
 
-        int slot = (s_beg < s_end) ? (s_beg % cap) : 0;
         for (int kp_tile = s_beg; kp_tile < s_end; kp_tile += 4) {
             const int n_tile = (s_end - kp_tile < 4) ? (s_end - kp_tile) : 4;
             if (wid < n_tile) {
-                int r_slot = slot + wid;
-                if (r_slot >= cap) r_slot -= cap;
-                const __nv_bfloat16* kp_ptr = k_cache + (int64_t)r_slot * kv_stride + kv_h * head_dim;
-                const __nv_bfloat16* vp_ptr = v_cache + (int64_t)r_slot * kv_stride + kv_h * head_dim;
+                const int kp_row = kp_tile + wid;
+                const int64_t row = block_table
+                    ? df2_paged_row_offset(block_table, kp_row, kv_block_size, kv_stride)
+                    : (int64_t)(kp_row % cap) * kv_stride;
+                const __nv_bfloat16* kp_ptr = k_cache + row + kv_h * head_dim;
+                const __nv_bfloat16* vp_ptr = v_cache + row + kv_h * head_dim;
                 const int off = wid * 128;
                 s_k[off + lane] = kp_ptr[lane];
                 s_k[off + lane + 32] = kp_ptr[lane + 32];
@@ -549,8 +611,6 @@ __global__ void block_attn_splitk_kernel(
                 s_v[off + lane + 64] = vp_ptr[lane + 64];
                 s_v[off + lane + 96] = vp_ptr[lane + 96];
             }
-            slot += n_tile;
-            if (slot >= cap) slot -= cap;
             __syncthreads();
 
             if (t < blk) {
@@ -1725,6 +1785,41 @@ void launch_store_ring_kv_batch(
         k_in, v_in, k_cache_base, v_cache_base, d_pos_arr, d_slot_arr, T, cap, kv_dim);
 }
 
+void launch_store_paged_kv(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    __nv_bfloat16* k_pool,
+    __nv_bfloat16* v_pool,
+    const int32_t* block_table,
+    int T,
+    int start_pos,
+    int block_size,
+    int kv_dim,
+    cudaStream_t stream) {
+    const int n = T * kv_dim;
+    store_paged_kv_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+        k_in, v_in, k_pool, v_pool, block_table, T, start_pos, block_size, kv_dim);
+}
+
+void launch_store_paged_kv_batch(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    __nv_bfloat16* k_pool_base,
+    __nv_bfloat16* v_pool_base,
+    const int32_t* block_tables,
+    int block_table_stride,
+    const int32_t* d_pos_arr,
+    const int32_t* d_slot_arr,
+    int T,
+    int block_size,
+    int kv_dim,
+    cudaStream_t stream) {
+    const int n = T * kv_dim;
+    store_paged_kv_batch_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+        k_in, v_in, k_pool_base, v_pool_base, block_tables, block_table_stride,
+        d_pos_arr, d_slot_arr, T, block_size, kv_dim);
+}
+
 void launch_grouped_dyn_conv(
     const __nv_bfloat16* x,
     const __nv_bfloat16* base_k,
@@ -1754,10 +1849,12 @@ void launch_block_attn(
     int n_heads,
     int n_kv_heads,
     int head_dim,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int32_t* block_table,
+    int kv_block_size) {
     block_attn_kernel<<<dim3(n_heads, blk), head_dim, 0, stream>>>(
         q_blk, k_blk, v_blk, k_cache, v_cache, out, d_anchor_pos,
-        blk, cap, window_size, n_heads, n_kv_heads, head_dim);
+        blk, cap, window_size, n_heads, n_kv_heads, head_dim, block_table, kv_block_size);
 }
 
 void launch_block_attn_splitk(
@@ -1777,16 +1874,18 @@ void launch_block_attn_splitk(
     int n_kv_heads,
     int head_dim,
     int num_splits,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const int32_t* block_table,
+    int kv_block_size) {
     if (head_dim != 128 || num_splits <= 1 || !part_o || !part_ml) {
         launch_block_attn(
             q_blk, k_blk, v_blk, k_cache, v_cache, out, d_anchor_pos,
-            blk, cap, window_size, n_heads, n_kv_heads, head_dim, stream);
+            blk, cap, window_size, n_heads, n_kv_heads, head_dim, stream, block_table, kv_block_size);
         return;
     }
     block_attn_splitk_kernel<<<dim3(n_kv_heads, num_splits, (blk + 3) / 4), 128, 0, stream>>>(
         q_blk, k_cache, v_cache, part_o, part_ml, d_anchor_pos,
-        blk, cap, window_size, n_heads, n_kv_heads, head_dim, num_splits);
+        blk, cap, window_size, n_heads, n_kv_heads, head_dim, num_splits, block_table, kv_block_size);
     block_attn_reduce_kernel<<<dim3(n_heads, blk), 32, 0, stream>>>(
         q_blk, k_blk, v_blk, part_o, part_ml, out,
         blk, n_heads, n_kv_heads, head_dim, num_splits);

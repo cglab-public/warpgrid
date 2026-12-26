@@ -160,6 +160,7 @@ void NemoChonkDFlash2Cuda::load(
     opts.max_graph_block = 16;
     opts.tp_size = tp_size;
     opts.tp_rank = tp_rank;
+    opts.defer_full_attention_caches = true;
 
     DFlash2CudaTargetHooks hooks;
     if (tp_size > 1) {
@@ -370,6 +371,26 @@ void NemoChonkDFlash2Cuda::load(
 
 void NemoChonkDFlash2Cuda::reset_slot(int slot_id) {
     engine.reset_slot(slot_id);
+}
+
+void NemoChonkDFlash2Cuda::allocate_full_attention_caches() {
+    engine.allocate_deferred_full_attention_caches();
+}
+
+void NemoChonkDFlash2Cuda::bind_paged_full_attention(
+    const std::vector<__nv_bfloat16*>& k_pool,
+    const std::vector<__nv_bfloat16*>& v_pool,
+    const int32_t* block_tables,
+    int block_table_stride,
+    int kv_block_size) {
+    engine.bind_paged_full_attention(k_pool, v_pool, block_tables, block_table_stride, kv_block_size);
+}
+
+bool NemoChonkDFlash2Cuda::has_paged_full_attention() const {
+    for (int l = 0; l < engine.cfg.num_layers; ++l) {
+        if (engine.is_paged_layer(l)) return true;
+    }
+    return false;
 }
 
 void NemoChonkDFlash2Cuda::store_context_kv(

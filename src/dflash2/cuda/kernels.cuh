@@ -116,6 +116,32 @@ void launch_store_ring_kv_batch(
     int kv_dim,
     cudaStream_t stream);
 
+void launch_store_paged_kv(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    __nv_bfloat16* k_pool,
+    __nv_bfloat16* v_pool,
+    const int32_t* block_table,
+    int T,
+    int start_pos,
+    int block_size,
+    int kv_dim,
+    cudaStream_t stream);
+
+void launch_store_paged_kv_batch(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    __nv_bfloat16* k_pool_base,
+    __nv_bfloat16* v_pool_base,
+    const int32_t* block_tables,
+    int block_table_stride,
+    const int32_t* d_pos_arr,
+    const int32_t* d_slot_arr,
+    int T,
+    int block_size,
+    int kv_dim,
+    cudaStream_t stream);
+
 void launch_grouped_dyn_conv(
     const __nv_bfloat16* x,
     const __nv_bfloat16* base_k,
@@ -142,7 +168,9 @@ void launch_block_attn(
     int n_heads,
     int n_kv_heads,
     int head_dim,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* block_table = nullptr,
+    int kv_block_size = 64);
 
 inline int select_block_attn_splits(int cap, int window_size, int head_dim) {
     if (head_dim != 128) return 1;
@@ -168,7 +196,9 @@ void launch_block_attn_splitk(
     int n_kv_heads,
     int head_dim,
     int num_splits,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* block_table = nullptr,
+    int kv_block_size = 64);
 
 void launch_swiglu_inplace(
     __nv_bfloat16* gate_out,

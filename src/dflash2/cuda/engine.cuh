@@ -76,6 +76,7 @@ struct DFlash2CudaLoadOptions {
     int default_hot_vocab = 65536;
     int tp_size = 1;
     int tp_rank = 0;
+    bool defer_full_attention_caches = false;
 };
 
 class DFlash2CudaEngine {
@@ -111,6 +112,13 @@ public:
     std::vector<int> layer_kv_cap;
     std::vector<__nv_bfloat16*> k_cache;
     std::vector<__nv_bfloat16*> v_cache;
+    // Optional shared block-table paged KV for full-attention layers.
+    std::vector<__nv_bfloat16*> paged_k_pool;
+    std::vector<__nv_bfloat16*> paged_v_pool;
+    const int32_t* paged_block_tables = nullptr;
+    int paged_block_table_stride = 0;
+    int paged_kv_block_size = 64;
+    bool deferred_full_caches = false;
 
     __nv_bfloat16* d_ctx_cat = nullptr;
     __nv_bfloat16* d_ctx_fc = nullptr;
@@ -162,6 +170,13 @@ public:
     void bf16_linear(const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y, int M, int N, int K);
 
     void load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTargetHooks target_hooks);
+    bool is_paged_layer(int layer) const;
+    void bind_paged_full_attention(const std::vector<__nv_bfloat16*>& k_pool,
+                                   const std::vector<__nv_bfloat16*>& v_pool,
+                                   const int32_t* block_tables,
+                                   int block_table_stride,
+                                   int kv_block_size);
+    void allocate_deferred_full_attention_caches();
     void reset_slot(int slot_id);
     void store_context_kv(const __nv_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
     void store_context_kv_batch(const __nv_bfloat16* aux_taps, int aux_stride,
