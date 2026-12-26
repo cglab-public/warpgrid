@@ -4031,7 +4031,9 @@ public:
         return segs;
     }
 
-    static std::vector<ChatSegment> render_mistral5_chat_segments(const json::Value& req) {
+    static std::vector<ChatSegment> render_mistral5_chat_segments(
+        const json::Value& req,
+        const std::vector<std::pair<int,int>>* image_grids = nullptr) {
         std::vector<ChatSegment> segs;
         auto sp = [&](const std::string& s) {
             if (!s.empty()) segs.push_back({s, true});
@@ -4083,17 +4085,36 @@ public:
             lit(json::dump(req["tools"]));
             sp("[/AVAILABLE_TOOLS]");
         }
+        size_t image_index = 0;
         if (req.contains("messages") && req["messages"].is_array()) {
             for (const auto& m : req["messages"].arr) {
                 if (!m.is_object()) continue;
                 std::string role = m.contains("role") && m["role"].is_string() ? m["role"].as_str() : "";
                 std::string content;
+                std::vector<ChatSegment> user_parts;
                 if (m.contains("content") && m["content"].is_string()) {
                     content = m["content"].as_str();
                 } else if (m.contains("content") && m["content"].is_array()) {
                     for (const auto& part : m["content"].arr) {
-                        if (part.is_object() && part.contains("text") && part["text"].is_string()) {
+                        if (!part.is_object()) continue;
+                        if (part.contains("text") && part["text"].is_string()) {
                             content += part["text"].as_str();
+                            user_parts.push_back({part["text"].as_str(), false});
+                        } else if (part.contains("type") && part["type"].is_string() &&
+                                   (part["type"].as_str() == "image_url" || part["type"].as_str() == "input_image" ||
+                                    part["type"].as_str() == "image")) {
+                            if (image_grids && image_index < image_grids->size()) {
+                                int gh = std::max(1, (*image_grids)[image_index].first);
+                                int gw = std::max(1, (*image_grids)[image_index].second);
+                                for (int r = 0; r < gh; ++r) {
+                                    std::string row;
+                                    for (int c = 0; c < gw; ++c) row += "[IMG]";
+                                    row += "[IMG_BREAK]";
+                                    user_parts.push_back({row, true});
+                                }
+                                user_parts.push_back({"[IMG_END]", true});
+                            }
+                            ++image_index;
                         }
                     }
                 }
@@ -4103,7 +4124,14 @@ public:
                     sp("[/SYSTEM_PROMPT]");
                 } else if (role == "user") {
                     sp("[INST]");
-                    lit(content);
+                    if (user_parts.empty()) {
+                        lit(content);
+                    } else {
+                        for (const auto& seg : user_parts) {
+                            if (seg.allow_special) sp(seg.text);
+                            else lit(seg.text);
+                        }
+                    }
                     sp("[/INST]");
                 } else if (role == "assistant") {
                     if (m.contains("reasoning_content") && m["reasoning_content"].is_string() && !m["reasoning_content"].as_str().empty()) {
@@ -4141,13 +4169,14 @@ public:
         return segs;
     }
 
-    std::vector<int32_t> encode_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) const {
+    std::vector<int32_t> encode_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr,
+                                     const std::vector<std::pair<int,int>>* image_grids = nullptr) const {
         std::vector<int32_t> ids;
         const auto segs = (chat_template == ChatTemplate::Qwen4) ? render_qwen4_chat_segments(req, image_token_counts)
             : (chat_template == ChatTemplate::Ergo) ? render_ergo_chat_segments(req)
             : (chat_template == ChatTemplate::Gemma4) ? render_gemma4_segments(req)
             : (chat_template == ChatTemplate::MuseGlimmer) ? render_muse_glimmer_segments(req)
-            : (chat_template == ChatTemplate::Mistral5) ? render_mistral5_chat_segments(req)
+            : (chat_template == ChatTemplate::Mistral5) ? render_mistral5_chat_segments(req, image_grids)
             : (chat_template == ChatTemplate::Hy4Flash) ? render_hy4_flash_segments(req, image_token_counts)
             : (chat_template == ChatTemplate::ChatML) ? render_chatml_segments(req, chatml_think_mode)
             : (chat_template == ChatTemplate::DeepSeekR1) ? render_deepseek_r1_segments(req)

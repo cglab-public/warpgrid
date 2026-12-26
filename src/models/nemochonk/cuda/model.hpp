@@ -7,6 +7,7 @@
 #include "models/nemochonk/cuda/dflash2.cuh"
 #include "models/nemochonk/cuda/kernels.cuh"
 #include "models/nemochonk/cuda/dsa_kernels.cuh"
+#include "models/nemochonk/cuda/vision.hpp"
 #include "cuda/kernels_exl3.cuh"
 #include "cuda/kernels_fitq.cuh"
 #include "fitq2_format.hpp"
@@ -250,6 +251,9 @@ struct NemoChonkSlotState {
     std::vector<int32_t> block_table;
     int prefilled_pos = 0;
     int saved_blocks = 0;
+    __nv_bfloat16* d_vis_embeds = nullptr;
+    int32_t* d_vis_pos = nullptr;
+    int vis_count = 0;
 };
 
 struct NemoChonkCudaBoundarySnapshot {
@@ -327,6 +331,9 @@ public:
     std::vector<int> df2_committed_start;
     std::vector<int> df2_committed_end;
     std::vector<NemoChonkSlotState> slots;
+    SafetensorsFile model_st;
+    NemoChonkVisionCuda vision;
+    bool disable_vision = false;
     std::vector<uint8_t*> kv_pool_dsa_idx_k;
     std::vector<uint8_t*> kv_pool_dsa_kv;
     uint8_t* kv_pool_mtp_idx_k = nullptr;
@@ -581,8 +588,17 @@ public:
         int top_k = 0, float min_p = 0.0f, const DryRepetitionTracker* dry_tracker = nullptr, int slot_id = 0) override;
     void commit_dflash2_tree_path(const int32_t* path_nodes, int emitted, int anchor_pos, int slot_id = 0) override;
     int prefill_mega_chunk_size() const { return max_chunk; }
-    int vision_patch_size() const { return 14; }
-    int vision_merge_size() const { return 2; }
+    bool has_vision() const { return vision.loaded; }
+    int vision_patch_size() const { return cfg.vision.patch_size; }
+    int vision_merge_size() const { return cfg.vision.spatial_merge_size; }
+    void clear_slot_vision(int slot_id);
+    void clear_slot_vision_local(int slot_id);
+    void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
+                             const std::vector<int32_t>& prompt_ids, int32_t image_token_id);
+    void prepare_slot_vision_local(int slot_id, const std::vector<PreprocessedImage>& images,
+                                   const std::vector<int32_t>& prompt_ids, int32_t image_token_id);
+    bool vision_pixtral_preprocess() const { return true; }
+    int vision_longest_edge() const { return cfg.vision.max_image_size > 0 ? cfg.vision.max_image_size : cfg.vision.image_size; }
     void set_common_prefix_pages(int) {}
     void set_next_forward_is_prefill(bool) {}
     void set_prefill_tail_remaining(int) {}

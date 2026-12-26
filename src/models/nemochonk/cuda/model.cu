@@ -135,6 +135,9 @@ NemoChonkModel::~NemoChonkModel() {
     if (h_cold_slots_pinned) { cudaFreeHost(h_cold_slots_pinned); h_cold_slots_pinned = nullptr; }
     if (h_verify_logits_pinned) { cudaFreeHost(h_verify_logits_pinned); h_verify_logits_pinned = nullptr; }
     for (auto& sl : slots) {
+        if (sl.d_vis_embeds) { cudaFree(sl.d_vis_embeds); sl.d_vis_embeds = nullptr; }
+        if (sl.d_vis_pos) { cudaFree(sl.d_vis_pos); sl.d_vis_pos = nullptr; }
+        sl.vis_count = 0;
         if (sl.decode_graph_exec) cudaGraphExecDestroy(sl.decode_graph_exec);
         if (sl.decode_graph) cudaGraphDestroy(sl.decode_graph);
         if (sl.decode_logits_graph_exec) cudaGraphExecDestroy(sl.decode_logits_graph_exec);
@@ -1573,7 +1576,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     }
 
     const bool use_st = (!rank_cache_r && !recv_from_peer);
-    SafetensorsFile st;
+    SafetensorsFile& st = model_st;
     if (use_st) {
         if (is_fitq2_model_dir(model_path)) {
             const char* env_nosig = std::getenv("WARPGRID_FITQ2_SKIP_SIG");
@@ -1581,6 +1584,13 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             is_fitq2_model = true;
         }
         st.open(model_path);
+    }
+
+    if (use_st && !disable_vision && cfg.vision.enabled) {
+        std::vector<uint8_t> vis_scratch;
+        vision.try_load(st, cfg, vis_scratch, false);
+    } else if (disable_vision && cfg.vision.enabled && tp_rank == 0) {
+        fprintf(stderr, "[nemochonk] Vision encoder skipped (--no-vision)\n");
     }
 
     const auto st_has = [&](const std::string& k) {
@@ -3424,6 +3434,26 @@ void NemoChonkModel::run_tp_worker_loop() {
         }
         if (cmd.op == DsTpOp::ResetCache) {
             execute_reset_cache_local(cmd.slot_id);
+        } else if (cmd.op == DsTpOp::ClearSlotVision) {
+            clear_slot_vision_local(cmd.slot_id);
+        } else if (cmd.op == DsTpOp::PrepareSlotVision) {
+            std::vector<PreprocessedImage> imgs((size_t)std::max(0, cmd.T));
+            const int merge = cfg.vision.spatial_merge_size > 0 ? cfg.vision.spatial_merge_size : 2;
+            for (int i = 0; i < cmd.T; ++i) {
+                int32_t hdr[3] = {0, 0, 0};
+                tp_comm.ctrl.recv_bytes(hdr, sizeof(hdr));
+                auto& im = imgs[(size_t)i];
+                im.grid_h = hdr[0];
+                im.grid_w = hdr[1];
+                im.vit_grid_h = im.grid_h * merge;
+                im.vit_grid_w = im.grid_w * merge;
+                im.total_tokens = im.grid_h * im.grid_w;
+                im.patches_f32.resize((size_t)std::max(0, hdr[2]));
+                if (hdr[2] > 0) {
+                    tp_comm.ctrl.recv_bytes(im.patches_f32.data(), (size_t)hdr[2] * sizeof(float));
+                }
+            }
+            prepare_slot_vision_local(cmd.slot_id, imgs, tok_buf, cmd.start_pos);
         } else if (cmd.op == DsTpOp::ForwardGreedy) {
             execute_forward_greedy_local(tok_buf.data(), cmd.T, cmd.start_pos, cmd.slot_id);
         } else if (cmd.op == DsTpOp::ForwardLogits) {
@@ -3546,6 +3576,7 @@ void NemoChonkModel::run_tp_worker_loop() {
 
 void NemoChonkModel::execute_reset_cache_local(int slot_id) {
     if (slot_id < 0 || slot_id >= (int)slots.size()) return;
+    clear_slot_vision_local(slot_id);
     if (slot_id == 0) {
         cold_hits = 0;
         cold_misses = 0;
@@ -3581,6 +3612,87 @@ void NemoChonkModel::execute_reset_cache_local(int slot_id) {
     sl.prefilled_pos = 0;
     sl.saved_blocks = 0;
     nc_cuda_check(cudaStreamSynchronize(stream), "reset_cache_sync");
+}
+
+void NemoChonkModel::clear_slot_vision_local(int slot_id) {
+    if (slot_id < 0 || slot_id >= (int)slots.size()) return;
+    auto& sl = slots[(size_t)slot_id];
+    if (sl.d_vis_embeds || sl.d_vis_pos) {
+        nc_cuda_check(cudaStreamSynchronize(stream), "vision_clear_sync");
+        if (sl.d_vis_embeds) { cudaFree(sl.d_vis_embeds); sl.d_vis_embeds = nullptr; }
+        if (sl.d_vis_pos) { cudaFree(sl.d_vis_pos); sl.d_vis_pos = nullptr; }
+    }
+    sl.vis_count = 0;
+}
+
+void NemoChonkModel::clear_slot_vision(int slot_id) {
+    if (tp_size > 1 && tp_rank == 0) {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::ClearSlotVision;
+        cmd.slot_id = slot_id;
+        bcast_tp_cmd(cmd);
+    }
+    clear_slot_vision_local(slot_id);
+}
+
+void NemoChonkModel::prepare_slot_vision_local(
+    int slot_id,
+    const std::vector<PreprocessedImage>& images,
+    const std::vector<int32_t>& prompt_ids,
+    int32_t image_token_id)
+{
+    if (slot_id < 0 || slot_id >= (int)slots.size()) {
+        throw std::runtime_error("prepare_slot_vision: invalid slot_id");
+    }
+    clear_slot_vision_local(slot_id);
+    if (images.empty() || !vision.loaded) return;
+    auto& sl = slots[(size_t)slot_id];
+    std::vector<int32_t> pos_list;
+    for (int32_t p = 0; p < (int32_t)prompt_ids.size(); ++p) {
+        if (prompt_ids[(size_t)p] == image_token_id) pos_list.push_back(p);
+    }
+    int total_vis = 0;
+    for (const auto& img : images) total_vis += img.num_tokens();
+    if ((int)pos_list.size() != total_vis) {
+        throw std::runtime_error("prepare_slot_vision: image token count mismatch");
+    }
+    if (total_vis <= 0) return;
+    const int D = cfg.dim;
+    nc_cuda_check(cudaMalloc(&sl.d_vis_embeds, (size_t)total_vis * D * sizeof(__nv_bfloat16)), "vis_embeds_alloc");
+    nc_cuda_check(cudaMalloc(&sl.d_vis_pos, (size_t)total_vis * sizeof(int32_t)), "vis_pos_alloc");
+    nc_cuda_check(cudaMemcpyAsync(sl.d_vis_pos, pos_list.data(), (size_t)total_vis * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, stream), "vis_pos_copy");
+    int offset = 0;
+    for (const auto& img : images) {
+        vision.encode_image(img, sl.d_vis_embeds + (int64_t)offset * D, cublas, stream);
+        offset += img.num_tokens();
+    }
+    sl.vis_count = total_vis;
+}
+
+void NemoChonkModel::prepare_slot_vision(
+    int slot_id,
+    const std::vector<PreprocessedImage>& images,
+    const std::vector<int32_t>& prompt_ids,
+    int32_t image_token_id)
+{
+    if (tp_size > 1 && tp_rank == 0) {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::PrepareSlotVision;
+        cmd.slot_id = slot_id;
+        cmd.T = (int32_t)images.size();
+        cmd.n_toks = (int32_t)prompt_ids.size();
+        cmd.start_pos = image_token_id;
+        bcast_tp_cmd(cmd, prompt_ids.data(), cmd.n_toks);
+        for (const auto& img : images) {
+            int32_t hdr[3] = {img.grid_h, img.grid_w, (int32_t)img.patches_f32.size()};
+            tp_comm.ctrl.broadcast_bytes(hdr, sizeof(hdr));
+            if (hdr[2] > 0) {
+                tp_comm.ctrl.broadcast_bytes(img.patches_f32.data(), (size_t)hdr[2] * sizeof(float));
+            }
+        }
+    }
+    prepare_slot_vision_local(slot_id, images, prompt_ids, image_token_id);
 }
 
 void NemoChonkModel::reset_cache(int slot_id) {
@@ -4738,6 +4850,11 @@ void NemoChonkModel::run_forward_chunk(
     const int v_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.v_head_dim;
 
     launch_nemochonk_embed_broadcast(d_tok_ids, d_tok_embeddings, d_streams, T, D, R, stream);
+    if (sl.vis_count > 0 && sl.d_vis_embeds && sl.d_vis_pos) {
+        launch_nemochonk_vision_scatter(
+            d_streams, sl.d_vis_embeds, sl.d_vis_pos, sl.vis_count,
+            start_pos, T, D, R, stream);
+    }
 
     struct PoolChunkReq {
         uint64_t seq = 0u;

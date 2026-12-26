@@ -1362,6 +1362,133 @@ inline bool extract_and_preprocess_images(
     return true;
 }
 
+// NemoChonk / Pixtral vision preprocessing: aspect-preserving resize to a
+// longest edge of 1540 px, dimensions aligned to patch*merge (14*2), mean/std
+// normalization, and patches laid out [c][dy][dx] to match patch_conv memory.
+inline float nemochonk_bicubic_weight(float x) {
+    x = std::fabs(x);
+    if (x < 1.0f) return (1.5f * x - 2.5f) * x * x + 1.0f;
+    if (x < 2.0f) return ((-0.5f * x + 2.5f) * x - 4.0f) * x + 2.0f;
+    return 0.0f;
+}
+
+inline bool decode_and_preprocess_nemochonk_image(
+    const std::string& data_url,
+    PreprocessedImage& out,
+    int longest_edge = 1540,
+    int patch_size = 14,
+    int merge_size = 2)
+{
+    std::vector<uint8_t> encoded;
+    std::vector<uint8_t> rgb;
+    int src_w = 0, src_h = 0;
+    if (!decode_data_url_rgb(data_url, encoded, rgb, src_w, src_h)) return false;
+
+    const int patch = std::max(1, patch_size);
+    const int merge = std::max(1, merge_size);
+    const int side = patch * merge;
+    const int max_edge = std::max(side, (longest_edge / side) * side);
+
+    int out_w = src_w, out_h = src_h;
+    const double ratio = std::max(static_cast<double>(src_w) / max_edge, static_cast<double>(src_h) / max_edge);
+    if (ratio > 1.0) {
+        out_w = std::max(1, static_cast<int>(std::floor(src_w / ratio)));
+        out_h = std::max(1, static_cast<int>(std::floor(src_h / ratio)));
+    }
+    out_w = std::max(side, ((out_w + side - 1) / side) * side);
+    out_h = std::max(side, ((out_h + side - 1) / side) * side);
+
+    // Separable Catmull-Rom bicubic resize in float RGB.
+    std::vector<float> tmp(static_cast<size_t>(src_h) * out_w * 3);
+    std::vector<float> resized(static_cast<size_t>(out_h) * out_w * 3);
+    const float scale_x = static_cast<float>(src_w) / static_cast<float>(out_w);
+    const float scale_y = static_cast<float>(src_h) / static_cast<float>(out_h);
+    for (int x = 0; x < out_w; ++x) {
+        float sx = (static_cast<float>(x) + 0.5f) * scale_x - 0.5f;
+        int ix = static_cast<int>(std::floor(sx));
+        float tx = sx - static_cast<float>(ix);
+        float w[4];
+        for (int k = 0; k < 4; ++k) w[k] = nemochonk_bicubic_weight(static_cast<float>(k - 1) - tx);
+        for (int y = 0; y < src_h; ++y) {
+            const unsigned char* row = rgb.data() + static_cast<size_t>(y) * src_w * 3;
+            float* dst = tmp.data() + (static_cast<size_t>(y) * out_w + x) * 3;
+            for (int c = 0; c < 3; ++c) {
+                float acc = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    int ixk = std::max(0, std::min(src_w - 1, ix + k - 1));
+                    acc += w[k] * static_cast<float>(row[static_cast<size_t>(ixk) * 3 + c]);
+                }
+                dst[c] = acc;
+            }
+        }
+    }
+    for (int y = 0; y < out_h; ++y) {
+        float sy = (static_cast<float>(y) + 0.5f) * scale_y - 0.5f;
+        int iy = static_cast<int>(std::floor(sy));
+        float ty = sy - static_cast<float>(iy);
+        float w[4];
+        for (int k = 0; k < 4; ++k) w[k] = nemochonk_bicubic_weight(static_cast<float>(k - 1) - ty);
+        for (int x = 0; x < out_w; ++x) {
+            float* dst = resized.data() + (static_cast<size_t>(y) * out_w + x) * 3;
+            for (int c = 0; c < 3; ++c) {
+                float acc = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    int iyk = std::max(0, std::min(src_h - 1, iy + k - 1));
+                    acc += w[k] * tmp[(static_cast<size_t>(iyk) * out_w + x) * 3 + c];
+                }
+                dst[c] = acc;
+            }
+        }
+    }
+
+    static constexpr float kMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+    static constexpr float kStd[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+    const int hp = out_h / patch;
+    const int wp = out_w / patch;
+    const int feat = patch * patch * 3;
+    out.grid_h = hp / merge;
+    out.grid_w = wp / merge;
+    out.vit_grid_h = hp;
+    out.vit_grid_w = wp;
+    out.total_tokens = out.grid_h * out.grid_w;
+    out.content_hash = hash_image_content(out.grid_h, out.grid_w, encoded);
+    out.patches_f32.resize(static_cast<size_t>(hp) * wp * feat);
+    for (int py = 0; py < hp; ++py) {
+        for (int px = 0; px < wp; ++px) {
+            float* dst = out.patches_f32.data() + (static_cast<size_t>(py) * wp + px) * feat;
+            for (int c = 0; c < 3; ++c) {
+                for (int dy = 0; dy < patch; ++dy) {
+                    const float* row = resized.data() + ((((size_t)(py * patch + dy) * out_w + px * patch) * 3) + c);
+                    float* drow = dst + (c * patch + dy) * patch;
+                    for (int dx = 0; dx < patch; ++dx) {
+                        drow[dx] = (row[dx * 3] / 255.0f - kMean[c]) / kStd[c];
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+inline bool extract_and_preprocess_nemochonk_images(
+    const json::Value& req,
+    std::vector<PreprocessedImage>& images,
+    int longest_edge = 1540,
+    int patch_size = 14,
+    int merge_size = 2)
+{
+    images.clear();
+    std::vector<std::string> urls;
+    if (!extract_openai_image_urls(req, urls)) return false;
+    images.reserve(urls.size());
+    for (const auto& url : urls) {
+        PreprocessedImage img;
+        if (!decode_and_preprocess_nemochonk_image(url, img, longest_edge, patch_size, merge_size)) return false;
+        images.push_back(std::move(img));
+    }
+    return true;
+}
+
 inline bool extract_and_preprocess_deepseek_images(
     const json::Value& req,
     std::vector<PreprocessedImage>& images,
