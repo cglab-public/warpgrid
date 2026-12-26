@@ -524,6 +524,9 @@ public:
     bool ssd_cache_enabled() const { return false; }
     bool ssd_only_snapshots() const { return false; }
     bool snapshots_include_dspark() const { return df2.loaded && num_snapshots > 0; }
+    bool boundary_snapshot_df2_valid(int snap_id) const {
+        return snap_id >= 0 && snap_id < (int)snapshots.size() && snapshots[(size_t)snap_id].df2_valid;
+    }
     bool supports_ragged_prefill() const { return false; }
     int inplace_prefix_max_truncate() const { return 0; }
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) override;

@@ -947,6 +947,9 @@ class OpenAIServer : public HttpServerBase {
                                 }
                                 bool df2_ok = model_snaps_dspark && !model_.dflash2_dir.empty() && r->can_commit_ds &&
                                               slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
+                                if constexpr (requires(const ModelT& m) { m.boundary_snapshot_df2_valid(sid); }) {
+                                    df2_ok = model_.boundary_snapshot_df2_valid(sid);
+                                }
                                 if (sid < (int)snap_dspark_valid.size()) {
                                     snap_dspark_valid[sid] = df2_ok;
                                     snap_dspark_pos[sid] = df2_ok ? p : 0;
@@ -1118,6 +1121,9 @@ class OpenAIServer : public HttpServerBase {
                         }
                         bool df2_ok = model_snaps_dspark && !model_.dflash2_dir.empty() && r->can_commit_ds &&
                                       slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
+                        if constexpr (requires(const ModelT& m) { m.boundary_snapshot_df2_valid(sid); }) {
+                            df2_ok = model_.boundary_snapshot_df2_valid(sid);
+                        }
                         if (sid < (int)snap_dspark_valid.size()) {
                             snap_dspark_valid[sid] = df2_ok;
                             snap_dspark_pos[sid] = df2_ok ? p : 0;
