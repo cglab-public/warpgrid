@@ -373,6 +373,8 @@ public:
     std::vector<bool> decode_graph_warmed;
     std::vector<cudaGraphExec_t> row_graphs;
     std::vector<bool> row_graph_warmed;
+    std::vector<cudaGraphExec_t> draft_graphs;
+    std::vector<bool> draft_graph_warmed;
     int32_t* d_row_pos = nullptr;
     int32_t* d_row_slot = nullptr;
     __nv_bfloat16** d_kv_by_slot = nullptr;
@@ -536,7 +538,9 @@ public:
     bool spec_seed_history(int, const int32_t*, int) { return false; }
     void spec_seed_history(int, const std::vector<int32_t>&) {}
     int effective_batch_draft_k(int B, int k, bool = false) const noexcept {
-        return dfly_active() ? hy4_flash_batch::packed_draft_k(B, std::min(k, draft_k)) : 0;
+        if (!dfly_active()) return 0;
+        const int width = std::min(k, draft_k);
+        return is_fitq2_model ? hy4_cuda::fitq2_draft_k(B, width) : hy4_flash_batch::packed_draft_k(B, width);
     }
     bool drafts_all_slots_together() const noexcept { return dfly_active(); }
     ElasticDecodePolicy elastic_decode_policy() const {
