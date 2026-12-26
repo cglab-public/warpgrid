@@ -1258,6 +1258,7 @@ public:
     // Llama3: <|start_header_id|>...<|eot_id|>.
     using ChatTemplate = ink::ChatTemplate;
     ChatTemplate chat_template = ChatTemplate::Inkling;
+    bool gemma4_empty_thought_prefill = true;
 
     const ChatTemplateSpec& template_spec() const noexcept {
         return chat_template_spec(chat_template);
@@ -3734,7 +3735,7 @@ public:
         if (prev_msg_type != "tool_response" && prev_msg_type != "tool_call") {
             sp("<|turn>");
             lit("model\n");
-            if (!enable_thinking) {
+            if (!enable_thinking && gemma4_empty_thought_prefill) {
                 sp("<|channel>");
                 lit("thought\n");
                 sp("<channel|>");
