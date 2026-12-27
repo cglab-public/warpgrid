@@ -571,6 +571,41 @@ void launch_fitq2_packed_linear_bf16(
     }
 }
 
+void launch_fitq2_packed_dequant_gather_bf16(
+    const uint32_t* streams,
+    const uint16_t* s_row_f16,
+    const uint32_t* sign_in_bits,
+    const uint32_t* sign_out_bits,
+    const int32_t* row_ids,
+    __nv_bfloat16* w_out,
+    uint32_t M_out,
+    uint32_t N,
+    uint32_t K,
+    uint32_t code_idx,
+    float unit,
+    float centre,
+    uint32_t rot_in,
+    cudaStream_t stream) {
+    switch (code_idx) {
+        case 0u: cuda_quant::launch_quant_linear_im_dequant_gather_bf16<cuda_quant::Fitq2TrellisDecoder<0u>>(streams, s_row_f16, sign_in_bits, sign_out_bits, row_ids, w_out, M_out, N, K, unit, centre, rot_in, stream); break;
+        case 1u: cuda_quant::launch_quant_linear_im_dequant_gather_bf16<cuda_quant::Fitq2TrellisDecoder<1u>>(streams, s_row_f16, sign_in_bits, sign_out_bits, row_ids, w_out, M_out, N, K, unit, centre, rot_in, stream); break;
+        case 2u: cuda_quant::launch_quant_linear_im_dequant_gather_bf16<cuda_quant::Fitq2TrellisDecoder<2u>>(streams, s_row_f16, sign_in_bits, sign_out_bits, row_ids, w_out, M_out, N, K, unit, centre, rot_in, stream); break;
+        case 3u: cuda_quant::launch_quant_linear_im_dequant_gather_bf16<cuda_quant::Fitq2TrellisDecoder<3u>>(streams, s_row_f16, sign_in_bits, sign_out_bits, row_ids, w_out, M_out, N, K, unit, centre, rot_in, stream); break;
+        case 4u: cuda_quant::launch_quant_linear_im_dequant_gather_bf16<cuda_quant::Fitq2TrellisDecoder<4u>>(streams, s_row_f16, sign_in_bits, sign_out_bits, row_ids, w_out, M_out, N, K, unit, centre, rot_in, stream); break;
+        case 5u: cuda_quant::launch_quant_linear_im_dequant_gather_bf16<cuda_quant::Fitq2TrellisDecoder<5u>>(streams, s_row_f16, sign_in_bits, sign_out_bits, row_ids, w_out, M_out, N, K, unit, centre, rot_in, stream); break;
+        case 6u: cuda_quant::launch_quant_linear_im_dequant_gather_bf16<cuda_quant::Fitq2TrellisDecoder<6u>>(streams, s_row_f16, sign_in_bits, sign_out_bits, row_ids, w_out, M_out, N, K, unit, centre, rot_in, stream); break;
+        case 7u: cuda_quant::launch_quant_linear_im_dequant_gather_bf16<cuda_quant::Fitq2TrellisDecoder<7u>>(streams, s_row_f16, sign_in_bits, sign_out_bits, row_ids, w_out, M_out, N, K, unit, centre, rot_in, stream); break;
+        case 8u: cuda_quant::launch_quant_linear_im_dequant_gather_bf16<cuda_quant::Fitq2TrellisDecoder<8u>>(streams, s_row_f16, sign_in_bits, sign_out_bits, row_ids, w_out, M_out, N, K, unit, centre, rot_in, stream); break;
+        case 9u: cuda_quant::launch_quant_linear_im_dequant_gather_bf16<cuda_quant::Fitq2TrellisDecoder<9u>>(streams, s_row_f16, sign_in_bits, sign_out_bits, row_ids, w_out, M_out, N, K, unit, centre, rot_in, stream); break;
+        case 10u: cuda_quant::launch_quant_linear_im_dequant_gather_bf16<cuda_quant::Fitq2TrellisDecoder<10u>>(streams, s_row_f16, sign_in_bits, sign_out_bits, row_ids, w_out, M_out, N, K, unit, centre, rot_in, stream); break;
+        case 11u: cuda_quant::launch_quant_linear_im_dequant_gather_bf16<cuda_quant::Fitq2TrellisDecoder<11u>>(streams, s_row_f16, sign_in_bits, sign_out_bits, row_ids, w_out, M_out, N, K, unit, centre, rot_in, stream); break;
+        case 12u: cuda_quant::launch_quant_linear_im_dequant_gather_bf16<cuda_quant::Fitq2TrellisDecoder<12u>>(streams, s_row_f16, sign_in_bits, sign_out_bits, row_ids, w_out, M_out, N, K, unit, centre, rot_in, stream); break;
+        case 13u: cuda_quant::launch_quant_linear_im_dequant_gather_bf16<cuda_quant::Fitq2TrellisDecoder<13u>>(streams, s_row_f16, sign_in_bits, sign_out_bits, row_ids, w_out, M_out, N, K, unit, centre, rot_in, stream); break;
+        case 14u: cuda_quant::launch_quant_linear_im_dequant_gather_bf16<cuda_quant::Fitq2TrellisDecoder<14u>>(streams, s_row_f16, sign_in_bits, sign_out_bits, row_ids, w_out, M_out, N, K, unit, centre, rot_in, stream); break;
+        default: throw std::invalid_argument("Unsupported FITQ 2.0 trellis code_idx: " + std::to_string(code_idx));
+    }
+}
+
 void launch_fitq2_plain8_linear_f32(
     const float* x,
     const uint8_t* u8,
@@ -638,13 +673,14 @@ void launch_fitq2_qwen4_moe_bf16(
     uint32_t gu_rot_out,
     uint32_t dn_rot_in,
     uint32_t dn_rot_out,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    uint32_t E) {
     cuda_quant::QuantMoE<cuda_quant::Fitq2MoeDecoderDispatcher, ink::Qwen4FitqExpertDesc, true>::launch_bf16(
         x_bf16, topk_ids, topk_w, descs,
         gu_streams, gu_srow_f16, gu_osigns, gu_isigns,
         dn_streams, dn_srow_f16, dn_osigns, dn_isigns,
         x_rot_scratch, gu_tilde_scratch, act_rot_scratch, dn_tilde_scratch, out_bf16,
-        T, K_top, D, inter, gu_rot_in, gu_rot_out, dn_rot_in, dn_rot_out, stream);
+        T, K_top, D, inter, gu_rot_in, gu_rot_out, dn_rot_in, dn_rot_out, stream, E);
 }
 
 void launch_fitq2_nemochonk_moe_bf16(

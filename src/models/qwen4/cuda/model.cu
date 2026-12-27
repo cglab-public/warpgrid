@@ -1269,7 +1269,8 @@ void Qwen4Model::run_moe_layer(int l, int T, cudaStream_t s, bool handoff_pre_ex
             d_sub_out,
             static_cast<uint32_t>(T), static_cast<uint32_t>(K),
             static_cast<uint32_t>(D), static_cast<uint32_t>(inter),
-            lw.fitq_gu_rot_in, lw.fitq_gu_rot_out, lw.fitq_dn_rot_in, lw.fitq_dn_rot_out, s);
+            lw.fitq_gu_rot_in, lw.fitq_gu_rot_out, lw.fitq_dn_rot_in, lw.fitq_dn_rot_out, s,
+            static_cast<uint32_t>(E));
         return;
     }
     if (lw.moe_is_fitq) {
@@ -3429,10 +3430,28 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             const uint16_t* h_unemb = (!lm_head_w && head_screen_state.host_offload && !head_screen_state.h_lm_head_bf16.empty())
                 ? head_screen_state.h_lm_head_bf16.data() : nullptr;
             const bool df2_nvfp4 = fast_fp8 || draft_nvfp4 || low_mem || stream_experts;
-            if ((embed_w || h_emb) && (lm_head_w || h_unemb)) {
+            const bool has_fitq_embed = (is_fitq_model && !embed_w && fitq_embed_u8 != nullptr && fitq_embed_scale != nullptr);
+            const bool has_fitq2_unembed = (is_fitq_model && !lm_head_w && lm_head_fp4.is_fitq2_packed && lm_head_fp4.fitq_rot_out <= 1u);
+            if ((embed_w || h_emb || has_fitq_embed) && (lm_head_w || h_unemb || has_fitq2_unembed)) {
+                std::function<void(const int32_t*, int, __nv_bfloat16*, cudaStream_t)> gather_unembed_fn;
+                if (has_fitq2_unembed) {
+                    const auto head_w = lm_head_fp4;
+                    const uint32_t V = static_cast<uint32_t>(cfg.vocab_size);
+                    const uint32_t H = static_cast<uint32_t>(cfg.hidden_size);
+                    gather_unembed_fn = [head_w, V, H](const int32_t* d_hot_ids, int n_hot, __nv_bfloat16* d_dst, cudaStream_t st) {
+                        cuda_fitq::launch_fitq2_packed_dequant_gather_bf16(
+                            head_w.fitq_streams, head_w.fitq_srow, head_w.fitq_in_signs, head_w.fitq_out_signs,
+                            d_hot_ids, d_dst, static_cast<uint32_t>(n_hot), V, H,
+                            head_w.fitq_code_id, head_w.fitq_unit, head_w.fitq_centre,
+                            head_w.fitq_rot_in, st);
+                    };
+                }
                 df2.load(dflash2_dir, embed_w, lm_head_w, cfg.vocab_size, cublas, stream,
                          max_batch_tokens, max_slots, tok_path, df2_nvfp4, h_emb, h_unemb,
-                         /*low_mem_diet=*/low_mem);
+                         /*low_mem_diet=*/low_mem, nullptr, nullptr, 1.0f, nullptr, false,
+                         has_fitq_embed ? fitq_embed_u8 : nullptr,
+                         has_fitq_embed ? fitq_embed_scale : nullptr,
+                         std::move(gather_unembed_fn));
             } else if (stream_experts && lm_head_fp4.fp4 && lm_head_fp4.sc) {
                 SafetensorsFile::ResolvedSlice df2_emb_slice = xstream.embed_slice;
                 int emb_D = cfg.hidden_size;
@@ -7916,7 +7935,9 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
         if (lw.ple.present) {
             hc_norm_ready = false;
             hc_mxfp8_ready = false;
-            run_ple_ngram_lookup_single(lw.ple, h_active_tokens.data(), T, slot_id);
+            if (!(is_fitq_model && (lw.ple.fitq_mode || lw.ple.fitq2_mode) && use_cuda_graph && cfg.ple_layer_ids.size() <= 1u)) {
+                run_ple_ngram_lookup_single(lw.ple, h_active_tokens.data(), T, slot_id);
+            }
             linear_proj(T, hc_D, cfg.ple_embed_dim, d_ple_emb, lw.ple.key_proj, lw.ple.key_proj_fp4, d_ple_key);
             launch_qwen4_rmsnorm(d_ple_key, lw.ple.norm_key, d_ple_key, T, hc_D, D, cfg.rms_norm_eps, stream);
             linear_proj(T, D, cfg.ple_embed_dim, d_ple_emb, lw.ple.value_proj, lw.ple.value_proj_fp4, d_ple_val);
@@ -8136,13 +8157,20 @@ void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start
     sl.last_verify_L = L;
     for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[i];
 
-    bool graph_ok = (use_cuda_graph && !is_fitq_model && !profile_stages && !loop_host.active() && sl.mrope_prompt_len == 0 && L >= 2 && L <= 8 &&
+    bool graph_ok = (use_cuda_graph && (!is_fitq_model || cfg.ple_layer_ids.size() <= 1u) && !profile_stages && !loop_host.active() && sl.mrope_prompt_len == 0 && L >= 2 && L <= 8 &&
                      tp_comm.can_capture_graph(L, cfg.hidden_size));
     if (graph_ok) {
         ngram_observe(slot_id, start_pos, h_tokens, L);
         sl.verify_ssm_replay = !sl.verify_dn_qkv.empty();
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t) * L, cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        if (is_fitq_model && cfg.ple_layer_ids.size() == 1u) {
+            const int pl = cfg.ple_layer_ids[0] - 1;
+            if (pl >= 0 && pl < (int)layers.size() && layers[pl].ple.present &&
+                (layers[pl].ple.fitq_mode || layers[pl].ple.fitq2_mode)) {
+                run_ple_ngram_lookup_single(layers[pl].ple, h_tokens, L, slot_id);
+            }
+        }
         if (!verify_graphs[slot_id][L]) {
             cudaGraph_t graph = nullptr;
             Q4_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
@@ -8224,13 +8252,20 @@ SpecVerifyResult Qwen4Model::forward_verify_sampled(
     sl.last_verify_L = L;
     for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[i];
 
-    bool graph_ok = (use_cuda_graph && !is_fitq_model && !profile_stages && !loop_host.active() && sl.mrope_prompt_len == 0 && L >= 2 && L <= 8 &&
+    bool graph_ok = (use_cuda_graph && (!is_fitq_model || cfg.ple_layer_ids.size() <= 1u) && !profile_stages && !loop_host.active() && sl.mrope_prompt_len == 0 && L >= 2 && L <= 8 &&
                      tp_comm.can_capture_graph(L, cfg.hidden_size));
     if (graph_ok) {
         ngram_observe(slot_id, start_pos, h_tokens, L);
         sl.verify_ssm_replay = !sl.verify_dn_qkv.empty();
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t) * L, cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        if (is_fitq_model && cfg.ple_layer_ids.size() == 1u) {
+            const int pl = cfg.ple_layer_ids[0] - 1;
+            if (pl >= 0 && pl < (int)layers.size() && layers[pl].ple.present &&
+                (layers[pl].ple.fitq_mode || layers[pl].ple.fitq2_mode)) {
+                run_ple_ngram_lookup_single(layers[pl].ple, h_tokens, L, slot_id);
+            }
+        }
         if (!verify_graphs[slot_id][L]) {
             cudaGraph_t graph = nullptr;
             Q4_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
@@ -8731,7 +8766,9 @@ void Qwen4Model::forward_batch_hidden_gpu(
         if (lw.ple.present) {
             hc_norm_ready = false;
             hc_mxfp8_ready = false;
-            run_ple_ngram_lookup_batch(lw.ple, h_active_tokens.data(), h_slots, B, L);
+            if (!(is_fitq_model && (lw.ple.fitq_mode || lw.ple.fitq2_mode) && h_slots == nullptr && cfg.ple_layer_ids.size() <= 1u)) {
+                run_ple_ngram_lookup_batch(lw.ple, h_active_tokens.data(), h_slots, B, L);
+            }
             linear_proj(T, hc_D, cfg.ple_embed_dim, d_ple_emb, lw.ple.key_proj, lw.ple.key_proj_fp4, d_ple_key);
             launch_qwen4_rmsnorm(d_ple_key, lw.ple.norm_key, d_ple_key, T, hc_D, D, cfg.rms_norm_eps, stream);
             linear_proj(T, D, cfg.ple_embed_dim, d_ple_emb, lw.ple.value_proj, lw.ple.value_proj_fp4, d_ple_val);
@@ -9091,14 +9128,26 @@ void Qwen4Model::forward_batch_decode_step(
     for (int b = 0; b < B; ++b) {
         if (h_positions[b] + 1 > cfg.indexer_budget) all_dense_attn = false;
     }
-    bool graph_ok = (use_cuda_graph && !is_fitq_model && !profile_stages && !loop_host.active() &&
+    bool graph_ok = (use_cuda_graph && (!is_fitq_model || cfg.ple_layer_ids.size() <= 1u) && !profile_stages && !loop_host.active() &&
                      B >= 2 && B <= max_slots &&
                      tp_comm.can_capture_graph(B, cfg.hidden_size));
     if (graph_ok) {
+        if (spec_ngram && !df2.loaded) {
+            for (int b = 0; b < B; ++b) {
+                ngram_observe(h_slots[b], h_positions[b], h_tokens + b, 1);
+            }
+        }
         const int n_lin = cfg.num_linear_layers();
         const int n_full = cfg.num_full_layers();
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t) * B, cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_pos, h_positions, sizeof(int32_t) * B, cudaMemcpyHostToDevice, stream));
+        if (is_fitq_model && cfg.ple_layer_ids.size() == 1u) {
+            const int pl = cfg.ple_layer_ids[0] - 1;
+            if (pl >= 0 && pl < (int)layers.size() && layers[pl].ple.present &&
+                (layers[pl].ple.fitq_mode || layers[pl].ple.fitq2_mode)) {
+                run_ple_ngram_lookup_batch(layers[pl].ple, h_tokens, h_slots, B, 1);
+            }
+        }
         bool same_slots = (last_batch_decode_slots.size() == (size_t)B &&
                            std::memcmp(last_batch_decode_slots.data(), h_slots, sizeof(int32_t) * B) == 0);
         if (!same_slots) {
@@ -9512,13 +9561,25 @@ void Qwen4Model::forward_batch_verify_greedy(
     }
 
     int T = B * L;
-    bool graph_ok = (use_cuda_graph && !is_fitq_model && !profile_stages && !loop_host.active() &&
+    bool graph_ok = (use_cuda_graph && (!is_fitq_model || cfg.ple_layer_ids.size() <= 1u) && !profile_stages && !loop_host.active() &&
                      B >= 2 && B <= max_slots && L >= 2 && L <= 8 &&
                      tp_comm.can_capture_graph(T, cfg.hidden_size));
     if (graph_ok) {
+        if (spec_ngram && !df2.loaded) {
+            for (int b = 0; b < B; ++b) {
+                ngram_observe(h_slots[b], h_positions[b], h_tokens + (size_t)b * L, L);
+            }
+        }
         last_batch_decode_slots.clear();
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t) * T, cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_pos, h_positions, sizeof(int32_t) * B, cudaMemcpyHostToDevice, stream));
+        if (is_fitq_model && cfg.ple_layer_ids.size() == 1u) {
+            const int pl = cfg.ple_layer_ids[0] - 1;
+            if (pl >= 0 && pl < (int)layers.size() && layers[pl].ple.present &&
+                (layers[pl].ple.fitq_mode || layers[pl].ple.fitq2_mode)) {
+                run_ple_ngram_lookup_batch(layers[pl].ple, h_tokens, h_slots, B, L);
+            }
+        }
         for (int b = 0; b < B; ++b) {
             auto& sl = slots[h_slots[b]];
             h_batch_ple_hist_ptrs[b] = sl.ple_tok_hist;
@@ -9678,13 +9739,25 @@ void Qwen4Model::forward_batch_verify_sampled(
     }
 
     int T = B * L;
-    bool graph_ok = (use_cuda_graph && !is_fitq_model && !profile_stages && !loop_host.active() &&
+    bool graph_ok = (use_cuda_graph && (!is_fitq_model || cfg.ple_layer_ids.size() <= 1u) && !profile_stages && !loop_host.active() &&
                      B >= 2 && B <= max_slots && L >= 2 && L <= 8 &&
                      tp_comm.can_capture_graph(T, cfg.hidden_size));
     if (graph_ok) {
+        if (spec_ngram && !df2.loaded) {
+            for (int b = 0; b < B; ++b) {
+                ngram_observe(h_slots[b], h_positions[b], h_tokens + (size_t)b * L, L);
+            }
+        }
         last_batch_decode_slots.clear();
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t) * T, cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_pos, h_positions, sizeof(int32_t) * B, cudaMemcpyHostToDevice, stream));
+        if (is_fitq_model && cfg.ple_layer_ids.size() == 1u) {
+            const int pl = cfg.ple_layer_ids[0] - 1;
+            if (pl >= 0 && pl < (int)layers.size() && layers[pl].ple.present &&
+                (layers[pl].ple.fitq_mode || layers[pl].ple.fitq2_mode)) {
+                run_ple_ngram_lookup_batch(layers[pl].ple, h_tokens, h_slots, B, L);
+            }
+        }
         for (int b = 0; b < B; ++b) {
             auto& sl = slots[h_slots[b]];
             h_batch_ple_hist_ptrs[b] = sl.ple_tok_hist;

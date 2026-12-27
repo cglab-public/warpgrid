@@ -41,6 +41,8 @@ public:
 
     const __nv_bfloat16* target_embed_w = nullptr;
     const __nv_bfloat16* target_unembed_w = nullptr;
+    const uint8_t* fitq_embed_u8 = nullptr;
+    const uint16_t* fitq_embed_scale = nullptr;
     std::function<void(int32_t, __nv_bfloat16*)> stream_embed_row_fn;
     const uint16_t* host_embed_w = nullptr;
     __nv_bfloat16* d_anchor_embed = nullptr;
@@ -107,7 +109,10 @@ public:
               const uint8_t* lm_head_sc_src = nullptr,
               float lm_head_gscale = 1.0f,
               std::function<void(int32_t, __nv_bfloat16*)> embed_row_fn = nullptr,
-              bool free_bf16_after_nvfp4 = false);
+              bool free_bf16_after_nvfp4 = false,
+              const uint8_t* fitq_embed_u8_src = nullptr,
+              const uint16_t* fitq_embed_scale_src = nullptr,
+              std::function<void(const int32_t*, int, __nv_bfloat16*, cudaStream_t)> gather_unembed_fn = nullptr);
 
     void store_context_kv(const __nv_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
     void store_context_kv_batch(const __nv_bfloat16* aux_taps, int aux_stride,

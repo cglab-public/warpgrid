@@ -183,6 +183,22 @@ void launch_fitq2_packed_linear_bf16(
     uint32_t rot_out,
     cudaStream_t stream);
 
+void launch_fitq2_packed_dequant_gather_bf16(
+    const uint32_t* streams,
+    const uint16_t* s_row_f16,
+    const uint32_t* sign_in_bits,
+    const uint32_t* sign_out_bits,
+    const int32_t* row_ids,
+    __nv_bfloat16* w_out,
+    uint32_t M_out,
+    uint32_t N,
+    uint32_t K,
+    uint32_t code_idx,
+    float unit,
+    float centre,
+    uint32_t rot_in,
+    cudaStream_t stream);
+
 void launch_fitq2_plain8_linear_f32(
     const float* x,
     const uint8_t* u8,
@@ -242,7 +258,8 @@ void launch_fitq2_qwen4_moe_bf16(
     uint32_t gu_rot_out,
     uint32_t dn_rot_in,
     uint32_t dn_rot_out,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    uint32_t E = 0u);
 
 void launch_fitq2_nemochonk_moe_bf16(
     const __nv_bfloat16* x_bf16,

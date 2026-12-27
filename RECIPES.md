@@ -194,11 +194,16 @@ MODE=fast-fp8 ./recipes/qwen4/fp8-dgx-spark.sh
 #### `Qwen4-35B-A3B-FITQ2` (`1× DGX Spark`)
 
 ```bash
-# FITQ2-2.75bpw, 262K context default (--max-seq 262144); opt-in MODE=draft-nvfp4 or MODE=fast-fp8
+# Lossless FITQ2-2.75bpw + DFlash2 (DRAFT_K=7, 4x262K ctx default); opt-in MODE=draft-nvfp4 or MODE=fast-fp8
 ./recipes/qwen4/fitq2-dgx-spark.sh
 ```
 
-**Measured (`1× DGX Spark`, `sm_121a`, `FITQ2-2.75bpw`, `--max-seq 262144`):** **`53.71 tok/s`** decode.
+| Mode & Exact Flags (`1× DGX Spark`, `sm_121a`, `--max-slots 4 --max-seq 262144`) | `c=1` Greedy (`code` / `math` / `prose`) | `c=1` Sampled (`temp=1.0`) | `c=4` Concurrent | Prefill (`4K`-tok) |
+|---|---|---|---|---:|
+| **Lossless `k=0` (no spec)** | `52.26` / `52.85` / `51.85` (mean **`52.32 tok/s`**) | mean **`40.13 tok/s`** *(pre-MMA)* | **`78.43 tok/s`** | `243.5 tok/s` *(pre-grouped)* |
+| **Lossless `--dflash2 --draft-k 7`** *(default)* | **`76.75`** / **`101.96`** / **`61.48`** (mean wall **`80.06 tok/s`**) | math **`106.81`** (mean **`73.29 tok/s`**) | **`113.49 tok/s`** | **`718.0 tok/s`** |
+| **Opt-in `MODE=draft-nvfp4`** (`--draft-nvfp4 --draft-k 7`) | **`81.36`** / **`112.12`** / **`64.20`** (mean wall **`81.45 tok/s`**) | math **`100.20`** (mean **`73.62 tok/s`**) | **`135.26 tok/s`** | **`718.0 tok/s`** |
+| **Opt-in `MODE=fast-fp8`** (`--fast-fp8 --draft-k 7`) | **`82.17`** / **`113.56`** / **`68.18`** (mean wall **`83.34 tok/s`**) | math **`98.07`** (mean **`73.87 tok/s`**) | **`141.90 tok/s`** | **`718.0 tok/s`** |
 
 #### `NemoChonk-Nano-95B` (`1× DGX Spark`)
 
