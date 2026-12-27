@@ -322,8 +322,14 @@ struct ThinkingBudgetTracker {
                 return;
             }
             if (tid == muse_message_id) {
-                in_thinking = (muse_hdr_buf.find("to=self") != std::string::npos);
-                if (in_thinking) thinking_tokens = 0;
+                std::string recip;
+                size_t tp = muse_hdr_buf.find("to=");
+                if (tp != std::string::npos) {
+                    tp += 3;
+                    size_t te = muse_hdr_buf.find_first_of(" \t\r\n", tp);
+                    recip = (te == std::string::npos) ? muse_hdr_buf.substr(tp) : muse_hdr_buf.substr(tp, te - tp);
+                }
+                in_thinking = (recip == "self");
                 muse_in_header = false;
                 muse_hdr_buf.clear();
                 return;
@@ -368,7 +374,7 @@ struct ThinkingBudgetTracker {
 
     bool may_trigger_within(int block_len) const {
         if (budget <= 0 || end_message_id < 0 || block_len <= 0) return false;
-        if (in_thinking) return (thinking_tokens + block_len) > budget;
+        if (in_thinking || muse_mode) return (thinking_tokens + block_len) > budget;
         return block_len > budget;
     }
 };

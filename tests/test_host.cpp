@@ -24949,6 +24949,146 @@ int main(int argc, char** argv) {
                   std::string("/tmp/b"));
     });
 
+    run_test("text_tool_call_quoted_string_and_fence_hardening", [] {
+        ink::Tokenizer tok;
+        std::vector<std::string> vocab = {"<pad>", "<eos>", "<bos>", "<start_of_turn>", "<end_of_turn>"};
+        std::vector<double> ttypes = {3.0, 3.0, 3.0, 3.0, 3.0};
+        for (int b = 0; b < 256; ++b) {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+            vocab.push_back(buf);
+            ttypes.push_back(6.0);
+        }
+        vocab.push_back("\xE2\x96\x81"); ttypes.push_back(1.0);
+        const int32_t kMergedBoundaryTok = static_cast<int32_t>(vocab.size());
+        vocab.push_back("</tool_call><tool_call>"); ttypes.push_back(1.0);
+        static const std::vector<std::string> kNoMerges;
+        tok.load_from_vocab(vocab, &ttypes, kNoMerges, true, nullptr, true);
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::Gemma);
+        EXPECT_EQ(tok.invoke_tool_id, -1);
+
+        const std::string path = e7::tmp_path("gemma_tool_hardening.gguf");
+        e7::TinySpec spec;
+        e7::build_tiny_gguf(spec, path);
+        cov::ScriptedModel model;
+        model.quiet = true;
+        model.n_threads = 1;
+        model.load(path, 1024, 64, 2);
+        std::remove(path.c_str());
+
+        const int port = e7::free_tcp_port();
+        ink::OpenAIServer<cov::ScriptedModel> srv(model, tok, "gemma-tools", port, "", "", 0.0f, 1.0f, false, false);
+        std::thread srv_thread([&] { srv.run(); });
+        struct StopGuard {
+            ink::OpenAIServer<cov::ScriptedModel>& s;
+            std::thread& t;
+            ~StopGuard() { s.request_stop(); if (t.joinable()) t.join(); }
+        } guard{srv, srv_thread};
+
+        auto encode_bytes = [](const std::string& s) {
+            std::vector<int32_t> out;
+            out.reserve(s.size() + 1);
+            for (unsigned char c : s) out.push_back(5 + static_cast<int32_t>(c));
+            return out;
+        };
+
+        const std::string body_sync = R"({
+            "model": "gemma-tools",
+            "temperature": 0,
+            "max_tokens": 512,
+            "tools": [{"type":"function","function":{"name":"write_file","parameters":{"type":"object"}}}],
+            "messages": [{"role":"user","content":"write"}]
+        })";
+        const std::string body_stream = R"({
+            "model": "gemma-tools",
+            "stream": true,
+            "temperature": 0,
+            "max_tokens": 512,
+            "tools": [{"type":"function","function":{"name":"write_file","parameters":{"type":"object"}}}],
+            "messages": [{"role":"user","content":"write"}]
+        })";
+
+        {
+            auto script = encode_bytes(
+                "Ok.<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"a.md\",\"content\":\"demo </tool_call> end\"}}</tool_call>");
+            script.push_back(4);
+            model.set_script(script);
+            auto r = cov::http_req(port, "POST", "/v1/chat/completions", body_sync);
+            EXPECT_EQ(r.status, 200);
+            auto j = json::parse(r.body);
+            const auto& c0 = j["choices"].arr.at(0);
+            EXPECT_EQ(c0["finish_reason"].as_str(), std::string("tool_calls"));
+            EXPECT_EQ(c0["message"]["content"].as_str(), std::string("Ok."));
+            EXPECT_EQ(c0["message"]["tool_calls"].arr.size(), static_cast<size_t>(1));
+            auto args = json::parse(c0["message"]["tool_calls"].arr[0]["function"]["arguments"].as_str());
+            EXPECT_EQ(args["content"].as_str(), std::string("demo </tool_call> end"));
+        }
+
+        {
+            auto script = encode_bytes(
+                "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"b.md\",\"content\":\"q: \\\"</tool_call>\\\" slash: \\\\\"}}</tool_call>");
+            script.push_back(4);
+            model.set_script(script);
+            auto s = cov::http_req(port, "POST", "/v1/chat/completions", body_stream);
+            EXPECT_EQ(s.status, 200);
+            bool done = false;
+            auto frames = cov::sse_frames(s.body, &done);
+            EXPECT_TRUE(done);
+            std::string s_content, s_args, s_finish;
+            int s_tools = 0;
+            for (const auto& f : frames) {
+                const auto& fc = f["choices"].arr.at(0);
+                const auto& d = fc["delta"];
+                if (d.contains("content")) s_content += d["content"].as_str();
+                if (d.contains("tool_calls")) {
+                    ++s_tools;
+                    s_args += d["tool_calls"].arr.at(0)["function"]["arguments"].as_str();
+                }
+                if (fc.contains("finish_reason") && fc["finish_reason"].is_string()) {
+                    s_finish = fc["finish_reason"].as_str();
+                }
+            }
+            EXPECT_EQ(s_content, std::string(""));
+            EXPECT_EQ(s_tools, 1);
+            EXPECT_EQ(s_finish, std::string("tool_calls"));
+            EXPECT_EQ(json::parse(s_args)["content"].as_str(), std::string("q: \"</tool_call>\" slash: \\"));
+        }
+
+        {
+            auto script = encode_bytes(
+                "```tool_call\n{\"name\":\"write_file\",\"arguments\":{\"path\":\"doc.md\",\"content\":\"```python\\nprint(1)\\n```\"}}\n```");
+            script.push_back(4);
+            model.set_script(script);
+            auto r = cov::http_req(port, "POST", "/v1/chat/completions", body_sync);
+            EXPECT_EQ(r.status, 200);
+            auto j = json::parse(r.body);
+            const auto& c0 = j["choices"].arr.at(0);
+            EXPECT_EQ(c0["finish_reason"].as_str(), std::string("tool_calls"));
+            EXPECT_EQ(c0["message"]["tool_calls"].arr.size(), static_cast<size_t>(1));
+            auto args = json::parse(c0["message"]["tool_calls"].arr[0]["function"]["arguments"].as_str());
+            EXPECT_EQ(args["content"].as_str(), std::string("```python\nprint(1)\n```"));
+        }
+
+        {
+            auto script = encode_bytes("<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"one.txt\"}}");
+            script.push_back(kMergedBoundaryTok);
+            auto tail = encode_bytes("{\"name\":\"write_file\",\"arguments\":{\"path\":\"two.txt\"}}</tool_call>");
+            script.insert(script.end(), tail.begin(), tail.end());
+            script.push_back(4);
+            model.set_script(script);
+            auto r = cov::http_req(port, "POST", "/v1/chat/completions", body_sync);
+            EXPECT_EQ(r.status, 200);
+            auto j = json::parse(r.body);
+            const auto& c0 = j["choices"].arr.at(0);
+            EXPECT_EQ(c0["finish_reason"].as_str(), std::string("tool_calls"));
+            EXPECT_EQ(c0["message"]["tool_calls"].arr.size(), static_cast<size_t>(2));
+            EXPECT_EQ(json::parse(c0["message"]["tool_calls"].arr[0]["function"]["arguments"].as_str())["path"].as_str(),
+                      std::string("one.txt"));
+            EXPECT_EQ(json::parse(c0["message"]["tool_calls"].arr[1]["function"]["arguments"].as_str())["path"].as_str(),
+                      std::string("two.txt"));
+        }
+    });
+
     run_test("mobile_lan_server_kv_trim_thermal_and_litert_probe", [] {
         const auto npu = json::parse(wg_mobile_probe_litert_npu(
             "/nonexistent/libLiteRtRuntimeCApi.so", "/nonexistent/vendor/lib64"));
@@ -29485,6 +29625,243 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!joff["choices"].arr[0]["message"].contains("reasoning_content") ||
                     joff["choices"].arr[0]["message"]["reasoning_content"].is_null() ||
                     joff["choices"].arr[0]["message"]["reasoning_content"].as_str().empty());
+    });
+    run_test("muse_glimmer_atem_hardening_and_thinking_budget", []() {
+        const std::string self_close_param_xml =
+            "<atem:function_calls>"
+            "<atem:invoke name=\"write_file\">"
+            "<atem:parameter name=\"empty\"/>"
+            "<atem:parameter name=\"path\">x.py</atem:parameter>"
+            "</atem:invoke>"
+            "</atem:function_calls>";
+        auto sc = ink::Tokenizer::parse_atem_tool_calls(self_close_param_xml, nullptr);
+        EXPECT_EQ(sc.size(), static_cast<size_t>(1));
+        auto sc_args = json::parse(sc[0].second);
+        EXPECT_EQ(sc_args["empty"].as_str(), std::string(""));
+        EXPECT_EQ(sc_args["path"].as_str(), std::string("x.py"));
+
+        const std::string missing_invoke_close_xml =
+            "<atem:function_calls>"
+            "<atem:invoke name=\"write_file\">"
+            "<atem:parameter name=\"path\">y.py</atem:parameter>"
+            "</atem:function_calls>";
+        auto mc = ink::Tokenizer::parse_atem_tool_calls(missing_invoke_close_xml, nullptr);
+        EXPECT_EQ(mc.size(), static_cast<size_t>(1));
+        EXPECT_EQ(mc[0].first, std::string("write_file"));
+        EXPECT_EQ(json::parse(mc[0].second)["path"].as_str(), std::string("y.py"));
+
+        const std::string truncated_param_xml =
+            "<atem:invoke name=\"write_file\"><atem:parameter name=\"path\">par";
+        auto tc_trunc = ink::Tokenizer::parse_atem_tool_calls(truncated_param_xml, nullptr);
+        EXPECT_EQ(tc_trunc.size(), static_cast<size_t>(0));
+
+        const std::string eof_truncated_xml =
+            "<atem:invoke name=\"write_file\"><atem:parameter name=\"path\">x.py</atem:parameter><atem:par";
+        EXPECT_EQ(ink::Tokenizer::parse_atem_tool_calls(eof_truncated_xml, nullptr).size(), static_cast<size_t>(0));
+        EXPECT_EQ(ink::Tokenizer::parse_atem_tool_calls("<atem:invoke name=\"write_file\">", nullptr).size(), static_cast<size_t>(0));
+        const std::string partial_param_before_close_xml =
+            "<atem:function_calls><atem:invoke name=\"write_file\"><atem:parameter name=\"path\">x.py</atem:parameter><atem:par</atem:function_calls>";
+        EXPECT_EQ(ink::Tokenizer::parse_atem_tool_calls(partial_param_before_close_xml, nullptr).size(), static_cast<size_t>(0));
+
+        ink::ThinkingBudgetTracker tb;
+        tb.budget = 4;
+        tb.configure_muse(200022, 200023, 200007, [](int32_t id) -> std::string {
+            if (id == 10) return " to=self_check";
+            if (id == 11) return " to=self";
+            return "x";
+        });
+        tb.on_token(10);
+        tb.on_token(200023);
+        EXPECT_TRUE(!tb.in_thinking);
+        tb.on_token(200007);
+        tb.on_token(200022);
+        tb.on_token(11);
+        tb.on_token(200023);
+        EXPECT_TRUE(tb.in_thinking);
+        tb.on_token(100);
+        tb.on_token(101);
+        tb.on_token(102);
+        EXPECT_TRUE(tb.end_message_bias() == 0.0f);
+        tb.on_token(200007);
+        EXPECT_TRUE(tb.may_trigger_within(2));
+        tb.on_token(200022);
+        tb.on_token(11);
+        tb.on_token(200023);
+        EXPECT_TRUE(tb.in_thinking);
+        tb.on_token(103);
+        EXPECT_TRUE(tb.end_message_bias() > 0.0f);
+
+        const std::filesystem::path tmp_tok = std::filesystem::temp_directory_path() / "wg_test_muse_atem_harden_tok.json";
+        {
+            std::ofstream tf(tmp_tok);
+            tf << R"({
+                "model": {
+                    "type": "BPE",
+                    "vocab": {
+                        "go": 0,
+                        " to=user": 1,
+                        "Hi ": 2,
+                        "<atem:invoke name=\"write_file\"><atem:parameter name=\"path\">bare.py</atem:parameter></atem:invoke>": 3,
+                        "<atem:function_calls\n": 4,
+                        "<atem:function_call>": 5,
+                        "</atem:function_calls>": 6,
+                        " tail": 7,
+                        "<atem:": 13,
+                        "invoke name=\"write_file\"><atem:parameter name=\"path\">split.py</atem:parameter></atem:invoke>": 14,
+                        "<atem:invoke name=\"write_file\"/>": 15
+                    },
+                    "merges": []
+                },
+                "added_tokens": [
+                    {"id": 8, "content": "<|begin_of_text|>", "special": true},
+                    {"id": 9, "content": "<|eom|>", "special": true},
+                    {"id": 10, "content": "<|eot|>", "special": true},
+                    {"id": 11, "content": "<|start|>", "special": true},
+                    {"id": 12, "content": "<|message|>", "special": true}
+                ]
+            })";
+        }
+        ink::Tokenizer tok;
+        tok.load(tmp_tok.string());
+        std::error_code ec;
+        std::filesystem::remove(tmp_tok, ec);
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::MuseGlimmer);
+
+        struct ScriptedMuseHardenModel {
+            struct Cfg {
+                int vocab_size = 16;
+                int unpadded_vocab_size = 16;
+                float final_logit_softcapping = 0.0f;
+                int sliding_window_size = 2048;
+                int rel_extent = 0;
+            } cfg;
+            int max_seq_len = 4096;
+            int max_batch_tokens = 512;
+            int max_slots = 1;
+            int num_kv_blocks = 64;
+            int num_snapshots = 0;
+            int draft_k = 0;
+            int tp_size = 1;
+            std::string dflash2_dir;
+            std::vector<int32_t> seq;
+            size_t cur = 0;
+
+            void fill_runtime_profile(ink::RuntimeProfile& p) const { p.weight_format = "NVFP4"; }
+            int prefill_mega_chunk_size() const { return 512; }
+            int max_dspark_slots() const { return 0; }
+            int dspark_swa_window() const { return 0; }
+            int effective_batch_draft_k(int, int, bool = false) const { return 0; }
+            bool has_vision() const { return false; }
+            bool ssd_cache_enabled() const { return false; }
+            bool supports_ragged_prefill() const { return false; }
+            void set_slot_block_table(int, const int32_t*, int) {}
+            void set_common_prefix_pages(int) {}
+            void save_boundary_snapshot(int, int) {}
+            void restore_boundary_snapshot(int, int) {}
+            bool export_prefix_to_ssd(int, const std::vector<int64_t>&, int, const std::vector<int32_t>&, int) { return false; }
+            bool import_prefix_from_ssd(const std::vector<int64_t>&, ink::RadixPrefixCache&, ink::PrefixMatch&) { return false; }
+            void clear_slot_vision(int) {}
+            void prepare_slot_vision(int, const std::vector<ink::PreprocessedImage>&, const std::vector<int32_t>&, int) {}
+            void commit_dspark_context(int, int, int = 0, int = 0) {}
+            void commit_dspark_context_batch(const int32_t*, const int32_t*, const int32_t*, const int32_t*, int) {}
+            bool spec_seed_history(int, const int32_t*, int, bool = false) { return false; }
+            int try_draft_tokens(int32_t, int, int, int32_t*, int = 0) { return 0; }
+            void draft_tokens(int32_t, int, int, int32_t*, int = 0, const ink::DFlash2SelectParams* = nullptr, ink::DraftTokenDist* = nullptr) {}
+            void draft_tokens_batch(const int32_t*, const int32_t*, const int32_t*, int, int, int32_t*, const ink::DFlash2SelectParams* = nullptr, ink::DraftTokenDist* = nullptr) {}
+            void forward_verify_greedy(const int32_t*, int, int, int32_t*, int = 0) {}
+            void forward_batch_verify_greedy(const int32_t*, const int32_t*, const int32_t*, int, int, int32_t*) {}
+            ink::SpecVerifyResult forward_verify_sampled(const int32_t*, int, int, float, float, std::mt19937&, const ink::ThinkingBudgetTracker* = nullptr, int = 0, const std::vector<std::vector<std::pair<double, int32_t>>>* = nullptr, float = 0.0f, const ink::DryRepetitionTracker* = nullptr, int = 0) { return {}; }
+            void forward_batch_verify_sampled(const int32_t*, const int32_t*, const int32_t*, int, int, const float*, const float*, std::mt19937* const*, const ink::ThinkingBudgetTracker* const*, ink::SpecVerifyResult*, const int* = nullptr, const std::vector<std::vector<std::pair<double, int32_t>>>* const* = nullptr, const float* = nullptr, const ink::DryRepetitionTracker* const* = nullptr) {}
+            void rollback_conv_states(int, int = 0) {}
+            void rollback_conv_states_batch(const int32_t*, const int32_t*, int) {}
+            void forward_ragged_prefill_greedy(const int32_t*, const int32_t*, const int32_t*, const int32_t*, const int32_t*, int, int, int32_t*, const float* = nullptr, const float* = nullptr, const int* = nullptr, std::mt19937* const* = nullptr, const float* = nullptr) {}
+            void reset_cache(int) {}
+            int32_t next_tok() {
+                if (cur < seq.size()) return seq[cur++];
+                return 10;
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) { return next_tok(); }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& out, int) {
+                out.assign(cfg.vocab_size, -10.0f);
+                out[static_cast<size_t>(next_tok())] = 10.0f;
+            }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) {
+                for (int b = 0; b < B; ++b) out[b] = next_tok();
+            }
+            void forward_batch_decode_logits(const int32_t*, const int32_t*, const int32_t*, int B, std::vector<float>& out) {
+                out.assign(static_cast<size_t>(B) * cfg.vocab_size, -10.0f);
+                for (int b = 0; b < B; ++b) out[static_cast<size_t>(b) * cfg.vocab_size + static_cast<size_t>(next_tok())] = 10.0f;
+            }
+            void forward_batch_decode_sampled(const int32_t*, const int32_t*, const int32_t*, int B, const float*, const float*, std::mt19937* const*, const ink::ThinkingBudgetTracker* const*, int32_t* out, const int* = nullptr, const float* = nullptr, const ink::DryRepetitionTracker* const* = nullptr) {
+                for (int b = 0; b < B; ++b) out[b] = next_tok();
+            }
+        };
+
+        ScriptedMuseHardenModel mdl;
+        const int port = e7::free_tcp_port();
+        ink::OpenAIServer<ScriptedMuseHardenModel> srv(mdl, tok, "muse-harden", port, "", "", 0.0f, 1.0f, false, false);
+        std::thread srv_thread([&] { srv.run(); });
+        struct StopGuard {
+            ink::OpenAIServer<ScriptedMuseHardenModel>& s;
+            std::thread& t;
+            ~StopGuard() { s.request_stop(); if (t.joinable()) t.join(); }
+        } guard{srv, srv_thread};
+
+        auto run_case = [&](std::vector<int32_t> tokens) -> json::Value {
+            mdl.seq = std::move(tokens);
+            mdl.cur = 0;
+            const std::string body = R"({"model":"muse-harden","stream":false,"temperature":0.0,"max_tokens":32,"tools":[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],"messages":[{"role":"user","content":"go"}]})";
+            return json::parse(e7::http_post(port, "/v1/chat/completions", body));
+        };
+
+        {
+            auto j = run_case({1, 12, 2, 3, 7, 10});
+            const auto& c0 = j["choices"].arr[0];
+            EXPECT_EQ(c0["finish_reason"].as_str(), std::string("tool_calls"));
+            EXPECT_EQ(c0["message"]["content"].as_str(), std::string("Hi  tail"));
+            EXPECT_EQ(c0["message"]["tool_calls"].arr.size(), static_cast<size_t>(1));
+            EXPECT_EQ(json::parse(c0["message"]["tool_calls"].arr[0]["function"]["arguments"].as_str())["path"].as_str(),
+                      std::string("bare.py"));
+        }
+
+        {
+            auto j = run_case({1, 12, 2, 4, 3, 6, 7, 10});
+            const auto& c0 = j["choices"].arr[0];
+            EXPECT_EQ(c0["finish_reason"].as_str(), std::string("tool_calls"));
+            EXPECT_EQ(c0["message"]["content"].as_str(), std::string("Hi  tail"));
+            EXPECT_EQ(c0["message"]["tool_calls"].arr.size(), static_cast<size_t>(1));
+            EXPECT_EQ(json::parse(c0["message"]["tool_calls"].arr[0]["function"]["arguments"].as_str())["path"].as_str(),
+                      std::string("bare.py"));
+        }
+
+        {
+            auto j = run_case({1, 12, 2, 5, 3, 6, 7, 10});
+            const auto& c0 = j["choices"].arr[0];
+            EXPECT_EQ(c0["finish_reason"].as_str(), std::string("tool_calls"));
+            EXPECT_EQ(c0["message"]["content"].as_str(), std::string("Hi  tail"));
+            EXPECT_EQ(c0["message"]["tool_calls"].arr.size(), static_cast<size_t>(1));
+            EXPECT_EQ(json::parse(c0["message"]["tool_calls"].arr[0]["function"]["arguments"].as_str())["path"].as_str(),
+                      std::string("bare.py"));
+        }
+
+        {
+            auto j = run_case({1, 12, 2, 4, 13, 14, 6, 7, 10});
+            const auto& c0 = j["choices"].arr[0];
+            EXPECT_EQ(c0["finish_reason"].as_str(), std::string("tool_calls"));
+            EXPECT_EQ(c0["message"]["content"].as_str(), std::string("Hi  tail"));
+            EXPECT_EQ(c0["message"]["tool_calls"].arr.size(), static_cast<size_t>(1));
+            EXPECT_EQ(json::parse(c0["message"]["tool_calls"].arr[0]["function"]["arguments"].as_str())["path"].as_str(),
+                      std::string("split.py"));
+        }
+
+        {
+            auto j = run_case({1, 12, 2, 15, 7, 10});
+            const auto& c0 = j["choices"].arr[0];
+            EXPECT_EQ(c0["finish_reason"].as_str(), std::string("tool_calls"));
+            EXPECT_EQ(c0["message"]["content"].as_str(), std::string("Hi  tail"));
+            EXPECT_EQ(c0["message"]["tool_calls"].arr.size(), static_cast<size_t>(1));
+            EXPECT_EQ(c0["message"]["tool_calls"].arr[0]["function"]["name"].as_str(), std::string("write_file"));
+        }
     });
     run_test("muse_glimmer_thinking_controls_and_prompt_parity", []() {
         auto flatten = [](const json::Value& r) {

@@ -2672,11 +2672,24 @@ class OpenAIServer : public HttpServerBase {
         const json::Value* req_tools = (req.contains("tools") && req["tools"].is_array()) ? &req["tools"] : nullptr;
         const bool text_tool_tags = (req_tools != nullptr && !req_tools->arr.empty() && tok_.invoke_tool_id < 0);
         std::string text_tool_open_buf;
+        std::string text_tool_close_buf;
+        bool text_tool_saw_non_ws = false;
+        bool text_tool_is_json = false;
+        bool text_tool_in_str = false;
+        bool text_tool_escaped = false;
+        bool muse_atem_bare_invoke = false;
         static constexpr std::string_view kOpenToolTag = "<tool_call>";
         static constexpr std::string_view kCloseToolTag = "</tool_call>";
         static constexpr std::string_view kOpenFenceTag = "```tool_call";
         static constexpr std::string_view kCloseFenceTag = "```";
         std::string_view active_close_tag = kCloseToolTag;
+        auto reset_text_tool_scan = [&]() {
+            text_tool_close_buf.clear();
+            text_tool_saw_non_ws = false;
+            text_tool_is_json = false;
+            text_tool_in_str = false;
+            text_tool_escaped = false;
+        };
 
         auto parse_mode_name = [](ParseMode m) -> const char* {
             switch (m) {
@@ -2713,6 +2726,10 @@ class OpenAIServer : public HttpServerBase {
 
         auto flush_pending_utf8 = [&]() -> bool {
             bool ok = true;
+            if (!text_tool_close_buf.empty()) {
+                tool_buf += text_tool_close_buf;
+                text_tool_close_buf.clear();
+            }
             if (!text_tool_open_buf.empty()) {
                 if (mode == ParseMode::ToolJson) {
                     tool_buf += text_tool_open_buf;
@@ -2816,9 +2833,113 @@ class OpenAIServer : public HttpServerBase {
             }
             if (muse_in_atem) {
                 muse_in_atem = false;
+                muse_atem_bare_invoke = false;
                 finish_tool_buf();
             }
             return ok;
+        };
+
+        auto feed_text_tool_tags = [&](const std::string& piece, bool& client_ok) {
+            text_tool_open_buf += piece;
+            while (!text_tool_open_buf.empty() && !stop_triggered && client_ok) {
+                if (mode == ParseMode::ToolJson) {
+                    bool closed = false;
+                    for (size_t i = 0; i < text_tool_open_buf.size(); ++i) {
+                        const char c = text_tool_open_buf[i];
+                        if (!text_tool_saw_non_ws && c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+                            text_tool_saw_non_ws = true;
+                            text_tool_is_json = (c == '{' || c == '[');
+                        }
+                        if (text_tool_is_json && text_tool_in_str) {
+                            tool_buf.push_back(c);
+                            if (text_tool_escaped) {
+                                text_tool_escaped = false;
+                            } else if (c == '\\') {
+                                text_tool_escaped = true;
+                            } else if (c == '"') {
+                                text_tool_in_str = false;
+                            }
+                            continue;
+                        }
+                        if (text_tool_is_json && c == '"') {
+                            if (!text_tool_close_buf.empty()) {
+                                tool_buf += text_tool_close_buf;
+                                text_tool_close_buf.clear();
+                            }
+                            tool_buf.push_back(c);
+                            text_tool_in_str = true;
+                            text_tool_escaped = false;
+                            continue;
+                        }
+                        text_tool_close_buf.push_back(c);
+                        if (text_tool_close_buf == active_close_tag) {
+                            text_tool_close_buf.clear();
+                            text_tool_open_buf.erase(0, i + 1);
+                            finish_tool_buf();
+                            reset_text_tool_scan();
+                            set_mode(ParseMode::Content);
+                            closed = true;
+                            break;
+                        }
+                        size_t keep = 0;
+                        const size_t max_k = std::min(text_tool_close_buf.size(), active_close_tag.size() - 1);
+                        for (size_t k = max_k; k > 0; --k) {
+                            if (text_tool_close_buf.compare(text_tool_close_buf.size() - k, k,
+                                                            active_close_tag.data(), k) == 0) {
+                                keep = k;
+                                break;
+                            }
+                        }
+                        if (text_tool_close_buf.size() > keep) {
+                            const size_t flush_n = text_tool_close_buf.size() - keep;
+                            tool_buf.append(text_tool_close_buf, 0, flush_n);
+                            text_tool_close_buf.erase(0, flush_n);
+                        }
+                    }
+                    if (closed) continue;
+                    text_tool_open_buf.clear();
+                    break;
+                }
+                const size_t xml_pos = text_tool_open_buf.find(kOpenToolTag);
+                const size_t fence_pos = text_tool_open_buf.find(kOpenFenceTag);
+                size_t open_pos = std::string::npos;
+                size_t open_len = 0;
+                std::string_view close_tag = kCloseToolTag;
+                if (xml_pos != std::string::npos && (fence_pos == std::string::npos || xml_pos <= fence_pos)) {
+                    open_pos = xml_pos; open_len = kOpenToolTag.size(); close_tag = kCloseToolTag;
+                } else if (fence_pos != std::string::npos) {
+                    open_pos = fence_pos; open_len = kOpenFenceTag.size(); close_tag = kCloseFenceTag;
+                }
+                if (open_pos != std::string::npos) {
+                    if (open_pos > 0) {
+                        client_ok = emit_content_piece(text_tool_open_buf.substr(0, open_pos));
+                    }
+                    text_tool_open_buf.erase(0, open_pos + open_len);
+                    if (stop_triggered || !client_ok) break;
+                    tool_buf.clear();
+                    reset_text_tool_scan();
+                    active_close_tag = close_tag;
+                    set_mode(ParseMode::ToolJson);
+                    continue;
+                }
+                size_t hold = 0;
+                for (std::string_view tag : {kOpenToolTag, kOpenFenceTag}) {
+                    const size_t max_hold = std::min(text_tool_open_buf.size(), tag.size() - 1);
+                    for (size_t k = max_hold; k > hold; --k) {
+                        if (text_tool_open_buf.compare(text_tool_open_buf.size() - k, k,
+                                                       tag.data(), k) == 0) {
+                            hold = k;
+                            break;
+                        }
+                    }
+                }
+                if (text_tool_open_buf.size() > hold) {
+                    size_t emit_n = text_tool_open_buf.size() - hold;
+                    client_ok = emit_content_piece(text_tool_open_buf.substr(0, emit_n));
+                    text_tool_open_buf.erase(0, emit_n);
+                }
+                break;
+            }
         };
 
         auto maybe_keepalive = [&]() -> bool {
@@ -3004,10 +3125,12 @@ class OpenAIServer : public HttpServerBase {
                     }
                 } else if (mode == ParseMode::Content || mode == ParseMode::None) {
                     if (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) {
-                        static constexpr const char kAtemOpen[] = "<atem:function_calls>";
-                        static constexpr size_t kAtemOpenLen = 21;
-                        static constexpr const char kAtemClose[] = "</atem:function_calls>";
-                        static constexpr size_t kAtemCloseLen = 22;
+                        static constexpr std::string_view kAtemOpen = "<atem:function_calls>";
+                        static constexpr std::string_view kAtemClose = "</atem:function_calls>";
+                        static constexpr std::string_view kAtemInvokeOpen = "<atem:invoke";
+                        static constexpr std::string_view kAtemInvokeClose = "</atem:invoke>";
+                        static constexpr std::string_view kAtemDamaged1 = "<atem:function_calls";
+                        static constexpr std::string_view kAtemDamaged2 = "<atem:function_call>";
                         if (muse_in_atem) {
                             tool_buf += piece;
                         } else {
@@ -3015,22 +3138,66 @@ class OpenAIServer : public HttpServerBase {
                         }
                         while (true) {
                             if (!muse_in_atem) {
-                                size_t op = muse_atem_buf.find(kAtemOpen);
-                                if (op != std::string::npos) {
-                                    if (op > 0) {
-                                        client_ok = emit_content_piece(muse_atem_buf.substr(0, op));
+                                const size_t op_fc = muse_atem_buf.find(kAtemOpen);
+                                const size_t op_inv = muse_atem_buf.find(kAtemInvokeOpen);
+                                if (op_fc != std::string::npos && (op_inv == std::string::npos || op_fc <= op_inv)) {
+                                    if (op_fc > 0) {
+                                        client_ok = emit_content_piece(muse_atem_buf.substr(0, op_fc));
                                         if (stop_triggered || !client_ok) break;
                                     }
-                                    tool_buf = muse_atem_buf.substr(op);
+                                    tool_buf = muse_atem_buf.substr(op_fc);
                                     muse_atem_buf.clear();
                                     muse_in_atem = true;
+                                    muse_atem_bare_invoke = false;
+                                } else if (op_inv != std::string::npos) {
+                                    size_t emit_end = op_inv;
+                                    bool had_damaged_open = false;
+                                    if (op_inv > 0) {
+                                        size_t prev_end = muse_atem_buf.find_last_not_of(" \t\r\n", op_inv - 1);
+                                        if (prev_end != std::string::npos) {
+                                            const size_t prefix_len = prev_end + 1;
+                                            for (std::string_view dmg : {kAtemDamaged1, kAtemDamaged2}) {
+                                                if (prefix_len >= dmg.size() &&
+                                                    muse_atem_buf.compare(prefix_len - dmg.size(), dmg.size(), dmg.data(), dmg.size()) == 0) {
+                                                    emit_end = prefix_len - dmg.size();
+                                                    had_damaged_open = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (emit_end > 0) {
+                                        client_ok = emit_content_piece(muse_atem_buf.substr(0, emit_end));
+                                        if (stop_triggered || !client_ok) break;
+                                    }
+                                    tool_buf = muse_atem_buf.substr(op_inv);
+                                    muse_atem_buf.clear();
+                                    muse_in_atem = true;
+                                    muse_atem_bare_invoke = !had_damaged_open;
                                 } else {
                                     size_t hold = 0;
-                                    size_t max_k = std::min(muse_atem_buf.size(), kAtemOpenLen - 1);
-                                    for (size_t k = max_k; k > 0; --k) {
-                                        if (muse_atem_buf.compare(muse_atem_buf.size() - k, k, kAtemOpen, k) == 0) {
-                                            hold = k;
-                                            break;
+                                    size_t inv_prefix_hold = 0;
+                                    for (std::string_view tag : {kAtemOpen, kAtemInvokeOpen, kAtemDamaged2}) {
+                                        const size_t max_k = std::min(muse_atem_buf.size(), tag.size() - 1);
+                                        for (size_t k = max_k; k > 0; --k) {
+                                            if (muse_atem_buf.compare(muse_atem_buf.size() - k, k, tag.data(), k) == 0) {
+                                                if (k > hold) hold = k;
+                                                if (tag == kAtemInvokeOpen && k > inv_prefix_hold) inv_prefix_hold = k;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    const size_t before_inv_len = muse_atem_buf.size() - inv_prefix_hold;
+                                    if (before_inv_len > 0) {
+                                        size_t last_nw = muse_atem_buf.find_last_not_of(" \t\r\n", before_inv_len - 1);
+                                        if (last_nw != std::string::npos) {
+                                            const size_t prefix_len = last_nw + 1;
+                                            for (std::string_view dmg : {kAtemDamaged1, kAtemDamaged2}) {
+                                                if (prefix_len >= dmg.size() &&
+                                                    muse_atem_buf.compare(prefix_len - dmg.size(), dmg.size(), dmg.data(), dmg.size()) == 0) {
+                                                    hold = std::max(hold, muse_atem_buf.size() - (prefix_len - dmg.size()));
+                                                }
+                                            }
                                         }
                                     }
                                     if (muse_atem_buf.size() > hold) {
@@ -3042,12 +3209,25 @@ class OpenAIServer : public HttpServerBase {
                                 }
                             }
                             if (muse_in_atem) {
-                                size_t cp = tool_buf.find(kAtemClose);
-                                if (cp != std::string::npos) {
-                                    std::string after = tool_buf.substr(cp + kAtemCloseLen);
-                                    tool_buf.erase(cp + kAtemCloseLen);
+                                size_t close_end = std::string::npos;
+                                if (muse_atem_bare_invoke) {
+                                    size_t gt = tool_buf.find('>');
+                                    if (gt != std::string::npos && gt > 0 && tool_buf[gt - 1] == '/') {
+                                        close_end = gt + 1;
+                                    } else {
+                                        size_t cp = tool_buf.find(kAtemInvokeClose);
+                                        if (cp != std::string::npos) close_end = cp + kAtemInvokeClose.size();
+                                    }
+                                } else {
+                                    size_t cp = tool_buf.find(kAtemClose);
+                                    if (cp != std::string::npos) close_end = cp + kAtemClose.size();
+                                }
+                                if (close_end != std::string::npos) {
+                                    std::string after = tool_buf.substr(close_end);
+                                    tool_buf.erase(close_end);
                                     finish_tool_buf();
                                     muse_in_atem = false;
+                                    muse_atem_bare_invoke = false;
                                     if (!after.empty()) {
                                         muse_atem_buf += after;
                                         continue;
@@ -3058,63 +3238,7 @@ class OpenAIServer : public HttpServerBase {
                         }
                         if (stop_triggered) break;
                     } else if (text_tool_tags) {
-                        text_tool_open_buf += piece;
-                        while (!text_tool_open_buf.empty() && !stop_triggered && client_ok) {
-                            if (mode == ParseMode::ToolJson) {
-                                size_t close_pos = text_tool_open_buf.find(active_close_tag);
-                                if (close_pos != std::string::npos) {
-                                    tool_buf.append(text_tool_open_buf, 0, close_pos);
-                                    text_tool_open_buf.erase(0, close_pos + active_close_tag.size());
-                                    finish_tool_buf();
-                                    set_mode(ParseMode::Content);
-                                    continue;
-                                }
-                                if (text_tool_open_buf.size() >= active_close_tag.size()) {
-                                    size_t keep = active_close_tag.size() - 1;
-                                    tool_buf.append(text_tool_open_buf, 0, text_tool_open_buf.size() - keep);
-                                    text_tool_open_buf.erase(0, text_tool_open_buf.size() - keep);
-                                }
-                                break;
-                            }
-                            const size_t xml_pos = text_tool_open_buf.find(kOpenToolTag);
-                            const size_t fence_pos = text_tool_open_buf.find(kOpenFenceTag);
-                            size_t open_pos = std::string::npos;
-                            size_t open_len = 0;
-                            std::string_view close_tag = kCloseToolTag;
-                            if (xml_pos != std::string::npos && (fence_pos == std::string::npos || xml_pos <= fence_pos)) {
-                                open_pos = xml_pos; open_len = kOpenToolTag.size(); close_tag = kCloseToolTag;
-                            } else if (fence_pos != std::string::npos) {
-                                open_pos = fence_pos; open_len = kOpenFenceTag.size(); close_tag = kCloseFenceTag;
-                            }
-                            if (open_pos != std::string::npos) {
-                                if (open_pos > 0) {
-                                    client_ok = emit_content_piece(text_tool_open_buf.substr(0, open_pos));
-                                }
-                                text_tool_open_buf.erase(0, open_pos + open_len);
-                                if (stop_triggered || !client_ok) break;
-                                tool_buf.clear();
-                                active_close_tag = close_tag;
-                                set_mode(ParseMode::ToolJson);
-                                continue;
-                            }
-                            size_t hold = 0;
-                            for (std::string_view tag : {kOpenToolTag, kOpenFenceTag}) {
-                                const size_t max_hold = std::min(text_tool_open_buf.size(), tag.size() - 1);
-                                for (size_t k = max_hold; k > hold; --k) {
-                                    if (text_tool_open_buf.compare(text_tool_open_buf.size() - k, k,
-                                                                   tag.data(), k) == 0) {
-                                        hold = k;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (text_tool_open_buf.size() > hold) {
-                                size_t emit_n = text_tool_open_buf.size() - hold;
-                                client_ok = emit_content_piece(text_tool_open_buf.substr(0, emit_n));
-                                text_tool_open_buf.erase(0, emit_n);
-                            }
-                            break;
-                        }
+                        feed_text_tool_tags(piece, client_ok);
                         if (stop_triggered) break;
                     } else {
                         client_ok = emit_content_piece(piece);
@@ -3122,18 +3246,8 @@ class OpenAIServer : public HttpServerBase {
                     }
                 } else if (mode == ParseMode::ToolJson) {
                     if (text_tool_tags) {
-                        text_tool_open_buf += piece;
-                        size_t close_pos = text_tool_open_buf.find(active_close_tag);
-                        if (close_pos != std::string::npos) {
-                            tool_buf.append(text_tool_open_buf, 0, close_pos);
-                            text_tool_open_buf.erase(0, close_pos + active_close_tag.size());
-                            finish_tool_buf();
-                            set_mode(ParseMode::Content);
-                        } else if (text_tool_open_buf.size() >= active_close_tag.size()) {
-                            size_t keep = active_close_tag.size() - 1;
-                            tool_buf.append(text_tool_open_buf, 0, text_tool_open_buf.size() - keep);
-                            text_tool_open_buf.erase(0, text_tool_open_buf.size() - keep);
-                        }
+                        feed_text_tool_tags(piece, client_ok);
+                        if (stop_triggered) break;
                     } else {
                         tool_buf += (tok_.chat_template == Tokenizer::ChatTemplate::Gemma4 ||
                                      tok_.chat_template == Tokenizer::ChatTemplate::Mistral5 ||

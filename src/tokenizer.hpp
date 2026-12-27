@@ -3568,26 +3568,49 @@ public:
             bool self_closing = (inv_gt > inv_s && block[inv_gt - 1] == '/');
             size_t inv_e = inv_gt + 1;
             std::string body;
+            bool recovered_invoke = false;
             if (!self_closing) {
                 size_t close_p = block.find("</atem:invoke>", inv_gt + 1);
-                if (close_p == std::string::npos) break;
-                body = block.substr(inv_gt + 1, close_p - (inv_gt + 1));
-                inv_e = close_p + 14;
+                if (close_p != std::string::npos) {
+                    body = block.substr(inv_gt + 1, close_p - (inv_gt + 1));
+                    inv_e = close_p + 14;
+                } else {
+                    size_t next_inv = block.find("<atem:invoke", inv_gt + 1);
+                    size_t fc_close = block.find("</atem:function_calls>", inv_gt + 1);
+                    size_t fallback_e = std::min(next_inv, fc_close);
+                    if (fallback_e == std::string::npos) break;
+                    body = block.substr(inv_gt + 1, fallback_e - (inv_gt + 1));
+                    inv_e = fallback_e;
+                    recovered_invoke = true;
+                }
             }
 
             json::Value args_obj;
             args_obj.type = json::Value::Object;
             size_t ppos = 0;
+            bool truncated_param = false;
             while (ppos < body.size()) {
                 size_t ps = body.find("<atem:parameter", ppos);
                 if (ps == std::string::npos) break;
                 size_t pgt = body.find('>', ps);
-                if (pgt == std::string::npos) break;
+                if (pgt == std::string::npos) {
+                    truncated_param = true;
+                    break;
+                }
                 std::string ptag = body.substr(ps, pgt - ps + 1);
                 std::string pname = extract_attr(ptag, "name");
-                size_t pe = body.find("</atem:parameter>", pgt + 1);
-                if (pe == std::string::npos) break;
-                std::string raw_val = body.substr(pgt + 1, pe - (pgt + 1));
+                bool param_self_closing = (pgt > ps && body[pgt - 1] == '/');
+                std::string raw_val;
+                size_t next_ppos = pgt + 1;
+                if (!param_self_closing) {
+                    size_t pe = body.find("</atem:parameter>", pgt + 1);
+                    if (pe == std::string::npos) {
+                        truncated_param = true;
+                        break;
+                    }
+                    raw_val = body.substr(pgt + 1, pe - (pgt + 1));
+                    next_ppos = pe + 17;
+                }
                 if (!pname.empty()) {
                     const std::string stype = find_param_schema_type(tool_name, pname);
                     if (stype == "string") {
@@ -3609,9 +3632,12 @@ public:
                         }
                     }
                 }
-                ppos = pe + 17;
+                ppos = next_ppos;
             }
-            if (!tool_name.empty()) {
+            if (recovered_invoke && body.find_first_not_of(" \t\r\n", ppos) != std::string::npos) {
+                truncated_param = true;
+            }
+            if (!tool_name.empty() && !truncated_param) {
                 out.emplace_back(std::move(tool_name), json::dump(args_obj));
             }
             pos = inv_e;
