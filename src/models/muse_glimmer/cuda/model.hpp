@@ -1,6 +1,7 @@
 #pragma once
 #include "ds_tp_comm.hpp"
 #include "elastic_decode.hpp"
+#include "model_backend.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/sampled_dispatch_policy.hpp"
 #include "models/muse_glimmer/cuda/dflash2.hpp"
@@ -60,7 +61,7 @@ struct MuseGlimmerSlotCacheCuda {
     std::vector<__nv_bfloat16*> v_caches;
 };
 
-class MuseGlimmerModel {
+class MuseGlimmerModel : public ModelBackend {
 public:
     MuseGlimmerConfig cfg;
     SafetensorsFile st;
@@ -88,11 +89,6 @@ public:
     bool decode_lt_gateup = true;
     int decode_lt_qkvg_min_b = 16;
 
-    int max_seq_len = 32768;
-    int max_batch_tokens = 1024;
-    int max_slots = 4;
-    int num_kv_blocks = 0;
-    int num_snapshots = 0;
     int inplace_max_trunc_ = 0;
     int tp_size = 1;
     int tp_rank = 0;
@@ -106,9 +102,7 @@ public:
     int tp_kv_head_start_ = 0;
     int tp_inter_local_ = 0;
     int tp_inter_start_ = 0;
-    int draft_k = 0;
     bool spec_ngram = false;
-    std::string dflash2_dir;
     PpConfig pp_cfg;
     PpWanSchedulerConfig pp_wan_cfg;
     PpWanTelemetry pp_wan_telemetry;
@@ -166,8 +160,6 @@ public:
     int32_t* h_dry_toks_pinned = nullptr;
     float* h_dry_vals_pinned = nullptr;
 
-    bool use_cuda_graph = true;
-    bool profile_stages = false;
     std::vector<cudaGraphExec_t> decode_graphs;
     std::vector<cudaGraphExec_t> batch_decode_graphs;
     std::vector<cudaGraphExec_t> batch_decode_logits_graphs;
@@ -206,31 +198,37 @@ public:
     std::vector<void*> owned_allocs;
     std::vector<void*> owned_pinned_allocs;
 
-    ~MuseGlimmerModel();
+    MuseGlimmerModel() {
+        max_slots = 4;
+        max_batch_tokens = 1024;
+    }
+    ~MuseGlimmerModel() override;
 
-    void load(const std::string& model_dir, int max_seq = 32768, int max_chunk = 1024, int n_slots = 4);
-    void reset_cache(int slot_id = 0);
+    std::string arch_name() const override { return "muse_glimmer"; }
+    void load(const std::string& model_dir, int max_seq = 32768, int max_chunk = 1024, int n_slots = 4) override;
+    void reset_cache(int slot_id = 0) override;
     int prefill_mega_chunk_size() const { return max_batch_tokens; }
     int inplace_prefix_max_truncate() const { return inplace_max_trunc_; }
     size_t kv_bytes_allocated() const { return kv_bytes_total_; }
     void fill_runtime_profile(RuntimeProfile& p) const;
 
-    int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
-    void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0);
-    bool supports_tail_sampling() const {
+    int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) override;
+    void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) override;
+    bool supports_tail_sampling() const override {
         return pp_cfg.enabled() && pp_cfg.role == PpRole::Head && pp_comm && !pp_comm->is_failed_over();
     }
     int32_t forward_and_sample(
         const int32_t* h_tokens, int T, int start_pos,
         float temp, float top_p, int top_k, float min_p,
-        std::mt19937& rng, int slot_id = 0);
+        std::mt19937& rng, int slot_id = 0) override;
     int32_t forward_and_sample_with_params(
         const int32_t* h_tokens, int T, int start_pos,
         const PpSamplingParams& sp, int slot_id = 0);
 
+    using ModelBackend::forward_batch_decode_sampled;
     void forward_batch_decode_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
-        int B, int32_t* h_out_tokens);
+        int B, int32_t* h_out_tokens) override;
     void forward_batch_decode_logits(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, std::vector<float>& h_logits_flat);
@@ -241,10 +239,10 @@ public:
         const int* top_ks = nullptr, const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr);
 
-    bool has_vision() const { return false; }
+    bool has_vision() const override { return false; }
     bool ssd_cache_enabled() const { return false; }
     bool supports_ragged_prefill() const { return false; }
-    int max_dspark_slots() const { return (df2.loaded || (spec_ngram && draft_k > 0)) ? max_slots : 0; }
+    int max_dspark_slots() const override { return (df2.loaded || (spec_ngram && draft_k > 0)) ? max_slots : 0; }
     int dspark_swa_window() const { return df2.loaded ? df2.window_size : 0; }
     int dspark_kv_cap() const { return df2.loaded ? df2.kv_cap : 0; }
     ElasticDecodePolicy elastic_decode_policy() const {
@@ -259,17 +257,15 @@ public:
         return elastic_batch_draft_k(
             elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
     }
-    void set_slot_block_table(int, const int32_t*, int) {}
+    void set_slot_block_table(int, const int32_t*, int) override {}
     void set_common_prefix_pages(int) {}
-    void save_boundary_snapshot(int, int) {}
-    void restore_boundary_snapshot(int, int) {}
+    void save_boundary_snapshot(int, int) override {}
+    void restore_boundary_snapshot(int, int) override {}
     bool export_prefix_to_ssd(int, const std::vector<int64_t>&, int, const std::vector<int32_t>&, int) { return false; }
     bool import_prefix_from_ssd(const std::vector<int64_t>&, RadixPrefixCache&, PrefixMatch&) { return false; }
-    template <typename... Args> void clear_slot_vision(Args&&...) {}
-    template <typename... Args> void prepare_slot_vision(Args&&...) {}
-    void commit_dspark_context(int accepted_len, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
+    void commit_dspark_context(int accepted_len, int start_pos, int slot_id = 0, int aux_tok_offset = 0) override;
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
-                                     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) {
+                                     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) override {
         if (!counts || !start_pos || !slot_ids) return;
         for (int b = 0; b < B; ++b) {
             if (counts[b] > 0) {
@@ -287,8 +283,15 @@ public:
         return requested_k;
     }
     int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
-    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
-                      const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr) {
+    using ModelBackend::draft_tokens;
+    using ModelBackend::draft_tokens_batch;
+    using ModelBackend::forward_verify_greedy;
+    using ModelBackend::forward_batch_verify_sampled;
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0) override {
+        draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, nullptr, nullptr);
+    }
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
+                      const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q = nullptr) {
         if (df2.loaded) {
             (void)df2.draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, sel_params, h_out_q);
         } else {
@@ -296,8 +299,12 @@ public:
         }
     }
     void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
+                            int B_seq, int num_draft, int32_t* h_out_drafts) override {
+        draft_tokens_batch(h_anchors, h_pos, h_slots, B_seq, num_draft, h_out_drafts, nullptr, nullptr);
+    }
+    void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
                             int B_seq, int num_draft, int32_t* h_out_drafts,
-                            const DFlash2SelectParams* h_sel_params = nullptr,
+                            const DFlash2SelectParams* h_sel_params,
                             DraftTokenDist* h_out_q = nullptr) {
         for (int b = 0; b < B_seq; ++b) {
             draft_tokens(h_anchors[b], h_pos[b], num_draft,
@@ -306,13 +313,26 @@ public:
                          h_out_q ? (h_out_q + (size_t)b * (size_t)num_draft) : nullptr);
         }
     }
-    void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id = 0, int aux_tok_offset = 0);
+    void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens) override {
+        forward_verify_greedy(h_tokens, L, start_pos, h_out_tokens, 0, 0);
+    }
+    void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id, int aux_tok_offset = 0);
     void forward_batch_verify_greedy(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
-                                     int B, int L, int32_t* h_out_tokens);
+                                     int B, int L, int32_t* h_out_tokens) override;
     SpecVerifyResult forward_verify_sampled(
         const int32_t* h_tokens, int L, int start_pos,
         float temp, float top_p, std::mt19937& rng,
-        const ThinkingBudgetTracker* think_tracker = nullptr,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
+        int slot_id = 0, int top_k = 0) override {
+        return forward_verify_sampled(
+            h_tokens, L, start_pos, temp, top_p, rng,
+            static_cast<const ThinkingBudgetTracker*>(nullptr),
+            top_k, draft_dists, 0.0f, nullptr, slot_id, 0);
+    }
+    SpecVerifyResult forward_verify_sampled(
+        const int32_t* h_tokens, int L, int start_pos,
+        float temp, float top_p, std::mt19937& rng,
+        const ThinkingBudgetTracker* think_tracker,
         int top_k = 0,
         const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
         float min_p = 0.0f,
@@ -330,15 +350,15 @@ public:
         const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists = nullptr,
         const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr);
-    void rollback_conv_states(int accepted_len, int slot_id = 0);
+    void rollback_conv_states(int accepted_len, int slot_id = 0) override;
     void rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B) {
         for (int b = 0; b < B; ++b) {
             rollback_conv_states(h_accepted_lens[b], h_slot_ids[b]);
         }
     }
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
-    void reset_profile();
-    void print_profile();
+    void reset_profile() override;
+    void print_profile() const override;
     void print_loop_stats() const {}
     void run_tp_worker_loop();
     void shutdown_tp_workers();

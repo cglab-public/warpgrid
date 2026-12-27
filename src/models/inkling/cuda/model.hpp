@@ -5,6 +5,7 @@
 #include "models/inkling/rocm/model.hpp"
 #else
 #include "elastic_decode.hpp"
+#include "model_backend.hpp"
 #include "models/inkling/config.hpp"
 #include "models/inkling/cuda/dspark.hpp"
 #include "prefix_cache.hpp"
@@ -163,7 +164,7 @@ struct VisitCache {
     __nv_bfloat16* mlp_conv_prefill_snap_h = nullptr;
 };
 
-class Inkling2Model {
+class Inkling2Model : public ModelBackend {
 public:
     InklingConfig cfg;
     SafetensorsFile st;
@@ -235,14 +236,7 @@ public:
     uint8_t* d_exp_act_fp4_s[kMoeStreams] = {};
     uint8_t* d_exp_act_scale_s[kMoeStreams] = {};
 
-    // Runtime workspace
-    int max_slots = 8;
-    int max_seq_len = 32768;
-    int max_batch_tokens = 2048;
-    int max_blocks_per_seq = 0;
-    int num_kv_blocks = 0;
-    int num_snapshots = 0;
-    int snapshots_in_vram = 0;               // ids >= snapshots_in_vram live in pinned host RAM
+    int snapshots_in_vram = 0;
 
     int32_t* d_tokens = nullptr;
     int32_t* d_pos = nullptr;                // [1] device pos for CUDA graph decode
@@ -345,10 +339,6 @@ public:
     __nv_bfloat16* d_aux_mega_ = nullptr;  // Transient [4, aux_mega_T_, D] for depth-first mega-batch prefill
     std::vector<__nv_bfloat16> h_aux_mega_; // Host fallback [4, aux_mega_T_, D] if VRAM slab alloc fails with DSpark loaded
     int aux_mega_T_ = 0;
-    int draft_k = 0;                       // 0 = disabled, 1..7 = DSpark speculative tokens
-    std::string draft_vocab_file;          // optional frequency-ranked pruned draft vocab binary
-    std::string dflash2_dir;
-    int moe_group_thresh = 64;             // T >= thresh uses grouped cuBLAS prefill MoE (T < 64 stays pure GPU!)
     bool save_conv_snaps = false;
     int tp_size = 1;
     int tp_rank = 0;
@@ -356,8 +346,6 @@ public:
     TpNcclComm tp_comm;
     bool tp_broadcast_guard = false;
 
-    bool use_bf16_gemv = true;
-    bool use_cuda_graph = true;
     bool head_nvfp4 = false;
     bool draft_nvfp4 = false;
     bool dense_nvfp4 = false;
@@ -388,8 +376,6 @@ public:
     void* h_embed_mapped = nullptr;          // zero-copy host-mapped embed.weight in --low-mem
     __nv_bfloat16* d_dense_dequant_ws = nullptr; // shared scratch for FP8->BF16 prefill in --low-mem
     double kv_budget_gb = 0.0;
-    bool profile_stages = false;
-    // Recorded once by load() for the dashboard runtime profile
     double load_time_s = 0.0;
     size_t kv_bytes_total = 0;
 
@@ -418,35 +404,34 @@ public:
     double prof_moe_mxfp8_ms = 0.0;
     double prof_lm_head_ms = 0.0;
     int prof_steps = 0;
-    void reset_profile();
-    void print_profile() const;
+    void reset_profile() override;
+    void print_profile() const override;
 
     Inkling2Model() = default;
-    ~Inkling2Model();
+    ~Inkling2Model() override;
 
-    void load(const std::string& model_dir, int max_seq = 32768, int max_chunk = 512, int n_slots = 8);
-    void reset_cache(int slot_id = 0);
-    void save_prefill_snapshot(int slot_id);
-    void restore_prefill_snapshot(int slot_id);
-    void save_boundary_snapshot(int slot_id, int snap_id);
-    void restore_boundary_snapshot(int slot_id, int snap_id);
-    void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);
+    std::string arch_name() const override { return "inkling2"; }
+    void load(const std::string& model_dir, int max_seq = 32768, int max_chunk = 512, int n_slots = 8) override;
+    void reset_cache(int slot_id = 0) override;
+    void save_prefill_snapshot(int slot_id) override;
+    void restore_prefill_snapshot(int slot_id) override;
+    void save_boundary_snapshot(int slot_id, int snap_id) override;
+    void restore_boundary_snapshot(int slot_id, int snap_id) override;
+    void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) override;
     bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
-    void fill_runtime_profile(RuntimeProfile& p) const; // startup only
-    void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
+    void fill_runtime_profile(RuntimeProfile& p) const;
+    void fill_cold_moe_metrics(ColdMoeMetrics& cm) const override;
     uint64_t compute_model_fingerprint(const std::string& model_dir) const;
     bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens,
                               int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id);
     bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
                                 RadixPrefixCache& pcache, PrefixMatch& out_match);
 
-    // Forward a chunk of tokens for `slot_id` starting at start_pos, returns greedy next token
-    int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
+    int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) override;
 
-    // Parallel batched decode: B active sequences (1 token each), returns greedy next token for all B
     void forward_batch_decode_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
-        int B, int32_t* h_out_tokens);
+        int B, int32_t* h_out_tokens) override;
 
     void forward_batch_decode_logits(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
@@ -464,15 +449,30 @@ public:
         const int* top_ks = nullptr, std::mt19937* const* rngs = nullptr,
         const float* min_ps = nullptr);
 
-    // Speculative verify (slot 0): forward T (<=8) tokens, return greedy next token for ALL T positions
-    void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens);
+    using ModelBackend::forward_batch_verify_sampled;
+    using ModelBackend::draft_tokens;
+    using ModelBackend::draft_tokens_batch;
+
+    void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) override;
 
     void forward_verify_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits);
 
     SpecVerifyResult forward_verify_sampled(
         const int32_t* h_tokens, int T, int start_pos,
         float temp, float top_p, std::mt19937& rng,
-        const ThinkingBudgetTracker* think_tracker = nullptr,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
+        int slot_id = 0, int top_k = 0) override {
+        (void)slot_id;
+        return forward_verify_sampled(
+            h_tokens, T, start_pos, temp, top_p, rng,
+            static_cast<const ThinkingBudgetTracker*>(nullptr),
+            top_k, draft_dists, 0.0f, nullptr);
+    }
+
+    SpecVerifyResult forward_verify_sampled(
+        const int32_t* h_tokens, int T, int start_pos,
+        float temp, float top_p, std::mt19937& rng,
+        const ThinkingBudgetTracker* think_tracker,
         int top_k = 0,
         const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
         float min_p = 0.0f,
@@ -480,7 +480,7 @@ public:
 
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
-        int B, int L, int32_t* h_out_tokens);
+        int B, int L, int32_t* h_out_tokens) override;
 
     void forward_batch_verify_logits(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
@@ -498,27 +498,24 @@ public:
         const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr);
 
-    // Roll back conv states for `slot_id` to post-step `accepted_len - 1` (1 <= accepted_len <= L)
-    void rollback_conv_states(int accepted_len, int slot_id = 0);
+    void rollback_conv_states(int accepted_len, int slot_id = 0) override;
     void rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B);
 
-    // Save aux states of token index `aux_tok_offset + count - 1` into d_last_aux[slot_id]
-    // and store context KV for `[aux_tok_offset .. aux_tok_offset + count - 1]` into dspark slot_id
     int dspark_swa_window() const { return !dflash2_dir.empty() ? 2048 : 0; }
-    void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
+    void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0) override;
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
-                                     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
+                                     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) override;
 
     void sync_streams();
     void destroy_cuda_graphs();
     void run_tp_worker_loop();
     void shutdown_tp_workers();
-    bool has_vision() const { return vision.loaded; }
+    bool has_vision() const override { return vision.loaded; }
     void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
-                             const std::vector<int32_t>& prompt_ids, int32_t image_token_id);
-    void clear_slot_vision(int slot_id);
+                             const std::vector<int32_t>& prompt_ids, int32_t image_token_id) override;
+    void clear_slot_vision(int slot_id) override;
 
-    int max_dspark_slots() const { return dspark.max_dspark_slots; }
+    int max_dspark_slots() const override { return dspark.max_dspark_slots; }
     ElasticDecodePolicy elastic_decode_policy() const {
         return elastic_policy_for(ElasticModelFamily::Inkling2Mini, !dflash2_dir.empty());
     }
@@ -528,8 +525,11 @@ public:
             elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
     }
 
-    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
-                      const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr) {
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0) override {
+        draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, nullptr, nullptr);
+    }
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
+                      const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q = nullptr) {
         dspark.draft_tokens(anchor_tok, anchor_pos,
                             d_last_aux + (int64_t)slot_id * 4 * cfg.hidden_size,
                             cfg.hidden_size, num_draft, h_out_drafts, slot_id, sel_params, h_out_q);
@@ -538,15 +538,21 @@ public:
     void draft_tokens_batch(
         const int32_t* h_anchor_toks, const int32_t* h_anchor_pos,
         const int32_t* h_slot_ids, int B, int num_draft,
+        int32_t* h_out_drafts) override {
+        draft_tokens_batch(h_anchor_toks, h_anchor_pos, h_slot_ids, B, num_draft, h_out_drafts, nullptr, nullptr);
+    }
+    void draft_tokens_batch(
+        const int32_t* h_anchor_toks, const int32_t* h_anchor_pos,
+        const int32_t* h_slot_ids, int B, int num_draft,
         int32_t* h_out_drafts,
-        const DFlash2SelectParams* h_sel_params = nullptr,
+        const DFlash2SelectParams* h_sel_params,
         DraftTokenDist* h_out_q = nullptr) {
         dspark.draft_dflash2_tokens_batch(
             h_anchor_toks, h_anchor_pos, h_slot_ids, B, num_draft,
             h_out_drafts, h_sel_params, h_out_q);
     }
 
-    void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0);
+    void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) override;
 
 private:
     void free_slot_vision_local(int slot_id);

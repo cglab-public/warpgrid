@@ -136,6 +136,9 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/sampled_dispatch_policy.hpp"
 #if defined(WARPGRID_METAL)
+#include "models/inkling/metal/model.hpp"
+#include "models/qwen4/metal/model.hpp"
+#include "models/nemochonk/metal/model.hpp"
 #include "models/muse_glimmer/metal/model.hpp"
 #include "models/hy4_flash/metal/model.hpp"
 #endif
@@ -197,6 +200,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "vulkan/vulkan_mobile_plan.hpp"
 #include "../src/generic_model.hpp"
 #include "../src/server.hpp"
+#include "../src/server_runner.hpp"
 #include "../src/deepseek_config.hpp"
 #ifndef _WIN32
 #include "../src/engram.hpp"
@@ -18618,6 +18622,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_chat_template_registry.inc"
 #include "test_speculative_driver.inc"
 #include "test_model_config_loader.inc"
+#include "test_main_dispatch.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -18722,6 +18727,11 @@ int main(int argc, char** argv) {
     run_test("model_config_loader_arrays_eos_rope_and_layer_mask", test_model_config_loader_arrays_eos_rope_and_layer_mask);
     run_test("model_config_loader_file_io_and_identity", test_model_config_loader_file_io_and_identity);
     run_test("model_config_loader_model_configs_parity", test_model_config_loader_model_configs_parity);
+    run_test("main_dispatch_nemochonk_options", test_main_dispatch_nemochonk_options);
+    run_test("main_dispatch_muse_glimmer_options", test_main_dispatch_muse_glimmer_options);
+    run_test("main_dispatch_server_launch_config", test_main_dispatch_server_launch_config);
+    run_test("main_dispatch_reap_profile_helper", test_main_dispatch_reap_profile_helper);
+    run_test("main_dispatch_model_backend_parity", test_main_dispatch_model_backend_parity);
     run_test("glm_loop_config_validation_errors", test_glm_loop_config_validation_errors);
     run_test("glm_loop_config_parse_real_glm54_json", test_glm_loop_config_parse_real_glm54_json);
     run_test("glm_loop_weight_name_remapping", test_glm_loop_weight_name_remapping);

@@ -5605,7 +5605,7 @@ void Qwen4Model::reset_profile() {
     }
 }
 
-void Qwen4Model::print_profile() {
+void Qwen4Model::print_profile() const {
     if (prof.steps <= 0) return;
     double inv = 1.0 / (double)prof.steps;
     double tot = (prof.hc_ms + prof.ple_ms + prof.lin_proj_ms + prof.deltanet_ms +

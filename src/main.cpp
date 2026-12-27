@@ -38,6 +38,7 @@
 #include "hicache_policy.hpp"
 #include "expert_pool.hpp"
 #include "cluster_discovery.hpp"
+#include "server_runner.hpp"
 
 struct ClusterDiscoveryOptions {
     bool discover = false;
@@ -421,21 +422,37 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     }
 
     {
-        ink::OpenAIServer<ink::GenericTransformerModel> server(
-            model, tok, o.served_name, o.port, o.otlp_endpoint, o.api_key,
-            o.default_temp, o.default_top_p, o.verbose, o.loop_stop, o.default_thinking_budget,
-            o.default_min_p, o.default_dry_multiplier, o.default_dry_base,
-            o.default_dry_allowed_length, o.default_dry_penalty_last_n, o.dashboard,
-            o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold,
-            o.default_top_k, o.default_reserve_answer_tokens);
-        server.set_bind_host(o.bind_host);
-        server.set_model_display_name(ink::resolve_dashboard_model_name(
-            o.served_name, o.served_name_explicit, o.model_path));
-        if (model.pp_comm) {
-            server.set_pipeline_parallel_comm(model.pp_comm.get(), &model.pp_wan_telemetry);
-        }
-        ink::SignalShutdownGuard sig_guard(server);
-        server.run();
+        ink::ServerLaunchConfig scfg;
+        scfg.served_name = o.served_name;
+        scfg.served_name_explicit = o.served_name_explicit;
+        scfg.model_dir = o.model_path;
+        scfg.bind_host = o.bind_host;
+        scfg.port = o.port;
+        scfg.otlp_endpoint = o.otlp_endpoint;
+        scfg.api_key = o.api_key;
+        scfg.default_temp = o.default_temp;
+        scfg.default_top_p = o.default_top_p;
+        scfg.verbose = o.verbose;
+        scfg.loop_stop = o.loop_stop;
+        scfg.default_thinking_budget = o.default_thinking_budget;
+        scfg.default_min_p = o.default_min_p;
+        scfg.default_dry_multiplier = o.default_dry_multiplier;
+        scfg.default_dry_base = o.default_dry_base;
+        scfg.default_dry_allowed_length = o.default_dry_allowed_length;
+        scfg.default_dry_penalty_last_n = o.default_dry_penalty_last_n;
+        scfg.dashboard = o.dashboard;
+        scfg.dashboard_cors_origin = o.dashboard_cors_origin;
+        scfg.loop_action = o.loop_action;
+        scfg.loop_nudge = o.loop_nudge;
+        scfg.loop_tool_threshold = o.loop_tool_threshold;
+        scfg.default_top_k = o.default_top_k;
+        scfg.default_reserve_answer_tokens = o.default_reserve_answer_tokens;
+        ink::run_openai_server<ink::OpenAIServer<ink::GenericTransformerModel>>(
+            model, tok, scfg, [&](ink::OpenAIServer<ink::GenericTransformerModel>& server) {
+                if (model.pp_comm) {
+                    server.set_pipeline_parallel_comm(model.pp_comm.get(), &model.pp_wan_telemetry);
+                }
+            });
     }
     if (!o.export_expert_profile_path.empty()) model.export_expert_profile(o.export_expert_profile_path);
     return 0;
@@ -2610,6 +2627,37 @@ int main(int argc, char** argv) {
     }
 
     try {
+#if !defined(WARPGRID_NO_CUDA)
+        auto make_server_launch_cfg = [&]() -> ink::ServerLaunchConfig {
+            ink::ServerLaunchConfig scfg;
+            scfg.served_name = served_name;
+            scfg.served_name_explicit = served_name_explicit;
+            scfg.model_dir = model_dir;
+            scfg.bind_host = bind_host;
+            scfg.port = port;
+            scfg.otlp_endpoint = otlp_endpoint;
+            scfg.api_key = api_key;
+            scfg.default_temp = default_temp;
+            scfg.default_top_p = default_top_p;
+            scfg.verbose = verbose;
+            scfg.loop_stop = loop_stop;
+            scfg.default_thinking_budget = default_thinking_budget;
+            scfg.default_min_p = default_min_p;
+            scfg.default_dry_multiplier = default_dry_multiplier;
+            scfg.default_dry_base = default_dry_base;
+            scfg.default_dry_allowed_length = default_dry_allowed_length;
+            scfg.default_dry_penalty_last_n = default_dry_penalty_last_n;
+            scfg.dashboard = dashboard;
+            scfg.dashboard_cors_origin = dashboard_cors_origin;
+            scfg.loop_action = loop_action;
+            scfg.loop_nudge = loop_nudge;
+            scfg.loop_tool_threshold = loop_tool_threshold;
+            scfg.default_top_k = default_top_k;
+            scfg.default_reserve_answer_tokens = default_reserve_answer_tokens;
+            scfg.scout_cfg = scout_cfg;
+            return scfg;
+        };
+#endif
         auto make_generic_run_opts = [&]() -> GenericRunOptions {
             GenericRunOptions o;
             o.model_path = model_dir;
@@ -3562,28 +3610,13 @@ int main(int argc, char** argv) {
                 return 0;
             }
 
-            // Official Qwen4-35B-A3B thinking-mode / agentic reference sampling defaults
-            // (temp=1.0, top_p=0.95, top_k=20, min_p=0.0, DRY=0.0) unless overridden on the CLI.
-            if (!default_temp_explicit) default_temp = 1.0f;
-            if (!default_top_p_explicit) default_top_p = 0.95f;
-            if (!default_top_k_explicit) default_top_k = 20;
-
-            {
-                ink::OpenAIServer<ink::Qwen4Model> server(
-                    qmodel, tok, served_name, port, otlp_endpoint, api_key,
-                    default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                    default_min_p, default_dry_multiplier, default_dry_base,
-                    default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                    dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                    default_top_k, default_reserve_answer_tokens);
-                server.set_bind_host(bind_host);
-                server.set_model_display_name(ink::resolve_dashboard_model_name(
-                    served_name, served_name_explicit, model_dir));
-                server.set_prefill_scout(scout_cfg);
-                server.set_expert_pool_client(q4_expert_pool_guard.client.get());
-                ink::SignalShutdownGuard sig_guard(server);
-                server.run();
-            }
+            auto scfg = make_server_launch_cfg();
+            scfg.apply_sampling_defaults(
+                default_temp_explicit, 1.0f, default_top_p_explicit, 0.95f, default_top_k_explicit, 20);
+            ink::run_openai_server<ink::OpenAIServer<ink::Qwen4Model>>(
+                qmodel, tok, scfg, [&](ink::OpenAIServer<ink::Qwen4Model>& server) {
+                    server.set_expert_pool_client(q4_expert_pool_guard.client.get());
+                });
             qmodel.shutdown_tp_workers();
             return 0;
         }
@@ -3621,22 +3654,9 @@ int main(int argc, char** argv) {
                 return 0;
             }
 
-            if (!default_temp_explicit) default_temp = 1.0f;
-            if (!default_top_p_explicit) default_top_p = 0.99f;
-
-            ink::OpenAIServer<ink::ErgoModel> server(
-                emodel, tok, served_name, port, otlp_endpoint, api_key,
-                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                default_min_p, default_dry_multiplier, default_dry_base,
-                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                default_top_k, default_reserve_answer_tokens);
-            server.set_bind_host(bind_host);
-            server.set_model_display_name(ink::resolve_dashboard_model_name(
-                served_name, served_name_explicit, model_dir));
-            server.set_prefill_scout(scout_cfg);
-            ink::SignalShutdownGuard sig_guard(server);
-            server.run();
+            auto scfg = make_server_launch_cfg();
+            scfg.apply_sampling_defaults(default_temp_explicit, 1.0f, default_top_p_explicit, 0.99f);
+            ink::run_openai_server<ink::OpenAIServer<ink::ErgoModel>>(emodel, tok, scfg);
             return 0;
         }
 #endif
@@ -3759,19 +3779,8 @@ int main(int argc, char** argv) {
                 return 0;
             }
 
-            ink::OpenAIServer<ink::Hy4FlashModel> server(
-                hmodel, tok, served_name, port, otlp_endpoint, api_key,
-                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                default_min_p, default_dry_multiplier, default_dry_base,
-                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                default_top_k, default_reserve_answer_tokens);
-            server.set_bind_host(bind_host);
-            server.set_model_display_name(ink::resolve_dashboard_model_name(
-                served_name, served_name_explicit, model_dir));
-            server.set_prefill_scout(scout_cfg);
-            ink::SignalShutdownGuard sig_guard(server);
-            server.run();
+            ink::run_openai_server<ink::OpenAIServer<ink::Hy4FlashModel>>(
+                hmodel, tok, make_server_launch_cfg());
             hmodel.shutdown_tp_workers();
             return 0;
         }
@@ -3838,24 +3847,12 @@ int main(int argc, char** argv) {
                 return 0;
             }
 
-            ink::OpenAIServer<ink::GlmLoopModel> server(
-                gmodel, tok, served_name, port, otlp_endpoint, api_key,
-                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                default_min_p, default_dry_multiplier, default_dry_base,
-                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                default_top_k, default_reserve_answer_tokens);
-            server.set_bind_host(bind_host);
-            server.set_model_display_name(ink::resolve_dashboard_model_name(
-                served_name, served_name_explicit, model_dir));
-            server.set_prefill_scout(scout_cfg);
-            ink::SignalShutdownGuard sig_guard(server);
-            server.run();
+            ink::run_openai_server<ink::OpenAIServer<ink::GlmLoopModel>>(
+                gmodel, tok, make_server_launch_cfg());
             gmodel.shutdown_tp_workers();
             return 0;
         }
 #endif
-#if !defined(WARPGRID_ROCM)
         if (ink::NemoChonkConfig::is_nemochonk_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "NemoChonk";
             ink::Tokenizer tok;
@@ -3869,23 +3866,26 @@ int main(int argc, char** argv) {
             nmodel.tp_master = tp_master;
             nmodel.cold_moe_pct = ds_cold_moe.cold_pct;
             nmodel.moe_nvme_dir = ds_cold_moe.nvme_dir;
-#if !defined(WARPGRID_ROCM)
-            nmodel.rank_cache_dir = rank_cache_dir;
-#endif
-#if defined(WARPGRID_METAL) || defined(WARPGRID_ROCM)
-            nmodel.dflash2_dir = dflash2_dir;
-#else
+            bool nc_is_df2 = false;
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             if (!dflash2_dir.empty()) {
-                if (ink::NemoChonkDFlash2Config::is_dflash2_dir(dflash2_dir)) {
-                    nmodel.dflash2_dir = dflash2_dir;
-                } else {
-                    nmodel.mtp_model_dir = dflash2_dir;
-                }
+                nc_is_df2 = ink::NemoChonkDFlash2Config::is_dflash2_dir(dflash2_dir);
             }
+#endif
+            const auto nc_opts = ink::resolve_nemochonk_dispatch(
+                ink::active_dispatch_backend(), max_chunk, max_chunk_explicit,
+                max_slots, max_slots_explicit, bench_mode, draft_k,
+                dflash2_dir, nc_is_df2, eagle3_path, mtp_tree, rank_cache_dir);
+#if !defined(WARPGRID_ROCM)
+            nmodel.rank_cache_dir = nc_opts.rank_cache_dir;
+#endif
+            nmodel.dflash2_dir = nc_opts.dflash2_dir;
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+            nmodel.mtp_model_dir = nc_opts.mtp_model_dir;
 #endif
             nmodel.eagle3_path = eagle3_path;
             nmodel.mtp_draft_vocab = mtp_draft_vocab;
-            nmodel.draft_k = (draft_k > 0) ? draft_k : ((!dflash2_dir.empty() || !eagle3_path.empty() || mtp_tree) ? 3 : 0);
+            nmodel.draft_k = nc_opts.draft_k;
             nmodel.dflash2_tree = dflash2_tree;
             nmodel.dflash2_tree_size = dflash2_tree_size;
             nmodel.mtp_tree = mtp_tree;
@@ -3897,14 +3897,8 @@ int main(int argc, char** argv) {
             nmodel.prefix_cache_enabled = ink::resolve_prefix_cache_enabled(no_prefix_cache, expert_bank_serve_port);
             nmodel.reap_profile_enabled = reap_profile_enabled;
             nmodel.reap_profile_out = reap_profile_out;
-#if defined(WARPGRID_METAL)
-            int nc_chunk = max_chunk_explicit ? max_chunk : 1024;
-#elif defined(WARPGRID_ROCM)
-            int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
-#else
-            int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
-#endif
-            int nc_slots = (bench_mode && !max_slots_explicit) ? 1 : max_slots;
+            int nc_chunk = nc_opts.prefill_chunk;
+            int nc_slots = nc_opts.slots;
             int nc_max_seq = max_seq;
             if (expert_bank_serve_port > 0 && is_expert_bank_layers_auto(expert_bank_layers_spec)) {
                 auto meta_cfg = ink::NemoChonkConfig::load_from_dir(model_dir);
@@ -4035,267 +4029,21 @@ int main(int argc, char** argv) {
                         nmodel.lm_head.is_mxfp8() ? 1 : 0,
                         nc_cold_hit);
                 fprintf(stderr, "[nemochonk bench] output: %s\n", tok.decode(gen, false).c_str());
-                if (!reap_profile_out.empty() && nmodel.supports_reap_profile()) {
-                    std::string tsv = nmodel.dump_reap_profile_tsv(false);
-                    if (ink::write_reap_tsv_file(reap_profile_out, tsv)) {
-                        fprintf(stderr, "[warpgrid] wrote REAP profile to %s\n", reap_profile_out.c_str());
-                    } else {
-                        fprintf(stderr, "[warpgrid] warning: failed to write REAP profile to %s\n", reap_profile_out.c_str());
-                    }
-                }
+                ink::maybe_write_reap_profile(nmodel, reap_profile_out);
                 nmodel.shutdown_tp_workers();
                 return 0;
             }
 
-            if (!default_temp_explicit) default_temp = 0.0f;
-            if (!default_top_p_explicit) default_top_p = 1.0f;
-
-            {
-                ink::OpenAIServer<ink::NemoChonkModel> server(
-                    nmodel, tok, served_name, port, otlp_endpoint, api_key,
-                    default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                    default_min_p, default_dry_multiplier, default_dry_base,
-                    default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                    dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                    default_top_k, default_reserve_answer_tokens);
-                server.set_bind_host(bind_host);
-                server.set_model_display_name(ink::resolve_dashboard_model_name(
-                    served_name, served_name_explicit, model_dir));
-                server.set_prefill_scout(scout_cfg);
-                server.set_expert_pool_client(expert_pool_guard.client.get());
-                ink::SignalShutdownGuard sig_guard(server);
-                server.run();
-            }
-            if (!reap_profile_out.empty() && nmodel.supports_reap_profile()) {
-                std::string tsv = nmodel.dump_reap_profile_tsv(false);
-                if (ink::write_reap_tsv_file(reap_profile_out, tsv)) {
-                    fprintf(stderr, "[warpgrid] wrote REAP profile to %s\n", reap_profile_out.c_str());
-                } else {
-                    fprintf(stderr, "[warpgrid] warning: failed to write REAP profile to %s\n", reap_profile_out.c_str());
-                }
-            }
+            auto scfg = make_server_launch_cfg();
+            scfg.apply_sampling_defaults(default_temp_explicit, 0.0f, default_top_p_explicit, 1.0f);
+            ink::run_openai_server<ink::OpenAIServer<ink::NemoChonkModel>>(
+                nmodel, tok, scfg, [&](ink::OpenAIServer<ink::NemoChonkModel>& server) {
+                    server.set_expert_pool_client(expert_pool_guard.client.get());
+                });
+            ink::maybe_write_reap_profile(nmodel, reap_profile_out);
             nmodel.shutdown_tp_workers();
             return 0;
         }
-#endif
-#if !defined(WARPGRID_METAL)
-        if (ink::NemoChonkConfig::is_nemochonk_model_dir(model_dir)) {
-            if (served_name == "Inkling-2-Mini") served_name = "NemoChonk";
-            ink::Tokenizer tok;
-            std::string tok_path = model_dir + "/tekken.json";
-            tok.load_tekken(tok_path);
-            tok.set_chat_template(ink::Tokenizer::ChatTemplate::Mistral5);
-
-            ink::NemoChonkModel nmodel;
-            nmodel.tp_size = tp_size;
-            nmodel.tp_rank = tp_rank;
-            nmodel.tp_master = tp_master;
-            nmodel.cold_moe_pct = ds_cold_moe.cold_pct;
-            nmodel.moe_nvme_dir = ds_cold_moe.nvme_dir;
-#if defined(WARPGRID_ROCM)
-            nmodel.dflash2_dir = dflash2_dir;
-#else
-            if (!dflash2_dir.empty()) {
-                if (ink::NemoChonkDFlash2Config::is_dflash2_dir(dflash2_dir)) {
-                    nmodel.dflash2_dir = dflash2_dir;
-                } else {
-                    nmodel.mtp_model_dir = dflash2_dir;
-                }
-            }
-#endif
-            nmodel.eagle3_path = eagle3_path;
-            nmodel.mtp_draft_vocab = mtp_draft_vocab;
-            nmodel.draft_k = (draft_k > 0) ? draft_k : ((!dflash2_dir.empty() || !eagle3_path.empty() || mtp_tree) ? 3 : 0);
-            nmodel.dflash2_tree = dflash2_tree;
-            nmodel.dflash2_tree_size = dflash2_tree_size;
-            nmodel.mtp_tree = mtp_tree;
-            nmodel.mtp_tree_size = mtp_tree_size;
-            nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
-            nmodel.draft_nvfp4 = draft_nvfp4;
-            nmodel.spec_ngram = spec_ngram;
-            nmodel.use_cuda_graph = !no_graph;
-            nmodel.prefix_cache_enabled = ink::resolve_prefix_cache_enabled(no_prefix_cache, expert_bank_serve_port);
-            nmodel.reap_profile_enabled = reap_profile_enabled;
-            nmodel.reap_profile_out = reap_profile_out;
-#ifdef WARPGRID_ROCM
-            int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
-#else
-            int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
-#endif
-            int nc_slots = (bench_mode && !max_slots_explicit) ? 1 : max_slots;
-            int nc_max_seq = max_seq;
-            if (expert_bank_serve_port > 0 && is_expert_bank_layers_auto(expert_bank_layers_spec)) {
-                auto meta_cfg = ink::NemoChonkConfig::load_from_dir(model_dir);
-                const std::string standby_quant = detect_nemochonk_quant_format_fast(model_dir);
-                const uint64_t standby_digest = ink::compute_expert_pool_weight_digest(
-                    model_dir, meta_cfg.moe.expert_latent_dim, meta_cfg.moe.num_experts, standby_quant);
-                int rc = run_expert_bank_standby_server(
-                    nmodel, "NemoChonk",
-                    static_cast<uint32_t>(meta_cfg.moe.expert_latent_dim),
-                    static_cast<uint32_t>(meta_cfg.moe.num_experts),
-                    static_cast<uint32_t>(nc_chunk),
-                    bind_host, expert_bank_serve_port, standby_digest, standby_quant, api_key,
-                    [&](int ls, int le) {
-                        nmodel.expert_bank_layer_start = ls;
-                        nmodel.expert_bank_layer_end = le;
-                        nmodel.load(model_dir, 128, nc_chunk, 1);
-                    },
-                    cluster_disc_opts, ep_transport);
-                nmodel.shutdown_tp_workers();
-                return rc;
-            }
-            if (expert_bank_serve_port > 0) {
-                int ls = 0, le = 100000;
-                if (!expert_bank_layers_spec.empty()) {
-                    ink::parse_expert_pool_layer_range(expert_bank_layers_spec, ls, le);
-                }
-                nmodel.expert_bank_layer_start = ls;
-                nmodel.expert_bank_layer_end = le;
-                nc_max_seq = 128;
-                nc_slots = 1;
-            }
-            ExpertPoolGuard<ink::NemoChonkModel> expert_pool_guard;
-            if (expert_bank_serve_port == 0 && !expert_peers.empty() && tp_rank == 0) {
-                auto meta_cfg = ink::NemoChonkConfig::load_from_dir(model_dir);
-                const int num_blocks = static_cast<int>(meta_cfg.blocks.size());
-                const std::string pre_quant = detect_nemochonk_quant_format_fast(model_dir);
-                const uint64_t pre_digest = ink::compute_expert_pool_weight_digest(
-                    model_dir, meta_cfg.moe.expert_latent_dim, meta_cfg.moe.num_experts, pre_quant);
-                const uint64_t est_bpl = estimate_nemochonk_moe_bytes_per_layer(model_dir, meta_cfg, pre_quant);
-                nmodel.auto_peer_cold_moe = (ds_cold_moe.cold_pct > 0);
-                expert_pool_guard = connect_and_plan_expert_peers(
-                    nmodel, num_blocks, est_bpl,
-                    static_cast<uint32_t>(meta_cfg.moe.expert_latent_dim),
-                    static_cast<uint32_t>(meta_cfg.moe.num_experts),
-                    expert_peers, expert_peer_deadline_ms, pre_digest, pre_quant, tp_size,
-                    cluster_disc_opts, ep_transport);
-            }
-            nmodel.load(model_dir, nc_max_seq, nc_chunk, nc_slots);
-            if (tp_size > 1 && tp_rank > 0) {
-                nmodel.run_tp_worker_loop();
-                return 0;
-            }
-
-            const std::string pool_quant = nmodel.expert_pool_quant_format();
-            const uint64_t pool_digest = ink::compute_expert_pool_weight_digest(
-                model_dir, nmodel.cfg.moe.expert_latent_dim, nmodel.cfg.moe.num_experts, pool_quant);
-
-            if (expert_bank_serve_port > 0) {
-                int rc = run_expert_bank_server(
-                    nmodel, "NemoChonk", static_cast<int>(nmodel.cfg.blocks.size()),
-                    static_cast<uint32_t>(nmodel.cfg.moe.expert_latent_dim), static_cast<uint32_t>(nmodel.cfg.moe.num_experts),
-                    bind_host, expert_bank_serve_port, expert_bank_layers_spec,
-                    pool_digest, pool_quant, api_key, cluster_disc_opts, ep_transport);
-                nmodel.shutdown_tp_workers();
-                return rc;
-            }
-
-            if (bench_mode) {
-                std::string prompt = "<s>[INST]What is the capital of France?[/INST]";
-                auto pids = tok.encode(prompt, true);
-                nmodel.reset_cache(0);
-                auto t0 = std::chrono::steady_clock::now();
-                int32_t next_tok = nmodel.forward_and_greedy(pids.data(), (int)pids.size(), 0, 0);
-                if (nmodel.df2.loaded) {
-                    nmodel.commit_dspark_context((int)pids.size(), 0, 0);
-                }
-                auto t1 = std::chrono::steady_clock::now();
-                double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                std::vector<int32_t> gen;
-                gen.push_back(next_tok);
-                int pos = (int)pids.size();
-                auto d0 = std::chrono::steady_clock::now();
-                int total_spec_steps = 0;
-                int total_spec_accepted = 0;
-                if ((nmodel.df2.loaded || nmodel.mtp.loaded || nmodel.spec_ngram) && nmodel.draft_k > 0) {
-                    int k = std::min(nmodel.draft_k, ink::NemoChonkModel::kMaxVerifyT - 1);
-                    int32_t step_out[ink::NemoChonkModel::kMaxVerifyT];
-                    while ((int)gen.size() < bench_tokens && pos < nmodel.max_seq_len) {
-                        if (tok.is_stop_token(next_tok)) break;
-                        int rem_ctx = nmodel.max_seq_len - pos;
-                        int rem_out = bench_tokens - (int)gen.size();
-                        int k_step = std::min(k, std::min(rem_ctx - 1, rem_out - 1));
-                        int produced = 0;
-                        if (k_step > 0) {
-                            produced = nmodel.forward_spec_step_greedy(next_tok, pos, k_step, step_out, 0);
-                            ++total_spec_steps;
-                            total_spec_accepted += (produced - 1);
-                        } else {
-                            step_out[0] = nmodel.forward_and_greedy(&next_tok, 1, pos, 0);
-                            produced = 1;
-                        }
-                        for (int i = 0; i < produced && (int)gen.size() < bench_tokens; ++i) {
-                            next_tok = step_out[i];
-                            gen.push_back(next_tok);
-                            ++pos;
-                            if (tok.is_stop_token(next_tok)) break;
-                        }
-                    }
-                } else {
-                    for (int step = 1; step < bench_tokens; ++step) {
-                        if (tok.is_stop_token(next_tok)) break;
-                        next_tok = nmodel.forward_and_greedy(&next_tok, 1, pos, 0);
-                        gen.push_back(next_tok);
-                        ++pos;
-                    }
-                }
-                auto d1 = std::chrono::steady_clock::now();
-                double dec_s = std::chrono::duration<double>(d1 - d0).count();
-                int dec_n = (int)gen.size() > 1 ? (int)gen.size() - 1 : 0;
-                double mean_acc = total_spec_steps > 0 ? (double)total_spec_accepted / total_spec_steps : 0.0;
-                fprintf(stderr, "[nemochonk bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s) [df2=%s mtp=%s ngram=%d mean_a=%.2f fast_fp8=%d lm_fp8=%d cold_hit=%.1f%%]\n",
-                        pids.size(), prefill_ms, prefill_ms > 0 ? pids.size() * 1000.0 / prefill_ms : 0.0,
-                        dec_n, dec_s, dec_s > 0 ? dec_n / dec_s : 0.0,
-                        (nmodel.df2.loaded && nmodel.draft_k > 0) ? "on" : "off",
-                        (nmodel.mtp.loaded && nmodel.draft_k > 0) ? "on" : "off",
-                        nmodel.spec_ngram ? 1 : 0, mean_acc, nmodel.fast_fp8 ? 1 : 0,
-                        nmodel.lm_head.is_mxfp8() ? 1 : 0,
-                        ink::nemochonk_cold_moe_hit_rate(nmodel.cold_hits, nmodel.cold_misses) * 100.0);
-                fprintf(stderr, "[nemochonk bench] output: %s\n", tok.decode(gen, false).c_str());
-                if (!reap_profile_out.empty() && nmodel.supports_reap_profile()) {
-                    std::string tsv = nmodel.dump_reap_profile_tsv(false);
-                    if (ink::write_reap_tsv_file(reap_profile_out, tsv)) {
-                        fprintf(stderr, "[warpgrid] wrote REAP profile to %s\n", reap_profile_out.c_str());
-                    } else {
-                        fprintf(stderr, "[warpgrid] warning: failed to write REAP profile to %s\n", reap_profile_out.c_str());
-                    }
-                }
-                nmodel.shutdown_tp_workers();
-                return 0;
-            }
-
-            if (!default_temp_explicit) default_temp = 0.0f;
-            if (!default_top_p_explicit) default_top_p = 1.0f;
-
-            {
-                ink::OpenAIServer<ink::NemoChonkModel> server(
-                    nmodel, tok, served_name, port, otlp_endpoint, api_key,
-                    default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                    default_min_p, default_dry_multiplier, default_dry_base,
-                    default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                    dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                    default_top_k, default_reserve_answer_tokens);
-                server.set_bind_host(bind_host);
-                server.set_model_display_name(ink::resolve_dashboard_model_name(
-                    served_name, served_name_explicit, model_dir));
-                server.set_prefill_scout(scout_cfg);
-                server.set_expert_pool_client(expert_pool_guard.client.get());
-                ink::SignalShutdownGuard sig_guard(server);
-                server.run();
-            }
-            if (!reap_profile_out.empty() && nmodel.supports_reap_profile()) {
-                std::string tsv = nmodel.dump_reap_profile_tsv(false);
-                if (ink::write_reap_tsv_file(reap_profile_out, tsv)) {
-                    fprintf(stderr, "[warpgrid] wrote REAP profile to %s\n", reap_profile_out.c_str());
-                } else {
-                    fprintf(stderr, "[warpgrid] warning: failed to write REAP profile to %s\n", reap_profile_out.c_str());
-                }
-            }
-            nmodel.shutdown_tp_workers();
-            return 0;
-        }
-#endif
-#if !defined(WARPGRID_METAL)
         if (ink::MuseGlimmerConfig::is_muse_glimmer_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "Muse-Glimmer-1.5";
             ink::Tokenizer tok;
@@ -4306,22 +4054,25 @@ int main(int argc, char** argv) {
             mgmodel.tp_size = tp_size;
             mgmodel.tp_rank = tp_rank;
             mgmodel.tp_master = tp_master;
+            const auto mg_opts = ink::resolve_muse_glimmer_dispatch(
+                ink::active_dispatch_backend(), max_chunk, max_chunk_explicit,
+                bench_mode, bench_prefill, draft_k, dflash2_dir, spec_ngram, no_graph,
+                ink::kMaxDraftTokens);
 #if defined(WARPGRID_ROCM)
-            mgmodel.use_hip_graph = !no_graph;
-#else
-            mgmodel.use_cuda_graph = !no_graph;
+            mgmodel.use_hip_graph = mg_opts.use_hip_graph;
+#elif !defined(WARPGRID_METAL)
+            mgmodel.use_cuda_graph = mg_opts.use_cuda_graph;
 #endif
             mgmodel.dflash2_dir = dflash2_dir;
             mgmodel.spec_ngram = spec_ngram;
-            mgmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : (spec_ngram ? 5 : 0));
+            mgmodel.draft_k = mg_opts.draft_k;
             mgmodel.pp_wan_cfg = pp_wan_cfg;
             if (pp_cfg.enabled()) {
                 if (!pp_listen_host_explicit) pp_cfg.listen_host = bind_host;
                 pp_cfg.tp_size = static_cast<uint32_t>(std::max(1, tp_size));
                 mgmodel.pp_cfg = pp_cfg;
             }
-            int mg_chunk = max_chunk_explicit ? max_chunk : 2048;
-            mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
+            mgmodel.load(model_dir, max_seq, mg_opts.prefill_chunk, max_slots);
             if (tp_size > 1 && tp_rank > 0) {
                 mgmodel.run_tp_worker_loop();
                 return 0;
@@ -4387,12 +4138,16 @@ int main(int argc, char** argv) {
                 mgmodel.reset_cache(0);
                 auto tp0 = std::chrono::steady_clock::now();
                 int32_t next_tok = 0;
+#if defined(WARPGRID_METAL)
+                next_tok = mgmodel.forward_and_greedy(prompt_ids.data(), (int)prompt_ids.size(), 0, 0);
+#else
                 for (int p = 0; p < (int)prompt_ids.size();) {
                     const int n = std::min(mgmodel.max_batch_tokens, (int)prompt_ids.size() - p);
                     next_tok = mgmodel.forward_and_greedy(prompt_ids.data() + p, n, p, 0);
                     mgmodel.commit_dspark_context(n, p, 0);
                     p += n;
                 }
+#endif
                 auto tp1 = std::chrono::steady_clock::now();
                 int pos = (int)prompt_ids.size();
                 std::vector<int32_t> gen_ids;
@@ -4403,6 +4158,59 @@ int main(int argc, char** argv) {
                     mgmodel.profile_stages = true;
                 }
                 int gen_steps = 0;
+#if defined(WARPGRID_METAL)
+                int spec_rounds = 0;
+                int spec_accepted = 0;
+                if (mgmodel.max_dspark_slots() > 0 && mgmodel.draft_k > 0) {
+                    mgmodel.commit_dspark_context((int)prompt_ids.size(), 0, 0, 0);
+                    const int k = mgmodel.effective_batch_draft_k(1, mgmodel.draft_k);
+                    std::vector<int32_t> drafts((size_t)k);
+                    std::vector<int32_t> vin((size_t)(k + 1));
+                    std::vector<int32_t> vout((size_t)(k + 1));
+                    while (gen_steps + 1 < bench_tokens) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        int nd = mgmodel.try_draft_tokens(next_tok, pos, k, drafts.data(), 0);
+                        if (nd <= 0) {
+                            next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                            mgmodel.commit_dspark_context(1, pos, 0, 0);
+                            pos += 1;
+                            gen_ids.push_back(next_tok);
+                            ++gen_steps;
+                            continue;
+                        }
+                        vin[0] = next_tok;
+                        for (int i = 0; i < nd; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
+                        mgmodel.forward_verify_greedy(vin.data(), nd + 1, pos, vout.data(), 0);
+                        int acc = 0;
+                        while (acc < nd && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
+                        int emitted = acc + 1;
+                        mgmodel.rollback_conv_states(emitted, 0);
+                        mgmodel.commit_dspark_context(emitted, pos, 0, 0);
+                        ++spec_rounds;
+                        spec_accepted += acc;
+                        for (int i = 0; i < acc && gen_steps + 1 < bench_tokens; ++i) {
+                            int32_t dt = drafts[(size_t)i];
+                            gen_ids.push_back(dt);
+                            ++gen_steps;
+                            if (tok.is_stop_token(dt)) { next_tok = dt; break; }
+                        }
+                        if (tok.is_stop_token(next_tok)) { pos += emitted; break; }
+                        next_tok = vout[(size_t)acc];
+                        if (gen_steps + 1 < bench_tokens) {
+                            gen_ids.push_back(next_tok);
+                            ++gen_steps;
+                        }
+                        pos += emitted;
+                    }
+                } else {
+                    for (int step = 1; step < bench_tokens; ++step) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                        gen_ids.push_back(next_tok);
+                        ++gen_steps;
+                    }
+                }
+#else
                 int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
                 if (mgmodel.draft_k > 0 && (!mgmodel.dflash2_dir.empty() || mgmodel.spec_ngram)) {
                     int32_t drafts[16], verify_in[16], verify_out[16];
@@ -4463,6 +4271,7 @@ int main(int argc, char** argv) {
                         ++gen_steps;
                     }
                 }
+#endif
                 auto td1 = std::chrono::steady_clock::now();
                 if (profile_mode) mgmodel.print_profile();
                 double ps = std::chrono::duration<double>(tp1 - tp0).count();
@@ -4472,6 +4281,15 @@ int main(int argc, char** argv) {
                     if (!tok.is_stop_token(id)) text += tok.decode_token(id, false);
                 }
                 printf("Prompt (%zu tok): %.1f ms (%.1f tok/s)\n", prompt_ids.size(), ps * 1e3, prompt_ids.size() / std::max(ps, 1e-9));
+#if defined(WARPGRID_METAL)
+                if (spec_rounds > 0) {
+                    printf("Decode (%d tok): %.1f ms (%.1f tok/s, spec rounds=%d, mean_accepted=%.2f)\n",
+                           gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9),
+                           spec_rounds, (double)spec_accepted / (double)spec_rounds);
+                } else {
+                    printf("Decode (%d tok): %.1f ms (%.1f tok/s)\n", gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9));
+                }
+#else
                 if (spec_steps > 0) {
                     printf("Decode (%d tok): %.1f ms (%.1f tok/s, spec_steps=%d, mean_a=%.2f, accept=%.1f%%)\n",
                            gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9),
@@ -4480,240 +4298,21 @@ int main(int argc, char** argv) {
                 } else {
                     printf("Decode (%d tok): %.1f ms (%.1f tok/s)\n", gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9));
                 }
+#endif
                 printf("Output: %s\n", text.c_str());
                 mgmodel.shutdown_tp_workers();
                 return 0;
             }
 
-            if (!default_temp_explicit) default_temp = 1.0f;
-            if (!default_top_p_explicit) default_top_p = 0.95f;
-            if (!default_top_k_explicit) default_top_k = 64;
-
-            ink::OpenAIServer<ink::MuseGlimmerModel> server(
-                mgmodel, tok, served_name, port, otlp_endpoint, api_key,
-                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                default_min_p, default_dry_multiplier, default_dry_base,
-                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                default_top_k, default_reserve_answer_tokens);
-            server.set_bind_host(bind_host);
-            server.set_model_display_name(ink::resolve_dashboard_model_name(
-                served_name, served_name_explicit, model_dir));
-            server.set_prefill_scout(scout_cfg);
-            if (mgmodel.pp_comm) {
-                server.set_pipeline_parallel_comm(mgmodel.pp_comm.get(), &mgmodel.pp_wan_telemetry);
-            }
-            ink::SignalShutdownGuard sig_guard(server);
-            server.run();
-            mgmodel.shutdown_tp_workers();
-            return 0;
-        }
-#endif
-        if (ink::MuseGlimmerConfig::is_muse_glimmer_model_dir(model_dir)) {
-            if (served_name == "Inkling-2-Mini") served_name = "Muse-Glimmer-1.5";
-            ink::Tokenizer tok;
-            tok.load(model_dir + "/tokenizer.json");
-            tok.set_chat_template(ink::Tokenizer::ChatTemplate::MuseGlimmer);
-
-            ink::MuseGlimmerModel mgmodel;
-            mgmodel.tp_size = tp_size;
-            mgmodel.tp_rank = tp_rank;
-            mgmodel.tp_master = tp_master;
-#if defined(WARPGRID_ROCM)
-            mgmodel.use_hip_graph = !no_graph;
-#elif !defined(WARPGRID_METAL)
-            mgmodel.use_cuda_graph = !no_graph;
-#endif
-            mgmodel.dflash2_dir = dflash2_dir;
-            mgmodel.spec_ngram = spec_ngram;
-            const int max_mg_server_k = !dflash2_dir.empty() ? (ink::kMaxDraftTokens - 1) : 7;
-            const int default_mg_k = !dflash2_dir.empty() ? (bench_mode ? 15 : max_mg_server_k) : (spec_ngram ? 5 : 0);
-            mgmodel.draft_k = (draft_k > 0) ? draft_k : default_mg_k;
-            if (!bench_mode && bench_prefill == 0 && mgmodel.draft_k > max_mg_server_k) {
-                mgmodel.draft_k = max_mg_server_k;
-            }
-            mgmodel.pp_wan_cfg = pp_wan_cfg;
-            if (pp_cfg.enabled()) {
-                if (!pp_listen_host_explicit) pp_cfg.listen_host = bind_host;
-                pp_cfg.tp_size = static_cast<uint32_t>(std::max(1, tp_size));
-                mgmodel.pp_cfg = pp_cfg;
-            }
-#if defined(WARPGRID_METAL)
-            int mg_chunk = max_chunk_explicit ? max_chunk : 2048;
-#else
-            int mg_chunk = max_chunk_explicit ? max_chunk : 1024;
-#endif
-            mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
-            if (tp_size > 1 && tp_rank > 0) {
-                mgmodel.run_tp_worker_loop();
-                return 0;
-            }
-            if (pp_cfg.role == ink::PpRole::Worker || pp_cfg.role == ink::PpRole::Tail) {
-                ink::ClusterNodeAnnouncer pp_announcer;
-                const uint64_t pp_digest = ink::compute_expert_pool_weight_digest(
-                    model_dir, mgmodel.cfg.hidden_size, 0, "dense");
-                start_cluster_node_announcer(
-                    pp_announcer, cluster_disc_opts,
-                    pp_cfg.role == ink::PpRole::Tail ? "pp_tail" : "pp_worker",
-                    pp_cfg.listen_host, static_cast<uint16_t>(pp_cfg.listen_port),
-                    current_build_expert_pool_backend_id(), pp_digest, "dense");
-                mgmodel.run_pp_worker_loop();
-                pp_announcer.stop();
-                mgmodel.shutdown_tp_workers();
-                return 0;
-            }
-
-            if (bench_prefill > 0) {
-                std::vector<int32_t> ptoks(bench_prefill);
-                const int vocab = std::max(2, mgmodel.cfg.vocab_size);
-                for (int i = 0; i < bench_prefill; ++i) ptoks[i] = (1000 + i % 5000) % vocab;
-                mgmodel.reset_cache(0);
-                if (profile_mode) {
-                    mgmodel.reset_profile();
-                    mgmodel.profile_stages = true;
-                }
-                auto t0 = std::chrono::steady_clock::now();
-                mgmodel.forward_and_greedy(ptoks.data(), bench_prefill, 0, 0);
-                auto t1 = std::chrono::steady_clock::now();
-                if (profile_mode) mgmodel.print_profile();
-                double s = std::chrono::duration<double>(t1 - t0).count();
-                printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s, KV %.1f MB\n",
-                       bench_prefill, mgmodel.max_batch_tokens, s, bench_prefill / s,
-                       mgmodel.kv_bytes_allocated() / 1e6);
-                mgmodel.shutdown_tp_workers();
-                return 0;
-            }
-
-            if (bench_mode) {
-                json::Value req;
-                req.type = json::Value::Object;
-                json::Value msgs;
-                msgs.type = json::Value::Array;
-                json::Value um;
-                um.type = json::Value::Object;
-                json::Value role_v;
-                role_v.type = json::Value::String;
-                role_v.str = "user";
-                json::Value content_v;
-                content_v.type = json::Value::String;
-                content_v.str = bench_prompt.empty() ? "What is the capital of France?" : bench_prompt;
-                um.obj["role"] = std::move(role_v);
-                um.obj["content"] = std::move(content_v);
-                msgs.arr.push_back(std::move(um));
-                req.obj["messages"] = std::move(msgs);
-                json::Value eff_v;
-                eff_v.type = json::Value::String;
-                eff_v.str = "low";
-                req.obj["reasoning_effort"] = std::move(eff_v);
-                auto prompt_ids = tok.encode_chat(req);
-                mgmodel.reset_cache(0);
-                auto tp0 = std::chrono::steady_clock::now();
-                int32_t next_tok = mgmodel.forward_and_greedy(prompt_ids.data(), (int)prompt_ids.size(), 0, 0);
-                auto tp1 = std::chrono::steady_clock::now();
-                int pos = (int)prompt_ids.size();
-                std::vector<int32_t> gen_ids;
-                gen_ids.push_back(next_tok);
-                auto td0 = std::chrono::steady_clock::now();
-                if (profile_mode) {
-                    mgmodel.reset_profile();
-                    mgmodel.profile_stages = true;
-                }
-                int gen_steps = 0;
-                int spec_rounds = 0;
-                int spec_accepted = 0;
-#if defined(WARPGRID_METAL) || defined(WARPGRID_ROCM)
-                if (mgmodel.max_dspark_slots() > 0 && mgmodel.draft_k > 0) {
-                    mgmodel.commit_dspark_context((int)prompt_ids.size(), 0, 0, 0);
-                    const int k = mgmodel.effective_batch_draft_k(1, mgmodel.draft_k);
-                    std::vector<int32_t> drafts((size_t)k);
-                    std::vector<int32_t> vin((size_t)(k + 1));
-                    std::vector<int32_t> vout((size_t)(k + 1));
-                    while (gen_steps + 1 < bench_tokens) {
-                        if (tok.is_stop_token(next_tok)) break;
-                        int nd = mgmodel.try_draft_tokens(next_tok, pos, k, drafts.data(), 0);
-                        if (nd <= 0) {
-                            next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
-                            mgmodel.commit_dspark_context(1, pos, 0, 0);
-                            pos += 1;
-                            gen_ids.push_back(next_tok);
-                            ++gen_steps;
-                            continue;
-                        }
-                        vin[0] = next_tok;
-                        for (int i = 0; i < nd; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
-                        mgmodel.forward_verify_greedy(vin.data(), nd + 1, pos, vout.data(), 0);
-                        int acc = 0;
-                        while (acc < nd && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
-                        int emitted = acc + 1;
-                        mgmodel.rollback_conv_states(emitted, 0);
-                        mgmodel.commit_dspark_context(emitted, pos, 0, 0);
-                        ++spec_rounds;
-                        spec_accepted += acc;
-                        for (int i = 0; i < acc && gen_steps + 1 < bench_tokens; ++i) {
-                            int32_t dt = drafts[(size_t)i];
-                            gen_ids.push_back(dt);
-                            ++gen_steps;
-                            if (tok.is_stop_token(dt)) { next_tok = dt; break; }
-                        }
-                        if (tok.is_stop_token(next_tok)) { pos += emitted; break; }
-                        next_tok = vout[(size_t)acc];
-                        if (gen_steps + 1 < bench_tokens) {
-                            gen_ids.push_back(next_tok);
-                            ++gen_steps;
-                        }
-                        pos += emitted;
+            auto scfg = make_server_launch_cfg();
+            scfg.apply_sampling_defaults(
+                default_temp_explicit, 1.0f, default_top_p_explicit, 0.95f, default_top_k_explicit, 64);
+            ink::run_openai_server<ink::OpenAIServer<ink::MuseGlimmerModel>>(
+                mgmodel, tok, scfg, [&](ink::OpenAIServer<ink::MuseGlimmerModel>& server) {
+                    if (mgmodel.pp_comm) {
+                        server.set_pipeline_parallel_comm(mgmodel.pp_comm.get(), &mgmodel.pp_wan_telemetry);
                     }
-                } else
-#endif
-                {
-                    for (int step = 1; step < bench_tokens; ++step) {
-                        if (tok.is_stop_token(next_tok)) break;
-                        next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
-                        gen_ids.push_back(next_tok);
-                        ++gen_steps;
-                    }
-                }
-                auto td1 = std::chrono::steady_clock::now();
-                if (profile_mode) mgmodel.print_profile();
-                double ps = std::chrono::duration<double>(tp1 - tp0).count();
-                double ds = std::chrono::duration<double>(td1 - td0).count();
-                std::string text;
-                for (int32_t id : gen_ids) {
-                    if (!tok.is_stop_token(id)) text += tok.decode_token(id, false);
-                }
-                printf("Prompt (%zu tok): %.1f ms (%.1f tok/s)\n", prompt_ids.size(), ps * 1e3, prompt_ids.size() / std::max(ps, 1e-9));
-                if (spec_rounds > 0) {
-                    printf("Decode (%d tok): %.1f ms (%.1f tok/s, spec rounds=%d, mean_accepted=%.2f)\n",
-                           gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9),
-                           spec_rounds, (double)spec_accepted / (double)spec_rounds);
-                } else {
-                    printf("Decode (%d tok): %.1f ms (%.1f tok/s)\n", gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9));
-                }
-                printf("Output: %s\n", text.c_str());
-                mgmodel.shutdown_tp_workers();
-                return 0;
-            }
-
-            if (!default_temp_explicit) default_temp = 1.0f;
-            if (!default_top_p_explicit) default_top_p = 0.95f;
-            if (!default_top_k_explicit) default_top_k = 64;
-
-            ink::OpenAIServer<ink::MuseGlimmerModel> server(
-                mgmodel, tok, served_name, port, otlp_endpoint, api_key,
-                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                default_min_p, default_dry_multiplier, default_dry_base,
-                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                default_top_k, default_reserve_answer_tokens);
-            server.set_bind_host(bind_host);
-            server.set_model_display_name(ink::resolve_dashboard_model_name(
-                served_name, served_name_explicit, model_dir));
-            server.set_prefill_scout(scout_cfg);
-            if (mgmodel.pp_comm) {
-                server.set_pipeline_parallel_comm(mgmodel.pp_comm.get(), &mgmodel.pp_wan_telemetry);
-            }
-            ink::SignalShutdownGuard sig_guard(server);
-            server.run();
+                });
             mgmodel.shutdown_tp_workers();
             return 0;
         }
@@ -5022,24 +4621,10 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        // Official Inkling-2-Mini reference sampling defaults (temp=1.0, top_p=1.0, top_k=0, min_p=0.0, DRY=0.0)
-        // unless overridden on the CLI.
-        if (!default_temp_explicit) default_temp = 1.0f;
-        if (!default_top_p_explicit) default_top_p = 1.0f;
-
         {
-            ink::OpenAIServer<ink::Inkling2Model> server(model, tok, served_name, port, otlp_endpoint, api_key,
-                                     default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                                     default_min_p, default_dry_multiplier, default_dry_base,
-                                     default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                                     dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                                     default_top_k, default_reserve_answer_tokens);
-            server.set_bind_host(bind_host);
-            server.set_model_display_name(ink::resolve_dashboard_model_name(
-                served_name, served_name_explicit, model_dir));
-            server.set_prefill_scout(scout_cfg);
-            ink::SignalShutdownGuard sig_guard(server);
-            server.run();
+            auto scfg = make_server_launch_cfg();
+            scfg.apply_sampling_defaults(default_temp_explicit, 1.0f, default_top_p_explicit, 1.0f);
+            ink::run_openai_server<ink::OpenAIServer<ink::Inkling2Model>>(model, tok, scfg);
         }
         model.shutdown_tp_workers();
 #endif // !WARPGRID_NO_CUDA

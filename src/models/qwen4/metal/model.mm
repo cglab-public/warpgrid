@@ -6512,7 +6512,11 @@ struct Qwen4Model::Impl {
     }
 };
 
-Qwen4Model::Qwen4Model() : impl_(std::make_unique<Impl>()) {}
+Qwen4Model::Qwen4Model() : impl_(std::make_unique<Impl>()) {
+    max_slots = 4;
+    max_batch_tokens = 512;
+    use_cuda_graph = false;
+}
 Qwen4Model::~Qwen4Model() = default;
 
 void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, int n_slots) {
@@ -10819,7 +10823,7 @@ void Qwen4Model::reset_profile() {
     impl_->prof_pending_cbs.clear();
 }
 
-void Qwen4Model::print_profile() {
+void Qwen4Model::print_profile() const {
     if (impl_->nvme_ple_active) {
         fprintf(stderr, "[warpgrid-qwen4-metal] NVMe PLE reads: %llu rows (%.2f MiB)\n",
                 (unsigned long long)impl_->ple_nvme_reads,

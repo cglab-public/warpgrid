@@ -1,5 +1,6 @@
 #pragma once
 #include "elastic_decode.hpp"
+#include "model_backend.hpp"
 #include "models/inkling/config.hpp"
 #include "prefix_cache.hpp"
 #include "hicache_policy.hpp"
@@ -18,29 +19,16 @@
 
 namespace ink {
 
-class Inkling2Model {
+class Inkling2Model : public ModelBackend {
 public:
     struct Impl;
 
     InklingConfig cfg;
     SafetensorsFile st;
 
-    int max_slots = 8;
-    int max_seq_len = 32768;
-    int max_batch_tokens = 2048;
-    int max_blocks_per_seq = 0;
-    int num_kv_blocks = 0;
-    int num_snapshots = 0;
-
-    int draft_k = 0;
-    std::string draft_vocab_file;
-    std::string dflash2_dir;
-    int moe_group_thresh = 64;
     int tp_size = 1;
     int tp_rank = 0;
     std::string tp_master;
-    bool use_bf16_gemv = true;
-    bool use_cuda_graph = true;
     bool head_nvfp4 = false;
     bool draft_nvfp4 = false;
     bool dense_nvfp4 = false;
@@ -49,26 +37,26 @@ public:
     bool kv_int4 = false;
     double kv_budget_gb = 0.0;
     double hicache_ram_gb = -1.0;
-    bool profile_stages = false;
 
     Inkling2Model();
-    ~Inkling2Model();
+    ~Inkling2Model() override;
     Inkling2Model(const Inkling2Model&) = delete;
     Inkling2Model& operator=(const Inkling2Model&) = delete;
 
-    void load(const std::string& model_dir, int max_seq = 32768, int max_chunk = 512, int n_slots = 8);
-    void reset_cache(int slot_id = 0);
-    void save_prefill_snapshot(int slot_id);
-    void restore_prefill_snapshot(int slot_id);
-    void save_boundary_snapshot(int slot_id, int snap_id);
-    void restore_boundary_snapshot(int slot_id, int snap_id);
-    void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);
+    std::string arch_name() const override { return "inkling2"; }
+    void load(const std::string& model_dir, int max_seq = 32768, int max_chunk = 512, int n_slots = 8) override;
+    void reset_cache(int slot_id = 0) override;
+    void save_prefill_snapshot(int slot_id) override;
+    void restore_prefill_snapshot(int slot_id) override;
+    void save_boundary_snapshot(int slot_id, int snap_id) override;
+    void restore_boundary_snapshot(int slot_id, int snap_id) override;
+    void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) override;
 
-    int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
+    int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) override;
 
     void forward_batch_decode_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
-        int B, int32_t* h_out_tokens);
+        int B, int32_t* h_out_tokens) override;
 
     void forward_batch_decode_logits(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
@@ -88,13 +76,29 @@ public:
         const int* = nullptr, std::mt19937* const* = nullptr,
         const float* = nullptr);
 
-    void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens);
+    using ModelBackend::forward_batch_verify_sampled;
+    using ModelBackend::draft_tokens;
+    using ModelBackend::draft_tokens_batch;
+
+    void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) override;
     void forward_verify_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits);
 
     SpecVerifyResult forward_verify_sampled(
         const int32_t* h_tokens, int T, int start_pos,
         float temp, float top_p, std::mt19937& rng,
-        const ThinkingBudgetTracker* think_tracker = nullptr,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
+        int slot_id = 0, int top_k = 0) override {
+        (void)slot_id;
+        return forward_verify_sampled(
+            h_tokens, T, start_pos, temp, top_p, rng,
+            static_cast<const ThinkingBudgetTracker*>(nullptr),
+            top_k, draft_dists, 0.0f, nullptr);
+    }
+
+    SpecVerifyResult forward_verify_sampled(
+        const int32_t* h_tokens, int T, int start_pos,
+        float temp, float top_p, std::mt19937& rng,
+        const ThinkingBudgetTracker* think_tracker,
         int top_k = 0,
         const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
         float min_p = 0.0f,
@@ -102,7 +106,7 @@ public:
 
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
-        int B, int L, int32_t* h_out_tokens);
+        int B, int L, int32_t* h_out_tokens) override;
 
     void forward_batch_verify_logits(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
@@ -120,15 +124,15 @@ public:
         const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr);
 
-    void rollback_conv_states(int accepted_len, int slot_id = 0);
+    void rollback_conv_states(int accepted_len, int slot_id = 0) override;
     void rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B);
 
     int dspark_swa_window() const { return !dflash2_dir.empty() ? 2048 : 0; }
-    void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
+    void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0) override;
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
-                                     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
+                                     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) override;
 
-    int max_dspark_slots() const;
+    int max_dspark_slots() const override;
     ElasticDecodePolicy elastic_decode_policy() const {
         return elastic_policy_for(ElasticModelFamily::Inkling2Mini, !dflash2_dir.empty());
     }
@@ -138,27 +142,36 @@ public:
             elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
     }
 
-    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
-                      const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0) override {
+        draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, nullptr, nullptr);
+    }
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
+                      const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q = nullptr);
 
     void draft_tokens_batch(
         const int32_t* h_anchor_toks, const int32_t* h_anchor_pos,
         const int32_t* h_slot_ids, int B, int num_draft,
+        int32_t* h_out_drafts) override {
+        draft_tokens_batch(h_anchor_toks, h_anchor_pos, h_slot_ids, B, num_draft, h_out_drafts, nullptr, nullptr);
+    }
+    void draft_tokens_batch(
+        const int32_t* h_anchor_toks, const int32_t* h_anchor_pos,
+        const int32_t* h_slot_ids, int B, int num_draft,
         int32_t* h_out_drafts,
-        const DFlash2SelectParams* h_sel_params = nullptr,
+        const DFlash2SelectParams* h_sel_params,
         DraftTokenDist* h_out_q = nullptr);
 
-    void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0);
+    void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) override;
 
-    void reset_profile();
-    void print_profile() const;
-    void enable_imatrix_capture(bool) {}
-    void save_imatrix(const std::string&) const {}
+    void reset_profile() override;
+    void print_profile() const override;
+    void enable_imatrix_capture(bool) override {}
+    void save_imatrix(const std::string&) const override {}
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
-    bool has_vision() const { return false; }
-    void prepare_slot_vision(int, const std::vector<PreprocessedImage>&, const std::vector<int32_t>&, int32_t) {}
-    void clear_slot_vision(int) {}
+    bool has_vision() const override { return false; }
+    void prepare_slot_vision(int, const std::vector<PreprocessedImage>&, const std::vector<int32_t>&, int32_t) override {}
+    void clear_slot_vision(int) override {}
 
 private:
     std::unique_ptr<Impl> impl_;

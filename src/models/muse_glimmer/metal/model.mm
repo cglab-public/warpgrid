@@ -1319,7 +1319,10 @@ struct MuseGlimmerModel::Impl {
     }
 };
 
-MuseGlimmerModel::MuseGlimmerModel() : impl_(std::make_unique<Impl>()) {}
+MuseGlimmerModel::MuseGlimmerModel() : impl_(std::make_unique<Impl>()) {
+    max_slots = 4;
+    max_batch_tokens = 512;
+}
 MuseGlimmerModel::~MuseGlimmerModel() = default;
 
 void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_chunk, int n_slots) {
@@ -4387,7 +4390,7 @@ void MuseGlimmerModel::reset_profile() {
     impl_->prof = Impl::StageProfile{};
 }
 
-void MuseGlimmerModel::print_profile() {
+void MuseGlimmerModel::print_profile() const {
     const auto& prof = impl_->prof;
     if (prof.steps <= 0) return;
     const double n = (double)prof.steps;

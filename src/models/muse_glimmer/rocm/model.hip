@@ -3804,7 +3804,7 @@ void MuseGlimmerModel::reset_profile() {
     prof = StageProfile{};
 }
 
-void MuseGlimmerModel::print_profile() {
+void MuseGlimmerModel::print_profile() const {
     if (prof.steps <= 0) return;
     const double n = (double)prof.steps;
     const double tot = prof.embed_ms + prof.norm_ms + prof.qkvg_ms + prof.attn_ms +
