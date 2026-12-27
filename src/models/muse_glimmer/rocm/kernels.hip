@@ -1466,6 +1466,420 @@ __device__ __forceinline__ short mg_f32_to_bf16_bits(float f) {
     return (short)(u >> 16);
 }
 
+#if MG_IS_GFX11_RDNA3
+__device__ __forceinline__ mg_s16x16_t mg_unpack16_e2m1_eo_bf16(uint32_t w0, uint32_t w1) {
+    constexpr uint32_t lo0 = 0xC0800000u;
+    constexpr uint32_t lo1 = 0xC0804000u;
+    constexpr uint32_t hi0 = 0x3F3F3F00u;
+    constexpr uint32_t hi1 = 0x40404040u;
+    uint32_t out[8];
+    auto u8 = [&](uint32_t w, uint32_t* dst) {
+        const uint32_t even = w & 0x07070707u;
+        const uint32_t odd = (w >> 4) & 0x07070707u;
+        const uint32_t le = __builtin_amdgcn_perm(lo1, lo0, even);
+        const uint32_t lo = __builtin_amdgcn_perm(lo1, lo0, odd);
+        const uint32_t he = __builtin_amdgcn_perm(hi1, hi0, even) ^ ((w << 4) & 0x80808080u);
+        const uint32_t ho = __builtin_amdgcn_perm(hi1, hi0, odd) ^ (w & 0x80808080u);
+        dst[0] = __builtin_amdgcn_perm(he, le, 0x05010400u);
+        dst[1] = __builtin_amdgcn_perm(ho, lo, 0x05010400u);
+        dst[2] = __builtin_amdgcn_perm(he, le, 0x07030602u);
+        dst[3] = __builtin_amdgcn_perm(ho, lo, 0x07030602u);
+    };
+    u8(w0, out);
+    u8(w1, out + 4);
+    return *reinterpret_cast<const mg_s16x16_t*>(out);
+}
+
+__device__ __forceinline__ void mg_wmma_stage_x_eo_256(
+    const __hip_bfloat16* __restrict__ x,
+    short sh_x[16][264],
+    int M,
+    int K,
+    int k0,
+    int tile_k,
+    int tid) {
+    const int tile_vec8 = tile_k >> 3;
+    for (int idx = tid; idx < 16 * 32; idx += 128) {
+        const int m = idx >> 5;
+        const int v = idx & 31;
+        uint4 val = make_uint4(0u, 0u, 0u, 0u);
+        if (m < M && v < tile_vec8) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(
+                x + (size_t)m * (size_t)K + (size_t)k0 + (size_t)v * 8u);
+            val.x = __builtin_amdgcn_perm(raw.y, raw.x, 0x05040100u);
+            val.y = __builtin_amdgcn_perm(raw.y, raw.x, 0x07060302u);
+            val.z = __builtin_amdgcn_perm(raw.w, raw.z, 0x05040100u);
+            val.w = __builtin_amdgcn_perm(raw.w, raw.z, 0x07060302u);
+        }
+        *reinterpret_cast<uint4*>(&sh_x[m][v * 8]) = val;
+    }
+}
+
+__device__ __forceinline__ void mg_wmma_stage_w_256(
+    const uint8_t* __restrict__ w_fp4,
+    const uint8_t* __restrict__ w_sc,
+    uint4 sh_w[16][9],
+    uint8_t sh_s[16][20],
+    int wave_n_base,
+    int N,
+    size_t w_stride,
+    size_t s_stride,
+    int p_base,
+    int b_base,
+    int tile_k,
+    int tile_pairs,
+    int lane) {
+    if (lane < 16) {
+        const int g_row = wave_n_base + lane;
+        if (g_row < N && tile_k == 256 && (s_stride & 15u) == 0u) {
+            *reinterpret_cast<uint4*>(&sh_s[lane][0]) =
+                *reinterpret_cast<const uint4*>(w_sc + (size_t)g_row * s_stride + (size_t)b_base);
+        } else if (g_row < N) {
+            const int tile_blks = tile_k >> 4;
+            for (int b = 0; b < tile_blks; ++b) {
+                sh_s[lane][b] = w_sc[(size_t)g_row * s_stride + (size_t)(b_base + b)];
+            }
+            for (int b = tile_blks; b < 16; ++b) sh_s[lane][b] = 0u;
+        } else {
+            *reinterpret_cast<uint4*>(&sh_s[lane][0]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    #pragma unroll
+    for (int idx = lane; idx < 16 * 8; idx += 32) {
+        const int r = idx >> 3;
+        const int tp = idx & 7;
+        const int g_row = wave_n_base + r;
+        if (g_row < N && tp < tile_pairs) {
+            sh_w[r][tp] = *reinterpret_cast<const uint4*>(
+                w_fp4 + (size_t)g_row * w_stride + (size_t)(p_base + tp) * 16u);
+        } else {
+            sh_w[r][tp] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+}
+
+__device__ __forceinline__ void mg_wmma_accum_tile_256(
+    const short sh_x[16][264],
+    const uint4 sh_w[16][9],
+    const uint8_t sh_s[16][20],
+    int tile_pairs,
+    int ml,
+    mg_f32x8_t& acc0,
+    mg_f32x8_t& acc1) {
+    const mg_f32x8_t zero = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int tp = 0; tp < tile_pairs; ++tp) {
+        const mg_s16x16_t a0 = *reinterpret_cast<const mg_s16x16_t*>(&sh_x[ml][tp * 32]);
+        const mg_s16x16_t a1 = *reinterpret_cast<const mg_s16x16_t*>(&sh_x[ml][tp * 32 + 16]);
+        const uint4 w16 = sh_w[ml][tp];
+        const float sc0 = mg_e4m3(sh_s[ml][tp * 2]);
+        const float sc1 = mg_e4m3(sh_s[ml][tp * 2 + 1]);
+        const mg_s16x16_t b0 = mg_unpack16_e2m1_eo_bf16(w16.x, w16.y);
+        const mg_s16x16_t b1 = mg_unpack16_e2m1_eo_bf16(w16.z, w16.w);
+        const mg_f32x8_t t0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, zero);
+        const mg_f32x8_t t1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, zero);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            acc0[j] = fmaf(t0[j], sc0, acc0[j]);
+            acc1[j] = fmaf(t1[j], sc1, acc1[j]);
+        }
+    }
+}
+#endif
+
+__global__ void mg_nvfp4_gemm_wmma_gfx11_kernel(
+    const __hip_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ w_fp4,
+    const uint8_t* __restrict__ w_sc,
+    float global_scale,
+    __hip_bfloat16* __restrict__ y,
+    int M,
+    int N,
+    int K) {
+#if MG_IS_GFX11_RDNA3
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int ml = lane & 15;
+    const int half = lane >> 4;
+    const int wave_n_base = (blockIdx.x * 4 + wid) * 16;
+
+    __shared__ __align__(32) short sh_x[16][264];
+    __shared__ __align__(32) uint4 sh_w[4][16][9];
+    __shared__ __align__(32) uint8_t sh_s[4][16][20];
+
+    const size_t w_stride = (size_t)(K >> 1);
+    const size_t s_stride = (size_t)(K >> 4);
+    mg_f32x8_t acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    mg_f32x8_t acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int k0 = 0; k0 < K; k0 += 256) {
+        const int tile_k = (k0 + 256 <= K) ? 256 : (K - k0);
+        const int tile_pairs = tile_k >> 5;
+        mg_wmma_stage_x_eo_256(x, sh_x, M, K, k0, tile_k, tid);
+        mg_wmma_stage_w_256(w_fp4, w_sc, sh_w[wid], sh_s[wid], wave_n_base, N,
+                            w_stride, s_stride, k0 >> 5, k0 >> 4, tile_k, tile_pairs, lane);
+        __syncthreads();
+        mg_wmma_accum_tile_256(sh_x, sh_w[wid], sh_s[wid], tile_pairs, ml, acc0, acc1);
+        if (k0 + 256 < K) __syncthreads();
+    }
+
+    const int row = wave_n_base + ml;
+    if (row < N) {
+        const mg_f32x8_t sum = acc0 + acc1;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int m = 2 * j + half;
+            if (m < M) {
+                y[(size_t)m * (size_t)N + (size_t)row] = mg_f2bf(sum[j] * global_scale);
+            }
+        }
+    }
+#else
+    (void)x; (void)w_fp4; (void)w_sc; (void)global_scale; (void)y; (void)M; (void)N; (void)K;
+#endif
+}
+
+__global__ void mg_nvfp4_qkvg_wmma_gfx11_kernel(
+    const __hip_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ wq_fp4, const uint8_t* __restrict__ wq_sc, float gsq, int Nq, __hip_bfloat16* __restrict__ yq,
+    const uint8_t* __restrict__ wk_fp4, const uint8_t* __restrict__ wk_sc, float gsk, int Nk, __hip_bfloat16* __restrict__ yk,
+    const uint8_t* __restrict__ wv_fp4, const uint8_t* __restrict__ wv_sc, float gsv, int Nv, __hip_bfloat16* __restrict__ yv,
+    const uint8_t* __restrict__ wg_fp4, const uint8_t* __restrict__ wg_sc, float gsg, int Ng, __hip_bfloat16* __restrict__ yg,
+    int M,
+    int K) {
+#if MG_IS_GFX11_RDNA3
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int ml = lane & 15;
+    const int half = lane >> 4;
+    const int wave_n_base = (blockIdx.x * 4 + wid) * 16;
+    const int total_N = Nq + Nk + Nv + Ng;
+
+    auto resolve = [&](int gr, const uint8_t*& wf, const uint8_t*& ws, float& gs, __hip_bfloat16*& yd, int& lr, int& ln) {
+        if (gr >= total_N) {
+            wf = nullptr; ws = nullptr; gs = 0.0f; yd = nullptr; lr = 0; ln = 0;
+            return;
+        }
+        if (gr < Nq) {
+            wf = wq_fp4; ws = wq_sc; gs = gsq; yd = yq; lr = gr; ln = Nq;
+        } else if (gr < Nq + Nk) {
+            wf = wk_fp4; ws = wk_sc; gs = gsk; yd = yk; lr = gr - Nq; ln = Nk;
+        } else if (gr < Nq + Nk + Nv) {
+            wf = wv_fp4; ws = wv_sc; gs = gsv; yd = yv; lr = gr - Nq - Nk; ln = Nv;
+        } else {
+            wf = wg_fp4; ws = wg_sc; gs = gsg; yd = yg; lr = gr - Nq - Nk - Nv; ln = Ng;
+        }
+    };
+
+    __shared__ __align__(32) short sh_x[16][264];
+    __shared__ __align__(32) uint4 sh_w[4][16][9];
+    __shared__ __align__(32) uint8_t sh_s[4][16][20];
+
+    const size_t w_stride = (size_t)(K >> 1);
+    const size_t s_stride = (size_t)(K >> 4);
+    mg_f32x8_t acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    mg_f32x8_t acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int k0 = 0; k0 < K; k0 += 256) {
+        const int tile_k = (k0 + 256 <= K) ? 256 : (K - k0);
+        const int tile_pairs = tile_k >> 5;
+        const int p_base = k0 >> 5;
+        const int b_base = k0 >> 4;
+        mg_wmma_stage_x_eo_256(x, sh_x, M, K, k0, tile_k, tid);
+
+        if (lane < 16) {
+            const uint8_t *wf, *ws;
+            float gs;
+            __hip_bfloat16* yd;
+            int lr, ln;
+            resolve(wave_n_base + lane, wf, ws, gs, yd, lr, ln);
+            if (ws && tile_k == 256 && (s_stride & 15u) == 0u) {
+                *reinterpret_cast<uint4*>(&sh_s[wid][lane][0]) =
+                    *reinterpret_cast<const uint4*>(ws + (size_t)lr * s_stride + (size_t)b_base);
+            } else if (ws) {
+                const int tile_blks = tile_k >> 4;
+                for (int b = 0; b < tile_blks; ++b) {
+                    sh_s[wid][lane][b] = ws[(size_t)lr * s_stride + (size_t)(b_base + b)];
+                }
+                for (int b = tile_blks; b < 16; ++b) sh_s[wid][lane][b] = 0u;
+            } else {
+                *reinterpret_cast<uint4*>(&sh_s[wid][lane][0]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        #pragma unroll
+        for (int idx = lane; idx < 16 * 8; idx += 32) {
+            const int r = idx >> 3;
+            const int tp = idx & 7;
+            const uint8_t *wf, *ws;
+            float gs;
+            __hip_bfloat16* yd;
+            int lr, ln;
+            resolve(wave_n_base + r, wf, ws, gs, yd, lr, ln);
+            if (wf && tp < tile_pairs) {
+                sh_w[wid][r][tp] = *reinterpret_cast<const uint4*>(
+                    wf + (size_t)lr * w_stride + (size_t)(p_base + tp) * 16u);
+            } else {
+                sh_w[wid][r][tp] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+
+        __syncthreads();
+        mg_wmma_accum_tile_256(sh_x, sh_w[wid], sh_s[wid], tile_pairs, ml, acc0, acc1);
+        if (k0 + 256 < K) __syncthreads();
+    }
+
+    const uint8_t *wf, *ws;
+    float gs;
+    __hip_bfloat16* yd;
+    int lr, ln;
+    resolve(wave_n_base + ml, wf, ws, gs, yd, lr, ln);
+    if (yd) {
+        const mg_f32x8_t sum = acc0 + acc1;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int m = 2 * j + half;
+            if (m < M) {
+                yd[(size_t)m * (size_t)ln + (size_t)lr] = mg_f2bf(sum[j] * gs);
+            }
+        }
+    }
+#else
+    (void)x; (void)wq_fp4; (void)wq_sc; (void)gsq; (void)Nq; (void)yq;
+    (void)wk_fp4; (void)wk_sc; (void)gsk; (void)Nk; (void)yk;
+    (void)wv_fp4; (void)wv_sc; (void)gsv; (void)Nv; (void)yv;
+    (void)wg_fp4; (void)wg_sc; (void)gsg; (void)Ng; (void)yg;
+    (void)M; (void)K;
+#endif
+}
+
+__global__ void mg_nvfp4_gate_up_swiglu_wmma_gfx11_kernel(
+    const __hip_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ wg_fp4, const uint8_t* __restrict__ wg_sc, float gsg,
+    const uint8_t* __restrict__ wu_fp4, const uint8_t* __restrict__ wu_sc, float gsu,
+    __hip_bfloat16* __restrict__ out,
+    int M,
+    int inter,
+    int K) {
+#if MG_IS_GFX11_RDNA3
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int ml = lane & 15;
+    const int half = lane >> 4;
+    const int wave_n_base = (blockIdx.x * 4 + wid) * 16;
+
+    __shared__ __align__(32) short sh_x[16][264];
+    __shared__ __align__(32) uint4 sh_w[4][16][9];
+    __shared__ __align__(32) uint8_t sh_s[4][16][20];
+
+    const size_t w_stride = (size_t)(K >> 1);
+    const size_t s_stride = (size_t)(K >> 4);
+    mg_f32x8_t g_acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    mg_f32x8_t g_acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    mg_f32x8_t u_acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    mg_f32x8_t u_acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int k0 = 0; k0 < K; k0 += 256) {
+        const int tile_k = (k0 + 256 <= K) ? 256 : (K - k0);
+        const int tile_pairs = tile_k >> 5;
+        mg_wmma_stage_x_eo_256(x, sh_x, M, K, k0, tile_k, tid);
+        mg_wmma_stage_w_256(wg_fp4, wg_sc, sh_w[wid], sh_s[wid], wave_n_base, inter,
+                            w_stride, s_stride, k0 >> 5, k0 >> 4, tile_k, tile_pairs, lane);
+        __syncthreads();
+        mg_wmma_accum_tile_256(sh_x, sh_w[wid], sh_s[wid], tile_pairs, ml, g_acc0, g_acc1);
+        __syncthreads();
+        mg_wmma_stage_w_256(wu_fp4, wu_sc, sh_w[wid], sh_s[wid], wave_n_base, inter,
+                            w_stride, s_stride, k0 >> 5, k0 >> 4, tile_k, tile_pairs, lane);
+        __syncthreads();
+        mg_wmma_accum_tile_256(sh_x, sh_w[wid], sh_s[wid], tile_pairs, ml, u_acc0, u_acc1);
+        if (k0 + 256 < K) __syncthreads();
+    }
+
+    const int row = wave_n_base + ml;
+    if (row < inter) {
+        const mg_f32x8_t g_sum = g_acc0 + g_acc1;
+        const mg_f32x8_t u_sum = u_acc0 + u_acc1;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int m = 2 * j + half;
+            if (m < M) {
+                const float g = g_sum[j] * gsg;
+                const float u = u_sum[j] * gsu;
+                out[(size_t)m * (size_t)inter + (size_t)row] = mg_f2bf((g / (1.0f + expf(-g))) * u);
+            }
+        }
+    }
+#else
+    (void)x; (void)wg_fp4; (void)wg_sc; (void)gsg;
+    (void)wu_fp4; (void)wu_sc; (void)gsu; (void)out;
+    (void)M; (void)inter; (void)K;
+#endif
+}
+
+__global__ void mg_nvfp4_lm_head_softcap_wmma_gfx11_kernel(
+    const __hip_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ w_fp4,
+    const uint8_t* __restrict__ w_sc,
+    float global_scale,
+    float output_multiplier,
+    float softcap,
+    float* __restrict__ logits_out,
+    int M,
+    int V,
+    int K) {
+#if MG_IS_GFX11_RDNA3
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int ml = lane & 15;
+    const int half = lane >> 4;
+    const int wave_n_base = (blockIdx.x * 4 + wid) * 16;
+
+    __shared__ __align__(32) short sh_x[16][264];
+    __shared__ __align__(32) uint4 sh_w[4][16][9];
+    __shared__ __align__(32) uint8_t sh_s[4][16][20];
+
+    const size_t w_stride = (size_t)(K >> 1);
+    const size_t s_stride = (size_t)(K >> 4);
+    mg_f32x8_t acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    mg_f32x8_t acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int k0 = 0; k0 < K; k0 += 256) {
+        const int tile_k = (k0 + 256 <= K) ? 256 : (K - k0);
+        const int tile_pairs = tile_k >> 5;
+        mg_wmma_stage_x_eo_256(x, sh_x, M, K, k0, tile_k, tid);
+        mg_wmma_stage_w_256(w_fp4, w_sc, sh_w[wid], sh_s[wid], wave_n_base, V,
+                            w_stride, s_stride, k0 >> 5, k0 >> 4, tile_k, tile_pairs, lane);
+        __syncthreads();
+        mg_wmma_accum_tile_256(sh_x, sh_w[wid], sh_s[wid], tile_pairs, ml, acc0, acc1);
+        if (k0 + 256 < K) __syncthreads();
+    }
+
+    const int row = wave_n_base + ml;
+    if (row < V) {
+        const mg_f32x8_t sum = acc0 + acc1;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int m = 2 * j + half;
+            if (m < M) {
+                float val = sum[j] * global_scale;
+                if (softcap > 0.0f) {
+                    val = softcap * tanhf(val * (output_multiplier / softcap));
+                } else if (output_multiplier != 1.0f) {
+                    val *= output_multiplier;
+                }
+                logits_out[(size_t)m * (size_t)V + (size_t)row] = val;
+            }
+        }
+    }
+#else
+    (void)x; (void)w_fp4; (void)w_sc; (void)global_scale;
+    (void)output_multiplier; (void)softcap; (void)logits_out;
+    (void)M; (void)V; (void)K;
+#endif
+}
+
 __global__ void mg_attn_gated_prefill_wmma_gfx11_kernel(
     const __hip_bfloat16* __restrict__ q,
     const __hip_bfloat16* __restrict__ gate,
@@ -2456,6 +2870,12 @@ void launch_mg_nvfp4_gemv(
             x, w_fp4, w_sc, global_scale, y, N, K);
         return;
     }
+    if (muse_glimmer_rocm_use_wmma_nvfp4(M, N, K, mg_host_is_gfx11_wmma())) {
+        hipLaunchKernelGGL(
+            mg_nvfp4_gemm_wmma_gfx11_kernel, dim3((N + 63) / 64), dim3(128), 0, stream,
+            x, w_fp4, w_sc, global_scale, y, M, N, K);
+        return;
+    }
     const dim3 grid((N + warps_per_block - 1) / warps_per_block);
     const dim3 block(warps_per_block * ws);
     switch (M) {
@@ -2503,6 +2923,15 @@ void launch_mg_nvfp4_gemv_qkvg(
             wg_fp4, wg_sc, gsg, Ng, yg, K);
         return;
     }
+    if (muse_glimmer_rocm_use_wmma_nvfp4(M, total_N, K, mg_host_is_gfx11_wmma())) {
+        hipLaunchKernelGGL(
+            mg_nvfp4_qkvg_wmma_gfx11_kernel, dim3((total_N + 63) / 64), dim3(128), 0, stream,
+            x, wq_fp4, wq_sc, gsq, Nq, yq,
+            wk_fp4, wk_sc, gsk, Nk, yk,
+            wv_fp4, wv_sc, gsv, Nv, yv,
+            wg_fp4, wg_sc, gsg, Ng, yg, M, K);
+        return;
+    }
     const dim3 grid((total_N + warps_per_block - 1) / warps_per_block);
     const dim3 block(warps_per_block * ws);
     switch (M) {
@@ -2548,6 +2977,12 @@ void launch_mg_nvfp4_gate_up_swiglu(
             mg_nvfp4_gate_up_swiglu_t1_lds_kernel, dim3((inter + warps_per_block - 1) / warps_per_block),
             dim3(warps_per_block * ws), 0, stream,
             x, wg_fp4, wg_sc, gsg, wu_fp4, wu_sc, gsu, out, inter, K);
+        return;
+    }
+    if (muse_glimmer_rocm_use_wmma_nvfp4(M, inter, K, mg_host_is_gfx11_wmma())) {
+        hipLaunchKernelGGL(
+            mg_nvfp4_gate_up_swiglu_wmma_gfx11_kernel, dim3((inter + 63) / 64), dim3(128), 0, stream,
+            x, wg_fp4, wg_sc, gsg, wu_fp4, wu_sc, gsu, out, M, inter, K);
         return;
     }
     const dim3 grid((inter + warps_per_block - 1) / warps_per_block);
@@ -2766,6 +3201,12 @@ void launch_mg_nvfp4_lm_head_softcap(
             mg_nvfp4_lm_head_softcap_t1_nr2_kernel, dim3((V + rows_per_block - 1) / rows_per_block),
             dim3(warps_per_block * ws), 0, stream,
             x, w_fp4, w_sc, global_scale, output_multiplier, softcap, logits_out, V, K);
+        return;
+    }
+    if (muse_glimmer_rocm_use_wmma_nvfp4(M, V, K, mg_host_is_gfx11_wmma())) {
+        hipLaunchKernelGGL(
+            mg_nvfp4_lm_head_softcap_wmma_gfx11_kernel, dim3((V + 63) / 64), dim3(128), 0, stream,
+            x, w_fp4, w_sc, global_scale, output_multiplier, softcap, logits_out, M, V, K);
         return;
     }
     const dim3 grid((V + warps_per_block - 1) / warps_per_block);

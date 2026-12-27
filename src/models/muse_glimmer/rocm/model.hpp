@@ -2,6 +2,7 @@
 #include "ds_tp_comm.hpp"
 #include "elastic_decode.hpp"
 #include "model_backend.hpp"
+#include "models/inkling/rocm/kernels.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/rocm/dflash2.hpp"
 #include "models/muse_glimmer/rocm/kernels.hpp"
@@ -123,6 +124,12 @@ public:
     size_t splitk_scratch_floats = 0;
     MuseGlimmerAttnSplitkScratch attn_splitk{};
     float* d_logits_f32 = nullptr;
+    SampledRowSummary* d_sampled_summaries = nullptr;
+    SampledCand* d_sampled_cands = nullptr;
+    SampledRowSummary* h_sampled_sums_pin = nullptr;
+    SampledCand* h_sampled_cands_pin = nullptr;
+    SparseDryEntry* d_dry_entries = nullptr;
+    int32_t* d_dry_offsets = nullptr;
 
     int32_t* d_batch_positions = nullptr;
     __hip_bfloat16** d_batch_k_ptrs = nullptr;
@@ -133,6 +140,7 @@ public:
     bool use_hip_graph = true;
     std::vector<hipGraphExec_t> decode_graphs;
     std::vector<std::array<hipGraphExec_t, 17>> verify_graphs;
+    std::vector<std::array<hipGraphExec_t, 17>> verify_logits_graphs;
     std::vector<hipGraphExec_t> batch_decode_graphs;
     std::vector<std::vector<int32_t>> slot_ngram_hist;
     std::vector<NgramGateState> slot_ngram_gate;
@@ -217,7 +225,7 @@ public:
         return pol;
     }
     int effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
-        if (!df2.loaded && !spec_ngram) return 0;
+        if ((!df2.loaded && !spec_ngram) || batch_size != 1) return 0;
         return elastic_batch_draft_k(
             elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
     }

@@ -357,4 +357,12 @@ inline constexpr int muse_glimmer_rocm_attn_num_splits(
     if (eff_k_len >= 8192) return 32;
     return 16;
 }
+
+inline constexpr bool muse_glimmer_rocm_use_wmma_nvfp4(int M, int N, int K, bool is_gfx11_wmma) {
+    return is_gfx11_wmma && M >= 2 && M <= 16 && N > 0 && K > 0 && (K & 31) == 0;
+}
+
+inline constexpr bool muse_glimmer_rocm_sampled_verify_gpu_eligible(int L, float min_p) {
+    return L >= 1 && L <= kSampledVerifyMaxRows && min_p <= 0.0f;
+}
 }

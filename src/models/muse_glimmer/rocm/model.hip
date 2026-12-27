@@ -24,6 +24,14 @@ namespace ink {
 MuseGlimmerModel::~MuseGlimmerModel() {
     shutdown_tp_workers();
     destroy_graphs();
+    if (h_sampled_sums_pin) {
+        (void)hipHostFree(h_sampled_sums_pin);
+        h_sampled_sums_pin = nullptr;
+    }
+    if (h_sampled_cands_pin) {
+        (void)hipHostFree(h_sampled_cands_pin);
+        h_sampled_cands_pin = nullptr;
+    }
     for (void* p : owned_allocs) {
         if (p) (void)hipFree(p);
     }
@@ -55,6 +63,15 @@ void MuseGlimmerModel::destroy_graphs() {
         }
     }
     verify_graphs.clear();
+    for (auto& arr : verify_logits_graphs) {
+        for (auto& g : arr) {
+            if (g) {
+                (void)hipGraphExecDestroy(g);
+                g = nullptr;
+            }
+        }
+    }
+    verify_logits_graphs.clear();
     for (auto& g : batch_decode_graphs) {
         if (g) {
             (void)hipGraphExecDestroy(g);
@@ -492,6 +509,17 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     attn_splitk.l = reinterpret_cast<float*>(gpu_alloc(attn_ml_elems * sizeof(float)));
     attn_splitk.o = reinterpret_cast<float*>(gpu_alloc(attn_ml_elems * (size_t)cfg.head_dim * sizeof(float)));
     d_logits_f32 = reinterpret_cast<float*>(gpu_alloc((size_t)max_L * (size_t)cfg.vocab_size * sizeof(float)));
+    d_sampled_summaries = reinterpret_cast<SampledRowSummary*>(
+        gpu_alloc(sizeof(SampledRowSummary) * (size_t)kSampledVerifyMaxRows));
+    d_sampled_cands = reinterpret_cast<SampledCand*>(
+        gpu_alloc(sizeof(SampledCand) * (size_t)kSampledVerifyMaxRows * (size_t)kSampledVerifyMaxCand));
+    d_dry_entries = reinterpret_cast<SparseDryEntry*>(
+        gpu_alloc(sizeof(SparseDryEntry) * (size_t)kMaxGpuDryTotal));
+    d_dry_offsets = reinterpret_cast<int32_t*>(
+        gpu_alloc(sizeof(int32_t) * (size_t)(kSampledVerifyMaxRows + 1)));
+    MG_CHECK_HIP(hipHostMalloc(&h_sampled_sums_pin, sizeof(SampledRowSummary) * (size_t)kSampledVerifyMaxRows));
+    MG_CHECK_HIP(hipHostMalloc(&h_sampled_cands_pin,
+                               sizeof(SampledCand) * (size_t)kSampledVerifyMaxRows * (size_t)kSampledVerifyMaxCand));
 
     d_batch_positions = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_L * sizeof(int32_t)));
     d_batch_k_ptrs = reinterpret_cast<__hip_bfloat16**>(
@@ -503,6 +531,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
 
     decode_graphs.assign(max_slots, nullptr);
     verify_graphs.assign(max_slots, {});
+    verify_logits_graphs.assign(max_slots, {});
     batch_decode_graphs.assign(max_slots + 1, nullptr);
     slot_ngram_hist.assign(max_slots, {});
     slot_ngram_gate.assign(max_slots, {});
@@ -2943,18 +2972,59 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
     MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, (size_t)L * sizeof(int32_t), hipMemcpyHostToDevice, stream));
     if (aux_tok_offset == 0 && muse_glimmer_rocm_verify_graph_eligible(use_hip_graph, profile_stages, L, slot_id, max_slots)) {
         MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
-        if (!verify_graphs[slot_id][L]) {
+        if (!verify_logits_graphs[slot_id][L]) {
             hipGraph_t graph = nullptr;
             MG_CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
             forward_tokens_gpu(L, start_pos, slot_id, true, true);
-            launch_mg_argmax_f32(d_logits_f32, L, cfg.vocab_size, d_out_ids, stream);
             MG_CHECK_HIP(hipStreamEndCapture(stream, &graph));
-            MG_CHECK_HIP(hipGraphInstantiate(&verify_graphs[slot_id][L], graph, nullptr, nullptr, 0));
+            MG_CHECK_HIP(hipGraphInstantiate(&verify_logits_graphs[slot_id][L], graph, nullptr, nullptr, 0));
             MG_CHECK_HIP(hipGraphDestroy(graph));
         }
-        MG_CHECK_HIP(hipGraphLaunch(verify_graphs[slot_id][L], stream));
+        MG_CHECK_HIP(hipGraphLaunch(verify_logits_graphs[slot_id][L], stream));
     } else {
         forward_tokens_gpu(L, start_pos, slot_id, false, true, 0, -1, true, true, aux_tok_offset);
+    }
+    if (muse_glimmer_rocm_sampled_verify_gpu_eligible(L, min_p)) {
+        SampledVerifyExtractArgs args{};
+        int32_t h_dry_offsets[kSampledVerifyMaxRows + 1] = {};
+        std::vector<SparseDryEntry> h_dry_entries;
+        fill_verify_row_args(args, 0, L - 1, h_tokens + 1, temp, top_p, think_tracker, top_k);
+        const bool dry_ok = pack_sparse_dry_block(
+            dry_tracker, h_tokens + 1, L - 1, 0, h_dry_offsets, h_dry_entries);
+        if (dry_ok) {
+            const SparseDryEntry* dry_ent_ptr = nullptr;
+            const int32_t* dry_off_ptr = nullptr;
+            if (!h_dry_entries.empty()) {
+                MG_CHECK_HIP(hipMemcpyAsync(
+                    d_dry_entries, h_dry_entries.data(),
+                    h_dry_entries.size() * sizeof(SparseDryEntry),
+                    hipMemcpyHostToDevice, stream));
+                MG_CHECK_HIP(hipMemcpyAsync(
+                    d_dry_offsets, h_dry_offsets,
+                    (size_t)(L + 1) * sizeof(int32_t),
+                    hipMemcpyHostToDevice, stream));
+                dry_ent_ptr = d_dry_entries;
+                dry_off_ptr = d_dry_offsets;
+            }
+            launch_sampled_verify_extract(
+                d_logits_f32, d_sampled_summaries, d_sampled_cands,
+                L, 0, cfg.vocab_size, 0, cfg.vocab_size,
+                0.0f, args, stream, dry_ent_ptr, dry_off_ptr);
+            MG_CHECK_HIP(hipMemcpyAsync(
+                h_sampled_sums_pin, d_sampled_summaries,
+                (size_t)L * sizeof(SampledRowSummary), hipMemcpyDeviceToHost, stream));
+            MG_CHECK_HIP(hipMemcpyAsync(
+                h_sampled_cands_pin, d_sampled_cands,
+                (size_t)L * (size_t)kSampledVerifyMaxCand * sizeof(SampledCand),
+                hipMemcpyDeviceToHost, stream));
+            MG_CHECK_HIP(hipStreamSynchronize(stream));
+            SpecVerifyResult gpu_res{};
+            if (speculative_verify_from_shards(
+                    h_sampled_sums_pin, h_sampled_cands_pin, 1, L, 0, L - 1,
+                    cfg.vocab_size, h_tokens + 1, temp, top_p, rng, gpu_res, top_k, draft_dists)) {
+                return gpu_res;
+            }
+        }
     }
     std::vector<float> h_logits((size_t)L * (size_t)cfg.vocab_size);
     MG_CHECK_HIP(hipMemcpyAsync(
@@ -3355,6 +3425,116 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
             forward_batch_decode_tail_sampled_impl(h_tokens, h_slots, h_positions, B, sp.data(), h_out_tokens);
             return;
         }
+    }
+    if ((!is_pp_head || is_failed_over) && tp_size == 1 && B <= kSampledVerifyMaxRows) {
+        if (is_pp_head && is_failed_over) {
+            for (int b = 0; b < B; ++b) {
+                pp_replay_slot_if_needed(h_slots[b], h_positions[b]);
+            }
+        }
+        if (B == 1) {
+            const int sid = h_slots[0];
+            const int pos = h_positions[0];
+            MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+            if (use_hip_graph && !profile_stages && sid >= 0 && sid < max_slots) {
+                MG_CHECK_HIP(hipMemcpyAsync(d_pos, &pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+                if (!verify_logits_graphs[sid][1]) {
+                    hipGraph_t graph = nullptr;
+                    MG_CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
+                    forward_tokens_gpu(1, pos, sid, true, false);
+                    MG_CHECK_HIP(hipStreamEndCapture(stream, &graph));
+                    MG_CHECK_HIP(hipGraphInstantiate(&verify_logits_graphs[sid][1], graph, nullptr, nullptr, 0));
+                    MG_CHECK_HIP(hipGraphDestroy(graph));
+                }
+                MG_CHECK_HIP(hipGraphLaunch(verify_logits_graphs[sid][1], stream));
+            } else {
+                forward_tokens_gpu(1, pos, sid, false, false);
+            }
+        } else {
+            forward_batch_decode_gpu(h_tokens, h_slots, h_positions, B, false);
+        }
+        bool seq_force_cpu[kSampledVerifyMaxRows] = {};
+        bool seq_ok[kSampledVerifyMaxRows] = {};
+        bool any_fallback = false;
+        SampledVerifyExtractArgs args{};
+        int32_t h_dry_offsets[kSampledVerifyMaxRows + 1] = {};
+        std::vector<SparseDryEntry> h_dry_entries;
+        for (int b = 0; b < B; ++b) {
+            fill_verify_row_args(
+                args, b, 0, nullptr,
+                temps[b], top_ps[b],
+                think_trackers ? think_trackers[b] : nullptr,
+                top_ks ? top_ks[b] : 0);
+            const float mp = min_ps ? min_ps[b] : 0.0f;
+            const DryRepetitionTracker* dt = dry_trackers ? dry_trackers[b] : nullptr;
+            const bool dry_ok = pack_sparse_dry_block(dt, nullptr, 0, b, h_dry_offsets, h_dry_entries);
+            seq_force_cpu[b] = (mp > 0.0f) || !dry_ok;
+        }
+        const SparseDryEntry* dry_ent_ptr = nullptr;
+        const int32_t* dry_off_ptr = nullptr;
+        if (!h_dry_entries.empty()) {
+            MG_CHECK_HIP(hipMemcpyAsync(
+                d_dry_entries, h_dry_entries.data(),
+                h_dry_entries.size() * sizeof(SparseDryEntry),
+                hipMemcpyHostToDevice, stream));
+            MG_CHECK_HIP(hipMemcpyAsync(
+                d_dry_offsets, h_dry_offsets,
+                (size_t)(B + 1) * sizeof(int32_t),
+                hipMemcpyHostToDevice, stream));
+            dry_ent_ptr = d_dry_entries;
+            dry_off_ptr = d_dry_offsets;
+        }
+        launch_sampled_verify_extract(
+            d_logits_f32, d_sampled_summaries, d_sampled_cands,
+            B, 0, cfg.vocab_size, 0, cfg.vocab_size,
+            0.0f, args, stream, dry_ent_ptr, dry_off_ptr);
+        MG_CHECK_HIP(hipMemcpyAsync(
+            h_sampled_sums_pin, d_sampled_summaries,
+            (size_t)B * sizeof(SampledRowSummary), hipMemcpyDeviceToHost, stream));
+        MG_CHECK_HIP(hipMemcpyAsync(
+            h_sampled_cands_pin, d_sampled_cands,
+            (size_t)B * (size_t)kSampledVerifyMaxCand * sizeof(SampledCand),
+            hipMemcpyDeviceToHost, stream));
+        MG_CHECK_HIP(hipStreamSynchronize(stream));
+        for (int b = 0; b < B; ++b) {
+            if (!seq_force_cpu[b]) {
+                SpecVerifyResult sr{};
+                seq_ok[b] = speculative_verify_from_shards(
+                    h_sampled_sums_pin, h_sampled_cands_pin, 1, B, b, 0,
+                    cfg.vocab_size, nullptr,
+                    temps[b], top_ps[b], *rngs[b], sr,
+                    top_ks ? top_ks[b] : 0, nullptr);
+                if (seq_ok[b]) h_out_tokens[b] = sr.next_token;
+            }
+            if (!seq_ok[b]) any_fallback = true;
+        }
+        if (!any_fallback) return;
+        std::vector<float> logits_flat((size_t)B * (size_t)cfg.vocab_size);
+        MG_CHECK_HIP(hipMemcpyAsync(
+            logits_flat.data(), d_logits_f32, logits_flat.size() * sizeof(float),
+            hipMemcpyDeviceToHost, stream));
+        MG_CHECK_HIP(hipStreamSynchronize(stream));
+        std::vector<std::pair<int32_t, float>> dry_pens;
+        for (int b = 0; b < B; ++b) {
+            if (seq_ok[b]) continue;
+            const float* row = logits_flat.data() + (size_t)b * (size_t)cfg.vocab_size;
+            float tb = 0.0f;
+            int32_t btok = -1;
+            if (think_trackers && think_trackers[b]) {
+                tb = think_trackers[b]->end_message_bias();
+                if (tb > 0.0f) btok = think_trackers[b]->end_message_id;
+            }
+            const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+            if (dry_trackers && dry_trackers[b] && dry_trackers[b]->is_armed()) {
+                dry_pens.clear();
+                dry_trackers[b]->compute_penalties(nullptr, 0, dry_pens);
+                if (!dry_pens.empty()) dp = &dry_pens;
+            }
+            h_out_tokens[b] = sample_token(
+                row, cfg.vocab_size, temps[b], top_ps[b], *rngs[b],
+                0.0f, btok, tb, top_ks ? top_ks[b] : 0, min_ps ? min_ps[b] : 0.0f, dp);
+        }
+        return;
     }
     std::vector<float> logits_flat;
     forward_batch_decode_logits(h_tokens, h_slots, h_positions, B, logits_flat);

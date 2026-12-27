@@ -99,7 +99,7 @@ To benchmark a recipe with the standard suite (it launches these scripts with `M
 >
 > **Speculative vs No-Spec Toggle (`DRAFT_K=0`) & Official Sampling Defaults:** All `v0.10.x` recipes enable speculative drafting by default whenever `DFLASH2_DIR` is present and `DRAFT_K > 0`. To run pure no-spec decoding (disabling both `--dflash2` and any built-in MTP head), pass `DRAFT_K=0` (e.g., `DRAFT_K=0 ./recipes/nemochonk/nano-m5max-128gb.sh`), which explicitly forwards `--draft-k 0`. Each family defaults to its official recommended live sampling parameters and `263K` context (`MAX_SEQ_LEN=263000`):
 > - **Mistral 5 NemoChonk (`Nano-95B` & `Flash-422B`):** `DEFAULT_TEMP=1.0`, `DEFAULT_TOP_P=1.0`, `DEFAULT_MIN_P=0.005`
-> - **Meta Muse-Glimmer-1.5:** `DEFAULT_TEMP=1.0`, `DEFAULT_TOP_P=0.95`, `DEFAULT_TOP_K=64` (`DRAFT_K=15` default on Metal & CUDA, `DRAFT_K=3` on ROCm)
+> - **Meta Muse-Glimmer-1.5:** `DEFAULT_TEMP=1.0`, `DEFAULT_TOP_P=0.95`, `DEFAULT_TOP_K=64` (`DRAFT_K=15` default on Metal & CUDA, `DRAFT_K=7` on ROCm)
 > - **Qwen4-35B-A3B (`NVFP4` & `FP8`):** `DEFAULT_TEMP=1.0`, `DEFAULT_TOP_P=0.95`, `DEFAULT_TOP_K=20`, `DEFAULT_MIN_P=0.0`
 
 ---
@@ -492,11 +492,11 @@ MODE=fast-fp8 ./recipes/nemochonk/flash-422b-strix-halo-cold-moe.sh
 ### `Muse-Glimmer-1.5-30B-NVFP4` (`Strix Halo`)
 
 ```bash
-# Lossless NVFP4 + wave32 WMMA prefill (622.6 tok/s) + DFlash2 (default --draft-k 3 on ROCm):
+# Lossless NVFP4 + wave32 WMMA prefill (622.6 tok/s) + M=2..16 WMMA DFlash2 (default --draft-k 7 on ROCm):
 ./recipes/muse-glimmer/strix-halo-rocm.sh
 ```
 
-**Measured (`v0.10.4`, `gfx1151`, ROCm 7.2):** **`13.11 tok/s`** lossless `k=0`, **`19.07 tok/s`** lossless `--dflash2 --draft-k 3` (default on ROCm), **`12.9–14.9 tok/s`** at `20K–35K` context (Split-K), **`38.1 tok/s`** (`c=4`), **`622.6 tok/s`** prefill.
+**Measured (`gfx1151`, ROCm 7.2, `4 × 263K`):** **`13.0–13.3 tok/s`** lossless `k=0`, **`18.1–34.9 tok/s`** lossless `--dflash2 --draft-k 7` (`20.85` code / `19.89` prose / `33.95` math-think / `34.9` `--bench`), **`31.7–34.5 tok/s`** (`c=4` batched WMMA), **`622.6 tok/s`** prefill.
 
 ---
 

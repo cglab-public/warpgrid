@@ -35129,6 +35129,40 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(16, 40000, 0, true, true), 16);
         EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(17, 40000, 0, false, true), 1);
     });
+    run_test("muse_glimmer_rocm_wmma_and_sampled_verify_dispatch", []() {
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_wmma_nvfp4(0, 6656, 6656, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_wmma_nvfp4(1, 6656, 6656, true));
+        for (int m = 2; m <= 16; ++m) {
+            EXPECT_TRUE(ink::muse_glimmer_rocm_use_wmma_nvfp4(m, 6656, 6656, true));
+            EXPECT_TRUE(ink::muse_glimmer_rocm_use_wmma_nvfp4(m, 19968, 6656, true));
+            EXPECT_TRUE(ink::muse_glimmer_rocm_use_wmma_nvfp4(m, 202048, 6656, true));
+            EXPECT_TRUE(!ink::muse_glimmer_rocm_use_wmma_nvfp4(m, 6656, 6656, false));
+        }
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_wmma_nvfp4(17, 6656, 6656, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_wmma_nvfp4(8, 0, 6656, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_wmma_nvfp4(8, 6656, 0, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_wmma_nvfp4(8, 6656, 48, true));
+
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_sampled_verify_gpu_eligible(0, 0.0f));
+        EXPECT_TRUE(ink::muse_glimmer_rocm_sampled_verify_gpu_eligible(1, 0.0f));
+        EXPECT_TRUE(ink::muse_glimmer_rocm_sampled_verify_gpu_eligible(16, 0.0f));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_sampled_verify_gpu_eligible(ink::kSampledVerifyMaxRows + 1, 0.0f));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_sampled_verify_gpu_eligible(8, 0.05f));
+
+        const float mult = 0.19611613513818404f;
+        const float softcap = 20.0f;
+        ink::DFlash2SelectParams in{};
+        in.inv_temp = 1.0f;
+        in.top_p = 0.95f;
+        in.top_k = 64;
+        in.min_p = 0.0f;
+        in.softcap = 0.0f;
+        const auto sp = ink::muse_glimmer_dflash2_resolve_select_params(&in, mult, softcap);
+        EXPECT_TRUE(std::fabs(sp.inv_temp - mult) <= 1e-6f);
+        EXPECT_TRUE(std::fabs(sp.softcap - softcap / mult) <= 1e-4f);
+        EXPECT_TRUE(std::fabs(sp.top_p - 0.95f) <= 1e-6f);
+        EXPECT_EQ(sp.top_k, 64);
+    });
     run_test("nemochonk_metal_df2_async_rollback_and_gpu_select_helpers", []() {
         EXPECT_TRUE(ink::nemochonk_df2_can_gpu_select_path(3, 256, 32, nullptr));
         ink::DFlash2SelectParams sp{};
