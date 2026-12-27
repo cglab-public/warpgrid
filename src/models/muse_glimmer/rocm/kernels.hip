@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/rocm/kernels.hpp"
+#include "rocm/kernel_primitives.hiph"
 #include "models/muse_glimmer/config.hpp"
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
@@ -24,9 +25,7 @@ __device__ __forceinline__ __hip_bfloat16 mg_f2bf(float v) {
 }
 
 __device__ __forceinline__ float2 mg_bf16x2_u32_to_f32x2(uint32_t pair) {
-    const uint32_t lo = (pair & 0xFFFFu) << 16;
-    const uint32_t hi = pair & 0xFFFF0000u;
-    return make_float2(__uint_as_float(lo), __uint_as_float(hi));
+    return wg_bf16x2_u32_to_f32x2(pair);
 }
 
 __device__ __forceinline__ uint32_t mg_f32x2_to_bf16x2_u32(float a, float b) {
@@ -72,29 +71,11 @@ __device__ __forceinline__ float mg_e4m3(uint8_t code) {
 }
 
 __device__ __forceinline__ float mg_warp_sum(float v) {
-    for (int off = warpSize >> 1; off > 0; off >>= 1) {
-        v += __shfl_xor(v, off);
-    }
-    return v;
+    return wg_wave_reduce_sum_xor(v);
 }
 
 __device__ __forceinline__ float mg_block_sum(float v, float* smem) {
-    const int lane = threadIdx.x & (warpSize - 1);
-    const int wid = threadIdx.x / warpSize;
-    const int nwarps = blockDim.x / warpSize;
-    v = mg_warp_sum(v);
-    if (lane == 0) smem[wid] = v;
-    __syncthreads();
-    float total = 0.0f;
-    if (wid == 0) {
-        total = (lane < nwarps) ? smem[lane] : 0.0f;
-        total = mg_warp_sum(total);
-        if (lane == 0) smem[0] = total;
-    }
-    __syncthreads();
-    const float res = smem[0];
-    __syncthreads();
-    return res;
+    return wg_block_reduce_sum_xor(v, smem);
 }
 
 __device__ __forceinline__ void mg_unpack16_e2m1_scaled(

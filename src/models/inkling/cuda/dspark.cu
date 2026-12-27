@@ -1,4 +1,5 @@
 #include "models/inkling/cuda/dspark.hpp"
+#include "cuda/kernel_primitives.cuh"
 #include "models/inkling/cuda/kernels.cuh"
 #include "prefix_cache.hpp"
 #include <algorithm>
@@ -25,9 +26,7 @@ namespace ink {
 // ============================================================================
 
 __device__ __forceinline__ float ds_warp_sum(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
-    return v;
+    return wg_warp_reduce_sum_down(v);
 }
 
 __device__ __forceinline__ float ds_block_sum(float v) {
@@ -1421,11 +1420,7 @@ __global__ void draft_write_kv_scatter_kernel(
 }
 
 __device__ __forceinline__ float ds_warp_max(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, off));
-    }
-    return v;
+    return wg_warp_reduce_max_xor(v);
 }
 
 __global__ void draft_write_kv_fp8_kernel(

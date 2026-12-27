@@ -1,4 +1,5 @@
 #include "models/nemochonk/rocm/dsa_kernels.hpp"
+#include "rocm/kernel_primitives.hiph"
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -27,10 +28,7 @@ __device__ __forceinline__ float dsa_wave32_max(float v) {
 }
 
 __device__ __forceinline__ float dsa_wave_sum(float v) {
-    for (int offset = warpSize >> 1; offset > 0; offset >>= 1) {
-        v += __shfl_xor(v, offset);
-    }
-    return v;
+    return wg_wave_reduce_sum_xor(v);
 }
 
 __device__ __forceinline__ float dsa_wave_max(float v) {
@@ -42,19 +40,7 @@ __device__ __forceinline__ float dsa_wave_max(float v) {
 }
 
 __device__ __forceinline__ float dsa_block_sum(float v, float* smem) {
-    int lane = threadIdx.x & (warpSize - 1);
-    int warp = threadIdx.x / warpSize;
-    v = dsa_wave_sum(v);
-    if (lane == 0) smem[warp] = v;
-    __syncthreads();
-    int n_warps = (blockDim.x + warpSize - 1) / warpSize;
-    float total = (threadIdx.x < n_warps) ? smem[threadIdx.x] : 0.0f;
-    if (warp == 0) total = dsa_wave_sum(total);
-    if (threadIdx.x == 0) smem[0] = total;
-    __syncthreads();
-    float out = smem[0];
-    __syncthreads();
-    return out;
+    return wg_block_reduce_sum_xor(v, smem);
 }
 
 __device__ __forceinline__ float dsa_ue8m0_scale(float amax, float amax_floor) {
@@ -101,22 +87,7 @@ __device__ __forceinline__ uint8_t dsa_f32_to_fp8_e4m3(float v) {
 }
 
 __device__ __forceinline__ float dsa_fp8_e4m3_to_f32(uint8_t b) {
-#if defined(__gfx950__)
-    if ((b & 0x7Fu) == 0x7Fu) return 0.0f;
-    return __builtin_amdgcn_cvt_f32_fp8((uint32_t)b, 0);
-#else
-    uint32_t u = (uint32_t)b;
-    uint32_t ab = u & 0x7Fu;
-    uint32_t sign = (u & 0x80u) << 24;
-    if (ab == 0x7Fu) return 0.0f;
-    if (ab < 8u) {
-        float sub = (float)ab * 0.001953125f;
-        return __uint_as_float(__float_as_uint(sub) | sign);
-    }
-    uint32_t exp = (ab >> 3) + 120u;
-    uint32_t mant = (ab & 7u) << 20;
-    return __uint_as_float(sign | (exp << 23) | mant);
-#endif
+    return wg_fp8_e4m3_to_f32(b);
 }
 
 __global__ void nemochonk_layernorm_bf16_kernel(

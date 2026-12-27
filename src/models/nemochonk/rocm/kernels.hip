@@ -1,4 +1,5 @@
 #include "models/nemochonk/rocm/kernels.hpp"
+#include "rocm/kernel_primitives.hiph"
 #include <cmath>
 #include <type_traits>
 
@@ -52,30 +53,15 @@ __device__ __forceinline__ float nc_wave32_sum(float v) {
 }
 
 __device__ __forceinline__ float nc_wave_sum(float v) {
-    for (int offset = warpSize >> 1; offset > 0; offset >>= 1) {
-        v += __shfl_xor(v, offset);
-    }
-    return v;
+    return wg_wave_reduce_sum_xor(v);
 }
 
 __device__ __forceinline__ float nc_block_sum(float v, float* smem) {
-    int lane = threadIdx.x & (warpSize - 1);
-    int warp = threadIdx.x / warpSize;
-    v = nc_wave_sum(v);
-    if (lane == 0) smem[warp] = v;
-    __syncthreads();
-    int n_warps = (blockDim.x + warpSize - 1) / warpSize;
-    float total = (threadIdx.x < n_warps) ? smem[threadIdx.x] : 0.0f;
-    if (warp == 0) total = nc_wave_sum(total);
-    if (threadIdx.x == 0) smem[0] = total;
-    __syncthreads();
-    float out = smem[0];
-    __syncthreads();
-    return out;
+    return wg_block_reduce_sum_xor(v, smem);
 }
 
 __device__ __forceinline__ float2 nc_bf16x2_u32_to_f32x2(uint32_t u) {
-    return make_float2(__uint_as_float((u & 0xFFFFu) << 16), __uint_as_float(u & 0xFFFF0000u));
+    return wg_bf16x2_u32_to_f32x2(u);
 }
 
 __device__ __forceinline__ nc_f32x2_t nc_bf16x2_u32_to_vec2(uint32_t u) {
@@ -102,15 +88,15 @@ __device__ __forceinline__ uint4 nc_nt_load_u4(const uint4* p) {
 }
 
 __device__ __forceinline__ float nc_sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return wg_sigmoid(x);
 }
 
 __device__ __forceinline__ float nc_silu(float x) {
-    return x / (1.0f + expf(-x));
+    return wg_silu(x);
 }
 
 __device__ __forceinline__ float nc_softplus(float x) {
-    return (x > 20.0f) ? x : log1pf(expf(x));
+    return wg_softplus(x);
 }
 
 __device__ __forceinline__ float nc_clamped_relu2(float x, float clamp_scale) {
@@ -125,22 +111,7 @@ __device__ __forceinline__ float nc_e8m0_to_f32(uint8_t exp_bits) {
 }
 
 __device__ __forceinline__ float nc_fp8_e4m3_to_f32(uint8_t b) {
-#if defined(__gfx950__)
-    if ((b & 0x7Fu) == 0x7Fu) return 0.0f;
-    return __builtin_amdgcn_cvt_f32_fp8((uint32_t)b, 0);
-#else
-    uint32_t u = (uint32_t)b;
-    uint32_t ab = u & 0x7Fu;
-    uint32_t sign = (u & 0x80u) << 24;
-    if (ab == 0x7Fu) return 0.0f;
-    if (ab < 8u) {
-        float sub = (float)ab * 0.001953125f;
-        return __uint_as_float(__float_as_uint(sub) | sign);
-    }
-    uint32_t exp = (ab >> 3) + 120u;
-    uint32_t mant = (ab & 7u) << 20;
-    return __uint_as_float(sign | (exp << 23) | mant);
-#endif
+    return wg_fp8_e4m3_to_f32(b);
 }
 
 __device__ __forceinline__ float nc_e2m1_to_f32(uint32_t n) {

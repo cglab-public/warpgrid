@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/cuda/kernels.cuh"
+#include "cuda/kernel_primitives.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
@@ -134,30 +135,11 @@ __device__ __forceinline__ float mg_dot16_nvfp4_h2(
 }
 
 __device__ __forceinline__ float mg_warp_sum(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
-    }
-    return v;
+    return wg_warp_reduce_sum_xor(v);
 }
 
 __device__ __forceinline__ float mg_block_sum(float v, float* smem) {
-    const int lane = threadIdx.x & 31;
-    const int wid = threadIdx.x >> 5;
-    const int nwarps = blockDim.x >> 5;
-    v = mg_warp_sum(v);
-    if (lane == 0) smem[wid] = v;
-    __syncthreads();
-    float total = 0.0f;
-    if (wid == 0) {
-        total = (lane < nwarps) ? smem[lane] : 0.0f;
-        total = mg_warp_sum(total);
-        if (lane == 0) smem[0] = total;
-    }
-    __syncthreads();
-    const float res = smem[0];
-    __syncthreads();
-    return res;
+    return wg_block_reduce_sum_xor(v, smem);
 }
 
 __device__ __forceinline__ void mg_unpack16_e2m1_scaled(

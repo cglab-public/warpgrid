@@ -1,4 +1,5 @@
 #include "models/qwen4/rocm/kernels.hpp"
+#include "rocm/kernel_primitives.hiph"
 #include "models/qwen4/rocm/nvfp4_gfx11.hpp"
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
@@ -15,7 +16,7 @@ __device__ __forceinline__ int q4_min(int a, int b) { return a < b ? a : b; }
 __device__ __forceinline__ int q4_max(int a, int b) { return a > b ? a : b; }
 
 __device__ __forceinline__ float2 q4_bf16x2_u32_to_f32x2(uint32_t u) {
-    return make_float2(__uint_as_float((u & 0xFFFFu) << 16), __uint_as_float(u & 0xFFFF0000u));
+    return wg_bf16x2_u32_to_f32x2(u);
 }
 
 __device__ __forceinline__ uint32_t q4_f32x2_to_bf16x2_u32(float a, float b) {
@@ -458,23 +459,20 @@ __device__ __forceinline__ __hip_bfloat162 q4_floats2bf162(float a, float b) {
 }
 
 __device__ __forceinline__ float q4_silu(float x) {
-    return x / (1.0f + expf(-x));
+    return wg_silu(x);
 }
 
 __device__ __forceinline__ float q4_sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return wg_sigmoid(x);
 }
 
 __device__ __forceinline__ float q4_softplus(float x) {
-    return (x > 20.0f) ? x : log1pf(expf(x));
+    return wg_softplus(x);
 }
 
 // Wavefront-portable reductions (wave32 on RDNA / gfx1151, wave64 on CDNA / gfx950)
 __device__ __forceinline__ float q4_warp_sum(float v) {
-    for (int off = warpSize >> 1; off > 0; off >>= 1) {
-        v += __shfl_down(v, off);
-    }
-    return v;
+    return wg_wave_reduce_sum_down(v);
 }
 
 // Fixed 16-lane sub-warp sum (works identically on wave32 and wave64)
@@ -494,22 +492,7 @@ __device__ __forceinline__ float q4_subwarp32_sum(float v) {
 }
 
 __device__ __forceinline__ float q4_block_sum(float v, float* smem) {
-    int lane = threadIdx.x & (warpSize - 1);
-    int wid = threadIdx.x / warpSize;
-    int nwarps = (blockDim.x + warpSize - 1) / warpSize;
-    v = q4_warp_sum(v);
-    if (lane == 0) smem[wid] = v;
-    __syncthreads();
-    float out = 0.0f;
-    if (wid == 0) {
-        out = (lane < nwarps) ? smem[lane] : 0.0f;
-        out = q4_warp_sum(out);
-        if (lane == 0) smem[0] = out;
-    }
-    __syncthreads();
-    float res = smem[0];
-    __syncthreads();
-    return res;
+    return wg_block_reduce_sum_down(v, smem);
 }
 
 // ---------------------------------------------------------------------------
@@ -5375,10 +5358,7 @@ void launch_qwen4_sparse_attn_dpos(
 // 6. MoE Router (E=256, top-8, softmax + norm_topk_prob) — warp-parallel register top-K
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ float q4_warp_max(float v) {
-    for (int off = warpSize >> 1; off > 0; off >>= 1) {
-        v = fmaxf(v, __shfl_down(v, off));
-    }
-    return __shfl(v, 0);
+    return __shfl(wg_wave_reduce_max_down(v), 0);
 }
 
 __device__ __forceinline__ void q4_warp_argmax(float& val, int32_t& idx) {

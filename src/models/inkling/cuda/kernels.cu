@@ -1,4 +1,5 @@
 #include "bf16x.hpp"
+#include "cuda/kernel_primitives.cuh"
 #include "models/inkling/cuda/kernels.cuh"
 #include "tp_comm.hpp"
 #include <cmath>
@@ -28,19 +29,11 @@ static bool can_launch_coop(const void* fn, int block_size, int grid_blocks) {
 // ============================================================================
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_down_sync(0xffffffff, v, offset);
-    }
-    return v;
+    return wg_warp_reduce_sum_down(v);
 }
 
 __device__ __forceinline__ float warp_reduce_max(float v) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v = fmaxf(v, __shfl_down_sync(0xffffffff, v, offset));
-    }
-    return v;
+    return wg_warp_reduce_max_down(v);
 }
 
 __device__ __forceinline__ float block_reduce_sum(float v) {
@@ -72,36 +65,15 @@ static bool device_has_fp8_tc() {
 }
 
 __device__ __forceinline__ float e2m1_nibble_to_f32(uint32_t n) {
-    uint32_t sign = (n & 8u) << 28;
-    uint32_t mag3 = n & 7u;
-    uint32_t e = mag3 >> 1;
-    uint32_t m = mag3 & 1u;
-    uint32_t bits = (e == 0u) ? (m ? 0x3F000000u : 0u)
-                              : (((e + 126u) << 23) | (m << 22));
-    return __uint_as_float(sign | bits);
+    return wg_e2m1_nibble_to_f32(n);
 }
 
-// Hardware Blackwell PTX (sm_100+) or portable bit-exact ALU unpack (sm_80..sm_89): 1 byte (2 x E2M1) -> float2
 __device__ __forceinline__ float2 e2m1x2_to_f32x2(uint32_t byte_val) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    uint32_t h2;
-    asm("{\n\t"
-        ".reg .b8 b;\n\t"
-        "cvt.u8.u32 b, %1;\n\t"
-        "cvt.rn.f16x2.e2m1x2 %0, b;\n\t"
-        "}"
-        : "=r"(h2) : "r"(byte_val));
-    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
-#else
-    return make_float2(e2m1_nibble_to_f32(byte_val & 0xFu),
-                       e2m1_nibble_to_f32((byte_val >> 4) & 0xFu));
-#endif
+    return wg_e2m1x2_to_f32x2(byte_val);
 }
 
-// Fast E4M3FN byte -> float via hardware __nv_cvt_fp8_to_halfraw
 __device__ __forceinline__ float e4m3_to_f32(uint8_t b) {
-    __half_raw h = __nv_cvt_fp8_to_halfraw(b, __NV_E4M3);
-    return __half2float(__half(h));
+    return wg_fp8_e4m3_to_f32_cvt(b);
 }
 
 // Fast UE8M0 byte -> float

@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include "../../../metal/kernel_primitives.metal"
 #include "quant_skeleton.metal"
 using namespace metal;
 
@@ -107,8 +108,8 @@ inline float hy4_sq_sum(device const bfloat* x, uint n, uint tid, uint tpg, thre
     return hy4_tg_sum(sq, s, sg, n_sg);
 }
 
-inline float hy4_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
-inline float4 hy4_silu(float4 x) { return x / (1.0f + exp(-x)); }
+inline float hy4_sigmoid(float x) { return wg_sigmoid(x); }
+inline float4 hy4_silu(float4 x) { return wg_silu(x); }
 
 inline float4 hy4_clamped_swiglu(float4 g, float4 u, float limit) {
     if (limit > 0.0f) {

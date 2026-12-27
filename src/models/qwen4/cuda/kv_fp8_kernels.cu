@@ -1,4 +1,5 @@
 #include "models/qwen4/cuda/kv_fp8_kernels.cuh"
+#include "cuda/kernel_primitives.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -14,7 +15,7 @@ static constexpr float kFp8E4M3MaxInv = 1.0f / 448.0f;
 static constexpr float kFp8MinScale = 1e-12f;
 
 __device__ __forceinline__ float q4_fp8_sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return wg_sigmoid(x);
 }
 
 __device__ __forceinline__ uint8_t q4_f32_to_fp8_e4m3(float x) {
@@ -22,8 +23,7 @@ __device__ __forceinline__ uint8_t q4_f32_to_fp8_e4m3(float x) {
 }
 
 __device__ __forceinline__ float q4_fp8_e4m3_to_f32(uint8_t raw) {
-    __half_raw hr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(raw), __NV_E4M3);
-    return __half2float(__half(hr));
+    return wg_fp8_e4m3_to_f32_cvt(raw);
 }
 
 __device__ __forceinline__ float2 q4_fp8x2_e4m3_to_f32x2(uint16_t raw2) {
@@ -32,52 +32,12 @@ __device__ __forceinline__ float2 q4_fp8x2_e4m3_to_f32x2(uint16_t raw2) {
     return __half22float2(h2);
 }
 
-__device__ __forceinline__ float q4_fp8_warp_sum(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_down_sync(0xFFFFFFFFu, v, off);
-    }
-    return v;
-}
-
-__device__ __forceinline__ float q4_fp8_warp_max(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, off));
-    }
-    return v;
-}
-
 __device__ __forceinline__ float q4_fp8_block_sum(float v, float* smem) {
-    int lane = threadIdx.x & 31;
-    int wid = threadIdx.x >> 5;
-    int nwarps = (blockDim.x + 31) >> 5;
-    v = q4_fp8_warp_sum(v);
-    if (lane == 0) smem[wid] = v;
-    __syncthreads();
-    float out = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
-    if (wid == 0) out = q4_fp8_warp_sum(out);
-    if (threadIdx.x == 0) smem[0] = out;
-    __syncthreads();
-    float res = smem[0];
-    __syncthreads();
-    return res;
+    return wg_block_reduce_sum_down(v, smem);
 }
 
 __device__ __forceinline__ float q4_fp8_block_max(float v, float* smem) {
-    int lane = threadIdx.x & 31;
-    int wid = threadIdx.x >> 5;
-    int nwarps = (blockDim.x + 31) >> 5;
-    v = q4_fp8_warp_max(v);
-    if (lane == 0) smem[wid] = v;
-    __syncthreads();
-    float out = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
-    if (wid == 0) out = q4_fp8_warp_max(out);
-    if (threadIdx.x == 0) smem[0] = out;
-    __syncthreads();
-    float res = smem[0];
-    __syncthreads();
-    return res;
+    return wg_block_reduce_max_down(v, smem);
 }
 
 __device__ __forceinline__ void q4_fp8_apply_rope_pair(

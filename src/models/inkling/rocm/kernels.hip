@@ -1,4 +1,5 @@
 #include "models/inkling/rocm/kernels.hpp"
+#include "rocm/kernel_primitives.hiph"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -63,37 +64,16 @@ __constant__ float kE4M3Lut[256] = {
 };
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
-    for (int offset = warpSize >> 1; offset > 0; offset >>= 1) {
-        v += __shfl_down(v, offset);
-    }
-    return v;
+    return wg_wave_reduce_sum_down(v);
 }
 
 __device__ __forceinline__ float warp_reduce_max(float v) {
-    for (int offset = warpSize >> 1; offset > 0; offset >>= 1) {
-        v = fmaxf(v, __shfl_down(v, offset));
-    }
-    return v;
+    return wg_wave_reduce_max_down(v);
 }
 
 __device__ __forceinline__ float block_reduce_sum(float v) {
     __shared__ float smem[64];
-    int lane = threadIdx.x & (warpSize - 1);
-    int wid = threadIdx.x / warpSize;
-    int nwarps = (blockDim.x + warpSize - 1) / warpSize;
-    v = warp_reduce_sum(v);
-    if (lane == 0) smem[wid] = v;
-    __syncthreads();
-    float out = 0.0f;
-    if (wid == 0) {
-        out = (lane < nwarps) ? smem[lane] : 0.0f;
-        out = warp_reduce_sum(out);
-        if (lane == 0) smem[0] = out;
-    }
-    __syncthreads();
-    float res = smem[0];
-    __syncthreads();
-    return res;
+    return wg_block_reduce_sum_down(v, smem);
 }
 
 __device__ __forceinline__ float block_reduce_max(float v) {
@@ -205,7 +185,7 @@ __device__ __forceinline__ f32x2_t bf16x2_u32_to_vec2(uint32_t u) {
 }
 
 __device__ __forceinline__ float2 bf16x2_u32_to_f32x2(uint32_t u) {
-    return make_float2(__uint_as_float((u & 0xFFFFu) << 16), __uint_as_float(u & 0xFFFF0000u));
+    return wg_bf16x2_u32_to_f32x2(u);
 }
 
 __device__ __forceinline__ uint32_t f32x2_to_bf16x2_u32(float a, float b) {
@@ -235,22 +215,7 @@ __device__ __forceinline__ uint4 nvfp4_8_to_bf16x8_u4(uint32_t w4b, float bs) {
 }
 
 __device__ __forceinline__ float e4m3_to_f32(uint8_t b) {
-#if defined(__gfx950__)
-    if ((b & 0x7Fu) == 0x7Fu) return 0.0f;
-    return __builtin_amdgcn_cvt_f32_fp8((uint32_t)b, 0);
-#else
-    uint32_t u = (uint32_t)b;
-    uint32_t ab = u & 0x7Fu;
-    uint32_t sign = (u & 0x80u) << 24;
-    if (ab == 0x7Fu) return 0.0f;
-    if (ab < 8u) {
-        float sub = (float)ab * 0.001953125f;
-        return __uint_as_float(__float_as_uint(sub) | sign);
-    }
-    uint32_t exp = (ab >> 3) + 120u;
-    uint32_t mant = (ab & 7u) << 20;
-    return __uint_as_float(sign | (exp << 23) | mant);
-#endif
+    return wg_fp8_e4m3_to_f32(b);
 }
 
 __device__ __forceinline__ f32x2_t e4m3x2_to_f32x2(uint32_t pair16) {

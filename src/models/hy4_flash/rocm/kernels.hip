@@ -1,4 +1,5 @@
 #include "models/hy4_flash/rocm/kernels.hpp"
+#include "rocm/kernel_primitives.hiph"
 #include "models/hy4_flash/rocm/wmma.hpp"
 #include "rocm/kernels_fitq.hpp"
 #include <algorithm>
@@ -71,7 +72,7 @@ __device__ __forceinline__ float group_max(float v, float* s) {
     return peak;
 }
 
-__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float sigmoid(float x) { return wg_sigmoid(x); }
 
 /**
  * Batched product `y[b, m, n] = scale * sum_k x[b, m, k] * w[b, n, k] + bias[n] + add[b, m, n]`, times

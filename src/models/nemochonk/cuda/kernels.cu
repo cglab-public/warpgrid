@@ -1,4 +1,5 @@
 #include "models/nemochonk/cuda/kernels.cuh"
+#include "cuda/kernel_primitives.cuh"
 #include <cuda_fp8.h>
 #include <cmath>
 
@@ -7,38 +8,23 @@ namespace ink {
 namespace {
 
 __device__ __forceinline__ float warp_sum(float v) {
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, offset);
-    }
-    return v;
+    return wg_warp_reduce_sum_xor(v);
 }
 
 __device__ __forceinline__ float block_sum(float v, float* smem) {
-    int lane = threadIdx.x & 31;
-    int warp = threadIdx.x >> 5;
-    v = warp_sum(v);
-    if (lane == 0) smem[warp] = v;
-    __syncthreads();
-    int n_warps = (blockDim.x + 31) >> 5;
-    float total = (threadIdx.x < n_warps) ? smem[threadIdx.x] : 0.0f;
-    if (warp == 0) total = warp_sum(total);
-    if (threadIdx.x == 0) smem[0] = total;
-    __syncthreads();
-    float out = smem[0];
-    __syncthreads();
-    return out;
+    return wg_block_reduce_sum_xor(v, smem);
 }
 
 __device__ __forceinline__ float d_sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return wg_sigmoid(x);
 }
 
 __device__ __forceinline__ float d_silu(float x) {
-    return x / (1.0f + expf(-x));
+    return wg_silu(x);
 }
 
 __device__ __forceinline__ float d_softplus(float x) {
-    return (x > 20.0f) ? x : log1pf(expf(x));
+    return wg_softplus(x);
 }
 
 __device__ __forceinline__ float d_clamped_relu2(float x, float clamp_scale) {

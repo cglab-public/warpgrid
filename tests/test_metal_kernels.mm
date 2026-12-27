@@ -19123,6 +19123,202 @@ int main() {
             }
             EXPECT_TRUE(std::sqrt(numT) / std::max(std::sqrt(denT), 1e-12) < 1e-2);
         });
+        run_test("kernel_primitives_parity", []() {
+            std::ifstream f("src/metal/kernel_primitives.metal");
+            EXPECT_TRUE(f.good());
+            if (!f.good()) return;
+            std::string prim_src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            std::string test_src = prim_src + R"METAL(
+kernel void test_wg_luts(device float* out_e2m1 [[buffer(0)]],
+                         device float* out_e4m3 [[buffer(1)]],
+                         uint tid [[thread_position_in_grid]]) {
+    if (tid < 16u) out_e2m1[tid] = wg_e2m1_to_f32(uchar(tid));
+    if (tid < 256u) out_e4m3[tid] = wg_e4m3_to_f32(uchar(tid));
+}
+
+kernel void test_wg_activations(device const float* x [[buffer(0)]],
+                                device float* got [[buffer(1)]],
+                                device float* ref [[buffer(2)]],
+                                uint tid [[thread_position_in_grid]]) {
+    float v = x[tid];
+    got[tid * 4u + 0u] = wg_sigmoid(v);
+    got[tid * 4u + 1u] = wg_silu(v);
+    got[tid * 4u + 2u] = wg_softplus(v);
+    float4 v4 = float4(v, v + 0.5f, -v, v * 0.25f);
+    float4 s4 = wg_silu(v4);
+    got[tid * 4u + 3u] = s4.x + s4.y + s4.z + s4.w;
+
+    ref[tid * 4u + 0u] = 1.0f / (1.0f + exp(-v));
+    ref[tid * 4u + 1u] = v / (1.0f + exp(-v));
+    ref[tid * 4u + 2u] = (v > 20.0f) ? v : log(1.0f + exp(v));
+    float4 r4 = v4 / (1.0f + exp(-v4));
+    ref[tid * 4u + 3u] = r4.x + r4.y + r4.z + r4.w;
+}
+
+kernel void test_wg_tg_reduce(device const float* x [[buffer(0)]],
+                              device float* got [[buffer(1)]],
+                              device float* ref [[buffer(2)]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint tg_size [[threads_per_threadgroup]]) {
+    threadgroup float sm[32];
+    float v = x[tid];
+    uint lane = tid & 31u;
+    uint wid = tid >> 5u;
+    uint nw = (tg_size + 31u) >> 5u;
+
+    float g_sum = wg_tg_reduce_sum(v, tid, tg_size, sm);
+    float g_sum_sg = wg_tg_reduce_sum_sg(v, sm, wid, lane, nw);
+    float g_max = wg_tg_reduce_max(v, tid, tg_size, sm);
+
+    float r_s = simd_sum(v);
+    if (lane == 0u) sm[wid] = r_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float acc_s = (tid < nw) ? sm[lane] : 0.0f;
+    if (wid == 0u) acc_s = simd_sum(acc_s);
+    if (tid == 0u) sm[0] = acc_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r_sum = sm[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float r_m = simd_max(v);
+    if (lane == 0u) sm[wid] = r_m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float acc_m = (tid < nw) ? sm[lane] : 0.0f;
+    if (wid == 0u) acc_m = simd_max(acc_m);
+    if (tid == 0u) sm[0] = acc_m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r_max = sm[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        got[0] = g_sum;
+        got[1] = g_sum_sg;
+        got[2] = g_max;
+        ref[0] = r_sum;
+        ref[1] = r_sum;
+        ref[2] = r_max;
+    }
+}
+)METAL";
+            MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+            opts.languageVersion = MTLLanguageVersion3_1;
+            if (@available(macOS 15.0, *)) {
+                opts.mathMode = MTLMathModeSafe;
+                opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+            }
+            NSError* err = nil;
+            NSString* ns_src = [NSString stringWithUTF8String:test_src.c_str()];
+            id<MTLLibrary> tlib = [g_ctx.dev newLibraryWithSource:ns_src options:opts error:&err];
+            EXPECT_TRUE(tlib != nil);
+            if (!tlib) return;
+
+            auto make_pso = [&](const char* name) -> id<MTLComputePipelineState> {
+                id<MTLFunction> fn = [tlib newFunctionWithName:[NSString stringWithUTF8String:name]];
+                if (!fn) return nil;
+                NSError* perr = nil;
+                return [g_ctx.dev newComputePipelineStateWithFunction:fn error:&perr];
+            };
+            id<MTLComputePipelineState> p_luts = make_pso("test_wg_luts");
+            id<MTLComputePipelineState> p_act = make_pso("test_wg_activations");
+            id<MTLComputePipelineState> p_red = make_pso("test_wg_tg_reduce");
+            EXPECT_TRUE(p_luts != nil && p_act != nil && p_red != nil);
+            if (!p_luts || !p_act || !p_red) return;
+
+            auto bits_of = [](float v) -> uint32_t {
+                uint32_t u = 0;
+                std::memcpy(&u, &v, sizeof(u));
+                return u;
+            };
+
+            id<MTLBuffer> b_e2m1 = g_ctx.buf(16 * sizeof(float));
+            id<MTLBuffer> b_e4m3 = g_ctx.buf(256 * sizeof(float));
+            {
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:p_luts];
+                [enc setBuffer:b_e2m1 offset:0 atIndex:0];
+                [enc setBuffer:b_e4m3 offset:0 atIndex:1];
+                [enc dispatchThreads:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+            }
+            const float ref_e2m1[16] = {
+                0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+            };
+            const float* got_e2m1 = (const float*)b_e2m1.contents;
+            for (int i = 0; i < 16; ++i) {
+                EXPECT_TRUE(bits_of(got_e2m1[i]) == bits_of(ref_e2m1[i]));
+            }
+            const float* got_e4m3 = (const float*)b_e4m3.contents;
+            for (uint32_t u = 0; u < 256; ++u) {
+                uint32_t ab = u & 0x7Fu;
+                uint32_t sign = (u & 0x80u) << 24;
+                float expected = 0.0f;
+                if (ab == 0x7Fu) {
+                    expected = 0.0f;
+                } else if (ab < 8u) {
+                    float sub = static_cast<float>(ab) * 0.001953125f;
+                    uint32_t sb = bits_of(sub) | sign;
+                    std::memcpy(&expected, &sb, sizeof(expected));
+                } else {
+                    uint32_t fb = sign | (((ab >> 3) + 120u) << 23) | ((ab & 7u) << 20);
+                    std::memcpy(&expected, &fb, sizeof(expected));
+                }
+                EXPECT_TRUE(bits_of(got_e4m3[u]) == bits_of(expected));
+            }
+
+            std::vector<float> act_in = {
+                -30.0f, -10.0f, -2.5f, -0.5f, -0.0f, 0.0f, 0.25f, 1.0f,
+                5.0f, 19.9f, 20.0f, 20.1f, 35.0f, -1e-4f, 1e-4f, 12.345f
+            };
+            const uint32_t N_act = static_cast<uint32_t>(act_in.size());
+            id<MTLBuffer> b_ain = g_ctx.buf(N_act * sizeof(float));
+            std::memcpy(b_ain.contents, act_in.data(), N_act * sizeof(float));
+            id<MTLBuffer> b_agot = g_ctx.buf(N_act * 4 * sizeof(float));
+            id<MTLBuffer> b_aref = g_ctx.buf(N_act * 4 * sizeof(float));
+            {
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:p_act];
+                [enc setBuffer:b_ain offset:0 atIndex:0];
+                [enc setBuffer:b_agot offset:0 atIndex:1];
+                [enc setBuffer:b_aref offset:0 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(N_act, 1, 1) threadsPerThreadgroup:MTLSizeMake(N_act, 1, 1)];
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+            }
+            const float* agot = (const float*)b_agot.contents;
+            const float* aref = (const float*)b_aref.contents;
+            for (uint32_t i = 0; i < N_act * 4; ++i) {
+                EXPECT_TRUE(bits_of(agot[i]) == bits_of(aref[i]));
+            }
+
+            for (uint32_t tg : {32u, 64u, 128u, 256u}) {
+                std::vector<float> rin(tg);
+                for (uint32_t i = 0; i < tg; ++i) {
+                    rin[i] = std::sin(static_cast<float>(i) * 0.37f + 1.1f) * 7.5f + 0.25f;
+                }
+                id<MTLBuffer> b_rin = g_ctx.buf(tg * sizeof(float));
+                std::memcpy(b_rin.contents, rin.data(), tg * sizeof(float));
+                id<MTLBuffer> b_rgot = g_ctx.buf(3 * sizeof(float));
+                id<MTLBuffer> b_rref = g_ctx.buf(3 * sizeof(float));
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:p_red];
+                [enc setBuffer:b_rin offset:0 atIndex:0];
+                [enc setBuffer:b_rgot offset:0 atIndex:1];
+                [enc setBuffer:b_rref offset:0 atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+                const float* rgot = (const float*)b_rgot.contents;
+                const float* rref = (const float*)b_rref.contents;
+                for (int k = 0; k < 3; ++k) {
+                    EXPECT_TRUE(bits_of(rgot[k]) == bits_of(rref[k]));
+                }
+            }
+        });
         hy4_metal_test::run_all();
         hy4_metal_test::run_vision();
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);

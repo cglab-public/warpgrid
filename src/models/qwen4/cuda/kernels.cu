@@ -1,4 +1,5 @@
 #include "models/qwen4/cuda/kernels.cuh"
+#include "cuda/kernel_primitives.cuh"
 #include "tp_comm.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -38,20 +39,19 @@ __device__ __forceinline__ float q4_e2m1_to_f32(uint8_t nib) {
 }
 
 __device__ __forceinline__ float q4_silu(float x) {
-    return x / (1.0f + expf(-x));
+    return wg_silu(x);
 }
 
 __device__ __forceinline__ float q4_sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return wg_sigmoid(x);
 }
 
 __device__ __forceinline__ float q4_softplus(float x) {
-    return (x > 20.0f) ? x : log1pf(expf(x));
+    return wg_softplus(x);
 }
 
 __device__ __forceinline__ float q4_warp_sum(float v) {
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFF, v, off);
-    return v;
+    return wg_warp_reduce_sum_down(v);
 }
 
 __device__ __forceinline__ float q4_halfwarp_sum(float v) {
@@ -61,19 +61,7 @@ __device__ __forceinline__ float q4_halfwarp_sum(float v) {
 }
 
 __device__ __forceinline__ float q4_block_sum(float v, float* smem) {
-    int lane = threadIdx.x & 31;
-    int wid = threadIdx.x >> 5;
-    int nwarps = (blockDim.x + 31) >> 5;
-    v = q4_warp_sum(v);
-    if (lane == 0) smem[wid] = v;
-    __syncthreads();
-    float out = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
-    if (wid == 0) out = q4_warp_sum(out);
-    if (threadIdx.x == 0) smem[0] = out;
-    __syncthreads();
-    float res = smem[0];
-    __syncthreads();
-    return res;
+    return wg_block_reduce_sum_down(v, smem);
 }
 
 __device__ __forceinline__ void q4_mma_m16n8k16_bf16(
@@ -15298,10 +15286,7 @@ void launch_qwen4_f32_to_bf16_ext(
 // ============================================================================
 
 __device__ __forceinline__ float q4_loop_warp_sum(float v) {
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_down_sync(0xFFFFFFFFu, v, offset);
-    }
-    return v;
+    return wg_warp_reduce_sum_down(v);
 }
 
 __global__ void qwen4_loop_entry_prep_kernel(

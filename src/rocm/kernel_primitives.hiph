@@ -1,0 +1,99 @@
+#pragma once
+
+#include <hip/hip_runtime.h>
+#include <cmath>
+#include <cstdint>
+
+static __device__ __forceinline__ float wg_wave_reduce_sum_down(float v) {
+    for (int off = warpSize >> 1; off > 0; off >>= 1) {
+        v += __shfl_down(v, off);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ float wg_wave_reduce_sum_xor(float v) {
+    for (int off = warpSize >> 1; off > 0; off >>= 1) {
+        v += __shfl_xor(v, off);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ float wg_wave_reduce_max_down(float v) {
+    for (int off = warpSize >> 1; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_down(v, off));
+    }
+    return v;
+}
+
+static __device__ __forceinline__ float wg_block_reduce_sum_down(float v, float* smem) {
+    int lane = threadIdx.x & (warpSize - 1);
+    int wid = threadIdx.x / warpSize;
+    int nwarps = (blockDim.x + warpSize - 1) / warpSize;
+    v = wg_wave_reduce_sum_down(v);
+    if (lane == 0) smem[wid] = v;
+    __syncthreads();
+    float out = 0.0f;
+    if (wid == 0) {
+        out = (lane < nwarps) ? smem[lane] : 0.0f;
+        out = wg_wave_reduce_sum_down(out);
+        if (lane == 0) smem[0] = out;
+    }
+    __syncthreads();
+    float res = smem[0];
+    __syncthreads();
+    return res;
+}
+
+static __device__ __forceinline__ float wg_block_reduce_sum_xor(float v, float* smem) {
+    int lane = threadIdx.x & (warpSize - 1);
+    int wid = threadIdx.x / warpSize;
+    int nwarps = (blockDim.x + warpSize - 1) / warpSize;
+    v = wg_wave_reduce_sum_xor(v);
+    if (lane == 0) smem[wid] = v;
+    __syncthreads();
+    float total = 0.0f;
+    if (wid == 0) {
+        total = (lane < nwarps) ? smem[lane] : 0.0f;
+        total = wg_wave_reduce_sum_xor(total);
+        if (lane == 0) smem[0] = total;
+    }
+    __syncthreads();
+    float res = smem[0];
+    __syncthreads();
+    return res;
+}
+
+static __device__ __forceinline__ float wg_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+static __device__ __forceinline__ float wg_silu(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+static __device__ __forceinline__ float wg_softplus(float x) {
+    return (x > 20.0f) ? x : log1pf(expf(x));
+}
+
+static __device__ __forceinline__ float2 wg_bf16x2_u32_to_f32x2(uint32_t u) {
+    return make_float2(__uint_as_float((u & 0xFFFFu) << 16), __uint_as_float(u & 0xFFFF0000u));
+}
+
+static __device__ __forceinline__ float wg_fp8_e4m3_to_f32(uint8_t b) {
+#if defined(__gfx950__)
+    if ((b & 0x7Fu) == 0x7Fu) return 0.0f;
+    return __builtin_amdgcn_cvt_f32_fp8((uint32_t)b, 0);
+#else
+    uint32_t u = (uint32_t)b;
+    uint32_t ab = u & 0x7Fu;
+    uint32_t sign = (u & 0x80u) << 24;
+    if (ab == 0x7Fu) return 0.0f;
+    if (ab < 8u) {
+        float sub = (float)ab * 0.001953125f;
+        return __uint_as_float(__float_as_uint(sub) | sign);
+    }
+    uint32_t exp = (ab >> 3) + 120u;
+    uint32_t mant = (ab & 7u) << 20;
+    return __uint_as_float(sign | (exp << 23) | mant);
+#endif
+}

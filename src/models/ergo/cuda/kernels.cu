@@ -1,4 +1,5 @@
 #include "models/ergo/cuda/kernels.cuh"
+#include "cuda/kernel_primitives.cuh"
 #include <cuda_fp8.h>
 #include <cmath>
 #include <cfloat>
@@ -10,11 +11,7 @@ namespace ink {
 namespace {
 
 __device__ __forceinline__ float warp_sum(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_down_sync(0xffffffffu, v, off);
-    }
-    return v;
+    return wg_warp_reduce_sum_down(v);
 }
 
 __device__ __forceinline__ float block_sum(float v) {
@@ -37,31 +34,8 @@ __device__ __forceinline__ float q_code_f32(uint32_t q) {
     return __uint_as_float(0x4B000000u | q) - 8388608.0f;
 }
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
-__device__ __forceinline__ float e2m1_nib(uint32_t n) {
-    uint32_t sign = (n & 8u) << 28;
-    uint32_t mag3 = n & 7u;
-    uint32_t e = mag3 >> 1;
-    uint32_t m = mag3 & 1u;
-    uint32_t bits = (e == 0u) ? (m ? 0x3F000000u : 0u)
-                              : (((e + 126u) << 23) | (m << 22));
-    return __uint_as_float(sign | bits);
-}
-#endif
-
 __device__ __forceinline__ float2 e2m1x2_f32(uint32_t byte_val) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    uint32_t h2;
-    asm("{\n\t"
-        ".reg .b8 b;\n\t"
-        "cvt.u8.u32 b, %1;\n\t"
-        "cvt.rn.f16x2.e2m1x2 %0, b;\n\t"
-        "}"
-        : "=r"(h2) : "r"(byte_val));
-    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
-#else
-    return make_float2(e2m1_nib(byte_val & 0xFu), e2m1_nib((byte_val >> 4) & 0xFu));
-#endif
+    return wg_e2m1x2_to_f32x2(byte_val);
 }
 
 __device__ __forceinline__ float ue8m0_f32(uint8_t e) {
@@ -71,8 +45,7 @@ __device__ __forceinline__ float ue8m0_f32(uint8_t e) {
 }
 
 __device__ __forceinline__ float e4m3_f32(uint8_t b) {
-    __half_raw h = __nv_cvt_fp8_to_halfraw(b, __NV_E4M3);
-    return __half2float(__half(h));
+    return wg_fp8_e4m3_to_f32_cvt(b);
 }
 
 __device__ __forceinline__ float2 e4m3x2_f32(uint16_t raw2) {

@@ -1,4 +1,5 @@
 #include "models/ergo/cuda/dspark.hpp"
+#include "cuda/kernel_primitives.cuh"
 #include "json.hpp"
 #include <cuda_fp8.h>
 #include <algorithm>
@@ -20,8 +21,7 @@ namespace ink {
     } while (0)
 
 __device__ __forceinline__ float ergods_warp_sum(float v) {
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFF, v, off);
-    return v;
+    return wg_warp_reduce_sum_down(v);
 }
 
 __global__ static void ergods_rmsnorm_1centered_kernel(

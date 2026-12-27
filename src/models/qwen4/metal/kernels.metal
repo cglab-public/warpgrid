@@ -1,14 +1,12 @@
 #include <metal_stdlib>
+#include "../../../metal/kernel_primitives.metal"
 #if __METAL_VERSION__ >= 400
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 #endif
 using namespace metal;
 
-constant float kQ4E2M1Lut[16] = {
-     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-};
+#define kQ4E2M1Lut kWgE2M1Lut
 
 // Symmetric 2-bit Lloyd-Max Gaussian optimal reconstruction levels (group_size=32, FP8 E4M3 scale)
 constant float kQ4Q2LmLut[4] = {
@@ -21,43 +19,10 @@ constant float kQ4Q3LmLut[8] = {
      0.245094f,  0.756005f,  1.343909f,  2.151946f
 };
 
-constant float kQ4E4M3Lut[256] = {
-    0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
-    0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
-    0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,
-    0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,
-    0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f,
-    0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f,
-    0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f,
-    1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,
-    2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f,
-    4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,
-    8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,
-    16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,
-    32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f,
-    64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f,
-    128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 240.0f,
-    256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, 0.0f,
-    -0.0f, -0.001953125f, -0.00390625f, -0.005859375f, -0.0078125f, -0.009765625f, -0.01171875f, -0.013671875f,
-    -0.015625f, -0.017578125f, -0.01953125f, -0.021484375f, -0.0234375f, -0.025390625f, -0.02734375f, -0.029296875f,
-    -0.03125f, -0.03515625f, -0.0390625f, -0.04296875f, -0.046875f, -0.05078125f, -0.0546875f, -0.05859375f,
-    -0.0625f, -0.0703125f, -0.078125f, -0.0859375f, -0.09375f, -0.1015625f, -0.109375f, -0.1171875f,
-    -0.125f, -0.140625f, -0.15625f, -0.171875f, -0.1875f, -0.203125f, -0.21875f, -0.234375f,
-    -0.25f, -0.28125f, -0.3125f, -0.34375f, -0.375f, -0.40625f, -0.4375f, -0.46875f,
-    -0.5f, -0.5625f, -0.625f, -0.6875f, -0.75f, -0.8125f, -0.875f, -0.9375f,
-    -1.0f, -1.125f, -1.25f, -1.375f, -1.5f, -1.625f, -1.75f, -1.875f,
-    -2.0f, -2.25f, -2.5f, -2.75f, -3.0f, -3.25f, -3.5f, -3.75f,
-    -4.0f, -4.5f, -5.0f, -5.5f, -6.0f, -6.5f, -7.0f, -7.5f,
-    -8.0f, -9.0f, -10.0f, -11.0f, -12.0f, -13.0f, -14.0f, -15.0f,
-    -16.0f, -18.0f, -20.0f, -22.0f, -24.0f, -26.0f, -28.0f, -30.0f,
-    -32.0f, -36.0f, -40.0f, -44.0f, -48.0f, -52.0f, -56.0f, -60.0f,
-    -64.0f, -72.0f, -80.0f, -88.0f, -96.0f, -104.0f, -112.0f, -120.0f,
-    -128.0f, -144.0f, -160.0f, -176.0f, -192.0f, -208.0f, -224.0f, -240.0f,
-    -256.0f, -288.0f, -320.0f, -352.0f, -384.0f, -416.0f, -448.0f, 0.0f
-};
+#define kQ4E4M3Lut kWgE4M3Lut
 
 inline float q4_fp8_e4m3_to_f32(uchar b) {
-    return kQ4E4M3Lut[b];
+    return wg_e4m3_to_f32(b);
 }
 
 inline float4 q4_fp8_lut4(uchar4 w, float sc) {
@@ -122,31 +87,19 @@ inline float q4_q3_dot16(uint lo, uint hi, float4 v0, float4 v1, float4 v2, floa
 }
 
 inline float q4_silu(float x) {
-    return x / (1.0f + exp(-x));
+    return wg_silu(x);
 }
 
 inline float q4_sigmoid(float x) {
-    return 1.0f / (1.0f + exp(-x));
+    return wg_sigmoid(x);
 }
 
 inline float q4_softplus(float x) {
-    return (x > 20.0f) ? x : log(1.0f + exp(x));
+    return wg_softplus(x);
 }
 
 inline float q4_tg_reduce_sum(float v, uint tid, uint tg_size, threadgroup float* sm) {
-    uint lane = tid & 31u;
-    uint wid = tid >> 5;
-    v = simd_sum(v);
-    if (lane == 0u) sm[wid] = v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint nw = (tg_size + 31u) >> 5;
-    float acc = (tid < nw) ? sm[lane] : 0.0f;
-    if (wid == 0u) acc = simd_sum(acc);
-    if (tid == 0u) sm[0] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float res = sm[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return res;
+    return wg_tg_reduce_sum(v, tid, tg_size, sm);
 }
 
 inline void q4_apply_rope_pair(thread float& x0, thread float& x1, uint pair_idx, uint pos, uint rotary_dim, float rope_theta) {
