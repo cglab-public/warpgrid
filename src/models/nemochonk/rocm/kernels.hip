@@ -5270,6 +5270,198 @@ void launch_nemochonk_quantize_mxfp8_to_mxfp4(
         w_fp8, w_scale_f32, w_scale_u8, w_mxfp4, w_scale_e8m0, total_blocks);
 }
 
+template <int TM, bool ApplyRelu2>
+__global__ void nemochonk_mxfp4_linear_multi_t_kernel(
+    const __hip_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ w_mxfp4,
+    const uint8_t* __restrict__ w_scale_e8m0,
+    __hip_bfloat16* __restrict__ y,
+    int T,
+    int N,
+    int K,
+    float clamp_scale) {
+    int sub = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * (blockDim.x >> 5) + sub;
+    if (row >= N) return;
+
+    int half_k = K >> 1;
+    int n_blocks = K >> 5;
+    const uint8_t* w_row = w_mxfp4 + (int64_t)row * half_k;
+    const uint8_t* s_row = w_scale_e8m0 + (int64_t)row * n_blocks;
+
+    float acc[TM];
+    #pragma unroll
+    for (int t = 0; t < TM; ++t) acc[t] = 0.0f;
+
+    for (int blk = lane; blk < n_blocks; blk += 32) {
+        float sc = nc_e8m0_to_f32(s_row[blk]);
+        const uint4 wv = nc_nt_load_u4(reinterpret_cast<const uint4*>(w_row) + blk);
+        const int k_off = blk << 5;
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) {
+            if (t < T) {
+                const uint4* xb = reinterpret_cast<const uint4*>(x + (int64_t)t * K + k_off);
+                float blk_acc = nc_dot8_e2m1_bf16u4(wv.x, xb[0]);
+                blk_acc += nc_dot8_e2m1_bf16u4(wv.y, xb[1]);
+                blk_acc += nc_dot8_e2m1_bf16u4(wv.z, xb[2]);
+                blk_acc += nc_dot8_e2m1_bf16u4(wv.w, xb[3]);
+                acc[t] = fmaf(blk_acc, sc, acc[t]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < TM; ++t) {
+        if (t < T) {
+            float v = nc_wave32_sum(acc[t]);
+            if (lane == 0) {
+                if constexpr (ApplyRelu2) {
+                    v = nc_clamped_relu2(__bfloat162float(__float2bfloat16(v)), clamp_scale);
+                }
+                y[(int64_t)t * N + row] = __float2bfloat16(v);
+            }
+        }
+    }
+}
+
+template <bool ApplyRelu2>
+__global__ void nemochonk_mxfp4_linear_wmma_gfx11_kernel(
+    const __hip_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ w_mxfp4,
+    const uint8_t* __restrict__ w_scale_e8m0,
+    __hip_bfloat16* __restrict__ y,
+    int T,
+    int N,
+    int K,
+    float clamp_scale) {
+#if NC_IS_GFX11_RDNA3
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int ml = lane & 15;
+    const int half = lane >> 4;
+    const int row_base = blockIdx.x * 64;
+    const int row = row_base + (wave & 3) * 16 + ml;
+    const bool row_ok = (row < N);
+    const int m_wave = wave >> 2;
+    const int t_base = blockIdx.y * 32;
+    const int m_cnt = min(32, T - t_base);
+    if (m_cnt <= 0) return;
+
+    const int half_k = K >> 1;
+    const int n_blocks = K >> 5;
+
+    __shared__ __align__(32) short s_x[32][136];
+    __shared__ __align__(32) short s_w[64][136];
+
+    const int ld_r0 = threadIdx.x >> 3;
+    const int ld_c = threadIdx.x & 7;
+
+    nc_f32x8_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int tok_a = m_wave * 16;
+    const bool has_a = (tok_a < m_cnt);
+
+    for (int blk0 = 0; blk0 < n_blocks; blk0 += 4) {
+        const int k_base = blk0 << 5;
+        const int k_sub = ld_c << 4;
+        uint4 xv0 = make_uint4(0, 0, 0, 0);
+        uint4 xv1 = make_uint4(0, 0, 0, 0);
+        if (ld_r0 < m_cnt && k_base + k_sub < K) {
+            const uint4* xp = reinterpret_cast<const uint4*>(x + (int64_t)(t_base + ld_r0) * K + k_base + k_sub);
+            xv0 = xp[0];
+            xv1 = xp[1];
+        }
+        *reinterpret_cast<uint4*>(&s_x[ld_r0][k_sub + 0]) = xv0;
+        *reinterpret_cast<uint4*>(&s_x[ld_r0][k_sub + 8]) = xv1;
+
+        const int blk = blk0 + (ld_c >> 1);
+        #pragma unroll
+        for (int rg = 0; rg < 2; ++rg) {
+            int lr = rg * 32 + ld_r0;
+            int gr = row_base + lr;
+            if (gr < N && blk < n_blocks) {
+                const uint2 wv = nc_nt_load_u2(reinterpret_cast<const uint2*>(w_mxfp4 + (int64_t)gr * half_k + (blk0 << 4) + (ld_c << 3)));
+                const float sc = nc_e8m0_to_f32(w_scale_e8m0[(int64_t)gr * n_blocks + blk]);
+                short* dst = &s_w[lr][k_sub];
+                nc_unpack8_e2m1_to_bf16(wv.x, sc, dst + 0);
+                nc_unpack8_e2m1_to_bf16(wv.y, sc, dst + 8);
+            } else {
+                *reinterpret_cast<uint4*>(&s_w[lr][k_sub + 0]) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&s_w[lr][k_sub + 8]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+
+        if (has_a) {
+            const int w_off = (wave & 3) * 16 + ml;
+            #pragma unroll
+            for (int kk = 0; kk < 128; kk += 16) {
+                nc_s16x16_t bv = *reinterpret_cast<const nc_s16x16_t*>(&s_w[w_off][kk]);
+                nc_s16x16_t av = *reinterpret_cast<const nc_s16x16_t*>(&s_x[tok_a + ml][kk]);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(av, bv, acc);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row_ok && has_a) {
+        const float* ap = reinterpret_cast<const float*>(&acc);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int tok = tok_a + 2 * j + half;
+            if (tok < m_cnt) {
+                float v = ap[j];
+                if constexpr (ApplyRelu2) {
+                    v = nc_clamped_relu2(__bfloat162float(__float2bfloat16(v)), clamp_scale);
+                }
+                y[(int64_t)(t_base + tok) * N + row] = __float2bfloat16(v);
+            }
+        }
+    }
+#else
+    (void)x; (void)w_mxfp4; (void)w_scale_e8m0; (void)y; (void)T; (void)N; (void)K; (void)clamp_scale;
+#endif
+}
+
+template <bool ApplyRelu2>
+static void dispatch_nemochonk_mxfp4_linear_t(
+    const __hip_bfloat16* x,
+    const uint8_t* w_mxfp4,
+    const uint8_t* w_scale_e8m0,
+    __hip_bfloat16* y,
+    int T,
+    int N,
+    int K,
+    float clamp_scale,
+    hipStream_t stream) {
+    if (nc_host_is_gfx11_wmma() && T >= 9) {
+        dim3 grid((N + 63) / 64, (T + 31) / 32);
+        nemochonk_mxfp4_linear_wmma_gfx11_kernel<ApplyRelu2><<<grid, 256, 0, stream>>>(
+            x, w_mxfp4, w_scale_e8m0, y, T, N, K, clamp_scale);
+        return;
+    }
+    int blocks = (N + 7) / 8;
+    int t0 = 0;
+    while (t0 < T) {
+        int rem = T - t0;
+        const __hip_bfloat16* xt = x + (int64_t)t0 * K;
+        __hip_bfloat16* yt = y + (int64_t)t0 * N;
+        if (rem <= 2) {
+            nemochonk_mxfp4_linear_multi_t_kernel<2, ApplyRelu2><<<blocks, 256, 0, stream>>>(
+                xt, w_mxfp4, w_scale_e8m0, yt, rem, N, K, clamp_scale);
+            t0 += rem;
+        } else if (rem <= 4) {
+            nemochonk_mxfp4_linear_multi_t_kernel<4, ApplyRelu2><<<blocks, 256, 0, stream>>>(
+                xt, w_mxfp4, w_scale_e8m0, yt, rem, N, K, clamp_scale);
+            t0 += rem;
+        } else {
+            int chunk = (rem > 8) ? 8 : rem;
+            nemochonk_mxfp4_linear_multi_t_kernel<8, ApplyRelu2><<<blocks, 256, 0, stream>>>(
+                xt, w_mxfp4, w_scale_e8m0, yt, chunk, N, K, clamp_scale);
+            t0 += chunk;
+        }
+    }
+}
+
 void launch_nemochonk_mxfp4_linear(
     const __hip_bfloat16* x,
     const uint8_t* w_mxfp4,
@@ -5282,9 +5474,17 @@ void launch_nemochonk_mxfp4_linear(
     bool apply_clamped_relu2,
     float clamp_scale) {
     if (T <= 0 || N <= 0 || K <= 0 || (K & 31) != 0) return;
-    dim3 grid((N + 7) / 8, T);
-    nemochonk_mxfp4_linear_kernel<<<grid, 256, 0, stream>>>(
-        x, w_mxfp4, w_scale_e8m0, y, N, K, apply_clamped_relu2, clamp_scale);
+    if (T == 1) {
+        dim3 grid((N + 7) / 8, 1);
+        nemochonk_mxfp4_linear_kernel<<<grid, 256, 0, stream>>>(
+            x, w_mxfp4, w_scale_e8m0, y, N, K, apply_clamped_relu2, clamp_scale);
+        return;
+    }
+    if (apply_clamped_relu2) {
+        dispatch_nemochonk_mxfp4_linear_t<true>(x, w_mxfp4, w_scale_e8m0, y, T, N, K, clamp_scale, stream);
+    } else {
+        dispatch_nemochonk_mxfp4_linear_t<false>(x, w_mxfp4, w_scale_e8m0, y, T, N, K, clamp_scale, stream);
+    }
 }
 
 __device__ __forceinline__ float nc_q4_f16_to_f32(uint16_t h) {

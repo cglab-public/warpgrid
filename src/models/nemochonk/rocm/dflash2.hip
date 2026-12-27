@@ -78,6 +78,8 @@ void NemoChonkDFlash2Rocm::load(
     }
     hot_vocab = nemochonk_dflash2_hot_vocab_size(vocab_size, req_hot);
 
+    use_mxfp4_weights = nemochonk_rocm_df2_use_mxfp4_weights(std::getenv("WARPGRID_DF2_QUANT"));
+
     DFlash2RocmLoadOptions opts;
     opts.df2_dir = df2_dir;
     opts.defaults = DFlash2Config::nemochonk_defaults();
@@ -89,10 +91,100 @@ void NemoChonkDFlash2Rocm::load(
     opts.max_ctx_chunk = max_ctx_chunk;
     opts.ctx_cap_limit = 256;
     opts.n_slots = n_slots;
+    opts.use_bf16_default_weights = !use_mxfp4_weights;
     opts.target_embed_bf16 = embed_bf16;
     opts.max_graph_block = 16;
 
     DFlash2RocmTargetHooks hooks;
+    if (use_mxfp4_weights) {
+        hooks.load_weights = [this](SafetensorsFile& st, const DFlash2Config& c) {
+            auto quant_bf16 = [&](const std::string& name, int N, int K) -> NemoChonkDf2Mxfp4Weight {
+                const auto& info = st.info(name);
+                if (info.dtype != "BF16") {
+                    throw std::runtime_error("NemoChonkDFlash2Rocm: expected BF16 for " + name + ", got " + info.dtype);
+                }
+                std::vector<uint8_t> hbuf(info.nbytes);
+                st.read_into(name, hbuf.data(), hbuf.size());
+                __hip_bfloat16* d_tmp = nullptr;
+                hipError_t e = hipMalloc(&d_tmp, hbuf.size());
+                if (e != hipSuccess) {
+                    throw std::runtime_error(std::string("NemoChonkDF2 tmp hipMalloc: ") + hipGetErrorString(e));
+                }
+                e = hipMemcpy(d_tmp, hbuf.data(), hbuf.size(), hipMemcpyHostToDevice);
+                if (e != hipSuccess) {
+                    (void)hipFree(d_tmp);
+                    throw std::runtime_error(std::string("NemoChonkDF2 tmp hipMemcpy: ") + hipGetErrorString(e));
+                }
+                NemoChonkDf2Mxfp4Weight w;
+                w.N = N;
+                w.K = K;
+                w.data = reinterpret_cast<uint8_t*>(engine.gpu_alloc((size_t)N * (size_t)(K >> 1)));
+                w.scale = reinterpret_cast<uint8_t*>(engine.gpu_alloc((size_t)N * (size_t)(K >> 5)));
+                launch_nemochonk_quantize_bf16_to_mxfp4(d_tmp, w.data, w.scale, N, K, stream);
+                (void)hipStreamSynchronize(stream);
+                (void)hipFree(d_tmp);
+                return w;
+            };
+            const int n_taps = (int)c.target_layer_ids.size();
+            const int D = c.hidden_size;
+            const int q_dim = c.num_heads * c.head_dim;
+            const int kv_dim = c.num_kv_heads * c.head_dim;
+            df2_fc_q = quant_bf16("fc.weight", D, n_taps * D);
+            if (c.has_candidate_selector) {
+                df2_sel_hproj_bf16 = engine.load_bf16("candidate_selector.hidden_projection.weight");
+            }
+            q_layers.resize((size_t)c.num_layers);
+            for (int l = 0; l < c.num_layers; ++l) {
+                auto& lw = q_layers[(size_t)l];
+                const std::string p = "layers." + std::to_string(l) + ".";
+                if (c.has_dynamic_conv) {
+                    lw.attn_conv_proj = engine.load_bf16(p + "attention_conv.kernel_projection.weight");
+                    lw.mlp_conv_proj = engine.load_bf16(p + "mlp_conv.kernel_projection.weight");
+                }
+                lw.q_proj = quant_bf16(p + "self_attn.q_proj.weight", q_dim, D);
+                lw.k_proj = quant_bf16(p + "self_attn.k_proj.weight", kv_dim, D);
+                lw.v_proj = quant_bf16(p + "self_attn.v_proj.weight", kv_dim, D);
+                lw.o_proj = quant_bf16(p + "self_attn.o_proj.weight", D, q_dim);
+                lw.gate_proj = quant_bf16(p + "mlp.gate_proj.weight", c.intermediate_size, D);
+                lw.up_proj = quant_bf16(p + "mlp.up_proj.weight", c.intermediate_size, D);
+                lw.down_proj = quant_bf16(p + "mlp.down_proj.weight", D, c.intermediate_size);
+            }
+        };
+        hooks.fc_proj = [this](const __hip_bfloat16* X, __hip_bfloat16* Y, int M, hipStream_t st) {
+            launch_nemochonk_mxfp4_linear(X, df2_fc_q.data, df2_fc_q.scale, Y, M, df2_fc_q.N, df2_fc_q.K, st, false, 0.0f);
+        };
+        hooks.attn_conv_proj = [this](int l, const __hip_bfloat16* X, __hip_bfloat16* Y, int M, hipStream_t) {
+            engine.bf16_linear(X, q_layers[(size_t)l].attn_conv_proj, Y, M, engine.cfg.dyn_conv_dim(), engine.cfg.hidden_size);
+        };
+        hooks.mlp_conv_proj = [this](int l, const __hip_bfloat16* X, __hip_bfloat16* Y, int M, hipStream_t) {
+            engine.bf16_linear(X, q_layers[(size_t)l].mlp_conv_proj, Y, M, engine.cfg.dyn_conv_dim(), engine.cfg.hidden_size);
+        };
+        hooks.qkv_proj = [this](int l, const __hip_bfloat16* X, __hip_bfloat16* Q, __hip_bfloat16* K, __hip_bfloat16* V, int M, hipStream_t st) {
+            const auto& lw = q_layers[(size_t)l];
+            launch_nemochonk_mxfp4_linear(X, lw.q_proj.data, lw.q_proj.scale, Q, M, lw.q_proj.N, lw.q_proj.K, st, false, 0.0f);
+            launch_nemochonk_mxfp4_linear(X, lw.k_proj.data, lw.k_proj.scale, K, M, lw.k_proj.N, lw.k_proj.K, st, false, 0.0f);
+            launch_nemochonk_mxfp4_linear(X, lw.v_proj.data, lw.v_proj.scale, V, M, lw.v_proj.N, lw.v_proj.K, st, false, 0.0f);
+        };
+        hooks.kv_proj = [this](int l, const __hip_bfloat16* X, __hip_bfloat16* K, __hip_bfloat16* V, int M, hipStream_t st) {
+            const auto& lw = q_layers[(size_t)l];
+            launch_nemochonk_mxfp4_linear(X, lw.k_proj.data, lw.k_proj.scale, K, M, lw.k_proj.N, lw.k_proj.K, st, false, 0.0f);
+            launch_nemochonk_mxfp4_linear(X, lw.v_proj.data, lw.v_proj.scale, V, M, lw.v_proj.N, lw.v_proj.K, st, false, 0.0f);
+        };
+        hooks.o_proj = [this](int l, const __hip_bfloat16* X, __hip_bfloat16* Y, int M, hipStream_t st) {
+            const auto& lw = q_layers[(size_t)l];
+            launch_nemochonk_mxfp4_linear(X, lw.o_proj.data, lw.o_proj.scale, Y, M, lw.o_proj.N, lw.o_proj.K, st, false, 0.0f);
+        };
+        hooks.mlp_forward = [this](int l, const __hip_bfloat16* X, __hip_bfloat16* Y, int B, hipStream_t st) {
+            const auto& lw = q_layers[(size_t)l];
+            launch_nemochonk_mxfp4_linear(X, lw.gate_proj.data, lw.gate_proj.scale, engine.d_mlp_g, B, lw.gate_proj.N, lw.gate_proj.K, st, false, 0.0f);
+            launch_nemochonk_mxfp4_linear(X, lw.up_proj.data, lw.up_proj.scale, engine.d_mlp_u, B, lw.up_proj.N, lw.up_proj.K, st, false, 0.0f);
+            dflash2_rocm::launch_swiglu_inplace(engine.d_mlp_g, engine.d_mlp_u, B * engine.cfg.intermediate_size, st);
+            launch_nemochonk_mxfp4_linear(engine.d_mlp_g, lw.down_proj.data, lw.down_proj.scale, Y, B, lw.down_proj.N, lw.down_proj.K, st, false, 0.0f);
+        };
+        hooks.sel_hproj = [this](const __hip_bfloat16* d_x, __hip_bfloat16* d_h_sel, int nd, hipStream_t) {
+            engine.bf16_linear(d_x, df2_sel_hproj_bf16, d_h_sel, nd, engine.cfg.selector_rank, engine.cfg.hidden_size);
+        };
+    }
     hooks.lm_head_and_topk = [this](const __hip_bfloat16* d_x, int nd, float* d_top_v, int32_t* d_top_i, hipStream_t st) {
         lm_head_f32(d_x, d_logits_f32, nd, st);
         dflash2_rocm::launch_topk_f32(d_logits_f32, d_top_v, d_top_i, nullptr, nd, hot_vocab, cfg.selector_top_k, st);
@@ -109,8 +201,8 @@ void NemoChonkDFlash2Rocm::load(
 
     loaded = true;
     fprintf(stderr,
-            "[warpgrid] NemoChonk DFlash2 ROCm loaded (%d layers, block=%d, mask=%d, conv_k=%d, top_k=%d, hot_vocab=%d, swa_srv=%d)\n",
-            cfg.num_layers, cfg.block_size, cfg.mask_token_id, cfg.conv_kernel_size, cfg.selector_top_k, hot_vocab, swa_window);
+            "[warpgrid] NemoChonk DFlash2 ROCm loaded (%d layers, block=%d, mask=%d, conv_k=%d, top_k=%d, hot_vocab=%d, swa_srv=%d, mxfp4=%d)\n",
+            cfg.num_layers, cfg.block_size, cfg.mask_token_id, cfg.conv_kernel_size, cfg.selector_top_k, hot_vocab, swa_window, use_mxfp4_weights ? 1 : 0);
 }
 
 void NemoChonkDFlash2Rocm::reset_slot(int slot_id) {

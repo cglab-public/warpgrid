@@ -65,6 +65,12 @@ inline constexpr bool exl3_rocm_moe_use_gfx11_wmma(
            N > 0u && K > 0u && (N & 127u) == 0u && (K & 127u) == 0u;
 }
 
+inline constexpr bool exl3_rocm_dense_use_gfx11_wmma(
+    bool is_gfx11_wmma, uint32_t M, uint32_t N, uint32_t K, uint32_t cu_count) {
+    (void)cu_count;
+    return is_gfx11_wmma && M >= 9u && N > 0u && K > 0u && (N & 127u) == 0u && (K & 127u) == 0u;
+}
+
 inline constexpr uint32_t exl3_rocm_moe_wmma_max_tiles(
     uint32_t slots, uint32_t e_count, uint32_t tile_m) {
     if (slots == 0u || e_count == 0u || tile_m == 0u) return 0u;

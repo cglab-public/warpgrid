@@ -460,22 +460,30 @@ MODEL_DIR=./Hy4.1-flash-FITQ2-3.05bpw ./recipes/hy41-flash/fitq2-strix-halo-rocm
 | **Undrafted `k=0` (`DRAFT_K=0`)** | **`22.7 tok/s`** (graphed `23.3`) | **`55.9 tok/s`** mixed · **`73.5 tok/s`** 4× story | **`858 tok/s`** (`1K`) · **`844 tok/s`** (`4K`) · **`830 tok/s`** (`6K`) |
 | **Built-in DFly2.1 (`--draft-k 4`, default)** | **`27.0 tok/s`** thinking · **`28.9`** 4K prose · **`34.5`** code · **`41.6–46.7`** (`8.6K–12K` ctx) | **`62.4 tok/s`** mixed · **`89.1`** 4× prose · **`119.3`** 4× code | — |
 
-### `NemoChonk-Nano-95B` (`Strix Halo` — MXFP4 + DFlash2 & EXL3 3.12 bpw)
+### `NemoChonk-Nano-95B` (`Strix Halo` — MXFP4 + DFlash2 & EXL3 3.12 / 2.12 bpw)
 
 ```bash
-# Native MXFP4/BF16 + TensorFold/NemoChonk-Nano-95B-A7B-DFlash2 (--draft-k 3, 263K ctx):
+# Native MXFP4/BF16 + TensorFold/NemoChonk-Nano-95B-A7B-DFlash2 (--draft-k 3, MXFP4 draft weights, 4 × 263K ctx):
 ./recipes/nemochonk/nano-strix-halo-rocm.sh
-# Opt-in lossy speed tier (--dense-nvfp4):
+# Opt-in lossy speed tier (--dense-nvfp4 + MXFP4 DFlash2, multi-T weight-reusing MXFP4 linear):
 MODE=dense-nvfp4 ./recipes/nemochonk/nano-strix-halo-rocm.sh
 
-# Native EXL3 3.12 bpw (37.8-40.2 GB VRAM, 33.48 tok/s resident k=0, 32.7s load):
-MODEL_DIR=./NemoChonk-Nano-95B-EXL3-3.12bpw ./recipes/nemochonk/nano-strix-halo-rocm.sh
+# Native EXL3 3.12 bpw + built-in MTP (--draft-k 5, 4 × 263K ctx — fastest high-precision tier):
+MODEL_DIR=./NemoChonk-Nano-95B-A7B-Preview-exl3-3.12bpw DFLASH2_DIR="" DRAFT_K=5 ./recipes/nemochonk/nano-strix-halo-rocm.sh
+
+# Native EXL3 2.12 bpw (26 GB on disk, 42.35 c=1 / 78.86 c=4 tok/s undrafted):
+MODEL_DIR=./NemoChonk-Nano-95B-Warp2-EXL3 DFLASH2_DIR="" DRAFT_K=0 ./recipes/nemochonk/nano-strix-halo-rocm.sh
 ```
 
-| Checkpoint & Mode (`gfx1151`, ROCm 7.2, `temp=0.0`) | Lossless `k=0` | Lossless `--dflash2 --draft-k 3` | Opt-In `--dense-nvfp4 --dflash2 --draft-k 3` |
+| Checkpoint & Mode (`gfx1151`, ROCm 7.2, `4 × 263K`, `temp=0.0`) | `c=1` Greedy (avg / math) | `c=1` Sampled | `c=4` Concurrent |
 |---|---:|---:|---:|
-| **MXFP4/BF16** (`256 tok`) | `22.29–22.35 tok/s` | **`26.60`** code / **`29.71`** math / **`19.00 tok/s`** prose | **`37.89`** code / **`39.51`** math / **`25.73 tok/s`** prose |
-| **EXL3 `3.12 bpw`** (`37.8–40.2 GB` VRAM) | **`33.48 tok/s`** (`+52.5%` vs MXFP4) | — | — |
+| **MXFP4/BF16** (`k=0` lossless) | `22.23 tok/s` | `22.04 tok/s` | `60.45 tok/s` |
+| **MXFP4/BF16** (`--dense-nvfp4`, `k=0`) | `33.65 tok/s` | `33.11 tok/s` | **`76.22 tok/s`** |
+| **MXFP4/BF16** (`--dense-nvfp4 --dflash2 --draft-k 3`, MXFP4 DF2) | **`34.09 tok/s`** (`37.09` math) | `33.29 tok/s` | `74.66 tok/s` |
+| **EXL3 `3.12 bpw`** (`k=0`) | `37.39 tok/s` | `36.28 tok/s` | `74.13 tok/s` |
+| **EXL3 `3.12 bpw`** (`--dflash2 --draft-k 5`, MXFP4 DF2) | `36.20 tok/s` (`38.03` math) | `33.68 tok/s` | `72.58 tok/s` |
+| **EXL3 `3.12 bpw`** (built-in MTP `--draft-k 5`) | **`40.49 tok/s`** (**`46.02`** math) | `35.53 tok/s` | **`73.82 tok/s`** |
+| **EXL3 `2.12 bpw`** (`k=0`) | **`42.35 tok/s`** (`42.50` math) | **`40.88 tok/s`** | **`78.86 tok/s`** |
 
 **EXL3 `3.12 bpw` Wave32 WMMA Prefill & Context Decode (`v0.10.4`, `gfx1151`, ROCm 7.2):** `pp512` **`592.9 tok/s`**, `pp2048` **`690.8 tok/s`**, `pp16k` **`471.5 tok/s`**; decode **`27.4`** / **`21.3`** / **`18.0 tok/s`** (`512` / `2K` / `16K` ctx).
 

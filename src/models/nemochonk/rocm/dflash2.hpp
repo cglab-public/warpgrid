@@ -7,8 +7,28 @@
 #include <hipblas/hipblas.h>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace ink {
+
+struct NemoChonkDf2Mxfp4Weight {
+    uint8_t* data = nullptr;
+    uint8_t* scale = nullptr;
+    int N = 0;
+    int K = 0;
+};
+
+struct NemoChonkDf2Mxfp4Layer {
+    NemoChonkDf2Mxfp4Weight q_proj;
+    NemoChonkDf2Mxfp4Weight k_proj;
+    NemoChonkDf2Mxfp4Weight v_proj;
+    NemoChonkDf2Mxfp4Weight o_proj;
+    NemoChonkDf2Mxfp4Weight gate_proj;
+    NemoChonkDf2Mxfp4Weight up_proj;
+    NemoChonkDf2Mxfp4Weight down_proj;
+    __hip_bfloat16* attn_conv_proj = nullptr;
+    __hip_bfloat16* mlp_conv_proj = nullptr;
+};
 
 class NemoChonkDFlash2Rocm {
 public:
@@ -34,7 +54,11 @@ public:
     int max_slots = 1;
     bool loaded = false;
     bool use_hip_graph = true;
+    bool use_mxfp4_weights = false;
 
+    NemoChonkDf2Mxfp4Weight df2_fc_q;
+    __hip_bfloat16* df2_sel_hproj_bf16 = nullptr;
+    std::vector<NemoChonkDf2Mxfp4Layer> q_layers;
     float* d_logits_f32 = nullptr;
 
     ~NemoChonkDFlash2Rocm() = default;

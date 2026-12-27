@@ -3,7 +3,7 @@ set -euo pipefail
 
 WARPGRID_BIN="${WARPGRID_BIN:-./warpgrid}"
 MODEL_DIR="${MODEL_DIR:-./NemoChonk-Nano-95B-A7B-Preview}"
-DFLASH2_DIR="${DFLASH2_DIR:-./NemoChonk-Nano-95B-A7B-DFlash2}"
+DFLASH2_DIR="${DFLASH2_DIR-./NemoChonk-Nano-95B-A7B-DFlash2}"
 DRAFT_K="${DRAFT_K:-3}"
 PORT="${PORT:-8888}"
 MAX_SLOTS="${MAX_SLOTS:-4}"
@@ -39,6 +39,8 @@ if [[ "${DRAFT_K}" == "0" ]]; then
     ARGS+=(--draft-k 0)
 elif [[ "${DRAFT_K}" -gt 0 && -n "${DFLASH2_DIR}" && -d "${DFLASH2_DIR}" ]]; then
     ARGS+=(--dflash2 "${DFLASH2_DIR}" --draft-k "${DRAFT_K}")
+elif [[ "${DRAFT_K}" -gt 0 ]]; then
+    ARGS+=(--draft-k "${DRAFT_K}")
 fi
 
 case "${MODE}" in

@@ -453,6 +453,7 @@ public:
     __hip_bfloat16* d_fp8_dequant_bf16 = nullptr;
     size_t fp8_dequant_cap_elems = 0;
     bool has_exl3_weights = false;
+    bool is_uma_apu = false;
     uint16_t* d_exl3_xh_f16 = nullptr;
     float* d_exl3_y_f32 = nullptr;
     float* d_exl3_moe_inter = nullptr;
@@ -524,11 +525,11 @@ public:
         if (df2.loaded) {
             return (B == 1) ? std::min(requested_k, draft_k) : 0;
         }
-        if (mtp.loaded && tp_size == 1 && B <= max_slots) {
-            return (B == 1) ? std::min(requested_k, draft_k)
-                            : std::min(requested_k, std::min(draft_k, kElasticMaxDraftK));
+        if (mtp.loaded) {
+            return nemochonk_rocm_mtp_batch_draft_k(
+                B, requested_k, draft_k, max_slots, tp_size, is_uma_apu, kElasticMaxDraftK);
         }
-        if ((mtp.loaded || spec_ngram) && B == 1) {
+        if (spec_ngram && B == 1) {
             return std::min(requested_k, draft_k);
         }
         return 0;

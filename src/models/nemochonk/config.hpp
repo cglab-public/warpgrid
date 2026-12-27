@@ -1558,6 +1558,35 @@ inline bool nemochonk_rocm_mtp_chain_graph_eligible(
     return true;
 }
 
+inline constexpr bool nemochonk_rocm_mxfp4_moe_use_grouped_wmma(
+    int T,
+    int num_experts) {
+    return T >= 12 && num_experts > 0 && num_experts <= 512;
+}
+
+inline constexpr int nemochonk_rocm_mtp_batch_draft_k(
+    int B,
+    int requested_k,
+    int draft_k,
+    int max_slots,
+    int tp_size,
+    bool is_integrated,
+    int elastic_max_k = 3) {
+    if (requested_k <= 0 || B <= 0 || draft_k <= 0) return 0;
+    if (B == 1) return (requested_k < draft_k) ? requested_k : draft_k;
+    if (is_integrated || tp_size != 1 || B > max_slots) return 0;
+    int cap = (draft_k < elastic_max_k) ? draft_k : elastic_max_k;
+    return (requested_k < cap) ? requested_k : cap;
+}
+
+inline bool nemochonk_rocm_df2_use_mxfp4_weights(const char* env_val) {
+    if (!env_val || env_val[0] == '\0') return true;
+    std::string s(env_val);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "bf16" || s == "0" || s == "off" || s == "false") return false;
+    return true;
+}
+
 inline size_t nemochonk_rocm_uma_vram_budget_bytes(
     size_t vram_free_b,
     size_t vram_total_b,

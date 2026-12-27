@@ -9373,6 +9373,58 @@ int main() {
     }
 
     {
+        const int N = 128;
+        const int K = 256;
+        const int maxT = 16;
+        std::vector<__hip_bfloat16> h_x((size_t)maxT * K);
+        std::vector<__hip_bfloat16> h_w((size_t)N * K);
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            h_x[i] = __float2bfloat16(0.04f * static_cast<float>(static_cast<int>(i % 19u) - 9));
+        }
+        for (size_t i = 0; i < h_w.size(); ++i) {
+            h_w[i] = __float2bfloat16(0.08f * static_cast<float>(static_cast<int>(i % 23u) - 11));
+        }
+        __hip_bfloat16 *d_x = nullptr, *d_w = nullptr, *d_y = nullptr, *d_y1 = nullptr;
+        uint8_t *d_q = nullptr, *d_sc = nullptr;
+        CHECK_HIP(hipMalloc(&d_x, h_x.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&d_w, h_w.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&d_y, (size_t)maxT * N * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&d_y1, (size_t)maxT * N * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&d_q, (size_t)N * (K / 2)));
+        CHECK_HIP(hipMalloc(&d_sc, (size_t)N * (K / 32)));
+        CHECK_HIP(hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        ink::launch_nemochonk_quantize_bf16_to_mxfp4(d_w, d_q, d_sc, N, K, nullptr);
+
+        for (bool relu2 : {false, true}) {
+            for (int t = 0; t < maxT; ++t) {
+                ink::launch_nemochonk_mxfp4_linear(
+                    d_x + (size_t)t * K, d_q, d_sc, d_y1 + (size_t)t * N,
+                    1, N, K, nullptr, relu2, 16.0f);
+            }
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<__hip_bfloat16> h_ref((size_t)maxT * N);
+            CHECK_HIP(hipMemcpy(h_ref.data(), d_y1, h_ref.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+
+            for (int T : {2, 3, 4, 5, 8, 9, 12, 15, 16}) {
+                CHECK_HIP(hipMemset(d_y, 0, (size_t)T * N * sizeof(__hip_bfloat16)));
+                ink::launch_nemochonk_mxfp4_linear(d_x, d_q, d_sc, d_y, T, N, K, nullptr, relu2, 16.0f);
+                CHECK_HIP(hipDeviceSynchronize());
+                std::vector<__hip_bfloat16> h_got((size_t)T * N);
+                CHECK_HIP(hipMemcpy(h_got.data(), d_y, h_got.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+                float max_diff = 0.0f;
+                for (int i = 0; i < T * N; ++i) {
+                    float diff = std::fabs(__bfloat162float(h_got[i]) - __bfloat162float(h_ref[i]));
+                    if (diff > max_diff) max_diff = diff;
+                }
+                check_true("nemochonk_rocm_mxfp4_linear_multi_t_parity", max_diff < 0.05f);
+            }
+        }
+        CHECK_HIP(hipFree(d_x)); CHECK_HIP(hipFree(d_w)); CHECK_HIP(hipFree(d_y)); CHECK_HIP(hipFree(d_y1));
+        CHECK_HIP(hipFree(d_q)); CHECK_HIP(hipFree(d_sc));
+    }
+
+    {
         const size_t blk_idx_bytes = (size_t)ink::kKvBlockSize * ink::kNemoChonkIndexerRowBytes;
         const size_t blk_kv_bytes = (size_t)ink::kKvBlockSize * ink::kNemoChonkKvRowBytes;
         const int n_blocks = 2;

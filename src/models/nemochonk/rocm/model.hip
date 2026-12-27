@@ -901,6 +901,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     const char* env_vram_gb = std::getenv("WARPGRID_VRAM_BUDGET_GB");
     size_t vram_budget_b = nemochonk_rocm_uma_vram_budget_bytes(
         vram_free_b, vram_total_b, is_integrated, gtt_total_b, gtt_used_b, env_vram_gb, host_avail_b);
+    is_uma_apu = is_integrated;
     if (is_integrated && gtt_total_b > gtt_used_b && !(env_vram_gb && env_vram_gb[0] != '\0')) {
         const size_t base_vram = (vram_free_b > 0u) ? vram_free_b : vram_total_b;
         if (vram_budget_b > base_vram) {
@@ -3722,7 +3723,7 @@ void NemoChonkModel::run_forward_chunk(
                         t0 += t_sub;
                     }
                 }
-            } else if (T >= 16 && cfg.moe.num_experts <= 512) {
+            } else if (nemochonk_rocm_mxfp4_moe_use_grouped_wmma(T, cfg.moe.num_experts)) {
                 launch_nemochonk_moe_group_tokens(
                     d_moe_slot_ids, d_moe_exp_offsets, d_moe_sorted_pairs,
                     T, cfg.moe.num_experts_per_tok, cfg.moe.num_experts, stream);
@@ -3737,7 +3738,7 @@ void NemoChonkModel::run_forward_chunk(
                     bw.exp_w2, bw.exp_w2_scale, d_y_lat_f32, d_y_lat,
                     T, cfg.moe.num_experts, cfg.moe.num_experts_per_tok,
                     cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim, stream);
-            } else if (T >= 2 && T < 16 && cfg.moe.num_experts <= 512) {
+            } else if (T >= 2 && cfg.moe.num_experts <= 512) {
                 int max_active = std::min(T * cfg.moe.num_experts_per_tok, cfg.moe.num_experts);
                 launch_nemochonk_moe_group_tokens_compact(
                     d_moe_slot_ids, d_moe_active_experts, d_moe_exp_offsets,

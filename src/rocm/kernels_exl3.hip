@@ -1953,11 +1953,14 @@ static void exl3_gemv_from_xh_f16_impl(const uint16_t* xh_f16, const uint8_t* tr
                                        float clamp_scale, hipStream_t stream,
                                        bool n_major, bool beta_add) {
     if (M == 0u || N == 0u || K == 0u) return;
-    if (M >= 16u) {
+    int dev = 0;
+    auto& sc = get_scratch(&dev);
+    uint32_t cu_count = sc.get_cu_count(dev);
+    if (M >= 16u || exl3_rocm_dense_use_gfx11_wmma(sc.is_gfx11_wmma(dev), M, N, K, cu_count)) {
         if constexpr (TO_BF16) {
             uint16_t* y_bf16 = reinterpret_cast<uint16_t*>(y_raw);
             if (clamp_scale > 0.0f) {
-                float* tmp = get_scratch().ensure_moe_tmp((size_t)M * N);
+                float* tmp = sc.ensure_moe_tmp((size_t)M * N);
                 launch_exl3_prefill_dense_f16_to_f32(xh_f16, trellis, svh_f16, tmp, M, N, K, bits_x2, stream, false, n_major);
                 launch_exl3_f32_to_bf16_clamped_relu2(tmp, y_bf16, M * N, clamp_scale, stream);
             } else {
@@ -1969,9 +1972,6 @@ static void exl3_gemv_from_xh_f16_impl(const uint16_t* xh_f16, const uint8_t* tr
         }
         return;
     }
-    int dev = 0;
-    auto& sc = get_scratch(&dev);
-    uint32_t cu_count = sc.get_cu_count(dev);
     uint32_t n_blks = (N + 127u) >> 7;
     const uint32_t* t32 = reinterpret_cast<const uint32_t*>(trellis);
     if (!beta_add && M >= 2u && M <= 8u) {

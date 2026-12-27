@@ -33660,6 +33660,38 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, false, 1));
         EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, true, 0));
     });
+    run_test("rocm_exl3_dense_wmma_dispatch_policy", []() {
+        EXPECT_TRUE(!ink::exl3_rocm_dense_use_gfx11_wmma(false, 12u, 12288u, 3072u, 40u));
+        EXPECT_TRUE(!ink::exl3_rocm_dense_use_gfx11_wmma(true, 1u, 12288u, 3072u, 40u));
+        EXPECT_TRUE(!ink::exl3_rocm_dense_use_gfx11_wmma(true, 4u, 12288u, 3072u, 40u));
+        EXPECT_TRUE(!ink::exl3_rocm_dense_use_gfx11_wmma(true, 8u, 262144u, 3072u, 40u));
+        EXPECT_TRUE(!ink::exl3_rocm_dense_use_gfx11_wmma(true, 8u, 3072u, 3072u, 40u));
+        EXPECT_TRUE(ink::exl3_rocm_dense_use_gfx11_wmma(true, 9u, 3072u, 3072u, 40u));
+        EXPECT_TRUE(ink::exl3_rocm_dense_use_gfx11_wmma(true, 12u, 12288u, 3072u, 40u));
+        EXPECT_TRUE(ink::exl3_rocm_dense_use_gfx11_wmma(true, 15u, 262144u, 3072u, 40u));
+        EXPECT_TRUE(!ink::exl3_rocm_dense_use_gfx11_wmma(true, 12u, 3008u, 3072u, 40u));
+        EXPECT_TRUE(!ink::exl3_rocm_dense_use_gfx11_wmma(true, 12u, 3072u, 3008u, 40u));
+    });
+    run_test("rocm_nemochonk_mxfp4_moe_and_batch_spec_policies", []() {
+        EXPECT_TRUE(!ink::nemochonk_rocm_mxfp4_moe_use_grouped_wmma(8, 512));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mxfp4_moe_use_grouped_wmma(11, 512));
+        EXPECT_TRUE(ink::nemochonk_rocm_mxfp4_moe_use_grouped_wmma(12, 512));
+        EXPECT_TRUE(ink::nemochonk_rocm_mxfp4_moe_use_grouped_wmma(16, 512));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mxfp4_moe_use_grouped_wmma(16, 513));
+
+        EXPECT_EQ(ink::nemochonk_rocm_mtp_batch_draft_k(1, 5, 5, 4, 1, true), 5);
+        EXPECT_EQ(ink::nemochonk_rocm_mtp_batch_draft_k(2, 5, 5, 4, 1, true), 0);
+        EXPECT_EQ(ink::nemochonk_rocm_mtp_batch_draft_k(4, 5, 5, 4, 1, true), 0);
+        EXPECT_EQ(ink::nemochonk_rocm_mtp_batch_draft_k(4, 5, 5, 4, 1, false), 3);
+        EXPECT_EQ(ink::nemochonk_rocm_mtp_batch_draft_k(1, 5, 5, 4, 1, false), 5);
+        EXPECT_EQ(ink::nemochonk_rocm_mtp_batch_draft_k(2, 5, 5, 4, 2, false), 0);
+
+        EXPECT_TRUE(ink::nemochonk_rocm_df2_use_mxfp4_weights(nullptr));
+        EXPECT_TRUE(ink::nemochonk_rocm_df2_use_mxfp4_weights(""));
+        EXPECT_TRUE(ink::nemochonk_rocm_df2_use_mxfp4_weights("mxfp4"));
+        EXPECT_TRUE(!ink::nemochonk_rocm_df2_use_mxfp4_weights("bf16"));
+        EXPECT_TRUE(!ink::nemochonk_rocm_df2_use_mxfp4_weights("0"));
+    });
     run_test("rocm_uma_gtt_vram_budget_calculation", []() {
         const size_t GiB = 1ull << 30;
         const size_t MiB = 1ull << 20;
