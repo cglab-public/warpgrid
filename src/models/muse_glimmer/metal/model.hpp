@@ -124,23 +124,17 @@ public:
     using ModelBackend::draft_tokens_batch;
     using ModelBackend::forward_verify_greedy;
     using ModelBackend::forward_batch_verify_sampled;
-    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0) override {
-        draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, nullptr, nullptr);
-    }
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0) override;
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
                       const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q = nullptr);
     void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
-                            int B_seq, int num_draft, int32_t* h_out_drafts) override {
-        draft_tokens_batch(h_anchors, h_pos, h_slots, B_seq, num_draft, h_out_drafts, nullptr, nullptr);
-    }
+                            int B_seq, int num_draft, int32_t* h_out_drafts) override;
     void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
                             int B_seq, int num_draft, int32_t* h_out_drafts,
                             const DFlash2SelectParams* h_sel_params,
                             DraftTokenDist* h_out_q = nullptr);
 
-    void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens) override {
-        forward_verify_greedy(h_tokens, L, start_pos, h_out_tokens, 0);
-    }
+    void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens) override;
     void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id);
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
@@ -149,12 +143,7 @@ public:
         const int32_t* h_tokens, int L, int start_pos,
         float temp, float top_p, std::mt19937& rng,
         const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
-        int slot_id = 0, int top_k = 0) override {
-        return forward_verify_sampled(
-            h_tokens, L, start_pos, temp, top_p, rng,
-            static_cast<const ThinkingBudgetTracker*>(nullptr),
-            top_k, draft_dists, 0.0f, nullptr, slot_id);
-    }
+        int slot_id = 0, int top_k = 0) override;
     SpecVerifyResult forward_verify_sampled(
         const int32_t* h_tokens, int L, int start_pos,
         float temp, float top_p, std::mt19937& rng,

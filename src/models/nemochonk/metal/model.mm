@@ -7336,4 +7336,31 @@ bool NemoChonkModel::eval_routed_experts(
     return true;
 }
 
+int NemoChonkModel::draft_tokens_adaptive(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
+    return try_draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
+}
+
+void NemoChonkModel::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
+    int got = try_draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
+    for (int i = got; i < num_draft; ++i) h_out_drafts[i] = anchor_tok;
+}
+
+void NemoChonkModel::forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) {
+    forward_verify_greedy_slot(h_tokens, T, start_pos, h_out_tokens, 0);
+}
+
+void NemoChonkModel::forward_batch_verify_greedy(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+    int B, int L, int32_t* h_out_tokens) {
+    if (B <= 0 || L <= 0) return;
+    if (supports_heterogeneous_batch_verify() && B > 1) {
+        std::vector<int32_t> h_lens((size_t)B, L);
+        forward_batch_verify_ragged_greedy(h_tokens, h_slots, h_positions, h_lens.data(), B, h_out_tokens);
+        return;
+    }
+    for (int b = 0; b < B; ++b) {
+        forward_verify_greedy_slot(h_tokens + b * L, L, h_positions[b], h_out_tokens + b * L, h_slots[b]);
+    }
+}
+
 }

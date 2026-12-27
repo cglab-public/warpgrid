@@ -136,9 +136,11 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/sampled_dispatch_policy.hpp"
 #if defined(WARPGRID_METAL)
+#if defined(__APPLE__)
 #include "models/inkling/metal/model.hpp"
 #include "models/qwen4/metal/model.hpp"
 #include "models/nemochonk/metal/model.hpp"
+#endif
 #include "models/muse_glimmer/metal/model.hpp"
 #include "models/hy4_flash/metal/model.hpp"
 #endif

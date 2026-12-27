@@ -184,26 +184,27 @@ static void test_main_dispatch_reap_profile_helper() {
 static void test_main_dispatch_model_backend_parity() {
 #if defined(WARPGRID_METAL)
     static_assert(std::is_base_of_v<ink::ModelBackend, ink::Hy4FlashModel>);
-    static_assert(std::is_base_of_v<ink::ModelBackend, ink::NemoChonkModel>);
     static_assert(std::is_base_of_v<ink::ModelBackend, ink::MuseGlimmerModel>);
-    static_assert(std::is_base_of_v<ink::ModelBackend, ink::Inkling2Model>);
-    static_assert(std::is_base_of_v<ink::ModelBackend, ink::Qwen4Model>);
-
     static_assert(std::is_same_v<decltype(&ink::MuseGlimmerModel::max_slots), int ink::ModelBackend::*>);
     static_assert(std::is_same_v<decltype(&ink::MuseGlimmerModel::draft_k), int ink::ModelBackend::*>);
-    static_assert(std::is_same_v<decltype(&ink::Inkling2Model::max_slots), int ink::ModelBackend::*>);
-    static_assert(std::is_same_v<decltype(&ink::Inkling2Model::draft_k), int ink::ModelBackend::*>);
-    static_assert(std::is_same_v<decltype(&ink::Qwen4Model::max_slots), int ink::ModelBackend::*>);
-    static_assert(std::is_same_v<decltype(&ink::Qwen4Model::draft_k), int ink::ModelBackend::*>);
 
     auto check_unambiguous_sampled = [](auto& m) {
         int32_t toks[2] = {1, 2};
         std::mt19937 rng(0);
         (void)m.forward_verify_sampled(toks, 2, 0, 0.7f, 0.9f, rng);
     };
+    static_assert(std::is_invocable_v<decltype(check_unambiguous_sampled), ink::MuseGlimmerModel&>);
+#if defined(__APPLE__)
+    static_assert(std::is_base_of_v<ink::ModelBackend, ink::NemoChonkModel>);
+    static_assert(std::is_base_of_v<ink::ModelBackend, ink::Inkling2Model>);
+    static_assert(std::is_base_of_v<ink::ModelBackend, ink::Qwen4Model>);
+    static_assert(std::is_same_v<decltype(&ink::Inkling2Model::max_slots), int ink::ModelBackend::*>);
+    static_assert(std::is_same_v<decltype(&ink::Inkling2Model::draft_k), int ink::ModelBackend::*>);
+    static_assert(std::is_same_v<decltype(&ink::Qwen4Model::max_slots), int ink::ModelBackend::*>);
+    static_assert(std::is_same_v<decltype(&ink::Qwen4Model::draft_k), int ink::ModelBackend::*>);
     static_assert(std::is_invocable_v<decltype(check_unambiguous_sampled), ink::Inkling2Model&>);
     static_assert(std::is_invocable_v<decltype(check_unambiguous_sampled), ink::Qwen4Model&>);
-    static_assert(std::is_invocable_v<decltype(check_unambiguous_sampled), ink::MuseGlimmerModel&>);
+#endif
 #endif
     EXPECT_TRUE(ink::active_dispatch_backend() == ink::DispatchBackend::Metal ||
                 ink::active_dispatch_backend() == ink::DispatchBackend::Cuda ||
