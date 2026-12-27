@@ -211,6 +211,71 @@ inline bool has_transfer_encoding(std::string_view header_block) {
     return false;
 }
 
+inline bool is_http_1_1_request_line(std::string_view req_line) {
+    if (!req_line.empty() && req_line.back() == '\r') req_line.remove_suffix(1);
+    size_t sp1 = req_line.find(' ');
+    if (sp1 == std::string_view::npos) return false;
+    size_t sp2 = req_line.find(' ', sp1 + 1);
+    if (sp2 == std::string_view::npos || sp2 + 1 >= req_line.size()) return false;
+    std::string_view ver = trim_http_ows(req_line.substr(sp2 + 1));
+    return ascii_iequals(ver, "HTTP/1.1");
+}
+
+enum class ExpectStatus {
+    Absent,
+    Continue100,
+    Unsupported,
+};
+
+inline ExpectStatus parse_expect_header(std::string_view header_block) {
+    size_t pos = header_block.find('\n');
+    if (pos == std::string_view::npos) return ExpectStatus::Absent;
+    ++pos;
+    bool saw_expect = false;
+    bool saw_continue = false;
+    while (pos < header_block.size()) {
+        size_t eol = header_block.find('\n', pos);
+        std::string_view line = (eol == std::string_view::npos)
+            ? header_block.substr(pos)
+            : header_block.substr(pos, eol - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        size_t colon = line.find(':');
+        if (colon != std::string_view::npos && colon > 0) {
+            std::string_view name = line.substr(0, colon);
+            if (ascii_iequals(name, "expect")) {
+                saw_expect = true;
+                std::string_view val = line.substr(colon + 1);
+                bool line_has_token = false;
+                size_t start = 0;
+                while (start <= val.size()) {
+                    size_t comma = val.find(',', start);
+                    std::string_view item = (comma == std::string_view::npos)
+                        ? val.substr(start)
+                        : val.substr(start, comma - start);
+                    item = trim_http_ows(item);
+                    if (!item.empty()) {
+                        line_has_token = true;
+                        if (ascii_iequals(item, "100-continue")) {
+                            saw_continue = true;
+                        } else {
+                            return ExpectStatus::Unsupported;
+                        }
+                    }
+                    if (comma == std::string_view::npos) break;
+                    start = comma + 1;
+                }
+                if (!line_has_token) {
+                    return ExpectStatus::Unsupported;
+                }
+            }
+        }
+        if (eol == std::string_view::npos) break;
+        pos = eol + 1;
+    }
+    if (!saw_expect) return ExpectStatus::Absent;
+    return saw_continue ? ExpectStatus::Continue100 : ExpectStatus::Unsupported;
+}
+
 // Backward-compatible helper: returns parsed Content-Length or 0 if absent/invalid.
 inline size_t parse_content_length(std::string_view header_block) {
     const auto res = parse_content_length_strict(header_block);

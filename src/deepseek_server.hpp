@@ -2270,6 +2270,28 @@ class DeepSeekOpenAIServer : public HttpServerBase {
 
     enum class ParseMode { None, Header, Thinking, Content, ToolJson, DsmlTool };
 
+    void handle_tokenize(socket_t fd, const json::Value& req, const std::string& cors) override {
+        handle_tokenize_with_tokenizer(
+            fd, tok_, model_.max_seq_len, req, cors,
+            [this](const json::Value& chat_req, std::vector<int32_t>& out_tokens, std::string& out_err) -> bool {
+                std::vector<PreprocessedImage> images;
+                if (!extract_and_preprocess_deepseek_images(chat_req, images, model_.vision_preprocess_spec())) {
+                    out_err = "invalid or unsupported image_url (base64 data:image/... URLs only)";
+                    return false;
+                }
+                if (!images.empty() && !model_.has_vision()) {
+                    out_err = "loaded model checkpoint has no vision encoder";
+                    return false;
+                }
+                std::vector<int> img_counts;
+                img_counts.reserve(images.size());
+                for (const auto& img : images) img_counts.push_back(img.num_tokens());
+                const std::vector<int>* counts = img_counts.empty() ? nullptr : &img_counts;
+                out_tokens = tok_.encode(tok_.render_chat_for_format(chat_req, counts));
+                return true;
+            });
+    }
+
     void handle_chat(socket_t fd, const json::Value& req) override {
         bool stream = req.contains("stream") && req["stream"].as_bool(false);
         std::string req_err, req_param;

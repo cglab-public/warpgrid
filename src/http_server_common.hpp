@@ -497,12 +497,72 @@ public:
             case 401: return "Unauthorized";
             case 404: return "Not Found";
             case 413: return "Content Too Large";
+            case 417: return "Expectation Failed";
             case 431: return "Request Header Fields Too Large";
             case 500: return "Internal Server Error";
             case 501: return "Not Implemented";
             case 503: return "Service Unavailable";
             default:  return "Error";
         }
+    }
+
+    static std::string sanitize_utf8_for_json(std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        size_t i = 0;
+        while (i < s.size()) {
+            const uint8_t b0 = static_cast<uint8_t>(s[i]);
+            if (b0 < 0x80u) {
+                out.push_back(static_cast<char>(b0));
+                ++i;
+            } else if ((b0 & 0xE0u) == 0xC0u) {
+                if (i + 1 < s.size()) {
+                    const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+                    const uint32_t cp = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+                    if ((b1 & 0xC0u) == 0x80u && cp >= 0x80u) {
+                        out.append(s.data() + i, 2);
+                        i += 2;
+                        continue;
+                    }
+                }
+                out.append("\xEF\xBF\xBD", 3);
+                ++i;
+            } else if ((b0 & 0xF0u) == 0xE0u) {
+                if (i + 2 < s.size()) {
+                    const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+                    const uint8_t b2 = static_cast<uint8_t>(s[i + 2]);
+                    const uint32_t cp = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+                    if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u &&
+                        cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+                        out.append(s.data() + i, 3);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.append("\xEF\xBF\xBD", 3);
+                ++i;
+            } else if ((b0 & 0xF8u) == 0xF0u) {
+                if (i + 3 < s.size()) {
+                    const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+                    const uint8_t b2 = static_cast<uint8_t>(s[i + 2]);
+                    const uint8_t b3 = static_cast<uint8_t>(s[i + 3]);
+                    const uint32_t cp = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) |
+                                        ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+                    if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u &&
+                        cp >= 0x10000u && cp <= 0x10FFFFu) {
+                        out.append(s.data() + i, 4);
+                        i += 4;
+                        continue;
+                    }
+                }
+                out.append("\xEF\xBF\xBD", 3);
+                ++i;
+            } else {
+                out.append("\xEF\xBF\xBD", 3);
+                ++i;
+            }
+        }
+        return out;
     }
 
     static std::string format_openai_error_json(const std::string& message,
@@ -547,7 +607,9 @@ public:
 
     static bool send_sse_headers(socket_t fd, const std::string& extra_headers = "") {
         std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                          "Cache-Control: no-cache\r\nConnection: close\r\n" + extra_headers + "\r\n";
+                          "Cache-Control: no-cache, no-transform\r\n"
+                          "X-Accel-Buffering: no\r\n"
+                          "Connection: close\r\n" + extra_headers + "\r\n";
         return send_all(fd, hdr);
     }
 
@@ -1099,6 +1161,23 @@ protected:
                         return;
                     }
                     expected_total = header_end + 4 + content_len;
+                    const ExpectStatus expect_st = parse_expect_header(hdrs);
+                    if (expect_st == ExpectStatus::Unsupported) {
+                        metrics_.on_request_error();
+                        send_json(fd, 417,
+                                  format_openai_error_json("Unsupported Expect header value",
+                                                           "invalid_request_error",
+                                                           "expectation_failed"),
+                                  dashboard_cors_headers());
+                        return;
+                    }
+                    if (expect_st == ExpectStatus::Continue100 &&
+                        is_http_1_1_request_line(req_line) &&
+                        buf.size() < expected_total) {
+                        if (!send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n")) {
+                            return;
+                        }
+                    }
                 } else if (buf.size() >= kMaxHttpHeaderBytes + 4) {
                     metrics_.on_request_error();
                     send_json(fd, 431,
@@ -1136,6 +1215,17 @@ protected:
             send_json(fd, 200,
                       "{\"object\":\"list\",\"data\":[{\"id\":" + json::escape_str(served_name_) + ",\"object\":\"model\"}]}",
                       cors);
+        } else if (method == "POST" && (path == "/tokenize" || path == "/v1/tokenize")) {
+            try {
+                auto req = json::parse(body);
+                handle_tokenize(fd, req, cors);
+            } catch (const std::exception& e) {
+                metrics_.on_request_error();
+                fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
+                send_json(fd, 400,
+                          format_openai_error_json(e.what(), "invalid_request_error", "invalid_json"),
+                          cors);
+            }
         } else if (method == "POST" && path == "/v1/chat/completions") {
             if (!is_healthy()) {
                 metrics_.on_request_error();
@@ -1157,7 +1247,150 @@ protected:
         }
     }
 
+    void handle_tokenize_with_tokenizer(
+        socket_t fd,
+        const Tokenizer& tok,
+        int max_seq_len,
+        const json::Value& req,
+        const std::string& cors,
+        const std::function<bool(const json::Value&, std::vector<int32_t>&, std::string&)>& encode_chat_fn) {
+        if (!req.is_object()) {
+            metrics_.on_request_error();
+            send_json(fd, 400,
+                      format_openai_error_json("Request body must be a JSON object",
+                                               "invalid_request_error", "invalid_request"),
+                      cors);
+            return;
+        }
+        const bool has_prompt = req.contains("prompt") && req["prompt"].type != json::Value::Null;
+        const bool has_text = req.contains("text") && req["text"].type != json::Value::Null;
+        const bool has_messages = req.contains("messages") && req["messages"].type != json::Value::Null;
+        const int mode_count = (has_prompt ? 1 : 0) + (has_text ? 1 : 0) + (has_messages ? 1 : 0);
+        if (mode_count != 1) {
+            metrics_.on_request_error();
+            send_json(fd, 400,
+                      format_openai_error_json("Provide exactly one of 'prompt', 'text', or 'messages'",
+                                               "invalid_request_error", "invalid_request"),
+                      cors);
+            return;
+        }
+        bool add_special_tokens = true;
+        if (req.contains("add_special_tokens") && req["add_special_tokens"].type != json::Value::Null) {
+            if (!req["add_special_tokens"].is_bool()) {
+                metrics_.on_request_error();
+                send_json(fd, 400,
+                          format_openai_error_json("'add_special_tokens' must be a boolean",
+                                                   "invalid_request_error", "invalid_request"),
+                          cors);
+                return;
+            }
+            add_special_tokens = req["add_special_tokens"].as_bool(true);
+        }
+        bool return_token_strs = false;
+        if (req.contains("return_token_strs") && req["return_token_strs"].type != json::Value::Null) {
+            if (!req["return_token_strs"].is_bool()) {
+                metrics_.on_request_error();
+                send_json(fd, 400,
+                          format_openai_error_json("'return_token_strs' must be a boolean",
+                                                   "invalid_request_error", "invalid_request"),
+                          cors);
+                return;
+            }
+            return_token_strs = req["return_token_strs"].as_bool(false);
+        }
+
+        std::vector<int32_t> tokens;
+        if (has_prompt || has_text) {
+            const char* key = has_prompt ? "prompt" : "text";
+            if (!req[key].is_string()) {
+                metrics_.on_request_error();
+                send_json(fd, 400,
+                          format_openai_error_json(std::string("'") + key + "' must be a string",
+                                                   "invalid_request_error", "invalid_request"),
+                          cors);
+                return;
+            }
+            tokens = tok.encode(req[key].as_str(), add_special_tokens);
+        } else {
+            if (!req["messages"].is_array() || req["messages"].arr.empty()) {
+                metrics_.on_request_error();
+                send_json(fd, 400,
+                          format_openai_error_json("'messages' must be a non-empty array",
+                                                   "invalid_request_error", "invalid_request"),
+                          cors);
+                return;
+            }
+            if (req.contains("enable_thinking") && req["enable_thinking"].type != json::Value::Null &&
+                !req["enable_thinking"].is_bool()) {
+                metrics_.on_request_error();
+                send_json(fd, 400,
+                          format_openai_error_json("'enable_thinking' must be a boolean",
+                                                   "invalid_request_error", "invalid_request"),
+                          cors);
+                return;
+            }
+            if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].type != json::Value::Null &&
+                !req["chat_template_kwargs"].is_object()) {
+                metrics_.on_request_error();
+                send_json(fd, 400,
+                          format_openai_error_json("'chat_template_kwargs' must be an object",
+                                                   "invalid_request_error", "invalid_request"),
+                          cors);
+                return;
+            }
+            std::string chat_err;
+            bool ok = false;
+            if (req.contains("enable_thinking") && req["enable_thinking"].is_bool() &&
+                (!req.contains("chat_template_kwargs") || !req["chat_template_kwargs"].is_object() ||
+                 !req["chat_template_kwargs"].contains("enable_thinking"))) {
+                json::Value chat_req = req;
+                if (!chat_req.contains("chat_template_kwargs") || !chat_req["chat_template_kwargs"].is_object()) {
+                    chat_req["chat_template_kwargs"].type = json::Value::Object;
+                    chat_req["chat_template_kwargs"].obj.clear();
+                }
+                chat_req["chat_template_kwargs"]["enable_thinking"] = req["enable_thinking"];
+                ok = encode_chat_fn(chat_req, tokens, chat_err);
+            } else {
+                ok = encode_chat_fn(req, tokens, chat_err);
+            }
+            if (!ok) {
+                metrics_.on_request_error();
+                send_json(fd, 400,
+                          format_openai_error_json(chat_err.empty() ? "invalid chat request" : chat_err,
+                                                   "invalid_request_error", "invalid_request"),
+                          cors);
+                return;
+            }
+        }
+
+        std::string out = "{\"count\":" + std::to_string(tokens.size()) +
+                          ",\"max_model_len\":" + std::to_string(max_seq_len) +
+                          ",\"tokens\":[";
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            if (i > 0) out.push_back(',');
+            out += std::to_string(tokens[i]);
+        }
+        out.push_back(']');
+        if (return_token_strs) {
+            out += ",\"token_strs\":[";
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                if (i > 0) out.push_back(',');
+                out += json::escape_str(sanitize_utf8_for_json(tok.decode_token(tokens[i], false)));
+            }
+            out.push_back(']');
+        }
+        out.push_back('}');
+        send_json(fd, 200, out, cors);
+    }
+
     virtual void handle_chat(socket_t fd, const json::Value& req) = 0;
+    virtual void handle_tokenize(socket_t fd, const json::Value& req, const std::string& cors) {
+        (void)req;
+        send_json(fd, 501,
+                  format_openai_error_json("tokenize endpoint not supported",
+                                           "server_error", "not_implemented"),
+                  cors);
+    }
     virtual void handle_reap_profile(socket_t fd, bool reset, const std::string& cors) {
         (void)reset;
         send_json(fd, 404, "{\"error\":\"reap profiling not enabled\"}", cors);

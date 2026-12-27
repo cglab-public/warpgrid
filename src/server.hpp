@@ -2382,6 +2382,37 @@ class OpenAIServer : public HttpServerBase {
 
     enum class ParseMode { None, Header, Thinking, Content, ToolJson };
 
+    void handle_tokenize(socket_t fd, const json::Value& req, const std::string& cors) override {
+        handle_tokenize_with_tokenizer(
+            fd, tok_, model_.max_seq_len, req, cors,
+            [this](const json::Value& chat_req, std::vector<int32_t>& out_tokens, std::string& out_err) -> bool {
+                std::vector<PreprocessedImage> images;
+                if (!preprocess_request_images(model_, chat_req, images)) {
+                    out_err = "invalid or unsupported image_url (base64 data:image/... URLs only)";
+                    return false;
+                }
+                if (!images.empty() && !model_.has_vision()) {
+                    out_err = "loaded model checkpoint has no vision encoder";
+                    return false;
+                }
+                std::vector<int> img_counts;
+                img_counts.reserve(images.size());
+                for (const auto& img : images) img_counts.push_back(img.num_tokens());
+                const std::vector<int>* counts = img_counts.empty() ? nullptr : &img_counts;
+                const int req_max_tokens = resolve_requested_max_tokens(chat_req, model_.max_seq_len);
+                const int reserve_ans = parse_reserve_answer_tokens(chat_req, default_reserve_answer_tokens_);
+                if (tok_.chat_template == Tokenizer::ChatTemplate::Hy4Flash &&
+                    Tokenizer::hy4_flash_skips_short_thinking(chat_req, req_max_tokens, reserve_ans)) {
+                    json::Value direct_req = chat_req;
+                    direct_req.obj["reasoning_effort"] = json::parse("\"no_think\"");
+                    out_tokens = tok_.encode_chat(direct_req, counts);
+                } else {
+                    out_tokens = tok_.encode_chat(chat_req, counts);
+                }
+                return true;
+            });
+    }
+
     void handle_chat(socket_t fd, const json::Value& req) override {
         bool stream = req.contains("stream") && req["stream"].as_bool(false);
         std::string req_err, req_param;

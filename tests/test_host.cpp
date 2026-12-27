@@ -45371,6 +45371,371 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(wg_mobile_tokenize_draft_text("alpha", tok_buf, 16) < 0);
         EXPECT_EQ(wg_mobile_set_spec_ngram(1, 5), 0);
     });
+
+    run_test("test_http_expect_100_continue", []() {
+        EXPECT_TRUE(ink::parse_expect_header("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1") == ink::ExpectStatus::Absent);
+        EXPECT_TRUE(ink::parse_expect_header("POST /v1/chat/completions HTTP/1.1\r\nExpect: 100-continue") == ink::ExpectStatus::Continue100);
+        EXPECT_TRUE(ink::parse_expect_header("POST /v1/chat/completions HTTP/1.1\r\nexpect:   100-CONTINUE \t") == ink::ExpectStatus::Continue100);
+        EXPECT_TRUE(ink::parse_expect_header("POST /v1/chat/completions HTTP/1.1\r\nEXPECT: 100-Continue") == ink::ExpectStatus::Continue100);
+        EXPECT_TRUE(ink::parse_expect_header("POST /v1/chat/completions HTTP/1.1\r\nExpect: 200-ok") == ink::ExpectStatus::Unsupported);
+        EXPECT_TRUE(ink::parse_expect_header("POST /v1/chat/completions HTTP/1.1\r\nExpect: 100-continue, unknown-ext") == ink::ExpectStatus::Unsupported);
+        EXPECT_TRUE(ink::parse_expect_header("POST /v1/chat/completions HTTP/1.1\r\nExpect: ") == ink::ExpectStatus::Unsupported);
+
+        struct EchoServer : public ink::HttpServerBase {
+            EchoServer(int port, std::string key = "")
+                : ink::HttpServerBase("expect-test", port, "", std::move(key), false, "", "mock", 1, 512, false) {}
+            void handle_chat(ink::socket_t fd, const json::Value& req) override {
+                send_json(fd, 200, json::dump(req));
+            }
+            void log_listening() const override {}
+        };
+
+        const int port = e7::free_tcp_port();
+        auto srv = std::make_unique<EchoServer>(port);
+        srv->set_read_timeout_ms(1000);
+        srv->set_write_timeout_ms(1000);
+        std::thread srv_thr([&]() { srv->run(); });
+        struct StopGuard {
+            EchoServer* s;
+            std::thread* t;
+            ~StopGuard() {
+                if (s) s->request_stop();
+                if (t && t->joinable()) t->join();
+            }
+        } stop_guard{srv.get(), &srv_thr};
+
+        bool ready = false;
+        for (int i = 0; i < 100; ++i) {
+            auto r = cov::http_req(port, "GET", "/health");
+            if (r.status == 200) { ready = true; break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(ready);
+
+        auto read_all_fd = [](ink::socket_t fd) -> std::string {
+            std::string out;
+            char buf[2048];
+            while (true) {
+                ssize_t n = ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0);
+                if (n <= 0) break;
+                out.append(buf, static_cast<size_t>(n));
+            }
+            return out;
+        };
+
+        auto read_until_hdr_end = [](ink::socket_t fd, std::string& acc) -> bool {
+            char buf[1024];
+            while (acc.find("\r\n\r\n") == std::string::npos) {
+                ssize_t n = ::recv(fd, buf, static_cast<int>(sizeof(buf)), 0);
+                if (n <= 0) return false;
+                acc.append(buf, static_cast<size_t>(n));
+            }
+            return true;
+        };
+
+        {
+            const std::string body = "{\"msg\":\"hello-100\"}";
+            ink::socket_t cfd = cov::connect_port(port);
+            EXPECT_TRUE(cfd != ink::kInvalidSocket);
+            ink::HttpServerBase::set_socket_timeout_ms(cfd, SO_RCVTIMEO, 1000);
+            std::string hdr =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                "Expect: 100-continue\r\nContent-Type: application/json\r\n"
+                "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+            EXPECT_TRUE(ink::HttpServerBase::send_all(cfd, hdr));
+            std::string interim;
+            EXPECT_TRUE(read_until_hdr_end(cfd, interim));
+            EXPECT_EQ(interim, std::string("HTTP/1.1 100 Continue\r\n\r\n"));
+            EXPECT_TRUE(ink::HttpServerBase::send_all(cfd, body));
+            std::string final_resp = read_all_fd(cfd);
+            ink::win32::close_socket(cfd);
+            EXPECT_TRUE(final_resp.find("HTTP/1.1 200 OK") != std::string::npos);
+            EXPECT_TRUE(final_resp.find("\"hello-100\"") != std::string::npos);
+        }
+
+        {
+            const std::string body = "{\"msg\":\"mixed-case\"}";
+            ink::socket_t cfd = cov::connect_port(port);
+            EXPECT_TRUE(cfd != ink::kInvalidSocket);
+            ink::HttpServerBase::set_socket_timeout_ms(cfd, SO_RCVTIMEO, 1000);
+            std::string hdr =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                "expect: 100-CONTINUE\r\nContent-Type: application/json\r\n"
+                "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+            EXPECT_TRUE(ink::HttpServerBase::send_all(cfd, hdr));
+            std::string interim;
+            EXPECT_TRUE(read_until_hdr_end(cfd, interim));
+            EXPECT_EQ(interim, std::string("HTTP/1.1 100 Continue\r\n\r\n"));
+            EXPECT_TRUE(ink::HttpServerBase::send_all(cfd, body));
+            std::string final_resp = read_all_fd(cfd);
+            ink::win32::close_socket(cfd);
+            EXPECT_TRUE(final_resp.find("HTTP/1.1 200 OK") != std::string::npos);
+            EXPECT_TRUE(final_resp.find("\"mixed-case\"") != std::string::npos);
+        }
+
+        {
+            ink::socket_t cfd = cov::connect_port(port);
+            EXPECT_TRUE(cfd != ink::kInvalidSocket);
+            ink::HttpServerBase::set_socket_timeout_ms(cfd, SO_RCVTIMEO, 1000);
+            std::string req =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                "Expect: 100-continue\r\nContent-Length: " +
+                std::to_string(ink::HttpServerBase::kMaxHttpBodyBytes + 1) + "\r\n\r\n";
+            EXPECT_TRUE(ink::HttpServerBase::send_all(cfd, req));
+            std::string resp = read_all_fd(cfd);
+            ink::win32::close_socket(cfd);
+            EXPECT_TRUE(resp.find("100 Continue") == std::string::npos);
+            EXPECT_TRUE(resp.find("HTTP/1.1 413 ") != std::string::npos);
+        }
+
+        {
+            ink::socket_t cfd = cov::connect_port(port);
+            EXPECT_TRUE(cfd != ink::kInvalidSocket);
+            ink::HttpServerBase::set_socket_timeout_ms(cfd, SO_RCVTIMEO, 1000);
+            std::string req =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                "Expect: 100-continue\r\nContent-Length: invalid\r\n\r\n";
+            EXPECT_TRUE(ink::HttpServerBase::send_all(cfd, req));
+            std::string resp = read_all_fd(cfd);
+            ink::win32::close_socket(cfd);
+            EXPECT_TRUE(resp.find("100 Continue") == std::string::npos);
+            EXPECT_TRUE(resp.find("HTTP/1.1 400 ") != std::string::npos);
+        }
+
+        {
+            ink::socket_t cfd = cov::connect_port(port);
+            EXPECT_TRUE(cfd != ink::kInvalidSocket);
+            ink::HttpServerBase::set_socket_timeout_ms(cfd, SO_RCVTIMEO, 1000);
+            std::string req =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                "Expect: custom-extension\r\nContent-Length: 2\r\n\r\n{}";
+            EXPECT_TRUE(ink::HttpServerBase::send_all(cfd, req));
+            std::string resp = read_all_fd(cfd);
+            ink::win32::close_socket(cfd);
+            EXPECT_TRUE(resp.find("100 Continue") == std::string::npos);
+            EXPECT_TRUE(resp.find("HTTP/1.1 417 Expectation Failed") != std::string::npos);
+        }
+
+        {
+            const std::string body = "{\"msg\":\"already-buffered\"}";
+            ink::socket_t cfd = cov::connect_port(port);
+            EXPECT_TRUE(cfd != ink::kInvalidSocket);
+            ink::HttpServerBase::set_socket_timeout_ms(cfd, SO_RCVTIMEO, 1000);
+            std::string req =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                "Expect: 100-continue\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            EXPECT_TRUE(ink::HttpServerBase::send_all(cfd, req));
+            std::string resp = read_all_fd(cfd);
+            ink::win32::close_socket(cfd);
+            EXPECT_TRUE(resp.find("HTTP/1.1 200 OK") != std::string::npos);
+            EXPECT_TRUE(resp.find("\"already-buffered\"") != std::string::npos);
+        }
+
+        {
+            const std::string body = "{\"msg\":\"partial-buffered-body\"}";
+            const size_t split = 8;
+            ink::socket_t cfd = cov::connect_port(port);
+            EXPECT_TRUE(cfd != ink::kInvalidSocket);
+            ink::HttpServerBase::set_socket_timeout_ms(cfd, SO_RCVTIMEO, 1000);
+            std::string first_part =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                "Expect: 100-continue\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
+                body.substr(0, split);
+            EXPECT_TRUE(ink::HttpServerBase::send_all(cfd, first_part));
+            std::string interim;
+            EXPECT_TRUE(read_until_hdr_end(cfd, interim));
+            EXPECT_EQ(interim, std::string("HTTP/1.1 100 Continue\r\n\r\n"));
+            EXPECT_TRUE(ink::HttpServerBase::send_all(cfd, body.substr(split)));
+            std::string final_resp = read_all_fd(cfd);
+            ink::win32::close_socket(cfd);
+            EXPECT_TRUE(final_resp.find("HTTP/1.1 200 OK") != std::string::npos);
+            EXPECT_TRUE(final_resp.find("\"partial-buffered-body\"") != std::string::npos);
+        }
+
+        {
+            const std::string body = "{\"msg\":\"http10\"}";
+            ink::socket_t cfd = cov::connect_port(port);
+            EXPECT_TRUE(cfd != ink::kInvalidSocket);
+            ink::HttpServerBase::set_socket_timeout_ms(cfd, SO_RCVTIMEO, 1000);
+            std::string req =
+                "POST /v1/chat/completions HTTP/1.0\r\nHost: 127.0.0.1\r\n"
+                "Expect: 100-continue\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            EXPECT_TRUE(ink::HttpServerBase::send_all(cfd, req));
+            std::string resp = read_all_fd(cfd);
+            ink::win32::close_socket(cfd);
+            EXPECT_TRUE(resp.find("100 Continue") == std::string::npos);
+            EXPECT_TRUE(resp.find("HTTP/1.1 200 OK") != std::string::npos);
+            EXPECT_TRUE(resp.find("\"http10\"") != std::string::npos);
+        }
+
+        {
+            const int auth_port = e7::free_tcp_port();
+            auto auth_srv = std::make_unique<EchoServer>(auth_port, "tok-secret");
+            std::thread auth_thr([&]() { auth_srv->run(); });
+            StopGuard auth_guard{auth_srv.get(), &auth_thr};
+            bool auth_ready = false;
+            for (int i = 0; i < 100; ++i) {
+                if (cov::http_req(auth_port, "GET", "/health").status == 200) { auth_ready = true; break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            EXPECT_TRUE(auth_ready);
+            ink::socket_t cfd = cov::connect_port(auth_port);
+            EXPECT_TRUE(cfd != ink::kInvalidSocket);
+            ink::HttpServerBase::set_socket_timeout_ms(cfd, SO_RCVTIMEO, 1000);
+            std::string req =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                "Expect: 100-continue\r\nContent-Length: 2\r\n\r\n";
+            EXPECT_TRUE(ink::HttpServerBase::send_all(cfd, req));
+            std::string resp = read_all_fd(cfd);
+            ink::win32::close_socket(cfd);
+            EXPECT_TRUE(resp.find("100 Continue") == std::string::npos);
+            EXPECT_TRUE(resp.find("HTTP/1.1 401 ") != std::string::npos);
+        }
+    });
+
+    run_test("test_http_tokenize_endpoint", []() {
+        auto& fx = cov::server_fixture();
+        const std::string key = "sk-tokenize-test";
+        const std::string key_hdr = "Authorization: Bearer " + key + "\r\n";
+        const std::string origin = "https://tokenize.test";
+        const int port = cov::start_server<cov::ScriptedModel>([&](int p) {
+            return new ink::OpenAIServer<cov::ScriptedModel>(
+                *fx.model, *fx.tok, "tok-model", p, "", key,
+                0.0f, 1.0f, false, true, 0, 0.0f, 0.0f, 1.75f, 3, 1024,
+                true, origin);
+        });
+        EXPECT_TRUE(port > 0);
+
+        EXPECT_EQ(cov::http_req(port, "POST", "/tokenize", "{\"prompt\":\"hi\"}").status, 401);
+        EXPECT_EQ(cov::http_req(port, "POST", "/v1/tokenize", "{\"prompt\":\"hi\"}").status, 401);
+
+        {
+            const std::string sample = "<|message_user|>hi!<|end_message|>";
+            const auto expected = fx.tok->encode(sample, true);
+            auto r = cov::http_req(port, "POST", "/tokenize",
+                                   "{\"prompt\":" + json::escape_str(sample) + "}", key_hdr);
+            EXPECT_EQ(r.status, 200);
+            EXPECT_TRUE(r.headers.find("Access-Control-Allow-Origin: " + origin) != std::string::npos);
+            auto j = json::parse(r.body);
+            EXPECT_EQ(j["count"].as_int(-1), static_cast<int>(expected.size()));
+            EXPECT_EQ(j["max_model_len"].as_int(-1), fx.model->max_seq_len);
+            EXPECT_TRUE(!j.contains("token_strs"));
+            EXPECT_EQ(j["tokens"].arr.size(), expected.size());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                EXPECT_EQ(j["tokens"].arr[i].as_int(-999), expected[i]);
+            }
+        }
+
+        {
+            const std::string sample = "<|message_user|>hi!<|end_message|>";
+            const auto expected = fx.tok->encode(sample, false);
+            auto r = cov::http_req(port, "POST", "/v1/tokenize",
+                                   "{\"text\":" + json::escape_str(sample) +
+                                   ",\"add_special_tokens\":false,\"return_token_strs\":true}",
+                                   key_hdr);
+            EXPECT_EQ(r.status, 200);
+            auto j = json::parse(r.body);
+            EXPECT_EQ(j["count"].as_int(-1), static_cast<int>(expected.size()));
+            EXPECT_EQ(j["max_model_len"].as_int(-1), fx.model->max_seq_len);
+            EXPECT_EQ(j["tokens"].arr.size(), expected.size());
+            EXPECT_TRUE(j.contains("token_strs") && j["token_strs"].is_array());
+            EXPECT_EQ(j["token_strs"].arr.size(), expected.size());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                EXPECT_EQ(j["tokens"].arr[i].as_int(-999), expected[i]);
+                EXPECT_EQ(j["token_strs"].arr[i].as_str(), fx.tok->decode_token(expected[i], false));
+            }
+        }
+
+        {
+            const std::string chat_req_str =
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi!\"}],"
+                "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"description\":\"Ping\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}],"
+                "\"chat_template_kwargs\":{\"enable_thinking\":false}}";
+            const auto expected = fx.tok->encode_chat(json::parse(chat_req_str));
+            for (const char* ep : {"/tokenize", "/v1/tokenize"}) {
+                auto r = cov::http_req(port, "POST", ep, chat_req_str, key_hdr);
+                EXPECT_EQ(r.status, 200);
+                auto j = json::parse(r.body);
+                EXPECT_EQ(j["count"].as_int(-1), static_cast<int>(expected.size()));
+                EXPECT_EQ(j["max_model_len"].as_int(-1), fx.model->max_seq_len);
+                EXPECT_EQ(j["tokens"].arr.size(), expected.size());
+                for (size_t i = 0; i < expected.size(); ++i) {
+                    EXPECT_EQ(j["tokens"].arr[i].as_int(-999), expected[i]);
+                }
+            }
+        }
+
+        {
+            const std::string top_level_think_req =
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi!\"}],\"enable_thinking\":false}";
+            const std::string kwargs_think_req =
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi!\"}],\"chat_template_kwargs\":{\"enable_thinking\":false}}";
+            const auto expected = fx.tok->encode_chat(json::parse(kwargs_think_req));
+            auto r = cov::http_req(port, "POST", "/v1/tokenize", top_level_think_req, key_hdr);
+            EXPECT_EQ(r.status, 200);
+            auto j = json::parse(r.body);
+            EXPECT_EQ(j["tokens"].arr.size(), expected.size());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                EXPECT_EQ(j["tokens"].arr[i].as_int(-999), expected[i]);
+            }
+        }
+
+        {
+            const std::string utf8_sample = "caf\xC3\xA9";
+            auto r = cov::http_req(port, "POST", "/v1/tokenize",
+                                   "{\"prompt\":" + json::escape_str(utf8_sample) + ",\"return_token_strs\":true}",
+                                   key_hdr);
+            EXPECT_EQ(r.status, 200);
+            auto j = json::parse(r.body);
+            EXPECT_TRUE(j.contains("token_strs") && j["token_strs"].is_array());
+            EXPECT_EQ(j["token_strs"].arr.size(), j["tokens"].arr.size());
+            for (const auto& ts : j["token_strs"].arr) {
+                const std::string& s = ts.as_str();
+                EXPECT_EQ(ink::HttpServerBase::sanitize_utf8_for_json(s), s);
+            }
+        }
+
+        {
+            const std::string bad_img =
+                "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"http://example.com/x.png\"}}]}]}";
+            auto r = cov::http_req(port, "POST", "/tokenize", bad_img, key_hdr);
+            EXPECT_EQ(r.status, 400);
+        }
+
+        for (const char* bad_body : {
+                 "{}",
+                 "{\"prompt\":\"hi\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                 "{\"prompt\":\"hi\",\"text\":\"hi\"}",
+                 "{\"text\":\"hi\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                 "{\"prompt\":123}",
+                 "{\"text\":true}",
+                 "{\"messages\":[]}",
+                 "{\"messages\":\"not-an-array\"}",
+                 "{\"prompt\":\"hi\",\"add_special_tokens\":\"yes\"}",
+                 "{\"prompt\":\"hi\",\"return_token_strs\":1}",
+                 "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":\"no\"}",
+                 "[1,2,3]",
+                 "{bad json"
+             }) {
+            auto r = cov::http_req(port, "POST", "/tokenize", bad_body, key_hdr);
+            EXPECT_EQ(r.status, 400);
+        }
+    });
+
+    run_test("test_http_sse_proxy_safe_headers", []() {
+        auto& fx = cov::server_fixture();
+        const int port = cov::start_server<cov::ScriptedModel>([&](int p) {
+            return new ink::OpenAIServer<cov::ScriptedModel>(*fx.model, *fx.tok, "sse-hdr-model", p);
+        });
+        EXPECT_TRUE(port > 0);
+        fx.model->set_script(fx.tok->encode("ok", false));
+        auto r = cov::http_req(port, "POST", "/v1/chat/completions",
+                               cov::chat_body("hi", "\"stream\":true,\"max_tokens\":8"));
+        EXPECT_EQ(r.status, 200);
+        EXPECT_TRUE(r.headers.find("Content-Type: text/event-stream\r\n") != std::string::npos);
+        EXPECT_TRUE(r.headers.find("Cache-Control: no-cache, no-transform\r\n") != std::string::npos);
+        EXPECT_TRUE(r.headers.find("X-Accel-Buffering: no\r\n") != std::string::npos);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
