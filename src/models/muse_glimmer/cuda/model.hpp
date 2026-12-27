@@ -137,6 +137,13 @@ public:
     __nv_bfloat16* d_mlp_act = nullptr;
     __nv_bfloat16* d_dequant_scratch = nullptr;
     float* d_logits_f32 = nullptr;
+    float* d_tc_splitk_scratch = nullptr;
+    SampledRowSummary* d_sampled_summaries = nullptr;
+    SampledCand* d_sampled_cands = nullptr;
+    SampledRowSummary* h_sampled_sums_pin = nullptr;
+    SampledCand* h_sampled_cands_pin = nullptr;
+    SparseDryEntry* d_sampled_dry_entries = nullptr;
+    int32_t* d_sampled_dry_offsets = nullptr;
 
     int32_t* d_batch_positions = nullptr;
     int32_t* d_batch_slots = nullptr;
@@ -422,13 +429,15 @@ private:
                                   bool force_full_replay = false);
     void forward_batch_decode_kernels_gpu(int B, int layer_begin = 0, int layer_end = -1,
                                           bool run_embed = true, bool run_lm_head = true,
-                                          int aux_tok_offset = 0, const std::vector<uint16_t>* pp_tap_layers = nullptr);
+                                          int aux_tok_offset = 0, const std::vector<uint16_t>* pp_tap_layers = nullptr,
+                                          bool allow_lt = true);
     void forward_batch_decode_gpu(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                                   int B, bool do_argmax,
                                   int layer_begin = 0, int layer_end = -1,
                                   bool run_embed = true, bool run_lm_head = true,
                                   bool record_ngram = true, int aux_tok_offset = 0,
-                                  const std::vector<uint16_t>* pp_tap_layers = nullptr);
+                                  const std::vector<uint16_t>* pp_tap_layers = nullptr,
+                                  bool allow_lt = true);
     std::string lm_prefix_;
     int sliding_kv_cap_ = 2048;
     int max_batch_rows_ = 16;

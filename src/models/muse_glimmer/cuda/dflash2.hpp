@@ -75,6 +75,7 @@ public:
     __nv_bfloat16* d_dequant_scratch = nullptr;
     __nv_bfloat16* d_mlp_act = nullptr;
     float* d_logits_f32 = nullptr;
+    float* d_tc_splitk_scratch = nullptr;
 
     ~MuseGlimmerDFlash2() = default;
 

@@ -435,7 +435,7 @@ inline ElasticDecodePolicy elastic_policy_for(
         case ElasticModelFamily::MuseGlimmer:
             if (is_dflash2) {
                 p.max_solo_k = 15;
-                p.initial_solo_k = 7;
+                p.initial_solo_k = 15;
                 p.max_batch_k_c2 = 3;
                 p.max_batch_k_c4 = 2;
                 p.max_batch_k_hi = 1;

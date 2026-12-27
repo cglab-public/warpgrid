@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/cuda/model.hpp"
+#include "models/inkling/cuda/kernels.cuh"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -615,6 +616,19 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         h_dry_toks_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc(dry_buf_cap_ * sizeof(int32_t)));
         h_dry_vals_pinned = reinterpret_cast<float*>(host_pinned_alloc(dry_buf_cap_ * sizeof(float)));
     }
+    d_tc_splitk_scratch = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * 2u * 16u * 8192u));
+    d_sampled_summaries = reinterpret_cast<SampledRowSummary*>(
+        gpu_alloc((size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary)));
+    d_sampled_cands = reinterpret_cast<SampledCand*>(
+        gpu_alloc((size_t)kSampledVerifyMaxRows * (size_t)kSampledVerifyMaxCand * sizeof(SampledCand)));
+    h_sampled_sums_pin = reinterpret_cast<SampledRowSummary*>(
+        host_pinned_alloc((size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary)));
+    h_sampled_cands_pin = reinterpret_cast<SampledCand*>(
+        host_pinned_alloc((size_t)kSampledVerifyMaxRows * (size_t)kSampledVerifyMaxCand * sizeof(SampledCand)));
+    d_sampled_dry_entries = reinterpret_cast<SparseDryEntry*>(
+        gpu_alloc((size_t)kSampledVerifyMaxRows * 256u * sizeof(SparseDryEntry)));
+    d_sampled_dry_offsets = reinterpret_cast<int32_t*>(
+        gpu_alloc((size_t)(kSampledVerifyMaxRows + 1) * sizeof(int32_t)));
     decode_graphs.assign(max_slots, nullptr);
     batch_decode_graphs.assign(max_slots + 1, nullptr);
     batch_decode_logits_graphs.assign(max_slots + 1, nullptr);
@@ -1283,7 +1297,7 @@ void MuseGlimmerModel::linear_proj(
         return;
     }
     if (M <= 16) {
-        launch_mg_nvfp4_bf16_tc_gemm(A, W.fp4, W.sc, W.global_scale, C, M, W.N, W.K, stream);
+        launch_mg_nvfp4_bf16_tc_gemm(A, W.fp4, W.sc, W.global_scale, C, M, W.N, W.K, stream, d_tc_splitk_scratch);
         return;
     }
     launch_mg_dequant_nvfp4_to_bf16(W.fp4, W.sc, 1.0f, d_dequant_scratch, W.N, W.K, stream);
@@ -2091,7 +2105,7 @@ void MuseGlimmerModel::forward_logits_impl(
 
 void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
     int B, int layer_begin, int layer_end, bool run_embed, bool run_lm_head,
-    int aux_tok_offset, const std::vector<uint16_t>* pp_tap_layers) {
+    int aux_tok_offset, const std::vector<uint16_t>* pp_tap_layers, bool allow_lt) {
     const int D = cfg.hidden_size;
     const int I = (tp_inter_local_ > 0) ? tp_inter_local_ : cfg.intermediate_size;
     const int Hq = (tp_q_heads_ > 0) ? tp_q_heads_ : cfg.num_attention_heads;
@@ -2117,8 +2131,8 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
         launch_mg_rmsnorm(d_hidden, layers[eff_begin].input_layernorm, d_norm, B, D, cfg.rms_norm_eps, true, stream);
     }
 
-    const bool use_lt_base = (tp_size == 1 && !pp_cfg.enabled() && decode_lt_min_b > 0 && B >= decode_lt_min_b);
-    const bool use_lt_qkvg = (tp_size == 1 && !pp_cfg.enabled() && decode_lt_min_b > 0 && use_nvfp4_tc_attn && decode_lt_qkvg_min_b > 0 && B >= decode_lt_qkvg_min_b);
+    const bool use_lt_base = (allow_lt && tp_size == 1 && !pp_cfg.enabled() && decode_lt_min_b > 0 && B >= decode_lt_min_b);
+    const bool use_lt_qkvg = (allow_lt && tp_size == 1 && !pp_cfg.enabled() && decode_lt_min_b > 0 && use_nvfp4_tc_attn && decode_lt_qkvg_min_b > 0 && B >= decode_lt_qkvg_min_b);
     const bool use_lt_o = (use_lt_base && use_nvfp4_tc_attn && decode_lt_o);
     const bool use_lt_gateup = (use_lt_base && use_nvfp4_tc_prefill && decode_lt_gateup);
     const bool use_lt_down = (use_lt_base && use_nvfp4_tc_prefill && decode_lt_down);
@@ -2241,7 +2255,7 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
 void MuseGlimmerModel::forward_batch_decode_gpu(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, bool do_argmax, int layer_begin, int layer_end, bool run_embed, bool run_lm_head,
-    bool record_ngram, int aux_tok_offset, const std::vector<uint16_t>* pp_tap_layers) {
+    bool record_ngram, int aux_tok_offset, const std::vector<uint16_t>* pp_tap_layers, bool allow_lt) {
     if (B <= 0) return;
     if (B > max_batch_rows_) {
         throw std::runtime_error("forward_batch_decode_gpu: batch size exceeds max_batch_rows_");
@@ -2308,7 +2322,7 @@ void MuseGlimmerModel::forward_batch_decode_gpu(
         }
     }
 
-    if (full_local && (local_decode || (do_argmax && B >= 2)) && use_cuda_graph && B >= 1 && B <= max_slots && !profile_stages) {
+    if (full_local && allow_lt && (local_decode || (do_argmax && B >= 2)) && use_cuda_graph && B >= 1 && B <= max_slots && !profile_stages) {
         auto& graph_vec = do_argmax ? batch_decode_graphs : batch_decode_logits_graphs;
         if (!graph_vec[B]) {
             if (local_decode) prewarm_decode_lt_plans(B);
@@ -2326,7 +2340,7 @@ void MuseGlimmerModel::forward_batch_decode_gpu(
         return;
     }
 
-    forward_batch_decode_kernels_gpu(B, eff_begin, eff_end, run_embed, run_lm_head, aux_tok_offset, pp_tap_layers);
+    forward_batch_decode_kernels_gpu(B, eff_begin, eff_end, run_embed, run_lm_head, aux_tok_offset, pp_tap_layers, allow_lt);
     if (run_lm_head && do_argmax) {
         launch_mg_argmax_f32(d_logits_f32, B, cfg.vocab_size, d_out_ids, stream);
     }
@@ -3053,6 +3067,24 @@ void MuseGlimmerModel::forward_batch_verify_greedy(
             throw std::runtime_error("PP downstream batched speculative greedy verify handoff failed");
         }
     }
+    if (tp_size == 1 && !pp_cfg.enabled() && B >= 2 && total <= max_batch_rows_) {
+        const auto pack = pack_pp_spec_multi_slot_batch(h_tokens, h_slots, h_positions, B, L);
+        for (int b = 0; b < B; ++b) {
+            const int sid = h_slots[b];
+            const int32_t* seq_toks = h_tokens + (size_t)b * (size_t)L;
+            if (spec_ngram && sid >= 0 && sid < max_slots) {
+                slot_ngram_pre_verify_len[sid] = slot_ngram_hist[sid].size();
+                slot_ngram_hist[sid].insert(slot_ngram_hist[sid].end(), seq_toks, seq_toks + L);
+            }
+        }
+        forward_batch_decode_gpu(
+            pack.tokens.data(), pack.slot_ids.data(), pack.positions.data(),
+            total, true, 0, -1, true, true, false, 0, nullptr, false);
+        MG_CHECK_CUDA(cudaMemcpyAsync(
+            h_out_tokens, d_out_ids, (size_t)total * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+        return;
+    }
     for (int b = 0; b < B; ++b) {
         forward_verify_greedy(h_tokens + (size_t)b * (size_t)L, L, h_positions[b],
                               h_out_tokens + (size_t)b * (size_t)L, h_slots[b], b * L);
@@ -3238,6 +3270,50 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
     } else {
         forward_tokens_gpu(L, start_pos, slot_id, false, true, 0, -1, true, true, aux_tok_offset);
     }
+    int32_t h_dry_offsets[kSampledVerifyMaxRows + 1] = {};
+    std::vector<SparseDryEntry> h_dry_entries;
+    const bool dry_packed = (L <= kSampledVerifyMaxRows)
+        ? pack_sparse_dry_block(dry_tracker, h_tokens + 1, L - 1, 0, h_dry_offsets, h_dry_entries)
+        : false;
+    const bool use_gpu_extract = (min_p <= 0.0f) && dry_packed && (L <= kSampledVerifyMaxRows) &&
+                                 d_sampled_summaries && d_sampled_cands &&
+                                 h_sampled_sums_pin && h_sampled_cands_pin &&
+                                 h_dry_entries.size() <= (size_t)kSampledVerifyMaxRows * 256u;
+    if (use_gpu_extract) {
+        SampledVerifyExtractArgs args{};
+        fill_verify_row_args(args, 0, L - 1, h_tokens + 1, temp, top_p, think_tracker, top_k);
+        const SparseDryEntry* dry_ent_ptr = nullptr;
+        const int32_t* dry_off_ptr = nullptr;
+        if (!h_dry_entries.empty()) {
+            MG_CHECK_CUDA(cudaMemcpyAsync(
+                d_sampled_dry_entries, h_dry_entries.data(),
+                h_dry_entries.size() * sizeof(SparseDryEntry), cudaMemcpyHostToDevice, stream));
+            MG_CHECK_CUDA(cudaMemcpyAsync(
+                d_sampled_dry_offsets, h_dry_offsets,
+                (size_t)(L + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            dry_ent_ptr = d_sampled_dry_entries;
+            dry_off_ptr = d_sampled_dry_offsets;
+        }
+        launch_sampled_verify_extract(
+            d_logits_f32, d_sampled_summaries, d_sampled_cands,
+            L, 0, cfg.vocab_size, 0, cfg.vocab_size,
+            0.0f, args, stream, dry_ent_ptr, dry_off_ptr);
+        MG_CHECK_CUDA(cudaMemcpyAsync(
+            h_sampled_sums_pin, d_sampled_summaries,
+            (size_t)L * sizeof(SampledRowSummary), cudaMemcpyDeviceToHost, stream));
+        MG_CHECK_CUDA(cudaMemcpyAsync(
+            h_sampled_cands_pin, d_sampled_cands,
+            (size_t)L * (size_t)kSampledVerifyMaxCand * sizeof(SampledCand), cudaMemcpyDeviceToHost, stream));
+        MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+
+        SpecVerifyResult gpu_res{};
+        if (speculative_verify_from_shards(
+                h_sampled_sums_pin, h_sampled_cands_pin, 1, L, 0, L - 1,
+                cfg.vocab_size, h_tokens + 1, temp, top_p, rng, gpu_res, top_k, draft_dists)) {
+            return gpu_res;
+        }
+    }
+
     std::vector<float> h_logits((size_t)L * (size_t)cfg.vocab_size);
     MG_CHECK_CUDA(cudaMemcpyAsync(
         h_logits.data(), d_logits_f32, h_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -3392,6 +3468,121 @@ void MuseGlimmerModel::forward_batch_verify_sampled(
         } else {
             throw std::runtime_error("PP downstream batched speculative sampled verify handoff failed");
         }
+    }
+    if (tp_size == 1 && !pp_cfg.enabled() && B >= 2 && total <= max_batch_rows_) {
+        const auto pack = pack_pp_spec_multi_slot_batch(h_tokens, h_slots, h_positions, B, L);
+        for (int b = 0; b < B; ++b) {
+            const int sid = h_slots[b];
+            const int32_t* seq_toks = h_tokens + (size_t)b * (size_t)L;
+            if (spec_ngram && sid >= 0 && sid < max_slots) {
+                slot_ngram_pre_verify_len[sid] = slot_ngram_hist[sid].size();
+                slot_ngram_hist[sid].insert(slot_ngram_hist[sid].end(), seq_toks, seq_toks + L);
+            }
+        }
+        forward_batch_decode_gpu(
+            pack.tokens.data(), pack.slot_ids.data(), pack.positions.data(),
+            total, false, 0, -1, true, true, false, 0, nullptr, false);
+
+        bool all_min_p_zero = true;
+        for (int b = 0; b < B; ++b) {
+            if (min_ps && min_ps[b] > 0.0f) { all_min_p_zero = false; break; }
+        }
+        int32_t h_dry_offsets[kSampledVerifyMaxRows + 1] = {};
+        std::vector<SparseDryEntry> h_dry_entries;
+        bool dry_packed = (total <= kSampledVerifyMaxRows);
+        if (dry_packed) {
+            for (int b = 0; b < B; ++b) {
+                const DryRepetitionTracker* dt = dry_trackers ? dry_trackers[b] : nullptr;
+                if (!pack_sparse_dry_block(dt, h_tokens + (size_t)b * (size_t)L + 1, L - 1, b * L, h_dry_offsets, h_dry_entries)) {
+                    dry_packed = false;
+                    break;
+                }
+            }
+        }
+        if (all_min_p_zero && dry_packed && total <= kSampledVerifyMaxRows &&
+            d_sampled_summaries && d_sampled_cands && h_sampled_sums_pin && h_sampled_cands_pin &&
+            h_dry_entries.size() <= (size_t)kSampledVerifyMaxRows * 256u) {
+            SampledVerifyExtractArgs args{};
+            for (int b = 0; b < B; ++b) {
+                fill_verify_row_args(
+                    args, b * L, L - 1, h_tokens + (size_t)b * (size_t)L + 1,
+                    temps[b], top_ps[b],
+                    think_trackers ? think_trackers[b] : nullptr,
+                    top_ks ? top_ks[b] : 0);
+            }
+            const SparseDryEntry* dry_ent_ptr = nullptr;
+            const int32_t* dry_off_ptr = nullptr;
+            if (!h_dry_entries.empty()) {
+                MG_CHECK_CUDA(cudaMemcpyAsync(
+                    d_sampled_dry_entries, h_dry_entries.data(),
+                    h_dry_entries.size() * sizeof(SparseDryEntry), cudaMemcpyHostToDevice, stream));
+                MG_CHECK_CUDA(cudaMemcpyAsync(
+                    d_sampled_dry_offsets, h_dry_offsets,
+                    (size_t)(total + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                dry_ent_ptr = d_sampled_dry_entries;
+                dry_off_ptr = d_sampled_dry_offsets;
+            }
+            launch_sampled_verify_extract(
+                d_logits_f32, d_sampled_summaries, d_sampled_cands,
+                total, 0, cfg.vocab_size, 0, cfg.vocab_size,
+                0.0f, args, stream, dry_ent_ptr, dry_off_ptr);
+            MG_CHECK_CUDA(cudaMemcpyAsync(
+                h_sampled_sums_pin, d_sampled_summaries,
+                (size_t)total * sizeof(SampledRowSummary), cudaMemcpyDeviceToHost, stream));
+            MG_CHECK_CUDA(cudaMemcpyAsync(
+                h_sampled_cands_pin, d_sampled_cands,
+                (size_t)total * (size_t)kSampledVerifyMaxCand * sizeof(SampledCand), cudaMemcpyDeviceToHost, stream));
+            MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+
+            bool all_ok = true;
+            std::vector<bool> slot_ok((size_t)B, false);
+            for (int b = 0; b < B; ++b) {
+                SpecVerifyResult gpu_res{};
+                if (speculative_verify_from_shards(
+                        h_sampled_sums_pin, h_sampled_cands_pin, 1, total, b * L, L - 1,
+                        cfg.vocab_size, h_tokens + (size_t)b * (size_t)L + 1,
+                        temps[b], top_ps[b], *rngs[b], gpu_res,
+                        top_ks ? top_ks[b] : 0,
+                        draft_dists ? draft_dists[b] : nullptr)) {
+                    h_out_results[b] = gpu_res;
+                    slot_ok[(size_t)b] = true;
+                } else {
+                    all_ok = false;
+                }
+            }
+            if (all_ok) return;
+            std::vector<float> h_logits((size_t)total * (size_t)cfg.vocab_size);
+            MG_CHECK_CUDA(cudaMemcpyAsync(
+                h_logits.data(), d_logits_f32, h_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+            for (int b = 0; b < B; ++b) {
+                if (slot_ok[(size_t)b]) continue;
+                h_out_results[b] = speculative_verify_sequence(
+                    h_logits.data() + (size_t)(b * L) * (size_t)cfg.vocab_size, L - 1, cfg.vocab_size,
+                    h_tokens + (size_t)b * (size_t)L + 1, temps[b], top_ps[b], *rngs[b], 0.0f,
+                    draft_dists ? draft_dists[b] : nullptr,
+                    think_trackers ? think_trackers[b] : nullptr,
+                    top_ks ? top_ks[b] : 0,
+                    min_ps ? min_ps[b] : 0.0f,
+                    dry_trackers ? dry_trackers[b] : nullptr);
+            }
+            return;
+        }
+        std::vector<float> h_logits((size_t)total * (size_t)cfg.vocab_size);
+        MG_CHECK_CUDA(cudaMemcpyAsync(
+            h_logits.data(), d_logits_f32, h_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+        for (int b = 0; b < B; ++b) {
+            h_out_results[b] = speculative_verify_sequence(
+                h_logits.data() + (size_t)(b * L) * (size_t)cfg.vocab_size, L - 1, cfg.vocab_size,
+                h_tokens + (size_t)b * (size_t)L + 1, temps[b], top_ps[b], *rngs[b], 0.0f,
+                draft_dists ? draft_dists[b] : nullptr,
+                think_trackers ? think_trackers[b] : nullptr,
+                top_ks ? top_ks[b] : 0,
+                min_ps ? min_ps[b] : 0.0f,
+                dry_trackers ? dry_trackers[b] : nullptr);
+        }
+        return;
     }
     for (int b = 0; b < B; ++b) {
         h_out_results[b] = forward_verify_sampled(

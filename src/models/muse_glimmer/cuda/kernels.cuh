@@ -184,7 +184,8 @@ void launch_mg_nvfp4_bf16_tc_gemm(
     int M,
     int N,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float* splitk_buf = nullptr);
 
 void launch_mg_argmax_f32(
     const float* logits,

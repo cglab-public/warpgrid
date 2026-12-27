@@ -62,7 +62,7 @@ void MuseGlimmerDFlash2::nvfp4_linear(
         return;
     }
     if (M <= 16) {
-        launch_mg_nvfp4_bf16_tc_gemm(X, W.fp4, W.sc, W.global_scale, Y, M, W.N, W.K, st);
+        launch_mg_nvfp4_bf16_tc_gemm(X, W.fp4, W.sc, W.global_scale, Y, M, W.N, W.K, st, d_tc_splitk_scratch);
         return;
     }
     launch_mg_dequant_nvfp4_to_bf16(W.fp4, W.sc, 1.0f, d_dequant_scratch, W.N, W.K, st);
@@ -167,13 +167,35 @@ void MuseGlimmerDFlash2::load(
         engine.bf16_linear(X, layers[(size_t)l].mlp_conv_proj, Y, M, engine.cfg.dyn_conv_dim(), hidden_size);
     };
     hooks.qkv_proj = [this](int l, const __nv_bfloat16* X, __nv_bfloat16* Q, __nv_bfloat16* K, __nv_bfloat16* V, int M, cudaStream_t st) {
-        nvfp4_linear(X, layers[(size_t)l].q_proj, Q, M, st);
-        nvfp4_linear(X, layers[(size_t)l].k_proj, K, M, st);
-        nvfp4_linear(X, layers[(size_t)l].v_proj, V, M, st);
+        const auto& lw = layers[(size_t)l];
+        if (M <= 16) {
+            launch_mg_nvfp4_gemv_qkvg(
+                X,
+                lw.q_proj.fp4, lw.q_proj.sc, lw.q_proj.global_scale, lw.q_proj.N, Q,
+                lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale, lw.k_proj.N, K,
+                lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, lw.v_proj.N, V,
+                nullptr, nullptr, 1.0f, 0, nullptr,
+                M, lw.q_proj.K, st);
+            return;
+        }
+        nvfp4_linear(X, lw.q_proj, Q, M, st);
+        nvfp4_linear(X, lw.k_proj, K, M, st);
+        nvfp4_linear(X, lw.v_proj, V, M, st);
     };
     hooks.kv_proj = [this](int l, const __nv_bfloat16* X, __nv_bfloat16* K, __nv_bfloat16* V, int M, cudaStream_t st) {
-        nvfp4_linear(X, layers[(size_t)l].k_proj, K, M, st);
-        nvfp4_linear(X, layers[(size_t)l].v_proj, V, M, st);
+        const auto& lw = layers[(size_t)l];
+        if (M <= 16) {
+            launch_mg_nvfp4_gemv_qkvg(
+                X,
+                nullptr, nullptr, 1.0f, 0, nullptr,
+                lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale, lw.k_proj.N, K,
+                lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, lw.v_proj.N, V,
+                nullptr, nullptr, 1.0f, 0, nullptr,
+                M, lw.k_proj.K, st);
+            return;
+        }
+        nvfp4_linear(X, lw.k_proj, K, M, st);
+        nvfp4_linear(X, lw.v_proj, V, M, st);
     };
     hooks.o_proj = [this](int l, const __nv_bfloat16* X, __nv_bfloat16* Y, int M, cudaStream_t st) {
         nvfp4_linear(X, layers[(size_t)l].o_proj, Y, M, st);
@@ -282,6 +304,7 @@ void MuseGlimmerDFlash2::load(
     d_dequant_scratch = reinterpret_cast<__nv_bfloat16*>(engine.gpu_alloc(sizeof(__nv_bfloat16) * max_w_elems));
     d_mlp_act = reinterpret_cast<__nv_bfloat16*>(engine.gpu_alloc(sizeof(__nv_bfloat16) * (size_t)block_size * (size_t)inter_size));
     d_logits_f32 = reinterpret_cast<float*>(engine.gpu_alloc(sizeof(float) * (size_t)block_size * (size_t)draft_vocab_size));
+    d_tc_splitk_scratch = reinterpret_cast<float*>(engine.gpu_alloc(sizeof(float) * 2u * 16u * 8192u));
 
     MGDF_CHECK_CUDA(cudaStreamSynchronize(stream));
     loaded = true;

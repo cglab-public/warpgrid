@@ -35976,6 +35976,15 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(ink::elastic_batch_draft_k(F::MuseGlimmer, true, 2, 7, false, 2048) >= 2);
         EXPECT_TRUE(ink::elastic_batch_draft_k(F::MuseGlimmer, true, 4, 7, false, 2048) >= 1);
         EXPECT_TRUE(ink::elastic_batch_draft_k(F::MuseGlimmer, true, 2, 7, true, 2048) >= 1);
+        {
+            const auto mg_df2 = ink::elastic_policy_for(F::MuseGlimmer, true);
+            EXPECT_EQ(mg_df2.max_solo_k, 15);
+            EXPECT_EQ(mg_df2.initial_solo_k, 15);
+            ink::ElasticDecodeController mg_ctrl(15, mg_df2);
+            EXPECT_EQ(mg_ctrl.current_solo_k(), 15);
+            const auto p0 = mg_ctrl.plan_width(1, 15, 256, 4096, false, 2048);
+            EXPECT_EQ(p0.width, 15);
+        }
 
         EXPECT_EQ(ink::elastic_batch_draft_k(F::Inkling2Mini, true, 1, 7, false, 2048), 7);
         EXPECT_TRUE(ink::elastic_batch_draft_k(F::Inkling2Mini, true, 2, 7, false, 2048) >= 3);

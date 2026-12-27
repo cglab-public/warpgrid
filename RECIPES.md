@@ -222,10 +222,10 @@ MODE=dense-nvfp4 ./recipes/nemochonk/nano-dgx-spark.sh
 ./recipes/muse-glimmer/dgx-spark.sh
 ```
 
-| Mode & Exact Flags (`v0.10.4`, `sm_121a`) | `c=1` Decode | Live / Concurrent | Prefill (`NVFP4 TC`) |
+| Mode & Exact Flags (`v0.12.2`, `sm_121a`, `4×263K`) | `c=1` Decode | Live / Concurrent | Prefill (`NVFP4 TC`) |
 |---|---:|---|---:|
-| **Lossless `k=0` (no spec)** | **`14.2 tok/s`** | `c=4` **`51.5 tok/s`** | **`1,110.4 tok/s`** (`3.0–4.4×` TC prefill) |
-| **Lossless `--dflash2 --draft-k 15`** *(default)* | **`33.8 tok/s`** | Live code+thinking **`43.4–49.2 tok/s`** | — |
+| **Lossless `k=0` (no spec)** | **`14.6–14.8 tok/s`** | `c=4` **`32.4 tok/s`** (sampled) | **`3,248.9 tok/s`** (`1K` NVFP4 TC) |
+| **Lossless `--dflash2 --draft-k 15`** *(default)* | **`46.2–66.6 tok/s`** (`mean_a` `4.6–5.9` coding, `88.9 ms/round` = `89%` DRAM ceiling) | `c=4` **`63.2 tok/s`** greedy / **`43.1 tok/s`** sampled (`3.7×` over baseline) | — |
 
 #### `Inkling-2-Mini` (`1× DGX Spark`)
 
