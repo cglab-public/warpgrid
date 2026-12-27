@@ -35,6 +35,7 @@ public:
     bool local_kv_fp8 = false;
     bool kv_int4 = false;
     bool low_mem = false;
+    bool spec_ngram = false;
     bool disable_vision = false;
     bool hybrid_moe = false;
     bool no_hybrid_moe = false;
@@ -158,6 +159,8 @@ public:
     }
 
     int max_dspark_slots() const override;
+    bool spec_seed_history(int slot_id, const int32_t* tokens, int n);
+    int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
     ElasticDecodePolicy elastic_decode_policy() const {
         return elastic_policy_for(ElasticModelFamily::Inkling2Mini, !dflash2_dir.empty());
     }

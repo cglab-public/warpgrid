@@ -7,6 +7,7 @@
 #include <dispatch/dispatch.h>
 #include "models/inkling/metal/model.hpp"
 #include "dflash2/config.hpp"
+#include "edit_copy_drafter.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "telemetry.hpp"
 #include "prefix_cache.hpp"
@@ -551,6 +552,7 @@ struct Inkling2Model::Impl {
 
     bool ds_loaded = false;
     int dspark_slots = 0;
+    std::vector<EditCopyDrafter> edit_copy_drafters;
     int ds_num_layers = 3;
     int ds_hidden = 2304;
     int ds_heads = 24;
@@ -1688,6 +1690,19 @@ struct Inkling2Model::Impl {
         bool batched_seq = (batch_slots != nullptr && batch_positions != nullptr);
         if (T <= 0 || T > max_batch_tokens || (batched_seq && (batch_L <= 0 || (T % batch_L) != 0))) {
             throw std::runtime_error("Invalid T for Metal forward_internal");
+        }
+        if (!edit_copy_drafters.empty()) {
+            if (batched_seq) {
+                const int B = T / batch_L;
+                for (int b = 0; b < B; ++b) {
+                    const int sid = batch_slots[b];
+                    if (sid >= 0 && sid < (int)edit_copy_drafters.size()) {
+                        edit_copy_drafters[(size_t)sid].observe(batch_positions[b], h_tokens + (size_t)b * batch_L, batch_L);
+                    }
+                }
+            } else if (slot_id >= 0 && slot_id < (int)edit_copy_drafters.size()) {
+                edit_copy_drafters[(size_t)slot_id].observe(start_pos, h_tokens, T);
+            }
         }
         memcpy(b_tokens.contents, h_tokens, (size_t)T * sizeof(int32_t));
 
@@ -5224,7 +5239,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             pin.sliding_window_size = cfg.sliding_window_size;
             pin.max_batch_tokens = max_batch_tokens;
             pin.has_dflash2 = !dflash2_dir.empty();
-            pin.has_dspark = (draft_k > 0);
+            pin.has_dspark = (draft_k > 0 && dflash2_dir.empty() && !spec_ngram);
             pin.has_vision = cfg.has_vision && st.has("model.visual.proj_out.weight");
             pin.disable_vision = disable_vision;
             pin.requested_slots = max_slots;
@@ -5991,6 +6006,15 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             if (draft_k <= 0) draft_k = 7;
             impl_->load_dflash2(dflash2_dir, cfg, max_batch_tokens, n_ds_slots, model_dir + "/tokenizer.json");
             if (draft_k > impl_->df2_block - 1) draft_k = std::max(1, impl_->df2_block - 1);
+            impl_->edit_copy_drafters.resize((size_t)max_slots);
+            for (auto& d : impl_->edit_copy_drafters) d.set_vocab_size(cfg.unpadded_vocab_size);
+        } else if (spec_ngram) {
+            impl_->dspark_slots = n_ds_slots;
+            draft_k = (draft_k > 0) ? std::min(draft_k, 7) : 7;
+            impl_->edit_copy_drafters.resize((size_t)max_slots);
+            for (auto& d : impl_->edit_copy_drafters) d.set_vocab_size(cfg.unpadded_vocab_size);
+            fprintf(stderr, "[warpgrid-metal] Enabled O(1) edit-copy speculative drafter (draft_k=%d, slots=%d)\n",
+                    draft_k, n_ds_slots);
         } else if (draft_k > 0) {
             impl_->load_dspark(model_dir, cfg, max_seq_len, max_batch_tokens, draft_vocab_file, n_ds_slots);
         }
@@ -6420,6 +6444,9 @@ void Inkling2Model::reset_cache(int slot_id) {
         memset(static_cast<uint8_t*>(vc.attn_conv_state.contents) + (size_t)slot_id * 3 * D * 2, 0, (size_t)3 * D * 2);
         memset(static_cast<uint8_t*>(vc.mlp_conv_state.contents) + (size_t)slot_id * 3 * D * 2, 0, (size_t)3 * D * 2);
     }
+    if (slot_id >= 0 && slot_id < (int)impl_->edit_copy_drafters.size()) {
+        impl_->edit_copy_drafters[(size_t)slot_id].reset();
+    }
 }
 
 void Inkling2Model::save_boundary_snapshot(int slot_id, int snap_id) {
@@ -6848,6 +6875,9 @@ void Inkling2Model::rollback_conv_states(int accepted_len, int slot_id) {
 }
 
 void Inkling2Model::commit_dspark_context(int count, int start_pos, int slot_id, int aux_tok_offset) {
+    if (slot_id >= 0 && slot_id < (int)impl_->edit_copy_drafters.size()) {
+        impl_->edit_copy_drafters[(size_t)slot_id].on_commit(start_pos, count);
+    }
     if ((!impl_->ds_loaded && !impl_->df2_loaded) || count <= 0 || slot_id >= impl_->dspark_slots) return;
     @autoreleasepool {
         int D = cfg.hidden_size;
@@ -6872,13 +6902,48 @@ int Inkling2Model::max_dspark_slots() const {
     return impl_->dspark_slots;
 }
 
+bool Inkling2Model::spec_seed_history(int slot_id, const int32_t* tokens, int n) {
+    if (!tokens || n <= 0 || slot_id < 0 || slot_id >= (int)impl_->edit_copy_drafters.size()) {
+        return false;
+    }
+    impl_->edit_copy_drafters[(size_t)slot_id].seed(tokens, n);
+    return spec_ngram && !impl_->df2_loaded && !impl_->ds_loaded;
+}
+
+int Inkling2Model::try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
+    if (num_draft <= 0 || !h_out_drafts) return 0;
+    if (!impl_->df2_loaded && !impl_->ds_loaded) {
+        if (!spec_ngram || slot_id < 0 || slot_id >= (int)impl_->edit_copy_drafters.size()) return 0;
+        return impl_->edit_copy_drafters[(size_t)slot_id].try_draft(
+            anchor_tok, anchor_pos, std::min(num_draft, 7), h_out_drafts, 5, false);
+    }
+    draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, nullptr, nullptr);
+    return num_draft;
+}
+
 void Inkling2Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
                                  const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
     if (num_draft <= 0) return;
     @autoreleasepool {
         if (impl_->df2_loaded) {
+            if (sel_params == nullptr && slot_id >= 0 && slot_id < (int)impl_->edit_copy_drafters.size()) {
+                const int nd = std::max(1, std::min(impl_->df2_block - 1, num_draft));
+                const int got = impl_->edit_copy_drafters[(size_t)slot_id].try_draft(
+                    anchor_tok, anchor_pos, nd, h_out_drafts, 6, true);
+                if (got == nd) {
+                    if (h_out_q) {
+                        for (int i = 0; i < nd; ++i) {
+                            h_out_q[i].count = 1;
+                            h_out_q[i].probs[0] = 1.0f;
+                            h_out_q[i].ids[0] = h_out_drafts[i];
+                            h_out_q[i].pre_conf = 0.99f;
+                        }
+                    }
+                    return;
+                }
+            }
             impl_->run_dflash2_draft(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, sel_params, h_out_q);
-        } else {
+        } else if (impl_->ds_loaded) {
             impl_->run_dspark_draft(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
             if (h_out_q) {
                 for (int i = 0; i < num_draft; ++i) {

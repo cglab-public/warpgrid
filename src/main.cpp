@@ -4384,7 +4384,12 @@ int main(int argc, char** argv) {
 #endif
         model.kv_budget_gb = kv_budget_gb;
         model.hicache_ram_gb = hicache_ram_gb;
+#if defined(WARPGRID_METAL)
+        model.spec_ngram = spec_ngram;
+        model.draft_k = (draft_k == 0 && (!dflash2_dir.empty() || spec_ngram)) ? 7 : draft_k;
+#else
         model.draft_k = (draft_k == 0 && !dflash2_dir.empty()) ? 7 : draft_k;
+#endif
         model.draft_vocab_file = draft_vocab_file;
         model.dflash2_dir = dflash2_dir;
         model.moe_group_thresh = moe_group_thresh;
@@ -4536,8 +4541,20 @@ int main(int argc, char** argv) {
                     if (cur_k <= 0) break;
 
                     auto s0 = std::chrono::steady_clock::now();
-                    model.draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                    int got_k = ink::try_draft_tokens_compat(model, next_tok, pos, cur_k, drafts, 0);
                     auto s1 = std::chrono::steady_clock::now();
+                    if (got_k <= 0) {
+                        next_tok = model.forward_and_greedy(&next_tok, 1, pos);
+                        auto s2 = std::chrono::steady_clock::now();
+                        total_draft_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
+                        total_verify_ms += std::chrono::duration<double, std::milli>(s2 - s1).count();
+                        model.commit_dspark_context(1, pos);
+                        gen.push_back(next_tok);
+                        pos += 1;
+                        if (next_tok == tok.eos_id) break;
+                        continue;
+                    }
+                    cur_k = got_k;
                     verify_in[0] = next_tok;
                     for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
 

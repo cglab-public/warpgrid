@@ -197,6 +197,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/gguf_loader.hpp"
 #include "../src/model_family.hpp"
 #include "../src/ngram_drafter.hpp"
+#include "../src/edit_copy_drafter.hpp"
 #include "../src/lifecycle.hpp"
 #include "vulkan/spv_builder.hpp"
 #include "vulkan/vulkan_mobile_plan.hpp"
@@ -45923,6 +45924,166 @@ int main(int argc, char** argv) {
         auto j2 = json::parse(m.format_status_json());
         EXPECT_EQ(j2["requests"]["active"].as_int(-1), (int64_t)0);
         EXPECT_EQ(j2["requests"]["pending"].as_int(-1), (int64_t)2);
+    });
+    run_test("edit_copy_drafter_exact_match_longest_and_recency", []() {
+        ink::EditCopyDrafter d;
+        d.set_vocab_size(10000);
+        const std::vector<int32_t> prompt = {
+            10, 20, 30, 40, 101, 102, 103, 104,
+            99, 10, 20, 30, 40, 201, 202, 203, 204,
+            7, 8, 10, 20, 30, 40, 301, 302, 303, 304, 305, 306, 307,
+            7, 8, 10, 20, 30
+        };
+        d.observe(0, prompt.data(), static_cast<int>(prompt.size()));
+        int32_t out[7] = {};
+        const int got = d.try_draft(40, static_cast<int>(prompt.size()), 7, out, 4, false);
+        EXPECT_EQ(got, 7);
+        EXPECT_EQ(out[0], 301);
+        EXPECT_EQ(out[1], 302);
+        EXPECT_EQ(out[6], 307);
+
+        const std::vector<int32_t> recent_only = {
+            10, 20, 30, 40, 111, 112, 113,
+            50, 10, 20, 30, 40, 221, 222, 223,
+            90, 10, 20, 30
+        };
+        d.reset();
+        d.observe(0, recent_only.data(), static_cast<int>(recent_only.size()));
+        int32_t out2[3] = {};
+        const int got2 = d.try_draft(40, static_cast<int>(recent_only.size()), 3, out2, 4, false);
+        EXPECT_EQ(got2, 3);
+        EXPECT_EQ(out2[0], 221);
+        EXPECT_EQ(out2[1], 222);
+        EXPECT_EQ(out2[2], 223);
+    });
+    run_test("edit_copy_drafter_min_order_5_and_require_full_k", []() {
+        ink::EditCopyDrafter d;
+        d.set_vocab_size(10000);
+        const std::vector<int32_t> toks = {
+            1, 2, 3, 4, 5, 50, 51, 52, 53, 54, 55,
+            9, 2, 3, 4
+        };
+        d.observe(0, toks.data(), static_cast<int>(toks.size()));
+        int32_t out[6] = {};
+        EXPECT_EQ(d.try_draft(5, static_cast<int>(toks.size()), 6, out, 5, true), 0);
+        EXPECT_EQ(d.try_draft(5, static_cast<int>(toks.size()), 6, out, 4, true), 6);
+        EXPECT_EQ(out[0], 50);
+        EXPECT_EQ(out[5], 55);
+
+        const std::vector<int32_t> toks5 = {
+            1, 2, 3, 4, 5, 60, 61, 62, 63, 64, 65,
+            1, 2, 3, 4
+        };
+        d.reset();
+        d.observe(0, toks5.data(), static_cast<int>(toks5.size()));
+        EXPECT_EQ(d.try_draft(5, static_cast<int>(toks5.size()), 6, out, 5, true), 6);
+        EXPECT_EQ(out[0], 60);
+        EXPECT_EQ(out[5], 65);
+        int32_t out11[11] = {};
+        EXPECT_EQ(d.try_draft(5, static_cast<int>(toks5.size()), 11, out11, 5, true), 0);
+    });
+    run_test("edit_copy_drafter_truncate_and_speculative_rollback", []() {
+        ink::EditCopyDrafter d;
+        d.set_vocab_size(10000);
+        const std::vector<int32_t> base = {
+            10, 11, 12, 13, 14, 15, 16, 17, 18,
+            10, 11, 12
+        };
+        d.observe(0, base.data(), static_cast<int>(base.size()));
+        int32_t out[4] = {};
+        EXPECT_EQ(d.try_draft(13, static_cast<int>(base.size()), 4, out, 4, false), 4);
+        const std::vector<int32_t> verify_in = {13, 14, 15, 16, 17};
+        d.observe(static_cast<int>(base.size()), verify_in.data(), static_cast<int>(verify_in.size()));
+        d.on_commit(static_cast<int>(base.size()), 2);
+        EXPECT_EQ(d.size(), base.size() + 2);
+        const std::vector<int32_t> tail = {16, 17};
+        d.observe(static_cast<int>(d.size()), tail.data(), 2);
+        int32_t out2[4] = {};
+        EXPECT_EQ(d.try_draft(18, static_cast<int>(d.size()), 4, out2, 4, false), 0);
+    });
+    run_test("edit_copy_drafter_ema_rollback_cooldown_and_probe", []() {
+        ink::EditCopyDrafter d;
+        d.set_vocab_size(10000);
+        const std::vector<int32_t> seed = {
+            1, 2, 3, 4, 100, 101, 102, 103,
+            1, 2, 3
+        };
+        d.observe(0, seed.data(), static_cast<int>(seed.size()));
+        int32_t out[4] = {};
+        for (int s = 0; s < 3; ++s) {
+            const int pos = static_cast<int>(d.size());
+            EXPECT_EQ(d.try_draft(4, pos, 4, out, 4, false), 4);
+            const std::vector<int32_t> rej = {4, 100, 101, 102, 103};
+            d.observe(pos, rej.data(), 5);
+            d.on_commit(pos, 1);
+            const std::vector<int32_t> rearm = {700 + s, 1, 2, 3};
+            d.observe(static_cast<int>(d.size()), rearm.data(), 4);
+        }
+        for (int c = 0; c < ink::EditCopyDrafter::kCooldownTokens; ++c) {
+            const int pos = static_cast<int>(d.size());
+            EXPECT_EQ(d.try_draft(4, pos, 4, out, 4, false), 0);
+            int32_t tok = 500 + c;
+            d.observe(pos, &tok, 1);
+            d.on_commit(pos, 1);
+        }
+        const std::vector<int32_t> rearm2 = {799, 1, 2, 3};
+        d.observe(static_cast<int>(d.size()), rearm2.data(), 4);
+        const int probe_pos = static_cast<int>(d.size());
+        EXPECT_EQ(d.try_draft(4, probe_pos, 4, out, 4, false), 2);
+        const std::vector<int32_t> probe_ok = {4, 100, 101};
+        d.observe(probe_pos, probe_ok.data(), 3);
+        d.on_commit(probe_pos, 3);
+        const std::vector<int32_t> rearm3 = {800, 1, 2, 3};
+        d.observe(static_cast<int>(d.size()), rearm3.data(), 4);
+        EXPECT_EQ(d.try_draft(4, static_cast<int>(d.size()), 4, out, 4, false), 4);
+    });
+    run_test("edit_copy_drafter_require_full_k_probe_recovery", []() {
+        ink::EditCopyDrafter d;
+        d.set_vocab_size(10000);
+        const std::vector<int32_t> seed = {
+            1, 2, 3, 4, 5, 6, 100, 101, 102, 103, 104, 105,
+            1, 2, 3, 4, 5
+        };
+        d.observe(0, seed.data(), static_cast<int>(seed.size()));
+        int32_t out[6] = {};
+        for (int s = 0; s < 3; ++s) {
+            const int pos = static_cast<int>(d.size());
+            EXPECT_EQ(d.try_draft(6, pos, 6, out, 6, true), 6);
+            const std::vector<int32_t> rej = {6, 100, 101, 102, 103, 104, 105};
+            d.observe(pos, rej.data(), 7);
+            d.on_commit(pos, 1);
+            const std::vector<int32_t> rearm = {700 + s, 1, 2, 3, 4, 5};
+            d.observe(static_cast<int>(d.size()), rearm.data(), 6);
+        }
+        for (int c = 0; c < ink::EditCopyDrafter::kCooldownTokens; ++c) {
+            const int pos = static_cast<int>(d.size());
+            EXPECT_EQ(d.try_draft(6, pos, 6, out, 6, true), 0);
+            int32_t tok = 500 + c;
+            d.observe(pos, &tok, 1);
+            d.on_commit(pos, 1);
+        }
+        const std::vector<int32_t> rearm2 = {799, 1, 2, 3, 4, 5};
+        d.observe(static_cast<int>(d.size()), rearm2.data(), 6);
+        const int probe_pos = static_cast<int>(d.size());
+        EXPECT_EQ(d.try_draft(6, probe_pos, 6, out, 6, true), 6);
+        const std::vector<int32_t> probe_ok = {6, 100, 101, 102, 103, 104, 105};
+        d.observe(probe_pos, probe_ok.data(), 7);
+        d.on_commit(probe_pos, 7);
+        const std::vector<int32_t> rearm3 = {800, 1, 2, 3, 4, 5};
+        d.observe(static_cast<int>(d.size()), rearm3.data(), 6);
+        EXPECT_EQ(d.try_draft(6, static_cast<int>(d.size()), 6, out, 6, true), 6);
+    });
+    run_test("edit_copy_drafter_vocab_bounds_and_discontinuous_observe", []() {
+        ink::EditCopyDrafter d;
+        d.set_vocab_size(50);
+        const std::vector<int32_t> toks = {1, 2, 3, 4, 60, 5, 6, 1, 2, 3};
+        d.observe(0, toks.data(), static_cast<int>(toks.size()));
+        int32_t out[4] = {};
+        EXPECT_EQ(d.try_draft(4, static_cast<int>(toks.size()), 4, out, 4, false), 0);
+        EXPECT_EQ(d.try_draft(-1, static_cast<int>(toks.size()), 4, out, 4, false), 0);
+        const int32_t jump_tok = 9;
+        d.observe(999, &jump_tok, 1);
+        EXPECT_EQ(d.size(), static_cast<size_t>(0));
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
