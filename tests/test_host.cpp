@@ -26880,6 +26880,55 @@ int main(int argc, char** argv) {
         int n_miss = ink::select_hybrid_suffix_draft(drafter, 999, (int)prompt.size(), 5, miss_drafts, 3);
         EXPECT_EQ(n_miss, 0);
     });
+    run_test("monotonic_latency_curve_removes_spike_inversion", []() {
+        double curve[8] = {24.0, 29.0, 34.7, 47.8, 50.9, 46.0, 50.0, 53.4};
+        ink::enforce_monotonic_latency_curve(curve, 8, 0.5);
+        for (int i = 1; i < 8; ++i) {
+            EXPECT_TRUE(curve[i] >= curve[i - 1] + 0.5 - 1e-9);
+        }
+        EXPECT_TRUE(curve[3] < curve[5]);
+        EXPECT_TRUE(curve[4] < curve[5]);
+
+        double flat_small[4] = {0.5, 0.5, 0.5, 0.5};
+        ink::enforce_monotonic_latency_curve(flat_small, 4, 0.5);
+        EXPECT_TRUE(flat_small[0] >= 0.5 - 1e-9);
+        for (int i = 1; i < 4; ++i) {
+            EXPECT_TRUE(flat_small[i] >= flat_small[i - 1] + 0.5 - 1e-9);
+        }
+    });
+    run_test("merge_suffix_into_tree_candidates_preserves_main_and_injects_branch", []() {
+        int32_t main_cand[8] = {100, 101, 102, 103, 104, 0, 0, 0};
+        float main_p[8] = {0.8f, 0.7f, 0.6f, 0.5f, 0.4f, 0.0f, 0.0f, 0.0f};
+        int32_t sib_cand[3][3] = {{200, 201, 202}, {300, 301, 302}, {400, 401, 0}};
+        float sib_p[5] = {0.75f, 0.15f, 0.05f, 0.70f, 0.15f};
+        int avail_b = 5;
+
+        const int32_t suf_diff[4] = {500, 501, 502, 503};
+        bool merged = ink::merge_suffix_into_tree_candidates(
+            main_cand, main_p, avail_b, sib_cand, sib_p, suf_diff, 4, 7);
+        EXPECT_TRUE(merged);
+        EXPECT_EQ(avail_b, 5);
+        EXPECT_EQ(main_cand[0], 100);
+        EXPECT_EQ(sib_cand[1][0], 500);
+        EXPECT_EQ(sib_cand[1][1], 501);
+        EXPECT_EQ(sib_cand[1][2], 502);
+        EXPECT_TRUE(sib_p[2] > 0.05f);
+
+        const int32_t suf_short[2] = {100, 999};
+        bool short_merged = ink::merge_suffix_into_tree_candidates(
+            main_cand, main_p, avail_b, sib_cand, sib_p, suf_short, 2, 7);
+        EXPECT_TRUE(!short_merged);
+        EXPECT_EQ(sib_cand[2][0], 400);
+
+        const int32_t suf_same[7] = {100, 101, 102, 103, 104, 105, 106};
+        bool extended = ink::merge_suffix_into_tree_candidates(
+            main_cand, main_p, avail_b, sib_cand, sib_p, suf_same, 7, 7);
+        EXPECT_TRUE(extended);
+        EXPECT_EQ(avail_b, 7);
+        EXPECT_EQ(main_cand[5], 105);
+        EXPECT_EQ(main_cand[6], 106);
+        EXPECT_TRUE(main_p[5] >= 0.7f);
+    });
     run_test("csa2_indexer_prefill_plan_dispatch", []() {
         auto p_dec = ink::plan_csa2_indexer_prefill(1u, 200000u, 200001u, 32u, 128u, 1u, 512u);
         EXPECT_TRUE(!p_dec.use_tiled);
@@ -36157,8 +36206,8 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(ink::elastic_batch_draft_k(F::Inkling2Mini, true, 8, 7, false, 2048) >= 1);
 
         EXPECT_EQ(ink::elastic_batch_draft_k(F::DeepSeekV41, false, 1, 7, false, 2048), 7);
-        EXPECT_EQ(ink::elastic_batch_draft_k(F::DeepSeekV41, false, 2, 7, false, 2048), 3);
-        EXPECT_EQ(ink::elastic_batch_draft_k(F::DeepSeekV41, false, 4, 7, false, 2048), 3);
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::DeepSeekV41, false, 2, 7, false, 2048), 4);
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::DeepSeekV41, false, 4, 7, false, 2048), 4);
         EXPECT_EQ(ink::elastic_batch_draft_k(F::DeepSeekV41, false, 8, 7, false, 2048), 2);
 
         EXPECT_EQ(ink::elastic_batch_draft_k(F::Ergo, false, 1, 5, false, 2048), 5);
@@ -36189,7 +36238,7 @@ int main(int argc, char** argv) {
 
         auto p_c4 = ctrl.plan_width(4, 7, 128, 4096, false, 2048);
         EXPECT_EQ(p_c4.mode, ink::ElasticDecodeMode::BatchElastic);
-        EXPECT_EQ(p_c4.width, 3);
+        EXPECT_EQ(p_c4.width, 4);
         EXPECT_TRUE(!p_c4.resumed_solo);
         ctrl.observe_spec_round(4, p_c4.width, 2, 3, 28.0);
         ctrl.observe_plain_step(4, 45.0);

@@ -12597,18 +12597,24 @@ int DeepSeekV41Model::select_draft_k_from_probs(const float* probs, int B, int s
     double slot_rate = 0.0;
     bool has_rate = impl_->dspark_cal.slot_rate(slot_id, slot_rate);
 
+    double est_ms[17] = {};
+    const int max_rows_lin = std::min(B + 1, 16);
+    for (int r = 1; r <= max_rows_lin; ++r) {
+        est_ms[r] = impl_->dspark_cal.latency_ewma.estimate_ms(
+            1, r, ctx_bucket, dspark_c1_linear_prior_round_ms(r, pruned, impl_->dspark.tp_sharded));
+    }
+    enforce_monotonic_latency_curve(est_ms + 1, max_rows_lin, 0.5);
+
     double surv = 1.0;
     double exp_toks = 1.0;
     int best_k = 0;
-    double c0 = impl_->dspark_cal.latency_ewma.estimate_ms(
-        1, 1, ctx_bucket, dspark_c1_linear_prior_round_ms(1, pruned, impl_->dspark.tp_sharded));
+    double c0 = est_ms[1];
     double best_obj = has_rate ? (exp_toks - slot_rate * c0) : (exp_toks / c0);
     for (int k = 1; k <= B; ++k) {
         double q = (double)impl_->dspark_cal.calibrate(k - 1, probs[k - 1]);
         surv *= q;
         exp_toks += surv;
-        double cost_ms = impl_->dspark_cal.latency_ewma.estimate_ms(
-            1, k + 1, ctx_bucket, dspark_c1_linear_prior_round_ms(k + 1, pruned, impl_->dspark.tp_sharded));
+        double cost_ms = est_ms[std::min(k + 1, max_rows_lin)];
         double obj = has_rate ? (exp_toks - slot_rate * cost_ms) : (exp_toks / cost_ms);
         if (obj > best_obj + 1e-6) {
             best_obj = obj;
@@ -12875,7 +12881,7 @@ ModelBackend::DraftTreePlan DeepSeekV41Model::select_draft_tree(
                 nodes[n_nodes++] = {ps, (uint8_t)(i == 0 ? 1u : 2u), (uint8_t)(s + 1)};
             }
         }
-        if (max_d >= 2 && qm[1] < 0.72 && sib_probs[3] > 1e-4f && sib_drafts[2][0] != main_drafts[1]) {
+        if (max_d >= 2 && qm[1] < 0.85 && sib_probs[3] > 1e-4f && sib_drafts[2][0] != main_drafts[1]) {
             double rem_p1 = std::max(0.0, 0.96 - qm[1]);
             double non_top1_p1 = std::max(1.0 - (double)sib_probs[3], 1e-4);
             double cond_miss_p1 = (1.0 - qm[1]) * std::clamp((double)sib_probs[4] / non_top1_p1, 0.0, 1.0);
@@ -12894,7 +12900,13 @@ ModelBackend::DraftTreePlan DeepSeekV41Model::select_draft_tree(
         return a.p > b.p;
     });
 
-    int max_rows = std::min(6, std::max(2, max_seq_len - anchor_pos));
+    int max_rows = std::min({8, std::max(1, max_batch_tokens), std::max(2, max_seq_len - anchor_pos)});
+    double tree_est_ms[9] = {};
+    for (int r = 1; r <= max_rows; ++r) {
+        double prior_ms = dspark_c1_tree_prior_round_ms(r, pruned, impl_->dspark.tp_sharded);
+        tree_est_ms[r] = impl_->dspark_cal.latency_ewma.estimate_ms(1, r, ctx_bucket, prior_ms);
+    }
+    enforce_monotonic_latency_curve(tree_est_ms + 1, max_rows, 0.5);
     double best_obj = -1e30;
     double e = 1.0;
     int dups = 0;
@@ -12919,8 +12931,7 @@ ModelBackend::DraftTreePlan DeepSeekV41Model::select_draft_tree(
             e += picked[m - 1].p;
             if (picked[m - 1].kind == 1u) ++dups;
         }
-        double prior_ms = dspark_c1_tree_prior_round_ms(m + 1, pruned, impl_->dspark.tp_sharded);
-        double base_ms = impl_->dspark_cal.latency_ewma.estimate_ms(1, m + 1, ctx_bucket, prior_ms);
+        double base_ms = tree_est_ms[m + 1];
         double ms = base_ms + dup_ms * (double)dups;
         double obj = has_rate ? (e - slot_rate * ms) : (e / ms);
         if (obj > best_obj + 1e-9) {

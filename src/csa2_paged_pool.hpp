@@ -284,4 +284,52 @@ inline int select_hybrid_suffix_draft(NgramSuffixDrafter& drafter,
     return n;
 }
 
+inline bool merge_suffix_into_tree_candidates(int32_t* main_cand,
+                                              float* main_p,
+                                              int& avail_b,
+                                              int32_t sib_cand[3][3],
+                                              float sib_p[5],
+                                              const int32_t* suf_drafts,
+                                              int n_suf,
+                                              int max_main_k = 7) {
+    if (!main_cand || !main_p || !suf_drafts || n_suf <= 0 || avail_b <= 0) return false;
+    const int cap_main = std::clamp(max_main_k, 1, 7);
+    int match_len = 0;
+    while (match_len < avail_b && match_len < n_suf && main_cand[match_len] == suf_drafts[match_len]) {
+        ++match_len;
+    }
+    if (match_len > 0) {
+        for (int j = 0; j < match_len; ++j) {
+            main_p[j] = std::max(main_p[j], 0.82f);
+        }
+        if (match_len == avail_b && n_suf > avail_b) {
+            const int new_b = std::min(n_suf, cap_main);
+            for (int j = avail_b; j < new_b; ++j) {
+                main_cand[j] = suf_drafts[j];
+                main_p[j] = (j == avail_b) ? 0.78f : 0.72f;
+            }
+            avail_b = new_b;
+            return true;
+        }
+        if (match_len == 1 && n_suf >= 3 && sib_cand && sib_p &&
+            avail_b >= 2 && suf_drafts[1] != main_cand[1]) {
+            sib_cand[2][0] = suf_drafts[1];
+            sib_cand[2][1] = suf_drafts[2];
+            sib_cand[2][2] = 0;
+            sib_p[3] = std::max(sib_p[3], 0.45f);
+            sib_p[4] = std::max(sib_p[4], 0.35f);
+            return true;
+        }
+        return match_len >= 2;
+    }
+    if (!sib_cand || !sib_p || n_suf < 3) return false;
+    const int slot = (sib_cand[0][0] == suf_drafts[0]) ? 0 : 1;
+    for (int j = 0; j < 3; ++j) {
+        sib_cand[slot][j] = suf_drafts[j];
+    }
+    sib_p[0] = std::max(sib_p[0], 0.40f);
+    sib_p[slot + 1] = std::max(sib_p[slot + 1], 0.28f);
+    return true;
+}
+
 }

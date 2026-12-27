@@ -560,6 +560,45 @@ private:
     std::unordered_map<uint64_t, double> ewma_ms_;
 };
 
+inline void enforce_monotonic_latency_curve(double* ms, int n, double min_step_ms = 0.5) {
+    if (!ms || n <= 1) return;
+    const double step = std::max(0.0, min_step_ms);
+    double floor_ms = ms[0];
+    for (int i = 1; i < n; ++i) {
+        if (ms[i] > 0.0 && (floor_ms <= 0.0 || ms[i] < floor_ms)) {
+            floor_ms = ms[i];
+        }
+    }
+    floor_ms = std::max(1e-3, floor_ms);
+    for (int i = 0; i < n; ++i) {
+        if (!(ms[i] > 0.0) || !std::isfinite(ms[i])) ms[i] = floor_ms;
+    }
+    for (int r = n - 1; r >= 1; --r) {
+        if (ms[r - 1] > ms[r] - step) {
+            int l = r - 1;
+            while (l > 0 && ms[l - 1] > ms[r] - step * static_cast<double>(r - l + 1)) {
+                --l;
+            }
+            if (l == 0) {
+                for (int j = r - 1; j >= 0; --j) {
+                    ms[j] = std::max(floor_ms, std::min(ms[j], ms[j + 1] - step));
+                }
+            } else {
+                const double span = static_cast<double>(r - (l - 1));
+                const double delta = std::max(step, (ms[r] - ms[l - 1]) / span);
+                for (int j = l; j < r; ++j) {
+                    ms[j] = ms[l - 1] + delta * static_cast<double>(j - (l - 1));
+                }
+            }
+        }
+    }
+    for (int i = 1; i < n; ++i) {
+        if (ms[i] < ms[i - 1] + step) {
+            ms[i] = ms[i - 1] + step;
+        }
+    }
+}
+
 inline double dspark_c1_tree_prior_round_ms(int total_rows, bool pruned, bool tp_sharded) {
     static constexpr double kPrunedMs[7] = {0.0, 27.3, 31.0, 34.5, 37.7, 40.6, 43.3};
     static constexpr double kExactMs[7]  = {0.0, 29.2, 33.6, 37.8, 41.2, 44.3, 47.0};

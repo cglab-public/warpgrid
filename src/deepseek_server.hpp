@@ -1445,14 +1445,17 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 auto t_round0 = std::chrono::steady_clock::now();
                 bool use_tree_c1 = (!is_df2 && use_conf_c1 && model_.supports_dspark_tree());
                 bool used_cached_draft = (c1_cached_req == r.get() && c1_cached_pos == r->pos && c1_cached_B > 0);
+                int32_t c1_suf_drafts[kMaxDraftTokens] = {};
+                int c1_suf_n = 0;
                 bool used_suffix_draft = false;
                 ModelBackend::DraftTreePlan tree{};
-                if (hybrid_suffix_enabled && !is_df2 && r->pos >= 3 && r->slot_id >= 0 && r->slot_id < (int)ngram_drafters.size()) {
+                if (!use_tree_c1 && hybrid_suffix_enabled && !is_df2 && r->pos >= 3 && r->slot_id >= 0 && r->slot_id < (int)ngram_drafters.size()) {
                     int suffix_max_k = std::min({7, model_.max_batch_tokens - 1, r->max_tokens - r->generated});
                     int n_suf = select_hybrid_suffix_draft(ngram_drafters[(size_t)r->slot_id], r->last_tok, r->pos, suffix_max_k, drafts, 2);
                     if (n_suf >= 3) {
                         used_suffix_draft = true;
-                        use_tree_c1 = false;
+                        c1_suf_n = n_suf;
+                        for (int j = 0; j < n_suf; ++j) c1_suf_drafts[j] = drafts[j];
                         cur_k = n_suf;
                         c1_cached_B = 0;
                         c1_cached_req = nullptr;
@@ -1490,10 +1493,36 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         avail_b = cur_k;
                         model_.draft_tokens_tree_candidates(r->last_tok, r->pos, avail_b, main_cand, main_p, sib_cand, sib_p, 0);
                     }
+                    int32_t suf_first_tok = -1;
+                    bool suf_on_main = false;
+                    if (hybrid_suffix_enabled && r->pos >= 3 && r->slot_id >= 0 && r->slot_id < (int)ngram_drafters.size()) {
+                        int suffix_max_k = std::min({7, model_.max_batch_tokens - 1, r->max_tokens - r->generated});
+                        int n_suf = select_hybrid_suffix_draft(ngram_drafters[(size_t)r->slot_id], r->last_tok, r->pos, suffix_max_k, c1_suf_drafts, 2);
+                        if (n_suf >= 2) {
+                            if (merge_suffix_into_tree_candidates(
+                                    main_cand, main_p, avail_b, sib_cand, sib_p, c1_suf_drafts, n_suf, suffix_max_k)) {
+                                c1_suf_n = n_suf;
+                                suf_first_tok = c1_suf_drafts[0];
+                                suf_on_main = (avail_b > 0 && main_cand[0] == c1_suf_drafts[0]);
+                            }
+                        }
+                    }
                     tree = model_.select_draft_tree(r->last_tok, r->pos, main_cand, main_p, avail_b,
                                                     sib_cand, sib_p, r->max_tokens - r->generated, 0);
                     cur_k = tree.k_main;
                     for (int j = 0; j < cur_k; ++j) drafts[j] = main_cand[j];
+                    if (suf_first_tok >= 0) {
+                        if (suf_on_main && cur_k > 0) {
+                            used_suffix_draft = true;
+                        } else {
+                            for (int s = 0; s < 2; ++s) {
+                                if (tree.len_sib[s] > 0 && tree.tokens[tree.sib_off[s]] == suf_first_tok) {
+                                    used_suffix_draft = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 } else {
                     if (used_cached_draft) {
                         int avail_b = std::min(c1_cached_B, cur_k);
@@ -1661,10 +1690,14 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     int32_t committed_toks[9];
                     committed_toks[0] = verify_in[0];
                     for (int j = 0; j < acc; ++j) committed_toks[j + 1] = accepted_toks[j];
-                    ngram_drafters[(size_t)r->slot_id].observe(r->pos, committed_toks, emitted);
                     if (used_suffix_draft) {
-                        ngram_drafters[(size_t)r->slot_id].on_commit(r->pos, emitted);
+                        int suf_acc = 0;
+                        while (suf_acc < acc && suf_acc < c1_suf_n && accepted_toks[suf_acc] == c1_suf_drafts[suf_acc]) {
+                            ++suf_acc;
+                        }
+                        ngram_drafters[(size_t)r->slot_id].on_commit(r->pos, suf_acc + 1);
                     }
+                    ngram_drafters[(size_t)r->slot_id].observe(r->pos, committed_toks, emitted);
                 }
                 if (slot_pc_info.enabled && r->images.empty()) {
                     int32_t committed_toks[8];
@@ -1777,6 +1810,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     }
                     using BClk = std::chrono::steady_clock;
                     auto t_batch_round0 = BClk::now();
+                    bool used_batch_suffix[kMaxBatchSlots] = {};
+                    int batch_suf_len[kMaxBatchSlots] = {};
+                    int32_t batch_suf_toks[kMaxBatchSlots][kMaxDraftTokens] = {};
                     int total_v_used = 0;
                     bool batch_chained = false;
                     if (any_sampled) {
@@ -1845,9 +1881,35 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         for (int b = 0; b < B; ++b) {
                             int rem = active[b]->max_tokens - active[b]->generated;
                             k_max[b] = std::min({draft_L, slot_elastic_k[b], std::max(0, rem - 1)});
-                            float prod = 1.0f;
                             for (int j = 0; j < draft_L; ++j) {
                                 drafts[b][j] = flat_drafts[b * draft_L + j];
+                            }
+                            if (hybrid_suffix_enabled && h_pos[b] >= 3 && h_slots[b] >= 0 && h_slots[b] < (int)ngram_drafters.size() && k_max[b] >= 2) {
+                                int32_t suf_b[kMaxDraftTokens] = {};
+                                int n_suf = select_hybrid_suffix_draft(ngram_drafters[(size_t)h_slots[b]], h_anchors[b], h_pos[b], k_max[b], suf_b, 2);
+                                if (n_suf >= 2) {
+                                    int match_b = 0;
+                                    while (match_b < n_suf && drafts[b][match_b] == suf_b[match_b]) ++match_b;
+                                    if (match_b >= 2) {
+                                        used_batch_suffix[b] = true;
+                                        batch_suf_len[b] = match_b;
+                                        for (int j = 0; j < match_b; ++j) {
+                                            batch_suf_toks[b][j] = suf_b[j];
+                                            flat_probs[b * draft_L + j] = std::max(flat_probs[b * draft_L + j], 0.85f);
+                                        }
+                                    } else if (n_suf >= 4 && flat_probs[b * draft_L] < 0.50f) {
+                                        used_batch_suffix[b] = true;
+                                        batch_suf_len[b] = n_suf;
+                                        for (int j = 0; j < n_suf; ++j) {
+                                            batch_suf_toks[b][j] = suf_b[j];
+                                            drafts[b][j] = suf_b[j];
+                                            flat_probs[b * draft_L + j] = (j < 2) ? 0.82f : 0.72f;
+                                        }
+                                    }
+                                }
+                            }
+                            float prod = 1.0f;
+                            for (int j = 0; j < draft_L; ++j) {
                                 prod *= std::clamp(model_.calibrate_dspark_prob(j, flat_probs[b * draft_L + j]), 0.0f, 1.0f);
                                 surv[b][j] = prod;
                             }
@@ -1891,7 +1953,10 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 }
                             }
                         }
-                        for (int b = 0; b < B; ++b) k_alloc[b] = best_k_alloc[b];
+                        for (int b = 0; b < B; ++b) {
+                            k_alloc[b] = best_k_alloc[b];
+                            if (k_alloc[b] <= 0) used_batch_suffix[b] = false;
+                        }
                         int off = 0;
                         for (int b = 0; b < B; ++b) {
                             h_offs[b] = off;
@@ -2016,6 +2081,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             slot_pc.record_tokens(r->slot_id, r->pos, committed_toks, emitted, r->pos + L_b);
                         }
                         if (r->slot_id >= 0 && r->slot_id < (int)ngram_drafters.size()) {
+                            if (used_batch_suffix[b]) {
+                                int suf_acc = 0;
+                                while (suf_acc < acc && suf_acc < batch_suf_len[b] && drafts[b][suf_acc] == batch_suf_toks[b][suf_acc]) {
+                                    ++suf_acc;
+                                }
+                                ngram_drafters[(size_t)r->slot_id].on_commit(r->pos, suf_acc + 1);
+                            }
                             ngram_drafters[(size_t)r->slot_id].observe(r->pos, committed_toks, emitted);
                         }
                         r->pos += emitted;

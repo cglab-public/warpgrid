@@ -8240,7 +8240,7 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
             return;
         }
         if (T <= 32u && (N_max / 128u) <= 24u && (K / 16u) >= 64u) {
-            uint32_t sk = (T <= 3u) ? 4u : ((T <= 10u) ? 2u : 1u);
+            uint32_t sk = (T <= 3u) ? 4u : ((T <= 12u) ? 2u : 1u);
             size_t sk_stride = (size_t)total_slots * N_max;
             float* sk_buf = moe_splitk_scratch().ensure(2u * (size_t)sk * sk_stride);
             float* sk_g = sk_buf;
@@ -9672,7 +9672,7 @@ void launch_exl3_moe_down_accum(const float* act,
             }
         }
         if (T <= 32u) {
-            uint32_t sk = (T <= 10u && (K / 16u) >= 64u && (odd_K == 0u || (odd_K / 16u) >= 64u)) ? 2u : 1u;
+            uint32_t sk = (T <= 12u && (K / 16u) >= 64u && (odd_K == 0u || (odd_K / 16u) >= 64u)) ? 2u : 1u;
             bool use_folded = (parity == nullptr && folded_shexp != nullptr && act_is_f16_xh);
             dim3 grid(n_blocks, max_act + (use_folded ? 1u : 0u), sk);
             if (use_folded) {

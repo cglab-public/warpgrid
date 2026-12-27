@@ -469,8 +469,8 @@ inline ElasticDecodePolicy elastic_policy_for(
         case ElasticModelFamily::DeepSeekV41:
             p.max_solo_k = 7;
             p.initial_solo_k = 5;
-            p.max_batch_k_c2 = 3;
-            p.max_batch_k_c4 = 3;
+            p.max_batch_k_c2 = 4;
+            p.max_batch_k_c4 = 4;
             p.max_batch_k_hi = 2;
             p.max_batch_spec_b = 16;
             p.max_total_verify_rows = kMaxPackedVerifyRows;
