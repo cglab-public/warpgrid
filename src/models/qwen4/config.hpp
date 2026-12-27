@@ -222,4 +222,21 @@ struct Qwen4Config {
     }
 };
 
+inline constexpr bool qwen4_rocm_verify_graph_eligible(
+    bool use_cuda_graph, bool profile_stages, int L, bool has_verify_snaps,
+    bool is_fitq_model, int fitq_ple_count) {
+    return use_cuda_graph && !profile_stages && L >= 2 && L <= 8 &&
+           has_verify_snaps && (!is_fitq_model || fitq_ple_count <= 1);
+}
+
+inline constexpr bool qwen4_rocm_use_grouped_wmma_moe(
+    int T, int D, int inter, bool is_gfx11_wmma, bool is_fitq, bool is_cold, int min_t) {
+    return is_gfx11_wmma && !is_fitq && !is_cold && min_t > 0 && T >= min_t &&
+           D > 0 && inter > 0 && (D % 128) == 0 && (inter % 128) == 0;
+}
+
+inline constexpr bool qwen4_rocm_df2_use_nvfp4(bool fast_fp8, bool draft_nvfp4) {
+    return fast_fp8 || draft_nvfp4;
+}
+
 } // namespace ink

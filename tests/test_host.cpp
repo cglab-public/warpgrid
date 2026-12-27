@@ -35163,6 +35163,32 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(std::fabs(sp.top_p - 0.95f) <= 1e-6f);
         EXPECT_EQ(sp.top_k, 64);
     });
+    run_test("qwen4_rocm_strix_verify_graph_wmma_and_df2_dispatch", []() {
+        EXPECT_TRUE(ink::qwen4_rocm_verify_graph_eligible(true, false, 4, true, false, 0));
+        EXPECT_TRUE(ink::qwen4_rocm_verify_graph_eligible(true, false, 4, true, true, 0));
+        EXPECT_TRUE(ink::qwen4_rocm_verify_graph_eligible(true, false, 4, true, true, 1));
+        EXPECT_TRUE(!ink::qwen4_rocm_verify_graph_eligible(true, false, 4, true, true, 2));
+        EXPECT_TRUE(!ink::qwen4_rocm_verify_graph_eligible(false, false, 4, true, false, 0));
+        EXPECT_TRUE(!ink::qwen4_rocm_verify_graph_eligible(true, true, 4, true, false, 0));
+        EXPECT_TRUE(!ink::qwen4_rocm_verify_graph_eligible(true, false, 1, true, false, 0));
+        EXPECT_TRUE(!ink::qwen4_rocm_verify_graph_eligible(true, false, 9, true, false, 0));
+        EXPECT_TRUE(!ink::qwen4_rocm_verify_graph_eligible(true, false, 4, false, false, 0));
+
+        EXPECT_TRUE(!ink::qwen4_rocm_use_grouped_wmma_moe(1, 2048, 512, true, false, false, 4));
+        EXPECT_TRUE(!ink::qwen4_rocm_use_grouped_wmma_moe(3, 2048, 512, true, false, false, 4));
+        EXPECT_TRUE(ink::qwen4_rocm_use_grouped_wmma_moe(4, 2048, 512, true, false, false, 4));
+        EXPECT_TRUE(ink::qwen4_rocm_use_grouped_wmma_moe(8, 2048, 512, true, false, false, 4));
+        EXPECT_TRUE(!ink::qwen4_rocm_use_grouped_wmma_moe(8, 2048, 512, false, false, false, 4));
+        EXPECT_TRUE(!ink::qwen4_rocm_use_grouped_wmma_moe(8, 2048, 512, true, true, false, 4));
+        EXPECT_TRUE(!ink::qwen4_rocm_use_grouped_wmma_moe(8, 2048, 512, true, false, true, 4));
+        EXPECT_TRUE(!ink::qwen4_rocm_use_grouped_wmma_moe(8, 2000, 512, true, false, false, 4));
+        EXPECT_TRUE(!ink::qwen4_rocm_use_grouped_wmma_moe(8, 2048, 400, true, false, false, 4));
+
+        EXPECT_TRUE(!ink::qwen4_rocm_df2_use_nvfp4(false, false));
+        EXPECT_TRUE(ink::qwen4_rocm_df2_use_nvfp4(true, false));
+        EXPECT_TRUE(ink::qwen4_rocm_df2_use_nvfp4(false, true));
+        EXPECT_TRUE(ink::qwen4_rocm_df2_use_nvfp4(true, true));
+    });
     run_test("nemochonk_metal_df2_async_rollback_and_gpu_select_helpers", []() {
         EXPECT_TRUE(ink::nemochonk_df2_can_gpu_select_path(3, 256, 32, nullptr));
         ink::DFlash2SelectParams sp{};

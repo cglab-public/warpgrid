@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <unordered_map>
 #include <random>
 #include <string>
@@ -266,6 +267,8 @@ public:
 
     const __hip_bfloat16* target_embed_w = nullptr;
     const __hip_bfloat16* target_unembed_w = nullptr;
+    const uint8_t* target_fitq_embed_u8 = nullptr;
+    const uint16_t* target_fitq_embed_scale = nullptr;
 
     int num_layers = 5;
     int hidden_size = 2048;
@@ -328,6 +331,7 @@ public:
     int32_t*        d_anchor_tok = nullptr;
     int32_t*        d_anchor_pos = nullptr;
     int32_t*        d_draft_tok = nullptr;
+    int32_t*        d_embed_tok_buf = nullptr;
     bool            use_hip_graph = true;
     std::vector<std::vector<hipGraphExec_t>> draft_graphs; // [max_slots][9]
 
@@ -344,7 +348,10 @@ public:
               int max_ctx_chunk,
               int n_slots,
               const std::string& tokenizer_json_path,
-              bool fast_nvfp4);
+              bool fast_nvfp4,
+              const uint8_t* fitq_embed_u8 = nullptr,
+              const uint16_t* fitq_embed_scale = nullptr,
+              std::function<void(const int32_t*, int, __hip_bfloat16*)> gather_unembed_fn = {});
 
     void store_context_kv(const __hip_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
@@ -499,7 +506,9 @@ public:
     std::vector<NgramSuffixDrafter> ngram_drafters;
     std::vector<bool> slot_last_draft_ngram;
     bool fast_fp8 = false;
+    bool draft_nvfp4 = false;
     bool batch_spec_enabled = true;
+    int fitq_ple_count = 0;
 
     // Dimensions (single-GPU ROCm)
     int lin_kh_loc = 16;

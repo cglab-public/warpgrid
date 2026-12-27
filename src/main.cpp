@@ -3112,6 +3112,7 @@ int main(int argc, char** argv) {
             }
             qmodel.spec_ngram = spec_ngram;
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
+            qmodel.draft_nvfp4 = draft_nvfp4;
             qmodel.vram_budget_gb = vram_budget_gb;
             qmodel.ram_budget_gb = ram_budget_gb;
             qmodel.hicache_ram_gb = hicache_ram_gb;

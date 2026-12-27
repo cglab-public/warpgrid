@@ -45,9 +45,10 @@ fi
 
 case "${MODE}" in
     lossless) ;;
+    draft-nvfp4) ARGS+=(--draft-nvfp4) ;;
     fast-fp8) ARGS+=(--fast-fp8) ;;
     *)
-        echo "Error: unknown MODE='${MODE}' (expected: lossless | fast-fp8)" >&2
+        echo "Error: unknown MODE='${MODE}' (expected: lossless | draft-nvfp4 | fast-fp8)" >&2
         exit 1
         ;;
 esac

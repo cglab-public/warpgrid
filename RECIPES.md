@@ -33,6 +33,7 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
   - [`Inkling-2-Mini` (`RTX PRO 6000`)](#inkling-2-mini-rtx-pro-6000)
 - [3. ROCm — AMD Strix Halo (`gfx1151`, ROCm 7.2, 96–128 GB Unified Memory)](#3-rocm--amd-strix-halo-gfx1151-rocm-72-96128-gb-unified-memory)
   - [`Hy4.1-flash-FITQ2` (`Strix Halo`, DFly2.1 `k=4`)](#hy41-flash-fitq2-strix-halo-dfly21-k4)
+  - [`Qwen4-35B-A3B-NVFP4` (`Strix Halo`)](#qwen4-35b-a3b-nvfp4-strix-halo)
   - [`Qwen4-35B-A3B-FP8` (`Strix Halo`)](#qwen4-35b-a3b-fp8-strix-halo)
   - [`Qwen4-35B-A3B-FITQ2` (`Strix Halo`)](#qwen4-35b-a3b-fitq2-strix-halo)
   - [`NemoChonk-Nano-95B` (`Strix Halo` — MXFP4 + DFlash2 & EXL3 3.12 bpw)](#nemochonk-nano-95b-strix-halo--mxfp4--dflash2--exl3-312-bpw)
@@ -72,7 +73,7 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
 | **1× NVIDIA DGX Spark (`TP=1`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark.sh`](recipes/qwen4/dgx-spark.sh) (`NVFP4`)<br>[`recipes/qwen4/fp8-dgx-spark.sh`](recipes/qwen4/fp8-dgx-spark.sh) (`FP8`)<br>[`recipes/qwen4/fitq2-dgx-spark.sh`](recipes/qwen4/fitq2-dgx-spark.sh) (`FITQ2-2.75bpw`, `262K`) | [`recipes/nemochonk/nano-dgx-spark.sh`](recipes/nemochonk/nano-dgx-spark.sh) (`Nano 95B`) | [`recipes/muse-glimmer/dgx-spark.sh`](recipes/muse-glimmer/dgx-spark.sh) | [`recipes/inkling/dgx-spark.sh`](recipes/inkling/dgx-spark.sh) | — | [`recipes/hy41-flash/dgx-spark-fitq2.sh`](recipes/hy41-flash/dgx-spark-fitq2.sh) (`Hy4.1-flash-FITQ2-3.05bpw`, `DFly2.1 k=3`, `4×262K` + Vision) |
 | **2× NVIDIA DGX Spark (`TP=2`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) | [`recipes/nemochonk/flash-422b-exl3-dgx-spark-tp2.sh`](recipes/nemochonk/flash-422b-exl3-dgx-spark-tp2.sh) (`Flash 422B EXL3`, 100% resident)<br>[`recipes/nemochonk/flash-422b-fitq2-dgx-spark-tp2.sh`](recipes/nemochonk/flash-422b-fitq2-dgx-spark-tp2.sh) (`Flash 422B FITQ2-3.5bpw`, `262K`) | — | [`recipes/inkling/dgx-spark-tp2.sh`](recipes/inkling/dgx-spark-tp2.sh) | [`recipes/deepseek/dgx-spark-tp2.sh`](recipes/deepseek/dgx-spark-tp2.sh) (`1017`)<br>[`recipes/deepseek/dgx-spark-1214-tp2.sh`](recipes/deepseek/dgx-spark-1214-tp2.sh) (`1214`, `COLD_MOE_PCT=0` + Paged CSA2 `8×262K`) | [`recipes/hy41-flash/dgx-spark-tp2.sh`](recipes/hy41-flash/dgx-spark-tp2.sh) (`Hy4.1-flash-INT4`, `DFly2.1 k=5`, `4×262K` SWA-ring + FP8 KV)<br>[`recipes/glm54/dgx-spark-tp2.sh`](recipes/glm54/dgx-spark-tp2.sh) (`GLM-5.4 EXL3-2.25bpw`, `262K`) |
 | **NVIDIA RTX PRO 6000 Blackwell** | CUDA `sm_120a` (`make -j ARCH=sm_120a`) | [`recipes/qwen4/rtx-pro-6000.sh`](recipes/qwen4/rtx-pro-6000.sh) | — | — | [`recipes/inkling/rtx-pro-6000.sh`](recipes/inkling/rtx-pro-6000.sh) | — | — |
-| **AMD Strix Halo (`gfx1151`)** | ROCm 7.2 (`make -j ROCM=1 ROCM_ARCH=gfx1151`) | [`recipes/qwen4/fp8-strix-halo-rocm.sh`](recipes/qwen4/fp8-strix-halo-rocm.sh) (`FP8`)<br>[`recipes/qwen4/fitq2-strix-halo-rocm.sh`](recipes/qwen4/fitq2-strix-halo-rocm.sh) (`FITQ2-3bpw`, `262K`) | [`recipes/nemochonk/nano-strix-halo-rocm.sh`](recipes/nemochonk/nano-strix-halo-rocm.sh) (`Nano 95B` / `EXL3`)<br>[`recipes/nemochonk/flash-422b-strix-halo-cold-moe.sh`](recipes/nemochonk/flash-422b-strix-halo-cold-moe.sh) (`Flash 422B` Cold-MoE) | [`recipes/muse-glimmer/strix-halo-rocm.sh`](recipes/muse-glimmer/strix-halo-rocm.sh) | — | — | [`recipes/hy41-flash/fitq2-strix-halo-rocm.sh`](recipes/hy41-flash/fitq2-strix-halo-rocm.sh) (`Hy4.1-flash-FITQ2-3.05bpw`, `DFly2.1 k=4`, `4×262K` + Vision) |
+| **AMD Strix Halo (`gfx1151`)** | ROCm 7.2 (`make -j ROCM=1 ROCM_ARCH=gfx1151`) | [`recipes/qwen4/nvfp4-strix-halo-rocm.sh`](recipes/qwen4/nvfp4-strix-halo-rocm.sh) (`NVFP4`, `262K`)<br>[`recipes/qwen4/fp8-strix-halo-rocm.sh`](recipes/qwen4/fp8-strix-halo-rocm.sh) (`FP8`, `263K`)<br>[`recipes/qwen4/fitq2-strix-halo-rocm.sh`](recipes/qwen4/fitq2-strix-halo-rocm.sh) (`FITQ2-3bpw`, `262K`) | [`recipes/nemochonk/nano-strix-halo-rocm.sh`](recipes/nemochonk/nano-strix-halo-rocm.sh) (`Nano 95B` / `EXL3`)<br>[`recipes/nemochonk/flash-422b-strix-halo-cold-moe.sh`](recipes/nemochonk/flash-422b-strix-halo-cold-moe.sh) (`Flash 422B` Cold-MoE) | [`recipes/muse-glimmer/strix-halo-rocm.sh`](recipes/muse-glimmer/strix-halo-rocm.sh) | — | — | [`recipes/hy41-flash/fitq2-strix-halo-rocm.sh`](recipes/hy41-flash/fitq2-strix-halo-rocm.sh) (`Hy4.1-flash-FITQ2-3.05bpw`, `DFly2.1 k=4`, `4×262K` + Vision) |
 | **AMD Instinct MI350X** | ROCm/HIP (`make -j ROCM=1 ROCM_ARCH=gfx950`) | [`recipes/qwen4/mi350x-rocm.sh`](recipes/qwen4/mi350x-rocm.sh) | — | — | [`recipes/inkling/mi350x-rocm.sh`](recipes/inkling/mi350x-rocm.sh) | — | — |
 | **Apple M5 Max 128 GB** | Metal 4 (`make -j`) | [`recipes/qwen4/m5max-128gb.sh`](recipes/qwen4/m5max-128gb.sh) (`NVFP4`)<br>[`recipes/qwen4/fp8-m5max-128gb.sh`](recipes/qwen4/fp8-m5max-128gb.sh) (`FP8`)<br>[`recipes/qwen4/fitq2-m5max-128gb.sh`](recipes/qwen4/fitq2-m5max-128gb.sh) (`FITQ2-3bpw`, `262K`) | [`recipes/nemochonk/nano-m5max-128gb.sh`](recipes/nemochonk/nano-m5max-128gb.sh) (`Nano 95B`)<br>[`recipes/nemochonk/flash-422b-m5max-cold-moe.sh`](recipes/nemochonk/flash-422b-m5max-cold-moe.sh) (`Flash 422B` Cold-MoE) | [`recipes/muse-glimmer/m5max-128gb.sh`](recipes/muse-glimmer/m5max-128gb.sh) | [`recipes/inkling/m5max-128gb.sh`](recipes/inkling/m5max-128gb.sh) | — | [`recipes/hy41-flash/fitq2-m5max-128gb.sh`](recipes/hy41-flash/fitq2-m5max-128gb.sh) (`Hy4.1-flash-FITQ2-3.05bpw`, `DFly2.1 k=3`, `4×262K` + Vision) |
 | **Apple M4 Mac mini 16 GB** | Metal (`make -j`) | [`recipes/qwen4/macmini-16gb-q3.sh`](recipes/qwen4/macmini-16gb-q3.sh) (**recommended `Q3_G32`**)<br>[`recipes/qwen4/macmini-16gb-native.sh`](recipes/qwen4/macmini-16gb-native.sh) (native NVFP4)<br>[`recipes/qwen4/macmini-16gb-q2.sh`](recipes/qwen4/macmini-16gb-q2.sh) (100% RAM Q2) | — | — | [`recipes/inkling/macmini-16gb-q3.sh`](recipes/inkling/macmini-16gb-q3.sh) (`Q3` + `--kv-int4`) | — | — |
@@ -424,28 +425,45 @@ Build:
 make -j ROCM=1 ROCM_ARCH=gfx1151
 ```
 
+### `Qwen4-35B-A3B-NVFP4` (`Strix Halo`)
+
+```bash
+# Lossless NVFP4 default + DFlash2 (--draft-k 3, 4x262K ctx); opt-in MODE=draft-nvfp4 (lossless target) | MODE=fast-fp8
+./recipes/qwen4/nvfp4-strix-halo-rocm.sh
+MODE=draft-nvfp4 ./recipes/qwen4/nvfp4-strix-halo-rocm.sh
+MODE=fast-fp8 ./recipes/qwen4/nvfp4-strix-halo-rocm.sh
+```
+
+| Mode & Exact Flags (`gfx1151`, ROCm 7.2, `4 × 262K`) | `c=1` Greedy Avg (`code` / `math` / `prose`) | `c=1` Sampled Avg | `c=4` Aggregate |
+|---|---|---|---|
+| **Lossless `k=0` (no spec)** | **`35.06 tok/s`** (`35.1` / `35.1` / `35.0`) | `35.66 tok/s` | **`88.95 tok/s`** |
+| **Lossless `--dflash2 --draft-k 3` / `5`** | **`60.48–61.37 tok/s`** (`57.2` / `80.0` / `52.0`) | `62.48–63.28 tok/s` | `65.68–69.92 tok/s` |
+| **Opt-in `--fast-fp8 --dflash2`** (`k=3` / `5` / `7`, lossy) | **`74.13 tok/s`** (`66.2` / `94.3` / `64.1`, `99.04` math `--bench`) | **`72.88–80.17 tok/s`** | `66.36–68.37 tok/s` |
+
 ### `Qwen4-35B-A3B-FP8` (`Strix Halo`)
 
 ```bash
-# Lossless FP8_B128 default + DFlash2 (--draft-k 3, 263K ctx); opt-in MODE=fast-fp8
+# Lossless FP8_B128 default + DFlash2 (--draft-k 3, 4x263K ctx); opt-in MODE=draft-nvfp4 (lossless target) | MODE=fast-fp8
 ./recipes/qwen4/fp8-strix-halo-rocm.sh
+MODE=draft-nvfp4 ./recipes/qwen4/fp8-strix-halo-rocm.sh
 MODE=fast-fp8 ./recipes/qwen4/fp8-strix-halo-rocm.sh
 ```
 
-| Mode & Exact Flags (`gfx1151`, ROCm 7.2, `--max-seq-len 263000`) | `c=1` Decode | Live `21–22K` Context | Prefill (`1024`-tok) |
-|---|---:|---|---:|
-| **Lossless `k=0` (no spec)** | **`36.19 tok/s`** | — | **`1,356.5 tok/s`** |
-| **Lossless `--dflash2 --draft-k 3`** | **`60.44–76.99 tok/s`** (`mean_a=3.04–3.66`) | **`42.16–44.48 tok/s`** (`1,121 tok/s` 17K prefill) | `1,356.5 tok/s` |
-| **Opt-in `--fast-fp8`** *(lossy)* | **`55.00 tok/s`** (`k=0`) / **`69.4–88.9 tok/s`** (`--dflash2`) | — | — |
+| Mode & Exact Flags (`gfx1151`, ROCm 7.2, `4 × 263K`) | `c=1` Decode (code / math / prose avg) | `c=1` Sampled Avg | `c=4` Aggregate |
+|---|---|---|---|
+| **Lossless `k=0` (no spec)** | **`33.62–36.19 tok/s`** | `34.23 tok/s` | **`75.45 tok/s`** |
+| **Lossless `--dflash2 --draft-k 3`** (+ `--draft-nvfp4`) | **`50.02–51.22 tok/s`** (`44.7` / `67.8` / `41.2`, up to `76.99` `--bench`) | **`53.14–56.47 tok/s`** | **`59.43–60.14 tok/s`** (dedup `+14%`) |
+| **Opt-in `--fast-fp8 --dflash2`** (`k=3` / `5`, lossy) | **`62.96–64.92 tok/s`** (`62.0` / `84.0` / `53.1`, `98.16` `k=7` math `--bench`) | **`61.15–63.52 tok/s`** | **`56.87–57.13 tok/s`** |
 
 ### `Qwen4-35B-A3B-FITQ2` (`Strix Halo`)
 
 ```bash
-# FITQ2-3bpw, 262K context default (--max-seq 262144); opt-in MODE=fast-fp8
+# FITQ2-3bpw, 4x262K context default (--max-seq 262144) + DFlash2 (--draft-k 5); opt-in MODE=draft-nvfp4 | MODE=fast-fp8
 ./recipes/qwen4/fitq2-strix-halo-rocm.sh
+MODE=draft-nvfp4 ./recipes/qwen4/fitq2-strix-halo-rocm.sh
 ```
 
-**Measured (`AMD Strix Halo 128 GB`, ROCm `gfx1151`, `FITQ2-3bpw`, `--max-seq 262144`):** **`45.10 tok/s`** decode / **`1,166 tok/s`** prefill.
+**Measured (`AMD Strix Halo 128 GB`, ROCm `gfx1151`, `FITQ2-3bpw`, `4 × 262K`):** **`43.31–45.10 tok/s`** `k=0` (`c=4` **`49.43 tok/s`**), **`44.45–45.78 tok/s`** avg with `--dflash2 --draft-k 5..7` (**`55.14–59.62 tok/s`** math, exact greedy parity vs `k=0`) / **`1,166 tok/s`** prefill.
 
 ### `Hy4.1-flash-FITQ2` (`Strix Halo`, DFly2.1 `k=4`)
 

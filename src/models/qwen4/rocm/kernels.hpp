@@ -832,4 +832,47 @@ void launch_qwen4_dense_attn_batch_fp8(
     float* d_split_buf = nullptr, int split_cap_ts = 0,
     uint8_t* out_fp8 = nullptr);
 
+bool q4_rocm_is_gfx11_wmma();
+
+void launch_qwen4_moe_dedup_nvfp4(
+    const __hip_bfloat16* x,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w_gate, const uint8_t* w_gate_sc, const float* w_gate_gs,
+    const uint8_t* w_up,   const uint8_t* w_up_sc,   const float* w_up_gs,
+    const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
+    const __hip_bfloat16* sh_w_gate, const __hip_bfloat16* sh_w_up,
+    const __hip_bfloat16* sh_w_down, const __hip_bfloat16* sh_w_glogit,
+    int32_t* d_plan_buf, __hip_bfloat16* act_buf, __hip_bfloat16* sh_act_buf,
+    __hip_bfloat16* sh_glogit_buf, float* d_out_f32, __hip_bfloat16* out_or_null,
+    __hip_bfloat16* hyper_inout, const __hip_bfloat16* hc_inj_logits, int hc_count,
+    int T, int E, int D, int inter, int sh_inter, int K, hipStream_t stream,
+    int e_start = 0, int e_count = -1,
+    const uint8_t* sh_w_gate_fp4 = nullptr, const uint8_t* sh_w_gate_sc = nullptr, float sh_w_gate_gs = 1.0f,
+    const uint8_t* sh_w_up_fp4 = nullptr, const uint8_t* sh_w_up_sc = nullptr, float sh_w_up_gs = 1.0f,
+    const uint8_t* sh_w_down_fp4 = nullptr, const uint8_t* sh_w_down_sc = nullptr, float sh_w_down_gs = 1.0f);
+
+void launch_qwen4_moe_dedup_fp8(
+    const __hip_bfloat16* x,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w_gate, const float* w_gate_sc,
+    const uint8_t* w_up,   const float* w_up_sc,
+    const uint8_t* w_down, const float* w_down_sc,
+    const __hip_bfloat16* sh_w_gate, const __hip_bfloat16* sh_w_up,
+    const __hip_bfloat16* sh_w_down, const __hip_bfloat16* sh_w_glogit,
+    int32_t* d_plan_buf, __hip_bfloat16* act_buf, __hip_bfloat16* sh_act_buf,
+    __hip_bfloat16* sh_glogit_buf, float* d_out_f32, __hip_bfloat16* out_or_null,
+    __hip_bfloat16* hyper_inout, const __hip_bfloat16* hc_inj_logits, int hc_count,
+    int T, int E, int D, int inter, int sh_inter, int K, hipStream_t stream,
+    int e_start = 0, int e_count = -1,
+    const uint8_t* sh_w_gate_fp4 = nullptr, const uint8_t* sh_w_gate_sc = nullptr, float sh_w_gate_gs = 1.0f,
+    const uint8_t* sh_w_up_fp4 = nullptr, const uint8_t* sh_w_up_sc = nullptr, float sh_w_up_gs = 1.0f,
+    const uint8_t* sh_w_down_fp4 = nullptr, const uint8_t* sh_w_down_sc = nullptr, float sh_w_down_gs = 1.0f);
+
+void launch_qwen4_df2_fill_embed_ids(
+    const int32_t* d_anchor_tok, int32_t mask_id, int32_t* d_out_ids, int B, hipStream_t stream);
+
+void launch_qwen4_gather_transpose_cols(
+    const __hip_bfloat16* src_wt, const int32_t* row_map, __hip_bfloat16* dst,
+    int num_rows, int vocab_size, int D, int k_off, int k_len, hipStream_t stream);
+
 } // namespace ink

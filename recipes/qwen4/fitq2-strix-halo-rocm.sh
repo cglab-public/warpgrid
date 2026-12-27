@@ -4,7 +4,7 @@ set -euo pipefail
 WARPGRID_BIN="${WARPGRID_BIN:-./warpgrid}"
 MODEL_DIR="${MODEL_DIR:-./Qwen4-35B-A3B-FITQ2-3bpw}"
 DFLASH2_DIR="${DFLASH2_DIR:-./Qwen4-35B-A3B-Dflash2}"
-DRAFT_K="${DRAFT_K:-3}"
+DRAFT_K="${DRAFT_K:-5}"
 PORT="${PORT:-8888}"
 MAX_SLOTS="${MAX_SLOTS:-4}"
 MAX_SEQ="${MAX_SEQ:-${MAX_SEQ_LEN:-262144}}"
@@ -45,9 +45,10 @@ fi
 
 case "${MODE}" in
     lossless) ;;
+    draft-nvfp4) ARGS+=(--draft-nvfp4) ;;
     fast-fp8) ARGS+=(--fast-fp8) ;;
     *)
-        echo "Error: unknown MODE='${MODE}' (expected: lossless | fast-fp8)" >&2
+        echo "Error: unknown MODE='${MODE}' (expected: lossless | draft-nvfp4 | fast-fp8)" >&2
         exit 1
         ;;
 esac

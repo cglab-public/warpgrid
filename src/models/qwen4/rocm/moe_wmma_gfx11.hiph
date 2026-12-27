@@ -392,7 +392,7 @@ __global__ __launch_bounds__(256) void qwen4_moe_packed_wmma_gfx1100_kernel(
     __hip_bfloat16* __restrict__ output, int K, int N) {
 #if Q4_IS_RDNA_WMMA
 #if !defined(__gfx1100__)
-    if constexpr (BM != 32) return;
+    if constexpr (BM != 16 && BM != 32) return;
 #endif
     const int tile = blockIdx.y;
     if (tile >= *num_tiles) return;
@@ -402,27 +402,37 @@ __global__ __launch_bounds__(256) void qwen4_moe_packed_wmma_gfx1100_kernel(
     const size_t base = ((size_t)e * N + col) * (K / 16);
     const float gs = w.global_scale[e];
     const float us = GateUp ? up.global_scale[e] : 0.f;
-    static_assert(BM == 32 || BM == 64);
+    static_assert(BM == 16 || BM == 32 || BM == 64);
     constexpr int fragments = BM / 16;
     q4_f32x8_t acc[fragments][2] = {}, acc_up[fragments][2] = {};
 
-    // 256 lanes load one or two uint4s each, staging four consecutive K groups in
-    // two barriers. One padding vector avoids a 128-byte LDS row stride.
-    // Replicate the last valid input for padding. Its outputs are discarded.
     __shared__ uint4 x[BM][9];
     const uint4* row = reinterpret_cast<const uint4*>(input + (size_t)start * K);
     for (int g = 0; g < K / 16; g += 4) {
-        uint4 data[BM / 32];
-        #pragma unroll
-        for (int i = 0; i < BM / 32; ++i)
-            data[i] = row[q4_min(i * 32 + (tid >> 3), len - 1) * (K / 8) + g * 2 + (tid & 7)];
+        constexpr int load_iters = (BM >= 32) ? (BM / 32) : 1;
+        uint4 data[load_iters];
+        if constexpr (BM == 16) {
+            if (tid < 128) {
+                data[0] = row[q4_min(tid >> 3, len - 1) * (K / 8) + g * 2 + (tid & 7)];
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < load_iters; ++i)
+                data[i] = row[q4_min(i * 32 + (tid >> 3), len - 1) * (K / 8) + g * 2 + (tid & 7)];
+        }
         const auto weights = w.load(base + g);
         Q4WmmaWeights::K64 weights_up;
         if constexpr (GateUp) weights_up = up.load(base + g);
         __syncthreads();
-        #pragma unroll
-        for (int i = 0; i < BM / 32; ++i)
-            x[i * 32 + (tid >> 3)][tid & 7] = data[i];
+        if constexpr (BM == 16) {
+            if (tid < 128) {
+                x[tid >> 3][tid & 7] = data[0];
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < load_iters; ++i)
+                x[i * 32 + (tid >> 3)][tid & 7] = data[i];
+        }
         __syncthreads();
 
         #pragma unroll
@@ -432,7 +442,7 @@ __global__ __launch_bounds__(256) void qwen4_moe_packed_wmma_gfx1100_kernel(
             q4_bf16x8_t u;
             if constexpr (GateUp) u = weights_up.fragment_gfx12(j, half);
             #pragma unroll
-            for (int m = 0; m < 2; ++m) {
+            for (int m = 0; m < fragments; ++m) {
                 const auto* r = x[ml + m * 16] + j * 2;
                 // Each uint4 holds 8 BF16 elements: r[0] = K[0..7], r[1] = K[8..15].
                 const auto a = __builtin_bit_cast(q4_bf16x8_t, r[half]);
@@ -546,7 +556,7 @@ __device__ __forceinline__ q4_bf16x8_t q4_unpack8_fp8_bf16_lut(uint2 w, const sh
     return out;
 }
 
-template<bool GateUp>
+template<bool GateUp, int BM = 32>
 __global__ __launch_bounds__(256) void qwen4_moe_fp8_packed_wmma_gfx1100_kernel(
     const __hip_bfloat16* __restrict__ input, const int32_t* __restrict__ num_tiles,
     const int32_t* __restrict__ experts, const int32_t* __restrict__ offsets,
@@ -555,6 +565,8 @@ __global__ __launch_bounds__(256) void qwen4_moe_fp8_packed_wmma_gfx1100_kernel(
     const uint8_t* __restrict__ up_fp8, const float* __restrict__ up_sc,
     __hip_bfloat16* __restrict__ output, int K, int N) {
 #if Q4_IS_RDNA_WMMA
+    static_assert(BM == 16 || BM == 32);
+    constexpr int fragments = BM / 16;
     const int tile = blockIdx.y;
     if (tile >= *num_tiles) return;
     const int e = experts[tile], start = offsets[tile], len = lengths[tile];
@@ -571,17 +583,22 @@ __global__ __launch_bounds__(256) void qwen4_moe_fp8_packed_wmma_gfx1100_kernel(
     __shared__ short s_fp8_lut[256];
     s_fp8_lut[tid] = q4_fp8_e4m3_to_bf16_bits((uint8_t)tid);
 
-    q4_f32x8_t tot_acc[2] = {}, tot_up[2] = {};
-    __shared__ uint4 x[32][9];
+    q4_f32x8_t tot_acc[fragments] = {}, tot_up[fragments] = {};
+    __shared__ uint4 x[BM][9];
     const int src = start + q4_min(tid >> 3, len - 1);
     const uint4* row = reinterpret_cast<const uint4*>(input + (size_t)src * K);
 
     for (int kb = 0; kb < nb_K; ++kb) {
-        q4_f32x8_t blk_acc[2] = {}, blk_up[2] = {};
+        q4_f32x8_t blk_acc[fragments] = {}, blk_up[fragments] = {};
         #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
             const int g = kb * 8 + sub * 4;
-            const uint4 data = row[g * 2 + (tid & 7)];
+            uint4 data{};
+            if constexpr (BM == 16) {
+                if (tid < 128) data = row[g * 2 + (tid & 7)];
+            } else {
+                data = row[g * 2 + (tid & 7)];
+            }
             const uint4 wv0 = w_row[g + 0];
             const uint4 wv1 = w_row[g + 1];
             const uint4 wv2 = w_row[g + 2];
@@ -594,7 +611,11 @@ __global__ __launch_bounds__(256) void qwen4_moe_fp8_packed_wmma_gfx1100_kernel(
                 uv3 = u_row[g + 3];
             }
             __syncthreads();
-            x[tid >> 3][tid & 7] = data;
+            if constexpr (BM == 16) {
+                if (tid < 128) x[tid >> 3][tid & 7] = data;
+            } else {
+                x[tid >> 3][tid & 7] = data;
+            }
             __syncthreads();
 
             const uint4 wvs[4] = {wv0, wv1, wv2, wv3};
@@ -612,7 +633,7 @@ __global__ __launch_bounds__(256) void qwen4_moe_fp8_packed_wmma_gfx1100_kernel(
                     u = q4_unpack8_fp8_bf16_lut(uh, s_fp8_lut);
                 }
                 #pragma unroll
-                for (int m = 0; m < 2; ++m) {
+                for (int m = 0; m < fragments; ++m) {
                     const auto* r = x[ml + m * 16] + j * 2;
                     const auto a = __builtin_bit_cast(q4_bf16x8_t, r[half]);
                     blk_acc[m] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, blk_acc[m]);
@@ -624,7 +645,7 @@ __global__ __launch_bounds__(256) void qwen4_moe_fp8_packed_wmma_gfx1100_kernel(
                 q4_s16x16_t u;
                 if constexpr (GateUp) u = q4_unpack16_fp8_bf16_lut(uv, s_fp8_lut);
                 #pragma unroll
-                for (int m = 0; m < 2; ++m) {
+                for (int m = 0; m < fragments; ++m) {
                     struct Row16 { uint4 lo, hi; };
                     const auto* r = x[ml + m * 16] + j * 2;
                     const Row16 fragment{r[0], r[1]};
@@ -639,14 +660,14 @@ __global__ __launch_bounds__(256) void qwen4_moe_fp8_packed_wmma_gfx1100_kernel(
         const float sw = w_sc_blk[kb];
         const float su = GateUp ? u_sc_blk[kb] : 0.0f;
         #pragma unroll
-        for (int m = 0; m < 2; ++m) {
+        for (int m = 0; m < fragments; ++m) {
             tot_acc[m] += blk_acc[m] * sw;
             if constexpr (GateUp) tot_up[m] += blk_up[m] * su;
         }
     }
 
     #pragma unroll
-    for (int m = 0; m < 2; ++m) {
+    for (int m = 0; m < fragments; ++m) {
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
 #if Q4_IS_GFX12_RDNA4
