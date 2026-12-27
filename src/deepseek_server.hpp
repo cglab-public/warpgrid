@@ -1447,9 +1447,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 bool used_cached_draft = (c1_cached_req == r.get() && c1_cached_pos == r->pos && c1_cached_B > 0);
                 bool used_suffix_draft = false;
                 ModelBackend::DraftTreePlan tree{};
-                if (hybrid_suffix_enabled && !is_df2 && r->pos >= 3) {
+                if (hybrid_suffix_enabled && !is_df2 && r->pos >= 3 && r->slot_id >= 0 && r->slot_id < (int)ngram_drafters.size()) {
                     int suffix_max_k = std::min({7, model_.max_batch_tokens - 1, r->max_tokens - r->generated});
-                    int n_suf = select_hybrid_suffix_draft(ngram_drafters[0], r->last_tok, r->pos, suffix_max_k, drafts, 2);
+                    int n_suf = select_hybrid_suffix_draft(ngram_drafters[(size_t)r->slot_id], r->last_tok, r->pos, suffix_max_k, drafts, 2);
                     if (n_suf >= 3) {
                         used_suffix_draft = true;
                         use_tree_c1 = false;
@@ -1657,13 +1657,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     r->generated++;
                     if (r->last_tok == tok_.eos_id) done = true;
                 }
-                if (hybrid_suffix_enabled) {
+                if (hybrid_suffix_enabled && r->slot_id >= 0 && r->slot_id < (int)ngram_drafters.size()) {
                     int32_t committed_toks[9];
                     committed_toks[0] = verify_in[0];
                     for (int j = 0; j < acc; ++j) committed_toks[j + 1] = accepted_toks[j];
-                    ngram_drafters[0].observe(r->pos, committed_toks, emitted);
+                    ngram_drafters[(size_t)r->slot_id].observe(r->pos, committed_toks, emitted);
                     if (used_suffix_draft) {
-                        ngram_drafters[0].on_commit(r->pos, emitted);
+                        ngram_drafters[(size_t)r->slot_id].on_commit(r->pos, emitted);
                     }
                 }
                 if (slot_pc_info.enabled && r->images.empty()) {

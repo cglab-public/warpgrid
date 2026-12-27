@@ -26937,6 +26937,14 @@ int main(int argc, char** argv) {
 
         auto sh2_small = ink::plan_csa2_indexer_tp_shard(32u, 229000u, 512u, 2, 0);
         EXPECT_TRUE(!sh2_small.active);
+
+        EXPECT_TRUE(ink::csa2_indexer_can_bypass_dpos(512u, 1u, 512u));
+        EXPECT_TRUE(!ink::csa2_indexer_can_bypass_dpos(513u, 1u, 512u));
+        EXPECT_TRUE(ink::csa2_indexer_can_bypass_dpos(1024u, 2u, 512u));
+        EXPECT_TRUE(ink::csa2_indexer_can_bypass_dpos(1025u, 2u, 512u));
+        EXPECT_TRUE(!ink::csa2_indexer_can_bypass_dpos(1026u, 2u, 512u));
+        EXPECT_TRUE(!ink::csa2_indexer_can_bypass_dpos(512u, 0u, 512u));
+        EXPECT_TRUE(!ink::csa2_indexer_can_bypass_dpos(512u, 1u, 0u));
     });
     run_test("csa2_radix12_topk_exact_equivalence", []() {
         auto check_case = [](const std::vector<float>& scores, uint32_t top_k) {
@@ -28455,10 +28463,19 @@ int main(int argc, char** argv) {
         constexpr int kMinSuffix = 128 + 20 * 127;
         EXPECT_EQ(kMinSuffix, 2668);
 
+        auto p3k = ink::plan_exact_decoder_suffix_chunk(0, 4096, 3072, 0, kMinSuffix, 0, true, 64);
+        EXPECT_EQ(p3k.chunk_len, 3072);
+        EXPECT_TRUE(!p3k.encoder_only);
+        EXPECT_EQ(p3k.suffix_origin, 0);
+
         auto p4k = ink::plan_exact_decoder_suffix_chunk(0, 4096, 4096, 0, kMinSuffix, 0, true, 64);
-        EXPECT_EQ(p4k.chunk_len, 4096);
-        EXPECT_TRUE(!p4k.encoder_only);
-        EXPECT_EQ(p4k.suffix_origin, 0);
+        EXPECT_EQ(p4k.chunk_len, 1408);
+        EXPECT_TRUE(p4k.encoder_only);
+        EXPECT_EQ(p4k.suffix_origin, 1408);
+        auto p4k_tail = ink::plan_exact_decoder_suffix_chunk(1408, 4096, 4096, 0, kMinSuffix, 1408, true, 64);
+        EXPECT_EQ(p4k_tail.chunk_len, 2688);
+        EXPECT_TRUE(!p4k_tail.encoder_only);
+        EXPECT_EQ(p4k_tail.suffix_origin, 1408);
 
         int pos = 0, so = 0, enc_chunks = 0, full_chunks = 0;
         while (pos < 65536) {
@@ -28468,12 +28485,12 @@ int main(int argc, char** argv) {
                 so = sp.suffix_origin;
             } else {
                 ++full_chunks;
-                EXPECT_EQ(sp.suffix_origin, 61440);
+                EXPECT_EQ(sp.suffix_origin, 62848);
                 EXPECT_TRUE(65536 - pos >= kMinSuffix);
             }
             pos += sp.chunk_len;
         }
-        EXPECT_EQ(enc_chunks, 15);
+        EXPECT_EQ(enc_chunks, 16);
         EXPECT_EQ(full_chunks, 1);
 
         pos = 0; so = 0; enc_chunks = 0; full_chunks = 0;
@@ -28494,9 +28511,13 @@ int main(int argc, char** argv) {
         EXPECT_EQ(full_chunks, 1);
 
         auto cp_pre = ink::plan_exact_decoder_suffix_chunk(28672, 4096, 65536, 32768, kMinSuffix, 28672, true, 64);
-        EXPECT_EQ(cp_pre.chunk_len, 4096);
-        EXPECT_TRUE(!cp_pre.encoder_only);
-        EXPECT_EQ(cp_pre.suffix_origin, 28672);
+        EXPECT_EQ(cp_pre.chunk_len, 1408);
+        EXPECT_TRUE(cp_pre.encoder_only);
+        EXPECT_EQ(cp_pre.suffix_origin, 30080);
+        auto cp_post = ink::plan_exact_decoder_suffix_chunk(30080, 4096, 65536, 32768, kMinSuffix, 30080, true, 64);
+        EXPECT_EQ(cp_post.chunk_len, 2688);
+        EXPECT_TRUE(!cp_post.encoder_only);
+        EXPECT_EQ(cp_post.suffix_origin, 30080);
 
         auto dis = ink::plan_exact_decoder_suffix_chunk(0, 4096, 65536, 0, 0, 0, true, 64);
         EXPECT_EQ(dis.chunk_len, 4096);

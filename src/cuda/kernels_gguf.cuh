@@ -293,7 +293,8 @@ void launch_indexer_score_topk_dpos(const float* idx_q, const uint16_t* comp_ik_
                                     float iw_scale, cudaStream_t stream,
                                     const int32_t* d_tree_pos = nullptr, const uint8_t* d_tree_mask = nullptr,
                                     bool force_single_cta = false,
-                                    const int32_t* comp_bt = nullptr, uint32_t max_blocks_per_slot = 0u);
+                                    const int32_t* comp_bt = nullptr, uint32_t max_blocks_per_slot = 0u,
+                                    bool skip_scoring = false);
 
 void launch_mqa_sink_attn_dpos(const float* q, const uint16_t* kv_cache_base, const uint16_t* comp_kv_base,
                                const int32_t* topk_sel, const float* sinks, float* out,

@@ -251,5 +251,14 @@ void launch_exl3_q4_128_dp4a_gemv(const int32_t* x_i8_eo, const float* x_sc, con
 
 int set_exl3_moe_fp8_override(int mode);
 
+void prewarm_exl3_fp8_dense_buffers(size_t max_w_elems, size_t max_x_elems);
+void prewarm_exl3_fp8_dense_algo(uint32_t M, uint32_t N, uint32_t K, uint32_t ldc, bool out_bf16);
+void prewarm_exl3_fp8_dense_weight(const uint8_t* trellis, const uint16_t* svh_f16,
+                                   uint32_t N, uint32_t K, uint32_t bits,
+                                   cudaStream_t stream, bool n_major = false);
+void prewarm_exl3_fp8_grouped_weight(const uint8_t* trellis, const uint16_t* svh_f16,
+                                     uint32_t groups, uint32_t N, uint32_t K, uint32_t bits,
+                                     uint32_t group_stride_bytes, cudaStream_t stream);
+
 }
 }

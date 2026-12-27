@@ -1937,6 +1937,8 @@ struct Exl3Fp8DenseState {
     size_t cap_x = 0;
     void* d_ws = nullptr;
     size_t ws_bytes = 4u * 1024u * 1024u;
+    void* d_y_tail = nullptr;
+    size_t cap_y_tail = 0;
     uint32_t* d_amax_u = nullptr;
     uint32_t* d_pre_amax = nullptr;
     struct PreAmaxSlot {
@@ -2036,6 +2038,17 @@ struct Exl3Fp8DenseState {
         }
         return true;
     }
+
+    bool ensure_y_tail(size_t need_bytes) {
+        if (need_bytes > cap_y_tail) {
+            if (d_y_tail) cudaFree(d_y_tail);
+            d_y_tail = nullptr;
+            cap_y_tail = 0;
+            if (cudaMalloc(&d_y_tail, need_bytes) != cudaSuccess) return false;
+            cap_y_tail = need_bytes;
+        }
+        return true;
+    }
 };
 
 Exl3Fp8DenseState& exl3_fp8_dense_state() {
@@ -2043,20 +2056,32 @@ Exl3Fp8DenseState& exl3_fp8_dense_state() {
     return s;
 }
 
+__global__ void k_exl3_amax_to_fp8_scale(const uint32_t* __restrict__ d_amax_u, float* __restrict__ d_scale_out) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        float amax = __uint_as_float(*d_amax_u);
+        *d_scale_out = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
+    }
+}
+
 template <int BITS, bool OUT_BF16, bool BETA_ADD>
 bool try_exl3_prefill_dense_fp8(const __half* xh, const uint32_t* trellis, const uint16_t* svh,
                                 float* y_f32, uint16_t* y_bf16,
                                 uint32_t M, uint32_t N, uint32_t K, cudaStream_t stream, bool n_major) {
-    if (M < 512u || N < 512u || K < 1024u || (M & 15u) != 0u || (uint64_t)M * N * K < 4000000000ull) {
+    if (M < 512u || N < 512u || K < 1024u || (uint64_t)M * N * K < 4000000000ull) {
         Exl3Fp8DenseState& st = exl3_fp8_dense_state();
         std::lock_guard<std::mutex> lk(st.mu);
         st.invalidate_pre_amax(xh);
         return false;
     }
+    uint32_t m_main = M & ~15u;
+    uint32_t m_rem = M - m_main;
+    uint32_t m_pad = (M + 15u) & ~15u;
     Exl3Fp8DenseState& st = exl3_fp8_dense_state();
     std::lock_guard<std::mutex> lk(st.mu);
     if (!st.init_if_needed()) return false;
-    if (!st.ensure_buffers((size_t)N * K, (size_t)M * K)) return false;
+    if (!st.ensure_buffers((size_t)N * K, (size_t)m_pad * K)) return false;
+    size_t elem_bytes = OUT_BF16 ? sizeof(uint16_t) : sizeof(float);
+    if (m_rem > 0u && !st.ensure_y_tail((size_t)16u * N * elem_bytes)) return false;
     if (st.ev_recorded && stream != st.last_stream) {
         cudaStreamWaitEvent(stream, st.ev_done, 0);
     }
@@ -2067,17 +2092,11 @@ bool try_exl3_prefill_dense_fp8(const __half* xh, const uint32_t* trellis, const
         d_sw = st.d_scale_w_pool + it_sw->second;
     } else {
         if (st.scale_w_used >= st.scale_w_cap) return false;
+        uint32_t slot = st.scale_w_used++;
         cudaMemsetAsync(st.d_amax_u, 0, sizeof(uint32_t), stream);
         k_exl3_dequant_fwht_svh_to_fp8<BITS, true><<<dim3(N >> 7, K >> 4, 1u), 256u, 0, stream>>>(
             trellis, svh, nullptr, st.d_amax_u, nullptr, N, K, n_major);
-        uint32_t h_amax_u = 0u;
-        cudaMemcpyAsync(&h_amax_u, st.d_amax_u, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
-        float amax = 0.0f;
-        std::memcpy(&amax, &h_amax_u, sizeof(float));
-        float sw = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
-        uint32_t slot = st.scale_w_used++;
-        cudaMemcpyAsync(st.d_scale_w_pool + slot, &sw, sizeof(float), cudaMemcpyHostToDevice, stream);
+        k_exl3_amax_to_fp8_scale<<<1, 1, 0, stream>>>(st.d_amax_u, st.d_scale_w_pool + slot);
         st.scale_w_idx.emplace(trellis, slot);
         d_sw = st.d_scale_w_pool + slot;
     }
@@ -2093,8 +2112,8 @@ bool try_exl3_prefill_dense_fp8(const __half* xh, const uint32_t* trellis, const
     cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &st.d_scale_x, sizeof(st.d_scale_x));
 
     if (cublasLtMatrixLayoutCreate(&layB, CUDA_R_8F_E4M3, K, N, K) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatrixLayoutCreate(&layA, CUDA_R_8F_E4M3, K, M, K) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatrixLayoutCreate(&layC, out_type, N, M, N) != CUBLAS_STATUS_SUCCESS) {
+        cublasLtMatrixLayoutCreate(&layA, CUDA_R_8F_E4M3, K, m_main, K) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&layC, out_type, N, m_main, N) != CUBLAS_STATUS_SUCCESS) {
         if (layB) cublasLtMatrixLayoutDestroy(layB);
         if (layA) cublasLtMatrixLayoutDestroy(layA);
         if (layC) cublasLtMatrixLayoutDestroy(layC);
@@ -2102,7 +2121,7 @@ bool try_exl3_prefill_dense_fp8(const __half* xh, const uint32_t* trellis, const
         return false;
     }
 
-    Exl3Fp8DenseState::AlgoKey key{M, N, K, N, OUT_BF16};
+    Exl3Fp8DenseState::AlgoKey key{m_main, N, K, N, OUT_BF16};
     auto it_a = st.algo_cache.find(key);
     Exl3Fp8DenseState::CachedAlgo ca{};
     if (it_a != st.algo_cache.end()) {
@@ -2122,7 +2141,38 @@ bool try_exl3_prefill_dense_fp8(const __half* xh, const uint32_t* trellis, const
         st.algo_cache.emplace(key, ca);
     }
 
+    cublasLtMatrixLayout_t layA_t = nullptr, layC_t = nullptr;
+    Exl3Fp8DenseState::CachedAlgo ca_t{};
+    if (ca.ok && m_rem > 0u) {
+        if (cublasLtMatrixLayoutCreate(&layA_t, CUDA_R_8F_E4M3, K, 16u, K) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&layC_t, out_type, N, 16u, N) != CUBLAS_STATUS_SUCCESS) {
+            ca.ok = false;
+        } else {
+            Exl3Fp8DenseState::AlgoKey key_t{16u, N, K, N, OUT_BF16};
+            auto it_t = st.algo_cache.find(key_t);
+            if (it_t != st.algo_cache.end()) {
+                ca_t = it_t->second;
+            } else {
+                cublasLtMatmulPreference_t pref_t = nullptr;
+                cublasLtMatmulPreferenceCreate(&pref_t);
+                cublasLtMatmulPreferenceSetAttribute(pref_t, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &st.ws_bytes, sizeof(st.ws_bytes));
+                cublasLtMatmulHeuristicResult_t heur_t{};
+                int ret_t = 0;
+                if (cublasLtMatmulAlgoGetHeuristic(st.lt, desc, layB, layA_t, layC_t, layC_t, pref_t, 1, &heur_t, &ret_t) == CUBLAS_STATUS_SUCCESS &&
+                    ret_t > 0 && heur_t.state == CUBLAS_STATUS_SUCCESS) {
+                    ca_t.ok = true;
+                    ca_t.algo = heur_t.algo;
+                }
+                cublasLtMatmulPreferenceDestroy(pref_t);
+                st.algo_cache.emplace(key_t, ca_t);
+            }
+            if (!ca_t.ok) ca.ok = false;
+        }
+    }
+
     if (!ca.ok) {
+        if (layA_t) cublasLtMatrixLayoutDestroy(layA_t);
+        if (layC_t) cublasLtMatrixLayoutDestroy(layC_t);
         cublasLtMatrixLayoutDestroy(layB);
         cublasLtMatrixLayoutDestroy(layA);
         cublasLtMatrixLayoutDestroy(layC);
@@ -2139,6 +2189,9 @@ bool try_exl3_prefill_dense_fp8(const __half* xh, const uint32_t* trellis, const
         amax_src = st.d_amax_u;
     }
     k_exl3_quant_f16_to_fp8<<<256u, 256u, 0, stream>>>(xh, st.d_x, amax_src, st.d_scale_x, (size_t)M * K);
+    if (m_rem > 0u) {
+        cudaMemsetAsync(st.d_x + (size_t)M * K, 0, (size_t)(m_pad - M) * K, stream);
+    }
 
     float alpha = 1.0f;
     float beta = BETA_ADD ? 1.0f : 0.0f;
@@ -2146,10 +2199,26 @@ bool try_exl3_prefill_dense_fp8(const __half* xh, const uint32_t* trellis, const
     cublasStatus_t stat = cublasLtMatmul(
         st.lt, desc, &alpha, st.d_w, layB, st.d_x, layA, &beta, out_ptr, layC, out_ptr, layC,
         &ca.algo, st.d_ws, st.ws_bytes, stream);
+    if (stat == CUBLAS_STATUS_SUCCESS && m_rem > 0u) {
+        char* out_rem = static_cast<char*>(out_ptr) + (size_t)m_main * N * elem_bytes;
+        size_t rem_bytes = (size_t)m_rem * N * elem_bytes;
+        if (BETA_ADD) {
+            cudaMemcpyAsync(st.d_y_tail, out_rem, rem_bytes, cudaMemcpyDeviceToDevice, stream);
+        }
+        stat = cublasLtMatmul(
+            st.lt, desc, &alpha, st.d_w, layB, st.d_x + (size_t)m_main * K, layA_t,
+            &beta, st.d_y_tail, layC_t, st.d_y_tail, layC_t,
+            &ca_t.algo, st.d_ws, st.ws_bytes, stream);
+        if (stat == CUBLAS_STATUS_SUCCESS) {
+            cudaMemcpyAsync(out_rem, st.d_y_tail, rem_bytes, cudaMemcpyDeviceToDevice, stream);
+        }
+    }
     cudaEventRecord(st.ev_done, stream);
     st.last_stream = stream;
     st.ev_recorded = true;
 
+    if (layA_t) cublasLtMatrixLayoutDestroy(layA_t);
+    if (layC_t) cublasLtMatrixLayoutDestroy(layC_t);
     cublasLtMatrixLayoutDestroy(layB);
     cublasLtMatrixLayoutDestroy(layA);
     cublasLtMatrixLayoutDestroy(layC);
@@ -2162,18 +2231,7 @@ void dispatch_prefill_dense_bits(const __half* xh, const uint32_t* trellis, cons
                            float* y_f32, uint16_t* y_bf16,
                            uint32_t M, uint32_t N, uint32_t K, cudaStream_t stream, bool n_major = false) {
     if (M >= 512u) {
-        uint32_t m_main = M & ~15u;
-        if (try_exl3_prefill_dense_fp8<BITS, OUT_BF16, BETA_ADD>(xh, trellis, svh, y_f32, y_bf16, m_main, N, K, stream, n_major)) {
-            uint32_t m_rem = M - m_main;
-            if (m_rem > 0u) {
-                uint32_t n_blocks = N >> 7;
-                uint32_t m_blocks = (m_rem + 63u) >> 6;
-                k_exl3_prefill_dense_mma<BITS, OUT_BF16, BETA_ADD, 4><<<m_blocks * n_blocks, 256, 0, stream>>>(
-                    xh + (size_t)m_main * K, trellis, svh,
-                    y_f32 ? (y_f32 + (size_t)m_main * N) : nullptr,
-                    y_bf16 ? (y_bf16 + (size_t)m_main * N) : nullptr,
-                    m_rem, N, K, n_major);
-            }
+        if (try_exl3_prefill_dense_fp8<BITS, OUT_BF16, BETA_ADD>(xh, trellis, svh, y_f32, y_bf16, M, N, K, stream, n_major)) {
             return;
         }
     }
@@ -2999,7 +3057,7 @@ void launch_exl3_dual_dense(const float* x,
                             float* xh_scratch, float* out_a, float* out_b,
                             uint32_t M, uint32_t K, cudaStream_t stream, bool n_major) {
     if (M == 0u || N_a == 0u || N_b == 0u || K == 0u) return;
-    if (M >= 2u && M < 32u && a_bits == b_bits && (N_a & 127u) == 0u && (N_b & 127u) == 0u && (K & 127u) == 0u) {
+    if (M >= 1u && M < 32u && a_bits == b_bits && (N_a & 127u) == 0u && (N_b & 127u) == 0u && (K & 127u) == 0u) {
         __half* xh_a = reinterpret_cast<__half*>(xh_scratch);
         __half* xh_b = xh_a + (size_t)M * K;
         uint32_t wpb = hadamard_warps_per_block(M);
@@ -3035,7 +3093,7 @@ void launch_exl3_dual_dense_from_xh_f16(const uint16_t* xh_a_f16, const uint16_t
                                         float* out_a, float* out_b,
                                         uint32_t M, uint32_t K, cudaStream_t stream, bool n_major) {
     if (M == 0u || N_a == 0u || N_b == 0u || K == 0u) return;
-    if (M >= 2u && M < 32u && a_bits == b_bits && (N_a & 127u) == 0u && (N_b & 127u) == 0u && (K & 127u) == 0u) {
+    if (M >= 1u && M < 32u && a_bits == b_bits && (N_a & 127u) == 0u && (N_b & 127u) == 0u && (K & 127u) == 0u) {
         const __half* xh_a = reinterpret_cast<const __half*>(xh_a_f16);
         const __half* xh_b = reinterpret_cast<const __half*>(xh_b_f16);
         const uint32_t* ta = reinterpret_cast<const uint32_t*>(a_trellis);
@@ -3063,6 +3121,10 @@ void launch_exl3_dual_dense_from_xh_f16(const uint16_t* xh_a_f16, const uint16_t
     launch_exl3_gemv_from_xh_f16(xh_b_f16, b_trellis, b_svh, out_b, M, N_b, K, b_bits, stream, n_major);
 }
 
+template <int BITS>
+static void dispatch_gemv_from_bf16_m1_mma(const __half* xh_f16, const uint32_t* trellis, const uint16_t* svh,
+                                           float* y, uint32_t N, uint32_t K, cudaStream_t stream, bool n_major);
+
 void launch_exl3_gemv(const float* x, const uint8_t* trellis,
                       const uint16_t* suh_f16, const uint16_t* svh_f16,
                       float* xh_scratch, float* y,
@@ -3071,6 +3133,29 @@ void launch_exl3_gemv(const float* x, const uint8_t* trellis,
     if (M == 0u || N == 0u || K == 0u) return;
     if ((N & 127u) != 0u || (K & 127u) != 0u) {
         throw std::runtime_error("EXL3 GEMV requires N and K divisible by 128");
+    }
+    const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
+    if (M == 1u && K >= 1024u && N >= 512u) {
+        __half* xh_f16 = reinterpret_cast<__half*>(xh_scratch);
+        cuda_quant::launch_hadamard128_scale_pre<false, true>(x, suh_f16, xh_f16, 1u, K, stream);
+        switch (bits) {
+            case 2: dispatch_gemv_from_bf16_m1_mma<2>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 3: dispatch_gemv_from_bf16_m1_mma<3>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 4: dispatch_gemv_from_bf16_m1_mma<4>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 5: dispatch_gemv_from_bf16_m1_mma<5>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 6: dispatch_gemv_from_bf16_m1_mma<6>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 7: dispatch_gemv_from_bf16_m1_mma<7>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 8: dispatch_gemv_from_bf16_m1_mma<8>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 9: dispatch_gemv_from_bf16_m1_mma<9>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 10: dispatch_gemv_from_bf16_m1_mma<10>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 11: dispatch_gemv_from_bf16_m1_mma<11>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 12: dispatch_gemv_from_bf16_m1_mma<12>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 13: dispatch_gemv_from_bf16_m1_mma<13>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 14: dispatch_gemv_from_bf16_m1_mma<14>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 15: dispatch_gemv_from_bf16_m1_mma<15>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 16: dispatch_gemv_from_bf16_m1_mma<16>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
+            default: throw std::runtime_error("Unsupported EXL3 bitrate: " + std::to_string(bits));
+        }
     }
     if (M == 1u) {
         launch_hadamard128_pre(x, suh_f16, xh_scratch, M, K, stream);
@@ -3082,7 +3167,6 @@ void launch_exl3_gemv(const float* x, const uint8_t* trellis,
         }
         cuda_quant::launch_hadamard128_scale_pre<false, true>(x, suh_f16, xh_scratch, M, K, stream);
     }
-    const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
     switch (bits) {
         case 2: dispatch_gemv_bits<2>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
         case 3: dispatch_gemv_bits<3>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
@@ -3188,13 +3272,31 @@ void launch_exl3_gemv_from_xh_f16(const uint16_t* xh_f16, const uint8_t* trellis
                                   uint32_t M, uint32_t N, uint32_t K, uint32_t bits,
                                   cudaStream_t stream, bool n_major) {
     if (M == 0u || N == 0u || K == 0u) return;
-    if (M < 2u) {
-        throw std::runtime_error("launch_exl3_gemv_from_xh_f16 requires M >= 2");
-    }
     if ((N & 127u) != 0u || (K & 127u) != 0u) {
         throw std::runtime_error("EXL3 GEMV requires N and K divisible by 128");
     }
     const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
+    if (M == 1u) {
+        const __half* xh_h = reinterpret_cast<const __half*>(xh_f16);
+        switch (bits) {
+            case 2: dispatch_gemv_from_bf16_m1_mma<2>(xh_h, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 3: dispatch_gemv_from_bf16_m1_mma<3>(xh_h, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 4: dispatch_gemv_from_bf16_m1_mma<4>(xh_h, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 5: dispatch_gemv_from_bf16_m1_mma<5>(xh_h, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 6: dispatch_gemv_from_bf16_m1_mma<6>(xh_h, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 7: dispatch_gemv_from_bf16_m1_mma<7>(xh_h, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 8: dispatch_gemv_from_bf16_m1_mma<8>(xh_h, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 9: dispatch_gemv_from_bf16_m1_mma<9>(xh_h, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 10: dispatch_gemv_from_bf16_m1_mma<10>(xh_h, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 11: dispatch_gemv_from_bf16_m1_mma<11>(xh_h, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 12: dispatch_gemv_from_bf16_m1_mma<12>(xh_h, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 13: dispatch_gemv_from_bf16_m1_mma<13>(xh_h, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 14: dispatch_gemv_from_bf16_m1_mma<14>(xh_h, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 15: dispatch_gemv_from_bf16_m1_mma<15>(xh_h, tp, svh_f16, y, N, K, stream, n_major); return;
+            case 16: dispatch_gemv_from_bf16_m1_mma<16>(xh_h, tp, svh_f16, y, N, K, stream, n_major); return;
+            default: throw std::runtime_error("Unsupported EXL3 bitrate: " + std::to_string(bits));
+        }
+    }
     const float* xh = reinterpret_cast<const float*>(xh_f16);
     switch (bits) {
         case 2: dispatch_gemv_bits<2>(xh, tp, svh_f16, y, M, N, K, stream, n_major); break;
@@ -3239,7 +3341,7 @@ bool launch_exl3_gemv_to_rdma_bf16_signal(const float* x, const uint8_t* trellis
                                           uint32_t* d_seq_counter, uint32_t* ctrl_elems, uint32_t* ctrl_doorbell,
                                           uint32_t M, uint32_t N, uint32_t K, uint32_t bits,
                                           cudaStream_t stream, bool n_major, bool x_is_xh_f16) {
-    if (M < 2u || M >= 32u || (N & 127u) != 0u || (K & 127u) != 0u) return false;
+    if (M < 1u || M >= 32u || (N & 127u) != 0u || (K & 127u) != 0u) return false;
     uint32_t n_blocks = N / 128u;
     uint32_t m_blocks = (M + 15u) / 16u;
     uint32_t sk = pick_split_k(n_blocks, m_blocks, K / 16u);
@@ -3427,6 +3529,107 @@ void clear_exl3_fp8_dense_scale_cache() {
     st.pre_amax[1] = {};
 }
 
+template <int BITS>
+static void prewarm_exl3_fp8_weight_bits(Exl3Fp8DenseState& st, const uint32_t* tp, const uint16_t* svh,
+                                         uint32_t N, uint32_t K, cudaStream_t stream, bool n_major) {
+    if (st.scale_w_idx.find(tp) != st.scale_w_idx.end()) return;
+    if (st.scale_w_used >= st.scale_w_cap) return;
+    uint32_t slot = st.scale_w_used++;
+    cudaMemsetAsync(st.d_amax_u, 0, sizeof(uint32_t), stream);
+    k_exl3_dequant_fwht_svh_to_fp8<BITS, true><<<dim3(N >> 7, K >> 4, 1u), 256u, 0, stream>>>(
+        tp, svh, nullptr, st.d_amax_u, nullptr, N, K, n_major);
+    k_exl3_amax_to_fp8_scale<<<1, 1, 0, stream>>>(st.d_amax_u, st.d_scale_w_pool + slot);
+    st.scale_w_idx.emplace(tp, slot);
+}
+
+void prewarm_exl3_fp8_dense_buffers(size_t max_w_elems, size_t max_x_elems) {
+    Exl3Fp8DenseState& st = exl3_fp8_dense_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!st.init_if_needed()) return;
+    st.ensure_buffers(max_w_elems, max_x_elems);
+    st.ensure_y_tail((size_t)16u * 16384u * sizeof(float));
+}
+
+void prewarm_exl3_fp8_dense_weight(const uint8_t* trellis, const uint16_t* svh_f16,
+                                   uint32_t N, uint32_t K, uint32_t bits,
+                                   cudaStream_t stream, bool n_major) {
+    if (!trellis || !svh_f16 || N < 512u || K < 1024u || (N & 127u) != 0u || (K & 127u) != 0u) return;
+    Exl3Fp8DenseState& st = exl3_fp8_dense_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!st.init_if_needed()) return;
+    const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
+    switch (bits) {
+        case 2: prewarm_exl3_fp8_weight_bits<2>(st, tp, svh_f16, N, K, stream, n_major); break;
+        case 3: prewarm_exl3_fp8_weight_bits<3>(st, tp, svh_f16, N, K, stream, n_major); break;
+        case 4: prewarm_exl3_fp8_weight_bits<4>(st, tp, svh_f16, N, K, stream, n_major); break;
+        case 5: prewarm_exl3_fp8_weight_bits<5>(st, tp, svh_f16, N, K, stream, n_major); break;
+        case 6: prewarm_exl3_fp8_weight_bits<6>(st, tp, svh_f16, N, K, stream, n_major); break;
+        case 7: prewarm_exl3_fp8_weight_bits<7>(st, tp, svh_f16, N, K, stream, n_major); break;
+        case 8: prewarm_exl3_fp8_weight_bits<8>(st, tp, svh_f16, N, K, stream, n_major); break;
+        case 9: prewarm_exl3_fp8_weight_bits<9>(st, tp, svh_f16, N, K, stream, n_major); break;
+        case 10: prewarm_exl3_fp8_weight_bits<10>(st, tp, svh_f16, N, K, stream, n_major); break;
+        case 11: prewarm_exl3_fp8_weight_bits<11>(st, tp, svh_f16, N, K, stream, n_major); break;
+        case 12: prewarm_exl3_fp8_weight_bits<12>(st, tp, svh_f16, N, K, stream, n_major); break;
+        case 13: prewarm_exl3_fp8_weight_bits<13>(st, tp, svh_f16, N, K, stream, n_major); break;
+        case 14: prewarm_exl3_fp8_weight_bits<14>(st, tp, svh_f16, N, K, stream, n_major); break;
+        case 15: prewarm_exl3_fp8_weight_bits<15>(st, tp, svh_f16, N, K, stream, n_major); break;
+        case 16: prewarm_exl3_fp8_weight_bits<16>(st, tp, svh_f16, N, K, stream, n_major); break;
+        default: break;
+    }
+}
+
+void prewarm_exl3_fp8_dense_algo(uint32_t M, uint32_t N, uint32_t K, uint32_t ldc, bool out_bf16) {
+    if (M < 16u || (M & 15u) != 0u || N < 512u || K < 1024u) return;
+    Exl3Fp8DenseState& st = exl3_fp8_dense_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!st.init_if_needed()) return;
+    Exl3Fp8DenseState::AlgoKey key{M, N, K, ldc, out_bf16};
+    if (st.algo_cache.find(key) != st.algo_cache.end()) return;
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t layB = nullptr, layA = nullptr, layC = nullptr;
+    cudaDataType_t out_type = out_bf16 ? CUDA_R_16BF : CUDA_R_32F;
+    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return;
+    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    const float* d_sw_dummy = st.d_scale_w_pool;
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_sw_dummy, sizeof(d_sw_dummy));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &st.d_scale_x, sizeof(st.d_scale_x));
+    if (cublasLtMatrixLayoutCreate(&layB, CUDA_R_8F_E4M3, K, N, K) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&layA, CUDA_R_8F_E4M3, K, M, K) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&layC, out_type, N, M, ldc) == CUBLAS_STATUS_SUCCESS) {
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulPreferenceCreate(&pref);
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &st.ws_bytes, sizeof(st.ws_bytes));
+        cublasLtMatmulHeuristicResult_t heur{};
+        int returned = 0;
+        Exl3Fp8DenseState::CachedAlgo ca{};
+        if (cublasLtMatmulAlgoGetHeuristic(st.lt, desc, layB, layA, layC, layC, pref, 1, &heur, &returned) == CUBLAS_STATUS_SUCCESS &&
+            returned > 0 && heur.state == CUBLAS_STATUS_SUCCESS) {
+            ca.ok = true;
+            ca.algo = heur.algo;
+        }
+        cublasLtMatmulPreferenceDestroy(pref);
+        st.algo_cache.emplace(key, ca);
+    }
+    if (layB) cublasLtMatrixLayoutDestroy(layB);
+    if (layA) cublasLtMatrixLayoutDestroy(layA);
+    if (layC) cublasLtMatrixLayoutDestroy(layC);
+    cublasLtMatmulDescDestroy(desc);
+}
+
+void prewarm_exl3_fp8_grouped_weight(const uint8_t* trellis, const uint16_t* svh_f16,
+                                     uint32_t groups, uint32_t N, uint32_t K, uint32_t bits,
+                                     uint32_t group_stride_bytes, cudaStream_t stream) {
+    if (!trellis || !svh_f16 || groups == 0u || N < 512u || K < 1024u || (N & 127u) != 0u || (K & 127u) != 0u) return;
+    for (uint32_t g = 0u; g < groups; ++g) {
+        prewarm_exl3_fp8_dense_weight(
+            trellis + (size_t)g * group_stride_bytes,
+            svh_f16 + (size_t)g * N,
+            N, K, bits, stream, false);
+    }
+}
+
 void launch_exl3_swiglu(const float* gate, const float* up, float* out,
                         uint32_t n, float clamp, cudaStream_t stream) {
     if (n == 0u) return;
@@ -3497,7 +3700,7 @@ void launch_exl3_dense_gate_up_swiglu_from_xh_f16(const uint16_t* xh_g_f16, cons
                                                   bool n_major, const uint16_t* down_suh, bool* out_act_is_f16_xh) {
     if (out_act_is_f16_xh != nullptr) *out_act_is_f16_xh = false;
     if (M == 0u || N == 0u || K == 0u) return;
-    if (M >= 2u && M < 32u && gate_bits == up_bits && (N & 127u) == 0u && (K & 127u) == 0u) {
+    if (M >= 1u && M < 32u && gate_bits == up_bits && (N & 127u) == 0u && (K & 127u) == 0u) {
         const __half* xh_g = reinterpret_cast<const __half*>(xh_g_f16);
         const __half* xh_u = reinterpret_cast<const __half*>(xh_u_f16);
         const uint32_t* tg = reinterpret_cast<const uint32_t*>(gate_trellis);
@@ -3698,7 +3901,7 @@ void dispatch_grouped_bits(const float* xh, const uint8_t* trellis, const uint16
                            uint32_t group_stride_bytes, cudaStream_t stream,
                            const uint16_t* next_suh = nullptr, bool* out_is_f16_xh = nullptr) {
     uint32_t n_blocks = N / 128u;
-    if (M == 1u) {
+    if (M == 1u && (K / 16u) < 16u) {
         uint32_t sk = pick_split_k(n_blocks, groups, K / 16u);
         if (sk > 1u) cudaMemsetAsync(y, 0, (size_t)groups * N * sizeof(float), stream);
         cuda_quant::quant_h128_grouped_gemv_kernel<Exl3TrellisDecoder<BITS>><<<dim3(n_blocks, groups, sk), 256, 0, stream>>>(
@@ -3762,7 +3965,7 @@ void launch_exl3_grouped_gemv(const float* x, const uint8_t* trellis,
     if ((N & 127u) != 0u || (K & 127u) != 0u) {
         throw std::runtime_error("EXL3 grouped GEMV requires N and K divisible by 128");
     }
-    if (M == 1u) {
+    if (M == 1u && (K / 16u) < 16u) {
         cuda_quant::launch_hadamard128_scale_pre_grouped<false>(x, suh_f16, xh_scratch, M, groups, K, stream);
     } else {
         cuda_quant::launch_hadamard128_scale_pre_grouped<true>(x, suh_f16, xh_scratch, M, groups, K, stream);
@@ -3902,17 +4105,11 @@ bool try_exl3_grouped_prefill_to_xh_fp8(const __half* d_x, const uint8_t* trelli
             d_sw = st.d_scale_w_pool + it_sw->second;
         } else {
             if (st.scale_w_used >= st.scale_w_cap) { all_ok = false; break; }
+            uint32_t slot = st.scale_w_used++;
             cudaMemsetAsync(st.d_amax_u, 0, sizeof(uint32_t), stream);
             k_exl3_dequant_fwht_svh_to_fp8<BITS, true><<<dim3(N >> 7, K >> 4, 1u), 256u, 0, stream>>>(
                 tg, svh_g, nullptr, st.d_amax_u, nullptr, N, K, false);
-            uint32_t h_amax_u = 0u;
-            cudaMemcpyAsync(&h_amax_u, st.d_amax_u, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
-            cudaStreamSynchronize(stream);
-            float amax = 0.0f;
-            std::memcpy(&amax, &h_amax_u, sizeof(float));
-            float sw = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
-            uint32_t slot = st.scale_w_used++;
-            cudaMemcpyAsync(st.d_scale_w_pool + slot, &sw, sizeof(float), cudaMemcpyHostToDevice, stream);
+            k_exl3_amax_to_fp8_scale<<<1, 1, 0, stream>>>(st.d_amax_u, st.d_scale_w_pool + slot);
             st.scale_w_idx.emplace(tg, slot);
             d_sw = st.d_scale_w_pool + slot;
         }
@@ -3950,8 +4147,24 @@ void dispatch_grouped_prefill_to_xh_f16(const __half* d_x, const uint8_t* trelli
                                         const uint16_t* next_suh, uint16_t* out_xh_f16,
                                         uint32_t M, uint32_t groups, uint32_t N, uint32_t K,
                                         uint32_t group_stride_bytes, cudaStream_t stream) {
-    if (try_exl3_grouped_prefill_to_xh_fp8<BITS>(d_x, trellis, svh, next_suh, out_xh_f16, M, groups, N, K, group_stride_bytes, stream)) {
-        return;
+    if (M >= 1024u) {
+        uint32_t m_main = M & ~15u;
+        if (try_exl3_grouped_prefill_to_xh_fp8<BITS>(d_x, trellis, svh, next_suh, out_xh_f16, m_main, groups, N, K, group_stride_bytes, stream)) {
+            uint32_t m_rem = M - m_main;
+            if (m_rem > 0u) {
+                {
+                    Exl3Fp8DenseState& st = exl3_fp8_dense_state();
+                    std::lock_guard<std::mutex> lk(st.mu);
+                    st.invalidate_pre_amax(out_xh_f16);
+                }
+                uint32_t n_blocks = N >> 7;
+                uint32_t m_blocks = (m_rem + 63u) >> 6;
+                k_exl3_prefill_dense_mma<BITS, false, false, 4, true><<<dim3(m_blocks * n_blocks, groups, 1u), 256, 0, stream>>>(
+                    d_x + (size_t)m_main * groups * K, reinterpret_cast<const uint32_t*>(trellis), svh, nullptr,
+                    out_xh_f16 + (size_t)m_main * groups * N, m_rem, N, K, false, groups, group_stride_bytes, next_suh);
+            }
+            return;
+        }
     }
     uint32_t n_blocks = N >> 7;
     if (M >= 128u) {

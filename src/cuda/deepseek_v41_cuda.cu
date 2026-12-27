@@ -6,6 +6,24 @@
 #include "../ds_cold_moe.hpp"
 #include "../csa2_paged_pool.hpp"
 #include "../csa2_indexer_tile.hpp"
+
+namespace ink {
+template <typename Cfg>
+static inline uint32_t ds_fwd_graph_key(int T, int lm_mode, int start_pos, uint32_t topk_cap, const Cfg& cfg) {
+    uint32_t idx_mask = 0u;
+    uint32_t bit = 0u;
+    for (int l = 0; l < cfg.num_hidden_layers && bit < 24u; ++l) {
+        int ratio = cfg.compress_ratio_for(l);
+        if (ratio > 0 && (size_t)l < cfg.topk_src.size() && cfg.topk_src[(size_t)l] == l) {
+            if (csa2_indexer_can_bypass_dpos((uint32_t)(start_pos + T), (uint32_t)ratio, topk_cap)) {
+                idx_mask |= (1u << bit);
+            }
+            ++bit;
+        }
+    }
+    return (((uint32_t)T * 4u + (uint32_t)lm_mode) << 16) ^ (idx_mask * 2654435761u);
+}
+}
 #include "../telemetry.hpp"
 #include "../ds_tp_comm.hpp"
 #include "../prefix_cache.hpp"
@@ -864,7 +882,7 @@ struct DeepSeekV41Model::Impl {
             }
         }
 #endif
-        if (x_is_xh_f16 && lw.wo_b.is_exl3() && T >= 2u) {
+        if (x_is_xh_f16 && lw.wo_b.is_exl3() && T >= 1u) {
             cuda_exl3::launch_exl3_gemv_from_xh_f16(
                 reinterpret_cast<const uint16_t*>(x_oa), lw.wo_b.ptr, lw.wo_b.exl3_svh, b_sub_out,
                 T, lw.wo_b.rows, lw.wo_b.cols, lw.wo_b.exl3_bits, stream, lw.wo_b.exl3_n_major);
@@ -4517,7 +4535,7 @@ struct DeepSeekV41Model::Impl {
         cudaEventRecord(ev_shexp_start, stream);
         cudaStreamWaitEvent(shexp_stream, ev_shexp_start, 0);
         bool act_is_xh_f16 = false;
-        const uint16_t* d_suh = (T >= 2u && lw.ffn_down_shexp.is_exl3() && lw.ffn_down_shexp.cols == lw.ffn_gate_shexp.rows)
+        const uint16_t* d_suh = (T >= 1u && lw.ffn_down_shexp.is_exl3() && lw.ffn_down_shexp.cols == lw.ffn_gate_shexp.rows)
                                     ? lw.ffn_down_shexp.exl3_suh : nullptr;
         cuda_exl3::launch_exl3_dense_gate_up_swiglu_from_xh_f16(
             xh_g, xh_u,
@@ -6955,6 +6973,73 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     // AFTER DSpark & temporary staging buffers settle.
     impl_->alloc_cold_moe_optional_bank(cfg, Tmax, tp_rank);
     impl_->alloc_cold_moe_dyn_cache(cfg, Tmax, cold_moe, tp_rank, tp_size);
+    {
+        size_t max_w_elems = 0;
+        size_t max_x_elems = (size_t)Tmax * std::max<size_t>((size_t)D, (size_t)cfg.q_lora_rank);
+        auto track_w = [&](const CudaWeightBuf& w) {
+            if (!w.is_exl3()) return;
+            size_t e = (size_t)w.rows * (size_t)w.cols;
+            if (e > max_w_elems) max_w_elems = e;
+            size_t xe = (size_t)Tmax * (size_t)w.cols;
+            if (xe > max_x_elems) max_x_elems = xe;
+        };
+        for (const auto& lw : impl_->layers) {
+            track_w(lw.wq_a);
+            track_w(lw.wkv);
+            track_w(lw.wq_b);
+            track_w(lw.wo_a);
+            track_w(lw.wo_b);
+            track_w(lw.ffn_gate_shexp);
+            track_w(lw.ffn_up_shexp);
+            track_w(lw.ffn_down_shexp);
+        }
+        if (max_w_elems > 0) {
+            cuda_exl3::prewarm_exl3_fp8_dense_buffers(max_w_elems, max_x_elems);
+            auto prewarm_dense = [&](const CudaWeightBuf& w) {
+                if (w.is_exl3() && w.groups == 0u) {
+                    cuda_exl3::prewarm_exl3_fp8_dense_weight(
+                        w.ptr, w.exl3_svh, w.rows, w.cols, w.exl3_bits, impl_->stream, w.exl3_n_major);
+                }
+            };
+            for (const auto& lw : impl_->layers) {
+                prewarm_dense(lw.wq_a);
+                prewarm_dense(lw.wkv);
+                prewarm_dense(lw.wq_b);
+                if (lw.wo_a.is_exl3() && lw.wo_a.groups > 0u) {
+                    cuda_exl3::prewarm_exl3_fp8_grouped_weight(
+                        lw.wo_a.ptr, lw.wo_a.exl3_svh, lw.wo_a.groups, lw.wo_a.rows, lw.wo_a.cols,
+                        lw.wo_a.exl3_bits, lw.wo_a.group_stride_bytes, impl_->stream);
+                }
+                prewarm_dense(lw.wo_b);
+                prewarm_dense(lw.ffn_gate_shexp);
+                prewarm_dense(lw.ffn_up_shexp);
+                prewarm_dense(lw.ffn_down_shexp);
+            }
+            cuda_check(cudaStreamSynchronize(impl_->stream), "prewarm_exl3_fp8_dense");
+            if (!impl_->layers.empty()) {
+                const auto& l0 = impl_->layers[0];
+                const uint32_t ms[4] = {16u, 1408u, 2688u, (uint32_t)Tmax};
+                auto warm_algos = [&](const CudaWeightBuf& w, bool bf16_out) {
+                    if (!w.is_exl3()) return;
+                    uint32_t ldc = (w.groups > 0u) ? (w.groups * w.rows) : w.rows;
+                    for (uint32_t m : ms) {
+                        if (m <= (uint32_t)Tmax) {
+                            cuda_exl3::prewarm_exl3_fp8_dense_algo(m, w.rows, w.cols, ldc, bf16_out);
+                        }
+                    }
+                };
+                warm_algos(l0.wq_a, false);
+                warm_algos(l0.wkv, false);
+                warm_algos(l0.wq_b, true);
+                warm_algos(l0.wq_b, false);
+                warm_algos(l0.wo_a, true);
+                warm_algos(l0.wo_b, true);
+                warm_algos(l0.ffn_gate_shexp, false);
+                warm_algos(l0.ffn_up_shexp, false);
+                warm_algos(l0.ffn_down_shexp, true);
+            }
+        }
+    }
     impl_->log_mem_stage("post_load", tp_rank, tp_size);
 
     // Compute deterministic 64-bit model fingerprint for persistent SSD slot spill compatibility.
@@ -8158,8 +8243,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
     uint32_t topk_cap = (uint32_t)std::max(1, cfg.index_topk);
 
     if (!bp.active && !chunk_has_img && !impl_->graphs_disabled && !profile_stages && T >= 1 && T <= 8 && cfg.head_dim == 512) {
-        bool skip_indexer = (start_pos + T <= (int)topk_cap);
-        uint32_t gkey = ((uint32_t)T * 4u + (uint32_t)impl_->lm_head_mode) * 2u + (skip_indexer ? 1u : 0u);
+        uint32_t gkey = ds_fwd_graph_key(T, impl_->lm_head_mode, start_pos, topk_cap, cfg);
         if (!impl_->fwd_graph_warmed[gkey]) {
             impl_->fwd_graph_warmed[gkey] = true;
         } else {
@@ -8246,10 +8330,11 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                                            have_inv_rms);
                     have_inv_rms = false;
                     int ratio = cfg.compress_ratio_for(l);
-                    bool need_idx_proj = !skip_indexer && (ratio > 0) && (cfg.topk_src[(size_t)l] == l);
+                    bool skip_idx_layer = (ratio > 0) && csa2_indexer_can_bypass_dpos((uint32_t)(start_pos + T), (uint32_t)ratio, topk_cap);
+                    bool need_idx_proj = !skip_idx_layer && (ratio > 0) && (cfg.topk_src[(size_t)l] == l);
                     bool need_attn_b_norm = (ratio > 0) && (cfg.kv_src[(size_t)l] == l || need_idx_proj);
                     bool need_qr_norm = need_idx_proj;
-                    if (T >= 2 && lw.wq_a.is_exl3() && lw.wkv.is_exl3() &&
+                    if (T >= 1 && lw.wq_a.is_exl3() && lw.wkv.is_exl3() &&
                         lw.wq_a.cols == (uint32_t)D && lw.wkv.cols == (uint32_t)D &&
                         lw.wq_a.exl3_n_major == lw.wkv.exl3_n_major && (((uint32_t)D) & 127u) == 0u) {
                         uint16_t* xh_a = reinterpret_cast<uint16_t*>(impl_->b_exl3_xh);
@@ -8283,7 +8368,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                         cuda_gguf::launch_rmsnorm(impl_->b_hidden, lw.attn_norm, impl_->b_norm, (uint32_t)T, (uint32_t)D, cfg.rms_norm_eps, impl_->stream);
                         impl_->run_dual_linear(lw.wq_a, lw.wkv, impl_->b_norm, impl_->b_qr, impl_->b_kv, (uint32_t)T);
                     }
-                    if (T >= 2 && lw.wq_b.is_exl3() && lw.wq_b.cols == (uint32_t)cfg.q_lora_rank &&
+                    if (T >= 1 && lw.wq_b.is_exl3() && lw.wq_b.cols == (uint32_t)cfg.q_lora_rank &&
                         (((uint32_t)cfg.q_lora_rank) & 127u) == 0u) {
                         uint16_t* xh_q = reinterpret_cast<uint16_t*>(impl_->b_exl3_xh);
                         cuda_exl3::launch_rmsnorm_hadamard128_pre_f16(
@@ -8355,7 +8440,8 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                             1.0f / std::sqrt((float)(cfg.index_head_dim * cfg.index_head_count)), impl_->stream,
                             impl_->d_tree_pos, impl_->d_tree_mask, false,
                             impl_->csa2_paged ? impl_->d_comp_block_table : nullptr,
-                            (uint32_t)impl_->csa2_max_blocks_per_slot);
+                            (uint32_t)impl_->csa2_max_blocks_per_slot,
+                            skip_idx_layer);
                     }
                     const uint8_t* comp_kv_ptr = (ratio > 0 && cfg.kv_src[(size_t)l] >= 0 && cfg.topk_src[(size_t)l] >= 0)
                         ? impl_->kv_caches[(size_t)cfg.kv_src[(size_t)l]].comp_kv : nullptr;
@@ -8376,7 +8462,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                                                             impl_->local_heads, (uint32_t)cfg.head_dim, n_nope, n_rot, 1u, freq_base_l, impl_->stream, impl_->d_tree_pos);
                     }
                     bool oa_is_xh = false;
-                    if (T >= 2 && lw.wo_a.is_exl3() && lw.wo_b.is_exl3() && lw.wo_b.exl3_suh != nullptr &&
+                    if (T >= 1 && lw.wo_a.is_exl3() && lw.wo_b.is_exl3() && lw.wo_b.exl3_suh != nullptr &&
                         (size_t)lw.wo_a.groups * (size_t)lw.wo_a.rows == (size_t)lw.wo_b.cols) {
                         float* wo_a_xh = (impl_->b_q != nullptr && impl_->b_q != impl_->b_attn_out) ? impl_->b_q : impl_->b_exl3_xh;
                         cuda_exl3::launch_exl3_grouped_gemv(
@@ -8401,7 +8487,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                         cuda_gguf::launch_hc_pre(sa, pre_attn, impl_->b_hidden, (uint32_t)T, (uint32_t)D, hc, impl_->stream);
                         cuda_gguf::launch_rmsnorm(impl_->b_hidden, lw.ffn_norm, impl_->b_norm, (uint32_t)T, (uint32_t)D, cfg.rms_norm_eps, impl_->stream);
                         cudaMemsetAsync(impl_->b_sub_out, 0, (size_t)T * D * sizeof(float), impl_->stream);
-                    } else if (overlap_shexp && T >= 2 && lw.ffn_gate_shexp.cols == (uint32_t)D && (((uint32_t)D) & 127u) == 0u) {
+                    } else if (overlap_shexp && T >= 1 && lw.ffn_gate_shexp.cols == (uint32_t)D && (((uint32_t)D) & 127u) == 0u) {
                         uint16_t* xh_g = reinterpret_cast<uint16_t*>(impl_->b_shexp_xh);
                         uint16_t* xh_u = xh_g + (size_t)T * D;
                         cuda_exl3::launch_hc_pre_rmsnorm_hadamard128_pre_dual_f16(
@@ -12558,8 +12644,7 @@ bool DeepSeekV41Model::forward_verify_commit_draft(const int32_t* h_verify_in, i
         if (!ds.layers[(size_t)il].wkv.is_exl3()) return false;
     }
     uint32_t topk_cap = (uint32_t)std::max(1, cfg.index_topk);
-    bool skip_indexer = (start_pos + T <= (int)topk_cap);
-    uint32_t gkey = ((uint32_t)T * 4u + 2u) * 2u + (skip_indexer ? 1u : 0u);
+    uint32_t gkey = ds_fwd_graph_key(T, 2, start_pos, topk_cap, cfg);
     if (impl_->fwd_graphs.find(gkey) == impl_->fwd_graphs.end()) return false;
     if (impl_->draft_graphs.find(next_B) == impl_->draft_graphs.end()) return false;
 
@@ -12615,8 +12700,7 @@ bool DeepSeekV41Model::forward_verify_commit_draft_sampled(
         if (!ds.layers[(size_t)il].wkv.is_exl3()) return false;
     }
     uint32_t topk_cap = (uint32_t)std::max(1, cfg.index_topk);
-    bool skip_indexer = (start_pos + T <= (int)topk_cap);
-    uint32_t gkey = ((uint32_t)T * 4u + 2u) * 2u + (skip_indexer ? 1u : 0u);
+    uint32_t gkey = ds_fwd_graph_key(T, 2, start_pos, topk_cap, cfg);
     if (impl_->fwd_graphs.find(gkey) == impl_->fwd_graphs.end()) return false;
     if (next_B > 0 && impl_->draft_graphs.find(next_B) == impl_->draft_graphs.end()) return false;
     int cur_k = T - 1;
@@ -12906,8 +12990,7 @@ bool DeepSeekV41Model::forward_verify_tree_commit_draft(
         if (!ds.layers[(size_t)il].wkv.is_exl3()) return false;
     }
     uint32_t topk_cap = (uint32_t)std::max(1, cfg.index_topk);
-    bool skip_indexer = (start_pos + T <= (int)topk_cap);
-    uint32_t gkey = ((uint32_t)T * 4u + 2u) * 2u + (skip_indexer ? 1u : 0u);
+    uint32_t gkey = ds_fwd_graph_key(T, 2, start_pos, topk_cap, cfg);
     if (impl_->fwd_graphs.find(gkey) == impl_->fwd_graphs.end()) return false;
     if (impl_->draft_graphs.find(next_B) == impl_->draft_graphs.end()) return false;
 

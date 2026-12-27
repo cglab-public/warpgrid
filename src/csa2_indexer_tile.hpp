@@ -24,6 +24,14 @@ static inline uint32_t csa2_f32_to_ordered_u32(float f) {
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
+static inline bool csa2_indexer_can_bypass_dpos(
+    uint32_t max_pos_plus_t,
+    uint32_t ratio,
+    uint32_t top_k) {
+    if (ratio == 0u || top_k == 0u) return false;
+    return (max_pos_plus_t / ratio) <= top_k;
+}
+
 static inline Csa2IndexerPrefillPlan plan_csa2_indexer_prefill(
     uint32_t T,
     uint32_t start_pos,

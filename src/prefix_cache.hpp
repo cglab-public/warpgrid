@@ -1661,13 +1661,17 @@ inline ExactDecoderSuffixPlan plan_exact_decoder_suffix_chunk(
         return {n, false, current_suffix_origin};
     }
     int target = (next_cp > 0 && p < next_cp && next_cp < plen) ? next_cp : plen;
-    if (target - p <= chunk) {
-        return {n, false, current_suffix_origin};
-    }
     int align = std::max(1, block_align);
     int max_enc_end = target - min_suffix_rows;
     int enc_boundary = (max_enc_end > 0) ? ((max_enc_end / align) * align) : 0;
     if (p < enc_boundary) {
+        if (target - p <= chunk) {
+            int enc_len = enc_boundary - p;
+            if (enc_len >= 1024 && target - enc_boundary <= chunk) {
+                return {enc_len, true, enc_boundary};
+            }
+            return {n, false, current_suffix_origin};
+        }
         if (p + n <= enc_boundary) {
             return {n, true, p + n};
         }

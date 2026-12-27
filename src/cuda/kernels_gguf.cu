@@ -5170,6 +5170,21 @@ __global__ void k_ds_indexer_score_topk_batched_mma(const float* __restrict__ id
         0u, nullptr, slot_bt, epb);
 }
 
+__global__ void k_ds_indexer_iota_prefill(int32_t* __restrict__ out_topk,
+                                          uint32_t T, uint32_t start_pos, uint32_t n_comp,
+                                          uint32_t ratio, uint32_t top_k,
+                                          const int32_t* __restrict__ slot_bt, uint32_t epb) {
+    uint32_t t = blockIdx.x;
+    if (t >= T) return;
+    uint32_t q_pos = start_pos + t;
+    uint32_t n_elig = (q_pos + 1u) / ratio;
+    if (n_elig > n_comp) n_elig = n_comp;
+    int32_t* dst = out_topk + (size_t)t * top_k;
+    for (uint32_t k = threadIdx.x; k < top_k; k += blockDim.x) {
+        dst[k] = (k < n_elig) ? (int32_t)csa2_map_paged_row(slot_bt, k, epb) : -1;
+    }
+}
+
 void launch_indexer_score_topk(const float* idx_q, const uint16_t* comp_ik, const float* idx_w,
                                float* scratch_scores, int32_t* out_topk,
                                uint32_t T, uint32_t start_pos, uint32_t n_comp, uint32_t max_comp,
@@ -5178,6 +5193,11 @@ void launch_indexer_score_topk(const float* idx_q, const uint16_t* comp_ik, cons
                                bool force_single_cta,
                                const int32_t* slot_bt, uint32_t epb) {
     if (T == 0u || top_k == 0u || ratio == 0u) return;
+    if (n_comp <= top_k) {
+        k_ds_indexer_iota_prefill<<<T, 256, 0, stream>>>(
+            out_topk, T, start_pos, n_comp, ratio, top_k, slot_bt, epb);
+        return;
+    }
     if (idx_dim == 128u && n_idx_head > 0u && n_idx_head <= 64u) {
         if (!force_single_cta) {
             Csa2IndexerPrefillPlan plan = plan_csa2_indexer_prefill(
@@ -8569,6 +8589,32 @@ void launch_comp_scatter_rope_batched(const float* new_kv, const float* new_ik,
         ratio, head_dim, idx_dim, n_rot, freq_base, comp_bt, max_blocks_per_slot);
 }
 
+__global__ void k_ds_indexer_iota_dpos(int32_t* __restrict__ out_topk, const int32_t* __restrict__ d_pos_slot,
+                                       uint32_t T, uint32_t max_comp, uint32_t ratio, uint32_t top_k,
+                                       const int32_t* __restrict__ d_tree_pos, const uint8_t* __restrict__ d_tree_mask,
+                                       const int32_t* __restrict__ comp_bt, uint32_t max_blocks_per_slot) {
+    uint32_t t = blockIdx.x;
+    if (t >= T) return;
+    __shared__ int32_t s_tree_blks[8];
+    uint32_t slot = 0u, n_elig = 0u, prefix_blks = 0u;
+    const int32_t* tree_blks_ptr = nullptr;
+    ds_indexer_dpos_resolve_elig(
+        d_pos_slot, T, t, ratio, d_tree_pos, d_tree_mask,
+        s_tree_blks, slot, n_elig, prefix_blks, tree_blks_ptr);
+    if (n_elig > max_comp) n_elig = max_comp;
+    const int32_t* slot_bt = (comp_bt && max_blocks_per_slot > 0u) ? (comp_bt + (size_t)slot * max_blocks_per_slot) : nullptr;
+    uint32_t epb = (slot_bt && ratio > 0u) ? (64u / ratio) : 0u;
+    int32_t* dst = out_topk + (size_t)t * top_k;
+    for (uint32_t k = threadIdx.x; k < top_k; k += blockDim.x) {
+        if (k < n_elig) {
+            uint32_t logical_blk = (tree_blks_ptr && k >= prefix_blks) ? (uint32_t)tree_blks_ptr[k - prefix_blks] : k;
+            dst[k] = (int32_t)csa2_map_paged_row(slot_bt, logical_blk, epb);
+        } else {
+            dst[k] = -1;
+        }
+    }
+}
+
 void launch_indexer_score_topk_dpos(const float* idx_q, const uint16_t* comp_ik_base, const float* idx_w,
                                     float* scratch_scores, int32_t* out_topk, const int32_t* d_pos_slot,
                                     uint32_t T, uint32_t max_comp, uint32_t n_idx_head, uint32_t idx_dim,
@@ -8576,8 +8622,14 @@ void launch_indexer_score_topk_dpos(const float* idx_q, const uint16_t* comp_ik_
                                     float iw_scale, cudaStream_t stream,
                                     const int32_t* d_tree_pos, const uint8_t* d_tree_mask,
                                     bool force_single_cta,
-                                    const int32_t* comp_bt, uint32_t max_blocks_per_slot) {
+                                    const int32_t* comp_bt, uint32_t max_blocks_per_slot,
+                                    bool skip_scoring) {
     if (T == 0u || top_k == 0u || ratio == 0u) return;
+    if (skip_scoring) {
+        k_ds_indexer_iota_dpos<<<T, 256, 0, stream>>>(
+            out_topk, d_pos_slot, T, max_comp, ratio, top_k, d_tree_pos, d_tree_mask, comp_bt, max_blocks_per_slot);
+        return;
+    }
     if (idx_dim == 128u && n_idx_head > 0u && n_idx_head <= 64u) {
         if (!force_single_cta && T < 32u && max_comp > kDsIndexerMultiCtaMinComp) {
             Csa2IndexerDecodeSplitPlan sp = plan_csa2_indexer_decode_splits(T, max_comp);
