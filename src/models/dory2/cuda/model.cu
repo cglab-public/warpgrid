@@ -6,8 +6,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <map>
@@ -61,6 +63,7 @@ struct CudaLinear {
     Dory2WeightFormat fmt = Dory2WeightFormat::Bf16;
     void* weight = nullptr;
     uint8_t* scale = nullptr;
+    uint8_t* scale_swiz = nullptr;
     __nv_bfloat16* bias = nullptr;
     float scale2 = 1.0f;
     int rows = 0;
@@ -191,7 +194,8 @@ std::vector<float> cpu_linear_vec(
 
 CudaLinear load_cuda_linear(
     DeviceArena& arena, const SafetensorsFile& loader, const Dory2Config& cfg,
-    const std::string& prefix, int rows, int cols, bool with_bias = false) {
+    const std::string& prefix, int rows, int cols, bool with_bias = false,
+    bool swizzle_tc = false, cudaStream_t stream = nullptr) {
     CudaLinear cl;
     cl.rows = rows;
     cl.cols = cols;
@@ -207,6 +211,10 @@ CudaLinear load_cuda_linear(
         loader.read_into(prefix + ".weight_scale", sc.data(), sc.size());
         cl.weight = arena.upload(w.data(), w.size());
         cl.scale = static_cast<uint8_t*>(arena.upload(sc.data(), sc.size()));
+        if (swizzle_tc && (rows % 128) == 0 && (cols % 128) == 0) {
+            cl.scale_swiz = static_cast<uint8_t*>(arena.alloc_uninit(sc.size()));
+            dory2_cuda::swizzle_block_scales(cl.scale, cl.scale_swiz, rows, cols / 32, stream);
+        }
     } else {
         std::vector<uint8_t> w(static_cast<size_t>(rows) * (cols / 2));
         std::vector<uint8_t> sc(static_cast<size_t>(rows) * (cols / 16));
@@ -217,6 +225,10 @@ CudaLinear load_cuda_linear(
         cl.weight = arena.upload(w.data(), w.size());
         cl.scale = static_cast<uint8_t*>(arena.upload(sc.data(), sc.size()));
         cl.scale2 = sc2;
+        if (swizzle_tc && (rows % 128) == 0 && (cols % 128) == 0) {
+            cl.scale_swiz = static_cast<uint8_t*>(arena.alloc_uninit(sc.size()));
+            dory2_cuda::swizzle_block_scales(cl.scale, cl.scale_swiz, rows, cols / 16, stream);
+        }
     }
     if (with_bias) {
         auto b = read_tensor_bf16(loader, prefix + ".bias");
@@ -235,10 +247,28 @@ __nv_bfloat16* upload_bf16_vec(DeviceArena& arena, const std::vector<float>& v, 
 
 struct Dory2Model::Impl {
     static constexpr int kMaxSelfSpecDraft = 7;
+    static constexpr size_t kLtWorkspaceBytes = 32u * 1024u * 1024u;
+
+    struct LtPlan {
+        cublasLtMatrixLayout_t layoutA = nullptr;
+        cublasLtMatrixLayout_t layoutB = nullptr;
+        cublasLtMatrixLayout_t layoutD = nullptr;
+        cublasLtMatmulAlgo_t algo{};
+    };
 
     DeviceArena arena;
     cudaStream_t stream = nullptr;
     cublasHandle_t cublas = nullptr;
+    cublasLtHandle_t cublas_lt = nullptr;
+    cublasLtMatmulDesc_t fp4_lt_desc = nullptr;
+    cublasLtMatmulDesc_t fp8_lt_desc = nullptr;
+    bool has_blackwell_tc = false;
+    void* lt_workspace = nullptr;
+    uint8_t* act_fp4_buf = nullptr;
+    uint8_t* act_fp4_sc_buf = nullptr;
+    uint8_t* act_fp8_buf = nullptr;
+    uint8_t* act_fp8_sc_buf = nullptr;
+    std::map<std::tuple<int, int, int, int, int>, LtPlan> lt_plans;
 
     __nv_bfloat16* embed_w = nullptr;
     __nv_bfloat16* norm_f_w = nullptr;
@@ -307,6 +337,7 @@ struct Dory2Model::Impl {
     __nv_bfloat16* gdp_conv_buf = nullptr;
     __nv_bfloat16* gdp_core_buf = nullptr;
     __nv_bfloat16* gdp_norm_buf = nullptr;
+    dory2_cuda::GdpWyScratch gdp_wy;
     float* logits_buf = nullptr;
 
     std::map<std::tuple<int, int, int>, cudaGraphExec_t> t1_graphs;
@@ -315,14 +346,126 @@ struct Dory2Model::Impl {
         for (auto& kv : t1_graphs) {
             if (kv.second) cudaGraphExecDestroy(kv.second);
         }
+        for (auto& kv : lt_plans) {
+            if (kv.second.layoutA) cublasLtMatrixLayoutDestroy(kv.second.layoutA);
+            if (kv.second.layoutB) cublasLtMatrixLayoutDestroy(kv.second.layoutB);
+            if (kv.second.layoutD) cublasLtMatrixLayoutDestroy(kv.second.layoutD);
+        }
+        if (fp4_lt_desc) cublasLtMatmulDescDestroy(fp4_lt_desc);
+        if (fp8_lt_desc) cublasLtMatmulDescDestroy(fp8_lt_desc);
+        if (cublas_lt) cublasLtDestroy(cublas_lt);
         if (cublas) cublasDestroy(cublas);
         if (stream) cudaStreamDestroy(stream);
+    }
+
+    const LtPlan* ensure_lt_plan(bool is_fp4, int M_pad, int N, int K, int ldc,
+                                 const void* a_dat, const uint8_t* a_scale,
+                                 const void* b_dat, const uint8_t* b_scale) {
+        auto key = std::make_tuple(is_fp4 ? 1 : 0, M_pad, N, K, ldc);
+        auto it = lt_plans.find(key);
+        if (it != lt_plans.end()) return &it->second;
+        cublasLtMatmulDesc_t desc = is_fp4 ? fp4_lt_desc : fp8_lt_desc;
+        cublas_check(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_scale, sizeof(a_scale)), "lt A scale");
+        cublas_check(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_scale, sizeof(b_scale)), "lt B scale");
+        cudaDataType_t ab_type = is_fp4 ? CUDA_R_4F_E2M1 : CUDA_R_8F_E4M3;
+        LtPlan plan;
+        cublas_check(cublasLtMatrixLayoutCreate(&plan.layoutA, ab_type, K, N, K), "lt layoutA");
+        cublas_check(cublasLtMatrixLayoutCreate(&plan.layoutB, ab_type, K, M_pad, K), "lt layoutB");
+        cublas_check(cublasLtMatrixLayoutCreate(&plan.layoutD, CUDA_R_16BF, N, M_pad, ldc), "lt layoutD");
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublas_check(cublasLtMatmulPreferenceCreate(&pref), "lt pref");
+        size_t ws = kLtWorkspaceBytes;
+        cublas_check(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)), "lt ws");
+        cublasLtMatmulHeuristicResult_t heurs[8]{};
+        int returned = 0;
+        cublas_check(cublasLtMatmulAlgoGetHeuristic(cublas_lt, desc, plan.layoutA, plan.layoutB, plan.layoutD, plan.layoutD, pref, 8, heurs, &returned), "lt heur");
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (returned == 0) {
+            cublasLtMatrixLayoutDestroy(plan.layoutA);
+            cublasLtMatrixLayoutDestroy(plan.layoutB);
+            cublasLtMatrixLayoutDestroy(plan.layoutD);
+            return nullptr;
+        }
+        int best_idx = 0;
+        if (returned > 1 && static_cast<int64_t>(M_pad) * N * K >= 1000000000LL) {
+            cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+            cudaEventCreate(&ev0);
+            cudaEventCreate(&ev1);
+            float best_ms = 1e30f;
+            const float alpha = 1.0f, beta = 0.0f;
+            for (int h = 0; h < returned; ++h) {
+                if (heurs[h].state != CUBLAS_STATUS_SUCCESS) continue;
+                cublasStatus_t st = cublasLtMatmul(cublas_lt, desc, &alpha, a_dat, plan.layoutA,
+                                                   b_dat, plan.layoutB, &beta, gemm_tmp_buf, plan.layoutD, gemm_tmp_buf, plan.layoutD,
+                                                   &heurs[h].algo, lt_workspace, kLtWorkspaceBytes, stream);
+                if (st != CUBLAS_STATUS_SUCCESS) continue;
+                cudaEventRecord(ev0, stream);
+                st = cublasLtMatmul(cublas_lt, desc, &alpha, a_dat, plan.layoutA,
+                                    b_dat, plan.layoutB, &beta, gemm_tmp_buf, plan.layoutD, gemm_tmp_buf, plan.layoutD,
+                                    &heurs[h].algo, lt_workspace, kLtWorkspaceBytes, stream);
+                cudaEventRecord(ev1, stream);
+                cudaEventSynchronize(ev1);
+                if (st != CUBLAS_STATUS_SUCCESS) continue;
+                float ms = 1e30f;
+                cudaEventElapsedTime(&ms, ev0, ev1);
+                if (ms < best_ms) {
+                    best_ms = ms;
+                    best_idx = h;
+                }
+            }
+            cudaEventDestroy(ev0);
+            cudaEventDestroy(ev1);
+        }
+        plan.algo = heurs[best_idx].algo;
+        return &lt_plans.emplace(key, plan).first->second;
     }
 
     void run_linear(const __nv_bfloat16* x, const CudaLinear& w, __nv_bfloat16* y_bf, float* y_f32,
                     int T, bool apply_relu2 = false, bool out_fp32 = false,
                     int out_stride = 0, int out_col_off = 0,
-                    const __nv_bfloat16* gate = nullptr, bool add_residual = false) {
+                    const __nv_bfloat16* gate = nullptr, bool add_residual = false,
+                    bool* x_fp4_ready = nullptr, bool* x_fp8_ready = nullptr) {
+        const bool can_lt = has_blackwell_tc && cublas_lt != nullptr && (T >= 16) && !out_fp32 &&
+                            w.scale_swiz != nullptr &&
+                            (w.fmt == Dory2WeightFormat::NvFp4 || w.fmt == Dory2WeightFormat::MxFp8);
+        if (can_lt) {
+            const bool is_fp4 = (w.fmt == Dory2WeightFormat::NvFp4);
+            const int M_pad = ((T + 15) / 16) * 16;
+            const int M_s_pad = ((M_pad + 127) / 128) * 128;
+            if (is_fp4) {
+                if (!x_fp4_ready || !(*x_fp4_ready)) {
+                    dory2_cuda::quant_bf16_to_nvfp4_swiz(x, act_fp4_buf, act_fp4_sc_buf, T, M_pad, M_s_pad, w.cols, stream);
+                    if (x_fp4_ready) *x_fp4_ready = true;
+                }
+            } else {
+                if (!x_fp8_ready || !(*x_fp8_ready)) {
+                    dory2_cuda::quant_bf16_to_mxfp8_swiz(x, act_fp8_buf, act_fp8_sc_buf, T, M_pad, M_s_pad, w.cols, stream);
+                    if (x_fp8_ready) *x_fp8_ready = true;
+                }
+            }
+            const bool direct_out = (w.bias == nullptr) && !apply_relu2 && (gate == nullptr) && (M_pad == T);
+            const int ldc = direct_out ? ((out_stride > 0) ? out_stride : w.rows) : w.rows;
+            __nv_bfloat16* dst = direct_out ? (y_bf + out_col_off) : gemm_tmp_buf;
+            const uint8_t* b_sc = is_fp4 ? act_fp4_sc_buf : act_fp8_sc_buf;
+            const void* b_dat = is_fp4 ? static_cast<const void*>(act_fp4_buf) : static_cast<const void*>(act_fp8_buf);
+            const LtPlan* plan = ensure_lt_plan(is_fp4, M_pad, w.rows, w.cols, ldc, w.weight, w.scale_swiz, b_dat, b_sc);
+            if (plan != nullptr) {
+                cublasLtMatmulDesc_t desc = is_fp4 ? fp4_lt_desc : fp8_lt_desc;
+                cublas_check(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w.scale_swiz, sizeof(w.scale_swiz)), "lt A sc");
+                cublas_check(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc, sizeof(b_sc)), "lt B sc");
+                const float alpha = is_fp4 ? w.scale2 : 1.0f;
+                const float beta = (direct_out && add_residual) ? 1.0f : 0.0f;
+                cublas_check(cublasLtMatmul(cublas_lt, desc, &alpha, w.weight, plan->layoutA,
+                                            b_dat, plan->layoutB, &beta, dst, plan->layoutD, dst, plan->layoutD,
+                                            &plan->algo, lt_workspace, kLtWorkspaceBytes, stream), "cublasLtMatmul");
+                if (!direct_out) {
+                    dory2_cuda::linear_epilogue_bf16(gemm_tmp_buf, w.bias, gate, y_bf, y_f32,
+                                                     T, w.rows, out_stride, out_col_off,
+                                                     apply_relu2, out_fp32, add_residual, stream);
+                }
+                return;
+            }
+        }
         const size_t w_elems = static_cast<size_t>(w.rows) * w.cols;
         const bool can_cublas = (T >= 16) && !out_fp32 && cublas != nullptr &&
                                 (w.fmt == Dory2WeightFormat::Bf16 || w_elems <= dequant_w_elems);
@@ -339,11 +482,11 @@ struct Dory2Model::Impl {
                                                   dequant_w_buf, w.rows, w.cols, stream);
                 w_bf = dequant_w_buf;
             }
-            const bool need_epilogue = (w.bias != nullptr) || apply_relu2 || (gate != nullptr) ||
-                                       add_residual || (out_stride > 0 && out_stride != w.rows) || (out_col_off != 0);
-            __nv_bfloat16* gemm_out = need_epilogue ? gemm_tmp_buf : y_bf;
+            const bool direct_out = (w.bias == nullptr) && !apply_relu2 && (gate == nullptr);
+            const int ldc = direct_out ? ((out_stride > 0) ? out_stride : w.rows) : w.rows;
+            __nv_bfloat16* gemm_out = direct_out ? (y_bf + out_col_off) : gemm_tmp_buf;
             const float alpha = 1.0f;
-            const float beta = 0.0f;
+            const float beta = (direct_out && add_residual) ? 1.0f : 0.0f;
             cublas_check(cublasGemmEx(
                 cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                 w.rows, T, w.cols,
@@ -351,9 +494,9 @@ struct Dory2Model::Impl {
                 w_bf, CUDA_R_16BF, w.cols,
                 x, CUDA_R_16BF, w.cols,
                 &beta,
-                gemm_out, CUDA_R_16BF, w.rows,
+                gemm_out, CUDA_R_16BF, ldc,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "cublasGemmEx");
-            if (need_epilogue) {
+            if (!direct_out) {
                 dory2_cuda::linear_epilogue_bf16(gemm_tmp_buf, w.bias, gate, y_bf, y_f32,
                                                  T, w.rows, out_stride, out_col_off,
                                                  apply_relu2, out_fp32, add_residual, stream);
@@ -396,9 +539,10 @@ struct Dory2Model::Impl {
             run_linear(norm_buf, ly.up_proj, mlp_up_buf, nullptr, T, true, false);
             run_linear(mlp_up_buf, ly.down_proj, x_buf, nullptr, T, false, false, 0, 0, res_gate, true);
         } else if (ly.kind == Dory2LayerType::FullAttention) {
-            run_linear(norm_buf, ly.q_proj, attn_q_buf, nullptr, T);
-            run_linear(norm_buf, ly.k_proj, attn_k_buf, nullptr, T);
-            run_linear(norm_buf, ly.v_proj, attn_v_buf, nullptr, T);
+            bool x_fp4 = false, x_fp8 = false;
+            run_linear(norm_buf, ly.q_proj, attn_q_buf, nullptr, T, false, false, 0, 0, nullptr, false, &x_fp4, &x_fp8);
+            run_linear(norm_buf, ly.k_proj, attn_k_buf, nullptr, T, false, false, 0, 0, nullptr, false, &x_fp4, &x_fp8);
+            run_linear(norm_buf, ly.v_proj, attn_v_buf, nullptr, T, false, false, 0, 0, nullptr, false, &x_fp4, &x_fp8);
             const int cidx = cfg.attn_cache_index(layer_idx, loop_idx);
             const int32_t* bt = slots[static_cast<size_t>(slot_id)].block_table;
             if (kv_fp8) {
@@ -428,12 +572,13 @@ struct Dory2Model::Impl {
             const int v_dim = m * cfg.value_dim();
             const int k_dim = m * cfg.key_dim();
             const int c_dim = cfg.conv_dim();
-            run_linear(norm_buf, ly.z_proj, gdp_z_buf, nullptr, T);
-            run_linear(norm_buf, ly.v_proj, gdp_mixed_buf, nullptr, T, false, false, c_dim, 0);
-            run_linear(norm_buf, ly.k_proj, gdp_mixed_buf, nullptr, T, false, false, c_dim, v_dim);
-            run_linear(norm_buf, ly.q_proj, gdp_mixed_buf, nullptr, T, false, false, c_dim, v_dim + k_dim);
-            run_linear(norm_buf, ly.b_proj, gdp_b_buf, nullptr, T);
-            run_linear(norm_buf, ly.a_proj, gdp_a_buf, nullptr, T);
+            bool x_fp4 = false, x_fp8 = false;
+            run_linear(norm_buf, ly.z_proj, gdp_z_buf, nullptr, T, false, false, 0, 0, nullptr, false, &x_fp4, &x_fp8);
+            run_linear(norm_buf, ly.v_proj, gdp_mixed_buf, nullptr, T, false, false, c_dim, 0, nullptr, false, &x_fp4, &x_fp8);
+            run_linear(norm_buf, ly.k_proj, gdp_mixed_buf, nullptr, T, false, false, c_dim, v_dim, nullptr, false, &x_fp4, &x_fp8);
+            run_linear(norm_buf, ly.q_proj, gdp_mixed_buf, nullptr, T, false, false, c_dim, v_dim + k_dim, nullptr, false, &x_fp4, &x_fp8);
+            run_linear(norm_buf, ly.b_proj, gdp_b_buf, nullptr, T, false, false, 0, 0, nullptr, false, &x_fp4, &x_fp8);
+            run_linear(norm_buf, ly.a_proj, gdp_a_buf, nullptr, T, false, false, 0, 0, nullptr, false, &x_fp4, &x_fp8);
             const int cidx = cfg.linear_cache_index(layer_idx, loop_idx);
             __nv_bfloat16* c_ckpt = (save_ckpt && T > 1) ? verify_conv_ckpt[static_cast<size_t>(cidx)] : nullptr;
             float* s_ckpt = (save_ckpt && T > 1) ? verify_ssm_ckpt[static_cast<size_t>(cidx)] : nullptr;
@@ -443,7 +588,7 @@ struct Dory2Model::Impl {
             dory2_cuda::gdp_recurrence(gdp_conv_buf, gdp_b_buf, gdp_a_buf, ly.A_log, ly.dt_bias,
                                        slots[static_cast<size_t>(slot_id)].ssm_state[static_cast<size_t>(cidx)],
                                        gdp_core_buf, s_ckpt, T, m, cfg.linear_num_key_heads, cfg.linear_num_value_heads,
-                                       cfg.linear_key_head_dim, cfg.linear_value_head_dim, stream);
+                                       cfg.linear_key_head_dim, cfg.linear_value_head_dim, stream, &gdp_wy);
             dory2_cuda::gdp_gated_group_rmsnorm(gdp_core_buf, gdp_z_buf, ly.gdp_norm_w, gdp_norm_buf,
                                                 T, cfg.value_dim(), cfg.gated_norm_group_size(), cfg.rms_norm_eps, stream);
             run_linear(gdp_norm_buf, ly.out_proj, x_buf, nullptr, T, false, false, 0, 0, res_gate, true);
@@ -565,6 +710,29 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
             impl->unified_memory = (prop.integrated != 0);
         }
     }
+    int dev = 0, cc_major = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev);
+    const char* no_w4a4 = std::getenv("WARPGRID_NO_NVFP4_W4A4");
+    impl->has_blackwell_tc = (cc_major >= 10) && !(no_w4a4 && std::strcmp(no_w4a4, "1") == 0);
+    if (impl->has_blackwell_tc) {
+        cublas_check(cublasLtCreate(&impl->cublas_lt), "cublasLtCreate");
+        cublasOperation_t transA = CUBLAS_OP_T;
+        cublasOperation_t transB = CUBLAS_OP_N;
+        cublasLtMatmulMatrixScale_t sm4 = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+        cublasLtMatmulMatrixScale_t sm8 = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        cublas_check(cublasLtMatmulDescCreate(&impl->fp4_lt_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), "fp4 desc");
+        cublas_check(cublasLtMatmulDescSetAttribute(impl->fp4_lt_desc, CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA)), "fp4 tA");
+        cublas_check(cublasLtMatmulDescSetAttribute(impl->fp4_lt_desc, CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB)), "fp4 tB");
+        cublas_check(cublasLtMatmulDescSetAttribute(impl->fp4_lt_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm4, sizeof(sm4)), "fp4 smA");
+        cublas_check(cublasLtMatmulDescSetAttribute(impl->fp4_lt_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm4, sizeof(sm4)), "fp4 smB");
+        cublas_check(cublasLtMatmulDescCreate(&impl->fp8_lt_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), "fp8 desc");
+        cublas_check(cublasLtMatmulDescSetAttribute(impl->fp8_lt_desc, CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA)), "fp8 tA");
+        cublas_check(cublasLtMatmulDescSetAttribute(impl->fp8_lt_desc, CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB)), "fp8 tB");
+        cublas_check(cublasLtMatmulDescSetAttribute(impl->fp8_lt_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm8, sizeof(sm8)), "fp8 smA");
+        cublas_check(cublasLtMatmulDescSetAttribute(impl->fp8_lt_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm8, sizeof(sm8)), "fp8 smB");
+        impl->lt_workspace = impl->arena.alloc_uninit(Impl::kLtWorkspaceBytes);
+    }
 
     SafetensorsFile loader;
     loader.open_dir(model_path);
@@ -660,24 +828,24 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         ly.norm_w = static_cast<__nv_bfloat16*>(impl->arena.upload(nw.data(), nw.size() * sizeof(uint16_t)));
 
         if (ly.kind == Dory2LayerType::Mlp) {
-            ly.up_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.up_proj", cfg.intermediate_size, H);
-            ly.down_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.down_proj", H, cfg.intermediate_size);
+            ly.up_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.up_proj", cfg.intermediate_size, H, false, impl->has_blackwell_tc, impl->stream);
+            ly.down_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.down_proj", H, cfg.intermediate_size, false, impl->has_blackwell_tc, impl->stream);
         } else if (ly.kind == Dory2LayerType::FullAttention) {
             const int q_dim = cfg.num_attention_heads * cfg.head_dim;
             const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-            ly.q_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.q_proj", q_dim, H);
-            ly.k_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.k_proj", kv_dim, H);
-            ly.v_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.v_proj", kv_dim, H);
-            ly.o_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.o_proj", H, q_dim);
+            ly.q_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.q_proj", q_dim, H, false, impl->has_blackwell_tc, impl->stream);
+            ly.k_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.k_proj", kv_dim, H, false, impl->has_blackwell_tc, impl->stream);
+            ly.v_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.v_proj", kv_dim, H, false, impl->has_blackwell_tc, impl->stream);
+            ly.o_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.o_proj", H, q_dim, false, impl->has_blackwell_tc, impl->stream);
         } else {
             const int m = cfg.linear_num_householder;
-            ly.z_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.z_proj", cfg.value_dim(), H);
-            ly.v_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.v_proj", m * cfg.value_dim(), H);
-            ly.k_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.k_proj", m * cfg.key_dim(), H);
-            ly.q_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.q_proj", cfg.key_dim(), H);
-            ly.b_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.b_proj", m * cfg.linear_num_value_heads, H);
-            ly.a_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.a_proj", cfg.linear_num_value_heads, H);
-            ly.out_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.out_proj", H, cfg.value_dim());
+            ly.z_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.z_proj", cfg.value_dim(), H, false, impl->has_blackwell_tc, impl->stream);
+            ly.v_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.v_proj", m * cfg.value_dim(), H, false, impl->has_blackwell_tc, impl->stream);
+            ly.k_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.k_proj", m * cfg.key_dim(), H, false, impl->has_blackwell_tc, impl->stream);
+            ly.q_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.q_proj", cfg.key_dim(), H, false, impl->has_blackwell_tc, impl->stream);
+            ly.b_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.b_proj", m * cfg.linear_num_value_heads, H, false, impl->has_blackwell_tc, impl->stream);
+            ly.a_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.a_proj", cfg.linear_num_value_heads, H, false, impl->has_blackwell_tc, impl->stream);
+            ly.out_proj = load_cuda_linear(impl->arena, loader, cfg, p + ".mixer.out_proj", H, cfg.value_dim(), false, impl->has_blackwell_tc, impl->stream);
             auto cw = read_tensor_bf16(loader, p + ".mixer.conv1d.weight");
             ly.conv1d_w = static_cast<__nv_bfloat16*>(impl->arena.upload(cw.data(), cw.size() * sizeof(uint16_t)));
             auto alog = read_tensor_f32(loader, p + ".mixer.A_log");
@@ -699,8 +867,8 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
             auto tb = read_tensor_f32(loader, lc + ".gate_head.bias");
             std::vector<float> agw, agb;
             if (R > 0) {
-                ly.adapter_down = load_cuda_linear(impl->arena, loader, cfg, lc + ".down_proj", R, H);
-                ly.adapter_up = load_cuda_linear(impl->arena, loader, cfg, lc + ".up_proj", H, R);
+                ly.adapter_down = load_cuda_linear(impl->arena, loader, cfg, lc + ".down_proj", R, H, false, impl->has_blackwell_tc, impl->stream);
+                ly.adapter_up = load_cuda_linear(impl->arena, loader, cfg, lc + ".up_proj", H, R, false, impl->has_blackwell_tc, impl->stream);
                 agw = read_linear_weight_f32(loader, cfg, lc + ".adapter_gate.weight", R, C);
                 agb = read_tensor_f32(loader, lc + ".adapter_gate.bias");
             }
@@ -784,10 +952,19 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     }
 
     const size_t Tmax = static_cast<size_t>(max_chunk);
+    const size_t Tmax_pad = ((Tmax + 15u) / 16u) * 16u;
+    const size_t Tmax_s_pad = ((Tmax_pad + 127u) / 128u) * 128u;
     const size_t max_out_dim = static_cast<size_t>(std::max({cfg.intermediate_size, cfg.conv_dim(), H}));
+    const size_t max_k_dim = static_cast<size_t>(std::max({cfg.intermediate_size, cfg.value_dim(), cfg.num_attention_heads * cfg.head_dim, H}));
     impl->dequant_w_elems = static_cast<size_t>(std::max(cfg.intermediate_size, cfg.linear_num_householder * cfg.value_dim())) * H;
     impl->dequant_w_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(impl->dequant_w_elems * sizeof(__nv_bfloat16)));
-    impl->gemm_tmp_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(Tmax * max_out_dim * sizeof(__nv_bfloat16)));
+    impl->gemm_tmp_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(Tmax_pad * max_out_dim * sizeof(__nv_bfloat16)));
+    if (impl->has_blackwell_tc) {
+        impl->act_fp4_buf = static_cast<uint8_t*>(impl->arena.alloc_uninit(Tmax_pad * (max_k_dim / 2u)));
+        impl->act_fp4_sc_buf = static_cast<uint8_t*>(impl->arena.alloc_uninit(Tmax_s_pad * (max_k_dim / 16u)));
+        impl->act_fp8_buf = static_cast<uint8_t*>(impl->arena.alloc_uninit(Tmax_pad * max_k_dim));
+        impl->act_fp8_sc_buf = static_cast<uint8_t*>(impl->arena.alloc_uninit(Tmax_s_pad * (max_k_dim / 32u)));
+    }
 
     impl->ids_buf = static_cast<int32_t*>(impl->arena.alloc(Tmax * sizeof(int32_t)));
     impl->d_pos_buf = static_cast<int32_t*>(impl->arena.alloc(sizeof(int32_t)));
@@ -815,6 +992,18 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     impl->gdp_conv_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.conv_dim() * sizeof(__nv_bfloat16)));
     impl->gdp_core_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.value_dim() * sizeof(__nv_bfloat16)));
     impl->gdp_norm_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.value_dim() * sizeof(__nv_bfloat16)));
+    if (max_chunk >= 32 && cfg.linear_num_householder == 3 &&
+        cfg.linear_key_head_dim == 64 && cfg.linear_value_head_dim == 32) {
+        const int mc = (max_chunk + 15) / 16;
+        const size_t hv = static_cast<size_t>(cfg.linear_num_value_heads);
+        const size_t hk = static_cast<size_t>(cfg.linear_num_key_heads);
+        impl->gdp_wy.max_chunks = mc;
+        impl->gdp_wy.u_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(static_cast<size_t>(mc) * hv * 48u * 32u * sizeof(__nv_bfloat16)));
+        impl->gdp_wy.w_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(static_cast<size_t>(mc) * hv * 48u * 64u * sizeof(__nv_bfloat16)));
+        impl->gdp_wy.s_hist = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(static_cast<size_t>(mc) * hv * 32u * 64u * sizeof(__nv_bfloat16)));
+        impl->gdp_wy.k_norm = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(static_cast<size_t>(mc) * hk * 48u * 64u * sizeof(__nv_bfloat16)));
+        impl->gdp_wy.g_buf = static_cast<float*>(impl->arena.alloc_uninit(static_cast<size_t>(mc) * hv * 16u * sizeof(float)));
+    }
     impl->logits_buf = static_cast<float*>(impl->arena.alloc(static_cast<size_t>(cfg.vocab_size) * sizeof(float)));
 
     model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
