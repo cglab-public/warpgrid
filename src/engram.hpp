@@ -667,7 +667,13 @@ class EngramTable {
     std::vector<uint32_t> scratch_seen_gen_;
     uint32_t scratch_gen_ = 0u;
     std::unique_ptr<StPool> pool_;
-    std::thread async_prefetch_;
+    std::thread prefetch_worker_;
+    std::mutex prefetch_mu_;
+    std::condition_variable prefetch_cv_work_;
+    std::condition_variable prefetch_cv_done_;
+    std::function<void()> prefetch_fn_;
+    bool prefetch_busy_ = false;
+    bool prefetch_stop_ = false;
     std::exception_ptr async_err_;
 #ifdef WARPGRID_HAS_IO_URING
     struct io_uring ring_{};
@@ -677,14 +683,23 @@ class EngramTable {
     static constexpr size_t kUringBatch = 128;
     static constexpr size_t kUringSlotBytes = 8192;
 
+    static bool init_uring_fast(unsigned entries, struct io_uring* r) {
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_COOP_TASKRUN)
+        struct io_uring_params p{};
+        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+        if (::io_uring_queue_init_params(entries, r, &p) == 0) return true;
+#endif
+        return (::io_uring_queue_init(entries, r, 0) == 0);
+    }
+
     struct UringWorkerPool {
-        static constexpr size_t kWorkers = 4;
-        static constexpr size_t kWorkerSlots = 128;
+        static constexpr size_t kWorkers = 8;
+        static constexpr size_t kWorkerSlots = 64;
         std::vector<std::thread> threads;
         std::mutex mu;
         std::condition_variable cv_work;
         std::condition_variable cv_done;
-        std::function<bool(size_t, struct io_uring*, uint8_t*)> fn;
+        std::function<bool(size_t, struct io_uring*, uint8_t*, int&)> fn;
         size_t active_workers = 0;
         uint64_t gen = 0;
         bool stop = false;
@@ -696,7 +711,8 @@ class EngramTable {
                 threads.emplace_back([this, id]() {
                     struct io_uring r{};
                     uint8_t* slab = nullptr;
-                    bool r_ok = (::io_uring_queue_init((unsigned)(kWorkerSlots * 2), &r, 0) == 0);
+                    int reg_fd = -1;
+                    bool r_ok = init_uring_fast((unsigned)(kWorkerSlots * 2), &r);
                     if (r_ok) {
                         if (::posix_memalign(reinterpret_cast<void**>(&slab), 4096, kWorkerSlots * 2 * kUringSlotBytes) != 0) {
                             ::io_uring_queue_exit(&r);
@@ -712,21 +728,28 @@ class EngramTable {
                         my_gen = gen;
                         auto work = fn;
                         lk.unlock();
-                        bool ok = work(id, r_ok ? &r : nullptr, slab);
+                        bool ok = work(id, r_ok ? &r : nullptr, slab, reg_fd);
                         if (!ok && r_ok) {
+                            if (reg_fd >= 0) {
+                                ::io_uring_unregister_files(&r);
+                                reg_fd = -1;
+                            }
                             ::io_uring_queue_exit(&r);
                             r_ok = false;
                         }
                         lk.lock();
                         if (--active_workers == 0) cv_done.notify_one();
                     }
-                    if (r_ok) ::io_uring_queue_exit(&r);
+                    if (r_ok) {
+                        if (reg_fd >= 0) ::io_uring_unregister_files(&r);
+                        ::io_uring_queue_exit(&r);
+                    }
                     if (slab) std::free(slab);
                 });
             }
         }
 
-        void run(std::function<bool(size_t, struct io_uring*, uint8_t*)> f) {
+        void run(std::function<bool(size_t, struct io_uring*, uint8_t*, int&)> f) {
             ensure();
             std::unique_lock<std::mutex> lk(mu);
             fn = std::move(f);
@@ -1009,7 +1032,7 @@ class EngramTable {
             std::atomic<bool> all_ok{true};
             std::mutex err_mu;
             std::exception_ptr first_err;
-            uring_pool_->run([&](size_t w, struct io_uring* r, uint8_t* slab) -> bool {
+            uring_pool_->run([&](size_t w, struct io_uring* r, uint8_t* slab, int&) -> bool {
                 if (!r || !slab) {
                     all_ok.store(false, std::memory_order_relaxed);
                     return false;
@@ -1055,7 +1078,8 @@ class EngramTable {
     static bool read_packed_slice_uring_t(struct io_uring* ring, uint8_t* slab, size_t max_slots,
                                           const PackedLayerTable& tbl, const uint64_t* row_ids,
                                           const size_t* idxs, const size_t* stage_idxs, size_t count,
-                                          OutT* out_buf, uint8_t* raw_stage, size_t raw_stride, size_t row_elems) {
+                                          OutT* out_buf, uint8_t* raw_stage, size_t raw_stride, size_t row_elems,
+                                          bool use_fixed_fd = false) {
         if (count == 0) return true;
         std::vector<size_t> rel(max_slots, 0);
         std::vector<size_t> slot_idx(max_slots, 0);
@@ -1079,7 +1103,8 @@ class EngramTable {
             uint8_t* buf = slab + slot * kUringSlotBytes;
             struct io_uring_sqe* sqe = ::io_uring_get_sqe(ring);
             if (!sqe) return false;
-            ::io_uring_prep_read(sqe, tbl.fd, buf, (unsigned)len, (uint64_t)off);
+            ::io_uring_prep_read(sqe, use_fixed_fd ? 0 : tbl.fd, buf, (unsigned)len, (uint64_t)off);
+            if (use_fixed_fd) sqe->flags |= IOSQE_FIXED_FILE;
             ::io_uring_sqe_set_data64(sqe, (uint64_t)slot);
             slot_idx[slot] = idx;
             slot_stage[slot] = st_idx;
@@ -1096,10 +1121,16 @@ class EngramTable {
                 }
                 ++next_i;
             }
-            while (::io_uring_sq_ready(ring) > 0u) {
-                int sub = ::io_uring_submit(ring);
-                if (sub == -EINTR) continue;
-                if (sub <= 0) return false;
+            if (::io_uring_sq_ready(ring) > 0u) {
+                unsigned wait_nr = (inflight > 0 && ::io_uring_cq_ready(ring) == 0u) ? 1u : 0u;
+                while (::io_uring_sq_ready(ring) > 0u) {
+                    int sub = wait_nr > 0u
+                        ? ::io_uring_submit_and_wait(ring, wait_nr)
+                        : ::io_uring_submit(ring);
+                    if (sub == -EINTR) continue;
+                    if (sub < 0) return false;
+                    wait_nr = 0u;
+                }
             }
             if (inflight == 0) break;
             unsigned n_got = ::io_uring_peek_batch_cqe(ring, cqes, 64);
@@ -1149,17 +1180,28 @@ class EngramTable {
             std::atomic<bool> all_ok{true};
             std::mutex err_mu;
             std::exception_ptr first_err;
-            uring_pool_->run([&](size_t w, struct io_uring* r, uint8_t* slab) -> bool {
+            uring_pool_->run([&](size_t w, struct io_uring* r, uint8_t* slab, int& reg_fd) -> bool {
                 if (!r || !slab) {
                     all_ok.store(false, std::memory_order_relaxed);
                     return false;
                 }
+                if (reg_fd != tbl.fd) {
+                    if (reg_fd >= 0) {
+                        ::io_uring_unregister_files(r);
+                        reg_fd = -1;
+                    }
+                    int fds[1] = { tbl.fd };
+                    if (::io_uring_register_files(r, fds, 1) == 0) {
+                        reg_fd = tbl.fd;
+                    }
+                }
+                bool use_fixed = (reg_fd == tbl.fd && reg_fd >= 0);
                 size_t b = w * scratch_sorted_idxs_.size() / UringWorkerPool::kWorkers;
                 size_t e = (w + 1) * scratch_sorted_idxs_.size() / UringWorkerPool::kWorkers;
                 try {
                     bool ok = read_packed_slice_uring_t(r, slab, UringWorkerPool::kWorkerSlots * 2u, tbl, row_ids,
                                                         scratch_sorted_idxs_.data() + b, scratch_order_.data() + b, e - b,
-                                                        out_buf, raw_stage, raw_stride, row_elems);
+                                                        out_buf, raw_stage, raw_stride, row_elems, use_fixed);
                     if (!ok) all_ok.store(false, std::memory_order_relaxed);
                     return ok;
                 } catch (...) {
@@ -1217,6 +1259,9 @@ class EngramTable {
     }
 
     void close_packed() noexcept {
+#ifdef WARPGRID_HAS_IO_URING
+        uring_pool_.reset();
+#endif
 #ifndef _WIN32
         for (auto& kv : packed_layers_) {
             if (kv.second.fd >= 0) {
@@ -1988,46 +2033,75 @@ public:
         }
     }
 
+    void run_prefetch_async(std::function<void()> fn) {
+        wait_prefetch();
+        if (!prefetch_worker_.joinable()) {
+            prefetch_stop_ = false;
+            prefetch_worker_ = std::thread([this]() {
+                while (true) {
+                    std::function<void()> task;
+                    {
+                        std::unique_lock<std::mutex> lk(prefetch_mu_);
+                        prefetch_cv_work_.wait(lk, [&]() { return prefetch_stop_ || prefetch_busy_; });
+                        if (prefetch_stop_ && !prefetch_busy_) return;
+                        task = std::move(prefetch_fn_);
+                    }
+                    try {
+                        if (task) task();
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(prefetch_mu_);
+                        async_err_ = std::current_exception();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(prefetch_mu_);
+                        prefetch_busy_ = false;
+                    }
+                    prefetch_cv_done_.notify_one();
+                }
+            });
+        }
+        {
+            std::lock_guard<std::mutex> lk(prefetch_mu_);
+            async_err_ = nullptr;
+            prefetch_fn_ = std::move(fn);
+            prefetch_busy_ = true;
+        }
+        prefetch_cv_work_.notify_one();
+    }
+
     void prefetch_layer_rows_async(int layer_id, std::vector<uint64_t> row_ids,
                                    float* out_fp32, size_t row_elems) {
-        wait_prefetch();
-        async_err_ = nullptr;
-        async_prefetch_ = std::thread([this, layer_id, rows = std::move(row_ids), out_fp32, row_elems]() {
-            try {
-                lookup_layer_rows_parallel(layer_id, rows.data(), rows.size(), out_fp32, row_elems);
-            } catch (...) {
-                async_err_ = std::current_exception();
-            }
+        run_prefetch_async([this, layer_id, rows = std::move(row_ids), out_fp32, row_elems]() {
+            lookup_layer_rows_parallel(layer_id, rows.data(), rows.size(), out_fp32, row_elems);
         });
     }
 
     void prefetch_layer_rows_async_bf16(int layer_id, std::vector<uint64_t> row_ids,
                                         uint16_t* out_bf16, size_t row_elems) {
-        wait_prefetch();
-        async_err_ = nullptr;
-        async_prefetch_ = std::thread([this, layer_id, rows = std::move(row_ids), out_bf16, row_elems]() {
-            try {
-                lookup_layer_rows_parallel_bf16(layer_id, rows.data(), rows.size(), out_bf16, row_elems);
-            } catch (...) {
-                async_err_ = std::current_exception();
-            }
+        run_prefetch_async([this, layer_id, rows = std::move(row_ids), out_bf16, row_elems]() {
+            lookup_layer_rows_parallel_bf16(layer_id, rows.data(), rows.size(), out_bf16, row_elems);
         });
     }
 
     void wait_prefetch() {
-        if (async_prefetch_.joinable()) {
-            async_prefetch_.join();
-        }
+        std::unique_lock<std::mutex> lk(prefetch_mu_);
+        prefetch_cv_done_.wait(lk, [&]() { return !prefetch_busy_; });
         if (async_err_) {
             auto e = async_err_;
             async_err_ = nullptr;
+            lk.unlock();
             std::rethrow_exception(e);
         }
     }
 
     ~EngramTable() {
-        if (async_prefetch_.joinable()) {
-            async_prefetch_.join();
+        if (prefetch_worker_.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(prefetch_mu_);
+                prefetch_stop_ = true;
+            }
+            prefetch_cv_work_.notify_one();
+            prefetch_worker_.join();
         }
         close_packed();
 #ifdef WARPGRID_HAS_IO_URING

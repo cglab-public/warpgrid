@@ -8353,6 +8353,49 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
         }
     }
 
+    bool early_l0_launched = false;
+    if ((tp_size <= 1 || tp_rank == 0 || impl_->engram_sharded_tp) &&
+        !engram_overlap && async_engram_l0 && impl_->has_engram &&
+        cfg.ple_n_heads > 0 && cfg.ple_head_dim > 0 && engram.is_open()) {
+        early_l0_launched = true;
+        int l0_id = cfg.ple_layers[0];
+        bool bf16_io = impl_->engram_bf16_io;
+        float* out_f32 = impl_->h_engram_tmp.data();
+        auto bp_copy = bp;
+        engram.run_prefetch_async([this, bp_copy, slot_id, start_pos, T, l0_id, bf16_io, out_f32]() {
+            std::vector<int32_t> row_ids((size_t)cfg.ple_n_heads, 0);
+            std::vector<uint64_t> all_rows((size_t)T * (size_t)cfg.ple_n_heads, 0);
+            if (bp_copy.active) {
+                for (int r = 0; r < bp_copy.n_reqs; ++r) {
+                    const auto& hist = impl_->slot_tok_history[(size_t)bp_copy.slots[r]];
+                    for (int t = 0; t < bp_copy.lens[r]; ++t) {
+                        cfg.engram_hash_token(0, hist, bp_copy.pos[r] + t, row_ids.data());
+                        for (int h = 0; h < cfg.ple_n_heads; ++h) {
+                            all_rows[(size_t)(bp_copy.offs[r] + t) * (size_t)cfg.ple_n_heads + (size_t)h] = (uint64_t)(uint32_t)row_ids[(size_t)h];
+                        }
+                    }
+                }
+            } else {
+                const auto& hist = impl_->slot_tok_history[(size_t)slot_id];
+                for (int t = 0; t < T; ++t) {
+                    cfg.engram_hash_token(0, hist, start_pos + t, row_ids.data());
+                    for (int h = 0; h < cfg.ple_n_heads; ++h) {
+                        all_rows[(size_t)t * (size_t)cfg.ple_n_heads + (size_t)h] = (uint64_t)(uint32_t)row_ids[(size_t)h];
+                    }
+                }
+            }
+            if (bf16_io) {
+                engram.lookup_layer_rows_parallel_bf16(
+                    l0_id, all_rows.data(), all_rows.size(),
+                    reinterpret_cast<uint16_t*>(out_f32), (size_t)cfg.ple_head_dim);
+            } else {
+                engram.lookup_layer_rows_parallel(
+                    l0_id, all_rows.data(), all_rows.size(),
+                    out_f32, (size_t)cfg.ple_head_dim);
+            }
+        });
+    }
+
     if (tp_size <= 1 || tp_rank == 0) {
         impl_->embed_tokens_to_gpu(gguf, cfg.vocab_size, D, h_tokens, T);
         if (!impl_->batch_prefill.active) {
@@ -8360,7 +8403,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
         }
     }
 
-    if (tp_size <= 1 || tp_rank == 0 || impl_->engram_sharded_tp) {
+    if (!early_l0_launched && (tp_size <= 1 || tp_rank == 0 || impl_->engram_sharded_tp)) {
         if (!engram_overlap && impl_->has_engram && cfg.ple_n_heads > 0 && cfg.ple_head_dim > 0) {
             std::vector<int32_t> row_ids((size_t)cfg.ple_n_heads, 0);
             size_t ple_dim = (size_t)cfg.ple_n_heads * (size_t)cfg.ple_head_dim;
@@ -9596,35 +9639,42 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                     }
                 }
                 if ((tp_size <= 1 || tp_rank == 0 || impl_->engram_sharded_tp) && engram.is_open()) {
-                    std::vector<int32_t> row_ids((size_t)cfg.ple_n_heads, 0);
-                    std::vector<uint64_t> rows1((size_t)T * (size_t)cfg.ple_n_heads, 0);
-                    if (bp.active) {
-                        for (int r = 0; r < bp.n_reqs; ++r) {
-                            const auto& hist = impl_->slot_tok_history[(size_t)bp.slots[r]];
-                            for (int t = 0; t < bp.lens[r]; ++t) {
-                                cfg.engram_hash_token(1, hist, bp.pos[r] + t, row_ids.data());
+                    int l1_id = cfg.ple_layers[1];
+                    bool bf16_io = impl_->engram_bf16_io;
+                    float* out_f32 = impl_->h_engram_tmp_async.data();
+                    auto bp_copy = bp;
+                    engram.run_prefetch_async([this, bp_copy, slot_id, start_pos, T, l1_id, bf16_io, out_f32]() {
+                        std::vector<int32_t> row_ids((size_t)cfg.ple_n_heads, 0);
+                        std::vector<uint64_t> rows1((size_t)T * (size_t)cfg.ple_n_heads, 0);
+                        if (bp_copy.active) {
+                            for (int r = 0; r < bp_copy.n_reqs; ++r) {
+                                const auto& hist = impl_->slot_tok_history[(size_t)bp_copy.slots[r]];
+                                for (int t = 0; t < bp_copy.lens[r]; ++t) {
+                                    cfg.engram_hash_token(1, hist, bp_copy.pos[r] + t, row_ids.data());
+                                    for (int h = 0; h < cfg.ple_n_heads; ++h) {
+                                        rows1[(size_t)(bp_copy.offs[r] + t) * (size_t)cfg.ple_n_heads + (size_t)h] = (uint64_t)(uint32_t)row_ids[(size_t)h];
+                                    }
+                                }
+                            }
+                        } else {
+                            const auto& hist = impl_->slot_tok_history[(size_t)slot_id];
+                            for (int t = 0; t < T; ++t) {
+                                cfg.engram_hash_token(1, hist, start_pos + t, row_ids.data());
                                 for (int h = 0; h < cfg.ple_n_heads; ++h) {
-                                    rows1[(size_t)(bp.offs[r] + t) * (size_t)cfg.ple_n_heads + (size_t)h] = (uint64_t)(uint32_t)row_ids[(size_t)h];
+                                    rows1[(size_t)t * (size_t)cfg.ple_n_heads + (size_t)h] = (uint64_t)(uint32_t)row_ids[(size_t)h];
                                 }
                             }
                         }
-                    } else {
-                        const auto& hist = impl_->slot_tok_history[(size_t)slot_id];
-                        for (int t = 0; t < T; ++t) {
-                            cfg.engram_hash_token(1, hist, start_pos + t, row_ids.data());
-                            for (int h = 0; h < cfg.ple_n_heads; ++h) {
-                                rows1[(size_t)t * (size_t)cfg.ple_n_heads + (size_t)h] = (uint64_t)(uint32_t)row_ids[(size_t)h];
-                            }
+                        if (bf16_io) {
+                            engram.lookup_layer_rows_parallel_bf16(
+                                l1_id, rows1.data(), rows1.size(),
+                                reinterpret_cast<uint16_t*>(out_f32), (size_t)cfg.ple_head_dim);
+                        } else {
+                            engram.lookup_layer_rows_parallel(
+                                l1_id, rows1.data(), rows1.size(),
+                                out_f32, (size_t)cfg.ple_head_dim);
                         }
-                    }
-                    if (impl_->engram_bf16_io) {
-                        engram.prefetch_layer_rows_async_bf16(
-                            cfg.ple_layers[1], std::move(rows1),
-                            reinterpret_cast<uint16_t*>(impl_->h_engram_tmp_async.data()), (size_t)cfg.ple_head_dim);
-                    } else {
-                        engram.prefetch_layer_rows_async(cfg.ple_layers[1], std::move(rows1),
-                                                         impl_->h_engram_tmp_async.data(), (size_t)cfg.ple_head_dim);
-                    }
+                    });
                 }
             } else if (async_engram_l1 && e_idx == 1) {
                 size_t ple_dim = (size_t)cfg.ple_n_heads * (size_t)cfg.ple_head_dim;

@@ -510,11 +510,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     model_.forward_and_greedy(w_toks, 1, 0, s);
                     model_.commit_dspark_context(1, s);
                 }
-                int32_t wb_toks[16] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
-                int32_t wb_slots[16] = {};
-                int32_t wb_pos[16] = {};
-                int32_t wb_out[16] = {};
-                static constexpr int kWuBuckets[] = {2, 4, 6, 8, 10, 12, 16};
+                int32_t wb_toks[24] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
+                int32_t wb_slots[24] = {};
+                int32_t wb_pos[24] = {};
+                int32_t wb_out[24] = {};
+                static constexpr int kWuBuckets[] = {2, 4, 6, 8, 10, 12, 16, 20};
                 for (int bk : kWuBuckets) {
                     if (bk > model_.max_batch_tokens) continue;
                     int ns = (bk <= 10) ? std::min(2, wu_batch_slots) : wu_batch_slots;
@@ -539,14 +539,14 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 int32_t wd_pos[4] = {1, 1, 1, 1};
                 int32_t wd_slots[4] = {0, 1, 2, 3};
                 int32_t wd_drafts[32] = {};
-                int dl2 = std::min(3, wu_b);
+                int dl2 = std::min(5, wu_b);
                 if (dl2 >= 1) {
                     for (int rep = 0; rep < 2; ++rep) {
                         model_.draft_tokens_batch(wd_anchors, wd_pos, wd_slots, 2, dl2, wd_drafts);
                     }
                 }
                 if (wu_batch_slots >= 3) {
-                    int dl3 = std::min(3, wu_b);
+                    int dl3 = std::min(4, wu_b);
                     if (dl3 >= 1) {
                         for (int rep = 0; rep < 2; ++rep) {
                             model_.draft_tokens_batch(wd_anchors, wd_pos, wd_slots, 3, dl3, wd_drafts);
@@ -554,7 +554,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     }
                 }
                 if (wu_batch_slots >= 4) {
-                    int dl4 = std::min(3, wu_b);
+                    int dl4 = std::min(4, wu_b);
                     if (dl4 >= 1) {
                         for (int rep = 0; rep < 2; ++rep) {
                             model_.draft_tokens_batch(wd_anchors, wd_pos, wd_slots, 4, dl4, wd_drafts);
@@ -1871,7 +1871,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     int32_t h_slots[kMaxBatchSlots], h_pos[kMaxBatchSlots], h_anchors[kMaxBatchSlots], h_lens[kMaxBatchSlots], h_offs[kMaxBatchSlots];
                     int max_bv = model_.max_batch_verify_tokens();
                     int draft_L = use_conf_ragged
-                        ? std::min(model_.draft_k, (B == 2) ? 3 : ((B <= 4) ? 3 : 2))
+                        ? std::min(model_.draft_k, (B == 2) ? 5 : ((B <= 4) ? 4 : 2))
                         : batch_k;
                     bool blocks_ok = (draft_L >= 1);
                     bool batch_preempted = false;
@@ -1979,7 +1979,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                             batch_suf_toks[b][j] = suf_b[j];
                                             flat_probs[b * draft_L + j] = std::max(flat_probs[b * draft_L + j], 0.85f);
                                         }
-                                    } else if (n_suf >= 4 && flat_probs[b * draft_L] < 0.50f) {
+                                    } else if (n_suf >= 3 && flat_probs[b * draft_L] < 0.50f) {
                                         used_batch_suffix[b] = true;
                                         batch_suf_len[b] = n_suf;
                                         for (int j = 0; j < n_suf; ++j) {
@@ -1996,8 +1996,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 surv[b][j] = prod;
                             }
                         }
-                        int T_max = (B == 2) ? 8 : ((B == 3) ? 12 : ((B == 4) ? 16 : std::min(kMaxChainedBatchVerifyTokens, std::min(max_bv, B * (draft_L + 1)))));
-                        // Cost-derived greedy joint allocation with bucketed total_v (<=4 CUDA graphs per B).
+                        int T_max = std::min(
+                            (B == 2) ? 12 : ((B == 3) ? 15 : ((B == 4) ? 20 : kMaxChainedBatchVerifyTokens)),
+                            std::min(kMaxChainedBatchVerifyTokens, std::min(max_bv, B * (draft_L + 1))));
                         const bool batch_pruned = model_.is_router_pruned();
                         auto est_batch_ms = [&](int tv) -> float {
                             double prior = dspark_batch_prior_round_ms(B, tv, batch_pruned);
@@ -2009,9 +2010,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         float best_rate = total_E / est_batch_ms(total_v);
                         auto is_bucket = [&](int tv) -> bool {
                             if (tv == T_max || tv == B) return true;
-                            if (B == 2) return (tv == 4 || tv == 6 || tv == 8);
-                            if (B == 3) return (tv == 6 || tv == 9);
-                            if (B == 4) return (tv == 8 || tv == 10 || tv == 12);
+                            if (B == 2) return (tv == 4 || tv == 6 || tv == 8 || tv == 10 || tv == 12);
+                            if (B == 3) return (tv == 6 || tv == 8 || tv == 10 || tv == 12);
+                            if (B == 4) return (tv == 8 || tv == 10 || tv == 12 || tv == 16 || tv == 20);
                             return (tv == 12 || tv == 16 || tv == 20);
                         };
                         while (total_v < T_max) {

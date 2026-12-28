@@ -36631,7 +36631,7 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(ink::elastic_batch_draft_k(F::Inkling2Mini, true, 8, 7, false, 2048) >= 1);
 
         EXPECT_EQ(ink::elastic_batch_draft_k(F::DeepSeekV41, false, 1, 7, false, 2048), 7);
-        EXPECT_EQ(ink::elastic_batch_draft_k(F::DeepSeekV41, false, 2, 7, false, 2048), 4);
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::DeepSeekV41, false, 2, 7, false, 2048), 5);
         EXPECT_EQ(ink::elastic_batch_draft_k(F::DeepSeekV41, false, 4, 7, false, 2048), 4);
         EXPECT_EQ(ink::elastic_batch_draft_k(F::DeepSeekV41, false, 8, 7, false, 2048), 2);
 
@@ -46910,6 +46910,26 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < out_bf16_a.size(); ++i) {
             EXPECT_EQ(out_bf16_a[i], out_bf16_b[i]);
         }
+    });
+    run_test("engram_persistent_prefetch_worker", []() {
+        ink::EngramTable tbl;
+        int sum = 0;
+        for (int i = 1; i <= 4; ++i) {
+            tbl.run_prefetch_async([&sum, i]() { sum += i; });
+            tbl.wait_prefetch();
+        }
+        EXPECT_EQ(sum, 10);
+        tbl.run_prefetch_async([]() { throw std::runtime_error("prefetch_boom"); });
+        bool caught = false;
+        try {
+            tbl.wait_prefetch();
+        } catch (const std::runtime_error& e) {
+            caught = (std::string(e.what()) == "prefetch_boom");
+        }
+        EXPECT_TRUE(caught);
+        tbl.run_prefetch_async([&sum]() { sum += 5; });
+        tbl.wait_prefetch();
+        EXPECT_EQ(sum, 15);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
