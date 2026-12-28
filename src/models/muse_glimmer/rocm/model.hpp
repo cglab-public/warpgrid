@@ -5,6 +5,7 @@
 #include "model_backend.hpp"
 #include "models/inkling/rocm/kernels.hpp"
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/vision.hpp"
 #include "models/muse_glimmer/rocm/dflash2.hpp"
 #include "models/muse_glimmer/rocm/kernels.hpp"
 #include "models/qwen4/rocm/kernels.hpp"
@@ -60,6 +61,65 @@ struct MuseGlimmerSlotCacheRocm {
     std::vector<__hip_bfloat16*> v_caches;
 };
 
+struct MuseGlimmerVisionLinearRocm {
+    enum class Kind { None, Bf16, MxFp8, NvFp4 };
+    Kind kind = Kind::None;
+    int N = 0;
+    int K = 0;
+    __hip_bfloat16* bf16 = nullptr;
+    uint8_t* fp8 = nullptr;
+    uint8_t* sc_u8 = nullptr;
+    MuseGlimmerNvfp4Weight nvfp4;
+};
+
+struct MuseGlimmerVisionLayerRocm {
+    __hip_bfloat16* norm1_w = nullptr;
+    __hip_bfloat16* norm1_b = nullptr;
+    __hip_bfloat16* norm2_w = nullptr;
+    __hip_bfloat16* norm2_b = nullptr;
+    MuseGlimmerVisionLinearRocm q_proj;
+    MuseGlimmerVisionLinearRocm k_proj;
+    MuseGlimmerVisionLinearRocm v_proj;
+    MuseGlimmerVisionLinearRocm o_proj;
+    __hip_bfloat16* q_bias = nullptr;
+    __hip_bfloat16* k_bias = nullptr;
+    __hip_bfloat16* v_bias = nullptr;
+    __hip_bfloat16* o_bias = nullptr;
+    MuseGlimmerVisionLinearRocm fc1;
+    MuseGlimmerVisionLinearRocm fc2;
+    __hip_bfloat16* fc1_bias = nullptr;
+    __hip_bfloat16* fc2_bias = nullptr;
+};
+
+struct MuseGlimmerVisionSlotRocm {
+    std::vector<muse_glimmer_vision::ImageSpan> spans;
+    __hip_bfloat16* embeds = nullptr;
+};
+
+struct MuseGlimmerVisionCacheEntryRocm {
+    uint64_t hash = 0;
+    int tokens = 0;
+    __hip_bfloat16* embeds = nullptr;
+};
+
+struct MuseGlimmerVisionStateRocm {
+    bool loaded = false;
+    muse_glimmer_vision::VisionConfig cfg;
+    __hip_bfloat16* patch_w = nullptr;
+    __hip_bfloat16* pos_emb = nullptr;
+    __hip_bfloat16* ln_pre_w = nullptr;
+    __hip_bfloat16* ln_pre_b = nullptr;
+    __hip_bfloat16* ln_post_w = nullptr;
+    __hip_bfloat16* ln_post_b = nullptr;
+    std::vector<MuseGlimmerVisionLayerRocm> layers;
+    MuseGlimmerVisionLinearRocm adapter_fc1;
+    MuseGlimmerVisionLinearRocm adapter_fc2;
+    MuseGlimmerVisionLinearRocm proj;
+    __hip_bfloat16* d_w_deq = nullptr;
+    std::vector<MuseGlimmerVisionSlotRocm> slots;
+    std::vector<MuseGlimmerVisionCacheEntryRocm> cache;
+};
+
 class MuseGlimmerModel : public ModelBackend {
 public:
     MuseGlimmerConfig cfg;
@@ -81,6 +141,7 @@ public:
     int tp_inter_local_ = 0;
     int tp_inter_start_ = 0;
     bool spec_ngram = false;
+    bool disable_vision = false;
     PpConfig pp_cfg;
     PpWanSchedulerConfig pp_wan_cfg;
     PpWanTelemetry pp_wan_telemetry;
@@ -105,6 +166,7 @@ public:
     __hip_bfloat16* final_norm = nullptr;
     std::vector<MuseGlimmerLayerWeightsRocm> layers;
     std::vector<MuseGlimmerSlotCacheRocm> slots;
+    MuseGlimmerVisionStateRocm vis;
 
     int32_t* d_tokens = nullptr;
     int32_t* d_pos = nullptr;
@@ -210,7 +272,13 @@ public:
         const int* top_ks = nullptr, const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr);
 
-    bool has_vision() const override { return false; }
+    bool has_vision() const override { return vis.loaded; }
+    bool preprocess_images(const json::Value& req, std::vector<PreprocessedImage>& images) const;
+    void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
+                             const std::vector<int32_t>& prompt_ids, int32_t image_token_id) override;
+    void clear_slot_vision(int slot_id) override;
+    int vision_patch_size() const { return vis.loaded ? vis.cfg.patch_size : 14; }
+    int vision_merge_size() const { return vis.loaded ? vis.cfg.merge_size : 2; }
     bool ssd_cache_enabled() const { return false; }
     bool supports_ragged_prefill() const { return false; }
     int max_dspark_slots() const override {
@@ -359,6 +427,13 @@ private:
         uint32_t flags = 0;
     };
     void* gpu_alloc(size_t bytes);
+    MuseGlimmerVisionLinearRocm load_vision_linear_rocm(const std::string& prefix, int N, int K);
+    void load_vision_rocm(const std::string& model_dir);
+    void free_vision_runtime_rocm();
+    void run_vision_linear_rocm(int M, const __hip_bfloat16* A, const MuseGlimmerVisionLinearRocm& W, __hip_bfloat16* C);
+    __hip_bfloat16* encode_image_rocm(const PreprocessedImage& img);
+    bool slot_vision_overlaps_rocm(int slot_id, int start_pos, int T) const;
+    void splice_vision_rows_rocm(int slot_id, int start_pos, int T, int D);
     void gpu_free(void* ptr);
     void release_nvfp4_weight(MuseGlimmerNvfp4Weight& w);
     __hip_bfloat16* load_bf16_tensor(const std::string& name);

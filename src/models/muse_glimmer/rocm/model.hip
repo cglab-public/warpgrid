@@ -24,6 +24,7 @@ namespace ink {
 MuseGlimmerModel::~MuseGlimmerModel() {
     shutdown_tp_workers();
     destroy_graphs();
+    free_vision_runtime_rocm();
     if (h_sampled_sums_pin) {
         (void)hipHostFree(h_sampled_sums_pin);
         h_sampled_sums_pin = nullptr;
@@ -568,6 +569,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         if (draft_k > df2.block_size - 1) draft_k = df2.block_size - 1;
     }
 
+    load_vision_rocm(model_dir);
+
     MG_CHECK_HIP(hipStreamSynchronize(stream));
     if (pp_cfg.enabled()) {
         pp_act_buf.resize((size_t)max_T * (size_t)D);
@@ -575,9 +578,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     model_load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr,
             "[warpgrid] MuseGlimmer ROCm loaded on %s: %d layers (%d sliding/%d full), D=%d, I=%d, "
-            "weights=%.2f GiB, KV=%.2f GiB (%d slots, max_seq=%d), load=%.2fs, hip_graph=%s\n",
+            "vision=%s, weights=%.2f GiB, KV=%.2f GiB (%d slots, max_seq=%d), load=%.2fs, hip_graph=%s\n",
             gpu_name_.c_str(), cfg.num_hidden_layers, cfg.num_sliding_layers(), cfg.num_full_layers(),
-            D, I, (double)weight_bytes_total_ / (1024.0 * 1024.0 * 1024.0),
+            D, I, vis.loaded ? "on" : "off", (double)weight_bytes_total_ / (1024.0 * 1024.0 * 1024.0),
             (double)kv_bytes_total_ / (1024.0 * 1024.0 * 1024.0),
             max_slots, max_seq_len, model_load_s_, use_hip_graph ? "ON" : "OFF");
 }
@@ -1076,6 +1079,7 @@ void MuseGlimmerModel::reset_cache_local(int slot_id) {
 
 void MuseGlimmerModel::reset_cache(int slot_id) {
     if (slot_id < 0 || slot_id >= max_slots) return;
+    clear_slot_vision(slot_id);
     if (tp_size > 1 && tp_rank == 0) {
         MgTpCmd cmd{};
         cmd.op = MgTpOp::ResetCache;
@@ -1209,6 +1213,9 @@ void MuseGlimmerModel::forward_tokens_gpu(
         launch_mg_embed_norm_nvfp4(
             d_tokens, embed_tokens.fp4, embed_tokens.sc, embed_tokens.global_scale,
             d_hidden, T, D, cfg.vocab_size, cfg.rms_norm_eps, stream);
+        if (!graph_t1) {
+            splice_vision_rows_rocm(slot_id, start_pos, T, D);
+        }
         prof_stop(prof.embed_ms);
     }
 
@@ -1505,7 +1512,8 @@ int32_t MuseGlimmerModel::forward_and_greedy_impl(const int32_t* h_tokens, int T
         }
         return tok;
     }
-    if (T == 1 && use_hip_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots) {
+    if (T == 1 && use_hip_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots &&
+        !slot_vision_overlaps_rocm(slot_id, start_pos, 1)) {
         MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         if (!decode_graphs[slot_id]) {
@@ -1524,7 +1532,8 @@ int32_t MuseGlimmerModel::forward_and_greedy_impl(const int32_t* h_tokens, int T
         return tok;
     }
 
-    if (T == 1 && use_hip_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots) {
+    if (T == 1 && use_hip_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots &&
+        !slot_vision_overlaps_rocm(slot_id, start_pos, 1)) {
         MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         if (!decode_graphs[slot_id]) {
@@ -1870,7 +1879,8 @@ void MuseGlimmerModel::forward_logits_impl(
         }
         return;
     }
-    if (T == 1 && use_hip_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots) {
+    if (T == 1 && use_hip_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots &&
+        !slot_vision_overlaps_rocm(slot_id, start_pos, 1)) {
         MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         if (!decode_graphs[slot_id]) {
@@ -4059,3 +4069,4 @@ void MuseGlimmerModel::print_profile() const {
 }
 
 }
+#include "models/muse_glimmer/rocm/vision.hpp"

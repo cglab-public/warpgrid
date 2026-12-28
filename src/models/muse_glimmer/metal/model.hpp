@@ -27,6 +27,7 @@ public:
     int tp_rank = 0;
     std::string tp_master;
     bool spec_ngram = false;
+    bool disable_vision = false;
     PpConfig pp_cfg;
     PpWanSchedulerConfig pp_wan_cfg;
     PpWanTelemetry pp_wan_telemetry;
@@ -83,7 +84,13 @@ public:
         const int* top_ks = nullptr, const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr);
 
-    bool has_vision() const override { return false; }
+    bool has_vision() const override;
+    bool preprocess_images(const json::Value& req, std::vector<PreprocessedImage>& images) const;
+    void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
+                             const std::vector<int32_t>& prompt_ids, int32_t image_token_id) override;
+    void clear_slot_vision(int slot_id) override;
+    int vision_patch_size() const;
+    int vision_merge_size() const;
     bool ssd_cache_enabled() const { return false; }
     bool supports_ragged_prefill() const { return false; }
     int max_dspark_slots() const override { return ((df2.loaded || spec_ngram) && draft_k > 0) ? max_slots : 0; }

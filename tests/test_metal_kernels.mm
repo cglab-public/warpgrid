@@ -24,6 +24,7 @@
 #include "../src/models/qwen4/fitq_weights.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/vision.hpp"
 #include "models/nemochonk/config.hpp"
 #include "models/nemochonk/mtp_shortlist.hpp"
 #include <random>
@@ -19321,6 +19322,137 @@ kernel void test_wg_tg_reduce(device const float* x [[buffer(0)]],
         });
         hy4_metal_test::run_all();
         hy4_metal_test::run_vision();
+        run_test("muse_glimmer_metal_vision_kernels_and_mxfp8_parity", []() {
+            id<MTLComputePipelineState> p_pos = g_ctx.pso("mg_vis_add_pos_interp_bf16");
+            id<MTLComputePipelineState> p_ln = g_ctx.pso("mg_vis_layernorm_bf16");
+            id<MTLComputePipelineState> p_gather = g_ctx.pso("mg_vis_gather_rows_bf16");
+            id<MTLComputePipelineState> p_mxfp8 = g_ctx.pso("mg_mxfp8_gemm_mpp");
+            id<MTLComputePipelineState> p_bg = g_ctx.pso("mg_vis_bias_gelu_bf16");
+            id<MTLComputePipelineState> p_rope = g_ctx.pso("mg_vis_rope_qkv_bf16");
+            id<MTLComputePipelineState> p_attn = g_ctx.pso("mg_vis_attn_varlen_bf16");
+            id<MTLComputePipelineState> p_shuf = g_ctx.pso("mg_vis_pixel_shuffle_bf16");
+            id<MTLComputePipelineState> p_splice = g_ctx.pso("mg_vis_splice_image_rows_bf16");
+            EXPECT_TRUE(p_pos != nil && p_ln != nil && p_gather != nil && p_mxfp8 != nil);
+            EXPECT_TRUE(p_bg != nil && p_rope != nil && p_attn != nil && p_shuf != nil && p_splice != nil);
+
+            std::mt19937 rng(20261228u);
+            std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+            auto to_bf16_vec = [&](const std::vector<float>& f) {
+                std::vector<uint16_t> out(f.size());
+                for (size_t i = 0; i < f.size(); ++i) out[i] = f32_to_bf16(f[i]);
+                return out;
+            };
+
+            const uint32_t M = 64u, N = 128u, K = 128u;
+            std::vector<float> hx(M * K);
+            for (float& v : hx) v = ud(rng);
+            std::vector<uint8_t> hfp8(N * K);
+            std::vector<uint8_t> hsc(N * (K / 32u));
+            std::vector<float> hw_f32(N * K);
+            for (uint32_t r = 0; r < N; ++r) {
+                for (uint32_t b = 0; b < K / 32u; ++b) {
+                    const uint8_t exp_code = (uint8_t)(124 + ((r + b) % 5));
+                    hsc[r * (K / 32u) + b] = exp_code;
+                    uint32_t ebits = (uint32_t)exp_code << 23;
+                    float sc = 0.0f;
+                    std::memcpy(&sc, &ebits, 4);
+                    for (uint32_t j = 0; j < 32u; ++j) {
+                        const uint8_t code = (uint8_t)(((r * 7u + b * 13u + j * 3u) & 0x3Fu) | ((j & 1u) ? 0x80u : 0x00u));
+                        hfp8[r * K + b * 32u + j] = code;
+                        hw_f32[r * K + b * 32u + j] = ink::muse_glimmer_e4m3_branchless(code) * sc;
+                    }
+                }
+            }
+            const auto hx_bf = to_bf16_vec(hx);
+            auto bx = g_ctx.buf(hx_bf.size() * 2u, hx_bf.data());
+            auto bfp8 = g_ctx.buf(hfp8.size(), hfp8.data());
+            auto bsc = g_ctx.buf(hsc.size(), hsc.data());
+            auto by = g_ctx.buf((size_t)M * N * 2u);
+            struct { uint32_t M, N, K; float gscale; } mp{M, N, K, 1.0f};
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:p_mxfp8];
+            [enc setBuffer:bx offset:0 atIndex:0];
+            [enc setBuffer:bfp8 offset:0 atIndex:1];
+            [enc setBuffer:bsc offset:0 atIndex:2];
+            [enc setBuffer:by offset:0 atIndex:3];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 127u) / 128u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+            const uint16_t* gy = (const uint16_t*)by.contents;
+            float max_err = 0.0f;
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t n = 0; n < N; ++n) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < K; ++k) acc += bf16_to_f32(hx_bf[m * K + k]) * hw_f32[n * K + k];
+                    max_err = std::max(max_err, std::fabs(bf16_to_f32(gy[m * N + n]) - acc));
+                }
+            }
+            EXPECT_TRUE(max_err < 0.05f);
+
+            const uint32_t N_tok = 16u, H = 4u, HD = 96u, D = H * HD;
+            std::vector<float> hq(N_tok * D), hk(N_tok * D), hv(N_tok * D);
+            for (size_t i = 0; i < hq.size(); ++i) {
+                hq[i] = ud(rng);
+                hk[i] = ud(rng);
+                hv[i] = ud(rng);
+            }
+            const std::vector<int32_t> cu = {0, 6, 16};
+            const auto hq_bf = to_bf16_vec(hq);
+            const auto hk_bf = to_bf16_vec(hk);
+            const auto hv_bf = to_bf16_vec(hv);
+            auto bq = g_ctx.buf(hq_bf.size() * 2u, hq_bf.data());
+            auto bk = g_ctx.buf(hk_bf.size() * 2u, hk_bf.data());
+            auto bv = g_ctx.buf(hv_bf.size() * 2u, hv_bf.data());
+            auto bcu = g_ctx.buf(cu.size() * sizeof(int32_t), cu.data());
+            auto bao = g_ctx.buf(hq_bf.size() * 2u);
+            struct { uint32_t N, H, HD, num_segs; float scale; } ap{N_tok, H, HD, 2u, 1.0f / std::sqrt((float)HD)};
+            id<MTLCommandBuffer> cb2 = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+            [enc2 setComputePipelineState:p_attn];
+            [enc2 setBuffer:bq offset:0 atIndex:0];
+            [enc2 setBuffer:bk offset:0 atIndex:1];
+            [enc2 setBuffer:bv offset:0 atIndex:2];
+            [enc2 setBuffer:bcu offset:0 atIndex:3];
+            [enc2 setBuffer:bao offset:0 atIndex:4];
+            [enc2 setBytes:&ap length:sizeof(ap) atIndex:5];
+            [enc2 dispatchThreadgroups:MTLSizeMake(H, N_tok, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc2 endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb2));
+            const uint16_t* gao = (const uint16_t*)bao.contents;
+            float attn_err = 0.0f;
+            for (int seg = 0; seg < 2; ++seg) {
+                const int s0 = cu[(size_t)seg], s1 = cu[(size_t)seg + 1];
+                for (int qi = s0; qi < s1; ++qi) {
+                    for (uint32_t h = 0; h < H; ++h) {
+                        std::vector<float> sc((size_t)(s1 - s0));
+                        float mx = -1e30f;
+                        for (int ki = s0; ki < s1; ++ki) {
+                            float dot = 0.0f;
+                            for (uint32_t d = 0; d < HD; ++d) {
+                                dot += bf16_to_f32(hq_bf[(size_t)qi * D + h * HD + d]) *
+                                       bf16_to_f32(hk_bf[(size_t)ki * D + h * HD + d]);
+                            }
+                            sc[(size_t)(ki - s0)] = dot * ap.scale;
+                            mx = std::max(mx, sc[(size_t)(ki - s0)]);
+                        }
+                        float denom = 0.0f;
+                        for (float& v : sc) { v = std::exp(v - mx); denom += v; }
+                        for (uint32_t d = 0; d < HD; ++d) {
+                            float acc = 0.0f;
+                            for (int ki = s0; ki < s1; ++ki) {
+                                acc += (sc[(size_t)(ki - s0)] / denom) *
+                                       bf16_to_f32(hv_bf[(size_t)ki * D + h * HD + d]);
+                            }
+                            attn_err = std::max(attn_err, std::fabs(bf16_to_f32(gao[(size_t)qi * D + h * HD + d]) - acc));
+                        }
+                    }
+                }
+            }
+            EXPECT_TRUE(attn_err < 0.02f);
+        });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }

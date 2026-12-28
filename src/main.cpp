@@ -4055,6 +4055,7 @@ int main(int argc, char** argv) {
             mgmodel.tp_size = tp_size;
             mgmodel.tp_rank = tp_rank;
             mgmodel.tp_master = tp_master;
+            mgmodel.disable_vision = disable_vision;
             const auto mg_opts = ink::resolve_muse_glimmer_dispatch(
                 ink::active_dispatch_backend(), max_chunk, max_chunk_explicit,
                 bench_mode, bench_prefill, draft_k, dflash2_dir, spec_ngram, no_graph,

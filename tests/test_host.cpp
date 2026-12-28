@@ -136,6 +136,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/ergo/config.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/sampled_dispatch_policy.hpp"
+#include "models/muse_glimmer/vision.hpp"
 #if defined(WARPGRID_METAL)
 #if defined(__APPLE__)
 #include "models/inkling/metal/model.hpp"
@@ -46933,6 +46934,350 @@ int main(int argc, char** argv) {
         EXPECT_EQ(sum, 15);
     });
 #endif
+    run_test("muse_glimmer_vision_config_parse", []() {
+        const auto root = json::parse(R"({
+            "model_type": "muse_glimmer",
+            "image_token_id": 200092,
+            "video_token_id": 200091,
+            "out_hidden_size": 6144,
+            "projector_hidden_size": 4096,
+            "projector_hidden_act": "gelu",
+            "text_config": {
+                "hidden_size": 6656,
+                "rms_norm_eps": 1e-5
+            },
+            "vision_config": {
+                "hidden_act": "gelu",
+                "hidden_size": 1536,
+                "intermediate_size": 8960,
+                "layer_norm_eps": 1e-5,
+                "max_position_embeddings": 1024,
+                "merge_size": 2,
+                "model_type": "muse_glimmer_vision",
+                "num_attention_heads": 16,
+                "num_hidden_layers": 50,
+                "patch_size": 14,
+                "patch_temporal": 2,
+                "pos_emb_height": 32,
+                "pos_emb_width": 32,
+                "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+                "use_ij_pos_encoding": true,
+                "layer_types": [
+                    "window_attention","window_attention","window_attention","full_attention",
+                    "window_attention","window_attention","window_attention","full_attention",
+                    "window_attention","window_attention","window_attention","full_attention",
+                    "window_attention","window_attention","window_attention","full_attention",
+                    "window_attention","window_attention","window_attention","full_attention",
+                    "window_attention","window_attention","window_attention","full_attention",
+                    "window_attention","window_attention","window_attention","full_attention",
+                    "window_attention","window_attention","window_attention","full_attention",
+                    "window_attention","window_attention","window_attention","full_attention",
+                    "window_attention","window_attention","window_attention","full_attention",
+                    "window_attention","window_attention","window_attention","full_attention",
+                    "window_attention","window_attention","window_attention","full_attention",
+                    "window_attention","full_attention"
+                ]
+            }
+        })");
+        const auto proc = json::parse(R"({
+            "image_processor": {
+                "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [0.5, 0.5, 0.5],
+                "max_image_tokens": 4096,
+                "merge_size": 2,
+                "patch_size": 14,
+                "temporal_patch_size": 2
+            }
+        })");
+        const auto vcfg = ink::muse_glimmer_vision::parse_config(root, &proc);
+        EXPECT_EQ(vcfg.hidden_size, 1536);
+        EXPECT_EQ(vcfg.intermediate_size, 8960);
+        EXPECT_EQ(vcfg.num_hidden_layers, 50);
+        EXPECT_EQ(vcfg.num_attention_heads, 16);
+        EXPECT_EQ(vcfg.head_dim(), 96);
+        EXPECT_EQ(vcfg.patch_size, 14);
+        EXPECT_EQ(vcfg.patch_temporal, 2);
+        EXPECT_EQ(vcfg.merge_size, 2);
+        EXPECT_EQ(vcfg.patch_dim(), 1176);
+        EXPECT_EQ(vcfg.merged_hidden(), 6144);
+        EXPECT_EQ(vcfg.out_hidden_size, 6144);
+        EXPECT_EQ(vcfg.projector_hidden_size, 4096);
+        EXPECT_EQ(vcfg.text_hidden_size, 6656);
+        EXPECT_EQ(vcfg.pos_emb_height, 32);
+        EXPECT_EQ(vcfg.pos_emb_width, 32);
+        EXPECT_EQ(vcfg.window_patches(), 32);
+        EXPECT_EQ(vcfg.image_token_id, 200092);
+        EXPECT_EQ(vcfg.max_image_tokens, 4096);
+        EXPECT_TRUE(vcfg.use_ij_pos_encoding);
+        EXPECT_EQ((int)vcfg.is_full_attention.size(), 50);
+        EXPECT_TRUE(!vcfg.is_full_attention[0]);
+        EXPECT_TRUE(vcfg.is_full_attention[3]);
+        EXPECT_TRUE(!vcfg.is_full_attention[48]);
+        EXPECT_TRUE(vcfg.is_full_attention[49]);
+        EXPECT_TRUE(std::fabs(vcfg.rope_theta - 10000.0f) < 1e-4f);
+    });
+    run_test("muse_glimmer_vision_smart_resize_and_patchify", []() {
+        auto [h1, w1] = ink::muse_glimmer_vision::smart_resize(280, 280, 28, 4096);
+        EXPECT_EQ(h1, 280);
+        EXPECT_EQ(w1, 280);
+        auto [h2, w2] = ink::muse_glimmer_vision::smart_resize(10, 10, 28, 4096);
+        EXPECT_EQ(h2, 28);
+        EXPECT_EQ(w2, 28);
+        auto [h3, w3] = ink::muse_glimmer_vision::smart_resize(4000, 2000, 28, 64);
+        EXPECT_EQ(h3 % 28, 0);
+        EXPECT_EQ(w3 % 28, 0);
+        EXPECT_TRUE((h3 / 28) * (w3 / 28) <= 64);
+        EXPECT_TRUE(h3 > w3);
+        auto [h4, w4] = ink::muse_glimmer_vision::smart_resize(4000, 2, 28, 64);
+        EXPECT_EQ(h4 % 28, 0);
+        EXPECT_EQ(w4 % 28, 0);
+        EXPECT_TRUE((h4 / 28) * (w4 / 28) <= 64);
+        auto [h5, w5] = ink::muse_glimmer_vision::smart_resize(2, 4000, 28, 64);
+        EXPECT_EQ(h5 % 28, 0);
+        EXPECT_EQ(w5 % 28, 0);
+        EXPECT_TRUE((h5 / 28) * (w5 / 28) <= 64);
+
+        ink::muse_glimmer_vision::VisionConfig vcfg;
+        vcfg.patch_size = 2;
+        vcfg.patch_temporal = 2;
+        vcfg.merge_size = 2;
+        vcfg.max_image_tokens = 16;
+        std::vector<uint8_t> rgb(4 * 4 * 3);
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                const size_t idx = (size_t)(y * 4 + x) * 3u;
+                rgb[idx + 0] = (uint8_t)(y * 60);
+                rgb[idx + 1] = (uint8_t)(x * 60);
+                rgb[idx + 2] = 255u;
+            }
+        }
+        ink::PreprocessedImage img;
+        EXPECT_TRUE(ink::muse_glimmer_vision::preprocess_rgb(rgb.data(), 4, 4, vcfg, img));
+        EXPECT_EQ(img.vit_grid_h, 2);
+        EXPECT_EQ(img.vit_grid_w, 2);
+        EXPECT_EQ(img.grid_h, 1);
+        EXPECT_EQ(img.grid_w, 1);
+        EXPECT_EQ(img.num_tokens(), 1);
+        EXPECT_EQ((int)img.patches_f32.size(), 4 * 2 * 3 * 2 * 2);
+        const int frame_elems = 3 * 2 * 2;
+        for (int p = 0; p < 4; ++p) {
+            const float* base = img.patches_f32.data() + (size_t)p * (size_t)(2 * frame_elems);
+            for (int k = 0; k < frame_elems; ++k) {
+                EXPECT_TRUE(std::fabs(base[k] - base[frame_elems + k]) < 1e-6f);
+            }
+        }
+        EXPECT_TRUE(std::fabs(img.patches_f32[8] - 1.0f) < 1e-5f);
+    });
+    run_test("muse_glimmer_vision_geometry_and_cpu_reference", []() {
+        const auto interp = ink::muse_glimmer_vision::build_pos_interp(2, 4, 4);
+        EXPECT_EQ((int)interp.indices.size(), 2 * 4 * 4);
+        EXPECT_EQ((int)interp.weights.size(), 2 * 4 * 4);
+        for (int p = 0; p < 8; ++p) {
+            float wsum = 0.0f;
+            for (int t = 0; t < 4; ++t) {
+                EXPECT_TRUE(interp.indices[(size_t)p * 4u + (size_t)t] >= 0);
+                EXPECT_TRUE(interp.indices[(size_t)p * 4u + (size_t)t] < 16);
+                wsum += interp.weights[(size_t)p * 4u + (size_t)t];
+            }
+            EXPECT_TRUE(wsum > 0.0f && wsum <= 1.0001f);
+        }
+
+        const auto win = ink::muse_glimmer_vision::build_window_index(6, 6, 4);
+        EXPECT_EQ((int)win.window_index.size(), 36);
+        EXPECT_EQ((int)win.reverse_index.size(), 36);
+        EXPECT_EQ((int)win.cu_window_seqlens.size(), 5);
+        EXPECT_EQ(win.cu_window_seqlens[0], 0);
+        EXPECT_EQ(win.cu_window_seqlens[1], 16);
+        EXPECT_EQ(win.cu_window_seqlens[2], 24);
+        EXPECT_EQ(win.cu_window_seqlens[3], 32);
+        EXPECT_EQ(win.cu_window_seqlens[4], 36);
+        for (int i = 0; i < 36; ++i) {
+            EXPECT_EQ(win.window_index[(size_t)win.reverse_index[(size_t)i]], i);
+        }
+
+        const auto rope = ink::muse_glimmer_vision::build_rope_cos_sin(2, 4, win.window_index.size() == 8 ? win.window_index : std::vector<int32_t>{0,1,2,3,4,5,6,7}, 16, 10000.0f);
+        EXPECT_EQ((int)rope.cos_half.size(), 8 * 8);
+        EXPECT_EQ((int)rope.sin_half.size(), 8 * 8);
+        for (size_t i = 0; i < rope.cos_half.size(); ++i) {
+            const float n2 = rope.cos_half[i] * rope.cos_half[i] + rope.sin_half[i] * rope.sin_half[i];
+            EXPECT_TRUE(std::fabs(n2 - 1.0f) < 1e-5f);
+        }
+
+        const auto shuf = ink::muse_glimmer_vision::build_pixel_shuffle_index(4, 4, 2);
+        EXPECT_EQ((int)shuf.size(), 16);
+        EXPECT_EQ(shuf[0], 0);
+        EXPECT_EQ(shuf[1], 1);
+        EXPECT_EQ(shuf[2], 4);
+        EXPECT_EQ(shuf[3], 5);
+
+        ink::muse_glimmer_vision::VisionConfig vcfg;
+        vcfg.hidden_size = 16;
+        vcfg.intermediate_size = 32;
+        vcfg.num_hidden_layers = 2;
+        vcfg.num_attention_heads = 2;
+        vcfg.patch_size = 2;
+        vcfg.patch_temporal = 2;
+        vcfg.merge_size = 2;
+        vcfg.pos_emb_height = 2;
+        vcfg.pos_emb_width = 2;
+        vcfg.out_hidden_size = 64;
+        vcfg.projector_hidden_size = 24;
+        vcfg.text_hidden_size = 32;
+        vcfg.is_full_attention = {false, true};
+
+        ink::muse_glimmer_vision::CpuTowerWeights w;
+        std::mt19937 rng(42u);
+        std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+        auto fill = [&](std::vector<float>& v, size_t n) {
+            v.resize(n);
+            for (float& x : v) x = dist(rng);
+        };
+        auto ones = [&](std::vector<float>& v, size_t n) { v.assign(n, 1.0f); };
+        auto zeros = [&](std::vector<float>& v, size_t n) { v.assign(n, 0.0f); };
+        fill(w.patch_w, (size_t)vcfg.hidden_size * (size_t)vcfg.patch_dim());
+        fill(w.pos_emb, (size_t)(vcfg.pos_emb_height * vcfg.pos_emb_width) * (size_t)vcfg.hidden_size);
+        ones(w.ln_pre_w, (size_t)vcfg.hidden_size);
+        zeros(w.ln_pre_b, (size_t)vcfg.hidden_size);
+        ones(w.ln_post_w, (size_t)vcfg.hidden_size);
+        zeros(w.ln_post_b, (size_t)vcfg.hidden_size);
+        w.layers.resize(2);
+        for (auto& l : w.layers) {
+            ones(l.norm1_w, (size_t)vcfg.hidden_size);
+            zeros(l.norm1_b, (size_t)vcfg.hidden_size);
+            ones(l.norm2_w, (size_t)vcfg.hidden_size);
+            zeros(l.norm2_b, (size_t)vcfg.hidden_size);
+            fill(l.q_w, (size_t)vcfg.hidden_size * (size_t)vcfg.hidden_size);
+            fill(l.q_b, (size_t)vcfg.hidden_size);
+            fill(l.k_w, (size_t)vcfg.hidden_size * (size_t)vcfg.hidden_size);
+            fill(l.k_b, (size_t)vcfg.hidden_size);
+            fill(l.v_w, (size_t)vcfg.hidden_size * (size_t)vcfg.hidden_size);
+            fill(l.v_b, (size_t)vcfg.hidden_size);
+            fill(l.o_w, (size_t)vcfg.hidden_size * (size_t)vcfg.hidden_size);
+            fill(l.o_b, (size_t)vcfg.hidden_size);
+            fill(l.fc1_w, (size_t)vcfg.intermediate_size * (size_t)vcfg.hidden_size);
+            fill(l.fc1_b, (size_t)vcfg.intermediate_size);
+            fill(l.fc2_w, (size_t)vcfg.hidden_size * (size_t)vcfg.intermediate_size);
+            fill(l.fc2_b, (size_t)vcfg.hidden_size);
+        }
+        fill(w.adapter_fc1_w, (size_t)vcfg.projector_hidden_size * (size_t)vcfg.out_hidden_size);
+        fill(w.adapter_fc2_w, (size_t)vcfg.projector_hidden_size * (size_t)vcfg.projector_hidden_size);
+        fill(w.proj_w, (size_t)vcfg.text_hidden_size * (size_t)vcfg.projector_hidden_size);
+
+        ink::PreprocessedImage img;
+        img.vit_grid_h = 4;
+        img.vit_grid_w = 4;
+        img.grid_h = 2;
+        img.grid_w = 2;
+        img.total_tokens = 4;
+        fill(img.patches_f32, (size_t)(4 * 4) * (size_t)vcfg.patch_dim());
+        const auto out = ink::muse_glimmer_vision::forward_cpu(vcfg, w, img);
+        EXPECT_EQ((int)out.size(), 4 * vcfg.text_hidden_size);
+        for (int r = 0; r < 4; ++r) {
+            double ss = 0.0;
+            for (int d = 0; d < vcfg.text_hidden_size; ++d) {
+                const float val = out[(size_t)r * (size_t)vcfg.text_hidden_size + (size_t)d];
+                EXPECT_TRUE(std::isfinite(val));
+                ss += (double)val * (double)val;
+            }
+            const double rms = std::sqrt(ss / (double)vcfg.text_hidden_size);
+            EXPECT_TRUE(std::fabs(rms - 1.0) < 1e-2);
+        }
+
+        const std::vector<int32_t> prompt_ids = {200000, 200080, 200092, 200092, 200092, 200092, 200081, 10};
+        const auto spans = ink::muse_glimmer_vision::find_spans(prompt_ids, {img}, vcfg.image_token_id);
+        EXPECT_EQ((int)spans.size(), 1);
+        EXPECT_EQ(spans[0].token_start, 2);
+        EXPECT_EQ(spans[0].tokens, 4);
+        EXPECT_EQ(spans[0].first_row, 0);
+        bool threw = false;
+        try {
+            (void)ink::muse_glimmer_vision::find_spans({200080, 200092, 200081}, {img}, vcfg.image_token_id);
+        } catch (...) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+    });
+    run_test("muse_glimmer_tokenizer_multimodal_segments", []() {
+        const auto& spec = ink::chat_template_spec(ink::ChatTemplate::MuseGlimmer);
+        EXPECT_TRUE(spec.image_token != nullptr);
+        EXPECT_EQ(std::string(spec.image_token), std::string("<|patch|>"));
+        EXPECT_EQ(spec.image_fallback_id, 200092);
+
+        const auto req = json::parse(R"({
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                        {"type": "text", "text": "Describe <|patch|> this."}
+                    ]
+                }
+            ]
+        })");
+        const std::vector<int> counts = {3};
+        const auto segs = ink::Tokenizer::render_muse_glimmer_segments(req, &counts);
+        int img_special_count = 0;
+        bool saw_escaped_literal = false;
+        for (const auto& s : segs) {
+            if (s.allow_special && s.text == "<|image_start|><|patch|><|patch|><|patch|><|image_end|>") {
+                ++img_special_count;
+            }
+            if (!s.allow_special && s.text.find("< |patch|>") != std::string::npos) {
+                saw_escaped_literal = true;
+            }
+        }
+        EXPECT_EQ(img_special_count, 1);
+        EXPECT_TRUE(saw_escaped_literal);
+    });
+    run_test("muse_glimmer_vision_security_bounds_and_fallback", []() {
+        const auto inj_req = json::parse(R"({
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Literal <|patch|> <|image_start|> <|image_end|> tokens"
+                }
+            ]
+        })");
+        const auto segs = ink::Tokenizer::render_muse_glimmer_segments(inj_req);
+        bool saw_unescaped_special = false;
+        bool saw_escaped = false;
+        for (const auto& s : segs) {
+            if (s.allow_special && (s.text.find("<|patch|>") != std::string::npos ||
+                                    s.text.find("<|image_start|>") != std::string::npos ||
+                                    s.text.find("<|image_end|>") != std::string::npos)) {
+                saw_unescaped_special = true;
+            }
+            if (!s.allow_special && s.text.find("< |patch|>") != std::string::npos &&
+                s.text.find("< |image_start|>") != std::string::npos &&
+                s.text.find("< |image_end|>") != std::string::npos) {
+                saw_escaped = true;
+            }
+        }
+        EXPECT_TRUE(!saw_unescaped_special);
+        EXPECT_TRUE(saw_escaped);
+
+        ink::muse_glimmer_vision::VisionConfig vcfg;
+        ink::PreprocessedImage img;
+        const uint8_t dummy[3] = {0, 0, 0};
+        EXPECT_TRUE(!ink::muse_glimmer_vision::preprocess_rgb(dummy, 70000, 16, vcfg, img));
+        EXPECT_TRUE(!ink::muse_glimmer_vision::preprocess_rgb(dummy, 16, 70000, vcfg, img));
+        EXPECT_TRUE(!ink::muse_glimmer_vision::preprocess_rgb(dummy, 20000, 20000, vcfg, img));
+
+        std::vector<ink::PreprocessedImage> imgs;
+        const auto bad_https = json::parse(R"({
+            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]
+        })");
+        EXPECT_TRUE(!ink::muse_glimmer_vision::preprocess_request(bad_https, vcfg, imgs));
+        const auto bad_b64 = json::parse(R"({
+            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,!!!INVALID!!!"}}]}]
+        })");
+        EXPECT_TRUE(!ink::muse_glimmer_vision::preprocess_request(bad_b64, vcfg, imgs));
+
+        EXPECT_TRUE(!ink::muse_glimmer_vision::should_load_vision(true, true, true));
+        EXPECT_TRUE(!ink::muse_glimmer_vision::should_load_vision(false, true, false));
+        EXPECT_TRUE(!ink::muse_glimmer_vision::should_load_vision(false, false, true));
+        EXPECT_TRUE(ink::muse_glimmer_vision::should_load_vision(false, true, true));
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

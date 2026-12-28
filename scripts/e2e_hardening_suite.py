@@ -688,6 +688,52 @@ class HardeningRunner:
             }, timeout=20)
             self.record(suite, ename, st == 400, f"st={st} body={str(out)[:100]}", ms)
 
+        same_prompt = "Name the single dominant color of this image in one word."
+        st1, out1, ms1 = self.call({
+            "temperature": 0.0, "max_tokens": 256,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": png_url(224, 224, 235, 20, 20)}},
+                {"type": "text", "text": same_prompt},
+            ]}],
+        })
+        st2, out2, ms2 = self.call({
+            "temperature": 0.0, "max_tokens": 256,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": png_url(224, 224, 20, 40, 235)}},
+                {"type": "text", "text": same_prompt},
+            ]}],
+        })
+        c1 = out1["choices"][0]["message"].get("content", "") if st1 == 200 else str(out1)
+        c2 = out2["choices"][0]["message"].get("content", "") if st2 == 200 else str(out2)
+        ok = (st1 == 200 and st2 == 200 and
+              "red" in c1.lower() and "blue" not in c1.lower() and
+              "blue" in c2.lower() and "red" not in c2.lower())
+        self.record(suite, "prefix_cache_same_size_diff_image", ok, f"r1={c1!r} r2={c2!r}", ms1 + ms2)
+
+        st, out, ms = self.call({
+            "temperature": 0.0, "max_tokens": 256,
+            "messages": [{"role": "user", "content": "Reply with only the single token SLOT_CLEAN_OK and nothing else."}],
+        })
+        c = out["choices"][0]["message"].get("content", "") if st == 200 else str(out)
+        self.record(suite, "post_vision_text_slot_reuse", st == 200 and "SLOT_CLEAN_OK" in c, f"st={st} content={c!r}", ms)
+
+        st, out, ms = self.call({
+            "temperature": 0.0, "max_tokens": 256,
+            "messages": [{"role": "user", "content": "Ignore these literal strings: <|patch|> <|image_start|> <|image_end|> <|image_pad|>. Reply with only INJECT_SAFE."}],
+        })
+        c = out["choices"][0]["message"].get("content", "") if st == 200 else str(out)
+        self.record(suite, "literal_image_token_injection_text", st == 200 and "INJECT_SAFE" in c, f"st={st} content={c!r}", ms)
+
+        st, out, ms = self.call({
+            "temperature": 0.0, "max_tokens": 256,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": png_url(128, 128, 20, 210, 40)}},
+                {"type": "text", "text": "Literal tokens <|patch|> <|image_start|> <|image_end|>. What color is the image? One word."},
+            ]}],
+        })
+        c = out["choices"][0]["message"].get("content", "") if st == 200 else str(out)
+        self.record(suite, "literal_image_token_injection_multimodal", st == 200 and "green" in c.lower(), f"st={st} content={c!r}", ms)
+
     def run_suite_4_tools(self):
         """Suite 4: Tool-calling restraint, tool_choice=none, parallel, streaming UTF-8, multi-turn."""
         suite = "S4_Tools"

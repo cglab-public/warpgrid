@@ -26,6 +26,7 @@ namespace ink {
 MuseGlimmerModel::~MuseGlimmerModel() {
     shutdown_tp_workers();
     destroy_graphs();
+    free_vision_runtime_cuda();
     for (auto& kv : fp4_lt_plans) {
         if (kv.second.layoutA) (void)cublasLtMatrixLayoutDestroy(kv.second.layoutA);
         if (kv.second.layoutB) (void)cublasLtMatrixLayoutDestroy(kv.second.layoutB);
@@ -661,6 +662,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         draft_k = muse_glimmer_default_draft_k(draft_k, df2.block_size);
     }
 
+    load_vision_cuda(model_dir);
+
     MG_CHECK_CUDA(cudaStreamSynchronize(stream));
     if (pp_cfg.enabled()) {
         pp_act_buf.resize((size_t)max_T * (size_t)D);
@@ -668,9 +671,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     model_load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr,
             "[warpgrid] MuseGlimmer CUDA loaded on %s: %d layers (%d sliding/%d full), D=%d, I=%d, "
-            "weights=%.2f GiB, KV=%.2f GiB (%d slots, max_seq=%d), load=%.2fs, cuda_graph=%s, nvfp4_tc=%s\n",
+            "vision=%s, weights=%.2f GiB, KV=%.2f GiB (%d slots, max_seq=%d), load=%.2fs, cuda_graph=%s, nvfp4_tc=%s\n",
             gpu_name_.c_str(), cfg.num_hidden_layers, cfg.num_sliding_layers(), cfg.num_full_layers(),
-            D, I, (double)weight_bytes_total_ / (1024.0 * 1024.0 * 1024.0),
+            D, I, vis.loaded ? "on" : "off", (double)weight_bytes_total_ / (1024.0 * 1024.0 * 1024.0),
             (double)kv_bytes_total_ / (1024.0 * 1024.0 * 1024.0),
             max_slots, max_seq_len, model_load_s_, use_cuda_graph ? "ON" : "OFF",
             use_nvfp4_tc_prefill ? (use_nvfp4_tc_attn ? "ALL" : "MLP") : "OFF");
@@ -1162,6 +1165,7 @@ void MuseGlimmerModel::reset_cache_local(int slot_id) {
 
 void MuseGlimmerModel::reset_cache(int slot_id) {
     if (slot_id < 0 || slot_id >= max_slots) return;
+    clear_slot_vision(slot_id);
     if (tp_size > 1 && tp_rank == 0) {
         MgTpCmd cmd{};
         cmd.op = MgTpOp::ResetCache;
@@ -1396,6 +1400,9 @@ void MuseGlimmerModel::forward_tokens_gpu(
             launch_mg_embed_norm_nvfp4(
                 d_tokens, embed_tokens.fp4, embed_tokens.sc, embed_tokens.global_scale,
                 d_hidden, T, D, cfg.vocab_size, cfg.rms_norm_eps, stream);
+            if (!graph_t1) {
+                splice_vision_rows_cuda(slot_id, start_pos, T, D);
+            }
         });
     }
 
@@ -1718,7 +1725,8 @@ int32_t MuseGlimmerModel::forward_and_greedy_impl(const int32_t* h_tokens, int T
         }
         return tok;
     }
-    if (T == 1 && use_cuda_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots) {
+    if (T == 1 && use_cuda_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots &&
+        !slot_vision_overlaps_cuda(slot_id, start_pos, 1)) {
         MG_CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         MG_CHECK_CUDA(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         if (!decode_graphs[slot_id]) {
@@ -2068,7 +2076,8 @@ void MuseGlimmerModel::forward_logits_impl(
         }
         return;
     }
-    if (T == 1 && use_cuda_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots) {
+    if (T == 1 && use_cuda_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots &&
+        !slot_vision_overlaps_cuda(slot_id, start_pos, 1)) {
         MG_CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         MG_CHECK_CUDA(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         if (!decode_graphs[slot_id]) {
@@ -4418,3 +4427,4 @@ void MuseGlimmerModel::print_profile() const {
 }
 
 }
+#include "models/muse_glimmer/cuda/vision.cuh"

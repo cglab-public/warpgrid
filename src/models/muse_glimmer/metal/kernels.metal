@@ -3035,3 +3035,390 @@ kernel void mg_argmax_f32(
     }
     if (tid == 0u) out_ids[tgid] = sm_i[0];
 }
+
+struct MgVisPosParams {
+    uint32_t N;
+    uint32_t D;
+};
+
+struct MgVisLnParams {
+    uint32_t N;
+    uint32_t D;
+    float eps;
+};
+
+struct MgVisBiasActParams {
+    uint32_t N;
+    uint32_t D;
+    uint32_t has_bias;
+    uint32_t apply_gelu;
+    uint32_t has_residual;
+};
+
+struct MgVisRopeParams {
+    uint32_t N;
+    uint32_t H;
+    uint32_t HD;
+};
+
+struct MgVisAttnParams {
+    uint32_t N;
+    uint32_t H;
+    uint32_t HD;
+    uint32_t num_segs;
+    float scale;
+};
+
+struct MgVisShuffleParams {
+    uint32_t M;
+    uint32_t D;
+    uint32_t f2;
+};
+
+struct MgVisSpliceParams {
+    uint32_t dst_row;
+    uint32_t src_row;
+    uint32_t count;
+    uint32_t D;
+};
+
+inline float mg_erf_f32(float x) {
+    float sign = (x < 0.0f) ? -1.0f : 1.0f;
+    float ax = fabs(x);
+    if (ax >= 4.0f) return sign;
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float poly = t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f))));
+    return sign * (1.0f - poly * exp(-ax * ax));
+}
+
+inline float mg_exact_gelu_f32(float x) {
+    return 0.5f * x * (1.0f + mg_erf_f32(x * 0.70710678118654752440f));
+}
+
+kernel void mg_vis_add_pos_interp_bf16(
+    device bfloat* x                  [[buffer(0)]],
+    device const bfloat* pos_table    [[buffer(1)]],
+    device const int32_t* interp_idx  [[buffer(2)]],
+    device const float* interp_wt     [[buffer(3)]],
+    constant MgVisPosParams& p        [[buffer(4)]],
+    uint2 gid                         [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint r = gid.y;
+    if (r >= p.N || d >= p.D) return;
+    ulong base = ulong(r) * 4ul;
+    float acc = float(x[ulong(r) * ulong(p.D) + ulong(d)]);
+    for (uint t = 0u; t < 4u; ++t) {
+        float wt = interp_wt[base + t];
+        if (wt != 0.0f) {
+            int32_t idx = interp_idx[base + t];
+            acc += wt * float(pos_table[ulong(idx) * ulong(p.D) + ulong(d)]);
+        }
+    }
+    x[ulong(r) * ulong(p.D) + ulong(d)] = bfloat(acc);
+}
+
+kernel void mg_vis_layernorm_bf16(
+    device const bfloat* x       [[buffer(0)]],
+    device const bfloat* weight  [[buffer(1)]],
+    device const bfloat* bias    [[buffer(2)]],
+    device bfloat* y             [[buffer(3)]],
+    constant MgVisLnParams& p    [[buffer(4)]],
+    uint tgid                    [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint tpg                     [[threads_per_threadgroup]])
+{
+    if (tgid >= p.N) return;
+    device const bfloat* xr = x + ulong(tgid) * ulong(p.D);
+    device bfloat* yr = y + ulong(tgid) * ulong(p.D);
+
+    float sum = 0.0f;
+    for (uint d = tid; d < p.D; d += tpg) sum += float(xr[d]);
+    threadgroup float sm[256];
+    sm[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tpg >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) sm[tid] += sm[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mean = sm[0] / float(p.D);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float vsum = 0.0f;
+    for (uint d = tid; d < p.D; d += tpg) {
+        float diff = float(xr[d]) - mean;
+        vsum += diff * diff;
+    }
+    sm[tid] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tpg >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) sm[tid] += sm[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = rsqrt(sm[0] / float(p.D) + p.eps);
+    for (uint d = tid; d < p.D; d += tpg) {
+        float v = (float(xr[d]) - mean) * inv * float(weight[d]) + float(bias[d]);
+        yr[d] = bfloat(v);
+    }
+}
+
+kernel void mg_vis_gather_rows_bf16(
+    device const bfloat* src     [[buffer(0)]],
+    device const int32_t* idx    [[buffer(1)]],
+    device bfloat* dst           [[buffer(2)]],
+    constant MgVisPosParams& p   [[buffer(3)]],
+    uint2 gid                    [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint r = gid.y;
+    if (r >= p.N || d >= p.D) return;
+    int32_t sr = idx[r];
+    dst[ulong(r) * ulong(p.D) + ulong(d)] = src[ulong(sr) * ulong(p.D) + ulong(d)];
+}
+
+#if __METAL_VERSION__ >= 400
+kernel void mg_mxfp8_gemm_mpp(
+    device const bfloat* x           [[buffer(0)]],
+    device const uchar* w_fp8        [[buffer(1)]],
+    device const uchar* w_sc         [[buffer(2)]],
+    device bfloat* y                 [[buffer(3)]],
+    constant MgNvfp4GemvParams& p    [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]])
+{
+    uint n0 = tgid.x * 64u;
+    uint m0 = tgid.y * 128u;
+    if (n0 >= p.N || m0 >= p.M) return;
+
+    threadgroup bfloat sB[64 * 64];
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(x), dextents<int32_t, 2>(int32_t(p.K), int32_t(p.M)));
+    auto tB = tensor<threadgroup bfloat, extents<int32_t, 64, 64>, tensor_inline>(
+        sB, extents<int32_t, 64, 64>());
+
+    constexpr auto desc = matmul2d_descriptor(
+        128, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto tA0 = tX.slice(0, int32_t(m0));
+    auto cOut = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB), float>();
+    for (uint i = 0u; i < cOut.get_capacity(); ++i) {
+        if (cOut.is_valid_element(i)) cOut[i] = 0.0f;
+    }
+
+    uint br = tid >> 1u;
+    uint bc = (tid & 1u) * 32u;
+    uint gn = n0 + br;
+    ulong w_stride = ulong(p.K);
+    ulong sc_stride = ulong(p.K >> 5u);
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
+        uint b_gk = k0 + bc;
+        threadgroup bfloat* dst_b = sB + br * 64u + bc;
+        if (gn < p.N && b_gk < p.K) {
+            uint blk = b_gk >> 5u;
+            uint exp_bits = uint(w_sc[ulong(gn) * sc_stride + ulong(blk)]);
+            float sc = (exp_bits == 0u) ? 0.0f : as_type<float>(exp_bits << 23u);
+            device const uchar* src_fp8 = w_fp8 + ulong(gn) * w_stride + ulong(b_gk);
+            for (uint j = 0u; j < 32u; ++j) {
+                dst_b[j] = bfloat(kMgE4M3Lut[src_fp8[j]] * sc);
+            }
+        } else {
+            for (uint j = 0u; j < 32u; ++j) dst_b[j] = bfloat(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto tA = tX.slice(int32_t(k0), int32_t(m0));
+        op.run(tA, tB, cOut);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0u; i < cOut.get_capacity(); ++i) {
+        if (cOut.is_valid_element(i)) {
+            auto idx = cOut.get_multidimensional_index(i);
+            uint gnn = n0 + uint(idx[0]);
+            uint gmm = m0 + uint(idx[1]);
+            if (gmm < p.M && gnn < p.N) {
+                y[ulong(gmm) * ulong(p.N) + ulong(gnn)] = bfloat(cOut[i]);
+            }
+        }
+    }
+}
+#endif
+
+kernel void mg_vis_bias_gelu_bf16(
+    device bfloat* x                  [[buffer(0)]],
+    device const bfloat* bias         [[buffer(1)]],
+    device const bfloat* residual     [[buffer(2)]],
+    constant MgVisBiasActParams& p    [[buffer(3)]],
+    uint2 gid                         [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint r = gid.y;
+    if (r >= p.N || d >= p.D) return;
+    ulong off = ulong(r) * ulong(p.D) + ulong(d);
+    float v = float(x[off]);
+    if (p.has_bias != 0u) v += float(bias[d]);
+    if (p.apply_gelu != 0u) v = mg_exact_gelu_f32(v);
+    if (p.has_residual != 0u) v += float(residual[off]);
+    x[off] = bfloat(v);
+}
+
+kernel void mg_vis_rope_qkv_bf16(
+    device bfloat* q                [[buffer(0)]],
+    device bfloat* k                [[buffer(1)]],
+    device bfloat* v                [[buffer(2)]],
+    device const bfloat* q_bias     [[buffer(3)]],
+    device const bfloat* k_bias     [[buffer(4)]],
+    device const bfloat* v_bias     [[buffer(5)]],
+    device const float* cos_half    [[buffer(6)]],
+    device const float* sin_half    [[buffer(7)]],
+    constant MgVisRopeParams& p     [[buffer(8)]],
+    uint3 gid                       [[thread_position_in_grid]])
+{
+    uint half_d = p.HD >> 1u;
+    uint d = gid.x;
+    uint h = gid.y;
+    uint r = gid.z;
+    if (r >= p.N || h >= p.H || d >= half_d) return;
+
+    uint D = p.H * p.HD;
+    ulong base = ulong(r) * ulong(D) + ulong(h * p.HD);
+    uint c0 = h * p.HD + d;
+    uint c1 = c0 + half_d;
+
+    float cs = cos_half[ulong(r) * ulong(half_d) + ulong(d)];
+    float sn = sin_half[ulong(r) * ulong(half_d) + ulong(d)];
+
+    float q0 = float(q[base + d]) + float(q_bias[c0]);
+    float q1 = float(q[base + d + half_d]) + float(q_bias[c1]);
+    q[base + d] = bfloat(q0 * cs - q1 * sn);
+    q[base + d + half_d] = bfloat(q1 * cs + q0 * sn);
+
+    float k0 = float(k[base + d]) + float(k_bias[c0]);
+    float k1 = float(k[base + d + half_d]) + float(k_bias[c1]);
+    k[base + d] = bfloat(k0 * cs - k1 * sn);
+    k[base + d + half_d] = bfloat(k1 * cs + k0 * sn);
+
+    v[base + d] = bfloat(float(v[base + d]) + float(v_bias[c0]));
+    v[base + d + half_d] = bfloat(float(v[base + d + half_d]) + float(v_bias[c1]));
+}
+
+kernel void mg_vis_attn_varlen_bf16(
+    device const bfloat* q           [[buffer(0)]],
+    device const bfloat* k           [[buffer(1)]],
+    device const bfloat* v           [[buffer(2)]],
+    device const int32_t* cu_seqlens [[buffer(3)]],
+    device bfloat* out               [[buffer(4)]],
+    constant MgVisAttnParams& p      [[buffer(5)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]])
+{
+    uint h = tgid.x;
+    uint qi = tgid.y;
+    if (h >= p.H || qi >= p.N) return;
+
+    int32_t s0 = 0;
+    int32_t s1 = int32_t(p.N);
+    for (uint s = 0u; s < p.num_segs; ++s) {
+        int32_t a = cu_seqlens[s];
+        int32_t b = cu_seqlens[s + 1u];
+        if (int32_t(qi) >= a && int32_t(qi) < b) {
+            s0 = a;
+            s1 = b;
+            break;
+        }
+    }
+
+    uint D = p.H * p.HD;
+    device const bfloat* qh = q + ulong(qi) * ulong(D) + ulong(h * p.HD);
+
+    threadgroup float sm_q[128];
+    if (tid < p.HD) sm_q[tid] = float(qh[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_local = -FLT_MAX;
+    float l_local = 0.0f;
+    float o_local[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint d_per_lane = (p.HD + 31u) >> 5u;
+
+    for (int32_t ki = s0 + int32_t(simd_id); ki < s1; ki += 4) {
+        device const bfloat* kh = k + ulong(ki) * ulong(D) + ulong(h * p.HD);
+        float dot = 0.0f;
+        for (uint i = 0u; i < d_per_lane; ++i) {
+            uint d = simd_lane + i * 32u;
+            if (d < p.HD) dot += sm_q[d] * float(kh[d]);
+        }
+        dot = simd_sum(dot) * p.scale;
+
+        float m_new = max(m_local, dot);
+        float alpha = (m_local == -FLT_MAX) ? 0.0f : exp(m_local - m_new);
+        float beta = exp(dot - m_new);
+        l_local = l_local * alpha + beta;
+        m_local = m_new;
+
+        device const bfloat* vh = v + ulong(ki) * ulong(D) + ulong(h * p.HD);
+        for (uint i = 0u; i < d_per_lane; ++i) {
+            uint d = simd_lane + i * 32u;
+            if (d < p.HD) o_local[i] = o_local[i] * alpha + beta * float(vh[d]);
+        }
+    }
+
+    threadgroup float sm_m[4];
+    threadgroup float sm_l[4];
+    threadgroup float sm_o[4][128];
+    if (simd_lane == 0u) {
+        sm_m[simd_id] = m_local;
+        sm_l[simd_id] = l_local;
+    }
+    for (uint i = 0u; i < d_per_lane; ++i) {
+        uint d = simd_lane + i * 32u;
+        if (d < p.HD) sm_o[simd_id][d] = o_local[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < p.HD) {
+        float m_max = max(max(sm_m[0], sm_m[1]), max(sm_m[2], sm_m[3]));
+        float denom = 0.0f;
+        float num = 0.0f;
+        for (uint s = 0u; s < 4u; ++s) {
+            if (sm_l[s] > 0.0f) {
+                float w = exp(sm_m[s] - m_max);
+                denom += sm_l[s] * w;
+                num += sm_o[s][tid] * w;
+            }
+        }
+        out[ulong(qi) * ulong(D) + ulong(h * p.HD + tid)] = bfloat(denom > 0.0f ? (num / denom) : 0.0f);
+    }
+}
+
+kernel void mg_vis_pixel_shuffle_bf16(
+    device const bfloat* src         [[buffer(0)]],
+    device const int32_t* shuf_idx   [[buffer(1)]],
+    device bfloat* dst               [[buffer(2)]],
+    constant MgVisShuffleParams& p   [[buffer(3)]],
+    uint3 gid                        [[thread_position_in_grid]])
+{
+    uint s = gid.x;
+    uint d = gid.y;
+    uint m = gid.z;
+    if (m >= p.M || d >= p.D || s >= p.f2) return;
+    int32_t sr = shuf_idx[ulong(m) * ulong(p.f2) + ulong(s)];
+    ulong dst_col = ulong(d) * ulong(p.f2) + ulong(s);
+    dst[ulong(m) * ulong(p.D * p.f2) + dst_col] = src[ulong(sr) * ulong(p.D) + ulong(d)];
+}
+
+kernel void mg_vis_splice_image_rows_bf16(
+    device bfloat* hidden             [[buffer(0)]],
+    device const bfloat* img_embeds   [[buffer(1)]],
+    constant MgVisSpliceParams& p     [[buffer(2)]],
+    uint2 gid                         [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint r = gid.y;
+    if (r >= p.count || d >= p.D) return;
+    hidden[ulong(p.dst_row + r) * ulong(p.D) + ulong(d)] =
+        img_embeds[ulong(p.src_row + r) * ulong(p.D) + ulong(d)];
+}

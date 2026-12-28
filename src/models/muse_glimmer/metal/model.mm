@@ -3,6 +3,7 @@
 #include <dispatch/dispatch.h>
 #include "dflash2/config.hpp"
 #include "models/muse_glimmer/metal/model.hpp"
+#include "models/muse_glimmer/vision.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
 #include "metal/kernels_metallib_embed.hpp"
 #else
@@ -41,6 +42,14 @@ struct Df2DraftAttnParams {
     uint32_t window_size; uint32_t n_heads; uint32_t n_kv_heads; uint32_t head_dim;
 };
 struct Df2TopKSplitParams { uint32_t M; uint32_t V; uint32_t num_splits; };
+
+struct MgVisPosParams { uint32_t N; uint32_t D; };
+struct MgVisLnParams { uint32_t N; uint32_t D; float eps; };
+struct MgVisBiasActParams { uint32_t N; uint32_t D; uint32_t has_bias; uint32_t apply_gelu; uint32_t has_residual; };
+struct MgVisRopeParams { uint32_t N; uint32_t H; uint32_t HD; };
+struct MgVisAttnParams { uint32_t N; uint32_t H; uint32_t HD; uint32_t num_segs; float scale; };
+struct MgVisShuffleParams { uint32_t M; uint32_t D; uint32_t f2; };
+struct MgVisSpliceParams { uint32_t dst_row; uint32_t src_row; uint32_t count; uint32_t D; };
 
 struct MgEmbedParams {
     uint32_t T;
@@ -159,6 +168,47 @@ struct MetalNvfp4Weight {
     float gscale = 1.0f;
 };
 
+struct MetalVisionLinear {
+    enum class Kind { None, Bf16, MxFp8, NvFp4 };
+    Kind kind = Kind::None;
+    uint32_t N = 0;
+    uint32_t K = 0;
+    id<MTLBuffer> bf16 = nil;
+    id<MTLBuffer> fp8 = nil;
+    id<MTLBuffer> sc_u8 = nil;
+    MetalNvfp4Weight nvfp4;
+};
+
+struct MetalVisionLayer {
+    id<MTLBuffer> norm1_w = nil;
+    id<MTLBuffer> norm1_b = nil;
+    id<MTLBuffer> norm2_w = nil;
+    id<MTLBuffer> norm2_b = nil;
+    MetalVisionLinear q_proj;
+    MetalVisionLinear k_proj;
+    MetalVisionLinear v_proj;
+    MetalVisionLinear o_proj;
+    id<MTLBuffer> q_bias = nil;
+    id<MTLBuffer> k_bias = nil;
+    id<MTLBuffer> v_bias = nil;
+    id<MTLBuffer> o_bias = nil;
+    MetalVisionLinear fc1;
+    MetalVisionLinear fc2;
+    id<MTLBuffer> fc1_bias = nil;
+    id<MTLBuffer> fc2_bias = nil;
+};
+
+struct MetalVisionSlot {
+    std::vector<muse_glimmer_vision::ImageSpan> spans;
+    id<MTLBuffer> embeds = nil;
+};
+
+struct MetalVisionCacheEntry {
+    uint64_t hash = 0;
+    int tokens = 0;
+    id<MTLBuffer> embeds = nil;
+};
+
 struct MetalLayerWeights {
     bool is_sliding = true;
     float rope_theta = 500000.0f;
@@ -254,6 +304,31 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_df2_attn = nil;
     id<MTLComputePipelineState> p_df2_topk16_split = nil;
     id<MTLComputePipelineState> p_df2_topk16_merge = nil;
+
+    id<MTLComputePipelineState> p_vis_pos = nil;
+    id<MTLComputePipelineState> p_vis_ln = nil;
+    id<MTLComputePipelineState> p_vis_gather = nil;
+    id<MTLComputePipelineState> p_vis_mxfp8 = nil;
+    id<MTLComputePipelineState> p_vis_bias_gelu = nil;
+    id<MTLComputePipelineState> p_vis_rope = nil;
+    id<MTLComputePipelineState> p_vis_attn = nil;
+    id<MTLComputePipelineState> p_vis_shuffle = nil;
+    id<MTLComputePipelineState> p_vis_splice = nil;
+
+    bool vis_loaded = false;
+    muse_glimmer_vision::VisionConfig vis_cfg;
+    id<MTLBuffer> vis_patch_w = nil;
+    id<MTLBuffer> vis_pos_emb = nil;
+    id<MTLBuffer> vis_ln_pre_w = nil;
+    id<MTLBuffer> vis_ln_pre_b = nil;
+    id<MTLBuffer> vis_ln_post_w = nil;
+    id<MTLBuffer> vis_ln_post_b = nil;
+    std::vector<MetalVisionLayer> vis_layers;
+    MetalVisionLinear vis_adapter_fc1;
+    MetalVisionLinear vis_adapter_fc2;
+    MetalVisionLinear vis_proj;
+    std::vector<MetalVisionSlot> vis_slots;
+    std::vector<MetalVisionCacheEntry> vis_cache;
 
     MetalNvfp4Weight embed_tokens;
     MetalNvfp4Weight lm_head;
@@ -458,6 +533,341 @@ struct MuseGlimmerModel::Impl {
         }
         weight_bytes_total += wi.nbytes + sci.nbytes;
         return w;
+    }
+
+    MetalVisionLinear load_vision_linear(SafetensorsFile& st, const std::string& prefix, uint32_t N, uint32_t K) {
+        MetalVisionLinear out;
+        out.N = N;
+        out.K = K;
+        const std::string w_name = prefix + ".weight";
+        const auto& wi = st.info(w_name);
+        if (wi.dtype == "BF16") {
+            out.kind = MetalVisionLinear::Kind::Bf16;
+            out.bf16 = load_bf16(st, w_name);
+        } else if (wi.dtype == "F8_E4M3" && st.has(prefix + ".weight_scale_inv")) {
+            out.kind = MetalVisionLinear::Kind::MxFp8;
+            out.fp8 = alloc_shared(wi.nbytes);
+            st.read_into(w_name, out.fp8.contents, wi.nbytes);
+            const auto& sci = st.info(prefix + ".weight_scale_inv");
+            out.sc_u8 = alloc_shared(sci.nbytes);
+            st.read_into(prefix + ".weight_scale_inv", out.sc_u8.contents, sci.nbytes);
+            weight_bytes_total += wi.nbytes + sci.nbytes;
+        } else if (wi.dtype == "U8" && st.has(prefix + ".weight_scale")) {
+            out.kind = MetalVisionLinear::Kind::NvFp4;
+            out.nvfp4 = load_nvfp4(st, prefix, N, K);
+        } else {
+            throw std::runtime_error("Unsupported MuseGlimmer vision linear dtype " + wi.dtype + " for " + w_name);
+        }
+        return out;
+    }
+
+    void encode_vision_linear(id<MTLComputeCommandEncoder> enc, uint32_t M,
+                              id<MTLBuffer> A, const MetalVisionLinear& W, id<MTLBuffer> C) {
+        if (W.kind == MetalVisionLinear::Kind::Bf16) {
+            MgNvfp4GemvParams gp{M, W.N, W.K, 1.0f};
+            [enc setComputePipelineState:p_bf16_gemm128];
+            [enc setBuffer:A offset:0 atIndex:0];
+            [enc setBuffer:W.bf16 offset:0 atIndex:1];
+            [enc setBuffer:C offset:0 atIndex:2];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((W.N + 63u) / 64u, (M + 127u) / 128u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (W.kind == MetalVisionLinear::Kind::MxFp8) {
+            MgNvfp4GemvParams gp{M, W.N, W.K, 1.0f};
+            [enc setComputePipelineState:p_vis_mxfp8];
+            [enc setBuffer:A offset:0 atIndex:0];
+            [enc setBuffer:W.fp8 offset:0 atIndex:1];
+            [enc setBuffer:W.sc_u8 offset:0 atIndex:2];
+            [enc setBuffer:C offset:0 atIndex:3];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((W.N + 63u) / 64u, (M + 127u) / 128u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (W.kind == MetalVisionLinear::Kind::NvFp4) {
+            encode_linear(enc, M, A, W.nvfp4, C);
+        }
+    }
+
+    void encode_splice_vision(id<MTLComputeCommandEncoder> enc, uint32_t slot_id,
+                              uint32_t start_pos, uint32_t T, uint32_t D) {
+        if (!vis_loaded || slot_id >= vis_slots.size()) return;
+        const auto& sv = vis_slots[slot_id];
+        if (sv.embeds == nil || sv.spans.empty()) return;
+        const int seg_start = static_cast<int>(start_pos);
+        const int seg_end = seg_start + static_cast<int>(T);
+        for (const auto& sp : sv.spans) {
+            const int ov0 = std::max(seg_start, sp.token_start);
+            const int ov1 = std::min(seg_end, sp.token_start + sp.tokens);
+            if (ov0 >= ov1) continue;
+            MgVisSpliceParams p{
+                static_cast<uint32_t>(ov0 - seg_start),
+                static_cast<uint32_t>(sp.first_row + (ov0 - sp.token_start)),
+                static_cast<uint32_t>(ov1 - ov0),
+                D
+            };
+            [enc setComputePipelineState:p_vis_splice];
+            [enc setBuffer:d_hidden offset:0 atIndex:0];
+            [enc setBuffer:sv.embeds offset:0 atIndex:1];
+            [enc setBytes:&p length:sizeof(p) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, p.count, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    }
+
+    id<MTLBuffer> encode_image_gpu(const PreprocessedImage& img) {
+        if (img.content_hash != 0u) {
+            for (const auto& ce : vis_cache) {
+                if (ce.hash == img.content_hash && ce.tokens == img.num_tokens() && ce.embeds != nil) {
+                    return ce.embeds;
+                }
+            }
+        }
+        const uint32_t H_grid = static_cast<uint32_t>(img.vit_grid_h);
+        const uint32_t W_grid = static_cast<uint32_t>(img.vit_grid_w);
+        const uint32_t N = H_grid * W_grid;
+        const uint32_t D = static_cast<uint32_t>(vis_cfg.hidden_size);
+        const uint32_t I = static_cast<uint32_t>(vis_cfg.intermediate_size);
+        const uint32_t H = static_cast<uint32_t>(vis_cfg.num_attention_heads);
+        const uint32_t HD = static_cast<uint32_t>(vis_cfg.head_dim());
+        const uint32_t Pdim = static_cast<uint32_t>(vis_cfg.patch_dim());
+        const uint32_t f2 = static_cast<uint32_t>(vis_cfg.merge_size * vis_cfg.merge_size);
+        const uint32_t M = N / f2;
+        const uint32_t MD = D * f2;
+        const uint32_t AD = static_cast<uint32_t>(vis_cfg.projector_hidden_size);
+        const uint32_t TD = static_cast<uint32_t>(vis_cfg.text_hidden_size);
+
+        id<MTLBuffer> b_patches = alloc_shared(static_cast<size_t>(N) * static_cast<size_t>(Pdim) * 2u);
+        uint16_t* dst_p = static_cast<uint16_t*>(b_patches.contents);
+        for (size_t i = 0; i < img.patches_f32.size(); ++i) {
+            uint32_t bits = 0u;
+            std::memcpy(&bits, &img.patches_f32[i], 4);
+            dst_p[i] = static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+        }
+
+        const auto interp = muse_glimmer_vision::build_pos_interp(img.vit_grid_h, img.vit_grid_w, vis_cfg.pos_emb_height);
+        const auto win = muse_glimmer_vision::build_window_index(img.vit_grid_h, img.vit_grid_w, vis_cfg.window_patches());
+        const auto rope = muse_glimmer_vision::build_rope_cos_sin(img.vit_grid_h, img.vit_grid_w, win.window_index, static_cast<int>(HD), vis_cfg.rope_theta);
+        const auto shuf = muse_glimmer_vision::build_pixel_shuffle_index(img.vit_grid_h, img.vit_grid_w, vis_cfg.merge_size);
+        const std::vector<int32_t> cu_full = {0, static_cast<int32_t>(N)};
+
+        auto upload_vec = [&](const void* data, size_t bytes) -> id<MTLBuffer> {
+            id<MTLBuffer> b = alloc_shared(bytes);
+            std::memcpy(b.contents, data, bytes);
+            return b;
+        };
+        id<MTLBuffer> b_iidx = upload_vec(interp.indices.data(), interp.indices.size() * sizeof(int32_t));
+        id<MTLBuffer> b_iwt = upload_vec(interp.weights.data(), interp.weights.size() * sizeof(float));
+        id<MTLBuffer> b_widx = upload_vec(win.window_index.data(), win.window_index.size() * sizeof(int32_t));
+        id<MTLBuffer> b_ridx = upload_vec(win.reverse_index.data(), win.reverse_index.size() * sizeof(int32_t));
+        id<MTLBuffer> b_cu_win = upload_vec(win.cu_window_seqlens.data(), win.cu_window_seqlens.size() * sizeof(int32_t));
+        id<MTLBuffer> b_cu_full = upload_vec(cu_full.data(), cu_full.size() * sizeof(int32_t));
+        id<MTLBuffer> b_cos = upload_vec(rope.cos_half.data(), rope.cos_half.size() * sizeof(float));
+        id<MTLBuffer> b_sin = upload_vec(rope.sin_half.data(), rope.sin_half.size() * sizeof(float));
+        id<MTLBuffer> b_shuf_idx = upload_vec(shuf.data(), shuf.size() * sizeof(int32_t));
+
+        id<MTLBuffer> b_cur = alloc_private(static_cast<size_t>(N) * static_cast<size_t>(D) * 2u);
+        id<MTLBuffer> b_norm = alloc_private(static_cast<size_t>(N) * static_cast<size_t>(D) * 2u);
+        id<MTLBuffer> b_sub = alloc_private(static_cast<size_t>(N) * static_cast<size_t>(D) * 2u);
+        id<MTLBuffer> b_q = alloc_private(static_cast<size_t>(N) * static_cast<size_t>(D) * 2u);
+        id<MTLBuffer> b_k = alloc_private(static_cast<size_t>(N) * static_cast<size_t>(D) * 2u);
+        id<MTLBuffer> b_v = alloc_private(static_cast<size_t>(N) * static_cast<size_t>(D) * 2u);
+        id<MTLBuffer> b_ao = alloc_private(static_cast<size_t>(N) * static_cast<size_t>(D) * 2u);
+        id<MTLBuffer> b_mid = alloc_private(static_cast<size_t>(N) * static_cast<size_t>(I) * 2u);
+        id<MTLBuffer> b_shuf = alloc_private(static_cast<size_t>(M) * static_cast<size_t>(MD) * 2u);
+        id<MTLBuffer> b_a1 = alloc_private(static_cast<size_t>(M) * static_cast<size_t>(AD) * 2u);
+        id<MTLBuffer> b_a2 = alloc_private(static_cast<size_t>(M) * static_cast<size_t>(AD) * 2u);
+        id<MTLBuffer> b_proj_raw = alloc_private(static_cast<size_t>(M) * static_cast<size_t>(TD) * 2u);
+        id<MTLBuffer> b_final = alloc_shared(static_cast<size_t>(M) * static_cast<size_t>(TD) * 2u);
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        MgNvfp4GemvParams pp{N, D, Pdim, 1.0f};
+        [enc setComputePipelineState:p_bf16_gemm128];
+        [enc setBuffer:b_patches offset:0 atIndex:0];
+        [enc setBuffer:vis_patch_w offset:0 atIndex:1];
+        [enc setBuffer:b_cur offset:0 atIndex:2];
+        [enc setBytes:&pp length:sizeof(pp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((D + 63u) / 64u, (N + 127u) / 128u, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        MgVisPosParams posp{N, D};
+        [enc setComputePipelineState:p_vis_pos];
+        [enc setBuffer:b_cur offset:0 atIndex:0];
+        [enc setBuffer:vis_pos_emb offset:0 atIndex:1];
+        [enc setBuffer:b_iidx offset:0 atIndex:2];
+        [enc setBuffer:b_iwt offset:0 atIndex:3];
+        [enc setBytes:&posp length:sizeof(posp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, N, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        MgVisLnParams lnp{N, D, vis_cfg.layer_norm_eps};
+        [enc setComputePipelineState:p_vis_ln];
+        [enc setBuffer:b_cur offset:0 atIndex:0];
+        [enc setBuffer:vis_ln_pre_w offset:0 atIndex:1];
+        [enc setBuffer:vis_ln_pre_b offset:0 atIndex:2];
+        [enc setBuffer:b_norm offset:0 atIndex:3];
+        [enc setBytes:&lnp length:sizeof(lnp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:p_vis_gather];
+        [enc setBuffer:b_norm offset:0 atIndex:0];
+        [enc setBuffer:b_widx offset:0 atIndex:1];
+        [enc setBuffer:b_cur offset:0 atIndex:2];
+        [enc setBytes:&posp length:sizeof(posp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, N, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        const uint32_t half_d = HD >> 1u;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+        const uint32_t n_win_segs = static_cast<uint32_t>(win.cu_window_seqlens.size() - 1u);
+
+        for (int l = 0; l < vis_cfg.num_hidden_layers; ++l) {
+            const auto& lw = vis_layers[(size_t)l];
+            [enc setComputePipelineState:p_vis_ln];
+            [enc setBuffer:b_cur offset:0 atIndex:0];
+            [enc setBuffer:lw.norm1_w offset:0 atIndex:1];
+            [enc setBuffer:lw.norm1_b offset:0 atIndex:2];
+            [enc setBuffer:b_norm offset:0 atIndex:3];
+            [enc setBytes:&lnp length:sizeof(lnp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            encode_vision_linear(enc, N, b_norm, lw.q_proj, b_q);
+            encode_vision_linear(enc, N, b_norm, lw.k_proj, b_k);
+            encode_vision_linear(enc, N, b_norm, lw.v_proj, b_v);
+
+            MgVisRopeParams rp{N, H, HD};
+            [enc setComputePipelineState:p_vis_rope];
+            [enc setBuffer:b_q offset:0 atIndex:0];
+            [enc setBuffer:b_k offset:0 atIndex:1];
+            [enc setBuffer:b_v offset:0 atIndex:2];
+            [enc setBuffer:lw.q_bias offset:0 atIndex:3];
+            [enc setBuffer:lw.k_bias offset:0 atIndex:4];
+            [enc setBuffer:lw.v_bias offset:0 atIndex:5];
+            [enc setBuffer:b_cos offset:0 atIndex:6];
+            [enc setBuffer:b_sin offset:0 atIndex:7];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(1, H, N) threadsPerThreadgroup:MTLSizeMake(half_d, 1, 1)];
+
+            const bool full = vis_cfg.is_full(l);
+            MgVisAttnParams ap{N, H, HD, full ? 1u : n_win_segs, attn_scale};
+            [enc setComputePipelineState:p_vis_attn];
+            [enc setBuffer:b_q offset:0 atIndex:0];
+            [enc setBuffer:b_k offset:0 atIndex:1];
+            [enc setBuffer:b_v offset:0 atIndex:2];
+            [enc setBuffer:(full ? b_cu_full : b_cu_win) offset:0 atIndex:3];
+            [enc setBuffer:b_ao offset:0 atIndex:4];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(H, N, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            encode_vision_linear(enc, N, b_ao, lw.o_proj, b_sub);
+
+            MgVisBiasActParams o_res{N, D, 1u, 0u, 1u};
+            [enc setComputePipelineState:p_vis_bias_gelu];
+            [enc setBuffer:b_sub offset:0 atIndex:0];
+            [enc setBuffer:lw.o_bias offset:0 atIndex:1];
+            [enc setBuffer:b_cur offset:0 atIndex:2];
+            [enc setBytes:&o_res length:sizeof(o_res) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, N, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            std::swap(b_cur, b_sub);
+
+            [enc setComputePipelineState:p_vis_ln];
+            [enc setBuffer:b_cur offset:0 atIndex:0];
+            [enc setBuffer:lw.norm2_w offset:0 atIndex:1];
+            [enc setBuffer:lw.norm2_b offset:0 atIndex:2];
+            [enc setBuffer:b_norm offset:0 atIndex:3];
+            [enc setBytes:&lnp length:sizeof(lnp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            encode_vision_linear(enc, N, b_norm, lw.fc1, b_mid);
+
+            MgVisBiasActParams fc1_act{N, I, 1u, 1u, 0u};
+            [enc setComputePipelineState:p_vis_bias_gelu];
+            [enc setBuffer:b_mid offset:0 atIndex:0];
+            [enc setBuffer:lw.fc1_bias offset:0 atIndex:1];
+            [enc setBuffer:b_mid offset:0 atIndex:2];
+            [enc setBytes:&fc1_act length:sizeof(fc1_act) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((I + 255u) / 256u, N, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            encode_vision_linear(enc, N, b_mid, lw.fc2, b_sub);
+
+            MgVisBiasActParams fc2_res{N, D, 1u, 0u, 1u};
+            [enc setComputePipelineState:p_vis_bias_gelu];
+            [enc setBuffer:b_sub offset:0 atIndex:0];
+            [enc setBuffer:lw.fc2_bias offset:0 atIndex:1];
+            [enc setBuffer:b_cur offset:0 atIndex:2];
+            [enc setBytes:&fc2_res length:sizeof(fc2_res) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, N, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            std::swap(b_cur, b_sub);
+        }
+
+        [enc setComputePipelineState:p_vis_gather];
+        [enc setBuffer:b_cur offset:0 atIndex:0];
+        [enc setBuffer:b_ridx offset:0 atIndex:1];
+        [enc setBuffer:b_norm offset:0 atIndex:2];
+        [enc setBytes:&posp length:sizeof(posp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, N, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:p_vis_ln];
+        [enc setBuffer:b_norm offset:0 atIndex:0];
+        [enc setBuffer:vis_ln_post_w offset:0 atIndex:1];
+        [enc setBuffer:vis_ln_post_b offset:0 atIndex:2];
+        [enc setBuffer:b_cur offset:0 atIndex:3];
+        [enc setBytes:&lnp length:sizeof(lnp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        MgVisShuffleParams sp{M, D, f2};
+        [enc setComputePipelineState:p_vis_shuffle];
+        [enc setBuffer:b_cur offset:0 atIndex:0];
+        [enc setBuffer:b_shuf_idx offset:0 atIndex:1];
+        [enc setBuffer:b_shuf offset:0 atIndex:2];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(1, (D + 63u) / 64u, M)
+            threadsPerThreadgroup:MTLSizeMake(f2, 64, 1)];
+
+        encode_vision_linear(enc, M, b_shuf, vis_adapter_fc1, b_a1);
+        MgVisBiasActParams a_gelu{M, AD, 0u, 1u, 0u};
+        [enc setComputePipelineState:p_vis_bias_gelu];
+        [enc setBuffer:b_a1 offset:0 atIndex:0];
+        [enc setBuffer:b_a1 offset:0 atIndex:1];
+        [enc setBuffer:b_a1 offset:0 atIndex:2];
+        [enc setBytes:&a_gelu length:sizeof(a_gelu) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((AD + 255u) / 256u, M, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        encode_vision_linear(enc, M, b_a1, vis_adapter_fc2, b_a2);
+        [enc setComputePipelineState:p_vis_bias_gelu];
+        [enc setBuffer:b_a2 offset:0 atIndex:0];
+        [enc setBuffer:b_a2 offset:0 atIndex:1];
+        [enc setBuffer:b_a2 offset:0 atIndex:2];
+        [enc setBytes:&a_gelu length:sizeof(a_gelu) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((AD + 255u) / 256u, M, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        encode_vision_linear(enc, M, b_a2, vis_proj, b_proj_raw);
+
+        MgRmsNormParams pnorm{M, TD, vis_cfg.text_rms_norm_eps, 0u, 0u};
+        [enc setComputePipelineState:p_rms];
+        [enc setBuffer:b_proj_raw offset:0 atIndex:0];
+        [enc setBuffer:b_proj_raw offset:0 atIndex:1];
+        [enc setBuffer:b_final offset:0 atIndex:2];
+        [enc setBytes:&pnorm length:sizeof(pnorm) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            throw std::runtime_error("MuseGlimmer Metal vision encode failed");
+        }
+        if (img.content_hash != 0u) {
+            if (vis_cache.size() >= 4u) vis_cache.erase(vis_cache.begin());
+            vis_cache.push_back({img.content_hash, img.num_tokens(), b_final});
+        }
+        return b_final;
     }
 
     void encode_linear(id<MTLComputeCommandEncoder> enc, uint32_t M,
@@ -869,6 +1279,7 @@ struct MuseGlimmerModel::Impl {
                     [enc setBuffer:d_hidden offset:0 atIndex:3];
                     [enc setBytes:&ep length:sizeof(ep) atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    encode_splice_vision(enc, slot_id, start_pos, T, D);
                 }
 
                 MgRmsNormParams rp0{T, D, cfg.rms_norm_eps, 1u, 1u};
@@ -1033,6 +1444,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBuffer:d_hidden offset:0 atIndex:3];
             [enc setBytes:&ep length:sizeof(ep) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            encode_splice_vision(enc, slot_id, start_pos, T, D);
         });
         run_timed(prof.norm_ms, [&](id<MTLComputeCommandEncoder> enc) {
             MgRmsNormParams rp0{T, D, cfg.rms_norm_eps, 1u, 1u};
@@ -1400,6 +1812,15 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->p_attn_p = impl_->make_pso("mg_attn_gated_prefill");
     impl_->p_lm_mpp32 = impl_->make_pso("mg_nvfp4_lm_head_mpp32");
     impl_->p_argmax = impl_->make_pso("mg_argmax_f32");
+    impl_->p_vis_pos = impl_->make_pso_optional("mg_vis_add_pos_interp_bf16");
+    impl_->p_vis_ln = impl_->make_pso_optional("mg_vis_layernorm_bf16");
+    impl_->p_vis_gather = impl_->make_pso_optional("mg_vis_gather_rows_bf16");
+    impl_->p_vis_mxfp8 = impl_->make_pso_optional("mg_mxfp8_gemm_mpp");
+    impl_->p_vis_bias_gelu = impl_->make_pso_optional("mg_vis_bias_gelu_bf16");
+    impl_->p_vis_rope = impl_->make_pso_optional("mg_vis_rope_qkv_bf16");
+    impl_->p_vis_attn = impl_->make_pso_optional("mg_vis_attn_varlen_bf16");
+    impl_->p_vis_shuffle = impl_->make_pso_optional("mg_vis_pixel_shuffle_bf16");
+    impl_->p_vis_splice = impl_->make_pso_optional("mg_vis_splice_image_rows_bf16");
 
     st.open(model_dir);
     const std::string lm_prefix = st.has("model.language_model.embed_tokens.weight")
@@ -1712,14 +2133,118 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 impl_->df2_num_layers, impl_->df2_block, impl_->df2_mask_id, n_taps, impl_->df2_window, draft_k);
     }
 
+    const bool load_vision = !disable_vision &&
+                             (!pp_cfg.enabled() || pp_cfg.role == PpRole::Head) &&
+                             st.has("model.vision_tower.patch_embedder.patch_embedding.weight") &&
+                             impl_->p_vis_pos != nil && impl_->p_vis_ln != nil && impl_->p_vis_gather != nil &&
+                             impl_->p_vis_mxfp8 != nil && impl_->p_vis_bias_gelu != nil && impl_->p_vis_rope != nil &&
+                             impl_->p_vis_attn != nil && impl_->p_vis_shuffle != nil && impl_->p_vis_splice != nil &&
+                             impl_->p_bf16_gemm128 != nil;
+    if (load_vision) {
+        impl_->vis_cfg = muse_glimmer_vision::load_config(model_dir);
+        const uint32_t vD = static_cast<uint32_t>(impl_->vis_cfg.hidden_size);
+        const uint32_t vI = static_cast<uint32_t>(impl_->vis_cfg.intermediate_size);
+        const uint32_t vMD = static_cast<uint32_t>(impl_->vis_cfg.out_hidden_size);
+        const uint32_t vAD = static_cast<uint32_t>(impl_->vis_cfg.projector_hidden_size);
+        const uint32_t vTD = static_cast<uint32_t>(impl_->vis_cfg.text_hidden_size);
+
+        impl_->vis_patch_w = impl_->load_bf16(st, "model.vision_tower.patch_embedder.patch_embedding.weight");
+        impl_->vis_pos_emb = impl_->load_bf16(st, "model.vision_tower.patch_embedder.position_embedding_table.weight");
+        impl_->vis_ln_pre_w = impl_->load_bf16(st, "model.vision_tower.ln_pre.weight");
+        impl_->vis_ln_pre_b = impl_->load_bf16(st, "model.vision_tower.ln_pre.bias");
+        impl_->vis_ln_post_w = impl_->load_bf16(st, "model.vision_tower.ln_post.weight");
+        impl_->vis_ln_post_b = impl_->load_bf16(st, "model.vision_tower.ln_post.bias");
+
+        impl_->vis_layers.resize(static_cast<size_t>(impl_->vis_cfg.num_hidden_layers));
+        for (int l = 0; l < impl_->vis_cfg.num_hidden_layers; ++l) {
+            auto& vl = impl_->vis_layers[static_cast<size_t>(l)];
+            const std::string lp = "model.vision_tower.layers." + std::to_string(l);
+            vl.norm1_w = impl_->load_bf16(st, lp + ".norm1.weight");
+            vl.norm1_b = impl_->load_bf16(st, lp + ".norm1.bias");
+            vl.norm2_w = impl_->load_bf16(st, lp + ".norm2.weight");
+            vl.norm2_b = impl_->load_bf16(st, lp + ".norm2.bias");
+            vl.q_proj = impl_->load_vision_linear(st, lp + ".attn.q_proj", vD, vD);
+            vl.k_proj = impl_->load_vision_linear(st, lp + ".attn.k_proj", vD, vD);
+            vl.v_proj = impl_->load_vision_linear(st, lp + ".attn.v_proj", vD, vD);
+            vl.o_proj = impl_->load_vision_linear(st, lp + ".attn.proj", vD, vD);
+            vl.q_bias = impl_->load_bf16(st, lp + ".attn.q_proj.bias");
+            vl.k_bias = impl_->load_bf16(st, lp + ".attn.k_proj.bias");
+            vl.v_bias = impl_->load_bf16(st, lp + ".attn.v_proj.bias");
+            vl.o_bias = impl_->load_bf16(st, lp + ".attn.proj.bias");
+            vl.fc1 = impl_->load_vision_linear(st, lp + ".mlp.fc1", vI, vD);
+            vl.fc2 = impl_->load_vision_linear(st, lp + ".mlp.fc2", vD, vI);
+            vl.fc1_bias = impl_->load_bf16(st, lp + ".mlp.fc1.bias");
+            vl.fc2_bias = impl_->load_bf16(st, lp + ".mlp.fc2.bias");
+        }
+        impl_->vis_adapter_fc1 = impl_->load_vision_linear(st, "model.vision_adapter.fc1", vAD, vMD);
+        impl_->vis_adapter_fc2 = impl_->load_vision_linear(st, "model.vision_adapter.fc2", vAD, vAD);
+        impl_->vis_proj = impl_->load_vision_linear(st, "model.vision_projection", vTD, vAD);
+        impl_->vis_slots.resize(static_cast<size_t>(max_slots));
+        impl_->vis_loaded = true;
+    }
+
     impl_->model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr,
             "[warpgrid] MuseGlimmer Metal 4.0 loaded on %s: %d layers (%d sliding/%d full), D=%u, I=%u, "
-            "weights=%.2f GiB, KV=%.2f GiB (%d slots, max_seq=%d), load=%.2fs\n",
+            "vision=%s, weights=%.2f GiB, KV=%.2f GiB (%d slots, max_seq=%d), load=%.2fs\n",
             impl_->gpu_name.c_str(), cfg.num_hidden_layers, cfg.num_sliding_layers(), cfg.num_full_layers(),
-            D, I, (double)impl_->weight_bytes_total / (1024.0 * 1024.0 * 1024.0),
+            D, I, impl_->vis_loaded ? "on" : "off", (double)impl_->weight_bytes_total / (1024.0 * 1024.0 * 1024.0),
             (double)impl_->kv_bytes_total / (1024.0 * 1024.0 * 1024.0),
             max_slots, max_seq_len, impl_->model_load_s);
+}
+
+bool MuseGlimmerModel::has_vision() const {
+    return impl_ && impl_->vis_loaded;
+}
+
+int MuseGlimmerModel::vision_patch_size() const {
+    return (impl_ && impl_->vis_loaded) ? impl_->vis_cfg.patch_size : 14;
+}
+
+int MuseGlimmerModel::vision_merge_size() const {
+    return (impl_ && impl_->vis_loaded) ? impl_->vis_cfg.merge_size : 2;
+}
+
+bool MuseGlimmerModel::preprocess_images(const json::Value& req, std::vector<PreprocessedImage>& images) const {
+    const muse_glimmer_vision::VisionConfig default_cfg;
+    const auto& vc = (impl_ && impl_->vis_loaded) ? impl_->vis_cfg : default_cfg;
+    return muse_glimmer_vision::preprocess_request(req, vc, images);
+}
+
+void MuseGlimmerModel::prepare_slot_vision(
+    int slot_id, const std::vector<PreprocessedImage>& images,
+    const std::vector<int32_t>& prompt_ids, int32_t image_token_id) {
+    if (!impl_ || !impl_->vis_loaded) {
+        throw std::runtime_error("prepare_slot_vision: vision encoder not loaded");
+    }
+    if (slot_id < 0 || slot_id >= max_slots) {
+        throw std::runtime_error("prepare_slot_vision: invalid slot_id");
+    }
+    if (images.empty()) {
+        clear_slot_vision(slot_id);
+        return;
+    }
+    @autoreleasepool {
+        auto& sv = impl_->vis_slots[static_cast<size_t>(slot_id)];
+        sv.spans = muse_glimmer_vision::find_spans(prompt_ids, images, image_token_id);
+        size_t total_rows = 0;
+        for (const auto& sp : sv.spans) total_rows += static_cast<size_t>(sp.tokens);
+        const size_t row_bytes = static_cast<size_t>(cfg.hidden_size) * sizeof(uint16_t);
+        id<MTLBuffer> all = impl_->alloc_shared(total_rows * row_bytes);
+        for (const auto& sp : sv.spans) {
+            id<MTLBuffer> one = impl_->encode_image_gpu(images[static_cast<size_t>(sp.image)]);
+            std::memcpy(static_cast<uint8_t*>(all.contents) + static_cast<size_t>(sp.first_row) * row_bytes,
+                        one.contents, static_cast<size_t>(sp.tokens) * row_bytes);
+        }
+        sv.embeds = all;
+    }
+}
+
+void MuseGlimmerModel::clear_slot_vision(int slot_id) {
+    if (!impl_ || slot_id < 0 || slot_id >= static_cast<int>(impl_->vis_slots.size())) return;
+    auto& sv = impl_->vis_slots[static_cast<size_t>(slot_id)];
+    sv.spans.clear();
+    sv.embeds = nil;
 }
 
 size_t MuseGlimmerModel::kv_bytes_allocated() const {
@@ -1742,6 +2267,7 @@ void MuseGlimmerModel::fill_runtime_profile(RuntimeProfile& p) const {
 
 void MuseGlimmerModel::reset_cache(int slot_id) {
     if (slot_id < 0 || slot_id >= max_slots) return;
+    clear_slot_vision(slot_id);
     impl_->slot_ngram_hist[(size_t)slot_id].clear();
     impl_->slot_ngram_gate[(size_t)slot_id] = NgramGateState{};
     impl_->df2_precommitted_len[(size_t)slot_id] = 0;

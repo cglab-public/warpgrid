@@ -3645,10 +3645,37 @@ public:
         return out;
     }
 
-    static std::vector<ChatSegment> render_muse_glimmer_segments(const json::Value& req) {
+    static std::vector<ChatSegment> render_muse_glimmer_segments(
+        const json::Value& req, const std::vector<int>* image_token_counts = nullptr) {
         std::vector<ChatSegment> segs;
         auto sp = [&](const std::string& s) { segs.push_back({s, true}); };
         auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
+        size_t next_image = 0;
+        auto emit_image = [&]() {
+            const bool counted = image_token_counts != nullptr && next_image < image_token_counts->size();
+            const int n_tok = counted ? std::max(1, (*image_token_counts)[next_image]) : 1;
+            ++next_image;
+            std::string span = "<|image_start|>";
+            span.reserve(span.size() + static_cast<size_t>(n_tok) * 9u + 13u);
+            for (int k = 0; k < n_tok; ++k) span += "<|patch|>";
+            span += "<|image_end|>";
+            sp(span);
+        };
+        auto emit_content = [&](const json::Value& content) {
+            if (!content.is_array()) {
+                lit(muse_glimmer_escape(chat_extract_text(content)));
+                return;
+            }
+            for (const auto& part : content.arr) {
+                if (is_chat_image_part(part)) {
+                    emit_image();
+                } else if (part.is_string()) {
+                    lit(muse_glimmer_escape(part.as_str()));
+                } else if (part.is_object() && part.contains("text") && part["text"].is_string()) {
+                    lit(muse_glimmer_escape(part["text"].as_str()));
+                }
+            }
+        };
 
         bool enable_thinking = chat_thinking_enabled(req);
         bool explicit_thinking = false;
@@ -3891,7 +3918,7 @@ public:
                 sp("<|start|>");
                 lit(role);
                 sp("<|message|>");
-                lit(body);
+                if (m.contains("content")) emit_content(m["content"]);
                 sp("<|eot|>");
             } else if (role == "assistant") {
                 std::string reasoning;
@@ -4092,7 +4119,7 @@ public:
             case ChatTemplate::Llama3: return render_llama3_segments(req);
             case ChatTemplate::Gemma: return render_gemma_segments(req);
             case ChatTemplate::Gemma4: return render_gemma4_segments(req);
-            case ChatTemplate::MuseGlimmer: return render_muse_glimmer_segments(req);
+            case ChatTemplate::MuseGlimmer: return render_muse_glimmer_segments(req, image_token_counts);
             case ChatTemplate::Mistral5: return render_mistral5_chat_segments(req);
             case ChatTemplate::Hy4Flash: return render_hy4_flash_segments(req, image_token_counts);
         }
