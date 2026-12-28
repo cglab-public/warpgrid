@@ -408,6 +408,18 @@ class EngramTable {
         size_t s_abs_off = 0;
     };
 
+    struct PackedLayerTable {
+        int fd = -1;
+        bool is_direct = false;
+        uint64_t lo = 0;
+        uint64_t hi = 0;
+        uint64_t total = 0;
+        size_t data_off = 0;
+        size_t row_bytes = 0;
+        size_t row_elems = 0;
+        size_t scale_elems = 0;
+    };
+
     struct StFlatCache {
         static constexpr uint32_t kNil = 0xFFFFFFFFu;
         static constexpr uint32_t kTomb = 0xFFFFFFFEu;
@@ -634,8 +646,11 @@ class EngramTable {
 
     GgufFile file_;
     bool is_safetensors_ = false;
+    bool is_packed_ = false;
+    bool is_sharded_ = false;
     std::vector<std::unique_ptr<SafetensorsFile>> st_shards_;
     std::unordered_map<int, StLayerTable> st_layers_;
+    std::unordered_map<int, PackedLayerTable> packed_layers_;
     size_t max_cached_rows_ = 4096;
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
@@ -643,6 +658,14 @@ class EngramTable {
     std::unordered_map<CacheKey, std::list<CacheEntry>::iterator, CacheKeyHash> index_;
     StFlatCache st_cache_;
     std::vector<uint8_t> raw_stage_;
+    std::vector<size_t> scratch_uniq_first_;
+    std::vector<std::pair<size_t, size_t>> scratch_dup_copies_;
+    std::vector<size_t> scratch_order_;
+    std::vector<size_t> scratch_sorted_idxs_;
+    std::vector<uint64_t> scratch_seen_keys_;
+    std::vector<uint32_t> scratch_seen_vals_;
+    std::vector<uint32_t> scratch_seen_gen_;
+    uint32_t scratch_gen_ = 0u;
     std::unique_ptr<StPool> pool_;
     std::thread async_prefetch_;
     std::exception_ptr async_err_;
@@ -974,7 +997,7 @@ class EngramTable {
         bool s_dir = tbl.s_shard->direct_fd() >= 0;
         if (w_fd < 0 || s_fd < 0) return false;
 
-        if (uniq_first.size() >= 1024u) {
+        if (uniq_first.size() >= 512u) {
             std::vector<size_t> order(uniq_first.size());
             for (size_t i = 0; i < uniq_first.size(); ++i) order[i] = i;
             std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
@@ -1027,6 +1050,143 @@ class EngramTable {
         }
         return true;
     }
+
+    template <typename OutT>
+    static bool read_packed_slice_uring_t(struct io_uring* ring, uint8_t* slab, size_t max_slots,
+                                          const PackedLayerTable& tbl, const uint64_t* row_ids,
+                                          const size_t* idxs, const size_t* stage_idxs, size_t count,
+                                          OutT* out_buf, uint8_t* raw_stage, size_t raw_stride, size_t row_elems) {
+        if (count == 0) return true;
+        std::vector<size_t> rel(max_slots, 0);
+        std::vector<size_t> slot_idx(max_slots, 0);
+        std::vector<size_t> slot_stage(max_slots, 0);
+        std::vector<size_t> free_slots(max_slots);
+        for (size_t i = 0; i < max_slots; ++i) free_slots[i] = max_slots - 1 - i;
+        size_t free_top = max_slots;
+
+        size_t next_i = 0;
+        size_t inflight = 0;
+        struct io_uring_cqe* cqes[64];
+
+        auto issue_one = [&](size_t slot, size_t idx, size_t st_idx) -> bool {
+            uint64_t ridx = row_ids[idx];
+            if (ridx < tbl.lo || ridx >= tbl.hi) return false;
+            size_t abs_off = tbl.data_off + (size_t)(ridx - tbl.lo) * tbl.row_bytes;
+            size_t off = tbl.is_direct ? (abs_off & ~4095ull) : abs_off;
+            rel[slot] = abs_off - off;
+            size_t len = tbl.is_direct ? ((rel[slot] + tbl.row_bytes + 4095ull) & ~4095ull) : tbl.row_bytes;
+            if (len > kUringSlotBytes) return false;
+            uint8_t* buf = slab + slot * kUringSlotBytes;
+            struct io_uring_sqe* sqe = ::io_uring_get_sqe(ring);
+            if (!sqe) return false;
+            ::io_uring_prep_read(sqe, tbl.fd, buf, (unsigned)len, (uint64_t)off);
+            ::io_uring_sqe_set_data64(sqe, (uint64_t)slot);
+            slot_idx[slot] = idx;
+            slot_stage[slot] = st_idx;
+            ++inflight;
+            return true;
+        };
+
+        while (next_i < count || inflight > 0) {
+            while (next_i < count && free_top > 0) {
+                size_t slot = free_slots[--free_top];
+                if (!issue_one(slot, idxs[next_i], stage_idxs ? stage_idxs[next_i] : next_i)) {
+                    free_slots[free_top++] = slot;
+                    break;
+                }
+                ++next_i;
+            }
+            while (::io_uring_sq_ready(ring) > 0u) {
+                int sub = ::io_uring_submit(ring);
+                if (sub == -EINTR) continue;
+                if (sub <= 0) return false;
+            }
+            if (inflight == 0) break;
+            unsigned n_got = ::io_uring_peek_batch_cqe(ring, cqes, 64);
+            if (n_got == 0) {
+                struct io_uring_cqe* cqe = nullptr;
+                int rc = ::io_uring_wait_cqe(ring, &cqe);
+                if (rc == -EINTR) continue;
+                if (rc < 0 || !cqe) return false;
+                cqes[0] = cqe;
+                n_got = 1;
+            }
+            for (unsigned c = 0; c < n_got; ++c) {
+                size_t slot = (size_t)::io_uring_cqe_get_data64(cqes[c]);
+                int res = cqes[c]->res;
+                ::io_uring_cqe_seen(ring, cqes[c]);
+                --inflight;
+                if (slot < max_slots) {
+                    size_t need = rel[slot] + tbl.row_bytes;
+                    if (res < (int)need) return false;
+                    size_t idx = slot_idx[slot];
+                    const uint8_t* rp = slab + slot * kUringSlotBytes + rel[slot];
+                    if (raw_stage) {
+                        std::memcpy(raw_stage + slot_stage[slot] * raw_stride, rp, tbl.row_bytes);
+                    }
+                    dequant_fp8_e4m3_ue8m0_row_t(rp, rp + row_elems, out_buf + idx * row_elems, row_elems);
+                    free_slots[free_top++] = slot;
+                }
+            }
+        }
+        return true;
+    }
+
+    template <typename OutT>
+    bool read_packed_rows_uring_t(const PackedLayerTable& tbl, const uint64_t* row_ids,
+                                  const std::vector<size_t>& uniq_first, OutT* out_buf,
+                                  uint8_t* raw_stage, size_t raw_stride, size_t row_elems) {
+        if (tbl.fd < 0 || tbl.row_elems != row_elems || tbl.row_bytes > 4096u) return false;
+        if (uniq_first.size() >= 512u) {
+            scratch_order_.resize(uniq_first.size());
+            for (size_t i = 0; i < uniq_first.size(); ++i) scratch_order_[i] = i;
+            std::sort(scratch_order_.begin(), scratch_order_.end(), [&](size_t a, size_t b) {
+                return row_ids[uniq_first[a]] < row_ids[uniq_first[b]];
+            });
+            scratch_sorted_idxs_.resize(uniq_first.size());
+            for (size_t i = 0; i < uniq_first.size(); ++i) scratch_sorted_idxs_[i] = uniq_first[scratch_order_[i]];
+            if (!uring_pool_) uring_pool_ = std::make_unique<UringWorkerPool>();
+            std::atomic<bool> all_ok{true};
+            std::mutex err_mu;
+            std::exception_ptr first_err;
+            uring_pool_->run([&](size_t w, struct io_uring* r, uint8_t* slab) -> bool {
+                if (!r || !slab) {
+                    all_ok.store(false, std::memory_order_relaxed);
+                    return false;
+                }
+                size_t b = w * scratch_sorted_idxs_.size() / UringWorkerPool::kWorkers;
+                size_t e = (w + 1) * scratch_sorted_idxs_.size() / UringWorkerPool::kWorkers;
+                try {
+                    bool ok = read_packed_slice_uring_t(r, slab, UringWorkerPool::kWorkerSlots * 2u, tbl, row_ids,
+                                                        scratch_sorted_idxs_.data() + b, scratch_order_.data() + b, e - b,
+                                                        out_buf, raw_stage, raw_stride, row_elems);
+                    if (!ok) all_ok.store(false, std::memory_order_relaxed);
+                    return ok;
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!first_err) first_err = std::current_exception();
+                    all_ok.store(false, std::memory_order_relaxed);
+                    return false;
+                }
+            });
+            if (first_err) std::rethrow_exception(first_err);
+            return all_ok.load();
+        }
+        if (!ensure_uring()) return false;
+        auto teardown_ring = [&]() {
+            if (ring_ok_) {
+                ::io_uring_queue_exit(&ring_);
+                ring_ok_ = false;
+            }
+        };
+        if (!read_packed_slice_uring_t(&ring_, uring_slab_, kUringBatch * 2u, tbl, row_ids,
+                                       uniq_first.data(), nullptr, uniq_first.size(),
+                                       out_buf, raw_stage, raw_stride, row_elems)) {
+            teardown_ring();
+            return false;
+        }
+        return true;
+    }
 #endif
 
     static uint64_t pack_st_key(int layer_id, uint64_t row_idx) {
@@ -1056,6 +1216,180 @@ class EngramTable {
         dequant_fp8_e4m3_ue8m0_row_t(wp, sp, out_buf, row_elems);
     }
 
+    void close_packed() noexcept {
+#ifndef _WIN32
+        for (auto& kv : packed_layers_) {
+            if (kv.second.fd >= 0) {
+                ::close(kv.second.fd);
+                kv.second.fd = -1;
+            }
+        }
+#endif
+        packed_layers_.clear();
+        is_packed_ = false;
+        is_sharded_ = false;
+    }
+
+    template <typename OutT>
+    void read_packed_row_uncached_t(const PackedLayerTable& tbl, uint64_t row_idx, OutT* out_buf,
+                                    size_t row_elems, uint8_t* raw_dst = nullptr) const {
+        if (tbl.row_elems != row_elems) {
+            throw std::runtime_error("Engram packed row width mismatch");
+        }
+        if (row_idx < tbl.lo || row_idx >= tbl.hi) {
+            std::memset(out_buf, 0, row_elems * sizeof(OutT));
+            return;
+        }
+        size_t abs_off = tbl.data_off + (size_t)(row_idx - tbl.lo) * tbl.row_bytes;
+        uint8_t rbuf[544] = {};
+        std::vector<uint8_t> rvec;
+        uint8_t* rp = raw_dst ? raw_dst : rbuf;
+        if (!raw_dst && tbl.row_bytes > sizeof(rbuf)) {
+            rvec.resize(tbl.row_bytes);
+            rp = rvec.data();
+        }
+#ifndef _WIN32
+        if (tbl.is_direct && tbl.row_bytes <= 4096u) {
+            size_t aligned_off = abs_off & ~4095ull;
+            size_t rel = abs_off - aligned_off;
+            size_t aligned_len = (rel + tbl.row_bytes + 4095ull) & ~4095ull;
+            alignas(4096) uint8_t dbuf[8192];
+            if (aligned_len <= sizeof(dbuf)) {
+                ssize_t r = ::pread(tbl.fd, dbuf, aligned_len, static_cast<off_t>(aligned_off));
+                if (r >= (ssize_t)(rel + tbl.row_bytes)) {
+                    std::memcpy(rp, dbuf + rel, tbl.row_bytes);
+                    dequant_fp8_e4m3_ue8m0_row_t(rp, rp + row_elems, out_buf, row_elems);
+                    return;
+                }
+            }
+        }
+        size_t got = 0;
+        while (got < tbl.row_bytes) {
+            ssize_t r = ::pread(tbl.fd, rp + got, tbl.row_bytes - got, static_cast<off_t>(abs_off + got));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) throw std::runtime_error("Engram packed pread failed");
+            got += (size_t)r;
+        }
+        dequant_fp8_e4m3_ue8m0_row_t(rp, rp + row_elems, out_buf, row_elems);
+#else
+        (void)abs_off;
+        throw std::runtime_error("Packed Engram tables are not supported on Windows");
+#endif
+    }
+
+    template <typename OutT>
+    void lookup_layer_rows_parallel_packed_t(int layer_id, const uint64_t* row_ids, size_t count,
+                                             OutT* out_buf, size_t row_elems) {
+        auto lit = packed_layers_.find(layer_id);
+        if (lit == packed_layers_.end()) {
+            throw std::runtime_error("Missing packed Engram table for layer " + std::to_string(layer_id));
+        }
+        const auto& tbl = lit->second;
+        if (tbl.row_elems != row_elems) {
+            throw std::runtime_error("Engram packed row width mismatch for layer " + std::to_string(layer_id));
+        }
+        if (max_cached_rows_ > 0) {
+            st_cache_.ensure(max_cached_rows_, row_elems, tbl.scale_elems);
+        }
+        scratch_uniq_first_.clear();
+        scratch_dup_copies_.clear();
+        if (scratch_uniq_first_.capacity() < count) scratch_uniq_first_.reserve(count);
+        size_t ht_need = 16u;
+        while (ht_need < count * 2u) ht_need <<= 1;
+        if (scratch_seen_gen_.size() < ht_need) {
+            scratch_seen_keys_.assign(ht_need, 0u);
+            scratch_seen_vals_.assign(ht_need, 0u);
+            scratch_seen_gen_.assign(ht_need, 0u);
+            scratch_gen_ = 0u;
+        }
+        if (++scratch_gen_ == 0u) {
+            std::fill(scratch_seen_gen_.begin(), scratch_seen_gen_.end(), 0u);
+            scratch_gen_ = 1u;
+        }
+        const size_t ht_mask = scratch_seen_gen_.size() - 1u;
+        const uint32_t cur_gen = scratch_gen_;
+        for (size_t i = 0; i < count; ++i) {
+            uint64_t ridx = row_ids[i];
+            if (ridx >= tbl.total) {
+                throw std::runtime_error("Engram packed row index out of bounds for layer " + std::to_string(layer_id));
+            }
+            if (ridx < tbl.lo || ridx >= tbl.hi) {
+                std::memset(out_buf + i * row_elems, 0, row_elems * sizeof(OutT));
+                continue;
+            }
+            uint64_t key = pack_st_key(layer_id, ridx);
+            const uint8_t* entry = (max_cached_rows_ > 0) ? st_cache_.find(key) : nullptr;
+            if (entry) {
+                ++hits_;
+                dequant_fp8_e4m3_ue8m0_row_t(entry, entry + row_elems, out_buf + i * row_elems, row_elems);
+            } else {
+                size_t b = static_cast<size_t>(StFlatCache::mix_key(ridx)) & ht_mask;
+                bool found = false;
+                uint32_t first_idx = 0u;
+                while (scratch_seen_gen_[b] == cur_gen) {
+                    if (scratch_seen_keys_[b] == ridx) {
+                        found = true;
+                        first_idx = scratch_seen_vals_[b];
+                        break;
+                    }
+                    b = (b + 1u) & ht_mask;
+                }
+                if (!found) {
+                    scratch_seen_gen_[b] = cur_gen;
+                    scratch_seen_keys_[b] = ridx;
+                    scratch_seen_vals_[b] = static_cast<uint32_t>(i);
+                    scratch_uniq_first_.push_back(i);
+                } else {
+                    scratch_dup_copies_.emplace_back(i, static_cast<size_t>(first_idx));
+                }
+            }
+        }
+        auto& uniq_first = scratch_uniq_first_;
+        auto& dup_copies = scratch_dup_copies_;
+        if (uniq_first.empty()) return;
+        misses_ += uniq_first.size();
+        const bool want_cache = (max_cached_rows_ > 0 && uniq_first.size() <= max_cached_rows_);
+        const size_t raw_stride = tbl.row_bytes;
+        uint8_t* raw_ptr = nullptr;
+        if (want_cache) {
+            size_t need = uniq_first.size() * raw_stride;
+            if (raw_stage_.size() < need) raw_stage_.resize(need);
+            raw_ptr = raw_stage_.data();
+        }
+        bool done_uring = false;
+#ifdef WARPGRID_HAS_IO_URING
+        done_uring = read_packed_rows_uring_t(tbl, row_ids, uniq_first, out_buf, raw_ptr, raw_stride, row_elems);
+#endif
+        if (!done_uring) {
+            if (!pool_) pool_ = std::make_unique<StPool>();
+            std::mutex err_mu;
+            std::exception_ptr first_err;
+            pool_->run(uniq_first.size(), [&](size_t begin, size_t end) {
+                try {
+                    for (size_t k = begin; k < end; ++k) {
+                        size_t idx = uniq_first[k];
+                        uint8_t* rd = raw_ptr ? (raw_ptr + k * raw_stride) : nullptr;
+                        read_packed_row_uncached_t(tbl, row_ids[idx], out_buf + idx * row_elems, row_elems, rd);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!first_err) first_err = std::current_exception();
+                }
+            });
+            if (first_err) std::rethrow_exception(first_err);
+        }
+        for (const auto& dc : dup_copies) {
+            std::memcpy(out_buf + dc.first * row_elems, out_buf + dc.second * row_elems, row_elems * sizeof(OutT));
+        }
+        if (want_cache) {
+            for (size_t k = 0; k < uniq_first.size(); ++k) {
+                uint64_t key = pack_st_key(layer_id, row_ids[uniq_first[k]]);
+                const uint8_t* rd = raw_ptr + k * raw_stride;
+                st_cache_.put(key, rd, rd + row_elems);
+            }
+        }
+    }
+
 public:
     void open(const std::string& path, size_t max_cached_rows = 4096) {
         clear_cache();
@@ -1063,10 +1397,144 @@ public:
         st_shards_.clear();
         st_layers_.clear();
         is_safetensors_ = false;
+        close_packed();
         std::error_code ec;
         if (std::filesystem::is_directory(path, ec)) {
             namespace fs = std::filesystem;
             const fs::path dir_path(path);
+            const fs::path manifest_path = dir_path / "engram-manifest.json";
+            if (fs::is_regular_file(manifest_path, ec)) {
+#ifdef _WIN32
+                throw std::runtime_error("Packed Engram tables are not supported on Windows");
+#else
+                std::ifstream mf(manifest_path);
+                if (!mf) {
+                    throw std::runtime_error("Failed to open Engram manifest: " + manifest_path.string());
+                }
+                std::string mtext((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+                auto root = json::parse(mtext);
+                if (!root.is_object() ||
+                    !root.contains("format") || root["format"].as_str() != "dsv41-engram-manifest" ||
+                    !root.contains("version") || root["version"].as_i64(0) != 1 ||
+                    !root.contains("tables") || !root["tables"].is_array()) {
+                    throw std::runtime_error("Invalid engram-manifest.json in " + path);
+                }
+                int64_t values_i = root.contains("values") ? root["values"].as_i64(0) : 0;
+                int64_t row_bytes_i = root.contains("row_bytes") ? root["row_bytes"].as_i64(0) : 0;
+                if (values_i <= 0 || (values_i % 32) != 0 || row_bytes_i != values_i + values_i / 32) {
+                    throw std::runtime_error("Invalid row geometry in engram-manifest.json: " + path);
+                }
+                const size_t row_elems = static_cast<size_t>(values_i);
+                const size_t scale_elems = row_elems / 32u;
+                const size_t row_bytes = static_cast<size_t>(row_bytes_i);
+                const fs::path canon_dir = fs::weakly_canonical(dir_path, ec);
+                if (ec) {
+                    throw std::runtime_error("Failed to canonicalize Engram directory: " + path);
+                }
+                bool any_sharded = false;
+                try {
+                    for (const auto& entry : root["tables"].arr) {
+                        if (!entry.is_object() || !entry.contains("layer") || !entry.contains("file") ||
+                            !entry.contains("lo") || !entry.contains("hi") || !entry.contains("total")) {
+                            throw std::runtime_error("Malformed table entry in engram-manifest.json: " + path);
+                        }
+                        int lid = static_cast<int>(entry["layer"].as_i64(-1));
+                        std::string rel = entry["file"].as_str();
+                        int64_t lo_i = entry["lo"].as_i64(-1);
+                        int64_t hi_i = entry["hi"].as_i64(-1);
+                        int64_t total_i = entry["total"].as_i64(-1);
+                        if (lid < 0 || rel.empty() || lo_i < 0 || hi_i < lo_i || total_i <= 0 || hi_i > total_i) {
+                            throw std::runtime_error("Invalid table range in engram-manifest.json: " + path);
+                        }
+                        fs::path rel_p(rel);
+                        if (rel_p.is_absolute()) {
+                            throw std::runtime_error("Absolute shard path rejected in Engram manifest: " + rel);
+                        }
+                        for (const auto& part : rel_p) {
+                            if (part == "..") {
+                                throw std::runtime_error("Path traversal rejected in Engram manifest: " + rel);
+                            }
+                        }
+                        fs::path sp = dir_path / rel_p;
+                        fs::path canon_sp = fs::weakly_canonical(sp, ec);
+                        if (ec) {
+                            throw std::runtime_error("Failed to canonicalize Engram packed file: " + rel);
+                        }
+                        auto dir_it = canon_dir.begin();
+                        auto sp_it = canon_sp.begin();
+                        bool inside = true;
+                        for (; dir_it != canon_dir.end(); ++dir_it, ++sp_it) {
+                            if (sp_it == canon_sp.end() || *dir_it != *sp_it) {
+                                inside = false;
+                                break;
+                            }
+                        }
+                        if (!inside) {
+                            throw std::runtime_error("Escaping shard path rejected in Engram manifest: " + rel);
+                        }
+                        bool is_dir = false;
+                        int fd = -1;
+#ifdef __linux__
+                        fd = ::open(canon_sp.c_str(), O_RDONLY | O_DIRECT);
+                        if (fd >= 0) {
+                            is_dir = true;
+                        } else {
+                            fd = ::open(canon_sp.c_str(), O_RDONLY);
+                            if (fd >= 0) ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+                        }
+#else
+                        fd = ::open(canon_sp.c_str(), O_RDONLY);
+#endif
+                        if (fd < 0) {
+                            throw std::runtime_error("Failed to open packed Engram file: " + canon_sp.string());
+                        }
+                        struct stat st_buf{};
+                        uint64_t need_bytes = static_cast<uint64_t>(hi_i - lo_i) * static_cast<uint64_t>(row_bytes);
+                        if (::fstat(fd, &st_buf) != 0 || !S_ISREG(st_buf.st_mode)) {
+                            ::close(fd);
+                            throw std::runtime_error("Packed Engram file invalid: " + canon_sp.string());
+                        }
+                        size_t data_off = 0u;
+                        if (static_cast<uint64_t>(st_buf.st_size) >= 4096ull) {
+                            alignas(4096) uint8_t hdr_buf[4096];
+                            ssize_t hr = ::pread(fd, hdr_buf, sizeof(hdr_buf), 0);
+                            if (hr >= 8 && std::memcmp(hdr_buf, "DSV1EN41", 8) == 0) {
+                                data_off = 4096u;
+                            }
+                        }
+                        if (static_cast<uint64_t>(st_buf.st_size) < static_cast<uint64_t>(data_off) + need_bytes) {
+                            ::close(fd);
+                            throw std::runtime_error("Packed Engram file truncated or invalid: " + canon_sp.string());
+                        }
+                        PackedLayerTable pt{};
+                        pt.fd = fd;
+                        pt.is_direct = is_dir;
+                        pt.lo = static_cast<uint64_t>(lo_i);
+                        pt.hi = static_cast<uint64_t>(hi_i);
+                        pt.total = static_cast<uint64_t>(total_i);
+                        pt.data_off = data_off;
+                        pt.row_bytes = row_bytes;
+                        pt.row_elems = row_elems;
+                        pt.scale_elems = scale_elems;
+                        if (pt.lo > 0u || pt.hi < pt.total) any_sharded = true;
+                        auto prev = packed_layers_.find(lid);
+                        if (prev != packed_layers_.end() && prev->second.fd >= 0) {
+                            ::close(prev->second.fd);
+                        }
+                        packed_layers_[lid] = pt;
+                    }
+                    if (packed_layers_.empty()) {
+                        throw std::runtime_error("No packed Engram tables in " + path);
+                    }
+                } catch (...) {
+                    close_packed();
+                    throw;
+                }
+                is_packed_ = true;
+                is_sharded_ = any_sharded;
+                return;
+#endif
+            }
             const fs::path index_path = dir_path / "model.safetensors.index.json";
             const std::string suffix = ".engram.embed.weight";
             const std::string scale_suffix = ".engram.embed.scale";
@@ -1199,11 +1667,13 @@ public:
         file_.open(path, true);
     }
 
-    bool is_open() const { return is_safetensors_ ? !st_layers_.empty() : (file_.num_shards() > 0); }
+    bool is_open() const { return is_packed_ ? !packed_layers_.empty() : (is_safetensors_ ? !st_layers_.empty() : (file_.num_shards() > 0)); }
     bool is_safetensors() const { return is_safetensors_; }
+    bool is_packed() const { return is_packed_; }
+    bool is_sharded() const { return is_sharded_; }
     const GgufFile& gguf() const { return file_; }
-    bool has_tensor(const std::string& name) const { return !is_safetensors_ && file_.has_tensor(name); }
-    bool has_layer_table(int layer_id) const { return st_layers_.count(layer_id) > 0; }
+    bool has_tensor(const std::string& name) const { return !is_safetensors_ && !is_packed_ && file_.has_tensor(name); }
+    bool has_layer_table(int layer_id) const { return is_packed_ ? (packed_layers_.count(layer_id) > 0) : (st_layers_.count(layer_id) > 0); }
     const GgufTensorInfo& tensor_info(const std::string& name) const { return file_.tensor(name); }
     uint64_t cache_hits() const { return hits_; }
     uint64_t cache_misses() const { return misses_; }
@@ -1285,6 +1755,10 @@ public:
     }
 
     void lookup_layer_row(int layer_id, uint64_t row_idx, float* out_fp32, size_t row_elems) {
+        if (is_packed_) {
+            lookup_layer_rows_parallel_packed_t(layer_id, &row_idx, 1, out_fp32, row_elems);
+            return;
+        }
         if (!is_safetensors_) {
             lookup_row("per_layer_token_embd.weight", row_idx, out_fp32, row_elems);
             return;
@@ -1375,6 +1849,10 @@ public:
 
     void lookup_layer_rows_parallel(int layer_id, const uint64_t* row_ids, size_t count,
                                     float* out_fp32, size_t row_elems) {
+        if (is_packed_) {
+            lookup_layer_rows_parallel_packed_t(layer_id, row_ids, count, out_fp32, row_elems);
+            return;
+        }
         if (!is_safetensors_) {
             for (size_t i = 0; i < count; ++i) {
                 lookup_layer_row(layer_id, row_ids[i], out_fp32 + i * row_elems, row_elems);
@@ -1386,6 +1864,10 @@ public:
 
     void lookup_layer_rows_parallel_bf16(int layer_id, const uint64_t* row_ids, size_t count,
                                          uint16_t* out_bf16, size_t row_elems) {
+        if (is_packed_) {
+            lookup_layer_rows_parallel_packed_t(layer_id, row_ids, count, out_bf16, row_elems);
+            return;
+        }
         if (!is_safetensors_) {
             std::vector<float> tmp(row_elems);
             for (size_t i = 0; i < count; ++i) {
@@ -1547,6 +2029,7 @@ public:
         if (async_prefetch_.joinable()) {
             async_prefetch_.join();
         }
+        close_packed();
 #ifdef WARPGRID_HAS_IO_URING
         if (ring_ok_) {
             ::io_uring_queue_exit(&ring_);

@@ -539,14 +539,14 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 int32_t wd_pos[4] = {1, 1, 1, 1};
                 int32_t wd_slots[4] = {0, 1, 2, 3};
                 int32_t wd_drafts[32] = {};
-                int dl2 = std::min(4, wu_b);
+                int dl2 = std::min(3, wu_b);
                 if (dl2 >= 1) {
                     for (int rep = 0; rep < 2; ++rep) {
                         model_.draft_tokens_batch(wd_anchors, wd_pos, wd_slots, 2, dl2, wd_drafts);
                     }
                 }
                 if (wu_batch_slots >= 3) {
-                    int dl3 = std::min(5, wu_b);
+                    int dl3 = std::min(3, wu_b);
                     if (dl3 >= 1) {
                         for (int rep = 0; rep < 2; ++rep) {
                             model_.draft_tokens_batch(wd_anchors, wd_pos, wd_slots, 3, dl3, wd_drafts);
@@ -554,7 +554,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     }
                 }
                 if (wu_batch_slots >= 4) {
-                    int dl4 = std::min(5, wu_b);
+                    int dl4 = std::min(3, wu_b);
                     if (dl4 >= 1) {
                         for (int rep = 0; rep < 2; ++rep) {
                             model_.draft_tokens_batch(wd_anchors, wd_pos, wd_slots, 4, dl4, wd_drafts);
@@ -1193,7 +1193,12 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     if (cp > p && (next_cp == 0 || cp < next_cp)) next_cp = cp;
                 };
                 consider_cp(r->cp_shared);
-                consider_cp(r->cp_end);
+                const int min_suf = model_.exact_decoder_suffix_min_rows();
+                const bool defer_cp_end = model_.supports_boundary_snapshot_at() &&
+                                          r->cp_end > 0 &&
+                                          (plen - r->cp_end) <= kKvBlockSize &&
+                                          (min_suf <= 0 || plen <= min_suf);
+                if (!defer_cp_end) consider_cp(r->cp_end);
                 consider_cp(r->cp_ssd);
                 ExactDecoderSuffixPlan splan = plan_exact_decoder_suffix_chunk(
                     p, chunk, plen, next_cp, model_.exact_decoder_suffix_min_rows(),
@@ -1257,10 +1262,17 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     r->cp_ssd = 0;
                 }
 
-                if ((r->cp_shared > 0 && p == r->cp_shared) || (r->cp_end > 0 && p == r->cp_end)) {
+                if ((r->cp_shared > 0 && p == r->cp_shared) || (!defer_cp_end && r->cp_end > 0 && p == r->cp_end)) {
                     int32_t sid = prefix_cache.alloc_snapshot();
                     if (sid >= 0) model_.save_boundary_snapshot(r->slot_id, sid);
                     prefix_cache.publish_prefix(r->prompt_ids, p / kKvBlockSize,
+                                                slot_blocks[r->slot_id], sid);
+                    model_.set_slot_block_table(r->slot_id, slot_blocks[r->slot_id].data(),
+                                                (int)slot_blocks[r->slot_id].size());
+                } else if (defer_cp_end && last && r->cp_end > 0 && p >= r->cp_end) {
+                    int32_t sid = prefix_cache.alloc_snapshot();
+                    if (sid >= 0) model_.save_boundary_snapshot_at(r->slot_id, sid, r->cp_end);
+                    prefix_cache.publish_prefix(r->prompt_ids, r->cp_end / kKvBlockSize,
                                                 slot_blocks[r->slot_id], sid);
                     model_.set_slot_block_table(r->slot_id, slot_blocks[r->slot_id].data(),
                                                 (int)slot_blocks[r->slot_id].size());
@@ -1859,7 +1871,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     int32_t h_slots[kMaxBatchSlots], h_pos[kMaxBatchSlots], h_anchors[kMaxBatchSlots], h_lens[kMaxBatchSlots], h_offs[kMaxBatchSlots];
                     int max_bv = model_.max_batch_verify_tokens();
                     int draft_L = use_conf_ragged
-                        ? std::min(model_.draft_k, (B == 2) ? 4 : ((B <= 4) ? 5 : 3))
+                        ? std::min(model_.draft_k, (B == 2) ? 3 : ((B <= 4) ? 3 : 2))
                         : batch_k;
                     bool blocks_ok = (draft_L >= 1);
                     bool batch_preempted = false;
@@ -1984,7 +1996,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 surv[b][j] = prod;
                             }
                         }
-                        int T_max = (B == 2) ? 10 : ((B == 3) ? 12 : ((B == 4) ? 16 : std::min(kMaxChainedBatchVerifyTokens, std::min(max_bv, B * (draft_L + 1)))));
+                        int T_max = (B == 2) ? 8 : ((B == 3) ? 12 : ((B == 4) ? 16 : std::min(kMaxChainedBatchVerifyTokens, std::min(max_bv, B * (draft_L + 1)))));
                         // Cost-derived greedy joint allocation with bucketed total_v (<=4 CUDA graphs per B).
                         const bool batch_pruned = model_.is_router_pruned();
                         auto est_batch_ms = [&](int tv) -> float {
@@ -1999,7 +2011,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             if (tv == T_max || tv == B) return true;
                             if (B == 2) return (tv == 4 || tv == 6 || tv == 8);
                             if (B == 3) return (tv == 6 || tv == 9);
-                            if (B == 4) return (tv == 8 || tv == 12);
+                            if (B == 4) return (tv == 8 || tv == 10 || tv == 12);
                             return (tv == 12 || tv == 16 || tv == 20);
                         };
                         while (total_v < T_max) {

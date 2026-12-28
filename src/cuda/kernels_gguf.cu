@@ -9235,6 +9235,89 @@ void launch_rdma_wait_add_bf16(const uint16_t* send_arena, const uint16_t* recv_
         send_arena, recv_arena, dst, elems, slot_elems, slot_mask, d_seq_counter, ctrl_done, ctrl_abort);
 }
 
+__global__ void k_rdma_copy_bf16_multi(const uint16_t* __restrict__ src,
+                                       uint16_t* __restrict__ send_arena,
+                                       uint32_t elems, uint32_t slot_elems, uint32_t slot_mask,
+                                       const uint32_t* __restrict__ d_seq_counter) {
+    uint32_t next_seq = *d_seq_counter + 1u;
+    uint32_t slot = next_seq & slot_mask;
+    uint16_t* dst = send_arena + (size_t)slot * slot_elems;
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t stride = gridDim.x * blockDim.x;
+    uint32_t n4 = elems >> 2;
+    if ((((uintptr_t)src & 7u) == 0u) && (((uintptr_t)dst & 7u) == 0u)) {
+        const uint2* s2 = reinterpret_cast<const uint2*>(src);
+        uint2* d2 = reinterpret_cast<uint2*>(dst);
+        for (uint32_t i = tid; i < n4; i += stride) d2[i] = s2[i];
+        for (uint32_t i = (n4 << 2) + tid; i < elems; i += stride) dst[i] = src[i];
+    } else {
+        for (uint32_t i = tid; i < elems; i += stride) dst[i] = src[i];
+    }
+}
+
+__global__ void k_rdma_wait_add_bf16_inplace(const uint16_t* __restrict__ recv_arena,
+                                             uint16_t* __restrict__ local_dst,
+                                             uint32_t elems, uint32_t slot_elems, uint32_t slot_mask,
+                                             const uint32_t* __restrict__ d_seq_counter,
+                                             const uint32_t* __restrict__ ctrl_done,
+                                             const uint32_t* __restrict__ ctrl_abort) {
+    uint32_t seq = *d_seq_counter;
+    if (threadIdx.x == 0u) {
+        (void)rdma_wait_seq_or_abort(ctrl_done, seq, ctrl_abort);
+    }
+    __syncthreads();
+    uint32_t slot = seq & slot_mask;
+    const uint16_t* peer_bf16 = recv_arena + (size_t)slot * slot_elems;
+    uint32_t tid = threadIdx.x;
+    uint32_t n4 = elems >> 2;
+    if ((((uintptr_t)local_dst & 7u) == 0u) && (((uintptr_t)peer_bf16 & 7u) == 0u)) {
+        uint2* l2 = reinterpret_cast<uint2*>(local_dst);
+        const uint2* p2 = reinterpret_cast<const uint2*>(peer_bf16);
+        for (uint32_t i = tid; i < n4; i += blockDim.x) {
+            uint2 av = l2[i];
+            uint2 bv;
+            asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];" : "=r"(bv.x), "=r"(bv.y) : "l"(p2 + i));
+            uint2 out;
+            out.x = pack_bf16_2(
+                bf16_bits_to_f32((uint16_t)(av.x & 0xFFFFu)) + bf16_bits_to_f32((uint16_t)(bv.x & 0xFFFFu)),
+                bf16_bits_to_f32((uint16_t)(av.x >> 16)) + bf16_bits_to_f32((uint16_t)(bv.x >> 16)));
+            out.y = pack_bf16_2(
+                bf16_bits_to_f32((uint16_t)(av.y & 0xFFFFu)) + bf16_bits_to_f32((uint16_t)(bv.y & 0xFFFFu)),
+                bf16_bits_to_f32((uint16_t)(av.y >> 16)) + bf16_bits_to_f32((uint16_t)(bv.y >> 16)));
+            l2[i] = out;
+        }
+        for (uint32_t i = (n4 << 2) + tid; i < elems; i += blockDim.x) {
+            uint16_t pv;
+            asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(pv) : "l"(peer_bf16 + i));
+            local_dst[i] = f32_to_bf16_rn_bits(bf16_bits_to_f32(local_dst[i]) + bf16_bits_to_f32(pv));
+        }
+    } else {
+        for (uint32_t i = tid; i < elems; i += blockDim.x) {
+            uint16_t pv;
+            asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(pv) : "l"(peer_bf16 + i));
+            local_dst[i] = f32_to_bf16_rn_bits(bf16_bits_to_f32(local_dst[i]) + bf16_bits_to_f32(pv));
+        }
+    }
+}
+
+void launch_rdma_exchange_add_bf16_inplace(const uint16_t* send_src, uint16_t* local_dst,
+                                           uint16_t* send_arena, const uint16_t* recv_arena,
+                                           uint32_t elems, uint32_t slot_elems, uint32_t slot_mask,
+                                           uint32_t* d_seq_counter, uint32_t* ctrl_elems,
+                                           uint32_t* ctrl_doorbell, const uint32_t* ctrl_done,
+                                           const uint32_t* ctrl_abort, cudaStream_t stream) {
+    if (elems == 0u) return;
+    uint32_t n4 = (elems + 3u) >> 2;
+    uint32_t blocks = (n4 + 255u) / 256u;
+    if (blocks > 32u) blocks = 32u;
+    if (blocks < 1u) blocks = 1u;
+    k_rdma_copy_bf16_multi<<<blocks, 256, 0, stream>>>(
+        send_src, send_arena, elems, slot_elems, slot_mask, d_seq_counter);
+    k_rdma_doorbell_signal<<<1, 32, 0, stream>>>(elems, d_seq_counter, ctrl_elems, ctrl_doorbell);
+    k_rdma_wait_add_bf16_inplace<<<1, 1024, 0, stream>>>(
+        recv_arena, local_dst, elems, slot_elems, slot_mask, d_seq_counter, ctrl_done, ctrl_abort);
+}
+
 __device__ __forceinline__ void copy_f32_to_arena(const float* __restrict__ src, float* __restrict__ dst, uint32_t n, uint32_t tid, uint32_t bdim) {
     if ((((uintptr_t)src & 15u) == 0u) && (((uintptr_t)dst & 15u) == 0u)) {
         uint32_t n4 = n >> 2;
@@ -11296,7 +11379,7 @@ struct HcMixScratch {
     uint32_t* ticket = nullptr;
     void ensure(cudaStream_t stream) {
         if (!sk_part) {
-            cudaMalloc(&sk_part, 8u * 8u * 24u * sizeof(float));
+            cudaMalloc(&sk_part, 16u * 8u * 24u * sizeof(float));
             cudaMalloc(&ticket, sizeof(uint32_t));
             cudaMemsetAsync(ticket, 0, sizeof(uint32_t), stream);
         }
@@ -11393,42 +11476,43 @@ __global__ void k_gguf_gemv_bf16_xbf16_hc_mixes(const uint16_t* __restrict__ X, 
     }
     __syncthreads();
 
-    if (s_is_last && warp < M_STATIC) {
-        uint32_t t = warp;
-        float raw_v = 0.0f;
-        if (lane < 24u) {
-            for (uint32_t s = 0u; s < sk; ++s) {
-                raw_v += __ldcg(&sk_part[((size_t)s * M_STATIC + t) * 24u + lane]);
+    if (s_is_last) {
+        for (uint32_t t = warp; t < M_STATIC; t += 8u) {
+            float raw_v = 0.0f;
+            if (lane < 24u) {
+                for (uint32_t s = 0u; s < sk; ++s) {
+                    raw_v += __ldcg(&sk_part[((size_t)s * M_STATIC + t) * 24u + lane]);
+                }
             }
-        }
-        float inv = inv_rms ? inv_rms[t] : 1.0f;
-        float s_pre = scale[0] * inv, s_post = scale[1] * inv, s_comb = scale[2] * inv;
-        float raw_post = __shfl_sync(0xFFFFFFFFu, raw_v, (int)(lane + 4u));
-        float raw_comb = __shfl_sync(0xFFFFFFFFu, raw_v, (int)(lane + 8u));
-        if (lane < 4u) {
-            float vp = raw_v * s_pre + base[lane];
-            out_pre[(size_t)t * 4u + lane] = (1.0f / (1.0f + __expf(-vp))) + hc_eps;
-            float vo = raw_post * s_post + base[4u + lane];
-            out_post[(size_t)t * 4u + lane] = 2.0f / (1.0f + __expf(-vo));
-        }
-        float v = (lane < 16u) ? (raw_comb * s_comb + base[8u + lane]) : -1e30f;
-        float rmax = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
-        rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
-        float ev = (lane < 16u) ? __expf(v - rmax) : 0.0f;
-        float rsum = ev + __shfl_xor_sync(0xFFFFFFFFu, ev, 1);
-        rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
-        float m = (lane < 16u) ? (ev / fmaxf(rsum, 1e-20f) + hc_eps) : 0.0f;
-        for (uint32_t it = 0; it < sinkhorn_iters; ++it) {
-            if (it > 0u) {
-                float rs = m + __shfl_xor_sync(0xFFFFFFFFu, m, 1);
-                rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 2);
-                m = __fdividef(m, rs + hc_eps);
+            float inv = inv_rms ? inv_rms[t] : 1.0f;
+            float s_pre = scale[0] * inv, s_post = scale[1] * inv, s_comb = scale[2] * inv;
+            float raw_post = __shfl_sync(0xFFFFFFFFu, raw_v, (int)(lane + 4u));
+            float raw_comb = __shfl_sync(0xFFFFFFFFu, raw_v, (int)(lane + 8u));
+            if (lane < 4u) {
+                float vp = raw_v * s_pre + base[lane];
+                out_pre[(size_t)t * 4u + lane] = (1.0f / (1.0f + __expf(-vp))) + hc_eps;
+                float vo = raw_post * s_post + base[4u + lane];
+                out_post[(size_t)t * 4u + lane] = 2.0f / (1.0f + __expf(-vo));
             }
-            float cs = m + __shfl_xor_sync(0xFFFFFFFFu, m, 4);
-            cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 8);
-            m = __fdividef(m, cs + hc_eps);
+            float v = (lane < 16u) ? (raw_comb * s_comb + base[8u + lane]) : -1e30f;
+            float rmax = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
+            float ev = (lane < 16u) ? __expf(v - rmax) : 0.0f;
+            float rsum = ev + __shfl_xor_sync(0xFFFFFFFFu, ev, 1);
+            rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
+            float m = (lane < 16u) ? (ev / fmaxf(rsum, 1e-20f) + hc_eps) : 0.0f;
+            for (uint32_t it = 0; it < sinkhorn_iters; ++it) {
+                if (it > 0u) {
+                    float rs = m + __shfl_xor_sync(0xFFFFFFFFu, m, 1);
+                    rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 2);
+                    m = __fdividef(m, rs + hc_eps);
+                }
+                float cs = m + __shfl_xor_sync(0xFFFFFFFFu, m, 4);
+                cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 8);
+                m = __fdividef(m, cs + hc_eps);
+            }
+            if (lane < 16u) out_comb[(size_t)t * 16u + lane] = m;
         }
-        if (lane < 16u) out_comb[(size_t)t * 16u + lane] = m;
     }
 }
 
@@ -11437,7 +11521,7 @@ void launch_gemv_xbf16_hc_mixes(const uint16_t* streams, const uint8_t* fn_bf16,
                                 float* out_pre, float* out_post, float* out_comb,
                                 uint32_t T, uint32_t K, uint32_t sinkhorn_iters, float hc_eps,
                                 cudaStream_t stream) {
-    if (T == 0u || T > 8u || K == 0u) return;
+    if (T == 0u || T > 16u || K == 0u) return;
     auto& sc = hc_mix_scratch(stream);
     sc.ensure(stream);
     uint32_t sk = 4u;
@@ -11453,6 +11537,14 @@ void launch_gemv_xbf16_hc_mixes(const uint16_t* streams, const uint8_t* fn_bf16,
         case 6u: k_gguf_gemv_bf16_xbf16_hc_mixes<6u><<<grid, 256, 0, stream>>>(streams, fn_bf16, skp, tkt, scale, base, inv_rms, out_pre, out_post, out_comb, K, sk, sinkhorn_iters, hc_eps); break;
         case 7u: k_gguf_gemv_bf16_xbf16_hc_mixes<7u><<<grid, 256, 0, stream>>>(streams, fn_bf16, skp, tkt, scale, base, inv_rms, out_pre, out_post, out_comb, K, sk, sinkhorn_iters, hc_eps); break;
         case 8u: k_gguf_gemv_bf16_xbf16_hc_mixes<8u><<<grid, 256, 0, stream>>>(streams, fn_bf16, skp, tkt, scale, base, inv_rms, out_pre, out_post, out_comb, K, sk, sinkhorn_iters, hc_eps); break;
+        case 9u: k_gguf_gemv_bf16_xbf16_hc_mixes<9u><<<grid, 256, 0, stream>>>(streams, fn_bf16, skp, tkt, scale, base, inv_rms, out_pre, out_post, out_comb, K, sk, sinkhorn_iters, hc_eps); break;
+        case 10u: k_gguf_gemv_bf16_xbf16_hc_mixes<10u><<<grid, 256, 0, stream>>>(streams, fn_bf16, skp, tkt, scale, base, inv_rms, out_pre, out_post, out_comb, K, sk, sinkhorn_iters, hc_eps); break;
+        case 11u: k_gguf_gemv_bf16_xbf16_hc_mixes<11u><<<grid, 256, 0, stream>>>(streams, fn_bf16, skp, tkt, scale, base, inv_rms, out_pre, out_post, out_comb, K, sk, sinkhorn_iters, hc_eps); break;
+        case 12u: k_gguf_gemv_bf16_xbf16_hc_mixes<12u><<<grid, 256, 0, stream>>>(streams, fn_bf16, skp, tkt, scale, base, inv_rms, out_pre, out_post, out_comb, K, sk, sinkhorn_iters, hc_eps); break;
+        case 13u: k_gguf_gemv_bf16_xbf16_hc_mixes<13u><<<grid, 256, 0, stream>>>(streams, fn_bf16, skp, tkt, scale, base, inv_rms, out_pre, out_post, out_comb, K, sk, sinkhorn_iters, hc_eps); break;
+        case 14u: k_gguf_gemv_bf16_xbf16_hc_mixes<14u><<<grid, 256, 0, stream>>>(streams, fn_bf16, skp, tkt, scale, base, inv_rms, out_pre, out_post, out_comb, K, sk, sinkhorn_iters, hc_eps); break;
+        case 15u: k_gguf_gemv_bf16_xbf16_hc_mixes<15u><<<grid, 256, 0, stream>>>(streams, fn_bf16, skp, tkt, scale, base, inv_rms, out_pre, out_post, out_comb, K, sk, sinkhorn_iters, hc_eps); break;
+        case 16u: k_gguf_gemv_bf16_xbf16_hc_mixes<16u><<<grid, 256, 0, stream>>>(streams, fn_bf16, skp, tkt, scale, base, inv_rms, out_pre, out_post, out_comb, K, sk, sinkhorn_iters, hc_eps); break;
         default: break;
     }
 }

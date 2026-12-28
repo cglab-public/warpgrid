@@ -518,6 +518,12 @@ void launch_gemv_xbf16_hc_mixes(const uint16_t* streams, const uint8_t* fn_bf16,
 // Copy contiguous column slice [col_off .. col_off + local_K) of each row [T, full_K] into [T, local_K].
 void launch_slice_cols_f32(const float* src, float* dst, uint32_t T, uint32_t full_K,
                            uint32_t local_K, uint32_t col_off, cudaStream_t stream);
+void launch_rdma_exchange_add_bf16_inplace(const uint16_t* send_src, uint16_t* local_dst,
+                                           uint16_t* send_arena, const uint16_t* recv_arena,
+                                           uint32_t elems, uint32_t slot_elems, uint32_t slot_mask,
+                                           uint32_t* d_seq_counter, uint32_t* ctrl_elems,
+                                           uint32_t* ctrl_doorbell, const uint32_t* ctrl_done,
+                                           const uint32_t* ctrl_abort, cudaStream_t stream);
 
 // Remap routed expert IDs to packed static-hot IDs [0..n_hot) and optional dynamic VRAM cache IDs
 // [n_hot..n_hot+dyn_slots) -> [0..dyn_slots), flagging out_cold_flag only on genuine misses (< 0),

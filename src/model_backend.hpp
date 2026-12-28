@@ -60,6 +60,11 @@ public:
         (void)slot_id;
         (void)snap_id;
     }
+    virtual bool supports_boundary_snapshot_at() const { return false; }
+    virtual void save_boundary_snapshot_at(int slot_id, int snap_id, int pos) {
+        (void)pos;
+        save_boundary_snapshot(slot_id, snap_id);
+    }
     virtual void restore_boundary_snapshot(int slot_id, int snap_id) {
         (void)slot_id;
         (void)snap_id;

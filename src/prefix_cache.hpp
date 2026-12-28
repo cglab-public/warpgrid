@@ -622,10 +622,10 @@ inline double dspark_c1_linear_prior_round_ms(int total_rows, bool pruned, bool 
 
 inline double dspark_batch_prior_round_ms(int batch_size, int total_rows, bool pruned) {
     int b = std::max(1, batch_size);
-    double base_ms = (b == 2) ? 27.5 : (32.0 + 0.6 * static_cast<double>(b));
+    double base_ms = (b == 2) ? 24.5 : (26.5 + 0.6 * static_cast<double>(b));
     double slope_ms = (b == 2)
-        ? (pruned ? 3.08 : 3.85)
-        : (pruned ? 3.2 : 4.0);
+        ? (pruned ? 2.75 : 3.45)
+        : (pruned ? 2.35 : 2.90);
     return base_ms + slope_ms * static_cast<double>(std::max(1, total_rows));
 }
 

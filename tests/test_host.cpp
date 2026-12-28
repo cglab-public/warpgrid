@@ -20228,7 +20228,7 @@ int main(int argc, char** argv) {
 
         // DeepSeek batched prior check
         double prior_b2 = ink::dspark_batch_prior_round_ms(2, 6, true);
-        EXPECT_TRUE(approx(prior_b2, 27.5 + 3.08 * 6.0, 1e-9));
+        EXPECT_TRUE(approx(prior_b2, 24.5 + 2.75 * 6.0, 1e-9));
         EXPECT_TRUE(approx(ds_tracker.estimate_ms(2, 6, 1, prior_b2), prior_b2, 1e-9));
 
         // 3. Qwen4 VcapCostTracker prior seeding + EWMA convergence
@@ -46612,6 +46612,143 @@ int main(int argc, char** argv) {
             }
         }
         fs::remove_all(tmp_dir, ec);
+    });
+    run_test("engram_packed_sharded_manifest_bf16_disjoint_merge", []() {
+        namespace fs = std::filesystem;
+        fs::path tmp_r0 = fs::temp_directory_path() / "wg_test_engram_packed_r0";
+        fs::path tmp_r1 = fs::temp_directory_path() / "wg_test_engram_packed_r1";
+        std::error_code ec;
+        fs::remove_all(tmp_r0, ec);
+        fs::remove_all(tmp_r1, ec);
+        fs::create_directories(tmp_r0, ec);
+        fs::create_directories(tmp_r1, ec);
+
+        const size_t nrows = 32;
+        const size_t split = 16;
+        const size_t row_elems = 64;
+        const size_t scale_elems = row_elems / 32;
+        const size_t row_bytes = row_elems + scale_elems;
+
+        std::vector<uint8_t> w1(nrows * row_elems), s1(nrows * scale_elems);
+        std::vector<uint8_t> w14(nrows * row_elems), s14(nrows * scale_elems);
+        for (size_t r = 0; r < nrows; ++r) {
+            for (size_t c = 0; c < row_elems; ++c) {
+                w1[r * row_elems + c] = static_cast<uint8_t>((r * 9 + c * 5 + 3) & 0x7Fu);
+                w14[r * row_elems + c] = static_cast<uint8_t>((r * 13 + c * 7 + 1) & 0x7Fu);
+            }
+            for (size_t c = 0; c < scale_elems; ++c) {
+                s1[r * scale_elems + c] = static_cast<uint8_t>(119 + ((r + c) % 13));
+                s14[r * scale_elems + c] = static_cast<uint8_t>(121 + ((r * 2 + c) % 11));
+            }
+        }
+
+        auto write_packed = [&](const fs::path& dir, size_t lo, size_t hi, int rank) {
+            auto write_bin = [&](const std::string& fn, const std::vector<uint8_t>& wv, const std::vector<uint8_t>& sv, bool with_hdr) {
+                std::ofstream f(dir / fn, std::ios::binary);
+                if (with_hdr) {
+                    std::vector<char> hdr(4096, 0);
+                    std::memcpy(hdr.data(), "DSV1EN41", 8);
+                    f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+                }
+                for (size_t r = lo; r < hi; ++r) {
+                    f.write(reinterpret_cast<const char*>(wv.data() + r * row_elems), static_cast<std::streamsize>(row_elems));
+                    f.write(reinterpret_cast<const char*>(sv.data() + r * scale_elems), static_cast<std::streamsize>(scale_elems));
+                }
+            };
+            std::string f1 = "engram-l1-r" + std::to_string(rank) + "of2.bin";
+            std::string f14 = "engram-l14-r" + std::to_string(rank) + "of2.bin";
+            write_bin(f1, w1, s1, true);
+            write_bin(f14, w14, s14, false);
+            size_t sz1 = 4096u + (hi - lo) * row_bytes;
+            size_t sz14 = (hi - lo) * row_bytes;
+            std::ofstream mf(dir / "engram-manifest.json");
+            mf << "{\"format\":\"dsv41-engram-manifest\",\"version\":1,\"row_bytes\":" << row_bytes
+               << ",\"values\":" << row_elems << ",\"tables\":["
+               << "{\"layer\":1,\"file\":\"" << f1 << "\",\"lo\":" << lo << ",\"hi\":" << hi
+               << ",\"total\":" << nrows << ",\"size\":" << sz1 << "},"
+               << "{\"layer\":14,\"file\":\"" << f14 << "\",\"lo\":" << lo << ",\"hi\":" << hi
+               << ",\"total\":" << nrows << ",\"size\":" << sz14 << "}]}";
+        };
+        write_packed(tmp_r0, 0, split, 0);
+        write_packed(tmp_r1, split, nrows, 1);
+
+        ink::EngramTable t0, t1;
+        t0.open(tmp_r0.string(), 8);
+        t1.open(tmp_r1.string(), 8);
+        EXPECT_TRUE(t0.is_open());
+        EXPECT_TRUE(t1.is_open());
+        EXPECT_TRUE(t0.is_packed());
+        EXPECT_TRUE(t1.is_packed());
+        EXPECT_TRUE(t0.is_sharded());
+        EXPECT_TRUE(t1.is_sharded());
+        EXPECT_TRUE(t0.has_layer_table(1));
+        EXPECT_TRUE(t0.has_layer_table(14));
+
+        const std::vector<uint64_t> q = {0, 17, 3, 17, 15, 16, 31, 3, 8, 24};
+        std::vector<uint16_t> o0(q.size() * row_elems, 0xFFFFu);
+        std::vector<uint16_t> o1(q.size() * row_elems, 0xFFFFu);
+        t0.lookup_layer_rows_parallel_bf16(1, q.data(), q.size(), o0.data(), row_elems);
+        t1.lookup_layer_rows_parallel_bf16(1, q.data(), q.size(), o1.data(), row_elems);
+        for (size_t i = 0; i < q.size(); ++i) {
+            std::vector<uint16_t> ref(row_elems, 0u);
+            ink::dequant_fp8_e4m3_ue8m0_row_bf16(w1.data() + q[i] * row_elems,
+                                                 s1.data() + q[i] * scale_elems,
+                                                 ref.data(), row_elems);
+            bool in0 = (q[i] < split);
+            for (size_t c = 0; c < row_elems; ++c) {
+                if (in0) {
+                    EXPECT_EQ(o0[i * row_elems + c], ref[c]);
+                    EXPECT_EQ(o1[i * row_elems + c], static_cast<uint16_t>(0u));
+                } else {
+                    EXPECT_EQ(o0[i * row_elems + c], static_cast<uint16_t>(0u));
+                    EXPECT_EQ(o1[i * row_elems + c], ref[c]);
+                }
+                float merged = ink::ggml_bf16_to_fp32(o0[i * row_elems + c]) +
+                               ink::ggml_bf16_to_fp32(o1[i * row_elems + c]);
+                EXPECT_EQ(merged, ink::ggml_bf16_to_fp32(ref[c]));
+            }
+        }
+
+        std::vector<uint16_t> o14_0(q.size() * row_elems, 0xFFFFu);
+        std::vector<uint16_t> o14_1(q.size() * row_elems, 0xFFFFu);
+        t0.prefetch_layer_rows_async_bf16(14, q, o14_0.data(), row_elems);
+        t1.prefetch_layer_rows_async_bf16(14, q, o14_1.data(), row_elems);
+        t0.wait_prefetch();
+        t1.wait_prefetch();
+        for (size_t i = 0; i < q.size(); ++i) {
+            std::vector<uint16_t> ref(row_elems, 0u);
+            ink::dequant_fp8_e4m3_ue8m0_row_bf16(w14.data() + q[i] * row_elems,
+                                                 s14.data() + q[i] * scale_elems,
+                                                 ref.data(), row_elems);
+            for (size_t c = 0; c < row_elems; ++c) {
+                float merged = ink::ggml_bf16_to_fp32(o14_0[i * row_elems + c]) +
+                               ink::ggml_bf16_to_fp32(o14_1[i * row_elems + c]);
+                EXPECT_EQ(merged, ink::ggml_bf16_to_fp32(ref[c]));
+            }
+        }
+        fs::remove_all(tmp_r0, ec);
+        fs::remove_all(tmp_r1, ec);
+    });
+    run_test("engram_packed_manifest_rejects_path_traversal", []() {
+        namespace fs = std::filesystem;
+        fs::path tmp_bad = fs::temp_directory_path() / "wg_test_engram_packed_bad";
+        std::error_code ec;
+        fs::remove_all(tmp_bad, ec);
+        fs::create_directories(tmp_bad, ec);
+        {
+            std::ofstream mf(tmp_bad / "engram-manifest.json");
+            mf << "{\"format\":\"dsv41-engram-manifest\",\"version\":1,\"row_bytes\":66,\"values\":64,\"tables\":["
+               << "{\"layer\":1,\"file\":\"../escape.bin\",\"lo\":0,\"hi\":4,\"total\":4,\"size\":264}]}";
+        }
+        bool threw = false;
+        try {
+            ink::EngramTable tb;
+            tb.open(tmp_bad.string(), 8);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+        fs::remove_all(tmp_bad, ec);
     });
 #endif
     if (g_matched == 0) {
