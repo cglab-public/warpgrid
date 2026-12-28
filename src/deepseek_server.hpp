@@ -539,7 +539,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 int32_t wd_pos[4] = {1, 1, 1, 1};
                 int32_t wd_slots[4] = {0, 1, 2, 3};
                 int32_t wd_drafts[32] = {};
-                int dl2 = std::min(5, wu_b);
+                int dl2 = std::min(4, wu_b);
                 if (dl2 >= 1) {
                     for (int rep = 0; rep < 2; ++rep) {
                         model_.draft_tokens_batch(wd_anchors, wd_pos, wd_slots, 2, dl2, wd_drafts);
@@ -1871,7 +1871,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     int32_t h_slots[kMaxBatchSlots], h_pos[kMaxBatchSlots], h_anchors[kMaxBatchSlots], h_lens[kMaxBatchSlots], h_offs[kMaxBatchSlots];
                     int max_bv = model_.max_batch_verify_tokens();
                     int draft_L = use_conf_ragged
-                        ? std::min(model_.draft_k, (B == 2) ? 5 : ((B <= 4) ? 4 : 2))
+                        ? std::min(model_.draft_k, (B == 2) ? 4 : ((B <= 4) ? 4 : 2))
                         : batch_k;
                     bool blocks_ok = (draft_L >= 1);
                     bool batch_preempted = false;
@@ -1997,12 +1997,17 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             }
                         }
                         int T_max = std::min(
-                            (B == 2) ? 12 : ((B == 3) ? 15 : ((B == 4) ? 20 : kMaxChainedBatchVerifyTokens)),
+                            (B == 2) ? 10 : ((B == 3) ? 15 : ((B == 4) ? 20 : kMaxChainedBatchVerifyTokens)),
                             std::min(kMaxChainedBatchVerifyTokens, std::min(max_bv, B * (draft_L + 1))));
                         const bool batch_pruned = model_.is_router_pruned();
-                        auto est_batch_ms = [&](int tv) -> float {
+                        double batch_est_ms[kMaxChainedBatchVerifyTokens + 1] = {};
+                        for (int tv = B; tv <= T_max; ++tv) {
                             double prior = dspark_batch_prior_round_ms(B, tv, batch_pruned);
-                            return (float)model_.estimate_dspark_round_ms(B, tv, max_batch_pos, prior);
+                            batch_est_ms[tv] = model_.estimate_dspark_round_ms(B, tv, max_batch_pos, prior);
+                        }
+                        enforce_monotonic_latency_curve(batch_est_ms + B, T_max - B + 1, 0.5);
+                        auto est_batch_ms = [&](int tv) -> float {
+                            return (float)batch_est_ms[tv];
                         };
                         float total_E = (float)B;
                         int total_v = B;
@@ -2010,7 +2015,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         float best_rate = total_E / est_batch_ms(total_v);
                         auto is_bucket = [&](int tv) -> bool {
                             if (tv == T_max || tv == B) return true;
-                            if (B == 2) return (tv == 4 || tv == 6 || tv == 8 || tv == 10 || tv == 12);
+                            if (B == 2) return (tv == 4 || tv == 6 || tv == 8 || tv == 10);
                             if (B == 3) return (tv == 6 || tv == 8 || tv == 10 || tv == 12);
                             if (B == 4) return (tv == 8 || tv == 10 || tv == 12 || tv == 16 || tv == 20);
                             return (tv == 12 || tv == 16 || tv == 20);

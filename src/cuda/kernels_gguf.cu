@@ -9018,6 +9018,83 @@ void launch_bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t 
     k_bf16_to_f32<<<(uint32_t)((n8 + 255u) / 256u), 256, 0, stream>>>(src, dst, n);
 }
 
+__device__ __forceinline__ uint16_t add_bf16_to_bf16_rn(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+__global__ void k_add_bf16_inplace(uint16_t* __restrict__ dst, const uint16_t* __restrict__ peer, size_t n) {
+    size_t idx = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8u;
+    if (idx >= n) return;
+    if (idx + 8u <= n) {
+        uint4 a = *reinterpret_cast<const uint4*>(dst + idx);
+        uint4 b = ld_global_cv_u4(reinterpret_cast<const uint4*>(peer + idx));
+        auto add2 = [](uint32_t pa, uint32_t pb) -> uint32_t {
+            float fa0 = __uint_as_float((pa & 0xFFFFu) << 16);
+            float fa1 = __uint_as_float(pa & 0xFFFF0000u);
+            float fb0 = __uint_as_float((pb & 0xFFFFu) << 16);
+            float fb1 = __uint_as_float(pb & 0xFFFF0000u);
+            uint32_t r0 = (uint32_t)add_bf16_to_bf16_rn(fa0 + fb0);
+            uint32_t r1 = (uint32_t)add_bf16_to_bf16_rn(fa1 + fb1) << 16;
+            return r0 | r1;
+        };
+        uint4 out = make_uint4(add2(a.x, b.x), add2(a.y, b.y), add2(a.z, b.z), add2(a.w, b.w));
+        *reinterpret_cast<uint4*>(dst + idx) = out;
+        return;
+    }
+    for (size_t i = idx; i < n; ++i) {
+        float fa = __uint_as_float((uint32_t)dst[i] << 16);
+        uint16_t pb_raw;
+        asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(pb_raw) : "l"(peer + i));
+        float fb = __uint_as_float((uint32_t)pb_raw << 16);
+        dst[i] = add_bf16_to_bf16_rn(fa + fb);
+    }
+}
+
+void launch_add_bf16_inplace(uint16_t* dst, const uint16_t* peer, size_t n, cudaStream_t stream) {
+    if (n == 0) return;
+    size_t n8 = (n + 7u) >> 3;
+    k_add_bf16_inplace<<<(uint32_t)((n8 + 255u) / 256u), 256, 0, stream>>>(dst, peer, n);
+}
+
+__global__ void k_add_bf16_pair_to_f32(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
+                                       float* __restrict__ dst, size_t n) {
+    size_t idx = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8u;
+    if (idx >= n) return;
+    auto round_bf16_f32 = [](float f) -> float {
+        return __uint_as_float((uint32_t)add_bf16_to_bf16_rn(f) << 16);
+    };
+    if (idx + 8u <= n) {
+        uint4 va = *reinterpret_cast<const uint4*>(a + idx);
+        uint4 vb = ld_global_cv_u4(reinterpret_cast<const uint4*>(b + idx));
+        float4 o0, o1;
+        o0.x = round_bf16_f32(__uint_as_float((va.x & 0xFFFFu) << 16) + __uint_as_float((vb.x & 0xFFFFu) << 16));
+        o0.y = round_bf16_f32(__uint_as_float(va.x & 0xFFFF0000u) + __uint_as_float(vb.x & 0xFFFF0000u));
+        o0.z = round_bf16_f32(__uint_as_float((va.y & 0xFFFFu) << 16) + __uint_as_float((vb.y & 0xFFFFu) << 16));
+        o0.w = round_bf16_f32(__uint_as_float(va.y & 0xFFFF0000u) + __uint_as_float(vb.y & 0xFFFF0000u));
+        o1.x = round_bf16_f32(__uint_as_float((va.z & 0xFFFFu) << 16) + __uint_as_float((vb.z & 0xFFFFu) << 16));
+        o1.y = round_bf16_f32(__uint_as_float(va.z & 0xFFFF0000u) + __uint_as_float(vb.z & 0xFFFF0000u));
+        o1.z = round_bf16_f32(__uint_as_float((va.w & 0xFFFFu) << 16) + __uint_as_float((vb.w & 0xFFFFu) << 16));
+        o1.w = round_bf16_f32(__uint_as_float(va.w & 0xFFFF0000u) + __uint_as_float(vb.w & 0xFFFF0000u));
+        *reinterpret_cast<float4*>(dst + idx) = o0;
+        *reinterpret_cast<float4*>(dst + idx + 4u) = o1;
+        return;
+    }
+    for (size_t i = idx; i < n; ++i) {
+        float fa = __uint_as_float((uint32_t)a[i] << 16);
+        uint16_t pb_raw;
+        asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(pb_raw) : "l"(b + i));
+        dst[i] = round_bf16_f32(fa + __uint_as_float((uint32_t)pb_raw << 16));
+    }
+}
+
+void launch_add_bf16_pair_to_f32(const uint16_t* a, const uint16_t* b, float* dst, size_t n, cudaStream_t stream) {
+    if (n == 0) return;
+    size_t n8 = (n + 7u) >> 3;
+    k_add_bf16_pair_to_f32<<<(uint32_t)((n8 + 255u) / 256u), 256, 0, stream>>>(a, b, dst, n);
+}
+
 __device__ __forceinline__ void st_release_sys_u32(uint32_t* ptr, uint32_t val) {
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
 }

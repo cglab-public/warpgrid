@@ -47278,6 +47278,20 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::muse_glimmer_vision::should_load_vision(false, false, true));
         EXPECT_TRUE(ink::muse_glimmer_vision::should_load_vision(false, true, true));
     });
+    run_test("dspark_batch_monotonic_latency_unpoison", []() {
+        double ms[13] = {};
+        for (int tv = 2; tv <= 10; ++tv) {
+            ms[tv] = ink::dspark_batch_prior_round_ms(2, tv, false);
+        }
+        ms[6] = 65.64;
+        ms[8] = 59.50;
+        ms[10] = 66.50;
+        ink::enforce_monotonic_latency_curve(ms + 2, 9, 0.5);
+        for (int tv = 3; tv <= 10; ++tv) {
+            EXPECT_TRUE(ms[tv] >= ms[tv - 1] + 0.49);
+        }
+        EXPECT_TRUE(ms[6] < ms[8]);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

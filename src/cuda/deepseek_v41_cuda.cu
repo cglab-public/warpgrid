@@ -898,9 +898,10 @@ struct DeepSeekV41Model::Impl {
         allreduce_sub_out_hc_post(attn_tp, sa, sb, inv_out, T, D, hc, eps);
         if (pf_f) prefetch_rdma_bubble_join();
     }
-    static constexpr uint32_t kMaxEngramChunkT = 2048u;
+    static constexpr uint32_t kMaxEngramChunkT = 1024u;
+    int last_engram_big_buf = -1;
 
-    void run_engram_kv(const CudaWeightBuf& w, const float* x_full, uint32_t T) {
+    void run_engram_kv(const CudaWeightBuf& w, const float* x_full, uint32_t T, bool allow_big_rdma = false, int big_buf = 1) {
         if (engram_tp && comm.tp_size > 1) {
             if (engram_bf16_io) {
                 cuda_gguf::launch_gemv_xbf16(w.type, reinterpret_cast<const uint16_t*>(x_full), w.ptr, b_engram_kv, T, w.rows, w.cols, stream);
@@ -929,6 +930,41 @@ struct DeepSeekV41Model::Impl {
                 }
                 return;
             }
+            if (allow_big_rdma && elems > 0u && T > 32u && comm.rdma.big_active() && elems <= (size_t)comm.rdma.big_max_elems()) {
+                check_rdma_ok();
+                uint16_t* send_b = comm.rdma.big_send_dev(big_buf);
+                uint16_t* recv_b = comm.rdma.big_recv_dev(big_buf);
+                uint32_t off_b = comm.rdma.big_buf_byte_off(big_buf);
+                uint32_t c_start[2], c_len[2];
+                uint32_t actual_chunks = 1u;
+                if (T >= 256u) {
+                    uint32_t t0 = (((T >> 1) + 127u) & ~127u);
+                    if (t0 >= T) t0 = T >> 1;
+                    c_start[0] = 0u; c_len[0] = t0;
+                    c_start[1] = t0; c_len[1] = T - t0;
+                    actual_chunks = 2u;
+                } else {
+                    c_start[0] = 0u; c_len[0] = T;
+                }
+                for (uint32_t ci = 0u; ci < actual_chunks; ++ci) {
+                    size_t eo = (size_t)c_start[ci] * (size_t)w.rows;
+                    size_t el = (size_t)c_len[ci] * (size_t)w.rows;
+                    cuda_gguf::launch_f32_to_bf16(b_engram_kv + eo, send_b + eo, el, stream);
+                    cuda_gguf::launch_rdma_big_signal(
+                        off_b + (uint32_t)(eo * sizeof(uint16_t)), (uint32_t)(el * sizeof(uint16_t)),
+                        DsTpRdmaAllReduce::kBigJobMask, comm.rdma.big_seq_dev(),
+                        comm.rdma.ctrl_big_jobs_dev(), comm.rdma.ctrl_big_doorbell_dev(), stream);
+                }
+                for (uint32_t ci = 0u; ci < actual_chunks; ++ci) {
+                    size_t eo = (size_t)c_start[ci] * (size_t)w.rows;
+                    size_t el = (size_t)c_len[ci] * (size_t)w.rows;
+                    cuda_gguf::launch_rdma_big_wait(
+                        actual_chunks - 1u - ci, comm.rdma.big_seq_dev(), comm.rdma.ctrl_big_done_dev(),
+                        comm.rdma.ctrl_abort_dev(), stream);
+                    cuda_gguf::launch_add_bf16_pair_to_f32(send_b + eo, recv_b + eo, b_engram_kv + eo, el, stream);
+                }
+                return;
+            }
 #endif
             if (b_q != nullptr && (size_t)T * (size_t)local_heads * 512u * 2u >= elems) {
                 uint16_t* bf16_tmp = reinterpret_cast<uint16_t*>(b_q);
@@ -946,15 +982,33 @@ struct DeepSeekV41Model::Impl {
     void run_engram_apply_chunked(const CudaWeightBuf& w, const float* x_full, uint16_t* streams_bf16,
                                   const float* gate, uint32_t T, uint32_t D, uint32_t hc, float eps, size_t ple_dim) {
         size_t local_ple_dim = (engram_bf16_io && engram_tp && comm.tp_size > 1) ? (ple_dim / (size_t)comm.tp_size) : ple_dim;
-        for (uint32_t off = 0u; off < T; off += kMaxEngramChunkT) {
+        uint32_t chunk_idx = 0u;
+        int cur_buf = (last_engram_big_buf == 0) ? 1 : 0;
+        last_engram_big_buf = -1;
+        int last_big_buf = -1;
+        for (uint32_t off = 0u; off < T; off += kMaxEngramChunkT, ++chunk_idx) {
             uint32_t tc = std::min<uint32_t>(kMaxEngramChunkT, T - off);
             const float* x_ptr = engram_bf16_io
                 ? reinterpret_cast<const float*>(reinterpret_cast<const uint16_t*>(x_full) + (size_t)off * local_ple_dim)
                 : (x_full + (size_t)off * ple_dim);
-            run_engram_kv(w, x_ptr, tc);
+            int use_buf = cur_buf ^ (int)(chunk_idx & 1u);
+            run_engram_kv(w, x_ptr, tc, true, use_buf);
+            if (engram_tp && comm.tp_size > 1 && tc > 32u) last_big_buf = use_buf;
             cuda_gguf::launch_engram_apply(streams_bf16 + (size_t)off * (size_t)hc * (size_t)D,
                                            b_engram_kv, gate, tc, D, hc, eps, stream);
         }
+#ifdef WARPGRID_USE_IBVERBS
+        if (last_big_buf == 0 && comm.rdma.big_active()) {
+            check_rdma_ok();
+            uint32_t off1 = comm.rdma.big_buf_byte_off(1);
+            cuda_gguf::launch_rdma_big_signal(
+                off1, 16u, DsTpRdmaAllReduce::kBigJobMask, comm.rdma.big_seq_dev(),
+                comm.rdma.ctrl_big_jobs_dev(), comm.rdma.ctrl_big_doorbell_dev(), stream);
+            cuda_gguf::launch_rdma_big_wait(
+                0u, comm.rdma.big_seq_dev(), comm.rdma.ctrl_big_done_dev(),
+                comm.rdma.ctrl_abort_dev(), stream);
+        }
+#endif
     }
     void bcast_f32_fast_src_dst(float* src_r0, float* dst_r1, size_t elems) {
         if (comm.tp_size <= 1 || elems == 0) return;
@@ -999,6 +1053,27 @@ struct DeepSeekV41Model::Impl {
                 std::memcpy(dst_local + (size_t)t * local_ple, src + my_off, local_ple * sizeof(uint16_t));
                 std::memcpy(dst_peer + (size_t)t * local_ple, src + peer_off, local_ple * sizeof(uint16_t));
             }
+#ifdef WARPGRID_USE_IBVERBS
+            if (comm.rdma.big_active() && elems_local > (size_t)comm.rdma.max_elems() &&
+                elems_local <= (size_t)comm.rdma.big_max_elems()) {
+                check_rdma_ok();
+                uint16_t* send0 = comm.rdma.big_send_dev(0);
+                uint16_t* recv0 = comm.rdma.big_recv_dev(0);
+                uint32_t off0 = comm.rdma.big_buf_byte_off(0);
+                cudaMemcpyAsync(send0, dst_peer, elems_local * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
+                cuda_gguf::launch_rdma_big_signal(
+                    off0, (uint32_t)(elems_local * sizeof(uint16_t)), DsTpRdmaAllReduce::kBigJobMask,
+                    comm.rdma.big_seq_dev(), comm.rdma.ctrl_big_jobs_dev(),
+                    comm.rdma.ctrl_big_doorbell_dev(), stream);
+                cudaMemcpyAsync(dev_bf16, dst_local, elems_local * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
+                cuda_gguf::launch_rdma_big_wait(
+                    0u, comm.rdma.big_seq_dev(), comm.rdma.ctrl_big_done_dev(),
+                    comm.rdma.ctrl_abort_dev(), stream);
+                cuda_gguf::launch_add_bf16_inplace(dev_bf16, recv0, elems_local, stream);
+                last_engram_big_buf = 0;
+                return;
+            }
+#endif
             cudaMemcpyAsync(dev_bf16, packed, (size_t)T * ple_dim * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
 #ifdef WARPGRID_USE_IBVERBS
             if (comm.rdma.active() && elems_local > 0u) {
