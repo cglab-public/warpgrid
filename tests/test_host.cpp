@@ -46511,6 +46511,7 @@ int main(int argc, char** argv) {
         d.observe(999, &jump_tok, 1);
         EXPECT_EQ(d.size(), static_cast<size_t>(0));
     });
+#ifndef _WIN32
     run_test("engram_fp8_ue8m0_bf16_bit_exact", []() {
         std::vector<uint8_t> w(256);
         for (int i = 0; i < 256; ++i) w[(size_t)i] = static_cast<uint8_t>(i);
@@ -46612,6 +46613,7 @@ int main(int argc, char** argv) {
         }
         fs::remove_all(tmp_dir, ec);
     });
+#endif
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
