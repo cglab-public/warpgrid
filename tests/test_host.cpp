@@ -19020,6 +19020,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_main_dispatch.inc"
 #include "test_v1_server_hardening.inc"
 #include "test_openai_sampling_parity.inc"
+#include "test_q4_kv_policy.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -48121,6 +48122,11 @@ int main(int argc, char** argv) {
     run_test("nemochonk_vision_config_parsing", test_nemochonk_vision_config_parsing);
     run_test("nemochonk_pixtral_vision_preprocess", test_nemochonk_pixtral_vision_preprocess);
     run_test("nemochonk_mistral5_image_token_rendering", test_nemochonk_mistral5_image_token_rendering);
+    run_test("q4_kv_policy_ssd_layout_flags", test_q4_kv_policy_ssd_layout_flags);
+    run_test("q4_kv_policy_per_layer_bytes", test_q4_kv_policy_per_layer_bytes);
+    run_test("q4_kv_policy_q4_sizing_constants", test_q4_kv_policy_q4_sizing_constants);
+    run_test("q4_kv_policy_host_avail_guard", test_q4_kv_policy_host_avail_guard);
+    run_test("q4_kv_policy_build_planes_q4_scales", test_q4_kv_policy_build_planes_q4_scales);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
