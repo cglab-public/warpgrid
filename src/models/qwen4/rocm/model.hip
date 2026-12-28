@@ -1022,6 +1022,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         std::getenv("WARPGRID_Q4_COLD_MOE"),
         qwen4_rocm_supports_chunked_deltanet(),
         init_free_vram);
+    max_batch_tokens = std::max(
+        gfx11::resolve_prefill_chunk(max_chunk, max_chunk_explicit, max_seq_len, cold_moe_active, init_free_vram, q4_rocm_is_gfx11_rdna3()),
+        max_slots * 8);
     cold_pool_slots = Qwen4ColdExpertStageLayout::parse_pool_slots_env(
         std::getenv("WARPGRID_Q4_COLD_POOL"));
     const Qwen4RocmCacheOptions cache;

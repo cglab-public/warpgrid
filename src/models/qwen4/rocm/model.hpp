@@ -493,6 +493,7 @@ public:
     uint64_t cold_nvme_bytes_read = 0;
     uint64_t cold_ram_misses = 0;
     double vram_budget_gb = 0.0;
+    bool max_chunk_explicit = false;
     double ram_budget_gb = 0.0;
     double hicache_ram_gb = -1.0;
     std::string ssd_cache_dir;

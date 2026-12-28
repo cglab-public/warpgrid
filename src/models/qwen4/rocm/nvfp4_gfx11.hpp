@@ -146,5 +146,16 @@ inline bool use_nvfp4_wmma_large_m_dense(int M, int N, int K) {
     return M >= 64 && N > 0 && K > 0 && (N % 128) == 0 && (K % 64) == 0;
 }
 
+inline int resolve_prefill_chunk(
+    int requested_chunk, bool chunk_explicit, int max_seq_len, bool cold_moe_active,
+    size_t free_vram_bytes, bool is_gfx11_rdna3) {
+    constexpr size_t kMinVram = 64ULL << 30;
+    if (!chunk_explicit && is_gfx11_rdna3 && !cold_moe_active && requested_chunk == 2048 &&
+        max_seq_len >= 4096 && free_vram_bytes >= kMinVram) {
+        return 4096;
+    }
+    return requested_chunk;
+}
+
 #undef Q4_PACK_INLINE
 } // namespace ink::gfx11

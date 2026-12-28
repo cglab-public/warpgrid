@@ -353,6 +353,21 @@ static void test_gfx11_use_nvfp4_wmma_large_m_dense() {
     EXPECT_TRUE(!ink::gfx11::use_nvfp4_wmma_large_m_dense(128, 2048, 0));
 }
 
+static void test_gfx11_resolve_prefill_chunk() {
+    constexpr size_t k64GiB = 64ULL << 30;
+    constexpr size_t k96GiB = 96ULL << 30;
+    constexpr size_t k24GiB = 24ULL << 30;
+    EXPECT_EQ(ink::gfx11::resolve_prefill_chunk(2048, false, 262144, false, k96GiB, true), 4096);
+    EXPECT_EQ(ink::gfx11::resolve_prefill_chunk(2048, false, 4096, false, k64GiB, true), 4096);
+    EXPECT_EQ(ink::gfx11::resolve_prefill_chunk(2048, true, 262144, false, k96GiB, true), 2048);
+    EXPECT_EQ(ink::gfx11::resolve_prefill_chunk(2048, false, 2048, false, k96GiB, true), 2048);
+    EXPECT_EQ(ink::gfx11::resolve_prefill_chunk(2048, false, 262144, true, k96GiB, true), 2048);
+    EXPECT_EQ(ink::gfx11::resolve_prefill_chunk(2048, false, 262144, false, k24GiB, true), 2048);
+    EXPECT_EQ(ink::gfx11::resolve_prefill_chunk(2048, false, 262144, false, k96GiB, false), 2048);
+    EXPECT_EQ(ink::gfx11::resolve_prefill_chunk(512, false, 262144, false, k96GiB, true), 512);
+    EXPECT_EQ(ink::gfx11::resolve_prefill_chunk(4096, false, 262144, false, k96GiB, true), 4096);
+}
+
 static void test_qwen4_rocm_cold_moe_pool_and_lru() {
     const auto lo = ink::Qwen4ColdExpertStageLayout::make(64, 16, 64, 16);
     EXPECT_EQ(lo.off_gate_w, 0u);
@@ -19130,6 +19145,7 @@ int main(int argc, char** argv) {
     run_test("test_gfx11_rdna3_arch_and_wmma_dispatch", test_gfx11_rdna3_arch_and_wmma_dispatch);
     run_test("test_gfx11_fp8_e4m3_to_bf16_bits", test_gfx11_fp8_e4m3_to_bf16_bits);
     run_test("test_gfx11_use_nvfp4_wmma_large_m_dense", test_gfx11_use_nvfp4_wmma_large_m_dense);
+    run_test("test_gfx11_resolve_prefill_chunk", test_gfx11_resolve_prefill_chunk);
     run_test("test_qwen4_rocm_cold_moe_pool_and_lru", test_qwen4_rocm_cold_moe_pool_and_lru);
     run_test("test_qwen4_rocm_cold_moe_read_batch_and_ram_tier", test_qwen4_rocm_cold_moe_read_batch_and_ram_tier);
     run_test("test_qwen4_rocm_cold_dma_ring_pipeline_and_recovery", test_qwen4_rocm_cold_dma_ring_pipeline_and_recovery);

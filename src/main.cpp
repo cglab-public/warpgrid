@@ -3136,6 +3136,7 @@ int main(int argc, char** argv) {
             qmodel.hicache_ram_gb = hicache_ram_gb;
             qmodel.ssd_cache_dir = ssd_cache_dir;
             qmodel.ssd_cache_gb = ssd_cache_gb;
+            qmodel.max_chunk_explicit = max_chunk_explicit;
             int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
 #endif
             if (const char* w = ink::qwen4_spec_ngram_warning(spec_ngram, ink::kQwen4SpecNgramBuildBackend)) fputs(w, stderr);
