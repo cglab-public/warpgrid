@@ -18,6 +18,7 @@ public:
     int max_chunk = 512;
     int default_loops_override = 0;
     int kv_mode_override = -1;
+    bool self_spec = false;
     double model_load_s = 0.0;
 
     Dory2Model();
@@ -30,8 +31,34 @@ public:
 
     void load(const std::string& model_path, int max_seq = 262144, int max_chunk = 512, int n_slots = 4) override;
     void reset_cache(int slot_id = 0) override;
+    void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) override;
     void save_boundary_snapshot(int slot_id, int snap_id) override;
     void restore_boundary_snapshot(int slot_id, int snap_id) override;
+    void rollback_conv_states(int accepted_len, int slot_id = 0) override;
+    int max_dspark_slots() const override { return (self_spec && draft_k > 0) ? max_slots : 0; }
+    int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts,
+                         int slot_id = 0, const void* = nullptr, void* = nullptr) {
+        return draft_tokens_adaptive(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
+    }
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0) override {
+        (void)draft_tokens_adaptive(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
+    }
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id, const void*, void*) {
+        (void)draft_tokens_adaptive(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
+    }
+    int draft_tokens_adaptive(int32_t anchor_tok, int anchor_pos, int max_draft, int32_t* h_out_drafts, int slot_id = 0) override;
+    void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) override {
+        forward_verify_greedy(h_tokens, T, start_pos, h_out_tokens, 0);
+    }
+    void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id);
+    using ModelBackend::forward_verify_sampled;
+    SpecVerifyResult forward_verify_sampled(
+        const int32_t* h_tokens, int T, int start_pos,
+        float temperature, float top_p, std::mt19937& rng,
+        const ThinkingBudgetTracker* think_tracker = nullptr, int top_k = 0,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* draft_q = nullptr,
+        float min_p = 0.0f, const DryRepetitionTracker* dry_tracker = nullptr,
+        int slot_id = 0);
 
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) override;
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) override;
@@ -67,15 +94,10 @@ public:
     template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
     template <typename... Args> void rollback_conv_states_batch(Args&&...) {}
-    using ModelBackend::draft_tokens;
     using ModelBackend::draft_tokens_batch;
     using ModelBackend::forward_batch_decode_sampled;
     using ModelBackend::forward_batch_verify_sampled;
-    using ModelBackend::forward_verify_greedy;
-    using ModelBackend::forward_verify_sampled;
-    template <typename... Args> void draft_tokens(Args&&...) {}
     template <typename... Args> void draft_tokens_batch(Args&&...) {}
-    template <typename... Args> SpecVerifyResult forward_verify_sampled(Args&&...) { return {}; }
     template <typename... Args> void forward_batch_verify_sampled(Args&&...) {}
 
     struct Impl;

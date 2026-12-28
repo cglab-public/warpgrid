@@ -18,6 +18,7 @@ public:
     int max_chunk = 512;
     int default_loops_override = 0;
     int kv_mode_override = -1;
+    bool self_spec = false;
     double model_load_s = 0.0;
 
     Dory2Model();

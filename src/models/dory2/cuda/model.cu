@@ -7,10 +7,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace ink {
@@ -23,17 +26,28 @@ inline void cuda_check(cudaError_t err, const char* what) {
     }
 }
 
+inline void cublas_check(cublasStatus_t st, const char* what) {
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string(what) + ": cublas error " + std::to_string(static_cast<int>(st)));
+    }
+}
+
 struct DeviceArena {
     std::vector<void*> ptrs;
     ~DeviceArena() {
         for (void* p : ptrs) cudaFree(p);
     }
-    void* alloc(size_t bytes) {
+    void* alloc_uninit(size_t bytes) {
         size_t sz = std::max<size_t>(bytes, 16);
         void* p = nullptr;
         cuda_check(cudaMalloc(&p, sz), "cudaMalloc");
-        cuda_check(cudaMemset(p, 0, sz), "cudaMemset");
         ptrs.push_back(p);
+        return p;
+    }
+    void* alloc(size_t bytes) {
+        size_t sz = std::max<size_t>(bytes, 16);
+        void* p = alloc_uninit(sz);
+        cuda_check(cudaMemset(p, 0, sz), "cudaMemset");
         return p;
     }
     void* upload(const void* data, size_t bytes) {
@@ -85,8 +99,7 @@ struct CudaLayer {
 
 struct CudaSlotCache {
     int num_loops = 4;
-    std::vector<__nv_bfloat16*> k_cache;
-    std::vector<__nv_bfloat16*> v_cache;
+    int32_t* block_table = nullptr;
     std::vector<__nv_bfloat16*> conv_state;
     std::vector<float*> ssm_state;
 };
@@ -221,8 +234,11 @@ __nv_bfloat16* upload_bf16_vec(DeviceArena& arena, const std::vector<float>& v, 
 }
 
 struct Dory2Model::Impl {
+    static constexpr int kMaxSelfSpecDraft = 7;
+
     DeviceArena arena;
     cudaStream_t stream = nullptr;
+    cublasHandle_t cublas = nullptr;
 
     __nv_bfloat16* embed_w = nullptr;
     __nv_bfloat16* norm_f_w = nullptr;
@@ -237,13 +253,28 @@ struct Dory2Model::Impl {
     std::vector<__nv_bfloat16*> seam_exit_gate;
 
     std::vector<CudaLayer> layers;
+    std::vector<__nv_bfloat16*> k_pool;
+    std::vector<__nv_bfloat16*> v_pool;
     std::vector<CudaSlotCache> slots;
     std::vector<CudaSnapshot> snapshots;
     size_t conv_state_bytes = 0;
     size_t ssm_state_bytes = 0;
 
+    std::vector<__nv_bfloat16*> draft_backup_conv;
+    std::vector<float*> draft_backup_ssm;
+    std::vector<__nv_bfloat16*> verify_conv_ckpt;
+    std::vector<float*> verify_ssm_ckpt;
+    float* verify_logits_buf = nullptr;
+    int32_t* verify_out_ids_buf = nullptr;
+    int last_verify_T = 0;
+    int last_verify_K = 0;
+
     int32_t* ids_buf = nullptr;
+    int32_t* d_pos_buf = nullptr;
     int32_t* out_id_buf = nullptr;
+    __nv_bfloat16* dequant_w_buf = nullptr;
+    __nv_bfloat16* gemm_tmp_buf = nullptr;
+    size_t dequant_w_elems = 0;
     __nv_bfloat16* h_buf = nullptr;
     __nv_bfloat16* input_h_buf = nullptr;
     __nv_bfloat16* state_buf = nullptr;
@@ -257,9 +288,6 @@ struct Dory2Model::Impl {
     __nv_bfloat16* attn_v_buf = nullptr;
     __nv_bfloat16* attn_o_buf = nullptr;
     __nv_bfloat16* gdp_z_buf = nullptr;
-    __nv_bfloat16* gdp_v_buf = nullptr;
-    __nv_bfloat16* gdp_k_buf = nullptr;
-    __nv_bfloat16* gdp_q_buf = nullptr;
     __nv_bfloat16* gdp_b_buf = nullptr;
     __nv_bfloat16* gdp_a_buf = nullptr;
     __nv_bfloat16* gdp_mixed_buf = nullptr;
@@ -268,104 +296,151 @@ struct Dory2Model::Impl {
     __nv_bfloat16* gdp_norm_buf = nullptr;
     float* logits_buf = nullptr;
 
+    std::map<std::tuple<int, int, int>, cudaGraphExec_t> t1_graphs;
+
     ~Impl() {
+        for (auto& kv : t1_graphs) {
+            if (kv.second) cudaGraphExecDestroy(kv.second);
+        }
+        if (cublas) cublasDestroy(cublas);
         if (stream) cudaStreamDestroy(stream);
     }
 
     void run_linear(const __nv_bfloat16* x, const CudaLinear& w, __nv_bfloat16* y_bf, float* y_f32,
-                    int T, bool apply_relu2 = false, bool out_fp32 = false) {
+                    int T, bool apply_relu2 = false, bool out_fp32 = false,
+                    int out_stride = 0, int out_col_off = 0,
+                    const __nv_bfloat16* gate = nullptr, bool add_residual = false) {
+        const size_t w_elems = static_cast<size_t>(w.rows) * w.cols;
+        const bool can_cublas = (T >= 16) && !out_fp32 && cublas != nullptr &&
+                                (w.fmt == Dory2WeightFormat::Bf16 || w_elems <= dequant_w_elems);
+        if (can_cublas) {
+            const __nv_bfloat16* w_bf = nullptr;
+            if (w.fmt == Dory2WeightFormat::Bf16) {
+                w_bf = static_cast<const __nv_bfloat16*>(w.weight);
+            } else if (w.fmt == Dory2WeightFormat::MxFp8) {
+                dory2_cuda::dequant_mxfp8_to_bf16(static_cast<const uint8_t*>(w.weight), w.scale,
+                                                  dequant_w_buf, w.rows, w.cols, stream);
+                w_bf = dequant_w_buf;
+            } else {
+                dory2_cuda::dequant_nvfp4_to_bf16(static_cast<const uint8_t*>(w.weight), w.scale, w.scale2,
+                                                  dequant_w_buf, w.rows, w.cols, stream);
+                w_bf = dequant_w_buf;
+            }
+            const bool need_epilogue = (w.bias != nullptr) || apply_relu2 || (gate != nullptr) ||
+                                       add_residual || (out_stride > 0 && out_stride != w.rows) || (out_col_off != 0);
+            __nv_bfloat16* gemm_out = need_epilogue ? gemm_tmp_buf : y_bf;
+            const float alpha = 1.0f;
+            const float beta = 0.0f;
+            cublas_check(cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                w.rows, T, w.cols,
+                &alpha,
+                w_bf, CUDA_R_16BF, w.cols,
+                x, CUDA_R_16BF, w.cols,
+                &beta,
+                gemm_out, CUDA_R_16BF, w.rows,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "cublasGemmEx");
+            if (need_epilogue) {
+                dory2_cuda::linear_epilogue_bf16(gemm_tmp_buf, w.bias, gate, y_bf, y_f32,
+                                                 T, w.rows, out_stride, out_col_off,
+                                                 apply_relu2, out_fp32, add_residual, stream);
+            }
+            return;
+        }
         if (w.fmt == Dory2WeightFormat::Bf16) {
-            dory2_cuda::bf16_linear(x, static_cast<const __nv_bfloat16*>(w.weight), w.bias, y_bf, y_f32,
-                                    T, w.rows, w.cols, apply_relu2, out_fp32, stream);
+            dory2_cuda::bf16_linear(x, static_cast<const __nv_bfloat16*>(w.weight), w.bias, gate, y_bf, y_f32,
+                                    T, w.rows, w.cols, out_stride, out_col_off, apply_relu2, out_fp32, add_residual, stream);
         } else if (w.fmt == Dory2WeightFormat::MxFp8) {
-            dory2_cuda::mxfp8_linear(x, static_cast<const uint8_t*>(w.weight), w.scale, w.bias, y_bf, y_f32,
-                                     T, w.rows, w.cols, apply_relu2, out_fp32, stream);
+            dory2_cuda::mxfp8_linear(x, static_cast<const uint8_t*>(w.weight), w.scale, w.bias, gate, y_bf, y_f32,
+                                     T, w.rows, w.cols, out_stride, out_col_off, apply_relu2, out_fp32, add_residual, stream);
         } else {
-            dory2_cuda::nvfp4_linear(x, static_cast<const uint8_t*>(w.weight), w.scale, w.scale2, w.bias, y_bf, y_f32,
-                                     T, w.rows, w.cols, apply_relu2, out_fp32, stream);
+            dory2_cuda::nvfp4_linear(x, static_cast<const uint8_t*>(w.weight), w.scale, w.scale2, w.bias, gate, y_bf, y_f32,
+                                     T, w.rows, w.cols, out_stride, out_col_off, apply_relu2, out_fp32, add_residual, stream);
         }
     }
 
     void run_layer(const Dory2Config& cfg, int layer_idx, int loop_idx, int cond_row,
-                   __nv_bfloat16* x_buf, int T, int start_pos, int slot_id) {
+                   __nv_bfloat16* x_buf, int T, int start_pos, const int32_t* d_pos,
+                   int slot_id, bool save_ckpt) {
         const CudaLayer& ly = layers[static_cast<size_t>(layer_idx)];
         const int H = cfg.hidden_size;
         if (ly.has_cond && cond_row >= 0) {
             dory2_cuda::rmsnorm_film_bf16(x_buf, ly.norm_w, ly.cond_scale[static_cast<size_t>(cond_row)],
                                           ly.cond_shift[static_cast<size_t>(cond_row)], norm_buf, T, H, cfg.rms_norm_eps, stream);
             if (cfg.loop_adapter_rank > 0) {
-                run_linear(norm_buf, ly.adapter_down, adapter_buf, nullptr, T);
-                dory2_cuda::mul_vec_bf16(adapter_buf, ly.cond_adapter_gate[static_cast<size_t>(cond_row)], T, cfg.loop_adapter_rank, stream);
-                run_linear(adapter_buf, ly.adapter_up, branch_buf, nullptr, T);
-                dory2_cuda::add_bf16(norm_buf, branch_buf, norm_buf, T, H, stream);
+                run_linear(norm_buf, ly.adapter_down, adapter_buf, nullptr, T, false, false,
+                           0, 0, ly.cond_adapter_gate[static_cast<size_t>(cond_row)], false);
+                run_linear(adapter_buf, ly.adapter_up, norm_buf, nullptr, T, false, false,
+                           0, 0, nullptr, true);
             }
         } else {
             dory2_cuda::rmsnorm_bf16(x_buf, ly.norm_w, norm_buf, T, H, cfg.rms_norm_eps, stream);
         }
 
+        const __nv_bfloat16* res_gate = (ly.has_cond && cond_row >= 0) ? ly.cond_gate[static_cast<size_t>(cond_row)] : nullptr;
+
         if (ly.kind == Dory2LayerType::Mlp) {
             run_linear(norm_buf, ly.up_proj, mlp_up_buf, nullptr, T, true, false);
-            run_linear(mlp_up_buf, ly.down_proj, branch_buf, nullptr, T);
+            run_linear(mlp_up_buf, ly.down_proj, x_buf, nullptr, T, false, false, 0, 0, res_gate, true);
         } else if (ly.kind == Dory2LayerType::FullAttention) {
             run_linear(norm_buf, ly.q_proj, attn_q_buf, nullptr, T);
             run_linear(norm_buf, ly.k_proj, attn_k_buf, nullptr, T);
             run_linear(norm_buf, ly.v_proj, attn_v_buf, nullptr, T);
             const int cidx = cfg.attn_cache_index(layer_idx, loop_idx);
-            __nv_bfloat16* kc = slots[static_cast<size_t>(slot_id)].k_cache[static_cast<size_t>(cidx)];
-            __nv_bfloat16* vc = slots[static_cast<size_t>(slot_id)].v_cache[static_cast<size_t>(cidx)];
-            dory2_cuda::kv_cache_write(attn_k_buf, attn_v_buf, kc, vc, T, cfg.num_key_value_heads, cfg.head_dim, start_pos, stream);
-            dory2_cuda::gqa_attn(attn_q_buf, kc, vc, attn_o_buf, T, cfg.num_attention_heads, cfg.num_key_value_heads,
-                                 cfg.head_dim, start_pos, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), stream);
-            run_linear(attn_o_buf, ly.o_proj, branch_buf, nullptr, T);
+            __nv_bfloat16* kc = k_pool[static_cast<size_t>(cidx)];
+            __nv_bfloat16* vc = v_pool[static_cast<size_t>(cidx)];
+            const int32_t* bt = slots[static_cast<size_t>(slot_id)].block_table;
+            dory2_cuda::kv_cache_write(attn_k_buf, attn_v_buf, kc, vc, bt, d_pos, T,
+                                       cfg.num_key_value_heads, cfg.head_dim, start_pos, stream);
+            dory2_cuda::gqa_attn(attn_q_buf, kc, vc, attn_o_buf, bt, d_pos, T,
+                                 cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                                 start_pos, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), stream);
+            run_linear(attn_o_buf, ly.o_proj, x_buf, nullptr, T, false, false, 0, 0, res_gate, true);
         } else {
+            const int m = cfg.linear_num_householder;
+            const int v_dim = m * cfg.value_dim();
+            const int k_dim = m * cfg.key_dim();
+            const int c_dim = cfg.conv_dim();
             run_linear(norm_buf, ly.z_proj, gdp_z_buf, nullptr, T);
-            run_linear(norm_buf, ly.v_proj, gdp_v_buf, nullptr, T);
-            run_linear(norm_buf, ly.k_proj, gdp_k_buf, nullptr, T);
-            run_linear(norm_buf, ly.q_proj, gdp_q_buf, nullptr, T);
+            run_linear(norm_buf, ly.v_proj, gdp_mixed_buf, nullptr, T, false, false, c_dim, 0);
+            run_linear(norm_buf, ly.k_proj, gdp_mixed_buf, nullptr, T, false, false, c_dim, v_dim);
+            run_linear(norm_buf, ly.q_proj, gdp_mixed_buf, nullptr, T, false, false, c_dim, v_dim + k_dim);
             run_linear(norm_buf, ly.b_proj, gdp_b_buf, nullptr, T);
             run_linear(norm_buf, ly.a_proj, gdp_a_buf, nullptr, T);
-            const int m = cfg.linear_num_householder;
-            dory2_cuda::concat_vkq_bf16(gdp_v_buf, gdp_k_buf, gdp_q_buf, gdp_mixed_buf, T,
-                                        m * cfg.value_dim(), m * cfg.key_dim(), cfg.key_dim(), stream);
             const int cidx = cfg.linear_cache_index(layer_idx, loop_idx);
+            __nv_bfloat16* c_ckpt = (save_ckpt && T > 1) ? verify_conv_ckpt[static_cast<size_t>(cidx)] : nullptr;
+            float* s_ckpt = (save_ckpt && T > 1) ? verify_ssm_ckpt[static_cast<size_t>(cidx)] : nullptr;
             dory2_cuda::gdp_conv1d_silu(gdp_mixed_buf, ly.conv1d_w,
                                         slots[static_cast<size_t>(slot_id)].conv_state[static_cast<size_t>(cidx)],
-                                        gdp_conv_buf, T, cfg.conv_dim(), cfg.linear_conv_kernel_dim, stream);
+                                        gdp_conv_buf, c_ckpt, T, c_dim, cfg.linear_conv_kernel_dim, stream);
             dory2_cuda::gdp_recurrence(gdp_conv_buf, gdp_b_buf, gdp_a_buf, ly.A_log, ly.dt_bias,
                                        slots[static_cast<size_t>(slot_id)].ssm_state[static_cast<size_t>(cidx)],
-                                       gdp_core_buf, T, m, cfg.linear_num_key_heads, cfg.linear_num_value_heads,
+                                       gdp_core_buf, s_ckpt, T, m, cfg.linear_num_key_heads, cfg.linear_num_value_heads,
                                        cfg.linear_key_head_dim, cfg.linear_value_head_dim, stream);
             dory2_cuda::gdp_gated_group_rmsnorm(gdp_core_buf, gdp_z_buf, ly.gdp_norm_w, gdp_norm_buf,
                                                 T, cfg.value_dim(), cfg.gated_norm_group_size(), cfg.rms_norm_eps, stream);
-            run_linear(gdp_norm_buf, ly.out_proj, branch_buf, nullptr, T);
-        }
-
-        if (ly.has_cond && cond_row >= 0) {
-            dory2_cuda::gated_residual_add_bf16(x_buf, branch_buf, ly.cond_gate[static_cast<size_t>(cond_row)], T, H, stream);
-        } else {
-            dory2_cuda::add_bf16(x_buf, branch_buf, x_buf, T, H, stream);
+            run_linear(gdp_norm_buf, ly.out_proj, x_buf, nullptr, T, false, false, 0, 0, res_gate, true);
         }
     }
 
-    void run_forward_chunk(const Dory2Config& cfg, const int32_t* h_tokens, int T, int start_pos,
-                           int slot_id, bool compute_logits, bool compute_argmax) {
+    void encode_forward_pass(const Dory2Config& cfg, const int32_t* d_ids, int T, int start_pos,
+                             const int32_t* d_pos, int slot_id, int K_loops,
+                             bool compute_logits, bool compute_argmax, bool all_rows, bool save_ckpt,
+                             float* logits_dst, int32_t* argmax_dst) {
         const int H = cfg.hidden_size;
-        const size_t h_bytes = static_cast<size_t>(T) * H * sizeof(__nv_bfloat16);
-        cuda_check(cudaMemcpyAsync(ids_buf, h_tokens, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "ids H2D");
-        dory2_cuda::embed_rows(ids_buf, embed_w, h_buf, T, H, stream);
+        dory2_cuda::embed_rows(d_ids, embed_w, h_buf, T, H, stream);
         for (int i = 0; i < cfg.n_input_layers; ++i) {
-            run_layer(cfg, i, 0, -1, h_buf, T, start_pos, slot_id);
+            run_layer(cfg, i, 0, -1, h_buf, T, start_pos, d_pos, slot_id, save_ckpt);
         }
-        cuda_check(cudaMemcpyAsync(input_h_buf, h_buf, h_bytes, cudaMemcpyDeviceToDevice, stream), "copy input_h");
-        cuda_check(cudaMemcpyAsync(state_buf, h_buf, h_bytes, cudaMemcpyDeviceToDevice, stream), "copy state");
+        dory2_cuda::copy2_bf16(h_buf, input_h_buf, state_buf, T, H, stream);
 
-        const int K = std::clamp(slots[static_cast<size_t>(slot_id)].num_loops, 1, cfg.n_recurrent_loops);
+        const int K = std::clamp(K_loops, 1, cfg.n_recurrent_loops);
         for (int loop = 0; loop < K; ++loop) {
             const int row = dory2_loop_table_row(K, loop);
-            dory2_cuda::add_bf16(state_buf, input_h_buf, loop_in_buf, T, H, stream);
             if (loop == 0) {
-                cuda_check(cudaMemcpyAsync(h_buf, loop_in_buf, h_bytes, cudaMemcpyDeviceToDevice, stream), "copy loop0");
+                dory2_cuda::add_copy_bf16(state_buf, input_h_buf, loop_in_buf, h_buf, T, H, stream);
             } else {
+                dory2_cuda::add_bf16(state_buf, input_h_buf, loop_in_buf, T, H, stream);
                 dory2_cuda::seam_entry_bf16(loop_in_buf, input_h_buf, seam_entry_norm_w,
                                             seam_entry_scale[static_cast<size_t>(row)],
                                             seam_entry_shift[static_cast<size_t>(row)],
@@ -373,7 +448,7 @@ struct Dory2Model::Impl {
                                             h_buf, T, H, cfg.rms_norm_eps, stream);
             }
             for (int i = cfg.n_input_layers; i < cfg.n_input_layers + cfg.n_recurrent_layers; ++i) {
-                run_layer(cfg, i, loop, row, h_buf, T, start_pos, slot_id);
+                run_layer(cfg, i, loop, row, h_buf, T, start_pos, d_pos, slot_id, save_ckpt);
             }
             run_linear(loop_in_buf, state_update_proj, branch_buf, nullptr, T);
             dory2_cuda::state_update_exit_bf16(state_buf, h_buf, branch_buf, state_update_alpha,
@@ -382,13 +457,50 @@ struct Dory2Model::Impl {
 
         const int out_row = dory2_loop_table_row(K, K);
         for (int i = cfg.n_input_layers + cfg.n_recurrent_layers; i < cfg.num_hidden_layers; ++i) {
-            run_layer(cfg, i, 0, out_row, state_buf, T, start_pos, slot_id);
+            run_layer(cfg, i, 0, out_row, state_buf, T, start_pos, d_pos, slot_id, save_ckpt);
         }
         if (compute_logits || compute_argmax) {
-            dory2_cuda::rmsnorm_bf16(state_buf + static_cast<size_t>(T - 1) * H, norm_f_w, norm_buf, 1, H, cfg.rms_norm_eps, stream);
-            run_linear(norm_buf, lm_head, nullptr, logits_buf, 1, false, true);
-            if (compute_argmax) dory2_cuda::argmax_f32(logits_buf, out_id_buf, cfg.vocab_size, stream);
+            const int n_out = all_rows ? T : 1;
+            const __nv_bfloat16* st_in = all_rows ? state_buf : (state_buf + static_cast<size_t>(T - 1) * H);
+            dory2_cuda::rmsnorm_bf16(st_in, norm_f_w, norm_buf, n_out, H, cfg.rms_norm_eps, stream);
+            run_linear(norm_buf, lm_head, nullptr, logits_dst, n_out, false, true);
+            if (compute_argmax) dory2_cuda::argmax_f32(logits_dst, argmax_dst, n_out, cfg.vocab_size, stream);
         }
+    }
+
+    void run_t1_graphed(const Dory2Config& cfg, int32_t token, int pos, int slot_id, int K_loops,
+                        bool compute_logits, bool compute_argmax) {
+        const int mode = (compute_argmax ? 1 : 0) | (compute_logits ? 2 : 0);
+        auto key = std::make_tuple(slot_id, K_loops, mode);
+        cuda_check(cudaMemcpyAsync(ids_buf, &token, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "id H2D");
+        cuda_check(cudaMemcpyAsync(d_pos_buf, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "pos H2D");
+        auto it = t1_graphs.find(key);
+        if (it == t1_graphs.end()) {
+            cudaGraph_t graph = nullptr;
+            cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "graph begin");
+            encode_forward_pass(cfg, ids_buf, 1, 0, d_pos_buf, slot_id, K_loops,
+                                compute_logits, compute_argmax, false, false, logits_buf, out_id_buf);
+            cuda_check(cudaStreamEndCapture(stream, &graph), "graph end");
+            cudaGraphExec_t exec = nullptr;
+            cuda_check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "graph instantiate");
+            cudaGraphDestroy(graph);
+            t1_graphs[key] = exec;
+            it = t1_graphs.find(key);
+        }
+        cuda_check(cudaGraphLaunch(it->second, stream), "graph launch");
+        cuda_check(cudaStreamSynchronize(stream), "graph sync");
+    }
+
+    void run_forward_chunk(const Dory2Config& cfg, const int32_t* h_tokens, int T, int start_pos,
+                           int slot_id, bool compute_logits, bool compute_argmax) {
+        const int K = std::clamp(slots[static_cast<size_t>(slot_id)].num_loops, 1, cfg.n_recurrent_loops);
+        if (T == 1) {
+            run_t1_graphed(cfg, h_tokens[0], start_pos, slot_id, K, compute_logits, compute_argmax);
+            return;
+        }
+        cuda_check(cudaMemcpyAsync(ids_buf, h_tokens, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "ids H2D");
+        encode_forward_pass(cfg, ids_buf, T, start_pos, nullptr, slot_id, K,
+                            compute_logits, compute_argmax, false, false, logits_buf, out_id_buf);
         cuda_check(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
     }
 };
@@ -410,11 +522,14 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     max_chunk = std::max(1, chunk);
     max_slots = std::max(1, n_slots);
     max_batch_tokens = max_chunk;
-    max_blocks_per_seq = (max_seq_len + 15) / 16;
+    max_blocks_per_seq = (max_seq_len + 63) / 64;
     num_kv_blocks = max_slots * max_blocks_per_seq;
-    num_snapshots = 0;
+    num_snapshots = 32;
 
     cuda_check(cudaStreamCreate(&impl->stream), "cudaStreamCreate");
+    cublas_check(cublasCreate(&impl->cublas), "cublasCreate");
+    cublas_check(cublasSetStream(impl->cublas, impl->stream), "cublasSetStream");
+
     SafetensorsFile loader;
     loader.open_dir(model_path);
 
@@ -569,20 +684,24 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
 
     const int n_attn_c = cfg.num_full_attn_caches();
     const int n_lin_c = cfg.num_linear_attn_caches();
-    const size_t kv_bytes = static_cast<size_t>(max_seq_len) * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+    const size_t pool_kv_bytes = static_cast<size_t>(num_kv_blocks) * 64u * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
     impl->conv_state_bytes = static_cast<size_t>(cfg.conv_dim()) * (cfg.linear_conv_kernel_dim - 1) * sizeof(__nv_bfloat16);
     impl->ssm_state_bytes = static_cast<size_t>(cfg.linear_num_value_heads) * cfg.linear_value_head_dim * cfg.linear_key_head_dim * sizeof(float);
 
+    impl->k_pool.resize(static_cast<size_t>(n_attn_c));
+    impl->v_pool.resize(static_cast<size_t>(n_attn_c));
+    for (int c = 0; c < n_attn_c; ++c) {
+        impl->k_pool[static_cast<size_t>(c)] = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(pool_kv_bytes));
+        impl->v_pool[static_cast<size_t>(c)] = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(pool_kv_bytes));
+    }
+
     impl->slots.resize(static_cast<size_t>(max_slots));
+    std::vector<int32_t> bt_init(static_cast<size_t>(max_blocks_per_seq));
     for (int s = 0; s < max_slots; ++s) {
         CudaSlotCache& sc = impl->slots[static_cast<size_t>(s)];
         sc.num_loops = default_num_loops();
-        sc.k_cache.resize(static_cast<size_t>(n_attn_c));
-        sc.v_cache.resize(static_cast<size_t>(n_attn_c));
-        for (int c = 0; c < n_attn_c; ++c) {
-            sc.k_cache[static_cast<size_t>(c)] = static_cast<__nv_bfloat16*>(impl->arena.alloc(kv_bytes));
-            sc.v_cache[static_cast<size_t>(c)] = static_cast<__nv_bfloat16*>(impl->arena.alloc(kv_bytes));
-        }
+        for (int b = 0; b < max_blocks_per_seq; ++b) bt_init[static_cast<size_t>(b)] = s * max_blocks_per_seq + b;
+        sc.block_table = static_cast<int32_t*>(impl->arena.upload(bt_init.data(), bt_init.size() * sizeof(int32_t)));
         sc.conv_state.resize(static_cast<size_t>(n_lin_c));
         sc.ssm_state.resize(static_cast<size_t>(n_lin_c));
         for (int c = 0; c < n_lin_c; ++c) {
@@ -591,8 +710,33 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         }
     }
 
+    if (self_spec) {
+        impl->draft_backup_conv.resize(static_cast<size_t>(n_lin_c), nullptr);
+        impl->draft_backup_ssm.resize(static_cast<size_t>(n_lin_c), nullptr);
+        impl->verify_conv_ckpt.resize(static_cast<size_t>(n_lin_c), nullptr);
+        impl->verify_ssm_ckpt.resize(static_cast<size_t>(n_lin_c), nullptr);
+        for (int c = 0; c < n_lin_c; ++c) {
+            impl->draft_backup_conv[static_cast<size_t>(c)] = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(impl->conv_state_bytes));
+            impl->draft_backup_ssm[static_cast<size_t>(c)] = static_cast<float*>(impl->arena.alloc_uninit(impl->ssm_state_bytes));
+            impl->verify_conv_ckpt[static_cast<size_t>(c)] = static_cast<__nv_bfloat16*>(
+                impl->arena.alloc_uninit(static_cast<size_t>(Impl::kMaxSelfSpecDraft) * impl->conv_state_bytes));
+            impl->verify_ssm_ckpt[static_cast<size_t>(c)] = static_cast<float*>(
+                impl->arena.alloc_uninit(static_cast<size_t>(Impl::kMaxSelfSpecDraft) * impl->ssm_state_bytes));
+        }
+        impl->verify_logits_buf = static_cast<float*>(
+            impl->arena.alloc_uninit(static_cast<size_t>(Impl::kMaxSelfSpecDraft + 1) * cfg.vocab_size * sizeof(float)));
+        impl->verify_out_ids_buf = static_cast<int32_t*>(
+            impl->arena.alloc(static_cast<size_t>(Impl::kMaxSelfSpecDraft + 1) * sizeof(int32_t)));
+    }
+
     const size_t Tmax = static_cast<size_t>(max_chunk);
+    const size_t max_out_dim = static_cast<size_t>(std::max({cfg.intermediate_size, cfg.conv_dim(), H}));
+    impl->dequant_w_elems = static_cast<size_t>(std::max(cfg.intermediate_size, cfg.linear_num_householder * cfg.value_dim())) * H;
+    impl->dequant_w_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(impl->dequant_w_elems * sizeof(__nv_bfloat16)));
+    impl->gemm_tmp_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(Tmax * max_out_dim * sizeof(__nv_bfloat16)));
+
     impl->ids_buf = static_cast<int32_t*>(impl->arena.alloc(Tmax * sizeof(int32_t)));
+    impl->d_pos_buf = static_cast<int32_t*>(impl->arena.alloc(sizeof(int32_t)));
     impl->out_id_buf = static_cast<int32_t*>(impl->arena.alloc(sizeof(int32_t)));
     impl->h_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * H * sizeof(__nv_bfloat16)));
     impl->input_h_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * H * sizeof(__nv_bfloat16)));
@@ -607,9 +751,6 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     impl->attn_v_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16)));
     impl->attn_o_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.num_attention_heads * cfg.head_dim * sizeof(__nv_bfloat16)));
     impl->gdp_z_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.value_dim() * sizeof(__nv_bfloat16)));
-    impl->gdp_v_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.linear_num_householder * cfg.value_dim() * sizeof(__nv_bfloat16)));
-    impl->gdp_k_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.linear_num_householder * cfg.key_dim() * sizeof(__nv_bfloat16)));
-    impl->gdp_q_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.key_dim() * sizeof(__nv_bfloat16)));
     impl->gdp_b_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.linear_num_householder * cfg.linear_num_value_heads * sizeof(__nv_bfloat16)));
     impl->gdp_a_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.linear_num_value_heads * sizeof(__nv_bfloat16)));
     impl->gdp_mixed_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.conv_dim() * sizeof(__nv_bfloat16)));
@@ -619,13 +760,14 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     impl->logits_buf = static_cast<float*>(impl->arena.alloc(static_cast<size_t>(cfg.vocab_size) * sizeof(float)));
 
     model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[warpgrid] Loaded Dory2.0-4B (CUDA) in %.2fs: layers=%d (%d+%d+%d) loops=%d kv_mode=%s caches=(attn:%d,gdp:%d) slots=%d max_seq=%d quant=%s\n",
+    fprintf(stderr, "[warpgrid] Loaded Dory2.0-4B (CUDA) in %.2fs: layers=%d (%d+%d+%d) loops=%d kv_mode=%s caches=(attn:%d,gdp:%d) slots=%d max_seq=%d quant=%s self_spec=%s\n",
             model_load_s, cfg.num_hidden_layers, cfg.n_input_layers, cfg.n_recurrent_layers, cfg.n_output_layers,
             default_num_loops(),
             cfg.kv_cache_mode == Dory2KvCacheMode::PerLoop ? "per_loop" : "last_loop",
             cfg.num_full_attn_caches(), cfg.num_linear_attn_caches(),
             max_slots, max_seq_len,
-            cfg.has_per_tensor_quantization ? "nvfp4+mxfp8" : "bf16");
+            cfg.has_per_tensor_quantization ? "nvfp4+mxfp8" : "bf16",
+            self_spec ? "on" : "off");
 }
 
 void Dory2Model::reset_cache(int slot_id) {
@@ -636,6 +778,13 @@ void Dory2Model::reset_cache(int slot_id) {
     cuda_check(cudaStreamSynchronize(impl->stream), "reset sync");
 }
 
+void Dory2Model::set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) {
+    if (slot_id < 0 || slot_id >= static_cast<int>(impl->slots.size()) || !blocks || num_blocks <= 0) return;
+    int n = std::min(num_blocks, max_blocks_per_seq);
+    cuda_check(cudaMemcpyAsync(impl->slots[static_cast<size_t>(slot_id)].block_table, blocks,
+                               static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, impl->stream), "bt H2D");
+}
+
 void Dory2Model::save_boundary_snapshot(int slot_id, int snap_id) {
     if (slot_id < 0 || slot_id >= static_cast<int>(impl->slots.size()) || snap_id < 0) return;
     if (snap_id >= static_cast<int>(impl->snapshots.size())) impl->snapshots.resize(static_cast<size_t>(snap_id + 1));
@@ -643,6 +792,7 @@ void Dory2Model::save_boundary_snapshot(int slot_id, int snap_id) {
     CudaSnapshot& dst = impl->snapshots[static_cast<size_t>(snap_id)];
     dst.conv_bytes.resize(sc.conv_state.size());
     dst.ssm_bytes.resize(sc.ssm_state.size());
+    cuda_check(cudaStreamSynchronize(impl->stream), "save snap sync");
     for (size_t i = 0; i < sc.conv_state.size(); ++i) {
         dst.conv_bytes[i].resize(impl->conv_state_bytes);
         cuda_check(cudaMemcpy(dst.conv_bytes[i].data(), sc.conv_state[i], impl->conv_state_bytes, cudaMemcpyDeviceToHost), "save conv");
@@ -661,11 +811,161 @@ void Dory2Model::restore_boundary_snapshot(int slot_id, int snap_id) {
     if (!src.valid) return;
     CudaSlotCache& sc = impl->slots[static_cast<size_t>(slot_id)];
     for (size_t i = 0; i < sc.conv_state.size() && i < src.conv_bytes.size(); ++i) {
-        cuda_check(cudaMemcpy(sc.conv_state[i], src.conv_bytes[i].data(), src.conv_bytes[i].size(), cudaMemcpyHostToDevice), "restore conv");
+        cuda_check(cudaMemcpyAsync(sc.conv_state[i], src.conv_bytes[i].data(), src.conv_bytes[i].size(), cudaMemcpyHostToDevice, impl->stream), "restore conv");
     }
     for (size_t i = 0; i < sc.ssm_state.size() && i < src.ssm_bytes.size(); ++i) {
-        cuda_check(cudaMemcpy(sc.ssm_state[i], src.ssm_bytes[i].data(), src.ssm_bytes[i].size(), cudaMemcpyHostToDevice), "restore ssm");
+        cuda_check(cudaMemcpyAsync(sc.ssm_state[i], src.ssm_bytes[i].data(), src.ssm_bytes[i].size(), cudaMemcpyHostToDevice, impl->stream), "restore ssm");
     }
+    cuda_check(cudaStreamSynchronize(impl->stream), "restore snap sync");
+}
+
+void Dory2Model::rollback_conv_states(int accepted_len, int slot_id) {
+    if (!self_spec || slot_id < 0 || slot_id >= static_cast<int>(impl->slots.size())) return;
+    if (accepted_len <= 0 || accepted_len >= impl->last_verify_T) return;
+    const int ck_idx = accepted_len - 1;
+    CudaSlotCache& sc = impl->slots[static_cast<size_t>(slot_id)];
+    const int K = std::clamp(impl->last_verify_K, 1, cfg.n_recurrent_loops);
+    const size_t c_elems = impl->conv_state_bytes / sizeof(__nv_bfloat16);
+    const size_t s_elems = impl->ssm_state_bytes / sizeof(float);
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        if (cfg.layer_types[static_cast<size_t>(i)] != Dory2LayerType::LinearAttention) continue;
+        const int loops = (i >= cfg.n_input_layers && i < cfg.n_input_layers + cfg.n_recurrent_layers) ? K : 1;
+        for (int lp = 0; lp < loops; ++lp) {
+            const int cidx = cfg.linear_cache_index(i, lp);
+            cuda_check(cudaMemcpyAsync(sc.conv_state[static_cast<size_t>(cidx)],
+                                       impl->verify_conv_ckpt[static_cast<size_t>(cidx)] + static_cast<size_t>(ck_idx) * c_elems,
+                                       impl->conv_state_bytes, cudaMemcpyDeviceToDevice, impl->stream), "rollback conv");
+            cuda_check(cudaMemcpyAsync(sc.ssm_state[static_cast<size_t>(cidx)],
+                                       impl->verify_ssm_ckpt[static_cast<size_t>(cidx)] + static_cast<size_t>(ck_idx) * s_elems,
+                                       impl->ssm_state_bytes, cudaMemcpyDeviceToDevice, impl->stream), "rollback ssm");
+        }
+    }
+    cuda_check(cudaStreamSynchronize(impl->stream), "rollback sync");
+}
+
+int Dory2Model::draft_tokens_adaptive(
+    int32_t anchor_tok, int anchor_pos, int max_draft, int32_t* h_out_drafts, int slot_id) {
+    if (!self_spec || !h_out_drafts || max_draft <= 0) return 0;
+    if (slot_id < 0 || slot_id >= static_cast<int>(impl->slots.size())) return 0;
+    CudaSlotCache& sc = impl->slots[static_cast<size_t>(slot_id)];
+    if (sc.num_loops <= 1) return 0;
+    const int k = std::min(max_draft, Impl::kMaxSelfSpecDraft);
+    if (anchor_pos + k >= max_seq_len) return 0;
+
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        if (cfg.layer_types[static_cast<size_t>(i)] != Dory2LayerType::LinearAttention) continue;
+        const int cidx = cfg.linear_cache_index(i, 0);
+        cuda_check(cudaMemcpyAsync(impl->draft_backup_conv[static_cast<size_t>(cidx)], sc.conv_state[static_cast<size_t>(cidx)],
+                                   impl->conv_state_bytes, cudaMemcpyDeviceToDevice, impl->stream), "draft save conv");
+        cuda_check(cudaMemcpyAsync(impl->draft_backup_ssm[static_cast<size_t>(cidx)], sc.ssm_state[static_cast<size_t>(cidx)],
+                                   impl->ssm_state_bytes, cudaMemcpyDeviceToDevice, impl->stream), "draft save ssm");
+    }
+
+    int32_t cur = anchor_tok;
+    for (int j = 0; j < k; ++j) {
+        impl->run_t1_graphed(cfg, cur, anchor_pos + j, slot_id, 1, false, true);
+        cuda_check(cudaMemcpy(&cur, impl->out_id_buf, sizeof(int32_t), cudaMemcpyDeviceToHost), "draft D2H");
+        h_out_drafts[j] = cur;
+    }
+
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        if (cfg.layer_types[static_cast<size_t>(i)] != Dory2LayerType::LinearAttention) continue;
+        const int cidx = cfg.linear_cache_index(i, 0);
+        cuda_check(cudaMemcpyAsync(sc.conv_state[static_cast<size_t>(cidx)], impl->draft_backup_conv[static_cast<size_t>(cidx)],
+                                   impl->conv_state_bytes, cudaMemcpyDeviceToDevice, impl->stream), "draft restore conv");
+        cuda_check(cudaMemcpyAsync(sc.ssm_state[static_cast<size_t>(cidx)], impl->draft_backup_ssm[static_cast<size_t>(cidx)],
+                                   impl->ssm_state_bytes, cudaMemcpyDeviceToDevice, impl->stream), "draft restore ssm");
+    }
+    cuda_check(cudaStreamSynchronize(impl->stream), "draft restore sync");
+    return k;
+}
+
+void Dory2Model::forward_verify_greedy(
+    const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id) {
+    if (T <= 0 || !h_tokens || !h_out_tokens) return;
+    if (T == 1) {
+        h_out_tokens[0] = forward_and_greedy(h_tokens, 1, start_pos, slot_id);
+        impl->last_verify_T = 1;
+        impl->last_verify_K = impl->slots[static_cast<size_t>(slot_id)].num_loops;
+        return;
+    }
+    const int K = impl->slots[static_cast<size_t>(slot_id)].num_loops;
+    impl->last_verify_T = T;
+    impl->last_verify_K = K;
+    cuda_check(cudaMemcpyAsync(impl->ids_buf, h_tokens, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, impl->stream), "vids H2D");
+    impl->encode_forward_pass(cfg, impl->ids_buf, T, start_pos, nullptr, slot_id, K,
+                              false, true, true, true, impl->verify_logits_buf, impl->verify_out_ids_buf);
+    cuda_check(cudaMemcpyAsync(h_out_tokens, impl->verify_out_ids_buf, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyDeviceToHost, impl->stream), "vout D2H");
+    cuda_check(cudaStreamSynchronize(impl->stream), "verify sync");
+}
+
+SpecVerifyResult Dory2Model::forward_verify_sampled(
+    const int32_t* h_tokens, int T, int start_pos,
+    float temperature, float top_p, std::mt19937& rng,
+    const ThinkingBudgetTracker* think_tracker, int top_k,
+    const std::vector<std::vector<std::pair<double, int32_t>>>* draft_q,
+    float min_p, const DryRepetitionTracker* dry_tracker, int slot_id) {
+    (void)draft_q;
+    SpecVerifyResult res{};
+    if (T <= 0 || !h_tokens) return res;
+    const int K = impl->slots[static_cast<size_t>(slot_id)].num_loops;
+    impl->last_verify_T = T;
+    impl->last_verify_K = K;
+    const int V = cfg.vocab_size;
+    std::vector<float> all_logits(static_cast<size_t>(T) * V);
+    cuda_check(cudaMemcpyAsync(impl->ids_buf, h_tokens, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, impl->stream), "svids H2D");
+    impl->encode_forward_pass(cfg, impl->ids_buf, T, start_pos, nullptr, slot_id, K,
+                              true, false, true, true, impl->verify_logits_buf, impl->verify_out_ids_buf);
+    cuda_check(cudaMemcpyAsync(all_logits.data(), impl->verify_logits_buf, all_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, impl->stream), "svlog D2H");
+    cuda_check(cudaStreamSynchronize(impl->stream), "sverify sync");
+
+    std::vector<float> row(static_cast<size_t>(V));
+    ThinkingBudgetTracker local_think;
+    const bool use_think = (think_tracker != nullptr);
+    if (use_think) local_think = *think_tracker;
+    int acc = 0;
+    for (int i = 0; i < T - 1; ++i) {
+        std::memcpy(row.data(), all_logits.data() + static_cast<size_t>(i) * V, static_cast<size_t>(V) * sizeof(float));
+        int32_t bias_tok = -1;
+        float bias = 0.0f;
+        if (use_think) {
+            bias_tok = local_think.end_message_id;
+            bias = local_think.end_message_bias();
+        }
+        std::vector<std::pair<int32_t, float>> penalties;
+        if (dry_tracker && dry_tracker->enabled()) {
+            dry_tracker->compute_penalties(h_tokens + 1, i, penalties);
+        }
+        const int32_t sampled = (temperature > 0.0f || bias_tok >= 0 || !penalties.empty())
+            ? sample_token(row.data(), V, temperature, top_p, rng, 0.0f, bias_tok, bias, top_k, min_p,
+                           penalties.empty() ? nullptr : &penalties)
+            : argmax_token(row.data(), V);
+        if (sampled == h_tokens[i + 1]) {
+            acc++;
+            if (use_think) local_think.on_token(sampled);
+        } else {
+            res.accepted = acc;
+            res.next_token = sampled;
+            return res;
+        }
+    }
+    std::memcpy(row.data(), all_logits.data() + static_cast<size_t>(T - 1) * V, static_cast<size_t>(V) * sizeof(float));
+    int32_t bias_tok = -1;
+    float bias = 0.0f;
+    if (use_think) {
+        bias_tok = local_think.end_message_id;
+        bias = local_think.end_message_bias();
+    }
+    std::vector<std::pair<int32_t, float>> penalties;
+    if (dry_tracker && dry_tracker->enabled()) {
+        dry_tracker->compute_penalties(h_tokens + 1, T - 1, penalties);
+    }
+    res.accepted = acc;
+    res.next_token = (temperature > 0.0f || bias_tok >= 0 || !penalties.empty())
+        ? sample_token(row.data(), V, temperature, top_p, rng, 0.0f, bias_tok, bias, top_k, min_p,
+                       penalties.empty() ? nullptr : &penalties)
+        : argmax_token(row.data(), V);
+    return res;
 }
 
 int32_t Dory2Model::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {

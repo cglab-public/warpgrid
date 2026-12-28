@@ -1563,6 +1563,7 @@ int main(int argc, char** argv) {
     bool max_slots_explicit = false;
     int dory2_num_loops = 0;
     int dory2_kv_mode = -1;
+    bool dory2_self_spec = false;
     bool auto_optimize = false;
     bool auto_dry_run = false;
     uint64_t auto_explicit_flags = 0;
@@ -1744,6 +1745,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-chunk" && i + 1 < argc) { max_chunk = std::stoi(argv[++i]); max_chunk_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxChunk); }
         else if (a == "--max-slots" && i + 1 < argc) { max_slots = std::stoi(argv[++i]); max_slots_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSlots); }
         else if (a == "--num-loops" && i + 1 < argc) { dory2_num_loops = std::stoi(argv[++i]); }
+        else if (a == "--self-spec") { dory2_self_spec = true; }
         else if (a == "--kv-cache-mode" && i + 1 < argc) {
             std::string m = argv[++i];
             if (m == "per_loop") dory2_kv_mode = 0;
@@ -3685,10 +3687,15 @@ int main(int argc, char** argv) {
             ink::Dory2Model dmodel;
             dmodel.default_loops_override = dory2_num_loops;
             dmodel.kv_mode_override = dory2_kv_mode;
+            dmodel.self_spec = dory2_self_spec;
+            if (dory2_self_spec) {
+                dmodel.draft_k = (draft_k > 0) ? std::clamp(draft_k, 1, 7) : 3;
+            }
             int d_max_seq = max_seq_explicit ? max_seq : 262144;
             int d_max_slots = max_slots_explicit ? max_slots : 4;
             int d_chunk = max_chunk_explicit ? max_chunk : 512;
             dmodel.load(model_dir, d_max_seq, d_chunk, d_max_slots);
+            if (no_prefix_cache) dmodel.num_snapshots = 0;
             tok.eos_id = dmodel.cfg.eos_token_id;
             tok.end_message_id = dmodel.cfg.eos_token_id;
             tok.set_extra_eos_ids(dmodel.cfg.eos_token_ids);

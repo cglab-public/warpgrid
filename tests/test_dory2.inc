@@ -388,3 +388,58 @@ static void test_dory2_http_num_loops_parsing_and_validation() {
     }
     EXPECT_TRUE(k1 != k4);
 }
+
+static void test_dory2_self_spec_checkpoint_rollback_ref() {
+    const int T = 5, M = 3, H = 2, HV = 4, K = 8, V = 4, CK = 4;
+    const int vdim = HV * V;
+    const int kdim = H * K;
+    const int C = M * vdim + (M + 1) * kdim;
+
+    std::vector<float> x_f(T * C), w_f(C * CK), b_f(T * M * HV), a_f(T * HV);
+    std::vector<float> A_log(HV), dt_bias(HV);
+    for (size_t i = 0; i < x_f.size(); ++i) x_f[i] = std::sin(0.031f * float(i + 1)) * 0.2f;
+    for (size_t i = 0; i < w_f.size(); ++i) w_f[i] = std::cos(0.023f * float(i + 1)) * 0.25f;
+    for (size_t i = 0; i < b_f.size(); ++i) b_f[i] = -0.1f + 0.07f * float(i % 7);
+    for (size_t i = 0; i < a_f.size(); ++i) a_f[i] = 0.08f * float(int(i % 5) - 2);
+    for (int i = 0; i < HV; ++i) {
+        A_log[i] = -0.35f + 0.05f * float(i);
+        dt_bias[i] = 0.15f;
+    }
+
+    for (int emitted = 1; emitted <= T; ++emitted) {
+        std::vector<float> cs_exact((CK - 1) * C, 0.0f);
+        std::vector<float> co_exact(emitted * C, 0.0f);
+        ink::dory2_causal_conv1d_silu_ref(x_f.data(), w_f.data(), cs_exact.data(), co_exact.data(), emitted, C, CK);
+        std::vector<float> ssm_exact(HV * V * K, 0.0f);
+        std::vector<float> out_exact(emitted * vdim, 0.0f);
+        for (int t = 0; t < emitted; ++t) {
+            ink::dory2_gdp_step_ref(
+                co_exact.data() + size_t(t) * C, b_f.data() + size_t(t) * M * HV,
+                a_f.data() + size_t(t) * HV, A_log.data(), dt_bias.data(),
+                ssm_exact.data(), out_exact.data() + size_t(t) * vdim, M, H, HV, K, V);
+        }
+
+        std::vector<float> cs_all((CK - 1) * C, 0.0f);
+        std::vector<std::vector<float>> cs_ckpts(T);
+        std::vector<float> co_all(T * C, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            ink::dory2_causal_conv1d_silu_ref(x_f.data() + size_t(t) * C, w_f.data(), cs_all.data(), co_all.data() + size_t(t) * C, 1, C, CK);
+            cs_ckpts[t] = cs_all;
+        }
+        std::vector<float> ssm_all(HV * V * K, 0.0f);
+        std::vector<std::vector<float>> ssm_ckpts(T);
+        std::vector<float> out_all(T * vdim, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            ink::dory2_gdp_step_ref(
+                co_all.data() + size_t(t) * C, b_f.data() + size_t(t) * M * HV,
+                a_f.data() + size_t(t) * HV, A_log.data(), dt_bias.data(),
+                ssm_all.data(), out_all.data() + size_t(t) * vdim, M, H, HV, K, V);
+            ssm_ckpts[t] = ssm_all;
+        }
+
+        const auto& cs_rolled = cs_ckpts[emitted - 1];
+        const auto& ssm_rolled = ssm_ckpts[emitted - 1];
+        for (size_t i = 0; i < cs_exact.size(); ++i) EXPECT_TRUE(std::fabs(cs_rolled[i] - cs_exact[i]) < 1e-6f);
+        for (size_t i = 0; i < ssm_exact.size(); ++i) EXPECT_TRUE(std::fabs(ssm_rolled[i] - ssm_exact[i]) < 1e-6f);
+    }
+}

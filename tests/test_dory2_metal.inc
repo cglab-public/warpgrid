@@ -18,6 +18,7 @@ struct Dory2GroupNormParams {
 struct Dory2LinearParams {
     uint32_t T, N, K, has_bias, apply_relu2, out_fp32;
     float scale2;
+    uint32_t out_stride, out_col_off, has_gate, add_residual;
 };
 
 inline void run_all() {
@@ -152,6 +153,116 @@ inline void run_all() {
             if (d > max_err) max_err = d;
         }
         EXPECT_TRUE(max_err < 2e-2f);
+    });
+
+    run_test("dory2_metal_mpp_prefill_and_fused_linear_parity", []() {
+        const uint32_t T = 37, N = 128, K = 128;
+        auto to_bf = [](const std::vector<float>& src) {
+            std::vector<uint16_t> dst(src.size());
+            for (size_t i = 0; i < src.size(); ++i) dst[i] = ink::dory2_f32_to_bf16(src[i]);
+            return dst;
+        };
+        std::vector<float> x_f(T * K), w_bf_f(N * K), gate_f(N), res_f(T * N);
+        for (size_t i = 0; i < x_f.size(); ++i) x_f[i] = ink::dory2_bf16_to_f32(ink::dory2_f32_to_bf16(std::sin(0.017f * float(i + 1)) * 0.5f));
+        for (size_t i = 0; i < w_bf_f.size(); ++i) w_bf_f[i] = ink::dory2_bf16_to_f32(ink::dory2_f32_to_bf16(std::cos(0.013f * float(i + 1)) * 0.4f));
+        for (uint32_t i = 0; i < N; ++i) gate_f[i] = ink::dory2_bf16_to_f32(ink::dory2_f32_to_bf16(0.5f + 0.003f * float(i)));
+        for (size_t i = 0; i < res_f.size(); ++i) res_f[i] = ink::dory2_bf16_to_f32(ink::dory2_f32_to_bf16(0.1f * std::sin(0.029f * float(i + 1))));
+
+        std::vector<uint8_t> mx_w(N * K), mx_s(N * (K / 32));
+        for (size_t i = 0; i < mx_w.size(); ++i) mx_w[i] = static_cast<uint8_t>(((i & 1u) << 7u) | (0x28u + (i * 7u) % 24u));
+        for (size_t i = 0; i < mx_s.size(); ++i) mx_s[i] = static_cast<uint8_t>(125 + (i % 3));
+        std::vector<float> mx_wf(N * K);
+        ink::dory2_dequant_mxfp8(mx_w.data(), mx_s.data(), mx_wf.data(), N, K);
+
+        std::vector<uint8_t> fp4_w(N * (K / 2)), fp4_s(N * (K / 16));
+        for (size_t i = 0; i < fp4_w.size(); ++i) fp4_w[i] = static_cast<uint8_t>((i * 53 + 7) & 0xFF);
+        for (size_t i = 0; i < fp4_s.size(); ++i) fp4_s[i] = static_cast<uint8_t>(0x34 + (i % 5));
+        const float sc2 = 0.25f;
+        std::vector<float> fp4_wf(N * K);
+        ink::dory2_dequant_nvfp4(fp4_w.data(), fp4_s.data(), sc2, fp4_wf.data(), N, K);
+
+        auto x_bf = to_bf(x_f), w_bf = to_bf(w_bf_f), g_bf = to_bf(gate_f), r_bf = to_bf(res_f);
+        id<MTLBuffer> bx = g_ctx.buf(x_bf.size() * 2); std::memcpy(bx.contents, x_bf.data(), x_bf.size() * 2);
+        id<MTLBuffer> bw_bf = g_ctx.buf(w_bf.size() * 2); std::memcpy(bw_bf.contents, w_bf.data(), w_bf.size() * 2);
+        id<MTLBuffer> bmx_w = g_ctx.buf(mx_w.size()); std::memcpy(bmx_w.contents, mx_w.data(), mx_w.size());
+        id<MTLBuffer> bmx_s = g_ctx.buf(mx_s.size()); std::memcpy(bmx_s.contents, mx_s.data(), mx_s.size());
+        id<MTLBuffer> bfp4_w = g_ctx.buf(fp4_w.size()); std::memcpy(bfp4_w.contents, fp4_w.data(), fp4_w.size());
+        id<MTLBuffer> bfp4_s = g_ctx.buf(fp4_s.size()); std::memcpy(bfp4_s.contents, fp4_s.data(), fp4_s.size());
+        id<MTLBuffer> bg = g_ctx.buf(g_bf.size() * 2); std::memcpy(bg.contents, g_bf.data(), g_bf.size() * 2);
+        id<MTLBuffer> by_bf = g_ctx.buf(T * N * 2); std::memcpy(by_bf.contents, r_bf.data(), r_bf.size() * 2);
+        id<MTLBuffer> by_mx = g_ctx.buf(T * N * 2);
+        id<MTLBuffer> by_fp4 = g_ctx.buf(T * N * 2);
+        id<MTLBuffer> bdum = g_ctx.buf(64);
+
+        id<MTLComputePipelineState> p_bf = g_ctx.pso("dory2_bf16_gemm_mpp");
+        id<MTLComputePipelineState> p_mx = g_ctx.pso("dory2_mxfp8_linear_mpp");
+        id<MTLComputePipelineState> p_fp4 = g_ctx.pso("dory2_nvfp4_linear_mpp");
+        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        Dory2LinearParams lp_bf{T, N, K, 0u, 0u, 0u, 1.0f, N, 0u, 1u, 1u};
+        [enc setComputePipelineState:p_bf];
+        [enc setBuffer:bx offset:0 atIndex:0];
+        [enc setBuffer:bw_bf offset:0 atIndex:1];
+        [enc setBuffer:bdum offset:0 atIndex:2];
+        [enc setBuffer:by_bf offset:0 atIndex:3];
+        [enc setBuffer:bdum offset:0 atIndex:4];
+        [enc setBytes:&lp_bf length:sizeof(lp_bf) atIndex:5];
+        [enc setBuffer:bg offset:0 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (T + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        Dory2LinearParams lp_mx{T, N, K, 0u, 0u, 0u, 1.0f, N, 0u, 0u, 0u};
+        [enc setComputePipelineState:p_mx];
+        [enc setBuffer:bx offset:0 atIndex:0];
+        [enc setBuffer:bmx_w offset:0 atIndex:1];
+        [enc setBuffer:bmx_s offset:0 atIndex:2];
+        [enc setBuffer:bdum offset:0 atIndex:3];
+        [enc setBuffer:by_mx offset:0 atIndex:4];
+        [enc setBuffer:bdum offset:0 atIndex:5];
+        [enc setBytes:&lp_mx length:sizeof(lp_mx) atIndex:6];
+        [enc setBuffer:bdum offset:0 atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (T + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        Dory2LinearParams lp_fp4{T, N, K, 0u, 1u, 0u, sc2, N, 0u, 0u, 0u};
+        [enc setComputePipelineState:p_fp4];
+        [enc setBuffer:bx offset:0 atIndex:0];
+        [enc setBuffer:bfp4_w offset:0 atIndex:1];
+        [enc setBuffer:bfp4_s offset:0 atIndex:2];
+        [enc setBuffer:bdum offset:0 atIndex:3];
+        [enc setBuffer:by_fp4 offset:0 atIndex:4];
+        [enc setBuffer:bdum offset:0 atIndex:5];
+        [enc setBytes:&lp_fp4 length:sizeof(lp_fp4) atIndex:6];
+        [enc setBuffer:bdum offset:0 atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (T + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc endEncoding];
+        EXPECT_TRUE(g_ctx.run_cb(cb));
+
+        const uint16_t* got_bf = (const uint16_t*)by_bf.contents;
+        const uint16_t* got_mx = (const uint16_t*)by_mx.contents;
+        const uint16_t* got_fp4 = (const uint16_t*)by_fp4.contents;
+        float err_bf = 0.0f, err_mx = 0.0f, err_fp4 = 0.0f;
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t n = 0; n < N; ++n) {
+                float a_bf = 0.0f, a_mx = 0.0f, a_fp4 = 0.0f;
+                for (uint32_t k = 0; k < K; ++k) {
+                    float xv = x_f[t * K + k];
+                    a_bf += xv * w_bf_f[n * K + k];
+                    a_mx += xv * mx_wf[n * K + k];
+                    a_fp4 += xv * fp4_wf[n * K + k];
+                }
+                float a_bf_q = ink::dory2_bf16_to_f32(ink::dory2_f32_to_bf16(a_bf));
+                float ref_bf = res_f[t * N + n] + a_bf_q * gate_f[n];
+                float ref_fp4 = std::max(a_fp4, 0.0f);
+                ref_fp4 *= ref_fp4;
+                err_bf = std::max(err_bf, std::fabs(ink::dory2_bf16_to_f32(got_bf[t * N + n]) - ref_bf));
+                err_mx = std::max(err_mx, std::fabs(ink::dory2_bf16_to_f32(got_mx[t * N + n]) - a_mx));
+                err_fp4 = std::max(err_fp4, std::fabs(ink::dory2_bf16_to_f32(got_fp4[t * N + n]) - ref_fp4));
+            }
+        }
+        EXPECT_TRUE(err_bf < 8e-2f);
+        EXPECT_TRUE(err_mx < 8e-2f);
+        EXPECT_TRUE(err_fp4 < 8e-2f);
     });
 }
 

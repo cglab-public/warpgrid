@@ -32,6 +32,10 @@ struct Dory2LinearParams {
     uint32_t apply_relu2;
     uint32_t out_fp32;
     float scale2;
+    uint32_t out_stride;
+    uint32_t out_col_off;
+    uint32_t has_gate;
+    uint32_t add_residual;
 };
 
 struct Dory2NormParams {
@@ -140,8 +144,7 @@ struct MetalLayer {
 
 struct SlotCache {
     int num_loops = 4;
-    std::vector<id<MTLBuffer>> k_cache;
-    std::vector<id<MTLBuffer>> v_cache;
+    id<MTLBuffer> block_table = nil;
     std::vector<id<MTLBuffer>> conv_state;
     std::vector<id<MTLBuffer>> ssm_state;
 };
@@ -152,11 +155,16 @@ struct SnapshotState {
     std::vector<std::vector<uint8_t>> ssm_bytes;
 };
 
-id<MTLBuffer> make_buffer(id<MTLDevice> dev, size_t bytes) {
+id<MTLBuffer> make_buffer_uninit(id<MTLDevice> dev, size_t bytes) {
     size_t sz = std::max<size_t>(bytes, 16);
     id<MTLBuffer> buf = [dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
     if (!buf) throw std::runtime_error("Metal buffer allocation failed (" + std::to_string(sz) + " bytes)");
-    std::memset([buf contents], 0, sz);
+    return buf;
+}
+
+id<MTLBuffer> make_buffer(id<MTLDevice> dev, size_t bytes) {
+    id<MTLBuffer> buf = make_buffer_uninit(dev, bytes);
+    std::memset([buf contents], 0, [buf length]);
     return buf;
 }
 
@@ -297,13 +305,18 @@ struct Dory2Model::Impl {
     id<MTLLibrary> library = nil;
 
     id<MTLComputePipelineState> p_embed = nil;
+    id<MTLComputePipelineState> p_copy2 = nil;
+    id<MTLComputePipelineState> p_add_copy = nil;
     id<MTLComputePipelineState> p_argmax = nil;
     id<MTLComputePipelineState> p_bf16_gemv_t1 = nil;
     id<MTLComputePipelineState> p_bf16_gemm = nil;
+    id<MTLComputePipelineState> p_bf16_gemm_mpp = nil;
     id<MTLComputePipelineState> p_mxfp8_gemv_t1 = nil;
     id<MTLComputePipelineState> p_mxfp8_linear = nil;
+    id<MTLComputePipelineState> p_mxfp8_linear_mpp = nil;
     id<MTLComputePipelineState> p_nvfp4_gemv_t1 = nil;
     id<MTLComputePipelineState> p_nvfp4_linear = nil;
+    id<MTLComputePipelineState> p_nvfp4_linear_mpp = nil;
     id<MTLComputePipelineState> p_rmsnorm = nil;
     id<MTLComputePipelineState> p_rmsnorm_film = nil;
     id<MTLComputePipelineState> p_seam_entry = nil;
@@ -313,10 +326,13 @@ struct Dory2Model::Impl {
     id<MTLComputePipelineState> p_add = nil;
     id<MTLComputePipelineState> p_concat_vkq = nil;
     id<MTLComputePipelineState> p_conv1d_silu = nil;
+    id<MTLComputePipelineState> p_conv1d_silu_ckpt = nil;
     id<MTLComputePipelineState> p_gdp_rec = nil;
+    id<MTLComputePipelineState> p_gdp_rec_ckpt = nil;
     id<MTLComputePipelineState> p_gdp_norm = nil;
     id<MTLComputePipelineState> p_kv_write = nil;
     id<MTLComputePipelineState> p_gqa_attn = nil;
+    id<MTLComputePipelineState> p_gqa_attn_prefill_mpp = nil;
 
     id<MTLBuffer> embed_w = nil;
     id<MTLBuffer> norm_f_w = nil;
@@ -331,8 +347,22 @@ struct Dory2Model::Impl {
     std::vector<id<MTLBuffer>> seam_exit_gate;
 
     std::vector<MetalLayer> layers;
+    std::vector<id<MTLBuffer>> k_pool;
+    std::vector<id<MTLBuffer>> v_pool;
     std::vector<SlotCache> slots;
     std::vector<SnapshotState> snapshots;
+
+    static constexpr int kMaxSelfSpecDraft = 7;
+    std::vector<id<MTLBuffer>> draft_backup_conv;
+    std::vector<id<MTLBuffer>> draft_backup_ssm;
+    std::vector<id<MTLBuffer>> verify_conv_ckpt;
+    std::vector<id<MTLBuffer>> verify_ssm_ckpt;
+    id<MTLBuffer> verify_logits_buf = nil;
+    id<MTLBuffer> verify_out_ids_buf = nil;
+    size_t conv_state_bytes = 0;
+    size_t ssm_state_bytes = 0;
+    int last_verify_T = 0;
+    int last_verify_K = 0;
 
     id<MTLBuffer> dummy_buf = nil;
     id<MTLBuffer> ids_buf = nil;
@@ -361,6 +391,15 @@ struct Dory2Model::Impl {
     id<MTLBuffer> gdp_norm_buf = nil;
     id<MTLBuffer> logits_buf = nil;
 
+    id<MTLComputePipelineState> make_optional_pso(const char* name) {
+        NSString* ns = [NSString stringWithUTF8String:name];
+        id<MTLFunction> fn = [library newFunctionWithName:ns];
+        if (!fn) return nil;
+        NSError* err = nil;
+        id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
+        return pso;
+    }
+
     id<MTLComputePipelineState> make_pso(const char* name) {
         NSString* ns = [NSString stringWithUTF8String:name];
         id<MTLFunction> fn = [library newFunctionWithName:ns];
@@ -378,7 +417,9 @@ struct Dory2Model::Impl {
         id<MTLComputeCommandEncoder> enc,
         id<MTLBuffer> x, const MetalLinear& w,
         id<MTLBuffer> y_bf, id<MTLBuffer> y_f32,
-        int T, bool apply_relu2 = false, bool out_fp32 = false) {
+        int T, bool apply_relu2 = false, bool out_fp32 = false,
+        uint32_t out_stride = 0u, uint32_t out_col_off = 0u,
+        id<MTLBuffer> gate = nil, bool add_residual = false) {
         Dory2LinearParams p{};
         p.T = static_cast<uint32_t>(T);
         p.N = static_cast<uint32_t>(w.rows);
@@ -387,9 +428,15 @@ struct Dory2Model::Impl {
         p.apply_relu2 = apply_relu2 ? 1u : 0u;
         p.out_fp32 = out_fp32 ? 1u : 0u;
         p.scale2 = w.scale2;
+        p.out_stride = (out_stride != 0u) ? out_stride : static_cast<uint32_t>(w.rows);
+        p.out_col_off = out_col_off;
+        p.has_gate = (gate != nil) ? 1u : 0u;
+        p.add_residual = add_residual ? 1u : 0u;
         id<MTLBuffer> bias = (w.bias != nil) ? w.bias : dummy_buf;
+        id<MTLBuffer> gbuf = (gate != nil) ? gate : dummy_buf;
         id<MTLBuffer> yb = (y_bf != nil) ? y_bf : dummy_buf;
         id<MTLBuffer> yf = (y_f32 != nil) ? y_f32 : dummy_buf;
+        const bool use_mpp = (T >= 16) && ((w.cols & 63) == 0);
 
         if (w.fmt == Dory2WeightFormat::Bf16) {
             if (T == 1) {
@@ -400,8 +447,23 @@ struct Dory2Model::Impl {
                 [enc setBuffer:yb offset:0 atIndex:3];
                 [enc setBuffer:yf offset:0 atIndex:4];
                 [enc setBytes:&p length:sizeof(p) atIndex:5];
-                NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + 15u) / 16u;
-                [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setBuffer:gbuf offset:0 atIndex:6];
+                NSUInteger tptg = (w.rows <= 512) ? 32u : 128u;
+                NSUInteger rows_per_tg = (tptg >> 5u) * 2u;
+                NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + rows_per_tg - 1u) / rows_per_tg;
+                [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1) threadsPerThreadgroup:MTLSizeMake(tptg, 1, 1)];
+            } else if (use_mpp && p_bf16_gemm_mpp != nil) {
+                [enc setComputePipelineState:p_bf16_gemm_mpp];
+                [enc setBuffer:x offset:0 atIndex:0];
+                [enc setBuffer:w.weight offset:0 atIndex:1];
+                [enc setBuffer:bias offset:0 atIndex:2];
+                [enc setBuffer:yb offset:0 atIndex:3];
+                [enc setBuffer:yf offset:0 atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                [enc setBuffer:gbuf offset:0 atIndex:6];
+                NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + 63u) / 64u;
+                NSUInteger tg_y = (static_cast<NSUInteger>(T) + 31u) / 32u;
+                [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:p_bf16_gemm];
                 [enc setBuffer:x offset:0 atIndex:0];
@@ -410,6 +472,7 @@ struct Dory2Model::Impl {
                 [enc setBuffer:yb offset:0 atIndex:3];
                 [enc setBuffer:yf offset:0 atIndex:4];
                 [enc setBytes:&p length:sizeof(p) atIndex:5];
+                [enc setBuffer:gbuf offset:0 atIndex:6];
                 NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + 3u) / 4u;
                 NSUInteger tg_y = (static_cast<NSUInteger>(T) + 3u) / 4u;
                 [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -424,8 +487,24 @@ struct Dory2Model::Impl {
                 [enc setBuffer:yb offset:0 atIndex:4];
                 [enc setBuffer:yf offset:0 atIndex:5];
                 [enc setBytes:&p length:sizeof(p) atIndex:6];
-                NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + 15u) / 16u;
-                [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setBuffer:gbuf offset:0 atIndex:7];
+                NSUInteger tptg = (w.rows <= 512) ? 32u : 128u;
+                NSUInteger rows_per_tg = (tptg >> 5u) * 2u;
+                NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + rows_per_tg - 1u) / rows_per_tg;
+                [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1) threadsPerThreadgroup:MTLSizeMake(tptg, 1, 1)];
+            } else if (use_mpp && p_mxfp8_linear_mpp != nil) {
+                [enc setComputePipelineState:p_mxfp8_linear_mpp];
+                [enc setBuffer:x offset:0 atIndex:0];
+                [enc setBuffer:w.weight offset:0 atIndex:1];
+                [enc setBuffer:w.scale offset:0 atIndex:2];
+                [enc setBuffer:bias offset:0 atIndex:3];
+                [enc setBuffer:yb offset:0 atIndex:4];
+                [enc setBuffer:yf offset:0 atIndex:5];
+                [enc setBytes:&p length:sizeof(p) atIndex:6];
+                [enc setBuffer:gbuf offset:0 atIndex:7];
+                NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + 63u) / 64u;
+                NSUInteger tg_y = (static_cast<NSUInteger>(T) + 31u) / 32u;
+                [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:p_mxfp8_linear];
                 [enc setBuffer:x offset:0 atIndex:0];
@@ -435,6 +514,7 @@ struct Dory2Model::Impl {
                 [enc setBuffer:yb offset:0 atIndex:4];
                 [enc setBuffer:yf offset:0 atIndex:5];
                 [enc setBytes:&p length:sizeof(p) atIndex:6];
+                [enc setBuffer:gbuf offset:0 atIndex:7];
                 NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + 3u) / 4u;
                 NSUInteger tg_y = (static_cast<NSUInteger>(T) + 3u) / 4u;
                 [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -449,8 +529,24 @@ struct Dory2Model::Impl {
                 [enc setBuffer:yb offset:0 atIndex:4];
                 [enc setBuffer:yf offset:0 atIndex:5];
                 [enc setBytes:&p length:sizeof(p) atIndex:6];
-                NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + 15u) / 16u;
-                [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setBuffer:gbuf offset:0 atIndex:7];
+                NSUInteger tptg = (w.rows <= 512) ? 32u : 128u;
+                NSUInteger rows_per_tg = (tptg >> 5u) * 2u;
+                NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + rows_per_tg - 1u) / rows_per_tg;
+                [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1) threadsPerThreadgroup:MTLSizeMake(tptg, 1, 1)];
+            } else if (use_mpp && p_nvfp4_linear_mpp != nil) {
+                [enc setComputePipelineState:p_nvfp4_linear_mpp];
+                [enc setBuffer:x offset:0 atIndex:0];
+                [enc setBuffer:w.weight offset:0 atIndex:1];
+                [enc setBuffer:w.scale offset:0 atIndex:2];
+                [enc setBuffer:bias offset:0 atIndex:3];
+                [enc setBuffer:yb offset:0 atIndex:4];
+                [enc setBuffer:yf offset:0 atIndex:5];
+                [enc setBytes:&p length:sizeof(p) atIndex:6];
+                [enc setBuffer:gbuf offset:0 atIndex:7];
+                NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + 63u) / 64u;
+                NSUInteger tg_y = (static_cast<NSUInteger>(T) + 31u) / 32u;
+                [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:p_nvfp4_linear];
                 [enc setBuffer:x offset:0 atIndex:0];
@@ -460,6 +556,7 @@ struct Dory2Model::Impl {
                 [enc setBuffer:yb offset:0 atIndex:4];
                 [enc setBuffer:yf offset:0 atIndex:5];
                 [enc setBytes:&p length:sizeof(p) atIndex:6];
+                [enc setBuffer:gbuf offset:0 atIndex:7];
                 NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + 3u) / 4u;
                 NSUInteger tg_y = (static_cast<NSUInteger>(T) + 3u) / 4u;
                 [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -481,7 +578,8 @@ struct Dory2Model::Impl {
     void encode_layer(
         id<MTLComputeCommandEncoder> enc, const Dory2Config& cfg,
         int layer_idx, int loop_idx, int cond_row,
-        id<MTLBuffer> x_buf, int T, int start_pos, int slot_id, int max_seq_len) {
+        id<MTLBuffer> x_buf, int T, int start_pos, int slot_id, int max_seq_len,
+        bool save_ckpt = false) {
         const MetalLayer& ly = layers[static_cast<size_t>(layer_idx)];
         const int H = cfg.hidden_size;
 
@@ -497,16 +595,10 @@ struct Dory2Model::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(T), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             if (cfg.loop_adapter_rank > 0) {
-                encode_linear(enc, norm_buf, ly.adapter_down, adapter_buf, nil, T);
-                Dory2ElemParams ep{static_cast<uint32_t>(T), static_cast<uint32_t>(cfg.loop_adapter_rank)};
-                [enc setComputePipelineState:p_mul_vec];
-                [enc setBuffer:adapter_buf offset:0 atIndex:0];
-                [enc setBuffer:ly.cond_adapter_gate[static_cast<size_t>(cond_row)] offset:0 atIndex:1];
-                [enc setBytes:&ep length:sizeof(ep) atIndex:2];
-                [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(cfg.loop_adapter_rank), static_cast<NSUInteger>(T), 1)
-                     threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(256, static_cast<NSUInteger>(cfg.loop_adapter_rank)), 1, 1)];
-                encode_linear(enc, adapter_buf, ly.adapter_up, branch_buf, nil, T);
-                encode_add(enc, norm_buf, branch_buf, norm_buf, T, H);
+                encode_linear(enc, norm_buf, ly.adapter_down, adapter_buf, nil, T, false, false,
+                              0u, 0u, ly.cond_adapter_gate[static_cast<size_t>(cond_row)], false);
+                encode_linear(enc, adapter_buf, ly.adapter_up, norm_buf, nil, T, false, false,
+                              0u, 0u, nil, true);
             }
         } else {
             Dory2NormParams np{static_cast<uint32_t>(T), static_cast<uint32_t>(H), cfg.rms_norm_eps};
@@ -518,16 +610,19 @@ struct Dory2Model::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(T), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
 
+        id<MTLBuffer> res_gate = (ly.has_cond && cond_row >= 0) ? ly.cond_gate[static_cast<size_t>(cond_row)] : nil;
+
         if (ly.kind == Dory2LayerType::Mlp) {
             encode_linear(enc, norm_buf, ly.up_proj, mlp_up_buf, nil, T, true, false);
-            encode_linear(enc, mlp_up_buf, ly.down_proj, branch_buf, nil, T);
+            encode_linear(enc, mlp_up_buf, ly.down_proj, x_buf, nil, T, false, false, 0u, 0u, res_gate, true);
         } else if (ly.kind == Dory2LayerType::FullAttention) {
             encode_linear(enc, norm_buf, ly.q_proj, attn_q_buf, nil, T);
             encode_linear(enc, norm_buf, ly.k_proj, attn_k_buf, nil, T);
             encode_linear(enc, norm_buf, ly.v_proj, attn_v_buf, nil, T);
             const int cidx = cfg.attn_cache_index(layer_idx, loop_idx);
-            id<MTLBuffer> kc = slots[static_cast<size_t>(slot_id)].k_cache[static_cast<size_t>(cidx)];
-            id<MTLBuffer> vc = slots[static_cast<size_t>(slot_id)].v_cache[static_cast<size_t>(cidx)];
+            id<MTLBuffer> kc = k_pool[static_cast<size_t>(cidx)];
+            id<MTLBuffer> vc = v_pool[static_cast<size_t>(cidx)];
+            id<MTLBuffer> bt = slots[static_cast<size_t>(slot_id)].block_table;
 
             Dory2KvWriteParams kp{};
             kp.T = static_cast<uint32_t>(T);
@@ -542,7 +637,7 @@ struct Dory2Model::Impl {
             [enc setBuffer:attn_v_buf offset:0 atIndex:1];
             [enc setBuffer:kc offset:0 atIndex:2];
             [enc setBuffer:vc offset:0 atIndex:3];
-            [enc setBuffer:dummy_buf offset:0 atIndex:4];
+            [enc setBuffer:bt offset:0 atIndex:4];
             [enc setBuffer:dummy_buf offset:0 atIndex:5];
             [enc setBytes:&kp length:sizeof(kp) atIndex:6];
             [enc dispatchThreads:MTLSizeMake(kv_dim, static_cast<NSUInteger>(T), 1)
@@ -557,40 +652,43 @@ struct Dory2Model::Impl {
             ap.max_seq = static_cast<uint32_t>(max_seq_len);
             ap.scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
             ap.is_batch = 0u;
-            [enc setComputePipelineState:p_gqa_attn];
-            [enc setBuffer:attn_q_buf offset:0 atIndex:0];
-            [enc setBuffer:kc offset:0 atIndex:1];
-            [enc setBuffer:vc offset:0 atIndex:2];
-            [enc setBuffer:attn_o_buf offset:0 atIndex:3];
-            [enc setBuffer:dummy_buf offset:0 atIndex:4];
-            [enc setBuffer:dummy_buf offset:0 atIndex:5];
-            [enc setBytes:&ap length:sizeof(ap) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(ap.n_q_heads, static_cast<NSUInteger>(T), 1)
-                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            if (T >= 16 && cfg.head_dim == 128 && p_gqa_attn_prefill_mpp != nil) {
+                [enc setComputePipelineState:p_gqa_attn_prefill_mpp];
+                [enc setBuffer:attn_q_buf offset:0 atIndex:0];
+                [enc setBuffer:kc offset:0 atIndex:1];
+                [enc setBuffer:vc offset:0 atIndex:2];
+                [enc setBuffer:attn_o_buf offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc setBuffer:bt offset:0 atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(ap.n_q_heads, (static_cast<NSUInteger>(T) + 31u) / 32u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:p_gqa_attn];
+                [enc setBuffer:attn_q_buf offset:0 atIndex:0];
+                [enc setBuffer:kc offset:0 atIndex:1];
+                [enc setBuffer:vc offset:0 atIndex:2];
+                [enc setBuffer:attn_o_buf offset:0 atIndex:3];
+                [enc setBuffer:bt offset:0 atIndex:4];
+                [enc setBuffer:dummy_buf offset:0 atIndex:5];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(ap.n_q_heads, static_cast<NSUInteger>(T), 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
 
-            encode_linear(enc, attn_o_buf, ly.o_proj, branch_buf, nil, T);
+            encode_linear(enc, attn_o_buf, ly.o_proj, x_buf, nil, T, false, false, 0u, 0u, res_gate, true);
         } else {
-            encode_linear(enc, norm_buf, ly.z_proj, gdp_z_buf, nil, T);
-            encode_linear(enc, norm_buf, ly.v_proj, gdp_v_buf, nil, T);
-            encode_linear(enc, norm_buf, ly.k_proj, gdp_k_buf, nil, T);
-            encode_linear(enc, norm_buf, ly.q_proj, gdp_q_buf, nil, T);
-            encode_linear(enc, norm_buf, ly.b_proj, gdp_b_buf, nil, T);
-            encode_linear(enc, norm_buf, ly.a_proj, gdp_a_buf, nil, T);
-
             const int m = cfg.linear_num_householder;
             const uint32_t v_dim = static_cast<uint32_t>(m * cfg.value_dim());
             const uint32_t k_dim = static_cast<uint32_t>(m * cfg.key_dim());
             const uint32_t q_dim = static_cast<uint32_t>(cfg.key_dim());
             const uint32_t c_dim = v_dim + k_dim + q_dim;
-            Dory2ConcatParams cp{static_cast<uint32_t>(T), v_dim, k_dim, q_dim};
-            [enc setComputePipelineState:p_concat_vkq];
-            [enc setBuffer:gdp_v_buf offset:0 atIndex:0];
-            [enc setBuffer:gdp_k_buf offset:0 atIndex:1];
-            [enc setBuffer:gdp_q_buf offset:0 atIndex:2];
-            [enc setBuffer:gdp_mixed_buf offset:0 atIndex:3];
-            [enc setBytes:&cp length:sizeof(cp) atIndex:4];
-            [enc dispatchThreads:MTLSizeMake(c_dim, static_cast<NSUInteger>(T), 1)
-                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            encode_linear(enc, norm_buf, ly.z_proj, gdp_z_buf, nil, T);
+            encode_linear(enc, norm_buf, ly.v_proj, gdp_mixed_buf, nil, T, false, false, c_dim, 0u);
+            encode_linear(enc, norm_buf, ly.k_proj, gdp_mixed_buf, nil, T, false, false, c_dim, v_dim);
+            encode_linear(enc, norm_buf, ly.q_proj, gdp_mixed_buf, nil, T, false, false, c_dim, v_dim + k_dim);
+            encode_linear(enc, norm_buf, ly.b_proj, gdp_b_buf, nil, T);
+            encode_linear(enc, norm_buf, ly.a_proj, gdp_a_buf, nil, T);
 
             const int cidx = cfg.linear_cache_index(layer_idx, loop_idx);
             id<MTLBuffer> cst = slots[static_cast<size_t>(slot_id)].conv_state[static_cast<size_t>(cidx)];
@@ -602,14 +700,25 @@ struct Dory2Model::Impl {
             conv_p.K = static_cast<uint32_t>(cfg.linear_conv_kernel_dim);
             conv_p.is_batch = 0u;
             conv_p.slot_stride = 0u;
-            [enc setComputePipelineState:p_conv1d_silu];
-            [enc setBuffer:gdp_mixed_buf offset:0 atIndex:0];
-            [enc setBuffer:ly.conv1d_w offset:0 atIndex:1];
-            [enc setBuffer:cst offset:0 atIndex:2];
-            [enc setBuffer:gdp_conv_buf offset:0 atIndex:3];
-            [enc setBuffer:dummy_buf offset:0 atIndex:4];
-            [enc setBytes:&conv_p length:sizeof(conv_p) atIndex:5];
-            [enc dispatchThreads:MTLSizeMake(c_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (save_ckpt && T > 1) {
+                [enc setComputePipelineState:p_conv1d_silu_ckpt];
+                [enc setBuffer:gdp_mixed_buf offset:0 atIndex:0];
+                [enc setBuffer:ly.conv1d_w offset:0 atIndex:1];
+                [enc setBuffer:cst offset:0 atIndex:2];
+                [enc setBuffer:gdp_conv_buf offset:0 atIndex:3];
+                [enc setBuffer:verify_conv_ckpt[static_cast<size_t>(cidx)] offset:0 atIndex:4];
+                [enc setBytes:&conv_p length:sizeof(conv_p) atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(c_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:p_conv1d_silu];
+                [enc setBuffer:gdp_mixed_buf offset:0 atIndex:0];
+                [enc setBuffer:ly.conv1d_w offset:0 atIndex:1];
+                [enc setBuffer:cst offset:0 atIndex:2];
+                [enc setBuffer:gdp_conv_buf offset:0 atIndex:3];
+                [enc setBuffer:dummy_buf offset:0 atIndex:4];
+                [enc setBytes:&conv_p length:sizeof(conv_p) atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(c_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
 
             Dory2GdpParams gp{};
             gp.T = static_cast<uint32_t>(T);
@@ -620,17 +729,31 @@ struct Dory2Model::Impl {
             gp.V = static_cast<uint32_t>(cfg.linear_value_head_dim);
             gp.is_batch = 0u;
             gp.slot_stride = 0u;
-            [enc setComputePipelineState:p_gdp_rec];
-            [enc setBuffer:gdp_conv_buf offset:0 atIndex:0];
-            [enc setBuffer:gdp_b_buf offset:0 atIndex:1];
-            [enc setBuffer:gdp_a_buf offset:0 atIndex:2];
-            [enc setBuffer:ly.A_log offset:0 atIndex:3];
-            [enc setBuffer:ly.dt_bias offset:0 atIndex:4];
-            [enc setBuffer:sst offset:0 atIndex:5];
-            [enc setBuffer:gdp_core_buf offset:0 atIndex:6];
-            [enc setBuffer:dummy_buf offset:0 atIndex:7];
-            [enc setBytes:&gp length:sizeof(gp) atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(gp.HV, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (save_ckpt && T > 1) {
+                [enc setComputePipelineState:p_gdp_rec_ckpt];
+                [enc setBuffer:gdp_conv_buf offset:0 atIndex:0];
+                [enc setBuffer:gdp_b_buf offset:0 atIndex:1];
+                [enc setBuffer:gdp_a_buf offset:0 atIndex:2];
+                [enc setBuffer:ly.A_log offset:0 atIndex:3];
+                [enc setBuffer:ly.dt_bias offset:0 atIndex:4];
+                [enc setBuffer:sst offset:0 atIndex:5];
+                [enc setBuffer:gdp_core_buf offset:0 atIndex:6];
+                [enc setBuffer:verify_ssm_ckpt[static_cast<size_t>(cidx)] offset:0 atIndex:7];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(gp.HV, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:p_gdp_rec];
+                [enc setBuffer:gdp_conv_buf offset:0 atIndex:0];
+                [enc setBuffer:gdp_b_buf offset:0 atIndex:1];
+                [enc setBuffer:gdp_a_buf offset:0 atIndex:2];
+                [enc setBuffer:ly.A_log offset:0 atIndex:3];
+                [enc setBuffer:ly.dt_bias offset:0 atIndex:4];
+                [enc setBuffer:sst offset:0 atIndex:5];
+                [enc setBuffer:gdp_core_buf offset:0 atIndex:6];
+                [enc setBuffer:dummy_buf offset:0 atIndex:7];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(gp.HV, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
 
             Dory2GroupNormParams gnp{};
             gnp.T = static_cast<uint32_t>(T);
@@ -646,20 +769,109 @@ struct Dory2Model::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(gnp.D / gnp.group_size, static_cast<NSUInteger>(T), 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            encode_linear(enc, gdp_norm_buf, ly.out_proj, branch_buf, nil, T);
+            encode_linear(enc, gdp_norm_buf, ly.out_proj, x_buf, nil, T, false, false, 0u, 0u, res_gate, true);
+        }
+    }
+
+    void encode_forward_pass(
+        id<MTLComputeCommandEncoder> enc,
+        const Dory2Config& cfg, id<MTLBuffer> ids_src, size_t ids_off,
+        int T, int start_pos, int slot_id, int max_seq_len, int K_loops,
+        bool compute_logits, bool compute_argmax, bool all_rows, bool save_ckpt,
+        id<MTLBuffer> logits_dst, id<MTLBuffer> argmax_dst, size_t argmax_off) {
+        const int H = cfg.hidden_size;
+        Dory2ElemParams ep{static_cast<uint32_t>(T), static_cast<uint32_t>(H)};
+        [enc setComputePipelineState:p_embed];
+        [enc setBuffer:ids_src offset:ids_off atIndex:0];
+        [enc setBuffer:embed_w offset:0 atIndex:1];
+        [enc setBuffer:h_buf offset:0 atIndex:2];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(H), static_cast<NSUInteger>(T), 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        for (int i = 0; i < cfg.n_input_layers; ++i) {
+            encode_layer(enc, cfg, i, 0, -1, h_buf, T, start_pos, slot_id, max_seq_len, save_ckpt);
         }
 
-        if (ly.has_cond && cond_row >= 0) {
-            Dory2ElemParams ep{static_cast<uint32_t>(T), static_cast<uint32_t>(H)};
-            [enc setComputePipelineState:p_gated_res_add];
-            [enc setBuffer:x_buf offset:0 atIndex:0];
-            [enc setBuffer:branch_buf offset:0 atIndex:1];
-            [enc setBuffer:ly.cond_gate[static_cast<size_t>(cond_row)] offset:0 atIndex:2];
-            [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+        [enc setComputePipelineState:p_copy2];
+        [enc setBuffer:h_buf offset:0 atIndex:0];
+        [enc setBuffer:input_h_buf offset:0 atIndex:1];
+        [enc setBuffer:state_buf offset:0 atIndex:2];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(H), static_cast<NSUInteger>(T), 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        const int K = std::clamp(K_loops, 1, cfg.n_recurrent_loops);
+        for (int loop = 0; loop < K; ++loop) {
+            const int row = dory2_loop_table_row(K, loop);
+            if (loop == 0) {
+                [enc setComputePipelineState:p_add_copy];
+                [enc setBuffer:state_buf offset:0 atIndex:0];
+                [enc setBuffer:input_h_buf offset:0 atIndex:1];
+                [enc setBuffer:loop_in_buf offset:0 atIndex:2];
+                [enc setBuffer:h_buf offset:0 atIndex:3];
+                [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(H), static_cast<NSUInteger>(T), 1)
+                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                encode_add(enc, state_buf, input_h_buf, loop_in_buf, T, H);
+                Dory2NormParams np{static_cast<uint32_t>(T), static_cast<uint32_t>(H), cfg.rms_norm_eps};
+                [enc setComputePipelineState:p_seam_entry];
+                [enc setBuffer:loop_in_buf offset:0 atIndex:0];
+                [enc setBuffer:input_h_buf offset:0 atIndex:1];
+                [enc setBuffer:seam_entry_norm_w offset:0 atIndex:2];
+                [enc setBuffer:seam_entry_scale[static_cast<size_t>(row)] offset:0 atIndex:3];
+                [enc setBuffer:seam_entry_shift[static_cast<size_t>(row)] offset:0 atIndex:4];
+                [enc setBuffer:seam_input_mix[static_cast<size_t>(row)] offset:0 atIndex:5];
+                [enc setBuffer:h_buf offset:0 atIndex:6];
+                [enc setBytes:&np length:sizeof(np) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(T), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            for (int i = cfg.n_input_layers; i < cfg.n_input_layers + cfg.n_recurrent_layers; ++i) {
+                encode_layer(enc, cfg, i, loop, row, h_buf, T, start_pos, slot_id, max_seq_len, save_ckpt);
+            }
+
+            encode_linear(enc, loop_in_buf, state_update_proj, branch_buf, nil, T);
+            Dory2ElemParams sp{static_cast<uint32_t>(T), static_cast<uint32_t>(H)};
+            [enc setComputePipelineState:p_state_update_exit];
+            [enc setBuffer:state_buf offset:0 atIndex:0];
+            [enc setBuffer:h_buf offset:0 atIndex:1];
+            [enc setBuffer:branch_buf offset:0 atIndex:2];
+            [enc setBuffer:state_update_alpha offset:0 atIndex:3];
+            [enc setBuffer:seam_exit_gate[static_cast<size_t>(row)] offset:0 atIndex:4];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:5];
             [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(H), static_cast<NSUInteger>(T), 1)
-                 threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(256, static_cast<NSUInteger>(H)), 1, 1)];
-        } else {
-            encode_add(enc, x_buf, branch_buf, x_buf, T, H);
+                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        const int out_row = dory2_loop_table_row(K, K);
+        for (int i = cfg.n_input_layers + cfg.n_recurrent_layers; i < cfg.num_hidden_layers; ++i) {
+            encode_layer(enc, cfg, i, 0, out_row, state_buf, T, start_pos, slot_id, max_seq_len, save_ckpt);
+        }
+
+        if (compute_logits || compute_argmax) {
+            const int n_out = all_rows ? T : 1;
+            const size_t state_off = all_rows ? 0u : (static_cast<size_t>(T - 1) * H * sizeof(uint16_t));
+            Dory2NormParams np{static_cast<uint32_t>(n_out), static_cast<uint32_t>(H), cfg.rms_norm_eps};
+            [enc setComputePipelineState:p_rmsnorm];
+            [enc setBuffer:state_buf offset:state_off atIndex:0];
+            [enc setBuffer:norm_f_w offset:0 atIndex:1];
+            [enc setBuffer:norm_buf offset:0 atIndex:2];
+            [enc setBytes:&np length:sizeof(np) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_out), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            encode_linear(enc, norm_buf, lm_head, nil, logits_dst, n_out, false, true);
+
+            if (compute_argmax) {
+                Dory2ElemParams ap{static_cast<uint32_t>(n_out), static_cast<uint32_t>(cfg.vocab_size)};
+                [enc setComputePipelineState:p_argmax];
+                [enc setBuffer:logits_dst offset:0 atIndex:0];
+                [enc setBuffer:argmax_dst offset:argmax_off atIndex:1];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_out), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
         }
     }
 
@@ -670,98 +882,9 @@ struct Dory2Model::Impl {
             std::memcpy([ids_buf contents], h_tokens, static_cast<size_t>(T) * sizeof(int32_t));
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
-            const int H = cfg.hidden_size;
-            Dory2ElemParams ep{static_cast<uint32_t>(T), static_cast<uint32_t>(H)};
-            [enc setComputePipelineState:p_embed];
-            [enc setBuffer:ids_buf offset:0 atIndex:0];
-            [enc setBuffer:embed_w offset:0 atIndex:1];
-            [enc setBuffer:h_buf offset:0 atIndex:2];
-            [enc setBytes:&ep length:sizeof(ep) atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(H), static_cast<NSUInteger>(T), 1)
-                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            for (int i = 0; i < cfg.n_input_layers; ++i) {
-                encode_layer(enc, cfg, i, 0, -1, h_buf, T, start_pos, slot_id, max_seq_len);
-            }
-
-            [enc endEncoding];
-            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-            const size_t h_bytes = static_cast<size_t>(T) * H * sizeof(uint16_t);
-            [blit copyFromBuffer:h_buf sourceOffset:0 toBuffer:input_h_buf destinationOffset:0 size:h_bytes];
-            [blit copyFromBuffer:h_buf sourceOffset:0 toBuffer:state_buf destinationOffset:0 size:h_bytes];
-            [blit endEncoding];
-            enc = [cb computeCommandEncoder];
-
-            const int K = std::clamp(slots[static_cast<size_t>(slot_id)].num_loops, 1, cfg.n_recurrent_loops);
-            for (int loop = 0; loop < K; ++loop) {
-                const int row = dory2_loop_table_row(K, loop);
-                encode_add(enc, state_buf, input_h_buf, loop_in_buf, T, H);
-                if (loop == 0) {
-                    [enc endEncoding];
-                    id<MTLBlitCommandEncoder> b2 = [cb blitCommandEncoder];
-                    [b2 copyFromBuffer:loop_in_buf sourceOffset:0 toBuffer:h_buf destinationOffset:0 size:h_bytes];
-                    [b2 endEncoding];
-                    enc = [cb computeCommandEncoder];
-                } else {
-                    Dory2NormParams np{static_cast<uint32_t>(T), static_cast<uint32_t>(H), cfg.rms_norm_eps};
-                    [enc setComputePipelineState:p_seam_entry];
-                    [enc setBuffer:loop_in_buf offset:0 atIndex:0];
-                    [enc setBuffer:input_h_buf offset:0 atIndex:1];
-                    [enc setBuffer:seam_entry_norm_w offset:0 atIndex:2];
-                    [enc setBuffer:seam_entry_scale[static_cast<size_t>(row)] offset:0 atIndex:3];
-                    [enc setBuffer:seam_entry_shift[static_cast<size_t>(row)] offset:0 atIndex:4];
-                    [enc setBuffer:seam_input_mix[static_cast<size_t>(row)] offset:0 atIndex:5];
-                    [enc setBuffer:h_buf offset:0 atIndex:6];
-                    [enc setBytes:&np length:sizeof(np) atIndex:7];
-                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(T), 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                }
-
-                for (int i = cfg.n_input_layers; i < cfg.n_input_layers + cfg.n_recurrent_layers; ++i) {
-                    encode_layer(enc, cfg, i, loop, row, h_buf, T, start_pos, slot_id, max_seq_len);
-                }
-
-                encode_linear(enc, loop_in_buf, state_update_proj, branch_buf, nil, T);
-                Dory2ElemParams sp{static_cast<uint32_t>(T), static_cast<uint32_t>(H)};
-                [enc setComputePipelineState:p_state_update_exit];
-                [enc setBuffer:state_buf offset:0 atIndex:0];
-                [enc setBuffer:h_buf offset:0 atIndex:1];
-                [enc setBuffer:branch_buf offset:0 atIndex:2];
-                [enc setBuffer:state_update_alpha offset:0 atIndex:3];
-                [enc setBuffer:seam_exit_gate[static_cast<size_t>(row)] offset:0 atIndex:4];
-                [enc setBytes:&sp length:sizeof(sp) atIndex:5];
-                [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(H), static_cast<NSUInteger>(T), 1)
-                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
-
-            const int out_row = dory2_loop_table_row(K, K);
-            for (int i = cfg.n_input_layers + cfg.n_recurrent_layers; i < cfg.num_hidden_layers; ++i) {
-                encode_layer(enc, cfg, i, 0, out_row, state_buf, T, start_pos, slot_id, max_seq_len);
-            }
-
-            if (compute_logits || compute_argmax) {
-                const size_t last_off = static_cast<size_t>(T - 1) * H * sizeof(uint16_t);
-                Dory2NormParams np{1u, static_cast<uint32_t>(H), cfg.rms_norm_eps};
-                [enc setComputePipelineState:p_rmsnorm];
-                [enc setBuffer:state_buf offset:last_off atIndex:0];
-                [enc setBuffer:norm_f_w offset:0 atIndex:1];
-                [enc setBuffer:norm_buf offset:0 atIndex:2];
-                [enc setBytes:&np length:sizeof(np) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                encode_linear(enc, norm_buf, lm_head, nil, logits_buf, 1, false, true);
-
-                if (compute_argmax) {
-                    Dory2ElemParams ap{1u, static_cast<uint32_t>(cfg.vocab_size)};
-                    [enc setComputePipelineState:p_argmax];
-                    [enc setBuffer:logits_buf offset:0 atIndex:0];
-                    [enc setBuffer:out_id_buf offset:0 atIndex:1];
-                    [enc setBytes:&ap length:sizeof(ap) atIndex:2];
-                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                }
-            }
-
+            const int K = slots[static_cast<size_t>(slot_id)].num_loops;
+            encode_forward_pass(enc, cfg, ids_buf, 0, T, start_pos, slot_id, max_seq_len, K,
+                                compute_logits, compute_argmax, false, false, logits_buf, out_id_buf, 0);
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -791,9 +914,9 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     max_chunk = std::max(1, chunk);
     max_slots = std::max(1, n_slots);
     max_batch_tokens = max_chunk;
-    max_blocks_per_seq = (max_seq_len + 15) / 16;
+    max_blocks_per_seq = (max_seq_len + 63) / 64;
     num_kv_blocks = max_slots * max_blocks_per_seq;
-    num_snapshots = 0;
+    num_snapshots = 32;
 
     @autoreleasepool {
         impl->device = MTLCreateSystemDefaultDevice();
@@ -814,13 +937,18 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         }
 
         impl->p_embed = impl->make_pso("dory2_embed_rows");
+        impl->p_copy2 = impl->make_pso("dory2_copy2_bf16");
+        impl->p_add_copy = impl->make_pso("dory2_add_copy_bf16");
         impl->p_argmax = impl->make_pso("dory2_argmax_f32");
         impl->p_bf16_gemv_t1 = impl->make_pso("dory2_bf16_gemv_t1");
         impl->p_bf16_gemm = impl->make_pso("dory2_bf16_gemm");
+        impl->p_bf16_gemm_mpp = impl->make_optional_pso("dory2_bf16_gemm_mpp");
         impl->p_mxfp8_gemv_t1 = impl->make_pso("dory2_mxfp8_gemv_t1");
         impl->p_mxfp8_linear = impl->make_pso("dory2_mxfp8_linear");
+        impl->p_mxfp8_linear_mpp = impl->make_optional_pso("dory2_mxfp8_linear_mpp");
         impl->p_nvfp4_gemv_t1 = impl->make_pso("dory2_nvfp4_gemv_t1");
         impl->p_nvfp4_linear = impl->make_pso("dory2_nvfp4_linear");
+        impl->p_nvfp4_linear_mpp = impl->make_optional_pso("dory2_nvfp4_linear_mpp");
         impl->p_rmsnorm = impl->make_pso("dory2_rmsnorm_bf16");
         impl->p_rmsnorm_film = impl->make_pso("dory2_rmsnorm_film_bf16");
         impl->p_seam_entry = impl->make_pso("dory2_seam_entry_bf16");
@@ -830,10 +958,13 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         impl->p_add = impl->make_pso("dory2_add_bf16");
         impl->p_concat_vkq = impl->make_pso("dory2_concat_vkq_bf16");
         impl->p_conv1d_silu = impl->make_pso("dory2_gdp_conv1d_silu");
+        impl->p_conv1d_silu_ckpt = impl->make_pso("dory2_gdp_conv1d_silu_ckpt");
         impl->p_gdp_rec = impl->make_pso("dory2_gdp_recurrence");
+        impl->p_gdp_rec_ckpt = impl->make_pso("dory2_gdp_recurrence_ckpt");
         impl->p_gdp_norm = impl->make_pso("dory2_gdp_gated_group_rmsnorm");
         impl->p_kv_write = impl->make_pso("dory2_kv_cache_write");
         impl->p_gqa_attn = impl->make_pso("dory2_gqa_attn");
+        impl->p_gqa_attn_prefill_mpp = impl->make_optional_pso("dory2_gqa_attn_prefill_mpp");
 
         SafetensorsFile loader;
         loader.open_dir(model_path);
@@ -995,26 +1126,51 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
 
         const int n_attn_c = cfg.num_full_attn_caches();
         const int n_lin_c = cfg.num_linear_attn_caches();
-        const size_t kv_bytes = static_cast<size_t>(max_seq_len) * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint16_t);
+        const size_t pool_kv_bytes = static_cast<size_t>(num_kv_blocks) * 64u * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint16_t);
         const size_t conv_bytes = static_cast<size_t>(cfg.conv_dim()) * (cfg.linear_conv_kernel_dim - 1) * sizeof(uint16_t);
         const size_t ssm_bytes = static_cast<size_t>(cfg.linear_num_value_heads) * cfg.linear_value_head_dim * cfg.linear_key_head_dim * sizeof(float);
+        impl->conv_state_bytes = conv_bytes;
+        impl->ssm_state_bytes = ssm_bytes;
+
+        impl->k_pool.resize(static_cast<size_t>(n_attn_c));
+        impl->v_pool.resize(static_cast<size_t>(n_attn_c));
+        for (int c = 0; c < n_attn_c; ++c) {
+            impl->k_pool[static_cast<size_t>(c)] = make_buffer_uninit(impl->device, pool_kv_bytes);
+            impl->v_pool[static_cast<size_t>(c)] = make_buffer_uninit(impl->device, pool_kv_bytes);
+        }
 
         impl->slots.resize(static_cast<size_t>(max_slots));
         for (int s = 0; s < max_slots; ++s) {
             SlotCache& sc = impl->slots[static_cast<size_t>(s)];
             sc.num_loops = default_num_loops();
-            sc.k_cache.resize(static_cast<size_t>(n_attn_c));
-            sc.v_cache.resize(static_cast<size_t>(n_attn_c));
-            for (int c = 0; c < n_attn_c; ++c) {
-                sc.k_cache[static_cast<size_t>(c)] = make_buffer(impl->device, kv_bytes);
-                sc.v_cache[static_cast<size_t>(c)] = make_buffer(impl->device, kv_bytes);
-            }
+            sc.block_table = make_buffer(impl->device, static_cast<size_t>(max_blocks_per_seq) * sizeof(int32_t));
+            int32_t* bt_ptr = reinterpret_cast<int32_t*>([sc.block_table contents]);
+            for (int b = 0; b < max_blocks_per_seq; ++b) bt_ptr[b] = s * max_blocks_per_seq + b;
             sc.conv_state.resize(static_cast<size_t>(n_lin_c));
             sc.ssm_state.resize(static_cast<size_t>(n_lin_c));
             for (int c = 0; c < n_lin_c; ++c) {
                 sc.conv_state[static_cast<size_t>(c)] = make_buffer(impl->device, conv_bytes);
                 sc.ssm_state[static_cast<size_t>(c)] = make_buffer(impl->device, ssm_bytes);
             }
+        }
+
+        if (self_spec) {
+            impl->draft_backup_conv.resize(static_cast<size_t>(n_lin_c));
+            impl->draft_backup_ssm.resize(static_cast<size_t>(n_lin_c));
+            impl->verify_conv_ckpt.resize(static_cast<size_t>(n_lin_c));
+            impl->verify_ssm_ckpt.resize(static_cast<size_t>(n_lin_c));
+            for (int c = 0; c < n_lin_c; ++c) {
+                impl->draft_backup_conv[static_cast<size_t>(c)] = make_buffer_uninit(impl->device, conv_bytes);
+                impl->draft_backup_ssm[static_cast<size_t>(c)] = make_buffer_uninit(impl->device, ssm_bytes);
+                impl->verify_conv_ckpt[static_cast<size_t>(c)] = make_buffer_uninit(
+                    impl->device, static_cast<size_t>(Impl::kMaxSelfSpecDraft) * conv_bytes);
+                impl->verify_ssm_ckpt[static_cast<size_t>(c)] = make_buffer_uninit(
+                    impl->device, static_cast<size_t>(Impl::kMaxSelfSpecDraft) * ssm_bytes);
+            }
+            impl->verify_logits_buf = make_buffer_uninit(
+                impl->device, static_cast<size_t>(Impl::kMaxSelfSpecDraft + 1) * cfg.vocab_size * sizeof(float));
+            impl->verify_out_ids_buf = make_buffer(
+                impl->device, static_cast<size_t>(Impl::kMaxSelfSpecDraft + 1) * sizeof(int32_t));
         }
 
         const size_t Tmax = static_cast<size_t>(max_chunk);
@@ -1061,6 +1217,211 @@ void Dory2Model::reset_cache(int slot_id) {
     SlotCache& sc = impl->slots[static_cast<size_t>(slot_id)];
     for (auto& b : sc.conv_state) std::memset([b contents], 0, [b length]);
     for (auto& b : sc.ssm_state) std::memset([b contents], 0, [b length]);
+}
+
+void Dory2Model::set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) {
+    if (slot_id < 0 || slot_id >= static_cast<int>(impl->slots.size()) || !blocks || num_blocks <= 0) return;
+    int n = std::min(num_blocks, max_blocks_per_seq);
+    std::memcpy([impl->slots[static_cast<size_t>(slot_id)].block_table contents], blocks,
+                static_cast<size_t>(n) * sizeof(int32_t));
+}
+
+void Dory2Model::rollback_conv_states(int accepted_len, int slot_id) {
+    if (!self_spec || slot_id < 0 || slot_id >= static_cast<int>(impl->slots.size())) return;
+    if (accepted_len <= 0 || accepted_len >= impl->last_verify_T) return;
+    const int ck_idx = accepted_len - 1;
+    SlotCache& sc = impl->slots[static_cast<size_t>(slot_id)];
+    const int K = std::clamp(impl->last_verify_K, 1, cfg.n_recurrent_loops);
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        const size_t c_off = static_cast<size_t>(ck_idx) * impl->conv_state_bytes;
+        const size_t s_off = static_cast<size_t>(ck_idx) * impl->ssm_state_bytes;
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            if (cfg.layer_types[static_cast<size_t>(i)] != Dory2LayerType::LinearAttention) continue;
+            const int loops = (i >= cfg.n_input_layers && i < cfg.n_input_layers + cfg.n_recurrent_layers) ? K : 1;
+            for (int lp = 0; lp < loops; ++lp) {
+                const int cidx = cfg.linear_cache_index(i, lp);
+                [blit copyFromBuffer:impl->verify_conv_ckpt[static_cast<size_t>(cidx)] sourceOffset:c_off
+                            toBuffer:sc.conv_state[static_cast<size_t>(cidx)] destinationOffset:0
+                                size:impl->conv_state_bytes];
+                [blit copyFromBuffer:impl->verify_ssm_ckpt[static_cast<size_t>(cidx)] sourceOffset:s_off
+                            toBuffer:sc.ssm_state[static_cast<size_t>(cidx)] destinationOffset:0
+                                size:impl->ssm_state_bytes];
+            }
+        }
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+}
+
+int Dory2Model::draft_tokens_adaptive(
+    int32_t anchor_tok, int anchor_pos, int max_draft, int32_t* h_out_drafts, int slot_id) {
+    if (!self_spec || !h_out_drafts || max_draft <= 0) return 0;
+    if (slot_id < 0 || slot_id >= static_cast<int>(impl->slots.size())) return 0;
+    SlotCache& sc = impl->slots[static_cast<size_t>(slot_id)];
+    if (sc.num_loops <= 1) return 0;
+    const int k = std::min(max_draft, Impl::kMaxSelfSpecDraft);
+    if (anchor_pos + k >= max_seq_len) return 0;
+
+    @autoreleasepool {
+        *reinterpret_cast<int32_t*>([impl->ids_buf contents]) = anchor_tok;
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit_save = [cb blitCommandEncoder];
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            if (cfg.layer_types[static_cast<size_t>(i)] != Dory2LayerType::LinearAttention) continue;
+            const int cidx = cfg.linear_cache_index(i, 0);
+            [blit_save copyFromBuffer:sc.conv_state[static_cast<size_t>(cidx)] sourceOffset:0
+                             toBuffer:impl->draft_backup_conv[static_cast<size_t>(cidx)] destinationOffset:0
+                                 size:impl->conv_state_bytes];
+            [blit_save copyFromBuffer:sc.ssm_state[static_cast<size_t>(cidx)] sourceOffset:0
+                             toBuffer:impl->draft_backup_ssm[static_cast<size_t>(cidx)] destinationOffset:0
+                                 size:impl->ssm_state_bytes];
+        }
+        [blit_save endEncoding];
+
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        for (int j = 0; j < k; ++j) {
+            id<MTLBuffer> src_id = (j == 0) ? impl->ids_buf : impl->verify_out_ids_buf;
+            size_t src_off = (j == 0) ? 0u : (static_cast<size_t>(j - 1) * sizeof(int32_t));
+            impl->encode_forward_pass(
+                enc, cfg, src_id, src_off, 1, anchor_pos + j, slot_id, max_seq_len, 1,
+                false, true, false, false, impl->logits_buf, impl->verify_out_ids_buf,
+                static_cast<size_t>(j) * sizeof(int32_t));
+        }
+        [enc endEncoding];
+
+        id<MTLBlitCommandEncoder> blit_rest = [cb blitCommandEncoder];
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            if (cfg.layer_types[static_cast<size_t>(i)] != Dory2LayerType::LinearAttention) continue;
+            const int cidx = cfg.linear_cache_index(i, 0);
+            [blit_rest copyFromBuffer:impl->draft_backup_conv[static_cast<size_t>(cidx)] sourceOffset:0
+                             toBuffer:sc.conv_state[static_cast<size_t>(cidx)] destinationOffset:0
+                                 size:impl->conv_state_bytes];
+            [blit_rest copyFromBuffer:impl->draft_backup_ssm[static_cast<size_t>(cidx)] sourceOffset:0
+                             toBuffer:sc.ssm_state[static_cast<size_t>(cidx)] destinationOffset:0
+                                 size:impl->ssm_state_bytes];
+        }
+        [blit_rest endEncoding];
+
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] == MTLCommandBufferStatusError) {
+            std::string msg = [[cb error].localizedDescription UTF8String];
+            throw std::runtime_error("Metal Dory2 self-spec draft failed: " + msg);
+        }
+    }
+
+    std::memcpy(h_out_drafts, [impl->verify_out_ids_buf contents], static_cast<size_t>(k) * sizeof(int32_t));
+    return k;
+}
+
+void Dory2Model::forward_verify_greedy(
+    const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id) {
+    if (T <= 0 || !h_tokens || !h_out_tokens) return;
+    if (T == 1) {
+        h_out_tokens[0] = forward_and_greedy(h_tokens, 1, start_pos, slot_id);
+        impl->last_verify_T = 1;
+        impl->last_verify_K = impl->slots[static_cast<size_t>(slot_id)].num_loops;
+        return;
+    }
+    const int K = impl->slots[static_cast<size_t>(slot_id)].num_loops;
+    impl->last_verify_T = T;
+    impl->last_verify_K = K;
+    @autoreleasepool {
+        std::memcpy([impl->ids_buf contents], h_tokens, static_cast<size_t>(T) * sizeof(int32_t));
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        impl->encode_forward_pass(
+            enc, cfg, impl->ids_buf, 0, T, start_pos, slot_id, max_seq_len, K,
+            false, true, true, true, impl->verify_logits_buf, impl->verify_out_ids_buf, 0);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] == MTLCommandBufferStatusError) {
+            std::string msg = [[cb error].localizedDescription UTF8String];
+            throw std::runtime_error("Metal Dory2 self-spec verify failed: " + msg);
+        }
+    }
+    std::memcpy(h_out_tokens, [impl->verify_out_ids_buf contents], static_cast<size_t>(T) * sizeof(int32_t));
+}
+
+SpecVerifyResult Dory2Model::forward_verify_sampled(
+    const int32_t* h_tokens, int T, int start_pos,
+    float temperature, float top_p, std::mt19937& rng,
+    const ThinkingBudgetTracker* think_tracker, int top_k,
+    const std::vector<std::vector<std::pair<double, int32_t>>>* draft_q,
+    float min_p, const DryRepetitionTracker* dry_tracker, int slot_id) {
+    SpecVerifyResult res{};
+    if (T <= 0 || !h_tokens) return res;
+    const int K = impl->slots[static_cast<size_t>(slot_id)].num_loops;
+    impl->last_verify_T = T;
+    impl->last_verify_K = K;
+    @autoreleasepool {
+        std::memcpy([impl->ids_buf contents], h_tokens, static_cast<size_t>(T) * sizeof(int32_t));
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        impl->encode_forward_pass(
+            enc, cfg, impl->ids_buf, 0, T, start_pos, slot_id, max_seq_len, K,
+            true, false, true, true, impl->verify_logits_buf, impl->verify_out_ids_buf, 0);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] == MTLCommandBufferStatusError) {
+            std::string msg = [[cb error].localizedDescription UTF8String];
+            throw std::runtime_error("Metal Dory2 self-spec sampled verify failed: " + msg);
+        }
+    }
+    const float* all_logits = reinterpret_cast<const float*>([impl->verify_logits_buf contents]);
+    const int V = cfg.vocab_size;
+    std::vector<float> row(static_cast<size_t>(V));
+    ThinkingBudgetTracker local_think;
+    const bool use_think = (think_tracker != nullptr);
+    if (use_think) local_think = *think_tracker;
+    int acc = 0;
+    for (int i = 0; i < T - 1; ++i) {
+        std::memcpy(row.data(), all_logits + static_cast<size_t>(i) * V, static_cast<size_t>(V) * sizeof(float));
+        int32_t bias_tok = -1;
+        float bias = 0.0f;
+        if (use_think) {
+            bias_tok = local_think.end_message_id;
+            bias = local_think.end_message_bias();
+        }
+        std::vector<std::pair<int32_t, float>> penalties;
+        if (dry_tracker && dry_tracker->enabled()) {
+            dry_tracker->compute_penalties(h_tokens + 1, i, penalties);
+        }
+        const int32_t sampled = (temperature > 0.0f || bias_tok >= 0 || !penalties.empty())
+            ? sample_token(row.data(), V, temperature, top_p, rng, 0.0f, bias_tok, bias, top_k, min_p,
+                           penalties.empty() ? nullptr : &penalties)
+            : argmax_token(row.data(), V);
+        if (sampled == h_tokens[i + 1]) {
+            acc++;
+            if (use_think) local_think.on_token(sampled);
+        } else {
+            res.accepted = acc;
+            res.next_token = sampled;
+            return res;
+        }
+    }
+    std::memcpy(row.data(), all_logits + static_cast<size_t>(T - 1) * V, static_cast<size_t>(V) * sizeof(float));
+    int32_t bias_tok = -1;
+    float bias = 0.0f;
+    if (use_think) {
+        bias_tok = local_think.end_message_id;
+        bias = local_think.end_message_bias();
+    }
+    std::vector<std::pair<int32_t, float>> penalties;
+    if (dry_tracker && dry_tracker->enabled()) {
+        dry_tracker->compute_penalties(h_tokens + 1, T - 1, penalties);
+    }
+    res.accepted = acc;
+    res.next_token = (temperature > 0.0f || bias_tok >= 0 || !penalties.empty())
+        ? sample_token(row.data(), V, temperature, top_p, rng, 0.0f, bias_tok, bias, top_k, min_p,
+                       penalties.empty() ? nullptr : &penalties)
+        : argmax_token(row.data(), V);
+    return res;
 }
 
 void Dory2Model::save_boundary_snapshot(int slot_id, int snap_id) {
