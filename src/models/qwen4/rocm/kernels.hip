@@ -368,8 +368,7 @@ static bool q4_host_is_gfx1100() {
         int dev = 0;
         hipDeviceProp_t prop{};
         return hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess &&
-               prop.warpSize == 32 && strncmp(prop.gcnArchName, "gfx1100", 7) == 0 &&
-               (!prop.gcnArchName[7] || prop.gcnArchName[7] == ':');
+               prop.warpSize == 32 && gfx11::is_rdna3_arch(prop.gcnArchName);
     }();
     return gfx1100;
 }
@@ -3703,7 +3702,7 @@ __global__ void qwen4_sparse_attn_gqa8_kernel(
             dot = fmaf(qr[2], k1.x, dot); dot = fmaf(qr[3], k1.y, dot);
             dot = fmaf(qr[4], k2.x, dot); dot = fmaf(qr[5], k2.y, dot);
             dot = fmaf(qr[6], k3.x, dot); dot = fmaf(qr[7], k3.y, dot);
-#if defined(__gfx1100__)
+#if Q4_IS_GFX11_RDNA3
             if constexpr (FullTiles) {
                 // XOR 8 rotates each 16-lane row. XOR 2 and 1 are quad
                 // permutes. Keep the original FP32 butterfly order.
@@ -6862,11 +6861,12 @@ void launch_qwen4_moe_nvfp4_prefill(
     int TK = T * K;
     const bool packed = d_tile_buf && D % 128 == 0 && inter % 128 == 0 &&
                         q4_gfx1100_enabled("WARPGRID_Q4_WMMA_FAST") && !q4_rocm_force_scalar_moe();
-    const bool cold_plan = packed && active_experts > 0 && q4_host_is_gfx1100();
+    const int eff_active = active_experts > 0 ? active_experts : e_count;
+    const bool cold_plan = packed && eff_active > 0 && q4_host_is_gfx1100();
     const bool small_m = packed && T <= 16;
     const bool parallel_plan = cold_plan || small_m;
     int bm = packed ? (small_m ? 16 : 32) : 16;
-    if (cold_plan && TK >= active_experts * 64) {
+    if (cold_plan && TK >= eff_active * 64) {
         const char* bm64 = std::getenv("WARPGRID_Q4_MOE_BM64");
         bm = bm64 ? (std::atoi(bm64) ? 64 : 32) : gfx1100_moe::prefill_rows;
     }
@@ -6927,7 +6927,7 @@ void launch_qwen4_moe_nvfp4_prefill(
                                d_exp_offsets, e_count, bm, d_num_tiles, tile_expert, tile_m_off, tile_m_len);
         if (packed) {
             const int grid_y = cold_plan
-                ? (TK + bm - 1) / bm + active_experts - 1
+                ? (TK + bm - 1) / bm + eff_active - 1
                 : (small_m ? std::min(max_tiles, TK) : max_tiles);
             const Q4WmmaWeights gate{w_gate, w_gate_sc, w_gate_gs};
             const Q4WmmaWeights up{w_up, w_up_sc, w_up_gs};
@@ -13628,6 +13628,170 @@ void launch_qwen4_gather_transpose_cols(
     if (total <= 0) return;
     hipLaunchKernelGGL(qwen4_gather_transpose_cols_kernel, dim3((total + 255) / 256), dim3(256), 0, stream,
                        src_wt, row_map, dst, num_rows, vocab_size, D, k_off, k_len);
+}
+
+#if Q4_IS_GFX11_RDNA3
+__device__ __forceinline__ q4_s16x16_t q4_unpack16_e2m1_eo_bf16(uint32_t w0, uint32_t w1) {
+    constexpr uint32_t lo0 = 0xC0800000u;
+    constexpr uint32_t lo1 = 0xC0804000u;
+    constexpr uint32_t hi0 = 0x3F3F3F00u;
+    constexpr uint32_t hi1 = 0x40404040u;
+    uint32_t out[8];
+    auto u8 = [&](uint32_t w, uint32_t* dst) {
+        const uint32_t even = w & 0x07070707u;
+        const uint32_t odd = (w >> 4) & 0x07070707u;
+        const uint32_t le = __builtin_amdgcn_perm(lo1, lo0, even);
+        const uint32_t lo = __builtin_amdgcn_perm(lo1, lo0, odd);
+        const uint32_t he = __builtin_amdgcn_perm(hi1, hi0, even) ^ ((w << 4) & 0x80808080u);
+        const uint32_t ho = __builtin_amdgcn_perm(hi1, hi0, odd) ^ (w & 0x80808080u);
+        dst[0] = __builtin_amdgcn_perm(he, le, 0x05010400u);
+        dst[1] = __builtin_amdgcn_perm(ho, lo, 0x05010400u);
+        dst[2] = __builtin_amdgcn_perm(he, le, 0x07030602u);
+        dst[3] = __builtin_amdgcn_perm(ho, lo, 0x07030602u);
+    };
+    u8(w0, out);
+    u8(w1, out + 4);
+    return *reinterpret_cast<const q4_s16x16_t*>(out);
+}
+#endif
+
+__global__ void qwen4_nvfp4_gemm_wmma_gfx11_kernel(
+    const __hip_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ w_fp4,
+    const uint8_t* __restrict__ w_sc,
+    float global_scale,
+    __hip_bfloat16* __restrict__ y,
+    int M, int N, int K) {
+#if Q4_IS_GFX11_RDNA3
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int ml = lane & 15;
+    const int half = lane >> 4;
+    const int wave_n_base = (blockIdx.x * 4 + wid) * 16;
+    const int m0 = blockIdx.y * 16;
+    const int tile_m = (m0 + 16 <= M) ? 16 : (M - m0);
+    if (tile_m <= 0) return;
+
+    __shared__ __align__(32) short sh_x[16][264];
+    __shared__ __align__(32) uint4 sh_w[4][16][9];
+    __shared__ __align__(32) uint8_t sh_s[4][16][16];
+
+    const size_t w_stride = (size_t)(K >> 1);
+    const size_t s_stride = (size_t)(K >> 4);
+    q4_f32x8_t acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    q4_f32x8_t acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const q4_f32x8_t zero = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int n_tiles = (K + 255) >> 8;
+    const int k_rot = (n_tiles > 1) ? ((int)(blockIdx.x + blockIdx.y) % n_tiles) : 0;
+    for (int st = 0; st < n_tiles; ++st) {
+        int ti = st + k_rot;
+        if (ti >= n_tiles) ti -= n_tiles;
+        const int k0 = ti << 8;
+        const int tile_k = (k0 + 256 <= K) ? 256 : (K - k0);
+        const int tile_pairs = tile_k >> 5;
+        const int tile_vec8 = tile_k >> 3;
+
+        for (int idx = tid; idx < 16 * 32; idx += 128) {
+            const int lm = idx >> 5;
+            const int v = idx & 31;
+            uint4 val = make_uint4(0u, 0u, 0u, 0u);
+            if (lm < tile_m && v < tile_vec8) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(
+                    x + (size_t)(m0 + lm) * (size_t)K + (size_t)k0 + (size_t)v * 8u);
+                val.x = __builtin_amdgcn_perm(raw.y, raw.x, 0x05040100u);
+                val.y = __builtin_amdgcn_perm(raw.y, raw.x, 0x07060302u);
+                val.z = __builtin_amdgcn_perm(raw.w, raw.z, 0x05040100u);
+                val.w = __builtin_amdgcn_perm(raw.w, raw.z, 0x07060302u);
+            }
+            *reinterpret_cast<uint4*>(&sh_x[lm][v * 8]) = val;
+        }
+
+        if (lane < 16) {
+            const int g_row = wave_n_base + lane;
+            const int b_base = k0 >> 4;
+            if (g_row < N && tile_k == 256 && (s_stride & 15u) == 0u) {
+                const q4_u32x4_t sv = __builtin_nontemporal_load(
+                    reinterpret_cast<const q4_u32x4_t*>(w_sc + (size_t)g_row * s_stride + (size_t)b_base));
+                *reinterpret_cast<uint4*>(&sh_s[wid][lane][0]) = make_uint4(sv[0], sv[1], sv[2], sv[3]);
+            } else if (g_row < N) {
+                const int tile_blks = tile_k >> 4;
+                for (int b = 0; b < tile_blks; ++b) {
+                    sh_s[wid][lane][b] = __builtin_nontemporal_load(w_sc + (size_t)g_row * s_stride + (size_t)(b_base + b));
+                }
+                for (int b = tile_blks; b < 16; ++b) sh_s[wid][lane][b] = 0u;
+            } else {
+                *reinterpret_cast<uint4*>(&sh_s[wid][lane][0]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        const int p_base = k0 >> 5;
+        #pragma unroll
+        for (int idx = lane; idx < 16 * 8; idx += 32) {
+            const int r = idx >> 3;
+            const int tp = idx & 7;
+            const int g_row = wave_n_base + r;
+            if (g_row < N && tp < tile_pairs) {
+                const q4_u32x4_t v = __builtin_nontemporal_load(
+                    reinterpret_cast<const q4_u32x4_t*>(w_fp4 + (size_t)g_row * w_stride + (size_t)(p_base + tp) * 16u));
+                sh_w[wid][r][tp] = make_uint4(v[0], v[1], v[2], v[3]);
+            } else {
+                sh_w[wid][r][tp] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        for (int tp = 0; tp < tile_pairs; ++tp) {
+            const q4_s16x16_t a0 = *reinterpret_cast<const q4_s16x16_t*>(&sh_x[ml][tp * 32]);
+            const q4_s16x16_t a1 = *reinterpret_cast<const q4_s16x16_t*>(&sh_x[ml][tp * 32 + 16]);
+            const uint4 w16 = sh_w[wid][ml][tp];
+            const float sc0 = gfx11::e4m3(sh_s[wid][ml][tp * 2]);
+            const float sc1 = gfx11::e4m3(sh_s[wid][ml][tp * 2 + 1]);
+            const q4_s16x16_t b0 = q4_unpack16_e2m1_eo_bf16(w16.x, w16.y);
+            const q4_s16x16_t b1 = q4_unpack16_e2m1_eo_bf16(w16.z, w16.w);
+            const q4_f32x8_t t0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, zero);
+            const q4_f32x8_t t1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, zero);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc0[j] = fmaf(t0[j], sc0, acc0[j]);
+                acc1[j] = fmaf(t1[j], sc1, acc1[j]);
+            }
+        }
+        if (st + 1 < n_tiles) __syncthreads();
+    }
+
+    const int row = wave_n_base + ml;
+    if (row < N) {
+        const q4_f32x8_t sum = acc0 + acc1;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int lm = 2 * j + half;
+            if (lm < tile_m) {
+                y[(size_t)(m0 + lm) * (size_t)N + (size_t)row] = __float2bfloat16(sum[j] * global_scale);
+            }
+        }
+    }
+#else
+    (void)x; (void)w_fp4; (void)w_sc; (void)global_scale; (void)y; (void)M; (void)N; (void)K;
+#endif
+}
+
+bool q4_rocm_is_gfx11_rdna3() {
+    return q4_host_is_gfx1100();
+}
+
+void launch_qwen4_nvfp4_gemm_wmma_gfx11(
+    const __hip_bfloat16* x,
+    const uint8_t* w_fp4,
+    const uint8_t* w_sc,
+    __hip_bfloat16* y,
+    int M, int N, int K,
+    float global_scale,
+    hipStream_t stream) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    dim3 grid((N + 63) / 64, (M + 15) / 16);
+    hipLaunchKernelGGL(qwen4_nvfp4_gemm_wmma_gfx11_kernel, grid, dim3(128), 0, stream,
+                       x, w_fp4, w_sc, global_scale, y, M, N, K);
 }
 
 #include "models/qwen4/rocm/kv_fp8_kernels.hiph"

@@ -27,7 +27,7 @@ __global__ __launch_bounds__(256) void prefill(
     const int32_t* __restrict__ experts, const int32_t* __restrict__ offsets,
     const int32_t* __restrict__ lengths, Q4WmmaWeights w, Q4WmmaWeights up,
     __hip_bfloat16* __restrict__ output, int K, int N) {
-#if defined(__gfx1100__)
+#if Q4_IS_GFX11_RDNA3
     const int tile = blockIdx.y;
     if (tile >= *num_tiles) return;
     const int e = experts[tile], start = offsets[tile], len = lengths[tile];

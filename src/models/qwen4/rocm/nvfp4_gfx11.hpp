@@ -1,6 +1,14 @@
 #pragma once
 #include <cstdint>
 
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx11_generic__)
+#define Q4_IS_GFX11_RDNA3 1
+#else
+#define Q4_IS_GFX11_RDNA3 0
+#endif
+
 // Register-only NVFP4 -> BF16 expansion for gfx11 WMMA. The host implementation
 // of perm also lets the exhaustive format test run without a HIP device.
 namespace ink::gfx11 {
@@ -98,6 +106,32 @@ Q4_PACK_INLINE Bf16x16 unpack(uint32_t w0, uint32_t w1, uint8_t scale_code) {
         result.pairs[4*i + 3] = perm(h1, l1, 0x07030602u);
     }
     return result;
+}
+
+inline bool is_rdna3_arch(const char* arch) {
+    if (!arch) return false;
+    static constexpr const char* kRdna3[] = {
+        "gfx1100", "gfx1101", "gfx1102", "gfx1103",
+        "gfx1150", "gfx1151", "gfx1152", "gfx1153"
+    };
+    for (const char* s : kRdna3) {
+        bool match = true;
+        for (int i = 0; i < 7; ++i) {
+            if (arch[i] != s[i]) {
+                match = false;
+                break;
+            }
+        }
+        if (match && (arch[7] == '\0' || arch[7] == ':')) return true;
+    }
+    return false;
+}
+
+inline bool use_nvfp4_wmma_dense(
+    bool fast_fp8, bool has_fp4, bool is_gfx11_rdna3,
+    int M, int N, int K, int fp4_gemv_max_m) {
+    return fast_fp8 && has_fp4 && is_gfx11_rdna3 &&
+           M > fp4_gemv_max_m && N > 0 && K > 0 && (K % 32) == 0;
 }
 
 #undef Q4_PACK_INLINE

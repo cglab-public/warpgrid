@@ -17,7 +17,7 @@ __global__ void scores_kernel(
     const uint4* __restrict__ q, const uint4* __restrict__ k, const uint4* __restrict__ v,
     const int32_t* __restrict__ selected, float* __restrict__ scores,
     uint4* __restrict__ values, int length) {
-#if defined(__gfx1100__)
+#if Q4_IS_GFX11_RDNA3
     const int i = blockIdx.x, kv = blockIdx.y;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int head = kv * 8 + wave;
@@ -55,7 +55,7 @@ __global__ void scores_kernel(
 // Compute both expf factors once per (head, position), shared by 256 outputs.
 __global__ void factors_kernel(
     const float* __restrict__ scores, float2* __restrict__ factors, int count) {
-#if defined(__gfx1100__)
+#if Q4_IS_GFX11_RDNA3
     const int base = blockIdx.x * stride;
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     constexpr int per_thread = budget / 256;
@@ -100,7 +100,7 @@ __global__ void factors_kernel(
 __global__ void apply_kernel(
     const __hip_bfloat16* __restrict__ gate, const __hip_bfloat16* __restrict__ values,
     const float2* __restrict__ factors, __hip_bfloat16* __restrict__ out, int count) {
-#if defined(__gfx1100__)
+#if Q4_IS_GFX11_RDNA3
     const int head = blockIdx.y, d = blockIdx.x * 32 + threadIdx.x;
     const auto* v = values + (head / 8) * stride * dim + d;
     float denom = 0.0f, acc = 0.0f;

@@ -833,6 +833,15 @@ void launch_qwen4_dense_attn_batch_fp8(
     uint8_t* out_fp8 = nullptr);
 
 bool q4_rocm_is_gfx11_wmma();
+bool q4_rocm_is_gfx11_rdna3();
+void launch_qwen4_nvfp4_gemm_wmma_gfx11(
+    const __hip_bfloat16* x,
+    const uint8_t* w_fp4,
+    const uint8_t* w_sc,
+    __hip_bfloat16* y,
+    int M, int N, int K,
+    float global_scale,
+    hipStream_t stream);
 
 void launch_qwen4_moe_dedup_nvfp4(
     const __hip_bfloat16* x,

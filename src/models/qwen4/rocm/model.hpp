@@ -354,6 +354,8 @@ public:
 
     void store_context_kv(const __hip_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
+    void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
+                            int B_seq, int num_draft, int32_t* h_out_drafts_flat);
 
 private:
     void* gpu_alloc(size_t bytes);

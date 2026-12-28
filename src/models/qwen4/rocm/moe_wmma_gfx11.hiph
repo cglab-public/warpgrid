@@ -19,12 +19,14 @@
 //   out = silu(acc_g * gs_g) * (acc_u * gs_u).
 
 // Arch gates: keep explicit #if (not function-like macro) to avoid -Wexpansion-to-defined UB.
+#ifndef Q4_IS_GFX11_RDNA3
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
     defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx11_generic__)
 #define Q4_IS_GFX11_RDNA3 1
 #else
 #define Q4_IS_GFX11_RDNA3 0
+#endif
 #endif
 
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12_generic__)
@@ -391,7 +393,7 @@ __global__ __launch_bounds__(256) void qwen4_moe_packed_wmma_gfx1100_kernel(
     const int32_t* __restrict__ lengths, Q4WmmaWeights w, Q4WmmaWeights up,
     __hip_bfloat16* __restrict__ output, int K, int N) {
 #if Q4_IS_RDNA_WMMA
-#if !defined(__gfx1100__)
+#if !Q4_IS_GFX11_RDNA3
     if constexpr (BM != 16 && BM != 32) return;
 #endif
     const int tile = blockIdx.y;
@@ -904,4 +906,3 @@ __global__ void qwen4_moe_fp8_down_grouped_wmma_gfx11_kernel(
 
 #undef Q4_IS_RDNA_WMMA
 #undef Q4_IS_GFX12_RDNA4
-#undef Q4_IS_GFX11_RDNA3

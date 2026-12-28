@@ -309,6 +309,29 @@ static void test_gfx11_nvfp4_unpack() {
     }
 }
 
+static void test_gfx11_rdna3_arch_and_wmma_dispatch() {
+    EXPECT_TRUE(ink::gfx11::is_rdna3_arch("gfx1100"));
+    EXPECT_TRUE(ink::gfx11::is_rdna3_arch("gfx1100:xnack-"));
+    EXPECT_TRUE(ink::gfx11::is_rdna3_arch("gfx1151"));
+    EXPECT_TRUE(ink::gfx11::is_rdna3_arch("gfx1151:sramecc-"));
+    EXPECT_TRUE(ink::gfx11::is_rdna3_arch("gfx1150"));
+    EXPECT_TRUE(!ink::gfx11::is_rdna3_arch("gfx1200"));
+    EXPECT_TRUE(!ink::gfx11::is_rdna3_arch("gfx950"));
+    EXPECT_TRUE(!ink::gfx11::is_rdna3_arch("gfx1030"));
+    EXPECT_TRUE(!ink::gfx11::is_rdna3_arch("gfx11510"));
+    EXPECT_TRUE(!ink::gfx11::is_rdna3_arch(""));
+    EXPECT_TRUE(!ink::gfx11::is_rdna3_arch(nullptr));
+
+    EXPECT_TRUE(ink::gfx11::use_nvfp4_wmma_dense(true, true, true, 16, 2048, 2048, 8));
+    EXPECT_TRUE(ink::gfx11::use_nvfp4_wmma_dense(true, true, true, 32, 4096, 2048, 8));
+    EXPECT_TRUE(!ink::gfx11::use_nvfp4_wmma_dense(true, true, true, 8, 2048, 2048, 8));
+    EXPECT_TRUE(!ink::gfx11::use_nvfp4_wmma_dense(false, true, true, 16, 2048, 2048, 8));
+    EXPECT_TRUE(!ink::gfx11::use_nvfp4_wmma_dense(true, false, true, 16, 2048, 2048, 8));
+    EXPECT_TRUE(!ink::gfx11::use_nvfp4_wmma_dense(true, true, false, 16, 2048, 2048, 8));
+    EXPECT_TRUE(!ink::gfx11::use_nvfp4_wmma_dense(true, true, true, 16, 2048, 2040, 8));
+    EXPECT_TRUE(!ink::gfx11::use_nvfp4_wmma_dense(true, true, true, 16, 0, 2048, 8));
+}
+
 static void test_qwen4_rocm_cold_moe_pool_and_lru() {
     const auto lo = ink::Qwen4ColdExpertStageLayout::make(64, 16, 64, 16);
     EXPECT_EQ(lo.off_gate_w, 0u);
@@ -19072,6 +19095,7 @@ int main(int argc, char** argv) {
     run_test("test_tokenizer_template_dispatch_decoupling", test_tokenizer_template_dispatch_decoupling);
     run_test("test_qwen4_config_load_defaults_and_overrides", test_qwen4_config_load_defaults_and_overrides);
     run_test("test_gfx11_nvfp4_unpack", test_gfx11_nvfp4_unpack);
+    run_test("test_gfx11_rdna3_arch_and_wmma_dispatch", test_gfx11_rdna3_arch_and_wmma_dispatch);
     run_test("test_qwen4_rocm_cold_moe_pool_and_lru", test_qwen4_rocm_cold_moe_pool_and_lru);
     run_test("test_qwen4_rocm_cold_moe_read_batch_and_ram_tier", test_qwen4_rocm_cold_moe_read_batch_and_ram_tier);
     run_test("test_qwen4_rocm_cold_dma_ring_pipeline_and_recovery", test_qwen4_rocm_cold_dma_ring_pipeline_and_recovery);

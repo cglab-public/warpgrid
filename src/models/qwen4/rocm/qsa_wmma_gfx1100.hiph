@@ -4,7 +4,7 @@ using B16 = short __attribute__((ext_vector_type(16)));
 using Acc = float __attribute__((ext_vector_type(8)));
 using BF = __hip_bfloat16;
 __device__ __forceinline__ Acc mm(B16 a, B16 b, Acc c) {
-#if defined(__gfx1100__)
+#if Q4_IS_GFX11_RDNA3
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 #else
     return c;
@@ -63,7 +63,7 @@ __device__ __forceinline__ int combine(const int* a, const int* b, int end_a,
 __global__ void paired(const BF* __restrict__ q, const BF* __restrict__ gate,
                        const BF* __restrict__ k, const BF* __restrict__ v,
                        const int* __restrict__ sel, BF* __restrict__ out, int T, int start) {
-#if defined(__gfx1100__)
+#if Q4_IS_GFX11_RDNA3
     // Four waves each own 64 features. A column is one query head, the
     // first eight from x, the others from y. Repeat x for an odd tail but
     // only store it once. K, Q, and V retain their original BF16 values.
