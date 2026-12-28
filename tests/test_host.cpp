@@ -29915,6 +29915,234 @@ int main(int argc, char** argv) {
             EXPECT_EQ(c0["message"]["tool_calls"].arr[0]["function"]["name"].as_str(), std::string("write_file"));
         }
     });
+    run_test("muse_glimmer_atem_tool_name_resolution", []() {
+        const json::Value declared_tools = json::parse(R"([
+            {"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}}}}},
+            {"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}}}}},
+            {"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}},
+            {"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}
+        ])");
+        const json::Value empty_tools = json::parse("[]");
+        const json::Value exact_exec_tools = json::parse(R"([
+            {"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{}}}},
+            {"type":"function","function":{"name":"bash.exec","parameters":{"type":"object","properties":{}}}},
+            {"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{}}}},
+            {"type":"function","function":{"name":"write.exec","parameters":{"type":"object","properties":{}}}}
+        ])");
+
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("bash", &declared_tools), std::string("bash"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("bash.exec", &exact_exec_tools), std::string("bash.exec"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("bash.exec", &declared_tools), std::string("bash"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("read.exec", &declared_tools), std::string("read"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("edit.exec", &declared_tools), std::string("edit"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("write.exec", &declared_tools), std::string("write"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("functions.bash", &declared_tools), std::string("bash"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("tools.read", &declared_tools), std::string("read"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("default_api:edit", &declared_tools), std::string("edit"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("tool.write", &declared_tools), std::string("write"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("functions.write.exec", &declared_tools), std::string("write"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("tools.bash.exec", &declared_tools), std::string("bash"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("default_api:read.exec", &declared_tools), std::string("read"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("tool.edit.exec", &declared_tools), std::string("edit"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("functions.write.exec", &exact_exec_tools), std::string("write.exec"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("foo.exec", &declared_tools), std::string("foo.exec"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("functions.foo", &declared_tools), std::string("functions.foo"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("functions.foo.exec", &declared_tools), std::string("functions.foo.exec"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("bash.exec", nullptr), std::string("bash.exec"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("bash.exec", &empty_tools), std::string("bash.exec"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name(".exec", &declared_tools), std::string(".exec"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("functions.", &declared_tools), std::string("functions."));
+
+        {
+            const std::string xml =
+                "<atem:function_calls>\n"
+                "<atem:invoke name=\"bash.exec\">\n"
+                "<atem:parameter name=\"command\">ls -la</atem:parameter>\n"
+                "<atem:parameter name=\"timeout\">30</atem:parameter>\n"
+                "</atem:invoke>\n"
+                "</atem:function_calls>";
+            auto calls = ink::Tokenizer::parse_atem_tool_calls(xml, &declared_tools);
+            EXPECT_EQ(calls.size(), static_cast<size_t>(1));
+            EXPECT_EQ(calls[0].first, std::string("bash"));
+            auto args = json::parse(calls[0].second);
+            EXPECT_EQ(args["command"].as_str(), std::string("ls -la"));
+            EXPECT_EQ(args["timeout"].as_int(), 30);
+        }
+
+        {
+            const std::string xml =
+                "<atem:function_calls>"
+                "<atem:invoke name=\"read.exec\"><atem:parameter name=\"path\">a.cpp</atem:parameter><atem:parameter name=\"limit\">50</atem:parameter></atem:invoke>"
+                "<atem:invoke name=\"functions.bash\"><atem:parameter name=\"command\">pwd</atem:parameter></atem:invoke>"
+                "<atem:invoke name=\"functions.write.exec\"><atem:parameter name=\"path\">b.txt</atem:parameter><atem:parameter name=\"content\">hi</atem:parameter></atem:invoke>"
+                "<atem:invoke name=\"foo.exec\"><atem:parameter name=\"x\">1</atem:parameter></atem:invoke>"
+                "</atem:function_calls>";
+            auto calls = ink::Tokenizer::parse_atem_tool_calls(xml, &declared_tools);
+            EXPECT_EQ(calls.size(), static_cast<size_t>(4));
+            EXPECT_EQ(calls[0].first, std::string("read"));
+            EXPECT_EQ(json::parse(calls[0].second)["limit"].as_int(), 50);
+            EXPECT_EQ(calls[1].first, std::string("bash"));
+            EXPECT_EQ(calls[2].first, std::string("write"));
+            EXPECT_EQ(calls[3].first, std::string("foo.exec"));
+        }
+
+        const std::filesystem::path tmp_tok = std::filesystem::temp_directory_path() / "wg_test_muse_atem_resolve_tok.json";
+        {
+            std::ofstream tf(tmp_tok);
+            tf << R"({
+                "model": {
+                    "type": "BPE",
+                    "vocab": {
+                        "go": 0,
+                        " to=bash.exec": 1,
+                        " to=functions.read": 2,
+                        " to=user": 3,
+                        " to=foo.exec": 4,
+                        "<atem:function_calls><atem:invoke name=\"bash.exec\"><atem:parameter name=\"command\">uname</atem:parameter><atem:parameter name=\"timeout\">15</atem:parameter></atem:invoke></atem:function_calls>": 5,
+                        "<atem:function_calls><atem:invoke name=\"functions.read\"><atem:parameter name=\"path\">README.md</atem:parameter><atem:parameter name=\"limit\">20</atem:parameter></atem:invoke></atem:function_calls>": 6,
+                        "<atem:function_calls><atem:invoke name=\"functions.write.exec\"><atem:parameter name=\"path\">out.txt</atem:parameter><atem:parameter name=\"content\">ok</atem:parameter></atem:invoke></atem:function_calls>": 7,
+                        "<atem:function_calls><atem:invoke name=\"foo.exec\"><atem:parameter name=\"x\">1</atem:parameter></atem:invoke></atem:function_calls>": 13
+                    },
+                    "merges": []
+                },
+                "added_tokens": [
+                    {"id": 8, "content": "<|begin_of_text|>", "special": true},
+                    {"id": 9, "content": "<|eom|>", "special": true},
+                    {"id": 10, "content": "<|eot|>", "special": true},
+                    {"id": 11, "content": "<|start|>", "special": true},
+                    {"id": 12, "content": "<|message|>", "special": true}
+                ]
+            })";
+        }
+        ink::Tokenizer tok;
+        tok.load(tmp_tok.string());
+        std::error_code ec;
+        std::filesystem::remove(tmp_tok, ec);
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::MuseGlimmer);
+
+        struct ScriptedMuseResolveModel {
+            struct Cfg {
+                int vocab_size = 16;
+                int unpadded_vocab_size = 16;
+                float final_logit_softcapping = 0.0f;
+                int sliding_window_size = 2048;
+                int rel_extent = 0;
+            } cfg;
+            int max_seq_len = 4096;
+            int max_batch_tokens = 512;
+            int max_slots = 1;
+            int num_kv_blocks = 64;
+            int num_snapshots = 0;
+            int draft_k = 0;
+            int tp_size = 1;
+            std::string dflash2_dir;
+            std::vector<int32_t> seq;
+            size_t cur = 0;
+
+            void fill_runtime_profile(ink::RuntimeProfile& p) const { p.weight_format = "NVFP4"; }
+            int prefill_mega_chunk_size() const { return 512; }
+            int max_dspark_slots() const { return 0; }
+            int dspark_swa_window() const { return 0; }
+            int effective_batch_draft_k(int, int, bool = false) const { return 0; }
+            bool has_vision() const { return false; }
+            bool ssd_cache_enabled() const { return false; }
+            bool supports_ragged_prefill() const { return false; }
+            void set_slot_block_table(int, const int32_t*, int) {}
+            void set_common_prefix_pages(int) {}
+            void save_boundary_snapshot(int, int) {}
+            void restore_boundary_snapshot(int, int) {}
+            bool export_prefix_to_ssd(int, const std::vector<int64_t>&, int, const std::vector<int32_t>&, int) { return false; }
+            bool import_prefix_from_ssd(const std::vector<int64_t>&, ink::RadixPrefixCache&, ink::PrefixMatch&) { return false; }
+            void clear_slot_vision(int) {}
+            void prepare_slot_vision(int, const std::vector<ink::PreprocessedImage>&, const std::vector<int32_t>&, int) {}
+            void commit_dspark_context(int, int, int = 0, int = 0) {}
+            void commit_dspark_context_batch(const int32_t*, const int32_t*, const int32_t*, const int32_t*, int) {}
+            bool spec_seed_history(int, const int32_t*, int, bool = false) { return false; }
+            int try_draft_tokens(int32_t, int, int, int32_t*, int = 0) { return 0; }
+            void draft_tokens(int32_t, int, int, int32_t*, int = 0, const ink::DFlash2SelectParams* = nullptr, ink::DraftTokenDist* = nullptr) {}
+            void draft_tokens_batch(const int32_t*, const int32_t*, const int32_t*, int, int, int32_t*, const ink::DFlash2SelectParams* = nullptr, ink::DraftTokenDist* = nullptr) {}
+            void forward_verify_greedy(const int32_t*, int, int, int32_t*, int = 0) {}
+            void forward_batch_verify_greedy(const int32_t*, const int32_t*, const int32_t*, int, int, int32_t*) {}
+            ink::SpecVerifyResult forward_verify_sampled(const int32_t*, int, int, float, float, std::mt19937&, const ink::ThinkingBudgetTracker* = nullptr, int = 0, const std::vector<std::vector<std::pair<double, int32_t>>>* = nullptr, float = 0.0f, const ink::DryRepetitionTracker* = nullptr, int = 0) { return {}; }
+            void forward_batch_verify_sampled(const int32_t*, const int32_t*, const int32_t*, int, int, const float*, const float*, std::mt19937* const*, const ink::ThinkingBudgetTracker* const*, ink::SpecVerifyResult*, const int* = nullptr, const std::vector<std::vector<std::pair<double, int32_t>>>* const* = nullptr, const float* = nullptr, const ink::DryRepetitionTracker* const* = nullptr) {}
+            void rollback_conv_states(int, int = 0) {}
+            void rollback_conv_states_batch(const int32_t*, const int32_t*, int) {}
+            void forward_ragged_prefill_greedy(const int32_t*, const int32_t*, const int32_t*, const int32_t*, const int32_t*, int, int, int32_t*, const float* = nullptr, const float* = nullptr, const int* = nullptr, std::mt19937* const* = nullptr, const float* = nullptr) {}
+            void reset_cache(int) {}
+            int32_t next_tok() {
+                if (cur < seq.size()) return seq[cur++];
+                return 10;
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) { return next_tok(); }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& out, int) {
+                out.assign(cfg.vocab_size, -10.0f);
+                out[static_cast<size_t>(next_tok())] = 10.0f;
+            }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) {
+                for (int b = 0; b < B; ++b) out[b] = next_tok();
+            }
+            void forward_batch_decode_logits(const int32_t*, const int32_t*, const int32_t*, int B, std::vector<float>& out) {
+                out.assign(static_cast<size_t>(B) * cfg.vocab_size, -10.0f);
+                for (int b = 0; b < B; ++b) out[static_cast<size_t>(b) * cfg.vocab_size + static_cast<size_t>(next_tok())] = 10.0f;
+            }
+            void forward_batch_decode_sampled(const int32_t*, const int32_t*, const int32_t*, int B, const float*, const float*, std::mt19937* const*, const ink::ThinkingBudgetTracker* const*, int32_t* out, const int* = nullptr, const float* = nullptr, const ink::DryRepetitionTracker* const* = nullptr) {
+                for (int b = 0; b < B; ++b) out[b] = next_tok();
+            }
+        };
+
+        ScriptedMuseResolveModel mdl;
+        const int port = e7::free_tcp_port();
+        ink::OpenAIServer<ScriptedMuseResolveModel> srv(mdl, tok, "muse-resolve", port, "", "", 0.0f, 1.0f, false, false);
+        std::thread srv_thread([&] { srv.run(); });
+        struct StopGuard {
+            ink::OpenAIServer<ScriptedMuseResolveModel>& s;
+            std::thread& t;
+            ~StopGuard() { s.request_stop(); if (t.joinable()) t.join(); }
+        } guard{srv, srv_thread};
+
+        auto run_http = [&](std::vector<int32_t> tokens, bool stream) -> std::string {
+            mdl.seq = std::move(tokens);
+            mdl.cur = 0;
+            const std::string body = std::string(R"({"model":"muse-resolve","stream":)") + (stream ? "true" : "false") +
+                R"(,"temperature":0.0,"max_tokens":32,"tools":)" + json::dump(declared_tools) +
+                R"(,"messages":[{"role":"user","content":"go"}]})";
+            return e7::http_post(port, "/v1/chat/completions", body);
+        };
+
+        {
+            auto j = json::parse(run_http({1, 12, 5, 9, 10}, false));
+            const auto& c0 = j["choices"].arr[0];
+            EXPECT_EQ(c0["finish_reason"].as_str(), std::string("tool_calls"));
+            EXPECT_EQ(c0["message"]["tool_calls"].arr.size(), static_cast<size_t>(1));
+            const auto& tc0 = c0["message"]["tool_calls"].arr[0];
+            EXPECT_EQ(tc0["function"]["name"].as_str(), std::string("bash"));
+            auto args = json::parse(tc0["function"]["arguments"].as_str());
+            EXPECT_EQ(args["command"].as_str(), std::string("uname"));
+            EXPECT_EQ(args["timeout"].as_int(), 15);
+        }
+
+        {
+            std::string sse = run_http({2, 12, 6, 9, 10}, true);
+            EXPECT_TRUE(sse.find("\"name\":\"read\"") != std::string::npos);
+            EXPECT_TRUE(sse.find("functions.read") == std::string::npos);
+            EXPECT_TRUE(sse.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+        }
+
+        {
+            std::string sse = run_http({3, 12, 7, 10}, true);
+            EXPECT_TRUE(sse.find("\"name\":\"write\"") != std::string::npos);
+            EXPECT_TRUE(sse.find("functions.write.exec") == std::string::npos);
+            EXPECT_TRUE(sse.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+        }
+
+        {
+            auto j = json::parse(run_http({4, 12, 13, 9, 10}, false));
+            const auto& c0 = j["choices"].arr[0];
+            EXPECT_EQ(c0["finish_reason"].as_str(), std::string("tool_calls"));
+            EXPECT_EQ(c0["message"]["tool_calls"].arr.size(), static_cast<size_t>(1));
+            EXPECT_EQ(c0["message"]["tool_calls"].arr[0]["function"]["name"].as_str(), std::string("foo.exec"));
+        }
+    });
     run_test("muse_glimmer_thinking_controls_and_prompt_parity", []() {
         auto flatten = [](const json::Value& r) {
             std::string out;

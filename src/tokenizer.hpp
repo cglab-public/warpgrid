@@ -3504,6 +3504,54 @@ public:
         return out;
     }
 
+    static std::string resolve_declared_tool_name(
+        const std::string& raw_name, const json::Value* req_tools) {
+        if (raw_name.empty() || !req_tools || !req_tools->is_array() || req_tools->arr.empty()) {
+            return raw_name;
+        }
+        auto has_declared = [&](std::string_view cand) -> bool {
+            for (const auto& t : req_tools->arr) {
+                if (!t.is_object()) continue;
+                const json::Value* fn = (t.contains("function") && t["function"].is_object()) ? &t["function"] : &t;
+                if (fn->contains("name") && (*fn)["name"].is_string() && (*fn)["name"].as_str() == cand) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (has_declared(raw_name)) {
+            return raw_name;
+        }
+        static constexpr std::string_view kExecSuffix = ".exec";
+        if (raw_name.size() > kExecSuffix.size() &&
+            raw_name.compare(raw_name.size() - kExecSuffix.size(), kExecSuffix.size(), kExecSuffix) == 0) {
+            std::string_view stripped(raw_name.data(), raw_name.size() - kExecSuffix.size());
+            if (has_declared(stripped)) {
+                return std::string(stripped);
+            }
+        }
+        static constexpr std::string_view kPrefixes[] = {
+            "functions.", "tools.", "default_api:", "tool."
+        };
+        for (std::string_view pfx : kPrefixes) {
+            if (raw_name.size() > pfx.size() &&
+                raw_name.compare(0, pfx.size(), pfx) == 0) {
+                std::string_view rest(raw_name.data() + pfx.size(), raw_name.size() - pfx.size());
+                if (has_declared(rest)) {
+                    return std::string(rest);
+                }
+                if (rest.size() > kExecSuffix.size() &&
+                    rest.compare(rest.size() - kExecSuffix.size(), kExecSuffix.size(), kExecSuffix) == 0) {
+                    std::string_view both(rest.data(), rest.size() - kExecSuffix.size());
+                    if (has_declared(both)) {
+                        return std::string(both);
+                    }
+                }
+            }
+        }
+        return raw_name;
+    }
+
     static std::vector<std::pair<std::string, std::string>> parse_atem_tool_calls(
         const std::string& block, const json::Value* req_tools = nullptr) {
         std::vector<std::pair<std::string, std::string>> out;
@@ -3564,7 +3612,7 @@ public:
             size_t inv_gt = block.find('>', inv_s);
             if (inv_gt == std::string::npos) break;
             std::string inv_tag = block.substr(inv_s, inv_gt - inv_s + 1);
-            std::string tool_name = extract_attr(inv_tag, "name");
+            std::string tool_name = resolve_declared_tool_name(extract_attr(inv_tag, "name"), req_tools);
             bool self_closing = (inv_gt > inv_s && block[inv_gt - 1] == '/');
             size_t inv_e = inv_gt + 1;
             std::string body;
