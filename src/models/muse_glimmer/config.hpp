@@ -365,4 +365,41 @@ inline constexpr bool muse_glimmer_rocm_use_wmma_nvfp4(int M, int N, int K, bool
 inline constexpr bool muse_glimmer_rocm_sampled_verify_gpu_eligible(int L, float min_p) {
     return L >= 1 && L <= kSampledVerifyMaxRows && min_p <= 0.0f;
 }
+
+inline constexpr bool muse_glimmer_rocm_use_gqa_wmma_attn(
+    int T, int Hq, int Hkv, int HD, bool is_gfx11_wmma) {
+    return is_gfx11_wmma && T >= 1 && T <= kMgAttnSplitkMaxT && HD == 128 &&
+           Hkv > 0 && Hq > 0 && (Hq % Hkv) == 0 && (Hq / Hkv) == 16;
+}
+
+inline constexpr int muse_glimmer_rocm_gqa_attn_num_splits(
+    int T, int start_pos, int sliding_window, bool has_device_pos, bool has_scratch, int max_splits) {
+    if (!has_scratch || T < 1 || T > kMgAttnSplitkMaxT || max_splits < 8) return 1;
+    if (sliding_window > 0) {
+        if (has_device_pos) return (max_splits < 8) ? max_splits : 8;
+        const int eff_k = (start_pos + T < sliding_window) ? (start_pos + T) : sliding_window;
+        if (eff_k < 512) return 1;
+        if (eff_k >= 1024) return (max_splits < 8) ? max_splits : 8;
+        return 4;
+    }
+    if (has_device_pos) return (max_splits < 32) ? max_splits : 32;
+    const int eff_k = start_pos + T;
+    if (eff_k < 512) return 1;
+    if (eff_k >= 8192) return (max_splits < 32) ? max_splits : 32;
+    if (eff_k >= 2048) return (max_splits < 16) ? max_splits : 16;
+    return 8;
+}
+
+inline constexpr int muse_glimmer_rocm_wmma_split_k(int M, int N, int K, int cu_count) {
+    if (M < 2 || M > 16 || N <= 0 || K < 1024 || (K & 255) != 0) return 1;
+    const int blocks_n = (N + 63) / 64;
+    const int target = (cu_count > 0) ? (cu_count * 4) : 160;
+    if (blocks_n >= target) return 1;
+    const int tiles_k = K >> 8;
+    int sk = 1;
+    while (blocks_n * sk < target && (tiles_k / (sk * 2)) >= 4 && sk < 8) {
+        sk <<= 1;
+    }
+    return sk;
+}
 }

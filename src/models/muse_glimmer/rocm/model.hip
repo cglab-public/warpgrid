@@ -499,7 +499,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
 
     const size_t max_w_elems = (size_t)std::max(I, D) * (size_t)std::max(I, D);
     d_dequant_scratch = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(max_w_elems * sizeof(__hip_bfloat16)));
-    splitk_scratch_floats = 16u * (size_t)std::max(I, D);
+    splitk_scratch_floats = 64u * (size_t)std::max(I, D);
     d_splitk_scratch = reinterpret_cast<float*>(gpu_alloc(splitk_scratch_floats * sizeof(float)));
     attn_splitk.max_T = kMgAttnSplitkMaxT;
     attn_splitk.max_Hq = cfg.num_attention_heads;

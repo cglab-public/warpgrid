@@ -290,7 +290,7 @@ void MuseGlimmerDFlash2Rocm::load(
     d_dequant_scratch = reinterpret_cast<__hip_bfloat16*>(engine.gpu_alloc(sizeof(__hip_bfloat16) * max_w_elems));
     d_mlp_act = reinterpret_cast<__hip_bfloat16*>(engine.gpu_alloc(sizeof(__hip_bfloat16) * (size_t)block_size * (size_t)inter_size));
     d_mlp_up = reinterpret_cast<__hip_bfloat16*>(engine.gpu_alloc(sizeof(__hip_bfloat16) * (size_t)block_size * (size_t)inter_size));
-    splitk_scratch_floats = 16u * (size_t)std::max(inter_size, D);
+    splitk_scratch_floats = 64u * (size_t)std::max(inter_size, D);
     d_splitk_scratch = reinterpret_cast<float*>(engine.gpu_alloc(sizeof(float) * splitk_scratch_floats));
     d_logits_f32 = reinterpret_cast<float*>(engine.gpu_alloc(sizeof(float) * (size_t)block_size * (size_t)draft_vocab_size));
 

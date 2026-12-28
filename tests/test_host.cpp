@@ -35695,6 +35695,28 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(std::fabs(sp.top_p - 0.95f) <= 1e-6f);
         EXPECT_EQ(sp.top_k, 64);
     });
+    run_test("muse_glimmer_rocm_gqa_wmma_attn_and_prefill_dispatch", []() {
+        EXPECT_TRUE(ink::muse_glimmer_rocm_use_gqa_wmma_attn(1, 32, 2, 128, true));
+        EXPECT_TRUE(ink::muse_glimmer_rocm_use_gqa_wmma_attn(8, 32, 2, 128, true));
+        EXPECT_TRUE(ink::muse_glimmer_rocm_use_gqa_wmma_attn(16, 32, 2, 128, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_gqa_wmma_attn(0, 32, 2, 128, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_gqa_wmma_attn(17, 32, 2, 128, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_gqa_wmma_attn(8, 32, 2, 128, false));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_gqa_wmma_attn(8, 32, 4, 128, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_gqa_wmma_attn(8, 32, 2, 64, true));
+
+        EXPECT_EQ(ink::muse_glimmer_rocm_gqa_attn_num_splits(8, 256, 0, false, true, 32), 1);
+        EXPECT_EQ(ink::muse_glimmer_rocm_gqa_attn_num_splits(8, 2048, 0, false, true, 32), 16);
+        EXPECT_EQ(ink::muse_glimmer_rocm_gqa_attn_num_splits(8, 24000, 0, false, true, 32), 32);
+        EXPECT_EQ(ink::muse_glimmer_rocm_gqa_attn_num_splits(8, 24000, 0, true, true, 32), 32);
+        EXPECT_EQ(ink::muse_glimmer_rocm_gqa_attn_num_splits(8, 24000, 2048, false, true, 32), 8);
+        EXPECT_EQ(ink::muse_glimmer_rocm_gqa_attn_num_splits(8, 24000, 2048, true, true, 32), 8);
+        EXPECT_EQ(ink::muse_glimmer_rocm_gqa_attn_num_splits(8, 24000, 0, false, false, 32), 1);
+
+        EXPECT_TRUE(ink::muse_glimmer_rocm_wmma_split_k(8, 6656, 4096, 40) >= 2);
+        EXPECT_EQ(ink::muse_glimmer_rocm_wmma_split_k(8, 19968, 6656, 40), 1);
+        EXPECT_EQ(ink::muse_glimmer_rocm_wmma_split_k(8, 202048, 6656, 40), 1);
+    });
     run_test("qwen4_rocm_strix_verify_graph_wmma_and_df2_dispatch", []() {
         EXPECT_TRUE(ink::qwen4_rocm_verify_graph_eligible(true, false, 4, true, false, 0));
         EXPECT_TRUE(ink::qwen4_rocm_verify_graph_eligible(true, false, 4, true, true, 0));
