@@ -2430,51 +2430,92 @@ class DeepSeekOpenAIServer : public HttpServerBase {
 
     enum class ParseMode { None, Header, Thinking, Content, ToolJson, DsmlTool };
 
+    bool encode_chat_tokens_for_request(const json::Value& chat_req,
+                                        std::vector<int32_t>& out_tokens,
+                                        std::string& out_err) {
+        std::vector<PreprocessedImage> images;
+        if (!extract_and_preprocess_deepseek_images(chat_req, images, model_.vision_preprocess_spec())) {
+            out_err = "invalid or unsupported image_url (base64 data:image/... URLs only)";
+            return false;
+        }
+        if (!images.empty() && !model_.has_vision()) {
+            out_err = "loaded model checkpoint has no vision encoder";
+            return false;
+        }
+        std::vector<int> img_counts;
+        img_counts.reserve(images.size());
+        for (const auto& img : images) img_counts.push_back(img.num_tokens());
+        const std::vector<int>* counts = img_counts.empty() ? nullptr : &img_counts;
+        out_tokens = tok_.encode(tok_.render_chat_for_format(chat_req, counts));
+        return true;
+    }
+
     void handle_tokenize(socket_t fd, const json::Value& req, const std::string& cors) override {
         handle_tokenize_with_tokenizer(
             fd, tok_, model_.max_seq_len, req, cors,
             [this](const json::Value& chat_req, std::vector<int32_t>& out_tokens, std::string& out_err) -> bool {
-                std::vector<PreprocessedImage> images;
-                if (!extract_and_preprocess_deepseek_images(chat_req, images, model_.vision_preprocess_spec())) {
-                    out_err = "invalid or unsupported image_url (base64 data:image/... URLs only)";
-                    return false;
-                }
-                if (!images.empty() && !model_.has_vision()) {
-                    out_err = "loaded model checkpoint has no vision encoder";
-                    return false;
-                }
-                std::vector<int> img_counts;
-                img_counts.reserve(images.size());
-                for (const auto& img : images) img_counts.push_back(img.num_tokens());
-                const std::vector<int>* counts = img_counts.empty() ? nullptr : &img_counts;
-                out_tokens = tok_.encode(tok_.render_chat_for_format(chat_req, counts));
-                return true;
+                return encode_chat_tokens_for_request(chat_req, out_tokens, out_err);
             });
     }
 
+    void handle_anthropic_count_tokens(socket_t fd, const json::Value& req, const std::string& cors) override {
+        handle_anthropic_count_tokens_with_tokenizer(
+            fd, req, cors,
+            [this](const json::Value& chat_req, std::vector<int32_t>& out_tokens, std::string& out_err) -> bool {
+                return encode_chat_tokens_for_request(chat_req, out_tokens, out_err);
+            });
+    }
+
+    void handle_anthropic_messages(socket_t fd, const json::Value& req, const std::string& cors) override {
+        json::Value openai_req;
+        std::string err;
+        if (!translate_anthropic_messages_request(req, openai_req, err, true)) {
+            metrics_.on_request_error();
+            send_json(fd, 400, format_anthropic_error_json("invalid_request_error", err), cors);
+            return;
+        }
+        handle_chat_impl(fd, openai_req, ChatApiFormat::Anthropic);
+    }
+
     void handle_chat(socket_t fd, const json::Value& req) override {
+        handle_chat_impl(fd, req, ChatApiFormat::OpenAI);
+    }
+
+    void handle_chat_impl(socket_t fd, const json::Value& req, ChatApiFormat api_fmt) {
+        const bool is_anthropic = (api_fmt == ChatApiFormat::Anthropic);
+        auto send_api_error = [&](int status, const std::string& message,
+                                  const std::string& type, const std::string& code,
+                                  const std::string& param = "") {
+            metrics_.on_request_error();
+            if (is_anthropic) {
+                send_json(fd, status,
+                          format_anthropic_error_json(anthropic_error_type_for_status(status), message));
+            } else {
+                send_json(fd, status, format_openai_error_json(message, type, code, param));
+            }
+        };
         bool stream = req.contains("stream") && req["stream"].as_bool(false);
+        bool include_usage_chunk = false;
+        std::string so_err;
+        if (!is_anthropic && !parse_stream_include_usage(req, include_usage_chunk, so_err)) {
+            send_api_error(400, so_err, "invalid_request_error", "invalid_request", "stream_options");
+            return;
+        }
         std::string req_err, req_param;
         if (!validate_chat_request_params(req, req_err, req_param)) {
-            metrics_.on_request_error();
-            send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(req_err) +
-                               ",\"type\":\"invalid_request_error\",\"param\":" + json::escape_str(req_param) + "}}");
+            send_api_error(400, req_err, "invalid_request_error", "invalid_request", req_param);
             return;
         }
         std::vector<std::string> stop_seqs;
         std::string stop_err;
-        if (!parse_stop_sequences(req, stop_seqs, stop_err)) {
-            metrics_.on_request_error();
-            send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(stop_err) +
-                               ",\"type\":\"invalid_request_error\",\"param\":\"stop\"}}");
+        if (!parse_stop_sequences(req, stop_seqs, stop_err, is_anthropic ? 64 : kMaxStopSequences)) {
+            send_api_error(400, stop_err, "invalid_request_error", "invalid_request", is_anthropic ? "stop_sequences" : "stop");
             return;
         }
         ResponseFormatConfig rf_cfg;
         std::string rf_err;
         if (!parse_response_format(req, rf_cfg, rf_err)) {
-            metrics_.on_request_error();
-            send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(rf_err) +
-                               ",\"type\":\"invalid_request_error\",\"param\":\"response_format\"}}");
+            send_api_error(400, rf_err, "invalid_request_error", "invalid_request", "response_format");
             return;
         }
         auto st = std::make_shared<RequestState>();
@@ -2489,13 +2530,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         st->start_unix_ns = now_unix_ns();
 
         if (!extract_and_preprocess_deepseek_images(req, st->images, model_.vision_preprocess_spec())) {
-            metrics_.on_request_error();
-            send_json(fd, 400, "{\"error\":\"invalid or unsupported image_url (base64 data:image/... URLs only)\"}");
+            send_api_error(400, "invalid or unsupported image_url (base64 data:image/... URLs only)",
+                           "invalid_request_error", "invalid_image", "messages");
             return;
         }
         if (!st->images.empty() && !model_.has_vision()) {
-            metrics_.on_request_error();
-            send_json(fd, 400, "{\"error\":\"loaded model checkpoint has no vision encoder\"}");
+            send_api_error(400, "loaded model checkpoint has no vision encoder",
+                           "invalid_request_error", "vision_not_supported", "messages");
             return;
         }
         std::vector<int> img_counts;
@@ -2520,9 +2561,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     rf_cfg, &json_vocab_index_, tok_, st->prompt_ids, g_err,
                     tg_mode == ToolGrammarMode::JsonOrToolCall);
                 if (!st->grammar) {
-                    metrics_.on_request_error();
-                    send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(g_err) +
-                                       ",\"type\":\"invalid_request_error\",\"param\":\"response_format\"}}");
+                    send_api_error(400, g_err, "invalid_request_error", "invalid_request", "response_format");
                     return;
                 }
             }
@@ -2535,8 +2574,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 if (id == tok_.image_token_id) ++actual_img_toks;
             }
             if (actual_img_toks != expected_img_toks) {
-                metrics_.on_request_error();
-                send_json(fd, 400, "{\"error\":\"image placeholder token count mismatch\"}");
+                send_api_error(400, "image placeholder token count mismatch",
+                               "invalid_request_error", "invalid_image", "messages");
                 return;
             }
         }
@@ -2547,7 +2586,14 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             metrics_.on_request_error();
             fprintf(stderr, "[warpgrid] req_error 400 prompt=%d exceeds max_seq_len=%d\n",
                     prompt_len, model_.max_seq_len);
-            send_json(fd, 400, format_context_length_exceeded_error_json(prompt_len, model_.max_seq_len));
+            if (is_anthropic) {
+                send_json(fd, 400,
+                          format_anthropic_error_json(
+                              "invalid_request_error",
+                              format_context_length_exceeded_message(prompt_len, model_.max_seq_len)));
+            } else {
+                send_json(fd, 400, format_context_length_exceeded_error_json(prompt_len, model_.max_seq_len));
+            }
             return;
         }
         st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
@@ -2559,7 +2605,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             if (!send_sse_headers(fd)) return;
         }
 
-        if (!enqueue_request_or_reject(sched_mu_, sched_cv_, pending_, stop_worker_, fd, stream, st)) {
+        if (!enqueue_request_or_reject(sched_mu_, sched_cv_, pending_, stop_worker_, fd, stream, st, api_fmt)) {
             return;
         }
 
@@ -2576,7 +2622,18 @@ class DeepSeekOpenAIServer : public HttpServerBase {
 
         std::string utf8_reasoning_pending;
         std::string utf8_content_pending;
-        SseDeltaEmitter sse{fd, served_name_, stream};
+        const std::string ant_msg_id =
+            "msg_" + std::to_string(st->start_unix_ns / 1000000ULL) + "_" + std::to_string(st->req_id);
+        std::unique_ptr<AnthropicSseEmitter> ant_sse;
+        if (is_anthropic && stream) {
+            ant_sse = std::make_unique<AnthropicSseEmitter>(
+                [fd](const std::string& frame) { return HttpServerBase::send_all(fd, frame); },
+                ant_msg_id,
+                served_name_,
+                prompt_len,
+                [st]() { return st->cached_tokens; });
+        }
+        SseDeltaEmitter sse{fd, served_name_, stream, keepalive_interval_ms_.load(std::memory_order_relaxed), ant_sse.get()};
         StopSequenceMatcher stop_matcher(std::move(stop_seqs));
         bool stop_triggered = false;
 
@@ -2624,7 +2681,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             }
         };
 
+        const bool allow_parallel_tool_calls =
+            !(req.contains("parallel_tool_calls") && req["parallel_tool_calls"].is_bool() &&
+              !req["parallel_tool_calls"].as_bool(true));
         auto emit_tool_call = [&](const std::string& fname, const std::string& fargs) {
+            if (!allow_parallel_tool_calls && !tool_calls.empty()) return;
             json::Value tc;
             tc["id"] = json::Value{json::Value::String, false, 0, "call_" + std::to_string(tool_calls.size())};
             tc["type"] = json::Value{json::Value::String, false, 0, "function"};
@@ -2654,16 +2715,19 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 return allow_dsml_tools && offered_tools.count(tname) > 0;
             },
             [&](size_t cidx, const std::string& fname) {
+                if (!allow_parallel_tool_calls && cidx > 0) return;
                 if (client_ok) {
                     client_ok = sse.send_tool_call_delta(cidx, "call_" + std::to_string(cidx), fname, "");
                 }
             },
             [&](size_t cidx, const std::string& frag) {
+                if (!allow_parallel_tool_calls && cidx > 0) return;
                 if (client_ok) {
                     client_ok = sse.send_tool_call_delta(cidx, "", "", frag);
                 }
             },
             [&](const std::string& fname, const std::string& fargs) {
+                if (!allow_parallel_tool_calls && !tool_calls.empty()) return;
                 json::Value tc;
                 tc["id"] = json::Value{json::Value::String, false, 0, "call_" + std::to_string(tool_calls.size())};
                 tc["type"] = json::Value{json::Value::String, false, 0, "function"};
@@ -2911,7 +2975,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         }
         if (!worker_err.message.empty()) {
             record_telemetry(false, "error");
-            send_client_error(fd, stream, worker_err);
+            send_client_error(fd, stream, worker_err, api_fmt);
             return;
         }
         if (stop_triggered) {
@@ -2925,8 +2989,27 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         }
         record_telemetry(false, finish_reason);
 
+        if (is_anthropic) {
+            const std::string ant_stop_reason =
+                map_openai_finish_to_anthropic_stop_reason(finish_reason, stop_triggered);
+            const std::string* stop_seq_ptr =
+                (stop_triggered && !stop_matcher.matched_stop().empty())
+                    ? &stop_matcher.matched_stop()
+                    : nullptr;
+            if (stream) {
+                ant_sse->finish(ant_stop_reason, stop_seq_ptr, completion_tokens);
+            } else {
+                json::Value resp = build_anthropic_message_response(
+                    ant_msg_id, served_name_, full_content, full_reasoning, tool_calls,
+                    ant_stop_reason, stop_seq_ptr, prompt_len, completion_tokens, st->cached_tokens);
+                send_json(fd, 200, json::dump(resp));
+            }
+            return;
+        }
+
         if (stream) {
-            send_sse_done(fd, served_name_, finish_reason, prompt_len, completion_tokens, st->cached_tokens);
+            send_sse_done(fd, served_name_, finish_reason, prompt_len, completion_tokens, st->cached_tokens,
+                          "", include_usage_chunk);
         } else {
             json::Value resp = build_chat_completion_response(
                 served_name_, full_content, full_reasoning, std::move(tool_calls),

@@ -12176,6 +12176,7 @@ static void test_tokenizer_template_dispatch_decoupling() {
 }
 
 #include "test_host_coverage.inc"
+#include "test_anthropic_api.inc"
 
 // ---- Codex R2 regression: strict host RAM / KV budget cap (never exceeds envelope) ----
 static void test_generic_ram_kv_budget_strict_cap() {
@@ -47807,6 +47808,9 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::nemochonk_should_use_batched_df2(4, 0, true));
         EXPECT_TRUE(!ink::nemochonk_should_use_batched_df2(4, 3, false));
     });
+    run_test("anthropic_request_translation", test_anthropic_request_translation);
+    run_test("anthropic_response_and_error_formatting", test_anthropic_response_and_error_formatting);
+    run_test("anthropic_http_end_to_end_and_parity", test_anthropic_http_end_to_end_and_parity);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

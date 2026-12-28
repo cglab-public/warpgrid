@@ -1,5 +1,6 @@
 #pragma once
 #include "win32_compat.hpp"
+#include "anthropic_api.hpp"
 #include "auth.hpp"
 #include "dashboard_html.hpp"
 #include "expert_pool.hpp"
@@ -502,7 +503,17 @@ public:
                                   const std::string& message,
                                   int status = 500,
                                   const std::string& type = "server_error",
-                                  const std::string& code = "internal_error") {
+                                  const std::string& code = "internal_error",
+                                  ChatApiFormat api_fmt = ChatApiFormat::OpenAI) {
+        if (api_fmt == ChatApiFormat::Anthropic) {
+            const std::string atype = anthropic_error_type_for_status(status);
+            if (stream) {
+                send_all(fd, "event: error\ndata: " + format_anthropic_error_json(atype, message) + "\n\n");
+            } else {
+                send_json(fd, status, format_anthropic_error_json(atype, message));
+            }
+            return;
+        }
         if (stream) {
             send_sse_error(fd, message, type, code);
         } else {
@@ -510,8 +521,9 @@ public:
         }
     }
 
-    static void send_client_error(socket_t fd, bool stream, const RequestErrorInfo& err) {
-        send_client_error(fd, stream, err.message, err.status, err.type, err.code);
+    static void send_client_error(socket_t fd, bool stream, const RequestErrorInfo& err,
+                                  ChatApiFormat api_fmt = ChatApiFormat::OpenAI) {
+        send_client_error(fd, stream, err.message, err.status, err.type, err.code, api_fmt);
     }
 
     static bool send_all(socket_t fd, const std::string& data) {
@@ -619,9 +631,11 @@ public:
 
     static std::string format_openai_error_json(const std::string& message,
                                                 const std::string& type = "server_error",
-                                                const std::string& code = "internal_error") {
+                                                const std::string& code = "internal_error",
+                                                const std::string& param = "") {
         return std::string("{\"error\":{\"message\":") + json::escape_str(message) +
                ",\"type\":" + json::escape_str(type) +
+               ",\"param\":" + (param.empty() ? std::string("null") : json::escape_str(param)) +
                ",\"code\":" + json::escape_str(code) + "}}";
     }
 
@@ -646,10 +660,13 @@ public:
         send_text(fd, status, "application/json", body, extra_headers);
     }
 
-    static void send_unauthorized(socket_t fd, const std::string& extra_headers = "") {
-        send_text(fd, 401, "application/json",
-                  "{\"error\":{\"message\":\"Unauthorized: invalid or missing API key\","
-                  "\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}",
+    static void send_unauthorized(socket_t fd, const std::string& extra_headers = "",
+                                  bool anthropic = false) {
+        const std::string body = anthropic
+            ? format_anthropic_error_json("authentication_error", "Unauthorized: invalid or missing API key")
+            : format_openai_error_json("Unauthorized: invalid or missing API key",
+                                       "authentication_error", "invalid_api_key");
+        send_text(fd, 401, "application/json", body,
                   "WWW-Authenticate: Bearer\r\n" + extra_headers);
     }
 
@@ -714,13 +731,24 @@ public:
     static bool send_sse_done(socket_t fd, const std::string& served_name,
                               const std::string& finish_reason,
                               int prompt_len, int completion_tokens, int cached_tokens,
-                              const std::string& extra_json_fields = "") {
+                              const std::string& extra_json_fields = "",
+                              bool separate_usage_chunk = false) {
+        const std::string usage_json =
+            "{\"prompt_tokens\":" + std::to_string(prompt_len) +
+            ",\"completion_tokens\":" + std::to_string(completion_tokens) +
+            ",\"total_tokens\":" + std::to_string(prompt_len + completion_tokens) +
+            ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_tokens) + "}}";
+        if (separate_usage_chunk) {
+            std::string finish_chunk = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
+                + json::escape_str(served_name) + ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+                + json::escape_str(finish_reason) + "}],\"usage\":null" + extra_json_fields + "}";
+            std::string usage_chunk = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
+                + json::escape_str(served_name) + ",\"choices\":[],\"usage\":" + usage_json + "}";
+            return send_all(fd, "data: " + finish_chunk + "\n\ndata: " + usage_chunk + "\n\ndata: [DONE]\n\n");
+        }
         std::string end_chunk = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
             + json::escape_str(served_name) + ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-            + json::escape_str(finish_reason) + "}],\"usage\":{\"prompt_tokens\":"
-            + std::to_string(prompt_len) + ",\"completion_tokens\":" + std::to_string(completion_tokens)
-            + ",\"total_tokens\":" + std::to_string(prompt_len + completion_tokens)
-            + ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_tokens) + "}}"
+            + json::escape_str(finish_reason) + "}],\"usage\":" + usage_json
             + extra_json_fields + "}";
         return send_all(fd, "data: " + end_chunk + "\n\ndata: [DONE]\n\n");
     }
@@ -974,14 +1002,15 @@ protected:
                                    const std::atomic<bool>& stop_worker,
                                    socket_t fd,
                                    bool stream,
-                                   const ReqPtr& st) {
+                                   const ReqPtr& st,
+                                   ChatApiFormat api_fmt = ChatApiFormat::OpenAI) {
         {
             std::lock_guard<std::mutex> lk(sched_mu);
             if (!is_healthy() || stop_worker.load(std::memory_order_acquire)) {
                 metrics_.on_request_error();
                 std::string reason = !is_healthy() ? unhealthy_reason() : "server shutting down";
                 const char* code = !is_healthy() ? "worker_unhealthy" : "service_unavailable";
-                send_client_error(fd, stream, reason, 503, "server_error", code);
+                send_client_error(fd, stream, reason, 503, "server_error", code, api_fmt);
                 return false;
             }
             metrics_.on_enqueue();
@@ -1174,7 +1203,8 @@ protected:
                             is_public_endpoint(method, path) ||
                             is_dashboard_public_path(method, path, dashboard_enabled_);
                         if (!is_pub && !is_request_authorized(hdrs, api_key_)) {
-                            send_unauthorized(fd, dashboard_cors_headers());
+                            const bool is_ant = (path == "/v1/messages" || path == "/v1/messages/count_tokens");
+                            send_unauthorized(fd, dashboard_cors_headers(), is_ant);
                             return;
                         }
                     }
@@ -1291,8 +1321,39 @@ protected:
                 } catch (const std::exception& e) {
                     metrics_.on_request_error();
                     fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
-                    send_json(fd, 400, std::string("{\"error\":") + json::escape_str(e.what()) + "}");
+                    send_json(fd, 400,
+                              format_openai_error_json(e.what(), "invalid_request_error", "invalid_json"),
+                              cors);
                 }
+            }
+        } else if (method == "POST" && path == "/v1/messages") {
+            if (!is_healthy()) {
+                metrics_.on_request_error();
+                send_json(fd, 503,
+                          format_anthropic_error_json("overloaded_error", unhealthy_reason()),
+                          cors);
+            } else {
+                try {
+                    auto req = json::parse(body);
+                    handle_anthropic_messages(fd, req, cors);
+                } catch (const std::exception& e) {
+                    metrics_.on_request_error();
+                    fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
+                    send_json(fd, 400,
+                              format_anthropic_error_json("invalid_request_error", e.what()),
+                              cors);
+                }
+            }
+        } else if (method == "POST" && path == "/v1/messages/count_tokens") {
+            try {
+                auto req = json::parse(body);
+                handle_anthropic_count_tokens(fd, req, cors);
+            } catch (const std::exception& e) {
+                metrics_.on_request_error();
+                fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
+                send_json(fd, 400,
+                          format_anthropic_error_json("invalid_request_error", e.what()),
+                          cors);
             }
         } else if (method == "POST" && path == "/v1/completions") {
             if (!is_healthy()) {
@@ -1307,11 +1368,15 @@ protected:
                 } catch (const std::exception& e) {
                     metrics_.on_request_error();
                     fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
-                    send_json(fd, 400, std::string("{\"error\":") + json::escape_str(e.what()) + "}");
+                    send_json(fd, 400,
+                              format_openai_error_json(e.what(), "invalid_request_error", "invalid_json"),
+                              cors);
                 }
             }
         } else {
-            send_json(fd, 404, "{\"error\":\"not found\"}");
+            send_json(fd, 404,
+                      format_openai_error_json("not found", "invalid_request_error", "not_found"),
+                      cors);
         }
     }
 
@@ -1451,7 +1516,38 @@ protected:
         send_json(fd, 200, out, cors);
     }
 
+    void handle_anthropic_count_tokens_with_tokenizer(
+        socket_t fd,
+        const json::Value& req,
+        const std::string& cors,
+        const std::function<bool(const json::Value&, std::vector<int32_t>&, std::string&)>& encode_chat_fn) {
+        json::Value openai_req;
+        std::string err;
+        if (!translate_anthropic_messages_request(req, openai_req, err, false)) {
+            metrics_.on_request_error();
+            send_json(fd, 400, format_anthropic_error_json("invalid_request_error", err), cors);
+            return;
+        }
+        std::vector<int32_t> tokens;
+        if (!encode_chat_fn(openai_req, tokens, err)) {
+            metrics_.on_request_error();
+            send_json(fd, 400,
+                      format_anthropic_error_json("invalid_request_error", err.empty() ? "invalid chat request" : err),
+                      cors);
+            return;
+        }
+        send_json(fd, 200, "{\"input_tokens\":" + std::to_string(tokens.size()) + "}", cors);
+    }
+
     virtual void handle_chat(socket_t fd, const json::Value& req) = 0;
+    virtual void handle_anthropic_messages(socket_t fd, const json::Value& req, const std::string& cors) {
+        (void)req;
+        send_json(fd, 404, format_anthropic_error_json("not_found_error", "messages endpoint not supported"), cors);
+    }
+    virtual void handle_anthropic_count_tokens(socket_t fd, const json::Value& req, const std::string& cors) {
+        (void)req;
+        send_json(fd, 404, format_anthropic_error_json("not_found_error", "count_tokens endpoint not supported"), cors);
+    }
     virtual void handle_completion(socket_t fd, const json::Value& req) {
         (void)req;
         send_json(fd, 404, "{\"error\":\"not found\"}");
@@ -1662,11 +1758,16 @@ struct SseDeltaEmitter {
     const std::string& served_name;
     bool stream;
     int keepalive_interval_ms = kSseKeepaliveIntervalMs;
+    AnthropicSseEmitter* anthropic = nullptr;
     std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
 
     bool send_delta(const std::string& field, const std::string& text) {
         if (!stream || text.empty()) return true;
         last_write = std::chrono::steady_clock::now();
+        if (anthropic != nullptr) {
+            if (field == "reasoning") return anthropic->push_thinking(text);
+            return anthropic->push_text(text);
+        }
         return HttpServerBase::send_sse_delta(fd, served_name, field, text);
     }
 
@@ -1691,6 +1792,9 @@ struct SseDeltaEmitter {
     bool send_tool_call(const json::Value& tc, size_t index) {
         if (!stream) return true;
         last_write = std::chrono::steady_clock::now();
+        if (anthropic != nullptr) {
+            return anthropic->emit_tool_use(tc);
+        }
         return HttpServerBase::send_sse_tool_call(fd, served_name, tc, index);
     }
 
@@ -1698,6 +1802,11 @@ struct SseDeltaEmitter {
                               const std::string& name, const std::string& args_delta) {
         if (!stream) return true;
         last_write = std::chrono::steady_clock::now();
+        if (anthropic != nullptr) {
+            if (!id.empty() && !anthropic->start_tool_use(id, name)) return false;
+            if (!args_delta.empty() && !anthropic->push_tool_json_delta(args_delta)) return false;
+            return true;
+        }
         return HttpServerBase::send_sse_tool_call_delta(fd, served_name, index, id, name, args_delta);
     }
 
@@ -1718,7 +1827,8 @@ static constexpr size_t kMaxStopSequences = 4;
 // Empty strings are ignored. Returns false with an error message on invalid type or >4 entries.
 inline bool parse_stop_sequences(const json::Value& req,
                                  std::vector<std::string>& out,
-                                 std::string& err_out) {
+                                 std::string& err_out,
+                                 size_t max_stops = kMaxStopSequences) {
     out.clear();
     err_out.clear();
     if (!req.contains("stop")) return true;
@@ -1729,8 +1839,8 @@ inline bool parse_stop_sequences(const json::Value& req,
         return true;
     }
     if (v.is_array()) {
-        if (v.arr.size() > kMaxStopSequences) {
-            err_out = "'stop' array must have at most 4 items";
+        if (v.arr.size() > max_stops) {
+            err_out = "'stop' array must have at most " + std::to_string(max_stops) + " items";
             return false;
         }
         for (const auto& item : v.arr) {
@@ -1745,7 +1855,7 @@ inline bool parse_stop_sequences(const json::Value& req,
         }
         return true;
     }
-    err_out = "'stop' must be a string, an array of up to 4 strings, or null";
+    err_out = "'stop' must be a string, an array of up to " + std::to_string(max_stops) + " strings, or null";
     return false;
 }
 
@@ -1756,6 +1866,7 @@ inline bool parse_stop_sequences(const json::Value& req,
 class StopSequenceMatcher {
     std::vector<std::string> stops_;
     std::string pending_;
+    std::string matched_stop_;
     bool matched_ = false;
 
 public:
@@ -1768,6 +1879,7 @@ public:
 
     bool active() const { return !stops_.empty(); }
     bool matched() const { return matched_; }
+    const std::string& matched_stop() const { return matched_stop_; }
 
     struct StepResult {
         std::string emit;
@@ -1782,15 +1894,18 @@ public:
         pending_.append(piece.data(), piece.size());
 
         size_t best_pos = std::string::npos;
-        for (const auto& s : stops_) {
-            size_t pos = pending_.find(s);
+        size_t best_idx = 0;
+        for (size_t idx = 0; idx < stops_.size(); ++idx) {
+            size_t pos = pending_.find(stops_[idx]);
             if (pos != std::string::npos && pos < best_pos) {
                 best_pos = pos;
+                best_idx = idx;
             }
         }
         if (best_pos != std::string::npos) {
             std::string out = pending_.substr(0, best_pos);
             pending_.clear();
+            matched_stop_ = stops_[best_idx];
             matched_ = true;
             return {std::move(out), true};
         }
