@@ -6,6 +6,7 @@ namespace ink {
 
 struct Qwen4CudaSsdLayout {
     bool fp8_kv = false;
+    bool ssm_fp16 = false;
     int n_full = 0;
     int n_lin = 0;
     int kv_heads_loc = 0;
@@ -26,7 +27,9 @@ struct Qwen4CudaSsdLayout {
     size_t ple_conv_bytes = 0;
 
     uint32_t expected_flags() const noexcept {
-        return fp8_kv ? kSsdKvFlagQwen4CudaFp8 : kSsdKvFlagQwen4CudaBf16;
+        uint32_t f = fp8_kv ? kSsdKvFlagQwen4CudaFp8 : kSsdKvFlagQwen4CudaBf16;
+        if (ssm_fp16) f |= kSsdKvFlagSsmFp16;
+        return f;
     }
 
     size_t per_layer_block_bytes() const noexcept {
