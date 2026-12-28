@@ -499,6 +499,76 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     model_.forward_verify_greedy(w_toks, wt, 1, w_out);
                 }
             }
+            int wu_batch_slots = std::min(4, max_slots);
+            int wu_slot_cap = std::min(model_.max_seq_len, 18);
+            bool batch_blocks_ok = (wu_batch_slots >= 2 && wu_slot_cap >= 3 && ensure_blocks(0, wu_slot_cap));
+            for (int s = 1; batch_blocks_ok && s < wu_batch_slots; ++s) {
+                if (!ensure_blocks(s, wu_slot_cap)) batch_blocks_ok = false;
+            }
+            if (batch_blocks_ok) {
+                for (int s = 1; s < wu_batch_slots; ++s) {
+                    model_.forward_and_greedy(w_toks, 1, 0, s);
+                    model_.commit_dspark_context(1, s);
+                }
+                int32_t wb_toks[16] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
+                int32_t wb_slots[16] = {};
+                int32_t wb_pos[16] = {};
+                int32_t wb_out[16] = {};
+                static constexpr int kWuBuckets[] = {2, 4, 6, 8, 10, 12, 16};
+                for (int bk : kWuBuckets) {
+                    if (bk > model_.max_batch_tokens) continue;
+                    int ns = (bk <= 10) ? std::min(2, wu_batch_slots) : wu_batch_slots;
+                    int per = bk / ns;
+                    int rem = bk % ns;
+                    int max_cnt = per + (rem > 0 ? 1 : 0);
+                    if (1 + max_cnt > wu_slot_cap) continue;
+                    int idx = 0;
+                    for (int s = 0; s < ns; ++s) {
+                        int cnt = per + (s < rem ? 1 : 0);
+                        for (int j = 0; j < cnt; ++j) {
+                            wb_slots[idx] = s;
+                            wb_pos[idx] = 1 + j;
+                            ++idx;
+                        }
+                    }
+                    for (int rep = 0; rep < 2; ++rep) {
+                        model_.forward_batch_decode_greedy(wb_toks, wb_slots, wb_pos, bk, wb_out);
+                    }
+                }
+                int32_t wd_anchors[4] = {1, 1, 1, 1};
+                int32_t wd_pos[4] = {1, 1, 1, 1};
+                int32_t wd_slots[4] = {0, 1, 2, 3};
+                int32_t wd_drafts[32] = {};
+                int dl2 = std::min(4, wu_b);
+                if (dl2 >= 1) {
+                    for (int rep = 0; rep < 2; ++rep) {
+                        model_.draft_tokens_batch(wd_anchors, wd_pos, wd_slots, 2, dl2, wd_drafts);
+                    }
+                }
+                if (wu_batch_slots >= 3) {
+                    int dl3 = std::min(5, wu_b);
+                    if (dl3 >= 1) {
+                        for (int rep = 0; rep < 2; ++rep) {
+                            model_.draft_tokens_batch(wd_anchors, wd_pos, wd_slots, 3, dl3, wd_drafts);
+                        }
+                    }
+                }
+                if (wu_batch_slots >= 4) {
+                    int dl4 = std::min(5, wu_b);
+                    if (dl4 >= 1) {
+                        for (int rep = 0; rep < 2; ++rep) {
+                            model_.draft_tokens_batch(wd_anchors, wd_pos, wd_slots, 4, dl4, wd_drafts);
+                        }
+                    }
+                }
+                for (int s = 1; s < wu_batch_slots; ++s) {
+                    release_slot(s);
+                    if (slot_pc_info.enabled) slot_pc.clear_slot(s);
+                    slot_dspark_valid[s] = false;
+                    slot_dspark_start[s] = -1;
+                    slot_dspark_written[s] = 0;
+                }
+            }
             release_slot(0);
             if (slot_pc_info.enabled) slot_pc.clear_slot(0);
             slot_dspark_valid[0] = false;

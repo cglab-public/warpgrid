@@ -294,10 +294,12 @@ struct DeepSeekV41Model::Impl {
     cudaEvent_t ev_worker_h2d_done = nullptr;
     bool worker_h2d_pending = false;
     bool engram_tp = false;
+    bool engram_is_safetensors = false;
+    bool engram_bf16_io = false;
     static constexpr uint32_t kMaxShexpOverlapT = 32u;
     static constexpr uint32_t kIdxScoreTile = 32u;
-    static constexpr size_t kDefaultMaxBatchGraphs = 4u;
-    static constexpr uint64_t kMinBatchGraphHeadroomBytes = 4ull * 1024ull * 1024ull * 1024ull;
+    static constexpr size_t kDefaultMaxBatchGraphs = 12u;
+    static constexpr uint64_t kMinBatchGraphHeadroomBytes = 1ull * 1024ull * 1024ull * 1024ull;
     DsTpNcclComm comm;
     DsEpPlan ep_plan;
     bool has_engram = false;
@@ -898,23 +900,31 @@ struct DeepSeekV41Model::Impl {
 
     void run_engram_kv(const CudaWeightBuf& w, const float* x_full, uint32_t T) {
         if (engram_tp && comm.tp_size > 1) {
-            uint32_t local_K = w.cols;
-            uint32_t full_K = local_K * (uint32_t)comm.tp_size;
-            uint32_t col_off = (uint32_t)comm.tp_rank * local_K;
-            cuda_gguf::launch_slice_cols_f32(x_full, b_norm, T, full_K, local_K, col_off, stream);
-            run_linear(w, b_norm, b_engram_kv, T);
+            if (engram_bf16_io) {
+                cuda_gguf::launch_gemv_xbf16(w.type, reinterpret_cast<const uint16_t*>(x_full), w.ptr, b_engram_kv, T, w.rows, w.cols, stream);
+            } else {
+                uint32_t local_K = w.cols;
+                uint32_t full_K = local_K * (uint32_t)comm.tp_size;
+                uint32_t col_off = (uint32_t)comm.tp_rank * local_K;
+                cuda_gguf::launch_slice_cols_f32(x_full, b_norm, T, full_K, local_K, col_off, stream);
+                run_linear(w, b_norm, b_engram_kv, T);
+            }
             size_t elems = (size_t)T * (size_t)w.rows;
 #ifdef WARPGRID_USE_IBVERBS
-            if (elems > 0u && comm.rdma.active() && elems <= (size_t)comm.rdma.max_elems()) {
+            if (elems > 0u && comm.rdma.active() && T <= 32u) {
                 check_rdma_ok();
-                cuda_gguf::launch_rdma_pack_bf16_signal(
-                    b_engram_kv, comm.rdma.send_dev(), (uint32_t)elems,
-                    DsTpRdmaAllReduce::kSlotElems, DsTpRdmaAllReduce::kSlotMask,
-                    comm.rdma.seq_dev(), comm.rdma.ctrl_elems_dev(), comm.rdma.ctrl_doorbell_dev(), stream);
-                cuda_gguf::launch_rdma_wait_add_bf16(
-                    comm.rdma.send_dev(), comm.rdma.recv_dev(), b_engram_kv, (uint32_t)elems,
-                    DsTpRdmaAllReduce::kSlotElems, DsTpRdmaAllReduce::kSlotMask,
-                    comm.rdma.seq_dev(), comm.rdma.ctrl_done_dev(), comm.rdma.ctrl_abort_dev(), stream);
+                size_t max_e = (size_t)comm.rdma.max_elems();
+                for (size_t off = 0u; off < elems; off += max_e) {
+                    uint32_t chunk = (uint32_t)std::min<size_t>(max_e, elems - off);
+                    cuda_gguf::launch_rdma_pack_bf16_signal(
+                        b_engram_kv + off, comm.rdma.send_dev(), chunk,
+                        DsTpRdmaAllReduce::kSlotElems, DsTpRdmaAllReduce::kSlotMask,
+                        comm.rdma.seq_dev(), comm.rdma.ctrl_elems_dev(), comm.rdma.ctrl_doorbell_dev(), stream);
+                    cuda_gguf::launch_rdma_wait_add_bf16(
+                        comm.rdma.send_dev(), comm.rdma.recv_dev(), b_engram_kv + off, chunk,
+                        DsTpRdmaAllReduce::kSlotElems, DsTpRdmaAllReduce::kSlotMask,
+                        comm.rdma.seq_dev(), comm.rdma.ctrl_done_dev(), comm.rdma.ctrl_abort_dev(), stream);
+                }
                 return;
             }
 #endif
@@ -933,28 +943,32 @@ struct DeepSeekV41Model::Impl {
 
     void run_engram_apply_chunked(const CudaWeightBuf& w, const float* x_full, uint16_t* streams_bf16,
                                   const float* gate, uint32_t T, uint32_t D, uint32_t hc, float eps, size_t ple_dim) {
+        size_t local_ple_dim = (engram_bf16_io && engram_tp && comm.tp_size > 1) ? (ple_dim / (size_t)comm.tp_size) : ple_dim;
         for (uint32_t off = 0u; off < T; off += kMaxEngramChunkT) {
             uint32_t tc = std::min<uint32_t>(kMaxEngramChunkT, T - off);
-            run_engram_kv(w, x_full + (size_t)off * ple_dim, tc);
+            const float* x_ptr = engram_bf16_io
+                ? reinterpret_cast<const float*>(reinterpret_cast<const uint16_t*>(x_full) + (size_t)off * local_ple_dim)
+                : (x_full + (size_t)off * ple_dim);
+            run_engram_kv(w, x_ptr, tc);
             cuda_gguf::launch_engram_apply(streams_bf16 + (size_t)off * (size_t)hc * (size_t)D,
                                            b_engram_kv, gate, tc, D, hc, eps, stream);
         }
     }
-    void bcast_f32_fast(float* buf, size_t elems) {
+    void bcast_f32_fast_src_dst(float* src_r0, float* dst_r1, size_t elems) {
         if (comm.tp_size <= 1 || elems == 0) return;
 #ifdef WARPGRID_USE_IBVERBS
         if (comm.rdma.active() && elems * 2u <= (size_t)comm.rdma.max_elems()) {
             check_rdma_ok();
             if (comm.tp_rank == 0) {
                 cuda_gguf::launch_rdma_bcast_send_f32(
-                    buf, (uint32_t)elems, nullptr, 0u, nullptr, 0u,
+                    src_r0, (uint32_t)elems, nullptr, 0u, nullptr, 0u,
                     comm.rdma.send_dev(), DsTpRdmaAllReduce::kSlotElems, DsTpRdmaAllReduce::kSlotMask,
                     comm.rdma.seq_dev(), comm.rdma.ctrl_elems_dev(),
                     comm.rdma.ctrl_doorbell_dev(), comm.rdma.ctrl_done_dev(),
                     comm.rdma.ctrl_abort_dev(), stream);
             } else {
                 cuda_gguf::launch_rdma_bcast_recv_f32(
-                    buf, (uint32_t)elems, nullptr, 0u, nullptr, 0u,
+                    dst_r1, (uint32_t)elems, nullptr, 0u, nullptr, 0u,
                     comm.rdma.recv_dev(), DsTpRdmaAllReduce::kSlotElems, DsTpRdmaAllReduce::kSlotMask,
                     comm.rdma.seq_dev(), comm.rdma.ctrl_elems_dev(),
                     comm.rdma.ctrl_doorbell_dev(), comm.rdma.ctrl_done_dev(),
@@ -963,7 +977,32 @@ struct DeepSeekV41Model::Impl {
             return;
         }
 #endif
-        comm.broadcast_f32(buf, elems, 0, stream);
+        comm.broadcast_f32(comm.tp_rank == 0 ? src_r0 : dst_r1, elems, 0, stream);
+    }
+    void bcast_f32_fast(float* buf, size_t elems) {
+        bcast_f32_fast_src_dst(buf, buf, elems);
+    }
+    void upload_and_bcast_engram_bf16(int e_idx, uint16_t* raw_bf16, int T, size_t ple_dim) {
+        size_t local_ple = ple_dim / 2u;
+        size_t elems_local = (size_t)T * local_ple;
+        uint16_t* dev_bf16 = reinterpret_cast<uint16_t*>(b_engram_rows[(size_t)e_idx]);
+        if (comm.tp_size <= 1 || comm.tp_rank == 0) {
+            uint16_t* packed = raw_bf16 + h_engram_tmp.size();
+            uint16_t* dst0 = packed;
+            uint16_t* dst1 = packed + elems_local;
+            for (int t = 0; t < T; ++t) {
+                const uint16_t* src = raw_bf16 + (size_t)t * ple_dim;
+                std::memcpy(dst0 + (size_t)t * local_ple, src, local_ple * sizeof(uint16_t));
+                std::memcpy(dst1 + (size_t)t * local_ple, src + local_ple, local_ple * sizeof(uint16_t));
+            }
+            cudaMemcpyAsync(dev_bf16, packed, (size_t)T * ple_dim * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
+        }
+        if (comm.tp_size > 1) {
+            bcast_f32_fast_src_dst(
+                reinterpret_cast<float*>(dev_bf16 + elems_local),
+                reinterpret_cast<float*>(dev_bf16),
+                elems_local / 2u);
+        }
     }
     struct SegGraph {
         cudaGraphExec_t seg[kDsColdMoeMaxGraphSegs] = {};
@@ -2578,6 +2617,60 @@ struct DeepSeekV41Model::Impl {
             bcast_u8_from_host(reinterpret_cast<const uint8_t*>(tmp_bf16.data()), reinterpret_cast<uint8_t*>(d), total * sizeof(uint16_t));
         } else if (total > 0) {
             cuda_check(cudaMemcpy(d, tmp_bf16.data(), total * sizeof(uint16_t), cudaMemcpyHostToDevice), "load_st_dense");
+        }
+        CudaWeightBuf wb;
+        wb.ptr = reinterpret_cast<const uint8_t*>(d);
+        wb.owned = true;
+        wb.type = GgmlType::BF16;
+        wb.rows = dims[0];
+        wb.cols = dims[1];
+        return wb;
+    }
+
+    CudaWeightBuf load_st_dense_col_shard(const ShardedSafetensors& st, const std::string& name) {
+        if (comm.tp_size <= 1) return load_st_dense(st, name, true);
+        uint32_t dims[2] = {0, 0};
+        std::vector<uint16_t> r0_buf;
+        std::vector<uint16_t> r1_buf;
+        if (comm.tp_rank == 0) {
+            const auto& m = st.info(name);
+            if (m.shape.size() != 2) throw std::runtime_error("Expected 2D dense tensor: " + name);
+            uint32_t rows = (uint32_t)m.shape[0];
+            uint32_t full_k = (uint32_t)m.shape[1];
+            if ((full_k % (uint32_t)comm.tp_size) != 0u) {
+                throw std::runtime_error("Dense col shard requires cols divisible by tp_size: " + name);
+            }
+            uint32_t local_k = full_k / (uint32_t)comm.tp_size;
+            dims[0] = rows;
+            dims[1] = local_k;
+            size_t total = (size_t)rows * (size_t)full_k;
+            std::vector<uint16_t> tmp_bf16(total);
+            if (m.dtype == "BF16") {
+                st.read_into(name, tmp_bf16.data(), total * sizeof(uint16_t));
+            } else {
+                std::vector<uint8_t> raw(m.nbytes);
+                st.read_into(name, raw.data(), raw.size());
+                std::vector<float> tmp_f32(total);
+                st_to_f32(m.dtype, raw.data(), tmp_f32.data(), total);
+                for (size_t i = 0; i < total; ++i) tmp_bf16[i] = f32_to_bf16_host(tmp_f32[i]);
+            }
+            r0_buf.resize((size_t)rows * (size_t)local_k);
+            r1_buf.resize((size_t)rows * (size_t)local_k);
+            for (uint32_t r = 0; r < rows; ++r) {
+                const uint16_t* src = tmp_bf16.data() + (size_t)r * (size_t)full_k;
+                std::memcpy(r0_buf.data() + (size_t)r * (size_t)local_k, src, (size_t)local_k * sizeof(uint16_t));
+                std::memcpy(r1_buf.data() + (size_t)r * (size_t)local_k, src + local_k, (size_t)local_k * sizeof(uint16_t));
+            }
+            comm.ctrl.broadcast_bytes(dims, sizeof(dims));
+        } else {
+            comm.ctrl.recv_bytes(dims, sizeof(dims));
+        }
+        size_t shard_elems = (size_t)dims[0] * (size_t)dims[1];
+        uint16_t* d = alloc_dev<uint16_t>(shard_elems);
+        bcast_u8_from_host(comm.tp_rank == 0 ? reinterpret_cast<const uint8_t*>(r1_buf.data()) : nullptr,
+                           reinterpret_cast<uint8_t*>(d), shard_elems * sizeof(uint16_t));
+        if (comm.tp_rank == 0 && shard_elems > 0) {
+            cuda_check(cudaMemcpy(d, r0_buf.data(), shard_elems * sizeof(uint16_t), cudaMemcpyHostToDevice), "load_st_dense_col_shard_r0");
         }
         CudaWeightBuf wb;
         wb.ptr = reinterpret_cast<const uint8_t*>(d);
@@ -5459,6 +5552,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                     }
                 }
                 impl_->has_engram = true;
+                impl_->engram_is_safetensors = engram.is_safetensors();
             } else if (!cfg.ple_layers.empty()) {
                 fprintf(stderr, "[warpgrid-ds-exl3] External Engram tables not provided; running with Engram disabled\n");
             }
@@ -5575,7 +5669,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             h.max_slots = max_slots;
             h.max_seq_len = max_seq_len;
             h.max_batch_tokens = max_batch_tokens;
-            h.has_engram = impl_->has_engram ? 1 : 0;
+            h.has_engram = (impl_->has_engram ? 1 : 0) | (engram.is_safetensors() ? 2 : 0);
             h.is_exl3 = impl_->is_exl3 ? 1 : 0;
             h.n_compress = (uint32_t)cfg.compress_ratios.size();
             h.n_kv_src = (uint32_t)cfg.kv_src.size();
@@ -5630,7 +5724,8 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             max_slots = h.max_slots;
             max_seq_len = h.max_seq_len;
             max_batch_tokens = h.max_batch_tokens;
-            impl_->has_engram = (h.has_engram != 0);
+            impl_->has_engram = ((h.has_engram & 1) != 0);
+            impl_->engram_is_safetensors = ((h.has_engram & 2) != 0);
             impl_->is_exl3 = (h.is_exl3 != 0);
             cfg.compress_ratios.resize(h.n_compress);
             cfg.kv_src.resize(h.n_kv_src);
@@ -5678,6 +5773,24 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     max_blocks_per_seq = (max_seq_len + 63) / 64;
     num_kv_blocks = max_slots * max_blocks_per_seq;
     num_snapshots = 0;
+
+    if (impl_->is_exl3 && impl_->has_engram && tp_size == 2 && !cfg.ple_layers.empty()) {
+        uint8_t all_dense_ewkv = 1u;
+        if (tp_rank == 0) {
+            if (!st_exl3.has("embed.weight")) st_exl3.open_dir(model_path);
+            for (int lid : cfg.ple_layers) {
+                std::string ep = "layers." + std::to_string(lid) + ".";
+                if (st_exl3.has(ep + "engram.wkv.trellis") || !st_exl3.has(ep + "engram.wkv.weight")) {
+                    all_dense_ewkv = 0u;
+                    break;
+                }
+            }
+            impl_->comm.ctrl.broadcast_bytes(&all_dense_ewkv, 1);
+        } else {
+            impl_->comm.ctrl.recv_bytes(&all_dense_ewkv, 1);
+        }
+        impl_->engram_tp = (all_dense_ewkv != 0u);
+    }
 
     uint32_t rc_flags = 0u;
     if (impl_->is_exl3) rc_flags |= (kRankCacheFlagExl3 | kRankCacheFlagExl3HalfBit);
@@ -5993,7 +6106,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         }
         if (impl_->is_exl3) {
             if (tp_size <= 1 || tp_rank == 0) {
-                st_exl3.open_dir(model_path);
+                if (!st_exl3.has("embed.weight")) st_exl3.open_dir(model_path);
                 const auto& em = st_exl3.info("embed.weight");
                 if (em.dtype != "BF16") throw std::runtime_error("Expected BF16 embed.weight, got " + em.dtype);
                 impl_->h_embed_bf16.resize(em.nbytes / sizeof(uint16_t));
@@ -6083,11 +6196,11 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                     lw.idx_proj = impl_->load_st_dense(st_exl3, p + "attn.indexer.weights_proj.weight", true);
                 }
                 if (cfg.engram_index(l) >= 0 && impl_->has_engram) {
-                    // Replicating engram.wkv avoids two 191 MB AllReduces in prefill_4k
-                    // and two RDMA AllReduces per decode step across all concurrencies.
-                    // Support both EXL3-quantized (.trellis) and lossless dense FP16/BF16 (.weight, e.g. -eb 16).
-                    impl_->engram_tp = false;
-                    lw.engram_kv = load_exl3_or_dense(p + "engram.wkv", true);
+                    if (impl_->engram_tp) {
+                        lw.engram_kv = impl_->load_st_dense_col_shard(st_exl3, p + "engram.wkv.weight");
+                    } else {
+                        lw.engram_kv = load_exl3_or_dense(p + "engram.wkv", true);
+                    }
                     lw.engram_gate = impl_->load_st_engram_gate(st_exl3, p + "engram.k_weight", p + "engram.q_weight");
                 }
 
@@ -6475,6 +6588,10 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     size_t idx_score_rows = std::min<size_t>(std::max<size_t>(Tmax, idx_score_cap), idx_score_cap);
     impl_->b_idx_scores = impl_->alloc_dev<float>(idx_score_rows * (size_t)(max_seq_len + 16));
 
+    impl_->engram_bf16_io = (impl_->is_exl3 && impl_->has_engram && impl_->engram_is_safetensors && impl_->engram_tp &&
+                             tp_size == 2 && (cfg.ple_n_heads % 2) == 0 && cfg.ple_head_dim > 0 &&
+                             cfg.ple_layers.size() == 2 && cfg.ple_layers[0] > 0 &&
+                             cfg.ple_layers[1] > cfg.ple_layers[0] && cfg.ple_layers[1] < cfg.num_hidden_layers);
     size_t ple_dim = (size_t)std::max(1, cfg.ple_n_heads * cfg.ple_head_dim);
     size_t n_ple = std::max<size_t>(1, cfg.ple_layers.size());
     impl_->b_engram_rows.resize(n_ple);
@@ -8001,7 +8118,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                            cfg.ple_layers[0] > 0 && cfg.ple_layers[1] > cfg.ple_layers[0] &&
                            cfg.ple_layers[1] < cfg.num_hidden_layers);
     bool async_engram_l1 = (impl_->is_exl3 && impl_->has_engram && cfg.ple_layers.size() == 2 &&
-                            T > 8 && cfg.ple_n_heads > 0 && cfg.ple_head_dim > 0);
+                            (T > 8 || bp.active) && cfg.ple_n_heads > 0 && cfg.ple_head_dim > 0);
     bool async_engram_l0 = (async_engram_l1 && cfg.ple_layers[0] > 0 &&
                             cfg.ple_layers[1] > cfg.ple_layers[0]);
     struct PrefetchGuard {
@@ -8019,11 +8136,59 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
             }
         }
     };
+    auto zero_engram_image_rows_bf16 = [&](uint16_t* h_buf, size_t ple_dim_arg) {
+        if (!cfg.has_vision || bp.active || !h_tokens) return;
+        const auto& sv = impl_->slot_vision[(size_t)slot_id];
+        if (sv.n_tokens <= 0) return;
+        for (int t = 0; t < T; ++t) {
+            if (h_tokens[t] == cfg.image_token_id) {
+                std::memset(h_buf + (size_t)t * ple_dim_arg, 0, ple_dim_arg * sizeof(uint16_t));
+            }
+        }
+    };
     const bool chunk_has_img = (!bp.active && cfg.has_vision)
         ? impl_->prepare_chunk_image_mask(slot_id, start_pos, T)
         : false;
     auto deliver_engram_layer = [&](int e_idx) {
         size_t ple_dim = (size_t)cfg.ple_n_heads * (size_t)cfg.ple_head_dim;
+        if (impl_->engram_bf16_io) {
+            uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(
+                (e_idx == 1) ? impl_->h_engram_tmp_async.data() : impl_->h_engram_tmp.data());
+            if (tp_size <= 1 || tp_rank == 0) {
+                const auto& hist = impl_->slot_tok_history[(size_t)slot_id];
+                std::vector<int32_t> row_ids((size_t)cfg.ple_n_heads, 0);
+                std::vector<uint64_t> all_rows((size_t)T * (size_t)cfg.ple_n_heads, 0);
+                for (int t = 0; t < T; ++t) {
+                    if (impl_->active_tree) {
+                        int32_t branch_toks[8];
+                        int b_len = 0;
+                        int cur = t;
+                        while (cur >= 0 && b_len < 8) {
+                            branch_toks[b_len++] = h_tokens[cur];
+                            cur = impl_->active_tree_parent[cur];
+                        }
+                        std::vector<int32_t> tmp_hist;
+                        int base_keep = std::max(0, start_pos - 4);
+                        tmp_hist.reserve((size_t)(start_pos - base_keep + b_len));
+                        for (int p = base_keep; p < start_pos; ++p) {
+                            tmp_hist.push_back((p < (int)hist.size()) ? hist[(size_t)p] : 0);
+                        }
+                        for (int j = b_len - 1; j >= 0; --j) tmp_hist.push_back(branch_toks[j]);
+                        cfg.engram_hash_token(e_idx, tmp_hist, (int)tmp_hist.size() - 1, row_ids.data());
+                    } else {
+                        cfg.engram_hash_token(e_idx, hist, start_pos + t, row_ids.data());
+                    }
+                    for (int h = 0; h < cfg.ple_n_heads; ++h) {
+                        all_rows[(size_t)t * (size_t)cfg.ple_n_heads + (size_t)h] = (uint64_t)(uint32_t)row_ids[(size_t)h];
+                    }
+                }
+                engram.lookup_layer_rows_parallel_bf16(cfg.ple_layers[(size_t)e_idx], all_rows.data(), all_rows.size(),
+                                                       h_bf16, (size_t)cfg.ple_head_dim);
+                zero_engram_image_rows_bf16(h_bf16, ple_dim);
+            }
+            impl_->upload_and_bcast_engram_bf16(e_idx, h_bf16, T, ple_dim);
+            return;
+        }
         if (tp_size <= 1 || tp_rank == 0) {
             const auto& hist = impl_->slot_tok_history[(size_t)slot_id];
             std::vector<int32_t> row_ids((size_t)cfg.ple_n_heads, 0);
@@ -8136,13 +8301,25 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                     std::vector<uint64_t> all_rows((size_t)T * (size_t)cfg.ple_n_heads, 0);
                     fill_engram_rows((int)e_idx, all_rows);
                     if (async_engram_l0 && e_idx == 0 && engram.is_open()) {
-                        engram.prefetch_layer_rows_async(cfg.ple_layers[0], std::move(all_rows),
-                                                         impl_->h_engram_tmp.data(), (size_t)cfg.ple_head_dim);
+                        if (impl_->engram_bf16_io) {
+                            engram.prefetch_layer_rows_async_bf16(
+                                cfg.ple_layers[0], std::move(all_rows),
+                                reinterpret_cast<uint16_t*>(impl_->h_engram_tmp.data()), (size_t)cfg.ple_head_dim);
+                        } else {
+                            engram.prefetch_layer_rows_async(cfg.ple_layers[0], std::move(all_rows),
+                                                             impl_->h_engram_tmp.data(), (size_t)cfg.ple_head_dim);
+                        }
                         continue;
                     }
                     if (async_engram_l1 && e_idx == 1 && engram.is_open()) {
-                        engram.prefetch_layer_rows_async(cfg.ple_layers[e_idx], std::move(all_rows),
-                                                         impl_->h_engram_tmp_async.data(), (size_t)cfg.ple_head_dim);
+                        if (impl_->engram_bf16_io) {
+                            engram.prefetch_layer_rows_async_bf16(
+                                cfg.ple_layers[e_idx], std::move(all_rows),
+                                reinterpret_cast<uint16_t*>(impl_->h_engram_tmp_async.data()), (size_t)cfg.ple_head_dim);
+                        } else {
+                            engram.prefetch_layer_rows_async(cfg.ple_layers[e_idx], std::move(all_rows),
+                                                             impl_->h_engram_tmp_async.data(), (size_t)cfg.ple_head_dim);
+                        }
                         continue;
                     }
                     float* h_buf = (e_idx == 1) ? impl_->h_engram_tmp_async.data() : impl_->h_engram_tmp.data();
@@ -9296,14 +9473,23 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                 deliver_engram_layer(e_idx);
             } else if (async_engram_l0 && e_idx == 0) {
                 size_t ple_dim = (size_t)cfg.ple_n_heads * (size_t)cfg.ple_head_dim;
-                if (tp_size <= 1 || tp_rank == 0) {
-                    engram.wait_prefetch();
-                    zero_engram_image_rows(impl_->h_engram_tmp.data(), ple_dim);
-                    cudaMemcpyAsync(impl_->b_engram_rows[0], impl_->h_engram_tmp.data(),
-                                    (size_t)T * ple_dim * sizeof(float), cudaMemcpyHostToDevice, impl_->stream);
-                }
-                if (tp_size > 1) {
-                    impl_->comm.broadcast_f32(impl_->b_engram_rows[0], (size_t)T * ple_dim, 0, impl_->stream);
+                if (impl_->engram_bf16_io) {
+                    uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(impl_->h_engram_tmp.data());
+                    if (tp_size <= 1 || tp_rank == 0) {
+                        engram.wait_prefetch();
+                        zero_engram_image_rows_bf16(h_bf16, ple_dim);
+                    }
+                    impl_->upload_and_bcast_engram_bf16(0, h_bf16, T, ple_dim);
+                } else {
+                    if (tp_size <= 1 || tp_rank == 0) {
+                        engram.wait_prefetch();
+                        zero_engram_image_rows(impl_->h_engram_tmp.data(), ple_dim);
+                        cudaMemcpyAsync(impl_->b_engram_rows[0], impl_->h_engram_tmp.data(),
+                                        (size_t)T * ple_dim * sizeof(float), cudaMemcpyHostToDevice, impl_->stream);
+                    }
+                    if (tp_size > 1) {
+                        impl_->comm.broadcast_f32(impl_->b_engram_rows[0], (size_t)T * ple_dim, 0, impl_->stream);
+                    }
                 }
                 if ((tp_size <= 1 || tp_rank == 0) && engram.is_open()) {
                     std::vector<int32_t> row_ids((size_t)cfg.ple_n_heads, 0);
@@ -9327,19 +9513,34 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                             }
                         }
                     }
-                    engram.prefetch_layer_rows_async(cfg.ple_layers[1], std::move(rows1),
-                                                     impl_->h_engram_tmp_async.data(), (size_t)cfg.ple_head_dim);
+                    if (impl_->engram_bf16_io) {
+                        engram.prefetch_layer_rows_async_bf16(
+                            cfg.ple_layers[1], std::move(rows1),
+                            reinterpret_cast<uint16_t*>(impl_->h_engram_tmp_async.data()), (size_t)cfg.ple_head_dim);
+                    } else {
+                        engram.prefetch_layer_rows_async(cfg.ple_layers[1], std::move(rows1),
+                                                         impl_->h_engram_tmp_async.data(), (size_t)cfg.ple_head_dim);
+                    }
                 }
             } else if (async_engram_l1 && e_idx == 1) {
                 size_t ple_dim = (size_t)cfg.ple_n_heads * (size_t)cfg.ple_head_dim;
-                if (tp_size <= 1 || tp_rank == 0) {
-                    engram.wait_prefetch();
-                    zero_engram_image_rows(impl_->h_engram_tmp_async.data(), ple_dim);
-                    cudaMemcpyAsync(impl_->b_engram_rows[1], impl_->h_engram_tmp_async.data(),
-                                    (size_t)T * ple_dim * sizeof(float), cudaMemcpyHostToDevice, impl_->stream);
-                }
-                if (tp_size > 1) {
-                    impl_->comm.broadcast_f32(impl_->b_engram_rows[1], (size_t)T * ple_dim, 0, impl_->stream);
+                if (impl_->engram_bf16_io) {
+                    uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(impl_->h_engram_tmp_async.data());
+                    if (tp_size <= 1 || tp_rank == 0) {
+                        engram.wait_prefetch();
+                        zero_engram_image_rows_bf16(h_bf16, ple_dim);
+                    }
+                    impl_->upload_and_bcast_engram_bf16(1, h_bf16, T, ple_dim);
+                } else {
+                    if (tp_size <= 1 || tp_rank == 0) {
+                        engram.wait_prefetch();
+                        zero_engram_image_rows(impl_->h_engram_tmp_async.data(), ple_dim);
+                        cudaMemcpyAsync(impl_->b_engram_rows[1], impl_->h_engram_tmp_async.data(),
+                                        (size_t)T * ple_dim * sizeof(float), cudaMemcpyHostToDevice, impl_->stream);
+                    }
+                    if (tp_size > 1) {
+                        impl_->comm.broadcast_f32(impl_->b_engram_rows[1], (size_t)T * ple_dim, 0, impl_->stream);
+                    }
                 }
             }
             size_t ple_dim_l = (size_t)cfg.ple_n_heads * (size_t)cfg.ple_head_dim;
@@ -13198,6 +13399,26 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
 
     auto deliver_engram_layer = [&](int e_idx) {
         size_t ple_dim = (size_t)cfg.ple_n_heads * (size_t)cfg.ple_head_dim;
+        if (impl_->engram_bf16_io) {
+            uint16_t* h_bf16 = reinterpret_cast<uint16_t*>(
+                (e_idx == 1) ? impl_->h_engram_tmp_async.data() : impl_->h_engram_tmp.data());
+            if (tp_size <= 1 || tp_rank == 0) {
+                std::vector<int32_t> row_ids((size_t)cfg.ple_n_heads, 0);
+                std::vector<uint64_t> all_rows((size_t)B * (size_t)cfg.ple_n_heads, 0);
+                for (int b = 0; b < B; ++b) {
+                    const auto& hist = impl_->slot_tok_history[(size_t)h_slots[b]];
+                    int hpos = (b < active_rows) ? h_positions[b] : 0;
+                    cfg.engram_hash_token(e_idx, hist, hpos, row_ids.data());
+                    for (int h = 0; h < cfg.ple_n_heads; ++h) {
+                        all_rows[(size_t)b * (size_t)cfg.ple_n_heads + (size_t)h] = (uint64_t)(uint32_t)row_ids[(size_t)h];
+                    }
+                }
+                engram.lookup_layer_rows_parallel_bf16(cfg.ple_layers[(size_t)e_idx], all_rows.data(), all_rows.size(),
+                                                       h_bf16, (size_t)cfg.ple_head_dim);
+            }
+            impl_->upload_and_bcast_engram_bf16(e_idx, h_bf16, B, ple_dim);
+            return;
+        }
         if (tp_size <= 1 || tp_rank == 0) {
             std::vector<int32_t> row_ids((size_t)cfg.ple_n_heads, 0);
             std::vector<uint64_t> all_rows((size_t)B * (size_t)cfg.ple_n_heads, 0);

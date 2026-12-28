@@ -46511,6 +46511,107 @@ int main(int argc, char** argv) {
         d.observe(999, &jump_tok, 1);
         EXPECT_EQ(d.size(), static_cast<size_t>(0));
     });
+    run_test("engram_fp8_ue8m0_bf16_bit_exact", []() {
+        std::vector<uint8_t> w(256);
+        for (int i = 0; i < 256; ++i) w[(size_t)i] = static_cast<uint8_t>(i);
+        const uint8_t scales[8] = {0, 1, 64, 120, 127, 128, 134, 200};
+        std::vector<float> fp32_out(256, 0.0f);
+        std::vector<uint16_t> bf16_out(256, 0u);
+        ink::dequant_fp8_e4m3_ue8m0_row(w.data(), scales, fp32_out.data(), 256);
+        ink::dequant_fp8_e4m3_ue8m0_row_bf16(w.data(), scales, bf16_out.data(), 256);
+        for (size_t i = 0; i < 256; ++i) {
+            float from_bf16 = ink::ggml_bf16_to_fp32(bf16_out[i]);
+            uint32_t u_ref = 0, u_got = 0;
+            std::memcpy(&u_ref, &fp32_out[i], 4);
+            std::memcpy(&u_got, &from_bf16, 4);
+            if (std::fabs(fp32_out[i]) < 1e-37f) {
+                EXPECT_TRUE(std::fabs(from_bf16 - fp32_out[i]) <= 1e-36f);
+            } else {
+                EXPECT_EQ(u_got, u_ref);
+            }
+        }
+    });
+    run_test("engram_safetensors_flat_cache_and_bf16_lookup", []() {
+        namespace fs = std::filesystem;
+        fs::path tmp_dir = fs::temp_directory_path() / "wg_test_engram_flat_cache";
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+        fs::create_directories(tmp_dir, ec);
+        const size_t nrows = 32;
+        const size_t row_elems = 64;
+        const size_t scale_elems = row_elems / 32;
+        std::vector<uint8_t> w1(nrows * row_elems), s1(nrows * scale_elems);
+        std::vector<uint8_t> w14(nrows * row_elems), s14(nrows * scale_elems);
+        for (size_t r = 0; r < nrows; ++r) {
+            for (size_t c = 0; c < row_elems; ++c) {
+                w1[r * row_elems + c] = static_cast<uint8_t>((r * 7 + c * 3) & 0x7Fu);
+                w14[r * row_elems + c] = static_cast<uint8_t>((r * 11 + c * 5 + 1) & 0x7Fu);
+            }
+            for (size_t c = 0; c < scale_elems; ++c) {
+                s1[r * scale_elems + c] = static_cast<uint8_t>(120 + ((r + c) % 12));
+                s14[r * scale_elems + c] = static_cast<uint8_t>(118 + ((r * 3 + c) % 14));
+            }
+        }
+        auto write_shard = [&](const fs::path& p, const std::string& wn, const std::string& sn,
+                               const std::vector<uint8_t>& wv, const std::vector<uint8_t>& sv) {
+            std::string hdr = "{\"" + wn + "\":{\"dtype\":\"F8_E4M3\",\"shape\":[" +
+                              std::to_string(nrows) + "," + std::to_string(row_elems) +
+                              "],\"data_offsets\":[0," + std::to_string(wv.size()) + "]},\"" +
+                              sn + "\":{\"dtype\":\"U8\",\"shape\":[" +
+                              std::to_string(nrows) + "," + std::to_string(scale_elems) +
+                              "],\"data_offsets\":[" + std::to_string(wv.size()) + "," +
+                              std::to_string(wv.size() + sv.size()) + "]}}";
+            uint64_t hlen = hdr.size();
+            std::ofstream f(p, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(&hlen), 8);
+            f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+            f.write(reinterpret_cast<const char*>(wv.data()), static_cast<std::streamsize>(wv.size()));
+            f.write(reinterpret_cast<const char*>(sv.data()), static_cast<std::streamsize>(sv.size()));
+        };
+        write_shard(tmp_dir / "model-00001-of-00002.safetensors",
+                    "layers.1.engram.embed.weight", "layers.1.engram.embed.scale", w1, s1);
+        write_shard(tmp_dir / "model-00002-of-00002.safetensors",
+                    "layers.14.engram.embed.weight", "layers.14.engram.embed.scale", w14, s14);
+
+        ink::EngramTable tbl;
+        tbl.open(tmp_dir.string(), 8);
+        EXPECT_TRUE(tbl.is_open());
+        EXPECT_TRUE(tbl.is_safetensors());
+        EXPECT_TRUE(tbl.has_layer_table(1));
+        EXPECT_TRUE(tbl.has_layer_table(14));
+
+        const std::vector<uint64_t> q1 = {3, 1, 3, 7, 15, 1, 20, 31, 0, 12};
+        std::vector<float> out_f32(q1.size() * row_elems, 0.0f);
+        std::vector<uint16_t> out_bf16(q1.size() * row_elems, 0u);
+        tbl.lookup_layer_rows_parallel(1, q1.data(), q1.size(), out_f32.data(), row_elems);
+        tbl.lookup_layer_rows_parallel_bf16(1, q1.data(), q1.size(), out_bf16.data(), row_elems);
+        for (size_t i = 0; i < q1.size(); ++i) {
+            std::vector<float> ref(row_elems, 0.0f);
+            ink::dequant_fp8_e4m3_ue8m0_row(w1.data() + q1[i] * row_elems,
+                                            s1.data() + q1[i] * scale_elems,
+                                            ref.data(), row_elems);
+            for (size_t c = 0; c < row_elems; ++c) {
+                EXPECT_EQ(out_f32[i * row_elems + c], ref[c]);
+                EXPECT_EQ(ink::ggml_bf16_to_fp32(out_bf16[i * row_elems + c]), ref[c]);
+            }
+        }
+        EXPECT_TRUE(tbl.cache_hits() > 0u);
+
+        const std::vector<uint64_t> q14 = {2, 5, 2, 9, 14, 27};
+        std::vector<uint16_t> out14_bf16(q14.size() * row_elems, 0u);
+        tbl.prefetch_layer_rows_async_bf16(14, q14, out14_bf16.data(), row_elems);
+        tbl.wait_prefetch();
+        for (size_t i = 0; i < q14.size(); ++i) {
+            std::vector<float> ref(row_elems, 0.0f);
+            ink::dequant_fp8_e4m3_ue8m0_row(w14.data() + q14[i] * row_elems,
+                                            s14.data() + q14[i] * scale_elems,
+                                            ref.data(), row_elems);
+            for (size_t c = 0; c < row_elems; ++c) {
+                EXPECT_EQ(ink::ggml_bf16_to_fp32(out14_bf16[i * row_elems + c]), ref[c]);
+            }
+        }
+        fs::remove_all(tmp_dir, ec);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

@@ -305,7 +305,7 @@ inline uint64_t engram_hash_row(const int32_t* tok_ids, int n, uint64_t seed, ui
     return h % table_rows;
 }
 
-inline void dequant_fp8_e4m3_ue8m0_row(const uint8_t* w_fp8, const uint8_t* sc_ue8m0, float* dst, size_t n) {
+inline const float* fp8_e4m3_lut() {
     static const float* kLut = []() {
         static float t[256];
         for (int i = 0; i < 256; ++i) {
@@ -324,6 +324,11 @@ inline void dequant_fp8_e4m3_ue8m0_row(const uint8_t* w_fp8, const uint8_t* sc_u
         }
         return t;
     }();
+    return kLut;
+}
+
+inline void dequant_fp8_e4m3_ue8m0_row(const uint8_t* w_fp8, const uint8_t* sc_ue8m0, float* dst, size_t n) {
+    const float* lut = fp8_e4m3_lut();
     size_t nblk = n / 32;
     for (size_t b = 0; b < nblk; ++b) {
         uint8_t eb = sc_ue8m0[b];
@@ -335,9 +340,38 @@ inline void dequant_fp8_e4m3_ue8m0_row(const uint8_t* w_fp8, const uint8_t* sc_u
         const uint8_t* wp = w_fp8 + b * 32;
         float* dp = dst + b * 32;
         for (int i = 0; i < 32; ++i) {
-            dp[i] = sc * kLut[wp[i]];
+            dp[i] = sc * lut[wp[i]];
         }
     }
+}
+
+inline void dequant_fp8_e4m3_ue8m0_row_bf16(const uint8_t* w_fp8, const uint8_t* sc_ue8m0, uint16_t* dst, size_t n) {
+    const float* lut = fp8_e4m3_lut();
+    size_t nblk = n / 32;
+    for (size_t b = 0; b < nblk; ++b) {
+        uint8_t eb = sc_ue8m0[b];
+        float sc = 5.877471754111438e-39f;
+        if (eb != 0) {
+            uint32_t bits = (uint32_t)eb << 23;
+            std::memcpy(&sc, &bits, 4);
+        }
+        const uint8_t* wp = w_fp8 + b * 32;
+        uint16_t* dp = dst + b * 32;
+        for (int i = 0; i < 32; ++i) {
+            float v = sc * lut[wp[i]];
+            uint32_t u = 0;
+            std::memcpy(&u, &v, 4);
+            dp[i] = static_cast<uint16_t>(u >> 16);
+        }
+    }
+}
+
+inline void dequant_fp8_e4m3_ue8m0_row_t(const uint8_t* w_fp8, const uint8_t* sc_ue8m0, float* dst, size_t n) {
+    dequant_fp8_e4m3_ue8m0_row(w_fp8, sc_ue8m0, dst, n);
+}
+
+inline void dequant_fp8_e4m3_ue8m0_row_t(const uint8_t* w_fp8, const uint8_t* sc_ue8m0, uint16_t* dst, size_t n) {
+    dequant_fp8_e4m3_ue8m0_row_bf16(w_fp8, sc_ue8m0, dst, n);
 }
 
 class EngramTable {
@@ -374,9 +408,170 @@ class EngramTable {
         size_t s_abs_off = 0;
     };
 
-    struct StCacheEntry {
-        uint64_t key = 0;
-        std::vector<float> values;
+    struct StFlatCache {
+        static constexpr uint32_t kNil = 0xFFFFFFFFu;
+        static constexpr uint32_t kTomb = 0xFFFFFFFEu;
+        size_t cap = 0;
+        size_t row_elems = 0;
+        size_t scale_elems = 0;
+        size_t stride = 0;
+        size_t size = 0;
+        uint32_t head = kNil;
+        uint32_t tail = kNil;
+        size_t ht_mask = 0;
+        size_t ht_tombs = 0;
+        std::vector<uint64_t> keys;
+        std::vector<uint32_t> prev;
+        std::vector<uint32_t> next;
+        std::vector<uint32_t> ht;
+        std::vector<uint8_t> slab;
+
+        static uint64_t mix_key(uint64_t k) {
+            k ^= k >> 33;
+            k *= 0xFF51AFD7ED558CCDULL;
+            k ^= k >> 33;
+            k *= 0xC4CEB9FE1A85EC53ULL;
+            k ^= k >> 33;
+            return k;
+        }
+
+        void clear() {
+            size = 0;
+            head = kNil;
+            tail = kNil;
+            ht_tombs = 0;
+            std::fill(ht.begin(), ht.end(), kNil);
+        }
+
+        void ensure(size_t max_rows, size_t re, size_t se) {
+            if (max_rows == 0) {
+                cap = 0;
+                clear();
+                return;
+            }
+            if (cap == max_rows && row_elems == re && scale_elems == se && !slab.empty()) return;
+            cap = max_rows;
+            row_elems = re;
+            scale_elems = se;
+            stride = re + se;
+            size = 0;
+            head = kNil;
+            tail = kNil;
+            ht_tombs = 0;
+            size_t ht_sz = 16;
+            while (ht_sz < cap * 2) ht_sz <<= 1;
+            ht_mask = ht_sz - 1;
+            keys.assign(cap, 0u);
+            prev.assign(cap, kNil);
+            next.assign(cap, kNil);
+            ht.assign(ht_sz, kNil);
+            slab.resize(cap * stride);
+        }
+
+        void move_to_front(uint32_t s) {
+            if (s == head) return;
+            uint32_t p = prev[s];
+            uint32_t n = next[s];
+            if (p != kNil) next[p] = n;
+            if (n != kNil) prev[n] = p;
+            if (s == tail) tail = p;
+            prev[s] = kNil;
+            next[s] = head;
+            if (head != kNil) prev[head] = s;
+            head = s;
+            if (tail == kNil) tail = s;
+        }
+
+        void ht_rebuild() {
+            std::fill(ht.begin(), ht.end(), kNil);
+            ht_tombs = 0;
+            for (uint32_t s = head; s != kNil; s = next[s]) {
+                size_t b = (size_t)mix_key(keys[s]) & ht_mask;
+                while (ht[b] != kNil) b = (b + 1u) & ht_mask;
+                ht[b] = s;
+            }
+        }
+
+        void ht_erase(uint64_t key, uint32_t slot) {
+            size_t b = (size_t)mix_key(key) & ht_mask;
+            while (ht[b] != kNil) {
+                if (ht[b] == slot) {
+                    ht[b] = kTomb;
+                    ++ht_tombs;
+                    if (ht_tombs * 4u > ht_mask) ht_rebuild();
+                    return;
+                }
+                b = (b + 1u) & ht_mask;
+            }
+        }
+
+        void ht_insert(uint64_t key, uint32_t slot) {
+            size_t b = (size_t)mix_key(key) & ht_mask;
+            size_t first_tomb = SIZE_MAX;
+            while (ht[b] != kNil) {
+                if (ht[b] == kTomb) {
+                    if (first_tomb == SIZE_MAX) first_tomb = b;
+                } else if (keys[ht[b]] == key) {
+                    ht[b] = slot;
+                    return;
+                }
+                b = (b + 1u) & ht_mask;
+            }
+            if (first_tomb != SIZE_MAX) {
+                ht[first_tomb] = slot;
+                --ht_tombs;
+            } else {
+                ht[b] = slot;
+            }
+        }
+
+        const uint8_t* find(uint64_t key) {
+            if (size == 0) return nullptr;
+            size_t b = (size_t)mix_key(key) & ht_mask;
+            while (ht[b] != kNil) {
+                uint32_t s = ht[b];
+                if (s != kTomb && keys[s] == key) {
+                    move_to_front(s);
+                    return slab.data() + (size_t)s * stride;
+                }
+                b = (b + 1u) & ht_mask;
+            }
+            return nullptr;
+        }
+
+        void put(uint64_t key, const uint8_t* wp, const uint8_t* sp) {
+            if (cap == 0) return;
+            size_t b = (size_t)mix_key(key) & ht_mask;
+            while (ht[b] != kNil) {
+                uint32_t s = ht[b];
+                if (s != kTomb && keys[s] == key) {
+                    uint8_t* dst = slab.data() + (size_t)s * stride;
+                    std::memcpy(dst, wp, row_elems);
+                    std::memcpy(dst + row_elems, sp, scale_elems);
+                    move_to_front(s);
+                    return;
+                }
+                b = (b + 1u) & ht_mask;
+            }
+            uint32_t slot = 0;
+            if (size < cap) {
+                slot = static_cast<uint32_t>(size++);
+                prev[slot] = kNil;
+                next[slot] = head;
+                if (head != kNil) prev[head] = slot;
+                head = slot;
+                if (tail == kNil) tail = slot;
+            } else {
+                slot = tail;
+                ht_erase(keys[slot], slot);
+                move_to_front(slot);
+            }
+            keys[slot] = key;
+            uint8_t* dst = slab.data() + (size_t)slot * stride;
+            std::memcpy(dst, wp, row_elems);
+            std::memcpy(dst + row_elems, sp, scale_elems);
+            ht_insert(key, slot);
+        }
     };
 
     struct StPool {
@@ -446,8 +641,8 @@ class EngramTable {
     uint64_t misses_ = 0;
     std::list<CacheEntry> lru_;
     std::unordered_map<CacheKey, std::list<CacheEntry>::iterator, CacheKeyHash> index_;
-    std::list<StCacheEntry> st_lru_;
-    std::unordered_map<uint64_t, std::list<StCacheEntry>::iterator> st_index_;
+    StFlatCache st_cache_;
+    std::vector<uint8_t> raw_stage_;
     std::unique_ptr<StPool> pool_;
     std::thread async_prefetch_;
     std::exception_ptr async_err_;
@@ -458,6 +653,78 @@ class EngramTable {
     uint8_t* uring_slab_ = nullptr;
     static constexpr size_t kUringBatch = 128;
     static constexpr size_t kUringSlotBytes = 8192;
+
+    struct UringWorkerPool {
+        static constexpr size_t kWorkers = 4;
+        static constexpr size_t kWorkerSlots = 128;
+        std::vector<std::thread> threads;
+        std::mutex mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        std::function<bool(size_t, struct io_uring*, uint8_t*)> fn;
+        size_t active_workers = 0;
+        uint64_t gen = 0;
+        bool stop = false;
+
+        void ensure() {
+            if (!threads.empty()) return;
+            threads.reserve(kWorkers);
+            for (size_t id = 0; id < kWorkers; ++id) {
+                threads.emplace_back([this, id]() {
+                    struct io_uring r{};
+                    uint8_t* slab = nullptr;
+                    bool r_ok = (::io_uring_queue_init((unsigned)(kWorkerSlots * 2), &r, 0) == 0);
+                    if (r_ok) {
+                        if (::posix_memalign(reinterpret_cast<void**>(&slab), 4096, kWorkerSlots * 2 * kUringSlotBytes) != 0) {
+                            ::io_uring_queue_exit(&r);
+                            r_ok = false;
+                            slab = nullptr;
+                        }
+                    }
+                    uint64_t my_gen = 0;
+                    while (true) {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
+                        if (stop) break;
+                        my_gen = gen;
+                        auto work = fn;
+                        lk.unlock();
+                        bool ok = work(id, r_ok ? &r : nullptr, slab);
+                        if (!ok && r_ok) {
+                            ::io_uring_queue_exit(&r);
+                            r_ok = false;
+                        }
+                        lk.lock();
+                        if (--active_workers == 0) cv_done.notify_one();
+                    }
+                    if (r_ok) ::io_uring_queue_exit(&r);
+                    if (slab) std::free(slab);
+                });
+            }
+        }
+
+        void run(std::function<bool(size_t, struct io_uring*, uint8_t*)> f) {
+            ensure();
+            std::unique_lock<std::mutex> lk(mu);
+            fn = std::move(f);
+            active_workers = threads.size();
+            ++gen;
+            cv_work.notify_all();
+            cv_done.wait(lk, [&]() { return active_workers == 0; });
+        }
+
+        ~UringWorkerPool() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv_work.notify_all();
+            for (auto& t : threads) {
+                if (t.joinable()) t.join();
+            }
+        }
+    };
+    std::unique_ptr<UringWorkerPool> uring_pool_;
 
     bool ensure_uring() {
         if (!ring_inited_) {
@@ -478,6 +745,7 @@ class EngramTable {
         const StLayerTable* tbl;
         uint64_t ridx;
         float* dst;
+        uint8_t* raw_dst;
     };
 
     bool read_st_misses_uring(const std::vector<StMissReq>& reqs, size_t row_elems) {
@@ -574,22 +842,29 @@ class EngramTable {
                 if (ok_flag[j * 2] && ok_flag[j * 2 + 1]) {
                     const uint8_t* wp = uring_slab_ + (j * 2) * kUringSlotBytes + w_rel[j];
                     const uint8_t* sp = uring_slab_ + (j * 2 + 1) * kUringSlotBytes + s_rel[j];
+                    if (rq.raw_dst) {
+                        std::memcpy(rq.raw_dst, wp, row_elems);
+                        std::memcpy(rq.raw_dst + row_elems, sp, rq.tbl->scale_elems);
+                    }
                     dequant_fp8_e4m3_ue8m0_row(wp, sp, rq.dst, row_elems);
                 } else {
-                    read_st_row_uncached(*rq.tbl, rq.ridx, rq.dst, row_elems);
+                    read_st_row_uncached_t(*rq.tbl, rq.ridx, rq.dst, row_elems, rq.raw_dst);
                 }
             }
         }
         return true;
     }
 
-    static bool read_st_slice_uring(struct io_uring* ring, uint8_t* slab, size_t max_slots,
-                                    const StLayerTable& tbl, const uint64_t* row_ids,
-                                    const size_t* idxs, size_t count, float* out_fp32, size_t row_elems,
-                                    int w_fd, int s_fd, bool w_dir, bool s_dir) {
+    template <typename OutT>
+    static bool read_st_slice_uring_t(struct io_uring* ring, uint8_t* slab, size_t max_slots,
+                                      const StLayerTable& tbl, const uint64_t* row_ids,
+                                      const size_t* idxs, const size_t* stage_idxs, size_t count,
+                                      OutT* out_buf, uint8_t* raw_stage, size_t raw_stride, size_t row_elems,
+                                      int w_fd, int s_fd, bool w_dir, bool s_dir) {
         if (count == 0) return true;
         std::vector<size_t> w_rel(max_slots, 0), s_rel(max_slots, 0);
         std::vector<size_t> slot_idx(max_slots, 0);
+        std::vector<size_t> slot_stage(max_slots, 0);
         std::vector<uint8_t> slot_done_mask(max_slots, 0);
         std::vector<uint8_t> slot_ok_mask(max_slots, 0);
         std::vector<size_t> free_slots(max_slots);
@@ -600,7 +875,7 @@ class EngramTable {
         size_t inflight_ops = 0;
         struct io_uring_cqe* cqes[64];
 
-        auto issue_one = [&](size_t slot, size_t idx) -> bool {
+        auto issue_one = [&](size_t slot, size_t idx, size_t st_idx) -> bool {
             uint64_t ridx = row_ids[idx];
             if (ridx >= tbl.nrows) {
                 throw std::runtime_error("Engram safetensors row index out of bounds for " + tbl.w_name);
@@ -624,6 +899,7 @@ class EngramTable {
             ::io_uring_prep_read(sqe1, s_fd, sb, (unsigned)s_len, (uint64_t)s_off);
             ::io_uring_sqe_set_data64(sqe1, (uint64_t)(slot * 2 + 1));
             slot_idx[slot] = idx;
+            slot_stage[slot] = st_idx;
             slot_done_mask[slot] = 0;
             slot_ok_mask[slot] = 0;
             inflight_ops += 2;
@@ -633,7 +909,7 @@ class EngramTable {
         while (next_i < count || inflight_ops > 0) {
             while (next_i < count && free_top > 0) {
                 size_t slot = free_slots[--free_top];
-                if (!issue_one(slot, idxs[next_i])) {
+                if (!issue_one(slot, idxs[next_i], stage_idxs ? stage_idxs[next_i] : next_i)) {
                     free_slots[free_top++] = slot;
                     break;
                 }
@@ -670,9 +946,13 @@ class EngramTable {
                         if (slot_ok_mask[slot] == 3u) {
                             const uint8_t* wp = slab + (slot * 2) * kUringSlotBytes + w_rel[slot];
                             const uint8_t* sp = slab + (slot * 2 + 1) * kUringSlotBytes + s_rel[slot];
-                            dequant_fp8_e4m3_ue8m0_row(wp, sp, out_fp32 + idx * row_elems, row_elems);
+                            if (raw_stage) {
+                                uint8_t* rd = raw_stage + slot_stage[slot] * raw_stride;
+                                std::memcpy(rd, wp, row_elems);
+                                std::memcpy(rd + row_elems, sp, tbl.scale_elems);
+                            }
+                            dequant_fp8_e4m3_ue8m0_row_t(wp, sp, out_buf + idx * row_elems, row_elems);
                         } else {
-                            // Fallback handled by caller if partial read occurred
                             return false;
                         }
                         free_slots[free_top++] = slot;
@@ -683,8 +963,10 @@ class EngramTable {
         return true;
     }
 
-    bool read_st_rows_uring(const StLayerTable& tbl, const uint64_t* row_ids,
-                            const std::vector<size_t>& uniq_first, float* out_fp32, size_t row_elems) {
+    template <typename OutT>
+    bool read_st_rows_uring_t(const StLayerTable& tbl, const uint64_t* row_ids,
+                              const std::vector<size_t>& uniq_first, OutT* out_buf,
+                              uint8_t* raw_stage, size_t raw_stride, size_t row_elems) {
         if (tbl.row_elems != row_elems || row_elems > 4096u || tbl.scale_elems > 4096u) return false;
         int w_fd = tbl.w_shard->direct_fd() >= 0 ? tbl.w_shard->direct_fd() : tbl.w_shard->raw_fd();
         int s_fd = tbl.s_shard->direct_fd() >= 0 ? tbl.s_shard->direct_fd() : tbl.s_shard->raw_fd();
@@ -693,47 +975,38 @@ class EngramTable {
         if (w_fd < 0 || s_fd < 0) return false;
 
         if (uniq_first.size() >= 1024u) {
-            std::vector<size_t> sorted = uniq_first;
-            std::sort(sorted.begin(), sorted.end(), [&](size_t a, size_t b) {
-                return row_ids[a] < row_ids[b];
+            std::vector<size_t> order(uniq_first.size());
+            for (size_t i = 0; i < uniq_first.size(); ++i) order[i] = i;
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return row_ids[uniq_first[a]] < row_ids[uniq_first[b]];
             });
-            constexpr size_t kWorkers = 4;
-            constexpr size_t kWorkerSlots = 128;
+            std::vector<size_t> sorted_idxs(uniq_first.size());
+            for (size_t i = 0; i < uniq_first.size(); ++i) sorted_idxs[i] = uniq_first[order[i]];
+            if (!uring_pool_) uring_pool_ = std::make_unique<UringWorkerPool>();
             std::atomic<bool> all_ok{true};
             std::mutex err_mu;
             std::exception_ptr first_err;
-            std::vector<std::thread> workers;
-            workers.reserve(kWorkers);
-            for (size_t w = 0; w < kWorkers; ++w) {
-                size_t b = w * sorted.size() / kWorkers;
-                size_t e = (w + 1) * sorted.size() / kWorkers;
-                workers.emplace_back([&, b, e]() {
-                    struct io_uring r{};
-                    uint8_t* slab = nullptr;
-                    if (::io_uring_queue_init((unsigned)(kWorkerSlots * 2), &r, 0) != 0) {
-                        all_ok.store(false, std::memory_order_relaxed);
-                        return;
-                    }
-                    if (::posix_memalign(reinterpret_cast<void**>(&slab), 4096, kWorkerSlots * 2 * kUringSlotBytes) != 0) {
-                        ::io_uring_queue_exit(&r);
-                        all_ok.store(false, std::memory_order_relaxed);
-                        return;
-                    }
-                    try {
-                        bool ok = read_st_slice_uring(&r, slab, kWorkerSlots, tbl, row_ids,
-                                                      sorted.data() + b, e - b, out_fp32, row_elems,
-                                                      w_fd, s_fd, w_dir, s_dir);
-                        if (!ok) all_ok.store(false, std::memory_order_relaxed);
-                    } catch (...) {
-                        std::lock_guard<std::mutex> lk(err_mu);
-                        if (!first_err) first_err = std::current_exception();
-                        all_ok.store(false, std::memory_order_relaxed);
-                    }
-                    ::io_uring_queue_exit(&r);
-                    std::free(slab);
-                });
-            }
-            for (auto& t : workers) t.join();
+            uring_pool_->run([&](size_t w, struct io_uring* r, uint8_t* slab) -> bool {
+                if (!r || !slab) {
+                    all_ok.store(false, std::memory_order_relaxed);
+                    return false;
+                }
+                size_t b = w * sorted_idxs.size() / UringWorkerPool::kWorkers;
+                size_t e = (w + 1) * sorted_idxs.size() / UringWorkerPool::kWorkers;
+                try {
+                    bool ok = read_st_slice_uring_t(r, slab, UringWorkerPool::kWorkerSlots, tbl, row_ids,
+                                                    sorted_idxs.data() + b, order.data() + b, e - b,
+                                                    out_buf, raw_stage, raw_stride, row_elems,
+                                                    w_fd, s_fd, w_dir, s_dir);
+                    if (!ok) all_ok.store(false, std::memory_order_relaxed);
+                    return ok;
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!first_err) first_err = std::current_exception();
+                    all_ok.store(false, std::memory_order_relaxed);
+                    return false;
+                }
+            });
             if (first_err) std::rethrow_exception(first_err);
             return all_ok.load();
         }
@@ -745,9 +1018,10 @@ class EngramTable {
                 ring_ok_ = false;
             }
         };
-        if (!read_st_slice_uring(&ring_, uring_slab_, kUringBatch, tbl, row_ids,
-                                 uniq_first.data(), uniq_first.size(), out_fp32, row_elems,
-                                 w_fd, s_fd, w_dir, s_dir)) {
+        if (!read_st_slice_uring_t(&ring_, uring_slab_, kUringBatch, tbl, row_ids,
+                                   uniq_first.data(), nullptr, uniq_first.size(),
+                                   out_buf, raw_stage, raw_stride, row_elems,
+                                   w_fd, s_fd, w_dir, s_dir)) {
             teardown_ring();
             return false;
         }
@@ -759,7 +1033,9 @@ class EngramTable {
         return ((uint64_t)(uint16_t)layer_id << 48) | (row_idx & 0x0000FFFFFFFFFFFFULL);
     }
 
-    void read_st_row_uncached(const StLayerTable& tbl, uint64_t row_idx, float* out_fp32, size_t row_elems) const {
+    template <typename OutT>
+    void read_st_row_uncached_t(const StLayerTable& tbl, uint64_t row_idx, OutT* out_buf,
+                                size_t row_elems, uint8_t* raw_dst = nullptr) const {
         if (tbl.row_elems != row_elems) {
             throw std::runtime_error("Engram safetensors row width mismatch for " + tbl.w_name);
         }
@@ -769,13 +1045,15 @@ class EngramTable {
         uint8_t wbuf[512];
         uint8_t sbuf[32];
         std::vector<uint8_t> wvec, svec;
-        uint8_t* wp = wbuf;
-        uint8_t* sp = sbuf;
-        if (row_elems > sizeof(wbuf)) { wvec.resize(row_elems); wp = wvec.data(); }
-        if (tbl.scale_elems > sizeof(sbuf)) { svec.resize(tbl.scale_elems); sp = svec.data(); }
+        uint8_t* wp = raw_dst ? raw_dst : wbuf;
+        uint8_t* sp = raw_dst ? (raw_dst + row_elems) : sbuf;
+        if (!raw_dst) {
+            if (row_elems > sizeof(wbuf)) { wvec.resize(row_elems); wp = wvec.data(); }
+            if (tbl.scale_elems > sizeof(sbuf)) { svec.resize(tbl.scale_elems); sp = svec.data(); }
+        }
         tbl.w_shard->read_abs_slice(tbl.w_abs_off + (size_t)row_idx * row_elems, wp, row_elems);
         tbl.s_shard->read_abs_slice(tbl.s_abs_off + (size_t)row_idx * tbl.scale_elems, sp, tbl.scale_elems);
-        dequant_fp8_e4m3_ue8m0_row(wp, sp, out_fp32, row_elems);
+        dequant_fp8_e4m3_ue8m0_row_t(wp, sp, out_buf, row_elems);
     }
 
 public:
@@ -933,8 +1211,7 @@ public:
     void clear_cache() {
         lru_.clear();
         index_.clear();
-        st_lru_.clear();
-        st_index_.clear();
+        st_cache_.clear();
         hits_ = 0;
         misses_ = 0;
     }
@@ -979,11 +1256,8 @@ public:
         }
     }
 
-    void lookup_layer_row(int layer_id, uint64_t row_idx, float* out_fp32, size_t row_elems) {
-        if (!is_safetensors_) {
-            lookup_row("per_layer_token_embd.weight", row_idx, out_fp32, row_elems);
-            return;
-        }
+    template <typename OutT>
+    void lookup_layer_row_st_t(int layer_id, uint64_t row_idx, OutT* out_buf, size_t row_elems) {
         auto lit = st_layers_.find(layer_id);
         if (lit == st_layers_.end()) {
             throw std::runtime_error("Missing safetensors Engram table for layer " + std::to_string(layer_id));
@@ -991,34 +1265,39 @@ public:
         const auto& tbl = lit->second;
         uint64_t key = pack_st_key(layer_id, row_idx);
         if (max_cached_rows_ > 0) {
-            auto it = st_index_.find(key);
-            if (it != st_index_.end()) {
+            st_cache_.ensure(max_cached_rows_, row_elems, tbl.scale_elems);
+            if (const uint8_t* entry = st_cache_.find(key)) {
                 ++hits_;
-                st_lru_.splice(st_lru_.begin(), st_lru_, it->second);
-                std::memcpy(out_fp32, it->second->values.data(), row_elems * sizeof(float));
+                dequant_fp8_e4m3_ue8m0_row_t(entry, entry + row_elems, out_buf, row_elems);
                 return;
             }
         }
         ++misses_;
-        read_st_row_uncached(tbl, row_idx, out_fp32, row_elems);
+        uint8_t raw_buf[544];
+        std::vector<uint8_t> raw_vec;
+        size_t stride = row_elems + tbl.scale_elems;
+        uint8_t* rp = raw_buf;
+        if (stride > sizeof(raw_buf)) { raw_vec.resize(stride); rp = raw_vec.data(); }
+        read_st_row_uncached_t(tbl, row_idx, out_buf, row_elems, max_cached_rows_ > 0 ? rp : nullptr);
         if (max_cached_rows_ > 0) {
-            if (st_lru_.size() >= max_cached_rows_) {
-                st_index_.erase(st_lru_.back().key);
-                st_lru_.pop_back();
-            }
-            StCacheEntry entry;
-            entry.key = key;
-            entry.values.assign(out_fp32, out_fp32 + row_elems);
-            st_lru_.push_front(std::move(entry));
-            st_index_[key] = st_lru_.begin();
+            st_cache_.put(key, rp, rp + row_elems);
         }
     }
 
-    void lookup_layer_rows_parallel(int layer_id, const uint64_t* row_ids, size_t count,
-                                    float* out_fp32, size_t row_elems) {
-        if (!is_safetensors_ || count < 4) {
+    void lookup_layer_row(int layer_id, uint64_t row_idx, float* out_fp32, size_t row_elems) {
+        if (!is_safetensors_) {
+            lookup_row("per_layer_token_embd.weight", row_idx, out_fp32, row_elems);
+            return;
+        }
+        lookup_layer_row_st_t(layer_id, row_idx, out_fp32, row_elems);
+    }
+
+    template <typename OutT>
+    void lookup_layer_rows_parallel_st_t(int layer_id, const uint64_t* row_ids, size_t count,
+                                         OutT* out_buf, size_t row_elems) {
+        if (count < 4) {
             for (size_t i = 0; i < count; ++i) {
-                lookup_layer_row(layer_id, row_ids[i], out_fp32 + i * row_elems, row_elems);
+                lookup_layer_row_st_t(layer_id, row_ids[i], out_buf + i * row_elems, row_elems);
             }
             return;
         }
@@ -1027,6 +1306,9 @@ public:
             throw std::runtime_error("Missing safetensors Engram table for layer " + std::to_string(layer_id));
         }
         const auto& tbl = lit->second;
+        if (max_cached_rows_ > 0) {
+            st_cache_.ensure(max_cached_rows_, row_elems, tbl.scale_elems);
+        }
         std::vector<size_t> uniq_first;
         std::vector<std::pair<size_t, size_t>> dup_copies;
         std::unordered_map<uint64_t, size_t> seen_miss;
@@ -1034,11 +1316,10 @@ public:
         seen_miss.reserve(count);
         for (size_t i = 0; i < count; ++i) {
             uint64_t key = pack_st_key(layer_id, row_ids[i]);
-            auto it = st_index_.find(key);
-            if (it != st_index_.end()) {
+            const uint8_t* entry = (max_cached_rows_ > 0) ? st_cache_.find(key) : nullptr;
+            if (entry) {
                 ++hits_;
-                st_lru_.splice(st_lru_.begin(), st_lru_, it->second);
-                std::memcpy(out_fp32 + i * row_elems, it->second->values.data(), row_elems * sizeof(float));
+                dequant_fp8_e4m3_ue8m0_row_t(entry, entry + row_elems, out_buf + i * row_elems, row_elems);
             } else {
                 auto [sit, inserted] = seen_miss.emplace(row_ids[i], i);
                 if (inserted) {
@@ -1050,9 +1331,17 @@ public:
         }
         if (uniq_first.empty()) return;
         misses_ += uniq_first.size();
+        const bool want_cache = (max_cached_rows_ > 0 && uniq_first.size() <= max_cached_rows_);
+        const size_t raw_stride = row_elems + tbl.scale_elems;
+        uint8_t* raw_ptr = nullptr;
+        if (want_cache) {
+            size_t need = uniq_first.size() * raw_stride;
+            if (raw_stage_.size() < need) raw_stage_.resize(need);
+            raw_ptr = raw_stage_.data();
+        }
         bool done_uring = false;
 #ifdef WARPGRID_HAS_IO_URING
-        done_uring = read_st_rows_uring(tbl, row_ids, uniq_first, out_fp32, row_elems);
+        done_uring = read_st_rows_uring_t(tbl, row_ids, uniq_first, out_buf, raw_ptr, raw_stride, row_elems);
 #endif
         if (!done_uring) {
             if (!pool_) pool_ = std::make_unique<StPool>();
@@ -1062,7 +1351,8 @@ public:
                 try {
                     for (size_t k = begin; k < end; ++k) {
                         size_t idx = uniq_first[k];
-                        read_st_row_uncached(tbl, row_ids[idx], out_fp32 + idx * row_elems, row_elems);
+                        uint8_t* rd = raw_ptr ? (raw_ptr + k * raw_stride) : nullptr;
+                        read_st_row_uncached_t(tbl, row_ids[idx], out_buf + idx * row_elems, row_elems, rd);
                     }
                 } catch (...) {
                     std::lock_guard<std::mutex> lk(err_mu);
@@ -1072,24 +1362,44 @@ public:
             if (first_err) std::rethrow_exception(first_err);
         }
         for (const auto& dc : dup_copies) {
-            std::memcpy(out_fp32 + dc.first * row_elems, out_fp32 + dc.second * row_elems, row_elems * sizeof(float));
+            std::memcpy(out_buf + dc.first * row_elems, out_buf + dc.second * row_elems, row_elems * sizeof(OutT));
         }
-        if (max_cached_rows_ > 0 && uniq_first.size() <= max_cached_rows_) {
-            for (size_t idx : uniq_first) {
-                uint64_t key = pack_st_key(layer_id, row_ids[idx]);
-                if (st_index_.count(key)) continue;
-                if (st_lru_.size() >= max_cached_rows_) {
-                    st_index_.erase(st_lru_.back().key);
-                    st_lru_.pop_back();
-                }
-                StCacheEntry entry;
-                entry.key = key;
-                const float* rp = out_fp32 + idx * row_elems;
-                entry.values.assign(rp, rp + row_elems);
-                st_lru_.push_front(std::move(entry));
-                st_index_[key] = st_lru_.begin();
+        if (want_cache) {
+            for (size_t k = 0; k < uniq_first.size(); ++k) {
+                uint64_t key = pack_st_key(layer_id, row_ids[uniq_first[k]]);
+                const uint8_t* rd = raw_ptr + k * raw_stride;
+                st_cache_.put(key, rd, rd + row_elems);
             }
         }
+    }
+
+    void lookup_layer_rows_parallel(int layer_id, const uint64_t* row_ids, size_t count,
+                                    float* out_fp32, size_t row_elems) {
+        if (!is_safetensors_) {
+            for (size_t i = 0; i < count; ++i) {
+                lookup_layer_row(layer_id, row_ids[i], out_fp32 + i * row_elems, row_elems);
+            }
+            return;
+        }
+        lookup_layer_rows_parallel_st_t(layer_id, row_ids, count, out_fp32, row_elems);
+    }
+
+    void lookup_layer_rows_parallel_bf16(int layer_id, const uint64_t* row_ids, size_t count,
+                                         uint16_t* out_bf16, size_t row_elems) {
+        if (!is_safetensors_) {
+            std::vector<float> tmp(row_elems);
+            for (size_t i = 0; i < count; ++i) {
+                lookup_layer_row(layer_id, row_ids[i], tmp.data(), row_elems);
+                uint16_t* dp = out_bf16 + i * row_elems;
+                for (size_t c = 0; c < row_elems; ++c) {
+                    uint32_t u = 0;
+                    std::memcpy(&u, &tmp[c], 4);
+                    dp[c] = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                }
+            }
+            return;
+        }
+        lookup_layer_rows_parallel_st_t(layer_id, row_ids, count, out_bf16, row_elems);
     }
 
     void lookup_two_layers_parallel(int layer0, const uint64_t* rows0, float* out0,
@@ -1111,55 +1421,67 @@ public:
         int lids[2] = {layer0, layer1};
         const uint64_t* rids[2] = {rows0, rows1};
         float* outs[2] = {out0, out1};
+        if (max_cached_rows_ > 0) {
+            st_cache_.ensure(max_cached_rows_, row_elems, tbls[0]->scale_elems);
+        }
 
         std::vector<size_t> uniq_first[2];
         std::vector<std::pair<size_t, size_t>> dup_copies[2];
-#ifdef WARPGRID_HAS_IO_URING
-        std::vector<StMissReq> all_reqs;
-        all_reqs.reserve(count * 2);
-#endif
         for (int s = 0; s < 2; ++s) {
             std::unordered_map<uint64_t, size_t> seen_miss;
             uniq_first[s].reserve(count);
             seen_miss.reserve(count);
             for (size_t i = 0; i < count; ++i) {
                 uint64_t key = pack_st_key(lids[s], rids[s][i]);
-                auto it = st_index_.find(key);
-                if (it != st_index_.end()) {
+                const uint8_t* entry = (max_cached_rows_ > 0) ? st_cache_.find(key) : nullptr;
+                if (entry) {
                     ++hits_;
-                    st_lru_.splice(st_lru_.begin(), st_lru_, it->second);
-                    std::memcpy(outs[s] + i * row_elems, it->second->values.data(), row_elems * sizeof(float));
+                    dequant_fp8_e4m3_ue8m0_row(entry, entry + row_elems, outs[s] + i * row_elems, row_elems);
                 } else {
                     auto [sit, inserted] = seen_miss.emplace(rids[s][i], i);
                     if (inserted) {
                         uniq_first[s].push_back(i);
-#ifdef WARPGRID_HAS_IO_URING
-                        all_reqs.push_back(StMissReq{tbls[s], rids[s][i], outs[s] + i * row_elems});
-#endif
                     } else {
                         dup_copies[s].emplace_back(i, sit->second);
                     }
                 }
             }
         }
-        size_t total_misses = uniq_first[0].size() + uniq_first[1].size();
+        size_t n0 = uniq_first[0].size();
+        size_t total_misses = n0 + uniq_first[1].size();
         if (total_misses == 0) return;
         misses_ += total_misses;
+        const bool want_cache = (max_cached_rows_ > 0 && total_misses <= max_cached_rows_);
+        const size_t raw_stride = row_elems + tbls[0]->scale_elems;
+        uint8_t* raw_ptr = nullptr;
+        if (want_cache) {
+            size_t need = total_misses * raw_stride;
+            if (raw_stage_.size() < need) raw_stage_.resize(need);
+            raw_ptr = raw_stage_.data();
+        }
         bool done_uring = false;
 #ifdef WARPGRID_HAS_IO_URING
+        std::vector<StMissReq> all_reqs;
+        all_reqs.reserve(total_misses);
+        for (size_t k = 0; k < total_misses; ++k) {
+            int s = (k < n0) ? 0 : 1;
+            size_t idx = uniq_first[s][s == 0 ? k : (k - n0)];
+            uint8_t* rd = raw_ptr ? (raw_ptr + k * raw_stride) : nullptr;
+            all_reqs.push_back(StMissReq{tbls[s], rids[s][idx], outs[s] + idx * row_elems, rd});
+        }
         done_uring = read_st_misses_uring(all_reqs, row_elems);
 #endif
         if (!done_uring) {
             if (!pool_) pool_ = std::make_unique<StPool>();
             std::mutex err_mu;
             std::exception_ptr first_err;
-            size_t n0 = uniq_first[0].size();
             pool_->run(total_misses, [&](size_t begin, size_t end) {
                 try {
                     for (size_t k = begin; k < end; ++k) {
                         int s = (k < n0) ? 0 : 1;
                         size_t idx = uniq_first[s][s == 0 ? k : (k - n0)];
-                        read_st_row_uncached(*tbls[s], rids[s][idx], outs[s] + idx * row_elems, row_elems);
+                        uint8_t* rd = raw_ptr ? (raw_ptr + k * raw_stride) : nullptr;
+                        read_st_row_uncached_t(*tbls[s], rids[s][idx], outs[s] + idx * row_elems, row_elems, rd);
                     }
                 } catch (...) {
                     std::lock_guard<std::mutex> lk(err_mu);
@@ -1172,21 +1494,14 @@ public:
             for (const auto& dc : dup_copies[s]) {
                 std::memcpy(outs[s] + dc.first * row_elems, outs[s] + dc.second * row_elems, row_elems * sizeof(float));
             }
-            if (max_cached_rows_ > 0 && uniq_first[s].size() <= max_cached_rows_) {
-                for (size_t idx : uniq_first[s]) {
-                    uint64_t key = pack_st_key(lids[s], rids[s][idx]);
-                    if (st_index_.count(key)) continue;
-                    if (st_lru_.size() >= max_cached_rows_) {
-                        st_index_.erase(st_lru_.back().key);
-                        st_lru_.pop_back();
-                    }
-                    StCacheEntry entry;
-                    entry.key = key;
-                    const float* rp = outs[s] + idx * row_elems;
-                    entry.values.assign(rp, rp + row_elems);
-                    st_lru_.push_front(std::move(entry));
-                    st_index_[key] = st_lru_.begin();
-                }
+        }
+        if (want_cache) {
+            for (size_t k = 0; k < total_misses; ++k) {
+                int s = (k < n0) ? 0 : 1;
+                size_t idx = uniq_first[s][s == 0 ? k : (k - n0)];
+                uint64_t key = pack_st_key(lids[s], rids[s][idx]);
+                const uint8_t* rd = raw_ptr + k * raw_stride;
+                st_cache_.put(key, rd, rd + row_elems);
             }
         }
     }
@@ -1198,6 +1513,19 @@ public:
         async_prefetch_ = std::thread([this, layer_id, rows = std::move(row_ids), out_fp32, row_elems]() {
             try {
                 lookup_layer_rows_parallel(layer_id, rows.data(), rows.size(), out_fp32, row_elems);
+            } catch (...) {
+                async_err_ = std::current_exception();
+            }
+        });
+    }
+
+    void prefetch_layer_rows_async_bf16(int layer_id, std::vector<uint64_t> row_ids,
+                                        uint16_t* out_bf16, size_t row_elems) {
+        wait_prefetch();
+        async_err_ = nullptr;
+        async_prefetch_ = std::thread([this, layer_id, rows = std::move(row_ids), out_bf16, row_elems]() {
+            try {
+                lookup_layer_rows_parallel_bf16(layer_id, rows.data(), rows.size(), out_bf16, row_elems);
             } catch (...) {
                 async_err_ = std::current_exception();
             }

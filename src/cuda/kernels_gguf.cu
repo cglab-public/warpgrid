@@ -3187,7 +3187,7 @@ void launch_gemv_xbf16(GgmlType type, const uint16_t* x, const uint8_t* w, float
     validate_quant_type(type);
     ensure_iq_tables_uploaded();
     if (type == GgmlType::BF16) {
-        if (M >= 16u || (M >= 4u && N > 64u)) {
+        if (M >= 16u || (M >= 2u && N > 64u)) {
             cublasHandle_t h = gguf_cublas_handle();
             cublasSetStream(h, stream);
             float alpha = 1.0f, beta = 0.0f;
