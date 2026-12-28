@@ -10358,8 +10358,18 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
             uint32_t max_wave_t = (uint32_t)(impl_->comm.rdma.big_max_elems() / D);
             for (uint32_t w_off = 0u; w_off < (uint32_t)T; w_off += max_wave_t) {
                 uint32_t w_T = std::min<uint32_t>(max_wave_t, (uint32_t)T - w_off);
-                uint32_t c_start[4], c_len[4];
-                uint32_t actual_chunks = plan_rdma_big_chunks(w_T, c_start, c_len, 512u);
+                uint32_t c_start[2], c_len[2];
+                uint32_t actual_chunks = 1u;
+                if (w_T >= 256u) {
+                    uint32_t T0 = (((w_T >> 1) + 127u) & ~127u);
+                    if (T0 >= w_T) T0 = w_T >> 1;
+                    c_start[0] = 0u; c_len[0] = T0;
+                    c_start[1] = T0; c_len[1] = w_T - T0;
+                    actual_chunks = 2u;
+                } else {
+                    c_start[0] = 0u; c_len[0] = w_T;
+                    actual_chunks = 1u;
+                }
                 for (uint32_t ci = 0u; ci < actual_chunks; ++ci) {
                     uint32_t ts = c_start[ci], tl = c_len[ci];
                     uint32_t gts = w_off + ts;
@@ -10769,7 +10779,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
             for (uint32_t w_off = 0u; w_off < (uint32_t)T; w_off += max_wave_t) {
                 uint32_t w_T = std::min<uint32_t>(max_wave_t, (uint32_t)T - w_off);
                 uint32_t c_start[4], c_len[4];
-                uint32_t actual_chunks = plan_rdma_big_chunks(w_T, c_start, c_len, 512u);
+                uint32_t actual_chunks = plan_rdma_big_chunks(w_T, c_start, c_len);
                 for (uint32_t ci = 0u; ci < actual_chunks; ++ci) {
                     uint32_t ts = c_start[ci], tl = c_len[ci];
                     uint32_t gts = w_off + ts;

@@ -1979,7 +1979,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                             batch_suf_toks[b][j] = suf_b[j];
                                             flat_probs[b * draft_L + j] = std::max(flat_probs[b * draft_L + j], 0.85f);
                                         }
-                                    } else if (n_suf >= 4 && flat_probs[b * draft_L] < 0.50f) {
+                                    } else if (n_suf >= 3 && flat_probs[b * draft_L] < 0.50f) {
                                         used_batch_suffix[b] = true;
                                         batch_suf_len[b] = n_suf;
                                         for (int j = 0; j < n_suf; ++j) {

@@ -2082,15 +2082,15 @@ bool try_exl3_prefill_dense_fp8(const __half* xh, const uint32_t* trellis, const
         st.invalidate_pre_amax(xh);
         return false;
     }
-    uint32_t m_main = M & ~127u;
+    uint32_t m_main = M & ~15u;
     uint32_t m_rem = M - m_main;
-    uint32_t m_pad = (M + 127u) & ~127u;
+    uint32_t m_pad = (M + 15u) & ~15u;
     Exl3Fp8DenseState& st = exl3_fp8_dense_state();
     std::lock_guard<std::mutex> lk(st.mu);
     if (!st.init_if_needed()) return false;
     if (!st.ensure_buffers((size_t)N * K, (size_t)m_pad * K)) return false;
     size_t elem_bytes = OUT_BF16 ? sizeof(uint16_t) : sizeof(float);
-    if (m_rem > 0u && !st.ensure_y_tail((size_t)128u * N * elem_bytes)) return false;
+    if (m_rem > 0u && !st.ensure_y_tail((size_t)16u * N * elem_bytes)) return false;
     if (st.ev_recorded && stream != st.last_stream) {
         cudaStreamWaitEvent(stream, st.ev_done, 0);
     }
@@ -2153,11 +2153,11 @@ bool try_exl3_prefill_dense_fp8(const __half* xh, const uint32_t* trellis, const
     cublasLtMatrixLayout_t layA_t = nullptr, layC_t = nullptr;
     Exl3Fp8DenseState::CachedAlgo ca_t{};
     if (ca.ok && m_rem > 0u) {
-        if (cublasLtMatrixLayoutCreate(&layA_t, CUDA_R_8F_E4M3, K, 128u, K) != CUBLAS_STATUS_SUCCESS ||
-            cublasLtMatrixLayoutCreate(&layC_t, out_type, N, 128u, N) != CUBLAS_STATUS_SUCCESS) {
+        if (cublasLtMatrixLayoutCreate(&layA_t, CUDA_R_8F_E4M3, K, 16u, K) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&layC_t, out_type, N, 16u, N) != CUBLAS_STATUS_SUCCESS) {
             ca.ok = false;
         } else {
-            Exl3Fp8DenseState::AlgoKey key_t{128u, N, K, N, OUT_BF16};
+            Exl3Fp8DenseState::AlgoKey key_t{16u, N, K, N, OUT_BF16};
             auto it_t = st.algo_cache.find(key_t);
             if (it_t != st.algo_cache.end()) {
                 ca_t = it_t->second;
@@ -4404,28 +4404,52 @@ __global__ void k_exl3_moe_down_reduce_bf16(
     uint16_t* __restrict__ out_hidden,
     uint32_t T, uint32_t top_k, uint32_t N,
     uint32_t e_start, uint32_t e_count) {
-    uint32_t col4 = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t col8 = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t tok = blockIdx.y;
-    uint32_t col = col4 << 2;
+    uint32_t col = col8 << 3;
     if (tok >= T || col >= N) return;
-    __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(
-        reinterpret_cast<__nv_bfloat16*>(out_hidden) + (size_t)tok * N + col);
-    float2 a0 = __bfloat1622float2(dst[0]);
-    float2 a1 = __bfloat1622float2(dst[1]);
-    for (uint32_t k = 0u; k < top_k; ++k) {
-        uint32_t sl = tok * top_k + k;
-        int32_t e = topk_ids[sl];
-        if (e >= (int32_t)e_start && e < (int32_t)(e_start + e_count)) {
-            const __nv_bfloat162* src = reinterpret_cast<const __nv_bfloat162*>(
-                reinterpret_cast<const __nv_bfloat16*>(partial) + (size_t)sl * N + col);
-            float2 v0 = __bfloat1622float2(src[0]);
-            float2 v1 = __bfloat1622float2(src[1]);
-            a0.x += v0.x; a0.y += v0.y;
-            a1.x += v1.x; a1.y += v1.y;
+    __shared__ uint32_t s_local_slots[16];
+    __shared__ uint32_t s_n_local;
+    if (threadIdx.x == 0u) {
+        uint32_t n_loc = 0u;
+        uint32_t lim = top_k < 16u ? top_k : 16u;
+        for (uint32_t k = 0u; k < lim; ++k) {
+            uint32_t sl = tok * top_k + k;
+            int32_t e = topk_ids[sl];
+            if (e >= (int32_t)e_start && e < (int32_t)(e_start + e_count)) {
+                s_local_slots[n_loc++] = sl;
+            }
         }
+        s_n_local = n_loc;
     }
-    dst[0] = __floats2bfloat162_rn(a0.x, a0.y);
-    dst[1] = __floats2bfloat162_rn(a1.x, a1.y);
+    __syncthreads();
+    uint32_t n_loc = s_n_local;
+    if (n_loc == 0u) return;
+    uint4* dst_p = reinterpret_cast<uint4*>(out_hidden + (size_t)tok * N + col);
+    uint4 d_raw = *dst_p;
+    __nv_bfloat162* d2 = reinterpret_cast<__nv_bfloat162*>(&d_raw);
+    float2 a0 = __bfloat1622float2(d2[0]);
+    float2 a1 = __bfloat1622float2(d2[1]);
+    float2 a2 = __bfloat1622float2(d2[2]);
+    float2 a3 = __bfloat1622float2(d2[3]);
+    for (uint32_t i = 0u; i < n_loc; ++i) {
+        uint32_t sl = s_local_slots[i];
+        uint4 s_raw = *reinterpret_cast<const uint4*>(partial + (size_t)sl * N + col);
+        const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&s_raw);
+        float2 v0 = __bfloat1622float2(s2[0]);
+        float2 v1 = __bfloat1622float2(s2[1]);
+        float2 v2 = __bfloat1622float2(s2[2]);
+        float2 v3 = __bfloat1622float2(s2[3]);
+        a0.x += v0.x; a0.y += v0.y;
+        a1.x += v1.x; a1.y += v1.y;
+        a2.x += v2.x; a2.y += v2.y;
+        a3.x += v3.x; a3.y += v3.y;
+    }
+    d2[0] = __floats2bfloat162_rn(a0.x, a0.y);
+    d2[1] = __floats2bfloat162_rn(a1.x, a1.y);
+    d2[2] = __floats2bfloat162_rn(a2.x, a2.y);
+    d2[3] = __floats2bfloat162_rn(a3.x, a3.y);
+    *dst_p = d_raw;
 }
 
 std::atomic<int> g_exl3_moe_fp8_override{-1};
@@ -10155,7 +10179,7 @@ void launch_exl3_moe_down_accum_bf16(const float* act,
     const uint8_t* dbo = parity ? parity->down_trellis_odd : nullptr;
     uint32_t dsto = parity ? parity->down_stride_odd : 0u;
     auto det = plan_exl3_moe_down_det(T, top_k, N, 1u, false, true, false, 256ull << 20);
-    uint16_t* det_buf = det.use_det_partial
+    uint16_t* det_buf = (det.use_det_partial && top_k <= 16u)
         ? static_cast<uint16_t*>(moe_group_scratch().try_ensure_down_partial_prefill(det.need_bytes, stream))
         : nullptr;
     const bool use_det = (det_buf != nullptr);
@@ -10163,7 +10187,7 @@ void launch_exl3_moe_down_accum_bf16(const float* act,
     uint32_t kernel_topk = use_det ? 1u : top_k;
     auto finish_det_bf16 = [&]() {
         if (use_det) {
-            k_exl3_moe_down_reduce_bf16<<<dim3((N / 4u + 127u) / 128u, T, 1u), 128, 0, stream>>>(
+            k_exl3_moe_down_reduce_bf16<<<dim3((N / 8u + 127u) / 128u, T, 1u), 128, 0, stream>>>(
                 det_buf, topk_ids, out_hidden_bf16, T, top_k, N, e_start, e_count);
         }
     };

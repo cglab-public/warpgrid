@@ -46968,6 +46968,63 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ran, 6);
 #endif
     });
+
+    run_test("wave5b_exl3_moe_down_reduce_bf16_vec8_parity", []() {
+        auto to_bf16 = [](float f) -> uint16_t {
+            uint32_t x = 0u;
+            std::memcpy(&x, &f, 4);
+            return (uint16_t)((x + 0x7FFFu + ((x >> 16) & 1u)) >> 16);
+        };
+        auto from_bf16 = [](uint16_t h) -> float {
+            uint32_t b = (uint32_t)h << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &b, 4);
+            return f;
+        };
+        const uint32_t T = 3u, top_k = 6u, N = 128u, e_start = 192u, e_count = 192u;
+        const int32_t topk_ids[18] = {
+            10, 200, 350, 5, 250, 191,
+            192, 383, 0, 1, 2, 3,
+            0, 1, 2, 3, 4, 5
+        };
+        std::vector<uint16_t> partial((size_t)T * top_k * N, 0u);
+        for (uint32_t sl = 0u; sl < T * top_k; ++sl) {
+            for (uint32_t c = 0u; c < N; ++c) {
+                partial[(size_t)sl * N + c] = to_bf16((float)((int)(sl * 3u + c) - 17) * 0.015625f);
+            }
+        }
+        std::vector<uint16_t> out_ref((size_t)T * N, to_bf16(0.25f));
+        std::vector<uint16_t> out_vec8((size_t)T * N, to_bf16(0.25f));
+        ink::cuda_exl3::exl3_moe_down_reduce_bf16_ref(
+            partial.data(), topk_ids, out_ref.data(), T, top_k, N, e_start, e_count);
+        for (uint32_t tok = 0u; tok < T; ++tok) {
+            uint32_t local_slots[16] = {};
+            uint32_t n_loc = 0u;
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                uint32_t sl = tok * top_k + k;
+                int32_t e = topk_ids[sl];
+                if (e >= (int32_t)e_start && e < (int32_t)(e_start + e_count)) {
+                    local_slots[n_loc++] = sl;
+                }
+            }
+            if (n_loc == 0u) continue;
+            for (uint32_t col = 0u; col < N; col += 8u) {
+                float acc[8];
+                for (uint32_t j = 0u; j < 8u; ++j) acc[j] = from_bf16(out_vec8[(size_t)tok * N + col + j]);
+                for (uint32_t i = 0u; i < n_loc; ++i) {
+                    uint32_t sl = local_slots[i];
+                    for (uint32_t j = 0u; j < 8u; ++j) acc[j] += from_bf16(partial[(size_t)sl * N + col + j]);
+                }
+                for (uint32_t j = 0u; j < 8u; ++j) out_vec8[(size_t)tok * N + col + j] = to_bf16(acc[j]);
+            }
+        }
+        for (size_t i = 0; i < out_ref.size(); ++i) {
+            EXPECT_EQ(out_vec8[i], out_ref[i]);
+        }
+        for (uint32_t c = 0u; c < N; ++c) {
+            EXPECT_EQ(out_vec8[(size_t)2u * N + c], to_bf16(0.25f));
+        }
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
