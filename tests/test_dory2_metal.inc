@@ -281,8 +281,10 @@ inline void run_all() {
         auto p_sk = g_ctx.pso("dory2_gqa_attn_splitk");
         auto p_red = g_ctx.pso("dory2_gqa_attn_splitk_reduce");
 
-        const uint32_t T = 4, QH = 24, KVH = 8, HD = 128, start_pos = 1020, n_splits = 16;
-        const uint32_t total_pos = start_pos + T;
+        const uint32_t QH = 24, KVH = 8, HD = 128, start_pos = 1020, n_splits = 16;
+        const uint32_t gqa_ratio = QH / KVH;
+        const uint32_t max_T = 8;
+        const uint32_t total_pos = start_pos + max_T;
         const uint32_t n_blocks = (total_pos + 63) / 64;
         const uint32_t kv_dim = KVH * HD;
         const uint32_t q_dim = QH * HD;
@@ -290,7 +292,7 @@ inline void run_all() {
         std::vector<int32_t> bt(n_blocks);
         for (uint32_t b = 0; b < n_blocks; ++b) bt[b] = static_cast<int32_t>(n_blocks - 1 - b);
 
-        std::vector<uint16_t> q_bf(T * q_dim);
+        std::vector<uint16_t> q_bf(max_T * q_dim);
         std::vector<uint16_t> k_bf(n_blocks * 64 * kv_dim);
         std::vector<uint16_t> v_bf(n_blocks * 64 * kv_dim);
         for (size_t i = 0; i < q_bf.size(); ++i) q_bf[i] = ink::dory2_f32_to_bf16(0.5f * std::sin(float(i) * 0.13f) + 0.35f);
@@ -302,59 +304,255 @@ inline void run_all() {
         id<MTLBuffer> bv = g_ctx.buf(v_bf.size() * sizeof(uint16_t), v_bf.data());
         id<MTLBuffer> bbt = g_ctx.buf(bt.size() * sizeof(int32_t), bt.data());
         id<MTLBuffer> bdum = g_ctx.buf(64);
-        id<MTLBuffer> bo_ref = g_ctx.buf(T * q_dim * sizeof(uint16_t));
-        id<MTLBuffer> bo_sk = g_ctx.buf(T * q_dim * sizeof(uint16_t));
-        id<MTLBuffer> bpart_o = g_ctx.buf(T * QH * n_splits * HD * sizeof(float));
-        id<MTLBuffer> bpart_ml = g_ctx.buf(T * QH * n_splits * 2 * sizeof(float));
+        id<MTLBuffer> bo_ref = g_ctx.buf(max_T * q_dim * sizeof(uint16_t));
+        id<MTLBuffer> bo_sk = g_ctx.buf(max_T * q_dim * sizeof(uint16_t));
+        id<MTLBuffer> bpart_o = g_ctx.buf(max_T * QH * n_splits * HD * sizeof(float));
+        id<MTLBuffer> bpart_ml = g_ctx.buf(max_T * QH * n_splits * 2 * sizeof(float));
 
-        Dory2AttnP ap{T, QH, KVH, HD, start_pos, 4096, 1.0f / std::sqrt(float(HD)), 0u};
-        Dory2SplitKP sp{T, QH, KVH, HD, start_pos, n_splits, 1.0f / std::sqrt(float(HD)), 0u};
+        const uint32_t test_Ts[] = {1u, 3u, 4u, 8u};
+        for (uint32_t T : test_Ts) {
+            Dory2AttnP ap{T, QH, KVH, HD, start_pos, 4096, 1.0f / std::sqrt(float(HD)), 0u};
+            Dory2SplitKP sp{T, QH, KVH, HD, start_pos, n_splits, 1.0f / std::sqrt(float(HD)), 0u};
+
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            [enc setComputePipelineState:p_ref];
+            [enc setBuffer:bq offset:0 atIndex:0];
+            [enc setBuffer:bk offset:0 atIndex:1];
+            [enc setBuffer:bv offset:0 atIndex:2];
+            [enc setBuffer:bo_ref offset:0 atIndex:3];
+            [enc setBuffer:bbt offset:0 atIndex:4];
+            [enc setBuffer:bdum offset:0 atIndex:5];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(QH, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            uint32_t t_tile = std::max<uint32_t>(1u, std::min<uint32_t>(8u, 32u / gqa_ratio));
+            uint32_t t_tiles = (T + t_tile - 1u) / t_tile;
+            uint32_t tg_warps = gqa_ratio * std::min<uint32_t>(t_tile, T);
+            EXPECT_TRUE(tg_warps * 32u <= 1024u);
+            [enc setComputePipelineState:p_sk];
+            [enc setBuffer:bq offset:0 atIndex:0];
+            [enc setBuffer:bk offset:0 atIndex:1];
+            [enc setBuffer:bv offset:0 atIndex:2];
+            [enc setBuffer:bbt offset:0 atIndex:3];
+            [enc setBuffer:bdum offset:0 atIndex:4];
+            [enc setBuffer:bpart_o offset:0 atIndex:5];
+            [enc setBuffer:bpart_ml offset:0 atIndex:6];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(KVH, n_splits, t_tiles)
+                 threadsPerThreadgroup:MTLSizeMake(tg_warps * 32u, 1, 1)];
+
+            [enc setComputePipelineState:p_red];
+            [enc setBuffer:bpart_o offset:0 atIndex:0];
+            [enc setBuffer:bpart_ml offset:0 atIndex:1];
+            [enc setBuffer:bo_sk offset:0 atIndex:2];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(QH, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            [enc endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+
+            const uint16_t* r = (const uint16_t*)bo_ref.contents;
+            const uint16_t* g = (const uint16_t*)bo_sk.contents;
+            float max_err = 0.0f;
+            float max_ref = 0.0f;
+            for (size_t i = 0; i < T * q_dim; ++i) {
+                float rv = ink::dory2_bf16_to_f32(r[i]);
+                max_ref = std::max(max_ref, std::fabs(rv));
+                max_err = std::max(max_err, std::fabs(rv - ink::dory2_bf16_to_f32(g[i])));
+            }
+            EXPECT_TRUE(max_ref > 0.25f);
+            EXPECT_TRUE(max_err < 1e-2f);
+        }
+    });
+
+    run_test("dory2_metal_fp8_kv_store_and_splitk_parity", []() {
+        struct Dory2KvWriteP {
+            uint32_t T, n_kv_heads, head_dim, start_pos, max_seq, is_batch;
+        };
+        struct Dory2AttnP {
+            uint32_t T, n_q_heads, n_kv_heads, head_dim, start_pos, max_seq;
+            float scale;
+            uint32_t is_batch;
+        };
+        struct Dory2SplitKP {
+            uint32_t T, n_q_heads, n_kv_heads, head_dim, start_pos, n_splits;
+            float scale;
+            uint32_t is_batch;
+        };
+
+        auto p_kw_bf = g_ctx.pso("dory2_kv_cache_write");
+        auto p_kw_fp8 = g_ctx.pso("dory2_kv_cache_write_fp8");
+        auto p_ref = g_ctx.pso("dory2_gqa_attn");
+        auto p_attn_fp8 = g_ctx.pso("dory2_gqa_attn_fp8");
+        auto p_sk_fp8 = g_ctx.pso("dory2_gqa_attn_splitk_fp8");
+        auto p_red = g_ctx.pso("dory2_gqa_attn_splitk_reduce");
+        auto p_prefill_fp8 = g_ctx.pso("dory2_gqa_attn_prefill_mpp_fp8");
+
+        const uint32_t QH = 24, KVH = 8, HD = 128, n_splits = 16;
+        const uint32_t gqa_ratio = QH / KVH;
+        const uint32_t seq_len = 520;
+        const uint32_t n_blocks = (seq_len + 63) / 64;
+        const uint32_t kv_dim = KVH * HD;
+        const uint32_t q_dim = QH * HD;
+
+        std::vector<int32_t> bt(n_blocks);
+        for (uint32_t b = 0; b < n_blocks; ++b) bt[b] = static_cast<int32_t>(n_blocks - 1 - b);
+
+        std::vector<uint16_t> k_in(seq_len * kv_dim);
+        std::vector<uint16_t> v_in(seq_len * kv_dim);
+        std::vector<uint16_t> q_in(37 * q_dim);
+        for (size_t i = 0; i < k_in.size(); ++i) k_in[i] = ink::dory2_f32_to_bf16(0.5f * std::cos(float(i) * 0.07f) + ((i % 19 == 0) ? 0.6f : 0.0f));
+        for (size_t i = 0; i < v_in.size(); ++i) v_in[i] = ink::dory2_f32_to_bf16(0.6f * std::sin(float(i) * 0.11f + 0.3f) + 0.4f);
+        for (size_t i = 0; i < q_in.size(); ++i) q_in[i] = ink::dory2_f32_to_bf16(0.5f * std::sin(float(i) * 0.13f) + 0.3f);
+
+        id<MTLBuffer> bkin = g_ctx.buf(k_in.size() * sizeof(uint16_t), k_in.data());
+        id<MTLBuffer> bvin = g_ctx.buf(v_in.size() * sizeof(uint16_t), v_in.data());
+        id<MTLBuffer> bq = g_ctx.buf(q_in.size() * sizeof(uint16_t), q_in.data());
+        id<MTLBuffer> bk_bf = g_ctx.buf(n_blocks * 64 * kv_dim * sizeof(uint16_t));
+        id<MTLBuffer> bv_bf = g_ctx.buf(n_blocks * 64 * kv_dim * sizeof(uint16_t));
+        id<MTLBuffer> bk_fp8 = g_ctx.buf(n_blocks * 64 * kv_dim * sizeof(uint8_t));
+        id<MTLBuffer> bv_fp8 = g_ctx.buf(n_blocks * 64 * kv_dim * sizeof(uint8_t));
+        id<MTLBuffer> bk_sc = g_ctx.buf(n_blocks * 64 * KVH * sizeof(float));
+        id<MTLBuffer> bv_sc = g_ctx.buf(n_blocks * 64 * KVH * sizeof(float));
+        id<MTLBuffer> bbt = g_ctx.buf(bt.size() * sizeof(int32_t), bt.data());
+        id<MTLBuffer> bdum = g_ctx.buf(64);
+        id<MTLBuffer> bo_ref = g_ctx.buf(37 * q_dim * sizeof(uint16_t));
+        id<MTLBuffer> bo_fp8 = g_ctx.buf(37 * q_dim * sizeof(uint16_t));
+        id<MTLBuffer> bo_sk = g_ctx.buf(4 * q_dim * sizeof(uint16_t));
+        id<MTLBuffer> bo_pf = g_ctx.buf(37 * q_dim * sizeof(uint16_t));
+        id<MTLBuffer> bpart_o = g_ctx.buf(4 * QH * n_splits * HD * sizeof(float));
+        id<MTLBuffer> bpart_ml = g_ctx.buf(4 * QH * n_splits * 2 * sizeof(float));
 
         id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
+        Dory2KvWriteP kp{seq_len, KVH, HD, 0u, seq_len, 0u};
+        [enc setComputePipelineState:p_kw_bf];
+        [enc setBuffer:bkin offset:0 atIndex:0];
+        [enc setBuffer:bvin offset:0 atIndex:1];
+        [enc setBuffer:bk_bf offset:0 atIndex:2];
+        [enc setBuffer:bv_bf offset:0 atIndex:3];
+        [enc setBuffer:bbt offset:0 atIndex:4];
+        [enc setBuffer:bdum offset:0 atIndex:5];
+        [enc setBytes:&kp length:sizeof(kp) atIndex:6];
+        [enc dispatchThreads:MTLSizeMake(kv_dim, seq_len, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:p_kw_fp8];
+        [enc setBuffer:bkin offset:0 atIndex:0];
+        [enc setBuffer:bvin offset:0 atIndex:1];
+        [enc setBuffer:bk_fp8 offset:0 atIndex:2];
+        [enc setBuffer:bv_fp8 offset:0 atIndex:3];
+        [enc setBuffer:bk_sc offset:0 atIndex:4];
+        [enc setBuffer:bv_sc offset:0 atIndex:5];
+        [enc setBuffer:bbt offset:0 atIndex:6];
+        [enc setBuffer:bdum offset:0 atIndex:7];
+        [enc setBytes:&kp length:sizeof(kp) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(KVH, seq_len, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        const uint32_t T_dec = 4;
+        const uint32_t start_dec = seq_len - T_dec;
+        Dory2AttnP ap_dec{T_dec, QH, KVH, HD, start_dec, seq_len, 1.0f / std::sqrt(float(HD)), 0u};
+        Dory2SplitKP sp_dec{T_dec, QH, KVH, HD, start_dec, n_splits, 1.0f / std::sqrt(float(HD)), 0u};
+
         [enc setComputePipelineState:p_ref];
         [enc setBuffer:bq offset:0 atIndex:0];
-        [enc setBuffer:bk offset:0 atIndex:1];
-        [enc setBuffer:bv offset:0 atIndex:2];
+        [enc setBuffer:bk_bf offset:0 atIndex:1];
+        [enc setBuffer:bv_bf offset:0 atIndex:2];
         [enc setBuffer:bo_ref offset:0 atIndex:3];
         [enc setBuffer:bbt offset:0 atIndex:4];
         [enc setBuffer:bdum offset:0 atIndex:5];
-        [enc setBytes:&ap length:sizeof(ap) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(QH, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc setBytes:&ap_dec length:sizeof(ap_dec) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(QH, T_dec, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-        [enc setComputePipelineState:p_sk];
+        [enc setComputePipelineState:p_attn_fp8];
         [enc setBuffer:bq offset:0 atIndex:0];
-        [enc setBuffer:bk offset:0 atIndex:1];
-        [enc setBuffer:bv offset:0 atIndex:2];
-        [enc setBuffer:bbt offset:0 atIndex:3];
-        [enc setBuffer:bdum offset:0 atIndex:4];
-        [enc setBuffer:bpart_o offset:0 atIndex:5];
-        [enc setBuffer:bpart_ml offset:0 atIndex:6];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(QH, n_splits, T) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc setBuffer:bk_fp8 offset:0 atIndex:1];
+        [enc setBuffer:bv_fp8 offset:0 atIndex:2];
+        [enc setBuffer:bk_sc offset:0 atIndex:3];
+        [enc setBuffer:bv_sc offset:0 atIndex:4];
+        [enc setBuffer:bo_fp8 offset:0 atIndex:5];
+        [enc setBuffer:bbt offset:0 atIndex:6];
+        [enc setBuffer:bdum offset:0 atIndex:7];
+        [enc setBytes:&ap_dec length:sizeof(ap_dec) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(QH, T_dec, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        [enc setComputePipelineState:p_sk_fp8];
+        [enc setBuffer:bq offset:0 atIndex:0];
+        [enc setBuffer:bk_fp8 offset:0 atIndex:1];
+        [enc setBuffer:bv_fp8 offset:0 atIndex:2];
+        [enc setBuffer:bk_sc offset:0 atIndex:3];
+        [enc setBuffer:bv_sc offset:0 atIndex:4];
+        [enc setBuffer:bbt offset:0 atIndex:5];
+        [enc setBuffer:bdum offset:0 atIndex:6];
+        [enc setBuffer:bpart_o offset:0 atIndex:7];
+        [enc setBuffer:bpart_ml offset:0 atIndex:8];
+        [enc setBytes:&sp_dec length:sizeof(sp_dec) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(KVH, n_splits, 1)
+             threadsPerThreadgroup:MTLSizeMake(gqa_ratio * T_dec * 32u, 1, 1)];
 
         [enc setComputePipelineState:p_red];
         [enc setBuffer:bpart_o offset:0 atIndex:0];
         [enc setBuffer:bpart_ml offset:0 atIndex:1];
         [enc setBuffer:bo_sk offset:0 atIndex:2];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(QH, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc setBytes:&sp_dec length:sizeof(sp_dec) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(QH, T_dec, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        const uint32_t T_pf = 37;
+        const uint32_t start_pf = seq_len - T_pf;
+        Dory2AttnP ap_pf{T_pf, QH, KVH, HD, start_pf, seq_len, 1.0f / std::sqrt(float(HD)), 0u};
+        [enc setComputePipelineState:p_prefill_fp8];
+        [enc setBuffer:bq offset:0 atIndex:0];
+        [enc setBuffer:bk_fp8 offset:0 atIndex:1];
+        [enc setBuffer:bv_fp8 offset:0 atIndex:2];
+        [enc setBuffer:bk_sc offset:0 atIndex:3];
+        [enc setBuffer:bv_sc offset:0 atIndex:4];
+        [enc setBuffer:bo_pf offset:0 atIndex:5];
+        [enc setBytes:&ap_pf length:sizeof(ap_pf) atIndex:6];
+        [enc setBuffer:bbt offset:0 atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(QH, (T_pf + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         [enc endEncoding];
         EXPECT_TRUE(g_ctx.run_cb(cb));
 
         const uint16_t* r = (const uint16_t*)bo_ref.contents;
-        const uint16_t* g = (const uint16_t*)bo_sk.contents;
-        float max_err = 0.0f;
-        float max_ref = 0.0f;
-        for (size_t i = 0; i < T * q_dim; ++i) {
+        const uint16_t* g_fp8 = (const uint16_t*)bo_fp8.contents;
+        const uint16_t* g_sk = (const uint16_t*)bo_sk.contents;
+        float max_err_fp8 = 0.0f, max_err_sk = 0.0f, max_sk_vs_fp8 = 0.0f;
+        for (size_t i = 0; i < T_dec * q_dim; ++i) {
             float rv = ink::dory2_bf16_to_f32(r[i]);
-            max_ref = std::max(max_ref, std::fabs(rv));
-            max_err = std::max(max_err, std::fabs(rv - ink::dory2_bf16_to_f32(g[i])));
+            float fv = ink::dory2_bf16_to_f32(g_fp8[i]);
+            float sv = ink::dory2_bf16_to_f32(g_sk[i]);
+            max_err_fp8 = std::max(max_err_fp8, std::fabs(rv - fv));
+            max_err_sk = std::max(max_err_sk, std::fabs(rv - sv));
+            max_sk_vs_fp8 = std::max(max_sk_vs_fp8, std::fabs(fv - sv));
         }
-        EXPECT_TRUE(max_ref > 0.25f);
-        EXPECT_TRUE(max_err < 1e-2f);
+        EXPECT_TRUE(max_err_fp8 < 4e-2f);
+        EXPECT_TRUE(max_err_sk < 4e-2f);
+        EXPECT_TRUE(max_sk_vs_fp8 < 1e-2f);
+
+        id<MTLCommandBuffer> cb2 = [g_ctx.q commandBuffer];
+        id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+        [enc2 setComputePipelineState:p_ref];
+        [enc2 setBuffer:bq offset:0 atIndex:0];
+        [enc2 setBuffer:bk_bf offset:0 atIndex:1];
+        [enc2 setBuffer:bv_bf offset:0 atIndex:2];
+        [enc2 setBuffer:bo_ref offset:0 atIndex:3];
+        [enc2 setBuffer:bbt offset:0 atIndex:4];
+        [enc2 setBuffer:bdum offset:0 atIndex:5];
+        [enc2 setBytes:&ap_pf length:sizeof(ap_pf) atIndex:6];
+        [enc2 dispatchThreadgroups:MTLSizeMake(QH, T_pf, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc2 endEncoding];
+        EXPECT_TRUE(g_ctx.run_cb(cb2));
+
+        const uint16_t* r_pf = (const uint16_t*)bo_ref.contents;
+        const uint16_t* g_pf = (const uint16_t*)bo_pf.contents;
+        float max_err_pf = 0.0f;
+        for (size_t i = 0; i < T_pf * q_dim; ++i) {
+            max_err_pf = std::max(max_err_pf, std::fabs(ink::dory2_bf16_to_f32(r_pf[i]) - ink::dory2_bf16_to_f32(g_pf[i])));
+        }
+        EXPECT_TRUE(max_err_pf < 4e-2f);
     });
 }
 

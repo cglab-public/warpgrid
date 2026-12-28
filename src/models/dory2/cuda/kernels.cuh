@@ -48,10 +48,20 @@ void kv_cache_write(const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
                     __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
                     const int32_t* block_table, const int32_t* d_pos,
                     int T, int n_kv_heads, int head_dim, int start_pos, cudaStream_t s);
+void kv_cache_write_fp8(const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+                        uint8_t* k_cache, uint8_t* v_cache, float* k_scale, float* v_scale,
+                        const int32_t* block_table, const int32_t* d_pos,
+                        int T, int n_kv_heads, int head_dim, int start_pos, cudaStream_t s);
 void gqa_attn(const __nv_bfloat16* q_in, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
               __nv_bfloat16* out, const int32_t* block_table, const int32_t* d_pos,
               float* split_o, float* split_ml, int max_splits,
               int T, int n_q_heads, int n_kv_heads, int head_dim,
               int start_pos, float scale, cudaStream_t s);
+void gqa_attn_fp8(const __nv_bfloat16* q_in, const uint8_t* k_cache, const uint8_t* v_cache,
+                  const float* k_scale, const float* v_scale,
+                  __nv_bfloat16* out, const int32_t* block_table, const int32_t* d_pos,
+                  float* split_o, float* split_ml, int max_splits,
+                  int T, int n_q_heads, int n_kv_heads, int head_dim,
+                  int start_pos, float scale, cudaStream_t s);
 
 }

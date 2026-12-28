@@ -253,8 +253,13 @@ struct Dory2Model::Impl {
     std::vector<__nv_bfloat16*> seam_exit_gate;
 
     std::vector<CudaLayer> layers;
+    bool kv_fp8 = false;
     std::vector<__nv_bfloat16*> k_pool;
     std::vector<__nv_bfloat16*> v_pool;
+    std::vector<uint8_t*> k_pool_fp8;
+    std::vector<uint8_t*> v_pool_fp8;
+    std::vector<float*> k_scale_pool;
+    std::vector<float*> v_scale_pool;
     std::vector<CudaSlotCache> slots;
     std::vector<CudaSnapshot> snapshots;
     size_t conv_state_bytes = 0;
@@ -391,15 +396,28 @@ struct Dory2Model::Impl {
             run_linear(norm_buf, ly.k_proj, attn_k_buf, nullptr, T);
             run_linear(norm_buf, ly.v_proj, attn_v_buf, nullptr, T);
             const int cidx = cfg.attn_cache_index(layer_idx, loop_idx);
-            __nv_bfloat16* kc = k_pool[static_cast<size_t>(cidx)];
-            __nv_bfloat16* vc = v_pool[static_cast<size_t>(cidx)];
             const int32_t* bt = slots[static_cast<size_t>(slot_id)].block_table;
-            dory2_cuda::kv_cache_write(attn_k_buf, attn_v_buf, kc, vc, bt, d_pos, T,
-                                       cfg.num_key_value_heads, cfg.head_dim, start_pos, stream);
-            dory2_cuda::gqa_attn(attn_q_buf, kc, vc, attn_o_buf, bt, d_pos,
-                                 attn_split_o_buf, attn_split_ml_buf, Impl::kMaxAttnSplits,
-                                 T, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
-                                 start_pos, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), stream);
+            if (kv_fp8) {
+                uint8_t* kc = k_pool_fp8[static_cast<size_t>(cidx)];
+                uint8_t* vc = v_pool_fp8[static_cast<size_t>(cidx)];
+                float* ks = k_scale_pool[static_cast<size_t>(cidx)];
+                float* vs = v_scale_pool[static_cast<size_t>(cidx)];
+                dory2_cuda::kv_cache_write_fp8(attn_k_buf, attn_v_buf, kc, vc, ks, vs, bt, d_pos, T,
+                                               cfg.num_key_value_heads, cfg.head_dim, start_pos, stream);
+                dory2_cuda::gqa_attn_fp8(attn_q_buf, kc, vc, ks, vs, attn_o_buf, bt, d_pos,
+                                         attn_split_o_buf, attn_split_ml_buf, Impl::kMaxAttnSplits,
+                                         T, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                                         start_pos, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), stream);
+            } else {
+                __nv_bfloat16* kc = k_pool[static_cast<size_t>(cidx)];
+                __nv_bfloat16* vc = v_pool[static_cast<size_t>(cidx)];
+                dory2_cuda::kv_cache_write(attn_k_buf, attn_v_buf, kc, vc, bt, d_pos, T,
+                                           cfg.num_key_value_heads, cfg.head_dim, start_pos, stream);
+                dory2_cuda::gqa_attn(attn_q_buf, kc, vc, attn_o_buf, bt, d_pos,
+                                     attn_split_o_buf, attn_split_ml_buf, Impl::kMaxAttnSplits,
+                                     T, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                                     start_pos, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), stream);
+            }
             run_linear(attn_o_buf, ly.o_proj, x_buf, nullptr, T, false, false, 0, 0, res_gate, true);
         } else {
             const int m = cfg.linear_num_householder;
@@ -687,17 +705,33 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         }
     }
 
+    impl->kv_fp8 = kv_fp8;
     const int n_attn_c = cfg.num_full_attn_caches();
     const int n_lin_c = cfg.num_linear_attn_caches();
-    const size_t pool_kv_bytes = static_cast<size_t>(num_kv_blocks) * 64u * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
     impl->conv_state_bytes = static_cast<size_t>(cfg.conv_dim()) * (cfg.linear_conv_kernel_dim - 1) * sizeof(__nv_bfloat16);
     impl->ssm_state_bytes = static_cast<size_t>(cfg.linear_num_value_heads) * cfg.linear_value_head_dim * cfg.linear_key_head_dim * sizeof(float);
 
-    impl->k_pool.resize(static_cast<size_t>(n_attn_c));
-    impl->v_pool.resize(static_cast<size_t>(n_attn_c));
-    for (int c = 0; c < n_attn_c; ++c) {
-        impl->k_pool[static_cast<size_t>(c)] = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(pool_kv_bytes));
-        impl->v_pool[static_cast<size_t>(c)] = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(pool_kv_bytes));
+    if (kv_fp8) {
+        const size_t pool_kv_bytes = static_cast<size_t>(num_kv_blocks) * 64u * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint8_t);
+        const size_t pool_scale_bytes = static_cast<size_t>(num_kv_blocks) * 64u * cfg.num_key_value_heads * sizeof(float);
+        impl->k_pool_fp8.resize(static_cast<size_t>(n_attn_c));
+        impl->v_pool_fp8.resize(static_cast<size_t>(n_attn_c));
+        impl->k_scale_pool.resize(static_cast<size_t>(n_attn_c));
+        impl->v_scale_pool.resize(static_cast<size_t>(n_attn_c));
+        for (int c = 0; c < n_attn_c; ++c) {
+            impl->k_pool_fp8[static_cast<size_t>(c)] = static_cast<uint8_t*>(impl->arena.alloc_uninit(pool_kv_bytes));
+            impl->v_pool_fp8[static_cast<size_t>(c)] = static_cast<uint8_t*>(impl->arena.alloc_uninit(pool_kv_bytes));
+            impl->k_scale_pool[static_cast<size_t>(c)] = static_cast<float*>(impl->arena.alloc_uninit(pool_scale_bytes));
+            impl->v_scale_pool[static_cast<size_t>(c)] = static_cast<float*>(impl->arena.alloc_uninit(pool_scale_bytes));
+        }
+    } else {
+        const size_t pool_kv_bytes = static_cast<size_t>(num_kv_blocks) * 64u * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+        impl->k_pool.resize(static_cast<size_t>(n_attn_c));
+        impl->v_pool.resize(static_cast<size_t>(n_attn_c));
+        for (int c = 0; c < n_attn_c; ++c) {
+            impl->k_pool[static_cast<size_t>(c)] = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(pool_kv_bytes));
+            impl->v_pool[static_cast<size_t>(c)] = static_cast<__nv_bfloat16*>(impl->arena.alloc_uninit(pool_kv_bytes));
+        }
     }
 
     impl->slots.resize(static_cast<size_t>(max_slots));
@@ -769,10 +803,11 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     impl->logits_buf = static_cast<float*>(impl->arena.alloc(static_cast<size_t>(cfg.vocab_size) * sizeof(float)));
 
     model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[warpgrid] Loaded Dory2.0-4B (CUDA) in %.2fs: layers=%d (%d+%d+%d) loops=%d kv_mode=%s caches=(attn:%d,gdp:%d) slots=%d max_seq=%d quant=%s self_spec=%s\n",
+    fprintf(stderr, "[warpgrid] Loaded Dory2.0-4B (CUDA) in %.2fs: layers=%d (%d+%d+%d) loops=%d kv_mode=%s kv_dtype=%s caches=(attn:%d,gdp:%d) slots=%d max_seq=%d quant=%s self_spec=%s\n",
             model_load_s, cfg.num_hidden_layers, cfg.n_input_layers, cfg.n_recurrent_layers, cfg.n_output_layers,
             default_num_loops(),
             cfg.kv_cache_mode == Dory2KvCacheMode::PerLoop ? "per_loop" : "last_loop",
+            kv_fp8 ? "fp8" : "bf16",
             cfg.num_full_attn_caches(), cfg.num_linear_attn_caches(),
             max_slots, max_seq_len,
             cfg.has_per_tensor_quantization ? "nvfp4+mxfp8" : "bf16",

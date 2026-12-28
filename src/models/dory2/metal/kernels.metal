@@ -106,6 +106,48 @@ static inline float dory2_softplus(float x) {
     return (x <= 20.0f) ? log(1.0f + exp(x)) : x;
 }
 
+static inline float dory2_e4m3_to_f32_fast(uchar b) {
+    uint u = uint(b);
+    uint sign = (u & 0x80u) << 24u;
+    uint exp_m = u & 0x7Fu;
+    uint e = exp_m >> 3u;
+    uint m = exp_m & 7u;
+    float norm = as_type<float>(sign | ((e + 120u) << 23u) | (m << 20u));
+    float sub = as_type<float>(sign | as_type<uint>(float(m) * 0.001953125f));
+    float val = select(norm, sub, e == 0u);
+    return select(val, 0.0f, exp_m == 0u || exp_m == 0x7Fu);
+}
+
+static inline float4 dory2_e4m3x4_to_f32(uchar4 b) {
+    return float4(
+        dory2_e4m3_to_f32_fast(b.x), dory2_e4m3_to_f32_fast(b.y),
+        dory2_e4m3_to_f32_fast(b.z), dory2_e4m3_to_f32_fast(b.w));
+}
+
+static inline uchar dory2_f32_to_e4m3(float v) {
+    uint sign = (v < 0.0f) ? 0x80u : 0u;
+    float av = fabs(v);
+    if (!(av > 0.0f)) return uchar(sign);
+    if (av >= 448.0f) return uchar(sign | 0x7Eu);
+    if (av < 0.015625f) {
+        uint m = uint(rint(av * 512.0f));
+        if (m >= 8u) return uchar(sign | 0x08u);
+        return uchar(sign | m);
+    }
+    uint bits = as_type<uint>(av);
+    int fexp = int((bits >> 23) & 0xFFu) - 127;
+    uint fmant = bits & 0x7FFFFFu;
+    int e4 = fexp + 7;
+    uint m3 = (fmant + (1u << 19)) >> 20;
+    if (m3 >= 8u) {
+        m3 = 0u;
+        e4 += 1;
+    }
+    if (e4 >= 15 && m3 >= 7u) return uchar(sign | 0x7Eu);
+    if (e4 <= 0) return uchar(sign);
+    return uchar(sign | (uint(e4) << 3) | (m3 & 0x7u));
+}
+
 constant float kDory2Fp8E4M3Lut[256] = {
     0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
     0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
@@ -1614,6 +1656,51 @@ kernel void dory2_kv_cache_write(
     v_cache[dst] = v_in[src];
 }
 
+kernel void dory2_kv_cache_write_fp8(
+    device const bfloat* k_in [[buffer(0)]],
+    device const bfloat* v_in [[buffer(1)]],
+    device uchar* k_cache [[buffer(2)]],
+    device uchar* v_cache [[buffer(3)]],
+    device float* k_scale [[buffer(4)]],
+    device float* v_scale [[buffer(5)]],
+    device const int* block_table [[buffer(6)]],
+    device const int* d_positions [[buffer(7)]],
+    constant Dory2KvWriteParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint kv_h = tgid.x;
+    uint t = tgid.y;
+    if (kv_h >= p.n_kv_heads || t >= p.T) return;
+    uint lane = tid & 31u;
+    uint pos = (p.is_batch != 0u) ? uint(d_positions[t]) : (p.start_pos + t);
+    uint phys_pos = (uint(block_table[pos >> 6u]) << 6u) | (pos & 63u);
+    long src_off = (long(t) * long(p.n_kv_heads) + long(kv_h)) * long(p.head_dim);
+    float4 k4 = float4(reinterpret_cast<device const bfloat4*>(k_in + src_off)[lane]);
+    float4 v4 = float4(reinterpret_cast<device const bfloat4*>(v_in + src_off)[lane]);
+    float km = max(max(fabs(k4.x), fabs(k4.y)), max(fabs(k4.z), fabs(k4.w)));
+    float vm = max(max(fabs(v4.x), fabs(v4.y)), max(fabs(v4.z), fabs(v4.w)));
+    float k_amax = simd_max(km);
+    float v_amax = simd_max(vm);
+    float ks = (k_amax > 0.0f) ? (k_amax / 448.0f) : 1.0f;
+    float vs = (v_amax > 0.0f) ? (v_amax / 448.0f) : 1.0f;
+    float inv_ks = 1.0f / ks;
+    float inv_vs = 1.0f / vs;
+    long sc_idx = long(phys_pos) * long(p.n_kv_heads) + long(kv_h);
+    if (lane == 0u) {
+        k_scale[sc_idx] = ks;
+        v_scale[sc_idx] = vs;
+    }
+    device uchar4* kdst = reinterpret_cast<device uchar4*>(k_cache + sc_idx * long(p.head_dim));
+    device uchar4* vdst = reinterpret_cast<device uchar4*>(v_cache + sc_idx * long(p.head_dim));
+    kdst[lane] = uchar4(
+        dory2_f32_to_e4m3(k4.x * inv_ks), dory2_f32_to_e4m3(k4.y * inv_ks),
+        dory2_f32_to_e4m3(k4.z * inv_ks), dory2_f32_to_e4m3(k4.w * inv_ks));
+    vdst[lane] = uchar4(
+        dory2_f32_to_e4m3(v4.x * inv_vs), dory2_f32_to_e4m3(v4.y * inv_vs),
+        dory2_f32_to_e4m3(v4.z * inv_vs), dory2_f32_to_e4m3(v4.w * inv_vs));
+}
+
 kernel void dory2_gqa_attn(
     device const bfloat* q_in [[buffer(0)]],
     device const bfloat* k_cache [[buffer(1)]],
@@ -1662,6 +1749,55 @@ kernel void dory2_gqa_attn(
     dst4[lane] = bfloat4(acc * inv_l);
 }
 
+kernel void dory2_gqa_attn_fp8(
+    device const bfloat* q_in [[buffer(0)]],
+    device const uchar* k_cache [[buffer(1)]],
+    device const uchar* v_cache [[buffer(2)]],
+    device const float* k_scale [[buffer(3)]],
+    device const float* v_scale [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    device const int* block_table [[buffer(6)]],
+    device const int* d_positions [[buffer(7)]],
+    constant Dory2AttnParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint qh = tgid.x;
+    uint t = tgid.y;
+    if (qh >= p.n_q_heads || t >= p.T) return;
+    uint kv_h = qh / (p.n_q_heads / p.n_kv_heads);
+    uint q_dim = p.n_q_heads * p.head_dim;
+    uint seq_len = (p.is_batch != 0u) ? (uint(d_positions[t]) + 1u) : (p.start_pos + t + 1u);
+
+    device const bfloat* qr = q_in + long(t) * long(q_dim) + long(qh) * long(p.head_dim);
+    uint lane = tid & 31u;
+    float4 q4 = float4(reinterpret_cast<device const bfloat4*>(qr)[lane]);
+    float4 acc = float4(0.0f);
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    for (uint pos = 0u; pos < seq_len; ++pos) {
+        uint phys_pos = (uint(block_table[pos >> 6u]) << 6u) | (pos & 63u);
+        long sc_idx = long(phys_pos) * long(p.n_kv_heads) + long(kv_h);
+        long off = sc_idx * long(p.head_dim);
+        uchar4 kb = reinterpret_cast<device const uchar4*>(k_cache + off)[lane];
+        float4 k4 = float4(kDory2Fp8E4M3Lut[kb.x], kDory2Fp8E4M3Lut[kb.y], kDory2Fp8E4M3Lut[kb.z], kDory2Fp8E4M3Lut[kb.w]);
+        float score = simd_sum(dot(q4, k4)) * (p.scale * k_scale[sc_idx]);
+        float m_new = max(m_max, score);
+        float exp_old = (m_max == -INFINITY) ? 0.0f : exp(m_max - m_new);
+        float exp_cur = exp(score - m_new);
+        l_sum = l_sum * exp_old + exp_cur;
+        uchar4 vb = reinterpret_cast<device const uchar4*>(v_cache + off)[lane];
+        float4 v4 = float4(kDory2Fp8E4M3Lut[vb.x], kDory2Fp8E4M3Lut[vb.y], kDory2Fp8E4M3Lut[vb.z], kDory2Fp8E4M3Lut[vb.w]);
+        acc = acc * exp_old + v4 * (exp_cur * v_scale[sc_idx]);
+        m_max = m_new;
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    device bfloat4* dst4 = reinterpret_cast<device bfloat4*>(out + long(t) * long(q_dim) + long(qh) * long(p.head_dim));
+    dst4[lane] = bfloat4(acc * inv_l);
+}
+
 kernel void dory2_gqa_attn_splitk(
     device const bfloat* q_in [[buffer(0)]],
     device const bfloat* k_cache [[buffer(1)]],
@@ -1672,56 +1808,205 @@ kernel void dory2_gqa_attn_splitk(
     device float* part_ml [[buffer(6)]],
     constant Dory2AttnSplitKParams& p [[buffer(7)]],
     uint3 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg_dims [[threads_per_threadgroup]])
 {
-    uint qh = tgid.x;
+    uint kv_h = tgid.x;
     uint sp = tgid.y;
-    uint t = tgid.z;
-    if (qh >= p.n_q_heads || sp >= p.n_splits || t >= p.T) return;
-    uint kv_h = qh / (p.n_q_heads / p.n_kv_heads);
+    if (kv_h >= p.n_kv_heads || sp >= p.n_splits) return;
+    uint gqa_ratio = p.n_q_heads / p.n_kv_heads;
+    uint t_tile = max(1u, min(8u, 32u / gqa_ratio));
+    uint t_base = tgid.z * t_tile;
+    if (t_base >= p.T) return;
+    uint nt = min(t_tile, p.T - t_base);
+    uint n_warps = gqa_ratio * nt;
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
     uint kv_dim = p.n_kv_heads * p.head_dim;
     uint q_dim = p.n_q_heads * p.head_dim;
-    uint seq_len = (p.is_batch != 0u) ? (uint(d_positions[t]) + 1u) : (p.start_pos + t + 1u);
-    uint chunk = (seq_len + p.n_splits - 1u) / p.n_splits;
-    uint p0 = sp * chunk;
-    uint p1 = min(seq_len, p0 + chunk);
 
-    uint lane = tid & 31u;
-    long slot_idx = (long(t) * long(p.n_q_heads) + long(qh)) * long(p.n_splits) + long(sp);
-    device float4* dst_o = reinterpret_cast<device float4*>(part_o + slot_idx * long(p.head_dim));
-    if (p0 >= p1) {
-        dst_o[lane] = float4(0.0f);
-        if (lane == 0u) {
-            part_ml[slot_idx * 2L + 0L] = -INFINITY;
-            part_ml[slot_idx * 2L + 1L] = 0.0f;
+    uint max_seq_len = 0u;
+    if (p.is_batch != 0u) {
+        for (uint i = 0u; i < nt; ++i) {
+            max_seq_len = max(max_seq_len, uint(d_positions[t_base + i]) + 1u);
         }
-        return;
+    } else {
+        max_seq_len = p.start_pos + t_base + nt;
+    }
+    uint chunk = (max_seq_len + p.n_splits - 1u) / p.n_splits;
+    uint p0 = sp * chunk;
+    uint p1 = min(max_seq_len, p0 + chunk);
+
+    uint t = 0u;
+    uint qh = 0u;
+    uint my_q_pos = 0u;
+    float4 q4 = float4(0.0f);
+    if (warp < n_warps) {
+        uint t_loc = warp / gqa_ratio;
+        uint g = warp - t_loc * gqa_ratio;
+        t = t_base + t_loc;
+        qh = kv_h * gqa_ratio + g;
+        my_q_pos = (p.is_batch != 0u) ? uint(d_positions[t]) : (p.start_pos + t);
+        if (p0 < p1) {
+            device const bfloat* qr = q_in + long(t) * long(q_dim) + long(qh) * long(p.head_dim);
+            q4 = float4(reinterpret_cast<device const bfloat4*>(qr)[lane]);
+        }
     }
 
-    device const bfloat* qr = q_in + long(t) * long(q_dim) + long(qh) * long(p.head_dim);
-    float4 q4 = float4(reinterpret_cast<device const bfloat4*>(qr)[lane]);
     float4 acc = float4(0.0f);
     float m_max = -INFINITY;
     float l_sum = 0.0f;
 
-    for (uint pos = p0; pos < p1; ++pos) {
-        uint phys_pos = (uint(block_table[pos >> 6u]) << 6u) | (pos & 63u);
-        long off = long(phys_pos) * long(kv_dim) + long(kv_h) * long(p.head_dim);
-        float4 k4 = float4(reinterpret_cast<device const bfloat4*>(k_cache + off)[lane]);
-        float score = simd_sum(dot(q4, k4)) * p.scale;
-        float m_new = max(m_max, score);
-        float exp_old = (m_max == -INFINITY) ? 0.0f : exp(m_max - m_new);
-        float exp_cur = exp(score - m_new);
-        l_sum = l_sum * exp_old + exp_cur;
-        float4 v4 = float4(reinterpret_cast<device const bfloat4*>(v_cache + off)[lane]);
-        acc = acc * exp_old + v4 * exp_cur;
-        m_max = m_new;
+    threadgroup bfloat4 sK[16 * 32];
+    threadgroup bfloat4 sV[16 * 32];
+
+    for (uint kp0 = p0; kp0 < p1; kp0 += 16u) {
+        uint n_kv = min(16u, p1 - kp0);
+        for (uint i = tid; i < n_kv * 32u; i += tg_dims.x) {
+            uint r = i >> 5u;
+            uint c = i & 31u;
+            uint kp = kp0 + r;
+            uint phys = (uint(block_table[kp >> 6u]) << 6u) | (kp & 63u);
+            long off = long(phys) * long(kv_dim) + long(kv_h) * long(p.head_dim);
+            sK[r * 32u + c] = reinterpret_cast<device const bfloat4*>(k_cache + off)[c];
+            sV[r * 32u + c] = reinterpret_cast<device const bfloat4*>(v_cache + off)[c];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (warp < n_warps && my_q_pos >= kp0) {
+            uint lim = min(n_kv, my_q_pos - kp0 + 1u);
+            for (uint j = 0u; j < lim; ++j) {
+                float4 k4 = float4(sK[j * 32u + lane]);
+                float score = simd_sum(dot(q4, k4)) * p.scale;
+                float m_new = max(m_max, score);
+                float exp_old = (m_max == -INFINITY) ? 0.0f : exp(m_max - m_new);
+                float exp_cur = exp(score - m_new);
+                l_sum = l_sum * exp_old + exp_cur;
+                float4 v4 = float4(sV[j * 32u + lane]);
+                acc = acc * exp_old + v4 * exp_cur;
+                m_max = m_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    dst_o[lane] = acc;
-    if (lane == 0u) {
-        part_ml[slot_idx * 2L + 0L] = m_max;
-        part_ml[slot_idx * 2L + 1L] = l_sum;
+    if (warp < n_warps) {
+        long slot_idx = (long(t) * long(p.n_q_heads) + long(qh)) * long(p.n_splits) + long(sp);
+        device float4* dst_o = reinterpret_cast<device float4*>(part_o + slot_idx * long(p.head_dim));
+        dst_o[lane] = acc;
+        if (lane == 0u) {
+            part_ml[slot_idx * 2L + 0L] = m_max;
+            part_ml[slot_idx * 2L + 1L] = l_sum;
+        }
+    }
+}
+
+kernel void dory2_gqa_attn_splitk_fp8(
+    device const bfloat* q_in [[buffer(0)]],
+    device const uchar* k_cache [[buffer(1)]],
+    device const uchar* v_cache [[buffer(2)]],
+    device const float* k_scale [[buffer(3)]],
+    device const float* v_scale [[buffer(4)]],
+    device const int* block_table [[buffer(5)]],
+    device const int* d_positions [[buffer(6)]],
+    device float* part_o [[buffer(7)]],
+    device float* part_ml [[buffer(8)]],
+    constant Dory2AttnSplitKParams& p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg_dims [[threads_per_threadgroup]])
+{
+    uint kv_h = tgid.x;
+    uint sp = tgid.y;
+    if (kv_h >= p.n_kv_heads || sp >= p.n_splits) return;
+    uint gqa_ratio = p.n_q_heads / p.n_kv_heads;
+    uint t_tile = max(1u, min(8u, 32u / gqa_ratio));
+    uint t_base = tgid.z * t_tile;
+    if (t_base >= p.T) return;
+    uint nt = min(t_tile, p.T - t_base);
+    uint n_warps = gqa_ratio * nt;
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint q_dim = p.n_q_heads * p.head_dim;
+
+    uint max_seq_len = 0u;
+    if (p.is_batch != 0u) {
+        for (uint i = 0u; i < nt; ++i) {
+            max_seq_len = max(max_seq_len, uint(d_positions[t_base + i]) + 1u);
+        }
+    } else {
+        max_seq_len = p.start_pos + t_base + nt;
+    }
+    uint chunk = (max_seq_len + p.n_splits - 1u) / p.n_splits;
+    uint p0 = sp * chunk;
+    uint p1 = min(max_seq_len, p0 + chunk);
+
+    uint t = 0u;
+    uint qh = 0u;
+    uint my_q_pos = 0u;
+    float4 q4 = float4(0.0f);
+    if (warp < n_warps) {
+        uint t_loc = warp / gqa_ratio;
+        uint g = warp - t_loc * gqa_ratio;
+        t = t_base + t_loc;
+        qh = kv_h * gqa_ratio + g;
+        my_q_pos = (p.is_batch != 0u) ? uint(d_positions[t]) : (p.start_pos + t);
+        if (p0 < p1) {
+            device const bfloat* qr = q_in + long(t) * long(q_dim) + long(qh) * long(p.head_dim);
+            q4 = float4(reinterpret_cast<device const bfloat4*>(qr)[lane]);
+        }
+    }
+
+    float4 acc = float4(0.0f);
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    threadgroup bfloat4 sK[16 * 32];
+    threadgroup bfloat4 sV[16 * 32];
+
+    for (uint kp0 = p0; kp0 < p1; kp0 += 16u) {
+        uint n_kv = min(16u, p1 - kp0);
+        for (uint i = tid; i < n_kv * 32u; i += tg_dims.x) {
+            uint r = i >> 5u;
+            uint c = i & 31u;
+            uint kp = kp0 + r;
+            uint phys = (uint(block_table[kp >> 6u]) << 6u) | (kp & 63u);
+            long sc_idx = long(phys) * long(p.n_kv_heads) + long(kv_h);
+            long off = sc_idx * long(p.head_dim);
+            float ks = simd_broadcast_first(c == 0u ? k_scale[sc_idx] : 0.0f);
+            float vs = simd_broadcast_first(c == 0u ? v_scale[sc_idx] : 0.0f);
+            uchar4 kb = reinterpret_cast<device const uchar4*>(k_cache + off)[c];
+            uchar4 vb = reinterpret_cast<device const uchar4*>(v_cache + off)[c];
+            sK[r * 32u + c] = bfloat4(dory2_e4m3x4_to_f32(kb) * ks);
+            sV[r * 32u + c] = bfloat4(dory2_e4m3x4_to_f32(vb) * vs);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (warp < n_warps && my_q_pos >= kp0) {
+            uint lim = min(n_kv, my_q_pos - kp0 + 1u);
+            for (uint j = 0u; j < lim; ++j) {
+                float4 k4 = float4(sK[j * 32u + lane]);
+                float score = simd_sum(dot(q4, k4)) * p.scale;
+                float m_new = max(m_max, score);
+                float exp_old = (m_max == -INFINITY) ? 0.0f : exp(m_max - m_new);
+                float exp_cur = exp(score - m_new);
+                l_sum = l_sum * exp_old + exp_cur;
+                float4 v4 = float4(sV[j * 32u + lane]);
+                acc = acc * exp_old + v4 * exp_cur;
+                m_max = m_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (warp < n_warps) {
+        long slot_idx = (long(t) * long(p.n_q_heads) + long(qh)) * long(p.n_splits) + long(sp);
+        device float4* dst_o = reinterpret_cast<device float4*>(part_o + slot_idx * long(p.head_dim));
+        dst_o[lane] = acc;
+        if (lane == 0u) {
+            part_ml[slot_idx * 2L + 0L] = m_max;
+            part_ml[slot_idx * 2L + 1L] = l_sum;
+        }
     }
 }
 
@@ -1897,6 +2182,175 @@ kernel void dory2_gqa_attn_prefill_mpp(
             device const bfloat4* vp4 = reinterpret_cast<device const bfloat4*>(
                 v_cache + long(phys_kp) * long(kv_dim) + long(kv_h) * 128L + long(c_load));
             for (uint i = 0u; i < 8u; ++i) dkv[i] = vp4[i];
+        } else {
+            for (uint i = 0u; i < 8u; ++i) dkv[i] = bfloat4(bfloat(0.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = 0u; i < cO.get_capacity(); ++i) {
+            if (cO.is_valid_element(i)) {
+                auto idx = cO.get_multidimensional_index(i);
+                cO[i] *= sAlpha[uint(idx[1])];
+            }
+        }
+        opPV.run(tP, tV, cO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0u; i < cO.get_capacity(); ++i) {
+        if (cO.is_valid_element(i)) {
+            auto idx = cO.get_multidimensional_index(i);
+            uint r = uint(idx[1]);
+            uint d = uint(idx[0]);
+            if (r < nt) {
+                uint tt = tg_t_base + r;
+                long off = long(tt) * long(q_dim) + long(qh) * 128L + long(d);
+                float inv_l = (sL[r] > 0.0f) ? (1.0f / sL[r]) : 0.0f;
+                out[off] = bfloat(cO[i] * inv_l);
+            }
+        }
+    }
+}
+
+kernel void dory2_gqa_attn_prefill_mpp_fp8(
+    device const bfloat* q_in [[buffer(0)]],
+    device const uchar* k_cache [[buffer(1)]],
+    device const uchar* v_cache [[buffer(2)]],
+    device const float* k_scale [[buffer(3)]],
+    device const float* v_scale [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    constant Dory2AttnParams& p [[buffer(6)]],
+    device const int* block_table [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint qh = tgid.x;
+    uint tg_t_base = tgid.y * 32u;
+    if (qh >= p.n_q_heads || tg_t_base >= p.T) return;
+    uint nt = min(32u, p.T - tg_t_base);
+    uint kv_h = qh / (p.n_q_heads / p.n_kv_heads);
+    uint q_dim = p.n_q_heads * p.head_dim;
+    uint k_end_max = p.start_pos + tg_t_base + nt;
+
+    threadgroup bfloat sQ[32 * 128];
+    threadgroup bfloat sKV[32 * 128];
+    threadgroup float sS[32 * 32];
+    threadgroup bfloat sP[32 * 32];
+    threadgroup float sM[32];
+    threadgroup float sL[32];
+    threadgroup float sAlpha[32];
+
+    uint r_load = tid >> 2u;
+    uint c_load = (tid & 3u) * 32u;
+
+    if (r_load < nt) {
+        device const bfloat4* qp = reinterpret_cast<device const bfloat4*>(
+            q_in + long(tg_t_base + r_load) * long(q_dim) + long(qh) * 128L + long(c_load));
+        threadgroup bfloat4* dq = reinterpret_cast<threadgroup bfloat4*>(sQ + r_load * 128u + c_load);
+        for (uint i = 0u; i < 8u; ++i) {
+            dq[i] = bfloat4(float4(qp[i]) * p.scale);
+        }
+    } else {
+        threadgroup bfloat4* dq = reinterpret_cast<threadgroup bfloat4*>(sQ + r_load * 128u + c_load);
+        for (uint i = 0u; i < 8u; ++i) dq[i] = bfloat4(bfloat(0.0f));
+    }
+    if (tid < 32u) {
+        sM[tid] = -1e30f;
+        sL[tid] = 0.0f;
+        sAlpha[tid] = 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto tQ = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(sQ, extents<int32_t, 128, 32>());
+    auto tK = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(sKV, extents<int32_t, 128, 32>());
+    auto tS = tensor<threadgroup float, extents<int32_t, 32, 32>, tensor_inline>(sS, extents<int32_t, 32, 32>());
+    auto tP = tensor<threadgroup bfloat, extents<int32_t, 32, 32>, tensor_inline>(sP, extents<int32_t, 32, 32>());
+    auto tV = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(sKV, extents<int32_t, 128, 32>());
+
+    constexpr auto descQK = matmul2d_descriptor(32, 32, 128, false, true, true);
+    matmul2d<descQK, execution_simdgroups<4>> opQK;
+    constexpr auto descPV = matmul2d_descriptor(32, 128, 32, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descPV, execution_simdgroups<4>> opPV;
+    auto cO = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    for (uint i = 0u; i < cO.get_capacity(); ++i) if (cO.is_valid_element(i)) cO[i] = 0.0f;
+
+    for (uint kp0 = 0u; kp0 < k_end_max; kp0 += 32u) {
+        uint n_kv = min(32u, k_end_max - kp0);
+        long sc_idx = 0L;
+        if (r_load < n_kv) {
+            uint kp = kp0 + r_load;
+            uint phys_kp = (uint(block_table[kp >> 6u]) << 6u) | (kp & 63u);
+            sc_idx = long(phys_kp) * long(p.n_kv_heads) + long(kv_h);
+        }
+        threadgroup bfloat4* dkv = reinterpret_cast<threadgroup bfloat4*>(sKV + r_load * 128u + c_load);
+        if (r_load < n_kv) {
+            float ks = k_scale[sc_idx];
+            device const uchar4* kp4 = reinterpret_cast<device const uchar4*>(k_cache + sc_idx * 128L + long(c_load));
+            for (uint i = 0u; i < 8u; ++i) {
+                dkv[i] = bfloat4(dory2_e4m3x4_to_f32(kp4[i]) * ks);
+            }
+        } else {
+            for (uint i = 0u; i < 8u; ++i) dkv[i] = bfloat4(bfloat(0.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        opQK.run(tQ, tK, tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        {
+            uint q_row = tid >> 2u;
+            uint sub_c = tid & 3u;
+            uint j0_s = sub_c * 8u;
+            if (q_row < nt) {
+                uint qp = p.start_pos + tg_t_base + q_row;
+                float vals[8];
+                float m_loc = -1e30f;
+                for (uint jj = 0u; jj < 8u; ++jj) {
+                    uint j = j0_s + jj;
+                    uint kp = kp0 + j;
+                    if (j < n_kv && kp <= qp) {
+                        float val = sS[q_row * 32u + j];
+                        vals[jj] = val;
+                        m_loc = max(m_loc, val);
+                    } else {
+                        vals[jj] = -1e30f;
+                    }
+                }
+                m_loc = max(m_loc, simd_shuffle_xor(m_loc, 1u));
+                m_loc = max(m_loc, simd_shuffle_xor(m_loc, 2u));
+                float m_old = sM[q_row];
+                float m_new = max(m_old, m_loc);
+                float al = (m_old <= -1e29f) ? 0.0f : exp(m_old - m_new);
+                float l_loc = 0.0f;
+                for (uint jj = 0u; jj < 8u; ++jj) {
+                    uint j = j0_s + jj;
+                    uint kp = kp0 + j;
+                    if (j < n_kv && kp <= qp) {
+                        float pr = exp(vals[jj] - m_new);
+                        l_loc += pr;
+                        sP[q_row * 32u + j] = bfloat(pr);
+                    } else {
+                        sP[q_row * 32u + j] = bfloat(0.0f);
+                    }
+                }
+                l_loc += simd_shuffle_xor(l_loc, 1u);
+                l_loc += simd_shuffle_xor(l_loc, 2u);
+                if (sub_c == 0u) {
+                    sAlpha[q_row] = al;
+                    sM[q_row] = m_new;
+                    sL[q_row] = sL[q_row] * al + l_loc;
+                }
+            } else {
+                for (uint jj = 0u; jj < 8u; ++jj) sP[q_row * 32u + j0_s + jj] = bfloat(0.0f);
+                if (sub_c == 0u) sAlpha[q_row] = 1.0f;
+            }
+        }
+        if (r_load < n_kv) {
+            float vs = v_scale[sc_idx];
+            device const uchar4* vp4 = reinterpret_cast<device const uchar4*>(v_cache + sc_idx * 128L + long(c_load));
+            for (uint i = 0u; i < 8u; ++i) {
+                dkv[i] = bfloat4(dory2_e4m3x4_to_f32(vp4[i]) * vs);
+            }
         } else {
             for (uint i = 0u; i < 8u; ++i) dkv[i] = bfloat4(bfloat(0.0f));
         }
