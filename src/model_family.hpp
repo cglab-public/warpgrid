@@ -25,6 +25,7 @@ enum class ModelFamily {
     NemoChonk,
     GlmLoop,
     Hy4Flash,
+    Dory2,
     QwenDense,       // Qwen 3.7+ (qwen3_7 / qwen3_7_moe; Qwen < 3.7 retired)
     DeepSeekDistill, // (retired: DeepSeek < 4.1 Flash blocked at detection time)
     DeepSeekV2MLA,   // DeepSeek 4.1 Flash+ / Kimi-K2 MLA + MoE (DeepSeek < 4.1 Flash retired)
@@ -42,6 +43,7 @@ inline const char* model_family_name(ModelFamily f) {
         case ModelFamily::NemoChonk: return "NemoChonk";
         case ModelFamily::GlmLoop: return "GlmLoop";
         case ModelFamily::Hy4Flash: return "Hy4Flash";
+        case ModelFamily::Dory2: return "Dory2";
         case ModelFamily::QwenDense: return "QwenDense";
         case ModelFamily::DeepSeekDistill: return "DeepSeekDistill";
         case ModelFamily::DeepSeekV2MLA: return "DeepSeekV2MLA";
@@ -234,6 +236,7 @@ inline ModelFamily classify_arch(const std::string& arch) {
     if (arch == "muse_glimmer" || arch == "muse_glimmer_text") return ModelFamily::MuseGlimmer;
     if (arch == "glm_loop" || arch == "glm_loop_text") return ModelFamily::GlmLoop;
     if (arch == "hy_v4_flash" || arch == "hy_v4_flash_vl") return ModelFamily::Hy4Flash;
+    if (arch == "dory2") return ModelFamily::Dory2;
     if (arch == "qwen3_7" || arch == "qwen37" || arch == "qwen3_7_moe" || arch == "qwen37moe")
         return ModelFamily::QwenDense;
     if (arch == "deepseek4_flash" || arch == "deepseek41_flash" ||
@@ -288,6 +291,7 @@ inline ModelFamilyInfo detect_from_config_json(const json::Value& root, const st
         else if (detail::icontains(archs, "MuseGlimmer")) info.family = ModelFamily::MuseGlimmer;
         else if (detail::icontains(archs, "GlmLoop")) info.family = ModelFamily::GlmLoop;
         else if (detail::icontains(archs, "HYV4Flash")) info.family = ModelFamily::Hy4Flash;
+        else if (detail::icontains(archs, "Dory2ForCausalLM")) info.family = ModelFamily::Dory2;
         else if (detail::icontains(archs, "DeepseekV4") || detail::icontains(archs, "Deepseek4")) info.family = ModelFamily::DeepSeekV2MLA;
         else if (detail::icontains(archs, "Qwen3_7") || detail::icontains(archs, "Qwen37")) info.family = ModelFamily::QwenDense;
         else if (detail::icontains(archs, "Gemma3") || detail::icontains(archs, "Gemma4") ||

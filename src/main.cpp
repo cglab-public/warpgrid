@@ -1,6 +1,7 @@
 #include "models/muse_glimmer/config.hpp"
 #include "models/glm_loop/config.hpp"
 #include "models/hy4_flash/config.hpp"
+#include "models/dory2/config.hpp"
 #if !defined(WARPGRID_NO_CUDA)
 #include "models/inkling/cuda/model.hpp"
 #if defined(WARPGRID_METAL)
@@ -8,6 +9,7 @@
 #include "models/muse_glimmer/metal/model.hpp"
 #include "models/nemochonk/metal/model.hpp"
 #include "models/hy4_flash/metal/model.hpp"
+#include "models/dory2/metal/model.hpp"
 #include "metal/deepseek_v41_metal.hpp"
 #include "deepseek_server.hpp"
 #elif defined(WARPGRID_ROCM)
@@ -15,6 +17,7 @@
 #include "models/muse_glimmer/rocm/model.hpp"
 #include "models/nemochonk/rocm/model.hpp"
 #include "models/hy4_flash/rocm/model.hpp"
+#include "models/dory2/rocm/model.hpp"
 #include "rocm/deepseek_v41_rocm.hpp"
 #include "deepseek_server.hpp"
 #else
@@ -24,6 +27,7 @@
 #include "models/nemochonk/cuda/model.hpp"
 #include "models/glm_loop/cuda/model.hpp"
 #include "models/hy4_flash/cuda/model.hpp"
+#include "models/dory2/cuda/model.hpp"
 #include "cuda/deepseek_v41_cuda.hpp"
 #include "deepseek_server.hpp"
 #endif
@@ -1557,6 +1561,8 @@ int main(int argc, char** argv) {
     int max_slots = 8;
     bool max_chunk_explicit = false;
     bool max_slots_explicit = false;
+    int dory2_num_loops = 0;
+    int dory2_kv_mode = -1;
     bool auto_optimize = false;
     bool auto_dry_run = false;
     uint64_t auto_explicit_flags = 0;
@@ -1737,6 +1743,16 @@ int main(int argc, char** argv) {
         else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) { max_seq = std::stoi(argv[++i]); max_seq_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSeqLen); }
         else if (a == "--max-chunk" && i + 1 < argc) { max_chunk = std::stoi(argv[++i]); max_chunk_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxChunk); }
         else if (a == "--max-slots" && i + 1 < argc) { max_slots = std::stoi(argv[++i]); max_slots_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSlots); }
+        else if (a == "--num-loops" && i + 1 < argc) { dory2_num_loops = std::stoi(argv[++i]); }
+        else if (a == "--kv-cache-mode" && i + 1 < argc) {
+            std::string m = argv[++i];
+            if (m == "per_loop") dory2_kv_mode = 0;
+            else if (m == "last_loop") dory2_kv_mode = 1;
+            else {
+                fprintf(stderr, "Error: --kv-cache-mode must be 'per_loop' or 'last_loop'\n");
+                return 1;
+            }
+        }
         else if (a == "--auto" || a == "--auto-optimize") auto_optimize = true;
         else if (a == "--auto-dry-run") { auto_dry_run = true; auto_optimize = true; }
         else if (a == "--bench") bench_mode = true;
@@ -3661,6 +3677,52 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
+        if (ink::Dory2Config::is_dory2_model_dir(model_dir)) {
+            if (served_name == "Inkling-2-Mini") served_name = "Dory2.0-4B";
+            ink::Tokenizer tok;
+            tok.load(model_dir + "/tokenizer.json");
+            tok.set_chat_template(ink::Tokenizer::ChatTemplate::Qwen4);
+            ink::Dory2Model dmodel;
+            dmodel.default_loops_override = dory2_num_loops;
+            dmodel.kv_mode_override = dory2_kv_mode;
+            int d_max_seq = max_seq_explicit ? max_seq : 262144;
+            int d_max_slots = max_slots_explicit ? max_slots : 4;
+            int d_chunk = max_chunk_explicit ? max_chunk : 512;
+            dmodel.load(model_dir, d_max_seq, d_chunk, d_max_slots);
+            tok.eos_id = dmodel.cfg.eos_token_id;
+            tok.end_message_id = dmodel.cfg.eos_token_id;
+            if (bench_mode) {
+                std::vector<int32_t> prompt_ids = tok.encode(
+                    bench_prompt.empty() ? "What is 17 * 23? Answer briefly." : bench_prompt);
+                if (prompt_ids.empty()) prompt_ids.push_back(1);
+                dmodel.reset_cache(0);
+                if (dory2_num_loops > 0) dmodel.set_slot_num_loops(0, dory2_num_loops);
+                auto tp0 = std::chrono::steady_clock::now();
+                int32_t next_tok = dmodel.forward_and_greedy(
+                    prompt_ids.data(), static_cast<int>(prompt_ids.size()), 0, 0);
+                auto tp1 = std::chrono::steady_clock::now();
+                double ps = std::chrono::duration<double>(tp1 - tp0).count();
+                int pos = static_cast<int>(prompt_ids.size());
+                std::vector<int32_t> gen;
+                gen.push_back(next_tok);
+                auto td0 = std::chrono::steady_clock::now();
+                for (int s = 1; s < bench_tokens; ++s) {
+                    if (next_tok == tok.eos_id) break;
+                    next_tok = dmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                    gen.push_back(next_tok);
+                }
+                auto td1 = std::chrono::steady_clock::now();
+                double ds = std::chrono::duration<double>(td1 - td0).count();
+                int dec_n = std::max(1, static_cast<int>(gen.size()) - 1);
+                printf("Prefill %zu tok in %.3fs (%.1f tok/s) | Decode %d tok in %.3fs (%.1f tok/s)\n",
+                       prompt_ids.size(), ps, prompt_ids.size() / std::max(ps, 1e-9),
+                       dec_n, ds, dec_n / std::max(ds, 1e-9));
+                printf("Output: %s\n", tok.decode(gen).c_str());
+                return 0;
+            }
+            ink::run_openai_server<ink::OpenAIServer<ink::Dory2Model>>(dmodel, tok, make_server_launch_cfg());
+            return 0;
+        }
         if (ink::Hy4FlashConfig::is_hy4_flash_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "Hy4.1-flash";
             ink::Tokenizer tok;

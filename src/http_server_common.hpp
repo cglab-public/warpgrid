@@ -174,6 +174,58 @@ inline int resolve_requested_max_tokens(const json::Value& req, int max_seq_len)
     return fallback;
 }
 
+inline bool parse_requested_num_loops(
+    const json::Value& req, int default_loops, int max_loops,
+    int& out_loops, std::string& out_err, std::string& out_param) {
+    out_loops = default_loops;
+    out_err.clear();
+    out_param.clear();
+    if (!req.is_object()) return true;
+
+    const json::Value* val = nullptr;
+    if (req.contains("num_loops") && req["num_loops"].type != json::Value::Null) {
+        val = &req["num_loops"];
+    } else if (req.contains("vllm_xargs") && req["vllm_xargs"].is_object() &&
+               req["vllm_xargs"].contains("num_loops") &&
+               req["vllm_xargs"]["num_loops"].type != json::Value::Null) {
+        val = &req["vllm_xargs"]["num_loops"];
+    } else if (req.contains("extra_body") && req["extra_body"].is_object()) {
+        const auto& eb = req["extra_body"];
+        if (eb.contains("num_loops") && eb["num_loops"].type != json::Value::Null) {
+            val = &eb["num_loops"];
+        } else if (eb.contains("vllm_xargs") && eb["vllm_xargs"].is_object() &&
+                   eb["vllm_xargs"].contains("num_loops") &&
+                   eb["vllm_xargs"]["num_loops"].type != json::Value::Null) {
+            val = &eb["vllm_xargs"]["num_loops"];
+        }
+    }
+    if (!val) return true;
+    if (!val->is_number()) {
+        out_err = "'num_loops' must be an integer";
+        out_param = "num_loops";
+        return false;
+    }
+    const double d = val->as_double(0.0);
+    if (!std::isfinite(d) || std::floor(d) != d) {
+        out_err = "'num_loops' must be an integer";
+        out_param = "num_loops";
+        return false;
+    }
+    const int k = static_cast<int>(d);
+    if (max_loops <= 0) {
+        out_err = "'num_loops' is not supported by the loaded model";
+        out_param = "num_loops";
+        return false;
+    }
+    if (k < 1 || k > max_loops) {
+        out_err = "'num_loops' must be between 1 and " + std::to_string(max_loops);
+        out_param = "num_loops";
+        return false;
+    }
+    out_loops = k;
+    return true;
+}
+
 inline bool parse_bind_ipv4_address(const std::string& host, uint32_t& out_addr, std::string& out_err) {
     out_err.clear();
     const char* candidate = host.empty() ? "0.0.0.0"
@@ -1242,6 +1294,22 @@ protected:
                     send_json(fd, 400, std::string("{\"error\":") + json::escape_str(e.what()) + "}");
                 }
             }
+        } else if (method == "POST" && path == "/v1/completions") {
+            if (!is_healthy()) {
+                metrics_.on_request_error();
+                send_json(fd, 503,
+                          format_openai_error_json(unhealthy_reason(), "server_error", "worker_unhealthy"),
+                          cors);
+            } else {
+                try {
+                    auto req = json::parse(body);
+                    handle_completion(fd, req);
+                } catch (const std::exception& e) {
+                    metrics_.on_request_error();
+                    fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
+                    send_json(fd, 400, std::string("{\"error\":") + json::escape_str(e.what()) + "}");
+                }
+            }
         } else {
             send_json(fd, 404, "{\"error\":\"not found\"}");
         }
@@ -1384,6 +1452,10 @@ protected:
     }
 
     virtual void handle_chat(socket_t fd, const json::Value& req) = 0;
+    virtual void handle_completion(socket_t fd, const json::Value& req) {
+        (void)req;
+        send_json(fd, 404, "{\"error\":\"not found\"}");
+    }
     virtual void handle_tokenize(socket_t fd, const json::Value& req, const std::string& cors) {
         (void)req;
         send_json(fd, 501,

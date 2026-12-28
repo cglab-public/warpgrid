@@ -46,6 +46,12 @@ public:
 
     virtual void load(const std::string& model_path, int max_seq = 32768, int max_chunk = 512, int n_slots = 8) = 0;
     virtual void reset_cache(int slot_id = 0) = 0;
+    virtual int default_num_loops() const { return 0; }
+    virtual int max_num_loops() const { return 0; }
+    virtual void set_slot_num_loops(int slot_id, int num_loops) {
+        (void)slot_id;
+        (void)num_loops;
+    }
     virtual bool has_vision() const { return false; }
     virtual DeepSeekVisionPreprocessSpec vision_preprocess_spec() const { return {}; }
     virtual void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,

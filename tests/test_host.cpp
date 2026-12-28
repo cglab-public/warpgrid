@@ -18668,6 +18668,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_expert_offload.inc"
 #include "test_fitq.inc"
 #include "test_glm_loop.inc"
+#include "test_dory2.inc"
 #include "test_hy4_flash.inc"
 #include "test_hy4_flash_dfly.inc"
 #include "test_hy4_flash_batch.inc"
@@ -18796,6 +18797,14 @@ int main(int argc, char** argv) {
     run_test("glm_loop_indexer_scores_and_shared_reuse", test_glm_loop_indexer_scores_and_shared_reuse);
     run_test("glm_loop_moe_noaux_tc_routing", test_glm_loop_moe_noaux_tc_routing);
     run_test("glm_loop_exl3_padded_rows", test_glm_loop_exl3_padded_rows);
+    run_test("dory2_config_parse_and_validation", test_dory2_config_parse_and_validation);
+    run_test("dory2_kv_cache_layout_per_loop_vs_last_loop", test_dory2_kv_cache_layout_per_loop_vs_last_loop);
+    run_test("dory2_model_family_detection", test_dory2_model_family_detection);
+    run_test("dory2_rectangular_gdp_rank3_householder_parity", test_dory2_rectangular_gdp_rank3_householder_parity);
+    run_test("dory2_causal_conv1d_silu_and_gated_group_rmsnorm", test_dory2_causal_conv1d_silu_and_gated_group_rmsnorm);
+    run_test("dory2_loop_conditioning_seam_and_state_update", test_dory2_loop_conditioning_seam_and_state_update);
+    run_test("dory2_mxfp8_and_nvfp4_dequant_parity", test_dory2_mxfp8_and_nvfp4_dequant_parity);
+    run_test("dory2_http_num_loops_parsing_and_validation", test_dory2_http_num_loops_parsing_and_validation);
     run_test("hy4_flash_config_parsing_int4_and_fitq2", test_hy4_flash_config_parsing_int4_and_fitq2);
     run_test("hy4_flash_ihc_pre_post_head", test_hy4_flash_ihc_pre_post_head);
     run_test("hy4_flash_indexpool_gated_pooling", test_hy4_flash_indexpool_gated_pooling);
