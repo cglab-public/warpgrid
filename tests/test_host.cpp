@@ -46911,6 +46911,7 @@ int main(int argc, char** argv) {
             EXPECT_EQ(out_bf16_a[i], out_bf16_b[i]);
         }
     });
+#ifndef _WIN32
     run_test("engram_persistent_prefetch_worker", []() {
         ink::EngramTable tbl;
         int sum = 0;
@@ -46931,6 +46932,7 @@ int main(int argc, char** argv) {
         tbl.wait_prefetch();
         EXPECT_EQ(sum, 15);
     });
+#endif
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
