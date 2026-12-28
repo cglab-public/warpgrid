@@ -19016,6 +19016,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_hy4_flash_metal_load.inc"
 #include "test_chat_template_registry.inc"
 #include "test_speculative_driver.inc"
+#include "test_spec_cost_governor.inc"
 #include "test_model_config_loader.inc"
 #include "test_main_dispatch.inc"
 #include "test_v1_server_hardening.inc"
@@ -19192,6 +19193,22 @@ int main(int argc, char** argv) {
     run_test("plan_batch_spec_step_hy41_dfly_b1_b2_b4_k3_k4_k5", test_plan_batch_spec_step_hy41_dfly_b1_b2_b4_k3_k4_k5);
     run_test("plan_batch_spec_step_external_dflash2_and_slot_sync", test_plan_batch_spec_step_external_dflash2_and_slot_sync);
     run_test("plan_batch_spec_step_stochastic_grammar_thinking_fallback", test_plan_batch_spec_step_stochastic_grammar_thinking_fallback);
+    run_test("spec_cost_governor_warmup_and_cold_calibration", test_spec_cost_governor_warmup_and_cold_calibration);
+    run_test("spec_cost_governor_bypass_when_spec_slower_than_plain", test_spec_cost_governor_bypass_when_spec_slower_than_plain);
+    run_test("spec_cost_governor_exponential_probe_recovery", test_spec_cost_governor_exponential_probe_recovery);
+    run_test("spec_cost_governor_independent_batch_size_buckets", test_spec_cost_governor_independent_batch_size_buckets);
+    run_test("spec_cost_governor_low_acceptance_throttles_k", test_spec_cost_governor_low_acceptance_throttles_k);
+    run_test("spec_cost_governor_reset", test_spec_cost_governor_reset);
+    run_test("plan_batch_spec_step_cost_gov_nullptr_unchanged", test_plan_batch_spec_step_cost_gov_nullptr_unchanged);
+    run_test("plan_batch_spec_step_cost_gov_active_caps_k", test_plan_batch_spec_step_cost_gov_active_caps_k);
+    run_test("plan_batch_spec_step_cost_gov_bypassed_disables", test_plan_batch_spec_step_cost_gov_bypassed_disables);
+    run_test("aging_adjusted_prefill_score_short_prompts_win", test_aging_adjusted_prefill_score_short_prompts_win);
+    run_test("aging_adjusted_prefill_score_no_aging_before_250ms", test_aging_adjusted_prefill_score_no_aging_before_250ms);
+    run_test("aging_adjusted_prefill_score_long_prompt_overtakes_after_wait", test_aging_adjusted_prefill_score_long_prompt_overtakes_after_wait);
+    run_test("aging_adjusted_prefill_score_negative_scores_ok", test_aging_adjusted_prefill_score_negative_scores_ok);
+    run_test("aging_adjusted_prefill_score_cached_zero_remaining", test_aging_adjusted_prefill_score_cached_zero_remaining);
+    run_test("ssd_prefix_deeper_hit_hydration_logic", test_ssd_prefix_deeper_hit_hydration_logic);
+    run_test("elastic_and_cost_gov_both_cap_batch_k", test_elastic_and_cost_gov_both_cap_batch_k);
     run_test("commit_dspark_context_compat_dispatch", test_commit_dspark_context_compat_dispatch);
     run_test("spec_accept_grammar_trigger_and_prefill_commit_helpers", test_spec_accept_grammar_trigger_and_prefill_commit_helpers);
     run_test("hy4_flash_fitq2_config_accepts_fitq2_quant_method", test_hy4_flash_fitq2_config_accepts_fitq2_quant_method);

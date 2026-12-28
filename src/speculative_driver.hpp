@@ -3,12 +3,86 @@
 #include "prefix_cache.hpp"
 #include "sampling.hpp"
 #include <algorithm>
+#include <cmath>
 #include <concepts>
 #include <cstdint>
 #include <type_traits>
 #include <vector>
 
 namespace ink {
+
+struct SpecCostGovernor {
+    double spec_tok_per_ms_ema = 0.0;
+    double base_tok_per_ms_ema = 0.0;
+    double mean_accepted_ema = 2.0;
+    int spec_samples = 0;
+    int base_samples = 0;
+    int bypassed_steps = 0;
+    int probe_interval = 16;
+    double alpha = 0.25;
+    double min_speedup_ratio = 1.02;
+    bool bypassed = false;
+
+    void reset() {
+        spec_tok_per_ms_ema = 0.0;
+        base_tok_per_ms_ema = 0.0;
+        mean_accepted_ema = 2.0;
+        spec_samples = 0;
+        base_samples = 0;
+        bypassed_steps = 0;
+        bypassed = false;
+    }
+
+    void observe_baseline(double step_ms) {
+        if (step_ms <= 0.0) return;
+        const double tpm = 1.0 / step_ms;
+        base_tok_per_ms_ema = (base_samples == 0) ? tpm : (alpha * tpm + (1.0 - alpha) * base_tok_per_ms_ema);
+        ++base_samples;
+        if (bypassed) {
+            ++bypassed_steps;
+            if (bypassed_steps >= probe_interval) {
+                bypassed = false;
+                bypassed_steps = 0;
+            }
+        }
+    }
+
+    void observe_spec(int emitted_tokens, double step_ms) {
+        if (step_ms <= 0.0 || emitted_tokens < 1) return;
+        const double tpm = static_cast<double>(emitted_tokens) / step_ms;
+        spec_tok_per_ms_ema = (spec_samples == 0) ? tpm : (alpha * tpm + (1.0 - alpha) * spec_tok_per_ms_ema);
+        mean_accepted_ema = (spec_samples == 0)
+                                ? static_cast<double>(emitted_tokens - 1)
+                                : (alpha * static_cast<double>(emitted_tokens - 1) + (1.0 - alpha) * mean_accepted_ema);
+        ++spec_samples;
+        if (base_samples >= 2 && spec_samples >= 3) {
+            if (spec_tok_per_ms_ema < base_tok_per_ms_ema * min_speedup_ratio) {
+                bypassed = true;
+                bypassed_steps = 0;
+            }
+        }
+    }
+
+    int recommend_k(int max_k) const {
+        if (max_k <= 0) return 0;
+        if (spec_samples >= 2 && base_samples < 2) return 0;
+        if (bypassed) return 0;
+        if (spec_samples >= 3 && mean_accepted_ema < 0.75) {
+            return std::min(max_k, 2);
+        }
+        if (spec_samples >= 3 && mean_accepted_ema < 1.5) {
+            return std::min(max_k, 4);
+        }
+        return max_k;
+    }
+};
+
+inline int64_t aging_adjusted_prefill_score(int64_t remaining_tokens, double wait_ms) {
+    int64_t bonus = (wait_ms > 250.0)
+        ? static_cast<int64_t>((wait_ms - 250.0) * 16.0)
+        : 0;
+    return remaining_tokens - bonus;
+}
 
 template <typename> struct member_fn_owner;
 template <typename C, typename R, typename... A>
@@ -257,7 +331,8 @@ inline BatchSpecStepPlan plan_batch_spec_step(
     const BatchSpecSlotInput* slots,
     int batch_size,
     int max_slots_cap = kMaxDFlash2Slots,
-    int max_verify_rows = kSampledVerifyMaxRows) {
+    int max_verify_rows = kSampledVerifyMaxRows,
+    const SpecCostGovernor* cost_gov = nullptr) {
     BatchSpecStepPlan plan{};
     plan.batch_size = batch_size;
     if (batch_size <= 0 || !slots || caps.draft_k <= 0 || caps.max_dspark_slots <= 0 || batch_size > max_slots_cap) {
@@ -305,6 +380,15 @@ inline BatchSpecStepPlan plan_batch_spec_step(
         batch_k = elastic_batch_k;
     }
 
+    if (batch_k >= 1 && cost_gov != nullptr) {
+        int gov_k = cost_gov->recommend_k(batch_k);
+        if (gov_k <= 0) {
+            batch_k = 0;
+        } else {
+            batch_k = std::min(batch_k, gov_k);
+        }
+    }
+
     if (batch_k >= 1 && batch_size * (batch_k + 1) <= max_verify_rows) {
         plan.eligible = true;
         plan.batch_k = batch_k;
@@ -320,9 +404,10 @@ inline BatchSpecStepPlan plan_batch_spec_step(
     const BatchSpecSlotInput* slots,
     int batch_size,
     int max_slots_cap = kMaxDFlash2Slots,
-    int max_verify_rows = kSampledVerifyMaxRows) {
+    int max_verify_rows = kSampledVerifyMaxRows,
+    const SpecCostGovernor* cost_gov = nullptr) {
     return plan_batch_spec_step(
-        model, speculative_capabilities(model), slots, batch_size, max_slots_cap, max_verify_rows);
+        model, speculative_capabilities(model), slots, batch_size, max_slots_cap, max_verify_rows, cost_gov);
 }
 
 struct SpecAcceptOutcome {

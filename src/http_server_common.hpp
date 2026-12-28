@@ -55,17 +55,17 @@ inline const char* warpgrid_version() {
 #endif
 }
 
-inline std::string format_health_json() {
-    return std::string("{\"status\":\"ok\",\"version\":") + json::escape_str(warpgrid_version()) + "}";
+inline std::string format_health_json(const std::string& extra = "") {
+    return std::string("{\"status\":\"ok\",\"version\":") + json::escape_str(warpgrid_version()) + extra + "}";
 }
 
-inline std::string format_health_json(bool healthy, const std::string& error = "") {
-    if (healthy) return format_health_json();
+inline std::string format_health_json(bool healthy, const std::string& error = "", const std::string& extra = "") {
+    if (healthy) return format_health_json(extra);
     std::string out = std::string("{\"status\":\"unhealthy\",\"version\":") + json::escape_str(warpgrid_version());
     if (!error.empty()) {
         out += ",\"error\":" + json::escape_str(error);
     }
-    out += "}";
+    out += extra + "}";
     return out;
 }
 
@@ -476,6 +476,8 @@ public:
         std::lock_guard<std::mutex> lk(health_mu_);
         return unhealthy_reason_;
     }
+
+    virtual std::string health_extra_json() const { return ""; }
 
     bool is_draining() const {
         return draining_.load(std::memory_order_acquire);
@@ -1330,9 +1332,9 @@ protected:
             send_text(fd, 200, "text/html; charset=utf-8", kDashboardHtml);
         } else if (method == "GET" && path == "/health") {
             if (is_healthy()) {
-                send_json(fd, 200, format_health_json(), cors);
+                send_json(fd, 200, format_health_json(health_extra_json()), cors);
             } else {
-                send_json(fd, 503, format_health_json(false, unhealthy_reason()), cors);
+                send_json(fd, 503, format_health_json(false, unhealthy_reason(), health_extra_json()), cors);
             }
         } else if (method == "GET" && path == "/status") {
             send_json(fd, 200, metrics_.format_status_json(), cors);

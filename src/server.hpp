@@ -98,6 +98,7 @@ class OpenAIServer : public HttpServerBase {
     LoopAction loop_action_ = LoopAction::Stop;
     bool loop_nudge_ = false;
     int loop_tool_threshold_ = 3;
+    bool adaptive_spec_enabled_ = false;
     std::vector<uint8_t> dry_breaker_table_;
     mutable std::once_flag json_vocab_once_;
     JsonSchemaVocabIndex json_vocab_index_;
@@ -163,6 +164,7 @@ class OpenAIServer : public HttpServerBase {
         std::atomic<bool> used_dflash2{false};
         DFlash2BypassGuard df2_bypass_guard;
         ElasticDecodeController elastic_ctrl;
+        SpecCostGovernor spec_governor;
     };
 
     struct ReapDumpRequest {
@@ -494,12 +496,13 @@ class OpenAIServer : public HttpServerBase {
                     }
                     if (first_free < 0) break;
 
-                    // Pick the pending request with the smallest remaining uncached prefill
-                    // (so cache-hit requests aren't head-of-line blocked behind cold 30K prefills!).
+                    // Pick the pending request with the smallest aging-adjusted remaining uncached prefill
+                    // (short/cached prompts stay fast while aging prevents starvation of long prompts).
                     size_t best_idx = 0;
-                    int best_rem = std::numeric_limits<int>::max();
+                    int64_t best_score = std::numeric_limits<int64_t>::max();
                     int best_peek_hit = 0;
                     int best_slot = first_free;
+                    const auto now_admit = std::chrono::steady_clock::now();
                     for (size_t i = 0; i < pending_.size(); ++i) {
                         const auto& cview = pending_[i]->cache_keys;
                         int hit = 0;
@@ -528,9 +531,11 @@ class OpenAIServer : public HttpServerBase {
                         } else {
                             hit = prefix_cache.peek_prefix_hit(cview);
                         }
-                        int rem = (int)pending_[i]->prompt_ids.size() - hit;
-                        if (rem < best_rem) {
-                            best_rem = rem;
+                        int64_t rem = static_cast<int64_t>(pending_[i]->prompt_ids.size()) - hit;
+                        double wait_ms = std::chrono::duration<double, std::milli>(now_admit - pending_[i]->t_start).count();
+                        int64_t score = aging_adjusted_prefill_score(rem, wait_ms);
+                        if (score < best_score) {
+                            best_score = score;
                             best_idx = i;
                             best_peek_hit = hit;
                             best_slot = chosen_slot;
@@ -583,12 +588,32 @@ class OpenAIServer : public HttpServerBase {
                         }
                     } else {
                         PrefixMatch match = prefix_cache.acquire_prefix(req_cview);
-                        if (match.hit_tokens == 0 && model_.ssd_cache_enabled()) {
-                            if (model_.import_prefix_from_ssd(req_cview, prefix_cache, match) &&
-                                match.snap_id >= 0 && match.snap_id < (int)snap_dspark_valid.size()) {
-                                snap_dspark_valid[match.snap_id] = false;
-                                snap_dspark_pos[match.snap_id] = 0;
+                        if (model_.ssd_cache_enabled() &&
+                            match.hit_tokens + kKvBlockSize <= (int)req_cview.size()) {
+                            lk.unlock();
+                            if (match.hit_tokens == 0) {
+                                if (model_.import_prefix_from_ssd(req_cview, prefix_cache, match) &&
+                                    match.snap_id >= 0 && match.snap_id < (int)snap_dspark_valid.size()) {
+                                    snap_dspark_valid[match.snap_id] = false;
+                                    snap_dspark_pos[match.snap_id] = 0;
+                                }
+                            } else {
+                                PrefixMatch ssd_match;
+                                if (model_.import_prefix_from_ssd(req_cview, prefix_cache, ssd_match) &&
+                                    ssd_match.hit_tokens > match.hit_tokens) {
+                                    if (match.snap_id >= 0) prefix_cache.release_snapshot_pin(match.snap_id);
+                                    prefix_cache.release_slot_blocks(match.phys_blocks);
+                                    match = std::move(ssd_match);
+                                    if (match.snap_id >= 0 && match.snap_id < (int)snap_dspark_valid.size()) {
+                                        snap_dspark_valid[match.snap_id] = false;
+                                        snap_dspark_pos[match.snap_id] = 0;
+                                    }
+                                } else {
+                                    if (ssd_match.snap_id >= 0) prefix_cache.release_snapshot_pin(ssd_match.snap_id);
+                                    if (!ssd_match.phys_blocks.empty()) prefix_cache.release_slot_blocks(ssd_match.phys_blocks);
+                                }
                             }
+                            lk.lock();
                         }
                         slot_used[first_free] = true;
                         slot_blocks[first_free] = std::move(match.phys_blocks);
@@ -1113,14 +1138,18 @@ class OpenAIServer : public HttpServerBase {
             }
 
             // 3. Single active request on slot 0 with DSpark / N-gram enabled -> speculative decode!
+            const int gov_k = (adaptive_spec_enabled_ && !active.empty())
+                                  ? active[0]->spec_governor.recommend_k(model_.draft_k)
+                                  : model_.draft_k;
             bool skip_batched_spec = false;
             constexpr bool kHasSlottedSoloVerify = requires(ModelT& m) {
                 m.forward_verify_greedy(static_cast<const int32_t*>(nullptr), 0, 0, static_cast<int32_t*>(nullptr), 0);
             };
+            const bool gov_allows_spec = (!adaptive_spec_enabled_ || gov_k > 0);
             if (!any_prefilling && active.size() == 1 && (!has_pending || (int)active.size() >= max_slots) &&
                 (active[0]->slot_id == 0 || kHasSlottedSoloVerify) &&
                 !active[0]->grammar_constraining() &&
-                !active[0]->needs_host_logits() &&
+                !active[0]->needs_host_logits() && gov_allows_spec &&
                 (model_.dflash2_dir.empty() ||
                  (slot_dspark_valid[active[0]->slot_id] && slot_dspark_written[active[0]->slot_id] == active[0]->pos)) &&
                 can_use_speculative_slot(active[0]->dspark_ready, model_.draft_k, active[0]->slot_id,
@@ -1146,6 +1175,7 @@ class OpenAIServer : public HttpServerBase {
                 auto eplan = r->elastic_ctrl.plan_width(
                     1, model_.draft_k, rem, ctx_rem, r->temperature > 0.0f, model_.max_batch_tokens);
                 int cur_k = eplan.width;
+                if (adaptive_spec_enabled_) cur_k = std::min(cur_k, gov_k);
                 if (cur_k == 0) {
                     skip_batched_spec = true;
                 }
@@ -1326,6 +1356,9 @@ class OpenAIServer : public HttpServerBase {
                                     double t1_ms = vcap_cost_tracker.cost_ms(1, 1, r->pos, model_.tp_size);
                                     r->df2_bypass_guard.observe_spec_round(emitted, round_ms, t1_ms);
                                 }
+                            }
+                            if (adaptive_spec_enabled_) {
+                                r->spec_governor.observe_spec(emitted, round_ms);
                             }
 
                             bool done = false;
@@ -1591,6 +1624,9 @@ class OpenAIServer : public HttpServerBase {
                             double t1_ms = vcap_cost_tracker.cost_ms(1, 1, r->pos, model_.tp_size);
                             r->df2_bypass_guard.observe_spec_round(emitted, round_ms, t1_ms);
                         }
+                    }
+                    if (adaptive_spec_enabled_) {
+                        r->spec_governor.observe_spec(emitted, round_ms);
                     }
                 }
 
@@ -2177,6 +2213,9 @@ class OpenAIServer : public HttpServerBase {
                         r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
                         r->elastic_ctrl.observe_spec_round(B, batch_k, acc, emitted, batch_round_ms);
                         r->dyn_k = r->elastic_ctrl.current_solo_k();
+                        if (adaptive_spec_enabled_) {
+                            r->spec_governor.observe_spec(emitted, batch_round_ms);
+                        }
                         if (!model_.dflash2_dir.empty()) r->used_dflash2.store(true, std::memory_order_relaxed);
                         if (emitted < L) {
                             rb_lens[rb_n] = emitted;
@@ -2400,6 +2439,14 @@ class OpenAIServer : public HttpServerBase {
                 if (B == 1 && !model_.dflash2_dir.empty()) {
                     if (plain_ms >= 0.5) {
                         vcap_cost_tracker.observe(1, 1, h_pos[0], plain_ms, model_.tp_size);
+                    }
+                }
+
+                if (adaptive_spec_enabled_ && B >= 1) {
+                    double step_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_plain0).count();
+                    for (int b = 0; b < B; ++b) {
+                        active[batch_idx[b]]->spec_governor.observe_baseline(step_ms);
                     }
                 }
 
@@ -4151,6 +4198,8 @@ public:
           loop_action_(loop_action),
           loop_nudge_(loop_nudge),
           loop_tool_threshold_(std::max(2, loop_tool_threshold)),
+          adaptive_spec_enabled_(std::getenv("WARPGRID_ADAPTIVE_SPEC") != nullptr &&
+                                 std::atoi(std::getenv("WARPGRID_ADAPTIVE_SPEC")) != 0),
           dry_breaker_table_(t.build_dry_breaker_table()) {}
 
     ~OpenAIServer() override {
@@ -4179,6 +4228,14 @@ public:
 
     double last_decode_tps() const {
         return last_decode_tps_.load(std::memory_order_acquire);
+    }
+
+    void set_adaptive_spec(bool enabled) {
+        adaptive_spec_enabled_ = enabled;
+    }
+
+    std::string health_extra_json() const override {
+        return adaptive_spec_enabled_ ? ",\"adaptive_spec\":true" : "";
     }
 };
 
