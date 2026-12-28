@@ -6,6 +6,8 @@
 
 namespace ink {
 
+bool nemochonk_rocm_is_gfx11_wmma();
+
 void launch_nemochonk_embed_broadcast(
     const int32_t* tok_ids,
     const __hip_bfloat16* tok_emb,

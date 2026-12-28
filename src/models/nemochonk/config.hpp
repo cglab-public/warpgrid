@@ -2046,4 +2046,12 @@ struct NemoChonkKeyResolver {
     }
 };
 
+inline constexpr bool nemochonk_should_use_mxfp8_wmma_gfx11(int T, int N, int K) {
+    return T >= 9 && N > 0 && K >= 64 && (K & 31) == 0;
+}
+
+inline constexpr bool nemochonk_should_use_batched_df2(int B, int num_draft, bool df2_loaded) {
+    return df2_loaded && B > 1 && num_draft > 0;
+}
+
 }

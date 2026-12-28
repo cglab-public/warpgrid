@@ -230,4 +230,12 @@ int NemoChonkDFlash2Rocm::draft_tokens(
     return engine.draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, sel_params, h_out_q);
 }
 
+void NemoChonkDFlash2Rocm::draft_tokens_batch(
+    const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
+    int B_seq, int num_draft, int32_t* h_out_drafts_flat,
+    const DFlash2SelectParams* h_sel_params, DraftTokenDist* h_out_q_flat) {
+    engine.use_hip_graph = use_hip_graph;
+    engine.draft_tokens_batch(h_anchors, h_pos, h_slots, B_seq, num_draft, h_out_drafts_flat, h_sel_params, h_out_q_flat);
+}
+
 }

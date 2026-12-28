@@ -1,12 +1,24 @@
 #include "models/nemochonk/rocm/dsa_kernels.hpp"
+#include "models/nemochonk/rocm/kernels.hpp"
 #include "rocm/kernel_primitives.hiph"
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx11_generic__)
+#define DSA_IS_GFX11_RDNA3 1
+#else
+#define DSA_IS_GFX11_RDNA3 0
+#endif
+
 namespace ink {
 
 namespace {
+
+using dsa_f32x8_t = float __attribute__((ext_vector_type(8)));
+using dsa_s16x16_t = short __attribute__((ext_vector_type(16)));
 
 __device__ __forceinline__ float dsa_wave32_sum(float v) {
     v += __shfl_xor(v, 16, 32);
@@ -937,6 +949,216 @@ __global__ void nemochonk_sparse_mqa_attn_splitk_reduce_kernel(
     dst[128 + lane * 4 + 3] = __float2bfloat16(acc[7] * inv_l);
 }
 
+__global__ void nemochonk_sparse_mqa_attn_prefill_wmma_gfx11_kernel(
+    const __hip_bfloat16* __restrict__ q,
+    const uint8_t* __restrict__ kv_cache,
+    const int32_t* __restrict__ topk_indices,
+    __hip_bfloat16* __restrict__ out,
+    int n_heads,
+    int topk,
+    float scale,
+    uint8_t* const* __restrict__ kv_cache_ptrs,
+    const int32_t* __restrict__ d_slots) {
+#if DSA_IS_GFX11_RDNA3
+    constexpr int kTileK = 16;
+    constexpr int kRowU4 = kNemoChonkKvRowBytes / 16;
+    __shared__ float s_lut[256];
+    __shared__ __align__(32) short s_q[16][264];
+    __shared__ alignas(16) uint8_t s_kv[kTileK][kNemoChonkKvRowBytes];
+    __shared__ int32_t s_idx[kTileK];
+    __shared__ float s_partial[8][16][16];
+    __shared__ __align__(32) short s_p[16][24];
+    __shared__ float s_m[16];
+    __shared__ float s_l[16];
+    __shared__ float s_alpha[16];
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int ml = lane & 15;
+    const int half = lane >> 4;
+    const int h_base = blockIdx.x * 16;
+    const int t = blockIdx.y;
+
+    s_lut[tid] = dsa_fp8_e4m3_to_f32((uint8_t)tid);
+    if (tid < 16) {
+        s_m[tid] = -1e30f;
+        s_l[tid] = 0.0f;
+        s_alpha[tid] = 0.0f;
+    }
+
+    const uint8_t* base_cache = d_slots ? kv_cache_ptrs[d_slots[t]] : kv_cache;
+    const int32_t* idx_row = topk_indices + (int64_t)t * topk;
+
+    {
+        const int r = tid >> 5;
+        const int c = tid & 31;
+        const __hip_bfloat16* q0 = q + ((int64_t)t * n_heads + h_base + r) * 256 + c * 8;
+        const __hip_bfloat16* q1 = q + ((int64_t)t * n_heads + h_base + r + 8) * 256 + c * 8;
+        *reinterpret_cast<uint4*>(&s_q[r][c * 8]) = *reinterpret_cast<const uint4*>(q0);
+        *reinterpret_cast<uint4*>(&s_q[r + 8][c * 8]) = *reinterpret_cast<const uint4*>(q1);
+    }
+    __syncthreads();
+
+    dsa_f32x8_t acc_o0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    dsa_f32x8_t acc_o1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int k_scale_idx = (wave >= 4) ? 1 : 0;
+    const int v_scale_idx = (wave >= 4) ? 3 : 2;
+
+    for (int base = 0; base < topk; base += kTileK) {
+        int tile_n = topk - base;
+        if (tile_n > kTileK) tile_n = kTileK;
+
+        if (tid < kTileK) {
+            s_idx[tid] = (tid < tile_n) ? idx_row[base + tid] : -1;
+        }
+        __syncthreads();
+
+        int valid_n = 0;
+        while (valid_n < tile_n && s_idx[valid_n] >= 0) ++valid_n;
+        if (valid_n == 0) break;
+
+        const int total_u4 = valid_n * kRowU4;
+        for (int i = tid; i < total_u4; i += 256) {
+            const int s = i / kRowU4;
+            const int u = i - s * kRowU4;
+            const uint4* src = reinterpret_cast<const uint4*>(base_cache + (int64_t)s_idx[s] * kNemoChonkKvRowBytes);
+            reinterpret_cast<uint4*>(s_kv[s])[u] = src[u];
+        }
+        __syncthreads();
+
+        dsa_f32x8_t s_acc = {0, 0, 0, 0, 0, 0, 0, 0};
+        const bool s_ok = (ml < valid_n);
+        const float sk = s_ok ? reinterpret_cast<const float*>(s_kv[ml] + 512)[k_scale_idx] : 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int kk = wave * 32 + p * 16;
+            dsa_s16x16_t bk;
+            uint32_t* b2 = reinterpret_cast<uint32_t*>(&bk);
+            if (s_ok) {
+                const uint4 pk = *reinterpret_cast<const uint4*>(s_kv[ml] + kk);
+                const uint8_t* pb = reinterpret_cast<const uint8_t*>(&pk);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t u0 = __float_as_uint(s_lut[pb[2 * j]] * sk);
+                    const uint32_t u1 = __float_as_uint(s_lut[pb[2 * j + 1]] * sk);
+                    const uint32_t r0 = (u0 + 0x7FFFu + ((u0 >> 16) & 1u)) >> 16;
+                    const uint32_t r1 = (u1 + 0x7FFFu + ((u1 >> 16) & 1u)) & 0xFFFF0000u;
+                    b2[j] = (r0 & 0xFFFFu) | r1;
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) b2[j] = 0u;
+            }
+            const dsa_s16x16_t aq = *reinterpret_cast<const dsa_s16x16_t*>(&s_q[ml][kk]);
+            s_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aq, bk, s_acc);
+        }
+        {
+            const float* sp = reinterpret_cast<const float*>(&s_acc);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                s_partial[wave][2 * j + half][ml] = sp[j];
+            }
+        }
+        __syncthreads();
+
+        if (tid < 16) {
+            const int h = tid;
+            float qk[16];
+            float m_new = s_m[h];
+            #pragma unroll
+            for (int s = 0; s < 16; ++s) {
+                if (s < valid_n) {
+                    float sum = s_partial[0][h][s] + s_partial[1][h][s] + s_partial[2][h][s] + s_partial[3][h][s]
+                              + s_partial[4][h][s] + s_partial[5][h][s] + s_partial[6][h][s] + s_partial[7][h][s];
+                    float v = sum * scale;
+                    qk[s] = v;
+                    if (v > m_new) m_new = v;
+                } else {
+                    qk[s] = -1e30f;
+                }
+            }
+            const float old_l = s_l[h];
+            const float alpha = (old_l > 0.0f) ? expf(s_m[h] - m_new) : 0.0f;
+            float l_new = old_l * alpha;
+            #pragma unroll
+            for (int s = 0; s < 16; ++s) {
+                float pv = (s < valid_n) ? expf(qk[s] - m_new) : 0.0f;
+                l_new += pv;
+                const uint32_t u = __float_as_uint(pv);
+                s_p[h][s] = (short)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            }
+            s_m[h] = m_new;
+            s_l[h] = l_new;
+            s_alpha[h] = alpha;
+        }
+        __syncthreads();
+
+        {
+            float* o0 = reinterpret_cast<float*>(&acc_o0);
+            float* o1 = reinterpret_cast<float*>(&acc_o1);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float al = s_alpha[2 * j + half];
+                o0[j] *= al;
+                o1[j] *= al;
+            }
+        }
+        const dsa_s16x16_t ap = *reinterpret_cast<const dsa_s16x16_t*>(&s_p[ml][0]);
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int d_col = wave * 32 + p * 16 + ml;
+            dsa_s16x16_t bv;
+            uint32_t* b2 = reinterpret_cast<uint32_t*>(&bv);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int s0 = 2 * j;
+                const int s1 = 2 * j + 1;
+                float v0 = 0.0f;
+                float v1 = 0.0f;
+                if (s0 < valid_n) {
+                    const float sv0 = reinterpret_cast<const float*>(s_kv[s0] + 512)[v_scale_idx];
+                    v0 = s_lut[s_kv[s0][256 + d_col]] * sv0;
+                }
+                if (s1 < valid_n) {
+                    const float sv1 = reinterpret_cast<const float*>(s_kv[s1] + 512)[v_scale_idx];
+                    v1 = s_lut[s_kv[s1][256 + d_col]] * sv1;
+                }
+                const uint32_t u0 = __float_as_uint(v0);
+                const uint32_t u1 = __float_as_uint(v1);
+                const uint32_t r0 = (u0 + 0x7FFFu + ((u0 >> 16) & 1u)) >> 16;
+                const uint32_t r1 = (u1 + 0x7FFFu + ((u1 >> 16) & 1u)) & 0xFFFF0000u;
+                b2[j] = (r0 & 0xFFFFu) | r1;
+            }
+            if (p == 0) {
+                acc_o0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ap, bv, acc_o0);
+            } else {
+                acc_o1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ap, bv, acc_o1);
+            }
+        }
+        __syncthreads();
+    }
+
+    {
+        const float* o0 = reinterpret_cast<const float*>(&acc_o0);
+        const float* o1 = reinterpret_cast<const float*>(&acc_o1);
+        const int d0 = wave * 32 + ml;
+        const int d1 = wave * 32 + 16 + ml;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int h = 2 * j + half;
+            const float inv_l = (s_l[h] > 0.0f) ? (1.0f / s_l[h]) : 0.0f;
+            const int64_t row_off = ((int64_t)t * n_heads + h_base + h) * 256;
+            out[row_off + d0] = __float2bfloat16(o0[j] * inv_l);
+            out[row_off + d1] = __float2bfloat16(o1[j] * inv_l);
+        }
+    }
+#else
+    (void)q; (void)kv_cache; (void)topk_indices; (void)out;
+    (void)n_heads; (void)topk; (void)scale; (void)kv_cache_ptrs; (void)d_slots;
+#endif
+}
+
 }
 
 void launch_nemochonk_layernorm_bf16(
@@ -1068,6 +1290,12 @@ void launch_nemochonk_sparse_mqa_attn(
             dim3 red_grid(n_heads, T);
             nemochonk_sparse_mqa_attn_splitk_reduce_kernel<<<red_grid, 32, 0, stream>>>(
                 d_splitk_out, d_splitk_ml, out, n_heads, splits);
+            return;
+        }
+        if (nemochonk_rocm_is_gfx11_wmma() && T >= 16 && (n_heads & 15) == 0) {
+            dim3 grid(n_heads >> 4, T);
+            nemochonk_sparse_mqa_attn_prefill_wmma_gfx11_kernel<<<grid, 256, 0, stream>>>(
+                q, kv_cache, topk_indices, out, n_heads, topk, scale, kv_cache_ptrs, d_slots);
             return;
         }
         dim3 grid(n_heads >> 3, T);

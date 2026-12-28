@@ -47795,6 +47795,18 @@ int main(int argc, char** argv) {
         EXPECT_EQ(parsed_nullable["tag"].as_str(), std::string("None"));
         EXPECT_TRUE(parsed_nullable["limit"].is_null());
     });
+    run_test("nemochonk_rocm_gfx11_dispatch_policy", []() {
+        EXPECT_TRUE(!ink::nemochonk_should_use_mxfp8_wmma_gfx11(8, 3072, 3072));
+        EXPECT_TRUE(ink::nemochonk_should_use_mxfp8_wmma_gfx11(9, 3072, 3072));
+        EXPECT_TRUE(ink::nemochonk_should_use_mxfp8_wmma_gfx11(16, 3072, 3072));
+        EXPECT_TRUE(ink::nemochonk_should_use_mxfp8_wmma_gfx11(2048, 12288, 3072));
+        EXPECT_TRUE(!ink::nemochonk_should_use_mxfp8_wmma_gfx11(16, 3072, 3070));
+        EXPECT_TRUE(!ink::nemochonk_should_use_mxfp8_wmma_gfx11(16, 0, 3072));
+        EXPECT_TRUE(!ink::nemochonk_should_use_batched_df2(1, 3, true));
+        EXPECT_TRUE(ink::nemochonk_should_use_batched_df2(4, 3, true));
+        EXPECT_TRUE(!ink::nemochonk_should_use_batched_df2(4, 0, true));
+        EXPECT_TRUE(!ink::nemochonk_should_use_batched_df2(4, 3, false));
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

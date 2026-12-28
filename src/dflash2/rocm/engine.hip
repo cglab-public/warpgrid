@@ -510,4 +510,270 @@ int DFlash2RocmEngine::draft_tokens(
     return nd;
 }
 
+void DFlash2RocmEngine::draft_tokens_batch(
+    const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
+    int B_seq, int num_draft, int32_t* h_out_drafts_flat,
+    const DFlash2SelectParams* h_sel_params, DraftTokenDist* h_out_q_flat) {
+    if (!loaded || B_seq <= 0 || !h_out_drafts_flat || num_draft <= 0) return;
+    const int B = std::min(num_draft + 1, cfg.block_size);
+    const int nd = B - 1;
+    if (nd <= 0) return;
+
+    if (B_seq == 1) {
+        const int got = draft_tokens(
+            h_anchors[0], h_pos[0], num_draft, h_out_drafts_flat, h_slots[0],
+            h_sel_params, h_out_q_flat);
+        for (int j = got; j < num_draft; ++j) h_out_drafts_flat[j] = h_anchors[0];
+        return;
+    }
+
+    const int D = cfg.hidden_size;
+    const int q_dim = cfg.num_heads * cfg.head_dim;
+    const int kv_dim = cfg.num_kv_heads * cfg.head_dim;
+    const int dyn_dim = cfg.dyn_conv_dim();
+    const int K_conv = cfg.conv_kernel_size;
+
+    const int max_sub = std::max(1, cfg.block_size / B);
+    for (int b0 = 0; b0 < B_seq; b0 += max_sub) {
+        const int sub_n = std::min(max_sub, B_seq - b0);
+        const int total_B = sub_n * B;
+        const int total_nd = sub_n * nd;
+
+        for (int i = 0; i < sub_n; ++i) {
+            const int bi = b0 + i;
+            const int sid = h_slots[bi];
+            if (sid < 0 || sid >= max_slots) continue;
+            const DFlash2SelectParams* user_sp = h_sel_params ? (h_sel_params + bi) : nullptr;
+            DFlash2SelectParams sp{};
+            if (hooks.resolve_select_params) {
+                sp = hooks.resolve_select_params(user_sp);
+            } else if (user_sp) {
+                sp = *user_sp;
+            } else {
+                sp.inv_temp = 0.0f;
+                sp.top_p = 1.0f;
+                sp.top_k = 0;
+                sp.softcap = 0.0f;
+            }
+            DF2_CHECK_HIP(hipMemcpyAsync(d_anchor_tok + sid, h_anchors + bi, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+            DF2_CHECK_HIP(hipMemcpyAsync(d_anchor_pos + sid, h_pos + bi, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+            DF2_CHECK_HIP(hipMemcpyAsync(d_sel_params + sid, &sp, sizeof(DFlash2SelectParams), hipMemcpyHostToDevice, stream));
+        }
+
+        for (int i = 0; i < sub_n; ++i) {
+            const int sid = h_slots[b0 + i];
+            if (sid < 0 || sid >= max_slots) continue;
+            __hip_bfloat16* res_i = d_res + (size_t)i * (size_t)B * (size_t)D;
+            if (hooks.embed_block) {
+                hooks.embed_block(d_anchor_tok + sid, cfg.mask_token_id, res_i, B, sid, stream);
+            } else {
+                int32_t* tok_i = d_df2_tokens + (size_t)i * (size_t)B;
+                dflash2_rocm::launch_fill_block_tokens(d_anchor_tok + sid, cfg.mask_token_id, tok_i, B, stream);
+                dflash2_rocm::launch_embed_lookup(tok_i, default_embed_bf16, res_i, B, D, target_vocab_size, stream);
+            }
+        }
+
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const auto& lw = layers[(size_t)l];
+            const int cap = layer_kv_cap[(size_t)l];
+            const int win = cfg.layer_window(l);
+            const int use_rope = cfg.layer_uses_rope(l) ? 1 : 0;
+
+            if (l == 0) {
+                dflash2_rocm::launch_rmsnorm(d_res, lw.input_ln, d_x, total_B, D, cfg.rms_norm_eps, stream);
+            }
+
+            const __hip_bfloat16* attn_in = d_x;
+            if (cfg.has_dynamic_conv) {
+                if (hooks.attn_conv_proj) {
+                    hooks.attn_conv_proj(l, d_x, d_dyn, total_B, stream);
+                } else {
+                    bf16_linear(d_x, lw.attn_conv_proj, d_dyn, total_B, dyn_dim, D);
+                }
+                for (int i = 0; i < sub_n; ++i) {
+                    dflash2_rocm::launch_grouped_dyn_conv(
+                        d_x + (size_t)i * (size_t)B * (size_t)D,
+                        lw.attn_conv_base,
+                        d_dyn + (size_t)i * (size_t)B * (size_t)dyn_dim,
+                        d_xc + (size_t)i * (size_t)B * (size_t)D,
+                        B, D, cfg.conv_group_size, K_conv, 0, stream);
+                }
+                attn_in = d_xc;
+            }
+
+            if (hooks.qkv_proj) {
+                hooks.qkv_proj(l, attn_in, d_q, d_k, d_v, total_B, stream);
+            } else {
+                bf16_linear(attn_in, lw.q_proj, d_q, total_B, q_dim, D);
+                bf16_linear(attn_in, lw.k_proj, d_k, total_B, kv_dim, D);
+                bf16_linear(attn_in, lw.v_proj, d_v, total_B, kv_dim, D);
+            }
+
+            for (int i = 0; i < sub_n; ++i) {
+                const int sid = h_slots[b0 + i];
+                if (sid < 0 || sid >= max_slots) continue;
+                __hip_bfloat16* qi = d_q + (size_t)i * (size_t)B * (size_t)q_dim;
+                __hip_bfloat16* ki = d_k + (size_t)i * (size_t)B * (size_t)kv_dim;
+                __hip_bfloat16* vi = d_v + (size_t)i * (size_t)B * (size_t)kv_dim;
+                __hip_bfloat16* oi = d_attn_out + (size_t)i * (size_t)B * (size_t)q_dim;
+                const int32_t* d_ap = d_anchor_pos + sid;
+
+                dflash2_rocm::launch_head_norm_rope(
+                    qi, lw.q_norm, B, cfg.num_heads, cfg.head_dim, 0, d_ap, cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream);
+                dflash2_rocm::launch_head_norm_rope(
+                    ki, lw.k_norm, B, cfg.num_kv_heads, cfg.head_dim, 0, d_ap, cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream);
+
+                const __hip_bfloat16* kc = k_cache[(size_t)l] + (size_t)sid * (size_t)cap * (size_t)kv_dim;
+                const __hip_bfloat16* vc = v_cache[(size_t)l] + (size_t)sid * (size_t)cap * (size_t)kv_dim;
+                if (hooks.block_attn) {
+                    hooks.block_attn(l, qi, ki, vi, kc, vc, oi, d_ap, B, cap, win, stream);
+                } else {
+                    const int n_splits = dflash2_rocm::select_block_attn_splits(cap, win, cfg.head_dim);
+                    if (n_splits > 1 && d_attn_part_o && d_attn_part_ml) {
+                        dflash2_rocm::launch_block_attn_splitk(
+                            qi, ki, vi, kc, vc, d_attn_part_o, d_attn_part_ml, oi, d_ap, B, cap, win,
+                            cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, n_splits, stream);
+                    } else {
+                        dflash2_rocm::launch_block_attn(
+                            qi, ki, vi, kc, vc, oi, d_ap, B, cap, win,
+                            cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, stream);
+                    }
+                }
+            }
+
+            if (hooks.o_proj) {
+                hooks.o_proj(l, d_attn_out, d_proj_out, total_B, stream);
+            } else {
+                bf16_linear(d_attn_out, lw.o_proj, d_proj_out, total_B, D, q_dim);
+            }
+
+            const __hip_bfloat16* attn_res_add = d_proj_out;
+            if (cfg.has_dynamic_conv) {
+                for (int i = 0; i < sub_n; ++i) {
+                    dflash2_rocm::launch_grouped_dyn_conv(
+                        d_proj_out + (size_t)i * (size_t)B * (size_t)D,
+                        lw.attn_conv_base + (size_t)K_conv * (size_t)D,
+                        d_dyn + (size_t)i * (size_t)B * (size_t)dyn_dim,
+                        d_xc + (size_t)i * (size_t)B * (size_t)D,
+                        B, D, cfg.conv_group_size, K_conv, 1, stream);
+                }
+                attn_res_add = d_xc;
+            }
+            dflash2_rocm::launch_add_rmsnorm(d_res, attn_res_add, lw.post_ln, d_x, total_B, D, cfg.rms_norm_eps, stream);
+
+            const __hip_bfloat16* mlp_in = d_x;
+            if (cfg.has_dynamic_conv) {
+                if (hooks.mlp_conv_proj) {
+                    hooks.mlp_conv_proj(l, d_x, d_dyn, total_B, stream);
+                } else {
+                    bf16_linear(d_x, lw.mlp_conv_proj, d_dyn, total_B, dyn_dim, D);
+                }
+                for (int i = 0; i < sub_n; ++i) {
+                    dflash2_rocm::launch_grouped_dyn_conv(
+                        d_x + (size_t)i * (size_t)B * (size_t)D,
+                        lw.mlp_conv_base,
+                        d_dyn + (size_t)i * (size_t)B * (size_t)dyn_dim,
+                        d_xc + (size_t)i * (size_t)B * (size_t)D,
+                        B, D, cfg.conv_group_size, K_conv, 0, stream);
+                }
+                mlp_in = d_xc;
+            }
+
+            if (hooks.mlp_forward) {
+                hooks.mlp_forward(l, mlp_in, d_proj_out, total_B, stream);
+            } else {
+                bf16_linear(mlp_in, lw.gate_proj, d_mlp_g, total_B, cfg.intermediate_size, D);
+                bf16_linear(mlp_in, lw.up_proj, d_mlp_u, total_B, cfg.intermediate_size, D);
+                dflash2_rocm::launch_swiglu_inplace(d_mlp_g, d_mlp_u, total_B * cfg.intermediate_size, stream);
+                bf16_linear(d_mlp_g, lw.down_proj, d_proj_out, total_B, D, cfg.intermediate_size);
+            }
+
+            const __hip_bfloat16* mlp_res_add = d_proj_out;
+            if (cfg.has_dynamic_conv) {
+                for (int i = 0; i < sub_n; ++i) {
+                    dflash2_rocm::launch_grouped_dyn_conv(
+                        d_proj_out + (size_t)i * (size_t)B * (size_t)D,
+                        lw.mlp_conv_base + (size_t)K_conv * (size_t)D,
+                        d_dyn + (size_t)i * (size_t)B * (size_t)dyn_dim,
+                        d_xc + (size_t)i * (size_t)B * (size_t)D,
+                        B, D, cfg.conv_group_size, K_conv, 1, stream);
+                }
+                mlp_res_add = d_xc;
+            }
+
+            if (l + 1 < cfg.num_layers) {
+                dflash2_rocm::launch_add_rmsnorm(d_res, mlp_res_add, layers[(size_t)(l + 1)].input_ln, d_x, total_B, D, cfg.rms_norm_eps, stream);
+            } else {
+                for (int i = 0; i < sub_n; ++i) {
+                    dflash2_rocm::launch_add_rmsnorm(
+                        d_res + ((size_t)i * (size_t)B + 1u) * (size_t)D,
+                        mlp_res_add + ((size_t)i * (size_t)B + 1u) * (size_t)D,
+                        df2_final_norm,
+                        d_x + (size_t)i * (size_t)nd * (size_t)D,
+                        nd, D, cfg.rms_norm_eps, stream);
+                }
+            }
+        }
+
+        if (hooks.lm_head_and_topk) {
+            hooks.lm_head_and_topk(d_x, total_nd, d_top_v, d_top_i, stream);
+        } else {
+            const float alpha = 1.0f;
+            const float beta = 0.0f;
+            DF2_CHECK_HIPBLAS(hipblasGemmEx(
+                hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                default_hot_vocab, total_nd, D,
+                &alpha,
+                default_lm_bf16, HIP_R_16BF, D,
+                d_x, HIP_R_16BF, D,
+                &beta,
+                d_default_logits_f32, HIP_R_32F, default_hot_vocab,
+                HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+            dflash2_rocm::launch_topk_f32(
+                d_default_logits_f32, d_top_v, d_top_i, nullptr, total_nd, default_hot_vocab, cfg.selector_top_k, stream);
+        }
+
+        if (cfg.has_candidate_selector) {
+            if (hooks.sel_hproj) {
+                hooks.sel_hproj(d_x, d_h_sel, total_nd, stream);
+            } else {
+                bf16_linear(d_x, df2_sel_hproj, d_h_sel, total_nd, cfg.selector_rank, D);
+            }
+        }
+
+        const int rank = cfg.has_candidate_selector ? cfg.selector_rank : 0;
+        for (int i = 0; i < sub_n; ++i) {
+            const int bi = b0 + i;
+            const int sid = h_slots[bi];
+            if (sid < 0 || sid >= max_slots) continue;
+            int32_t* d_dt = d_draft_tok + (size_t)sid * (size_t)cfg.block_size;
+            DraftTokenDist* d_qo = d_q_out + (size_t)sid * (size_t)cfg.block_size;
+            const float* tv_i = d_top_v + (size_t)i * (size_t)nd * (size_t)cfg.selector_top_k;
+            const int32_t* ti_i = d_top_i + (size_t)i * (size_t)nd * (size_t)cfg.selector_top_k;
+            const __hip_bfloat16* hs_i = d_h_sel ? (d_h_sel + (size_t)i * (size_t)nd * (size_t)rank) : nullptr;
+            if (hooks.select_path) {
+                hooks.select_path(
+                    d_anchor_tok + sid, tv_i, ti_i, hs_i, df2_sel_pred_cb, df2_sel_succ_cb,
+                    d_dt, d_sel_params + sid, d_qo, nd, rank, cfg.selector_top_k, stream);
+            } else {
+                dflash2_rocm::launch_select_path(
+                    d_anchor_tok + sid, tv_i, ti_i, hs_i, df2_sel_pred_cb, df2_sel_succ_cb,
+                    d_dt, d_qo, nd, rank, cfg.selector_top_k, stream, d_sel_params + sid);
+            }
+            DF2_CHECK_HIP(hipMemcpyAsync(
+                h_out_drafts_flat + (size_t)bi * (size_t)num_draft, d_dt, sizeof(int32_t) * (size_t)nd, hipMemcpyDeviceToHost, stream));
+            if (h_out_q_flat) {
+                DF2_CHECK_HIP(hipMemcpyAsync(
+                    h_out_q_flat + (size_t)bi * (size_t)num_draft, d_qo, sizeof(DraftTokenDist) * (size_t)nd, hipMemcpyDeviceToHost, stream));
+            }
+        }
+    }
+    DF2_CHECK_HIP(hipStreamSynchronize(stream));
+    for (int bi = 0; bi < B_seq; ++bi) {
+        for (int j = nd; j < num_draft; ++j) {
+            h_out_drafts_flat[(size_t)bi * (size_t)num_draft + (size_t)j] = h_anchors[bi];
+        }
+    }
+}
+
 }

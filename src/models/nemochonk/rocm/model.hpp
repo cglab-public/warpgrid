@@ -297,6 +297,54 @@ public:
     int expert_bank_layer_end = -1;
     std::string moe_nvme_dir;
     bool fast_fp8 = false;
+    bool profile_stages = false;
+    double prof_embed_ms = 0.0;
+    double prof_gdp_proj_ms = 0.0;
+    double prof_gdp_rec_ms = 0.0;
+    double prof_dsa_idx_ms = 0.0;
+    double prof_dsa_attn_ms = 0.0;
+    double prof_dense_ffn_ms = 0.0;
+    double prof_moe_shared_ms = 0.0;
+    double prof_moe_proj_ms = 0.0;
+    double prof_moe_routed_ms = 0.0;
+    double prof_resid_ms = 0.0;
+    double prof_lm_head_ms = 0.0;
+    int prof_calls = 0;
+    void reset_profile() override {
+        prof_embed_ms = prof_gdp_proj_ms = prof_gdp_rec_ms = 0.0;
+        prof_dsa_idx_ms = prof_dsa_attn_ms = prof_dense_ffn_ms = 0.0;
+        prof_moe_shared_ms = prof_moe_proj_ms = prof_moe_routed_ms = 0.0;
+        prof_resid_ms = prof_lm_head_ms = 0.0;
+        prof_calls = 0;
+    }
+    void print_profile() const override {
+        print_profile("nemochonk-rocm");
+    }
+    void print_profile(const char* label) const {
+        double tot = prof_embed_ms + prof_gdp_proj_ms + prof_gdp_rec_ms +
+                     prof_dsa_idx_ms + prof_dsa_attn_ms + prof_dense_ffn_ms +
+                     prof_moe_shared_ms + prof_moe_proj_ms + prof_moe_routed_ms +
+                     prof_resid_ms + prof_lm_head_ms;
+        if (tot <= 0.0) return;
+        auto pct = [&](double v) { return 100.0 * v / tot; };
+        fprintf(stderr,
+                "[profile:%s] calls=%d total=%.2f ms | embed=%.2f(%.1f%%) gdp_proj=%.2f(%.1f%%) gdp_rec=%.2f(%.1f%%) "
+                "dsa_idx=%.2f(%.1f%%) dsa_attn=%.2f(%.1f%%) dense_ffn=%.2f(%.1f%%) "
+                "moe_shared=%.2f(%.1f%%) moe_proj=%.2f(%.1f%%) moe_routed=%.2f(%.1f%%) "
+                "resid=%.2f(%.1f%%) lm_head=%.2f(%.1f%%)\n",
+                label, prof_calls, tot,
+                prof_embed_ms, pct(prof_embed_ms),
+                prof_gdp_proj_ms, pct(prof_gdp_proj_ms),
+                prof_gdp_rec_ms, pct(prof_gdp_rec_ms),
+                prof_dsa_idx_ms, pct(prof_dsa_idx_ms),
+                prof_dsa_attn_ms, pct(prof_dsa_attn_ms),
+                prof_dense_ffn_ms, pct(prof_dense_ffn_ms),
+                prof_moe_shared_ms, pct(prof_moe_shared_ms),
+                prof_moe_proj_ms, pct(prof_moe_proj_ms),
+                prof_moe_routed_ms, pct(prof_moe_routed_ms),
+                prof_resid_ms, pct(prof_resid_ms),
+                prof_lm_head_ms, pct(prof_lm_head_ms));
+    }
     bool draft_nvfp4 = false;
     bool spec_ngram = false;
     std::string eagle3_path;
@@ -357,6 +405,7 @@ public:
     std::vector<hipGraphExec_t> batch_graph_execs;
     std::vector<bool> batch_graph_captured;
     std::vector<bool> batch_graph_warmed;
+    std::unordered_map<int, hipGraphExec_t> ragged_verify_graph_execs;
     uint64_t hip_graph_exl3_gen = 0ull;
     std::vector<void*> owned_allocs;
     std::unordered_map<void*, size_t> alloc_sizes;
@@ -518,12 +567,23 @@ public:
     bool supports_heterogeneous_batch_verify() const { return mtp.loaded && !df2.loaded && tp_size == 1; }
     int max_packed_verify_tokens() const { return max_packed_verify_rows; }
     ElasticDecodePolicy elastic_decode_policy() const {
-        return elastic_policy_for(ElasticModelFamily::NemoChonk, df2.loaded, spec_ngram && !mtp.loaded && !df2.loaded);
+        auto p = elastic_policy_for(ElasticModelFamily::NemoChonk, df2.loaded, spec_ngram && !mtp.loaded && !df2.loaded);
+        if (df2.loaded && tp_size == 1 && !is_uma_apu) {
+            p.max_batch_k_c2 = draft_k;
+            p.max_batch_k_c4 = draft_k;
+            p.max_batch_k_hi = std::min(draft_k, 2);
+            p.max_batch_spec_b = max_slots;
+            p.max_total_verify_rows = max_packed_verify_rows;
+            p.allow_stochastic_batch = false;
+        }
+        return p;
     }
+    bool supports_packed_batch_verify() const { return (mtp.loaded || df2.loaded) && tp_size == 1; }
     int effective_batch_draft_k(int B, int requested_k, bool = false) const {
         if (requested_k <= 0 || B <= 0) return 0;
         if (df2.loaded) {
-            return (B == 1) ? std::min(requested_k, draft_k) : 0;
+            if (B == 1) return std::min(requested_k, draft_k);
+            return (!is_uma_apu && tp_size == 1 && B <= max_slots) ? std::min(requested_k, draft_k) : 0;
         }
         if (mtp.loaded) {
             return nemochonk_rocm_mtp_batch_draft_k(
@@ -592,12 +652,20 @@ public:
     using ModelBackend::forward_batch_decode_sampled;
     using ModelBackend::forward_verify_sampled;
     using ModelBackend::forward_batch_verify_sampled;
-    template <typename... Args> void draft_tokens_batch(Args&&...) {}
+    void draft_tokens_batch(
+        const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
+        int B_seq, int num_draft, int32_t* h_out_drafts_flat) override {
+        draft_tokens_batch(h_anchors, h_pos, h_slots, B_seq, num_draft, h_out_drafts_flat, nullptr, nullptr);
+    }
+    void draft_tokens_batch(
+        const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
+        int B_seq, int num_draft, int32_t* h_out_drafts_flat,
+        const DFlash2SelectParams* h_sel_params, DraftTokenDist* h_out_q_flat);
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int L, int32_t* h_out_tokens) override {
         if (B <= 0 || L <= 0) return;
-        if (supports_heterogeneous_batch_verify() && B > 1) {
+        if (supports_packed_batch_verify() && B > 1) {
             std::vector<int32_t> h_lens((size_t)B, L);
             forward_batch_verify_ragged_greedy(h_tokens, h_slots, h_positions, h_lens.data(), B, h_out_tokens);
             return;

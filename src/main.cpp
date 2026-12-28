@@ -4039,15 +4039,40 @@ int main(int argc, char** argv) {
             }
 
             if (bench_mode) {
-                std::string prompt = "<s>[INST]What is the capital of France?[/INST]";
-                auto pids = tok.encode(prompt, true);
+                if (bench_prefill > nmodel.max_seq_len) {
+                    fprintf(stderr, "Error: --bench-prefill %d exceeds --max-seq-len %d\n", bench_prefill, nmodel.max_seq_len);
+                    nmodel.shutdown_tp_workers();
+                    return 1;
+                }
+                std::vector<int32_t> pids;
+                if (bench_prefill > 0) {
+                    pids.resize((size_t)bench_prefill);
+                    int v = std::max(1000, nmodel.cfg.vocab_size);
+                    for (int i = 0; i < bench_prefill; ++i) pids[(size_t)i] = (1000 + i % 5000) % v;
+                } else {
+                    std::string prompt = "<s>[INST]What is the capital of France?[/INST]";
+                    pids = tok.encode(prompt, true);
+                }
                 nmodel.reset_cache(0);
+#ifdef WARPGRID_ROCM
+                if (profile_mode) {
+                    nmodel.use_cuda_graph = false;
+                    nmodel.reset_profile();
+                    nmodel.profile_stages = true;
+                }
+#endif
                 auto t0 = std::chrono::steady_clock::now();
                 int32_t next_tok = nmodel.forward_and_greedy(pids.data(), (int)pids.size(), 0, 0);
                 if (nmodel.df2.loaded) {
                     nmodel.commit_dspark_context((int)pids.size(), 0, 0);
                 }
                 auto t1 = std::chrono::steady_clock::now();
+#ifdef WARPGRID_ROCM
+                if (profile_mode) {
+                    nmodel.print_profile("prefill");
+                    nmodel.reset_profile();
+                }
+#endif
                 double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 std::vector<int32_t> gen;
                 gen.push_back(next_tok);
@@ -4088,6 +4113,12 @@ int main(int argc, char** argv) {
                     }
                 }
                 auto d1 = std::chrono::steady_clock::now();
+#ifdef WARPGRID_ROCM
+                if (profile_mode) {
+                    nmodel.print_profile("decode");
+                    nmodel.profile_stages = false;
+                }
+#endif
                 double dec_s = std::chrono::duration<double>(d1 - d0).count();
                 int dec_n = (int)gen.size() > 1 ? (int)gen.size() - 1 : 0;
                 double mean_acc = total_spec_steps > 0 ? (double)total_spec_accepted / total_spec_steps : 0.0;
