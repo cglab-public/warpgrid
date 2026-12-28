@@ -35717,6 +35717,30 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::muse_glimmer_rocm_wmma_split_k(8, 19968, 6656, 40), 1);
         EXPECT_EQ(ink::muse_glimmer_rocm_wmma_split_k(8, 202048, 6656, 40), 1);
     });
+    run_test("muse_glimmer_rocm_edit_copy_k15_clamping_and_fallback", []() {
+        EXPECT_EQ(ink::muse_glimmer_rocm_edit_copy_max_k(16, 263000, 1000, 128), 15);
+        EXPECT_EQ(ink::muse_glimmer_rocm_edit_copy_max_k(8, 263000, 1000, 128), 7);
+        EXPECT_EQ(ink::muse_glimmer_rocm_edit_copy_max_k(16, 263000, 262994, 128), 5);
+        EXPECT_EQ(ink::muse_glimmer_rocm_edit_copy_max_k(16, 263000, 1000, 6), 5);
+        EXPECT_EQ(ink::muse_glimmer_rocm_edit_copy_max_k(16, 263000, 1000, 1), 0);
+        EXPECT_EQ(ink::muse_glimmer_rocm_edit_copy_max_k(1, 263000, 1000, 128), 0);
+        EXPECT_EQ(ink::muse_glimmer_rocm_edit_copy_max_k(16, 263000, 262999, 128), 0);
+
+        ink::EditCopyDrafter d;
+        d.set_vocab_size(202048);
+        std::vector<int32_t> prompt;
+        for (int i = 100; i < 140; ++i) prompt.push_back(i);
+        d.seed(prompt.data(), (int)prompt.size());
+        std::vector<int32_t> tail = {100, 101, 102, 103, 104};
+        d.observe((int)prompt.size(), tail.data(), (int)tail.size());
+        int32_t drafts[16] = {};
+        const int got = d.try_draft(105, (int)(prompt.size() + tail.size()), 15, drafts, 6, false);
+        EXPECT_EQ(got, 15);
+        for (int i = 0; i < 15; ++i) EXPECT_EQ(drafts[i], 106 + i);
+        d.on_commit((int)(prompt.size() + tail.size()), 16);
+        EXPECT_EQ(d.stats().hits, 1u);
+        EXPECT_EQ(d.stats().accepted_tokens, 15u);
+    });
     run_test("qwen4_rocm_strix_verify_graph_wmma_and_df2_dispatch", []() {
         EXPECT_TRUE(ink::qwen4_rocm_verify_graph_eligible(true, false, 4, true, false, 0));
         EXPECT_TRUE(ink::qwen4_rocm_verify_graph_eligible(true, false, 4, true, true, 0));

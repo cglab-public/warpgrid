@@ -536,6 +536,13 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     slot_ngram_hist.assign(max_slots, {});
     slot_ngram_gate.assign(max_slots, {});
     slot_ngram_pre_verify_len.assign(max_slots, 0);
+    slot_edit_copy.clear();
+    if (!dflash2_dir.empty() || spec_ngram) {
+        slot_edit_copy.resize((size_t)max_slots);
+        for (auto& ec : slot_edit_copy) {
+            ec.set_vocab_size(cfg.unpadded_vocab_size);
+        }
+    }
     if (const char* ev = std::getenv("WARPGRID_DISABLE_HIP_GRAPH"); ev && std::atoi(ev) != 0) {
         use_hip_graph = false;
     }
@@ -755,7 +762,11 @@ void MuseGlimmerModel::pp_rollback_slot_state(int slot_id, int new_pos) {
 }
 
 void MuseGlimmerModel::record_ngram_tokens(int slot_id, int start_pos, const int32_t* toks, int n) {
-    if (!spec_ngram || !toks || n <= 0 || slot_id < 0 || slot_id >= max_slots) return;
+    if (!toks || n <= 0 || slot_id < 0 || slot_id >= max_slots) return;
+    if (slot_id < (int)slot_edit_copy.size()) {
+        slot_edit_copy[(size_t)slot_id].observe(start_pos, toks, n);
+    }
+    if (!spec_ngram) return;
     if (start_pos == 0) {
         slot_ngram_hist[slot_id].clear();
         slot_ngram_gate[slot_id] = NgramGateState{};
@@ -1045,6 +1056,9 @@ void MuseGlimmerModel::reset_cache_local(int slot_id) {
     if (slot_id < (int)slot_ngram_hist.size()) {
         slot_ngram_hist[slot_id].clear();
         slot_ngram_gate[slot_id] = NgramGateState{};
+    }
+    if (slot_id < (int)slot_edit_copy.size()) {
+        slot_edit_copy[(size_t)slot_id].reset();
     }
     if (slot_id < (int)pp_slot_history.size()) pp_slot_history[slot_id].clear();
     if (slot_id < (int)pp_slot_needs_replay.size()) pp_slot_needs_replay[slot_id] = false;
@@ -2003,15 +2017,20 @@ void MuseGlimmerModel::forward_batch_decode_gpu(
                                         : std::min(layer_end, cfg.num_hidden_layers - 1);
     const bool full_local = run_embed && run_lm_head &&
                             eff_begin == 0 && eff_end == cfg.num_hidden_layers - 1;
-    if (record_ngram && run_embed && spec_ngram && h_tokens) {
+    if (record_ngram && run_embed && h_tokens) {
         for (int b = 0; b < B; ++b) {
             const int sid = h_slots[b];
             if (sid >= 0 && sid < max_slots) {
-                if (h_positions[b] == 0) {
-                    slot_ngram_hist[sid].clear();
-                    slot_ngram_gate[sid] = NgramGateState{};
+                if (sid < (int)slot_edit_copy.size()) {
+                    slot_edit_copy[(size_t)sid].observe(h_positions[b], h_tokens + b, 1);
                 }
-                slot_ngram_hist[sid].push_back(h_tokens[b]);
+                if (spec_ngram) {
+                    if (h_positions[b] == 0) {
+                        slot_ngram_hist[sid].clear();
+                        slot_ngram_gate[sid] = NgramGateState{};
+                    }
+                    slot_ngram_hist[sid].push_back(h_tokens[b]);
+                }
             }
         }
     }
@@ -2489,6 +2508,9 @@ void MuseGlimmerModel::forward_batch_decode_logits_impl(
 }
 
 void MuseGlimmerModel::commit_dspark_context(int accepted_len, int start_pos, int slot_id, int aux_tok_offset) {
+    if (slot_id >= 0 && slot_id < (int)slot_edit_copy.size() && accepted_len >= 0) {
+        slot_edit_copy[(size_t)slot_id].on_commit(start_pos, accepted_len);
+    }
     if (!df2.loaded || !d_aux_taps || accepted_len <= 0) return;
     if (slot_id >= 0 && slot_id < (int)df2_precommitted_len.size()) {
         int& pre = df2_precommitted_len[slot_id];
@@ -2504,7 +2526,11 @@ void MuseGlimmerModel::commit_dspark_context(int accepted_len, int start_pos, in
 }
 
 bool MuseGlimmerModel::spec_seed_history(int slot_id, const int32_t* toks, int n, bool reset) {
-    if (df2.loaded || slot_id < 0 || slot_id >= max_slots) return false;
+    if (slot_id < 0 || slot_id >= max_slots) return false;
+    if (slot_id < (int)slot_edit_copy.size()) {
+        slot_edit_copy[(size_t)slot_id].seed(toks, n);
+    }
+    if (df2.loaded) return false;
     auto& h = slot_ngram_hist[slot_id];
     if (reset) {
         h.clear();
@@ -2514,6 +2540,15 @@ bool MuseGlimmerModel::spec_seed_history(int slot_id, const int32_t* toks, int n
         h.insert(h.end(), toks, toks + n);
     }
     return !df2.loaded && spec_ngram && draft_k > 0;
+}
+
+int MuseGlimmerModel::try_draft_edit_copy(
+    int32_t anchor_tok, int anchor_pos, int max_k, int32_t* h_out_drafts, int slot_id) {
+    if (!h_out_drafts || max_k <= 0 || slot_id < 0 || slot_id >= (int)slot_edit_copy.size()) return 0;
+    const int lim = muse_glimmer_rocm_edit_copy_max_k(max_batch_rows_, max_seq_len, anchor_pos, max_k + 1);
+    const int eff_k = std::min(max_k, lim);
+    if (eff_k <= 0) return 0;
+    return slot_edit_copy[(size_t)slot_id].try_draft(anchor_tok, anchor_pos, eff_k, h_out_drafts, 6, false);
 }
 
 int MuseGlimmerModel::try_draft_tokens(
@@ -2526,8 +2561,15 @@ int MuseGlimmerModel::try_draft_tokens(
     if (df2.loaded) {
         return df2.draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, nullptr, nullptr);
     }
-    (void)anchor_pos;
     if (!spec_ngram || !h_out_drafts || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return 0;
+    if (slot_id < (int)slot_edit_copy.size()) {
+        const int lim = muse_glimmer_rocm_edit_copy_max_k(max_batch_rows_, max_seq_len, anchor_pos, num_draft + 1);
+        const int eff_k = std::min(num_draft, lim);
+        if (eff_k > 0) {
+            return slot_edit_copy[(size_t)slot_id].try_draft(anchor_tok, anchor_pos, eff_k, h_out_drafts, 5, false);
+        }
+        return 0;
+    }
     const int capped = std::min(num_draft, 7);
     auto& ng = slot_ngram_gate[slot_id];
     const int budget = std::min(ngram_gate_budget(ng, anchor_tok, capped, -1, -1), 7);
@@ -2541,6 +2583,9 @@ int MuseGlimmerModel::try_draft_tokens(
 void MuseGlimmerModel::forward_verify_greedy(
     const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id, int aux_tok_offset) {
     if (L <= 0 || !h_tokens || !h_out_tokens) return;
+    if (slot_id >= 0 && slot_id < (int)slot_edit_copy.size()) {
+        slot_edit_copy[(size_t)slot_id].observe(start_pos, h_tokens, L);
+    }
     if (spec_ngram && slot_id >= 0 && slot_id < max_slots) {
         slot_ngram_pre_verify_len[slot_id] = slot_ngram_hist[slot_id].size();
         slot_ngram_hist[slot_id].insert(slot_ngram_hist[slot_id].end(), h_tokens, h_tokens + L);
@@ -2719,6 +2764,9 @@ void MuseGlimmerModel::forward_batch_verify_greedy(
         for (int b = 0; b < B; ++b) {
             const int sid = h_slots[b];
             const int32_t* seq_toks = h_tokens + (size_t)b * (size_t)L;
+            if (sid >= 0 && sid < (int)slot_edit_copy.size()) {
+                slot_edit_copy[(size_t)sid].observe(h_positions[b], seq_toks, L);
+            }
             if (spec_ngram && sid >= 0 && sid < max_slots) {
                 slot_ngram_pre_verify_len[sid] = slot_ngram_hist[sid].size();
                 slot_ngram_hist[sid].insert(slot_ngram_hist[sid].end(), seq_toks, seq_toks + L);
@@ -2830,6 +2878,9 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
     int aux_tok_offset) {
     SpecVerifyResult res{};
     if (L <= 0 || !h_tokens) return res;
+    if (slot_id >= 0 && slot_id < (int)slot_edit_copy.size()) {
+        slot_edit_copy[(size_t)slot_id].observe(start_pos, h_tokens, L);
+    }
     if (spec_ngram && slot_id >= 0 && slot_id < max_slots) {
         slot_ngram_pre_verify_len[slot_id] = slot_ngram_hist[slot_id].size();
         slot_ngram_hist[slot_id].insert(slot_ngram_hist[slot_id].end(), h_tokens, h_tokens + L);
@@ -3084,6 +3135,9 @@ void MuseGlimmerModel::forward_batch_verify_sampled(
         for (int b = 0; b < B; ++b) {
             const int sid = h_slots[b];
             const int32_t* seq_toks = h_tokens + (size_t)b * (size_t)L;
+            if (sid >= 0 && sid < (int)slot_edit_copy.size()) {
+                slot_edit_copy[(size_t)sid].observe(h_positions[b], seq_toks, L);
+            }
             if (spec_ngram && sid >= 0 && sid < max_slots) {
                 slot_ngram_pre_verify_len[sid] = slot_ngram_hist[sid].size();
                 slot_ngram_hist[sid].insert(slot_ngram_hist[sid].end(), seq_toks, seq_toks + L);
@@ -3435,6 +3489,7 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
         if (B == 1) {
             const int sid = h_slots[0];
             const int pos = h_positions[0];
+            record_ngram_tokens(sid, pos, h_tokens, 1);
             MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), hipMemcpyHostToDevice, stream));
             if (use_hip_graph && !profile_stages && sid >= 0 && sid < max_slots) {
                 MG_CHECK_HIP(hipMemcpyAsync(d_pos, &pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));

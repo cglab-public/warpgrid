@@ -1,5 +1,6 @@
 #pragma once
 #include "ds_tp_comm.hpp"
+#include "edit_copy_drafter.hpp"
 #include "elastic_decode.hpp"
 #include "model_backend.hpp"
 #include "models/inkling/rocm/kernels.hpp"
@@ -145,6 +146,7 @@ public:
     std::vector<std::vector<int32_t>> slot_ngram_hist;
     std::vector<NgramGateState> slot_ngram_gate;
     std::vector<size_t> slot_ngram_pre_verify_len;
+    std::vector<EditCopyDrafter> slot_edit_copy;
 
     struct StageProfile {
         double embed_ms = 0.0;
@@ -238,7 +240,7 @@ public:
     void commit_dspark_context(int accepted_len, int start_pos, int slot_id = 0, int aux_tok_offset = 0) override;
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) override {
-        if (!df2.loaded || B <= 0) return;
+        if ((!df2.loaded && slot_edit_copy.empty()) || B <= 0) return;
         for (int b = 0; b < B; ++b) {
             commit_dspark_context(counts[b], start_pos[b], slot_ids[b],
                                   aux_tok_offsets ? aux_tok_offsets[b] : 0);
@@ -253,6 +255,7 @@ public:
         return requested_k;
     }
     int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
+    int try_draft_edit_copy(int32_t anchor_tok, int anchor_pos, int max_k, int32_t* h_out_drafts, int slot_id = 0);
     using ModelBackend::draft_tokens;
     using ModelBackend::draft_tokens_batch;
     using ModelBackend::forward_verify_greedy;

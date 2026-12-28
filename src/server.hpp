@@ -1328,6 +1328,7 @@ class OpenAIServer : public HttpServerBase {
                 const std::vector<std::vector<std::pair<double, int32_t>>>* q_ptr = nullptr;
                 int verify_k = cur_k;
                 bool skip_df2_pre_draft = false;
+                bool used_edit_copy = false;
                 if (is_df2 && vcap_enabled && force_verify_k <= 0) {
                     if (should_probe_vcap_t1(true, true, force_verify_k, r->pos, vcap_cost_tracker)) {
                         vcap_cost_tracker.mark_t1_probed(r->pos);
@@ -1373,15 +1374,45 @@ class OpenAIServer : public HttpServerBase {
                         q_ptr = &q_vec;
                     }
                 } else if (is_df2) {
-                    model_.draft_tokens(r->last_tok, r->pos, cur_k, drafts, r->slot_id, nullptr, h_q_dists);
-                    double draft_ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - t_vcap0).count();
-                    if (force_verify_k > 0) {
-                        verify_k = std::min(cur_k, force_verify_k);
-                    } else if (vcap_enabled && cur_k > 1) {
-                        float confs[kMaxDraftTokens];
-                        for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
-                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size, &vcap_cost_tracker, true, draft_ms);
+                    if constexpr (requires(ModelT& m, int32_t* d) {
+                        { m.try_draft_edit_copy(0, 0, 1, d, 0) } -> std::convertible_to<int>;
+                    }) {
+                        int max_copy_k = std::min({
+                            15,
+                            kMaxDraftTokens - 1,
+                            model_.max_batch_tokens - 1,
+                            model_.max_seq_len - 1 - r->pos,
+                            std::max(0, rem - 1)
+                        });
+                        if (force_verify_k > 0) {
+                            max_copy_k = std::min(max_copy_k, force_verify_k);
+                        }
+                        if (!r->grammar_active() && max_copy_k > 0) {
+                            const int copy_k = model_.try_draft_edit_copy(
+                                r->last_tok, r->pos, max_copy_k, drafts, r->slot_id);
+                            if (copy_k > 0) {
+                                if (copy_k > cur_k && !ensure_blocks(r->slot_id, r->pos + copy_k + 1)) {
+                                    finish_active_at(0, "KV cache block pool exhausted",
+                                                     503, "server_error", "kv_cache_exhausted", false);
+                                    continue;
+                                }
+                                verify_k = copy_k;
+                                used_edit_copy = true;
+                                need_logits_verify = need_logits_verify || r->think_tracker.may_trigger_within(verify_k + 1);
+                            }
+                        }
+                    }
+                    if (!used_edit_copy) {
+                        model_.draft_tokens(r->last_tok, r->pos, cur_k, drafts, r->slot_id, nullptr, h_q_dists);
+                        double draft_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_vcap0).count();
+                        if (force_verify_k > 0) {
+                            verify_k = std::min(cur_k, force_verify_k);
+                        } else if (vcap_enabled && cur_k > 1) {
+                            float confs[kMaxDraftTokens];
+                            for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
+                            verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size, &vcap_cost_tracker, true, draft_ms);
+                        }
                     }
                 } else {
                     if (!need_logits_verify && !r->grammar_active() && r->chain_draft_valid &&
@@ -1478,7 +1509,7 @@ class OpenAIServer : public HttpServerBase {
                 r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
                 if (is_df2) r->used_dflash2.store(true, std::memory_order_relaxed);
                 int emitted = std::min(acc + 1, std::max(1, rem));
-                if (verify_k > 0) {
+                if (verify_k > 0 && !used_edit_copy) {
                     double round_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_vcap0).count();
                     r->elastic_ctrl.observe_spec_round(1, verify_k, acc, emitted, round_ms);
@@ -1505,7 +1536,7 @@ class OpenAIServer : public HttpServerBase {
                     for (int j = 0; j < chained_next_b; ++j) r->chain_drafts[j] = chained_next_drafts[j];
                 }
                 slot_dspark_written[r->slot_id] = r->pos + emitted;
-                if (is_df2) {
+                if (is_df2 && !used_edit_copy) {
                     double round_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_vcap0).count();
                     if (round_ms >= 0.5) {

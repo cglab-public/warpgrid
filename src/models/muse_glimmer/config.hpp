@@ -402,4 +402,18 @@ inline constexpr int muse_glimmer_rocm_wmma_split_k(int M, int N, int K, int cu_
     }
     return sk;
 }
+
+inline constexpr int muse_glimmer_rocm_edit_copy_max_k(
+    int max_verify_m, int max_seq_len, int pos, int rem_tokens) {
+    if (max_verify_m <= 1 || max_seq_len <= 1 || pos < 0 || rem_tokens <= 1) return 0;
+    const int lim_m = max_verify_m - 1;
+    const int lim_seq = max_seq_len - 1 - pos;
+    const int lim_rem = rem_tokens - 1;
+    if (lim_seq <= 0) return 0;
+    int k = 15;
+    if (lim_m < k) k = lim_m;
+    if (lim_seq < k) k = lim_seq;
+    if (lim_rem < k) k = lim_rem;
+    return (k > 0) ? k : 0;
+}
 }
