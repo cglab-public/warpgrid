@@ -60,6 +60,11 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
   - [Android (`mobile/android/` — Pixel 11 Pro XL / ARM64 Vulkan + NEON + Opt-in LiteRT NPU)](#android-mobileandroid--pixel-11-pro-xl--arm64-vulkan--neon--opt-in-litert-npu)
   - [iOS / iPadOS (`mobile/ios/` — `libwarpgrid.xcframework` + SwiftUI LAN App)](#ios--ipados-mobileios--libwarpgridxcframework--swiftui-lan-app)
   - [Remote `omp` & `pi.dev` Client Configuration (`http://<phone-lan-ip>:8000/v1`)](#remote-omp--pidev-client-configuration-httpphone-lan-ip8000v1)
+- [7. Dory2.0-4B (NVIDIA Nemotron-Labs Looped Hybrid Transformer)](#7-dory20-4b-nvidia-nemotron-labs-looped-hybrid-transformer)
+  - [Apple Silicon High-Memory (M5 Max / M3–M4 Max/Ultra, >=48 GB)](#apple-silicon-high-memory-m5-max--m3m4-maxultra-48-gb)
+  - [Apple Silicon 16 GB (M4 Mac mini — Dogfooded Recipe)](#apple-silicon-16-gb-m4-mac-mini--dogfooded-recipe)
+  - [NVIDIA CUDA (DGX Spark GB10 / Blackwell)](#nvidia-cuda-dgx-spark-gb10--blackwell)
+  - [AMD ROCm (Strix Halo `gfx1151` / Instinct)](#amd-rocm-strix-halo-gfx1151--instinct)
 - [Coding Agent Client Configuration (`omp` & `pi.dev`)](#coding-agent-client-configuration-omp--pidev)
   - [`omp` (`~/.omp/agent/models.yml`)](#omp-ompagentmodelsyml)
   - [`pi.dev` (`~/.pi/agent/models.json`)](#pidev-piagentmodelsjson)
@@ -817,6 +822,75 @@ Verify from your laptop with `curl`:
 ```bash
 curl -s http://<phone-lan-ip>:8000/v1/models \
   -H "Authorization: Bearer wg-<paste-api-key-from-phone>"
+```
+
+---
+
+## 7. Dory2.0-4B (NVIDIA Nemotron-Labs Looped Hybrid Transformer)
+
+`Dory2.0-4B` is a 52-layer (`14` input + `24` recurrent + `14` output) looped hybrid transformer combining Gated Delta Product (GDP) linear attention, full GQA attention, and ReLU² MLPs with per-tensor `NVFP4+MXFP8` (or `BF16`) weights and built-in **self-speculative decoding** (`--self-spec`, drafting with `K=1` loop and verifying with the target loop count).
+
+> **Loop Depth (`--num-loops 1..4`) & Per-Request Override:** Set the server default loop count with `--num-loops <1..4>` (default `4` for maximum reasoning/coding quality; `3` trades minimal quality for higher decode speed on memory-constrained hardware). Any OpenAI chat request can override the loop depth per call via top-level `"num_loops": 1..4` (or `"vllm_xargs": {"num_loops": 1..4}`).
+>
+> **Coding-Agent Sweet Spot (`pi.dev` / `omp`):** `--self-spec --draft-k 2 --default-temp 1.0 --default-top-p 0.95` is the recommended configuration for interactive coding agents. At `--draft-k 2`, self-speculative verification achieves high acceptance (`mean_a = 2.61–2.89`) without inflating per-step verify latency, while `--default-temp 1.0 --default-top-p 0.95` matches the model's recommended live sampling distribution for tool-calling and multi-turn code generation.
+
+### Apple Silicon High-Memory (M5 Max / M3–M4 Max/Ultra, >=48 GB)
+
+Full `4 × 262K` context with `last_loop` shared KV (`24.0 GiB` BF16 KV), `4` recurrent loops, and `K=1 -> K=4` self-speculative decoding:
+
+```bash
+./warpgrid --model ./Dory2.0-4B --serve --port 8888 \
+  --max-seq 262144 --max-slots 4 --max-chunk 2048 \
+  --kv-cache-mode last_loop --num-loops 4 \
+  --self-spec --draft-k 2 \
+  --default-temp 1.0 --default-top-p 0.95
+```
+
+- **Opt-in FP8 KV (`--kv-dtype fp8`, `v0.13.0+`):** Cuts KV RAM by **`-49.2%`** (`24.0 GiB` -> `12.2 GiB` at `4 × 262K`, `~1.97x` compression vs BF16) and speeds up long-context attention (**`37.7 tok/s`** at `62K` context vs `32.6 tok/s` with BF16 KV).
+
+### Apple Silicon 16 GB (M4 Mac mini — Dogfooded Recipe)
+
+**16 GB RAM Budget Math:** `Dory2.0-4B` `NVFP4+MXFP8` weights take **`3.3 GiB`**, and each `262K` `last_loop` FP8 KV slot (`v0.13.0+` with `--kv-dtype fp8`; `6.0 GiB` in BF16) takes **`3.05 GiB`** (`4 × 262K` FP8 would require `15.5 GiB` for weights + KV alone, exceeding 16 GB unified memory). Using `--max-slots 1` with `--kv-dtype fp8` keeps active RSS at **`~4.9 GiB`** with **`0 MB` swap** while preserving the full `262,144`-token context window:
+
+```bash
+./warpgrid --model ./Dory2.0-4B --serve --port 8888 \
+  --max-seq 262144 --max-slots 1 --max-chunk 2048 \
+  --kv-cache-mode last_loop --kv-dtype fp8 --num-loops 3 \
+  --self-spec --draft-k 2 \
+  --default-temp 1.0 --default-top-p 0.95 --dashboard
+```
+
+| Metric (16 GB M4 Mac mini, `262K` FP8 `last_loop`, `--num-loops 3 --self-spec --draft-k 2`) | Measured |
+|---|---|
+| **Prefill** | **`220–226 tok/s`** |
+| **Decode (short context)** | **`19.0–19.8 tok/s`** (`mean_a = 2.61–2.89`) |
+| **Decode (`10K–14K` context)** | **`16.3–16.8 tok/s`** |
+| **Active RSS / Swap** | **`4.87 GiB` RSS · `0 MB` swap** |
+
+### NVIDIA CUDA (DGX Spark GB10 / Blackwell)
+
+Build with `make -j ARCH=sm_121a` (DGX Spark) or `make -j ARCH=sm_120a` (RTX PRO 6000 / Blackwell):
+
+```bash
+./warpgrid --model ./Dory2.0-4B --serve --port 8888 \
+  --max-seq 262144 --max-slots 4 --max-chunk 2048 \
+  --kv-cache-mode last_loop --num-loops 4 \
+  --self-spec --draft-k 2 \
+  --default-temp 1.0 --default-top-p 0.95
+```
+
+- **Opt-in FP8 KV (`--kv-dtype fp8`, `v0.13.0+`):** Saves **`11.6 GiB` RSS** at `4 × 262K` (`last_loop` KV).
+
+### AMD ROCm (Strix Halo `gfx1151` / Instinct)
+
+Build with `make -j ROCM=1 ROCM_ARCH=gfx1151` (Strix Halo) or `make -j ROCM=1 ROCM_ARCH=gfx950` (Instinct MI350X). Note: `--self-spec` is currently active on Metal and CUDA; on ROCm the backend runs undrafted decode (passing `--self-spec --draft-k 2` is accepted safely as a no-op):
+
+```bash
+./warpgrid --model ./Dory2.0-4B --serve --port 8888 \
+  --max-seq 262144 --max-slots 4 --max-chunk 2048 \
+  --kv-cache-mode last_loop --num-loops 4 \
+  --self-spec --draft-k 2 \
+  --default-temp 1.0 --default-top-p 0.95
 ```
 
 ---

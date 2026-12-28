@@ -449,3 +449,79 @@ static void test_dory2_prefix_cache_resume_self_spec() {
     EXPECT_TRUE(ink::can_resume_dspark_in_place(0, 64, 64, 128, 0, 0));
     EXPECT_TRUE(!ink::can_resume_dspark_in_place(-1, 0, 17024, 19010, 0, 0));
 }
+
+static void test_dory2_runtime_profile_and_telemetry() {
+    ink::Dory2Config cfg;
+    cfg.num_hidden_layers = 52;
+    cfg.n_input_layers = 14;
+    cfg.n_recurrent_layers = 24;
+    cfg.n_output_layers = 14;
+    cfg.n_recurrent_loops = 4;
+    cfg.num_key_value_heads = 8;
+    cfg.head_dim = 128;
+    cfg.layer_types.assign(52, ink::Dory2LayerType::Mlp);
+    cfg.layer_types[6] = ink::Dory2LayerType::FullAttention;
+    cfg.layer_types[12] = ink::Dory2LayerType::FullAttention;
+    cfg.layer_types[20] = ink::Dory2LayerType::FullAttention;
+    cfg.layer_types[32] = ink::Dory2LayerType::FullAttention;
+    cfg.layer_types[42] = ink::Dory2LayerType::FullAttention;
+    cfg.layer_types[48] = ink::Dory2LayerType::FullAttention;
+    cfg.has_per_tensor_quantization = true;
+    cfg.kv_cache_mode = ink::Dory2KvCacheMode::PerLoop;
+
+    ink::RuntimeProfile p_per_loop;
+    const size_t per_loop_bytes = static_cast<size_t>(4) * 262144u * cfg.kv_cache_bytes_per_token(2);
+    cfg.fill_runtime_profile(p_per_loop, per_loop_bytes, 2.35, "Apple M5 Max", 98304.0, true, 32, false);
+    EXPECT_EQ(p_per_loop.gpu_name, std::string("Apple M5 Max"));
+    EXPECT_EQ(p_per_loop.weight_format, std::string("NVFP4+MXFP8"));
+    EXPECT_EQ(p_per_loop.kv_format, std::string("BF16 (per_loop)"));
+    EXPECT_TRUE(std::fabs(p_per_loop.kv_compression_ratio - 1.0) < 1e-6);
+    EXPECT_TRUE(std::fabs(p_per_loop.kv_bytes_per_token - 49152.0) < 1e-6);
+    EXPECT_TRUE(std::fabs(p_per_loop.kv_total_mib - 49152.0) < 1e-3);
+    EXPECT_TRUE(std::fabs(p_per_loop.model_load_s - 2.35) < 1e-6);
+    EXPECT_TRUE(std::fabs(p_per_loop.vram_total_mib - 98304.0) < 1e-6);
+    EXPECT_TRUE(p_per_loop.unified_memory);
+    EXPECT_EQ(p_per_loop.prefix_snapshots, 32);
+
+    cfg.has_per_tensor_quantization = false;
+    cfg.kv_cache_mode = ink::Dory2KvCacheMode::LastLoop;
+    ink::RuntimeProfile p_last_loop;
+    const size_t last_loop_bytes = static_cast<size_t>(4) * 262144u * cfg.kv_cache_bytes_per_token(2);
+    cfg.fill_runtime_profile(p_last_loop, last_loop_bytes, 1.8, "NVIDIA GB10", 122880.0, true, 32, false);
+    EXPECT_EQ(p_last_loop.weight_format, std::string("BF16"));
+    EXPECT_EQ(p_last_loop.kv_format, std::string("BF16 (last_loop)"));
+    EXPECT_TRUE(std::fabs(p_last_loop.kv_compression_ratio - 1.0) < 1e-6);
+    EXPECT_TRUE(std::fabs(p_last_loop.kv_bytes_per_token - 24576.0) < 1e-6);
+    EXPECT_TRUE(std::fabs(p_last_loop.kv_total_mib - 24576.0) < 1e-3);
+
+    cfg.has_per_tensor_quantization = true;
+    ink::RuntimeProfile p_fp8;
+    const size_t fp8_bytes = static_cast<size_t>(4) * 262144u * 6u * 2u * 8u * (128u + 2u);
+    cfg.fill_runtime_profile(p_fp8, fp8_bytes, 1.9, "Apple M4", 12288.0, true, 32, true);
+    EXPECT_EQ(p_fp8.kv_format, std::string("FP8 (last_loop)"));
+    EXPECT_TRUE(std::fabs(p_fp8.kv_bytes_per_token - 12480.0) < 1e-6);
+    EXPECT_TRUE(std::fabs(p_fp8.kv_compression_ratio - (256.0 / 130.0)) < 1e-6);
+
+    struct MockDory2ProfiledModel {
+        ink::Dory2Config c;
+        size_t kv_bytes = 0;
+        void fill_runtime_profile(ink::RuntimeProfile& p) const {
+            c.fill_runtime_profile(p, kv_bytes, 1.42, "Apple M5 Max", 98304.0, true, 32, false);
+        }
+    };
+    MockDory2ProfiledModel mock{cfg, last_loop_bytes};
+    ink::RuntimeProfile collected = ink::collect_runtime_profile(mock);
+    EXPECT_EQ(collected.gpu_name, std::string("Apple M5 Max"));
+    EXPECT_EQ(collected.weight_format, std::string("NVFP4+MXFP8"));
+    EXPECT_TRUE(!collected.cpu_isa.empty());
+
+    ink::ServerMetrics metrics("Dory2.0-4B", "metal", 4, 262144, false, false);
+    metrics.set_runtime_profile(collected);
+    auto st = json::parse(metrics.format_status_json());
+    EXPECT_TRUE(st["runtime_profile"]["available"].as_bool(false));
+    EXPECT_EQ(st["runtime_profile"]["gpu_name"].as_str(), std::string("Apple M5 Max"));
+    EXPECT_EQ(st["runtime_profile"]["weight_format"].as_str(), std::string("NVFP4+MXFP8"));
+    EXPECT_EQ(st["runtime_profile"]["kv_format"].as_str(), std::string("BF16 (last_loop)"));
+    EXPECT_TRUE(std::fabs(st["runtime_profile"]["kv_compression_ratio"].as_double(0.0) - 1.0) < 1e-6);
+    EXPECT_TRUE(std::fabs(st["runtime_profile"]["model_load_s"].as_double(0.0) - 1.42) < 1e-6);
+}

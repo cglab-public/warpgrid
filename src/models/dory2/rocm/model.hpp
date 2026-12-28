@@ -2,6 +2,7 @@
 #include "elastic_decode.hpp"
 #include "model_backend.hpp"
 #include "models/dory2/config.hpp"
+#include "runtime_profile.hpp"
 #include <cstdint>
 #include <memory>
 #include <random>
@@ -31,6 +32,7 @@ public:
     void set_slot_num_loops(int slot_id, int num_loops) override;
 
     void load(const std::string& model_path, int max_seq = 262144, int max_chunk = 512, int n_slots = 4) override;
+    void fill_runtime_profile(RuntimeProfile& p) const;
     void reset_cache(int slot_id = 0) override;
     void save_boundary_snapshot(int slot_id, int snap_id) override;
     void restore_boundary_snapshot(int slot_id, int snap_id) override;

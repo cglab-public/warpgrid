@@ -1,6 +1,7 @@
 #pragma once
 #include "json.hpp"
 #include "model_config_loader.hpp"
+#include "runtime_profile.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -158,6 +159,33 @@ struct Dory2Config {
         return static_cast<size_t>(num_full_attn_caches()) * 2u *
                static_cast<size_t>(num_key_value_heads) *
                static_cast<size_t>(head_dim) * kv_bytes_per_elem;
+    }
+
+    void fill_runtime_profile(RuntimeProfile& p,
+                              size_t kv_bytes_total,
+                              double load_seconds,
+                              const std::string& gpu_name,
+                              double vram_total_mib,
+                              bool unified_memory,
+                              int prefix_snapshots,
+                              bool kv_fp8 = false) const {
+        const char* mode_tag = (kv_cache_mode == Dory2KvCacheMode::LastLoop) ? "last_loop" : "per_loop";
+        const double bf16_bpt = static_cast<double>(kv_cache_bytes_per_token(2));
+        const double actual_bpt = kv_fp8
+            ? (static_cast<double>(num_full_attn_caches()) * 2.0 *
+               static_cast<double>(num_key_value_heads) *
+               (static_cast<double>(head_dim) + 2.0))
+            : bf16_bpt;
+        p.kv_format = std::string(kv_fp8 ? "FP8 (" : "BF16 (") + mode_tag + ")";
+        p.kv_bytes_per_token = actual_bpt;
+        p.kv_compression_ratio = (actual_bpt > 0.0) ? (bf16_bpt / actual_bpt) : 1.0;
+        p.kv_total_mib = static_cast<double>(kv_bytes_total) / (1024.0 * 1024.0);
+        p.weight_format = has_per_tensor_quantization ? "NVFP4+MXFP8" : "BF16";
+        p.model_load_s = load_seconds;
+        p.gpu_name = gpu_name;
+        p.vram_total_mib = vram_total_mib;
+        p.unified_memory = unified_memory;
+        p.prefix_snapshots = prefix_snapshots;
     }
 
     Dory2WeightFormat weight_format_for(const std::string& tensor_name) const {

@@ -241,6 +241,10 @@ struct Dory2Model::Impl {
     std::vector<HipSnapshot> snapshots;
     size_t conv_state_bytes = 0;
     size_t ssm_state_bytes = 0;
+    size_t kv_bytes_total = 0;
+    std::string gpu_name;
+    double vram_total_mib = 0.0;
+    bool unified_memory = false;
 
     int32_t* ids_buf = nullptr;
     int32_t* out_id_buf = nullptr;
@@ -415,6 +419,15 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     num_snapshots = 0;
 
     hip_check(hipStreamCreate(&impl->stream), "hipStreamCreate");
+    {
+        int dev = 0;
+        hipDeviceProp_t prop{};
+        if (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+            impl->gpu_name = prop.name;
+            impl->vram_total_mib = static_cast<double>(prop.totalGlobalMem) / (1024.0 * 1024.0);
+            impl->unified_memory = (prop.integrated != 0);
+        }
+    }
     SafetensorsFile loader;
     loader.open_dir(model_path);
 
@@ -572,6 +585,7 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     const size_t kv_bytes = static_cast<size_t>(max_seq_len) * cfg.num_key_value_heads * cfg.head_dim * sizeof(hip_bfloat16);
     impl->conv_state_bytes = static_cast<size_t>(cfg.conv_dim()) * (cfg.linear_conv_kernel_dim - 1) * sizeof(hip_bfloat16);
     impl->ssm_state_bytes = static_cast<size_t>(cfg.linear_num_value_heads) * cfg.linear_value_head_dim * cfg.linear_key_head_dim * sizeof(float);
+    impl->kv_bytes_total = static_cast<size_t>(max_slots) * static_cast<size_t>(n_attn_c) * 2u * kv_bytes;
 
     impl->slots.resize(static_cast<size_t>(max_slots));
     for (int s = 0; s < max_slots; ++s) {
@@ -626,6 +640,14 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
             cfg.num_full_attn_caches(), cfg.num_linear_attn_caches(),
             max_slots, max_seq_len,
             cfg.has_per_tensor_quantization ? "nvfp4+mxfp8" : "bf16");
+}
+
+void Dory2Model::fill_runtime_profile(RuntimeProfile& p) const {
+    if (!impl) return;
+    cfg.fill_runtime_profile(
+        p, impl->kv_bytes_total, model_load_s,
+        impl->gpu_name, impl->vram_total_mib, impl->unified_memory,
+        num_snapshots);
 }
 
 void Dory2Model::reset_cache(int slot_id) {

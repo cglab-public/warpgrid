@@ -385,6 +385,10 @@ struct Dory2Model::Impl {
     id<MTLBuffer> verify_out_ids_buf = nil;
     size_t conv_state_bytes = 0;
     size_t ssm_state_bytes = 0;
+    size_t kv_bytes_total = 0;
+    std::string gpu_name;
+    double vram_total_mib = 0.0;
+    bool unified_memory = true;
     int last_verify_T = 0;
     int last_verify_K = 0;
 
@@ -1036,6 +1040,9 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         impl->device = MTLCreateSystemDefaultDevice();
         if (!impl->device) throw std::runtime_error("No Apple Metal device found");
         impl->queue = [impl->device newCommandQueue];
+        impl->gpu_name = impl->device.name.UTF8String ? impl->device.name.UTF8String : "";
+        impl->vram_total_mib = static_cast<double>([impl->device recommendedMaxWorkingSetSize]) / (1024.0 * 1024.0);
+        impl->unified_memory = true;
         NSError* err = nil;
 #ifdef WARPGRID_METAL_PRECOMPILED
         dispatch_data_t data = dispatch_data_create(kMetalLibBytes, kMetalLibLen, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
@@ -1254,6 +1261,7 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         const size_t ssm_bytes = static_cast<size_t>(cfg.linear_num_value_heads) * cfg.linear_value_head_dim * cfg.linear_key_head_dim * sizeof(float);
         impl->conv_state_bytes = conv_bytes;
         impl->ssm_state_bytes = ssm_bytes;
+        impl->kv_bytes_total = static_cast<size_t>(n_attn_c) * 2u * pool_kv_bytes;
 
         impl->k_pool.resize(static_cast<size_t>(n_attn_c));
         impl->v_pool.resize(static_cast<size_t>(n_attn_c));
@@ -1346,6 +1354,14 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
             cfg.num_full_attn_caches(), cfg.num_linear_attn_caches(),
             max_slots, max_seq_len,
             cfg.has_per_tensor_quantization ? "nvfp4+mxfp8" : "bf16");
+}
+
+void Dory2Model::fill_runtime_profile(RuntimeProfile& p) const {
+    if (!impl) return;
+    cfg.fill_runtime_profile(
+        p, impl->kv_bytes_total, model_load_s,
+        impl->gpu_name, impl->vram_total_mib, impl->unified_memory,
+        num_snapshots);
 }
 
 void Dory2Model::reset_cache(int slot_id) {
