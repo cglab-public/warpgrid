@@ -121,6 +121,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/pp_wan_scheduler.hpp"
 #include "../src/bf16x.hpp"
 #include "../src/ds_cold_moe.hpp"
+#include "../src/cuda/exl3_moe_det.hpp"
 #include "../src/ds_slot_state_format.hpp"
 #include "../src/csa2_paged_pool.hpp"
 #include "../src/csa2_indexer_tile.hpp"
@@ -46797,6 +46798,119 @@ int main(int argc, char** argv) {
         fs::remove_all(tmp_bad, ec);
     });
 #endif
+    run_test("exl3_moe_down_det_plan_and_reduce", []() {
+        auto p_dec = ink::cuda_exl3::plan_exl3_moe_down_det(
+            1u, 6u, 5120u, 2u, true, false, false, 256ull << 20);
+        EXPECT_TRUE(p_dec.use_det_partial);
+        EXPECT_TRUE(p_dec.direct_store);
+        EXPECT_EQ(p_dec.stride_rows, 7u);
+        EXPECT_EQ(p_dec.total_rows, 14u);
+        EXPECT_EQ(p_dec.elem_bytes, sizeof(float));
+        EXPECT_EQ(p_dec.need_bytes, (size_t)14u * 5120u * sizeof(float));
+
+        auto p_dec32 = ink::cuda_exl3::plan_exl3_moe_down_det(
+            32u, 6u, 5120u, 1u, true, false, false, 256ull << 20);
+        EXPECT_TRUE(p_dec32.use_det_partial);
+        EXPECT_EQ(p_dec32.stride_rows, 224u);
+        EXPECT_EQ(p_dec32.total_rows, 224u);
+
+        auto p_pre_bf16 = ink::cuda_exl3::plan_exl3_moe_down_det(
+            39u, 6u, 5120u, 1u, false, true, false, 256ull << 20);
+        EXPECT_TRUE(p_pre_bf16.use_det_partial);
+        EXPECT_TRUE(p_pre_bf16.direct_store);
+        EXPECT_EQ(p_pre_bf16.stride_rows, 234u);
+        EXPECT_EQ(p_pre_bf16.total_rows, 234u);
+        EXPECT_EQ(p_pre_bf16.elem_bytes, sizeof(uint16_t));
+        EXPECT_EQ(p_pre_bf16.need_bytes, (size_t)234u * 5120u * sizeof(uint16_t));
+
+        auto p_pre_tight = ink::cuda_exl3::plan_exl3_moe_down_det(
+            4096u, 6u, 5120u, 1u, false, true, false, 64ull << 20);
+        EXPECT_TRUE(!p_pre_tight.use_det_partial);
+        EXPECT_TRUE(!p_pre_tight.direct_store);
+
+        auto p_unred_sk1 = ink::cuda_exl3::plan_exl3_moe_down_det(
+            4u, 6u, 5120u, 1u, false, false, true, 256ull << 20);
+        EXPECT_TRUE(!p_unred_sk1.use_det_partial);
+        EXPECT_TRUE(!p_unred_sk1.direct_store);
+
+        auto p_unred_sk2 = ink::cuda_exl3::plan_exl3_moe_down_det(
+            1u, 6u, 5120u, 2u, false, false, true, 256ull << 20);
+        EXPECT_TRUE(p_unred_sk2.use_det_partial);
+        EXPECT_EQ(p_unred_sk2.stride_rows, 6u);
+        EXPECT_EQ(p_unred_sk2.total_rows, 12u);
+
+        const uint32_t T = 2u, top_k = 6u, N = 8u, sk = 2u, e_start = 10u, e_count = 10u;
+        const uint32_t stride_rows = T * top_k + T;
+        std::vector<int32_t> topk_ids = {
+            10, 25, 11, -1, 15, 19,
+            12, 13, 0,  14, 18, 20
+        };
+        std::vector<float> partial_a((size_t)sk * stride_rows * N, 999.0f);
+        std::vector<float> partial_b((size_t)sk * stride_rows * N, -777.0f);
+        auto fill_partial = [&](std::vector<float>& p, const std::vector<uint32_t>& order) {
+            for (uint32_t idx : order) {
+                uint32_t s = idx / stride_rows;
+                uint32_t row = idx % stride_rows;
+                bool is_shexp = (row >= T * top_k);
+                if (!is_shexp) {
+                    int32_t e = topk_ids[row];
+                    if (e < (int32_t)e_start || e >= (int32_t)(e_start + e_count)) continue;
+                }
+                for (uint32_t c = 0; c < N; ++c) {
+                    float val = (float)((int)(row * 7u + s * 3u + c) - 19) * 0.1234567f;
+                    p[((size_t)s * stride_rows + row) * N + c] = val;
+                }
+            }
+        };
+        std::vector<uint32_t> fwd_order(sk * stride_rows);
+        std::vector<uint32_t> rev_order(sk * stride_rows);
+        for (uint32_t i = 0; i < sk * stride_rows; ++i) {
+            fwd_order[i] = i;
+            rev_order[i] = sk * stride_rows - 1u - i;
+        }
+        fill_partial(partial_a, fwd_order);
+        fill_partial(partial_b, rev_order);
+
+        std::vector<float> out_a(T * N, 0.25f);
+        std::vector<float> out_b(T * N, 0.25f);
+        ink::cuda_exl3::exl3_moe_down_reduce_f32_ref(
+            partial_a.data(), topk_ids.data(), out_a.data(), T, top_k, N, e_start, e_count, sk, stride_rows, true);
+        ink::cuda_exl3::exl3_moe_down_reduce_f32_ref(
+            partial_b.data(), topk_ids.data(), out_b.data(), T, top_k, N, e_start, e_count, sk, stride_rows, true);
+        for (size_t i = 0; i < out_a.size(); ++i) {
+            uint32_t ba = 0, bb = 0;
+            std::memcpy(&ba, &out_a[i], 4);
+            std::memcpy(&bb, &out_b[i], 4);
+            EXPECT_EQ(ba, bb);
+        }
+
+        auto to_bf16 = [](float f) -> uint16_t {
+            uint32_t x = 0u;
+            std::memcpy(&x, &f, 4);
+            return (uint16_t)((x + 0x7FFFu + ((x >> 16) & 1u)) >> 16);
+        };
+        std::vector<uint16_t> partial_bf16_a((size_t)T * top_k * N, 0x7FC0u);
+        std::vector<uint16_t> partial_bf16_b((size_t)T * top_k * N, 0x7FC0u);
+        for (uint32_t sl = 0; sl < T * top_k; ++sl) {
+            int32_t e = topk_ids[sl];
+            if (e < (int32_t)e_start || e >= (int32_t)(e_start + e_count)) continue;
+            for (uint32_t c = 0; c < N; ++c) {
+                float val = (float)((int)(sl * 5u + c) - 11) * 0.03125f;
+                uint16_t b = to_bf16(val);
+                partial_bf16_a[sl * N + c] = b;
+                partial_bf16_b[sl * N + c] = b;
+            }
+        }
+        std::vector<uint16_t> out_bf16_a(T * N, to_bf16(0.5f));
+        std::vector<uint16_t> out_bf16_b(T * N, to_bf16(0.5f));
+        ink::cuda_exl3::exl3_moe_down_reduce_bf16_ref(
+            partial_bf16_a.data(), topk_ids.data(), out_bf16_a.data(), T, top_k, N, e_start, e_count);
+        ink::cuda_exl3::exl3_moe_down_reduce_bf16_ref(
+            partial_bf16_b.data(), topk_ids.data(), out_bf16_b.data(), T, top_k, N, e_start, e_count);
+        for (size_t i = 0; i < out_bf16_a.size(); ++i) {
+            EXPECT_EQ(out_bf16_a[i], out_bf16_b[i]);
+        }
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
