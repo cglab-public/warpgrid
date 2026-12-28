@@ -1,5 +1,5 @@
 static void test_chat_template_registry_completeness() {
-    static_assert(ink::kChatTemplateCount == 11, "expected 11 chat templates");
+    static_assert(ink::kChatTemplateCount == 12, "expected 12 chat templates");
     std::vector<std::string> names;
     for (size_t i = 0; i < ink::kChatTemplateCount; ++i) {
         const auto tpl = static_cast<ink::ChatTemplate>(i);
@@ -106,13 +106,21 @@ static void test_chat_template_registry_family_flags() {
     const auto& mistral5 = ink::chat_template_spec(ink::ChatTemplate::Mistral5);
     EXPECT_TRUE(mistral5.think_tag_policy == ink::ThinkTagPolicy::Always);
     EXPECT_TRUE(mistral5.tool_call_format == ink::ToolCallFormat::Mistral5Args);
+
+    const auto& dory2 = ink::chat_template_spec(ink::ChatTemplate::Dory2);
+    EXPECT_EQ(std::string(dory2.name), std::string("dory2"));
+    EXPECT_TRUE(dory2.pretok_policy == ink::PreTokPolicy::Qwen4Legacy);
+    EXPECT_TRUE(dory2.think_tag_policy == ink::ThinkTagPolicy::Always);
+    EXPECT_TRUE(dory2.prompt_think_open_policy == ink::PromptThinkOpenPolicy::WhitespaceAfterThink);
+    EXPECT_TRUE(dory2.tool_call_format == ink::ToolCallFormat::Qwen4Xml);
+    EXPECT_EQ(std::string(dory2.tool_response_token), std::string("<tool_response>"));
 }
 
 static void test_chat_template_registry_set_template_and_predicates() {
     std::vector<std::string> vocab = {
         "a", " ", "\n", "thought",
         "<|im_start|>", "<|im_end|>", "<|endoftext|>",
-        "<think>", "</think>", "<tool_call>", "</tool_call>",
+        "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>",
         "<|image_pad|>",
         "<ctrl0>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>", "<ctrl100>", "<eos>",
         "<bos>", "<|turn>", "<turn|>", "<|channel>", "<channel|>",
@@ -152,6 +160,19 @@ static void test_chat_template_registry_set_template_and_predicates() {
     EXPECT_TRUE(tok.uses_think_tags());
     EXPECT_TRUE(tok.prompt_opens_thinking({tok.thinking_id}));
     EXPECT_TRUE(!tok.prompt_opens_thinking({tok.thinking_id, 2}));
+
+    tok.set_chat_template(ink::ChatTemplate::Dory2);
+    EXPECT_TRUE(tok.uses_think_tags());
+    EXPECT_EQ(tok.eos_id, tok.find_special_or_vocab("<|im_end|>", -1));
+    EXPECT_EQ(tok.eos_alt_id, tok.find_special_or_vocab("</s>", -1));
+    EXPECT_EQ(tok.thinking_id, tok.find_special_or_vocab("<think>", -1));
+    EXPECT_EQ(tok.thinking_end_id, tok.find_special_or_vocab("</think>", -1));
+    EXPECT_EQ(tok.invoke_tool_id, tok.find_special_or_vocab("<tool_call>", -1));
+    EXPECT_EQ(tok.tool_call_end_id, tok.find_special_or_vocab("</tool_call>", -1));
+    EXPECT_EQ(tok.tool_response_id, tok.find_special_or_vocab("<tool_response>", -1));
+    EXPECT_TRUE(tok.prompt_opens_thinking({tok.thinking_id}));
+    EXPECT_TRUE(tok.prompt_opens_thinking({tok.thinking_id, 2}));
+    EXPECT_TRUE(!tok.prompt_opens_thinking({tok.thinking_id, tok.thinking_end_id}));
 
     tok.set_chat_template(ink::ChatTemplate::Ergo);
     EXPECT_TRUE(tok.is_spm_bpe());
@@ -218,6 +239,13 @@ static void test_chat_template_registry_tool_call_roundtrip() {
     EXPECT_TRUE(tok.parse_tool_call("<function=search>\n<parameter=q>\nhello\n</parameter>\n</function>", fname, fargs));
     EXPECT_EQ(fname, std::string("search"));
     EXPECT_EQ(json::parse(fargs)["q"].as_str(), std::string("hello"));
+
+    tok.set_chat_template(ink::ChatTemplate::Dory2);
+    EXPECT_TRUE(tok.parse_tool_call("<function=get_weather>\n<parameter=city>\nNYC\n</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>", fname, fargs));
+    EXPECT_EQ(fname, std::string("get_weather"));
+    auto d2_args = json::parse(fargs);
+    EXPECT_EQ(d2_args["city"].as_str(), std::string("NYC"));
+    EXPECT_EQ(d2_args["unit"].as_str(), std::string("celsius"));
 
     tok.set_chat_template(ink::ChatTemplate::Gemma4);
     EXPECT_TRUE(tok.parse_tool_call("call:lookup{id:42,name:<|\"|>alpha<|\"|>}", fname, fargs));

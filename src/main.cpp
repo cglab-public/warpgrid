@@ -3683,7 +3683,7 @@ int main(int argc, char** argv) {
             if (served_name == "Inkling-2-Mini") served_name = "Dory2.0-4B";
             ink::Tokenizer tok;
             tok.load(model_dir + "/tokenizer.json");
-            tok.set_chat_template(ink::Tokenizer::ChatTemplate::Qwen4);
+            tok.set_chat_template(ink::Tokenizer::ChatTemplate::Dory2);
             ink::Dory2Model dmodel;
             dmodel.default_loops_override = dory2_num_loops;
             dmodel.kv_mode_override = dory2_kv_mode;

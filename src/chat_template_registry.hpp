@@ -22,7 +22,8 @@ enum class ChatTemplate : uint8_t {
     Gemma4,
     MuseGlimmer,
     Mistral5,
-    Hy4Flash
+    Hy4Flash,
+    Dory2
 };
 
 enum class PreTokPolicy : uint8_t {
@@ -61,7 +62,7 @@ enum class ResponseFormatPolicy : uint8_t {
 };
 
 inline constexpr int32_t kKeepExistingTokenId = -2;
-inline constexpr size_t kChatTemplateCount = 11;
+inline constexpr size_t kChatTemplateCount = 12;
 inline constexpr size_t kChatFormatCount = 2;
 
 struct ChatTemplateSpec {
@@ -672,6 +673,56 @@ inline constexpr std::array<ChatTemplateSpec, kChatTemplateCount> kChatTemplateS
         -1,
         "<\xEF\xBD\x9Chy_start:opensource\xEF\xBD\x9C>",
         "<\xEF\xBD\x9Chy_end:opensource\xEF\xBD\x9C>",
+        nullptr,
+        -1,
+        nullptr,
+        -1,
+        nullptr,
+        -1,
+        {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr}
+    },
+    {
+        ChatTemplate::Dory2,
+        "dory2",
+        PreTokPolicy::Qwen4Legacy,
+        false,
+        ThinkTagPolicy::Always,
+        PromptThinkOpenPolicy::WhitespaceAfterThink,
+        false,
+        0,
+        ToolCallFormat::Qwen4Xml,
+        false,
+        false,
+        false,
+        ResponseFormatPolicy::None,
+        true,
+        true,
+        false,
+        false,
+        false,
+        nullptr,
+        -1,
+        "<|im_end|>",
+        11,
+        "</s>",
+        nullptr,
+        -1,
+        "<think>",
+        -1,
+        "</think>",
+        -1,
+        "<tool_call>",
+        -1,
+        "</tool_call>",
+        -1,
+        nullptr,
+        nullptr,
+        "<tool_response>",
+        -1,
+        nullptr,
+        kKeepExistingTokenId,
+        "<|im_start|>",
+        "<|im_end|>",
         nullptr,
         -1,
         nullptr,

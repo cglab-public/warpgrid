@@ -2364,6 +2364,310 @@ public:
         return segs;
     }
 
+    static std::vector<ChatSegment> render_dory2_chat_segments(const json::Value& req) {
+        std::vector<ChatSegment> segs;
+        auto emit_special = [&](const std::string& s) {
+            if (!s.empty()) segs.push_back({s, true});
+        };
+        auto emit_literal = [&](const std::string& s) {
+            if (!s.empty()) segs.push_back({s, false});
+        };
+        auto trim_ws = [](const std::string& s) -> std::string {
+            size_t a = 0;
+            while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n' || s[a] == '\v' || s[a] == '\f')) ++a;
+            size_t b = s.size();
+            while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n' || s[b - 1] == '\v' || s[b - 1] == '\f')) --b;
+            return s.substr(a, b - a);
+        };
+        auto jinja_str = [](const json::Value& v) -> std::string {
+            if (v.is_string()) return v.as_str();
+            if (v.is_bool()) return v.b ? "True" : "False";
+            if (v.is_null()) return "None";
+            return json::dump_in_source_order(v);
+        };
+        auto render_extra_keys = [&](const json::Value& obj, std::initializer_list<const char*> handled) -> std::string {
+            if (!obj.is_object()) return "";
+            std::string out;
+            for (const auto* kv : json::members_in_source_order(obj)) {
+                bool skip = false;
+                for (const char* h : handled) {
+                    if (kv->first == h) {
+                        skip = true;
+                        break;
+                    }
+                }
+                if (skip) continue;
+                const std::string val = (kv->second.is_object() || kv->second.is_array())
+                    ? json::dump_in_source_order(kv->second)
+                    : jinja_str(kv->second);
+                out += "\n<" + kv->first + ">" + val + "</" + kv->first + ">";
+            }
+            return out;
+        };
+        auto emit_with_think_tags = [&](const std::string& s) {
+            size_t pos = 0;
+            while (pos < s.size()) {
+                size_t p_open = s.find("<think>", pos);
+                size_t p_close = s.find("</think>", pos);
+                size_t next = std::min(p_open, p_close);
+                if (next == std::string::npos) {
+                    emit_literal(s.substr(pos));
+                    break;
+                }
+                if (next > pos) emit_literal(s.substr(pos, next - pos));
+                if (next == p_open) {
+                    emit_special("<think>");
+                    pos = next + 7;
+                } else {
+                    emit_special("</think>");
+                    pos = next + 8;
+                }
+            }
+        };
+
+        bool enable_thinking = true;
+        bool medium_effort = false;
+        bool truncate_history_thinking = true;
+        if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
+            const std::string& re = req["reasoning_effort"].as_str();
+            if (re == "none" || re == "off") enable_thinking = false;
+            else if (re == "medium") medium_effort = true;
+        }
+        if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
+            const auto& ctk = req["chat_template_kwargs"];
+            if (ctk.contains("reasoning_effort") && ctk["reasoning_effort"].is_string()) {
+                const std::string& re = ctk["reasoning_effort"].as_str();
+                if (re == "none" || re == "off") {
+                    enable_thinking = false;
+                    medium_effort = false;
+                } else if (re == "medium") {
+                    enable_thinking = true;
+                    medium_effort = true;
+                } else {
+                    enable_thinking = true;
+                    medium_effort = false;
+                }
+            }
+            if (ctk.contains("enable_thinking") && ctk["enable_thinking"].is_bool()) {
+                enable_thinking = ctk["enable_thinking"].as_bool(true);
+            }
+            if (ctk.contains("medium_effort") && ctk["medium_effort"].is_bool()) {
+                medium_effort = ctk["medium_effort"].as_bool(false);
+            }
+            if (ctk.contains("truncate_history_thinking") && ctk["truncate_history_thinking"].is_bool()) {
+                truncate_history_thinking = ctk["truncate_history_thinking"].as_bool(true);
+            }
+        }
+
+        const auto& msgs = req["messages"];
+        size_t start_mi = 0;
+        std::string system_message;
+        if (msgs.is_array() && !msgs.arr.empty()) {
+            const std::string& r0 = msgs.arr[0]["role"].as_str();
+            if (r0 == "system" || r0 == "developer") {
+                system_message = msgs.arr[0].contains("content") ? chat_extract_text(msgs.arr[0]["content"]) : "";
+                start_mi = 1;
+            }
+        }
+
+        int last_user_idx = -1;
+        if (msgs.is_array()) {
+            for (size_t mi = start_mi; mi < msgs.arr.size(); ++mi) {
+                if (msgs.arr[mi]["role"].as_str() == "user") {
+                    last_user_idx = static_cast<int>(mi - start_mi);
+                }
+            }
+        }
+
+        const bool has_tools = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        emit_special("<|im_start|>system\n");
+        if (!system_message.empty()) {
+            emit_literal(system_message);
+        }
+        if (has_tools) {
+            std::string tools_block;
+            if (!system_message.empty()) tools_block += "\n\n";
+            tools_block += "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+            for (const auto& t : req["tools"].arr) {
+                const auto& fn = (t.contains("function") && t["function"].is_object()) ? t["function"] : t;
+                const std::string fname = (fn.contains("name") && fn["name"].is_string()) ? fn["name"].as_str() : "";
+                tools_block += "\n<function>\n<name>" + fname + "</name>";
+                if (fn.contains("description") && fn["description"].is_string()) {
+                    tools_block += "\n<description>" + trim_ws(fn["description"].as_str()) + "</description>";
+                }
+                tools_block += "\n<parameters>";
+                if (fn.contains("parameters") && fn["parameters"].is_object()) {
+                    const auto& params = fn["parameters"];
+                    if (params.contains("properties") && params["properties"].is_object()) {
+                        for (const auto* pkv : json::members_in_source_order(params["properties"])) {
+                            const auto& pf = pkv->second;
+                            tools_block += "\n<parameter>\n<name>" + pkv->first + "</name>";
+                            if (pf.is_object()) {
+                                if (pf.contains("type")) {
+                                    tools_block += "\n<type>" + jinja_str(pf["type"]) + "</type>";
+                                }
+                                if (pf.contains("description") && pf["description"].is_string()) {
+                                    tools_block += "\n<description>" + trim_ws(pf["description"].as_str()) + "</description>";
+                                }
+                                if (pf.contains("enum")) {
+                                    tools_block += "\n<enum>" + json::dump_in_source_order(pf["enum"]) + "</enum>";
+                                }
+                                tools_block += render_extra_keys(pf, {"name", "type", "description", "enum"});
+                            }
+                            tools_block += "\n</parameter>";
+                        }
+                    }
+                    tools_block += render_extra_keys(params, {"type", "properties", "required"});
+                    if (params.contains("required")) {
+                        tools_block += "\n<required>" + json::dump_in_source_order(params["required"]) + "</required>";
+                    }
+                }
+                tools_block += "\n</parameters>";
+                tools_block += render_extra_keys(fn, {"type", "name", "description", "parameters"});
+                tools_block += "\n</function>";
+            }
+            tools_block += "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+                           "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+                           "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n"
+                           "</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+                           "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+                           "- Required parameters MUST be specified\n"
+                           "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+                           "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+                           "</IMPORTANT>";
+            emit_literal(tools_block);
+        }
+        emit_special("<|im_end|>\n");
+
+        if (msgs.is_array()) {
+            const size_t total = msgs.arr.size();
+            for (size_t mi = start_mi; mi < total; ++mi) {
+                const int loop_idx = static_cast<int>(mi - start_mi);
+                const auto& m = msgs.arr[mi];
+                std::string role = m["role"].as_str();
+                if (role == "developer") role = "system";
+
+                if (role == "assistant") {
+                    std::string content;
+                    const std::string raw_content = m.contains("content") ? chat_extract_text(m["content"]) : "";
+                    if (m.contains("reasoning_content") && m["reasoning_content"].is_string() &&
+                        !trim_ws(m["reasoning_content"].as_str()).empty()) {
+                        content = "<think>\n" + m["reasoning_content"].as_str() + "</think>" + raw_content;
+                    } else {
+                        content = raw_content;
+                        if (content.find("<think>") == std::string::npos && content.find("</think>") == std::string::npos) {
+                            content = "<think></think>" + content;
+                        }
+                    }
+
+                    const bool has_tool_calls = m.contains("tool_calls") && m["tool_calls"].is_array() && !m["tool_calls"].arr.empty();
+                    const bool include_content = !(truncate_history_thinking && loop_idx < last_user_idx);
+                    if (has_tool_calls) {
+                        emit_special("<|im_start|>assistant\n");
+                        if (!trim_ws(content).empty()) {
+                            if (include_content) {
+                                emit_with_think_tags(trim_ws(content) + "\n");
+                            } else {
+                                std::string c = content;
+                                size_t close_pos = c.rfind("</think>");
+                                if (close_pos != std::string::npos) {
+                                    c = c.substr(close_pos + 8);
+                                } else {
+                                    size_t open_pos = c.find("<think>");
+                                    if (open_pos != std::string::npos) {
+                                        c = c.substr(0, open_pos);
+                                    }
+                                }
+                                emit_special("<think></think>");
+                                emit_literal(c + "\n");
+                            }
+                        } else {
+                            emit_special("<think></think>");
+                        }
+                        for (const auto& tc : m["tool_calls"].arr) {
+                            const auto& fn = (tc.contains("function") && tc["function"].is_object()) ? tc["function"] : tc;
+                            const std::string fname = (fn.contains("name") && fn["name"].is_string()) ? fn["name"].as_str() : "";
+                            emit_special("<tool_call>\n");
+                            std::string body = "<function=" + fname + ">\n";
+                            if (fn.contains("arguments")) {
+                                json::Value parsed_args;
+                                const json::Value* args_ptr = nullptr;
+                                if (fn["arguments"].is_object()) {
+                                    args_ptr = &fn["arguments"];
+                                } else if (fn["arguments"].is_string() && !fn["arguments"].as_str().empty()) {
+                                    try {
+                                        parsed_args = json::parse(fn["arguments"].as_str());
+                                        if (parsed_args.is_object()) args_ptr = &parsed_args;
+                                    } catch (...) {}
+                                }
+                                if (args_ptr) {
+                                    for (const auto* kv : json::members_in_source_order(*args_ptr)) {
+                                        const std::string vstr = (kv->second.is_object() || kv->second.is_array())
+                                            ? json::dump_in_source_order(kv->second)
+                                            : jinja_str(kv->second);
+                                        body += "<parameter=" + kv->first + ">\n" + vstr + "\n</parameter>\n";
+                                    }
+                                }
+                            }
+                            body += "</function>\n";
+                            emit_literal(body);
+                            emit_special("</tool_call>\n");
+                        }
+                        emit_special("<|im_end|>\n");
+                    } else {
+                        emit_special("<|im_start|>assistant\n");
+                        if (include_content) {
+                            emit_with_think_tags(trim_ws(content));
+                        } else {
+                            std::string c = content;
+                            if (c.find("<think>") != std::string::npos) {
+                                size_t close_pos = c.rfind("</think>");
+                                if (close_pos != std::string::npos) {
+                                    c = "<think></think>" + c.substr(close_pos + 8);
+                                }
+                            }
+                            c = trim_ws(c);
+                            if (!c.empty()) emit_with_think_tags(c);
+                        }
+                        emit_special("<|im_end|>\n");
+                    }
+                } else if (role == "user" || role == "system") {
+                    const std::string content = m.contains("content") ? chat_extract_text(m["content"]) : "";
+                    emit_special("<|im_start|>" + role + "\n");
+                    if (role == "user" && loop_idx == last_user_idx && medium_effort) {
+                        emit_literal(content + "\n\n{reasoning effort: efficient}");
+                    } else {
+                        emit_literal(content);
+                    }
+                    emit_special("<|im_end|>\n");
+                } else if (role == "tool") {
+                    const std::string content = m.contains("content") ? chat_extract_text(m["content"]) : "";
+                    if (mi > start_mi && msgs.arr[mi - 1]["role"].as_str() != "tool") {
+                        emit_special("<|im_start|>user\n");
+                    }
+                    emit_special("<tool_response>\n");
+                    emit_literal(content);
+                    emit_special("\n</tool_response>\n");
+                    if (mi + 1 == total || msgs.arr[mi + 1]["role"].as_str() != "tool") {
+                        emit_special("<|im_end|>\n");
+                    }
+                } else {
+                    const std::string content = m.contains("content") ? chat_extract_text(m["content"]) : "";
+                    emit_special("<|im_start|>" + role + "\n");
+                    emit_literal(content);
+                    emit_special("<|im_end|>\n");
+                }
+            }
+        }
+
+        if (enable_thinking) {
+            emit_special("<|im_start|>assistant\n<think>\n");
+        } else {
+            emit_special("<|im_start|>assistant\n<think></think>");
+        }
+        return segs;
+    }
+
     static std::string chat_extract_text(const json::Value& v) {
         if (v.is_string()) return v.as_str();
         std::string out;
@@ -4170,6 +4474,7 @@ public:
             case ChatTemplate::MuseGlimmer: return render_muse_glimmer_segments(req, image_token_counts);
             case ChatTemplate::Mistral5: return render_mistral5_chat_segments(req);
             case ChatTemplate::Hy4Flash: return render_hy4_flash_segments(req, image_token_counts);
+            case ChatTemplate::Dory2: return render_dory2_chat_segments(req);
         }
         return render_chat_segments(req, image_token_counts);
     }
@@ -4634,7 +4939,7 @@ inline json::Value tool_call_parse_typed_value(const std::string& pkey, const st
     bool parsed_json = false;
     std::string trimmed = tool_call_trim_ws(pval);
     if (schema_string) {
-        if (schema_nullable && trimmed == "null") {
+        if (schema_nullable && (trimmed == "null" || trimmed == "None")) {
             jv = json::Value{json::Value::Null, false, 0, ""};
             parsed_json = true;
         }
@@ -4645,7 +4950,7 @@ inline json::Value tool_call_parse_typed_value(const std::string& pkey, const st
         } else if (trimmed == "false" || trimmed == "False" || trimmed == "FALSE") {
             jv = json::Value{json::Value::Bool, false, 0, ""};
             parsed_json = true;
-        } else if (trimmed == "null") {
+        } else if (trimmed == "null" || trimmed == "None") {
             jv = json::Value{json::Value::Null, false, 0, ""};
             parsed_json = true;
         } else if (!trimmed.empty() && (trimmed[0] == '{' || trimmed[0] == '[')) {

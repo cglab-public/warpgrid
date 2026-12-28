@@ -47578,6 +47578,207 @@ int main(int argc, char** argv) {
         }
         EXPECT_TRUE(ms[6] < ms[8]);
     });
+    run_test("dory2_chat_template_golden_exact", []() {
+        auto join_segs = [](const std::vector<ink::Tokenizer::ChatSegment>& segs) {
+            std::string out;
+            for (const auto& s : segs) out += s.text;
+            return out;
+        };
+
+        const auto req_plain = json::parse(R"({
+            "messages": [{"role": "user", "content": "Hello!"}]
+        })");
+        EXPECT_EQ(
+            join_segs(ink::Tokenizer::render_dory2_chat_segments(req_plain)),
+            std::string("<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHello!<|im_end|>\n<|im_start|>assistant\n<think>\n"));
+
+        const auto req_tools = json::parse(R"({
+            "messages": [
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Weather in NYC?"}
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "  Get weather for a city  ",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string", "description": "  City name  "},
+                            "days": {"type": "integer", "minimum": 1},
+                            "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                        },
+                        "required": ["city", "unit"],
+                        "additionalProperties": false
+                    },
+                    "strict": true
+                }
+            }]
+        })");
+        const std::string expected_tools =
+            "<|im_start|>system\nYou are helpful.\n\n# Tools\n\nYou have access to the following functions:\n\n"
+            "<tools>\n<function>\n<name>get_weather</name>\n<description>Get weather for a city</description>\n"
+            "<parameters>\n<parameter>\n<name>city</name>\n<type>string</type>\n<description>City name</description>\n</parameter>\n"
+            "<parameter>\n<name>days</name>\n<type>integer</type>\n<minimum>1</minimum>\n</parameter>\n"
+            "<parameter>\n<name>unit</name>\n<type>string</type>\n<enum>[\"celsius\", \"fahrenheit\"]</enum>\n</parameter>\n"
+            "<additionalProperties>False</additionalProperties>\n<required>[\"city\", \"unit\"]</required>\n</parameters>\n"
+            "<strict>True</strict>\n</function>\n</tools>\n\n"
+            "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+            "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+            "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n"
+            "</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+            "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+            "- Required parameters MUST be specified\n"
+            "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+            "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+            "</IMPORTANT><|im_end|>\n<|im_start|>user\nWeather in NYC?<|im_end|>\n<|im_start|>assistant\n<think>\n";
+        EXPECT_EQ(join_segs(ink::Tokenizer::render_dory2_chat_segments(req_tools)), expected_tools);
+
+        const auto req_multiturn = json::parse(R"({
+            "messages": [
+                {"role": "system", "content": "Sys"},
+                {"role": "user", "content": "Check NYC and SF"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "I should call get_weather twice.",
+                    "content": "Checking both cities.",
+                    "tool_calls": [
+                        {"function": {"name": "get_weather", "arguments": "{\"city\": \"NYC\", \"unit\": \"celsius\"}"}},
+                        {"function": {"name": "get_weather", "arguments": {"city": "SF", "tags": ["a", "b"], "count": 2}}}
+                    ]
+                },
+                {"role": "tool", "content": "NYC: 20C"},
+                {"role": "tool", "content": "SF: 15C"},
+                {"role": "assistant", "reasoning_content": "Got both.", "content": "NYC is 20C and SF is 15C."},
+                {"role": "user", "content": "Which is warmer?"}
+            ]
+        })");
+        const std::string expected_multiturn =
+            "<|im_start|>system\nSys<|im_end|>\n"
+            "<|im_start|>user\nCheck NYC and SF<|im_end|>\n"
+            "<|im_start|>assistant\n<think></think>Checking both cities.\n"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nNYC\n</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n</tool_call>\n"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nSF\n</parameter>\n<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n<parameter=count>\n2\n</parameter>\n</function>\n</tool_call>\n"
+            "<|im_end|>\n"
+            "<|im_start|>user\n<tool_response>\nNYC: 20C\n</tool_response>\n<tool_response>\nSF: 15C\n</tool_response>\n<|im_end|>\n"
+            "<|im_start|>assistant\n<think></think>NYC is 20C and SF is 15C.<|im_end|>\n"
+            "<|im_start|>user\nWhich is warmer?<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n";
+        EXPECT_EQ(join_segs(ink::Tokenizer::render_dory2_chat_segments(req_multiturn)), expected_multiturn);
+
+        const auto req_tool_tail = json::parse(R"({
+            "messages": [
+                {"role": "user", "content": "Check NYC"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Need weather.",
+                    "content": "",
+                    "tool_calls": [
+                        {"function": {"name": "get_weather", "arguments": {"city": "NYC"}}}
+                    ]
+                },
+                {"role": "tool", "content": "NYC: 20C"},
+                {"role": "tool", "content": "NYC: sunny"}
+            ]
+        })");
+        const std::string expected_tool_tail =
+            "<|im_start|>system\n<|im_end|>\n"
+            "<|im_start|>user\nCheck NYC<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\nNeed weather.</think>\n"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nNYC\n</parameter>\n</function>\n</tool_call>\n"
+            "<|im_end|>\n"
+            "<|im_start|>user\n<tool_response>\nNYC: 20C\n</tool_response>\n<tool_response>\nNYC: sunny\n</tool_response>\n<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n";
+        EXPECT_EQ(join_segs(ink::Tokenizer::render_dory2_chat_segments(req_tool_tail)), expected_tool_tail);
+
+        auto req_untruncated = req_multiturn;
+        req_untruncated["chat_template_kwargs"]["truncate_history_thinking"] = json::Value{json::Value::Bool, false, 0, ""};
+        const std::string expected_untruncated =
+            "<|im_start|>system\nSys<|im_end|>\n"
+            "<|im_start|>user\nCheck NYC and SF<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\nI should call get_weather twice.</think>Checking both cities.\n"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nNYC\n</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n</tool_call>\n"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nSF\n</parameter>\n<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n<parameter=count>\n2\n</parameter>\n</function>\n</tool_call>\n"
+            "<|im_end|>\n"
+            "<|im_start|>user\n<tool_response>\nNYC: 20C\n</tool_response>\n<tool_response>\nSF: 15C\n</tool_response>\n<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\nGot both.</think>NYC is 20C and SF is 15C.<|im_end|>\n"
+            "<|im_start|>user\nWhich is warmer?<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n";
+        EXPECT_EQ(join_segs(ink::Tokenizer::render_dory2_chat_segments(req_untruncated)), expected_untruncated);
+
+        const auto req_no_think_med = json::parse(R"({
+            "messages": [
+                {"role": "user", "content": "First"},
+                {"role": "assistant", "content": "Reply"},
+                {"role": "user", "content": "Second"}
+            ],
+            "reasoning_effort": "medium",
+            "chat_template_kwargs": {"enable_thinking": false}
+        })");
+        const std::string expected_no_think_med =
+            "<|im_start|>system\n<|im_end|>\n"
+            "<|im_start|>user\nFirst<|im_end|>\n"
+            "<|im_start|>assistant\n<think></think>Reply<|im_end|>\n"
+            "<|im_start|>user\nSecond\n\n{reasoning effort: efficient}<|im_end|>\n"
+            "<|im_start|>assistant\n<think></think>";
+        EXPECT_EQ(join_segs(ink::Tokenizer::render_dory2_chat_segments(req_no_think_med)), expected_no_think_med);
+
+        const auto req_off = json::parse(R"({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "none"
+        })");
+        EXPECT_EQ(
+            join_segs(ink::Tokenizer::render_dory2_chat_segments(req_off)),
+            std::string("<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"));
+
+        const auto req_override_high = json::parse(R"({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"reasoning_effort": "high"}
+        })");
+        EXPECT_EQ(
+            join_segs(ink::Tokenizer::render_dory2_chat_segments(req_override_high)),
+            std::string("<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"));
+
+        const auto req_override_medium = json::parse(R"({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"reasoning_effort": "medium"}
+        })");
+        EXPECT_EQ(
+            join_segs(ink::Tokenizer::render_dory2_chat_segments(req_override_medium)),
+            std::string("<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi\n\n{reasoning effort: efficient}<|im_end|>\n<|im_start|>assistant\n<think>\n"));
+
+        ink::Tokenizer tok;
+        tok.set_chat_template(ink::ChatTemplate::Dory2);
+        EXPECT_EQ(join_segs(tok.render_segments_for_template(req_plain)),
+                  join_segs(ink::Tokenizer::render_dory2_chat_segments(req_plain)));
+
+        const auto nullable_tools = json::parse(R"([{
+            "type": "function",
+            "function": {
+                "name": "search",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": ["string", "null"]},
+                        "tag": {"type": "string"},
+                        "limit": {"type": ["integer", "null"]}
+                    }
+                }
+            }
+        }])");
+        std::string fname, fargs;
+        EXPECT_TRUE(tok.parse_tool_call(
+            "<function=search>\n<parameter=query>\nNone\n</parameter>\n<parameter=tag>\nNone\n</parameter>\n<parameter=limit>\nNone\n</parameter>\n</function>",
+            fname, fargs, &nullable_tools));
+        EXPECT_EQ(fname, std::string("search"));
+        const auto parsed_nullable = json::parse(fargs);
+        EXPECT_TRUE(parsed_nullable["query"].is_null());
+        EXPECT_EQ(parsed_nullable["tag"].as_str(), std::string("None"));
+        EXPECT_TRUE(parsed_nullable["limit"].is_null());
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
