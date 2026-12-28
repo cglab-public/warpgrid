@@ -4249,6 +4249,7 @@ struct MoeGroupScratch {
     int32_t* d_buf = nullptr;
     size_t cap_ints = 0;
     uint32_t last_tile_m_step = 64u;
+    bool last_has_tiles = false;
     bool last_out_act_fp8 = false;
     bool last_out_act_sorted = true;
     const void* last_out_act_ptr = nullptr;
@@ -8408,6 +8409,7 @@ void launch_exl3_router_topk_group_slots(const float* logits, const float* bias,
     int32_t* d_ae = d_na + 1;
     int32_t* d_off = d_ae + e_count;
     int32_t* d_sl = d_off + e_count + 1;
+    moe_group_scratch().last_has_tiles = false;
     k_exl3_router_topk_group_slots<<<1, 256, 0, stream>>>(
         logits, bias, out_ids, out_w, T, E, top_k, has_bias, route_scale,
         router_top_p, router_min_k, e_start, e_count, d_na, d_ae, d_off, d_sl, row_active);
@@ -8430,10 +8432,12 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
                                     const uint8_t* gate_exp_bits_x2,
                                     const uint64_t* gate_exp_offsets,
                                     const uint8_t* up_exp_bits_x2,
-                                    const uint64_t* up_exp_offsets) {
+                                    const uint64_t* up_exp_offsets,
+                                    bool allow_fp8_down_act) {
     if (out_act_is_f16_xh != nullptr) *out_act_is_f16_xh = false;
     moe_group_scratch().last_out_act_fp8 = false;
     moe_group_scratch().last_out_act_sorted = true;
+    moe_group_scratch().last_has_tiles = false;
     if (T == 0u || top_k == 0u || N == 0u || K == 0u || e_count == 0u) return;
     const bool any_mixed = (gate_exp_bits_x2 != nullptr || gate_exp_offsets != nullptr ||
                             up_exp_bits_x2 != nullptr || up_exp_offsets != nullptr);
@@ -8480,6 +8484,7 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
         int32_t* d_tm = d_ta + max_tiles_alloc;
         if (!reuse_group_meta || want_tiles) {
             moe_group_scratch().last_tile_m_step = tile_m_step;
+            moe_group_scratch().last_has_tiles = want_tiles;
             k_exl3_moe_group_slots<<<1, 256, 0, stream>>>(topk_ids, slots, e_start, e_count, d_na, d_ae, d_off, d_sl,
                                                           want_tiles ? d_nt : nullptr, want_tiles ? d_ta : nullptr, want_tiles ? d_tm : nullptr, tile_m_step);
         }
@@ -8500,7 +8505,7 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
             }
             dim3 grid(N_max / 128u, max_tiles, 1u);
             if (down_suh != nullptr && out_act_is_f16_xh != nullptr) {
-                const bool use_fp8_down_act = (clamp > 0.0f && clamp <= 12.0f);
+                const bool use_fp8_down_act = (allow_fp8_down_act && clamp > 0.0f && clamp <= 12.0f);
                 if (use_fp8_down_act) {
                     if (tile_m_step == 128u) {
                         dispatch_moe_gate_up_swiglu_fat_fp8<true, 128, 1, true>(
@@ -9709,6 +9714,7 @@ void launch_exl3_moe_w1_clamped_relu2(
     int32_t* d_ta = d_nt + 1;
     int32_t* d_tm = d_ta + max_tiles_alloc;
     moe_group_scratch().last_tile_m_step = tile_m_step;
+    moe_group_scratch().last_has_tiles = want_tiles;
     k_exl3_moe_group_slots<<<1, 256, 0, stream>>>(
         topk_ids, slots, e_start, e_count, d_na, d_ae, d_off, d_sl,
         want_tiles ? d_nt : nullptr, want_tiles ? d_ta : nullptr, want_tiles ? d_tm : nullptr, tile_m_step);
@@ -9886,8 +9892,13 @@ void launch_exl3_moe_down_accum(const float* act,
         uint32_t max_act = std::min<uint32_t>(slots, e_count);
         bool use_fp8_down_act = (act_is_f16_xh && moe_group_scratch().last_out_act_fp8 &&
                                  moe_group_scratch().last_out_act_ptr == act && moe_group_scratch().last_out_act_stream == stream);
-        uint32_t tile_m_step = (T > 32u && reuse_group_meta) ? moe_group_scratch().last_tile_m_step
-                                                             : ((T > 5120u && down_bits <= 8) ? 128u : 64u);
+        if (mixed && use_fp8_down_act) {
+            moe_group_scratch().last_out_act_fp8 = false;
+            throw std::runtime_error("EXL3 MoE mixed-bit down does not support FP8 down activations");
+        }
+        const bool missing_tiles = (!mixed && T > 32u && reuse_group_meta && !moe_group_scratch().last_has_tiles);
+        uint32_t tile_m_step = (T > 32u && reuse_group_meta && !missing_tiles) ? moe_group_scratch().last_tile_m_step
+                                                                               : ((T > 5120u && down_bits <= 8) ? 128u : 64u);
         bool rebuild_tiles_only = false;
         if (tile_m_step == 128u && down_bits > 8 && !use_fp8_down_act) {
             tile_m_step = 64u;
@@ -9910,10 +9921,12 @@ void launch_exl3_moe_down_accum(const float* act,
                                      !moe_group_scratch().last_out_act_sorted);
         if (!reuse_group_meta) {
             moe_group_scratch().last_tile_m_step = tile_m_step;
+            moe_group_scratch().last_has_tiles = (!mixed && T > 32u);
             k_exl3_moe_group_slots<<<1, 256, 0, stream>>>(topk_ids, slots, e_start, e_count, d_na, d_ae, d_off, d_sl,
                                                           (!mixed && T > 32u) ? d_nt : nullptr, (!mixed && T > 32u) ? d_ta : nullptr, (!mixed && T > 32u) ? d_tm : nullptr, tile_m_step);
-        } else if (rebuild_tiles_only && !mixed && act_is_sorted) {
+        } else if ((rebuild_tiles_only || missing_tiles) && !mixed && act_is_sorted) {
             moe_group_scratch().last_tile_m_step = tile_m_step;
+            moe_group_scratch().last_has_tiles = true;
             k_exl3_moe_rebuild_tiles<<<1, 1, 0, stream>>>(d_na, d_off, d_nt, d_ta, d_tm, tile_m_step);
         }
         if (mixed) {
@@ -10233,8 +10246,9 @@ void launch_exl3_moe_down_accum_bf16(const float* act,
     uint32_t max_act = std::min<uint32_t>(slots, e_count);
     bool use_fp8_down_act = (act_is_f16_xh && moe_group_scratch().last_out_act_fp8 &&
                              moe_group_scratch().last_out_act_ptr == act && moe_group_scratch().last_out_act_stream == stream);
-    uint32_t tile_m_step = reuse_group_meta ? moe_group_scratch().last_tile_m_step
-                                            : ((T > 5120u && down_bits <= 8) ? 128u : 64u);
+    const bool missing_tiles = (reuse_group_meta && !moe_group_scratch().last_has_tiles);
+    uint32_t tile_m_step = (reuse_group_meta && !missing_tiles) ? moe_group_scratch().last_tile_m_step
+                                                                : ((T > 5120u && down_bits <= 8) ? 128u : 64u);
     bool rebuild_tiles_only = false;
     if (tile_m_step == 128u && down_bits > 8 && !use_fp8_down_act) {
         tile_m_step = 64u;
@@ -10253,9 +10267,11 @@ void launch_exl3_moe_down_accum_bf16(const float* act,
     int32_t* d_tm = d_ta + max_tiles_alloc;
     if (!reuse_group_meta) {
         moe_group_scratch().last_tile_m_step = tile_m_step;
+        moe_group_scratch().last_has_tiles = true;
         k_exl3_moe_group_slots<<<1, 256, 0, stream>>>(topk_ids, slots, e_start, e_count, d_na, d_ae, d_off, d_sl, d_nt, d_ta, d_tm, tile_m_step);
-    } else if (rebuild_tiles_only) {
+    } else if (rebuild_tiles_only || missing_tiles) {
         moe_group_scratch().last_tile_m_step = tile_m_step;
+        moe_group_scratch().last_has_tiles = true;
         k_exl3_moe_rebuild_tiles<<<1, 1, 0, stream>>>(d_na, d_off, d_nt, d_ta, d_tm, tile_m_step);
     }
     const uint8_t* dbo = parity ? parity->down_trellis_odd : nullptr;

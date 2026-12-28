@@ -1482,6 +1482,28 @@ struct DeepSeekV41Model::Impl {
         return !reject;
     }
 
+    bool has_mixed_bit_exl3() const {
+        auto is_mixed_wb = [](const CudaWeightBuf& wb) {
+            return wb.is_exl3_mixed() || (wb.is_exl3() && wb.groups > 1u && wb.group_stride_bytes == 0u);
+        };
+        for (const auto& lw : layers) {
+            if (is_mixed_wb(lw.wo_a) ||
+                is_mixed_wb(lw.ffn_gate_exps) || is_mixed_wb(lw.ffn_up_exps) || is_mixed_wb(lw.ffn_down_exps) ||
+                is_mixed_wb(lw.ffn_gate_exps_odd) || is_mixed_wb(lw.ffn_up_exps_odd) || is_mixed_wb(lw.ffn_down_exps_odd)) {
+                return true;
+            }
+        }
+        if (dspark.loaded) {
+            for (const auto& dl : dspark.layers) {
+                if (is_mixed_wb(dl.wo_a) ||
+                    is_mixed_wb(dl.ffn_gate_exps) || is_mixed_wb(dl.ffn_up_exps) || is_mixed_wb(dl.ffn_down_exps)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     bool save_rank_cache(const std::string& cache_path,
                          const std::array<uint8_t, 32>& model_fp,
                          const std::array<uint8_t, 32>& rank_fp,
@@ -1492,6 +1514,10 @@ struct DeepSeekV41Model::Impl {
                          std::string& err,
                          uint64_t& out_bytes) {
         out_bytes = 0;
+        if (has_mixed_bit_exl3()) {
+            err = "rank cache does not yet support mixed-bit EXL3 tensors";
+            return false;
+        }
         uint32_t reserved_slots = std::max<uint32_t>(
             kRankCacheDefaultReservedSlots,
             static_cast<uint32_t>(cfg.num_hidden_layers) * 128u + 64u);
@@ -1551,6 +1577,10 @@ struct DeepSeekV41Model::Impl {
 
         auto save_wb = [&](const std::string& name, const CudaWeightBuf& wb) -> bool {
             if (!wb.ptr) return true;
+            if (wb.is_exl3_mixed() || (wb.is_exl3() && wb.groups > 1u && wb.group_stride_bytes == 0u)) {
+                err = "rank cache cannot serialize mixed-bit EXL3 tensor: " + name;
+                return false;
+            }
             size_t ptr_bytes = lookup_dev_nbytes(wb.ptr);
             if (ptr_bytes == 0u) {
                 if (wb.groups > 1u && wb.group_stride_bytes > 0u) {
@@ -1774,6 +1804,10 @@ struct DeepSeekV41Model::Impl {
             out_wb.e_count = e->e_count;
             out_wb.exl3_bits = e->exl3_bits;
             out_wb.exl3_n_major = (e->exl3_flags & 1u) != 0u;
+            if (out_wb.is_exl3() && out_wb.groups > 1u && out_wb.group_stride_bytes == 0u) {
+                err = "rank cache tensor is missing grouped EXL3 stride metadata: " + name;
+                return false;
+            }
 
             if (out_wb.is_exl3()) {
                 const RankCacheTensorEntry* esu = reader.find(name + ".suh");
@@ -3766,6 +3800,11 @@ struct DeepSeekV41Model::Impl {
         if (!lw.ffn_gate_exps.is_exl3() || !lw.ffn_up_exps.is_exl3() || !lw.ffn_down_exps.is_exl3()) return true;
         const auto& lp = cold_moe_plan.layers[(size_t)layer_idx];
         if (lp.n_cold == 0u || lp.n_hot == 0u) return true;
+        if (lw.ffn_gate_exps.is_exl3_mixed() || lw.ffn_up_exps.is_exl3_mixed() || lw.ffn_down_exps.is_exl3_mixed() ||
+            lw.ffn_gate_exps_odd.is_exl3_mixed() || lw.ffn_up_exps_odd.is_exl3_mixed() || lw.ffn_down_exps_odd.is_exl3_mixed()) {
+            err = "cold-moe offload (--cold-moe-pct) is not supported for mixed-bit EXL3 layers";
+            return false;
+        }
 
         const bool parity = lp.parity_split &&
                             lw.ffn_gate_exps_odd.ptr != nullptr &&
@@ -6672,38 +6711,43 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         }
 
         if (rank_cache_eligible && !rc_local_hit) {
-            uint64_t est_rc_bytes = static_cast<uint64_t>(impl_->total_alloc_nbytes()) + 4ull * 1024ull * 1024ull;
-            std::string pre_err;
-            auto pre_rc = impl_->cache_reclaimer.prepare_write(
-                rank_cache_dir, CacheArtifactKind::Wgrc,
-                static_cast<uint32_t>(tp_rank), rc_rank_fp_hex, est_rc_bytes, pre_err);
-            if (pre_rc.files_removed > 0) {
-                log_cache_reclaim_result("pre-write-wgrc", rank_cache_dir, pre_rc);
-            }
-            if (!pre_rc.space_satisfied) {
-                fprintf(stderr, "[warpgrid-rank-cache] WARN: rank %d/%d skipping cache write for %s (%s)\n",
-                        tp_rank, tp_size, rc_path.c_str(), pre_err.c_str());
+            if (impl_->has_mixed_bit_exl3()) {
+                fprintf(stderr, "[warpgrid-rank-cache] rank %d/%d skipping cache write for %s (mixed-bit EXL3 tensors are not yet cached)\n",
+                        tp_rank, tp_size, rc_path.c_str());
             } else {
-                const auto t_w0 = std::chrono::steady_clock::now();
-                std::string save_err;
-                uint64_t saved_bytes = 0;
-                if (impl_->save_rank_cache(rc_path, rc_model_fp, rc_rank_fp,
-                                           static_cast<uint32_t>(tp_size),
-                                           static_cast<uint32_t>(tp_rank),
-                                           rc_flags, cfg, save_err, saved_bytes)) {
-                    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_w0).count();
-                    double gib = static_cast<double>(saved_bytes) / (1024.0 * 1024.0 * 1024.0);
-                    fprintf(stderr, "[warpgrid-rank-cache] rank %d/%d wrote %.2f GiB to %s in %.2fs (%.2f GiB/s)\n",
-                            tp_rank, tp_size, gib, rc_path.c_str(), dt, dt > 0.0 ? gib / dt : 0.0);
-                    auto post_rc = impl_->cache_reclaimer.commit_artifact(
-                        rank_cache_dir, CacheArtifactKind::Wgrc,
-                        static_cast<uint32_t>(tp_rank), rc_rank_fp_hex, model_path);
-                    if (post_rc.files_removed > 0) {
-                        log_cache_reclaim_result("post-commit-wgrc", rank_cache_dir, post_rc);
-                    }
+                uint64_t est_rc_bytes = static_cast<uint64_t>(impl_->total_alloc_nbytes()) + 4ull * 1024ull * 1024ull;
+                std::string pre_err;
+                auto pre_rc = impl_->cache_reclaimer.prepare_write(
+                    rank_cache_dir, CacheArtifactKind::Wgrc,
+                    static_cast<uint32_t>(tp_rank), rc_rank_fp_hex, est_rc_bytes, pre_err);
+                if (pre_rc.files_removed > 0) {
+                    log_cache_reclaim_result("pre-write-wgrc", rank_cache_dir, pre_rc);
+                }
+                if (!pre_rc.space_satisfied) {
+                    fprintf(stderr, "[warpgrid-rank-cache] WARN: rank %d/%d skipping cache write for %s (%s)\n",
+                            tp_rank, tp_size, rc_path.c_str(), pre_err.c_str());
                 } else {
-                    fprintf(stderr, "[warpgrid-rank-cache] WARN: rank %d/%d failed to write cache %s (%s)\n",
-                            tp_rank, tp_size, rc_path.c_str(), save_err.c_str());
+                    const auto t_w0 = std::chrono::steady_clock::now();
+                    std::string save_err;
+                    uint64_t saved_bytes = 0;
+                    if (impl_->save_rank_cache(rc_path, rc_model_fp, rc_rank_fp,
+                                               static_cast<uint32_t>(tp_size),
+                                               static_cast<uint32_t>(tp_rank),
+                                               rc_flags, cfg, save_err, saved_bytes)) {
+                        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_w0).count();
+                        double gib = static_cast<double>(saved_bytes) / (1024.0 * 1024.0 * 1024.0);
+                        fprintf(stderr, "[warpgrid-rank-cache] rank %d/%d wrote %.2f GiB to %s in %.2fs (%.2f GiB/s)\n",
+                                tp_rank, tp_size, gib, rc_path.c_str(), dt, dt > 0.0 ? gib / dt : 0.0);
+                        auto post_rc = impl_->cache_reclaimer.commit_artifact(
+                            rank_cache_dir, CacheArtifactKind::Wgrc,
+                            static_cast<uint32_t>(tp_rank), rc_rank_fp_hex, model_path);
+                        if (post_rc.files_removed > 0) {
+                            log_cache_reclaim_result("post-commit-wgrc", rank_cache_dir, post_rc);
+                        }
+                    } else {
+                        fprintf(stderr, "[warpgrid-rank-cache] WARN: rank %d/%d failed to write cache %s (%s)\n",
+                                tp_rank, tp_size, rc_path.c_str(), save_err.c_str());
+                    }
                 }
             }
         }
@@ -9046,7 +9090,9 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                     bool fused_router_grp = (!cold_active && T <= 32 && top_k_u > 0u && top_k_u <= 16u &&
                                              cfg.n_routed_experts <= 512 && lw.ffn_gate_exps.groups > 0u &&
                                              lw.ffn_gate_exps.is_exl3() && lw.ffn_up_exps.is_exl3() &&
-                                             lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits &&
+                                             ((lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) ||
+                                              (!lw.ffn_gate_exps.is_exl3_mixed() && !lw.ffn_up_exps.is_exl3_mixed() &&
+                                               lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits)) &&
                                              lw.ffn_gate_exps.e_count <= 512u);
                     if (fused_router_grp) {
                         cuda_exl3::launch_exl3_router_topk_group_slots(
@@ -9116,7 +9162,8 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                                 impl_->b_ffn_gate, impl_->b_ffn_up, down_suh_fused, &act_is_f16_xh, fused_router_grp,
                                 false, fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr,
                                 lw.ffn_gate_exps.exl3_exp_bits_x2, lw.ffn_gate_exps.exl3_exp_offsets,
-                                lw.ffn_up_exps.exl3_exp_bits_x2, lw.ffn_up_exps.exl3_exp_offsets);
+                                lw.ffn_up_exps.exl3_exp_bits_x2, lw.ffn_up_exps.exl3_exp_offsets,
+                                !lw.ffn_down_exps.is_exl3_mixed());
                             if (overlap_shexp) {
                                 cudaStreamWaitEvent(impl_->stream, impl_->ev_shexp_done, 0);
                             }
@@ -9127,7 +9174,10 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                                 moe_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
                                 (uint32_t)T, top_k_u, lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
                                 lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
-                                (lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) || lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
+                                (lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) ||
+                                    (!lw.ffn_gate_exps.is_exl3_mixed() && !lw.ffn_up_exps.is_exl3_mixed() &&
+                                     lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits),
+                                act_is_f16_xh,
                                 fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr,
                                 false, lw.ffn_down_exps.exl3_exp_bits_x2, lw.ffn_down_exps.exl3_exp_offsets);
                             if (cold_dyn_layer) {
@@ -10866,7 +10916,8 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                     impl_->b_ffn_gate, impl_->b_ffn_up, down_suh_fused, &act_is_f16_xh, false, norm_is_bf16,
                     nullptr, has_parity ? &parity_split : nullptr,
                     lw.ffn_gate_exps.exl3_exp_bits_x2, lw.ffn_gate_exps.exl3_exp_offsets,
-                    lw.ffn_up_exps.exl3_exp_bits_x2, lw.ffn_up_exps.exl3_exp_offsets);
+                    lw.ffn_up_exps.exl3_exp_bits_x2, lw.ffn_up_exps.exl3_exp_offsets,
+                    !lw.ffn_down_exps.is_exl3_mixed());
                 if (will_use_moe_down_bf16) {
                     if (!shexp_wrote_ar_bf16) {
                         cuda_gguf::launch_f32_to_bf16(impl_->b_sub_out, ffn_ar_bf16, (size_t)T * D, impl_->stream);
@@ -10878,7 +10929,10 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                         moe_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, ffn_ar_bf16,
                         (uint32_t)T, top_k_u, lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
                         lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
-                        (lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) || lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
+                        (lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) ||
+                            (!lw.ffn_gate_exps.is_exl3_mixed() && !lw.ffn_up_exps.is_exl3_mixed() &&
+                             lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits),
+                        act_is_f16_xh,
                         has_parity ? &parity_split : nullptr);
                     moe_accum_in_ar_bf16 = true;
                 } else {
@@ -10889,7 +10943,10 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                         moe_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
                         (uint32_t)T, top_k_u, lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
                         lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
-                        (lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) || lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
+                        (lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) ||
+                            (!lw.ffn_gate_exps.is_exl3_mixed() && !lw.ffn_up_exps.is_exl3_mixed() &&
+                             lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits),
+                        act_is_f16_xh,
                         nullptr, has_parity ? &parity_split : nullptr,
                         false, lw.ffn_down_exps.exl3_exp_bits_x2, lw.ffn_down_exps.exl3_exp_offsets);
                 }
@@ -11955,7 +12012,9 @@ void DeepSeekV41Model::draft_tokens_with_conf(int32_t anchor_tok, int anchor_pos
             impl_->run_linear(dl.router, impl_->b_norm, impl_->b_router_logits, (uint32_t)B);
             bool fused_ds_router = (B <= 32 && ds.top_k > 0 && ds.top_k <= 16 && ds.n_experts <= 512 &&
                                     dl.ffn_gate_exps.is_exl3() && dl.ffn_up_exps.is_exl3() &&
-                                    dl.ffn_gate_exps.exl3_bits == dl.ffn_up_exps.exl3_bits);
+                                    ((dl.ffn_gate_exps.is_exl3_mixed() && dl.ffn_up_exps.is_exl3_mixed()) ||
+                                     (!dl.ffn_gate_exps.is_exl3_mixed() && !dl.ffn_up_exps.is_exl3_mixed() &&
+                                      dl.ffn_gate_exps.exl3_bits == dl.ffn_up_exps.exl3_bits)));
             if (fused_ds_router) {
                 cuda_exl3::launch_exl3_router_topk_group_slots(
                     impl_->b_router_logits, dl.router_bias, impl_->b_topk_ids, impl_->b_topk_w,
@@ -11982,7 +12041,10 @@ void DeepSeekV41Model::draft_tokens_with_conf(int32_t anchor_tok, int anchor_pos
                     (uint32_t)B, (uint32_t)ds.top_k, dl.ffn_gate_exps.rows, dl.ffn_gate_exps.cols,
                     0u, (uint32_t)ds.n_experts, ds.swiglu_clamp_exp, impl_->stream,
                     impl_->b_ffn_gate, impl_->b_ffn_up, down_suh_fused, &act_is_f16_xh, fused_ds_router,
-                    false, fold_ds_shexp ? &ds_folded_shexp : nullptr);
+                    false, fold_ds_shexp ? &ds_folded_shexp : nullptr, nullptr,
+                    dl.ffn_gate_exps.exl3_exp_bits_x2, dl.ffn_gate_exps.exl3_exp_offsets,
+                    dl.ffn_up_exps.exl3_exp_bits_x2, dl.ffn_up_exps.exl3_exp_offsets,
+                    !dl.ffn_down_exps.is_exl3_mixed());
                 if (overlap_ds_shexp) cudaStreamWaitEvent(impl_->stream, impl_->ev_shexp_done, 0);
                 cuda_exl3::launch_exl3_moe_down_accum(
                     impl_->b_ffn_act,
@@ -11991,8 +12053,12 @@ void DeepSeekV41Model::draft_tokens_with_conf(int32_t anchor_tok, int anchor_pos
                     impl_->b_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
                     (uint32_t)B, (uint32_t)ds.top_k, dl.ffn_down_exps.rows, dl.ffn_down_exps.cols,
                     0u, (uint32_t)ds.n_experts, impl_->stream,
-                    dl.ffn_gate_exps.exl3_bits == dl.ffn_up_exps.exl3_bits, act_is_f16_xh,
-                    fold_ds_shexp ? &ds_folded_shexp : nullptr);
+                    (dl.ffn_gate_exps.is_exl3_mixed() && dl.ffn_up_exps.is_exl3_mixed()) ||
+                        (!dl.ffn_gate_exps.is_exl3_mixed() && !dl.ffn_up_exps.is_exl3_mixed() &&
+                         dl.ffn_gate_exps.exl3_bits == dl.ffn_up_exps.exl3_bits),
+                    act_is_f16_xh,
+                    fold_ds_shexp ? &ds_folded_shexp : nullptr, nullptr,
+                    false, dl.ffn_down_exps.exl3_exp_bits_x2, dl.ffn_down_exps.exl3_exp_offsets);
             } else {
                 cuda_gguf::launch_moe_gate_up_swiglu(dl.ffn_gate_exps.type, impl_->b_norm, dl.ffn_gate_exps.ptr, dl.ffn_up_exps.ptr,
                                                      impl_->b_topk_ids, impl_->b_ffn_act, (uint32_t)B, dl.ffn_gate_exps.rows,
@@ -12324,7 +12390,9 @@ void DeepSeekV41Model::draft_tokens_batch_with_conf(const int32_t* anchor_toks, 
             impl_->run_linear(dl.router, impl_->b_norm, impl_->b_router_logits, (uint32_t)total);
             bool fused_ds_router = (total <= 32 && ds.top_k > 0 && ds.top_k <= 16 && ds.n_experts <= 512 &&
                                     dl.ffn_gate_exps.is_exl3() && dl.ffn_up_exps.is_exl3() &&
-                                    dl.ffn_gate_exps.exl3_bits == dl.ffn_up_exps.exl3_bits);
+                                    ((dl.ffn_gate_exps.is_exl3_mixed() && dl.ffn_up_exps.is_exl3_mixed()) ||
+                                     (!dl.ffn_gate_exps.is_exl3_mixed() && !dl.ffn_up_exps.is_exl3_mixed() &&
+                                      dl.ffn_gate_exps.exl3_bits == dl.ffn_up_exps.exl3_bits)));
             if (fused_ds_router) {
                 cuda_exl3::launch_exl3_router_topk_group_slots(
                     impl_->b_router_logits, dl.router_bias, impl_->b_topk_ids, impl_->b_topk_w,
@@ -12351,7 +12419,10 @@ void DeepSeekV41Model::draft_tokens_batch_with_conf(const int32_t* anchor_toks, 
                     (uint32_t)total, (uint32_t)ds.top_k, dl.ffn_gate_exps.rows, dl.ffn_gate_exps.cols,
                     0u, (uint32_t)ds.n_experts, ds.swiglu_clamp_exp, impl_->stream,
                     impl_->b_ffn_gate, impl_->b_ffn_up, down_suh_fused, &act_is_f16_xh, fused_ds_router,
-                    false, fold_ds_shexp ? &ds_folded_shexp : nullptr);
+                    false, fold_ds_shexp ? &ds_folded_shexp : nullptr, nullptr,
+                    dl.ffn_gate_exps.exl3_exp_bits_x2, dl.ffn_gate_exps.exl3_exp_offsets,
+                    dl.ffn_up_exps.exl3_exp_bits_x2, dl.ffn_up_exps.exl3_exp_offsets,
+                    !dl.ffn_down_exps.is_exl3_mixed());
                 if (overlap_ds_shexp) cudaStreamWaitEvent(impl_->stream, impl_->ev_shexp_done, 0);
                 cuda_exl3::launch_exl3_moe_down_accum(
                     impl_->b_ffn_act,
@@ -12360,8 +12431,12 @@ void DeepSeekV41Model::draft_tokens_batch_with_conf(const int32_t* anchor_toks, 
                     impl_->b_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
                     (uint32_t)total, (uint32_t)ds.top_k, dl.ffn_down_exps.rows, dl.ffn_down_exps.cols,
                     0u, (uint32_t)ds.n_experts, impl_->stream,
-                    dl.ffn_gate_exps.exl3_bits == dl.ffn_up_exps.exl3_bits, act_is_f16_xh,
-                    fold_ds_shexp ? &ds_folded_shexp : nullptr);
+                    (dl.ffn_gate_exps.is_exl3_mixed() && dl.ffn_up_exps.is_exl3_mixed()) ||
+                        (!dl.ffn_gate_exps.is_exl3_mixed() && !dl.ffn_up_exps.is_exl3_mixed() &&
+                         dl.ffn_gate_exps.exl3_bits == dl.ffn_up_exps.exl3_bits),
+                    act_is_f16_xh,
+                    fold_ds_shexp ? &ds_folded_shexp : nullptr, nullptr,
+                    false, dl.ffn_down_exps.exl3_exp_bits_x2, dl.ffn_down_exps.exl3_exp_offsets);
             } else {
                 cuda_gguf::launch_moe_gate_up_swiglu(dl.ffn_gate_exps.type, impl_->b_norm, dl.ffn_gate_exps.ptr, dl.ffn_up_exps.ptr,
                                                      impl_->b_topk_ids, impl_->b_ffn_act, (uint32_t)total, dl.ffn_gate_exps.rows,
@@ -14204,7 +14279,9 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
             bool fused_batch_router = (!cold_batch_active && B <= 32 && top_k_u > 0u && top_k_u <= 16u &&
                                        cfg.n_routed_experts <= 512 && lw.ffn_gate_exps.groups > 0u &&
                                        lw.ffn_gate_exps.is_exl3() && lw.ffn_up_exps.is_exl3() &&
-                                       lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits &&
+                                       ((lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) ||
+                                        (!lw.ffn_gate_exps.is_exl3_mixed() && !lw.ffn_up_exps.is_exl3_mixed() &&
+                                         lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits)) &&
                                        lw.ffn_gate_exps.e_count <= 512u);
             if (fused_batch_router) {
                 cuda_exl3::launch_exl3_router_topk_group_slots(
@@ -14276,7 +14353,8 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
                         impl_->b_ffn_gate, impl_->b_ffn_up, down_suh_fused, &act_is_f16_xh, fused_batch_router,
                         false, fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr,
                         lw.ffn_gate_exps.exl3_exp_bits_x2, lw.ffn_gate_exps.exl3_exp_offsets,
-                        lw.ffn_up_exps.exl3_exp_bits_x2, lw.ffn_up_exps.exl3_exp_offsets);
+                        lw.ffn_up_exps.exl3_exp_bits_x2, lw.ffn_up_exps.exl3_exp_offsets,
+                        !lw.ffn_down_exps.is_exl3_mixed());
                     if (overlap_shexp) {
                         cudaStreamWaitEvent(impl_->stream, impl_->ev_shexp_done, 0);
                     }
@@ -14287,7 +14365,10 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
                         moe_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
                         (uint32_t)B, top_k_u, lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
                         lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
-                        (lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) || lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
+                        (lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) ||
+                            (!lw.ffn_gate_exps.is_exl3_mixed() && !lw.ffn_up_exps.is_exl3_mixed() &&
+                             lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits),
+                        act_is_f16_xh,
                         fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr,
                         false, lw.ffn_down_exps.exl3_exp_bits_x2, lw.ffn_down_exps.exl3_exp_offsets);
                     if (cold_batch_dyn) {
@@ -14786,7 +14867,8 @@ bool DeepSeekV41Model::eval_routed_experts(
         impl_->b_ffn_gate, impl_->b_ffn_up, nullptr, &act_is_f16_xh, false,
         false, nullptr, has_parity ? &parity_split : nullptr,
         lw.ffn_gate_exps.exl3_exp_bits_x2, lw.ffn_gate_exps.exl3_exp_offsets,
-        lw.ffn_up_exps.exl3_exp_bits_x2, lw.ffn_up_exps.exl3_exp_offsets);
+        lw.ffn_up_exps.exl3_exp_bits_x2, lw.ffn_up_exps.exl3_exp_offsets,
+        !lw.ffn_down_exps.is_exl3_mixed());
     cuda_exl3::launch_exl3_moe_down_accum(
         impl_->b_ffn_act,
         lw.ffn_down_exps.ptr, lw.ffn_down_exps.exl3_suh, lw.ffn_down_exps.exl3_svh,
@@ -14794,7 +14876,10 @@ bool DeepSeekV41Model::eval_routed_experts(
         impl_->b_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
         static_cast<uint32_t>(T), static_cast<uint32_t>(K), lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
         lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
-        (lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) || lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
+        (lw.ffn_gate_exps.is_exl3_mixed() && lw.ffn_up_exps.is_exl3_mixed()) ||
+            (!lw.ffn_gate_exps.is_exl3_mixed() && !lw.ffn_up_exps.is_exl3_mixed() &&
+             lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits),
+        act_is_f16_xh,
         nullptr, has_parity ? &parity_split : nullptr,
         false, lw.ffn_down_exps.exl3_exp_bits_x2, lw.ffn_down_exps.exl3_exp_offsets);
     cuda_check(cudaMemcpyAsync(impl_->h_pool_f32.data(), impl_->b_sub_out, act_elems * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream), "ep_eval_d2h_sub");

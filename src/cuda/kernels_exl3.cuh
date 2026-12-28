@@ -194,7 +194,8 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
                                     const uint8_t* gate_exp_bits_x2 = nullptr,
                                     const uint64_t* gate_exp_offsets = nullptr,
                                     const uint8_t* up_exp_bits_x2 = nullptr,
-                                    const uint64_t* up_exp_offsets = nullptr);
+                                    const uint64_t* up_exp_offsets = nullptr,
+                                    bool allow_fp8_down_act = true);
 
 void launch_exl3_moe_w1_clamped_relu2(
     const uint16_t* x_bf16,
