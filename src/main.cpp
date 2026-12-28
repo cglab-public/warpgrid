@@ -3691,6 +3691,7 @@ int main(int argc, char** argv) {
             dmodel.load(model_dir, d_max_seq, d_chunk, d_max_slots);
             tok.eos_id = dmodel.cfg.eos_token_id;
             tok.end_message_id = dmodel.cfg.eos_token_id;
+            tok.set_extra_eos_ids(dmodel.cfg.eos_token_ids);
             if (bench_mode) {
                 std::vector<int32_t> prompt_ids = tok.encode(
                     bench_prompt.empty() ? "What is 17 * 23? Answer briefly." : bench_prompt);

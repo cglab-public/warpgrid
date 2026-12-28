@@ -3529,6 +3529,14 @@ class OpenAIServer : public HttpServerBase {
         st->min_p = sp.min_p;
         st->seed = sp.seed;
         st->rng.seed(st->seed);
+        st->dry_tracker.multiplier = sp.dry_multiplier;
+        st->dry_tracker.base = sp.dry_base;
+        st->dry_tracker.allowed_length = sp.dry_allowed_length;
+        st->dry_tracker.penalty_last_n = sp.dry_penalty_last_n;
+        if (!dry_breaker_table_.empty()) {
+            st->dry_tracker.breakers = dry_breaker_table_.data();
+            st->dry_tracker.breaker_size = dry_breaker_table_.size();
+        }
         st->t_start = std::chrono::steady_clock::now();
         st->start_unix_ns = now_unix_ns();
         st->prompt_ids = tok_.encode(req["prompt"].as_str(), true);
