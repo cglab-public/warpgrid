@@ -174,7 +174,7 @@ struct Dory2Config {
         const double actual_bpt = kv_fp8
             ? (static_cast<double>(num_full_attn_caches()) * 2.0 *
                static_cast<double>(num_key_value_heads) *
-               (static_cast<double>(head_dim) + 2.0))
+               (static_cast<double>(head_dim) + static_cast<double>(sizeof(float))))
             : bf16_bpt;
         p.kv_format = std::string(kv_fp8 ? "FP8 (" : "BF16 (") + mode_tag + ")";
         p.kv_bytes_per_token = actual_bpt;

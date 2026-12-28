@@ -1261,7 +1261,7 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         const size_t ssm_bytes = static_cast<size_t>(cfg.linear_num_value_heads) * cfg.linear_value_head_dim * cfg.linear_key_head_dim * sizeof(float);
         impl->conv_state_bytes = conv_bytes;
         impl->ssm_state_bytes = ssm_bytes;
-        impl->kv_bytes_total = static_cast<size_t>(n_attn_c) * 2u * pool_kv_bytes;
+        impl->kv_bytes_total = static_cast<size_t>(n_attn_c) * 2u * (pool_kv_bytes + (kv_fp8 ? pool_scale_bytes : 0u));
 
         impl->k_pool.resize(static_cast<size_t>(n_attn_c));
         impl->v_pool.resize(static_cast<size_t>(n_attn_c));
@@ -1361,7 +1361,7 @@ void Dory2Model::fill_runtime_profile(RuntimeProfile& p) const {
     cfg.fill_runtime_profile(
         p, impl->kv_bytes_total, model_load_s,
         impl->gpu_name, impl->vram_total_mib, impl->unified_memory,
-        num_snapshots);
+        num_snapshots, impl->kv_fp8);
 }
 
 void Dory2Model::reset_cache(int slot_id) {

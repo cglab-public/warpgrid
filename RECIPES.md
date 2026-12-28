@@ -846,11 +846,11 @@ Full `4 × 262K` context with `last_loop` shared KV (`24.0 GiB` BF16 KV), `4` re
   --default-temp 1.0 --default-top-p 0.95
 ```
 
-- **Opt-in FP8 KV (`--kv-dtype fp8`, `v0.13.0+`):** Cuts KV RAM by **`-49.2%`** (`24.0 GiB` -> `12.2 GiB` at `4 × 262K`, `~1.97x` compression vs BF16) and speeds up long-context attention (**`37.7 tok/s`** at `62K` context vs `32.6 tok/s` with BF16 KV).
+- **Opt-in FP8 KV (`--kv-dtype fp8`):** Cuts KV RAM by **`-49.2%`** (`24.0 GiB` -> `12.2 GiB` at `4 × 262K`, `~1.94x` compression vs BF16) and speeds up long-context attention (**`37.7 tok/s`** at `62K` context vs `32.6 tok/s` with BF16 KV).
 
 ### Apple Silicon 16 GB (M4 Mac mini — Dogfooded Recipe)
 
-**16 GB RAM Budget Math:** `Dory2.0-4B` `NVFP4+MXFP8` weights take **`3.3 GiB`**, and each `262K` `last_loop` FP8 KV slot (`v0.13.0+` with `--kv-dtype fp8`; `6.0 GiB` in BF16) takes **`3.05 GiB`** (`4 × 262K` FP8 would require `15.5 GiB` for weights + KV alone, exceeding 16 GB unified memory). Using `--max-slots 1` with `--kv-dtype fp8` keeps active RSS at **`~4.9 GiB`** with **`0 MB` swap** while preserving the full `262,144`-token context window:
+**16 GB RAM Budget Math:** `Dory2.0-4B` `NVFP4+MXFP8` weights take **`3.3 GiB`**, and each `262K` `last_loop` FP8 KV slot takes **`3.05 GiB`** (`6.0 GiB` in BF16; `4 × 262K` FP8 would require `15.5 GiB` for weights + KV alone, exceeding 16 GB unified memory). Using `--max-slots 1` with `--kv-dtype fp8` keeps active RSS at **`~4.9 GiB`** with **`0 MB` swap** while preserving the full `262,144`-token context window:
 
 ```bash
 ./warpgrid --model ./Dory2.0-4B --serve --port 8888 \
@@ -879,7 +879,7 @@ Build with `make -j ARCH=sm_121a` (DGX Spark) or `make -j ARCH=sm_120a` (RTX PRO
   --default-temp 1.0 --default-top-p 0.95
 ```
 
-- **Opt-in FP8 KV (`--kv-dtype fp8`, `v0.13.0+`):** Saves **`11.6 GiB` RSS** at `4 × 262K` (`last_loop` KV).
+- **Opt-in FP8 KV (`--kv-dtype fp8`):** Saves **`11.6 GiB` RSS** at `4 × 262K` (`last_loop` KV).
 
 ### AMD ROCm (Strix Halo `gfx1151` / Instinct)
 

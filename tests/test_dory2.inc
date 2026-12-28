@@ -496,11 +496,11 @@ static void test_dory2_runtime_profile_and_telemetry() {
 
     cfg.has_per_tensor_quantization = true;
     ink::RuntimeProfile p_fp8;
-    const size_t fp8_bytes = static_cast<size_t>(4) * 262144u * 6u * 2u * 8u * (128u + 2u);
+    const size_t fp8_bytes = static_cast<size_t>(4) * 262144u * 6u * 2u * 8u * (128u + sizeof(float));
     cfg.fill_runtime_profile(p_fp8, fp8_bytes, 1.9, "Apple M4", 12288.0, true, 32, true);
     EXPECT_EQ(p_fp8.kv_format, std::string("FP8 (last_loop)"));
-    EXPECT_TRUE(std::fabs(p_fp8.kv_bytes_per_token - 12480.0) < 1e-6);
-    EXPECT_TRUE(std::fabs(p_fp8.kv_compression_ratio - (256.0 / 130.0)) < 1e-6);
+    EXPECT_TRUE(std::fabs(p_fp8.kv_bytes_per_token - 12672.0) < 1e-6);
+    EXPECT_TRUE(std::fabs(p_fp8.kv_compression_ratio - (256.0 / 132.0)) < 1e-6);
 
     struct MockDory2ProfiledModel {
         ink::Dory2Config c;
