@@ -71,6 +71,17 @@ struct Dory2AttnParams {
     uint is_batch;
 };
 
+struct Dory2AttnSplitKParams {
+    uint T;
+    uint n_q_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint start_pos;
+    uint n_splits;
+    float scale;
+    uint is_batch;
+};
+
 struct Dory2ElemParams {
     uint T;
     uint D;
@@ -1649,6 +1660,107 @@ kernel void dory2_gqa_attn(
     float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
     device bfloat4* dst4 = reinterpret_cast<device bfloat4*>(out + long(t) * long(q_dim) + long(qh) * long(p.head_dim));
     dst4[lane] = bfloat4(acc * inv_l);
+}
+
+kernel void dory2_gqa_attn_splitk(
+    device const bfloat* q_in [[buffer(0)]],
+    device const bfloat* k_cache [[buffer(1)]],
+    device const bfloat* v_cache [[buffer(2)]],
+    device const int* block_table [[buffer(3)]],
+    device const int* d_positions [[buffer(4)]],
+    device float* part_o [[buffer(5)]],
+    device float* part_ml [[buffer(6)]],
+    constant Dory2AttnSplitKParams& p [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint qh = tgid.x;
+    uint sp = tgid.y;
+    uint t = tgid.z;
+    if (qh >= p.n_q_heads || sp >= p.n_splits || t >= p.T) return;
+    uint kv_h = qh / (p.n_q_heads / p.n_kv_heads);
+    uint kv_dim = p.n_kv_heads * p.head_dim;
+    uint q_dim = p.n_q_heads * p.head_dim;
+    uint seq_len = (p.is_batch != 0u) ? (uint(d_positions[t]) + 1u) : (p.start_pos + t + 1u);
+    uint chunk = (seq_len + p.n_splits - 1u) / p.n_splits;
+    uint p0 = sp * chunk;
+    uint p1 = min(seq_len, p0 + chunk);
+
+    uint lane = tid & 31u;
+    long slot_idx = (long(t) * long(p.n_q_heads) + long(qh)) * long(p.n_splits) + long(sp);
+    device float4* dst_o = reinterpret_cast<device float4*>(part_o + slot_idx * long(p.head_dim));
+    if (p0 >= p1) {
+        dst_o[lane] = float4(0.0f);
+        if (lane == 0u) {
+            part_ml[slot_idx * 2L + 0L] = -INFINITY;
+            part_ml[slot_idx * 2L + 1L] = 0.0f;
+        }
+        return;
+    }
+
+    device const bfloat* qr = q_in + long(t) * long(q_dim) + long(qh) * long(p.head_dim);
+    float4 q4 = float4(reinterpret_cast<device const bfloat4*>(qr)[lane]);
+    float4 acc = float4(0.0f);
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    for (uint pos = p0; pos < p1; ++pos) {
+        uint phys_pos = (uint(block_table[pos >> 6u]) << 6u) | (pos & 63u);
+        long off = long(phys_pos) * long(kv_dim) + long(kv_h) * long(p.head_dim);
+        float4 k4 = float4(reinterpret_cast<device const bfloat4*>(k_cache + off)[lane]);
+        float score = simd_sum(dot(q4, k4)) * p.scale;
+        float m_new = max(m_max, score);
+        float exp_old = (m_max == -INFINITY) ? 0.0f : exp(m_max - m_new);
+        float exp_cur = exp(score - m_new);
+        l_sum = l_sum * exp_old + exp_cur;
+        float4 v4 = float4(reinterpret_cast<device const bfloat4*>(v_cache + off)[lane]);
+        acc = acc * exp_old + v4 * exp_cur;
+        m_max = m_new;
+    }
+
+    dst_o[lane] = acc;
+    if (lane == 0u) {
+        part_ml[slot_idx * 2L + 0L] = m_max;
+        part_ml[slot_idx * 2L + 1L] = l_sum;
+    }
+}
+
+kernel void dory2_gqa_attn_splitk_reduce(
+    device const float* part_o [[buffer(0)]],
+    device const float* part_ml [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant Dory2AttnSplitKParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint qh = tgid.x;
+    uint t = tgid.y;
+    if (qh >= p.n_q_heads || t >= p.T) return;
+    uint lane = tid & 31u;
+    uint q_dim = p.n_q_heads * p.head_dim;
+    long base = (long(t) * long(p.n_q_heads) + long(qh)) * long(p.n_splits);
+
+    float m_tot = -INFINITY;
+    for (uint s = 0u; s < p.n_splits; ++s) {
+        float ms = part_ml[(base + long(s)) * 2L + 0L];
+        m_tot = max(m_tot, ms);
+    }
+
+    float l_tot = 0.0f;
+    float4 acc_tot = float4(0.0f);
+    for (uint s = 0u; s < p.n_splits; ++s) {
+        float ls = part_ml[(base + long(s)) * 2L + 1L];
+        if (ls <= 0.0f) continue;
+        float ms = part_ml[(base + long(s)) * 2L + 0L];
+        float w = exp(ms - m_tot);
+        l_tot += ls * w;
+        device const float4* src_o = reinterpret_cast<device const float4*>(part_o + (base + long(s)) * long(p.head_dim));
+        acc_tot += src_o[lane] * w;
+    }
+
+    float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    device bfloat4* dst4 = reinterpret_cast<device bfloat4*>(out + long(t) * long(q_dim) + long(qh) * long(p.head_dim));
+    dst4[lane] = bfloat4(acc_tot * inv_l);
 }
 
 #if __METAL_VERSION__ >= 400

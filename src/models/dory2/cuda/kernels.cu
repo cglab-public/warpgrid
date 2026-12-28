@@ -946,6 +946,111 @@ __global__ void k_gqa_attn(const __nv_bfloat16* q_in, const __nv_bfloat16* k_cac
     dst[3] = __float2bfloat16(a3 * inv_l);
 }
 
+__global__ void k_gqa_attn_splitk(const __nv_bfloat16* q_in, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                                  const int32_t* block_table, const int32_t* d_pos,
+                                  float* part_o, float* part_ml,
+                                  int T, int n_q_heads, int n_kv_heads, int head_dim,
+                                  int start_pos, int n_splits, float scale) {
+    int qh = blockIdx.x;
+    int sp = blockIdx.y;
+    int t = blockIdx.z;
+    int lane = threadIdx.x & 31;
+    if (qh >= n_q_heads || sp >= n_splits || t >= T) return;
+    int kv_h = qh / (n_q_heads / n_kv_heads);
+    int kv_dim = n_kv_heads * head_dim;
+    int q_dim = n_q_heads * head_dim;
+    int seq_len = (d_pos ? d_pos[0] : start_pos) + t + 1;
+    int chunk = (seq_len + n_splits - 1) / n_splits;
+    int p0 = sp * chunk;
+    int p1 = min(seq_len, p0 + chunk);
+
+    int64_t slot_idx = (static_cast<int64_t>(t) * n_q_heads + qh) * n_splits + sp;
+    float* dst_o = part_o + slot_idx * head_dim + lane * 4;
+    if (p0 >= p1) {
+        dst_o[0] = 0.0f; dst_o[1] = 0.0f; dst_o[2] = 0.0f; dst_o[3] = 0.0f;
+        if (lane == 0) {
+            part_ml[slot_idx * 2 + 0] = -INFINITY;
+            part_ml[slot_idx * 2 + 1] = 0.0f;
+        }
+        return;
+    }
+
+    const __nv_bfloat16* qr = q_in + static_cast<int64_t>(t) * q_dim + qh * head_dim;
+    float q0 = __bfloat162float(qr[lane * 4 + 0]);
+    float q1 = __bfloat162float(qr[lane * 4 + 1]);
+    float q2 = __bfloat162float(qr[lane * 4 + 2]);
+    float q3 = __bfloat162float(qr[lane * 4 + 3]);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    for (int pos = p0; pos < p1; ++pos) {
+        int phys_pos = (block_table[pos >> 6] << 6) | (pos & 63);
+        int64_t off = static_cast<int64_t>(phys_pos) * kv_dim + kv_h * head_dim + lane * 4;
+        uint2 kv2 = *reinterpret_cast<const uint2*>(k_cache + off);
+        const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv2);
+        float2 kf0 = __bfloat1622float2(kp[0]);
+        float2 kf1 = __bfloat1622float2(kp[1]);
+        float dot = q0 * kf0.x + q1 * kf0.y + q2 * kf1.x + q3 * kf1.y;
+        float score = warp_sum(dot) * scale;
+        float m_new = fmaxf(m_max, score);
+        float exp_old = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
+        float exp_cur = expf(score - m_new);
+        l_sum = l_sum * exp_old + exp_cur;
+        uint2 vv2 = *reinterpret_cast<const uint2*>(v_cache + off);
+        const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vv2);
+        float2 vf0 = __bfloat1622float2(vp[0]);
+        float2 vf1 = __bfloat1622float2(vp[1]);
+        a0 = a0 * exp_old + vf0.x * exp_cur;
+        a1 = a1 * exp_old + vf0.y * exp_cur;
+        a2 = a2 * exp_old + vf1.x * exp_cur;
+        a3 = a3 * exp_old + vf1.y * exp_cur;
+        m_max = m_new;
+    }
+
+    dst_o[0] = a0; dst_o[1] = a1; dst_o[2] = a2; dst_o[3] = a3;
+    if (lane == 0) {
+        part_ml[slot_idx * 2 + 0] = m_max;
+        part_ml[slot_idx * 2 + 1] = l_sum;
+    }
+}
+
+__global__ void k_gqa_attn_splitk_reduce(const float* part_o, const float* part_ml,
+                                         __nv_bfloat16* out, int T, int n_q_heads,
+                                         int head_dim, int n_splits) {
+    int qh = blockIdx.x;
+    int t = blockIdx.y;
+    int lane = threadIdx.x & 31;
+    if (qh >= n_q_heads || t >= T) return;
+    int q_dim = n_q_heads * head_dim;
+    int64_t base = (static_cast<int64_t>(t) * n_q_heads + qh) * n_splits;
+
+    float m_tot = -INFINITY;
+    for (int s = 0; s < n_splits; ++s) {
+        m_tot = fmaxf(m_tot, part_ml[(base + s) * 2 + 0]);
+    }
+    float l_tot = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        float ls = part_ml[(base + s) * 2 + 1];
+        if (ls <= 0.0f) continue;
+        float w = expf(part_ml[(base + s) * 2 + 0] - m_tot);
+        l_tot += ls * w;
+        const float* src = part_o + (base + s) * head_dim + lane * 4;
+        a0 = fmaf(src[0], w, a0);
+        a1 = fmaf(src[1], w, a1);
+        a2 = fmaf(src[2], w, a2);
+        a3 = fmaf(src[3], w, a3);
+    }
+    float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    __nv_bfloat16* dst = out + static_cast<int64_t>(t) * q_dim + qh * head_dim + lane * 4;
+    dst[0] = __float2bfloat16(a0 * inv_l);
+    dst[1] = __float2bfloat16(a1 * inv_l);
+    dst[2] = __float2bfloat16(a2 * inv_l);
+    dst[3] = __float2bfloat16(a3 * inv_l);
+}
+
 __global__ void k_gqa_attn_prefill_tiled(const __nv_bfloat16* q_in, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                          __nv_bfloat16* out, const int32_t* block_table,
                                          int T, int n_q_heads, int n_kv_heads, int start_pos, float scale) {
@@ -1158,11 +1263,22 @@ void kv_cache_write(const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
 
 void gqa_attn(const __nv_bfloat16* q_in, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
               __nv_bfloat16* out, const int32_t* block_table, const int32_t* d_pos,
+              float* split_o, float* split_ml, int max_splits,
               int T, int n_q_heads, int n_kv_heads, int head_dim,
               int start_pos, float scale, cudaStream_t s) {
     if (T >= 16 && head_dim == 128 && d_pos == nullptr) {
         k_gqa_attn_prefill_tiled<<<dim3(n_q_heads, (T + 7) / 8), 256, 0, s>>>(
             q_in, k_cache, v_cache, out, block_table, T, n_q_heads, n_kv_heads, start_pos, scale);
+    } else if (split_o != nullptr && split_ml != nullptr && head_dim == 128 && T <= 16 &&
+               (d_pos != nullptr || (start_pos + T) >= 256)) {
+        int n_splits = (d_pos != nullptr)
+            ? std::min(32, max_splits)
+            : std::max(2, std::min(max_splits, (start_pos + T + 255) / 256));
+        k_gqa_attn_splitk<<<dim3(n_q_heads, n_splits, T), 32, 0, s>>>(
+            q_in, k_cache, v_cache, block_table, d_pos, split_o, split_ml,
+            T, n_q_heads, n_kv_heads, head_dim, start_pos, n_splits, scale);
+        k_gqa_attn_splitk_reduce<<<dim3(n_q_heads, T), 32, 0, s>>>(
+            split_o, split_ml, out, T, n_q_heads, head_dim, n_splits);
     } else {
         k_gqa_attn<<<dim3(n_q_heads, T), 32, 0, s>>>(
             q_in, k_cache, v_cache, out, block_table, d_pos, T, n_q_heads, n_kv_heads, head_dim, start_pos, scale);

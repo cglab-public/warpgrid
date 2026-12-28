@@ -36,6 +36,7 @@ public:
     void restore_boundary_snapshot(int slot_id, int snap_id) override;
     void rollback_conv_states(int accepted_len, int slot_id = 0) override;
     int max_dspark_slots() const override { return (self_spec && draft_k > 0) ? max_slots : 0; }
+    bool spec_seed_history(int, const int32_t*, int) { return self_spec && draft_k > 0; }
     int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts,
                          int slot_id = 0, const void* = nullptr, void* = nullptr) {
         return draft_tokens_adaptive(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);

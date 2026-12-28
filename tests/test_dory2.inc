@@ -443,3 +443,9 @@ static void test_dory2_self_spec_checkpoint_rollback_ref() {
         for (size_t i = 0; i < ssm_exact.size(); ++i) EXPECT_TRUE(std::fabs(ssm_rolled[i] - ssm_exact[i]) < 1e-6f);
     }
 }
+
+static void test_dory2_prefix_cache_resume_self_spec() {
+    EXPECT_TRUE(ink::can_resume_dspark_in_place(0, 17024, 17024, 19010, 0, 0));
+    EXPECT_TRUE(ink::can_resume_dspark_in_place(0, 64, 64, 128, 0, 0));
+    EXPECT_TRUE(!ink::can_resume_dspark_in_place(-1, 0, 17024, 19010, 0, 0));
+}

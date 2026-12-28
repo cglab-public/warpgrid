@@ -286,7 +286,11 @@ struct Dory2Model::Impl {
     __nv_bfloat16* attn_q_buf = nullptr;
     __nv_bfloat16* attn_k_buf = nullptr;
     __nv_bfloat16* attn_v_buf = nullptr;
+    static constexpr int kMaxAttnSplits = 64;
+    static constexpr int kMaxSplitKT = 16;
     __nv_bfloat16* attn_o_buf = nullptr;
+    float* attn_split_o_buf = nullptr;
+    float* attn_split_ml_buf = nullptr;
     __nv_bfloat16* gdp_z_buf = nullptr;
     __nv_bfloat16* gdp_b_buf = nullptr;
     __nv_bfloat16* gdp_a_buf = nullptr;
@@ -392,8 +396,9 @@ struct Dory2Model::Impl {
             const int32_t* bt = slots[static_cast<size_t>(slot_id)].block_table;
             dory2_cuda::kv_cache_write(attn_k_buf, attn_v_buf, kc, vc, bt, d_pos, T,
                                        cfg.num_key_value_heads, cfg.head_dim, start_pos, stream);
-            dory2_cuda::gqa_attn(attn_q_buf, kc, vc, attn_o_buf, bt, d_pos, T,
-                                 cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+            dory2_cuda::gqa_attn(attn_q_buf, kc, vc, attn_o_buf, bt, d_pos,
+                                 attn_split_o_buf, attn_split_ml_buf, Impl::kMaxAttnSplits,
+                                 T, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
                                  start_pos, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), stream);
             run_linear(attn_o_buf, ly.o_proj, x_buf, nullptr, T, false, false, 0, 0, res_gate, true);
         } else {
@@ -750,6 +755,10 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     impl->attn_k_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16)));
     impl->attn_v_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16)));
     impl->attn_o_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.num_attention_heads * cfg.head_dim * sizeof(__nv_bfloat16)));
+    impl->attn_split_o_buf = static_cast<float*>(impl->arena.alloc_uninit(
+        static_cast<size_t>(Impl::kMaxSplitKT) * cfg.num_attention_heads * Impl::kMaxAttnSplits * cfg.head_dim * sizeof(float)));
+    impl->attn_split_ml_buf = static_cast<float*>(impl->arena.alloc_uninit(
+        static_cast<size_t>(Impl::kMaxSplitKT) * cfg.num_attention_heads * Impl::kMaxAttnSplits * 2u * sizeof(float)));
     impl->gdp_z_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.value_dim() * sizeof(__nv_bfloat16)));
     impl->gdp_b_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.linear_num_householder * cfg.linear_num_value_heads * sizeof(__nv_bfloat16)));
     impl->gdp_a_buf = static_cast<__nv_bfloat16*>(impl->arena.alloc(Tmax * cfg.linear_num_value_heads * sizeof(__nv_bfloat16)));

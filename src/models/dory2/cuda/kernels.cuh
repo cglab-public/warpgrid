@@ -50,6 +50,7 @@ void kv_cache_write(const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
                     int T, int n_kv_heads, int head_dim, int start_pos, cudaStream_t s);
 void gqa_attn(const __nv_bfloat16* q_in, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
               __nv_bfloat16* out, const int32_t* block_table, const int32_t* d_pos,
+              float* split_o, float* split_ml, int max_splits,
               int T, int n_q_heads, int n_kv_heads, int head_dim,
               int start_pos, float scale, cudaStream_t s);
 

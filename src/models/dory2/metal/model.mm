@@ -90,6 +90,17 @@ struct Dory2AttnParams {
     uint32_t is_batch;
 };
 
+struct Dory2AttnSplitKParams {
+    uint32_t T;
+    uint32_t n_q_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t start_pos;
+    uint32_t n_splits;
+    float scale;
+    uint32_t is_batch;
+};
+
 struct Dory2ElemParams {
     uint32_t T;
     uint32_t D;
@@ -332,6 +343,8 @@ struct Dory2Model::Impl {
     id<MTLComputePipelineState> p_gdp_norm = nil;
     id<MTLComputePipelineState> p_kv_write = nil;
     id<MTLComputePipelineState> p_gqa_attn = nil;
+    id<MTLComputePipelineState> p_gqa_attn_splitk = nil;
+    id<MTLComputePipelineState> p_gqa_attn_splitk_reduce = nil;
     id<MTLComputePipelineState> p_gqa_attn_prefill_mpp = nil;
 
     id<MTLBuffer> embed_w = nil;
@@ -353,6 +366,10 @@ struct Dory2Model::Impl {
     std::vector<SnapshotState> snapshots;
 
     static constexpr int kMaxSelfSpecDraft = 7;
+    static constexpr int kMaxAttnSplits = 64;
+    static constexpr int kMaxSplitKT = 16;
+    id<MTLBuffer> attn_split_o_buf = nil;
+    id<MTLBuffer> attn_split_ml_buf = nil;
     std::vector<id<MTLBuffer>> draft_backup_conv;
     std::vector<id<MTLBuffer>> draft_backup_ssm;
     std::vector<id<MTLBuffer>> verify_conv_ckpt;
@@ -662,6 +679,35 @@ struct Dory2Model::Impl {
                 [enc setBuffer:bt offset:0 atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(ap.n_q_heads, (static_cast<NSUInteger>(T) + 31u) / 32u, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (T <= Impl::kMaxSplitKT && cfg.head_dim == 128 && (start_pos + T) >= 256) {
+                uint32_t n_splits = static_cast<uint32_t>(std::clamp((start_pos + T + 255) / 256, 2, Impl::kMaxAttnSplits));
+                Dory2AttnSplitKParams sp{};
+                sp.T = static_cast<uint32_t>(T);
+                sp.n_q_heads = ap.n_q_heads;
+                sp.n_kv_heads = ap.n_kv_heads;
+                sp.head_dim = ap.head_dim;
+                sp.start_pos = ap.start_pos;
+                sp.n_splits = n_splits;
+                sp.scale = ap.scale;
+                sp.is_batch = 0u;
+                [enc setComputePipelineState:p_gqa_attn_splitk];
+                [enc setBuffer:attn_q_buf offset:0 atIndex:0];
+                [enc setBuffer:kc offset:0 atIndex:1];
+                [enc setBuffer:vc offset:0 atIndex:2];
+                [enc setBuffer:bt offset:0 atIndex:3];
+                [enc setBuffer:dummy_buf offset:0 atIndex:4];
+                [enc setBuffer:attn_split_o_buf offset:0 atIndex:5];
+                [enc setBuffer:attn_split_ml_buf offset:0 atIndex:6];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(sp.n_q_heads, n_splits, static_cast<NSUInteger>(T))
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc setComputePipelineState:p_gqa_attn_splitk_reduce];
+                [enc setBuffer:attn_split_o_buf offset:0 atIndex:0];
+                [enc setBuffer:attn_split_ml_buf offset:0 atIndex:1];
+                [enc setBuffer:attn_o_buf offset:0 atIndex:2];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(sp.n_q_heads, static_cast<NSUInteger>(T), 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             } else {
                 [enc setComputePipelineState:p_gqa_attn];
                 [enc setBuffer:attn_q_buf offset:0 atIndex:0];
@@ -964,6 +1010,8 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         impl->p_gdp_norm = impl->make_pso("dory2_gdp_gated_group_rmsnorm");
         impl->p_kv_write = impl->make_pso("dory2_kv_cache_write");
         impl->p_gqa_attn = impl->make_pso("dory2_gqa_attn");
+        impl->p_gqa_attn_splitk = impl->make_pso("dory2_gqa_attn_splitk");
+        impl->p_gqa_attn_splitk_reduce = impl->make_pso("dory2_gqa_attn_splitk_reduce");
         impl->p_gqa_attn_prefill_mpp = impl->make_optional_pso("dory2_gqa_attn_prefill_mpp");
 
         SafetensorsFile loader;
@@ -1189,6 +1237,10 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         impl->attn_k_buf = make_buffer(impl->device, Tmax * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint16_t));
         impl->attn_v_buf = make_buffer(impl->device, Tmax * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint16_t));
         impl->attn_o_buf = make_buffer(impl->device, Tmax * cfg.num_attention_heads * cfg.head_dim * sizeof(uint16_t));
+        impl->attn_split_o_buf = make_buffer_uninit(
+            impl->device, static_cast<size_t>(Impl::kMaxSplitKT) * cfg.num_attention_heads * Impl::kMaxAttnSplits * cfg.head_dim * sizeof(float));
+        impl->attn_split_ml_buf = make_buffer_uninit(
+            impl->device, static_cast<size_t>(Impl::kMaxSplitKT) * cfg.num_attention_heads * Impl::kMaxAttnSplits * 2u * sizeof(float));
         impl->gdp_z_buf = make_buffer(impl->device, Tmax * cfg.value_dim() * sizeof(uint16_t));
         impl->gdp_v_buf = make_buffer(impl->device, Tmax * cfg.linear_num_householder * cfg.value_dim() * sizeof(uint16_t));
         impl->gdp_k_buf = make_buffer(impl->device, Tmax * cfg.linear_num_householder * cfg.key_dim() * sizeof(uint16_t));
