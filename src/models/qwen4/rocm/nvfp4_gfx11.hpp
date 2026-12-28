@@ -142,5 +142,9 @@ inline bool use_nvfp4_wmma_dense(
            M > fp4_gemv_max_m && N > 0 && K > 0 && (K % 32) == 0;
 }
 
+inline bool use_nvfp4_wmma_large_m_dense(int M, int N, int K) {
+    return M >= 64 && N > 0 && K > 0 && (N % 128) == 0 && (K % 64) == 0;
+}
+
 #undef Q4_PACK_INLINE
 } // namespace ink::gfx11

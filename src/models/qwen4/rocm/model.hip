@@ -932,6 +932,14 @@ void Qwen4Model::gemm_bf16(int M, int N, int K, const __hip_bfloat16* A, const _
         HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
 }
 
+static int q4_nvfp4_wmma_max_m() {
+    static const int val = []() {
+        const char* e = std::getenv("WARPGRID_Q4_NVFP4_WMMA_MAX_M");
+        return e ? std::atoi(e) : 16384;
+    }();
+    return val;
+}
+
 void Qwen4Model::linear_proj(int M, int N, int K, const __hip_bfloat16* A, const __hip_bfloat16* B_bf16,
                              const Qwen4Nvfp4Weight& B_fp4, __hip_bfloat16* C) {
     if (B_fp4.is_fitq2_packed) {
@@ -961,10 +969,7 @@ void Qwen4Model::linear_proj(int M, int N, int K, const __hip_bfloat16* A, const
         return;
     }
     const int fp4_max_m = rocm_is_wave64() ? 4 : 8;
-    static const int fp4_wmma_max_m = []() {
-        const char* e = std::getenv("WARPGRID_Q4_NVFP4_WMMA_MAX_M");
-        return e ? std::atoi(e) : 128;
-    }();
+    const int fp4_wmma_max_m = q4_nvfp4_wmma_max_m();
     if (fast_fp8 && B_fp4.fp4 && M <= fp4_max_m) {
         launch_nvfp4_gemv(A, B_fp4.fp4, B_fp4.sc, C, M, N, K, stream, nullptr, nullptr, B_fp4.global_scale);
     } else if (gfx11::use_nvfp4_wmma_dense(fast_fp8, B_fp4.fp4 != nullptr, q4_rocm_is_gfx11_rdna3(), M, N, K, fp4_max_m) &&
@@ -3919,8 +3924,9 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                     nullptr, nullptr, lw.lin_in_proj_b, lin_vh_loc, d_lin_b,
                     T, D, stream,
                     lw.lin_qkv_fp4.global_scale, lw.lin_z_fp4.global_scale, 1.0f, 1.0f);
-            } else if (T > gemv_max_t && T <= 128 && fast_fp8 && q4_rocm_is_gfx11_rdna3() &&
-                       lw.lin_qkv_fp4.fp4 && lw.lin_z_fp4.fp4 && (D % 32) == 0) {
+            } else if (T > gemv_max_t && fast_fp8 && q4_rocm_is_gfx11_rdna3() &&
+                       lw.lin_qkv_fp4.fp4 && lw.lin_z_fp4.fp4 && (D % 32) == 0 &&
+                       T <= q4_nvfp4_wmma_max_m()) {
                 launch_qwen4_nvfp4_gemm_wmma_gfx11(d_mixed, lw.lin_qkv_fp4.fp4, lw.lin_qkv_fp4.sc, d_lin_qkv, T, lin_conv_dim, D, lw.lin_qkv_fp4.global_scale, stream);
                 launch_qwen4_nvfp4_gemm_wmma_gfx11(d_mixed, lw.lin_z_fp4.fp4, lw.lin_z_fp4.sc, d_lin_z, T, val_dim, D, lw.lin_z_fp4.global_scale, stream);
                 gemm_bf16(T, lin_vh_loc, D, d_mixed, lw.lin_in_proj_a, d_lin_a);
@@ -4094,8 +4100,9 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                     lw.idx_qk_fp4.fp4, lw.idx_qk_fp4.sc, nullptr, idx_qk_dim, d_idx_qk,
                     T, D, stream,
                     lw.attn_q_fp4.global_scale, lw.attn_k_fp4.global_scale, lw.attn_v_fp4.global_scale, lw.idx_qk_fp4.global_scale);
-            } else if (T > gemv_max_t && T <= 128 && fast_fp8 && q4_rocm_is_gfx11_rdna3() &&
-                       lw.attn_q_fp4.fp4 && lw.attn_k_fp4.fp4 && lw.attn_v_fp4.fp4 && lw.idx_qk_fp4.fp4 && (D % 32) == 0) {
+            } else if (T > gemv_max_t && fast_fp8 && q4_rocm_is_gfx11_rdna3() &&
+                       lw.attn_q_fp4.fp4 && lw.attn_k_fp4.fp4 && lw.attn_v_fp4.fp4 && lw.idx_qk_fp4.fp4 && (D % 32) == 0 &&
+                       T <= q4_nvfp4_wmma_max_m()) {
                 launch_qwen4_nvfp4_gemm_wmma_gfx11(d_mixed, lw.attn_q_fp4.fp4, lw.attn_q_fp4.sc, d_attn_qproj, T, q_dim * 2, D, lw.attn_q_fp4.global_scale, stream);
                 launch_qwen4_nvfp4_gemm_wmma_gfx11(d_mixed, lw.attn_k_fp4.fp4, lw.attn_k_fp4.sc, d_attn_k, T, kv_dim, D, lw.attn_k_fp4.global_scale, stream);
                 launch_qwen4_nvfp4_gemm_wmma_gfx11(d_mixed, lw.attn_v_fp4.fp4, lw.attn_v_fp4.sc, d_attn_v, T, kv_dim, D, lw.attn_v_fp4.global_scale, stream);
@@ -6232,8 +6239,9 @@ void Qwen4Model::forward_batch_hidden_gpu(
                     nullptr, nullptr, lw.lin_in_proj_b, lin_vh_loc, d_lin_b,
                     T, D, stream,
                     lw.lin_qkv_fp4.global_scale, lw.lin_z_fp4.global_scale, 1.0f, 1.0f);
-            } else if (T > gemv_max_t && T <= 128 && fast_fp8 && q4_rocm_is_gfx11_rdna3() &&
-                       lw.lin_qkv_fp4.fp4 && lw.lin_z_fp4.fp4 && (D % 32) == 0) {
+            } else if (T > gemv_max_t && fast_fp8 && q4_rocm_is_gfx11_rdna3() &&
+                       lw.lin_qkv_fp4.fp4 && lw.lin_z_fp4.fp4 && (D % 32) == 0 &&
+                       T <= q4_nvfp4_wmma_max_m()) {
                 launch_qwen4_nvfp4_gemm_wmma_gfx11(d_mixed, lw.lin_qkv_fp4.fp4, lw.lin_qkv_fp4.sc, d_lin_qkv, T, lin_conv_dim, D, lw.lin_qkv_fp4.global_scale, stream);
                 launch_qwen4_nvfp4_gemm_wmma_gfx11(d_mixed, lw.lin_z_fp4.fp4, lw.lin_z_fp4.sc, d_lin_z, T, val_dim, D, lw.lin_z_fp4.global_scale, stream);
                 gemm_bf16(T, lin_vh_loc, D, d_mixed, lw.lin_in_proj_a, d_lin_a);
@@ -6361,8 +6369,9 @@ void Qwen4Model::forward_batch_hidden_gpu(
                     lw.idx_qk_fp4.fp4, lw.idx_qk_fp4.sc, nullptr, idx_qk_dim, d_idx_qk,
                     T, D, stream,
                     lw.attn_q_fp4.global_scale, lw.attn_k_fp4.global_scale, lw.attn_v_fp4.global_scale, lw.idx_qk_fp4.global_scale);
-            } else if (T > gemv_max_t && T <= 128 && fast_fp8 && q4_rocm_is_gfx11_rdna3() &&
-                       lw.attn_q_fp4.fp4 && lw.attn_k_fp4.fp4 && lw.attn_v_fp4.fp4 && lw.idx_qk_fp4.fp4 && (D % 32) == 0) {
+            } else if (T > gemv_max_t && fast_fp8 && q4_rocm_is_gfx11_rdna3() &&
+                       lw.attn_q_fp4.fp4 && lw.attn_k_fp4.fp4 && lw.attn_v_fp4.fp4 && lw.idx_qk_fp4.fp4 && (D % 32) == 0 &&
+                       T <= q4_nvfp4_wmma_max_m()) {
                 launch_qwen4_nvfp4_gemm_wmma_gfx11(d_mixed, lw.attn_q_fp4.fp4, lw.attn_q_fp4.sc, d_attn_qproj, T, q_dim * 2, D, lw.attn_q_fp4.global_scale, stream);
                 launch_qwen4_nvfp4_gemm_wmma_gfx11(d_mixed, lw.attn_k_fp4.fp4, lw.attn_k_fp4.sc, d_attn_k, T, kv_dim, D, lw.attn_k_fp4.global_scale, stream);
                 launch_qwen4_nvfp4_gemm_wmma_gfx11(d_mixed, lw.attn_v_fp4.fp4, lw.attn_v_fp4.sc, d_attn_v, T, kv_dim, D, lw.attn_v_fp4.global_scale, stream);

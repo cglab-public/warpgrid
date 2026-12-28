@@ -342,6 +342,17 @@ static void test_gfx11_fp8_e4m3_to_bf16_bits() {
     }
 }
 
+static void test_gfx11_use_nvfp4_wmma_large_m_dense() {
+    EXPECT_TRUE(ink::gfx11::use_nvfp4_wmma_large_m_dense(64, 128, 64));
+    EXPECT_TRUE(ink::gfx11::use_nvfp4_wmma_large_m_dense(2048, 8192, 2048));
+    EXPECT_TRUE(ink::gfx11::use_nvfp4_wmma_large_m_dense(4096, 512, 2048));
+    EXPECT_TRUE(!ink::gfx11::use_nvfp4_wmma_large_m_dense(63, 2048, 2048));
+    EXPECT_TRUE(!ink::gfx11::use_nvfp4_wmma_large_m_dense(128, 192, 2048));
+    EXPECT_TRUE(!ink::gfx11::use_nvfp4_wmma_large_m_dense(128, 2048, 96));
+    EXPECT_TRUE(!ink::gfx11::use_nvfp4_wmma_large_m_dense(128, 0, 2048));
+    EXPECT_TRUE(!ink::gfx11::use_nvfp4_wmma_large_m_dense(128, 2048, 0));
+}
+
 static void test_qwen4_rocm_cold_moe_pool_and_lru() {
     const auto lo = ink::Qwen4ColdExpertStageLayout::make(64, 16, 64, 16);
     EXPECT_EQ(lo.off_gate_w, 0u);
@@ -19116,6 +19127,7 @@ int main(int argc, char** argv) {
     run_test("test_gfx11_nvfp4_unpack", test_gfx11_nvfp4_unpack);
     run_test("test_gfx11_rdna3_arch_and_wmma_dispatch", test_gfx11_rdna3_arch_and_wmma_dispatch);
     run_test("test_gfx11_fp8_e4m3_to_bf16_bits", test_gfx11_fp8_e4m3_to_bf16_bits);
+    run_test("test_gfx11_use_nvfp4_wmma_large_m_dense", test_gfx11_use_nvfp4_wmma_large_m_dense);
     run_test("test_qwen4_rocm_cold_moe_pool_and_lru", test_qwen4_rocm_cold_moe_pool_and_lru);
     run_test("test_qwen4_rocm_cold_moe_read_batch_and_ram_tier", test_qwen4_rocm_cold_moe_read_batch_and_ram_tier);
     run_test("test_qwen4_rocm_cold_dma_ring_pipeline_and_recovery", test_qwen4_rocm_cold_dma_ring_pipeline_and_recovery);

@@ -2261,6 +2261,10 @@ bool qwen4_rocm_supports_chunked_deltanet() {
 }
 
 bool qwen4_rocm_supports_chunked_deltanet_prefill() {
+    if (q4_host_is_gfx1100()) {
+        const char* env = std::getenv("WARPGRID_Q4_DELTANET_GFX1100");
+        if (!env || std::atoi(env) != 0) return false;
+    }
     return q4_host_is_gfx950() || q4_host_is_gfx11_wmma();
 }
 
@@ -13776,6 +13780,89 @@ __global__ void qwen4_nvfp4_gemm_wmma_gfx11_kernel(
 #endif
 }
 
+__global__ __launch_bounds__(256) void qwen4_nvfp4_gemm_wmma_large_m_gfx11_kernel(
+    const __hip_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ w_fp4,
+    const uint8_t* __restrict__ w_sc,
+    float global_scale,
+    __hip_bfloat16* __restrict__ y,
+    int M, int N, int K) {
+#if Q4_IS_GFX11_RDNA3
+    const int m0 = blockIdx.y * 96;
+    const int len = q4_min(96, M - m0);
+    if (len <= 0) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 15;
+    const int half = (tid >> 4) & 1;
+    const int wave = tid >> 5;
+    const int tok = (wave >> 2) * 48;
+    const int col = (wave & 3) * 16 + lane;
+    const int n0 = blockIdx.x * 128;
+    const int wr = tid >> 1;
+    const size_t row = (size_t)(n0 + wr);
+    const size_t pair = row * (size_t)(K >> 5) + (size_t)(tid & 1);
+    const uint4* packed = reinterpret_cast<const uint4*>(w_fp4) + pair;
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(w_sc) + pair;
+    const uint4* src = reinterpret_cast<const uint4*>(x) + (size_t)m0 * (size_t)(K >> 3) + (size_t)(tid & 7);
+
+    __shared__ uint4 data[128 + 96][9];
+    q4_f32x8_t acc[3][2][2] = {};
+    uint4 bits, x0, x1, x2;
+    uint16_t sc;
+    const int k_stride_x = K >> 3;
+    auto load = [&](int k) {
+        bits = packed[k * 2];
+        sc = scales[k * 2];
+        auto load_x = [&](int i) { return src[(size_t)q4_min((tid >> 3) + i, len - 1) * k_stride_x + k * 8]; };
+        x0 = load_x(0);
+        x1 = load_x(32);
+        x2 = load_x(64);
+    };
+    load(0);
+    const int n_k64 = K >> 6;
+    #pragma unroll 1
+    for (int k = 0; k < n_k64; ++k) {
+        __syncthreads();
+        gfx1100_moe::stage_weights(data[wr] + 4 * (tid & 1), bits, sc);
+        data[128 + (tid >> 3)][tid & 7] = x0;
+        data[160 + (tid >> 3)][tid & 7] = x1;
+        data[192 + (tid >> 3)][tid & 7] = x2;
+        __syncthreads();
+        if (k + 1 < n_k64) load(k + 1);
+        if (tok >= len) continue;
+        #pragma unroll 2
+        for (int p = 0; p < 4; ++p) {
+            const auto a = gfx1100_moe::read_fragment(data[col] + p * 2);
+            const auto b = gfx1100_moe::read_fragment(data[64 + col] + p * 2);
+            #pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                if (tok + 16 * i >= len) continue;
+                const auto xv = gfx1100_moe::read_fragment(data[128 + tok + lane + 16 * i] + p * 2);
+                auto& lo = acc[i][0][p & 1];
+                auto& hi = acc[i][1][p & 1];
+                lo = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xv, a, lo);
+                hi = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xv, b, hi);
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const auto a = acc[i][0][0] + acc[i][0][1];
+        const auto b = acc[i][1][0] + acc[i][1][1];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int r = tok + 16 * i + 2 * j + half;
+            if (r >= len) continue;
+            __hip_bfloat16* dst = y + (size_t)(m0 + r) * (size_t)N + (size_t)(n0 + col);
+            dst[0] = __float2bfloat16(a[j] * global_scale);
+            dst[64] = __float2bfloat16(b[j] * global_scale);
+        }
+    }
+#else
+    (void)x; (void)w_fp4; (void)w_sc; (void)global_scale; (void)y; (void)M; (void)N; (void)K;
+#endif
+}
+
 bool q4_rocm_is_gfx11_rdna3() {
     return q4_host_is_gfx1100();
 }
@@ -13789,6 +13876,12 @@ void launch_qwen4_nvfp4_gemm_wmma_gfx11(
     float global_scale,
     hipStream_t stream) {
     if (M <= 0 || N <= 0 || K <= 0) return;
+    if (gfx11::use_nvfp4_wmma_large_m_dense(M, N, K)) {
+        dim3 grid(N / 128, (M + 95) / 96);
+        hipLaunchKernelGGL(qwen4_nvfp4_gemm_wmma_large_m_gfx11_kernel, grid, dim3(256), 0, stream,
+                           x, w_fp4, w_sc, global_scale, y, M, N, K);
+        return;
+    }
     dim3 grid((N + 63) / 64, (M + 15) / 16);
     hipLaunchKernelGGL(qwen4_nvfp4_gemm_wmma_gfx11_kernel, grid, dim3(128), 0, stream,
                        x, w_fp4, w_sc, global_scale, y, M, N, K);
@@ -13801,19 +13894,21 @@ __global__ void qwen4_hc_up_mix_wmma_gfx11_kernel(
     __hip_bfloat16* __restrict__ mixed_out,
     int T, int D, int lowrank) {
 #if Q4_IS_GFX11_RDNA3
+    constexpr int kBM = 48;
+    constexpr int kFrags = 3;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const int ml = lane & 15;
     const int half = lane >> 4;
-    const int m0 = blockIdx.y * 16;
-    const int tile_m = (m0 + 16 <= T) ? 16 : (T - m0);
+    const int m0 = blockIdx.y * kBM;
+    const int tile_m = (m0 + kBM <= T) ? kBM : (T - m0);
     if (tile_m <= 0) return;
     const int d = (blockIdx.x * 4 + wid) * 16 + ml;
 
-    __shared__ __align__(32) short sh_a[16][264];
+    __shared__ __align__(32) short sh_a[kBM][264];
     const int lr8 = lowrank >> 3;
-    for (int idx = tid; idx < 16 * lr8; idx += 128) {
+    for (int idx = tid; idx < kBM * lr8; idx += 128) {
         const int lm = idx / lr8;
         const int v = idx - lm * lr8;
         uint4 val = make_uint4(0u, 0u, 0u, 0u);
@@ -13825,38 +13920,46 @@ __global__ void qwen4_hc_up_mix_wmma_gfx11_kernel(
     __syncthreads();
 
     if (d >= D) return;
-    float mix[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float mix[kFrags][8] = {};
 
     #pragma unroll
     for (int s = 0; s < 4; ++s) {
         const __hip_bfloat16* wr = w_up + (size_t)(s * D + d) * lowrank;
-        q4_f32x8_t acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        q4_f32x8_t acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        q4_f32x8_t acc[kFrags][2] = {};
         for (int k = 0; k < lowrank; k += 32) {
-            const q4_s16x16_t a0 = *reinterpret_cast<const q4_s16x16_t*>(&sh_a[ml][k]);
-            const q4_s16x16_t a1 = *reinterpret_cast<const q4_s16x16_t*>(&sh_a[ml][k + 16]);
             const q4_s16x16_t b0 = *reinterpret_cast<const q4_s16x16_t*>(wr + k);
             const q4_s16x16_t b1 = *reinterpret_cast<const q4_s16x16_t*>(wr + k + 16);
-            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc0);
-            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, acc1);
+            #pragma unroll
+            for (int fm = 0; fm < kFrags; ++fm) {
+                const q4_s16x16_t a0 = *reinterpret_cast<const q4_s16x16_t*>(&sh_a[fm * 16 + ml][k]);
+                const q4_s16x16_t a1 = *reinterpret_cast<const q4_s16x16_t*>(&sh_a[fm * 16 + ml][k + 16]);
+                acc[fm][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc[fm][0]);
+                acc[fm][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, acc[fm][1]);
+            }
         }
-        const q4_f32x8_t logit = acc0 + acc1;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int lm = 2 * j + half;
-            if (lm < tile_m) {
-                const float w = q4_sigmoid(logit[j]);
-                const float xn = __bfloat162float(hyper_norm[(size_t)((m0 + lm) * 4 + s) * D + d]);
-                mix[j] = fmaf(w, xn, mix[j]);
+        for (int fm = 0; fm < kFrags; ++fm) {
+            const q4_f32x8_t logit = acc[fm][0] + acc[fm][1];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int lm = fm * 16 + 2 * j + half;
+                if (lm < tile_m) {
+                    const float w = q4_sigmoid(logit[j]);
+                    const float xn = __bfloat162float(hyper_norm[(size_t)((m0 + lm) * 4 + s) * D + d]);
+                    mix[fm][j] = fmaf(w, xn, mix[fm][j]);
+                }
             }
         }
     }
 
     #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int lm = 2 * j + half;
-        if (lm < tile_m) {
-            mixed_out[(size_t)(m0 + lm) * D + d] = __float2bfloat16(mix[j] * 0.25f);
+    for (int fm = 0; fm < kFrags; ++fm) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int lm = fm * 16 + 2 * j + half;
+            if (lm < tile_m) {
+                mixed_out[(size_t)(m0 + lm) * D + d] = __float2bfloat16(mix[fm][j] * 0.25f);
+            }
         }
     }
 #else
@@ -13872,7 +13975,7 @@ void launch_qwen4_hc_up_mix_wmma_gfx11(
     int T, int D, int lowrank,
     hipStream_t stream) {
     if (T <= 0 || D <= 0 || lowrank <= 0 || lowrank > 256 || (lowrank & 31) != 0) return;
-    dim3 grid((D + 63) / 64, (T + 15) / 16);
+    dim3 grid((D + 63) / 64, (T + 47) / 48);
     hipLaunchKernelGGL(qwen4_hc_up_mix_wmma_gfx11_kernel, grid, dim3(128), 0, stream,
                        hc_down, w_up, hyper_norm, mixed_out, T, D, lowrank);
 }
