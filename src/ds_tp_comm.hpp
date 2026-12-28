@@ -43,6 +43,72 @@ using DsGpuStream = cudaStream_t;
 
 namespace ink {
 
+inline uint32_t plan_rdma_big_chunks(uint32_t w_T, uint32_t c_start[4], uint32_t c_len[4], uint32_t min_chunk = 128u) {
+    if (min_chunk >= 512u) {
+        if (w_T >= 2048u) {
+            uint32_t q = ((w_T >> 2) + 127u) & ~127u;
+            if (q < 512u || q * 3u + 512u > w_T) q = 512u;
+            c_start[0] = 0u;
+            c_len[0] = q;
+            c_start[1] = q;
+            c_len[1] = q;
+            c_start[2] = 2u * q;
+            c_len[2] = q;
+            c_start[3] = 3u * q;
+            c_len[3] = w_T - 3u * q;
+            return 4u;
+        }
+        if (w_T >= 1536u) {
+            uint32_t q = 640u;
+            if (2u * q + 512u > w_T) q = 512u;
+            c_start[0] = 0u;
+            c_len[0] = q;
+            c_start[1] = q;
+            c_len[1] = q;
+            c_start[2] = 2u * q;
+            c_len[2] = w_T - 2u * q;
+            return 3u;
+        }
+        if (w_T >= 1024u) {
+            uint32_t t0 = ((w_T >> 1) + 127u) & ~127u;
+            if (t0 < 512u || w_T - t0 < 512u) t0 = 512u;
+            c_start[0] = 0u;
+            c_len[0] = t0;
+            c_start[1] = t0;
+            c_len[1] = w_T - t0;
+            return 2u;
+        }
+        c_start[0] = 0u;
+        c_len[0] = w_T;
+        return 1u;
+    }
+    if (w_T >= 512u) {
+        uint32_t q = ((w_T >> 2) + 63u) & ~63u;
+        if (q == 0u || q * 3u >= w_T) q = w_T >> 2;
+        c_start[0] = 0u;
+        c_len[0] = q;
+        c_start[1] = q;
+        c_len[1] = q;
+        c_start[2] = 2u * q;
+        c_len[2] = q;
+        c_start[3] = 3u * q;
+        c_len[3] = w_T - 3u * q;
+        return 4u;
+    }
+    if (w_T >= 256u) {
+        uint32_t t0 = ((w_T >> 1) + 127u) & ~127u;
+        if (t0 == 0u || t0 >= w_T) t0 = w_T >> 1;
+        c_start[0] = 0u;
+        c_len[0] = t0;
+        c_start[1] = t0;
+        c_len[1] = w_T - t0;
+        return 2u;
+    }
+    c_start[0] = 0u;
+    c_len[0] = w_T;
+    return 1u;
+}
+
 struct DsEpPlan {
     int tp_size = 1;
     int tp_rank = 0;

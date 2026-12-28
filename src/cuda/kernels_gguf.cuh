@@ -318,6 +318,8 @@ void launch_dspark_mqa_sink_attn_batched(const float* q, const float* kv_ring_ba
 void launch_f32_to_bf16(const float* src, uint16_t* dst, size_t n, cudaStream_t stream);
 void launch_copy_u4(const void* src, void* dst, size_t n_bytes, cudaStream_t stream);
 void launch_bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t stream);
+void launch_add_bf16_inplace(uint16_t* dst, const uint16_t* peer, size_t n, cudaStream_t stream);
+void launch_add_bf16_pair_to_f32(const uint16_t* a, const uint16_t* b, float* dst, size_t n, cudaStream_t stream);
 void launch_rdma_pack_bf16_signal(const float* src, uint16_t* send_arena,
                                   uint32_t elems, uint32_t slot_elems, uint32_t slot_mask,
                                   uint32_t* d_seq_counter, uint32_t* ctrl_elems, uint32_t* ctrl_doorbell,

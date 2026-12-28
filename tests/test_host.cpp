@@ -46911,6 +46911,63 @@ int main(int argc, char** argv) {
             EXPECT_EQ(out_bf16_a[i], out_bf16_b[i]);
         }
     });
+
+    run_test("wave5_rdma_big_chunk_plan_and_batch_prior", []() {
+        uint32_t cs[4] = {}, cl[4] = {};
+        uint32_t n1 = ink::plan_rdma_big_chunks(128u, cs, cl);
+        EXPECT_EQ(n1, 1u);
+        EXPECT_EQ(cs[0], 0u);
+        EXPECT_EQ(cl[0], 128u);
+
+        uint32_t n2 = ink::plan_rdma_big_chunks(384u, cs, cl);
+        EXPECT_EQ(n2, 2u);
+        EXPECT_EQ(cs[0], 0u);
+        EXPECT_EQ(cl[0] + cl[1], 384u);
+        EXPECT_TRUE(cl[0] > 0u && cl[1] > 0u);
+        EXPECT_EQ(cs[1], cl[0]);
+
+        uint32_t n4 = ink::plan_rdma_big_chunks(1984u, cs, cl);
+        EXPECT_EQ(n4, 4u);
+        uint32_t sum = 0u;
+        for (uint32_t i = 0u; i < n4; ++i) {
+            EXPECT_EQ(cs[i], sum);
+            EXPECT_TRUE(cl[i] > 0u);
+            sum += cl[i];
+        }
+        EXPECT_EQ(sum, 1984u);
+
+        uint32_t n3 = ink::plan_rdma_big_chunks(1980u, cs, cl, 512u);
+        EXPECT_EQ(n3, 3u);
+        uint32_t sum3 = 0u;
+        for (uint32_t i = 0u; i < n3; ++i) {
+            EXPECT_EQ(cs[i], sum3);
+            EXPECT_TRUE(cl[i] >= 512u);
+            sum3 += cl[i];
+        }
+        EXPECT_EQ(sum3, 1980u);
+
+        double b2_2 = ink::dspark_batch_prior_round_ms(2, 2, false);
+        double b2_4 = ink::dspark_batch_prior_round_ms(2, 4, false);
+        double b2_8 = ink::dspark_batch_prior_round_ms(2, 8, false);
+        EXPECT_TRUE(b2_2 > 24.0 && b2_2 < b2_4 && b2_4 < b2_8);
+        EXPECT_TRUE(ink::dspark_batch_prior_round_ms(2, 6, true) < ink::dspark_batch_prior_round_ms(2, 6, false));
+
+        double b4_4 = ink::dspark_batch_prior_round_ms(4, 4, false);
+        double b4_8 = ink::dspark_batch_prior_round_ms(4, 8, false);
+        double b4_16 = ink::dspark_batch_prior_round_ms(4, 16, false);
+        EXPECT_TRUE(b4_4 > 35.0 && b4_4 < b4_8 && b4_8 < b4_16);
+        EXPECT_TRUE(ink::dspark_batch_prior_round_ms(4, 12, true) < ink::dspark_batch_prior_round_ms(4, 12, false));
+
+#ifndef _WIN32
+        ink::EngramTable tbl;
+        int ran = 0;
+        for (int iter = 0; iter < 3; ++iter) {
+            tbl.run_prefetch_async([&ran, iter]() { ran += (iter + 1); });
+            tbl.wait_prefetch();
+        }
+        EXPECT_EQ(ran, 6);
+#endif
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

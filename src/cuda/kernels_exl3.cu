@@ -2082,15 +2082,15 @@ bool try_exl3_prefill_dense_fp8(const __half* xh, const uint32_t* trellis, const
         st.invalidate_pre_amax(xh);
         return false;
     }
-    uint32_t m_main = M & ~15u;
+    uint32_t m_main = M & ~127u;
     uint32_t m_rem = M - m_main;
-    uint32_t m_pad = (M + 15u) & ~15u;
+    uint32_t m_pad = (M + 127u) & ~127u;
     Exl3Fp8DenseState& st = exl3_fp8_dense_state();
     std::lock_guard<std::mutex> lk(st.mu);
     if (!st.init_if_needed()) return false;
     if (!st.ensure_buffers((size_t)N * K, (size_t)m_pad * K)) return false;
     size_t elem_bytes = OUT_BF16 ? sizeof(uint16_t) : sizeof(float);
-    if (m_rem > 0u && !st.ensure_y_tail((size_t)16u * N * elem_bytes)) return false;
+    if (m_rem > 0u && !st.ensure_y_tail((size_t)128u * N * elem_bytes)) return false;
     if (st.ev_recorded && stream != st.last_stream) {
         cudaStreamWaitEvent(stream, st.ev_done, 0);
     }
@@ -2153,11 +2153,11 @@ bool try_exl3_prefill_dense_fp8(const __half* xh, const uint32_t* trellis, const
     cublasLtMatrixLayout_t layA_t = nullptr, layC_t = nullptr;
     Exl3Fp8DenseState::CachedAlgo ca_t{};
     if (ca.ok && m_rem > 0u) {
-        if (cublasLtMatrixLayoutCreate(&layA_t, CUDA_R_8F_E4M3, K, 16u, K) != CUBLAS_STATUS_SUCCESS ||
-            cublasLtMatrixLayoutCreate(&layC_t, out_type, N, 16u, N) != CUBLAS_STATUS_SUCCESS) {
+        if (cublasLtMatrixLayoutCreate(&layA_t, CUDA_R_8F_E4M3, K, 128u, K) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&layC_t, out_type, N, 128u, N) != CUBLAS_STATUS_SUCCESS) {
             ca.ok = false;
         } else {
-            Exl3Fp8DenseState::AlgoKey key_t{16u, N, K, N, OUT_BF16};
+            Exl3Fp8DenseState::AlgoKey key_t{128u, N, K, N, OUT_BF16};
             auto it_t = st.algo_cache.find(key_t);
             if (it_t != st.algo_cache.end()) {
                 ca_t = it_t->second;
