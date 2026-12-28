@@ -810,7 +810,7 @@ void launch_qwen4_sparse_attn_fp8(
     __hip_bfloat16* out,
     int T, int start_pos, int Hq, int Hkv, int head_dim,
     int idx_heads, int idx_dim, int compress_ratio, int budget,
-    hipStream_t stream);
+    hipStream_t stream, float* d_split_buf = nullptr);
 
 void launch_qwen4_sparse_attn_dpos_fp8(
     const __hip_bfloat16* q, const __hip_bfloat16* gate,
@@ -841,6 +841,13 @@ void launch_qwen4_nvfp4_gemm_wmma_gfx11(
     __hip_bfloat16* y,
     int M, int N, int K,
     float global_scale,
+    hipStream_t stream);
+void launch_qwen4_hc_up_mix_wmma_gfx11(
+    const __hip_bfloat16* hc_down,
+    const __hip_bfloat16* w_up,
+    const __hip_bfloat16* hyper_norm,
+    __hip_bfloat16* mixed_out,
+    int T, int D, int lowrank,
     hipStream_t stream);
 
 void launch_qwen4_moe_dedup_nvfp4(

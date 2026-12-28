@@ -569,6 +569,9 @@ public:
     std::vector<hipGraphExec_t> batch_decode_graphs;
     std::vector<bool> batch_decode_graph_warmed;
     std::vector<int32_t> last_batch_decode_slots;
+    std::unordered_map<uint64_t, hipGraphExec_t> batch_verify_graphs;
+    std::unordered_map<uint64_t, bool> batch_verify_graph_warmed;
+    uint64_t last_batch_verify_slot_key = 0;
 
     // Scratch buffers
     int32_t* d_tokens = nullptr;

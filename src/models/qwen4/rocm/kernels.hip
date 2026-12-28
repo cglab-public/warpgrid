@@ -13794,6 +13794,89 @@ void launch_qwen4_nvfp4_gemm_wmma_gfx11(
                        x, w_fp4, w_sc, global_scale, y, M, N, K);
 }
 
+__global__ void qwen4_hc_up_mix_wmma_gfx11_kernel(
+    const __hip_bfloat16* __restrict__ hc_down,
+    const __hip_bfloat16* __restrict__ w_up,
+    const __hip_bfloat16* __restrict__ hyper_norm,
+    __hip_bfloat16* __restrict__ mixed_out,
+    int T, int D, int lowrank) {
+#if Q4_IS_GFX11_RDNA3
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int ml = lane & 15;
+    const int half = lane >> 4;
+    const int m0 = blockIdx.y * 16;
+    const int tile_m = (m0 + 16 <= T) ? 16 : (T - m0);
+    if (tile_m <= 0) return;
+    const int d = (blockIdx.x * 4 + wid) * 16 + ml;
+
+    __shared__ __align__(32) short sh_a[16][264];
+    const int lr8 = lowrank >> 3;
+    for (int idx = tid; idx < 16 * lr8; idx += 128) {
+        const int lm = idx / lr8;
+        const int v = idx - lm * lr8;
+        uint4 val = make_uint4(0u, 0u, 0u, 0u);
+        if (lm < tile_m) {
+            val = *reinterpret_cast<const uint4*>(hc_down + (size_t)(m0 + lm) * lowrank + v * 8);
+        }
+        *reinterpret_cast<uint4*>(&sh_a[lm][v * 8]) = val;
+    }
+    __syncthreads();
+
+    if (d >= D) return;
+    float mix[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const __hip_bfloat16* wr = w_up + (size_t)(s * D + d) * lowrank;
+        q4_f32x8_t acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        q4_f32x8_t acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int k = 0; k < lowrank; k += 32) {
+            const q4_s16x16_t a0 = *reinterpret_cast<const q4_s16x16_t*>(&sh_a[ml][k]);
+            const q4_s16x16_t a1 = *reinterpret_cast<const q4_s16x16_t*>(&sh_a[ml][k + 16]);
+            const q4_s16x16_t b0 = *reinterpret_cast<const q4_s16x16_t*>(wr + k);
+            const q4_s16x16_t b1 = *reinterpret_cast<const q4_s16x16_t*>(wr + k + 16);
+            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc0);
+            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, acc1);
+        }
+        const q4_f32x8_t logit = acc0 + acc1;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int lm = 2 * j + half;
+            if (lm < tile_m) {
+                const float w = q4_sigmoid(logit[j]);
+                const float xn = __bfloat162float(hyper_norm[(size_t)((m0 + lm) * 4 + s) * D + d]);
+                mix[j] = fmaf(w, xn, mix[j]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int lm = 2 * j + half;
+        if (lm < tile_m) {
+            mixed_out[(size_t)(m0 + lm) * D + d] = __float2bfloat16(mix[j] * 0.25f);
+        }
+    }
+#else
+    (void)hc_down; (void)w_up; (void)hyper_norm; (void)mixed_out; (void)T; (void)D; (void)lowrank;
+#endif
+}
+
+void launch_qwen4_hc_up_mix_wmma_gfx11(
+    const __hip_bfloat16* hc_down,
+    const __hip_bfloat16* w_up,
+    const __hip_bfloat16* hyper_norm,
+    __hip_bfloat16* mixed_out,
+    int T, int D, int lowrank,
+    hipStream_t stream) {
+    if (T <= 0 || D <= 0 || lowrank <= 0 || lowrank > 256 || (lowrank & 31) != 0) return;
+    dim3 grid((D + 63) / 64, (T + 15) / 16);
+    hipLaunchKernelGGL(qwen4_hc_up_mix_wmma_gfx11_kernel, grid, dim3(128), 0, stream,
+                       hc_down, w_up, hyper_norm, mixed_out, T, D, lowrank);
+}
+
 #include "models/qwen4/rocm/kv_fp8_kernels.hiph"
 
 } // namespace ink

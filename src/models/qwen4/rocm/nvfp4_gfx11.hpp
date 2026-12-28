@@ -55,6 +55,14 @@ Q4_PACK_INLINE float e4m3(uint8_t code) {
     return __builtin_bit_cast(float, bits);
 }
 
+Q4_PACK_INLINE uint16_t e4m3_to_bf16_bits(uint8_t code) {
+    const uint32_t mag = code & 127u;
+    if (mag == 127u) return 0u;
+    const uint32_t sign = (code & 128u) << 8;
+    if (mag >= 8u) return static_cast<uint16_t>(sign | ((mag << 4) + 0x3C00u));
+    return static_cast<uint16_t>(__builtin_bit_cast(uint32_t, e4m3(code)) >> 16);
+}
+
 // Half-group (8 NVFP4 weights -> 8 BF16) register-only expansion for RDNA4
 // (gfx12xx) wave32 WMMA, where lanes 0..15 hold K=0..7 and lanes 16..31 hold K=8..15.
 Q4_PACK_INLINE Bf16x8 unpack8(uint32_t w, uint8_t scale_code) {
