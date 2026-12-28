@@ -4,6 +4,7 @@
 #include "dashboard_html.hpp"
 #include "expert_pool.hpp"
 #include "json.hpp"
+#include "sampling.hpp"
 #include "pp_comm.hpp"
 #include "pp_wan_scheduler.hpp"
 #include "reap_profile.hpp"
@@ -1819,5 +1820,76 @@ public:
         return out;
     }
 };
+
+inline std::string sanitize_utf8_for_json(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            out.push_back(static_cast<char>(c));
+            ++i;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size() &&
+                   (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 && c >= 0xC2) {
+            out.append(s, i, 2);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size() &&
+                   (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(s[i + 2]) & 0xC0) == 0x80) {
+            out.append(s, i, 3);
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size() &&
+                   (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(s[i + 2]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(s[i + 3]) & 0xC0) == 0x80 && c <= 0xF4) {
+            out.append(s, i, 4);
+            i += 4;
+        } else {
+            out.append("\xEF\xBF\xBD");
+            ++i;
+        }
+    }
+    return out;
+}
+
+inline json::Value string_to_utf8_bytes_json(const std::string& s) {
+    json::Value arr;
+    arr.type = json::Value::Array;
+    arr.arr.reserve(s.size());
+    for (unsigned char c : s) {
+        arr.arr.push_back(json::Value{json::Value::Number, false, static_cast<double>(c), ""});
+    }
+    return arr;
+}
+
+template <typename DecodeFn>
+inline json::Value build_openai_logprobs_json(const std::vector<TokenLogprobEntry>& entries,
+                                              DecodeFn&& decode_token) {
+    json::Value content;
+    content.type = json::Value::Array;
+    for (const auto& e : entries) {
+        const std::string raw_tok = decode_token(e.token_id);
+        json::Value item;
+        item["token"] = json::Value{json::Value::String, false, 0, sanitize_utf8_for_json(raw_tok)};
+        item["logprob"] = json::Value{json::Value::Number, false, static_cast<double>(e.logprob)};
+        item["bytes"] = string_to_utf8_bytes_json(raw_tok);
+        json::Value top;
+        top.type = json::Value::Array;
+        for (const auto& kv : e.top) {
+            const std::string raw_alt = decode_token(kv.first);
+            json::Value t;
+            t["token"] = json::Value{json::Value::String, false, 0, sanitize_utf8_for_json(raw_alt)};
+            t["logprob"] = json::Value{json::Value::Number, false, static_cast<double>(kv.second)};
+            t["bytes"] = string_to_utf8_bytes_json(raw_alt);
+            top.arr.push_back(std::move(t));
+        }
+        item["top_logprobs"] = std::move(top);
+        content.arr.push_back(std::move(item));
+    }
+    json::Value out;
+    out["content"] = std::move(content);
+    return out;
+}
 
 } // namespace ink
