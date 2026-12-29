@@ -19031,6 +19031,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_pap_ace.inc"
 #include "treestack.hpp"
 #include "test_treestack_and_gumbo.inc"
+#include "test_nemochonk_treestack.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -48268,6 +48269,8 @@ int main(int argc, char** argv) {
     run_test("treestack_qwen4_memory_budget_16_nodes", treestack_gumbo_tests::test_treestack_qwen4_memory_budget_16_nodes);
     run_test("treestack_invalid_trees_rejected", treestack_gumbo_tests::test_treestack_invalid_trees_rejected);
     run_test("gumbo_metal_rocm_host_tree_selection_and_verify_parity", treestack_gumbo_tests::test_gumbo_metal_rocm_host_tree_selection_and_verify_parity);
+    run_test("nemochonk_treestack_snapshot_budget_422b", nemochonk_treestack_tests::test_nemochonk_treestack_snapshot_budget_422b);
+    run_test("nemochonk_treestack_householder_gdp_host_bit_exact", nemochonk_treestack_tests::test_nemochonk_treestack_householder_gdp_host_bit_exact);
     run_test("muse_glimmer_kvqsa_config_thresholds_and_bounds", muse_glimmer_kvqsa_tests::test_config_thresholds_and_bounds);
     run_test("muse_glimmer_kvqsa_loader_roundtrip_and_validation", muse_glimmer_kvqsa_tests::test_loader_roundtrip_and_validation);
     run_test("muse_glimmer_kvqsa_compress_score_and_topk_cpu", muse_glimmer_kvqsa_tests::test_compress_score_and_topk_cpu);

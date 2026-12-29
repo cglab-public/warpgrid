@@ -10,6 +10,7 @@
 #include "prefix_cache.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
+#include "treestack.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
 #include "metal/kernels_metallib_embed.hpp"
 #else
@@ -525,6 +526,10 @@ struct NemoChonkModel::Impl {
     id<MTLComputePipelineState> p_split_qkv = nil;
     id<MTLComputePipelineState> p_gdp_rec = nil;
     id<MTLComputePipelineState> p_gdp_rec_ragged = nil;
+    id<MTLComputePipelineState> p_gdp_conv_tree = nil;
+    id<MTLComputePipelineState> p_gdp_conv_tree_commit = nil;
+    id<MTLComputePipelineState> p_gdp_rec_treestack = nil;
+    id<MTLComputePipelineState> p_gdp_rec_treestack_commit = nil;
     id<MTLComputePipelineState> p_gdp_wy_prep = nil;
     id<MTLComputePipelineState> p_gdp_wy_scan = nil;
     id<MTLComputePipelineState> p_gdp_wy_out = nil;
@@ -989,6 +994,10 @@ struct NemoChonkModel::Impl {
         p_split_qkv = load_pso("nc_split_qkv");
         p_gdp_rec = load_pso("nc_gdp_recurrence");
         p_gdp_rec_ragged = load_pso("nc_gdp_recurrence_ragged_batch");
+        p_gdp_conv_tree = load_pso("nc_causal_conv1d_silu_tree_kernel");
+        p_gdp_conv_tree_commit = load_pso("nc_causal_conv1d_silu_tree_commit_kernel");
+        p_gdp_rec_treestack = load_pso("nc_gated_delta_rule_treestack_kernel");
+        p_gdp_rec_treestack_commit = load_pso("nc_gated_delta_rule_treestack_commit_kernel");
         if ([lib newFunctionWithName:@"nc_gdp_wy_prepare"] != nil) {
             p_gdp_wy_prep = load_pso("nc_gdp_wy_prepare");
             p_gdp_wy_scan = load_pso("nc_gdp_wy_scan");

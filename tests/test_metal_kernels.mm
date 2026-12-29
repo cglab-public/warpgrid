@@ -20349,6 +20349,215 @@ kernel void test_wg_tg_reduce(device const float* x [[buffer(0)]],
             time_bench(1u, 2, 10);
             time_bench(8u, 2, 10);
         });
+        run_test("nemochonk_treestack_gdp_and_conv1d_metal_bit_exact_parity", []() {
+            id<MTLComputePipelineState> p_conv_tree = g_ctx.pso("nc_causal_conv1d_silu_tree_kernel");
+            id<MTLComputePipelineState> p_conv_commit = g_ctx.pso("nc_causal_conv1d_silu_tree_commit_kernel");
+            id<MTLComputePipelineState> p_rec_tree = g_ctx.pso("nc_gated_delta_rule_treestack_kernel");
+            id<MTLComputePipelineState> p_rec_commit = g_ctx.pso("nc_gated_delta_rule_treestack_commit_kernel");
+            id<MTLComputePipelineState> p_conv_ref = g_ctx.pso("nc_gdp_conv1d_silu");
+            id<MTLComputePipelineState> p_rec_ref = g_ctx.pso("nc_gdp_recurrence");
+            EXPECT_TRUE(p_conv_tree != nil && p_conv_commit != nil && p_rec_tree != nil && p_rec_commit != nil);
+            EXPECT_TRUE(p_conv_ref != nil && p_rec_ref != nil);
+
+            constexpr uint32_t N = 16u;
+            constexpr uint32_t H = 4u;
+            constexpr uint32_t dk = 128u;
+            constexpr uint32_t dv = 64u;
+            constexpr uint32_t Nh = 3u;
+            constexpr uint32_t Kconv = 4u;
+            constexpr uint32_t C_q = H * dk;
+
+            const int32_t parent[N] = {-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7};
+            const auto sched = ink::treestack_build_schedule(parent, static_cast<int>(N));
+            EXPECT_TRUE(sched.valid);
+            EXPECT_TRUE(sched.max_stack_depth <= 4);
+
+            std::mt19937 rng(1336422u);
+            std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+            std::vector<uint16_t> h_q_in(N * C_q), h_wc(C_q * Kconv), h_cstate(C_q * (Kconv - 1u));
+            std::vector<uint16_t> h_k(N * H * Nh * dk), h_v(N * H * Nh * dv);
+            std::vector<uint16_t> h_dec(N * H), h_beta(N * H * Nh);
+            std::vector<float> h_A(H), h_dt(H), h_ssm(size_t(H) * dv * dk);
+            for (auto& x : h_q_in) x = f32_to_bf16(dist(rng));
+            for (auto& x : h_wc) x = f32_to_bf16(dist(rng));
+            for (auto& x : h_cstate) x = f32_to_bf16(dist(rng));
+            for (auto& x : h_k) x = f32_to_bf16(dist(rng));
+            for (auto& x : h_v) x = f32_to_bf16(dist(rng));
+            for (auto& x : h_dec) x = f32_to_bf16(dist(rng));
+            for (auto& x : h_beta) x = f32_to_bf16(dist(rng));
+            for (auto& x : h_A) x = -1.2f + dist(rng);
+            for (auto& x : h_dt) x = 0.1f + dist(rng);
+            for (auto& x : h_ssm) x = dist(rng) * 0.2f;
+
+            const uint32_t aux_slots = static_cast<uint32_t>(std::max(1, sched.max_stack_depth));
+            EXPECT_TRUE(aux_slots <= 4u);
+
+            auto b_qin = g_ctx.buf(h_q_in.size() * 2u, h_q_in.data());
+            auto b_wc = g_ctx.buf(h_wc.size() * 2u, h_wc.data());
+            auto b_cst = g_ctx.buf(h_cstate.size() * 2u, h_cstate.data());
+            auto b_qout = g_ctx.buf(h_q_in.size() * 2u);
+            auto b_par = g_ctx.buf(N * sizeof(int32_t), parent);
+
+            auto b_k = g_ctx.buf(h_k.size() * 2u, h_k.data());
+            auto b_v = g_ctx.buf(h_v.size() * 2u, h_v.data());
+            auto b_dec = g_ctx.buf(h_dec.size() * 2u, h_dec.data());
+            auto b_beta = g_ctx.buf(h_beta.size() * 2u, h_beta.data());
+            auto b_A = g_ctx.buf(h_A.size() * sizeof(float), h_A.data());
+            auto b_dt = g_ctx.buf(h_dt.size() * sizeof(float), h_dt.data());
+            auto b_ssm = g_ctx.buf(h_ssm.size() * sizeof(float), h_ssm.data());
+            auto b_out = g_ctx.buf(N * H * dv * 2u);
+            auto b_aux = g_ctx.buf(size_t(aux_slots) * H * dv * dk * sizeof(float));
+            auto b_steps = g_ctx.buf(N * sizeof(ink::TreeStackStep), sched.steps);
+
+            const int32_t commit_path[5] = {0, 1, 3, 7, 15};
+            auto b_cpath = g_ctx.buf(5u * sizeof(int32_t), commit_path);
+
+            struct ConvP { uint32_t T; uint32_t C; uint32_t K; uint32_t save_ckpts; uint32_t is_batch; uint32_t slot_stride; };
+            struct RecP { uint32_t T; uint32_t n_heads; uint32_t d_k; uint32_t d_v; uint32_t num_h; uint32_t has_lb; float lb; uint32_t save_ckpts; uint32_t is_batch; uint32_t slot_stride; };
+            ConvP cp{N, C_q, Kconv, 0u, 0u, 0u};
+            ConvP cp_commit{5u, C_q, Kconv, 0u, 0u, 0u};
+            RecP rp{N, H, dk, dv, Nh, 1u, -2.0f, 0u, 0u, 0u};
+            RecP rp_commit{5u, H, dk, dv, Nh, 1u, -2.0f, 0u, 0u, 0u};
+
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            [enc setComputePipelineState:p_conv_tree];
+            [enc setBuffer:b_qin offset:0 atIndex:0];
+            [enc setBuffer:b_wc offset:0 atIndex:1];
+            [enc setBuffer:b_cst offset:0 atIndex:2];
+            [enc setBuffer:b_qout offset:0 atIndex:3];
+            [enc setBuffer:b_par offset:0 atIndex:4];
+            [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(C_q, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:p_rec_tree];
+            [enc setBuffer:b_qout offset:0 atIndex:0];
+            [enc setBuffer:b_k offset:0 atIndex:1];
+            [enc setBuffer:b_v offset:0 atIndex:2];
+            [enc setBuffer:b_dec offset:0 atIndex:3];
+            [enc setBuffer:b_beta offset:0 atIndex:4];
+            [enc setBuffer:b_A offset:0 atIndex:5];
+            [enc setBuffer:b_dt offset:0 atIndex:6];
+            [enc setBuffer:b_ssm offset:0 atIndex:7];
+            [enc setBuffer:b_out offset:0 atIndex:8];
+            [enc setBuffer:b_aux offset:0 atIndex:9];
+            [enc setBuffer:b_steps offset:0 atIndex:10];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:p_rec_commit];
+            [enc setBuffer:b_k offset:0 atIndex:0];
+            [enc setBuffer:b_v offset:0 atIndex:1];
+            [enc setBuffer:b_dec offset:0 atIndex:2];
+            [enc setBuffer:b_beta offset:0 atIndex:3];
+            [enc setBuffer:b_A offset:0 atIndex:4];
+            [enc setBuffer:b_dt offset:0 atIndex:5];
+            [enc setBuffer:b_ssm offset:0 atIndex:6];
+            [enc setBuffer:b_cpath offset:0 atIndex:7];
+            [enc setBytes:&rp_commit length:sizeof(rp_commit) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:p_conv_commit];
+            [enc setBuffer:b_qin offset:0 atIndex:0];
+            [enc setBuffer:b_cst offset:0 atIndex:1];
+            [enc setBuffer:b_cpath offset:0 atIndex:2];
+            [enc setBytes:&cp_commit length:sizeof(cp_commit) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(C_q, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+
+            const uint16_t* got_qout = static_cast<const uint16_t*>(b_qout.contents);
+            const uint16_t* got_out = static_cast<const uint16_t*>(b_out.contents);
+
+            const std::vector<std::vector<int32_t>> leaf_paths = {
+                {0, 1, 3, 7, 15},
+                {0, 1, 3, 8},
+                {0, 1, 4, 9},
+                {0, 1, 4, 10},
+                {0, 2, 5, 11},
+                {0, 2, 5, 12},
+                {0, 2, 6, 13},
+                {0, 2, 6, 14},
+            };
+            auto b_dummy_slots = g_ctx.buf(4u);
+            auto b_dummy_cck = g_ctx.buf(4u);
+            auto b_dummy_sck = g_ctx.buf(4u);
+            std::vector<uint8_t> node_checked(N, 0u);
+
+            for (size_t pi = 0; pi < leaf_paths.size(); ++pi) {
+                const auto& path = leaf_paths[pi];
+                const uint32_t L = static_cast<uint32_t>(path.size());
+                std::vector<uint16_t> pq_in(L * C_q), pk(L * H * Nh * dk), pv(L * H * Nh * dv);
+                std::vector<uint16_t> pdec(L * H), pbeta(L * H * Nh);
+                for (uint32_t i = 0; i < L; ++i) {
+                    const uint32_t u = static_cast<uint32_t>(path[i]);
+                    std::memcpy(pq_in.data() + size_t(i) * C_q, h_q_in.data() + size_t(u) * C_q, C_q * 2u);
+                    std::memcpy(pk.data() + size_t(i) * H * Nh * dk, h_k.data() + size_t(u) * H * Nh * dk, H * Nh * dk * 2u);
+                    std::memcpy(pv.data() + size_t(i) * H * Nh * dv, h_v.data() + size_t(u) * H * Nh * dv, H * Nh * dv * 2u);
+                    std::memcpy(pdec.data() + size_t(i) * H, h_dec.data() + size_t(u) * H, H * 2u);
+                    std::memcpy(pbeta.data() + size_t(i) * H * Nh, h_beta.data() + size_t(u) * H * Nh, H * Nh * 2u);
+                }
+                auto bp_qin = g_ctx.buf(pq_in.size() * 2u, pq_in.data());
+                auto bp_qout = g_ctx.buf(pq_in.size() * 2u);
+                auto bp_cst = g_ctx.buf(h_cstate.size() * 2u, h_cstate.data());
+                auto bp_k = g_ctx.buf(pk.size() * 2u, pk.data());
+                auto bp_v = g_ctx.buf(pv.size() * 2u, pv.data());
+                auto bp_dec = g_ctx.buf(pdec.size() * 2u, pdec.data());
+                auto bp_beta = g_ctx.buf(pbeta.size() * 2u, pbeta.data());
+                auto bp_ssm = g_ctx.buf(h_ssm.size() * sizeof(float), h_ssm.data());
+                auto bp_out = g_ctx.buf(L * H * dv * 2u);
+
+                ConvP cp_ref{L, C_q, Kconv, 0u, 0u, 0u};
+                RecP rp_ref{L, H, dk, dv, Nh, 1u, -2.0f, 0u, 0u, 0u};
+                id<MTLCommandBuffer> cb2 = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+                [enc2 setComputePipelineState:p_conv_ref];
+                [enc2 setBuffer:bp_qin offset:0 atIndex:0];
+                [enc2 setBuffer:b_wc offset:0 atIndex:1];
+                [enc2 setBuffer:bp_cst offset:0 atIndex:2];
+                [enc2 setBuffer:bp_qout offset:0 atIndex:3];
+                [enc2 setBuffer:b_dummy_cck offset:0 atIndex:4];
+                [enc2 setBuffer:b_dummy_slots offset:0 atIndex:5];
+                [enc2 setBytes:&cp_ref length:sizeof(cp_ref) atIndex:6];
+                [enc2 dispatchThreadgroups:MTLSizeMake((C_q + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc2 setComputePipelineState:p_rec_ref];
+                [enc2 setBuffer:bp_qout offset:0 atIndex:0];
+                [enc2 setBuffer:bp_k offset:0 atIndex:1];
+                [enc2 setBuffer:bp_v offset:0 atIndex:2];
+                [enc2 setBuffer:bp_dec offset:0 atIndex:3];
+                [enc2 setBuffer:bp_beta offset:0 atIndex:4];
+                [enc2 setBuffer:b_A offset:0 atIndex:5];
+                [enc2 setBuffer:b_dt offset:0 atIndex:6];
+                [enc2 setBuffer:bp_ssm offset:0 atIndex:7];
+                [enc2 setBuffer:bp_out offset:0 atIndex:8];
+                [enc2 setBuffer:b_dummy_sck offset:0 atIndex:9];
+                [enc2 setBuffer:b_dummy_slots offset:0 atIndex:10];
+                [enc2 setBytes:&rp_ref length:sizeof(rp_ref) atIndex:11];
+                [enc2 dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc2 endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb2));
+
+                const uint16_t* ref_qout = static_cast<const uint16_t*>(bp_qout.contents);
+                const uint16_t* ref_out = static_cast<const uint16_t*>(bp_out.contents);
+                for (uint32_t i = 0; i < L; ++i) {
+                    const uint32_t u = static_cast<uint32_t>(path[i]);
+                    EXPECT_TRUE(std::memcmp(got_qout + size_t(u) * C_q, ref_qout + size_t(i) * C_q, C_q * 2u) == 0);
+                    EXPECT_TRUE(std::memcmp(got_out + size_t(u) * H * dv, ref_out + size_t(i) * H * dv, H * dv * 2u) == 0);
+                    node_checked[u] = 1u;
+                }
+                if (pi == 0u) {
+                    EXPECT_TRUE(std::memcmp(b_ssm.contents, bp_ssm.contents, h_ssm.size() * sizeof(float)) == 0);
+                    EXPECT_TRUE(std::memcmp(b_cst.contents, bp_cst.contents, h_cstate.size() * 2u) == 0);
+                }
+            }
+            for (uint32_t u = 0; u < N; ++u) {
+                EXPECT_TRUE(node_checked[u] == 1u);
+            }
+        });
         dory2_metal_test::run_all();
         muse_glimmer_kvqsa_metal_test::run_all();
         pinforge_kv_metal_test::run_all();

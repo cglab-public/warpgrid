@@ -5873,3 +5873,420 @@ kernel void nc_pca_lm_head_stage2(
         }
     }
 }
+
+struct NcTreeStackStep {
+    int node_id;
+    int restore_slot;
+    int save_slot;
+};
+
+kernel void nc_causal_conv1d_silu_tree_kernel(
+    device const bfloat* x_in [[buffer(0)]],
+    device const bfloat* w_conv [[buffer(1)]],
+    device const bfloat* conv_state [[buffer(2)]],
+    device bfloat* x_out [[buffer(3)]],
+    device const int* parent [[buffer(4)]],
+    constant NcGdpConvParams& p [[buffer(5)]],
+    uint c [[thread_position_in_grid]])
+{
+    if (c >= p.C || p.K < 4u) return;
+    uint state_len = p.K - 1u;
+    device const bfloat* wc = w_conv + long(c) * long(p.K);
+    float w0 = float(wc[0]);
+    float w1 = float(wc[1]);
+    float w2 = float(wc[2]);
+    float w3 = float(wc[3]);
+    device const bfloat* st = conv_state + long(c) * long(state_len);
+    bfloat cs0 = st[0];
+    bfloat cs1 = st[1];
+    bfloat cs2 = st[2];
+
+    for (uint t = 0u; t < p.T; ++t) {
+        int p1 = parent[t];
+        int p2 = (p1 >= 0) ? parent[p1] : -1;
+        int p3 = (p2 >= 0) ? parent[p2] : -1;
+        bfloat s0, s1, s2;
+        if (p1 < 0) {
+            s0 = cs0;
+            s1 = cs1;
+            s2 = cs2;
+        } else if (p2 < 0) {
+            s0 = cs1;
+            s1 = cs2;
+            s2 = x_in[long(p1) * long(p.C) + long(c)];
+        } else if (p3 < 0) {
+            s0 = cs2;
+            s1 = x_in[long(p2) * long(p.C) + long(c)];
+            s2 = x_in[long(p1) * long(p.C) + long(c)];
+        } else {
+            s0 = x_in[long(p3) * long(p.C) + long(c)];
+            s1 = x_in[long(p2) * long(p.C) + long(c)];
+            s2 = x_in[long(p1) * long(p.C) + long(c)];
+        }
+        long off = long(t) * long(p.C) + long(c);
+        bfloat xt = x_in[off];
+        float acc = float(s0) * w0 + float(s1) * w1 + float(s2) * w2 + float(xt) * w3;
+        x_out[off] = bfloat(nc_silu(acc));
+    }
+}
+
+kernel void nc_causal_conv1d_silu_tree_commit_kernel(
+    device const bfloat* x_in [[buffer(0)]],
+    device bfloat* conv_state [[buffer(1)]],
+    device const int* path_nodes [[buffer(2)]],
+    constant NcGdpConvParams& p [[buffer(3)]],
+    uint c [[thread_position_in_grid]])
+{
+    if (c >= p.C || p.K < 4u) return;
+    uint state_len = p.K - 1u;
+    device bfloat* st = conv_state + long(c) * long(state_len);
+    bfloat s0 = st[0];
+    bfloat s1 = st[1];
+    bfloat s2 = st[2];
+    for (uint i = 0u; i < p.T; ++i) {
+        int node = path_nodes[i];
+        bfloat xt = x_in[long(node) * long(p.C) + long(c)];
+        s0 = s1;
+        s1 = s2;
+        s2 = xt;
+    }
+    st[0] = s0;
+    st[1] = s1;
+    st[2] = s2;
+}
+
+kernel void nc_gated_delta_rule_treestack_kernel(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k [[buffer(1)]],
+    device const bfloat* v [[buffer(2)]],
+    device const bfloat* decay_in [[buffer(3)]],
+    device const bfloat* beta_in [[buffer(4)]],
+    device const float* A_log [[buffer(5)]],
+    device const float* dt_bias [[buffer(6)]],
+    device const float* ssm_state [[buffer(7)]],
+    device bfloat* out [[buffer(8)]],
+    device float* aux_stack [[buffer(9)]],
+    device const NcTreeStackStep* steps [[buffer(10)]],
+    constant NcGdpRecParams& p [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_dims [[threads_per_threadgroup]])
+{
+    uint tg_size = tg_dims.x;
+    uint h = tgid.x;
+    if (h >= p.n_heads) return;
+
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+
+    threadgroup float s_q[128];
+    threadgroup float s_k[4][128];
+    threadgroup float s_v[4][64];
+    threadgroup float s_beta[4];
+    threadgroup float s_decay_mult;
+    threadgroup float s_red[32];
+
+    long head_elems = long(p.d_v) * long(p.d_k);
+    long ssm_elems = long(p.n_heads) * head_elems;
+    device const float* S_h = ssm_state + long(h) * head_elems;
+
+    float4 s_reg[8];
+    for (uint i = 0u; i < 8u; ++i) {
+        uint r = sg + i * 8u;
+        if (r < p.d_v) {
+            s_reg[i] = reinterpret_cast<device const float4*>(S_h + long(r) * long(p.d_k))[lane];
+        } else {
+            s_reg[i] = float4(0.0f);
+        }
+    }
+
+    float a_exp = exp(A_log[h]);
+    float dt_b = dt_bias[h];
+    float inv_sqrt_dk = rsqrt(float(p.d_k));
+
+    if (p.d_k == 128u && p.num_h <= 4u) {
+        uint c0 = lane * 4u;
+        for (uint s = 0u; s < p.T; ++s) {
+            NcTreeStackStep st = steps[s];
+            if (st.restore_slot >= 0) {
+                device const float* S_aux = aux_stack + long(st.restore_slot) * ssm_elems + long(h) * head_elems;
+                for (uint i = 0u; i < 8u; ++i) {
+                    uint r = sg + i * 8u;
+                    if (r < p.d_v) {
+                        s_reg[i] = reinterpret_cast<device const float4*>(S_aux + long(r) * 128L)[lane];
+                    }
+                }
+            }
+
+            uint t = uint(st.node_id);
+            float dec = float(decay_in[long(t) * long(p.n_heads) + long(h)]);
+            float g = -a_exp * nc_softplus(dec + dt_b);
+            if (p.has_lb != 0u && g < p.lb) g = p.lb;
+            float dm = exp(g);
+            for (uint i = 0u; i < 8u; ++i) s_reg[i] *= dm;
+
+            for (uint j = 0u; j < p.num_h; ++j) {
+                float bv = float(beta_in[(long(t) * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)]);
+                float bj = nc_sigmoid(bv);
+                device const bfloat* k_ptr = k + ((long(t) * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)) * 128L + long(c0);
+                float4 kv = float4(float(k_ptr[0]), float(k_ptr[1]), float(k_ptr[2]), float(k_ptr[3]));
+                float k_inv = 1.0f / (sqrt(simd_sum(dot(kv, kv))) + 1e-6f);
+                kv *= k_inv;
+                device const bfloat* v_ptr = v + ((long(t) * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)) * long(p.d_v);
+                for (uint i = 0u; i < 8u; ++i) {
+                    uint r = sg + i * 8u;
+                    if (r < p.d_v) {
+                        float d = simd_sum(dot(s_reg[i], kv));
+                        float err = bj * (float(v_ptr[r]) - d);
+                        s_reg[i] = fma(float4(err), kv, s_reg[i]);
+                    }
+                }
+            }
+
+            device const bfloat* q_ptr = q + (long(t) * long(p.n_heads) + long(h)) * 128L + long(c0);
+            float4 qv = float4(float(q_ptr[0]), float(q_ptr[1]), float(q_ptr[2]), float(q_ptr[3]));
+            float q_inv = inv_sqrt_dk / (sqrt(simd_sum(dot(qv, qv))) + 1e-6f);
+            qv *= q_inv;
+            for (uint i = 0u; i < 8u; ++i) {
+                uint r = sg + i * 8u;
+                if (r < p.d_v) {
+                    float d = simd_sum(dot(s_reg[i], qv));
+                    if (lane == 0u) {
+                        out[(long(t) * long(p.n_heads) + long(h)) * long(p.d_v) + long(r)] = bfloat(d);
+                    }
+                }
+            }
+
+            if (st.save_slot >= 0) {
+                device float* S_aux = aux_stack + long(st.save_slot) * ssm_elems + long(h) * head_elems;
+                for (uint i = 0u; i < 8u; ++i) {
+                    uint r = sg + i * 8u;
+                    if (r < p.d_v) {
+                        reinterpret_cast<device float4*>(S_aux + long(r) * 128L)[lane] = s_reg[i];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    for (uint s = 0u; s < p.T; ++s) {
+        NcTreeStackStep st = steps[s];
+        if (st.restore_slot >= 0) {
+            device const float* S_aux = aux_stack + long(st.restore_slot) * ssm_elems + long(h) * head_elems;
+            for (uint i = 0u; i < 8u; ++i) {
+                uint r = sg + i * 8u;
+                if (r < p.d_v) {
+                    s_reg[i] = reinterpret_cast<device const float4*>(S_aux + long(r) * long(p.d_k))[lane];
+                }
+            }
+        }
+        uint t = uint(st.node_id);
+        if (tid == 0u) {
+            float dec = float(decay_in[long(t) * long(p.n_heads) + long(h)]);
+            float g = -a_exp * nc_softplus(dec + dt_b);
+            if (p.has_lb != 0u && g < p.lb) g = p.lb;
+            s_decay_mult = exp(g);
+            for (uint j = 0u; j < p.num_h; ++j) {
+                float bv = float(beta_in[(long(t) * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)]);
+                s_beta[j] = nc_sigmoid(bv);
+            }
+        }
+        if (tid < p.d_k) {
+            s_q[tid] = float(q[(long(t) * long(p.n_heads) + long(h)) * long(p.d_k) + long(tid)]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float q_sq = (tid < p.d_k) ? (s_q[tid] * s_q[tid]) : 0.0f;
+        float q_norm = sqrt(nc_tg_sum(q_sq, s_red, tid, tg_size)) + 1e-6f;
+        if (tid < p.d_k) s_q[tid] /= q_norm;
+
+        for (uint j = 0u; j < p.num_h; ++j) {
+            if (tid < p.d_k) {
+                s_k[j][tid] = float(k[((long(t) * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)) * long(p.d_k) + long(tid)]);
+            }
+            if (tid < p.d_v) {
+                s_v[j][tid] = float(v[((long(t) * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)) * long(p.d_v) + long(tid)]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float k_sq = (tid < p.d_k) ? (s_k[j][tid] * s_k[j][tid]) : 0.0f;
+            float k_norm = sqrt(nc_tg_sum(k_sq, s_red, tid, tg_size)) + 1e-6f;
+            if (tid < p.d_k) s_k[j][tid] /= k_norm;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float dm = s_decay_mult;
+        for (uint i = 0u; i < 8u; ++i) s_reg[i] *= dm;
+
+        uint c0 = lane * 4u;
+        for (uint j = 0u; j < p.num_h; ++j) {
+            float4 kv = float4(s_k[j][c0], s_k[j][c0 + 1u], s_k[j][c0 + 2u], s_k[j][c0 + 3u]);
+            float bj = s_beta[j];
+            for (uint i = 0u; i < 8u; ++i) {
+                uint r = sg + i * 8u;
+                if (r < p.d_v) {
+                    float d = simd_sum(dot(s_reg[i], kv));
+                    float err = bj * (s_v[j][r] - d);
+                    s_reg[i] = fma(float4(err), kv, s_reg[i]);
+                }
+            }
+        }
+
+        float4 qv = float4(s_q[c0], s_q[c0 + 1u], s_q[c0 + 2u], s_q[c0 + 3u]);
+        for (uint i = 0u; i < 8u; ++i) {
+            uint r = sg + i * 8u;
+            if (r < p.d_v) {
+                float d = simd_sum(dot(s_reg[i], qv));
+                if (lane == 0u) {
+                    out[(long(t) * long(p.n_heads) + long(h)) * long(p.d_v) + long(r)] = bfloat(d * inv_sqrt_dk);
+                }
+            }
+        }
+
+        if (st.save_slot >= 0) {
+            device float* S_aux = aux_stack + long(st.save_slot) * ssm_elems + long(h) * head_elems;
+            for (uint i = 0u; i < 8u; ++i) {
+                uint r = sg + i * 8u;
+                if (r < p.d_v) {
+                    reinterpret_cast<device float4*>(S_aux + long(r) * long(p.d_k))[lane] = s_reg[i];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void nc_gated_delta_rule_treestack_commit_kernel(
+    device const bfloat* k [[buffer(0)]],
+    device const bfloat* v [[buffer(1)]],
+    device const bfloat* decay_in [[buffer(2)]],
+    device const bfloat* beta_in [[buffer(3)]],
+    device const float* A_log [[buffer(4)]],
+    device const float* dt_bias [[buffer(5)]],
+    device float* ssm_state [[buffer(6)]],
+    device const int* path_nodes [[buffer(7)]],
+    constant NcGdpRecParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_dims [[threads_per_threadgroup]])
+{
+    uint tg_size = tg_dims.x;
+    uint h = tgid.x;
+    if (h >= p.n_heads) return;
+
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+
+    threadgroup float s_k[4][128];
+    threadgroup float s_v[4][64];
+    threadgroup float s_beta[4];
+    threadgroup float s_decay_mult;
+    threadgroup float s_red[32];
+
+    long head_elems = long(p.d_v) * long(p.d_k);
+    device float* S_h = ssm_state + long(h) * head_elems;
+
+    float4 s_reg[8];
+    for (uint i = 0u; i < 8u; ++i) {
+        uint r = sg + i * 8u;
+        if (r < p.d_v) {
+            s_reg[i] = reinterpret_cast<device const float4*>(S_h + long(r) * long(p.d_k))[lane];
+        } else {
+            s_reg[i] = float4(0.0f);
+        }
+    }
+
+    float a_exp = exp(A_log[h]);
+    float dt_b = dt_bias[h];
+
+    if (p.d_k == 128u && p.num_h <= 4u) {
+        uint c0 = lane * 4u;
+        for (uint step = 0u; step < p.T; ++step) {
+            uint t = uint(path_nodes[step]);
+            float dec = float(decay_in[long(t) * long(p.n_heads) + long(h)]);
+            float g = -a_exp * nc_softplus(dec + dt_b);
+            if (p.has_lb != 0u && g < p.lb) g = p.lb;
+            float dm = exp(g);
+            for (uint i = 0u; i < 8u; ++i) s_reg[i] *= dm;
+
+            for (uint j = 0u; j < p.num_h; ++j) {
+                float bv = float(beta_in[(long(t) * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)]);
+                float bj = nc_sigmoid(bv);
+                device const bfloat* k_ptr = k + ((long(t) * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)) * 128L + long(c0);
+                float4 kv = float4(float(k_ptr[0]), float(k_ptr[1]), float(k_ptr[2]), float(k_ptr[3]));
+                float k_inv = 1.0f / (sqrt(simd_sum(dot(kv, kv))) + 1e-6f);
+                kv *= k_inv;
+                device const bfloat* v_ptr = v + ((long(t) * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)) * long(p.d_v);
+                for (uint i = 0u; i < 8u; ++i) {
+                    uint r = sg + i * 8u;
+                    if (r < p.d_v) {
+                        float d = simd_sum(dot(s_reg[i], kv));
+                        float err = bj * (float(v_ptr[r]) - d);
+                        s_reg[i] = fma(float4(err), kv, s_reg[i]);
+                    }
+                }
+            }
+        }
+        for (uint i = 0u; i < 8u; ++i) {
+            uint r = sg + i * 8u;
+            if (r < p.d_v) {
+                reinterpret_cast<device float4*>(S_h + long(r) * 128L)[lane] = s_reg[i];
+            }
+        }
+        return;
+    }
+
+    for (uint step = 0u; step < p.T; ++step) {
+        uint t = uint(path_nodes[step]);
+        if (tid == 0u) {
+            float dec = float(decay_in[long(t) * long(p.n_heads) + long(h)]);
+            float g = -a_exp * nc_softplus(dec + dt_b);
+            if (p.has_lb != 0u && g < p.lb) g = p.lb;
+            s_decay_mult = exp(g);
+            for (uint j = 0u; j < p.num_h; ++j) {
+                float bv = float(beta_in[(long(t) * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)]);
+                s_beta[j] = nc_sigmoid(bv);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = 0u; j < p.num_h; ++j) {
+            if (tid < p.d_k) {
+                s_k[j][tid] = float(k[((long(t) * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)) * long(p.d_k) + long(tid)]);
+            }
+            if (tid < p.d_v) {
+                s_v[j][tid] = float(v[((long(t) * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)) * long(p.d_v) + long(tid)]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float k_sq = (tid < p.d_k) ? (s_k[j][tid] * s_k[j][tid]) : 0.0f;
+            float k_norm = sqrt(nc_tg_sum(k_sq, s_red, tid, tg_size)) + 1e-6f;
+            if (tid < p.d_k) s_k[j][tid] /= k_norm;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float dm = s_decay_mult;
+        for (uint i = 0u; i < 8u; ++i) s_reg[i] *= dm;
+
+        uint c0 = lane * 4u;
+        for (uint j = 0u; j < p.num_h; ++j) {
+            float4 kv = float4(s_k[j][c0], s_k[j][c0 + 1u], s_k[j][c0 + 2u], s_k[j][c0 + 3u]);
+            float bj = s_beta[j];
+            for (uint i = 0u; i < 8u; ++i) {
+                uint r = sg + i * 8u;
+                if (r < p.d_v) {
+                    float d = simd_sum(dot(s_reg[i], kv));
+                    float err = bj * (s_v[j][r] - d);
+                    s_reg[i] = fma(float4(err), kv, s_reg[i]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0u; i < 8u; ++i) {
+        uint r = sg + i * 8u;
+        if (r < p.d_v) {
+            reinterpret_cast<device float4*>(S_h + long(r) * long(p.d_k))[lane] = s_reg[i];
+        }
+    }
+}

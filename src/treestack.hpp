@@ -193,6 +193,79 @@ inline TreeStackMemoryBudget treestack_compute_memory_budget(
     return b;
 }
 
+struct NemoChonkTreeStackSnapshotPlanInput {
+    int num_gdp_layers = 30;
+    int num_v_heads = 24;
+    int qk_head_dim = 128;
+    int v_head_dim = 64;
+    int elem_bytes = 4;
+    int slots = 1;
+    int tree_size = 16;
+    bool tree_verify_enabled = false;
+    bool pipelines_ready = false;
+};
+
+struct NemoChonkTreeStackSnapshotPlan {
+    bool allocate = false;
+    int naive_snapshots = 0;
+    int treestack_aux_slots = 0;
+    size_t per_layer_state_bytes = 0;
+    size_t conv_snap_bytes = 0;
+    size_t ssm_aux_per_layer_bytes = 0;
+    size_t naive_per_slot_bytes = 0;
+    size_t treestack_per_layer_per_slot_bytes = 0;
+    size_t treestack_shared_layer_per_slot_bytes = 0;
+    size_t total_shared_bytes = 0;
+    size_t total_per_layer_bytes = 0;
+    double per_layer_reduction_ratio = 1.0;
+    double cross_layer_reduction_ratio = 1.0;
+};
+
+inline NemoChonkTreeStackSnapshotPlan plan_nemochonk_treestack_verify_snapshots(
+    const NemoChonkTreeStackSnapshotPlanInput& in) {
+    NemoChonkTreeStackSnapshotPlan plan{};
+    if (!in.tree_verify_enabled || !in.pipelines_ready ||
+        in.num_gdp_layers <= 0 || in.num_v_heads <= 0 ||
+        in.qk_head_dim <= 0 || in.v_head_dim <= 0 ||
+        in.elem_bytes <= 0 || in.slots <= 0 ||
+        in.tree_size <= 0 || in.tree_size > kMaxTreeStackNodes) {
+        return plan;
+    }
+    const auto b = treestack_compute_memory_budget(
+        in.num_gdp_layers, in.num_v_heads, in.qk_head_dim, in.v_head_dim,
+        in.elem_bytes, in.tree_size);
+    plan.allocate = true;
+    plan.naive_snapshots = b.naive_snapshots;
+    plan.treestack_aux_slots = b.treestack_aux_slots;
+    plan.per_layer_state_bytes = b.per_layer_state_bytes;
+    plan.conv_snap_bytes = 0u;
+    plan.ssm_aux_per_layer_bytes =
+        static_cast<size_t>(b.treestack_aux_slots) * b.per_layer_state_bytes;
+    plan.naive_per_slot_bytes = b.naive_per_slot_bytes;
+    plan.treestack_per_layer_per_slot_bytes = b.treestack_per_layer_per_slot_bytes;
+    plan.treestack_shared_layer_per_slot_bytes = b.treestack_shared_layer_per_slot_bytes;
+    plan.total_shared_bytes =
+        static_cast<size_t>(in.slots) * plan.treestack_shared_layer_per_slot_bytes;
+    plan.total_per_layer_bytes =
+        static_cast<size_t>(in.slots) * plan.treestack_per_layer_per_slot_bytes;
+    if (plan.treestack_per_layer_per_slot_bytes > 0u) {
+        plan.per_layer_reduction_ratio =
+            static_cast<double>(plan.naive_per_slot_bytes) /
+            static_cast<double>(plan.treestack_per_layer_per_slot_bytes);
+    } else if (plan.naive_per_slot_bytes > 0u) {
+        plan.per_layer_reduction_ratio = static_cast<double>(plan.naive_snapshots);
+    }
+    if (plan.treestack_shared_layer_per_slot_bytes > 0u) {
+        plan.cross_layer_reduction_ratio =
+            static_cast<double>(plan.naive_per_slot_bytes) /
+            static_cast<double>(plan.treestack_shared_layer_per_slot_bytes);
+    } else if (plan.naive_per_slot_bytes > 0u) {
+        plan.cross_layer_reduction_ratio =
+            static_cast<double>(plan.naive_snapshots) * static_cast<double>(in.num_gdp_layers);
+    }
+    return plan;
+}
+
 inline int treestack_select_tree_gumbo_host(
     int32_t anchor_tok,
     const float* top_vals,
